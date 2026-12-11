@@ -104,25 +104,21 @@ def _assert_fia_capacity_graphs(
     value = values_host.to(device)
     graph_rows = 4 if padded else rows
     query = torch.zeros(graph_rows, heads, dimension, device=device, dtype=torch.bfloat16)
-    backend = NpuPagedAttentionBackend(
-        heads, 1, dimension, dimension**-0.5, 0, False, device, torch.bfloat16, causal=not prefill
-    )
+    backend = NpuPagedAttentionBackend(heads, 1, False, device, torch.bfloat16, causal=not prefill)
     cache = LayerCache(key=key, value=value)
     backend.bind_kv_caches([cache])
-    captured_owners: list[tuple[weakref.ReferenceType[torch.Tensor], ...]] = []
+    captured_owners: list[tuple[weakref.ReferenceType[torch.Tensor], weakref.ReferenceType[torch.Tensor]]] = []
     bounded_attention = backend._bounded_paged_graph_attention
 
     def observe_captured_owners(
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        mask: torch.Tensor,
         prepared: _PreparedPagedAttention,
-        block_size: int,
     ) -> torch.Tensor:
-        output = bounded_attention(query, key, value, mask, prepared, block_size)
+        output = bounded_attention(query, key, value, prepared)
         if get_forward_context().acl_graph is not None:
-            captured_owners.append(tuple(weakref.ref(tensor) for tensor in (query, mask, output)))
+            captured_owners.append((weakref.ref(query), weakref.ref(output)))
         return output
 
     monkeypatch.setattr(backend, "_bounded_paged_graph_attention", observe_captured_owners)
@@ -142,8 +138,8 @@ def _assert_fia_capacity_graphs(
         slot_mapping=torch.arange(rows, device=device, dtype=torch.int32),
         block_table=table,
         q_seq_lens=torch.ones(rows, device=device, dtype=torch.int32),
-        q_cu_seq_lens=torch.arange(1, rows + 1, device=device, dtype=torch.int32),
-        q_cu_seq_lens_host_values=list(range(1, rows + 1)),
+        q_cu_seq_lens=torch.arange(rows + 1, device=device, dtype=torch.int32),
+        q_cu_seq_lens_host_values=list(range(rows + 1)),
         kv_seq_lens=lengths,
         kv_seq_lens_host_values=[512] * rows,
         kv_cu_seq_lens=None,
@@ -176,13 +172,8 @@ def _assert_fia_capacity_graphs(
     assert len(entries) == 3
     addresses = {capacity: entry.static_metadata.block_table.data_ptr() for capacity, entry in by_capacity.items()}
     assert len(set(addresses.values())) == 1
-    # Replay below must remain correct after the captured owning tensors die.
-    # Draft prefill creates a mask in each graph; only the last forward's
-    # backend cache may still own one. Decode masks have a separate serial pool.
     assert len(captured_owners) == len(entries)
-    assert all(query_ref() is None and output_ref() is None for query_ref, _, output_ref in captured_owners)
-    if prefill:
-        assert all(mask_ref() is None for _, mask_ref, _ in captured_owners[:-1])
+    assert all(query_ref() is None and output_ref() is None for query_ref, output_ref in captured_owners)
     expected_state = {graph_rows}
     for capacity, entry in by_capacity.items():
         assert set(entry.execution_state.paged_attention) == expected_state

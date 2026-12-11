@@ -20,6 +20,7 @@ import ctypes
 import os
 from ctypes import POINTER, c_bool, c_char_p, c_double, c_int64, c_uint64, c_void_p
 from itertools import accumulate
+from sys import maxsize as INT64_MAX
 from typing import Any
 
 import pytest
@@ -194,8 +195,8 @@ def _run_aclnn_sfa(
             layout_q,
             layout_k,
             c_int64(0),
-            c_int64(9223372036854775807),
-            c_int64(9223372036854775807),
+            c_int64(INT64_MAX),
+            c_int64(INT64_MAX),
             c_int64(2),
             c_bool(True),
             c_void_p(handles["out"]),
@@ -238,20 +239,9 @@ def _npu_available() -> bool:
     return hasattr(torch, "npu") and torch.npu.is_available()
 
 
-def _sfa_lse_available() -> bool:
-    ops = getattr(torch.ops, "xllm_ops", None)
-    if ops is not None and hasattr(ops, "sparse_flash_attention_lse"):
-        return True
-    return os.path.isfile(_OPAPI)
-
-
 pytestmark = [
     pytest.mark.skipif(not _npu_available(), reason="NPU is not available"),
-    pytest.mark.skipif(not _OPAPI, reason="SFA_LSE_OPAPI is not set"),
-    pytest.mark.skipif(
-        not _sfa_lse_available(),
-        reason="torch.ops.xllm_ops.sparse_flash_attention_lse is not registered",
-    ),
+    pytest.mark.skipif(not os.path.isfile(_OPAPI), reason="SFA_LSE_OPAPI must name the ACLNN library"),
 ]
 
 
@@ -310,55 +300,6 @@ def _pytorch_sfa_tnd(
             softmax_max[0, q_pos] = max_s.view(group)
             softmax_sum[0, q_pos] = sum_s.view(group)
     return attn_out.to(query.dtype), softmax_max, softmax_sum
-
-
-def _run_sfa(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    sparse_indices: torch.Tensor,
-    *,
-    block_table: torch.Tensor | None,
-    actual_seq_q: torch.Tensor,
-    actual_seq_kv: torch.Tensor,
-    query_rope: torch.Tensor | None,
-    key_rope: torch.Tensor | None,
-    layout_kv: str,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    ops = getattr(torch.ops, "xllm_ops", None)
-    if ops is not None and hasattr(ops, "sparse_flash_attention_lse"):
-        return torch.ops.xllm_ops.sparse_flash_attention_lse(
-            query,
-            key,
-            value,
-            sparse_indices,
-            block_table,
-            actual_seq_q,
-            actual_seq_kv,
-            query_rope,
-            key_rope,
-            SCALE,
-            1,
-            "TND",
-            layout_kv,
-            0,
-            9223372036854775807,
-            9223372036854775807,
-            2,
-            True,
-        )
-    return _run_aclnn_sfa(
-        query,
-        key,
-        value,
-        sparse_indices,
-        block_table=block_table,
-        actual_seq_q=actual_seq_q,
-        actual_seq_kv=actual_seq_kv,
-        query_rope=query_rope,
-        key_rope=key_rope,
-        layout_kv=layout_kv,
-    )
 
 
 def _make_tnd_case(device: torch.device) -> dict[str, torch.Tensor]:
@@ -424,7 +365,7 @@ def test_nope_tnd_tnd_matches_zero_rope_and_pytorch() -> None:
     os.environ.setdefault("ASCEND_RT_VISIBLE_DEVICES", "1")
     device = torch.device("npu:0")
     tensors = _make_tnd_case(device)
-    nope = _run_sfa(
+    nope = _run_aclnn_sfa(
         tensors["query"],
         tensors["key"],
         tensors["value"],
@@ -436,7 +377,7 @@ def test_nope_tnd_tnd_matches_zero_rope_and_pytorch() -> None:
         key_rope=None,
         layout_kv="TND",
     )
-    rope_zero = _run_sfa(
+    rope_zero = _run_aclnn_sfa(
         tensors["query"],
         tensors["key"],
         tensors["value"],
@@ -472,7 +413,7 @@ def test_nope_tnd_pa_bsnd_matches_zero_rope() -> None:
     key_pa, block_table = _pack_pa(tensors["key"], seq_kv, block_size)
     key_rope_pa = key_pa.new_zeros((*key_pa.shape[:-1], ROPE_DIM))
 
-    nope = _run_sfa(
+    nope = _run_aclnn_sfa(
         tensors["query"],
         key_pa,
         key_pa,
@@ -484,7 +425,7 @@ def test_nope_tnd_pa_bsnd_matches_zero_rope() -> None:
         key_rope=None,
         layout_kv="PA_BSND",
     )
-    rope_zero = _run_sfa(
+    rope_zero = _run_aclnn_sfa(
         tensors["query"],
         key_pa,
         key_pa,
@@ -537,46 +478,3 @@ def test_zero_dim_rope_tensor_is_rejected() -> None:
             key_rope=zero_dim_k_rope,
             layout_kv="TND",
         )
-
-
-def test_nope_npugraph_capture_replay() -> None:
-    ops = getattr(torch.ops, "xllm_ops", None)
-    if ops is None or not hasattr(ops, "sparse_flash_attention_lse"):
-        pytest.skip("NPUGraph smoke requires torch.ops.xllm_ops.sparse_flash_attention_lse")
-    os.environ.setdefault("ASCEND_RT_VISIBLE_DEVICES", "1")
-    device = torch.device("npu:0")
-    tensors = _make_tnd_case(device)
-    s = torch.npu.Stream()
-    graph = torch.npu.NPUGraph()
-    with torch.npu.stream(s):
-        graph.capture_begin()
-        out0, max0, sum0 = _run_sfa(
-            tensors["query"],
-            tensors["key"],
-            tensors["value"],
-            tensors["sparse_indices"],
-            block_table=None,
-            actual_seq_q=tensors["actual_seq_q"],
-            actual_seq_kv=tensors["actual_seq_kv"],
-            query_rope=None,
-            key_rope=None,
-            layout_kv="TND",
-        )
-        graph.capture_end()
-    eager = _run_sfa(
-        tensors["query"],
-        tensors["key"],
-        tensors["value"],
-        tensors["sparse_indices"],
-        block_table=None,
-        actual_seq_q=tensors["actual_seq_q"],
-        actual_seq_kv=tensors["actual_seq_kv"],
-        query_rope=None,
-        key_rope=None,
-        layout_kv="TND",
-    )
-    graph.replay()
-    torch.npu.synchronize()
-    torch.testing.assert_close(out0, eager[0], rtol=0.0, atol=0.0, equal_nan=True)
-    torch.testing.assert_close(max0, eager[1], rtol=0.0, atol=0.0, equal_nan=True)
-    torch.testing.assert_close(sum0, eager[2], rtol=0.0, atol=0.0, equal_nan=True)

@@ -70,8 +70,6 @@ void AttentionRunner::run_replay(const AttentionReplayParams& params) {
   torch::Tensor output_slice =
       output_.slice(/*dim=*/0, /*start=*/0, /*end=*/params.actual_num_tokens);
 
-  // TODO: support output_lse for replay
-  std::optional<torch::Tensor> output_lse = std::nullopt;
   batch_prefill(uri_,  // Use captured uri
                 params.plan_info,
                 float_workspace_buffer_,
@@ -83,8 +81,7 @@ void AttentionRunner::run_replay(const AttentionReplayParams& params) {
                 params.kv_cu_seq_lens,
                 sliding_window_,
                 scale_,
-                output_slice,
-                output_lse);
+                output_slice);
 }
 
 void batch_prefill_with_optional_piecewise_capture(
@@ -99,8 +96,7 @@ void batch_prefill_with_optional_piecewise_capture(
     torch::Tensor kv_cu_seq_lens,
     int64_t sliding_window,
     double sm_scale,
-    torch::Tensor output,
-    std::optional<torch::Tensor>& output_lse) {
+    torch::Tensor output) {
   if (::xllm::ExecutionConfig::get_instance().enable_graph() &&
       ::xllm::ExecutionConfig::get_instance()
           .enable_prefill_piecewise_graph() &&
@@ -136,8 +132,7 @@ void batch_prefill_with_optional_piecewise_capture(
                 kv_cu_seq_lens,
                 sliding_window,
                 sm_scale,
-                output,
-                output_lse);
+                output);
 }
 
 }  // namespace cuda

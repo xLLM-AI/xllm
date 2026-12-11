@@ -261,8 +261,8 @@ torch::Tensor DeepseekV2AttentionImpl::prefill_mha_with_full_context(
       kernel::dcu::gather_mla_latent_cache(k_cache,
                                            attn_metadata.block_table,
                                            attn_metadata.kv_cu_seq_lens,
-                                           attn_metadata.total_kv_len,
-                                           attn_metadata.max_seq_len);
+                                           attn_metadata.total_kv_len(),
+                                           attn_metadata.max_seq_len());
   torch::Tensor c_kv_normed =
       latent_cache.slice(/*dim=*/-1, /*start=*/0, kv_lora_rank_).contiguous();
   torch::Tensor k_pe =
@@ -293,7 +293,7 @@ torch::Tensor DeepseekV2AttentionImpl::prefill_mha_with_full_context(
       q_cu_seqlens,
       kv_cu_seqlens,
       /*max_seqlen_q=*/attn_metadata.max_query_len(),
-      /*max_seqlen_k=*/attn_metadata.max_seq_len,
+      /*max_seqlen_k=*/attn_metadata.max_seq_len(),
       /*softmax_scale=*/softmax_scale_,
       attn_metadata.is_causal);
 
@@ -327,20 +327,20 @@ torch::Tensor DeepseekV2AttentionImpl::forward(
         << "DeepSeek MHA prefill requires kv_cu_seq_lens.";
     has_context =
         attn_metadata.is_chunked_prefill() ||
-        attn_metadata.q_seq_lens_vec() != attn_metadata.kv_seq_lens_vec;
+        attn_metadata.q_seq_lens_vec() != attn_metadata.kv_seq_lens_vec();
     if (has_context) {
-      CHECK_GT(attn_metadata.total_kv_len, 0)
+      CHECK_GT(attn_metadata.total_kv_len(), 0)
           << "DeepSeek context prefill requires total KV length.";
       CHECK(attn_metadata.block_table.defined())
           << "DeepSeek context prefill requires block_table.";
       CHECK(attn_metadata.slot_mapping.defined())
           << "DeepSeek context prefill requires slot_mapping.";
-      CHECK_GE(attn_metadata.max_seq_len, attn_metadata.max_query_len())
+      CHECK_GE(attn_metadata.max_seq_len(), attn_metadata.max_query_len())
           << "context prefill expects max_seq_len >= max_query_len.";
       CHECK_GT(attn_metadata.block_table.size(/*dim=*/0), 0)
           << "DeepSeek context prefill batch size must be > 0.";
       const int64_t block_size = k_cache.size(/*dim=*/1);
-      CHECK_LE((attn_metadata.max_seq_len + block_size - 1) / block_size,
+      CHECK_LE((attn_metadata.max_seq_len() + block_size - 1) / block_size,
                attn_metadata.block_table.size(/*dim=*/1))
           << "DeepSeek context prefill block_table does not contain enough "
              "blocks.";

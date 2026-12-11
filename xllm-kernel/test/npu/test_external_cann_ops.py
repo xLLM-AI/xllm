@@ -6,13 +6,12 @@ import sys
 import pytest
 
 torch = pytest.importorskip("torch")
-torch_npu = pytest.importorskip("torch_npu")
+pytest.importorskip("torch_npu")
 
-from xllm_kernel.ops.attention import dsa, mla
 from xllm_kernel.ops.attention.dsa import indexer
 from xllm_kernel.ops.moe import mega
 
-_FAMILIES = (indexer, dsa, mla, mega)
+_FAMILIES = (indexer, mega)
 
 
 def test_bindings_use_external_cann_package() -> None:
@@ -95,136 +94,3 @@ def test_pool_key_indexer_aclgraph_replays_device_tail_lengths() -> None:
         graph.replay()
         selected = indices.cpu().flatten()
         assert sorted(selected[selected >= 0].tolist()) == list(range(8, 16 + length))
-
-
-def test_quant_indexer_v2_metadata_and_ranking() -> None:
-    query = torch.ones((1, 1, 64, 128), dtype=torch.int8, device="npu")
-    key = torch.arange(1, 17, dtype=torch.int8).view(1, 16, 1, 1).expand(1, 16, 1, 128).contiguous().npu()
-    seqused_k = torch.tensor([8], dtype=torch.int32, device="npu")
-    metadata = indexer.quant_lightning_indexer_v2_metadata(
-        64,
-        1,
-        128,
-        4,
-        2,
-        batch_size=1,
-        max_seqlen_q=1,
-        max_seqlen_k=8,
-        seqused_k=seqused_k,
-        layout_k="PA_BBND",
-    )
-    indices, values = indexer.quant_lightning_indexer_v2(
-        query,
-        key,
-        torch.ones((1, 1, 64), dtype=torch.float16, device="npu"),
-        torch.ones((1, 1, 64), dtype=torch.float16, device="npu"),
-        torch.ones((1, 16, 1), dtype=torch.float16, device="npu"),
-        4,
-        2,
-        metadata=metadata,
-        seqused_k=seqused_k,
-        block_table=torch.tensor([[0]], dtype=torch.int32, device="npu"),
-        layout_k="PA_BBND",
-    )
-    selected = indices.cpu().flatten()
-    assert sorted(selected[selected >= 0].tolist()) == list(range(4, 8))
-    assert values.numel() == 0
-
-
-def test_sparse_flash_mla_metadata_and_dense_attention() -> None:
-    torch.manual_seed(22)
-    query = torch.randn((1, 1, 16, 512), dtype=torch.float16)
-    key = torch.randn((1, 32, 1, 512), dtype=torch.float16)
-    cu_seqlens_q = torch.tensor([0, 1], dtype=torch.int32, device="npu")
-    seqused_ori_kv = torch.tensor([32], dtype=torch.int32, device="npu")
-    metadata = mla.sparse_flash_mla_metadata(
-        16,
-        1,
-        512,
-        batch_size=1,
-        max_seqlen_q=1,
-        max_seqlen_ori_kv=32,
-        max_seqlen_cmp_kv=0,
-        cu_seqlens_q=cu_seqlens_q,
-        seqused_ori_kv=seqused_ori_kv,
-        ori_topk=0,
-        cmp_topk=0,
-        ori_mask_mode=4,
-        cmp_mask_mode=3,
-        ori_win_left=127,
-        ori_win_right=0,
-        layout_q="TND",
-        layout_kv="PA_BBND",
-        has_ori_kv=True,
-        has_cmp_kv=False,
-    )
-    output, _ = mla.sparse_flash_mla(
-        query.squeeze(0).npu(),
-        ori_kv=key.npu(),
-        ori_block_table=torch.tensor([[0]], dtype=torch.int32, device="npu"),
-        cu_seqlens_q=cu_seqlens_q,
-        seqused_ori_kv=seqused_ori_kv,
-        sinks=torch.full((16,), -10000.0, dtype=torch.float32, device="npu"),
-        metadata=metadata,
-        softmax_scale=512**-0.5,
-        ori_mask_mode=4,
-        cmp_mask_mode=3,
-        ori_win_left=127,
-        ori_win_right=0,
-        layout_q="TND",
-        layout_kv="PA_BBND",
-    )
-    expected = torch.nn.functional.scaled_dot_product_attention(
-        query.permute(0, 2, 1, 3).float(),
-        key.permute(0, 2, 1, 3).float(),
-        key.permute(0, 2, 1, 3).float(),
-    ).permute(0, 2, 1, 3)
-    torch.testing.assert_close(output.cpu().float(), expected.squeeze(0), atol=0.003, rtol=0.02)
-
-
-def test_mla_prolog_projects_and_updates_only_selected_cache_slot(request: pytest.FixtureRequest) -> None:
-    # The TorchNPU config property only implements a setter.
-    internal_format = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"enable"
-    request.addfinalizer(lambda: setattr(torch_npu.npu.config, "allow_internal_format", internal_format))
-    torch_npu.npu.config.allow_internal_format = True
-
-    def _nz_zeros(shape: tuple[int, int]) -> torch.Tensor:
-        return torch_npu.npu_format_cast(torch.zeros(shape, dtype=torch.bfloat16, device="npu"), 29)
-
-    kv_cache = torch.ones((1, 16, 1, 512), dtype=torch.bfloat16, device="npu")
-    kr_cache = torch.ones((1, 16, 1, 64), dtype=torch.bfloat16, device="npu")
-    output = mla.mla_prolog_v3(
-        torch.ones((1, 1, 7168), dtype=torch.bfloat16, device="npu"),
-        _nz_zeros((7168, 1536)),
-        _nz_zeros((1536, 192)),
-        torch.zeros((1, 128, 512), dtype=torch.bfloat16, device="npu"),
-        _nz_zeros((7168, 576)),
-        torch.ones(1536, dtype=torch.bfloat16, device="npu"),
-        torch.ones(512, dtype=torch.bfloat16, device="npu"),
-        kv_cache,
-        kr_cache,
-        rope_sin=torch.zeros((1, 1, 64), dtype=torch.bfloat16, device="npu"),
-        rope_cos=torch.ones((1, 1, 64), dtype=torch.bfloat16, device="npu"),
-        cache_index=torch.tensor([[1]], dtype=torch.int64, device="npu"),
-    )
-    assert output[0].shape == (1, 1, 1, 512)
-    assert torch.count_nonzero(output[0]).item() == 0
-    assert torch.count_nonzero(output[1]).item() == 0
-    for cache in (kv_cache.cpu(), kr_cache.cpu()):
-        assert torch.count_nonzero(cache[:, 1]).item() == 0
-        torch.testing.assert_close(cache[:, 0], torch.ones_like(cache[:, 0]))
-        torch.testing.assert_close(cache[:, 2:], torch.ones_like(cache[:, 2:]))
-
-
-def test_sparse_flash_attention_rejects_unsupported_soc() -> None:
-    if any(name in torch_npu.npu.get_device_name() for name in ("Ascend950", "Ascend960")):
-        pytest.skip("This assertion covers the upstream A2/A3 capability boundary")
-    query = torch.ones((1, 1, 16, 128), dtype=torch.float16, device="npu")
-    with pytest.raises(RuntimeError, match="not supported on this device"):
-        dsa.sparse_flash_attention(
-            query,
-            query,
-            query,
-            torch.zeros((1, 1, 1), dtype=torch.int32, device="npu"),
-            1.0,
-        )

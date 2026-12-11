@@ -44,18 +44,19 @@ MiniMaxM2AttentionImpl::MiniMaxM2AttentionImpl(const ModelContext& context) {
     num_kv_head_replicas_ = tp_size / total_num_kv_heads;
   }
 
-  head_dim_ = args.head_dim();
-  q_size_ = num_heads_ * head_dim_;
-  kv_size_ = num_kv_heads_ * head_dim_;
+  const int64_t head_dim = args.head_dim() != 0
+                               ? args.head_dim()
+                               : args.hidden_size() / args.n_heads();
+  q_size_ = num_heads_ * head_dim;
+  kv_size_ = num_kv_heads_ * head_dim;
   CHECK_EQ(num_heads_ % num_kv_heads_, 0)
       << "MiniMax local attention heads must be divisible by local kv heads";
-  scaling_ = std::sqrt(1.0f / head_dim_);
 
   qkv_proj_ = register_module("qkv_proj",
                               layer::QKVParallelLinear(args.hidden_size(),
                                                        num_heads_,
                                                        num_kv_heads_,
-                                                       head_dim_,
+                                                       head_dim,
                                                        num_kv_head_replicas_,
                                                        /*bias=*/false,
                                                        /*gather_output=*/false,
@@ -64,7 +65,7 @@ MiniMaxM2AttentionImpl::MiniMaxM2AttentionImpl(const ModelContext& context) {
 
   o_proj_ =
       register_module("o_proj",
-                      layer::RowParallelLinear(total_num_heads * head_dim_,
+                      layer::RowParallelLinear(total_num_heads * head_dim,
                                                args.hidden_size(),
                                                /*bias=*/false,
                                                /*input_is_parallelized=*/true,
@@ -76,7 +77,7 @@ MiniMaxM2AttentionImpl::MiniMaxM2AttentionImpl(const ModelContext& context) {
   q_norm_tp_ =
       register_module("q_norm",
                       MiniMaxTensorParallelRMSNorm(q_size_,
-                                                   total_num_heads * head_dim_,
+                                                   total_num_heads * head_dim,
                                                    /*replica_factor=*/1,
                                                    args.rms_norm_eps(),
                                                    parallel_args.tp_group_,
@@ -84,14 +85,14 @@ MiniMaxM2AttentionImpl::MiniMaxM2AttentionImpl(const ModelContext& context) {
   k_norm_tp_ = register_module(
       "k_norm",
       MiniMaxTensorParallelRMSNorm(kv_size_,
-                                   total_num_kv_heads * head_dim_,
+                                   total_num_kv_heads * head_dim,
                                    num_kv_head_replicas_,
                                    args.rms_norm_eps(),
                                    parallel_args.tp_group_,
                                    options));
 
   const int64_t rotary_dim =
-      args.rotary_dim() > 0 ? args.rotary_dim() : args.head_dim();
+      args.rotary_dim() > 0 ? args.rotary_dim() : head_dim;
   const auto inv_freq =
       layer::rotary::compute_inv_freq(rotary_dim, args.rope_theta(), options);
   rotary_emb_ = register_module(
@@ -102,8 +103,7 @@ MiniMaxM2AttentionImpl::MiniMaxM2AttentionImpl(const ModelContext& context) {
                                                /*interleaved=*/false,
                                                options));
   attn_ = register_module(
-      /*name=*/"attn",
-      layer::Attention(num_heads_, head_dim_, scaling_, num_kv_heads_));
+      /*name=*/"attn", layer::Attention(num_heads_, num_kv_heads_));
 }
 
 torch::Tensor MiniMaxM2AttentionImpl::forward(
@@ -111,10 +111,9 @@ torch::Tensor MiniMaxM2AttentionImpl::forward(
     const torch::Tensor& hidden_states,
     const layer::AttentionMetadata& attn_metadata,
     KVCache& kv_cache) {
-  if (attn_metadata.is_dummy) {
+  if (!attn_metadata.has_query_tokens()) {
     return torch::zeros_like(hidden_states);
   }
-
   auto qkv = qkv_proj_->forward(hidden_states);
   auto q = qkv.slice(/*dim=*/-1, 0, q_size_);
   auto k = qkv.slice(/*dim=*/-1, q_size_, q_size_ + kv_size_);
@@ -123,9 +122,10 @@ torch::Tensor MiniMaxM2AttentionImpl::forward(
   const int64_t num_tokens = q.size(0);
   std::tie(q, k) = forward_qk_rms_norm(q_norm_tp_, k_norm_tp_, q, k);
 
-  auto q_heads = q.view({num_tokens, num_heads_, head_dim_});
-  auto k_heads = k.view({num_tokens, num_kv_heads_, head_dim_});
-  auto v_heads = v.view({num_tokens, num_kv_heads_, head_dim_});
+  auto q_heads = q.view({num_tokens, num_heads_, -1});
+  const int64_t head_dim = q_heads.size(/*dim=*/-1);
+  auto k_heads = k.view({num_tokens, num_kv_heads_, head_dim});
+  auto v_heads = v.view({num_tokens, num_kv_heads_, head_dim});
 
   std::tie(q_heads, k_heads) =
       rotary_emb_->forward(q_heads, k_heads, positions);
@@ -133,8 +133,7 @@ torch::Tensor MiniMaxM2AttentionImpl::forward(
   auto q_flat = q_heads.reshape({num_tokens, q_size_}).contiguous();
   auto k_flat = k_heads.reshape({num_tokens, kv_size_}).contiguous();
   auto v_flat = v_heads.reshape({num_tokens, kv_size_}).contiguous();
-  auto out = std::get<0>(
-      attn_->forward(attn_metadata, q_flat, k_flat, v_flat, kv_cache));
+  auto out = attn_->forward(attn_metadata, q_flat, k_flat, v_flat, kv_cache);
   return o_proj_->forward(out);
 }
 

@@ -175,7 +175,7 @@ patch.__enter__()
         auto load = std::make_shared<TestLoadSynchronizer>(ready);
         ModelParams storage;
         storage.attn_metadata = std::make_shared<layer::AttentionMetadata>();
-        storage.attn_metadata->use_ragged_kv_ = true;
+        storage.meta.batch_forward_type = BatchForwardType::PREFILL;
         storage.parallel.layer_wise_load_synchronizer = load;
         storage.parallel.layers_per_event = 1;
         storage.enable_graph = graph;

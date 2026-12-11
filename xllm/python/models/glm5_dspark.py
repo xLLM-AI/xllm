@@ -60,11 +60,14 @@ class Glm5DSparkConfig(Qwen3DSparkConfig):
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Glm5DSparkConfig:
-        values: dict[str, Any] = dict(d.get("transformer_layer_config") or {})
-        values.update({key: value for key, value in d.items() if value is not None})
+        values: dict[str, Any] = {
+            key: value
+            for config in (d.get("transformer_layer_config") or {}, d)
+            for key, value in config.items()
+            if key != "head_dim" and value is not None
+        }
         qk_nope_head_dim = int(values.get("qk_nope_head_dim", 192))
         qk_rope_head_dim = int(values.get("qk_rope_head_dim", 64))
-        values["head_dim"] = qk_nope_head_dim + qk_rope_head_dim
         values["n_kv_heads"] = 1
         values.setdefault("tie_word_embeddings", False)
         cfg = super().from_dict(values, parallel_config)
@@ -96,17 +99,22 @@ def _apply_rope(value: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *, in
 
 
 class Glm5DSparkAttention(Attention):
+    is_mla = True
+
     def __init__(self, cfg: Glm5DSparkConfig, layer_id: int, device: torch.device) -> None:
         dtype = cfg.dtype
         heads, _ = mla_head_split(cfg.n_heads, cfg.tp_size)
         super().__init__(
-            heads, 1, cfg.kv_lora_rank + cfg.qk_rope_head_dim, cfg.head_dim**-0.5, 0, layer_id, causal=cfg.causal
+            heads,
+            1,
+            layer_id,
+            causal=cfg.causal,
         )
         self.cfg = cfg
-        self.qk_rope_head_dim = cfg.qk_rope_head_dim
         self.q_a_proj = nn.Linear(cfg.hidden_size, cfg.q_lora_rank, bias=False, dtype=dtype, device=device)
         self.q_a_layernorm = RMSNorm(cfg.q_lora_rank, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.q_b_proj = nn.Linear(cfg.q_lora_rank, heads * cfg.head_dim, bias=False, dtype=dtype, device=device)
+        qk_head_dim = cfg.qk_nope_head_dim + cfg.qk_rope_head_dim
+        self.q_b_proj = nn.Linear(cfg.q_lora_rank, heads * qk_head_dim, bias=False, dtype=dtype, device=device)
         self.kv_a_proj_with_mqa = nn.Linear(
             cfg.hidden_size, cfg.kv_lora_rank + cfg.qk_rope_head_dim, bias=False, dtype=dtype, device=device
         )
@@ -135,7 +143,7 @@ class Glm5DSparkAttention(Attention):
 
     def forward(self, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         query = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(hidden)))
-        query = query.view(hidden.shape[0], self.num_heads, self.cfg.head_dim)
+        query = query.unflatten(-1, (self.num_heads, -1))
         q_nope, q_rope = query.split((self.cfg.qk_nope_head_dim, self.cfg.qk_rope_head_dim), dim=-1)
         key_weight, value_weight = self._kv_weights()
         q_latent = torch.einsum("thd,hdr->thr", q_nope, key_weight)

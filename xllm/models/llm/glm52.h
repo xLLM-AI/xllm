@@ -94,9 +94,7 @@ class Glm52ModelImpl : public Glm5ModelImpl {
 
     auto attention_metadata = std::make_shared<layer::AttentionMetadata>(
         layer::AttentionMetadataBuilder::build(input_params,
-                                               model_args_.enable_mla(),
-                                               /*compute_dtype=*/"half",
-                                               /*attn_mask=*/std::nullopt,
+                                               &model_args_,
                                                /*device=*/std::nullopt));
     attention_metadata->q_seq_lens = copy_to_graph_tensor(
         attention_metadata->q_seq_lens, graph_state->q_seq_lens);
@@ -120,8 +118,9 @@ class Glm52ModelImpl : public Glm5ModelImpl {
 
  protected:
   void prepare_attention_metadata(
-      layer::AttentionMetadata& attn_metadata) const override {
-    if (!kv_shard_layout_.has_value() || attn_metadata.is_dummy ||
+      const ModelParams& input_params) const override {
+    auto& attn_metadata = *input_params.attn_metadata;
+    if (!kv_shard_layout_.has_value() || input_params.meta.num_sequences == 0 ||
         attn_metadata.kv_shard_batch_metadata != nullptr) {
       return;
     }
@@ -132,7 +131,8 @@ class Glm52ModelImpl : public Glm5ModelImpl {
           layer::localize_kv_shard_context_lens(attn_metadata.kv_seq_lens,
                                                 layout);
     }
-    if (attn_metadata.is_prefill()) {
+    const auto forward_type = input_params.meta.batch_forward_type;
+    if (forward_type.is_prefill() && attn_metadata.kv_cu_seq_lens.defined()) {
       std::tie(metadata->prefill_sorted_slots, metadata->prefill_sorted_rows) =
           layer::build_prefill_slot_order(attn_metadata.slot_mapping);
       metadata->prefill_sorted_slots =
@@ -141,7 +141,8 @@ class Glm52ModelImpl : public Glm5ModelImpl {
     // The causal selector is consumed only by DCP prefill paths. Decode graph
     // buckets pad sequence metadata independently of token rows, so building it
     // there is both unnecessary and can produce a non-token-shaped selector.
-    if ((attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill()) &&
+    if ((forward_type.no_decode() || forward_type.is_mixed() ||
+         attn_metadata.max_query_len() > 1) &&
         attn_metadata.q_cu_seq_lens.defined() &&
         attn_metadata.kv_cu_seq_lens.defined() &&
         attn_metadata.block_table.defined() &&

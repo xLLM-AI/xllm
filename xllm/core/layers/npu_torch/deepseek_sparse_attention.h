@@ -22,13 +22,12 @@ limitations under the License.
 
 #include "compressor.h"
 #include "core/kv_cache/storage/kv_cache.h"
+#include "core/layers/common/attention_metadata.h"
 #include "deepseek_v4_indexer.h"
-#include "framework/batch/batch_forward_type.h"
 #include "framework/model/model_args.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/quantization/quant_args.h"
 #include "framework/state_dict/state_dict.h"
-#include "layers/common/attention_metadata.h"
 #include "layers/common/linear.h"
 #include "layers/common/rms_norm.h"
 
@@ -37,21 +36,18 @@ namespace xllm {
 namespace layer {
 
 void build_deepseek_v4_sparse_metadata(
-    DSAMetadata& dsa,
+    const AttentionMetadata& metadata,
     const ModelArgs& args,
     int64_t dp_local_tp_size,
-    bool is_prefill,
     std::optional<int64_t> max_swa_kv_len = std::nullopt);
 
 class DSAttentionImpl : public torch::nn::Module {
  public:
   DSAttentionImpl(const ModelContext& context, int32_t layer_id);
 
-  torch::Tensor forward(const DSAMetadata& attn_metadata,
+  torch::Tensor forward(const AttentionMetadata& metadata,
                         const torch::Tensor& hidden_states,
-                        KVCache& kv_cache,
-                        bool is_prefill,
-                        bool is_chunked_prefill);
+                        KVCache& kv_cache);
 
   // Shared-KV write path: no query attention, no FFN.
   void write_context_kv(const torch::Tensor& hidden_states,
@@ -75,7 +71,6 @@ class DSAttentionImpl : public torch::nn::Module {
   int64_t rope_head_dim_;
   int32_t compress_ratio_;
 
-  double softmax_scale_;
   double eps_ = 1e-6;
   int64_t n_local_groups_;
   int64_t tp_rank_ = 0;

@@ -963,7 +963,7 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
     defined(USE_MUSA)
 #if defined(USE_NPU)
     const auto& meta = params.meta;
-    if (context_.get_model_args().enable_mla() &&
+    if (is_mla_model_type(context_.get_model_args().model_type()) &&
         (meta.batch_forward_type.is_chunked_prefill() ||
          (meta.batch_forward_type.is_decode() && meta.q_max_seq_len > 1))) {
       prepare_mla_prefixcache_inputs(params);

@@ -76,9 +76,7 @@ void FlashAttentionImpl::paged_forward(const AttentionMetadata& attn_metadata,
                              /*value=*/-1);
   }
 
-  const auto& cu_seqlens_q = attn_metadata.qo_indptr.defined()
-                                 ? attn_metadata.qo_indptr
-                                 : attn_metadata.q_cu_seq_lens;
+  const auto& cu_seqlens_q = attn_metadata.q_cu_seq_lens;
   const int32_t max_query_len = static_cast<int32_t>(
       std::max<int64_t>(/*a=*/1, attn_metadata.max_query_len()));
   output.copy_(kernel::dcu::flash_attention_paged_forward(
@@ -89,7 +87,7 @@ void FlashAttentionImpl::paged_forward(const AttentionMetadata& attn_metadata,
       kv_seq_lens,
       block_table,
       /*max_seqlen_q=*/max_query_len,
-      /*max_seqlen_k=*/static_cast<int32_t>(attn_metadata.max_seq_len),
+      /*max_seqlen_k=*/static_cast<int32_t>(attn_metadata.max_seq_len()),
       scale_,
       sliding_window_,
       attn_metadata.is_causal && (is_prefill || max_query_len > 1),
@@ -105,7 +103,7 @@ FlashAttentionImpl::forward(const AttentionMetadata& attn_metadata,
                             KVCache& kv_cache) {
   std::optional<torch::Tensor> output_lse = std::nullopt;
 
-  if (attn_metadata.max_seq_len == 0) {
+  if (attn_metadata.max_seq_len() == 0) {
     output = output.view({-1, num_heads_ * head_size_});
     return std::make_tuple(output, output_lse);
   }
@@ -130,7 +128,7 @@ FlashAttentionImpl::forward(const AttentionMetadata& attn_metadata,
         attn_metadata.kv_cu_seq_lens.to(query.device(), /*dtype=*/torch::kInt32)
             .contiguous(),
         attn_metadata.max_query_len(),
-        attn_metadata.max_seq_len,
+        attn_metadata.max_seq_len(),
         scale_,
         attn_metadata.is_causal));
     output = output.view({-1, num_heads_ * head_size_});

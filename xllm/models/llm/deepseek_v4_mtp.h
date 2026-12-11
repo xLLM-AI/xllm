@@ -211,11 +211,15 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     const bool is_empty_dp_rank = input_params.meta.num_sequences == 0 ||
                                   is_graph_empty_dp_rank || !tokens.defined() ||
                                   tokens.numel() == 0;
-    if (is_empty_dp_rank && !acl_graph_forward) {
+    const bool skip_local_attention = is_empty_dp_rank && !acl_graph_forward;
+    if (skip_local_attention) {
       tokens = torch::tensor(
           {0}, torch::TensorOptions().dtype(torch::kInt32).device(device_));
       positions = torch::tensor(
           {0}, torch::TensorOptions().dtype(torch::kInt32).device(device_));
+    } else if (input_params.attn_metadata) {
+      CHECK(input_params.attn_metadata->dsa_metadata)
+          << "DeepSeek V4 MTP requires DSA metadata for attention";
     }
 
     torch::Tensor previous_hidden_states =
@@ -231,9 +235,6 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     const torch::Device runtime_device = hidden_states.device();
 
     auto modified_input_params = input_params.clone();
-    if (is_empty_dp_rank && !acl_graph_forward) {
-      fill_empty_dp_rank_input_params(modified_input_params);
-    }
 
     if (acl_graph_forward) {
       CHECK(tokens.defined() && tokens.device() == runtime_device)
@@ -255,21 +256,27 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     auto& dp_token_nums = modified_input_params.parallel.dp_global_token_nums;
     std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
 
-    if (!modified_input_params.attn_metadata) {
+    if (skip_local_attention) {
+      modified_input_params.attn_metadata =
+          std::make_shared<layer::AttentionMetadata>(
+              AttentionHostInput{.q_cu_seq_lens = {0}});
+    } else if (!modified_input_params.attn_metadata) {
       modified_input_params.attn_metadata =
           build_attention_metadata_for_forward(positions,
                                                modified_input_params);
     }
 
-    if (modified_input_params.attn_metadata &&
-        modified_input_params.attn_metadata->dsa_metadata) {
+    if (modified_input_params.attn_metadata->dsa_metadata) {
       auto& dsa = *(modified_input_params.attn_metadata->dsa_metadata);
       const bool graph_metadata_ready = acl_graph_forward &&
                                         dsa.packed_metadata_buffer.defined() &&
                                         dsa.start_pos.defined();
       if (graph_metadata_ready) {
         build_dsa_rope_metadata(dsa);
-        build_precomputed_metadata(dsa, modified_input_params);
+        layer::build_deepseek_v4_sparse_metadata(
+            *modified_input_params.attn_metadata,
+            model_args_,
+            dp_local_tp_size_);
       }
     }
 
@@ -323,7 +330,9 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     torch::Tensor aux_hidden_states;
     for (size_t i = 0; i < mtp_layers_.size(); ++i) {
       const int32_t layer_id = static_cast<int32_t>(i);
-      prepare_for_layer(*modified_input_params.attn_metadata, layer_id);
+      if (modified_input_params.attn_metadata->dsa_metadata) {
+        prepare_for_layer(*modified_input_params.attn_metadata, layer_id);
+      }
       if (cp_ctx.enabled()) {
         // prepare_for_layer just picked the localized table for this ratio;
         // pair it with the global table of the same ratio for the KV path.
@@ -410,7 +419,6 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
         dsa, persistent, positions.device());
     prepare_for_forward(*attn_metadata,
                         positions.device(),
-                        modified_input_params,
                         /*pack_metadata=*/false,
                         /*build_rope=*/false);
     dsa.start_pos = DeepseekV4ModelImpl::copy_to_persistent_tensor(
@@ -473,12 +481,13 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     params.meta.batch_forward_type = BatchForwardType::DECODE;
     params.attention.host.kv_seq_lens = {1};
     params.attention.host.q_seq_lens = {1};
-    params.attention.host.q_cu_seq_lens = {1};
+    params.attention.host.q_cu_seq_lens = {0, 1};
     params.attention.device.kv_seq_lens =
         torch::tensor(params.attention.host.kv_seq_lens, cpu_int_options);
     params.attention.device.q_seq_lens =
         torch::tensor(params.attention.host.q_seq_lens, cpu_int_options);
-    params.attention.device.q_cu_seq_lens = torch::tensor({1}, cpu_int_options);
+    params.attention.device.q_cu_seq_lens =
+        torch::tensor(params.attention.host.q_cu_seq_lens, cpu_int_options);
     params.attention.device.kv_cache_tokens_nums =
         torch::tensor({1}, cpu_int_options);
     params.attention.host.kv_cache_tokens_nums = {1};
@@ -510,15 +519,13 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
         layer::DSAMetadataBuilder::build(
             modified_input_params, positions, caches_info_, group_infos_));
     if (attn_metadata->dsa_metadata) {
-      prepare_for_forward(
-          *attn_metadata, positions.device(), modified_input_params);
+      prepare_for_forward(*attn_metadata, positions.device());
     }
     return attn_metadata;
   }
 
   void prepare_for_forward(layer::AttentionMetadata& attn_metadata,
                            const torch::Device& runtime_device,
-                           const ModelParams& input_params,
                            bool pack_metadata = true,
                            bool build_rope = true) const {
     CHECK(attn_metadata.dsa_metadata)
@@ -542,7 +549,8 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
           (dsa.actual_seq_lengths_kv - dsa.seq_lens_q).to(torch::kInt32);
     }
 
-    build_precomputed_metadata(dsa, input_params);
+    layer::build_deepseek_v4_sparse_metadata(
+        attn_metadata, model_args_, dp_local_tp_size_);
   }
 
   // Draft-side twin of DeepseekV4ModelImpl::rebuild_cp_local_query_metadata:
@@ -571,20 +579,14 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     // It must not be recomputed after this point either, since both fields it
     // derives from are localized above.
 
-    build_precomputed_metadata(dsa, params);
+    layer::build_deepseek_v4_sparse_metadata(
+        *params.attn_metadata, model_args_, dp_local_tp_size_);
   }
 
   void build_dsa_rope_metadata(layer::DSAMetadata& dsa) const {
     if (dsa_rotary_embedding_) {
       xllm::build_dsa_rope_metadata(*dsa_rotary_embedding_, dsa);
     }
-  }
-
-  void build_precomputed_metadata(layer::DSAMetadata& dsa,
-                                  const ModelParams& params) const {
-    const bool is_prefill = params.meta.q_max_seq_len > 1;
-    layer::build_deepseek_v4_sparse_metadata(
-        dsa, model_args_, dp_local_tp_size_, is_prefill);
   }
 
   void prepare_for_layer(layer::AttentionMetadata& attn_metadata,

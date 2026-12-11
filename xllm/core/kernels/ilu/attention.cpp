@@ -14,6 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cmath>
+
+#include "core/layers/common/attention_metadata.h"
 #include "ilu_ops_api.h"
 #include "ixinfer.h"
 #include "utils.h"
@@ -45,78 +48,66 @@ void reshape_paged_cache(torch::Tensor& key,
                                 value_token_stride);
 }
 
-void batch_prefill(torch::Tensor& query,
-                   const torch::Tensor& key,
-                   const std::optional<torch::Tensor>& value,
-                   torch::Tensor& output,
-                   const std::optional<torch::Tensor>& q_cu_seq_lens,
-                   const std::optional<torch::Tensor>& kv_cu_seq_lens,
-                   const torch::Tensor& block_tables,
-                   int64_t max_query_len,
-                   int64_t max_seq_len,
-                   float scale,
-                   bool is_causal,
-                   int64_t sliding_window) {
-  auto q_cu_seq_lens_ = q_cu_seq_lens.value_or(torch::Tensor());
-  auto kv_cu_seq_lens_ = kv_cu_seq_lens.value_or(torch::Tensor());
-  auto block_tables_ = block_tables;
-  auto key_ = key;
-  auto value_ = value.value();
-  std::optional<torch::Tensor> output_lse;
-  infer::ixinfer_flash_attn_unpad_with_block_tables(
-      query,
-      key_,
-      value_,
-      output,
-      block_tables_,
-      q_cu_seq_lens_,
-      kv_cu_seq_lens_,
-      max_query_len,
-      max_seq_len,
-      is_causal,
-      /*window_left=*/sliding_window - 1,
-      /*window_right=*/is_causal ? 0 : -1,
-      static_cast<double>(scale),
-      /*softcap=*/0.0,
-      /*sqrt_alibi=*/false,
-      /*alibi_slopes=*/std::nullopt,
-      /*sinks=*/std::nullopt,
-      output_lse);
-}
+torch::Tensor attention_forward(const layer::AttentionMetadata& attn_metadata,
+                                torch::Tensor& query,
+                                const torch::Tensor& k_cache,
+                                const torch::Tensor& v_cache) {
+  auto output = torch::empty(query.sizes(), query.options());
+  const float scale = std::sqrt(1.0f / query.size(/*dim=*/-1));
+  const int64_t max_query_len = attn_metadata.max_query_len();
+  const auto sliding_window = attn_metadata.sliding_window();
+  auto block_table = attn_metadata.block_table;
+  auto key = k_cache;
+  auto value = v_cache;
+  if (attn_metadata.queries_are_ragged() || max_query_len > 1) {
+    auto query_offsets = attn_metadata.q_cu_seq_lens;
+    auto kv_offsets = attn_metadata.kv_cu_seq_lens;
+    std::optional<torch::Tensor> output_lse;
+    infer::ixinfer_flash_attn_unpad_with_block_tables(
+        query,
+        key,
+        value,
+        output,
+        block_table,
+        query_offsets,
+        kv_offsets,
+        max_query_len,
+        attn_metadata.max_seq_len(),
+        attn_metadata.is_causal,
+        /*window_left=*/sliding_window - 1,
+        /*window_right=*/attn_metadata.is_causal ? int64_t{0} : int64_t{-1},
+        static_cast<double>(scale),
+        /*softcap=*/0.0,
+        /*sqrt_alibi=*/false,
+        /*alibi_slopes=*/std::nullopt,
+        /*sinks=*/std::nullopt,
+        output_lse);
+    return output;
+  }
 
-void batch_decode(torch::Tensor& query,
-                  const torch::Tensor& k_cache,
-                  torch::Tensor& output,
-                  const torch::Tensor& block_table,
-                  const torch::Tensor& seq_lens,
-                  const std::optional<torch::Tensor>& v_cache,
-                  float scale,
-                  bool is_causal,
-                  int64_t sliding_window) {
-  auto v_cache_ = v_cache.value_or(torch::Tensor());
+  query = query.contiguous();
   const int64_t page_block_size = k_cache.size(/*dim=*/2);
-  auto block_table_ = block_table;
-  auto k_cache_ = k_cache;
-  auto seq_lens_ = seq_lens;
+  auto seq_lens = attn_metadata.kv_seq_lens;
   infer::xllm_paged_attention(
       output,
       query,
-      k_cache_,
-      v_cache_,
+      key,
+      value,
       k_cache.size(/*dim=*/1),
       scale,
-      block_table_,
-      seq_lens_,
+      block_table,
+      seq_lens,
       page_block_size,
       /*max_context_len=*/block_table.size(/*dim=*/-1) * page_block_size,
       /*alibi_slopes=*/std::nullopt,
-      is_causal,
+      /*is_causal=*/false,
       /*window_left=*/static_cast<int32_t>(sliding_window - 1),
-      /*window_right=*/is_causal ? 0 : -1,
+      /*window_right=*/-1,
       /*softcap=*/0.0,
       /*enable_cuda_graph=*/false,
       /*use_sqrt_alibi=*/false,
       /*sinks=*/std::nullopt);
+  return output;
 }
 
 }  // namespace xllm::kernel::ilu

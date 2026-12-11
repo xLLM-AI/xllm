@@ -35,50 +35,22 @@ namespace xllm::layer::v32_cp {
 
 using PaddedGatherHandle = xllm::parallel_state::GatherAsyncCtx;
 
-inline torch::Tensor make_cp_prefix(const std::vector<int32_t>& seq_lens,
-                                    const torch::TensorOptions& options) {
-  std::vector<int32_t> cu_lens = {0};
-  cu_lens.reserve(seq_lens.size() + 1);
-  int32_t token_num = 0;
-  for (int32_t seq_len : seq_lens) {
-    token_num += seq_len;
-    cu_lens.push_back(token_num);
-  }
-  return torch::tensor(cu_lens, options);
-}
-
 inline AttentionMetadata build_local_prefill_attention_metadata(
     const AttentionMetadata& base_attn_metadata,
     const std::vector<v32_cp::DeepseekV32CPSegment>& segments) {
-  const auto int32_options =
-      torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU);
-  std::vector<int32_t> seg_q_tokens;
+  std::vector<int32_t> q_offsets = {0};
+  q_offsets.reserve(segments.size() + 1);
   std::vector<int32_t> seg_suffix_k_lens;
-  seg_q_tokens.reserve(segments.size());
   seg_suffix_k_lens.reserve(segments.size());
 
-  int32_t max_seq_len = 0;
   for (const auto& segment : segments) {
     CHECK_LE(segment.suffix_k_len, segment.ctx_k_len)
         << "deepseek_v32 context parallel expects suffix_k_len <= ctx_k_len.";
-    seg_q_tokens.push_back(segment.q_tokens);
+    q_offsets.push_back(q_offsets.back() + segment.q_tokens);
     seg_suffix_k_lens.push_back(segment.suffix_k_len);
-    max_seq_len = std::max(max_seq_len, segment.suffix_k_len);
   }
 
-  AttentionMetadata local_attn_metadata = base_attn_metadata;
-  const torch::Device device = base_attn_metadata.q_cu_seq_lens.device();
-  local_attn_metadata.q_cu_seq_lens =
-      make_cp_prefix(seg_q_tokens, int32_options).to(device);
-  local_attn_metadata.kv_cu_seq_lens =
-      make_cp_prefix(seg_suffix_k_lens, int32_options).to(device);
-  // Local CP metadata stays on the live suffix view. Cached prefix tokens are
-  // addressed later through seg_ctx_lens + block_table in the indexer path.
-  local_attn_metadata.kv_seq_lens =
-      torch::tensor(seg_suffix_k_lens, int32_options).to(device);
-  local_attn_metadata.set_query_lengths(std::move(seg_q_tokens));
-  local_attn_metadata.max_seq_len = max_seq_len;
-  return local_attn_metadata;
+  return base_attn_metadata.with_local_sequences(q_offsets, seg_suffix_k_lens);
 }
 
 inline std::vector<int32_t> build_seq_offsets(

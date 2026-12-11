@@ -276,7 +276,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache,
     const ModelParams& input_params) {
-  if (attn_metadata.is_dummy) {
+  if (!attn_metadata.has_query_tokens()) {
     return torch::zeros_like(hidden_states);
   }
 
@@ -286,8 +286,8 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
     gathered_hidden_states = gather_sequence(hidden_states, *fc1_context);
   }
   const int64_t original_num_tokens = gathered_hidden_states.size(0);
-  const bool is_any_prefill =
-      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
+  const auto phase = input_params.meta.batch_forward_type;
+  const bool is_any_prefill = phase.no_decode() || phase.is_mixed();
 
   auto split_inputs =
       project_split_inputs(gathered_hidden_states, attn_metadata);
@@ -346,9 +346,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
   CHECK_GT(num_slots, 0) << "GDN cache must contain at least one slot.";
   const int64_t checkpoint_stride = kv_cache.linear_checkpoint_stride();
   const bool checkpointed_decode =
-      checkpoint_stride > 1 && sequence_length > 1 &&
-      input_params.meta.batch_forward_type.is_decode();
-  const auto& query_lengths = attn_metadata.q_seq_lens_vec();
+      checkpoint_stride > 1 && sequence_length > 1 && phase.is_decode();
   const auto& live_slots = input_params.embedding.linear_state_ids;
   CHECK_EQ(static_cast<int64_t>(live_slots.size()), batch_size)
       << "linear_state_ids must be sequence-scoped.";
@@ -382,7 +380,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
         << "MegaGdnMtpDecode supports at most 17 verify tokens.";
     CHECK_EQ(conv_cache.size(1), sequence_length + 2)
         << "MegaGdnMtpDecode requires an S+2 conv history.";
-    CHECK_EQ(static_cast<int64_t>(query_lengths.size()), batch_size)
+    CHECK_EQ(attn_metadata.num_query_requests(), batch_size)
         << "MTP query lengths must be sequence-scoped.";
     const auto& accepted_host = input_params.num_accepted_tokens_host;
     const bool use_default_accepted = accepted_host.empty();
@@ -394,7 +392,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
     accepted_tokens.reserve(batch_size);
     int64_t valid_verify_tokens = 0;
     for (int64_t i = 0; i < batch_size; ++i) {
-      const int32_t query_length = query_lengths[i];
+      const int32_t query_length = attn_metadata.query_length(i);
       CHECK_GT(query_length, 0)
           << "MTP query lengths must be positive, including padded graph rows.";
       CHECK_LE(query_length, sequence_length)
@@ -460,7 +458,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
                             ? std::move(chunk_outputs.front())
                             : torch::cat(chunk_outputs, 0);
   } else if (is_any_prefill) {
-    CHECK_EQ(static_cast<int64_t>(query_lengths.size()), batch_size)
+    CHECK_EQ(attn_metadata.num_query_requests(), batch_size)
         << "prefill query lengths must be sequence-scoped.";
     CHECK_EQ(attn_metadata.q_cu_seq_lens.numel(), batch_size + 1)
         << "prefill cu_seqlens must contain B+1 entries.";
@@ -468,7 +466,9 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
         << "MegaGdnPrefill conv history must be R+2.";
     CHECK_LE(attn_metadata.max_query_len(), sequence_length);
     int64_t num_chunks = 0;
-    for (const int32_t query_length : query_lengths) {
+    for (int64_t request_index = 0; request_index < batch_size;
+         ++request_index) {
+      const int32_t query_length = attn_metadata.query_length(request_index);
       CHECK_GT(query_length, 0) << "prefill query lengths must be positive.";
       num_chunks += util::ceil_div<int64_t>(
           query_length, /*divisor=*/kernel::npu::kMegaGdnChunkSize);
@@ -511,7 +511,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
         indices.ssm_write, KVCacheTensorRole::SSM);
     params.ssm_cache = ssm_cache;
     params.cu_seqlens =
-        attn_metadata.q_cu_seq_lens.to(torch::kInt).contiguous();
+        attn_metadata.q_cu_seq_lens.to(/*dtype=*/torch::kInt).contiguous();
     params.norm_weight = contiguous_norm_weight;
     params.num_matrices = num_chunks * local_value_heads;
     std::tie(fused_norm_output, std::ignore, std::ignore) =

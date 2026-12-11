@@ -26,6 +26,9 @@ limitations under the License.
 
 namespace xllm {
 class ProcessGroup;
+namespace layer {
+class AttentionMetadata;
+}  // namespace layer
 }  // namespace xllm
 
 namespace xllm::kernel::npu {
@@ -36,21 +39,11 @@ void reshape_paged_cache(torch::Tensor& key,
                          std::optional<torch::Tensor>& v_cache,
                          const torch::Tensor& slot_mapping);
 
-void batch_prefill(const torch::Tensor& query,
-                   const torch::Tensor& key,
-                   const torch::Tensor& value,
-                   const torch::Tensor& mask,
-                   const torch::Tensor& seq_len,
-                   float scale,
-                   torch::Tensor& output);
-
-void batch_decode(const torch::Tensor& query,
-                  const torch::Tensor& k_cache,
-                  const torch::Tensor& v_cache,
-                  float scale,
-                  const torch::Tensor& block_table,
-                  const torch::Tensor& seq_lens,
-                  torch::Tensor& output);
+torch::Tensor batch_decode(const torch::Tensor& query,
+                           const torch::Tensor& k_cache,
+                           const torch::Tensor& v_cache,
+                           const layer::AttentionMetadata& metadata,
+                           const torch::Tensor* physical_block_table);
 
 void apply_vision_rotary(torch::Tensor& query,
                          torch::Tensor& key,
@@ -65,74 +58,34 @@ void apply_rotary(torch::Tensor& query,
                   const torch::Tensor& sin,
                   const std::string& input_layout);
 
-torch::Tensor npu_packed_bidirectional_attention(
+torch::Tensor npu_packed_bidirectional_attention(const torch::Tensor& query,
+                                                 const torch::Tensor& key,
+                                                 const torch::Tensor& value,
+                                                 int64_t live_sequence_length);
+
+torch::Tensor npu_fused_infer_attention(
     const torch::Tensor& query,
     const torch::Tensor& key,
     const torch::Tensor& value,
-    c10::SymIntArrayRef sequence_ends);
+    const layer::AttentionMetadata& metadata,
+    const torch::Tensor* block_table);
 
-std::tuple<torch::Tensor, torch::Tensor> npu_fused_infer_attention(
+torch::Tensor npu_fused_infer_attention(const torch::Tensor& query,
+                                        const torch::Tensor& key,
+                                        const torch::Tensor& value,
+                                        c10::ArrayRef<int32_t> q_cu_seq_lens);
+
+std::tuple<torch::Tensor, torch::Tensor> dcp_prefill_attention(
     const torch::Tensor& query,
     const torch::Tensor& key,
     const torch::Tensor& value,
-    const std::optional<torch::Tensor>& atten_mask,
-    const std::optional<torch::Tensor>& block_table,
-    const std::vector<int64_t>& actual_seq_lengths,
-    const std::vector<int64_t>& actual_seq_lengths_kv,
-    double scale,
-    bool is_decode,
-    bool softmax_lse_flag = false,
-    bool is_causal = true,
-    int64_t sliding_window = 0);
+    const layer::AttentionMetadata& metadata);
 
-torch::Tensor npu_fused_infer_attention_decode_get_max_workspace(
+std::pair<torch::Tensor, torch::Tensor> dcp_paged_attention(
     const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& value,
-    const torch::Tensor& block_table,
-    const std::vector<int64_t>& actual_seq_lengths,
-    const std::vector<int64_t>& actual_seq_lengths_kv,
-    double scale,
-    bool softmax_lse_flag = false,
-    const torch::Tensor& mask = {},
-    int64_t sliding_window = 0);
-
-void npu_fused_infer_attention_decode_out(
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& value,
-    const torch::Tensor& block_table,
-    const std::vector<int64_t>& actual_seq_lengths,
-    const std::vector<int64_t>& actual_seq_lengths_kv,
-    double scale,
-    const torch::Tensor& workspace,
-    torch::Tensor& output,
-    torch::Tensor& softmax_lse,
-    const torch::Tensor& mask = {},
-    int64_t sliding_window = 0);
-
-void npu_fused_infer_attention_decode_out_cached(
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& value,
-    const torch::Tensor& block_table,
-    const std::vector<int64_t>& actual_seq_lengths,
-    const std::vector<int64_t>& actual_seq_lengths_kv,
-    double scale,
-    torch::Tensor& output);
-
-// Custom batch decode for ACL graph execution
-// This variant uses CustomPagedAttention to avoid .to(kCPU) operations
-// that break ACL graph capture
-void batch_decode_acl_graph(const torch::Tensor& query,
-                            const torch::Tensor& k_cache,
-                            const torch::Tensor& v_cache,
-                            float scale,
-                            const torch::Tensor& block_table,
-                            const torch::Tensor& seq_lens,
-                            const torch::Tensor& tiling_data,
-                            const torch::Tensor& mask,
-                            torch::Tensor& output);
+    const torch::Tensor& key_cache,
+    const torch::Tensor& value_cache,
+    const layer::AttentionMetadata& metadata);
 
 torch::Tensor matmul(const torch::Tensor& a,
                      const torch::Tensor& b,

@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/common/metrics.h"
 #include "core/common/types.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
@@ -393,7 +394,7 @@ std::shared_ptr<layer::AttentionMetadata> CudaGraphPersistentParam::update(
       << ", dst slice shape=" << slice_persistent_block_tables.sizes();
   slice_persistent_block_tables.copy_(params.attention.device.block_tables,
                                       /*non_blocking=*/true);
-  if (!attn_metadata->is_prefill() || args_.enable_mla()) {
+  if (!attn_metadata->is_prefill() || is_mla_model_type(args_.model_type())) {
     attn_metadata->block_table = slice_persistent_block_tables;
   }
 
@@ -423,7 +424,9 @@ std::shared_ptr<layer::AttentionMetadata> CudaGraphPersistentParam::update(
   }
 
   constexpr auto dtype = kGraphAttentionCacheDtype;
-  const int32_t head_dim = args_.head_dim();
+  const int32_t head_dim = args_.head_dim() != 0
+                               ? args_.head_dim()
+                               : args_.hidden_size() / args_.n_heads();
   const int64_t tp_size =
       options_.world_size() / std::max(options_.dp_size(), 1);
   const int64_t n_heads = args_.n_heads() / std::max(tp_size, int64_t{1});
@@ -438,13 +441,11 @@ std::shared_ptr<layer::AttentionMetadata> CudaGraphPersistentParam::update(
 
   attn_metadata->slot_mapping = persistent_new_cache_slots(padded_num_tokens);
   if (is_decode) {
-    const auto query_offsets =
+    attn_metadata->q_cu_seq_lens =
         graph_decode_query_offsets(persistent_decode_qo_indptr_,
                                    grouped_decode_qo_indptr_,
                                    padded_num_tokens,
                                    metadata_batch);
-    attn_metadata->q_cu_seq_lens = query_offsets;
-    attn_metadata->qo_indptr = query_offsets;
   }
   if (use_llm_decode_fast_path) {
     attn_metadata->kv_cu_seq_lens = kv_seq_lens_.slice(
@@ -522,9 +523,6 @@ std::shared_ptr<layer::AttentionMetadata> CudaGraphPersistentParam::update(
     attn_metadata->paged_kv_indices = persistent_paged_kv_indices_;
     attn_metadata->paged_kv_last_page_len =
         persistent_paged_kv_last_page_len(metadata_batch);
-    if (!is_decode) {
-      attn_metadata->qo_indptr = attn_metadata->q_cu_seq_lens;
-    }
   }
   {
     attn_metadata->plan_info->layer_id = 0;

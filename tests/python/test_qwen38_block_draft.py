@@ -238,9 +238,8 @@ def _gdn_input_batch(scheduled: tuple[int, ...]) -> InputBatch:
     )
 
 
-@pytest.mark.parametrize("end_only", [False, True])
-def test_prefill_accepts_native_slot_cumulative_ends(end_only: bool) -> None:
-    ends = [2, 5] if end_only else [0, 2, 5]
+def test_prefill_reuses_native_query_offsets() -> None:
+    ends = [0, 2, 5]
     metadata = SimpleNamespace(
         slot_mapping=torch.arange(5, dtype=torch.int32),
         linear_state_indices=torch.tensor([1, 2], dtype=torch.int32),
@@ -257,10 +256,9 @@ def test_prefill_accepts_native_slot_cumulative_ends(end_only: bool) -> None:
     actual = _verify_builder().build(_gdn_input_batch((2, 3)), metadata)
     assert isinstance(actual, GdnPrefillMetadata)
     torch.testing.assert_close(actual.cu_seqlens, torch.tensor([0, 2, 5], dtype=torch.int32))
-    if end_only:
-        metadata.q_cu_seq_lens[0] = 1
-        with pytest.raises(ValueError, match="do not match host"):
-            _verify_builder().build(_gdn_input_batch((2, 3)), metadata)
+    metadata.q_cu_seq_lens[0] = 1
+    with pytest.raises(ValueError, match="do not match host"):
+        _verify_builder().build(_gdn_input_batch((2, 3)), metadata)
 
 
 def test_verify_metadata_keeps_previous_accepted_checkpoint() -> None:

@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 class Attention(nn.Module):
     """Thin attention layer that dispatches to the current backend."""
 
+    is_mla: bool = False
+
     # Specialized graph backends must opt in explicitly; a tensor shape
     # shared by unrelated models is not a model capability.
     supports_cp_nope_prefill: bool = False
@@ -41,20 +43,16 @@ class Attention(nn.Module):
         self,
         num_heads: int,
         num_kv_heads: int,
-        head_dim: int,
-        scale: float,
-        sliding_window: int,
         layer_id: int,
         causal: bool = True,
+        sliding_window: int = 0,
     ) -> None:
         super().__init__()
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
-        self.head_dim = head_dim
-        self.scale = scale
-        self.sliding_window = sliding_window
         self.layer_id = layer_id
         self.causal = causal
+        self.sliding_window = sliding_window
 
     def forward(
         self,
@@ -62,5 +60,4 @@ class Attention(nn.Module):
         k: torch.Tensor,
         v: torch.Tensor,
     ) -> torch.Tensor:
-        backend = get_forward_context().attention_backend
-        return backend.execute(q, k, v, self)
+        return get_forward_context().attention_backend.execute(q, k, v, self)

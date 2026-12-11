@@ -92,7 +92,6 @@ TORCH_MODULE(Qwen3_5ForCausalLM);
   LOAD_ARG_TEXT_OR_ROOT(bos_token_id, "bos_token_id", 151643);                 \
   LOAD_ARG_TEXT_OR_ROOT(decoder_sparse_step, "decoder_sparse_step", 1);        \
   LOAD_ARG_TEXT_OR_ROOT(eos_token_id, "eos_token_id", 151645);                 \
-  LOAD_ARG_TEXT_OR_ROOT(head_dim, "head_dim", 256);                            \
   LOAD_ARG_TEXT_OR_ROOT(hidden_act, "hidden_act", "silu");                     \
   LOAD_ARG_TEXT_OR_ROOT(hidden_size, "hidden_size", 2048);                     \
   LOAD_ARG_TEXT_OR_ROOT(initializer_range, "initializer_range", 0.02f);        \
@@ -105,6 +104,10 @@ TORCH_MODULE(Qwen3_5ForCausalLM);
                         default_moe_intermediate_size);                        \
   LOAD_ARG_TEXT_OR_ROOT(norm_topk_prob, "norm_topk_prob", true);               \
   LOAD_ARG_TEXT_OR_ROOT(n_heads, "num_attention_heads", 16);                   \
+  LOAD_ARG_OR_FUNC(head_dim, /*json_name=*/"head_dim", [&] {                   \
+    return json.value_or<int64_t>(/*key=*/"text_config.head_dim",              \
+                                  /*default_value=*/256);                      \
+  });                                                                          \
   LOAD_ARG_TEXT_OR_ROOT(num_experts, "num_experts", default_num_experts);      \
   LOAD_ARG_TEXT_OR_ROOT(num_experts_per_tok,                                   \
                         "num_experts_per_tok",                                 \

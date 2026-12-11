@@ -35,21 +35,6 @@ if TYPE_CHECKING:
     from xllm.python.models.deepseek_v32 import W8A8AttentionLinear
 
 
-def _indexer_out(select):
-    """Preserve the caller-owned indices and BF16 values kernel contract."""
-
-    def write(*args):
-        indices, values = args[-2:]
-        assert indices.dtype == torch.int32
-        assert values.dtype == torch.bfloat16
-        assert values.shape == indices.shape
-        indices.copy_(select(*args[:-2]))
-        values.zero_()
-        return indices
-
-    return write
-
-
 def _three_token_plan(rank: int) -> CpContext:
     shard = [0, -1] if rank == 0 else [1, 2]
     q_ends = [1] if rank == 0 else [1, 2]
@@ -103,7 +88,7 @@ def _indexer() -> glm5_2.Glm52Indexer:
 def _backend_and_metadata(
     quantized: bool, num_blocks: int = 2
 ) -> tuple[NpuPagedAttentionBackend, SimpleNamespace, LayerCache]:
-    backend = NpuPagedAttentionBackend(1, 1, 2, 1.0, 0, True, torch.device("cpu"), torch.float32)
+    backend = NpuPagedAttentionBackend(1, 1, True, torch.device("cpu"), torch.float32, mla_scale=2**-0.5)
     cache = LayerCache(
         key=torch.zeros(num_blocks, 2, 1, 2),
         value=torch.zeros(num_blocks, 2, 1, 2),
@@ -188,7 +173,7 @@ def test_empty_query_rank_still_populates_index_cache(quantized: bool) -> None:
         assert local.shape == (2, 2)
         return local.new_tensor([[5, 7], [5, 7], [5, 7], [5, 7]])
 
-    def select(*_args: object) -> torch.Tensor:
+    def select(*_args: object, **_kwargs: object) -> torch.Tensor:
         raise AssertionError("empty-query ranks must not launch a lightning indexer")
 
     context = ForwardContext(backend, torch.device("cpu"), metadata, [cache], cp_context=plan)
@@ -199,7 +184,7 @@ def test_empty_query_rank_still_populates_index_cache(quantized: bool) -> None:
         patch.object(glm5_2.kernels, "dynamic_quant", side_effect=_dynamic_quant, create=True),
         patch.object(glm5_2.kernels, "scatter_nd_update", side_effect=_scatter, create=True),
         patch.object(glm5_2.kernels, "quant_lightning_indexer", side_effect=select, create=True),
-        patch.object(glm5_2.kernels, "lightning_indexer_out", side_effect=_indexer_out(select), create=True),
+        patch.object(glm5_2.kernels, "lightning_indexer", side_effect=select, create=True),
         patch("xllm.python.model_executor.cp_utils.distributed.all_gather", side_effect=all_gather, create=True),
     ):
         backend.prepare(metadata)
@@ -305,10 +290,12 @@ def test_cp_indexer_preserves_query_segments_and_cache_order(packed: bool, rank:
         assert args[:3] == (64, 1, 2)
         assert args[3].tolist() == list(range(1, len(owned_tokens) + 1))
         assert args[4].tolist() == lengths
-        assert args[5:] == (1, max(lengths), 1, 1)
+        assert args[5:] == (1, 1)
         return torch.empty(0, dtype=torch.int32)
 
-    def select(query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, *args: object) -> torch.Tensor:
+    def select(
+        query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, *args: object, **_kwargs: object
+    ) -> torch.Tensor:
         q_ends, kv_lengths, blocks = args[3:6] if quantized else args[:3]
         assert weights.shape[0] == len(owned_tokens)
         assert q_ends.tolist() == list(range(1, len(owned_tokens) + 1))
@@ -327,8 +314,8 @@ def test_cp_indexer_preserves_query_segments_and_cache_order(packed: bool, rank:
         patch.object(glm5_2.kernels, "quant_lightning_indexer_metadata", side_effect=indexer_metadata, create=True),
         patch.object(
             glm5_2.kernels,
-            "quant_lightning_indexer" if quantized else "lightning_indexer_out",
-            side_effect=select if quantized else _indexer_out(select),
+            "quant_lightning_indexer" if quantized else "lightning_indexer",
+            side_effect=select,
             create=True,
         ),
         patch("xllm.python.model_executor.cp_utils.distributed.all_gather", side_effect=all_gather, create=True),
@@ -407,7 +394,7 @@ def test_indexer_invalidates_fused_projection_after_state_dict_load(indexer: glm
 
     hidden = torch.ones((1, indexer.wk.in_features))
     key, weights = indexer._project_k_and_weights(hidden)
-    torch.testing.assert_close(key, torch.full((1, indexer.head_dim), 6.0))
+    torch.testing.assert_close(key, torch.full((1, indexer.wk.out_features), 6.0))
     torch.testing.assert_close(weights, torch.full((1, indexer.n_head), 9.0))
 
 
@@ -426,16 +413,14 @@ def test_interleaved_indexer_rope_uses_inplace_partial_kernel() -> None:
     value = torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]])
     cos = torch.tensor([[[[2.0, 2.0]]], [[[3.0, 3.0]]]])
     sin = torch.tensor([[[[1.0, 1.0]]], [[[1.0, 1.0]]]])
-    calls: list[tuple[torch.Size, torch.Size, torch.Size, int, int]] = []
+    calls: list[tuple[torch.Size, torch.Size, torch.Size]] = []
 
     def inplace_rope(
         tensor: torch.Tensor,
         cosine: torch.Tensor,
         sine: torch.Tensor,
-        start: int,
-        dim: int,
     ) -> torch.Tensor:
-        calls.append((tensor.shape, cosine.shape, sine.shape, start, dim))
+        calls.append((tensor.shape, cosine.shape, sine.shape))
         first = tensor[..., 0].clone()
         second = tensor[..., 1].clone()
         cosine = cosine[:, 0].unsqueeze(1)
@@ -455,7 +440,7 @@ def test_interleaved_indexer_rope_uses_inplace_partial_kernel() -> None:
         output = indexer._apply_interleaved_rope(value, (cos, sin))
 
     assert output.data_ptr() == value.data_ptr()
-    assert calls == [((2, 1, 4), (2, 2), (2, 2), 0, 2)]
+    assert calls == [((2, 1, 4), (2, 2), (2, 2))]
     torch.testing.assert_close(output[:, :2], torch.tensor([[0.0, 5.0], [9.0, 23.0]]))
 
 
@@ -490,12 +475,12 @@ def test_indexer_consumes_explicit_distinct_query_and_key_cos_sin(multi_stream: 
     query_cos_sin = (torch.full((1, 1, 1, 2), 2.0), torch.full((1, 1, 1, 2), 3.0))
     key_cos_sin = (torch.full((1, 1, 1, 2), 4.0), torch.full((1, 1, 1, 2), 5.0))
 
-    def partial_rope(value: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, start: int, dim: int) -> None:
+    def partial_rope(value: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> None:
         first, second = value[..., 0].clone(), value[..., 1].clone()
         value[..., 0] = first * cos[:, :1] - second * sin[:, :1]
         value[..., 1] = second * cos[:, :1] + first * sin[:, :1]
 
-    def select(query: torch.Tensor, *_args: object) -> torch.Tensor:
+    def select(query: torch.Tensor, *_args: object, **_kwargs: object) -> torch.Tensor:
         torch.testing.assert_close(query, torch.tensor([[[1.0, 8.0, 6.0, 7.0]]]))
         return torch.zeros(1, 1, 1, dtype=torch.int32)
 
@@ -513,8 +498,8 @@ def test_indexer_consumes_explicit_distinct_query_and_key_cos_sin(multi_stream: 
         forward_context(ForwardContext(None, torch.device("cpu"), None, [], execution_state=None)),
         patch.object(
             glm5_2.kernels,
-            "lightning_indexer_out",
-            side_effect=_indexer_out(select),
+            "lightning_indexer",
+            side_effect=select,
             create=True,
         ),
     ):

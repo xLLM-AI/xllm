@@ -19,7 +19,6 @@ limitations under the License.
 #include <torch/torch.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
-#include <cmath>
 #include <cstdlib>
 #include <deque>
 #include <memory>
@@ -100,7 +99,6 @@ constexpr int64_t kBlockSize = 128;
 constexpr int64_t kAttentionNumHeads = 16;
 constexpr int64_t kAttentionNumKvHeads = 1;
 constexpr int64_t kAttentionHeadDim = kHiddenSize / kAttentionNumHeads;
-const double kAttentionScale = 1.0 / std::sqrt(kAttentionHeadDim);
 
 constexpr torch::ScalarType kDtype = torch::kFloat16;
 
@@ -118,11 +116,10 @@ class MirroredDcpProcessGroup final : public ProcessGroup {
 
 class HybridConv1dMockLM final : public CausalLM {
  public:
-  HybridConv1dMockLM(const ModelArgs& /*args*/,
-                     const torch::Device& device,
-                     bool enable_fia_decode = true,
-                     int32_t attention_repetitions = 1,
-                     ProcessGroup* dcp_group = nullptr)
+  explicit HybridConv1dMockLM(const torch::Device& device,
+                              bool enable_fia_decode = true,
+                              int32_t attention_repetitions = 1,
+                              ProcessGroup* dcp_group = nullptr)
       : device_(device),
         attention_repetitions_(attention_repetitions),
         dcp_group_(dcp_group) {
@@ -147,8 +144,6 @@ class HybridConv1dMockLM final : public CausalLM {
 
     attention_ = register_module("attention",
                                  layer::Attention(kAttentionNumHeads,
-                                                  kAttentionHeadDim,
-                                                  kAttentionScale,
                                                   kAttentionNumKvHeads,
                                                   enable_fia_decode,
                                                   dcp_group));
@@ -272,8 +267,7 @@ class HybridConv1dMockLM final : public CausalLM {
            ++attention_index) {
         layer::AttentionMetadata attn_metadata =
             layer::AttentionMetadataBuilder::build(params,
-                                                   /*enable_mla=*/false,
-                                                   /*attn_mask=*/std::nullopt,
+                                                   /*args=*/nullptr,
                                                    device_,
                                                    metadata_build_options);
         torch::Tensor query = hidden.contiguous();
@@ -283,8 +277,8 @@ class HybridConv1dMockLM final : public CausalLM {
                                        kAttentionNumKvHeads * kAttentionHeadDim)
                                 .contiguous();
         torch::Tensor value = key.clone();
-        torch::Tensor attention_output = std::get<0>(
-            attention_->forward(attn_metadata, query, key, value, kv_cache));
+        torch::Tensor attention_output =
+            attention_->forward(attn_metadata, query, key, value, kv_cache);
         hidden = hidden + attention_output.to(hidden.scalar_type());
       }
 
@@ -389,7 +383,7 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
         .acl_graph_decode_batch_size_limit(32);
     options_.max_seqs_per_batch(32);
 
-    model_ = std::make_unique<HybridConv1dMockLM>(model_args_, *device_);
+    model_ = std::make_unique<HybridConv1dMockLM>(*device_);
 
     BlockManager::Options block_options;
     block_options.num_blocks(kNumBlocks).block_size(kBlockSize);
@@ -749,8 +743,7 @@ TEST_F(AclGraphTaskUpdateTest, CaptureReplayVsEagerDecodeBranch) {
 TEST_F(AclGraphTaskUpdateTest, DcpReplayUpdatesZeroShardAcrossBlockBoundary) {
   options_.world_size(2).dp_size(1).node_rank(1);
   MirroredDcpProcessGroup dcp_group(*device_);
-  model_ = std::make_unique<HybridConv1dMockLM>(model_args_,
-                                                *device_,
+  model_ = std::make_unique<HybridConv1dMockLM>(*device_,
                                                 /*enable_fia_decode=*/true,
                                                 /*attention_repetitions=*/1,
                                                 &dcp_group);
@@ -794,8 +787,7 @@ TEST_F(AclGraphTaskUpdateTest, DcpReplayUpdatesZeroShardAcrossBlockBoundary) {
 TEST_F(AclGraphTaskUpdateTest,
        MultipleFiaInvocationsShareWorkspaceWithinBucket) {
   auto shared_workspace_model =
-      std::make_unique<HybridConv1dMockLM>(model_args_,
-                                           *device_,
+      std::make_unique<HybridConv1dMockLM>(*device_,
                                            /*enable_fia_decode=*/true,
                                            /*attention_repetitions=*/2);
   auto batch = create_decode_batch(/*batch_size=*/2);
@@ -836,9 +828,8 @@ TEST_F(AclGraphTaskUpdateTest,
        NonQwenDefaultAttentionKeepsPagedAttentionInEagerAndGraph) {
   ModelArgs non_qwen_args = model_args_;
   non_qwen_args.model_type("minimax_m2");
-  non_qwen_args.dtype("bfloat16");
   auto non_qwen_model = std::make_unique<HybridConv1dMockLM>(
-      non_qwen_args, *device_, /*enable_fia_decode=*/false);
+      *device_, /*enable_fia_decode=*/false);
 
   auto batch = create_decode_batch(/*batch_size=*/2);
   ASSERT_FALSE(batch->empty());
@@ -862,7 +853,7 @@ TEST_F(AclGraphTaskUpdateTest,
 
   EXPECT_TRUE(non_qwen_model->saw_causal_conv_graph_task());
   EXPECT_FALSE(non_qwen_model->saw_fia_graph_task());
-  EXPECT_EQ(eager_out.hidden_states.sizes(), graph_out.hidden_states.sizes());
+  ASSERT_EQ(eager_out.hidden_states.sizes(), graph_out.hidden_states.sizes());
   EXPECT_TRUE(torch::allclose(eager_out.hidden_states.to(torch::kFloat32),
                               graph_out.hidden_states.to(torch::kFloat32),
                               /*rtol=*/1e-2,
@@ -880,7 +871,7 @@ TEST_F(AclGraphTaskUpdateTest, Qwen35RunsGroupedPagedAttentionForVerification) {
   constexpr int32_t kNumSequences = 2;
   constexpr int32_t kNumSpecTokens = 4;
   auto pa_model = std::make_unique<HybridConv1dMockLM>(
-      model_args_, *device_, /*enable_fia_decode=*/false);
+      *device_, /*enable_fia_decode=*/false);
 
   auto batch = create_decode_batch(/*batch_size=*/kNumSequences);
   ASSERT_FALSE(batch->empty());
@@ -1024,8 +1015,8 @@ TEST_F(AclGraphTaskUpdateTest, SpecVerifyReplayWithAndWithoutFia) {
       SCOPED_TRACE("spec_width=" + std::to_string(spec_width));
       options_.num_speculative_tokens(spec_width - 1);
       reset_sequences();
-      auto fia_model = std::make_unique<HybridConv1dMockLM>(
-          graph_args, *device_, enable_fia_decode);
+      auto fia_model =
+          std::make_unique<HybridConv1dMockLM>(*device_, enable_fia_decode);
       auto batch = create_decode_batch(/*batch_size=*/1);
       ASSERT_FALSE(batch->empty());
 

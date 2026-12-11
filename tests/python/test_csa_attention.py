@@ -23,7 +23,7 @@ import pytest
 import torch
 
 from xllm.python import kernels
-from xllm.python.attention import csa_attention as csa_attention_module
+from xllm.python.attention import csa_attention
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.csa_attention import (
     DsaAttentionBackend,
@@ -48,7 +48,6 @@ def _make_backend(**overrides: object) -> DsaAttentionBackend:
         index_topk=512,
         index_n_heads=64,
         index_head_dim=128,
-        rope_head_dim=64,
         device=torch.device("cpu"),
         dtype=torch.bfloat16,
     )
@@ -64,7 +63,6 @@ def test_cache_mappings_match_dsa_cache_order() -> None:
         {
             "cmp_cache_idx": 0,
             "index_cache_idx": 1,
-            "indexer_scale_cache_idx": 7,
             "ori_cache_idx": 2,
             "kv_state_cache_idx": 3,
             "score_state_cache_idx": 4,
@@ -115,7 +113,6 @@ def test_prepare_clamps_target_block_tables_to_draft_groups(monkeypatch) -> None
         index_topk=512,
         index_n_heads=64,
         index_head_dim=128,
-        rope_head_dim=64,
         device=torch.device("cpu"),
         dtype=torch.bfloat16,
     )
@@ -196,7 +193,7 @@ def test_empty_dp_metadata_uses_safe_lengths_and_cache_tables(
 
     dsa = backend._build_dsa_metadata_for_forward(metadata)
 
-    assert dsa.seq_lens.tolist() == [index_topk]
+    assert dsa.actual_seq_lengths_kv.tolist() == [index_topk]
     assert dsa.seq_lens_q.tolist() == [1]
     assert dsa.max_seq_len == index_topk
     assert dsa.max_query_len == 1
@@ -246,7 +243,7 @@ def test_empty_dp_graph_metadata_preserves_bucket_rows(monkeypatch, index_topk: 
     dsa = backend._build_dsa_metadata_for_forward(metadata)
 
     assert tuple(dummy_tables[0].shape) == (4, 1)
-    assert dsa.seq_lens.tolist() == [index_topk] * 4
+    assert dsa.actual_seq_lengths_kv.tolist() == [index_topk] * 4
     assert dsa.seq_lens_q.tolist() == [1, 1, 1, 1]
     assert tuple(dsa.block_tables[0][0].shape) == (4, graph_block_table_cols)
     expected_swa_column = index_topk // 128 - 1
@@ -281,7 +278,7 @@ def test_decode_precomputed_metadata_matches_cpp_contract(monkeypatch) -> None:
 
     def fake_sparse_metadata(**kwargs):
         sparse_calls.append(kwargs)
-        return torch.tensor([kwargs["cmp_ratio"]], dtype=torch.int32)
+        return torch.tensor([kwargs.get("cmp_ratio", 1)], dtype=torch.int32)
 
     def fake_qli_metadata(**kwargs):
         qli_calls.append(kwargs)
@@ -303,7 +300,6 @@ def test_decode_precomputed_metadata_matches_cpp_contract(monkeypatch) -> None:
         actual_seq_lengths_query=torch.tensor([0, 1], dtype=torch.int32),
         actual_seq_lengths_kv=torch.tensor([85], dtype=torch.int32),
         seq_lens_q=torch.tensor([1], dtype=torch.int32),
-        seq_lens=torch.tensor([85], dtype=torch.int32),
         max_query_len=1,
         max_seq_len=85,
     )
@@ -311,19 +307,18 @@ def test_decode_precomputed_metadata_matches_cpp_contract(monkeypatch) -> None:
     backend.bind_kv_caches([LayerCache(key=None, value=None, swa=torch.empty((1, 128, 1, 512)))])
     backend._build_precomputed_metadata(compressed_metadata, SimpleNamespace(is_prefill=False))
 
-    assert [call["cmp_ratio"] for call in sparse_calls] == [1, 4, 128]
-    assert all(call["head_dim"] == 512 for call in sparse_calls)
+    assert [call.get("cmp_ratio", 1) for call in sparse_calls] == [1, 4, 128]
     assert all(call["cu_seqlens_q"].tolist() == [0, 1] for call in sparse_calls)
-    assert all(call["cu_seqlens_ori_kv"].numel() == 0 for call in sparse_calls)
+    assert all(call["cu_seqlens_ori_kv"] is None for call in sparse_calls)
     assert sparse_calls[1]["cmp_topk"] == 512
-    assert qli_calls[0]["actual_seq_lengths_query"].tolist() == [1]
+    assert qli_calls[0]["actual_seq_lengths_query"].tolist() == [0, 1]
     assert qli_calls[0]["actual_seq_lengths_key"].tolist() == [85]
     assert qli_calls[0]["head_dim"] == 128
     assert compressed_metadata.precomputed_metadata_inputs[0] is compressed_metadata.actual_seq_lengths_query
 
 
 def test_forward_rope_state_is_owned_by_each_metadata(monkeypatch) -> None:
-    backend = _make_backend(rope_head_dim=8)
+    backend = _make_backend()
     monkeypatch.setattr(backend, "_move_metadata_to_device", lambda compressed_metadata: None)
     monkeypatch.setattr(
         backend,
@@ -369,7 +364,7 @@ def test_forward_rope_state_is_owned_by_each_metadata(monkeypatch) -> None:
 
 
 def test_cp_localization_keeps_runtime_metadata_read_only(monkeypatch) -> None:
-    backend = _make_backend(rope_head_dim=8)
+    backend = _make_backend()
     backend.bind_kv_caches([LayerCache(key=None, value=None, swa=torch.empty((1, 128, 1, 512)))])
 
     class _ReadOnlyMetadata:
@@ -424,11 +419,9 @@ def test_cp_localization_keeps_runtime_metadata_read_only(monkeypatch) -> None:
     assert dsa.c4_cos is compressor_cos
     torch.testing.assert_close(local_cos, global_cos[:2])
     assert dsa.seq_lens_q.tolist() == [2]
-    assert dsa.seq_lens.tolist() == [6]
+    assert dsa.actual_seq_lengths_kv.tolist() == [6]
     assert len(captured) == 3
     for inputs in captured:
-        assert inputs["max_seqlen_q"] == 2
-        assert inputs["max_seqlen_kv"] == 6
         assert inputs["cu_seqlens_q"].tolist() == [0, 2]
         assert inputs["cu_seqlens_ori_kv"].tolist() == [0, 6]
     assert metadata.q_seq_lens_host.tolist() == [4]
@@ -439,7 +432,7 @@ def test_graph_dsa_refresh_preserves_tensor_addresses() -> None:
     def make_metadata(value: int, seq_rows: int) -> SimpleNamespace:
         query_rope = (torch.full((2, 2), value, dtype=torch.float32),) * 2
         return SimpleNamespace(
-            seq_lens=torch.full((seq_rows,), value, dtype=torch.int32),
+            actual_seq_lengths_kv=torch.full((seq_rows,), value, dtype=torch.int32),
             seq_lens_q_host=[value] * seq_rows,
             block_tables=[[torch.full((seq_rows, 2), value, dtype=torch.int32)]],
             slot_mappings=[[torch.full((seq_rows,), value, dtype=torch.int32)]],
@@ -456,7 +449,7 @@ def test_graph_dsa_refresh_preserves_tensor_addresses() -> None:
 
     persistent = make_metadata(1, 4)
     refreshed = make_metadata(7, 2)
-    seq_lens_ptr = persistent.seq_lens.data_ptr()
+    seq_lens_ptr = persistent.actual_seq_lengths_kv.data_ptr()
     block_table_ptr = persistent.block_tables[0][0].data_ptr()
     rope_ptr = persistent.input_rope_by_ratio[4][0].data_ptr()
     c4_cos_ptr = persistent.c4_cos.data_ptr()
@@ -464,8 +457,8 @@ def test_graph_dsa_refresh_preserves_tensor_addresses() -> None:
 
     DsaAttentionBackend._copy_graph_dsa_metadata(persistent, refreshed)
 
-    assert persistent.seq_lens.data_ptr() == seq_lens_ptr
-    assert persistent.seq_lens.tolist() == [7, 7, 0, 0]
+    assert persistent.actual_seq_lengths_kv.data_ptr() == seq_lens_ptr
+    assert persistent.actual_seq_lengths_kv.tolist() == [7, 7, 0, 0]
     assert persistent.block_tables[0][0].data_ptr() == block_table_ptr
     assert persistent.block_tables[0][0].tolist() == [[7, 7], [7, 7], [-1, -1], [-1, -1]]
     assert persistent.slot_mappings[0][0].tolist() == [7, 7, -1, -1]
@@ -487,12 +480,13 @@ def test_graph_dsa_build_uses_stable_host_length_values(monkeypatch) -> None:
     metadata = SimpleNamespace(
         multi_block_tables=[],
         kv_seq_lens_host=None,
-        kv_seq_lens_host_values=[9, 1],
+        kv_seq_lens_host_values=[9, 2],
         q_seq_lens_host=None,
         q_seq_lens=None,
+        q_cu_seq_lens_host_values=[0, 1, 3],
         is_prefill=False,
         is_chunked_prefill=False,
-        dsa_positions=torch.tensor([8, 0], dtype=torch.int64),
+        dsa_positions=torch.tensor([8, 0, 1], dtype=torch.int64),
         dsa_cos_sin=None,
         dsa_graph_mode=True,
         dsa_graph_block_table_cols=4,
@@ -500,8 +494,8 @@ def test_graph_dsa_build_uses_stable_host_length_values(monkeypatch) -> None:
 
     dsa = backend._build_dsa_metadata_for_forward(metadata)
 
-    assert dsa.seq_lens.tolist() == [9, 1]
-    assert dsa.seq_lens_q.tolist() == [1, 1]
+    assert dsa.actual_seq_lengths_kv.tolist() == [9, 2]
+    assert dsa.seq_lens_q.tolist() == [1, 2]
     assert dsa.start_pos.tolist() == [8, 0]
 
 
@@ -521,13 +515,13 @@ def test_prefill_and_dummy_decode_metadata_stay_in_sync_with_execute(
 
     def fake_sparse_attn(**kwargs):
         calls.append(kwargs)
-        return kwargs["q"].clone(), torch.empty(0)
+        return kwargs["q"].clone()
 
     monkeypatch.setattr(kernels, "sparse_attn_sharedkv", fake_sparse_attn)
     monkeypatch.setattr(
         kernels,
         "sparse_attn_sharedkv_metadata",
-        lambda **kwargs: torch.tensor([kwargs["cmp_ratio"]]),
+        lambda **kwargs: torch.tensor([kwargs.get("cmp_ratio", 1)]),
         raising=False,
     )
 
@@ -544,8 +538,6 @@ def test_prefill_and_dummy_decode_metadata_stay_in_sync_with_execute(
             kv_seq_lens=[kv_len],
             q_seq_lens=[q_len],
             positions=torch.arange(kv_len - q_len, kv_len, dtype=torch.int64),
-            is_prefill=is_prefill,
-            is_chunked_prefill=is_chunked_prefill,
         )
         metadata = SimpleNamespace(
             dsa_metadata=compressed_metadata,
@@ -558,26 +550,23 @@ def test_prefill_and_dummy_decode_metadata_stay_in_sync_with_execute(
             kv_seq_lens_host=torch.tensor([kv_len], dtype=torch.int32),
         )
         backend._build_precomputed_metadata(compressed_metadata, metadata)
-        monkeypatch.setattr(csa_attention_module, "get_forward_context", lambda: SimpleNamespace(metadata=metadata))
+        monkeypatch.setattr(csa_attention, "get_forward_context", lambda: SimpleNamespace(metadata=metadata))
 
     prepare_step(kv_len=2, q_len=2, is_prefill=True)
     prefill_kv = torch.arange(2 * 512, dtype=torch.float32).view(2, 1, 512)
     backend.execute(torch.zeros(2, 8, 512), prefill_kv, prefill_kv, layer)
     assert torch.equal(swa[1, :2], prefill_kv)
-    assert calls[-1]["ori_sparse_indices"] is None
 
     prepare_step(kv_len=3, q_len=1, is_prefill=False)
     decode_kv = torch.full((1, 1, 512), 7.0)
     backend.execute(torch.zeros(1, 8, 512), decode_kv, decode_kv, layer)
     assert torch.equal(swa[1, 2], decode_kv[0])
     assert calls[-1]["cu_seqlens_ori_kv"] is None
-    assert calls[-1]["ori_sparse_indices"] is None
     assert calls[-1]["sinks"] is None
 
     prepare_step(kv_len=3, q_len=1, is_prefill=True, is_dummy=True)
     backend.execute(torch.zeros(1, 8, 512), decode_kv, decode_kv, layer)
     assert calls[-1]["cu_seqlens_ori_kv"] is None
-    assert calls[-1]["ori_sparse_indices"] is None
 
     prepare_step(
         kv_len=3,
@@ -588,7 +577,6 @@ def test_prefill_and_dummy_decode_metadata_stay_in_sync_with_execute(
     )
     backend.execute(torch.zeros(1, 8, 512), decode_kv, decode_kv, layer)
     assert calls[-1]["cu_seqlens_ori_kv"] is not None
-    assert calls[-1]["ori_sparse_indices"] is None
 
     layer.attn_sink_loaded = True
     prepare_step(kv_len=3, q_len=1, is_prefill=False)

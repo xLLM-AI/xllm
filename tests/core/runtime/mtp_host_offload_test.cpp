@@ -665,7 +665,6 @@ constexpr int64_t kMtpTestExpectedPackedHeadDim =
 ModelArgs make_glm_dsa_target_args() {
   ModelArgs args;
   args.model_type("glm_moe_dsa")
-      .enable_mla(true)
       .n_heads(64)
       .n_kv_heads(1)
       .head_dim(kMtpTestKvLoraRank + kMtpTestQkRopeHeadDim)

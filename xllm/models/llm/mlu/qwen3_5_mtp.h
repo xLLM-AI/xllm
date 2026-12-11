@@ -53,7 +53,8 @@ class Qwen3_5MtpModelImpl final : public Qwen3_5MtpModelImplBase {
       return;
     }
 
-    std::tie(attn_metadata.mrope_cos, attn_metadata.mrope_sin) =
+    std::tie(attn_metadata.mrope_cos_sin_.first,
+             attn_metadata.mrope_cos_sin_.second) =
         layer::rotary::apply_mrope(cos_sin_, positions, mrope_section_);
   }
 

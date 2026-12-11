@@ -3282,8 +3282,9 @@ TEST(BatchTest, ThreadedPrefillPreservesChunkSlicesAndFinalSamplingOffset) {
                              make_cpu_tensor(expected_q_seq_lens)));
     EXPECT_TRUE(torch::equal(input_params.attention.device.kv_seq_lens,
                              make_cpu_tensor(expected_kv_seq_lens)));
+    const std::vector<int32_t> expected_query_offsets{0, 32768, 65536};
     EXPECT_EQ(input_params.attention.host.q_cu_seq_lens,
-              std::vector<int32_t>({32768, 65536}));
+              expected_query_offsets);
     EXPECT_EQ(input_params.attention.host.kv_cache_tokens_nums,
               std::vector<int32_t>({3, 5}));
     EXPECT_TRUE(torch::equal(input_params.attention.device.kv_cache_tokens_nums,
@@ -3777,7 +3778,7 @@ TEST(BatchTest, SharedMemoryRoundTripPreservesLinearStateIds) {
   forward_input.input_params.meta.q_max_seq_len = 1;
   forward_input.input_params.attention.host.kv_seq_lens = {1, 1};
   forward_input.input_params.attention.host.q_seq_lens = {1, 1};
-  forward_input.input_params.attention.host.q_cu_seq_lens = {1, 2};
+  forward_input.input_params.attention.host.q_cu_seq_lens = {0, 1, 2};
   forward_input.input_params.attention.host.kv_cache_tokens_nums = {0, 0};
   forward_input.input_params.attention.host.new_cache_slots = {0, 0};
   forward_input.input_params.attention.device.kv_seq_lens =
@@ -3785,7 +3786,7 @@ TEST(BatchTest, SharedMemoryRoundTripPreservesLinearStateIds) {
   forward_input.input_params.attention.device.q_seq_lens =
       torch::tensor(std::vector<int32_t>({1, 1}), int_options);
   forward_input.input_params.attention.device.q_cu_seq_lens =
-      torch::tensor(std::vector<int32_t>({1, 2}), int_options);
+      torch::arange(/*end=*/3, int_options);
   forward_input.input_params.attention.device.kv_cache_tokens_nums =
       torch::tensor(std::vector<int32_t>({0, 0}), int_options);
   forward_input.input_params.attention.device.new_cache_slots =

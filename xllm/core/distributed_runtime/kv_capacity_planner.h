@@ -25,7 +25,7 @@ limitations under the License.
 
 namespace xllm {
 
-class ModelArgs;
+struct ModelArgs;
 class WorkerClient;
 namespace runtime {
 class Options;

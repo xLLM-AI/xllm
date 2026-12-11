@@ -44,7 +44,6 @@ struct KVShardBatchMetadata {
   torch::Tensor local_indexer_context_lens;
   KVShardCausalSelectorMetadata causal_selector;
   torch::Tensor empty_shard_mask;
-  std::vector<int64_t> query_end_offsets;
   std::vector<int64_t> local_kv_lengths;
   std::vector<int64_t> local_context_lengths;
   bool has_context = false;

@@ -109,7 +109,6 @@ class Glm52Config:
     hidden_size: int = 6144
     n_layers: int = 78
     n_heads: int = 64
-    head_dim: int = 0
     intermediate_size: int = 12288
     vocab_size: int = 154880
     rms_norm_eps: float = 1e-5
@@ -126,7 +125,6 @@ class Glm52Config:
     kv_lora_rank: int = 512
     qk_nope_head_dim: int = 192
     qk_rope_head_dim: int = 64
-    qk_head_dim: int = 256
     v_head_dim: int = 256
     index_n_heads: int = 32
     index_head_dim: int = 128
@@ -215,7 +213,6 @@ class Glm52Config:
             hidden_size=hidden,
             n_layers=int(pick_config_value(d, "n_layers", "num_hidden_layers", default=78)),
             n_heads=n_heads,
-            head_dim=int(pick_config_value(d, "head_dim", default=hidden // n_heads if n_heads else 0)),
             intermediate_size=int(pick_config_value(d, "intermediate_size", default=12288)),
             vocab_size=int(pick_config_value(d, "vocab_size", default=154880)),
             rms_norm_eps=float(pick_config_value(d, "rms_norm_eps", default=1e-5)),
@@ -235,7 +232,6 @@ class Glm52Config:
             index_topk=int(pick_config_value(d, "index_topk", default=2048)),
             qk_nope_head_dim=int(pick_config_value(d, "qk_nope_head_dim", default=192)),
             qk_rope_head_dim=int(pick_config_value(d, "qk_rope_head_dim", default=64)),
-            qk_head_dim=int(pick_config_value(d, "qk_head_dim", default=256)),
             v_head_dim=int(pick_config_value(d, "v_head_dim", default=256)),
             first_k_dense_replace=int(pick_config_value(d, "first_k_dense_replace", default=3)),
             moe_layer_freq=int(pick_config_value(d, "moe_layer_freq", default=1)),
@@ -430,19 +426,19 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
             self.o_proj.quant_bias.zero_()
         weight = self.kv_b_proj.weight.data.view(
             self.weight_heads_local,
-            self.qk_nope_head_dim + self.v_head_dim,
+            self.cfg.qk_nope_head_dim + self.cfg.v_head_dim,
             self.kv_lora_rank,
         )
-        w_uk, w_uv = weight.split([self.qk_nope_head_dim, self.v_head_dim], dim=1)
+        w_uk, w_uv = weight.split([self.cfg.qk_nope_head_dim, self.cfg.v_head_dim], dim=1)
         self.W_UK.copy_(w_uk.contiguous())
         if self.o_proj._dynamic_activation:
             owner_weight = owner_kv_b_proj.view(
                 self.num_heads_local,
-                self.qk_nope_head_dim + self.v_head_dim,
+                self.cfg.qk_nope_head_dim + self.cfg.v_head_dim,
                 self.kv_lora_rank,
             )
             self.W_UV_owner = (
-                owner_weight[:, self.qk_nope_head_dim :]
+                owner_weight[:, self.cfg.qk_nope_head_dim :]
                 .transpose(1, 2)
                 .to(device=self.W_UV.device, dtype=self.W_UV.dtype)
                 .contiguous()
@@ -688,18 +684,18 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
             if isinstance(q_c, tuple)
             else q_c.narrow(0, offset, local_tokens)
         )
-        q = q.view(hidden.shape[0], self.weight_heads_local, self.qk_nope_head_dim + self.qk_rope_head_dim)
-        q_nope, q_rope = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        q = q.view(hidden.shape[0], self.weight_heads_local, self.cfg.qk_nope_head_dim + self.cfg.qk_rope_head_dim)
+        q_nope, q_rope = q.split([self.cfg.qk_nope_head_dim, self.cfg.qk_rope_head_dim], dim=-1)
         q_latent = matmul_ein_sum(q_nope, self.W_UK)
         owner_query = q_head_all_to_all_dp_tp(
             torch.cat((q_latent, q_rope), dim=-1),
             layout,
             local_tokens,
         )
-        q_latent, q_rope = owner_query.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        q_latent, q_rope = owner_query.split([self.kv_lora_rank, self.cfg.qk_rope_head_dim], dim=-1)
         q_pe = kernels.interleaved_rotary_embedding(q_rope, local_rope[2], local_rope[3])
         kv = self.kv_a_proj_with_mqa(local_hidden)
-        k_latent_raw, k_rope = kv.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        k_latent_raw, k_rope = kv.split([self.kv_lora_rank, self.cfg.qk_rope_head_dim], dim=-1)
         k_latent = self.kv_a_layernorm(k_latent_raw).unsqueeze(1)
         k_pe = kernels.interleaved_rotary_embedding(k_rope.unsqueeze(1), local_rope[2], local_rope[3])
         topk = self._select_topk(
@@ -710,7 +706,7 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
             if self.W_UV_owner.numel() == 0:
                 raise RuntimeError("dynamic attention DP requires full owner-local W_UV weights")
             owner_value = matmul_ein_sum(attn_out, self.W_UV_owner)
-            owner_value = owner_value.reshape(local_tokens, self.num_heads_local * self.v_head_dim)
+            owner_value = owner_value.reshape(local_tokens, self.num_heads_local * self.cfg.v_head_dim)
             value_i8, scale = kernels.dynamic_quant(owner_value)
             weight_value, weight_scale = quantized_value_all_to_all_dp_tp(
                 value_i8,
@@ -719,7 +715,7 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
                 padded_tokens,
             )
             output = self.o_proj.forward_quantized(
-                weight_value.reshape(hidden.shape[0], self.weight_heads_local * self.v_head_dim), weight_scale
+                weight_value.reshape(hidden.shape[0], self.weight_heads_local * self.cfg.v_head_dim), weight_scale
             )
         else:
             weight_latent = attention_latent_all_to_all_dp_tp(
@@ -728,7 +724,7 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
                 padded_tokens,
             )
             value = matmul_ein_sum(weight_latent, self.W_UV)
-            output = self.o_proj(value.reshape(hidden.shape[0], self.weight_heads_local * self.v_head_dim))
+            output = self.o_proj(value.reshape(hidden.shape[0], self.weight_heads_local * self.cfg.v_head_dim))
         output_dtype = output.dtype
         output = output.float().contiguous()
         distributed.all_reduce_(output, "attn_dp")
@@ -749,7 +745,7 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         self._validate_hidden_scale(hidden, hidden_scale)
         rope_dtype = self.q_a_layernorm.weight.dtype if hidden_scale is not None else hidden.dtype
-        _validate_rope_cos_sin((rope_cos, rope_sin), hidden, self.qk_rope_head_dim, True, "attention", rope_dtype)
+        _validate_rope_cos_sin((rope_cos, rope_sin), hidden, self.cfg.qk_rope_head_dim, True, "attention", rope_dtype)
         return self._forward_with_topk(
             hidden,
             half_rope_cos,
@@ -776,12 +772,12 @@ class Glm52Indexer(DeepseekV3Indexer):
 
     def _init_projections(self, cfg: DeepseekV3Config | Glm52Config, device: torch.device) -> None:
         dtype = cfg.dtype
-        self.wq_b = W8A8AttentionLinear(cfg.q_lora_rank, self.n_head * self.head_dim, device)
-        self.wk = nn.Linear(cfg.hidden_size, self.head_dim, bias=False, dtype=dtype, device=device)
+        self.wq_b = W8A8AttentionLinear(cfg.q_lora_rank, self.n_head * cfg.index_head_dim, device)
+        self.wk = nn.Linear(cfg.hidden_size, cfg.index_head_dim, bias=False, dtype=dtype, device=device)
         self.weights_proj = nn.Linear(cfg.hidden_size, self.n_head, bias=False, dtype=dtype, device=device)
         self.register_buffer(
             "_wk_weights_proj_weight",
-            torch.empty(self.head_dim + self.n_head, cfg.hidden_size, dtype=dtype, device=device),
+            torch.empty(cfg.index_head_dim + self.n_head, cfg.hidden_size, dtype=dtype, device=device),
             persistent=False,
         )
         self._wk_weights_proj_ready = False
@@ -816,7 +812,7 @@ class Glm52Indexer(DeepseekV3Indexer):
     def _project_k_and_weights(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if self._wk_weights_proj_ready:
             projected = F.linear(hidden, self._wk_weights_proj_weight)
-            return projected[..., : self.head_dim], projected[..., self.head_dim :].contiguous()
+            return projected[..., : -self.n_head], projected[..., -self.n_head :].contiguous()
         return self.wk(hidden), self.weights_proj(hidden)
 
     def _project_key(self, hidden: torch.Tensor) -> torch.Tensor:

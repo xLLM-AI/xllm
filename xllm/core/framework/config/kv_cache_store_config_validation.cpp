@@ -115,8 +115,8 @@ void validate_shared_kv_cache_config(const ModelArgs& args,
         parallel_args.cp_size() == 1 &&
         parallel_args.kv_split_size_effective() == 1)
       << "Shared KV cache does not support layerwise, context or KV splitting.";
-  CHECK(args.index_n_heads() == 0 && !args.enable_mla() &&
-        !options.enable_mla() && options.kv_cache_dtype() == "auto" &&
+  CHECK(args.index_n_heads() == 0 && !is_mla_model_type(model_type) &&
+        options.kv_cache_dtype() == "auto" &&
         options.indexer_cache_dtype() != "int8")
       << "Shared KV cache requires unquantized ordinary Full and GDN caches.";
 }

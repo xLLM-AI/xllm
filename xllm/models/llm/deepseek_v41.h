@@ -146,7 +146,8 @@ inline bool load_deepseek_v41_model_args(const JsonReader& json,
   LOAD_ARG_OR(n_heads, "text_config.num_attention_heads", 64);
   LOAD_ARG_OR(n_kv_heads, "text_config.num_key_value_heads", 1);
   // V4.1 head_dim is independent of hidden_size / n_heads.
-  LOAD_ARG_OR(head_dim, "text_config.head_dim", 512);
+  LOAD_ARG_OR_FUNC(
+      head_dim, /*json_name=*/"text_config.head_dim", [&] { return 512; });
   LOAD_ARG_OR(hidden_act, "text_config.hidden_act", "silu");
 
   LOAD_ARG_OR(q_lora_rank, "text_config.q_lora_rank", 1280);

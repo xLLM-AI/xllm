@@ -364,34 +364,20 @@ class H3AttentionImpl final : public torch::nn::Module,
       // Exclude SP padding before Laser adds its own masked alignment. Keep
       // batches independent and restore only the padding needed by all-to-all.
       out = kernel::npu::laser_attention(
-                q.narrow(1, 0, live_sequence_length).transpose(1, 2),
-                k.narrow(1, 0, live_sequence_length).transpose(1, 2),
-                v.narrow(1, 0, live_sequence_length).transpose(1, 2),
-                std::pow(dim_head_, -0.5),
-                q.size(2))
-                .transpose(1, 2)
+                q.narrow(/*dim=*/1, /*start=*/0, live_sequence_length)
+                    .transpose(/*dim0=*/1, /*dim1=*/2),
+                k.narrow(/*dim=*/1, /*start=*/0, live_sequence_length)
+                    .transpose(/*dim0=*/1, /*dim1=*/2),
+                v.narrow(/*dim=*/1, /*start=*/0, live_sequence_length)
+                    .transpose(/*dim0=*/1, /*dim1=*/2))
+                .transpose(/*dim0=*/1, /*dim1=*/2)
                 .contiguous();
       if (sp_size_ > 1) {
         out = pad_tensor(out, kPackedSequenceTensorName, /*dim=*/1);
       }
     } else {
-      const int64_t attention_heads = q.size(2);
-      std::vector<c10::SymInt> sequence_ends;
-      sequence_ends.reserve(2 * batch_size);
-      for (int64_t batch = 0; batch < batch_size; ++batch) {
-        sequence_ends.emplace_back(batch * sequence_length +
-                                   live_sequence_length);
-        if (live_sequence_length < sequence_length) {
-          sequence_ends.emplace_back((batch + 1) * sequence_length);
-        }
-      }
-      out =
-          kernel::npu::npu_packed_bidirectional_attention(
-              q.reshape({-1, attention_heads, dim_head_}),
-              k.reshape({-1, attention_heads, dim_head_}),
-              v.reshape({-1, attention_heads, dim_head_}),
-              c10::SymIntArrayRef(sequence_ends))
-              .view({batch_size, sequence_length, attention_heads, dim_head_});
+      out = kernel::npu::npu_packed_bidirectional_attention(
+          q, k, v, live_sequence_length);
     }
 #else
     // SDPA has no packed-segment metadata; exclude SP padding explicitly.

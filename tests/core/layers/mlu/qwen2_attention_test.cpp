@@ -20,6 +20,8 @@ limitations under the License.
 
 #include <cmath>
 
+#include "core/framework/model/model_input_types.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "framework/model/model_args.h"
 #include "framework/parallel_state/parallel_state.h"
@@ -209,8 +211,11 @@ class Qwen2AttentionTest : public ::testing::Test {
       metadata.block_table = MakeBlockTable(batch_size, seq_len);
     }
 
-    metadata.set_query_lengths(std::vector<int32_t>(
-        batch_size, (is_prefill || is_chunked_prefill) ? seq_len : 1));
+    metadata.use_query_layout(AttentionMetadata(
+        AttentionHostInput{
+            .q_cu_seq_lens = util::query_start_loc(std::vector<int32_t>(
+                batch_size, (is_prefill || is_chunked_prefill) ? seq_len : 1))},
+        metadata.q_cu_seq_lens));
     metadata.max_seq_len = max_seq_len;
     metadata.total_kv_len = batch_size * seq_len;
     metadata.compute_dtype = "half";
@@ -344,7 +349,9 @@ TEST_F(Qwen2AttentionTest, MixedSequenceLengthTest) {
   metadata.kv_seq_lens = torch::tensor(seq_lens, options_int);
   metadata.block_table = torch::zeros({seq_lens_size, 1}, options_int);
   metadata.slot_mapping = torch::arange(0, total_tokens, options_int);
-  metadata.set_query_lengths(seq_lens);
+  metadata.use_query_layout(AttentionMetadata(
+      AttentionHostInput{.q_cu_seq_lens = util::query_start_loc(seq_lens)},
+      metadata.q_cu_seq_lens));
   metadata.max_seq_len = model_args_.max_position_embeddings();
   metadata.compute_dtype = "half";
   metadata.use_ragged_kv_ = true;
@@ -593,8 +600,10 @@ TEST_F(Qwen2AttentionTest, QuantizedKVCacheChunkedPrefillTest) {
       torch::full({batch_size}, history_len, options_int);
   history_metadata.block_table =
       torch::zeros({batch_size, num_blocks_per_req}, options_int);
-  history_metadata.set_query_lengths(
-      std::vector<int32_t>(batch_size, history_len));
+  history_metadata.use_query_layout(AttentionMetadata(
+      AttentionHostInput{.q_cu_seq_lens = util::query_start_loc(
+                             std::vector<int32_t>(batch_size, history_len))},
+      history_metadata.q_cu_seq_lens));
   history_metadata.max_seq_len = max_seq_len;
   history_metadata.total_kv_len = batch_size * history_len;
   history_metadata.compute_dtype = "half";
@@ -633,7 +642,10 @@ TEST_F(Qwen2AttentionTest, QuantizedKVCacheChunkedPrefillTest) {
   metadata.block_table =
       torch::arange(batch_size * num_blocks_per_req, options_int)
           .reshape({batch_size, num_blocks_per_req});
-  metadata.set_query_lengths(std::vector<int32_t>(batch_size, chunk_len));
+  metadata.use_query_layout(AttentionMetadata(
+      AttentionHostInput{.q_cu_seq_lens = util::query_start_loc(
+                             std::vector<int32_t>(batch_size, chunk_len))},
+      metadata.q_cu_seq_lens));
   metadata.max_seq_len = max_seq_len;
   metadata.total_kv_len = batch_size * total_seq_len;
   metadata.compute_dtype = "half";

@@ -17,26 +17,27 @@ limitations under the License.
 
 #include <torch/library.h>
 
+#include <cmath>
+
 #include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
 #include "core/kernels/npu/utils.h"
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 
 namespace xllm::kernel::npu {
-torch::Tensor laser_attention(const torch::Tensor& q_bnsd,
-                              const torch::Tensor& k_bnsd,
-                              const torch::Tensor& v_bnsd,
-                              double scale_value,
-                              int64_t head_num) {
+namespace {
+torch::Tensor laser_attention_with_scale(const torch::Tensor& q_bnsd,
+                                         const torch::Tensor& k_bnsd,
+                                         const torch::Tensor& v_bnsd,
+                                         double scale_value) {
   check_tensor(q_bnsd, "query", "laser_attention");
   check_tensor(k_bnsd, "key", "laser_attention");
   check_tensor(v_bnsd, "value", "laser_attention");
   return xllm_kernel::run_laser_attention(
-      q_bnsd, k_bnsd, v_bnsd, scale_value, head_num, [](auto&... args) {
+      q_bnsd, k_bnsd, v_bnsd, scale_value, [](auto&... args) {
         EXEC_NPU_CMD(aclnnXllmKernelLaserAttention, args...);
       });
 }
 
-namespace {
 TORCH_LIBRARY_FRAGMENT(xllm_ops, m) {
   m.def(
       "laser_attention(Tensor query, Tensor key, Tensor value, float scale) -> "
@@ -49,9 +50,16 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
             const torch::Tensor& key,
             const torch::Tensor& value,
             double scale) {
-           return laser_attention(query, key, value, scale, query.size(1));
+           return laser_attention_with_scale(query, key, value, scale);
          });
 }
 }  // namespace
+
+torch::Tensor laser_attention(const torch::Tensor& q_bnsd,
+                              const torch::Tensor& k_bnsd,
+                              const torch::Tensor& v_bnsd) {
+  const double scale = std::pow(q_bnsd.size(/*dim=*/-1), /*exponent=*/-0.5);
+  return laser_attention_with_scale(q_bnsd, k_bnsd, v_bnsd, scale);
+}
 
 }  // namespace xllm::kernel::npu

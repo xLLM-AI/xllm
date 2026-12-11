@@ -23,6 +23,8 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
+#include "core/framework/model/model_input_types.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/storage/kv_cache_tensors.h"
 #include "core/util/tensor_helper.h"
@@ -266,7 +268,10 @@ class Qwen3_5AttentionTest : public ::testing::Test {
     metadata.slot_mapping = MakeSlotMap(batch_size, seq_len, seq_len);
     metadata.kv_seq_lens = torch::full({batch_size}, seq_len, opts_int);
     metadata.block_table = MakeBlockTable(batch_size, seq_len);
-    metadata.set_query_lengths(std::vector<int32_t>(batch_size, seq_len));
+    metadata.use_query_layout(AttentionMetadata(
+        AttentionHostInput{.q_cu_seq_lens = util::query_start_loc(
+                               std::vector<int32_t>(batch_size, seq_len))},
+        metadata.q_cu_seq_lens));
     metadata.max_seq_len = seq_len;
     metadata.total_kv_len = batch_size * seq_len;
     metadata.compute_dtype = "half";
@@ -283,7 +288,10 @@ class Qwen3_5AttentionTest : public ::testing::Test {
     metadata.slot_mapping = MakeSlotMap(batch_size, 1, seq_len);
     metadata.kv_seq_lens = torch::full({batch_size}, seq_len, opts_int);
     metadata.block_table = MakeBlockTable(batch_size, seq_len);
-    metadata.set_query_lengths(std::vector<int32_t>(batch_size, /*value=*/1));
+    metadata.use_query_layout(AttentionMetadata(
+        AttentionHostInput{.q_cu_seq_lens = util::query_start_loc(
+                               std::vector<int32_t>(batch_size, /*value=*/1))},
+        metadata.q_cu_seq_lens));
     metadata.max_seq_len = seq_len;
     metadata.total_kv_len = batch_size * seq_len;
     metadata.compute_dtype = "half";
@@ -333,7 +341,7 @@ TEST_F(Qwen3_5AttentionTest, PrefillWithGate) {
   auto hidden = MakeHidden(num_tokens);
   auto positions = MakePositions(batch_size, seq_len, /*prefill=*/true);
   auto metadata = MakePrefillMetadata(batch_size, seq_len);
-  std::tie(metadata.mrope_cos, metadata.mrope_sin) = ApplyMrope(positions);
+  metadata.mrope_cos_sin_ = ApplyMrope(positions);
 
   auto output = layer->forward(positions, hidden, metadata, kv_cache_);
   Device xllm_device(device_);
@@ -357,7 +365,7 @@ TEST_F(Qwen3_5AttentionTest, PrefillWithoutGate) {
   auto hidden = MakeHidden(num_tokens);
   auto positions = MakePositions(batch_size, seq_len, /*prefill=*/true);
   auto metadata = MakePrefillMetadata(batch_size, seq_len);
-  std::tie(metadata.mrope_cos, metadata.mrope_sin) = ApplyMrope(positions);
+  metadata.mrope_cos_sin_ = ApplyMrope(positions);
 
   auto output = layer->forward(positions, hidden, metadata, kv_cache_);
   Device xllm_device(device_);
@@ -380,7 +388,7 @@ TEST_F(Qwen3_5AttentionTest, DecodeWithGate) {
   auto hidden = MakeHidden(num_tokens);
   auto positions = MakePositions(batch_size, seq_len, /*prefill=*/false);
   auto metadata = MakeDecodeMetadata(batch_size, seq_len);
-  std::tie(metadata.mrope_cos, metadata.mrope_sin) = ApplyMrope(positions);
+  metadata.mrope_cos_sin_ = ApplyMrope(positions);
 
   auto output = layer->forward(positions, hidden, metadata, kv_cache_);
   Device xllm_device(device_);

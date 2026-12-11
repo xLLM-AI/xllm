@@ -738,7 +738,6 @@ class AttentionMetadata(ExecutionMetadataSource, Protocol):
     paged_kv_indptr: torch.Tensor
     paged_kv_indices: torch.Tensor
     paged_kv_last_page_len: torch.Tensor
-    qo_indptr: torch.Tensor | None
     kv_cu_seq_lens: torch.Tensor | None
     kv_seq_lens_host: torch.Tensor | None
     kv_seq_lens_host_values: list[int] | None
@@ -747,7 +746,6 @@ class AttentionMetadata(ExecutionMetadataSource, Protocol):
     paged_kv_last_page_len_host: torch.Tensor | None
     block_table: torch.Tensor | None
     kv_seq_lens: torch.Tensor | None
-    max_query_len: int
     max_seq_len: int
     multi_block_tables: Sequence[torch.Tensor | None]
     # Legacy C++/pybind DSAMetadata field names retained for ABI compatibility.
@@ -813,7 +811,7 @@ class MlaIndexContext:
     actual_seq_q: torch.Tensor
     actual_seq_kv: torch.Tensor
     index_cache_scale: torch.Tensor | None
-    get_quant_indexer_metadata: Callable[[int, int, int, int], torch.Tensor]
+    get_quant_indexer_metadata: Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor]
     update_index_cache: Callable[[torch.Tensor, torch.Tensor | None], None]
     materialize_index_cache: Callable[
         [],
@@ -836,6 +834,8 @@ class MlaPreprocessContext:
 
 
 class AttentionBackend(ABC):
+    _empty_eager_batch: bool = False
+
     @property
     def uses_executor_cp_context(self) -> bool:
         return True
@@ -907,14 +907,14 @@ class AttentionBackend(ABC):
         k_pe: torch.Tensor | None,
         layer: Attention,
         topk: torch.Tensor | None = None,
-        cache_is_preprocessed: bool = False,
     ) -> torch.Tensor:
         """Absorbed-MLA attention over paged latent (nope) + rope caches.
 
         Returns ``[T, H, kv_lora]``; caller bmm's ``W_UV``. When ``topk`` is
         provided, dispatches to the sparse SFA path driven by an optional
         LightningIndexer; otherwise a dense MLA path is requested. Backends
-        that do not implement MLA raise.
+        that do not implement MLA raise. Pass no K tensors when preprocessing
+        has already written the paged cache.
         """
         raise NotImplementedError(f"{type(self).__name__} does not support MLA")
 

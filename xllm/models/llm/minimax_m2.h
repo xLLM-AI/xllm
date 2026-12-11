@@ -61,7 +61,6 @@ REGISTER_MODEL_ARGS(minimax_m2, [&] {
   LOAD_ARG_OR(attention_dropout, "attention_dropout", 0.0f);
   LOAD_ARG_OR(bos_token_id, "bos_token_id", 200019);
   LOAD_ARG_OR(eos_token_id, "eos_token_id", 200020);
-  LOAD_ARG_OR(head_dim, "head_dim", 128);
   LOAD_ARG_OR(rotary_dim, "rotary_dim", 64);
   LOAD_ARG_OR(hidden_act, "hidden_act", "silu");
   LOAD_ARG_OR(hidden_size, "hidden_size", 3072);
@@ -72,6 +71,7 @@ REGISTER_MODEL_ARGS(minimax_m2, [&] {
   SET_ARG(n_shared_experts, 0);
   LOAD_ARG_OR(norm_topk_prob, "norm_topk_prob", true);
   LOAD_ARG_OR(n_heads, "num_attention_heads", 48);
+  LOAD_ARG_OR_FUNC(head_dim, /*json_name=*/"head_dim", [&] { return 128; });
   LOAD_ARG_OR(num_experts, "num_local_experts", 256);
   LOAD_ARG_OR(n_routed_experts, "num_local_experts", 256);
   LOAD_ARG_OR(num_experts_per_tok, "num_experts_per_tok", 8);

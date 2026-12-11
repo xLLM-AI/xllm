@@ -592,7 +592,6 @@ TEST_F(KVCacheManagerTest, MlaKeepsComponentsInOneHistoryPartition) {
     ModelArgs args;
     args.model_type("glm_moe_dsa")
         .n_layers(4)
-        .enable_mla(true)
         .kv_lora_rank(512)
         .qk_rope_head_dim(64)
         .index_n_heads(1)
@@ -639,7 +638,6 @@ TEST_F(KVCacheManagerTest, GlmMtpTailOnlyUsesCheckpointStateWithoutSsmRows) {
       .n_heads(1)
       .n_kv_heads(1)
       .head_dim(16)
-      .enable_mla(true)
       .kv_lora_rank(16)
       .qk_rope_head_dim(8)
       .index_n_heads(1)

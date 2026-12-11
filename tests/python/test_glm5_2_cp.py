@@ -578,13 +578,13 @@ def test_glm_attention_preserves_o_projection_dtype_for_tensor_parallel() -> Non
     attention.indexer = None
     attention._use_fused_mla_decode = False
     attention.num_heads_local = 1
-    attention.qk_nope_head_dim = 1
-    attention.qk_rope_head_dim = 1
     attention.kv_lora_rank = 1
-    attention.v_head_dim = 2
     attention.layer_id = 0
     attention._use_fused_mla_decode = False
     attention.cfg = SimpleNamespace(
+        qk_nope_head_dim=1,
+        qk_rope_head_dim=1,
+        v_head_dim=2,
         tp_size=2,
         layerwise_split_size=1,
         layerwise_split_rank=0,
@@ -658,12 +658,12 @@ def test_glm_attention_reuse_updates_index_cache() -> None:
     attention.kv_a_layernorm = nn.Identity()
     attention.o_proj = nn.Identity()
     attention.num_heads_local = 1
-    attention.qk_nope_head_dim = 1
-    attention.qk_rope_head_dim = 1
     attention.kv_lora_rank = 1
-    attention.v_head_dim = 2
     attention.layer_id = 0
     attention.cfg = SimpleNamespace(
+        qk_nope_head_dim=1,
+        qk_rope_head_dim=1,
+        v_head_dim=2,
         tp_size=1,
         layerwise_split_size=1,
         layerwise_split_rank=0,
@@ -744,12 +744,12 @@ def test_glm_attention_fused_decode_preprocesses_and_writes_cache_once(
     attention.indexer = indexer if reuse_topk_indices else None
     attention.num_heads_local = 1
     attention.q_lora_rank = 2
-    attention.qk_nope_head_dim = 1
-    attention.qk_rope_head_dim = 1
     attention.kv_lora_rank = 1
-    attention.v_head_dim = 2
     attention.layer_id = 0
     attention.cfg = SimpleNamespace(
+        qk_nope_head_dim=1,
+        qk_rope_head_dim=1,
+        v_head_dim=2,
         tp_size=1,
         layerwise_split_size=1,
         layerwise_split_rank=0,
@@ -860,7 +860,6 @@ def test_glm_attention_fused_decode_preprocesses_and_writes_cache_once(
         None,
         attention,
         topk=previous_topk,
-        cache_is_preprocessed=True,
     )
     if reuse_topk_indices:
         indexer._project_key.assert_called_once_with(hidden)
@@ -885,12 +884,12 @@ def test_glm_attention_dynamic_fused_decode_reuses_topk_after_cache_write() -> N
     attention.indexer = MagicMock()
     attention.num_heads_local = 1
     attention.q_lora_rank = 2
-    attention.qk_nope_head_dim = 1
-    attention.qk_rope_head_dim = 1
     attention.kv_lora_rank = 1
-    attention.v_head_dim = 2
     attention.layer_id = 0
     attention.cfg = SimpleNamespace(
+        qk_nope_head_dim=1,
+        qk_rope_head_dim=1,
+        v_head_dim=2,
         tp_size=1,
         layerwise_split_size=1,
         layerwise_split_rank=0,
@@ -975,7 +974,6 @@ def test_glm_attention_dynamic_fused_decode_reuses_topk_after_cache_write() -> N
         None,
         attention,
         topk=previous_topk,
-        cache_is_preprocessed=True,
     )
     torch.testing.assert_close(output, projected.reshape(2, 2))
     assert topk is previous_topk

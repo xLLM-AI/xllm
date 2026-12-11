@@ -32,6 +32,8 @@ torch::Tensor OxygenVisionAttentionImpl::forward(
     torch::Tensor& m_sin_pos,
     torch::Tensor& cu_seq_len,
     std::vector<int32_t>& cu_seq_len_vec) {
+  const int32_t max_seqlen = get_max_sequence_length(cu_seq_len_vec);
+
   // 1. qkv projection
   auto qkv = qkv_proj_->forward(hidden_states);
   // 2. split qkv
@@ -46,8 +48,6 @@ torch::Tensor OxygenVisionAttentionImpl::forward(
   int64_t B = q.size(0);
   int64_t S = q.size(1);
   int64_t head_dim = q.size(3);
-  CHECK_EQ(head_dim, hidden_size_per_attention_head_) << "head_dim mismatch";
-  int32_t max_seqlen = get_max_sequence_length(cu_seq_len_vec);
 
   // 4. rope
   // Reshape q, k from [B, S, H, D] to [B*S, H, D] before applying RoPE so
@@ -73,33 +73,11 @@ torch::Tensor OxygenVisionAttentionImpl::forward(
   // q and k are already [B*S, H, D] after the reshape above; just
   // flatten v to the same shape.
   v = v.view({B * S, v.size(2), v.size(3)});
-  torch::Tensor output = torch::zeros_like(q);
-
-  // 5. store k/v cache and do attention
 #if defined(USE_MLU)
-  std::optional<torch::Tensor> output_lse = std::nullopt;
-
-  xllm::kernel::mlu::batch_prefill(q,
-                                   k,
-                                   v,
-                                   output,
-                                   output_lse,
-                                   cu_seq_len,
-                                   cu_seq_len,
-                                   /*alibi_slope=*/std::nullopt,
-                                   /*alibi_bias=*/std::nullopt,
-                                   /*q_quant_scale=*/std::nullopt,
-                                   /*k_quant_scale=*/std::nullopt,
-                                   /*v_quant_scale=*/std::nullopt,
-                                   /*out_quant_scale=*/std::nullopt,
-                                   /*block_table=*/std::nullopt,
-                                   max_seqlen,
-                                   max_seqlen,
-                                   scale_,
-                                   /*is_causal=*/false,
-                                   /*sliding_window=*/0,
-                                   /*compute_dtype=*/"half",
-                                   /*return_lse=*/false);
+  auto output = xllm::kernel::mlu::bidirectional_attention(
+      q, k, v, cu_seq_len, max_seqlen);
+#else
+  auto output = torch::zeros_like(q);
 #endif
 
   // context_layer = rearrange(output, "(b s) h d -> s b (h d)", b=batch_size)

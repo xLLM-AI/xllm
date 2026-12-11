@@ -70,7 +70,6 @@ inline runtime::Options create_runtime_options(
       .block_size(options.block_size())
       .max_cache_size(options.max_cache_size())
       .max_linear_state_cache_slots(options.max_linear_state_cache_slots())
-      .enable_mla(options.enable_mla())
       .enable_flashcomm1(options.enable_flashcomm1())
       .flashcomm1_min_prefill_tokens(options.flashcomm1_min_prefill_tokens())
       .enable_mmrs_fusion(options.enable_mmrs_fusion())

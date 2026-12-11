@@ -66,6 +66,7 @@ from xllm.python.layers.linear import ColumnParallelLinear, RowParallelLinear
 from xllm.python.layers.moe_parallel import dp_gather_tokens
 from xllm.python.model_executor.cp_utils import cp_host_seq_lens
 from xllm.python.model_executor.forward_context import (
+    ForwardContext,
     get_forward_context,
     in_acl_graph,
     record_layer_event,
@@ -302,8 +303,8 @@ class DeepseekV4Config:
     o_groups: int = 8
     compress_ratios: list[int] = field(default_factory=list)
     compress_rope_theta: float = 160000.0
-    sliding_window: int = 128
     causal: bool = True
+    sliding_window: int = 128
     n_activated_experts: int = 6
     n_hash_layers: int = 3
     hc_mult: int = 4
@@ -400,8 +401,8 @@ class DeepseekV4Config:
             o_groups=int(_pick(d, "o_groups", default=8)),
             compress_ratios=compress_ratios,
             compress_rope_theta=float(_pick(d, "compress_rope_theta", default=160000.0)),
-            sliding_window=d.get("sliding_window", cls.sliding_window),
             causal=_pick(d, "causal", default=cls.causal),
+            sliding_window=d.get("sliding_window", cls.sliding_window),
             n_activated_experts=int(_pick(d, "n_activated_experts", "num_experts_per_tok", default=6)),
             # PyCausalLM reflects the native ModelArgs field as n_hash_layers;
             # direct Hugging Face config dictionaries use num_hash_layers.
@@ -651,7 +652,6 @@ class DeepseekV4Attention(Attention):
         tp = cfg.tp_size
         num_heads = cfg.n_heads // tp
         head_dim = cfg.head_dim
-        scale = head_dim**-0.5
         compress_ratio = cfg.compress_ratios[layer_id]
         if compress_ratio not in (1, 4, 128):
             message = f"unsupported DeepSeek-V4 compression ratio: {compress_ratio}"
@@ -659,15 +659,11 @@ class DeepseekV4Attention(Attention):
         super().__init__(
             num_heads=num_heads,
             num_kv_heads=1,
-            head_dim=head_dim,
-            scale=scale,
+            causal=cfg.causal,
             sliding_window=cfg.sliding_window,
             layer_id=layer_id,
-            causal=cfg.causal,
         )
         self.cfg = cfg
-        self.rope_head_dim = cfg.qk_rope_head_dim
-        self.nope_head_dim = head_dim - cfg.qk_rope_head_dim
         # Attention sink (learnable logit bias per head), loaded from
         # ``attn_sink`` in the checkpoint. Registered as float32 (the
         # sparse_attn_sharedkv kernel requires DT_FLOAT sinks).
@@ -787,19 +783,12 @@ class DeepseekV4Attention(Attention):
         sin: torch.Tensor,
     ) -> torch.Tensor:
         kv = self.kv_a_layernorm(self.kv_proj(hidden))
-        kv = kv.view(-1, 1, self.head_dim)
-        kernels.npu_inplace_partial_rotary_mul(
-            kv,
-            cos,
-            sin,
-            self.nope_head_dim,
-            self.rope_head_dim,
-        )
+        kv = kv.view(-1, 1, kv.size(-1))
+        kernels.npu_inplace_partial_rotary_mul(kv, cos, sin, tail=True)
         return kv
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:  # type: ignore[override]
         """Project hidden states and run compressed attention with the batch RoPE."""
-        num_tokens = hidden.shape[0]
         context = get_forward_context()
         backend = cast("DsaAttentionBackend", context.attention_backend)
         dsa = cast("DsaMetadata", context.metadata.dsa_metadata)
@@ -808,12 +797,12 @@ class DeepseekV4Attention(Attention):
 
         q_a = self.q_a_proj(hidden)
         qr, qr_pertoken_scale = rms_norm_dynamic_quant(q_a, self.q_a_layernorm.weight, self.q_a_layernorm.eps)
-        q = self.q_b_proj.forward_quantized(qr, qr_pertoken_scale).view(num_tokens, self.num_heads, self.head_dim)
+        q = self.q_b_proj.forward_quantized(qr, qr_pertoken_scale).unflatten(-1, (self.num_heads, -1))
         q = cast("torch.Tensor", kernels.rms_norm(q, self.q_rms_gamma, self.cfg.rms_norm_eps))
 
         ratio = self.cfg.compress_ratios[self.layer_id]
         cos, sin = dsa.input_rope_by_ratio[ratio]
-        kernels.npu_inplace_partial_rotary_mul(q, cos, sin, self.nope_head_dim, self.rope_head_dim)
+        kernels.npu_inplace_partial_rotary_mul(q, cos, sin, tail=True)
 
         if cp_ctx is not None:
             kv_cos, kv_sin = cp_ctx.global_rope_by_ratio[ratio]
@@ -832,14 +821,7 @@ class DeepseekV4Attention(Attention):
             else None,
         )
         # Native DSA rotates the attention output back before o_a/o_b.
-        kernels.npu_inplace_partial_rotary_mul(
-            attn_out,
-            cos,
-            sin,
-            self.nope_head_dim,
-            self.rope_head_dim,
-            inverse=True,
-        )
+        kernels.npu_inplace_partial_rotary_mul(attn_out, cos, sin, tail=True, inverse=True)
         # Two-stage output projection (o_a -> grouped -> o_b).
         num_tokens = attn_out.size(0)
         out = attn_out.view(num_tokens, self.n_local_groups, -1)
@@ -892,28 +874,26 @@ class DeepseekV4Indexer(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.n_head = cfg.index_n_heads
-        self.head_dim = cfg.index_head_dim
-        self.rope_dim = cfg.qk_rope_head_dim
+        head_dim = cfg.index_head_dim
         self.topk = cfg.index_topk
         self.dtype = dtype
-        self.hadamard_scale = cfg.index_head_dim**-0.5 if cfg.index_head_dim else 1.0
         # indexer q projection + scoring weights + compressor (K projection is
         # done by the compressor's wkv, so there is no separate wk/k_norm --
         # matches C++ DeepseekV4IndexerImpl).
         self.wq_b = W8A8DynamicLinear(
             cfg.q_lora_rank,
-            self.n_head * self.head_dim,
+            self.n_head * head_dim,
             device,
             transpose_weight_after_loading=False,
         )
         self.weights_proj = nn.Linear(cfg.hidden_size, self.n_head, bias=False, dtype=dtype, device=device)
         # Compressor: wkv (fused wk+wv, unquantized f32) + wgate + ape + norm.
         # wkv out = 2*head_dim (cat of wk, wv); ape = [4, 2*head_dim].
-        cmp_out = 2 * self.head_dim
+        cmp_out = 2 * head_dim
         self.compressor_wkv = nn.Linear(cfg.hidden_size, cmp_out, bias=False, dtype=torch.float32, device=device)
         self.compressor_wgate = nn.Linear(cfg.hidden_size, cmp_out, bias=False, dtype=torch.float32, device=device)
         self.compressor_ape = nn.Parameter(torch.empty(4, cmp_out, dtype=torch.float32, device=device))
-        self.compressor_norm = RMSNorm(self.head_dim, cfg.rms_norm_eps, dtype=torch.float32, device=device)
+        self.compressor_norm = RMSNorm(head_dim, cfg.rms_norm_eps, dtype=torch.float32, device=device)
         # Keep the checkpoint-facing FP32 parameters while reusing the BF16
         # tensors required by the compressor kernel across forwards.
         self.register_buffer("_compressor_wkv_bf16", None, persistent=False)
@@ -954,19 +934,30 @@ class DeepseekV4Indexer(nn.Module):
             return torch.empty(0, dtype=torch.int32)
         index_cache = layer_cache.index
         device = index_cache.device
+        block_table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.index_cache_idx)
+        query_seq_lens = dsa.actual_seq_lengths_query
+        key_seq_lens = dsa.actual_seq_lengths_kv
+        qli_metadata = dsa.qli_metadata
+        for name, tensor in (
+            ("query_seq_lens", query_seq_lens),
+            ("key_seq_lens", key_seq_lens),
+            ("block_table", block_table),
+            ("qli_metadata", qli_metadata),
+        ):
+            if tensor is None or tensor.numel() == 0:
+                raise RuntimeError(f"QLI {name} must be defined and non-empty")
+            if tensor.device != device:
+                raise RuntimeError(f"QLI {name} must be on {device}, got {tensor.device}")
         # --- build_query (C++ 310-335): wq_b W8A8 matmul over pre-quantized qr. ---
-        q_idx = self.wq_b.forward_quantized(qr, qr_pertoken_scale).view(-1, self.n_head, self.head_dim)
-        if self.rope_dim > 0:
+        q_idx = self.wq_b.forward_quantized(qr, qr_pertoken_scale).unflatten(-1, (self.n_head, -1))
+        if self.cfg.qk_rope_head_dim > 0:
             cos, sin = dsa.input_rope_by_ratio[4]
-            rope_start_dim = max(self.head_dim - self.rope_dim, 0)
-            kernels.npu_inplace_partial_rotary_mul(
-                q_idx, cos.to(q_idx.dtype), sin.to(q_idx.dtype), rope_start_dim, self.rope_dim
-            )
+            kernels.npu_inplace_partial_rotary_mul(q_idx, cos.to(q_idx.dtype), sin.to(q_idx.dtype), tail=True)
         # --- Hadamard rotation on q (C++ 423-424). ---
         hadamard = self._get_hadamard(device)
-        q_idx = _rotate_hadamard(q_idx, hadamard, self.hadamard_scale)
+        q_idx = _rotate_hadamard(q_idx, hadamard)
         # --- build_weights(hidden) (C++ 337-340, 456). ---
-        softmax_mul = (self.head_dim**-0.5) * (self.n_head**-0.5)
+        softmax_mul = (q_idx.size(-1) ** -0.5) * (self.n_head**-0.5)
         weights = self.weights_proj(hidden) * softmax_mul
         # --- Rebuild index cache: compress_kv -> Hadamard -> quant -> scatter. ---
         kv = _compress_kv(
@@ -984,7 +975,7 @@ class DeepseekV4Indexer(nn.Module):
             norm_eps=self.cfg.rms_norm_eps,
         )
         if kv is not None and kv.numel() > 0:
-            kv = _rotate_hadamard(kv, hadamard, self.hadamard_scale)
+            kv = _rotate_hadamard(kv, hadamard)
             kv_quant, kv_scale = kernels.dynamic_quant(kv)
             kv_scale = kv_scale.unsqueeze(-1).to(torch.float16)
             # Scatter kv_quant -> index_cache, kv_scale -> indexer_scale, by slot.
@@ -1002,26 +993,6 @@ class DeepseekV4Indexer(nn.Module):
             scale_sizes = list(index_cache.shape)
             scale_sizes[-1] = 1
             key_dequant_scale = torch.ones(scale_sizes, dtype=torch.float16, device=device)
-        block_table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.index_cache_idx)
-        query_seq_lens = dsa.actual_seq_lengths_query
-        if query_seq_lens.dim() > 0 and query_seq_lens.size(0) > 1:
-            query_seq_lens = query_seq_lens[1:]
-        key_seq_lens = dsa.actual_seq_lengths_kv
-        qli_metadata = dsa.qli_metadata
-        # C++ packs the current forward's DSA metadata onto the runtime device
-        # before building and invoking QLI. Python follows the same ownership
-        # contract in DsaAttentionBackend.prepare_dsa_metadata_for_forward();
-        # do not create per-call copies here because they hide lifecycle bugs.
-        for name, tensor in (
-            ("query_seq_lens", query_seq_lens),
-            ("key_seq_lens", key_seq_lens),
-            ("block_table", block_table),
-            ("qli_metadata", qli_metadata),
-        ):
-            if tensor is None or tensor.numel() == 0:
-                raise RuntimeError(f"QLI {name} must be defined and non-empty")
-            if tensor.device != device:
-                raise RuntimeError(f"QLI {name} must be on {device}, got {tensor.device}")
         topk = kernels.quant_lightning_indexer(
             q_quant,
             index_cache,
@@ -1047,7 +1018,7 @@ class DeepseekV4Indexer(nn.Module):
         if cached is not None and cached.device == device:
             return cached
         n = 1
-        while n < self.head_dim:
+        while n < self.compressor_norm.weight.numel():
             n <<= 1
         mat = torch.ones((1, 1), dtype=self.dtype, device=device)
         m = 1
@@ -1060,15 +1031,7 @@ class DeepseekV4Indexer(nn.Module):
         return mat
 
 
-def _rotate_hadamard(x: torch.Tensor, hadamard: torch.Tensor, scale: float) -> torch.Tensor:
-    """Apply the Hadamard transform to the last dim of ``x``.
-
-    Faithful port of C++ ``rotate_activation_with_hadamard`` ->
-    ``hadamard_transform_ref`` (deepseek_v4_indexer.cpp:61-87): pad the last
-    dim to ``hadamard.size(0)`` (next pow2), matmul, slice back, scale.
-    """
-    if hadamard is None or hadamard.numel() == 0:
-        return x
+def _rotate_hadamard(x: torch.Tensor, hadamard: torch.Tensor) -> torch.Tensor:
     dim = x.size(-1)
     x2d = x.reshape(-1, dim)
     if x2d.dtype != hadamard.dtype:
@@ -1076,12 +1039,8 @@ def _rotate_hadamard(x: torch.Tensor, hadamard: torch.Tensor, scale: float) -> t
     dim_padded = hadamard.size(0)
     if dim != dim_padded:
         x2d = torch.nn.functional.pad(x2d, (0, dim_padded - dim))
-    out = torch.nn.functional.linear(x2d, hadamard)
-    out = out[:, :dim]
-    out = out.reshape(x.shape)
-    if scale != 1.0:
-        out = out * scale
-    return out
+    out = torch.nn.functional.linear(x2d, hadamard)[:, :dim].reshape(x.shape)
+    return out if dim == 1 else out * dim**-0.5
 
 
 # ---------------------------------------------------------------------------
@@ -1439,16 +1398,17 @@ class DeepseekV4DecoderLayer(nn.Module):
     ) -> torch.Tensor:
         # Match DeepseekV4DecoderLayerImpl::forward exactly: HyperConnection
         # selects the 2D sub-input first, then RMSNorm is applied to that input.
-        residual_attn = hidden
-        attn_input, post_attn, comb_attn = self.hc.hc_pre(
-            hidden,
-            self.hc.hc_attn_fn,
-            self.hc.hc_attn_scale,
-            self.hc.hc_attn_base,
-        )
-        attn_input = self.input_layernorm(attn_input)
-        attn_output = self.self_attn(attn_input)
-        hidden = self.hc.hc_post(attn_output, residual_attn, post_attn, comb_attn)
+        dsa = cast("DsaMetadata | None", get_forward_context().metadata.dsa_metadata)
+        if dsa is not None:
+            attn_input, post_attn, comb_attn = self.hc.hc_pre(
+                hidden,
+                self.hc.hc_attn_fn,
+                self.hc.hc_attn_scale,
+                self.hc.hc_attn_base,
+            )
+            attn_input = self.input_layernorm(attn_input)
+            attn_output = self.self_attn(attn_input)
+            hidden = self.hc.hc_post(attn_output, hidden, post_attn, comb_attn)
 
         residual_ffn = hidden
         ffn_input, post_ffn, comb_ffn = self.hc.hc_pre(
@@ -1458,8 +1418,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             self.hc.hc_ffn_base,
         )
         ffn_input = self.post_attention_layernorm(ffn_input)
-        dsa = getattr(get_forward_context().metadata, "dsa_metadata", None)
-        cp_ctx = getattr(dsa, "v4_cp_context", None)
+        cp_ctx = dsa.v4_cp_context if dsa is not None else None
         if cp_ctx is not None:
             # Gather CP query rows before MoE so every expert collective sees the same token set.
             ffn_input = cp_ctx.gather_restore(ffn_input)
@@ -1504,18 +1463,10 @@ class _DeepseekV4ForwardSetup:
         metadata = context.metadata
         backend = cast("DsaAttentionBackend", context.attention_backend)
         cp_ctx = None
-        q_seq_lens = metadata.q_seq_lens_host
-        if (
-            self.cfg.cp_size > 1
-            and not metadata.is_dummy
-            and (metadata.is_prefill or metadata.is_chunked_prefill)
-            and q_seq_lens is not None
-            and q_seq_lens.numel() > 0
-        ):
+        if self.cfg.cp_size > 1 and not metadata.is_dummy and (metadata.is_prefill or metadata.is_chunked_prefill):
             seq_lens = cp_host_seq_lens(metadata, include_prefix=True)
             if seq_lens is None:
-                message = "DeepSeek-V4 context parallelism requires host KV sequence lengths"
-                raise ValueError(message)
+                raise ValueError("DeepSeek-V4 context parallelism requires host query and KV sequence lengths")
             cp_ctx = build_deepseek_v4_cp_context(
                 self.cfg.cp_size,
                 self.cfg.cp_rank,

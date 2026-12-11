@@ -51,7 +51,6 @@ class _StaticAttentionMetadata:
     paged_kv_indptr: torch.Tensor
     paged_kv_indices: torch.Tensor
     paged_kv_last_page_len: torch.Tensor
-    qo_indptr: torch.Tensor | None = None
     q_cu_seq_lens: torch.Tensor | None = None
     kv_cu_seq_lens: torch.Tensor | None = None
     kv_seq_lens_host: torch.Tensor | None = None
@@ -295,7 +294,7 @@ class DecodeCudaGraphRunner(BaseRunner):
                 dtype=torch.int32,
                 device=device,
             ),
-            qo_indptr=torch.arange(0, padded_batch_size + 1, query_width, dtype=torch.int32, device=device),
+            q_cu_seq_lens=torch.arange(0, padded_batch_size + 1, query_width, dtype=torch.int32, device=device),
             max_query_len=query_width,
             linear_state_indices=torch.zeros(padded_requests, dtype=torch.int32, device=device),
             dp_execution_token_counts=(padded_batch_size,) * self.dp_size,

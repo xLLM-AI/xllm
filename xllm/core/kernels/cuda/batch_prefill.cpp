@@ -28,8 +28,7 @@ void batch_prefill(const std::string& uri,
                    torch::Tensor kv_cu_seq_lens,
                    int64_t sliding_window,
                    double sm_scale,
-                   torch::Tensor output,
-                   std::optional<torch::Tensor>& output_lse) {
+                   torch::Tensor output) {
   std::string backend =
       determine_attention_backend(/*pos_encoding_mode=*/0,
                                   /*use_fp16_qk_reduction=*/false,
@@ -46,8 +45,7 @@ void batch_prefill(const std::string& uri,
         to_ffi_tensor(q_cu_seq_lens),
         to_ffi_tensor(kv_cu_seq_lens),
         to_ffi_tensor(output),
-        output_lse.has_value() ? to_ffi_tensor(output_lse.value())
-                               : ffi::Optional<ffi::Tensor>(),
+        /*maybe_lse=*/ffi::Optional<ffi::Tensor>(),
         /*mask_mode_code=*/1,
         /*kv_layout_code=*/0,  // NHD layout
         sliding_window - 1,
@@ -76,8 +74,7 @@ void batch_prefill(const std::string& uri,
         to_ffi_tensor(q_cu_seq_lens),
         to_ffi_tensor(kv_cu_seq_lens),
         to_ffi_tensor(output),
-        output_lse.has_value() ? to_ffi_tensor(output_lse.value())
-                               : ffi::Optional<ffi::Tensor>(),
+        /*maybe_lse=*/ffi::Optional<ffi::Tensor>(),
         /*mask_mode_code=*/1,
         /*kv_layout_code=*/0,  // NHD layout
         sliding_window - 1,

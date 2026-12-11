@@ -481,6 +481,8 @@ class LongCatImageEditPipelineImpl : public torch::nn::Module {
     int64_t total_seq_len = prefix_full_len + max_sequence_length + suffix_len;
     std::vector<int32_t> input_ids_flat;
     std::vector<int32_t> attention_mask_flat;
+    std::vector<std::pair<int64_t, int64_t>> padding_ranges;
+    padding_ranges.reserve(batch_size);
     input_ids_flat.reserve(batch_size * total_seq_len);
     attention_mask_flat.reserve(batch_size * total_seq_len);
 
@@ -501,6 +503,11 @@ class LongCatImageEditPipelineImpl : public torch::nn::Module {
         } else {
           break;
         }
+      }
+      if (non_pad_count < max_sequence_length) {
+        const int64_t start = i * total_seq_len + prefix_full_len;
+        padding_ranges.emplace_back(start + non_pad_count,
+                                    start + max_sequence_length);
       }
       for (int64_t j = 0; j < max_sequence_length; ++j) {
         attention_mask_flat.push_back(j < non_pad_count ? 1 : 0);
@@ -532,8 +539,17 @@ class LongCatImageEditPipelineImpl : public torch::nn::Module {
     mm_data.set(MMType::IMAGE, std::move(mm_items));
     std::vector<MMData> mm_data_list(static_cast<size_t>(batch_size), mm_data);
     MMBatchData mm_batch(std::move(mm_data_list));
-    ModelParams input_params = build_longcat_input_params(
-        tokens_flat, positions_2d, attention_mask, mm_batch);
+    ModelParams input_params =
+        build_longcat_prefill_params(positions_2d, tokens_flat.device());
+    input_params.attention.host.padding_ranges_ = std::move(padding_ranges);
+    input_params.multimodal->mm_data =
+        MMBatchData::to(mm_batch, options_.device());
+    input_params.attn_metadata = std::make_shared<layer::AttentionMetadata>(
+        layer::AttentionMetadataBuilder::build(
+            input_params,
+            &context_.get_model_args(/*component=*/"text_encoder")));
+    input_params.embedding.input_embedding =
+        text_encoder_->get_input_embeddings(tokens_flat, input_params);
     auto model_output = text_encoder_->forward(
         tokens_flat, positions_2d, kv_caches, input_params);
     torch::Tensor hidden_states_flat = model_output.hidden_states;
@@ -781,35 +797,6 @@ class LongCatImageEditPipelineImpl : public torch::nn::Module {
     }
 
     return position_ids.reshape({3, -1}).contiguous();
-  }
-
-  ModelParams build_longcat_input_params(
-      const torch::Tensor& tokens,
-      const torch::Tensor& positions,
-      const torch::Tensor& attention_mask,
-      std::optional<MMBatchData> mm_data_opt = std::nullopt) {
-    ModelParams params =
-        build_longcat_prefill_params(positions, tokens.device());
-
-    // Set mm_data before get_input_embeddings
-    if (mm_data_opt.has_value()) {
-      params.multimodal->mm_data =
-          MMBatchData::to(mm_data_opt.value(), options_.device());
-    }
-
-    // Build attention metadata before get_input_embeddings
-    // (may be needed by multimodal processing)
-    params.attn_metadata = std::make_shared<layer::AttentionMetadata>(
-        layer::AttentionMetadataBuilder::build(
-            params, context_.get_model_args("text_encoder").enable_mla()));
-    params.attn_metadata->is_causal = true;
-    params.embedding.input_embedding =
-        text_encoder_->get_input_embeddings(tokens, params);
-    if (attention_mask.defined() && attention_mask.size(0) > 0) {
-      params.graph.attn_mask = attention_mask.view({-1}).to(torch::kFloat32);
-    }
-
-    return params;
   }
 
   std::vector<torch::Tensor> forward_(

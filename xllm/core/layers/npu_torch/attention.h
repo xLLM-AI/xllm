@@ -17,11 +17,9 @@ limitations under the License.
 
 #include <torch/torch.h>
 
-#include <tuple>
-
 #include "core/kv_cache/storage/kv_cache.h"
+#include "core/layers/common/attention_metadata.h"
 #include "framework/model/model_params.h"
-#include "layers/common/attention_metadata.h"
 
 namespace xllm {
 
@@ -34,39 +32,32 @@ class AttentionImpl : public torch::nn::Module {
   AttentionImpl() = default;
 
   AttentionImpl(int64_t num_heads,
-                int64_t head_size,
-                float scale,
                 int64_t num_kv_heads,
                 bool enable_fia_decode = false,
                 ProcessGroup* dcp_group = nullptr);
 
-  std::tuple<torch::Tensor, std::optional<torch::Tensor>> forward(
-      const AttentionMetadata& attn_metadata,
-      torch::Tensor& query,
-      torch::Tensor& key,
-      torch::Tensor& value,
-      KVCache& kv_cache);
+  torch::Tensor forward(const AttentionMetadata& attn_metadata,
+                        torch::Tensor& query,
+                        torch::Tensor& key,
+                        torch::Tensor& value,
+                        KVCache& kv_cache);
 
  private:
-  void prefill_forward(torch::Tensor& query,
-                       torch::Tensor& key,
-                       torch::Tensor& value,
-                       torch::Tensor& output,
-                       const torch::Tensor& k_cache,
-                       const torch::Tensor& v_cache,
-                       const AttentionMetadata& attn_metadata,
-                       const torch::Tensor* physical_block_table);
+  torch::Tensor prefill_forward(const torch::Tensor& query,
+                                const torch::Tensor& key,
+                                const torch::Tensor& value,
+                                const torch::Tensor& k_cache,
+                                const torch::Tensor& v_cache,
+                                const AttentionMetadata& attn_metadata,
+                                const torch::Tensor* paged_block_table);
 
-  void decoder_forward(torch::Tensor& query,
-                       torch::Tensor& output,
-                       const torch::Tensor& k_cache,
-                       const torch::Tensor& v_cache,
-                       const AttentionMetadata& attn_metadata,
-                       const torch::Tensor* physical_block_table);
+  torch::Tensor decoder_forward(const torch::Tensor& query,
+                                const torch::Tensor& k_cache,
+                                const torch::Tensor& v_cache,
+                                const AttentionMetadata& attn_metadata,
+                                const torch::Tensor* physical_block_table);
 
   int64_t num_heads_;
-  int64_t head_size_;
-  float scale_;
   int64_t num_kv_heads_;
   bool enable_fia_decode_;
   ProcessGroup* dcp_group_;

@@ -36,7 +36,6 @@ void batch_decode(const std::string& uri,
                   int64_t sliding_window,
                   double sm_scale,
                   torch::Tensor output,
-                  std::optional<torch::Tensor>& output_lse,
                   bool use_tensor_core,
                   std::optional<torch::Tensor> qo_indptr,
                   bool is_causal) {
@@ -56,7 +55,6 @@ void batch_decode(const std::string& uri,
                           sliding_window,
                           sm_scale,
                           output,
-                          output_lse,
                           qo_indptr,
                           /*causal=*/grouped_queries && is_causal);
   } else {
@@ -73,8 +71,7 @@ void batch_decode(const std::string& uri,
         to_ffi_tensor(paged_kv_indices),
         to_ffi_tensor(paged_kv_last_page_len),
         to_ffi_tensor(output),
-        output_lse.has_value() ? to_ffi_tensor(output_lse.value())
-                               : ffi::Optional<ffi::Tensor>(),
+        /*maybe_lse=*/ffi::Optional<ffi::Tensor>(),
         /*kv_layout_code=*/0,  // NHD layout
         sliding_window - 1,
         support_pdl(),

@@ -113,12 +113,7 @@ def test_graph_binding_keeps_inactive_context_and_refreshes_padding() -> None:
     entry.static_input_ids = torch.zeros(8, dtype=torch.int32)
     entry.static_positions = torch.zeros(8, dtype=torch.int32)
     empty = torch.zeros(8, dtype=torch.int32)
-    entry.static_metadata = StaticGraphAttentionMetadata(
-        slot_mapping=empty,
-        paged_kv_indptr=empty,
-        paged_kv_indices=empty,
-        paged_kv_last_page_len=empty,
-    )
+    entry.static_metadata = StaticGraphAttentionMetadata(slot_mapping=empty)
     batch = InputBatch.from_runtime(entry.static_input_ids, entry.static_positions, _metadata(num_tokens=8))
     AclGraphRunner._bind_graph_input_batch(runner, entry, batch)
     padding = entry.is_padding

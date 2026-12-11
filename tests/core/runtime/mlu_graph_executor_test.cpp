@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_output.h"
 #include "core/framework/model/model_params.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/runtime/mlu_graph_planner.h"
 #include "mlu_graph_executor_impl.h"
@@ -229,6 +230,8 @@ class MluGraphExecutorTest : public ::testing::Test {
     input_params.attention.device.q_seq_lens = q_seq_lens;
     input_params.attention.device.kv_seq_lens = kv_seq_lens;
     input_params.attention.host.q_seq_lens = q_seq_lens_vec;
+    input_params.attention.host.q_cu_seq_lens =
+        util::query_start_loc(q_seq_lens_vec);
     input_params.attention.host.kv_seq_lens = kv_seq_lens_vec;
     input_params.embedding.input_embedding = input_embedding;
 

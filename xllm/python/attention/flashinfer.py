@@ -129,7 +129,7 @@ class FlashInferBackend(AttentionBackend):
     def _paged_query_plan_inputs(
         self, metadata: AttentionMetadata, graph_mode: bool
     ) -> tuple[flashinfer.BatchPrefillWithPagedKVCacheWrapper, torch.Tensor, torch.Tensor, torch.Tensor]:
-        query_indptr = metadata.qo_indptr if metadata.qo_indptr is not None else metadata.q_cu_seq_lens
+        query_indptr = metadata.q_cu_seq_lens
         if query_indptr is None:
             raise RuntimeError("paged attention requires query offsets")
         if not graph_mode:
@@ -298,9 +298,9 @@ class FlashInferBackend(AttentionBackend):
         k_cache, v_cache = layer_cache.key, layer_cache.value
         if k_cache is None or v_cache is None:
             raise RuntimeError(f"full-attention KV cache is missing for layer {layer.layer_id}")
-        q_3d = q.view(-1, layer.num_heads, layer.head_dim)
-        k_3d = k.view(-1, layer.num_kv_heads, layer.head_dim)
-        v_3d = v.view(-1, layer.num_kv_heads, layer.head_dim)
+        q_3d = q.view(-1, layer.num_heads, self.head_dim)
+        k_3d = k.view(-1, layer.num_kv_heads, self.head_dim)
+        v_3d = v.view(-1, layer.num_kv_heads, self.head_dim)
 
         if self._head_dim_padding:
             # Zero padding preserves Q.K and V; scale remains based on logical D.
@@ -322,4 +322,4 @@ class FlashInferBackend(AttentionBackend):
 
         if self._head_dim_padding:
             output = output[..., : self.head_dim].contiguous()
-        return output.view(-1, layer.num_heads * layer.head_dim)
+        return output.view(-1, layer.num_heads * self.head_dim)

@@ -29,7 +29,7 @@ class DenseDcpMetadata:
     """
 
     local_slot_mapping: torch.Tensor
-    query_seq_ends: list[int]
+    q_cu_seq_lens: list[int]
     local_kv_lengths: list[int]
     empty_kv_shards: torch.Tensor
     block_table: torch.Tensor | None

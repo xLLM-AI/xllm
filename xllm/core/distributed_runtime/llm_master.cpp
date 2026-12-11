@@ -73,7 +73,6 @@ LLMMaster::LLMMaster(const Options& options)
       << "Failed to load model args from " << options_.model_path();
   const std::string& model_type = model_args_.model_type();
   options_.validate(model_type);
-  options_.enable_mla(model_args_.enable_mla());
   const bool use_speculative_engine = options_.num_speculative_tokens() > 0;
   const EngineType engine_type =
       use_speculative_engine ? EngineType::SSM : EngineType::LLM;

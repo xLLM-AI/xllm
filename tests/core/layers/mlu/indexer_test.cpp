@@ -24,6 +24,8 @@ limitations under the License.
 #include <sstream>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/model/model_input_types.h"
+#include "core/framework/model/seq_lens.h"
 #include "framework/model/model_args.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/parallel_state/parallel_state.h"
@@ -160,7 +162,11 @@ class IndexerTest : public ::testing::Test {
     metadata.slot_mapping =
         torch::arange(1, batch_size * max_query_len + 1, int_option_);
 
-    metadata.set_query_lengths(std::vector<int32_t>(batch_size, max_query_len));
+    metadata.use_query_layout(AttentionMetadata(
+        AttentionHostInput{.q_cu_seq_lens =
+                               util::query_start_loc(std::vector<int32_t>(
+                                   batch_size, max_query_len))},
+        metadata.q_cu_seq_lens));
     metadata.max_seq_len = max_seq_len;
     metadata.total_kv_len = batch_size * max_query_len;
     metadata.compute_dtype = "bfloat16";
@@ -214,7 +220,10 @@ class IndexerTest : public ::testing::Test {
     }
     metadata.slot_mapping = torch::tensor(slot_mapping, int_option_);
 
-    metadata.set_query_lengths(std::vector<int32_t>(batch_size, current_len));
+    metadata.use_query_layout(AttentionMetadata(
+        AttentionHostInput{.q_cu_seq_lens = util::query_start_loc(
+                               std::vector<int32_t>(batch_size, current_len))},
+        metadata.q_cu_seq_lens));
     metadata.max_seq_len = total_len;
     metadata.total_kv_len = batch_size * total_len;
     metadata.compute_dtype = "bfloat16";

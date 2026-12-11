@@ -122,19 +122,16 @@ torch::Tensor quant_lightning_indexer_metadata(
     int64_t head_dim,
     const torch::Tensor& actual_seq_lengths_query,
     const torch::Tensor& actual_seq_lengths_key,
-    int64_t max_seqlen_q,
-    int64_t max_seqlen_k,
     int64_t sparse_count,
     int64_t cmp_ratio) {
   const torch::DeviceGuard guard(actual_seq_lengths_query.device());
   const int64_t batch_size = actual_seq_lengths_key.numel();
+  const int64_t max_seq_len = 0;
   auto metadata =
       torch::zeros({optiling::QLI_META_SIZE},
                    actual_seq_lengths_query.options().dtype(torch::kInt32));
   char query_layout[] = "TND";
   char key_layout[] = "PA_BSND";
-  char* layout_query = query_layout;
-  char* layout_key = key_layout;
 
   EXEC_NPU_CMD_EXT(aclnnXllmKernelQuantLightningIndexerMetadata,
                    actual_seq_lengths_query,
@@ -145,10 +142,10 @@ torch::Tensor quant_lightning_indexer_metadata(
                    kQuantMode,  // query_quant_mode
                    kQuantMode,  // key_quant_mode
                    batch_size,
-                   max_seqlen_q,
-                   max_seqlen_k,
-                   layout_query,
-                   layout_key,
+                   max_seq_len,  // max_seqlen_q
+                   max_seq_len,  // max_seqlen_k
+                   query_layout,
+                   key_layout,
                    sparse_count,
                    kSparseMode,
                    kUnlimitedWindow,
@@ -179,11 +176,10 @@ TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
       "block_table, "
       "int selected_count, int cmp_ratio) -> Tensor");
   m.def(
+      /*schema=*/
       "quant_lightning_indexer_metadata(int num_heads_q, int num_heads_k, "
       "int head_dim, Tensor actual_seq_lengths_query, Tensor "
-      "actual_seq_lengths_key, "
-      "int max_seqlen_q, int max_seqlen_k, int sparse_count, int cmp_ratio) -> "
-      "Tensor");
+      "actual_seq_lengths_key, int sparse_count, int cmp_ratio) -> Tensor");
   m.def(
       "scatter_nd_update(Tensor(a!) value, Tensor indices, Tensor updates) -> "
       "()");

@@ -87,7 +87,6 @@ TEST_F(GlmCachePartitionTest, HybridPartitionsMatchStorageAndStateGrowth) {
           .linear_value_head_dim(1)
           .linear_conv_kernel_dim(2)
           .mamba_ssm_dtype("float32")
-          .enable_mla(true)
           .kv_lora_rank(16)
           .qk_rope_head_dim(8)
           .index_n_heads(1)

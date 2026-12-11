@@ -313,15 +313,14 @@ class AscendSFADCPImpl:
         actual_seq_lengths_key: torch.Tensor,
         block_table: torch.Tensor,
         *,
-        sparse_mode: int,
+        is_causal: bool = True,
         return_lse: bool,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         kv = kv_cache[0]
         key_rope = kv_cache[1] if len(kv_cache) > 1 else None
         attention_out, softmax_max, softmax_sum = sparse_flash_attention_lse(
-            query=ql_nope,
-            key=kv,
-            value=kv,
+            q=ql_nope,
+            kv=kv,
             sparse_indices=topk_indices,
             block_table=block_table,
             actual_seq_lengths_query=actual_seq_lengths_query,
@@ -329,11 +328,7 @@ class AscendSFADCPImpl:
             query_rope=q_pe if has_rope_dim(q_pe) else None,
             key_rope=key_rope if has_rope_dim(key_rope) else None,
             scale_value=self.scale,
-            sparse_block_size=1,
-            layout_query="TND",
-            layout_kv="PA_BSND",
-            sparse_mode=sparse_mode,
-            attention_mode=2,
+            is_causal=is_causal,
             return_softmax_lse=return_lse,
         )
         if return_lse:
@@ -379,7 +374,6 @@ class AscendSFADCPImpl:
                 actual_seq_lengths_query,
                 actual_seq_lengths_key,
                 block_table,
-                sparse_mode=3,
                 return_lse=False,
             )
 
@@ -398,7 +392,7 @@ class AscendSFADCPImpl:
             actual_seq_lengths_query,
             dcp_context.seq_lens,
             dcp_context.block_table,
-            sparse_mode=0,
+            is_causal=False,
             return_lse=True,
         )
         softmax_lse = softmax_max + torch.log(softmax_sum)
@@ -408,12 +402,12 @@ class AscendSFADCPImpl:
             packed_send_shape,
         )
 
-        num_tokens, num_heads, head_dim = (int(x) for x in sfa_output.shape)
+        num_tokens, num_heads = sfa_output.shape[:2]
         softmax_lse = normalize_attention_lse(softmax_lse, num_tokens, num_heads)
         dcp_size = int(self.dcp_size)
-        send_shape = packed_send_shape(num_tokens, num_heads, head_dim, dcp_size, scatter_dim=1, dtype=sfa_output.dtype)
+        send_shape = packed_send_shape(sfa_output, dcp_size, scatter_dim=1)
         send = torch.empty(send_shape, dtype=sfa_output.dtype, device=sfa_output.device)
         recv = torch.empty(send_shape, dtype=sfa_output.dtype, device=sfa_output.device)
         pack_dcp_output_lse(sfa_output, softmax_lse, dcp_size, scatter_dim=1, send=send)
         dist.all_to_all_single(recv, send, group=self.dcp_group)
-        return fused_dcp_lse_combine(recv, head_dim, scatter_dim=1)
+        return fused_dcp_lse_combine(recv, scatter_dim=1)

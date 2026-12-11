@@ -73,7 +73,6 @@ def test_chunk_prefill_output_and_readonly_state(tokens: int, dim: int, fused_ga
         v.unsqueeze(0),
         (raw if fused_gate else gate).unsqueeze(0),
         beta.unsqueeze(0),
-        dim**-0.5,
         initial_state=initial,
         cu_seqlens=[0, tokens],
         a_log=a_log if fused_gate else None,
@@ -215,7 +214,6 @@ def test_large_prefill_three_stage_output_and_state(graph: bool, gate_mode: str)
             v,
             gate,
             beta,
-            dim**-0.5,
             initial_state=initial,
             cu_seqlens=[0, tokens],
             a_log=a_log,
@@ -253,7 +251,6 @@ def test_prefill_aclgraph_replays_changed_inputs() -> None:
             v.unsqueeze(0),
             gate.unsqueeze(0),
             beta.unsqueeze(0),
-            128**-0.5,
             initial_state=initial,
             cu_seqlens=[0, 65],
         )

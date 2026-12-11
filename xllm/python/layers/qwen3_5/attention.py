@@ -53,9 +53,9 @@ class Qwen3_5Attention(nn.Module):
         self.cfg = cfg
         self.layer_id = layer_id
         self.num_heads, self.num_kv_heads = cfg.head_split()
-        self.head_dim = cfg.head_dim
-        self.q_size = self.num_heads * self.head_dim
-        self.kv_size = self.num_kv_heads * self.head_dim
+        head_dim = cfg.head_dim or cfg.hidden_size // cfg.n_heads
+        self.q_size = self.num_heads * head_dim
+        self.kv_size = self.num_kv_heads * head_dim
         q_multiplier = 2 if cfg.attn_output_gate else 1
         self.attn_output_gate = cfg.attn_output_gate
         self.qkv_proj = ColumnParallelLinear(
@@ -75,26 +75,19 @@ class Qwen3_5Attention(nn.Module):
             device=device,
         )
         self.q_norm = self.normalization_cls(
-            self.head_dim,
+            head_dim,
             cfg.rms_norm_eps,
             dtype=dtype,
             device=device,
         )
         self.k_norm = self.normalization_cls(
-            self.head_dim,
+            head_dim,
             cfg.rms_norm_eps,
             dtype=dtype,
             device=device,
         )
         self.rotary = rotary
-        self.attn = Attention(
-            self.num_heads,
-            self.num_kv_heads,
-            self.head_dim,
-            self.head_dim**-0.5,
-            0,
-            layer_id,
-        )
+        self.attn = Attention(self.num_heads, self.num_kv_heads, layer_id)
         self.use_fused_qkv = False
 
     def _finish_loading(self) -> None:
@@ -122,21 +115,21 @@ class Qwen3_5Attention(nn.Module):
                 [2 * self.q_size, self.kv_size, self.kv_size],
                 dim=-1,
             )
-            q_gate = q_gate.view(-1, self.num_heads, 2 * self.head_dim)
-            q, gate = q_gate.chunk(2, dim=-1)
+            q_gate = q_gate.unflatten(-1, (self.num_heads, 2, -1))
+            q, gate = q_gate.unbind(dim=2)
         else:
             q, k, v = qkv.split(
                 [self.q_size, self.kv_size, self.kv_size],
                 dim=-1,
             )
-            q = q.view(-1, self.num_heads, self.head_dim)
+            q = q.unflatten(-1, (self.num_heads, -1))
             gate = None
-        k = k.view(-1, self.num_kv_heads, self.head_dim)
+        k = k.unflatten(-1, (self.num_kv_heads, -1))
         q = self.q_norm(q)
         k = self.k_norm(k)
-        q = self.rotary(positions, q).reshape(-1, self.q_size)
-        k = self.rotary(positions, k).reshape(-1, self.kv_size)
+        q = self.rotary(positions, q).flatten(1)
+        k = self.rotary(positions, k).flatten(1)
         output = self.attn(q, k, v)
         if gate is not None:
-            output = output * torch.sigmoid(gate.reshape(-1, self.q_size))
+            output = output * torch.sigmoid(gate.flatten(1))
         return self.o_proj(output)

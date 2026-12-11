@@ -67,15 +67,15 @@ class Qwen3Config:
     n_layers: int = 28
     n_heads: int = 16
     n_kv_heads: int = 8
-    head_dim: int = 128
+    head_dim: int = 0
     intermediate_size: int = 3072
     rms_norm_eps: float = 1e-6
     rope_theta: float = 1e6
     max_position_embeddings: int = 40960
     vocab_size: int = 151936
     tie_word_embeddings: bool = True
-    sliding_window: int = 0
     causal: bool = True
+    sliding_window: int = 0
     attention_bias: bool = False
     tp_size: int = 1
     tp_rank: int = 0
@@ -90,6 +90,7 @@ class Qwen3Config:
     def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Self:
         hidden = int(pick_config_value(d, "hidden_size", default=1024))
         n_heads = int(pick_config_value(d, "n_heads", "num_attention_heads", default=16))
+        head_dim = int(pick_config_value(d, "head_dim", default=0))
         rope_scaling = d.get("rope_scaling")
         if not isinstance(rope_scaling, dict):
             # ModelArgs also has an unrelated legacy integer rope_scaling
@@ -102,15 +103,15 @@ class Qwen3Config:
             n_layers=int(pick_config_value(d, "n_layers", "num_hidden_layers", default=28)),
             n_heads=n_heads,
             n_kv_heads=int(pick_config_value(d, "n_kv_heads", "num_key_value_heads", default=n_heads)),
-            head_dim=int(pick_config_value(d, "head_dim", default=hidden // n_heads)),
+            head_dim=head_dim if head_dim and head_dim != hidden // n_heads else 0,
             intermediate_size=int(pick_config_value(d, "intermediate_size", default=3072)),
             rms_norm_eps=float(pick_config_value(d, "rms_norm_eps", default=1e-6)),
             rope_theta=float(pick_config_value(d, "rope_theta", default=1e6)),
             max_position_embeddings=int(pick_config_value(d, "max_position_embeddings", default=40960)),
             vocab_size=int(pick_config_value(d, "vocab_size", default=151936)),
             tie_word_embeddings=bool(pick_config_value(d, "tie_word_embeddings", default=True)),
-            sliding_window=pick_config_value(d, "sliding_window", default=0),
             causal=pick_config_value(d, "causal", default=True),
+            sliding_window=pick_config_value(d, "sliding_window", default=0),
             attention_bias=bool(pick_config_value(d, "attention_bias", default=False)),
             tp_size=int(pick_config_value(parallel_config, "tp_size", default=1)),
             tp_rank=int(pick_config_value(parallel_config, "tp_rank", default=0)),
@@ -144,9 +145,9 @@ class Qwen3Attention(nn.Module):
         tp = cfg.tp_size
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
-        self.head_dim = cfg.head_dim
-        self.q_size = num_heads * self.head_dim
-        self.kv_size = num_kv_heads * self.head_dim
+        head_dim = cfg.head_dim or cfg.hidden_size // cfg.n_heads
+        self.q_size = num_heads * head_dim
+        self.kv_size = num_kv_heads * head_dim
 
         self.qkv_proj = ColumnParallelLinear(
             cfg.hidden_size,
@@ -164,15 +165,13 @@ class Qwen3Attention(nn.Module):
             dtype=dtype,
             device=device,
         )
-        self.q_norm = RMSNorm(self.head_dim, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.k_norm = RMSNorm(self.head_dim, cfg.rms_norm_eps, dtype=dtype, device=device)
+        self.q_norm = RMSNorm(head_dim, cfg.rms_norm_eps, dtype=dtype, device=device)
+        self.k_norm = RMSNorm(head_dim, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.attn = Attention(
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
-            head_dim=self.head_dim,
-            scale=self.head_dim**-0.5,
-            sliding_window=cfg.sliding_window,
             causal=cfg.causal,
+            sliding_window=cfg.sliding_window,
             layer_id=layer_id,
         )
 
@@ -195,12 +194,14 @@ class Qwen3Attention(nn.Module):
             # table; q/k stay 2D [N, num_heads*head_dim] as npu_mrope requires.
             num_tokens = qkv.size(0)
             q = rms_norm(
-                qkv[:, : self.q_size].reshape(num_tokens * self.num_heads, self.head_dim),
+                qkv[:, : self.q_size].reshape(num_tokens * self.num_heads, self.q_norm.weight.numel()),
                 self.q_norm.weight,
                 self.q_norm.eps,
             ).view(num_tokens, self.q_size)
             k = rms_norm(
-                qkv[:, self.q_size : self.q_size + self.kv_size].reshape(num_tokens * self.num_kv_heads, self.head_dim),
+                qkv[:, self.q_size : self.q_size + self.kv_size].reshape(
+                    num_tokens * self.num_kv_heads, self.k_norm.weight.numel()
+                ),
                 self.k_norm.weight,
                 self.k_norm.eps,
             ).view(num_tokens, self.kv_size)
@@ -210,7 +211,7 @@ class Qwen3Attention(nn.Module):
                 q,
                 k,
                 cos_sin_cache,
-                self.head_dim,
+                num_kv_heads=self.num_kv_heads,
                 mrope_section=list(mrope_section),
                 rotary_mode="half",
                 cache_mode="interleave",
@@ -311,7 +312,7 @@ class Qwen3Model(nn.Module):
                 device=device,
             )
         self.rotary = RotaryEmbedding(
-            cfg.head_dim,
+            cfg.head_dim or cfg.hidden_size // cfg.n_heads,
             cfg.max_position_embeddings,
             cfg.rope_theta,
             dtype=dtype,

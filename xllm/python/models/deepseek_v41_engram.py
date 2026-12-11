@@ -130,7 +130,6 @@ class EngramLayout:
         num_embeddings: Sequence[int],
         max_ngram_size: int,
         n_heads: int,
-        head_dim: int,
         vocab_size: int,
         compressed_vocab_size: int,
         pad_token_id: int,
@@ -139,7 +138,6 @@ class EngramLayout:
         self.num_embeddings: tuple[int, ...] = tuple(int(n) for n in num_embeddings)
         self.max_ngram_size = int(max_ngram_size)
         self.n_heads = int(n_heads)
-        self.head_dim = int(head_dim)
         self.vocab_size = int(vocab_size)
         self.compressed_vocab_size = int(compressed_vocab_size)
         self.pad_token_id = int(pad_token_id)
@@ -374,8 +372,9 @@ class EngramHashState(nn.Module):
             return False
         if self._kv_cache_ref is not None and self._kv_cache_ref() is swa_cache:
             return True
-        flat_rows = swa_cache.numel() // swa_cache.size(-1) if swa_cache.dim() > 1 else swa_cache.numel()
-        self._cache = torch.zeros(flat_rows, dtype=torch.int32, device=swa_cache.device)
+        self._cache = torch.zeros(swa_cache.shape[:-1], dtype=torch.int32, device=swa_cache.device).view(
+            -1, swa_cache.size(1)
+        )
         self._kv_cache_ref = weakref.ref(swa_cache)
         return True
 
@@ -387,7 +386,6 @@ class EngramHashState(nn.Module):
         dead_mask: torch.Tensor,
         slot_mapping: torch.Tensor | None,
         block_table: torch.Tensor | None,
-        swa_block_size: int,
     ) -> torch.Tensor:
         num_tokens = input_ids.shape[0]
         num_layers = len(self.layout.layer_ids)
@@ -408,13 +406,22 @@ class EngramHashState(nn.Module):
         rows = torch.arange(num_tokens, device=device)
         rolling = torch.zeros(num_tokens, num_layers, dtype=torch.int64, device=device)
         blocked = torch.zeros(num_tokens, dtype=torch.bool, device=device)
-        cache = self._cache
+        paged_cache = self._cache
+        cache = None if paged_cache is None else paged_cache.view(-1)
+        block_size = 0 if paged_cache is None else paged_cache.size(1)
+        if cache is not None and block_table is not None:
+            block_table = block_table.to(torch.int64)
+            req = req.clamp(0, block_table.size(0) - 1)
         for shift in range(max_ngram):
             lookback = pos - shift
             in_batch = lookback >= chunk_start
             source = self._chunk_source(comp, rows, shift, in_batch, num_tokens)
             if cache is not None and block_table is not None:
-                source = self._cache_source(cache, source, req, lookback, in_batch, block_table, swa_block_size)
+                clamped = lookback.clamp_min(0)
+                col = torch.div(clamped, block_size, rounding_mode="floor") % block_table.size(1)
+                block = block_table[req, col]
+                slot = (block * block_size + clamped % block_size).clamp(0, cache.numel() - 1)
+                source = torch.where(in_batch, source, cache.index_select(0, slot).to(torch.int64))
             blocked = blocked | (lookback < 0) | (source == ENGRAM_DEAD_ID)
             value = torch.where(blocked, self.pad_id, source)
             rolling ^= value.unsqueeze(1) * self.multipliers[:, shift].unsqueeze(0)
@@ -467,25 +474,6 @@ class EngramHashState(nn.Module):
         source = comp.index_select(0, source_row)
         return torch.where(in_batch, source, torch.zeros_like(source))
 
-    @staticmethod
-    def _cache_source(
-        cache: torch.Tensor,
-        source: torch.Tensor,
-        req: torch.Tensor,
-        lookback: torch.Tensor,
-        in_batch: torch.Tensor,
-        block_table: torch.Tensor,
-        swa_block_size: int,
-    ) -> torch.Tensor:
-        table_cols = block_table.shape[1]
-        clamped = lookback.clamp_min(0)
-        col = torch.div(clamped, swa_block_size, rounding_mode="floor") % table_cols
-        req_safe = req.clamp(0, block_table.shape[0] - 1)
-        block = block_table.to(torch.int64)[req_safe, col]
-        slot = (block * swa_block_size + clamped % swa_block_size).clamp(0, cache.numel() - 1)
-        fallback = cache.index_select(0, slot).to(torch.int64)
-        return torch.where(in_batch, source, fallback)
-
 
 # FP8 tables use raw E4M3/UE8M0 bytes; Ascend int8_sym tables use FP32 group scales.
 ENGRAM_STORAGE_FP8 = "fp8"
@@ -528,7 +516,6 @@ class EngramEmbedding(nn.Module):
         if dim % quant_block != 0:
             raise ValueError(f"engram head dim {dim} is not divisible by {quant_block}")
         self.num_embeddings = int(num_embeddings)
-        self.dim = int(dim)
         self.quant_block = int(quant_block)
         self.storage = storage
         self.n_hash_cols = len(head_sizes)
@@ -541,13 +528,13 @@ class EngramEmbedding(nn.Module):
         self.tp_size = int(tp_size)
         if storage == ENGRAM_STORAGE_INT8:
             self.weight = nn.Parameter(
-                torch.empty(self.part_num_embeddings, self.dim, dtype=torch.int8, device=device),
+                torch.empty(self.part_num_embeddings, dim, dtype=torch.int8, device=device),
                 requires_grad=False,
             )
             self.weight_scale = nn.Parameter(
                 torch.empty(
                     self.part_num_embeddings,
-                    self.dim // self.quant_block,
+                    dim // self.quant_block,
                     dtype=torch.float32,
                     device=device,
                 ),
@@ -558,13 +545,13 @@ class EngramEmbedding(nn.Module):
             # index_select stays on a universally supported dtype and the
             # bit-level decoders in deepseek_v41 do the rest.
             self.weight = nn.Parameter(
-                torch.empty(self.part_num_embeddings, self.dim, dtype=torch.uint8, device=device),
+                torch.empty(self.part_num_embeddings, dim, dtype=torch.uint8, device=device),
                 requires_grad=False,
             )
             self.weight_scale = nn.Parameter(
                 torch.empty(
                     self.part_num_embeddings,
-                    self.dim // self.quant_block,
+                    dim // self.quant_block,
                     dtype=torch.uint8,
                     device=device,
                 ),
@@ -573,11 +560,12 @@ class EngramEmbedding(nn.Module):
 
     def _local_block(self, indices: torch.Tensor) -> torch.Tensor:
         num_tokens = indices.shape[0]
+        dim = self.weight.size(-1)
         if self.part_num_embeddings == 0:
             return torch.zeros(
                 num_tokens,
                 self.part_n_hash_cols,
-                self.dim,
+                dim,
                 dtype=torch.bfloat16,
                 device=indices.device,
             )
@@ -603,7 +591,7 @@ class EngramEmbedding(nn.Module):
             # lookup tensor-only avoids a D2H sync and supports graph capture.
             scale = ue8m0_to_scale(scale, validate=False).repeat_interleave(self.quant_block, dim=-1)
         rows = (values * scale).to(torch.bfloat16)
-        rows = rows.view(num_tokens, self.part_n_hash_cols, self.dim)
+        rows = rows.view(num_tokens, self.part_n_hash_cols, dim)
         return torch.where(owned.unsqueeze(-1), rows, torch.zeros_like(rows))
 
     def lookup(self, indices: torch.Tensor) -> torch.Tensor:
@@ -630,6 +618,8 @@ class Engram(nn.Module):
         tp_rank: int,
         dtype: torch.dtype,
         device: torch.device,
+        *,
+        embedding_dim: int,
         storage: str = ENGRAM_STORAGE_FP8,
         gate_unrotate: torch.Tensor | None = None,
     ) -> None:
@@ -638,16 +628,15 @@ class Engram(nn.Module):
         self.eps = rms_norm_eps
         self.embed_tokens = EngramEmbedding(
             layout.num_embeddings[layer_hash_index],
-            layout.head_dim,
+            embedding_dim,
             layout.head_sizes(layer_hash_index),
             tp_size,
             tp_rank,
             storage=storage,
             device=device,
         )
-        n_hash_cols = layout.n_hash_cols
         self.wkv = nn.Linear(
-            n_hash_cols * layout.head_dim,
+            layout.n_hash_cols * self.embed_tokens.weight.size(-1),
             hidden_size * (hc_mult + 1),
             bias=False,
             dtype=dtype,

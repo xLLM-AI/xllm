@@ -58,11 +58,10 @@ class LlmModelImplBase : public torch::nn::Module {
     return forward_impl(tokens, positions, kv_caches, local_params);
   }
 
-  template <typename InputParams>
   ModelOutput forward_impl(torch::Tensor tokens,
                            torch::Tensor positions,
                            std::vector<KVCache>& kv_caches,
-                           InputParams& input_params) {
+                           ModelParams& input_params) {
     if (tokens.numel() == 0) {
       tokens = torch::tensor({1}).to(torch::kInt32).to(tokens.device());
       positions = torch::tensor({1}).to(torch::kInt32).to(tokens.device());
@@ -79,13 +78,11 @@ class LlmModelImplBase : public torch::nn::Module {
     std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
     if (!input_params.attn_metadata) {
       input_params.attn_metadata = std::make_shared<layer::AttentionMetadata>(
-          layer::AttentionMetadataBuilder::build(input_params,
-                                                 model_args_.enable_mla()));
+          layer::AttentionMetadataBuilder::build(input_params, &model_args_));
     }
     auto& attn_metadata = *(input_params.attn_metadata);
     if (positions.dim() == 2) {
-      std::tie(attn_metadata.mrope_cos, attn_metadata.mrope_sin) =
-          apply_mrope(positions);
+      attn_metadata.mrope_cos_sin_ = apply_mrope(positions);
     }
 
     std::optional<torch::Tensor> residual;
@@ -141,6 +138,16 @@ class LlmModelImplBase : public torch::nn::Module {
   }
 
  protected:
+  void prepare_mrope(const torch::Tensor& positions,
+                     const ModelParams& params) {
+    const auto forward_type = params.meta.batch_forward_type;
+    if (positions.dim() == 2 && !mrope_section_.empty() &&
+        (forward_type.no_decode() || forward_type.is_mixed() ||
+         (forward_type.is_decode() && params.meta.q_max_seq_len > 1))) {
+      params.attn_metadata->mrope_cos_sin_ = apply_mrope(positions);
+    }
+  }
+
   torch::Tensor cos_sin_;
   int32_t max_seq_len_ = 0;
   std::vector<int64_t> mrope_section_;

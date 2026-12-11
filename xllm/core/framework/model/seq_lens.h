@@ -50,20 +50,14 @@ inline int32_t max_len(const Slice<int32_t>& lens) {
 template <typename T = int32_t>
 void fill_query_start_loc(std::vector<T>& dst, const Slice<int32_t>& lens) {
   dst.assign(lens.size() + 1, /*value=*/T{0});
-  std::partial_sum(lens.begin(), lens.end(), dst.begin() + 1, std::plus<T>());
+  std::inclusive_scan(
+      lens.begin(), lens.end(), dst.begin() + 1, std::plus<T>(), T{0});
 }
 
 inline std::vector<int32_t> query_start_loc(const Slice<int32_t>& lens) {
   std::vector<int32_t> cumulative_lens;
   fill_query_start_loc(cumulative_lens, lens);
   return cumulative_lens;
-}
-
-template <typename T = int32_t>
-std::vector<T> cu_num_tokens(const Slice<int32_t>& lens) {
-  std::vector<T> offsets(lens.size());
-  std::partial_sum(lens.begin(), lens.end(), offsets.begin(), std::plus<T>());
-  return offsets;
 }
 
 inline void append_indptr(std::vector<int32_t>& cumulative_lens,
@@ -99,12 +93,11 @@ inline void fill_query_start_loc(const torch::Tensor& seq_lens,
       /*dtype=*/torch::kInt32);
 }
 
-inline torch::Tensor make_query_start_loc(const torch::Tensor& seq_lens,
-                                          int64_t num_requests = -1) {
+inline torch::Tensor make_query_start_loc(const torch::Tensor& seq_lens) {
   if (!seq_lens.defined()) {
     return {};
   }
-  num_requests = num_requests < 0 ? seq_lens.numel() : num_requests;
+  const int64_t num_requests = seq_lens.numel();
   torch::Tensor cumulative =
       torch::empty({num_requests + 1}, seq_lens.options().dtype(torch::kInt32));
   cumulative[0].fill_(/*value=*/0);

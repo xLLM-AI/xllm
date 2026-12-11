@@ -86,7 +86,7 @@ def _reference_indexer_rope(
     value = value.clone()
     if interleaved:
         cos, sin = (coefficient.to(value.device).view(-1, 64) for coefficient in coefficients[2:])
-        kernels.npu_inplace_partial_rotary_mul(value, cos, sin, 0, 64)
+        kernels.npu_inplace_partial_rotary_mul(value, cos, sin)
         return value
     cos, sin = (coefficient.to(value.device).unsqueeze(1) for coefficient in coefficients[:2])
     first, second = value[..., :32], value[..., 32:64]

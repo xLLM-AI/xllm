@@ -23,6 +23,7 @@ limitations under the License.
 #include <optional>
 
 #include "common/macros.h"
+#include "core/framework/model/model_args.h"
 #include "core/kv_cache/layout/kv_shard_layout.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "executor_impl_factory.h"
@@ -64,7 +65,7 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
 
   PyCausalLM* py_causal_lm_;
   torch::Device device_;
-  bool enable_mla_ = false;
+  ModelArgs args_;
   std::optional<KVShardLayout> kv_shard_layout_;
 
   pybind11::object py_executor_;

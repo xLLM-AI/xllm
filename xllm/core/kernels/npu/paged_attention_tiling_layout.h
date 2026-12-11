@@ -18,9 +18,11 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <optional>
-#include <vector>
+#include <span>
 
 namespace xllm::kernel::npu {
+
+inline constexpr int64_t kGraphBlockTableSpareColumns = 1;
 
 // Dynamic fields in a CustomPagedAttention tiling buffer that may be refreshed
 // before graph replay. The ATB adapter owns this layout; callers and update
@@ -34,7 +36,6 @@ struct PagedAttentionTilingLayout {
   int64_t request_mask_word_idx_ = 0;
   int64_t request_mask_high_word_idx_ = 0;
   int64_t row_kv_seq_len_offset = 0;
-  uint32_t tiling_key = 0;
 };
 
 inline std::optional<int64_t> paged_attention_tiling_required_words(
@@ -60,26 +61,6 @@ inline std::optional<int64_t> paged_attention_tiling_required_words(
   return words;
 }
 
-inline bool operator==(const PagedAttentionTilingLayout& lhs,
-                       const PagedAttentionTilingLayout& rhs) {
-  return lhs.buffer_words == rhs.buffer_words &&
-         lhs.header_words == rhs.header_words &&
-         lhs.row_stride_words == rhs.row_stride_words &&
-         lhs.max_kv_seq_len_offset == rhs.max_kv_seq_len_offset &&
-         lhs.mask_capacity_word_idx_ == rhs.mask_capacity_word_idx_ &&
-         lhs.request_mask_word_idx_ == rhs.request_mask_word_idx_ &&
-         lhs.request_mask_high_word_idx_ == rhs.request_mask_high_word_idx_ &&
-         lhs.row_kv_seq_len_offset == rhs.row_kv_seq_len_offset &&
-         lhs.tiling_key == rhs.tiling_key;
-}
-
-// ATB CustomPagedAttention currently documents a 1 MiB device tiling buffer.
-// Keep this allocation contract local to the adapter instead of duplicating it
-// in model or TileLang code.
-inline constexpr int64_t custom_paged_attention_tiling_capacity_words() {
-  return 1024 * 256;
-}
-
 inline constexpr bool is_custom_paged_attention_block_size_aligned(
     int32_t block_size) {
   return block_size % 16 == 0;
@@ -90,12 +71,10 @@ inline constexpr bool is_custom_paged_attention_block_size_aligned(
 // in xllm_ops/atb_customize/ops/custom_paged_attention/
 // kernel_implement/tiling/custom_paged_attention_tiling_dependency.{h,cpp}.
 // Keep them centralized here; unknown or truncated schemas are not guessed and
-// must use the conservative replay path. The tiling key selects a kernel within
-// this schema, so it is metadata rather than a schema-version discriminator.
+// must use the conservative replay path.
 inline std::optional<PagedAttentionTilingLayout>
 parse_custom_paged_attention_tiling_layout(
-    const std::vector<uint32_t>& tiling_words) {
-  constexpr int64_t kTilingKeyOffset = 16;
+    std::span<const uint32_t> tiling_words) {
   constexpr int64_t kHeaderWordsOffset = 17;
   constexpr int64_t kRowStrideWordsOffset = 18;
   constexpr int64_t kMaxKvSeqLenOffset = 22;
@@ -126,7 +105,6 @@ parse_custom_paged_attention_tiling_layout(
   layout.request_mask_word_idx_ = header_words + kRequestMaskLowWordIdx;
   layout.request_mask_high_word_idx_ = header_words + kRequestMaskHighWordIdx;
   layout.row_kv_seq_len_offset = header_words + kRowKvSeqLenFieldOffset;
-  layout.tiling_key = tiling_words[kTilingKeyOffset];
   return layout;
 }
 

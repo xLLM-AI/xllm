@@ -17,9 +17,10 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
+from xllm_kernel.ops.attention.dsv4 import sparse_window_attention
 
 from scripts.logger import logger
 from xllm.python.attention.csa_attention import (
@@ -46,10 +47,6 @@ from xllm.python.models.deepseek_v41 import (
 if TYPE_CHECKING:
     from xllm.python.attention.backend import AttentionMetadata
 
-# Softmax-scale exponent base of the sparse kernel's running-max floor.
-_NEG_INF_FLOOR = -1e30
-# Bound the [query, head, KV] score temporary.
-_ATTENTION_QUERY_TILE = 256
 # Tile query rows to bound FP32 indexer scores without changing per-row top-k.
 _INDEXER_QUERY_TILE = 256
 
@@ -58,7 +55,6 @@ _INDEXER_QUERY_TILE = 256
 class _SwaGroupMetadata:
     slot_mapping: torch.Tensor
     block_table: torch.Tensor
-    block_size: int
     cache: torch.Tensor
 
 
@@ -138,25 +134,6 @@ def _select_candidate_blocks(
     return keep.repeat_interleave(block_size, dim=-1)[..., :width]
 
 
-def _picked_row_mask(idxs: torch.Tensor, num_rows: int) -> torch.Tensor:
-    valid = (idxs >= 0) & (idxs < num_rows)
-    safe_idxs = torch.where(valid, idxs, num_rows)
-    wide_mask = torch.zeros(idxs.shape[0], num_rows + 1, dtype=torch.bool, device=idxs.device)
-    wide_mask.scatter_(1, safe_idxs, valid)
-    return wide_mask[:, :num_rows]
-
-
-def _window_visible_idxs(
-    positions_seq: torch.Tensor,
-    col_pos: torch.Tensor,
-    sliding_window: int,
-) -> torch.Tensor:
-    window_lo = torch.clamp(positions_seq - sliding_window + 1, min=0)
-    valid = (col_pos.unsqueeze(0) >= window_lo.unsqueeze(-1)) & (col_pos.unsqueeze(0) <= positions_seq.unsqueeze(-1))
-    cols = torch.arange(col_pos.numel(), device=col_pos.device)
-    return torch.where(valid, cols, -1)
-
-
 def _cache_slots(
     block_table: torch.Tensor, seqs: int | torch.Tensor, rows: torch.Tensor, block_size: int
 ) -> torch.Tensor:
@@ -194,9 +171,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         n_layers: int,
         num_heads: int,
         index_topk: int,
-        index_n_heads: int,
-        index_head_dim: int,
-        rope_head_dim: int,
         device: torch.device,
         dtype: torch.dtype,
         kv_source_layer_ids: list[int],
@@ -215,7 +189,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             n_layers,
         )
         self._cache_mappings: list[tuple[int, _CompressedAttentionCacheMapping]] = [
-            _CompressedAttentionCacheMapping.from_layer_caches(caches) for caches in self.caches_info
+            _CompressedAttentionCacheMapping.from_layer_caches(caches, self.group_infos) for caches in self.caches_info
         ]
         self._builder = DsaMetadataBuilder(
             self.caches_info,
@@ -225,9 +199,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         )
         self.sliding_window = sliding_window
         self.index_topk = index_topk
-        self.index_n_heads = index_n_heads
-        self.index_head_dim = index_head_dim
-        self.rope_head_dim = rope_head_dim
         self.num_heads = num_heads
         self.device = device
         self.dtype = dtype
@@ -285,7 +256,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         dsa = super()._build_dsa_metadata_for_forward(metadata)
         if bool(getattr(metadata, "is_dummy", False)):
             # V4's synthetic tiling context is not initialized history for tensor attention.
-            dsa.seq_lens.zero_()
             dsa.actual_seq_lengths_kv.zero_()
             dsa.kv_cu_seq_lens.zero_()
             dsa.max_seq_len = 0
@@ -312,7 +282,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         return _SwaGroupMetadata(
             slot_mapping=slot_mapping,
             block_table=block_table,
-            block_size=layer_cache.swa.size(1),
             cache=layer_cache.swa,
         )
 
@@ -334,7 +303,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         if ctx is None:
             raise RuntimeError(f"DeepSeek-V4.1 layer {layer_id} ran without its CSA2 context")
         q_lens = dsa.seq_lens_q_host
-        ctx_lens = dsa.seq_lens
+        ctx_lens = dsa.actual_seq_lengths_kv
 
         if self._v41_shared is None:
             self._v41_shared = CSA2SharedRuntime()
@@ -553,11 +522,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             # rows past this sequence's committed count (or past the graph's
             # capacity bound) are padding and can never be picked.
             visible = torch.div(positions_seq + 1, ratio, rounding_mode="floor")
-            # The compressed picks address the concatenated
-            # [window_kv ; compress_kv] tensor. The window is a fixed-capacity
-            # [ring candidates ; chunk] block, so the compressed region starts
-            # at a constant column and no ctx-length term remains.
-            offset = self.sliding_window + q_len
             row_tiles: list[torch.Tensor] = []
             pool_tiles: list[torch.Tensor] = []
             for tile_start in range(0, q_len, _INDEXER_QUERY_TILE):
@@ -591,7 +555,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 order = torch.argsort(score, dim=-1, descending=True, stable=True)
                 idxs = order[..., :topk].sort(dim=-1).values
                 finite = torch.isfinite(score.gather(-1, idxs))
-                row_tiles.append(torch.where(finite, idxs + offset, -1).to(torch.int32))
+                row_tiles.append(torch.where(finite, idxs, -1).to(torch.int32))
             if pool_tiles and candidates_per_seq is not None:
                 candidates_per_seq[seq] = torch.cat(pool_tiles, dim=0)
             if row_tiles:
@@ -622,14 +586,13 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         shared: CSA2SharedRuntime,
     ) -> torch.Tensor:
         q_lens = dsa.seq_lens_q_host
-        ctx_lens = dsa.seq_lens
+        ctx_lens = dsa.actual_seq_lengths_kv
         mode = layer.mode
         layer_id: int = layer.layer_id
         ratio = mode.compress_ratio
         head_dim = q.size(-1)
-        scale = head_dim**-0.5
         # An absent sink must add zero to the normalizer, not exp(0).
-        sinks = layer.attn_sink.to(torch.float32) if getattr(layer, "attn_sink_loaded", False) else None
+        sinks = layer.attn_sink if getattr(layer, "attn_sink_loaded", False) else None
         layer_cache = self._kv_caches[layer_id]
         _, mapping = self._cache_mappings[layer_id]
         swa_flat = layer_cache.swa.view(-1, head_dim) if layer_cache.swa is not None else None
@@ -637,8 +600,15 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         swa_bs = layer_cache.swa.size(1) if layer_cache.swa is not None else self.sliding_window
 
         capacity = 0
-        if q_lens and ratio > 0 and topk is not None and shared.key_cache is not None:
+        shared_key_cache = shared.key_cache
+        shared_key_table = shared.key_block_table
+        if q_lens and ratio > 0 and topk is not None and shared_key_cache is not None:
             capacity = self._committed_capacity(dsa, ratio, ctx_lens)
+        if capacity > 0 and shared_key_table is None:
+            raise RuntimeError(
+                f"DeepSeek-V4.1 layer {layer_id} has no shared key cache for its "
+                f"compressed rows; its group kv source must run first"
+            )
         compressed_rows = torch.arange(capacity, device=q.device) if capacity > 0 else None
 
         out = torch.empty_like(q)
@@ -658,46 +628,21 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             # The gather owns this storage; masking does not change the cache.
             ring_rows.masked_fill_((ring_pos < 0).unsqueeze(-1), 0)
             kv_seq = torch.where(ctx_len > 0, kv_seq, 0)
-            positions_seq = prev_ctx + torch.arange(q_len, device=q.device)
-            col_pos = torch.cat((ring_pos, positions_seq), dim=0)
-            window_idxs = _window_visible_idxs(positions_seq, col_pos, self.sliding_window)
 
             compress_kv = None
             if compressed_rows is not None:
-                shared_key_cache = shared.key_cache
-                shared_key_table = shared.key_block_table
-                if shared_key_cache is None or shared_key_table is None:
-                    raise RuntimeError(
-                        f"DeepSeek-V4.1 layer {layer_id} has no shared key cache for its "
-                        f"compressed rows; its group kv source must run first"
-                    )
                 compress_kv = self._gather_cache_rows(shared_key_cache, shared_key_table, seq, compressed_rows)
                 committed = torch.div(ctx_len, ratio, rounding_mode="floor")
                 valid_rows = compressed_rows < committed
                 compress_kv.masked_fill_(~valid_rows.unsqueeze(-1), 0)
-            if compress_kv is not None:
-                kv_cat = torch.cat((ring_rows, kv_seq, compress_kv), dim=0)
-                idxs = torch.cat((window_idxs, topk[seq][:q_len]), dim=-1)
-            else:
-                kv_cat = torch.cat((ring_rows, kv_seq), dim=0)
-                idxs = window_idxs
-            kv_cat_f = kv_cat.to(torch.float32)
-            row_mask = _picked_row_mask(idxs, kv_cat.size(0))
-
-            for tile_start in range(0, q_len, _ATTENTION_QUERY_TILE):
-                tile_end = min(tile_start + _ATTENTION_QUERY_TILE, q_len)
-                scores = torch.einsum("shd,nd->shn", q_seq[tile_start:tile_end].to(torch.float32), kv_cat_f)
-                scores = scores * scale
-                scores = scores.masked_fill(~row_mask[tile_start:tile_end].unsqueeze(1), float("-inf"))
-                row_max = scores.amax(dim=-1).clamp_min(_NEG_INF_FLOOR)
-                probs = torch.exp(scores - row_max.unsqueeze(-1))
-                sum_exp = probs.sum(dim=-1)
-                if sinks is not None:
-                    sum_exp = sum_exp + torch.exp(sinks - row_max)
-                tile_out = torch.einsum("shn,nd->shd", probs, kv_cat_f)
-                # Empty-DP queries have no visible values and no required sink.
-                tile_out = tile_out / sum_exp.clamp_min(torch.finfo(torch.float32).tiny).unsqueeze(-1)
-                out[token_offset + tile_start : token_offset + tile_end] = tile_out.to(q.dtype)
+            sparse_window_attention(
+                q_seq,
+                (ring_rows, kv_seq) if compress_kv is None else (ring_rows, kv_seq, compress_kv),
+                prev_ctx,
+                cast(torch.Tensor, topk)[seq][:q_len] if compress_kv is not None else None,
+                sinks,
+                out=out[token_offset : token_offset + q_len],
+            )
             token_offset += q_len
         return out
 

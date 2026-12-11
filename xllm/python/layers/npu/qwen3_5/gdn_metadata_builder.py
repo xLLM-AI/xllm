@@ -319,20 +319,10 @@ class Qwen3_5GdnMetadataBuilder:
                 self._group_slots,
             )
         cu_seqlens = metadata.q_cu_seq_lens
-        host_query_ends = getattr(metadata, "q_cu_seq_lens_host_values", None)
-        if host_query_ends and host_query_ends != query_ends and host_query_ends != query_ends[1:]:
+        host_query_offsets = getattr(metadata, "q_cu_seq_lens_host_values", None)
+        if host_query_offsets and host_query_offsets != query_ends:
             raise ValueError("Qwen3.5 cumulative query lengths do not match host query lengths")
-        # Prepared Slots expose B cumulative ends for paged attention. GDN's
-        # packed prefill contract instead includes the initial zero (B+1).
-        native_end_only = (
-            cu_seqlens is not None
-            and cu_seqlens.dim() == 1
-            and cu_seqlens.numel() == len(query_lengths)
-            and host_query_ends == query_ends[1:]
-        )
-        if native_end_only and cu_seqlens.device.type == "cpu" and cu_seqlens.tolist() != query_ends[1:]:
-            raise ValueError("Qwen3.5 cumulative query lengths do not match host query lengths")
-        if cu_seqlens is None or native_end_only or (cu_seqlens.device.type != "cpu" and not host_query_ends):
+        if cu_seqlens is None or (cu_seqlens.device.type != "cpu" and not host_query_offsets):
             cu_seqlens = torch.tensor(query_ends, dtype=torch.int32, device=device)
         if cu_seqlens.dim() != 1 or cu_seqlens.numel() != len(query_lengths) + 1:
             raise ValueError("Qwen3.5 cu_seqlens must contain B+1 entries")

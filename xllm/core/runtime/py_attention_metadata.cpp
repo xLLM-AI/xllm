@@ -62,12 +62,16 @@ void register_attention_metadata_views(py::module_& module) {
                              &PyAttentionMetadataView::paged_kv_indices)
       .def_property_readonly("paged_kv_last_page_len",
                              &PyAttentionMetadataView::paged_kv_last_page_len)
-      .def_property_readonly("qo_indptr", &PyAttentionMetadataView::qo_indptr)
-      .def_property_readonly("q_cu_seq_lens",
-                             &PyAttentionMetadataView::q_cu_seq_lens)
       .def_property_readonly(
-          "q_cu_seq_lens_host_values",
-          &PyAttentionMetadataView::q_cu_seq_lens_host_values)
+          /*name=*/"q_cu_seq_lens",
+          [](const PyAttentionMetadataView& view) {
+            return optional_tensor(view.metadata_->q_cu_seq_lens);
+          })
+      .def_property_readonly(/*name=*/"q_cu_seq_lens_host_values",
+                             [](const PyAttentionMetadataView& view)
+                                 -> const std::vector<int64_t>& {
+                               return view.metadata_->query_start_loc_host();
+                             })
       .def_property_readonly("kv_cu_seq_lens",
                              &PyAttentionMetadataView::kv_cu_seq_lens)
       .def_property_readonly("kv_seq_lens_host",
@@ -158,15 +162,11 @@ PyAttentionMetadataView::PyAttentionMetadataView(
     std::shared_ptr<layer::AttentionMetadata> metadata,
     ModelParams& params)
     : metadata_(std::move(metadata)),
+      batch_forward_type_(params.meta.batch_forward_type),
       num_requests_(params.meta.execution_batch.num_reqs > 0
                         ? params.meta.execution_batch.num_reqs
                         : params.meta.num_sequences),
-      kv_seq_lens_host_(
-          make_host_int32_view(metadata_, metadata_->kv_seq_lens_vec)),
-      q_seq_lens_host_(metadata_->query_lengths_host_tensor()) {
-  const auto forward_type = params.meta.batch_forward_type;
-  mixed_ = forward_type.is_mixed();
-  chunked_prefill_ = forward_type.is_chunked_prefill();
+      kv_seq_lens_host_(metadata_->kv_lengths_host_tensor()) {
   dp_global_kv_max_seq_lens_ = params.parallel.dp_global_kv_max_seq_lens;
   if (!params.multi_block_tables.empty()) {
     new_cache_slots_host_values_ = params.attention.host.new_cache_slots;
@@ -180,7 +180,7 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   num_accepted_tokens_ = params.num_accepted_tokens;
   num_accepted_tokens_host_values_ = params.num_accepted_tokens_host;
   if (!params.embedding.linear_state_read_ids.empty() &&
-      forward_type.no_decode()) {
+      batch_forward_type_.no_decode()) {
     CHECK(linear_state_indices_.defined());
     CHECK_EQ(params.embedding.linear_state_read_ids.size(),
              params.embedding.linear_state_ids.size());
@@ -255,19 +255,6 @@ const torch::Tensor& PyAttentionMetadataView::paged_kv_last_page_len() const {
   return metadata_->paged_kv_last_page_len;
 }
 
-py::object PyAttentionMetadataView::qo_indptr() const {
-  return optional_tensor(metadata_->qo_indptr);
-}
-
-py::object PyAttentionMetadataView::q_cu_seq_lens() const {
-  return optional_tensor(metadata_->q_cu_seq_lens);
-}
-
-const std::vector<int64_t>& PyAttentionMetadataView::q_cu_seq_lens_host_values()
-    const {
-  return metadata_->q_cu_seq_lens_host_vec;
-}
-
 py::object PyAttentionMetadataView::kv_cu_seq_lens() const {
   return optional_tensor(metadata_->kv_cu_seq_lens);
 }
@@ -278,7 +265,7 @@ py::object PyAttentionMetadataView::kv_seq_lens_host() const {
 
 const std::vector<int32_t>& PyAttentionMetadataView::kv_seq_lens_host_values()
     const {
-  return metadata_->kv_seq_lens_vec;
+  return metadata_->kv_seq_lens_vec();
 }
 
 const std::vector<int32_t>&
@@ -342,19 +329,35 @@ py::object PyAttentionMetadataView::q_seq_lens() const {
 }
 
 py::object PyAttentionMetadataView::q_seq_lens_host() const {
-  return optional_tensor(q_seq_lens_host_);
+  if (!q_seq_lens_host_) {
+    const int64_t requests = metadata_->num_query_requests();
+    if (requests == 0) {
+      q_seq_lens_host_ = torch::Tensor();
+    } else {
+      q_seq_lens_host_ = torch::empty(
+          {requests}, torch::TensorOptions().dtype(/*dtype=*/torch::kInt32));
+      auto* lengths = q_seq_lens_host_->data_ptr<int32_t>();
+      for (int64_t i = 0; i < requests; ++i) {
+        lengths[i] = metadata_->query_length(i);
+      }
+    }
+  }
+  return optional_tensor(*q_seq_lens_host_);
 }
 
 py::object PyAttentionMetadataView::uniform_query_shape() const {
-  const auto& lengths = metadata_->q_seq_lens_vec();
-  if (lengths.empty()) {
+  const auto& offsets = metadata_->query_start_loc_host();
+  const int64_t requests = metadata_->num_query_requests();
+  if (requests == 0) {
     return py::none();
   }
-  const auto query_width = lengths.front();
-  const int64_t requests = lengths.size();
-  const bool uniform = std::ranges::all_of(
-      lengths, [query_width](int32_t length) { return length == query_width; });
-  return py::make_tuple(uniform ? requests * query_width : 0, requests);
+  const auto query_width = offsets[1];
+  for (int64_t i = 2; i <= requests; ++i) {
+    if (offsets[i] != i * query_width) {
+      return py::make_tuple(/*tokens=*/0, requests);
+    }
+  }
+  return py::make_tuple(offsets.back(), requests);
 }
 
 py::list PyAttentionMetadataView::multi_block_tables() const {
@@ -372,7 +375,7 @@ int64_t PyAttentionMetadataView::max_query_len() const {
 }
 
 int64_t PyAttentionMetadataView::max_seq_len() const {
-  return metadata_->max_seq_len;
+  return metadata_->max_seq_len();
 }
 
 py::object PyAttentionMetadataView::prepared_attention_state() const {
@@ -456,14 +459,17 @@ void PyAttentionMetadataView::set_dsa_graph_mode(bool value) {
 }
 
 bool PyAttentionMetadataView::is_prefill() const {
-  return metadata_->is_prefill();
+  return batch_forward_type_.is_prefill();
 }
 
 bool PyAttentionMetadataView::is_chunked_prefill() const {
-  return chunked_prefill_ || mixed_;
+  return batch_forward_type_.is_mixed() ||
+         batch_forward_type_.is_chunked_prefill();
 }
 
-bool PyAttentionMetadataView::is_mixed() const { return mixed_; }
+bool PyAttentionMetadataView::is_mixed() const {
+  return batch_forward_type_.is_mixed();
+}
 
 py::object PyAttentionMetadataView::num_accepted_tokens() const {
   return optional_tensor(num_accepted_tokens_);
@@ -476,21 +482,6 @@ PyAttentionMetadataView::num_accepted_tokens_host_values() const {
 
 int32_t PyAttentionMetadataView::num_requests() const { return num_requests_; }
 
-bool PyAttentionMetadataView::is_dummy() const { return metadata_->is_dummy; }
-
-torch::Tensor PyAttentionMetadataView::make_host_int32_view(
-    const std::shared_ptr<layer::AttentionMetadata>& metadata,
-    std::vector<int32_t>& host_vec) {
-  if (host_vec.empty()) {
-    return torch::Tensor();
-  }
-
-  std::shared_ptr<layer::AttentionMetadata> owner = metadata;
-  return torch::from_blob(
-      host_vec.data(),
-      {static_cast<int64_t>(host_vec.size())},
-      [owner = std::move(owner)](void*) mutable { owner.reset(); },
-      torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU));
-}
+bool PyAttentionMetadataView::is_dummy() const { return num_requests_ == 0; }
 
 }  // namespace xllm

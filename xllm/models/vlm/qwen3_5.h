@@ -61,7 +61,10 @@ class Qwen3_5ModelImpl final
 
     if (!mrope_section_.empty()) {
       int64_t rotary_dim = static_cast<int64_t>(
-          model_args.head_dim() * model_args.partial_rotary_factor());
+          (model_args.head_dim() != 0
+               ? model_args.head_dim()
+               : model_args.hidden_size() / model_args.n_heads()) *
+          model_args.partial_rotary_factor());
       cos_sin_ = layer::rotary::get_concat_rotary_embedding(
           rotary_dim,
           model_args.max_position_embeddings(),
@@ -125,8 +128,7 @@ class Qwen3_5ModelImpl final
     auto& attn_metadata = input_params.attn_metadata
                               ? *input_params.attn_metadata
                               : *derived_attn_metadata;
-    std::tie(attn_metadata.mrope_cos, attn_metadata.mrope_sin) =
-        apply_mrope(positions);
+    attn_metadata.mrope_cos_sin_ = apply_mrope(positions);
 
     std::optional<torch::Tensor> residual;
     for (size_t i = 0; i < layers_.size(); i++) {
@@ -152,12 +154,10 @@ class Qwen3_5ModelImpl final
 #else
     constexpr int64_t prefill_block_size = 64;
 #endif
-    auto attn_metadata =
-        layer::AttentionMetadataBuilder::build(params,
-                                               /*enable_mla=*/false,
-                                               /*attn_mask=*/{},
-                                               h.device());
-    if (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill()) {
+    auto attn_metadata = layer::AttentionMetadataBuilder::build(
+        params, &model_args_, h.device());
+    const auto forward_type = params.meta.batch_forward_type;
+    if (forward_type.no_decode() || forward_type.is_mixed()) {
       layer::AttentionMetadataBuilder::build_linear_prefill(attn_metadata,
                                                             prefill_block_size);
     }
@@ -209,7 +209,8 @@ TORCH_MODULE(Qwen3_5ForConditionalGeneration);
   LOAD_ARG_OR(eos_token_id, "text_config.eos_token_id", 248044);               \
   LOAD_ARG_OR(                                                                 \
       rope_theta, "text_config.rope_parameters.rope_theta", 10000000.0f);      \
-  LOAD_ARG_OR(head_dim, "text_config.head_dim", 256);                          \
+  LOAD_ARG_OR_FUNC(                                                            \
+      head_dim, /*json_name=*/"text_config.head_dim", [&] { return 256; });    \
   LOAD_ARG_OR(tie_word_embeddings, "tie_word_embeddings", false);              \
   LOAD_ARG(layer_types, "text_config.layer_types");                            \
   LOAD_ARG_OR(                                                                 \

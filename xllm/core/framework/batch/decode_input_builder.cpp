@@ -334,9 +334,7 @@ void build_decode_metadata(ModelParams& input_params, DecodeBuildBuffers& buf) {
   meta.num_sequences = static_cast<int32_t>(buf.out_q_seq_lens.size());
   meta.q_max_seq_len = std::max(util::max_len(buf.out_q_seq_lens), /*b=*/1);
   input_params.attention.host.q_cu_seq_lens =
-      meta.q_max_seq_len > 1 || !input_params.attention.host.is_causal
-          ? util::query_start_loc(buf.out_q_seq_lens)
-          : util::cu_num_tokens(buf.out_q_seq_lens);
+      util::query_start_loc(buf.out_q_seq_lens);
   input_params.attention.host.q_seq_lens = std::move(buf.out_q_seq_lens);
   update_kv_lengths_and_slots(input_params, buf);
   if (!buf.out_multi_block_tables.empty()) {

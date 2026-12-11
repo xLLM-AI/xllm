@@ -26,6 +26,7 @@ limitations under the License.
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/common/types.h"
@@ -49,6 +50,12 @@ limitations under the License.
 #include "core/framework/parallel_state/npu_dp_ep_padding.h"
 #include "core/util/hash_util.h"
 #include "core/util/tensor_helper.h"
+
+#if defined(USE_NPU)
+namespace xllm::kernel::npu {
+class PagedAttentionTiling;
+}
+#endif
 
 namespace xllm {
 
@@ -82,6 +89,7 @@ class AttentionMetadata;
 }  // namespace layer
 
 struct AttentionHostInput final {
+  std::vector<std::pair<int64_t, int64_t>> padding_ranges_;
   std::vector<int32_t> q_seq_lens;
   std::vector<int32_t> q_cu_seq_lens;
   std::vector<int32_t> kv_seq_lens;
@@ -107,7 +115,8 @@ Input attention_device_to(const Input& source, const torch::Device& device) {
   out.q_seq_lens = safe_to(source.q_seq_lens, device, true);
   out.kv_seq_lens = safe_to(source.kv_seq_lens, device, true);
 #if !defined(USE_CUDA) && !defined(USE_MUSA)
-  out.q_cu_seq_lens = safe_to(source.q_cu_seq_lens, device, true);
+  out.q_cu_seq_lens =
+      safe_to(source.q_cu_seq_lens, device, /*non_blocking=*/true);
 #else
   out.q_cu_seq_lens = source.q_cu_seq_lens;
 #endif
@@ -451,31 +460,23 @@ class ExpertInput final {
 
 class GraphInput final {
  public:
-  torch::Tensor attn_mask;
-  torch::Tensor tiling_data;
-#if defined(USE_NPU)
-  torch::Tensor paged_attention_mask;
-#endif
 #if defined(USE_DCU)
   bool use_dense_flash_attention = false;
 #endif
 #if defined(USE_NPU)
+  std::shared_ptr<const kernel::npu::PagedAttentionTiling>
+      paged_attention_tiling;
   std::shared_ptr<npu::AclGraphTaskUpdateContext> acl_graph_task_update_context;
 #endif
   torch::Tensor input_tokens_override;
 
   GraphInput to(const torch::Device& device) const {
     GraphInput out;
-    out.attn_mask = safe_to(attn_mask, device, true);
-    out.tiling_data = safe_to(tiling_data, device, true);
-#if defined(USE_NPU)
-    out.paged_attention_mask =
-        safe_to(paged_attention_mask, device, /*non_blocking=*/true);
-#endif
 #if defined(USE_DCU)
     out.use_dense_flash_attention = use_dense_flash_attention;
 #endif
 #if defined(USE_NPU)
+    out.paged_attention_tiling = paged_attention_tiling;
     out.acl_graph_task_update_context = acl_graph_task_update_context;
 #endif
     out.input_tokens_override =

@@ -495,6 +495,16 @@ bool load_hf_model_args(const std::filesystem::path& model_weights_path,
                << resolved_model_type;
     return false;
   }
+  if (args->hidden_size() <= 0) {
+    LOG(ERROR) << "hidden_size must be positive for model type "
+               << resolved_model_type;
+    return false;
+  }
+  if (args->n_heads() <= 0) {
+    LOG(ERROR) << "num_attention_heads must be positive for model type "
+               << resolved_model_type;
+    return false;
+  }
   if (!resolve_attention_layer_types(*args)) {
     return false;
   }
@@ -510,7 +520,6 @@ bool load_hf_model_args(const std::filesystem::path& model_weights_path,
       std::vector<std::string>{"text_config.layers_to_capture",
                                "layers_to_capture"},
       args->layers_to_capture()));
-  args->enable_mla(should_enable_mla(model_type, backend));
 
   return true;
 }

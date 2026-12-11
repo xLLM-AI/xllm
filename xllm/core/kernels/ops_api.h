@@ -15,7 +15,15 @@ limitations under the License.
 
 #pragma once
 
+#include <tuple>
+#include <utility>
+#include <vector>
+
 #include "param.h"
+
+namespace xllm::layer {
+class AttentionMetadata;
+}
 
 namespace xllm::kernel {
 
@@ -24,6 +32,13 @@ static const std::string kActModeGelu = "gelu";
 static const std::string kActModeQuickGelu = "quick_gelu";
 static const std::string kActModeSwish = "swish";
 
+torch::Tensor padded_prefill_attention(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    const layer::AttentionMetadata& attention);
+
+// Dense cross attention uses [batch, heads, tokens, head_dim].
 void apply_rotary(RotaryParams& params);
 
 void active(ActivationParams& params);
@@ -216,8 +231,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> hc_pre(
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> moe_gating_top_k_hash(
     MoeGatingTopKHashParams& params);
 
-std::tuple<torch::Tensor, torch::Tensor> sparse_attn_sharedkv(
-    SparseAttnSharedkvParams& params);
+torch::Tensor sparse_attn_sharedkv(SparseAttnSharedkvParams& params);
 
 std::tuple<torch::Tensor,
            torch::Tensor,
@@ -256,7 +270,8 @@ std::pair<torch::Tensor, torch::Tensor> chunk_gated_delta_rule(
     ChunkGatedDeltaRuleParams& params);
 
 std::pair<torch::Tensor, torch::Tensor> mega_chunk_gdn(
-    MegaChunkGdnParams& params);
+    MegaChunkGdnParams& params,
+    const layer::AttentionMetadata& attention);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> mega_gdn_prefill(
     MegaGdnPrefillParams& params);

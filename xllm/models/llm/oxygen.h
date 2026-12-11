@@ -56,17 +56,11 @@ class OxygenModelImpl : public QWen3ModelImpl {
       input_params_new.attn_metadata =
           std::make_shared<layer::AttentionMetadata>(
               layer::AttentionMetadataBuilder::build(input_params_new,
-                                                     model_args_.enable_mla()));
+                                                     &model_args_));
     }
 
     auto& attn_metadata = *(input_params_new.attn_metadata);
-    bool only_prefill =
-        (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
-         attn_metadata.max_query_len() > 1);
-    if (positions.dim() == 2 && only_prefill && !mrope_section_.empty()) {
-      std::tie(attn_metadata.mrope_cos, attn_metadata.mrope_sin) =
-          apply_mrope(positions);
-    }
+    prepare_mrope(positions, input_params_new);
 
     std::optional<torch::Tensor> residual;
     for (size_t i = 0; i < layers_.size(); i++) {

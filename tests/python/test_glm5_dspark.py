@@ -105,7 +105,8 @@ def test_speculators_config_uses_mla_dimensions_and_nested_rope() -> None:
         {},
     )
     config.validate()
-    assert config.head_dim == 256
+    assert config.qk_nope_head_dim == 192
+    assert config.qk_rope_head_dim == 64
     assert config.n_kv_heads == 1
     assert config.rope_theta == 8000000
     assert config.n_layers == 5
@@ -133,7 +134,8 @@ def test_absorbed_mla_matches_expanded_dense_attention(model: Glm5DSparkForCausa
     expanded = attention.kv_b_proj(latent.squeeze(1)).view(3, 2, 6)
     k_nope, values = expanded.split((2, 4), -1)
     keys = torch.cat((k_nope, rope.expand(-1, 2, -1)), -1)
-    scores = torch.einsum("thd,shd->hts", q, keys) * attention.scale
+    scale = q.size(-1) ** -0.5
+    scores = torch.einsum("thd,shd->hts", q, keys) * scale
     reference = attention.o_proj(torch.einsum("hts,shv->thv", scores.softmax(-1), values).reshape(3, 8))
 
     class _Backend:
@@ -149,7 +151,7 @@ def test_absorbed_mla_matches_expanded_dense_attention(model: Glm5DSparkForCausa
             scores = (
                 torch.einsum("thr,shr->hts", query, key.expand(-1, 2, -1))
                 + torch.einsum("thd,shd->hts", query_rope, key_rope.expand(-1, 2, -1))
-            ) * attention.scale
+            ) * scale
             return torch.einsum("hts,shr->thr", scores.softmax(-1), key.expand(-1, 2, -1))
 
     with forward_context(ForwardContext(_Backend(), torch.device("cpu"), SimpleNamespace(), [])):

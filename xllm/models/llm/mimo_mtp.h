@@ -68,7 +68,7 @@ class MiMoMtpDecoderLayerImpl final : public torch::nn::Module {
     auto token_out = std::get<0>(token_layernorm_(embed));
 
     torch::Tensor embedding_data = input_params.embedding.input_embedding;
-    if (attn_metadata.is_dummy) {
+    if (input_params.meta.num_sequences == 0) {
       embedding_data = torch::zeros(embed.sizes(), embed.options());
     }
     CHECK(embedding_data.defined())
@@ -115,9 +115,8 @@ TORCH_MODULE(MiMoMtpDecoderLayer);
 class MiMoMtpModelImpl final : public torch::nn::Module {
  public:
   explicit MiMoMtpModelImpl(const ModelContext& context)
-      : enable_mla_(context.get_model_args().enable_mla()),
+      : model_args_(context.get_model_args()),
         device_(context.get_tensor_options().device()) {
-    const ModelArgs& args = context.get_model_args();
     auto options = context.get_tensor_options();
     auto parallel_args = context.get_parallel_args();
 
@@ -126,8 +125,10 @@ class MiMoMtpModelImpl final : public torch::nn::Module {
 
     embed_tokens_ = register_module(
         /*name=*/"embed_tokens",
-        layer::WordEmbedding(
-            args.vocab_size(), args.hidden_size(), parallel_args, options));
+        layer::WordEmbedding(model_args_.vocab_size(),
+                             model_args_.hidden_size(),
+                             parallel_args,
+                             options));
     norm_ = register_module("norm", layer::RMSNorm(context));
 
     dp_size_ = parallel_args.dp_size();
@@ -150,8 +151,7 @@ class MiMoMtpModelImpl final : public torch::nn::Module {
       modified_input_params.attn_metadata =
           std::make_shared<layer::AttentionMetadata>(
               layer::AttentionMetadataBuilder::build(modified_input_params,
-                                                     enable_mla_,
-                                                     /*attn_mask=*/std::nullopt,
+                                                     &model_args_,
                                                      /*device=*/device_));
     }
     auto& attn_metadata = *(modified_input_params.attn_metadata);
@@ -200,7 +200,7 @@ class MiMoMtpModelImpl final : public torch::nn::Module {
   }
 
  private:
-  bool enable_mla_;
+  ModelArgs model_args_;
   MiMoMtpDecoderLayer mtp_layer_{nullptr};
   int32_t dp_size_;
   torch::Device device_;

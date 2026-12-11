@@ -129,8 +129,7 @@ std::shared_ptr<layer::AttentionMetadata> build_graph_attention_metadata(
   std::shared_ptr<layer::AttentionMetadata> attn_metadata =
       std::make_shared<layer::AttentionMetadata>(
           layer::AttentionMetadataBuilder::build(params,
-                                                 args.enable_mla(),
-                                                 /*attn_mask=*/{},
+                                                 &args,
                                                  /*device=*/std::nullopt,
                                                  build_options));
   attn_metadata->enable_cuda_graph = true;

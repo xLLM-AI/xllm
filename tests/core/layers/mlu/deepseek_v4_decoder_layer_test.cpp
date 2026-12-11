@@ -23,6 +23,8 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
+#include "core/framework/model/model_input_types.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "framework/model/model_args.h"
 #include "framework/model_context/model_context.h"
@@ -335,7 +337,9 @@ class DeepseekV4DecoderLayerTest : public ::testing::Test {
     metadata.kv_cu_seq_lens = dsa->kv_cu_seq_lens;
     metadata.q_seq_lens = dsa->q_seq_lens;
     metadata.kv_seq_lens = dsa->kv_seq_lens;
-    metadata.set_query_lengths(std::move(q_seq));
+    metadata.use_query_layout(AttentionMetadata(
+        AttentionHostInput{.q_cu_seq_lens = util::query_start_loc(q_seq)},
+        metadata.q_cu_seq_lens));
     metadata.max_seq_len = dsa->kv_seq_lens.max().item<int64_t>();
     metadata.total_kv_len = dsa->kv_seq_lens.sum().item<int64_t>();
     metadata.compute_dtype = "float";

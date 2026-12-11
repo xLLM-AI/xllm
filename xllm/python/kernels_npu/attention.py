@@ -20,6 +20,9 @@ graph can replay them without re-planning.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import partial
+
 import torch
 import torch.nn.functional as F
 from xllm_kernel.ops.attention.fia import get_fused_attention
@@ -33,45 +36,36 @@ from xllm.python.model_executor.forward_context import (
 
 _MIN_PAD_HEAD_DIM = 64
 _MAX_PAD_HEAD_DIM = 128
-_FIA_BLOCK_SIZE = 128
 
 
 class FiaVisibility:
-    def __init__(self, device: torch.device) -> None:
-        self.device = device
-        self._compressed: torch.Tensor | None = None
+    def __init__(self) -> None:
         self._live: dict[tuple[object, ...], torch.Tensor] = {}
+        self._windowed: dict[int | None, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def reset(self) -> None:
         self._live.clear()
+        self._windowed.clear()
 
-    def packed(self, *, causal: bool, sliding_window: int = 0) -> dict[str, object]:
-        options: dict[str, object] = {"causal": causal}
-        if sliding_window > 0:
-            options["sliding_window"] = sliding_window
-        if causal or sliding_window > 0:
-            if self._compressed is None:
-                self._compressed = torch.triu(torch.ones(2048, 2048, dtype=torch.int8), 1).to(self.device)
-            options["atten_mask"] = self._compressed
-        return options
-
-    def live(
+    def bind(
         self,
+        operator: Callable[..., tuple[torch.Tensor, torch.Tensor]],
         query: torch.Tensor,
         kv_lengths: torch.Tensor,
-        key_positions_or_capacity: torch.Tensor | int,
+        kv_capacity: int | torch.Tensor,
         *,
         causal: bool = False,
         sliding_window: int = 0,
         decode_workspace: bool = False,
         borrow: bool = False,
-    ) -> dict[str, object]:
-        query_width = query.shape[2] if query.ndim == 4 else query.shape[0] // kv_lengths.numel()
+        **options: object,
+    ) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
+        query_width = query.shape[-2] if query.ndim == 4 else query.shape[0] // kv_lengths.numel()
         shared_workspace = decode_workspace and shares_execution_workspace()
-        if isinstance(key_positions_or_capacity, int):
-            key_positions, kv_capacity = None, key_positions_or_capacity
+        if isinstance(kv_capacity, int):
+            key_positions = None
         else:
-            key_positions, kv_capacity = key_positions_or_capacity, key_positions_or_capacity.shape[-1]
+            key_positions, kv_capacity = kv_capacity, kv_capacity.shape[-1]
         cache_key = (query_width, kv_capacity, causal, sliding_window, key_positions is not None, decode_workspace)
         mask = self._live.get(cache_key) if not decode_workspace or shared_workspace else None
         if mask is None:
@@ -105,74 +99,90 @@ class FiaVisibility:
                 mask = mask.expand(-1, 1, query_width, -1).contiguous()
             if not decode_workspace or shared_workspace:
                 self._live[cache_key] = mask
-        return {"atten_mask": borrow_acl_graph_tensor(mask) if borrow else mask}
+        return partial(operator, atten_mask=borrow_acl_graph_tensor(mask) if borrow else mask, **options)
+
+    def windowed(
+        self,
+        operator: Callable[..., tuple[torch.Tensor, torch.Tensor]],
+        query: torch.Tensor,
+        block_table: torch.Tensor,
+        kv_lengths: torch.Tensor,
+        key_cache: torch.Tensor,
+        *,
+        causal: bool,
+        sliding_window: int,
+        layer_id: int | None,
+        translate: Callable[[torch.Tensor], torch.Tensor] | None,
+    ) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
+        table = self._windowed.get(layer_id)
+        if table is None:
+            page_size = key_cache.size(1)
+            window_tokens = sliding_window + query.shape[2] - 1
+            pages = min((window_tokens + 2 * (page_size - 1)) // page_size, block_table.shape[1])
+            first_page = (kv_lengths - window_tokens).clamp_min(0) // page_size
+            columns = first_page[:, None] + torch.arange(pages, device=block_table.device, dtype=first_page.dtype)
+            valid = (columns * page_size < kv_lengths[:, None]) & (columns < block_table.shape[1])
+            indices = columns.clamp_max(block_table.shape[1] - 1).to(torch.int64)
+            block_table = torch.where(valid, block_table.gather(1, indices), block_table[:, :1]).contiguous()
+            if translate is not None:
+                block_table = translate(block_table)
+            key_positions = first_page.view(-1, 1, 1, 1) * page_size + torch.arange(
+                pages * page_size, device=block_table.device, dtype=kv_lengths.dtype
+            ).view(1, 1, 1, -1)
+            table = block_table, key_positions
+            self._windowed[layer_id] = table
+        block_table, key_positions = table
+        return self.bind(
+            operator,
+            query,
+            kv_lengths,
+            key_positions,
+            causal=causal,
+            sliding_window=sliding_window,
+            block_table=block_table,
+            actual_seq_lengths_kv=[key_positions.shape[-1]] * query.shape[0],
+        )
 
     @staticmethod
-    def workspace(query: torch.Tensor, kv_capacity: int) -> dict[str, object]:
-        return {
-            "atten_mask": torch.empty(
-                (query.shape[0], 1, query.shape[2], kv_capacity), dtype=torch.bool, device=query.device
+    def workspace(
+        operator: Callable[..., torch.Tensor],
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        actual_seq_lengths_kv: list[int],
+        **options: object,
+    ) -> torch.Tensor:
+        return operator(
+            query=query,
+            key=key,
+            value=value,
+            atten_mask=torch.empty(
+                (query.shape[0], 1, query.shape[2], actual_seq_lengths_kv[0]), dtype=torch.bool, device=query.device
             ),
-        }
+            actual_seq_lengths_kv=actual_seq_lengths_kv,
+            **options,
+        )
 
 
 def vision_fusion_attention(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    *,
-    actual_seq_qlen: list[int],
-    actual_seq_kvlen: list[int],
-    num_heads: int,
-    scale: float,
-    input_layout: str = "TND",
+    seq_ends: list[int],
 ) -> torch.Tensor:
-    """Run TND vision attention through Fused Infer Attention.
-
-    Args:
-        q, k, v: Query/key/value in the layout specified by ``input_layout``.
-        actual_seq_qlen: Cumulative query sequence lengths.
-        actual_seq_kvlen: Cumulative key/value sequence lengths.
-        num_heads: Number of attention heads.
-        scale: Attention scaling factor.
-        input_layout: Tensor layout (default ``"TND"``).
-
-    Returns:
-        Attention output with same shape as ``q``.
-    """
-    import torch_npu
-
-    if input_layout == "TND":
-        # Match vLLM-Ascend's MM encoder FIA path. Padding changes storage,
-        # while scale continues to describe the original head dimension.
-        head_dim = q.shape[-1]
-        if _MIN_PAD_HEAD_DIM < head_dim < _MAX_PAD_HEAD_DIM:
-            q, k, v = (F.pad(tensor, (0, _MAX_PAD_HEAD_DIM - head_dim)) for tensor in (q, k, v))
-        output, _ = get_fused_attention()(
-            query=q.contiguous(),
-            key=k.contiguous(),
-            value=v.contiguous(),
-            block_table=None,
-            input_layout="TND",
-            block_size=_FIA_BLOCK_SIZE,
-            actual_seq_lengths=actual_seq_qlen,
-            actual_seq_lengths_kv=actual_seq_kvlen,
-            num_key_value_heads=k.shape[1],
-            num_heads=num_heads,
-            scale=scale,
-        )
-        return output[..., :head_dim]
-
-    return torch_npu.npu_fusion_attention(
-        q,
-        k,
-        v,
-        actual_seq_qlen=actual_seq_qlen,
-        actual_seq_kvlen=actual_seq_kvlen,
-        head_num=num_heads,
-        scale=scale,
-        input_layout=input_layout,
-    )[0]
+    head_dim = q.shape[-1]
+    padded = _MIN_PAD_HEAD_DIM < head_dim < _MAX_PAD_HEAD_DIM
+    if padded:
+        q, k, v = (F.pad(tensor, (0, _MAX_PAD_HEAD_DIM - head_dim)) for tensor in (q, k, v))
+    output, _ = get_fused_attention().run(
+        query=q.contiguous(),
+        key=k.contiguous(),
+        value=v.contiguous(),
+        actual_seq_lengths=seq_ends,
+        **({"scale": head_dim**-0.5} if padded else {}),
+    )
+    return output[..., :head_dim]
 
 
 __all__ = [

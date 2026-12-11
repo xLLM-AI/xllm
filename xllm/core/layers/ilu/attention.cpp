@@ -20,131 +20,33 @@ limitations under the License.
 
 namespace xllm {
 namespace layer {
-AttentionImpl::AttentionImpl(int64_t num_heads,
-                             int64_t head_size,
-                             float scale,
-                             int64_t num_kv_heads,
-                             int64_t sliding_window)
-    : num_heads_(num_heads),
-      head_size_(head_size),
-      scale_(scale),
-      num_kv_heads_(num_kv_heads),
-      v_head_dim_(head_size),
-      use_fused_mla_qkv_(false),
-      enable_lighting_indexer_(false),
-      enable_mla_(false),
-      sliding_window_(sliding_window) {}
+AttentionImpl::AttentionImpl(int64_t num_heads, int64_t num_kv_heads)
+    : num_heads_(num_heads), num_kv_heads_(num_kv_heads) {}
 
-AttentionImpl::AttentionImpl(int64_t num_heads,
-                             int64_t head_size,
-                             int64_t num_kv_heads,
-                             int64_t v_head_dim,
-                             int64_t sliding_window,
-                             float scale,
-                             bool use_fused_mla_qkv,
-                             bool enable_lighting_indexer,
-                             bool enable_mla)
-    : num_heads_(num_heads),
-      head_size_(head_size),
-      scale_(scale),
-      num_kv_heads_(num_kv_heads),
-      v_head_dim_(v_head_dim),
-      use_fused_mla_qkv_(use_fused_mla_qkv),
-      enable_lighting_indexer_(enable_lighting_indexer),
-      enable_mla_(enable_mla),
-      sliding_window_(sliding_window) {}
-
-std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
-    const AttentionMetadata& attn_metadata,
-    torch::Tensor& query,
-    torch::Tensor& key,
-    torch::Tensor& value,
-    KVCache& kv_cache) {
-  std::optional<torch::Tensor> output_lse = std::nullopt;
-  torch::Tensor output;
-  if (enable_mla_) {
-    output = torch::empty({query.size(0), num_heads_ * v_head_dim_},
-                          query.options());
-  } else {
-    output = torch::empty_like(query);
+torch::Tensor AttentionImpl::forward(const AttentionMetadata& attn_metadata,
+                                     torch::Tensor& query,
+                                     torch::Tensor& key,
+                                     torch::Tensor& value,
+                                     KVCache& kv_cache) {
+  if (!attn_metadata.has_query_tokens()) {
+    return torch::zeros_like(query);
   }
-  if (attn_metadata.is_dummy) {
-    return std::make_tuple(output, output_lse);
-  }
+  const int64_t head_size =
+      query.size(/*dim=*/-1) / (query.dim() == 2 ? num_heads_ : 1);
+  query = query.view({query.size(/*dim=*/0), num_heads_, head_size});
 
-  bool only_prefill =
-      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
-  int64_t num_kv_heads = (enable_mla_ && !only_prefill) ? 1 : num_kv_heads_;
-  torch::Tensor k_cache = kv_cache.get_k_cache();
-  std::optional<torch::Tensor> v_cache;
-  std::optional<torch::Tensor> v;
-  if (!enable_mla_) {
-    v = value.view({-1, num_kv_heads, head_size_});
-    v_cache = kv_cache.get_v_cache();
-  }
+  const auto k_cache = kv_cache.get_k_cache();
+  const auto v_cache = kv_cache.get_v_cache();
+  xllm::kernel::ReshapePagedCacheParams reshape_paged_cache_params;
+  reshape_paged_cache_params.key = key.view({-1, num_kv_heads_, head_size});
+  reshape_paged_cache_params.value = value.view({-1, num_kv_heads_, head_size});
+  reshape_paged_cache_params.k_cache = k_cache;
+  reshape_paged_cache_params.v_cache = v_cache;
+  reshape_paged_cache_params.slot_mapping = attn_metadata.slot_mapping;
+  xllm::kernel::reshape_paged_cache(reshape_paged_cache_params);
 
-  bool skip_process_cache = enable_mla_ && (only_prefill || use_fused_mla_qkv_);
-  if (!skip_process_cache) {
-    xllm::kernel::ReshapePagedCacheParams reshape_paged_cache_params;
-    reshape_paged_cache_params.key = key.view({-1, num_kv_heads, head_size_});
-    reshape_paged_cache_params.value = v;
-    reshape_paged_cache_params.k_cache = k_cache;
-    reshape_paged_cache_params.v_cache = v_cache;
-    reshape_paged_cache_params.slot_mapping = attn_metadata.slot_mapping;
-    xllm::kernel::reshape_paged_cache(reshape_paged_cache_params);
-  }
-
-  if (enable_lighting_indexer_ || !only_prefill) {
-    decoder_forward(query, output, k_cache, v_cache, attn_metadata);
-  } else {
-    prefill_forward(query, output, k_cache, v_cache, attn_metadata);
-  }
-
-  int64_t head_size = enable_mla_ ? v_head_dim_ : head_size_;
-  output = output.view({-1, num_heads_ * head_size});
-  return {output, output_lse};
-}
-
-void AttentionImpl::prefill_forward(torch::Tensor& query,
-                                    torch::Tensor& output,
-                                    const torch::Tensor& k_cache,
-                                    const std::optional<torch::Tensor>& v_cache,
-                                    const AttentionMetadata& attn_metadata) {
-  const int64_t head_size_v = enable_mla_ ? v_head_dim_ : head_size_;
-  query = query.view({-1, num_heads_, head_size_});
-  output = output.view({-1, num_heads_, head_size_v});
-  xllm::kernel::ilu::batch_prefill(query,
-                                   k_cache,
-                                   v_cache,
-                                   output,
-                                   attn_metadata.q_cu_seq_lens,
-                                   attn_metadata.kv_cu_seq_lens,
-                                   attn_metadata.block_table,
-                                   attn_metadata.max_query_len(),
-                                   attn_metadata.max_seq_len,
-                                   scale_,
-                                   attn_metadata.is_causal,
-                                   sliding_window_);
-}
-
-void AttentionImpl::decoder_forward(torch::Tensor& query,
-                                    torch::Tensor& output,
-                                    const torch::Tensor& k_cache,
-                                    const std::optional<torch::Tensor>& v_cache,
-                                    const AttentionMetadata& attn_metadata) {
-  const int64_t head_size_v = enable_mla_ ? v_head_dim_ : head_size_;
-  query = query.view({-1, num_heads_, head_size_}).contiguous();
-  output = output.view({-1, num_heads_, head_size_v}).contiguous();
-  xllm::kernel::ilu::batch_decode(
-      query,
-      k_cache,
-      output,
-      attn_metadata.block_table,
-      attn_metadata.kv_seq_lens,
-      v_cache,
-      scale_,
-      attn_metadata.max_query_len() > 1 && attn_metadata.is_causal,
-      sliding_window_);
+  return kernel::ilu::attention_forward(attn_metadata, query, k_cache, v_cache)
+      .flatten(/*start_dim=*/1);
 }
 
 }  // namespace layer

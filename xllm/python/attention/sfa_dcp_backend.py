@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 from torch.distributed import ProcessGroup
@@ -51,32 +51,25 @@ if TYPE_CHECKING:
     from xllm.python.layers.attention import Attention
 
 
-def dcp_layer_options(layer: Attention) -> int:
-    cfg = getattr(layer, "cfg", None)
-    return int(getattr(cfg, "index_topk", 2048)) if cfg is not None else 2048
-
-
 class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
     def __init__(
         self,
         num_heads: int,
         num_kv_heads: int,
-        head_dim: int,
-        scale: float,
-        sliding_window: int,
         device: torch.device,
         dtype: torch.dtype,
         dcp_group: ProcessGroup,
+        sliding_window: int = 0,
         *,
         index_topk: int,
         max_num_reqs: int,
+        mla_scale: float,
     ) -> None:
         super().__init__(
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
-            head_dim=head_dim,
-            scale=scale,
             sliding_window=sliding_window,
+            mla_scale=mla_scale,
             is_mla=True,
             device=device,
             dtype=dtype,
@@ -104,14 +97,14 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
         )
         self._impl = AscendSFADCPImpl(
             self._dcp_group,
-            scale=self.scale,
+            scale=cast(float, self.scale),
             index_topk=self._index_topk,
             layout=self._kv_layout,
         )
         self._builder = AscendSFADCPMetadataBuilder(
             layout=self._kv_layout,
             device=self.device,
-            max_num_reqs=max(self._max_num_reqs, 1),
+            max_num_reqs=self._max_num_reqs,
         )
 
     def prepare(
@@ -132,8 +125,6 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
             # MTP's Device-updated lengths and slots remain live on every replay.
             slot_mapping = prepared.slot_mapping
             kv_seq_lens = prepared.actual_seq_kv
-            if graph_mode:
-                self._mla_max_seqlen_k = prepared.block_table.shape[1] * self.logical_page_size
         else:
             slot_mapping = metadata.slot_mapping
             kv_seq_lens = metadata.kv_seq_lens
@@ -222,7 +213,6 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
         # Captured Device operators refresh these entry-owned DCP buffers from
         # the live Slot inputs during replay; do not enqueue the same work here.
         super().prepare(metadata, graph_mode=True)
-        self._mla_max_seqlen_k = block_count * self.logical_page_size
         self._local_slot_mapping = local_slots
         self._expanded_indexer_block_table = expanded_block_table
         self._sfa_metadata = AscendSFADCPMetadata(
@@ -274,11 +264,12 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
         k_pe_3d: torch.Tensor | None,
         layer: Attention,
         topk: torch.Tensor | None = None,
-        cache_is_preprocessed: bool = False,
     ) -> torch.Tensor:
         """Run sparse MLA, optionally reusing cache data prepared by the fused path."""
         if topk is None:
             raise NotImplementedError("dense MLA (topk=None) is not supported on SfaDcpAttentionBackend")
+        if k_latent_3d is None and k_pe_3d is not None:
+            raise ValueError("MLA key RoPE requires a key latent tensor")
         if self._impl is None or self._kv_layout is None:
             raise RuntimeError("SFA DCP backend requires bind_kv_caches before execute_mla")
         attn_metadata = self._sfa_metadata
@@ -302,11 +293,9 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
 
         attn_metadata.dcp_context.gather_context = None
         cp_context = ctx.cp_context
-        if cp_context is not None and cache_is_preprocessed:
+        if cp_context is not None and k_latent_3d is None:
             raise RuntimeError("CP prefill requires unfused MLA cache inputs")
-        if not cache_is_preprocessed:
-            if k_latent_3d is None:
-                raise RuntimeError("SFA DCP requires K tensors unless MLA preprocessing wrote the cache")
+        if k_latent_3d is not None:
             if cp_context is not None:
                 # Restore global token order before each owner writes its slots.
                 k_latent_3d = cp_gather_kv(k_latent_3d, cp_context).contiguous()

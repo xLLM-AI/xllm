@@ -17,7 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include "layers/common/attention_metadata.h"
+#include "core/layers/common/attention_metadata.h"
 
 namespace xllm::layer {
 
@@ -73,54 +73,42 @@ torch::Tensor localize_kv_shard_context_lens(
 KVShardCausalSelectorMetadata build_kv_shard_causal_selector_metadata(
     const AttentionMetadata& attention_metadata,
     const KVShardLayout& layout) {
-  CHECK(attention_metadata.q_cu_seq_lens.defined())
+  const auto& query_offsets = attention_metadata.q_cu_seq_lens;
+  const auto& kv_offsets = attention_metadata.kv_cu_seq_lens;
+  CHECK(query_offsets.defined())
       << "cache-shard causal selector requires query cumulative lengths";
-  CHECK(attention_metadata.kv_cu_seq_lens.defined())
+  CHECK(kv_offsets.defined())
       << "cache-shard causal selector requires KV cumulative lengths";
   CHECK(attention_metadata.block_table.defined())
       << "cache-shard causal selector requires a block table";
   CHECK(attention_metadata.slot_mapping.defined())
       << "cache-shard causal selector requires slot mapping";
-  CHECK_EQ(attention_metadata.q_cu_seq_lens.dim(), 1)
+  CHECK_EQ(query_offsets.dim(), 1)
       << "cache-shard causal selector query lengths must be one-dimensional";
-  CHECK_EQ(attention_metadata.kv_cu_seq_lens.dim(), 1)
+  CHECK_EQ(kv_offsets.dim(), 1)
       << "cache-shard causal selector KV lengths must be one-dimensional";
-  CHECK_EQ(attention_metadata.q_cu_seq_lens.numel(),
-           attention_metadata.kv_cu_seq_lens.numel())
+  CHECK_EQ(query_offsets.numel(), kv_offsets.numel())
       << "cache-shard causal selector query and KV batches must match";
-  CHECK_EQ(attention_metadata.block_table.size(0),
-           attention_metadata.q_cu_seq_lens.numel() - 1)
+  CHECK_EQ(attention_metadata.block_table.size(/*dim=*/0),
+           query_offsets.numel() - 1)
       << "cache-shard causal selector block-table batch must match lengths";
-  CHECK_EQ(attention_metadata.q_cu_seq_lens.scalar_type(), torch::kInt32)
+  CHECK_EQ(query_offsets.scalar_type(), torch::kInt32)
       << "cache-shard causal selector query lengths must be int32";
-  CHECK_EQ(attention_metadata.kv_cu_seq_lens.scalar_type(), torch::kInt32)
+  CHECK_EQ(kv_offsets.scalar_type(), torch::kInt32)
       << "cache-shard causal selector KV lengths must be int32";
 
-  torch::Tensor query_lens = torch::diff(attention_metadata.q_cu_seq_lens);
-  torch::Tensor kv_lens = torch::diff(attention_metadata.kv_cu_seq_lens);
-  torch::Tensor prefix_lens = kv_lens - query_lens;
   const int64_t token_count = attention_metadata.slot_mapping.numel();
-
-  torch::Tensor token_prefix_lens =
-      torch::repeat_interleave(prefix_lens, query_lens, /*dim=*/0);
-  torch::Tensor token_query_starts = torch::repeat_interleave(
-      attention_metadata.q_cu_seq_lens.slice(/*dim=*/0,
-                                             /*start=*/0,
-                                             /*end=*/-1),
-      query_lens,
-      /*dim=*/0);
-  torch::Tensor token_offsets =
-      torch::arange(token_count, attention_metadata.q_cu_seq_lens.options());
-  torch::Tensor global_context_lens =
-      token_prefix_lens + token_offsets - token_query_starts + 1;
-  torch::Tensor query_block_table = attention_metadata.block_table
-                                        .repeat_interleave(query_lens,
-                                                           /*dim=*/0)
-                                        .contiguous();
-  torch::Tensor selector_q_cu_seq_lens = torch::arange(
-      token_count + 1, attention_metadata.q_cu_seq_lens.options());
+  const auto token_to_request = torch::repeat_interleave(
+      torch::diff(query_offsets), std::make_optional(token_count));
+  auto selector_q_cu_seq_lens =
+      torch::arange(token_count + 1, query_offsets.options());
+  const auto query_ends = query_offsets.slice(/*dim=*/0, /*start=*/1);
+  const auto global_context_lens =
+      (torch::diff(kv_offsets) - query_ends)
+          .index_select(/*dim=*/0, token_to_request) +
+      selector_q_cu_seq_lens.slice(/*dim=*/0, /*start=*/1);
   return KVShardCausalSelectorMetadata{
-      std::move(query_block_table),
+      attention_metadata.block_table.index_select(/*dim=*/0, token_to_request),
       localize_kv_shard_context_lens(global_context_lens, layout),
       std::move(selector_q_cu_seq_lens)};
 }
@@ -134,47 +122,40 @@ std::shared_ptr<KVShardBatchMetadata> build_kv_shard_batch_metadata(
   auto metadata = std::make_shared<KVShardBatchMetadata>();
   metadata->kv_split_size = layout.dcp_size();
   metadata->kv_split_rank = layout.dcp_rank();
-  metadata->local_slot_mapping =
-      localize_kv_shard_slots(attention_metadata.slot_mapping, layout);
   if (materialize_attention_lengths) {
-    const auto& global_lengths = attention_metadata.kv_seq_lens_vec;
-    metadata->query_end_offsets = attention_metadata.q_cu_seq_lens_host_vec;
-    if (metadata->query_end_offsets.size() == global_lengths.size() + 1 &&
-        metadata->query_end_offsets.front() == 0) {
-      metadata->query_end_offsets.erase(metadata->query_end_offsets.begin());
-    }
-    CHECK_EQ(metadata->query_end_offsets.size(), global_lengths.size())
+    const auto& global_lengths = attention_metadata.kv_seq_lens_vec();
+    const auto& query_offsets = attention_metadata.query_start_loc_host();
+    CHECK_EQ(query_offsets.size(), global_lengths.size() + 1)
         << "cache-shard query and KV lengths must describe the same batch";
-    const bool is_prefill = attention_metadata.is_prefill() ||
-                            attention_metadata.is_chunked_prefill();
+    const bool needs_prefix_lengths = attention_metadata.queries_are_ragged();
     metadata->local_kv_lengths.reserve(global_lengths.size());
-    if (is_prefill) {
+    if (needs_prefix_lengths) {
       metadata->local_context_lengths.reserve(global_lengths.size());
     }
-    int64_t previous_query_end = 0;
     for (size_t index = 0; index < global_lengths.size(); ++index) {
-      const int64_t query_end = metadata->query_end_offsets[index];
-      CHECK_GE(query_end, previous_query_end);
-      CHECK_GE(global_lengths[index], query_end - previous_query_end);
+      const int64_t query_length =
+          query_offsets[index + 1] - query_offsets[index];
+      CHECK_GE(query_length, 0);
+      CHECK_GE(global_lengths[index], query_length);
       metadata->local_kv_lengths.emplace_back(
           layout.local_token_count(global_lengths[index]));
-      if (is_prefill) {
-        const int64_t context_length =
-            global_lengths[index] - (query_end - previous_query_end);
+      if (needs_prefix_lengths) {
+        const int64_t context_length = global_lengths[index] - query_length;
         metadata->has_context |= context_length > 0;
         metadata->local_context_lengths.emplace_back(
             layout.local_token_count(context_length));
       }
-      previous_query_end = query_end;
     }
 #if defined(USE_NPU)
-    if (attention_metadata.paged_attention_tiling_data.defined()) {
+    if (attention_metadata.has_paged_decode_plan()) {
       metadata->empty_shard_mask =
           (attention_metadata.kv_seq_lens <= layout.first_token_index())
               .view({-1, 1, 1});
     }
 #endif
   }
+  metadata->local_slot_mapping =
+      localize_kv_shard_slots(attention_metadata.slot_mapping, layout);
   return metadata;
 }
 

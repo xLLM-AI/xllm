@@ -25,6 +25,7 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
+#include "core/framework/model/model_input_types.h"
 #include "core/util/linalg.h"
 #include "framework/state_dict/state_dict.h"
 #include "layers/common/dsa_metadata.h"
@@ -224,9 +225,8 @@ class DeepseekV4CompressorTest : public ::testing::Test {
                                  options_.dtype(torch::kFloat32));
     }
 
-    AttentionMetadata attn_metadata;
-    attn_metadata.dsa_metadata = std::make_shared<DSAMetadata>();
-    DSAMetadata& dsa_metadata = *attn_metadata.dsa_metadata;
+    auto dsa = std::make_shared<DSAMetadata>();
+    DSAMetadata& dsa_metadata = *dsa;
     dsa_metadata.start_pos_vec = start_pos;
     dsa_metadata.query_start_offsets.reserve(batch_size + 1);
     std::vector<int32_t> q_cu_seq_lens;
@@ -312,14 +312,15 @@ class DeepseekV4CompressorTest : public ::testing::Test {
                                                  compressed_blocks,
                                                  int_options_)
                   : compressed_slot_mapping;
+    AttentionMetadata attn_metadata(
+        AttentionHostInput{.q_cu_seq_lens = {0, static_cast<int32_t>(q_len)},
+                           .kv_seq_lens = kv_seq_lens},
+        torch::tensor(q_cu_seq_lens, int_options_),
+        torch::tensor(kv_cu_seq_lens, int_options_));
+    attn_metadata.dsa_metadata = std::move(dsa);
     attn_metadata.use_ragged_kv_ = !has_prefix;
     attn_metadata.use_paged_prefill_ = !is_decode && has_prefix;
     attn_metadata.is_causal = !is_decode;
-    attn_metadata.set_query_lengths({static_cast<int32_t>(q_len)});
-    attn_metadata.max_seq_len = max_kv_len;
-    attn_metadata.total_kv_len = total_kv_len;
-    attn_metadata.q_cu_seq_lens = torch::tensor(q_cu_seq_lens, int_options_);
-    attn_metadata.kv_cu_seq_lens = torch::tensor(kv_cu_seq_lens, int_options_);
     attn_metadata.q_seq_lens = torch::tensor(q_seq_lens, int_options_);
     attn_metadata.kv_seq_lens = torch::tensor(kv_seq_lens, int_options_);
     attn_metadata.block_table =

@@ -20,6 +20,8 @@ limitations under the License.
 #include <optional>
 #include <vector>
 
+#include "core/framework/model/model_input_types.h"
+#include "core/framework/model/seq_lens.h"
 #include "framework/batch/batch_forward_type.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "layers/common/attention_metadata.h"
@@ -97,7 +99,9 @@ AttentionMetadata make_prefill_metadata(
   attn_metadata.use_ragged_kv_ = batch_forward_type.is_prefill();
   attn_metadata.use_paged_prefill_ =
       batch_forward_type.is_chunked_prefill() || batch_forward_type.is_mixed();
-  attn_metadata.set_query_lengths(q_seq_lens);
+  attn_metadata.use_query_layout(AttentionMetadata(
+      AttentionHostInput{.q_cu_seq_lens = util::query_start_loc(q_seq_lens)},
+      attn_metadata.q_cu_seq_lens));
   return attn_metadata;
 }
 
@@ -267,7 +271,7 @@ TEST(DeepseekV32CPUtilsTest,
                    torch::tensor({2, 0, 2, 5, 4, 10},
                                  torch::TensorOptions().dtype(torch::kInt32))));
   EXPECT_EQ(context.local_attn_metadata.max_query_len(), 2);
-  EXPECT_EQ(context.local_attn_metadata.max_seq_len, 10);
+  EXPECT_EQ(context.local_attn_metadata.max_seq_len(), 10);
   EXPECT_EQ(extract_segment_req_idx(context.local_segments),
             (std::vector<int32_t>{0, 0, 1, 1, 2, 2}));
   EXPECT_EQ(extract_segment_q_tokens(context.local_segments),
@@ -396,7 +400,7 @@ TEST(DeepseekV32CPUtilsTest, BuildSegmentTensorCacheTracksPartialPrefixHit) {
       torch::equal(local_attn_metadata.kv_seq_lens,
                    torch::tensor({2, 0, 2, 5},
                                  torch::TensorOptions().dtype(torch::kInt32))));
-  EXPECT_EQ(local_attn_metadata.max_seq_len, 5);
+  EXPECT_EQ(local_attn_metadata.max_seq_len(), 5);
   EXPECT_TRUE(
       torch::equal(build_segment_length_matrix(
                        local_segments,
@@ -486,7 +490,7 @@ TEST(DeepseekV32CPUtilsTest,
                    torch::tensor({2, 0, 2, 5},
                                  torch::TensorOptions().dtype(torch::kInt32))));
   EXPECT_EQ(local_attn_metadata.max_query_len(), 1);
-  EXPECT_EQ(local_attn_metadata.max_seq_len, 5);
+  EXPECT_EQ(local_attn_metadata.max_seq_len(), 5);
   EXPECT_FALSE(
       torch::equal(local_attn_metadata.kv_seq_lens,
                    torch::tensor({14, 12, 18, 21},

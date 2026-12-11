@@ -107,17 +107,11 @@ class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
     std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
     if (!local_params.attn_metadata) {
       local_params.attn_metadata = std::make_shared<layer::AttentionMetadata>(
-          layer::AttentionMetadataBuilder::build(local_params,
-                                                 model_args_.enable_mla()));
+          layer::AttentionMetadataBuilder::build(local_params, &model_args_));
     }
 
     auto& attn_metadata = *(local_params.attn_metadata);
-    if (positions.dim() == 2 && !mrope_section_.empty() &&
-        (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
-         attn_metadata.max_query_len() > 1)) {
-      std::tie(attn_metadata.mrope_cos, attn_metadata.mrope_sin) =
-          apply_mrope(positions);
-    }
+    prepare_mrope(positions, local_params);
 
     std::optional<torch::Tensor> residual;
     for (size_t i = 0; i < layers_.size(); i++) {
@@ -241,9 +235,7 @@ REGISTER_MODEL_ARGS(qwen3, [&] {
         0);
   });
 
-  LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {
-    return args->hidden_size() / args->n_heads();
-  });
+  LOAD_ARG_OR_FUNC(head_dim, /*json_name=*/"head_dim", [] { return 0; });
 
   SET_ARG(stop_token_ids,
           std::unordered_set<int32_t>(args->eos_token_id_vec().begin(),

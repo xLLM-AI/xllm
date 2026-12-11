@@ -40,7 +40,6 @@ REGISTER_MODEL_ARGS(glm5_dspark, [&] {
   LOAD_ARG_OR(qk_nope_head_dim, "qk_nope_head_dim", 192);
   LOAD_ARG_OR(qk_rope_head_dim, "qk_rope_head_dim", 64);
   LOAD_ARG_OR(v_head_dim, "v_head_dim", 256);
-  SET_ARG(head_dim, args->qk_nope_head_dim() + args->qk_rope_head_dim());
   SET_ARG(rotary_dim, args->qk_rope_head_dim());
   SET_ARG(index_topk, 0);
   SET_ARG(num_nextn_predict_layers, 0);

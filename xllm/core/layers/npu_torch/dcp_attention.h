@@ -27,23 +27,19 @@ class AttentionMetadata;
 
 // Replicated-GQA attention with cache pages striped across the DCP group.
 // The caller validates that group members own the same KV head.
-void dcp_decode(const torch::Tensor& query,
-                torch::Tensor& output,
-                const torch::Tensor& key_cache,
-                const torch::Tensor& value_cache,
-                const AttentionMetadata& attention_metadata,
-                double scale,
-                ProcessGroup& dcp_group);
-
-void dcp_chunked_prefill(const torch::Tensor& query,
-                         const torch::Tensor& key,
-                         const torch::Tensor& value,
-                         torch::Tensor& output,
+torch::Tensor dcp_decode(const torch::Tensor& query,
                          const torch::Tensor& key_cache,
                          const torch::Tensor& value_cache,
                          const AttentionMetadata& attention_metadata,
-                         double scale,
                          ProcessGroup& dcp_group);
+
+torch::Tensor dcp_chunked_prefill(const torch::Tensor& query,
+                                  const torch::Tensor& key,
+                                  const torch::Tensor& value,
+                                  const torch::Tensor& key_cache,
+                                  const torch::Tensor& value_cache,
+                                  const AttentionMetadata& attention_metadata,
+                                  ProcessGroup& dcp_group);
 
 }  // namespace layer
 }  // namespace xllm

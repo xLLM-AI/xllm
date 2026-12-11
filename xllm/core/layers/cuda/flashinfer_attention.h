@@ -50,14 +50,12 @@ class FlashInferAttentionImpl : public BaseAttentionImpl {
                        torch::Tensor& query,
                        torch::Tensor& key,
                        torch::Tensor& value,
-                       torch::Tensor& output,
-                       std::optional<at::Tensor>& output_lse);
+                       torch::Tensor& output);
 
   void chunked_prefill_forward(const AttentionMetadata& attn_metadata,
                                torch::Tensor& query,
                                const torch::Tensor& key,
                                torch::Tensor& output,
-                               std::optional<at::Tensor>& output_lse,
                                const torch::Tensor& k_cache,
                                const torch::Tensor& v_cache);
 
@@ -65,7 +63,6 @@ class FlashInferAttentionImpl : public BaseAttentionImpl {
                        torch::Tensor& query,
                        const torch::Tensor& key,
                        torch::Tensor& output,
-                       std::optional<at::Tensor>& output_lse,
                        const torch::Tensor& k_cache,
                        const torch::Tensor& v_cache);
 

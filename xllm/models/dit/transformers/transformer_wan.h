@@ -637,9 +637,8 @@ class WanAttentionImpl : public torch::nn::Module {
         DiTConfig::get_instance().dit_laser_attention_enabled() &&
         q_t.size(2) == k_t.size(2);
     if (laser_enable) {
-      out = xllm::kernel::npu::laser_attention(
-                q_t, k_t, v_t, std::pow(head_dim, -0.5), head_num)
-                .transpose(1, 2);
+      out = xllm::kernel::npu::laser_attention(q_t, k_t, v_t)
+                .transpose(/*dim0=*/1, /*dim1=*/2);
     } else {
       const auto results = at_npu::native::custom_ops::npu_fusion_attention(
           q_t,

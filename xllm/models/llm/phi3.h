@@ -63,9 +63,9 @@ REGISTER_MODEL_ARGS_LOADER(phi3, [](const JsonReader& json, ModelArgs* args) {
     LOG(ERROR) << "Invalid Phi-3 model dimensions";
     return false;
   }
-  LOAD_ARG_OR(head_dim, "head_dim", args->hidden_size() / args->n_heads());
-  if (args->head_dim() != args->hidden_size() / args->n_heads() ||
-      args->head_dim() % 2 != 0 || args->hidden_act() != "silu" ||
+  const int64_t head_dim = args->hidden_size() / args->n_heads();
+  if (json.value_or<int64_t>(/*key=*/"head_dim", head_dim) != head_dim ||
+      head_dim % 2 != 0 || args->hidden_act() != "silu" ||
       args->attention_bias() || args->tie_word_embeddings() ||
       !std::isfinite(args->rms_norm_eps()) || args->rms_norm_eps() <= 0 ||
       !std::isfinite(args->rope_theta()) || args->rope_theta() <= 0) {

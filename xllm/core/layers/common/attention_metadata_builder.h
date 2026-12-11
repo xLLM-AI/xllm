@@ -19,7 +19,6 @@ limitations under the License.
 
 #include <cstdint>
 #include <optional>
-#include <string>
 
 #include "core/kv_cache/layout/kv_shard_layout.h"
 
@@ -33,12 +32,11 @@ class AttentionMetadata;
 
 struct AttentionMetadataBuildOptions {
   bool materialize_linear_state_validity = true;
-  bool materialize_fia_attn_mask_ = true;
   bool skip_cu_seq_lens = false;
   std::optional<KVShardLayout> kv_shard_layout;
+  std::optional<int64_t> kv_len_bound_;
 };
 
-// Builder class for AttentionMetadata to avoid circular dependency.
 // Common attention tensors are shared; domain extensions remain typed.
 // attention_metadata.h does not depend on domain input owners.
 class AttentionMetadataBuilder {
@@ -46,25 +44,12 @@ class AttentionMetadataBuilder {
   static torch::Tensor build_chunk_indices(const torch::Tensor& cu_seqlens,
                                            int64_t chunk_size);
 
-  // Build convolution scheduling and chunk indices for linear attention.
   static void build_linear_prefill(AttentionMetadata& attn_metadata,
                                    int64_t block_size);
 
-  // Build AttentionMetadata from ModelParams with default compute_dtype
-  // ("float").
   static AttentionMetadata build(
       const ModelParams& params,
-      bool enable_mla,
-      const std::optional<torch::Tensor>& attn_mask = {},
-      const std::optional<torch::Device>& device = std::nullopt,
-      const AttentionMetadataBuildOptions& build_options = {});
-
-  // Build AttentionMetadata from ModelParams with specified compute_dtype.
-  static AttentionMetadata build(
-      const ModelParams& params,
-      bool enable_mla,
-      const std::string& compute_dtype,
-      const std::optional<torch::Tensor>& attn_mask = {},
+      const ModelArgs* args = nullptr,
       const std::optional<torch::Device>& device = std::nullopt,
       const AttentionMetadataBuildOptions& build_options = {});
 };

@@ -101,7 +101,7 @@ def test_mla_index_cache_update_replays_dynamic_valid_rows(
             index=cache,
             indexer_scale=scale_cache,
         )
-        backend = NpuPagedAttentionBackend(1, 1, 128, 1.0, 0, True, npu_device, torch.bfloat16)
+        backend = NpuPagedAttentionBackend(1, 1, True, npu_device, torch.bfloat16, mla_scale=128**-0.5)
         backend.bind_kv_caches([layer_cache])
         metadata = SimpleNamespace(
             slot_mapping=slots,

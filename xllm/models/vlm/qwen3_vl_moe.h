@@ -54,9 +54,6 @@ REGISTER_MODEL_ARGS(qwen3_vl_moe, [&] {
   LOAD_ARG_OR(decoder_sparse_step, "text_config.decoder_sparse_step", 1);
   LOAD_ARG_OR(dtype, "text_config.dtype", "bfloat16");
   LOAD_ARG_OR(eos_token_id, "text_config.eos_token_id", 151645);
-  LOAD_ARG_OR_FUNC(head_dim, "text_config.head_dim", [&] {
-    return args->hidden_size() / args->n_heads();
-  });
   LOAD_ARG_OR(hidden_act, "text_config.hidden_act", "silu");
   LOAD_ARG_OR(hidden_size, "text_config.hidden_size", 2048);
   LOAD_ARG_OR(initializer_range, "text_config.initializer_range", 0.02);
@@ -67,6 +64,8 @@ REGISTER_MODEL_ARGS(qwen3_vl_moe, [&] {
   LOAD_ARG_OR(moe_intermediate_size, "text_config.moe_intermediate_size", 1408);
   LOAD_ARG_OR(norm_topk_prob, "text_config.norm_topk_prob", true);
   LOAD_ARG_OR(n_heads, "text_config.num_attention_heads", 16);
+  LOAD_ARG_OR_FUNC(
+      head_dim, /*json_name=*/"text_config.head_dim", [] { return 0; });
   LOAD_ARG_OR(num_experts, "text_config.num_experts", 128);
   LOAD_ARG_OR(num_experts_per_tok, "text_config.num_experts_per_tok", 8);
   LOAD_ARG_OR(n_layers, "text_config.num_hidden_layers", 24);

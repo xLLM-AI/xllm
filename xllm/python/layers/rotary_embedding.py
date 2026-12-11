@@ -58,7 +58,6 @@ class RotaryEmbedding(nn.Module):
         rope_scaling: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
-        self.head_dim = head_dim
         inv_freq = 1.0 / (rope_theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim))
         attention_factor = 1.0
         scaling = rope_scaling or {}
@@ -100,11 +99,9 @@ class RotaryEmbedding(nn.Module):
         Returns cos/sin as ``[1, num_tokens, 1, head_dim]`` via index + view
         (zero allocation on the hot path).
         """
-        num_tokens = positions.size(0)
-        cos_half = self.cos_sin_cache[positions]
-        cos = cos_half.view(1, num_tokens, 1, self.head_dim)
-        sin = cos_half.view(1, num_tokens, 1, self.head_dim)
-        return cos, sin
+        packed = self.cos_sin_cache[positions]
+        shape = (1, positions.size(0), 1, packed.size(-1))
+        return packed.view(shape), packed.view(shape)
 
 
 def gather_half_rope_cos_sin(cos_sin_cache: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

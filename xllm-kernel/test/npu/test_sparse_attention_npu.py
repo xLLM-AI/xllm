@@ -3,7 +3,7 @@
 
 import pytest
 import torch
-from xllm_kernel.ops.attention.dsa import sparse_flash_attention_lse, sparse_flash_attention_lse_out
+from xllm_kernel.ops.attention.dsa import sparse_flash_attention_lse
 from xllm_kernel.ops.attention.dsv4 import compressor, sparse_attn_sharedkv, sparse_attn_sharedkv_metadata
 
 
@@ -77,7 +77,7 @@ def test_compressor_pools_kv_and_writes_tail_state(graph_mode: bool) -> None:
 def test_shared_kv_metadata_replays_with_live_lengths_and_pages(ratio: int) -> None:
     dtype = torch.float16
     heads, head_dim, page_size = 64, 512, 128
-    q = torch.zeros(1, 1, heads, head_dim, dtype=dtype).npu()
+    q = torch.zeros(1, heads, head_dim, dtype=dtype).npu()
     ori = torch.arange(3, dtype=dtype)[:, None, None, None].expand(3, page_size, 1, head_dim).contiguous()
     cmp = torch.full((1, page_size, 1, head_dim), 8, dtype=dtype)
     has_cmp = ratio > 1
@@ -87,55 +87,23 @@ def test_shared_kv_metadata_replays_with_live_lengths_and_pages(ratio: int) -> N
     cmp_table = torch.zeros_like(ori_table) if has_cmp else None
     seq = torch.tensor([page_size], dtype=torch.int32).npu()
     sinks = torch.zeros(heads, dtype=torch.float32).npu()
-    scale = head_dim**-0.5
+    query_offsets = torch.tensor([0, 1], dtype=torch.int32, device=seq.device)
 
     def attend() -> torch.Tensor:
-        metadata = sparse_attn_sharedkv_metadata(
-            heads,
-            1,
-            head_dim,
-            None,
-            None,
-            None,
-            None,
-            seq,
-            1,
-            1,
-            page_size,
-            0,
-            0,
-            ratio,
-            page_size,
-            "BSND",
-            "PA_ND",
-            True,
-            has_cmp,
-        )
-        assert metadata.shape == (1024,)
-        assert metadata.dtype == torch.int32
-        output, _ = sparse_attn_sharedkv(
+        metadata = sparse_attn_sharedkv_metadata(heads, seq, page_size, cu_seqlens_q=query_offsets, cmp_ratio=ratio)
+        return sparse_attn_sharedkv(
             q,
             ori_npu,
-            cmp_npu,
-            None,
-            None,
             ori_table,
-            cmp_table,
-            None,
-            None,
-            None,
-            None,
             seq,
-            sinks,
             metadata,
-            scale,
-            ratio,
             page_size,
-            "BSND",
-            "PA_ND",
-            False,
+            cu_seqlens_q=query_offsets,
+            cmp_kv=cmp_npu,
+            cmp_block_table=cmp_table,
+            cmp_ratio=ratio,
+            sinks=sinks,
         )
-        return output
 
     eager = attend()
     expected = (2 * page_size + (8 if has_cmp else 0)) / (page_size + (2 if has_cmp else 1))
@@ -172,7 +140,6 @@ def test_sparse_attention_lse_matches_reference_and_replays_to_output_buffer() -
     args = (
         q.npu(),
         k_npu,
-        k_npu,
         indices,
         table,
         q_seq,
@@ -180,10 +147,6 @@ def test_sparse_attention_lse_matches_reference_and_replays_to_output_buffer() -
         q_rope.npu(),
         k_rope.npu(),
         scale,
-        1,
-        "TND",
-        "PA_BSND",
-        3,
     )
 
     def reference(selected: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -201,12 +164,10 @@ def test_sparse_attention_lse_matches_reference_and_replays_to_output_buffer() -
     for result, expected in zip(actual, reference(selected.long()), strict=True):
         torch.testing.assert_close(result.cpu(), expected, atol=0.008, rtol=0.008)
 
-    output = torch.empty_like(args[0])
-    assert sparse_flash_attention_lse_out(*args, output) is output
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
-        assert sparse_flash_attention_lse_out(*args, output) is output
+        output, _, _ = sparse_flash_attention_lse(*args)
     for start in (8, 32, 64):
         selected = torch.arange(start, start + 16, dtype=torch.int32)
         indices.copy_(selected.view_as(indices))

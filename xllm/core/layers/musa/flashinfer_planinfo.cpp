@@ -165,12 +165,10 @@ void update_chunked_prefill_plan_info(const AttentionMetadata& attn_meta,
       to_ffi_tensor(workspace.get_page_locked_int_workspace_buffer());
 
   const int64_t batch_size = attn_meta.paged_kv_last_page_len.size(/*dim=*/0);
-  const bool has_query_offsets =
-      attn_meta.qo_indptr.has_value() && attn_meta.qo_indptr->defined();
+  const auto query_offsets = kernel::flashinfer_query_offsets(attn_meta);
   const torch::Tensor qo_indptr_host =
-      has_query_offsets
-          ? attn_meta.qo_indptr->cpu()
-          : get_cache_buffer(batch_size + 1, /*device=*/torch::kCPU);
+      query_offsets ? query_offsets->cpu()
+                    : get_cache_buffer(batch_size + 1, /*device=*/torch::kCPU);
 
   const Fa3AttentionMetadata& fa3_metadata = attn_meta.fa3_metadata;
   torch::Tensor paged_kv_indptr_host =
@@ -181,7 +179,7 @@ void update_chunked_prefill_plan_info(const AttentionMetadata& attn_meta,
       attn_meta.kv_seq_lens, attn_meta.kv_cu_seq_lens);
 
   const int64_t total_num_rows =
-      has_query_offsets ? qo_indptr_host[-1].item<int64_t>() : batch_size;
+      query_offsets ? qo_indptr_host[-1].item<int64_t>() : batch_size;
 
   VLOG(kGraphExecutorLogVerboseLevel)
       << "[FFI-TRACE] chunked_prefill plan() uri=" << plan_info->uri

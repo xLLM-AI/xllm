@@ -77,24 +77,17 @@ def npu_inplace_partial_rotary_mul(
     x: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
-    rope_start_dim: int,
-    rope_head_dim: int,
+    *,
+    tail: bool = False,
     inverse: bool = False,
 ) -> torch.Tensor:
-    """In-place partial interleaved RoPE on the ``[rope_start_dim:rope_start_dim + rope_head_dim]`` slice.
-
-    Mirrors C++ ``apply_partial_rope`` (deepseek_sparse_attention.cpp:151-190):
-    x is 3D ``[M, n_head, head_dim]``; cos/sin are 2D ``[M, rope_head_dim]``
-    (per-token, no head dim). Reshaped to 4D for the NPU kernel
-    (``aclnnInplacePartialRotaryMul``, rotary_mode="interleave",
-    partial_slice=[rope_start_dim, rope_start_dim+rope_head_dim] -- a half-open
-    range, NOT [start, length]). Modifies x in place.
-    """
-    x4d = x.unsqueeze(2)  # [M, n_head, 1, head_dim]
-    cos4d = cos.view(cos.size(0), 1, 1, cos.size(1))
+    rope_dim = cos.size(-1)
+    start = x.size(-1) - rope_dim if tail else 0
+    x4d = x.unsqueeze(2)
+    cos4d = cos.view(cos.size(0), 1, 1, rope_dim)
     sin_cache = -sin if inverse else sin
-    sin4d = sin_cache.view(sin.size(0), 1, 1, sin.size(1))
-    _partial_rotary_mul(x4d, cos4d, sin4d, int(rope_start_dim), int(rope_start_dim + rope_head_dim))
+    sin4d = sin_cache.view(sin.size(0), 1, 1, rope_dim)
+    _partial_rotary_mul(x4d, cos4d, sin4d, start, start + rope_dim)
     return x
 
 

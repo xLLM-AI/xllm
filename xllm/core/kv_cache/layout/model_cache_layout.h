@@ -58,8 +58,15 @@ inline int64_t mla_packed_c8_row_bytes(int64_t kv_lora_rank,
 inline int64_t get_kv_cache_storage_head_dim(const ModelArgs& model_args) {
   const int64_t physical_dim = model_args.kv_cache_storage_head_dim();
   CHECK_GE(physical_dim, 0);
-  CHECK(physical_dim == 0 || physical_dim >= model_args.head_dim());
-  return physical_dim == 0 ? model_args.head_dim() : physical_dim;
+  const int64_t logical_dim =
+      model_args.head_dim() != 0
+          ? model_args.head_dim()
+          : model_args.hidden_size() / model_args.n_heads();
+  if (physical_dim == 0) {
+    return logical_dim;
+  }
+  CHECK_GE(physical_dim, logical_dim);
+  return physical_dim;
 }
 
 // Model and placement choices available before any cache capacity is selected.
@@ -115,8 +122,6 @@ class ModelCacheLayout final {
   int64_t block_size() const { return block_size_; }
   int32_t kv_split_size() const { return kv_split_size_; }
   int64_t n_local_kv_heads() const { return n_local_kv_heads_; }
-  int64_t n_local_linear_k_heads() const { return n_local_linear_k_heads_; }
-  int64_t n_local_linear_v_heads() const { return n_local_linear_v_heads_; }
   const std::vector<int32_t>& full_layers() const { return full_layers_; }
   const std::vector<int32_t>& linear_layers() const { return linear_layers_; }
   const std::vector<int32_t>& indexer_layers() const { return indexer_layers_; }

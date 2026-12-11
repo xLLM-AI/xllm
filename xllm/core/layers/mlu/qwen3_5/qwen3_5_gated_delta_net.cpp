@@ -316,7 +316,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
                                             attn_metadata.q_cu_seq_lens,
                                             attn_metadata.batch,
                                             attn_metadata.token_block_offset,
-                                            attn_metadata.tot,
+                                            attn_metadata.batch.numel(),
                                             bias,
                                             logical_state_indices,
                                             attn_metadata.has_initial_states,

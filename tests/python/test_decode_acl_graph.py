@@ -300,9 +300,9 @@ class _FakeNonCausalAttentionBackend:
     def prepare_metadata(metadata: SimpleNamespace, *, device_kv_lengths: bool) -> SimpleNamespace:
         assert device_kv_lengths
         return SimpleNamespace(
-            actual_seq_q=list(metadata.q_cu_seq_lens_host_values),
+            actual_seq_q=list(metadata.q_cu_seq_lens_host_values[1:]),
             actual_seq_kv=list(metadata.kv_seq_lens_host_values),
-            query_ends=list(metadata.q_cu_seq_lens_host_values),
+            query_ends=list(metadata.q_cu_seq_lens_host_values[1:]),
         )
 
 
@@ -331,7 +331,7 @@ def _non_causal_metadata(block_table: torch.Tensor, query_width: int = 2) -> Sim
         is_causal=False,
         q_seq_lens=torch.full((sequence_count,), query_width, dtype=torch.int32),
         q_cu_seq_lens=torch.tensor([0, *query_ends], dtype=torch.int32),
-        q_cu_seq_lens_host_values=query_ends,
+        q_cu_seq_lens_host_values=[0, *query_ends],
         q_seq_lens_host=None,
         block_table=block_table,
         slot_mapping=torch.arange(token_count, dtype=torch.int32),
@@ -1362,7 +1362,6 @@ def test_dsa_graph_tables_use_compressed_block_counts() -> None:
         index_topk=512,
         index_n_heads=32,
         index_head_dim=128,
-        rope_head_dim=64,
         device=torch.device("cpu"),
         dtype=torch.bfloat16,
     )
@@ -1629,7 +1628,6 @@ def test_fill_entry_uses_scheduler_slots_for_dsv4_decode() -> None:
         index_topk=512,
         index_n_heads=32,
         index_head_dim=128,
-        rope_head_dim=64,
         device=torch.device("cpu"),
         dtype=torch.bfloat16,
     )
@@ -1831,14 +1829,11 @@ def test_non_causal_admission_uses_token_capacity_and_preserves_complete_request
 
 
 @pytest.mark.parametrize("width", [1, 3])
-@pytest.mark.parametrize("leading_zero", [False, True])
-def test_request_admission_reads_only_host_query_values(width: int, leading_zero: bool) -> None:
+def test_request_admission_reads_only_host_query_values(width: int) -> None:
     runner = DecodeAclGraphRunner(
         nn.Identity(), _FakeNonCausalAttentionBackend(), torch.device("cpu"), max_batch=6, max_model_len=8
     )
     metadata = _non_causal_metadata(torch.zeros(2, 2, dtype=torch.int32), query_width=width)
-    if leading_zero:
-        metadata.q_cu_seq_lens_host_values.insert(0, 0)
     metadata.q_seq_lens = object()
 
     preparation = runner.prepare_execution(torch.arange(2 * width, dtype=torch.int32), metadata)
@@ -1848,7 +1843,7 @@ def test_request_admission_reads_only_host_query_values(width: int, leading_zero
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("q_cu_seq_lens_host_values", [1, 4]), ("q_cu_seq_lens_host_values", None), ("kv_seq_lens_host_values", None)],
+    [("q_cu_seq_lens_host_values", [0, 1, 4]), ("q_cu_seq_lens_host_values", None), ("kv_seq_lens_host_values", None)],
 )
 def test_request_admission_rejects_invalid_host_lengths(field: str, value: list[int] | None) -> None:
     runner = _non_causal_runner(max_sequences=2)

@@ -100,7 +100,6 @@ IndexerImpl::IndexerImpl(int64_t dim,
       rope_head_dim_(qk_rope_head_dim),
       index_topk_(index_topk),
       rotary_emb_(rotary_emb),
-      softmax_scale_(std::pow(head_dim_, -0.5) * std::pow(n_heads_, -0.5)),
       enable_fused_qk_(enable_fused_qk) {
   if (parallel_args.kv_split_size_effective() > 1) {
     const KVCacheConfig& cache_config = KVCacheConfig::get_instance();
@@ -554,9 +553,9 @@ IndexerImpl::gather_dense_indexer_cache(
         << "Indexer cache and scale must be on the same device.";
   }
 
-  int64_t total_k_len = attn_metadata.total_kv_len;
+  int64_t total_k_len = attn_metadata.total_kv_len();
   CHECK_GE(total_k_len, 0) << "Indexer total KV length must be non-negative.";
-  CHECK_GE(attn_metadata.max_seq_len, 0)
+  CHECK_GE(attn_metadata.max_seq_len(), 0)
       << "Indexer maximum sequence length must be non-negative.";
   torch::Tensor k_full =
       torch::empty({total_k_len, head_dim_}, k_cache.options());
@@ -569,7 +568,7 @@ IndexerImpl::gather_dense_indexer_cache(
   gather_params.key_cache = k_cache;
   gather_params.value_cache = std::nullopt;
   gather_params.context_lengths = seq_lens;
-  gather_params.max_context_len = attn_metadata.max_seq_len;
+  gather_params.max_context_len = attn_metadata.max_seq_len();
   gather_params.block_tables = attn_metadata.block_table;
   gather_params.context_seq_offset = std::nullopt;
   gather_params.cache_seq_offset = std::nullopt;
@@ -590,7 +589,7 @@ IndexerImpl::gather_dense_indexer_cache(
   scale_gather_params.key_cache = scale_cache.unsqueeze(-1);
   scale_gather_params.value_cache = std::nullopt;
   scale_gather_params.context_lengths = seq_lens;
-  scale_gather_params.max_context_len = attn_metadata.max_seq_len;
+  scale_gather_params.max_context_len = attn_metadata.max_seq_len();
   scale_gather_params.block_tables = attn_metadata.block_table;
   scale_gather_params.context_seq_offset = std::nullopt;
   scale_gather_params.cache_seq_offset = std::nullopt;
@@ -613,7 +612,6 @@ std::tuple<torch::Tensor, torch::Tensor> IndexerImpl::run_indexer_select_kernel(
   params.k_context_lens = ctx.k_context_lens;
   params.k_cache_block_table = ctx.k_block_table;
   params.is_prefill = is_prefill;
-  params.softmax_scale = softmax_scale_;
   params.q_scale = append_scale_dim(ctx.q_scale);
   params.k_scale_cache = ctx.k_scale_cache;
   params.index_topk = index_topk_;
@@ -718,7 +716,6 @@ IndexerImpl::run_indexer_select_kernel_cp_segmented(
     params.k_context_lens = k_context_lens_seg;
     params.k_cache_block_table = std::nullopt;
     params.is_prefill = true;
-    params.softmax_scale = softmax_scale_;
     params.q_scale = append_scale_dim(q_scale_seg);
     params.k_scale_cache = k_scale_seg;
     params.index_topk = index_topk_;

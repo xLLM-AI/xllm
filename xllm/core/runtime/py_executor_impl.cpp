@@ -194,7 +194,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
                                const runtime::Options& options)
     : py_causal_lm_(dynamic_cast<PyCausalLM*>(model)),
       device_(device),
-      enable_mla_(args.enable_mla()) {
+      args_(args) {
   CHECK(py_causal_lm_ != nullptr) << "PyExecutorImpl requires PyCausalLM";
   if (options.backend() == "vlm" && options.max_encoder_cache_size() > 0) {
     encoder_cache_ = std::make_unique<EncoderCache>(
@@ -205,7 +205,8 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   const int32_t kv_split_size =
       parallel_config["kv_split_size"].cast<int32_t>();
   const int32_t cp_size = parallel_config["cp_size"].cast<int32_t>();
-  if (!enable_mla_ && kv_split_size > 1 && cp_size == 1) {
+  if (!is_mla_model_type(args_.model_type()) && kv_split_size > 1 &&
+      cp_size == 1) {
     kv_shard_layout_.emplace(options.block_size(),
                              kv_split_size,
                              parallel_config["kv_split_rank"].cast<int32_t>());
@@ -334,23 +335,16 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   std::shared_ptr<layer::AttentionMetadata> attn_metadata =
       params.attn_metadata;
   if (!attn_metadata) {
-    const layer::AttentionMetadataBuildOptions build_options{
-        .materialize_fia_attn_mask_ = false};
     attn_metadata = std::make_shared<layer::AttentionMetadata>(
-        layer::AttentionMetadataBuilder::build(params,
-                                               enable_mla_,
-                                               /*attn_mask=*/std::nullopt,
-                                               device_,
-                                               build_options));
+        layer::AttentionMetadataBuilder::build(params, &args_, device_));
   }
   const auto& kv_load_synchronizer =
       params.parallel.layer_wise_load_synchronizer;
   bool layerwise_kv_load = false;
   if (kv_load_synchronizer) {
-    layerwise_kv_load =
-        supports_layerwise_kv_load_ &&
-        !params.meta.batch_forward_type.is_decode() &&
-        (attn_metadata->is_prefill() || attn_metadata->is_chunked_prefill());
+    layerwise_kv_load = supports_layerwise_kv_load_ &&
+                        (params.meta.batch_forward_type.no_decode() ||
+                         params.meta.batch_forward_type.is_mixed());
     VLOG(1) << "[HostKV][PythonLoad] batch_id=" << params.meta.batch_id
             << ", mode=" << (layerwise_kv_load ? "layerwise" : "wait_all")
             << ", groups=" << kv_load_synchronizer->size();
@@ -493,17 +487,12 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     }
   }
 
-  // --- mRoPE: collapse [3, N] decode positions to 1-D ---
-  // Only PURE decode collapses to 1-D: decode rows are identical
-  // (forward_input_builder get_mrope_positions), and mRoPE(p,p,p) == standard
-  // RoPE at p, so a single row feeds the captured aclgraph's 1-D
-  // static_positions unchanged. Chunked/mixed prefill (is_prefill=false but
-  // is_chunked_prefill=true) still needs the full [3, N] for the Python mRoPE
-  // path, so it is excluded here. The 2-D shape itself is the mRoPE signal:
-  // non-mRoPE models never receive 2-D positions, so no config flag is needed.
+  // Multi-token replay can carry distinct mRoPE axes.
+  const auto forward_type = params.meta.batch_forward_type;
   torch::Tensor positions_arg = positions;
-  if (positions.dim() == 2 && !attn_metadata->is_prefill() &&
-      !attn_metadata->is_chunked_prefill()) {
+  if (positions.dim() == 2 &&
+      (forward_type.is_empty() ||
+       (forward_type.is_decode() && params.meta.q_max_seq_len <= 1))) {
     positions_arg = positions.slice(/*dim=*/0, /*start=*/0, /*end=*/1)
                         .squeeze(0)
                         .contiguous();

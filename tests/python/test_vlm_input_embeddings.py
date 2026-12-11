@@ -86,7 +86,6 @@ def _make_vlm(kind: str, device: torch.device) -> DeepseekOCRForCausalLM | Glm5N
                 hidden_size=4,
                 n_layers=0,
                 n_heads=1,
-                head_dim=4,
                 vocab_size=16,
                 max_position_embeddings=16,
                 dtype=torch.float32,

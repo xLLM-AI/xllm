@@ -185,7 +185,6 @@ void masked_indexer_select_paged_kv(
     const bool is_prefill,
     const int64_t index_topk,
     const int64_t kv_cache_block_size,
-    const double softmax_scale,
     const std::optional<torch::Tensor>& q_scale,
     const std::optional<torch::Tensor>& k_scale_cache,
     const torch::Tensor& sparse_block_table,

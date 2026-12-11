@@ -194,9 +194,8 @@ AttentionMetadata DSAMetadataBuilder::build(
   const auto& device_inputs = params.attention.device;
   const auto& raw_tables = params.multi_block_tables;
   const int32_t batch_size = static_cast<int32_t>(host_lens.kv_seq_lens.size());
-  CHECK(host_lens.q_seq_lens.empty() ||
-        host_lens.q_seq_lens.size() == host_lens.kv_seq_lens.size())
-      << "DSA requires one query length per KV row";
+  const auto& q_cu_seq_lens = host_lens.q_cu_seq_lens;
+  CHECK_EQ(q_cu_seq_lens.size(), static_cast<size_t>(batch_size) + 1);
 
   const bool is_acl_graph = params.enable_graph;
   const int32_t graph_block_table_capacity_cols =
@@ -247,7 +246,7 @@ AttentionMetadata DSAMetadataBuilder::build(
   torch::Device device(torch::kCPU);
   const torch::Tensor* device_candidates[] = {&positions,
                                               &device_inputs.kv_seq_lens,
-                                              &device_inputs.q_seq_lens,
+                                              &device_inputs.q_cu_seq_lens,
                                               &device_inputs.new_cache_slots,
                                               &device_inputs.block_tables};
   for (const auto* tensor : device_candidates) {
@@ -256,8 +255,8 @@ AttentionMetadata DSAMetadataBuilder::build(
       break;
     }
   }
-  auto attn_metadata = AttentionMetadataBuilder::build(
-      params, /*enable_mla=*/false, /*attn_mask=*/{}, device);
+  auto attn_metadata =
+      AttentionMetadataBuilder::build(params, /*args=*/nullptr, device);
   attn_metadata.dsa_metadata = std::make_shared<DSAMetadata>();
   auto& dsa = *attn_metadata.dsa_metadata;
   dsa.is_acl_graph = is_acl_graph;
@@ -268,29 +267,17 @@ AttentionMetadata DSAMetadataBuilder::build(
   dsa.seq_lens = kv_lens;
   dsa.actual_seq_lengths_kv = kv_lens;
 
-  std::vector<int32_t> inferred_q_lens;
-  const auto* host_q_lens = &host_lens.q_seq_lens;
-  torch::Tensor q_lens;
-  if (!host_q_lens->empty()) {
-    q_lens = torch::tensor(*host_q_lens, int_options);
-  } else if (params.meta.batch_forward_type.is_prefill() ||
-             (params.meta.batch_forward_type.is_chunked_prefill() &&
-              params.meta.q_max_seq_len == 0)) {
-    host_q_lens = &host_lens.kv_seq_lens;
-    q_lens = kv_lens;
-  } else {
-    const int32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
-    inferred_q_lens.assign(batch_size, query_width);
-    host_q_lens = &inferred_q_lens;
-    q_lens = torch::full(/*size=*/{batch_size}, query_width, int_options);
+  std::vector<int32_t> q_lens(batch_size);
+  for (int32_t seq = 0; seq < batch_size; ++seq) {
+    q_lens[seq] = q_cu_seq_lens[seq + 1] - q_cu_seq_lens[seq];
   }
-  dsa.actual_seq_lengths_query = util::make_query_start_loc(q_lens);
-  dsa.seq_lens_q = q_lens;
+  dsa.actual_seq_lengths_query = torch::tensor(q_cu_seq_lens, int_options);
+  dsa.seq_lens_q = torch::tensor(q_lens, int_options);
   if (kv_lens.numel() > 0) {
     dsa.kv_cu_seq_lens = util::make_query_start_loc(kv_lens);
   }
   dsa.max_query_len =
-      std::max<int64_t>(params.meta.q_max_seq_len, util::max_len(*host_q_lens));
+      std::max<int64_t>(params.meta.q_max_seq_len, util::max_len(q_lens));
   dsa.max_seq_len = std::max<int64_t>(params.meta.kv_max_seq_len,
                                       util::max_len(host_lens.kv_seq_lens));
   if (positions.defined()) {
@@ -304,8 +291,7 @@ AttentionMetadata DSAMetadataBuilder::build(
     c128_positions.reserve(c128_capacity);
     for (int32_t seq = 0; seq < batch_size; ++seq) {
       const int64_t kv_len = host_lens.kv_seq_lens[seq];
-      const int64_t q_len =
-          std::clamp<int64_t>((*host_q_lens)[seq], /*lo=*/0, kv_len);
+      const int64_t q_len = std::clamp<int64_t>(q_lens[seq], /*lo=*/0, kv_len);
       const int64_t prev_ctx_len = kv_len - q_len;
       for (int64_t index = prev_ctx_len / 4; index < kv_len / 4; ++index) {
         c4_positions.push_back(index * 4);
@@ -336,7 +322,7 @@ AttentionMetadata DSAMetadataBuilder::build(
                             group.ratio,
                             group.block_size,
                             host_lens.kv_seq_lens,
-                            *host_q_lens,
+                            q_lens,
                             graph_slot_capacity,
                             graph_block_table_capacity_cols,
                             proc_bt[m],
@@ -345,7 +331,7 @@ AttentionMetadata DSAMetadataBuilder::build(
         process_swa_group(raw_bt,
                           group.block_size,
                           host_lens.kv_seq_lens,
-                          *host_q_lens,
+                          q_lens,
                           host_lens.new_cache_slots,
                           graph_slot_capacity,
                           graph_block_table_capacity_cols,

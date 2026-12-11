@@ -109,10 +109,9 @@ class Glm5NextModelImpl final
       modified_input_params.attn_metadata =
           std::make_shared<layer::AttentionMetadata>(
               layer::AttentionMetadataBuilder::build(modified_input_params,
-                                                     model_args_.enable_mla(),
-                                                     /*compute_dtype=*/"half",
-                                                     /*attn_mask=*/std::nullopt,
+                                                     &model_args_,
                                                      /*device=*/device_));
+      modified_input_params.attn_metadata->compute_dtype = "half";
     }
     const layer::AttentionMetadata& attn_metadata =
         *modified_input_params.attn_metadata;
@@ -193,7 +192,7 @@ class Glm5NextForCausalLMImpl final
                                       ModelParams& params) override {
     auto* graph_state = dynamic_cast<Glm5NextGraphMetadataState*>(state);
     CHECK(graph_state != nullptr) << "GLM5 requires per-graph metadata state";
-    graph_state->prepare(positions, params);
+    graph_state->prepare(positions, params, model_args_);
   }
 
   void load_model(std::unique_ptr<ModelLoader> loader,

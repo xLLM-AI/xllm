@@ -24,10 +24,6 @@ limitations under the License.
 namespace xllm {
 namespace layer {
 
-RotaryEmbeddingImpl::RotaryEmbeddingImpl(const ModelContext& context) {
-  LOG(FATAL) << "Not implement currently.";
-}
-
 RotaryEmbeddingImpl::RotaryEmbeddingImpl(int64_t rotary_dim,
                                          int64_t max_position_embeddings,
                                          int64_t rope_theta,
@@ -55,34 +51,37 @@ RotaryEmbeddingImpl::RotaryEmbeddingImpl(int64_t rotary_dim,
 void RotaryEmbeddingImpl::forward(torch::Tensor& q,
                                   torch::Tensor& k,
                                   const torch::Tensor& positions,
-                                  const torch::Tensor& cu_query_lens,
-                                  int64_t max_query_len,
+                                  const AttentionMetadata& attn_metadata) {
+  forward(q,
+          k,
+          positions,
+          attn_metadata,
+          (attn_metadata.queries_are_ragged() ||
+           attn_metadata.max_query_len() > 1));
+}
+
+void RotaryEmbeddingImpl::forward(torch::Tensor& q,
+                                  torch::Tensor& k,
+                                  const torch::Tensor& positions,
+                                  const AttentionMetadata& attn_metadata,
                                   bool is_prompt) {
-  bool discrete;
-  std::optional<torch::Tensor> position_ids;
-  if (is_prompt) {
-    discrete = false;
-    if (Platform::is_cuda() || Platform::is_npu() || Platform::is_ilu() ||
-        Platform::is_musa() || Platform::is_dcu()) {
-      position_ids = positions;
-    }
-  } else {
-    discrete = true;
-    position_ids = positions;
+  xllm::kernel::RotaryParams rotary_params;
+  if (!is_prompt || Platform::is_cuda() || Platform::is_npu() ||
+      Platform::is_ilu() || Platform::is_musa() || Platform::is_dcu()) {
+    rotary_params.position_ids =
+        positions.dim() == 2 ? positions[0] : positions;
   }
 
-  xllm::kernel::RotaryParams rotary_params;
   rotary_params.q = q;
   rotary_params.k = k;
   rotary_params.sin = sin_;
   rotary_params.cos = cos_;
   rotary_params.cos_sin = cos_sin_cache_;
   rotary_params.precomputed_cos_sin = precomputed_cos_sin_cache_;
-  rotary_params.position_ids = position_ids;
-  rotary_params.cu_query_lens = cu_query_lens;
+  rotary_params.cu_query_lens = attn_metadata.q_cu_seq_lens;
   rotary_params.interleaved = interleaved_;
-  rotary_params.discrete = discrete;
-  rotary_params.max_query_len = max_query_len;
+  rotary_params.discrete = !is_prompt;
+  rotary_params.max_query_len = attn_metadata.max_query_len();
   xllm::kernel::apply_rotary(rotary_params);
 
   q = rotary_params.q;
@@ -175,29 +174,26 @@ void MRotaryEmbeddingImpl::forward(torch::Tensor& q,
 
   const bool apply_mrope =
       !mrope_section_.empty() &&
-      (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
+      (attn_metadata.queries_are_ragged() ||
        (positions.dim() == 2 && attn_metadata.max_query_len() > 1));
   if (!apply_mrope) {
-    torch::Tensor position_ids = positions;
-    if (positions.dim() == 2) {
-      position_ids = positions[0];
-    }
-    return RotaryEmbeddingImpl::forward(q,
-                                        k,
-                                        position_ids,
-                                        attn_metadata.q_cu_seq_lens,
-                                        attn_metadata.max_query_len(),
-                                        attn_metadata.is_prefill());
+    return RotaryEmbeddingImpl::forward(
+        q,
+        k,
+        positions,
+        attn_metadata,
+        attn_metadata.packed_kv_cu_seq_lens().defined());
   }
 
-  CHECK(attn_metadata.mrope_cos.defined() && attn_metadata.mrope_sin.defined());
+  const auto& [cos, sin] = attn_metadata.mrope_cos_sin_;
+  CHECK(cos.defined() && sin.defined());
   int64_t num_tokens = positions.size(-1);
   mrope_cu_seq_lens_[1] = num_tokens;
   xllm::kernel::RotaryParams rotary_params;
   rotary_params.q = q;
   rotary_params.k = k;
-  rotary_params.sin = attn_metadata.mrope_sin;
-  rotary_params.cos = attn_metadata.mrope_cos;
+  rotary_params.sin = sin;
+  rotary_params.cos = cos;
   rotary_params.cos_sin = cos_sin_cache_;
   rotary_params.precomputed_cos_sin = precomputed_cos_sin_cache_;
   rotary_params.position_ids = std::nullopt;

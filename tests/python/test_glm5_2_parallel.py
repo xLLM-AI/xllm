@@ -439,23 +439,16 @@ def test_glm_indexer_projection_overlap_matches_serial(
         get_quant_indexer_metadata=lambda *_args: None,
     )
 
-    def _select(q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor, *_args: object) -> torch.Tensor:
+    def _select(
+        q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor, *_args: object, **_kwargs: object
+    ) -> torch.Tensor:
         order.append("select")
         # Consume every branch so stale side-stream outputs change the result.
         checksum = q.float().sum(dim=(1, 2)) + weights.float().sum(dim=1) + k.float().sum()
         return (checksum * 1024).round().to(torch.int32).view(-1, 1, 1).expand(-1, 1, indexer.topk)
 
-    def _select_out(*args: object) -> torch.Tensor:
-        indices, values = args[-2:]
-        assert indices.dtype == torch.int32
-        assert values.dtype == torch.bfloat16
-        assert values.shape == indices.shape
-        indices.copy_(_select(*args[:-2]))
-        values.zero_()
-        return indices
-
-    def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, start: int, dim: int) -> torch.Tensor:
-        value = x[..., start : start + dim]
+    def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        value = x[..., : cos.size(-1)]
         c, s = cos[:, None, 0::2], sin[:, None, 0::2]
         even, odd = value[..., 0::2].clone(), value[..., 1::2].clone()
         value[..., 0::2] = even * c - odd * s
@@ -463,7 +456,7 @@ def test_glm_indexer_projection_overlap_matches_serial(
         return x
 
     monkeypatch.setattr(glm5_2.kernels, "npu_inplace_partial_rotary_mul", _rope, raising=False)
-    monkeypatch.setattr(glm5_2.kernels, "lightning_indexer_out", _select_out, raising=False)
+    monkeypatch.setattr(glm5_2.kernels, "lightning_indexer", _select, raising=False)
     monkeypatch.setattr(glm5_2.kernels, "quant_lightning_indexer", _select, raising=False)
     monkeypatch.setattr(
         glm5_2.kernels,
@@ -758,8 +751,7 @@ def test_dynamic_attention_prepares_one_fused_qkv_projection() -> None:
     attention.o_proj = SimpleNamespace(process_weights_after_loading=MagicMock())
     attention.kv_b_proj = SimpleNamespace(weight=SimpleNamespace(data=torch.ones(3, 1)))
     attention.num_heads_local = 1
-    attention.qk_nope_head_dim = 1
-    attention.v_head_dim = 2
+    attention.cfg = SimpleNamespace(qk_nope_head_dim=1, v_head_dim=2)
     attention.kv_lora_rank = 1
     attention.W_UK = torch.empty(1, 1, 1)
     attention.W_UV = torch.empty(1, 1, 2)

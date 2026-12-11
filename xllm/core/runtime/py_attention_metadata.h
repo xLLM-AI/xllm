@@ -20,7 +20,10 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
+
+#include "core/framework/batch/batch_forward_type.h"
 
 namespace xllm::layer {
 class AttentionMetadata;
@@ -45,9 +48,6 @@ class PyAttentionMetadataView final {
   const torch::Tensor& paged_kv_indptr() const;
   const torch::Tensor& paged_kv_indices() const;
   const torch::Tensor& paged_kv_last_page_len() const;
-  pybind11::object qo_indptr() const;
-  pybind11::object q_cu_seq_lens() const;
-  const std::vector<int64_t>& q_cu_seq_lens_host_values() const;
   pybind11::object kv_cu_seq_lens() const;
   pybind11::object kv_seq_lens_host() const;
   const std::vector<int32_t>& kv_seq_lens_host_values() const;
@@ -96,16 +96,13 @@ class PyAttentionMetadataView final {
   bool is_dummy() const;
 
  private:
-  static torch::Tensor make_host_int32_view(
-      const std::shared_ptr<layer::AttentionMetadata>& metadata,
-      std::vector<int32_t>& host_vec);
+  friend void register_attention_metadata_views(pybind11::module_& module);
 
   std::shared_ptr<layer::AttentionMetadata> metadata_;
+  BatchForwardType batch_forward_type_;
   int32_t num_requests_;
   torch::Tensor kv_seq_lens_host_;
-  torch::Tensor q_seq_lens_host_;
-  bool mixed_ = false;
-  bool chunked_prefill_ = false;
+  mutable std::optional<torch::Tensor> q_seq_lens_host_;
   std::vector<int32_t> new_cache_slots_host_values_;
   std::vector<torch::Tensor> multi_block_tables_;
   torch::Tensor shared_full_block_table_;

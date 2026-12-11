@@ -23,7 +23,6 @@ limitations under the License.
 #include <string>
 #include <utility>
 
-#include "core/framework/model/model_type.h"
 #include "core/util/json_reader.h"
 #include "core/util/utils.h"
 #include "models/model_registry.h"
@@ -113,10 +112,6 @@ std::string get_model_backend(const std::filesystem::path& model_path) {
   }
 
   return ModelRegistry::get_model_backend(get_model_type(model_path));
-}
-
-bool should_enable_mla(std::string_view model_type, std::string_view backend) {
-  return backend != "dit" && is_mla_model_type(model_type);
 }
 
 }  // namespace xllm

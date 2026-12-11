@@ -22,11 +22,23 @@ limitations under the License.
 #include <tvm/ffi/function.h>
 
 #include <cstdint>
+#include <optional>
 #include <utility>
 
+#include "core/layers/common/attention_metadata.h"
 #include "core/platform/platform.h"
 
 namespace xllm::kernel {
+
+inline std::optional<torch::Tensor> flashinfer_query_offsets(
+    const layer::AttentionMetadata& metadata) {
+  if (metadata.q_cu_seq_lens.defined() &&
+      (metadata.enable_cuda_graph || metadata.queries_are_ragged() ||
+       metadata.max_query_len() > 1)) {
+    return metadata.q_cu_seq_lens;
+  }
+  return std::nullopt;
+}
 
 inline torch::Tensor get_kv_len_arr_host(const torch::Tensor& kv_seq_lens,
                                          const torch::Tensor& kv_cu_seq_lens) {

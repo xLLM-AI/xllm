@@ -14,6 +14,8 @@
  * \file quant_lightning_indexer_metadata_proto.h
  * \brief
  */
+#include <cstdint>
+
 #include "graph/operator_reg.h"
 #include "graph/types.h"
 
@@ -71,8 +73,8 @@ REG_OP(XllmKernelQuantLightningIndexerMetadata)
     .ATTR(layout_key, String, "BSND")
     .ATTR(sparse_count, Int, 2048)
     .ATTR(sparse_mode, Int, 3)
-    .ATTR(pre_tokens, Int, 9223372036854775807)
-    .ATTR(next_tokens, Int, 9223372036854775807)
+    .ATTR(pre_tokens, Int, INT64_MAX)
+    .ATTR(next_tokens, Int, INT64_MAX)
     .ATTR(cmp_ratio, Int, 1)
     .OP_END_FACTORY_REG(XllmKernelQuantLightningIndexerMetadata)
 }  // namespace ge

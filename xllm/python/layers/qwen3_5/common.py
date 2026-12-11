@@ -25,6 +25,7 @@ from xllm_kernel.ops.positional_encoding import partial_rotary_embedding
 
 class Qwen3_5AttentionConfig(Protocol):
     hidden_size: int
+    n_heads: int
     n_kv_heads: int
     head_dim: int
     rms_norm_eps: float
@@ -86,7 +87,6 @@ class Qwen3_5DecoderConfig(
 class PartialRotaryEmbedding(nn.Module):
     def __init__(
         self,
-        head_dim: int,
         rotary_dim: int,
         max_position: int,
         rope_theta: float,
@@ -99,7 +99,6 @@ class PartialRotaryEmbedding(nn.Module):
         super().__init__()
         if rotary_dim <= 0 or rotary_dim % 2:
             raise ValueError("partial rotary dimension must be positive and even")
-        self.head_dim = head_dim
         self.rotary_dim = rotary_dim
         self.mrope_section = tuple(mrope_section or ())
         self.mrope_interleaved = mrope_interleaved

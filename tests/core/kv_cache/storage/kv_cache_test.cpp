@@ -405,7 +405,6 @@ class GenericIndexerAllocationTest : public ::testing::Test {
     capacity.n_blocks(2).block_size(4);
     ModelArgs model_args;
     model_args.model_type("glm_moe_dsa")
-        .enable_mla(true)
         .n_heads(8)
         .n_kv_heads(2)
         .head_dim(8)
@@ -527,7 +526,6 @@ TEST_F(NpuKVCacheTest, VirtualMemoryPreservesSharedIndexerOwnership) {
   ModelArgs model_args;
   model_args.model_type("glm_moe_dsa")
       .n_layers(4)
-      .enable_mla(true)
       .n_heads(8)
       .n_kv_heads(2)
       .head_dim(8)
@@ -603,7 +601,6 @@ TEST_F(NpuKVCacheTest, PlannedPackedMlaPreservesAliasesAndIndexerStorage) {
   ModelArgs args;
   args.model_type("glm_moe_dsa")
       .n_layers(2)
-      .enable_mla(true)
       .n_heads(8)
       .n_kv_heads(2)
       .head_dim(576)
@@ -682,7 +679,6 @@ TEST_F(NpuKVCacheTest, PlannedLayoutPreservesNpuTensorDescriptors) {
   ModelArgs args;
   args.model_type("deepseek_v3")
       .n_layers(1)
-      .enable_mla(true)
       .kv_lora_rank(16)
       .qk_rope_head_dim(16);
   KVCacheCapacity capacity;
@@ -717,10 +713,9 @@ TEST_F(NpuKVCacheTest, VirtualMemoryRejectsNpuNzLayout) {
   KVCacheCapacity capacity;
   capacity.n_blocks(2).block_size(4);
   ModelArgs model_args;
-  model_args.model_type("deepseek_v3")
-      .enable_mla(true)
-      .kv_lora_rank(8)
-      .qk_rope_head_dim(4);
+  model_args.model_type(/*value=*/"deepseek_v3")
+      .kv_lora_rank(/*value=*/8)
+      .qk_rope_head_dim(/*value=*/4);
   const KVCacheShape shape(capacity, model_args, /*world_size=*/1);
 
   KVCacheCreateOptions options;
@@ -740,7 +735,6 @@ TEST_F(NpuKVCacheTest, InjectedAllocatorOwnsInt8IndexerAndFp16Scale) {
   capacity.n_blocks(2).block_size(4).enable_indexer_cache_quant(true);
   ModelArgs model_args;
   model_args.model_type("glm_moe_dsa")
-      .enable_mla(true)
       .n_heads(8)
       .n_kv_heads(2)
       .head_dim(8)
@@ -789,7 +783,6 @@ TEST(KVCacheTest, VirtualMemoryRejectsQuantizedIndexerCache) {
   capacity.n_blocks(2).block_size(4).enable_indexer_cache_quant(true);
   ModelArgs model_args;
   model_args.model_type("glm_moe_dsa")
-      .enable_mla(true)
       .n_heads(8)
       .n_kv_heads(2)
       .head_dim(8)
@@ -1504,7 +1497,6 @@ TEST(KVCacheTest, MluSharedDsaLayersAllocateOnlyMlaCache) {
 
   ModelArgs model_args;
   model_args.model_type("glm_moe_dsa")
-      .enable_mla(true)
       .n_heads(8)
       .n_kv_heads(2)
       .head_dim(64)
@@ -1548,7 +1540,6 @@ TEST(KVCacheTest, MluMixedDsaLayersUseInjectedAllocatorForActualRoles) {
 
   ModelArgs model_args;
   model_args.model_type("glm_moe_dsa")
-      .enable_mla(true)
       .n_heads(8)
       .n_kv_heads(2)
       .head_dim(8)

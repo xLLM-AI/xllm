@@ -32,10 +32,6 @@ limitations under the License.
 namespace xllm {
 namespace layer {
 
-bool is_qwen3_5_model_type(const std::string& model_type);
-bool should_enable_qwen3_5_fia_decode(const std::string& model_type,
-                                      bool enable_fia_decode);
-
 class Qwen3NextAttentionImpl : public torch::nn::Module {
  public:
   Qwen3NextAttentionImpl() = default;
@@ -54,22 +50,14 @@ class Qwen3NextAttentionImpl : public torch::nn::Module {
  private:
   int64_t num_heads_;
   int64_t num_kv_heads_;
-  int64_t num_kv_head_replicas_;
-  int64_t head_dim_;
   int64_t q_size_;
   int64_t kv_size_;
-  float scaling_;
   bool attn_output_gate_;
-  int32_t layer_id_;
-  int32_t rank_;
-  int64_t rotary_dim_;
   float rms_norm_eps_;
   bool use_fused_qkv_;
-  bool is_interleaved_;
   bool qkv_weight_reordered_ = false;
   bool q_norm_weight_adjusted_ = false;
   bool k_norm_weight_adjusted_ = false;
-  std::vector<int64_t> mrope_section_;
   torch::Tensor mrope_gather_pattern_;
 
   QKVParallelLinear qkv_proj_{nullptr};

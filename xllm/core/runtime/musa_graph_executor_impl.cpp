@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/common/constants.h"
 #include "core/common/global_flags.h"
 #include "core/common/metrics.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/kernels/musa/musa_ops_api.h"
 #include "core/kernels/musa/musa_tvmffi_stream.h"
@@ -617,7 +618,7 @@ std::shared_ptr<layer::AttentionMetadata> MusaGraphPersistentParam::update(
                /*end=*/metadata_batch)
         .fill_(-1);
   }
-  if (!attn_metadata->is_prefill() || args_.enable_mla()) {
+  if (!attn_metadata->is_prefill() || is_mla_model_type(args_.model_type())) {
     const uint32_t graph_block_table_batch =
         pad_decode_block_tables ? metadata_batch : actual_block_table_batch;
     attn_metadata->block_table =
@@ -650,7 +651,9 @@ std::shared_ptr<layer::AttentionMetadata> MusaGraphPersistentParam::update(
   }
 
   constexpr auto dtype = kGraphAttentionCacheDtype;
-  const int32_t head_dim = args_.head_dim();
+  const int32_t head_dim = args_.head_dim() != 0
+                               ? args_.head_dim()
+                               : args_.hidden_size() / args_.n_heads();
   const int64_t tp_size =
       options_.world_size() / std::max(options_.dp_size(), 1);
   const int64_t n_heads = args_.n_heads() / std::max(tp_size, int64_t{1});
@@ -665,13 +668,11 @@ std::shared_ptr<layer::AttentionMetadata> MusaGraphPersistentParam::update(
 
   attn_metadata->slot_mapping = persistent_new_cache_slots(padded_num_tokens);
   if (is_decode) {
-    const auto query_offsets =
+    attn_metadata->q_cu_seq_lens =
         graph_decode_query_offsets(persistent_decode_qo_indptr_,
                                    grouped_decode_qo_indptr_,
                                    padded_num_tokens,
                                    metadata_batch);
-    attn_metadata->q_cu_seq_lens = query_offsets;
-    attn_metadata->qo_indptr = query_offsets;
   }
   if (use_llm_decode_fast_path) {
     attn_metadata->kv_cu_seq_lens = kv_seq_lens_.slice(
@@ -756,10 +757,6 @@ std::shared_ptr<layer::AttentionMetadata> MusaGraphPersistentParam::update(
     attn_metadata->paged_kv_indices = persistent_paged_kv_indices_;
     attn_metadata->paged_kv_last_page_len =
         persistent_paged_kv_last_page_len(metadata_batch);
-    if (attn_metadata->is_chunked_prefill()) {
-      attn_metadata->qo_indptr = q_seq_lens_.slice(
-          /*dim=*/0, /*start=*/0, /*end=*/actual_batch_size + 1);
-    }
   }
   {
     attn_metadata->plan_info->layer_id = 0;
@@ -807,11 +804,6 @@ std::shared_ptr<layer::AttentionMetadata> MusaGraphPersistentParam::update(
       attn_metadata->block_table.defined()) {
     const int64_t batch_size = attn_metadata->block_table.size(0);
     if (batch_size > 0 && (gqa_ratio == 6 || gqa_ratio == 8)) {
-      const torch::Tensor cu_seqlens_q =
-          attn_metadata->qo_indptr.has_value() &&
-                  attn_metadata->qo_indptr->defined()
-              ? *attn_metadata->qo_indptr
-              : attn_metadata->q_cu_seq_lens;
       CHECK(attn_metadata->kv_seq_lens.defined())
           << "FA3 graph decode requires per-sequence KV lengths";
       attn_metadata->fa3_metadata.share_fa3_scheduler_metadata = true;
@@ -824,9 +816,9 @@ std::shared_ptr<layer::AttentionMetadata> MusaGraphPersistentParam::update(
               head_dim,
               head_dim,
               std::max<int32_t>(attn_metadata->max_query_len(), /*b=*/1),
-              std::max<int32_t>(attn_metadata->max_seq_len, 1),
+              std::max<int32_t>(attn_metadata->max_seq_len(), /*b=*/1),
               sliding_window,
-              cu_seqlens_q,
+              attn_metadata->q_cu_seq_lens,
               attn_metadata->kv_seq_lens);
     }
   }

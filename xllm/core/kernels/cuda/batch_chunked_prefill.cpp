@@ -36,20 +36,16 @@ void batch_chunked_prefill(const std::string& uri,
                            int64_t sliding_window,
                            double sm_scale,
                            torch::Tensor output,
-                           std::optional<torch::Tensor>& output_lse,
                            std::optional<torch::Tensor> qo_indptr,
                            bool causal) {
   VLOG(kGraphExecutorLogVerboseLevel) << "plan_info: " << plan_info;
 
   torch::Tensor qo_indptr_to_use;
   if (qo_indptr.has_value()) {
-    // Use provided qo_indptr from attn_metadata
-    // TODO: construct qo_indptr in CUDA graph execution
     qo_indptr_to_use = qo_indptr.value();
     VLOG(kGraphExecutorLogVerboseLevel)
         << "use provided qo_indptr in CUDA graph execution";
   } else {
-    // Create qo_indptr if not provided (backward compatibility)
     const int64_t batch_size = paged_kv_last_page_len.size(0);
     torch::Tensor qo_indptr_host =
         get_cache_buffer(batch_size + 1, torch::kCPU);
@@ -68,8 +64,7 @@ void batch_chunked_prefill(const std::string& uri,
       to_ffi_tensor(paged_kv_indices),
       to_ffi_tensor(paged_kv_last_page_len),
       to_ffi_tensor(output),
-      output_lse.has_value() ? to_ffi_tensor(output_lse.value())
-                             : ffi::Optional<ffi::Tensor>(),
+      /*maybe_lse=*/ffi::Optional<ffi::Tensor>(),
       /*mask_mode_code=*/causal ? 1 : 0,  // CAUSAL or NON_CAUSAL
       /*kv_layout_code=*/0,               // NHD layout
       sliding_window - 1,

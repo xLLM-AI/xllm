@@ -28,6 +28,8 @@ limitations under the License.
 #include <vector>
 
 #include "common/global_flags.h"
+#include "core/framework/model/model_input_types.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/util/linalg.h"
 #include "framework/model/model_params.h"
 #include "framework/state_dict/state_dict.h"
@@ -524,7 +526,11 @@ class DeepseekV4IndexerTest : public ::testing::Test {
     metadata.dsa_metadata = dsa;
     metadata.use_ragged_kv_ = !(chunked);
     metadata.use_paged_prefill_ = chunked;
-    metadata.set_query_lengths({q_lens.begin(), q_lens.end()});
+    metadata.use_query_layout(AttentionMetadata(
+        AttentionHostInput{.q_cu_seq_lens =
+                               util::query_start_loc(std::vector<int32_t>{
+                                   q_lens.begin(), q_lens.end()})},
+        metadata.q_cu_seq_lens));
     metadata.max_seq_len = static_cast<int64_t>(total_c4_rows);
     metadata.total_kv_len = total_c4_rows;
     metadata.q_cu_seq_lens = dsa->q_cu_seq_lens;
