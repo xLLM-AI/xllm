@@ -119,6 +119,11 @@ ensure_go() {
         echo "Cannot read a Go version from $MOONCAKE_SOURCE_DIR/dependencies.sh" >&2
         exit 1
     fi
+    # Release dependency scripts can lag behind the etcd module's toolchain.
+    REQUIRED_GO_VERSION=$(printf '%s\n' "$REQUIRED_GO_VERSION"; \
+        sed -n -E 's/^(go |toolchain go)([0-9]+\.[0-9]+\.[0-9]+)$/\2/p' \
+            "$MOONCAKE_SOURCE_DIR/mooncake-common/etcd/go.mod")
+    REQUIRED_GO_VERSION=$(printf '%s\n' "$REQUIRED_GO_VERSION" | sort -V | tail -n 1)
     local install_dir="${GO_INSTALL_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/xllm/go${REQUIRED_GO_VERSION}}"
     if command -v go >/dev/null 2>&1 && go_satisfies "$(command -v go)"; then
         echo "Go on PATH satisfies Mooncake's minimum version $REQUIRED_GO_VERSION"
