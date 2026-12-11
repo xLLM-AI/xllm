@@ -252,6 +252,7 @@ TEST_P(LinearCacheLayoutTest, DescribesCompositeConvState) {
   context.linear_key_head_count = 4;
   context.linear_value_head_count = 2;
   context.linear_key_head_dim = 3;
+  context.linear_value_head_dim = 3;
   KVCacheTensor tensor{KVCacheTensorRole::CONV,
                        torch::zeros({2, 5, 15}),
                        cache_group_id(BlockType::LINEAR),
@@ -276,6 +277,55 @@ TEST_P(LinearCacheLayoutTest, DescribesCompositeConvState) {
     EXPECT_EQ(span.bytes_per_region, 3U * 4U);
     EXPECT_EQ(span.repeat_count, 5U);
     EXPECT_EQ(span.physical_stride_bytes, 15U * 4U);
+  }
+}
+
+TEST_P(LinearCacheLayoutTest,
+       DescribesAsymmetricConvHeadsAcrossTensorParallelRanks) {
+  for (const int32_t rank : {0, 1}) {
+    SCOPED_TRACE(rank);
+    CacheTensorLayoutContext context;
+    context.enable_mla = GetParam();
+    context.tp_rank = rank;
+    context.tp_size = 2;
+    context.linear_key_head_count = 4;
+    context.linear_value_head_count = 8;
+    context.linear_key_head_dim = 64;
+    context.linear_value_head_dim = 128;
+    // Each shard packs Q[2,64], K[2,64] and V[4,128] per history row.
+    KVCacheTensor tensor{
+        KVCacheTensorRole::CONV,
+        torch::zeros({2, 3, 768}, torch::dtype(torch::kBFloat16)),
+        cache_group_id(BlockType::LINEAR),
+        /*sequence_scoped=*/true};
+    std::string error;
+    ASSERT_TRUE(describe_cache_tensor(context, &tensor, &error)) << error;
+    ASSERT_TRUE(tensor.shard_descriptor.has_value());
+    const auto& descriptor = *tensor.shard_descriptor;
+    EXPECT_EQ(descriptor.kind, LogicalShardKind::COMPOSITE);
+    EXPECT_EQ(descriptor.resource_scope, CacheResourceScope::SEQUENCE);
+    ASSERT_EQ(descriptor.spans.size(), 8u);
+    const uint64_t physical_offsets[] = {
+        0, 128, 256, 384, 512, 768, 1024, 1280};
+    for (size_t index = 0; index < descriptor.spans.size(); ++index) {
+      const auto& span = descriptor.spans[index];
+      const bool is_value = index >= 4;
+      const size_t local_head = is_value ? index - 4 : index % 2;
+      const uint64_t first_head =
+          static_cast<uint64_t>(rank) * (is_value ? 4u : 2u);
+      EXPECT_EQ(span.logical_tensor,
+                index < 2   ? "conv_key_a"
+                : index < 4 ? "conv_key_b"
+                            : "conv_value");
+      EXPECT_EQ(span.logical_offset_bytes,
+                (first_head + local_head) * (is_value ? 256u : 128u));
+      EXPECT_EQ(span.physical_offset_bytes, physical_offsets[index]);
+      EXPECT_EQ(span.bytes_per_region, is_value ? 256u : 128u);
+      EXPECT_EQ(span.logical_stride_bytes, is_value ? 2048u : 512u);
+      EXPECT_EQ(span.physical_stride_bytes, 1536u);
+      EXPECT_EQ(span.repeat_count, 3u);
+      EXPECT_EQ(span.owner_tp_rank, rank);
+    }
   }
 }
 

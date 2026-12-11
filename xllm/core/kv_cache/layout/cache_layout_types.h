@@ -71,6 +71,7 @@ struct CacheTensorLayoutContext {
   int64_t linear_key_head_count = 0;
   int64_t linear_value_head_count = 0;
   int64_t linear_key_head_dim = 0;
+  int64_t linear_value_head_dim = 0;
   int64_t linear_ssm_checkpoint_stride = 1;
   bool enable_mla = false;
   bool head_major_layout = false;

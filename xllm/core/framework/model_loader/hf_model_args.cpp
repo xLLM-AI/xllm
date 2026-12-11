@@ -445,6 +445,14 @@ bool load_hf_model_args(const std::filesystem::path& model_weights_path,
                << resolved_model_type;
     return false;
   }
+  if (has_linear_attention_layers(*args) &&
+      (args->linear_key_head_dim() <= 0 ||
+       args->linear_value_head_dim() <= 0)) {
+    LOG(ERROR) << "Linear attention requires positive key and value head "
+                  "dimensions for model type "
+               << resolved_model_type;
+    return false;
+  }
   args->layers_to_capture(reader.value_or<std::vector<int32_t>>(
       std::vector<std::string>{"text_config.layers_to_capture",
                                "layers_to_capture"},

@@ -19,12 +19,18 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
+#include <cmath>
+#include <cstdint>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "common/constants.h"
+#include "core/kv_cache/layout/kv_cache_capacity.h"
+#include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/storage/kv_cache.h"
+#include "core/kv_cache/storage/kv_cache_tensor_factory.h"
 #include "core/kv_cache/storage/kv_cache_tensors.h"
 #include "core/util/tensor_helper.h"
 #include "framework/model/model_args.h"
@@ -48,7 +54,8 @@ namespace {
 //   * conv channels = head_k_dim * num_k_heads * 2 + head_k_dim * num_v_heads
 //     = 128 * 4 * 2 + 128 * 8 = 2048  (in causal_conv1d algo table)
 //   * num_k_heads = 4 (in chunk algo table), num_v_heads = 8 (gating + chunk)
-//   * K = V = 128 (qwen3.5), so the recurrent state K/V layout is unambiguous.
+//   * Existing layer fixtures use K = V = 128; the asymmetric decode
+//     regression below independently checks the recurrent state axis order.
 constexpr int64_t kHiddenSize = 512;
 constexpr int64_t kNumKHeads = 4;
 constexpr int64_t kNumVHeads = 8;
@@ -117,6 +124,132 @@ TEST(Qwen3_5GatedDeltaNetSplitTest, BuildRebasedSsmStateIndicesCreatesGroups) {
   EXPECT_TRUE(indices.is_contiguous());
 }
 
+TEST(Qwen3_5GatedDeltaNetCacheTest,
+     PackedDecodeUpdatesAsymmetricStateFromProductionCacheLayout) {
+  constexpr int64_t kKeyHeads = 2;
+  constexpr int64_t kValueHeads = 4;
+  constexpr int64_t kKeyDim = 64;
+  constexpr int64_t kValueDim = 128;
+  constexpr int64_t kStateSlots = 3;
+  constexpr int64_t kSelectedSlot = 1;
+  constexpr int64_t kQuerySize = kKeyHeads * kKeyDim;
+  constexpr int64_t kValueSize = kValueHeads * kValueDim;
+  constexpr int64_t kMixedSize = 2 * kQuerySize + kValueSize;
+  const double scale = 1.0 / std::sqrt(static_cast<double>(kKeyDim));
+  const torch::Device device(Platform::type_torch(), /*index=*/0);
+  torch::DeviceGuard guard(device);
+
+  ModelArgs args;
+  args.model_type("qwen3_5")
+      .n_layers(1)
+      .n_heads(kKeyHeads)
+      .n_kv_heads(kKeyHeads)
+      .head_dim(kKeyDim)
+      .layer_types({"linear_attention"})
+      .linear_num_key_heads(kKeyHeads)
+      .linear_num_value_heads(kValueHeads)
+      .linear_key_head_dim(kKeyDim)
+      .linear_value_head_dim(kValueDim)
+      .linear_conv_kernel_dim(4)
+      .mamba_ssm_dtype("float32");
+  CacheLayoutOptions layout_options;
+  layout_options.dtype = torch::kBFloat16;
+  layout_options.block_size = 16;
+  const ModelCacheLayout layout =
+      ModelCacheLayout::for_storage(args, layout_options);
+  KVCacheCapacity capacity;
+  capacity.n_blocks(1).num_linear_state_blocks(kStateSlots);
+  const KVCacheShape shape(capacity, layout);
+  KVCacheCreateOptions create_options(layout);
+  create_options.device(device);
+  KVCache cache(
+      create_linear_attention_kv_cache_tensors(shape, create_options));
+  torch::Tensor ssm_cache = cache.get_ssm_cache();
+  ASSERT_EQ(ssm_cache.sizes(),
+            torch::IntArrayRef({kStateSlots, kValueHeads, kValueDim, kKeyDim}));
+  ASSERT_EQ(ssm_cache.scalar_type(), torch::kFloat32);
+
+  torch::Tensor expected_cache =
+      (torch::arange(kStateSlots * kValueHeads * kValueDim * kKeyDim,
+                     torch::dtype(torch::kFloat32))
+           .remainder(29) -
+       14) /
+      1024.0f;
+  expected_cache =
+      expected_cache.view({kStateSlots, kValueHeads, kValueDim, kKeyDim});
+  ssm_cache.copy_(expected_cache.to(device));
+  const torch::Tensor untouched_cache = expected_cache.clone();
+  const auto device_options =
+      torch::TensorOptions().dtype(torch::kBFloat16).device(device);
+  torch::Tensor a = torch::zeros({1, kValueHeads}, device_options);
+  torch::Tensor b = torch::zeros({1, kValueHeads}, device_options);
+  torch::Tensor a_log = torch::zeros({kValueHeads}, device_options);
+  torch::Tensor dt_bias = torch::zeros({kValueHeads}, device_options);
+  const torch::Tensor state_indices = torch::tensor(
+      {kSelectedSlot}, torch::dtype(torch::kInt32).device(device));
+  Device xllm_device(device);
+
+  for (int64_t step = 0; step < 2; ++step) {
+    SCOPED_TRACE(step);
+    torch::Tensor mixed_cpu =
+        ((torch::arange(kMixedSize, torch::dtype(torch::kFloat32)) + 7 * step)
+             .remainder(31) -
+         15) /
+        128.0f;
+    mixed_cpu = mixed_cpu.view({1, kMixedSize}).to(torch::kBFloat16);
+    const torch::Tensor mixed_reference = mixed_cpu.to(torch::kFloat32);
+    const torch::Tensor query =
+        mixed_reference.narrow(/*dim=*/1, /*start=*/0, kQuerySize)
+            .view({kKeyHeads, kKeyDim})
+            .repeat_interleave(kValueHeads / kKeyHeads, /*dim=*/0);
+    const torch::Tensor key =
+        mixed_reference.narrow(/*dim=*/1, /*start=*/kQuerySize, kQuerySize)
+            .view({kKeyHeads, kKeyDim})
+            .repeat_interleave(kValueHeads / kKeyHeads, /*dim=*/0);
+    const torch::Tensor value =
+        mixed_reference.narrow(/*dim=*/1, /*start=*/2 * kQuerySize, kValueSize)
+            .view({kValueHeads, kValueDim});
+
+    // Zero gate inputs give exp(-softplus(0)) = sigmoid(0) = 1/2.
+    // The delta rule predicts values with S*k, then adds delta outer k.
+    const torch::Tensor decayed = expected_cache[kSelectedSlot] * 0.5f;
+    const torch::Tensor prediction =
+        torch::matmul(decayed, key.unsqueeze(-1)).squeeze(-1);
+    const torch::Tensor delta = (value - prediction) * 0.5f;
+    const torch::Tensor updated =
+        decayed + delta.unsqueeze(-1) * key.unsqueeze(-2);
+    expected_cache[kSelectedSlot].copy_(updated);
+    const torch::Tensor expected_output =
+        (torch::matmul(updated, query.unsqueeze(-1)).squeeze(-1) * scale)
+            .view({1, 1, kValueHeads, kValueDim});
+
+    const auto [output, final_state] =
+        kernel::mlu::fused_recurrent_gated_delta_rule_packed_decode(
+            mixed_cpu.to(device),
+            a,
+            b,
+            a_log,
+            dt_bias,
+            scale,
+            ssm_cache,
+            state_indices,
+            /*use_qk_l2norm_in_kernel=*/false);
+    xllm_device.synchronize_default_stream();
+
+    ASSERT_EQ(output.sizes(), expected_output.sizes());
+    EXPECT_TRUE(torch::allclose(output.cpu().to(torch::kFloat32),
+                                expected_output,
+                                /*rtol=*/0.01,
+                                /*atol=*/0.0002));
+    EXPECT_TRUE(torch::allclose(final_state.cpu(),
+                                expected_cache,
+                                /*rtol=*/0.0001,
+                                /*atol=*/0.000001));
+    EXPECT_TRUE(torch::equal(ssm_cache[0].cpu(), untouched_cache[0]));
+    EXPECT_TRUE(torch::equal(ssm_cache[2].cpu(), untouched_cache[2]));
+  }
+}
+
 class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -141,7 +274,7 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
         0, 1, 1, listen_port, false, "localhost", "tp_group", device);
     parallel_args_.tp_group_ = process_group_.get();
 
-    // conv_cache: [slots, state_len, channels]; ssm_cache: [slots, V, K, V_dim]
+    // conv_cache: [slots, state_len, channels]; ssm_cache: [slots, Hv, V, K]
     // (fp32, per qwen3.5 mamba_ssm_dtype default "float32").
     auto conv_cache =
         torch::zeros({kNumStateSlots, kConvStateLen, kChannels}, options_);

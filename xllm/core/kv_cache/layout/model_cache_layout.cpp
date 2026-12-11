@@ -376,6 +376,7 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
   tensor_layout_context_.linear_value_head_count =
       args.linear_num_value_heads();
   tensor_layout_context_.linear_key_head_dim = linear_key_head_dim_;
+  tensor_layout_context_.linear_value_head_dim = linear_value_head_dim_;
   tensor_layout_context_.enable_mla = enable_mla_;
 #if defined(USE_MLU) || defined(USE_ILU)
   tensor_layout_context_.head_major_layout = true;
@@ -581,18 +582,20 @@ void ModelCacheLayout::initialize_storage_geometry(const ModelArgs& args) {
     tensor_layout_context_.index_block_capacity = tokens;
   }
   if (enable_linear_attention_) {
-#if defined(USE_MUSA)
-    conv_state_shape_ = std::vector<int64_t>{
+    const int64_t conv_width =
         linear_key_head_dim_ * n_local_linear_k_heads_ * 2 +
-            linear_value_head_dim_ * n_local_linear_v_heads_,
-        linear_conv_state_len_};
+        linear_value_head_dim_ * n_local_linear_v_heads_;
+#if defined(USE_MUSA)
+    conv_state_shape_ =
+        std::vector<int64_t>{conv_width, linear_conv_state_len_};
+#else
+    conv_state_shape_ =
+        std::vector<int64_t>{linear_conv_state_len_, conv_width};
+#endif
+#if defined(USE_MUSA) || defined(USE_MLU)
     ssm_state_shape_ = std::vector<int64_t>{
         n_local_linear_v_heads_, linear_value_head_dim_, linear_key_head_dim_};
 #else
-    conv_state_shape_ = std::vector<int64_t>{
-        linear_conv_state_len_,
-        linear_key_head_dim_ *
-            (n_local_linear_k_heads_ * 2 + n_local_linear_v_heads_)};
     ssm_state_shape_ = std::vector<int64_t>{
         n_local_linear_v_heads_, linear_key_head_dim_, linear_value_head_dim_};
 #endif
