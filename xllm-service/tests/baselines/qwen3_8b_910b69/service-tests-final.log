@@ -1,0 +1,388 @@
+Internal ctest changing into directory: /dev/shm/service-migration-m0/service-build/tests
+Test project /dev/shm/service-migration-m0/service-build/tests
+        Start 144: KVDirectoryTest.DiscoversEligibleRegisteredInstances
+        Start 143: KVDirectoryTest.DisconnectAndRestartDiscardOldResidency
+        Start 142: KVDirectoryTest.ContinuousLiveEventsDoNotPostponeSnapshots
+        Start 141: KVDirectoryTest.LostBatchAndLiveEventsDuringReplay
+  1/191 Test #141: KVDirectoryTest.LostBatchAndLiveEventsDuringReplay ...............................   Passed    0.71 sec
+        Start 145: KVDirectoryTest.ReplacementDropsOldHitsBeforeSnapshotRecovery
+  2/191 Test #142: KVDirectoryTest.ContinuousLiveEventsDoNotPostponeSnapshots .......................   Passed    0.72 sec
+        Start 140: KVDirectoryTest.LateSubscriptionAndLiveTierUpdates
+  3/191 Test #143: KVDirectoryTest.DisconnectAndRestartDiscardOldResidency ..........................   Passed    0.76 sec
+        Start 150: CacheAwareRoutingTest.RequiresEveryDPAndCurrentIncarnation
+  4/191 Test #144: KVDirectoryTest.DiscoversEligibleRegisteredInstances .............................   Passed    0.87 sec
+        Start 146: KVDirectoryTest.DPChangesAndPortConflictsRetireOldStreams
+  5/191 Test #140: KVDirectoryTest.LateSubscriptionAndLiveTierUpdates ...............................   Passed    0.34 sec
+        Start 151: KVCacheQueryTest.ReturnsTierMatchesAndValidatesInternalRequests
+  6/191 Test #150: CacheAwareRoutingTest.RequiresEveryDPAndCurrentIncarnation .......................   Passed    0.34 sec
+        Start 149: CacheAwareRoutingTest.TierBenefitLoadAndLoss
+  7/191 Test #146: KVDirectoryTest.DPChangesAndPortConflictsRetireOldStreams ........................   Passed    0.31 sec
+        Start 185: RequestAdmissionTest.ConcurrentRemovalCannotOrphanRequest
+  8/191 Test #185: RequestAdmissionTest.ConcurrentRemovalCannotOrphanRequest ........................   Passed    0.11 sec
+        Start 179: InstanceReadinessTest.MixedLinksStartAtDecode
+  9/191 Test #145: KVDirectoryTest.ReplacementDropsOldHitsBeforeSnapshotRecovery ....................   Passed    0.61 sec
+        Start 178: InstanceReadinessTest.MixedWorkerCanFillEitherSideOfDedicatedPair
+ 10/191 Test #179: InstanceReadinessTest.MixedLinksStartAtDecode ....................................   Passed    0.06 sec
+        Start 184: RequestAdmissionTest.QueuedGenerationPrecedesCancellation
+ 11/191 Test #178: InstanceReadinessTest.MixedWorkerCanFillEitherSideOfDedicatedPair ................   Passed    0.06 sec
+        Start 182: RequestAdmissionTest.DecodeRemovalBeforePublicationReleasesPrefill
+ 12/191 Test #151: KVCacheQueryTest.ReturnsTierMatchesAndValidatesInternalRequests ..................   Passed    0.32 sec
+        Start 148: CacheAwareRoutingTest.LoadAndTopologyWithoutIndex
+ 13/191 Test #184: RequestAdmissionTest.QueuedGenerationPrecedesCancellation ........................   Passed    0.05 sec
+        Start 183: RequestAdmissionTest.DecodeReplacementKeepsItsNewMetricsUntouched
+ 14/191 Test #149: CacheAwareRoutingTest.TierBenefitLoadAndLoss .....................................   Passed    0.33 sec
+        Start 180: RequestAdmissionTest.RemovalBeforePublicationRejectsAndReleasesPeer
+ 15/191 Test #182: RequestAdmissionTest.DecodeRemovalBeforePublicationReleasesPrefill ...............   Passed    0.05 sec
+        Start 181: RequestAdmissionTest.ReplacementDoesNotInheritOldRequestOrMetrics
+ 16/191 Test #148: CacheAwareRoutingTest.LoadAndTopologyWithoutIndex ................................   Passed    0.07 sec
+        Start 135: KVIndexTest.ParentContextAndIndependentDPViews
+ 17/191 Test #183: RequestAdmissionTest.DecodeReplacementKeepsItsNewMetricsUntouched ................   Passed    0.05 sec
+        Start 124: AnthropicStreamEncoderTest.PlainTextSingleChunkOpensMessageAndTextBlock
+ 18/191 Test #180: RequestAdmissionTest.RemovalBeforePublicationRejectsAndReleasesPeer ..............   Passed    0.05 sec
+ 19/191 Test #181: RequestAdmissionTest.ReplacementDoesNotInheritOldRequestOrMetrics ................   Passed    0.05 sec
+        Start 134: KVIndexTest.IndependentTiersAndContinuousPrefix
+        Start 137: KVIndexTest.OrphanSnapshotSuffixDoesNotHideIndependentPrefixes
+ 20/191 Test #135: KVIndexTest.ParentContextAndIndependentDPViews ...................................   Passed    0.03 sec
+        Start 126: AnthropicStreamEncoderTest.ReasoningThenFinishEmitsSignatureBeforeStop
+ 21/191 Test #124: AnthropicStreamEncoderTest.PlainTextSingleChunkOpensMessageAndTextBlock ..........   Passed    0.03 sec
+        Start 136: KVIndexTest.SnapshotAndBufferedEventsPublishTogether
+ 22/191 Test #134: KVIndexTest.IndependentTiersAndContinuousPrefix ..................................   Passed    0.03 sec
+ 23/191 Test #137: KVIndexTest.OrphanSnapshotSuffixDoesNotHideIndependentPrefixes ...................   Passed    0.03 sec
+        Start 108: AnthropicAdapterTest.RejectsNonTextBlocks
+        Start 127: AnthropicStreamEncoderTest.SecondTextChunkEmitsOnlyDelta
+ 24/191 Test #126: AnthropicStreamEncoderTest.ReasoningThenFinishEmitsSignatureBeforeStop ...........   Passed    0.03 sec
+ 25/191 Test #136: KVIndexTest.SnapshotAndBufferedEventsPublishTogether .............................   Passed    0.03 sec
+        Start 125: AnthropicStreamEncoderTest.MessageStartFrameNormalizesNullStopFields
+        Start 130: AnthropicStreamEncoderTest.ToolArgumentDeltaContinuesActiveBlock
+ 26/191 Test #127: AnthropicStreamEncoderTest.SecondTextChunkEmitsOnlyDelta .........................   Passed    0.02 sec
+ 27/191 Test #125: AnthropicStreamEncoderTest.MessageStartFrameNormalizesNullStopFields .............   Passed    0.02 sec
+        Start  59: CallDataTest.ChatResponseKeepsNonEmptyToolCalls
+        Start 174: ResponseHandlerTest.RejectsLegacyRawChatInsteadOfParsingFallback
+ 28/191 Test #108: AnthropicAdapterTest.RejectsNonTextBlocks ........................................   Passed    0.03 sec
+        Start 100: AnthropicAdapterTest.PreservesMaxEffortWithoutEnablingThinking
+ 29/191 Test #130: AnthropicStreamEncoderTest.ToolArgumentDeltaContinuesActiveBlock .................   Passed    0.03 sec
+        Start 109: AnthropicAdapterTest.RejectsUnknownMessageBlocks
+ 30/191 Test  #59: CallDataTest.ChatResponseKeepsNonEmptyToolCalls ..................................   Passed    0.02 sec
+        Start 131: AnthropicStreamEncoderTest.ToolArgumentDeltaWithoutActiveBlockRejected
+ 31/191 Test #100: AnthropicAdapterTest.PreservesMaxEffortWithoutEnablingThinking ...................   Passed    0.02 sec
+ 32/191 Test #109: AnthropicAdapterTest.RejectsUnknownMessageBlocks .................................   Passed    0.02 sec
+        Start 166: RequestOutputTest.CallbackFailureSuppressesRemainingOutputs
+        Start 110: AnthropicAdapterTest.AllowsTextStreamingRequest
+ 33/191 Test #174: ResponseHandlerTest.RejectsLegacyRawChatInsteadOfParsingFallback .................   Passed    0.03 sec
+        Start 147: KVDirectoryConfigTest.ValidatesStaticEndpointsAndBounds
+ 34/191 Test #131: AnthropicStreamEncoderTest.ToolArgumentDeltaWithoutActiveBlockRejected ...........   Passed    0.02 sec
+        Start 165: RequestOutputTest.SuccessfulTerminalOutputSuppressesLaterCancellation
+ 35/191 Test #110: AnthropicAdapterTest.AllowsTextStreamingRequest ..................................   Passed    0.01 sec
+        Start 175: ResponseHandlerTest.EmptyParsedStreamWaitsWithoutProducingOutput
+ 36/191 Test #166: RequestOutputTest.CallbackFailureSuppressesRemainingOutputs ......................   Passed    0.02 sec
+        Start 161: RequestOutputTest.StreamRejectedBeforeAdmissionRetainsHttpStatus
+ 37/191 Test #147: KVDirectoryConfigTest.ValidatesStaticEndpointsAndBounds ..........................   Passed    0.02 sec
+        Start 173: ResponseHandlerTest.ForwardsEngineChatFieldsWithoutReparsing
+ 38/191 Test #165: RequestOutputTest.SuccessfulTerminalOutputSuppressesLaterCancellation ............   Passed    0.02 sec
+        Start 162: RequestOutputTest.InvalidGenerationBeforeAdmissionLeavesStreamUnopened
+ 39/191 Test #175: ResponseHandlerTest.EmptyParsedStreamWaitsWithoutProducingOutput .................   Passed    0.03 sec
+ 40/191 Test #161: RequestOutputTest.StreamRejectedBeforeAdmissionRetainsHttpStatus .................   Passed    0.03 sec
+ 41/191 Test #173: ResponseHandlerTest.ForwardsEngineChatFieldsWithoutReparsing .....................   Passed    0.03 sec
+        Start 106: AnthropicAdapterTest.RejectsEmptyMessages
+        Start 132: AnthropicStreamEncoderTest.FinishClosesBlockAndEmitsMessageDeltaStop
+        Start 111: AnthropicAdapterTest.AllowsStreamingToolsRequest
+ 42/191 Test #106: AnthropicAdapterTest.RejectsEmptyMessages ........................................   Passed    0.02 sec
+        Start 163: RequestOutputTest.FirstGenerationConfirmsAdmissionBeforeLateRpcFailure
+ 43/191 Test #162: RequestOutputTest.InvalidGenerationBeforeAdmissionLeavesStreamUnopened ...........   Passed    0.04 sec
+        Start 117: AnthropicAdapterTest.RendersPreservedThinkingBlocksToTemplate
+ 44/191 Test #111: AnthropicAdapterTest.AllowsStreamingToolsRequest .................................   Passed    0.03 sec
+ 45/191 Test #132: AnthropicStreamEncoderTest.FinishClosesBlockAndEmitsMessageDeltaStop .............   Passed    0.03 sec
+        Start 176: ResponseHandlerTest.RejectsDeltaFrameOnNonStreamChat
+        Start 122: AnthropicAdapterTest.BuildsToolUseAnthropicJson
+ 46/191 Test #163: RequestOutputTest.FirstGenerationConfirmsAdmissionBeforeLateRpcFailure ...........   Passed    0.02 sec
+        Start 114: AnthropicAdapterTest.MapsToolUseAndToolResultHistory
+ 47/191 Test #176: ResponseHandlerTest.RejectsDeltaFrameOnNonStreamChat .............................   Passed    0.02 sec
+        Start 121: AnthropicAdapterTest.BuildsThinkingNonStreamAnthropicJson
+ 48/191 Test #122: AnthropicAdapterTest.BuildsToolUseAnthropicJson ..................................   Passed    0.02 sec
+        Start  29: JinjaChatTemplate.RemovesPresenceAfterLocalBecomesUndefined
+ 49/191 Test #117: AnthropicAdapterTest.RendersPreservedThinkingBlocksToTemplate ....................   Passed    0.03 sec
+        Start 102: AnthropicAdapterTest.OmitsKwargsForUnsupportedThinkingWithoutEffort
+ 50/191 Test #114: AnthropicAdapterTest.MapsToolUseAndToolResultHistory .............................   Passed    0.02 sec
+        Start  58: CallDataTest.ChatResponseOmitsEmptyToolCalls
+ 51/191 Test #121: AnthropicAdapterTest.BuildsThinkingNonStreamAnthropicJson ........................   Passed    0.01 sec
+        Start 105: AnthropicAdapterTest.IgnoresUnknownJsonFields
+ 52/191 Test #102: AnthropicAdapterTest.OmitsKwargsForUnsupportedThinkingWithoutEffort ..............   Passed    0.01 sec
+        Start  57: CallDataTest.PreservesSampledAndAlternativeTokenIds
+ 53/191 Test  #29: JinjaChatTemplate.RemovesPresenceAfterLocalBecomesUndefined ......................   Passed    0.02 sec
+        Start  54: CallDataTest.NonStreamFinishWithErrorMarksControllerFailed
+ 54/191 Test  #58: CallDataTest.ChatResponseOmitsEmptyToolCalls .....................................   Passed    0.02 sec
+        Start 139: KVEventDecoderTest.RejectsIncompatibleOrMalformedEvents
+ 55/191 Test #105: AnthropicAdapterTest.IgnoresUnknownJsonFields ....................................   Passed    0.02 sec
+        Start 138: KVIndexTest.GapsCapacityAndRestartRequireFreshSnapshot
+ 56/191 Test  #57: CallDataTest.PreservesSampledAndAlternativeTokenIds ..............................   Passed    0.02 sec
+        Start  99: AnthropicAdapterTest.MapsEnabledThinkingToTemplateKwargs
+ 57/191 Test  #54: CallDataTest.NonStreamFinishWithErrorMarksControllerFailed .......................   Passed    0.02 sec
+        Start  98: AnthropicAdapterTest.MapsAdaptiveThinkingAndEffortToTemplateKwargs
+ 58/191 Test #139: KVEventDecoderTest.RejectsIncompatibleOrMalformedEvents ..........................   Passed    0.03 sec
+        Start  52: CallDataTest.ChatRequestParsesJsonObjectResponseFormat
+ 59/191 Test #138: KVIndexTest.GapsCapacityAndRestartRequireFreshSnapshot ...........................   Passed    0.03 sec
+        Start  97: AnthropicAdapterTest.DefaultsMissingTemperatureToOne
+ 60/191 Test  #99: AnthropicAdapterTest.MapsEnabledThinkingToTemplateKwargs .........................   Passed    0.03 sec
+        Start 113: AnthropicAdapterTest.MapsToolChoiceRules
+ 61/191 Test  #98: AnthropicAdapterTest.MapsAdaptiveThinkingAndEffortToTemplateKwargs ...............   Passed    0.02 sec
+        Start 116: AnthropicAdapterTest.PreservesThinkingBlocksInHistory
+ 62/191 Test  #52: CallDataTest.ChatRequestParsesJsonObjectResponseFormat ...........................   Passed    0.02 sec
+        Start 103: AnthropicAdapterTest.MapsTextBlocksForSystemAndMessages
+ 63/191 Test  #97: AnthropicAdapterTest.DefaultsMissingTemperatureToOne .............................   Passed    0.03 sec
+ 64/191 Test #116: AnthropicAdapterTest.PreservesThinkingBlocksInHistory ............................   Passed    0.02 sec
+        Start  32: JinjaChatTemplate.PropagatesDescendantPresenceThroughLocalAlias
+        Start 101: AnthropicAdapterTest.PreservesExplicitThinkingTemplateKwargs
+ 65/191 Test #113: AnthropicAdapterTest.MapsToolChoiceRules .........................................   Passed    0.03 sec
+        Start 177: ResponseHandlerTest.EncodesStructuredReasoningAndToolsAsAnthropicBlocks
+ 66/191 Test #103: AnthropicAdapterTest.MapsTextBlocksForSystemAndMessages ..........................   Passed    0.02 sec
+        Start  53: CallDataTest.NonStreamWriteAndFinishTracesAttachment
+ 67/191 Test #101: AnthropicAdapterTest.PreservesExplicitThinkingTemplateKwargs .....................   Passed    0.02 sec
+        Start  33: JinjaChatTemplate.PreservesUnderscoreBindingDuringPresenceTracking
+ 68/191 Test  #32: JinjaChatTemplate.PropagatesDescendantPresenceThroughLocalAlias ..................   Passed    0.02 sec
+        Start 133: AnthropicStreamEncoderTest.FinishAfterToolUsesToolStopReason
+ 69/191 Test #177: ResponseHandlerTest.EncodesStructuredReasoningAndToolsAsAnthropicBlocks ..........   Passed    0.02 sec
+        Start  61: CallDataTest.CompletionResponseKeepsEmptyChoices
+ 70/191 Test  #53: CallDataTest.NonStreamWriteAndFinishTracesAttachment .............................   Passed    0.02 sec
+        Start 152: DisaggGenerationAdapterTest.CachedTokensRemainWireCompatibleAtFieldFour
+ 71/191 Test  #33: JinjaChatTemplate.PreservesUnderscoreBindingDuringPresenceTracking ...............   Passed    0.02 sec
+        Start 123: AnthropicAdapterTest.MapsLengthStopReason
+ 72/191 Test #133: AnthropicStreamEncoderTest.FinishAfterToolUsesToolStopReason .....................   Passed    0.02 sec
+        Start 107: AnthropicAdapterTest.RejectsSystemImageBlocks
+ 73/191 Test  #61: CallDataTest.CompletionResponseKeepsEmptyChoices .................................   Passed    0.02 sec
+        Start  60: CallDataTest.ChatResponseKeepsEmptyTopLogprobs
+ 74/191 Test #152: DisaggGenerationAdapterTest.CachedTokensRemainWireCompatibleAtFieldFour ..........   Passed    0.02 sec
+        Start  55: CallDataTest.NativeErrorsPreserveHttpStatusAndEscapeMessages
+ 75/191 Test #123: AnthropicAdapterTest.MapsLengthStopReason ........................................   Passed    0.02 sec
+        Start  41: JinjaChatTemplate.RendersAnthropicOrderedBlocks
+ 76/191 Test #107: AnthropicAdapterTest.RejectsSystemImageBlocks ....................................   Passed    0.02 sec
+        Start 115: AnthropicAdapterTest.DropsEmptyBashToolUseAndMatchingResultHistory
+ 77/191 Test  #60: CallDataTest.ChatResponseKeepsEmptyTopLogprobs ...................................   Passed    0.02 sec
+        Start 153: DisaggGenerationAdapterTest.RejectsNegativeTokenCounts
+ 78/191 Test  #55: CallDataTest.NativeErrorsPreserveHttpStatusAndEscapeMessages .....................   Passed    0.02 sec
+        Start 188: TokenizerPoolTest.InitializesEncodeAndDecodeBeforeServing
+ 79/191 Test  #41: JinjaChatTemplate.RendersAnthropicOrderedBlocks ..................................   Passed    0.02 sec
+        Start  96: AnthropicAdapterTest.MapsStringSystemMessagesAndParams
+ 80/191 Test #115: AnthropicAdapterTest.DropsEmptyBashToolUseAndMatchingResultHistory ...............   Passed    0.02 sec
+        Start 128: AnthropicStreamEncoderTest.ReasoningThenTextClosesThinkingWithSignature
+ 81/191 Test #188: TokenizerPoolTest.InitializesEncodeAndDecodeBeforeServing ........................   Passed    0.01 sec
+        Start 118: AnthropicAdapterTest.RendersPreservedThinkingForStringTemplate
+ 82/191 Test #153: DisaggGenerationAdapterTest.RejectsNegativeTokenCounts ...........................   Passed    0.02 sec
+        Start  56: CallDataTest.NativeAnthropicErrorUsesMessagesEnvelope
+ 83/191 Test  #96: AnthropicAdapterTest.MapsStringSystemMessagesAndParams ...........................   Passed    0.02 sec
+        Start  62: InstanceMetaInfoTest.SerializeParseRoundtripPreservesFields
+ 84/191 Test #128: AnthropicStreamEncoderTest.ReasoningThenTextClosesThinkingWithSignature ..........   Passed    0.02 sec
+        Start  18: JinjaChatTemplate.SupportsUndefinedTestAfterDelimiterInStringLiteral
+ 85/191 Test  #62: InstanceMetaInfoTest.SerializeParseRoundtripPreservesFields ......................   Passed    0.01 sec
+        Start 129: AnthropicStreamEncoderTest.TextThenToolSwitchesBlockAndIncrementsIndex
+ 86/191 Test #118: AnthropicAdapterTest.RendersPreservedThinkingForStringTemplate ...................   Passed    0.03 sec
+ 87/191 Test  #56: CallDataTest.NativeAnthropicErrorUsesMessagesEnvelope ............................   Passed    0.03 sec
+        Start  63: InstanceMetaInfoTest.OnlyAcceptsXllmFromLegacyRegistrations
+        Start 112: AnthropicAdapterTest.MapsToolsAndDefaultToolChoices
+ 88/191 Test  #18: JinjaChatTemplate.SupportsUndefinedTestAfterDelimiterInStringLiteral .............   Passed    0.02 sec
+        Start 104: AnthropicAdapterTest.PreservesAssistantRoleForTextBlocks
+ 89/191 Test  #63: InstanceMetaInfoTest.OnlyAcceptsXllmFromLegacyRegistrations ......................   Passed    0.01 sec
+        Start 156: DisaggGenerationAdapterTest.RejectsCacheHitsGreaterThanPromptTokens
+ 90/191 Test #129: AnthropicStreamEncoderTest.TextThenToolSwitchesBlockAndIncrementsIndex ...........   Passed    0.03 sec
+        Start 154: DisaggGenerationAdapterTest.EngineErrorsKeepTheirHttpMeaning
+ 91/191 Test #112: AnthropicAdapterTest.MapsToolsAndDefaultToolChoices ..............................   Passed    0.02 sec
+        Start  31: JinjaChatTemplate.RemovesDescendantPresenceAfterLocalOverwrite
+ 92/191 Test #104: AnthropicAdapterTest.PreservesAssistantRoleForTextBlocks .........................   Passed    0.02 sec
+ 93/191 Test #156: DisaggGenerationAdapterTest.RejectsCacheHitsGreaterThanPromptTokens ..............   Passed    0.02 sec
+        Start 189: TokenizerPoolTest.ReusesExclusiveInstancesAcrossMoreThreadsThanCapacity
+        Start  30: JinjaChatTemplate.PreservesNullAssignedFromContextPath
+ 94/191 Test #189: TokenizerPoolTest.ReusesExclusiveInstancesAcrossMoreThreadsThanCapacity ..........   Passed    0.01 sec
+        Start 120: AnthropicAdapterTest.BuildsZeroCacheReadUsage
+ 95/191 Test #154: DisaggGenerationAdapterTest.EngineErrorsKeepTheirHttpMeaning .....................   Passed    0.02 sec
+ 96/191 Test  #31: JinjaChatTemplate.RemovesDescendantPresenceAfterLocalOverwrite ...................   Passed    0.02 sec
+        Start 157: DisaggGenerationAdapterTest.RejectsInconsistentTotalTokens
+        Start 158: DisaggGenerationAdapterTest.ConvertsCompleteValidGeneration
+ 97/191 Test  #30: JinjaChatTemplate.PreservesNullAssignedFromContextPath ...........................   Passed    0.02 sec
+        Start 160: DisaggGenerationAdapterTest.PreservesStructuredReasoningToolsAndLogprobs
+ 98/191 Test #120: AnthropicAdapterTest.BuildsZeroCacheReadUsage ....................................   Passed    0.01 sec
+        Start 190: TokenizerPoolTest.ReleasesInstanceWhenEncodeReturnsFalse
+ 99/191 Test #157: DisaggGenerationAdapterTest.RejectsInconsistentTotalTokens .......................   Passed    0.02 sec
+        Start 155: DisaggGenerationAdapterTest.UnknownWireValuesNeverBecomeSuccess
+100/191 Test #158: DisaggGenerationAdapterTest.ConvertsCompleteValidGeneration ......................   Passed    0.02 sec
+        Start  15: JinjaChatTemplate.ApplyChatTemplateKwargs
+101/191 Test #160: DisaggGenerationAdapterTest.PreservesStructuredReasoningToolsAndLogprobs .........   Passed    0.02 sec
+        Start  72: UsageProtoAdapterTest.ConvertsPrefixCacheHitsToOpenAIPromptTokenDetails
+102/191 Test #190: TokenizerPoolTest.ReleasesInstanceWhenEncodeReturnsFalse .........................   Passed    0.01 sec
+        Start 159: DisaggGenerationAdapterTest.DistinguishesBufferedFramesFromLegacyOutput
+103/191 Test #155: DisaggGenerationAdapterTest.UnknownWireValuesNeverBecomeSuccess ..................   Passed    0.02 sec
+        Start  47: DeepseekV4CppChatTemplate.ToolResultMergesViaToolCallId
+104/191 Test  #15: JinjaChatTemplate.ApplyChatTemplateKwargs ........................................   Passed    0.01 sec
+105/191 Test  #72: UsageProtoAdapterTest.ConvertsPrefixCacheHitsToOpenAIPromptTokenDetails ..........   Passed    0.01 sec
+        Start   1: MessageProjectionTest.CopiesRoleAndStringContent
+        Start  17: JinjaChatTemplate.SupportsWhitespaceInUndefinedTests
+106/191 Test #159: DisaggGenerationAdapterTest.DistinguishesBufferedFramesFromLegacyOutput ..........   Passed    0.02 sec
+        Start  70: AnthropicTracerTest.DoesNotCallSinkWhenDisabled
+107/191 Test  #47: DeepseekV4CppChatTemplate.ToolResultMergesViaToolCallId ..........................   Passed    0.02 sec
+108/191 Test   #1: MessageProjectionTest.CopiesRoleAndStringContent .................................   Passed    0.02 sec
+        Start  43: DeepseekV4CppChatTemplate.EncodeDoesNotAddSpecialTokens
+        Start  19: JinjaChatTemplate.SupportsPunctuationBeforeUndefinedTest
+109/191 Test  #17: JinjaChatTemplate.SupportsWhitespaceInUndefinedTests .............................   Passed    0.02 sec
+        Start  16: JinjaChatTemplate.SupportsUndefinedTestForOptionalKwargs
+110/191 Test  #70: AnthropicTracerTest.DoesNotCallSinkWhenDisabled ..................................   Passed    0.01 sec
+        Start  37: JinjaChatTemplate.DoesNotTreatFilterNameAsContextPath
+111/191 Test  #43: DeepseekV4CppChatTemplate.EncodeDoesNotAddSpecialTokens ..........................   Passed    0.01 sec
+        Start  42: JinjaChatTemplate.RendersPreservedThinkingForStringTemplates
+112/191 Test  #19: JinjaChatTemplate.SupportsPunctuationBeforeUndefinedTest .........................   Passed    0.01 sec
+        Start 164: RequestOutputTest.ErrorTerminatesExactlyOnce
+113/191 Test  #16: JinjaChatTemplate.SupportsUndefinedTestForOptionalKwargs .........................   Passed    0.01 sec
+        Start  45: DeepseekV4CppChatTemplate.MMContentVecIsFlattened
+114/191 Test  #37: JinjaChatTemplate.DoesNotTreatFilterNameAsContextPath ............................   Passed    0.01 sec
+        Start  25: JinjaChatTemplate.PreservesWhitespaceControlAfterLocalNullInjection
+115/191 Test  #42: JinjaChatTemplate.RendersPreservedThinkingForStringTemplates .....................   Passed    0.01 sec
+        Start 186: Tokenizer.EncodeDefaultsToAddingSpecialTokens
+116/191 Test  #45: DeepseekV4CppChatTemplate.MMContentVecIsFlattened ................................   Passed    0.02 sec
+        Start  39: JinjaChatTemplate.RejectsReservedChatTemplateKwargsKey
+117/191 Test #164: RequestOutputTest.ErrorTerminatesExactlyOnce .....................................   Passed    0.02 sec
+118/191 Test  #25: JinjaChatTemplate.PreservesWhitespaceControlAfterLocalNullInjection ..............   Passed    0.01 sec
+        Start  24: JinjaChatTemplate.PreservesWhitespaceControlledLocalNull
+        Start  23: JinjaChatTemplate.PreservesLocalNullInUndefinedTests
+119/191 Test #186: Tokenizer.EncodeDefaultsToAddingSpecialTokens ....................................   Passed    0.01 sec
+        Start  46: DeepseekV4CppChatTemplate.ToolCallsBlockAndReasoningAreProjected
+120/191 Test  #39: JinjaChatTemplate.RejectsReservedChatTemplateKwargsKey ...........................   Passed    0.01 sec
+        Start  64: InstanceMetaInfoTest.ParseDefaultsKvSplitSizeWhenAbsent
+121/191 Test  #24: JinjaChatTemplate.PreservesWhitespaceControlledLocalNull .........................   Passed    0.02 sec
+        Start 119: AnthropicAdapterTest.BuildsNonStreamAnthropicJson
+122/191 Test  #46: DeepseekV4CppChatTemplate.ToolCallsBlockAndReasoningAreProjected .................   Passed    0.01 sec
+        Start  20: JinjaChatTemplate.PreservesNullInUndefinedTests
+123/191 Test  #23: JinjaChatTemplate.PreservesLocalNullInUndefinedTests .............................   Passed    0.02 sec
+        Start  71: AnthropicTracerTest.NoCrashWhenSinkIsEmpty
+124/191 Test  #64: InstanceMetaInfoTest.ParseDefaultsKvSplitSizeWhenAbsent ..........................   Passed    0.01 sec
+        Start   2: MessageProjectionTest.FlattensContentVecToTextBlocksOnly
+125/191 Test  #20: JinjaChatTemplate.PreservesNullInUndefinedTests ..................................   Passed    0.02 sec
+126/191 Test  #71: AnthropicTracerTest.NoCrashWhenSinkIsEmpty .......................................   Passed    0.01 sec
+127/191 Test   #2: MessageProjectionTest.FlattensContentVecToTextBlocksOnly .........................   Passed    0.01 sec
+        Start  40: JinjaChatTemplate.MakesThinkingAndEffortAvailableInExtraContext
+        Start  48: DeepseekV4CppChatTemplate.ToolsInjectionRendersV4Schema
+        Start  36: JinjaChatTemplate.DoesNotConflateLiteralDotsInPresencePaths
+128/191 Test #119: AnthropicAdapterTest.BuildsNonStreamAnthropicJson ................................   Passed    0.03 sec
+        Start  22: JinjaChatTemplate.PreservesNestedNullInUndefinedTests
+129/191 Test  #40: JinjaChatTemplate.MakesThinkingAndEffortAvailableInExtraContext ..................   Passed    0.02 sec
+        Start   4: MessageProjectionTest.OmitsEmptyReasoningContentAndToolCallId
+130/191 Test  #48: DeepseekV4CppChatTemplate.ToolsInjectionRendersV4Schema ..........................   Passed    0.02 sec
+        Start   3: MessageProjectionTest.ProjectsToolCallsAndReasoningContent
+131/191 Test  #36: JinjaChatTemplate.DoesNotConflateLiteralDotsInPresencePaths ......................   Passed    0.02 sec
+        Start  89: ChatJsonParserTest.NonObjectMessageReturnsError
+132/191 Test  #22: JinjaChatTemplate.PreservesNestedNullInUndefinedTests ............................   Passed    0.02 sec
+        Start  35: JinjaChatTemplate.PreservesBinaryOperandInUndefinedTest
+133/191 Test   #4: MessageProjectionTest.OmitsEmptyReasoningContentAndToolCallId ....................   Passed    0.01 sec
+134/191 Test   #3: MessageProjectionTest.ProjectsToolCallsAndReasoningContent .......................   Passed    0.01 sec
+        Start  13: JinjaChatTemplate.EncodeAddsSpecialTokensViaBase
+        Start  44: DeepseekV4CppChatTemplate.PlainTextMatchesUpstreamGolden
+135/191 Test  #89: ChatJsonParserTest.NonObjectMessageReturnsError ..................................   Passed    0.01 sec
+        Start  65: InstanceMetaInfoTest.ParseToleratesMissingProfilingData
+136/191 Test  #35: JinjaChatTemplate.PreservesBinaryOperandInUndefinedTest ..........................   Passed    0.01 sec
+        Start  38: JinjaChatTemplate.RejectsNonObjectChatTemplateKwargs
+137/191 Test  #13: JinjaChatTemplate.EncodeAddsSpecialTokensViaBase .................................   Passed    0.01 sec
+138/191 Test  #44: DeepseekV4CppChatTemplate.PlainTextMatchesUpstreamGolden .........................   Passed    0.01 sec
+        Start  26: JinjaChatTemplate.DoesNotTreatNoneLiteralAsUndefined
+        Start  34: JinjaChatTemplate.SupportsNestedBracesBeforeUndefinedTest
+139/191 Test  #65: InstanceMetaInfoTest.ParseToleratesMissingProfilingData ..........................   Passed    0.01 sec
+        Start  21: JinjaChatTemplate.PreservesUnaryNotPrecedenceInUndefinedTests
+140/191 Test  #38: JinjaChatTemplate.RejectsNonObjectChatTemplateKwargs .............................   Passed    0.01 sec
+        Start  14: JinjaChatTemplate.OpenChatModel
+141/191 Test  #26: JinjaChatTemplate.DoesNotTreatNoneLiteralAsUndefined .............................   Passed    0.01 sec
+        Start  90: ChatJsonParserTest.NonObjectItemReturnsError
+142/191 Test  #34: JinjaChatTemplate.SupportsNestedBracesBeforeUndefinedTest ........................   Passed    0.01 sec
+        Start   6: MessageProjectionTest.NeedsContentVecRules
+143/191 Test  #21: JinjaChatTemplate.PreservesUnaryNotPrecedenceInUndefinedTests ....................   Passed    0.01 sec
+        Start 187: Tokenizer.EncodeHonorsExplicitFalse
+144/191 Test  #90: ChatJsonParserTest.NonObjectItemReturnsError .....................................   Passed    0.01 sec
+        Start  91: ChatJsonParserTest.MissingTypeReturnsError
+145/191 Test  #14: JinjaChatTemplate.OpenChatModel ..................................................   Passed    0.01 sec
+        Start  73: UsageProtoAdapterTest.SplitsAnthropicInputTokensIntoUncachedAndCacheReadTokens
+146/191 Test   #6: MessageProjectionTest.NeedsContentVecRules .......................................   Passed    0.01 sec
+        Start  12: LoadModelType.ConfigWithoutModelTypeReturnsNullopt
+147/191 Test #187: Tokenizer.EncodeHonorsExplicitFalse ..............................................   Passed    0.01 sec
+        Start  88: ChatJsonParserTest.InvalidJsonReturnsError
+148/191 Test  #91: ChatJsonParserTest.MissingTypeReturnsError .......................................   Passed    0.01 sec
+        Start  27: JinjaChatTemplate.DoesNotTreatUppercaseNoneLiteralAsUndefined
+149/191 Test  #73: UsageProtoAdapterTest.SplitsAnthropicInputTokensIntoUncachedAndCacheReadTokens ...   Passed    0.01 sec
+        Start   5: MessageProjectionTest.SetsToolCallIdForToolRole
+150/191 Test  #12: LoadModelType.ConfigWithoutModelTypeReturnsNullopt ...............................   Passed    0.01 sec
+        Start  28: JinjaChatTemplate.SupportsUndefinedTestCallSyntax
+151/191 Test  #88: ChatJsonParserTest.InvalidJsonReturnsError .......................................   Passed    0.01 sec
+        Start 167: RequestMetricsTest.DecodeFirstTokenFinishesPrefillExactlyOnce
+152/191 Test  #27: JinjaChatTemplate.DoesNotTreatUppercaseNoneLiteralAsUndefined ....................   Passed    0.01 sec
+153/191 Test   #5: MessageProjectionTest.SetsToolCallIdForToolRole ..................................   Passed    0.01 sec
+        Start  69: AnthropicTracerTest.FormatsTraceWhenEnabled
+        Start 168: RequestMetricsTest.CancelBeforeFirstTokenReleasesBothReservations
+154/191 Test  #28: JinjaChatTemplate.SupportsUndefinedTestCallSyntax ................................   Passed    0.01 sec
+        Start  49: DeepseekV4CppChatTemplate.ThinkingKwargTogglesThinkBlock
+155/191 Test #167: RequestMetricsTest.DecodeFirstTokenFinishesPrefillExactlyOnce ....................   Passed    0.01 sec
+        Start  51: DeepseekV4CppChatTemplate.MaxEffortWithThinkingAddsMaximumPrefix
+156/191 Test  #69: AnthropicTracerTest.FormatsTraceWhenEnabled ......................................   Passed    0.01 sec
+        Start  50: DeepseekV4CppChatTemplate.BareRequestDefaultsToHighThinking
+157/191 Test #168: RequestMetricsTest.CancelBeforeFirstTokenReleasesBothReservations ................   Passed    0.01 sec
+        Start  74: ChatJsonParserTest.StringContentPassesThrough
+158/191 Test  #49: DeepseekV4CppChatTemplate.ThinkingKwargTogglesThinkBlock .........................   Passed    0.01 sec
+        Start 169: RequestMetricsTest.CancelAfterHandoffDoesNotReleasePrefillTwice
+159/191 Test  #51: DeepseekV4CppChatTemplate.MaxEffortWithThinkingAddsMaximumPrefix .................   Passed    0.01 sec
+        Start  75: ChatJsonParserTest.ReusesAssistantResponseAsHistory
+160/191 Test  #74: ChatJsonParserTest.StringContentPassesThrough ....................................   Passed    0.01 sec
+        Start 170: RequestMetricsTest.LegacyPrefillFlagAndDecodeOutputShareOneTransition
+161/191 Test  #50: DeepseekV4CppChatTemplate.BareRequestDefaultsToHighThinking ......................   Passed    0.01 sec
+        Start  76: ChatJsonParserTest.DefaultsMissingTemperatureToOne
+162/191 Test #169: RequestMetricsTest.CancelAfterHandoffDoesNotReleasePrefillTwice ..................   Passed    0.01 sec
+163/191 Test  #75: ChatJsonParserTest.ReusesAssistantResponseAsHistory ..............................   Passed    0.01 sec
+        Start  68: InstanceMetaInfoTest.ParseReturnsFalseWhenRequiredFieldMissing
+        Start  66: InstanceMetaInfoTest.ParseDefaultsOptionalVectorsWhenAbsent
+164/191 Test #170: RequestMetricsTest.LegacyPrefillFlagAndDecodeOutputShareOneTransition ............   Passed    0.01 sec
+        Start  94: ChatJsonParserTest.MissingTextReturnsError
+165/191 Test  #76: ChatJsonParserTest.DefaultsMissingTemperatureToOne ...............................   Passed    0.01 sec
+        Start  93: ChatJsonParserTest.MissingImageUrlReturnsError
+166/191 Test  #68: InstanceMetaInfoTest.ParseReturnsFalseWhenRequiredFieldMissing ...................   Passed    0.01 sec
+        Start   8: SelectChatTemplateKind.UnknownModelTypeFallsBackToJinja
+167/191 Test  #66: InstanceMetaInfoTest.ParseDefaultsOptionalVectorsWhenAbsent ......................   Passed    0.01 sec
+        Start  95: ChatJsonParserTest.NonStringTextReturnsError
+168/191 Test  #94: ChatJsonParserTest.MissingTextReturnsError .......................................   Passed    0.01 sec
+        Start  67: InstanceMetaInfoTest.ParseReturnsFalseOnMalformedJson
+169/191 Test  #93: ChatJsonParserTest.MissingImageUrlReturnsError ...................................   Passed    0.01 sec
+        Start   7: SelectChatTemplateKind.DeepseekV4SelectsCppTemplate
+170/191 Test   #8: SelectChatTemplateKind.UnknownModelTypeFallsBackToJinja ..........................   Passed    0.01 sec
+        Start 171: RequestMetricsTest.DefaultRouteFinishReleasesPendingPrefill
+171/191 Test  #95: ChatJsonParserTest.NonStringTextReturnsError .....................................   Passed    0.01 sec
+        Start 172: RequestMetricsTest.DefaultRouteFinishKeepsReleasedPrefillUnchanged
+172/191 Test  #67: InstanceMetaInfoTest.ParseReturnsFalseOnMalformedJson ............................   Passed    0.01 sec
+        Start  11: LoadModelType.MissingConfigJsonReturnsNullopt
+173/191 Test   #7: SelectChatTemplateKind.DeepseekV4SelectsCppTemplate ..............................   Passed    0.01 sec
+        Start  92: ChatJsonParserTest.PreservesImageChatForPrefill
+174/191 Test #171: RequestMetricsTest.DefaultRouteFinishReleasesPendingPrefill ......................   Passed    0.01 sec
+        Start 191: TokenizerPoolTest.KeepsDifferentModelsIsolatedOnTheSameThread
+175/191 Test #172: RequestMetricsTest.DefaultRouteFinishKeepsReleasedPrefillUnchanged ...............   Passed    0.01 sec
+        Start  10: LoadModelType.ReadsModelTypeFromConfigJson
+176/191 Test  #11: LoadModelType.MissingConfigJsonReturnsNullopt ....................................   Passed    0.01 sec
+        Start  85: ChatJsonParserTest.MultipleMessagesMixedContent
+177/191 Test  #92: ChatJsonParserTest.PreservesImageChatForPrefill ..................................   Passed    0.01 sec
+        Start  84: ChatJsonParserTest.MultipleTextItemsUseNewline
+178/191 Test #191: TokenizerPoolTest.KeepsDifferentModelsIsolatedOnTheSameThread ....................   Passed    0.01 sec
+        Start  78: ChatJsonParserTest.PreservesExplicitZeroTemperature
+179/191 Test  #10: LoadModelType.ReadsModelTypeFromConfigJson .......................................   Passed    0.01 sec
+        Start  80: ChatJsonParserTest.MapsReasoningEffortWhenTemplateKwargsIsNull
+180/191 Test  #85: ChatJsonParserTest.MultipleMessagesMixedContent ..................................   Passed    0.01 sec
+        Start  83: ChatJsonParserTest.SingleTextItemCombined
+181/191 Test  #84: ChatJsonParserTest.MultipleTextItemsUseNewline ...................................   Passed    0.01 sec
+        Start  79: ChatJsonParserTest.MapsReasoningEffortToTemplateKwargs
+182/191 Test  #78: ChatJsonParserTest.PreservesExplicitZeroTemperature ..............................   Passed    0.01 sec
+        Start  87: ChatJsonParserTest.PreservesOtherFields
+183/191 Test  #80: ChatJsonParserTest.MapsReasoningEffortWhenTemplateKwargsIsNull ...................   Passed    0.01 sec
+        Start  77: ChatJsonParserTest.DefaultsNullTemperatureToOne
+184/191 Test  #83: ChatJsonParserTest.SingleTextItemCombined ........................................   Passed    0.01 sec
+        Start  82: ChatJsonParserTest.TopLevelReasoningEffortOverridesTemplateKwarg
+185/191 Test  #79: ChatJsonParserTest.MapsReasoningEffortToTemplateKwargs ...........................   Passed    0.01 sec
+        Start  81: ChatJsonParserTest.MergesReasoningEffortIntoTemplateKwargs
+186/191 Test  #87: ChatJsonParserTest.PreservesOtherFields ..........................................   Passed    0.01 sec
+187/191 Test  #77: ChatJsonParserTest.DefaultsNullTemperatureToOne ..................................   Passed    0.01 sec
+        Start  86: ChatJsonParserTest.EmptyArrayBecomesEmptyString
+        Start   9: SelectChatTemplateKind.MissingModelTypeFallsBackToJinja
+188/191 Test  #82: ChatJsonParserTest.TopLevelReasoningEffortOverridesTemplateKwarg .................   Passed    0.01 sec
+189/191 Test  #81: ChatJsonParserTest.MergesReasoningEffortIntoTemplateKwargs .......................   Passed    0.01 sec
+190/191 Test  #86: ChatJsonParserTest.EmptyArrayBecomesEmptyString ..................................   Passed    0.01 sec
+191/191 Test   #9: SelectChatTemplateKind.MissingModelTypeFallsBackToJinja ..........................   Passed    0.01 sec
+
+100% tests passed, 0 tests failed out of 191
+
+Total Test time (real) =   2.23 sec

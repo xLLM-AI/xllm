@@ -1,0 +1,534 @@
+{
+  "_copyright": "Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.",
+  "description": "Unmodified HTTP records from the failed DEFAULT capture. Performance measurements are omitted because these responses failed validation. Full original report retained in the task artifacts.",
+  "original_report_sha256": "0f74a93145452d3c18b94536e86b651d51640c1ad313ebfe563ab8e78b3613fd",
+  "source_revision": "74862f74587f8ccb7bb799b12d3f1853f0962d55",
+  "binaries": {
+    "/dev/shm/service-migration-m0/service-build/tests/service_migration_baseline": {
+      "bytes": 3043800,
+      "sha256": "3079d390dbe76172eeaa403a8f1cae61ea9163d3f2cc423db54aa5d8666eed5d"
+    },
+    "/opt/service-migration-m0/venv/lib/python3.12/site-packages/xllm/xllm": {
+      "bytes": 576179272,
+      "sha256": "d3c1d72b1471297bf0b516f5a90bc7dc531d7a7601fad90dac22be5b2fe85e6c"
+    },
+    "/dev/shm/service-migration-m0/service-build/xllm_service/xllm_master_serving": {
+      "bytes": 102598272,
+      "sha256": "d70f2fdf2f4d8cea832bf6c502b213be4abf4bebc5389db52bfedc52a6471410"
+    }
+  },
+  "run": {
+    "namespace": "service-migration-m0-20261211",
+    "environment_overrides": {
+      "ASCEND_RT_VISIBLE_DEVICES": "1",
+      "LD_PRELOAD": "libtcmalloc.so.4",
+      "OMP_NUM_THREADS": "4",
+      "MKL_NUM_THREADS": "4",
+      "TOKENIZERS_PARALLELISM": "false",
+      "RAYON_NUM_THREADS": "4",
+      "HCCL_IF_BASE_PORT": "44500"
+    },
+    "commands": {
+      "etcd": [
+        "/usr/local/bin/etcd",
+        "--name=m0",
+        "--data-dir=/opt/service-migration-m0/etcd-data",
+        "--listen-client-urls=http://127.0.0.1:19379",
+        "--advertise-client-urls=http://127.0.0.1:19379",
+        "--listen-peer-urls=http://127.0.0.1:19380",
+        "--initial-advertise-peer-urls=http://127.0.0.1:19380",
+        "--initial-cluster=m0=http://127.0.0.1:19380",
+        "--log-level=error"
+      ],
+      "service": [
+        "/dev/shm/service-migration-m0/service-build/xllm_service/xllm_master_serving",
+        "--etcd_addr=127.0.0.1:19379",
+        "--etcd_namespace=service-migration-m0-20261211",
+        "--http_server_port=19888",
+        "--rpc_server_port=19889",
+        "--num_threads=4",
+        "--http_server_num_threads=4",
+        "--rpc_server_num_threads=4",
+        "--max_concurrency=16",
+        "--load_balance_policy=RR",
+        "--tokenizer_path=/opt/service-migration-m0/models/Qwen3-8B"
+      ],
+      "engine": [
+        "/opt/service-migration-m0/venv/bin/xllm",
+        "serve",
+        "/opt/service-migration-m0/models/Qwen3-8B",
+        "--model_id=Qwen3-8B",
+        "--host=0.0.0.0",
+        "--port=19000",
+        "--nnodes=1",
+        "--master_node_addr=127.0.0.1:19482",
+        "--backend=llm",
+        "--model_impl=native",
+        "--communication_backend=hccl",
+        "--enable_service_routing=true",
+        "--instance_role=DEFAULT",
+        "--etcd_addr=127.0.0.1:19379",
+        "--etcd_namespace=service-migration-m0-20261211",
+        "--max_cache_size=2147483648",
+        "--max_memory_utilization=0.7",
+        "--max_tokens_per_batch=2048",
+        "--max_tokens_per_chunk_for_prefill=1024",
+        "--max_seqs_per_batch=4",
+        "--enable_graph=false",
+        "--enable_schedule_overlap=false",
+        "--enable_prefix_cache=false",
+        "--reasoning_parser=qwen3",
+        "--tool_call_parser=qwen3"
+      ],
+      "capture": [
+        "/opt/service-migration-m0/venv/bin/python",
+        "/home/xu/xllm-worktrees/service-migration-m0/xllm-service/tests/capture_migration_baseline.py",
+        "--model-path",
+        "/opt/service-migration-m0/models/Qwen3-8B",
+        "--model-id",
+        "Qwen3-8B",
+        "--probe",
+        "/dev/shm/service-migration-m0/service-build/tests/service_migration_baseline",
+        "--engine-binary",
+        "/opt/service-migration-m0/venv/lib/python3.12/site-packages/xllm/xllm",
+        "--service-binary",
+        "/dev/shm/service-migration-m0/service-build/xllm_service/xllm_master_serving",
+        "--engine-url",
+        "http://127.0.0.1:19001",
+        "--service-url",
+        "http://127.0.0.1:19888",
+        "--run-manifest",
+        "/opt/service-migration-m0/run-default.json",
+        "--process-pid",
+        "95000",
+        "--process-pid",
+        "95001",
+        "--samples",
+        "16",
+        "--concurrency",
+        "2",
+        "--warmup",
+        "2",
+        "--output",
+        "/opt/service-migration-m0/capture-validated",
+        "--process-pid",
+        "91479"
+      ],
+      "engine_direct": [
+        "/opt/service-migration-m0/venv/bin/xllm",
+        "serve",
+        "/opt/service-migration-m0/models/Qwen3-8B",
+        "--model_id=Qwen3-8B",
+        "--host=0.0.0.0",
+        "--port=19001",
+        "--nnodes=1",
+        "--master_node_addr=127.0.0.1:19483",
+        "--backend=llm",
+        "--model_impl=native",
+        "--communication_backend=hccl",
+        "--enable_service_routing=false",
+        "--instance_role=DEFAULT",
+        "--max_cache_size=2147483648",
+        "--max_memory_utilization=0.7",
+        "--max_tokens_per_batch=2048",
+        "--max_tokens_per_chunk_for_prefill=1024",
+        "--max_seqs_per_batch=4",
+        "--enable_graph=false",
+        "--enable_schedule_overlap=false",
+        "--enable_prefix_cache=false",
+        "--reasoning_parser=qwen3",
+        "--tool_call_parser=qwen3"
+      ]
+    },
+    "pids": {
+      "etcd": 57888,
+      "service": 95001,
+      "engine": 95000,
+      "engine_direct": 91479
+    },
+    "engine_models": {
+      "data": [
+        {
+          "created": 1797002713,
+          "id": "Qwen3-8B",
+          "max_model_len": 40960,
+          "object": "model",
+          "owned_by": "xllm",
+          "parent": null,
+          "permission": [
+            {
+              "allow_create_engine": false,
+              "allow_fine_tuning": false,
+              "allow_logprobs": true,
+              "allow_sampling": true,
+              "allow_search_indices": false,
+              "allow_view": true,
+              "created": 1797002713,
+              "group": null,
+              "id": "modelperm-8K4CdCAS5Xek5vF6ifBFc6",
+              "is_blocking": false,
+              "object": "model_permission",
+              "organization": "*"
+            }
+          ],
+          "root": "/opt/service-migration-m0/models/Qwen3-8B"
+        }
+      ],
+      "object": "list"
+    },
+    "service_models": {
+      "object": "list",
+      "data": [
+        {
+          "id": "Qwen3-8B",
+          "created": 1797002713,
+          "object": "model",
+          "owned_by": "xllm",
+          "root": "/opt/service-migration-m0/models/Qwen3-8B",
+          "max_model_len": 40960
+        }
+      ]
+    },
+    "direct_environment_overrides": {
+      "ASCEND_RT_VISIBLE_DEVICES": "2",
+      "HCCL_IF_BASE_PORT": "44600"
+    },
+    "direct_started_at_unix": 1797002945.329752,
+    "routed_restart_at_unix": 1797003068.85021,
+    "readiness_s_initial": {
+      "engine": 56.04917493276298,
+      "service": 58.05405564978719
+    },
+    "observed_final_ready_at_unix": 1797003154.3769627,
+    "engine_binary_build_revision": "be818328d",
+    "service_binary_build_revision": "99d50ccb9",
+    "capture_revision": "74862f74587f8ccb7bb799b12d3f1853f0962d55"
+  },
+  "http": [
+    {
+      "target": "service",
+      "name": "chat",
+      "request": {
+        "model": "Qwen3-8B",
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a concise assistant."
+          },
+          {
+            "role": "user",
+            "content": "Reply with exactly: baseline ready"
+          }
+        ],
+        "temperature": 0,
+        "max_tokens": 32,
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      },
+      "failures": [
+        "expected HTTP 200, got 500",
+        "missing JSON error envelope"
+      ],
+      "status": 500,
+      "content_type": "text/plain",
+      "body": "[192.168.0.135:19888]Engine output is missing structured chat_output; upgrade xLLM and configure tool_call_parser/reasoning_parser on the engine",
+      "raw": "[192.168.0.135:19888]Engine output is missing structured chat_output; upgrade xLLM and configure tool_call_parser/reasoning_parser on the engine",
+      "usage": {},
+      "latency_ms": 98.10191998258233,
+      "ttft_ms": null,
+      "observed_tpot_ms": null
+    },
+    {
+      "target": "service",
+      "name": "chat_stream",
+      "request": {
+        "model": "Qwen3-8B",
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a concise assistant."
+          },
+          {
+            "role": "user",
+            "content": "Reply with exactly: baseline ready"
+          }
+        ],
+        "temperature": 0,
+        "max_tokens": 32,
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        },
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        }
+      },
+      "failures": [
+        "missing expected generated text: baseline ready",
+        "missing OpenAI [DONE]",
+        "stream contains no content delta",
+        "stream contains no requested usage"
+      ],
+      "status": 200,
+      "content_type": "text/event-stream",
+      "body": [],
+      "raw": "Engine output is missing structured chat_output; upgrade xLLM and configure tool_call_parser/reasoning_parser on the engine",
+      "usage": {},
+      "latency_ms": 36.87007864937186,
+      "ttft_ms": null,
+      "observed_tpot_ms": null
+    },
+    {
+      "target": "service",
+      "name": "reasoning",
+      "request": {
+        "model": "Qwen3-8B",
+        "messages": [
+          {
+            "role": "user",
+            "content": "What is 7 times 8? Think briefly."
+          }
+        ],
+        "temperature": 0,
+        "max_tokens": 32,
+        "chat_template_kwargs": {
+          "enable_thinking": true
+        }
+      },
+      "failures": [
+        "expected HTTP 200, got 500",
+        "missing JSON error envelope"
+      ],
+      "status": 500,
+      "content_type": "text/plain",
+      "body": "[192.168.0.135:19888]Engine output is missing structured chat_output; upgrade xLLM and configure tool_call_parser/reasoning_parser on the engine",
+      "raw": "[192.168.0.135:19888]Engine output is missing structured chat_output; upgrade xLLM and configure tool_call_parser/reasoning_parser on the engine",
+      "usage": {},
+      "latency_ms": 862.1646710671484,
+      "ttft_ms": null,
+      "observed_tpot_ms": null
+    },
+    {
+      "target": "service",
+      "name": "tool_call",
+      "request": {
+        "model": "Qwen3-8B",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Use get_weather to look up the weather in Paris."
+          }
+        ],
+        "temperature": 0,
+        "max_tokens": 96,
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        },
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Get the weather for a city.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "city": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "city"
+                ]
+              }
+            }
+          }
+        ],
+        "tool_choice": "required"
+      },
+      "failures": [
+        "expected HTTP 200, got 500",
+        "missing JSON error envelope"
+      ],
+      "status": 500,
+      "content_type": "text/plain",
+      "body": "[192.168.0.135:19888]Engine output is missing structured chat_output; upgrade xLLM and configure tool_call_parser/reasoning_parser on the engine",
+      "raw": "[192.168.0.135:19888]Engine output is missing structured chat_output; upgrade xLLM and configure tool_call_parser/reasoning_parser on the engine",
+      "usage": {},
+      "latency_ms": 531.6436770372093,
+      "ttft_ms": null,
+      "observed_tpot_ms": null
+    },
+    {
+      "target": "service",
+      "name": "completion",
+      "request": {
+        "model": "Qwen3-8B",
+        "prompt": "The capital of France is",
+        "temperature": 0,
+        "max_tokens": 16
+      },
+      "failures": [],
+      "status": 200,
+      "content_type": "application/json; charset=utf-8",
+      "body": {
+        "id": "cmpl-9223816205494475215-iYWLFzH2djkEmTbBsdSeyi",
+        "object": "text_completion",
+        "created": 1797003188,
+        "model": "Qwen3-8B",
+        "choices": [
+          {
+            "index": 0,
+            "text": " Paris. The capital of Italy is Rome. The capital of Spain is Madrid.",
+            "finish_reason": "length"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 5,
+          "completion_tokens": 16,
+          "total_tokens": 21,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      },
+      "raw": "{\"id\":\"cmpl-9223816205494475215-iYWLFzH2djkEmTbBsdSeyi\",\"object\":\"text_completion\",\"created\":1797003188,\"model\":\"Qwen3-8B\",\"choices\":[{\"index\":0,\"text\":\" Paris. The capital of Italy is Rome. The capital of Spain is Madrid.\",\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":16,\"total_tokens\":21,\"prompt_tokens_details\":{\"cached_tokens\":0}}}",
+      "usage": {
+        "prompt_tokens": 5,
+        "completion_tokens": 16,
+        "total_tokens": 21,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      },
+      "latency_ms": 416.00843612104654,
+      "ttft_ms": null,
+      "observed_tpot_ms": null
+    },
+    {
+      "target": "service",
+      "name": "anthropic",
+      "request": {
+        "model": "Qwen3-8B",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Reply with exactly: baseline ready"
+          }
+        ],
+        "temperature": 0,
+        "max_tokens": 64
+      },
+      "failures": [
+        "expected HTTP 200, got 500",
+        "missing JSON error envelope"
+      ],
+      "status": 500,
+      "content_type": "text/plain",
+      "body": "[192.168.0.135:19888]Engine output is missing structured chat_output; upgrade xLLM and configure tool_call_parser/reasoning_parser on the engine",
+      "raw": "[192.168.0.135:19888]Engine output is missing structured chat_output; upgrade xLLM and configure tool_call_parser/reasoning_parser on the engine",
+      "usage": {},
+      "latency_ms": 1610.1434379816055,
+      "ttft_ms": null,
+      "observed_tpot_ms": null
+    },
+    {
+      "target": "service",
+      "name": "anthropic_stream",
+      "request": {
+        "model": "Qwen3-8B",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Reply with exactly: baseline ready"
+          }
+        ],
+        "temperature": 0,
+        "max_tokens": 64,
+        "stream": true
+      },
+      "failures": [
+        "missing Anthropic message_stop",
+        "stream contains no content delta"
+      ],
+      "status": 200,
+      "content_type": "text/event-stream",
+      "body": [],
+      "raw": "Engine output is missing structured chat_output; upgrade xLLM and configure tool_call_parser/reasoning_parser on the engine",
+      "usage": {},
+      "latency_ms": 36.563627887517214,
+      "ttft_ms": null,
+      "observed_tpot_ms": null
+    },
+    {
+      "target": "service",
+      "name": "invalid_temperature",
+      "request": {
+        "model": "Qwen3-8B",
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a concise assistant."
+          },
+          {
+            "role": "user",
+            "content": "Reply with exactly: baseline ready"
+          }
+        ],
+        "temperature": -1,
+        "max_tokens": 32,
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      },
+      "failures": [],
+      "status": 400,
+      "content_type": "application/json",
+      "body": {
+        "error": {
+          "code": 400,
+          "message": "temperature must be finite and non-negative",
+          "param": null,
+          "type": "invalid_request_error"
+        }
+      },
+      "raw": "{\"error\":{\"code\":400,\"message\":\"temperature must be finite and non-negative\",\"param\":null,\"type\":\"invalid_request_error\"}}",
+      "usage": {},
+      "latency_ms": 2.1550199016928673,
+      "ttft_ms": null,
+      "observed_tpot_ms": null
+    },
+    {
+      "target": "service",
+      "name": "invalid_content",
+      "request": {
+        "model": "Qwen3-8B",
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text"
+              }
+            ]
+          }
+        ],
+        "temperature": 0,
+        "max_tokens": 32,
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      },
+      "failures": [],
+      "status": 500,
+      "content_type": "text/plain",
+      "body": "[192.168.0.135:19888]Missing or invalid 'text' field in content item.",
+      "raw": "[192.168.0.135:19888]Missing or invalid 'text' field in content item.",
+      "usage": {},
+      "latency_ms": 0.5693631246685982,
+      "ttft_ms": null,
+      "observed_tpot_ms": null
+    }
+  ]
+}

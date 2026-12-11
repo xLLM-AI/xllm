@@ -1,0 +1,116 @@
+{
+  "packages": {
+    "torch": "2.10.0+cpu",
+    "torch-npu": "2.10.0.post7",
+    "transformers": "5.23.0",
+    "tokenizers": "0.23.3",
+    "triton": "3.5.0",
+    "tilelang": "0.1.4+ubuntu.24.3.cann910"
+  },
+  "platform": {
+    "system": "Linux",
+    "node": "bms-20054712-003",
+    "release": "5.15.0-25-generic",
+    "version": "#25-Ubuntu SMP Wed Mar 30 15:57:31 UTC 2022",
+    "machine": "aarch64",
+    "processor": "aarch64"
+  },
+  "tools": {
+    "cmake": "cmake version 3.31.12",
+    "gcc": "gcc (GCC) 12.3.1 (openEuler 12.3.1-110.oe2403sp4)",
+    "rustc": "rustc 1.96.0 (ac68faa20 2026-05-25) (built from a source tarball)",
+    "cargo": "cargo 1.96.0 (30a34c682 2026-05-25) (built from a source tarball)",
+    "clang-format": "clang-format version 20.1.6",
+    "etcd": "etcd Version: 3.6.1"
+  },
+  "vcpkg_status_sha256": "e849a823c65231ff423a37d01a7af7c786a4c95417c8b2ca17c7e83ae097e3e8",
+  "service_cargo_sha256": "ffe4a8f2a6a6c8542cb675120561a7549e2b9e2b03fcdbe5c08fedd66bf06ab1",
+  "installed_package": {
+    "root": "/opt/service-migration-m0/venv/lib/python3.12/site-packages/xllm",
+    "headers": 938,
+    "cmake_configs": [
+      "lib/cmake/XLLMNative/XLLMNativeConfig.cmake"
+    ],
+    "wheels": {
+      "xllm_npu_torch2_10_0-0.12.0-cp312-cp312-linux_aarch64.whl": {
+        "bytes": 250500736,
+        "sha256": "b927ff426f378cdba75bdc6d58516429529e33735d36c47fe96c2ac2eca9a0af"
+      }
+    },
+    "skip_export": true
+  },
+  "lockfiles": {
+    "service_cargo.lock": {
+      "bytes": 20722,
+      "sha256": "ffe4a8f2a6a6c8542cb675120561a7549e2b9e2b03fcdbe5c08fedd66bf06ab1"
+    },
+    "engine_cargo.lock": {
+      "bytes": 20747,
+      "sha256": "92873b9514925b2fc5944d9733b6ed0521cbfd9dbd6a5e8942902a01662242a0"
+    }
+  },
+  "engine_build": {
+    "command": [
+      "/opt/service-migration-m0/venv/bin/python",
+      "setup.py",
+      "install",
+      "--device",
+      "npu",
+      "--tilelang-jobs",
+      "8"
+    ],
+    "started_at_unix": 1797001529.3424666,
+    "elapsed_s": 1123.8204114437103,
+    "exit_code": 0,
+    "glog_cache_sha256": "8a83bf982f37bb70825df71a9709fa90ea9f4447fb3c099e1d720a439d88bad6",
+    "overrides": {
+      "ASCEND_RT_VISIBLE_DEVICES": "1",
+      "ASCEND_COMPUTE_UNIT": "ascend910b",
+      "MAX_JOBS": "32",
+      "OPS_CPU_NUMBER": "32",
+      "SKIP_EXPORT": "1",
+      "TMPDIR": "/opt/service-migration-m0/tmp",
+      "CMAKE_ARGS": "-DVCPKG_MANIFEST_INSTALL=OFF -DVCPKG_INSTALLED_DIR=/opt/xllm-unified-forward-input-build/cmake.linux-aarch64-cpython-312/vcpkg_installed"
+    },
+    "timing_note": "Successful resumed install only, after nine AOT families and kernel binding compiled in earlier attempts; not a cold build."
+  },
+  "service_build": {
+    "revision": "99d50ccb9",
+    "type": "Release",
+    "USE_ASCEND": false,
+    "tests": 191,
+    "test_elapsed_s": 2.23,
+    "timing_note": "Initial timestamp files correspond to a failed configuration attempt and are excluded. Successful repeat measurement is incremental; no cold clean-build timing is claimed.",
+    "successful_repeat_build": {
+      "elapsed_s": 0.11943969829007983,
+      "exit_code": 0,
+      "kind": "incremental, all requested targets already built",
+      "command": [
+        "cmake",
+        "--build",
+        "/dev/shm/service-migration-m0/service-build",
+        "--target",
+        "xllm_master_serving",
+        "service_migration_baseline",
+        "tests/all",
+        "--parallel",
+        "8"
+      ]
+    }
+  },
+  "runtime": {
+    "cann": "9.3.0.P256",
+    "atb_abi": "cxx_abi_1",
+    "torch_cxx11_abi": true,
+    "npu_driver": "26.1.1",
+    "protobuf": "3.21.12",
+    "shared_machine": true,
+    "other_npus_occupied": [
+      0,
+      4,
+      5,
+      6,
+      7
+    ]
+  }
+}

@@ -5,7 +5,8 @@
 M0 freezes observable behavior before extracting the shared SDK. It does not
 replace the tokenizer, template renderer, scheduler, or transport. The first
 recorded model is Qwen3-8B; real SentencePiece/Tiktoken models, DeepSeek V4,
-multimodal inference, and disaggregated P/D inference need separate captures.
+and multimodal inference need separate captures. The Qwen3-8B record includes
+direct HTTP and gateway P/D inference.
 Existing unit tests cover their supported protocol/template boundaries, but are
 not substitutes for those model captures.
 
@@ -35,9 +36,12 @@ exercises typed OpenAI/Anthropic adapters and the live engine.
 ## Start isolated processes
 
 Use a fresh etcd data directory, unused ports, and a unique namespace. Start
-service with the model's tokenizer directory, then start an engine with the same
-model ID and `--enable_service_routing=true --instance_role=DEFAULT`. Start a
-second engine with `--enable_service_routing=false` on a separate idle NPU and
+service with the model's tokenizer directory, then start Prefill and Decode
+engines with the same model ID, `--enable_service_routing=true`,
+`--enable_disagg_pd=true`, `--instance_role=PREFILL` / `DECODE`, and the explicit
+P/D ports and transfer settings from the run manifest. Use the repository's
+disaggregated P/D guide for the deployment flow. Start a third engine with
+`--enable_service_routing=false` on a separate idle NPU and
 port for direct HTTP capture. Service-routing mode sends results through the
 gateway callback channel, so its HTTP endpoint cannot be the direct baseline.
 Pass the direct instance URL as `--engine-url`. See the
@@ -111,6 +115,13 @@ P/D routing message to every request. The engine correctly rejects routed
 requests outside P/D mode. M0 now attaches routing only when the scheduler has
 selected a Decode route, for completion, chat and Anthropic requests. Client
 routing fields are cleared before applying the scheduler's decision.
+
+DEFAULT mode still has an independent existing limitation: its engine path does
+not attach the structured chat output formatter required by the current gateway.
+Completion works, but chat and Anthropic requests fail with missing `chat_output`,
+even with both parsers configured. The validation record retains this failed
+capture explicitly. The passing gateway baseline uses P/D, where the Decode
+formatter is installed. Do not claim passing DEFAULT chat coverage from it.
 
 The invalid-content fixture records a separate existing boundary difference:
 gateway JSON normalization uses bRPC `SetFailed`, while the engine has structured
