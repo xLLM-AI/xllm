@@ -23,6 +23,10 @@ NC="\033[0m" # No Color
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 GOVER="$(sed -n 's/^GOVER=["\x27]*\([0-9.]*\).*/\1/p' "${REPO_ROOT}/third_party/Mooncake/dependencies.sh")"
+GOVER=$(printf '%s\n' "$GOVER"; \
+    sed -n -E 's/^(go |toolchain go)([0-9]+\.[0-9]+\.[0-9]+)$/\2/p' \
+        "${REPO_ROOT}/third_party/Mooncake/mooncake-common/etcd/go.mod")
+GOVER=$(printf '%s\n' "$GOVER" | sort -V | tail -n 1)
 GO_INSTALL_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/xllm/go${GOVER}"
 
 print_section() {
