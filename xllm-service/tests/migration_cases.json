@@ -188,7 +188,8 @@
           "enable_thinking": true
         }
       },
-      "expected_status": 200
+      "expected_status": 200,
+      "expected_reasoning": true
     },
     {
       "name": "tool_call",
@@ -228,7 +229,13 @@
         ],
         "tool_choice": "required"
       },
-      "expected_status": 200
+      "expected_status": 200,
+      "expected_tool": {
+        "name": "get_weather",
+        "arguments": {
+          "city": "Paris"
+        }
+      }
     },
     {
       "name": "completion",

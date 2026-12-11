@@ -147,6 +147,19 @@ def _check_response(case: dict[str, Any], result: dict[str, Any], target: str) -
         return failures + ["expected a JSON object or SSE events"]
     if "expected_text" in case and case["expected_text"] not in _response_text(body):
         failures.append(f"missing expected generated text: {case['expected_text']}")
+    if case.get("expected_reasoning") and not any(
+        choice.get("message", {}).get("reasoning") or choice.get("message", {}).get("reasoning_content")
+        for choice in body.get("choices", [])
+    ):
+        failures.append("missing reasoning output")
+    if "expected_tool" in case:
+        calls = [call for choice in body.get("choices", []) for call in choice.get("message", {}).get("tool_calls", [])]
+        if not any(
+            call.get("function", {}).get("name") == case["expected_tool"]["name"]
+            and json.loads(call["function"]["arguments"]) == case["expected_tool"]["arguments"]
+            for call in calls
+        ):
+            failures.append("missing expected tool call and arguments")
     if case["request"].get("stream"):
         if not isinstance(body, list):
             return failures + ["expected SSE events"]
@@ -157,6 +170,8 @@ def _check_response(case: dict[str, Any], result: dict[str, Any], target: str) -
             failures.append("missing OpenAI [DONE]")
         if result["ttft_ms"] is None:
             failures.append("stream contains no content delta")
+        if case["request"].get("stream_options", {}).get("include_usage") and not result["usage"]:
+            failures.append("stream contains no requested usage")
     elif case["path"] == "/v1/messages":
         if not body.get("content") or "usage" not in body:
             failures.append("missing Anthropic content or usage")
