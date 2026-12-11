@@ -21,18 +21,6 @@ namespace xllm {
 namespace layer {
 namespace {
 
-bool is_full_attention_layer(const ModelArgs& model_args, int32_t layer_id) {
-  auto layer_types = model_args.layer_types();
-  if (layer_types.empty()) {
-    int32_t interval = model_args.full_attention_interval();
-    return (layer_id + 1) % interval == 0;
-  }
-  if (layer_id >= 0 && layer_id < static_cast<int32_t>(layer_types.size())) {
-    return layer_types[layer_id] == "full_attention";
-  }
-  return true;
-}
-
 bool is_moe_layer(const ModelArgs& model_args, int32_t layer_id) {
   const auto& mlp_only_layers = model_args.mlp_only_layers();
   return std::count(mlp_only_layers.begin(), mlp_only_layers.end(), layer_id) ==

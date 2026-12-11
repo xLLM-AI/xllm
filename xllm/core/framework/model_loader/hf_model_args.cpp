@@ -21,6 +21,7 @@ limitations under the License.
 #include <cmath>
 #include <optional>
 #include <regex>
+#include <utility>
 #include <vector>
 
 #include "core/framework/model/model_args.h"
@@ -37,6 +38,55 @@ namespace {
 
 constexpr int64_t kCompressedBits4 = 4;
 constexpr int64_t kCompressedBits8 = 8;
+
+bool resolve_attention_layer_types(ModelArgs& args) {
+  auto& layer_types = args.layer_types();
+  const int64_t num_layers = args.n_layers();
+  const std::string& model_type = args.model_type();
+  const bool qwen = is_qwen3_5_target_model_type(model_type) ||
+                    is_qwen3_5_mtp_model_type(model_type) ||
+                    model_type == "qwen3_next";
+  if (layer_types.empty()) {
+    if (num_layers > 0 && (qwen || args.full_attention_interval() > 1)) {
+      std::vector<std::string> resolved;
+      resolved.reserve(static_cast<size_t>(num_layers));
+      for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
+        resolved.emplace_back(is_linear_attention_layer(args, layer_id)
+                                  ? "linear_attention"
+                                  : "full_attention");
+      }
+      layer_types = std::move(resolved);
+    }
+    return true;
+  }
+  if (static_cast<int64_t>(layer_types.size()) != num_layers) {
+    LOG(ERROR) << "layer_types for " << model_type << " must contain "
+               << num_layers << " entries, got " << layer_types.size();
+    return false;
+  }
+
+  const bool glm = is_glm5_next_target_model_type(model_type) ||
+                   model_type == "glm5_next_mtp";
+  for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
+    std::string& label = layer_types[layer_id];
+    const auto kind = parse_attention_layer_kind(label);
+    if (!kind || (label == "rwkv7" && model_type != "rwkv7")) {
+      LOG(ERROR) << "Unsupported layer_types entry for " << model_type
+                 << " at layer " << layer_id << ": " << label;
+      return false;
+    }
+    // Native decoders classify paged aliases alike. Python decoders expect
+    // the model's canonical label when selecting the attention implementation.
+    if (*kind == AttentionLayerKind::FULL) {
+      if (glm) {
+        label = "deepseek_sparse_attention";
+      } else if (qwen) {
+        label = "full_attention";
+      }
+    }
+  }
+  return true;
+}
 
 std::optional<int64_t> supported_compressed_bits(const nlohmann::json& bits) {
   const double numeric = bits.get<double>();
@@ -443,6 +493,9 @@ bool load_hf_model_args(const std::filesystem::path& model_weights_path,
   if (!model_args_loader(reader, args)) {
     LOG(ERROR) << "Failed to load model args for model type "
                << resolved_model_type;
+    return false;
+  }
+  if (!resolve_attention_layer_types(*args)) {
     return false;
   }
   if (has_linear_attention_layers(*args) &&

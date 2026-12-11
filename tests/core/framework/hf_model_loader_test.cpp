@@ -219,6 +219,49 @@ TEST_F(HFModelLoaderBackendTest, ValidatesResolvedLinearAttentionHeadDims) {
       load_hf_model_args(model_path_, /*backend=*/"llm", &invalid_value));
 }
 
+TEST_F(HFModelLoaderBackendTest, ResolvesCompleteAttentionLayerTypes) {
+  const auto config_path = model_path_ / "config.json";
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse(config_path.string()));
+  auto& config = reader.mutable_data();
+  auto& text_config = config.at("text_config");
+  text_config.erase("layer_types");
+  text_config["full_attention_interval"] = 2;
+  std::ofstream(config_path) << config;
+
+  ModelArgs implicit;
+  ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &implicit));
+  EXPECT_EQ(implicit.layer_types(),
+            (std::vector<std::string>{"linear_attention", "full_attention"}));
+
+  text_config["layer_types"] = {"attention", "linear_attention"};
+  std::ofstream(config_path) << config;
+  ModelArgs explicit_types;
+  ASSERT_TRUE(
+      load_hf_model_args(model_path_, /*backend=*/"llm", &explicit_types));
+  EXPECT_EQ(explicit_types.layer_types(),
+            (std::vector<std::string>{"full_attention", "linear_attention"}));
+}
+
+TEST_F(HFModelLoaderBackendTest, RejectsInvalidAttentionLayerTypes) {
+  const auto config_path = model_path_ / "config.json";
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse(config_path.string()));
+  auto& config = reader.mutable_data();
+  auto& text_config = config.at("text_config");
+  for (const std::vector<std::string>& layer_types :
+       {std::vector<std::string>{"full_attention"},
+        std::vector<std::string>{
+            "full_attention", "linear_attention", "full_attention"},
+        std::vector<std::string>{"full_attention", "liner_attention"}}) {
+    SCOPED_TRACE(nlohmann::json(layer_types).dump());
+    text_config["layer_types"] = layer_types;
+    std::ofstream(config_path) << config;
+    ModelArgs args;
+    EXPECT_FALSE(load_hf_model_args(model_path_, /*backend=*/"llm", &args));
+  }
+}
+
 TEST_F(HFModelLoaderBackendTest, VlmBackendKeepsTextOnlyCheckpointTextOnly) {
   std::ofstream(model_path_ / "config.json") << R"json({
     "architectures": ["Qwen3_5ForCausalLM"],
@@ -413,6 +456,27 @@ TEST(HFModelLoaderTest, Eagle3DraftVocabSizeWinsOverFullVocab) {
 #endif
 
 #if defined(USE_NPU)
+TEST_F(HFModelLoaderBackendTest, ResolvesGlmPagedAttentionLabels) {
+  std::ofstream(model_path_ / "config.json") << R"json({
+    "model_type": "glm5_next",
+    "text_config": {
+      "num_hidden_layers": 4,
+      "layer_types": [
+        "linear_attention", "attention",
+        "deepseek_sparse_attention", "full_attention"
+      ],
+      "linear_attn_config": {"num_heads": 4, "head_dim": 128}
+    }
+  })json";
+  ModelArgs args;
+  ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &args));
+  EXPECT_EQ(args.layer_types(),
+            (std::vector<std::string>{"linear_attention",
+                                      "deepseek_sparse_attention",
+                                      "deepseek_sparse_attention",
+                                      "deepseek_sparse_attention"}));
+}
+
 TEST_F(HFModelLoaderBackendTest,
        Glm5NextAppendedMtpMatchesExportedCacheLayout) {
   const auto adapt_args =

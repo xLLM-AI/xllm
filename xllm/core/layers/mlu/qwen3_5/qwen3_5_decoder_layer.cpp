@@ -57,22 +57,7 @@ Qwen3_5DecoderLayerImpl::Qwen3_5DecoderLayerImpl(const ModelContext& context,
         << "Qwen3.5 MoE only support deep ep all2all when dp_size == ep_size";
   }
 
-  auto layer_types = model_args.layer_types();
-  if (layer_types.empty()) {
-    int32_t interval = model_args.full_attention_interval();
-    for (int32_t i = 0; i < model_args.n_layers(); i++) {
-      layer_types.push_back((i + 1) % interval == 0 ? "full_attention"
-                                                    : "linear_attention");
-    }
-  }
-
-  if (layer_id >= 0 && layer_id < static_cast<int32_t>(layer_types.size())) {
-    layer_type_ = layer_types[layer_id];
-  } else {
-    layer_type_ = "full_attention";
-  }
-
-  if (layer_type_ == "linear_attention") {
+  if (is_linear_attention_layer(model_args, layer_id)) {
     linear_attention_ = register_module(
         "linear_attn",
         Qwen3_5GatedDeltaNet(model_args, quant_args, parallel_args_, options));
@@ -121,7 +106,7 @@ Qwen3_5DecoderLayerImpl::Qwen3_5DecoderLayerImpl(const ModelContext& context,
 }
 
 void Qwen3_5DecoderLayerImpl::load_state_dict(const StateDict& state_dict) {
-  if (layer_type_ == "linear_attention") {
+  if (linear_attention_) {
     linear_attention_->load_state_dict(
         state_dict.get_dict_with_prefix("linear_attn."));
   } else {

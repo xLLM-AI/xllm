@@ -117,6 +117,13 @@ void adapt_mtp_args(ModelArgs& args, [[maybe_unused]] bool is_python_model) {
   if (args.n_layers() != num_draft_layers) {
     args.mtp_start_layer_idx(args.n_layers()).n_layers(num_draft_layers);
   }
+  if (is_qwen3_5_mtp_model_type(args.model_type()) &&
+      (has_linear_attention_layers(args) ||
+       args.layer_types().size() != static_cast<size_t>(num_draft_layers))) {
+    args.layer_types(
+        std::vector<std::string>(num_draft_layers, /*value=*/"full_attention"));
+    args.full_attention_interval(/*value=*/1);
+  }
   const auto& index_topk_pattern = args.index_topk_pattern();
   if (num_draft_layers < num_layers &&
       index_topk_pattern.size() == static_cast<size_t>(num_layers)) {

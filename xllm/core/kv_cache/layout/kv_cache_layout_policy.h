@@ -15,17 +15,9 @@ limitations under the License.
 
 #pragma once
 
-#include <cstdint>
 #include <string>
-#include <vector>
 
 namespace xllm {
-
-// for qwen3.5
-bool is_linear_attention_layer(
-    int64_t layer_idx,
-    int64_t full_attention_interval,
-    const std::vector<std::string>& layer_types = {});
 
 // Whether NPU KV cache should use FRACTAL_NZ layout for a model type.
 bool use_npu_nz_kv_cache_layout(const std::string& model_type);

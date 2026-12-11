@@ -35,6 +35,7 @@ limitations under the License.
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
+#include "core/kv_cache/storage/kv_cache_create_options.h"
 #include "core/kv_cache/storage/kv_tensor_allocator.h"
 #include "core/platform/platform.h"
 #include "core/util/scope_guard.h"
@@ -2770,6 +2771,42 @@ TEST(KVCacheEstimationTest, StorageBoundaryKeepsUnmigratedRecurrentGeometry) {
   EXPECT_EQ(context.kv_head_count, args.n_kv_heads().value_or(args.n_heads()));
   EXPECT_EQ(context.linear_ssm_checkpoint_stride, 3);
   EXPECT_EQ(layout.fingerprint(), "unmigrated_hybrid:4:4:16:0");
+}
+
+TEST(KVCacheEstimationTest, SharesExplicitAttentionLayerOwnershipWithStorage) {
+  ModelArgs args = make_linear_attention_args();
+  args.model_type("glm5_next")
+      .layer_types({"linear_attention",
+                    "attention",
+                    "deepseek_sparse_attention",
+                    "full_attention"});
+  const auto capacity =
+      estimate_kv_cache_capacity(args, make_linear_attention_options());
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  const auto storage = ModelCacheLayout::for_storage(args, options);
+  const KVCacheCreateOptions create_options(storage);
+
+  EXPECT_EQ(capacity.num_full_attention_layers(), 3);
+  EXPECT_EQ(capacity.num_linear_attention_layers(), 1);
+  EXPECT_EQ(capacity.model_layout()->full_layers(),
+            (std::vector<int32_t>{1, 2, 3}));
+  EXPECT_EQ(storage.full_layers(), (std::vector<int32_t>{1, 2, 3}));
+  EXPECT_EQ(create_options.linear_layer_ids(), (std::vector<int32_t>{0}));
+}
+
+TEST(ModelCacheLayoutTest, TreatsRwkvLayersAsRecurrentWithNoInterval) {
+  ModelArgs args = make_linear_attention_args();
+  args.model_type("rwkv7").full_attention_interval(1).layer_types(
+      {"rwkv7", "rwkv7", "rwkv7", "rwkv7"});
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  const ModelCacheLayout layout(args, options);
+  const auto storage = ModelCacheLayout::for_storage(args, options);
+  EXPECT_TRUE(layout.full_layers().empty());
+  EXPECT_TRUE(storage.full_layers().empty());
+  EXPECT_EQ(layout.linear_layers(), (std::vector<int32_t>{0, 1, 2, 3}));
+  EXPECT_EQ(storage.linear_layers(), layout.linear_layers());
 }
 
 #if defined(USE_NPU)

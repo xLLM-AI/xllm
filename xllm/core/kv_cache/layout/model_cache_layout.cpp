@@ -353,12 +353,7 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
   indexer_cache_enabled_layers_ = resolve_indexer_cache_enabled_layers(args);
   const auto& indexer_mask = indexer_cache_enabled_layers_;
   for (int32_t layer = 0; layer < num_layers_; ++layer) {
-    const bool linear =
-        geometry_only
-            ? is_linear_attention_layer(
-                  layer, args.full_attention_interval(), args.layer_types())
-            : !is_full_attention_layer(args, layer);
-    if (linear) {
+    if (is_linear_attention_layer(args, layer)) {
       linear_layers_.emplace_back(layer);
       continue;
     }
