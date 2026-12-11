@@ -166,7 +166,7 @@ ENV VCPKG_DEFAULT_TRIPLET="arm64-linux" \
     VCPKG_OVERLAY_TRIPLETS="/vcpkg/triplets/community" \
     VCPKG_FORCE_SYSTEM_BINARIES=1 \
     VCPKG_BINARY_SOURCES="clear;files,/opt/xllm/vcpkg-cache,read;default,readwrite"
-ENV PATH=/opt/xllm/go/bin:${PATH} \
+ENV PATH=/usr/local/go/bin:${PATH} \
     GOTOOLCHAIN=local \
     GOPROXY=https://goproxy.cn,https://goproxy.io,direct
 

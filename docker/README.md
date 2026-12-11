@@ -123,7 +123,7 @@ Ascend's `MSGPACK_CXX_VERSION` and `CLI11_VERSION` build arguments select the
 header releases when those headers are unavailable.
 
 Go follows `GOVER` in the pinned `third_party/Mooncake/dependencies.sh`
-(currently 1.26.10). Ascend development images install it under `/opt/xllm/go`
+(currently 1.26.10). Ascend development images upgrade `/usr/local/go` in place
 and put its `bin` directory first on PATH. Mooncake fetches
 its pinned yalantinglibs dependency during CMake configuration. BuildKit mounts
 the Mooncake sources only during installation.
