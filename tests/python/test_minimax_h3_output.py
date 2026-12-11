@@ -211,7 +211,7 @@ def test_tp4_ffn_token_order(distributed_world: None, monkeypatch: pytest.Monkey
 
 
 def test_h3_long_row_mean_square_matches_eager(distributed_world: None) -> None:
-    from xllm_kernel.ops.normalization._triton.indexed_adaln import h3_residual_mean_square
+    from xllm_kernel.ops.normalization._triton.indexed_adaln import minimax_h3_residual_mean_square
 
     # Cover both production lengths and both residual paths across the four ranks.
     rank = dist.get_rank()
@@ -227,7 +227,7 @@ def test_h3_long_row_mean_square_matches_eager(distributed_world: None) -> None:
         gate = params[:, 2] if rank % 4 >= 2 else None
         branch = torch.randn_like(hidden) if gate is not None else None
         expected_hidden = hidden if gate is None else hidden + gate[indices] * branch
-        residual, means = h3_residual_mean_square(hidden, indices, gate, branch)
+        residual, means = minimax_h3_residual_mean_square(hidden, indices, gate, branch)
         assert torch.equal(residual, expected_hidden)
         expected_means = expected_hidden.float().square().mean(-1).squeeze(0)
         assert torch.equal(means, expected_means)

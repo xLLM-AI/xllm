@@ -12,7 +12,7 @@ def round_to_bf16(values: tl.tensor) -> tl.tensor:
 
 
 @triton.jit
-def _h3_residual_mean_square_kernel(
+def _minimax_h3_residual_mean_square_kernel(
     hidden: tl.tensor,
     residual: tl.tensor,
     means: tl.tensor,
@@ -42,13 +42,13 @@ def _h3_residual_mean_square_kernel(
     tl.store(means + row, tl.sum(lanes, axis=0) * (1.0 / 5376))
 
 
-def h3_residual_mean_square(
+def minimax_h3_residual_mean_square(
     hidden: torch.Tensor, indices: torch.Tensor, gate: torch.Tensor | None, branch: torch.Tensor | None
 ) -> tuple[torch.Tensor, torch.Tensor]:
     tokens = hidden.size(1)
     residual = hidden.new_empty(hidden.shape) if gate is not None else hidden
     means = hidden.new_empty((tokens,), dtype=torch.float32)
-    _h3_residual_mean_square_kernel[(tokens,)](
+    _minimax_h3_residual_mean_square_kernel[(tokens,)](
         hidden,
         residual,
         means,

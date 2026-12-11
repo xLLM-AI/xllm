@@ -29,7 +29,7 @@ if current_platform.is_npu():
         WAN_LAYER_NORM_MODULATION_CONTRACT,
         WAN_RMS_NORM_CONTRACT,
     )
-    from xllm_kernel.ops.normalization._triton.indexed_adaln import h3_residual_mean_square, round_to_bf16
+    from xllm_kernel.ops.normalization._triton.indexed_adaln import minimax_h3_residual_mean_square, round_to_bf16
     from xllm_kernel.ops.normalization._triton.wan_gated_residual import wan_gated_residual
     from xllm_kernel.ops.normalization._triton.wan_layer_norm_modulation import wan_layer_norm_modulation
 
@@ -288,7 +288,7 @@ if current_platform.is_npu():
             and tokens in (35072, 37760)
             and torch.npu.get_device_name(hidden.device).startswith("Ascend910B")
         ):
-            residual, means = h3_residual_mean_square(hidden, indices, gate, branch)
+            residual, means = minimax_h3_residual_mean_square(hidden, indices, gate, branch)
         else:
             squares = torch.empty((tokens, width), dtype=torch.float32, device=hidden.device)
             residual = _residual_and_squares(hidden, indices, gate=gate, branch=branch, squares=squares)
