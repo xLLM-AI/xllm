@@ -34,7 +34,6 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
-#include "core/framework/model_loader/dit_model_discovery.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/platform/platform.h"
 #include "llm/py_causal_lm.h"
@@ -539,84 +538,6 @@ bool ModelRegistry::has_dit_model_factory(const std::string& name) {
   }
   return it->second.dit_model_factory != nullptr;
 }
-
-namespace util {
-
-namespace {
-
-std::string try_resolve_from_component_key(const std::string& key) {
-  if (key.empty()) {
-    return {};
-  }
-  if (ModelRegistry::has_dit_model_factory(key)) {
-    return key;
-  }
-
-  auto try_prefix = [](const std::string& prefix) -> std::string {
-    if (ModelRegistry::has_dit_model_factory(prefix)) {
-      return prefix;
-    }
-    for (const char* suffix : {"_dlm", "_dit", "_diffusion", "_model"}) {
-      const std::string candidate = prefix + suffix;
-      if (ModelRegistry::has_dit_model_factory(candidate)) {
-        return candidate;
-      }
-    }
-    return {};
-  };
-
-  if (key.size() > 4 && key.substr(key.size() - 4) == "_dit") {
-    if (std::string resolved = try_prefix(key.substr(0, key.size() - 4));
-        !resolved.empty()) {
-      return resolved;
-    }
-  }
-  if (key.size() > 4 && key.substr(key.size() - 4) == "_vae") {
-    if (std::string resolved = try_prefix(key.substr(0, key.size() - 4));
-        !resolved.empty()) {
-      return resolved;
-    }
-  }
-  return {};
-}
-
-}  // namespace
-
-std::string resolve_dit_pipeline_type(
-    const std::vector<DitDiscoveredComponent>& components) {
-  if (components.empty()) {
-    return {};
-  }
-
-  for (const auto& component : components) {
-    if (std::string resolved =
-            try_resolve_from_component_key(component.component_type);
-        !resolved.empty()) {
-      return resolved;
-    }
-    if (component.name != component.component_type) {
-      if (std::string resolved = try_resolve_from_component_key(component.name);
-          !resolved.empty()) {
-        return resolved;
-      }
-    }
-  }
-
-  std::string component_summary;
-  for (const auto& component : components) {
-    if (!component_summary.empty()) {
-      component_summary += "; ";
-    }
-    component_summary +=
-        component.name + " (model_type=" + component.component_type + ")";
-  }
-  LOG(FATAL) << "Unable to resolve a registered DiT pipeline type from "
-                "discovered components: "
-             << component_summary;
-  return {};
-}
-
-}  // namespace util
 
 void ModelRegistry::register_graph_kv_capacity(const std::string& name,
                                                GraphKVCapacityAdapter adapter) {

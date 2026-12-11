@@ -28,31 +28,12 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "core/framework/model_loader/dit_model_discovery.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 #include "core/framework/tokenizer/tokenizer_factory.h"
 #include "core/util/json_reader.h"
 #include "models/model_registry.h"
 
 namespace xllm {
-namespace util {
-
-std::optional<DitModelLayout> discover_dit_model_layout(
-    const std::filesystem::path& model_path) {
-  auto components = discover_dit_components(model_path);
-  if (!components.has_value()) {
-    return std::nullopt;
-  }
-  DitModelLayout layout;
-  layout.components = std::move(*components);
-  layout.pipeline_type = resolve_dit_pipeline_type(layout.components);
-  if (layout.pipeline_type.empty()) {
-    return std::nullopt;
-  }
-  return layout;
-}
-
-}  // namespace util
 
 DiTFolderLoader::DiTFolderLoader(const std::string& folder_path,
                                  const std::string& component_name,
@@ -562,23 +543,8 @@ DiTModelLoader::DiTModelLoader(const std::string& model_root_path)
     // Read model_type from config.json and register the root as "model".
     std::filesystem::path config_json_path = root_path / "config.json";
     if (!std::filesystem::exists(config_json_path)) {
-      if (auto layout = util::discover_dit_model_layout(root_path)) {
-        for (const auto& component : layout->components) {
-          name_to_loader_[component.name] =
-              std::make_unique<DiTFolderLoader>(component.path.string(),
-                                                component.name,
-                                                component.component_type);
-          LOG(INFO) << "DiTModelLoader: auto-discovered component '"
-                    << component.name << "' with model_type='"
-                    << component.component_type << "'";
-        }
-        set_model_type(layout->pipeline_type);
-        LOG(INFO) << "DiTModelLoader: matched registered model type '"
-                  << layout->pipeline_type << "' from component layout";
-        return;
-      }
       LOG(FATAL) << "DiTModelLoader: neither model_index.json nor config.json "
-                    "found, and no component subdirectories discovered in: "
+                    "found in: "
                  << model_root_path_;
     }
     JsonReader cfg_reader;

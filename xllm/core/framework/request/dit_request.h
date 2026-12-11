@@ -47,8 +47,6 @@ class DiTRequest : public RequestBase {
   void handle_forward_output(torch::Tensor output,
                              torch::Tensor audio_output = torch::Tensor());
 
-  void handle_forward_text_output(const std::string& text);
-
   const DiTRequestOutput generate_output();
 
   void log_statistic(double total_latency);
@@ -69,7 +67,6 @@ class DiTRequest : public RequestBase {
   std::vector<DiTGenerationOutput> generate_image_outputs() const;
   std::vector<DiTGenerationOutput> generate_video_outputs() const;
   std::vector<DiTGenerationOutput> generate_audio_outputs() const;
-  std::vector<DiTGenerationOutput> generate_text_outputs() const;
 
   DiTRequestState state_;
   DiTForwardOutput output_;

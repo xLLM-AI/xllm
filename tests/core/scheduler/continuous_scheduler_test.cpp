@@ -871,7 +871,7 @@ TEST(DiTAsyncResponseProcessorTest, ResponseWorkersUseExplicitThreadCount) {
           gate->wait_until_released();
           return true;
         },
-        DiTRequestKind::kText);
+        DiTRequestKind::kImage);
     auto request = std::make_shared<DiTRequest>(std::to_string(i),
                                                 /*x_request_id=*/"",
                                                 /*x_request_time=*/"",

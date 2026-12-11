@@ -76,18 +76,5 @@ TEST(DiTRequestTest, GeneratesAudioOutputByRequestKind) {
   EXPECT_TRUE(output.outputs[0].video.empty());
 }
 
-TEST(DiTRequestTest, GeneratesTextOutputByRequestKind) {
-  DiTRequest request = create_request(DiTRequestKind::kText);
-  request.handle_forward_text_output("generated text");
-
-  DiTRequestOutput output = request.generate_output();
-
-  ASSERT_EQ(output.outputs.size(), 1u);
-  EXPECT_EQ(output.outputs[0].text, "generated text");
-  EXPECT_TRUE(output.outputs[0].image.empty());
-  EXPECT_TRUE(output.outputs[0].video.empty());
-  EXPECT_TRUE(output.outputs[0].audio.empty());
-}
-
 }  // namespace
 }  // namespace xllm

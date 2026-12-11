@@ -50,17 +50,6 @@ bool DiTGenerationParams::to_proto(
   proto_params->set_boundary_ratio(boundary_ratio);
   proto_params->set_flow_shift(flow_shift);
   proto_params->set_num_videos_per_prompt(num_videos_per_prompt);
-  // Text diffusion params
-  if (max_new_tokens > 0) {
-    proto_params->set_max_new_tokens(max_new_tokens);
-  }
-  if (diffusion_steps > 0) {
-    proto_params->set_diffusion_steps(diffusion_steps);
-  }
-  proto_params->set_temperature(temperature);
-  proto_params->set_top_k(top_k);
-  proto_params->set_top_p(top_p);
-  proto_params->set_repetition_penalty(repetition_penalty);
   proto_params->set_audio_duration_frames(audio_duration_frames);
   proto_params->set_audio_steps(audio_steps);
   proto_params->set_audio_guidance_method(audio_guidance_method);
@@ -101,25 +90,6 @@ bool DiTGenerationParams::from_proto(
   decoded_params.boundary_ratio = proto_params.boundary_ratio();
   decoded_params.flow_shift = proto_params.flow_shift();
   decoded_params.num_videos_per_prompt = proto_params.num_videos_per_prompt();
-  // Text diffusion params
-  if (proto_params.has_max_new_tokens()) {
-    decoded_params.max_new_tokens = proto_params.max_new_tokens();
-  }
-  if (proto_params.has_diffusion_steps()) {
-    decoded_params.diffusion_steps = proto_params.diffusion_steps();
-  }
-  if (proto_params.has_temperature()) {
-    decoded_params.temperature = proto_params.temperature();
-  }
-  if (proto_params.has_top_k()) {
-    decoded_params.top_k = proto_params.top_k();
-  }
-  if (proto_params.has_top_p()) {
-    decoded_params.top_p = proto_params.top_p();
-  }
-  if (proto_params.has_repetition_penalty()) {
-    decoded_params.repetition_penalty = proto_params.repetition_penalty();
-  }
   if (proto_params.has_audio_duration_frames()) {
     decoded_params.audio_duration_frames = proto_params.audio_duration_frames();
   }

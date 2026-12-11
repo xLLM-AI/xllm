@@ -52,7 +52,6 @@ constexpr const char* kApiServiceRoutes =
     "v1/audio/generation => AudioGenerationHttp,"
     "v1/audio/transcriptions => AudioTranscriptionHttp,"
     "v1/audio/translations => AudioTranslationHttp,"
-    "v1/text/generation => TextGenerationHttp,"
     "v1/video/generation => VideoGenerationHttp,"
     "v1/rerank => RerankHttp,"
     "v1/messages => AnthropicMessagesHttp,"

@@ -115,7 +115,7 @@ class WanI2VPipeline:
             self._pipeline.set_progress_bar_config(disable=True)
 
     @torch.no_grad()
-    def forward(self, batch: Mapping[str, Any]) -> tuple[list[torch.Tensor], list[torch.Tensor], list[str]]:
+    def forward(self, batch: Mapping[str, Any]) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         generation = batch["generation_params"]
         tensors = {name: tensor for name, tensor, _ in batch["tensor_sources"]}
         # The worker batches decoded RGB8 media as BCHW. CLIP's processor expects
@@ -185,13 +185,13 @@ class WanI2VPipeline:
                 self._cache_runtimes[branch].end_request()
 
         if not self._is_driver:
-            return [], [], []
+            return [], []
         mean = latents.new_tensor(pipeline.vae.config.latents_mean).view(1, -1, 1, 1, 1)
         std = latents.new_tensor(pipeline.vae.config.latents_std).view(1, -1, 1, 1, 1)
         video = pipeline.vae.decode(latents * std + mean, return_dict=False)[0]
         video = video.float().mul_(0.5).add_(0.5).clamp_(0, 1).mul_(255).to(torch.uint8)
         # The native video encoder consumes B,F,C,H,W RGB8 tensors.
-        return [video.permute(0, 2, 1, 3, 4).contiguous()], [], []
+        return [video.permute(0, 2, 1, 3, 4).contiguous()], []
 
     def _begin_cache_request(self, generation: Mapping[str, Any], steps: int, do_cfg: bool) -> None:
         transformer = self._pipeline.transformer

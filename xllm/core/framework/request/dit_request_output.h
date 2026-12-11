@@ -40,9 +40,6 @@ struct DiTGenerationOutput {
   // the generated audio as raw WAV bytes (audio models only).
   std::string audio;
 
-  // the generated text for text diffusion models.
-  std::string text;
-
   // the height of the generated image/video.
   int32_t height;
 

@@ -162,18 +162,12 @@ void DiTRequest::handle_forward_output(torch::Tensor output,
       break;
     case DiTRequestKind::kAudio:
       break;
-    case DiTRequestKind::kText:
-      LOG(FATAL) << "Text request must not contain tensor output";
   }
   output_.tensors = torch::chunk(output, static_cast<int32_t>(output_count));
   if (audio_output.defined()) {
     output_.audio_tensors = torch::chunk(
         audio_output, static_cast<int32_t>(output_.tensors.size()));
   }
-}
-
-void DiTRequest::handle_forward_text_output(const std::string& text) {
-  output_.text_output.push_back(text);
 }
 
 std::vector<DiTGenerationOutput> DiTRequest::generate_image_outputs() const {
@@ -255,19 +249,6 @@ std::vector<DiTGenerationOutput> DiTRequest::generate_audio_outputs() const {
   return {std::move(output)};
 }
 
-std::vector<DiTGenerationOutput> DiTRequest::generate_text_outputs() const {
-  const DiTGenerationParams& params = state_.generation_params();
-  std::vector<DiTGenerationOutput> outputs;
-  outputs.reserve(output_.text_output.size());
-  for (size_t index = 0; index < output_.text_output.size(); ++index) {
-    DiTGenerationOutput output;
-    fill_output_identity(output, index, params);
-    output.text = output_.text_output[index];
-    outputs.emplace_back(std::move(output));
-  }
-  return outputs;
-}
-
 const DiTRequestOutput DiTRequest::generate_output() {
   DiTRequestOutput output;
   output.request_id = request_id_;
@@ -285,9 +266,6 @@ const DiTRequestOutput DiTRequest::generate_output() {
       break;
     case DiTRequestKind::kAudio:
       output.outputs = generate_audio_outputs();
-      break;
-    case DiTRequestKind::kText:
-      output.outputs = generate_text_outputs();
       break;
   }
   return output;

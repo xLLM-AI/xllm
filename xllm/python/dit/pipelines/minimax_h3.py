@@ -331,7 +331,7 @@ class MiniMaxH3Pipeline:
         else:
             raise ValueError(f"Unknown MiniMax-H3 component: {name}")
 
-    def forward(self, batch: Mapping[str, Any]) -> tuple[list[torch.Tensor], list[torch.Tensor], list[str]]:
+    def forward(self, batch: Mapping[str, Any]) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         if self._task_type == "fl2va" and (batch["batch_size"] != 1 or batch["media_sources"]):
             raise ValueError("MiniMax-H3 T2VA requires one prompt and no reference media")
         if self._task_type == "ref2va" and batch["batch_size"] != 1:
@@ -353,9 +353,9 @@ class MiniMaxH3Pipeline:
             media_sources=batch["media_sources"],
         )
         if output is None:
-            return [], [], []
+            return [], []
         video, audio = output
-        return [video], [audio], []
+        return [video], [audio]
 
     def _video_geometry(self, height: int, width: int, frames: int) -> _VideoGeometry:
         config = self._video_decoder.config

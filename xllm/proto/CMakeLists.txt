@@ -24,7 +24,6 @@ proto_library(
     image_generation.proto
     audio_generation.proto
     audio_transcription.proto
-    text_generation.proto
     video_generation.proto
     mooncake_transfer_engine.proto
     anthropic.proto

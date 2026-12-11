@@ -39,13 +39,6 @@ namespace xllm {
 
 class Options;
 
-namespace util {
-struct DitDiscoveredComponent;
-
-std::string resolve_dit_pipeline_type(
-    const std::vector<DitDiscoveredComponent>& components);
-}  // namespace util
-
 using CausalLMFactory =
     std::function<std::unique_ptr<CausalLM>(const ModelContext& context)>;
 

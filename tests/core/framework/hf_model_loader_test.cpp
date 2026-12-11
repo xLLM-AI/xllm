@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
+#include "core/framework/model_loader/dit_model_loader.h"
 #include "core/framework/model_loader/hf_model_args.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/model_loader/model_loader.h"
@@ -92,6 +93,19 @@ class HFModelLoaderBackendTest : public ::testing::Test {
 
   std::filesystem::path model_path_;
 };
+
+TEST_F(HFModelLoaderBackendTest, LoadsIndexedDiffusionModelWithoutRootConfig) {
+  std::filesystem::remove(model_path_ / "config.json");
+  std::ofstream(model_path_ / "model_index.json") << R"json({
+    "_class_name": "MiniMaxH3ModularPipeline",
+    "_diffusers_version": "0.36.0.dev0"
+  })json";
+
+  EXPECT_EQ(get_model_backend(model_path_), "dit");
+  EXPECT_EQ(get_model_type(model_path_), "MiniMaxH3ModularPipeline");
+  DiTModelLoader loader(model_path_.string());
+  EXPECT_EQ(loader.get_model_type(), "MiniMaxH3ModularPipeline");
+}
 
 TEST_F(HFModelLoaderBackendTest, ReadsSpeculatorsCaptureLayerBoundaries) {
   const auto config_path = model_path_ / "config.json";

@@ -194,8 +194,6 @@ bool DiTForwardOutput::to_proto(proto::DiTForwardOutput* proto_output) const {
       return false;
     }
   }
-  encoded_output.mutable_text_output()->Add(text_output.begin(),
-                                            text_output.end());
   proto_output->Swap(&encoded_output);
   return true;
 }
@@ -222,8 +220,6 @@ bool DiTForwardOutput::from_proto(const proto::DiTForwardOutput& proto_output) {
     }
     decoded_output.audio_tensors.emplace_back(std::move(tensor));
   }
-  decoded_output.text_output.assign(proto_output.text_output().begin(),
-                                    proto_output.text_output().end());
   *this = std::move(decoded_output);
   return true;
 }

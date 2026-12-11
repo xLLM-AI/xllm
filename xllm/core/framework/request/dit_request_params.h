@@ -15,7 +15,6 @@
 #include "image_generation.pb.h"
 #include "request.h"
 #include "tensor.pb.h"
-#include "text_generation.pb.h"
 #include "video_generation.pb.h"
 namespace xllm {
 
@@ -38,9 +37,6 @@ struct DiTRequestParams {
                    const std::string& x_rid,
                    const std::string& x_rtime,
                    const BinaryPayload& request_payload = {});
-  DiTRequestParams(const proto::TextGenerationRequest& request,
-                   const std::string& x_rid,
-                   const std::string& x_rtime);
 
   bool verify_params(DiTOutputCallback callback) const;
 

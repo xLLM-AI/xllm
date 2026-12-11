@@ -828,7 +828,6 @@ void WorkerService::step_dit_model(const DiTForwardInput& input,
     audio_tensors.emplace_back(
         safe_to(tensor, torch::kCPU, /*non_blocking=*/true));
   }
-  cpu_output.dit_forward_output.text_output = output.text_output;
   stream_->synchronize();
 }
 

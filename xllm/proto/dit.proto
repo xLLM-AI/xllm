@@ -62,7 +62,8 @@ message DiTForwardInput {
 
 message DiTForwardOutput {
   TensorList tensors = 1;
-  repeated string text_output = 2;
+  reserved 2;
+  reserved "text_output";
   TensorList audio_tensors = 3;
 }
 
@@ -87,13 +88,9 @@ message DiTGenerationParams {
   float boundary_ratio = 17;
   float flow_shift = 18;
   uint32 num_videos_per_prompt = 19;
-  // Text diffusion parameters
-  optional int32 max_new_tokens = 20;
-  optional int32 diffusion_steps = 21;
-  optional float temperature = 22;
-  optional int32 top_k = 23;
-  optional float top_p = 24;
-  optional float repetition_penalty = 25;
+  reserved 20 to 25;
+  reserved "max_new_tokens", "diffusion_steps", "temperature", "top_k", "top_p",
+      "repetition_penalty";
   // Explicit flag: true when the client set seed (including seed=0).
   bool seed_is_set = 26;
   // Audio generation parameters (LongCat-AudioDiT).

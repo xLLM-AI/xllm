@@ -782,7 +782,7 @@ TEST(BatchPackedInputTest, NativeDomainsRejectUnsupportedPackedSchemas) {
 
   for (const auto& packed_input : packed_inputs) {
     ASSERT_GE(packed_input.payload().size(), 40u);
-    for (int32_t version : {0, 2, 4, 6, 127}) {
+    for (int32_t version : {0, 2, 4, 6, 16, 127}) {
       SCOPED_TRACE(version);
       std::string payload = packed_input.payload();
       payload[8] = static_cast<char>(version);
@@ -1324,12 +1324,6 @@ TEST(BatchPackedInputTest,
   params.seconds = 7;
   params.boundary_ratio = 0.8f;
   params.flow_shift = 1.25f;
-  params.max_new_tokens = 96;
-  params.diffusion_steps = 12;
-  params.temperature = 0.6f;
-  params.top_k = 32;
-  params.top_p = 0.85f;
-  params.repetition_penalty = 1.2f;
 
   proto::PackedForwardInput packed_input;
   ASSERT_TRUE(dit_input.to_packed_proto(&packed_input));

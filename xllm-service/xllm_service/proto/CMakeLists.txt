@@ -28,7 +28,6 @@ proto_library(
     ${XLLM_PROTO_DIR}/common.proto
     ${XLLM_PROTO_DIR}/completion.proto
     ${XLLM_PROTO_DIR}/sample.proto
-    ${XLLM_PROTO_DIR}/text_generation.proto
     ${XLLM_PROTO_DIR}/disagg_pd.proto
     ${XLLM_PROTO_DIR}/kv_cache.proto
     ${XLLM_PROTO_DIR}/model_memory_dist.proto

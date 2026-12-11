@@ -245,8 +245,9 @@ void expect_original_output(const RawForwardOutput& output) {
   ASSERT_EQ(output.outputs.size(), 1);
   ASSERT_EQ(output.outputs[0].tokens.size(), 1);
   EXPECT_EQ(output.outputs[0].tokens[0].id, 19);
-  EXPECT_EQ(output.dit_forward_output.text_output,
-            (std::vector<std::string>{"original"}));
+  ASSERT_EQ(output.dit_forward_output.audio_tensors.size(), 1);
+  EXPECT_TRUE(torch::equal(output.dit_forward_output.audio_tensors[0],
+                           torch::tensor({19.0f})));
 }
 
 RawForwardOutput original_output() {
@@ -255,7 +256,7 @@ RawForwardOutput original_output() {
   output.outputs.resize(1);
   output.outputs[0].tokens.resize(1);
   output.outputs[0].tokens[0].id = 19;
-  output.dit_forward_output.text_output = {"original"};
+  output.dit_forward_output.audio_tensors = {torch::tensor({19.0f})};
   return output;
 }
 
@@ -481,7 +482,9 @@ TEST(TransportCodecTest, InvalidMultimodalOutputEncodePreservesDestination) {
 
 TEST(TransportCodecTest, InvalidDiTOutputEncodePreservesDestination) {
   proto::DITForwardResponse destination;
-  destination.mutable_dit_forward_output()->add_text_output("original");
+  destination.mutable_dit_forward_output()
+      ->mutable_audio_tensors()
+      ->add_tensors();
   const std::string original = destination.SerializeAsString();
   ForwardOutput source;
   source.dit_forward_output.tensors = {torch::Tensor()};
@@ -821,10 +824,10 @@ TEST(TransportCodecTest, EmbeddingBatchThresholdKeepsSmallBatchesInline) {
   }
 }
 
-TEST(TransportCodecTest, DiTOutputRoundTripPreservesTensorAndTextPayloads) {
+TEST(TransportCodecTest, DiTOutputRoundTripPreservesTensorAndAudioPayloads) {
   ForwardOutput source;
   source.dit_forward_output.tensors = {torch::tensor({5.0f, 6.0f})};
-  source.dit_forward_output.text_output = {"generated"};
+  source.dit_forward_output.audio_tensors = {torch::tensor({5.0f})};
   proto::DITForwardResponse encoded;
   ASSERT_TRUE(encode_dit_output(source, &encoded));
   RawForwardOutput decoded;
@@ -833,8 +836,9 @@ TEST(TransportCodecTest, DiTOutputRoundTripPreservesTensorAndTextPayloads) {
   ASSERT_EQ(decoded.dit_forward_output.tensors.size(), 1);
   EXPECT_TRUE(torch::equal(decoded.dit_forward_output.tensors[0],
                            source.dit_forward_output.tensors[0]));
-  EXPECT_EQ(decoded.dit_forward_output.text_output,
-            (std::vector<std::string>{"generated"}));
+  ASSERT_EQ(decoded.dit_forward_output.audio_tensors.size(), 1);
+  EXPECT_TRUE(torch::equal(decoded.dit_forward_output.audio_tensors[0],
+                           torch::tensor({5.0f})));
   EXPECT_TRUE(decoded.outputs.empty());
 }
 
@@ -957,7 +961,7 @@ TEST(TransportCodecTest, EmbeddingOnlyOutputUsesPlaceholderToken) {
             (std::vector<float>{1.0f, 2.0f}));
 }
 
-TEST(TransportCodecTest, OutputReuseClearsFieldsAbsentFromTextOnlyResult) {
+TEST(TransportCodecTest, OutputReuseClearsFieldsAbsentFromAudioOnlyResult) {
   ForwardOutput first;
   first.sample_output.next_tokens = torch::tensor({7}, torch::kInt32);
   first.sample_output.mm_embeddings = {{torch::tensor({1.0f})}};
@@ -969,48 +973,35 @@ TEST(TransportCodecTest, OutputReuseClearsFieldsAbsentFromTextOnlyResult) {
   ASSERT_TRUE(decode_dit_output(encoded, decoded));
 
   ForwardOutput second;
-  second.dit_forward_output.text_output = {"text only"};
+  second.dit_forward_output.audio_tensors = {torch::tensor({3.0f})};
   ASSERT_TRUE(encode_dit_output(second, &encoded));
   ASSERT_TRUE(decode_dit_output(encoded, decoded));
   EXPECT_TRUE(decoded.outputs.empty());
   EXPECT_TRUE(decoded.json_object_errors.empty());
   EXPECT_TRUE(decoded.dit_forward_output.tensors.empty());
-  EXPECT_EQ(decoded.dit_forward_output.text_output,
-            (std::vector<std::string>{"text only"}));
+  ASSERT_EQ(decoded.dit_forward_output.audio_tensors.size(), 1);
+  EXPECT_TRUE(torch::equal(decoded.dit_forward_output.audio_tensors[0],
+                           torch::tensor({3.0f})));
 }
 
 TEST(TransportCodecTest, GenerationParamsEncodeReuseClearsUnsetOptionals) {
   DiTGenerationParams source;
   source.seed = 42;
   source.seed_is_set = true;
-  source.max_new_tokens = 16;
-  source.diffusion_steps = 4;
   proto::DiTGenerationParams encoded;
   ASSERT_TRUE(source.to_proto(&encoded));
   ASSERT_TRUE(encoded.has_seed());
-  ASSERT_TRUE(encoded.has_max_new_tokens());
-  ASSERT_TRUE(encoded.has_diffusion_steps());
 
   source.seed_is_set = false;
-  source.max_new_tokens = 0;
-  source.diffusion_steps = 0;
   ASSERT_TRUE(source.to_proto(&encoded));
   EXPECT_FALSE(encoded.has_seed());
   EXPECT_FALSE(encoded.seed_is_set());
-  EXPECT_FALSE(encoded.has_max_new_tokens());
-  EXPECT_FALSE(encoded.has_diffusion_steps());
 }
 
 TEST(TransportCodecTest, GenerationParamsDecodeReuseRestoresOptionalDefaults) {
   proto::DiTGenerationParams source;
   source.set_seed(42);
   source.set_seed_is_set(true);
-  source.set_max_new_tokens(16);
-  source.set_diffusion_steps(4);
-  source.set_temperature(0.25f);
-  source.set_top_k(7);
-  source.set_top_p(0.5f);
-  source.set_repetition_penalty(1.5f);
   source.set_audio_duration_frames(8);
   source.set_audio_steps(6);
   source.set_audio_guidance_method("test");
@@ -1025,12 +1016,6 @@ TEST(TransportCodecTest, GenerationParamsDecodeReuseRestoresOptionalDefaults) {
   const DiTGenerationParams defaults;
   EXPECT_FALSE(decoded.seed_is_set);
   EXPECT_EQ(decoded.seed, defaults.seed);
-  EXPECT_EQ(decoded.max_new_tokens, defaults.max_new_tokens);
-  EXPECT_EQ(decoded.diffusion_steps, defaults.diffusion_steps);
-  EXPECT_FLOAT_EQ(decoded.temperature, defaults.temperature);
-  EXPECT_EQ(decoded.top_k, defaults.top_k);
-  EXPECT_FLOAT_EQ(decoded.top_p, defaults.top_p);
-  EXPECT_FLOAT_EQ(decoded.repetition_penalty, defaults.repetition_penalty);
   EXPECT_EQ(decoded.audio_duration_frames, defaults.audio_duration_frames);
   EXPECT_EQ(decoded.audio_steps, defaults.audio_steps);
   EXPECT_EQ(decoded.audio_guidance_method, defaults.audio_guidance_method);

@@ -69,10 +69,6 @@ DiTForwardInput DiTForwardInputBuilder::build_forward_input() const {
   if (::xllm::DiTConfig::get_instance().dit_debug_print()) {
     LOG(INFO) << "DiT batch_size=" << requests_.size();
   }
-  if (requests_[0]->state().request_kind() == DiTRequestKind::kText) {
-    CHECK_EQ(requests_.size(), 1U)
-        << "Text diffusion generation supports batch_size=1 only.";
-  }
 
   DiTForwardInput input;
   DiTModelParams& model_params = input.model_params;

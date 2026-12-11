@@ -497,18 +497,6 @@ TEST_F(SharedMemoryOutputTest, EmptyTokenOutputClearsPreviousPayload) {
   EXPECT_EQ(output.prepared_token, -1);
 }
 
-TEST_F(SharedMemoryOutputTest, DiTPreservesTextOnlyOutput) {
-  DiTForwardOutput source;
-  source.text_output = {"diffusion text", ""};
-  ASSERT_TRUE(writer_->dit_output_write(source));
-
-  RawForwardOutput output;
-  ASSERT_TRUE(reader_->dit_output_read(output));
-  EXPECT_TRUE(output.outputs.empty());
-  EXPECT_TRUE(output.dit_forward_output.tensors.empty());
-  EXPECT_EQ(output.dit_forward_output.text_output, source.text_output);
-}
-
 TEST_F(SharedMemoryOutputTest, DiTPreservesAudioOnlyOutputAfterSourceMutation) {
   DiTForwardOutput source;
   source.audio_tensors = {torch::tensor({0.25f, -0.5f})};
@@ -517,7 +505,6 @@ TEST_F(SharedMemoryOutputTest, DiTPreservesAudioOnlyOutputAfterSourceMutation) {
   RawForwardOutput output;
   ASSERT_TRUE(reader_->dit_output_read(output));
   EXPECT_TRUE(output.dit_forward_output.tensors.empty());
-  EXPECT_TRUE(output.dit_forward_output.text_output.empty());
   ASSERT_EQ(output.dit_forward_output.audio_tensors.size(), 1);
   EXPECT_TRUE(torch::equal(output.dit_forward_output.audio_tensors[0],
                            torch::tensor({0.25f, -0.5f})));
@@ -554,12 +541,12 @@ TEST_F(SharedMemoryOutputTest, TokenReadsClearPreviousDiTData) {
   source.sample_output.next_tokens = torch::tensor({7}, torch::kInt32);
   ASSERT_TRUE(writer_->llm_output_write(source, {}));
   RawForwardOutput output;
-  output.dit_forward_output.text_output = {"old text"};
+  output.dit_forward_output.audio_tensors = {torch::tensor({4.0f})};
   output.dit_forward_output.tensors = {torch::ones({2})};
 
   output.json_object_errors = {{"old", "old error"}};
   ASSERT_TRUE(reader_->llm_output_read(output));
-  EXPECT_TRUE(output.dit_forward_output.text_output.empty());
+  EXPECT_TRUE(output.dit_forward_output.audio_tensors.empty());
   EXPECT_TRUE(output.dit_forward_output.tensors.empty());
 
   EXPECT_TRUE(output.json_object_errors.empty());
@@ -567,7 +554,6 @@ TEST_F(SharedMemoryOutputTest, TokenReadsClearPreviousDiTData) {
 
 TEST_F(SharedMemoryOutputTest, EmptyDiTReadClearsPreviousOutput) {
   DiTForwardOutput source;
-  source.text_output = {"first output"};
   source.tensors = {torch::ones({2})};
   source.audio_tensors = {torch::ones({3})};
   ASSERT_TRUE(writer_->dit_output_write(source));
@@ -576,7 +562,6 @@ TEST_F(SharedMemoryOutputTest, EmptyDiTReadClearsPreviousOutput) {
   ASSERT_FALSE(output.dit_forward_output.tensors.empty());
   ASSERT_TRUE(writer_->dit_output_write(DiTForwardOutput()));
   ASSERT_TRUE(reader_->dit_output_read(output));
-  EXPECT_TRUE(output.dit_forward_output.text_output.empty());
   EXPECT_TRUE(output.dit_forward_output.tensors.empty());
   EXPECT_TRUE(output.dit_forward_output.audio_tensors.empty());
 }
@@ -587,14 +572,12 @@ TEST_F(SharedMemoryOutputTest, DiTTensorsSurviveOverwriteAndSegmentRelease) {
   DiTForwardOutput source;
   source.tensors = {expected};
   source.audio_tensors = {expected_audio};
-  source.text_output = {"first"};
   ASSERT_TRUE(writer_->dit_output_write(source));
   RawForwardOutput output;
   ASSERT_TRUE(reader_->dit_output_read(output));
   ASSERT_EQ(output.dit_forward_output.tensors.size(), 1);
   source.tensors = {torch::zeros({3})};
   source.audio_tensors = {torch::zeros({2})};
-  source.text_output = {"other"};
   ASSERT_TRUE(writer_->dit_output_write(source));
   reader_.reset();
   writer_.reset();
@@ -602,8 +585,6 @@ TEST_F(SharedMemoryOutputTest, DiTTensorsSurviveOverwriteAndSegmentRelease) {
   ASSERT_EQ(output.dit_forward_output.audio_tensors.size(), 1);
   EXPECT_TRUE(
       torch::equal(output.dit_forward_output.audio_tensors[0], expected_audio));
-  EXPECT_EQ(output.dit_forward_output.text_output,
-            (std::vector<std::string>{"first"}));
 }
 
 TEST_F(SharedMemoryOutputTest, VlmTensorsSurviveSubsequentOutputWrites) {
@@ -622,13 +603,14 @@ TEST_F(SharedMemoryOutputTest, VlmTensorsSurviveSubsequentOutputWrites) {
 
 TEST_F(SharedMemoryOutputTest, OverflowDiTWritePreservesPublishedOutput) {
   DiTForwardOutput valid;
-  valid.text_output = {"first"};
+  valid.audio_tensors = {torch::tensor({1.0f})};
   ASSERT_TRUE(writer_->dit_output_write(valid));
   const uint64_t version = published_version();
   const std::string published(static_cast<const char*>(writer_->base_address()),
                               kSegmentBytes);
   DiTForwardOutput overflow;
-  overflow.text_output = {std::string(kSegmentBytes, 'x')};
+  overflow.tensors = {
+      torch::ones({static_cast<int64_t>(kSegmentBytes)}, torch::kFloat32)};
   EXPECT_FALSE(writer_->dit_output_write(overflow));
   overflow = DiTForwardOutput();
   overflow.audio_tensors = {
@@ -639,7 +621,9 @@ TEST_F(SharedMemoryOutputTest, OverflowDiTWritePreservesPublishedOutput) {
   EXPECT_EQ(published_version(), version);
   RawForwardOutput output;
   ASSERT_TRUE(reader_->dit_output_read(output));
-  EXPECT_EQ(output.dit_forward_output.text_output, valid.text_output);
+  ASSERT_EQ(output.dit_forward_output.audio_tensors.size(), 1);
+  EXPECT_TRUE(torch::equal(output.dit_forward_output.audio_tensors[0],
+                           valid.audio_tensors[0]));
 }
 
 TEST_F(SharedMemoryOutputTest, InvalidDiTTensorDoesNotPublishOutput) {
@@ -666,26 +650,27 @@ TEST_F(SharedMemoryOutputTest, MalformedAudioTensorSizeFailsWithoutMutation) {
   DiTForwardOutput source;
   source.audio_tensors = {torch::ones({2})};
   ASSERT_TRUE(writer_->dit_output_write(source));
-  // Empty image/text vectors precede the audio vector and its tensor header.
+  // The empty image vector precedes the audio vector and its tensor header.
   constexpr size_t kAudioTensorBytesOffset =
       sizeof(ControlMetadata) + 3 * sizeof(uint64_t) + sizeof(int64_t) +
-      sizeof(bool) + 2 * sizeof(int32_t) + 2 * sizeof(uint64_t) +
-      sizeof(int64_t) + sizeof(int8_t);
+      sizeof(bool) + 2 * sizeof(int32_t) + sizeof(uint64_t) + sizeof(int64_t) +
+      sizeof(int8_t);
   const uint64_t invalid_bytes = kSegmentBytes;
   std::memcpy(
       static_cast<char*>(writer_->base_address()) + kAudioTensorBytesOffset,
       &invalid_bytes,
       sizeof(invalid_bytes));
   RawForwardOutput output;
-  output.dit_forward_output.text_output = {"previous"};
+  output.dit_forward_output.audio_tensors = {torch::tensor({9.0f})};
   EXPECT_FALSE(reader_->dit_output_read(output));
-  EXPECT_EQ(output.dit_forward_output.text_output,
-            (std::vector<std::string>{"previous"}));
+  ASSERT_EQ(output.dit_forward_output.audio_tensors.size(), 1);
+  EXPECT_TRUE(torch::equal(output.dit_forward_output.audio_tensors[0],
+                           torch::tensor({9.0f})));
 }
 
 TEST_F(SharedMemoryOutputTest, TokenReaderRejectsDiTOutputWithoutMutation) {
   DiTForwardOutput source;
-  source.text_output = {"diffusion"};
+  source.audio_tensors = {torch::tensor({3.0f})};
   ASSERT_TRUE(writer_->dit_output_write(source));
   RawForwardOutput output;
   output.prepared_token = 81;
@@ -725,10 +710,11 @@ TEST_F(SharedMemoryOutputTest, MalformedTensorSizeFailsWithoutMutation) {
   const uint64_t invalid_bytes = kSegmentBytes;
   std::memcpy(byte_count, &invalid_bytes, sizeof(invalid_bytes));
   RawForwardOutput output;
-  output.dit_forward_output.text_output = {"previous"};
+  output.dit_forward_output.audio_tensors = {torch::tensor({9.0f})};
   EXPECT_FALSE(reader_->dit_output_read(output));
-  EXPECT_EQ(output.dit_forward_output.text_output,
-            (std::vector<std::string>{"previous"}));
+  ASSERT_EQ(output.dit_forward_output.audio_tensors.size(), 1);
+  EXPECT_TRUE(torch::equal(output.dit_forward_output.audio_tensors[0],
+                           torch::tensor({9.0f})));
 }
 
 TEST_F(SharedMemoryOutputTest,
@@ -763,10 +749,11 @@ TEST_F(SharedMemoryOutputTest, DiTReaderRejectsTokenOutputWithoutMutation) {
   source.sample_output.next_tokens = torch::tensor({7}, torch::kInt32);
   ASSERT_TRUE(writer_->llm_output_write(source, {}));
   RawForwardOutput output;
-  output.dit_forward_output.text_output = {"previous"};
+  output.dit_forward_output.audio_tensors = {torch::tensor({9.0f})};
   EXPECT_FALSE(reader_->dit_output_read(output));
-  EXPECT_EQ(output.dit_forward_output.text_output,
-            (std::vector<std::string>{"previous"}));
+  ASSERT_EQ(output.dit_forward_output.audio_tensors.size(), 1);
+  EXPECT_TRUE(torch::equal(output.dit_forward_output.audio_tensors[0],
+                           torch::tensor({9.0f})));
 }
 
 TEST_F(SharedMemoryOutputTest, MalformedCountFailsWithoutMutation) {

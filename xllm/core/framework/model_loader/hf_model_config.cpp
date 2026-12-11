@@ -24,7 +24,6 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/model/model_type.h"
-#include "core/framework/model_loader/dit_model_discovery.h"
 #include "core/util/json_reader.h"
 #include "core/util/utils.h"
 #include "models/model_registry.h"
@@ -87,9 +86,6 @@ std::string get_model_type(const std::filesystem::path& model_path,
 
   const std::filesystem::path config_json_path = model_path / "config.json";
   if (!std::filesystem::exists(config_json_path)) {
-    if (auto layout = util::discover_dit_model_layout(model_path)) {
-      return layout->pipeline_type;
-    }
     LOG(FATAL) << "Please check config.json or model_index.json file, one of "
                   "them should exist in the model path: "
                << model_path;
@@ -112,20 +108,8 @@ std::string get_model_backend(const std::filesystem::path& model_path) {
     if (reader.value<std::string>("_diffusers_version").has_value()) {
       return "dit";
     }
-    // DiT models that are not diffusers-based may have
-    // _class_name but no _diffusers_version. Treat them as dit backend.
-    if (reader.value<std::string>("_class_name").has_value()) {
-      return "dit";
-    }
     LOG(FATAL) << "Please check model_index.json file in model path: "
                << model_path << ", it should contain _diffusers_version key.";
-  }
-
-  // Component-subdirectory layout.
-  if (auto components = util::discover_dit_components(model_path)) {
-    if (!components->empty()) {
-      return "dit";
-    }
   }
 
   return ModelRegistry::get_model_backend(get_model_type(model_path));
