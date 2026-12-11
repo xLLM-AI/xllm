@@ -239,7 +239,6 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   parallel_config["layerwise_split_size"] = layerwise_split_size;
   parallel_config["layerwise_split_rank"] = layerwise_split_rank;
   py::dict constructor_config = model_config.attr(/*key=*/"copy")();
-  constructor_config["use_ctc"] = ModelConfig::get_instance().use_ctc();
   constructor_config["enable_dsa_multi_stream"] =
       context.enable_dsa_multi_stream();
   constructor_config["enable_eplb"] = eplb_config.enabled;

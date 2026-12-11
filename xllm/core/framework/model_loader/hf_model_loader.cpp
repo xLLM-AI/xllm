@@ -394,10 +394,7 @@ bool HFModelLoader::load_args(const std::string& backend,
     return false;
   }
 
-  if (!load_hf_preprocessor_args(model_weights_path_, args_)) {
-    LOG(ERROR) << "Failed to load preprocess args from " << model_weights_path_;
-    return false;
-  }
+  load_hf_preprocessor_args(model_weights_path_, args_);
 
   if (!quant_args_.quant_method().empty() && args_.dtype() != "bfloat16") {
     LOG(WARNING) << "Overwriting dtype from " << args_.dtype()

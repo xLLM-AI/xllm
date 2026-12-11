@@ -29,7 +29,6 @@ from xllm.python.model_executor.runners.eager import EagerRunner
 from xllm.python.models.deepseek_ocr import DeepseekOCRConfig, DeepseekOCRForCausalLM, DeepseekOCRModel
 from xllm.python.models.glm5_next import Glm5NextConfig, Glm5NextForCausalLM, Glm5NextModel
 from xllm.python.models.glm5_next_vl import Glm5NextVLModel
-from xllm.python.models.joyai_asr import JoyaiASRForConditionalGeneration
 
 
 @pytest.fixture(autouse=True)
@@ -182,26 +181,3 @@ def test_glm_accepts_flat_runner_embeddings_and_preserves_text_wrapper_mask(devi
     with forward_context(ForwardContext(runner.attention_backend, runner.device, metadata, [])):
         masked_output = text_wrapper(tokens, positions, torch.tensor([[True, True, False]], device=device))
     torch.testing.assert_close(masked_output, runner.execute(tokens, positions, metadata))
-
-
-@pytest.mark.parametrize("has_audio", [False, True])
-@pytest.mark.parametrize("mask_rows", [0, 2])
-def test_audio_embeddings_preserve_chunk_mask_and_pending_inputs(has_audio: bool, mask_rows: int) -> None:
-    model = JoyaiASRForConditionalGeneration.__new__(JoyaiASRForConditionalGeneration)
-    nn.Module.__init__(model)
-    model.model = nn.Module()
-    model.model.embed_tokens = nn.Embedding.from_pretrained(torch.arange(64).view(16, 4).float())
-    tokens = torch.tensor([1, 3, 3, 2])
-    mask = torch.tensor([False, True, True, False]) if mask_rows else torch.zeros(4, dtype=torch.bool)
-    audio = torch.full((mask_rows, 4), 100.0) if has_audio else None
-
-    inputs = model.get_input_embeddings(tokens, audio_embeds=audio, audio_mask=mask)
-    expected = model.model.embed_tokens(tokens).clone()
-    if has_audio:
-        expected[mask] = 100.0
-    torch.testing.assert_close(inputs.input_embedding, expected)
-    assert inputs.deepstack_input_embeds is None
-
-    model.get_input_embeddings(tokens, audio_embeds=torch.full((2, 4), 200.0), audio_mask=tokens == 3)
-    torch.testing.assert_close(inputs.input_embedding, expected)
-    torch.testing.assert_close(model.get_input_embeddings(tokens).input_embedding, model.model.embed_tokens(tokens))

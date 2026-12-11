@@ -561,12 +561,8 @@ VLMRequestFactory::prepare_chat_prompt(std::vector<Message> messages,
       throw_prompt_as_is_error(messages);
     }
   } else {
-    nlohmann::ordered_json kwargs = sp.chat_template_kwargs;
-    if (model_args_->audio_token_id() != 0) {
-      kwargs["use_ctc"] = ModelConfig::get_instance().use_ctc();
-    }
-    auto rendered =
-        chat_template_->apply_with_generation_mode(messages, sp.tools, kwargs);
+    auto rendered = chat_template_->apply_with_generation_mode(
+        messages, sp.tools, sp.chat_template_kwargs);
     if (rendered.has_value()) {
       prompt = std::move(rendered->prompt);
       generation_mode = rendered->generation_mode;

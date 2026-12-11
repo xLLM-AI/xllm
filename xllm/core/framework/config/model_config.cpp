@@ -47,13 +47,6 @@ DEFINE_string(task,
               "generate",
               "The task to use the model for(e.g. generate, embed, mm_embed).");
 
-DEFINE_bool(use_ctc,
-            false,
-            "Enable the CTC head of audio models whose checkpoint ships "
-            "one. The server renders the CTC chat-template region "
-            "(context variable use_ctc, default off) only while this is "
-            "on, so a client must not emit its own CTC segment.");
-
 DEFINE_bool(enable_return_embedding_modality_tags,
             false,
             "Append per-token modality tags to full multimodal embeddings.");
@@ -147,7 +140,6 @@ void ModelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(python_model_path);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(backend);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(task);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(use_ctc);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_return_embedding_modality_tags);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(limit_image_per_prompt);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_encoder_cache_size);
@@ -191,7 +183,6 @@ void ModelConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(model_impl);
   XLLM_CONFIG_ASSIGN_FROM_JSON(backend);
   XLLM_CONFIG_ASSIGN_FROM_JSON(task);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(use_ctc);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_return_embedding_modality_tags);
   XLLM_CONFIG_ASSIGN_FROM_JSON(limit_image_per_prompt);
   XLLM_CONFIG_ASSIGN_FROM_JSON(max_encoder_cache_size);
@@ -218,7 +209,6 @@ void ModelConfig::append_config_json(
       config_json, default_config, model_impl);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, backend);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, task);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, use_ctc);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_return_embedding_modality_tags);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

@@ -34,7 +34,7 @@ bool load_hf_model_args(const std::filesystem::path& model_weights_path,
                         ModelArgs* args,
                         JsonReader* checkpoint_config = nullptr);
 
-bool load_hf_preprocessor_args(const std::filesystem::path& model_weights_path,
+void load_hf_preprocessor_args(const std::filesystem::path& model_weights_path,
                                ModelArgs& args);
 
 }  // namespace xllm

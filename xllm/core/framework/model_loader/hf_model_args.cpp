@@ -456,46 +456,6 @@ bool load_hf_model_args(const std::filesystem::path& model_weights_path,
 
 namespace {
 
-bool load_audio_preprocessor_args(const JsonReader& reader, ModelArgs& args) {
-  args.mm_audio_num_mel_bins() = reader.value_or<int64_t>(
-      std::vector<std::string>{"num_mel_bins", "feature_size"}, 80);
-  args.mm_audio_max_frames() = reader.value_or<int64_t>("max_length", 3000);
-  // The model-args registration runs first; an absent key must not clobber it.
-  args.mm_audio_downsample_rate() = reader.value_or<int64_t>(
-      "downsample_rate", args.mm_audio_downsample_rate());
-  // The frontend enforces its 16k contract at construction.
-  args.mm_audio_sampling_rate() =
-      reader.value_or<int64_t>("sampling_rate", 16000);
-
-  const int64_t sampling_rate = args.mm_audio_sampling_rate();
-  const double frame_length = reader.value_or<double>("frame_length", 25.0);
-  const double frame_shift = reader.value_or<double>("frame_shift", 10.0);
-  const bool in_samples = frame_length > 100 || frame_shift > 100;
-  const double frame_length_samples =
-      in_samples ? frame_length : frame_length * sampling_rate / 1000;
-  const double frame_shift_samples =
-      in_samples ? frame_shift : frame_shift * sampling_rate / 1000;
-  if (!std::isfinite(frame_length_samples) ||
-      !std::isfinite(frame_shift_samples) || frame_length_samples < 2 ||
-      frame_shift_samples < 1 || frame_length_samples >= std::ldexp(1.0, 63) ||
-      frame_shift_samples >= std::ldexp(1.0, 63)) {
-    LOG(ERROR) << "Invalid audio frame length or shift in preprocessor config.";
-    return false;
-  }
-  args.mm_audio_frame_length() = static_cast<int64_t>(frame_length_samples);
-  args.mm_audio_frame_shift() = static_cast<int64_t>(frame_shift_samples);
-
-  if (const auto* means = reader.resolve("means");
-      means != nullptr && means->is_array()) {
-    args.mm_audio_cmvn_means() = means->get<std::vector<double>>();
-  }
-  if (const auto* inverse_std = reader.resolve("inverse_std_variences");
-      inverse_std != nullptr && inverse_std->is_array()) {
-    args.mm_audio_cmvn_inverse_std() = inverse_std->get<std::vector<double>>();
-  }
-  return true;
-}
-
 void load_vision_preprocessor_args(const JsonReader& reader,
                                    bool is_video,
                                    ModelArgs& args) {
@@ -592,7 +552,7 @@ void load_vision_preprocessor_args(const JsonReader& reader,
 
 }  // namespace
 
-bool load_hf_preprocessor_args(const std::filesystem::path& model_weights_path,
+void load_hf_preprocessor_args(const std::filesystem::path& model_weights_path,
                                ModelArgs& args) {
   JsonReader image;
   JsonReader video;
@@ -614,14 +574,6 @@ bool load_hf_preprocessor_args(const std::filesystem::path& model_weights_path,
                                   /*is_video=*/true,
                                   args);
   }
-
-  JsonReader audio;
-  if (audio.parse(
-          (model_weights_path / "audio_preprocessor_config.json").string())) {
-    return load_audio_preprocessor_args(audio, args);
-  }
-  return !has_image || !image.contains(/*key=*/"sampling_rate") ||
-         load_audio_preprocessor_args(image, args);
 }
 
 }  // namespace xllm
