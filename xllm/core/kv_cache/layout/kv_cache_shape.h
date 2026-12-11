@@ -45,6 +45,8 @@ class KVCacheShape final {
                const ModelArgs& model_args,
                int64_t world_size);
 
+  KVCacheShape with_layout(const ModelCacheLayout& layout) const;
+
   const std::vector<int64_t>& key_cache_shape() const;
   const std::vector<int64_t>& value_cache_shape() const;
   const std::vector<int64_t>& index_cache_shape() const;
@@ -107,15 +109,5 @@ class KVCacheShape final {
   std::optional<std::vector<int64_t>> conv_cache_shape_;
   std::optional<std::vector<int64_t>> ssm_cache_shape_;
 };
-
-// Retains the draft capacity's indexer and linear-state metadata, borrowing
-// the target's block counts and selecting packed-C8 from the draft model.
-KVCacheShape build_speculative_draft_kv_cache_shape(
-    const KVCacheShape& target_kv_cache_shape,
-    KVCacheCapacity draft_capacity,
-    const ModelArgs& draft_model_args,
-    int64_t block_size,
-    int64_t draft_world_size,
-    const std::string& kv_cache_dtype);
 
 }  // namespace xllm

@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <folly/futures/Future.h>
 
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -112,19 +113,11 @@ class KVTransfer {
   virtual void free_kv_cache() {};
 
   virtual void configure_cache_layout(const ParallelArgs& parallel_args,
-                                      const ModelCacheLayout& model_layout,
-                                      int32_t block_token_capacity,
-                                      bool is_spec_draft) {}
+                                      const ModelCacheLayout& model_layout) {}
 
   virtual void register_kv_cache(std::vector<xllm::KVCache>& kv_caches,
                                  const KVCacheShape& kv_cache_shape,
                                  const torch::ScalarType dtype) {};
-
-  virtual void register_kv_cache_spec(std::vector<xllm::KVCache>& kv_caches,
-                                      const KVCacheShape& kv_cache_shape,
-                                      const torch::ScalarType dtype) {
-    NOT_IMPLEMENTED();
-  };
 
   virtual void get_cache_info(uint64_t& cluster_id, std::string& addr) = 0;
 
@@ -152,7 +145,7 @@ class KVTransfer {
       const std::vector<TransferKVInfo>& transfer_kv_infos,
       const ParallelArgs& parallel_args,
       std::shared_ptr<KVPushSynchronizerImpl> layer_synchronizer,
-      bool is_spec_draft);
+      std::span<const KVCache> source_caches);
 #endif
 
   virtual void merge_kv_blocks(
@@ -163,7 +156,7 @@ class KVTransfer {
   virtual std::vector<std::string> push_kv_blocks(
       std::unordered_map<std::string, KVCacheInfo>& merged_kv_infos,
       std::shared_ptr<KVPushSynchronizerImpl>& layer_synchronizer,
-      bool is_spec_draft,
+      std::span<const KVCache> source_caches,
       int32_t kv_split_rank,
       int32_t kv_split_size) = 0;
 #endif

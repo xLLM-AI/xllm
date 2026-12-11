@@ -260,7 +260,6 @@ class KVCacheArgs final {
  public:
   REFLECT_PROPERTIES(KVCacheArgs);
 
-  PROPERTY(int64_t, kv_cache_storage_head_dim) = 0;
   PROPERTY(int64_t, max_batch_size) = 0;
   PROPERTY(int64_t, max_seq_len) = 0;
 };
@@ -669,10 +668,6 @@ struct ModelArgs {
                    attention_head_args);
 
   PROPERTY(KVCacheArgs, kv_cache_args);
-
-  // Storage elements per full-attention K/V head, including backend padding.
-  // Zero reuses the logical head_dim.
-  FORWARD_PROPERTY(int64_t, kv_cache_storage_head_dim, kv_cache_args);
 
   PROPERTY(SpeculativeArgs, speculative_args);
 
@@ -1200,7 +1195,6 @@ inline std::ostream& operator<<(std::ostream& os, const ModelArgs& args) {
   os << ", n_layers: " << args.n_layers();
   os << ", n_encoder_layers: " << args.n_encoder_layers();
   os << ", head_dim: " << args.head_dim();
-  os << ", kv_cache_storage_head_dim: " << args.kv_cache_storage_head_dim();
   os << ", decoder_head_dim: " << args.decoder_head_dim();
   os << ", n_heads: " << args.n_heads();
   os << ", decoder_n_heads: " << args.decoder_n_heads();

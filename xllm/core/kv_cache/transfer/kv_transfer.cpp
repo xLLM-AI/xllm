@@ -258,7 +258,7 @@ folly::SemiFuture<std::vector<std::string>> KVTransfer::push_kv_blocks_async(
     const std::vector<TransferKVInfo>& transfer_kv_infos,
     const ParallelArgs& parallel_args,
     std::shared_ptr<KVPushSynchronizerImpl> layer_synchronizer,
-    bool is_spec_draft) {
+    std::span<const KVCache> source_caches) {
   folly::Promise<std::vector<std::string>> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule([this,
@@ -266,7 +266,7 @@ folly::SemiFuture<std::vector<std::string>> KVTransfer::push_kv_blocks_async(
                         kv_split_size = parallel_args.kv_split_size_effective(),
                         kv_split_rank = parallel_args.kv_split_rank(),
                         layer_synchronizer,
-                        is_spec_draft,
+                        source_caches,
                         promise = std::move(promise)]() mutable {
     std::unordered_map<std::string, KVCacheInfo> merged_kv_infos;
     std::vector<TransferKVInfo> filtered_kv_infos;
@@ -297,7 +297,7 @@ folly::SemiFuture<std::vector<std::string>> KVTransfer::push_kv_blocks_async(
     if (!merged_kv_infos.empty()) {
       results = this->push_kv_blocks(merged_kv_infos,
                                      layer_synchronizer,
-                                     is_spec_draft,
+                                     source_caches,
                                      kv_split_rank,
                                      kv_split_size);
     }

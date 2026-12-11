@@ -83,18 +83,6 @@ struct WorkerCacheLayoutManifest {
   std::vector<CacheTensorManifest> tensors;
 };
 
-struct CacheRegistrationContext {
-  CacheNamespace cache_namespace = CacheNamespace::MAIN;
-  ParallelCoordinates coordinates;
-  CacheTensorLayoutContext tensor_layout;
-  std::string fingerprint;
-  std::string backend;
-  std::string layout_family;
-  uint64_t cluster_id = 0;
-  std::string addr;
-  uint16_t listen_port = 0;
-};
-
 Status validate_worker_cache_layout(const WorkerCacheLayoutManifest& manifest);
 
 void cache_layout_to_proto(const WorkerCacheLayoutManifest& manifest,

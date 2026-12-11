@@ -87,11 +87,11 @@ class TestHierarchyWorker final : public LLMWorkerImpl {
 
   void initialize_hierarchy_cache(const KVCacheShape& cache_shape,
                                   const KVCacheCreateOptions& create_options) {
-    cache_layout_.emplace(create_worker_cache_layout(context_.get_model_args(),
-                                                     options_,
-                                                     parallel_args_,
-                                                     cache_shape,
-                                                     dtype_));
+    CacheLayoutOptions options;
+    options.dtype = dtype_;
+    options.block_size = options_.block_size();
+    cache_layout_.emplace(
+        ModelCacheLayout::for_storage(context_.get_model_args(), options));
     allocate_kv_caches(kv_caches_, cache_shape, create_options);
     init_hierarchy_kv_transfer(cache_shape, create_options);
   }

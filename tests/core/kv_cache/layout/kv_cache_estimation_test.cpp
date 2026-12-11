@@ -46,6 +46,21 @@ limitations under the License.
 namespace xllm {
 namespace {
 
+KVCacheCapacity estimate_topology_capacity(
+    const ModelArgs& args,
+    const KVCacheEstimateOptions& options) {
+  return KVCacheEstimator::estimate(KVCacheEstimator(args).layout(options),
+                                    options);
+}
+
+KVCacheCapacity estimate_topology_capacity(
+    const ModelArgs& args,
+    const runtime::Options& options,
+    const KVCacheEstimateContext& context) {
+  return estimate_topology_capacity(
+      args, KVCacheEstimator::runtime_options(options, context));
+}
+
 class DcpIndexerEstimationTest : public test::DcpIndexerConfigTest {};
 
 class VirtualMemoryPrefixEstimationTest : public ::testing::Test {
@@ -217,7 +232,7 @@ TEST(KVCacheEstimationTest, RuntimeBudgetUsesMinimumAcrossWorkers) {
                            {16 * 1024 * 1024, 20 * 1024 * 1024}};
 
   const KVCacheCapacity capacity =
-      KVCacheEstimator(model_args).estimate(runtime_options, context);
+      estimate_topology_capacity(model_args, runtime_options, context);
 
   // The workers have effective budgets of 6 MiB and 12 MiB respectively.
   EXPECT_EQ(capacity.cache_size_in_bytes(), 6 * 1024 * 1024);
@@ -239,7 +254,7 @@ TEST(KVCacheEstimationTest, RuntimeBudgetCapsBeforeVlmEncoderReservation) {
   context.is_multimodal = true;
 
   const KVCacheCapacity capacity =
-      KVCacheEstimator(model_args).estimate(runtime_options, context);
+      estimate_topology_capacity(model_args, runtime_options, context);
 
   // min(8 MiB - 20%, 5 MiB) - 1 MiB = 4 MiB.
   EXPECT_EQ(capacity.cache_size_in_bytes(), 4 * 1024 * 1024);
@@ -258,7 +273,7 @@ TEST(KVCacheEstimationTest, SleepingWeightsKeepTheirFutureDeviceCapacity) {
   context.reserved_memory_bytes = 10 * kGiB;
 
   const KVCacheCapacity capacity =
-      KVCacheEstimator(model_args).estimate(runtime_options, context);
+      estimate_topology_capacity(model_args, runtime_options, context);
 
   // Keep both the 10 GiB weight demand and the 8 GiB utilization headroom.
   EXPECT_EQ(capacity.cache_size_in_bytes(), 62 * kGiB);
@@ -277,7 +292,7 @@ TEST(KVCacheEstimationTest, SleepingWeightReservationPrecedesExplicitKvCap) {
   context.reserved_memory_bytes = 8 * 1024 * 1024;
 
   const KVCacheCapacity capacity =
-      KVCacheEstimator(model_args).estimate(runtime_options, context);
+      estimate_topology_capacity(model_args, runtime_options, context);
 
   EXPECT_EQ(capacity.cache_size_in_bytes(), 4 * 1024 * 1024);
 }
@@ -293,7 +308,7 @@ TEST(KVCacheEstimationTest, VirtualMemoryBudgetBypassesWorkerAndRuntimeCaps) {
   context.virtual_memory_cache_size = 7 * 1024 * 1024;
 
   const KVCacheCapacity capacity =
-      KVCacheEstimator(model_args).estimate(runtime_options, context);
+      estimate_topology_capacity(model_args, runtime_options, context);
 
   EXPECT_EQ(capacity.cache_size_in_bytes(), 7 * 1024 * 1024);
 }
@@ -310,7 +325,7 @@ TEST(KVCacheEstimationTest, RuntimeEstimatorDerivesTensorParallelHeads) {
   context.virtual_memory_cache_size = 1024 * 1024;
 
   const KVCacheCapacity capacity =
-      KVCacheEstimator(model_args).estimate(runtime_options, context);
+      estimate_topology_capacity(model_args, runtime_options, context);
 
   // 2 local KV heads: 2 (K/V) * 2-byte dtype * 16 head dim * 2 heads.
   EXPECT_EQ(capacity.slot_size(), 128);
@@ -330,7 +345,7 @@ TEST(KVCacheEstimationTest, DraftTp1OverridesTensorParallelHeadDerivation) {
   context.virtual_memory_cache_size = 1024 * 1024;
 
   const KVCacheCapacity capacity =
-      KVCacheEstimator(model_args).estimate(runtime_options, context);
+      estimate_topology_capacity(model_args, runtime_options, context);
 
   // TP1 draft uses all four KV heads instead of the target's local two.
   EXPECT_EQ(capacity.slot_size(), 256);
@@ -367,14 +382,13 @@ TEST(KVCacheEstimationTest, RuntimeLayerwiseBudgetsIgnoreGlobalSplit) {
     runtime::Options draft_runtime = split_runtime;
     draft_runtime.is_draft_engine(/*value=*/true);
     const KVCacheCapacity split =
-        KVCacheEstimator(model_args).estimate(split_runtime, context);
+        estimate_topology_capacity(model_args, split_runtime, context);
     const KVCacheCapacity unsplit =
-        KVCacheEstimator(model_args).estimate(unsplit_runtime, context);
+        estimate_topology_capacity(model_args, unsplit_runtime, context);
     const KVCacheCapacity draft =
-        KVCacheEstimator(model_args).estimate(draft_runtime, context);
-    const KVCacheCapacity multimodal =
-        KVCacheEstimator(model_args)
-            .estimate(split_runtime, multimodal_context);
+        estimate_topology_capacity(model_args, draft_runtime, context);
+    const KVCacheCapacity multimodal = estimate_topology_capacity(
+        model_args, split_runtime, multimodal_context);
 
     // A full-attention layer costs 2048 bytes per block. Split ranks retain
     // two owned layers and one scratch layer; unsplit paths retain all four.
@@ -391,7 +405,7 @@ TEST(KVCacheEstimationTest, RuntimeEstimatorRejectsMissingWorkerBudget) {
   KVCacheEstimateContext context;
 
   EXPECT_DEATH(
-      (void)KVCacheEstimator(model_args).estimate(runtime_options, context),
+      (void)estimate_topology_capacity(model_args, runtime_options, context),
       "requires worker memory snapshots");
 }
 
@@ -402,7 +416,7 @@ TEST(KVCacheEstimationTest, RuntimeEstimatorRejectsNonPositiveWorkerBudget) {
   context.worker_memory = {{0, 0}};
 
   EXPECT_DEATH(
-      (void)KVCacheEstimator(model_args).estimate(runtime_options, context),
+      (void)estimate_topology_capacity(model_args, runtime_options, context),
       "Available kv cache size must be greater than 0");
 }
 
@@ -423,7 +437,7 @@ TEST(KVCacheEstimationTest, RuntimeEstimatorDerivesLinearHeadCounts) {
   context.virtual_memory_cache_size = 2 * 1024 * 1024;
 
   const KVCacheCapacity capacity =
-      KVCacheEstimator(model_args).estimate(runtime_options, context);
+      estimate_topology_capacity(model_args, runtime_options, context);
 
   // One local key/value head per linear-attention layer after TP sharding.
   EXPECT_EQ(capacity.linear_slot_size(), 128);
@@ -766,14 +780,15 @@ TEST_F(SharedStaticRuntimeEstimationTest, VlmTp4UsesOnlyDecoderCacheGeometry) {
   context.world_size = 4;
   context.is_multimodal = true;
   context.virtual_memory_cache_size = 256 * 1024 * 1024;
-  const KVCacheCapacity vlm = KVCacheEstimator(args).estimate(options, context);
+  const KVCacheCapacity vlm =
+      estimate_topology_capacity(args, options, context);
   const KVCacheShape vlm_shape(vlm, args, /*world_size=*/4);
 
   args.model_type("qwen3_5_text").mm_num_hidden_layers(0).mm_hidden_size(0);
   options.backend("llm");
   context.is_multimodal = false;
   const KVCacheCapacity text =
-      KVCacheEstimator(args).estimate(options, context);
+      estimate_topology_capacity(args, options, context);
   const KVCacheShape text_shape(text, args, /*world_size=*/4);
 
   EXPECT_EQ(vlm.n_layers(), 4);
@@ -1212,7 +1227,7 @@ TEST_F(SharedStaticRuntimeEstimationTest, FullOnlyDraftKeepsDenseKvRows) {
   context.virtual_memory_cache_size = 1024 * 1024;
 
   const KVCacheCapacity capacity =
-      KVCacheEstimator(model_args).estimate(options, context);
+      estimate_topology_capacity(model_args, options, context);
 
   EXPECT_EQ(capacity.shared_slot_bytes(), 0);
   EXPECT_EQ(capacity.num_full_attention_layers(), 1);
@@ -1342,14 +1357,14 @@ TEST(KVCacheEstimationTest, MultimodalRuntimeReservesMtpCheckpoints) {
   context.is_multimodal = true;
 
   const KVCacheCapacity capacity =
-      KVCacheEstimator(model_args).estimate(runtime_options, context);
+      estimate_topology_capacity(model_args, runtime_options, context);
 
   EXPECT_EQ(capacity.linear_ssm_checkpoint_stride(), 5);
   EXPECT_EQ(capacity.linear_conv_state_len(), 6);
 
   runtime_options.num_speculative_tokens(0);
   const KVCacheCapacity without_mtp =
-      KVCacheEstimator(model_args).estimate(runtime_options, context);
+      estimate_topology_capacity(model_args, runtime_options, context);
   EXPECT_EQ(without_mtp.linear_ssm_checkpoint_stride(), 1);
   EXPECT_EQ(without_mtp.linear_conv_state_len(), 2);
 }
@@ -1677,9 +1692,8 @@ TEST(KVCacheEstimationTest, InstanceConcurrencyLimitBoundsLinearStateCapacity) {
   for (const int32_t limit : {0, 4, 16}) {
     SCOPED_TRACE(limit);
     options.max_concurrent_requests(limit);
-    const KVCacheCapacity capacity =
-        KVCacheEstimator(model_args)
-            .estimate(create_runtime_options(options, {}), context);
+    const KVCacheCapacity capacity = estimate_topology_capacity(
+        model_args, create_runtime_options(options, {}), context);
 
     EXPECT_EQ(capacity.num_linear_state_blocks(), limit == 4 ? 6 : 10);
     EXPECT_GT(capacity.n_blocks(), 0);
@@ -1760,10 +1774,10 @@ TEST(KVCacheEstimationTest, MultimodalMtpReservesPerTokenRecurrentCheckpoints) {
   context.worker_memory = {{256LL << 20, 256LL << 20}};
   context.is_multimodal = true;
   const KVCacheCapacity ordinary =
-      KVCacheEstimator(model_args).estimate(options, context);
+      estimate_topology_capacity(model_args, options, context);
   options.num_speculative_tokens(4);
   const KVCacheCapacity speculative =
-      KVCacheEstimator(model_args).estimate(options, context);
+      estimate_topology_capacity(model_args, options, context);
 
   EXPECT_EQ(ordinary.linear_ssm_checkpoint_stride(), 1);
   EXPECT_EQ(speculative.linear_conv_state_len(), 6);
@@ -1794,10 +1808,10 @@ TEST_F(VirtualMemoryPrefixEstimationTest, ReservesReusableLinearStateSlots) {
   context.world_size = 1;
   context.virtual_memory_cache_size = 1LL << 20;
   const KVCacheCapacity without_prefix =
-      KVCacheEstimator(model_args).estimate(options, context);
+      estimate_topology_capacity(model_args, options, context);
   options.enable_prefix_cache(true);
   const KVCacheCapacity with_prefix =
-      KVCacheEstimator(model_args).estimate(options, context);
+      estimate_topology_capacity(model_args, options, context);
 
   EXPECT_GT(with_prefix.num_linear_state_blocks(),
             without_prefix.num_linear_state_blocks());
@@ -2220,27 +2234,23 @@ TEST(KVCacheEstimationTest, InstancePrefillSettingsControlSwaBurstReservation) {
   for (const bool fair : {false, true}) {
     SchedulerConfig::get_instance().enable_dp_fair_token_budget(!fair);
     options.enable_dp_fair_token_budget(fair);
-    const KVCacheCapacity capacity =
-        KVCacheEstimator(model_args)
-            .estimate(create_runtime_options(options, {}), context);
+    const KVCacheCapacity capacity = estimate_topology_capacity(
+        model_args, create_runtime_options(options, {}), context);
     EXPECT_EQ(capacity.swa_count(), fair ? 50 : 146);
   }
   options.max_tokens_per_chunk_for_prefill(-1);
-  const KVCacheCapacity automatic_capacity =
-      KVCacheEstimator(model_args)
-          .estimate(create_runtime_options(options, {}), context);
+  const KVCacheCapacity automatic_capacity = estimate_topology_capacity(
+      model_args, create_runtime_options(options, {}), context);
   EXPECT_EQ(automatic_capacity.swa_count(), 146);
   options.max_tokens_per_chunk_for_prefill(4096).enable_chunked_prefill(false);
-  const KVCacheCapacity full_prefill_capacity =
-      KVCacheEstimator(model_args)
-          .estimate(create_runtime_options(options, {}), context);
+  const KVCacheCapacity full_prefill_capacity = estimate_topology_capacity(
+      model_args, create_runtime_options(options, {}), context);
   EXPECT_EQ(full_prefill_capacity.swa_count(), 146);
   options.enable_chunked_prefill(true);
   // Multimodal capacity retains the existing full-budget estimate.
   context.is_multimodal = true;
-  const KVCacheCapacity capacity =
-      KVCacheEstimator(model_args)
-          .estimate(create_runtime_options(options, {}), context);
+  const KVCacheCapacity capacity = estimate_topology_capacity(
+      model_args, create_runtime_options(options, {}), context);
   EXPECT_EQ(capacity.swa_count(), 146);
   SchedulerConfig::get_instance() = saved_config;
 }
@@ -2390,25 +2400,6 @@ TEST(KVCacheEstimationTest,
   EXPECT_LT(capacity.n_blocks(), target_only_capacity.n_blocks());
 }
 
-TEST(KVCacheEstimationTest, PhysicalHeadWidthControlsCacheBudget) {
-  ModelArgs model_args = make_standard_args();
-  model_args.head_dim(96).kv_cache_storage_head_dim(128).n_heads(8).n_kv_heads(
-      4);
-  runtime::Options runtime_options;
-  runtime_options.block_size(16);
-  KVCacheEstimateContext context;
-  context.dtype = torch::kBFloat16;
-  context.world_size = 2;
-  context.virtual_memory_cache_size = 1024 * 1024;
-
-  const KVCacheCapacity capacity =
-      KVCacheEstimator(model_args).estimate(runtime_options, context);
-
-  // Two local KV heads, with physical padding in both K and V.
-  EXPECT_EQ(capacity.slot_size(), 2 * 2 * 128 * 2);
-  EXPECT_EQ(model_args.head_dim(), 96);
-}
-
 TEST_P(DcpIndexerEstimationTest, RuntimeDtypeControlsCapacityAndScaleLayout) {
   KVCacheConfig& config = KVCacheConfig::get_instance();
   const std::string previous_dtype = config.indexer_cache_dtype();
@@ -2439,9 +2430,9 @@ TEST_P(DcpIndexerEstimationTest, RuntimeDtypeControlsCapacityAndScaleLayout) {
         create_runtime_options(quantized_options, {});
     config.indexer_cache_dtype(global_quantized ? "int8" : "auto");
     const KVCacheCapacity ordinary =
-        KVCacheEstimator(model_args).estimate(ordinary_runtime, context);
+        estimate_topology_capacity(model_args, ordinary_runtime, context);
     const KVCacheCapacity quantized =
-        KVCacheEstimator(model_args).estimate(quantized_runtime, context);
+        estimate_topology_capacity(model_args, quantized_runtime, context);
     EXPECT_EQ(ordinary.index_slot_size(), 32 * expected_factor());
     EXPECT_EQ(ordinary.kv_split_size(), effective_kv_split_size());
     EXPECT_EQ(quantized.index_slot_size(), 20 * expected_factor());
@@ -2648,12 +2639,10 @@ TEST(KVCacheEstimationTest,
   const KVCacheCapacity direct =
       estimate_kv_cache_capacity(args, direct_options);
   const KVCacheCapacity topology =
-      KVCacheEstimator(args).estimate(direct_options);
+      estimate_topology_capacity(args, direct_options);
   EXPECT_EQ(direct.slot_size(), 128);
   EXPECT_EQ(topology.slot_size(), 256);
   EXPECT_EQ(direct.n_blocks(), 2 * topology.n_blocks());
-  EXPECT_EQ(direct.model_layout()->n_local_kv_heads(), 2);
-  EXPECT_EQ(topology.model_layout()->n_local_kv_heads(), 4);
 }
 
 TEST(KVCacheEstimationTest,
@@ -2699,7 +2688,7 @@ TEST(KVCacheEstimationTest, BindsPhysicalShapesToRetainedModelGeometry) {
   args.model_type("qwen3_5");
   KVCacheEstimateOptions options = make_linear_attention_options();
   options.world_size = 2;
-  KVCacheCapacity capacity = KVCacheEstimator(args).estimate(options);
+  KVCacheCapacity capacity = estimate_topology_capacity(args, options);
   const ModelCacheLayout& layout = *capacity.model_layout();
   const KVCacheShape original(capacity, args, options.world_size);
   const KVCacheShape bound(capacity, layout);
@@ -2816,10 +2805,10 @@ TEST(KVCacheEstimationTest,
   ScopeGuard restore([&saved]() { KVCacheConfig::get_instance() = saved; });
   KVCacheConfig::get_instance().enable_prefix_cache(true);
   ModelArgs args = make_standard_args();
-  args.model_type("deepseek_v3_mtp")
+  args.model_type(/*value=*/"deepseek_v3_mtp")
       .enable_mla(true)
-      .kv_lora_rank(130)
-      .qk_rope_head_dim(18);
+      .kv_lora_rank(/*value=*/130)
+      .qk_rope_head_dim(/*value=*/18);
   CacheLayoutOptions options;
   options.block_size = 16;
   options.is_draft_engine = true;

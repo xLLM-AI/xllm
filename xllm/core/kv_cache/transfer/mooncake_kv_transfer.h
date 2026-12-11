@@ -36,9 +36,7 @@ class MooncakeKVTransferBase : public KVTransfer {
   void initialize(int32_t device_id) override;
 
   void configure_cache_layout(const ParallelArgs& parallel_args,
-                              const ModelCacheLayout& model_layout,
-                              int32_t block_token_capacity,
-                              bool is_spec_draft) override;
+                              const ModelCacheLayout& model_layout) override;
 
   void get_cache_info(uint64_t& cluster_id, std::string& addr) override;
 
@@ -56,14 +54,20 @@ class MooncakeKVTransferBase : public KVTransfer {
       const std::vector<TransferKVInfo>& transfer_kv_infos) override;
 
  protected:
+  struct CacheRegistrationContext {
+    ParallelCoordinates coordinates;
+    CacheTensorLayoutContext tensor_layout;
+    std::string fingerprint;
+    std::string backend;
+    std::string layout_family;
+  };
+
   std::string addr_;
   std::string incarnation_id_;
   uint64_t cluster_id_;
   uint16_t listen_port_;
   int32_t device_id_;
   torch::Device device_;
-  int64_t num_layers_ = 0;
-  int64_t size_per_block_ = 0;
 
   std::unique_ptr<MooncakeKVTransferEngine> mooncake_te_;
   std::optional<CacheRegistrationContext> pending_registration_context_;
@@ -91,10 +95,6 @@ class MooncakeKVTransferDefault final : public MooncakeKVTransferBase {
                          const KVCacheShape& kv_cache_shape,
                          const torch::ScalarType dtype) override;
 
-  void register_kv_cache_spec(std::vector<xllm::KVCache>& kv_caches,
-                              const KVCacheShape& kv_cache_shape,
-                              torch::ScalarType dtype) override;
-
   bool pull_kv_blocks(const uint64_t src_cluster_id,
                       const std::string& src_addr,
                       const std::vector<KVTransferMapping>& mappings) override;
@@ -103,7 +103,7 @@ class MooncakeKVTransferDefault final : public MooncakeKVTransferBase {
   std::vector<std::string> push_kv_blocks(
       std::unordered_map<std::string, KVCacheInfo>& merged_kv_infos,
       std::shared_ptr<KVPushSynchronizerImpl>& layer_synchronizer,
-      bool is_spec_draft,
+      std::span<const KVCache> source_caches,
       int32_t kv_split_rank,
       int32_t kv_split_size) override;
 #endif
@@ -119,8 +119,7 @@ class MooncakeKVTransferDefault final : public MooncakeKVTransferBase {
   // Mooncake assigns buffer ids in registration order. Main KV cache registers
   // first, then the speculative draft KV cache is appended after it.
   struct BufLayout {
-    // Number of layers owned by this layout.
-    int64_t num_layers = 0;
+    const KVCache* first_cache_ = nullptr;
     // Starting buffer id of this layout in the Mooncake registration table.
     int64_t offset = 0;
     // Registration-order descriptors for each layer. Shared DSA layers may
@@ -128,8 +127,6 @@ class MooncakeKVTransferDefault final : public MooncakeKVTransferBase {
     std::vector<std::vector<RegisteredBufferDesc>> layers;
     // Total buffers registered by this layout.
     int64_t total_buf_cnt = 0;
-    // True after the corresponding KV cache memory has been registered.
-    bool registered = false;
   };
 
   void add_buf(const torch::Tensor& tensor,
@@ -148,7 +145,6 @@ class MooncakeKVTransferDefault final : public MooncakeKVTransferBase {
   void register_kv_cache_impl(const std::vector<xllm::KVCache>& kv_caches,
                               int64_t ssm_checkpoint_stride);
 
-  bool has_v_cache_ = true;
   BufLayout main_layout_;
   BufLayout spec_layout_;
 };
@@ -174,7 +170,7 @@ class MooncakeVmmKVTransfer final : public MooncakeKVTransferBase {
   std::vector<std::string> push_kv_blocks(
       std::unordered_map<std::string, KVCacheInfo>& merged_kv_infos,
       std::shared_ptr<KVPushSynchronizerImpl>& layer_synchronizer,
-      bool is_spec_draft,
+      std::span<const KVCache> source_caches,
       int32_t kv_split_rank,
       int32_t kv_split_size) override;
 #endif
@@ -198,6 +194,8 @@ class MooncakeVmmKVTransfer final : public MooncakeKVTransferBase {
 #endif
 
   std::string model_id_;
+  int64_t num_layers_ = 0;
+  int64_t size_per_block_ = 0;
   std::shared_ptr<VmmKVTransferProvider> memory_provider_;
 };
 

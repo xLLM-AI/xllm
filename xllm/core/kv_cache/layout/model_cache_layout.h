@@ -54,14 +54,6 @@ inline int64_t mla_packed_c8_row_bytes(int64_t kv_lora_rank,
              (kv_lora_rank / MlaPackedC8Layout::kTileSize);
 }
 
-// Keep cache allocation and budget estimation on the same physical geometry.
-inline int64_t get_kv_cache_storage_head_dim(const ModelArgs& model_args) {
-  const int64_t physical_dim = model_args.kv_cache_storage_head_dim();
-  CHECK_GE(physical_dim, 0);
-  CHECK(physical_dim == 0 || physical_dim >= model_args.head_dim());
-  return physical_dim == 0 ? model_args.head_dim() : physical_dim;
-}
-
 // Model and placement choices available before any cache capacity is selected.
 struct CacheLayoutOptions {
   torch::ScalarType dtype = torch::kBFloat16;
@@ -97,6 +89,7 @@ class ModelCacheLayout final {
   // They share the geometry rules without requesting a capacity estimate.
   static ModelCacheLayout for_storage(const ModelArgs& model_args,
                                       const CacheLayoutOptions& options);
+  void pad_full_kv_heads_for_flashinfer();
 
   CacheTensorLayoutContext tensor_layout_context(int32_t tp_rank,
                                                  int32_t tp_size) const;
@@ -109,14 +102,10 @@ class ModelCacheLayout final {
   int64_t num_layers() const { return num_layers_; }
   torch::ScalarType dtype() const { return dtype_; }
   torch::ScalarType ssm_dtype() const { return ssm_dtype_; }
-  bool enable_mla() const { return enable_mla_; }
   int64_t linear_key_head_dim() const { return linear_key_head_dim_; }
   int64_t linear_value_head_dim() const { return linear_value_head_dim_; }
   int64_t block_size() const { return block_size_; }
   int32_t kv_split_size() const { return kv_split_size_; }
-  int64_t n_local_kv_heads() const { return n_local_kv_heads_; }
-  int64_t n_local_linear_k_heads() const { return n_local_linear_k_heads_; }
-  int64_t n_local_linear_v_heads() const { return n_local_linear_v_heads_; }
   const std::vector<int32_t>& full_layers() const { return full_layers_; }
   const std::vector<int32_t>& linear_layers() const { return linear_layers_; }
   const std::vector<int32_t>& indexer_layers() const { return indexer_layers_; }
@@ -204,7 +193,6 @@ class ModelCacheLayout final {
   int64_t num_layers_ = 0;
   torch::ScalarType dtype_;
   torch::ScalarType ssm_dtype_;
-  bool enable_mla_;
   int64_t linear_key_head_dim_;
   int64_t linear_value_head_dim_;
   int64_t block_size_;

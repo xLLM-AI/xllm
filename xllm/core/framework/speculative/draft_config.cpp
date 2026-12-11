@@ -27,9 +27,6 @@ limitations under the License.
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
-#if defined(USE_CUDA)
-#include "core/kv_cache/layout/flashinfer_cache_layout.h"
-#endif
 #include "core/util/json_reader.h"
 
 namespace xllm {
@@ -212,11 +209,6 @@ ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
     const auto* draft_vocab = config.resolve(/*key=*/"draft_vocab_size");
     args.draft_vocab_size(draft_vocab ? draft_vocab->get<int64_t>()
                                       : args.vocab_size());
-#if defined(USE_CUDA)
-    if (is_python_model) {
-      configure_flashinfer_kv_cache_layout(args);
-    }
-#endif
     if (is_block_diffusion) {
       args.layers_to_capture({});
       args.attention_args().causal(config.value_or<bool>(

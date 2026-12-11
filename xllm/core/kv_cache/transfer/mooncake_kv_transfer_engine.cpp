@@ -478,21 +478,6 @@ Status MooncakeKVTransferState::set_cache_peer(
   return Status();
 }
 
-bool MooncakeKVTransferState::has_outgoing_plan(
-    const std::string& remote_addr,
-    CacheNamespace cache_namespace) const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  const auto link_it = cache_peer_links_.find(remote_addr);
-  if (link_it == cache_peer_links_.end() || !link_it->second.plan.has_value()) {
-    return false;
-  }
-  return std::any_of(link_it->second.plan->regions.begin(),
-                     link_it->second.plan->regions.end(),
-                     [cache_namespace](const StridedRegionTemplate& region) {
-                       return region.cache_namespace == cache_namespace;
-                     });
-}
-
 bool MooncakeKVTransferState::has_reshard_plan(
     const std::string& remote_addr) const {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -1063,12 +1048,6 @@ Status MooncakeKVTransferEngine::set_vmm_provider(
     std::shared_ptr<VmmKVTransferProvider> provider) {
   return cache_state_.set_vmm_provider(std::move(model_id),
                                        std::move(provider));
-}
-
-bool MooncakeKVTransferEngine::has_outgoing_plan(
-    const std::string& remote_addr,
-    CacheNamespace cache_namespace) const {
-  return cache_state_.has_outgoing_plan(remote_addr, cache_namespace);
 }
 
 bool MooncakeKVTransferEngine::has_reshard_plan(

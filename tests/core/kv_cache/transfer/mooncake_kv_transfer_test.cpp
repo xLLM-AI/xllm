@@ -506,7 +506,6 @@ TEST(MooncakeVmmKVTransferTest,
       .n_heads(64)
       .n_kv_heads(64)
       .head_dim(128)
-      .enable_mla(true)
       .kv_lora_rank(512)
       .qk_rope_head_dim(64)
       .index_n_heads(32)
@@ -534,9 +533,7 @@ TEST(MooncakeVmmKVTransferTest,
       make_args(/*rank=*/1,
                 /*world_size=*/2,
                 /*dp_size=*/1),
-      transfer_model_layout(model_args, kBlockTokens),
-      kBlockTokens,
-      /*is_spec_draft=*/false);
+      transfer_model_layout(model_args, kBlockTokens));
 
   transfer.register_kv_cache(caches, shape, torch::kBFloat16);
 
@@ -645,7 +642,6 @@ class MooncakeVirtualKVCachePullTest : public testing::Test {
         .n_heads(64)
         .n_kv_heads(64)
         .head_dim(128)
-        .enable_mla(true)
         .kv_lora_rank(512)
         .qk_rope_head_dim(64)
         .index_n_heads(32)
@@ -673,9 +669,7 @@ class MooncakeVirtualKVCachePullTest : public testing::Test {
         make_args(/*rank=*/1,
                   /*world_size=*/2,
                   /*dp_size=*/1),
-        transfer_model_layout(model_args, kBlockTokens),
-        kBlockTokens,
-        /*is_spec_draft=*/false);
+        transfer_model_layout(model_args, kBlockTokens));
     transfer_->register_kv_cache(caches, shape, torch::kBFloat16);
 
     mapping_.group_id = cache_group_id(BlockType::KV);
@@ -2192,7 +2186,8 @@ NpuMixedTransferCaches register_npu_mixed_transfer_caches(
   ModelArgs model_args;
   model_args.model_type("test").n_layers(2).n_heads(1).head_dim(512);
   transfer.configure_cache_layout(
-      make_args(0, 1, 1), transfer_model_layout(model_args, 1024), 1024, false);
+      make_args(/*rank=*/0, /*world_size=*/1, /*dp_size=*/1),
+      transfer_model_layout(model_args, /*block_token_capacity=*/1024));
   transfer.register_kv_cache(tensors.caches, KVCacheShape(), torch::kBFloat16);
   return tensors;
 }
@@ -2566,9 +2561,7 @@ TEST(MooncakeKVTransferDefaultTest,
       make_args(/*rank=*/0,
                 /*world_size=*/1,
                 /*dp_size=*/1),
-      transfer_model_layout(model_args, /*block_token_capacity=*/0),
-      /*block_token_capacity=*/0,
-      /*is_spec_draft=*/false);
+      transfer_model_layout(model_args, /*block_token_capacity=*/0));
 
   proto::KVCacheShape proto_shape;
   for (int64_t dim : {2, 1, 6}) {
@@ -2645,9 +2638,7 @@ TEST(MooncakeKVTransferDefaultTest, RegistersCompressedIndexAndKpoolTail) {
         make_args(/*rank=*/0,
                   /*world_size=*/1,
                   /*dp_size=*/1),
-        transfer_model_layout(args, /*block_token_capacity=*/16),
-        /*block_token_capacity=*/16,
-        /*is_spec_draft=*/false);
+        transfer_model_layout(args, /*block_token_capacity=*/16));
     transfer.register_kv_cache(caches, shape, torch::kBFloat16);
 
     const auto& manifests = transfer.local_cache_layout_.tensors;
@@ -2715,9 +2706,7 @@ TEST(MooncakeKVTransferDefaultTest, RegistersTp1SpecDraftBesideTp2MainCache) {
       make_args(/*rank=*/0,
                 /*world_size=*/2,
                 /*dp_size=*/1),
-      transfer_model_layout(model_args, /*block_token_capacity=*/3),
-      /*block_token_capacity=*/3,
-      /*is_spec_draft=*/false);
+      transfer_model_layout(model_args, /*block_token_capacity=*/3));
   const KVCacheShape main_shape(cache_capacity, model_args, /*world_size=*/2);
   std::vector<KVCache> main_caches;
   main_caches.emplace_back(
@@ -2729,15 +2718,14 @@ TEST(MooncakeKVTransferDefaultTest, RegistersTp1SpecDraftBesideTp2MainCache) {
       make_args(/*rank=*/0,
                 /*world_size=*/1,
                 /*dp_size=*/1),
-      transfer_model_layout(model_args, /*block_token_capacity=*/3),
-      /*block_token_capacity=*/3,
-      /*is_spec_draft=*/true);
+      transfer_model_layout(model_args, /*block_token_capacity=*/3));
   const KVCacheShape draft_shape(cache_capacity, model_args, /*world_size=*/1);
   std::vector<KVCache> draft_caches;
   draft_caches.emplace_back(
       KVCacheTensors{torch::zeros(draft_shape.key_cache_shape()),
                      torch::zeros(draft_shape.value_cache_shape())});
-  transfer.register_kv_cache_spec(draft_caches, draft_shape, torch::kFloat32);
+  transfer.register_kv_cache(
+      draft_caches, draft_shape, /*dtype=*/torch::kFloat32);
 
   EXPECT_EQ(transfer.local_cache_layout_.coordinates.tp_size, 2);
   ASSERT_EQ(transfer.local_cache_layout_.tensors.size(), 4U);
@@ -2804,7 +2792,8 @@ TEST(MooncakeKVTransferDefaultTest, PullCoversMainAndSpecLayoutsInOneRead) {
   spec_caches.emplace_back(LinearAttentionKVCacheTensors{torch::zeros({1, 3}),
                                                          torch::zeros({1, 5})});
   transfer.register_kv_cache(main_caches, KVCacheShape(), torch::kFloat32);
-  transfer.register_kv_cache_spec(spec_caches, KVCacheShape(), torch::kFloat32);
+  transfer.register_kv_cache(
+      spec_caches, KVCacheShape(), /*dtype=*/torch::kFloat32);
 
   KVTransferMapping kv_mapping;
   kv_mapping.group_id = cache_group_id(BlockType::KV);
@@ -2890,7 +2879,7 @@ TEST(MooncakeKVTransferDefaultTest, PushRejectsDuplicateMappingsBeforeMerge) {
 
   folly::SemiFuture<std::vector<std::string>> future =
       transfer.push_kv_blocks_async(
-          {info}, parallel_args, synchronizer, /*is_spec_draft=*/false);
+          {info}, parallel_args, synchronizer, caches);
   const std::vector<std::string> results = std::move(future).get();
   EXPECT_EQ(results, (std::vector<std::string>{"req"}));
   EXPECT_TRUE(engine_observer->move_calls.empty());
@@ -2976,7 +2965,7 @@ TEST(MooncakeKVTransferDefaultTest,
 
   folly::SemiFuture<std::vector<std::string>> future =
       transfer.push_kv_blocks_async(
-          {info}, parallel_args, synchronizer, /*is_spec_draft=*/false);
+          {info}, parallel_args, synchronizer, caches);
   const std::vector<std::string> results = std::move(future).get();
   EXPECT_EQ(results, (std::vector<std::string>{"req"}));
   EXPECT_TRUE(engine_observer->move_calls.empty());
@@ -3009,7 +2998,7 @@ TEST(MooncakeKVTransferDefaultTest,
 
   folly::SemiFuture<std::vector<std::string>> future =
       transfer.push_kv_blocks_async(
-          {info}, parallel_args, synchronizer, /*is_spec_draft=*/false);
+          {info}, parallel_args, synchronizer, caches);
   const std::vector<std::string> results = std::move(future).get();
   EXPECT_EQ(results, (std::vector<std::string>{"req"}));
   EXPECT_TRUE(engine_observer->move_calls.empty());
@@ -3228,7 +3217,7 @@ TEST(MooncakeKVTransferDefaultTest, NpuLinearIndexerScalePushAndPullRoundTrip) {
   const std::vector<std::string> results =
       local_transfer.push_kv_blocks(merged_infos,
                                     synchronizer,
-                                    /*is_spec_draft=*/false,
+                                    local_caches.caches,
                                     /*kv_split_rank=*/0,
                                     /*kv_split_size=*/1);
   EXPECT_TRUE(results.empty());
@@ -3315,7 +3304,7 @@ TEST(MooncakeKVTransferDefaultTest, PushPropagatesSynchronizeLayerFailure) {
   const std::vector<std::string> results =
       transfer.push_kv_blocks(merged_infos,
                               synchronizer,
-                              /*is_spec_draft=*/false,
+                              caches,
                               /*kv_split_rank=*/0,
                               /*kv_split_size=*/1);
   EXPECT_EQ(results, (std::vector<std::string>{"req"}));
@@ -3436,7 +3425,7 @@ TEST(MooncakeKVTransferDefaultTest,
   const KVCacheShape shape = make_indexer_int8_transfer_shape();
 
   transfer.register_kv_cache(main_caches, shape, torch::kBFloat16);
-  transfer.register_kv_cache_spec(draft_caches, shape, torch::kBFloat16);
+  transfer.register_kv_cache(draft_caches, shape, /*dtype=*/torch::kBFloat16);
 
   ASSERT_EQ(engine_observer->registered_addrs.size(), 2U);
   EXPECT_EQ(engine_observer->registered_addrs[0].size(), 10U);
