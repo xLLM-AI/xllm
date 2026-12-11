@@ -356,6 +356,7 @@ class MiniMaxH3Pipeline:
                 self._device,
                 self._tiles,
                 with_encoder=self._task_type == "ref2va" or self._tp.rank == 0,
+                encoder_on_cpu=self._task_type == "fl2va",
                 partition=self._tp if self._vae_decoder_partition else None,
                 decode_fp16=self._video_vae_fp16,
             )
@@ -442,6 +443,9 @@ class MiniMaxH3Pipeline:
         row_width: int,
     ) -> torch.Tensor:
         if self._tp.rank == 0:
+            if self._video_decoder.quant_conv.weight.device != self._device:
+                self._video_decoder.encoder.to(self._device)
+                self._video_decoder.quant_conv.to(self._device)
             height = geometry.latent_height * geometry.spatial_ratio
             width = geometry.latent_width * geometry.spatial_ratio
             latents = []

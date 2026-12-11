@@ -206,6 +206,8 @@ def load_component_weights(
     shards: Sequence[StateDictShard],
     device: torch.device,
     dtype_for: Callable[[str], torch.dtype],
+    *,
+    cpu_weight_prefixes: tuple[str, ...] = (),
 ) -> None:
     missing = set(model.state_dict())
     # Transformers may store a tied embedding only once in safetensors.
@@ -249,7 +251,10 @@ def load_component_weights(
                 if not value.is_floating_point() and target.is_floating_point():
                     raise ValueError(f"DiT weight {name} must be a dense floating point tensor")
                 dtype = dtype_for(name) if value.is_floating_point() else target.dtype
-            if device.type == "npu" and value.device.type == "cpu":
+            if name.startswith(cpu_weight_prefixes):
+                # A C++ StateDict can borrow its mmap for the duration of this call.
+                value = value.to(device="cpu", dtype=dtype, memory_format=torch.contiguous_format, copy=True)
+            elif device.type == "npu" and value.device.type == "cpu":
                 # Pack the local shard on the host and enqueue the transfer.
                 # Keep the pinned staging buffer alive until its batch completes.
                 staging = torch.empty(value.shape, dtype=dtype, device="cpu", pin_memory=True)

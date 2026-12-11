@@ -273,7 +273,9 @@ frame and optionally a second entry for the last frame, in that order. Set
 `name` and `modality` to `image` on each entry. For Base64 input, set `type` to
 `base64` and put the encoded image bytes in `base64`. Generate the prompt
 embedding and token tags with the same images in the same order. This request
-format also works with `--model_impl=python`.
+format also works with `--model_impl=python`. The Python video encoder starts
+on the host and moves to the NPU on the first keyframe request on each TP
+leader. Subsequent requests reuse the resident encoder.
 
 The current service supports batch one and `num_videos_per_prompt=1`.
 Resolution and frame count are aligned to model requirements; the resulting
