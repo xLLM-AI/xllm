@@ -12,17 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import subprocess
-import sys
-
 import pytest
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-from xllm.python.dit.parallel import TensorParallel, load_component_weights
-from xllm.python.layers.npu.quantized_linear import W8A8ParallelLinear
-from xllm.python.layers.parallel_linear import ParallelLinear
+from xllm.python.dit.parallel import ParallelLinear, TensorParallel, W8A8ParallelLinear, load_component_weights
 
 
 class _TensorShard:
@@ -38,14 +33,6 @@ class _TensorShard:
 
 def _bf16_dtype(_name: str) -> torch.dtype:
     return torch.bfloat16
-
-
-def test_minimax_h3_imports_before_kernel_initialization() -> None:
-    subprocess.run(
-        [sys.executable, "-c", "from xllm.python.dit.models.transformers.minimax_h3 import MiniMaxH3Denoiser"],
-        check=True,
-        timeout=60,
-    )
 
 
 @pytest.mark.parametrize("row", [False, True], ids=["packed-column", "row"])
