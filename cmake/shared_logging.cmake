@@ -11,8 +11,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Ascend Mooncake uses shared libraries. A single shared glog/gflags pair
-# prevents their static initializers from registering the same flags twice.
+# xLLM and Mooncake share one glog/gflags pair so shared libraries do not
+# register the same flags more than once.
 # Install separately so downstream find_package calls receive imported targets,
 # including Mooncake's compile definitions on glog::glog.
 include(FetchContent)
