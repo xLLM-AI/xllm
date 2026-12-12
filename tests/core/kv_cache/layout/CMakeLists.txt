@@ -69,6 +69,7 @@ cc_test(
 cc_test(
   NAME
     vmm_kv_layout_test
+  CPU_ONLY
   SRCS
     vmm_kv_layout_test.cpp
   DEPS

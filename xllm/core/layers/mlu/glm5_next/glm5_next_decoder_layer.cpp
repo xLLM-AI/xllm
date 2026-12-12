@@ -23,7 +23,6 @@ limitations under the License.
 #include <tuple>
 #include <vector>
 
-#include "core/kv_cache/layout/kv_cache_layout_policy.h"
 #include "core/util/tensor_helper.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "layers/mlu/dsa_topk_relay.h"
@@ -50,14 +49,6 @@ Glm5NextDecoderLayerImpl::Glm5NextDecoderLayerImpl(
     const DsaTopkSharePlan& topk_share_plan)
     : topk_share_decision_(topk_share_plan.decision_for(layer_id)) {
   const ModelArgs& args = context.get_model_args();
-  const std::string attention_type =
-      layer_type_at(args.layer_types(), layer_id, "deepseek_sparse_attention");
-  CHECK(attention_type == "linear_attention" ||
-        attention_type == "deepseek_sparse_attention" ||
-        attention_type == "attention" || attention_type == "full_attention")
-      << "Unsupported GLM5-Next attention layer type at layer " << layer_id
-      << ": " << attention_type;
-
   const std::string mlp_type = layer_type_at(
       args.mlp_layer_types(),
       layer_id,
@@ -91,8 +82,7 @@ Glm5NextDecoderLayerImpl::Glm5NextDecoderLayerImpl(
   input_norm_ = register_module("input_layernorm", RMSNorm(context));
   post_norm_ = register_module("post_attention_layernorm", RMSNorm(context));
 
-  if (is_linear_attention_layer(
-          layer_id, /*full_attention_interval=*/1, args.layer_types())) {
+  if (is_linear_attention_layer(args, layer_id)) {
     kda_ = register_module("self_attn", Glm5NextKDA(context));
   } else {
     dsa_ = register_module(

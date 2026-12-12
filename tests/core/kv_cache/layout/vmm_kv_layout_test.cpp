@@ -84,6 +84,18 @@ TEST(VmmKVLayoutTest, CountsHybridTargetAndFullAttentionDraftLayers) {
   VmmKVLayout layout(target_capacity);
   EXPECT_EQ(layout.physical_pages(kPageSize), 4U);
 
+  ModelArgs explicit_target = target_args;
+  explicit_target.layer_types({"linear_attention",
+                               "linear_attention",
+                               "linear_attention",
+                               "attention",
+                               "linear_attention",
+                               "linear_attention",
+                               "linear_attention",
+                               "deepseek_sparse_attention"});
+  attach_model_layout(target_capacity, explicit_target);
+  EXPECT_EQ(VmmKVLayout(target_capacity).physical_pages(kPageSize), 4U);
+
   // MTP's sole layer uses paged attention despite the target's interval.
   ModelArgs draft_args = target_args;
   draft_args.n_layers(1).n_heads(1).n_kv_heads(1).layer_types(

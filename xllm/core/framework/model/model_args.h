@@ -1134,40 +1134,45 @@ struct ModelArgs {
   FORWARD_PROPERTY(std::string, time_shift_type, scheduler_args);
 };
 
-// Qwen hybrid models may describe full-attention layers explicitly via
-// layer_types or implicitly via full_attention_interval.
-inline bool is_full_attention_layer(const ModelArgs& args, int64_t layer_id) {
-  const auto& hybrid_layer_types = args.layer_types();
-  if (layer_id >= 0 &&
-      layer_id < static_cast<int64_t>(hybrid_layer_types.size())) {
-    const auto& layer_type = hybrid_layer_types[layer_id];
-    // deepseek_sparse_attention (glm5_next DSA layers) is a full-attention
-    // variant: it uses paged KV, not the linear (conv/ssm) state cache. Treat
-    // it as full attention here so capacity estimation and per-layer dispatch
-    // classify it correctly (mirrors is_linear_attention_layer's exclusion).
-    return layer_type == "full_attention" || layer_type == "attention" ||
-           layer_type == "deepseek_sparse_attention";
-  }
+enum class AttentionLayerKind { FULL, LINEAR };
 
-  int32_t attention_interval = args.full_attention_interval();
-  if (attention_interval <= 1) {
-    return true;
+inline std::optional<AttentionLayerKind> parse_attention_layer_kind(
+    std::string_view label) {
+  if (label == "full_attention" || label == "attention" ||
+      label == "deepseek_sparse_attention") {
+    return AttentionLayerKind::FULL;
   }
-  return (layer_id + 1) % attention_interval == 0;
+  if (label == "linear_attention" || label == "rwkv7") {
+    return AttentionLayerKind::LINEAR;
+  }
+  return std::nullopt;
+}
+
+inline bool is_linear_attention_layer(const ModelArgs& args, int64_t layer_id) {
+  const auto& layer_types = args.layer_types();
+  if (!layer_types.empty()) {
+    return layer_id >= 0 &&
+           layer_id < static_cast<int64_t>(layer_types.size()) &&
+           parse_attention_layer_kind(layer_types[layer_id]) ==
+               AttentionLayerKind::LINEAR;
+  }
+  const int32_t interval = args.full_attention_interval();
+  return interval > 1 && (layer_id + 1) % interval != 0;
+}
+
+inline bool is_full_attention_layer(const ModelArgs& args, int64_t layer_id) {
+  return !is_linear_attention_layer(args, layer_id);
 }
 
 inline bool has_linear_attention_layers(const ModelArgs& args) {
-  const auto& hybrid_layer_types = args.layer_types();
-  if (!hybrid_layer_types.empty()) {
-    return std::any_of(hybrid_layer_types.begin(),
-                       hybrid_layer_types.end(),
-                       [](const std::string& layer_type) {
-                         return layer_type != "full_attention" &&
-                                layer_type != "attention" &&
-                                layer_type != "deepseek_sparse_attention";
-                       });
+  const auto& layer_types = args.layer_types();
+  if (layer_types.empty()) {
+    return is_linear_attention_layer(args, /*layer_id=*/0);
   }
-  return args.full_attention_interval() > 1;
+  return std::any_of(
+      layer_types.begin(), layer_types.end(), [](const std::string& label) {
+        return parse_attention_layer_kind(label) == AttentionLayerKind::LINEAR;
+      });
 }
 
 // DeepSeek-V4 MTP stashes the pre-hc_head 3D hidden flattened to
