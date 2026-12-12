@@ -19,7 +19,8 @@ import json
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Sequence
+from functools import partial
+from typing import TYPE_CHECKING, Any, Sequence, cast
 
 import torch
 import torch.nn as nn
@@ -48,8 +49,8 @@ from xllm.python.models.deepseek_v4 import (
     DeepseekV4MoE,
     DeepseekV4RotaryEmbedding,
     _DeepseekHyperConnection,
+    _find_checkpoint_key,
     _require_checkpoint_key,
-    _resolve_dsv4_moe_prefix,
 )
 from xllm.python.models.deepseek_v32 import DeepseekV3MLP, W8A8DynamicLinear
 from xllm.python.models.deepseek_v41_engram import (
@@ -67,7 +68,8 @@ from xllm.python.models.deepseek_v41_engram import (
 )
 
 if TYPE_CHECKING:
-    from xllm.python.attention.csa2_attention import Csa2LayerContext
+    from xllm.python.attention.csa2_attention import Csa2AttentionBackend, Csa2LayerContext
+    from xllm.python.attention.dsa_metadata import DsaMetadata
 
 
 CSA2_MODE_SWA = "swa"
@@ -99,63 +101,36 @@ class CSA2LayerMode:
         return self.mode == CSA2_MODE_REUSE
 
 
-class CSA2LayerPlan:
-    def __init__(self, modes: list[CSA2LayerMode]) -> None:
-        self._modes = modes
-
-    def mode(self, layer_id: int) -> CSA2LayerMode:
-        if layer_id < 0 or layer_id >= len(self._modes):
-            raise IndexError(f"layer {layer_id} outside the CSA2 plan's {len(self._modes)} layers")
-        return self._modes[layer_id]
-
-    @classmethod
-    def build(
-        cls,
-        n_layers: int,
-        compress_ratios: Sequence[int],
-        kv_source_layer_ids: Sequence[int],
-        index_source_layer_ids: Sequence[int],
-    ) -> CSA2LayerPlan:
-        kv_sources = sorted({int(source) for source in kv_source_layer_ids})
-        index_sources = sorted({int(source) for source in index_source_layer_ids})
-        kv_source_set = set(kv_sources)
-        index_source_set = set(index_sources)
-        for source in kv_sources:
+def _build_csa2_layer_modes(cfg: DeepseekV41Config) -> list[CSA2LayerMode]:
+    index_source_set = set(cfg.index_source_layer_ids)
+    kv_sources = sorted(set(cfg.kv_source_layer_ids))
+    index_sources = sorted(index_source_set)
+    n_layers = cfg.n_layers
+    for kind, sources in (("kv", kv_sources), ("index", index_sources)):
+        for source in sources:
             if not 0 <= source < n_layers:
-                raise ValueError(f"kv source layer {source} is outside the model's {n_layers} layers")
-        for source in index_sources:
-            if not 0 <= source < n_layers:
-                raise ValueError(f"index source layer {source} is outside the model's {n_layers} layers")
-        non_indexed = [source for source in kv_sources if source not in index_source_set]
-        if non_indexed:
-            raise ValueError(f"kv source layers must also be index sources: {non_indexed}")
-        for source in index_sources:
-            if not any(kv_source <= source for kv_source in kv_sources):
-                raise ValueError(f"index source layer {source} has no preceding kv source layer")
-        ratios = [int(ratio) for ratio in compress_ratios]
-        for source in kv_sources:
-            if source >= len(ratios) or ratios[source] <= 0:
-                raise ValueError(f"kv source layer {source} must have a positive compress ratio")
+                raise ValueError(f"{kind} source layer {source} is outside the model's {n_layers} layers")
+    non_indexed = [source for source in kv_sources if source not in index_source_set]
+    if non_indexed:
+        raise ValueError(f"kv source layers must also be index sources: {non_indexed}")
+    first_kv_source = kv_sources[0] if kv_sources else n_layers
+    if index_sources and index_sources[0] < first_kv_source:
+        raise ValueError(f"index source layer {index_sources[0]} has no preceding kv source layer")
+    ratios = cfg.compress_ratios
+    for source in kv_sources:
+        if source >= len(ratios) or ratios[source] <= 0:
+            raise ValueError(f"kv source layer {source} must have a positive compress ratio")
 
-        modes: list[CSA2LayerMode] = []
-        for layer_id in range(n_layers):
-            ratio = ratios[layer_id] if layer_id < len(ratios) else 0
-            kv_source = max((source for source in kv_sources if source <= layer_id), default=-1)
-            if ratio <= 0 or kv_source < 0:
-                mode = CSA2_MODE_SWA
-            elif layer_id in kv_source_set:
-                mode = CSA2_MODE_FULL
-            elif layer_id in index_source_set:
-                mode = CSA2_MODE_REINDEX
-            else:
-                mode = CSA2_MODE_REUSE
-            modes.append(
-                CSA2LayerMode(
-                    mode=mode,
-                    compress_ratio=max(ratio, 0),
-                )
-            )
-        return cls(modes)
+    source_modes = dict.fromkeys(index_sources, CSA2_MODE_REINDEX)
+    source_modes.update(dict.fromkeys(kv_sources, CSA2_MODE_FULL))
+    modes: list[CSA2LayerMode] = []
+    for layer_id in range(n_layers):
+        ratio = ratios[layer_id] if layer_id < len(ratios) else 0
+        mode = (
+            CSA2_MODE_SWA if ratio <= 0 or layer_id < first_kv_source else source_modes.get(layer_id, CSA2_MODE_REUSE)
+        )
+        modes.append(CSA2LayerMode(mode=mode, compress_ratio=max(ratio, 0)))
+    return modes
 
 
 def _int_list(d: dict[str, Any], key: str) -> list[int]:
@@ -343,12 +318,6 @@ class DeepseekV41HyperConnection(_DeepseekHyperConnection):
             comb.transpose(-2, -1).contiguous().unsqueeze(0),
         ).squeeze(0)
 
-    @staticmethod
-    def make_identity_pre_mix(x: torch.Tensor, hc_mult: int) -> torch.Tensor:
-        pre_mix = torch.zeros(x.size(0), hc_mult, dtype=torch.float32, device=x.device)
-        pre_mix[:, 0] = 1.0
-        return pre_mix
-
 
 class DeepseekV41Indexer(nn.Module):
     def __init__(
@@ -497,7 +466,7 @@ class DeepseekV41Attention(Attention):
         q = apply_interleaved_rope(q, positions, cos_sin_cache)
         kv = self.kv_a_layernorm(self.kv_proj(hidden))
         kv = apply_interleaved_rope(kv, positions, cos_sin_cache)
-        kv = fp8_act_qdq(kv, 32)
+        kv = fp8_act_qdq(kv)
         self._csa2_ctx = Csa2LayerContext(
             x=hidden,
             qr=qr,
@@ -676,7 +645,6 @@ class DeepseekV41DecoderLayer(nn.Module):
     ) -> None:
         dtype = cfg.dtype
         super().__init__()
-        self.mode = mode
         self.hc = DeepseekV41HyperConnection(cfg, device)
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
         self.self_attn = DeepseekV41Attention(cfg, layer_id, device, mode, quant_mode)
@@ -714,13 +682,11 @@ class DeepseekV41DecoderLayer(nn.Module):
         hidden: torch.Tensor,
         positions: torch.Tensor,
         cos_sin_cache: torch.Tensor,
-        input_ids: torch.Tensor | None = None,
-        pre_mix: torch.Tensor | None = None,
+        input_ids: torch.Tensor,
+        pre_mix: torch.Tensor,
         engram_hashes: torch.Tensor | None = None,
         engram_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if pre_mix is None:
-            pre_mix = DeepseekV41HyperConnection.make_identity_pre_mix(hidden, self.hc.hc_mult)
         # Engram injection happens between the previous sublayer's post and
         # this block's pre, on the full hc stream, so the mix coefficients
         # see the injected stream.
@@ -764,13 +730,8 @@ class DeepseekV41Model(nn.Module):
                 "DeepSeek-V4.1 context parallelism is scheduled with the Phase-6 distributed work"
             )
         self.cfg = cfg
-        self.csa2_plan = CSA2LayerPlan.build(
-            cfg.n_layers,
-            cfg.compress_ratios,
-            cfg.kv_source_layer_ids,
-            cfg.index_source_layer_ids,
-        )
-        self.engram_layout: EngramLayout | None = None
+        layer_modes = _build_csa2_layer_modes(cfg)
+        engram_layout = None
         self.engram_hash: EngramHashState | None = None
         self.engram_gate_unrotate = None
         if cfg.engram_layer_ids:
@@ -779,7 +740,7 @@ class DeepseekV41Model(nn.Module):
                     "DeepSeek-V4.1 engram is enabled (engram_layer_ids="
                     f"{cfg.engram_layer_ids}) but engram_pad_token_id is unset"
                 )
-            self.engram_layout = EngramLayout(
+            engram_layout = EngramLayout(
                 cfg.engram_layer_ids,
                 cfg.engram_num_embeddings,
                 cfg.engram_max_ngram_size,
@@ -789,9 +750,7 @@ class DeepseekV41Model(nn.Module):
                 cfg.engram_compressed_vocab_size,
                 cfg.engram_pad_token_id,
             )
-            self.engram_hash = EngramHashState.from_checkpoint(self.engram_layout, cfg.vocab_size, cfg.model_path).to(
-                device
-            )
+            self.engram_hash = EngramHashState.from_checkpoint(engram_layout, cfg.vocab_size, cfg.model_path).to(device)
             if quant_mode == V41_QUANT_ASCEND:
                 # QuaRot exports need the unrotated residual stream for the Engram gate.
                 self.engram_gate_unrotate = load_quarot_gate_unrotate(cfg.model_path, device)
@@ -805,12 +764,12 @@ class DeepseekV41Model(nn.Module):
                     cfg,
                     i,
                     device,
-                    self.csa2_plan.mode(i),
+                    mode,
                     quant_mode,
-                    self.engram_layout,
+                    engram_layout,
                     engram_gate_unrotate=self.engram_gate_unrotate,
                 )
-                for i in range(cfg.n_layers)
+                for i, mode in enumerate(layer_modes)
             ]
         )
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
@@ -833,65 +792,53 @@ class DeepseekV41Model(nn.Module):
             device=device,
         )
 
-    @staticmethod
-    def _compute_engram_hashes(
-        hash_state: EngramHashState,
-        backend: Any,
-        metadata: Any,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        dsa = getattr(metadata, "dsa_metadata", None)
-        swa_group = backend.swa_group_metadata(dsa)
-        if swa_group is None or not hash_state.ensure_cache(swa_group.cache):
-            return None, None
-        seq_lens_q = dsa.seq_lens_q.reshape(-1).to(torch.int64)
-        q_cu = torch.cat((torch.zeros(1, dtype=torch.int64, device=seq_lens_q.device), seq_lens_q.cumsum(0)))
-        dead = image_sentinel_mask(input_ids)
-        hashes = hash_state(
-            input_ids,
-            positions,
-            q_cu,
-            dead,
-            swa_group.slot_mapping,
-            swa_group.block_table,
-            swa_group.block_size,
-        )
-        return hashes, ~dead
-
     def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         hidden = self.embed_tokens(input_ids)
         positions = positions.to(torch.int64).contiguous()
         context = get_forward_context()
-        backend = context.attention_backend
+        backend = cast("Csa2AttentionBackend", context.attention_backend)
         metadata = context.metadata
         graph_mode = bool(getattr(metadata, "dsa_graph_mode", False))
         if not (graph_mode and getattr(metadata, "dsa_metadata", None) is not None):
-            backend.reset_forward(metadata)
-            metadata.dsa_graph_mode = graph_mode
-            metadata.dsa_positions = positions
             prepare_dsa = getattr(backend, "prepare_dsa_metadata_for_forward", None)
             if prepare_dsa is None:
                 raise RuntimeError("DeepSeek-V4.1 requires prepare_dsa_metadata_for_forward")
+            backend.reset_forward(metadata)
+            metadata.dsa_graph_mode = graph_mode
+            metadata.dsa_positions = positions
             prepare_dsa(metadata)
 
+        layers = cast("Sequence[DeepseekV41DecoderLayer]", self.layers)
         engram_hashes: torch.Tensor | None = None
         engram_mask: torch.Tensor | None = None
-        if self.engram_hash is not None:
-            engram_hashes, engram_mask = self._compute_engram_hashes(
-                self.engram_hash, backend, metadata, input_ids, positions
-            )
-            if engram_hashes is not None:
-                for layer in self.layers:
-                    engram = getattr(layer, "engram", None)
+        hash_state = self.engram_hash
+        if hash_state is not None and (dsa := cast("DsaMetadata | None", metadata.dsa_metadata)) is not None:
+            swa_group = backend.swa_group_metadata(dsa)
+            if swa_group is not None and hash_state.ensure_cache(swa_group.cache):
+                seq_lens_q = dsa.seq_lens_q.reshape(-1).to(torch.int64)
+                q_cu = torch.cat((torch.zeros(1, dtype=torch.int64, device=seq_lens_q.device), seq_lens_q.cumsum(0)))
+                dead = image_sentinel_mask(input_ids)
+                engram_hashes = hash_state(
+                    input_ids,
+                    positions,
+                    q_cu,
+                    dead,
+                    swa_group.slot_mapping,
+                    swa_group.block_table,
+                    swa_group.block_size,
+                )
+                engram_mask = ~dead
+                for layer in layers:
+                    engram = layer.engram
                     if engram is not None:
                         engram.prepare_embeddings(engram_hashes[:, engram.layer_hash_index].to(torch.int64))
 
         hidden = hidden.unsqueeze(1).expand(-1, self.cfg.hc_mult, -1).contiguous()
-        pre_mix = DeepseekV41HyperConnection.make_identity_pre_mix(hidden, self.cfg.hc_mult)
-        for layer_id, layer in enumerate(self.layers):
+        pre_mix = torch.zeros(hidden.shape[:2], dtype=torch.float32, device=hidden.device)
+        pre_mix[:, 0] = 1.0
+        for layer_id, layer in enumerate(layers):
             layer_cos_sin_cache = (
-                self.compress_rotary.cos_sin_cache if layer.mode.is_csa2 else self.rotary.cos_sin_cache
+                self.compress_rotary.cos_sin_cache if layer.self_attn.mode.is_csa2 else self.rotary.cos_sin_cache
             )
             hidden, pre_mix = layer(
                 hidden,
@@ -903,7 +850,7 @@ class DeepseekV41Model(nn.Module):
                 engram_mask,
             )
             record_layer_event(layer_id)
-        merged = self.layers[-1].hc.hc_pre(hidden, pre_mix)
+        merged = layers[-1].hc.hc_pre(hidden, pre_mix)
         return self.norm(merged)
 
 
@@ -926,14 +873,25 @@ class DeepseekV41ForCausalLM(PyModelBase):
         )
 
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
-        if self.quant_mode == V41_QUANT_ASCEND:
-            self._load_weights_ascend(state_dicts)
-        else:
-            self._load_weights_torch(state_dicts)
+        loader = W8A8WeightLoader(self, state_dicts, self.cfg.tp_size, self.cfg.tp_rank)
+        norm = loader.get_tensor("norm.weight")
+        head_key = _require_checkpoint_key(
+            loader,
+            ("lm_head.weight", "model.lm_head.weight", "model.head.weight", "head.weight"),
+            "checkpoint output-head weight",
+        )
+        head = loader.get_tensor(head_key)
 
-    def _load_weights_torch(self, state_dicts: Sequence[StateDictLike]) -> None:
+        if self.quant_mode == V41_QUANT_ASCEND:
+            self._load_weights_ascend(loader)
+        else:
+            self._load_weights_torch(loader)
+
+        loader.copy_in("model.norm.weight", norm)
+        loader.copy_in("lm_head.weight", loader.shard(head, dim=0))
+
+    def _load_weights_torch(self, loader: W8A8WeightLoader) -> None:
         cfg = self.cfg
-        loader = W8A8WeightLoader(self, state_dicts, cfg.tp_size, cfg.tp_rank)
         is_fp8 = self.quant_mode == V41_QUANT_FP8
 
         def _linear(ckpt_prefix: str, param_prefix: str, shard_dim: int | None = None) -> None:
@@ -952,7 +910,6 @@ class DeepseekV41ForCausalLM(PyModelBase):
         for i in range(cfg.n_layers):
             ck = f"layers.{i}."
             pm = f"model.layers.{i}."
-            attn = self.model.layers[i].self_attn
             for ckpt_name, param_name, shard_dim in (
                 ("attn.wq_a", "self_attn.q_a_proj", None),
                 ("attn.wq_b", "self_attn.q_b_proj", 0),
@@ -969,34 +926,29 @@ class DeepseekV41ForCausalLM(PyModelBase):
                 pm + "self_attn.kv_a_layernorm.weight",
                 loader.get_tensor(ck + "attn.kv_norm.weight"),
             )
-            self._load_attention_extras(loader, ck, pm, attn, _linear)
+            self._load_attention_extras(loader, i, _linear)
             mlp = self.model.layers[i].mlp
             if isinstance(mlp, DeepseekV41MoE):
-                self._load_torch_moe(loader, ck, pm, mlp)
+                self._load_torch_moe(loader, i)
+                for name in ("w1", "w2", "w3"):
+                    _linear(ck + f"ffn.shared_experts.{name}", pm + f"mlp.shared_{name}")
             elif isinstance(mlp, DeepseekV41TorchMLP):
                 for name in ("w1", "w2", "w3"):
                     _linear(ck + f"ffn.{name}", pm + f"mlp.{name}")
-            eng = self.model.layers[i].engram
-            if eng is not None:
-                self._load_engram_torch(loader, ck, pm, eng, is_fp8)
-        loader.copy_in("model.norm.weight", loader.get_tensor("norm.weight"))
-        self._load_lm_head(loader)
+            self._load_engram(loader, i)
 
-    def _load_torch_moe(
-        self,
-        loader: W8A8WeightLoader,
-        ck: str,
-        pm: str,
-        mlp: DeepseekV41MoE,
-    ) -> None:
+    def _load_torch_moe(self, loader: W8A8WeightLoader, layer_id: int) -> None:
+        layer = cast("DeepseekV41DecoderLayer", cast("DeepseekV41Model", self.model).layers[layer_id])
+        mlp = cast("DeepseekV41MoE", layer.mlp)
+        ck = f"layers.{layer_id}.ffn."
+        pm = f"model.layers.{layer_id}.mlp."
         is_fp8 = self.quant_mode == V41_QUANT_FP8
-        loader.copy_in(pm + "mlp.gate.weight", loader.get_tensor(ck + "ffn.gate.weight"))
-        loader.copy_in(
-            pm + "mlp.e_score_correction_bias",
-            loader.get_tensor(ck + "ffn.gate.bias"),
-        )
-        if loader.has(ck + "ffn.gate.bias_vl"):
-            loader.copy_in(pm + "mlp.gate_bias_vl", loader.get_tensor(ck + "ffn.gate.bias_vl"))
+        gate = loader.get_tensor(ck + "gate.weight")
+        bias = loader.get_tensor(ck + "gate.bias")
+        loader.copy_in(pm + "gate.weight", gate)
+        loader.copy_in(pm + "e_score_correction_bias", bias)
+        if loader.has(ck + "gate.bias_vl"):
+            loader.copy_in(pm + "gate_bias_vl", loader.get_tensor(ck + "gate.bias_vl"))
             mlp.gate_bias_vl_loaded = True
         gate_and_up_slots = mlp.experts_w13.data
         inter = gate_and_up_slots.shape[1] // 2
@@ -1007,7 +959,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
                 ("w2", mlp.experts_w2.data[local_slot]),
                 ("w3", gate_and_up_slots[local_slot, inter:]),
             ):
-                prefix = ck + f"ffn.experts.{expert}.{name}"
+                prefix = ck + f"experts.{expert}.{name}"
                 weight = loader.get_tensor(prefix + ".weight")
                 if is_fp8:
                     weight = dequant_fp4_group(
@@ -1015,98 +967,85 @@ class DeepseekV41ForCausalLM(PyModelBase):
                         loader.get_tensor(prefix + ".scale"),
                     )
                 target.copy_(weight.to(target.dtype))
-        shared_prefix = ck + "ffn.shared_experts."
-        for name, module_name in (
-            ("w1", "shared_w1"),
-            ("w2", "shared_w2"),
-            ("w3", "shared_w3"),
-        ):
-            prefix = shared_prefix + name
-            weight = loader.get_tensor(prefix + ".weight")
-            if is_fp8:
-                weight = dequant_fp8_block(
-                    weight,
-                    loader.get_tensor(prefix + ".scale"),
+
+    def _load_engram(self, loader: W8A8WeightLoader, layer_id: int) -> None:
+        layer = cast("DeepseekV41DecoderLayer", cast("DeepseekV41Model", self.model).layers[layer_id])
+        if layer.engram is None:
+            return
+        embed = layer.engram.embed_tokens
+        ck = f"layers.{layer_id}.engram."
+        pm = f"model.layers.{layer_id}.engram."
+        int8_storage = embed.storage == ENGRAM_STORAGE_INT8
+
+        table = loader.get_tensor(ck + "embed.weight")
+        if int8_storage:
+            if table.dtype == torch.uint8:
+                table = table.view(torch.int8)
+            if table.dtype != torch.int8:
+                raise NotImplementedError(f"engram table {ck} has dtype {table.dtype}; expected int8_sym export")
+        elif table.element_size() == 1:
+            table = table.view(torch.uint8)
+
+        if table.size(0) < embed.num_embeddings:
+            raise ValueError(f"engram table {ck} has {table.size(0)} rows, config declares {embed.num_embeddings}")
+
+        scale = loader.get_tensor(ck + "embed.scale")
+        if int8_storage:
+            if scale.dtype != torch.float32:
+                raise NotImplementedError(
+                    f"engram table scale {ck} has dtype {scale.dtype}; expected float32 group scales of the int8_sym export"
                 )
-            loader.copy_in(pm + f"mlp.{module_name}.weight", weight)
+        elif scale.element_size() == 1:
+            scale = scale.view(torch.uint8)
 
-    @staticmethod
-    def _load_engram_torch(
-        loader: W8A8WeightLoader,
-        ck: str,
-        pm: str,
-        eng: Engram,
-        is_fp8: bool,
-    ) -> None:
-        table = loader.get_tensor(ck + "engram.embed.weight")
-        table_u8 = table.view(torch.uint8) if table.element_size() == 1 else table
-        scale = loader.get_tensor(ck + "engram.embed.scale")
-        scale_u8 = scale.view(torch.uint8) if scale.element_size() == 1 else scale
-        start = eng.embed_tokens.vocab_start
-        rows = eng.embed_tokens.part_num_embeddings
-        if table_u8.size(0) < eng.embed_tokens.num_embeddings:
-            raise ValueError(
-                f"engram table {ck} has {table_u8.size(0)} rows, config declares {eng.embed_tokens.num_embeddings}"
-            )
+        wkv = loader.get_tensor(ck + "wkv.weight")
+        wkv_scale = loader.get_tensor(ck + "wkv.scale") if self.quant_mode == V41_QUANT_FP8 else None
+        q_weight = loader.get_tensor(ck + "q_weight")
+        k_weight = loader.get_tensor(ck + "k_weight")
+
+        rows = embed.part_num_embeddings
         if rows > 0:
-            local_scale = scale_u8.narrow(0, start, rows)
-            _validate_ue8m0_scale_bytes(local_scale)
-            eng.embed_tokens.weight.data.copy_(table_u8.narrow(0, start, rows))
-            eng.embed_tokens.weight_scale.data.copy_(local_scale)
-        wkv = loader.get_tensor(ck + "engram.wkv.weight")
-        if is_fp8:
-            wkv = dequant_fp8_block(
-                wkv,
-                loader.get_tensor(ck + "engram.wkv.scale"),
-            )
-        loader.copy_in(pm + "engram.wkv.weight", wkv)
-        loader.copy_in(pm + "engram.q_weight", loader.get_tensor(ck + "engram.q_weight"))
-        loader.copy_in(pm + "engram.k_weight", loader.get_tensor(ck + "engram.k_weight"))
+            start = embed.vocab_start
+            local_scale = scale.narrow(0, start, rows)
+            if not int8_storage:
+                _validate_ue8m0_scale_bytes(local_scale)
+            # Direct H2D copy from mmap avoids materializing another device shard.
+            embed.weight.data.copy_(table.narrow(0, start, rows))
+            embed.weight_scale.data.copy_(local_scale)
 
-    def _load_weights_ascend(self, state_dicts: Sequence[StateDictLike]) -> None:
-        cfg = self.cfg
-        loader = W8A8WeightLoader(self, state_dicts, cfg.tp_size, cfg.tp_rank)
+        if wkv_scale is not None:
+            wkv = dequant_fp8_block(wkv, wkv_scale)
+        loader.copy_in(pm + "wkv.weight", wkv)
+        loader.copy_in(pm + "q_weight", q_weight)
+        loader.copy_in(pm + "k_weight", k_weight)
 
-        def _w8a8(
-            ckpt_prefix: str,
-            param_prefix: str,
-            shard_dims: dict | None = None,
-            required: bool = False,
-        ) -> None:
-            load_w8a8_dynamic_projection(
-                loader,
-                ckpt_prefix,
-                param_prefix,
-                shard_dims,
-                require_weight_and_scale=required,
-                fill_missing_offset=True,
-                description=f"DeepSeek-V4.1 W8A8 {ckpt_prefix}",
-            )
+    def _load_weights_ascend(self, loader: W8A8WeightLoader) -> None:
+        load_w8a8 = partial(
+            load_w8a8_dynamic_projection,
+            loader,
+            require_weight_and_scale=True,
+            fill_missing_offset=True,
+            description="DeepSeek-V4.1 W8A8",
+        )
 
         loader.copy_in(
             "model.embed_tokens.weight",
             loader.shard(loader.get_tensor("embed.weight"), dim=1),
         )
-        for i in range(cfg.n_layers):
+        for i, module in enumerate(cast("DeepseekV41Model", self.model).layers):
+            layer = cast("DeepseekV41DecoderLayer", module)
             ck = f"layers.{i}."
             pm = f"model.layers.{i}."
-            attn = self.model.layers[i].self_attn
-            _w8a8(ck + "attn.wq_a", pm + "self_attn.q_a_proj", required=True)
-            _w8a8(
+            attn = layer.self_attn
+            load_w8a8(ck + "attn.wq_a", pm + "self_attn.q_a_proj")
+            load_w8a8(
                 ck + "attn.wq_b",
                 pm + "self_attn.q_b_proj",
                 {"weight": 0, "weight_scale": 0, "weight_offset": 0},
-                required=True,
             )
-            _w8a8(ck + "attn.wkv", pm + "self_attn.kv_proj", required=True)
-            loader.copy_in(
-                pm + "self_attn.o_a_proj.weight",
-                loader.shard(loader.get_tensor(ck + "attn.wo_a.weight"), dim=0),
-            )
-            loader.copy_in(
-                pm + "self_attn.o_b_proj.weight",
-                loader.shard(loader.get_tensor(ck + "attn.wo_b.weight"), dim=1),
-            )
+            load_w8a8(ck + "attn.wkv", pm + "self_attn.kv_proj")
+            loader.load_projection(ck + "attn.wo_a", pm + "self_attn.o_a_proj", ("weight",), {"weight": 0})
+            loader.load_projection(ck + "attn.wo_b", pm + "self_attn.o_b_proj", ("weight",), {"weight": 1})
             loader.copy_in(
                 pm + "self_attn.q_a_layernorm.weight",
                 loader.get_tensor(ck + "attn.q_norm.weight"),
@@ -1115,36 +1054,29 @@ class DeepseekV41ForCausalLM(PyModelBase):
                 pm + "self_attn.kv_a_layernorm.weight",
                 loader.get_tensor(ck + "attn.kv_norm.weight"),
             )
-            self._load_attention_extras(
-                loader, ck, pm, attn, lambda source, target: _w8a8(source, target, required=True)
-            )
+            self._load_attention_extras(loader, i, load_w8a8)
             attn.process_weights_after_loading()
-            mlp = self.model.layers[i].mlp
+            mlp = cast("DeepseekV4MoE | DeepseekV3MLP", layer.mlp)
             if isinstance(mlp, DeepseekV4MoE):
-                source_prefix = _resolve_dsv4_moe_prefix(loader, ck, f"DeepSeek-V4.1 layer {i}")
-                DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, ck, pm, i, source_prefix)
-                mlp.process_weights_after_loading()
-            elif isinstance(mlp, DeepseekV3MLP):
-                DeepseekV4ForCausalLM._load_dsv4_dense_mlp(loader, ck, pm, mlp)
-            eng = self.model.layers[i].engram
-            if eng is not None:
-                self._load_engram_ascend(loader, ck, pm, eng)
-        loader.copy_in("model.norm.weight", loader.get_tensor("norm.weight"))
-        self._load_lm_head(loader)
+                DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, ck, i)
+            else:
+                DeepseekV4ForCausalLM._load_dsv4_dense_mlp(loader, ck, i)
+            mlp.process_weights_after_loading()
+            self._load_engram(loader, i)
 
     def _load_attention_extras(
         self,
         loader: W8A8WeightLoader,
-        ck: str,
-        pm: str,
-        attn: DeepseekV41Attention,
+        layer_id: int,
         load_indexer_projection: Callable[[str, str], None],
     ) -> None:
         cfg = self.cfg
-        sink_key = ck + "attn.attn_sink"
-        if not loader.has(sink_key):
-            sink_key = ck + "attn.attn_sink.weight"
-        if loader.has(sink_key):
+        layer = cast("DeepseekV41DecoderLayer", cast("DeepseekV41Model", self.model).layers[layer_id])
+        attn = layer.self_attn
+        ck = f"layers.{layer_id}."
+        pm = f"model.layers.{layer_id}."
+        sink_key = _find_checkpoint_key(loader, (ck + "attn.attn_sink", ck + "attn.attn_sink.weight"))
+        if sink_key is not None:
             sink = loader.get_tensor(sink_key)
             if sink.dim() == 1 and sink.size(0) == cfg.n_heads and cfg.tp_size > 1:
                 # Preserve already-local sinks; shard full per-head checkpoints.
@@ -1189,53 +1121,6 @@ class DeepseekV41ForCausalLM(PyModelBase):
                     pm + "self_attn.indexer.k_norm.weight",
                     loader.get_tensor(ck + "attn.indexer.k_norm.weight"),
                 )
-
-    @staticmethod
-    def _load_engram_ascend(
-        loader: W8A8WeightLoader,
-        ck: str,
-        pm: str,
-        eng: Engram,
-    ) -> None:
-        table = loader.get_tensor(ck + "engram.embed.weight")
-        if table.dtype == torch.uint8:
-            table = table.view(torch.int8)
-        if table.dtype != torch.int8:
-            raise NotImplementedError(
-                f"engram table {ck} has dtype {table.dtype}; the "
-                "ascend loader implements the int8_sym export only (fp32 group "
-                "scales, see quant_model_description.json optional.embedding_storage)"
-            )
-        scale = loader.get_tensor(ck + "engram.embed.scale")
-        if scale.dtype != torch.float32:
-            raise NotImplementedError(
-                f"engram table scale {ck} has dtype {scale.dtype}; expected float32 group scales of the int8_sym export"
-            )
-        start = eng.embed_tokens.vocab_start
-        rows = eng.embed_tokens.part_num_embeddings
-        if table.size(0) < eng.embed_tokens.num_embeddings:
-            raise ValueError(
-                f"engram table {ck} has {table.size(0)} rows, config declares {eng.embed_tokens.num_embeddings}"
-            )
-        if rows > 0:
-            # Direct H2D copy_ from the mmap view; a prior .to(device) would
-            # materialize a 12+GB device temporary on top of the parameter.
-            eng.embed_tokens.weight.data.copy_(table.narrow(0, start, rows))
-            eng.embed_tokens.weight_scale.data.copy_(scale.narrow(0, start, rows))
-        loader.copy_in(pm + "engram.wkv.weight", loader.get_tensor(ck + "engram.wkv.weight"))
-        loader.copy_in(pm + "engram.q_weight", loader.get_tensor(ck + "engram.q_weight"))
-        loader.copy_in(pm + "engram.k_weight", loader.get_tensor(ck + "engram.k_weight"))
-
-    def _load_lm_head(self, loader: W8A8WeightLoader) -> None:
-        lm_head_key = _require_checkpoint_key(
-            loader,
-            ("lm_head.weight", "model.lm_head.weight", "model.head.weight", "head.weight"),
-            "checkpoint output-head weight",
-        )
-        loader.copy_in(
-            "lm_head.weight",
-            loader.shard(loader.get_tensor(lm_head_key), dim=0),
-        )
 
 
 _FP4_E2M1_MAX = 6.0
@@ -1291,45 +1176,27 @@ def dequant_fp8_block(
     return (_e4m3_to_float(weight_e4m3) * scale).to(torch.bfloat16)
 
 
-def unpack_fp4(
-    weight_i8: torch.Tensor,
-    dtype: torch.dtype = torch.bfloat16,
-) -> torch.Tensor:
-    if weight_i8.dtype == torch.uint8:
-        packed = weight_i8
-    elif weight_i8.element_size() == 1:
-        packed = weight_i8.view(torch.uint8)
-    else:
+def dequant_fp4_group(weight_i8: torch.Tensor, scale_u8: torch.Tensor) -> torch.Tensor:
+    if weight_i8.element_size() != 1:
         raise ValueError(f"expected 1-byte packed fp4 storage, got {weight_i8.dtype}")
-    table = torch.tensor(_FP4_NIBBLE_VALUES, dtype=torch.float32, device=packed.device)
-    low = table[(packed & 0x0F).to(torch.int64)]
-    high = table[(packed >> 4).to(torch.int64)]
-    unpacked = torch.stack((low, high), dim=-1).flatten(-2)
-    return unpacked.to(dtype)
-
-
-def dequant_fp4_group(
-    weight_i8: torch.Tensor,
-    scale_u8: torch.Tensor,
-    group: int = 32,
-) -> torch.Tensor:
-    if group <= 0:
-        raise ValueError(f"group must be positive, got {group}")
-    unpacked = unpack_fp4(weight_i8, dtype=torch.float32)
-    in_dim = unpacked.size(-1)
+    group = 32
+    in_dim = 2 * weight_i8.size(-1)
     expected_groups = (in_dim + group - 1) // group
     if scale_u8.size(-1) != expected_groups:
         raise ValueError(
             f"scale has {scale_u8.size(-1)} groups, expected {expected_groups} for K={in_dim} with group={group}"
         )
     scale = ue8m0_to_scale(scale_u8)
+    packed = weight_i8 if weight_i8.dtype == torch.uint8 else weight_i8.view(torch.uint8)
+    table = torch.tensor(_FP4_NIBBLE_VALUES, dtype=torch.float32, device=packed.device)
+    unpacked = torch.stack((table[(packed & 0x0F).to(torch.int64)], table[(packed >> 4).to(torch.int64)]), dim=-1)
     scale = scale.repeat_interleave(group, dim=-1)[..., :in_dim]
-    return (unpacked * scale).to(torch.bfloat16)
+    return (unpacked.flatten(-2) * scale).to(torch.bfloat16)
 
 
-def fp8_act_qdq(x: torch.Tensor, group: int = 32) -> torch.Tensor:
+def fp8_act_qdq(x: torch.Tensor) -> torch.Tensor:
     orig_dtype = x.dtype
-    grouped = x.float().contiguous().unflatten(-1, (-1, group))
+    grouped = x.float().contiguous().unflatten(-1, (-1, 32))
     amax = grouped.abs().amax(dim=-1).clamp_min(_FP8_AMAX_FLOOR)
     scale = _pow2(_log2_ceil(amax * (1.0 / _E4M3_MAX)))
     normalized = torch.clamp(grouped / scale.unsqueeze(-1), -_E4M3_MAX, _E4M3_MAX)
@@ -1337,9 +1204,9 @@ def fp8_act_qdq(x: torch.Tensor, group: int = 32) -> torch.Tensor:
     return y.flatten(-2).to(orig_dtype)
 
 
-def fp4_act_qdq_e8m0(x: torch.Tensor, group: int = 32) -> torch.Tensor:
+def fp4_act_qdq_e8m0(x: torch.Tensor) -> torch.Tensor:
     orig_dtype = x.dtype
-    grouped = x.float().contiguous().unflatten(-1, (-1, group))
+    grouped = x.float().contiguous().unflatten(-1, (-1, 32))
     amax = grouped.abs().amax(dim=-1).clamp_min(_FP4_E8M0_AMAX_FLOOR)
     scale = _pow2(_log2_ceil(amax * (1.0 / _FP4_E2M1_MAX)))
     normalized = torch.clamp(grouped / scale.unsqueeze(-1), -_FP4_E2M1_MAX, _FP4_E2M1_MAX)
@@ -1347,9 +1214,9 @@ def fp4_act_qdq_e8m0(x: torch.Tensor, group: int = 32) -> torch.Tensor:
     return y.flatten(-2).to(orig_dtype)
 
 
-def fp4_act_qdq_e4m3_scale(x: torch.Tensor, group: int = 16) -> torch.Tensor:
+def fp4_act_qdq_e4m3_scale(x: torch.Tensor) -> torch.Tensor:
     orig_dtype = x.dtype
-    grouped = x.float().contiguous().unflatten(-1, (-1, group))
+    grouped = x.float().contiguous().unflatten(-1, (-1, 16))
     amax = grouped.abs().amax(dim=-1).clamp_min(_FP4_E4M3_AMAX_FLOOR)
     scale = _round_e4m3(amax / _FP4_E2M1_MAX)
     normalized = torch.clamp(grouped / scale.unsqueeze(-1), -_FP4_E2M1_MAX, _FP4_E2M1_MAX)

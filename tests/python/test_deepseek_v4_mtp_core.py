@@ -23,7 +23,8 @@ pytest.importorskip("torch_npu")
 from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.model_executor.runners.acl_graph import StaticGraphAttentionMetadata
-from xllm.python.models.deepseek_v4 import DeepseekV4Model
+from xllm.python.models import deepseek_v4_mtp
+from xllm.python.models.deepseek_v4 import DeepseekV4Config, DeepseekV4DecoderLayer, _hc_head_merge
 from xllm.python.models.deepseek_v4_mtp import DeepseekV4MtpForCausalLM, DeepseekV4MtpLayer, DeepseekV4MtpModel
 
 
@@ -59,17 +60,6 @@ def test_mtp_causal_lm_constructs_configured_compressed_attention() -> None:
     assert all(hasattr(layer, "cmp_wkv") for layer in attention)
 
 
-def _fusion_layer() -> DeepseekV4MtpLayer:
-    layer = DeepseekV4MtpLayer.__new__(DeepseekV4MtpLayer)
-    nn.Module.__init__(layer)
-    layer.cfg = SimpleNamespace(hidden_size=2, hc_mult=2, rms_norm_eps=0.0, hc_eps=0.0)
-    layer.enorm = nn.Identity()
-    layer.hnorm = nn.Identity()
-    layer.e_proj = nn.Identity()
-    layer.h_proj = nn.Identity()
-    return layer
-
-
 @pytest.mark.parametrize(
     ("previous_hidden", "expected"),
     [
@@ -84,34 +74,28 @@ def _fusion_layer() -> DeepseekV4MtpLayer:
     ],
 )
 def test_mtp_fuses_target_hidden_layouts(
+    monkeypatch: pytest.MonkeyPatch,
     previous_hidden: torch.Tensor,
     expected: torch.Tensor,
 ) -> None:
-    fused = _fusion_layer()._fuse_hidden_states(torch.tensor([[1.0, 2.0]]), previous_hidden)
+    monkeypatch.setattr(DeepseekV4DecoderLayer, "__init__", lambda self, *_: nn.Module.__init__(self))
+    monkeypatch.setattr(DeepseekV4DecoderLayer, "forward", lambda self, hidden, input_ids: hidden)
+    monkeypatch.setattr(deepseek_v4_mtp, "_hc_head_merge", lambda hidden, *_: hidden[:, 0])
+    layer = DeepseekV4MtpLayer(DeepseekV4Config(hidden_size=2, hc_mult=2), 0, torch.device("cpu"))
+    for name in ("enorm", "hnorm", "e_proj", "h_proj"):
+        monkeypatch.setattr(layer, name, nn.Identity())
+
+    _, fused = layer(torch.tensor([[1.0, 2.0]]), previous_hidden)
 
     torch.testing.assert_close(fused, expected)
 
 
-def test_target_and_mtp_hc_merge_match_independent_reference() -> None:
-    cfg = SimpleNamespace(rms_norm_eps=1e-6, hc_eps=1e-6)
+def test_hc_head_merge_matches_independent_reference() -> None:
+    cfg = DeepseekV4Config(rms_norm_eps=1e-6, hc_eps=1e-6)
     hidden = torch.arange(24, dtype=torch.bfloat16).reshape(2, 3, 4)
     head_fn = torch.arange(36, dtype=torch.float32).reshape(3, 12) / 32
     head_base = torch.tensor([-0.25, 0.0, 0.25], dtype=torch.float32)
     head_scale = torch.tensor([0.5], dtype=torch.float32)
-
-    target = DeepseekV4Model.__new__(DeepseekV4Model)
-    nn.Module.__init__(target)
-    target.cfg = cfg
-    target.hc_head_fn = nn.Parameter(head_fn.clone())
-    target.hc_head_base = nn.Parameter(head_base.clone())
-    target.hc_head_scale = nn.Parameter(head_scale.clone())
-
-    draft = DeepseekV4MtpLayer.__new__(DeepseekV4MtpLayer)
-    nn.Module.__init__(draft)
-    draft.cfg = cfg
-    draft.hc_head_fn = nn.Parameter(head_fn.clone())
-    draft.hc_head_base = nn.Parameter(head_base.clone())
-    draft.hc_head_scale = nn.Parameter(head_scale.clone())
 
     hidden_float = hidden.to(torch.float32)
     flattened = hidden_float.flatten(-2, -1)
@@ -120,8 +104,7 @@ def test_target_and_mtp_hc_merge_match_independent_reference() -> None:
     weights = torch.sigmoid(mixes * reciprocal_rms * head_scale + head_base) + cfg.hc_eps
     expected = (weights.unsqueeze(-1) * hidden_float).sum(-2).to(hidden.dtype)
 
-    torch.testing.assert_close(target._hc_head(hidden), expected)
-    torch.testing.assert_close(draft._merge_hc_hidden(hidden), expected)
+    torch.testing.assert_close(_hc_head_merge(hidden, head_fn, head_base, head_scale, cfg), expected)
 
 
 def test_mtp_forward_uses_dummy_flag_from_graph_metadata() -> None:

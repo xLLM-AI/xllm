@@ -58,11 +58,12 @@ from xllm.python.models.deepseek_v41 import (
     V41_QUANT_ASCEND,
     V41_QUANT_FP8,
     V41_QUANT_NONE,
-    CSA2LayerPlan,
+    CSA2LayerMode,
     DeepseekV41Config,
     DeepseekV41ForCausalLM,
     DeepseekV41Model,
     DeepseekV41MoE,
+    _build_csa2_layer_modes,
     fp4_act_qdq_e8m0,
 )
 from xllm.python.models.deepseek_v41_engram import (
@@ -207,11 +208,9 @@ def _engram_sidecar(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
 
 def test_csa2_plan_matches_reference_layer_assignment() -> None:
     cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_CONFIG))
-    plan = CSA2LayerPlan.build(cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids)
     full_layers = {2, 8, 14, 20}
     reindex_layers = {24, 28, 32, 36}
-    for layer_id in range(cfg.n_layers):
-        mode = plan.mode(layer_id)
+    for layer_id, mode in enumerate(_build_csa2_layer_modes(cfg)):
         if layer_id in (0, 1):
             assert mode.mode == CSA2_MODE_SWA
             assert mode.compress_ratio == 0
@@ -226,22 +225,27 @@ def test_csa2_plan_matches_reference_layer_assignment() -> None:
 
 
 @pytest.mark.parametrize(
-    ("n_layers", "ratios", "kv_sources", "index_sources"),
+    ("ratios", "kv_sources", "index_sources"),
     [
-        (40, [1] * 40, [45], [45, 2]),
-        (40, [1] * 40, [2], [8]),
-        (40, [1] * 40, [8], [2, 8]),
-        (40, [0] * 40, [2], [2, 8]),
+        ([1] * 40, [45], [45, 2]),
+        ([1] * 40, [2], [8]),
+        ([1] * 40, [8], [2, 8]),
+        ([0] * 40, [2], [2, 8]),
     ],
 )
 def test_csa2_plan_rejects_invalid_source_layouts(
-    n_layers: int,
     ratios: list[int],
     kv_sources: list[int],
     index_sources: list[int],
 ) -> None:
+    cfg = replace(
+        DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_CONFIG)),
+        compress_ratios=ratios,
+        kv_source_layer_ids=kv_sources,
+        index_source_layer_ids=index_sources,
+    )
     with pytest.raises(ValueError):
-        CSA2LayerPlan.build(n_layers, ratios, kv_sources, index_sources)
+        _build_csa2_layer_modes(cfg)
 
 
 def _tiny_model() -> DeepseekV41Model:
@@ -691,9 +695,9 @@ def _round_e2m1_slow(value: float) -> float:
     return -nearest if value < 0 else nearest
 
 
-def _expected_fp8_act_qdq(x: torch.Tensor, group: int) -> torch.Tensor:
+def _expected_fp8_act_qdq(x: torch.Tensor) -> torch.Tensor:
     shape = x.shape
-    grouped = x.float().reshape(-1, group)
+    grouped = x.float().reshape(-1, 32)
     amax = grouped.abs().amax(dim=-1).clamp_min(1e-4)
     t = amax * torch.tensor(1.0 / 448.0, dtype=torch.float32)
     scale = torch.exp2(torch.ceil(torch.log2(t.double()))).float()
@@ -701,9 +705,9 @@ def _expected_fp8_act_qdq(x: torch.Tensor, group: int) -> torch.Tensor:
     return (normalized.to(torch.float8_e4m3fn).float() * scale.unsqueeze(-1)).reshape(shape)
 
 
-def _expected_fp4_e8m0(x: torch.Tensor, group: int) -> torch.Tensor:
+def _expected_fp4_e8m0(x: torch.Tensor) -> torch.Tensor:
     shape = x.shape
-    grouped = x.float().reshape(-1, group)
+    grouped = x.float().reshape(-1, 32)
     amax = grouped.abs().amax(dim=-1).clamp_min(6.0 * 2.0**-126)
     t = amax * torch.tensor(1.0 / 6.0, dtype=torch.float32)
     scale = torch.exp2(torch.ceil(torch.log2(t.double()))).float()
@@ -715,9 +719,9 @@ def _expected_fp4_e8m0(x: torch.Tensor, group: int) -> torch.Tensor:
     return (rounded * scale.unsqueeze(-1)).reshape(shape)
 
 
-def _expected_fp4_e4m3(x: torch.Tensor, group: int) -> torch.Tensor:
+def _expected_fp4_e4m3(x: torch.Tensor) -> torch.Tensor:
     shape = x.shape
-    grouped = x.float().reshape(-1, group)
+    grouped = x.float().reshape(-1, 16)
     amax = grouped.abs().amax(dim=-1).clamp_min(6.0 * 2.0**-9)
     scale = (amax / 6.0).to(torch.float8_e4m3fn).float()
     normalized = (grouped / scale.unsqueeze(-1)).clamp(-6.0, 6.0)
@@ -770,53 +774,44 @@ def test_dequant_fp8_block_roundtrip_exact() -> None:
         dq.dequant_fp8_block(quantized, scale_bytes[:-1])
 
 
-def test_unpack_fp4_preserves_nibble_order() -> None:
-    packed = torch.tensor([[0x12, 0x21, 0x98, 0x9A, 0x00, 0x77, 0xF0]], dtype=torch.uint8)
-    out = dq.unpack_fp4(packed)
-    expected_row = [1.0, 0.5, 0.5, 1.0, -0.0, -0.5, -1.0, -0.5, 0.0, 0.0, 6.0, 6.0, 0.0, -6.0]
-    assert torch.equal(out.float(), torch.tensor([expected_row]))
-
-
 def test_dequant_fp4_group_known_scales() -> None:
-    torch.manual_seed(3)
-    n, k = 8, 96
-    packed = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8).view(torch.int8)
-    scale_bytes = torch.tensor([[0x7F, 0x80, 0x7D]] * n, dtype=torch.uint8)
-    out = dq.dequant_fp4_group(packed, scale_bytes)
-    unpacked = dq.unpack_fp4(packed, dtype=torch.float32)
-    scales = torch.tensor([1.0, 2.0, 0.25]).repeat_interleave(32)
-    assert torch.equal(out, (unpacked * scales).to(torch.bfloat16))
-    zero_out = dq.dequant_fp4_group(packed[:, :16], torch.zeros(n, 1, dtype=torch.uint8))
-    assert torch.equal(zero_out, (unpacked[:, :32] * 2.0**-127).to(torch.bfloat16))
+    packed = torch.tensor([[0x12] * 16 + [0x98] * 16 + [0xF0] * 16], dtype=torch.uint8).view(torch.int8)
+    scale_bytes = torch.tensor([[0x7F, 0x80, 0x7D]], dtype=torch.uint8)
+    expected = torch.tensor([[1.0, 0.5] * 16 + [0.0, -1.0] * 16 + [0.0, -1.5] * 16], dtype=torch.bfloat16)
+    assert torch.equal(dq.dequant_fp4_group(packed, scale_bytes), expected)
+    assert torch.equal(
+        dq.dequant_fp4_group(packed[:, :16], torch.zeros(1, 1, dtype=torch.uint8)),
+        (expected[:, :32].float() * 2.0**-127).to(torch.bfloat16),
+    )
 
 
 def test_fp8_act_qdq_known_and_reference() -> None:
-    x = torch.tensor([[448.0, 224.0, 1.0, 0.0, -448.0, 100.0, 0.5, 300.0]])
-    expected = torch.tensor([[448.0, 224.0, 1.0, 0.0, -448.0, 96.0, 0.5, 288.0]])
-    assert torch.equal(dq.fp8_act_qdq(x, group=8), expected)
-    assert torch.all(dq.fp8_act_qdq(torch.full((1, 32), 449.0), group=32) == 448.0)
+    x = torch.tensor([[448.0, 224.0, 1.0, 0.0, -448.0, 100.0, 0.5, 300.0] * 4])
+    expected = torch.tensor([[448.0, 224.0, 1.0, 0.0, -448.0, 96.0, 0.5, 288.0] * 4])
+    assert torch.equal(dq.fp8_act_qdq(x), expected)
+    assert torch.all(dq.fp8_act_qdq(torch.full((1, 32), 449.0)) == 448.0)
     torch.manual_seed(6)
     xr = (torch.randn(4, 128) * 7).to(torch.bfloat16)
     xr[:, :5] = 0
-    out = dq.fp8_act_qdq(xr, group=32)
+    out = dq.fp8_act_qdq(xr)
     assert out.dtype == torch.bfloat16
-    assert torch.equal(out.float(), _expected_fp8_act_qdq(xr, 32))
+    assert torch.equal(out.float(), _expected_fp8_act_qdq(xr))
     assert torch.all(out[:, :5] == 0)
 
 
 def test_fp4_act_qdq_e8m0_known_and_reference() -> None:
     x = torch.tensor(
-        [[6.0, 3.0, 1.5, 0.75, 0.25, 0.0, -6.0, -0.75, 12.0, 5.0, 2.5, 3.5, 0.5, 1.0, 4.0, 0.26]],
+        [[6.0, 3.0, 1.5, 0.75, 0.25, 0.0, -6.0, -0.75, 12.0, 5.0, 2.5, 3.5, 0.5, 1.0, 4.0, 0.26] * 2],
         dtype=torch.bfloat16,
     )
-    expected = torch.tensor([[6, 3, 2, 1, 0, 0, -6, -1, 12, 4, 2, 4, 0, 1, 4, 0]], dtype=torch.bfloat16)
-    assert torch.equal(dq.fp4_act_qdq_e8m0(x, group=16), expected)
+    expected = torch.tensor([[6, 3, 2, 1, 0, 0, -6, -1, 12, 4, 2, 4, 0, 1, 4, 0] * 2], dtype=torch.bfloat16)
+    assert torch.equal(dq.fp4_act_qdq_e8m0(x), expected)
     torch.manual_seed(8)
     xr = (torch.randn(4, 128) * 3).to(torch.bfloat16)
     xr[:, :5] = 0
-    out = dq.fp4_act_qdq_e8m0(xr, group=32)
-    assert torch.equal(out.float(), _expected_fp4_e8m0(xr, 32))
-    assert torch.all(dq.fp4_act_qdq_e8m0(torch.zeros(2, 32, dtype=torch.bfloat16), group=32) == 0)
+    out = dq.fp4_act_qdq_e8m0(xr)
+    assert torch.equal(out.float(), _expected_fp4_e8m0(xr))
+    assert torch.all(dq.fp4_act_qdq_e8m0(torch.zeros(2, 32, dtype=torch.bfloat16)) == 0)
 
 
 def test_fp4_act_qdq_e4m3_scale_known_and_reference() -> None:
@@ -827,15 +822,15 @@ def test_fp4_act_qdq_e4m3_scale_known_and_reference() -> None:
         (5.0, 4.875),  # s = e4m3(5/6) = 0.8125; 5/0.8125 rounds to 6
         (0.0, 0.0),  # all-zero group: amax floor 6 * 2**-9
     ]
-    for value, expected in cases:
-        out = dq.fp4_act_qdq_e4m3_scale(torch.tensor([value]), group=1)
-        assert out.item() == expected, (value, out.item(), expected)
+    values, expected = torch.tensor(cases).T
+    out = dq.fp4_act_qdq_e4m3_scale(values[:, None].expand(-1, 16))
+    assert torch.equal(out, expected[:, None].expand_as(out))
     torch.manual_seed(9)
     xr = (torch.randn(4, 128) * 2).to(torch.bfloat16)
     xr[:, :3] = 0
-    out = dq.fp4_act_qdq_e4m3_scale(xr, group=16)
+    out = dq.fp4_act_qdq_e4m3_scale(xr)
     assert out.dtype == torch.bfloat16
-    assert torch.equal(out.float(), _expected_fp4_e4m3(xr, 16))
+    assert torch.equal(out.float(), _expected_fp4_e4m3(xr))
 
 
 def test_build_deepseek_v41_cache_config() -> None:
@@ -1096,7 +1091,7 @@ def test_compressor_math() -> None:
 
     def expected_index_rows(latent: torch.Tensor, starts: list[int]) -> torch.Tensor:
         index_k = layer.indexer_key(latent)
-        return fp4_act_qdq_e8m0(apply_interleaved_rope(index_k, torch.tensor(starts), cos_sin), 32)
+        return fp4_act_qdq_e8m0(apply_interleaved_rope(index_k, torch.tensor(starts), cos_sin))
 
     x1 = torch.randn(3, cfg.hidden_size)
     ctx1 = Csa2LayerContext(
@@ -1330,8 +1325,8 @@ def test_mhc_final_merge_is_learned_weighted_sum() -> None:
                 hidden: torch.Tensor,
                 positions: torch.Tensor,
                 cos_sin_cache: torch.Tensor,
-                input_ids: torch.Tensor | None = None,
-                pre_mix: torch.Tensor | None = None,
+                input_ids: torch.Tensor,
+                pre_mix: torch.Tensor,
                 engram_hashes: torch.Tensor | None = None,
                 engram_mask: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1742,9 +1737,7 @@ def test_swa_cached_long_chunk_preserves_history(monkeypatch: pytest.MonkeyPatch
     )
     layer = SimpleNamespace(
         layer_id=0,
-        mode=CSA2LayerPlan.build(
-            cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
-        ).mode(0),
+        mode=CSA2LayerMode(CSA2_MODE_SWA, 0),
         attn_sink=torch.zeros(cfg.n_heads),
         attn_sink_loaded=True,
         _csa2_ctx=SimpleNamespace(x=torch.zeros(chunk_len, cfg.hidden_size)),
@@ -1790,9 +1783,7 @@ def test_csa2_sink_normalizer_follows_loaded_flag(monkeypatch: pytest.MonkeyPatc
     sink = torch.linspace(-1.0, 1.0, cfg.n_heads)
     layer = SimpleNamespace(
         layer_id=0,
-        mode=CSA2LayerPlan.build(
-            cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
-        ).mode(0),
+        mode=CSA2LayerMode(CSA2_MODE_SWA, 0),
         attn_sink=sink,
         attn_sink_loaded=False,
         _csa2_ctx=SimpleNamespace(x=torch.zeros(chunk_len, cfg.hidden_size)),
@@ -2126,7 +2117,7 @@ def test_attention_extras_preserve_sink_tp_layout(
     def no_indexer_projection(source: str, target: str) -> None:
         pytest.fail(f"SWA-only layer unexpectedly loaded indexer projection {source} into {target}")
 
-    lm._load_attention_extras(loader, "layers.0.", "model.layers.0.", attn, no_indexer_projection)
+    lm._load_attention_extras(loader, 0, no_indexer_projection)
     assert attn.attn_sink_loaded == (sink_layout != "absent")
     torch.testing.assert_close(
         attn.attn_sink, global_sink[tp_rank : tp_rank + 1] if attn.attn_sink_loaded else torch.zeros(1)
@@ -2156,9 +2147,7 @@ def test_swa_first_prefill_ignores_unwritten_cache_rows(monkeypatch: pytest.Monk
     )
     layer = SimpleNamespace(
         layer_id=0,
-        mode=CSA2LayerPlan.build(
-            cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
-        ).mode(0),
+        mode=CSA2LayerMode(CSA2_MODE_SWA, 0),
         attn_sink=torch.zeros(cfg.n_heads),
         attn_sink_loaded=False,
         _csa2_ctx=SimpleNamespace(x=torch.zeros(length, cfg.hidden_size)),
@@ -2192,9 +2181,7 @@ def test_compressed_attention_ignores_uncommitted_capacity(poison: float) -> Non
     dsa.graph_token_capacity = 8
     layer = SimpleNamespace(
         layer_id=layer_id,
-        mode=CSA2LayerPlan.build(
-            cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
-        ).mode(layer_id),
+        mode=_build_csa2_layer_modes(cfg)[layer_id],
         attn_sink=torch.zeros(cfg.n_heads),
         attn_sink_loaded=False,
     )
@@ -2255,9 +2242,7 @@ def test_empty_dp_attention_has_no_history_or_cache_writes(
     )
     layer = SimpleNamespace(
         layer_id=0,
-        mode=CSA2LayerPlan.build(
-            cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
-        ).mode(0),
+        mode=CSA2LayerMode(CSA2_MODE_SWA, 0),
         attn_sink=torch.zeros(cfg.n_heads),
         attn_sink_loaded=False,
         _csa2_ctx=SimpleNamespace(x=torch.zeros(rows, cfg.hidden_size)),

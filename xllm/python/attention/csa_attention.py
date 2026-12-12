@@ -177,6 +177,13 @@ class DsaAttentionBackend(AttentionBackend):
         return tuple(tables)
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
+        if self.index_topk > 0:
+            for layer_id, ((_, mapping), cache) in enumerate(zip(self._cache_mappings, kv_caches, strict=False)):
+                if mapping.indexer_scale_cache_idx >= 0 and cache.index is not None:
+                    scale = cache.indexer_scale
+                    if scale is None or scale.numel() == 0:
+                        message = f"DeepSeek-V4 C4 layer {layer_id} requires an indexer scale cache"
+                        raise ValueError(message)
         self._kv_caches = kv_caches
 
     def prepare(

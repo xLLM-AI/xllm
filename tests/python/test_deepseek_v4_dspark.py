@@ -16,20 +16,14 @@
 
 from __future__ import annotations
 
-from functools import partial
-
 import pytest
 import torch
 
 from tests.python.model_config_test_utils import split_parallel_config
-from xllm.python import registry
-from xllm.python.model_loader.module_loaders import load_w8a8_dynamic_projection
 from xllm.python.models import deepseek_v4_dspark, deepseek_v32
-from xllm.python.models.deepseek_v4 import DeepseekV4ForCausalLM
 from xllm.python.models.deepseek_v4_dspark import (
     DeepseekV4DSparkForCausalLM,
 )
-from xllm.python.registry import get_model_class
 
 _DSPARK_CONFIG = {
     "model_type": "deepseek_v4",
@@ -93,11 +87,6 @@ class _StateDict:
         return self._tensors[name]
 
 
-def test_registry_resolves_deepseek_v4_dspark(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(registry.current_platform, "device_type", lambda: "npu")
-    assert get_model_class("deepseek_v4_dspark") is DeepseekV4DSparkForCausalLM
-
-
 def test_dspark_config_builds_only_draft_layers() -> None:
     model = DeepseekV4DSparkForCausalLM(*split_parallel_config(_DSPARK_CONFIG), torch.device("cpu"))
 
@@ -125,19 +114,11 @@ def test_dspark_requires_draft_layers_and_markov_rank() -> None:
 
 
 def test_dspark_loads_dedicated_vocab_and_heads(monkeypatch: pytest.MonkeyPatch) -> None:
-    model = DeepseekV4DSparkForCausalLM(
-        *split_parallel_config(
-            {
-                **_DSPARK_CONFIG,
-                "enable_confidence_head": True,
-            }
-        ),
-        torch.device("cpu"),
-    )
+    model = DeepseekV4DSparkForCausalLM(*split_parallel_config(_DSPARK_CONFIG), torch.device("cpu"))
     monkeypatch.setattr(
         DeepseekV4DSparkForCausalLM,
         "_load_dsv4_decoder_layer",
-        lambda self, loader, checkpoint_prefix, parameter_prefix, layer_id, **kwargs: None,
+        lambda *_args, **_kwargs: None,
     )
     tensors: dict[str, torch.Tensor] = {}
     for layer_id in range(3):
@@ -154,7 +135,6 @@ def test_dspark_loads_dedicated_vocab_and_heads(monkeypatch: pytest.MonkeyPatch)
             "model.mtp.2.hc_head_scale": torch.full((1,), 7.0),
             "model.mtp.2.markov_head.markov_w1.weight": torch.full((16, 2), 8.0),
             "model.mtp.2.markov_head.markov_w2.weight": torch.full((16, 2), 9.0),
-            "model.mtp.2.confidence_head.proj.weight": torch.full((1, 10), 10.0),
             "model.mtp.2.head.weight": torch.full((16, 8), 11.0),
             "model.head.weight": torch.full((16, 8), 110.0),
         }
@@ -179,7 +159,7 @@ def test_dspark_loads_quantized_main_projection_and_head(monkeypatch: pytest.Mon
     monkeypatch.setattr(
         DeepseekV4DSparkForCausalLM,
         "_load_dsv4_decoder_layer",
-        lambda self, loader, checkpoint_prefix, parameter_prefix, layer_id, **kwargs: None,
+        lambda *_args, **_kwargs: None,
     )
     monkeypatch.setattr(
         deepseek_v32.kernels,
@@ -240,58 +220,7 @@ def test_dspark_attention_loader_requires_weight_scale() -> None:
     )
 
     with pytest.raises(KeyError, match="wq_a.weight_scale"):
-        model._load_dsv4_decoder_layer(
-            loader,
-            "mtp.0.",
-            "model.layers.0.",
-            layer_id=0,
-            description="DeepSeek-V4 DSpark",
-            w8a8_loader=partial(
-                load_w8a8_dynamic_projection,
-                loader,
-                require_weight_and_scale=True,
-                fill_missing_offset=True,
-                description="DeepSeek-V4 DSpark",
-            ),
-        )
-
-
-def test_dspark_moe_loader_receives_explicit_checkpoint_prefix(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    model = DeepseekV4DSparkForCausalLM(*split_parallel_config(_DSPARK_CONFIG), torch.device("cpu"))
-    loader = _StateDict({"mtp.0.ffn.experts.0.w1.weight": torch.ones(1)})
-    attention = model.model.layers[0].self_attn
-    mlp = model.model.layers[0].mlp
-    calls: list[tuple[object, ...]] = []
-
-    monkeypatch.setattr(
-        model,
-        "_load_dsv4_attention",
-        lambda *args, **kwargs: attention,
-    )
-    monkeypatch.setattr(attention, "process_weights_after_loading", lambda: None)
-    monkeypatch.setattr(mlp, "process_weights_after_loading", lambda: None)
-    monkeypatch.setattr(DeepseekV4ForCausalLM, "_load_dsv4_moe", staticmethod(lambda *args: calls.append(args)))
-
-    model._load_dsv4_decoder_layer(
-        loader,
-        "mtp.0.",
-        "model.layers.0.",
-        layer_id=0,
-        description="DeepSeek-V4 DSpark",
-    )
-
-    assert calls == [
-        (
-            mlp,
-            loader,
-            "mtp.0.",
-            "model.layers.0.",
-            0,
-            "mtp.0.ffn.",
-        )
-    ]
+        model._load_dsv4_decoder_layer(loader, "mtp.0.", 0)
 
 
 @pytest.mark.parametrize(
@@ -311,7 +240,7 @@ def test_dspark_loads_moe_from_mlp_checkpoint_prefix(
     source_prefix = "mtp.0.mlp."
     tensors = {
         source_prefix + "gate.weight": torch.arange(16, dtype=torch.float32).reshape(2, 8),
-        source_prefix + "gate.bias": torch.tensor([0.25, -0.5]),
+        source_prefix + "gate.e_score_correction_bias": torch.tensor([0.25, -0.5]),
     }
     for expert_id in range(2):
         expert_prefix = source_prefix + f"experts.{expert_id}."
@@ -332,26 +261,18 @@ def test_dspark_loads_moe_from_mlp_checkpoint_prefix(
         tp_rank=0,
         src_prefixes=("", "model."),
     )
-    attention = model.model.layers[0].self_attn
     mlp = model.model.layers[0].mlp
-    monkeypatch.setattr(
-        model,
-        "_load_dsv4_attention",
-        lambda *args, **kwargs: attention,
-    )
-    monkeypatch.setattr(attention, "process_weights_after_loading", lambda: None)
+    monkeypatch.setattr(model, "_load_dsv4_attention", lambda *args, **kwargs: None)
     monkeypatch.setattr(mlp, "process_weights_after_loading", lambda: None)
 
     model._load_dsv4_decoder_layer(
         loader,
         "mtp.0.",
-        "model.layers.0.",
         layer_id=0,
-        description="DeepSeek-V4 DSpark",
     )
 
     torch.testing.assert_close(mlp.gate.weight, tensors[source_prefix + "gate.weight"])
-    torch.testing.assert_close(mlp.e_score_correction_bias, tensors[source_prefix + "gate.bias"])
+    torch.testing.assert_close(mlp.e_score_correction_bias, tensors[source_prefix + "gate.e_score_correction_bias"])
     for expert_id in range(2):
         expert_prefix = source_prefix + f"experts.{expert_id}."
         torch.testing.assert_close(

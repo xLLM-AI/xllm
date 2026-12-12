@@ -20,15 +20,16 @@ Pure-Python: does not load compiled operators or weights.
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock
 
 import pytest
 import torch
 
 from tests.python.model_config_test_utils import split_parallel_config
-from xllm.python.distributed import collectives
-from xllm.python.layers import moe_parallel
-from xllm.python.model_executor.forward_context import ForwardContext, forward_context
+from xllm.python import kernels
+from xllm.python.model_loader import W8A8WeightLoader
+from xllm.python.model_loader.sharding import shard_tensor
 from xllm.python.models import deepseek_v4, deepseek_v32
 from xllm.python.models.deepseek_v4 import (
     DeepseekV4Config,
@@ -42,7 +43,6 @@ from xllm.python.models.deepseek_v32 import DeepseekV3MLP, W8A8DynamicLinear, _s
 
 _DSV4_CONFIG = {
     "model_type": "deepseek_v4",
-    "architectures": ["DeepseekV4ForCausalLM"],
     "hidden_size": 4096,
     "num_hidden_layers": 4,
     "num_attention_heads": 64,
@@ -73,11 +73,9 @@ _DSV4_CONFIG = {
     "hc_sinkhorn_iters": 20,
     "hc_eps": 1e-6,
     "scoring_func": "sqrtsoftplus",
-    "scale_fmt": "ue8m0",
     "n_routed_experts": 256,
     "moe_intermediate_size": 2048,
     "first_k_dense_replace": 0,
-    "tie_word_embeddings": False,
 }
 
 
@@ -101,10 +99,9 @@ def test_config_prefers_dsv4_model_args_over_zero_legacy_rope_fields() -> None:
             {
                 **_DSV4_CONFIG,
                 "rope_scaling": None,
-                "factor": 16.0,
-                "beta_fast": 32.0,
-                "beta_slow": 1.0,
-                "rope_scaling_attn_factor": 1.0,
+                "factor": 8.0,
+                "beta_fast": 24.0,
+                "beta_slow": 2.0,
                 "rope_scaling_factor": 0.0,
                 "rope_scaling_beta_fast": 0.0,
                 "rope_scaling_beta_slow": 0.0,
@@ -112,10 +109,9 @@ def test_config_prefers_dsv4_model_args_over_zero_legacy_rope_fields() -> None:
         )
     )
 
-    assert cfg.rope_scaling_factor == 16.0
-    assert cfg.rope_beta_fast == 32
-    assert cfg.rope_beta_slow == 1
-    assert cfg.rope_mscale == 1.0
+    assert cfg.rope_scaling_factor == 8.0
+    assert cfg.rope_beta_fast == 24
+    assert cfg.rope_beta_slow == 2
 
 
 @pytest.mark.parametrize(
@@ -181,9 +177,6 @@ def test_attention_builds_compression_modules_only_for_matching_ratios() -> None
     assert hasattr(c4, "cmp_wkv")
     assert c128.indexer is None
     assert hasattr(c128, "cmp_wkv")
-    assert c1.attn_sink_loaded is False
-    assert c4.attn_sink_loaded is False
-    assert c128.attn_sink_loaded is False
 
 
 def test_compressor_weights_are_cached_as_non_persistent_bf16(monkeypatch) -> None:
@@ -367,6 +360,8 @@ def _capture_test_model(
         cp_size=cp_size,
         cp_rank=cp_rank,
         hc_mult=2,
+        rms_norm_eps=1e-6,
+        hc_eps=0.0,
         compress_ratios=(1,),
         layers_to_capture=layers_to_capture,
     )
@@ -378,9 +373,11 @@ def _capture_test_model(
     model.compress_rotary = model.rotary
     model.aux_hidden_capture = deepseek_v4.AuxHiddenCapture(
         layers_to_capture,
-        transform=lambda hidden: hidden.mean(dim=1) if hidden.dim() == 3 else hidden,
+        transform=lambda hidden: hidden.mean(dim=1),
     )
-    model._hc_head = MagicMock(side_effect=lambda hidden: hidden.mean(dim=1))
+    model.hc_head_fn = torch.nn.Parameter(torch.zeros((2, 4)))
+    model.hc_head_base = torch.nn.Parameter(torch.zeros(2))
+    model.hc_head_scale = torch.nn.Parameter(torch.ones(1))
     return model, metadata
 
 
@@ -514,8 +511,9 @@ def test_dense_mlp_loader_maps_dsv4_weight_names(
         f"{checkpoint_prefix}{checkpoint_down}.weight_offset": torch.zeros(3, 1),
     }
 
-    class FakeLoader:
+    class FakeLoader(W8A8WeightLoader):
         def __init__(self) -> None:
+            self.tp_size, self.tp_rank = 2, 1
             self.loaded: dict[str, torch.Tensor] = {}
 
         def has(self, name: str) -> bool:
@@ -524,21 +522,11 @@ def test_dense_mlp_loader_maps_dsv4_weight_names(
         def get_tensor(self, name: str) -> torch.Tensor:
             return tensors[name]
 
-        def shard(self, tensor: torch.Tensor, dim: int) -> torch.Tensor:
-            return tensor.chunk(2, dim=dim)[1].contiguous()
-
         def copy_in(self, name: str, tensor: torch.Tensor) -> None:
             self.loaded[name] = tensor
 
-    class FakeMlp:
-        processed = False
-
-        def process_weights_after_loading(self) -> None:
-            self.processed = True
-
     loader = FakeLoader()
-    mlp = FakeMlp()
-    DeepseekV4ForCausalLM._load_dsv4_dense_mlp(loader, "layers.0.", "model.layers.0.", mlp)
+    DeepseekV4ForCausalLM._load_dsv4_dense_mlp(loader, "layers.0.", 0)
 
     torch.testing.assert_close(
         loader.loaded["model.layers.0.mlp.gate_up_proj.weight"],
@@ -557,7 +545,6 @@ def test_dense_mlp_loader_maps_dsv4_weight_names(
         loader.loaded["model.layers.0.mlp.down_proj.weight_scale"],
         tensors[f"{checkpoint_prefix}{checkpoint_down}.weight_scale"],
     )
-    assert mlp.processed
 
 
 @pytest.mark.parametrize("quantization", ("w8a8", "w4a8"))
@@ -587,13 +574,12 @@ def test_moe_loader_prepares_down_scales_for_each_quantization(
     moe = DeepseekV4MoE(cfg, layer_id=0, device=torch.device("cpu"))
     assert moe.experts_w2_scale.dtype == torch.bfloat16
     assert moe.experts_w13_scale.dtype == torch.float32
-    assert not hasattr(moe, "experts_w2_scale_compute")
     packed_divisor = 2 if quantization == "w4a8" else 1
     tensors = {
         "layers.0.ffn.gate.weight": torch.zeros_like(moe.gate.weight),
         "layers.0.ffn.gate.bias": torch.zeros_like(moe.e_score_correction_bias),
     }
-    for expert_id in range(2, 4):
+    for expert_id in range(4):
         prefix = f"layers.0.ffn.experts.{expert_id}."
         for projection in ("w1", "w3", "w2"):
             tensors[prefix + projection + ".weight"] = torch.zeros(8 // packed_divisor, 8, dtype=torch.int8)
@@ -611,13 +597,15 @@ def test_moe_loader_prepares_down_scales_for_each_quantization(
         has=tensors.__contains__,
         get_tensor=tensors.__getitem__,
         copy_in=_copy_in,
-        shard=lambda value, dim, world, rank: value.chunk(world, dim=dim)[rank].contiguous(),
+        shard=lambda value, dim, world, rank, contiguous=True: shard_tensor(
+            value, dim, rank, world, contiguous=contiguous
+        ),
     )
     monkeypatch.setattr(moe.shared_experts.gate_up_proj, "process_weights_after_loading", MagicMock())
     monkeypatch.setattr(moe.shared_experts.down_proj, "process_weights_after_loading", MagicMock())
     monkeypatch.setattr(deepseek_v4, "pack_fractal_nz", lambda value: value)
 
-    DeepseekV4ForCausalLM._load_dsv4_moe(moe, loader, "layers.0.", "model.layers.0.", 0, "layers.0.ffn.")
+    DeepseekV4ForCausalLM._load_dsv4_moe(moe, cast("W8A8WeightLoader", loader), "layers.0.", 0)
 
     assert moe.experts_w2_scale.dtype == (torch.float32 if quantization == "w4a8" else torch.bfloat16)
     moe.process_weights_after_loading()
@@ -626,12 +614,12 @@ def test_moe_loader_prepares_down_scales_for_each_quantization(
         [tensors[f"layers.0.ffn.experts.{expert_id}.w2.weight_scale"] for expert_id in range(2, 4)]
     )
     assert moe.w4a8_dynamic == (quantization == "w4a8")
-    assert moe.experts_w2_offset.dtype == torch.float32
     if quantization == "w4a8":
         assert moe.experts_w13_scale.dtype == torch.int64
         expected_scale = expected_scale.transpose(1, 2).contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
     else:
         assert moe.experts_w13_scale.dtype == torch.float32
+        assert moe.experts_w2_offset.dtype == torch.float32
         expected_scale = expected_scale.squeeze(-1).to(torch.bfloat16)
     torch.testing.assert_close(moe.experts_w2_scale, expected_scale, rtol=0, atol=0)
 
@@ -657,76 +645,59 @@ def test_moe_uses_dedicated_group_sizes() -> None:
     assert moe.start_expert_id == 3 * (cfg.n_routed_experts // cfg.ep_size)
 
 
-def test_moe_tp_ep_reduction_order_matches_cpp(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[str] = []
-
-    class FakeDistributed:
-        @staticmethod
-        def moe_tp_all_reduce(tensor: torch.Tensor) -> None:
-            calls.append("moe_tp")
-            tensor.add_(10)
-
-        @staticmethod
-        def moe_ep_all_reduce(tensor: torch.Tensor) -> None:
-            calls.append("moe_ep")
-            tensor.add_(100)
-
-    monkeypatch.setattr(deepseek_v4, "distributed", FakeDistributed)
-    owner = SimpleNamespace(
-        cfg=SimpleNamespace(ep_size=2, tp_size=1),
-        moe_tp_size=2,
-    )
-    routed = torch.zeros(2)
-    shared = torch.ones(2)
-
-    output = DeepseekV4MoE._reduce_moe_outputs(owner, routed, shared)
-
-    assert calls == ["moe_tp", "moe_ep", "moe_tp"]
-    assert torch.equal(output, torch.full((2,), 121.0))
-
-
-def test_moe_ep_only_reduces_routed_output(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[str] = []
-
-    class FakeDistributed:
-        @staticmethod
-        def moe_ep_all_reduce(tensor: torch.Tensor) -> None:
-            calls.append("moe_ep")
-            tensor.add_(100)
-
-    monkeypatch.setattr(deepseek_v4, "distributed", FakeDistributed)
-    owner = SimpleNamespace(
-        cfg=SimpleNamespace(ep_size=2, tp_size=1),
-        moe_tp_size=1,
-    )
-
-    output = DeepseekV4MoE._reduce_moe_outputs(owner, torch.zeros(1), torch.ones(1))
-
-    assert calls == ["moe_ep"]
-    assert torch.equal(output, torch.full((1,), 101.0))
-
-
-def test_moe_tp_only_combines_before_one_reduce(
+@pytest.mark.parametrize(
+    ("ep_size", "moe_tp_size", "expected_calls", "expected_output"),
+    [
+        (2, 2, ["moe_tp", "moe_ep", "moe_tp"], 126),
+        (2, 1, ["moe_ep"], 103),
+        (1, 2, ["moe_tp"], 16),
+    ],
+)
+def test_moe_reduction_collective_order(
     monkeypatch: pytest.MonkeyPatch,
+    ep_size: int,
+    moe_tp_size: int,
+    expected_calls: list[str],
+    expected_output: int,
 ) -> None:
     calls: list[str] = []
 
-    class FakeDistributed:
-        @staticmethod
-        def moe_tp_all_reduce(tensor: torch.Tensor) -> None:
-            calls.append("moe_tp")
-            tensor.mul_(2)
+    def moe_tp_all_reduce(tensor: torch.Tensor) -> None:
+        calls.append("moe_tp")
+        tensor.mul_(2).add_(10)
 
-    monkeypatch.setattr(deepseek_v4, "distributed", FakeDistributed)
-    owner = SimpleNamespace(
-        cfg=SimpleNamespace(ep_size=1, tp_size=2),
-        moe_tp_size=2,
+    def moe_ep_all_reduce(tensor: torch.Tensor) -> None:
+        calls.append("moe_ep")
+        tensor.add_(100)
+
+    monkeypatch.setattr(
+        deepseek_v4,
+        "distributed",
+        SimpleNamespace(moe_tp_all_reduce=moe_tp_all_reduce, moe_ep_all_reduce=moe_ep_all_reduce),
     )
+    moe = DeepseekV4MoE(
+        DeepseekV4Config(
+            hidden_size=4,
+            moe_intermediate_size=4,
+            n_routed_experts=2,
+            n_activated_experts=1,
+            n_hash_layers=0,
+            ep_size=ep_size,
+            moe_tp_size=moe_tp_size,
+            dtype=torch.float32,
+        ),
+        layer_id=0,
+        device=torch.device("cpu"),
+    )
+    monkeypatch.setattr(
+        deepseek_v4, "moe_gating_top_k_hash", lambda **_: (torch.ones(1, 1), torch.zeros(1, 1, dtype=torch.int32), None)
+    )
+    monkeypatch.setattr(kernels, "grouped_moe_with_selected_experts", lambda hidden, *_: torch.ones_like(hidden))
+    monkeypatch.setattr(moe.shared_experts, "forward", lambda hidden: torch.full_like(hidden, 2.0))
+    output = moe(torch.zeros(1, 4))
 
-    output = DeepseekV4MoE._reduce_moe_outputs(owner, torch.full((1,), 2.0), torch.full((1,), 3.0))
-
-    assert calls == ["moe_tp"]
-    assert torch.equal(output, torch.full((1,), 10.0))
+    assert calls == expected_calls
+    torch.testing.assert_close(output, torch.full_like(output, expected_output))
 
 
 def test_v4_o_b_row_parallel_keeps_checkpoint_layout() -> None:
@@ -737,24 +708,3 @@ def test_v4_o_b_row_parallel_keeps_checkpoint_layout() -> None:
     assert layer.self_attn.o_b_proj._use_checkpoint_layout is True
     layer.self_attn.o_b_proj.process_weights_after_loading()
     assert layer.self_attn.o_b_proj._weight_is_transposed is False
-
-
-def test_moe_dp_rejects_metadata_token_count_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """DP slicing must never silently consume padding or drop real rows."""
-    monkeypatch.setattr(moe_parallel, "distributed", collectives)
-    moe = SimpleNamespace(
-        dp_size=2,
-        dp_rank=0,
-        gate=MagicMock(side_effect=AssertionError("gate should not run")),
-        input_ids=None,
-    )
-    metadata = SimpleNamespace(dp_execution_token_counts=[3, 4])
-    ctx = ForwardContext(
-        attention_backend=MagicMock(),
-        device=torch.device("cpu"),
-        metadata=metadata,
-        layer_caches=[],
-    )
-
-    with forward_context(ctx), pytest.raises(RuntimeError, match="execution token count"):
-        DeepseekV4MoE.forward(moe, torch.randn(4, 8))

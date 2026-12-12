@@ -22,55 +22,6 @@ from xllm.python.models import deepseek_v4
 from xllm.python.models.deepseek_v4 import DeepseekV4ForCausalLM
 
 
-def test_compressor_loader_accepts_split_native_projection_aliases() -> None:
-    prefix = "layers.0.self_attn.compress."
-    tensors = {
-        prefix + "k_proj.weight": torch.full((2, 3), 1.0),
-        prefix + "v_proj.weight": torch.full((4, 3), 2.0),
-        prefix + "score_proj.weight": torch.full((6, 3), 3.0),
-        prefix + "position_bias": torch.full((4, 6), 4.0),
-        prefix + "rms_norm.weight": torch.full((3,), 5.0),
-    }
-
-    class Loader:
-        def __init__(self) -> None:
-            self.loaded = {}
-
-        def has(self, name: str) -> bool:
-            return name in tensors
-
-        def get_tensor(self, name: str) -> torch.Tensor:
-            return tensors[name]
-
-        def copy_in(self, name: str, tensor: torch.Tensor) -> None:
-            self.loaded[name] = tensor
-
-    loader = Loader()
-    DeepseekV4ForCausalLM._load_dsv4_compressor(
-        loader,
-        (prefix,),
-        "model.layers.0.self_attn.cmp_",
-        "compressor weights not found",
-    )
-
-    torch.testing.assert_close(
-        loader.loaded["model.layers.0.self_attn.cmp_wkv.weight"],
-        torch.cat([tensors[prefix + "k_proj.weight"], tensors[prefix + "v_proj.weight"]]),
-    )
-    torch.testing.assert_close(
-        loader.loaded["model.layers.0.self_attn.cmp_wgate.weight"],
-        tensors[prefix + "score_proj.weight"],
-    )
-    torch.testing.assert_close(
-        loader.loaded["model.layers.0.self_attn.cmp_ape"],
-        tensors[prefix + "position_bias"],
-    )
-    torch.testing.assert_close(
-        loader.loaded["model.layers.0.self_attn.cmp_norm.weight"],
-        tensors[prefix + "rms_norm.weight"],
-    )
-
-
 @pytest.mark.parametrize("indexer_module_name", ["compressor", "compress"])
 def test_load_weights_routes_compressor_aliases_through_loader(
     monkeypatch: pytest.MonkeyPatch,
@@ -120,11 +71,12 @@ def test_load_weights_routes_compressor_aliases_through_loader(
         lambda *_args, **_kwargs: loader,
     )
     attention = SimpleNamespace(
+        layer_id=0,
         indexer=object(),
-        cmp_wkv=object(),
+        compress_ratio=4,
         process_weights_after_loading=lambda: None,
     )
-    layer = SimpleNamespace(self_attn=attention, mlp=object())
+    layer = SimpleNamespace(self_attn=attention, mlp=SimpleNamespace(process_weights_after_loading=lambda: None))
     model = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)
     torch.nn.Module.__init__(model)
     model.cfg = SimpleNamespace(tp_size=1, tp_rank=0, n_layers=1, n_heads=1)
@@ -146,3 +98,11 @@ def test_load_weights_routes_compressor_aliases_through_loader(
         loader.loaded["model.layers.0.self_attn.indexer.compressor_wkv.weight"],
         tensors[indexer_prefix + "kv_proj.weight"],
     )
+    for name, source in (
+        ("wgate.weight", "score_proj.weight"),
+        ("ape", "position_bias"),
+        ("norm.weight", "rms_norm.weight"),
+    ):
+        torch.testing.assert_close(
+            loader.loaded["model.layers.0.self_attn.cmp_" + name], tensors[attention_prefix + source]
+        )
