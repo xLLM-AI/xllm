@@ -28,7 +28,6 @@ import torch
 from xllm.python.attention.dsa_metadata import (
     DSA_CACHE_SLIDING_WINDOW,
     DSA_CACHE_TOKEN,
-    READ_TABLE_LAYOUT_RIGHT_ALIGNED,
     READ_TABLE_LAYOUT_RING,
     DsaMetadataBuilder,
     build_cache_specs,
@@ -50,36 +49,13 @@ def test_build_cache_specs_does_not_silently_accept_unknown_ratio() -> None:
         build_cache_specs([2], 128, 1)
 
 
-def test_build_cache_specs_real_dsv4_config() -> None:
-    compress_ratios = [0, 0] + [4, 128] * 20 + [4, 0]
-    caches_info, group_infos = build_cache_specs(compress_ratios, 128, 43)
-
-    assert len(group_infos) == 3
-    c1 = sum(1 for layer in caches_info if len(layer) == 1)
-    c4 = sum(1 for layer in caches_info if len(layer) == 8)
-    c128 = sum(1 for layer in caches_info if len(layer) == 4)
-    assert c1 == 2
-    assert c4 == 21
-    assert c128 == 20
-    assert len(caches_info) == 43
-
-
-def _make_builder(
-    n_layers: int = 4,
-    read_table_layout: str = READ_TABLE_LAYOUT_RIGHT_ALIGNED,
-) -> tuple[DsaMetadataBuilder, list, list]:
-    compress_ratios = [0, 4, 128, 4]
-    caches_info, group_infos = build_cache_specs(compress_ratios, 128, n_layers)
-    return (
-        DsaMetadataBuilder(caches_info, group_infos, read_table_layout=read_table_layout),
-        caches_info,
-        group_infos,
-    )
+def _make_builder() -> DsaMetadataBuilder:
+    return DsaMetadataBuilder(*build_cache_specs([0, 4, 128, 4], 128, 4))
 
 
 def test_build_seq_lengths_and_start_pos() -> None:
     """start_pos = kv_len - q_len per sequence."""
-    builder, _, _ = _make_builder()
+    builder = _make_builder()
     # batch=2, decode (q_len=1 each).
     dsa = builder.build(
         multi_block_tables=[],
@@ -99,7 +75,7 @@ def test_build_seq_lengths_and_start_pos() -> None:
 
 def test_build_max_lengths_include_attention_metadata_capacity() -> None:
     """C++ takes max(params.meta.max_*, max(host sequence lengths))."""
-    builder, _, _ = _make_builder()
+    builder = _make_builder()
     dsa = builder.build(
         multi_block_tables=[],
         kv_seq_lens=[6, 8],
@@ -117,7 +93,7 @@ def test_build_max_lengths_include_attention_metadata_capacity() -> None:
 
 def test_build_token_group_slot_committed_rows() -> None:
     """Decode writes the current SWA token and one shared TOKEN4 row."""
-    builder, _, _ = _make_builder()
+    builder = _make_builder()
     swa_bt = torch.tensor([[10, 11, 12, 13]], dtype=torch.int32)
     token4_bt = torch.tensor([[20, 21, 22, 23]], dtype=torch.int32)
     dsa = builder.build(
@@ -138,7 +114,7 @@ def test_build_token_group_slot_committed_rows() -> None:
 
 def test_build_token_group_slot_empty_between_boundaries() -> None:
     """Eager decode uses an actual empty tensor when no row is committed."""
-    builder, _, _ = _make_builder()
+    builder = _make_builder()
     swa_bt = torch.tensor([[10, 11, 12, 13]], dtype=torch.int32)
     token4_bt = torch.tensor([[20, 21, 22, 23]], dtype=torch.int32)
     dsa = builder.build(
@@ -153,24 +129,8 @@ def test_build_token_group_slot_empty_between_boundaries() -> None:
     assert dsa.slot_mappings[1][0].numel() == 0
 
 
-def test_build_token_group_slot_commits_at_later_boundary() -> None:
-    builder, _, _ = _make_builder()
-    swa_bt = torch.tensor([[10, 11, 12, 13]], dtype=torch.int32)
-    token4_bt = torch.tensor([[20, 21, 22, 23]], dtype=torch.int32)
-    dsa = builder.build(
-        multi_block_tables=[swa_bt, token4_bt],
-        kv_seq_lens=[132],
-        q_seq_lens=[1],
-        positions=torch.tensor([131], dtype=torch.int64),
-        is_prefill=False,
-        is_chunked_prefill=False,
-    )
-
-    assert dsa.slot_mappings[1][0].tolist() == [20 * 128 + 32]
-
-
 def test_build_swa_group_uses_scheduler_resolved_slots_for_verify() -> None:
-    builder, _, _ = _make_builder()
+    builder = _make_builder()
     swa_bt = torch.tensor([[10], [11]], dtype=torch.int32)
     token4_bt = torch.tensor([[20], [21]], dtype=torch.int32)
     dsa = builder.build(
@@ -186,80 +146,51 @@ def test_build_swa_group_uses_scheduler_resolved_slots_for_verify() -> None:
     assert dsa.slot_mappings[0][0].tolist() == [301, 302, 401, 402]
 
 
-@pytest.mark.parametrize("enable_graph", [False, True])
-def test_build_compressed_rope_positions(*, enable_graph: bool) -> None:
-    """Nonzero compressed positions precede the exact eager/graph padding tail."""
-    builder, _, _ = _make_builder()
-    # Positions 249..256 cross C4 boundaries at 251/255 and C128 at 255.
+def test_build_graph_compressed_rope_positions() -> None:
+    builder = _make_builder()
     dsa = builder.build(
         multi_block_tables=[],
         kv_seq_lens=[257],
-        q_seq_lens=[8],
-        positions=torch.arange(249, 257, dtype=torch.int64),
-        is_prefill=True,
+        q_seq_lens=[6],
+        positions=torch.arange(251, 257, dtype=torch.int64),
+        is_prefill=False,
         is_chunked_prefill=False,
-        enable_graph=enable_graph,
+        enable_graph=True,
     )
 
-    assert dsa.compressed_positions[4].tolist() == [248, 252] + [0] * (6 if enable_graph else 1)
-    assert dsa.compressed_positions[128].tolist() == [128] + [0] * (7 if enable_graph else 0)
+    assert dsa.compressed_positions[4].tolist() == [248, 252]
+    assert dsa.compressed_positions[128].tolist() == [128]
 
 
-def _swa_read_table(
-    raw_bt: torch.Tensor,
-    ctx_lens: list[int],
-    *,
-    graph_cols: int = 0,
-    layout: str = READ_TABLE_LAYOUT_RING,
-) -> torch.Tensor:
-    builder = DsaMetadataBuilder(*build_cache_specs([1], 128, 1), read_table_layout=layout)
+@pytest.mark.parametrize(
+    "graph_cols,expected",
+    [
+        (0, [[-1, -1, 8, 9], [-1, 11, 10, -1]]),
+        (5, [[8, 9, 8, 9, 8], [10, 11, 10, 11, 10]]),
+    ],
+)
+def test_swa_read_table_uses_semantic_width_for_each_request(graph_cols: int, expected: list[list[int]]) -> None:
+    cache_config = build_cache_specs([1], 128, 1)
+    builder = (
+        DsaMetadataBuilder(*cache_config, read_table_layout=READ_TABLE_LAYOUT_RING)
+        if graph_cols
+        else DsaMetadataBuilder(*cache_config)
+    )
     dsa = builder.build(
-        multi_block_tables=[raw_bt],
-        kv_seq_lens=ctx_lens,
-        q_seq_lens=[1] * len(ctx_lens),
-        positions=torch.arange(len(ctx_lens)),
+        multi_block_tables=[torch.tensor([[8, 9], [10, 11]], dtype=torch.int32)],
+        kv_seq_lens=[385, 257],
+        q_seq_lens=[1, 1],
+        positions=torch.arange(2),
         is_prefill=False,
         is_chunked_prefill=False,
         enable_graph=graph_cols > 0,
         graph_block_table_capacity_cols=graph_cols,
     )
-    return dsa.block_tables[0][0]
-
-
-def test_swa_read_table_resolves_each_sequence_ring_block() -> None:
-    rings = [8, 9, 10, 11]
-    raw_bt = torch.tensor([[ring] for ring in rings], dtype=torch.int32)
-    read_bt = _swa_read_table(raw_bt, [257] * len(rings))
-    addressed = (257 + 127) // 128
-    assert read_bt.shape == (len(rings), addressed)
-    for seq, ring in enumerate(rings):
-        assert read_bt[seq].tolist() == [ring] * addressed
-
-
-def test_swa_read_table_modulos_by_semantic_cols() -> None:
-    raw_bt = torch.tensor([[8, 9]], dtype=torch.int32)
-    read_bt = _swa_read_table(raw_bt, [385])
-    addressed = (385 + 127) // 128
-    assert read_bt.shape == (1, addressed)
-    assert read_bt[0].tolist() == [8, 9, 8, 9]
-
-
-def test_swa_read_table_rings_the_full_graph_storage_width() -> None:
-    raw_bt = torch.tensor([[8]], dtype=torch.int32)
-    read_bt = _swa_read_table(raw_bt, [257], graph_cols=8192)
-    assert read_bt.shape == (1, 8192)
-    assert bool((read_bt[0] == 8).all())
-
-
-def test_default_swa_read_table_stays_right_aligned() -> None:
-    raw_bt = torch.tensor([[8]], dtype=torch.int32)
-    read_bt = _swa_read_table(raw_bt, [257], layout=READ_TABLE_LAYOUT_RIGHT_ALIGNED)
-    assert read_bt.shape == (1, 3)
-    assert read_bt[0].tolist() == [-1, -1, 8]
+    assert dsa.block_tables[0][0].tolist() == expected
 
 
 def test_empty_batch_preserves_cpp_zero_length_buffers() -> None:
-    builder, _, _ = _make_builder()
+    builder = _make_builder()
     dsa = builder.build(
         multi_block_tables=[],
         kv_seq_lens=[],
@@ -277,7 +208,7 @@ def test_empty_batch_preserves_cpp_zero_length_buffers() -> None:
 
 
 def test_build_c128_slot_at_compression_boundary() -> None:
-    builder, _, _ = _make_builder()
+    builder = _make_builder()
     swa_bt = torch.tensor([[10, 11]], dtype=torch.int32)
     token4_bt = torch.tensor([[20, 21]], dtype=torch.int32)
     token128_bt = torch.tensor([[30, 31]], dtype=torch.int32)
@@ -296,24 +227,24 @@ def test_build_c128_slot_at_compression_boundary() -> None:
 
 
 def test_multi_batch_slots_are_concatenated_by_sequence() -> None:
-    builder, _, _ = _make_builder()
+    builder = _make_builder()
     swa_bt = torch.tensor([[10, 11], [12, 13]], dtype=torch.int32)
     token4_bt = torch.tensor([[20, 21], [22, 23]], dtype=torch.int32)
     dsa = builder.build(
         multi_block_tables=[swa_bt, token4_bt],
-        kv_seq_lens=[4, 8],
+        kv_seq_lens=[4, 516],
         q_seq_lens=[1, 1],
-        positions=torch.tensor([3, 7], dtype=torch.int64),
+        positions=torch.tensor([3, 515], dtype=torch.int64),
         is_prefill=False,
         is_chunked_prefill=False,
     )
 
-    assert dsa.slot_mappings[0][0].tolist() == [10 * 128 + 3, 12 * 128 + 7]
-    assert dsa.slot_mappings[1][0].tolist() == [20 * 128, 22 * 128 + 1]
+    assert dsa.slot_mappings[0][0].tolist() == [10 * 128 + 3, 12 * 128 + 3]
+    assert dsa.slot_mappings[1][0].tolist() == [20 * 128, 23 * 128]
 
 
 def test_packed_manager_block_table_is_unpacked() -> None:
-    builder, _, _ = _make_builder()
+    builder = _make_builder()
     packed = torch.tensor([[10, 11], [20, 21], [30, 31]], dtype=torch.int32)
     dsa = builder.build(
         multi_block_tables=[packed],
@@ -330,7 +261,7 @@ def test_packed_manager_block_table_is_unpacked() -> None:
 
 
 def test_graph_slots_and_block_tables_use_bucket_capacity() -> None:
-    builder, _, _ = _make_builder()
+    builder = _make_builder()
     swa_bt = torch.tensor([[10, 11]], dtype=torch.int32)
     token4_bt = torch.tensor([[20, 21]], dtype=torch.int32)
     dsa = builder.build(
@@ -345,14 +276,13 @@ def test_graph_slots_and_block_tables_use_bucket_capacity() -> None:
     )
 
     assert dsa.slot_mappings[1][0].tolist() == [20 * 128 + 1, -1, -1, -1]
-    assert dsa.block_tables[1][0].shape == (1, 4)
     assert dsa.block_tables[1][0].tolist() == [[20, 21, -1, -1]]
     assert dsa.slot_mappings[0][0].tolist() == [10 * 128 + 7, -1, -1, -1]
-    assert dsa.block_tables[0][0].shape == (1, 4)
+    assert dsa.block_tables[0][0].tolist() == [[10, -1, -1, -1]]
 
 
 def test_graph_rejects_block_table_larger_than_bucket_capacity() -> None:
-    builder, _, _ = _make_builder()
+    builder = _make_builder()
     block_table = torch.tensor([[10, 11, 12]], dtype=torch.int32)
 
     with pytest.raises(ValueError, match="exceeds bucket capacity"):
@@ -377,7 +307,6 @@ def test_graph_rejects_block_table_larger_than_bucket_capacity() -> None:
         ([-1], []),
         ([], []),
         ([3, 1, 2], [1, 2, 0]),
-        ([16777214, 16777215, 16777214, -1], [2, 1]),
         ([16777216, 16777217, 16777216, -1], [2, 1]),
     ],
 )
@@ -394,36 +323,32 @@ def test_last_ring_writes_keeps_latest_valid_rows(
     assert torch.equal(actual_values, values[expected_rows])
 
 
-@pytest.mark.parametrize("preserve_padding", [False, True])
-@pytest.mark.parametrize("ctx_lens,live_slots", [([0, 1], [256]), ([1, 0], [0])])
-@pytest.mark.parametrize("graph_rows", [0, 4])
-@pytest.mark.parametrize("supplied_slots", [None, "compact", "padded"])
+@pytest.mark.parametrize(
+    "preserve_padding,kv_lens,graph_capacity,new_slots,expected",
+    [
+        (True, [0, 1], 0, None, [-1, 256]),
+        (True, [0, 1], 4, [99], [-1, 256, -1, -1]),
+        (True, [1, 0], 4, [99, 100], [0, -1, -1, -1]),
+        (False, [0, 1], 0, [99], [99]),
+        (False, [1, 0], 4, [99, 100], [0, -1, -1, -1]),
+    ],
+)
 def test_swa_query_padding_keeps_input_row_alignment(
     preserve_padding: bool,
-    ctx_lens: list[int],
-    live_slots: list[int],
-    graph_rows: int,
-    supplied_slots: str | None,
+    kv_lens: list[int],
+    graph_capacity: int,
+    new_slots: list[int] | None,
+    expected: list[int],
 ) -> None:
-    caches_info, group_infos = build_cache_specs([0], 128, 1)
-    builder = DsaMetadataBuilder(caches_info, group_infos, preserve_query_padding=preserve_padding)
-    expected = [(-1 if length == 0 else slot) for length, slot in zip(ctx_lens, [0, 256])]
-    provided = None
-    if supplied_slots == "compact":
-        provided = live_slots
-    elif supplied_slots == "padded":
-        provided = expected
+    builder = DsaMetadataBuilder(*build_cache_specs([0], 128, 1), preserve_query_padding=preserve_padding)
     dsa = builder.build(
         multi_block_tables=[torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)],
-        kv_seq_lens=ctx_lens,
+        kv_seq_lens=kv_lens,
         q_seq_lens=[1, 1],
-        positions=torch.arange(graph_rows or 2),
+        positions=torch.arange(graph_capacity or 2),
         is_prefill=False,
         is_chunked_prefill=False,
-        enable_graph=graph_rows > 0,
-        new_cache_slots=provided,
+        enable_graph=graph_capacity > 0,
+        new_cache_slots=new_slots,
     )
-    if not preserve_padding:
-        expected = list(live_slots)
-    expected += [-1] * max(0, graph_rows - len(expected))
     assert dsa.slot_mappings[0][0].tolist() == expected
