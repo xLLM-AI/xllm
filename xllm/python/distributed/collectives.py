@@ -40,7 +40,13 @@ def _torch_all_gather(input: torch.Tensor, output: torch.Tensor, group: ProcessG
     dist.all_gather(list(output.unbind(0)), input, group=group)
 
 
+def _default_group_options(world_size: int) -> None:
+    """Platforms other than NPU build their parallel groups with c10d's defaults."""
+    return None
+
+
 _all_gather = _torch_all_gather
+_tp_group_options = _default_group_options
 _USE_PYTHON_NPU_GROUPS = current_platform.is_npu()
 if _USE_PYTHON_NPU_GROUPS:
     import torch_npu
@@ -49,6 +55,7 @@ if _USE_PYTHON_NPU_GROUPS:
     from xllm.python.distributed.npu import all_reduce_on_current_stream as _all_reduce
     from xllm.python.distributed.npu import matmul_reduce_scatter_on_current_stream as _matmul_reduce_scatter
     from xllm.python.distributed.npu import reduce_scatter_on_current_stream as _reduce_scatter
+    from xllm.python.distributed.npu import tp_group_options as _tp_group_options
 
     _cuda_collectives = None
 elif current_platform.is_cuda() or current_platform.is_dcu() or current_platform.is_ilu():
@@ -241,7 +248,9 @@ def init_process_group(
     own = None
     own_ranks: list[int] = []
     for ranks in memberships:
-        candidate = dist.new_group(ranks=ranks, timeout=timedelta(minutes=5), backend=backend)
+        # c10d stores the group's identity in the options, so each gets its own.
+        options = _tp_group_options(world_size) if group_name == "tp" else None
+        candidate = dist.new_group(ranks=ranks, timeout=timedelta(minutes=5), backend=backend, pg_options=options)
         if global_rank in ranks:
             own = candidate
             own_ranks = ranks

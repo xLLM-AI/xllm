@@ -17,15 +17,18 @@
 Buffers must be contiguous and nonempty. AllGather also accepts aligned,
 whole 2D FRACTAL_NZ storage; other collectives require ND. The caller must retain
 the group and buffers through completion and graph replay. Direct capture
-requires ``HCCL_OP_EXPANSION_MODE=AIV``. Large all-reduces use c10d's managed
-communication stream because HCCL can select multi-stream AI CPU expansion
-despite that environment setting.
+requires AIV expansion, from ``HCCL_OP_EXPANSION_MODE=AIV`` or from the group
+options below. Large all-reduces use c10d's managed communication stream
+because HCCL can select multi-stream AI CPU expansion either way.
 """
 
 from __future__ import annotations
 
+import os
+
 import torch
 import torch.distributed as dist
+from torch_npu._C._distributed_c10d import ProcessGroupHCCL
 from xllm_kernel.ops.collectives import (
     all_gather,
     all_reduce,
@@ -37,6 +40,23 @@ from xllm_kernel.ops.collectives import (
 # topology- and version-dependent AIV-to-AI-CPU threshold. c10d owns the stream
 # fork/join and buffer lifetimes for larger transfers, including graph capture.
 _CURRENT_STREAM_ALL_REDUCE_MAX_BYTES = 512 * 1024
+
+_AIV_EXPANSION_MODE = 3
+_AIV_SWITCH_VALUES = ("1", "true", "aiv")
+
+
+def tp_group_options(world_size: int) -> ProcessGroupHCCL.Options | None:
+    """HCCL options for the tensor-parallel group, or None for c10d's defaults.
+
+    CANN restricts AIV expansion to a single communicator, so it stays scoped to
+    this group, as `configure_hccl_aiv_expansion` keeps it for the native path.
+    Both read the same switch.
+    """
+    if world_size <= 1 or os.environ.get("XLLM_HCCL_TP_AIV") not in _AIV_SWITCH_VALUES:
+        return None
+    options = ProcessGroupHCCL.Options()
+    options.hccl_config = {"hccl_op_expansion_mode": _AIV_EXPANSION_MODE}
+    return options
 
 
 def get_hccl_comm(
