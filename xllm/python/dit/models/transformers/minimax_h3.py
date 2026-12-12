@@ -47,6 +47,15 @@ _ROPE_FRAME_SCALE = 5 / 3
 
 _LaserAttention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
 
+# Padded rows across SP ranks for the validated 124- and 209-frame workloads.
+_TOKEN_SHARDED_FFN_PACKED_ROWS = {
+    (2, 2): (37760, 63232),
+    (2, 4): (37760,),
+    (4, 1): (37760,),
+    (4, 2): (37760,),
+    (8, 1): (37760,),
+}
+
 
 @dataclass(frozen=True)
 class _TokenShardedFFN:
@@ -56,11 +65,15 @@ class _TokenShardedFFN:
     size: int
     comm_name: Callable[[], str]
     gather_tokens: Callable[[torch.Tensor], torch.Tensor]
+    sp_local_rows: frozenset[int] | None = None
+    reduce_scatter_mode: str | None = None
 
     def project_shard(self, states: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         from xllm_kernel.ops.collectives import matmul_reduce_scatter
 
-        result = matmul_reduce_scatter(states.flatten(0, 1), weight.t(), self.comm_name(), self.size, comm_mode=None)
+        result = matmul_reduce_scatter(
+            states.flatten(0, 1), weight.t(), self.comm_name(), self.size, comm_mode=self.reduce_scatter_mode
+        )
         return result.unsqueeze(0)
 
     def gather_and_project(self, states: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -481,7 +494,11 @@ def _forward_block(
         )
         token_ffn = getattr(block, "_token_sharded_ffn", None)
         tokens = hidden.size(1)
-        if token_ffn is not None and (not 8192 <= tokens <= 65536 or tokens % token_ffn.size):
+        if token_ffn is not None and (
+            not 8192 <= tokens <= 65536
+            or tokens % token_ffn.size
+            or (token_ffn.sp_local_rows is not None and tokens not in token_ffn.sp_local_rows)
+        ):
             token_ffn = None
         attended = _dense_attention(
             block.attn,
@@ -570,15 +587,14 @@ class MiniMaxH3Denoiser(nn.Module):
             operations.append("laser_attention")
         if rainfusion_enabled:
             operations.extend(("minimax_h3_rainfusion_selector", "minimax_h3_rainfusion_attention"))
-        deterministic_tp4 = (
-            tp_collectives is not None
-            and tp.size == 4
-            and sp.size == 1
-            and os.getenv("HCCL_DETERMINISTIC") in {"true", "strict"}
+        deterministic = os.getenv("HCCL_DETERMINISTIC") in {"true", "strict"}
+        deterministic_tp4 = tp_collectives is not None and tp.size == 4 and sp.size == 1 and deterministic
+        packed_rows = (
+            () if deterministic or rainfusion_enabled else _TOKEN_SHARDED_FFN_PACKED_ROWS.get((tp.size, sp.size), ())
         )
         if tp_collectives is not None:
             operations.extend(("matmul_all_reduce", "matmul_reduce_scatter"))
-            if deterministic_tp4:
+            if deterministic_tp4 or packed_rows:
                 _load_kernel_package()
                 from xllm_kernel.ops.collectives import has_all_gather_matmul
 
@@ -622,7 +638,17 @@ class MiniMaxH3Denoiser(nn.Module):
             attention_matmul = partial(_fused_tp_matmul, get_comm_name=get_comm_name, tp_size=tp.size)
             # The fused AIV reduce-scatter can reorder BF16 contributions on the TP4/SP1 path.
             if "all_gather_matmul" in operations:
-                token_ffn = _TokenShardedFFN(tp.rank, tp.size, get_comm_name, gather_tokens)
+                if deterministic_tp4:
+                    token_ffn = _TokenShardedFFN(tp.rank, tp.size, get_comm_name, gather_tokens)
+                elif cfg.num_attention_heads == 56:
+                    token_ffn = _TokenShardedFFN(
+                        tp.rank,
+                        tp.size,
+                        get_comm_name,
+                        gather_tokens,
+                        sp_local_rows=frozenset(rows // sp.size for rows in packed_rows),
+                        reduce_scatter_mode="aiv",
+                    )
             ffn_matmul = partial(
                 _fused_tp_matmul,
                 get_comm_name=get_comm_name,
