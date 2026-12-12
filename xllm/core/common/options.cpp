@@ -80,6 +80,11 @@ void Options::initialize_eplb_options(const EPLBConfig& startup_config) {
 }
 
 void Options::validate() const {
+  CHECK(!enable_disagg_pd() || !enable_probabilistic_draft() ||
+        num_speculative_tokens() <= 0 ||
+        !SpeculativeConfig::is_eagle_family(speculative_algorithm()))
+      << "Eagle-family speculative decoding does not support "
+         "--enable_probabilistic_draft with disaggregated PD.";
   CHECK(!enable_graph() || !enable_torch_compile())
       << "enable_graph and enable_torch_compile cannot be enabled together";
   CHECK(indexer_cache_dtype() == "auto" || indexer_cache_dtype() == "int8")
