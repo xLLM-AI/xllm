@@ -57,12 +57,9 @@ constexpr const char* PROMPT_TEMPLATE_ENCODE_PREFIX =
 constexpr const char* PROMPT_TEMPLATE_ENCODE_SUFFIX =
     "<|im_end|>\n<|im_start|>assistant\n";
 
-inline ModelParams build_longcat_prefill_params(const torch::Tensor& positions,
-                                                const torch::Device& device) {
-  ModelParams params(/*is_multimodal=*/true);
-  const int64_t seq_len = positions.dim() == 1 || positions.dim() == 2
-                              ? positions.size(/*dim=*/-1)
-                              : positions.numel();
+inline ModelParams build_longcat_prefill_params(const torch::Tensor& tokens) {
+  ModelParams params;
+  const int64_t seq_len = tokens.numel();
   if (seq_len == 0) {
     return params;
   }
@@ -71,7 +68,7 @@ inline ModelParams build_longcat_prefill_params(const torch::Tensor& positions,
   params.attention.host.q_seq_lens = {static_cast<int32_t>(seq_len)};
   auto per_seq_lens = torch::tensor(params.attention.host.q_seq_lens,
                                     /*options=*/torch::kInt)
-                          .to(device);
+                          .to(tokens.device());
   params.attention.device.q_seq_lens = per_seq_lens;
   params.attention.device.kv_seq_lens = per_seq_lens;
   params.meta.batch_forward_type = BatchForwardType::PREFILL;
@@ -566,8 +563,10 @@ class LongCatImagePipelineImpl : public torch::nn::Module {
     const auto& text_encoder_args = context_.get_model_args("text_encoder");
     std::vector<KVCache> kv_caches(text_encoder_args.n_layers());
 
-    ModelParams input_params =
-        build_longcat_input_params(tokens_flat, positions_2d, attention_mask);
+    ModelParams input_params = build_longcat_prefill_params(tokens_flat);
+    if (batch_size > 0) {
+      input_params.graph.attn_mask = mask_flat.to(/*dtype=*/torch::kFloat32);
+    }
     auto model_output = text_encoder_->forward(
         tokens_flat, positions_2d, kv_caches, input_params);
     torch::Tensor hidden_states_flat = model_output.hidden_states;
@@ -645,24 +644,6 @@ class LongCatImagePipelineImpl : public torch::nn::Module {
   Qwen2_5_VLForConditionalGeneration text_encoder_{nullptr};
   std::string prompt_template_encode_prefix_;
   std::string prompt_template_encode_suffix_;
-
-  // Build ModelParams for LongCat-Image text encoding
-  ModelParams build_longcat_input_params(const torch::Tensor& tokens,
-                                         const torch::Tensor& positions,
-                                         const torch::Tensor& attention_mask) {
-    ModelParams params =
-        build_longcat_prefill_params(positions, tokens.device());
-
-    // Let Qwen2_5_VL build multimodal-aware embeddings from tokens and params.
-    params.embedding.input_embedding =
-        text_encoder_->get_input_embeddings(tokens, params);
-
-    if (attention_mask.defined() && attention_mask.size(0) > 0) {
-      params.graph.attn_mask = attention_mask.view({-1}).to(torch::kFloat32);
-    }
-
-    return params;
-  }
 
   std::vector<torch::Tensor> forward_(
       std::optional<std::vector<std::string>> prompt = std::nullopt,

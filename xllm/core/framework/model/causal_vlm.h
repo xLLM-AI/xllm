@@ -21,20 +21,22 @@ limitations under the License.
 #include <vector>
 
 #include "causal_lm.h"
+#include "core/framework/model/model_params.h"
+#include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/quantization/quant_args.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "model_args.h"
-#include "model_params.h"
 
 namespace xllm {
 
 class CausalVLM : public CausalLM {
  public:
   ~CausalVLM() override = default;
-  virtual MMDict encode(const ModelParams& parameters) = 0;
-  virtual torch::Tensor get_input_embeddings(const torch::Tensor& input_ids,
-                                             ModelParams& input_params) = 0;
+  virtual MMDict encode(const MMBatchData& mm_data) = 0;
+  virtual MultimodalEmbeddings get_input_embeddings(
+      const torch::Tensor& input_ids,
+      const MMBatchData& mm_data) = 0;
 };
 
 template <typename ModelType>
@@ -43,13 +45,14 @@ class CausalVLMImpl : public CausalVLM {
   CausalVLMImpl(ModelType model, const torch::TensorOptions& options)
       : model_(std::move(model)), options_(options) {}
 
-  MMDict encode(const ModelParams& parameters) override {
-    return model_->get_multimodal_embeddings(parameters);
+  MMDict encode(const MMBatchData& mm_data) override {
+    return model_->get_multimodal_embeddings(mm_data);
   }
 
-  torch::Tensor get_input_embeddings(const torch::Tensor& input_ids,
-                                     ModelParams& input_params) override {
-    return model_->get_input_embeddings(input_ids, input_params);
+  MultimodalEmbeddings get_input_embeddings(
+      const torch::Tensor& input_ids,
+      const MMBatchData& mm_data) override {
+    return model_->get_input_embeddings(input_ids, mm_data);
   }
 
   ModelOutput forward(const torch::Tensor& tokens,

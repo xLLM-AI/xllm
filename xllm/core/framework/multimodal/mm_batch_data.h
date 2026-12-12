@@ -15,12 +15,15 @@ limitations under the License.
 
 #pragma once
 
+#include <absl/functional/function_ref.h>
 #include <torch/types.h>
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -29,59 +32,46 @@ limitations under the License.
 
 namespace xllm {
 
+using MultimodalEmbeddings =
+    std::pair<torch::Tensor, std::vector<torch::Tensor>>;
+
 class MMBatchData {
  public:
+  using TensorGroups = std::unordered_map<MMKey, std::vector<torch::Tensor>>;
+
   MMBatchData() = default;
   MMBatchData(std::vector<MMData> data);
-  MMBatchData(uint32_t type, MMDict items);
 
-  bool has(uint32_t type) const { return (type & type_) != 0; }
   bool valid() const { return type_ != MMType::NONE; }
 
   uint32_t type() const { return type_; }
   const MMDict& data() const;
+  using VisualEncoder = absl::FunctionRef<
+      torch::Tensor(MMType::Value, const torch::Tensor&, const torch::Tensor&)>;
+  MMDict encode_visual_inputs(VisualEncoder encode,
+                              bool include_video = true) const;
 
-  bool has(const MMKey& key) const;
-  void get(const MMKey& key, std::vector<torch::Tensor>& vec) const;
+  MultimodalEmbeddings merge_visual_embeddings(
+      torch::Tensor inputs_embeds,
+      size_t num_deep_stacks = 0) const;
 
   void to(const torch::Device& device);
-  static MMBatchData to(const MMBatchData& mm_data,
-                        const torch::Device& device);
+  MMBatchData copy_to(const torch::Device& device) const;
 
   void batch(std::vector<MMData> mm_datas);
 
-  template <typename T>
-  std::optional<T> get(const MMKey& key) const {
-    if (!valid()) return std::nullopt;
-
-    const auto& dict = data();
-    const auto& itor = dict.find(key);
-    if (itor != dict.end()) {
-      return std::get<T>(itor->second);
-    } else {
-      return std::nullopt;
-    }
-  }
+  std::optional<torch::Tensor> get(const MMKey& key) const;
 
   void replace(MMDict data);
+  void replace_tensors(TensorGroups tensors);
   const std::vector<MMData>& mm_data_vec() const { return mm_datas_; }
 
-  bool foreach (MMData::IVisitor& v) {
-    for (auto& item : mm_datas_) {
-      if (!v.visit(item)) return false;
-    }
-    return true;
-  }
-
-  template <typename T>
-  bool foreach (T& v) {
+  bool foreach (MMDataItem::IVisitor& v) {
     for (auto& data : mm_datas_) {
       if (!data.foreach (v)) return false;
     }
     return true;
   }
-
-  void debug_print() const;
 
  private:
   class TensorAggregation;

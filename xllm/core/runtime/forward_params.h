@@ -35,7 +35,6 @@ limitations under the License.
 #include "core/framework/model/model_params.h"
 #include "core/framework/multimodal/embedding_output.h"
 #include "core/framework/multimodal/mm_batch_data.h"
-#include "core/framework/multimodal/mm_data.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/util/tensor_helper.h"
 #include "platform/device.h"
@@ -153,7 +152,7 @@ class WorkerType {
 class ForwardInput final {
  public:
   ForwardInput() = default;
-  explicit ForwardInput(bool is_multimodal) : input_params(is_multimodal) {}
+  explicit ForwardInput(bool is_multimodal);
   ForwardInput(const ForwardInput&) = delete;
   ForwardInput& operator=(const ForwardInput&) = delete;
   ForwardInput(ForwardInput&&) = default;
@@ -168,7 +167,8 @@ class ForwardInput final {
   bool from_packed_attachment(const proto::PackedForwardInput& metadata,
                               const butil::IOBuf& attachment);
 
-  bool has_multimodal() const { return input_params.multimodal.has_value(); }
+  bool has_multimodal() const;
+  void set_multimodal(bool is_multimodal);
 
   ForwardInput clone() const;
   ForwardInput to(const torch::Device& device, torch::ScalarType dtype) const;
@@ -188,6 +188,7 @@ class ForwardInput final {
   torch::Tensor token_ids_host;
   torch::Tensor positions_host;
   mutable ModelParams input_params;
+  mutable std::optional<MMBatchData> mm_data_;
   SamplingParameters sampling_params;
   std::vector<std::string> sample_sequence_ids;
   std::vector<int32_t> sample_prior_output_rows;

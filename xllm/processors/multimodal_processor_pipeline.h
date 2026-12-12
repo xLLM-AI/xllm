@@ -59,8 +59,6 @@ class MultimodalProcessorPipeline : public MultimodalProcessorBase {
                                    std::vector<std::vector<int32_t>>& token_ids,
                                    bool add_special_tokens) const;
 
-  void assign_mm_hash_keys(const MMInput& mm_input, MMData& mm_data) const;
-
   void pad_to_max_length(std::vector<int32_t>& token_ids) const;
 
  private:
@@ -146,65 +144,62 @@ class MultimodalProcessor final : public MultimodalProcessorPipeline {
   }
 
   bool process_multimodal(const MMInput& inputs, MMData& data) const override {
-    MMInputGatherVisitor gather;
-    inputs.foreach (gather);
+    MMInputGather gather(inputs);
+    if constexpr (std::is_same_v<AudioProcessor, AudioNoneProcessor>) {
+      if (!gather.audios_.empty()) {
+        LOG(ERROR) << "Audio processor is not configured.";
+        return false;
+      }
+    }
 
     std::vector<MMDataItem> image_items;
     if (!gather.images_.empty() &&
         !process_images(gather.images_, image_items)) {
-      LOG(ERROR) << "Process image failed.";
       return false;
     }
 
     std::vector<MMDataItem> video_items;
     if (!gather.videos_.empty() &&
         !process_videos(gather.videos_, gather.video_metadata_, video_items)) {
-      LOG(ERROR) << "Process video failed.";
       return false;
     }
 
-    std::vector<MMDataItem> audio_items;
-    if (!gather.audios_.empty() &&
-        !process_audios(gather.audios_, gather.audio_metadata_, audio_items)) {
-      LOG(ERROR) << "Process audio failed.";
-      return false;
+    MMItemVec audio_items;
+    if constexpr (!std::is_same_v<AudioProcessor, AudioNoneProcessor>) {
+      audio_items.reserve(gather.audios_.size());
+      for (size_t index = 0; index < gather.audios_.size(); ++index) {
+        if (!audio_processor_->process(
+                gather.audios_[index],
+                gather.audio_metadata_[index],
+                audio_items.emplace_back(/*type=*/MMType::AUDIO))) {
+          LOG(ERROR) << "Process audio failed.";
+          return false;
+        }
+      }
     }
 
-    MMItemVec output_items =
-        gather.finish(image_items, video_items, audio_items);
-    data.set(gather.data_type_, std::move(output_items));
-
-    assign_mm_hash_keys(inputs, data);
+    data = gather.finish(image_items, video_items, audio_items);
     return true;
   }
 
  private:
-  struct ImageBatchBucket {
-    std::vector<size_t> indices;
-    std::vector<torch::Tensor> images;
-  };
-
-  auto group_images_by_shape(const std::vector<torch::Tensor>& images) const {
-    using ImageShape = std::array<int64_t, 3>;
-    std::map<ImageShape, ImageBatchBucket> buckets;
-    const size_t image_size = images.size();
-    for (size_t index = 0; index < image_size; ++index) {
-      const torch::Tensor& image = images[index];
-      const auto sizes = image.sizes();
-      ImageShape shape = {sizes[0], sizes[1], sizes[2]};
-      ImageBatchBucket& bucket = buckets[shape];
-      bucket.indices.push_back(index);
-      bucket.images.push_back(image);
-    }
-    return buckets;
-  }
-
   bool process_images(const std::vector<torch::Tensor>& images,
                       std::vector<MMDataItem>& output_items) const {
-    output_items.clear();
+    struct ImageBatchBucket {
+      std::vector<size_t> indices;
+      std::vector<torch::Tensor> images;
+    };
+
+    std::map<std::array<int64_t, 3>, ImageBatchBucket> buckets;
+    for (size_t i = 0; i < images.size(); ++i) {
+      const auto sizes = images[i].sizes();
+      auto& bucket = buckets[{sizes[0], sizes[1], sizes[2]}];
+      bucket.indices.push_back(i);
+      bucket.images.push_back(images[i]);
+    }
+
     output_items.assign(images.size(), MMDataItem(MMType::NONE));
-    const auto image_buckets = group_images_by_shape(images);
-    for (const auto& image_bucket : image_buckets) {
+    for (const auto& image_bucket : buckets) {
       const ImageBatchBucket& bucket = image_bucket.second;
       std::vector<MMDataItem> batch_items;
       if (!image_processor_->process(bucket.images, batch_items)) {
@@ -238,23 +233,6 @@ class MultimodalProcessor final : public MultimodalProcessorPipeline {
         LOG(ERROR) << "Failed to process video. The shape(num_frames, "
                       "channels, height, width) is: "
                    << videos[index].sizes();
-        return false;
-      }
-      output_items.push_back(std::move(item));
-    }
-    return true;
-  }
-
-  bool process_audios(const std::vector<torch::Tensor>& audios,
-                      const std::vector<AudioMetadata>& audio_metadata,
-                      std::vector<MMDataItem>& output_items) const {
-    output_items.clear();
-    output_items.reserve(audios.size());
-    const size_t audio_size = audios.size();
-    for (size_t index = 0; index < audio_size; ++index) {
-      MMDataItem item(MMType::AUDIO);
-      if (!audio_processor_->process(
-              audios[index], audio_metadata[index], item)) {
         return false;
       }
       output_items.push_back(std::move(item));

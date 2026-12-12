@@ -146,8 +146,7 @@ bool Qwen2VLPromptProcessor::find_mm_spans(
             begin + 1, end, [token](int32_t id) { return id == token; })) {
       return false;
     }
-    const auto grid =
-        item.get<torch::Tensor>(image ? "image_grid_thw" : "video_grid_thw");
+    const auto grid = item.get(image ? "image_grid_thw" : "video_grid_thw");
     const int32_t length = static_cast<int32_t>(std::distance(begin + 1, end));
     if (!grid.has_value() ||
         length != grid->prod().item<int64_t>() / merge_length) {

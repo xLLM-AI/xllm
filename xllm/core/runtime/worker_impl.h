@@ -339,9 +339,7 @@ class WorkerImpl {
   torch::Tensor remap_logits_indices(const torch::Tensor& logits_indices,
                                      const ParallelInput& parallel_input,
                                      const torch::Tensor& hidden_states) const;
-  ModelOutput forward_model(const torch::Tensor& tokens,
-                            const torch::Tensor& positions,
-                            ModelParams& params);
+  ModelOutput forward_model(const ForwardInput& input);
 
   // Prepare (reset/restore/direct-read) the recurrent slots on the caller's
   // current stream. Overlap callers must use compute_stream_ after the
@@ -353,8 +351,8 @@ class WorkerImpl {
       const KVCacheCreateOptions& kv_cache_create_options);
 
   virtual bool can_prepare_without_compute_stream_wait() const;
-  bool can_prepare_npu_graph_decode_input(const BatchInputMeta& meta) const;
-  bool can_skip_npu_graph_decode_sync(const BatchInputMeta& meta) const;
+  bool can_prepare_npu_graph_decode_input(const ForwardInput& input) const;
+  bool can_skip_npu_graph_decode_sync(const ForwardInput& input) const;
 
   void allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
                                  bool use_huge_page_allocator = false,

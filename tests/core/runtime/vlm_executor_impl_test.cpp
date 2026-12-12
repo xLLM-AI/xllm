@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/framework/config/execution_config.h"
@@ -39,19 +40,22 @@ class RoutingTestModel final : public CausalVLM {
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
                       std::vector<KVCache>& /*kv_caches*/,
-                      const ModelParams& /*params*/) override {
-    return ModelOutput((tokens + positions).unsqueeze(/*dim=*/1));
+                      const ModelParams& params) override {
+    const auto& embedding = params.embedding.input_embedding;
+    const auto input =
+        embedding.defined() ? embedding.squeeze(/*dim=*/1) : tokens;
+    return ModelOutput((input + positions).unsqueeze(/*dim=*/1));
   }
 
-  MMDict encode(const ModelParams& /*params*/) override {
+  MMDict encode(const MMBatchData& inputs) override {
     ++encoder_calls;
-    return {};
+    return {{"image|embedding", inputs.get(/*key=*/"pixel_values").value()}};
   }
 
-  torch::Tensor get_input_embeddings(const torch::Tensor& tokens,
-                                     ModelParams& /*params*/) override {
+  MultimodalEmbeddings get_input_embeddings(const torch::Tensor& tokens,
+                                            const MMBatchData& media) override {
     ++embedding_calls;
-    return tokens.unsqueeze(/*dim=*/1);
+    return media.merge_visual_embeddings(tokens.unsqueeze(/*dim=*/1).clone());
   }
 
   torch::Tensor logits(const torch::Tensor& hidden_states,
@@ -127,8 +131,7 @@ TEST(VlmExecutorImplTest, ExecutorSelectionFollowsModelContext) {
                                    /*process_group=*/nullptr);
   const torch::Tensor tokens = torch::tensor({1, 2}, torch::kInt32);
   const torch::Tensor positions = torch::tensor({3, 4}, torch::kInt32);
-  ModelParams params(/*is_multimodal=*/true);
-  ModelParams& view = params;
+  ModelParams params;
   std::vector<KVCache> caches;
   for (const std::string implementation : {"native", "python", "py", ""}) {
     const bool is_python = ModelConfig::is_python_model_impl(implementation);
@@ -155,7 +158,7 @@ TEST(VlmExecutorImplTest, ExecutorSelectionFollowsModelContext) {
           explicit_executor ? model.executor_hint : default_executor;
       EXPECT_EQ(model.selected_executor_type, expected_executor);
       const ModelOutput output =
-          executor.forward(tokens, positions, caches, view);
+          executor.forward(tokens, positions, caches, params);
       EXPECT_TRUE(torch::equal(output.hidden_states,
                                (tokens + positions).unsqueeze(/*dim=*/1)));
       EXPECT_EQ(model.executor_runs, 1);
@@ -186,11 +189,10 @@ TEST(VlmExecutorImplTest, RoutingUsesIndependentInstanceGraphModes) {
       torch::tensor({{10, 20, 30}, {40, 50, 60}, {70, 80, 90}}, torch::kInt32);
   const torch::Tensor expected =
       torch::tensor({11, 22, 33}, torch::kInt32).unsqueeze(/*dim=*/1);
-  ModelParams params(/*is_multimodal=*/true);
+  ModelParams params;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.q_max_seq_len = 1;
   params.meta.num_sequences = 3;
-  ModelParams& view = params;
   ModelArgs args;
   args.rope_scaling_rope_type("mrope");
 
@@ -217,35 +219,58 @@ TEST(VlmExecutorImplTest, RoutingUsesIndependentInstanceGraphModes) {
         .enable_prefill_piecewise_graph(!test_case.prefill);
     std::vector<KVCache> caches;
 
-    executor.prepare_graph_input(tokens, positions, caches, view);
+    executor.prepare_graph_input(tokens, positions, caches, params);
     EXPECT_EQ(model.graph_prepares, enable_graph ? 1 : 0);
     if (enable_graph) {
       EXPECT_TRUE(torch::equal(model.prepared_positions, positions[0]));
     }
     for (int32_t step = 0; step < 2; ++step) {
       config.enable_graph(step == 0 ? !enable_graph : enable_graph);
-      const ModelOutput output = executor.run(tokens, positions, caches, view);
+      const ModelOutput output =
+          executor.run(tokens, positions, caches, params);
       EXPECT_TRUE(torch::equal(output.hidden_states, expected));
       EXPECT_EQ(model.executor_runs, enable_graph ? step + 1 : 0);
     }
     EXPECT_EQ(model.encoder_calls, 0);
     EXPECT_EQ(model.embedding_calls, 0);
 
-    ModelParams prefill_params(/*is_multimodal=*/true);
+    ModelParams prefill_params;
     prefill_params.meta.batch_forward_type = BatchForwardType::PREFILL;
     prefill_params.meta.num_sequences = 1;
     prefill_params.meta.q_max_seq_len = 3;
     prefill_params.attention.host.q_seq_lens = {3};
     prefill_params.attention.host.kv_seq_lens = {3};
-    ModelParams& prefill_view = prefill_params;
-    const ModelOutput output =
-        executor.run(tokens, positions[0], caches, prefill_view);
-    EXPECT_TRUE(torch::equal(output.hidden_states, expected));
+    MMItemVec images;
+    for (const int32_t offset : {0, 2}) {
+      const auto pixel = torch::full(/*size=*/{1, 1},
+                                     /*fill_value=*/7 + offset,
+                                     /*options=*/torch::kInt32);
+      auto& state =
+          images
+              .emplace_back(
+                  /*type=*/MMType::IMAGE, MMDict{{"pixel_values", pixel}})
+              .mutable_state();
+      state.mutable_token_pos() = {offset, 1};
+      state.mutable_mm_token_num() = 1;
+      state.mutable_seq_index() = 0;
+      state.mutable_schedule_data().end_pos = 1;
+      state.mutable_mm_token_mask() =
+          torch::ones(/*size=*/{1}, /*options=*/torch::kBool);
+    }
+    MMBatchData media(
+        std::vector<MMData>{MMData(/*type=*/MMType::IMAGE, std::move(images))});
+    const ModelOutput output = executor.run_multimodal(
+        tokens, positions, caches, prefill_params, media);
+    const auto encoded_tokens =
+        torch::tensor(/*values=*/{7, 2, 9}, /*options=*/torch::kInt32);
+    EXPECT_TRUE(
+        torch::equal(output.hidden_states,
+                     (encoded_tokens + positions).unsqueeze(/*dim=*/1)));
+    const bool uses_prefill_executor = enable_graph || test_case.prefill;
     EXPECT_EQ(model.encoder_calls, 1);
     EXPECT_EQ(model.embedding_calls, 1);
-    EXPECT_EQ(
-        model.executor_runs,
-        (enable_graph ? 2 : 0) + (enable_graph || test_case.prefill ? 1 : 0));
+    EXPECT_EQ(model.executor_runs,
+              (enable_graph ? 2 : 0) + (uses_prefill_executor ? 1 : 0));
   }
 }
 

@@ -24,8 +24,6 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "core/framework/config/model_config.h"
-#include "core/kv_cache/storage/kv_cache.h"
-#include "framework/model/model_params.h"
 #include "models/model_registry.h"
 #include "options.h"
 #include "util/timer.h"
@@ -51,55 +49,43 @@ bool EmbedVLMWorkerImpl::init_model(ModelContext& context) {
 std::optional<ForwardOutput> EmbedVLMWorkerImpl::step(
     const ForwardInput& input) {
   torch::DeviceGuard device_guard(device_);
-  auto ret = device_.synchronize_default_stream();
+  const auto stream = device_.current_stream();
+  CHECK(stream->wait_event(input.runtime.metadata_ready_event))
+      << "failed to wait ForwardInput metadata ready event";
 
   Timer timer;
-
-  // TODO to adapt multi stream parallel later, just use [0] temporarily
-  // all tensors should be on the same device as model
-  auto flatten_tokens = input.token_ids.to(device_);
-  auto flatten_positions = input.positions.to(device_);
-  auto params = input.input_params.to(device_);
-  auto sampling_params = input.sampling_params.to(device_, dtype_);
-
-  auto model_output = model_executor_->forward(
-      flatten_tokens, flatten_positions, kv_caches_, params);
-  ret = device_.synchronize_default_stream();
+  const auto model_output = forward_model(input);
+  CHECK_EQ(stream->synchronize(), 0) << "embedding forward failed";
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
 
   if (!driver_) {
     return std::nullopt;
   }
 
-  torch::Tensor hidden_states =
-      select_hidden_states_for_embedding(model_output);
-  // driver prepare model output
   ForwardOutput output;
-  SampleOutput sample_output;
-  if (sampling_params.num_sample_seqs() > 0 &&
-      input.sampling_params.is_embeddings()) {
-    // split full embeddings and add them to mm_embeddings
-    // so that the user could receive embeddings of images and texts
-    if (::xllm::ModelConfig::get_instance()
-            .enable_return_mm_full_embeddings()) {
-      const auto& q_seq_len_vec = input.input_params.attention.host.q_seq_lens;
-      torch::Tensor embeddings = hidden_states;
-      sample_output.mm_embeddings.reserve(q_seq_len_vec.size());
-      int32_t token_start_idx = 0;
-      for (int32_t seq_len : q_seq_len_vec) {
-        auto seq_embed =
-            embeddings.slice(0, token_start_idx, token_start_idx + seq_len);
-        sample_output.mm_embeddings.emplace_back(
-            std::vector<torch::Tensor>{seq_embed});
-        token_start_idx += seq_len;
-      }
-    } else {
-      sample_output.embeddings =
-          model_->pooler(hidden_states, sampling_params.logits_indices());
-    }
-    output.sample_output = sample_output;
+  const auto& sampling_params = input.sampling_params;
+  if (!sampling_params.is_embeddings() ||
+      sampling_params.num_sample_seqs() <= 0) {
+    return output;
   }
-  ret = device_.synchronize_default_stream();
+
+  const auto hidden_states = select_hidden_states_for_embedding(model_output);
+  if (::xllm::ModelConfig::get_instance().enable_return_mm_full_embeddings()) {
+    const auto& q_seq_lens = input.input_params.attention.host.q_seq_lens;
+    auto& mm_embeddings = output.sample_output.mm_embeddings;
+    mm_embeddings.reserve(q_seq_lens.size());
+    int32_t token_start_idx = 0;
+    for (int32_t seq_len : q_seq_lens) {
+      const int32_t token_end_idx = token_start_idx + seq_len;
+      mm_embeddings.emplace_back(std::vector<torch::Tensor>{hidden_states.slice(
+          /*dim=*/0, token_start_idx, token_end_idx)});
+      token_start_idx = token_end_idx;
+    }
+  } else {
+    output.sample_output.embeddings =
+        model_->pooler(hidden_states, sampling_params.logits_indices());
+    CHECK_EQ(stream->synchronize(), 0) << "embedding pooling failed";
+  }
   return output;
 }
 

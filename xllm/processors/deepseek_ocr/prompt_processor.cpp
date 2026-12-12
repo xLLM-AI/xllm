@@ -97,7 +97,7 @@ bool DeepseekOCRPromptProcessor::find_mm_spans(
   std::vector<int32_t> expected;
   expected.reserve(mm_items.size());
   for (const auto& item : mm_items) {
-    const auto crop = item.get<torch::Tensor>("image_spatial_crop");
+    const auto crop = item.get(/*key=*/"image_spatial_crop");
     CHECK(crop.has_value() && crop->numel() == 2)
         << "image_spatial_crop missing for a multimodal item";
     // numel()==2 but the shape may carry a leading batch dim ((1,2) from the

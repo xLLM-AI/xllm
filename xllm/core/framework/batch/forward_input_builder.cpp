@@ -746,12 +746,10 @@ ForwardInput ForwardInputBuilder::build_forward_input() {
       make_cpu_tensor(state_.paged_kv_last_page_len);
 #endif
 
-  if (options_.is_multimodal) {
-    std::vector<MMData> batch_mm_data_vec = mm_data_vec_;
-    batch_mm_data_vec.insert(batch_mm_data_vec.end(),
-                             state_.scheduled_mm_data_vec.begin(),
-                             state_.scheduled_mm_data_vec.end());
-    input_params.multimodal->mm_data.batch(batch_mm_data_vec);
+  if (forward_input.mm_data_) {
+    auto& media = state_.scheduled_mm_data_vec;
+    media.insert(media.begin(), mm_data_vec_.begin(), mm_data_vec_.end());
+    forward_input.mm_data_->batch(std::move(media));
   }
 
   util::pad_2d_vector(state_.block_tables_vec, /*pad_value=*/0);

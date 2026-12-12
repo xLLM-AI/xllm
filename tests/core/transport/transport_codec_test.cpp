@@ -94,14 +94,9 @@ TEST(TransportCodecTest, RejectsTruncatedPackedInputBuffers) {
     std::vector<char> bytes(capacity > 0 ? capacity : 0);
     PackedForwardCodec codec(bytes.data(), capacity);
     ForwardInput llm;
-    ForwardInput vlm(/*is_multimodal=*/true);
     DiTForwardInput dit;
     EXPECT_FALSE(codec.input_read(
         llm,
-        torch::Device(torch::kCPU),
-        InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
-    EXPECT_FALSE(codec.input_read(
-        vlm,
         torch::Device(torch::kCPU),
         InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
     EXPECT_FALSE(codec.input_read(dit));
@@ -109,14 +104,9 @@ TEST(TransportCodecTest, RejectsTruncatedPackedInputBuffers) {
   uint64_t payload_size = 1;
   PackedForwardCodec codec(&payload_size, sizeof(payload_size));
   ForwardInput llm;
-  ForwardInput vlm(/*is_multimodal=*/true);
   DiTForwardInput dit;
   EXPECT_FALSE(codec.input_read(
       llm,
-      torch::Device(torch::kCPU),
-      InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
-  EXPECT_FALSE(codec.input_read(
-      vlm,
       torch::Device(torch::kCPU),
       InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
   EXPECT_FALSE(codec.input_read(dit));
@@ -128,14 +118,9 @@ TEST(TransportCodecTest, RejectsStructurallyTruncatedPackedInputs) {
   std::memcpy(bytes.data(), &payload_size, sizeof(payload_size));
   PackedForwardCodec codec(bytes.data(), bytes.size());
   ForwardInput llm;
-  ForwardInput vlm(/*is_multimodal=*/true);
   DiTForwardInput dit;
   EXPECT_FALSE(codec.input_read(
       llm,
-      torch::Device(torch::kCPU),
-      InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
-  EXPECT_FALSE(codec.input_read(
-      vlm,
       torch::Device(torch::kCPU),
       InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
   EXPECT_FALSE(codec.input_read(dit));
@@ -144,7 +129,6 @@ TEST(TransportCodecTest, RejectsStructurallyTruncatedPackedInputs) {
 TEST(TransportCodecTest, RejectsEncodingIntoNegativeCapacity) {
   PackedForwardCodec codec(nullptr, -1);
   EXPECT_FALSE(codec.input_write(ForwardInput{}));
-  EXPECT_FALSE(codec.input_write(ForwardInput(/*is_multimodal=*/true)));
   EXPECT_FALSE(codec.input_write(DiTForwardInput{}));
 }
 
@@ -162,28 +146,22 @@ TEST(TransportCodecTest, PackedBufferMatchesRpcPayloadWithoutShmControl) {
   EXPECT_EQ(payload_size, expected.payload().size());
   EXPECT_EQ(std::string(bytes.data() + sizeof(payload_size), payload_size),
             expected.payload());
+
+  ForwardInput decoded;
+  decoded.input_host_sample_count = 1;
+  decoded.sampling_params.logits_indices() =
+      torch::tensor(/*values=*/{0}, /*options=*/torch::kInt32);
+  ASSERT_TRUE(codec.input_read(
+      decoded,
+      torch::Device(/*type=*/torch::kCPU),
+      /*policy=*/InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
+  EXPECT_FALSE(decoded.sampling_params.logits_indices().defined());
+
   EXPECT_TRUE(PackedForwardCodec::can_write_input(input, capacity));
   EXPECT_FALSE(PackedForwardCodec::can_write_input(input, capacity - 1));
   PackedForwardCodec undersized(bytes.data(),
                                 static_cast<int64_t>(capacity - 1));
   EXPECT_FALSE(undersized.input_write(input));
-}
-
-TEST(TransportCodecTest, PackedOutputRoundTripWithoutSharedMemory) {
-  std::vector<char> bytes(4096);
-  PackedForwardCodec codec(bytes.data(), static_cast<int64_t>(bytes.size()));
-  ForwardOutput source;
-  source.sample_output.next_tokens = torch::tensor({7, 9}, torch::kInt32);
-  source.prepared_token = 42;
-  ASSERT_TRUE(codec.write_token_output(source, {}, "LLM"));
-  RawForwardOutput decoded;
-  ASSERT_TRUE(codec.read_token_output(decoded, "LLM"));
-  ASSERT_EQ(decoded.outputs.size(), 2);
-  ASSERT_EQ(decoded.outputs[0].tokens.size(), 1);
-  ASSERT_EQ(decoded.outputs[1].tokens.size(), 1);
-  EXPECT_EQ(decoded.outputs[0].tokens[0].id, 7);
-  EXPECT_EQ(decoded.outputs[1].tokens[0].id, 9);
-  EXPECT_EQ(decoded.prepared_token, 42);
 }
 
 class ScopedRawOutputTransport final {

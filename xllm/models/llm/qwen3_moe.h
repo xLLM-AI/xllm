@@ -136,6 +136,7 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
           apply_mrope(positions);
     }
 
+    const auto& deep_stacks = input_params.embedding.deep_stacks_;
     std::optional<torch::Tensor> residual;
     for (size_t i = 0; i < layers_.size(); i++) {
       if (!modified_input_params.parallel.synchronize_layer(
@@ -157,11 +158,8 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
         return ModelOutput();
       }
 
-      if (input_params.has_multimodal()) {
-        const auto& deep_stacks = input_params.multimodal->deep_stacks;
-        if (i < deep_stacks.size()) {
-          h = h + deep_stacks[i];
-        }
+      if (i < deep_stacks.size()) {
+        h = h + deep_stacks[i];
       }
     }
     auto [hidden_states, residual_out] = norm_(h, residual);

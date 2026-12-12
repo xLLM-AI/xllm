@@ -236,7 +236,8 @@ class RewritingPromptProcessor final : public PromptProcessor {
   }
   bool find_mm_spans(const std::vector<int32_t>& /*tokens*/,
                      MMData& data) override {
-    data.set(MMType::IMAGE, MMItemVec{MMDataItem(MMType::IMAGE)});
+    data = MMData(/*type=*/MMType::IMAGE,
+                  MMItemVec{MMDataItem(/*type=*/MMType::IMAGE)});
     return true;
   }
 };

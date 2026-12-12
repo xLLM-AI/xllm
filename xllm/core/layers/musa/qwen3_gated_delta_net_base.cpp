@@ -394,6 +394,22 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
   int64_t batch_size = qkvz_padded.size(0);
   int64_t seq_len = qkvz_padded.size(1);
 
+  torch::Tensor conv_cache = kv_cache.get_conv_cache();
+  torch::Tensor ssm_cache = kv_cache.get_ssm_cache();
+  const int64_t checkpoint_stride =
+      get_checkpoint_stride(conv_cache, ssm_cache);
+  const bool checkpointed_decode =
+      checkpoint_stride > 1 && seq_len > 1 &&
+      input_params.meta.batch_forward_type.is_decode();
+  const bool is_any_prefill =
+      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
+  const auto& validity_mask = input_params.linear_state_validity_mask;
+  if (!checkpointed_decode && is_any_prefill) {
+    CHECK_EQ(validity_mask.size(),
+             input_params.embedding.linear_state_ids.size())
+        << "linear state validity mask must be sequence-scoped.";
+  }
+
   torch::Tensor qkvz_flat =
       qkvz_padded.view({batch_size * seq_len, qkvz_padded.size(-1)});
   torch::Tensor ba_flat =
@@ -451,17 +467,10 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
   b = b.view({batch_size, seq_len, num_v_heads_ / tp_size_});
   a = a.view({batch_size, seq_len, num_v_heads_ / tp_size_});
 
-  torch::Tensor conv_cache = kv_cache.get_conv_cache();
-  torch::Tensor ssm_cache = kv_cache.get_ssm_cache();
   torch::Device device = mixed_qkv.device();
   torch::Tensor conv_weight = conv1d_->weight();
   torch::Tensor logical_state_indices =
       get_linear_state_indices(input_params, device);
-  const int64_t checkpoint_stride =
-      get_checkpoint_stride(conv_cache, ssm_cache);
-  const bool checkpointed_decode =
-      checkpoint_stride > 1 && seq_len > 1 &&
-      input_params.meta.batch_forward_type.is_decode();
   torch::Tensor linear_state_base_indices =
       build_linear_state_base_indices(logical_state_indices, checkpoint_stride);
   torch::Tensor accepted_offsets;
@@ -481,8 +490,6 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
       accepted_offsets = torch::zeros({batch_size}, index_options);
     }
   }
-  const bool is_any_prefill =
-      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
   // Exclude chunked-prefill: seq_len==1 chunked batches must not take the fused
   // decode path (that skips process_mixed_qkv while still hitting prefill
   // attn).
@@ -710,13 +717,9 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
              static_cast<size_t>(batch_size))
         << "q_seq_lens_vec must be populated for Qwen3.5 prefill.";
     torch::Tensor initial_state_tensor =
-        torch::index_select(ssm_cache, 0, linear_state_base_indices);
-    CHECK_EQ(input_params.linear_state_validity_mask.size(),
-             input_params.embedding.linear_state_ids.size())
-        << "linear state validity mask must be sequence-scoped.";
-    for (size_t i = 0; i < input_params.linear_state_validity_mask.size();
-         ++i) {
-      if (input_params.linear_state_validity_mask[i] == 0) {
+        torch::index_select(ssm_cache, /*dim=*/0, linear_state_base_indices);
+    for (size_t i = 0; i < validity_mask.size(); ++i) {
+      if (validity_mask[i] == 0) {
         initial_state_tensor.select(0, static_cast<int64_t>(i)).fill_(0.0);
       }
     }

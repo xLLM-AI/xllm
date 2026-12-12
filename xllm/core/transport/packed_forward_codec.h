@@ -15,8 +15,11 @@ limitations under the License.
 
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string_view>
 #include <vector>
 
 #include "core/runtime/forward_params.h"
@@ -42,9 +45,11 @@ class PackedForwardCodec final {
   static bool can_write_input(const ForwardInput& input, size_t capacity);
 
   static bool can_write_input(const DiTForwardInput& input, size_t capacity);
-  bool input_write(const ForwardInput& input);
+  template <typename Input>
+    requires std::same_as<Input, ForwardInput> ||
+             std::same_as<Input, DiTForwardInput>
+  bool input_write(const Input& input);
 
-  bool input_write(const DiTForwardInput& input);
   bool input_read(ForwardInput& input,
                   const torch::Device& device,
                   InputDeviceMaterializationPolicy policy);
@@ -58,12 +63,7 @@ class PackedForwardCodec final {
   bool dit_output_read(RawForwardOutput& output);
 
  private:
-  bool write_token_input(const ForwardInput& input);
-  bool read_token_input(ForwardInput& input,
-                        const torch::Device& device,
-                        InputDeviceMaterializationPolicy policy);
-  void* base_address() const { return data_; }
-  int64_t size() const { return capacity_; }
+  std::optional<std::string_view> read_input_payload() const;
 
   void* data_;
   int64_t capacity_;

@@ -535,9 +535,11 @@ void WorkerImpl::process_group_test() {
 }
 
 bool WorkerImpl::can_prepare_npu_graph_decode_input(
-    const BatchInputMeta& meta) const {
+    const ForwardInput& input) const {
+  const auto& meta = input.input_params.meta;
   return can_prepare_without_compute_stream_wait() &&
          enable_schedule_overlap() &&
+         (!input.mm_data_ || !input.mm_data_->valid()) &&
          (meta.batch_forward_type.is_mixed() ||
           (meta.batch_forward_type.is_decode() && meta.q_max_seq_len <= 1));
 }
@@ -552,13 +554,13 @@ bool WorkerImpl::can_prepare_without_compute_stream_wait() const {
 }
 
 bool WorkerImpl::can_skip_npu_graph_decode_sync(
-    const BatchInputMeta& meta) const {
+    const ForwardInput& input) const {
 #if defined(USE_NPU)
-  return meta.batch_forward_type.is_decode() &&
-         can_prepare_npu_graph_decode_input(meta) &&
+  return input.input_params.meta.batch_forward_type.is_decode() &&
+         can_prepare_npu_graph_decode_input(input) &&
          options_.kv_cache_transfer_mode() != "PUSH";
 #else
-  (void)meta;
+  (void)input;
   return false;
 #endif
 }
@@ -641,9 +643,16 @@ torch::Tensor WorkerImpl::remap_logits_indices(
   return (remapped + dp_offset).to(remapped.scalar_type()).contiguous();
 }
 
-ModelOutput WorkerImpl::forward_model(const torch::Tensor& tokens,
-                                      const torch::Tensor& positions,
-                                      ModelParams& params) {
+ModelOutput WorkerImpl::forward_model(const ForwardInput& input) {
+  auto& params = input.input_params;
+  auto execute = [&]() {
+    return model_executor_->forward(
+        input.token_ids,
+        input.positions,
+        kv_caches_,
+        params,
+        input.mm_data_ ? &*input.mm_data_ : nullptr);
+  };
 #if defined(USE_NPU)
   if (!params.meta.host_writeback.empty()) {
     CHECK(hierarchy_kv_transfer_ != nullptr);
@@ -655,8 +664,7 @@ ModelOutput WorkerImpl::forward_model(const torch::Tensor& tokens,
         *producer);
     if (writeback) {
       auto prior = std::exchange(params.parallel.layer_synchronizer, writeback);
-      auto output =
-          model_executor_->forward(tokens, positions, kv_caches_, params);
+      auto output = execute();
       CHECK(output.hidden_states.defined())
           << "Prefill failed during Host writeback";
       writeback->finish();
@@ -665,7 +673,7 @@ ModelOutput WorkerImpl::forward_model(const torch::Tensor& tokens,
     }
   }
 #endif
-  return model_executor_->forward(tokens, positions, kv_caches_, params);
+  return execute();
 }
 
 void WorkerImpl::prepare_linear_state_cache(ModelParams& params) {
@@ -984,7 +992,7 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
       }
     }
 #if defined(USE_NPU)
-    if (can_prepare_npu_graph_decode_input(params.meta)) {
+    if (can_prepare_npu_graph_decode_input(processed_input)) {
       model_executor_->prepare_graph_input(processed_input.token_ids,
                                            processed_input.positions,
                                            kv_caches_,

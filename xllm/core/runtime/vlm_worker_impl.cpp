@@ -160,14 +160,10 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
 
   const auto& sampling_params = input.sampling_params;
   const bool has_logits_indices = sampling_params.num_sample_seqs() > 0;
-  ModelOutput model_output;
   if (eplb_executor_ != nullptr) {
     eplb_executor_->start_eplb_step(input.input_params.expert.eplb_info);
   }
-  {
-    ModelParams& params = input.input_params;
-    model_output = forward_model(input.token_ids, input.positions, params);
-  }
+  auto model_output = forward_model(input);
 
   if (eplb_executor_ != nullptr) {
     eplb_executor_->finish_eplb_step();
@@ -239,8 +235,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
     return output;
   }
 
-  if (!return_model_output ||
-      !can_skip_npu_graph_decode_sync(input.input_params.meta)) {
+  if (!return_model_output || !can_skip_npu_graph_decode_sync(input)) {
     const int32_t ret = device_.synchronize_default_stream();
     CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
   }

@@ -26,6 +26,7 @@ limitations under the License.
 #include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "core/common/types.h"
@@ -45,34 +46,11 @@ limitations under the License.
 
 #include "core/framework/batch/batch_forward_type.h"
 #include "core/framework/model/mtp_topk_state.h"
-#include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/parallel_state/npu_dp_ep_padding.h"
 #include "core/util/hash_util.h"
 #include "core/util/tensor_helper.h"
 
 namespace xllm {
-
-template <typename Embedding>
-void materialize_linear_state_indices(Embedding& embedding,
-                                      const torch::Device& device) {
-  if (embedding.linear_state_ids.empty()) {
-    return;
-  }
-  if (!embedding.linear_state_indices.defined()) {
-    embedding.linear_state_indices =
-        make_cpu_tensor(embedding.linear_state_ids).to(device);
-  }
-  if (!embedding.linear_state_read_indices.defined()) {
-    const auto& read_ids = embedding.linear_state_read_ids.empty()
-                               ? embedding.linear_state_ids
-                               : embedding.linear_state_read_ids;
-    CHECK_EQ(read_ids.size(), embedding.linear_state_ids.size());
-    embedding.linear_state_read_indices =
-        read_ids == embedding.linear_state_ids
-            ? embedding.linear_state_indices
-            : make_cpu_tensor(read_ids).to(device);
-  }
-}
 
 namespace npu {
 struct AclGraphTaskUpdateContext;
@@ -100,35 +78,6 @@ struct AttentionHostInput final {
   const int32_t* graph_kv_seq_lens_data = nullptr;
 };
 
-namespace detail {
-template <typename Input>
-Input attention_device_to(const Input& source, const torch::Device& device) {
-  Input out;
-  out.q_seq_lens = safe_to(source.q_seq_lens, device, true);
-  out.kv_seq_lens = safe_to(source.kv_seq_lens, device, true);
-#if !defined(USE_CUDA) && !defined(USE_MUSA)
-  out.q_cu_seq_lens = safe_to(source.q_cu_seq_lens, device, true);
-#else
-  out.q_cu_seq_lens = source.q_cu_seq_lens;
-#endif
-  out.new_cache_slots = safe_to(source.new_cache_slots, device, true);
-  out.block_tables = safe_to(source.block_tables, device, true);
-  out.shared_full_block_table =
-      safe_to(source.shared_full_block_table, device, true);
-  out.shared_full_slot_mapping =
-      safe_to(source.shared_full_slot_mapping, device, true);
-  out.paged_kv_indptr = safe_to(source.paged_kv_indptr, device);
-  out.paged_kv_indices = safe_to(source.paged_kv_indices, device);
-  out.paged_kv_last_page_len = safe_to(source.paged_kv_last_page_len, device);
-  out.kv_cache_tokens_nums = safe_to(source.kv_cache_tokens_nums, device);
-  out.history_compressed_kv = safe_to(source.history_compressed_kv, device);
-  out.history_k_rope = safe_to(source.history_k_rope, device);
-  out.ring_cur_seqlen = safe_to(source.ring_cur_seqlen, device);
-  out.ring_cache_seqlen = safe_to(source.ring_cache_seqlen, device);
-  return out;
-}
-}  // namespace detail
-
 class AttentionDeviceInput final {
  public:
   torch::Tensor q_seq_lens;
@@ -149,7 +98,30 @@ class AttentionDeviceInput final {
   torch::Tensor ring_cache_seqlen;
 
   AttentionDeviceInput to(const torch::Device& device) const {
-    return detail::attention_device_to(*this, device);
+    AttentionDeviceInput out;
+    out.q_seq_lens = safe_to(q_seq_lens, device, /*non_blocking=*/true);
+    out.kv_seq_lens = safe_to(kv_seq_lens, device, /*non_blocking=*/true);
+#if !defined(USE_CUDA) && !defined(USE_MUSA)
+    out.q_cu_seq_lens = safe_to(q_cu_seq_lens, device, /*non_blocking=*/true);
+#else
+    out.q_cu_seq_lens = q_cu_seq_lens;
+#endif
+    out.new_cache_slots =
+        safe_to(new_cache_slots, device, /*non_blocking=*/true);
+    out.block_tables = safe_to(block_tables, device, /*non_blocking=*/true);
+    out.shared_full_block_table =
+        safe_to(shared_full_block_table, device, /*non_blocking=*/true);
+    out.shared_full_slot_mapping =
+        safe_to(shared_full_slot_mapping, device, /*non_blocking=*/true);
+    out.paged_kv_indptr = safe_to(paged_kv_indptr, device);
+    out.paged_kv_indices = safe_to(paged_kv_indices, device);
+    out.paged_kv_last_page_len = safe_to(paged_kv_last_page_len, device);
+    out.kv_cache_tokens_nums = safe_to(kv_cache_tokens_nums, device);
+    out.history_compressed_kv = safe_to(history_compressed_kv, device);
+    out.history_k_rope = safe_to(history_k_rope, device);
+    out.ring_cur_seqlen = safe_to(ring_cur_seqlen, device);
+    out.ring_cache_seqlen = safe_to(ring_cache_seqlen, device);
+    return out;
   }
 };
 
@@ -284,6 +256,7 @@ class EmbeddingInput final {
  public:
   // input embedding
   mutable torch::Tensor input_embedding;
+  std::vector<torch::Tensor> deep_stacks_;
 
   // embedding ids of each sequence
   std::vector<int32_t> embedding_ids;
@@ -318,15 +291,42 @@ class EmbeddingInput final {
   std::vector<int32_t> mtp_bootstrap_row_idxes;
   torch::Tensor mtp_bootstrap_embeddings;
 
+  std::pair<torch::Tensor, torch::Tensor> materialize_linear_state_indices(
+      const torch::Device& device) const {
+    if (!linear_state_read_indices.defined() &&
+        !linear_state_read_ids.empty()) {
+      CHECK_EQ(linear_state_read_ids.size(), linear_state_ids.size());
+    }
+    const auto materialize = [&device](const std::vector<int32_t>& ids) {
+      return device.is_cpu() ? make_cpu_tensor(ids)
+                             : async_h2d_tensor(ids, device);
+    };
+    auto write_indices = linear_state_indices;
+    if (!write_indices.defined() && !linear_state_ids.empty()) {
+      write_indices = materialize(linear_state_ids);
+    }
+    auto read_indices = linear_state_read_indices;
+    if (!read_indices.defined()) {
+      read_indices = linear_state_read_ids.empty() ||
+                             linear_state_read_ids == linear_state_ids
+                         ? write_indices
+                         : materialize(linear_state_read_ids);
+    }
+    return {std::move(write_indices), std::move(read_indices)};
+  }
+
   EmbeddingInput to(const torch::Device& device) const {
     EmbeddingInput out;
     out.input_embedding = safe_to(input_embedding, device);
+    out.deep_stacks_ = deep_stacks_;
     out.embedding_ids = embedding_ids;
     out.linear_state_ids = linear_state_ids;
     out.linear_state_indices = safe_to(linear_state_indices, device, true);
     out.linear_state_read_ids = linear_state_read_ids;
     out.linear_state_read_indices =
-        safe_to(linear_state_read_indices, device, true);
+        linear_state_read_indices.is_same(linear_state_indices)
+            ? out.linear_state_indices
+            : safe_to(linear_state_read_indices, device, /*non_blocking=*/true);
     out.linear_state_slot_rows = linear_state_slot_rows;
     out.full_block_slot_rows = full_block_slot_rows;
     out.full_block_lease_epochs = full_block_lease_epochs;
@@ -335,22 +335,8 @@ class EmbeddingInput final {
     out.mtp_bootstrap_row_idxes = mtp_bootstrap_row_idxes;
     out.mtp_bootstrap_embeddings =
         safe_to(mtp_bootstrap_embeddings, device, true);
-    return out;
-  }
-};
-
-class VlmVisionInput final {
- public:
-  // multimodal
-  mutable MMBatchData mm_data;
-
-  // deep_stack for Qwen3-VL
-  mutable std::vector<torch::Tensor> deep_stacks;
-
-  VlmVisionInput to(const torch::Device& device) const {
-    VlmVisionInput out;
-    out.mm_data = MMBatchData::to(mm_data, device);
-    out.deep_stacks = deep_stacks;
+    std::tie(out.linear_state_indices, out.linear_state_read_indices) =
+        out.materialize_linear_state_indices(device);
     return out;
   }
 };

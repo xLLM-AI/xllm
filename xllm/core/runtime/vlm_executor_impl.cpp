@@ -23,28 +23,31 @@ limitations under the License.
 #include "platform/platform.h"
 
 namespace xllm {
+namespace {
+
+bool is_single_token_decode(const BatchInputMeta& meta) {
+  return meta.batch_forward_type.is_decode() && meta.q_max_seq_len <= 1;
+}
+
+}  // namespace
 
 VlmExecutorImpl::VlmExecutorImpl(CausalLM* model,
                                  const ModelArgs& args,
                                  const torch::Device& device,
                                  const runtime::Options& options)
-    : model_(dynamic_cast<CausalVLM*>(model)),
-      args_(args),
-      device_(device),
-      options_(options) {
-  if (options_.max_encoder_cache_size() > 0) {
-    encoder_cache_ = std::make_unique<EncoderCache>(
-        options_.max_encoder_cache_size() * 1024 * 1024);
+    : model_(CHECK_NOTNULL(dynamic_cast<CausalVLM*>(model))),
+      enable_graph_(options.enable_graph()),
+      uses_mrope_(args.rope_scaling_rope_type() == "mrope") {
+  if (const auto cache_size_mb = options.max_encoder_cache_size();
+      cache_size_mb > 0) {
+    encoder_cache_ =
+        std::make_unique<EncoderCache>(cache_size_mb * 1024 * 1024);
   }
 
-  if (options_.enable_graph() || options_.enable_prefill_piecewise_graph()) {
+  if (enable_graph_ || options.enable_prefill_piecewise_graph()) {
     llm_executor_ = ExecutorImplFactory::get_instance().create_executor_impl(
-        model, args, device, options_, Platform::type_str());
+        model, args, device, options, Platform::type_str());
   }
-}
-
-MMDict VlmExecutorImpl::encode(const ModelParams& params) {
-  return model_->encode(params);
 }
 
 void VlmExecutorImpl::clear_multimodal_cache() {
@@ -60,56 +63,51 @@ ModelOutput VlmExecutorImpl::run(const torch::Tensor& tokens,
                                  const torch::Tensor& positions,
                                  std::vector<KVCache>& kv_caches,
                                  ModelParams& params) {
+  return run_impl(tokens, positions, kv_caches, params, /*mm_data=*/nullptr);
+}
+
+ModelOutput VlmExecutorImpl::run_multimodal(const torch::Tensor& tokens,
+                                            const torch::Tensor& positions,
+                                            std::vector<KVCache>& kv_caches,
+                                            ModelParams& params,
+                                            MMBatchData& mm_data) {
+  return run_impl(tokens, positions, kv_caches, params, &mm_data);
+}
+
+ModelOutput VlmExecutorImpl::run_impl(const torch::Tensor& tokens,
+                                      const torch::Tensor& positions,
+                                      std::vector<KVCache>& kv_caches,
+                                      ModelParams& params,
+                                      MMBatchData* mm_data) {
   torch::NoGradGuard no_grad;
-  auto& mm_data = params.multimodal->mm_data;
-
-  // Decode uses identical mRoPE rows and lets the graph embed persistent
-  // tokens.
-  if (params.meta.batch_forward_type.is_decode() &&
-      params.meta.q_max_seq_len <= 1 && !mm_data.valid()) {
-    const torch::Tensor decode_positions =
-        collapse_mrope_decode_positions(positions);
-    if (llm_executor_ && options_.enable_graph()) {
-      return llm_executor_->run(tokens, decode_positions, kv_caches, params);
-    }
-    return model_->forward(tokens, decode_positions, kv_caches, params);
+  const bool use_graph_executor =
+      llm_executor_ &&
+      (enable_graph_ || params.meta.batch_forward_type.is_prefill());
+  const bool text_decode = !mm_data && is_single_token_decode(params.meta);
+  if (mm_data) {
+    prepare_mm_embeddings(
+        *mm_data,
+        tokens.device(),
+        params.attention.host.kv_seq_lens,
+        params.attention.host.q_seq_lens,
+        encoder_cache_.get(),
+        [this](const MMBatchData& inputs) { return model_->encode(inputs); });
+    auto [input_embedding, deep_stacks] =
+        model_->get_input_embeddings(tokens, *mm_data);
+    params.embedding.input_embedding = std::move(input_embedding);
+    params.embedding.deep_stacks_ = std::move(deep_stacks);
+  } else if (use_graph_executor && !text_decode &&
+             !params.embedding.input_embedding.defined()) {
+    params.embedding.input_embedding =
+        model_->get_input_embeddings(tokens, MMBatchData{}).first;
   }
 
-  if (encoder_cache_) {
-    EncoderCacheLookupVisitor lookup(encoder_cache_.get());
-    mm_data.foreach (lookup);
+  const auto execution_positions =
+      text_decode ? collapse_mrope_decode_positions(positions) : positions;
+  if (use_graph_executor) {
+    return llm_executor_->run(tokens, execution_positions, kv_caches, params);
   }
-
-  EncoderInputGatherVisitor input_gather;
-  mm_data.foreach (input_gather);
-  CHECK(input_gather.finish(mm_data));
-
-  MMDict embedding = encode(params);
-  EncoderOutputScatterVisitor scatter(embedding);
-  mm_data.foreach (scatter);
-  CHECK(scatter.finish());
-
-  if (encoder_cache_) {
-    EncoderCacheInsertVisitor insert(encoder_cache_.get());
-    mm_data.foreach (insert);
-  }
-
-  EncoderEmbeddingGatherVisitor gather(device_,
-                                       mm_data.type(),
-                                       params.attention.host.kv_seq_lens,
-                                       params.attention.host.q_seq_lens);
-  mm_data.foreach (gather);
-  CHECK(gather.finish(mm_data));
-
-  params.embedding.input_embedding =
-      model_->get_input_embeddings(tokens, params);
-
-  if (llm_executor_ && (options_.enable_graph() ||
-                        params.meta.batch_forward_type.is_prefill())) {
-    return llm_executor_->run(tokens, positions, kv_caches, params);
-  }
-
-  return model_->forward(tokens, positions, kv_caches, params);
+  return model_->forward(tokens, execution_positions, kv_caches, params);
 }
 
 void VlmExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
@@ -118,24 +116,26 @@ void VlmExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
                                           const ModelParams& params) {
   // Decode-only double-buffer graph prewarm. A prefill-only graph executor
   // must not prewarm decode slots. The worker gates this on decode-phase input.
-  if (llm_executor_ && options_.enable_graph()) {
+  if (llm_executor_ && enable_graph_) {
+    auto execution_positions = is_single_token_decode(params.meta)
+                                   ? collapse_mrope_decode_positions(positions)
+                                   : positions;
     llm_executor_->prepare_graph_input(
-        tokens, collapse_mrope_decode_positions(positions), kv_caches, params);
+        tokens, execution_positions, kv_caches, params);
   }
+}
+
+torch::Tensor VlmExecutorImpl::collapse_mrope_decode_positions(
+    const torch::Tensor& positions) const {
+  return uses_mrope_ && positions.dim() == 2
+             ? positions.select(/*dim=*/0, /*index=*/0).contiguous()
+             : positions;
 }
 
 void VlmExecutorImpl::set_dp_process_group(ProcessGroup* group) {
   if (llm_executor_) {
     llm_executor_->set_dp_process_group(group);
   }
-}
-
-torch::Tensor VlmExecutorImpl::collapse_mrope_decode_positions(
-    const torch::Tensor& positions) const {
-  if (args_.rope_scaling_rope_type() == "mrope" && positions.dim() == 2) {
-    return positions[0].contiguous();
-  }
-  return positions;
 }
 
 }  // namespace xllm

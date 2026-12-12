@@ -352,27 +352,20 @@ class AttentionInputView final {
   }
 };
 
-namespace detail {
-template <typename Owner>
-Owner attention_to(const Owner& source, const torch::Device& device) {
-  Owner output;
-  output.host = source.host;
-  output.device = source.device.to(device);
-  output.attention_host_buffer = source.attention_host_buffer;
-  output.attention_device_buffer = source.attention_device_buffer;
-  output.attention_buffer_bytes = source.attention_buffer_bytes;
-  output.attention_buffer_capacity = source.attention_buffer_capacity;
-  output.attention_buffer_owner = source.attention_buffer_owner;
-  return output;
-}
-}  // namespace detail
-
 class AttentionInput final {
  public:
   using BufferReusePolicy = AttentionBufferReusePolicy;
   using PackedIntInput = PackedAttentionIntInput;
   AttentionInput to(const torch::Device& target) const {
-    return detail::attention_to(*this, target);
+    return AttentionInput{
+        .host = host,
+        .device = device.to(target),
+        .attention_host_buffer = attention_host_buffer,
+        .attention_device_buffer = attention_device_buffer,
+        .attention_buffer_bytes = attention_buffer_bytes,
+        .attention_buffer_capacity = attention_buffer_capacity,
+        .attention_buffer_owner = attention_buffer_owner,
+    };
   }
   bool rebuild_device_buffer(
       const torch::Device& target,

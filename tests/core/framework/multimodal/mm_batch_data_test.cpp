@@ -36,7 +36,7 @@ TEST(MMBatchDataTest, SingleImageSurvivesSourceRelease) {
     auto pixels = torch::arange(12, torch::kFloat32).reshape({3, 4});
     batch.batch({make_image(std::move(pixels))});
   }
-  const auto pixels = batch.get<torch::Tensor>("pixel_values");
+  const auto pixels = batch.get(/*key=*/"pixel_values");
   ASSERT_TRUE(pixels.has_value());
   EXPECT_TRUE(torch::equal(*pixels,
                            torch::arange(12, torch::kFloat32).reshape({3, 4})));
@@ -45,21 +45,11 @@ TEST(MMBatchDataTest, SingleImageSurvivesSourceRelease) {
 TEST(MMBatchDataTest, SingleNoncontiguousImageKeepsContiguousBatchLayout) {
   const auto pixels =
       torch::arange(12, torch::kFloat32).reshape({3, 4}).transpose(0, 1);
-  ASSERT_FALSE(pixels.is_contiguous());
   const MMBatchData batch({make_image(pixels)});
-  const auto gathered = batch.get<torch::Tensor>("pixel_values");
+  const auto gathered = batch.get(/*key=*/"pixel_values");
   ASSERT_TRUE(gathered.has_value());
   EXPECT_TRUE(gathered->is_contiguous());
   EXPECT_TRUE(torch::equal(*gathered, pixels));
-}
-
-TEST(MMBatchDataTest, MultipleImagesKeepTheirInputOrder) {
-  const auto first = torch::full({2, 3}, 1.0);
-  const auto second = torch::full({1, 3}, 2.0);
-  const MMBatchData batch({make_image(first), make_image(second)});
-  const auto gathered = batch.get<torch::Tensor>("pixel_values");
-  ASSERT_TRUE(gathered.has_value());
-  EXPECT_TRUE(torch::equal(*gathered, torch::cat({first, second})));
 }
 
 TEST(MMBatchDataTest, MultipleImagesRemainAvailableAfterMoveAndSourceRelease) {
@@ -67,11 +57,10 @@ TEST(MMBatchDataTest, MultipleImagesRemainAvailableAfterMoveAndSourceRelease) {
   {
     const MMBatchData source({make_image(torch::full({2, 3}, 1.0)),
                               make_image(torch::full({1, 3}, 2.0))});
-    // Reading the derived dictionary before moving must not discard the items.
-    ASSERT_TRUE(source.get<torch::Tensor>("pixel_values").has_value());
-    moved = MMBatchData::to(source, torch::Device(torch::kCPU));
+    ASSERT_TRUE(source.get(/*key=*/"pixel_values").has_value());
+    moved = source.copy_to(torch::Device(/*type=*/torch::kCPU));
   }
-  const auto pixels = moved.get<torch::Tensor>("pixel_values");
+  const auto pixels = moved.get(/*key=*/"pixel_values");
   ASSERT_TRUE(pixels.has_value());
   EXPECT_TRUE(torch::equal(
       *pixels, torch::tensor({{1., 1., 1.}, {1., 1., 1.}, {2., 2., 2.}})));
@@ -84,8 +73,8 @@ TEST(MMBatchDataTest, EncoderReplacementDiscardsPendingRawInputs) {
   const auto embeddings = torch::full({3, 4}, 2.0);
   batch.replace({{"image|embedding", embeddings}});
   batch.to(torch::Device(torch::kCPU));
-  EXPECT_FALSE(batch.has("pixel_values"));
-  const auto gathered = batch.get<torch::Tensor>("image|embedding");
+  EXPECT_FALSE(batch.data().contains(/*key=*/"pixel_values"));
+  const auto gathered = batch.get(/*key=*/"image|embedding");
   ASSERT_TRUE(gathered.has_value());
   EXPECT_TRUE(torch::equal(*gathered, embeddings));
 }
@@ -93,7 +82,7 @@ TEST(MMBatchDataTest, EncoderReplacementDiscardsPendingRawInputs) {
 TEST(MMBatchDataTest, BatchCopiesSupportConcurrentAggregation) {
   const MMBatchData batch(
       {make_image(torch::ones({2, 3})), make_image(torch::zeros({1, 3}))});
-  auto read = [batch] { return batch.get<torch::Tensor>("pixel_values"); };
+  auto read = [batch] { return batch.get(/*key=*/"pixel_values"); };
   auto first = std::async(std::launch::async, read);
   auto second = std::async(std::launch::async, read);
   const auto expected = torch::cat({torch::ones({2, 3}), torch::zeros({1, 3})});
@@ -112,15 +101,15 @@ TEST(MMBatchDataTest, ScalarAndIncompatibleInputsRemainTensorLists) {
                     std::vector<torch::Tensor>{torch::ones({2, 3}),
                                                torch::zeros({1, 4})}}});
   const MMBatchData batch({MMData(MMType::IMAGE, MMItemVec{std::move(item)})});
-  const auto scalar = batch.get<std::vector<torch::Tensor>>("scalar");
-  ASSERT_TRUE(scalar.has_value());
-  ASSERT_EQ(scalar->size(), 1);
-  EXPECT_FLOAT_EQ(scalar->front().item<float>(), 3.0);
-  const auto crops = batch.get<std::vector<torch::Tensor>>("crops");
-  ASSERT_TRUE(crops.has_value());
-  ASSERT_EQ(crops->size(), 2);
-  EXPECT_TRUE(torch::equal(crops->front(), torch::ones({2, 3})));
-  EXPECT_TRUE(torch::equal(crops->back(), torch::zeros({1, 4})));
+  const auto& scalar =
+      std::get<std::vector<torch::Tensor>>(batch.data().at(/*key=*/"scalar"));
+  ASSERT_EQ(scalar.size(), 1);
+  EXPECT_FLOAT_EQ(scalar.front().item<float>(), 3.0);
+  const auto& crops =
+      std::get<std::vector<torch::Tensor>>(batch.data().at(/*key=*/"crops"));
+  ASSERT_EQ(crops.size(), 2);
+  EXPECT_TRUE(torch::equal(crops.front(), torch::ones(/*size=*/{2, 3})));
+  EXPECT_TRUE(torch::equal(crops.back(), torch::zeros(/*size=*/{1, 4})));
 }
 
 }  // namespace

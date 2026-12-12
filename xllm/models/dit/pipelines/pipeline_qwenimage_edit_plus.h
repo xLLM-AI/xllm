@@ -16,9 +16,11 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -44,6 +46,7 @@ limitations under the License.
 #include "models/dit/utils/util.h"
 #include "models/model_registry.h"
 #if defined(USE_DCU)
+#include "core/framework/multimodal/mposition.h"
 #include "models/vlm/qwen2_5_vl.h"
 #endif
 #include "core/util/tensor_helper.h"
@@ -57,38 +60,11 @@ namespace xllm {
 using QwenImageEditTextEncoder = Qwen2_5_VLForConditionalGeneration;
 #endif
 
-inline int32_t get_qwen_image_edit_vlm_tp_port(int32_t rank) {
-  constexpr int32_t kQwenImageEditVlmTpBasePort = 29502;
-  const int32_t port = kQwenImageEditVlmTpBasePort + rank;
-  CHECK_LE(port, 65535)
-      << "Qwen-Image-Edit VLM ProcessGroup port overflow: base_port="
-      << kQwenImageEditVlmTpBasePort << ", rank=" << rank;
-  return port;
-}
-
-inline int64_t get_qwen_image_edit_vae_target_area(int64_t height,
-                                                   int64_t width) {
-  constexpr int64_t kDefaultVaeTargetArea = 1024 * 1024;
-  (void)height;
-  (void)width;
-
-  const int64_t config_area =
-      ::xllm::DiTConfig::get_instance().dit_vae_image_size();
-  if (config_area > 0) {
-    return config_area;
-  }
-
-  return kDefaultVaeTargetArea;
-}
-
 class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
  public:
   QwenImageEditPlusPipelineImpl(const DiTModelContext& context)
       : context_(context),
         parallel_args_(context.get_parallel_args()),
-#if defined(USE_DCU)
-        vl_image_processor_(context.get_model_args("processor")),
-#endif
         vae_model_args_(context.get_model_args("vae")) {
     options_ = context.get_tensor_options();
     dtype_ = options_.dtype().toScalarType();
@@ -100,7 +76,6 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     vae_scale_factor_ = static_cast<int64_t>(
         std::pow(2, vae_model_args_.temperal_downsample().size()));
     latent_channels_ = vae_model_args_.z_dim();
-    tokenizer_max_length_ = 1024;
 
     prompt_template_encode_ =
         "<|im_start|>system\nDescribe the key features of the input image "
@@ -110,7 +85,6 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
         "maintaining consistency with the original input where "
         "appropriate.<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>"
         "assistant\n";
-    prompt_template_encode_start_idx_ = 64;
     default_sample_size_ = 128;
 
     vae_ = AutoencoderKLQwenImage(context.get_model_context("vae"));
@@ -129,8 +103,11 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
       if (original_parallel_args.dit_tp_group_ != nullptr) {
         vlm_parallel_args.tp_group_ = original_parallel_args.dit_tp_group_;
       } else {
-        const int32_t vlm_tp_port =
-            get_qwen_image_edit_vlm_tp_port(original_parallel_args.rank());
+        constexpr int32_t kVlmTpBasePort = 29502;
+        const int32_t rank = original_parallel_args.rank();
+        CHECK_LE(rank, 65535 - kVlmTpBasePort)
+            << "Qwen-Image-Edit VLM ProcessGroup port overflow";
+        const int32_t vlm_tp_port = kVlmTpBasePort + rank;
         LOG(INFO) << "Creating single-rank Qwen-Image-Edit VLM ProcessGroup on "
                   << "127.0.0.1:" << vlm_tp_port;
         vlm_tp_group_ =
@@ -194,213 +171,18 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     }
   }
 
-#if defined(USE_DCU)
-  torch::Tensor build_qwen2_5_vl_mrope_positions(
-      const torch::Tensor& input_ids,
-      const torch::Tensor& attention_mask,
-      const torch::Tensor& image_grid_thw) {
-    CHECK(input_ids.dim() == 2) << "input_ids must be [B, S]";
-    CHECK(attention_mask.dim() == 2) << "attention_mask must be [B, S]";
-
-    auto long_opts =
-        torch::TensorOptions().dtype(torch::kLong).device(input_ids.device());
-    torch::Tensor position_ids =
-        torch::ones({3, input_ids.size(0), input_ids.size(1)}, long_opts);
-
-    const auto& text_encoder_args = context_.get_model_args("text_encoder");
-    int64_t spatial_merge_size = text_encoder_args.mm_spatial_merge_size();
-    CHECK_GT(spatial_merge_size, 0)
-        << "QwenImageEditPlus text_encoder mm_spatial_merge_size must be > 0";
-    int64_t image_token_id = text_encoder_args.image_token_id();
-    int64_t vision_start_token_id = text_encoder_args.vision_start_token_id();
-
-    int64_t global_image_index = 0;
-    int64_t num_image_grids =
-        image_grid_thw.defined() ? image_grid_thw.size(0) : 0;
-
-    for (int64_t b = 0; b < input_ids.size(0); ++b) {
-      auto mask_b = attention_mask[b].to(torch::kBool);
-      auto ids_b = input_ids[b].index({mask_b}).to(torch::kLong).cpu();
-      std::vector<int64_t> tokens(ids_b.data_ptr<int64_t>(),
-                                  ids_b.data_ptr<int64_t>() + ids_b.numel());
-
-      int64_t image_nums = 0;
-      for (int64_t i = 0; i + 1 < static_cast<int64_t>(tokens.size()); ++i) {
-        if (tokens[i] == vision_start_token_id &&
-            tokens[i + 1] == image_token_id) {
-          image_nums++;
-        }
-      }
-
-      std::vector<torch::Tensor> llm_pos_ids_list;
-      llm_pos_ids_list.reserve(static_cast<size_t>(image_nums) * 2 + 1);
-      int64_t st = 0;
-      int64_t remain_images = image_nums;
-      for (int64_t n = 0; n < image_nums; ++n) {
-        int64_t ed = static_cast<int64_t>(tokens.size()) + 1;
-        if (remain_images > 0) {
-          for (int64_t p = st; p < static_cast<int64_t>(tokens.size()); ++p) {
-            if (tokens[p] == image_token_id) {
-              ed = p;
-              break;
-            }
-          }
-        }
-
-        CHECK(num_image_grids > 0)
-            << "image_grid_thw is required when image tokens exist";
-        CHECK(global_image_index < num_image_grids)
-            << "image_grid_thw count is smaller than required image tokens";
-        int64_t t = image_grid_thw[global_image_index][0].item<int64_t>();
-        int64_t h = image_grid_thw[global_image_index][1].item<int64_t>();
-        int64_t w = image_grid_thw[global_image_index][2].item<int64_t>();
-
-        int64_t llm_grid_t = t;
-        int64_t llm_grid_h = h / spatial_merge_size;
-        int64_t llm_grid_w = w / spatial_merge_size;
-        int64_t text_len = ed - st;
-
-        int64_t st_idx = 0;
-        if (!llm_pos_ids_list.empty()) {
-          st_idx = llm_pos_ids_list.back().max().item<int64_t>() + 1;
-        }
-
-        auto text_pos =
-            torch::arange(text_len, long_opts).view({1, -1}).expand({3, -1}) +
-            st_idx;
-        llm_pos_ids_list.push_back(text_pos);
-
-        auto t_index = torch::arange(llm_grid_t, long_opts)
-                           .view({-1, 1})
-                           .expand({-1, llm_grid_h * llm_grid_w})
-                           .flatten();
-        auto h_index = torch::arange(llm_grid_h, long_opts)
-                           .view({1, -1, 1})
-                           .expand({llm_grid_t, -1, llm_grid_w})
-                           .flatten();
-        auto w_index = torch::arange(llm_grid_w, long_opts)
-                           .view({1, 1, -1})
-                           .expand({llm_grid_t, llm_grid_h, -1})
-                           .flatten();
-        auto vision_pos =
-            torch::stack({t_index, h_index, w_index}, 0) + text_len + st_idx;
-        llm_pos_ids_list.push_back(vision_pos);
-
-        st = ed + llm_grid_t * llm_grid_h * llm_grid_w;
-        global_image_index++;
-        remain_images--;
-      }
-
-      if (st < static_cast<int64_t>(tokens.size())) {
-        int64_t st_idx = 0;
-        if (!llm_pos_ids_list.empty()) {
-          st_idx = llm_pos_ids_list.back().max().item<int64_t>() + 1;
-        }
-        int64_t text_len = static_cast<int64_t>(tokens.size()) - st;
-        auto text_pos =
-            torch::arange(text_len, long_opts).view({1, -1}).expand({3, -1}) +
-            st_idx;
-        llm_pos_ids_list.push_back(text_pos);
-      }
-
-      if (!llm_pos_ids_list.empty()) {
-        auto llm_positions = torch::cat(llm_pos_ids_list, 1).reshape({3, -1});
-        position_ids.index_put_({torch::indexing::Slice(), b, mask_b},
-                                llm_positions.to(position_ids.device()));
-      }
-    }
-
-    return position_ids.reshape({3, -1}).contiguous();
-  }
-
-  ModelParams build_qwen_vl_input_params(const torch::Tensor& tokens,
-                                         const torch::Tensor& attention_mask,
-                                         MMBatchData mm_batch) {
-    ModelParams params(/*is_multimodal=*/true);
-    CHECK(attention_mask.defined() && attention_mask.dim() == 2)
-        << "QwenImageEditPlus text encoder requires a [B, S] attention mask";
-    int64_t batch_size = attention_mask.size(0);
-    if (tokens.numel() > 0) {
-      auto lengths_cpu =
-          attention_mask.to(torch::kCPU).to(torch::kInt64).sum(/*dim=*/1);
-      const int64_t* lengths_data = lengths_cpu.data_ptr<int64_t>();
-      std::vector<int32_t> seq_lens;
-      seq_lens.reserve(static_cast<size_t>(batch_size));
-      for (int64_t i = 0; i < batch_size; ++i) {
-        CHECK_GT(lengths_data[i], 0)
-            << "QwenImageEditPlus text encoder sequence length must be > 0";
-        CHECK_LE(lengths_data[i], std::numeric_limits<int32_t>::max())
-            << "QwenImageEditPlus text encoder sequence length exceeds int32";
-        seq_lens.emplace_back(static_cast<int32_t>(lengths_data[i]));
-      }
-      std::vector<int32_t> cu_seqlens_vec = util::query_start_loc(seq_lens);
-      const int32_t max_seq_len = util::max_len(seq_lens);
-      CHECK_EQ(tokens.numel(), cu_seqlens_vec.back())
-          << "packed token count does not match attention mask";
-      params.meta.num_sequences = static_cast<int32_t>(batch_size);
-      params.meta.actual_num_sequences = static_cast<int32_t>(batch_size);
-      params.meta.q_max_seq_len = max_seq_len;
-      params.meta.kv_max_seq_len = max_seq_len;
-      auto per_seq_lens =
-          torch::tensor(seq_lens, torch::kInt).to(tokens.device());
-      auto cu_seqlens =
-          torch::tensor(cu_seqlens_vec, torch::kInt).to(tokens.device());
-      params.attention.device.q_seq_lens = per_seq_lens;
-      params.attention.device.kv_seq_lens = per_seq_lens;
-      params.attention.device.q_cu_seq_lens = cu_seqlens;
-      params.attention.host.q_seq_lens = seq_lens;
-      params.attention.host.q_cu_seq_lens = cu_seqlens_vec;
-      params.attention.host.kv_seq_lens = seq_lens;
-      params.meta.batch_forward_type = BatchForwardType::PREFILL;
-    }
-
-    torch::Tensor image_mask =
-        tokens.eq(context_.get_model_args("text_encoder").image_token_id());
-    if (image_mask.sum().item<int64_t>() == 0) {
-      params.embedding.input_embedding =
-          text_encoder_->get_input_embeddings(tokens, params);
-      return params;
-    }
-
-    ModelParams mm_params(/*is_multimodal=*/true);
-    mm_params.multimodal->mm_data = MMBatchData::to(mm_batch, tokens.device());
-    MMDict multimodal_embeds =
-        text_encoder_->get_multimodal_embeddings(mm_params);
-
-    auto image_embedding_value = multimodal_embeds.find("image|embedding");
-    CHECK(image_embedding_value != multimodal_embeds.end())
-        << "Qwen image encoder did not produce image embeddings";
-    torch::Tensor image_embeddings;
-    if (std::holds_alternative<torch::Tensor>(image_embedding_value->second)) {
-      image_embeddings = std::get<torch::Tensor>(image_embedding_value->second);
-    } else {
-      const auto& image_embedding_list =
-          std::get<std::vector<torch::Tensor>>(image_embedding_value->second);
-      image_embeddings = torch::cat(image_embedding_list, 0);
-    }
-
-    CHECK_EQ(image_mask.sum().item<int64_t>(), image_embeddings.size(0))
-        << "image token count does not match image embedding count";
-
-    MMDict embedding_data;
-    embedding_data["image|embedding"] = image_embeddings;
-    embedding_data["image|mask"] = image_mask;
-    params.multimodal->mm_data = MMBatchData(MMType::IMAGE, embedding_data);
-
-    params.embedding.input_embedding =
-        text_encoder_->get_input_embeddings(tokens, params);
-    return params;
-  }
-#endif
-
   std::pair<torch::Tensor, torch::Tensor> _get_qwen_prompt_embeds(
       const std::vector<std::string>& prompt,
       const std::vector<torch::Tensor>& image,
-      torch::TensorOptions& options,
       int64_t max_sequence_length) {
 #if defined(USE_DCU)
+    CHECK_GE(max_sequence_length, 0);
     CHECK(tokenizer_ != nullptr) << "Tokenizer not loaded";
     CHECK(!text_encoder_.is_empty()) << "Text encoder not loaded";
+    constexpr std::string_view kPromptSlot = "{}";
+    const size_t slot = prompt_template_encode_.find(kPromptSlot);
+    CHECK(slot != std::string::npos)
+        << "QwenImageEditPlus prompt template must contain {}";
 
     const auto& text_encoder_args = context_.get_model_args("text_encoder");
     const auto& processor_args = context_.get_model_args("processor");
@@ -442,9 +224,7 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
 
     std::vector<MMData> mm_data_list;
     mm_data_list.reserve(static_cast<size_t>(batch_size));
-    std::vector<torch::Tensor> grid_tensors;
     std::vector<torch::Tensor> first_sample_grids;
-    std::vector<MMDataItem> first_sample_mm_items;
     for (int64_t b = 0; b < batch_size; ++b) {
       std::vector<torch::Tensor> vl_images;
       vl_images.reserve(per_sample_images[static_cast<size_t>(b)].size());
@@ -469,12 +249,12 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
       std::vector<torch::Tensor> sample_grids;
       sample_grids.reserve(mm_items.size());
       for (auto& item : mm_items) {
-        sample_grids.push_back(
-            item.get<torch::Tensor>("image_grid_thw").value().to(torch::kCPU));
+        sample_grids.push_back(item.get(/*key=*/"image_grid_thw")
+                                   .value()
+                                   .to(/*device=*/torch::kCPU));
       }
       if (b == 0) {
-        first_sample_mm_items = mm_items;
-        first_sample_grids = sample_grids;
+        first_sample_grids = std::move(sample_grids);
       } else {
         CHECK_EQ(sample_grids.size(), first_sample_grids.size())
             << "QwenImageEditPlus batch currently requires every sample to "
@@ -486,25 +266,22 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
                  "or aspect ratios should be scheduled in separate batches.";
         }
       }
-      for (auto& sample_grid : sample_grids) {
-        grid_tensors.push_back(sample_grid);
-      }
       if (!mm_items.empty()) {
-        MMData mm_data;
-        mm_data.set(MMType::IMAGE, mm_items);
-        mm_data_list.emplace_back(std::move(mm_data));
+        mm_data_list.emplace_back(/*type=*/MMType::IMAGE, std::move(mm_items));
       }
     }
     torch::Tensor image_grid_thw;
-    if (!grid_tensors.empty()) {
-      image_grid_thw = torch::cat(grid_tensors, 0);
+    if (!first_sample_grids.empty()) {
+      image_grid_thw = torch::cat(first_sample_grids, /*dim=*/0);
+      if (batch_size > 1) {
+        image_grid_thw = image_grid_thw.repeat(/*repeats=*/{batch_size, 1});
+      }
     }
 
     std::string base_img_prompt;
-    for (size_t i = 0; i < first_sample_mm_items.size(); ++i) {
-      torch::Tensor grid =
-          first_sample_mm_items[i].get<torch::Tensor>("image_grid_thw").value();
-      int64_t num_image_tokens = grid.prod().item<int64_t>() / merge_length;
+    for (size_t i = 0; i < first_sample_grids.size(); ++i) {
+      const int64_t num_image_tokens =
+          first_sample_grids[i].prod().item<int64_t>() / merge_length;
       base_img_prompt +=
           "Picture " + std::to_string(i + 1) + ": <|vision_start|>";
       for (int64_t j = 0; j < num_image_tokens; ++j) {
@@ -513,27 +290,25 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
       base_img_prompt += "<|vision_end|>\n";
     }
 
-    size_t slot = prompt_template_encode_.find("{}");
-    CHECK(slot != std::string::npos)
-        << "QwenImageEditPlus prompt template must contain {}";
-    std::string prefix_str =
-        prompt_template_encode_.substr(0, slot) + base_img_prompt;
-    std::string suffix_str =
-        prompt_template_encode_.substr(slot + std::string("{}").size());
-
     std::vector<int32_t> prefix_tokens;
-    CHECK(tokenizer_->encode(prefix_str, &prefix_tokens, false));
-    std::vector<int32_t> suffix_tokens;
-    CHECK(tokenizer_->encode(suffix_str, &suffix_tokens, false));
-    int64_t suffix_len = suffix_tokens.size();
+    CHECK(tokenizer_->encode(
+        prompt_template_encode_.substr(/*pos=*/0, slot) + base_img_prompt,
+        &prefix_tokens,
+        /*add_special_tokens=*/false));
+    constexpr int64_t prefix_len = 64;
+    const int64_t prefix_full_len = prefix_tokens.size();
+    CHECK_LT(prefix_len, prefix_full_len)
+        << "QwenImageEditPlus text slice starts outside the encoded prefix";
 
-    CHECK(prompt.empty() || static_cast<int64_t>(prompt.size()) == batch_size)
-        << "prompt batch size must match image batch size";
+    std::vector<int32_t> suffix_tokens;
+    CHECK(tokenizer_->encode(
+        prompt_template_encode_.substr(slot + kPromptSlot.size()),
+        &suffix_tokens,
+        /*add_special_tokens=*/false));
+    const int64_t suffix_len = suffix_tokens.size();
+
     std::vector<std::vector<int32_t>> batch_tokens;
     batch_tokens.reserve(batch_size);
-    int64_t prefix_len = prompt_template_encode_start_idx_;
-    CHECK_GE(prefix_len, 0)
-        << "QwenImageEditPlus prompt_template_encode_start_idx_ must be >= 0";
 
     for (const auto& each_prompt : prompt) {
       std::vector<int32_t> tokens;
@@ -559,44 +334,38 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
       pad_token_id = pad_id.value_or(151643);
     }
 
-    for (auto& tokens : batch_tokens) {
-      int64_t pad_len =
-          max_sequence_length - static_cast<int64_t>(tokens.size());
-      if (pad_len > 0) {
-        tokens.insert(tokens.end(), pad_len, pad_token_id);
-      }
-    }
-
-    int64_t prefix_full_len = prefix_tokens.size();
-    CHECK_LT(prefix_len, prefix_full_len)
-        << "QwenImageEditPlus prompt_template_encode_start_idx_ must be "
-           "inside the encoded prefix. prefix_len="
-        << prefix_len << ", prefix_full_len=" << prefix_full_len;
-    int64_t total_seq_len = prefix_full_len + max_sequence_length + suffix_len;
+    const int64_t end = prefix_full_len + max_sequence_length;
+    const int64_t total_seq_len = end + suffix_len;
     std::vector<int32_t> input_ids_flat;
     std::vector<int32_t> attention_mask_flat;
     input_ids_flat.reserve(batch_size * total_seq_len);
     attention_mask_flat.reserve(batch_size * total_seq_len);
+    std::vector<int32_t> seq_lens;
+    seq_lens.reserve(batch_size);
+    int64_t packed_token_count = 0;
 
-    for (int64_t i = 0; i < batch_size; ++i) {
+    for (const auto& tokens : batch_tokens) {
       input_ids_flat.insert(
           input_ids_flat.end(), prefix_tokens.begin(), prefix_tokens.end());
       attention_mask_flat.insert(
           attention_mask_flat.end(), static_cast<size_t>(prefix_full_len), 1);
 
-      input_ids_flat.insert(
-          input_ids_flat.end(), batch_tokens[i].begin(), batch_tokens[i].end());
-      int64_t non_pad_count = 0;
-      for (const auto& token : batch_tokens[i]) {
-        if (token != pad_token_id) {
-          non_pad_count++;
-        } else {
-          break;
-        }
-      }
-      for (int64_t j = 0; j < max_sequence_length; ++j) {
-        attention_mask_flat.push_back(j < non_pad_count ? 1 : 0);
-      }
+      input_ids_flat.insert(input_ids_flat.end(), tokens.begin(), tokens.end());
+      input_ids_flat.insert(input_ids_flat.end(),
+                            max_sequence_length - tokens.size(),
+                            pad_token_id);
+      const auto first_pad = std::ranges::find(tokens, pad_token_id);
+      const int64_t non_pad_count = first_pad - tokens.begin();
+      attention_mask_flat.insert(
+          attention_mask_flat.end(), non_pad_count, /*value=*/1);
+      attention_mask_flat.insert(attention_mask_flat.end(),
+                                 max_sequence_length - non_pad_count,
+                                 /*value=*/0);
+      const int64_t seq_len = prefix_full_len + non_pad_count + suffix_len;
+      packed_token_count += seq_len;
+      CHECK_LE(packed_token_count, std::numeric_limits<int32_t>::max())
+          << "QwenImageEditPlus packed text exceeds int32 indexing";
+      seq_lens.push_back(static_cast<int32_t>(seq_len));
 
       input_ids_flat.insert(
           input_ids_flat.end(), suffix_tokens.begin(), suffix_tokens.end());
@@ -605,29 +374,67 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
 
     torch::Tensor input_ids =
         torch::tensor(input_ids_flat, torch::dtype(torch::kLong))
-            .view({batch_size, total_seq_len})
-            .to(device_);
+            .view({batch_size, total_seq_len});
     torch::Tensor attention_mask =
         torch::tensor(attention_mask_flat, torch::dtype(torch::kLong))
-            .view({batch_size, total_seq_len})
+            .view({batch_size, total_seq_len});
+
+    const auto valid_token_indices_host =
+        torch::nonzero(attention_mask.view(/*size=*/{-1})).squeeze(/*dim=*/1);
+    const auto positions_2d =
+        build_mrope_positions(input_ids,
+                              attention_mask,
+                              image_grid_thw,
+                              text_encoder_args.mm_spatial_merge_size(),
+                              text_encoder_args);
+    const auto valid_token_indices = valid_token_indices_host.to(device_);
+    const auto host_tokens =
+        input_ids.view(/*size=*/{-1})
+            .index_select(/*dim=*/0, valid_token_indices_host);
+    const auto positions_packed =
+        positions_2d.index_select(/*dim=*/1, valid_token_indices_host)
             .to(device_);
 
-    torch::Tensor positions_2d = build_qwen2_5_vl_mrope_positions(
-        input_ids, attention_mask, image_grid_thw);
-    torch::Tensor valid_token_mask =
-        attention_mask.view({-1}).to(torch::kBool).contiguous();
-    torch::Tensor valid_token_indices =
-        torch::nonzero(valid_token_mask).squeeze(1).to(device_);
-    torch::Tensor tokens_flat =
-        input_ids.view({-1}).index_select(0, valid_token_indices);
-    torch::Tensor positions_packed =
-        positions_2d.index_select(1, valid_token_indices);
+    auto tokens_flat = host_tokens.to(device_);
+    ModelParams input_params;
+    input_params.meta.num_sequences = static_cast<int32_t>(batch_size);
+    input_params.meta.actual_num_sequences = input_params.meta.num_sequences;
+    input_params.meta.q_max_seq_len = util::max_len(seq_lens);
+    input_params.meta.kv_max_seq_len = input_params.meta.q_max_seq_len;
+    input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
+    input_params.attention.device.q_seq_lens =
+        torch::tensor(seq_lens, /*options=*/torch::kInt).to(device_);
+    input_params.attention.device.kv_seq_lens =
+        input_params.attention.device.q_seq_lens;
+    input_params.attention.host.q_seq_lens = seq_lens;
+    input_params.attention.host.kv_seq_lens = std::move(seq_lens);
 
-    MMBatchData mm_batch(std::move(mm_data_list));
+    {
+      const auto image_mask =
+          host_tokens.eq(text_encoder_args.image_token_id());
+      const int64_t image_token_count = image_mask.sum().item<int64_t>();
+      MMBatchData mm_batch;
+      if (image_token_count > 0) {
+        mm_batch.batch(std::move(mm_data_list));
+        mm_batch.to(device_);
+        MMDict multimodal_embeds =
+            text_encoder_->get_multimodal_embeddings(mm_batch);
+        const auto embedding_key = get_embedding_key(/*type=*/MMType::IMAGE);
+        const auto it = multimodal_embeds.find(embedding_key);
+        CHECK(it != multimodal_embeds.end())
+            << "Qwen image encoder did not produce image embeddings";
+        auto image_embeddings = std::get<torch::Tensor>(std::move(it->second));
+        CHECK_EQ(image_token_count, image_embeddings.size(/*dim=*/0))
+            << "image token count does not match image embedding count";
+        mm_batch.replace({{embedding_key, std::move(image_embeddings)},
+                          { "image|mask",
+                            image_mask.to(device_) }});
+      }
+      input_params.embedding.input_embedding =
+          text_encoder_->get_input_embeddings(tokens_flat, mm_batch).first;
+    }
 
     std::vector<KVCache> kv_caches(text_encoder_args.n_layers());
-    ModelParams input_params = build_qwen_vl_input_params(
-        tokens_flat, attention_mask, std::move(mm_batch));
 #if defined(USE_DCU)
     input_params.graph.use_dense_flash_attention = true;
 #endif
@@ -643,20 +450,14 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     torch::Tensor hidden_states_last = padded_hidden_states_flat.view(
         {batch_size, total_seq_len, hidden_size});
 
-    int64_t end = total_seq_len - suffix_len;
-    CHECK_LT(prefix_len, end)
-        << "QwenImageEditPlus prompt embedding slice is invalid: prefix_len="
-        << prefix_len << ", end=" << end << ", total_seq_len=" << total_seq_len
-        << ", suffix_len=" << suffix_len;
     torch::Tensor prompt_embeds =
-        hidden_states_last.slice(1, prefix_len, end).to(options);
+        hidden_states_last.slice(/*dim=*/1, prefix_len, end).to(options_);
     torch::Tensor prompt_embeds_mask =
         attention_mask.slice(1, prefix_len, end).to(device_);
     return std::make_pair(prompt_embeds, prompt_embeds_mask);
 #else
     (void)prompt;
     (void)image;
-    (void)options;
     (void)max_sequence_length;
     return std::make_pair(torch::Tensor(), torch::Tensor());
 #endif
@@ -666,23 +467,18 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
                       const std::vector<std::string>& prompt,
                       torch::Tensor& prompt_embeds,
                       torch::Tensor& prompt_embeds_mask,
-                      torch::TensorOptions& options,
-                      int64_t num_images_per_prompt = 1,
-                      int64_t max_sequence_length = 1024) {
-    int64_t batch_size =
-        prompt_embeds.defined() ? prompt_embeds.size(0) : prompt.size();
-    if (batch_size == 0) {
-      batch_size = 1;
-    }
+                      int64_t num_images_per_prompt,
+                      int64_t max_sequence_length) {
     if (!prompt_embeds.defined()) {
       std::tie(prompt_embeds, prompt_embeds_mask) =
-          _get_qwen_prompt_embeds(prompt, image, options, max_sequence_length);
+          _get_qwen_prompt_embeds(prompt, image, max_sequence_length);
     }
 
     CHECK(prompt_embeds.defined())
         << "currently, the prompt input is not supported for qwen image, "
         << "expected a valid prompt_embeds input, but got empty tensor ";
 
+    const int64_t batch_size = prompt_embeds.size(/*dim=*/0);
     auto seq_len = prompt_embeds.size(1);
     prompt_embeds = prompt_embeds.repeat({1, num_images_per_prompt, 1});
     prompt_embeds =
@@ -927,13 +723,16 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     std::vector<torch::Tensor> vae_images;
     std::vector<std::pair<int64_t, int64_t>> vae_image_sizes;
     if (!image_list.empty() && image_list[0].size(1) != latent_channels_) {
+      constexpr int64_t kDefaultVaeTargetArea = 1024 * 1024;
+      const int64_t configured_area =
+          ::xllm::DiTConfig::get_instance().dit_vae_image_size();
+      const int64_t vae_target_area =
+          configured_area > 0 ? configured_area : kDefaultVaeTargetArea;
       for (size_t i = 0; i < image_list.size(); i++) {
         double aspect_ratio =
             static_cast<double>(image_list[i].size(3)) / image_list[i].size(2);
         auto [condition_width, condition_height] =
             xllm::dit::calculate_dimensions(CONDITION_IMAGE_SIZE, aspect_ratio);
-        int64_t vae_target_area =
-            get_qwen_image_edit_vae_target_area(height, width);
         auto [vae_width, vae_height] =
             xllm::dit::calculate_dimensions(vae_target_area, aspect_ratio);
         CHECK_GT(vae_width, 0) << "QwenImageEditPlus vae_width must be > 0";
@@ -956,22 +755,18 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
         negative_prompts.size() > 0 || negative_prompt_embeds.defined();
 
     bool do_true_cfg = (true_cfg_scale > 1.0) && has_neg_prompt;
-    // inplace update prompt_embeds and prompt_embeds_mask
     _encode_prompt(condition_images,
                    prompts,
                    prompt_embeds,
                    prompt_embeds_mask,
-                   options_,
                    num_images_per_prompt,
                    max_sequence_length);
 
     if (do_true_cfg) {
-      // inplace update negative_prompt_embeds and negative_prompt_embeds_mask
       _encode_prompt(condition_images,
                      negative_prompts,
                      negative_prompt_embeds,
                      negative_prompt_embeds_mask,
-                     options_,
                      num_images_per_prompt,
                      max_sequence_length);
     }
@@ -1018,7 +813,6 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
     auto timesteps_result = xllm::dit::retrieve_timesteps(
         scheduler_, num_inference_steps, device_, new_sigmas, mu);
     auto timesteps = std::get<0>(timesteps_result);
-    num_timesteps_ = timesteps.size(0);
     torch::Tensor txt_seq_lens;
     if (prompt_embeds_mask.defined()) {
       txt_seq_lens = prompt_embeds_mask.sum(1);
@@ -1210,19 +1004,16 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
 #if defined(USE_DCU)
   QwenImageEditTextEncoder text_encoder_{nullptr};
   std::unique_ptr<ProcessGroup> vlm_tp_group_;
-  Qwen2VLImageProcessor vl_image_processor_;
+  Qwen2VLImageProcessor vl_image_processor_{
+      context_.get_model_args(/*component=*/"processor")};
 #endif
-  std::unique_ptr<Tokenizer> qwen_tokenizer_;
   std::unique_ptr<Tokenizer> tokenizer_;
   xllm::FlowMatchEulerDiscreteScheduler scheduler_{nullptr};
 
   int64_t vae_scale_factor_;
   int64_t latent_channels_;
-  int64_t tokenizer_max_length_;
-  int64_t prompt_template_encode_start_idx_;
   int64_t default_sample_size_;
   int64_t in_channels_;
-  int64_t num_timesteps_;
   const ParallelArgs parallel_args_;
   torch::Tensor current_timestep_;
   std::string prompt_template_encode_;

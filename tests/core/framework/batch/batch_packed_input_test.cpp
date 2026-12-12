@@ -205,12 +205,12 @@ ForwardInput make_vlm_transport_input() {
   input.input_params.attention.host.new_cache_slots = {3, 4};
   input.input_params.attention.host.block_tables =
       torch::tensor({{7, 9}}, torch::kInt32);
-  input.input_params.multimodal->mm_data.batch({MMData(
+  input.mm_data_->batch({MMData(
       MMType::IMAGE,
       MMDict{{"pixel_values", torch::tensor({{1.5F, 2.5F}})},
              {"image_grid_thw", torch::tensor({{1, 2, 2}}, torch::kInt64)}})});
-  input.input_params.multimodal->deep_stacks = {torch::tensor({{3.5F, 4.5F}}),
-                                                torch::tensor({{5.5F, 6.5F}})};
+  input.input_params.embedding.deep_stacks_ = {torch::tensor({{3.5F, 4.5F}}),
+                                               torch::tensor({{5.5F, 6.5F}})};
   input.sampling_params.logits_indices() = torch::tensor({1}, torch::kInt32);
   input.sample_sequence_ids = {"vlm#0"};
   input.sample_prior_output_rows = {-1};
@@ -218,6 +218,7 @@ ForwardInput make_vlm_transport_input() {
 }
 
 void expect_vlm_transport_input(const ForwardInput& input) {
+  ASSERT_TRUE(input.has_multimodal());
   EXPECT_TRUE(
       torch::equal(input.token_ids, torch::tensor({11, 23}, torch::kInt32)));
   EXPECT_TRUE(torch::equal(
@@ -228,18 +229,16 @@ void expect_vlm_transport_input(const ForwardInput& input) {
             (std::vector<int32_t>{2}));
   EXPECT_EQ(input.sample_sequence_ids, (std::vector<std::string>{"vlm#0"}));
   EXPECT_EQ(input.sample_prior_output_rows, (std::vector<int32_t>{-1}));
-  const auto pixels =
-      input.input_params.multimodal->mm_data.get<torch::Tensor>("pixel_values");
-  const auto grid = input.input_params.multimodal->mm_data.get<torch::Tensor>(
-      "image_grid_thw");
+  const auto pixels = input.mm_data_->get(/*key=*/"pixel_values");
+  const auto grid = input.mm_data_->get(/*key=*/"image_grid_thw");
   ASSERT_TRUE(pixels.has_value());
   ASSERT_TRUE(grid.has_value());
   EXPECT_TRUE(torch::equal(*pixels, torch::tensor({{1.5F, 2.5F}})));
   EXPECT_TRUE(torch::equal(*grid, torch::tensor({{1, 2, 2}}, torch::kInt64)));
-  ASSERT_EQ(input.input_params.multimodal->deep_stacks.size(), 2u);
-  EXPECT_TRUE(torch::equal(input.input_params.multimodal->deep_stacks[0],
+  ASSERT_EQ(input.input_params.embedding.deep_stacks_.size(), 2u);
+  EXPECT_TRUE(torch::equal(input.input_params.embedding.deep_stacks_[0],
                            torch::tensor({{3.5F, 4.5F}})));
-  EXPECT_TRUE(torch::equal(input.input_params.multimodal->deep_stacks[1],
+  EXPECT_TRUE(torch::equal(input.input_params.embedding.deep_stacks_[1],
                            torch::tensor({{5.5F, 6.5F}})));
 }
 
@@ -428,6 +427,31 @@ TEST(BatchPackedInputTest, LlmPreparationReusesOnlyPinnedPayload) {
 
 TEST(BatchPackedInputTest, VlmPreparationReusesOnlyPinnedPayload) {
   expect_preparation_reuses_only_pinned_payload(/*is_multimodal=*/true);
+}
+
+TEST(BatchPackedInputTest,
+     LocalContiguousPreparationPreservesDistinctLinearSlots) {
+  ScopedContiguousInputBuffer contiguous_input_buffer(/*enabled=*/true);
+  const torch::Device device(torch::kPrivateUse1, 0);
+  ForwardInput source;
+  source.token_ids =
+      torch::tensor(/*values=*/{11, 23}, /*options=*/torch::kInt32);
+  source.positions =
+      torch::tensor(/*values=*/{0, 1}, /*options=*/torch::kInt32);
+  source.input_params.meta.num_sequences = 2;
+  auto& source_embedding = source.input_params.embedding;
+  source_embedding.linear_state_ids = {3, 7};
+  source_embedding.linear_state_read_ids = {2, 6};
+
+  const auto prepared = source.to(device, /*dtype=*/torch::kFloat32);
+  ASSERT_TRUE(prepared.runtime.device_input_buffer.defined());
+  const auto& embedding = prepared.input_params.embedding;
+  ASSERT_EQ(embedding.linear_state_indices.device(), device);
+  ASSERT_EQ(embedding.linear_state_read_indices.device(), device);
+  EXPECT_TRUE(tensor_equals_vector(embedding.linear_state_indices.cpu(),
+                                   source_embedding.linear_state_ids));
+  EXPECT_TRUE(tensor_equals_vector(embedding.linear_state_read_indices.cpu(),
+                                   source_embedding.linear_state_read_ids));
 }
 
 TEST(BatchPackedInputTest, MaterializedShmReadRebindsTaggedTensorArena) {
@@ -640,12 +664,13 @@ TEST(BatchPackedInputTest, PackedProtoLazyUnpackPreservesLinearReadWriteIds) {
             std::vector<int32_t>({3, 4}));
   EXPECT_FALSE(unpacked_input.input_params.embedding.linear_state_read_indices
                    .defined());
-  unpacked_input.input_params =
+  ModelParams device_params =
       unpacked_input.input_params.to(torch::Device(torch::kCPU));
-  const auto& embedding = unpacked_input.input_params.embedding;
-  EXPECT_EQ(embedding.linear_state_read_ids, (std::vector<int32_t>{3, 4}));
-  EXPECT_TRUE(torch::equal(embedding.linear_state_read_indices,
+  EXPECT_TRUE(torch::equal(device_params.embedding.linear_state_read_indices,
                            torch::tensor({3, 4}, torch::kInt32)));
+  EXPECT_EQ(device_params.embedding.linear_state_read_ids,
+            (std::vector<int32_t>{3, 4}));
+  unpacked_input.input_params = std::move(device_params);
   const auto draft = make_llm_draft_input(unpacked_input);
   EXPECT_TRUE(draft.input_params.embedding.linear_state_read_ids.empty());
   EXPECT_FALSE(
@@ -815,12 +840,10 @@ TEST(BatchPackedInputTest, NativeVlmDecodeKeepsDomainWithoutVisionData) {
   const auto prepared =
       lazy_input.to(torch::Device(torch::kCPU), torch::kFloat32);
   EXPECT_TRUE(prepared.input_params.meta.batch_forward_type.is_decode());
-  EXPECT_FALSE(prepared.input_params.multimodal->mm_data.valid());
+  ASSERT_TRUE(prepared.has_multimodal());
+  EXPECT_FALSE(prepared.mm_data_->valid());
   EXPECT_TRUE(torch::equal(prepared.token_ids.cpu(), source.token_ids));
-  ForwardInput llm_input;
   DiTForwardInput dit_input;
-  ASSERT_TRUE(llm_input.from_packed_proto(payload));
-  EXPECT_TRUE(llm_input.has_multimodal());
   EXPECT_FALSE(dit_input.from_packed_proto(payload));
   payload.mutable_payload()->at(10) = 3;
   EXPECT_FALSE(lazy_input.from_packed_proto(payload));
@@ -835,8 +858,10 @@ TEST(BatchPackedInputTest, PackedDecodeReplacesMultimodalIdentity) {
   proto::PackedForwardInput payload;
   ASSERT_TRUE(source.to_packed_proto(&payload));
   ForwardInput decoded(/*is_multimodal=*/true);
+  decoded.input_params.embedding.deep_stacks_ = {source.token_ids};
   ASSERT_TRUE(decoded.from_packed_proto(payload));
   EXPECT_FALSE(decoded.has_multimodal());
+  EXPECT_TRUE(decoded.input_params.embedding.deep_stacks_.empty());
   const ForwardInput prepared =
       decoded.to(torch::Device(torch::kCPU), torch::kFloat32);
   EXPECT_FALSE(prepared.has_multimodal());
@@ -1070,7 +1095,7 @@ TEST(BatchPackedInputTest, PackedTokenDecoderRejectsNonTokenDomains) {
     input.positions = torch::tensor({0}, torch::kInt32);
     proto::PackedForwardInput packed_input;
     ASSERT_TRUE(input.to_packed_proto(&packed_input));
-    for (const uint8_t domain : {0, 3, 4, 127}) {
+    for (const uint8_t domain : {0, 3, 127}) {
       auto invalid_input = packed_input;
       (*invalid_input.mutable_payload())[10] = static_cast<char>(domain);
       ForwardInput decoded;
@@ -1136,7 +1161,7 @@ TEST(BatchPackedInputTest, NativeVlmSharedMemoryRetainsVisionAfterOverwrite) {
         torch::Device(torch::kCPU),
         InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE);
     source.token_ids = torch::tensor({91, 92}, torch::kInt32);
-    source.input_params.multimodal->deep_stacks.clear();
+    source.input_params.embedding.deep_stacks_.clear();
     ASSERT_TRUE(writer.input_write(source));
   }
   const auto prepared =
@@ -1146,18 +1171,20 @@ TEST(BatchPackedInputTest, NativeVlmSharedMemoryRetainsVisionAfterOverwrite) {
 
 TEST(BatchPackedInputTest, SnapshotRetainsDomainAndIndependentHostMetadata) {
   const auto snapshot = [] {
-    ModelParams owner(/*is_multimodal=*/true);
-    owner.attention.host.kv_seq_lens = {2};
-    owner.multimodal->deep_stacks = {torch::tensor({1.0F, 3.0F})};
+    ForwardInput owner(/*is_multimodal=*/true);
+    owner.input_params.attention.host.kv_seq_lens = {2};
+    owner.input_params.embedding.deep_stacks_ = {
+        torch::tensor(/*values=*/{1.0F, 3.0F})};
     auto retained = owner.clone();
-    owner.attention.host.kv_seq_lens[0] = 9;
+    owner.input_params.attention.host.kv_seq_lens[0] = 9;
     return retained;
   }();
-  EXPECT_EQ(snapshot.attention.host.kv_seq_lens, (std::vector<int32_t>{2}));
   EXPECT_TRUE(snapshot.has_multimodal());
-  ASSERT_EQ(snapshot.multimodal->deep_stacks.size(), 1u);
-  EXPECT_TRUE(torch::equal(snapshot.multimodal->deep_stacks[0],
-                           torch::tensor({1.0F, 3.0F})));
+  EXPECT_EQ(snapshot.input_params.attention.host.kv_seq_lens,
+            (std::vector<int32_t>{2}));
+  ASSERT_EQ(snapshot.input_params.embedding.deep_stacks_.size(), 1u);
+  EXPECT_TRUE(torch::equal(snapshot.input_params.embedding.deep_stacks_[0],
+                           torch::tensor(/*values=*/{1.0F, 3.0F})));
 }
 
 TEST(BatchPackedInputTest, LlmModelInputTransferMovesSpecExecutionTensors) {

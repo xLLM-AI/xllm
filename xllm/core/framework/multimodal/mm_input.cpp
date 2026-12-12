@@ -96,15 +96,6 @@ MMPayload slice_payload(const MMContent& item, MMPayload& payload) {
 
 }  // namespace
 
-bool MMInput::foreach (MMInputItem::IVisitor& v) const {
-  for (const MMInputItem& item : items_) {
-    if (!v.visit(item)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 MMInputTransfer::MMInputTransfer(bool offline) {
   mm_handlers_ = std::make_unique<MMHandlerSet>(offline);
   threadpool_ = std::make_unique<ThreadPool>(/*num_threads=*/16,
@@ -195,28 +186,6 @@ MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
   }
   counter.wait();
   return error.load();
-}
-
-MMErrCode MMInputTransfer::trans(const MMContentVec& mmc,
-                                 std::vector<MMInputItem>& inputs,
-                                 MMPayload& payload) {
-  inputs.clear();
-  for (int idx = 0; idx < mmc.size(); ++idx) {
-    const auto& item = mmc[idx];
-    const auto& type = item.type;
-
-    if (type != "text") {
-      MMInputItem input;
-      MMErrCode code = mm_handlers_->process(type, item, input, payload);
-      if (code != MMErrCode::SUCCESS) {
-        return code;
-      }
-
-      inputs.emplace_back(std::move(input));
-    }
-  }
-
-  return MMErrCode::SUCCESS;
 }
 
 }  // namespace xllm

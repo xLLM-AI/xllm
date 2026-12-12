@@ -52,6 +52,12 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
                   std::vector<KVCache>& kv_caches,
                   ModelParams& params) override;
 
+  ModelOutput run_multimodal(const torch::Tensor& tokens,
+                             const torch::Tensor& positions,
+                             std::vector<KVCache>& kv_caches,
+                             ModelParams& params,
+                             MMBatchData& mm_data) override;
+
   std::optional<bool> write_context_kv(const torch::Tensor& target_hidden,
                                        const torch::Tensor& positions,
                                        const torch::Tensor& slots,
@@ -59,6 +65,12 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
                                        const ModelParams& params) override;
 
  private:
+  ModelOutput run_impl(const torch::Tensor& tokens,
+                       const torch::Tensor& positions,
+                       std::vector<KVCache>& kv_caches,
+                       ModelParams& params,
+                       MMBatchData* mm_data);
+
   // Caller holds the GIL.
   void bind_kv_caches(const std::vector<KVCache>& kv_caches);
 

@@ -18,6 +18,7 @@
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <utility>
@@ -27,13 +28,11 @@
 #include "core/framework/model/dit_model_params.h"
 #include "core/framework/model_context/model_context.h"
 #include "core/framework/model_loader/dit_model_loader.h"
-#include "core/framework/multimodal/mm_batch_data.h"
-#include "core/framework/multimodal/mm_input.h"
+#include "core/framework/multimodal/mposition.h"
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/request/dit_request_state.h"
 #include "core/framework/tokenizer/tokenizer.h"
-#include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/cuda/flashinfer_workspace.h"
 #include "models/dit/autoencoders/autoencoder_kl.h"
 #include "models/dit/pipelines/pipeline_longcat_image.h"
@@ -45,9 +44,6 @@
 #include "processors/transforms.h"
 
 namespace xllm {
-
-// Forward declarations
-class LongCatImageEditPipelineImpl;
 
 // Prompt template constants for LongCat-Image-Edit
 // Ref:
@@ -169,59 +165,10 @@ class LongCatImageEditPipelineImpl : public torch::nn::Module {
   }
 
   DiTForwardOutput forward(const DiTModelParams& input) {
-    const auto& generation_params = input.generation_params;
-
-    auto seed = generation_params.seed;
-    auto prompts = std::make_optional(input.prompts);
-    auto prompts_2 = input.prompts_2.empty()
-                         ? std::nullopt
-                         : std::make_optional(input.prompts_2);
-    auto negative_prompts = input.negative_prompts.empty()
-                                ? std::nullopt
-                                : std::make_optional(input.negative_prompts);
-    auto negative_prompts_2 =
-        input.negative_prompts_2.empty()
-            ? std::nullopt
-            : std::make_optional(input.negative_prompts_2);
-
-    std::optional<torch::Tensor> latents = input.tensor_sources.get("latent");
-    std::optional<torch::Tensor> prompt_embeds =
-        input.tensor_sources.get("prompt_embed");
-    std::optional<torch::Tensor> negative_prompt_embeds =
-        input.tensor_sources.get("negative_prompt_embed");
-    std::optional<torch::Tensor> pooled_prompt_embeds =
-        input.tensor_sources.get("pooled_prompt_embed");
-    std::optional<torch::Tensor> negative_pooled_prompt_embeds =
-        input.tensor_sources.get("negative_pooled_prompt_embed");
-
-    std::optional<torch::Tensor> image = input.media_sources.first_tensor();
-
-    CHECK(image.has_value()) << "LongCat-Image-Edit requires an input image.";
-
-    std::vector<torch::Tensor> output = forward_(
-        image,                             // input image
-        prompts,                           // prompt
-        prompts_2,                         // prompt_2 (unused)
-        negative_prompts,                  // negative_prompt
-        negative_prompts_2,                // negative_prompt_2 (unused)
-        generation_params.true_cfg_scale,  // cfg scale (edit uses guidance)
-        generation_params.num_inference_steps,    // num_inference_steps
-        generation_params.guidance_scale,         // guidance_scale
-        generation_params.num_images_per_prompt,  // num_images_per_prompt
-        seed,                                     // seed
-        latents,                                  // latents
-        prompt_embeds,                            // prompt_embeds
-        negative_prompt_embeds,                   // negative_prompt_embeds
-        pooled_prompt_embeds,                     // pooled_prompt_embeds
-        negative_pooled_prompt_embeds,          // negative_pooled_prompt_embeds
-        generation_params.max_sequence_length,  // max_sequence_length
-        generation_params.enable_cfg_renorm,    // enable_cfg_renorm
-        generation_params.cfg_renorm_min        // cfg_renorm_min
-    );
-
-    DiTForwardOutput out;
-    out.tensors = torch::chunk(output[0], output[0].size(0), 0);
-    return out;
+    auto output = forward_(input);
+    DiTForwardOutput result;
+    result.tensors = torch::chunk(output, output.size(/*dim=*/0), /*dim=*/0);
+    return result;
   }
 
   void load_model(std::unique_ptr<DiTModelLoader> loader) {
@@ -242,29 +189,13 @@ class LongCatImageEditPipelineImpl : public torch::nn::Module {
   }
 
  private:
-  // Prepare text position IDs for text tokens
-  torch::Tensor prepare_text_ids(int64_t num_tokens,
-                                 int64_t start_height = 0,
-                                 int64_t start_width = 0) {
-    // Use int64 first, then convert to float32 for RoPE to avoid precision
-    // issues with large indices under bfloat16.
-    torch::TensorOptions int_options =
-        options_.dtype(torch::kInt64).device(options_.device());
-    torch::Tensor text_ids_int = torch::zeros({num_tokens, 3}, int_options);
-
-    // modality_id = 0 for text
-    text_ids_int.select(1, 0).fill_(0);
-
-    // position indices: [0, 1, 2, ..., num_tokens-1]
-    torch::Tensor token_range = torch::arange(num_tokens, int_options);
-    text_ids_int.select(1, 1) = token_range + start_height;
-    text_ids_int.select(1, 2) = token_range + start_width;
-
-    torch::TensorOptions float32_options =
-        options_.dtype(torch::kFloat32).device(options_.device());
-    torch::Tensor text_ids = text_ids_int.to(float32_options);
-
-    return text_ids;
+  torch::Tensor prepare_text_ids(int64_t num_tokens) {
+    const auto options = options_.dtype(/*dtype=*/torch::kInt64);
+    auto ids = torch::zeros({num_tokens, 3}, options);
+    const auto positions = torch::arange(num_tokens, options);
+    ids.select(/*dim=*/1, /*index=*/1).copy_(positions);
+    ids.select(/*dim=*/1, /*index=*/2).copy_(positions);
+    return ids.to(/*dtype=*/torch::kFloat32);
   }
 
   // Generic position IDs for image tokens, following
@@ -361,46 +292,23 @@ class LongCatImageEditPipelineImpl : public torch::nn::Module {
     return result;
   }
 
-  // Encode prompt using Qwen2_5_VL text encoder. When image is provided,
-  // processes it with VL image processor and encodes vision + text (diffusers
-  // _encode_prompt behavior).
-  torch::Tensor encode_prompt_qwen(
-      std::vector<std::string>& prompt,
-      std::optional<torch::Tensor> image = std::nullopt,
-      int64_t num_images_per_prompt = 1,
-      int64_t max_sequence_length = 512) {
+  torch::Tensor encode_prompt_qwen(const std::vector<std::string>& prompt,
+                                   const torch::Tensor& image,
+                                   int64_t max_sequence_length) {
     CHECK(tokenizer_ != nullptr) << "Tokenizer not loaded";
     CHECK(!text_encoder_.is_empty()) << "Text encoder not loaded";
-    CHECK(image.has_value())
-        << "LongCat-Image-Edit encode_prompt requires an input image.";
 
     const auto& text_encoder_args = context_.get_model_args("text_encoder");
-    int32_t merge_size = text_encoder_args.mm_image_merge_size();
+    const int32_t merge_size = text_encoder_args.mm_image_merge_size();
+    CHECK_GT(merge_size, 0);
     int64_t merge_length = static_cast<int64_t>(merge_size) * merge_size;
 
-    // 1. Process input image with VL image processor -> pixel_values,
-    //    image_grid_thw. Pass float [0,255] to match diffusers Fast processor
-    //    (resize is applied to float there; no uint8 /256 path).
-    torch::Tensor img = image.value();
-    if (img.dim() == 4) {
-      img = img.index({0});
-    }
-    img = img.to(torch::kFloat32);
-    float max_val = img.max().item<float>();
-    if (max_val <= 1.1f) {
-      img = img.clamp(0.0f, 1.0f) * 255.0f;
-    } else {
-      img = img.clamp(0.0f, 255.0f);
-    }
     std::vector<MMDataItem> mm_items;
-
-    CHECK(vl_image_processor_.process({img}, mm_items))
+    CHECK(vl_image_processor_.process({image}, mm_items))
         << "VL image processor failed";
 
-    torch::Tensor pixel_values =
-        mm_items[0].get<torch::Tensor>("pixel_values").value();
     torch::Tensor image_grid_thw =
-        mm_items[0].get<torch::Tensor>("image_grid_thw").value();
+        mm_items[0].get(/*key=*/"image_grid_thw").value();
 
     int64_t num_image_tokens =
         image_grid_thw.prod().item<int64_t>() / merge_length;
@@ -422,158 +330,120 @@ class LongCatImageEditPipelineImpl : public torch::nn::Module {
     // 3. Tokenize prefix (now includes vision tokens) and suffix.
     std::vector<int32_t> prefix_tokens;
     CHECK(tokenizer_->encode(prefix_str, &prefix_tokens, false));
+    const auto vision_start = std::ranges::find(
+        prefix_tokens, text_encoder_args.vision_start_token_id());
+    CHECK(vision_start != prefix_tokens.end())
+        << "LongCat image prefix has no vision start token";
+    const int64_t prefix_len = vision_start - prefix_tokens.begin();
+
     std::vector<int32_t> suffix_tokens;
-    CHECK(tokenizer_->encode(
-        prompt_template_encode_suffix_, &suffix_tokens, false));
-    int64_t suffix_len = suffix_tokens.size();
-
-    int32_t vision_start_token_id = text_encoder_args.vision_start_token_id();
-    int64_t prefix_len = 0;
-    for (size_t i = 0; i < prefix_tokens.size(); ++i) {
-      if (prefix_tokens[i] == vision_start_token_id) {
-        prefix_len = static_cast<int64_t>(i);
-        break;
-      }
-    }
-
-    // 4. Tokenize prompts with split_quotation handling.
-    int64_t batch_size = prompt.size();
-    std::vector<std::vector<int32_t>> batch_all_tokens;
-    batch_all_tokens.reserve(batch_size);
-
-    for (const auto& each_prompt : prompt) {
-      std::vector<int32_t> all_tokens;
-      auto parts = split_quotation(each_prompt);
-      for (const auto& [clean_prompt_sub, _] : parts) {
-        std::vector<int32_t> tokens;
-        if (tokenizer_->encode(clean_prompt_sub, &tokens, false)) {
-          all_tokens.insert(all_tokens.end(), tokens.begin(), tokens.end());
-        }
-      }
-      if (static_cast<int64_t>(all_tokens.size()) > max_sequence_length) {
-        LOG(WARNING) << "Input truncated from " << all_tokens.size() << " to "
-                     << max_sequence_length << " tokens";
-        all_tokens.resize(max_sequence_length);
-      }
-      batch_all_tokens.push_back(all_tokens);
-    }
+    CHECK(tokenizer_->encode(prompt_template_encode_suffix_,
+                             &suffix_tokens,
+                             /*add_special_tokens=*/false));
+    const int64_t suffix_len = suffix_tokens.size();
 
     int32_t pad_token_id = text_encoder_args.pad_token_id();
     if (pad_token_id == 0) {
-      auto pad_id = tokenizer_->token_to_id("<|endoftext|>");
-      if (pad_id.has_value()) {
-        pad_token_id = pad_id.value();
-      }
-      if (pad_token_id == 0) {
-        pad_token_id = 151643;
-      }
+      const auto pad_id = tokenizer_->token_to_id(/*token=*/"<|endoftext|>");
+      pad_token_id = pad_id && *pad_id != 0 ? *pad_id : 151643;
     }
 
-    for (auto& tokens : batch_all_tokens) {
-      int64_t pad_len =
-          max_sequence_length - static_cast<int64_t>(tokens.size());
-      if (pad_len > 0) {
-        tokens.insert(tokens.end(), pad_len, pad_token_id);
-      }
-    }
-
-    int64_t prefix_full_len = prefix_tokens.size();
-    int64_t total_seq_len = prefix_full_len + max_sequence_length + suffix_len;
+    const int64_t batch_size = prompt.size();
+    const int64_t prefix_full_len = prefix_tokens.size();
+    const int64_t total_seq_len =
+        prefix_full_len + max_sequence_length + suffix_len;
     std::vector<int32_t> input_ids_flat;
     std::vector<int32_t> attention_mask_flat;
     input_ids_flat.reserve(batch_size * total_seq_len);
     attention_mask_flat.reserve(batch_size * total_seq_len);
-
-    for (int64_t i = 0; i < batch_size; ++i) {
-      input_ids_flat.insert(
-          input_ids_flat.end(), prefix_tokens.begin(), prefix_tokens.end());
-      attention_mask_flat.insert(
-          attention_mask_flat.end(), static_cast<size_t>(prefix_full_len), 1);
-
-      input_ids_flat.insert(input_ids_flat.end(),
-                            batch_all_tokens[i].begin(),
-                            batch_all_tokens[i].end());
-
-      int64_t non_pad_count = 0;
-      for (const auto& token : batch_all_tokens[i]) {
-        if (token != pad_token_id) {
-          non_pad_count++;
-        } else {
-          break;
+    for (const auto& each_prompt : prompt) {
+      std::vector<int32_t> prompt_tokens;
+      for (const auto& [part, _] : split_quotation(each_prompt)) {
+        std::vector<int32_t> tokens;
+        if (tokenizer_->encode(part, &tokens, /*add_special_tokens=*/false)) {
+          prompt_tokens.insert(
+              prompt_tokens.end(), tokens.begin(), tokens.end());
         }
       }
-      for (int64_t j = 0; j < max_sequence_length; ++j) {
-        attention_mask_flat.push_back(j < non_pad_count ? 1 : 0);
+      if (static_cast<int64_t>(prompt_tokens.size()) > max_sequence_length) {
+        LOG(WARNING) << "Input truncated from " << prompt_tokens.size()
+                     << " to " << max_sequence_length << " tokens";
+        prompt_tokens.resize(max_sequence_length);
       }
-
+      const int64_t prompt_len = prompt_tokens.size();
+      const int64_t pad_len = max_sequence_length - prompt_len;
+      input_ids_flat.insert(
+          input_ids_flat.end(), prefix_tokens.begin(), prefix_tokens.end());
+      input_ids_flat.insert(
+          input_ids_flat.end(), prompt_tokens.begin(), prompt_tokens.end());
+      input_ids_flat.insert(input_ids_flat.end(), pad_len, pad_token_id);
       input_ids_flat.insert(
           input_ids_flat.end(), suffix_tokens.begin(), suffix_tokens.end());
-      attention_mask_flat.insert(attention_mask_flat.end(), suffix_len, 1);
+      attention_mask_flat.insert(attention_mask_flat.end(),
+                                 prefix_full_len + prompt_len,
+                                 /*value=*/1);
+      attention_mask_flat.insert(attention_mask_flat.end(),
+                                 pad_len,
+                                 /*value=*/0);
+      attention_mask_flat.insert(
+          attention_mask_flat.end(), suffix_len, /*value=*/1);
     }
 
-    torch::Tensor input_ids =
-        torch::tensor(input_ids_flat, torch::dtype(torch::kLong))
-            .view({batch_size, total_seq_len})
-            .to(options_.device());
+    const auto input_ids =
+        torch::tensor(input_ids_flat, /*options=*/torch::kLong)
+            .view({batch_size, total_seq_len});
+    const auto attention_mask =
+        torch::tensor(attention_mask_flat, /*options=*/torch::kBool)
+            .view({batch_size, total_seq_len});
+    const auto image_mask = input_ids.eq(text_encoder_args.image_token_id());
+    CHECK_EQ(image_mask.sum().item<int64_t>(), batch_size * num_image_tokens)
+        << "Image placeholders do not match the LongCat prompt image grid";
+    const auto device = options_.device();
+    const auto positions =
+        build_mrope_positions(input_ids,
+                              attention_mask,
+                              image_grid_thw.expand({batch_size, -1}),
+                              merge_size,
+                              text_encoder_args)
+            .view({3, batch_size, total_seq_len})
+            .to(device);
 
-    torch::Tensor attention_mask =
-        torch::tensor(attention_mask_flat, torch::dtype(torch::kLong))
-            .view({batch_size, total_seq_len})
-            .to(options_.device());
+    MMBatchData mm_batch({MMData(/*type=*/MMType::IMAGE, std::move(mm_items))});
+    mm_batch.to(device);
+    const auto encoded = text_encoder_->get_multimodal_embeddings(mm_batch);
+    const auto embedding_key = get_embedding_key(/*type=*/MMType::IMAGE);
+    const auto& image_embeddings =
+        std::get<torch::Tensor>(encoded.at(embedding_key));
+    CHECK_EQ(image_embeddings.size(/*dim=*/0), num_image_tokens)
+        << "Image embedding count does not match the LongCat prompt image grid";
 
-    torch::Tensor tokens_flat = input_ids.view({-1});
-    torch::Tensor positions_2d = build_qwen2_5_vl_mrope_positions(
-        input_ids, attention_mask, image_grid_thw);
-    torch::Tensor positions_3d =
-        positions_2d.view({3, batch_size, total_seq_len}).to(torch::kLong);
-
-    std::vector<KVCache> kv_caches(text_encoder_args.n_layers());
-    MMData mm_data;
-    mm_data.set(MMType::IMAGE, std::move(mm_items));
-    std::vector<MMData> mm_data_list(static_cast<size_t>(batch_size), mm_data);
-    MMBatchData mm_batch(std::move(mm_data_list));
-    ModelParams input_params = build_longcat_input_params(
-        tokens_flat, positions_2d, attention_mask, mm_batch);
-    auto model_output = text_encoder_->forward(
-        tokens_flat, positions_2d, kv_caches, input_params);
-    torch::Tensor hidden_states_flat = model_output.hidden_states;
-
-    int64_t hidden_size = hidden_states_flat.size(-1);
-    torch::Tensor hidden_states_last =
-        hidden_states_flat.view({batch_size, total_seq_len, hidden_size});
-
-    int64_t extracted_len = total_seq_len - prefix_len - suffix_len;
-    torch::Tensor prompt_embeds =
-        hidden_states_last.slice(1, prefix_len, total_seq_len - suffix_len);
-
-    prompt_embeds = prompt_embeds.repeat({1, num_images_per_prompt, 1});
-    prompt_embeds = prompt_embeds.view(
-        {batch_size * num_images_per_prompt, extracted_len, -1});
-
-    return prompt_embeds.to(options_);
-  }
-
-  std::pair<torch::Tensor, torch::Tensor> encode_prompt(
-      std::optional<std::vector<std::string>> prompt,
-      std::optional<torch::Tensor> prompt_embeds,
-      std::optional<torch::Tensor> image = std::nullopt,
-      int64_t num_images_per_prompt = 1,
-      int64_t max_sequence_length = 512) {
-    std::vector<std::string> prompt_list;
-    if (prompt.has_value()) {
-      prompt_list = prompt.value();
-    }
-    if (prompt_list.empty()) {
-      prompt_list = {""};
+    const auto tokens = input_ids.to(device);
+    const auto padding_masks =
+        attention_mask.to(device, /*dtype=*/torch::kFloat32);
+    const auto image_masks = image_mask.to(device);
+    std::vector<torch::Tensor> prompt_states;
+    prompt_states.reserve(batch_size);
+    for (int64_t b = 0; b < batch_size; ++b) {
+      const auto prompt_ids = tokens[b];
+      mm_batch.replace(
+          {{embedding_key, image_embeddings}, {"image|mask", image_masks[b]}});
+      auto input_params = build_longcat_prefill_params(prompt_ids);
+      input_params.graph.attn_mask = padding_masks[b];
+      input_params.embedding.input_embedding =
+          text_encoder_->get_input_embeddings(prompt_ids, mm_batch).first;
+      std::vector<KVCache> kv_caches(text_encoder_args.n_layers());
+      const auto output =
+          text_encoder_->forward(prompt_ids,
+                                 positions.select(/*dim=*/1, b).contiguous(),
+                                 kv_caches,
+                                 input_params);
+      prompt_states.push_back(output.hidden_states.slice(
+          /*dim=*/0, prefix_len, total_seq_len - suffix_len));
     }
 
-    if (!prompt_embeds.has_value()) {
-      prompt_embeds = encode_prompt_qwen(
-          prompt_list, image, num_images_per_prompt, max_sequence_length);
-    }
-
-    torch::Tensor text_ids = prepare_text_ids(prompt_embeds.value().size(1));
-    return {prompt_embeds.value(), text_ids};
+    return (batch_size == 1 ? prompt_states.front().unsqueeze(/*dim=*/0)
+                            : torch::stack(prompt_states))
+        .to(options_);
   }
 
   torch::Tensor encode_vae_image(const torch::Tensor& image, int64_t seed) {
@@ -661,280 +531,126 @@ class LongCatImageEditPipelineImpl : public torch::nn::Module {
     return {latents, image_latents, latents_ids, image_latents_ids};
   }
 
-  // Build ModelParams for LongCat-Image text encoding (reuse from
-  // T2I pipeline). When mm_data_opt is provided (e.g. pixel_values +
-  // image_grid_thw), the text encoder will use vision embeddings.
-  torch::Tensor build_qwen2_5_vl_mrope_positions(
-      const torch::Tensor& input_ids,         // [B, S]
-      const torch::Tensor& attention_mask,    // [B, S]
-      const torch::Tensor& image_grid_thw) {  // [num_images, 3]
-    CHECK(input_ids.dim() == 2) << "input_ids must be [B, S]";
-    CHECK(attention_mask.dim() == 2) << "attention_mask must be [B, S]";
-
-    auto long_opts =
-        torch::TensorOptions().dtype(torch::kLong).device(input_ids.device());
-    torch::Tensor position_ids =
-        torch::ones({3, input_ids.size(0), input_ids.size(1)}, long_opts);
-
-    const auto& text_encoder_args = context_.get_model_args("text_encoder");
-    int64_t spatial_merge_size = text_encoder_args.mm_image_merge_size();
-    int64_t image_token_id = text_encoder_args.image_token_id();
-    int64_t vision_start_token_id = text_encoder_args.vision_start_token_id();
-
-    int64_t global_image_index = 0;
-    int64_t num_image_grids =
-        image_grid_thw.defined() ? image_grid_thw.size(0) : 0;
-
-    for (int64_t b = 0; b < input_ids.size(0); ++b) {
-      auto mask_b = attention_mask[b].to(torch::kBool);
-      auto ids_b = input_ids[b].index({mask_b}).to(torch::kLong).cpu();
-
-      std::vector<int64_t> tokens(ids_b.data_ptr<int64_t>(),
-                                  ids_b.data_ptr<int64_t>() + ids_b.numel());
-
-      int64_t image_nums = 0;
-      for (int64_t i = 0; i + 1 < static_cast<int64_t>(tokens.size()); ++i) {
-        if (tokens[i] == vision_start_token_id &&
-            tokens[i + 1] == image_token_id) {
-          image_nums++;
-        }
-      }
-
-      std::vector<torch::Tensor> llm_pos_ids_list;
-      llm_pos_ids_list.reserve(static_cast<size_t>(image_nums) * 2 + 1);
-
-      int64_t st = 0;
-      int64_t remain_images = image_nums;
-      for (int64_t n = 0; n < image_nums; ++n) {
-        int64_t ed = static_cast<int64_t>(tokens.size()) + 1;
-        if (remain_images > 0) {
-          for (int64_t p = st; p < static_cast<int64_t>(tokens.size()); ++p) {
-            if (tokens[p] == image_token_id) {
-              ed = p;
-              break;
-            }
-          }
-        }
-
-        CHECK(num_image_grids > 0)
-            << "image_grid_thw is required when image tokens exist";
-        CHECK(global_image_index < num_image_grids)
-            << "image_grid_thw count is smaller than required image tokens";
-        auto grid_idx = global_image_index;
-        int64_t t = image_grid_thw[grid_idx][0].item<int64_t>();
-        int64_t h = image_grid_thw[grid_idx][1].item<int64_t>();
-        int64_t w = image_grid_thw[grid_idx][2].item<int64_t>();
-
-        int64_t llm_grid_t = t;
-        int64_t llm_grid_h = h / spatial_merge_size;
-        int64_t llm_grid_w = w / spatial_merge_size;
-        int64_t text_len = ed - st;
-
-        int64_t st_idx = 0;
-        if (!llm_pos_ids_list.empty()) {
-          st_idx = llm_pos_ids_list.back().max().item<int64_t>() + 1;
-        }
-
-        auto text_pos =
-            torch::arange(text_len, long_opts).view({1, -1}).expand({3, -1}) +
-            st_idx;
-        llm_pos_ids_list.push_back(text_pos);
-
-        auto t_index = torch::arange(llm_grid_t, long_opts)
-                           .view({-1, 1})
-                           .expand({-1, llm_grid_h * llm_grid_w})
-                           .flatten();
-        auto h_index = torch::arange(llm_grid_h, long_opts)
-                           .view({1, -1, 1})
-                           .expand({llm_grid_t, -1, llm_grid_w})
-                           .flatten();
-        auto w_index = torch::arange(llm_grid_w, long_opts)
-                           .view({1, 1, -1})
-                           .expand({llm_grid_t, llm_grid_h, -1})
-                           .flatten();
-        auto vision_pos =
-            torch::stack({t_index, h_index, w_index}, 0) + text_len + st_idx;
-        llm_pos_ids_list.push_back(vision_pos);
-
-        st = ed + llm_grid_t * llm_grid_h * llm_grid_w;
-        global_image_index++;
-        remain_images--;
-      }
-
-      if (st < static_cast<int64_t>(tokens.size())) {
-        int64_t st_idx = 0;
-        if (!llm_pos_ids_list.empty()) {
-          st_idx = llm_pos_ids_list.back().max().item<int64_t>() + 1;
-        }
-        int64_t text_len = static_cast<int64_t>(tokens.size()) - st;
-        auto text_pos =
-            torch::arange(text_len, long_opts).view({1, -1}).expand({3, -1}) +
-            st_idx;
-        llm_pos_ids_list.push_back(text_pos);
-      }
-
-      if (!llm_pos_ids_list.empty()) {
-        auto llm_positions = torch::cat(llm_pos_ids_list, 1).reshape({3, -1});
-        position_ids.index_put_({torch::indexing::Slice(), b, mask_b},
-                                llm_positions.to(position_ids.device()));
-      }
-    }
-
-    return position_ids.reshape({3, -1}).contiguous();
-  }
-
-  ModelParams build_longcat_input_params(
-      const torch::Tensor& tokens,
-      const torch::Tensor& positions,
-      const torch::Tensor& attention_mask,
-      std::optional<MMBatchData> mm_data_opt = std::nullopt) {
-    ModelParams params =
-        build_longcat_prefill_params(positions, tokens.device());
-
-    // Set mm_data before get_input_embeddings
-    if (mm_data_opt.has_value()) {
-      params.multimodal->mm_data =
-          MMBatchData::to(mm_data_opt.value(), options_.device());
-    }
-
-    // Build attention metadata before get_input_embeddings
-    // (may be needed by multimodal processing)
-    params.attn_metadata = std::make_shared<layer::AttentionMetadata>(
-        layer::AttentionMetadataBuilder::build(
-            params, context_.get_model_args("text_encoder").enable_mla()));
-    params.attn_metadata->is_causal = true;
-    params.embedding.input_embedding =
-        text_encoder_->get_input_embeddings(tokens, params);
-    if (attention_mask.defined() && attention_mask.size(0) > 0) {
-      params.graph.attn_mask = attention_mask.view({-1}).to(torch::kFloat32);
-    }
-
-    return params;
-  }
-
-  std::vector<torch::Tensor> forward_(
-      std::optional<torch::Tensor> image = std::nullopt,
-      std::optional<std::vector<std::string>> prompt = std::nullopt,
-      std::optional<std::vector<std::string>> prompt_2 = std::nullopt,
-      std::optional<std::vector<std::string>> negative_prompt = std::nullopt,
-      std::optional<std::vector<std::string>> negative_prompt_2 = std::nullopt,
-      float true_cfg_scale = 1.0f,
-      int64_t num_inference_steps = 50,
-      float guidance_scale = 4.5f,
-      int64_t num_images_per_prompt = 1,
-      std::optional<int64_t> seed = std::nullopt,
-      std::optional<torch::Tensor> latents = std::nullopt,
-      std::optional<torch::Tensor> prompt_embeds = std::nullopt,
-      std::optional<torch::Tensor> negative_prompt_embeds = std::nullopt,
-      std::optional<torch::Tensor> pooled_prompt_embeds = std::nullopt,
-      std::optional<torch::Tensor> negative_pooled_prompt_embeds = std::nullopt,
-      int64_t max_sequence_length = 512,
-      bool enable_cfg_renorm = true,
-      float cfg_renorm_min = 0.0f) {
+  torch::Tensor forward_(const DiTModelParams& input) {
     torch::NoGradGuard no_grad;
 
-    CHECK(image.has_value())
-        << "LongCat-Image-Edit forward_ called without image.";
+    const auto image = input.media_sources.first_tensor();
+    CHECK(image.has_value()) << "LongCat-Image-Edit requires an input image.";
+    const auto& input_image = *image;
+    const auto& params = input.generation_params;
+    auto prompt_embeds = input.tensor_sources.get(/*key=*/"prompt_embed");
+    const bool do_classifier_free_guidance = params.guidance_scale > 1.0f;
+    auto negative_prompt_embeds =
+        input.tensor_sources.get(/*key=*/"negative_prompt_embed");
+    const bool encode_positive = !prompt_embeds.has_value();
+    const bool encode_negative =
+        do_classifier_free_guidance && !negative_prompt_embeds.has_value();
+    const bool encode_text = encode_positive || encode_negative;
+    const int64_t num_images_per_prompt = params.num_images_per_prompt;
+    if (encode_text) {
+      CHECK_GT(num_images_per_prompt, 0);
+      CHECK_GE(params.max_sequence_length, 0);
+    }
+    std::vector<std::string> prompts;
+    if (encode_positive) {
+      prompts = input.prompts;
+      if (prompts.empty()) {
+        prompts.emplace_back();
+      }
+    } else {
+      CHECK_EQ(prompt_embeds->dim(), 3);
+      CHECK_GT(prompt_embeds->size(/*dim=*/0), 0);
+    }
+    const int64_t negative_offset = prompts.size() * num_images_per_prompt;
+    const int64_t batch_size =
+        prompt_embeds ? prompt_embeds->size(/*dim=*/0) : negative_offset;
+    if (do_classifier_free_guidance) {
+      if (negative_prompt_embeds) {
+        CHECK_EQ(negative_prompt_embeds->dim(), 3);
+        CHECK_EQ(negative_prompt_embeds->size(/*dim=*/0), batch_size);
+      } else if (!input.negative_prompts.empty()) {
+        CHECK_EQ(static_cast<int64_t>(input.negative_prompts.size()) *
+                     num_images_per_prompt,
+                 batch_size);
+      }
+    }
+    const auto latents = input.tensor_sources.get(/*key=*/"latent");
 
-    // Determine image dimensions & resize to ~1M pixels, preserving aspect.
-    torch::Tensor input_image = image.value();
-    int64_t in_height = input_image.size(-2);
-    int64_t in_width = input_image.size(-1);
-    float ratio = static_cast<float>(in_width) /
-                  static_cast<float>(std::max<int64_t>(in_height, 1));
-
-    auto [calculated_width, calculated_height] =
+    const int64_t in_height = input_image.size(/*dim=*/-2);
+    const int64_t in_width = input_image.size(/*dim=*/-1);
+    CHECK(in_height > 0 && in_width > 0);
+    const float ratio =
+        static_cast<float>(in_width) / static_cast<float>(in_height);
+    const auto [calculated_width, calculated_height] =
         calculate_dimensions_edit(1024 * 1024, ratio);
 
-    // Preprocess image for VAE.
-    torch::Tensor processed_image = vae_image_processor_->preprocess(
+    if (encode_text) {
+      if (encode_negative) {
+        if (input.negative_prompts.empty()) {
+          prompts.emplace_back();
+        } else {
+          prompts.insert(prompts.end(),
+                         input.negative_prompts.begin(),
+                         input.negative_prompts.end());
+        }
+      }
+
+      auto prompt_image =
+          (input_image.dim() == 4 ? input_image[0] : input_image)
+              .to(/*dtype=*/torch::kFloat32);
+      if (prompt_image.max().item<float>() <= 1.1f) {
+        prompt_image = prompt_image * 255.0f;
+      }
+      prompt_image = transforms::resize(prompt_image,
+                                        {calculated_height, calculated_width},
+                                        /*resample=*/3,
+                                        /*antialias=*/true);
+      prompt_image =
+          transforms::resize(prompt_image,
+                             {calculated_height / 2, calculated_width / 2},
+                             /*resample=*/3,
+                             /*antialias=*/true);
+      auto embeddings =
+          encode_prompt_qwen(prompts, prompt_image, params.max_sequence_length);
+      if (num_images_per_prompt != 1) {
+        embeddings = torch::repeat_interleave(
+            embeddings, /*repeats=*/num_images_per_prompt, /*dim=*/0);
+      }
+      if (encode_positive) {
+        prompt_embeds = embeddings.narrow(/*dim=*/0, /*start=*/0, batch_size);
+      }
+      if (encode_negative) {
+        negative_prompt_embeds =
+            embeddings.slice(/*dim=*/0, /*start=*/negative_offset);
+        if (input.negative_prompts.empty() &&
+            negative_prompt_embeds->size(/*dim=*/0) != batch_size) {
+          negative_prompt_embeds =
+              negative_prompt_embeds
+                  ->narrow(/*dim=*/0, /*start=*/0, /*length=*/1)
+                  .expand({batch_size, -1, -1});
+        }
+      }
+    }
+    const auto& encoded_prompt_embeds = *prompt_embeds;
+    const auto text_ids =
+        prepare_text_ids(encoded_prompt_embeds.size(/*dim=*/1));
+    const auto processed_image = vae_image_processor_->preprocess(
         input_image, calculated_height, calculated_width);
-
-    // Create prompt_image: half-resolution for text encoder (matches diffusers
-    // LongCatImageEditPipeline: image = resize(., calc_h, calc_w); prompt_image
-    // = resize(image, calc_h//2, calc_w//2)). Use VL processor's PIL-compatible
-    // resize instead of torch interpolate to align pixel_values with diffusers.
-    torch::Tensor prompt_image = input_image;
-    if (prompt_image.dim() == 3) {
-      prompt_image = prompt_image.unsqueeze(0);
-    }
-    if (prompt_image.dtype() != torch::kFloat32) {
-      prompt_image = prompt_image.to(torch::kFloat32);
-    }
-    // Resize expects [0,255] range
-    if (prompt_image.max().item<float>() <= 1.1f) {
-      prompt_image = prompt_image * 255.0f;
-    }
-    prompt_image = prompt_image.squeeze(0);  // [C,H,W]
-    // Use BICUBIC resize to match diffusers VaeImageProcessor.resize behavior
-    // for PIL.Image.Image (uses PIL LANCZOS). BICUBIC is the closest match
-    // to LANCZOS in PyTorch's interpolate function.
-    // Step 1: resize to full target resolution (matches diffusers:
-    //   image = self.image_processor.resize(image, calc_h, calc_w))
-    prompt_image =
-        transforms::resize(prompt_image,
-                           {calculated_height, calculated_width},
-                           /*resample=*/3,  // BICUBIC (approximate LANCZOS)
-                           /*antialias=*/true);
-    // Step 2: resize to half resolution for VL text encoder (matches diffusers:
-    //   prompt_image = self.image_processor.resize(image, calc_h//2,
-    //   calc_w//2))
-    prompt_image =
-        transforms::resize(prompt_image,
-                           {calculated_height / 2, calculated_width / 2},
-                           /*resample=*/3,  // BICUBIC (approximate LANCZOS)
-                           /*antialias=*/true);
-    prompt_image = prompt_image.unsqueeze(0);  // [1,C,H,W] for encode_prompt
-
-    int64_t batch_size;
-    if (prompt.has_value()) {
-      batch_size = prompt.value().size();
-    } else {
-      batch_size = prompt_embeds.value().size(0) / num_images_per_prompt;
-    }
-    int64_t total_batch_size = batch_size * num_images_per_prompt;
-
-    bool do_classifier_free_guidance = (guidance_scale > 1.0f);
-
-    if (do_classifier_free_guidance && !negative_prompt.has_value() &&
-        !negative_prompt_embeds.has_value()) {
-      negative_prompt = std::vector<std::string>{""};
-    }
-
-    // Encode prompt (use prompt_image = half-res for VL text encoder, matches
-    // diffusers).
-    auto [encoded_prompt_embeds, text_ids] =
-        encode_prompt(prompt,
-                      prompt_embeds,
-                      prompt_image,
-                      num_images_per_prompt,
-                      max_sequence_length);
-
-    torch::Tensor negative_encoded_embeds;
-    torch::Tensor negative_text_ids;
-    if (do_classifier_free_guidance) {
-      auto [neg_emb, neg_ids] = encode_prompt(negative_prompt,
-                                              negative_prompt_embeds,
-                                              prompt_image,
-                                              num_images_per_prompt,
-                                              max_sequence_length);
-      negative_encoded_embeds = neg_emb;
-      negative_text_ids = neg_ids;
-    }
 
     // Prepare latents (noise) and image latents.
     int64_t num_channels_latents = 16;  // LongCat-Image uses 16 channels
     auto [prepared_latents, image_latents, latents_ids, image_latents_ids] =
         prepare_latents_with_image(processed_image,
-                                   total_batch_size,
+                                   batch_size,
                                    num_channels_latents,
                                    calculated_height,
                                    calculated_width,
-                                   seed.value_or(0),
+                                   params.seed,
                                    encoded_prompt_embeds.size(1),
                                    latents);
 
     // Prepare timesteps: sigmas = linspace(1.0, 1.0 / n, n)
+    const int64_t num_inference_steps = params.num_inference_steps;
     std::vector<float> sigmas;
     double start = 1.0;
     double end = 1.0 / static_cast<double>(num_inference_steps);
@@ -971,12 +687,20 @@ class LongCatImageEditPipelineImpl : public torch::nn::Module {
 
     torch::Tensor negative_image_rotary_emb;
     if (do_classifier_free_guidance) {
-      auto [neg_rot1, neg_rot2] =
-          pos_embed_->forward_cache(negative_text_ids,
-                                    all_image_ids,
-                                    calculated_height / (vae_scale_factor_ * 2),
-                                    calculated_width / (vae_scale_factor_ * 2));
-      negative_image_rotary_emb = torch::stack({neg_rot1, neg_rot2}, 0);
+      if (negative_prompt_embeds->size(/*dim=*/1) ==
+          encoded_prompt_embeds.size(/*dim=*/1)) {
+        negative_image_rotary_emb = image_rotary_emb;
+      } else {
+        const auto negative_text_ids =
+            prepare_text_ids(negative_prompt_embeds->size(/*dim=*/1));
+        auto [neg_rot1, neg_rot2] = pos_embed_->forward_cache(
+            negative_text_ids,
+            all_image_ids,
+            calculated_height / (vae_scale_factor_ * 2),
+            calculated_width / (vae_scale_factor_ * 2));
+        negative_image_rotary_emb =
+            torch::stack({neg_rot1, neg_rot2}, /*dim=*/0);
+      }
     }
 
     for (int64_t i = 0; i < timesteps.numel(); ++i) {
@@ -1006,21 +730,22 @@ class LongCatImageEditPipelineImpl : public torch::nn::Module {
       if (do_classifier_free_guidance) {
         torch::Tensor negative_noise_pred_full = transformer_->forward(
             latent_model_input,
-            negative_encoded_embeds,
+            *negative_prompt_embeds,
             timestep,
             negative_image_rotary_emb,
             i + 10000);  // step_idx for cache separation (future use)
         torch::Tensor negative_noise_pred = negative_noise_pred_full.narrow(
             /*dim=*/1, /*start=*/0, image_seq_len);
 
-        noise_pred = negative_noise_pred +
-                     guidance_scale * (noise_pred_text - negative_noise_pred);
+        noise_pred =
+            negative_noise_pred +
+            params.guidance_scale * (noise_pred_text - negative_noise_pred);
 
-        if (enable_cfg_renorm) {
+        if (params.enable_cfg_renorm) {
           torch::Tensor cond_norm = torch::norm(noise_pred_text, 2, -1, true);
           torch::Tensor noise_norm = torch::norm(noise_pred, 2, -1, true);
           torch::Tensor scale = (cond_norm / (noise_norm + 1e-8f))
-                                    .clamp_min(cfg_renorm_min)
+                                    .clamp_min(params.cfg_renorm_min)
                                     .clamp_max(1.0f);
           noise_pred = noise_pred * scale;
         }
@@ -1049,19 +774,19 @@ class LongCatImageEditPipelineImpl : public torch::nn::Module {
       image_out = vae_->decode(unpacked_latents);
     } catch (const std::exception& e) {
       LOG(ERROR) << "[LongCatImageEdit] VAE decode failed: " << e.what();
-      return std::vector<torch::Tensor>{{torch::zeros(
-          {1, 3, calculated_height, calculated_width}, options_)}};
+      return torch::zeros({1, 3, calculated_height, calculated_width},
+                          options_);
     } catch (...) {
       LOG(ERROR) << "[LongCatImageEdit] VAE decode failed with unknown "
                     "exception";
-      return std::vector<torch::Tensor>{{torch::zeros(
-          {1, 3, calculated_height, calculated_width}, options_)}};
+      return torch::zeros({1, 3, calculated_height, calculated_width},
+                          options_);
     }
 
     image_out = vae_image_processor_->postprocess(image_out);
     image_out = image_out.cpu().to(torch::kFloat32).contiguous();
 
-    return std::vector<torch::Tensor>{{image_out}};
+    return image_out;
   }
 
  private:

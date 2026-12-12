@@ -545,7 +545,9 @@ void GraphPersistentParam::update_bound_decode_inputs(
   CHECK_GE(attention.new_cache_slots.numel(), total_tokens);
   CHECK_GE(attention.block_tables.size(0), batch_size);
   CHECK_GE(attention.q_cu_seq_lens.numel(), batch_size + 1);
-  CHECK_GE(params.embedding.linear_state_indices.numel(), batch_size);
+  const auto [write_indices, read_indices] =
+      params.embedding.materialize_linear_state_indices(device_);
+  CHECK_GE(write_indices.numel(), batch_size);
 
   const int64_t block_table_len = attention.block_tables.size(1);
   CHECK_LE(block_table_len, persistent_block_tables_.size(1));
@@ -559,13 +561,8 @@ void GraphPersistentParam::update_bound_decode_inputs(
       persistent_block_tables_.narrow(/*dim=*/1, /*start=*/0, block_table_len),
       attention.block_tables,
       batch_size);
-  copy_graph_prefix(persistent_linear_state_indices_,
-                    params.embedding.linear_state_indices,
-                    batch_size);
-  const torch::Tensor& read_indices =
-      params.embedding.linear_state_read_indices.defined()
-          ? params.embedding.linear_state_read_indices
-          : params.embedding.linear_state_indices;
+  copy_graph_prefix(
+      persistent_linear_state_indices_, write_indices, batch_size);
   copy_graph_prefix(
       persistent_linear_state_read_indices_, read_indices, batch_size);
   if (params.num_accepted_tokens.defined()) {
@@ -673,37 +670,21 @@ std::optional<ModelParams> GraphPersistentParam::update(
         actual_batch_size,
         static_cast<int64_t>(params.embedding.linear_state_ids.size()));
     if (linear_copy_len > 0) {
-      if (params.embedding.linear_state_indices.defined()) {
-        copy_graph_prefix(persistent_linear_state_indices_,
-                          params.embedding.linear_state_indices,
-                          linear_copy_len);
-      } else {
-        persistent_linear_state_indices_
-            .slice(/*dim=*/0, /*start=*/0, /*end=*/linear_copy_len)
-            .copy_(torch::tensor(params.embedding.linear_state_ids, torch::kInt)
-                       .to(device_)
-                       .slice(/*dim=*/0, /*start=*/0, /*end=*/linear_copy_len),
-                   /*non_blocking=*/true);
-      }
-    }
-    if (padded_batch_size > actual_batch_size) {
-      persistent_linear_state_indices_
-          .slice(/*dim=*/0,
-                 /*start=*/actual_batch_size,
-                 /*end=*/padded_batch_size)
-          .fill_(kPaddingLinearStateId);
-    }
-    if (linear_copy_len > 0) {
-      const torch::Tensor read_indices =
-          params.embedding.linear_state_read_indices.defined()
-              ? params.embedding.linear_state_read_indices
-              : persistent_linear_state_indices_;
+      const auto [write_indices, read_indices] =
+          params.embedding.materialize_linear_state_indices(device_);
+      copy_graph_prefix(
+          persistent_linear_state_indices_, write_indices, linear_copy_len);
       copy_graph_prefix(
           persistent_linear_state_read_indices_, read_indices, linear_copy_len);
     }
-    if (padded_batch_size > actual_batch_size) {
+    if (padded_batch_size > linear_copy_len) {
+      persistent_linear_state_indices_
+          .slice(
+              /*dim=*/0, /*start=*/linear_copy_len, /*end=*/padded_batch_size)
+          .fill_(kPaddingLinearStateId);
       persistent_linear_state_read_indices_
-          .slice(0, actual_batch_size, padded_batch_size)
+          .slice(
+              /*dim=*/0, /*start=*/linear_copy_len, /*end=*/padded_batch_size)
           .fill_(kPaddingLinearStateId);
     }
   }
