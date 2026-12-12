@@ -157,6 +157,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
             self._capture_error_mode = "thread_local"
         self._serial_workspace_pool: list[torch.Tensor] = []
         self._serial_buffers = AclGraphBufferPool(self.max_batch)
+        if kv_capacity_mode in ("device", "fixed_device") and not attention_backend.supports_device_kv_lengths:
+            kv_capacity_mode = None
         self._kv_capacity_graphs = kv_capacity_mode is not None
         if self._kv_capacity_graphs and dp_size != 1:
             raise ValueError("KV-capacity ACL graphs require DP size one")

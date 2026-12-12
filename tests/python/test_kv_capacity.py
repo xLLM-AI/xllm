@@ -54,11 +54,11 @@ def test_request_kv_warmup_rejects_invalid_geometry(page_size: int, max_pages: i
         (5, (5,)),
         (8, (4, 8)),
         (31, (4, 31)),
-        (32, (4, 32)),
-        (33, (4, 33)),
-        (65, (4, 32, 65)),
-        (2048, (4, 32, 256, 2048)),
-        (2049, (4, 32, 256, 2049)),
+        (32, (4, 16, 32)),
+        (33, (4, 16, 33)),
+        (65, (4, 16, 65)),
+        (2048, (4, 16, 64, 256, 1024, 2048)),
+        (2049, (4, 16, 64, 256, 1024, 2049)),
     ],
 )
 def test_kv_capacity_tiers_retain_full_context(max_pages: int, expected: tuple[int, ...]) -> None:

@@ -149,9 +149,9 @@ def test_decode_startup_captures_kv_capacities_from_short_metadata(
     with patch.object(runner, "_prepare_graph_entry", side_effect=_prepare_entry):
         runner.warmup(tokens, tokens, metadata, is_graph_warmup=True)
         runner.warmup(tokens, tokens, metadata, is_graph_warmup=True)
-        expected_tiers = [4, 32, 129] if kv_capacity_mode == "device" else [129]
+        expected_tiers = [4, 16, 64, 129] if kv_capacity_mode == "device" else [129]
         assert captured_pages == expected_tiers
-        for length, expected_pages in ((1, 4), (128, 32), (512, 129)):
+        for length, expected_pages in ((1, 4), (128, 64), (512, 129)):
             runtime_metadata = _capacity_metadata(3, length)
             assert runner.prepare_execution(tokens, runtime_metadata) is not None
             key = runner.warmup(tokens, tokens, runtime_metadata)
@@ -197,8 +197,8 @@ def test_capacity_warmup_bounds_long_synthetic_lengths_without_mutating_source(
 
     with patch.object(runner, "_prepare_graph_entry", side_effect=_capture):
         runner.warmup(tokens, tokens, metadata, preparation=preparation, is_graph_warmup=True)
-        assert captured_pages == ([4, 32, 256, 513] if kv_capacity_mode == "device" else [513])
-        assert runner.warmup(tokens, tokens, metadata)[-1] == (32 if kv_capacity_mode == "device" else 513)
+        assert captured_pages == ([4, 16, 64, 256, 513] if kv_capacity_mode == "device" else [513])
+        assert runner.warmup(tokens, tokens, metadata)[-1] == (16 if kv_capacity_mode == "device" else 513)
     assert metadata.kv_seq_lens_host_values == [2048] * (8 // query_width)
     assert metadata.kv_seq_lens.tolist() == [2048] * (8 // query_width)
     assert metadata.kv_cu_seq_lens.tolist() == [2048 * i for i in range(9)]
