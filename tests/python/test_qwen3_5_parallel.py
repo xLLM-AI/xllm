@@ -39,7 +39,6 @@ from xllm.python.models.qwen3_5 import Qwen3_5Model
 
 def _known_partial_rotary() -> tuple[PartialRotaryEmbedding, torch.Tensor]:
     rotary = PartialRotaryEmbedding(
-        head_dim=256,
         rotary_dim=64,
         max_position=8,
         rope_theta=10000.0,
@@ -220,7 +219,7 @@ def test_full_attention_rejects_invalid_kv_replication() -> None:
         linear_num_value_heads=4,
     )
 
-    with pytest.raises(ValueError, match="tp_size must be divisible by KV heads"):
+    with pytest.raises(ValueError, match="tp_size 4 not divisible by n_kv_heads 3"):
         cfg.validate()
 
 

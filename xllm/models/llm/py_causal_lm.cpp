@@ -215,6 +215,13 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   py::dict model_config;
   PyDictVisitor model_visitor(model_config);
   visit_properties(model_args, model_visitor);
+  const int64_t head_dim = model_args.head_dim();
+  if (head_dim == 0 ||
+      (!is_mla_model_type(model_args.model_type()) &&
+       model_args.n_heads() != 0 &&
+       head_dim == model_args.hidden_size() / model_args.n_heads())) {
+    model_config.attr(/*key=*/"pop")(/*key=*/"head_dim");
+  }
   model_config.attr(/*key=*/"pop")(/*key=*/"max_concurrent_prefills_per_dp");
   model_config["dtype"] = options_.dtype().toScalarType();
   model_config["model_path"] = context.get_model_path();

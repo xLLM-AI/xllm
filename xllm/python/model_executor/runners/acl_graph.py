@@ -84,7 +84,6 @@ class StaticGraphAttentionMetadata:
     mega_moe_token_mask: torch.Tensor | None = None
     is_mixed: bool = False
     is_dummy: bool = False
-    max_query_len: int = 1
     is_causal: bool = True
     num_requests: int = 0
     local_slot_mapping: torch.Tensor | None = None

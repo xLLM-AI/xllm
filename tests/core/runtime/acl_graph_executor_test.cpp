@@ -43,7 +43,6 @@ limitations under the License.
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/storage/kv_cache_tensors.h"
 #include "core/layers/common/attention_metadata.h"
-#include "core/layers/npu_torch/qwen3_next_attention.h"
 #include "core/layers/npu_torch/tests_utils.h"
 #include "core/runtime/acl_graph_executor_impl.h"
 #include "core/runtime/acl_graph_persistent_param.h"
@@ -119,52 +118,6 @@ TEST(DeepseekV4MetadataInputTest, PreservesMatchingTargetBlockTables) {
   EXPECT_EQ(input_params.multi_block_tables[0].item<int32_t>(), 10);
   EXPECT_EQ(input_params.multi_block_tables[1].item<int32_t>(), 20);
   EXPECT_EQ(input_params.multi_block_tables[2].item<int32_t>(), 30);
-}
-
-TEST(Qwen35FiaRoutingTest, UsesExactModelTypeWhitelist) {
-  const std::vector<std::string> supported_model_types = {
-      "qwen3_5",
-      "qwen3_5_text",
-      "qwen3_5_moe",
-      "qwen3_5_moe_text",
-      "qwen3_5_mtp",
-      "qwen3_5_moe_mtp",
-  };
-  for (const std::string& model_type : supported_model_types) {
-    EXPECT_TRUE(layer::is_qwen3_5_model_type(model_type)) << model_type;
-  }
-
-  const std::vector<std::string> unsupported_model_types = {
-      "",
-      "qwen3_next",
-      "qwen3_5_future",
-      "qwen3_50",
-  };
-  for (const std::string& model_type : unsupported_model_types) {
-    EXPECT_FALSE(layer::is_qwen3_5_model_type(model_type)) << model_type;
-  }
-}
-
-TEST(Qwen35FiaRoutingTest, UsesExplicitOptionDespiteConflictingGlobalConfig) {
-  ExecutionConfig& execution_config = ExecutionConfig::get_instance();
-  const bool original_enable_fia_decode = execution_config.enable_fia_decode();
-  ScopeGuard restore_config([&]() {
-    execution_config.enable_fia_decode(original_enable_fia_decode);
-  });
-  for (const bool enabled : {false, true}) {
-    SCOPED_TRACE(enabled);
-    execution_config.enable_fia_decode(!enabled);
-    for (const std::string model_type : {"qwen3_5_text",
-                                         "qwen3_5_moe_text",
-                                         "qwen3_5_mtp",
-                                         "qwen3_5_moe_mtp"}) {
-      EXPECT_EQ(layer::should_enable_qwen3_5_fia_decode(model_type, enabled),
-                enabled)
-          << model_type;
-    }
-    EXPECT_FALSE(
-        layer::should_enable_qwen3_5_fia_decode("qwen3_next", enabled));
-  }
 }
 
 namespace {

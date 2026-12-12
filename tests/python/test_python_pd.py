@@ -107,7 +107,7 @@ def test_pd_kpool_decode_uses_transferred_history(prompt_length: int, graph_mode
         cfg.index_kpool,
     )
     target = _IndexHistory(source.cache.clone(), source.kpool_tail.clone(), source.block_table)
-    layer = Attention(2, 1, 4, 0.5, 0, 0)
+    layer = Attention(2, 1, 0)
 
     def _select(history: _IndexHistory, step: int) -> torch.Tensor:
         position = torch.tensor([prompt_length + step])
@@ -123,7 +123,6 @@ def test_pd_kpool_decode_uses_transferred_history(prompt_length: int, graph_mode
                 hidden[:, prompt_length + step : prompt_length + step + 1],
                 queries[:, step : step + 1].reshape(1, -1),
                 position,
-                torch.ones(1, 1, dtype=torch.bool),
                 history.context(position, prompt_length + step + 1),
                 layer,
                 history,

@@ -24,6 +24,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from xllm_kernel.ops.attention.dsv4 import sparse_window_attention
 
 from tests.python._engram_reference import _tiny_engram_hash_state
 from tests.python.model_config_test_utils import split_parallel_config
@@ -37,7 +38,6 @@ from xllm.python.attention.csa2_attention import (
     _cache_slots,
     _indexer_score,
     _select_candidate_blocks,
-    _window_visible_idxs,
     apply_interleaved_rope,
 )
 from xllm.python.attention.dsa_metadata import (
@@ -859,14 +859,10 @@ def test_build_deepseek_v41_cache_config() -> None:
     )
     assert [(g.cache_type, g.ratio, g.block_size) for g in unsorted] == expected_groups
 
-    def entries(layer_id: int) -> list[tuple[int, int, int]]:
-        return [(c.cache_type, c.ratio, c.group_id) for c in caches_info[layer_id]]
-
-    swa = (DSA_CACHE_SLIDING_WINDOW, 1, 0)
-    assert entries(0) == [swa]
-    assert entries(3) == [swa]
-    assert entries(2) == [(DSA_CACHE_TOKEN, 2, 2), (DSA_CACHE_TOKEN, 2, 2), swa, swa, swa]
-    assert entries(4) == [(DSA_CACHE_TOKEN, 1, 1), (DSA_CACHE_TOKEN, 1, 1), swa]
+    assert caches_info[0] == [0]
+    assert caches_info[3] == [0]
+    assert caches_info[2] == [2, 2, 0, 0, 0]
+    assert caches_info[4] == [1, 1, 0]
 
 
 _TOKEN_BLOCK_SIZE = 128
@@ -890,9 +886,6 @@ def _make_csa2_backend(
         compress_ratios=list(cfg.compress_ratios),
         n_layers=cfg.n_layers,
         index_topk=cfg.index_topk,
-        index_n_heads=cfg.index_n_heads,
-        index_head_dim=cfg.index_head_dim,
-        rope_head_dim=cfg.qk_rope_head_dim,
         kv_source_layer_ids=list(cfg.kv_source_layer_ids),
         index_source_layer_ids=list(cfg.index_source_layer_ids),
         candidate_source_layer_id=cfg.candidate_source_layer_id,
@@ -1086,8 +1079,6 @@ def test_compressor_math() -> None:
             kv_seq_lens=[kv_len],
             q_seq_lens=[q_len],
             positions=torch.arange(start, start + q_len, dtype=torch.int64),
-            is_prefill=False,
-            is_chunked_prefill=True,
         )
 
     def expected_key_row(latent: torch.Tensor, position: int) -> torch.Tensor:
@@ -1184,7 +1175,7 @@ def test_indexer_scoring() -> None:
     lm = _make_forward_lm(torch.float32, seed=22)
     layer = lm.model.layers[2].self_attn
     x = torch.randn(4, lm.cfg.hidden_size)
-    scale = layer.indexer.head_dim**-0.5 * layer.indexer.n_heads**-0.5
+    scale = layer.cfg.index_head_dim**-0.5 * layer.indexer.n_heads**-0.5
     assert torch.allclose(layer.indexer_weights(x), layer.indexer.weights_proj(x) * scale)
 
     score_pool = torch.tensor(
@@ -1217,11 +1208,10 @@ def test_indexer_causal_visibility_and_candidate_pool() -> None:
         cos_sin_cache=cos_sin,
     )
     topk = backend._run_indexer(layer2, ctx, None, [q_len], torch.tensor([ctx_len], dtype=torch.int64), shared)
-    offset = cfg.sliding_window + q_len
     for query in range(q_len):
         visible = (query + 1) // 2
         picks = topk[0, query]
-        valid = picks[picks >= 0] - offset
+        valid = picks[picks >= 0]
         assert ((valid >= 0) & (valid < visible)).all()
         assert valid.numel() == min(cfg.index_topk, visible)
     assert shared.candidates is None
@@ -1252,34 +1242,27 @@ def test_indexer_causal_visibility_and_candidate_pool() -> None:
     )
     topk5 = backend._run_indexer(layer5, ctx_late, None, [1], torch.tensor([ctx_len], dtype=torch.int64), shared5)
     picks = topk5[0, 0]
-    assert (picks[picks >= 0] - (cfg.sliding_window + 1)).tolist() == [1, 3, 4, 6]
+    assert picks[picks >= 0].tolist() == [1, 3, 4, 6]
 
     backend.index_topk = 512
     topk_wide = backend._run_indexer(layer5, ctx_late, None, [1], torch.tensor([ctx_len], dtype=torch.int64), shared5)
     picks_wide = topk_wide[0, 0]
     assert picks_wide.numel() == ctx_len
-    assert (picks_wide[picks_wide >= 0] - (cfg.sliding_window + 1)).tolist() == [1, 3, 4, 6]
+    assert picks_wide[picks_wide >= 0].tolist() == [1, 3, 4, 6]
     assert (picks_wide == -1).sum().item() == ctx_len - 4
 
 
 def test_swa_window_lower_bound_is_per_query() -> None:
-    cases = [
-        (8, 0, 9),
-        (2, 5, 3),
-        (128, 200, 2),
-        (8, 0, 8),
-    ]
-    for win, prev_ctx, q_len in cases:
-        ring_pos = (prev_ctx - win) + torch.arange(win, dtype=torch.int64)
-        positions_seq = prev_ctx + torch.arange(q_len, dtype=torch.int64)
-        col_pos = torch.cat((ring_pos, positions_seq), dim=0)
-        idxs = _window_visible_idxs(positions_seq, col_pos, win)
-        for i in range(q_len):
-            p = prev_ctx + i
-            picked = idxs[i][idxs[i] >= 0]
-            got = col_pos[picked].tolist()
-            expected = list(range(max(p - win + 1, 0), p + 1))
-            assert got == expected, f"win={win} prev_ctx={prev_ctx} q_len={q_len} query={i}: {got} != {expected}"
+    query_positions = torch.arange(3, 7)
+    key_positions = torch.arange(1, 7)
+    query = torch.zeros(4, 1, 1)
+    output = torch.empty_like(query)
+
+    sparse_window_attention(
+        query, key_positions[:, None].float().split((2, 4)), torch.tensor(3), None, None, out=output
+    )
+
+    torch.testing.assert_close(output.flatten(), query_positions.float() - 0.5)
 
 
 @npu_only
@@ -1400,11 +1383,10 @@ def test_forward_smoke_and_prefill_decode_consistency() -> None:
 
     shared = harness.backend._v41_shared
     topk5 = shared.topk_idxs
-    compress_offset = cfg.sliding_window + prompt_len
     for seq in range(n_seqs):
         pool = shared.candidates[seq]
         for query in range(prompt_len):
-            valid = topk5[seq, query] - compress_offset
+            valid = topk5[seq, query]
             for value in valid[valid >= 0].tolist():
                 assert pool[query, value]
 
@@ -1455,7 +1437,6 @@ def test_engram_layout_prime_buckets() -> None:
         num_embeddings=[384006168, 384016682],
         max_ngram_size=3,
         n_heads=2,
-        head_dim=32,
         vocab_size=64,
         compressed_vocab_size=16,
         pad_token_id=0,
@@ -1538,7 +1519,6 @@ def test_engram_gate_quarot_unrotation() -> None:
         num_embeddings=[290],
         max_ngram_size=3,
         n_heads=2,
-        head_dim=32,
         vocab_size=64,
         compressed_vocab_size=16,
         pad_token_id=0,
@@ -1558,6 +1538,7 @@ def test_engram_gate_quarot_unrotation() -> None:
             tp_rank=0,
             dtype=torch.bfloat16,
             device=torch.device("cpu"),
+            embedding_dim=32,
             storage=ENGRAM_STORAGE_INT8,
             gate_unrotate=gate_unrotate,
         )
@@ -1567,11 +1548,11 @@ def test_engram_gate_quarot_unrotation() -> None:
             eng.k_weight.copy_(torch.randn(hc_mult, dim, generator=g).bfloat16())
         return eng
 
+    plain = make(None)
     t, n_hash_cols = 7, layout.n_hash_cols
-    staged = torch.randn(t, n_hash_cols, layout.head_dim, generator=g).bfloat16()
+    staged = torch.randn(t, n_hash_cols, plain.embed_tokens.weight.size(-1), generator=g).bfloat16()
     hidden = torch.randn(t, hc_mult, dim, generator=g).bfloat16()
 
-    plain = make(None)
     plain._staged_rows = staged
     out_plain = plain(hidden, torch.zeros(t, n_hash_cols, dtype=torch.int64))
     assert torch.equal(out_plain, _quarot_gate_reference(plain, hidden, staged, None))
@@ -1671,7 +1652,7 @@ def test_engram_prefill_populates_cache_and_stages_embeddings() -> None:
     cache = cast("torch.Tensor", state._cache)
     swa = cast("torch.Tensor", harness.layer_caches[0].swa)
     assert cache.numel() == swa.numel() // cfg.head_dim
-    torch.testing.assert_close(cache[:prompt_len], expected)
+    torch.testing.assert_close(cache.view(-1)[:prompt_len], expected)
     assert lm.model.layers[1].engram._staged_rows.shape[0] == prompt_len
 
 
@@ -1682,7 +1663,7 @@ def test_engram_cached_long_chunk_preserves_history(ring_blocks: int, full_table
     reference = _tiny_engram_hash_state()
     block_size, prefix_len, chunk_len = 8, 19, 21
     capacity = ring_blocks * block_size
-    state._cache = torch.zeros(capacity, dtype=torch.int32)
+    state.ensure_cache(torch.zeros(ring_blocks, block_size, 1))
     ids = torch.randint(1, 64, (prefix_len + chunk_len,), generator=torch.Generator().manual_seed(311))
     positions = torch.arange(ids.numel())
     table_columns = (ids.numel() + block_size - 1) // block_size if full_table else ring_blocks
@@ -1696,7 +1677,6 @@ def test_engram_cached_long_chunk_preserves_history(ring_blocks: int, full_table
         dead[:prefix_len],
         (positions[:prefix_len] % capacity).to(torch.int32),
         table,
-        block_size,
     )
     actual = state(
         ids[prefix_len:],
@@ -1705,9 +1685,8 @@ def test_engram_cached_long_chunk_preserves_history(ring_blocks: int, full_table
         dead[prefix_len:],
         (positions[prefix_len:] % capacity).to(torch.int32),
         table,
-        block_size,
     )
-    expected = reference(ids, positions, torch.tensor([0, ids.numel()]), dead, None, None, 0)
+    expected = reference(ids, positions, torch.tensor([0, ids.numel()]), dead, None, None)
     torch.testing.assert_close(actual, expected[prefix_len:])
 
 
@@ -1732,8 +1711,6 @@ def test_swa_cached_long_chunk_preserves_history(monkeypatch: pytest.MonkeyPatch
         kv_seq_lens=[prefix_len + chunk_len],
         q_seq_lens=[chunk_len],
         positions=positions,
-        is_prefill=False,
-        is_chunked_prefill=True,
     )
     monkeypatch.setattr(
         csa2_attention_module,
@@ -1779,8 +1756,6 @@ def test_csa2_sink_normalizer_follows_loaded_flag(monkeypatch: pytest.MonkeyPatc
         kv_seq_lens=[prefix_len + chunk_len],
         q_seq_lens=[chunk_len],
         positions=torch.arange(prefix_len, prefix_len + chunk_len),
-        is_prefill=False,
-        is_chunked_prefill=True,
     )
     monkeypatch.setattr(
         csa2_attention_module,
@@ -1828,8 +1803,6 @@ def test_compressor_cached_long_chunk_preserves_partial_group() -> None:
             kv_seq_lens=[end],
             q_seq_lens=[x.shape[0]],
             positions=positions,
-            is_prefill=False,
-            is_chunked_prefill=True,
         )
         ctx = Csa2LayerContext(
             x=x, qr=torch.zeros(x.shape[0], cfg.q_lora_rank), positions=positions, cos_sin_cache=cos_sin
@@ -1980,8 +1953,6 @@ def test_compressor_mixed_padding_preserves_live_rows(ctx_lens: list[int]) -> No
         kv_seq_lens=ctx_lens,
         q_seq_lens=[1, 1],
         positions=positions,
-        is_prefill=False,
-        is_chunked_prefill=True,
     )
     ctx = Csa2LayerContext(
         x=torch.randn(2, cfg.hidden_size),
@@ -1992,7 +1963,7 @@ def test_compressor_mixed_padding_preserves_live_rows(ctx_lens: list[int]) -> No
     before = {
         name: getattr(caches[2], name).clone() for name in ("key", "index", "compress_kv_state", "compress_score_state")
     }
-    backend._run_compressor(layer, ctx, dsa, caches[2], mapping, [1, 1], dsa.seq_lens, CSA2SharedRuntime())
+    backend._run_compressor(layer, ctx, dsa, caches[2], mapping, [1, 1], dsa.actual_seq_lengths_kv, CSA2SharedRuntime())
     kv, scores = layer.compress_kv_score(ctx.x)
     for seq, length in enumerate(ctx_lens):
         if length == 0:
@@ -2072,8 +2043,6 @@ def test_graph_tables_preserve_logical_swa_and_token_capacity(max_model_len: int
             positions=torch.tensor([length - 1, length - 1]),
             enable_graph=True,
             graph_block_table_capacity_cols=columns,
-            is_prefill=False,
-            is_chunked_prefill=False,
         )
         positions = torch.arange(max(0, length - window), length)
         for seq in range(2):
@@ -2146,8 +2115,6 @@ def test_swa_first_prefill_ignores_unwritten_cache_rows(monkeypatch: pytest.Monk
         kv_seq_lens=[length],
         q_seq_lens=[length],
         positions=torch.arange(length),
-        is_prefill=True,
-        is_chunked_prefill=False,
     )
     monkeypatch.setattr(
         csa2_attention_module,
@@ -2185,8 +2152,6 @@ def test_compressed_attention_ignores_uncommitted_capacity(poison: float) -> Non
         kv_seq_lens=[length],
         q_seq_lens=[length],
         positions=torch.arange(length),
-        is_prefill=True,
-        is_chunked_prefill=False,
     )
     dsa.is_acl_graph = True
     dsa.graph_token_capacity = 8
@@ -2242,7 +2207,7 @@ def test_empty_dp_attention_has_no_history_or_cache_writes(
         dsa_graph_token_capacity=8,
     )
     dsa = backend._build_dsa_metadata_for_forward(metadata)
-    assert dsa.seq_lens.tolist() == [0] * rows
+    assert dsa.actual_seq_lengths_kv.tolist() == [0] * rows
     assert dsa.seq_lens_q.tolist() == [1] * rows
     assert dsa.start_pos.tolist() == [-1] * rows
     for layer_slots in dsa.slot_mappings:
@@ -2271,7 +2236,7 @@ def test_empty_dp_attention_has_no_history_or_cache_writes(
 def test_engram_cache_reuses_resolved_token_ids() -> None:
     state = _tiny_engram_hash_state()
     reference = _tiny_engram_hash_state()
-    state._cache = torch.zeros(8, dtype=torch.int32)
+    state.ensure_cache(torch.zeros(1, 8, 1))
     ids = torch.tensor([-1, 7, state.token_map.numel() + 1])
     positions = torch.arange(ids.numel())
     dead = torch.tensor([True, False, True])
@@ -2283,8 +2248,9 @@ def test_engram_cache_reuses_resolved_token_ids() -> None:
         dead,
         positions.to(torch.int32),
         torch.tensor([[0]], dtype=torch.int32),
-        8,
     )
-    expected = reference(ids, positions, boundaries, dead, None, None, 0)
+    expected = reference(ids, positions, boundaries, dead, None, None)
     torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(state._cache[:3], torch.tensor([-1, int(state.token_map[7]), -1], dtype=torch.int32))
+    torch.testing.assert_close(
+        state._cache.view(-1)[:3], torch.tensor([-1, int(state.token_map[7]), -1], dtype=torch.int32)
+    )

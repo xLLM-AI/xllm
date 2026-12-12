@@ -104,8 +104,8 @@ def _projection() -> torch.Tensor:
 
 
 def _make_slot(batch: int, rows: int, device: torch.device, *, packed: bool) -> _Slot:
-    query_ends = list(range(1, rows + 1)) if packed else list(range(_WIDTH, rows + 1, _WIDTH))
-    sequences = len(query_ends)
+    query_ends = list(range(0, rows + 1, 1 if packed else _WIDTH))
+    sequences = len(query_ends) - 1
     key = torch.zeros(1 + batch * 3, _PAGE, 1, _LATENT, dtype=torch.bfloat16, device=device)
     value = torch.zeros(1 + batch * 3, _PAGE, 1, _ROPE, dtype=torch.bfloat16, device=device)
     caches = [
@@ -115,7 +115,7 @@ def _make_slot(batch: int, rows: int, device: torch.device, *, packed: bool) -> 
             index=torch.zeros(1 + batch * 3, _PAGE, 1, 128, dtype=key.dtype, device=device),
         )
     ]
-    backend = NpuPagedAttentionBackend(_HEADS, 1, _LATENT, _SCALE, 0, True, device, key.dtype)
+    backend = NpuPagedAttentionBackend(_HEADS, 1, True, device, key.dtype, mla_scale=(_LATENT + _ROPE) ** -0.5)
     backend.bind_kv_caches(caches)
     metadata = SimpleNamespace(
         q_seq_lens=torch.full((sequences,), 1 if packed else _WIDTH, dtype=torch.int32, device=device),
@@ -195,7 +195,6 @@ def _attend(slot: _Slot) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             None,
             SimpleNamespace(layer_id=0, qk_rope_head_dim=_ROPE),
             topk=slot.topk,
-            cache_is_preprocessed=True,
         )
         logits = output.float().flatten(1).matmul(slot.projection)
         return output, logits, logits.argmax(dim=-1)

@@ -142,7 +142,7 @@ void update_chunked_prefill_plan_info(const AttentionMetadata& attn_meta,
   const int64_t batch_size = attn_meta.paged_kv_last_page_len.size(/*dim=*/0);
   torch::Tensor qo_indptr_host;
   if (has_query_offsets) {
-    qo_indptr_host = attn_meta.qo_indptr.value().cpu();
+    qo_indptr_host = attn_meta.q_cu_seq_lens.cpu();
   } else {
     qo_indptr_host = get_cache_buffer(batch_size + 1, /*device=*/torch::kCPU);
   }

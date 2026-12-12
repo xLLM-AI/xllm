@@ -102,11 +102,10 @@ class Glm5NextMtpDecoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         position_ids: torch.Tensor,
-        attention_mask: torch.Tensor,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
-        hidden_states, _ = self.self_attn(hidden_states, position_ids, attention_mask)
+        hidden_states, _ = self.self_attn(hidden_states, position_ids)
         # MLA attention returns [B*S, D] (2D); reshape back to [B, S, D] to
         # match residual — parity with Glm5NextDecoderLayer.forward.
         if hidden_states.dim() == 2:
@@ -196,14 +195,7 @@ class Glm5NextMtpModel(nn.Module):
         )
         hidden_states = self.eh_proj(eh)
 
-        batch_size, seq_len = hidden_states.shape[:2]
-        attention_mask = torch.ones(
-            batch_size,
-            seq_len,
-            dtype=torch.bool,
-            device=hidden_states.device,
-        )
-        hidden_states = self.layers[0](hidden_states, position_ids, attention_mask)
+        hidden_states = self.layers[0](hidden_states, position_ids)
         record_layer_event(0)
         hidden_states = self.norm(hidden_states)
         return hidden_states.view(-1, self.cfg.hidden_size)

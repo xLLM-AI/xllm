@@ -506,7 +506,7 @@ DeepseekV4AttentionImpl::forward(
              swa_cache,
              ori_block_table,
              ori_context_lens,
-             attn_metadata.max_seq_len,
+             attn_metadata.max_seq_len(),
              sliding_window_ > 0 ? sliding_window_ : 1,
              scale_,
              attn_sink_loaded_ ? std::optional<torch::Tensor>(attn_sink_)

@@ -47,7 +47,6 @@ from xllm_kernel.ops.attention.gdn import (
     fused_sigmoid_gating_delta_rule_update,
 )
 from xllm_kernel.ops.attention.kda import OPERATIONS as KDA_OPERATIONS, causal_conv1d_update_v2
-from xllm_kernel.ops.attention import dsa, mla
 from xllm_kernel.ops.attention.dsa import indexer
 from xllm_kernel.ops.attention.mla import mla_preprocess_v2
 from xllm_kernel.ops.moe import mega
@@ -63,7 +62,7 @@ from xllm_kernel.ops.kv_cache import convert_xqa_pages, reshape_paged_cache, wri
 from xllm_kernel.ops.quantization import quantize_query_fp8
 from xllm_kernel.ops.positional_encoding import partial_rotary_embedding
 catalog = {operation.contract.operation: operation for operation in load_operations()}
-for family in (indexer, dsa, mla, mega):
+for family in (indexer, mega):
     for operation in family.CANN_OPERATIONS:
         assert catalog[operation.contract.operation] is operation
         assert operation.prepared is None
@@ -113,7 +112,6 @@ for name, mutates, aliases in (
     ("sparse_attn_sharedkv", (), False),
     ("sparse_attn_sharedkv_metadata", (), False),
     ("sparse_flash_attention_lse", (), False),
-    ("sparse_flash_attention_lse_out", ("attention_output",), True),
     ("quant_lightning_indexer", (), False),
     ("quant_lightning_indexer_metadata", (), False),
     ("scatter_nd_update", ("value",), False),
@@ -220,7 +218,6 @@ def test_fused_attention_prepares_optional_split_rope_and_preserves_graph_buffer
         plan = registry.prepare(FUSED_ATTENTION_OPERATION.contract, device="npu", execution_mode="aclgraph")
         monkeypatch.setattr(FUSED_ATTENTION_OPERATION, "prepared", plan)
         fia = get_fused_attention()
-        assert fia.run is v1.default and fia.out is v1.out and fia.workspace is workspace_v1
         if not has_split_rope:
             assert fia.with_separate_rope is None
             return
@@ -236,13 +233,13 @@ def test_fused_attention_prepares_optional_split_rope_and_preserves_graph_buffer
             query,
             query,
             actual_seq_lengths_kv=lengths,
-            num_heads=1,
             scale=0.25,
             softmax_lse_flag=False,
             workspace=workspace,
             out=out,
         )
         kwargs = v2.out.call_args.kwargs
+        assert kwargs["input_layout"] == "TND"
         assert kwargs["actual_seq_kvlen"] is lengths
         assert kwargs["workspace"] is workspace and kwargs["out"] is out
         assert kwargs["num_query_heads"] == 1 and kwargs["softmax_scale"] == 0.25

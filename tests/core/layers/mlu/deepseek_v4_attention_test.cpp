@@ -27,6 +27,7 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
+#include "core/framework/model/model_input_types.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/util/utils.h"
 #include "framework/model/model_args.h"
@@ -787,18 +788,20 @@ class DeepseekV4AttentionTest : public ::testing::Test {
   AttentionMetadata make_attention_metadata(
       const std::shared_ptr<DSAMetadata>& dsa,
       BatchForwardType phase) const {
-    AttentionMetadata attn_metadata;
+    AttentionMetadata attn_metadata(
+        AttentionHostInput{
+            .q_cu_seq_lens =
+                util::tensor_to_vector<int32_t>(dsa->q_cu_seq_lens.cpu()),
+            .kv_seq_lens =
+                util::tensor_to_vector<int32_t>(dsa->kv_seq_lens.cpu()),
+        },
+        dsa->q_cu_seq_lens,
+        dsa->kv_cu_seq_lens);
     attn_metadata.use_ragged_kv_ = phase.is_prefill();
     attn_metadata.use_paged_prefill_ =
         phase.is_chunked_prefill() || phase.is_mixed();
-    attn_metadata.q_cu_seq_lens = dsa->q_cu_seq_lens;
-    attn_metadata.kv_cu_seq_lens = dsa->kv_cu_seq_lens;
     attn_metadata.q_seq_lens = dsa->q_seq_lens;
     attn_metadata.kv_seq_lens = dsa->kv_seq_lens;
-    attn_metadata.set_query_lengths(
-        util::tensor_to_vector<int32_t>(dsa->q_seq_lens.cpu()));
-    attn_metadata.max_seq_len = dsa->kv_seq_lens.max().item<int64_t>();
-    attn_metadata.total_kv_len = dsa->kv_seq_lens.sum().item<int64_t>();
     attn_metadata.compute_dtype = "float";
     attn_metadata.dsa_metadata = dsa;
     return attn_metadata;

@@ -293,18 +293,15 @@ TEST(DFlashInputPaddingTest,
           is_decode ? std::vector<int32_t>{1, 1} : std::vector<int32_t>{0, 0};
 
       worker.prepare_dummy(input);
-      const auto metadata = layer::AttentionMetadataBuilder::build(
-          input.input_params, /*enable_mla=*/false);
+      const auto metadata =
+          layer::AttentionMetadataBuilder::build(input.input_params);
       EXPECT_EQ(input.input_params.meta.num_sequences, 0);
       EXPECT_EQ(input.token_ids.numel(), 8);
       EXPECT_TRUE(torch::all(metadata.slot_mapping == -1).item<bool>());
       if (is_decode) {
-        EXPECT_FALSE(metadata.is_prefill() || metadata.is_chunked_prefill());
         ASSERT_TRUE(metadata.block_table.defined());
         EXPECT_EQ(metadata.block_table.size(/*dim=*/0), 1);
-        EXPECT_EQ(metadata.kv_seq_lens_host_vec, (std::vector<int64_t>{8}));
-      } else {
-        EXPECT_TRUE(metadata.is_chunked_prefill());
+        EXPECT_EQ(metadata.npu_kv_lengths(), (std::vector<int64_t>{8}));
       }
     }
   };

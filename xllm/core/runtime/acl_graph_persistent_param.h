@@ -15,10 +15,10 @@ limitations under the License.
 
 #pragma once
 
-#include <acl/acl.h>
 #include <torch/types.h>
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -26,38 +26,16 @@ limitations under the License.
 
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_params.h"
-#include "core/kernels/npu/paged_attention_tiling_layout.h"
+#include "core/kernels/npu/paged_attention_plan.h"
 #include "core/runtime/options.h"
-
-// Forward declarations for ATB
-namespace atb {
-class Context;
-class Operation;
-namespace customize {
-struct TilingBufferInfo;
-}
-}  // namespace atb
 
 namespace xllm::npu {
 
-// One extra entry covers a speculative token crossing a block boundary.
 int64_t decode_block_table_capacity(int64_t max_position_embeddings,
                                     int64_t block_size);
 
 int32_t get_mla_capture_kv_seq_len_bucket(const ModelParams& params,
                                           const runtime::Options& options);
-
-struct PagedAttentionPlanDescriptor {
-  std::vector<uint32_t> normalized_tiling;
-  uint64_t workspace_size = 0;
-  kernel::npu::PagedAttentionTilingLayout layout;
-};
-
-inline bool operator==(const PagedAttentionPlanDescriptor& lhs,
-                       const PagedAttentionPlanDescriptor& rhs) {
-  return lhs.workspace_size == rhs.workspace_size && lhs.layout == rhs.layout &&
-         lhs.normalized_tiling == rhs.normalized_tiling;
-}
 
 // Helper class to hold persistent parameters for graph execution
 // Multiple AclGraph instances can share the same GraphPersistentParam object
@@ -113,14 +91,13 @@ class GraphPersistentParam final {
     return persistent_positions_;
   }
   const runtime::Options& options() const;
-  bool uses_fia_decode(int32_t query_width) const;
-  const torch::Tensor& tiling_data() const { return tiling_data_; }
-  std::optional<PagedAttentionPlanDescriptor> paged_attention_plan_descriptor(
-      int64_t num_rows) const;
-  std::optional<PagedAttentionPlanDescriptor> classify_paged_decode_plan(
-      const torch::Tensor& k_cache,
-      const torch::Tensor& v_cache,
-      const ModelParams& params);
+  bool uses_fia_decode(const ModelParams& params) const;
+  std::shared_ptr<kernel::npu::PagedAttentionTiling>
+  clone_paged_attention_tiling() const;
+  std::optional<kernel::npu::PagedAttentionPlanDescriptor>
+  classify_paged_decode_plan(const torch::Tensor& k_cache,
+                             const torch::Tensor& v_cache,
+                             const ModelParams& params);
   torch::Tensor hidden_states(uint32_t actual_tokens = 0) const {
     if (actual_tokens > 0) {
       return hidden_states_.slice(
@@ -146,19 +123,8 @@ class GraphPersistentParam final {
   void set_aux_hidden_states(const torch::Tensor& value);
 
  private:
-  // Initialize ATB context and custom paged attention operation.
-  void initialize_paged_attention_plan_context(const torch::Device& device);
-
   int64_t update_eplb_decode_token_mask(const ModelParams& input_params,
                                         uint32_t padded_num_tokens);
-
-  void plan_paged_attention_tiling(const torch::Tensor& k_cache,
-                                   const torch::Tensor& v_cache,
-                                   const torch::Tensor& block_tables,
-                                   const torch::Tensor& kv_seq_lens,
-                                   const std::vector<int32_t>& host_kv_seq_lens,
-                                   int64_t num_tokens,
-                                   bool copy_to_device = true);
 
   const ModelArgs& args_;
   const torch::Device& device_;
@@ -174,12 +140,6 @@ class GraphPersistentParam final {
   torch::Tensor persistent_block_tables_;
   torch::Tensor persistent_new_cache_slots_default_;
   torch::Tensor persistent_block_tables_default_;
-  // When q_seq_lens contains values greater than 1(chunked prefill mode or
-  // speculative decode mode), the mask needs to be passed to the attention
-  // operation
-  torch::Tensor persistent_mask_;
-  torch::Tensor persistent_mask_zero_template_;
-  torch::Tensor persistent_mask_fill_template_;
   torch::Tensor hidden_states_;
 
   torch::Tensor q_seq_lens_;
@@ -192,7 +152,6 @@ class GraphPersistentParam final {
 
   // for deepseekv3.2
   torch::Tensor q_cu_seq_lens_;
-  torch::Tensor q_cu_seq_lens_default_;
 
   // for mtp model
   torch::Tensor persistent_embedding_;
@@ -203,26 +162,11 @@ class GraphPersistentParam final {
   // ModelOutput fields
   torch::Tensor aux_hidden_states_;
 
-  // ATB context and operation for paged attention plan
-  atb::Context* context_for_plan_;
-  atb::Operation* custom_pa_op_for_plan_;
-  atb::Operation* grouped_pa_op_for_plan_ = nullptr;
-  std::unordered_map<int32_t, torch::Tensor> grouped_decode_masks_;
-  aclrtStream stream_for_plan_;
-
-  // Persistent paged attention tiling tensor on device
-  torch::Tensor tiling_data_;
-  std::vector<uint32_t> paged_attention_tiling_template_;
-  uint64_t paged_attention_plan_workspace_size_ = 0;
   std::mutex paged_attention_plan_mutex_;
-
-  // Cached attention parameters
-  int32_t num_head_;
-  int32_t head_dim_;
+  std::unique_ptr<kernel::npu::PagedAttentionPlan> paged_attention_plan_;
 
   // Flag indicating whether the model uses hybrid linear attention
   // (e.g., Qwen3.5/Next with gated delta net layers)
-  bool is_hybrid_linear_attention_;
   const bool supports_fia_decode_;
   // Flag indicating whether MLA graph capture uses KV length bucketing.
   bool supports_mla_graph_kv_bucketing_;

@@ -57,9 +57,7 @@ def _make_backend() -> SfaDcpAttentionBackend:
     return SfaDcpAttentionBackend(
         num_heads=8,
         num_kv_heads=1,
-        head_dim=256,
-        scale=0.1,
-        sliding_window=0,
+        mla_scale=256**-0.5,
         device=torch.device("cpu"),
         dtype=torch.bfloat16,
         dcp_group=_FakeDcpGroup(),
@@ -92,8 +90,8 @@ def _prepared_metadata() -> SimpleNamespace:
         block_table=torch.tensor([[0, 1]] * 4, dtype=torch.int32),
         kv_seq_lens=torch.tensor([128, 129, 512, 513], dtype=torch.int32),
         kv_seq_lens_host_values=[128, 129, 512, 513],
-        q_cu_seq_lens=torch.arange(1, 5, dtype=torch.int32),
-        q_cu_seq_lens_host_values=[1, 2, 3, 4],
+        q_cu_seq_lens=torch.arange(5, dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 1, 2, 3, 4],
         q_seq_lens=torch.ones(4, dtype=torch.int32),
         has_kv_shard=False,
         is_prefill=False,
@@ -159,7 +157,6 @@ def test_prepared_dcp_uses_live_device_lengths_and_slots(
         first_context = backend._sfa_metadata.dcp_context
         assert first_context.seq_lens.tolist() == [128, 128, 128, 129]
         assert first_context.slot_mapping.tolist() == [127, -1, -1, 128]
-        assert backend._mla_max_seqlen_k == (1024 if graph_mode else 641)
 
         # MTP advances Device tensors after Prepare; the Host snapshot stays put.
         metadata.kv_seq_lens.copy_(torch.tensor([512, 513, 640, 641], dtype=torch.int32))
@@ -171,7 +168,6 @@ def test_prepared_dcp_uses_live_device_lengths_and_slots(
     assert next_context.seq_lens.tolist() == [128, 129, 256, 256]
     assert next_context.slot_mapping.tolist() == [-1, 128, 255, -1]
     assert backend._mla_actual_seq_kv is metadata.kv_seq_lens
-    assert backend._mla_max_seqlen_k == (1024 if graph_mode else 641)
     if graph_mode:
         assert next_context.seq_lens.data_ptr() == first_context.seq_lens.data_ptr()
         assert next_context.slot_mapping.data_ptr() == first_context.slot_mapping.data_ptr()
@@ -267,7 +263,6 @@ def test_dcp_graph_replay_reuses_isolated_entry_buffers(
                 assert backend._sfa_metadata.dcp_context.seq_lens is context.seq_lens
                 assert backend._expanded_indexer_block_table is indexer
                 assert backend._mla_actual_seq_kv is metadata.kv_seq_lens
-                assert backend._mla_max_seqlen_k == 1024
 
     # The replay hook binds only. Captured operators will refresh the first
     # entry from its changed inputs when the actual graph runs.
@@ -355,7 +350,6 @@ def test_execute_mla_preserves_fused_cache_write(
             key_rope,
             SimpleNamespace(layer_id=0),
             topk=topk,
-            cache_is_preprocessed=cache_is_preprocessed,
         )
 
     assert actual is output
@@ -597,9 +591,7 @@ def test_cp_prefill_writes_global_rows_to_kv2_owners(
     backend = SfaDcpAttentionBackend(
         num_heads=2,
         num_kv_heads=1,
-        head_dim=4,
-        scale=0.5,
-        sliding_window=0,
+        mla_scale=4**-0.5,
         device=torch.device("cpu"),
         dtype=torch.float32,
         dcp_group=SimpleNamespace(size=lambda: 2, rank=lambda: owner),
@@ -630,7 +622,7 @@ def test_cp_prefill_writes_global_rows_to_kv2_owners(
         kv_seq_lens=torch.tensor(kv_lengths, dtype=torch.int32),
         kv_seq_lens_host_values=kv_lengths,
         q_seq_lens=lengths,
-        q_cu_seq_lens=lengths.cumsum(0, dtype=torch.int32),
+        q_cu_seq_lens=torch.cat((lengths.new_zeros(1), lengths.cumsum(0, dtype=torch.int32))),
         is_prefill=False,
         is_chunked_prefill=True,
         has_kv_shard=False,

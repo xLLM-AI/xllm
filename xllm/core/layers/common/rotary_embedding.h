@@ -21,7 +21,6 @@ limitations under the License.
 #include <memory>
 
 #include "attention_metadata.h"
-#include "core/framework/model_context/model_context.h"
 #include "framework/model/model_args.h"
 #include "rotary_embedding_util.h"
 
@@ -37,6 +36,16 @@ class RotaryEmbeddingBase : public torch::nn::Module {
                        const torch::Tensor& cu_query_lens,
                        int64_t max_query_len,
                        bool is_prompt) = 0;
+  void forward(torch::Tensor& input,
+               const torch::Tensor& positions,
+               const AttentionMetadata& metadata,
+               bool is_prompt = false) {
+    forward(input,
+            positions,
+            metadata.q_cu_seq_lens,
+            metadata.max_query_len(),
+            is_prompt);
+  }
   virtual const torch::Tensor& get_sin_cache() const = 0;
   virtual const torch::Tensor& get_cos_cache() const = 0;
   virtual const bool get_interleaved() const = 0;
@@ -49,14 +58,11 @@ class RotaryEmbeddingImpl : public RotaryEmbeddingBase {
                       int64_t rope_theta,
                       bool interleaved,
                       const torch::TensorOptions& options);
-  RotaryEmbeddingImpl(const ModelContext& context);
 
   void forward(torch::Tensor& q,
                torch::Tensor& k,
                const torch::Tensor& positions,
-               const torch::Tensor& cu_query_lens,
-               int64_t max_query_len,
-               bool is_prompt);
+               const AttentionMetadata& attn_metadata);
   // Single tensor forward for MLA architecture
   void forward(torch::Tensor& input,
                const torch::Tensor& positions,
@@ -74,6 +80,12 @@ class RotaryEmbeddingImpl : public RotaryEmbeddingBase {
   const bool get_interleaved() const override { return interleaved_; }
 
  protected:
+  void forward(torch::Tensor& q,
+               torch::Tensor& k,
+               const torch::Tensor& positions,
+               const AttentionMetadata& attn_metadata,
+               bool is_prompt);
+
   bool interleaved_;
   torch::Tensor cos_sin_cache_;
   // Pre-formatted [cos_half, sin_half] cache for CUDA/MUSA/ILU kernels.

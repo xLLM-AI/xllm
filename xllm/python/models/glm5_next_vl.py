@@ -245,12 +245,12 @@ class VisionAttention(nn.Module):
 
     def __init__(self, cfg: Glm5NextVisionConfig) -> None:
         super().__init__()
-        self.head_dim = cfg.hidden_size // cfg.num_heads
+        head_dim = cfg.hidden_size // cfg.num_heads
         assert cfg.num_heads % cfg.tp_size == 0, (
             f"vision num_heads {cfg.num_heads} not divisible by tp_size {cfg.tp_size}"
         )
         self.num_heads_local = cfg.num_heads // cfg.tp_size
-        qkv_out_local = 3 * self.num_heads_local * self.head_dim
+        qkv_out_local = 3 * self.num_heads_local * head_dim
         self.qkv = ColumnParallelLinear(
             cfg.hidden_size,
             qkv_out_local,
@@ -259,13 +259,13 @@ class VisionAttention(nn.Module):
             bias=cfg.attention_bias,
         )
         self.proj = RowParallelLinear(
-            self.num_heads_local * self.head_dim,
+            self.num_heads_local * head_dim,
             cfg.hidden_size,
             cfg.tp_size,
             bias=cfg.attention_bias,
         )
-        self.q_norm = VisionRMSNorm(self.head_dim, eps=cfg.rms_norm_eps)
-        self.k_norm = VisionRMSNorm(self.head_dim, eps=cfg.rms_norm_eps)
+        self.q_norm = VisionRMSNorm(head_dim, eps=cfg.rms_norm_eps)
+        self.k_norm = VisionRMSNorm(head_dim, eps=cfg.rms_norm_eps)
 
     def forward(
         self,
@@ -276,7 +276,7 @@ class VisionAttention(nn.Module):
         seq_length = hidden_states.shape[0]
         # Reshape over the LOCAL heads (num_heads_local); the qkv
         # ColumnParallelLinear emits [seq, 3*num_heads_local*head_dim].
-        qkv = self.qkv(hidden_states).reshape(seq_length, 3, self.num_heads_local, self.head_dim).permute(1, 0, 2, 3)
+        qkv = self.qkv(hidden_states).unflatten(-1, (3, self.num_heads_local, -1)).permute(1, 0, 2, 3)
         query_states, key_states, value_states = qkv.unbind(0)
 
         query_states = self.q_norm(query_states)

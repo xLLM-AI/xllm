@@ -169,7 +169,7 @@ void AttentionImpl::prefill_forward(
 
       // Reuse the host-side total length cached in attention metadata to avoid
       // synchronizing the device cu_seq tensor back to CPU.
-      int64_t total_seqlens = attn_metadata.total_kv_len;
+      int64_t total_seqlens = attn_metadata.total_kv_len();
 
       // Allocate dequantized output tensors
       torch::Tensor key_dequant = torch::zeros(
@@ -202,7 +202,7 @@ void AttentionImpl::prefill_forward(
       dequant_params.key_cache_quant_scale = k_cache_scale;
       dequant_params.value_cache_quant_scale = value_cache_scale_for_dequant;
       dequant_params.context_lengths = attn_metadata.kv_seq_lens;
-      dequant_params.max_context_len = attn_metadata.max_seq_len;
+      dequant_params.max_context_len = attn_metadata.max_seq_len();
       dequant_params.context_seq_offset = std::nullopt;
       dequant_params.block_tables = attn_metadata.block_table;
       dequant_params.quant_mode = 1;  // per-token quantization
@@ -238,7 +238,7 @@ void AttentionImpl::prefill_forward(
                                    /*out_quant_scale=*/std::nullopt,
                                    block_tables,
                                    attn_metadata.max_query_len(),
-                                   attn_metadata.max_seq_len,
+                                   attn_metadata.max_seq_len(),
                                    scale_,
                                    /*is_causal=*/true,
                                    sliding_window_,
@@ -306,7 +306,7 @@ void AttentionImpl::decoder_forward(
                                   /*alibi_slope=*/std::nullopt,
                                   /*mask=*/std::nullopt,
                                   attn_metadata.compute_dtype,
-                                  attn_metadata.max_seq_len,
+                                  attn_metadata.max_seq_len(),
                                   sliding_window_,
                                   scale_,
                                   return_lse,

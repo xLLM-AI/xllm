@@ -64,9 +64,7 @@ void replace_token(torch::Tensor& dst,
 // attention, dropout or GQA. Callers must exclude their own sequence padding.
 torch::Tensor laser_attention(const torch::Tensor& q_bnsd,
                               const torch::Tensor& k_bnsd,
-                              const torch::Tensor& v_bnsd,
-                              double scale_value,
-                              int64_t head_num);
+                              const torch::Tensor& v_bnsd);
 
 at::Tensor quant_matmul(const at::Tensor& x1,
                         const at::Tensor& x2,
@@ -145,58 +143,27 @@ at::Tensor hc_post(const at::Tensor& x,
                    const at::Tensor& post,
                    const at::Tensor& comb);
 
-std::tuple<at::Tensor, at::Tensor> quant_lightning_indexer(
+at::Tensor quant_lightning_indexer(
     const at::Tensor& query,
     const at::Tensor& key,
     const at::Tensor& weights,
     const at::Tensor& query_dequant_scale,
     const at::Tensor& key_dequant_scale,
-    int64_t query_quant_mode,
-    int64_t key_quant_mode,
+    const c10::optional<at::Tensor>& metadata,
     const c10::optional<at::Tensor>& actual_seq_lengths_query,
     const c10::optional<at::Tensor>& actual_seq_lengths_key,
     const c10::optional<at::Tensor>& block_table,
-    const c10::optional<at::Tensor>& metadata,
-    c10::string_view layout_query,
-    c10::string_view layout_key,
     int64_t sparse_count,
-    int64_t sparse_mode,
-    int64_t pre_tokens,
-    int64_t next_tokens,
-    int64_t cmp_ratio,
-    bool return_value);
+    int64_t cmp_ratio);
 
-torch::Tensor lightning_indexer(
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& weights,
-    const c10::optional<torch::Tensor>& query_seq_lengths,
-    const c10::optional<torch::Tensor>& key_seq_lengths,
-    const c10::optional<torch::Tensor>& block_table,
-    c10::string_view layout_query,
-    c10::string_view layout_key,
-    int64_t selected_count,
-    int64_t sparse_mode,
-    int64_t pre_tokens,
-    int64_t next_tokens,
-    bool return_value);
+torch::Tensor lightning_indexer(const torch::Tensor& query,
+                                const torch::Tensor& key,
+                                const torch::Tensor& weights,
+                                const torch::Tensor& query_seq_lengths,
+                                const torch::Tensor& key_seq_lengths,
+                                const torch::Tensor& block_table,
+                                int64_t topk);
 
-torch::Tensor lightning_indexer_out(
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& weights,
-    const c10::optional<torch::Tensor>& query_seq_lengths,
-    const c10::optional<torch::Tensor>& key_seq_lengths,
-    const c10::optional<torch::Tensor>& block_table,
-    c10::string_view layout_query,
-    c10::string_view layout_key,
-    int64_t selected_count,
-    int64_t sparse_mode,
-    int64_t pre_tokens,
-    int64_t next_tokens,
-    bool return_value,
-    torch::Tensor& sparse_indices_out,
-    torch::Tensor& sparse_values_out);
 at::Tensor hc_pre_inv_rms(const at::Tensor& x, double epsilon);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> gamma_add_rms_norm(
@@ -262,72 +229,20 @@ torch::Tensor sparse_flash_mla_swa(const torch::Tensor& q,
                                    const std::optional<torch::Tensor>& sinks,
                                    const torch::Tensor& metadata);
 
-std::tuple<at::Tensor, at::Tensor> sparse_attn_sharedkv(
+at::Tensor sparse_attn_sharedkv(
     const at::Tensor& q,
     const c10::optional<at::Tensor>& ori_kv,
     const c10::optional<at::Tensor>& cmp_kv,
-    const c10::optional<at::Tensor>& ori_sparse_indices,
     const c10::optional<at::Tensor>& cmp_sparse_indices,
     const c10::optional<at::Tensor>& ori_block_table,
     const c10::optional<at::Tensor>& cmp_block_table,
     const c10::optional<at::Tensor>& cu_seqlens_q,
     const c10::optional<at::Tensor>& cu_seqlens_ori_kv,
-    const c10::optional<at::Tensor>& cu_seqlens_cmp_kv,
-    const c10::optional<at::Tensor>& seqused_q,
     const c10::optional<at::Tensor>& seqused_kv,
     const c10::optional<at::Tensor>& sinks,
     const c10::optional<at::Tensor>& metadata,
-    double softmax_scale,
     int64_t cmp_ratio,
-    int64_t ori_mask_mode,
-    int64_t cmp_mask_mode,
-    int64_t ori_win_left,
-    int64_t ori_win_right,
-    c10::string_view layout_q,
-    c10::string_view layout_kv,
-    bool return_softmax_lse);
-
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
-sparse_flash_attention_lse(
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& value,
-    const torch::Tensor& sparse_indices,
-    const std::optional<torch::Tensor>& block_table,
-    const std::optional<torch::Tensor>& actual_seq_lengths_query,
-    const std::optional<torch::Tensor>& actual_seq_lengths_kv,
-    const std::optional<torch::Tensor>& query_rope,
-    const std::optional<torch::Tensor>& key_rope,
-    double scale_value,
-    int64_t sparse_block_size,
-    std::string_view layout_query,
-    std::string_view layout_kv,
-    int64_t sparse_mode,
-    int64_t pre_tokens,
-    int64_t next_tokens,
-    int64_t attention_mode,
-    bool return_softmax_lse);
-
-torch::Tensor sparse_flash_attention_lse_out(
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& value,
-    const torch::Tensor& sparse_indices,
-    const std::optional<torch::Tensor>& block_table,
-    const std::optional<torch::Tensor>& actual_seq_lengths_query,
-    const std::optional<torch::Tensor>& actual_seq_lengths_kv,
-    const std::optional<torch::Tensor>& query_rope,
-    const std::optional<torch::Tensor>& key_rope,
-    double scale_value,
-    int64_t sparse_block_size,
-    std::string_view layout_query,
-    std::string_view layout_kv,
-    int64_t sparse_mode,
-    int64_t pre_tokens,
-    int64_t next_tokens,
-    int64_t attention_mode,
-    bool return_softmax_lse,
-    torch::Tensor& attention_output);
+    int64_t sliding_window);
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mla_preprocess(
     const at::Tensor& input,
@@ -440,45 +355,19 @@ at::Tensor quant_lightning_indexer_metadata(
     int64_t num_heads_q,
     int64_t num_heads_k,
     int64_t head_dim,
-    int64_t query_quant_mode,
-    int64_t key_quant_mode,
-    const c10::optional<at::Tensor>& actual_seq_lengths_query,
-    const c10::optional<at::Tensor>& actual_seq_lengths_key,
-    int64_t batch_size,
-    int64_t max_seqlen_q,
-    int64_t max_seqlen_k,
-    const c10::string_view layout_query,
-    c10::string_view layout_key,
+    const at::Tensor& actual_seq_lengths_query,
+    const at::Tensor& actual_seq_lengths_key,
     int64_t sparse_count,
-    int64_t sparse_mode,
-    int64_t pre_tokens,
-    int64_t next_tokens,
-    int64_t cmp_ratio,
-    const c10::string_view device);
+    int64_t cmp_ratio);
 
 at::Tensor sparse_attn_sharedkv_metadata(
     int64_t num_heads_q,
-    int64_t num_heads_kv,
-    int64_t head_dim,
-    const c10::optional<at::Tensor>& cu_seqlens_q,
+    const at::Tensor& cu_seqlens_q,
     const c10::optional<at::Tensor>& cu_seqlens_ori_kv,
-    const c10::optional<at::Tensor>& cu_seqlens_cmp_kv,
-    const c10::optional<at::Tensor>& seqused_q,
-    const c10::optional<at::Tensor>& seqused_kv,
-    int64_t batch_size,
-    int64_t max_seqlen_q,
-    int64_t max_seqlen_kv,
-    int64_t ori_topk,
-    int64_t cmp_topk,
+    const at::Tensor& seqused_kv,
+    int64_t sliding_window,
     int64_t cmp_ratio,
-    int64_t ori_mask_mode,
-    int64_t cmp_mask_mode,
-    int64_t ori_win_left,
-    int64_t ori_win_right,
-    c10::string_view layout_q,
-    c10::string_view layout_kv,
-    bool has_ori_kv,
-    bool has_cmp_kv);
+    int64_t cmp_topk);
 
 void npu_inplace_partial_rotary_mul(torch::Tensor& x,
                                     const torch::Tensor& r1,
@@ -502,12 +391,10 @@ std::pair<torch::Tensor, torch::Tensor> npu_mega_chunk_gdn(
     torch::Tensor& v,
     torch::Tensor& g,
     torch::Tensor& beta,
-    const std::optional<float>& scale = std::nullopt,
-    const std::optional<torch::Tensor>& initial_state = std::nullopt,
-    bool output_final_state = false,
-    const std::optional<torch::Tensor>& cu_seqlens = std::nullopt,
-    c10::ArrayRef<int32_t> q_seq_lens = {},
-    bool use_qk_l2norm_in_kernel = false);
+    const std::optional<torch::Tensor>& initial_state,
+    const torch::Tensor& q_cu_seq_lens,
+    c10::IntArrayRef q_cu_seq_lens_host,
+    bool use_qk_l2norm_in_kernel);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> npu_mega_gdn_prefill(
     const torch::Tensor& mixed_qkv,

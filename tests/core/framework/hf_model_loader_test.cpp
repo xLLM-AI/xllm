@@ -554,7 +554,11 @@ TEST_F(HFModelLoaderBackendTest,
        Glm5NextNativeMtpRejectsUnsupportedLayerCount) {
   std::ofstream(model_path_ / "config.json") << R"json({
     "model_type": "glm5_next",
-    "text_config": {"num_hidden_layers": 45, "num_nextn_predict_layers": 2}
+    "text_config": {
+      "num_hidden_layers": 45,
+      "num_nextn_predict_layers": 2,
+      "linear_attn_config": {"num_heads": 64, "head_dim": 128}
+    }
   })json";
   const auto adapt_args =
       build_draft_model_args_adapter(/*algorithm=*/"MTP", /*model_impl=*/{});
@@ -593,13 +597,13 @@ TEST_F(HFModelLoaderBackendTest, Glm5DSparkSpeculatorsArgsPreserveMlaGeometry) {
   EXPECT_EQ(args.n_layers(), 5);
   EXPECT_EQ(args.n_heads(), 64);
   EXPECT_EQ(args.n_kv_heads(), 1);
-  EXPECT_EQ(args.head_dim(), 256);
+  EXPECT_EQ(args.qk_nope_head_dim(), 192);
+  EXPECT_EQ(args.qk_rope_head_dim(), 64);
   EXPECT_EQ(args.kv_lora_rank(), 512);
   EXPECT_EQ(args.rotary_dim(), 64);
   EXPECT_EQ(args.index_topk(), 0);
   EXPECT_EQ(args.markov_rank(), 256);
   EXPECT_FLOAT_EQ(args.rope_theta(), 8000000.0f);
-  EXPECT_TRUE(args.enable_mla());
 }
 #endif
 
@@ -890,7 +894,7 @@ TEST(HFModelLoaderTest, Phi3Mini4KConfigPreservesLogicalDimensions) {
   EXPECT_EQ(args.n_layers(), 32);
   EXPECT_EQ(args.intermediate_size(), 8192);
   EXPECT_EQ(args.vocab_size(), 32064);
-  EXPECT_EQ(args.head_dim(), 96);
+  EXPECT_EQ(args.head_dim(), 0);
   EXPECT_EQ(args.kv_cache_storage_head_dim(), 0);
   EXPECT_EQ(get_kv_cache_storage_head_dim(args), 96);
   EXPECT_EQ(args.max_position_embeddings(), 4096);
@@ -921,7 +925,6 @@ TEST(HFModelLoaderTest, Phi3DerivesAbsentKvHeadsAndDisablesNullWindow) {
   ModelArgs args;
   ASSERT_TRUE(loader(reader, &args));
   EXPECT_EQ(args.n_kv_heads(), std::optional<int64_t>(8));
-  EXPECT_EQ(args.head_dim(), 64);
   EXPECT_EQ(get_kv_cache_storage_head_dim(args), 64);
   EXPECT_EQ(args.sliding_window(), 0);
 }
@@ -959,6 +962,7 @@ TEST_F(HFModelLoaderBackendTest, MiMoMtpModelArgsFromExportedConfig) {
       "num_attention_heads": 32,
       "num_key_value_heads": 8,
       "hidden_size": 4096,
+      "head_dim": 128,
       "intermediate_size": 11008,
       "rope_theta": 640000.0,
       "num_nextn_predict_layers": 1
@@ -975,8 +979,7 @@ TEST_F(HFModelLoaderBackendTest, MiMoMtpModelArgsFromExportedConfig) {
   EXPECT_EQ(args.intermediate_size(), 11008);
   EXPECT_FLOAT_EQ(args.rope_theta(), 640000.0f);
   EXPECT_EQ(args.num_nextn_predict_layers(), 1);
-  // head_dim is derived from hidden_size / n_heads when absent from config
-  EXPECT_EQ(args.head_dim(), 128);
+  EXPECT_EQ(args.head_dim(), 0);
   EXPECT_EQ(args.stop_token_ids(),
             std::unordered_set<int32_t>({args.eos_token_id()}));
 }

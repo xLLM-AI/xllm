@@ -67,12 +67,22 @@ std::pair<torch::Tensor, torch::Tensor> npu_mega_chunk_gdn(
     torch::Tensor& v,
     torch::Tensor& g,
     torch::Tensor& beta,
-    const std::optional<float>& scale,
     const std::optional<torch::Tensor>& initial_state,
-    bool output_final_state,
-    const std::optional<torch::Tensor>& cu_seqlens,
-    c10::ArrayRef<int32_t> q_seq_lens,
+    const torch::Tensor& q_cu_seq_lens,
+    c10::IntArrayRef q_cu_seq_lens_host,
     bool use_qk_l2norm_in_kernel) {
+  CHECK_EQ(q_cu_seq_lens.numel(), q_cu_seq_lens_host.size());
+  CHECK(!q_cu_seq_lens_host.empty());
+  CHECK_EQ(q_cu_seq_lens_host.front(), 0);
+  CHECK_EQ(q_cu_seq_lens_host.back(), q.size(/*dim=*/1));
+  const int64_t num_sequences = q_cu_seq_lens_host.size() - 1;
+  int64_t num_chunks = 0;
+  for (int64_t i = 0; i < num_sequences; ++i) {
+    const int64_t length = q_cu_seq_lens_host[i + 1] - q_cu_seq_lens_host[i];
+    CHECK_GE(length, 0);
+    num_chunks += (length + kMegaGdnChunkSize - 1) / kMegaGdnChunkSize;
+  }
+  const auto cu_seqlens_int32 = q_cu_seq_lens.to(/*dtype=*/torch::kInt32);
   const torch::ScalarType input_dtype = q.scalar_type();
 
   torch::Tensor q_normalized = q;
@@ -97,38 +107,6 @@ std::pair<torch::Tensor, torch::Tensor> npu_mega_chunk_gdn(
   auto g_fp32 = g.to(torch::kFloat32);
   auto beta_compute = beta.to(compute_dtype);
 
-  torch::Tensor cu_seqlens_int32;
-  int64_t num_sequences = 0;
-  int64_t num_chunks = 0;
-  if (cu_seqlens.has_value() && cu_seqlens->defined()) {
-    cu_seqlens_int32 = cu_seqlens->to(torch::kInt32);
-    if (!q_seq_lens.empty()) {
-      num_sequences = static_cast<int64_t>(q_seq_lens.size());
-      CHECK_EQ(cu_seqlens_int32.numel(), num_sequences + 1)
-          << "cu_seqlens and q_seq_lens must describe the same sequences.";
-      for (const int32_t seq_len : q_seq_lens) {
-        CHECK_GE(seq_len, 0) << "q_seq_lens must be non-negative.";
-        num_chunks += (static_cast<int64_t>(seq_len) + kMegaGdnChunkSize - 1) /
-                      kMegaGdnChunkSize;
-      }
-    } else {
-      num_sequences = cu_seqlens_int32.numel() - 1;
-      auto cu_cpu = cu_seqlens_int32.to(torch::kCPU);
-      auto cu_data = cu_cpu.accessor<int32_t, 1>();
-      for (int64_t i = 0; i < num_sequences; ++i) {
-        const int64_t seq_len = cu_data[i + 1] - cu_data[i];
-        num_chunks += (seq_len + kMegaGdnChunkSize - 1) / kMegaGdnChunkSize;
-      }
-    }
-  } else {
-    const int64_t total_tokens = q.size(1);
-    cu_seqlens_int32 =
-        torch::tensor({0, static_cast<int32_t>(total_tokens)},
-                      torch::TensorOptions(q.device()).dtype(torch::kInt32));
-    num_sequences = 1;
-    num_chunks = (total_tokens + kMegaGdnChunkSize - 1) / kMegaGdnChunkSize;
-  }
-
   const int64_t num_value_heads = v.size(2);
   const int64_t num_matrices = num_chunks * num_value_heads;
 
@@ -137,15 +115,12 @@ std::pair<torch::Tensor, torch::Tensor> npu_mega_chunk_gdn(
       use_bf16_compute ? masks.minus_identity_bf16 : masks.minus_identity_fp16;
 
   const int64_t B = q.size(0);
-  const int64_t T = q.size(1);
+  const int64_t T = q.size(/*dim=*/1);
   const int64_t K = q.size(3);
   const int64_t H = v.size(2);
   const int64_t V = v.size(3);
 
-  // Calculate default scale if not provided
-  float scale_value = scale.has_value()
-                          ? scale.value()
-                          : std::pow(static_cast<float>(K), -0.5f);
+  const float scale = std::pow(static_cast<float>(K), /*exponent=*/-0.5f);
 
   auto opts_compute = torch::TensorOptions(q.device()).dtype(compute_dtype);
   auto opts_fp32 = torch::TensorOptions(q.device()).dtype(torch::kFloat32);
@@ -199,15 +174,9 @@ std::pair<torch::Tensor, torch::Tensor> npu_mega_chunk_gdn(
                v_new,
                final_state);
 
-  auto output = (out * scale_value).to(input_dtype);
-
-  torch::Tensor final_state_out;
-  if (output_final_state) {
-    final_state_out =
-        final_state.view({num_sequences, H, K, V}).to(torch::kFloat32);
-  }
-
-  return {output, final_state_out};
+  return {
+      (out * scale).to(input_dtype),
+      final_state.view({num_sequences, H, K, V}).to(/*dtype=*/torch::kFloat32)};
 }
 
 }  // namespace xllm::kernel::npu

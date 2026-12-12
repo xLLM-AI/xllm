@@ -219,9 +219,9 @@ def split_qkv_rmsnorm_mrope(
     eps: float,
     num_q_heads: int,
     num_kv_heads: int,
-    head_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Split Q|G|K|V and return the normalized and rotated Q/K, V and gate."""
+    head_size = q_weight.numel()
     if not has_split_qkv_rmsnorm_mrope_specialization(num_q_heads, num_kv_heads, head_size):
         raise ValueError("unsupported fused QKV mRoPE head configuration")
     return SPLIT_QKV_RMSNORM_MROPE_OPERATION.get_prepared().function(
@@ -256,8 +256,8 @@ def mrope(
     q: torch.Tensor,
     k: torch.Tensor,
     cos_sin_cache: torch.Tensor,
-    head_dim: int,
     *,
+    num_kv_heads: int,
     mrope_section: list[int],
     rotary_mode: str = "half",
     cache_mode: str = "interleave",
@@ -268,7 +268,7 @@ def mrope(
         q,
         k,
         cos_sin_cache,
-        head_dim,
+        k.size(-1) // num_kv_heads,
         mrope_section=mrope_section,
         rotary_mode=rotary_mode,
         cache_mode=cache_mode,

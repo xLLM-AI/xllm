@@ -32,7 +32,6 @@ torch::Tensor run_laser_attention(const torch::Tensor& q_bnsd,
                                   const torch::Tensor& k_bnsd,
                                   const torch::Tensor& v_bnsd,
                                   double scale_value,
-                                  int64_t head_num,
                                   Launch launch) {
   CHECK_GT(q_bnsd.numel(), 0);
   CHECK_GT(k_bnsd.numel(), 0);
@@ -47,7 +46,7 @@ torch::Tensor run_laser_attention(const torch::Tensor& q_bnsd,
   CHECK(input_dtype == k_bnsd.scalar_type());
   CHECK(input_dtype == v_bnsd.scalar_type());
   CHECK_EQ(q_bnsd.size(0), k_bnsd.size(0));
-  CHECK_EQ(q_bnsd.size(1), head_num);
+  const int64_t head_num = q_bnsd.size(/*dim=*/1);
   CHECK_EQ(q_bnsd.size(1), k_bnsd.size(1));
   CHECK_EQ(q_bnsd.size(3), k_bnsd.size(3));
   CHECK(k_bnsd.sizes() == v_bnsd.sizes());

@@ -118,7 +118,7 @@ TorchAttentionImpl::forward(const AttentionMetadata& attn_metadata,
                             KVCache& kv_cache) {
   std::optional<at::Tensor> output_lse = std::nullopt;
 
-  if (attn_metadata.max_seq_len == 0) {
+  if (attn_metadata.max_seq_len() == 0) {
     output = output.view({-1, num_heads_ * head_size_});
     return std::make_tuple(output, output_lse);
   }

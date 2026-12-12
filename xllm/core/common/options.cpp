@@ -231,7 +231,7 @@ std::string Options::to_string() const {
      << ", communication_backend: " << communication_backend().value_or("null")
      << ", rank_tablefile: " << rank_tablefile().value_or("null")
      << ", expert_parallel_degree: " << expert_parallel_degree().value_or(0)
-     << ", task_type: " << task_type() << ", enable_mla: " << enable_mla()
+     << ", task_type: " << task_type()
      << ", enable_chunked_prefill: " << enable_chunked_prefill()
      << ", enable_dp_fair_token_budget: " << enable_dp_fair_token_budget()
      << ", enable_flashcomm1: " << enable_flashcomm1()

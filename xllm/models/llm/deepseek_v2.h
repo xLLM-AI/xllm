@@ -101,13 +101,11 @@ class DeepseekV2ModelImpl : public torch::nn::Module {
       modified_input_params.attn_metadata =
           std::make_shared<layer::AttentionMetadata>(
               layer::AttentionMetadataBuilder::build(modified_input_params,
-                                                     model_args_.enable_mla(),
-                                                     /*compute_dtype=*/"half",
-                                                     /*attn_mask=*/std::nullopt,
+                                                     &model_args_,
                                                      /*device=*/device_));
     }
     auto& attn_metadata = *(modified_input_params.attn_metadata);
-    prepare_attention_metadata(attn_metadata);
+    prepare_attention_metadata(modified_input_params);
     torch::Tensor hidden_states = embed_tokens_(tokens);
     std::optional<torch::Tensor> residual;
     if (!run_decoder_layers(hidden_states,
@@ -156,7 +154,7 @@ class DeepseekV2ModelImpl : public torch::nn::Module {
 
  protected:
   virtual void prepare_attention_metadata(
-      layer::AttentionMetadata& /*attn_metadata*/) const {}
+      const ModelParams& /*input_params*/) const {}
 
   virtual std::optional<KVShardLayout> cp_kv_shard_layout() const {
     return std::nullopt;
@@ -296,9 +294,6 @@ REGISTER_MODEL_ARGS(deepseek_v2, [&] {
   LOAD_ARG_OR(kv_lora_rank, "kv_lora_rank", 512);
   LOAD_ARG_OR(num_nextn_predict_layers, "num_nextn_predict_layers", 1);
 
-  LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {
-    return args->qk_nope_head_dim() + args->qk_rope_head_dim();
-  });
   LOAD_ARG_OR_FUNC(
       rotary_dim, "rotary_dim", [&] { return args->qk_rope_head_dim(); });
 

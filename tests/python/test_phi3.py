@@ -71,7 +71,7 @@ def test_normalized_engine_dimensions_override_generic_defaults() -> None:
     cfg = Phi3Config.from_dict(
         *split_parallel_config({**_CONFIG, "n_heads": 2, "n_kv_heads": 2, "n_layers": 3, "head_dim": 4})
     )
-    assert (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.num_hidden_layers, cfg.head_dim) == (2, 2, 3, 4)
+    assert (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.num_hidden_layers) == (2, 2, 3)
 
 
 @pytest.mark.parametrize(

@@ -256,9 +256,8 @@ class Qwen3VLVisionAttention(nn.Module):
         if num_heads % tp_size:
             raise ValueError("vision num_heads must be divisible by tp_size")
         self.num_heads = num_heads // tp_size
-        self.head_dim = hidden_size // num_heads
-        self.scaling = self.head_dim**-0.5
-        local_hidden_size = self.num_heads * self.head_dim
+        head_dim = hidden_size // num_heads
+        local_hidden_size = self.num_heads * head_dim
         self.qkv = ColumnParallelLinear(hidden_size, 3 * local_hidden_size, tp_size, bias=True)
         self.proj = RowParallelLinear(local_hidden_size, hidden_size, tp_size, bias=True)
         self.to(dtype=dtype, device=device)
@@ -271,23 +270,14 @@ class Qwen3VLVisionAttention(nn.Module):
         rotary_sin_full: torch.Tensor,
     ) -> torch.Tensor:
         seq_length = x.shape[0]
-        qkv = self.qkv(x).reshape(seq_length, 3, self.num_heads, self.head_dim)
+        qkv = self.qkv(x).unflatten(-1, (3, self.num_heads, -1))
         q, k, v = qkv.unbind(dim=1)  # each (seq_length, num_heads, head_dim)
 
         q, k = _apply_vision_rotary(q, k, rotary_cos_full, rotary_sin_full)
 
         # actual_seq (CPU cumulative per-frame lengths) is pre-computed once in
         # the ViT forward and reused across all layers — see comment there.
-        attn_output = kernels.vision_fusion_attention(
-            q.contiguous(),
-            k.contiguous(),
-            v.contiguous(),
-            actual_seq_qlen=actual_seq,
-            actual_seq_kvlen=actual_seq,
-            num_heads=self.num_heads,
-            scale=self.scaling,
-            input_layout="TND",
-        )
+        attn_output = kernels.vision_fusion_attention(q, k, v, actual_seq)
         attn_output = attn_output.reshape(seq_length, -1).contiguous()
         return self.proj(attn_output)
 
@@ -377,7 +367,7 @@ class Qwen3VLVisionTransformer(nn.Module):
         self.device = device
 
         self.hidden_size = vision_config.hidden_size
-        self.head_dim = vision_config.hidden_size // vision_config.num_heads
+        head_dim = vision_config.hidden_size // vision_config.num_heads
         self.patch_size = vision_config.patch_size
         self.spatial_merge_size = vision_config.spatial_merge_size
         self.temporal_patch_size = vision_config.temporal_patch_size
@@ -398,7 +388,7 @@ class Qwen3VLVisionTransformer(nn.Module):
         )
 
         self.pos_embed = nn.Embedding(vision_config.num_position_embeddings, self.hidden_size)
-        self.rotary_pos_emb = Qwen3VLVisionRotaryEmbedding(self.head_dim, dtype, device)
+        self.rotary_pos_emb = Qwen3VLVisionRotaryEmbedding(head_dim, dtype, device)
 
         self.blocks = nn.ModuleList(
             [
@@ -526,8 +516,8 @@ class Qwen3VLVisionTransformer(nn.Module):
         hidden_states = hidden_states + self._fast_pos_embed_interpolate(grid_thw_list)
 
         rotary_cos, rotary_sin = self._compute_rot_pos_emb(grid_thw_list)
-        rotary_cos_full = torch.cat((rotary_cos, rotary_cos), dim=-1).reshape(1, -1, 1, self.head_dim)
-        rotary_sin_full = torch.cat((rotary_sin, rotary_sin), dim=-1).reshape(1, -1, 1, self.head_dim)
+        rotary_cos_full = torch.cat((rotary_cos, rotary_cos), dim=-1).unsqueeze(0).unsqueeze(2)
+        rotary_sin_full = torch.cat((rotary_sin, rotary_sin), dim=-1).unsqueeze(0).unsqueeze(2)
 
         # Keep frame boundaries on the host during ACL capture.
         actual_seq: list[int] = []
@@ -666,14 +656,14 @@ class Qwen3VLModel(nn.Module):
             dtype=dtype,
             device=device,
         )
+        head_dim = cfg.head_dim or cfg.hidden_size // cfg.n_heads
         self.rotary = RotaryEmbedding(
-            cfg.head_dim,
+            head_dim,
             cfg.max_position_embeddings,
             cfg.rope_theta,
             dtype=dtype,
             device=device,
         )
-        self.head_dim = cfg.head_dim
         # mRoPE: build the concat [cos|sin] table when configured. Layout is
         # [max_pos, 2*head_dim] = [cos(freqs),cos(freqs) | sin(freqs),sin(freqs)],
         # matching C++ get_concat_rotary_embedding(head_dim, ...)
@@ -683,7 +673,7 @@ class Qwen3VLModel(nn.Module):
             self.register_buffer(
                 "_mrope_cos_sin",
                 build_mrope_table(
-                    cfg.head_dim,
+                    head_dim,
                     cfg.max_position_embeddings,
                     cfg.rope_theta,
                     dtype,

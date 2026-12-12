@@ -59,8 +59,7 @@ void batch_prefill(const std::string& uri,
                    torch::Tensor kv_cu_seq_lens,
                    int64_t sliding_window,
                    double sm_scale,
-                   torch::Tensor output,
-                   std::optional<torch::Tensor>& output_lse);
+                   torch::Tensor output);
 
 // Wrapper function for batch_prefill that conditionally uses AttentionRunner
 // for piecewise CUDA Graph capture
@@ -76,8 +75,7 @@ void batch_prefill_with_optional_piecewise_capture(
     torch::Tensor kv_cu_seq_lens,
     int64_t sliding_window,
     double sm_scale,
-    torch::Tensor output,
-    std::optional<torch::Tensor>& output_lse);
+    torch::Tensor output);
 
 void batch_chunked_prefill(
     const std::string& uri,
@@ -93,7 +91,6 @@ void batch_chunked_prefill(
     int64_t sliding_window,
     double sm_scale,
     torch::Tensor output,
-    std::optional<torch::Tensor>& output_lse,
     std::optional<torch::Tensor> qo_indptr = std::nullopt,
     bool causal = true);
 
@@ -110,7 +107,6 @@ void batch_decode(const std::string& uri,
                   int64_t sliding_window,
                   double sm_scale,
                   torch::Tensor output,
-                  std::optional<torch::Tensor>& output_lse,
                   bool use_tensor_core,
                   std::optional<torch::Tensor> qo_indptr,
                   bool is_causal);

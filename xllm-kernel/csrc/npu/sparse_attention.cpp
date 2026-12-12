@@ -4,6 +4,7 @@
 #include <torch/types.h>
 
 #include <array>
+#include <cmath>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -213,35 +214,6 @@ compressor(const torch::Tensor& x,
       cmp_kv, wkv_proj, softmax_res, norm_x, norm_rstd);
 }
 
-void check_sparse_attn_sharedkv_shape_and_dtype(const torch::Tensor& q,
-                                                std::string_view layout_q,
-                                                std::string_view layout_kv) {
-  TORCH_CHECK(q.dim() >= 1,
-              "Input tensor q's dim num should be at least 1, actual ",
-              q.dim(),
-              ".");
-  TORCH_CHECK(q.dtype() == torch::kHalf || q.dtype() == torch::kBFloat16,
-              "q should be FLOAT16 or BFLOAT16.");
-  TORCH_CHECK(!layout_q.empty(), "layout_q should not be empty.");
-  TORCH_CHECK(!layout_kv.empty(), "layout_kv should not be empty.");
-}
-
-torch::Tensor construct_sparse_attn_sharedkv_attn_out_tensor(
-    const torch::Tensor& q) {
-  return torch::empty(q.sizes(), q.options().dtype(q.dtype()));
-}
-
-torch::Tensor construct_sparse_attn_sharedkv_softmax_lse_tensor(
-    const torch::Tensor& q,
-    bool return_softmax_lse) {
-  if (!return_softmax_lse) {
-    return torch::empty({0}, q.options().dtype(torch::kFloat));
-  }
-  auto softmax_lse_shape = q.sizes().vec();
-  softmax_lse_shape.back() = 1;
-  return torch::empty(softmax_lse_shape, q.options().dtype(torch::kFloat));
-}
-
 int64_t get_sparse_attn_sharedkv_kv_stride(
     const std::optional<torch::Tensor>& kv) {
   if (!kv.has_value() || !kv.value().defined() || kv.value().dim() == 0) {
@@ -250,55 +222,52 @@ int64_t get_sparse_attn_sharedkv_kv_stride(
   return kv.value().stride(0);
 }
 
-std::tuple<torch::Tensor, torch::Tensor> sparse_attn_sharedkv(
+torch::Tensor sparse_attn_sharedkv(
     const torch::Tensor& q,
     const std::optional<torch::Tensor>& ori_kv,
     const std::optional<torch::Tensor>& cmp_kv,
-    const std::optional<torch::Tensor>& ori_sparse_indices,
     const std::optional<torch::Tensor>& cmp_sparse_indices,
     const std::optional<torch::Tensor>& ori_block_table,
     const std::optional<torch::Tensor>& cmp_block_table,
     const std::optional<torch::Tensor>& cu_seqlens_q,
     const std::optional<torch::Tensor>& cu_seqlens_ori_kv,
-    const std::optional<torch::Tensor>& cu_seqlens_cmp_kv,
-    const std::optional<torch::Tensor>& seqused_q,
     const std::optional<torch::Tensor>& seqused_kv,
     const std::optional<torch::Tensor>& sinks,
     const std::optional<torch::Tensor>& metadata,
-    double softmax_scale,
     int64_t cmp_ratio,
-    int64_t ori_mask_mode,
-    int64_t cmp_mask_mode,
-    int64_t ori_win_left,
-    int64_t ori_win_right,
-    std::string_view layout_q,
-    std::string_view layout_kv,
-    bool return_softmax_lse) {
+    int64_t sliding_window) {
   const torch::DeviceGuard guard(q.device());
-  check_sparse_attn_sharedkv_shape_and_dtype(q, layout_q, layout_kv);
-  torch::Tensor attn_out = construct_sparse_attn_sharedkv_attn_out_tensor(q);
-  torch::Tensor softmax_lse =
-      construct_sparse_attn_sharedkv_softmax_lse_tensor(q, return_softmax_lse);
+  auto attn_out = torch::empty(q.sizes(), q.options());
+  auto softmax_lse =
+      torch::empty(/*size=*/{0}, q.options().dtype(/*dtype=*/torch::kFloat));
+  const std::optional<torch::Tensor> none;
 
-  std::string layout_q_str = std::string(layout_q);
-  std::string layout_kv_str = std::string(layout_kv);
-  auto layout_q_arg = const_cast<char*>(layout_q_str.c_str());
-  auto layout_kv_arg = const_cast<char*>(layout_kv_str.c_str());
+  char tnd[] = "TND";
+  char bsnd[] = "BSND";
+  char pa_nd[] = "PA_ND";
+  const bool return_softmax_lse = false;
   const int64_t ori_kv_stride = get_sparse_attn_sharedkv_kv_stride(ori_kv);
   const int64_t cmp_kv_stride = get_sparse_attn_sharedkv_kv_stride(cmp_kv);
 
+  const double softmax_scale = std::pow(q.size(/*dim=*/-1), /*exponent=*/-0.5);
+  const int64_t ori_mask_mode = 4;
+  const int64_t cmp_mask_mode = 3;
+  const int64_t window_left = sliding_window - 1;
+  const int64_t window_right = 0;
+  char* layout_q = q.dim() == 3 ? tnd : bsnd;
+  char* layout_kv = pa_nd;
   EXEC_NPU_CMD_EXT(aclnnXllmKernelSparseAttnSharedkv,
                    q,
                    ori_kv,
                    cmp_kv,
-                   ori_sparse_indices,
+                   /*ori_sparse_indices=*/none,
                    cmp_sparse_indices,
                    ori_block_table,
                    cmp_block_table,
                    cu_seqlens_q,
                    cu_seqlens_ori_kv,
-                   cu_seqlens_cmp_kv,
-                   seqused_q,
+                   /*cu_seqlens_cmp_kv=*/none,
+                   /*seqused_q=*/none,
                    seqused_kv,
                    sinks,
                    metadata,
@@ -308,83 +277,54 @@ std::tuple<torch::Tensor, torch::Tensor> sparse_attn_sharedkv(
                    cmp_mask_mode,
                    ori_kv_stride,
                    cmp_kv_stride,
-                   ori_win_left,
-                   ori_win_right,
-                   layout_q_arg,
-                   layout_kv_arg,
+                   window_left,
+                   window_right,
+                   layout_q,
+                   layout_kv,
                    return_softmax_lse,
                    attn_out,
                    softmax_lse);
-  return std::make_tuple(attn_out, softmax_lse);
+  return attn_out;
 }
-
-auto get_valid_tensor = [](const std::optional<torch::Tensor>& tensor_opt,
-                           torch::Device device) {
-  return tensor_opt.has_value()
-             ? tensor_opt
-             : torch::empty({0}, torch::dtype(torch::kInt32).device(device));
-};
 
 torch::Tensor sparse_attn_sharedkv_metadata(
     int64_t num_heads_q,
-    int64_t num_heads_kv,
-    int64_t head_dim,
-    const std::optional<torch::Tensor>& cu_seqlens_q,
+    const torch::Tensor& cu_seqlens_q,
     const std::optional<torch::Tensor>& cu_seqlens_ori_kv,
-    const std::optional<torch::Tensor>& cu_seqlens_cmp_kv,
-    const std::optional<torch::Tensor>& seqused_q,
-    const std::optional<torch::Tensor>& seqused_kv,
-    int64_t batch_size,
-    int64_t max_seqlen_q,
-    int64_t max_seqlen_kv,
-    int64_t ori_topk,
-    int64_t cmp_topk,
+    const torch::Tensor& seqused_kv,
+    int64_t sliding_window,
     int64_t cmp_ratio,
-    int64_t ori_mask_mode,
-    int64_t cmp_mask_mode,
-    int64_t ori_win_left,
-    int64_t ori_win_right,
-    std::string_view layout_q,
-    std::string_view layout_kv,
-    bool has_ori_kv,
-    bool has_cmp_kv) {
-  torch::Device output_device(std::string("npu"));
-  if (cu_seqlens_q.has_value()) {
-    output_device = cu_seqlens_q.value().device();
-  } else if (cu_seqlens_ori_kv.has_value()) {
-    output_device = cu_seqlens_ori_kv.value().device();
-  } else if (cu_seqlens_cmp_kv.has_value()) {
-    output_device = cu_seqlens_cmp_kv.value().device();
-  } else if (seqused_q.has_value()) {
-    output_device = seqused_q.value().device();
-  } else if (seqused_kv.has_value()) {
-    output_device = seqused_kv.value().device();
-  }
-
+    int64_t cmp_topk) {
+  const auto output_device = seqused_kv.device();
   const torch::DeviceGuard guard(output_device);
-  torch::Tensor output =
-      torch::zeros({optiling::SAS_META_SIZE},
-                   torch::dtype(torch::kInt32).device(output_device));
-  auto cu_seqlens_q_val = get_valid_tensor(cu_seqlens_q, output_device);
-  auto cu_seqlens_ori_kv_val =
-      get_valid_tensor(cu_seqlens_ori_kv, output_device);
-  auto cu_seqlens_cmp_kv_val =
-      get_valid_tensor(cu_seqlens_cmp_kv, output_device);
-  auto seqused_q_val = get_valid_tensor(seqused_q, output_device);
-  auto seqused_kv_val = get_valid_tensor(seqused_kv, output_device);
+  const auto options =
+      torch::dtype(/*dtype=*/torch::kInt32).device(output_device);
+  const auto empty = torch::empty(/*size=*/{0}, options);
+  auto output = torch::zeros({optiling::SAS_META_SIZE}, options);
+  const auto& cu_seqlens_ori_kv_val =
+      cu_seqlens_ori_kv ? *cu_seqlens_ori_kv : empty;
 
-  // convert str
-  std::string layout_q_str = std::string(layout_q);
-  std::string layout_kv_str = std::string(layout_kv);
-  char* layout_q_ptr = layout_q_str.data();
-  char* layout_kv_ptr = layout_kv_str.data();
+  char tnd[] = "TND";
+  char pa_nd[] = "PA_ND";
 
+  const int64_t num_heads_kv = 1;
+  const int64_t head_dim = 512;
+  const int64_t batch_size = std::max<int64_t>(seqused_kv.numel(), /*b=*/1);
+  const int64_t max_seqlen_q = 0;
+  const int64_t max_seqlen_kv = 0;
+  const int64_t ori_topk = 0;
+  const int64_t ori_mask_mode = 4;
+  const int64_t cmp_mask_mode = 3;
+  const int64_t window_left = sliding_window - 1;
+  const int64_t window_right = 0;
+  const bool has_ori_kv = true;
+  const bool has_cmp_kv = cmp_ratio > 1;
   EXEC_NPU_CMD_EXT(aclnnXllmKernelSparseAttnSharedkvMetadata,
-                   cu_seqlens_q_val,
+                   cu_seqlens_q,
                    cu_seqlens_ori_kv_val,
-                   cu_seqlens_cmp_kv_val,
-                   seqused_q_val,
-                   seqused_kv_val,
+                   /*cu_seqlens_cmp_kv=*/empty,
+                   /*seqused_q=*/empty,
+                   seqused_kv,
                    num_heads_q,
                    num_heads_kv,
                    head_dim,
@@ -396,10 +336,10 @@ torch::Tensor sparse_attn_sharedkv_metadata(
                    cmp_ratio,
                    ori_mask_mode,
                    cmp_mask_mode,
-                   ori_win_left,
-                   ori_win_right,
-                   layout_q_ptr,
-                   layout_kv_ptr,
+                   window_left,
+                   window_right,
+                   tnd,
+                   pa_nd,
                    has_ori_kv,
                    has_cmp_kv,
                    output);
@@ -441,20 +381,6 @@ void check_sparse_flash_attention_lse_inputs(
               "The layout of query only support BSND and TND, but got ",
               layout_query);
   TORCH_CHECK(!layout_kv.empty(), "layout_kv should not be empty.");
-}
-
-void check_sparse_flash_attention_lse_output(const torch::Tensor& query,
-                                             const torch::Tensor& output,
-                                             const std::string& layout_query) {
-  CHECK_EQ(query.dim(), layout_query == "TND" ? 3 : 4);
-  CHECK_EQ(output.device(), query.device())
-      << "attention output must use the query device.";
-  CHECK_EQ(output.dtype(), query.dtype())
-      << "attention output dtype must match query dtype.";
-  CHECK(output.is_contiguous()) << "attention output must be contiguous.";
-  CHECK(output.sizes() == query.sizes())
-      << "attention output shape must match query shape for layout "
-      << layout_query;
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
@@ -619,68 +545,6 @@ sparse_flash_attention_lse(
   return {attention_output, softmax_max, softmax_sum};
 }
 
-torch::Tensor sparse_flash_attention_lse_out(
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& value,
-    const torch::Tensor& sparse_indices,
-    const std::optional<torch::Tensor>& block_table,
-    const std::optional<torch::Tensor>& actual_seq_lengths_query,
-    const std::optional<torch::Tensor>& actual_seq_lengths_kv,
-    const std::optional<torch::Tensor>& query_rope,
-    const std::optional<torch::Tensor>& key_rope,
-    double scale_value,
-    int64_t sparse_block_size,
-    std::string_view layout_query,
-    std::string_view layout_kv,
-    int64_t sparse_mode,
-    int64_t pre_tokens,
-    int64_t next_tokens,
-    int64_t attention_mode,
-    bool return_softmax_lse,
-    torch::Tensor& attention_output) {
-  const torch::DeviceGuard guard(query.device());
-  CHECK(!return_softmax_lse)
-      << "sparse_flash_attention_lse_out only supports output without LSE";
-  std::string layout_query_str = std::string(layout_query);
-  std::string layout_kv_str = std::string(layout_kv);
-  check_sparse_flash_attention_lse_inputs(query,
-                                          key,
-                                          value,
-                                          sparse_indices,
-                                          sparse_block_size,
-                                          layout_query_str,
-                                          layout_kv_str);
-  check_sparse_flash_attention_lse_output(
-      query, attention_output, layout_query_str);
-  torch::Tensor empty_lse_max =
-      torch::empty({0}, query.options().dtype(torch::kFloat32));
-  torch::Tensor empty_lse_sum =
-      torch::empty({0}, query.options().dtype(torch::kFloat32));
-  run_sparse_flash_attention_lse(query,
-                                 key,
-                                 value,
-                                 sparse_indices,
-                                 block_table,
-                                 actual_seq_lengths_query,
-                                 actual_seq_lengths_kv,
-                                 query_rope,
-                                 key_rope,
-                                 scale_value,
-                                 sparse_block_size,
-                                 layout_query_str,
-                                 layout_kv_str,
-                                 sparse_mode,
-                                 pre_tokens,
-                                 next_tokens,
-                                 attention_mode,
-                                 false,
-                                 attention_output,
-                                 empty_lse_max,
-                                 empty_lse_sum);
-  return attention_output;
-}
-
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
@@ -695,22 +559,17 @@ TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
       "norm_eps, int rotary_mode, bool enable_grad) -> (Tensor, Tensor, "
       "Tensor, Tensor, Tensor)");
   m.def(
+      /*schema=*/
       "sparse_attn_sharedkv(Tensor q, Tensor? ori_kv, Tensor? cmp_kv, "
-      "Tensor? ori_sparse_indices, Tensor? cmp_sparse_indices, Tensor? "
-      "ori_block_table, Tensor? cmp_block_table, Tensor? cu_seqlens_q, "
-      "Tensor? cu_seqlens_ori_kv, Tensor? cu_seqlens_cmp_kv, Tensor? "
-      "seqused_q, Tensor? seqused_kv, Tensor? sinks, Tensor? metadata, "
-      "float softmax_scale, int cmp_ratio, int ori_mask_mode, int "
-      "cmp_mask_mode, int ori_win_left, int ori_win_right, str layout_q, "
-      "str layout_kv, bool return_softmax_lse) -> (Tensor, Tensor)");
+      "Tensor? cmp_sparse_indices, Tensor? ori_block_table, Tensor? "
+      "cmp_block_table, Tensor? cu_seqlens_q, Tensor? cu_seqlens_ori_kv, "
+      "Tensor? seqused_kv, Tensor? sinks, Tensor? metadata, "
+      "int cmp_ratio, int sliding_window) -> Tensor");
   m.def(
-      "sparse_attn_sharedkv_metadata(int num_heads_q, int num_heads_kv, int "
-      "head_dim, Tensor? cu_seqlens_q, Tensor? cu_seqlens_ori_kv, Tensor? "
-      "cu_seqlens_cmp_kv, Tensor? seqused_q, Tensor? seqused_kv, int "
-      "batch_size, int max_seqlen_q, int max_seqlen_kv, int ori_topk, int "
-      "cmp_topk, int cmp_ratio, int ori_mask_mode, int cmp_mask_mode, int "
-      "ori_win_left, int ori_win_right, str layout_q, str layout_kv, bool "
-      "has_ori_kv, bool has_cmp_kv) -> Tensor",
+      /*schema=*/
+      "sparse_attn_sharedkv_metadata(int num_heads_q, Tensor cu_seqlens_q, "
+      "Tensor? cu_seqlens_ori_kv, Tensor seqused_kv, int sliding_window, "
+      "int cmp_ratio, int cmp_topk) -> Tensor",
       &sparse_attn_sharedkv_metadata);
   m.def(
       "sparse_flash_attention_lse(Tensor query, Tensor key, Tensor value, "
@@ -721,22 +580,12 @@ TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
       "pre_tokens=9223372036854775807, int next_tokens=9223372036854775807, "
       "int attention_mode=2, bool return_softmax_lse=False) -> (Tensor, "
       "Tensor, Tensor)");
-  m.def(
-      "sparse_flash_attention_lse_out(Tensor query, Tensor key, Tensor value, "
-      "Tensor sparse_indices, Tensor? block_table, Tensor? "
-      "actual_seq_lengths_query, Tensor? actual_seq_lengths_kv, Tensor? "
-      "query_rope, Tensor? key_rope, float scale_value, int sparse_block_size, "
-      "str layout_query, str layout_kv, int sparse_mode, int pre_tokens, int "
-      "next_tokens, int attention_mode, bool return_softmax_lse, Tensor(a!) "
-      "attention_output) -> Tensor(a!)");
 }
 
 TORCH_LIBRARY_IMPL(xllm_kernel, PrivateUse1, m) {
   m.impl("compressor", TORCH_FN(compressor));
   m.impl("sparse_attn_sharedkv", TORCH_FN(sparse_attn_sharedkv));
   m.impl("sparse_flash_attention_lse", TORCH_FN(sparse_flash_attention_lse));
-  m.impl("sparse_flash_attention_lse_out",
-         TORCH_FN(sparse_flash_attention_lse_out));
 }
 
 }  // namespace xllm_kernel

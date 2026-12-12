@@ -45,10 +45,10 @@ limitations under the License.
 #include <numeric>
 
 #include "common/macros.h"
+#include "core/layers/common/attention_metadata.h"
 #if defined(USE_CUDA) && !defined(USE_MACA)
 #include "core/kernels/cuda/fused_logits_transform.h"
 #endif
-#include "layers/common/attention_metadata.h"
 
 namespace xllm::kernel {
 
@@ -121,6 +121,64 @@ torch::Tensor pack_2d_position_ids(const torch::Tensor& position_ids,
 
 #endif
 }  // namespace
+
+torch::Tensor padded_prefill_attention(
+    const torch::Tensor& query,
+    const torch::Tensor& key,
+    const torch::Tensor& value,
+    const layer::AttentionMetadata& attention) {
+  const double scale = std::sqrt(1.0f / query.size(/*dim=*/-1));
+  const int64_t length = query.size(/*dim=*/0);
+  const int64_t num_heads = query.size(/*dim=*/1);
+  const int64_t num_kv_heads = key.size(/*dim=*/1);
+  const int64_t head_size = query.size(/*dim=*/2);
+  CHECK_EQ(key.size(/*dim=*/0), length);
+  CHECK_EQ(num_heads % num_kv_heads, 0);
+
+  auto valid_tokens =
+      attention.slot_mapping.defined()
+          ? attention.slot_mapping.ge(/*other=*/0)
+          : torch::ones({length},
+                        query.options().dtype(/*dtype=*/torch::kBool));
+  for (const auto& [begin, end] : attention.padding_ranges_) {
+    valid_tokens.slice(/*dim=*/0, begin, end).fill_(/*value=*/false);
+  }
+  auto valid = valid_tokens.unsqueeze(/*dim=*/0);
+  const int64_t sliding_window = attention.sliding_window();
+  const bool use_sliding_window = sliding_window > 0 && sliding_window < length;
+  if (attention.is_causal || use_sliding_window) {
+    const auto positions =
+        torch::arange(length, query.options().dtype(/*dtype=*/torch::kInt64));
+    const auto query_positions = positions.unsqueeze(/*dim=*/1);
+    if (attention.is_causal) {
+      valid = valid.logical_and(positions <= query_positions);
+    }
+    if (use_sliding_window) {
+      valid = valid.logical_and(positions > query_positions - sliding_window);
+    }
+  }
+
+  const int64_t groups = num_heads / num_kv_heads;
+  const auto grouped_query =
+      query.to(/*dtype=*/torch::kFloat32)
+          .permute(/*dims=*/{1, 0, 2})
+          .reshape({num_kv_heads, groups * length, head_size});
+  const auto grouped_key =
+      key.to(/*dtype=*/torch::kFloat32).permute(/*dims=*/{1, 2, 0});
+  auto scores = torch::bmm(grouped_query, grouped_key)
+                    .view({num_heads, length, length})
+                    .mul_(scale);
+  const auto invalid = valid.logical_not();
+  scores.masked_fill_(invalid, -std::numeric_limits<float>::infinity());
+  auto probabilities = torch::softmax(scores, /*dim=*/-1)
+                           .masked_fill_(invalid, /*value=*/0.0)
+                           .to(query.scalar_type())
+                           .view({num_kv_heads, groups * length, length});
+  return torch::bmm(probabilities, value.transpose(/*dim0=*/0, /*dim1=*/1))
+      .view({num_heads, length, head_size})
+      .transpose(/*dim0=*/0, /*dim1=*/1)
+      .contiguous();
+}
 
 void apply_rotary(RotaryParams& params) {
 #if defined(USE_MLU)
@@ -963,7 +1021,6 @@ void masked_indexer_select_paged_kv(MaskedIndexerSelectPagedKVParams& params) {
                                       params.is_prefill,
                                       params.index_topk,
                                       params.kv_cache_block_size,
-                                      params.softmax_scale,
                                       params.q_scale,
                                       params.k_scale_cache,
                                       params.sparse_block_table,
@@ -1324,26 +1381,17 @@ std::pair<torch::Tensor, torch::Tensor> fused_gdn_gating(
 
 torch::Tensor quant_lightning_indexer(QuantLightningIndexerParams& params) {
 #if defined(USE_NPU)
-  return std::get<0>(npu::quant_lightning_indexer(
-      params.query,
-      params.key,
-      params.weights,
-      params.query_dequant_scale,
-      params.key_dequant_scale,
-      /*query_quant_mode=*/0,
-      /*key_quant_mode=*/0,
-      params.actual_seq_lengths_query,
-      params.actual_seq_lengths_key,
-      params.block_table,
-      params.metadata,
-      /*layout_query=*/"TND",
-      /*layout_key=*/"PA_BSND",
-      params.sparse_count,
-      /*sparse_mode=*/3,
-      /*pre_tokens=*/std::numeric_limits<int64_t>::max(),
-      /*next_tokens=*/std::numeric_limits<int64_t>::max(),
-      params.cmp_ratio,
-      /*return_value=*/false));
+  return npu::quant_lightning_indexer(params.query,
+                                      params.key,
+                                      params.weights,
+                                      params.query_dequant_scale,
+                                      params.key_dequant_scale,
+                                      params.metadata,
+                                      params.actual_seq_lengths_query,
+                                      params.actual_seq_lengths_key,
+                                      params.block_table,
+                                      params.sparse_count,
+                                      params.cmp_ratio);
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -1358,13 +1406,13 @@ std::pair<torch::Tensor, torch::Tensor> fused_recurrent_gated_delta_rule(
       params.v,
       params.g,
       params.beta,
-      params.scale,
+      1.0f / std::sqrt(static_cast<float>(params.k.size(/*dim=*/-1))),
       params.initial_state,
-      params.inplace_final_state,
+      /*inplace_final_state=*/true,
       params.cu_seqlens,
       params.ssm_state_indices,
       params.num_accepted_tokens,
-      params.use_qk_l2norm_in_kernel);
+      /*use_qk_l2norm_in_kernel=*/true);
 #elif defined(USE_MUSA)
   return musa::fused_recurrent_gated_delta_rule(params);
 #else
@@ -1419,10 +1467,10 @@ torch::Tensor fused_sigmoid_gating_delta_rule_update(
       params.initial_state_source,
       params.initial_state_indices,
       params.cu_seqlens,
-      params.scale,
-      params.use_qk_l2norm_in_kernel,
-      params.softplus_beta,
-      params.softplus_threshold);
+      /*scale=*/std::nullopt,
+      /*use_qk_l2norm_in_kernel=*/true,
+      /*softplus_beta=*/1.0f,
+      /*softplus_threshold=*/20.0f);
 #elif defined(USE_MUSA)
   return musa::fused_sigmoid_gating_delta_rule_update(params);
 #else
@@ -1789,33 +1837,21 @@ torch::Tensor gated_layer_norm(GatedLayerNormParams& params) {
 #endif
 }
 
-std::tuple<torch::Tensor, torch::Tensor> sparse_attn_sharedkv(
-    SparseAttnSharedkvParams& params) {
+torch::Tensor sparse_attn_sharedkv(SparseAttnSharedkvParams& params) {
 #if defined(USE_NPU)
-  return npu::sparse_attn_sharedkv(
-      params.q,
-      params.ori_kv,
-      params.cmp_kv,
-      params.ori_sparse_indices,
-      params.cmp_sparse_indices,
-      params.ori_block_table,
-      params.cmp_block_table,
-      params.cu_seqlens_q,
-      params.cu_seqlens_ori_kv,
-      params.cu_seqlens_cmp_kv,
-      params.seqused_q,
-      params.seqused_kv,
-      params.sinks,
-      params.metadata,
-      params.softmax_scale,
-      params.cmp_ratio,
-      /*ori_mask_mode=*/4,
-      /*cmp_mask_mode=*/3,
-      /*ori_win_left=*/std::max<int64_t>(params.sliding_window_, /*b=*/1) - 1,
-      /*ori_win_right=*/0,
-      params.layout_q,
-      params.layout_kv,
-      params.return_softmax_lse);
+  return npu::sparse_attn_sharedkv(params.q,
+                                   params.ori_kv,
+                                   params.cmp_kv,
+                                   params.cmp_sparse_indices,
+                                   params.ori_block_table,
+                                   params.cmp_block_table,
+                                   params.cu_seqlens_q,
+                                   params.cu_seqlens_ori_kv,
+                                   params.seqused_kv,
+                                   params.sinks,
+                                   params.metadata,
+                                   params.cmp_ratio,
+                                   params.sliding_window_);
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -1932,7 +1968,7 @@ split_qkv_rmsnorm_mrope(SplitQkvRmsnormMropeParams& params) {
                                                 params.eps,
                                                 params.num_q_heads,
                                                 params.num_kv_heads,
-                                                params.head_size);
+                                                params.q_weight.numel());
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -1965,25 +2001,13 @@ torch::Tensor build_split_qkv_rmsnorm_mrope_gather_pattern(
 torch::Tensor quant_lightning_indexer_metadata(
     QuantLightningIndexerMetadataParams& params) {
 #if defined(USE_NPU)
-  return npu::quant_lightning_indexer_metadata(
-      params.num_heads_q,
-      params.num_heads_k,
-      params.head_dim,
-      /*query_quant_mode=*/0,
-      /*key_quant_mode=*/0,
-      params.actual_seq_lengths_query,
-      params.actual_seq_lengths_key,
-      params.actual_seq_lengths_key.size(/*dim=*/0),
-      params.max_seqlen_q,
-      params.max_seqlen_k,
-      /*layout_query=*/"TND",
-      /*layout_key=*/"PA_BSND",
-      params.sparse_count,
-      /*sparse_mode=*/3,
-      /*pre_tokens=*/std::numeric_limits<int64_t>::max(),
-      /*next_tokens=*/std::numeric_limits<int64_t>::max(),
-      params.cmp_ratio,
-      /*device=*/"npu");
+  return npu::quant_lightning_indexer_metadata(params.num_heads_q,
+                                               params.num_heads_k,
+                                               params.head_dim,
+                                               params.actual_seq_lengths_query,
+                                               params.actual_seq_lengths_key,
+                                               params.sparse_count,
+                                               params.cmp_ratio);
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -1992,30 +2016,13 @@ torch::Tensor quant_lightning_indexer_metadata(
 torch::Tensor sparse_attn_sharedkv_metadata(
     SparseAttnSharedkvMetadataParams& params) {
 #if defined(USE_NPU)
-  const int64_t kv_sequence_count = params.seqused_kv.size(/*dim=*/0);
-  return npu::sparse_attn_sharedkv_metadata(
-      params.num_heads_q,
-      params.num_heads_kv,
-      params.head_dim,
-      params.cu_seqlens_q,
-      params.cu_seqlens_ori_kv,
-      params.cu_seqlens_cmp_kv,
-      params.seqused_q,
-      kv_sequence_count > 0 ? std::optional{params.seqused_kv} : std::nullopt,
-      std::max<int64_t>(kv_sequence_count, /*b=*/1),
-      params.max_seqlen_q,
-      params.max_seqlen_kv,
-      params.ori_topk,
-      params.cmp_topk,
-      params.cmp_ratio,
-      /*ori_mask_mode=*/4,
-      /*cmp_mask_mode=*/3,
-      /*ori_win_left=*/std::max<int64_t>(params.sliding_window_, /*b=*/1) - 1,
-      /*ori_win_right=*/0,
-      params.layout_q,
-      params.layout_kv,
-      params.has_ori_kv,
-      params.has_cmp_kv);
+  return npu::sparse_attn_sharedkv_metadata(params.num_heads_q,
+                                            params.cu_seqlens_q,
+                                            params.cu_seqlens_ori_kv,
+                                            params.seqused_kv,
+                                            params.sliding_window_,
+                                            params.cmp_ratio,
+                                            params.cmp_topk);
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -2031,18 +2038,17 @@ std::pair<torch::Tensor, torch::Tensor> chunk_gated_delta_rule(
 }
 
 std::pair<torch::Tensor, torch::Tensor> mega_chunk_gdn(
-    MegaChunkGdnParams& params) {
+    MegaChunkGdnParams& params,
+    const layer::AttentionMetadata& attention) {
 #if defined(USE_NPU)
   return npu::npu_mega_chunk_gdn(params.q,
                                  params.k,
                                  params.v,
                                  params.g,
                                  params.beta,
-                                 params.scale,
                                  params.initial_state,
-                                 params.output_final_state,
-                                 params.cu_seqlens,
-                                 params.q_seq_lens,
+                                 attention.q_cu_seq_lens,
+                                 attention.query_start_loc_host(),
                                  params.use_qk_l2norm_in_kernel);
 #else
   NOT_IMPLEMENTED();

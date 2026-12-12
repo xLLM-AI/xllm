@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Optional, cast
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from xllm_kernel.ops.attention.dsa.indexer import rotate_hadamard
 from xllm_kernel.ops.gemm import matmul_ein_sum, matmul_ein_sum_out
 
 from xllm.python import distributed, kernels
@@ -206,7 +207,6 @@ class DeepseekYarnRotaryEmbedding(RotaryEmbedding):
         device: Optional[torch.device] = None,
     ) -> None:
         nn.Module.__init__(self)
-        self.head_dim = head_dim
         inv_freq = self._yarn_inv_freq(
             scaling_factor,
             head_dim,
@@ -266,7 +266,6 @@ class DeepseekV3Config:
     hidden_size: int = 2048
     n_layers: int = 61
     n_heads: int = 128
-    head_dim: int = 0
     intermediate_size: int = 10240
     vocab_size: int = 129280
     rms_norm_eps: float = 1e-6
@@ -333,7 +332,6 @@ class DeepseekV3Config:
             hidden_size=hidden,
             n_layers=int(pick_config_value(d, "n_layers", "num_hidden_layers", default=61)),
             n_heads=n_heads,
-            head_dim=int(pick_config_value(d, "head_dim", default=hidden // n_heads)),
             intermediate_size=int(pick_config_value(d, "intermediate_size", default=10240)),
             vocab_size=int(pick_config_value(d, "vocab_size", default=129280)),
             rms_norm_eps=float(pick_config_value(d, "rms_norm_eps", default=1e-6)),
@@ -758,6 +756,7 @@ class DeepseekV3MLP(nn.Module):
 class DeepseekV3MLAAttention(Attention):
     """Absorbed-MLA attention. KV cache stores latent (kv_lora) + rope."""
 
+    is_mla = True
     _linear_type = W8A8StaticLinear
 
     def __init__(
@@ -773,21 +772,13 @@ class DeepseekV3MLAAttention(Attention):
         qk_nope = cfg.qk_nope_head_dim
         qk_rope = cfg.qk_rope_head_dim
         v_head = cfg.v_head_dim
-        scale = (qk_nope + qk_rope) ** -0.5
-        attn_mscale = _yarn_get_mscale(cfg.rope_scaling_factor, cfg.rope_mscale_all_dim)
-        scale = scale * attn_mscale * attn_mscale
         super().__init__(
             num_heads=num_heads,
             num_kv_heads=1,
-            head_dim=kv_lora,
-            scale=scale,
-            sliding_window=0,
             layer_id=layer_id,
         )
         self.cfg = cfg
-        self.qk_nope_head_dim = qk_nope
-        self.qk_rope_head_dim = qk_rope
-        self.v_head_dim = v_head
+        self.mla_mscale = _yarn_get_mscale(cfg.rope_scaling_factor, cfg.rope_mscale_all_dim)
         self.kv_lora_rank = kv_lora
         self.num_heads_local = num_heads
         self.q_lora_rank = cfg.q_lora_rank
@@ -880,7 +871,7 @@ class DeepseekV3MLAAttention(Attention):
                 projection.deq_scale,
                 projection.quant_bias,
                 self.kv_lora_rank,
-                self.qk_rope_head_dim,
+                self.cfg.qk_rope_head_dim,
             )
             (
                 self._mlapo_q_b_weight,
@@ -891,8 +882,8 @@ class DeepseekV3MLAAttention(Attention):
                 self.q_b_proj.deq_scale,
                 self.q_b_proj.quant_bias,
                 self.num_heads_local,
-                self.qk_nope_head_dim,
-                self.qk_rope_head_dim,
+                self.cfg.qk_nope_head_dim,
+                self.cfg.qk_rope_head_dim,
             )
             self._mlapo_input_norm_weight = torch.ones(
                 self.cfg.hidden_size,
@@ -911,10 +902,10 @@ class DeepseekV3MLAAttention(Attention):
         w = self.kv_b_proj.weight.data
         w = w.view(
             self.num_heads_local,
-            self.qk_nope_head_dim + self.v_head_dim,
+            self.cfg.qk_nope_head_dim + self.cfg.v_head_dim,
             self.kv_lora_rank,
         )
-        w_uk, w_uv = w.split([self.qk_nope_head_dim, self.v_head_dim], dim=1)
+        w_uk, w_uv = w.split([self.cfg.qk_nope_head_dim, self.cfg.v_head_dim], dim=1)
         self.W_UK.copy_(w_uk.contiguous())
         self.W_UV.copy_(w_uv.transpose(1, 2).contiguous())
 
@@ -961,7 +952,7 @@ class DeepseekV3MLAAttention(Attention):
             return self._project_separate_a(hidden)
         else:
             projected = projection(hidden)
-        kv, q_a = projected.split([self.kv_lora_rank + self.qk_rope_head_dim, self.q_lora_rank], dim=-1)
+        kv, q_a = projected.split([self.kv_lora_rank + self.cfg.qk_rope_head_dim, self.q_lora_rank], dim=-1)
         return q_a, kv
 
     def _project_separate_a(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1020,8 +1011,8 @@ class DeepseekV3MLAAttention(Attention):
                 self.kv_lora_rank,
                 self.q_lora_rank,
                 self.num_heads_local,
-                self.qk_nope_head_dim,
-                self.qk_rope_head_dim,
+                self.cfg.qk_nope_head_dim,
+                self.cfg.qk_rope_head_dim,
                 self.q_a_layernorm.eps,
                 self.kv_a_layernorm.eps,
                 fuse_q_norm_quant,
@@ -1056,7 +1047,7 @@ class DeepseekV3MLAAttention(Attention):
                 context.slot_mapping[: hidden.shape[0]],
                 self.kv_lora_rank,
                 self.q_lora_rank,
-                self.qk_rope_head_dim,
+                self.cfg.qk_rope_head_dim,
                 self.q_a_layernorm.eps,
             )
         else:
@@ -1083,8 +1074,8 @@ class DeepseekV3MLAAttention(Attention):
                 self.kv_lora_rank,
                 self.q_lora_rank,
                 self.num_heads_local,
-                self.qk_nope_head_dim,
-                self.qk_rope_head_dim,
+                self.cfg.qk_nope_head_dim,
+                self.cfg.qk_rope_head_dim,
                 self.q_a_layernorm.eps,
                 self.kv_a_layernorm.eps,
             )
@@ -1129,13 +1120,13 @@ class DeepseekV3MLAAttention(Attention):
     def _project_attention_output(self, attn_out: torch.Tensor) -> torch.Tensor:
         context = get_forward_context()
         if context.execution_state is not None and self._use_fused_mla_decode:
-            value_shape = (attn_out.shape[0], self.num_heads_local, self.v_head_dim)
+            value_shape = (attn_out.shape[0], self.num_heads_local, self.cfg.v_head_dim)
             v_full = torch.empty(value_shape, dtype=attn_out.dtype, device=attn_out.device)
             matmul_ein_sum_out(attn_out, self.W_UV, v_full)
-            v_full = v_full.view(attn_out.shape[0], self.num_heads_local * self.v_head_dim)
+            v_full = v_full.view(attn_out.shape[0], self.num_heads_local * self.cfg.v_head_dim)
         else:
             v_full = matmul_ein_sum(attn_out, self.W_UV)
-            v_full = v_full.reshape(attn_out.shape[0], self.num_heads_local * self.v_head_dim)
+            v_full = v_full.reshape(attn_out.shape[0], self.num_heads_local * self.cfg.v_head_dim)
         if context.execution_state is None:
             return self._reduce_attention_output(self.o_proj(v_full))
         output_shape = (v_full.shape[0], self.o_proj.out_features)
@@ -1174,23 +1165,23 @@ class DeepseekV3MLAAttention(Attention):
                 prev_topk,
                 reuse_topk,
             )
-            attn_out = backend.execute_mla(q_latent, q_pe, None, None, self, topk=topk, cache_is_preprocessed=True)
+            attn_out = backend.execute_mla(q_latent, q_pe, None, None, self, topk=topk)
             return self._project_attention_output(attn_out), topk
         q_a, kv = self._project_qkv_a(hidden, hidden_scale)
         q_c, q = self._normalize_and_project_query(q_a)
         q = q.view(
             num_tokens,
             self.num_heads_local,
-            self.qk_nope_head_dim + self.qk_rope_head_dim,
+            self.cfg.qk_nope_head_dim + self.cfg.qk_rope_head_dim,
         )
-        q_nope, q_rope = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        q_nope, q_rope = q.split([self.cfg.qk_nope_head_dim, self.cfg.qk_rope_head_dim], dim=-1)
         q_latent = matmul_ein_sum(q_nope, self.W_UK)
         q_pe = kernels.interleaved_rotary_embedding(q_rope, rope_cos, rope_sin)
-        k_latent_raw, k_rope_raw = kv.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        k_latent_raw, k_rope_raw = kv.split([self.kv_lora_rank, self.cfg.qk_rope_head_dim], dim=-1)
         k_latent = self.kv_a_layernorm(k_latent_raw)
         k_pe = kernels.interleaved_rotary_embedding(cast("torch.Tensor", k_rope_raw).unsqueeze(1), rope_cos, rope_sin)
         k_latent_3d = k_latent.view(num_tokens, 1, self.kv_lora_rank)
-        k_pe_3d = k_pe.view(num_tokens, 1, self.qk_rope_head_dim)
+        k_pe_3d = k_pe.view(num_tokens, 1, self.cfg.qk_rope_head_dim)
 
         topk = self._select_topk(
             hidden,
@@ -1239,37 +1230,38 @@ class DeepseekV3Indexer(nn.Module):
         self._q_stream: DeviceStream | None = None
         self._weights_stream: DeviceStream | None = None
         self.n_head = cfg.index_n_heads
-        self.head_dim = cfg.index_head_dim
+        head_dim = cfg.index_head_dim
         self.rope_dim = cfg.qk_rope_head_dim
         self.topk = cfg.index_topk
         self._init_projections(cfg, device)
         dtype = cfg.dtype
-        self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6, dtype=dtype, device=device)
+        self.k_norm = nn.LayerNorm(head_dim, eps=1e-6, dtype=dtype, device=device)
         self.register_buffer(
             "hadamard",
-            _create_hadamard_matrix(self.head_dim, dtype, device),
+            _create_hadamard_matrix(head_dim, dtype, device),
             persistent=False,
         )
 
     def _init_projections(self, cfg: DeepseekV3Config | Glm52Config, device: torch.device) -> None:
         dtype = cfg.dtype
-        self.wq_b = nn.Linear(cfg.q_lora_rank, self.n_head * self.head_dim, bias=False, dtype=dtype, device=device)
+        self.wq_b = nn.Linear(cfg.q_lora_rank, self.n_head * cfg.index_head_dim, bias=False, dtype=dtype, device=device)
         self.wk_weights_proj = nn.Linear(
             cfg.hidden_size,
-            self.head_dim + self.n_head,
+            cfg.index_head_dim + self.n_head,
             bias=False,
             dtype=dtype,
             device=device,
         )
 
     def _project_k_and_weights(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.wk_weights_proj(hidden).split([self.head_dim, self.n_head], dim=-1)
+        projected = self.wk_weights_proj(hidden)
+        return projected.split((projected.size(-1) - self.n_head, self.n_head), dim=-1)
 
     def _project_key(self, hidden: torch.Tensor) -> torch.Tensor:
-        return F.linear(hidden, self.wk_weights_proj.weight[: self.head_dim])
+        return F.linear(hidden, self.wk_weights_proj.weight[: -self.n_head])
 
     def _project_weights(self, hidden: torch.Tensor) -> torch.Tensor:
-        return F.linear(hidden, self.wk_weights_proj.weight[self.head_dim :])
+        return F.linear(hidden, self.wk_weights_proj.weight[-self.n_head :])
 
     def _apply_interleaved_rope(
         self,
@@ -1282,7 +1274,7 @@ class DeepseekV3Indexer(nn.Module):
         cos = cos.view(-1, self.rope_dim)
         sin = sin.view(-1, self.rope_dim)
         rope_input = value.unsqueeze(1) if value.ndim == 2 else value
-        kernels.npu_inplace_partial_rotary_mul(rope_input, cos, sin, 0, self.rope_dim)
+        kernels.npu_inplace_partial_rotary_mul(rope_input, cos, sin)
         return value
 
     def refresh_key_cache(
@@ -1301,7 +1293,7 @@ class DeepseekV3Indexer(nn.Module):
             k = self._apply_interleaved_rope(k, cos_sin)
         else:
             _validate_rope_cos_sin(cos_sin, k, self.rope_dim, False, "indexer cache K")
-            k_pe, k_nope = torch.split(k, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1)
+            k_pe, k_nope = torch.split(k, [self.rope_dim, k.size(-1) - self.rope_dim], dim=-1)
             k_pe = apply_rotary_half(k_pe.unsqueeze(1), *cos_sin).squeeze(1)
             k = torch.cat([k_pe, k_nope], dim=-1)
         if ctx.cp_context is not None:
@@ -1313,8 +1305,7 @@ class DeepseekV3Indexer(nn.Module):
         k_scale = None
         use_quant_indexer = index_cache.dtype == torch.int8 and index_cache_scale is not None
         if use_quant_indexer:
-            rotation_scale = self.head_dim**-0.5
-            k = torch.matmul(k, self.hadamard) * rotation_scale
+            k = rotate_hadamard(k, self.hadamard)
             k, k_scale = kernels.dynamic_quant(k)
             assert k_scale is not None
             k_scale = k_scale.unsqueeze(-1).to(torch.float16)
@@ -1330,11 +1321,11 @@ class DeepseekV3Indexer(nn.Module):
             q = self.wq_b.forward_quantized(*qr)
         else:
             q = self.wq_b(qr)
-        q = q.view(-1, self.n_head, self.head_dim)
+        q = q.unflatten(-1, (self.n_head, -1))
         if self.indexer_rope_interleave:
             return self._apply_interleaved_rope(q, cos_sin)
         _validate_rope_cos_sin(cos_sin, q, self.rope_dim, False, "indexer query")
-        q_pe, q_nope = torch.split(q, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1)
+        q_pe, q_nope = torch.split(q, [self.rope_dim, q.size(-1) - self.rope_dim], dim=-1)
         q_pe = apply_rotary_half(q_pe, *cos_sin)
         return torch.cat([q_pe, q_nope], dim=-1)
 
@@ -1402,15 +1393,12 @@ class DeepseekV3Indexer(nn.Module):
             if pad_heads < 0:
                 raise RuntimeError(f"Indexer expected index_n_heads<={required_q_heads}, got {self.n_head}")
 
-            rotation_scale = self.head_dim**-0.5
-            q = torch.matmul(q, self.hadamard) * rotation_scale
+            q = rotate_hadamard(q, self.hadamard)
             q, q_scale = kernels.dynamic_quant(q)
             assert q_scale is not None
             q_scale = q_scale.to(torch.float16)
             assert index_cache_scale is not None
-            weight_scale = self.head_dim**-0.5 * self.n_head**-0.5
-            # xLLM stores one index key per source token.
-            cmp_ratio = 1
+            weight_scale = q.size(-1) ** -0.5 * self.n_head**-0.5
 
             if pad_heads:
                 # Zero-padding query heads and their weights preserves the scores.
@@ -1427,7 +1415,7 @@ class DeepseekV3Indexer(nn.Module):
                     dim=1,
                 )
 
-            qli_metadata = ctx.get_quant_indexer_metadata(required_q_heads, self.head_dim, self.topk, cmp_ratio)
+            qli_metadata = ctx.get_quant_indexer_metadata(q, index_cache, self.topk)
             topk = kernels.quant_lightning_indexer(
                 q,
                 index_cache,
@@ -1439,45 +1427,16 @@ class DeepseekV3Indexer(nn.Module):
                 actual_seq_kv,
                 block_table,
                 self.topk,
-                cmp_ratio,
             )
         else:
-            topk = self._select_unquantized(q, index_cache, weights, ctx, block_table)
+            topk = kernels.lightning_indexer(
+                q, index_cache, weights, actual_seq_q, actual_seq_kv, block_table, topk=self.topk
+            )
         if ctx.cp_context is not None:
             local_topk = topk.new_full((ctx.cp_context.total_local, *topk.shape[1:]), -1)
             local_topk.index_copy_(0, ctx.cp_context.query_index, topk)
             topk = local_topk
         return topk
-
-    def _select_unquantized(
-        self,
-        q: torch.Tensor,
-        index_cache: torch.Tensor,
-        weights: torch.Tensor,
-        ctx: MlaIndexContext,
-        block_table: torch.Tensor,
-    ) -> torch.Tensor:
-        key_heads = index_cache.size(2) if index_cache.dim() >= 3 else 1
-        shape = (q.size(0), key_heads, self.topk)
-        indices = torch.empty(shape, dtype=torch.int32, device=q.device)
-        values = torch.empty(shape, dtype=torch.bfloat16, device=q.device)
-        return kernels.lightning_indexer_out(
-            q,
-            index_cache,
-            weights,
-            ctx.actual_seq_q,
-            ctx.actual_seq_kv,
-            block_table,
-            "TND",
-            "PA_BSND",
-            self.topk,
-            3,
-            9223372036854775807,
-            9223372036854775807,
-            False,
-            indices,
-            values,
-        )
 
 
 class DeepseekV3MoE(nn.Module):

@@ -199,7 +199,6 @@ def test_glm_quant_indexer_without_cp_uses_materialized_scale() -> None:
     indexer = glm5_2.Glm52Indexer.__new__(glm5_2.Glm52Indexer)
     nn.Module.__init__(indexer)
     indexer.n_head = 1
-    indexer.head_dim = 2
     indexer.rope_dim = 0
     indexer.topk = 2
     indexer.indexer_rope_interleave = False
@@ -456,7 +455,7 @@ def test_npu_sparse_flash_attention_passes_none_rope() -> None:
             actual_q,
             actual_kv,
             block_table,
-            sparse_mode=0,
+            is_causal=False,
             return_lse=False,
         )
     assert out is attn_out

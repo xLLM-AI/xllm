@@ -24,12 +24,12 @@ namespace xllm {
 namespace layer {
 
 TEST(DeepseekV4IndexerTest, DsaTokenSlotsTrackCurrentDecodeStep) {
-  ModelParams params_owner;
-  ModelParams& params = params_owner;
+  ModelParams params;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 2;
   params.attention.host.kv_seq_lens = {5, 8};
   params.attention.host.q_seq_lens = {1, 1};
+  params.attention.host.q_cu_seq_lens = {0, 1, 2};
   params.attention.device.new_cache_slots =
       torch::tensor({10, 20}, torch::kInt32);
   params.multi_block_tables = {
@@ -63,12 +63,12 @@ TEST(DeepseekV4IndexerTest, DsaTokenSlotsTrackCurrentDecodeStep) {
 }
 
 TEST(DeepseekV4IndexerTest, DsaSwaBlockTableUsesLogicalColumnsWithoutWrap) {
-  ModelParams params_owner;
-  ModelParams& params = params_owner;
+  ModelParams params;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 1;
   params.attention.host.kv_seq_lens = {1537};
   params.attention.host.q_seq_lens = {1};
+  params.attention.host.q_cu_seq_lens = {0, 1};
   params.meta.q_max_seq_len = 1;
   params.meta.kv_max_seq_len = 1537;
   params.attention.device.new_cache_slots =
@@ -105,14 +105,14 @@ TEST(DeepseekV4IndexerTest, DsaSwaBlockTableUsesLogicalColumnsWithoutWrap) {
 }
 
 TEST(DeepseekV4IndexerTest, DsaSwaUsesExplicitBlockParallelSlots) {
-  ModelParams params_owner;
-  ModelParams& params = params_owner;
+  ModelParams params;
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   params.meta.num_sequences = 3;
   params.meta.q_max_seq_len = 1;
   params.meta.kv_max_seq_len = 8;
   params.attention.host.kv_seq_lens = {8, 8, 8};
   params.attention.host.q_seq_lens = {1, 1, 1};
+  params.attention.host.q_cu_seq_lens = {0, 1, 2, 3};
   params.attention.host.new_cache_slots = {5, 6, 7};
   params.multi_block_tables = {
       torch::tensor({{0, 1, 2}, {0, 1, 2}, {0, 1, 2}}, torch::kInt32)};
@@ -135,14 +135,14 @@ TEST(DeepseekV4IndexerTest, DsaSwaUsesExplicitBlockParallelSlots) {
 }
 
 TEST(DeepseekV4IndexerTest, DsaDummyAttentionUsesPositionDevice) {
-  ModelParams params_owner;
-  ModelParams& params = params_owner;
+  ModelParams params;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 1;
   params.meta.q_max_seq_len = 0;
   params.meta.kv_max_seq_len = 0;
   params.attention.host.kv_seq_lens = {0};
   params.attention.host.q_seq_lens = {0};
+  params.attention.host.q_cu_seq_lens = {0, 0};
 
   const auto positions = torch::empty({0}, torch::kInt64);
   const std::vector<DSAGroupInfo> group_infos;
@@ -151,7 +151,7 @@ TEST(DeepseekV4IndexerTest, DsaDummyAttentionUsesPositionDevice) {
   auto metadata =
       DSAMetadataBuilder::build(params, positions, caches_info, group_infos);
 
-  EXPECT_TRUE(metadata.is_dummy);
+  EXPECT_TRUE(!metadata.has_query_tokens());
   EXPECT_TRUE(metadata.slot_mapping.defined());
   EXPECT_EQ(metadata.slot_mapping.device(), positions.device());
   EXPECT_TRUE(torch::equal(metadata.q_seq_lens.cpu(),

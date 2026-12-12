@@ -27,14 +27,17 @@ namespace xllm::mlu::model {
 // Keep captured device tensor addresses stable across graph replays.
 class Glm5NextGraphMetadataState final : public ModelGraphMetadataState {
  public:
-  void prepare(const torch::Tensor& positions, ModelParams& params);
+  void prepare(const torch::Tensor& positions,
+               ModelParams& params,
+               const ModelArgs& args);
 
  private:
   std::shared_ptr<layer::AttentionMetadata> metadata_;
 };
 
 inline void Glm5NextGraphMetadataState::prepare(const torch::Tensor& positions,
-                                                ModelParams& params) {
+                                                ModelParams& params,
+                                                const ModelArgs& args) {
   const auto& attention = params.attention.device;
   const size_t graph_rows = attention.kv_seq_lens.numel();
   if (!params.embedding.linear_state_ids.empty() &&
@@ -44,13 +47,12 @@ inline void Glm5NextGraphMetadataState::prepare(const torch::Tensor& positions,
   }
   if (!metadata_) {
     metadata_ = std::make_shared<layer::AttentionMetadata>(
-        layer::AttentionMetadataBuilder::build(params,
-                                               /*enable_mla=*/true,
-                                               /*compute_dtype=*/"half",
-                                               /*attn_mask=*/std::nullopt,
-                                               positions.device()));
-    // Zero sizes the workspace from the static block-table width.
-    metadata_->max_seq_len = 0;
+        layer::AttentionMetadataBuilder::build(
+            params,
+            &args,
+            positions.device(),
+            layer::AttentionMetadataBuildOptions{.kv_len_bound_ = 0}));
+    metadata_->compute_dtype = "half";
     params.attn_metadata = metadata_;
     layer::prepare_glm5_next_kpool_metadata(*params.attn_metadata);
     return;

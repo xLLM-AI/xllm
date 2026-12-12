@@ -267,6 +267,8 @@ def test_npu_fused_attention_preparation_matches_unfused_after_reload() -> None:
         attention_bias=True,
     )
 
+    head_dim = cfg.head_dim or cfg.hidden_size // cfg.n_heads
+
     def new_layer() -> NpuQwen3_5Attention:
         layer = NpuQwen3_5Attention(
             cfg,
@@ -280,22 +282,22 @@ def test_npu_fused_attention_preparation_matches_unfused_after_reload() -> None:
 
     def checkpoint(offset: float) -> dict[str, torch.Tensor]:
         query = torch.arange(
-            2 * cfg.n_heads * cfg.head_dim * cfg.hidden_size,
+            2 * cfg.n_heads * head_dim * cfg.hidden_size,
             dtype=torch.float32,
-        ).view(2 * cfg.n_heads * cfg.head_dim, cfg.hidden_size)
+        ).view(2 * cfg.n_heads * head_dim, cfg.hidden_size)
         key = torch.arange(
-            cfg.n_kv_heads * cfg.head_dim * cfg.hidden_size,
+            cfg.n_kv_heads * head_dim * cfg.hidden_size,
             dtype=torch.float32,
-        ).view(cfg.n_kv_heads * cfg.head_dim, cfg.hidden_size)
+        ).view(cfg.n_kv_heads * head_dim, cfg.hidden_size)
         query_bias = torch.arange(
-            2 * cfg.n_heads * cfg.head_dim,
+            2 * cfg.n_heads * head_dim,
             dtype=torch.float32,
         )
         key_bias = torch.arange(
-            cfg.n_kv_heads * cfg.head_dim,
+            cfg.n_kv_heads * head_dim,
             dtype=torch.float32,
         )
-        q_norm = torch.arange(cfg.head_dim, dtype=torch.float32)
+        q_norm = torch.arange(head_dim, dtype=torch.float32)
         return {
             "q_proj.weight": query + offset,
             "k_proj.weight": key + offset,
@@ -304,7 +306,7 @@ def test_npu_fused_attention_preparation_matches_unfused_after_reload() -> None:
             "k_proj.bias": key_bias + offset,
             "v_proj.bias": key_bias + offset + 1000,
             "o_proj.weight": torch.full(
-                (cfg.hidden_size, cfg.n_heads * cfg.head_dim),
+                (cfg.hidden_size, cfg.n_heads * head_dim),
                 offset,
             ),
             "o_proj.bias": torch.full((cfg.hidden_size,), offset),
@@ -381,7 +383,7 @@ def test_npu_fused_attention_preparation_matches_unfused_after_reload() -> None:
     unfused_query, unfused_gate = unfused_qg.view(
         2,
         cfg.n_heads,
-        2 * cfg.head_dim,
+        2 * head_dim,
     ).chunk(2, dim=-1)
     fused_qg = torch.nn.functional.linear(
         hidden,
@@ -1775,7 +1777,7 @@ def test_npu_mega_prefill_metadata_is_shared_within_one_forward() -> None:
         has_initial_state=torch.tensor([False, True]),
         q_seq_lens_host=torch.tensor([127, 129], dtype=torch.int32),
         q_cu_seq_lens=torch.tensor([0, 127, 256], dtype=torch.int32),
-        q_cu_seq_lens_host_values=[127, 256],
+        q_cu_seq_lens_host_values=[0, 127, 256],
         slot_mapping=torch.zeros(256, dtype=torch.int32),
         is_prefill=True,
         is_chunked_prefill=False,

@@ -532,7 +532,7 @@ def test_executor_reuses_non_causal_graph_with_fresh_preparation_and_rejects_cha
         page_size=4,
         is_mla=False,
         prepare_metadata=lambda metadata, **_kwargs: SimpleNamespace(
-            actual_seq_q=list(metadata.q_cu_seq_lens_host_values), query_ends=None
+            actual_seq_q=list(metadata.q_cu_seq_lens_host_values[1:]), query_ends=None
         ),
     )
     block_runner = DecodeAclGraphRunner(
@@ -552,10 +552,9 @@ def test_executor_reuses_non_causal_graph_with_fresh_preparation_and_rejects_cha
     executor.decode_graph_runner = block_runner
     metadata = _metadata()
     metadata.is_causal = False
-    metadata.max_query_len = query_width
     metadata.q_seq_lens = torch.tensor([query_width, query_width], dtype=torch.int32)
     metadata.q_cu_seq_lens = torch.tensor([0, query_width, 2 * query_width], dtype=torch.int32)
-    metadata.q_cu_seq_lens_host_values = [query_width, 2 * query_width]
+    metadata.q_cu_seq_lens_host_values = [0, query_width, 2 * query_width]
     metadata.slot_mapping = torch.arange(2 * query_width, dtype=torch.int32)
     metadata.block_table = torch.tensor([[11, 12, 13], [21, 22, 23]], dtype=torch.int32)
     metadata.kv_seq_lens = torch.tensor([query_width + 1, query_width + 4], dtype=torch.int32)
@@ -620,9 +619,9 @@ def test_causal_and_non_causal_graph_buffer_ownership(
 ) -> None:
     runner.num_decode_tokens_per_req = 4
     runner.attention_backend.prepare_metadata = lambda metadata, **_kwargs: SimpleNamespace(
-        actual_seq_q=list(metadata.q_cu_seq_lens_host_values),
+        actual_seq_q=list(metadata.q_cu_seq_lens_host_values[1:]),
         actual_seq_kv=list(metadata.kv_seq_lens_host_values),
-        query_ends=list(metadata.q_cu_seq_lens_host_values),
+        query_ends=list(metadata.q_cu_seq_lens_host_values[1:]),
     )
     tokens = torch.arange(2, dtype=torch.int32)
     token_metadata = _metadata()
@@ -632,7 +631,7 @@ def test_causal_and_non_causal_graph_buffer_ownership(
     request_metadata.is_causal = False
     request_metadata.q_seq_lens = torch.full((sequences,), query_width, dtype=torch.int32)
     request_metadata.q_cu_seq_lens = torch.arange(sequences + 1, dtype=torch.int32) * query_width
-    request_metadata.q_cu_seq_lens_host_values = [query_width * (index + 1) for index in range(sequences)]
+    request_metadata.q_cu_seq_lens_host_values = list(range(0, (sequences + 1) * query_width, query_width))
     request_metadata.block_table = torch.full((sequences, 2), 11, dtype=torch.int32)
     request_metadata.kv_seq_lens = torch.full((sequences,), 5, dtype=torch.int32)
     request_metadata.kv_seq_lens_host_values = [5] * sequences

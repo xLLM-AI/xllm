@@ -19,9 +19,11 @@ cc_library(
     npu_kernels
   HDRS
     npu_ops_api.h
+    aclnn/fused_infer_attention.h
     aclnn/pytorch_npu_helper.hpp
   SRCS
     active.cpp
+    aclnn/fused_infer_attention.cpp
     attention.cpp
     fused_layernorm.cpp
     npu_adalayernorm.cpp

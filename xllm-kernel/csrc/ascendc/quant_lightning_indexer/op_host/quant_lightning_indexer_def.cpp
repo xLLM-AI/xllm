@@ -14,6 +14,8 @@ the full text of the License.  */
  * \brief
  */
 
+#include <cstdint>
+
 #include "register/op_def_registry.h"
 
 namespace ops {
@@ -87,14 +89,8 @@ class XllmKernelQuantLightningIndexer : public OpDef {
     this->Attr("sparse_mode")
         .AttrType(OPTIONAL)
         .Int(3);  // 3: 默认值，只计算下三角
-    this->Attr("pre_tokens")
-        .AttrType(OPTIONAL)
-        .Int(
-            9223372036854775807);  // 9223372036854775807: 默认值，int64的最大值
-    this->Attr("next_tokens")
-        .AttrType(OPTIONAL)
-        .Int(
-            9223372036854775807);  // 9223372036854775807: 默认值，int64的最大值
+    this->Attr(/*name=*/"pre_tokens").AttrType(OPTIONAL).Int(INT64_MAX);
+    this->Attr(/*name=*/"next_tokens").AttrType(OPTIONAL).Int(INT64_MAX);
     this->Attr("cmp_ratio").AttrType(OPTIONAL).Int(1);  // 1: 压缩率
     this->Attr("return_values")
         .AttrType(OPTIONAL)

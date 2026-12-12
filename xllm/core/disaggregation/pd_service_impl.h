@@ -32,7 +32,7 @@ class Request;
 class Sequence;
 class PDScheduler;
 class Options;
-class ModelArgs;
+struct ModelArgs;
 
 // Immutable response configuration supplied when the PD RPC service starts.
 struct PDServiceOptions {

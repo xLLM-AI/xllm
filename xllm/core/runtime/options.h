@@ -104,8 +104,6 @@ class Options {
   // task type, support 'generate' and 'embed' currently
   PROPERTY(std::string, task_type) = "generate";
 
-  PROPERTY(bool, enable_mla) = false;
-
   PROPERTY(std::string, npu_kernel_backend) = "AUTO";
 
   // master node address when we launch a multi-node task.

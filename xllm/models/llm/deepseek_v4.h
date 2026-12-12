@@ -444,7 +444,7 @@ inline void build_dcp_local_seq_lens(
   dsa.seq_lens_q = q_lens;
   dsa.actual_seq_lengths_query = util::make_query_start_loc(q_lens);
   params.attention.device.q_cu_seq_lens = dsa.actual_seq_lengths_query;
-  params.attention.host.q_cu_seq_lens = util::cu_num_tokens(local_q);
+  params.attention.host.q_cu_seq_lens = util::query_start_loc(local_q);
 
   const int64_t local_q_max = util::max_len(local_q);
   params.meta.q_max_seq_len = static_cast<int32_t>(local_q_max);
@@ -483,7 +483,16 @@ inline void normalize_graph_metadata_input_params(ModelParams& params) {
   // Graph forward tensors are padded to the decode bucket. Build metadata
   // for the same padded row count so compressor/attention inputs agree.
   trim_lens_vec(params.attention.host.kv_seq_lens);
-  trim_lens_vec(params.attention.host.q_seq_lens);
+  auto& host = params.attention.host;
+  trim_lens_vec(host.q_seq_lens);
+  auto& query_offsets = host.q_cu_seq_lens;
+  if (actual_metadata_rows == 0) {
+    query_offsets.assign(/*count=*/1, /*value=*/0);
+  } else {
+    CHECK_GT(query_offsets.size(), actual_metadata_rows);
+    query_offsets.resize(actual_metadata_rows + 1);
+  }
+  query_offsets.resize(padded_metadata_rows + 1, query_offsets.back());
   params.meta.num_sequences = static_cast<int32_t>(padded_metadata_rows);
   params.meta.actual_num_sequences = static_cast<int32_t>(actual_metadata_rows);
 }
@@ -716,11 +725,6 @@ class DeepseekV4ModelImpl
     deepseek_v4_clamp_multi_block_tables(modified_input_params,
                                          group_infos_.size());
     if (modified_input_params.meta.actual_num_sequences == 0) {
-      // Graph metadata must keep the bucket-shaped sequence count used during
-      // capture/replay. The normal empty-DP fallback intentionally shrinks the
-      // request to one dummy token for eager/forward execution; using it here
-      // would capture a too-small packed metadata buffer and later replay can
-      // exceed that persistent capacity when another DP shard has real tokens.
       if (modified_input_params.meta.num_sequences > 0) {
         fill_empty_dp_rank_graph_metadata_input_params(
             modified_input_params,
@@ -773,11 +777,15 @@ class DeepseekV4ModelImpl
     const bool is_empty_dp_rank = input_params.meta.num_sequences == 0 ||
                                   is_graph_empty_dp_rank || !tokens.defined() ||
                                   tokens.numel() == 0;
-    if (is_empty_dp_rank && !acl_graph_forward) {
+    const bool empty_eager_batch = is_empty_dp_rank && !acl_graph_forward;
+    if (empty_eager_batch) {
       tokens = torch::tensor(
           {1}, torch::TensorOptions().dtype(torch::kInt32).device(device_));
       positions = torch::tensor(
           {0}, torch::TensorOptions().dtype(torch::kInt32).device(device_));
+    } else if (input_params.attn_metadata) {
+      CHECK(input_params.attn_metadata->dsa_metadata)
+          << "DeepSeek V4 requires DSA metadata for attention";
     }
 
     auto inputs_embeds = input_params.embedding.input_embedding;
@@ -801,18 +809,17 @@ class DeepseekV4ModelImpl
     }
 
     auto modified_input_params = input_params.clone();
-    if (is_empty_dp_rank && !acl_graph_forward) {
-      fill_empty_dp_rank_input_params(modified_input_params, &kv_caches);
-    }
     if (acl_graph_forward) {
       normalize_graph_metadata_input_params(modified_input_params);
     }
     auto& dp_token_nums = modified_input_params.parallel.dp_global_token_nums;
-    // DP helper: keep zero entries at least 1 to avoid empty slices/padding
-    // in xllm DP utilities. DeepSeek V4 not use DP today.
     std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
 
-    if (!modified_input_params.attn_metadata) {
+    if (empty_eager_batch) {
+      modified_input_params.attn_metadata =
+          std::make_shared<layer::AttentionMetadata>(
+              AttentionHostInput{.q_cu_seq_lens = {0}});
+    } else if (!modified_input_params.attn_metadata) {
       modified_input_params.attn_metadata =
           build_attention_metadata_for_forward(positions,
                                                modified_input_params);
@@ -847,7 +854,8 @@ class DeepseekV4ModelImpl
       }
       build_dsa_rope_metadata(dsa, input_rope_by_ratio);
       if (acl_graph_forward || !metadata_prepared) {
-        build_precomputed_metadata(dsa, modified_input_params);
+        layer::build_deepseek_v4_sparse_metadata(
+            attn_metadata, model_args_, dp_local_tp_size_, max_swa_kv_len_);
       }
     }
 
@@ -1186,9 +1194,7 @@ class DeepseekV4ModelImpl
     return attn_metadata;
   }
 
-  void fill_empty_dp_rank_input_params(
-      ModelParams& params,
-      const std::vector<KVCache>* kv_caches = nullptr) const {
+  void fill_empty_dp_rank_input_params(ModelParams& params) const {
     const bool is_chunked_prefill =
         params.meta.batch_forward_type.is_chunked_prefill();
     params.attn_metadata = nullptr;
@@ -1214,7 +1220,7 @@ class DeepseekV4ModelImpl
                                          : BatchForwardType::DECODE;
     params.attention.host.kv_seq_lens = {dummy_kv_len};
     params.attention.host.q_seq_lens = {1};
-    params.attention.host.q_cu_seq_lens = {1};
+    params.attention.host.q_cu_seq_lens = {0, 1};
     params.attention.device.kv_seq_lens =
         torch::tensor(params.attention.host.kv_seq_lens, cpu_int_options);
     params.attention.device.q_seq_lens =
@@ -1236,35 +1242,11 @@ class DeepseekV4ModelImpl
     const int32_t manager_num = static_cast<int32_t>(group_infos_.size());
     params.multi_block_tables.reserve(manager_num);
     for (int32_t manager_id = 0; manager_id < manager_num; ++manager_id) {
-      int64_t block_num = 1;
-      if (kv_caches != nullptr && !kv_caches->empty()) {
-        block_num = empty_dp_rank_cache_blocks_for_group(manager_id,
-                                                         kv_caches->front());
-      }
-      block_num = std::max<int64_t>(block_num, 1);
       params.multi_block_tables.emplace_back(
-          torch::zeros({1, block_num}, cpu_int_options));
+          torch::zeros(/*size=*/{1, 1}, cpu_int_options));
     }
   }
 
-  int64_t empty_dp_rank_cache_blocks_for_group(int32_t group_id,
-                                               const KVCache& kv_cache) const {
-    if (group_id < 0 || group_id >= static_cast<int32_t>(group_infos_.size())) {
-      return 1;
-    }
-    const auto& group_info = group_infos_[group_id];
-    const int64_t block_size = std::max<int64_t>(group_info.block_size, 1);
-    torch::Tensor cache;
-    if (group_info.type == DSACacheType::SLIDING_WINDOW) {
-      cache = kv_cache.get_swa_cache();
-    } else if (group_info.type == DSACacheType::TOKEN) {
-      cache = kv_cache.get_k_cache();
-    }
-    if (!cache.defined() || cache.dim() == 0) {
-      return 1;
-    }
-    return std::max<int64_t>((cache.size(0) + block_size - 1) / block_size, 1);
-  }
   void build_dsa_rope_metadata(
       layer::DSAMetadata& dsa,
       std::unordered_map<int32_t, layer::DeepseekV4RotaryEmbedding::CosSinPair>&
@@ -1340,20 +1322,8 @@ class DeepseekV4ModelImpl
     // is global_kv - global_q. Localizing it to global_kv - local_q tells them
     // to skip a prefix that is not there, which drives the compressed block
     // count to zero and the kernel launches with blockDim == 0.
-    // build_precomputed_metadata does not read start_pos, so nothing between
-    // here and the layer loop needs the localized form.
-    //
-    build_precomputed_metadata(dsa, params);
-  }
-
-  void build_precomputed_metadata(layer::DSAMetadata& dsa,
-                                  const ModelParams& params) const {
     layer::build_deepseek_v4_sparse_metadata(
-        dsa,
-        model_args_,
-        dp_local_tp_size_,
-        params.meta.batch_forward_type.no_decode(),
-        max_swa_kv_len_);
+        *params.attn_metadata, model_args_, dp_local_tp_size_, max_swa_kv_len_);
   }
 
   torch::Tensor hc_head(const torch::Tensor& x) {
@@ -1480,15 +1450,7 @@ inline void load_deepseek_v4_model_args(const JsonReader& json,
   LOAD_ARG_OR(q_lora_rank, "q_lora_rank", 1024);
   LOAD_ARG_OR(qk_rope_head_dim, "qk_rope_head_dim", 64);
   LOAD_ARG_OR(n_kv_heads, "num_key_value_heads", 1);
-  LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {
-    if (args->head_dim() > 0) {
-      return args->head_dim();
-    }
-    if (args->hidden_size() > 0 && args->n_heads() > 0) {
-      return args->hidden_size() / args->n_heads();
-    }
-    return int64_t{0};
-  });
+  LOAD_ARG_OR_FUNC(head_dim, /*json_name=*/"head_dim", [] { return 0; });
   LOAD_ARG_OR(hidden_act, "hidden_act", "silu");
   LOAD_ARG_OR_FUNC(intermediate_size, "intermediate_size", [&] {
     return resolve_dense_intermediate_size(*args);

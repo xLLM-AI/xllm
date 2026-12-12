@@ -76,7 +76,7 @@ class Phi3Config(Phi3CheckpointConfig):
         for rank, size in ((self.tp_rank, self.tp_size), (self.dp_rank, self.dp_size)):
             if isinstance(rank, bool) or not isinstance(rank, int) or not 0 <= rank < size:
                 raise ValueError(f"parallel rank {rank!r} must be an integer in [0, {size})")
-        if self.head_dim % 2:
+        if self.hidden_size // self.num_attention_heads % 2:
             raise ValueError("Phi-3 full rotary embedding requires an even head_dim")
         for name in ("rms_norm_eps", "rope_theta"):
             value = getattr(self, name)
@@ -146,9 +146,9 @@ class Phi3Attention(nn.Module):
         self.num_heads = cfg.num_attention_heads // cfg.tp_size
         self.num_kv_heads = cfg.num_key_value_heads // cfg.tp_size
         self.cfg = cfg
-        self.head_dim = cfg.head_dim
-        self.q_size = self.num_heads * self.head_dim
-        self.kv_size = self.num_kv_heads * self.head_dim
+        self.q_size = cfg.hidden_size // tp
+        head_dim = self.q_size // self.num_heads
+        self.kv_size = self.num_kv_heads * head_dim
 
         self.qkv_proj = ColumnParallelLinear(
             cfg.hidden_size,
@@ -169,8 +169,6 @@ class Phi3Attention(nn.Module):
         self.attn = Attention(
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
-            head_dim=self.head_dim,
-            scale=self.head_dim**-0.5,
             sliding_window=cfg.sliding_window,
             layer_id=layer_id,
         )
@@ -182,15 +180,14 @@ class Phi3Attention(nn.Module):
         half_sin: torch.Tensor,
     ) -> torch.Tensor:
         qkv = self.qkv_proj(hidden)
-        num_tokens = qkv.size(0)
-        q = qkv[:, : self.q_size].view(num_tokens, self.num_heads, self.head_dim)
-        k = qkv[:, self.q_size : self.q_size + self.kv_size].view(num_tokens, self.num_kv_heads, self.head_dim)
+        q = qkv[:, : self.q_size].unflatten(-1, (self.num_heads, -1))
+        k = qkv[:, self.q_size : self.q_size + self.kv_size].unflatten(-1, (self.num_kv_heads, -1))
         v = qkv[:, self.q_size + self.kv_size :]
 
         q = apply_rotary_half(q, half_cos, half_sin)
         k = apply_rotary_half(k, half_cos, half_sin)
 
-        attn_out = self.attn(q.reshape(num_tokens, self.q_size), k.reshape(num_tokens, self.kv_size), v)
+        attn_out = self.attn(q.flatten(1), k.flatten(1), v)
         return self.o_proj(attn_out)
 
     def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
@@ -261,7 +258,7 @@ class Phi3Model(nn.Module):
             cfg.vocab_size, cfg.hidden_size // tp, tp, dtype=dtype, device=device
         )
         self.rotary = RotaryEmbedding(
-            cfg.head_dim,
+            cfg.hidden_size // cfg.num_attention_heads,
             cfg.max_position_embeddings,
             cfg.rope_theta,
             dtype=dtype,

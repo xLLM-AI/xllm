@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include "core/framework/model/model_args.h"
+#include "core/framework/model/model_type.h"
 
 namespace xllm {
 
@@ -26,8 +27,15 @@ inline void configure_flashinfer_kv_cache_layout(ModelArgs& model_args) {
   // The validated FA2 path requires D=96 padded to 128. Projection, RoPE and
   // attention scale retain the logical width. MLA owns a different geometry;
   // already supported widths do not require additional storage.
-  if (!model_args.enable_mla() && model_args.head_dim() == 96 &&
-      model_args.kv_cache_storage_head_dim() == 0) {
+  if (is_mla_model_type(model_args.model_type()) ||
+      model_args.kv_cache_storage_head_dim() != 0) {
+    return;
+  }
+  const int64_t head_dim =
+      model_args.head_dim() != 0
+          ? model_args.head_dim()
+          : model_args.hidden_size() / model_args.n_heads();
+  if (head_dim == 96) {
     model_args.kv_cache_storage_head_dim() = 128;
   }
 }

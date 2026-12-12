@@ -166,8 +166,7 @@ class MtpDecoderLayerImplBase : public torch::nn::Module {
     auto enorm_out = std::get<0>(enorm_(embed));
 
     torch::Tensor embedding_data = input_params.embedding.input_embedding;
-    // for dummy data parallel run, we set a empty embedding
-    if (attn_metadata.is_dummy) {
+    if (input_params.meta.num_sequences == 0) {
       const int64_t embed_cols = mtp_hidden_state_width(model_args_);
       embedding_data =
           torch::zeros({embed.size(0), embed_cols}, embed.options());
@@ -387,8 +386,7 @@ class MtpModelImplBase : public torch::nn::Module {
       modified_input_params.attn_metadata =
           std::make_shared<layer::AttentionMetadata>(
               layer::AttentionMetadataBuilder::build(modified_input_params,
-                                                     model_args_.enable_mla(),
-                                                     /*attn_mask=*/std::nullopt,
+                                                     &model_args_,
                                                      /*device=*/device_));
     }
     auto& attn_metadata = *(modified_input_params.attn_metadata);

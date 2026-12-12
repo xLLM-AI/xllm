@@ -31,6 +31,8 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/model/model_input_types.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/framework/model_context/model_context.h"
 #include "core/framework/parallel_state/parallel_topology.h"
 #include "core/framework/quantization/quant_args.h"
@@ -567,7 +569,10 @@ AttentionMetadata create_decode_metadata(const torch::TensorOptions& options) {
   metadata.block_table = torch::zeros({1, 4}, int_options);
   metadata.block_table[0][0] = 1;
   metadata.slot_mapping = torch::tensor({1}, int_options);
-  metadata.set_query_lengths(/*lengths=*/{1});
+  metadata.use_query_layout(AttentionMetadata(
+      AttentionHostInput{.q_cu_seq_lens =
+                             util::query_start_loc(std::vector<int32_t>{1})},
+      metadata.q_cu_seq_lens));
   metadata.max_seq_len = 1;
   metadata.total_kv_len = 1;
   metadata.compute_dtype = "half";
@@ -591,7 +596,10 @@ AttentionMetadata create_batch_decode_metadata(
     metadata.block_table[i][0] = i + 1;
   }
   metadata.slot_mapping = torch::arange(1, batch_size + 1, int_options);
-  metadata.set_query_lengths(std::vector<int32_t>(batch_size, /*value=*/1));
+  metadata.use_query_layout(AttentionMetadata(
+      AttentionHostInput{.q_cu_seq_lens = util::query_start_loc(
+                             std::vector<int32_t>(batch_size, /*value=*/1))},
+      metadata.q_cu_seq_lens));
   metadata.max_seq_len = 1;
   metadata.total_kv_len = batch_size;
   metadata.compute_dtype = "half";
@@ -607,7 +615,10 @@ AttentionMetadata create_prefill_metadata(const torch::TensorOptions& options,
   metadata.kv_seq_lens = torch::tensor({seq_len}, int_options);
   metadata.block_table = torch::zeros({1, 4}, int_options);
   metadata.slot_mapping = torch::arange(seq_len, int_options);
-  metadata.set_query_lengths({seq_len});
+  metadata.use_query_layout(AttentionMetadata(
+      AttentionHostInput{.q_cu_seq_lens = util::query_start_loc(
+                             std::vector<int32_t>{seq_len})},
+      metadata.q_cu_seq_lens));
   metadata.max_seq_len = seq_len;
   metadata.total_kv_len = seq_len;
   metadata.compute_dtype = "half";
@@ -627,7 +638,10 @@ AttentionMetadata create_chunked_metadata(const torch::TensorOptions& options,
   metadata.block_table = torch::zeros({1, 4}, int_options);
   metadata.block_table[0][0] = 1;
   metadata.slot_mapping = torch::arange(prefix_len, ctx_len, int_options);
-  metadata.set_query_lengths({chunk_len});
+  metadata.use_query_layout(AttentionMetadata(
+      AttentionHostInput{.q_cu_seq_lens = util::query_start_loc(
+                             std::vector<int32_t>{chunk_len})},
+      metadata.q_cu_seq_lens));
   metadata.max_seq_len = ctx_len;
   metadata.total_kv_len = ctx_len;
   metadata.compute_dtype = "half";
@@ -1481,7 +1495,10 @@ int32_t run_sparse_prefill_child(int32_t rank,
              torch::arange(160,
                            160 + std::max(second_length - 32, int32_t{0}),
                            int_options)});
-        metadata.set_query_lengths(/*lengths=*/{17, second_length});
+        metadata.use_query_layout(AttentionMetadata(
+            AttentionHostInput{.q_cu_seq_lens = util::query_start_loc(
+                                   std::vector<int32_t>{17, second_length})},
+            metadata.q_cu_seq_lens));
         metadata.max_seq_len = metadata.max_query_len();
         torch::Tensor positions =
             torch::cat({torch::arange(17, int_options),

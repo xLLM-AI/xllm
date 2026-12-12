@@ -60,10 +60,8 @@ TEST(MtpAsyncInputBuilderTest, PybindViewOwnsGlobalDpKvMaxSequenceLengths) {
     register_attention_metadata_views(main_module);
   }
 
-  auto metadata = std::make_shared<layer::AttentionMetadata>();
-  metadata->kv_seq_lens_vec = {1};
-  metadata->max_seq_len = 1;
-  metadata->is_dummy = true;
+  auto metadata = std::make_shared<layer::AttentionMetadata>(
+      AttentionHostInput{.q_cu_seq_lens = {0}, .kv_seq_lens = {1}});
 
   const std::vector<std::vector<int32_t>> histories = {{32769, 0}, {0, 32769}};
   for (const std::vector<int32_t>& expected : histories) {
@@ -117,12 +115,10 @@ TEST(MtpAsyncInputBuilderTest, PybindViewExposesLinearStateReadAndWriteSlots) {
     register_attention_metadata_views(main_module);
   }
 
-  auto metadata = std::make_shared<layer::AttentionMetadata>();
-  metadata->use_ragged_kv_ = true;
-  metadata->is_dummy = true;
+  auto metadata = std::make_shared<layer::AttentionMetadata>(
+      AttentionHostInput{.q_cu_seq_lens = {0}});
 
-  ModelParams params_owner;
-  ModelParams& params = params_owner;
+  ModelParams params;
   params.embedding.linear_state_ids = {3, 7};
   params.embedding.linear_state_indices = torch::tensor({3, 7}, torch::kInt);
   params.embedding.linear_state_read_ids = {2, 6};

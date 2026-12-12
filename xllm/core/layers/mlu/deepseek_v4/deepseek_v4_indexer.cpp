@@ -18,7 +18,6 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <tuple>
 #include <vector>
@@ -102,10 +101,7 @@ DeepseekV4IndexerImpl::DeepseekV4IndexerImpl(
       head_dim_(index_head_dim),
       rope_head_dim_(rope_head_dim),
       index_topk_(index_topk),
-      q_lora_rank_(q_lora_rank),
-      softmax_scale_(static_cast<float>(
-          std::pow(static_cast<double>(index_head_dim), -0.5) *
-          std::pow(static_cast<double>(index_n_heads), -0.5))) {
+      q_lora_rank_(q_lora_rank) {
   wq_b_ = register_module("wq_b",
                           ReplicatedLinear(q_lora_rank_,
                                            n_heads_ * head_dim_,
@@ -299,7 +295,6 @@ std::tuple<torch::Tensor, torch::Tensor> DeepseekV4IndexerImpl::select_topk(
   params.is_prefill = select_prefill;
   params.index_topk = index_topk_;
   params.kv_cache_block_size = index_cache.size(2);
-  params.softmax_scale = softmax_scale_;
   params.q_scale = std::nullopt;
   params.k_scale_cache = std::nullopt;
   params.sparse_block_table = new_block_tables;

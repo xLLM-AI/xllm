@@ -227,9 +227,6 @@ bool materialize_contiguous_input(const ForwardInput& source,
                 target_embedding.linear_state_indices) ||
       !plan.add(source_embedding.mtp_bootstrap_embeddings,
                 target_embedding.mtp_bootstrap_embeddings) ||
-      !plan.add(source_params.graph.attn_mask, target_params.graph.attn_mask) ||
-      !plan.add(source_params.graph.tiling_data,
-                target_params.graph.tiling_data) ||
       !add_sampling_to_plan(
           source.sampling_params, target.sampling_params, plan)) {
     return false;
@@ -245,8 +242,6 @@ bool materialize_contiguous_input(const ForwardInput& source,
   target_embedding.input_embedding = torch::Tensor();
   target_embedding.linear_state_indices = torch::Tensor();
   target_embedding.mtp_bootstrap_embeddings = torch::Tensor();
-  target_params.graph.attn_mask = torch::Tensor();
-  target_params.graph.tiling_data = torch::Tensor();
 
   target.runtime.input_host_buffer = plan.build_host_buffer();
   if (target.runtime.input_host_buffer.defined()) {

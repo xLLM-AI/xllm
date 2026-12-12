@@ -646,9 +646,8 @@ const ModelArgsLoader kQwen3VLModelArgsLoader = [](const JsonReader& json,
   LOAD_ARG_OR(dtype, "text_config.dtype", "bfloat16");
   // LOAD_ARG_OR(transformers_version, "transformers_version", "4.41.2");
   // LOAD_ARG_OR(use_cache, "use_cache", true);
-  LOAD_ARG_OR_FUNC(head_dim, "text_config.head_dim", [&] {
-    return args->hidden_size() / args->n_heads();
-  });
+  LOAD_ARG_OR_FUNC(
+      head_dim, /*json_name=*/"text_config.head_dim", [] { return 0; });
   // vision_config
   LOAD_ARG_OR(mm_num_hidden_layers, "vision_config.depth", 27);
   LOAD_ARG_OR(mm_hidden_act, "vision_config.hidden_act", "gelu_pytorch_tanh");

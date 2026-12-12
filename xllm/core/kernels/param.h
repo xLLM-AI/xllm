@@ -1004,8 +1004,6 @@ struct MaskedIndexerSelectPagedKVParams {
   int64_t index_topk;
   // KV cache block size.
   int64_t kv_cache_block_size;
-  // Softmax scaling factor for attention computation.
-  double softmax_scale;
   // Query quantization scale tensor. Must be contiguous.
   // - Required (numel > 0) when query dtype is int8 or fp8
   // - Must be empty (numel == 0) when query dtype is bfloat16 or half
@@ -1560,13 +1558,15 @@ struct FusedRecurrentGatedDeltaRuleParams {
   torch::Tensor v;
   torch::Tensor g;
   std::optional<torch::Tensor> beta = std::nullopt;
-  std::optional<float> scale = std::nullopt;
   std::optional<torch::Tensor> initial_state = std::nullopt;
-  bool inplace_final_state = true;
   std::optional<torch::Tensor> cu_seqlens = std::nullopt;
   std::optional<torch::Tensor> ssm_state_indices = std::nullopt;
   std::optional<torch::Tensor> num_accepted_tokens = std::nullopt;
+#if defined(USE_MUSA)
+  std::optional<float> scale = std::nullopt;
+  bool inplace_final_state = true;
   bool use_qk_l2norm_in_kernel = false;
+#endif
 };
 
 // NPU Fused Sigmoid Gating Delta Rule Update parameters
@@ -1582,13 +1582,15 @@ struct FusedSigmoidGatingDeltaRuleUpdateParams {
   torch::Tensor initial_state_indices;
   torch::Tensor cu_seqlens;
   std::optional<torch::Tensor> num_accepted_tokens = std::nullopt;
-  std::optional<float> scale = std::nullopt;
-  bool use_qk_l2norm_in_kernel = false;
   bool is_kda = false;
   bool kda_use_safe_gate = false;
   float kda_gate_lower_bound = -5.0f;
+#if defined(USE_MLU) || defined(USE_MUSA)
+  std::optional<float> scale = std::nullopt;
+  bool use_qk_l2norm_in_kernel = false;
   float softplus_beta = 1.0f;
   float softplus_threshold = 20.0f;
+#endif
 };
 
 // NPU Causal Conv1d Update parameters
@@ -1658,7 +1660,6 @@ struct SplitQkvRmsnormMropeParams {
   float eps;
   int64_t num_q_heads;
   int64_t num_kv_heads;
-  int64_t head_size;
 };
 
 struct ChunkGatedDeltaRuleParams {
@@ -1704,20 +1705,10 @@ struct MegaChunkGdnParams {
   // Beta tensor. Shape: [B, T, H]. Dtype: float32 or bfloat16 input, converted
   // to float16 before aclnnMegaChunkGdn.
   torch::Tensor beta;
-  // Optional scale factor for attention. Default: K^(-0.5).
-  std::optional<float> scale = std::nullopt;
   // Optional initial state tensor. Shape: [N, H, K, V]. Converted to float16
   // before aclnnMegaChunkGdn; the wrapper receives final_state in a float16
   // buffer and casts it back to float32 for callers.
   std::optional<torch::Tensor> initial_state = std::nullopt;
-  // Whether to output the final state.
-  bool output_final_state = false;
-  // Optional cumulative sequence lengths. Shape: [num_sequences + 1]. Dtype:
-  // int32.
-  std::optional<torch::Tensor> cu_seqlens = std::nullopt;
-  // Optional non-owning host sequence lengths. When provided, these avoid
-  // copying cu_seqlens from the device merely to derive the chunk count.
-  c10::ArrayRef<int32_t> q_seq_lens = {};
   // Whether to apply L2 norm to q and k inside the kernel. Default: false.
   bool use_qk_l2norm_in_kernel = false;
 };
@@ -1842,23 +1833,16 @@ struct SparseAttnSharedkvParams {
   torch::Tensor q;
   c10::optional<torch::Tensor> ori_kv;
   c10::optional<torch::Tensor> cmp_kv;
-  c10::optional<torch::Tensor> ori_sparse_indices;
   c10::optional<torch::Tensor> cmp_sparse_indices;
   c10::optional<torch::Tensor> ori_block_table;
   c10::optional<torch::Tensor> cmp_block_table;
   c10::optional<torch::Tensor> cu_seqlens_q;
   c10::optional<torch::Tensor> cu_seqlens_ori_kv;
-  c10::optional<torch::Tensor> cu_seqlens_cmp_kv;
-  c10::optional<torch::Tensor> seqused_q;
   c10::optional<torch::Tensor> seqused_kv;
   c10::optional<torch::Tensor> sinks;
   c10::optional<torch::Tensor> metadata;
-  double softmax_scale = 1.0;
   int64_t cmp_ratio = 1;
   int64_t sliding_window_ = 0;
-  std::string layout_q;
-  std::string layout_kv;
-  bool return_softmax_lse = false;
 };
 
 struct CompressorParams {
@@ -1888,33 +1872,20 @@ struct QuantLightningIndexerMetadataParams {
   int64_t num_heads_q = 0;
   int64_t num_heads_k = 0;
   int64_t head_dim = 0;
-  c10::optional<torch::Tensor> actual_seq_lengths_query;
+  torch::Tensor actual_seq_lengths_query;
   torch::Tensor actual_seq_lengths_key;
-  int64_t max_seqlen_q = 0;
-  int64_t max_seqlen_k = 0;
   int64_t sparse_count = 0;
   int64_t cmp_ratio = 1;
 };
 
 struct SparseAttnSharedkvMetadataParams {
   int64_t num_heads_q = 0;
-  int64_t num_heads_kv = 0;
-  int64_t head_dim = 0;
-  c10::optional<torch::Tensor> cu_seqlens_q;
+  torch::Tensor cu_seqlens_q;
   c10::optional<torch::Tensor> cu_seqlens_ori_kv;
-  c10::optional<torch::Tensor> cu_seqlens_cmp_kv;
-  c10::optional<torch::Tensor> seqused_q;
   torch::Tensor seqused_kv;
-  int64_t max_seqlen_q = 0;
-  int64_t max_seqlen_kv = 0;
-  int64_t ori_topk = 0;
   int64_t cmp_topk = 0;
   int64_t cmp_ratio = 1;
   int64_t sliding_window_ = 0;
-  std::string layout_q;
-  std::string layout_kv;
-  bool has_ori_kv = false;
-  bool has_cmp_kv = false;
 };
 
 struct NpuInplacePartialRotaryMulParams {

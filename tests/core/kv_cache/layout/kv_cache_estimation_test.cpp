@@ -145,7 +145,7 @@ TEST(ModelCacheLayoutTest, StorageRetainsNativeFp8Restrictions) {
   EXPECT_DEATH(ModelCacheLayout::for_storage(args, options),
                "local attention pages");
   options.kv_split_size = 1;
-  args.enable_mla(true);
+  args.model_type(/*value=*/"deepseek_v3");
   EXPECT_DEATH(ModelCacheLayout::for_storage(args, options),
                "standard full attention");
 }
@@ -2816,10 +2816,9 @@ TEST(KVCacheEstimationTest,
   ScopeGuard restore([&saved]() { KVCacheConfig::get_instance() = saved; });
   KVCacheConfig::get_instance().enable_prefix_cache(true);
   ModelArgs args = make_standard_args();
-  args.model_type("deepseek_v3_mtp")
-      .enable_mla(true)
-      .kv_lora_rank(130)
-      .qk_rope_head_dim(18);
+  args.model_type(/*value=*/"deepseek_v3_mtp")
+      .kv_lora_rank(/*value=*/130)
+      .qk_rope_head_dim(/*value=*/18);
   CacheLayoutOptions options;
   options.block_size = 16;
   options.is_draft_engine = true;

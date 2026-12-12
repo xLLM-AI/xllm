@@ -41,6 +41,10 @@ limitations under the License.
 // #include "utils.h"
 using namespace ixformer;
 
+namespace xllm::layer {
+class AttentionMetadata;
+}
+
 namespace xllm::kernel::ilu {
 
 void apply_rope_pos_ids_cos_sin_cache(torch::Tensor& query,
@@ -62,28 +66,10 @@ void reshape_paged_cache(
         value_cache,  // (num_blocks, num_heads, block_size, head_size)
     torch::Tensor& slot_mapping);  //(num_tokens)
 
-void batch_prefill(torch::Tensor& query,
-                   const torch::Tensor& key,
-                   const std::optional<torch::Tensor>& value,
-                   torch::Tensor& output,
-                   const std::optional<torch::Tensor>& q_cu_seq_lens,
-                   const std::optional<torch::Tensor>& kv_cu_seq_lens,
-                   const torch::Tensor& block_tables,
-                   int64_t max_query_len,
-                   int64_t max_seq_len,
-                   float scale,
-                   bool is_causal,
-                   int64_t sliding_window);
-
-void batch_decode(torch::Tensor& query,
-                  const torch::Tensor& k_cache,
-                  torch::Tensor& output,
-                  const torch::Tensor& block_table,
-                  const torch::Tensor& seq_lens,
-                  const std::optional<torch::Tensor>& v_cache,
-                  float scale,
-                  bool is_causal,
-                  int64_t sliding_window);
+torch::Tensor attention_forward(const layer::AttentionMetadata& attn_metadata,
+                                torch::Tensor& query,
+                                const torch::Tensor& k_cache,
+                                const torch::Tensor& v_cache);
 
 void residual_layer_norm(torch::Tensor& input,
                          torch::Tensor& output,

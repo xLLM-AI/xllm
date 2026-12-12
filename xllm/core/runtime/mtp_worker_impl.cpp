@@ -37,6 +37,7 @@ limitations under the License.
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
 #if defined(USE_NPU)
+#include "core/kernels/npu/npu_ops_api.h"
 #include "core/kernels/npu/paged_attention_tiling_layout.h"
 #include "core/kernels/npu/tilelang/mtp_prepare_next_draft.h"
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"

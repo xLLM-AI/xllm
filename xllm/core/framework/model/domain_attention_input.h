@@ -143,9 +143,6 @@ class AttentionInputView final {
     auto align_up = [](uint64_t value, uint64_t alignment) {
       return ((value + alignment - 1) / alignment) * alignment;
     };
-    CHECK_EQ(host.q_seq_lens.empty(), host.q_cu_seq_lens.empty())
-        << "q_seq_lens and q_cu_seq_lens must be provided together";
-
     std::vector<Entry> entries;
     entries.reserve(extra_int_inputs.size() + 16);
     std::vector<torch::Tensor> tensor_sources;
@@ -209,7 +206,11 @@ class AttentionInputView final {
     }
     add_int_vector(host.q_seq_lens, nullptr, &device.q_seq_lens);
     add_int_vector(host.kv_seq_lens, nullptr, &device.kv_seq_lens);
-    add_int_vector(host.q_cu_seq_lens, nullptr, &device.q_cu_seq_lens);
+    if (host.q_cu_seq_lens.size() > 1) {
+      add_int_vector(host.q_cu_seq_lens,
+                     /*host_target=*/nullptr,
+                     &device.q_cu_seq_lens);
+    }
     add_int_vector(host.new_cache_slots, nullptr, &device.new_cache_slots);
     add_cpu_tensor(host.block_tables, &device.block_tables);
     add_cpu_tensor(host.shared_full_block_table,

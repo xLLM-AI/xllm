@@ -16,10 +16,9 @@ cc_library(
     paged_attention_atb.cpp
     reshape_and_cach_atb.cpp
     rope_atb.cpp
-    self_attention_atb.cpp
     utils.cpp
   INCLUDES "${PROJECT_SOURCE_DIR}/xllm-kernel"
-  DEPS glog::glog torch torch_npu atb_customize atb
+  DEPS glog::glog torch torch_npu atb_customize atb :tilelang_kernels
 )
 
 # torch_npu's libop_plugin_atb contains incompatible caches with the same names.

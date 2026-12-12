@@ -36,6 +36,7 @@ from xllm.python.model_loader import (
     gqa_head_split,
     load_causal_lm_weights,
 )
+from xllm.python.model_loader.sharding import validate_gqa_kv_split
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.base import PyModelBase, pick_config_value
 
@@ -103,6 +104,7 @@ class Qwen3_5Config:
 
         hidden_size = int(pick_config_value(d, "hidden_size", default=0))
         n_heads = int(pick_config_value(d, "n_heads", "num_attention_heads", default=0))
+        head_dim = int(pick_config_value(d, "head_dim", default=0))
         tp_size = int(pick_config_value(parallel_config, "tp_size", default=1))
         dp_size = int(pick_config_value(parallel_config, "dp_size", default=1))
         world_size = int(pick_config_value(parallel_config, "world_size", default=tp_size * dp_size))
@@ -135,8 +137,8 @@ class Qwen3_5Config:
             hidden_size=hidden_size,
             n_layers=n_layers,
             n_heads=n_heads,
-            n_kv_heads=int(pick_config_value(d, "n_kv_heads", "num_key_value_heads", default=0)),
-            head_dim=int(pick_config_value(d, "head_dim", default=hidden_size // n_heads)),
+            n_kv_heads=int(pick_config_value(d, "n_kv_heads", "num_key_value_heads", default=n_heads)),
+            head_dim=head_dim if head_dim and head_dim != hidden_size // n_heads else 0,
             intermediate_size=int(pick_config_value(d, "intermediate_size", default=0)),
             rms_norm_eps=float(pick_config_value(d, "rms_norm_eps", default=1e-6)),
             rope_theta=float(pick_config_value(d, "rope_theta", default=1e7)),
@@ -192,8 +194,6 @@ class Qwen3_5Config:
             and self.mmrs_comm_mode not in ("aiv", "ai_cpu", "none", "")
         ):
             raise ValueError("mmrs_comm_mode must be aiv, ai_cpu, or none")
-        if self.hidden_size <= 0 or self.n_heads <= 0 or self.n_kv_heads <= 0 or self.n_layers <= 0:
-            raise ValueError("invalid Qwen3.5 model dimensions")
         if min(self.tp_size, self.dp_size, self.moe_tp_size, self.ep_size) <= 0:
             raise ValueError("parallel sizes must be positive")
         if self.tp_size * self.dp_size != self.world_size:
@@ -218,11 +218,7 @@ class Qwen3_5Config:
         ):
             if count % self.tp_size:
                 raise ValueError(f"{name} must be divisible by tp_size")
-        if self.n_kv_heads >= self.tp_size:
-            if self.n_kv_heads % self.tp_size:
-                raise ValueError("KV heads must be divisible by tp_size when KV heads are sharded")
-        elif self.tp_size % self.n_kv_heads:
-            raise ValueError("tp_size must be divisible by KV heads when KV heads are replicated")
+        validate_gqa_kv_split(self.n_kv_heads, self.tp_size)
         if self.decoder_sparse_step <= 0:
             raise ValueError("decoder_sparse_step must be positive")
         if self.num_experts:
@@ -302,9 +298,9 @@ class Qwen3_5Model(nn.Module):
             dtype=cfg.dtype,
             device=device,
         )
-        rotary_dim = int(cfg.head_dim * cfg.partial_rotary_factor)
+        head_dim = cfg.head_dim or cfg.hidden_size // cfg.n_heads
+        rotary_dim = int(head_dim * cfg.partial_rotary_factor)
         self.rotary = PartialRotaryEmbedding(
-            cfg.head_dim,
             rotary_dim,
             cfg.max_position_embeddings,
             cfg.rope_theta,

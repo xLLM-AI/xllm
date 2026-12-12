@@ -27,6 +27,8 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/model/model_input_types.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/framework/model_context/model_context.h"
 #include "core/layers/mlu/multi_device_test_utils.h"
 #include "core/layers/mlu/tests_utils.h"
@@ -223,7 +225,10 @@ class Batch final {
     m.kv_seq_lens = lens.to(device);
     m.block_table = table.to(device);
     m.slot_mapping = slots.to(device);
-    m.set_query_lengths(/*lengths=*/{1});
+    m.use_query_layout(AttentionMetadata(
+        AttentionHostInput{.q_cu_seq_lens =
+                               util::query_start_loc(std::vector<int32_t>{1})},
+        m.q_cu_seq_lens));
     m.max_seq_len = history_ + width_;
     m.total_kv_len = lens.sum().item<int32_t>();
     m.compute_dtype = "bfloat16";

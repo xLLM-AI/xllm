@@ -42,15 +42,17 @@ Qwen2AttentionImpl::Qwen2AttentionImpl(const ModelContext& context) {
     num_kv_head_replicas = tp_size / total_num_kv_heads;
   }
 
-  head_dim_ = args.head_dim();
-  q_size_ = num_heads_ * head_dim_;
-  kv_size_ = num_kv_heads_ * head_dim_;
+  const int64_t head_dim = args.head_dim() != 0
+                               ? args.head_dim()
+                               : args.hidden_size() / total_num_heads;
+  q_size_ = num_heads_ * head_dim;
+  kv_size_ = num_kv_heads_ * head_dim;
 
   qkv_proj_ = register_module("qkv_proj",
                               QKVParallelLinear(args.hidden_size(),
                                                 num_heads_,
                                                 num_kv_heads_,
-                                                args.head_dim(),
+                                                head_dim,
                                                 num_kv_head_replicas,
                                                 args.attention_bias(),
                                                 /*gather_output=*/false,
@@ -59,7 +61,7 @@ Qwen2AttentionImpl::Qwen2AttentionImpl(const ModelContext& context) {
                                                 quant_args));
 
   o_proj_ = register_module("o_proj",
-                            RowParallelLinear(total_num_heads * args.head_dim(),
+                            RowParallelLinear(total_num_heads * head_dim,
                                               args.hidden_size(),
                                               /*bias=*/false,
                                               /*input_is_parallelized=*/true,
@@ -70,23 +72,21 @@ Qwen2AttentionImpl::Qwen2AttentionImpl(const ModelContext& context) {
 
   rotary_emb_ =
       register_module("rope",
-                      MRotaryEmbedding(/*rotary_dim=*/head_dim_,
+                      MRotaryEmbedding(/*rotary_dim=*/head_dim,
                                        args.max_position_embeddings(),
                                        args.rope_theta(),
                                        /*interleaved=*/false,
                                        args.rope_scaling_mrope_section(),
                                        options));
 
-  const float scaling = std::sqrt(1.0f / head_dim_);
 #if defined(USE_NPU)
   attn_ = register_module(
-      /*name=*/"attn",
-      Attention(num_heads_, head_dim_, scaling, num_kv_heads_));
+      /*name=*/"attn", Attention(num_heads_, num_kv_heads_));
 #else
   attn_ = register_module("attn",
                           Attention(num_heads_,
-                                    head_dim_,
-                                    scaling,
+                                    head_dim,
+                                    std::sqrt(1.0f / head_dim),
                                     num_kv_heads_,
                                     args.sliding_window()));
 #endif

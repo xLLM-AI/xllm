@@ -21,7 +21,7 @@ limitations under the License.
 
 namespace xllm {
 
-class ModelArgs;
+struct ModelArgs;
 class QuantArgs;
 class JsonReader;
 

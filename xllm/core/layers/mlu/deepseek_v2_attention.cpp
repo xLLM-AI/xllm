@@ -18,6 +18,7 @@ limitations under the License.
 #include <tuple>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/model/model_type.h"
 #include "kernels/ops_api.h"
 
 namespace xllm {
@@ -214,7 +215,7 @@ DeepseekV2AttentionImpl::DeepseekV2AttentionImpl(
                                     scaling,
                                     use_fused_mla_qkv_,
                                     enable_lighting_indexer_,
-                                    args.enable_mla()));
+                                    is_mla_model_type(args.model_type())));
   if (dcp_spans_tp_) {
     dcp_full_head_attn_ =
         register_module("dcp_full_head_attn",
@@ -226,7 +227,7 @@ DeepseekV2AttentionImpl::DeepseekV2AttentionImpl(
                                   scaling,
                                   use_fused_mla_qkv_,
                                   enable_lighting_indexer_,
-                                  args.enable_mla()));
+                                  is_mla_model_type(args.model_type())));
   }
 
   LinearExtraArgs o_proj_linear_extra_args = attention_linear_extra_args;

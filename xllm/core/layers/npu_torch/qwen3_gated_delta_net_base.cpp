@@ -195,27 +195,25 @@ torch::Tensor dispatch_causal_conv1d_update(
   return output;
 }
 
-torch::Tensor gated_delta_rule_update(
-    torch::Tensor query,
-    torch::Tensor key,
-    torch::Tensor value,
-    torch::Tensor g,
-    torch::Tensor beta,
-    torch::Tensor& ssm_cache,
-    const torch::Tensor& checkpoint_indices,
-    const torch::Tensor& num_accepted_tokens,
-    const torch::Tensor& cu_seq_lens,
-    const std::vector<int32_t>& q_seq_lens_vec) {
+torch::Tensor gated_delta_rule_update(torch::Tensor query,
+                                      torch::Tensor key,
+                                      torch::Tensor value,
+                                      torch::Tensor g,
+                                      torch::Tensor beta,
+                                      torch::Tensor& ssm_cache,
+                                      const torch::Tensor& checkpoint_indices,
+                                      const torch::Tensor& num_accepted_tokens,
+                                      const AttentionMetadata& attention) {
+  const auto& q_cu_seq_lens_host = attention.query_start_loc_host();
   const auto device = value.device();
   const int64_t batch_size = value.size(0);
   const int64_t seq_len = value.size(1);
   const int64_t total_seq_len = batch_size * seq_len;
-  CHECK_EQ(cu_seq_lens.numel(), batch_size + 1)
+  CHECK_EQ(attention.q_cu_seq_lens.numel(), batch_size + 1)
       << "GDN spec verify cu_seq_lens must be cumulative.";
-  CHECK_EQ(q_seq_lens_vec.size(), static_cast<size_t>(batch_size))
-      << "GDN spec verify q_seq_lens_vec must be per sequence.";
-  for (int64_t batch_idx = 0; batch_idx < batch_size; ++batch_idx) {
-    CHECK_EQ(q_seq_lens_vec[batch_idx], seq_len)
+  CHECK_EQ(std::ssize(q_cu_seq_lens_host), batch_size + 1);
+  for (int64_t batch_idx = 1; batch_idx <= batch_size; ++batch_idx) {
+    CHECK_EQ(q_cu_seq_lens_host[batch_idx], batch_idx * seq_len)
         << "Qwen3.5 spec verify fused recurrent path expects dense "
            "same-length validate tokens.";
   }
@@ -231,14 +229,12 @@ torch::Tensor gated_delta_rule_update(
                  .reshape({1, total_seq_len, g.size(-1)})
                  .contiguous();
   params.beta = beta.reshape({1, total_seq_len, beta.size(-1)}).contiguous();
-  params.scale = 1.0f / std::sqrt(static_cast<float>(query.size(/*dim=*/-1)));
   params.initial_state = ssm_cache;
-  params.inplace_final_state = true;
-  params.cu_seqlens = cu_seq_lens.to(torch::kLong).contiguous();
+  params.cu_seqlens =
+      attention.q_cu_seq_lens.to(/*dtype=*/torch::kLong).contiguous();
   params.ssm_state_indices = checkpoint_indices.contiguous();
   params.num_accepted_tokens =
       num_accepted_tokens.to(device, torch::kInt32).contiguous();
-  params.use_qk_l2norm_in_kernel = true;
 
   auto output_and_state =
       xllm::kernel::fused_recurrent_gated_delta_rule(params);
@@ -334,7 +330,7 @@ std::pair<torch::Tensor, torch::Tensor>
 Qwen3GatedDeltaNetBaseImpl::project_padded_inputs(
     const torch::Tensor& hidden_states,
     const AttentionMetadata& attn_metadata) {
-  if (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill()) {
+  if (attn_metadata.queries_are_ragged()) {
     auto [qkvz_flat, ba_flat] = project_flat_inputs(hidden_states);
     return {reshape_projected_tokens_with_pad(attn_metadata, qkvz_flat),
             reshape_projected_tokens_with_pad(attn_metadata, ba_flat)};
@@ -356,7 +352,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
   // zeros_like rather than empty_like so downstream post-norm / mlp do not
   // read uninitialized data. Placed before FlashComm1 sequence gather so
   // dummy shards do not enter the collective and waste bandwidth.
-  if (attn_metadata.is_dummy) {
+  if (!attn_metadata.has_query_tokens()) {
     return torch::zeros_like(hidden_states);
   }
   const FlashComm1Context* fc1_ctx = get_current_flash_comm1_context();
@@ -367,8 +363,8 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
 
   // Save the gathered hidden-state size for potential padding later.
   const int64_t original_num_tokens = h.size(0);
-  const bool is_any_prefill =
-      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
+  const auto phase = input_params.meta.batch_forward_type;
+  const bool is_any_prefill = phase.no_decode() || phase.is_mixed();
   torch::Tensor mixed_qkv, z, b, a;
   torch::Tensor processed_q, processed_k, processed_v;
   int64_t batch_size = 0;
@@ -423,8 +419,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
       get_linear_state_indices(input_params, device);
   const int64_t checkpoint_stride = kv_cache.linear_checkpoint_stride();
   const bool checkpointed_decode =
-      checkpoint_stride > 1 && seq_len > 1 &&
-      input_params.meta.batch_forward_type.is_decode();
+      checkpoint_stride > 1 && seq_len > 1 && phase.is_decode();
   const torch::Tensor conv_state_indices = kv_cache.physical_row_indices(
       logical_state_indices, KVCacheTensorRole::CONV);
   torch::Tensor linear_state_base_indices =
@@ -450,8 +445,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
         num_v_heads_ % tp_size_ == 0 && local_q_heads > 0 &&
         local_v_heads > 0 && head_k_dim_ == 128 && head_v_dim_ == 128;
     const bool direct_qkv_metadata_available =
-        attn_metadata.q_seq_lens_vec().size() ==
-            static_cast<size_t>(batch_size) &&
+        attn_metadata.num_query_requests() == static_cast<size_t>(batch_size) &&
         input_params.parallel.query_start_loc.size() ==
             static_cast<size_t>(batch_size + 1) &&
         input_params.embedding.linear_state_ids.size() ==
@@ -461,7 +455,9 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
     int64_t total_valid_tokens = 0;
     bool direct_qkv_lengths_valid = direct_qkv_metadata_available;
     if (direct_qkv_metadata_available) {
-      for (const int32_t valid_len : attn_metadata.q_seq_lens_vec()) {
+      for (int64_t request_index = 0; request_index < batch_size;
+           ++request_index) {
+        const int64_t valid_len = attn_metadata.query_length(request_index);
         direct_qkv_lengths_valid =
             direct_qkv_lengths_valid && valid_len >= 0 && valid_len <= seq_len;
         total_valid_tokens += valid_len;
@@ -564,7 +560,8 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
   torch::Tensor g;
   torch::Tensor beta;
   // Compute gated delta net decay and beta terms.
-  if (attn_metadata.is_chunked_prefill() || checkpoint_stride > 1) {
+  const bool paged_prefill = phase.is_chunked_prefill() || phase.is_mixed();
+  if (paged_prefill || checkpoint_stride > 1) {
     beta = torch::sigmoid(b);
     torch::Tensor A_log_exp = A_log_.exp();
     torch::Tensor a_float = a.to(torch::kFloat32);
@@ -574,7 +571,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
         torch::nn::functional::SoftplusFuncOptions().beta(1.0).threshold(20.0));
     g = -A_log_exp * softplus_out;
     g = g.to(a.dtype()).contiguous();
-  } else if (attn_metadata.is_prefill()) {
+  } else if (phase.is_prefill()) {
     xllm::kernel::FusedGdnGatingParams gdn_params;
     gdn_params.A_log = A_log_;
     gdn_params.a = a.contiguous().view({-1, a.size(-1)});
@@ -624,15 +621,13 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
                                             ssm_cache,
                                             checkpoint_indices,
                                             accepted_tokens,
-                                            attn_metadata.q_cu_seq_lens,
-                                            attn_metadata.q_seq_lens_vec());
+                                            attn_metadata);
   } else if (is_any_prefill) {
-    CHECK_GE(attn_metadata.q_seq_lens_vec().size(),
-             static_cast<size_t>(batch_size))
+    CHECK_GE(attn_metadata.num_query_requests(), batch_size)
         << "q_seq_lens_vec must be populated for Qwen3.5 prefill.";
     const bool use_single_prefill_pack =
-        batch_size == 1 && attn_metadata.q_seq_lens_vec().size() == 1 &&
-        attn_metadata.q_seq_lens_vec()[0] == seq_len;
+        batch_size == 1 && attn_metadata.num_query_requests() == 1 &&
+        attn_metadata.query_length(/*request_index=*/0) == seq_len;
     torch::Tensor packed_processed_q;
     torch::Tensor packed_processed_k;
     torch::Tensor packed_processed_v;
@@ -656,7 +651,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
       packed_g.reserve(batch_size);
       packed_beta.reserve(batch_size);
       for (int64_t batch_idx = 0; batch_idx < batch_size; ++batch_idx) {
-        const int64_t valid_len = attn_metadata.q_seq_lens_vec()[batch_idx];
+        const int64_t valid_len = attn_metadata.query_length(batch_idx);
         if (!used_direct_prefill_qkv) {
           packed_q.emplace_back(processed_q[batch_idx].narrow(
               /*dim=*/0, /*start=*/0, valid_len));
@@ -702,19 +697,15 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
         initial_state_tensor.select(0, static_cast<int64_t>(i)).fill_(0.0);
       }
     }
-    if (!fla_ssm_state_layout && attn_metadata.is_chunked_prefill()) {
+    if (!fla_ssm_state_layout && paged_prefill) {
       initial_state_tensor =
           initial_state_tensor.transpose(-1, -2).contiguous();
     }
     mega_chunk_gdn_params.initial_state = initial_state_tensor;
-    mega_chunk_gdn_params.output_final_state = true;
-    mega_chunk_gdn_params.cu_seqlens = attn_metadata.q_cu_seq_lens;
-    mega_chunk_gdn_params.q_seq_lens = c10::ArrayRef<int32_t>(
-        attn_metadata.q_seq_lens_vec().data(), static_cast<size_t>(batch_size));
     mega_chunk_gdn_params.use_qk_l2norm_in_kernel = !used_direct_prefill_qkv;
     torch::Tensor packed_core_attn_out;
     std::tie(packed_core_attn_out, last_recurrent_state) =
-        xllm::kernel::mega_chunk_gdn(mega_chunk_gdn_params);
+        xllm::kernel::mega_chunk_gdn(mega_chunk_gdn_params, attn_metadata);
     if (use_single_prefill_pack) {
       core_attn_out = packed_core_attn_out;
       if (core_attn_out.scalar_type() != processed_v.scalar_type()) {
@@ -728,7 +719,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
               : torch::zeros_like(processed_v);
       int64_t packed_offset = 0;
       for (int64_t batch_idx = 0; batch_idx < batch_size; ++batch_idx) {
-        const int64_t valid_len = attn_metadata.q_seq_lens_vec()[batch_idx];
+        const int64_t valid_len = attn_metadata.query_length(batch_idx);
         core_attn_out[batch_idx]
             .narrow(/*dim=*/0, /*start=*/0, valid_len)
             .copy_(packed_core_attn_out[0].narrow(
@@ -770,10 +761,6 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
       params.initial_state_source = ssm_cache;
       params.initial_state_indices = linear_state_base_indices.contiguous();
       params.cu_seqlens = attn_metadata.q_cu_seq_lens.contiguous();
-      params.scale = static_cast<float>(scale);
-      params.use_qk_l2norm_in_kernel = true;
-      params.softplus_beta = 1.0f;
-      params.softplus_threshold = 20.0f;
       core_attn_out =
           xllm::kernel::fused_sigmoid_gating_delta_rule_update(params);
     } else {
@@ -831,22 +818,20 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::forward(
 torch::Tensor Qwen3GatedDeltaNetBaseImpl::reshape_qkvz_unpad(
     const AttentionMetadata& attn_metadata,
     const torch::Tensor& padded_qkvz) const {
-  const bool has_padded_queries =
-      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
-  if (!has_padded_queries) {
+  if (!attn_metadata.queries_are_ragged()) {
     return padded_qkvz;
   }
   std::vector<torch::Tensor> valid_batches;
-  const auto& query_lengths = attn_metadata.q_seq_lens_vec();
-  const bool has_host_lens = !query_lengths.empty();
-  int64_t bs = has_host_lens ? static_cast<int64_t>(query_lengths.size())
+  const auto num_query_requests = attn_metadata.num_query_requests();
+  const bool has_host_lens = num_query_requests != 0;
+  int64_t bs = has_host_lens ? num_query_requests
                              : attn_metadata.q_seq_lens.size(/*dim=*/0);
   valid_batches.reserve(bs);
   int64_t max_len = attn_metadata.max_query_len();
   const auto& ori_seq_lens = attn_metadata.q_seq_lens;
   auto reshaped_qkvz = padded_qkvz.view({bs, max_len, -1});
   for (int64_t b = 0; b < bs; ++b) {
-    int64_t ori_len = has_host_lens ? query_lengths[b]
+    int64_t ori_len = has_host_lens ? attn_metadata.query_length(b)
                                     : ori_seq_lens[b].template item<int64_t>();
     torch::Tensor valid_batch =
         reshaped_qkvz[b].slice(/*dim=*/0, /*start=*/0, ori_len);
@@ -881,15 +866,13 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::get_linear_state_indices(
 torch::Tensor Qwen3GatedDeltaNetBaseImpl::reshape_projected_tokens_with_pad(
     const AttentionMetadata& attn_metadata,
     const torch::Tensor& projected_tokens) const {
-  const auto& query_lengths = attn_metadata.q_seq_lens_vec();
-  const bool has_host_lens = !query_lengths.empty();
-  int64_t bs = has_host_lens ? static_cast<int64_t>(query_lengths.size())
+  const auto num_query_requests = attn_metadata.num_query_requests();
+  const bool has_host_lens = num_query_requests != 0;
+  int64_t bs = has_host_lens ? num_query_requests
                              : attn_metadata.q_seq_lens.size(/*dim=*/0);
   int64_t max_len = attn_metadata.max_query_len();
   const auto& start_loc = attn_metadata.q_seq_lens;
-  const bool need_padding =
-      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
-  if (!need_padding) {
+  if (!attn_metadata.queries_are_ragged()) {
     return projected_tokens.view({bs, -1, projected_tokens.size(-1)});
   }
   if (has_host_lens && bs == 1 && projected_tokens.dim() == 2 &&
@@ -900,7 +883,7 @@ torch::Tensor Qwen3GatedDeltaNetBaseImpl::reshape_projected_tokens_with_pad(
   batches.reserve(bs);
   int64_t idx = 0;
   for (int64_t b = 0; b < bs; ++b) {
-    int64_t cur_len = has_host_lens ? query_lengths[b]
+    int64_t cur_len = has_host_lens ? attn_metadata.query_length(b)
                                     : start_loc[b].template item<int64_t>();
     torch::Tensor batch =
         projected_tokens.slice(/*dim=*/0, idx, idx + cur_len).contiguous();

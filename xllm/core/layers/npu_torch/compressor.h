@@ -22,7 +22,7 @@ limitations under the License.
 #include <tuple>
 
 #include "core/framework/state_dict/utils.h"
-#include "layers/common/attention_metadata.h"
+#include "core/layers/common/attention_metadata.h"
 
 namespace xllm {
 namespace layer {

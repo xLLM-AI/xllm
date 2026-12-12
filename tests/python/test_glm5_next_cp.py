@@ -44,7 +44,6 @@ class _DecoderLayer(nn.Module):
         self.layer_id = layer_id
         self._events = events
         self.positions: torch.Tensor | None = None
-        self.attention_mask: torch.Tensor | None = None
         self.prev_topk: torch.Tensor | None = None
         self.output_topk: torch.Tensor | None = None
 
@@ -52,11 +51,9 @@ class _DecoderLayer(nn.Module):
         self,
         hidden: torch.Tensor,
         positions: torch.Tensor,
-        attention_mask: torch.Tensor,
         prev_topk: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         self.positions = positions
-        self.attention_mask = attention_mask
         self.prev_topk = prev_topk
         self.output_topk = hidden[:, :1, 0].clone()
         self._events.append(f"layer_{self.layer_id}")
@@ -135,7 +132,6 @@ def test_cp_model_loop_shards_rows_and_merges_final_hidden(with_embedding: bool)
         "merge_rows",
     ]
     torch.testing.assert_close(layers[0].positions, torch.tensor([[3, 0]], dtype=torch.int32))
-    torch.testing.assert_close(layers[0].attention_mask, torch.tensor([[True, False]]))
     assert layers[1].prev_topk is layers[0].output_topk
     torch.testing.assert_close(output, merged_output)
 
@@ -157,7 +153,6 @@ class _SpDecoder(nn.Module):
         self,
         hidden: torch.Tensor,
         positions: torch.Tensor,
-        attention_mask: torch.Tensor,
         prev_topk: torch.Tensor | None,
         *,
         input_layout: TokenParallelLayout | None = None,
@@ -264,7 +259,6 @@ def _make_kda_attention() -> glm5_next.Glm5NextKdaAttention:
     nn.Module.__init__(attention)
     attention.hidden_size = 1
     attention.layer_id = 0
-    attention.head_dim = 1
     attention.qkv_dim = 1
     attention.conv_dim = 3
     attention.conv_weight_t = torch.zeros(3, 2)
@@ -308,7 +302,7 @@ def test_kda_cp_materializes_global_rows_and_reshards_output(monkeypatch) -> Non
         "get_forward_context_or_none",
         return_value=SimpleNamespace(attention_backend=backend, cp_context=cp_context),
     ):
-        output = attention(local_hidden, torch.tensor([[0, 3]], dtype=torch.int32), torch.tensor([[True, True]]))
+        output = attention(local_hidden, torch.tensor([[0, 3]], dtype=torch.int32))
 
     mixed_qkv, beta, layer, conv_weight, forget_gate, activation = backend.execute_linear.call_args.args
     assert conv_weight is attention.conv_weight_t
@@ -340,7 +334,7 @@ def test_kda_cp_one_keeps_full_postprocessing() -> None:
         patch.object(glm5_next, "cp_merge_rows") as merge_rows,
         patch.object(glm5_next, "cp_shard_rows") as shard_rows,
     ):
-        output = attention(hidden, torch.tensor([[0, 1, 2]], dtype=torch.int32), torch.ones(1, 3, dtype=torch.bool))
+        output = attention(hidden, torch.tensor([[0, 1, 2]], dtype=torch.int32))
 
     merge_rows.assert_not_called()
     shard_rows.assert_not_called()
@@ -387,7 +381,6 @@ def test_kda_cp_projects_only_local_rows_and_overwrites_padding(sequence_paralle
     nn.Module.__init__(attention)
     attention.hidden_size = 3
     attention.cfg = SimpleNamespace(hidden_size=3)
-    attention.head_dim = 2
     attention.qkv_dim = 4
     attention.conv_dim = 12
     attention.layer_id = 0
@@ -435,9 +428,7 @@ def test_kda_cp_projects_only_local_rows_and_overwrites_padding(sequence_paralle
         patch.object(glm5_next, "cp_merge_rows", merge),
         patch.object(glm5_next.distributed, "all_reduce_", side_effect=compensate, create=True) as all_reduce,
     ):
-        output = attention(
-            local_hidden, torch.tensor([[0, 0]], dtype=torch.int32), torch.tensor([[True, False]]), **kwargs
-        )
+        output = attention(local_hidden, torch.tensor([[0, 0]], dtype=torch.int32), **kwargs)
 
     assert merge.call_count == 3
     assert backend.execute_linear.call_args.args[0].shape == (1, 12, 3)
@@ -457,13 +448,9 @@ def _make_mla_attention(indexer: object | None) -> glm5_next.Glm5NextMlaAttentio
     attention = glm5_next.Glm5NextMlaAttention.__new__(glm5_next.Glm5NextMlaAttention)
     nn.Module.__init__(attention)
     attention.hidden_size = 1
-    attention.qk_nope_head_dim = 1
-    attention.qk_rope_head_dim = 0
-    attention.qk_head_dim = 1
     attention.kv_lora_rank = 1
     attention.num_heads_local = 1
-    attention.v_head_dim = 1
-    attention.cfg = SimpleNamespace(tp_size=1)
+    attention.cfg = SimpleNamespace(tp_size=1, qk_nope_head_dim=1, qk_rope_head_dim=0, v_head_dim=1)
     attention.q_a_proj = nn.Identity()
     attention.q_a_layernorm = nn.Identity()
     attention.q_b_proj = nn.Identity()
@@ -489,7 +476,7 @@ def test_mla_cp_one_keeps_full_postprocessing() -> None:
         patch.object(
             glm5_next,
             "get_forward_context",
-            return_value=SimpleNamespace(cp_context=None, attention_backend=backend),
+            return_value=SimpleNamespace(cp_context=None, attention_backend=backend, layer_shared_cache={}),
         ),
         patch.object(glm5_next, "cp_merge_rows") as merge_rows,
         patch.object(glm5_next, "cp_shard_rows") as shard_rows,
@@ -497,7 +484,6 @@ def test_mla_cp_one_keeps_full_postprocessing() -> None:
         output, topk = attention(
             hidden,
             torch.tensor([[0, 1, 2]], dtype=torch.int32),
-            torch.ones(1, 3, dtype=torch.bool),
         )
 
     merge_rows.assert_not_called()
@@ -513,12 +499,9 @@ def test_mla_cp_projects_only_local_rows_and_overwrites_padding(sequence_paralle
     indexer.select_qli.return_value = global_topk
     attention = _make_mla_attention(indexer)
     attention.hidden_size = 3
-    attention.qk_nope_head_dim = 2
-    attention.qk_head_dim = 2
     attention.kv_lora_rank = 3
     attention.num_heads_local = 2
-    attention.v_head_dim = 3
-    attention.cfg = SimpleNamespace(tp_size=2)
+    attention.cfg = SimpleNamespace(tp_size=2, qk_nope_head_dim=2, v_head_dim=3)
     attention.q_b_proj = nn.Linear(3, 4, bias=False)
     attention.kv_a_proj_with_mqa = nn.Identity()
     attention.o_proj = _OutputProjection((2, 6))
@@ -550,7 +533,6 @@ def test_mla_cp_projects_only_local_rows_and_overwrites_padding(sequence_paralle
         output, topk = attention(
             torch.tensor([[[1.0, 2.0, 3.0], [0.0, 0.0, 0.0]]]),
             torch.tensor([[0, 0]], dtype=torch.int32),
-            torch.tensor([[True, False]]),
             **kwargs,
         )
 
@@ -585,7 +567,7 @@ def test_dsa_cp_full_indexer_ignores_previous_topk_and_reshards_output(
     }
     gather = _patch_cp_gather(monkeypatch, remote_by_local)
     backend = MagicMock()
-    backend.mla_index_context.return_value = object()
+    index_context = backend.mla_index_context.return_value
     backend.execute_mla.return_value = torch.tensor([[[11.0]], [[22.0]], [[33.0]], [[44.0]]])
 
     with patch.object(
@@ -597,7 +579,6 @@ def test_dsa_cp_full_indexer_ignores_previous_topk_and_reshards_output(
             attention(
                 torch.tensor([[[1.0], [4.0]]]),
                 torch.tensor([[0, 3]], dtype=torch.int32),
-                torch.tensor([[True, False]]),
                 previous_topk,
             )
             for attention in attentions
@@ -612,7 +593,7 @@ def test_dsa_cp_full_indexer_ignores_previous_topk_and_reshards_output(
     index_args = indexer.select_qli.call_args.args
     torch.testing.assert_close(index_args[0], torch.tensor([[[1.0], [2.0], [3.0], [4.0]]]))
     torch.testing.assert_close(index_args[2], torch.tensor([[0, 1, 2, 3]], dtype=torch.int32))
-    torch.testing.assert_close(index_args[3], torch.ones(1, 4, dtype=torch.bool))
+    assert index_args[3] is index_context
     torch.testing.assert_close(backend.execute_mla.call_args.kwargs["topk"], global_topk)
     for output, topk in outputs:
         torch.testing.assert_close(output, torch.tensor([[11.0], [44.0]]))
@@ -640,7 +621,6 @@ def test_dsa_cp_gathers_shared_topk_before_attention(monkeypatch) -> None:
         output, topk = attention(
             torch.tensor([[[1.0], [4.0]]]),
             torch.tensor([[0, 3]], dtype=torch.int32),
-            torch.tensor([[True, True]]),
             local_topk,
         )
 

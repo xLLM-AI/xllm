@@ -20,7 +20,9 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
+#include "core/framework/model/model_input_types.h"
 #include "core/framework/model/model_params.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
@@ -123,11 +125,14 @@ TEST(Qwen35SharedStateTest, PreservesPrefixAcrossPrefillAndDecodeBranches) {
     const int64_t conv_destination = prefill ? 90 : 300;
     const int64_t ssm_destination = prefill ? 7 : 9;
     AttentionMetadata metadata;
-    metadata.use_ragged_kv_ = prefill;
-    metadata.set_query_lengths({length});
+
+    metadata.use_query_layout(AttentionMetadata(
+        AttentionHostInput{.q_cu_seq_lens = util::query_start_loc(
+                               std::vector<int32_t>{length})},
+        metadata.q_cu_seq_lens));
     metadata.q_seq_lens = torch::tensor({length}, options.dtype(torch::kInt32));
     metadata.q_cu_seq_lens =
-        torch::tensor({0, length}, options.dtype(torch::kInt32));
+        torch::tensor({0, length}, options.dtype(/*dtype=*/torch::kInt32));
     ModelParams params;
     params.meta.batch_forward_type =
         prefill ? BatchForwardType::PREFILL : BatchForwardType::DECODE;

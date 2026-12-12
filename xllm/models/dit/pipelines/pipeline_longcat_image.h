@@ -75,6 +75,7 @@ inline ModelParams build_longcat_prefill_params(const torch::Tensor& positions,
   params.attention.device.q_seq_lens = per_seq_lens;
   params.attention.device.kv_seq_lens = per_seq_lens;
   params.meta.batch_forward_type = BatchForwardType::PREFILL;
+  params.prefill_without_cache = true;
   return params;
 }
 
@@ -494,6 +495,8 @@ class LongCatImagePipelineImpl : public torch::nn::Module {
     int64_t total_seq_len = prefix_len + max_sequence_length + suffix_len;
     std::vector<int32_t> input_ids_flat;
     std::vector<int32_t> attention_mask_flat;
+    std::vector<std::pair<int64_t, int64_t>> padding_ranges;
+    padding_ranges.reserve(batch_size);
     input_ids_flat.reserve(batch_size * total_seq_len);
     attention_mask_flat.reserve(batch_size * total_seq_len);
 
@@ -516,6 +519,11 @@ class LongCatImagePipelineImpl : public torch::nn::Module {
         }
       }
       // Mark real tokens as 1, padding as 0
+      if (non_pad_count < max_sequence_length) {
+        const int64_t start = i * total_seq_len + prefix_len;
+        padding_ranges.emplace_back(start + non_pad_count,
+                                    start + max_sequence_length);
+      }
       for (int64_t j = 0; j < max_sequence_length; ++j) {
         attention_mask_flat.push_back(j < non_pad_count ? 1 : 0);
       }
@@ -536,12 +544,6 @@ class LongCatImagePipelineImpl : public torch::nn::Module {
         torch::tensor(attention_mask_flat, torch::dtype(torch::kLong))
             .view({batch_size, total_seq_len})
             .to(options_.device());
-
-    // Step 5: Get hidden states from text encoder
-    // Following diffusers implementation exactly
-    // The key is that attention_mask is used to create an additive mask for
-    // the attention mechanism This is applied INSIDE the transformer layers,
-    // not post-hoc
 
     // Flatten input_ids for forward pass: [batch_size, total_seq_len] ->
     // [batch_size * total_seq_len]
@@ -567,7 +569,10 @@ class LongCatImagePipelineImpl : public torch::nn::Module {
     std::vector<KVCache> kv_caches(text_encoder_args.n_layers());
 
     ModelParams input_params =
-        build_longcat_input_params(tokens_flat, positions_2d, attention_mask);
+        build_longcat_prefill_params(positions_2d, tokens_flat.device());
+    input_params.attention.host.padding_ranges_ = std::move(padding_ranges);
+    input_params.embedding.input_embedding =
+        text_encoder_->get_input_embeddings(tokens_flat, input_params);
     auto model_output = text_encoder_->forward(
         tokens_flat, positions_2d, kv_caches, input_params);
     torch::Tensor hidden_states_flat = model_output.hidden_states;
@@ -645,24 +650,6 @@ class LongCatImagePipelineImpl : public torch::nn::Module {
   Qwen2_5_VLForConditionalGeneration text_encoder_{nullptr};
   std::string prompt_template_encode_prefix_;
   std::string prompt_template_encode_suffix_;
-
-  // Build ModelParams for LongCat-Image text encoding
-  ModelParams build_longcat_input_params(const torch::Tensor& tokens,
-                                         const torch::Tensor& positions,
-                                         const torch::Tensor& attention_mask) {
-    ModelParams params =
-        build_longcat_prefill_params(positions, tokens.device());
-
-    // Let Qwen2_5_VL build multimodal-aware embeddings from tokens and params.
-    params.embedding.input_embedding =
-        text_encoder_->get_input_embeddings(tokens, params);
-
-    if (attention_mask.defined() && attention_mask.size(0) > 0) {
-      params.graph.attn_mask = attention_mask.view({-1}).to(torch::kFloat32);
-    }
-
-    return params;
-  }
 
   std::vector<torch::Tensor> forward_(
       std::optional<std::vector<std::string>> prompt = std::nullopt,

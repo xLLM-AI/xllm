@@ -174,7 +174,7 @@ def test_graph_update_preserves_addresses_and_updates_host_lengths_and_padding()
         expected += [0] * (4 - len(expected))
         assert persistent.local_kv_lengths is lengths
         assert lengths == expected
-        assert persistent.query_seq_ends == [1, 2, 3, 4]
+        assert persistent.q_cu_seq_lens == [0, 1, 2, 3, 4]
         assert persistent.empty_kv_shards is mask
         assert mask.flatten().tolist() == [length == 0 for length in expected]
         assert persistent.local_slot_mapping is slots
@@ -234,5 +234,5 @@ def test_dummy_graph_keeps_request_width(query_width: int) -> None:
     )
     persistent = builder.allocate_persistent(padded_batch, metadata)
     builder.update_persistent(persistent, padded_batch, metadata)
-    assert persistent.query_seq_ends == [query_width, 2 * query_width]
+    assert persistent.q_cu_seq_lens == [0, query_width, 2 * query_width]
     assert persistent.local_kv_lengths == [0, 0]

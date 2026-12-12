@@ -108,9 +108,8 @@ class KdaLinearAttentionMixin:
 
         batch_size, _, seq_len = mixed_qkv.shape
         conv_state_len = conv_weight.shape[0] - 1
-        head_dim = forget_gate.head_dim
-        num_heads_local = forget_gate.num_heads
-        qkv_dim = forget_gate.qkv_dim
+        num_heads_local, head_dim = raw_gate_proj.shape[-2:]
+        qkv_dim = num_heads_local * head_dim
         hidden_shape = (batch_size, seq_len, -1, head_dim)
 
         gate_lb = forget_gate.safe_gate_lower_bound
@@ -196,7 +195,6 @@ class KdaLinearAttentionMixin:
                 conv_i.masked_fill_(cold.view(num_seqs, 1, 1), 0)
                 ssm_i.masked_fill_(cold.view(num_seqs, 1, 1, 1), 0)
             conv_state, ssm_state = conv_i, ssm_i.contiguous()
-        scale = 1.0 / (head_dim**0.5)
         # Route on metadata, not seq_len: speculative decode can carry multiple
         # tokens per sequence (seq_len > 1) but is still a decode step; the
         # seq_len heuristic would wrongly send it to the chunked prefill path.
@@ -209,8 +207,6 @@ class KdaLinearAttentionMixin:
             host_values = getattr(metadata, "q_cu_seq_lens_host_values", None)
             if host_values is not None and len(host_values) == num_seqs + 1:
                 q_cu_list = host_values
-            elif host_values is not None and len(host_values) == num_seqs:
-                q_cu_list = [0, *map(int, host_values)]
             else:
                 q_seq_lens_host = getattr(metadata, "q_seq_lens_host", None)
                 if (
@@ -220,8 +216,6 @@ class KdaLinearAttentionMixin:
                 ):
                     q_cu_list = list(accumulate(map(int, q_seq_lens_host.tolist()), initial=0))
                 else:
-                    if q_cu is None:
-                        raise RuntimeError("multi-sequence linear attention needs q_cu_seq_lens")
                     if q_cu.numel() != num_seqs + 1:
                         raise RuntimeError(
                             f"KDA query/state metadata length mismatch: q_cu={q_cu.numel()}, state={num_seqs}"
@@ -299,7 +293,6 @@ class KdaLinearAttentionMixin:
                 b_tnd,
                 initial_state=ssm_state,
                 cu_seqlens=cu_seqlens,
-                scale=scale,
                 inplace_final_state=False,
                 use_qk_l2norm_in_kernel=True,
                 use_beta_sigmoid_in_kernel=False,
@@ -332,45 +325,34 @@ class KdaLinearAttentionMixin:
                 for s in range(num_seqs):
                     t0, t1 = q_cu_list[s], q_cu_list[s + 1]
                     sel = slice(int(t0), int(t1))
-                    _r = chunk_kda_fwd(
+                    chunk_output, chunk_state = chunk_kda_fwd(
                         q_in[:, sel].contiguous(),
                         k_in[:, sel].contiguous(),
                         v_in[:, sel].contiguous(),
                         g[:, sel].contiguous(),
                         b[:, sel].contiguous(),
-                        scale,
                         initial_state=ssm_state[s : s + 1],
                         cu_seqlens=[0, int(t1 - t0)],
                         state_v_first=True,
                         **_gate_kwargs,
                     )
-                    _pout.append(_r[0])
-                    _pstates.append(_r[1])
-                # Each _r[0] is [1, seq_len_s, nh, hd] (layout="BSND", one
-                # sequence per call). The per-sequence token counts differ
-                # across a multi-sequence prefill batch, so they must be
-                # concatenated along the token axis (dim=1) to restore the
-                # original [1, total_tokens, nh, hd] packing of q_in — cat on
-                # dim=0 would require equal seq_len and crashes (aclnnCat 161002
-                # "dim 1 of tensor 1 is [X], should be equal to tensor 0 [Y]")
-                # at >=2 concurrent prefills of differing length.
+                    _pout.append(chunk_output)
+                    _pstates.append(chunk_state)
                 core_attn_out = torch.cat(_pout, dim=1).to(query.dtype)
                 final_state = torch.cat(_pstates, dim=0)
             else:
-                result = chunk_kda_fwd(
+                core_attn_out, final_state = chunk_kda_fwd(
                     q_in,
                     k_in,
                     v_in,
                     g,
                     b,
-                    scale,
                     initial_state=ssm_state,
                     cu_seqlens=q_cu_list if num_seqs != batch_size else [0, seq_len],
                     state_v_first=True,
                     **_gate_kwargs,
                 )
-                core_attn_out = result[0].to(query.dtype)
-                final_state = result[1]
+                core_attn_out = core_attn_out.to(query.dtype)
 
         if idx is not None:
             conv_write_idx = self._shared_linear_state_rows(idx, "conv", layer_id)
@@ -429,7 +411,6 @@ class KdaLinearAttentionMixin:
         qkv_dim = nh * head_dim
         conv_dim = conv_weight.shape[1]
         conv_state_len = conv_weight.shape[0] - 1
-        scale = 1.0 / (head_dim**0.5)
         required_conv_state_len = conv_state_len + rows_per_seq - 1
         if conv_cache.shape[1] < required_conv_state_len:
             raise RuntimeError("KDA conv checkpoint capacity is smaller than the query width")
@@ -507,7 +488,6 @@ class KdaLinearAttentionMixin:
             cu_seqlens=qsl_buf,
             ssm_state_indices=ssm_state_indices,
             num_accepted_tokens=num_accepted_tokens,
-            scale=scale,
             inplace_final_state=True,
             use_qk_l2norm_in_kernel=True,
             use_beta_sigmoid_in_kernel=False,

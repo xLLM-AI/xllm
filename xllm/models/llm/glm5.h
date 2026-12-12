@@ -108,9 +108,6 @@ REGISTER_MODEL_ARGS(
           mlp_layer_types, "mlp_layer_types", std::vector<std::string>());
 
       // Computed parameters
-      // the original head_dim in glm5 config seem useless
-      // here we use args->qk_nope_head_dim() + args->qk_rope_head_dim()
-      SET_ARG(head_dim, 256);
       LOAD_ARG_OR_FUNC(
           rotary_dim, "rotary_dim", [&] { return args->qk_rope_head_dim(); });
 

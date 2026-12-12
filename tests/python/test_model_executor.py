@@ -105,16 +105,11 @@ class _MlaStubAttentionBackend(StubAttentionBackend):
 def _make_attention_layer(
     num_heads=8,
     num_kv_heads=2,
-    head_dim=64,
-    scale=0.125,
     layer_id=0,
 ) -> Attention:
     return Attention(
         num_heads=num_heads,
         num_kv_heads=num_kv_heads,
-        head_dim=head_dim,
-        scale=scale,
-        sliding_window=0,
         layer_id=layer_id,
     )
 
@@ -166,7 +161,7 @@ class TestCreateAttentionBackend:
         return_value=True,
     )
     def test_deepseek_v4_creates_dsa_backend(self, _mock_is_npu: MagicMock) -> None:
-        attn = _make_attention_layer(head_dim=512)
+        attn = _make_attention_layer()
         device = torch.device("cpu")
         module = types.ModuleType("xllm.python.attention.dsa_attention")
         module.DsaAttentionBackend = StubAttentionBackend
@@ -197,7 +192,7 @@ class TestCreateAttentionBackend:
         StubAttentionBackend,
     )
     def test_npu_platform_creates_npu_backend(self, _mock_is_npu: MagicMock) -> None:
-        attn = _make_attention_layer(num_kv_heads=1, head_dim=256)
+        attn = _make_attention_layer(num_kv_heads=1)
         device = torch.device("cpu")
         module = types.ModuleType("xllm.python.attention.npu_paged_attention")
         module.NpuPagedAttentionBackend = StubAttentionBackend
@@ -209,13 +204,12 @@ class TestCreateAttentionBackend:
                 attn,
                 device,
                 torch.float16,
-                *split_parallel_config({"enable_mla": False}),
+                *split_parallel_config({}),
             )
         assert isinstance(backend, StubAttentionBackend)
         assert backend.init_kwargs["device"] is device
         assert backend.init_kwargs["num_heads"] == 8
         assert backend.init_kwargs["num_kv_heads"] == 1
-        assert backend.init_kwargs["head_dim"] == 256
         assert backend.init_kwargs["is_mla"] is False
 
     @patch(
@@ -224,7 +218,9 @@ class TestCreateAttentionBackend:
     )
     @pytest.mark.parametrize("model_type", ["glm_moe_dsa", "glm_moe_dsa_mtp", "qwen3"])
     def test_prefill_cp_selects_model_backend(self, _mock_is_npu: MagicMock, model_type: str) -> None:
-        attn = _make_attention_layer(num_kv_heads=1, head_dim=256)
+        attn = _make_attention_layer(num_kv_heads=1)
+        attn.is_mla = model_type != "qwen3"
+        attn.cfg = SimpleNamespace(qk_nope_head_dim=192, qk_rope_head_dim=64)
         device = torch.device("cpu")
         dcp_group = MagicMock()
         dcp_group.size.return_value = 2
@@ -232,7 +228,6 @@ class TestCreateAttentionBackend:
         npu_module.NpuPagedAttentionBackend = StubAttentionBackend
         sfa_module = types.ModuleType("xllm.python.attention.sfa_dcp_backend")
         sfa_module.SfaDcpAttentionBackend = MagicMock()
-        sfa_module.dcp_layer_options = MagicMock(return_value=512)
 
         with (
             patch(
@@ -245,7 +240,7 @@ class TestCreateAttentionBackend:
                 attn,
                 device,
                 torch.float16,
-                *split_parallel_config({"cp_size": 4, "enable_mla": True, "model_type": model_type}),
+                *split_parallel_config({"cp_size": 4, "model_type": model_type}),
             )
 
         if model_type == "qwen3":
@@ -262,7 +257,7 @@ class TestCreateAttentionBackend:
         return_value=True,
     )
     def test_qwen35_uses_dense_dcp_backend(self, _mock_is_npu: MagicMock) -> None:
-        attn = _make_attention_layer(num_kv_heads=1, head_dim=128)
+        attn = _make_attention_layer(num_kv_heads=1)
         dcp_group = MagicMock()
         dcp_group.size.return_value = 2
         dense_module = types.ModuleType("xllm.python.attention.dense_dcp_backend")
@@ -282,8 +277,8 @@ class TestCreateAttentionBackend:
                 *split_parallel_config(
                     {
                         "model_type": "qwen3_5_moe_text",
+                        "head_dim": 128,
                         "cp_size": 1,
-                        "enable_mla": False,
                         "tp_size": 8,
                         "n_kv_heads": 2,
                     }
@@ -294,14 +289,13 @@ class TestCreateAttentionBackend:
         assert backend.init_kwargs["dcp_group"] is dcp_group
         assert backend.init_kwargs["num_heads"] == 8
         assert backend.init_kwargs["num_kv_heads"] == 1
-        assert backend.init_kwargs["head_dim"] == 128
 
     @patch(
         "xllm.python.model_executor.executor.current_platform.is_npu",
         return_value=True,
     )
     def test_qwen35_rejects_dcp_outside_kv_replica_group(self, _mock_is_npu: MagicMock) -> None:
-        attn = _make_attention_layer(num_kv_heads=1, head_dim=128)
+        attn = _make_attention_layer(num_kv_heads=1)
         dcp_group = MagicMock()
         dcp_group.size.return_value = 4
 
@@ -319,8 +313,8 @@ class TestCreateAttentionBackend:
                 *split_parallel_config(
                     {
                         "model_type": "qwen3_5_moe_text",
+                        "head_dim": 128,
                         "cp_size": 1,
-                        "enable_mla": False,
                         "tp_size": 8,
                         "n_kv_heads": 4,
                     }
@@ -332,7 +326,7 @@ class TestCreateAttentionBackend:
         return_value=True,
     )
     def test_qwen35_dcp_rejects_disaggregated_pd(self, _mock_is_npu: MagicMock) -> None:
-        attn = _make_attention_layer(num_kv_heads=1, head_dim=128)
+        attn = _make_attention_layer(num_kv_heads=1)
         dcp_group = MagicMock()
         dcp_group.size.return_value = 2
 
@@ -350,6 +344,7 @@ class TestCreateAttentionBackend:
                 *split_parallel_config(
                     {
                         "model_type": "qwen3_5_moe_text",
+                        "head_dim": 128,
                         "cp_size": 1,
                         "tp_size": 8,
                         "n_kv_heads": 2,
@@ -363,13 +358,14 @@ class TestCreateAttentionBackend:
         return_value=True,
     )
     def test_decode_cp1_uses_sfa_dcp_backend(self, _mock_is_npu: MagicMock) -> None:
-        attn = _make_attention_layer(num_kv_heads=1, head_dim=256)
+        attn = _make_attention_layer(num_kv_heads=1)
+        attn.is_mla = True
+        attn.cfg = SimpleNamespace(qk_nope_head_dim=192, qk_rope_head_dim=64)
         device = torch.device("cpu")
         dcp_group = MagicMock()
         dcp_group.size.return_value = 2
         sfa_module = types.ModuleType("xllm.python.attention.sfa_dcp_backend")
         sfa_module.SfaDcpAttentionBackend = StubAttentionBackend
-        sfa_module.dcp_layer_options = MagicMock(return_value=512)
 
         with (
             patch(
@@ -382,13 +378,12 @@ class TestCreateAttentionBackend:
                 attn,
                 device,
                 torch.float16,
-                *split_parallel_config({"enable_mla": True, "max_seqs_per_batch": 3}),
+                *split_parallel_config({"max_seqs_per_batch": 3}),
             )
 
         assert isinstance(backend, StubAttentionBackend)
         assert backend.init_kwargs["device"] is device
         assert backend.init_kwargs["dcp_group"] is dcp_group
-        assert backend.init_kwargs["index_topk"] == 512
         assert backend.init_kwargs["max_num_reqs"] == 3
 
     @patch(
@@ -404,7 +399,7 @@ class TestCreateAttentionBackend:
         module = types.ModuleType("xllm.python.attention.flashinfer")
         module.FlashInferBackend = StubAttentionBackend
         with patch.dict(sys.modules, {module.__name__: module}):
-            backend = _create_attention_backend(attn, torch.device("cuda"), torch.float16, {}, {})
+            backend = _create_attention_backend(attn, torch.device("cuda"), torch.float16, {"head_dim": 64}, {})
         assert isinstance(backend, StubAttentionBackend)
 
 
@@ -426,13 +421,10 @@ class TestModelExecutorConstruction:
             def __init__(self) -> None:
                 super().__init__()
                 self.model = nn.Linear(1, 1)
-                self.kda = _make_attention_layer(num_heads=16, num_kv_heads=16, head_dim=64, scale=0.125, layer_id=0)
+                self.kda = _make_attention_layer(num_heads=16, num_kv_heads=16)
                 self.dsa = _DsaAttention(
                     num_heads=8,
                     num_kv_heads=1,
-                    head_dim=512,
-                    scale=0.044,
-                    sliding_window=0,
                     layer_id=3,
                 )
                 self._param = nn.Parameter(torch.zeros(1))
@@ -441,7 +433,6 @@ class TestModelExecutorConstruction:
         first_attention = mock_backend.call_args.args[0]
         assert first_attention.num_heads == 8
         assert first_attention.num_kv_heads == 1
-        assert first_attention.head_dim == 512
 
     @patch("xllm.python.model_executor.executor.current_platform.enum", return_value=PlatformEnum.CUDA)
     @patch("xllm.python.model_executor.executor.DecodeCudaGraphRunner")
@@ -1384,7 +1375,7 @@ def test_kv_transfer_uses_eager_and_preserves_step_inputs(is_mtp: bool) -> None:
         executor = ModelExecutor(_FakeModel(), *split_parallel_config({**config, "max_seqs_per_batch": 2}))
     cache = torch.empty(2, 4, 1, 64)
     executor.bind_kv_caches([LayerCache(cache, cache), LayerCache(cache, cache)])
-    metadata = SimpleNamespace(q_cu_seq_lens_host_values=[1, 2])
+    metadata = SimpleNamespace(q_cu_seq_lens_host_values=[0, 1, 2])
     tokens = torch.tensor([13, 17], dtype=torch.int32)
     positions = torch.tensor([7, 19], dtype=torch.int32)
     hidden = torch.zeros(2, 4) if is_mtp else None
@@ -1532,7 +1523,7 @@ def test_block_diffusion_draft_replays_acl_graph(query_width: int) -> None:
         max_query_len=query_width,
         is_causal=False,
         q_seq_lens=torch.full((2,), query_width, dtype=torch.int32),
-        q_cu_seq_lens_host_values=[query_width, 2 * query_width],
+        q_cu_seq_lens_host_values=[0, query_width, 2 * query_width],
         kv_seq_lens=torch.full((2,), query_width + 1, dtype=torch.int32),
         kv_seq_lens_host_values=[query_width + 1] * 2,
         block_table=torch.ones((2, 2), dtype=torch.int32),

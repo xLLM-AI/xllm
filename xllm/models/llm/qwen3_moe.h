@@ -18,9 +18,6 @@ limitations under the License.
 #include <type_traits>
 
 #include "core/framework/model/model_output.h"
-#if defined(USE_NPU)
-#include "core/layers/common/attention_mask.h"
-#endif
 #include "core/layers/qwen3_moe_decoder_layer.h"
 #include "models/llm/llm_model_base.h"
 
@@ -29,28 +26,22 @@ namespace xllm {
 class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
  public:
   Qwen3MoeModelImpl(const ModelContext& context)
-      : LlmModelImplBase<layer::Qwen3MoeDecoderLayer>(context.get_model_args()),
-        enable_chunked_prefill_(context.enable_chunked_prefill()) {
+      : LlmModelImplBase<layer::Qwen3MoeDecoderLayer>(
+            context.get_model_args()) {
     auto model_args = context.get_model_args();
-    auto options = context.get_tensor_options();
     layers_.reserve(model_args.n_layers());
     if (!mrope_section_.empty()) {
       cos_sin_ = layer::rotary::get_concat_rotary_embedding(
           128,
           model_args.max_position_embeddings(),
           model_args.rope_theta(),
-          options);
+          context.get_tensor_options());
     }
 
     // register submodules
     embed_tokens_ =
         register_module("embed_tokens", layer::WordEmbedding(context));
     norm_ = register_module("norm", layer::RMSNorm(context));
-#if defined(USE_NPU)
-    const int32_t mask_value = enable_chunked_prefill_ ? -9984 : 1;
-    attn_mask_ = layer::AttentionMask(
-        options.device(), options.dtype().toScalarType(), mask_value);
-#endif
     for (int32_t i = 0; i < model_args.n_layers(); ++i) {
       auto layer = layer::Qwen3MoeDecoderLayer(context, i);
       layers_.push_back(layer);
@@ -126,15 +117,11 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
     if (!modified_input_params.attn_metadata) {
       modified_input_params.attn_metadata =
           std::make_shared<layer::AttentionMetadata>(
-              get_attention_metadata(modified_input_params, h));
+              layer::AttentionMetadataBuilder::build(
+                  modified_input_params, &model_args_, h.device()));
     }
     auto& attn_metadata = *(modified_input_params.attn_metadata);
-    if (positions.dim() == 2 && !mrope_section_.empty() &&
-        (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
-         attn_metadata.max_query_len() > 1)) {
-      std::tie(attn_metadata.mrope_cos, attn_metadata.mrope_sin) =
-          apply_mrope(positions);
-    }
+    prepare_mrope(positions, modified_input_params);
 
     std::optional<torch::Tensor> residual;
     for (size_t i = 0; i < layers_.size(); i++) {
@@ -212,53 +199,6 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
     }
     norm_->load_state_dict(state_dict.get_dict_with_prefix("norm."));
   }
-
- private:
-  template <typename InputParams>
-  layer::AttentionMetadata get_attention_metadata(const InputParams& params,
-                                                  const torch::Tensor& h) {
-#if defined(USE_NPU)
-    max_seq_len_ = std::max(params.meta.kv_max_seq_len, max_seq_len_);
-    torch::Tensor attn_mask;
-    if (enable_chunked_prefill_) {
-      const int32_t max_kv_seq = params.meta.kv_max_seq_len;
-      const int32_t num_sequences = params.meta.num_sequences;
-      if (num_sequences > 0) {
-        std::vector<torch::Tensor> req_mask_vec;
-        req_mask_vec.reserve(num_sequences);
-
-        for (int32_t j = 0; j < num_sequences; ++j) {
-          auto mask =
-              attn_mask_.gen_append_mask(params.attention.host.q_seq_lens[j],
-                                         params.attention.host.kv_seq_lens[j],
-                                         max_kv_seq,
-                                         h.dtype().toScalarType(),
-                                         h.device());
-          req_mask_vec.emplace_back(mask);
-        }
-        attn_mask = torch::cat(req_mask_vec, 0);
-      } else {
-        attn_mask = attn_mask_.get_attn_mask(
-            max_seq_len_, h.dtype().toScalarType(), h.device());
-      }
-    } else {
-      attn_mask = attn_mask_.get_attn_mask(
-          max_seq_len_, h.dtype().toScalarType(), h.device());
-    }
-    return layer::AttentionMetadataBuilder::build(
-        params, model_args_.enable_mla(), attn_mask);
-#else
-    return layer::AttentionMetadataBuilder::build(params,
-                                                  model_args_.enable_mla(),
-                                                  /*attn_mask=*/std::nullopt,
-                                                  h.device());
-#endif
-  }
-
-  const bool enable_chunked_prefill_;
-#if defined(USE_NPU)
-  layer::AttentionMask attn_mask_;
-#endif
 };
 TORCH_MODULE(Qwen3MoeModel);
 
@@ -284,7 +224,6 @@ REGISTER_MODEL_ARGS(qwen3_moe, [&] {
   LOAD_ARG_OR(bos_token_id, "bos_token_id", 151643);
   LOAD_ARG_OR(decoder_sparse_step, "decoder_sparse_step", 1);
   LOAD_ARG_OR(eos_token_id, "eos_token_id", 151645);
-  LOAD_ARG_OR(head_dim, "head_dim", 128);
   LOAD_ARG_OR(hidden_act, "hidden_act", "silu");
   LOAD_ARG_OR(hidden_size, "hidden_size", 2048);
   LOAD_ARG_OR(initializer_range, "initializer_range", 0.02f);
@@ -294,6 +233,7 @@ REGISTER_MODEL_ARGS(qwen3_moe, [&] {
   LOAD_ARG_OR(moe_intermediate_size, "moe_intermediate_size", 768);
   LOAD_ARG_OR(norm_topk_prob, "norm_topk_prob", true);
   LOAD_ARG_OR(n_heads, "num_attention_heads", 32);
+  LOAD_ARG_OR_FUNC(head_dim, /*json_name=*/"head_dim", [&] { return 128; });
   LOAD_ARG_OR(num_experts, "num_experts", 128);
   LOAD_ARG_OR(num_experts_per_tok, "num_experts_per_tok", 8);
   LOAD_ARG_OR(n_layers, "num_hidden_layers", 48);

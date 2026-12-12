@@ -64,18 +64,16 @@ class Qwen2AttentionImpl : public torch::nn::Module {
     const int64_t num_tokens = v.size(/*dim=*/0);
     q = q.view({num_tokens, q_size_});
     k = k.view({num_tokens, kv_size_});
-    return o_proj_->forward(
-        std::get<0>(attn_->forward(attn_metadata, q, k, v, kv_cache)));
+    return o_proj_->forward(attn_->forward(attn_metadata, q, k, v, kv_cache));
   }
 
   int64_t num_heads_;
   int64_t num_kv_heads_;
-  int64_t head_dim_;
+  int64_t q_size_;
   QKVParallelLinear qkv_proj_{nullptr};
   MRotaryEmbedding rotary_emb_{nullptr};
 
  private:
-  int64_t q_size_;
   int64_t kv_size_;
 
   RowParallelLinear o_proj_{nullptr};

@@ -28,14 +28,15 @@ Qwen3AttentionImpl::Qwen3AttentionImpl(const ModelContext& context)
     : Qwen2AttentionImpl(context) {
   const auto& args = context.get_model_args();
   const auto& options = context.get_tensor_options();
+  const int64_t head_dim = q_size_ / num_heads_;
   q_norm_ = register_module(
-      /*name=*/"q_norm", RMSNorm(head_dim_, args.rms_norm_eps(), options));
+      /*name=*/"q_norm", RMSNorm(head_dim, args.rms_norm_eps(), options));
   k_norm_ = register_module(
-      /*name=*/"k_norm", RMSNorm(head_dim_, args.rms_norm_eps(), options));
+      /*name=*/"k_norm", RMSNorm(head_dim, args.rms_norm_eps(), options));
 #if defined(USE_CUDA) || defined(USE_DCU)
   can_use_fused_qk_norm_rope_ =
       args.rope_scaling_mrope_section().empty() &&
-      (head_dim_ == 64 || head_dim_ == 128 || head_dim_ == 256);
+      (head_dim == 64 || head_dim == 128 || head_dim == 256);
 #endif
 }
 
@@ -67,8 +68,6 @@ torch::Tensor Qwen3AttentionImpl::forward(
         qkv,
         num_heads_,
         num_kv_heads_,
-        num_kv_heads_,
-        head_dim_,
         q_norm_->eps(),
         q_norm_->weight(),
         k_norm_->weight(),

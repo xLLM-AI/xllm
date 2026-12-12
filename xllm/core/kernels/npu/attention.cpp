@@ -17,20 +17,20 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include "core/kernels/npu/npu_ops_api.h"
+#include "core/kernels/npu/paged_attention_plan.h"
 #include "core/kernels/npu/utils.h"
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
+#include "core/layers/common/attention_metadata.h"
 #include "core/platform/platform.h"
 #include "csrc/npu/atb_adapter/ops_api.h"
 
 namespace {
 
-void ascend950_paged_attention(const torch::Tensor& query,
-                               const torch::Tensor& k_cache,
-                               const torch::Tensor& v_cache,
-                               float scale,
-                               const torch::Tensor& block_table,
-                               const torch::Tensor& seq_lens,
-                               torch::Tensor& output) {
+torch::Tensor ascend950_paged_attention(const torch::Tensor& query,
+                                        const torch::Tensor& k_cache,
+                                        const torch::Tensor& v_cache,
+                                        const torch::Tensor& block_table,
+                                        const torch::Tensor& seq_lens) {
   const int64_t batch_size = query.size(0);
   const int64_t num_heads = query.size(1);
   const int64_t head_size = query.size(2);
@@ -41,6 +41,7 @@ void ascend950_paged_attention(const torch::Tensor& query,
 
   const torch::Tensor seq_lens_cpu =
       seq_lens.device().is_cpu() ? seq_lens : seq_lens.to(torch::kCPU);
+  auto output = torch::empty_like(query);
   for (int64_t batch_index = 0; batch_index < batch_size; ++batch_index) {
     const int64_t seq_len = seq_lens_cpu[batch_index].item<int64_t>();
     CHECK_GT(seq_len, 0);
@@ -64,18 +65,12 @@ void ascend950_paged_attention(const torch::Tensor& query,
     const torch::Tensor key_4d = key.permute({1, 0, 2}).unsqueeze(0);
     const torch::Tensor value_4d = value.permute({1, 0, 2}).unsqueeze(0);
     const torch::Tensor sequence_output =
-        torch::scaled_dot_product_attention(
-            query_4d,
-            key_4d,
-            value_4d,
-            /*attn_mask=*/std::nullopt,
-            /*dropout_p=*/0.0,
-            /*is_causal=*/false,
-            /*scale=*/static_cast<double>(scale))
+        torch::scaled_dot_product_attention(query_4d, key_4d, value_4d)
             .squeeze(0)
             .squeeze(1);
     output[batch_index].copy_(sequence_output);
   }
+  return output;
 }
 
 }  // namespace
@@ -99,72 +94,27 @@ void reshape_paged_cache(torch::Tensor& key,
       key, value.value(), k_cache, v_cache.value(), slot_mapping);
 }
 
-void batch_prefill(const torch::Tensor& query,
-                   const torch::Tensor& key,
-                   const torch::Tensor& value,
-                   const torch::Tensor& mask,
-                   const torch::Tensor& seq_len,
-                   float scale,
-                   torch::Tensor& output) {
-  int64_t num_heads = query.size(-2);
-  int64_t num_kv_heads = key.size(-2);
-  atb::npu_flash_attention(
-      query, key, value, mask, seq_len, scale, num_heads, num_kv_heads, output);
-}
-
-void batch_decode(const torch::Tensor& query,
-                  const torch::Tensor& k_cache,
-                  const torch::Tensor& v_cache,
-                  float scale,
-                  const torch::Tensor& block_table,
-                  const torch::Tensor& seq_lens,
-                  torch::Tensor& output) {
-  int64_t head_size = query.size(-1);
-  int64_t num_heads = query.size(-2);
-  int64_t num_kv_heads = k_cache.size(-2);
-  auto q = query.view({-1, num_heads, head_size});
-  auto o = output.view({-1, num_heads, head_size});
-  if (Platform::is_ascend950()) {
-    ascend950_paged_attention(
-        q, k_cache, v_cache, scale, block_table, seq_lens, o);
-    return;
+torch::Tensor batch_decode(const torch::Tensor& query,
+                           const torch::Tensor& k_cache,
+                           const torch::Tensor& v_cache,
+                           const layer::AttentionMetadata& metadata,
+                           const torch::Tensor* physical_block_table) {
+  const auto host_lengths = metadata.kv_lengths_host_tensor();
+  const auto& seq_lens =
+      host_lengths.defined() ? host_lengths : metadata.kv_seq_lens;
+  if (!metadata.paged_attention_tiling_ && Platform::is_ascend950()) {
+    const auto& block_table =
+        physical_block_table ? *physical_block_table : metadata.block_table;
+    return ascend950_paged_attention(
+        query, k_cache, v_cache, block_table, seq_lens);
   }
-  atb::npu_paged_attention(q,
-                           k_cache,
-                           v_cache,
-                           num_kv_heads,
-                           num_heads,
-                           scale,
-                           block_table,
-                           seq_lens,
-                           o);
-}
-
-void batch_decode_acl_graph(const torch::Tensor& query,
-                            const torch::Tensor& k_cache,
-                            const torch::Tensor& v_cache,
-                            float scale,
-                            const torch::Tensor& block_table,
-                            const torch::Tensor& seq_lens,
-                            const torch::Tensor& tiling_data,
-                            const torch::Tensor& mask,
-                            torch::Tensor& output) {
-  int64_t head_size = query.size(-1);
-  int64_t num_heads = query.size(-2);
-  int64_t num_kv_heads = k_cache.size(-2);
-  auto q = query.view({-1, num_heads, head_size});
-  auto o = output.view({-1, num_heads, head_size});
-  atb::npu_custom_paged_attention(q,
-                                  k_cache,
-                                  v_cache,
-                                  num_kv_heads,
-                                  num_heads,
-                                  scale,
-                                  block_table,
-                                  seq_lens,
-                                  tiling_data,
-                                  mask,
-                                  o);
+  return PagedAttentionPlan::forward(query,
+                                     k_cache,
+                                     v_cache,
+                                     metadata.block_table,
+                                     physical_block_table,
+                                     seq_lens,
+                                     metadata.paged_attention_tiling_.get());
 }
 
 }  // namespace xllm::kernel::npu

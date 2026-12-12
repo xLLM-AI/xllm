@@ -32,7 +32,6 @@ limitations under the License.
 #include "core/framework/model_context/model_context.h"
 #include "core/framework/model_loader/hf_model_loader.h"
 #include "core/framework/model_loader/model_loader.h"
-#include "core/layers/common/attention_mask.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/common/word_embedding.h"
 #include "core/layers/npu_torch/minimax_m2_decode_layer.h"
@@ -192,28 +191,20 @@ TORCH_MODULE(MiniMaxM2MoeDecoderLayer);
 class MiniMaxM2ModelImpl : public torch::nn::Module {
  public:
   explicit MiniMaxM2ModelImpl(const ModelContext& context)
-      : enable_chunked_prefill_(context.enable_chunked_prefill()) {
+      : model_args_(context.get_model_args()) {
     const auto& options = context.get_tensor_options();
-    const auto& model_args = context.get_model_args();
     const auto& parallel_args = context.get_parallel_args();
-
-    enable_mla_ = model_args.enable_mla();
-    hidden_size_ = model_args.hidden_size();
 
     embed_tokens_ =
         register_module("embed_tokens",
-                        layer::WordEmbedding(model_args.vocab_size(),
-                                             model_args.hidden_size(),
+                        layer::WordEmbedding(model_args_.vocab_size(),
+                                             model_args_.hidden_size(),
                                              parallel_args,
                                              options));
     norm_ = register_module("norm", layer::RMSNorm(context));
 
-    const int32_t mask_value = enable_chunked_prefill_ ? -9984 : 1;
-    attn_mask_ = layer::AttentionMask(
-        options.device(), options.dtype().toScalarType(), mask_value);
-
-    layers_.reserve(model_args.n_layers());
-    for (int32_t i = 0; i < model_args.n_layers(); ++i) {
+    layers_.reserve(model_args_.n_layers());
+    for (int32_t i = 0; i < model_args_.n_layers(); ++i) {
       layers_.push_back(register_module(std::to_string(i),
                                         MiniMaxM2MoeDecoderLayer(context, i)));
     }
@@ -228,7 +219,8 @@ class MiniMaxM2ModelImpl : public torch::nn::Module {
     if (input_params.embedding.input_embedding.defined()) {
       h = input_params.embedding.input_embedding;
     } else if (tokens.numel() == 0) {
-      h = torch::empty({0, hidden_size_}, embed_tokens_->weight().options());
+      h = torch::empty({0, model_args_.hidden_size()},
+                       embed_tokens_->weight().options());
     } else {
       h = embed_tokens_(tokens);
     }
@@ -236,7 +228,8 @@ class MiniMaxM2ModelImpl : public torch::nn::Module {
     if (!modified_input_params.attn_metadata) {
       modified_input_params.attn_metadata =
           std::make_shared<layer::AttentionMetadata>(
-              get_attention_metadata(modified_input_params, h));
+              layer::AttentionMetadataBuilder::build(
+                  modified_input_params, &model_args_, h.device()));
     }
 
     auto& attn_metadata = *(modified_input_params.attn_metadata);
@@ -274,49 +267,10 @@ class MiniMaxM2ModelImpl : public torch::nn::Module {
   }
 
  private:
-  layer::AttentionMetadata get_attention_metadata(const ModelParams& params,
-                                                  const torch::Tensor& h) {
-    if (params.meta.q_max_seq_len == 0) {
-      return layer::AttentionMetadataBuilder::build(params, enable_mla_);
-    }
-
-    max_seq_len_ = std::max(params.meta.kv_max_seq_len, max_seq_len_);
-    torch::Tensor attn_mask;
-    if (enable_chunked_prefill_) {
-      const int32_t max_kv_seq = params.meta.kv_max_seq_len;
-      const int32_t num_sequences = params.meta.num_sequences;
-      if (num_sequences > 0) {
-        std::vector<torch::Tensor> req_mask_vec;
-        req_mask_vec.reserve(num_sequences);
-        for (int32_t j = 0; j < num_sequences; ++j) {
-          req_mask_vec.emplace_back(
-              attn_mask_.gen_append_mask(params.attention.host.q_seq_lens[j],
-                                         params.attention.host.kv_seq_lens[j],
-                                         max_kv_seq,
-                                         h.dtype().toScalarType(),
-                                         h.device()));
-        }
-        attn_mask = torch::cat(req_mask_vec, 0);
-      } else {
-        attn_mask = attn_mask_.get_attn_mask(
-            max_seq_len_, h.dtype().toScalarType(), h.device());
-      }
-    } else {
-      attn_mask = attn_mask_.get_attn_mask(
-          max_seq_len_, h.dtype().toScalarType(), h.device());
-    }
-    return layer::AttentionMetadataBuilder::build(
-        params, enable_mla_, attn_mask);
-  }
-
   std::vector<MiniMaxM2MoeDecoderLayer> layers_;
   layer::WordEmbedding embed_tokens_{nullptr};
   layer::RMSNorm norm_{nullptr};
-  layer::AttentionMask attn_mask_;
-  int64_t hidden_size_ = 0;
-  int32_t max_seq_len_ = 0;
-  bool enable_mla_ = false;
-  const bool enable_chunked_prefill_;
+  ModelArgs model_args_;
 };
 TORCH_MODULE(MiniMaxM2Model);
 
@@ -344,7 +298,6 @@ REGISTER_MODEL_ARGS(minimax_m2, [&] {
   LOAD_ARG_OR(attention_dropout, "attention_dropout", 0.0f);
   LOAD_ARG_OR(bos_token_id, "bos_token_id", 200019);
   LOAD_ARG_OR(eos_token_id, "eos_token_id", 200020);
-  LOAD_ARG_OR(head_dim, "head_dim", 128);
   LOAD_ARG_OR(rotary_dim, "rotary_dim", 64);
   LOAD_ARG_OR(hidden_act, "hidden_act", "silu");
   LOAD_ARG_OR(hidden_size, "hidden_size", 3072);
@@ -355,6 +308,7 @@ REGISTER_MODEL_ARGS(minimax_m2, [&] {
   SET_ARG(n_shared_experts, 0);
   LOAD_ARG_OR(norm_topk_prob, "norm_topk_prob", true);
   LOAD_ARG_OR(n_heads, "num_attention_heads", 48);
+  LOAD_ARG_OR_FUNC(head_dim, /*json_name=*/"head_dim", [&] { return 128; });
   LOAD_ARG_OR(num_experts, "num_local_experts", 256);
   LOAD_ARG_OR(n_routed_experts, "num_local_experts", 256);
   LOAD_ARG_OR(num_experts_per_tok, "num_experts_per_tok", 8);

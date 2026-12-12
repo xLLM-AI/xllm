@@ -82,7 +82,7 @@ def test_qkv_a_merged_forward_matches_separate_projections(
     attention.process_weights_after_loading()
     attention._qkv_a_weight = None
     attention._qkv_a_bias = None
-    expected = attention(hidden_states, torch.arange(seq_len), torch.ones(batch_size, seq_len), topk)
+    expected = attention(hidden_states, torch.arange(seq_len), topk)
     attention.process_weights_after_loading()
 
     def _unexpected_projection(*_args: object) -> torch.Tensor:
@@ -90,7 +90,7 @@ def test_qkv_a_merged_forward_matches_separate_projections(
 
     monkeypatch.setattr(attention.q_a_proj, "forward", _unexpected_projection)
     monkeypatch.setattr(attention.kv_a_proj_with_mqa, "forward", _unexpected_projection)
-    actual = attention(hidden_states, torch.arange(seq_len), torch.ones(batch_size, seq_len), topk)
+    actual = attention(hidden_states, torch.arange(seq_len), topk)
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(mla_inputs[1], mla_inputs[0])
     for weight in (attention.q_a_proj.weight, attention.kv_a_proj_with_mqa.weight):

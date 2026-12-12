@@ -100,7 +100,6 @@ class AclGraph {
   void prepare_model_graph_metadata(CausalLM* model,
                                     const torch::Tensor& positions,
                                     ModelParams& params);
-  void update_paged_decode_tiling(const ModelParams& params);
 
   void replay_and_update_task_params(const ModelParams& params,
                                      bool update_causal_conv1d_tasks);
@@ -128,9 +127,7 @@ class AclGraph {
   std::optional<std::array<const void*, 9>>
       bound_decode_input_addresses_at_capture_;
   torch::Tensor graph_input_tokens_;
-  torch::Tensor graph_paged_attention_tiling_data_;
-  std::optional<kernel::npu::PagedAttentionTilingLayout>
-      paged_decode_tiling_layout_;
+  std::shared_ptr<kernel::npu::PagedAttentionTiling> paged_decode_tiling_;
 };
 
 // Executor implementation using ACL graph optimization
@@ -177,7 +174,8 @@ class AclGraphExecutorImpl final : public ExecutorImpl {
   };
   std::array<GraphSlot, 2> graph_slots_;
   absl::flat_hash_map<uint64_t, uint64_t> paged_decode_plan_classes_;
-  std::vector<PagedAttentionPlanDescriptor> paged_decode_plan_descriptors_;
+  std::vector<kernel::npu::PagedAttentionPlanDescriptor>
+      paged_decode_plan_descriptors_;
   std::mutex graph_slots_mutex_;
   int32_t graph_slot_count_ = 2;
   int32_t next_replay_slot_ = 0;

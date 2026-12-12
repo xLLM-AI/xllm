@@ -199,7 +199,6 @@ TEST_F(VmmHierarchyKVTransferTest,
   ModelArgs model_args;
   model_args.model_type("glm_moe_dsa")
       .n_layers(2)
-      .enable_mla(true)
       .n_heads(8)
       .n_kv_heads(2)
       .head_dim(64)

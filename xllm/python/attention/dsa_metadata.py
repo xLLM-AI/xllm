@@ -49,16 +49,6 @@ READ_TABLE_LAYOUT_RING = "ring"
 
 
 @dataclass
-class DSACacheInfo:
-    """Per-cache descriptor: which group it belongs to and its own shape."""
-
-    group_id: int
-    cache_type: int
-    ratio: int
-    block_size: int
-
-
-@dataclass
 class DSAGroupInfo:
     """Per-group descriptor: one block-manager pool."""
 
@@ -72,7 +62,6 @@ class DsaMetadata:
     """Per-forward DSA metadata, shared across all layers of one model."""
 
     # Sequence lengths (host, int32).
-    seq_lens: torch.Tensor
     seq_lens_q: torch.Tensor
     seq_lens_q_host: list[int] = field(default_factory=list[int], init=False)
     actual_seq_lengths_kv: torch.Tensor
@@ -124,11 +113,15 @@ class DsaMetadata:
     v4_cp_context: DeepseekV4CpContext | None = None
 
 
+def _normalize_compress_ratio(ratio: int) -> int:
+    return 1 if ratio <= 1 else ratio
+
+
 def build_cache_specs(
     compress_ratios: Sequence[int],
     sliding_window: int,
     n_layers: int,
-) -> tuple[list[list[DSACacheInfo]], list[DSAGroupInfo]]:
+) -> tuple[list[list[int]], list[DSAGroupInfo]]:
     """Register SWA first, followed by token groups in first-use order."""
     if sliding_window <= 0:
         raise ValueError("sliding_window must be positive")
@@ -136,12 +129,14 @@ def build_cache_specs(
     swa = (DSA_CACHE_SLIDING_WINDOW, 1, sliding_window)
     groups: dict[tuple[int, int, int], int] = {swa: 0}
     for ratio in compress_ratios:
-        if ratio in (4, 128):
-            groups.setdefault((DSA_CACHE_TOKEN, ratio, base_block_size), len(groups))
+        cr = _normalize_compress_ratio(ratio)
+        if cr in (4, 128):
+            groups.setdefault((DSA_CACHE_TOKEN, cr, base_block_size), len(groups))
 
-    caches_info: list[list[DSACacheInfo]] = []
+    caches_info: list[list[int]] = []
     for layer_id in range(n_layers):
-        cr = max(compress_ratios[layer_id], 1) if layer_id < len(compress_ratios) else 1
+        cr = compress_ratios[layer_id] if layer_id < len(compress_ratios) else 1
+        cr = _normalize_compress_ratio(cr)
 
         if cr == 1:
             entries = [swa]
@@ -156,7 +151,7 @@ def build_cache_specs(
             message = f"unsupported DeepSeek-V4 compression ratio for layer {layer_id}: {cr}"
             raise ValueError(message)
 
-        caches_info.append([DSACacheInfo(groups[group_key], *group_key) for group_key in entries])
+        caches_info.append([groups[group_key] for group_key in entries])
 
     return caches_info, [DSAGroupInfo(*group_key) for group_key in groups]
 
@@ -187,7 +182,7 @@ def build_deepseek_v41_cache_config(
     kv_source_layer_ids: Sequence[int],
     sliding_window: int,
     n_layers: int,
-) -> tuple[list[list[DSACacheInfo]], list[DSAGroupInfo]]:
+) -> tuple[list[list[int]], list[DSAGroupInfo]]:
     base_block_size = 128
     swa = (DSA_CACHE_SLIDING_WINDOW, 1, sliding_window)
     groups: dict[tuple[int, int, int], int] = {swa: 0}
@@ -202,7 +197,7 @@ def build_deepseek_v41_cache_config(
     for ratio in sorted(set(source_ratios.values())):
         groups[(DSA_CACHE_TOKEN, ratio, base_block_size)] = len(groups)
 
-    caches_info: list[list[DSACacheInfo]] = []
+    caches_info: list[list[int]] = []
     for layer_id in range(n_layers):
         if source_ratio := source_ratios.get(layer_id):
             token = (DSA_CACHE_TOKEN, source_ratio, base_block_size)
@@ -211,7 +206,7 @@ def build_deepseek_v41_cache_config(
                 entries.extend((swa, swa))
         else:
             entries = [swa]
-        caches_info.append([DSACacheInfo(groups[group_key], *group_key) for group_key in entries])
+        caches_info.append([groups[group_key] for group_key in entries])
     return caches_info, [DSAGroupInfo(*group_key) for group_key in groups]
 
 
@@ -225,7 +220,7 @@ class DsaMetadataBuilder:
 
     def __init__(
         self,
-        caches_info: list[list[DSACacheInfo]],
+        caches_info: list[list[int]],
         group_infos: list[DSAGroupInfo],
         read_table_layout: str = READ_TABLE_LAYOUT_RIGHT_ALIGNED,
         *,
@@ -243,10 +238,10 @@ class DsaMetadataBuilder:
         self.group_infos = group_infos
         self._rope_ratios = tuple(
             dict.fromkeys(
-                info.ratio
+                group_infos[group_id].ratio
                 for caches in caches_info
-                for info in caches
-                if info.cache_type == DSA_CACHE_TOKEN and info.ratio in (4, 128)
+                for group_id in caches
+                if group_infos[group_id].cache_type == DSA_CACHE_TOKEN and group_infos[group_id].ratio in (4, 128)
             )
         )
         # DSV4 readers expect right alignment; V4.1 readers require absolute ring columns.
@@ -259,10 +254,8 @@ class DsaMetadataBuilder:
         self,
         multi_block_tables: Sequence[torch.Tensor],
         kv_seq_lens: Sequence[int],
-        q_seq_lens: Sequence[int] | None,
+        q_seq_lens: Sequence[int],
         positions: torch.Tensor,
-        is_prefill: bool,
-        is_chunked_prefill: bool,
         new_cache_slots: Sequence[int] | None = None,
         enable_graph: bool = False,
         graph_block_table_capacity_cols: int = 0,
@@ -270,6 +263,9 @@ class DsaMetadataBuilder:
         max_seq_len: int = 0,
     ) -> DsaMetadata:
         batch_size = len(kv_seq_lens)
+        if len(q_seq_lens) != batch_size:
+            raise ValueError("DSA requires one query length per KV row")
+        q_lens = list(q_seq_lens)
         active = multi_block_tables if self.caches_info else ()
         manager_num = len(active)
         if manager_num > len(self.group_infos):
@@ -283,16 +279,6 @@ class DsaMetadataBuilder:
                     f"manager {manager_id} requires {block_table.size(1)} "
                     f"columns, capacity is {graph_block_table_capacity_cols}"
                 )
-        if q_seq_lens is None:
-            if (is_prefill and not is_chunked_prefill) or (is_chunked_prefill and not max_query_len):
-                q_lens = list(kv_seq_lens)
-            else:
-                q_lens = [max(max_query_len, 1)] * batch_size
-        else:
-            q_lens = list(q_seq_lens)
-            if len(q_lens) != batch_size:
-                message = "DSA requires one query length per KV row"
-                raise ValueError(message)
 
         if batch_size == 1 and len(active) == 1 and 1 < active[0].size(0) <= len(self.group_infos):
             active = torch.split(active[0].contiguous(), 1)
@@ -318,7 +304,6 @@ class DsaMetadataBuilder:
         q = torch.tensor(q_lens, dtype=torch.int32, device="cpu")
         zero = q.new_zeros(1)
         dsa = DsaMetadata(
-            seq_lens=kv,
             seq_lens_q=q,
             actual_seq_lengths_kv=kv,
             actual_seq_lengths_query=torch.cat((zero, q.cumsum(0, dtype=torch.int32))),
@@ -361,9 +346,9 @@ class DsaMetadataBuilder:
         for caches in self.caches_info:
             block_tables: list[torch.Tensor] = []
             slot_mappings: list[torch.Tensor] = []
-            for cache in caches:
-                if cache.group_id < manager_num:
-                    table, slots = groups[cache.group_id]
+            for group_id in caches:
+                if group_id < manager_num:
+                    table, slots = groups[group_id]
                 else:
                     table, slots = torch.empty(0), torch.empty(0)
                 block_tables.append(table)

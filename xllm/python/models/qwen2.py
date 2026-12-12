@@ -51,7 +51,6 @@ class Qwen2Config:
     n_layers: int = 28
     n_heads: int = 28
     n_kv_heads: int = 4
-    head_dim: int = 128
     intermediate_size: int = 18944
     rms_norm_eps: float = 1e-6
     rope_theta: float = 1e6
@@ -83,11 +82,8 @@ class Qwen2Config:
                 kwargs[field] = d[key]
         kwargs["dtype"] = PyModelBase.resolve_dtype(d)
         cfg = cls(**kwargs)
-        # HF fallbacks: absent kv heads means MHA, absent head_dim is derived.
         if "n_kv_heads" not in kwargs:
             cfg.n_kv_heads = cfg.n_heads
-        if d.get("head_dim") is None:
-            cfg.head_dim = cfg.hidden_size // cfg.n_heads
         return cfg
 
 
@@ -95,16 +91,16 @@ class Qwen2Attention(nn.Module):
     def __init__(self, cfg: Qwen2Config, layer_id: int, device: torch.device) -> None:
         super().__init__()
         dtype = cfg.dtype
-        self._use_fused_rope = kernels.has_fused_qk_rotary(cfg.head_dim, dtype, device)
+        head_dim = cfg.hidden_size // cfg.n_heads
+        self._use_fused_rope = kernels.has_fused_qk_rotary(head_dim, dtype, device)
         num_heads, num_kv_heads = gqa_head_split(cfg.n_heads, cfg.n_kv_heads, cfg.tp_size)
         tp = cfg.tp_size
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         # Unsharded kv head count (the fused loader derives the split from it).
         self.n_kv_heads_full = cfg.n_kv_heads
-        self.head_dim = cfg.head_dim
-        self.q_size = num_heads * self.head_dim
-        self.kv_size = num_kv_heads * self.head_dim
+        self.q_size = num_heads * head_dim
+        self.kv_size = num_kv_heads * head_dim
 
         self.qkv_proj = ColumnParallelLinear(
             cfg.hidden_size,
@@ -125,8 +121,6 @@ class Qwen2Attention(nn.Module):
         self.attn = Attention(
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
-            head_dim=self.head_dim,
-            scale=self.head_dim**-0.5,
             sliding_window=cfg.sliding_window,
             layer_id=layer_id,
         )
@@ -138,9 +132,8 @@ class Qwen2Attention(nn.Module):
         rope_sin: torch.Tensor,
     ) -> torch.Tensor:
         qkv = self.qkv_proj(hidden)
-        num_tokens = qkv.size(0)
-        q = qkv[:, : self.q_size].view(num_tokens, self.num_heads, self.head_dim)
-        k = qkv[:, self.q_size : self.q_size + self.kv_size].view(num_tokens, self.num_kv_heads, self.head_dim)
+        q = qkv[:, : self.q_size].unflatten(-1, (self.num_heads, -1))
+        k = qkv[:, self.q_size : self.q_size + self.kv_size].unflatten(-1, (self.num_kv_heads, -1))
         v = qkv[:, self.q_size + self.kv_size :]
 
         if self._use_fused_rope:
@@ -149,7 +142,7 @@ class Qwen2Attention(nn.Module):
             q = apply_rotary_half(q, rope_cos, rope_sin)
             k = apply_rotary_half(k, rope_cos, rope_sin)
 
-        attn_out = self.attn(q.reshape(num_tokens, self.q_size), k.reshape(num_tokens, self.kv_size), v)
+        attn_out = self.attn(q.flatten(1), k.flatten(1), v)
         return self.o_proj(attn_out)
 
     def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
@@ -210,7 +203,8 @@ class Qwen2Model(nn.Module):
     def __init__(self, cfg: Qwen2Config, device: torch.device) -> None:
         super().__init__()
         dtype = cfg.dtype
-        self._use_fused_rope = kernels.has_fused_qk_rotary(cfg.head_dim, dtype, device)
+        head_dim = cfg.hidden_size // cfg.n_heads
+        self._use_fused_rope = kernels.has_fused_qk_rotary(head_dim, dtype, device)
         tp = cfg.tp_size
         if tp <= 0 or cfg.hidden_size % tp != 0:
             raise ValueError("Qwen2 hidden_size must be divisible by a positive tp_size")
@@ -218,7 +212,7 @@ class Qwen2Model(nn.Module):
             cfg.vocab_size, cfg.hidden_size // tp, tp, dtype=dtype, device=device
         )
         self.rotary = RotaryEmbedding(
-            cfg.head_dim,
+            head_dim,
             cfg.max_position_embeddings,
             cfg.rope_theta,
             dtype=dtype,
@@ -241,10 +235,8 @@ class Qwen2Model(nn.Module):
         positions = positions.to(torch.int64).contiguous()
         rope_cos, rope_sin = gather_half_rope_cos_sin(self.rotary.cos_sin_cache, positions)
         if self._use_fused_rope:
-            head_dim = self.rotary.head_dim
-            num_tokens = rope_cos.size(0)
-            rope_cos = torch.cat((rope_cos, rope_cos), dim=-1).view(1, num_tokens, 1, head_dim)
-            rope_sin = torch.cat((rope_sin, rope_sin), dim=-1).view(1, num_tokens, 1, head_dim)
+            rope_cos = torch.cat((rope_cos, rope_cos), dim=-1).unsqueeze(0).unsqueeze(2)
+            rope_sin = torch.cat((rope_sin, rope_sin), dim=-1).unsqueeze(0).unsqueeze(2)
         residual: torch.Tensor | None = None
         for i, layer in enumerate(self.layers):
             hidden, residual = layer(hidden, residual, rope_cos, rope_sin)

@@ -36,7 +36,7 @@ limitations under the License.
 namespace xllm {
 
 class RequestOutputDispatcher;
-class ModelArgs;
+struct ModelArgs;
 
 // SchedulerState provides explicit access to the scheduler's internal state.
 // The SchedulerPolicy operates solely through this boundary -- it never

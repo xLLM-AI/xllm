@@ -86,7 +86,6 @@ class DeepseekOCRConfig:
     n_layers: int = 12
     n_heads: int = 10
     n_kv_heads: int = 10
-    head_dim: int = 128
     intermediate_size: int = 6848
     rms_norm_eps: float = 1e-6
     rope_theta: float = 10000.0
@@ -146,8 +145,6 @@ class DeepseekOCRConfig:
         cfg = cls(**kwargs)
         if "n_kv_heads" not in kwargs:
             cfg.n_kv_heads = cfg.n_heads
-        if d.get("head_dim") is None:
-            cfg.head_dim = cfg.hidden_size // cfg.n_heads
         if cfg.shared_expert_intermediate_size == 0:
             cfg.shared_expert_intermediate_size = cfg.moe_intermediate_size * cfg.n_shared_experts
         return cfg
@@ -236,14 +233,13 @@ class SamAttention(nn.Module):
     ) -> None:
         super().__init__()
         self.num_heads = num_heads
-        self.head_dim = embedding_dim // num_heads
-        self.scale = self.head_dim**-0.5
+        head_dim = embedding_dim // num_heads
         self.qkv = nn.Linear(embedding_dim, embedding_dim * 3, bias=qkv_bias)
         self.proj = nn.Linear(embedding_dim, embedding_dim)
         self.use_rel_pos = input_size is not None
         if self.use_rel_pos:
-            self.rel_pos_h = nn.Parameter(torch.zeros(2 * input_size[0] - 1, self.head_dim))
-            self.rel_pos_w = nn.Parameter(torch.zeros(2 * input_size[1] - 1, self.head_dim))
+            self.rel_pos_h = nn.Parameter(torch.zeros(2 * input_size[0] - 1, head_dim))
+            self.rel_pos_w = nn.Parameter(torch.zeros(2 * input_size[1] - 1, head_dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, h, w, _ = x.shape
@@ -483,13 +479,12 @@ class ClipAttention(nn.Module):
     def __init__(self, hidden_size: int, num_heads: int) -> None:
         super().__init__()
         self.num_heads = num_heads
-        self.head_dim = hidden_size // num_heads
         self.qkv_proj = nn.Linear(hidden_size, hidden_size * 3, bias=True)
         self.out_proj = nn.Linear(hidden_size, hidden_size, bias=True)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         bsz, seqlen, _ = x.shape
-        qkv = self.qkv_proj(x).view(bsz, seqlen, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        qkv = self.qkv_proj(x).view(bsz, seqlen, 3, self.num_heads, -1).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
         out = F.scaled_dot_product_attention(q, k, v)
         return self.out_proj(out.permute(0, 2, 1, 3).reshape(bsz, seqlen, -1))
@@ -681,16 +676,16 @@ class DeepseekOCRAttention(nn.Module):
     def __init__(self, cfg: DeepseekOCRConfig, layer_id: int, device: torch.device) -> None:
         super().__init__()
         dtype = cfg.dtype
-        self._use_fused_rope = kernels.has_fused_qk_rotary(cfg.head_dim, dtype, device)
+        head_dim = cfg.hidden_size // cfg.n_heads
+        self._use_fused_rope = kernels.has_fused_qk_rotary(head_dim, dtype, device)
         num_heads, num_kv_heads = gqa_head_split(cfg.n_heads, cfg.n_kv_heads, cfg.tp_size)
         tp = cfg.tp_size
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         # Unsharded kv head count (the fused loader derives the split from it).
         self.n_kv_heads_full = cfg.n_kv_heads
-        self.head_dim = cfg.head_dim
-        self.q_size = num_heads * self.head_dim
-        self.kv_size = num_kv_heads * self.head_dim
+        self.q_size = num_heads * head_dim
+        self.kv_size = num_kv_heads * head_dim
 
         self.qkv_proj = ColumnParallelLinear(
             cfg.hidden_size,
@@ -711,8 +706,6 @@ class DeepseekOCRAttention(nn.Module):
         self.attn = Attention(
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
-            head_dim=self.head_dim,
-            scale=self.head_dim**-0.5,
             sliding_window=cfg.sliding_window,
             layer_id=layer_id,
         )
@@ -724,9 +717,8 @@ class DeepseekOCRAttention(nn.Module):
         rope_sin: torch.Tensor,
     ) -> torch.Tensor:
         qkv = self.qkv_proj(hidden)
-        num_tokens = qkv.size(0)
-        q = qkv[:, : self.q_size].view(num_tokens, self.num_heads, self.head_dim)
-        k = qkv[:, self.q_size : self.q_size + self.kv_size].view(num_tokens, self.num_kv_heads, self.head_dim)
+        q = qkv[:, : self.q_size].unflatten(-1, (self.num_heads, -1))
+        k = qkv[:, self.q_size : self.q_size + self.kv_size].unflatten(-1, (self.num_kv_heads, -1))
         v = qkv[:, self.q_size + self.kv_size :]
 
         if self._use_fused_rope:
@@ -736,8 +728,8 @@ class DeepseekOCRAttention(nn.Module):
             k = apply_rotary_half(k, rope_cos, rope_sin)
 
         attn_out = self.attn(
-            q.reshape(num_tokens, self.q_size),
-            k.reshape(num_tokens, self.kv_size),
+            q.flatten(1),
+            k.flatten(1),
             v,
         )
         return self.o_proj(attn_out)
@@ -876,7 +868,8 @@ class DeepseekOCRModel(nn.Module):
     def __init__(self, cfg: DeepseekOCRConfig, device: torch.device) -> None:
         super().__init__()
         dtype = cfg.dtype
-        self._use_fused_rope = kernels.has_fused_qk_rotary(cfg.head_dim, dtype, device)
+        head_dim = cfg.hidden_size // cfg.n_heads
+        self._use_fused_rope = kernels.has_fused_qk_rotary(head_dim, dtype, device)
         tp = cfg.tp_size
         if tp <= 0 or cfg.hidden_size % tp != 0:
             raise ValueError("hidden_size must be divisible by a positive tp_size")
@@ -884,7 +877,7 @@ class DeepseekOCRModel(nn.Module):
             cfg.vocab_size, cfg.hidden_size // tp, tp, dtype=dtype, device=device
         )
         self.rotary = RotaryEmbedding(
-            cfg.head_dim,
+            head_dim,
             cfg.max_position_embeddings,
             cfg.rope_theta,
             dtype=dtype,
@@ -907,10 +900,8 @@ class DeepseekOCRModel(nn.Module):
         positions = positions.to(torch.int64).contiguous()
         rope_cos, rope_sin = gather_half_rope_cos_sin(self.rotary.cos_sin_cache, positions)
         if self._use_fused_rope:
-            head_dim = self.rotary.head_dim
-            num_tokens = rope_cos.size(0)
-            rope_cos = torch.cat((rope_cos, rope_cos), dim=-1).view(1, num_tokens, 1, head_dim)
-            rope_sin = torch.cat((rope_sin, rope_sin), dim=-1).view(1, num_tokens, 1, head_dim)
+            rope_cos = torch.cat((rope_cos, rope_cos), dim=-1).unsqueeze(0).unsqueeze(2)
+            rope_sin = torch.cat((rope_sin, rope_sin), dim=-1).unsqueeze(0).unsqueeze(2)
         residual: torch.Tensor | None = None
         for i, layer in enumerate(self.layers):
             hidden, residual = layer(hidden, residual, rope_cos, rope_sin)

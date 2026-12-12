@@ -44,12 +44,11 @@ class Qwen2VisionAttentionImpl : public torch::nn::Module {
 
  protected:
   std::vector<torch::Tensor> split_qkv(const torch::Tensor& qkv);
+
   static int32_t get_max_sequence_length(
       const std::vector<int32_t>& cu_seq_len_vec);
 
-  int64_t hidden_size_per_attention_head_;
   int64_t num_attention_heads_per_partition_;
-  float scale_;
 
   ProcessGroup* tp_group_;
 

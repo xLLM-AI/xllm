@@ -17,7 +17,6 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -408,11 +407,11 @@ Dsv4PreprocessOutputs run_dsv4_preprocess_fallback(
 
 }  // namespace
 
-void build_deepseek_v4_sparse_metadata(DSAMetadata& dsa,
+void build_deepseek_v4_sparse_metadata(const AttentionMetadata& metadata,
                                        const ModelArgs& args,
                                        int64_t dp_local_tp_size,
-                                       bool is_prefill,
                                        std::optional<int64_t> max_swa_kv_len) {
+  auto& dsa = *metadata.dsa_metadata;
   dsa.c1_metadata = torch::Tensor();
   dsa.c4_metadata = torch::Tensor();
   dsa.c128_metadata = torch::Tensor();
@@ -443,8 +442,12 @@ void build_deepseek_v4_sparse_metadata(DSAMetadata& dsa,
     return;
   }
   const int64_t tp_num_heads = args.n_heads() / dp_local_tp_size;
-  if (max_swa_kv_len && !is_prefill && dsa.max_query_len == 1 &&
-      args.head_dim() == 512 && kernel::npu::supports_sparse_flash_mla_swa()) {
+  const bool has_query_offsets =
+      metadata.queries_are_ragged() || metadata.max_query_len() > 1;
+  if (max_swa_kv_len && !has_query_offsets && dsa.max_query_len == 1 &&
+      (args.head_dim() != 0 ? args.head_dim()
+                            : args.hidden_size() / args.n_heads()) == 512 &&
+      kernel::npu::supports_sparse_flash_mla_swa()) {
     std::tie(dsa.ori_sparse_indices_, dsa.ori_topk_length_, dsa.c1_metadata) =
         kernel::npu::sparse_flash_mla_swa_metadata(
             cu_seqlens_q,
@@ -458,48 +461,23 @@ void build_deepseek_v4_sparse_metadata(DSAMetadata& dsa,
   }
   const auto& cu_seqlens_ori_kv =
       dsa.v4_cp_context ? dsa.kv_cu_seq_lens : cu_seqlens_q;
-  const std::optional<torch::Tensor> empty_int32 = torch::empty(
-      /*size=*/{0},
-      torch::dtype(/*dtype=*/torch::kInt32).device(cu_seqlens_q.device()));
-  const auto nonempty =
-      [](const torch::Tensor& tensor) -> std::optional<torch::Tensor> {
-    return tensor.numel() > 0 ? std::optional{tensor} : std::nullopt;
-  };
-  const int64_t sparse_topk = args.index_topk();
-  const int64_t head_dim = args.o_lora_rank() + args.qk_rope_head_dim();
   kernel::SparseAttnSharedkvMetadataParams sparse{
       .num_heads_q = tp_num_heads,
-      .num_heads_kv = 1,
-      .head_dim = head_dim,
-      .cu_seqlens_q = nonempty(cu_seqlens_q),
+      .cu_seqlens_q = cu_seqlens_q,
       .cu_seqlens_ori_kv =
-          is_prefill ? nonempty(cu_seqlens_ori_kv) : empty_int32,
-      .cu_seqlens_cmp_kv = empty_int32,
-      .seqused_q = empty_int32,
+          has_query_offsets ? std::optional{cu_seqlens_ori_kv} : std::nullopt,
       .seqused_kv = seqused_kv,
-      .max_seqlen_q = dsa.max_query_len,
-      .max_seqlen_kv = dsa.max_seq_len,
       .sliding_window_ = args.sliding_window(),
-      .layout_q = "TND",
-      .layout_kv = "PA_ND",
-      .has_ori_kv = true,
   };
   dsa.c1_metadata = kernel::sparse_attn_sharedkv_metadata(sparse);
-  sparse.has_cmp_kv = true;
   sparse.cmp_ratio = 4;
-  sparse.cmp_topk = sparse_topk;
+  sparse.cmp_topk = args.index_topk();
   dsa.c4_metadata = kernel::sparse_attn_sharedkv_metadata(sparse);
   sparse.cmp_ratio = 128;
   sparse.cmp_topk = 0;
   dsa.c128_metadata = kernel::sparse_attn_sharedkv_metadata(sparse);
 
-  const torch::Tensor query_lens =
-      cu_seqlens_q.dim() > 0 && cu_seqlens_q.size(/*dim=*/0) > 1
-          ? cu_seqlens_q.slice(/*dim=*/0, /*start=*/1).clone()
-          : dsa.seq_lens_q;
-  const auto& key_lens = dsa.seq_lens.defined() ? dsa.seq_lens : seqused_kv;
-  if (!query_lens.defined() || query_lens.numel() == 0 ||
-      key_lens.numel() == 0) {
+  if (seqused_kv.numel() == 0) {
     return;
   }
   const int64_t global_index_num_heads = args.index_n_heads();
@@ -510,11 +488,9 @@ void build_deepseek_v4_sparse_metadata(DSAMetadata& dsa,
       .num_heads_q = global_index_num_heads,
       .num_heads_k = 1,
       .head_dim = args.index_head_dim(),
-      .actual_seq_lengths_query = query_lens,
-      .actual_seq_lengths_key = key_lens,
-      .max_seqlen_q = dsa.max_query_len,
-      .max_seqlen_k = dsa.max_seq_len,
-      .sparse_count = sparse_topk,
+      .actual_seq_lengths_query = cu_seqlens_q,
+      .actual_seq_lengths_key = seqused_kv,
+      .sparse_count = args.index_topk(),
       .cmp_ratio = 4,
   };
   dsa.qli_metadata = kernel::quant_lightning_indexer_metadata(indexer);
@@ -527,7 +503,8 @@ DSAttentionImpl::DSAttentionImpl(const ModelContext& context,
   const auto& parallel_args = context.get_parallel_args();
   const auto& options = context.get_tensor_options();
   num_heads_ = args.n_heads();
-  head_dim_ = args.head_dim();
+  head_dim_ = (args.head_dim() != 0 ? args.head_dim()
+                                    : args.hidden_size() / args.n_heads());
   q_lora_rank_ = args.q_lora_rank();
   o_lora_rank_ = args.o_lora_rank();
   o_groups_ = args.o_groups();
@@ -544,8 +521,6 @@ DSAttentionImpl::DSAttentionImpl(const ModelContext& context,
   CHECK(compress_ratio_ == 1 || compress_ratio_ == 4 || compress_ratio_ == 128)
       << "DSAttention unsupported compress_ratio " << compress_ratio_
       << " at layer " << layer_id;
-
-  softmax_scale_ = std::pow(head_dim_, static_cast<double>(-0.5));
 
   const int64_t tp_size = parallel_args.tp_group_->world_size();
   tp_rank_ = parallel_args.tp_group_->rank();
@@ -633,11 +608,10 @@ DSAttentionImpl::DSAttentionImpl(const ModelContext& context,
                                                 options));
 }
 
-torch::Tensor DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
+torch::Tensor DSAttentionImpl::forward(const AttentionMetadata& metadata,
                                        const torch::Tensor& hidden_states,
-                                       KVCache& kv_cache,
-                                       bool is_prefill,
-                                       bool is_chunked_prefill) {
+                                       KVCache& kv_cache) {
+  const auto& attn_metadata = *metadata.dsa_metadata;
   const auto& sparse_metadata = compress_ratio_ == 1 ? attn_metadata.c1_metadata
                                 : compress_ratio_ == 4
                                     ? attn_metadata.c4_metadata
@@ -748,9 +722,8 @@ torch::Tensor DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
   // Chunked prefill needs prefix KV, so it reads the persistent SWA cache.
   torch::Tensor ori_kv_for_attn;
   torch::Tensor ori_block_table_for_attn = ori_block_table;
-  const std::string ori_kv_layout = "PA_ND";
-  const bool use_prefill_attn = is_prefill || is_chunked_prefill;
-  const bool use_temporary_prefill_kv = is_prefill && !is_chunked_prefill;
+  const bool use_temporary_prefill_kv =
+      metadata.packed_kv_cu_seq_lens().defined();
   if (use_temporary_prefill_kv) {
     const int64_t block_size =
         ori_kv.defined() && ori_kv.dim() > 1 ? ori_kv.size(1) : 128;
@@ -830,7 +803,7 @@ torch::Tensor DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
   }
 
   std::optional<torch::Tensor> cu_seqlens_ori_kv_for_attn = std::nullopt;
-  if (use_prefill_attn) {
+  if (metadata.queries_are_ragged() || metadata.max_query_len() > 1) {
     // Prefill-style sparse metadata uses query cu-seqlens for ori_kv. Without
     // CP the two coincide (one query row per new kv row); under CP the kv
     // window is longer than this rank's query block, and it is the window that
@@ -867,13 +840,10 @@ torch::Tensor DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
         .seqused_kv = as_optional(attn_metadata.actual_seq_lengths_kv),
         .sinks = attn_sink_loaded_ ? as_optional(attn_sink_) : std::nullopt,
         .metadata = sparse_metadata,
-        .softmax_scale = softmax_scale_,
         .cmp_ratio = compress_ratio_,
         .sliding_window_ = sliding_window_,
-        .layout_q = "TND",
-        .layout_kv = ori_kv_layout,
     };
-    attn_output = std::get<0>(kernel::sparse_attn_sharedkv(sparse));
+    attn_output = kernel::sparse_attn_sharedkv(sparse);
   }
 
   // 8) Deferred cache write for full prefill.

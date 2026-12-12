@@ -30,7 +30,7 @@ from typing import cast
 import pytest
 import torch
 from xllm_kernel.ops.attention.gdn.mega import shared_linear_state_indices_out
-from xllm_kernel.ops.kv_cache import reshape_paged_cache, shared_full_indices_out
+from xllm_kernel.ops.kv_cache import has_shared_full_indices_out, reshape_paged_cache, shared_full_indices_out
 
 torch_npu = pytest.importorskip("torch_npu", reason="requires the real NPU backend")
 
@@ -83,7 +83,7 @@ def test_serial_fia_buffers_match_dense_reference(no_padding: bool, monkeypatch:
             first = self.backend._decode(query, key, value, metadata) * 0.25
             return first + self.backend._decode(query * -0.5, key, value, metadata)
 
-    backend = NpuPagedAttentionBackend(heads, 1, dimension, dimension**-0.5, 0, False, device, torch.bfloat16)
+    backend = NpuPagedAttentionBackend(heads, 1, False, device, torch.bfloat16)
     backend.bind_kv_caches(caches)
     runner = DecodeAclGraphRunner(
         _FiaModel(backend),
@@ -217,6 +217,7 @@ def test_shared_linear_index_fusion_refreshes_rows_and_ids(groups: int, batch: i
     ids=["c1", "strided-tail", "large-physical-pages"],
 )
 @pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
+@pytest.mark.skipif(not has_shared_full_indices_out(), reason="requires TileLang fused mapping")
 @torch.inference_mode()
 def test_shared_full_index_fusion_refreshes_tables_and_slots(
     layers: int, batch: int, columns: int, tokens: int, row_gap: int, page_size: int, graph: bool
@@ -310,6 +311,7 @@ def test_shared_linear_index_fusion_preserves_empty_output_guards() -> None:
 
 
 @pytest.mark.parametrize(("batch", "tokens"), [(0, 0), (0, 3), (2, 0)])
+@pytest.mark.skipif(not has_shared_full_indices_out(), reason="requires TileLang fused mapping")
 @torch.inference_mode()
 def test_shared_full_index_fusion_handles_independent_empty_outputs(batch: int, tokens: int) -> None:
     device = torch.device("npu:0")
@@ -337,6 +339,9 @@ def test_shared_full_index_fusion_handles_independent_empty_outputs(batch: int, 
 def test_slab_full_mapping_size_dispatch_preserves_graph_updates(
     batch: int, columns: int, fused: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if fused and not has_shared_full_indices_out():
+        pytest.skip("requires TileLang fused mapping")
+
     from xllm.python.attention.backend import LayerCache, SharedKVCacheLayout
     from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
     from xllm.python.model_executor.forward_context import (
@@ -347,7 +352,7 @@ def test_slab_full_mapping_size_dispatch_preserves_graph_updates(
 
     device = torch.device("npu:0")
     layers, capacity = 16, 32
-    backend = NpuPagedAttentionBackend(1, 1, 2, 1.0, 0, False, device, torch.float16)
+    backend = NpuPagedAttentionBackend(1, 1, False, device, torch.float16)
     backend._shared_kv_layout = SharedKVCacheLayout(128, 8, 4, 8, 2, capacity, 262144, num_slabs=4)
     rows = torch.zeros((layers, capacity), dtype=torch.int32, device=device)
     cache = torch.empty((1, 128, 1, 2), device=device)
@@ -421,7 +426,7 @@ def test_prepared_slab_replay_reads_current_maps_into_each_graph_entry() -> None
     )
 
     device = torch.device("npu:0")
-    backend = NpuPagedAttentionBackend(1, 1, 2, 1.0, 0, False, device, torch.float16)
+    backend = NpuPagedAttentionBackend(1, 1, False, device, torch.float16)
     rows = torch.zeros(2, 32, dtype=torch.int32, device=device)
     rows[:, 1:3].copy_(torch.tensor([[16, 18], [48, 50]], dtype=torch.int32, device=device))
     caches = [
@@ -505,9 +510,10 @@ def test_ordinary_slab_replay_refreshes_host_tables_per_graph_entry() -> None:
         ForwardContext,
         forward_context,
     )
+    from xllm.python.model_executor.runners.acl_graph import StaticGraphAttentionMetadata
 
     device = torch.device("npu:0")
-    backend = NpuPagedAttentionBackend(2, 1, 64, 0.125, 0, False, device, torch.bfloat16)
+    backend = NpuPagedAttentionBackend(2, 1, False, device, torch.bfloat16)
     rows = torch.zeros(32, dtype=torch.int32, device=device)
     rows[1:3].copy_(torch.tensor([16, 18], dtype=torch.int32, device=device))
     cache = torch.empty(128, 128, 1, 64, dtype=torch.bfloat16, device=device)
@@ -516,7 +522,7 @@ def test_ordinary_slab_replay_refreshes_host_tables_per_graph_entry() -> None:
     backend._shared_kv_layout = layout
     contexts, captures, outputs = [], [], []
     for _ in range(2):
-        metadata = SimpleNamespace(
+        metadata = StaticGraphAttentionMetadata(
             block_table=torch.tensor([[1, 0, -1], [2, 0, -1]], dtype=torch.int32, device=device),
             slot_mapping=torch.tensor([129, -1], dtype=torch.int32, device=device),
             q_seq_lens=torch.ones(2, dtype=torch.int32, device=device),
@@ -524,8 +530,6 @@ def test_ordinary_slab_replay_refreshes_host_tables_per_graph_entry() -> None:
             q_cu_seq_lens_host_values=[0, 1, 2],
             kv_seq_lens=torch.tensor([6, 4], dtype=torch.int32, device=device),
             kv_seq_lens_host_values=[6, 4],
-            is_prefill=False,
-            is_chunked_prefill=False,
         )
         context = ForwardContext(
             backend, device, metadata, backend._kv_caches, execution_state=AclGraphExecutionState({})
@@ -615,16 +619,13 @@ def test_shared_full_attention_matches_dense_after_chunked_prefill(layer_id: int
         for _ in range(4)
     ]
     cache_sets = [dense_caches, shared_caches]
-    backends = [
-        NpuPagedAttentionBackend(heads, kv_heads, dimension, dimension**-0.5, 0, False, device, torch.bfloat16)
-        for _ in cache_sets
-    ]
+    backends = [NpuPagedAttentionBackend(heads, kv_heads, False, device, torch.bfloat16) for _ in cache_sets]
     for backend, caches in zip(backends, cache_sets):
         backend.bind_kv_caches(caches)
     layout = backends[1].shared_kv_layout
     assert backends[0].shared_kv_layout is None
     assert layout is not None and layout.slot_bytes == page_bytes and layout.conv_row_stride is None
-    attention = Attention(heads, kv_heads, dimension, dimension**-0.5, 0, layer_id)
+    attention = Attention(heads, kv_heads, layer_id)
     generator = torch.Generator().manual_seed(37031 + layer_id * 7 + width)
     table = [[5, 2], [1, 6]]
     logical_pages = torch.tensor([1, 2, 5, 6], device=device, dtype=torch.int64)
@@ -882,16 +883,13 @@ def test_slab_full_device_lengths_ignore_poisoned_writable_scratch(layer_id: int
         for _ in shared_caches
     ]
     cache_sets = [dense_caches, shared_caches]
-    backends = [
-        NpuPagedAttentionBackend(heads, kv_heads, dimension, dimension**-0.5, 0, False, device, torch.bfloat16)
-        for _ in cache_sets
-    ]
+    backends = [NpuPagedAttentionBackend(heads, kv_heads, False, device, torch.bfloat16) for _ in cache_sets]
     for backend, caches in zip(backends, cache_sets):
         backend.bind_kv_caches(caches)
     layout = backends[1].shared_kv_layout
     assert layout is not None and layout.num_slabs == num_slabs
     assert layout.full_read_padding_row == 6
-    attention = Attention(heads, kv_heads, dimension, dimension**-0.5, 0, layer_id)
+    attention = Attention(heads, kv_heads, layer_id)
     generator = torch.Generator().manual_seed(70301 + layer_id)
     prefix_tokens = 2 * page_size
     prefix_keys = (torch.randn(prefix_tokens, kv_heads, dimension, generator=generator) * 0.2).to(torch.bfloat16)
@@ -1048,7 +1046,7 @@ def test_ordinary_draft_graph_reads_growing_kv_prefix(
     monkeypatch.setattr("xllm.python.model_executor.runners.acl_graph._GRAPH_POOL", None)
     device = torch.device("npu:0")
     heads, kv_heads, dimension, page_size, capacity = 4, 2, 64, 128, 4096
-    backend = NpuPagedAttentionBackend(heads, kv_heads, dimension, dimension**-0.5, 0, False, device, torch.bfloat16)
+    backend = NpuPagedAttentionBackend(heads, kv_heads, False, device, torch.bfloat16)
     values_host = torch.arange(33 * page_size, dtype=torch.float32) / 2048
     values_host = values_host.view(33, page_size, 1, 1).expand(33, page_size, kv_heads, dimension)
     if shared_draft:
@@ -1086,7 +1084,7 @@ def test_ordinary_draft_graph_reads_growing_kv_prefix(
         caches = [LayerCache(key=key, value=value)]
     backend.bind_kv_caches(caches)
     assert (backend.shared_kv_layout is not None) == shared_draft
-    attention = Attention(heads, kv_heads, dimension, dimension**-0.5, 0, 0)
+    attention = Attention(heads, kv_heads, 0)
     query = torch.zeros(rows, heads * dimension, device=device, dtype=key.dtype)
     projected = torch.zeros(rows, kv_heads * dimension, device=device, dtype=key.dtype)
 
@@ -1182,13 +1180,11 @@ def test_windowed_draft_attention_matches_global_reference_across_long_contexts(
     backend = NpuPagedAttentionBackend(
         heads,
         kv_heads,
-        dimension,
-        dimension**-0.5,
-        2048,
         False,
         device,
         torch.bfloat16,
         causal=causal,
+        sliding_window=2048,
     )
     backend.bind_kv_caches([LayerCache(key=key, value=value)])
     slots = []
@@ -1202,7 +1198,7 @@ def test_windowed_draft_attention_matches_global_reference_across_long_contexts(
         metadata = SimpleNamespace(
             slot_mapping=torch.full((batch * width,), -1, dtype=torch.int32, device=device),
             q_seq_lens=torch.full((batch,), width, dtype=torch.int32, device=device),
-            q_cu_seq_lens_host_values=[width, 2 * width],
+            q_cu_seq_lens_host_values=[0, width, 2 * width],
             block_table=table_host.to(device),
             kv_seq_lens=torch.full((batch,), width, dtype=torch.int32, device=device),
             kv_seq_lens_host_values=[source_pages * page_size] * batch,
@@ -1272,9 +1268,6 @@ def test_live_device_attention_excludes_rejected_kv_tail(graph: bool) -> None:
     backend = NpuPagedAttentionBackend(
         num_heads=2,
         num_kv_heads=1,
-        head_dim=64,
-        scale=0.125,
-        sliding_window=0,
         is_mla=False,
         device=device,
         dtype=torch.bfloat16,
@@ -1376,9 +1369,6 @@ def test_refreshed_attention_hidden_matches_reexecuted_first_body(draft_width: i
         backend = NpuPagedAttentionBackend(
             num_heads=heads,
             num_kv_heads=1,
-            head_dim=dimension,
-            scale=0.125,
-            sliding_window=0,
             is_mla=False,
             device=device,
             dtype=torch.bfloat16,
@@ -1514,9 +1504,9 @@ def test_non_causal_decode_matches_live_prefix_without_prefill_flags(width: int,
     value = torch.zeros_like(key)
     value[1:].copy_(values.expand(2, page_size, 1, dimension).contiguous().to(device=device, dtype=key.dtype))
     caches = [LayerCache(key, value)]
-    backend = NpuPagedAttentionBackend(heads, 1, dimension, 0.125, 0, False, device, key.dtype, causal=False)
+    backend = NpuPagedAttentionBackend(heads, 1, False, device, key.dtype, causal=False)
     backend.bind_kv_caches(caches)
-    attention = Attention(heads, 1, dimension, 0.125, 0, 0, causal=False)
+    attention = Attention(heads, 1, 0, causal=False)
     query = torch.zeros(2 * width, heads * dimension, device=device, dtype=key.dtype)
     projected = torch.zeros(2 * width, dimension, device=device, dtype=key.dtype)
 
@@ -1533,11 +1523,10 @@ def test_non_causal_decode_matches_live_prefix_without_prefill_flags(width: int,
             slot_mapping=torch.full_like(tokens, -1),
             q_seq_lens=torch.full((2,), width, dtype=torch.int32, device=device),
             q_cu_seq_lens=torch.tensor([0, width, 2 * width], dtype=torch.int32, device=device),
-            q_cu_seq_lens_host_values=[width, 2 * width],
+            q_cu_seq_lens_host_values=[0, width, 2 * width],
             block_table=torch.tensor([[1], [2]], dtype=torch.int32, device=device),
             kv_seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
             kv_seq_lens_host_values=list(lengths),
-            max_query_len=width,
             is_causal=False,
         )
         if graph:

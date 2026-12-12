@@ -119,7 +119,6 @@ TEST(VmmKVLayoutTest, SparseIndexerOwnershipChangesPagesWithoutChangingBlocks) {
       .n_heads(1)
       .n_kv_heads(1)
       .head_dim(128)
-      .enable_mla(true)
       .kv_lora_rank(512)
       .qk_rope_head_dim(64)
       .index_n_heads(1)

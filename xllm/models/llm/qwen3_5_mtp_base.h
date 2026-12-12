@@ -129,12 +129,10 @@ class Qwen3_5MtpModelImplBase : public Qwen3HybridModelImplBase {
         !input_params.enable_graph;
 #endif
     layer::AttentionMetadata attn_metadata =
-        layer::AttentionMetadataBuilder::build(
-            input_params,
-            model_args_.enable_mla(),
-            build_attention_mask(input_params),
-            /*device=*/device_,
-            metadata_build_options);
+        layer::AttentionMetadataBuilder::build(input_params,
+                                               &model_args_,
+                                               /*device=*/device_,
+                                               metadata_build_options);
     prepare_mrope(positions, attn_metadata);
 
     torch::Tensor embedding = embed_tokens_(tokens);

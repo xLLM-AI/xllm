@@ -46,7 +46,8 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
         rotary: PartialRotaryEmbedding,
     ) -> None:
         super().__init__(cfg, layer_id, dtype, device, rotary)
-        rotary_dim = int(self.head_dim * cfg.partial_rotary_factor)
+        head_dim = self.q_norm.weight.numel()
+        rotary_dim = rotary.rotary_dim
         is_npu = device.type in ("npu", "privateuseone")
         self.use_fused_qkv = (
             is_npu
@@ -57,12 +58,12 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
             and kernels.has_split_qkv_rmsnorm_mrope_specialization(
                 self.num_heads,
                 self.num_kv_heads,
-                self.head_dim,
+                head_dim,
             )
         )
         self._weights_reordered = False
         if self.use_fused_qkv:
-            prepare_split_qkv_rmsnorm_mrope(self.num_heads, self.num_kv_heads, self.head_dim)
+            prepare_split_qkv_rmsnorm_mrope(self.num_heads, self.num_kv_heads, head_dim)
             gather_pattern = kernels.build_split_qkv_rmsnorm_mrope_gather_pattern(
                 rotary_dim,
                 cfg.rope_scaling_mrope_section,
@@ -125,7 +126,6 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
             self.cfg.rms_norm_eps,
             self.num_heads,
             self.num_kv_heads,
-            self.head_dim,
         )
         num_tokens = qkvg.shape[0]
         output = self.attn(

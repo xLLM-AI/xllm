@@ -35,10 +35,9 @@ torch::Tensor laser_attention(const torch::Tensor& query,
                               const torch::Tensor& value,
                               double scale) {
   const torch::DeviceGuard guard(query.device());
-  return run_laser_attention(
-      query, key, value, scale, query.size(1), [](auto&... args) {
-        EXEC_NPU_CMD_EXT(aclnnXllmKernelLaserAttention, args...);
-      });
+  return run_laser_attention(query, key, value, scale, [](auto&... args) {
+    EXEC_NPU_CMD_EXT(aclnnXllmKernelLaserAttention, args...);
+  });
 }
 
 TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {

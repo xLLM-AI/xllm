@@ -812,7 +812,6 @@ TEST_F(VmmIndexedKVCacheRegistryTest,
   capacity.n_blocks(2 * blocks_per_group).block_size(kBlockSize);
   ModelArgs model_args;
   model_args.model_type("glm_moe_dsa")
-      .enable_mla(true)
       .n_heads(8)
       .n_kv_heads(2)
       .head_dim(64)

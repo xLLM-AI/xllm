@@ -15,13 +15,13 @@ limitations under the License.
 
 #include "core/runtime/acl_graph_persistent_param.h"
 
+#include <acl/acl.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
 #include <torch_npu/torch_npu.h>
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <numeric>
 #include <type_traits>
@@ -30,22 +30,14 @@ limitations under the License.
 
 #include "core/common/constants.h"
 #include "core/common/global_flags.h"
+#include "core/common/types.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/speculative_config.h"
-#include "core/runtime/decode_graph_bucket.h"
-#include "core/util/utils.h"
-
-// ATB includes
-#include <atb/atb_infer.h>
-#include <atb/context.h>
-#include <atb/operation.h>
-#include <customize/custom_paged_attention_function.h>
-#include <customize/customize_op_params.h>
-
-#include "core/common/types.h"
 #include "core/framework/model/model_type.h"
+#include "core/kernels/npu/paged_attention_plan.h"
+#include "core/runtime/decode_graph_bucket.h"
 #include "core/util/tensor_options.h"
-#include "csrc/npu/atb_adapter/atb_common.h"
+#include "core/util/utils.h"
 
 namespace xllm::npu {
 
@@ -91,11 +83,11 @@ int32_t get_mla_capture_kv_seq_len_bucket(const ModelParams& params,
       util::align_up(capture_kv_len, kMlaGraphKvLenBucket));
 }
 
-// GraphPersistentParam implementation
 int64_t decode_block_table_capacity(int64_t max_position_embeddings,
                                     int64_t block_size) {
   CHECK_GT(max_position_embeddings, 0);
-  return util::ceil_div(max_position_embeddings, block_size) + 1;
+  return util::ceil_div(max_position_embeddings, block_size) +
+         kernel::npu::kGraphBlockTableSpareColumns;
 }
 
 GraphPersistentParam::GraphPersistentParam(const ModelArgs& args,
@@ -114,10 +106,6 @@ GraphPersistentParam::GraphPersistentParam(const ModelArgs& args,
           static_cast<int64_t>(options.max_seqs_per_batch()) *
               num_decode_tokens_per_req_,
           options.enable_graph_mode_decode_no_padding())),
-      context_for_plan_(nullptr),
-      custom_pa_op_for_plan_(nullptr),
-      stream_for_plan_(nullptr),
-      is_hybrid_linear_attention_(is_hybrid_linear_attention),
       supports_fia_decode_(is_qwen3_5_target_model_type(args.model_type()) ||
                            is_qwen3_5_mtp_model_type(args.model_type())),
       supports_mla_graph_kv_bucketing_(supports_mla_graph_kv_bucketing) {
@@ -190,29 +178,9 @@ GraphPersistentParam::GraphPersistentParam(const ModelArgs& args,
   hidden_states_ = torch::zeros({max_tokens_per_batch, args.hidden_size()},
                                 torch::dtype(dtype).device(device));
 
-  // Initialize persistent_mask_ only for model types that need to update an
-  // explicit attention mask in graph mode. Unlike generic token buffers, the
-  // mask is only consumed by decode / spec-verify graphs, so size it by graph
-  // token capacity instead of the much larger max_tokens_per_batch prefill
-  // budget.
-  if (is_hybrid_linear_attention_) {
-    persistent_mask_ = torch::zeros({max_graph_tokens_, max_seq_len},
-                                    torch::dtype(dtype).device(device));
-    persistent_mask_zero_template_ = torch::zeros(
-        {max_graph_tokens_, max_seq_len}, torch::dtype(dtype).device(device));
-    const float mask_fill_value = (dtype == torch::kFloat16)
-                                      ? -std::numeric_limits<float>::infinity()
-                                      : -9984.0f;
-    persistent_mask_fill_template_ =
-        torch::full({max_graph_tokens_, max_seq_len},
-                    mask_fill_value,
-                    torch::dtype(dtype).device(device));
-  }
-
-  q_cu_seq_lens_default_ = torch::zeros(
-      {metadata_capacity + 1}, torch::dtype(torch::kInt).device(device));
-  q_cu_seq_lens_ = torch::zeros({metadata_capacity + 1},
-                                torch::dtype(torch::kInt).device(device));
+  q_cu_seq_lens_ =
+      torch::zeros(/*size=*/{metadata_capacity + 1},
+                   torch::dtype(/*dtype=*/torch::kInt).device(device));
 
   const int64_t dp_size = std::max<int64_t>(options.dp_size(), /*b=*/1);
   const int64_t base_length =
@@ -244,11 +212,16 @@ GraphPersistentParam::GraphPersistentParam(const ModelArgs& args,
       .post_lmhead_gather_indices(
           torch::zeros({padding_buf_capacity}, int_opts));
 
-  if (args.head_dim() != 0 && !supports_mla_graph_kv_bucketing_ &&
-      args.model_type() != "deepseek_v32" &&
+  if (!supports_mla_graph_kv_bucketing_ &&
+      !is_mla_model_type(args.model_type()) &&
       !is_deepseek_v4_family(args.model_type()) &&
-      args.model_type() != "glm_moe_dsa") {
-    initialize_paged_attention_plan_context(device);
+      (args.head_dim() != 0 ||
+       (args.n_heads() != 0 && args.hidden_size() >= args.n_heads()))) {
+    const int32_t tp_size = options.world_size() / options.dp_size();
+    paged_attention_plan_ = std::make_unique<kernel::npu::PagedAttentionPlan>(
+        args.n_heads() / tp_size,
+        args.dtype() == "bfloat16" ? ACL_BF16 : ACL_FLOAT16,
+        device);
   }
 }
 
@@ -412,23 +385,7 @@ const runtime::Options& GraphPersistentParam::options() const {
   return options_;
 }
 
-GraphPersistentParam::~GraphPersistentParam() {
-  if (custom_pa_op_for_plan_ != nullptr) {
-    atb::DestroyOperation(custom_pa_op_for_plan_);
-    custom_pa_op_for_plan_ = nullptr;
-  }
-  if (grouped_pa_op_for_plan_ != nullptr) {
-    atb::DestroyOperation(grouped_pa_op_for_plan_);
-  }
-  if (stream_for_plan_ != nullptr) {
-    aclrtDestroyStream(stream_for_plan_);
-    stream_for_plan_ = nullptr;
-  }
-  if (context_for_plan_ != nullptr) {
-    atb::DestroyContext(context_for_plan_);
-    context_for_plan_ = nullptr;
-  }
-}
+GraphPersistentParam::~GraphPersistentParam() = default;
 
 void GraphPersistentParam::set_aux_hidden_states(const torch::Tensor& value) {
   if (!value.defined()) {
@@ -593,7 +550,7 @@ std::optional<ModelParams> GraphPersistentParam::update(
   CHECK_GT(padded_num_tokens, 0) << "padded_num_tokens must be > 0";
   const uint32_t actual_num_tokens = tokens.size(0);
   const int32_t q_max_seq_len = std::max(params.meta.q_max_seq_len, /*b=*/1);
-  const bool use_fia_decode = uses_fia_decode(q_max_seq_len);
+  const bool use_fia_decode = uses_fia_decode(params);
   const int64_t actual_seq_len_rows =
       std::ssize(params.attention.host.q_seq_lens);
   const int64_t actual_batch_size = params.meta.num_sequences > 0
@@ -601,11 +558,6 @@ std::optional<ModelParams> GraphPersistentParam::update(
                                         : params.meta.actual_num_sequences;
   const int64_t padded_batch_size = padded_num_tokens / q_max_seq_len;
   const auto& q_cu_seq_lens = params.attention.device.q_cu_seq_lens;
-  const bool input_has_query_start_loc =
-      q_cu_seq_lens.defined() &&
-      q_cu_seq_lens.numel() == actual_seq_len_rows + 1;
-  const bool graph_has_query_start_loc =
-      input_has_query_start_loc || is_hybrid_linear_attention_;
   const bool has_accepted_tokens = params.num_accepted_tokens.defined();
   CHECK_EQ(std::ssize(params.attention.host.kv_seq_lens), actual_seq_len_rows);
   CHECK_LE(actual_seq_len_rows, padded_batch_size);
@@ -774,58 +726,18 @@ std::optional<ModelParams> GraphPersistentParam::update(
         .slice(/*dim=*/0, /*start=*/0, /*end=*/embedding_tokens)
         .copy_(embedding, /*non_blocking=*/true);
   }
-  q_cu_seq_lens_.copy_(q_cu_seq_lens_default_, /*non_blocking=*/true);
   if (q_cu_seq_lens.defined() && q_cu_seq_lens.numel() > 0) {
-    const int64_t query_offset_count =
-        actual_seq_len_rows + input_has_query_start_loc;
-    const int64_t start =
-        graph_has_query_start_loc && !input_has_query_start_loc;
-    q_cu_seq_lens_.narrow(/*dim=*/0, start, query_offset_count)
-        .copy_(q_cu_seq_lens.narrow(/*dim=*/0, /*start=*/0, query_offset_count),
-               /*non_blocking=*/true);
+    copy_graph_prefix(q_cu_seq_lens_, q_cu_seq_lens, actual_seq_len_rows + 1);
     if (padded_batch_size > actual_seq_len_rows) {
       auto padded_offsets = q_cu_seq_lens_.narrow(
           /*dim=*/0,
-          actual_seq_len_rows + graph_has_query_start_loc,
+          actual_seq_len_rows + 1,
           padded_batch_size - actual_seq_len_rows);
       torch::arange_out(padded_offsets,
                         (actual_seq_len_rows + 1) * q_max_seq_len,
                         (padded_batch_size + 1) * q_max_seq_len,
                         q_max_seq_len);
     }
-  }
-
-  if (is_hybrid_linear_attention_ && q_max_seq_len == 1 && !use_fia_decode) {
-    const auto& kv_seq_lens = params.attention.device.kv_seq_lens;
-    const int64_t num_decode_tokens = kv_seq_lens.size(/*dim=*/0);
-    const int64_t max_mask_kv_len = persistent_mask_.size(/*dim=*/1);
-    const int64_t mask_kv_len = params.meta.kv_max_seq_len > 0
-                                    ? params.meta.kv_max_seq_len
-                                    : max_mask_kv_len;
-    CHECK_LE(num_decode_tokens, persistent_mask_.size(/*dim=*/0));
-    CHECK_LE(mask_kv_len, max_mask_kv_len);
-
-    const auto int_options =
-        torch::TensorOptions().dtype(/*dtype=*/torch::kInt32).device(device_);
-    const auto positions = torch::arange(mask_kv_len, int_options)
-                               .unsqueeze(/*dim=*/0)
-                               .expand({num_decode_tokens, mask_kv_len});
-    const auto context_lens = kv_seq_lens.to(/*dtype=*/torch::kInt32)
-                                  .unsqueeze(/*dim=*/1)
-                                  .expand({num_decode_tokens, mask_kv_len});
-    const auto mask_condition = positions >= context_lens;
-    const auto zero_slice =
-        persistent_mask_zero_template_
-            .slice(/*dim=*/0, /*start=*/0, /*end=*/num_decode_tokens)
-            .slice(/*dim=*/1, /*start=*/0, /*end=*/mask_kv_len);
-    const auto fill_slice =
-        persistent_mask_fill_template_
-            .slice(/*dim=*/0, /*start=*/0, /*end=*/num_decode_tokens)
-            .slice(/*dim=*/1, /*start=*/0, /*end=*/mask_kv_len);
-    persistent_mask_.slice(/*dim=*/0, /*start=*/0, /*end=*/num_decode_tokens)
-        .slice(/*dim=*/1, /*start=*/0, /*end=*/mask_kv_len)
-        .copy_(torch::where(mask_condition, fill_slice, zero_slice),
-               /*non_blocking=*/true);
   }
 
   const auto& host_lengths = params.attention.host;
@@ -840,22 +752,23 @@ std::optional<ModelParams> GraphPersistentParam::update(
     update_host_lengths(host_lengths.q_seq_lens, persistent_host_q_seq_lens_);
   }
 
-  if (tiling_data_.defined() && update_paged_attention_plan &&
-      !use_fia_decode && k_cache.defined() && v_cache.defined() &&
-      k_cache.numel() > 0 && v_cache.numel() > 0) {
+  if (paged_attention_plan_ && update_paged_attention_plan && !use_fia_decode &&
+      k_cache.defined() && v_cache.defined() && k_cache.numel() > 0 &&
+      v_cache.numel() > 0) {
     std::vector<int32_t> padded_lengths(padded_batch_size, q_max_seq_len);
     std::copy(host_lengths.kv_seq_lens.begin(),
               host_lengths.kv_seq_lens.end(),
               padded_lengths.begin());
     std::lock_guard<std::mutex> lock(paged_attention_plan_mutex_);
-    plan_paged_attention_tiling(
+    paged_attention_plan_->setup(
         k_cache,
         v_cache,
         persistent_block_tables_.narrow(
             /*dim=*/0, /*start=*/0, padded_batch_size),
         kv_seq_lens_.narrow(/*dim=*/0, /*start=*/0, padded_batch_size),
         padded_lengths,
-        padded_num_tokens);
+        padded_num_tokens,
+        /*copy_to_device=*/true);
   }
 
   // Update persistent dp/cp ep padding buffers. For capture this ensures
@@ -995,16 +908,10 @@ std::optional<ModelParams> GraphPersistentParam::update(
       graph_params->linear_state_validity_mask.resize(
           static_cast<size_t>(padded_batch_size), 0);
     }
-    if (auto mask = grouped_decode_masks_.find(q_max_seq_len);
-        mask != grouped_decode_masks_.end()) {
-      graph_params->graph.paged_attention_mask = mask->second;
-    }
-    if (is_hybrid_linear_attention_ && q_max_seq_len == 1) {
-      graph_params->graph.attn_mask = persistent_mask_.slice(
-          /*dim=*/0, /*start=*/0, /*end=*/padded_num_tokens);
-    }
-    graph_params->graph.tiling_data =
-        use_fia_decode ? torch::Tensor() : tiling_data_;
+    graph_params->graph.paged_attention_tiling =
+        use_fia_decode || !paged_attention_plan_
+            ? nullptr
+            : paged_attention_plan_->tiling();
     // Set persistent embedding if available
     if (params.embedding.input_embedding.defined()) {
       graph_params->embedding.input_embedding = persistent_embedding_.slice(
@@ -1018,7 +925,7 @@ std::optional<ModelParams> GraphPersistentParam::update(
       graph_params->attention.device.q_cu_seq_lens = q_cu_seq_lens_.slice(
           /*dim=*/0,
           /*start=*/0,
-          /*end=*/padded_batch_size + graph_has_query_start_loc);
+          /*end=*/padded_batch_size + 1);
     }
 
     // Replace dp/cp ep padding with slices of persistent buffers so that
@@ -1046,9 +953,7 @@ std::optional<ModelParams> GraphPersistentParam::update(
       qsl.emplace_back(qsl.back() + q_max_seq_len);
     }
 
-    if (graph_has_query_start_loc) {
-      graph_params->attention.host.q_cu_seq_lens.assign(qsl.begin(), qsl.end());
-    }
+    graph_params->attention.host.q_cu_seq_lens.assign(qsl.begin(), qsl.end());
     if (has_accepted_tokens) {
       if (!params.num_accepted_tokens_host.empty()) {
         const int64_t copy_size = std::min<int64_t>(
@@ -1074,277 +979,28 @@ std::optional<ModelParams> GraphPersistentParam::update(
   return std::nullopt;
 }
 
-bool GraphPersistentParam::uses_fia_decode(int32_t query_width) const {
+bool GraphPersistentParam::uses_fia_decode(const ModelParams& params) const {
+  const int32_t query_width = params.meta.q_max_seq_len;
   constexpr int64_t kMaxAtbGroupedPageElements = 128 * 128;
   constexpr int64_t kMaxAtbGroupedHeadDim = 256;
-  const int64_t head_dim = args_.head_dim();
-  return supports_fia_decode_ &&
-         (options_.enable_fia_decode() ||
-          (query_width > 1 &&
-           (head_dim > kMaxAtbGroupedHeadDim ||
-            options_.block_size() * head_dim > kMaxAtbGroupedPageElements)));
+  if (!supports_fia_decode_) {
+    return false;
+  }
+  if (options_.enable_fia_decode() || query_width <= 1) {
+    return options_.enable_fia_decode();
+  }
+  const int64_t head_dim = args_.head_dim() != 0
+                               ? args_.head_dim()
+                               : args_.hidden_size() / args_.n_heads();
+  return head_dim > kMaxAtbGroupedHeadDim ||
+         options_.block_size() * head_dim > kMaxAtbGroupedPageElements;
 }
 
-void GraphPersistentParam::initialize_paged_attention_plan_context(
-    const torch::Device& device) {
-  const int64_t tiling_buffer_size =
-      kernel::npu::custom_paged_attention_tiling_capacity_words();
-  tiling_data_ = torch::zeros({tiling_buffer_size},
-                              torch::dtype(torch::kInt32).device(device));
-
-  // Initialize ATB context for paged attention plan
-  atb::Status status = atb::customize::CreatePlanContext(&context_for_plan_);
-  CHECK_EQ(status, atb::NO_ERROR)
-      << "Failed to create ATB context for paged attention plan";
-
-  // Create stream for paged attention plan
-  aclError acl_status = aclrtCreateStream(&stream_for_plan_);
-  CHECK_EQ(acl_status, ACL_SUCCESS)
-      << "Failed to create ACL stream for paged attention plan";
-  context_for_plan_->SetExecuteStream(stream_for_plan_);
-
-  // Set launch mode to GRAPH_LAUNCH_MODE
-  status = context_for_plan_->SetLaunchMode(atb::LaunchMode::GRAPH_LAUNCH_MODE);
-  CHECK_EQ(status, atb::NO_ERROR)
-      << "Failed to set launch mode to GRAPH_LAUNCH_MODE";
-
-  // Create custom paged attention operation
-  const int32_t dp_local_tp_size = options_.world_size() / options_.dp_size();
-
-  // Cache headNum and head_dim as member variables
-  num_head_ = static_cast<int32_t>(args_.n_heads() / dp_local_tp_size);
-  head_dim_ = static_cast<int32_t>(args_.head_dim());
-
-  atb::customize::CustomPagedAttentionParam pa_op_param;
-  // default mask type is UNDEFINED, which means no mask is needed
-  if (is_hybrid_linear_attention_) {
-    pa_op_param.maskType =
-        atb::infer::PagedAttentionParam::MaskType::MASK_TYPE_NORM;
-  }
-  pa_op_param.headNum = num_head_;
-
-  const int64_t total_kv_heads = args_.n_kv_heads().value_or(args_.n_heads());
-  pa_op_param.kvHeadNum = std::max<int32_t>(
-      1, static_cast<int32_t>(total_kv_heads) / dp_local_tp_size);
-
-  const float head_dim_float = static_cast<float>(head_dim_);
-  pa_op_param.qkScale = 1.0f / std::sqrt(head_dim_float);
-
-  const bool is_bf16 = args_.dtype() == "bfloat16";
-  if (is_bf16) {
-    pa_op_param.outDataType = ACL_BF16;
-  } else {
-    pa_op_param.outDataType = ACL_FLOAT16;
-  }
-
-  status = atb::CreateOperation(pa_op_param, &custom_pa_op_for_plan_);
-  CHECK_EQ(status, atb::NO_ERROR)
-      << "Failed to create custom paged attention operation";
-  pa_op_param.maskType = atb::infer::PagedAttentionParam::MASK_TYPE_SPEC;
-  pa_op_param.calcType = atb::infer::PagedAttentionParam::CALC_TYPE_SPEC;
-  status = atb::CreateOperation(pa_op_param, &grouped_pa_op_for_plan_);
-  CHECK_EQ(status, atb::NO_ERROR)
-      << "Failed to create grouped paged attention operation for tiling";
-}
-
-namespace {
-void parse_pa_host_tiling_buffer(const uint8_t* host_tiling_buffer,
-                                 uint64_t tiling_buffer_size) {
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "hostTilingBuffer.tilingBuffer: "
-      << static_cast<const void*>(host_tiling_buffer);
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "hostTilingBuffer.tilingBufferSize: " << tiling_buffer_size;
-  if (host_tiling_buffer == nullptr || tiling_buffer_size == 0) {
-    VLOG(kGraphExecutorLogVerboseLevel) << "Invalid host tiling buffer!";
-    return;
-  }
-
-  uint32_t tilingParamSize = tiling_buffer_size / sizeof(uint32_t);
-  std::vector<uint32_t> host_tiling_values(tilingParamSize);
-  std::memcpy(host_tiling_values.data(),
-              host_tiling_buffer,
-              static_cast<size_t>(tilingParamSize) * sizeof(uint32_t));
-  const auto layout = kernel::npu::parse_custom_paged_attention_tiling_layout(
-      host_tiling_values);
-  if (!layout.has_value()) {
-    VLOG(kGraphExecutorLogVerboseLevel)
-        << "Unsupported CustomPagedAttention tiling layout";
-    return;
-  }
-  const uint32_t* hostTilingBuffer = host_tiling_values.data();
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "Total tiling param elements: " << tilingParamSize;
-
-  // Parse fields from the schema recognized by the backend adapter.
-  VLOG(kGraphExecutorLogVerboseLevel) << "\n=== Tiling Header Fields ===";
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_BATCH(tiling_head[0]): " << hostTilingBuffer[0];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_NUMHEADS(tiling_head[1]): " << hostTilingBuffer[1];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_HEADDIM(tiling_head[2]): " << hostTilingBuffer[2];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_NUMBLOKS(tiling_head[3]): " << hostTilingBuffer[3];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_BLOCKSIZE(tiling_head[4]): " << hostTilingBuffer[4];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_MAXBLOCKS(tiling_head[5]): " << hostTilingBuffer[5];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_TOR(tiling_head[6]): " << hostTilingBuffer[6];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_KVHEADS(tiling_head[7]): " << hostTilingBuffer[7];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_FORMER_BATCH(tiling_head[8]): " << hostTilingBuffer[8];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_FORMER_HEAD(tiling_head[9]): " << hostTilingBuffer[9];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_TAIL_BATCH(tiling_head[10]): " << hostTilingBuffer[10];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_TAIL_HEAD(tiling_head[11]): " << hostTilingBuffer[11];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_HEADNUM_MOVE(tiling_head[12]): " << hostTilingBuffer[12];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_MASK_MAX_LEN(tiling_head[13]): " << hostTilingBuffer[13];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_BATCH_STRIDE(tiling_head[14]): " << hostTilingBuffer[14];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_HEAD_STRIDE(tiling_head[15]): " << hostTilingBuffer[15];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_KEY(tiling_head[16]): " << hostTilingBuffer[16];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_HEADSIZE(tiling_head[17]): " << hostTilingBuffer[17];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_PARASIZE(tiling_head[18]): " << hostTilingBuffer[18];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_GROUPNUM(tiling_head[19]): " << hostTilingBuffer[19];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_FORMER_GROUP_MOVE(tiling_head[20]): " << hostTilingBuffer[20];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_TAIL_GROUP_MOVE(tiling_head[21]): " << hostTilingBuffer[21];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_MAX_KVSEQLEN(tiling_head[22]): " << hostTilingBuffer[22];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_KVSPLIT(tiling_head[23]): " << hostTilingBuffer[23];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_KVCORENUM(tiling_head[24]): " << hostTilingBuffer[24];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_BLOCKSIZE_CALC(tiling_head[25]): " << hostTilingBuffer[25];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_TOTAL_BLOCK_NUM(tiling_head[26]): " << hostTilingBuffer[26];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_PREFILL_BS(tiling_head[27]): " << hostTilingBuffer[27];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_DECODER_BS(tiling_head[28]): " << hostTilingBuffer[28];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_HEADDIM_V(tiling_head[29]): " << hostTilingBuffer[29];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_MODCOEF(tiling_head[30]): " << hostTilingBuffer[30];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_DIVCOEF(tiling_head[31]): " << hostTilingBuffer[31];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_QHEADORIGINAL(tiling_head[32]): " << hostTilingBuffer[32];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_COMPRESSHEAD(tiling_head[33]): " << hostTilingBuffer[33];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_QUANTYPE(tiling_head[34]): " << hostTilingBuffer[34];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_DATA_SHAPE_TYPE(tiling_head[35]): " << hostTilingBuffer[35];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_SCALETYPE(tiling_head[36]): " << hostTilingBuffer[36];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_MASK_TYPE_ND(tiling_head[37]): " << hostTilingBuffer[37];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_HEADDIM_K_SPLIT(tiling_head[38]): " << hostTilingBuffer[38];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_HEADDIM_V_SPLIT(tiling_head[39]): " << hostTilingBuffer[39];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_HEADDIM_V_SPLIT_VECTOR_FORMER(tiling_head[40]): "
-      << hostTilingBuffer[40];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_HEADDIM_V_SPLIT_VECTOR_TAIL(tiling_head[41]): "
-      << hostTilingBuffer[41];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_MTP_HEAD_SPLIT_SIZE(tiling_head[42]): "
-      << hostTilingBuffer[42];
-  VLOG(kGraphExecutorLogVerboseLevel)
-      << "TILING_MTP_HEAD_SPLIT_NUM(tiling_head[43]): " << hostTilingBuffer[43];
-
-  // Parse batch parameters
-  if (tilingParamSize > layout->header_words) {
-    uint32_t batchCount = hostTilingBuffer[0];
-    VLOG(kGraphExecutorLogVerboseLevel) << "\n=== Batch Parameters ===";
-    VLOG(kGraphExecutorLogVerboseLevel) << "Number of batches: " << batchCount;
-    batchCount = std::min(batchCount, 20u);
-
-    for (uint32_t batchIdx = 0; batchIdx < batchCount; ++batchIdx) {
-      const uint32_t offset = static_cast<uint32_t>(
-          layout->header_words + batchIdx * layout->row_stride_words);
-      if (offset + layout->row_stride_words <= tilingParamSize) {
-        VLOG(kGraphExecutorLogVerboseLevel)
-            << "\n--- Batch " << batchIdx << " ---";
-        VLOG(kGraphExecutorLogVerboseLevel)
-            << "  qSeqLen(batch_tiling_param[0]): "
-            << hostTilingBuffer[offset + 0];
-        VLOG(kGraphExecutorLogVerboseLevel)
-            << "  kvSeqLen(batch_tiling_param[1]): "
-            << hostTilingBuffer[offset + 1];
-        VLOG(kGraphExecutorLogVerboseLevel)
-            << "  qSBlockTile(batch_tiling_param[2]): "
-            << hostTilingBuffer[offset + 2];
-        VLOG(kGraphExecutorLogVerboseLevel)
-            << "  blockSize(batch_tiling_param[3]): "
-            << hostTilingBuffer[offset + 3];
-        VLOG(kGraphExecutorLogVerboseLevel)
-            << "  addrQSeqOffset[high](batch_tiling_param[4]): "
-            << hostTilingBuffer[offset + 4];
-        VLOG(kGraphExecutorLogVerboseLevel)
-            << "  addrQSeqOffset[low](batch_tiling_param[5]): "
-            << hostTilingBuffer[offset + 5];
-        VLOG(kGraphExecutorLogVerboseLevel)
-            << "  addrOSeqOffset[high](batch_tiling_param[6]): "
-            << hostTilingBuffer[offset + 6];
-        VLOG(kGraphExecutorLogVerboseLevel)
-            << "  addrOSeqOffset[low](batch_tiling_param[7]): "
-            << hostTilingBuffer[offset + 7];
-        VLOG(kGraphExecutorLogVerboseLevel)
-            << "  seqIdx(batch_tiling_param[8]): "
-            << hostTilingBuffer[offset + 8];
-        VLOG(kGraphExecutorLogVerboseLevel)
-            << "  totalQBlkNum(batch_tiling_param[9]): "
-            << hostTilingBuffer[offset + 9];
-        VLOG(kGraphExecutorLogVerboseLevel)
-            << "  maskOffset[high](batch_tiling_param[10]): "
-            << hostTilingBuffer[offset + 10];
-        VLOG(kGraphExecutorLogVerboseLevel)
-            << "  addrLSeqOffset[high](batch_tiling_param[11]): "
-            << hostTilingBuffer[offset + 11];
-        VLOG(kGraphExecutorLogVerboseLevel)
-            << "  addrLSeqOffset[low](batch_tiling_param[12]): "
-            << hostTilingBuffer[offset + 12];
-        VLOG(kGraphExecutorLogVerboseLevel)
-            << "  maskOffset[low](batch_tiling_param[14]): "
-            << hostTilingBuffer[offset + 14];
-        VLOG(kGraphExecutorLogVerboseLevel)
-            << "  addrOFdSeqOffset[high](batch_tiling_param[15]): "
-            << hostTilingBuffer[offset + 15];
-        VLOG(kGraphExecutorLogVerboseLevel)
-            << "  addrOFdSeqOffset[low](batch_tiling_param[16]): "
-            << hostTilingBuffer[offset + 16];
-      }
-    }
-  }
-
-  VLOG(kGraphExecutorLogVerboseLevel) << "\n=== End of Tiling Buffer Parse ===";
-}
-}  // namespace
-
-std::optional<PagedAttentionPlanDescriptor>
+std::optional<kernel::npu::PagedAttentionPlanDescriptor>
 GraphPersistentParam::classify_paged_decode_plan(const torch::Tensor& k_cache,
                                                  const torch::Tensor& v_cache,
                                                  const ModelParams& params) {
-  if (grouped_pa_op_for_plan_ == nullptr || !k_cache.defined() ||
-      !v_cache.defined() ||
+  if (!paged_attention_plan_ || !k_cache.defined() || !v_cache.defined() ||
       !kernel::npu::is_custom_paged_attention_block_size_aligned(
           options_.block_size())) {
     return std::nullopt;
@@ -1357,7 +1013,7 @@ GraphPersistentParam::classify_paged_decode_plan(const torch::Tensor& k_cache,
   }
 
   std::lock_guard<std::mutex> lock(paged_attention_plan_mutex_);
-  plan_paged_attention_tiling(
+  return paged_attention_plan_->setup(
       k_cache,
       v_cache,
       persistent_block_tables_.narrow(/*dim=*/0, /*start=*/0, requests),
@@ -1365,157 +1021,12 @@ GraphPersistentParam::classify_paged_decode_plan(const torch::Tensor& k_cache,
       host_lengths,
       params.graph.input_tokens_override.numel(),
       /*copy_to_device=*/false);
-  return paged_attention_plan_descriptor(requests);
 }
 
-std::optional<PagedAttentionPlanDescriptor>
-GraphPersistentParam::paged_attention_plan_descriptor(int64_t num_rows) const {
-  const auto layout = kernel::npu::parse_custom_paged_attention_tiling_layout(
-      paged_attention_tiling_template_);
-  if (!layout.has_value() ||
-      !kernel::npu::paged_attention_tiling_required_words(*layout, num_rows)
-           .has_value() ||
-      paged_attention_tiling_template_[0] != static_cast<uint32_t>(num_rows)) {
-    return std::nullopt;
-  }
-
-  PagedAttentionPlanDescriptor descriptor;
-  descriptor.normalized_tiling = paged_attention_tiling_template_;
-  descriptor.workspace_size = paged_attention_plan_workspace_size_;
-  descriptor.layout = layout.value();
-  for (int64_t i = 0;
-       i < static_cast<int64_t>(descriptor.normalized_tiling.size());
-       ++i) {
-    const bool dynamic_kv_length =
-        i == layout->max_kv_seq_len_offset ||
-        (i >= layout->row_kv_seq_len_offset &&
-         (i - layout->row_kv_seq_len_offset) % layout->row_stride_words == 0) ||
-        (i >= layout->request_mask_word_idx_ &&
-         (i - layout->request_mask_word_idx_) % layout->row_stride_words == 0);
-    if (dynamic_kv_length) {
-      descriptor.normalized_tiling[static_cast<size_t>(i)] = 0;
-    }
-  }
-  return descriptor;
-}
-
-void GraphPersistentParam::plan_paged_attention_tiling(
-    const torch::Tensor& k_cache,
-    const torch::Tensor& v_cache,
-    const torch::Tensor& block_tables,
-    const torch::Tensor& kv_seq_lens,
-    const std::vector<int32_t>& host_kv_seq_lens,
-    int64_t num_tokens,
-    bool copy_to_device) {
-  const int64_t num_requests = std::ssize(host_kv_seq_lens);
-  const int64_t query_width = num_tokens / num_requests;
-  atb::Tensor atb_k_cache = atb::at_tensor_to_atb_tensor(k_cache);
-  atb::Tensor atb_v_cache = atb::at_tensor_to_atb_tensor(v_cache);
-  atb::Tensor atb_block_tables = atb::at_tensor_to_atb_tensor(block_tables);
-  atb::Tensor atb_context_lens = atb::at_tensor_to_atb_tensor(kv_seq_lens);
-  atb_context_lens.hostData = const_cast<int32_t*>(host_kv_seq_lens.data());
-  atb::Tensor atb_tiling_data = atb::at_tensor_to_atb_tensor(tiling_data_);
-
-  atb_tiling_data.desc.dtype = ACL_UINT32;
-
-  // Create query atb tensor with only desc (no actual data needed)
-  atb::Tensor atb_query;
-  // TODO: support quant dtype
-  atb_query.desc.dtype = (args_.dtype() == "bfloat16") ? ACL_BF16 : ACL_FLOAT16;
-  atb_query.desc.format = ACL_FORMAT_ND;
-  atb_query.desc.shape.dimNum = 3;
-  atb_query.desc.shape.dims[0] = num_tokens;
-  atb_query.desc.shape.dims[1] = num_head_;
-  atb_query.desc.shape.dims[2] = head_dim_;
-  atb_query.deviceData = atb_k_cache.deviceData;
-  atb_query.hostData = nullptr;
-  atb_query.dataSize = static_cast<uint64_t>(num_tokens) *
-                       static_cast<uint64_t>(num_head_) *
-                       static_cast<uint64_t>(head_dim_) * sizeof(uint16_t);
-
-  atb::VariantPack variant;
-  variant.inTensors = {
-      atb_query, atb_k_cache, atb_v_cache, atb_block_tables, atb_context_lens};
-  variant.outTensors = {atb_query};
-  atb::Operation* operation = custom_pa_op_for_plan_;
-  torch::Tensor host_q_lengths;
-  if (query_width > 1) {
-    operation = grouped_pa_op_for_plan_;
-    auto [it, inserted] = grouped_decode_masks_.try_emplace(query_width);
-    if (inserted) {
-      const int64_t capacity = util::ceil_div(args_.max_position_embeddings(),
-                                              k_cache.size(/*dim=*/1)) *
-                               k_cache.size(/*dim=*/1);
-      const auto index_options =
-          k_cache.options().dtype(/*dtype=*/torch::kInt32);
-      const auto columns = torch::arange(capacity, index_options);
-      const auto boundary = torch::arange(
-          capacity - query_width + 1, capacity + 1, index_options);
-      it->second = torch::zeros({query_width, capacity}, k_cache.options())
-                       .masked_fill_(columns >= boundary.unsqueeze(/*dim=*/1),
-                                     /*value=*/-9984.0f);
-    }
-    variant.inTensors.push_back(atb::at_tensor_to_atb_tensor(it->second));
-    variant.inTensors.push_back(atb_tiling_data);
-    host_q_lengths = torch::full(
-        {num_requests}, query_width, torch::dtype(/*dtype=*/torch::kInt32));
-    variant.inTensors.push_back(atb::at_tensor_to_atb_tensor(host_q_lengths));
-  } else {
-    if (is_hybrid_linear_attention_) {
-      variant.inTensors.push_back(
-          atb::at_tensor_to_atb_tensor(persistent_mask_));
-    }
-    variant.inTensors.push_back(atb_tiling_data);
-  }
-
-  uint64_t workspace_size = 0;
-  const atb::Status status =
-      operation->Setup(variant, workspace_size, context_for_plan_);
-  CHECK_EQ(status, atb::NO_ERROR)
-      << "Failed to setup custom paged attention operation for tiling";
-  paged_attention_plan_workspace_size_ = workspace_size;
-
-  atb::customize::TilingBufferInfo tiling_buffer_info =
-      atb::customize::GetHostTilingBufferFromCustomPagedAttentionOperation(
-          operation);
-  CHECK(tiling_buffer_info.tilingBuffer);
-  CHECK_GT(tiling_buffer_info.tilingBufferSize, 0);
-  if (query_width > 1) {
-    const size_t word_count =
-        static_cast<size_t>(tiling_buffer_info.tilingBufferSize) /
-        sizeof(uint32_t);
-    auto* words = reinterpret_cast<uint32_t*>(tiling_buffer_info.tilingBuffer);
-    paged_attention_tiling_template_.assign(words, words + word_count);
-    const auto layout = kernel::npu::parse_custom_paged_attention_tiling_layout(
-        paged_attention_tiling_template_);
-    CHECK(layout && kernel::npu::paged_attention_tiling_required_words(
-                        *layout, num_requests))
-        << "Invalid grouped paged attention tiling layout";
-    const int64_t capacity = words[layout->mask_capacity_word_idx_];
-    for (int64_t request = 0; request < num_requests; ++request) {
-      words[layout->request_mask_high_word_idx_ +
-            request * layout->row_stride_words] = 0;
-      words[layout->request_mask_word_idx_ +
-            request * layout->row_stride_words] =
-          capacity - host_kv_seq_lens[request];
-    }
-  }
-
-  if (VLOG_IS_ON(kGraphExecutorLogVerboseLevel)) {
-    parse_pa_host_tiling_buffer(tiling_buffer_info.tilingBuffer,
-                                tiling_buffer_info.tilingBufferSize);
-  }
-  if (copy_to_device) {
-    aclError acl_status =
-        aclrtMemcpyAsync(tiling_data_.data_ptr(),
-                         tiling_data_.numel() * sizeof(uint32_t),
-                         tiling_buffer_info.tilingBuffer,
-                         tiling_buffer_info.tilingBufferSize,
-                         ACL_MEMCPY_HOST_TO_DEVICE,
-                         c10_npu::getCurrentNPUStream().stream());
-    CHECK_EQ(acl_status, ACL_SUCCESS)
-        << "Failed to copy tiling buffer to device";
-  }
+std::shared_ptr<kernel::npu::PagedAttentionTiling>
+GraphPersistentParam::clone_paged_attention_tiling() const {
+  return paged_attention_plan_ ? paged_attention_plan_->clone_replay_tiling()
+                               : nullptr;
 }
 
 }  // namespace xllm::npu

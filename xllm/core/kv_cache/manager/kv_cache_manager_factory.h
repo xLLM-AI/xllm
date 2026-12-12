@@ -30,7 +30,7 @@ limitations under the License.
 namespace xllm {
 
 class KVTransferCoordinatorBase;
-class ModelArgs;
+struct ModelArgs;
 class PrefillPolicy;
 class VmmKVLayout;
 

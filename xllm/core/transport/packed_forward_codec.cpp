@@ -32,8 +32,9 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/model/seq_lens.h"
 #if defined(USE_MUSA)
-#include "layers/common/attention_metadata.h"
+#include "core/layers/common/attention_metadata.h"
 #endif
 #include "platform/stream.h"
 #include "runtime/forward_params.h"
@@ -92,7 +93,7 @@ PackedInputDomain packed_input_domain(const ForwardInput& input) {
                                 : PackedInputDomain::LLM;
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
-constexpr uint16_t kPackedInputSchemaVersion = 17;
+constexpr uint16_t kPackedInputSchemaVersion = 18;
 constexpr uint32_t kPackedInputHeaderBytes = 40;
 
 struct RawInputLayoutHeader final {
@@ -2204,9 +2205,18 @@ inline void deserialize_forward_input_payload(
                          input_params.attention.device.q_cu_seq_lens,
                          input_params.attention.host.q_cu_seq_lens,
                          stream);
-  CHECK_EQ(input_params.attention.host.q_seq_lens.empty(),
-           input_params.attention.host.q_cu_seq_lens.empty())
-      << "q_seq_lens and q_cu_seq_lens must be provided together";
+  const auto& query_lengths = input_params.attention.host.q_seq_lens;
+  auto& q_cu_seq_lens = input_params.attention.host.q_cu_seq_lens;
+  if (q_cu_seq_lens.empty()) {
+    util::fill_query_start_loc(q_cu_seq_lens, query_lengths);
+  } else {
+    CHECK_EQ(q_cu_seq_lens.size(), query_lengths.size() + 1);
+    CHECK_EQ(q_cu_seq_lens.front(), 0);
+    for (size_t i = 0; i < query_lengths.size(); ++i) {
+      CHECK_EQ(static_cast<int64_t>(q_cu_seq_lens[i + 1]) - q_cu_seq_lens[i],
+               query_lengths[i]);
+    }
+  }
   read_tensor_and_vector(context,
                          input_params.attention.device.kv_seq_lens,
                          input_params.attention.host.kv_seq_lens,
@@ -2543,9 +2553,13 @@ inline void serialize_forward_input_sections(
   write_host_vector_or_tensor(context,
                               input_params.attention.host.q_seq_lens,
                               input_params.attention.device.q_seq_lens);
-  write_host_vector_or_tensor(context,
-                              input_params.attention.host.q_cu_seq_lens,
-                              input_params.attention.device.q_cu_seq_lens);
+  const auto& q_cu_seq_lens = input_params.attention.host.q_cu_seq_lens;
+  if (q_cu_seq_lens.size() == 1) {
+    write_tensor(context, torch::Tensor());
+  } else {
+    write_host_vector_or_tensor(
+        context, q_cu_seq_lens, input_params.attention.device.q_cu_seq_lens);
+  }
   write_host_vector_or_tensor(context,
                               input_params.attention.host.kv_seq_lens,
                               input_params.attention.device.kv_seq_lens);

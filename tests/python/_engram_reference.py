@@ -30,7 +30,6 @@ def _engram_test_layout(layer_id: int = 1) -> EngramLayout:
         num_embeddings=[290],
         max_ngram_size=3,
         n_heads=2,
-        head_dim=32,
         vocab_size=64,
         compressed_vocab_size=16,
         pad_token_id=0,

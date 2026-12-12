@@ -32,7 +32,6 @@ limitations under the License.
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/kv_cache/storage/kv_cache.h"
-#include "core/layers/common/attention_mask.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/common/qwen3_next_rms_norm.h"
 #include "core/layers/common/word_embedding.h"
@@ -82,19 +81,12 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
     blocks_ = register_module("layers", torch::nn::ModuleList());
     layers_.reserve(model_args_.n_layers());
     device_ = options.device();
-    dtype_ = options.dtype().toScalarType();
     norm_ = register_module(
         "norm",
         xllm::layer::Qwen3NextRMSNorm(
             model_args_.hidden_size(), model_args_.rms_norm_eps(), options));
     embed_tokens_ =
         register_module("embed_tokens", layer::WordEmbedding(context));
-    attn_mask_ = layer::AttentionMask(options.device(),
-                                      options.dtype().toScalarType(),
-                                      /*mask_value=*/-9984);
-    dense_attn_mask_ = layer::AttentionMask(options.device(),
-                                            options.dtype().toScalarType(),
-                                            /*mask_value=*/1);
     dp_size_ = parallel_args.dp_size();
   }
 
@@ -137,22 +129,11 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
           << "DCP attention requires a paged KV cache";
     }
 #endif
-#if defined(USE_MUSA)
-    layer::AttentionMetadata attn_metadata =
-        layer::AttentionMetadataBuilder::build(input_params,
-                                               model_args_.enable_mla(),
-                                               /*attn_mask=*/std::nullopt,
-                                               /*device=*/device_,
-                                               metadata_build_options);
-    attn_metadata.fa3_metadata.share_fa3_scheduler_metadata = true;
-#else
     layer::AttentionMetadata attn_metadata =
         layer::AttentionMetadataBuilder::build(
-            input_params,
-            model_args_.enable_mla(),
-            build_attention_mask(input_params),
-            /*device=*/device_,
-            metadata_build_options);
+            input_params, &model_args_, device_, metadata_build_options);
+#if defined(USE_MUSA)
+    attn_metadata.fa3_metadata.share_fa3_scheduler_metadata = true;
 #endif
     const int32_t num_tokens = static_cast<int32_t>(tokens.size(0));
     const auto& batch_forward_type = input_params.meta.batch_forward_type;
@@ -252,58 +233,14 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
   }
 
  protected:
-  torch::Tensor build_attention_mask(const ModelParams& input_params) {
-#if defined(USE_NPU) || defined(USE_MLU)
-    // Hybrid kernels enforce causality without a dense mask.
-    if (input_params.graph.attn_mask.defined()) {
-      return input_params.graph.attn_mask;
-    }
-    return torch::Tensor();
-#else
-    if (input_params.graph.attn_mask.defined()) {
-      return input_params.graph.attn_mask;
-    }
-    max_seq_len_ = std::max(input_params.meta.kv_max_seq_len, max_seq_len_);
-    const bool use_append_mask =
-        (input_params.meta.batch_forward_type.is_decode() &&
-         input_params.meta.q_max_seq_len > 1) ||
-        input_params.meta.batch_forward_type.is_mixed() ||
-        input_params.meta.batch_forward_type.is_chunked_prefill();
-    if (!use_append_mask) {
-      return dense_attn_mask_.get_attn_mask(max_seq_len_, dtype_, device_);
-    }
-
-    const int32_t num_sequences = input_params.meta.num_sequences;
-    if (num_sequences <= 0) {
-      return dense_attn_mask_.get_attn_mask(max_seq_len_, dtype_, device_);
-    }
-
-    std::vector<torch::Tensor> req_mask_vec;
-    req_mask_vec.reserve(num_sequences);
-    for (int32_t j = 0; j < num_sequences; ++j) {
-      req_mask_vec.emplace_back(
-          attn_mask_.gen_append_mask(input_params.attention.host.q_seq_lens[j],
-                                     input_params.attention.host.kv_seq_lens[j],
-                                     max_seq_len_,
-                                     dtype_,
-                                     device_));
-    }
-    return torch::cat(req_mask_vec, 0);
-#endif
-  }
-
   ModelArgs model_args_;
   torch::nn::ModuleList blocks_{nullptr};
   std::vector<layer::Qwen3HybridDecoderLayerModulePtr> layers_;
-  int32_t max_seq_len_ = 0;
   int32_t dp_size_ = 1;
   ParallelArgs parallel_args_;
   FlashComm1Options flash_comm1_options_;
   torch::Device device_;
-  torch::ScalarType dtype_ = torch::kFloat;
   layer::Qwen3NextRMSNorm norm_{nullptr};
-  layer::AttentionMask attn_mask_;
-  layer::AttentionMask dense_attn_mask_;
   layer::WordEmbedding embed_tokens_{nullptr};
   AuxHiddenCapture aux_capture_;
 };

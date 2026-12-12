@@ -51,7 +51,7 @@ TEST(CacheLayoutBuilderTest, FlashinferPreservesNativeAndMlaGeometry) {
   }
   ModelArgs mla_args;
   mla_args.head_dim() = 96;
-  mla_args.enable_mla() = true;
+  mla_args.model_type(/*value=*/"deepseek_v2");
   configure_flashinfer_kv_cache_layout(mla_args);
   EXPECT_EQ(mla_args.kv_cache_storage_head_dim(), 0);
 }

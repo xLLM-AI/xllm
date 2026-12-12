@@ -23,7 +23,7 @@ limitations under the License.
 
 namespace xllm {
 
-class ModelArgs;
+struct ModelArgs;
 
 class TextPromptProcessor final : public PromptProcessor {
  public:

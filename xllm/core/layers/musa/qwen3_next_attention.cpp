@@ -59,7 +59,8 @@ Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(
     num_kv_head_replicas_ = tp_size / total_num_kv_heads;
   }
 
-  head_dim_ = args.head_dim();
+  head_dim_ = args.head_dim() != 0 ? args.head_dim()
+                                   : args.hidden_size() / args.n_heads();
   q_size_ = num_heads_ * head_dim_;
   kv_size_ = num_kv_heads_ * head_dim_;
   scaling_ = 1.0f / std::sqrt(static_cast<float>(head_dim_));
@@ -70,7 +71,7 @@ Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(
       QKVParallelLinear(args.hidden_size(),
                         attn_output_gate_ ? num_heads_ * 2 : num_heads_,
                         num_kv_heads_,
-                        args.head_dim(),
+                        head_dim_,
                         num_kv_head_replicas_,
                         /*bias=*/args.attention_bias(),
                         /*gather_output=*/false,
@@ -179,7 +180,6 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
       params.eps = rms_norm_eps_;
       params.num_q_heads = num_heads_;
       params.num_kv_heads = num_kv_heads_;
-      params.head_size = head_dim_;
 
       auto [q, k, v, g] = xllm::kernel::split_qkv_rmsnorm_mrope(params);
       q_flat = q.view({T, q_size_});

@@ -112,10 +112,6 @@ inline void load_model_args(const JsonReader& json,
   // MiMo supports num_nextn_predict_layers for MTP (Multi-Token Prediction)
   LOAD_ARG_OR(num_nextn_predict_layers, "num_nextn_predict_layers", 1);
 
-  LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {
-    return args->hidden_size() / args->n_heads();
-  });
-
   SET_ARG(stop_token_ids, std::unordered_set<int32_t>({args->eos_token_id()}));
 }
 

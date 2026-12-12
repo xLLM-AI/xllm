@@ -159,29 +159,20 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
 
   residual = std::nullopt;
 
-  CHECK(attn_metadata.dsa_metadata)
-      << "DeepseekV4DecoderLayer requires DSA metadata for DSAttention path.";
+  const auto& dsa = attn_metadata.dsa_metadata;
 
   const FlashComm1Context* fc1_ctx = get_current_flash_comm1_context();
-
-  auto residual_attn = x;
-  auto [attn_input, post_attn, comb_attn] =
-      hc_pre(x, hc_attn_fn_, hc_attn_scale_, hc_attn_base_);
-  attn_input = std::get<0>(attn_norm_->forward(attn_input));
-
-  if (fc1_ctx && is_sequence_sharded(*fc1_ctx)) {
-    attn_input = gather_sequence(attn_input, *fc1_ctx);
+  if (dsa) {
+    auto [attn_input, post_attn, comb_attn] =
+        hc_pre(x, hc_attn_fn_, hc_attn_scale_, hc_attn_base_);
+    attn_input = std::get<0>(attn_norm_->forward(attn_input));
+    if (fc1_ctx && is_sequence_sharded(*fc1_ctx)) {
+      attn_input = gather_sequence(attn_input, *fc1_ctx);
+    }
+    attn_input = attention_->forward(attn_metadata, attn_input, kv_cache);
+    x = hc_post(attn_input, x, post_attn, comb_attn);
   }
 
-  auto& dsa = *(attn_metadata.dsa_metadata);
-  attn_input = attention_->forward(dsa,
-                                   attn_input,
-                                   kv_cache,
-                                   attn_metadata.is_prefill(),
-                                   attn_metadata.is_chunked_prefill());
-  x = hc_post(attn_input, residual_attn, post_attn, comb_attn);
-
-  auto residual_ffn = x;
   auto [ffn_input, post_ffn, comb_ffn] =
       hc_pre(x, hc_ffn_fn_, hc_ffn_scale_, hc_ffn_base_);
   ffn_input = std::get<0>(ffn_norm_->forward(ffn_input));
@@ -196,7 +187,7 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   // member holds the same tokens. Gather back to the full DP-local token set
   // for the gate and the experts, then re-shard so the residual path stays
   // CP-local.
-  const v4_cp::DeepseekV4CpContext* cp_ctx = dsa.v4_cp_context;
+  const v4_cp::DeepseekV4CpContext* cp_ctx = dsa ? dsa->v4_cp_context : nullptr;
   const bool cp_bridge_ffn = cp_ctx != nullptr && cp_ctx->enabled();
   if (cp_bridge_ffn) {
     ffn_input = cp_ctx->gather_restore(ffn_input).first;
@@ -233,7 +224,7 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   if (fc1_ctx && is_sequence_sharded(*fc1_ctx)) {
     ffn_input = shard_sequence(ffn_input, *fc1_ctx);
   }
-  x = hc_post(ffn_input, residual_ffn, post_ffn, comb_ffn);
+  x = hc_post(ffn_input, x, post_ffn, comb_ffn);
 
   return x;
 }

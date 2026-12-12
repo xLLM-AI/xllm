@@ -323,8 +323,6 @@ def update_compact_kpool(
     flat_tail_ids = tail_ids.view(-1)
     num_tokens = flat_k.shape[0]
 
-    if head_dim <= 0:
-        raise ValueError("compact KPool head dimension must be positive")
     if head_dim > 128:
         raise ValueError("compact KPool Triton update supports head dimensions up to 128")
     if num_tokens == 0:

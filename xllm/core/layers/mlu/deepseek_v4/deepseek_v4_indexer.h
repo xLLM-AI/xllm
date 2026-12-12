@@ -109,7 +109,6 @@ class DeepseekV4IndexerImpl : public torch::nn::Module {
   int64_t rope_head_dim_ = 0;
   int64_t index_topk_ = 0;
   int64_t q_lora_rank_ = 0;
-  float softmax_scale_ = 1.0f;
 
   ReplicatedLinear wq_b_{nullptr};
   ReplicatedLinear weights_proj_{nullptr};

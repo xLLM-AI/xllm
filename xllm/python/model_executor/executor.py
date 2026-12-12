@@ -76,9 +76,6 @@ def _create_attention_backend(
             n_layers=int(config.get("n_layers", config.get("num_hidden_layers", 0))),
             num_heads=first_attention.num_heads,
             index_topk=int(config.get("index_topk", 512)),
-            index_n_heads=int(config.get("index_n_heads", 32 if model_type == "deepseek_v41" else 64)),
-            index_head_dim=int(config.get("index_head_dim", 128)),
-            rope_head_dim=int(config.get("qk_rope_head_dim", 64)),
             device=device,
             dtype=dtype,
         )
@@ -101,9 +98,25 @@ def _create_attention_backend(
 
         return DsaAttentionBackend(
             **dsa_kwargs,
+            index_n_heads=int(config.get("index_n_heads", 64)),
+            index_head_dim=int(config.get("index_head_dim", 128)),
             max_swa_kv_len=config.get("max_swa_kv_len"),
         )
+    is_mla = first_attention.is_mla
+    layer_config = getattr(first_attention, "cfg", None)
+    attention_options: dict[str, Any] = dict(
+        num_heads=first_attention.num_heads,
+        num_kv_heads=first_attention.num_kv_heads,
+        device=device,
+        dtype=dtype,
+    )
     if is_npu:
+        if first_attention.sliding_window:
+            attention_options["sliding_window"] = first_attention.sliding_window
+        if is_mla:
+            head_dim = layer_config.qk_nope_head_dim + layer_config.qk_rope_head_dim
+            mscale = getattr(first_attention, "mla_mscale", 1.0)
+            attention_options["mla_scale"] = head_dim**-0.5 * mscale * mscale
         dcp_group = distributed.dcp_group(device)
         if (
             dcp_group is not None
@@ -115,6 +128,8 @@ def _create_attention_backend(
                     raise NotImplementedError("Dense DCP attention does not support sliding-window attention")
                 if not first_attention.causal:
                     raise NotImplementedError("Dense DCP attention supports only causal attention")
+                if config.get("enable_disagg_pd", False):
+                    raise NotImplementedError("Qwen3.5 Python DCP does not yet support disaggregated P/D")
                 if current_platform.get_ascend_soc_generation() == "a5":
                     raise NotImplementedError(
                         "Qwen3.5 Python DCP is not supported on Ascend950 because "
@@ -130,8 +145,6 @@ def _create_attention_backend(
                 if num_kv_heads_value is None:
                     raise ValueError("Qwen3.5 DCP requires the global KV-head count")
                 num_kv_heads = int(num_kv_heads_value)
-                if num_kv_heads <= 0:
-                    raise ValueError("Qwen3.5 DCP requires a positive global KV-head count")
                 from xllm.python.model_loader.sharding import validate_gqa_kv_split
 
                 validate_gqa_kv_split(num_kv_heads, tp_size)
@@ -141,86 +154,60 @@ def _create_attention_backend(
                         "Qwen3.5 DCP size must divide the replicated KV-head group: "
                         f"dcp_size={dcp_size}, kv_head_replicas={kv_head_replicas}"
                     )
-                if bool(config.get("enable_disagg_pd", False)):
-                    raise NotImplementedError("Qwen3.5 Python DCP does not yet support disaggregated P/D")
                 from xllm.python.attention.dense_dcp_backend import (
                     DenseDcpAttentionBackend,
                 )
 
                 return DenseDcpAttentionBackend(
-                    num_heads=first_attention.num_heads,
-                    num_kv_heads=first_attention.num_kv_heads,
-                    head_dim=first_attention.head_dim,
-                    scale=first_attention.scale,
-                    device=device,
-                    dtype=dtype,
+                    **attention_options,
                     dcp_group=dcp_group,
                 )
-            if not bool(config.get("enable_mla", False)):
+            if not is_mla:
                 raise NotImplementedError(f"Dense DCP attention is not supported for model type '{model_type}'")
-            from xllm.python.attention.sfa_dcp_backend import (
-                SfaDcpAttentionBackend,
-                dcp_layer_options,
-            )
+            from xllm.python.attention.sfa_dcp_backend import SfaDcpAttentionBackend
 
-            index_topk = dcp_layer_options(first_attention)
             return SfaDcpAttentionBackend(
-                num_heads=first_attention.num_heads,
-                num_kv_heads=first_attention.num_kv_heads,
-                head_dim=first_attention.head_dim,
-                scale=first_attention.scale,
-                sliding_window=first_attention.sliding_window,
-                device=device,
-                dtype=dtype,
+                **attention_options,
                 dcp_group=dcp_group,
-                index_topk=index_topk,
+                index_topk=int(getattr(layer_config, "index_topk", 2048)),
                 max_num_reqs=max(int(config.get("max_seqs_per_batch", 1)), 1) * _decode_batch_width(config),
             )
+        if not first_attention.causal:
+            attention_options["causal"] = False
         from xllm.python.attention.npu_paged_attention import (
             NpuPagedAttentionBackend,
         )
 
         return NpuPagedAttentionBackend(
-            num_heads=first_attention.num_heads,
-            num_kv_heads=first_attention.num_kv_heads,
-            head_dim=first_attention.head_dim,
-            scale=first_attention.scale,
-            sliding_window=first_attention.sliding_window,
-            is_mla=bool(config.get("enable_mla", False)),
-            device=device,
-            dtype=dtype,
-            causal=first_attention.causal,
+            **attention_options,
+            is_mla=is_mla,
         )
     if current_platform.is_cuda():
-        cache_dtype = config.get("kv_cache_dtype", "auto")
-        if cache_dtype == "fp8_e4m3":
+        head_dim = getattr(layer_config, "head_dim", None)
+        if not head_dim:
+            hidden_size = int(config["hidden_size"])
+            num_heads = int(config["n_heads"] if "n_heads" in config else config["num_attention_heads"])
+            head_dim = hidden_size // num_heads
+        attention_options.update(
+            head_dim=head_dim,
+            scale=head_dim**-0.5,
+            sliding_window=first_attention.sliding_window,
+            causal=first_attention.causal,
+        )
+        if config.get("kv_cache_dtype") == "fp8_e4m3":
             from xllm.python.attention.flashinfer_fp8_kv import FlashInferFp8KVBackend
             from xllm.python.model_loader.quantized_weight_loader import load_kv_cache_scales
 
             return FlashInferFp8KVBackend(
-                num_heads=first_attention.num_heads,
-                num_kv_heads=first_attention.num_kv_heads,
-                head_dim=first_attention.head_dim,
-                scale=first_attention.scale,
-                sliding_window=first_attention.sliding_window,
-                device=device,
-                dtype=dtype,
-                cache_dtype=cache_dtype,
-                causal=first_attention.causal,
+                **attention_options,
+                cache_dtype="fp8_e4m3",
                 fixed_scales=load_kv_cache_scales(config["model_path"]),
                 max_context_tokens=int(config["max_position_embeddings"]),
             )
         from xllm.python.attention.flashinfer import FlashInferBackend
 
         return FlashInferBackend(
-            num_heads=first_attention.num_heads,
-            num_kv_heads=first_attention.num_kv_heads,
-            head_dim=first_attention.head_dim,
-            scale=first_attention.scale,
-            sliding_window=first_attention.sliding_window,
-            device=device,
-            dtype=dtype,
-            causal=first_attention.causal,
+            **attention_options,
             kv_cache_storage_head_dim=int(config.get("kv_cache_storage_head_dim", 0)),
         )
     raise NotImplementedError(f"No attention backend available for device type '{device.type}'")
@@ -256,22 +243,23 @@ class ModelExecutor:
         if not attention_layers:
             raise ValueError("Python model does not contain an Attention layer")
 
-        # GLM-Next mixes DSA (MLA) and KDA (linear-attention) layers with
-        # different head/dim configs; the paged backend only serves the DSA
-        # layers, so it is built from the first DSA layer and the "identical
-        # config across all layers" check is skipped. Non-GLM-Next models keep
-        # the upstream behavior: backend from the first layer plus the
-        # identical-config check. DSA layers are tagged with the
-        # ``is_glm_next_mla`` class attribute so this dispatch does not have to
-        # import glm5_next (that import pulls KDA kernel transitive deps and
-        # fails on builds without them).
-        first_attention = next((layer for layer in attention_layers if getattr(layer, "is_glm_next_mla", False)), None)
+        first_attention = next(
+            (layer for layer in attention_layers if getattr(layer, "is_glm_next_mla", False)),
+            None,
+        )
         if first_attention is None:
             first_attention = attention_layers[0]
-            expected_config = self._attention_config(first_attention)
-            for layer in attention_layers[1:]:
-                if self._attention_config(layer) != expected_config:
-                    raise ValueError("Attention backend requires identical attention configuration across all layers")
+            layout = (
+                first_attention.num_heads,
+                first_attention.num_kv_heads,
+                first_attention.causal,
+                first_attention.sliding_window,
+            )
+            if any(
+                (layer.num_heads, layer.num_kv_heads, layer.causal, layer.sliding_window) != layout
+                for layer in attention_layers[1:]
+            ):
+                raise ValueError("Attention backend requires identical attention configuration across all layers")
 
         max_seqs_per_batch = int(config["max_seqs_per_batch"])
         first_parameter = next(model.parameters())
@@ -340,19 +328,6 @@ class ModelExecutor:
                 self.inductor_runner,
                 self.decode_graph_runner,
             )
-        )
-
-    @staticmethod
-    def _attention_config(
-        layer: Attention,
-    ) -> tuple[int, int, int, float, int, bool]:
-        return (
-            layer.num_heads,
-            layer.num_kv_heads,
-            layer.head_dim,
-            layer.scale,
-            layer.sliding_window,
-            layer.causal,
         )
 
     def bind_kv_caches(self, kv_caches: Sequence[LayerCacheInput]) -> None:

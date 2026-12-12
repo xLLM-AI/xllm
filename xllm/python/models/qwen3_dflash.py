@@ -76,8 +76,6 @@ class DFlashQwen3Config(Qwen3Config):
         return cfg
 
     def validate(self) -> None:
-        if self.hidden_size <= 0 or self.n_layers <= 0 or self.n_heads <= 0:
-            raise ValueError("invalid Qwen3-style block-diffusion dimensions")
         if min(self.tp_size, self.dp_size) <= 0:
             raise ValueError("parallel sizes must be positive")
         if self.tp_size * self.dp_size != self.world_size:
@@ -214,10 +212,16 @@ class DFlashQwen3Model(Qwen3Model):
         kv_caches: list[LayerCache],
         layer_synchronizer: LayerSynchronizer | None,
     ) -> torch.Tensor | None:
-        if len(kv_caches) != self.cfg.n_layers:
+        num_layers = len(self.layers)
+        if len(kv_caches) != num_layers:
             raise ValueError("draft KV cache layer count mismatch")
         if self._fused_kv_weight is None or self._k_norm_weights is None:
             raise RuntimeError("draft context KV buffers are not initialized")
+        cache_pairs = []
+        for layer_id, cache in enumerate(kv_caches):
+            if cache.key is None or cache.value is None:
+                raise RuntimeError(f"draft KV cache is missing for layer {layer_id}")
+            cache_pairs.append((cache.key, cache.value))
 
         projected_hidden = self.hidden_norm(self.fc(target_hidden))
         all_kv = F.linear(
@@ -227,21 +231,16 @@ class DFlashQwen3Model(Qwen3Model):
         )
         num_context = projected_hidden.size(0)
         num_kv_heads = self.layers[0].self_attn.num_kv_heads
-        all_kv = all_kv.view(
-            num_context,
-            self.cfg.n_layers,
-            2,
-            num_kv_heads,
-            self.cfg.head_dim,
-        ).permute(2, 1, 0, 3, 4)
+        head_dim = all_kv.size(-1) // (num_layers * 2 * num_kv_heads)
+        all_kv = all_kv.view(num_context, num_layers, 2, num_kv_heads, head_dim).permute(2, 1, 0, 3, 4)
         keys_fp32 = all_kv[0].float()
         variance = keys_fp32.pow(2).mean(dim=-1, keepdim=True)
         normalized = keys_fp32 * torch.rsqrt(variance + self.cfg.rms_norm_eps)
         keys = (normalized * self._k_norm_weights).to(all_kv.dtype)
         del keys_fp32, variance, normalized
 
-        flat_keys = keys.reshape(self.cfg.n_layers * num_context, num_kv_heads, self.cfg.head_dim)
-        repeated_positions = positions.to(torch.long).repeat(self.cfg.n_layers)
+        flat_keys = keys.flatten(0, 1)
+        repeated_positions = positions.to(torch.long).repeat(num_layers)
         cos_sin = self.rotary.cos_sin_cache.index_select(0, repeated_positions)
         cos_half, sin_half = cos_sin.chunk(2, dim=-1)
         cos = torch.cat((cos_half, cos_half), dim=-1).unsqueeze(1)
@@ -252,10 +251,7 @@ class DFlashQwen3Model(Qwen3Model):
         del keys, flat_keys, repeated_positions, cos_sin, cos_half, sin_half, cos, sin, first, second, rotated
         all_values = all_kv[1].contiguous()
 
-        for layer_id, cache in enumerate(kv_caches):
-            key_cache, value_cache = cache.key, cache.value
-            if key_cache is None or value_cache is None:
-                raise RuntimeError(f"draft KV cache is missing for layer {layer_id}")
+        for layer_id, (key_cache, value_cache) in enumerate(cache_pairs):
             reshape_paged_cache(
                 cache_slots,
                 all_keys[layer_id].contiguous(),

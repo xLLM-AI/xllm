@@ -154,8 +154,8 @@ void Qwen3_5AttentionImpl::rotary_emb_forward(
   mrope_cu_seq_lens_[1] = num_tokens;
 
   xllm::kernel::RotaryParams rotary_params;
-  rotary_params.sin = attn_metadata.mrope_sin;
-  rotary_params.cos = attn_metadata.mrope_cos;
+  rotary_params.sin = attn_metadata.mrope_cos_sin_.second;
+  rotary_params.cos = attn_metadata.mrope_cos_sin_.first;
   rotary_params.position_ids = std::nullopt;
   rotary_params.cu_query_lens = mrope_cu_seq_lens_;
   rotary_params.interleaved = false;

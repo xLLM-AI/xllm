@@ -47,19 +47,19 @@ class DenseDcpMetadataBuilder:
 
     def build(self, input_batch: InputBatch, metadata: AttentionMetadata) -> DenseDcpMetadata:
         slots = self._local_slots(input_batch, metadata)
-        query_ends, local_lengths, empty_rows, has_context = self._attention_inputs(input_batch, metadata)
+        q_cu_seq_lens, local_lengths, empty_rows, has_context = self._attention_inputs(input_batch, metadata)
         block_table = metadata.block_table
         if block_table is not None:
             block_table = block_table.to(torch.int32)
         return DenseDcpMetadata(
             local_slot_mapping=slots,
-            query_seq_ends=query_ends,
+            q_cu_seq_lens=q_cu_seq_lens,
             local_kv_lengths=local_lengths,
             empty_kv_shards=torch.tensor(empty_rows, dtype=torch.bool, device=slots.device).view(-1, 1),
             block_table=block_table,
             is_prefill=metadata.is_prefill,
             merge_current_chunk=metadata.is_chunked_prefill
-            or (not metadata.is_prefill and input_batch.num_tokens > len(query_ends)),
+            or (not metadata.is_prefill and input_batch.num_tokens >= len(q_cu_seq_lens)),
             has_context=has_context,
             has_local_context=any(local_lengths),
         )
@@ -71,15 +71,15 @@ class DenseDcpMetadataBuilder:
         capacity = input_batch.num_tokens_after_padding
         if query_width <= 0 or capacity % query_width or input_batch.num_tokens % query_width:
             raise ValueError("Dense DCP graph requires complete uniform query groups")
-        query_ends, _, _, _ = self._attention_inputs(input_batch, metadata)
-        if not query_ends or query_ends != list(range(query_width, input_batch.num_tokens + 1, query_width)):
+        q_cu_seq_lens, _, _, _ = self._attention_inputs(input_batch, metadata)
+        if len(q_cu_seq_lens) == 1 or q_cu_seq_lens != list(range(0, input_batch.num_tokens + 1, query_width)):
             raise ValueError("Dense DCP graph requires complete uniform query groups")
         source = self._local_slots(input_batch, metadata)
-        query_ends = list(range(query_width, capacity + 1, query_width))
+        q_cu_seq_lens = list(range(0, capacity + 1, query_width))
         return DenseDcpMetadata(
             local_slot_mapping=torch.full((capacity,), -1, dtype=source.dtype, device=source.device),
-            query_seq_ends=query_ends,
-            local_kv_lengths=[0] * len(query_ends),
+            q_cu_seq_lens=q_cu_seq_lens,
+            local_kv_lengths=[0] * (len(q_cu_seq_lens) - 1),
             empty_kv_shards=torch.ones((capacity, 1), dtype=torch.bool, device=source.device),
             # Reuse the runner-owned table; the execution adapter binds it in prepare().
             block_table=None,
@@ -110,7 +110,7 @@ class DenseDcpMetadataBuilder:
         target[input_batch.num_tokens :].fill_(-1)
         padding = target.numel() - input_batch.num_tokens
         persistent_metadata.local_kv_lengths[:] = local_lengths + [0] * (
-            len(persistent_metadata.query_seq_ends) - len(local_lengths)
+            len(persistent_metadata.q_cu_seq_lens) - 1 - len(local_lengths)
         )
         persistent_metadata.empty_kv_shards.copy_(
             torch.tensor(empty_rows + [True] * padding, dtype=torch.bool, device="cpu").view(-1, 1)
@@ -134,16 +134,16 @@ class DenseDcpMetadataBuilder:
                 if query_width <= 0 or num_tokens % query_width:
                     raise ValueError("Dense DCP dummy tokens must cover complete query groups")
                 query_lengths = [query_width] * (num_tokens // query_width)
-            query_ends = list(accumulate(query_lengths))
+            q_cu_seq_lens = list(accumulate(query_lengths, initial=0))
             global_lengths = [0] * len(query_lengths)
         else:
             query_lengths = list(input_batch.num_scheduled_tokens)
-            query_ends = list(accumulate(query_lengths))
+            q_cu_seq_lens = list(accumulate(query_lengths, initial=0))
             if is_pure_prefill:
                 if any(input_batch.num_computed_tokens):
                     raise RuntimeError("Dense DCP prefill with cached context requires chunked-prefill metadata")
                 # Pure prefill attends directly to this step's K/V, not the sharded cache.
-                return query_ends, [], [False] * input_batch.num_tokens, False
+                return q_cu_seq_lens, [], [False] * input_batch.num_tokens, False
             values = metadata.kv_seq_lens_host_values
             if values is None:
                 raise RuntimeError("Dense DCP requires upstream host KV lengths")
@@ -170,7 +170,7 @@ class DenseDcpMetadataBuilder:
             for length, query_length in zip(local_lengths, query_lengths, strict=True)
             for _ in range(query_length)
         ]
-        return query_ends, local_lengths, empty_rows, any(global_lengths)
+        return q_cu_seq_lens, local_lengths, empty_rows, any(global_lengths)
 
     def _local_slots(self, input_batch: InputBatch, metadata: AttentionMetadata) -> torch.Tensor:
         if not metadata.has_kv_shard:

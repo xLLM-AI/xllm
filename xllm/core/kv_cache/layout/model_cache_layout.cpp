@@ -87,7 +87,8 @@ std::optional<PagedCachePartition> make_paged_partition(
       packed_mla || quantized_kv ? CacheScalarType::INT8 : value_dtype;
   std::vector<CacheComponent> components;
   components.reserve(8);
-  if (model_args.enable_mla()) {
+  const bool is_mla = is_mla_model_type(model_args.model_type());
+  if (is_mla) {
     components.emplace_back(
         CacheComponent{CacheComponentRole::MLA_LATENT, kv_dtype, layers});
     if (model_args.qk_rope_head_dim() > 0) {
@@ -111,7 +112,7 @@ std::optional<PagedCachePartition> make_paged_partition(
   if (quantized_kv && !packed_mla) {
     components.emplace_back(CacheComponent{
         CacheComponentRole::KEY_SCALE, CacheScalarType::FLOAT32, layers});
-    if (!model_args.enable_mla() || model_args.qk_rope_head_dim() > 0) {
+    if (!is_mla || model_args.qk_rope_head_dim() > 0) {
       components.emplace_back(CacheComponent{
           CacheComponentRole::VALUE_SCALE, CacheScalarType::FLOAT32, layers});
     }
@@ -305,7 +306,7 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
       ssm_dtype_(args.linear_num_value_heads() > 0
                      ? resolve_ssm_dtype(args.mamba_ssm_dtype(), options.dtype)
                      : options.dtype),
-      enable_mla_(args.enable_mla()),
+      enable_mla_(is_mla_model_type(args.model_type())),
       linear_key_head_dim_(args.linear_key_head_dim()),
       linear_value_head_dim_(args.linear_value_head_dim()),
       block_size_(options.block_size),
@@ -314,7 +315,10 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
       n_local_linear_k_heads_(0),
       n_local_linear_v_heads_(0),
       index_head_dim_(args.index_head_dim()),
-      head_dim_(args.head_dim()),
+      head_dim_(args.head_dim() != 0 ? args.head_dim()
+                : args.qk_nope_head_dim() != 0
+                    ? args.qk_nope_head_dim() + args.qk_rope_head_dim()
+                    : args.hidden_size() / args.n_heads()),
       grouped_cache_(is_deepseek_v4_family(args.model_type())),
       grouped_kv_reuse_(args.model_type() == "deepseek_v41"),
       enable_linear_attention_(has_linear_attention_layers(args)),
@@ -381,7 +385,7 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
                  std::to_string(head_dim_) + ":" +
                  std::to_string(tensor_layout_context_.index_head_count);
   enable_mla_kv_cache_quant_ =
-      args.enable_mla() &&
+      enable_mla_ &&
       util::enable_mla_packed_c8(enable_kv_cache_quant_, args.model_type());
   if (geometry_only && options.mla_packed_c8) {
     enable_mla_kv_cache_quant_ = *options.mla_packed_c8;
@@ -394,10 +398,10 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
         << "Native FP8 KV requires local attention pages.";
     CHECK(options.dtype == torch::kBFloat16 ||
           options.dtype == torch::kFloat16);
-    CHECK(!args.enable_mla() && args.index_n_heads() == 0)
+    CHECK(!enable_mla_ && args.index_n_heads() == 0)
         << "Native CUDA KV formats require standard full attention.";
-    CHECK(args.head_dim() == 128 || args.head_dim() == 256);
-    CHECK_EQ(get_kv_cache_storage_head_dim(args), args.head_dim())
+    CHECK(head_dim_ == 128 || head_dim_ == 256);
+    CHECK_EQ(get_kv_cache_storage_head_dim(args), head_dim_)
         << "Native quantized KV does not support padded head dimensions.";
 #endif
   }
@@ -438,7 +442,6 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
     grouped_partitions_ = make_grouped_partitions(args, options, *this);
     const int64_t dtype_size =
         static_cast<int64_t>(torch::elementSize(options.dtype));
-    const int64_t head_dim = args.head_dim();
     const int64_t index_dim = std::max<int64_t>(args.index_head_dim(), 1);
     const bool v41 = args.model_type() == "deepseek_v41";
     const auto cache_policy = get_dsv4_cache_policy(options.dtype);
@@ -461,7 +464,7 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
       if (ratio == 128) {
         c128_layers = layers;
       }
-      int64_t bytes = block_size_ * head_dim * dtype_size;
+      int64_t bytes = block_size_ * head_dim_ * dtype_size;
       if (v41) {
         bytes += block_size_ * index_dim * dtype_size;
       } else if (ratio == 4) {
@@ -472,14 +475,14 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
       }
       grouped_block_bytes_.emplace(ratio, layers * bytes);
     }
-    const int64_t plain = block_size_ * head_dim * dtype_size;
+    const int64_t plain = block_size_ * head_dim_ * dtype_size;
     const int64_t window_bytes =
         v41 ? num_layers_ * plain +
-                  c2_layers * 2 * block_size_ * head_dim * sizeof(float)
+                  c2_layers * 2 * block_size_ * head_dim_ * sizeof(float)
             : num_layers_ * plain +
-                  c4_layers * block_size_ * (4 * head_dim + 4 * index_dim) *
+                  c4_layers * block_size_ * (4 * head_dim_ + 4 * index_dim) *
                       sizeof(float) +
-                  c128_layers * block_size_ * head_dim * sizeof(float) * 2;
+                  c128_layers * block_size_ * head_dim_ * sizeof(float) * 2;
     grouped_block_bytes_.emplace(-1, window_bytes);
     return;
   }
@@ -625,7 +628,7 @@ void ModelCacheLayout::initialize_costs(const ModelArgs& args,
       full_kv_dtype_ == CacheScalarType::FLOAT8_E4M3FN) {
     cache_dtype_size = 1;
   }
-  if (args.enable_mla()) {
+  if (enable_mla_) {
     if (enable_mla_kv_cache_quant_) {
       slot_size_ =
           mla_packed_c8_row_bytes(args.kv_lora_rank(), args.qk_rope_head_dim());
@@ -654,9 +657,8 @@ void ModelCacheLayout::initialize_costs(const ModelArgs& args,
                  n_local_kv_heads_;
   }
   if (enable_kv_cache_quant_ && !enable_mla_kv_cache_quant_) {
-    scale_slot_size_ = args.enable_mla()
-                           ? sizeof(float)
-                           : 2 * sizeof(float) * n_local_kv_heads_;
+    scale_slot_size_ =
+        enable_mla_ ? sizeof(float) : 2 * sizeof(float) * n_local_kv_heads_;
   }
   const bool qwen_target = is_qwen3_5_target_model_type(args.model_type());
   // On A2/A3, Qwen GDN prefill uses the checkpoint stride to select BF16

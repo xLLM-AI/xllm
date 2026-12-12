@@ -19,7 +19,6 @@ limitations under the License.
 #include <filesystem>
 #include <optional>
 #include <string>
-#include <string_view>
 
 namespace xllm {
 
@@ -41,7 +40,5 @@ std::string get_model_type(const std::filesystem::path& model_path,
 // checkpoints are recognized from their model_index.json / component layout,
 // every other checkpoint is mapped through ModelRegistry from its model type.
 std::string get_model_backend(const std::filesystem::path& model_path);
-
-bool should_enable_mla(std::string_view model_type, std::string_view backend);
 
 }  // namespace xllm

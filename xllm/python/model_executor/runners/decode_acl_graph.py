@@ -1068,9 +1068,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 dtype=torch.int32,
             ),
             q_cu_seq_lens=torch.arange(0, padded_batch_size + 1, query_width, dtype=torch.int32, device=device),
-            q_cu_seq_lens_host_values=list(
-                range(query_width if uses_request_page_layout else 0, padded_batch_size + 1, query_width)
-            ),
+            q_cu_seq_lens_host_values=list(range(0, padded_batch_size + 1, query_width)),
             q_seq_lens=torch.full((padded_num_kv_sequences,), query_width, dtype=torch.int32, device=device),
             q_seq_lens_host=(
                 torch.full((padded_num_kv_sequences,), query_width, dtype=torch.int32)
@@ -1105,7 +1103,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
             dp_execution_token_counts=(padded_batch_size,) * self.dp_size if self.dp_size > 1 else (),
             dp_is_decode=(1,) * self.dp_size if self.dp_size > 1 else (),
             is_dummy=not uses_request_page_layout and bool(getattr(metadata, "is_dummy", False)),
-            max_query_len=query_width,
             num_requests=padded_num_kv_sequences,
             is_causal=getattr(metadata, "is_causal", True),
             # One mask slot per padded row across all DP ranks. aclnnMegaMoe
@@ -1155,6 +1152,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         batch_size = input_ids.shape[0]
         padded_batch_size = entry.batch_size
         static_metadata = entry.static_metadata
+        query_width = padded_batch_size // static_metadata.num_requests
         if decode_metadata is None:
             block_table = cast("torch.Tensor", metadata.block_table)
             static_table = cast("torch.Tensor", static_metadata.block_table)
@@ -1180,10 +1178,10 @@ class DecodeAclGraphRunner(AclGraphRunner):
             static_table[sequence_count:].zero_()
             lengths = entry.kv_seq_lens_delta
             lengths[:sequence_count].copy_(kv_lens)
-            lengths[sequence_count:].fill_(static_metadata.max_query_len)
-            cast("list[int]", static_metadata.kv_seq_lens_host_values)[:] = kv_host + [
-                static_metadata.max_query_len
-            ] * (static_table.shape[0] - sequence_count)
+            lengths[sequence_count:].fill_(query_width)
+            cast("list[int]", static_metadata.kv_seq_lens_host_values)[:] = kv_host + [query_width] * (
+                static_table.shape[0] - sequence_count
+            )
             return
         static_metadata.is_dummy = bool(getattr(metadata, "is_dummy", False))
         dsa_positions = static_metadata.dsa_positions
@@ -1203,7 +1201,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
         block_table = decode_metadata.block_table
         num_requests = block_table.shape[0]
         padded_num_requests = entry.kv_seq_lens_delta.numel()
-        query_width = static_metadata.max_query_len
         full_table = static_metadata.shared_full_block_table
         full_slots = static_metadata.shared_full_slot_mapping
         if full_table is not None and full_slots is not None:
@@ -1432,13 +1429,13 @@ class DecodeAclGraphRunner(AclGraphRunner):
         max_kv_len = max(host_kv_lens)
         if max_kv_len > block_table.shape[1] * self._logical_page_size:
             return None
-        host_ends: Sequence[int] | None = getattr(metadata, "q_cu_seq_lens_host_values", None)
-        ends = range(query_width, token_count + 1, query_width)
-        if host_ends is None:
-            return None
-        if len(host_ends) == sequence_count + 1 and host_ends[0] == 0:
-            host_ends = host_ends[1:]
-        if len(host_ends) != sequence_count or not all(map(eq, host_ends, ends)):
+        q_cu_seq_lens: Sequence[int] | None = getattr(metadata, "q_cu_seq_lens_host_values", None)
+        expected_offsets = range(0, token_count + 1, query_width)
+        if (
+            q_cu_seq_lens is None
+            or len(q_cu_seq_lens) != len(expected_offsets)
+            or not all(map(eq, q_cu_seq_lens, expected_offsets))
+        ):
             return None
         padded_sequences = sequence_count
         if self.dp_size > 1:

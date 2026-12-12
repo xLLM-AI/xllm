@@ -20,10 +20,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from xllm_kernel.ops.attention.fia import FusedAttention
 
 pytest.importorskip("torch_npu", reason="Dense DCP backend tests import the NPU attention backend")
 
@@ -56,8 +58,6 @@ def _backend(rank: int = 1) -> DenseDcpAttentionBackend:
     backend = DenseDcpAttentionBackend(
         num_heads=2,
         num_kv_heads=1,
-        head_dim=8,
-        scale=0.25,
         device=torch.device("cpu"),
         dtype=torch.float16,
         dcp_group=_FakeDcpGroup(rank),
@@ -106,6 +106,7 @@ def _metadata(
         q_cu_host_values=None,
         q_cu_seq_lens=q_cu_seq_lens,
         q_seq_lens=(torch.tensor(query_lengths, dtype=torch.int32) if query_lengths is not None else None),
+        max_query_len=max(query_lengths) if query_lengths is not None else 1,
         is_prefill=is_prefill,
         is_chunked_prefill=is_chunked_prefill,
         is_mixed=is_mixed,
@@ -305,8 +306,8 @@ def test_chunked_prefill_merges_current_chunk_with_sharded_prefix() -> None:
             create=True,
         ) as reshape_cache,
         patch.object(
-            backend,
-            "_run_current_chunk_attention",
+            FusedAttention,
+            "__call__",
             return_value=(current_output, current_lse),
         ),
         patch.object(
@@ -319,8 +320,8 @@ def test_chunked_prefill_merges_current_chunk_with_sharded_prefix() -> None:
         backend.prepare(metadata)
         output = backend.execute(query, key, value, layer)
 
-    dcp_metadata = context.layer_shared_cache[DenseDcpMetadata]
-    assert dcp_metadata.query_seq_ends == [2, 5]
+    dcp_metadata = cast(DenseDcpMetadata, context.layer_shared_cache[DenseDcpMetadata])
+    assert dcp_metadata.q_cu_seq_lens == [0, 2, 5]
     assert dcp_metadata.local_kv_lengths == [0, 1]
     assert dcp_metadata.empty_kv_shards.flatten().tolist() == [True, True, False, False, False]
     assert reshape_cache.call_args.args[0] is local_slots
@@ -353,8 +354,8 @@ def test_mixed_batch_uses_chunked_prefill_metadata_contract() -> None:
         is_mixed=True,
     )
 
-    dcp_metadata = _context(backend, metadata).layer_shared_cache[DenseDcpMetadata]
-    assert dcp_metadata.query_seq_ends == [1, 3]
+    dcp_metadata = cast(DenseDcpMetadata, _context(backend, metadata).layer_shared_cache[DenseDcpMetadata])
+    assert dcp_metadata.q_cu_seq_lens == [0, 1, 3]
     assert dcp_metadata.local_kv_lengths == [1, 3]
 
 
@@ -390,7 +391,7 @@ def test_chunked_prefill_participates_when_prefix_is_remote_only() -> None:
             return_value=gathered_query,
         ),
         patch("xllm.python.attention.dense_dcp_backend.reshape_paged_cache", create=True),
-        patch.object(backend, "_fused_attention", return_value=(current_output, current_lse)) as current_attention,
+        patch.object(FusedAttention, "__call__", return_value=(current_output, current_lse)) as current_attention,
         patch.object(backend._fia, "run") as context_attention,
         _mock_dcp_exchange(merged) as (pack, combine, _),
     ):
@@ -579,15 +580,13 @@ def test_pure_prefill_uses_current_kv_even_if_upstream_supplies_a_block_table(wi
         forward_context(_context(backend, metadata)),
         patch("xllm.python.attention.dense_dcp_backend.start_all_gather") as gather,
         patch("xllm.python.attention.dense_dcp_backend.reshape_paged_cache", create=True),
-        patch.object(backend, "_fused_attention", return_value=(expected, None)) as fia,
+        patch.object(FusedAttention, "__call__", return_value=(expected, None)) as fia,
     ):
         backend.prepare(metadata)
         result = backend.execute(query, key, value, SimpleNamespace(causal=True, layer_id=0))
     gather.assert_not_called()
     assert fia.call_args.args[1].data_ptr() == key.data_ptr()
     assert "block_table" not in fia.call_args.kwargs
-    assert fia.call_args.kwargs["actual_seq_lengths_kv"] == [6]
-    assert fia.call_args.kwargs["num_heads"] == 2
     torch.testing.assert_close(result, expected.reshape(6, 16))
 
 

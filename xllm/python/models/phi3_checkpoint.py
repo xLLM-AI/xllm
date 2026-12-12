@@ -15,9 +15,6 @@
 """Shape and TP contracts for Phi-3's already fused checkpoint weights.
 
 Source matrices use [output, input] order: Q then K then V, or gate then up.
-The production Phi-3 loader and checkpoint tests share this contract. It does
-not validate attention semantics or support KV head replication. Unrelated
-manifest entries are allowed and are not checked.
 """
 
 from __future__ import annotations
@@ -61,10 +58,6 @@ class Phi3CheckpointConfig:
         if self.num_attention_heads % self.num_key_value_heads:
             raise ValueError("num_attention_heads must be divisible by num_key_value_heads")
 
-    @property
-    def head_dim(self) -> int:
-        return self.hidden_size // self.num_attention_heads
-
 
 def parse_phi3_config(config: Mapping[str, object]) -> Phi3CheckpointConfig:
     """Validate structural fields; absent/null KV heads default to query heads."""
@@ -81,14 +74,18 @@ def parse_phi3_config(config: Mapping[str, object]) -> Phi3CheckpointConfig:
         intermediate_size=_positive_int(config.get("intermediate_size"), "intermediate_size"),
         num_hidden_layers=_positive_int(config.get("num_hidden_layers"), "num_hidden_layers"),
     )
-    if "head_dim" in config and _positive_int(config["head_dim"], "head_dim") != dimensions.head_dim:
-        raise ValueError(f"head_dim must equal hidden_size / num_attention_heads ({dimensions.head_dim})")
+    head_dim = dimensions.hidden_size // heads
+    if (configured_width := config.get("head_dim")) is not None and _positive_int(
+        configured_width, "head_dim"
+    ) != head_dim:
+        raise ValueError(f"head_dim must equal hidden_size / num_attention_heads ({head_dim})")
     return dimensions
 
 
 def expected_phi3_shapes(config: Phi3CheckpointConfig) -> dict[str, tuple[int, int]]:
     """Return global checkpoint shapes for every QKV and gate-up weight."""
-    qkv_rows = (config.num_attention_heads + 2 * config.num_key_value_heads) * config.head_dim
+    head_dim = config.hidden_size // config.num_attention_heads
+    qkv_rows = config.hidden_size + 2 * config.num_key_value_heads * head_dim
     shapes = {}
     for layer in range(config.num_hidden_layers):
         prefix = f"model.layers.{layer}"
@@ -99,60 +96,9 @@ def expected_phi3_shapes(config: Phi3CheckpointConfig) -> dict[str, tuple[int, i
 
 def _group_sizes(config: Phi3CheckpointConfig, name: str) -> tuple[int, ...]:
     if name.endswith(".self_attn.qkv_proj.weight"):
-        kv_rows = config.num_key_value_heads * config.head_dim
+        kv_rows = config.num_key_value_heads * (config.hidden_size // config.num_attention_heads)
         return (config.hidden_size, kv_rows, kv_rows)
     return (config.intermediate_size, config.intermediate_size)
-
-
-def _fused_weight_shape(config: Phi3CheckpointConfig, name: str) -> tuple[int, int]:
-    match = re.fullmatch(r"model\.layers\.(0|[1-9][0-9]*)\.(self_attn\.qkv_proj|mlp\.gate_up_proj)\.weight", name)
-    if match is None or len(match[1]) > len(str(config.num_hidden_layers)) or int(match[1]) >= config.num_hidden_layers:
-        raise ValueError(f"{name}: unknown Phi-3 fused weight key")
-    return (sum(_group_sizes(config, name)), config.hidden_size)
-
-
-def _validate_tp(config: Phi3CheckpointConfig, name: str, tp_size: int) -> None:
-    _positive_int(tp_size, f"{name}: tp_size")
-    if name.endswith(".self_attn.qkv_proj.weight"):
-        dimensions = (
-            ("num_attention_heads", config.num_attention_heads),
-            ("num_key_value_heads", config.num_key_value_heads),
-        )
-    else:
-        dimensions = (("intermediate_size", config.intermediate_size),)
-    for field, value in dimensions:
-        if value % tp_size:
-            raise ValueError(f"{name}: {field}={value} must be divisible by tp_size={tp_size}")
-
-
-def validate_phi3_manifest(
-    config: Mapping[str, object], manifest: Mapping[str, object], *, tp_size: int = 1
-) -> Phi3CheckpointConfig:
-    """Validate config, all target manifest shapes, and evenly divisible TP.
-
-    Manifest entries have the form ``{full_weight_key: {"shape": [rows, cols]}}``.
-    Shape dimensions must be positive integers. Other descriptor fields (e.g.
-    safetensors dtype/data_offsets) and unrelated weights are not validated.
-    Raises ValueError with the complete target key for bad shapes or TP.
-    """
-    dimensions = parse_phi3_config(config)
-    if not isinstance(manifest, Mapping):
-        raise ValueError("manifest must be a JSON object mapping weight keys to descriptors")
-    for name, expected in expected_phi3_shapes(dimensions).items():
-        if name not in manifest:
-            raise ValueError(f"{name}: missing weight in manifest")
-        descriptor = manifest[name]
-        if not isinstance(descriptor, Mapping):
-            raise ValueError(f"{name}: descriptor must be an object with shape {list(expected)}")
-        shape = descriptor.get("shape")
-        if not isinstance(shape, (list, tuple)) or len(shape) != 2:
-            raise ValueError(f"{name}: expected shape {list(expected)}, got {shape!r}")
-        for dimension in shape:
-            _positive_int(dimension, f"{name}: shape dimension")
-        if tuple(shape) != expected:
-            raise ValueError(f"{name}: expected shape {list(expected)}, got {list(shape)}")
-        _validate_tp(dimensions, name, tp_size)
-    return dimensions
 
 
 def shard_phi3_fused_weight(
@@ -169,13 +115,27 @@ def shard_phi3_fused_weight(
     is contiguous and leaves the source unchanged. At TP=1 an already
     contiguous source is returned directly, avoiding a full-weight copy.
     """
-    expected_shape = _fused_weight_shape(config, name)
+    match = re.fullmatch(r"model\.layers\.(0|[1-9][0-9]*)\.(self_attn\.qkv_proj|mlp\.gate_up_proj)\.weight", name)
+    if match is None or len(match[1]) > len(str(config.num_hidden_layers)) or int(match[1]) >= config.num_hidden_layers:
+        raise ValueError(f"{name}: unknown Phi-3 fused weight key")
+    group_sizes = _group_sizes(config, name)
+    expected_shape = (sum(group_sizes), config.hidden_size)
     if tuple(weight.shape) != expected_shape:
         raise ValueError(f"{name}: expected shape {list(expected_shape)}, got {list(weight.shape)}")
-    _validate_tp(config, name, tp_size)
+    _positive_int(tp_size, f"{name}: tp_size")
+    if match[2] == "self_attn.qkv_proj":
+        dimensions = (
+            ("num_attention_heads", config.num_attention_heads),
+            ("num_key_value_heads", config.num_key_value_heads),
+        )
+    else:
+        dimensions = (("intermediate_size", config.intermediate_size),)
+    for field, value in dimensions:
+        if value % tp_size:
+            raise ValueError(f"{name}: {field}={value} must be divisible by tp_size={tp_size}")
     if isinstance(tp_rank, bool) or not isinstance(tp_rank, int) or not 0 <= tp_rank < tp_size:
         raise ValueError(f"{name}: tp_rank must be an integer in [0, {tp_size}), got {tp_rank!r}")
     if tp_size == 1:
         return weight.contiguous()
-    groups = weight.split(_group_sizes(config, name), dim=0)
+    groups = weight.split(group_sizes, dim=0)
     return torch.cat([shard_tensor(group, 0, tp_rank, tp_size, name=name, contiguous=False) for group in groups], dim=0)

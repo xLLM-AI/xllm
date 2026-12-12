@@ -109,9 +109,6 @@ REGISTER_MODEL_ARGS(qwen2, [&] {
   LOAD_SLIDING_WINDOW(args->max_position_embeddings());
   LOAD_ARG_OR(max_window_layers, "max_window_layers", 28);
 
-  LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {
-    return args->hidden_size() / args->n_heads();
-  });
 
   SET_ARG(stop_token_ids, std::unordered_set<int32_t>({args->eos_token_id()}));
 });

@@ -20,91 +20,58 @@ limitations under the License.
 
 namespace xllm::kernel::npu {
 
-namespace {
-
-auto get_valid_tensor = [](const c10::optional<at::Tensor>& tensor_opt,
-                           at::Device device) {
-  return tensor_opt.has_value()
-             ? tensor_opt
-             : torch::empty({0}, torch::dtype(torch::kInt32).device(device));
-};
-
-}  // namespace
-
 at::Tensor sparse_attn_sharedkv_metadata(
     int64_t num_heads_q,
-    int64_t num_heads_kv,
-    int64_t head_dim,
-    const c10::optional<at::Tensor>& cu_seqlens_q,
+    const at::Tensor& cu_seqlens_q,
     const c10::optional<at::Tensor>& cu_seqlens_ori_kv,
-    const c10::optional<at::Tensor>& cu_seqlens_cmp_kv,
-    const c10::optional<at::Tensor>& seqused_q,
-    const c10::optional<at::Tensor>& seqused_kv,
-    int64_t batch_size,
-    int64_t max_seqlen_q,
-    int64_t max_seqlen_kv,
-    int64_t ori_topk,
-    int64_t cmp_topk,
+    const at::Tensor& seqused_kv,
+    int64_t sliding_window,
     int64_t cmp_ratio,
-    int64_t ori_mask_mode,
-    int64_t cmp_mask_mode,
-    int64_t ori_win_left,
-    int64_t ori_win_right,
-    c10::string_view layout_q,
-    c10::string_view layout_kv,
-    bool has_ori_kv,
-    bool has_cmp_kv) {
-  at::Device output_device(std::string("npu"));
-  if (cu_seqlens_q.has_value()) {
-    output_device = cu_seqlens_q.value().device();
-  } else if (cu_seqlens_ori_kv.has_value()) {
-    output_device = cu_seqlens_ori_kv.value().device();
-  } else if (cu_seqlens_cmp_kv.has_value()) {
-    output_device = cu_seqlens_cmp_kv.value().device();
-  } else if (seqused_q.has_value()) {
-    output_device = seqused_q.value().device();
-  } else if (seqused_kv.has_value()) {
-    output_device = seqused_kv.value().device();
-  }
+    int64_t cmp_topk) {
+  const auto output_device = seqused_kv.device();
+  const auto options =
+      torch::dtype(/*dtype=*/torch::kInt32).device(output_device);
+  const auto empty = torch::empty(/*size=*/{0}, options);
+  auto output = torch::zeros({kDsaMetadataBufferElements}, options);
+  const auto& cu_seqlens_ori_kv_val =
+      cu_seqlens_ori_kv ? *cu_seqlens_ori_kv : empty;
 
-  at::Tensor output =
-      torch::zeros({kDsaMetadataBufferElements},
-                   torch::dtype(torch::kInt32).device(output_device));
-  auto cu_seqlens_q_val = get_valid_tensor(cu_seqlens_q, output_device);
-  auto cu_seqlens_ori_kv_val =
-      get_valid_tensor(cu_seqlens_ori_kv, output_device);
-  auto cu_seqlens_cmp_kv_val =
-      get_valid_tensor(cu_seqlens_cmp_kv, output_device);
-  auto seqused_q_val = get_valid_tensor(seqused_q, output_device);
-  auto seqused_kv_val = get_valid_tensor(seqused_kv, output_device);
+  char tnd[] = "TND";
+  char pa_nd[] = "PA_ND";
 
-  // convert str
-  std::string layout_q_str = std::string(layout_q);
-  std::string layout_kv_str = std::string(layout_kv);
-  char* layout_q_ptr = const_cast<char*>(layout_q_str.c_str());
-  char* layout_kv_ptr = const_cast<char*>(layout_kv_str.c_str());
-
+  const int64_t num_heads_kv = 1;
+  const int64_t head_dim = 512;
+  const int64_t batch_size = std::max<int64_t>(seqused_kv.numel(), /*b=*/1);
+  const int64_t max_seqlen_kv = 0;
+  const int64_t window_left = sliding_window - 1;
+  const int64_t ori_topk = 0;
+  const bool has_ori_kv = true;
+  const bool has_cmp_kv = cmp_ratio > 1;
+  constexpr int64_t max_query_len = 0;
+  constexpr int64_t ori_mask_mode = 4;
+  constexpr int64_t cmp_mask_mode = 3;
+  constexpr int64_t window_right = 0;
   EXEC_NPU_CMD(aclnnXllmKernelSparseAttnSharedkvMetadata,
-               cu_seqlens_q_val,
+               cu_seqlens_q,
                cu_seqlens_ori_kv_val,
-               cu_seqlens_cmp_kv_val,
-               seqused_q_val,
-               seqused_kv_val,
+               /*cu_seqlens_cmp_kv=*/empty,
+               /*seqused_q=*/empty,
+               seqused_kv,
                num_heads_q,
                num_heads_kv,
                head_dim,
                batch_size,
-               max_seqlen_q,
+               max_query_len,
                max_seqlen_kv,
                ori_topk,
                cmp_topk,
                cmp_ratio,
                ori_mask_mode,
                cmp_mask_mode,
-               ori_win_left,
-               ori_win_right,
-               layout_q_ptr,
-               layout_kv_ptr,
+               window_left,
+               window_right,
+               tnd,
+               pa_nd,
                has_ori_kv,
                has_cmp_kv,
                output);

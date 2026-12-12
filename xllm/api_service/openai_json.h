@@ -26,7 +26,7 @@ limitations under the License.
 
 namespace xllm {
 class Options;
-class ModelArgs;
+struct ModelArgs;
 }  // namespace xllm
 
 namespace xllm::api_service {

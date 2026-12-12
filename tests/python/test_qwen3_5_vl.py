@@ -120,7 +120,6 @@ def _unfused_attention(attention_cls: type[Qwen3_5Attention], interleaved: bool,
         rope_scaling_mrope_interleaved=interleaved,
     )
     rotary = PartialRotaryEmbedding(
-        32,
         8,
         32,
         10000.0,
@@ -305,7 +304,6 @@ def test_shared_vision_weight_loading(deepstack_indexes: list[int], tp_size: int
 @pytest.mark.parametrize("interleaved,axes", [(True, [0, 1, 2, 0, 1, 2]), (False, [0, 0, 1, 1, 2, 2])])
 def test_partial_mrope_matches_axis_frequency_reference(interleaved: bool, axes: list[int]) -> None:
     rotary = PartialRotaryEmbedding(
-        16,
         12,
         32,
         10000.0,

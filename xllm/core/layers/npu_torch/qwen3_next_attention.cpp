@@ -17,26 +17,15 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include <string>
 #include <tuple>
 #include <vector>
 
 #include "common/flash_comm1_context.h"
+#include "core/framework/model/model_type.h"
 #include "core/platform/platform.h"
 
 namespace xllm {
 namespace layer {
-
-bool is_qwen3_5_model_type(const std::string& model_type) {
-  return model_type == "qwen3_5" || model_type == "qwen3_5_text" ||
-         model_type == "qwen3_5_moe" || model_type == "qwen3_5_moe_text" ||
-         model_type == "qwen3_5_mtp" || model_type == "qwen3_5_moe_mtp";
-}
-
-bool should_enable_qwen3_5_fia_decode(const std::string& model_type,
-                                      bool enable_fia_decode) {
-  return enable_fia_decode && is_qwen3_5_model_type(model_type);
-}
 
 Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(const ModelContext& context,
                                                int32_t layer_id) {
@@ -47,45 +36,46 @@ Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(const ModelContext& context,
   const int64_t tp_size = parallel_args.tp_group_->world_size();
   const int64_t total_num_heads = args.n_heads();
   const int64_t total_num_kv_heads = args.n_kv_heads().value_or(args.n_heads());
-  layer_id_ = layer_id;
-  rank_ = parallel_args.tp_group_->rank();
   CHECK(total_num_heads % tp_size == 0);
   num_heads_ = total_num_heads / tp_size;
 
+  int64_t num_kv_head_replicas;
   if (total_num_kv_heads >= tp_size) {
     CHECK(total_num_kv_heads % tp_size == 0);
     num_kv_heads_ = total_num_kv_heads / tp_size;
-    num_kv_head_replicas_ = 1;
+    num_kv_head_replicas = 1;
   } else {
     CHECK(tp_size % total_num_kv_heads == 0);
     num_kv_heads_ = 1;
-    num_kv_head_replicas_ = tp_size / total_num_kv_heads;
+    num_kv_head_replicas = tp_size / total_num_kv_heads;
   }
   if (parallel_args.dcp_group_ != nullptr) {
     CHECK(!Platform::is_ascend950())
         << "Qwen3.5 DCP is not supported on Ascend950 because its TND "
            "attention fallback does not return softmax LSE";
     const int32_t dcp_size = parallel_args.dcp_group_->world_size();
-    CHECK_EQ(num_kv_head_replicas_ % dcp_size, 0)
+    CHECK_EQ(num_kv_head_replicas % dcp_size, 0)
         << "Qwen DCP requires dcp_size to divide the replicated KV-head group "
         << "(dcp_size=" << dcp_size << ", tp_size=" << tp_size
         << ", total_num_kv_heads=" << total_num_kv_heads
-        << ", num_kv_head_replicas=" << num_kv_head_replicas_ << ")";
+        << ", num_kv_head_replicas=" << num_kv_head_replicas << ")";
   }
 
-  head_dim_ = args.head_dim();
-  q_size_ = num_heads_ * head_dim_;
-  kv_size_ = num_kv_heads_ * head_dim_;
-  scaling_ = 1.0f / std::sqrt(static_cast<float>(head_dim_));
+  const int64_t head_dim = args.head_dim() != 0
+                               ? args.head_dim()
+                               : args.hidden_size() / total_num_heads;
+  q_size_ = num_heads_ * head_dim;
+  kv_size_ = num_kv_heads_ * head_dim;
+
   attn_output_gate_ = args.attn_output_gate();
   // 1. QKV linear
   qkv_proj_ = register_module(
       "qkv_proj",
       QKVParallelLinear(args.hidden_size(),
-                        attn_output_gate_ ? num_heads_ * 2 : num_heads_,
+                        attn_output_gate_ ? 2 * num_heads_ : num_heads_,
                         num_kv_heads_,
-                        args.head_dim(),
-                        num_kv_head_replicas_,
+                        head_dim,
+                        num_kv_head_replicas,
                         /*bias=*/args.attention_bias(),
                         /*gather_output=*/false,
                         parallel_args,
@@ -94,7 +84,7 @@ Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(const ModelContext& context,
 
   // 2. O proj
   o_proj_ = register_module("o_proj",
-                            RowParallelLinear(total_num_heads * head_dim_,
+                            RowParallelLinear(total_num_heads * head_dim,
                                               args.hidden_size(),
                                               /*bias=*/false,
                                               /*input_is_parallelized=*/true,
@@ -105,52 +95,52 @@ Qwen3NextAttentionImpl::Qwen3NextAttentionImpl(const ModelContext& context,
 
   // 3. Q norm
   q_norm_ = register_module(
-      "q_norm", Qwen3NextRMSNorm(head_dim_, args.rms_norm_eps(), options));
+      /*name=*/"q_norm",
+      Qwen3NextRMSNorm(head_dim, args.rms_norm_eps(), options));
 
   // 4. K norm
   k_norm_ = register_module(
-      "k_norm", Qwen3NextRMSNorm(head_dim_, args.rms_norm_eps(), options));
+      /*name=*/"k_norm",
+      Qwen3NextRMSNorm(head_dim, args.rms_norm_eps(), options));
 
   // 5. Rotary embedding
   const int rotary_dim =
-      static_cast<int>(head_dim_ * args.partial_rotary_factor());
+      static_cast<int>(head_dim * args.partial_rotary_factor());
   rotary_emb_ =
       register_module("rotary_emb",
                       PartialRotaryEmbedding(rotary_dim,
                                              args.max_position_embeddings(),
                                              args.rope_theta(),
-                                             head_dim_,
+                                             head_dim,
                                              true,
                                              false,
                                              options));
 
-  // 6. Attention
-  attn_ = register_module(
-      "attn",
-      Attention(num_heads_,
-                head_dim_,
-                scaling_,
-                num_kv_heads_,
-                /*enable_fia_decode=*/
-                should_enable_qwen3_5_fia_decode(args.model_type(),
-                                                 context.enable_fia_decode()),
-                /*dcp_group=*/parallel_args.dcp_group_));
+  const auto& model_type = args.model_type();
+  const bool enable_fia_decode = context.enable_fia_decode() &&
+                                 (is_qwen3_5_target_model_type(model_type) ||
+                                  is_qwen3_5_mtp_model_type(model_type));
+  attn_ = register_module(/*name=*/"attn",
+                          Attention(num_heads_,
+                                    num_kv_heads_,
+                                    enable_fia_decode,
+                                    /*dcp_group=*/parallel_args.dcp_group_));
 
   // 7. Fused split_qkv_rmsnorm_mrope kernel setup
-  rotary_dim_ = static_cast<int64_t>(head_dim_ * args.partial_rotary_factor());
   rms_norm_eps_ = args.rms_norm_eps();
-  mrope_section_ = args.rope_scaling_mrope_section();
-  is_interleaved_ = args.rope_scaling_mrope_interleaved();
+  const auto& mrope_section = args.rope_scaling_mrope_section();
   use_fused_qkv_ = false;
-  if (attn_output_gate_ && !mrope_section_.empty() &&
-      mrope_section_.size() == 3 && rotary_dim_ > 0 &&
+  if (attn_output_gate_ && mrope_section.size() == 3 && rotary_dim > 0 &&
       xllm::kernel::has_split_qkv_rmsnorm_mrope_specialization(
-          num_heads_, num_kv_heads_, head_dim_)) {
+          num_heads_, num_kv_heads_, head_dim)) {
     mrope_gather_pattern_ =
         xllm::kernel::build_split_qkv_rmsnorm_mrope_gather_pattern(
-            rotary_dim_, mrope_section_, is_interleaved_, options.device());
+            rotary_dim,
+            mrope_section,
+            args.rope_scaling_mrope_interleaved(),
+            options.device());
     use_fused_qkv_ = true;
-    LOG(INFO) << "Qwen3NextAttention layer " << layer_id_
+    LOG(INFO) << "Qwen3NextAttention layer " << layer_id
               << ": using fused split_qkv_rmsnorm_mrope kernel";
   }
 }
@@ -195,7 +185,6 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
     params.eps = rms_norm_eps_;
     params.num_q_heads = num_heads_;
     params.num_kv_heads = num_kv_heads_;
-    params.head_size = head_dim_;
 
     auto [q, k, v, gate] = xllm::kernel::split_qkv_rmsnorm_mrope(params);
 
@@ -203,8 +192,7 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
     auto k_flat = k.view({T, kv_size_});
     auto v_flat = v.view({T, kv_size_});
 
-    auto out = std::get<0>(
-        attn_->forward(attn_metadata, q_flat, k_flat, v_flat, kv_cache));
+    auto out = attn_->forward(attn_metadata, q_flat, k_flat, v_flat, kv_cache);
     out = out * torch::sigmoid(gate.view({T, q_size_}));
 
     if (fc1_ctx && is_sequence_sharded(*fc1_ctx)) {
@@ -229,13 +217,14 @@ torch::Tensor Qwen3NextAttentionImpl::forward(
   }
 
   const int64_t T = q.size(0);
-  auto q_3d = q.view({T, num_heads_, head_dim_});
+  const int64_t head_dim = q_size_ / num_heads_;
+  auto q_3d = q.view({T, num_heads_, head_dim});
   q = std::get<0>(q_norm_->forward(q_3d)).view({T, q_size_});
-  auto k_3d = k.view({T, num_kv_heads_, head_dim_});
+  auto k_3d = k.view({T, num_kv_heads_, head_dim});
   k = std::get<0>(k_norm_->forward(k_3d)).view({T, kv_size_});
 
   rotary_emb_->forward(positions, q, k);
-  auto out = std::get<0>(attn_->forward(attn_metadata, q, k, v, kv_cache));
+  auto out = attn_->forward(attn_metadata, q, k, v, kv_cache);
 
   if (attn_output_gate_) {
     out = out * torch::sigmoid(gate);
@@ -257,9 +246,10 @@ void Qwen3NextAttentionImpl::load_state_dict(const StateDict& state_dict) {
     auto w = qkv_proj_->weight();
     auto qg_rows = w.slice(0, 0, q_size_ * 2);
     const int64_t hidden = w.size(1);
-    auto qg_3d = qg_rows.view({num_heads_, 2 * head_dim_, hidden});
-    auto q_part = qg_3d.slice(1, 0, head_dim_);
-    auto g_part = qg_3d.slice(1, head_dim_, 2 * head_dim_);
+    const int64_t head_dim = q_size_ / num_heads_;
+    auto qg_3d = qg_rows.view({num_heads_, 2 * head_dim, hidden});
+    auto q_part = qg_3d.slice(/*dim=*/1, /*start=*/0, head_dim);
+    auto g_part = qg_3d.slice(/*dim=*/1, head_dim, 2 * head_dim);
     auto reordered = torch::cat(
         {q_part.reshape({q_size_, hidden}), g_part.reshape({q_size_, hidden})},
         0);
@@ -269,14 +259,14 @@ void Qwen3NextAttentionImpl::load_state_dict(const StateDict& state_dict) {
     // These are per-channel (per output row) tensors that must match the
     // reordered weight layout for correct dequantization.
     const int64_t qg_size = q_size_ * 2;
-    auto reorder_per_channel = [this, qg_size](torch::Tensor tensor) {
+    auto reorder_per_channel = [this, qg_size, head_dim](torch::Tensor tensor) {
       if (!tensor.defined() || tensor.numel() == 0) {
         return;
       }
       auto qg_part = tensor.slice(0, 0, qg_size);
-      auto qg_2d = qg_part.view({num_heads_, 2 * head_dim_});
-      auto q_scale = qg_2d.slice(1, 0, head_dim_);
-      auto g_scale = qg_2d.slice(1, head_dim_, 2 * head_dim_);
+      auto qg_2d = qg_part.view({num_heads_, 2 * head_dim});
+      auto q_scale = qg_2d.slice(/*dim=*/1, /*start=*/0, head_dim);
+      auto g_scale = qg_2d.slice(/*dim=*/1, head_dim, 2 * head_dim);
       auto reordered_scale = torch::cat(
           {q_scale.reshape({q_size_}), g_scale.reshape({q_size_})}, 0);
       qg_part.copy_(reordered_scale);

@@ -23,7 +23,7 @@ limitations under the License.
 #include "core/framework/tokenizer/tokenizer_args.h"
 
 namespace xllm {
-class ModelArgs;
+struct ModelArgs;
 class Tokenizer;
 class MMInput;
 class MMData;

@@ -26,9 +26,11 @@ import pytest
 import torch
 
 from tests.python.model_config_test_utils import split_parallel_config
+from xllm.python.attention.csa_attention import DsaAttentionBackend
 from xllm.python.distributed import collectives
 from xllm.python.layers import moe_parallel
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
+from xllm.python.model_executor.runners.eager import EagerRunner
 from xllm.python.models import deepseek_v4, deepseek_v32
 from xllm.python.models.deepseek_v4 import (
     DeepseekV4Config,
@@ -317,6 +319,63 @@ def test_dense_mlp_uses_native_aware_tp_reduce(monkeypatch) -> None:
     tp_reduce.assert_called_once()
 
 
+def test_idle_dp_rank_runs_moe_without_preparing_or_running_attention(monkeypatch: pytest.MonkeyPatch) -> None:
+    device = torch.device("cpu")
+    cfg = DeepseekV4Config.from_dict(
+        *split_parallel_config(
+            {
+                **_DSV4_CONFIG,
+                "hidden_size": 16,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "head_dim": 8,
+                "q_lora_rank": 8,
+                "qk_rope_head_dim": 4,
+                "o_lora_rank": 8,
+                "o_groups": 1,
+                "compress_ratios": [1],
+                "max_position_embeddings": 16,
+                "vocab_size": 16,
+                "n_routed_experts": 2,
+                "n_activated_experts": 1,
+                "moe_intermediate_size": 16,
+                "dtype": torch.float32,
+            }
+        )
+    )
+    model = DeepseekV4Model(cfg, device)
+    layer = model.layers[0]
+    layer.self_attn.forward = MagicMock(side_effect=AssertionError("idle attention"))
+    layer.mlp.forward = MagicMock(side_effect=lambda hidden, _ids: hidden)
+    layer.hc.hc_pre = lambda hidden, *_weights: (hidden[:, 0], None, None)
+    layer.hc.hc_post = lambda _output, residual, *_weights: residual
+    layer.post_attention_layernorm = torch.nn.Identity()
+    model.norm = torch.nn.Identity()
+    backend = DsaAttentionBackend(
+        compress_ratios=cfg.compress_ratios,
+        sliding_window=cfg.sliding_window,
+        n_layers=cfg.n_layers,
+        num_heads=cfg.n_heads,
+        index_topk=cfg.index_topk,
+        index_n_heads=cfg.index_n_heads,
+        index_head_dim=cfg.index_head_dim,
+        device=device,
+        dtype=cfg.dtype,
+    )
+    build_dsa = MagicMock(side_effect=AssertionError("idle DSA preparation"))
+    monkeypatch.setattr(backend, "_build_dsa_metadata_for_forward", build_dsa)
+    ids = torch.ones(1, dtype=torch.int64)
+    runner = EagerRunner(model, backend, device)
+
+    output = runner.execute(
+        ids, torch.zeros_like(ids), SimpleNamespace(num_requests=0, is_dummy=True, dsa_graph_mode=False)
+    )
+
+    assert output.shape == (1, cfg.hidden_size)
+    layer.mlp.forward.assert_called_once()
+    build_dsa.assert_not_called()
+
+
 def _capture_test_model(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -359,7 +418,7 @@ def _capture_test_model(
     monkeypatch.setattr(
         deepseek_v4,
         "get_forward_context",
-        lambda: SimpleNamespace(attention_backend=backend, metadata=metadata),
+        lambda: ForwardContext(backend, torch.device("cpu"), metadata, []),
     )
     model = DeepseekV4Model.__new__(DeepseekV4Model)
     torch.nn.Module.__init__(model)

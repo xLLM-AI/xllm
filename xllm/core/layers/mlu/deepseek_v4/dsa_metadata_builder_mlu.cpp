@@ -538,7 +538,7 @@ void DSAMetadataBuilderMlu::build_seq_lengths(
                                batch_size,
                                "q_seq_lens");
   kv_lens_vec = seq_lens_to_vec(attn_metadata.kv_seq_lens,
-                                attn_metadata.kv_seq_lens_vec,
+                                attn_metadata.kv_seq_lens_vec(),
                                 batch_size,
                                 "kv_seq_lens");
 

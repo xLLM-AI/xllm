@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "core/common/constants.h"
 #include "core/common/metrics.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/model/seq_lens.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
@@ -157,7 +158,7 @@ DcuGraphPersistentParam::update_prefill_metadata(const torch::Tensor& tokens,
     attn_metadata->slot_mapping = new_cache_slots(padded_num_tokens);
   }
   if (params.attention.device.block_tables.defined() &&
-      (!attn_metadata->is_prefill() || args_.enable_mla())) {
+      (!attn_metadata->is_prefill() || is_mla_model_type(args_.model_type()))) {
     attn_metadata->block_table =
         block_tables(params.attention.device.block_tables.size(/*dim=*/0));
   }
@@ -345,31 +346,20 @@ ModelParams DcuGraphPersistentParam::init_decode_params(
         input_embeds_.slice(0, 0, padded_num_tokens);
   }
 
-  auto attn_metadata = std::make_shared<layer::AttentionMetadata>();
-  attn_metadata->q_cu_seq_lens =
-      q_seq_lens_.slice(/*dim=*/0, /*start=*/0, /*end=*/padded_requests + 1);
-  attn_metadata->kv_cu_seq_lens =
-      kv_seq_lens_.slice(/*dim=*/0, /*start=*/0, /*end=*/padded_requests + 1);
-  attn_metadata->qo_indptr = attn_metadata->q_cu_seq_lens;
+  auto attn_metadata = std::make_shared<layer::AttentionMetadata>(
+      params.attention.host,
+      q_seq_lens_.slice(/*dim=*/0, /*start=*/0, /*end=*/padded_requests + 1),
+      kv_seq_lens_.slice(/*dim=*/0, /*start=*/0, /*end=*/padded_requests + 1),
+      graph_max_seq_len > 0 ? graph_max_seq_len
+                            : args_.max_position_embeddings());
   attn_metadata->q_seq_lens = decode_params.attention.device.q_seq_lens;
   attn_metadata->kv_seq_lens = decode_params.attention.device.kv_seq_lens;
   attn_metadata->block_table = decode_params.attention.device.block_tables;
   attn_metadata->slot_mapping = decode_params.attention.device.new_cache_slots;
-  attn_metadata->set_query_lengths(params.attention.host.q_seq_lens);
-  attn_metadata->max_seq_len = graph_max_seq_len > 0
-                                   ? graph_max_seq_len
-                                   : args_.max_position_embeddings();
   attn_metadata->compute_dtype = "float";
   attn_metadata->is_dummy = (params.meta.q_max_seq_len == 0);
   attn_metadata->is_causal = params.attention.host.is_causal;
   attn_metadata->enable_cuda_graph = true;
-
-  if (!params.attention.host.kv_seq_lens.empty()) {
-    attn_metadata->total_kv_len =
-        std::accumulate(params.attention.host.kv_seq_lens.begin(),
-                        params.attention.host.kv_seq_lens.end(),
-                        int64_t{0});
-  }
 
   decode_params.attn_metadata = attn_metadata;
   return decode_params;

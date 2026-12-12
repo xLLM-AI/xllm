@@ -74,9 +74,10 @@ inline bool is_mla_model_type(std::string_view model_type) {
       "glm4_moe_lite",
       "glm_moe_dsa",  // glm5 model type
       "glm_moe_dsa_mtp",
-      "glm5_dspark",    // Dense MLA DSpark draft; no sparse indexer.
-      "glm5_next",      // GLM-5.3-Flash (absorbed MLA, NoPE, kv_lora=512)
-      "glm5_3_flash",   // GLM-5.3-Flash public alias
+      "glm5_dspark",   // Dense MLA DSpark draft; no sparse indexer.
+      "glm5_next",     // GLM-5.3-Flash (absorbed MLA, NoPE, kv_lora=512)
+      "glm5_3_flash",  // GLM-5.3-Flash public alias
+      "glm5_next_text",
       "glm5_next_mtp",  // GLM-5.3-Flash MTP draft (same absorbed-MLA attention)
   };
   return kMlaModelTypeSet.contains(model_type);

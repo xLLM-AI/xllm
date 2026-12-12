@@ -13,6 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cmath>
+
 #include "mlu_ops_api.h"
 
 namespace xllm::kernel::mlu {
@@ -200,7 +202,6 @@ void masked_indexer_select_paged_kv(
     const bool is_prefill,
     const int64_t index_topk,
     const int64_t kv_cache_block_size,
-    const double softmax_scale,
     const std::optional<torch::Tensor>& q_scale,
     const std::optional<torch::Tensor>& k_scale_cache,
     const torch::Tensor& sparse_block_table,
@@ -208,8 +209,9 @@ void masked_indexer_select_paged_kv(
     bool is_score_float,
     int64_t compress_ratio,
     const std::optional<torch::Tensor>& kv_cache_block_table_offset) {
-  // add one redundant dimension for future extension
-  torch::Tensor weights_extended = weights.unsqueeze(-1);
+  const float softmax_scale =
+      1.0 / std::sqrt(query.size(/*dim=*/-1) * query.size(/*dim=*/-2));
+  const auto weights_extended = weights.unsqueeze(/*dim=*/-1);
   tmo::torch_api::masked_indexer_select_paged_kv(query,
                                                  k_cache,
                                                  weights_extended,

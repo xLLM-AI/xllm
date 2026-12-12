@@ -203,7 +203,6 @@ inline bool load_model_args(const JsonReader& json, ModelArgs* args) {
   LOAD_ARG_OR(mm_image_merge_size, "vision_config.spatial_merge_size", 2);
 
   // Computed / convention parameters
-  SET_ARG(head_dim, args->qk_nope_head_dim() + args->qk_rope_head_dim());
   SET_ARG(rope_scaling_rope_type, "default");
   SET_ARG(stop_token_ids,
           std::unordered_set<int32_t>(args->eos_token_id_vec().begin(),

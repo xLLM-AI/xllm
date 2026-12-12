@@ -75,7 +75,6 @@ REGISTER_MODEL_ARGS(qwen3_next, [&] {
   LOAD_ARG_OR(bos_token_id, "bos_token_id", 151643);
   LOAD_ARG_OR(decoder_sparse_step, "decoder_sparse_step", 1);
   LOAD_ARG_OR(eos_token_id, "eos_token_id", 151645);
-  LOAD_ARG_OR(head_dim, "head_dim", 256);
   LOAD_ARG_OR(hidden_act, "hidden_act", "silu");
   LOAD_ARG_OR(hidden_size, "hidden_size", 2048);
   LOAD_ARG_OR(initializer_range, "initializer_range", 0.02f);
@@ -85,6 +84,7 @@ REGISTER_MODEL_ARGS(qwen3_next, [&] {
   LOAD_ARG_OR(moe_intermediate_size, "moe_intermediate_size", 512);
   LOAD_ARG_OR(norm_topk_prob, "norm_topk_prob", true);
   LOAD_ARG_OR(n_heads, "num_attention_heads", 16);
+  LOAD_ARG_OR_FUNC(head_dim, /*json_name=*/"head_dim", [&] { return 256; });
   LOAD_ARG_OR(num_experts, "num_experts", 512);
   LOAD_ARG_OR(num_experts_per_tok, "num_experts_per_tok", 10);
   LOAD_ARG_OR(n_layers, "num_hidden_layers", 48);

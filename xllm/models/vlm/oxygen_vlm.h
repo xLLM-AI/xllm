@@ -640,7 +640,8 @@ REGISTER_MODEL_ARGS(oxygenvlm, [&] {
   LOAD_ARG_OR(
       max_position_embeddings, "text_config.max_position_embeddings", 40960);
   LOAD_ARG_OR(n_heads, "text_config.num_attention_heads", 64);
-  LOAD_ARG_OR(head_dim, "text_config.head_dim", 128);
+  LOAD_ARG_OR_FUNC(
+      head_dim, /*json_name=*/"text_config.head_dim", [&] { return 128; });
 
   LOAD_ARG_OR(n_layers, "text_config.num_hidden_layers", 64);
   LOAD_ARG_OR(n_kv_heads, "text_config.num_key_value_heads", 8);

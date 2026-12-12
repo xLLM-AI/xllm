@@ -124,7 +124,6 @@ class AttentionArgs final {
  public:
   REFLECT_PROPERTIES(AttentionArgs);
 
-  PROPERTY(bool, enable_mla) = false;
   PROPERTY(bool, causal) = true;
 };
 
@@ -760,8 +759,6 @@ struct ModelArgs {
   FORWARD_PROPERTY(int32_t, shared_expert_intermediate_size, moe_args);
 
   PROPERTY(AttentionArgs, attention_args);
-
-  FORWARD_PROPERTY(bool, enable_mla, attention_args);
 
   PROPERTY(MlaArgs, mla_args);
 

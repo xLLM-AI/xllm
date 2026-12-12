@@ -56,15 +56,13 @@ class DeepseekV32ModelImpl : public DeepseekV2ModelImpl {
       modified_input_params.attn_metadata =
           std::make_shared<layer::AttentionMetadata>(
               layer::AttentionMetadataBuilder::build(modified_input_params,
-                                                     model_args_.enable_mla(),
-                                                     /*compute_dtype=*/"half",
-                                                     /*attn_mask=*/std::nullopt,
+                                                     &model_args_,
                                                      /*device=*/device_));
     }
     auto& attn_metadata = *modified_input_params.attn_metadata;
     std::optional<layer::v32_cp::DeepseekV32CPContext> cp_ctx;
     if (cp_group_ != nullptr &&
-        input_params.meta.batch_forward_type.no_decode()) {
+        modified_input_params.meta.batch_forward_type.no_decode()) {
       cp_ctx = layer::v32_cp::build_deepseek_v32_cp_context(
           attn_metadata, tokens, *cp_group_, cp_kv_shard_layout());
     }
@@ -76,7 +74,7 @@ class DeepseekV32ModelImpl : public DeepseekV2ModelImpl {
           tokens, positions, kv_caches, modified_input_params);
     }
 
-    prepare_attention_metadata(attn_metadata);
+    prepare_attention_metadata(modified_input_params);
     active_cp_context_ = &cp_ctx.value();
     torch::Tensor hidden_states = embed_mod()(tokens);
     hidden_states =
@@ -167,9 +165,6 @@ REGISTER_MODEL_ARGS(deepseek_v32, [&] {
   LOAD_ARG_OR(kv_lora_rank, "kv_lora_rank", 512);
   LOAD_ARG_OR(num_nextn_predict_layers, "num_nextn_predict_layers", 1);
 
-  LOAD_ARG_OR_FUNC(head_dim, "head_dim", [&] {
-    return 256;  // args->qk_nope_head_dim() + args->qk_rope_head_dim();
-  });
   LOAD_ARG_OR_FUNC(
       rotary_dim, "rotary_dim", [&] { return args->qk_rope_head_dim(); });
 

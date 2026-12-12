@@ -206,17 +206,16 @@ std::tuple<torch::Tensor, torch::Tensor> chunk_gated_delta_rule_npu(
     torch::Tensor beta,
     torch::Tensor initial_state,
     torch::Tensor cu_seqlens) {
+  const auto q_cu_seq_lens_host = tensor_to_vector<int64_t>(cu_seqlens);
   return xllm::kernel::npu::npu_mega_chunk_gdn(
       q,
       k,
       v,
       g,
       beta,
-      /*scale=*/std::nullopt,
-      /*initial_state=*/initial_state,
-      /*output_final_state=*/true,
-      /*cu_seqlens=*/cu_seqlens,
-      /*q_seq_lens=*/{},
+      initial_state,
+      cu_seqlens,
+      q_cu_seq_lens_host,
       /*use_qk_l2norm_in_kernel=*/true);
 }
 
@@ -604,9 +603,9 @@ TORCH_LIBRARY(xllm_ops, m) {
       "inplace_partial_rotary_mul(Tensor(a!) input, Tensor cosine, Tensor "
       "sine, str rotary_mode, int[] partial_slice) -> ()");
   m.def(
+      /*schema=*/
       "fused_qk_norm_rope(Tensor(a!) qkv, int num_heads_q, int num_heads_k, "
-      "int "
-      "num_heads_v, int head_dim, float eps, Tensor q_weight, Tensor k_weight, "
+      "float eps, Tensor q_weight, Tensor k_weight, "
       "Tensor cos_sin_cache, bool interleaved, Tensor position_ids) -> Tensor");
   m.def(
       "reshape_paged_cache(Tensor slot_mapping, Tensor(c!) keys, Tensor(d!) "
@@ -643,53 +642,24 @@ TORCH_LIBRARY(xllm_ops, m) {
       "dynamic_quant(Tensor input, Tensor? smooth_scales, Tensor? group_index, "
       "ScalarType? dst_type) -> (Tensor, Tensor?)");
   m.def(
+      /*schema=*/
       "quant_lightning_indexer(Tensor query, Tensor key, Tensor weights, "
-      "Tensor query_dequant_scale, Tensor key_dequant_scale, int "
-      "query_quant_mode, int key_quant_mode, Tensor? "
-      "actual_seq_lengths_query, Tensor? actual_seq_lengths_key, Tensor? "
-      "block_table, Tensor? metadata, str layout_query, str layout_key, int "
-      "sparse_count, int sparse_mode, int pre_tokens, int next_tokens, int "
-      "cmp_ratio, bool return_value) -> (Tensor, Tensor)");
+      "Tensor query_dequant_scale, Tensor key_dequant_scale, Tensor? metadata, "
+      "Tensor? actual_seq_lengths_query, Tensor? actual_seq_lengths_key, "
+      "Tensor? block_table, int sparse_count, int cmp_ratio) -> Tensor");
   m.def(
+      /*schema=*/
       "quant_lightning_indexer_metadata(int num_heads_q, int num_heads_k, "
-      "int head_dim, int query_quant_mode, int key_quant_mode, Tensor? "
-      "actual_seq_lengths_query, Tensor? actual_seq_lengths_key, int "
-      "batch_size, int max_seqlen_q, int max_seqlen_k, str layout_query, "
-      "str layout_key, int sparse_count, int sparse_mode, int pre_tokens, "
-      "int next_tokens, int cmp_ratio, str device) -> Tensor");
+      "int head_dim, Tensor actual_seq_lengths_query, Tensor "
+      "actual_seq_lengths_key, int sparse_count, int cmp_ratio) -> Tensor");
   m.def(
+      /*schema=*/
       "lightning_indexer(Tensor query, Tensor key, Tensor weights, "
-      "Tensor? query_seq_lengths, Tensor? key_seq_lengths, Tensor? "
-      "block_table, str layout_query, str layout_key, int selected_count, int "
-      "sparse_mode, int pre_tokens, int next_tokens, bool return_value) -> "
-      "Tensor");
-  m.def(
-      "lightning_indexer_out(Tensor query, Tensor key, Tensor weights, "
-      "Tensor? query_seq_lengths, Tensor? key_seq_lengths, Tensor? "
-      "block_table, str layout_query, str layout_key, int selected_count, "
-      "int sparse_mode, int pre_tokens, int next_tokens, bool return_value, "
-      "Tensor(a!) sparse_indices_out, Tensor(b!) sparse_values_out) -> "
-      "Tensor(a!)");
+      "Tensor query_seq_lengths, Tensor key_seq_lengths, Tensor block_table, "
+      "int topk) -> Tensor");
   m.def(
       "scatter_nd_update(Tensor(a!) var, Tensor indices, Tensor updates) -> "
       "()");
-  m.def(
-      "sparse_flash_attention_lse(Tensor query, Tensor key, Tensor value, "
-      "Tensor sparse_indices, Tensor? block_table, Tensor? "
-      "actual_seq_lengths_query, Tensor? actual_seq_lengths_kv, Tensor? "
-      "query_rope, Tensor? key_rope, float scale_value, int sparse_block_size, "
-      "str layout_query, str layout_kv, int sparse_mode, int "
-      "pre_tokens=9223372036854775807, int next_tokens=9223372036854775807, "
-      "int attention_mode=2, bool return_softmax_lse=False) -> (Tensor, "
-      "Tensor, Tensor)");
-  m.def(
-      "sparse_flash_attention_lse_out(Tensor query, Tensor key, Tensor value, "
-      "Tensor sparse_indices, Tensor? block_table, Tensor? "
-      "actual_seq_lengths_query, Tensor? actual_seq_lengths_kv, Tensor? "
-      "query_rope, Tensor? key_rope, float scale_value, int sparse_block_size, "
-      "str layout_query, str layout_kv, int sparse_mode, int pre_tokens, int "
-      "next_tokens, int attention_mode, bool return_softmax_lse, Tensor(a!) "
-      "attention_output) -> Tensor(a!)");
   m.def(
       "build_cp_context(int[] q_seq_lens, int[] kv_seq_lens, int cp_size, "
       "int cp_rank, Device device) -> (Tensor shard_index, Tensor "
@@ -758,23 +728,18 @@ TORCH_LIBRARY(xllm_ops, m) {
       "Tensor ori_topk_length, Tensor? sinks, Tensor metadata) -> Tensor");
   // Two-stage sparse attention over original + compressed KV.
   m.def(
+      /*schema=*/
       "sparse_attn_sharedkv(Tensor q, Tensor? ori_kv, Tensor? cmp_kv, "
-      "Tensor? ori_sparse_indices, Tensor? cmp_sparse_indices, Tensor? "
-      "ori_block_table, Tensor? cmp_block_table, Tensor? cu_seqlens_q, "
-      "Tensor? cu_seqlens_ori_kv, Tensor? cu_seqlens_cmp_kv, Tensor? "
-      "seqused_q, Tensor? seqused_kv, Tensor? sinks, Tensor? metadata, "
-      "float softmax_scale, int cmp_ratio, int ori_mask_mode, int "
-      "cmp_mask_mode, int ori_win_left, int ori_win_right, str layout_q, "
-      "str layout_kv, bool return_softmax_lse) -> (Tensor, Tensor)");
+      "Tensor? cmp_sparse_indices, Tensor? ori_block_table, Tensor? "
+      "cmp_block_table, Tensor? cu_seqlens_q, Tensor? cu_seqlens_ori_kv, "
+      "Tensor? seqused_kv, Tensor? sinks, Tensor? metadata, "
+      "int cmp_ratio, int sliding_window) -> Tensor");
   // AICPU tiling metadata builder for sparse_attn_sharedkv.
   m.def(
-      "sparse_attn_sharedkv_metadata(int num_heads_q, int num_heads_kv, int "
-      "head_dim, Tensor? cu_seqlens_q, Tensor? cu_seqlens_ori_kv, Tensor? "
-      "cu_seqlens_cmp_kv, Tensor? seqused_q, Tensor? seqused_kv, int "
-      "batch_size, int max_seqlen_q, int max_seqlen_kv, int ori_topk, int "
-      "cmp_topk, int cmp_ratio, int ori_mask_mode, int cmp_mask_mode, int "
-      "ori_win_left, int ori_win_right, str layout_q, str layout_kv, bool "
-      "has_ori_kv, bool has_cmp_kv) -> Tensor");
+      /*schema=*/
+      "sparse_attn_sharedkv_metadata(int num_heads_q, Tensor cu_seqlens_q, "
+      "Tensor? cu_seqlens_ori_kv, Tensor seqused_kv, int sliding_window, "
+      "int cmp_ratio, int cmp_topk) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
@@ -820,8 +785,6 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   m.impl("quant_lightning_indexer_metadata",
          TORCH_FN(xllm::kernel::npu::quant_lightning_indexer_metadata));
   m.impl("lightning_indexer", TORCH_FN(xllm::kernel::npu::lightning_indexer));
-  m.impl("lightning_indexer_out",
-         TORCH_FN(xllm::kernel::npu::lightning_indexer_out));
   m.impl("scatter_nd_update", TORCH_FN(xllm::kernel::npu::scatter_nd_update));
   m.impl("mla_preprocess_v2", TORCH_FN(xllm::kernel::npu::mla_preprocess_v2));
   m.impl("moe_gating_top_k_hash",
@@ -835,12 +798,10 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
          TORCH_FN(xllm::kernel::npu::sparse_flash_mla_swa_metadata));
   m.impl(/*name=*/"sparse_flash_mla_swa",
          TORCH_FN(xllm::kernel::npu::sparse_flash_mla_swa));
+  m.impl(/*name=*/"sparse_attn_sharedkv_metadata",
+         TORCH_FN(xllm::kernel::npu::sparse_attn_sharedkv_metadata));
   m.impl("sparse_attn_sharedkv",
          TORCH_FN(xllm::kernel::npu::sparse_attn_sharedkv));
-  m.impl("sparse_flash_attention_lse",
-         TORCH_FN(xllm::kernel::npu::sparse_flash_attention_lse));
-  m.impl("sparse_flash_attention_lse_out",
-         TORCH_FN(xllm::kernel::npu::sparse_flash_attention_lse_out));
 }
 
 // build_cp_context is pure host index math with no Tensor input, so the
@@ -858,11 +819,4 @@ TORCH_LIBRARY_IMPL(xllm_ops, CompositeExplicitAutograd, m) {
          TORCH_FN(xllm::has_split_qkv_rmsnorm_mrope_specialization_npu));
   m.impl("build_split_qkv_rmsnorm_mrope_gather_pattern",
          TORCH_FN(xllm::build_split_qkv_rmsnorm_mrope_gather_pattern_npu));
-  // These metadata factories allow every Tensor argument to be omitted, so
-  // there may be no device key to dispatch on. Their implementations select
-  // the output NPU device explicitly (or inherit it from an optional Tensor).
-  m.impl("sparse_attn_sharedkv_metadata",
-         TORCH_FN(xllm::kernel::npu::sparse_attn_sharedkv_metadata));
-  m.impl("quant_lightning_indexer_metadata",
-         TORCH_FN(xllm::kernel::npu::quant_lightning_indexer_metadata));
 }

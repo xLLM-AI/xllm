@@ -42,7 +42,7 @@ limitations under the License.
 #include "core/kv_cache/block/static_kv_block_pool.h"
 #include "core/kv_cache/transfer/pd_cache_transfer.h"
 #if defined(USE_MUSA)
-#include "layers/common/attention_metadata.h"
+#include "core/layers/common/attention_metadata.h"
 #endif
 #include "core/common/types.h"
 #include "core/framework/model/seq_lens.h"
@@ -710,8 +710,11 @@ ForwardInput ForwardInputBuilder::build_forward_input() {
   input_params.attention.device.kv_cache_tokens_nums =
       make_cpu_tensor(state_.kv_cache_tokens_nums);
   input_params.attention.device.q_seq_lens = make_cpu_tensor(state_.q_seq_lens);
-  std::vector<int32_t> q_cu_seq_lens = util::cu_num_tokens(state_.q_seq_lens);
-  input_params.attention.device.q_cu_seq_lens = make_cpu_tensor(q_cu_seq_lens);
+  auto q_cu_seq_lens = util::query_start_loc(state_.q_seq_lens);
+  if (q_cu_seq_lens.size() > 1) {
+    input_params.attention.device.q_cu_seq_lens =
+        make_cpu_tensor(q_cu_seq_lens);
+  }
   input_params.attention.host.kv_cache_tokens_nums =
       std::move(state_.kv_cache_tokens_nums);
   input_params.attention.host.kv_seq_lens = std::move(state_.seq_lens);

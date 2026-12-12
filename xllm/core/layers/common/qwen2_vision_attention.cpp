@@ -16,6 +16,8 @@ limitations under the License.
 #include "qwen2_vision_attention.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 
 #include "framework/parallel_state/parallel_state.h"
 #if defined(USE_NPU)
@@ -25,7 +27,6 @@ limitations under the License.
 #include "kernels/mlu/mlu_ops_api.h"
 #endif
 #include "kernels/ops_api.h"
-#include "layers/common/attention_metadata.h"
 namespace xllm {
 namespace layer {
 
@@ -41,16 +42,14 @@ Qwen2VisionAttentionImpl::Qwen2VisionAttentionImpl(const ModelContext& context,
   CHECK(num_heads % tp_size == 0);
 
   tp_group_ = parallel_args.tp_group_;
-  hidden_size_per_attention_head_ = args.mm_head_dim();
   num_attention_heads_per_partition_ = num_heads / tp_size;
-  scale_ = 1.0 / std::sqrt(static_cast<float>(hidden_size_per_attention_head_));
 
   qkv_proj_ =
       register_module("qkv_proj",
                       QKVParallelLinear(hidden_size,
                                         num_attention_heads_per_partition_,
                                         num_attention_heads_per_partition_,
-                                        hidden_size_per_attention_head_,
+                                        args.mm_head_dim(),
                                         /*num_kv_head_replicas=*/1,
                                         /*bias=*/has_bias,
                                         /*gather_output=*/false,
@@ -72,9 +71,8 @@ Qwen2VisionAttentionImpl::Qwen2VisionAttentionImpl(const ModelContext& context,
 std::vector<torch::Tensor> Qwen2VisionAttentionImpl::split_qkv(
     const torch::Tensor& qkv) {
   // [s, b, 3 * head * head_dim]
-  auto sizes = qkv.sizes();
-  int64_t seq_len = qkv.size(0);
-  int64_t bs = qkv.sizes() == 3 ? qkv.size(1) : 1;
+  const int64_t seq_len = qkv.size(/*dim=*/0);
+  const int64_t bs = qkv.dim() == 3 ? qkv.size(/*dim=*/1) : 1;
   torch::Tensor qkv_gathered =
       xllm::parallel_state::all_gather_interleaved(qkv, tp_group_);
 
@@ -91,109 +89,63 @@ std::vector<torch::Tensor> Qwen2VisionAttentionImpl::split_qkv(
     v = xllm::parallel_state::scatter(v, tp_group_);
   }
 
-  // 3 * [s, b, head * head_dim] -> 3 * [s, b, head, head_dim]
-  std::vector<int64_t> new_shape = {seq_len,
-                                    bs,
-                                    num_attention_heads_per_partition_,
-                                    hidden_size_per_attention_head_};
-  q = q.reshape(new_shape);
-  k = k.reshape(new_shape);
-  v = v.reshape(new_shape);
-
-  return {q, k, v};
+  const int64_t head_dim =
+      q.size(/*dim=*/-1) / num_attention_heads_per_partition_;
+  const std::array<int64_t, 4> shape{
+      seq_len, bs, num_attention_heads_per_partition_, head_dim};
+  return {q.reshape(shape), k.reshape(shape), v.reshape(shape)};
 }
 
 int32_t Qwen2VisionAttentionImpl::get_max_sequence_length(
     const std::vector<int32_t>& cu_seq_len_vec) {
-  if (cu_seq_len_vec.size() < static_cast<size_t>(2)) {
-    return 0;
-  }
-  int32_t max_seq_len = 0;
+  int32_t max_seqlen = 0;
   for (size_t i = 1; i < cu_seq_len_vec.size(); ++i) {
-    CHECK_GE(cu_seq_len_vec[i], cu_seq_len_vec[i - 1]);
-    max_seq_len =
-        std::max(max_seq_len, cu_seq_len_vec[i] - cu_seq_len_vec[i - 1]);
+    const int32_t start = cu_seq_len_vec[i - 1];
+    const int32_t end = cu_seq_len_vec[i];
+    CHECK_GE(end, start);
+    max_seqlen = std::max(max_seqlen, end - start);
   }
-  return max_seq_len;
+  return max_seqlen;
 }
 
 namespace {
 
 #if defined(USE_CUDA) || defined(USE_DCU)
-// Pure PyTorch scaled dot-product attention for Qwen2 vision.
-void compute_qwen2_vision_attention_torch(
-    torch::Tensor& q,
-    torch::Tensor& k,
-    torch::Tensor& v,
-    torch::Tensor& output,
-    const std::vector<int32_t>& cu_seq_len_vec,
-    float scale) {
-  if (cu_seq_len_vec.size() < 2) return;
+torch::Tensor compute_qwen2_vision_attention_torch(
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    const std::vector<int32_t>& cu_seq_len_vec) {
+  const float scale = 1.0f / std::sqrt(static_cast<float>(q.size(/*dim=*/-1)));
+  auto output = torch::zeros_like(q);
 
-  const int32_t num_seqs = static_cast<int32_t>(cu_seq_len_vec.size()) - 1;
-  for (int32_t i = 0; i < num_seqs; ++i) {
-    int32_t start = cu_seq_len_vec[i];
-    int32_t end = cu_seq_len_vec[i + 1];
-    int32_t len = end - start;
-    if (len <= 0) continue;
+  for (size_t i = 1; i < cu_seq_len_vec.size(); ++i) {
+    const int32_t start = cu_seq_len_vec[i - 1];
+    const int32_t end = cu_seq_len_vec[i];
+    if (start == end) {
+      continue;
+    }
 
-    // Current sequence: [len, heads, head_dim]
     auto q_i = q.slice(/*dim=*/0, /*start=*/start, /*end=*/end);
     auto k_i = k.slice(0, start, end);
     auto v_i = v.slice(0, start, end);
 
-    // [len, H, D] -> [H, len, D]
     q_i = q_i.permute({1, 0, 2});
     k_i = k_i.permute({1, 0, 2});
     v_i = v_i.permute({1, 0, 2});
 
-    // Scaled dot-product attention per head.
     auto q_scaled = q_i * scale;
-    auto k_t = k_i.transpose(1, 2);              // [H, D, len]
-    auto scores = torch::matmul(q_scaled, k_t);  // [H, len, len]
+    auto scores =
+        torch::matmul(q_scaled, k_i.transpose(/*dim0=*/1, /*dim1=*/2));
     auto attn = torch::softmax(scores, /*dim=*/-1);
     auto out_i = torch::matmul(attn, v_i);  // [H, len, D]
 
-    // Back to [len, H, D] and write into output.
-    out_i = out_i.permute({1, 0, 2}).contiguous();
-    output.slice(/*dim=*/0, /*start=*/start, /*end=*/end).copy_(out_i);
+    output.slice(/*dim=*/0, /*start=*/start, /*end=*/end)
+        .copy_(out_i.transpose(/*dim0=*/0, /*dim1=*/1));
   }
+  return output;
 }
 #endif  // defined(USE_CUDA) || defined(USE_DCU)
-
-#if defined(USE_NPU)
-void compute_qwen_vision_attention_fused(
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& value,
-    torch::Tensor& output,
-    const std::vector<int32_t>& cu_seq_len_vec,
-    float scale) {
-  CHECK_GE(cu_seq_len_vec.size(), static_cast<size_t>(2));
-  CHECK_EQ(cu_seq_len_vec.front(), 0);
-
-  std::vector<int64_t> actual_seq_lengths;
-  actual_seq_lengths.reserve(cu_seq_len_vec.size() - 1);
-  for (size_t index = 1; index < cu_seq_len_vec.size(); ++index) {
-    CHECK_GE(cu_seq_len_vec[index], cu_seq_len_vec[index - 1]);
-    actual_seq_lengths.emplace_back(cu_seq_len_vec[index]);
-  }
-
-  auto attention_result =
-      xllm::kernel::npu::npu_fused_infer_attention(query,
-                                                   key,
-                                                   value,
-                                                   /*atten_mask=*/std::nullopt,
-                                                   /*block_table=*/std::nullopt,
-                                                   actual_seq_lengths,
-                                                   actual_seq_lengths,
-                                                   scale,
-                                                   /*is_decode=*/false,
-                                                   /*softmax_lse_flag=*/false,
-                                                   /*is_causal=*/false);
-  output.copy_(std::get<0>(attention_result).view_as(output));
-}
-#endif  // defined(USE_NPU)
 
 }  // namespace
 
@@ -203,6 +155,14 @@ torch::Tensor Qwen2VisionAttentionImpl::forward(
     torch::Tensor& m_sin_pos,
     torch::Tensor& cu_seq_len,
     std::vector<int32_t>& cu_seq_len_vec) {
+#if defined(USE_NPU)
+  CHECK_GE(cu_seq_len_vec.size(), 2);
+  CHECK_EQ(cu_seq_len_vec.front(), 0);
+  CHECK(std::is_sorted(cu_seq_len_vec.begin(), cu_seq_len_vec.end()));
+#else
+  const int32_t max_seqlen = get_max_sequence_length(cu_seq_len_vec);
+#endif
+
   // 1. qkv projection
   auto qkv = qkv_proj_->forward(hidden_states);
   // 2. split qkv
@@ -217,8 +177,6 @@ torch::Tensor Qwen2VisionAttentionImpl::forward(
   int64_t B = q.size(0);
   int64_t S = q.size(1);
   int64_t head_dim = q.size(3);
-  CHECK_EQ(head_dim, hidden_size_per_attention_head_) << "head_dim mismatch";
-  int32_t max_seqlen = get_max_sequence_length(cu_seq_len_vec);
 
   // 4. rope
   // Reshape q, k from [B, S, H, D] to [B*S, H, D] before applying RoPE so
@@ -263,41 +221,15 @@ torch::Tensor Qwen2VisionAttentionImpl::forward(
   // q and k are already [B*S, H, D] after the reshape above; just
   // flatten v to the same shape.
   v = v.view({B * S, v.size(2), v.size(3)});
-  torch::Tensor output = torch::zeros_like(q);
-
-  // 5. store k/v cache and do attention
-#if defined(USE_MLU)
-  std::optional<torch::Tensor> output_lse = std::nullopt;
-
-  xllm::kernel::mlu::batch_prefill(q,
-                                   k,
-                                   v,
-                                   output,
-                                   output_lse,
-                                   cu_seq_len,
-                                   cu_seq_len,
-                                   /*alibi_slope=*/std::nullopt,
-                                   /*alibi_bias=*/std::nullopt,
-                                   /*q_quant_scale=*/std::nullopt,
-                                   /*k_quant_scale=*/std::nullopt,
-                                   /*v_quant_scale=*/std::nullopt,
-                                   /*out_quant_scale=*/std::nullopt,
-                                   /*block_table=*/std::nullopt,
-                                   max_seqlen,
-                                   max_seqlen,
-                                   scale_,
-                                   /*is_causal=*/false,
-                                   /*sliding_window=*/0,
-                                   /*compute_dtype=*/"half",
-                                   /*return_lse=*/false);
+#if defined(USE_NPU)
+  auto output = kernel::npu::npu_fused_infer_attention(q, k, v, cu_seq_len_vec);
+#elif defined(USE_MLU)
+  auto output = xllm::kernel::mlu::bidirectional_attention(
+      q, k, v, cu_seq_len, max_seqlen);
 #elif defined(USE_CUDA) || defined(USE_DCU)
-  // CUDA/DCU path: use a pure PyTorch vision attention implementation that
-  // matches Transformers Qwen2.5-VL VisionAttention. FlashInfer's precompiled
-  // AOT kernels in this project do not support head_dim=80, so we intentionally
-  // do not call FlashInfer here and run attention entirely in PyTorch instead.
-  compute_qwen2_vision_attention_torch(q, k, v, output, cu_seq_len_vec, scale_);
-#elif defined(USE_NPU)
-  compute_qwen_vision_attention_fused(q, k, v, output, cu_seq_len_vec, scale_);
+  auto output = compute_qwen2_vision_attention_torch(q, k, v, cu_seq_len_vec);
+#else
+  auto output = torch::zeros_like(q);
 #endif
 
   // context_layer = rearrange(output, "(b s) h d -> s b (h d)", b=batch_size)
