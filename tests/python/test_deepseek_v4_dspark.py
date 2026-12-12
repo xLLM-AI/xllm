@@ -17,21 +17,17 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import cast
 
 import pytest
 import torch
-import torch.nn as nn
 
 from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python import registry
-from xllm.python.attention.backend import LayerCache
 from xllm.python.model_loader.module_loaders import load_w8a8_dynamic_projection
 from xllm.python.models import deepseek_v4_dspark, deepseek_v32
 from xllm.python.models.deepseek_v4 import DeepseekV4ForCausalLM
 from xllm.python.models.deepseek_v4_dspark import (
     DeepseekV4DSparkForCausalLM,
-    DeepseekV4DSparkModel,
 )
 from xllm.python.registry import get_model_class
 
@@ -97,32 +93,6 @@ class _StateDict:
         return self._tensors[name]
 
 
-class _ContextLayer(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self.calls: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
-
-    def write_context_kv(
-        self,
-        hidden: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        cache_slots: torch.Tensor,
-        swa_cache: torch.Tensor,
-    ) -> None:
-        self.calls.append((hidden, cos, sin, cache_slots, swa_cache))
-
-
-class _LayerSynchronizer:
-    def __init__(self, failed_layer: int | None = None) -> None:
-        self.failed_layer = failed_layer
-        self.layers: list[int] = []
-
-    def record_event(self, layer_id: int) -> bool:
-        self.layers.append(layer_id)
-        return layer_id != self.failed_layer
-
-
 def test_registry_resolves_deepseek_v4_dspark(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(registry.current_platform, "device_type", lambda: "npu")
     assert get_model_class("deepseek_v4_dspark") is DeepseekV4DSparkForCausalLM
@@ -152,74 +122,6 @@ def test_dspark_requires_draft_layers_and_markov_rank() -> None:
             ),
             torch.device("cpu"),
         )
-
-
-def test_dspark_writes_projected_context_to_every_layer(monkeypatch: pytest.MonkeyPatch) -> None:
-    model = cast(
-        "DeepseekV4DSparkModel",
-        DeepseekV4DSparkForCausalLM(*split_parallel_config(_DSPARK_CONFIG), torch.device("cpu")).model,
-    )
-    layers = nn.ModuleList([_ContextLayer() for _ in range(3)])
-    model.layers = layers
-    monkeypatch.setattr(model, "main_norm", nn.Identity())
-    model.main_proj.resolve_quant(False)
-    with torch.no_grad():
-        model.main_proj.weight.zero_()
-        model.main_proj.weight[:, :8].copy_(torch.eye(8))
-
-    target_hidden = torch.arange(48, dtype=torch.float32).view(2, 24)
-    positions = torch.tensor([1, 3])
-    cache_slots = torch.tensor([2, 7])
-    swa_caches = [torch.zeros(2, 4) for _ in range(3)]
-    kv_caches = [LayerCache(None, None, swa=swa) for swa in swa_caches]
-    synchronizer = _LayerSynchronizer()
-
-    projected = model.write_context_kv(
-        target_hidden,
-        positions,
-        cache_slots,
-        kv_caches,
-        synchronizer,
-    )
-
-    assert projected is not None
-    torch.testing.assert_close(projected, target_hidden[:, :8])
-    assert synchronizer.layers == [0, 1, 2]
-    for layer, swa_cache in zip(layers, swa_caches, strict=True):
-        assert len(layer.calls) == 1
-        hidden, cos, sin, slots, written_cache = layer.calls[0]
-        torch.testing.assert_close(hidden, projected)
-        assert cos.shape == (2, 2)
-        assert sin.shape == (2, 2)
-        assert slots is cache_slots
-        assert written_cache is swa_cache
-
-
-def test_dspark_stops_context_write_when_event_recording_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    model = cast(
-        "DeepseekV4DSparkModel",
-        DeepseekV4DSparkForCausalLM(*split_parallel_config(_DSPARK_CONFIG), torch.device("cpu")).model,
-    )
-    layers = nn.ModuleList([_ContextLayer() for _ in range(3)])
-    model.layers = layers
-    monkeypatch.setattr(model, "main_norm", nn.Identity())
-    model.main_proj.resolve_quant(False)
-    kv_caches = [LayerCache(None, None, swa=torch.zeros(2, 4)) for _ in range(3)]
-    synchronizer = _LayerSynchronizer(failed_layer=1)
-
-    result = model.write_context_kv(
-        torch.zeros(2, 24),
-        torch.tensor([0, 1]),
-        torch.tensor([0, 1]),
-        kv_caches,
-        synchronizer,
-    )
-
-    assert result is None
-    assert synchronizer.layers == [0, 1]
-    assert len(layers[0].calls) == 1
-    assert len(layers[1].calls) == 1
-    assert len(layers[2].calls) == 0
 
 
 def test_dspark_loads_dedicated_vocab_and_heads(monkeypatch: pytest.MonkeyPatch) -> None:

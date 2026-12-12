@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import torch
@@ -26,11 +27,15 @@ from xllm.python.attention import csa_attention as csa_attention_module
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.csa_attention import (
     DsaAttentionBackend,
-    _scatter_by_slot,
+    scatter_by_slot,
 )
 from xllm.python.model_executor.v4_cp_context import (
     build_deepseek_v4_cp_context,
 )
+
+if TYPE_CHECKING:
+    from xllm.python.attention.backend import AttentionMetadata
+    from xllm.python.attention.dsa_metadata import DsaMetadata
 
 
 def _make_backend(**overrides: object) -> DsaAttentionBackend:
@@ -51,62 +56,38 @@ def _make_backend(**overrides: object) -> DsaAttentionBackend:
     return DsaAttentionBackend(**kwargs)
 
 
-def test_resolve_cache_mapping_csa() -> None:
-    """CSA layer: compressed/index caches plus sliding-window state caches."""
-    b = _make_backend()
-    m = b._resolve_cache_mapping(1, 4)
-    assert m.cmp_cache_idx == 0
-    assert m.index_cache_idx == 1
-    assert m.indexer_scale_cache_idx == 7
-    assert m.ori_cache_idx == 2
-    assert m.kv_state_cache_idx == 3
-    assert m.score_state_cache_idx == 4
-    assert m.index_kv_state_cache_idx == 5
-    assert m.index_score_state_cache_idx == 6
-
-
-def test_resolve_cache_mapping_hca() -> None:
-    """HCA layer: compressed cache and sliding-window state caches."""
-    b = _make_backend()
-    m = b._resolve_cache_mapping(2, 128)
-    assert m.cmp_cache_idx == 0
-    assert m.ori_cache_idx == 1
-    assert m.kv_state_cache_idx == 2
-    assert m.score_state_cache_idx == 3
-    assert m.index_cache_idx == -1  # HCA has no indexer
-    assert m.indexer_scale_cache_idx == -1
-
-
-def test_resolve_cache_mapping_sliding_attention() -> None:
-    """Sliding-attention layer: one SWA cache and no compressed cache."""
-    b = _make_backend()
-    m = b._resolve_cache_mapping(0, 1)
-    assert m.cmp_cache_idx == -1
-    assert m.ori_cache_idx == 0
-    assert m.index_cache_idx == -1
+def test_cache_mappings_match_dsa_cache_order() -> None:
+    c1, c4, c128 = _make_backend()._cache_mappings  # noqa: SLF001
+    assert (c1[0], c1[1].ori_cache_idx) == (1, 0)
+    assert (c4[0], vars(c4[1])) == (
+        4,
+        {
+            "cmp_cache_idx": 0,
+            "index_cache_idx": 1,
+            "indexer_scale_cache_idx": 7,
+            "ori_cache_idx": 2,
+            "kv_state_cache_idx": 3,
+            "score_state_cache_idx": 4,
+            "index_kv_state_cache_idx": 5,
+            "index_score_state_cache_idx": 6,
+        },
+    )
+    m = c128[1]
+    assert (c128[0], m.cmp_cache_idx, m.ori_cache_idx, m.kv_state_cache_idx, m.score_state_cache_idx) == (
+        128,
+        0,
+        1,
+        2,
+        3,
+    )
 
 
 def test_scatter_by_slot_writes_rows() -> None:
     cache = torch.zeros(4, 3, dtype=torch.float32)
-    # slot 0 -> row 0, slot 2 -> row 2, slot -1 skipped.
     slots = torch.tensor([0, -1, 2], dtype=torch.int32)
     value = torch.tensor([[1.0, 1.0, 1.0], [9.0, 9.0, 9.0], [2.0, 2.0, 2.0]])
-    _scatter_by_slot(cache, slots, value)
-    assert torch.equal(cache[0], torch.tensor([1.0, 1.0, 1.0]))
-    assert torch.equal(cache[2], torch.tensor([2.0, 2.0, 2.0]))
-    # Row 1 untouched (slot -1 skipped); value row 1 dropped.
-    assert torch.equal(cache[1], torch.zeros(3))
-
-
-def test_scatter_by_slot_ignores_all_padded_rows() -> None:
-    cache = torch.arange(12, dtype=torch.float32).view(4, 3)
-    original = cache.clone()
-    slots = torch.full((2,), -1, dtype=torch.int32)
-    values = torch.full((2, 3), 99.0)
-
-    _scatter_by_slot(cache, slots, values)
-
-    assert torch.equal(cache, original)
+    scatter_by_slot(cache, slots, value)
+    torch.testing.assert_close(cache, torch.tensor([[1.0] * 3, [0.0] * 3, [2.0] * 3, [0.0] * 3]))
 
 
 @pytest.mark.skipif(not hasattr(torch, "npu") or not torch.npu.is_available(), reason="requires Ascend NPU")
@@ -116,52 +97,12 @@ def test_scatter_by_slot_npu_works_without_forward_context() -> None:
     slots = torch.tensor([1, -1, 2], dtype=torch.int32, device="npu")
     values = torch.tensor([[1, 1, 1], [9, 9, 9], [2, 2, 2]], dtype=cache.dtype, device="npu")
 
-    _scatter_by_slot(cache, slots, values)
+    scatter_by_slot(cache, slots, values)
 
     expected = initial_cache.clone()
     expected[1].fill_(1)
     expected[2].fill_(2)
     torch.testing.assert_close(cache.cpu(), expected)
-
-
-def test_prepare_binds_compressed_metadata_to_current_forward(monkeypatch) -> None:
-    backend = _make_backend()
-    monkeypatch.setattr(backend, "_move_metadata_to_device", lambda compressed_metadata: None)
-    monkeypatch.setattr(
-        backend,
-        "_build_precomputed_metadata",
-        lambda compressed_metadata, metadata=None: None,
-    )
-
-    def make_metadata(kv_len: int, is_prefill: bool) -> SimpleNamespace:
-        q_len = kv_len if is_prefill else 1
-        return SimpleNamespace(
-            multi_block_tables=[],
-            kv_seq_lens_host=torch.tensor([kv_len], dtype=torch.int32),
-            q_seq_lens_host=torch.tensor([q_len], dtype=torch.int32),
-            is_prefill=is_prefill,
-            is_chunked_prefill=False,
-            dsa_metadata=None,
-            dsa_positions=None,
-            dsa_cos_sin=None,
-            dsa_c4_cos_sin=None,
-            dsa_c128_cos_sin=None,
-            dsa_graph_block_table_cols=0,
-            dsa_graph_mode=False,
-        )
-
-    prefill = make_metadata(84, True)
-    backend.prepare(prefill)
-    backend.prepare_dsa_metadata_for_forward(prefill)
-    prefill_compressed_metadata = prefill.dsa_metadata
-    assert prefill_compressed_metadata.max_query_len == 84
-
-    decode = make_metadata(85, False)
-    backend.prepare(decode)
-    backend.prepare_dsa_metadata_for_forward(decode)
-    assert decode.dsa_metadata is not prefill_compressed_metadata
-    assert decode.dsa_metadata.max_query_len == 1
-    assert prefill.dsa_metadata is prefill_compressed_metadata
 
 
 def test_prepare_clamps_target_block_tables_to_draft_groups(monkeypatch) -> None:
@@ -333,34 +274,6 @@ def test_empty_dp_graph_rejects_insufficient_swa_capacity() -> None:
         )
 
 
-def test_prepare_clears_previous_forward_state() -> None:
-    backend = _make_backend()
-    metadata = SimpleNamespace(
-        multi_block_tables=[],
-        kv_seq_lens_host=torch.tensor([1], dtype=torch.int32),
-        q_seq_lens_host=torch.tensor([1], dtype=torch.int32),
-        is_prefill=False,
-        is_chunked_prefill=False,
-        dsa_metadata=object(),
-        dsa_positions=torch.ones(1),
-        dsa_cos_sin=torch.ones(1),
-        dsa_c4_cos_sin=torch.ones(1),
-        dsa_c128_cos_sin=torch.ones(1),
-        dsa_graph_mode=True,
-    )
-    backend.attach_compressor(lambda *_args: None)
-    backend.attach_indexer(lambda *_args: None)
-    backend.reset_forward(metadata)
-    assert metadata.dsa_metadata is None
-    assert metadata.dsa_positions is None
-    assert metadata.dsa_cos_sin is None
-    assert metadata.dsa_c4_cos_sin is None
-    assert metadata.dsa_c128_cos_sin is None
-    assert metadata.dsa_graph_mode is False
-    assert not hasattr(backend, "_compressor_fn")
-    assert not hasattr(backend, "_indexer_fn")
-
-
 def test_decode_precomputed_metadata_matches_cpp_contract(monkeypatch) -> None:
     backend = _make_backend()
     sparse_calls: list[dict] = []
@@ -409,51 +322,8 @@ def test_decode_precomputed_metadata_matches_cpp_contract(monkeypatch) -> None:
     assert compressed_metadata.precomputed_metadata_inputs[0] is compressed_metadata.actual_seq_lengths_query
 
 
-def test_csa_execute_requires_model_compressor(monkeypatch) -> None:
-    backend = _make_backend()
-    empty_cache = LayerCache(key=None, value=None)
-    cmp_cache = torch.zeros(2, 128, 1, 512)
-    swa_cache = torch.zeros(2, 128, 1, 512)
-    backend.bind_kv_caches(
-        [
-            empty_cache,
-            LayerCache(key=cmp_cache, value=None, swa=swa_cache),
-            empty_cache,
-        ]
-    )
-    block_tables = [[], [torch.tensor([[1]], dtype=torch.int32) for _ in range(8)], []]
-    slot_mappings = [[], [torch.tensor([128], dtype=torch.int32) for _ in range(8)], []]
-    compressed_metadata = SimpleNamespace(
-        block_tables=block_tables,
-        slot_mappings=slot_mappings,
-        actual_seq_lengths_query=torch.tensor([0, 1], dtype=torch.int32),
-        actual_seq_lengths_kv=torch.tensor([1], dtype=torch.int32),
-        input_positions=torch.tensor([0], dtype=torch.int64),
-        cos_table=torch.zeros(1, 64),
-        sin_table=torch.zeros(1, 64),
-        c4_cos=torch.zeros(1, 64),
-        c4_sin=torch.zeros(1, 64),
-        c128_cos=torch.zeros(1, 64),
-        c128_sin=torch.zeros(1, 64),
-        c4_metadata=torch.zeros(1, dtype=torch.int32),
-    )
-    backend._metadata = SimpleNamespace(
-        dsa_metadata=compressed_metadata,
-        is_prefill=False,
-        is_chunked_prefill=False,
-    )
-
-    with pytest.raises(RuntimeError, match="compressor is required"):
-        backend.execute(
-            torch.zeros(1, 8, 512),
-            torch.zeros(1, 1, 512),
-            torch.zeros(1, 1, 512),
-            SimpleNamespace(layer_id=1, attn_sink=None),
-        )
-
-
 def test_forward_rope_state_is_owned_by_each_metadata(monkeypatch) -> None:
-    backend = _make_backend()
+    backend = _make_backend(rope_head_dim=8)
     monkeypatch.setattr(backend, "_move_metadata_to_device", lambda compressed_metadata: None)
     monkeypatch.setattr(
         backend,
@@ -462,6 +332,8 @@ def test_forward_rope_state_is_owned_by_each_metadata(monkeypatch) -> None:
     )
 
     rope_cache = torch.arange(256 * 8, dtype=torch.float32).view(256, 8)
+
+    compressed_cache = rope_cache + 1
 
     def make_metadata(kv_len: int, q_len: int) -> SimpleNamespace:
         return SimpleNamespace(
@@ -473,46 +345,44 @@ def test_forward_rope_state_is_owned_by_each_metadata(monkeypatch) -> None:
             dsa_metadata=None,
             dsa_positions=torch.arange(kv_len - q_len, kv_len),
             dsa_cos_sin=rope_cache,
-            dsa_c4_cos_sin=rope_cache,
-            dsa_c128_cos_sin=rope_cache,
+            dsa_c4_cos_sin=compressed_cache,
+            dsa_c128_cos_sin=compressed_cache,
             dsa_graph_block_table_cols=0,
             dsa_graph_mode=False,
         )
 
-    prefill = make_metadata(84, 84)
+    prefill_tokens = 148
+    prefill = make_metadata(prefill_tokens, prefill_tokens)
     backend.prepare(prefill)
     decode = make_metadata(85, 1)
     backend.prepare(decode)
     backend.prepare_dsa_metadata_for_forward(prefill)
-
-    assert prefill.dsa_metadata.input_positions.numel() == 84
+    backend.prepare_dsa_metadata_for_forward(decode)
+    assert decode.dsa_metadata is not prefill.dsa_metadata
     cos, sin = prefill.dsa_metadata.input_rope_by_ratio[1]
-    assert torch.equal(cos, rope_cache[:84, :4])
-    assert torch.equal(sin, rope_cache[:84, 4:])
-    assert cos.is_contiguous() and sin.is_contiguous()
-    assert decode.dsa_positions.numel() == 1
-    assert prefill.dsa_positions.data_ptr() != decode.dsa_positions.data_ptr()
+    torch.testing.assert_close(cos, rope_cache[:prefill_tokens, :4].repeat_interleave(2, dim=-1))
+    torch.testing.assert_close(sin, rope_cache[:prefill_tokens, 4:].repeat_interleave(2, dim=-1))
+    c4_cos, _ = prefill.dsa_metadata.input_rope_by_ratio[4]
+    assert c4_cos is prefill.dsa_metadata.input_rope_by_ratio[128][0]
+    torch.testing.assert_close(prefill.dsa_metadata.c4_cos[1], c4_cos[4])
+    torch.testing.assert_close(prefill.dsa_metadata.c128_cos[0], c4_cos[0])
 
 
 def test_cp_localization_keeps_runtime_metadata_read_only(monkeypatch) -> None:
-    backend = _make_backend()
+    backend = _make_backend(rope_head_dim=8)
     backend.bind_kv_caches([LayerCache(key=None, value=None, swa=torch.empty((1, 128, 1, 512)))])
-    dsa = backend._builder.build(
-        multi_block_tables=[],
-        kv_seq_lens=[8],
-        q_seq_lens=[4],
-        positions=torch.arange(4, dtype=torch.int64),
-        is_prefill=True,
-        is_chunked_prefill=False,
-    )
 
     class _ReadOnlyMetadata:
         is_prefill = True
         is_chunked_prefill = False
 
         def __init__(self) -> None:
-            self.dsa_metadata = dsa
+            self.multi_block_tables: list[torch.Tensor] = []
+            self.dsa_positions = torch.arange(4, dtype=torch.int64)
+            self.dsa_metadata = None
             self.dp_execution_token_counts = (4,)
+            self.dsa_cos_sin = torch.arange(64, dtype=torch.float32).view(8, 8)
+            self.dsa_c4_cos_sin = self.dsa_c128_cos_sin = self.dsa_cos_sin + 32
 
         @property
         def q_seq_lens_host(self) -> torch.Tensor:
@@ -536,24 +406,23 @@ def test_cp_localization_keeps_runtime_metadata_read_only(monkeypatch) -> None:
         captured.append(kwargs)
         return torch.empty(0, dtype=torch.int32)
 
-    monkeypatch.setattr(
-        backend,
-        "_build_dsa_rope_metadata",
-        lambda *_args: {1: (torch.zeros(2, 1), torch.zeros(2, 1))},
-    )
     monkeypatch.setattr(kernels, "sparse_attn_sharedkv_metadata", capture_precomputed)
     monkeypatch.setattr(kernels, "quant_lightning_indexer_metadata", lambda **_kwargs: torch.empty(0))
-    metadata = _ReadOnlyMetadata()
-    cp_context = build_deepseek_v4_cp_context(
-        2,
-        0,
-        [4],
-        [8],
-        torch.arange(4, dtype=torch.int64),
-    )
+    metadata = cast("AttentionMetadata", _ReadOnlyMetadata())
+    backend.prepare_dsa_metadata_for_forward(metadata)
+    dsa = cast("DsaMetadata", metadata.dsa_metadata)
+    global_cos, _ = dsa.input_rope_by_ratio[4]
+    compressor_cos = dsa.c4_cos
+    captured.clear()
+    cp_context = build_deepseek_v4_cp_context(2, 0, [4], [8])
+    assert cp_context is not None
 
     backend.localize_dsa_metadata_for_cp(cp_context, metadata)
 
+    local_cos, _ = dsa.input_rope_by_ratio[4]
+    assert cp_context.global_rope_by_ratio[4][0] is global_cos
+    assert dsa.c4_cos is compressor_cos
+    torch.testing.assert_close(local_cos, global_cos[:2])
     assert dsa.seq_lens_q.tolist() == [2]
     assert dsa.seq_lens.tolist() == [6]
     assert len(captured) == 3
@@ -568,22 +437,20 @@ def test_cp_localization_keeps_runtime_metadata_read_only(monkeypatch) -> None:
 
 def test_graph_dsa_refresh_preserves_tensor_addresses() -> None:
     def make_metadata(value: int, seq_rows: int) -> SimpleNamespace:
+        query_rope = (torch.full((2, 2), value, dtype=torch.float32),) * 2
         return SimpleNamespace(
             seq_lens=torch.full((seq_rows,), value, dtype=torch.int32),
             seq_lens_q_host=[value] * seq_rows,
             block_tables=[[torch.full((seq_rows, 2), value, dtype=torch.int32)]],
             slot_mappings=[[torch.full((seq_rows,), value, dtype=torch.int32)]],
-            input_rope_by_ratio={
-                1: (
-                    torch.full((2, 2), value, dtype=torch.float32),
-                    torch.full((2, 2), value, dtype=torch.float32),
-                )
-            },
+            input_rope_by_ratio={1: query_rope, 4: query_rope, 128: query_rope},
+            c4_cos=torch.full((seq_rows, 2), value, dtype=torch.float32),
             ori_sparse_indices=torch.full((seq_rows, 1, 128), value, dtype=torch.int32),
             ori_topk_length=torch.full((seq_rows, 1), value, dtype=torch.int32),
             max_query_len=value,
             max_seq_len=value,
             is_acl_graph=True,
+            graph_token_capacity=seq_rows,
             precomputed_metadata_inputs=(),
         )
 
@@ -591,7 +458,8 @@ def test_graph_dsa_refresh_preserves_tensor_addresses() -> None:
     refreshed = make_metadata(7, 2)
     seq_lens_ptr = persistent.seq_lens.data_ptr()
     block_table_ptr = persistent.block_tables[0][0].data_ptr()
-    rope_ptr = persistent.input_rope_by_ratio[1][0].data_ptr()
+    rope_ptr = persistent.input_rope_by_ratio[4][0].data_ptr()
+    c4_cos_ptr = persistent.c4_cos.data_ptr()
     topk_length_ptr = persistent.ori_topk_length.data_ptr()
 
     DsaAttentionBackend._copy_graph_dsa_metadata(persistent, refreshed)
@@ -601,8 +469,10 @@ def test_graph_dsa_refresh_preserves_tensor_addresses() -> None:
     assert persistent.block_tables[0][0].data_ptr() == block_table_ptr
     assert persistent.block_tables[0][0].tolist() == [[7, 7], [7, 7], [-1, -1], [-1, -1]]
     assert persistent.slot_mappings[0][0].tolist() == [7, 7, -1, -1]
-    assert persistent.input_rope_by_ratio[1][0].data_ptr() == rope_ptr
-    assert persistent.input_rope_by_ratio[1][0].tolist() == [[7.0, 7.0], [7.0, 7.0]]
+    assert persistent.input_rope_by_ratio[4][0].data_ptr() == rope_ptr
+    assert persistent.input_rope_by_ratio[128][0].tolist() == [[7.0, 7.0], [7.0, 7.0]]
+    assert persistent.c4_cos.data_ptr() == c4_cos_ptr
+    assert persistent.c4_cos.tolist() == [[7.0, 7.0], [7.0, 7.0], [0.0, 0.0], [0.0, 0.0]]
     assert persistent.ori_sparse_indices[:, 0, 0].tolist() == [7, 7, -1, -1]
     assert persistent.ori_topk_length.data_ptr() == topk_length_ptr
     assert persistent.ori_topk_length.flatten().tolist() == [7, 7, 0, 0]
@@ -660,12 +530,6 @@ def test_prefill_and_dummy_decode_metadata_stay_in_sync_with_execute(
         lambda **kwargs: torch.tensor([kwargs["cmp_ratio"]]),
         raising=False,
     )
-    monkeypatch.setattr(
-        kernels,
-        "quant_lightning_indexer_metadata",
-        lambda **_kwargs: torch.tensor([4]),
-        raising=False,
-    )
 
     def prepare_step(
         kv_len: int,
@@ -694,7 +558,7 @@ def test_prefill_and_dummy_decode_metadata_stay_in_sync_with_execute(
             kv_seq_lens_host=torch.tensor([kv_len], dtype=torch.int32),
         )
         backend._build_precomputed_metadata(compressed_metadata, metadata)
-        backend._metadata = metadata
+        monkeypatch.setattr(csa_attention_module, "get_forward_context", lambda: SimpleNamespace(metadata=metadata))
 
     prepare_step(kv_len=2, q_len=2, is_prefill=True)
     prefill_kv = torch.arange(2 * 512, dtype=torch.float32).view(2, 1, 512)

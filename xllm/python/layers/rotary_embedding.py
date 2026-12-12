@@ -25,7 +25,7 @@ import torch
 import torch.nn as nn
 
 
-def _expand_half_rope_cos_sin(
+def expand_half_rope_cos_sin(
     cos_sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Expand a compact half-width cache row for partial-rotary kernels."""

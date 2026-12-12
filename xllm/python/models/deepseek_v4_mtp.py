@@ -18,13 +18,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any
 
 import torch
 import torch.nn as nn
-
-if TYPE_CHECKING:
-    from xllm.python.attention.csa_attention import DsaAttentionBackend
 
 from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.layernorm import RMSNorm
@@ -75,21 +72,14 @@ class DeepseekV4MtpLayer(DeepseekV4DecoderLayer):
         hc_mult = self.cfg.hc_mult
         input_width = previous_hidden_states.size(-1)
         expected_aux_width = hc_mult * hidden_size
-        enorm_out = self.enorm(inputs_embeds)
+        embedded = self.e_proj(self.enorm(inputs_embeds))
         if input_width == expected_aux_width:
             previous = self.hnorm(previous_hidden_states.reshape(-1, hidden_size))
-            embedded = self.e_proj(enorm_out)
             projected = self.h_proj(previous).reshape(-1, hc_mult, hidden_size)
             return embedded.unsqueeze(1) + projected
-        if input_width == hidden_size:
-            previous = self.hnorm(previous_hidden_states)
-            fused = self.e_proj(enorm_out) + self.h_proj(previous)
-            return fused.unsqueeze(1).repeat(1, hc_mult, 1)
-        raise ValueError(
-            "DeepSeek-V4 MTP input hidden size must be hidden_size "
-            f"({hidden_size}) or hc_mult * hidden_size ({expected_aux_width}), "
-            f"but got {input_width}"
-        )
+        previous = self.hnorm(previous_hidden_states)
+        fused: torch.Tensor = embedded + self.h_proj(previous)
+        return fused.unsqueeze(1).repeat(1, hc_mult, 1)
 
     def _merge_hc_hidden(self, hidden: torch.Tensor) -> torch.Tensor:
         return _hc_head_merge(
@@ -105,12 +95,10 @@ class DeepseekV4MtpLayer(DeepseekV4DecoderLayer):
         self,
         inputs_embeds: torch.Tensor,
         previous_hidden_states: torch.Tensor,
-        positions: torch.Tensor,
-        cos_sin_cache: torch.Tensor,
         input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         hidden = self._fuse_hidden_states(inputs_embeds, previous_hidden_states)
-        hidden = super().forward(hidden, positions, cos_sin_cache, input_ids)
+        hidden = super().forward(hidden, input_ids)
         return self._merge_hc_hidden(hidden), hidden
 
 
@@ -133,69 +121,42 @@ class DeepseekV4MtpModel(_DeepseekV4ForwardSetup, nn.Module):
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.rotary, self.compress_rotary = _build_rotary_tables(cfg, device)
 
-    def make_dummy_input_embedding(self, input_ids: torch.Tensor) -> torch.Tensor:
-        """Return a zero target-hidden row for an empty DP MTP shard."""
-        return torch.zeros(
-            input_ids.shape[0],
-            self.cfg.hc_mult * self.cfg.hidden_size,
-            dtype=self.norm.weight.dtype,
-            device=input_ids.device,
-        )
-
     def forward(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         input_embedding: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        hidden = self.embed_tokens(input_ids)
-        positions = positions.to(torch.int64).contiguous()
-        position_zero = positions == 0
-        hidden = hidden.masked_fill(position_zero.unsqueeze(-1), 0)
-
         context = get_forward_context()
-        backend = cast("DsaAttentionBackend", context.attention_backend)
-        metadata = context.metadata
-        is_dummy = bool(getattr(metadata, "is_dummy", False))
-        if is_dummy and input_embedding is None:
-            input_embedding = self.make_dummy_input_embedding(input_ids)
+        hidden_size = self.cfg.hidden_size
+        aux_width = self.cfg.hc_mult * hidden_size
         if input_embedding is None:
-            raise ValueError("DeepSeek-V4 MTP requires input_embedding from the target or previous draft step")
+            if not context.metadata.is_dummy:
+                message = "DeepSeek-V4 MTP requires input_embedding from the target or previous draft step"
+                raise ValueError(message)
+            input_embedding = self.norm.weight.new_zeros((input_ids.shape[0], aux_width), device=input_ids.device)
+        elif input_embedding.size(-1) not in (hidden_size, aux_width):
+            message = (
+                f"DeepSeek-V4 MTP input hidden size must be {hidden_size} or {aux_width}, "
+                f"but got {input_embedding.size(-1)}"
+            )
+            raise ValueError(message)
 
-        self._prepare_dsa_forward(backend, metadata, positions)
-        cp_ctx = self._build_cp_context(backend, metadata, positions)
+        positions = positions.to(torch.int64).contiguous()
+        cp_ctx = self._prepare_dsa_forward(context, positions)
+        hidden = self.embed_tokens(input_ids).masked_fill((positions == 0).unsqueeze(-1), 0)
 
-        if cp_ctx is not None and cp_ctx.enabled():
+        if cp_ctx is not None:
             hidden = cp_ctx.shard_rows(hidden)
             input_embedding = cp_ctx.shard_rows(input_embedding)
-            positions = cp_ctx.local_positions
 
         previous_hidden_states = input_embedding
         aux_hidden = torch.empty(0, dtype=hidden.dtype, device=hidden.device)
         for layer_id, layer in enumerate(self.layers):
-            compress_ratio = self.cfg.compress_ratios[layer_id]
-            if compress_ratio in (4, 128):
-                layer_cos_sin_cache = self.compress_rotary.cos_sin_cache
-            else:
-                layer_cos_sin_cache = self.rotary.cos_sin_cache
-            backend.select_dsa_layer_rope(layer_id, layer_cos_sin_cache, metadata)
-            if cp_ctx is not None and cp_ctx.enabled():
-                kv_cos, kv_sin = cp_ctx.global_rope(compress_ratio)
-                dsa = getattr(metadata, "dsa_metadata", None)
-                if dsa is None:
-                    raise RuntimeError("DeepSeek-V4 MTP CP requires prepared DSA metadata")
-                dsa.kv_cos = kv_cos
-                dsa.kv_sin = kv_sin
-            hidden, aux_hidden = layer(
-                hidden,
-                previous_hidden_states,
-                positions,
-                layer_cos_sin_cache,
-                input_ids,
-            )
+            hidden, aux_hidden = layer(hidden, previous_hidden_states, input_ids)
             record_layer_event(layer_id)
 
-        if cp_ctx is not None and cp_ctx.enabled():
+        if cp_ctx is not None:
             hidden = cp_ctx.gather_restore(hidden)
             aux_hidden = cp_ctx.gather_restore(aux_hidden)
         hidden = self.norm(hidden, None)
