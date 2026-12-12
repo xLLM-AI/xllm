@@ -32,8 +32,13 @@ std::pair<int32_t, std::string> serialize_http_error(const llm::Status& status,
       error_type = "invalid_request_error";
       break;
     case llm::StatusCode::RESOURCE_EXHAUSTED:
+    case llm::StatusCode::RATE_LIMITED:
       http_status = 429;
       error_type = "rate_limit_error";
+      break;
+    case llm::StatusCode::NOT_FOUND:
+      http_status = 404;
+      error_type = "not_found_error";
       break;
     case llm::StatusCode::UNAUTHENTICATED:
       http_status = 401;
