@@ -40,7 +40,6 @@ limitations under the License.
 #include "core/util/tensor_helper.h"
 #include "platform/device.h"
 #include "platform/platform.h"
-#include "runtime/dit_forward_params.h"
 #include "runtime/forward_runtime_state.h"
 
 namespace butil {
@@ -54,7 +53,6 @@ class PackedForwardInput;
 }  // namespace proto
 
 class ForwardInput;
-
 constexpr int32_t kUnknownPackedSampleCount = -1;
 
 namespace detail {
@@ -246,9 +244,6 @@ class ForwardOutput final {
   torch::Tensor expert_load_data;
   // EPLB prepare-attempt token completed by this worker.
   int64_t prepared_token = -1;
-
-  // dit output data
-  DiTForwardOutput dit_forward_output;
 };
 
 struct RawSampleOutput {
@@ -265,8 +260,6 @@ class RawForwardOutput final {
   std::vector<JsonObjectOutputError> json_object_errors;
   std::vector<int64_t> expert_load_data;
   int64_t prepared_token = -1;
-  // dit output data
-  DiTForwardOutput dit_forward_output;
 };
 
 }  // namespace xllm

@@ -17,6 +17,7 @@ sidebar:
 ```bash
 git submodule update --init --recursive
 python setup.py install --device npu
+(cd xllm-diffusion && python setup.py install --device npu)
 ```
 
 运行服务前加载 Ascend 环境及依赖库路径，并安装 FFmpeg，确保
@@ -70,7 +71,7 @@ export MODEL_PATH=/path/to/MiniMax-H3
 export OMP_NUM_THREADS=8
 export HCCL_BUFFSIZE=256
 
-xllm serve \
+xllm-diffusion serve \
   --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3 \
   --tp_size=2 --sp_size=2 --cfg_size=1 --vae_size=4 \
   --text_encoder_tp_size=1 --dit_h3_task_type=fl2va \

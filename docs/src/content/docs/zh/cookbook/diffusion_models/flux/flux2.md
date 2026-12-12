@@ -74,10 +74,12 @@ pre-commit install
 git submodule update --init --recursive
 ```
 
-执行编译，在`build/`下生成可执行文件`build/xllm/core/server/xllm`：
+从仓库根目录安装共享运行时及独立的 `xllm_diffusion` 应用：
 
 ```bash
-python setup.py build
+python setup.py install --device npu
+(cd xllm-diffusion && python setup.py install --device npu)
+export XLLM_DIFFUSION_BINARY="$(python -c 'from pathlib import Path; import xllm_diffusion; print(Path(xllm_diffusion.__file__).parent / "xllm_diffusion")')"
 ```
 
 ## 3.启动模型
@@ -128,7 +130,7 @@ for (( i=0; i<$NNODES; i++ ))
 do
   PORT=$((START_PORT + i))
   LOG_FILE="$LOG_DIR/mistral_node_$i.log"
-  ./build/xllm/core/server/xllm \
+  "$XLLM_DIFFUSION_BINARY" \
     --model $MODEL_PATH \
     --port $PORT \
     --master_node_addr=$MASTER_NODE_ADDR \
@@ -199,7 +201,7 @@ for (( i=0; i<2; i++ ))
 do
   PORT=$((START_PORT + i))
   LOG_FILE="$LOG_DIR/dit_node_$i.log"
-  ./build/xllm/core/server/xllm \
+  "$XLLM_DIFFUSION_BINARY" \
     --model="/export/home/models/flux2/" \
     --max_memory_utilization=0.6 \
     --backend="dit" \

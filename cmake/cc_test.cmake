@@ -164,16 +164,18 @@ function(cc_test)
     return()
   endif()
 
-  # The GoogleTest source scanner does not match multiline test declarations.
-  # Normalize whitespace only in discovery copies; compile the original sources
-  # and watch them for changes so adding a test still regenerates CTest entries.
+  # Older GoogleTest scanners require single-line declarations. Newer ones
+  # scan one line at a time, so preserve the line breaks between tests.
   set(_cc_test_discovery_sources "")
   foreach(src IN LISTS _CC_TEST_SRCS)
     get_filename_component(_original_source "${src}" ABSOLUTE
       BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
     file(READ "${_original_source}" _discovery_contents)
-    string(REGEX REPLACE "[\r\n\t]" " "
-      _discovery_contents "${_discovery_contents}")
+    set(_space "[ \r\n\t]*")
+    set(_identifier "([A-Za-z_0-9]+)")
+    string(REGEX REPLACE
+      "((TYPED_TEST|TEST)_?[FP]?)${_space}\\(${_space}${_identifier}${_space},${_space}${_identifier}${_space}\\)"
+      "\\1(\\3, \\4)" _discovery_contents "${_discovery_contents}")
     string(SHA256 _source_hash "${_original_source}")
     set(_discovery_source
       "${CMAKE_CURRENT_BINARY_DIR}/gtest-discovery/${_source_hash}.cpp")

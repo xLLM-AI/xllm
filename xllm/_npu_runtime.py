@@ -43,22 +43,35 @@ def _prepare_mindiesd() -> None:
         import_module("mindiesd")
 
 
-def configure_npu_runtime(binary_path: str) -> Path | None:
-    """Select the operator bundle belonging to the binary about to be run.
+def _configure_kernel_operators(binary: Path) -> None:
+    application = binary.absolute().parent
+    kernel = application.parent / "xllm_kernel"
+    runtime = Path(__file__).absolute().parent
+    # A native host can find sibling wheels itself. Only use the launcher's
+    # editable kernel for its own applications, never for an external binary.
+    if not kernel.is_dir() and application in (runtime, runtime.with_name("xllm_diffusion")):
+        spec = find_spec("xllm_kernel")
+        if spec is None or spec.origin is None:
+            return
+        kernel = Path(spec.origin).parent
+        triton = kernel / "triton_npu/binary"
+        if triton.is_dir():
+            os.environ.setdefault("TRITON_BINARY_PATH", str(triton))
 
-    The source-tree launcher can select an installed binary or an explicit
-    ``--binary-path``. Only inspect that binary's directory, so an unrelated
-    launcher's bundled operators cannot override its runtime dependencies.
-    Return the validated API library for callers loading an extension in the
-    current process; changing LD_LIBRARY_PATH only affects future processes.
-    """
-    binary = Path(binary_path)
-    kernel_opp = binary.absolute().parent.parent / "xllm_kernel/ascendc_opp"
     for name in ("xllm_kernel_math", "xllm_kernel"):
-        vendor = kernel_opp / name
+        vendor = kernel / "ascendc_opp" / name
         if vendor.is_dir():
             _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", vendor)
 
+
+def configure_npu_runtime(binary_path: str) -> Path | None:
+    """Select the operator bundle belonging to the binary about to be run.
+
+    Return the validated API library for callers loading an extension in the
+    current process. Changing LD_LIBRARY_PATH only affects future processes.
+    """
+    binary = Path(binary_path)
+    _configure_kernel_operators(binary)
     opp_root = binary.resolve().parent / "opp"
     if not os.path.lexists(opp_root):
         _prepare_mindiesd()

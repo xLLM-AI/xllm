@@ -48,8 +48,13 @@ pre-commit install
 git submodule update --init --recursive
 ```
 
+The root build reuses an installed kernel SDK. If none is available, it builds the SDK from `xllm-kernel/` in a separate staging directory. In this case, `bdist_wheel` produces both the kernel and runtime wheels, and `install` installs both.
+
 In a new image, the first compilation of xllm takes a long time because all dependencies in vcpkg need to be compiled, but subsequent compilations will be much faster.
 ```bash
+# Optional when working on the kernel SDK
+python -m pip install ./xllm-kernel --no-build-isolation --no-deps
+
 # Build the C++ binaries and Python extension (without unit-test targets)
 python setup.py build
 
@@ -77,6 +82,8 @@ run `python setup.py test` explicitly when needed. `SKIP_EXPORT=1` disables
 the Python extension in the normal build. Set `MAX_JOBS` to control native
 compilation parallelism. NPU test runs should use `CTEST_PARALLEL=1` to avoid
 exceeding the device's process limit.
+
+Diffusion is built after installing xLLM: run `cd xllm-diffusion && python setup.py install`. It uses the installed kernel and xLLM SDKs without rebuilding them. See the [diffusion architecture guide](/en/dev_guide/dit_architecture/).
 
 ## Launch xllm
 Please refer to [How to Launch xllm](/en/getting_started/launch_xllm/).

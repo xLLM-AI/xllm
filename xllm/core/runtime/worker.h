@@ -45,6 +45,8 @@ class Worker {
 
   ~Worker();
 
+  WorkerImpl& implementation() { return *impl_; }
+
   // Stop ingress before waking result waiters and draining service queues.
   void begin_shutdown();
 
@@ -130,9 +132,6 @@ class Worker {
   // Run the model asynchronously.
   folly::SemiFuture<std::optional<ForwardOutput>> step_async(
       const ForwardInput& inputs);
-
-  folly::SemiFuture<std::optional<ForwardOutput>> step_async(
-      const DiTForwardInput& inputs);
 
   folly::SemiFuture<folly::Unit> process_group_test_async();
 

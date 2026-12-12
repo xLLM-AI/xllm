@@ -1,0 +1,140 @@
+/* Copyright 2025-2026 The xLLM Authors.
+Copyright 2024 The ScaleLLM Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "xllm-diffusion/distributed_runtime/dit_engine.h"
+
+#include <glog/logging.h>
+#include <sys/sysinfo.h>
+
+#include <utility>
+
+#include "common/types.h"
+#include "core/common/global_flags.h"
+#include "core/common/metrics.h"
+#include "core/distributed_runtime/remote_worker.h"
+#include "core/platform/device.h"
+#include "framework/parallel_state/parallel_args.h"
+#include "framework/parallel_state/parallel_state.h"
+#include "runtime/worker.h"
+#include "util/env_var.h"
+#include "util/timer.h"
+
+namespace xllm {
+DiTEngine::DiTEngine(
+    const runtime::Options& options,
+    std::shared_ptr<DistributedWorkerManager> distributed_worker_manager)
+    : options_(options),
+      distributed_worker_manager_(std::move(distributed_worker_manager)) {
+  auto master_node_addr = options.master_node_addr().value_or("");
+  CHECK(!master_node_addr.empty())
+      << " DIT need to set master node addr, Please set --master_node_addr.";
+
+  const auto& devices = options_.devices();
+  CHECK_GT(devices.size(), 0) << "At least one device is required";
+
+  CHECK(!devices[0].is_cpu()) << "CPU device is not supported";
+  const auto device_type = devices[0].type();
+  for (size_t i = 0; i < devices.size(); ++i) {
+    CHECK(devices[i].type() == device_type)
+        << "All devices should be the same type";
+  }
+
+  // setup all workers and create worker clients in nnode_rank=0 engine side.
+  setup_workers(options);
+  worker_clients_num_ = worker_clients_.size();
+
+  forward_input_factory_ = std::make_unique<DiTForwardInputFactory>();
+}
+
+void DiTEngine::setup_workers(const runtime::Options& options) {
+  if (!distributed_worker_manager_) {
+    distributed_worker_manager_ =
+        std::make_shared<DistributedWorkerManager>(options);
+  }
+  worker_clients_ = distributed_worker_manager_->get_worker_clients();
+  execution_transports_.reserve(worker_clients_.size());
+  for (const auto& client : worker_clients_) {
+    auto* remote = dynamic_cast<RemoteWorker*>(client.get());
+    CHECK(remote != nullptr) << "Diffusion requires remote execution clients";
+    execution_transports_.emplace_back(
+        std::make_unique<DiTWorkerTransport>(remote->transport(), options));
+  }
+}
+
+bool DiTEngine::init() {
+  if (!init_model()) {
+    LOG(ERROR) << "Failed to init model from: " << options_.model_path();
+    return false;
+  }
+  return true;
+}
+
+bool DiTEngine::init_model() {
+  const std::string& model_path = options_.model_path();
+
+  // init model for each worker in parallel
+  // multiple workers, call async init
+  std::vector<folly::SemiFuture<bool>> futures;
+  futures.reserve(worker_clients_num_);
+  for (auto& worker : worker_clients_) {
+    futures.push_back(worker->init_model_async(
+        model_path, options_.random_seed(), MasterStatus::WAKEUP));
+  }
+
+  // wait for all futures to complete
+  auto results = folly::collectAll(futures).get();
+  LOG(INFO) << "All workers completed model initialization.";
+  for (const auto& result : results) {
+    if (!result.value()) {
+      return false;
+    }
+  }
+
+  LOG(INFO) << "All workers successfully initialized the model.";
+  return true;
+}
+
+DiTForwardOutput DiTEngine::step(std::vector<DiTBatch>& batches) {
+  if (worker_clients_.empty()) {
+    // empty worker, return
+    return {};
+  }
+
+  Timer timer;
+  auto forward_input = forward_input_factory_->create_input(batches[0]);
+  COUNTER_ADD(prepare_input_latency_seconds, timer.elapsed_seconds());
+
+  std::vector<folly::SemiFuture<std::optional<DiTForwardOutput>>> futures;
+  futures.reserve(worker_clients_num_);
+
+  for (auto worker_rank = 0; worker_rank < worker_clients_num_; ++worker_rank) {
+    futures.emplace_back(
+        execution_transports_[worker_rank]->execute_async(forward_input));
+  }
+
+  // wait for the all future to complete
+  auto results = folly::collectAll(futures).get();
+
+  // return the result from the driver
+  CHECK(results.front().hasValue()) << "DiT driver execution failed";
+  auto forward_output = std::move(results.front().value());
+  CHECK(forward_output.has_value()) << "DiT driver returned no output";
+  DiTForwardOutput output = std::move(*forward_output);
+  batches[0].process_forward_output(output);
+  return output;
+}
+
+}  // namespace xllm

@@ -22,7 +22,6 @@ cc_library(
     worker_model_codec.h
   SRCS
     worker_model_codec_token.cpp
-    worker_model_codec_dit.cpp
   DEPS
     :common
     :config
@@ -38,7 +37,6 @@ cc_library(
     distributed_runtime
   HDRS
     engine.h
-    dit_engine.h
     llm_engine.h
     vlm_engine.h
     speculative_engine.h
@@ -55,7 +53,6 @@ cc_library(
     kv_capacity_planner.h
     worker_step_dispatch.h
   SRCS
-    dit_engine.cpp
     llm_engine.cpp
     vlm_engine.cpp
     speculative_engine.cpp
@@ -69,6 +66,7 @@ cc_library(
   DEPS
     :common
     :worker_service
+    :backend_registry
     :api_response
     :batch
     :worker_model_codec
@@ -141,14 +139,12 @@ cc_library(
     master_manager.h
     master_factory.h
     vlm_master.h
-    dit_master.h
   SRCS
     llm_master.cpp
     master.cpp
     master_manager.cpp
     master_factory.cpp
     vlm_master.cpp
-    dit_master.cpp
   DEPS
     :runtime_options_creator
     :api_response

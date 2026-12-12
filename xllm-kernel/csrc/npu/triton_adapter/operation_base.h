@@ -127,6 +127,11 @@ inline std::vector<std::filesystem::path> get_candidate_binary_roots() {
   std::filesystem::path current_object_dir = get_current_object_dir();
   if (!current_object_dir.empty()) {
     append_unique_path(&roots, current_object_dir / "triton_npu" / "binary");
+    for (const auto& root : {current_object_dir,
+                             current_object_dir.parent_path(),
+                             current_object_dir.parent_path().parent_path()}) {
+      append_unique_path(&roots, root / "xllm_kernel/triton_npu/binary");
+    }
   }
 
   std::filesystem::path executable_dir = get_executable_dir();

@@ -16,10 +16,8 @@ limitations under the License.
 #include <aclnn/acl_meta.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
-#include "core/common/macros.h"
-#include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
-#include "core/kernels/npu/utils.h"
-#include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
+#include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
+#include "csrc/npu/utils.h"
 
 namespace xllm::kernel::npu {
 
@@ -57,15 +55,17 @@ void replace_token(torch::Tensor& dst,
   create_acltensor(&src_ids, src);
   uint64_t workspace_size = 0;
   aclOpExecutor* executor;
-  CHECK_ACL_SUCCESS(
+  CHECK_EQ(
       get_workspace_size(dst_ids, src_ids, dst_ids, &workspace_size, &executor),
-      "replace_token: failed to get workspace size");
+      ACL_SUCCESS)
+      << "replace_token: failed to get workspace size";
   void* workspace_addr = nullptr;
-  CHECK_ACL_SUCCESS(launch(workspace_addr, workspace_size, executor, stream),
-                    "replace_token: failed to replace token");
+  CHECK_EQ(launch(workspace_addr, workspace_size, executor, stream),
+           ACL_SUCCESS)
+      << "replace_token: failed to replace token";
   if (synchronize_stream) {
-    CHECK_ACL_SUCCESS(aclrtSynchronizeStream(stream),
-                      "replace_token: failed to synchronize stream");
+    CHECK_EQ(aclrtSynchronizeStream(stream), ACL_SUCCESS)
+        << "replace_token: failed to synchronize stream";
   }
   aclDestroyTensor(dst_ids);
   aclDestroyTensor(src_ids);

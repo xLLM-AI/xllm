@@ -1,11 +1,15 @@
 include MANIFEST.in
 include CMakeLists.txt
+recursive-include cmake *.cmake *.cmake.in CMakeLists.txt
 include LICENSE
 include .gitmodules
 recursive-include src *.*
 recursive-include xllm *.py
+include xllm-kernel/CMakeLists.txt
 recursive-include xllm-kernel *.py *.toml *.md *.cpp *.h
-recursive-include xllm-kernel/cmake CMakeLists.txt *.cmake
+recursive-include xllm-kernel/cmake CMakeLists.txt *.cmake *.cmake.in
+recursive-include xllm-kernel/csrc/npu *.hpp
+prune xllm-kernel/build
 include xllm-kernel/cmake/glog/COPYING
 recursive-include xllm-kernel/csrc/ascendc CMakeLists.txt *.cmake *.txt *.hpp *.inc
 recursive-include xllm-kernel/csrc/npu CMakeLists.txt *.cmake

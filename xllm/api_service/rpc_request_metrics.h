@@ -13,18 +13,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#pragma once
+
 #include <brpc/controller.h>
 
 #include "core/common/metrics.h"
+#include "core/util/closure_guard.h"
 
 namespace xllm {
 
-static void request_in_metric(void* context) {
-  COUNTER_INC(server_request_in_total);
-}
-
-static void request_out_metric(void* context) {
-  auto ctrl = reinterpret_cast<brpc::Controller*>(context);
+inline void record_request_outcome(const brpc::Controller* ctrl) {
   if (ctrl == nullptr) {
     LOG(ERROR) << "ctrl is nullptr";
     return;
@@ -38,6 +36,17 @@ static void request_out_metric(void* context) {
       COUNTER_INC(server_request_total_limit);
     }
   }
+}
+
+inline ClosureGuard make_request_guard(
+    google::protobuf::RpcController* controller,
+    google::protobuf::Closure* done) {
+  return ClosureGuard(
+      done,
+      [](void*) { COUNTER_INC(server_request_in_total); },
+      [controller](void*) {
+        record_request_outcome(static_cast<brpc::Controller*>(controller));
+      });
 }
 
 }  // namespace xllm

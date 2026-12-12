@@ -151,7 +151,8 @@ class CcTestRegistrationTest(unittest.TestCase):
         return {
             "name": test["name"].removeprefix(prefix),
             "command": test["command"][1:],
-            "properties": sorted(test["properties"], key=lambda item: item["name"]),
+            # The reference and the scanned sources have different file paths.
+            "properties": {p["name"]: p["value"] for p in test["properties"] if p["name"] != "DEF_SOURCE_LINE"},
         }
 
     def _regenerate(self) -> None:
@@ -196,15 +197,14 @@ class CcTestRegistrationTest(unittest.TestCase):
         copies = list((self._build / "gtest-discovery").glob("*.cpp"))
         self.assertEqual(len(copies), 2)
         expected = {
-            re.sub(b"[\r\n\t]", b" ", source.read_bytes().replace(b"\r\n", b"\n"))
-            for source in (self._relative_source, self._absolute_source)
+            re.sub(rb"\s+", b"", source.read_bytes()) for source in (self._relative_source, self._absolute_source)
         }
-        self.assertEqual({copy.read_bytes() for copy in copies}, expected)
+        self.assertEqual({re.sub(rb"\s+", b"", copy.read_bytes()) for copy in copies}, expected)
+        self.assertTrue(any(_LITERALS in copy.read_text() for copy in copies))
         compile_sources = (self._build / "compile-sources.txt").read_text().split(";")
         self.assertEqual(compile_sources, ["a/same_test.cpp", str(self._absolute_source)])
 
-        ninja = (self._build / "build.ninja").read_text().replace("$ ", " ")
-        rerun = next(line for line in ninja.splitlines() if line.startswith("build build.ninja: RERUN_CMAKE"))
+        rerun = self._run([_NINJA, "-C", str(self._build), "-t", "query", "build.ninja"])
         self.assertIn(str(self._relative_source), rerun)
         self.assertIn(str(self._absolute_source), rerun)
         for copy in copies:

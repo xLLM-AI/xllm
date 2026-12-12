@@ -1,10 +1,5 @@
 include(cc_library)
 
-add_subdirectory("${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/atb_adapter"
-  "${CMAKE_BINARY_DIR}/xllm-kernel/atb_adapter")
-add_subdirectory("${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/triton_adapter"
-  "${CMAKE_BINARY_DIR}/xllm-kernel/triton_adapter")
-
 add_subdirectory(tilelang)
 
 add_subdirectory(xllm_ops)
@@ -35,24 +30,21 @@ cc_library(
     npu_rain_fusion_attention.cpp
     npu_grouped_matmul.cpp
     npu_moe_gating_topk_softmax.cpp
-    "${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/mega_moe.cpp"
-    "${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/dispatch_ffn_combine.cpp"
-    "${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/dispatch_gmm_combine_decode.cpp"
     npu_moe_distribute_combine_v2.cpp
     npu_moe_distribute_dispatch_v2.cpp
     npu_moe_init_routing_v2.cpp
     npu_moe_token_unpermute.cpp
     rope.cpp
     npu_recurrent_gated_delta_rule.cpp
-    utils.cpp
     w4a8_dynamic_moe_preprocess.cpp
     npu_ops_library.cpp
   INCLUDES
-    "${PROJECT_SOURCE_DIR}/xllm-kernel"
     "$ENV{PYTORCH_NPU_INSTALL_PATH}/include/third_party/op-plugin"
   DEPS
     :util
+    XLLMKernel::native
     :atb_adapter
+    atb_customize
     :triton_adapter
     :tilelang_kernels
     xllm_ops

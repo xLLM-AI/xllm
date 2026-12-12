@@ -75,10 +75,12 @@ pre-commit install
 git submodule update --init --recursive
 ```
 
-Run the build to generate the executable `build/xllm/core/server/xllm` under `build/`:
+Install the shared runtime and the standalone `xllm_diffusion` application from the repository root:
 
 ```bash
-python setup.py build
+python setup.py install --device npu
+(cd xllm-diffusion && python setup.py install --device npu)
+export XLLM_DIFFUSION_BINARY="$(python -c 'from pathlib import Path; import xllm_diffusion; print(Path(xllm_diffusion.__file__).parent / "xllm_diffusion")')"
 ```
 
 ## 3. Start the Model
@@ -129,7 +131,7 @@ for (( i=0; i<$NNODES; i++ ))
 do
   PORT=$((START_PORT + i))
   LOG_FILE="$LOG_DIR/mistral_node_$i.log"
-  ./build/xllm/core/server/xllm \
+  "$XLLM_DIFFUSION_BINARY" \
     --model $MODEL_PATH \
     --port $PORT \
     --master_node_addr=$MASTER_NODE_ADDR \
@@ -200,7 +202,7 @@ for (( i=0; i<2; i++ ))
 do
   PORT=$((START_PORT + i))
   LOG_FILE="$LOG_DIR/dit_node_$i.log"
-  ./build/xllm/core/server/xllm \
+  "$XLLM_DIFFUSION_BINARY" \
     --model="/export/home/models/flux2/" \
     --max_memory_utilization=0.6 \
     --backend="dit" \

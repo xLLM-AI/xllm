@@ -10,8 +10,6 @@ cc_library(
     kv_cache_config.h
     disagg_pd_config.h
     distributed_config.h
-    cache_dit_config.h
-    dit_config.h
     eplb_config.h
     execution_config.h
     help_formatter.h
@@ -32,8 +30,6 @@ cc_library(
     kv_cache_config.cpp
     disagg_pd_config.cpp
     distributed_config.cpp
-    cache_dit_config.cpp
-    dit_config.cpp
     eplb_config.cpp
     execution_config.cpp
     help_formatter.cpp

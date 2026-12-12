@@ -33,6 +33,12 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+# Source checkouts keep diffusion beside the shared xllm tree. Wheels stage it
+# under xllm.python, preserving the same import contract in both environments.
+_diffusion_python = Path(__file__).resolve().parents[2] / "xllm-diffusion" / "python"
+if _diffusion_python.is_dir():
+    __path__.append(str(_diffusion_python))
+
 _runtime_kernels: ModuleType | None = None
 
 

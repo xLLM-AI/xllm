@@ -24,17 +24,12 @@ class MooncakeRuntimeStagingTest(unittest.TestCase):
     def setUp(self) -> None:
         self.setup = _load_setup_module()
 
-    def test_stages_asio_and_liburing_soname(self) -> None:
+    def test_stages_liburing_soname(self) -> None:
         with (
             tempfile.TemporaryDirectory() as cmake_dir,
             tempfile.TemporaryDirectory() as library_dir,
             tempfile.TemporaryDirectory() as extdir,
         ):
-            asio_dir = os.path.join(cmake_dir, "mooncake-common")
-            os.makedirs(asio_dir)
-            with open(os.path.join(asio_dir, "libasio.so"), "w", encoding="utf-8") as library:
-                library.write("asio")
-
             versioned_uring = os.path.join(library_dir, "liburing.so.2.5")
             with open(versioned_uring, "w", encoding="utf-8") as library:
                 library.write("uring")
@@ -43,10 +38,8 @@ class MooncakeRuntimeStagingTest(unittest.TestCase):
             with open(os.path.join(cmake_dir, "CMakeCache.txt"), "w", encoding="utf-8") as cache:
                 cache.write(f"URING_LIB:FILEPATH={uring_link}\n")
 
-            self.setup._stage_mooncake_runtime_binaries(cmake_dir, extdir)
+            self.setup._stage_mooncake_liburing(cmake_dir, extdir)
 
-            with open(os.path.join(extdir, "libasio.so"), encoding="utf-8") as library:
-                self.assertEqual(library.read(), "asio")
             with open(os.path.join(extdir, "liburing.so.2"), encoding="utf-8") as library:
                 self.assertEqual(library.read(), "uring")
 
@@ -56,19 +49,16 @@ class MooncakeRuntimeStagingTest(unittest.TestCase):
                 cache.write("URING_LIB:FILEPATH=URING_LIB-NOTFOUND\n")
 
             with self.assertRaisesRegex(RuntimeError, "CMake did not resolve URING_LIB"):
-                self.setup._stage_mooncake_runtime_binaries(cmake_dir, extdir)
+                self.setup._stage_mooncake_liburing(cmake_dir, extdir)
 
     def test_fails_when_resolved_liburing_is_missing(self) -> None:
         with tempfile.TemporaryDirectory() as cmake_dir, tempfile.TemporaryDirectory() as extdir:
-            asio_dir = os.path.join(cmake_dir, "mooncake-common")
-            os.makedirs(asio_dir)
-            open(os.path.join(asio_dir, "libasio.so"), "w", encoding="utf-8").close()
             missing_library = os.path.join(cmake_dir, "liburing.so.2")
             with open(os.path.join(cmake_dir, "CMakeCache.txt"), "w", encoding="utf-8") as cache:
                 cache.write(f"URING_LIB:FILEPATH={missing_library}\n")
 
             with self.assertRaisesRegex(RuntimeError, missing_library):
-                self.setup._stage_mooncake_runtime_binaries(cmake_dir, extdir)
+                self.setup._stage_mooncake_liburing(cmake_dir, extdir)
 
     def test_rejects_incompatible_liburing_soname(self) -> None:
         with (
@@ -82,7 +72,7 @@ class MooncakeRuntimeStagingTest(unittest.TestCase):
                 cache.write(f"URING_LIB:FILEPATH={incompatible_library}\n")
 
             with self.assertRaisesRegex(RuntimeError, "incompatible library"):
-                self.setup._stage_mooncake_runtime_binaries(cmake_dir, extdir)
+                self.setup._stage_mooncake_liburing(cmake_dir, extdir)
 
 
 if __name__ == "__main__":

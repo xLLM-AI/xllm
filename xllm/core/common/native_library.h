@@ -80,7 +80,7 @@ constexpr NativeLibraryBuildInfo native_library_build_info() {
   constexpr uint64_t kStandardLibraryVersion = 0;
 #endif
 
-  return {3,
+  return {5,
           sizeof(NativeLibraryBuildInfo),
           NATIVE_LIBRARY_BUILD_REVISION,
           NATIVE_LIBRARY_BUILD_VERSION,

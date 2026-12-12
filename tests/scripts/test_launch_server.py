@@ -25,6 +25,7 @@ import sysconfig
 import tempfile
 import textwrap
 import unittest
+from importlib.machinery import PathFinder
 from pathlib import Path
 from unittest import mock
 
@@ -370,6 +371,26 @@ class NpuRuntimeTest(unittest.TestCase):
         configure_npu_runtime(str(binary))
 
         self.assertEqual(dict(os.environ), original)
+
+    def test_editable_kernel_provides_operators_to_both_applications(self) -> None:
+        packages = self.root / "site-packages"
+        kernel = self.root / "checkout/python/xllm_kernel"
+        vendor = kernel / "ascendc_opp/xllm_kernel"
+        triton = kernel / "triton_npu/binary"
+        vendor.mkdir(parents=True)
+        triton.mkdir(parents=True)
+        (kernel / "__init__.py").touch()
+
+        with (
+            mock.patch("xllm._npu_runtime.__file__", str(packages / "xllm/_npu_runtime.py")),
+            mock.patch("xllm._npu_runtime.find_spec", lambda name: PathFinder.find_spec(name, [str(kernel.parent)])),
+        ):
+            for application in ("xllm", "xllm_diffusion"):
+                with self.subTest(application=application), mock.patch.dict(os.environ):
+                    binary = self._make_binary(packages / application, bundle=False)
+                    configure_npu_runtime(str(binary))
+                    self.assertEqual(os.environ["ASCEND_CUSTOM_OPP_PATH"], f"{vendor}:/external/vendor")
+                    self.assertEqual(os.environ["TRITON_BINARY_PATH"], str(triton))
 
     def test_bundled_vendor_precedes_external_paths_and_repeated_calls_are_idempotent(self) -> None:
         binary = self._make_binary(self.root / "installed")

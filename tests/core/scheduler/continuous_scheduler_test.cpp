@@ -31,7 +31,6 @@
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
-#include "core/scheduler/dit_scheduler.h"
 #include "core/scheduler/request_output_dispatcher.h"
 #include "core/scheduler/scheduler_notifier_test_peer.h"
 #include "core/util/tensor_helper.h"
@@ -855,36 +854,6 @@ TEST(ContinuousSchedulerTest, ResponseWorkersUseInstanceThreadCount) {
     scheduler.wait_for_responses();
     EXPECT_TRUE(all_responses_started);
   }
-}
-
-TEST(DiTAsyncResponseProcessorTest, ResponseWorkersUseExplicitThreadCount) {
-  ScopedConfigValue<int32_t> global_response_threads(
-      ServiceConfig::get_instance().num_response_handling_threads(), 1);
-  auto gate = std::make_shared<ResponseGate>();
-  DiTAsyncResponseProcessor processor(/*num_response_handling_threads=*/2,
-                                      /*disable_log_stats=*/true);
-  for (int32_t i = 0; i < 2; ++i) {
-    DiTRequestState state(
-        DiTInputParams{},
-        DiTGenerationParams{},
-        [gate](const DiTRequestOutput& /*output*/) {
-          gate->wait_until_released();
-          return true;
-        },
-        DiTRequestKind::kImage);
-    auto request = std::make_shared<DiTRequest>(std::to_string(i),
-                                                /*x_request_id=*/"",
-                                                /*x_request_time=*/"",
-                                                std::move(state));
-    processor.process_failed_request(
-        std::move(request),
-        Status(StatusCode::INVALID_ARGUMENT, "invalid request"));
-  }
-
-  const bool all_responses_started = gate->wait_for_entries(/*count=*/2);
-  gate->release();
-  processor.wait_completion();
-  EXPECT_TRUE(all_responses_started);
 }
 
 TEST(EnginePrefixCacheTest, FullAttentionDecodeStillReusesKvPrefixes) {

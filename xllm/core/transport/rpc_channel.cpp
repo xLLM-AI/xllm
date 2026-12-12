@@ -653,43 +653,6 @@ void ExecuteLLMModelClosure::Run() {
   promise.setValue(std::move(output));
 }
 
-void RpcChannel::execute_dit_model_async(
-    const DiTForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise) {
-  execute_dit_model_with_brpc(input, promise);
-}
-
-bool RpcChannel::execute_dit_model_with_brpc(
-    const DiTForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise) {
-  proto::DITForwardRequest request;
-  if (!input.to_packed_proto(request.mutable_packed_input())) {
-    LOG(ERROR) << "Failed to pack DiTForwardInput for remote execution";
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return false;
-  }
-  auto* done = new ExecuteDITModelClosure();
-  done->promise = std::move(promise);
-  stub_->ExecuteDITModel(&done->cntl, &request, &done->pb_output, done);
-  return true;
-}
-
-void ExecuteDITModelClosure::Run() {
-  std::unique_ptr<ExecuteDITModelClosure> self_guard(this);
-  if (cntl.Failed()) {
-    LOG(ERROR) << "ExecuteDITModel failed: " << cntl.ErrorText();
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return;
-  }
-  RawForwardOutput output;
-  if (!decode_dit_output(pb_output, output)) {
-    LOG(ERROR) << "Failed to decode DIT model output";
-    promise.setValue(std::optional<RawForwardOutput>{});
-    return;
-  }
-  promise.setValue(std::move(output));
-}
-
 void RpcChannel::execute_vlm_model_async(
     const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,

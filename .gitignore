@@ -61,5 +61,9 @@ compile_commands.json
 /logs
 /log
 
-# Generated CANN operator package for in-place builds.
+# Generated SDK and operator artifacts for in-place kernel builds.
 /xllm-kernel/python/xllm_kernel/ascendc_opp/
+/xllm-kernel/python/xllm_kernel/include/
+/xllm-kernel/python/xllm_kernel/lib/
+/xllm-kernel/python/xllm_kernel/tilelang/
+/xllm-kernel/python/xllm_kernel/triton_npu/

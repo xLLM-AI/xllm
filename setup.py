@@ -19,16 +19,12 @@ import re
 import shutil
 import subprocess
 import sys
+from functools import cache
+from pathlib import Path
 from typing import Any
 
-from setuptools import Command, Extension, find_namespace_packages, find_packages, setup
+from setuptools import Extension, find_namespace_packages, setup
 from setuptools.command.build_ext import build_ext
-from setuptools.command.install import install
-
-try:
-    from setuptools.command.bdist_wheel import bdist_wheel
-except ModuleNotFoundError:
-    from wheel.bdist_wheel import bdist_wheel
 
 from scripts.build_support.env import (
     get_cxx_abi,
@@ -41,16 +37,15 @@ from scripts.build_support.env import (
     set_musa_envs,
     set_npu_envs,
 )
+from scripts.build_support.install import InstallWheel, NativeWheel, installed_kernel_sdk
 from scripts.build_support.utils import (
     check_and_install_pre_commit,
     configure_ccache,
     ensure_mooncake_go_toolchain,
-    get_ascend_platform,
     get_base_dir,
     get_cmake_dir,
     get_cpu_arch,
     get_device_type,
-    get_python_version,
     get_torch_cmake_prefix_path,
     get_torch_version,
     get_version,
@@ -65,7 +60,14 @@ BUILD_EXPORT: bool = True
 def _stage_native_sdk(cmake_cmd: str, cmake_dir: str, extdir: str, env: dict[str, str]) -> None:
     """Install the extension SDK into the wheel without runtime dependencies."""
     # Remove headers from previous builds so renamed or deleted APIs do not ship.
-    for relative_path in ("include/xllm", "lib/cmake/XLLMNative"):
+    for relative_path in (
+        "include/xllm",
+        "include/xllm-diffusion",
+        "include/vendor",
+        "include/third_party",
+        "lib/cmake/XLLMNative",
+        "lib/cmake/XLLM",
+    ):
         destination = os.path.join(extdir, relative_path)
         if os.path.isdir(destination):
             shutil.rmtree(destination)
@@ -73,34 +75,6 @@ def _stage_native_sdk(cmake_cmd: str, cmake_dir: str, extdir: str, env: dict[str
         [cmake_cmd, "--install", cmake_dir, "--prefix", extdir, "--component", "native_sdk"],
         env=env,
     )
-
-
-def _maybe_compile_tilelang_kernels(device: str, jobs: int | str | None = None) -> None:
-    if device != "npu":
-        return
-    target_platform = get_ascend_platform()
-
-    output_root = os.path.join(get_cmake_dir(), "xllm", "compiler", "tilelang")
-    os.makedirs(output_root, exist_ok=True)
-
-    env = os.environ.copy()
-    base_dir = get_base_dir()
-
-    cmd = [
-        sys.executable,
-        os.path.join(base_dir, "xllm", "compiler", "tilelang_launcher.py"),
-        "compile-kernels",
-        "--target",
-        "ascend",
-        "--output-root",
-        output_root,
-        "--device",
-        target_platform,
-    ]
-    if jobs is not None:
-        cmd.extend(["--jobs", str(jobs)])
-    logger.info("compiling TileLang kernels via source-tree launcher")
-    subprocess.check_call(cmd, cwd=base_dir, env=env)
 
 
 def _stage_python_kernel_package(py_pkg_src: str, py_pkg_dst: str, device: str) -> None:
@@ -138,48 +112,6 @@ def _stage_python_kernel_package(py_pkg_src: str, py_pkg_dst: str, device: str) 
         os.path.join(py_pkg_dst, f"kernels_{device}"),
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
-
-
-def _stage_triton_npu_runtime_binaries(base_dir: str, extdir: str, device: str) -> None:
-    if device != "npu":
-        return
-
-    env_path = os.environ.get("TRITON_BINARY_PATH")
-    if env_path:
-        source_dir = env_path
-    else:
-        source_dir = os.path.join(
-            get_cmake_dir(),
-            "xllm-kernel",
-            "triton_npu",
-            "binary",
-        )
-
-    if not os.path.isdir(source_dir):
-        raise RuntimeError(
-            f"Triton NPU binary directory does not exist: {source_dir}\n"
-            "Hint: Ensure the CMake build completed successfully, or set "
-            "TRITON_BINARY_PATH to a directory containing pre-built binaries."
-        )
-
-    dest_dir = os.path.join(extdir, "triton_npu", "binary")
-    if os.path.isdir(dest_dir):
-        shutil.rmtree(dest_dir)
-    os.makedirs(dest_dir, exist_ok=True)
-
-    copied_count = 0
-    for item in sorted(os.listdir(source_dir)):
-        if not item.endswith((".npubin", ".json")):
-            continue
-        source_path = os.path.join(source_dir, item)
-        if not os.path.isfile(source_path):
-            continue
-        shutil.copy2(source_path, os.path.join(dest_dir, item))
-        copied_count += 1
-
-    if copied_count == 0:
-        raise RuntimeError(f"No Triton NPU runtime binaries were found under: {source_dir}")
-    logger.info(f"Staged {copied_count} Triton NPU runtime asset(s) into {dest_dir}")
 
 
 def _stage_mlu_triton_kernels(base_dir: str, extdir: str, device: str) -> None:
@@ -268,8 +200,8 @@ def _get_cmake_library(cmake_dir: str, variable: str) -> str:
     raise RuntimeError(f"CMake did not resolve {variable} in {cache_path}")
 
 
-def _stage_mooncake_runtime_binaries(cmake_dir: str, extdir: str) -> None:
-    """Stage Mooncake's non-system runtime libraries into the wheel.
+def _stage_mooncake_liburing(cmake_dir: str, extdir: str) -> None:
+    """Stage the liburing soname next to the Mooncake binaries.
 
     Mooncake Store links liburing when it is available during configuration.
     The dependency installer makes it available in wheel builds, so the wheel
@@ -283,15 +215,10 @@ def _stage_mooncake_runtime_binaries(cmake_dir: str, extdir: str) -> None:
             f"Mooncake requires liburing.so.2, but CMake resolved an incompatible library: {uring_library}"
         )
 
-    libraries = {
-        "libasio.so": os.path.join(cmake_dir, "mooncake-common", "libasio.so"),
-        "liburing.so.2": resolved_uring_library,
-    }
-    for soname, source in libraries.items():
-        if not os.path.isfile(source):
-            raise RuntimeError(f"Mooncake runtime library was not found: {source}")
-        shutil.copy2(source, os.path.join(extdir, soname))
-        logger.info(f"Staged Mooncake runtime library {soname} into extdir")
+    if not os.path.isfile(resolved_uring_library):
+        raise RuntimeError(f"Mooncake runtime library was not found: {resolved_uring_library}")
+    shutil.copy2(resolved_uring_library, os.path.join(extdir, "liburing.so.2"))
+    logger.info("Staged Mooncake runtime library liburing.so.2 into %s", extdir)
 
 
 def _stage_auto_tuning_config(base_dir: str, extdir: str) -> None:
@@ -324,10 +251,26 @@ def _stage_auto_tuning_config(base_dir: str, extdir: str) -> None:
     logger.info(f"Staged auto-tuning config into {dest_dir}")
 
 
+@cache
+def _build_kernel_sdk(project: Path, stage: Path, tilelang_jobs: int | str | None, wheel: bool) -> Path:
+    """Build once for a combined build/test invocation, outside the runtime package."""
+    env = os.environ.copy()
+    if tilelang_jobs is not None:
+        env["TILELANG_JOBS"] = str(tilelang_jobs)
+    command = [sys.executable, "setup.py", "build", "--build-lib", str(stage / "lib")]
+    if wheel:
+        output = stage / "dist"
+        if output.is_dir():
+            shutil.rmtree(output)
+        command.extend(["bdist_wheel", "--skip-build", "--dist-dir", str(output)])
+    logger.info("Building the kernel SDK from %s", project)
+    subprocess.check_call(command, cwd=project, env=env)
+    return stage / "lib/xllm_kernel/lib/cmake/XLLMKernel"
+
+
 class CMakeExtension(Extension):
-    def __init__(self, name: str, path: str, sourcedir: str = "") -> None:
+    def __init__(self, name: str, path: str) -> None:
         super().__init__(name, sources=[])
-        self.sourcedir = os.path.realpath(os.path.abspath(sourcedir))
         self.path = path
 
 
@@ -351,19 +294,15 @@ class ExtBuild(build_ext):
         self.force_dependencies: bool = False
         self.tilelang_jobs: int | str | None = None
 
-    def finalize_options(self) -> None:
-        build_ext.finalize_options(self)
-
     def run(self) -> None:
         # check if cmake is installed
         try:
             out: bytes = subprocess.check_output(["cmake", "--version"])
-        except OSError:
+        except OSError as error:
             raise RuntimeError(
                 "CMake must be installed to build the following extensions: "
                 + ", ".join(e.name for e in self.extensions)
-            )
-            exit(1)
+            ) from error
 
         match = re.search(r"version\s*(?P<major>\d+)\.(?P<minor>\d+)([\d.]+)?", out.decode())
         if match is None:
@@ -372,13 +311,29 @@ class ExtBuild(build_ext):
         if (cmake_major, cmake_minor) < (3, 27):
             raise RuntimeError("CMake >= 3.27.0 is required")
 
-        try:
-            # build extensions
-            for ext in self.extensions:
-                self.build_extension(ext)
-        except Exception:
-            logger.exception("Build failed.")
-            exit(1)
+        for ext in self.extensions:
+            self.build_extension(ext)
+
+    def _kernel_config(self) -> Path:
+        if kernel := installed_kernel_sdk():
+            return kernel / "lib/cmake/XLLMKernel"
+
+        project = Path(self.base_dir) / "xllm-kernel"
+        if not (project / "setup.py").is_file():
+            raise RuntimeError("Install xllm-kernel before building xllm. Its C++ SDK is required.")
+
+        # A checkout can produce both distributions without installing into the
+        # active environment. Only an explicit install should modify it.
+        stage = Path(self.build_temp).resolve() / "kernel"
+        wheel = any(command in ("bdist_wheel", "install") for command in self.distribution.script_args or ())
+        config = _build_kernel_sdk(project, stage, self.tilelang_jobs, wheel)
+        if wheel:
+            (artifact,) = (stage / "dist").glob("xllm_kernel-*.whl")
+            dist = Path(self.get_finalized_command("bdist_wheel").dist_dir)
+            dist.mkdir(parents=True, exist_ok=True)
+            path = shutil.copy2(artifact, dist)
+            self.distribution.dist_files.append(("bdist_wheel", "", str(path)))
+        return config
 
     def build_extension(self, ext: CMakeExtension) -> None:
         ninja_dir = shutil.which("ninja")
@@ -387,9 +342,6 @@ class ExtBuild(build_ext):
 
         # create build directory
         os.makedirs(self.build_temp, exist_ok=True)
-
-        # Using this requires trailing slash for auto-detection & inclusion of
-        # auxiliary "native" libs
 
         debug: int = int(os.environ.get("DEBUG", 0)) if self.debug is None else int(self.debug)
         build_type: str = "Debug" if debug else "Release"
@@ -413,12 +365,12 @@ class ExtBuild(build_ext):
         cmake_args: list[str] = [
             "-G",
             "Ninja",
+            f"-DXLLMKernel_DIR={self._kernel_config()}",
             f"-DCMAKE_MAKE_PROGRAM={ninja_dir}",
             f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={extdir}",
             f"-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={extdir}",
             "-DCMAKE_INSTALL_INCLUDEDIR=include",
             "-DCMAKE_INSTALL_LIBDIR=lib",
-            "-DUSE_CCACHE=ON",
             f"-DPython_EXECUTABLE:FILEPATH={sys.executable}",
             f"-DCMAKE_BUILD_TYPE={build_type}",
             "-DBUILD_SHARED_LIBS=OFF",
@@ -434,7 +386,6 @@ class ExtBuild(build_ext):
         if self.device == "npu":
             cmake_args += ["-DUSE_NPU=ON"]
             set_npu_envs()
-            _maybe_compile_tilelang_kernels(self.device, self.tilelang_jobs)
         elif self.device == "mlu":
             cmake_args += ["-DUSE_MLU=ON"]
             set_mlu_envs()
@@ -534,16 +485,6 @@ class ExtBuild(build_ext):
         env["VCPKG_MAX_CONCURRENCY"] = str(max_jobs)
         configure_ccache(env)
         logger.info(f"CMake Args: {cmake_args}")
-        logger.info(f"Env: {env}")
-
-        # Native tests also initialize the Python runtime, so build its binding
-        # before dispatching to the product, single-test or all-tests path.
-        if self.device == "npu":
-            subprocess.check_call(
-                [sys.executable, "setup.py", "build_ext", "--inplace", "--build-lib", os.path.dirname(extdir)],
-                cwd=os.path.join(self.base_dir, "xllm-kernel"),
-                env=env,
-            )
 
         self.build_cmake_targets(ext, cmake_args, build_args, env, extdir)
 
@@ -580,6 +521,9 @@ class ExtBuild(build_ext):
             build_targets.append("export_module")
         build_cmd = [cmake_cmd, "--build", ".", "--verbose"] + build_args + ["--target"]
         subprocess.check_call(build_cmd + build_targets, cwd=cmake_dir, env=env)
+        for legacy in (os.path.join(os.path.dirname(extdir), "xllm_kernel"), os.path.join(extdir, "triton_npu")):
+            if os.path.isdir(legacy):
+                shutil.rmtree(legacy)
         _stage_native_sdk(cmake_cmd, cmake_dir, extdir, env)
 
         server_output_dir = os.path.join(os.path.dirname(cmake_dir), "xllm/core/server/")
@@ -603,8 +547,7 @@ class ExtBuild(build_ext):
         # straight from site-packages with no sys.path manipulation;
         # --python_model_path / XLLM_PYTHON_MODEL_PATH only overrides the
         # directory containing the ``xllm`` package (e.g. source-tree runs).
-        # The per-platform ``kernels_*`` packages are excluded here so that only
-        # the one matching --device is staged right after.
+        # Platform kernels are staged from their owning module.
         py_pkg_src = os.path.join(self.base_dir, "xllm", "python")
         if os.path.isdir(py_pkg_src):
             py_pkg_dst = os.path.join(extdir, "python")
@@ -613,11 +556,9 @@ class ExtBuild(build_ext):
             shutil.copytree(
                 py_pkg_src,
                 py_pkg_dst,
-                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "kernels_*"),
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "kernels_*", "dit"),
             )
             _stage_python_kernel_package(py_pkg_src, py_pkg_dst, self.device)
-
-        _stage_triton_npu_runtime_binaries(self.base_dir, extdir, self.device)
 
         # Operators come from CANN and xllm-kernel; remove old vendor bundles.
         legacy_opp = os.path.join(extdir, "opp")
@@ -626,7 +567,7 @@ class ExtBuild(build_ext):
         elif os.path.isdir(legacy_opp):
             shutil.rmtree(legacy_opp)
 
-        _stage_mooncake_runtime_binaries(cmake_dir, extdir)
+        _stage_mooncake_liburing(cmake_dir, extdir)
 
         _stage_mlu_triton_kernels(self.base_dir, extdir, self.device)
 
@@ -717,8 +658,8 @@ class ExtBuildSingleTest(ExtBuild):
                 raise
 
 
-class BuildDistWheel(bdist_wheel):
-    user_options = bdist_wheel.user_options + [
+class BuildDistWheel(NativeWheel):
+    user_options = NativeWheel.user_options + [
         ("device=", None, "target device type (npu or mlu or cuda or ilu or musa)"),
         ("arch=", None, "target arch type (x86 or arm)"),
         ("tilelang-jobs=", None, "maximum parallel TileLang compile workers"),
@@ -752,101 +693,6 @@ class BuildDistWheel(bdist_wheel):
         # build may have already finalized or generated metadata under the base name.
         self.reinitialize_command("egg_info")
         super().finalize_options()
-
-    def run(self) -> None:
-        build_ext_cmd = self.get_finalized_command("build_ext")
-        build_ext_cmd.device = self.device
-        build_ext_cmd.arch = self.arch
-        build_ext_cmd.tilelang_jobs = self.tilelang_jobs
-
-        logger.info("🔨 build project...")
-        self.run_command("build")
-
-        if self.arch == "arm":
-            ext_path = get_base_dir() + f"/build/lib.linux-aarch64-cpython-{get_python_version()}/"
-        else:
-            ext_path = get_base_dir() + f"/build/lib.linux-x86_64-cpython-{get_python_version()}/"
-        if len(ext_path) == 0:
-            logger.error("❌ Build wheel failed, not found path.")
-            exit(1)
-        tmp_path = os.path.join(ext_path, "xllm")
-        for root, dirs, files in os.walk(tmp_path):
-            if root == tmp_path and "opp" in dirs:
-                dirs.remove("opp")
-            for item in files:
-                path = os.path.join(root, item)
-                if "_test" in item and os.path.isfile(path):
-                    os.remove(path)
-        self.skip_build = True
-        InstallWheel._building_wheel = True
-        try:
-            super().run()
-        finally:
-            InstallWheel._building_wheel = False
-
-
-class InstallWheel(install):
-    """`python setup.py install` builds the wheel, then pip-installs it.
-
-    bdist_wheel re-invokes the install command internally to stage files into
-    its own build directory; the _building_wheel guard makes that re-entrant
-    call fall back to the standard install behavior to avoid infinite recursion.
-    """
-
-    _building_wheel = False
-
-    def run(self) -> None:
-        if InstallWheel._building_wheel:
-            super().run()
-            return
-
-        InstallWheel._building_wheel = True
-        try:
-            logger.info("📦 building wheel before install...")
-            self.run_command("bdist_wheel")
-        finally:
-            InstallWheel._building_wheel = False
-
-        wheel_path = self._locate_built_wheel()
-        if not wheel_path:
-            logger.error("❌ Install failed: no built wheel found.")
-            exit(1)
-
-        logger.info(f"⬇️  installing wheel: {wheel_path}")
-        try:
-            subprocess.check_call(
-                [
-                    sys.executable,
-                    "-m",
-                    "pip",
-                    "install",
-                    "--force-reinstall",
-                    "--no-deps",
-                    wheel_path,
-                ]
-            )
-        except subprocess.CalledProcessError:
-            logger.exception(f"❌ Failed to install wheel: {wheel_path}")
-            exit(1)
-        logger.info(f"✅ Installed {os.path.basename(wheel_path)}")
-
-    def _locate_built_wheel(self) -> str | None:
-        # bdist_wheel records produced artifacts in distribution.dist_files.
-        wheels = [
-            path
-            for command, _, path in self.distribution.dist_files
-            if command == "bdist_wheel" and path.endswith(".whl") and os.path.isfile(path)
-        ]
-        if wheels:
-            return max(wheels, key=os.path.getmtime)
-
-        # Fallback: scan the wheel output directory directly.
-        bdist_wheel_cmd = self.get_finalized_command("bdist_wheel")
-        dist_dir = getattr(bdist_wheel_cmd, "dist_dir", None) or "dist"
-        candidates = glob.glob(os.path.join(dist_dir, "*.whl"))
-        if candidates:
-            return max(candidates, key=os.path.getmtime)
-        return None
 
 
 class TestUT(ExtBuild):
@@ -968,49 +814,6 @@ class TestUT(ExtBuild):
             exit(1)
 
 
-class SingleTest(Command):
-    """Command to build and run a single test"""
-
-    description = "Build and run a single test target."
-    # test_name should match a CMake/CTest target name, for example:
-    #   python setup.py test --test-name common_test
-    user_options = [
-        ("test-name=", None, "name of the test target to build and run (e.g. platform_vmm_test)"),
-        ("device=", None, "target device type (npu or mlu or cuda or ilu)"),
-        ("arch=", None, "target arch type (x86 or arm)"),
-        ("tilelang-jobs=", None, "maximum parallel TileLang compile workers"),
-    ]
-
-    def initialize_options(self) -> None:
-        self.test_name: str | None = None
-        self.device: str | None = None
-        self.arch: str | None = None
-        self.force_dependencies: bool = False
-        self.tilelang_jobs: int | str | None = None
-
-    def finalize_options(self) -> None:
-        if not self.test_name:
-            raise ValueError("--test-name is required for single_test command")
-
-    def run(self) -> None:
-        # Create ExtBuildSingleTest instance and set parameters
-        build_ext = ExtBuildSingleTest(self.distribution)
-        build_ext.initialize_options()
-        build_ext.test_name = self.test_name
-        build_ext.device = self.device
-        build_ext.arch = self.arch
-        build_ext.force_dependencies = self.force_dependencies
-        build_ext.tilelang_jobs = self.tilelang_jobs
-        build_ext.finalize_options()
-
-        # Ensure extension modules are set
-        if not hasattr(build_ext, "extensions") or not build_ext.extensions:
-            build_ext.extensions = self.distribution.ext_modules
-
-        # Run build
-        build_ext.run()
-
-
 def parse_arguments() -> dict[str, Any]:
     parser = argparse.ArgumentParser(
         description="Setup helper for building xllm",
@@ -1066,7 +869,8 @@ def parse_arguments() -> dict[str, Any]:
     }
 
 
-if __name__ == "__main__":
+def build_distribution() -> None:
+    global BUILD_EXPORT
     config = parse_arguments()
 
     arch = get_cpu_arch()
@@ -1090,7 +894,7 @@ if __name__ == "__main__":
     # check and install git pre-commit
     check_and_install_pre_commit()
 
-    test_cmd = SingleTest if test_name else TestUT
+    test_cmd = ExtBuildSingleTest if test_name else TestUT
     options = {
         "build_ext": {
             "device": device,
@@ -1107,13 +911,9 @@ if __name__ == "__main__":
     }
     options["test"] = options["build_ext"].copy()
     if test_name:
-        options["test"] = {
-            "device": device,
-            "arch": arch,
-            "test_name": test_name,
-            "force_dependencies": config["force_dependencies"],
-            "tilelang_jobs": tilelang_jobs,
-        }
+        options["test"]["test_name"] = test_name
+
+    long_description = read_readme()
 
     setup(
         name="xllm",
@@ -1122,7 +922,7 @@ if __name__ == "__main__":
         author="xLLM Team",
         author_email="infer@xllm.ai",
         description="A high-performance inference system for large language models.",
-        long_description=read_readme(),
+        long_description=long_description,
         long_description_content_type="text/markdown",
         url="https://github.com/xLLM-AI/xllm",
         project_urls={
@@ -1150,8 +950,7 @@ if __name__ == "__main__":
             "bdist_wheel": BuildDistWheel,
         },
         options=options,
-        packages=find_namespace_packages(include=["scripts", "scripts.*"]) + find_packages(where="xllm-kernel/python"),
-        package_dir={"xllm_kernel": "xllm-kernel/python/xllm_kernel"},
+        packages=find_namespace_packages(include=["scripts", "scripts.*"]),
         zip_safe=False,
         py_modules=[
             "xllm/launch_server",
@@ -1172,3 +971,7 @@ if __name__ == "__main__":
         ],
         python_requires=">=3.10",
     )
+
+
+if __name__ == "__main__":
+    build_distribution()

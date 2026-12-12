@@ -89,7 +89,7 @@ class NpuNativeHostTest(unittest.TestCase):
                 # to old dtags. Only the executable should override this.
                 add_link_options("LINKER:--enable-new-dtags")
                 include("{_ROOT / "cmake/npu_runtime.cmake"}")
-                include_directories("{_ROOT / "xllm"}")
+                include_directories("{_ROOT / "xllm"}" "{_ROOT / "xllm-kernel"}")
                 add_library(cust_opapi SHARED vendor.cpp)
                 target_compile_definitions(cust_opapi PRIVATE REVISION=7)
                 add_library(stale_opapi SHARED vendor.cpp)

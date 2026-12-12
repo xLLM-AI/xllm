@@ -59,6 +59,9 @@ function(cc_library)
 
   if(NOT CC_LIB_IS_INTERFACE)
     add_library(${CC_LIB_NAME} STATIC)
+    if(XLLM_COLLECT_CORE_LIBRARIES AND NOT CC_LIB_TESTONLY)
+      set_property(GLOBAL APPEND PROPERTY XLLM_CORE_LIBRARIES ${CC_LIB_NAME})
+    endif()
     target_sources(${CC_LIB_NAME} 
       PRIVATE ${CC_LIB_SRCS} ${CC_LIB_HDRS})
     target_link_libraries(${CC_LIB_NAME}

@@ -20,7 +20,6 @@ limitations under the License.
 #include <c10d/TCPStore.hpp>
 #include <torch_npu/csrc/distributed/ProcessGroupHCCL.hpp>
 
-#include "core/framework/config/dit_config.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/util/env_var.h"
 #include "npu_rank_table_env.h"
@@ -164,23 +163,6 @@ ProcessGroupImpl::ProcessGroupImpl(int32_t global_rank,
       uint32_ranks.push_back(static_cast<uint32_t>(rank));
     }
     hccl_pg_options->global_ranks_in_group = uint32_ranks;
-  }
-
-  if (::xllm::DiTConfig::get_instance().dit_debug_print()) {
-    std::stringstream ranks_ss;
-    ranks_ss << "Group : [" << group_ranks[0];
-    for (size_t i = 1; i < group_ranks.size(); i++) {
-      ranks_ss << ", " << group_ranks[i];
-    }
-    ranks_ss << "]" << std::endl;
-
-    LOG(INFO) << "Creating HccLProcessGroup for " << group_name
-              << " group, with global rank " << global_rank << ", local rank"
-              << local_rank << ", with port " << host << ":" << port
-              << ", rank_size is " << rank_size << ", world_size is "
-              << world_size
-              << ", the following ranks should share the same port, "
-              << ranks_ss.str();
   }
 
   const int32_t store_port = rank_size == 1 ? 0 : port;

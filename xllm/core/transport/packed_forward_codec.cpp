@@ -27,11 +27,11 @@ limitations under the License.
 #include <shared_mutex>
 #include <stdexcept>
 #include <type_traits>
-#include <variant>
 
 #include "core/common/global_flags.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/transport/packed_codec.h"
 #if defined(USE_MUSA)
 #include "layers/common/attention_metadata.h"
 #endif
@@ -65,93 +65,28 @@ static inline bool(unlikely)(bool x) { return x; }
 namespace xllm {
 
 namespace {
+
+using packed::get_aligned_tensor_arena_bytes;
+using packed::get_vector_tensor_size;
+using packed::kMinBorrowedTensorBytes;
+using packed::kPackedInputHeaderBytes;
+using packed::kTensorArenaAlignment;
+using packed::PackedInputDomain;
+using packed::RawInputLayoutHeader;
+using packed::RawInputSectionCursor;
+using packed::RawInputSerializeContext;
+using packed::valid_dense_output_tensor;
+using packed::write_data;
+using packed::write_string;
+using packed::write_tensor;
+using packed::write_vector_tensor;
+
 template <typename T>
 constexpr size_t type_size = sizeof(T);
-
-constexpr std::uintptr_t kCudaZeroCopyAlignment = 16;
-constexpr uint64_t kMinBorrowedTensorBytes = 64 * 1024;
-constexpr uint64_t kRawInputTensorArenaAlignment =
-    static_cast<uint64_t>(kCudaZeroCopyAlignment);
-
-inline uint64_t align_up(uint64_t value, uint64_t alignment) {
-  if (alignment == 0) {
-    return value;
-  }
-  return ((value + alignment - 1) / alignment) * alignment;
-}
-
-inline uint64_t get_aligned_tensor_arena_bytes(uint64_t data_bytes) {
-  return align_up(data_bytes, kRawInputTensorArenaAlignment);
-}
-
-// Domain values are stable across the forward-input migrations.
-enum class PackedInputDomain : uint8_t { LLM = 1, VLM = 2, DIT = 4 };
 
 PackedInputDomain packed_input_domain(const ForwardInput& input) {
   return input.has_multimodal() ? PackedInputDomain::VLM
                                 : PackedInputDomain::LLM;
-}
-constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
-constexpr uint16_t kPackedInputSchemaVersion = 17;
-constexpr uint32_t kPackedInputHeaderBytes = 40;
-
-struct RawInputLayoutHeader final {
-  uint64_t descriptor_bytes = 0;
-  uint64_t tensor_arena_offset = 0;
-  uint64_t tensor_arena_bytes = 0;
-  PackedInputDomain domain = PackedInputDomain::LLM;
-};
-
-inline uint64_t get_input_layout_size(const RawInputLayoutHeader& layout) {
-  return layout.tensor_arena_offset + layout.tensor_arena_bytes;
-}
-
-// Each domain has its own descriptor. Reject incompatible peers before
-// allocating pinned or device buffers.
-bool read_input_layout(const char* payload,
-                       uint64_t payload_size,
-                       RawInputLayoutHeader& layout) {
-  if (payload_size < kPackedInputHeaderBytes ||
-      payload_size >
-          static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-    return false;
-  }
-  uint64_t offset = 0;
-  auto read = [&]<typename Value>(Value& value) {
-    std::memcpy(&value, payload + offset, sizeof(value));
-    offset += sizeof(value);
-  };
-  uint64_t magic = 0;
-  read(magic);
-  if (magic != kPackedInputMagic) {
-    return false;
-  }
-  uint16_t version = 0;
-  uint8_t flags = 0;
-  uint32_t header_bytes = 0;
-  read(version);
-  read(layout.domain);
-  read(flags);
-  read(header_bytes);
-  if (version != kPackedInputSchemaVersion ||
-      (layout.domain != PackedInputDomain::LLM &&
-       layout.domain != PackedInputDomain::VLM &&
-       layout.domain != PackedInputDomain::DIT) ||
-      flags != 0 || header_bytes != kPackedInputHeaderBytes) {
-    return false;
-  }
-  read(layout.descriptor_bytes);
-  read(layout.tensor_arena_offset);
-  read(layout.tensor_arena_bytes);
-  if (layout.tensor_arena_offset < kPackedInputHeaderBytes ||
-      layout.tensor_arena_offset > payload_size ||
-      layout.descriptor_bytes >
-          layout.tensor_arena_offset - kPackedInputHeaderBytes ||
-      layout.tensor_arena_bytes != payload_size - layout.tensor_arena_offset ||
-      layout.tensor_arena_offset % kRawInputTensorArenaAlignment != 0) {
-    return false;
-  }
-  return true;
 }
 
 bool read_token_input_layout(const char* payload,
@@ -162,91 +97,8 @@ bool read_token_input_layout(const char* payload,
           layout.domain == PackedInputDomain::VLM);
 }
 
-struct RawInputSectionCursor final {
-  char* ptr = nullptr;
-  uint64_t size = 0;
-  butil::IOBuf* attachment = nullptr;
-  bool write_ok = true;
-};
-
-struct RawInputSerializeContext final {
-  RawInputSectionCursor descriptor;
-  RawInputSectionCursor tensor_arena;
-};
-
 inline size_t get_string_size(const std::string& str) {
   return type_size<uint64_t> + str.size();
-}
-
-inline size_t get_tensor_size(const torch::Tensor& tensor) {
-  uint64_t size = type_size<uint64_t>;  // ndim
-  if (!tensor.defined()) {
-    return size;
-  }
-  size += type_size<uint64_t> * tensor.dim();      // shape
-  size += type_size<int8_t>;                       // dtype
-  size += type_size<uint64_t>;                     // databytes
-  size += tensor.numel() * tensor.element_size();  // data
-  return size;
-}
-
-enum class RawTensorParameterType : uint8_t {
-  BOOL = 0,
-  INT64 = 1,
-  STRING = 2,
-  DOUBLE = 3,
-  UINT64 = 4,
-  INT64_VECTOR = 5,
-};
-
-template <typename ValueType>
-constexpr RawTensorParameterType raw_tensor_parameter_type() {
-  if constexpr (std::is_same_v<ValueType, bool>) {
-    return RawTensorParameterType::BOOL;
-  } else if constexpr (std::is_same_v<ValueType, int64_t>) {
-    return RawTensorParameterType::INT64;
-  } else if constexpr (std::is_same_v<ValueType, std::string>) {
-    return RawTensorParameterType::STRING;
-  } else if constexpr (std::is_same_v<ValueType, double>) {
-    return RawTensorParameterType::DOUBLE;
-  } else if constexpr (std::is_same_v<ValueType, uint64_t>) {
-    return RawTensorParameterType::UINT64;
-  } else {
-    static_assert(std::is_same_v<ValueType, std::vector<int64_t>>,
-                  "unsupported tensor parameter type");
-    return RawTensorParameterType::INT64_VECTOR;
-  }
-}
-
-template <typename WriteData, typename WriteString>
-void write_tensor_parameters_impl(const TensorParameters& parameters,
-                                  WriteData&& write_data,
-                                  WriteString&& write_string) {
-  const uint64_t parameter_count = parameters.size();
-  write_data(parameter_count);
-  for (const auto& [name, value] : parameters) {
-    write_string(name);
-    std::visit(
-        [&](const auto& typed_value) {
-          using ValueType = std::decay_t<decltype(typed_value)>;
-          const uint8_t type =
-              static_cast<uint8_t>(raw_tensor_parameter_type<ValueType>());
-          write_data(type);
-          if constexpr (std::is_same_v<ValueType, std::string>) {
-            write_string(typed_value);
-          } else if constexpr (std::is_same_v<ValueType,
-                                              std::vector<int64_t>>) {
-            const uint64_t value_count = typed_value.size();
-            write_data(value_count);
-            for (const int64_t item : typed_value) {
-              write_data(item);
-            }
-          } else {
-            write_data(typed_value);
-          }
-        },
-        value);
-  }
 }
 
 void normalize_linear_state_ids(std::vector<int32_t>& linear_state_ids,
@@ -264,65 +116,6 @@ void normalize_linear_state_ids(std::vector<int32_t>& linear_state_ids,
       << ") must match num_sequences (" << num_sequences << ")";
 }
 
-inline size_t get_vector_tensor_size(
-    const std::vector<torch::Tensor>& tensor_vec) {
-  size_t size = type_size<int32_t>;  // vector size
-  for (const auto& tensor : tensor_vec) {
-    size += get_tensor_size(tensor);
-  }
-  return size;
-}
-
-inline size_t get_dit_forward_output_size(const DiTForwardOutput& output) {
-  return get_vector_tensor_size(output.tensors) +
-         get_vector_tensor_size(output.audio_tensors);
-}
-
-template <typename T>
-inline void write_data(char*& buffer, const T& data) {
-  std::memcpy(buffer, &data, sizeof(data));
-  buffer += type_size<T>;
-}
-
-template <typename T>
-inline void write_data(RawInputSectionCursor& cursor, const T& data) {
-  if (cursor.ptr != nullptr) {
-    std::memcpy(cursor.ptr, &data, sizeof(data));
-    cursor.ptr += type_size<T>;
-  }
-  cursor.size += type_size<T>;
-}
-
-inline void write_bytes(RawInputSectionCursor& cursor,
-                        const void* data,
-                        uint64_t bytes) {
-  if (bytes == 0) {
-    return;
-  }
-  if (cursor.attachment != nullptr) {
-    cursor.write_ok &= cursor.attachment->append(data, bytes) == 0;
-  } else if (cursor.ptr != nullptr) {
-    std::memcpy(cursor.ptr, data, bytes);
-    cursor.ptr += bytes;
-  }
-  cursor.size += bytes;
-}
-
-inline void write_padding(RawInputSectionCursor& cursor, uint64_t bytes) {
-  if (bytes == 0) {
-    return;
-  }
-  if (cursor.attachment != nullptr) {
-    static constexpr char kPadding[kRawInputTensorArenaAlignment] = {};
-    CHECK_LT(bytes, sizeof(kPadding));
-    cursor.write_ok &= cursor.attachment->append(kPadding, bytes) == 0;
-  } else if (cursor.ptr != nullptr) {
-    std::memset(cursor.ptr, 0, bytes);
-    cursor.ptr += bytes;
-  }
-  cursor.size += bytes;
-}
-
 inline void write_string(char*& buffer, const std::string& str) {
   const uint64_t len = str.size();
   write_data(buffer, len);
@@ -330,108 +123,6 @@ inline void write_string(char*& buffer, const std::string& str) {
     std::memcpy(buffer, str.data(), len);
     buffer += len;
   }
-}
-
-inline void write_string(RawInputSectionCursor& cursor,
-                         const std::string& str) {
-  const uint64_t len = str.size();
-  write_data(cursor, len);
-  if (len > 0) {
-    write_bytes(cursor, str.data(), len);
-  }
-}
-
-inline void write_string_vector(RawInputSectionCursor& cursor,
-                                const std::vector<std::string>& vec) {
-  const uint64_t size = vec.size();
-  write_data(cursor, size);
-  for (const auto& str : vec) {
-    write_string(cursor, str);
-  }
-}
-
-inline void write_tensor(char*& buffer, const torch::Tensor& tensor) {
-  if (!tensor.defined()) {
-    uint64_t ndim = 0;
-    write_data(buffer, ndim);
-    return;
-  }
-  auto contig_tensor = to_cpu_contiguous(tensor);
-  // write ndim
-  const uint64_t tensor_ndim = contig_tensor.dim();
-  write_data(buffer, tensor_ndim);
-  // write shape
-  for (int64_t i = 0; i < contig_tensor.dim(); ++i) {
-    write_data(buffer, static_cast<uint64_t>(contig_tensor.size(i)));
-  }
-  // write dtype
-  const int8_t tensor_dtype = static_cast<int8_t>(contig_tensor.scalar_type());
-  write_data(buffer, tensor_dtype);
-  // write data_bytes
-  const uint64_t tensor_data_bytes =
-      contig_tensor.numel() * contig_tensor.element_size();
-  write_data(buffer, tensor_data_bytes);
-
-  if (tensor_data_bytes > 0) {
-    std::memcpy(buffer, contig_tensor.data_ptr(), tensor_data_bytes);
-    buffer += tensor_data_bytes;
-  }
-}
-
-inline void write_tensor(RawInputSerializeContext& context,
-                         const torch::Tensor& tensor) {
-  if (!tensor.defined()) {
-    uint64_t ndim = 0;
-    write_data(context.descriptor, ndim);
-    return;
-  }
-
-  const uint64_t tensor_ndim = tensor.dim();
-  write_data(context.descriptor, tensor_ndim);
-  for (int64_t i = 0; i < tensor.dim(); ++i) {
-    write_data(context.descriptor, static_cast<uint64_t>(tensor.size(i)));
-  }
-
-  const int8_t tensor_dtype = static_cast<int8_t>(tensor.scalar_type());
-  write_data(context.descriptor, tensor_dtype);
-
-  const uint64_t tensor_data_bytes = tensor.numel() * tensor.element_size();
-  write_data(context.descriptor, tensor_data_bytes);
-
-  if (tensor_data_bytes == 0) {
-    return;
-  }
-
-  if (context.tensor_arena.attachment != nullptr) {
-    torch::Tensor owner = to_cpu_contiguous(tensor);
-    // Keep small tensors packed into IOBuf blocks instead of adding an
-    // external block and a retained Tensor handle for every scalar field.
-    if (tensor_data_bytes >= kMinBorrowedTensorBytes) {
-      context.tensor_arena.write_ok &=
-          context.tensor_arena.attachment->append_user_data(
-              owner.data_ptr(), tensor_data_bytes, [owner](void*) {}) == 0;
-      context.tensor_arena.size += tensor_data_bytes;
-    } else {
-      write_bytes(
-          context.tensor_arena, owner.const_data_ptr(), tensor_data_bytes);
-    }
-  } else if (context.tensor_arena.ptr != nullptr) {
-    if (tensor.device().is_cpu() && tensor.is_contiguous()) {
-      write_bytes(
-          context.tensor_arena, tensor.const_data_ptr(), tensor_data_bytes);
-    } else {
-      const torch::Tensor contiguous_tensor = to_cpu_contiguous(tensor);
-      write_bytes(context.tensor_arena,
-                  contiguous_tensor.const_data_ptr(),
-                  tensor_data_bytes);
-    }
-  } else {
-    context.tensor_arena.size += tensor_data_bytes;
-  }
-
-  const uint64_t aligned_bytes =
-      get_aligned_tensor_arena_bytes(tensor_data_bytes);
-  write_padding(context.tensor_arena, aligned_bytes - tensor_data_bytes);
 }
 
 template <typename T>
@@ -636,15 +327,6 @@ inline void write_eplb_info(RawInputSerializeContext& context,
   write_data(context.descriptor, info.activation_token);
 }
 
-inline void write_vector_tensor(char*& buffer,
-                                const std::vector<torch::Tensor>& tensor_vec) {
-  int32_t tensor_num = tensor_vec.size();
-  write_data(buffer, tensor_num);
-  for (const auto& tensor : tensor_vec) {
-    write_tensor(buffer, tensor);
-  }
-}
-
 inline void write_vector_tensor(RawInputSerializeContext& context,
                                 const std::vector<torch::Tensor>& tensor_vec) {
   int32_t tensor_num = tensor_vec.size();
@@ -805,91 +487,6 @@ inline void write_mm_batch_data(RawInputSerializeContext& context,
   }
 }
 
-inline void write_dit_generation_params(RawInputSerializeContext& context,
-                                        const DiTGenerationParams& params) {
-  write_data(context.descriptor, params.width);
-  write_data(context.descriptor, params.height);
-  write_data(context.descriptor, params.num_inference_steps);
-  write_data(context.descriptor, params.true_cfg_scale);
-  write_data(context.descriptor, params.guidance_scale);
-  write_data(context.descriptor, params.num_images_per_prompt);
-  write_data(context.descriptor, params.seed);
-  write_data(context.descriptor, params.max_sequence_length);
-  write_data(context.descriptor, params.strength);
-  write_data(context.descriptor, params.enable_cfg_renorm);
-  write_data(context.descriptor, params.cfg_renorm_min);
-  write_data(context.descriptor, params.num_frames);
-  write_data(context.descriptor, params.video_fps);
-  write_data(context.descriptor, params.guidance_scale_2);
-  write_data(context.descriptor, params.seconds);
-  write_data(context.descriptor, params.boundary_ratio);
-  write_data(context.descriptor, params.flow_shift);
-  write_data(context.descriptor, params.num_videos_per_prompt);
-  write_data(context.descriptor, params.seed_is_set);
-  write_data(context.descriptor, params.audio_duration_frames);
-  write_data(context.descriptor, params.audio_steps);
-  write_string(context.descriptor, params.audio_guidance_method);
-  write_data(context.descriptor, params.audio_sampling_rate);
-  write_data(context.descriptor, params.enable_cache_dit);
-  write_data(context.descriptor, params.cache_dit_params.fn_compute_blocks);
-  write_data(context.descriptor, params.cache_dit_params.bn_compute_blocks);
-  write_data(context.descriptor, params.cache_dit_params.max_warmup_steps);
-  write_data(context.descriptor,
-             params.cache_dit_params.residual_diff_threshold);
-  write_data(context.descriptor,
-             params.cache_dit_params.max_continuous_cached_steps);
-  write_data(context.descriptor, params.cache_dit_params.enable_taylorseer);
-  write_data(context.descriptor, params.cache_dit_params.taylorseer_order);
-}
-
-inline void write_dit_forward_input(RawInputSerializeContext& context,
-                                    const DiTForwardInput& input) {
-  write_data(context.descriptor, input.model_params.batch_size);
-
-  write_string_vector(context.descriptor, input.model_params.prompts);
-  write_string_vector(context.descriptor, input.model_params.prompts_2);
-  write_string_vector(context.descriptor, input.model_params.negative_prompts);
-  write_string_vector(context.descriptor,
-                      input.model_params.negative_prompts_2);
-
-  write_data(context.descriptor,
-             static_cast<uint64_t>(input.model_params.media_sources.size()));
-  for (const MediaNamedTensor& source :
-       input.model_params.media_sources.entries()) {
-    write_string(context.descriptor, source.name);
-    write_string(context.descriptor, source.modality);
-    write_tensor(context, source.tensor);
-    write_tensor_parameters_impl(
-        source.parameters,
-        [&](const auto& value) { write_data(context.descriptor, value); },
-        [&](const std::string& value) {
-          write_string(context.descriptor, value);
-        });
-  }
-  write_data(context.descriptor,
-             static_cast<uint64_t>(input.model_params.tensor_sources.size()));
-  for (const NamedTensor& tensor_input :
-       input.model_params.tensor_sources.entries()) {
-    write_string(context.descriptor, tensor_input.name);
-    write_tensor(context, tensor_input.tensor);
-    write_tensor_parameters_impl(
-        tensor_input.parameters,
-        [&](const auto& value) { write_data(context.descriptor, value); },
-        [&](const std::string& value) {
-          write_string(context.descriptor, value);
-        });
-  }
-  write_string(context.descriptor, input.model_params.audio_prompt_text);
-
-  write_dit_generation_params(context, input.model_params.generation_params);
-}
-
-inline void write_dit_forward_output(char*& buffer,
-                                     const DiTForwardOutput& output) {
-  write_vector_tensor(buffer, output.tensors);
-  write_vector_tensor(buffer, output.audio_tensors);
-}
-
 inline void safe_advance_buffer(const char*& buffer, size_t offset) {
   if (buffer != nullptr) {
     buffer += offset;
@@ -984,67 +581,6 @@ inline void read_string(ReadContext& context, std::string& str) {
     context.descriptor_cursor += len;
   } else {
     str.clear();
-  }
-}
-
-template <typename ReadData, typename ReadString>
-void read_tensor_parameters_impl(TensorParameters& parameters,
-                                 ReadData&& read_data,
-                                 ReadString&& read_string) {
-  uint64_t parameter_count = 0;
-  read_data(parameter_count);
-  parameters.reserve(static_cast<size_t>(parameter_count));
-  for (uint64_t index = 0; index < parameter_count; ++index) {
-    std::string name;
-    read_string(name);
-    uint8_t raw_type = 0;
-    read_data(raw_type);
-    switch (static_cast<RawTensorParameterType>(raw_type)) {
-      case RawTensorParameterType::BOOL: {
-        bool value = false;
-        read_data(value);
-        parameters.emplace(std::move(name), value);
-        break;
-      }
-      case RawTensorParameterType::INT64: {
-        int64_t value = 0;
-        read_data(value);
-        parameters.emplace(std::move(name), value);
-        break;
-      }
-      case RawTensorParameterType::STRING: {
-        std::string value;
-        read_string(value);
-        parameters.emplace(std::move(name), std::move(value));
-        break;
-      }
-      case RawTensorParameterType::DOUBLE: {
-        double value = 0.0;
-        read_data(value);
-        parameters.emplace(std::move(name), value);
-        break;
-      }
-      case RawTensorParameterType::UINT64: {
-        uint64_t value = 0;
-        read_data(value);
-        parameters.emplace(std::move(name), value);
-        break;
-      }
-      case RawTensorParameterType::INT64_VECTOR: {
-        uint64_t value_count = 0;
-        read_data(value_count);
-        std::vector<int64_t> value;
-        value.resize(static_cast<size_t>(value_count));
-        for (int64_t& item : value) {
-          read_data(item);
-        }
-        parameters.emplace(std::move(name), std::move(value));
-        break;
-      }
-      default:
-        LOG(FATAL) << "Unsupported raw tensor parameter type: "
-                   << static_cast<int32_t>(raw_type);
-    }
   }
 }
 
@@ -1148,8 +684,7 @@ inline torch::Tensor materialize_tensor_from_current_cursor(
   return get_tensor_from_blob(meta.shape, meta.dtype, device_buffer);
 #elif defined(USE_CUDA) || defined(USE_MUSA)
   if (session.owner_buffer.defined() &&
-      reinterpret_cast<std::uintptr_t>(device_buffer) %
-              kCudaZeroCopyAlignment ==
+      reinterpret_cast<std::uintptr_t>(device_buffer) % kTensorArenaAlignment ==
           0) {
     return get_tensor_from_blob(
         meta.shape, meta.dtype, device_buffer, session.owner_buffer);
@@ -1735,346 +1270,6 @@ inline void read_mm_batch_data(ReadContext& context,
   batch_mm_data.batch(std::move(vec));
 }
 
-inline void read_dit_generation_params(ReadContext& context,
-                                       DiTGenerationParams& params) {
-  read_data(context, params.width);
-  read_data(context, params.height);
-  read_data(context, params.num_inference_steps);
-  read_data(context, params.true_cfg_scale);
-  read_data(context, params.guidance_scale);
-  read_data(context, params.num_images_per_prompt);
-  read_data(context, params.seed);
-  read_data(context, params.max_sequence_length);
-  read_data(context, params.strength);
-  read_data(context, params.enable_cfg_renorm);
-  read_data(context, params.cfg_renorm_min);
-  read_data(context, params.num_frames);
-  read_data(context, params.video_fps);
-  read_data(context, params.guidance_scale_2);
-  read_data(context, params.seconds);
-  read_data(context, params.boundary_ratio);
-  read_data(context, params.flow_shift);
-  read_data(context, params.num_videos_per_prompt);
-  read_data(context, params.seed_is_set);
-  read_data(context, params.audio_duration_frames);
-  read_data(context, params.audio_steps);
-  read_string(context, params.audio_guidance_method);
-  read_data(context, params.audio_sampling_rate);
-  read_data(context, params.enable_cache_dit);
-  read_data(context, params.cache_dit_params.fn_compute_blocks);
-  read_data(context, params.cache_dit_params.bn_compute_blocks);
-  read_data(context, params.cache_dit_params.max_warmup_steps);
-  read_data(context, params.cache_dit_params.residual_diff_threshold);
-  read_data(context, params.cache_dit_params.max_continuous_cached_steps);
-  read_data(context, params.cache_dit_params.enable_taylorseer);
-  read_data(context, params.cache_dit_params.taylorseer_order);
-}
-
-inline void clone_tensor_if_defined(torch::Tensor& tensor) {
-  if (tensor.defined()) {
-    tensor = tensor.clone();
-  }
-}
-
-inline void stabilize_dit_forward_input_tensors(DiTForwardInput& input) {
-  for (MediaNamedTensor& source : input.model_params.media_sources.entries()) {
-    clone_tensor_if_defined(source.tensor);
-  }
-  for (NamedTensor& tensor_input :
-       input.model_params.tensor_sources.entries()) {
-    clone_tensor_if_defined(tensor_input.tensor);
-  }
-}
-
-inline void read_dit_forward_input(ReadContext& context,
-                                   DiTForwardInput& input,
-                                   bool stabilize_host_tensors = false) {
-  read_data(context, input.model_params.batch_size);
-
-  read_string_vector(context, input.model_params.prompts);
-  read_string_vector(context, input.model_params.prompts_2);
-  read_string_vector(context, input.model_params.negative_prompts);
-  read_string_vector(context, input.model_params.negative_prompts_2);
-
-  uint64_t media_source_count = 0;
-  read_data(context, media_source_count);
-  for (size_t index = 0; index < media_source_count; ++index) {
-    std::string name;
-    std::string modality;
-    torch::Tensor tensor;
-    TensorParameters parameters;
-    read_string(context, name);
-    read_string(context, modality);
-    read_tensor(context,
-                tensor,
-                /*stream=*/nullptr,
-                /*force_host_materialize=*/true);
-    read_tensor_parameters_impl(
-        parameters,
-        [&](auto& value) { read_data(context, value); },
-        [&](std::string& value) { read_string(context, value); });
-    input.model_params.media_sources.add(std::move(name),
-                                         std::move(modality),
-                                         std::move(tensor),
-                                         std::move(parameters));
-  }
-  uint64_t tensor_input_count = 0;
-  read_data(context, tensor_input_count);
-  for (size_t index = 0; index < tensor_input_count; ++index) {
-    std::string name;
-    torch::Tensor tensor;
-    TensorParameters parameters;
-    read_string(context, name);
-    read_tensor(context,
-                tensor,
-                /*stream=*/nullptr,
-                /*force_host_materialize=*/true);
-    read_tensor_parameters_impl(
-        parameters,
-        [&](auto& value) { read_data(context, value); },
-        [&](std::string& value) { read_string(context, value); });
-    input.model_params.tensor_sources.add(
-        std::move(name), std::move(tensor), std::move(parameters));
-  }
-  read_string(context, input.model_params.audio_prompt_text);
-
-  read_dit_generation_params(context, input.model_params.generation_params);
-  if (stabilize_host_tensors) {
-    stabilize_dit_forward_input_tensors(input);
-  }
-}
-
-// Descriptor validation performs no tensor allocation and never reads outside
-// the advertised sections. Native DiT decoding only begins after it succeeds.
-class DiTDescriptorValidator final {
- public:
-  DiTDescriptorValidator(const char* descriptor,
-                         uint64_t descriptor_bytes,
-                         uint64_t arena_bytes)
-      : descriptor_(descriptor),
-        remaining_(descriptor_bytes),
-        arena_remaining_(arena_bytes) {}
-
-  bool validate() {
-    int32_t batch_size = 0;
-    if (!read(batch_size) || batch_size < 0) {
-      return false;
-    }
-    for (uint32_t index = 0; index < 4; ++index) {
-      if (!skip_strings()) {
-        return false;
-      }
-    }
-    if (!skip_named_tensors(/*has_modality=*/true) ||
-        !skip_named_tensors(/*has_modality=*/false) || !skip_string()) {
-      return false;
-    }
-    return skip_generation_params() && remaining_ == 0 && arena_remaining_ == 0;
-  }
-
- private:
-  template <typename Value>
-  bool read(Value& value) {
-    if (sizeof(value) > remaining_) {
-      return false;
-    }
-    std::memcpy(&value, descriptor_, sizeof(value));
-    return skip(sizeof(value));
-  }
-
-  bool skip(uint64_t bytes) {
-    if (bytes > remaining_) {
-      return false;
-    }
-    descriptor_ += bytes;
-    remaining_ -= bytes;
-    return true;
-  }
-
-  bool skip_string() {
-    uint64_t bytes = 0;
-    return read(bytes) && skip(bytes);
-  }
-
-  bool skip_strings() {
-    uint64_t count = 0;
-    if (!read(count) || count > remaining_ / sizeof(uint64_t)) {
-      return false;
-    }
-    for (uint64_t index = 0; index < count; ++index) {
-      if (!skip_string()) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  bool skip_bool() {
-    if (sizeof(bool) > remaining_) {
-      return false;
-    }
-    const bool false_value = false;
-    const bool true_value = true;
-    if (std::memcmp(descriptor_, &false_value, sizeof(bool)) != 0 &&
-        std::memcmp(descriptor_, &true_value, sizeof(bool)) != 0) {
-      return false;
-    }
-    return skip(sizeof(bool));
-  }
-
-  bool skip_generation_params() {
-    const uint64_t before_cfg_renorm_bytes = 4 * sizeof(int32_t) +
-                                             3 * sizeof(float) +
-                                             sizeof(uint32_t) + sizeof(int64_t);
-    const uint64_t before_seed_is_set_bytes = 2 * sizeof(int32_t) +
-                                              4 * sizeof(float) +
-                                              sizeof(uint32_t) + sizeof(double);
-    return skip(before_cfg_renorm_bytes) && skip_bool() &&
-           skip(before_seed_is_set_bytes) && skip_bool() &&
-           skip(2 * sizeof(int32_t)) && skip_string() &&
-           skip(sizeof(int32_t)) && skip_bool() &&
-           skip(3 * sizeof(int32_t) + sizeof(double) + sizeof(int32_t)) &&
-           skip_bool() && skip(sizeof(int32_t));
-  }
-
-  bool skip_named_tensors(bool has_modality) {
-    uint64_t count = 0;
-    if (!read(count) || count > remaining_ / (2 * sizeof(uint64_t))) {
-      return false;
-    }
-    for (uint64_t index = 0; index < count; ++index) {
-      if (!skip_string() || (has_modality && !skip_string()) ||
-          !skip_tensor() || !skip_tensor_parameters()) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  bool skip_tensor() {
-    uint64_t dimensions = 0;
-    if (!read(dimensions) || dimensions > 64 ||
-        dimensions > remaining_ / sizeof(int64_t)) {
-      return false;
-    }
-    if (dimensions == 0) {
-      return true;
-    }
-    uint64_t elements = 1;
-    for (uint64_t index = 0; index < dimensions; ++index) {
-      int64_t dimension = 0;
-      if (!read(dimension) || dimension < 0 ||
-          (elements != 0 &&
-           static_cast<uint64_t>(dimension) >
-               std::numeric_limits<uint64_t>::max() / elements)) {
-        return false;
-      }
-      elements *= static_cast<uint64_t>(dimension);
-    }
-    int8_t dtype = 0;
-    uint64_t bytes = 0;
-    if (!read(dtype) || dtype < 0 ||
-        dtype >= static_cast<int8_t>(torch::ScalarType::Undefined) ||
-        !read(bytes)) {
-      return false;
-    }
-    const torch::ScalarType scalar_type = static_cast<torch::ScalarType>(dtype);
-    // Quantized and packed types require storage metadata absent from this
-    // descriptor. Ordinary dense types follow the installed Torch type set.
-    if (!torch::isIntegralType(scalar_type, /*includeBool=*/true) &&
-        !torch::isFloatingType(scalar_type) &&
-        !torch::isComplexType(scalar_type)) {
-      return false;
-    }
-    const uint64_t element_bytes = torch::elementSize(scalar_type);
-    if (elements > std::numeric_limits<uint64_t>::max() / element_bytes ||
-        bytes != elements * element_bytes || bytes > arena_remaining_) {
-      return false;
-    }
-    const uint64_t aligned_bytes = get_aligned_tensor_arena_bytes(bytes);
-    if (aligned_bytes > arena_remaining_) {
-      return false;
-    }
-    arena_remaining_ -= aligned_bytes;
-    return true;
-  }
-
-  bool skip_tensor_parameters() {
-    uint64_t parameter_count = 0;
-    if (!read(parameter_count) ||
-        parameter_count > remaining_ / (sizeof(uint64_t) + sizeof(uint8_t))) {
-      return false;
-    }
-    for (uint64_t index = 0; index < parameter_count; ++index) {
-      if (!skip_string()) {
-        return false;
-      }
-      uint8_t raw_type = 0;
-      if (!read(raw_type)) {
-        return false;
-      }
-      switch (static_cast<RawTensorParameterType>(raw_type)) {
-        case RawTensorParameterType::BOOL:
-          if (!skip_bool()) {
-            return false;
-          }
-          break;
-        case RawTensorParameterType::INT64:
-        case RawTensorParameterType::DOUBLE:
-        case RawTensorParameterType::UINT64:
-          if (!skip(sizeof(uint64_t))) {
-            return false;
-          }
-          break;
-        case RawTensorParameterType::STRING:
-          if (!skip_string()) {
-            return false;
-          }
-          break;
-        case RawTensorParameterType::INT64_VECTOR: {
-          uint64_t value_count = 0;
-          if (!read(value_count) ||
-              value_count > remaining_ / sizeof(int64_t) ||
-              !skip(value_count * sizeof(int64_t))) {
-            return false;
-          }
-          break;
-        }
-        default:
-          return false;
-      }
-    }
-    return true;
-  }
-
-  const char* descriptor_;
-  uint64_t remaining_;
-  uint64_t arena_remaining_;
-};
-
-bool deserialize_dit_input_payload(const char* payload,
-                                   uint64_t payload_size,
-                                   DiTForwardInput& input) {
-  RawInputLayoutHeader layout;
-  if (!read_input_layout(payload, payload_size, layout) ||
-      layout.domain != PackedInputDomain::DIT) {
-    return false;
-  }
-  DiTDescriptorValidator validator(payload + kPackedInputHeaderBytes,
-                                   layout.descriptor_bytes,
-                                   layout.tensor_arena_bytes);
-  if (!validator.validate()) {
-    return false;
-  }
-  ReadContext context{payload + kPackedInputHeaderBytes,
-                      payload + layout.tensor_arena_offset};
-  DiTForwardInput decoded;
-  // Source storage is independent of RPC protobuf and SHM segment lifetimes.
-  read_dit_forward_input(context, decoded, /*stabilize_host_tensors=*/true);
-  input = std::move(decoded);
-  return true;
-}
-
 const char* prepare_device_buffer_session(DeviceBufferSession& session,
                                           ForwardRuntimeState& runtime,
                                           const torch::Device& device,
@@ -2376,15 +1571,6 @@ inline void deserialize_forward_input_payload(
   runtime.device_tensors_ready = device_tensors_ready;
 }
 
-bool input_layout_fits(const RawInputLayoutHeader& layout,
-                       size_t segment_size) {
-  constexpr uint64_t kOverhead = sizeof(uint64_t);
-  return segment_size >= kOverhead &&
-         layout.tensor_arena_offset <= segment_size - kOverhead &&
-         layout.tensor_arena_bytes <=
-             segment_size - kOverhead - layout.tensor_arena_offset;
-}
-
 bool packed_proto_to_forward_input_impl(
     const proto::PackedForwardInput& packed_forward_input,
     ForwardInput& forward_input,
@@ -2683,35 +1869,18 @@ inline void serialize_forward_input_sections(
   }
 }
 
-inline void write_input_layout(char*& buffer,
-                               const RawInputLayoutHeader& layout,
-                               PackedInputDomain domain) {
-  write_data(buffer, kPackedInputMagic);
-  write_data(buffer, kPackedInputSchemaVersion);
-  write_data(buffer, static_cast<uint8_t>(domain));
-  write_data(buffer, static_cast<uint8_t>(0));
-  write_data(buffer, kPackedInputHeaderBytes);
-  write_data(buffer, layout.descriptor_bytes);
-  write_data(buffer, layout.tensor_arena_offset);
-  write_data(buffer, layout.tensor_arena_bytes);
-}
-
 inline RawInputLayoutHeader calculate_forward_input_layout(
     const ForwardInput& input) {
   RawInputSerializeContext context;
   serialize_forward_input_sections(input, context);
-  const uint64_t tensor_arena_offset =
-      align_up(kPackedInputHeaderBytes + context.descriptor.size,
-               kRawInputTensorArenaAlignment);
-  return RawInputLayoutHeader{
-      context.descriptor.size, tensor_arena_offset, context.tensor_arena.size};
+  return make_input_layout(context, packed_input_domain(input));
 }
 
 inline void serialize_forward_input(const ForwardInput& input,
                                     const RawInputLayoutHeader& layout,
                                     char*& buffer) {
   char* payload_base = buffer;
-  write_input_layout(buffer, layout, packed_input_domain(input));
+  write_input_layout(buffer, layout);
 
   RawInputSerializeContext context{
       {buffer, 0}, {payload_base + layout.tensor_arena_offset, 0}};
@@ -2721,42 +1890,6 @@ inline void serialize_forward_input(const ForwardInput& input,
       << "forward input descriptor size mismatch";
   CHECK_EQ(context.tensor_arena.size, layout.tensor_arena_bytes)
       << "forward input tensor arena size mismatch";
-
-  const uint64_t padding_bytes =
-      layout.tensor_arena_offset -
-      (kPackedInputHeaderBytes + layout.descriptor_bytes);
-  if (padding_bytes > 0) {
-    std::memset(buffer + layout.descriptor_bytes,
-                0,
-                static_cast<size_t>(padding_bytes));
-  }
-  buffer = payload_base + get_input_layout_size(layout);
-}
-
-RawInputLayoutHeader calculate_dit_input_layout(const DiTForwardInput& input) {
-  RawInputSerializeContext context;
-  write_dit_forward_input(context, input);
-  return RawInputLayoutHeader{
-      context.descriptor.size,
-      align_up(kPackedInputHeaderBytes + context.descriptor.size,
-               kRawInputTensorArenaAlignment),
-      context.tensor_arena.size};
-}
-
-void serialize_dit_input(const DiTForwardInput& input,
-                         const RawInputLayoutHeader& layout,
-                         char*& buffer) {
-  char* payload_base = buffer;
-  write_input_layout(buffer, layout, PackedInputDomain::DIT);
-  RawInputSerializeContext context{
-      {buffer, 0}, {payload_base + layout.tensor_arena_offset, 0}};
-  write_dit_forward_input(context, input);
-  CHECK_EQ(context.descriptor.size, layout.descriptor_bytes);
-  CHECK_EQ(context.tensor_arena.size, layout.tensor_arena_bytes);
-  const uint64_t padding_bytes = layout.tensor_arena_offset -
-                                 kPackedInputHeaderBytes -
-                                 layout.descriptor_bytes;
-  std::memset(buffer + layout.descriptor_bytes, 0, padding_bytes);
   buffer = payload_base + get_input_layout_size(layout);
 }
 
@@ -2767,147 +1900,9 @@ bool valid_host_output_tensor(const torch::Tensor& tensor,
           tensor.scalar_type() == dtype);
 }
 
-bool valid_dense_output_tensor(const torch::Tensor& tensor) {
-  if (!tensor.defined() || !tensor.device().is_cpu() ||
-      !tensor.is_contiguous() || tensor.dim() == 0 || tensor.dim() > 64) {
-    return false;
-  }
-  const torch::ScalarType dtype = tensor.scalar_type();
-  return torch::isIntegralType(dtype, /*includeBool=*/true) ||
-         torch::isFloatingType(dtype) || torch::isComplexType(dtype);
-}
-
-// Bounds and ownership are transport concerns shared by the independent output
-// readers. Tensor payloads must outlive reuse or destruction of the SHM
-// segment.
-class PackedOutputReader final {
- public:
-  PackedOutputReader(const char* cursor, uint64_t remaining)
-      : cursor_(cursor), remaining_(remaining) {}
-
-  template <typename T>
-  bool read(T& value) {
-    if (sizeof(T) > remaining_) {
-      return false;
-    }
-    std::memcpy(&value, cursor_, sizeof(T));
-    advance(sizeof(T));
-    return true;
-  }
-
-  bool read_bool(bool& value) {
-    uint8_t encoded = 0;
-    if (!read(encoded) || encoded > 1) {
-      return false;
-    }
-    value = encoded != 0;
-    return true;
-  }
-
-  bool read_count(uint64_t& count, uint64_t minimum_record_bytes) {
-    return read(count) && count <= remaining_ / minimum_record_bytes;
-  }
-
-  template <typename T>
-  bool read_vector(std::vector<T>& values) {
-    uint64_t count = 0;
-    if (!read_count(count, sizeof(T))) {
-      return false;
-    }
-    values.resize(count);
-    const uint64_t bytes = count * sizeof(T);
-    if (bytes > 0) {
-      std::memcpy(values.data(), cursor_, bytes);
-      advance(bytes);
-    }
-    return true;
-  }
-
-  bool read_string(std::string& value) {
-    uint64_t bytes = 0;
-    if (!read(bytes) || bytes > remaining_) {
-      return false;
-    }
-    value.assign(cursor_, bytes);
-    advance(bytes);
-    return true;
-  }
-
-  bool read_tensor(torch::Tensor& tensor) {
-    uint64_t rank = 0;
-    if (!read_count(rank, sizeof(int64_t)) || rank > 64) {
-      return false;
-    }
-    if (rank == 0) {
-      tensor = torch::Tensor();
-      return true;
-    }
-    std::vector<int64_t> shape(rank);
-    uint64_t elements = 1;
-    for (int64_t& dimension : shape) {
-      if (!read(dimension) || dimension < 0 ||
-          (elements != 0 &&
-           static_cast<uint64_t>(dimension) >
-               std::numeric_limits<int64_t>::max() / elements)) {
-        return false;
-      }
-      elements *= static_cast<uint64_t>(dimension);
-    }
-    int8_t encoded_dtype = 0;
-    uint64_t bytes = 0;
-    if (!read(encoded_dtype) || encoded_dtype < 0 ||
-        encoded_dtype >= static_cast<int8_t>(torch::ScalarType::Undefined) ||
-        !read(bytes)) {
-      return false;
-    }
-    const torch::ScalarType dtype =
-        static_cast<torch::ScalarType>(encoded_dtype);
-    if (!torch::isIntegralType(dtype, /*includeBool=*/true) &&
-        !torch::isFloatingType(dtype) && !torch::isComplexType(dtype)) {
-      return false;
-    }
-    const uint64_t element_bytes = torch::elementSize(dtype);
-    if (elements > std::numeric_limits<uint64_t>::max() / element_bytes ||
-        bytes != elements * element_bytes || bytes > remaining_) {
-      return false;
-    }
-    tensor = torch::empty(
-        shape, torch::TensorOptions().dtype(dtype).device(torch::kCPU));
-    if (bytes > 0) {
-      std::memcpy(tensor.data_ptr(), cursor_, bytes);
-      advance(bytes);
-    }
-    return true;
-  }
-
-  bool read_tensors(std::vector<torch::Tensor>& tensors) {
-    int32_t count = 0;
-    if (!read(count) || count < 0 ||
-        static_cast<uint64_t>(count) > remaining_ / sizeof(uint64_t)) {
-      return false;
-    }
-    tensors.resize(count);
-    for (torch::Tensor& tensor : tensors) {
-      if (!read_tensor(tensor) || !tensor.defined()) {
-        return false;
-      }
-    }
-    return true;
-  }
-
- private:
-  void advance(uint64_t bytes) {
-    cursor_ += bytes;
-    remaining_ -= bytes;
-  }
-
-  const char* cursor_;
-  uint64_t remaining_;
-};
-
-bool read_raw_token(PackedOutputReader& reader, RawToken& token) {
+bool read_raw_token(packed::Reader& reader, RawToken& token) {
   bool has_logprob = false;
-  if (!reader.read(token.id) || !reader.read_bool(has_logprob)) {
+  if (!reader.read(token.id) || !reader.read(has_logprob)) {
     return false;
   }
   if (has_logprob) {
@@ -2923,7 +1918,7 @@ bool read_raw_token(PackedOutputReader& reader, RawToken& token) {
          reader.read_vector(token.embeddings);
 }
 
-bool read_embedding_output_metadata(PackedOutputReader& reader,
+bool read_embedding_output_metadata(packed::Reader& reader,
                                     EmbeddingOutputMetadata& metadata) {
   uint64_t count = 0;
   constexpr uint64_t kMinimumEntryBytes = 2 * sizeof(uint64_t);
@@ -2934,7 +1929,7 @@ bool read_embedding_output_metadata(PackedOutputReader& reader,
   for (uint64_t index = 0; index < count; ++index) {
     std::string name;
     torch::Tensor tensor;
-    if (!reader.read_string(name) || !reader.read_tensor(tensor)) {
+    if (!reader.read(name) || !reader.read_tensor(tensor)) {
       return false;
     }
     metadata.emplace(std::move(name), std::move(tensor));
@@ -2942,8 +1937,7 @@ bool read_embedding_output_metadata(PackedOutputReader& reader,
   return true;
 }
 
-bool read_raw_sample_output(PackedOutputReader& reader,
-                            RawSampleOutput& sample) {
+bool read_raw_sample_output(packed::Reader& reader, RawSampleOutput& sample) {
   uint64_t token_count = 0;
   constexpr uint64_t kMinimumTokenBytes =
       sizeof(int64_t) + sizeof(bool) + 3 * sizeof(uint64_t);
@@ -2965,7 +1959,7 @@ bool read_raw_sample_output(PackedOutputReader& reader,
          reader.read(sample.speculative_token_stats.verified_rounds);
 }
 
-bool read_json_object_errors(PackedOutputReader& reader,
+bool read_json_object_errors(packed::Reader& reader,
                              std::vector<JsonObjectOutputError>& errors) {
   uint64_t count = 0;
   if (!reader.read_count(count, 2 * sizeof(uint64_t))) {
@@ -2973,8 +1967,7 @@ bool read_json_object_errors(PackedOutputReader& reader,
   }
   errors.resize(count);
   for (JsonObjectOutputError& error : errors) {
-    if (!reader.read_string(error.sample_sequence_id) ||
-        !reader.read_string(error.message)) {
+    if (!reader.read(error.sample_sequence_id) || !reader.read(error.message)) {
       return false;
     }
   }
@@ -3091,7 +2084,7 @@ bool token_input_to_packed_proto(
       auto descriptor = std::make_unique<char[]>(
           static_cast<size_t>(layout.tensor_arena_offset));
       char* cursor = descriptor.get();
-      write_input_layout(cursor, layout, packed_input_domain(input));
+      write_input_layout(cursor, layout);
       butil::IOBuf encoded;
       if (encoded.append_user_data(
               descriptor.get(), layout.tensor_arena_offset, [](void* data) {
@@ -3158,59 +2151,9 @@ bool ForwardInput::from_packed_attachment(
   return packed_proto_to_forward_input_impl(metadata, *this, &attachment);
 }
 
-bool DiTForwardInput::to_packed_proto(
-    proto::PackedForwardInput* packed_forward_input) const {
-  CHECK(packed_forward_input != nullptr);
-  const RawInputLayoutHeader layout = calculate_dit_input_layout(*this);
-  std::string payload(get_input_layout_size(layout), '\0');
-  char* cursor = payload.data();
-  serialize_dit_input(*this, layout, cursor);
-  packed_forward_input->mutable_payload()->swap(payload);
-  packed_forward_input->clear_sample_count();
-  return true;
-}
-
-bool DiTForwardInput::from_packed_proto(
-    const proto::PackedForwardInput& packed_forward_input) {
-  const std::string& payload = packed_forward_input.payload();
-  return deserialize_dit_input_payload(payload.data(), payload.size(), *this);
-}
-
-bool PackedForwardCodec::can_write_input(const DiTForwardInput& input,
-                                         size_t segment_size) {
-  return input_layout_fits(calculate_dit_input_layout(input), segment_size);
-}
-
 bool PackedForwardCodec::can_write_input(const ForwardInput& input,
                                          size_t segment_size) {
   return input_layout_fits(calculate_forward_input_layout(input), segment_size);
-}
-
-bool PackedForwardCodec::input_write(const DiTForwardInput& input) {
-  const RawInputLayoutHeader layout = calculate_dit_input_layout(input);
-  const uint64_t payload_size = get_input_layout_size(layout);
-  if (!input_layout_fits(layout, static_cast<size_t>(size()))) {
-    LOG(ERROR) << "DiT input exceeds shared memory segment size";
-    return false;
-  }
-  char* cursor = static_cast<char*>(base_address());
-  write_data(cursor, payload_size);
-  serialize_dit_input(input, layout, cursor);
-  return true;
-}
-
-bool PackedForwardCodec::input_read(DiTForwardInput& input) {
-  constexpr int64_t kPrefixSize = sizeof(uint64_t);
-  if (size() < kPrefixSize) {
-    return false;
-  }
-  const char* cursor = static_cast<const char*>(base_address());
-  uint64_t payload_size = 0;
-  read_data(cursor, payload_size);
-  if (payload_size > static_cast<uint64_t>(size() - kPrefixSize)) {
-    return false;
-  }
-  return deserialize_dit_input_payload(cursor, payload_size, input);
 }
 
 bool PackedForwardCodec::write_token_input(const ForwardInput& input) {
@@ -3292,9 +2235,7 @@ bool PackedForwardCodec::write_token_output(
   const SampleOutput& sampled = output.sample_output;
   const torch::Tensor& tokens = sampled.next_tokens;
   const torch::Tensor& embeddings = sampled.embeddings;
-  if (!output.dit_forward_output.tensors.empty() ||
-      !output.dit_forward_output.audio_tensors.empty() ||
-      (tokens.defined() &&
+  if ((tokens.defined() &&
        (!tokens.device().is_cpu() || !tokens.is_contiguous() ||
         (tokens.scalar_type() != torch::kInt32 &&
          tokens.scalar_type() != torch::kInt64) ||
@@ -3471,7 +2412,7 @@ bool PackedForwardCodec::write_token_output(
                           : nullptr,
                       expert_count);
   write_data(cursor, output.prepared_token);
-  write_data(cursor, /*has_dit_output=*/false);
+  write_data(cursor, /*has_application_output=*/false);
   CHECK_EQ(static_cast<uint64_t>(cursor - payload_begin), payload_bytes);
   return true;
 }
@@ -3481,8 +2422,8 @@ bool PackedForwardCodec::read_token_output(RawForwardOutput& output,
   if (size() < 0) {
     return false;
   }
-  PackedOutputReader reader(static_cast<const char*>(base_address()),
-                            static_cast<uint64_t>(size()));
+  packed::Reader reader(static_cast<const char*>(base_address()),
+                        static_cast<uint64_t>(size()));
   RawForwardOutput decoded;
   uint64_t rows = 0;
   constexpr uint64_t kMinimumRowBytes =
@@ -3496,12 +2437,12 @@ bool PackedForwardCodec::read_token_output(RawForwardOutput& output,
       return false;
     }
   }
-  bool has_dit_output = false;
+  bool has_application_output = false;
   bool valid_fields =
       read_json_object_errors(reader, decoded.json_object_errors) &&
       reader.read_vector(decoded.expert_load_data) &&
-      reader.read(decoded.prepared_token) && reader.read_bool(has_dit_output) &&
-      !has_dit_output;
+      reader.read(decoded.prepared_token) &&
+      reader.read(has_application_output) && !has_application_output;
   if (!valid_fields) {
     LOG(ERROR) << "Invalid " << domain << " shared-memory output fields";
     return false;
@@ -3510,74 +2451,4 @@ bool PackedForwardCodec::read_token_output(RawForwardOutput& output,
   return true;
 }
 
-bool PackedForwardCodec::dit_output_write(const DiTForwardOutput& output) {
-  for (const torch::Tensor& tensor : output.tensors) {
-    if (!valid_dense_output_tensor(tensor)) {
-      LOG(ERROR) << "Invalid DiT shared-memory output tensor";
-      return false;
-    }
-  }
-  for (const torch::Tensor& tensor : output.audio_tensors) {
-    if (!valid_dense_output_tensor(tensor)) {
-      LOG(ERROR) << "Invalid DiT shared-memory audio output tensor";
-      return false;
-    }
-  }
-  const bool has_output =
-      !output.tensors.empty() || !output.audio_tensors.empty();
-  // Preserve the existing RAW_OUTPUT framing while writing only DiT data.
-  uint64_t payload_bytes =
-      3 * sizeof(uint64_t) + sizeof(int64_t) + sizeof(bool);
-  if (has_output) {
-    payload_bytes += get_dit_forward_output_size(output);
-  }
-  if (size() < 0 || payload_bytes > static_cast<uint64_t>(size())) {
-    LOG(ERROR) << "DiT shared-memory output size exceeds segment capacity";
-    return false;
-  }
-  char* cursor = static_cast<char*>(base_address());
-  const char* payload_begin = cursor;
-  write_data(cursor, uint64_t{0});  // token rows
-  write_data(cursor, uint64_t{0});  // JSON errors
-  write_data(cursor, uint64_t{0});  // expert loads
-  write_data(cursor, int64_t{-1});  // EPLB prepare token
-  write_data(cursor, has_output);
-  if (has_output) {
-    write_dit_forward_output(cursor, output);
-  }
-  CHECK_EQ(static_cast<uint64_t>(cursor - payload_begin), payload_bytes);
-  return true;
-}
-
-bool PackedForwardCodec::dit_output_read(RawForwardOutput& output) {
-  if (size() < 0) {
-    return false;
-  }
-  PackedOutputReader reader(static_cast<const char*>(base_address()),
-                            static_cast<uint64_t>(size()));
-  uint64_t token_rows = 0;
-  uint64_t json_errors = 0;
-  uint64_t expert_loads = 0;
-  int64_t prepare_token = -1;
-  bool has_output = false;
-  if (!reader.read(token_rows) || token_rows != 0 ||
-      !reader.read(json_errors) || json_errors != 0 ||
-      !reader.read(expert_loads) || expert_loads != 0 ||
-      !reader.read(prepare_token) || prepare_token != -1 ||
-      !reader.read_bool(has_output)) {
-    LOG(ERROR) << "Invalid DiT shared-memory output fields";
-    return false;
-  }
-  RawForwardOutput decoded;
-  if (has_output) {
-    if (!reader.read_tensors(decoded.dit_forward_output.tensors)) {
-      return false;
-    }
-    if (!reader.read_tensors(decoded.dit_forward_output.audio_tensors)) {
-      return false;
-    }
-  }
-  output = std::move(decoded);
-  return true;
-}
 }  // namespace xllm

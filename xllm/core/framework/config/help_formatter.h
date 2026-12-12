@@ -30,7 +30,8 @@ class HelpFormatter {
  public:
   [[nodiscard]] static const std::vector<OptionCategory>& option_categories();
 
-  static std::string generate_help() {
+  static std::string generate_help(
+      const std::vector<OptionCategory>& application_categories = {}) {
     std::ostringstream oss;
 
     oss << "REQUIRED OPTIONS:\n";
@@ -41,7 +42,11 @@ class HelpFormatter {
     oss << "  -h, --help: Display this help message and exit.\n\n";
 
     // Print flags(options) by category
-    for (const OptionCategory& option_category : option_categories()) {
+    auto categories = option_categories();
+    categories.insert(categories.end(),
+                      application_categories.begin(),
+                      application_categories.end());
+    for (const OptionCategory& option_category : categories) {
       std::ostringstream category_oss;
 
       for (const std::string& option_name : option_category.option_names) {
@@ -71,7 +76,10 @@ class HelpFormatter {
     return oss.str();
   }
 
-  static void print_help() { std::cout << generate_help(); }
+  static void print_help(
+      const std::vector<OptionCategory>& application_categories = {}) {
+    std::cout << generate_help(application_categories);
+  }
 
   static void print_usage() {
     std::cout << "USAGE: xllm --model <PATH> [OPTIONS]\n";

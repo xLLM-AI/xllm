@@ -33,7 +33,6 @@ limitations under the License.
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
-#include "core/framework/model_loader/dit_model_loader.h"
 #include "core/framework/model_loader/hf_model_args.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/model_loader/model_loader.h"
@@ -94,7 +93,8 @@ class HFModelLoaderBackendTest : public ::testing::Test {
   std::filesystem::path model_path_;
 };
 
-TEST_F(HFModelLoaderBackendTest, LoadsIndexedDiffusionModelWithoutRootConfig) {
+TEST_F(HFModelLoaderBackendTest,
+       DetectsIndexedDiffusionModelWithoutRootConfig) {
   std::filesystem::remove(model_path_ / "config.json");
   std::ofstream(model_path_ / "model_index.json") << R"json({
     "_class_name": "MiniMaxH3ModularPipeline",
@@ -103,8 +103,6 @@ TEST_F(HFModelLoaderBackendTest, LoadsIndexedDiffusionModelWithoutRootConfig) {
 
   EXPECT_EQ(get_model_backend(model_path_), "dit");
   EXPECT_EQ(get_model_type(model_path_), "MiniMaxH3ModularPipeline");
-  DiTModelLoader loader(model_path_.string());
-  EXPECT_EQ(loader.get_model_type(), "MiniMaxH3ModularPipeline");
 }
 
 TEST_F(HFModelLoaderBackendTest, ReadsSpeculatorsCaptureLayerBoundaries) {
@@ -554,7 +552,11 @@ TEST_F(HFModelLoaderBackendTest,
        Glm5NextNativeMtpRejectsUnsupportedLayerCount) {
   std::ofstream(model_path_ / "config.json") << R"json({
     "model_type": "glm5_next",
-    "text_config": {"num_hidden_layers": 45, "num_nextn_predict_layers": 2}
+    "text_config": {
+      "num_hidden_layers": 45,
+      "num_nextn_predict_layers": 2,
+      "linear_attn_config": {"num_heads": 64, "head_dim": 128}
+    }
   })json";
   const auto adapt_args =
       build_draft_model_args_adapter(/*algorithm=*/"MTP", /*model_impl=*/{});

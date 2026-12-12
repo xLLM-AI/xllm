@@ -59,6 +59,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   endif()
 endif()
 
+# Only production libraries in this directory belong to the shared runtime.
+set(XLLM_COLLECT_CORE_LIBRARIES ON)
 add_subdirectory(api_service)
 add_subdirectory(compiler)
 add_subdirectory(core)
@@ -67,92 +69,39 @@ add_subdirectory(models)
 add_subdirectory(parser)
 add_subdirectory(processors)
 add_subdirectory(proto)
-add_subdirectory(pybind)
 add_subdirectory(server)
 
 if(USE_NPU OR USE_CUDA OR USE_MUSA OR USE_MLU OR USE_DCU)
   add_subdirectory(entrypoints/spawn_worker)
 endif()
 
-message(STATUS "build xllm binary and install")
-cc_binary(
-  NAME
-    xllm
-  SRCS
-    entrypoints/xllm.cpp
-  DEPS
-    :distributed_vmm_coordinator
-    :worker_memory_resources
-    $<$<BOOL:${USE_NPU}>:npu_startup>
-    :config
-    :api_service
-    :xllm_server
-    :master
-    :model_loader
-    :kv_cache_store_config_validation
-    :util
-    absl::strings
-    Boost::serialization
-    gflags::gflags
-    glog::glog
-    Folly::folly
-    nlohmann_json::nlohmann_json
+cc_library(
+  NAME server_application
+  SRCS server/server_application.cpp
+  HDRS server/server_application.h
+  DEPS :api_service :master :config :kv_cache_store_config_validation
+       :distributed_vmm_coordinator :worker_memory_resources :util
+       $<$<BOOL:${USE_NPU}>:npu_startup>
 )
 
-xllm_export_native_host(xllm)
-xllm_export_native_host(xllm_export)
+unset(XLLM_COLLECT_CORE_LIBRARIES)
+include(xllm_core)
 
-if(USE_NPU)
-  include(npu_runtime)
-  foreach(_native_host xllm xllm_export)
-    xllm_configure_npu_runtime(${_native_host})
-  endforeach()
+add_subdirectory(pybind)
+cc_binary(NAME xllm SRCS entrypoints/xllm.cpp DEPS XLLM::core)
+set(_runtime_consumers xllm xllm_export)
+if(TARGET spawn_worker_runtime)
+  cc_binary(NAME spawn_worker SRCS entrypoints/spawn_worker/spawn_worker_main.cpp DEPS XLLM::core)
+  add_dependencies(export_module spawn_worker)
+  list(APPEND _runtime_consumers spawn_worker)
 endif()
-
-# link brpc
-target_link_libraries(xllm PRIVATE glog::glog brpc leveldb::leveldb protobuf::libprotobuf ${OpenCV_LIBS} ${FFMPEG_LIBRARIES})
-add_dependencies(xllm brpc-static)
-
-if(USE_NPU)
-  set(COMMON_LIBS
-      torch_npu
-      torch_python
-      npu_profiler
-      Python::Python
-      ascendcl
-      atb_customize
-      unified_dlog
-      hccl
-      c_sec
-      nnopbase
-      ms_tools_ext)
-  # Some Torch wheels embed TensorPipe in libtorch_cpu instead of shipping
-  # a standalone library. Link it explicitly only when this Torch provides it.
-  find_library(TENSORPIPE_LIBRARY NAMES tensorpipe
-    HINTS "${TORCH_INSTALL_PREFIX}/lib"
-          "$ENV{PYTORCH_INSTALL_PATH}/lib"
-          "$ENV{PYTORCH_NPU_INSTALL_PATH}/lib"
-    NO_DEFAULT_PATH)
-  if(TENSORPIPE_LIBRARY)
-    list(APPEND COMMON_LIBS "${TENSORPIPE_LIBRARY}")
-  endif()
-elseif(USE_MLU)
-  set(COMMON_LIBS Python::Python)
-endif()
-
-if(USE_MSPTI)
-  list(APPEND COMMON_LIBS mspti)
-endif()
-target_link_libraries(xllm PUBLIC ${COMMON_LIBS})
-if(USE_MUSA)
-  target_link_libraries(xllm PUBLIC atomic musa_python torch_cpu c10)
-endif()
-
-if(USE_MUSA)
-  target_link_options(xllm PRIVATE
-    "LINKER:--whole-archive,$<TARGET_FILE:runtime>,--no-whole-archive"
-  )
-endif()
+foreach(_target IN LISTS _runtime_consumers)
+  set_target_properties(${_target} PROPERTIES
+    BUILD_WITH_INSTALL_RPATH TRUE
+    INSTALL_RPATH "$ORIGIN/lib;$ORIGIN/../lib"
+    INSTALL_RPATH_USE_LINK_PATH TRUE)
+  xllm_export_native_host(${_target})
+endforeach()
 
 # install xllm
 install(TARGETS xllm RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

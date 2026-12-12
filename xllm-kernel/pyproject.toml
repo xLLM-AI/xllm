@@ -19,3 +19,6 @@ license-files = ["cmake/glog/COPYING"]
 
 [tool.setuptools.packages.find]
 where = ["python"]
+
+[tool.setuptools.package-data]
+xllm_kernel = ["include/**/*", "lib/**/*", "tilelang/**/*", "triton_npu/**/*", "ascendc_opp/**/*"]

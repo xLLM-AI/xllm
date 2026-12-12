@@ -165,8 +165,6 @@ class WorkerImpl {
   virtual std::shared_ptr<const JsonObjectGrammar> ensure_json_object_grammar(
       bool reasoning_enabled);
 
-  virtual std::optional<ForwardOutput> step(const DiTForwardInput& inputs);
-
   virtual std::optional<ForwardOutput> step(const ForwardInput& inputs);
 
   enum class ForwardCompletion : int8_t {
@@ -253,9 +251,6 @@ class WorkerImpl {
   // the future returns a successful status with no meaningful value
   virtual folly::SemiFuture<std::optional<ForwardOutput>> step_async(
       const ForwardInput& inputs);
-
-  virtual folly::SemiFuture<std::optional<ForwardOutput>> step_async(
-      const DiTForwardInput& inputs);
 
   virtual folly::SemiFuture<folly::Unit> process_group_test_async();
 

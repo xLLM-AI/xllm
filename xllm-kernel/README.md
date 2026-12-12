@@ -41,21 +41,21 @@ installed headers and libraries.
 
 ### Use xllm-kernel with the xLLM wheel
 
-The xLLM wheel includes the kernel package. Build and install it with the normal
-[xLLM build prerequisites](../docs/src/content/docs/en/getting_started/quick_start.md).
-`xllm-kernel` is used by the Python model executor, so launch with
-`--model_impl=python` and a supported Python model.
-
-From the repository root:
+The kernel and runtime ship as separate wheels. The runtime build uses the
+installed kernel SDK when present. On a fresh checkout with the
+[xLLM build prerequisites](../docs/src/content/docs/en/getting_started/quick_start.md),
+run the following from the repository root to build and install both packages.
 
 ```bash
-# 1. build the xLLM wheel and then install it
-python setup.py bdist_wheel
-python -m pip install --force-reinstall --no-deps ./dist/xllm_npu*.whl
-# or
-# 2. install xLLM wheel directly for development
 python setup.py install
 ```
+
+To build wheels without installing them, use `python setup.py bdist_wheel`.
+The kernel wheel exports `XLLMKernel::headers` for C++ consumers. Its NPU
+build also includes native adapters, AscendC operators, TileLang objects and
+Triton binaries. Set `TRITON_BINARY_PATH` before building the kernel to use a
+directory of precompiled `.npubin` and `.json` files. The build reads that
+directory without modifying it.
 
 ## Acknowledgment
 

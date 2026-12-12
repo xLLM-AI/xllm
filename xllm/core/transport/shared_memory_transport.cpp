@@ -70,20 +70,6 @@ bool SharedMemoryTransport::wait_for_input() {
   return false;
 }
 
-bool SharedMemoryTransport::can_write_input(const DiTForwardInput& input,
-                                            size_t segment_size) {
-  return segment_size >= sizeof(ControlMetadata) &&
-         PackedForwardCodec::can_write_input(
-             input, segment_size - sizeof(ControlMetadata));
-}
-bool SharedMemoryTransport::input_write(const DiTForwardInput& input) {
-  if (!codec().input_write(input)) {
-    return false;
-  }
-  publish();
-  return true;
-}
-
 bool SharedMemoryTransport::can_write_input(const ForwardInput& input,
                                             size_t segment_size) {
   return segment_size >= sizeof(ControlMetadata) &&
@@ -96,10 +82,6 @@ bool SharedMemoryTransport::input_write(const ForwardInput& input) {
   }
   publish();
   return true;
-}
-
-bool SharedMemoryTransport::input_read(DiTForwardInput& input) {
-  return wait_for_input() && codec().input_read(input);
 }
 
 bool SharedMemoryTransport::input_read(
@@ -155,16 +137,5 @@ bool SharedMemoryTransport::vlm_output_read(RawForwardOutput& output) {
   return codec().read_token_output(output, "VLM");
 }
 
-bool SharedMemoryTransport::dit_output_write(const DiTForwardOutput& output) {
-  if (!codec().dit_output_write(output)) {
-    return false;
-  }
-  publish();
-  return true;
-}
-bool SharedMemoryTransport::dit_output_read(RawForwardOutput& output) {
-  wait_for_output();
-  return codec().dit_output_read(output);
-}
 void SharedMemoryTransport::clear() { std::memset(base_address(), 0, size()); }
 }  // namespace xllm

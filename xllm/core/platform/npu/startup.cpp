@@ -119,8 +119,9 @@ bool configure_bundled_npu_ops() {
       ModelConfig::get_instance().model_impl());
   // Native and Python operators both need the package registered before ACL
   // initializes.
-  const fs::path kernel_opp =
-      host.parent_path().parent_path() / "xllm_kernel/ascendc_opp";
+  // The shared runtime is installed under xllm/lib beside the kernel package.
+  const fs::path kernel_opp = host.parent_path().parent_path().parent_path() /
+                              "xllm_kernel/ascendc_opp";
   if (!has_bundle && !fs::is_directory(kernel_opp)) {
     return true;
   }

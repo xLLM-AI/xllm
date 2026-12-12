@@ -7,9 +7,6 @@ cc_library(
     xllm_ops_api.h
     ../utils.h
   SRCS
-    "${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/replace_token.cpp"
-    "${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/laser_attention.cpp"
-    "${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/top_k_top_p.cpp"
     quant_matmul.cpp
     grouped_matmul.cpp
     moe_grouped_matmul_swiglu_quant.cpp
@@ -33,7 +30,6 @@ cc_library(
     sparse_attn_sharedkv.cpp
     sparse_flash_attention_lse.cpp
     mla_preprocess.cpp
-    ../utils.cpp
     npu_mega_chunk_gdn.cpp
     npu_mega_gdn_prefill.cpp
     npu_mega_gdn_decode.cpp
@@ -41,10 +37,10 @@ cc_library(
     layer_norm_fwd.cpp
     gamma_add_rms_norm.cpp
   INCLUDES
-    ${PROJECT_SOURCE_DIR}/xllm-kernel
     $ENV{PYTORCH_NPU_INSTALL_PATH}/include/third_party/op-plugin
   DEPS
     :util
+    XLLMKernel::native
     atb
     Python::Python
     torch_npu

@@ -29,7 +29,6 @@ target_link_options(vlm_request_factory_test
                     PRIVATE
                     $<$<BOOL:${USE_MLU}>:-Wl,--no-as-needed>)
 
-
 cc_test(
   NAME
     sample_slot_test
@@ -44,7 +43,6 @@ cc_test(
     GTest::gtest
     GTest::gtest_main
 )
-
 
 cc_test(
   NAME
@@ -81,49 +79,6 @@ target_link_libraries(llm_request_factory_test
 target_link_options(llm_request_factory_test
                     PRIVATE
                     $<$<BOOL:${USE_MLU}>:-Wl,--no-as-needed>)
-
-cc_test(
-  NAME
-    dit_media_sources_test
-  CPU_ONLY
-  SRCS
-    dit_media_sources_test.cpp
-  DEPS
-    :request
-    GTest::gtest_main
-)
-
-cc_test(
-  NAME
-    dit_tensor_sources_test
-  SRCS
-    dit_tensor_sources_test.cpp
-  DEPS
-    :request
-    GTest::gtest_main
-)
-
-cc_test(
-  NAME
-    dit_request_params_test
-  CPU_ONLY
-  SRCS
-    dit_request_params_test.cpp
-  DEPS
-    :request
-    GTest::gtest_main
-)
-
-cc_test(
-  NAME
-    dit_request_test
-  CPU_ONLY
-  SRCS
-    dit_request_test.cpp
-  DEPS
-    :request
-    GTest::gtest_main
-)
 
 cc_test(
   NAME

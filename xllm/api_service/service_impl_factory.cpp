@@ -23,7 +23,6 @@ limitations under the License.
 #include "api_service.h"
 #include "api_service/serving_mode.h"
 #include "core/common/global_flags.h"
-#include "core/distributed_runtime/dit_master.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/vlm_master.h"
 #include "core/framework/config/model_config.h"
@@ -92,28 +91,13 @@ void ServiceImplFactory::create(
              std::make_unique<SpeechToTextServiceImpl>(
                  vlm_master, models, SpeechToTextTask::TRANSLATE);
        }},
-      {static_cast<int8_t>(ServingMode::DIT),
-       [](APIService* self,
-          Master* master,
-          const std::vector<std::string>& models) {
-         auto* dit_master = dynamic_cast<DiTMaster*>(master);
-         CHECK(dit_master != nullptr);
-         self->image_generation_service_impl_ =
-             std::make_unique<ImageGenerationServiceImpl>(dit_master, models);
-         self->audio_generation_service_impl_ =
-             std::make_unique<AudioGenerationServiceImpl>(dit_master, models);
-         self->video_generation_service_impl_ =
-             std::make_unique<VideoGenerationServiceImpl>(dit_master, models);
-       }},
+
   };
 
   ServingMode mode = to_serving_mode(master->options().backend());
   auto it = kRegistry.find(static_cast<int8_t>(mode));
   if (it != kRegistry.end()) {
     it->second(service, master, model_names);
-  } else {
-    LOG(FATAL) << "Unsupported serving mode for backend: "
-               << master->options().backend();
   }
 
   CHECK_EQ(model_names.size(), model_repository_names.size())

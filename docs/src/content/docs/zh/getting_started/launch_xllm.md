@@ -9,6 +9,7 @@ sidebar:
 
 ```bash
 # from source
+python -m pip install ./xllm-kernel --no-build-isolation --no-deps
 python setup.py install
 ```
 

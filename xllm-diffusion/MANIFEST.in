@@ -1,0 +1,6 @@
+# Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
+include CMakeLists.txt libraries.cmake README.md
+recursive-include cmake *.cmake.in
+recursive-include tests *.py CMakeLists.txt
+global-include *.h *.cpp *.inc
+prune build

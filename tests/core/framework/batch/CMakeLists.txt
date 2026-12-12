@@ -18,6 +18,7 @@ cc_test(
 )
 
 cc_test(
+  DISCOVER_TESTS
   NAME
     batch_test
   SRCS
@@ -45,25 +46,7 @@ target_link_libraries(batch_test
                       $<$<BOOL:${USE_NPU}>:nnopbase>)
 
 cc_test(
-  NAME
-    dit_batch_test
-  CPU_ONLY
-  SRCS
-    dit_batch_test.cpp
-  DEPS
-    :batch
-    GTest::gtest_main
-    $<$<BOOL:${USE_NPU}>:torch_npu>
-)
-target_link_libraries(dit_batch_test
-                      PUBLIC
-                      Python::Python
-                      $<$<BOOL:${USE_NPU}>:ascendcl>
-                      $<$<BOOL:${USE_NPU}>:hccl>
-                      $<$<BOOL:${USE_NPU}>:c_sec>
-                      $<$<BOOL:${USE_NPU}>:nnopbase>)
-
-cc_test(
+  DISCOVER_TESTS
   NAME
     batch_packed_input_test
   SRCS
@@ -107,26 +90,24 @@ target_link_libraries(forward_input_factory_test
                       $<$<BOOL:${USE_NPU}>:c_sec>
                       $<$<BOOL:${USE_NPU}>:nnopbase>)
 
-foreach(factory IN ITEMS vlm dit)
-  cc_test(
-    NAME
-      ${factory}_forward_input_factory_test
-    SRCS
-      ${factory}_forward_input_factory_test.cpp
-    DEPS
-      :config
-      :batch
-      $<$<STREQUAL:${factory},vlm>:kv_cache_manager>
-      $<$<NOT:$<STREQUAL:${factory},dit>>:kv_cache_block>
-      GTest::gtest_main
-      $<$<BOOL:${USE_MLU}>:torch_mlu>
-      $<$<BOOL:${USE_NPU}>:torch_npu>
-  )
-  target_link_libraries(${factory}_forward_input_factory_test
-                        PUBLIC
-                        Python::Python
-                        $<$<BOOL:${USE_NPU}>:ascendcl>
-                        $<$<BOOL:${USE_NPU}>:hccl>
-                        $<$<BOOL:${USE_NPU}>:c_sec>
-                        $<$<BOOL:${USE_NPU}>:nnopbase>)
-endforeach()
+cc_test(
+  NAME
+    vlm_forward_input_factory_test
+  SRCS
+    vlm_forward_input_factory_test.cpp
+  DEPS
+    :config
+    :batch
+    :kv_cache_manager
+    :kv_cache_block
+    GTest::gtest_main
+    $<$<BOOL:${USE_MLU}>:torch_mlu>
+    $<$<BOOL:${USE_NPU}>:torch_npu>
+)
+target_link_libraries(vlm_forward_input_factory_test
+                      PUBLIC
+                      Python::Python
+                      $<$<BOOL:${USE_NPU}>:ascendcl>
+                      $<$<BOOL:${USE_NPU}>:hccl>
+                      $<$<BOOL:${USE_NPU}>:c_sec>
+                      $<$<BOOL:${USE_NPU}>:nnopbase>)
