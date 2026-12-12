@@ -321,12 +321,6 @@ void Sequence::update_embeddings(const torch::Tensor& embeddings) {
   }
 }
 
-void Sequence::update_mtp_bootstrap_embedding(const torch::Tensor& embedding) {
-  if (embedding.defined()) {
-    mtp_bootstrap_embedding_ = embedding.detach().clone();
-  }
-}
-
 size_t Sequence::num_valid_tokens() const {
   // There might be placeholder tokens (-1) at the tail when
   // enable_schedule_overlap; only the tokens before them are real.
@@ -595,6 +589,7 @@ void Sequence::reset() {
   kv_state_.reset();
   host_kv_state_.reset();
   pending_host_restore_.reset();
+  eagle_draft_input_ = {};
   clear_host_cache_match();
   volatile_num_prompt_tokens_ = num_tokens_;
 }

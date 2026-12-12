@@ -119,8 +119,9 @@ TEST_F(MtpPrepareNextDraftTest, ConvertsInt64Metadata) {
   EXPECT_TRUE(torch::equal(
       second->kv_seq_lens.cpu(),
       torch::tensor(/*data=*/{127, 128}, /*options=*/torch::kInt)));
-  EXPECT_TRUE(
-      torch::equal(second->cache_slots.cpu(), torch::zeros({2}, torch::kInt)));
+  EXPECT_TRUE(torch::equal(
+      second->cache_slots.cpu(),
+      torch::tensor(/*values=*/{2560, 1407}, /*options=*/torch::kInt)));
 }
 
 TEST_F(MtpPrepareNextDraftTest, RefreshesSharedSlotsAcrossAcceptanceAndPages) {
@@ -129,7 +130,7 @@ TEST_F(MtpPrepareNextDraftTest, RefreshesSharedSlotsAcrossAcceptanceAndPages) {
       torch::tensor({{10, 11, 12}, {20, -1, -1}, {30, -1, -1}}, torch::kLong)
           .to(device);
   const torch::Tensor positions =
-      torch::tensor({4, 6, 4}, torch::kInt).to(device);
+      torch::tensor(/*values=*/{4, 6, 4}, /*options=*/torch::kInt).to(device);
   const torch::Tensor lengths =
       torch::tensor({5, 7, 5}, torch::kInt).to(device);
   const torch::Tensor tables =
@@ -158,7 +159,26 @@ TEST_F(MtpPrepareNextDraftTest, RefreshesSharedSlotsAcrossAcceptanceAndPages) {
                            torch::tensor(/*data=*/{250, 251, 416, 411, -1, -1},
                                          /*options=*/torch::kInt)));
 
+  const auto shifted = try_mtp_prepare_next_draft(tokens,
+                                                  hidden,
+                                                  placeholder,
+                                                  positions,
+                                                  lengths,
+                                                  tables,
+                                                  /*block_size=*/4,
+                                                  shared_tables,
+                                                  /*draft_position_offset=*/-1);
+  ASSERT_TRUE(shifted.has_value());
+  EXPECT_TRUE(torch::equal(shifted->cache_slots.cpu(),
+                           torch::tensor(/*values=*/{45, 46, 87, 86, 1, 0},
+                                         /*options=*/torch::kInt)));
+  EXPECT_TRUE(
+      torch::equal(shifted->shared_cache_slots.cpu(),
+                   torch::tensor(/*values=*/{249, 250, 411, 410, -1, -1},
+                                 /*options=*/torch::kInt)));
+
   positions.fill_(/*value=*/10);
+  lengths.fill_(/*value=*/11);
   const auto out_of_range = try_mtp_prepare_next_draft(tokens,
                                                        hidden,
                                                        placeholder,

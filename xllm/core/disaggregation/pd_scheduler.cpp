@@ -480,39 +480,46 @@ void PDScheduler::prefill_send_first_generation() {
     return;
   }
 
-  prefill_threadpool_.schedule(
-      [this, requests = std::move(requests)]() mutable {
-        // send request first token to remote instance
-        // TODO: here we only support one sequence for now.
-        auto fail_request = [this](const std::shared_ptr<Request>& request,
-                                   Status status) {
-          release_failed_request(request);
-          output_dispatcher_->process_failed_request(request, status);
-          output_dispatcher_->wait_completion();
-          release_request_blocks(request, /*cache_prefix=*/true);
-        };
-        for (auto& request : requests) {
-          const Status status = pd_connector_->send_first_generation(
-              *request,
-              instance_info_,
-              options_.kv_cache_transfer_mode(),
-              has_linear_attention_layers(engine_->model_args()),
-              options_.num_speculative_tokens() > 0 &&
-                  SpeculativeConfig::is_eagle_family(
-                      options_.speculative_algorithm()));
-          if (!status.ok()) {
-            fail_request(request, status);
-            continue;
-          }
-          // Measure the handoff on the original ingress clock. Decode
-          // acknowledges only after restoring KV and accepting the first
-          // output; this includes the acknowledgement's return trip without
-          // comparing clocks on hosts.
-          request->record_server_first_token();
-          output_dispatcher_->wait_completion();
-          pd_connector_->retire(std::move(request), /*cache_prefix=*/true);
-        }
-      });
+  prefill_threadpool_.schedule([this,
+                                requests = std::move(requests)]() mutable {
+    auto fail_request = [this](const std::shared_ptr<Request>& request,
+                               Status status) {
+      release_failed_request(request);
+      output_dispatcher_->process_failed_request(request, status);
+      output_dispatcher_->wait_completion();
+      release_request_blocks(request, /*cache_prefix=*/true);
+    };
+    const bool requires_draft =
+        options_.num_speculative_tokens() > 0 &&
+        SpeculativeConfig::is_eagle_family(options_.speculative_algorithm());
+    const bool include_linear =
+        has_linear_attention_layers(engine_->model_args());
+    for (auto& request : requests) {
+      if (requires_draft &&
+          !request->sequences().front()->eagle_draft_input().defined()) {
+        fail_request(
+            request,
+            /*status=*/{StatusCode::UNKNOWN, "Missing Eagle draft input"});
+        continue;
+      }
+      const Status status = pd_connector_->send_first_generation(
+          *request,
+          instance_info_,
+          options_.kv_cache_transfer_mode(),
+          include_linear);
+      if (!status.ok()) {
+        fail_request(request, status);
+        continue;
+      }
+      // Measure the handoff on the original ingress clock. Decode
+      // acknowledges only after restoring KV and accepting the first
+      // output; this includes the acknowledgement's return trip without
+      // comparing clocks on hosts.
+      request->record_server_first_token();
+      output_dispatcher_->wait_completion();
+      pd_connector_->retire(std::move(request), /*cache_prefix=*/true);
+    }
+  });
 }
 
 void PDScheduler::release_failed_request(
@@ -547,7 +554,7 @@ bool PDScheduler::decode_recv_first_generation(
     std::vector<KVTransferMapping> source_mappings,
     int32_t src_dp_size,
     int32_t src_dp_rank,
-    torch::Tensor mtp_bootstrap_embedding,
+    EagleDraftInput eagle_draft_input,
     int32_t num_cached_tokens,
     int32_t mrope_position_delta) {
   Timer receive_timer;
@@ -571,6 +578,22 @@ bool PDScheduler::decode_recv_first_generation(
     return false;
   }
   Sequence* sequence = sequences.front().get();
+  const bool requires_eagle_draft_input =
+      options_.num_speculative_tokens() > 0 &&
+      SpeculativeConfig::is_eagle_family(options_.speculative_algorithm());
+  if (requires_eagle_draft_input) {
+    if (sequence->get_embedding_block_id() < 0) {
+      LOG(ERROR) << "Invalid Eagle draft slot, request_id: " << req_id;
+      return false;
+    }
+    if (!eagle_draft_input.defined() ||
+        eagle_draft_input.draft_token_ids_.item<int32_t>() < 0) {
+      LOG(ERROR) << "Missing or invalid Eagle draft input, request_id: "
+                 << req_id;
+      return false;
+    }
+    sequence->set_eagle_draft_input(std::move(eagle_draft_input));
+  }
   if (num_cached_tokens < 0 ||
       static_cast<size_t>(num_cached_tokens) > sequence->num_prompt_tokens()) {
     LOG(WARNING) << "Invalid num_cached_tokens from prefill, request_id: "
@@ -581,20 +604,6 @@ bool PDScheduler::decode_recv_first_generation(
   }
   request->record_num_prefix_cache_tokens(
       static_cast<size_t>(num_cached_tokens));
-  if (options_.num_speculative_tokens() > 0 &&
-      SpeculativeConfig::is_eagle_family(options_.speculative_algorithm())) {
-    if (sequence->get_embedding_block_id() < 0) {
-      LOG(ERROR) << "Invalid MTP bootstrap slot, request_id: " << req_id;
-      return false;
-    }
-    if (!mtp_bootstrap_embedding.defined()) {
-      LOG(ERROR) << "Missing MTP bootstrap embedding, request_id: " << req_id;
-      return false;
-    }
-
-    sequence->update_mtp_bootstrap_embedding(mtp_bootstrap_embedding);
-  }
-
   sequence->set_mrope_position_delta(mrope_position_delta);
   restore_disaggregated_latency(request.get(),
                                 time_to_first_token_latency_seconds,

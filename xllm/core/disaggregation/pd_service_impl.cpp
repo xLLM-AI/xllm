@@ -35,8 +35,8 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/request/request_output.h"
+#include "core/framework/speculative/eagle_draft_input_codec.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
-#include "core/util/tensor_codec.h"
 #include "util/utils.h"
 
 namespace xllm {
@@ -334,16 +334,15 @@ void PDServiceImpl::decode_recv_first_generation(
           wire_token.top_logprobs().data(),
           static_cast<size_t>(wire_token.top_logprobs_size())};
     }
-    torch::Tensor mtp_bootstrap_embedding;
-    if (gen.has_mtp_bootstrap_embedding()) {
-      mtp_bootstrap_embedding =
-          util::proto_to_torch(gen.mtp_bootstrap_embedding(), attachment);
-      if (!mtp_bootstrap_embedding.defined()) {
-        LOG(ERROR) << "Invalid MTP bootstrap embedding, request_id: "
-                   << gen.req_id();
-        response->set_ok(false);
-        return;
-      }
+    EagleDraftInput eagle_draft_input;
+    if (gen.has_eagle_draft_input() &&
+        !decode_eagle_draft_input(gen.eagle_draft_input(),
+                                  &attachment,
+                                  /*num_sequences=*/1,
+                                  eagle_draft_input)) {
+      LOG(ERROR) << "Invalid Eagle draft input, request_id: " << gen.req_id();
+      response->set_ok(/*value=*/false);
+      return;
     }
     std::vector<uint64_t> cluster_ids(gen.cluster_ids().begin(),
                                       gen.cluster_ids().end());
@@ -370,7 +369,7 @@ void PDServiceImpl::decode_recv_first_generation(
         std::move(source_mappings),
         gen.dp_size(),
         gen.dp_rank(),
-        std::move(mtp_bootstrap_embedding),
+        std::move(eagle_draft_input),
         gen.num_cached_tokens(),
         gen.mrope_position_delta());
     if (!success) {

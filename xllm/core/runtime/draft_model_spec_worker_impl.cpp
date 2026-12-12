@@ -628,12 +628,15 @@ void DraftModelSpecWorkerImpl::update_decode_step_input(
   const int32_t num_sequences = input.input_params.meta.num_sequences;
   const Slice<int32_t> input_token_ids = tensor_slice(input.token_ids_host);
   const Slice<int32_t> input_positions = tensor_slice(input.positions_host);
+  const int64_t axes = input.positions_host.dim() == 2
+                           ? input.positions_host.size(/*dim=*/0)
+                           : 1;
   const auto host_options = torch::TensorOptions()
                                 .dtype(/*dtype=*/torch::kInt32)
                                 .device(/*device=*/torch::kCPU)
                                 .pinned_memory(/*pinned_memory=*/true);
   auto tokens = torch::empty({num_sequences}, host_options);
-  auto positions = torch::empty({num_sequences}, host_options);
+  auto positions = torch::empty(input.positions_host.sizes(), host_options);
   auto* token_data = tokens.mutable_data_ptr<int32_t>();
   auto* position_data = positions.mutable_data_ptr<int32_t>();
   auto& kv_seq_lens = input.input_params.attention.host.kv_seq_lens;
@@ -645,7 +648,10 @@ void DraftModelSpecWorkerImpl::update_decode_step_input(
     const int32_t offset =
         replace_placeholder && state.valid ? state.position_offset : 0;
     token_data[seq_id] = replace_placeholder ? state.token_id : token;
-    position_data[seq_id] = input_positions[seq_id] + offset;
+    for (int64_t axis = 0; axis < axes; ++axis) {
+      const int64_t index = axis * num_sequences + seq_id;
+      position_data[index] = input_positions[index] + offset;
+    }
     kv_seq_lens[seq_id] += offset;
   }
 

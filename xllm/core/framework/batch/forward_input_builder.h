@@ -52,6 +52,11 @@ class ForwardInputBuilder final {
   // Core building methods
   void process_sequences_multithreaded();
 
+  struct ScheduledEagleDraftInput {
+    int32_t batch_index_;
+    Sequence* sequence_;
+  };
+
   // State management
   struct BuilderState {
     // Token and position data
@@ -98,8 +103,7 @@ class ForwardInputBuilder final {
     std::vector<std::string> request_ids;
     std::vector<int32_t> extra_token_ids;
     std::vector<int32_t> eplb_decode_token_mask;
-    std::vector<int32_t> mtp_bootstrap_row_idxes;
-    std::vector<torch::Tensor> mtp_bootstrap_embeddings;
+    std::vector<ScheduledEagleDraftInput> scheduled_eagle_draft_inputs_;
     std::vector<MMData> scheduled_mm_data_vec;
 
     // for flashinfer

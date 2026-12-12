@@ -29,6 +29,7 @@ limitations under the License.
 #include "core/disaggregation/pd_connector.h"
 #include "core/disaggregation/pd_service.h"
 #include "core/distributed_runtime/distributed_worker_manager.h"
+#include "core/framework/speculative/eagle_draft_input.h"
 #include "disagg_pd.pb.h"
 #include "distributed_runtime/xservice_client.h"
 #include "framework/request/request.h"
@@ -110,9 +111,9 @@ class PDScheduler : public ContinuousScheduler<> {
       std::vector<KVTransferMapping> source_mappings,
       int32_t src_dp_size,
       int32_t src_dp_rank,
-      torch::Tensor mtp_bootstrap_embedding = torch::Tensor(),
-      int32_t num_cached_tokens = 0,
-      int32_t mrope_position_delta = 0);
+      EagleDraftInput eagle_draft_input,
+      int32_t num_cached_tokens,
+      int32_t mrope_position_delta);
 
   // Only consumes a matching waiting reservation, never a running request.
   bool release_reservation(const std::string& req_id,

@@ -323,7 +323,6 @@ void ContinuousSchedulerBase::drain_decode_restore_waiting(
     std::shared_ptr<Request>& request = it->request;
     request->update_connection_status();
     if (request->finished() || request->cancelled()) {
-      clear_mtp_bootstrap(*request, options_);
       kv_cache_manager_->deallocate(request.get());
       finished.emplace_back(request);
       it = decode_restore_waiting_.erase(it);
@@ -334,7 +333,6 @@ void ContinuousSchedulerBase::drain_decode_restore_waiting(
       continue;
     }
 
-    clear_mtp_bootstrap(*request, options_);
     kv_cache_manager_->deallocate(request.get());
     output_dispatcher_->process_failed_request(
         request,

@@ -4244,7 +4244,7 @@ TEST_F(SharedSlabKVCacheBlockTest,
   options.enable_disagg_pd(true);
   CompositeBlockManager manager(build_composite_partitions(options), options);
   Sequence grown = MakeTestSequence(
-      /*index=*/42, std::vector<int32_t>(/*count=*/2, /*value=*/9));
+      /*index=*/42, std::vector<int32_t>(/*count=*/6, /*value=*/9));
   ASSERT_TRUE(manager.allocate_sequence(&grown, /*num_tokens=*/0));
   BlockManager& full_leaf = *manager.leaf_of(BlockType::KV);
   BlockManager& linear_leaf = *manager.leaf_of(BlockType::LINEAR);
@@ -4284,7 +4284,7 @@ TEST_F(SharedSlabKVCacheBlockTest,
       slab_options(/*num_allocatable_slabs=*/7, /*enable_prefix_cache=*/true);
   CompositeBlockManager manager(build_composite_partitions(options), options);
   Sequence grown = MakeTestSequence(
-      /*index=*/42, std::vector<int32_t>(/*count=*/2, /*value=*/9));
+      /*index=*/42, std::vector<int32_t>(/*count=*/6, /*value=*/9));
   ASSERT_TRUE(manager.allocate_sequence(&grown, /*num_tokens=*/0));
   BlockManager& full_leaf = *manager.leaf_of(BlockType::KV);
   BlockManager& linear_leaf = *manager.leaf_of(BlockType::LINEAR);
@@ -4331,7 +4331,7 @@ TEST_F(SharedSlabKVCacheBlockTest,
   options.num_lookahead_tokens(/*value=*/1);
   CompositeBlockManager manager(build_composite_partitions(options), options);
   Sequence grown = MakeTestSequence(
-      /*index=*/42, std::vector<int32_t>(/*count=*/4, /*value=*/9));
+      /*index=*/42, std::vector<int32_t>(/*count=*/8, /*value=*/9));
   ASSERT_TRUE(manager.allocate_sequence(&grown, /*num_tokens=*/0));
   Sequence first = MakeTestSequence(/*index=*/0, {7, 7, 7, 7, 7, 7, 7, 7, 7});
   Sequence second = MakeTestSequence(/*index=*/1, {7, 7, 7, 7, 8, 7, 7, 7, 7});
@@ -4355,7 +4355,7 @@ TEST_F(SharedSlabKVCacheBlockTest,
   options.num_lookahead_tokens(/*value=*/1);
   CompositeBlockManager manager(build_composite_partitions(options), options);
   Sequence grown = MakeTestSequence(
-      /*index=*/42, std::vector<int32_t>(/*count=*/8, /*value=*/9));
+      /*index=*/42, std::vector<int32_t>(/*count=*/12, /*value=*/9));
   ASSERT_TRUE(manager.allocate_sequence(&grown, /*num_tokens=*/0));
   Sequence first = MakeTestSequence(/*index=*/0, {7, 7, 7, 7, 7, 7, 7, 7, 7});
   Sequence second = MakeTestSequence(/*index=*/1, {7, 7, 7, 7, 8, 7, 7, 7, 7});

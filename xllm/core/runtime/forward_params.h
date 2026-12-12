@@ -236,6 +236,7 @@ class ForwardOutput final {
   // Device-side readiness dependency for no-sync outputs. This local runtime
   // handle is intentionally not included in proto or shared-memory transport.
   StreamEventPtr ready_event;
+  StreamEventPtr inputs_consumed_event_;
   torch::Tensor logits;
   // Pre-LM-head rows matching the logits when explicitly requested.
   torch::Tensor selected_hidden;
@@ -252,6 +253,7 @@ class ForwardOutput final {
 };
 
 struct RawSampleOutput {
+  EagleDraftInput eagle_draft_input_;
   std::vector<RawToken> tokens;  // num tokens
   // multimodal embedding output for this sequence
   std::vector<torch::Tensor> mm_embeddings;

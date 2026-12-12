@@ -51,3 +51,10 @@ message Tensor {
 message TensorList {
   repeated Tensor tensors = 1;
 }
+
+message EagleDraftInput {
+  Tensor draft_token_ids = 1;
+  Tensor draft_hidden_states = 2;
+  reserved 3;
+  reserved "draft_logits";
+}

@@ -63,7 +63,8 @@ def build_mtp_prepare_next_draft_kernel(preparation_mode: int) -> tvm.tir.PrimFu
         block_size: T.int32,
         copy_cores: T.int32,
         use_shared_table: T.int32,
-    ):
+        draft_position_offset: T.int32,
+    ) -> None:
         tokens = T.match_buffer(
             tokens_handle, (batch_size * speculative_width,), "int32" if is_verifier_prefix else "int64"
         )
@@ -146,18 +147,18 @@ def build_mtp_prepare_next_draft_kernel(preparation_mode: int) -> tvm.tir.PrimFu
                         previous_index = T.max(accepted - 2, 0)
                         output_tokens[row * 2] = T.Cast("int32", tokens[row * speculative_width + previous_index])
                         output_tokens[row * 2 + 1] = T.Cast("int32", tokens[row * speculative_width + last_index])
-                        current_position = base_positions[row] + accepted
-                        current_length = base_lengths[row] + accepted
+                        current_position = base_positions[row] + accepted + draft_position_offset
+                        current_length = base_lengths[row] + accepted + draft_position_offset
                         output_positions[row * 2] = current_position - 1
                         output_positions[row * 2 + 1] = current_position
                         output_lengths[row * 2] = current_length - 1
                         output_lengths[row * 2 + 1] = current_length
                         for pair in T.serial(2):
-                            cache_position = current_position
+                            cache_position = current_length - 1
                             if pair == 0:
-                                cache_position = current_position + 1
+                                cache_position = current_length
                                 if accepted == speculative_width:
-                                    cache_position = current_position - 1
+                                    cache_position = current_length - 2
                             column = T.max(cache_position, 0) // block_size
                             output_slots[row * 2 + pair] = 0
                             if use_shared_table != 0:

@@ -71,6 +71,11 @@ void Options::validate() const {
   CHECK(cp_size() == 1 || num_speculative_tokens() == 0 ||
         !SpeculativeConfig::is_eagle3_algorithm(speculative_algorithm()))
       << "EAGLE-3 speculative decoding does not support context parallelism.";
+  CHECK(!enable_disagg_pd() || !enable_probabilistic_draft() ||
+        num_speculative_tokens() <= 0 ||
+        !SpeculativeConfig::is_eagle_family(speculative_algorithm()))
+      << "Eagle-family speculative decoding does not support "
+         "--enable_probabilistic_draft with disaggregated PD.";
   if (ModelConfig::is_python_model_impl(
           ModelConfig::get_instance().model_impl())) {
     ExecutionConfig::validate_python_graph_dp(dp_size(),

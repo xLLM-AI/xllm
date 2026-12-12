@@ -116,6 +116,34 @@ class SharedMemoryOutputTest : public ::testing::Test {
   std::unique_ptr<SharedMemoryTransport> reader_;
 };
 
+TEST_F(SharedMemoryOutputTest, PreservesEagleDraftInputAlongsideTargetToken) {
+  ForwardOutput source;
+  auto& sample = source.sample_output;
+  sample.next_tokens =
+      torch::tensor(/*values=*/{10, 20}, /*options=*/torch::kInt64);
+  sample.eagle_draft_input_ = {
+      torch::tensor(/*values=*/{11, 21}, /*options=*/torch::kInt32),
+      torch::tensor(/*values=*/{{1.0f}, {2.0f}})};
+
+  ASSERT_TRUE(writer_->llm_output_write(source, {}));
+  RawForwardOutput result;
+  ASSERT_TRUE(reader_->llm_output_read(result));
+  ASSERT_EQ(result.outputs.size(), 2);
+  for (int64_t sequence_index = 0; sequence_index < 2; ++sequence_index) {
+    const auto& output = result.outputs[sequence_index];
+    ASSERT_EQ(output.tokens.size(), 1);
+    EXPECT_EQ(output.tokens.front().id,
+              sample.next_tokens[sequence_index].item<int64_t>());
+    const auto& draft_input = output.eagle_draft_input_;
+    EXPECT_EQ(draft_input.draft_token_ids_.item<int32_t>(),
+              sample.eagle_draft_input_.draft_token_ids_[sequence_index]
+                  .item<int32_t>());
+    EXPECT_TRUE(torch::equal(
+        draft_input.draft_hidden_states_.squeeze(/*dim=*/0),
+        sample.eagle_draft_input_.draft_hidden_states_[sequence_index]));
+  }
+}
+
 TEST_F(SharedMemoryOutputTest, LlmPreservesSpeculativeTokensAndJsonErrors) {
   ForwardOutput source;
   source.sample_output.next_tokens =

@@ -57,6 +57,7 @@ std::optional<MtpPrepareNextDraftOutput> try_mtp_prepare_next_draft(
     const torch::Tensor& base_kv_seq_lens,
     const torch::Tensor& block_tables,
     int32_t block_size,
-    const torch::Tensor& shared_block_tables = {});
+    const torch::Tensor& shared_block_tables = {},
+    int32_t draft_position_offset = 0);
 
 }  // namespace xllm::kernel::npu

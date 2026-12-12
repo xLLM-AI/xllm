@@ -232,13 +232,18 @@ class Sequence final {
                             EmbeddingOutputMetadata metadata = {});
   // update embeddings to the sequence
   void update_embeddings(const torch::Tensor& embedding);
-  void update_mtp_bootstrap_embedding(const torch::Tensor& embedding);
   void record_speculative_token_stats(const SpeculativeTokenStats& stats);
-  torch::Tensor get_mtp_bootstrap_embedding() const {
-    return mtp_bootstrap_embedding_;
+
+  const EagleDraftInput& eagle_draft_input() const {
+    return eagle_draft_input_;
   }
-  void clear_mtp_bootstrap_embedding() {
-    mtp_bootstrap_embedding_ = torch::Tensor();
+
+  void set_eagle_draft_input(EagleDraftInput draft_input) {
+    eagle_draft_input_ = std::move(draft_input);
+  }
+
+  EagleDraftInput take_eagle_draft_input() {
+    return std::exchange(eagle_draft_input_, {});
   }
 
   int32_t get_embedding_block_id() const {
@@ -507,8 +512,7 @@ class Sequence final {
   // embeddings of the sequence
   torch::Tensor output_embedding_;
 
-  // temporary PD handoff bootstrap hidden state for first MTP decode.
-  torch::Tensor mtp_bootstrap_embedding_;
+  EagleDraftInput eagle_draft_input_;
 
   // number of tokens in the sequence
   size_t num_tokens_ = 0;

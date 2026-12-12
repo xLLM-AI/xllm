@@ -103,112 +103,6 @@ TEST(EmbeddingCacheTest, ReadAcceptedPrefixLengthsRejectsStaleRequest) {
   EXPECT_EQ(reused, (std::vector<int32_t>{1}));
 }
 
-TEST(EmbeddingCacheTest, BootstrapPreservesExistingPrefillContext) {
-  EmbeddingCache cache(/*total_nums=*/2, EmbeddingCache::Retention::LAST_TWO);
-  torch::Tensor embedding = torch::tensor({{1.0f, 2.0f}});
-  cache.write_prefill_target_context(
-      /*embedding_ids=*/{1},
-      /*request_ids=*/{"request"},
-      std::vector<int64_t>{17},
-      embedding,
-      {},
-      {});
-
-  cache.write_mtp_bootstrap_context(
-      /*embedding_id=*/1,
-      /*request_id=*/"request",
-      /*token_id=*/99,
-      torch::tensor(/*values=*/{9.0f, 9.0f}),
-      {});
-
-  const auto states = cache.read_decode_states({1}, {"request"});
-  ASSERT_EQ(states.size(), 1);
-  EXPECT_EQ(states[0].token_id, 17);
-  EXPECT_TRUE(tensor_equal(states[0].embedding, embedding[0]));
-}
-
-class BootstrapAfterValidateTest : public ::testing::TestWithParam<int32_t> {};
-
-TEST_P(BootstrapAfterValidateTest, PreservesAcceptedStateAfterOverlapPause) {
-  EmbeddingCache cache(/*total_nums=*/2, EmbeddingCache::Retention::LAST_TWO);
-  const int32_t accepted_count = GetParam();
-  torch::Tensor accepted_tokens = torch::tensor({{11, 12, 13}}, torch::kInt64);
-  accepted_tokens.slice(1, accepted_count).fill_(-1);
-  torch::Tensor accepted_embeddings =
-      torch::tensor({{{1.0f, 1.1f}, {2.0f, 2.1f}, {3.0f, 3.1f}}});
-  cache.write_target_context(
-      /*embedding_ids=*/{1},
-      /*request_ids=*/{"request"},
-      accepted_tokens,
-      accepted_embeddings);
-
-  cache.write_mtp_bootstrap_context(
-      /*embedding_id=*/1,
-      /*request_id=*/"request",
-      10 + accepted_count,
-      torch::tensor(/*values=*/{9.0f, 9.0f}),
-      {});
-
-  const auto states = cache.read_decode_states({1}, {"request"});
-  ASSERT_EQ(states.size(), 1);
-  EXPECT_TRUE(states[0].valid);
-  EXPECT_EQ(states[0].token_id, 10 + accepted_count);
-  EXPECT_EQ(states[0].position_offset, accepted_count - 1);
-  EXPECT_EQ(states[0].all_draft_accepted, accepted_count == 3);
-  EXPECT_TRUE(tensor_equal(states[0].embedding,
-                           accepted_embeddings[0][accepted_count - 1]));
-  EXPECT_EQ(cache.read_accepted_prefix_lengths(/*embedding_ids=*/{1},
-                                               /*request_ids=*/{"request"}),
-            std::vector<int32_t>({accepted_count}));
-  if (accepted_count > 1) {
-    EXPECT_EQ(states[0].prev_token_id, 9 + accepted_count);
-    EXPECT_TRUE(tensor_equal(states[0].prev_embedding,
-                             accepted_embeddings[0][accepted_count - 2]));
-  }
-}
-
-INSTANTIATE_TEST_SUITE_P(AcceptedWidths,
-                         BootstrapAfterValidateTest,
-                         ::testing::Values(1, 2, 3));
-
-TEST(EmbeddingCacheTest, BootstrapInitializesRecycledSlotForNewRequest) {
-  EmbeddingCache cache(/*total_nums=*/2, EmbeddingCache::Retention::LAST_TWO);
-  cache.write_mtp_bootstrap_context(
-      /*embedding_id=*/1,
-      /*request_id=*/"old",
-      /*token_id=*/17,
-      torch::tensor(/*values=*/{1.0f, 2.0f}),
-      {});
-  torch::Tensor embedding = torch::tensor({3.0f, 4.0f});
-  cache.write_mtp_bootstrap_context(
-      /*embedding_id=*/1, /*request_id=*/"new", /*token_id=*/27, embedding, {});
-
-  const auto states = cache.read_decode_states({1}, {"new"});
-  ASSERT_EQ(states.size(), 1);
-  EXPECT_TRUE(states[0].valid);
-  EXPECT_EQ(states[0].token_id, 27);
-  EXPECT_TRUE(tensor_equal(states[0].embedding, embedding));
-}
-
-TEST(EmbeddingCacheTest, BootstrapWithoutRequestIdentityOverwritesSlot) {
-  EmbeddingCache cache(/*total_nums=*/2, EmbeddingCache::Retention::LAST_TWO);
-  cache.write_mtp_bootstrap_context(/*embedding_id=*/1,
-                                    /*request_id=*/"",
-                                    /*token_id=*/17,
-                                    torch::ones(/*size=*/{2}),
-                                    {});
-  cache.write_mtp_bootstrap_context(/*embedding_id=*/1,
-                                    /*request_id=*/"",
-                                    /*token_id=*/27,
-                                    torch::zeros(/*size=*/{2}),
-                                    {});
-
-  const auto states = cache.read_decode_states(
-      /*embedding_ids=*/{1}, /*request_ids=*/{});
-  ASSERT_EQ(states.size(), 1);
-  EXPECT_EQ(states[0].token_id, 27);
-}
-
 TEST(EmbeddingCacheTest,
      ReplayRetainsEveryAcceptedTargetHiddenAfterProducerReuse) {
   EmbeddingCache cache(/*total_nums=*/2, EmbeddingCache::Retention::REPLAY);
@@ -225,33 +119,6 @@ TEST(EmbeddingCacheTest,
     ASSERT_EQ(states[0].replay_token_ids.size(), span);
     EXPECT_TRUE(torch::equal(states[0].replay_embeddings, expected_hidden));
   }
-}
-
-TEST(EmbeddingCacheTest,
-     PrefillAndBootstrapReplayRetainTargetHiddenAfterProducerReuse) {
-  EmbeddingCache cache(/*total_nums=*/2, EmbeddingCache::Retention::REPLAY);
-  torch::Tensor hidden = torch::tensor({{6.0f, 7.0f}});
-  cache.write_prefill_target_context(
-      /*embedding_ids=*/{0},
-      /*request_ids=*/{"prefill"},
-      std::vector<int64_t>{40},
-      hidden,
-      {},
-      {});
-  cache.write_mtp_bootstrap_context(
-      /*embedding_id=*/1,
-      /*request_id=*/"bootstrap",
-      /*token_id=*/50,
-      hidden[0],
-      {});
-  hidden.fill_(999);
-  auto states = cache.read_decode_states({0, 1}, {"prefill", "bootstrap"});
-  ASSERT_EQ(states.size(), 2);
-  EXPECT_EQ(states[0].replay_token_ids, std::vector<int32_t>({40}));
-  EXPECT_EQ(states[1].replay_token_ids, std::vector<int32_t>({50}));
-  EXPECT_TRUE(torch::equal(
-      torch::cat({states[0].replay_embeddings, states[1].replay_embeddings}),
-      torch::tensor({{6.0f, 7.0f}, {6.0f, 7.0f}})));
 }
 
 TEST(EmbeddingCacheTest, ReplayFollowsRequestOrderAndInvalidatesStaleSlots) {
@@ -291,9 +158,12 @@ TEST(EmbeddingCacheTest,
                                        torch::tensor({1, 3}, torch::kLong),
                                        positions);
     positions.fill_(-1);
+    hidden.fill_(/*value=*/999);
     const auto states = cache.read_decode_states({1, 0}, {"second", "first"});
     ASSERT_EQ(states.size(), 2);
     if (retention == EmbeddingCache::Retention::REPLAY) {
+      EXPECT_TRUE(torch::equal(states[0].replay_embeddings,
+                               torch::tensor({{8.0f, 9.0f}})));
       EXPECT_TRUE(torch::equal(states[0].replay_mrope_positions,
                                torch::tensor({{3}, {13}, {23}}, torch::kInt)));
       EXPECT_TRUE(torch::equal(states[1].replay_mrope_positions,
