@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 #include "common/macros.h"
@@ -57,10 +58,20 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
                                        const torch::Tensor& slots,
                                        std::vector<KVCache>& kv_caches,
                                        const ModelParams& params) override;
+  void prepare_graph_input(const torch::Tensor& tokens,
+                           const torch::Tensor& positions,
+                           std::vector<KVCache>& kv_caches,
+                           ModelParams& params) override;
 
  private:
   // Caller holds the GIL.
   void bind_kv_caches(const std::vector<KVCache>& kv_caches);
+  // Builds this step's attention metadata, or takes the one the params carry.
+  std::shared_ptr<layer::AttentionMetadata> resolve_attn_metadata(
+      const ModelParams& params);
+  // Takes the metadata a prepare built for this batch, or builds one.
+  std::shared_ptr<layer::AttentionMetadata> claim_attn_metadata(
+      const ModelParams& params);
 
   PyCausalLM* py_causal_lm_;
   torch::Device device_;
@@ -69,6 +80,11 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
 
   pybind11::object py_executor_;
   bool requires_input_batch_metadata_ = false;
+  bool prepares_graph_input_ = false;
+  // The prepare thread writes this for the batch the compute thread then runs.
+  std::mutex prepared_metadata_mutex_;
+  std::shared_ptr<layer::AttentionMetadata> prepared_attn_metadata_;
+  int64_t prepared_batch_id_ = -1;
   bool supports_layerwise_kv_load_ = false;
   std::unique_ptr<EncoderCache> encoder_cache_;
   bool kv_bound_ = false;
