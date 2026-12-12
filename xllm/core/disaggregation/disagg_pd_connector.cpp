@@ -261,8 +261,7 @@ Status DisaggPDConnector::send_first_generation(
     Request& request,
     const InstanceInfo& prefill,
     const std::string& transfer_mode,
-    bool include_linear,
-    bool requires_eagle_draft_input) {
+    bool include_linear) {
   auto& sequence = *request.sequences().front();
   const auto source_operation = sequence.kv_state().pd_transfer();
   const auto source_lease =
@@ -278,10 +277,17 @@ Status DisaggPDConnector::send_first_generation(
   proto::DisaggGenerationsRequests gens;
   brpc::Controller cntl;
   auto gen = gens.mutable_multi_gens()->Add();
+  const auto& draft_input = sequence.eagle_draft_input();
+  if (draft_input.defined() &&
+      !encode_eagle_draft_input(draft_input,
+                                gen->mutable_eagle_draft_input(),
+                                &cntl.request_attachment())) {
+    return {StatusCode::UNKNOWN, "Failed to serialize Eagle draft input"};
+  }
+  sequence.set_eagle_draft_input({});
   gen->set_req_id(request.request_id());
   gen->set_reservation_id(request.state().pd_reservation_id);
-  gen->set_mrope_position_delta(
-      request.sequences().front()->get_mrope_position_delta());
+  gen->set_mrope_position_delta(sequence.get_mrope_position_delta());
   gen->set_x_request_id(request.x_request_id());
   gen->set_x_request_time(request.x_request_time());
   const size_t num_cached_tokens = request.num_prefix_cache_tokens();
@@ -321,20 +327,7 @@ Status DisaggPDConnector::send_first_generation(
   // PUSH is completed before FirstGeneration. Only native PULL needs
   // source cache metadata in this request.
   if (transfer_mode == "PULL") {
-    advertise_pull_source(
-        *request.sequences().front(), prefill, include_linear, *gen);
-  }
-  if (requires_eagle_draft_input) {
-    const auto& eagle_draft_input = sequence.eagle_draft_input();
-    if (!eagle_draft_input.has_sequences(/*num_sequences=*/1)) {
-      return {StatusCode::UNKNOWN, "Missing or invalid Eagle draft input"};
-    }
-    if (!encode_eagle_draft_input(eagle_draft_input,
-                                  gen->mutable_eagle_draft_input(),
-                                  &cntl.request_attachment())) {
-      return {StatusCode::UNKNOWN, "Failed to serialize Eagle draft input"};
-    }
-    sequence.set_eagle_draft_input({});
+    advertise_pull_source(sequence, prefill, include_linear, *gen);
   }
   const double prepare_seconds = first_generation_timer.elapsed_seconds();
   auto* stub = channel_for(request.state().decode_rpc_address);

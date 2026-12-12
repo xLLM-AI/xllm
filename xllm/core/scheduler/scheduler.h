@@ -53,7 +53,7 @@ class CancelRequestQueue final {
   std::vector<std::shared_ptr<Request>> requests_;
 };
 
-class SchedulerOptions {
+struct SchedulerOptions {
   PROPERTY(std::string, model_id);
 
   PROPERTY(std::string, model_impl);
@@ -90,7 +90,6 @@ class SchedulerOptions {
   PROPERTY(int32_t, num_speculative_tokens) = 0;
 
   PROPERTY(std::string, speculative_algorithm) = "MTP";
-  PROPERTY(bool, enable_probabilistic_draft) = false;
 
   // Effective decode graph geometry for profile warmup. This is a resolved
   // scheduler value, not an Engine capability, because speculative target

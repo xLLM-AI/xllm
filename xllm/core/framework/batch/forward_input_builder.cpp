@@ -795,22 +795,16 @@ ForwardInput ForwardInputBuilder::build_forward_input() {
     embedding.eagle_draft_input_indices_.emplace_back(batch_index);
     embedding.eagle_draft_input_ = sequence->take_eagle_draft_input();
   } else if (!scheduled_eagle_draft_inputs.empty()) {
-    std::vector<torch::Tensor> draft_token_ids, draft_hidden_states,
-        draft_logits;
+    std::vector<torch::Tensor> draft_token_ids, draft_hidden_states;
     for (const auto& [batch_index, sequence] : scheduled_eagle_draft_inputs) {
       embedding.eagle_draft_input_indices_.emplace_back(batch_index);
       auto draft_input = sequence->take_eagle_draft_input();
       draft_token_ids.emplace_back(std::move(draft_input.draft_token_ids_));
       draft_hidden_states.emplace_back(
           std::move(draft_input.draft_hidden_states_));
-      if (draft_input.draft_logits_.defined()) {
-        draft_logits.emplace_back(std::move(draft_input.draft_logits_));
-      }
     }
-    embedding.eagle_draft_input_ = {
-        torch::cat(draft_token_ids),
-        torch::cat(draft_hidden_states),
-        draft_logits.empty() ? torch::Tensor() : torch::cat(draft_logits)};
+    embedding.eagle_draft_input_ = {torch::cat(draft_token_ids),
+                                    torch::cat(draft_hidden_states)};
   }
   input_params.meta.batch_id = batch_id_;
   if (options_.build_eplb_decode_token_mask) {

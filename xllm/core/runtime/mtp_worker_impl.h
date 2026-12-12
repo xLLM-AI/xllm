@@ -153,8 +153,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   };
 
   void prepare_draft_from_pending_target(ForwardInput& draft_input,
-                                         const ModelParams& input_params,
-                                         int32_t draft_position_offset = 0);
+                                         const ModelParams& input_params);
   ForwardInput prepare_draft_prefix(
       const ForwardInput& input,
       const std::vector<EmbeddingCache::DecodeState>& bootstrap_states);
@@ -184,6 +183,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   struct EagleDraftBatch {
     EagleDraftInput draft_input_;
     MtpTopkStatePtr mtp_topk_state_;
+    std::vector<int32_t> embedding_ids_;
   };
 
   struct CachedEagleDraftInput {
@@ -195,10 +195,10 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   void cache_eagle_draft_input(const EmbeddingInput& embedding,
                                EagleDraftInput draft_input,
                                MtpTopkStatePtr mtp_topk_state);
-  ForwardOutput take_eagle_draft_output(const EmbeddingInput& embedding,
-                                        bool keep_logits);
+  ForwardOutput take_eagle_draft_output(const EmbeddingInput& embedding);
 
   std::unordered_map<int32_t, CachedEagleDraftInput> eagle_draft_inputs_;
+  std::weak_ptr<const EagleDraftBatch> latest_eagle_draft_batch_;
   torch::Tensor embedding_placeholder_;
 };
 }  // namespace xllm

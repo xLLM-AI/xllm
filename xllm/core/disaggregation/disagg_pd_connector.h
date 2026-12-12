@@ -62,8 +62,7 @@ class DisaggPDConnector final : public PDConnector, private KVConnector {
   Status send_first_generation(Request& request,
                                const InstanceInfo& prefill,
                                const std::string& transfer_mode,
-                               bool include_linear,
-                               bool requires_eagle_draft_input) override;
+                               bool include_linear) override;
   bool complete_receive(Request& request,
                         Sequence& sequence,
                         const std::string& transfer_mode,

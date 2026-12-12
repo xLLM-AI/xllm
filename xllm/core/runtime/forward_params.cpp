@@ -229,8 +229,6 @@ bool materialize_contiguous_input(const ForwardInput& source,
                 target_embedding.eagle_draft_input_.draft_token_ids_) ||
       !plan.add(source_embedding.eagle_draft_input_.draft_hidden_states_,
                 target_embedding.eagle_draft_input_.draft_hidden_states_) ||
-      !plan.add(source_embedding.eagle_draft_input_.draft_logits_,
-                target_embedding.eagle_draft_input_.draft_logits_) ||
       !plan.add(source_params.graph.attn_mask, target_params.graph.attn_mask) ||
       !plan.add(source_params.graph.tiling_data,
                 target_params.graph.tiling_data) ||

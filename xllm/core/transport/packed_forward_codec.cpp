@@ -94,7 +94,7 @@ PackedInputDomain packed_input_domain(const ForwardInput& input) {
                                 : PackedInputDomain::LLM;
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
-constexpr uint16_t kPackedInputSchemaVersion = 18;
+constexpr uint16_t kPackedInputSchemaVersion = 19;
 constexpr uint32_t kPackedInputHeaderBytes = 40;
 
 struct RawInputLayoutHeader final {
@@ -1149,9 +1149,10 @@ inline torch::Tensor materialize_tensor_from_current_cursor(
 #if defined(USE_NPU)
   return get_tensor_from_blob(meta.shape, meta.dtype, device_buffer);
 #elif defined(USE_CUDA) || defined(USE_MUSA)
-  const auto device_address = reinterpret_cast<std::uintptr_t>(device_buffer);
   if (session.owner_buffer.defined() &&
-      device_address % kCudaZeroCopyAlignment == 0) {
+      reinterpret_cast<std::uintptr_t>(device_buffer) %
+              kCudaZeroCopyAlignment ==
+          0) {
     return get_tensor_from_blob(
         meta.shape, meta.dtype, device_buffer, session.owner_buffer);
   }
@@ -2267,7 +2268,6 @@ inline void deserialize_forward_input_payload(
         << "Invalid packed Eagle draft input indices";
     read_tensor(context, draft_input.draft_token_ids_, stream);
     read_tensor(context, draft_input.draft_hidden_states_, stream);
-    read_tensor(context, draft_input.draft_logits_, stream);
     CHECK(draft_input.has_sequences(draft_indices.size()))
         << "Invalid packed Eagle draft input tensors";
   }
@@ -2619,7 +2619,6 @@ inline void serialize_forward_input_sections(
   if (!write_embedding.eagle_draft_input_indices_.empty()) {
     write_tensor(context, draft_input.draft_token_ids_);
     write_tensor(context, draft_input.draft_hidden_states_);
-    write_tensor(context, draft_input.draft_logits_);
   }
   if (input_params.multimodal.has_value()) {
     write_mm_batch_data(context, input_params.multimodal->mm_data);
@@ -3434,8 +3433,7 @@ bool PackedForwardCodec::write_token_output(
   payload_bytes += sizeof(int64_t) + sizeof(PackedTokenOutputKind);
   if (has_eagle_draft_input) {
     payload_bytes += get_tensor_size(draft_input.draft_token_ids_) +
-                     get_tensor_size(draft_input.draft_hidden_states_) +
-                     get_tensor_size(draft_input.draft_logits_);
+                     get_tensor_size(draft_input.draft_hidden_states_);
   }
   if (size() < 0 || payload_bytes > static_cast<uint64_t>(size())) {
     LOG(ERROR) << domain
@@ -3509,7 +3507,6 @@ bool PackedForwardCodec::write_token_output(
   if (has_eagle_draft_input) {
     write_tensor(cursor, draft_input.draft_token_ids_);
     write_tensor(cursor, draft_input.draft_hidden_states_);
-    write_tensor(cursor, draft_input.draft_logits_);
   }
   CHECK_EQ(static_cast<uint64_t>(cursor - payload_begin), payload_bytes);
   return true;
@@ -3550,7 +3547,6 @@ bool PackedForwardCodec::read_token_output(RawForwardOutput& output,
     EagleDraftInput draft_input;
     if (!reader.read_tensor(draft_input.draft_token_ids_) ||
         !reader.read_tensor(draft_input.draft_hidden_states_) ||
-        !reader.read_tensor(draft_input.draft_logits_) ||
         !draft_input.has_sequences(rows)) {
       LOG(ERROR) << "Invalid " << domain << " shared-memory Eagle draft input";
       return false;

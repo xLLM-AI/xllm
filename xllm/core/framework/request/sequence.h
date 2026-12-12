@@ -232,13 +232,14 @@ class Sequence final {
                             EmbeddingOutputMetadata metadata = {});
   // update embeddings to the sequence
   void update_embeddings(const torch::Tensor& embedding);
-  void set_eagle_draft_input(EagleDraftInput draft_input) {
-    eagle_draft_input_ = std::move(draft_input);
-  }
   void record_speculative_token_stats(const SpeculativeTokenStats& stats);
 
   const EagleDraftInput& eagle_draft_input() const {
     return eagle_draft_input_;
+  }
+
+  void set_eagle_draft_input(EagleDraftInput draft_input) {
+    eagle_draft_input_ = std::move(draft_input);
   }
 
   EagleDraftInput take_eagle_draft_input() {

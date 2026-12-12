@@ -142,7 +142,6 @@ class ContinuousSchedulerBase : public Scheduler {
       std::shared_ptr<DistributedWorkerManager> distributed_worker_manager =
           nullptr);
 
-  virtual void drain_request_releases() {}
   void populate_heartbeat_request(
       xllm_service::proto::HeartbeatRequest& request,
       bool include_virtual_memory_info);

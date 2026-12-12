@@ -955,8 +955,6 @@ void SchedulerPolicy::enqueue_decode_restore(
       state.kv_cache_manager->supports_host_cache_restore() &&
       (options.num_speculative_tokens() == 0 ||
        SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm()));
-  if (should_wait) {
-  }
   state.kv_cache_manager->deallocate(request.get());
   request->set_preempted();
   if (should_wait ||

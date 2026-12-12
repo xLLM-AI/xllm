@@ -153,15 +153,14 @@ void BatchOutputHandler::process_sample_output(
       continue;
     }
 
-    if (output_idx < raw_output.outputs.size()) {
-      seq->record_speculative_token_stats(
-          raw_output.outputs[output_idx].speculative_token_stats);
-      const auto& seq_mm_embeddings =
-          raw_output.outputs[output_idx].mm_embeddings;
-      if (!seq_mm_embeddings.empty()) {
-        seq->update_mm_embeddings(
-            seq_mm_embeddings,
-            raw_output.outputs[output_idx].mm_embeddings_metadata);
+    const auto* raw_sample = output_idx < raw_output.outputs.size()
+                                 ? &raw_output.outputs[output_idx]
+                                 : nullptr;
+    if (raw_sample != nullptr) {
+      seq->record_speculative_token_stats(raw_sample->speculative_token_stats);
+      if (!raw_sample->mm_embeddings.empty()) {
+        seq->update_mm_embeddings(raw_sample->mm_embeddings,
+                                  raw_sample->mm_embeddings_metadata);
       }
     }
 
@@ -169,8 +168,7 @@ void BatchOutputHandler::process_sample_output(
       continue;
     }
 
-    if (output_idx >= raw_output.outputs.size() ||
-        raw_output.outputs[output_idx].tokens.empty()) {
+    if (raw_sample == nullptr || raw_sample->tokens.empty()) {
       if (target.from_sample_slot) {
         append_token_for_sequence(
             seq, make_empty_logprob_placeholder(*seq), 0, replace_fake_token);
@@ -178,10 +176,9 @@ void BatchOutputHandler::process_sample_output(
       continue;
     }
 
-    const auto& raw_sample_output = raw_output.outputs[output_idx];
-    for (size_t token_idx = 0; token_idx < raw_sample_output.tokens.size();
+    for (size_t token_idx = 0; token_idx < raw_sample->tokens.size();
          ++token_idx) {
-      const auto& raw_token = raw_sample_output.tokens[token_idx];
+      const auto& raw_token = raw_sample->tokens[token_idx];
       append_token_for_sequence(
           seq, make_token(raw_token), token_idx, replace_fake_token);
       if (seq->error_status().has_value()) {
@@ -192,14 +189,15 @@ void BatchOutputHandler::process_sample_output(
         torch::Tensor embeddings = torch::tensor(raw_token.embeddings);
         seq->update_embeddings(embeddings);
       }
-      if (token_idx == 0 && raw_sample_output.eagle_draft_input_.defined()) {
-        seq->set_eagle_draft_input(raw_sample_output.eagle_draft_input_);
-      }
       // Speculative decoding may append an EOS token at the beginning,
       // followed by bonus tokens, causing the sequence stopping check to fail.
       if (!target.from_sample_slot && seq->finished()) {
         break;
       }
+    }
+    if (raw_sample->eagle_draft_input_.defined() &&
+        !seq->error_status().has_value()) {
+      seq->set_eagle_draft_input(raw_sample->eagle_draft_input_);
     }
   }
   finish_sample_output(action);

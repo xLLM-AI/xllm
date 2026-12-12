@@ -1460,8 +1460,7 @@ TEST(BatchTest, DecodeForwardInputMapsSparseEagleDraftInput) {
 
   const EagleDraftInput draft_input{
       torch::tensor(/*values=*/{43}, /*options=*/torch::kInt),
-      torch::tensor(/*values=*/{{3.0f, 4.0f}}),
-      {}};
+      torch::tensor(/*values=*/{{3.0f, 4.0f}})};
   second.set_eagle_draft_input(draft_input);
 
   Batch batch({&first, &second});
@@ -2278,8 +2277,7 @@ TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
   input.input_params.embedding.eagle_draft_input_indices_ = {0};
   input.input_params.embedding.eagle_draft_input_ = {
       torch::tensor(/*values=*/{42}, /*options=*/torch::kInt),
-      torch::tensor(/*values=*/{{3.0f, 4.0f}}),
-      {}};
+      torch::tensor(/*values=*/{{3.0f, 4.0f}})};
   input.sample_sequence_ids = {"req-packed#0"};
   input.sample_prior_output_rows = {3};
   input.sampling_params.filter_bitmask() =

@@ -123,8 +123,7 @@ TEST_F(SharedMemoryOutputTest, PreservesEagleDraftInputAlongsideTargetToken) {
       torch::tensor(/*values=*/{10, 20}, /*options=*/torch::kInt64);
   sample.eagle_draft_input_ = {
       torch::tensor(/*values=*/{11, 21}, /*options=*/torch::kInt32),
-      torch::tensor(/*values=*/{{1.0f}, {2.0f}}),
-      torch::tensor(/*values=*/{{0.5f, 0.25f}, {0.25f, 0.5f}})};
+      torch::tensor(/*values=*/{{1.0f}, {2.0f}})};
 
   ASSERT_TRUE(writer_->llm_output_write(source, {}));
   RawForwardOutput result;
@@ -142,9 +141,6 @@ TEST_F(SharedMemoryOutputTest, PreservesEagleDraftInputAlongsideTargetToken) {
     EXPECT_TRUE(torch::equal(
         draft_input.draft_hidden_states_.squeeze(/*dim=*/0),
         sample.eagle_draft_input_.draft_hidden_states_[sequence_index]));
-    EXPECT_TRUE(
-        torch::equal(draft_input.draft_logits_.squeeze(/*dim=*/0),
-                     sample.eagle_draft_input_.draft_logits_[sequence_index]));
   }
 }
 

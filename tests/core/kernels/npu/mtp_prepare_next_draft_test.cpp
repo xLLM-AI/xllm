@@ -191,34 +191,6 @@ TEST_F(MtpPrepareNextDraftTest, RefreshesSharedSlotsAcrossAcceptanceAndPages) {
   EXPECT_TRUE(torch::equal(out_of_range->shared_cache_slots.cpu(),
                            torch::tensor(/*data=*/{-1, -1, -1, 419, -1, -1},
                                          /*options=*/torch::kInt)));
-  positions.copy_(
-      torch::tensor(/*values=*/{4, 6, 4}, /*options=*/torch::kInt).to(device));
-  lengths.copy_(
-      torch::tensor(/*values=*/{5, 7, 5}, /*options=*/torch::kInt).to(device));
-}
-
-TEST_F(MtpPrepareNextDraftTest, RejectsUnsupportedHostInputs) {
-  const torch::Tensor tokens =
-      torch::tensor(/*values=*/{{1, 2}}, /*options=*/torch::kLong);
-  const torch::Tensor embeddings =
-      torch::zeros(/*size=*/{1, 2, 16}, /*options=*/torch::kBFloat16);
-  const torch::Tensor placeholder =
-      torch::zeros(/*size=*/{16}, /*options=*/torch::kBFloat16);
-  const torch::Tensor positions =
-      torch::tensor(/*values=*/{1}, /*options=*/torch::kInt);
-  const torch::Tensor kv_seq_lens =
-      torch::tensor(/*values=*/{2}, /*options=*/torch::kInt);
-  const torch::Tensor block_tables =
-      torch::tensor(/*values=*/{{0, 1}}, /*options=*/torch::kInt);
-
-  EXPECT_FALSE(try_mtp_prepare_next_draft(tokens,
-                                          embeddings,
-                                          placeholder,
-                                          positions,
-                                          kv_seq_lens,
-                                          block_tables,
-                                          /*block_size=*/4)
-                   .has_value());
 }
 
 TEST_F(MtpPrepareNextDraftTest,

@@ -414,7 +414,8 @@ class TestPDScheduler final : public PDScheduler {
           src_dp_size,
           src_dp_rank,
           std::move(eagle_draft_input),
-          num_cached_tokens);
+          num_cached_tokens,
+          /*mrope_position_delta=*/0);
     });
   }
 
@@ -604,7 +605,10 @@ class DelayedReservationService final : public proto::DisaggPDService {
         /*src_addrs=*/{},
         /*source_mappings=*/{},
         gen.dp_size(),
-        gen.dp_rank()));
+        gen.dp_rank(),
+        /*eagle_draft_input=*/{},
+        gen.num_cached_tokens(),
+        gen.mrope_position_delta()));
     if (before_first_generation_ack) {
       before_first_generation_ack();
     }
@@ -1146,24 +1150,18 @@ TEST(PDSchedulerTest, FirstGenerationHandoffUsesInstanceSpeculativeAlgorithm) {
       [initialized] { XServiceClientTestPeer::set_initialized(initialized); });
   auto& config = SpeculativeConfig::get_instance();
   const std::string original_algorithm = config.speculative_algorithm();
-  const bool original_probabilistic_draft = config.enable_probabilistic_draft();
-  ScopeGuard restore_config(
-      [&config, original_algorithm, original_probabilistic_draft] {
-        config.speculative_algorithm(original_algorithm);
-        config.enable_probabilistic_draft(original_probabilistic_draft);
-      });
+  ScopeGuard restore_config([&config, original_algorithm] {
+    config.speculative_algorithm(original_algorithm);
+  });
   for (const std::string algorithm : {"MTP", "EAGLE3", "SUFFIX"}) {
     SCOPED_TRACE(algorithm);
     const bool needs_eagle_draft_input = algorithm != "SUFFIX";
-    const bool probabilistic_draft = algorithm == "MTP";
     config.speculative_algorithm(needs_eagle_draft_input ? "SUFFIX" : "MTP");
-    config.enable_probabilistic_draft(!probabilistic_draft);
     FakeEngine decode_engine(/*num_blocks=*/8,
                              /*block_size=*/2,
                              /*num_speculative_tokens=*/1);
     auto decode_options = make_mtp_decode_options();
-    decode_options.speculative_algorithm(algorithm).enable_probabilistic_draft(
-        probabilistic_draft);
+    decode_options.speculative_algorithm(algorithm);
     TestPDScheduler decode(&decode_engine, decode_options);
     auto remote = make_request({1, 2, 3, 4});
     remote->state().pd_reservation_id = "reservation";
@@ -1205,8 +1203,7 @@ TEST(PDSchedulerTest, FirstGenerationHandoffUsesInstanceSpeculativeAlgorithm) {
     local_sequence->first_token() = RemoteToken{.token_id = 999};
     const EagleDraftInput draft_input{
         torch::tensor(/*values=*/{1000}, /*options=*/torch::kInt),
-        torch::tensor(/*values=*/{{3.0f, 4.0f}}),
-        probabilistic_draft ? torch::ones(/*size=*/{1, 2}) : torch::Tensor()};
+        torch::tensor(/*values=*/{{3.0f, 4.0f}})};
     if (needs_eagle_draft_input) {
       local_sequence->set_eagle_draft_input(draft_input);
     }
@@ -1226,12 +1223,6 @@ TEST(PDSchedulerTest, FirstGenerationHandoffUsesInstanceSpeculativeAlgorithm) {
                                draft_input.draft_token_ids_));
       EXPECT_TRUE(torch::equal(received_draft_input.draft_hidden_states_,
                                draft_input.draft_hidden_states_));
-      ASSERT_EQ(received_draft_input.draft_logits_.defined(),
-                probabilistic_draft);
-      if (probabilistic_draft) {
-        EXPECT_TRUE(torch::equal(received_draft_input.draft_logits_,
-                                 draft_input.draft_logits_));
-      }
     }
     EXPECT_EQ(prefill_engine.kv_cache_manager()->num_used_blocks()[0], 0u);
   }
@@ -2441,8 +2432,7 @@ class ReservationTest : public ::testing::Test {
   brpc::Server server_;
   const EagleDraftInput eagle_draft_input_{
       torch::tensor(/*values=*/{43}, /*options=*/torch::kInt),
-      torch::tensor(/*values=*/{{1.0f}}),
-      {}};
+      torch::tensor(/*values=*/{{1.0f}})};
 
   void SetUp() override {
     ASSERT_EQ(server_.AddService(&service_, brpc::SERVER_DOESNT_OWN_SERVICE),
@@ -3122,8 +3112,11 @@ TEST(PDSchedulerTest, DecodeEmitsFirstTokenAsynchronouslyBeforeAnyDecodeStep) {
           {},
           {},
           {},
-          1,
-          0);
+          /*src_dp_size=*/1,
+          /*src_dp_rank=*/0,
+          /*eagle_draft_input=*/{},
+          /*num_cached_tokens=*/0,
+          /*mrope_position_delta=*/0);
     });
     // Reception must return while the output callback remains blocked.
     ASSERT_EQ(scheduler.wait_for_ready(received, std::chrono::seconds(5)),

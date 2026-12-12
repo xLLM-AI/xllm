@@ -40,31 +40,24 @@ inline bool encode_eagle_draft_input(const EagleDraftInput& draft_input,
   return encode(draft_input.draft_token_ids_,
                 output->mutable_draft_token_ids()) &&
          encode(draft_input.draft_hidden_states_,
-                output->mutable_draft_hidden_states()) &&
-         (!draft_input.draft_logits_.defined() ||
-          encode(draft_input.draft_logits_, output->mutable_draft_logits()));
+                output->mutable_draft_hidden_states());
 }
 
 inline bool decode_eagle_draft_input(const proto::EagleDraftInput& input,
                                      const BinaryPayload* attachment,
                                      int64_t num_sequences,
                                      EagleDraftInput& draft_input) {
-  const auto valid_matrix = [num_sequences](const proto::Tensor& tensor) {
-    const std::string& dtype = tensor.datatype();
-    return tensor.shape_size() == 2 &&
-           tensor.shape(/*index=*/0) == num_sequences &&
-           tensor.shape(/*index=*/1) > 0 &&
-           (dtype == "FP16" || dtype == "BF16" || dtype == "FP32" ||
-            dtype == "FP64");
-  };
   const auto& token_ids = input.draft_token_ids();
   const auto& hidden_states = input.draft_hidden_states();
-  const bool has_draft_logits = input.has_draft_logits();
+  const std::string& dtype = hidden_states.datatype();
   if (token_ids.shape_size() != 1 ||
       token_ids.shape(/*index=*/0) != num_sequences ||
       (token_ids.datatype() != "INT32" && token_ids.datatype() != "UINT32") ||
-      !valid_matrix(hidden_states) ||
-      (has_draft_logits && !valid_matrix(input.draft_logits()))) {
+      hidden_states.shape_size() != 2 ||
+      hidden_states.shape(/*index=*/0) != num_sequences ||
+      hidden_states.shape(/*index=*/1) <= 0 ||
+      (dtype != "FP16" && dtype != "BF16" && dtype != "FP32" &&
+       dtype != "FP64")) {
     return false;
   }
 
@@ -80,12 +73,6 @@ inline bool decode_eagle_draft_input(const proto::EagleDraftInput& input,
   decoded.draft_hidden_states_ = decode(hidden_states);
   if (!decoded.draft_hidden_states_.defined()) {
     return false;
-  }
-  if (has_draft_logits) {
-    decoded.draft_logits_ = decode(input.draft_logits());
-    if (!decoded.draft_logits_.defined()) {
-      return false;
-    }
   }
   draft_input = std::move(decoded);
   return true;
