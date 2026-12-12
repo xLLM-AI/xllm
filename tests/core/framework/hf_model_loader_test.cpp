@@ -554,7 +554,11 @@ TEST_F(HFModelLoaderBackendTest,
        Glm5NextNativeMtpRejectsUnsupportedLayerCount) {
   std::ofstream(model_path_ / "config.json") << R"json({
     "model_type": "glm5_next",
-    "text_config": {"num_hidden_layers": 45, "num_nextn_predict_layers": 2}
+    "text_config": {
+      "num_hidden_layers": 45,
+      "num_nextn_predict_layers": 2,
+      "linear_attn_config": {"num_heads": 64, "head_dim": 128}
+    }
   })json";
   const auto adapt_args =
       build_draft_model_args_adapter(/*algorithm=*/"MTP", /*model_impl=*/{});
