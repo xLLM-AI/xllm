@@ -1157,7 +1157,7 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
 void AclGraphExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
                                                const torch::Tensor& positions,
                                                std::vector<KVCache>& kv_caches,
-                                               const ModelParams& params) {
+                                               ModelParams& params) {
   if (graph_slot_count_ <= 1 || model_->requires_graph_forward_metadata() ||
       model_->is_hybrid_linear_attention() || !supports_graph_input(params) ||
       !is_qwen3_5_dp_graph_step_supported(args_, options_, params)) {

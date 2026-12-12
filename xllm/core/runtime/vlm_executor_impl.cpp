@@ -115,7 +115,7 @@ ModelOutput VlmExecutorImpl::run(const torch::Tensor& tokens,
 void VlmExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
                                           const torch::Tensor& positions,
                                           std::vector<KVCache>& kv_caches,
-                                          const ModelParams& params) {
+                                          ModelParams& params) {
   // Decode-only double-buffer graph prewarm. A prefill-only graph executor
   // must not prewarm decode slots. The worker gates this on decode-phase input.
   if (llm_executor_ && options_.enable_graph()) {

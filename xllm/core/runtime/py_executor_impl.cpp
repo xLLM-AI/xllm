@@ -186,6 +186,25 @@ void ensure_xllm_runtime_module() {
   modules[module_name] = module;
 }
 
+// --- mRoPE: collapse [3, N] decode positions to 1-D ---
+// Only PURE decode collapses to 1-D: decode rows are identical
+// (forward_input_builder get_mrope_positions), and mRoPE(p,p,p) == standard
+// RoPE at p, so a single row feeds the captured aclgraph's 1-D
+// static_positions unchanged. Chunked/mixed prefill (is_prefill=false but
+// is_chunked_prefill=true) still needs the full [3, N] for the Python mRoPE
+// path, so it is excluded here. The 2-D shape itself is the mRoPE signal:
+// non-mRoPE models never receive 2-D positions, so no config flag is needed.
+torch::Tensor decode_positions(const torch::Tensor& positions,
+                               const layer::AttentionMetadata& metadata) {
+  if (positions.dim() != 2 || metadata.is_prefill() ||
+      metadata.is_chunked_prefill()) {
+    return positions;
+  }
+  return positions.slice(/*dim=*/0, /*start=*/0, /*end=*/1)
+      .squeeze(0)
+      .contiguous();
+}
+
 }  // namespace
 
 PyExecutorImpl::PyExecutorImpl(CausalLM* model,
@@ -272,12 +291,17 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
       options.enable_graph_mode_decode_no_padding();
   executor_config["enable_graph_mm_encoder"] =
       options.enable_graph_mm_encoder() && !options.enable_offline_inference();
+  // Draft workers prepare each step right before running it.
+  executor_config["enable_graph_double_buffer"] =
+      Platform::is_npu() && options.prepares_graph_input() && !is_draft_engine;
   executor_config["mm_encoder_graph_capture_shapes"] =
       options.mm_encoder_graph_capture_shapes();
   py_executor_ = executor_module.attr("ModelExecutor")(
       py_causal_lm_->python_model(), executor_config, parallel_config);
   requires_input_batch_metadata_ =
       py_executor_.attr("requires_input_batch_metadata").cast<bool>();
+  prepares_graph_input_ =
+      py_executor_.attr("prepares_graph_input").cast<bool>();
   supports_layerwise_kv_load_ =
       py_executor_.attr("supports_layerwise_kv_load").cast<bool>();
 }
@@ -323,6 +347,39 @@ void PyExecutorImpl::clear_multimodal_cache() {
   }
 }
 
+std::shared_ptr<layer::AttentionMetadata> PyExecutorImpl::resolve_attn_metadata(
+    const ModelParams& params) {
+  std::shared_ptr<layer::AttentionMetadata> metadata = params.attn_metadata;
+  if (!metadata) {
+    const layer::AttentionMetadataBuildOptions build_options{
+        .materialize_fia_attn_mask_ = false};
+    metadata = std::make_shared<layer::AttentionMetadata>(
+        layer::AttentionMetadataBuilder::build(params,
+                                               enable_mla_,
+                                               /*attn_mask=*/std::nullopt,
+                                               device_,
+                                               build_options));
+  }
+  if (kv_shard_layout_) {
+    metadata->kv_shard_batch_metadata =
+        layer::build_kv_shard_batch_metadata(*metadata, *kv_shard_layout_);
+  }
+  return metadata;
+}
+
+std::shared_ptr<layer::AttentionMetadata> PyExecutorImpl::claim_attn_metadata(
+    const ModelParams& params) {
+  {
+    std::lock_guard<std::mutex> lock(prepared_metadata_mutex_);
+    if (prepared_batch_id_ == params.meta.batch_id &&
+        prepared_attn_metadata_ != nullptr) {
+      prepared_batch_id_ = -1;
+      return std::move(prepared_attn_metadata_);
+    }
+  }
+  return resolve_attn_metadata(params);
+}
+
 ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                                 const torch::Tensor& positions,
                                 std::vector<KVCache>& kv_caches,
@@ -330,27 +387,15 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   torch::NoGradGuard no_grad;
   PyCausalLM::set_active_instance(py_causal_lm_);
 
-  // Build or reuse attention metadata.
-  std::shared_ptr<layer::AttentionMetadata> attn_metadata =
-      params.attn_metadata;
-  if (!attn_metadata) {
-    const layer::AttentionMetadataBuildOptions build_options{
-        .materialize_fia_attn_mask_ = false};
-    attn_metadata = std::make_shared<layer::AttentionMetadata>(
-        layer::AttentionMetadataBuilder::build(params,
-                                               enable_mla_,
-                                               /*attn_mask=*/std::nullopt,
-                                               device_,
-                                               build_options));
-  }
+  const std::shared_ptr<layer::AttentionMetadata> attn_metadata =
+      claim_attn_metadata(params);
   const auto& kv_load_synchronizer =
       params.parallel.layer_wise_load_synchronizer;
-  bool layerwise_kv_load = false;
+  const bool layerwise_kv_load =
+      kv_load_synchronizer != nullptr && supports_layerwise_kv_load_ &&
+      !params.meta.batch_forward_type.is_decode() &&
+      (attn_metadata->is_prefill() || attn_metadata->is_chunked_prefill());
   if (kv_load_synchronizer) {
-    layerwise_kv_load =
-        supports_layerwise_kv_load_ &&
-        !params.meta.batch_forward_type.is_decode() &&
-        (attn_metadata->is_prefill() || attn_metadata->is_chunked_prefill());
     VLOG(1) << "[HostKV][PythonLoad] batch_id=" << params.meta.batch_id
             << ", mode=" << (layerwise_kv_load ? "layerwise" : "wait_all")
             << ", groups=" << kv_load_synchronizer->size();
@@ -358,10 +403,6 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
       CHECK(kv_load_synchronizer->wait_all_on_current_stream())
           << "Python model Host KV reload failed.";
     }
-  }
-  if (kv_shard_layout_) {
-    attn_metadata->kv_shard_batch_metadata =
-        layer::build_kv_shard_batch_metadata(*attn_metadata, *kv_shard_layout_);
   }
   py::gil_scoped_acquire gil;
 
@@ -493,21 +534,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     }
   }
 
-  // --- mRoPE: collapse [3, N] decode positions to 1-D ---
-  // Only PURE decode collapses to 1-D: decode rows are identical
-  // (forward_input_builder get_mrope_positions), and mRoPE(p,p,p) == standard
-  // RoPE at p, so a single row feeds the captured aclgraph's 1-D
-  // static_positions unchanged. Chunked/mixed prefill (is_prefill=false but
-  // is_chunked_prefill=true) still needs the full [3, N] for the Python mRoPE
-  // path, so it is excluded here. The 2-D shape itself is the mRoPE signal:
-  // non-mRoPE models never receive 2-D positions, so no config flag is needed.
-  torch::Tensor positions_arg = positions;
-  if (positions.dim() == 2 && !attn_metadata->is_prefill() &&
-      !attn_metadata->is_chunked_prefill()) {
-    positions_arg = positions.slice(/*dim=*/0, /*start=*/0, /*end=*/1)
-                        .squeeze(0)
-                        .contiguous();
-  }
+  torch::Tensor positions_arg = decode_positions(positions, *attn_metadata);
 
   py::object expert_load_data = optional_tensor(params.expert.expert_load_data);
   py::object eplb_decode_token_mask =
@@ -552,6 +579,32 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     return model_output;
   }
   return ModelOutput(hidden_obj.cast<torch::Tensor>());
+}
+
+void PyExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
+                                         const torch::Tensor& positions,
+                                         std::vector<KVCache>& kv_caches,
+                                         ModelParams& params) {
+  if (!prepares_graph_input_) {
+    return;
+  }
+  torch::NoGradGuard no_grad;
+  // Kept here so this step's own run() does not build it again.
+  std::shared_ptr<layer::AttentionMetadata> attn_metadata =
+      resolve_attn_metadata(params);
+  {
+    std::lock_guard<std::mutex> lock(prepared_metadata_mutex_);
+    prepared_attn_metadata_ = attn_metadata;
+    prepared_batch_id_ = params.meta.batch_id;
+  }
+  torch::Tensor positions_arg = decode_positions(positions, *attn_metadata);
+  py::gil_scoped_acquire gil;
+  PyCausalLM::set_active_instance(py_causal_lm_);
+  bind_kv_caches(kv_caches);
+  py_executor_.attr("prepare_graph_input")(
+      tokens,
+      positions_arg,
+      py::cast(PyAttentionMetadataView(attn_metadata, params)));
 }
 
 }  // namespace xllm

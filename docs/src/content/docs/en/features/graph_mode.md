@@ -19,6 +19,16 @@ In the xLLM engine, Graph Mode provides the following:
 ### Piecewise Graph
   - When some operators do not support graph capture and thus break the full graph, each segment (piece) after the break is captured as a separate graph. This maximizes graph-mode benefits even when the full graph cannot be captured, and is commonly used for prefill and chunked prefill.
 
+### Double-Buffered Decode
+  - `enable_graph_double_buffer` used to apply to the libtorch path only; the Python decode path now
+    also holds two graph instances and two sets of static inputs. During the current replay, the
+    worker's prepare thread writes the next step's inputs into the other set and updates the
+    per-layer attention Host parameters that step will use, so the next step only replays. The
+    prepare thread comes from `enable_schedule_overlap`, so the Python path needs that flag as well.
+    It covers plain decode steps under DP 1 without KV-capacity graphs; any other step is still
+    prepared while it executes, and draft workers keep a single set. The cost is twice the graph
+    instances and static inputs, about 450 MB at a decode limit of 32.
+
 ### Multimodal Encoder Graph
   - `enable_graph` captures decode steps, so the vision encoder still dispatches one operator at a
     time from the Host. With `enable_graph_mm_encoder`, Python Qwen3-VL captures a separate encoder
@@ -49,6 +59,7 @@ Common companion flags include:
 - `enable_prefill_piecewise_graph`: enables Piecewise Graph for the prefill phase
 - `enable_graph_mode_decode_no_padding`: builds decode graphs with the actual `num_tokens` instead of the padded shape
 - `max_tokens_for_graph_mode`: limits the maximum number of tokens covered by Graph Mode; `0` means no limit
+- `enable_graph_double_buffer`: prepares the next decode step's graph instance ahead of its replay; on by default
 
 If you want to enable both decode Graph and prefill Piecewise Graph, use:
 

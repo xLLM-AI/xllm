@@ -153,7 +153,7 @@ class AclGraphExecutorImpl final : public ExecutorImpl {
   void prepare_graph_input(const torch::Tensor& tokens,
                            const torch::Tensor& positions,
                            std::vector<KVCache>& kv_caches,
-                           const ModelParams& params) override;
+                           ModelParams& params) override;
 
   void prepare_decode_graph_tasks(const DecodeGraphTaskSignal& signal,
                                   const Stream& signal_stream) override;
