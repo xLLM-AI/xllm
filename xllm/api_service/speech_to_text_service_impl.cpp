@@ -238,12 +238,7 @@ void SpeechToTextServiceImpl::process_http_request(
     google::protobuf::RpcController* controller,
     google::protobuf::Closure* done,
     std::string_view service_name) {
-  ClosureGuard guard(
-      done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
-      [controller](void* /*unused*/) {
-        request_out_metric(static_cast<void*>(controller));
-      });
+  auto guard = make_request_guard(controller, done);
 
   auto* ctrl = static_cast<brpc::Controller*>(controller);
   api_service::ensure_http_x_request_id(ctrl);

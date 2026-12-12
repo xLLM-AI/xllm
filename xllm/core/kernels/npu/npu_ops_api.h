@@ -29,9 +29,11 @@ class ProcessGroup;
 
 namespace xllm::kernel::npu {
 
+[[gnu::visibility("default")]]
 torch::Tensor atb_matmul_ein_sum(const torch::Tensor& input,
                                  const torch::Tensor& weight);
 
+[[gnu::visibility("default")]]
 torch::Tensor atb_matmul_ein_sum_out(const torch::Tensor& input,
                                      const torch::Tensor& weight,
                                      torch::Tensor& output);
@@ -58,6 +60,7 @@ void batch_decode(const torch::Tensor& query,
                   const torch::Tensor& seq_lens,
                   torch::Tensor& output);
 
+[[gnu::visibility("default")]]
 void apply_vision_rotary(torch::Tensor& query,
                          torch::Tensor& key,
                          const torch::Tensor& cos,
@@ -65,6 +68,7 @@ void apply_vision_rotary(torch::Tensor& query,
                          const torch::Tensor& seq_lens,
                          std::vector<int32_t>& seq_lens_host);
 
+[[gnu::visibility("default")]]
 void apply_rotary(torch::Tensor& query,
                   torch::Tensor& key,
                   const torch::Tensor& cos,
@@ -227,6 +231,7 @@ torch::Tensor fused_adalayer_norm(const torch::Tensor& input,
                                   std::optional<torch::Tensor> bias,
                                   double eps);
 
+[[gnu::visibility("default")]]
 void apply_rotary(torch::Tensor& q,
                   torch::Tensor& k,
                   const torch::Tensor& cos_sin_cache,
@@ -372,6 +377,7 @@ std::tuple<torch::Tensor, torch::Tensor> apply_npu_dispatch_gmm_combine_decode(
 
 bool has_dispatch_gmm_combine_decode();
 
+[[gnu::visibility("default")]]
 std::pair<torch::Tensor, torch::Tensor> apply_npu_partial_rotary_embedding(
     const torch::Tensor& positions,
     torch::Tensor& query,

@@ -47,6 +47,7 @@ class NativeSdkStagingTest(unittest.TestCase):
 #ifndef XLLM_SDK_LOGGING_HEADERS
 #error Logging compile requirements must reach the extension.
 #endif
+static_assert(_GLIBCXX_USE_CXX11_ABI == 1);
 
 extern "C" int32_t sdk_fixture() {
   return 1;
@@ -54,7 +55,7 @@ extern "C" int32_t sdk_fixture() {
 """,
             "CMakeLists.txt": f"""cmake_minimum_required(VERSION 3.27)
 project(sdk_fixture LANGUAGES CXX)
-set(USE_CXX11_ABI 1)
+set(USE_CXX11_ABI ON)
 foreach(dependency torch glog::glog gflags::gflags Folly::folly Boost::boost
     protobuf::libprotobuf absl::flat_hash_map absl::strings nlohmann_json::nlohmann_json)
   add_library(${{dependency}} INTERFACE IMPORTED)
@@ -117,7 +118,7 @@ install(FILES runtime.txt DESTINATION bin)
                     ("triton_adapter", "kernel_registry.h"),
                 ):
                     path = self.package / "include/xllm/xllm-kernel/csrc/npu" / adapter / header
-                    self.assertEqual(path.is_file(), npu)
+                    self.assertFalse(path.is_file())
                 self.assertFalse((self.package / "include/xllm/ignored.cpp").exists())
                 self.assertFalse((self.package / "bin").exists())
                 for path in (self.package / "lib/cmake/XLLMNative").glob("*.cmake"):

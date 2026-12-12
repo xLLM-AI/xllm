@@ -18,8 +18,9 @@
 include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
 
-# Extensions import host registry functions at load time. This interface must
-# never link :models, :runtime, or another archive containing host singletons.
+# Installed extensions share registry functions through XLLM::core. Never link
+# another static copy of the runtime into a consumer.
+
 add_library(native_extension INTERFACE)
 add_library(XLLM::native_extension ALIAS native_extension)
 target_compile_features(native_extension INTERFACE cxx_std_20)
@@ -37,25 +38,22 @@ target_include_directories(native_extension INTERFACE
 )
 # Torch bundles an older Protobuf; generated xLLM headers need the selected one.
 target_include_directories(native_extension SYSTEM BEFORE INTERFACE
-  $<TARGET_PROPERTY:protobuf::libprotobuf,INTERFACE_INCLUDE_DIRECTORIES>
+  $<BUILD_INTERFACE:$<TARGET_PROPERTY:protobuf::libprotobuf,INTERFACE_INCLUDE_DIRECTORIES>>
 )
 target_link_libraries(native_extension INTERFACE
-  torch
-  # These dependencies provide headers and compiler settings. Their runtime
-  # state belongs to the host; linking static copies duplicates global flags.
-  $<COMPILE_ONLY:glog::glog>
-  $<COMPILE_ONLY:gflags::gflags>
-  $<COMPILE_ONLY:Folly::folly>
-  $<COMPILE_ONLY:Boost::boost>
-  $<COMPILE_ONLY:protobuf::libprotobuf>
-  $<COMPILE_ONLY:absl::flat_hash_map>
-  $<COMPILE_ONLY:absl::strings>
-  $<COMPILE_ONLY:nlohmann_json::nlohmann_json>
-)
+  torch $<INSTALL_INTERFACE:XLLM::core>
+  $<BUILD_INTERFACE:$<COMPILE_ONLY:glog::glog>>
+  $<BUILD_INTERFACE:$<COMPILE_ONLY:gflags::gflags>>
+  $<BUILD_INTERFACE:$<COMPILE_ONLY:Folly::folly>>
+  $<BUILD_INTERFACE:$<COMPILE_ONLY:Boost::boost>>
+  $<BUILD_INTERFACE:$<COMPILE_ONLY:protobuf::libprotobuf>>
+  $<BUILD_INTERFACE:$<COMPILE_ONLY:absl::flat_hash_map>>
+  $<BUILD_INTERFACE:$<COMPILE_ONLY:absl::strings>>
+  $<BUILD_INTERFACE:$<COMPILE_ONLY:nlohmann_json::nlohmann_json>>)
 separate_arguments(_xllm_native_torch_options NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
 target_compile_options(native_extension INTERFACE ${_xllm_native_torch_options})
 target_compile_definitions(native_extension INTERFACE
-  _GLIBCXX_USE_CXX11_ABI=${USE_CXX11_ABI} C10_USE_GLOG
+  _GLIBCXX_USE_CXX11_ABI=$<BOOL:${USE_CXX11_ABI}> C10_USE_GLOG
 )
 foreach(_device NPU CUDA MLU MUSA DCU ILU MACA)
   if(USE_${_device})
@@ -68,8 +66,6 @@ if(USE_NPU)
   )
   target_include_directories(native_extension INTERFACE
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/third_party/spdlog/include>
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/xllm-kernel>
-    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/xllm/xllm-kernel>
   )
 endif()
 if(USE_MLU)
@@ -101,7 +97,7 @@ install(EXPORT XLLMNativeTargets NAMESPACE XLLM::
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/XLLMNative COMPONENT native_sdk)
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/xllm/
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm COMPONENT native_sdk
-  FILES_MATCHING PATTERN "*.h" PATTERN "*.inc")
+  FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp" PATTERN "*.inc")
 install(FILES
   ${PROJECT_BINARY_DIR}/xllm/core/common/native_library_build_info.h
   ${PROJECT_BINARY_DIR}/xllm/core/common/xllm_build_info.h
@@ -109,16 +105,8 @@ install(FILES
 install(DIRECTORY ${PROJECT_BINARY_DIR}/xllm/proto/
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/proto COMPONENT native_sdk
   FILES_MATCHING PATTERN "*.pb.h")
-install(DIRECTORY ${PROJECT_SOURCE_DIR}/third_party/xxHash/
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/xxHash COMPONENT native_sdk
-  FILES_MATCHING PATTERN "*.h")
-if(USE_NPU)
-  install(DIRECTORY
-    ${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/atb_adapter
-    ${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/triton_adapter
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/xllm-kernel/csrc/npu COMPONENT native_sdk
-    FILES_MATCHING PATTERN "*.h" PATTERN "*.inc")
-endif()
+install(FILES ${PROJECT_SOURCE_DIR}/third_party/xxHash/xxhash.h
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/xxHash COMPONENT native_sdk)
 configure_package_config_file(
   ${PROJECT_SOURCE_DIR}/cmake/XLLMNativeConfig.cmake.in
   ${PROJECT_BINARY_DIR}/XLLMNativeConfig.cmake

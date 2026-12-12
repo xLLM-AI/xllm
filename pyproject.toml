@@ -104,6 +104,9 @@ ignore = [
     "UP045",
 ]
 
+[tool.ruff.lint.isort]
+known-first-party = ["scripts", "xllm", "xllm_diffusion"]
+
 [tool.ruff.format]
 docstring-code-format = true
 

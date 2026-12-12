@@ -23,8 +23,6 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
-#include "core/framework/config/dit_config.h"
-
 namespace xllm {
 
 /*
@@ -101,9 +99,7 @@ class RankGenerator final {
 
     for (auto& group_name : group_order) {
       auto sub_group_ranks = get_ranks(group_name, group_ranks, group_order);
-      if (::xllm::DiTConfig::get_instance().dit_debug_print()) {
-        print_ranks(group_name, sub_group_ranks);
-      }
+
       group_mapping.insert({group_name, sub_group_ranks});
     }
     return group_mapping;

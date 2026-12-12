@@ -127,8 +127,8 @@ endfunction()
 # Set default build type
 if(NOT CMAKE_BUILD_TYPE)
   message(STATUS "Build type not set - defaulting to Release")
-  set(CMAKE_BUILD_TYPE "Release" 
-      CACHE STRING "Choose the type of build from: Debug Release RelWithDebInfo MinSizeRel Coverage." 
+  set(CMAKE_BUILD_TYPE "Release"
+      CACHE STRING "Choose the type of build from: Debug Release RelWithDebInfo MinSizeRel Coverage."
       FORCE
   )
 endif()
@@ -302,7 +302,7 @@ if(DEVICE_ARCH STREQUAL "ARM")
        add_compile_options(-march=armv8.2-a+dotprod+crypto)
        message(STATUS "ARM: using -march=armv8.2-a+dotprod+crypto for optimal ISA")
    else()
-        add_compile_options(-march=native) 
+        add_compile_options(-march=native)
         message(STATUS "ARM: using -march=native (cross-compile fallback)")
    endif()
 endif()
@@ -324,6 +324,7 @@ find_package(Threads REQUIRED)
 set(GFLAGS_USE_TARGET_NAMESPACE TRUE)
 find_package(gflags CONFIG REQUIRED)
 find_package(glog CONFIG REQUIRED)
+include(public_glog)
 find_package(folly CONFIG REQUIRED)
 find_package(leveldb CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
@@ -425,6 +426,26 @@ else()
   message(STATUS "Downloading and using libtorch 2.1.0 for CPU at ${LIBTORCH_SOURCE_DIR}")
 endif()
 
+# Torch's Python type casters and every SDK consumer must use the same
+# pybind11 headers. A directory containing only pybind11 preserves the
+# Protobuf include precedence above.
+find_path(XLLM_PYBIND11_INCLUDE_ROOT pybind11/pybind11.h
+  PATHS ${TORCH_INCLUDE_DIRS} NO_DEFAULT_PATH REQUIRED)
+set(_python_binding_include "${PROJECT_BINARY_DIR}/python_binding_include")
+file(MAKE_DIRECTORY "${_python_binding_include}")
+file(CREATE_LINK "${XLLM_PYBIND11_INCLUDE_ROOT}/pybind11"
+  "${_python_binding_include}/pybind11" SYMBOLIC)
+
+find_package(XLLMKernel CONFIG REQUIRED)
+get_target_property(_kernel_include_dirs XLLMKernel::headers INTERFACE_INCLUDE_DIRECTORIES)
+include_directories(SYSTEM ${_kernel_include_dirs})
+if(USE_NPU)
+  add_library(atb_adapter ALIAS XLLMKernel::atb_adapter)
+  add_library(triton_adapter ALIAS XLLMKernel::triton_adapter)
+  add_library(:atb_adapter ALIAS XLLMKernel::atb_adapter)
+  add_library(:triton_adapter ALIAS XLLMKernel::triton_adapter)
+endif()
+
 if(USE_DCU AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   # Patch imported targets: remove flags that break __half/__half2 arithmetic in HIP.
   get_property(_imported_targets DIRECTORY PROPERTY IMPORTED_TARGETS)
@@ -447,8 +468,8 @@ if(USE_NPU)
 
   # Use vcpkg header files as the first priority search directory,
   #-> because the scope of third-party software managed by vcpkg is used throughout the entire xllm.
-  message(STATUS "VCPKG_INCLUDE_DIR = ${CMAKE_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}/include")
-  include_directories("${CMAKE_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}/include")
+  message(STATUS "VCPKG_INCLUDE_DIR = ${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/include")
+  include_directories("${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/include")
 
   # torch npu_torch and npu ops is only used by npu related modules/classes, so system priority is reasonable.
   include_directories(SYSTEM
@@ -460,7 +481,6 @@ if(USE_NPU)
       $ENV{NPU_HOME_PATH}/include
       $ENV{NPU_HOME_PATH}/include/aclnnop
       $ENV{ATB_HOME_PATH}/include
-      ${CMAKE_CURRENT_SOURCE_DIR}/xllm-kernel/
   )
 
   link_directories(
@@ -575,7 +595,7 @@ if(USE_MUSA)
     message(FATAL_ERROR
             "tvm_ffi is not installed under Python platlib: ${_PYTHON_PLATLIB}")
   endif()
-  
+
 
   include_directories(
       ${MUSA_INCLUDE_DIRS}
@@ -743,6 +763,7 @@ set(XLLM_TESTS_DIR "${PROJECT_SOURCE_DIR}/tests")
 
 # include current path
 list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR})
+list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/xllm)
 list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/xllm/core)
 # Note: third_party is not added to COMMON_INCLUDE_DIRS to avoid warnings
 # Individual third_party directories are added as SYSTEM headers below
@@ -816,6 +837,7 @@ if(TARGET brpc-static AND NOT TARGET brpc)
 endif()
 # Define the extension SDK before adding sibling directories so the build-tree
 # target is visible to xllm, tests, and downstream extension fixtures.
+include_directories(BEFORE SYSTEM "${_python_binding_include}")
 include(native_extension)
 add_subdirectory(xllm)
 add_subdirectory(tests)

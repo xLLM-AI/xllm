@@ -21,6 +21,8 @@ limitations under the License.
 #include <limits>
 #include <string>
 
+#include "entrypoints/spawn_worker/spawn_worker_main.h"
+
 #if defined(USE_NPU)
 #include "core/platform/npu/startup.h"
 #endif
@@ -36,7 +38,7 @@ limitations under the License.
 #include "core/runtime/options.h"
 #include "entrypoints/spawn_worker/spawn_worker_server.h"
 
-int main(int argc, char* argv[]) {
+int32_t xllm::run_spawn_worker(int argc, char* argv[]) {
   namespace protocol = xllm::spawn_worker_protocol;
   if (argc != protocol::kArgumentCount) {
     LOG(ERROR) << "Spawn worker expected " << protocol::kArgumentCount

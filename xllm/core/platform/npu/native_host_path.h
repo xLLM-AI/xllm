@@ -14,32 +14,4 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
-
-#include <dlfcn.h>
-#include <link.h>
-
-#include <filesystem>
-#include <system_error>
-
-namespace xllm {
-
-// The anchor must belong to the native host whose adjacent bundle is needed.
-inline std::filesystem::path native_host_path(const void* anchor,
-                                              std::error_code& error) {
-  Dl_info location{};
-  void* extra = nullptr;
-  if (::dladdr1(anchor, &location, &extra, RTLD_DL_LINKMAP) == 0 ||
-      extra == nullptr || location.dli_fname == nullptr) {
-    error = std::make_error_code(std::errc::no_such_file_or_directory);
-    return {};
-  }
-  const auto* mapping = static_cast<const link_map*>(extra);
-  // glibc leaves the main executable's link-map name empty, even when
-  // dladdr reports argv[0] as a bare name or a path relative to an old cwd.
-  // Shared hosts must keep their own location, not the Python executable's.
-  const char* path =
-      mapping->l_name[0] == '\0' ? "/proc/self/exe" : location.dli_fname;
-  return std::filesystem::canonical(path, error);
-}
-
-}  // namespace xllm
+#include "csrc/npu/native_host_path.h"

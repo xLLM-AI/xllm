@@ -28,7 +28,6 @@ limitations under the License.
 
 #include "core/distributed_runtime/remote_worker.h"
 #include "core/transport/worker_transport.h"
-#include "core/util/tensor_codec.h"
 #include "runtime/forward_params.h"
 
 namespace xllm {
@@ -168,23 +167,6 @@ class ModelRoutingService final : public proto::DistributeWorker {
     response->add_outputs()->add_tokens()->set_id(2);
   }
 
-  void ExecuteDITModel(google::protobuf::RpcController* controller,
-                       const proto::DITForwardRequest* request,
-                       proto::DITForwardResponse* response,
-                       google::protobuf::Closure* done) override {
-    brpc::ClosureGuard guard(done);
-    if (!request->has_packed_input() ||
-        request->packed_input().payload().size() < 11 ||
-        static_cast<uint8_t>(request->packed_input().payload()[10]) != 4) {
-      controller->SetFailed("Unexpected packed input domain");
-      return;
-    }
-    EXPECT_TRUE(util::torch_to_proto(torch::tensor({3.0f}),
-                                     response->mutable_dit_forward_output()
-                                         ->mutable_audio_tensors()
-                                         ->add_tensors()));
-  }
-
   void GetLastLLMStepResult(google::protobuf::RpcController* controller,
                             const proto::Empty* /*request*/,
                             proto::LLMForwardResponse* /*response*/,
@@ -315,18 +297,6 @@ TEST_F(RpcChannelTest, RoutesVLMInputToItsOwnRpc) {
   ASSERT_EQ(output->outputs.size(), 1);
   ASSERT_EQ(output->outputs[0].tokens.size(), 1);
   EXPECT_EQ(output->outputs[0].tokens[0].id, 2);
-}
-
-TEST_F(RpcChannelTest, RoutesDITInputToItsOwnRpc) {
-  DiTForwardInput input;
-  folly::Promise<std::optional<RawForwardOutput>> promise;
-  auto future = promise.getSemiFuture();
-  channel_.execute_dit_model_async(input, promise);
-  const auto output = std::move(future).get();
-  ASSERT_TRUE(output.has_value());
-  ASSERT_EQ(output->dit_forward_output.audio_tensors.size(), 1);
-  EXPECT_TRUE(torch::equal(output->dit_forward_output.audio_tensors[0],
-                           torch::tensor({3.0f})));
 }
 
 TEST_F(RpcChannelTest, CompletesPromiseWhenLastLLMResultRpcFails) {

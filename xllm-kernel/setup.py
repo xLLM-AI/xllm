@@ -1,14 +1,149 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
 """Build Python kernels and the optional NPU device binding."""
 
+import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from importlib.util import find_spec
 from pathlib import Path
 
 from setuptools import setup
+from setuptools.command.build_py import build_py
+
+
+def _triton_binary_dir(project: Path, build_temp: Path) -> Path:
+    if prebuilt := os.environ.get("TRITON_BINARY_PATH"):
+        triton = Path(prebuilt).resolve()
+    else:
+        repository = project.parent
+        triton = build_temp / "triton_npu/binary"
+        # The builder and its compiler subprocess both import scripts.logger.
+        python_path = os.pathsep.join(filter(None, (str(repository), os.getenv("PYTHONPATH"))))
+        subprocess.run(
+            [
+                sys.executable,
+                str(repository / "scripts/build_support/npu_triton.py"),
+                "--source-dir",
+                str(project / "csrc/npu/triton_adapter/kernels"),
+                "--binary-dir",
+                str(triton),
+            ],
+            cwd=repository,
+            env={**os.environ, "PYTHONPATH": python_path},
+            check=True,
+        )
+    if not any(triton.glob("*.npubin")):
+        raise RuntimeError(f"No Triton NPU binaries found under {triton}")
+    return triton
+
+
+def _stage_tilelang(tilelang: Path, destination: Path) -> None:
+    """Keep compiled variants and make manifest paths relative to the installed package."""
+    if destination.exists():
+        shutil.rmtree(destination)
+    for artifact in tilelang.rglob("*"):
+        if not artifact.is_file() or (artifact.suffix not in (".o", ".inc") and artifact.name != "manifest.json"):
+            continue
+        target = destination / artifact.relative_to(tilelang)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if artifact.name != "manifest.json":
+            shutil.copy2(artifact, target)
+            continue
+        manifest = json.loads(artifact.read_text())
+        for key in ("variants_inc", "registry_inc"):
+            if key in manifest:
+                installed = destination / Path(manifest[key]).relative_to(tilelang)
+                manifest[key] = os.path.relpath(installed, target.parent)
+        for variant in manifest["variants"]:
+            installed = destination / Path(variant["compiled_binary"]).relative_to(tilelang)
+            variant["compiled_binary"] = os.path.relpath(installed, target.parent)
+        target.write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+def _build_native_sdk(build_temp: str, build_lib: str, inplace: bool, compute_unit: str | None = None) -> None:
+    import torch
+
+    project = Path(__file__).resolve().parent
+    repository = project.parent
+    sys.path.insert(0, str(repository))
+    from scripts.logger import logger
+
+    build = Path(build_temp).resolve() / "native_sdk"
+    prefix = build / "install"
+    prefixes = [torch.utils.cmake_prefix_path, str(Path(build_temp).resolve() / "glog/install")]
+    prefixes.extend(str(path) for path in (repository / "build").glob("cmake.*/vcpkg_installed/*") if path.is_dir())
+    prefixes.extend(os.environ.get("CMAKE_PREFIX_PATH", "").split(os.pathsep))
+    command = [
+        "cmake",
+        "-S",
+        str(project),
+        "-B",
+        str(build),
+        "-DCMAKE_BUILD_TYPE=Release",
+        f"-DCMAKE_PREFIX_PATH={';'.join(filter(None, prefixes))}",
+        f"-DCMAKE_CXX_FLAGS=-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}",
+        f"-DUSE_NPU={'ON' if compute_unit else 'OFF'}",
+    ]
+    if compute_unit:
+        from scripts.build_support.env import set_npu_envs
+        from scripts.build_support.utils import get_ascend_platform
+
+        set_npu_envs()
+        command.append(f"-DTORCH_NPU_ROOT={os.environ['PYTORCH_NPU_INSTALL_PATH']}")
+        tilelang = Path(build_temp).resolve() / "tilelang"
+        jobs = os.environ.get("TILELANG_JOBS") or os.environ.get("MAX_JOBS") or "8"
+        logger.info("Compiling the kernel package's TileLang artifacts")
+        subprocess.run(
+            [
+                sys.executable,
+                str(repository / "xllm/compiler/tilelang_launcher.py"),
+                "compile-kernels",
+                "--target",
+                "ascend",
+                "--output-root",
+                str(tilelang),
+                "--device",
+                get_ascend_platform(),
+                "--jobs",
+                jobs,
+            ],
+            cwd=repository,
+            check=True,
+        )
+        triton = _triton_binary_dir(project, Path(build_temp).resolve())
+
+    logger.info("Building the installable kernel C++ SDK")
+    subprocess.run(command, check=True)
+    jobs = os.environ.get("MAX_JOBS") or "8"
+    subprocess.run(["cmake", "--build", str(build), "--parallel", jobs], check=True)
+    if prefix.exists():
+        shutil.rmtree(prefix)
+    subprocess.run(["cmake", "--install", str(build), "--prefix", str(prefix)], check=True)
+    outputs = [Path(build_lib) / "xllm_kernel"]
+    if inplace:
+        outputs.append(project / "python/xllm_kernel")
+    for output in outputs:
+        for component in ("include", "lib"):
+            destination = output / component
+            if destination.exists():
+                shutil.rmtree(destination)
+            shutil.copytree(prefix / component, destination)
+        if not compute_unit:
+            continue
+        _stage_tilelang(tilelang, output / "tilelang")
+        destination = output / "triton_npu/binary"
+        if destination.resolve() == triton:
+            continue
+        if destination.exists():
+            shutil.rmtree(destination)
+        destination.mkdir(parents=True)
+        for artifact in triton.iterdir():
+            if artifact.is_file() and artifact.suffix in (".npubin", ".json"):
+                shutil.copy2(artifact, destination)
+
 
 extensions = []
 commands = {}
@@ -127,10 +262,11 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                     if destination.exists():
                         shutil.rmtree(destination)
                     shutil.copytree(vendors, destination, symlinks=True)
+            _build_native_sdk(self.build_temp, self.build_lib, self.inplace, compute_unit)
 
         def get_outputs(self) -> list[str]:
-            vendors = Path(self.build_lib) / ascendc_opp
-            return [*super().get_outputs(), *(str(path) for path in vendors.rglob("*") if path.is_file())]
+            native = Path(self.build_lib) / "xllm_kernel"
+            return [*super().get_outputs(), *(str(path) for path in native.rglob("*") if path.is_file())]
 
     extensions.append(
         CppExtension(
@@ -176,5 +312,15 @@ if (npu_spec := find_spec("torch_npu")) is not None:
         )
     )
     commands["build_ext"] = NpuBuildExtension.with_options(no_python_abi_suffix=True)
+
+if not extensions:
+
+    class KernelBuildPy(build_py):
+        def run(self) -> None:
+            super().run()
+            build = self.get_finalized_command("build")
+            _build_native_sdk(build.build_temp, self.build_lib, self.editable_mode)
+
+    commands["build_py"] = KernelBuildPy
 
 setup(ext_modules=extensions, cmdclass=commands)

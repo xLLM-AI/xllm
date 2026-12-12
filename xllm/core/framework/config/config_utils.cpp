@@ -30,7 +30,6 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/distributed_config.h"
-#include "core/framework/config/dit_config.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
@@ -130,7 +129,6 @@ nlohmann::ordered_json build_startup_config_json() {
   ProfileConfig::get_instance().append_config_json(config_json);
   ExecutionConfig::get_instance().append_config_json(config_json);
   KernelConfig::get_instance().append_config_json(config_json);
-  DiTConfig::get_instance().append_config_json(config_json);
 
   return config_json;
 }
@@ -160,7 +158,8 @@ const std::optional<JsonReader>& get_parsed_json_config() {
   return parsed_json_config();
 }
 
-void dump_startup_config() {
+void dump_startup_config(
+    void (*append_application_config)(nlohmann::ordered_json&)) {
   if (!FLAGS_enable_dump_config_json) {
     return;
   }
@@ -183,7 +182,10 @@ void dump_startup_config() {
                << dump_path.string();
   }
 
-  const nlohmann::ordered_json config_json = build_startup_config_json();
+  nlohmann::ordered_json config_json = build_startup_config_json();
+  if (append_application_config != nullptr) {
+    append_application_config(config_json);
+  }
   output_stream << config_json.dump(2) << "\n";
   output_stream.close();
   if (!output_stream.good()) {

@@ -42,6 +42,8 @@ class RpcChannel final : public CommChannel {
 
   bool init_brpc(const std::string& server_address);
 
+  brpc::Channel& connection() { return channel_; }
+
   bool hello() override;
 
   bool allocate_kv_cache(const KVCacheShape& kv_cache_shape) override;
@@ -80,10 +82,6 @@ class RpcChannel final : public CommChannel {
       const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr) override;
-
-  void execute_dit_model_async(
-      const DiTForwardInput& input,
-      folly::Promise<std::optional<RawForwardOutput>>& promise) override;
 
   void execute_vlm_model_async(
       const ForwardInput& input,
@@ -133,10 +131,6 @@ class RpcChannel final : public CommChannel {
       folly::Promise<std::optional<RawForwardOutput>>& promise,
       ForwardInputEncoding* encoding = nullptr);
 
-  bool execute_dit_model_with_brpc(
-      const DiTForwardInput& input,
-      folly::Promise<std::optional<RawForwardOutput>>& promise);
-
   bool execute_vlm_model_with_brpc(
       const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,
@@ -171,15 +165,6 @@ class ExecuteVLMModelClosure final : public google::protobuf::Closure {
   void Run() override;
 
   proto::VLMForwardResponse pb_output;
-  brpc::Controller cntl;
-  folly::Promise<std::optional<RawForwardOutput>> promise;
-};
-
-class ExecuteDITModelClosure final : public google::protobuf::Closure {
- public:
-  void Run() override;
-
-  proto::DITForwardResponse pb_output;
   brpc::Controller cntl;
   folly::Promise<std::optional<RawForwardOutput>> promise;
 };

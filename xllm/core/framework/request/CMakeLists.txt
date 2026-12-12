@@ -5,10 +5,6 @@ cc_library(
   NAME 
     request
   HDRS
-    dit_request.h
-    dit_input_sources.h
-    dit_source_decoder.h
-    dit_request_params.h
     finish_reason.h
     incremental_decoder.h
     request_base.h
@@ -17,9 +13,7 @@ cc_library(
     vlm_request_factory.h
     request_output.h
     usage.h
-    dit_request_output.h
     request_params.h
-    dit_request_state.h
     sample_slot.h
     sequence.h
     sequence_logprob_state.h
@@ -29,10 +23,6 @@ cc_library(
     stopping_checker.h
     priority_comparator.h
   SRCS
-    dit_request.cpp
-    dit_request_state.cpp
-    dit_input_sources.cpp
-    dit_source_decoder.cpp
     finish_reason.cpp
     incremental_decoder.cpp
     request.cpp
@@ -40,10 +30,8 @@ cc_library(
     llm_request_factory.cpp
     vlm_request_factory.cpp
     request_output.cpp
-    dit_request_output.cpp
     request_params.cpp
     sample_slot.cpp
-    dit_request_params.cpp
     sequence.cpp
     sequence_logprob_state.cpp
     sequence_kv_state.cpp

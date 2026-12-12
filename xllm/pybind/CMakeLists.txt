@@ -12,18 +12,9 @@ pybind_extension(
   LINKDIRS
     ${TORCH_INSTALL_PREFIX}/lib
   DEPS
-    :config
-    :master
-    :request
-    :util
-    absl::strings
-    brpc
-    gflags::gflags
-    glog::glog
+    XLLM::core
     Python::Module
     torch_python
-    torch
-    c10
 )
 target_link_options(xllm_export PRIVATE -Wl,-Bsymbolic)
 target_link_libraries(common PRIVATE leveldb::leveldb OpenSSL::SSL OpenSSL::Crypto protobuf::libprotobuf)

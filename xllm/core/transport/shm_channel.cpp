@@ -82,33 +82,6 @@ void ShmChannel::execute_llm_model_async(
   rpc_->execute_llm_model_async(input, promise, encoding);
 }
 
-void ShmChannel::execute_dit_model_async(
-    const DiTForwardInput& input,
-    folly::Promise<std::optional<RawForwardOutput>>& promise) {
-  if (enable_shm_) {
-    const bool input_fits =
-        input_shm_manager_
-            ? input_shm_manager_->input_write(input)
-            : SharedMemoryTransport::can_write_input(input, input_shm_size_);
-    if (!input_fits) {
-      enable_shm_ = false;
-      LOG(ERROR) << "DIT shared-memory input write failed, fallback to brpc";
-    } else {
-      RawForwardOutput output;
-      if (!output_shm_manager_->dit_output_read(output)) {
-        LOG(ERROR) << "DIT shared-memory output read failed";
-        // The model has already executed. Retrying with BRPC would execute it
-        // twice and advance worker state again.
-        promise.setValue(std::nullopt);
-        return;
-      }
-      promise.setValue(std::move(output));
-      return;
-    }
-  }
-  rpc_->execute_dit_model_async(input, promise);
-}
-
 void ShmChannel::execute_vlm_model_async(
     const ForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise,

@@ -5,10 +5,8 @@ cc_library(
     model_context
   HDRS
     model_context.h
-    dit_model_context.h
   SRCS
     model_context.cpp
-    dit_model_context.cpp
   DEPS
     :config
     :platform

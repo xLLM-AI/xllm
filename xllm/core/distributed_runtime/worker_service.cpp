@@ -39,7 +39,6 @@ limitations under the License.
 #include "core/kv_cache/transfer/kv_transport_codec.h"
 #include "core/kv_cache/transfer/prefetch_result.h"
 #include "core/util/tensor_helper.h"
-#include "runtime/dit_forward_params.h"
 #include "runtime/forward_params.h"
 #include "util/timer.h"
 
@@ -332,7 +331,9 @@ WorkerService::WorkerService(runtime::Options options,
       /*pool_name=*/"WorkerService.request");
 }
 
-WorkerService::~WorkerService() {
+WorkerService::~WorkerService() { stop_polling(); }
+
+void WorkerService::stop_polling() {
   begin_shutdown();
   if (polling_thread_ && polling_thread_->joinable()) {
     polling_thread_->join();
@@ -362,16 +363,20 @@ void WorkerService::create_polling_shm_thread(
     std::unique_ptr<SharedMemoryTransport> output_shm_manager) {
   CHECK(!polling_thread_) << "SHM polling thread has already been created.";
   input_shm_manager_ = std::move(input_shm_manager);
+  polling_thread_ = std::make_unique<std::thread>(
+      [this, output = std::move(output_shm_manager)]() mutable {
+        poll_model_shm(std::move(output));
+      });
+}
+
+void WorkerService::poll_model_shm(
+    std::unique_ptr<SharedMemoryTransport> output_shm_manager) {
   if (options_.backend() == "llm") {
-    polling_thread_ = std::make_unique<std::thread>(
-        &WorkerService::poll_llm_shm, this, std::move(output_shm_manager));
+    poll_llm_shm(std::move(output_shm_manager));
   } else if (options_.backend() == "vlm") {
-    polling_thread_ = std::make_unique<std::thread>(
-        &WorkerService::poll_vlm_shm, this, std::move(output_shm_manager));
+    poll_vlm_shm(std::move(output_shm_manager));
   } else {
-    CHECK_EQ(options_.backend(), "dit") << "Unsupported worker backend";
-    polling_thread_ = std::make_unique<std::thread>(
-        &WorkerService::poll_dit_shm, this, std::move(output_shm_manager));
+    LOG(FATAL) << "Unsupported worker backend: " << options_.backend();
   }
 }
 
@@ -802,87 +807,6 @@ void WorkerService::GetLastVLMStepResult(
                                 ->response_attachment())) {
       controller->SetFailed("Failed to serialize VLM last-step output");
     }
-  });
-}
-
-void WorkerService::step_dit_model(const DiTForwardInput& input,
-                                   ForwardOutput& cpu_output) {
-  auto result = std::move(worker_->step_async(input)).get();
-  if (!result.has_value()) {
-    return;
-  }
-  const auto& output = result->dit_forward_output;
-  c10::StreamGuard stream_guard = stream_->set_stream_guard();
-  if (result->ready_event != nullptr) {
-    CHECK(stream_->wait_event(result->ready_event))
-        << "wait DiT output ready event failed";
-  }
-  auto& tensors = cpu_output.dit_forward_output.tensors;
-  tensors.reserve(output.tensors.size());
-  for (const torch::Tensor& tensor : output.tensors) {
-    tensors.emplace_back(safe_to(tensor, torch::kCPU, /*non_blocking=*/true));
-  }
-  auto& audio_tensors = cpu_output.dit_forward_output.audio_tensors;
-  audio_tensors.reserve(output.audio_tensors.size());
-  for (const torch::Tensor& tensor : output.audio_tensors) {
-    audio_tensors.emplace_back(
-        safe_to(tensor, torch::kCPU, /*non_blocking=*/true));
-  }
-  stream_->synchronize();
-}
-
-void WorkerService::poll_dit_shm(
-    std::unique_ptr<SharedMemoryTransport> output_shm_manager) {
-  device_.set_device();
-
-  while (true) {
-    DiTForwardInput input;
-    if (!input_shm_manager_->input_read(input)) {
-      break;
-    }
-    Timer timer;
-    ForwardOutput cpu_output;
-    step_dit_model(input, cpu_output);
-    const bool write_ok =
-        output_shm_manager->dit_output_write(cpu_output.dit_forward_output);
-    CHECK(write_ok) << "dit worker output shared memory write failed";
-    COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
-  }
-}
-
-void WorkerService::ExecuteDITModel(
-    ::google::protobuf::RpcController* controller,
-    const proto::DITForwardRequest* request,
-    proto::DITForwardResponse* response,
-    ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, request, response, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    if (!initialized_) {
-      controller->SetFailed("Worker is not initialized");
-      return;
-    }
-    if (options_.backend() != "dit") {
-      controller->SetFailed("DIT RPC does not match the configured backend");
-      return;
-    }
-    Timer timer;
-    if (!request->has_packed_input()) {
-      controller->SetFailed("DIT requires a packed input payload");
-      return;
-    }
-    DiTForwardInput input;
-    // The native reader checks schema, layout, and domain before preparation.
-    if (!input.from_packed_proto(request->packed_input())) {
-      controller->SetFailed("Invalid DIT input domain, schema, or layout");
-      return;
-    }
-    ForwardOutput cpu_output;
-    step_dit_model(input, cpu_output);
-    if (!encode_dit_output(cpu_output, response)) {
-      controller->SetFailed("Failed to serialize DIT model output");
-      return;
-    }
-    COUNTER_ADD(worker_service_latency_seconds, timer.elapsed_seconds());
   });
 }
 

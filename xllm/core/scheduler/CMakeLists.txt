@@ -11,7 +11,6 @@ cc_library(
     continuous_scheduler.h
     request_output_dispatcher.h
     scheduler.h
-    dit_scheduler.h
     request_priority_queue.h
     scheduler_metrics.h
     scheduler_notifier.h
@@ -24,7 +23,6 @@ cc_library(
     continuous_scheduler.cpp
     scheduler_metrics.cpp
     request_output_dispatcher.cpp
-    dit_scheduler.cpp
     kv_cache_prefetcher.cpp
   DEPS
     :util
@@ -45,8 +43,6 @@ cc_library(
     scheduler_factory
   HDRS
     scheduler_factory.h
-  SRCS
-    scheduler_factory.cpp
   DEPS
     :scheduler
     :disaggregation

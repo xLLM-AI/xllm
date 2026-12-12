@@ -46,13 +46,13 @@ limitations under the License.
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/platform/platform.h"
+#include "core/runtime/backend_registry.h"
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
 #include "core/platform/numa_utils.h"
 #endif
 #include "core/kv_cache/storage/kv_cache.h"
 #include "framework/model/model_params.h"
 #include "framework/parallel_state/collective_communicator.h"
-#include "framework/parallel_state/dit_collective_communicator.h"
 #include "framework/parallel_state/mapping_npu.h"
 #include "framework/state_dict/state_dict.h"
 #include "runtime/forward_params.h"
@@ -120,7 +120,11 @@ void WorkerServer::create_server(const runtime::Options& options,
 #endif
 
   const int32_t global_rank = startup_parallel_args.rank();
-  auto worker_service = std::make_shared<WorkerService>(options, device);
+  const ApplicationBackend* backend =
+      find_application_backend(options.backend());
+  auto worker_service = backend != nullptr
+                            ? backend->create_worker_service(options, device)
+                            : std::make_shared<WorkerService>(options, device);
 
   std::string addr = net::get_route_ip(master_node_addr);
   if (addr.empty()) {
@@ -164,17 +168,8 @@ void WorkerServer::create_server(const runtime::Options& options,
 
   const ParallelArgs* parallel_args = nullptr;
   std::unique_ptr<CollectiveCommunicatorBase> comm;
-  if (worker_type == WorkerType::DIT) {
-    auto dit_comm = std::make_unique<DiTCollectiveCommunicator>(
-        global_rank,
-        startup_parallel_args.world_size(),
-        options.dp_size(),
-        options.tp_size(),
-        options.sp_size(),
-        options.cfg_size(),
-        options.vae_size(),
-        options.text_encoder_tp_size());
-    comm = std::move(dit_comm);
+  if (backend != nullptr) {
+    comm = backend->create_communicator(startup_parallel_args, options);
   } else {
     auto common_comm = std::make_unique<CollectiveCommunicator>(
         global_rank,

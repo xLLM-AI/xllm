@@ -13,17 +13,22 @@
 
 """Build command boundaries without compiling native dependencies."""
 
+import importlib.util
 import os
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
+import zipfile
 from contextlib import ExitStack
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from unittest import mock
 
 from setuptools import Command, Distribution
 
+from scripts.build_support.install import bdist_wheel
 from scripts.build_support.utils import load_setup_module as _load_setup_module
 
 
@@ -51,6 +56,15 @@ class BuildCommandsTest(unittest.TestCase):
         self._stack.enter_context(mock.patch.object(self.setup.TestUT, "run_ctest"))
         self.ext = self.setup.CMakeExtension("xllm", "xllm/")
         self.env = {"PATH": "/toolchain/bin", "CCACHE_BASEDIR": str(self.root)}
+        # Editable installs place the SDK beside the importable package, outside site-packages.
+        self.kernel = self.root / "editable/python/xllm_kernel"
+        self.kernel_config = self.kernel / "lib/cmake/XLLMKernel/XLLMKernelConfig.cmake"
+        self.kernel_config.parent.mkdir(parents=True)
+        self.kernel_config.write_text("# Installed kernel SDK\n", encoding="utf-8")
+        (self.kernel / "__init__.py").write_text(
+            "raise RuntimeError('SDK discovery must not initialize device bindings')\n", encoding="utf-8"
+        )
+        self._stack.enter_context(mock.patch.object(sys, "path", [str(self.kernel.parent), *sys.path]))
 
     def _command(self, command_type: type[Command], device: str = "npu") -> Command:
         command = command_type(Distribution({"ext_modules": [self.ext]}))
@@ -62,6 +76,37 @@ class BuildCommandsTest(unittest.TestCase):
     def _build_targets(self, command: Command) -> None:
         command.build_cmake_targets(self.ext, [], ["--config", "Release", "-j8"], self.env, str(self.extdir))
 
+    def _diffusion_setup(self) -> ModuleType:
+        path = Path(__file__).resolve().parents[2] / "xllm-diffusion/setup.py"
+        spec = importlib.util.spec_from_file_location("diffusion_setup", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_diffusion_build_consumes_installed_sdks_without_rebuilding_dependencies(self) -> None:
+        module = self._diffusion_setup()
+        sdk = self.root / "installed_runtime"
+        extension = module.DiffusionExtension(sdk, self.kernel, "npu", True)
+        command = module.DiffusionBuild(Distribution({"ext_modules": [extension]}))
+        command.build_lib = str(self.root / "diffusion/lib")
+        output = Path(command.get_ext_fullpath(extension.path)).resolve().parent
+        with (
+            mock.patch("scripts.build_support.env.set_npu_envs"),
+            mock.patch(
+                "importlib.metadata.distribution",
+                return_value=SimpleNamespace(locate_file=lambda name: self.root / name),
+            ),
+            mock.patch.dict(os.environ, {"MAX_JOBS": "2"}, clear=True),
+            mock.patch.object(module.subprocess, "run") as run,
+        ):
+            command.build_extension(extension)
+        configure, build, install = run.call_args_list
+        self.assertEqual(configure.args[0][:3], ["cmake", "-S", str(Path(module.__file__).parent)])
+        self.assertIn(f"-DXLLM_DIR={sdk / 'lib/cmake/XLLM'}", configure.args[0])
+        self.assertIn(f"-DXLLMKernel_DIR={self.kernel / 'lib/cmake/XLLMKernel'}", configure.args[0])
+        self.assertEqual(build.args[0][-3:], ["--target", "xllm_diffusion", "spawn_worker"])
+        self.assertEqual(install.args[0][-2:], ["--prefix", str(output)])
+
     def test_product_build_excludes_tests_and_shares_one_build_invocation(self) -> None:
         command = self._command(self.setup.ExtBuild)
         for export in (True, False):
@@ -69,8 +114,7 @@ class BuildCommandsTest(unittest.TestCase):
                 stack.enter_context(mock.patch.object(self.setup, "BUILD_EXPORT", export))
                 for stage in (
                     "_stage_native_sdk",
-                    "_stage_triton_npu_runtime_binaries",
-                    "_stage_mooncake_runtime_binaries",
+                    "_stage_mooncake_liburing",
                     "_stage_mlu_triton_kernels",
                     "_stage_triton_compiler_package",
                     "_stage_auto_tuning_config",
@@ -112,7 +156,6 @@ class BuildCommandsTest(unittest.TestCase):
                     mock.patch.dict(os.environ, {"MAX_JOBS": "8", **override}, clear=True),
                     mock.patch.object(command, "get_ext_fullpath", return_value=str(self.extdir / "xllm")),
                     mock.patch.object(self.setup, "set_npu_envs"),
-                    mock.patch.object(self.setup, "_maybe_compile_tilelang_kernels"),
                     mock.patch.object(self.setup, "get_cxx_abi", return_value=True),
                     mock.patch.object(self.setup, "configure_ccache"),
                     mock.patch.object(self.setup.subprocess, "check_call"),
@@ -122,53 +165,92 @@ class BuildCommandsTest(unittest.TestCase):
                 self.assertEqual(build.call_args.args[3].get("OPS_CPU_NUMBER"), expected)
                 self.assertIn("-j8", build.call_args.args[2])
 
-    def test_python_binding_is_ready_before_each_npu_target_path(self) -> None:
+    def test_native_build_consumes_kernel_sdk_for_every_target_path(self) -> None:
         for command_type in (self.setup.ExtBuild, self.setup.ExtBuildSingleTest, self.setup.TestUT):
-            for device, fails in (("npu", False), ("npu", True), ("cuda", False)):
-                with self.subTest(command=command_type.__name__, device=device, fails=fails):
+            for device in ("npu", "cuda"):
+                with self.subTest(command=command_type.__name__, device=device):
                     command = self._command(command_type, device)
-                    command.build_temp = str(self.cmake_dir)
-                    command.test_name = "glm5_next_moe_test"
-                    calls = mock.Mock()
-                    if fails:
-                        calls.native.side_effect = subprocess.CalledProcessError(1, "kernel build")
+                    command.build_temp = str(self.root / "temp")
                     with (
                         mock.patch.dict(os.environ, {"MAX_JOBS": "2"}, clear=True),
                         mock.patch.object(command, "get_ext_fullpath", return_value=str(self.extdir / "xllm")),
-                        mock.patch.object(
-                            self.setup,
-                            "set_npu_envs",
-                            side_effect=lambda: os.environ.update(NPU_HOME_PATH="/host/cann"),
-                        ),
+                        mock.patch.object(self.setup, "set_npu_envs"),
                         mock.patch.object(self.setup, "set_cuda_envs"),
-                        mock.patch.object(self.setup, "_maybe_compile_tilelang_kernels"),
                         mock.patch.object(self.setup, "get_cxx_abi", return_value=True),
                         mock.patch.object(self.setup, "configure_ccache"),
-                        mock.patch.object(self.setup.subprocess, "check_call", calls.native),
-                        mock.patch.object(command, "build_cmake_targets", calls.targets),
+                        mock.patch.object(self.setup.subprocess, "check_call") as child,
+                        mock.patch.object(command, "build_cmake_targets") as targets,
                     ):
-                        if fails:
-                            with self.assertRaises(subprocess.CalledProcessError):
-                                command.build_extension(self.ext)
-                        else:
-                            command.build_extension(self.ext)
+                        command.build_extension(self.ext)
+                    child.assert_not_called()
+                    targets.assert_called_once()
+                    self.assertIn(f"-DXLLMKernel_DIR={self.kernel / 'lib/cmake/XLLMKernel'}", targets.call_args.args[1])
 
-                    if device != "npu":
-                        calls.native.assert_not_called()
-                        calls.targets.assert_called_once()
-                        continue
-                    calls.native.assert_called_once()
-                    native = calls.native.call_args
-                    self.assertEqual(native.args[0][:4], [sys.executable, "setup.py", "build_ext", "--inplace"])
-                    self.assertEqual(native.kwargs["cwd"], str(self.root / "xllm-kernel"))
-                    self.assertEqual(native.kwargs["env"]["NPU_HOME_PATH"], "/host/cann")
-                    if fails:
-                        calls.targets.assert_not_called()
-                    else:
-                        calls.targets.assert_called_once()
-                        self.assertEqual([call[0] for call in calls.mock_calls], ["native", "targets"])
-                        self.assertEqual(native.args[0][-2:], ["--build-lib", str(self.extdir.parent)])
-                        self.assertEqual(native.kwargs["env"], calls.targets.call_args.args[3])
+    def test_missing_kernel_sdk_fails_before_any_build_command(self) -> None:
+        command = self._command(self.setup.ExtBuild)
+        command.build_temp = str(self.root / "temp")
+        self.kernel_config.unlink()
+        with (
+            mock.patch.object(command, "get_ext_fullpath", return_value=str(self.extdir / "xllm")),
+            mock.patch.object(self.setup.subprocess, "check_call") as child,
+            self.assertRaisesRegex(RuntimeError, "Install xllm-kernel before"),
+        ):
+            command.build_extension(self.ext)
+        child.assert_not_called()
+
+    def test_checkout_without_sdk_stages_a_separate_kernel_wheel(self) -> None:
+        project = self.root / "xllm-kernel"
+        package = project / "xllm_kernel"
+        relative = Path("lib/cmake/XLLMKernel/XLLMKernelConfig.cmake")
+        package.mkdir(parents=True)
+        (package / "__init__.py").touch()
+        (project / "setup.py").write_text(
+            textwrap.dedent(
+                f"""\
+                from pathlib import Path
+                from setuptools import Extension, setup
+                from setuptools.command.build_ext import build_ext
+
+                class BuildKernel(build_ext):
+                    def run(self):
+                        config = Path(self.build_lib) / "xllm_kernel/{relative.as_posix()}"
+                        config.parent.mkdir(parents=True, exist_ok=True)
+                        # Rebuilding the native SDK during wheel installation is a failure.
+                        with config.open("x") as output:
+                            output.write("# local SDK")
+
+                setup(name="xllm-kernel", version="0.1", packages=["xllm_kernel"],
+                      ext_modules=[Extension("xllm_kernel.native", sources=[])],
+                      cmdclass={{"build_ext": BuildKernel}})
+                """
+            ),
+            encoding="utf-8",
+        )
+        command = self._command(self.setup.ExtBuild)
+        command.build_temp = str(self.root / "build/temp")
+        command.distribution.script_args = ["bdist_wheel"]
+        dist = self.root / "dist"
+        command.distribution.get_command_obj("bdist_wheel").dist_dir = str(dist)
+        self.kernel_config.unlink()
+        config = command._kernel_config()
+        self.assertEqual((config / relative.name).read_text(), "# local SDK")
+        self.assertFalse(config.is_relative_to(self.extdir.parent))
+        (wheel,) = dist.glob("*.whl")
+        with zipfile.ZipFile(wheel) as archive:
+            self.assertEqual(archive.read(f"xllm_kernel/{relative}"), b"# local SDK")
+
+    def test_install_uses_only_wheels_from_this_build(self) -> None:
+        dist = self.root / "dist"
+        dist.mkdir()
+        kernel, runtime, stale = (dist / name for name in ("kernel.whl", "runtime.whl", "old.whl"))
+        for wheel in (kernel, runtime, stale):
+            wheel.touch()
+        command = self._command(self.setup.InstallWheel)
+        command.distribution.dist_files = [("bdist_wheel", "", str(wheel)) for wheel in (kernel, runtime)]
+        with mock.patch.object(command, "run_command"), mock.patch.object(subprocess, "check_call") as install:
+            command.run()
+        self.assertEqual(install.call_args.args[0][-2:], [str(kernel), str(runtime)])
+        self.assertNotIn(str(stale), install.call_args.args[0])
 
     def test_test_command_builds_the_test_tree(self) -> None:
         for device, cmake in (("npu", "cmake"), ("maca", "cmake_maca")):
@@ -302,6 +384,44 @@ class BuildCommandsTest(unittest.TestCase):
             distribution.run_commands()
         self.assertEqual(commands, [self.setup.ExtBuild, self.setup.TestUT])
 
+    def test_diffusion_wheel_cleans_only_its_own_test_artifacts(self) -> None:
+        project = self.root / "xllm-diffusion"
+        module = self._diffusion_setup()
+        extension = module.DiffusionExtension(self.root / "installed_runtime", self.kernel, "npu", True)
+        distribution = Distribution({"ext_modules": [extension]})
+        command = module.NativeWheel(distribution)
+        build = module.DiffusionBuild(distribution)
+        build.build_lib = str(project / "build" / "lib")
+        package = Path(build.get_ext_fullpath(extension.path)).parent
+        package.mkdir(parents=True)
+        test_binary = package / "dit_request_test"
+        test_binary.touch()
+        test_library = package / "libnative_library_valid_fixture.so"
+        test_library.touch()
+        runtime_library = package / "libnative_library.so"
+        runtime_library.touch()
+        product_binary = package / "xllm_diffusion"
+        product_binary.touch()
+        sdk_test_helper = package / "lib/cmake/XLLM/cc_test.cmake"
+        sdk_test_helper.parent.mkdir(parents=True)
+        sdk_test_helper.touch()
+        core_test = self.extdir / "batch_test"
+        core_test.touch()
+
+        with (
+            mock.patch.object(command, "get_finalized_command", return_value=build),
+            mock.patch.object(command, "run_command"),
+            mock.patch.object(bdist_wheel, "run"),
+        ):
+            command.run()
+
+        self.assertFalse(test_binary.exists())
+        self.assertFalse(test_library.exists())
+        self.assertTrue(runtime_library.is_file())
+        self.assertTrue(product_binary.is_file())
+        self.assertTrue(sdk_test_helper.is_file())
+        self.assertTrue(core_test.is_file())
+
     def test_wheel_builds_product_without_invoking_tests(self) -> None:
         for device, skip in (
             ("npu", False),
@@ -310,12 +430,14 @@ class BuildCommandsTest(unittest.TestCase):
         ):
             with self.subTest(device=device, skip=skip):
                 command = self._command(self.setup.BuildDistWheel, device)
+                builder = self._command(self.setup.ExtBuild, device)
+                builder.build_lib = str(self.root / "build/lib")
                 with (
                     mock.patch.dict(os.environ, {"SKIP_TEST": "1"} if skip else {}, clear=True),
-                    mock.patch.object(command, "get_finalized_command"),
+                    mock.patch.object(command, "get_finalized_command", return_value=builder),
                     mock.patch.object(command, "run_command") as run,
                     mock.patch.object(self.setup, "get_base_dir", return_value=str(self.root)),
-                    mock.patch.object(self.setup.bdist_wheel, "run"),
+                    mock.patch.object(bdist_wheel, "run"),
                 ):
                     command.run()
                 self.assertEqual(run.call_args_list, [mock.call("build")])

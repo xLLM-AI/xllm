@@ -22,7 +22,6 @@ limitations under the License.
 #include <memory>
 #include <string>
 
-#include "core/distributed_runtime/dit_master.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/vlm_master.h"
 #include "core/framework/config/load_config.h"
@@ -36,10 +35,6 @@ std::unique_ptr<Master> create_master(const std::string& backend,
   }
   if (backend == "vlm") {
     return std::make_unique<VLMMaster>(options);
-  }
-  if (backend == "dit") {
-    LOG(INFO) << "creating dit master";
-    return std::make_unique<DiTMaster>(options);
   }
 
   LOG(FATAL) << "Failed to create master, backend is " << backend;

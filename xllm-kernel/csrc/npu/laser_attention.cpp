@@ -17,9 +17,8 @@ limitations under the License.
 
 #include <torch/library.h>
 
-#include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
-#include "core/kernels/npu/utils.h"
-#include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
+#include "csrc/npu/aclnn/pytorch_npu_helper.hpp"
+#include "csrc/npu/utils.h"
 
 namespace xllm::kernel::npu {
 torch::Tensor laser_attention(const torch::Tensor& q_bnsd,

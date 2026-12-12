@@ -2,6 +2,13 @@ include(cc_library)
 include(cc_binary)
 
 cc_library(
+  NAME backend_registry
+  HDRS backend_registry.h
+  SRCS backend_registry.cpp
+  DEPS torch glog::glog proto::xllm_proto
+)
+
+cc_library(
   NAME
     decode_graph_bucket
   HDRS
@@ -19,7 +26,6 @@ cc_library(
     options.h
     forward_params.h
     forward_runtime_state.h
-    dit_forward_params.h
     executor.h
     json_object_decode_adapter.h
     decode_input_placeholders.h
@@ -30,7 +36,6 @@ cc_library(
     vlm_executor_impl.h
     base_executor_impl.h
     graph_execution_input.h
-    dit_executor.h
     $<$<BOOL:${USE_NPU}>:acl_graph_executor_impl.h>
     $<$<BOOL:${USE_NPU}>:acl_graph_persistent_param.h>
     $<$<BOOL:${USE_MLU}>:mlu_graph_executor_impl.h>
@@ -46,7 +51,6 @@ cc_library(
     worker_residency_state.h
     llm_worker_impl.h
     vlm_worker_impl.h
-    dit_worker_impl.h
     embed_worker_impl.h
     embed_vlm_worker_impl.h
     mm_embed_vlm_worker_impl.h
@@ -71,7 +75,6 @@ cc_library(
     base_executor_impl.cpp
     vlm_executor_impl.cpp
     graph_execution_input.cpp
-    dit_executor.cpp
     $<$<BOOL:${USE_NPU}>:acl_graph_executor_impl.cpp>
     $<$<BOOL:${USE_NPU}>:acl_graph_persistent_param.cpp>
     $<$<BOOL:${USE_MLU}>:mlu_graph_executor_impl.cpp>
@@ -87,12 +90,10 @@ cc_library(
     worker_rendezvous.cpp
     llm_worker_impl.cpp
     vlm_worker_impl.cpp
-    dit_worker_impl.cpp
     embed_worker_impl.cpp
     embed_vlm_worker_impl.cpp
     mm_embed_vlm_worker_impl.cpp
     worker_client.cpp
-    dit_forward_params.cpp
     draft_model_spec_worker_impl.cpp
     speculative_worker_impl.cpp
     mtp_worker_impl.cpp
@@ -103,6 +104,7 @@ cc_library(
     dspark_worker_impl.cpp
   DEPS
     :content_hash
+    :backend_registry
     :decode_graph_bucket
     :suffix_decoding
     torch

@@ -21,7 +21,6 @@ limitations under the License.
 #include <torch/torch.h>
 #include <unistd.h>
 
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -419,14 +418,12 @@ void expect_rpc_rejection(runtime::Options options,
       << controller.ErrorText();
 }
 
-void make_packed_inputs(
-    std::array<proto::PackedForwardInput, 3>& packed_inputs) {
+void make_packed_inputs(std::vector<proto::PackedForwardInput>& packed_inputs) {
   ForwardInput llm_input;
   ForwardInput vlm_input(/*is_multimodal=*/true);
-  DiTForwardInput dit_input;
+  packed_inputs.resize(2);
   ASSERT_TRUE(llm_input.to_packed_proto(&packed_inputs[0]));
   ASSERT_TRUE(vlm_input.to_packed_proto(&packed_inputs[1]));
-  ASSERT_TRUE(dit_input.to_packed_proto(&packed_inputs[2]));
 }
 
 template <typename Request, typename Response>
@@ -449,7 +446,7 @@ void expect_execute_rejections(const std::string& backend,
                        rpc,
                        "input domain, schema, or layout");
 
-  std::array<proto::PackedForwardInput, 3> packed_inputs;
+  std::vector<proto::PackedForwardInput> packed_inputs;
   ASSERT_NO_FATAL_FAILURE(make_packed_inputs(packed_inputs));
   for (size_t index = 0; index < packed_inputs.size(); ++index) {
     if (index == input_index) {
@@ -489,13 +486,6 @@ TEST(WorkerServiceModelRpcTest,
   expect_execute_rejections("vlm",
                             /*input_index=*/1,
                             &WorkerService::ExecuteVLMModel);
-}
-
-TEST(WorkerServiceModelRpcTest,
-     ExecuteDITRejectsInvalidRequestsBeforeExecution) {
-  expect_execute_rejections("dit",
-                            /*input_index=*/2,
-                            &WorkerService::ExecuteDITModel);
 }
 
 template <typename Response>
@@ -615,7 +605,7 @@ TEST_F(WorkerServiceInputLifetimeTest,
 }
 
 TEST(WorkerServiceShutdownTest, JoinsIdleShmPollingThreadForEveryBackend) {
-  for (const std::string& backend : {"llm", "vlm", "dit"}) {
+  for (const std::string& backend : {"llm", "vlm"}) {
     SCOPED_TRACE(backend);
     runtime::Options options;
     options.backend(backend);

@@ -25,8 +25,8 @@ PYTHON_SITE_PACKAGES=$(python3 -c 'import sysconfig; print(sysconfig.get_paths()
 export LD_LIBRARY_PATH="${PYTHON_SITE_PACKAGES}/torch/lib:${PYTHON_SITE_PACKAGES}/torch_npu/lib:${LD_LIBRARY_PATH:-}"
 
 # Use the Triton kernels carried by the installed wheel.
-if [ -d "${PYTHON_SITE_PACKAGES}/xllm/triton_npu/binary" ]; then
-    export TRITON_BINARY_PATH="${TRITON_BINARY_PATH:-${PYTHON_SITE_PACKAGES}/xllm/triton_npu/binary}"
+if [ -d "${PYTHON_SITE_PACKAGES}/xllm_kernel/triton_npu/binary" ]; then
+    export TRITON_BINARY_PATH="${TRITON_BINARY_PATH:-${PYTHON_SITE_PACKAGES}/xllm_kernel/triton_npu/binary}"
 fi
 
 exec "$@"

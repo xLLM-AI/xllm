@@ -43,6 +43,7 @@ cc_library(
     generation_master.h
     control_service_impl.h
     call.h
+    request_dispatch.h
     request_id.h
     chat_json_parser.h
     chat_request_decoder.h
@@ -57,9 +58,6 @@ cc_library(
     anthropic_stream_utils.h
     sample_service_impl.h
     embedding_service_impl.h
-    audio_generation_service_impl.h
-    image_generation_service_impl.h
-    video_generation_service_impl.h
     rerank_service_impl.h
     qwen3_rerank_service_impl.h
     non_stream_call.h
@@ -91,9 +89,6 @@ cc_library(
     anthropic_stream_utils.cpp
     sample_service_impl.cpp
     embedding_service_impl.cpp
-    audio_generation_service_impl.cpp
-    image_generation_service_impl.cpp
-    video_generation_service_impl.cpp
     models_service_impl.cpp
     rerank_service_impl.cpp
     multipart_form_data.cpp
