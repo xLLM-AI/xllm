@@ -45,6 +45,13 @@ def _load_kernel_package() -> ModuleType:
     return importlib.import_module("xllm_kernel")
 
 
+def configure_dit_laser_ops() -> None:
+    _load_kernel_package()
+    from xllm_kernel.ops.attention.laser import configure_npu_laser_ops
+
+    configure_npu_laser_ops()
+
+
 def initialize_runtime() -> None:
     """Initialize and publish the active platform's Python kernel package."""
 
