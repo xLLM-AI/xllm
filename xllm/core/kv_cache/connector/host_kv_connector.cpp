@@ -1027,7 +1027,7 @@ void HostKVConnector::save(Sequence* sequence, bool defer_checkpoint) {
     for (size_t i = 0; i < comparable_blocks; ++i) {
       Block& hbm_block = (*hbm_blocks)[i];
       Block& host_block = (*host_blocks)[i];
-      if (hbm_block.ref_count() != expected_hbm_refs ||
+      if (hbm_block.unpinned_ref_count() != expected_hbm_refs ||
           host_block.ref_count() != 1) {
         continue;
       }
