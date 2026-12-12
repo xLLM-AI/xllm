@@ -24,6 +24,7 @@ class PDService : public proto::DisaggPDService {
  public:
   explicit PDService(PDScheduler& scheduler,
                      PDServiceOptions response_options = {});
+  ~PDService() override = default;
 
   // for decode recv prefill request
   void AddNewRequests(::google::protobuf::RpcController* controller,

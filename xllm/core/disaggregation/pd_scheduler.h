@@ -15,7 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -46,43 +45,9 @@ inline constexpr int32_t kDecodeAddNewPromptTooLongStatusCode = 413;
 
 bool is_permanent_rejection(int32_t status_code);
 
-class PDScheduler : public ContinuousScheduler<> {
+class PDScheduler : public ContinuousScheduler {
  public:
-  template <typename TargetEngine>
-    requires requires(TargetEngine* engine, BatchGroup& batch) {
-      static_cast<Engine*>(engine);
-      { engine->step(batch) } -> std::same_as<ForwardOutput>;
-      {
-        engine->collect_step_outputs(batch)
-      } -> std::same_as<std::vector<RawForwardOutput>>;
-    }
-  PDScheduler(
-      TargetEngine* engine,
-      const Options& options,
-      std::shared_ptr<DistributedWorkerManager> distributed_worker_manager,
-      std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator,
-      std::shared_ptr<KVTransferCoordinator> kv_transfer_coordinator,
-      PDServiceOptions response_options)
-      : PDScheduler(engine,
-                    options,
-                    std::move(distributed_worker_manager),
-                    std::move(model_residency_coordinator),
-                    std::move(kv_transfer_coordinator)) {
-    dispatch_thread_ =
-        std::make_unique<std::thread>(&PDScheduler::dispatch_requests, this);
-    server_name_.append(std::to_string(options_.server_idx()));
-    rpc_server_thread_ = std::make_unique<std::thread>(
-        [this, response_options = std::move(response_options)]() mutable {
-          start_rpc_server(std::move(response_options));
-        });
-    initialize_rpc_server();
-    register_instance_info();
-    if (!options_.disable_ttft_profiling() &&
-        options_.instance_role() == InstanceRole::MIX) {
-      profile_ttft();
-      profile_tpot();
-    }
-  }
+  void start_runtime(PDServiceOptions response_options);
 
   ~PDScheduler() override;
 
@@ -159,33 +124,31 @@ class PDScheduler : public ContinuousScheduler<> {
                        const int32_t dp_size,
                        const int32_t src_kv_split_size);
 
- protected:
-  friend class PDServiceImpl;
-
-  template <typename TargetEngine>
-    requires requires(TargetEngine* engine, BatchGroup& batch) {
-      static_cast<Engine*>(engine);
-      { engine->step(batch) } -> std::same_as<ForwardOutput>;
-      {
-        engine->collect_step_outputs(batch)
-      } -> std::same_as<std::vector<RawForwardOutput>>;
-    }
   PDScheduler(
-      TargetEngine* engine,
+      KVCacheManager* kv_cache_manager,
+      const ModelArgs* model_args,
+      const Tokenizer* tokenizer,
+      SchedulerCallbacks callbacks,
       const Options& options,
       std::shared_ptr<DistributedWorkerManager> distributed_worker_manager =
           nullptr,
       std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator =
           nullptr,
       std::shared_ptr<KVTransferCoordinator> kv_transfer_coordinator = nullptr)
-      : ContinuousScheduler<>(engine,
-                              options,
-                              std::move(model_residency_coordinator),
-                              std::move(distributed_worker_manager)),
+      : ContinuousScheduler(kv_cache_manager,
+                            model_args,
+                            tokenizer,
+                            std::move(callbacks),
+                            options,
+                            std::move(model_residency_coordinator),
+                            std::move(distributed_worker_manager)),
         pd_connector_(PDConnector::create(*scheduler_tasks_,
                                           kv_cache_manager_,
                                           std::move(kv_transfer_coordinator))),
         server_name_("PDServer") {}
+
+ protected:
+  friend class PDServiceImpl;
 
   BatchGroup prepare_batch() override;
   void release_failed_request(const std::shared_ptr<Request>& request) override;

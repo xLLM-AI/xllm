@@ -20,7 +20,6 @@ limitations under the License.
 #include <folly/futures/Future.h>
 
 #include <atomic>
-#include <concepts>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -35,7 +34,6 @@ limitations under the License.
 #include "core/common/macros.h"
 #include "core/common/prefill_policy.h"
 #include "core/common/types.h"
-#include "core/distributed_runtime/engine.h"
 #include "core/distributed_runtime/xservice_client.h"
 #include "core/framework/batch/batch_factory.h"
 #include "core/framework/batch/batch_group.h"
@@ -44,15 +42,16 @@ limitations under the License.
 #include "core/framework/request/sequence.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/scheduler/kv_cache_prefetcher.h"
-#include "core/scheduler/profile/profile_manager.h"
 #include "core/scheduler/request_output_dispatcher.h"
 #include "core/scheduler/request_priority_queue.h"
 #include "core/scheduler/scheduler.h"
+#include "core/scheduler/scheduler_callbacks.h"
 #include "core/scheduler/scheduler_metrics.h"
 #include "core/scheduler/scheduler_notifier.h"
 
 namespace xllm {
 class DistributedWorkerManager;
+class ProfileManager;
 class RequestPriorityQueue;
 class SchedulerPolicy;
 class ModelResidencyCoordinator;
@@ -87,13 +86,15 @@ struct BatchMode {
   std::string priority_strategy = "fcfs";
 };
 
-class ContinuousSchedulerBase : public Scheduler {
+class ContinuousScheduler : public Scheduler {
  public:
   using Options = SchedulerOptions;
-  using StepCallback = std::function<ForwardOutput(BatchGroup&)>;
-  using ResultCallback = std::function<void(BatchGroup&)>;
 
-  ~ContinuousSchedulerBase() override;
+  ~ContinuousScheduler() override;
+
+  KVCacheManager* kv_cache_manager() const { return kv_cache_manager_; }
+  const Tokenizer* tokenizer() const { return tokenizer_; }
+  const ModelArgs* model_args() const { return model_args_; }
 
   bool add_request(std::shared_ptr<Request>& request) override;
 
@@ -131,17 +132,18 @@ class ContinuousSchedulerBase : public Scheduler {
 
   const InstanceInfo& get_instance_info() override { return instance_info_; }
 
- protected:
-  ContinuousSchedulerBase(
-      Engine* engine,
+  ContinuousScheduler(
+      KVCacheManager* kv_cache_manager,
+      const ModelArgs* model_args,
+      const Tokenizer* tokenizer,
+      SchedulerCallbacks callbacks,
       const Options& options,
-      StepCallback step_callback,
-      ResultCallback result_callback,
       std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator =
           nullptr,
       std::shared_ptr<DistributedWorkerManager> distributed_worker_manager =
           nullptr);
 
+ protected:
   void populate_heartbeat_request(
       xllm_service::proto::HeartbeatRequest& request,
       bool include_virtual_memory_info);
@@ -173,15 +175,14 @@ class ContinuousSchedulerBase : public Scheduler {
   // Policy object that encapsulates all batch-assembly logic.
   std::unique_ptr<SchedulerPolicy> policy_;
 
-  // the engine to run the batch
-  Engine* resource_engine_;
-  std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
-  std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator_;
-
-  StepCallback step_callback_;
-  ResultCallback result_callback_;
+  const ModelArgs* model_args_;
+  const Tokenizer* tokenizer_;
+  SchedulerCallbacks callbacks_;
 
   KVCacheManager* kv_cache_manager_;
+
+  std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
+  std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator_;
 
   std::shared_ptr<SchedulerNotifier> notifier_;
   std::shared_ptr<SchedulerTaskQueue> scheduler_tasks_;
@@ -245,9 +246,6 @@ class ContinuousSchedulerBase : public Scheduler {
   // build a batch of requests from the priority queue
   virtual BatchGroup prepare_batch();
 
-  // tokenizer
-  std::unique_ptr<Tokenizer> tokenizer_;
-
   XServiceClient* xservice_client_ = nullptr;
   XServiceClient::HeartbeatCallbackRegistration
       heartbeat_callback_registration_ = 0;
@@ -277,77 +275,11 @@ class ContinuousSchedulerBase : public Scheduler {
 
   void complete_pending_step();
   void drain_pending_forward();
-
   void refresh_sequences_from_requests(
       const std::vector<std::shared_ptr<Request>>& requests,
       std::vector<Sequence*>& sequences) const;
 
   void create_queues(const Options& options);
-};
-
-template <typename EngineType = Engine>
-  requires std::derived_from<EngineType, Engine>
-class ContinuousScheduler : public ContinuousSchedulerBase {
- public:
-  using Options = SchedulerOptions;
-
-  ContinuousScheduler(
-      EngineType* engine,
-      const Options& options,
-      std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator =
-          nullptr,
-      std::shared_ptr<DistributedWorkerManager> distributed_worker_manager =
-          nullptr)
-    requires requires(EngineType* typed_engine, BatchGroup& batch) {
-      { typed_engine->step(batch) } -> std::same_as<ForwardOutput>;
-      {
-        typed_engine->collect_step_outputs(batch)
-      } -> std::same_as<std::vector<RawForwardOutput>>;
-    }
-      : ContinuousSchedulerBase(
-            engine,
-            options,
-            [engine](BatchGroup& batch) { return engine->step(batch); },
-            [engine](BatchGroup& batch) {
-              batch.apply_outputs(engine->collect_step_outputs(batch),
-                                  BatchOutputAction::COMMIT_PENDING);
-            },
-            std::move(model_residency_coordinator),
-            std::move(distributed_worker_manager)),
-        engine_(engine) {}
-
-  template <typename TargetEngine>
-    requires std::same_as<EngineType, Engine> &&
-                 requires(TargetEngine* typed_engine, BatchGroup& batch) {
-                   static_cast<Engine*>(typed_engine);
-                   { typed_engine->step(batch) } -> std::same_as<ForwardOutput>;
-                   {
-                     typed_engine->collect_step_outputs(batch)
-                   } -> std::same_as<std::vector<RawForwardOutput>>;
-                 }
-  ContinuousScheduler(
-      TargetEngine* engine,
-      const Options& options,
-      std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator =
-          nullptr,
-      std::shared_ptr<DistributedWorkerManager> distributed_worker_manager =
-          nullptr)
-      : ContinuousSchedulerBase(
-            static_cast<Engine*>(engine),
-            options,
-            [engine](BatchGroup& batch) { return engine->step(batch); },
-            [engine](BatchGroup& batch) {
-              batch.apply_outputs(engine->collect_step_outputs(batch),
-                                  BatchOutputAction::COMMIT_PENDING);
-            },
-            std::move(model_residency_coordinator),
-            std::move(distributed_worker_manager)),
-        engine_(static_cast<Engine*>(engine)) {}
-
-  ~ContinuousScheduler() override = default;
-
- protected:
-  EngineType* engine_;
 };
 
 }  // namespace xllm

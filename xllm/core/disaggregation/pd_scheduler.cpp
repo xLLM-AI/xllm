@@ -21,6 +21,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <queue>
 #include <vector>
@@ -30,11 +31,12 @@ limitations under the License.
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/model/model_args.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/transfer/pd_topology_guard.h"
+#include "core/scheduler/profile/profile_manager.h"
 #include "core/util/scope_guard.h"
 #include "disagg_pd.pb.h"
-#include "distributed_runtime/engine.h"
 #include "distributed_runtime/xservice_client.h"
 #include "framework/request/request.h"
 #include "framework/request/request_state.h"
@@ -197,7 +199,7 @@ void PDScheduler::register_instance_info() {
 void PDScheduler::profile_ttft() {
   LOG(INFO) << "Start profiling TTFT.";
   // get the maximum prefill token length
-  auto& model_args = engine_->model_args();
+  auto& model_args = *model_args_;
   int32_t max_context_len = model_args.max_position_embeddings();
   if (!options_.enable_chunked_prefill()) {
     max_context_len =
@@ -219,14 +221,15 @@ void PDScheduler::profile_ttft() {
 void PDScheduler::profile_tpot() {
   LOG(INFO) << "Start profiling TPOT.";
   // get the maximum token length
-  auto& model_args = engine_->model_args();
+  auto& model_args = *model_args_;
   int32_t max_context_len = model_args.max_position_embeddings();
   if (!options_.enable_chunked_prefill()) {
     max_context_len =
         std::min(max_context_len, options_.max_tokens_per_batch());
   }
 
-  const size_t resource_capacity = kv_cache_manager_->admission_capacity(0);
+  const size_t resource_capacity =
+      kv_cache_manager_->admission_capacity(/*dp_rank=*/0);
   int32_t block_size = kv_cache_manager_->block_size();
   int32_t max_seqs_per_batch = options_.max_seqs_per_batch();
   const size_t request_units = kv_cache_manager_->sequence_resource_units(
@@ -270,7 +273,7 @@ void PDScheduler::start_rpc_server(PDServiceOptions response_options) {
 }
 
 BatchGroup PDScheduler::prepare_batch() {
-  auto batches = ContinuousSchedulerBase::prepare_batch();
+  auto batches = ContinuousScheduler::prepare_batch();
   if (options_.instance_role() == InstanceRole::DECODE ||
       options_.kv_cache_transfer_mode() != "PUSH") {
     return batches;
@@ -280,7 +283,7 @@ BatchGroup PDScheduler::prepare_batch() {
 }
 
 void PDScheduler::step(const absl::Duration& timeout) {
-  ContinuousSchedulerBase::step(timeout);
+  ContinuousScheduler::step(timeout);
   scheduler_tasks_->run_ready();
   // Send first generation token to decode instance.
   // Always check (not gated on last_step_prefill_) because chunked prefill
@@ -293,7 +296,7 @@ void PDScheduler::step(const absl::Duration& timeout) {
 }
 
 size_t PDScheduler::num_queued_requests() const {
-  return ContinuousSchedulerBase::num_queued_requests() +
+  return ContinuousScheduler::num_queued_requests() +
          pending_dispatch_requests_;
 }
 
@@ -319,7 +322,7 @@ bool PDScheduler::enqueue_dispatched_request(std::shared_ptr<Request> request) {
   {
     std::lock_guard<std::mutex> lock(request_admission_mutex_);
     CHECK_GT(pending_dispatch_requests_, 0u);
-    queued = ContinuousSchedulerBase::enqueue_ready_request(request);
+    queued = ContinuousScheduler::enqueue_ready_request(request);
     --pending_dispatch_requests_;
   }
   if (!queued) {
@@ -496,7 +499,7 @@ void PDScheduler::prefill_send_first_generation() {
               *request,
               instance_info_,
               options_.kv_cache_transfer_mode(),
-              has_linear_attention_layers(engine_->model_args()),
+              has_linear_attention_layers(*model_args_),
               options_.num_speculative_tokens() > 0 &&
                   SpeculativeConfig::is_eagle_family(
                       options_.speculative_algorithm()));
@@ -686,6 +689,23 @@ PDConnector::Allocation PDScheduler::reserve_decode_destination(
                "Decode cache admission threshold reached"});
   }
   return pd_connector_->reserve_destination(request);
+}
+
+void PDScheduler::start_runtime(PDServiceOptions response_options) {
+  dispatch_thread_ =
+      std::make_unique<std::thread>(&PDScheduler::dispatch_requests, this);
+  server_name_.append(std::to_string(options_.server_idx()));
+  rpc_server_thread_ = std::make_unique<std::thread>(
+      [this, response_options = std::move(response_options)]() mutable {
+        start_rpc_server(std::move(response_options));
+      });
+  initialize_rpc_server();
+  register_instance_info();
+  if (!options_.disable_ttft_profiling() &&
+      options_.instance_role() == InstanceRole::MIX) {
+    profile_ttft();
+    profile_tpot();
+  }
 }
 
 bool PDScheduler::exceeds_decode_capacity(Sequence* sequence) const {

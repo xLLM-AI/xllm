@@ -32,10 +32,10 @@
 #include "core/framework/config/speculative_config.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/scheduler/dit_scheduler.h"
+#include "core/scheduler/fake_scheduling_engine_test_utils.h"
 #include "core/scheduler/request_output_dispatcher.h"
 #include "core/scheduler/scheduler_notifier_test_peer.h"
 #include "core/util/tensor_helper.h"
-#include "distributed_runtime/engine.h"
 #include "scheduler_factory.h"
 #include "util/utils.h"
 
@@ -138,27 +138,6 @@ class ControllableKVCacheManager final : public KVCacheManager {
       pending_;
 };
 
-class FakeTokenizer : public Tokenizer {
- public:
-  bool encode(const std::string_view& text,
-              std::vector<int32_t>* ids,
-              bool add_special_tokens = true) const {
-    NOT_IMPLEMENTED();
-  }
-  std::string decode(const Slice<int32_t>& ids,
-                     bool skip_special_tokens) const {
-    return "";
-  }
-  std::optional<int32_t> token_to_id(const std::string_view& token) const {
-    NOT_IMPLEMENTED();
-  }
-  std::string id_to_token(int32_t id) const { NOT_IMPLEMENTED(); }
-  size_t vocab_size() const { NOT_IMPLEMENTED(); }
-  std::unique_ptr<Tokenizer> clone() const {
-    return std::make_unique<FakeTokenizer>();
-  }
-};
-
 class ResponseGate final {
  public:
   void wait_until_released() {
@@ -237,7 +216,7 @@ class SpeculativeStatsLogCapture final : public google::LogSink {
   std::string messages_;
 };
 
-class FakeEngine : public Engine {
+class FakeEngine : public FakeSchedulingEngine {
  public:
   FakeEngine(int32_t num_blocks,
              int32_t block_size,
@@ -257,56 +236,46 @@ class FakeEngine : public Engine {
       opt.linear_state_num_slots_ = num_blocks + 2;
     }
     opt.enable_prefix_cache(enable_prefix_cache);
-    fake_tokenizer_ = std::make_unique<FakeTokenizer>();
-    fake_block_manager_ = std::make_unique<ControllableKVCacheManager>(opt);
+    auto pool = std::make_unique<ControllableKVCacheManager>(opt);
+    controllable_pool_ = pool.get();
+    block_manager_ = std::move(pool);
   }
-  virtual ForwardOutput step(BatchGroup& /*batch*/) { return {}; }
-  virtual std::vector<RawForwardOutput> collect_step_outputs(
-      const BatchGroup& batch) {
+
+  std::vector<RawForwardOutput> collect_step_outputs(
+      const BatchGroup& batch) override {
     return std::vector<RawForwardOutput>(batch.size());
   }
-  const Tokenizer* tokenizer() const { return fake_tokenizer_.get(); }
-  KVCacheManager* kv_cache_manager() const override {
-    return fake_block_manager_.get();
-  }
-  const ModelArgs& model_args() const { return model_args_; }
-  const TokenizerArgs& tokenizer_args() const { NOT_IMPLEMENTED(); }
-  bool init() override { return true; }
 
   void set_prefetch_ready(bool ready) {
-    fake_block_manager_->set_prefetch_ready(ready);
+    controllable_pool_->set_prefetch_ready(ready);
   }
 
   void set_pending_async_release(bool pending) {
-    fake_block_manager_->set_pending_async_release(pending);
+    controllable_pool_->set_pending_async_release(pending);
   }
 
   void set_uses_virtual_memory(bool enabled) {
-    fake_block_manager_->set_uses_virtual_memory(enabled);
+    controllable_pool_->set_uses_virtual_memory(enabled);
   }
 
   void set_storage_prefetch_enabled(bool enabled) {
-    fake_block_manager_->set_storage_prefetch_enabled(enabled);
+    controllable_pool_->set_storage_prefetch_enabled(enabled);
   }
 
   void set_host_cache_enabled(bool enabled) {
-    fake_block_manager_->set_host_cache_enabled(enabled);
+    controllable_pool_->set_host_cache_enabled(enabled);
   }
 
-  void complete_host_copy() { fake_block_manager_->complete_host_copy(); }
+  void complete_host_copy() { controllable_pool_->complete_host_copy(); }
 
-  size_t prefetch_calls() const {
-    return fake_block_manager_->prefetch_calls();
-  }
+  size_t prefetch_calls() const { return controllable_pool_->prefetch_calls(); }
 
   size_t prefetch_pipeline_calls() const {
-    return fake_block_manager_->prefetch_pipeline_calls();
+    return controllable_pool_->prefetch_pipeline_calls();
   }
 
  private:
-  std::unique_ptr<Tokenizer> fake_tokenizer_;
-  std::unique_ptr<ControllableKVCacheManager> fake_block_manager_;
-  ModelArgs model_args_;
+  ControllableKVCacheManager* controllable_pool_ = nullptr;
 };
 
 class PipelinePhaseEngine final : public FakeEngine {
@@ -335,116 +304,9 @@ class PipelinePhaseEngine final : public FakeEngine {
   bool step_observed_consumed = false;
 };
 
-class TestableContinuousScheduler final : public ContinuousScheduler<> {
+class RejectingReadyScheduler final : public TestableContinuousScheduler {
  public:
-  using ContinuousScheduler<>::schedule_request;
-
-  template <typename TargetEngine>
-  TestableContinuousScheduler(TargetEngine* engine, const Options& options)
-      : ContinuousScheduler<>(engine,
-                              options,
-                              /*model_residency_coordinator=*/nullptr,
-                              /*distributed_worker_manager=*/nullptr) {}
-
-  void drain_prefetch_for_test() {
-    if (kv_cache_prefetcher_) {
-      kv_cache_prefetcher_->drain();
-    }
-  }
-
-  uint64_t wakeup_generation() const {
-    return notifier_->snapshot().generation;
-  }
-
-  bool wait_for_wakeup(uint64_t observed_generation) {
-    notifier_->wait_for(observed_generation, std::chrono::seconds(5));
-    return notifier_->snapshot().generation != observed_generation;
-  }
-
-  bool wait_until_armed() const {
-    return SchedulerNotifierTestPeer::wait_until_armed(*notifier_);
-  }
-
-  void stop_scheduling() { notifier_->request_stop(); }
-
-  void enqueue_decode_restore(const std::shared_ptr<Request>& request) {
-    decode_restore_waiting_.emplace_back(
-        DecodeRestoreEntry{request, absl::Now()});
-    incr_pending_requests(1);
-  }
-
-  void notify_after_next_prepare_batch(std::promise<void>& notification) {
-    prepared_notification_ = &notification;
-  }
-
-  void process_batch_output_test() { process_batch_output(running_requests_); }
-
-  std::vector<std::shared_ptr<Request>> get_running_requests() {
-    return running_requests_;
-  }
-
-  std::vector<size_t> get_running_sequences_budgets() {
-    return running_sequences_budgets_;
-  }
-
-  ProfileManager& profile_manager_for_test() { return *profile_manager_; }
-
-  void reject_stream(const std::shared_ptr<Request>& request) {
-    output_dispatcher_->process_stream_request(request);
-    output_dispatcher_->wait_completion();
-  }
-
-  void reject_streams(const std::vector<std::shared_ptr<Request>>& requests) {
-    std::vector<std::shared_ptr<Request>> request_copy = requests;
-    output_dispatcher_->batch_process_stream_requests(request_copy);
-    output_dispatcher_->wait_completion();
-  }
-
-  size_t scheduler_queue_size() { return request_queue_.size(); }
-
-  void wait_for_responses() { output_dispatcher_->wait_completion(); }
-  void seed_pending_batch(const std::shared_ptr<Request>& request) {
-    pending_step_.emplace();
-    pending_step_->requests.emplace_back(request);
-    pending_step_->batches = BatchGroup(/*dp_size=*/1);
-    pending_step_->batches.front().add(request->sequences().front().get());
-  }
-
-  void schedule_batch_for_test(std::vector<std::shared_ptr<Request>> requests) {
-    scripted_scheduling_ = true;
-    scripted_requests_ = std::move(requests);
-  }
-
-  BatchGroup prepare_batch() override {
-    if (scripted_scheduling_) {
-      running_requests_ = std::move(scripted_requests_);
-      refresh_sequences_from_requests(running_requests_, running_sequences_);
-      BatchGroup batch(/*dp_size=*/1);
-      batch.front().add(running_sequences_);
-      return batch;
-    }
-    BatchGroup batch = ContinuousSchedulerBase::prepare_batch();
-    std::promise<void>* notification =
-        std::exchange(prepared_notification_, nullptr);
-    if (notification != nullptr) {
-      notification->set_value();
-    }
-    return batch;
-  }
-
- private:
-  bool scripted_scheduling_ = false;
-  std::vector<std::shared_ptr<Request>> scripted_requests_;
-  std::promise<void>* prepared_notification_ = nullptr;
-};
-
-class RejectingReadyScheduler final : public ContinuousScheduler<> {
- public:
-  RejectingReadyScheduler(FakeEngine* engine, const Options& options)
-      : ContinuousScheduler<>(engine,
-                              options,
-                              /*model_residency_coordinator=*/nullptr,
-                              /*distributed_worker_manager=*/nullptr) {}
+  using TestableContinuousScheduler::TestableContinuousScheduler;
 
  protected:
   bool enqueue_ready_request(std::shared_ptr<Request> /*request*/) override {
@@ -668,7 +530,8 @@ class CancelledOverlapEngine final : public FakeEngine {
         output.outputs.emplace_back(std::move(sample));
         EXPECT_FALSE(sequence->cancelled());
       }
-      batch.process_sample_output(output, BatchOutputAction::RESERVE_PENDING);
+      batch.process_sample_output(
+          output, /*action=*/BatchOutputAction::RESERVE_PENDING);
     }
     return {};
   }
@@ -700,31 +563,6 @@ class CancelledOverlapEngine final : public FakeEngine {
 
  private:
   size_t completed_batches_ = 0;
-};
-
-class BlockedOverlapScheduler final : public ContinuousScheduler<> {
- public:
-  template <typename TargetEngine>
-  BlockedOverlapScheduler(TargetEngine* engine,
-                          const SchedulerOptions& options,
-                          const std::shared_ptr<Request>& request)
-      : ContinuousScheduler<>(engine, options) {
-    pending_step_.emplace();
-    pending_step_->requests.emplace_back(request);
-    pending_step_->batches = BatchGroup(1);
-    pending_step_->batches.front().add(request->sequences().front().get());
-  }
-
-  size_t prepare_calls() const { return prepare_calls_; }
-
- protected:
-  BatchGroup prepare_batch() override {
-    ++prepare_calls_;
-    return BatchGroup(1);
-  }
-
- private:
-  size_t prepare_calls_ = 0;
 };
 
 }  // namespace
@@ -939,16 +777,15 @@ TEST(ContinuousSchedulerTest, DecodeLinearKeepsIndependentInBatchState) {
             second_sequence->get_linear_state_slot_id());
 }
 
-TEST(ContinuousSchedulerTest, DrainsInflightBatchBeforeRetryingBlockedQueue) {
+TEST(ContinuousSchedulerTest, DrainsInflightBatchWhenQueueIsEmpty) {
   auto request = generate_request_with_prompt_tokens({1, 2, 3, 4}, 4, 30000);
   OverlapDrainEngine engine;
   auto options = create_scheduler_options(1024, 16, 0, 1024, 1);
   options.enable_schedule_overlap(true);
-  BlockedOverlapScheduler scheduler(&engine, options, request);
+  TestableContinuousScheduler scheduler(&engine, options);
+  scheduler.seed_pending_batch(request);
 
-  scheduler.step(absl::Seconds(5));
-
-  EXPECT_EQ(scheduler.prepare_calls(), 1u);
+  scheduler.step(absl::ZeroDuration());
   EXPECT_EQ(engine.completed_batches(), 1u);
 }
 
@@ -1069,12 +906,13 @@ TEST(ContinuousSchedulerTest,
   auto first = generate_request_with_prompt_tokens({1, 2}, 16, 256);
   auto second = generate_request_with_prompt_tokens({3, 4}, 16, 256);
 
-  scheduler.schedule_batch_for_test({first});
+  ASSERT_TRUE(scheduler.add_request(first));
   scheduler.step(absl::ZeroDuration());
   EXPECT_EQ(engine.calls, (std::vector<std::string>{"step"}));
   EXPECT_TRUE(engine.collected_sequences.empty());
 
-  scheduler.schedule_batch_for_test({second});
+  first->set_cancel();
+  ASSERT_TRUE(scheduler.add_request(second));
   scheduler.step(absl::ZeroDuration());
   EXPECT_EQ(engine.calls,
             (std::vector<std::string>{"step", "step", "consume"}));
@@ -1082,6 +920,7 @@ TEST(ContinuousSchedulerTest,
   EXPECT_EQ(engine.collected_sequences[0],
             (std::vector<Sequence*>{first->sequences().front().get()}));
 
+  second->set_cancel();
   scheduler.step(absl::ZeroDuration());
   EXPECT_EQ(engine.calls,
             (std::vector<std::string>{"step", "step", "consume", "consume"}));
@@ -1092,11 +931,14 @@ TEST(ContinuousSchedulerTest,
   EXPECT_EQ(engine.calls.size(), 4u);
 
   // Work arriving after a drain starts a fresh first step.
-  scheduler.schedule_batch_for_test({first});
+  auto third = generate_request_with_prompt_tokens(
+      /*prompt_tokens=*/{5, 6}, /*max_tokens=*/16, /*max_context_len=*/256);
+  ASSERT_TRUE(scheduler.add_request(third));
   scheduler.step(absl::ZeroDuration());
   EXPECT_EQ(engine.calls.back(), "step");
   EXPECT_EQ(engine.calls.size(), 5u);
   EXPECT_EQ(engine.collected_sequences.size(), 2u);
+  third->set_cancel();
   scheduler.step(absl::ZeroDuration());
   EXPECT_EQ(engine.collected_sequences.size(), 3u);
 }
@@ -1118,13 +960,14 @@ TEST(ContinuousSchedulerTest, OverlapRetainsRequestsUntilPendingStepCompletes) {
     EXPECT_EQ(retained_request->sequences().front().get(), sequence);
   };
 
-  scheduler.schedule_batch_for_test({request});
+  ASSERT_TRUE(scheduler.add_request(request));
   scheduler.step(absl::ZeroDuration());
+  request->set_cancel();
   request.reset();
   EXPECT_FALSE(weak_request.expired());
 
-  // Preparing the empty batch releases the running set before collection.
   scheduler.step(absl::ZeroDuration());
+  scheduler.wait_for_responses();
   EXPECT_TRUE(alive_at_collection);
   EXPECT_TRUE(weak_request.expired());
   EXPECT_EQ(engine.calls, (std::vector<std::string>{"step", "consume"}));
@@ -1146,7 +989,7 @@ TEST(ContinuousSchedulerTest, ShutdownDrainsForwardBeforeReleasingCacheLease) {
   };
   {
     TestableContinuousScheduler scheduler(&engine, options);
-    scheduler.schedule_batch_for_test({request});
+    ASSERT_TRUE(scheduler.add_request(request));
     scheduler.step(absl::ZeroDuration());
     sequence->reset();
     EXPECT_FALSE(lease.expired());
@@ -1177,7 +1020,7 @@ TEST(ContinuousSchedulerTest, CopyProfileUsesSchedulerModelId) {
         .enable_in_batch_prefix_cache(false);
     FakeEngine engine(/*num_blocks=*/8, /*block_size=*/128);
     TestableContinuousScheduler scheduler(&engine, options);
-    ProfileManager& profile_manager = scheduler.profile_manager_for_test();
+    ProfileManager& profile_manager = *scheduler.get_profile_manager();
 
     EXPECT_DOUBLE_EQ(profile_manager.predict_copy_blocks_time(2),
                      known_model ? 1.2 : 2.0);
@@ -1689,14 +1532,10 @@ TEST(ContinuousSchedulerTest,
   ASSERT_TRUE(initial_batch.front().empty());
   ASSERT_EQ(engine->prefetch_calls(), 1u);
 
-  std::promise<void> prepared;
-  auto preparation_finished = prepared.get_future();
-  scheduler.notify_after_next_prepare_batch(prepared);
   auto scheduled = std::async(std::launch::async, [&scheduler] {
     return scheduler.schedule_request(absl::Seconds(1));
   });
-  ASSERT_EQ(preparation_finished.wait_for(std::chrono::seconds(1)),
-            std::future_status::ready);
+  ASSERT_TRUE(scheduler.wait_until_armed());
   engine->set_prefetch_ready(true);
 
   ASSERT_EQ(scheduled.wait_for(std::chrono::milliseconds(100)),
@@ -1972,39 +1811,6 @@ TEST(ContinuousSchedulerTest,
   EXPECT_EQ(scheduler->get_waiting_requests_num(), 0u);
 }
 
-TEST(ContinuousSchedulerFactoryTest, ChunkedPrefillCreatesContinuousScheduler) {
-  SchedulerOptions opt = create_scheduler_options(10000, 256, 0, 1024, 1);
-  opt.enable_chunked_prefill() = true;
-
-  auto engine = std::make_unique<FakeEngine>(32, 32);
-  auto scheduler =
-      create_continuous_scheduler(engine.get(),
-                                  opt,
-                                  /*distributed_worker_manager=*/nullptr,
-                                  /*model_residency_coordinator=*/nullptr);
-
-  // All non-PD paths now create ContinuousScheduler with BatchMode routing.
-  EXPECT_NE(dynamic_cast<ContinuousScheduler<FakeEngine>*>(scheduler.get()),
-            nullptr);
-}
-
-TEST(ContinuousSchedulerFactoryTest,
-     ChunkedPrefillWithSPAndSpeculativeCreatesContinuousScheduler) {
-  SchedulerOptions opt = create_scheduler_options(10000, 256, 4, 1024, 1);
-  opt.enable_chunked_prefill() = true;
-
-  auto engine = std::make_unique<FakeEngine>(32, 32);
-  auto scheduler =
-      create_continuous_scheduler(engine.get(),
-                                  opt,
-                                  /*distributed_worker_manager=*/nullptr,
-                                  /*model_residency_coordinator=*/nullptr);
-
-  // All non-PD paths now create ContinuousScheduler with BatchMode routing.
-  EXPECT_NE(dynamic_cast<ContinuousScheduler<FakeEngine>*>(scheduler.get()),
-            nullptr);
-}
-
 TEST(ContinuousSchedulerFactoryTest,
      ChunkedPrefillWithSPDoesNotBuildMixedBatch) {
   SchedulerOptions opt = create_scheduler_options(8, 8, 0, 4, 1);
@@ -2042,6 +1848,14 @@ TEST(ContinuousSchedulerFactoryTest,
   EXPECT_EQ(forward_input.input_params.meta.num_sequences, 1);
   EXPECT_EQ(batches[0].get_allowed_max_tokens()[0],
             opt.max_tokens_per_chunk_for_prefill());
+}
+
+TEST(SchedulerFactoryTest, PDChunkedPrefillUsesPD) {
+  SchedulerOptions opt;
+  opt.enable_disagg_pd() = true;
+  opt.enable_chunked_prefill() = true;
+
+  EXPECT_EQ(select_scheduler_kind(opt), SchedulerKind::DISAGG_PD);
 }
 
 TEST(KVCacheManagerTest, AllocateFailureRollsBackSharedPrefixBlocks) {

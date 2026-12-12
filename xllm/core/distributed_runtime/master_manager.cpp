@@ -431,13 +431,7 @@ Status MasterManager::start_profile() {
             "--enable_online_profile=true."};
   }
 
-  bool started = false;
-  if (auto* llm_master = dynamic_cast<LLMMaster*>(master.get())) {
-    started = llm_master->start_profile();
-  } else if (auto* vlm_master = dynamic_cast<VLMMaster*>(master.get())) {
-    started = vlm_master->start_profile();
-  }
-  if (!started) {
+  if (!master->start_profile()) {
     return {StatusCode::UNKNOWN, "Failed to start profiler"};
   }
   return {};
@@ -455,13 +449,7 @@ Status MasterManager::stop_profile() {
             "--enable_online_profile=true."};
   }
 
-  bool stopped = false;
-  if (auto* llm_master = dynamic_cast<LLMMaster*>(master.get())) {
-    stopped = llm_master->stop_profile();
-  } else if (auto* vlm_master = dynamic_cast<VLMMaster*>(master.get())) {
-    stopped = vlm_master->stop_profile();
-  }
-  if (!stopped) {
+  if (!master->stop_profile()) {
     return {StatusCode::UNKNOWN, "Failed to stop profiler"};
   }
   return {};
