@@ -8,6 +8,9 @@ cc_library(
     disagg_generation_adapter.h
   SRCS
     disagg_generation_adapter.cpp
+  INCLUDES
+    ${XLLM_ROOT}/xllm
+    ${XLLM_ROOT}/xllm/core
   DEPS
     :common
     proto::proto_rpc_service

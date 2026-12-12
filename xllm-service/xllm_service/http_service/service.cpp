@@ -151,7 +151,7 @@ void XllmHttpServiceImpl::Hello(::google::protobuf::RpcController* controller,
   assert(initialized_);
   brpc::ClosureGuard done_guard(done);
   if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | respose | controller is null";
+    LOG(ERROR) << "brpc request | response | controller is null";
     return;
   }
 
@@ -298,7 +298,7 @@ std::shared_ptr<Request> XllmHttpServiceImpl::generate_request(
   auto request = std::make_shared<Request>();
   request->model = req_pb->model();
 
-  // TODO: add `created_time` fileds etc.
+  // TODO: add `created_time` fields etc.
   // create xllm_service request_id: service_request_id
   request->service_request_id = generate_service_request_id(method);
 
@@ -356,8 +356,8 @@ void XllmHttpServiceImpl::get_serving_models(
   auto cntl = reinterpret_cast<brpc::Controller*>(controller);
 
   if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | respose | controller is null";
-    cntl->SetFailed("brpc request | respose | controller is null");
+    LOG(ERROR) << "brpc request | response | controller is null";
+    cntl->SetFailed("brpc request | response | controller is null");
     return;
   }
   auto arena = response->GetArena();
@@ -398,8 +398,8 @@ void XllmHttpServiceImpl::Completions(
   auto cntl = reinterpret_cast<brpc::Controller*>(controller);
 
   if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | respose | controller is null";
-    cntl->SetFailed("brpc request | respose | controller is null");
+    LOG(ERROR) << "brpc request | response | controller is null";
+    cntl->SetFailed("brpc request | response | controller is null");
     return;
   }
 
@@ -441,10 +441,13 @@ void XllmHttpServiceImpl::Completions(
   req_pb->set_source_xservice_addr(options_.service_name());
   req_pb->mutable_token_ids()->Add(service_request->token_ids.begin(),
                                    service_request->token_ids.end());
-  req_pb->mutable_routing()->set_prefill_name(
-      service_request->routing.prefill_name);
-  req_pb->mutable_routing()->set_decode_name(
-      service_request->routing.decode_name);
+  req_pb->clear_routing();
+  if (!service_request->routing.decode_name.empty()) {
+    req_pb->mutable_routing()->set_prefill_name(
+        service_request->routing.prefill_name);
+    req_pb->mutable_routing()->set_decode_name(
+        service_request->routing.decode_name);
+  }
 
   auto call_data = std::make_shared<CompletionCallData>(
       cntl, service_request->stream, done_guard.release(), req_pb, resp_pb);
@@ -461,8 +464,8 @@ void XllmHttpServiceImpl::ChatCompletions(
   auto cntl = reinterpret_cast<brpc::Controller*>(controller);
 
   if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | respose | controller is null";
-    cntl->SetFailed("brpc request | respose | controller is null");
+    LOG(ERROR) << "brpc request | response | controller is null";
+    cntl->SetFailed("brpc request | response | controller is null");
     return;
   }
 
@@ -576,10 +579,13 @@ void XllmHttpServiceImpl::ChatCompletions(
   req_pb->set_source_xservice_addr(options_.service_name());
   req_pb->mutable_token_ids()->Add(service_request->token_ids.begin(),
                                    service_request->token_ids.end());
-  req_pb->mutable_routing()->set_prefill_name(
-      service_request->routing.prefill_name);
-  req_pb->mutable_routing()->set_decode_name(
-      service_request->routing.decode_name);
+  req_pb->clear_routing();
+  if (disagg_pd) {
+    req_pb->mutable_routing()->set_prefill_name(
+        service_request->routing.prefill_name);
+    req_pb->mutable_routing()->set_decode_name(
+        service_request->routing.decode_name);
+  }
 
   auto call_data = std::make_shared<ChatCallData>(cntl,
                                                   service_request->stream,
@@ -599,8 +605,8 @@ void XllmHttpServiceImpl::AnthropicMessages(
   auto cntl = reinterpret_cast<brpc::Controller*>(controller);
 
   if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | respose | controller is null";
-    cntl->SetFailed("brpc request | respose | controller is null");
+    LOG(ERROR) << "brpc request | response | controller is null";
+    cntl->SetFailed("brpc request | response | controller is null");
     return;
   }
 
@@ -661,10 +667,13 @@ void XllmHttpServiceImpl::AnthropicMessages(
   req_pb->set_source_xservice_addr(options_.service_name());
   req_pb->mutable_token_ids()->Add(service_request->token_ids.begin(),
                                    service_request->token_ids.end());
-  req_pb->mutable_routing()->set_prefill_name(
-      service_request->routing.prefill_name);
-  req_pb->mutable_routing()->set_decode_name(
-      service_request->routing.decode_name);
+  req_pb->clear_routing();
+  if (!service_request->routing.decode_name.empty()) {
+    req_pb->mutable_routing()->set_prefill_name(
+        service_request->routing.prefill_name);
+    req_pb->mutable_routing()->set_decode_name(
+        service_request->routing.decode_name);
+  }
 
   auto call_data =
       std::make_shared<AnthropicCallData>(cntl,
@@ -692,8 +701,8 @@ void XllmHttpServiceImpl::Embeddings(
   auto cntl = reinterpret_cast<brpc::Controller*>(controller);
 
   if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | respose | controller is null";
-    cntl->SetFailed("brpc request | respose | controller is null");
+    LOG(ERROR) << "brpc request | response | controller is null";
+    cntl->SetFailed("brpc request | response | controller is null");
     return;
   }
 

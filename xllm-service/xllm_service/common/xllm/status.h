@@ -42,6 +42,8 @@ enum class StatusCode : uint8_t {
   UNAVAILABLE = 7,
   // Not implemented or not supported in this service.
   UNIMPLEMENTED = 8,
+  NOT_FOUND = 9,
+  RATE_LIMITED = 10,
 };
 
 class Status final {
