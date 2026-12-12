@@ -34,6 +34,7 @@ from xllm.python.dit.parallel import (
     SequenceParallel,
     StateDictShard,
     TensorParallel,
+    W8A8ParallelLinear,
     load_component_weights,
 )
 
@@ -559,6 +560,7 @@ class MiniMaxH3Denoiser(nn.Module):
         laser_attention_enabled: bool = False,
         tp_collectives: tuple[Callable[[], str], Callable[[torch.Tensor], torch.Tensor]] | None = None,
         rainfusion_enabled: bool = False,
+        w8a8_enabled: bool = False,
     ) -> None:
         super().__init__()
         self._tp = tp
@@ -566,6 +568,10 @@ class MiniMaxH3Denoiser(nn.Module):
         self._laser: _LaserAttention | None = None
         self._fuse_block = _supports_fused_block(device)
         operations = []
+        if w8a8_enabled:
+            # The fused TP collectives take floating-point projection weights.
+            tp_collectives = None
+            operations.extend(("dynamic_quant", "quant_matmul", "pack_fractal_nz"))
         if laser_attention_enabled:
             operations.append("laser_attention")
         if rainfusion_enabled:
@@ -632,6 +638,7 @@ class MiniMaxH3Denoiser(nn.Module):
             )
         for index, block in enumerate([*model.transformer_blocks, *model.token_refiner.refiner_blocks]):
             is_transformer_block = index < len(model.transformer_blocks)
+            linear = W8A8ParallelLinear if w8a8_enabled and is_transformer_block else ParallelLinear
             attn = block.attn
             if (
                 is_transformer_block
@@ -640,14 +647,14 @@ class MiniMaxH3Denoiser(nn.Module):
                 and all(layer.bias is None for layer in (attn.to_out[0], block.ff.net[0].proj, block.ff.net[2]))
             ):
                 block._token_sharded_ffn = token_ffn
-            attn.to_q = ParallelLinear(attn.to_q, tp)
-            attn.to_k = ParallelLinear(attn.to_k, tp)
-            attn.to_v = ParallelLinear(attn.to_v, tp)
-            attn.to_out[0] = ParallelLinear(
+            attn.to_q = linear(attn.to_q, tp)
+            attn.to_k = linear(attn.to_k, tp)
+            attn.to_v = linear(attn.to_v, tp)
+            attn.to_out[0] = linear(
                 attn.to_out[0], tp, row=True, row_matmul=attention_matmul if is_transformer_block else None
             )
-            block.ff.net[0].proj = ParallelLinear(block.ff.net[0].proj, tp, packed=True)
-            block.ff.net[2] = ParallelLinear(
+            block.ff.net[0].proj = linear(block.ff.net[0].proj, tp, packed=True)
+            block.ff.net[2] = linear(
                 block.ff.net[2], tp, row=True, row_matmul=ffn_matmul if is_transformer_block else None
             )
         for block in model.token_refiner.refiner_blocks:

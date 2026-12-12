@@ -113,6 +113,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       config.dit_laser_attention_enabled();
 #if defined(USE_NPU)
   if (minimax_h3) {
+    pipeline_args["w8a8_enabled"] = config.w8a8_dynamic_enabled();
     pipeline_args["video_vae_fp16"] = config.dit_minimax_h3_video_vae_fp16();
   }
 #endif

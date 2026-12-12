@@ -269,6 +269,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `dit_debug_print` | `bool` | `false` | 是否打印 DiT 模型 debug 信息。 |
 | `dit_generation_image_area_max` | `int64` | `0` | 图像生成请求允许的最大图像面积（宽 * 高）；`0` 表示不限制。 |
 | `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 任务类型：`fl2va` 或 `ref2va`。 |
+| `dit_online_quantization` | `string` | `"none"` | DiT 在线量化模式。`none` 关闭在线量化。`w8a8_dynamic` 加载原始浮点权重，对 DiT 主块中的注意力和 FFN 投影使用 W8A8，投影输出为 BF16。可用于昇腾 NPU 上的 Python MiniMax-H3 T2VA（`dit_h3_task_type=fl2va`，纯文本请求）和昇腾 A3 上的 Ref2VA（`dit_h3_task_type=ref2va`），需满足相应的并行配置要求。 |
 | `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | 在 PyTorch Ref2VA 路径上启用 MiniMax-H3 RainFusion。需要 A3、由隔离编译子进程准备的 Python TileLang 算子，以及 Ref2VA TP2/SP8/VAE16；拓扑不满足时模型创建失败。对满足条件的 50 步请求，在从 0 开始计数的 step `[8, 36)` 上使用固定的 `sparse-middle-steps` 策略；几何或 step 数不支持时使用 dense attention。编译后的 kernel 对会在启动时缓存，并由启用的运行时复用。 |
 | `dit_minimax_h3_vae_decoder_partition` | `bool` | `false` | 在 PyTorch Ref2VA 路径上将 MiniMax-H3 video VAE decoder block 划分到 TP2 对等节点。需要 A3、TP2/SP8/VAE16，且每个 TP2 对内使用相邻的 VAE rank。 |
 | `dit_enable_vae_tiling` | `bool` | `false` | 是否启用 VAE tiling，目前仅支持 `qwen-image-edit-plus`。 |
