@@ -200,7 +200,7 @@ struct InstanceMetaInfo {
   // tpot profiling data
   std::vector<std::tuple<int32_t, int32_t, double>> tpot_profiling_data;
 
-  // latest heatbeat timestamp
+  // latest heartbeat timestamp
   uint64_t latest_timestamp = 0;
 
   // Runtime-only instance state, not persisted to etcd.

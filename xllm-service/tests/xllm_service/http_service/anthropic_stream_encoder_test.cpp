@@ -55,7 +55,7 @@ TEST(AnthropicStreamEncoderTest, PlainTextSingleChunkOpensMessageAndTextBlock) {
   auto output = make_output("anthropiccmpl-test");
 
   std::vector<std::string> sse;
-  auto result = encoder.on_text(output, "Hel", &sse);
+  auto result = encoder.on_text(output, "Hello", &sse);
   ASSERT_TRUE(result.ok) << result.error;
 
   auto events = to_jsons(sse);
@@ -69,7 +69,7 @@ TEST(AnthropicStreamEncoderTest, PlainTextSingleChunkOpensMessageAndTextBlock) {
   EXPECT_EQ(events[2]["type"], "content_block_delta");
   EXPECT_EQ(events[2]["index"], 0);
   EXPECT_EQ(events[2]["delta"]["type"], "text_delta");
-  EXPECT_EQ(events[2]["delta"]["text"], "Hel");
+  EXPECT_EQ(events[2]["delta"]["text"], "Hello");
 }
 
 TEST(AnthropicStreamEncoderTest, MessageStartFrameNormalizesNullStopFields) {
@@ -122,16 +122,16 @@ TEST(AnthropicStreamEncoderTest, SecondTextChunkEmitsOnlyDelta) {
   auto output = make_output("anthropiccmpl-test");
 
   std::vector<std::string> first;
-  ASSERT_TRUE(encoder.on_text(output, "Hel", &first).ok);
+  ASSERT_TRUE(encoder.on_text(output, "He", &first).ok);
 
   std::vector<std::string> second;
-  ASSERT_TRUE(encoder.on_text(output, "lo", &second).ok);
+  ASSERT_TRUE(encoder.on_text(output, "llo", &second).ok);
 
   auto events = to_jsons(second);
   ASSERT_EQ(events.size(), 1);
   EXPECT_EQ(events[0]["type"], "content_block_delta");
   EXPECT_EQ(events[0]["index"], 0);
-  EXPECT_EQ(events[0]["delta"]["text"], "lo");
+  EXPECT_EQ(events[0]["delta"]["text"], "llo");
 }
 
 TEST(AnthropicStreamEncoderTest, ReasoningThenTextClosesThinkingWithSignature) {

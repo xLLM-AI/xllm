@@ -670,7 +670,7 @@ void InstanceMgr::update_load_metrics(const etcd::Response& response,
         LoadMetrics load_metrics;
         auto json_str = event.kv().as_string();
         if (!load_metrics.parse_from_json(json_str)) {
-          LOG(ERROR) << "pase json:" << json_str << " error!";
+          LOG(ERROR) << "Failed to parse load metrics JSON: " << json_str;
           continue;
         }
 

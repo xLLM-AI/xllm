@@ -98,7 +98,7 @@ std::string get_local_ip() {
     ++iter;
   }
 
-  LOG(FATAL) << "Get local ip faill!";
+  LOG(FATAL) << "Failed to get the local IP address";
   return "";
 }
 

@@ -26,7 +26,7 @@ namespace xllm_service {
 
 // an thin wrapper around nlohmann/json to read json files.
 // it supports read keys with dot notation from json.
-// for exmaple: value_or("a.b.c", 0) will return 100 for following json:
+// For example, value_or("a.b.c", 0) returns 100 for the following JSON.
 // {
 //   "a": {
 //     "b": {

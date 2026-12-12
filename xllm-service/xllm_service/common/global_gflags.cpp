@@ -50,7 +50,7 @@ DEFINE_int32(rpc_server_max_concurrency,
 
 DEFINE_string(etcd_addr,
               "0.0.0.0:2379",
-              "etcd adderss for save instance meta info");
+              "etcd address for storing instance metadata");
 
 DEFINE_string(
     etcd_namespace,
