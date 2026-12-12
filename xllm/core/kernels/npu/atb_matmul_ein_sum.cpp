@@ -17,6 +17,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include "core/kernels/npu/npu_ops_api.h"
+#include "csrc/npu/atb_adapter/atb_common.h"
 
 namespace xllm::kernel::npu {
 namespace {

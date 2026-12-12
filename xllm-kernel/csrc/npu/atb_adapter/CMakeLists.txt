@@ -19,7 +19,7 @@ cc_library(
     self_attention_atb.cpp
     utils.cpp
   INCLUDES "${PROJECT_SOURCE_DIR}/xllm-kernel"
-  DEPS glog::glog torch torch_npu atb_customize
+  DEPS glog::glog torch torch_npu atb_customize atb
 )
 
 # torch_npu's libop_plugin_atb contains incompatible caches with the same names.

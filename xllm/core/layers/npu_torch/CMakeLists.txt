@@ -48,5 +48,4 @@ cc_library(
     :common_layers
     :npu_layers
     :xllm_ops
-    :triton_adapter
 )

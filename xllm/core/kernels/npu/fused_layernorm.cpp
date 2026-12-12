@@ -12,14 +12,14 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
+
 #include <glog/logging.h>
 #include <torch_npu/csrc/aten/CustomFunctions.h>
 
 #include <array>
 
 #include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
-#include "csrc/npu/atb_adapter/ops_api.h"
-#include "npu_ops_api.h"
+#include "core/kernels/npu/npu_ops_api.h"
 
 namespace xllm::kernel::npu {
 

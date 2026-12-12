@@ -14,14 +14,15 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
+
 #include <torch/types.h>
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
-
-#include "csrc/npu/atb_adapter/atb_common.h"
 
 namespace xllm {
 class ProcessGroup;
