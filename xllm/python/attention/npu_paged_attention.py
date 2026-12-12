@@ -431,6 +431,12 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             "sequence or a leading zero plus one value per sequence"
         )
 
+    @property
+    def supports_device_kv_lengths(self) -> bool:
+        # MLA prepares its own metadata, so the Device-length decode branch
+        # below never runs for it and a captured length would go stale.
+        return not self._is_mla
+
     def prepare_metadata(
         self,
         metadata: AttentionMetadata,
