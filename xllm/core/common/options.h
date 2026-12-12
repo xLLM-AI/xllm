@@ -46,7 +46,7 @@ class Options {
   void resolve_prefill_options();
 
   // Snapshot the startup EPLB configuration before runtime assembly.
-  void resolve_eplb_options(const EPLBConfig& startup_config);
+  void initialize_eplb_options(const EPLBConfig& startup_config);
 
   const EplbControllerConfig& eplb_controller_config() const {
     return eplb_controller_config_;

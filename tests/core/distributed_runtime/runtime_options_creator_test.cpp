@@ -85,7 +85,7 @@ TEST_P(RuntimeOptionsCreatorTest, CopiesResolvedEplbPolicyAndWorkerSettings) {
       .eplb_policy_kind("greedy")
       .eplb_use_decode_only_load(true);
 
-  options_.resolve_eplb_options(config);
+  options_.initialize_eplb_options(config);
   config.enable_eplb(false).redundant_experts_num(0);
   const runtime::Options actual = create_runtime_options(options_, {});
 
@@ -113,9 +113,9 @@ TEST_P(RuntimeOptionsCreatorTest, EplbOverridesBelongToOneInstance) {
       .redundant_experts_num(/*value=*/0)
       .eplb_update_interval(/*value=*/0)
       .eplb_min_peak_load_improvement(/*value=*/0.0);
-  options_.resolve_eplb_options(config);
+  options_.initialize_eplb_options(config);
   Options inherited;
-  inherited.resolve_eplb_options(config);
+  inherited.initialize_eplb_options(config);
   const runtime::Options overridden = create_runtime_options(options_, {});
   const runtime::Options baseline = create_runtime_options(inherited, {});
   const EplbControllerConfig& controller = overridden.eplb_controller_config();

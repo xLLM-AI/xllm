@@ -94,7 +94,7 @@ TEST(NpuCpCapabilityTest, VlmNativeDcpUsesTextDecoderLimits) {
       .enable_fia_decode(/*value=*/true);
   EPLBConfig eplb_config;
   eplb_config.enable_eplb(/*value=*/true);
-  options.resolve_eplb_options(eplb_config);
+  options.initialize_eplb_options(eplb_config);
   EXPECT_EQ(validate_context_parallel_config(options, kVlmEngine, kQwen35Text),
             validate_context_parallel_config(options, kLlmEngine, kQwen35Text));
   EXPECT_EQ(validate_context_parallel_config(options, kVlmEngine, kQwen35Text)
@@ -106,7 +106,7 @@ TEST(NpuCpCapabilityTest, VlmNativeDcpUsesTextDecoderLimits) {
 
   Options with_eplb = options;
   with_eplb.enable_eplb(/*value=*/true);
-  with_eplb.resolve_eplb_options(eplb_config);
+  with_eplb.initialize_eplb_options(eplb_config);
   EXPECT_TRUE(
       validate_context_parallel_config(with_eplb, kVlmEngine, kQwen35Text)
           .has_value());

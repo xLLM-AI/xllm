@@ -55,7 +55,7 @@ void Options::resolve_prefill_options() {
   }
 }
 
-void Options::resolve_eplb_options(const EPLBConfig& startup_config) {
+void Options::initialize_eplb_options(const EPLBConfig& startup_config) {
   eplb_controller_config_.enabled = startup_config.enable_eplb();
   auto& policy = eplb_controller_config_.policy;
   policy.redundant_experts_num = startup_config.redundant_experts_num();
