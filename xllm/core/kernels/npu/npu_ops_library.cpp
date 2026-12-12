@@ -23,19 +23,20 @@ limitations under the License.
 // belongs in the Python caller, not here.
 
 #include <c10/util/Exception.h>
+#include <glog/logging.h>
 #include <torch/library.h>
 #include <torch/torch.h>
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
 
+#include "core/kernels/npu/npu_ops_api.h"
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"
+#include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
 #include "core/util/tensor_helper.h"
-#include "csrc/npu/triton_adapter/torch_api/triton_ops_api.h"
-#include "kernels/npu/xllm_ops/xllm_ops_api.h"
-#include "npu_ops_api.h"
 
 namespace xllm {
 
@@ -129,10 +130,6 @@ torch::Tensor build_split_qkv_rmsnorm_mrope_gather_pattern_npu(
           rope_dim, mrope_section, is_interleaved, device);
 }
 
-torch::Tensor l2_norm_npu(torch::Tensor input, double eps) {
-  return xllm::kernel::npu::npu_l2norm_last_dim(input, eps);
-}
-
 torch::Tensor causal_conv1d_prefill_npu(torch::Tensor x,
                                         torch::Tensor weight,
                                         torch::Tensor conv_state,
@@ -166,33 +163,6 @@ torch::Tensor causal_conv1d_prefill_npu(torch::Tensor x,
       kActivationSilu,
       kPadSlotId,
       kRunModeForward);
-}
-
-torch::Tensor causal_conv1d_update_v2_npu(
-    torch::Tensor x,
-    torch::Tensor conv_state,
-    torch::Tensor weight,
-    bool activation,
-    const std::optional<torch::Tensor>& bias,
-    const std::optional<torch::Tensor>& conv_state_indices,
-    const std::optional<torch::Tensor>& query_start_loc,
-    int64_t max_query_len,
-    int64_t pad_slot_id,
-    const std::optional<torch::Tensor>& num_accepted_tokens) {
-  return xllm::kernel::npu::npu_causal_conv1d_update_v2(
-      x,
-      conv_state,
-      weight,
-      activation,
-      bias,
-      conv_state_indices,
-      query_start_loc,
-      static_cast<int32_t>(max_query_len),
-      static_cast<int32_t>(pad_slot_id),
-      /*block_idx_last_scheduled_token=*/std::nullopt,
-      /*initial_state_idx=*/std::nullopt,
-      /*validate_data=*/false,
-      num_accepted_tokens);
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
@@ -344,37 +314,6 @@ torch::Tensor mega_gdn_mtp_decode_npu(const torch::Tensor& qkv,
                                                  num_accepted_tokens,
                                                  norm_weight,
                                                  fla_ssm_state_layout));
-}
-
-torch::Tensor fused_sigmoid_gating_delta_rule_decode_npu(
-    torch::Tensor a_log,
-    torch::Tensor a,
-    torch::Tensor dt_bias,
-    torch::Tensor q,
-    torch::Tensor k,
-    torch::Tensor v,
-    torch::Tensor b,
-    torch::Tensor ssm_state,
-    torch::Tensor state_indices,
-    torch::Tensor cu_seqlens,
-    double scale) {
-  auto a_log_f32 = a_log.to(torch::kFloat32);
-  auto dt_bias_f32 = dt_bias.to(torch::kFloat32);
-  return xllm::kernel::npu::npu_fused_sigmoid_gating_delta_rule_update(
-      a_log_f32,
-      a,
-      dt_bias_f32,
-      q,
-      k,
-      v,
-      b,
-      ssm_state,
-      state_indices,
-      cu_seqlens,
-      /*scale=*/static_cast<float>(scale),
-      /*use_qk_l2norm_in_kernel=*/true,
-      /*softplus_beta=*/1.0f,
-      /*softplus_threshold=*/20.0f);
 }
 
 std::tuple<torch::Tensor, torch::Tensor> fused_add_rms_norm_npu(
@@ -591,11 +530,6 @@ TORCH_LIBRARY(xllm_ops, m) {
   m.def(
       "fused_add_gemma_rms_norm(Tensor input, Tensor residual, Tensor weight, "
       "float eps) -> (Tensor, Tensor)");
-  m.def("l2_norm(Tensor input, float eps) -> Tensor");
-  m.def("atb_matmul_ein_sum(Tensor input, Tensor weight) -> Tensor");
-  m.def(
-      "atb_matmul_ein_sum_out(Tensor input, Tensor weight, Tensor(a!) output) "
-      "-> Tensor(a!)");
   m.def(
       "moe_gating_top_k_softmax(Tensor input, int topk, bool normalize) -> "
       "(Tensor, Tensor)");
@@ -644,28 +578,17 @@ TORCH_LIBRARY(xllm_ops, m) {
       "Tensor state_indices, Tensor has_initial_state, "
       "Tensor query_start_loc) -> Tensor");
   m.def(
-      "causal_conv1d_update_v2(Tensor x, Tensor(a!) conv_state, Tensor weight, "
-      "bool activation, Tensor? bias, Tensor? conv_state_indices, "
-      "Tensor? query_start_loc, int max_query_len, int pad_slot_id, "
-      "Tensor? num_accepted_tokens) -> Tensor");
-  m.def(
       "causal_conv1d_qkv_prefill(Tensor x, Tensor weight, "
       "Tensor(a!) conv_state, Tensor state_indices, "
       "Tensor has_initial_state, Tensor query_start_loc, "
       "int num_qk_heads, int num_v_heads, "
       "int head_k_dim, int head_v_dim) -> (Tensor, Tensor, Tensor)");
   m.def(
-      "fused_sigmoid_gating_delta_rule_decode(Tensor a_log, Tensor a, "
-      "Tensor dt_bias, Tensor q, Tensor k, Tensor v, Tensor b, "
-      "Tensor(a!) ssm_state, Tensor state_indices, Tensor cu_seqlens, "
-      "float scale) -> Tensor");
-  m.def(
       "fused_add_rms_norm(Tensor(a!) input, Tensor(b!) residual, Tensor "
       "weight, "
       "float eps) -> (Tensor, Tensor)");
   // Fused RMSNorm + dynamic per-token int8 quant (W8A8 query preprocess).
-  // Returns (qr_int8, qr_pertoken_scale) matching C++ rms_norm_dynamic_quant
-  // (npu_ops_api.h:122), used by the DSV4 indexer build_query path.
+  // Returns (qr_int8, qr_pertoken_scale) for the DSV4 indexer build_query path.
   m.def(
       "rms_norm_dynamic_quant(Tensor input, Tensor weight, float eps) -> "
       "(Tensor, Tensor)");
@@ -859,10 +782,6 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   m.impl("rms_norm_gated", TORCH_FN(xllm::rms_norm_gated_npu));
   m.impl("fused_add_gemma_rms_norm",
          TORCH_FN(xllm::fused_add_gemma_rms_norm_npu));
-  m.impl("l2_norm", TORCH_FN(xllm::l2_norm_npu));
-  m.impl("atb_matmul_ein_sum", TORCH_FN(xllm::kernel::npu::atb_matmul_ein_sum));
-  m.impl("atb_matmul_ein_sum_out",
-         TORCH_FN(xllm::kernel::npu::atb_matmul_ein_sum_out));
   m.impl("moe_gating_top_k_softmax",
          TORCH_FN(xllm::moe_gating_top_k_softmax_npu));
   m.impl("split_qkv_rmsnorm_mrope",
@@ -874,12 +793,8 @@ TORCH_LIBRARY_IMPL(xllm_ops, PrivateUse1, m) {
   m.impl("mega_gdn_mtp_decode_varlen",
          TORCH_FN(xllm::kernel::npu::npu_mega_gdn_mtp_decode_varlen));
   m.impl("causal_conv1d_prefill", TORCH_FN(xllm::causal_conv1d_prefill_npu));
-  m.impl("causal_conv1d_update_v2",
-         TORCH_FN(xllm::causal_conv1d_update_v2_npu));
   m.impl("causal_conv1d_qkv_prefill",
          TORCH_FN(xllm::causal_conv1d_qkv_prefill_npu));
-  m.impl("fused_sigmoid_gating_delta_rule_decode",
-         TORCH_FN(xllm::fused_sigmoid_gating_delta_rule_decode_npu));
   m.impl("fused_add_rms_norm", TORCH_FN(xllm::fused_add_rms_norm_npu));
   m.impl("rms_norm_dynamic_quant",
          TORCH_FN(xllm::kernel::npu::rms_norm_dynamic_quant));
