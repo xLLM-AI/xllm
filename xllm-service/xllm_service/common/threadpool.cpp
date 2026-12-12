@@ -18,8 +18,6 @@ limitations under the License.
 
 #include <thread>
 
-#include "common/concurrent_queue.h"
-
 namespace xllm_service {
 
 ThreadPool::ThreadPool(size_t num_threads) {

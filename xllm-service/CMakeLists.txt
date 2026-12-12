@@ -63,6 +63,7 @@ find_package(etcd-cpp-api CONFIG REQUIRED HINTS "/opt/xllm/etcd")
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(xxHash 0.8.3 EXACT CONFIG REQUIRED)
 find_package(ZeroMQ CONFIG REQUIRED)
+find_package(XLLMCommon CONFIG REQUIRED COMPONENTS Base)
 
 if (USE_CXX11_ABI)
   # only use jemalloc if using the new C++-11 ABI

@@ -59,6 +59,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   endif()
 endif()
 
+add_subdirectory(../cmake/common common_sdk)
 add_subdirectory(api_service)
 add_subdirectory(compiler)
 add_subdirectory(core)

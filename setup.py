@@ -65,7 +65,12 @@ BUILD_EXPORT: bool = True
 def _stage_native_sdk(cmake_cmd: str, cmake_dir: str, extdir: str, env: dict[str, str]) -> None:
     """Install the extension SDK into the wheel without runtime dependencies."""
     # Remove headers from previous builds so renamed or deleted APIs do not ship.
-    for relative_path in ("include/xllm", "lib/cmake/XLLMNative"):
+    for relative_path in (
+        "include/xllm",
+        "lib/cmake/XLLMNative",
+        "lib/cmake/XLLMCommon",
+        "lib/xllm-common",
+    ):
         destination = os.path.join(extdir, relative_path)
         if os.path.isdir(destination):
             shutil.rmtree(destination)

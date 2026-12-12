@@ -31,7 +31,7 @@ limitations under the License.
 #include "api_service/anthropic_stream_utils.h"
 #include "api_service/chat_json_parser.h"
 #include "chat_template/message_projection.h"
-#include "common/xllm/uuid.h"
+#include "core/util/uuid.h"
 #include "http_service/usage_proto_adapter.h"
 
 namespace xllm_service {
@@ -40,7 +40,7 @@ namespace {
 
 constexpr float kDefaultTemperature = 1.0f;
 
-thread_local llm::ShortUUID short_uuid;
+thread_local xllm::ShortUUID short_uuid;
 
 AnthropicAdaptResult ok_result() { return AnthropicAdaptResult{}; }
 
