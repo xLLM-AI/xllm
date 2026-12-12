@@ -16,6 +16,7 @@ limitations under the License.
 #include "dsa_metadata_builder.h"
 
 #include <algorithm>
+#include <utility>
 
 #include "attention_metadata.h"
 #include "attention_metadata_builder.h"
@@ -28,259 +29,15 @@ namespace xllm::layer {
 
 namespace {
 
-torch::Device infer_metadata_device(const ModelParams& params,
-                                    const torch::Tensor& positions) {
-  if (positions.defined()) {
-    return positions.device();
-  }
-  if (params.attention.device.kv_seq_lens.defined()) {
-    return params.attention.device.kv_seq_lens.device();
-  }
-  if (params.attention.device.q_seq_lens.defined()) {
-    return params.attention.device.q_seq_lens.device();
-  }
-  if (params.attention.device.new_cache_slots.defined()) {
-    return params.attention.device.new_cache_slots.device();
-  }
-  if (params.attention.device.block_tables.defined()) {
-    return params.attention.device.block_tables.device();
-  }
-  return torch::Device(torch::kCPU);
-}
-
-torch::Tensor pad_block_table(const torch::Tensor& block_table,
-                              int32_t target_rows,
-                              int32_t target_cols) {
-  if (block_table.size(/*dim=*/0) >= target_rows &&
-      block_table.size(/*dim=*/1) >= target_cols) {
-    return block_table;
-  }
-
-  const int64_t rows = std::max<int64_t>(target_rows, block_table.size(0));
-  const int64_t cols = std::max<int64_t>(target_cols, block_table.size(1));
-  auto padded = torch::full({rows, cols}, kPadSlotId, block_table.options());
-  padded.slice(/*dim=*/0, /*start=*/0, /*end=*/block_table.size(0))
-      .slice(/*dim=*/1, /*start=*/0, /*end=*/block_table.size(1))
-      .copy_(block_table);
-  return padded;
-}
-
-}  // namespace
-
-AttentionMetadata DSAMetadataBuilder::build(
-    const ModelParams& params,
-    const torch::Tensor& positions,
-    const std::vector<std::vector<DSACacheInfo>>& caches_info,
-    const std::vector<DSAGroupInfo>& group_infos) {
-  AttentionMetadata attn_metadata =
-      AttentionMetadataBuilder::build(params,
-                                      /*enable_mla=*/false,
-                                      /*attn_mask=*/{},
-                                      infer_metadata_device(params, positions));
-
-  attn_metadata.dsa_metadata = std::make_shared<DSAMetadata>();
-  build_dsa_fields(
-      params, positions, caches_info, group_infos, *attn_metadata.dsa_metadata);
-
-  return attn_metadata;
-}
-
-void DSAMetadataBuilder::build_dsa_fields(
-    const ModelParams& params,
-    const torch::Tensor& positions,
-    const std::vector<std::vector<DSACacheInfo>>& caches_info,
-    const std::vector<DSAGroupInfo>& group_infos,
-    DSAMetadata& dsa) {
-  const int32_t batch_size =
-      static_cast<int32_t>(params.attention.host.kv_seq_lens.size());
-  std::vector<int32_t> q_lens_vec;
-
-  dsa.input_positions = positions;
-  const bool is_acl_graph = params.enable_graph;
-  dsa.is_acl_graph = is_acl_graph;
-  const auto& host_lens = params.attention.host;
-  const auto int_options =
-      torch::dtype(/*dtype=*/torch::kInt32).device(/*device=*/torch::kCPU);
-  const auto kv_lens = torch::tensor(host_lens.kv_seq_lens, int_options);
-  dsa.seq_lens = kv_lens;
-  dsa.actual_seq_lengths_kv = kv_lens;
-
-  torch::Tensor q_lens;
-  if (!host_lens.q_seq_lens.empty()) {
-    CHECK_EQ(static_cast<int64_t>(host_lens.q_seq_lens.size()), batch_size);
-    q_lens_vec = host_lens.q_seq_lens;
-    q_lens = torch::tensor(q_lens_vec, int_options);
-  } else if (params.meta.batch_forward_type.is_prefill() ||
-             (params.meta.batch_forward_type.is_chunked_prefill() &&
-              params.meta.q_max_seq_len == 0)) {
-    q_lens_vec = host_lens.kv_seq_lens;
-    q_lens = kv_lens;
-  } else {
-    const int32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
-    q_lens_vec.assign(batch_size, query_width);
-    q_lens = torch::full(/*size=*/{batch_size}, query_width, int_options);
-  }
-  dsa.actual_seq_lengths_query = util::make_query_start_loc(q_lens);
-  dsa.seq_lens_q = q_lens;
-  if (kv_lens.numel() > 0) {
-    dsa.kv_cu_seq_lens = util::make_query_start_loc(kv_lens);
-  }
-  dsa.max_query_len =
-      std::max<int64_t>(params.meta.q_max_seq_len, util::max_len(q_lens_vec));
-  dsa.max_seq_len = std::max<int64_t>(params.meta.kv_max_seq_len,
-                                      util::max_len(host_lens.kv_seq_lens));
-  if (positions.defined()) {
-    const int64_t num_tokens = positions.size(/*dim=*/0);
-    std::vector<int64_t> c4_positions;
-    std::vector<int64_t> c128_positions;
-    c4_positions.reserve(num_tokens / 4 + batch_size);
-    c128_positions.reserve(num_tokens / 128 + batch_size);
-    for (int32_t seq = 0; seq < batch_size; ++seq) {
-      const int64_t kv_len = host_lens.kv_seq_lens[seq];
-      const int64_t q_len =
-          std::clamp<int64_t>(q_lens_vec[seq], /*lo=*/0, kv_len);
-      for (int64_t next_pos = kv_len - q_len + 1; next_pos <= kv_len;
-           ++next_pos) {
-        if (next_pos % 4 == 0) {
-          c4_positions.push_back(next_pos - 4);
-        }
-        if (next_pos % 128 == 0) {
-          c128_positions.push_back(next_pos - 128);
-        }
-      }
-    }
-    c4_positions.resize(
-        is_acl_graph ? num_tokens
-                     : std::min(num_tokens, num_tokens / 4 + batch_size));
-    c128_positions.resize(
-        is_acl_graph ? num_tokens
-                     : std::min(num_tokens, num_tokens / 128 + batch_size));
-    const auto options = int_options.dtype(positions.scalar_type());
-    dsa.c4_pad_positions = torch::tensor(c4_positions, options);
-    dsa.c128_pad_positions = torch::tensor(c128_positions, options);
-  }
-
-  // --- Block tables / slots expansion ---
-  if (!params.multi_block_tables.empty() && !caches_info.empty()) {
-    std::vector<torch::Tensor> active_multi_block_tables =
-        params.multi_block_tables;
-    int32_t manager_num =
-        static_cast<int32_t>(active_multi_block_tables.size());
-    if (manager_num == 1 && batch_size == 1 &&
-        active_multi_block_tables[0].defined() &&
-        active_multi_block_tables[0].dim() == 2 &&
-        active_multi_block_tables[0].size(0) > 1 &&
-        static_cast<size_t>(active_multi_block_tables[0].size(0)) <=
-            group_infos.size()) {
-      const auto packed = active_multi_block_tables[0].contiguous();
-      std::vector<torch::Tensor> unpacked_tables;
-      unpacked_tables.reserve(packed.size(0));
-      for (int64_t m = 0; m < packed.size(0); ++m) {
-        unpacked_tables.push_back(packed[m].unsqueeze(0).contiguous());
-      }
-      active_multi_block_tables = std::move(unpacked_tables);
-      manager_num = static_cast<int32_t>(active_multi_block_tables.size());
-      LOG(WARNING)
-          << "DSAMetadataBuilder detected packed multi_block_tables layout "
-             "([manager, blocks]) while batch_size==1; auto-unpacked to "
-             "[manager][batch, blocks]. manager_num="
-          << manager_num;
-    }
-
-    CHECK_LE(manager_num, static_cast<int32_t>(group_infos.size()))
-        << "DSAMetadataBuilder: manager_num(" << manager_num
-        << ") exceeds group_infos size(" << group_infos.size()
-        << "), cannot align manager/group mapping.";
-    int32_t graph_block_table_capacity_cols = 0;
-    if (is_acl_graph && params.attention.device.block_tables.defined() &&
-        params.attention.device.block_tables.dim() == 2) {
-      graph_block_table_capacity_cols =
-          static_cast<int32_t>(params.attention.device.block_tables.size(1));
-    }
-    for (int32_t m = 0; m < manager_num; ++m) {
-      const auto& block_table = active_multi_block_tables[m];
-      const auto& group = group_infos[m];
-      CHECK(block_table.defined() && block_table.dim() == 2)
-          << "DSA cache group " << m << " requires a 2-D block table.";
-      if (graph_block_table_capacity_cols > 0) {
-        CHECK_LE(block_table.size(/*dim=*/1), graph_block_table_capacity_cols)
-            << "DSAMetadataBuilder: ACL graph multi_block_tables exceeds "
-            << "bucket column capacity: manager_id=" << m;
-      }
-      CHECK_GT(group.block_size, 0)
-          << "DSA cache group " << m << " requires a positive block size.";
-      if (group.type == DSACacheType::TOKEN) {
-        CHECK_GT(group.ratio, 0)
-            << "DSA token cache group " << m << " requires a positive ratio.";
-      }
-    }
-    const int32_t n_layers = static_cast<int32_t>(caches_info.size());
-    const auto& ctx_lens = params.attention.host.kv_seq_lens;
-    const int64_t graph_slot_capacity =
-        is_acl_graph && positions.defined() ? positions.numel() : 0;
-
-    std::vector<torch::Tensor> proc_slots(manager_num);
-    std::vector<torch::Tensor> proc_bt(manager_num);
-    for (int32_t m = 0; m < manager_num; ++m) {
-      const auto& group = group_infos[m];
-      const auto& raw_bt = active_multi_block_tables[m];
-      if (group.type == DSACacheType::TOKEN) {
-        process_token_group(raw_bt,
-                            group.ratio,
-                            group.block_size,
-                            ctx_lens,
-                            q_lens_vec,
-                            graph_slot_capacity,
-                            graph_block_table_capacity_cols,
-                            proc_bt[m],
-                            proc_slots[m]);
-      } else {
-        process_swa_group(raw_bt,
-                          group.block_size,
-                          ctx_lens,
-                          q_lens_vec,
-                          host_lens.new_cache_slots,
-                          graph_slot_capacity,
-                          graph_block_table_capacity_cols,
-                          proc_bt[m],
-                          proc_slots[m]);
-      }
-    }
-
-    // Keep expanded metadata on host. DeepSeek V4 packs these small tensors
-    // into one contiguous transfer for both graph and non-graph NPU forwards.
-
-    // Step 3: expand by layer using group_id
-    dsa.block_tables.resize(n_layers);
-    dsa.slot_mappings.resize(n_layers);
-    for (int32_t lid = 0; lid < n_layers; ++lid) {
-      const auto& lci = caches_info[lid];
-      dsa.block_tables[lid].resize(lci.size());
-      dsa.slot_mappings[lid].resize(lci.size());
-      for (size_t ci = 0; ci < lci.size(); ++ci) {
-        int32_t gid = lci[ci].group_id;
-        if (gid < manager_num) {
-          dsa.block_tables[lid][ci] = proc_bt[gid];
-          dsa.slot_mappings[lid][ci] = proc_slots[gid];
-        }
-      }
-    }
-  }
-
-  // Attach cache spec pointer
-  dsa.caches_info = &caches_info;
-}
-
-void DSAMetadataBuilder::process_token_group(
-    const torch::Tensor& raw_bt,
-    int32_t ratio,
-    int32_t block_size,
-    const std::vector<int32_t>& ctx_lens,
-    const std::vector<int32_t>& q_lens,
-    int64_t graph_slot_capacity,
-    int32_t block_table_capacity_cols,
-    torch::Tensor& out_bt,
-    torch::Tensor& out_slots) {
+void process_token_group(const torch::Tensor& raw_bt,
+                         int32_t ratio,
+                         int32_t block_size,
+                         const std::vector<int32_t>& ctx_lens,
+                         const std::vector<int32_t>& q_lens,
+                         int64_t graph_slot_capacity,
+                         int32_t block_table_capacity_cols,
+                         torch::Tensor& out_bt,
+                         torch::Tensor& out_slots) {
   const int32_t batch_size = static_cast<int32_t>(ctx_lens.size());
 
   // Token caches commit one row only when a sequence crosses a compression
@@ -324,21 +81,33 @@ void DSAMetadataBuilder::process_token_group(
   }
 
   out_slots = out_slots_tensor;
-  out_bt = graph_slot_capacity > 0
-               ? pad_block_table(raw_bt, batch_size, block_table_capacity_cols)
-               : raw_bt;
+  const auto input_batch_size = raw_bt.size(/*dim=*/0);
+  if (graph_slot_capacity <= 0 ||
+      (input_batch_size >= batch_size &&
+       block_table_width >= block_table_capacity_cols)) {
+    out_bt = raw_bt;
+    return;
+  }
+  const auto padded_batch_size =
+      std::max<int64_t>(batch_size, input_batch_size);
+  const auto padded_block_count =
+      std::max<int64_t>(block_table_capacity_cols, block_table_width);
+  out_bt = torch::full(
+      {padded_batch_size, padded_block_count}, kPadSlotId, raw_bt.options());
+  out_bt.slice(/*dim=*/0, /*start=*/0, /*end=*/input_batch_size)
+      .slice(/*dim=*/1, /*start=*/0, /*end=*/block_table_width)
+      .copy_(raw_bt);
 }
 
-void DSAMetadataBuilder::process_swa_group(
-    const torch::Tensor& raw_bt,
-    int32_t block_size,
-    const std::vector<int32_t>& ctx_lens,
-    const std::vector<int32_t>& q_lens,
-    const std::vector<int32_t>& new_cache_slots,
-    int64_t graph_slot_capacity,
-    int32_t block_table_capacity_cols,
-    torch::Tensor& out_bt,
-    torch::Tensor& out_slots) {
+void process_swa_group(const torch::Tensor& raw_bt,
+                       int32_t block_size,
+                       const std::vector<int32_t>& ctx_lens,
+                       const std::vector<int32_t>& q_lens,
+                       const std::vector<int32_t>& new_cache_slots,
+                       int64_t graph_slot_capacity,
+                       int32_t block_table_capacity_cols,
+                       torch::Tensor& out_bt,
+                       torch::Tensor& out_slots) {
   const int32_t batch_size = static_cast<int32_t>(ctx_lens.size());
   int64_t query_total_tokens = 0;
   for (int32_t seq = 0; seq < batch_size; ++seq) {
@@ -412,6 +181,203 @@ void DSAMetadataBuilder::process_swa_group(
     }
   }
   out_bt = new_bt;
+}
+
+}  // namespace
+
+AttentionMetadata DSAMetadataBuilder::build(
+    const ModelParams& params,
+    torch::Tensor positions,
+    const std::vector<std::vector<DSACacheInfo>>& caches_info,
+    const std::vector<DSAGroupInfo>& group_infos) {
+  const auto& host_lens = params.attention.host;
+  const auto& device_inputs = params.attention.device;
+  const auto& raw_tables = params.multi_block_tables;
+  const int32_t batch_size = static_cast<int32_t>(host_lens.kv_seq_lens.size());
+  CHECK(host_lens.q_seq_lens.empty() ||
+        host_lens.q_seq_lens.size() == host_lens.kv_seq_lens.size())
+      << "DSA requires one query length per KV row";
+
+  const bool is_acl_graph = params.enable_graph;
+  const int32_t graph_block_table_capacity_cols =
+      is_acl_graph && device_inputs.block_tables.defined() &&
+              device_inputs.block_tables.dim() == 2
+          ? static_cast<int32_t>(device_inputs.block_tables.size(/*dim=*/1))
+          : 0;
+  const size_t raw_manager_count = caches_info.empty() ? 0 : raw_tables.size();
+  CHECK_LE(raw_manager_count, group_infos.size())
+      << "DSAMetadataBuilder: cannot align manager/group mapping.";
+  for (size_t m = 0; m < raw_manager_count; ++m) {
+    const auto& block_table = raw_tables[m];
+    CHECK(block_table.defined() && block_table.dim() == 2)
+        << "DSA cache group " << m << " requires a 2-D block table.";
+    CHECK(graph_block_table_capacity_cols <= 0 ||
+          block_table.size(/*dim=*/1) <= graph_block_table_capacity_cols)
+        << "DSAMetadataBuilder: ACL graph multi_block_tables exceeds "
+        << "bucket column capacity: manager_id=" << m;
+  }
+  const size_t packed_manager_count =
+      raw_manager_count == 1 && batch_size == 1
+          ? static_cast<size_t>(raw_tables[0].size(/*dim=*/0))
+          : 0;
+  const bool unpack =
+      packed_manager_count > 1 && packed_manager_count <= group_infos.size();
+  const size_t manager_num = unpack ? packed_manager_count : raw_manager_count;
+  for (size_t m = 0; m < manager_num; ++m) {
+    const auto& group = group_infos[m];
+    CHECK_GT(group.block_size, 0)
+        << "DSA cache group " << m << " requires a positive block size.";
+    if (group.type == DSACacheType::TOKEN) {
+      CHECK_GT(group.ratio, 0)
+          << "DSA token cache group " << m << " requires a positive ratio.";
+    }
+  }
+
+  std::vector<torch::Tensor> unpacked_tables;
+  if (unpack) {
+    unpacked_tables = raw_tables[0].contiguous().split(/*split_size=*/1);
+    LOG(WARNING)
+        << "DSAMetadataBuilder detected packed multi_block_tables layout "
+           "([manager, blocks]) while batch_size==1; auto-unpacked to "
+           "[manager][batch, blocks]. manager_num="
+        << manager_num;
+  }
+  const auto& active_tables = unpack ? unpacked_tables : raw_tables;
+
+  torch::Device device(torch::kCPU);
+  const torch::Tensor* device_candidates[] = {&positions,
+                                              &device_inputs.kv_seq_lens,
+                                              &device_inputs.q_seq_lens,
+                                              &device_inputs.new_cache_slots,
+                                              &device_inputs.block_tables};
+  for (const auto* tensor : device_candidates) {
+    if (tensor->defined()) {
+      device = tensor->device();
+      break;
+    }
+  }
+  auto attn_metadata = AttentionMetadataBuilder::build(
+      params, /*enable_mla=*/false, /*attn_mask=*/{}, device);
+  attn_metadata.dsa_metadata = std::make_shared<DSAMetadata>();
+  auto& dsa = *attn_metadata.dsa_metadata;
+  dsa.is_acl_graph = is_acl_graph;
+
+  const auto int_options =
+      torch::dtype(/*dtype=*/torch::kInt32).device(/*device=*/torch::kCPU);
+  const auto kv_lens = torch::tensor(host_lens.kv_seq_lens, int_options);
+  dsa.seq_lens = kv_lens;
+  dsa.actual_seq_lengths_kv = kv_lens;
+
+  std::vector<int32_t> inferred_q_lens;
+  const auto* host_q_lens = &host_lens.q_seq_lens;
+  torch::Tensor q_lens;
+  if (!host_q_lens->empty()) {
+    q_lens = torch::tensor(*host_q_lens, int_options);
+  } else if (params.meta.batch_forward_type.is_prefill() ||
+             (params.meta.batch_forward_type.is_chunked_prefill() &&
+              params.meta.q_max_seq_len == 0)) {
+    host_q_lens = &host_lens.kv_seq_lens;
+    q_lens = kv_lens;
+  } else {
+    const int32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
+    inferred_q_lens.assign(batch_size, query_width);
+    host_q_lens = &inferred_q_lens;
+    q_lens = torch::full(/*size=*/{batch_size}, query_width, int_options);
+  }
+  dsa.actual_seq_lengths_query = util::make_query_start_loc(q_lens);
+  dsa.seq_lens_q = q_lens;
+  if (kv_lens.numel() > 0) {
+    dsa.kv_cu_seq_lens = util::make_query_start_loc(kv_lens);
+  }
+  dsa.max_query_len =
+      std::max<int64_t>(params.meta.q_max_seq_len, util::max_len(*host_q_lens));
+  dsa.max_seq_len = std::max<int64_t>(params.meta.kv_max_seq_len,
+                                      util::max_len(host_lens.kv_seq_lens));
+  if (positions.defined()) {
+    const int64_t num_tokens = positions.size(/*dim=*/0);
+    std::vector<int64_t> c4_positions;
+    std::vector<int64_t> c128_positions;
+    const auto c4_capacity = std::min(num_tokens, num_tokens / 4 + batch_size);
+    const auto c128_capacity =
+        std::min(num_tokens, num_tokens / 128 + batch_size);
+    c4_positions.reserve(c4_capacity);
+    c128_positions.reserve(c128_capacity);
+    for (int32_t seq = 0; seq < batch_size; ++seq) {
+      const int64_t kv_len = host_lens.kv_seq_lens[seq];
+      const int64_t q_len =
+          std::clamp<int64_t>((*host_q_lens)[seq], /*lo=*/0, kv_len);
+      const int64_t prev_ctx_len = kv_len - q_len;
+      for (int64_t index = prev_ctx_len / 4; index < kv_len / 4; ++index) {
+        c4_positions.push_back(index * 4);
+      }
+      for (int64_t index = prev_ctx_len / 128; index < kv_len / 128; ++index) {
+        c128_positions.push_back(index * 128);
+      }
+    }
+    c4_positions.resize(c4_capacity);
+    c128_positions.resize(c128_capacity);
+    const auto options = int_options.dtype(positions.scalar_type());
+    dsa.c4_pad_positions = torch::tensor(c4_positions, options);
+    dsa.c128_pad_positions = torch::tensor(c128_positions, options);
+  }
+
+  if (manager_num > 0) {
+    const int32_t n_layers = static_cast<int32_t>(caches_info.size());
+    const int64_t graph_slot_capacity =
+        is_acl_graph && positions.defined() ? positions.numel() : 0;
+
+    std::vector<torch::Tensor> proc_slots(manager_num);
+    std::vector<torch::Tensor> proc_bt(manager_num);
+    for (size_t m = 0; m < manager_num; ++m) {
+      const auto& group = group_infos[m];
+      const auto& raw_bt = active_tables[m];
+      if (group.type == DSACacheType::TOKEN) {
+        process_token_group(raw_bt,
+                            group.ratio,
+                            group.block_size,
+                            host_lens.kv_seq_lens,
+                            *host_q_lens,
+                            graph_slot_capacity,
+                            graph_block_table_capacity_cols,
+                            proc_bt[m],
+                            proc_slots[m]);
+      } else {
+        process_swa_group(raw_bt,
+                          group.block_size,
+                          host_lens.kv_seq_lens,
+                          *host_q_lens,
+                          host_lens.new_cache_slots,
+                          graph_slot_capacity,
+                          graph_block_table_capacity_cols,
+                          proc_bt[m],
+                          proc_slots[m]);
+      }
+    }
+
+    // Keep expanded metadata on host. DeepSeek V4 packs these small tensors
+    // into one contiguous transfer for both graph and non-graph NPU forwards.
+
+    // Step 3: expand by layer using group_id
+    dsa.block_tables.resize(n_layers);
+    dsa.slot_mappings.resize(n_layers);
+    for (int32_t lid = 0; lid < n_layers; ++lid) {
+      const auto& lci = caches_info[lid];
+      const auto cache_count = lci.size();
+      dsa.block_tables[lid].resize(cache_count);
+      dsa.slot_mappings[lid].resize(cache_count);
+      for (size_t ci = 0; ci < cache_count; ++ci) {
+        const auto group_id = static_cast<size_t>(lci[ci].group_id);
+        if (group_id < manager_num) {
+          dsa.block_tables[lid][ci] = proc_bt[group_id];
+          dsa.slot_mappings[lid][ci] = proc_slots[group_id];
+        }
+      }
+    }
+  }
+
+  dsa.input_positions = std::move(positions);
+  dsa.caches_info = &caches_info;
+  return attn_metadata;
 }
 
 }  // namespace xllm::layer

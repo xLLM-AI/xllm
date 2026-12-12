@@ -124,11 +124,6 @@ class DsaMetadata:
     v4_cp_context: DeepseekV4CpContext | None = None
 
 
-def _normalize_compress_ratio(ratio: int) -> int:
-    """Mirrors ``deepseek_v4_normalize_compress_ratio``."""
-    return 1 if ratio <= 1 else ratio
-
-
 def build_cache_specs(
     compress_ratios: Sequence[int],
     sliding_window: int,
@@ -141,14 +136,12 @@ def build_cache_specs(
     swa = (DSA_CACHE_SLIDING_WINDOW, 1, sliding_window)
     groups: dict[tuple[int, int, int], int] = {swa: 0}
     for ratio in compress_ratios:
-        cr = _normalize_compress_ratio(ratio)
-        if cr in (4, 128):
-            groups.setdefault((DSA_CACHE_TOKEN, cr, base_block_size), len(groups))
+        if ratio in (4, 128):
+            groups.setdefault((DSA_CACHE_TOKEN, ratio, base_block_size), len(groups))
 
     caches_info: list[list[DSACacheInfo]] = []
     for layer_id in range(n_layers):
-        cr = compress_ratios[layer_id] if layer_id < len(compress_ratios) else 1
-        cr = _normalize_compress_ratio(cr)
+        cr = max(compress_ratios[layer_id], 1) if layer_id < len(compress_ratios) else 1
 
         if cr == 1:
             entries = [swa]
@@ -243,6 +236,9 @@ class DsaMetadataBuilder:
                 f"unknown SWA read-table layout: {read_table_layout!r} "
                 f"(expected {READ_TABLE_LAYOUT_RIGHT_ALIGNED!r} or {READ_TABLE_LAYOUT_RING!r})"
             )
+        for group in group_infos:
+            if group.cache_type not in (DSA_CACHE_TOKEN, DSA_CACHE_SLIDING_WINDOW):
+                raise ValueError(f"unsupported DSA cache group type: {group.cache_type}")
         self.caches_info = caches_info
         self.group_infos = group_infos
         self._rope_ratios = tuple(
@@ -275,32 +271,18 @@ class DsaMetadataBuilder:
     ) -> DsaMetadata:
         batch_size = len(kv_seq_lens)
         active = multi_block_tables if self.caches_info else ()
-        # Packed [manager, blocks] auto-unpack when batch_size == 1.
-        if (
-            len(active) == 1
-            and batch_size == 1
-            and active[0].dim() == 2
-            and active[0].size(0) > 1
-            and active[0].size(0) <= len(self.group_infos)
-        ):
-            active = torch.split(active[0].contiguous(), 1)
         manager_num = len(active)
-
         if manager_num > len(self.group_infos):
             raise ValueError(f"manager count {manager_num} exceeds group count {len(self.group_infos)}")
-        if enable_graph and graph_block_table_capacity_cols > 0:
-            for manager_id, block_table in enumerate(active):
-                if block_table.dim() != 2:
-                    raise ValueError(
-                        f"ACL graph multi_block_tables must be 2-D: manager {manager_id} has rank {block_table.dim()}"
-                    )
-                if block_table.size(1) > graph_block_table_capacity_cols:
-                    raise ValueError(
-                        "ACL graph block table exceeds bucket capacity: "
-                        f"manager {manager_id} requires {block_table.size(1)} "
-                        f"columns, capacity is {graph_block_table_capacity_cols}"
-                    )
-
+        for manager_id, block_table in enumerate(active):
+            if block_table.dim() != 2:
+                raise ValueError(f"DSA block table for manager {manager_id} must be 2-D")
+            if enable_graph and 0 < graph_block_table_capacity_cols < block_table.size(1):
+                raise ValueError(
+                    "ACL graph block table exceeds bucket capacity: "
+                    f"manager {manager_id} requires {block_table.size(1)} "
+                    f"columns, capacity is {graph_block_table_capacity_cols}"
+                )
         if q_seq_lens is None:
             if (is_prefill and not is_chunked_prefill) or (is_chunked_prefill and not max_query_len):
                 q_lens = list(kv_seq_lens)
@@ -311,6 +293,27 @@ class DsaMetadataBuilder:
             if len(q_lens) != batch_size:
                 message = "DSA requires one query length per KV row"
                 raise ValueError(message)
+
+        if batch_size == 1 and len(active) == 1 and 1 < active[0].size(0) <= len(self.group_infos):
+            active = torch.split(active[0].contiguous(), 1)
+            manager_num = len(active)
+
+        position_count = positions.numel()
+        compressed_positions: dict[int, torch.Tensor] = {}
+        if position_count:
+            for ratio in self._rope_ratios:
+                target = min(position_count, position_count // ratio + batch_size)
+                compressed: list[int] = []
+                for kv_len, q_len in zip(kv_seq_lens, q_lens, strict=False):
+                    start = (max(kv_len - q_len, 0) // ratio) * ratio
+                    compressed.extend(range(start, kv_len - ratio + 1, ratio))
+                if enable_graph and len(compressed) > target:
+                    message = "DSA compressed RoPE positions exceed the graph token capacity"
+                    raise ValueError(message)
+                del compressed[target:]
+                compressed.extend([0] * (target - len(compressed)))
+                compressed_positions[ratio] = torch.tensor(compressed, dtype=positions.dtype)
+
         kv = torch.tensor(kv_seq_lens, dtype=torch.int32, device="cpu")
         q = torch.tensor(q_lens, dtype=torch.int32, device="cpu")
         zero = q.new_zeros(1)
@@ -323,41 +326,38 @@ class DsaMetadataBuilder:
             max_query_len=max(max_query_len, max(q_lens, default=0)),
             max_seq_len=max(max_seq_len, max(kv_seq_lens, default=0)),
             start_pos=kv - q,
+            compressed_positions=compressed_positions,
+            is_acl_graph=enable_graph,
         )
         dsa.seq_lens_q_host = q_lens
-        dsa.is_acl_graph = enable_graph
-
-        position_count = positions.numel()
-        if position_count:
-            for ratio in self._rope_ratios:
-                target = position_count if enable_graph else min(position_count, position_count // ratio + batch_size)
-                compressed: list[int] = []
-                for kv_len, q_len in zip(kv_seq_lens, q_lens, strict=False):
-                    start = (max(kv_len - q_len, 0) // ratio) * ratio
-                    compressed.extend(range(start, kv_len - ratio + 1, ratio))
-                if enable_graph and len(compressed) > target:
-                    message = "DSA compressed RoPE positions exceed the graph token capacity"
-                    raise ValueError(message)
-                padded = compressed[:target]
-                padded.extend([0] * (target - len(padded)))
-                dsa.compressed_positions[ratio] = torch.tensor(padded, dtype=positions.dtype)
 
         if not active:
             return dsa
 
         graph_slot_capacity = position_count if enable_graph else 0
-        groups = [
-            self._process_group(
-                block_table,
-                group,
-                kv_seq_lens,
-                q_lens,
-                graph_slot_capacity,
-                graph_block_table_capacity_cols,
-                new_cache_slots,
-            )
-            for block_table, group in zip(active, self.group_infos, strict=False)
-        ]
+        groups: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for block_table, group in zip(active, self.group_infos, strict=False):
+            if group.cache_type == DSA_CACHE_TOKEN:
+                table_and_slots = self._process_token_group(
+                    block_table,
+                    group.ratio,
+                    group.block_size,
+                    kv_seq_lens,
+                    q_lens,
+                    graph_slot_capacity,
+                    graph_block_table_capacity_cols,
+                )
+            else:
+                table_and_slots = self._process_swa_group(
+                    block_table,
+                    group.block_size,
+                    kv_seq_lens,
+                    q_lens,
+                    graph_slot_capacity,
+                    graph_block_table_capacity_cols,
+                    new_cache_slots,
+                )
+            groups.append(table_and_slots)
         for caches in self.caches_info:
             block_tables: list[torch.Tensor] = []
             slot_mappings: list[torch.Tensor] = []
@@ -371,39 +371,6 @@ class DsaMetadataBuilder:
             dsa.block_tables.append(block_tables)
             dsa.slot_mappings.append(slot_mappings)
         return dsa
-
-    def _process_group(
-        self,
-        raw_bt: torch.Tensor,
-        gi: DSAGroupInfo,
-        ctx_lens: Sequence[int],
-        q_lens: Sequence[int],
-        graph_slot_capacity: int,
-        graph_block_table_capacity_cols: int,
-        new_cache_slots: Sequence[int] | None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if gi.cache_type == DSA_CACHE_TOKEN:
-            return self._process_token_group(
-                raw_bt,
-                gi.ratio,
-                gi.block_size,
-                ctx_lens,
-                q_lens,
-                graph_slot_capacity,
-                graph_block_table_capacity_cols,
-            )
-        if gi.cache_type == DSA_CACHE_SLIDING_WINDOW:
-            return self._process_swa_group(
-                raw_bt,
-                gi.block_size,
-                ctx_lens,
-                q_lens,
-                graph_slot_capacity,
-                graph_block_table_capacity_cols,
-                new_cache_slots,
-            )
-        # SEQUENCE: expand the whole context.
-        return self._expand_blocks_to_slots(raw_bt, gi, ctx_lens)
 
     # -- TOKEN group (process_token_group, cpp:364-464) --------------------
     # Commits only the compressed rows crossed by the current forward step.
@@ -461,18 +428,8 @@ class DsaMetadataBuilder:
             query_total_tokens += q_len if self.preserve_query_padding else valid_q_len
             valid_total_tokens += valid_q_len
 
-        out_slot_rows = max(graph_slot_capacity, query_total_tokens) if graph_slot_capacity > 0 else query_total_tokens
-        semantic_cols = int(raw_bt.size(1))
-
-        def slot_for_position(seq: int, pos: int) -> int:
-            if semantic_cols <= 0 or seq >= raw_bt.size(0):
-                return -1
-            block_idx = (pos // block_size) % semantic_cols
-            block_id = int(raw_bt[seq, block_idx].item())
-            if block_id < 0:
-                return -1
-            block_offset = pos % block_size
-            return block_id * block_size + block_offset
+        out_slot_rows = max(graph_slot_capacity, query_total_tokens)
+        input_batch_size, semantic_cols = raw_bt.shape
 
         slots_list = [-1] * out_slot_rows
         if (
@@ -487,16 +444,19 @@ class DsaMetadataBuilder:
                 ctx_len = int(ctx_lens[seq])
                 q_len = max(0, int(q_lens[seq]))
                 valid_q_len = min(q_len, max(0, ctx_len))
-                if seq < raw_bt.size(0):
+                if semantic_cols and seq < input_batch_size:
                     q_start = ctx_len - valid_q_len
                     for i in range(valid_q_len):
-                        slots_list[write_idx + i] = slot_for_position(seq, q_start + i)
+                        block, offset = divmod(q_start + i, block_size)
+                        block_id = int(raw_bt[seq, block % semantic_cols].item())
+                        if block_id >= 0:
+                            slots_list[write_idx + i] = block_id * block_size + offset
                 write_idx += q_len if self.preserve_query_padding else valid_q_len
         out_slots = torch.tensor(slots_list, dtype=torch.int32, device=raw_bt.device)
 
         # V4.1 indexes absolute ring columns; V4 retains right-aligned history.
         dst_lens = [(max(int(ctx_lens[s]), 0) + block_size - 1) // block_size for s in range(batch_size)]
-        max_dst_len = max(max(dst_lens) if dst_lens else 0, semantic_cols)
+        max_dst_len = max(max(dst_lens, default=0), semantic_cols)
         if graph_slot_capacity > 0 and graph_block_table_capacity_cols > 0:
             max_dst_len = max(max_dst_len, graph_block_table_capacity_cols)
         new_bt = torch.full(
@@ -505,13 +465,13 @@ class DsaMetadataBuilder:
             dtype=torch.int32,
             device=raw_bt.device,
         )
-        rows = min(batch_size, int(raw_bt.size(0)))
+        active_batch_size = min(batch_size, input_batch_size)
         if self.read_table_layout == READ_TABLE_LAYOUT_RING:
-            if rows > 0 and max_dst_len > 0 and semantic_cols > 0:
+            if active_batch_size and semantic_cols:
                 cols = torch.arange(max_dst_len, device=raw_bt.device) % semantic_cols
-                new_bt[:rows] = raw_bt[:rows, cols]
+                new_bt[:active_batch_size] = raw_bt[:active_batch_size, cols]
         elif semantic_cols:
-            for s in range(rows):
+            for s in range(active_batch_size):
                 end = dst_lens[s]
                 retained = min(semantic_cols, end)
                 if not retained:
@@ -523,48 +483,3 @@ class DsaMetadataBuilder:
                 if first < retained:
                     new_bt[s, start + first : end] = raw_bt[s, : retained - first]
         return new_bt, out_slots
-
-    # -- SEQUENCE group (expand_blocks_to_slots, cpp:270-307) --------------
-
-    def _expand_blocks_to_slots(
-        self,
-        raw_bt: torch.Tensor,
-        gi: DSAGroupInfo,
-        ctx_lens: Sequence[int],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        block_size = gi.block_size
-        slots = torch.full((sum(ctx_lens),), -1, dtype=torch.int32, device=raw_bt.device)
-        max_blocks = int(raw_bt.size(1))
-        start_idx = 0
-        for seq, token_len in enumerate(ctx_lens):
-            slot_num = self._compute_slot_num(gi, token_len)
-            if seq >= raw_bt.size(0):
-                start_idx += token_len
-                continue
-            filled = 0
-            for blk in range(max_blocks):
-                if filled >= slot_num:
-                    break
-                block_id = int(raw_bt[seq, blk].item())
-                if block_id < 0:
-                    break
-                for off in range(block_size):
-                    if filled >= slot_num:
-                        break
-                    slots[start_idx + filled] = block_id * block_size + off
-                    filled += 1
-            start_idx += token_len
-        # Replace -1 padding with 0 (C++ does torch::where(eq(-1), 0, raw)).
-        slots = torch.where(slots.eq(-1), torch.zeros_like(slots), slots)
-        return raw_bt, slots
-
-    @staticmethod
-    def _compute_slot_num(gi: DSAGroupInfo, token_len: int) -> int:
-        if gi.cache_type == DSA_CACHE_TOKEN:
-            return token_len // gi.ratio
-        # SLIDING_WINDOW
-        block_size = gi.block_size
-        if token_len > block_size:
-            return token_len % block_size + block_size
-        remainder = token_len % block_size
-        return block_size if (remainder == 0 and token_len > 0) else remainder
