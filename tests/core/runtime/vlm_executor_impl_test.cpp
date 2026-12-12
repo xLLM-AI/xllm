@@ -32,9 +32,9 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-class RoutingTestModel final : public CausalVLM {
+class RoutingTestDecoder final : public CausalLM, public DecoderModel {
  public:
-  std::string executor_type() const override { return executor_hint; }
+  DecoderModel& model() override { return *this; }
 
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& positions,
@@ -42,6 +42,29 @@ class RoutingTestModel final : public CausalVLM {
                       const ModelParams& /*params*/) override {
     return ModelOutput((tokens + positions).unsqueeze(/*dim=*/1));
   }
+
+  torch::Tensor logits(const torch::Tensor& hidden_states,
+                       const torch::Tensor& /*selected_indices*/) override {
+    return hidden_states;
+  }
+
+  void load_model(std::unique_ptr<ModelLoader> /*loader*/) override {}
+  torch::Device device() const override { return options_.device(); }
+  const torch::TensorOptions& options() const override { return options_; }
+
+  int32_t executor_runs = 0;
+  int32_t graph_prepares = 0;
+  torch::Tensor prepared_positions;
+
+ private:
+  torch::TensorOptions options_ =
+      torch::TensorOptions().device(/*device=*/torch::kCPU);
+};
+
+class RoutingTestModel final : public CausalVLM {
+ public:
+  std::string executor_type() const override { return executor_hint; }
+  RoutingTestDecoder& language_model() override { return decoder_; }
 
   MMDict encode(const ModelParams& /*params*/) override {
     ++encoder_calls;
@@ -54,35 +77,25 @@ class RoutingTestModel final : public CausalVLM {
     return tokens.unsqueeze(/*dim=*/1);
   }
 
-  torch::Tensor logits(const torch::Tensor& hidden_states,
-                       const torch::Tensor& /*selected_indices*/) override {
-    return hidden_states;
-  }
-
   void load_model(std::unique_ptr<ModelLoader> /*loader*/) override {}
-  void prepare_expert_weight(
-      int32_t /*layer_id*/,
-      const std::vector<int32_t>& /*expert_ids*/) override {}
-  void update_expert_weight(int32_t /*layer_id*/) override {}
-  torch::Device device() const override { return torch::Device(torch::kCPU); }
-  const torch::TensorOptions& options() const override { return options_; }
+  torch::Device device() const override { return decoder_.device(); }
+  const torch::TensorOptions& options() const override {
+    return decoder_.options();
+  }
 
   std::string executor_hint;
   std::string selected_executor_type;
   int32_t encoder_calls = 0;
   int32_t embedding_calls = 0;
-  int32_t executor_runs = 0;
-  int32_t graph_prepares = 0;
-  torch::Tensor prepared_positions;
 
  private:
-  torch::TensorOptions options_ = torch::TensorOptions().device(torch::kCPU);
+  RoutingTestDecoder decoder_;
 };
 
 // Observe VLM delegation without requiring a device graph runtime.
 class RoutingTestExecutor final : public ExecutorImpl {
  public:
-  explicit RoutingTestExecutor(RoutingTestModel* model) : model_(model) {}
+  explicit RoutingTestExecutor(RoutingTestDecoder* model) : model_(model) {}
 
   ModelOutput run(const torch::Tensor& tokens,
                   const torch::Tensor& positions,
@@ -101,7 +114,7 @@ class RoutingTestExecutor final : public ExecutorImpl {
   }
 
  private:
-  RoutingTestModel* model_;
+  RoutingTestDecoder* model_;
 };
 
 TEST(VlmExecutorImplTest, ExecutorSelectionFollowsModelContext) {
@@ -109,14 +122,15 @@ TEST(VlmExecutorImplTest, ExecutorSelectionFollowsModelContext) {
     ASSERT_TRUE(ExecutorImplFactory::get_instance().register_creator(
         executor_type,
         "model_impl_routing_test",
-        [executor_type](CausalLM* model,
+        [executor_type](CausalVLM* model,
                         const ModelArgs& /*args*/,
                         const torch::Device& /*device*/,
                         const runtime::Options& /*options*/) {
           auto* routing_model = dynamic_cast<RoutingTestModel*>(model);
           EXPECT_NE(routing_model, nullptr);
           routing_model->selected_executor_type = executor_type;
-          return std::make_unique<RoutingTestExecutor>(routing_model);
+          return std::make_unique<RoutingTestExecutor>(
+              &routing_model->language_model());
         }));
   }
   ModelConfig& config = ModelConfig::get_instance();
@@ -158,7 +172,7 @@ TEST(VlmExecutorImplTest, ExecutorSelectionFollowsModelContext) {
           executor.forward(tokens, positions, caches, view);
       EXPECT_TRUE(torch::equal(output.hidden_states,
                                (tokens + positions).unsqueeze(/*dim=*/1)));
-      EXPECT_EQ(model.executor_runs, 1);
+      EXPECT_EQ(model.language_model().executor_runs, 1);
     }
   }
 }
@@ -175,7 +189,7 @@ TEST(VlmExecutorImplTest, RoutingUsesIndependentInstanceGraphModes) {
             EXPECT_TRUE(options.enable_graph() ||
                         options.enable_prefill_piecewise_graph());
             return std::make_unique<RoutingTestExecutor>(
-                dynamic_cast<RoutingTestModel*>(model));
+                dynamic_cast<RoutingTestDecoder*>(model));
           });
   ASSERT_TRUE(registered);
   ExecutionConfig& config = ExecutionConfig::get_instance();
@@ -218,15 +232,17 @@ TEST(VlmExecutorImplTest, RoutingUsesIndependentInstanceGraphModes) {
     std::vector<KVCache> caches;
 
     executor.prepare_graph_input(tokens, positions, caches, view);
-    EXPECT_EQ(model.graph_prepares, enable_graph ? 1 : 0);
+    EXPECT_EQ(model.language_model().graph_prepares, enable_graph ? 1 : 0);
     if (enable_graph) {
-      EXPECT_TRUE(torch::equal(model.prepared_positions, positions[0]));
+      EXPECT_TRUE(torch::equal(model.language_model().prepared_positions,
+                               positions[0]));
     }
     for (int32_t step = 0; step < 2; ++step) {
       config.enable_graph(step == 0 ? !enable_graph : enable_graph);
       const ModelOutput output = executor.run(tokens, positions, caches, view);
       EXPECT_TRUE(torch::equal(output.hidden_states, expected));
-      EXPECT_EQ(model.executor_runs, enable_graph ? step + 1 : 0);
+      EXPECT_EQ(model.language_model().executor_runs,
+                enable_graph ? step + 1 : 0);
     }
     EXPECT_EQ(model.encoder_calls, 0);
     EXPECT_EQ(model.embedding_calls, 0);
@@ -244,7 +260,7 @@ TEST(VlmExecutorImplTest, RoutingUsesIndependentInstanceGraphModes) {
     EXPECT_EQ(model.encoder_calls, 1);
     EXPECT_EQ(model.embedding_calls, 1);
     EXPECT_EQ(
-        model.executor_runs,
+        model.language_model().executor_runs,
         (enable_graph ? 2 : 0) + (enable_graph || test_case.prefill ? 1 : 0));
   }
 }

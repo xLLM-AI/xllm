@@ -61,6 +61,10 @@ class CudaGraphPersistentParam {
 
   ~CudaGraphPersistentParam() = default;
 
+  // Update persistent tensors with new input data and return the graph
+  // attention metadata. When capture_params is non-null (capture), it is
+  // filled with references to the persistent buffers; padded_num_tokens must
+  // be > 0 in that case.
   std::shared_ptr<layer::AttentionMetadata> update(
       const torch::Tensor& tokens,
       const torch::Tensor& positions,
@@ -68,7 +72,6 @@ class CudaGraphPersistentParam {
       uint32_t padded_num_tokens,
       ModelParams* capture_params = nullptr);
 
-  // Getter methods for persistent tensors
   torch::Tensor persistent_tokens(uint32_t actual_tokens) const {
     if (actual_tokens > 0) {
       return persistent_tokens_.slice(
@@ -89,13 +92,6 @@ class CudaGraphPersistentParam {
           /*dim=*/0, /*start=*/0, /*end=*/actual_tokens);
     }
     return persistent_new_cache_slots_;
-  }
-  torch::Tensor persistent_block_tables(uint32_t actual_batch_size) const {
-    if (actual_batch_size > 0) {
-      return persistent_block_tables_.slice(
-          /*dim=*/0, /*start=*/0, /*end=*/actual_batch_size);
-    }
-    return persistent_block_tables_;
   }
   torch::Tensor hidden_states(uint32_t actual_tokens) const {
     if (actual_tokens > 0) {
@@ -194,9 +190,6 @@ class CudaGraphPersistentParam {
   torch::Tensor persistent_decode_qo_indptr_;
   absl::flat_hash_map<int32_t, torch::Tensor> grouped_decode_qo_indptr_;
   torch::Tensor persistent_kv_seq_lens_delta_;
-
-  // TODO maybe not used. or use q_cu_seq_lens instead.
-  torch::Tensor persistent_chunked_prefill_qo_indptr_;
 };
 
 // CUDA graph executor using libtorch CUDAGraph for memory management
@@ -214,7 +207,7 @@ class CudaGraph {
         is_piecewise_(is_piecewise) {}
 
   // Capture computation graph for given bucket num_tokens
-  bool capture(CausalLM* model,
+  bool capture(DecoderModel* model,
                const ModelArgs& args,
                const runtime::Options& options,
                const torch::Tensor& tokens,
@@ -276,7 +269,7 @@ class CudaGraphExecutorImpl final : public ExecutorImpl {
 
  private:
   // not own
-  CausalLM* model_ = nullptr;
+  DecoderModel* model_ = nullptr;
 
   void initialize();
 

@@ -90,8 +90,50 @@ runtime::Options make_runtime_options(double host_blocks_factor) {
   return options;
 }
 
-class CacheAllocationModel final : public CausalLM {
+class RecordingTransferWorker final : public LLMWorkerImpl {
  public:
+  RecordingTransferWorker(const ParallelArgs& parallel_args,
+                          const torch::Device& device,
+                          const runtime::Options& options,
+                          uint32_t transfer_result)
+      : LLMWorkerImpl(parallel_args, device, options),
+        transfer_result_(transfer_result) {}
+
+  uint32_t transfer_kv_blocks(
+      uint64_t /*batch_id*/,
+      const std::vector<BlockTransferInfo>& /*block_transfer_info*/) override {
+    ++vector_transfer_count_;
+    return transfer_result_;
+  }
+
+  uint32_t transfer_kv_blocks(
+      uint64_t /*batch_id*/,
+      Slice<BlockTransferInfo>& /*block_transfer_info*/) override {
+    ++slice_transfer_count_;
+    return transfer_result_;
+  }
+
+  StoreKeyHits prefetch_kv_blocks(
+      Slice<BlockTransferInfo>& block_transfer_info) override {
+    ++prefetch_count_;
+    return std::vector<uint8_t>(block_transfer_info.size(), /*value=*/1);
+  }
+
+  uint32_t vector_transfer_count() const { return vector_transfer_count_; }
+  uint32_t slice_transfer_count() const { return slice_transfer_count_; }
+  uint32_t prefetch_count() const { return prefetch_count_; }
+
+ private:
+  uint32_t transfer_result_ = 0;
+  uint32_t vector_transfer_count_ = 0;
+  uint32_t slice_transfer_count_ = 0;
+  uint32_t prefetch_count_ = 0;
+};
+
+class CacheAllocationModel final : public CausalLM, public DecoderModel {
+ public:
+  DecoderModel& model() override { return *this; }
+
   explicit CacheAllocationModel(torch::TensorOptions options)
       : options_(std::move(options)) {}
 

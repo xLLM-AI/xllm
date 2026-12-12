@@ -70,7 +70,6 @@ LLMWorkerImpl::LLMWorkerImpl(const ParallelArgs& parallel_args,
 }
 
 bool LLMWorkerImpl::init_model(ModelContext& context) {
-  CHECK(model_ == nullptr) << "Model is already initialized.";
 #if defined(USE_MUSA)
   static const bool use_pool_compute_stream = util::get_bool_env(
       "XLLM_MUSA_POOL_COMPUTE_STREAM", /*default_value=*/true);
@@ -104,12 +103,7 @@ bool LLMWorkerImpl::init_model(ModelContext& context) {
   }
 #endif
 
-  // Try to create a causal LM model
-  model_ = create_llm_model(context);
-
-  // Dont find model in causal models
-  CHECK(model_ != nullptr) << "Failed to create model.";
-  model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
+  WorkerImpl::init_model(context);
   model_executor_->set_dp_process_group(
       context.get_parallel_args().dp_local_process_group_);
 

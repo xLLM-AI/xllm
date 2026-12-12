@@ -141,7 +141,7 @@ VLMMaster::VLMMaster(const Options& options)
   const std::string model_type =
       get_model_type(options_.model_path(), options_.backend());
 #if defined(USE_NPU)
-  resolve_npu_kernel_backend(&options_, /*model_component=*/"causal_vlm");
+  resolve_npu_kernel_backend(options_);
 #endif
   options_.validate(model_type);
   options_.enable_mla(should_enable_mla(model_type, options_.backend()));
@@ -343,7 +343,9 @@ VLMMaster::VLMMaster(const Options& options)
                                         model_args_,
                                         tokenizer_,
                                         options_.max_processor_cache_items(),
-                                        engine->tokenizer_args());
+                                        engine->tokenizer_args(),
+                                        /*max_sequence_length=*/0,
+                                        options_.extension_impl());
       },
       vlm_engine_.get(),
       speculative_engine_.get());
@@ -764,15 +766,6 @@ void VLMMaster::count_chat_tokens(
         std::move(messages), params, MMInput{}, count);
     callback(std::move(status), count);
   });
-}
-
-bool VLMMaster::handle_rpc_response(const RequestOutput& output) {
-  if (xservice_client_ == nullptr) {
-    return false;
-  }
-  auto accepted = xservice_client_->generations({output});
-  CHECK_EQ(accepted.size(), 1);
-  return accepted.front();
 }
 
 std::vector<bool> VLMMaster::handle_rpc_responses(
