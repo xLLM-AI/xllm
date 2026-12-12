@@ -67,14 +67,26 @@ bool VLMWorkerImpl::init_model(ModelContext& context) {
                               canonical_model_registration_name(model_type),
                               implementation) == nullptr &&
                           ModelRegistry::get_model_backend(model_type) == "llm";
-  model_ = text_model ? create_llm_model(context) : create_vlm_model(context);
-  CHECK(model_ != nullptr) << "Failed to create model.";
+  if (text_model) {
+    auto model = create_llm_model(context);
+    CHECK(model != nullptr) << "Failed to create model.";
+    language_model_ = model.get();
+    model_executor_ =
+        std::make_unique<Executor>(model.get(), context, options_);
+    model_ = std::move(model);
+  } else {
+    auto model = create_vlm_model(context);
+    CHECK(model != nullptr) << "Failed to create model.";
+    language_model_ = &model->language_model();
+    model_executor_ =
+        std::make_unique<Executor>(model.get(), context, options_);
+    model_ = std::move(model);
+  }
   if (options_.eplb_worker_config().enabled) {
-    CHECK(model_->supports_eplb())
+    CHECK(language_model_->supports_eplb())
         << "Model does not support EPLB expert weight migration: "
         << model_type;
   }
-  model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
   model_executor_->set_dp_process_group(
       context.get_parallel_args().dp_local_process_group_);
   initialize_eplb(context);

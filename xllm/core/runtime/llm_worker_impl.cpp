@@ -105,11 +105,11 @@ bool LLMWorkerImpl::init_model(ModelContext& context) {
 #endif
 
   // Try to create a causal LM model
-  model_ = create_llm_model(context);
-
-  // Dont find model in causal models
-  CHECK(model_ != nullptr) << "Failed to create model.";
-  model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
+  auto model = create_llm_model(context);
+  CHECK(model != nullptr) << "Failed to create model.";
+  model_executor_ = std::make_unique<Executor>(model.get(), context, options_);
+  language_model_ = model.get();
+  model_ = std::move(model);
   model_executor_->set_dp_process_group(
       context.get_parallel_args().dp_local_process_group_);
 
@@ -218,6 +218,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
     return std::nullopt;
   }
 
+  const bool should_compute_logits = sampling_params.num_sample_seqs() > 0;
   torch::Tensor lm_head_input_indices;
   torch::Tensor selected_hidden;
   torch::Tensor logits = compute_logits(model_output,
@@ -237,7 +238,7 @@ std::optional<ForwardOutput> LLMWorkerImpl::step_internal(
                                    dp_driver_ ||
                                    options_.num_speculative_tokens() > 0;
   if (return_model_output) {
-    if (sampling_params.num_sample_seqs() > 0) {
+    if (should_compute_logits) {
       output.logprobs = sampling_params.logprobs();
       output.max_top_logprobs = sampling_params.max_top_logprobs();
       if (!input.skip_sampling_for_logits_only) {

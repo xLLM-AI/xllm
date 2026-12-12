@@ -29,17 +29,6 @@ limitations under the License.
 namespace py = pybind11;
 
 namespace xllm {
-namespace {
-
-struct PythonObjectHolder final {
-  explicit PythonObjectHolder(py::object value) : value(std::move(value)) {}
-
-  ~PythonObjectHolder() { clear_python_object(value); }
-
-  py::object value;
-};
-
-}  // namespace
 
 void register_attention_metadata_views(py::module_& module) {
   py::class_<PyAttentionMetadataView>(module, "AttentionMetadataView")
@@ -379,9 +368,7 @@ py::object PyAttentionMetadataView::prepared_attention_state() const {
   if (!prepared_attention_holder_) {
     return py::none();
   }
-  return std::static_pointer_cast<PythonObjectHolder>(
-             prepared_attention_holder_)
-      ->value;
+  return py::reinterpret_borrow<py::object>(prepared_attention_holder_.get());
 }
 
 void PyAttentionMetadataView::set_prepared_attention_state(py::object value) {
@@ -389,16 +376,14 @@ void PyAttentionMetadataView::set_prepared_attention_state(py::object value) {
     prepared_attention_holder_.reset();
     return;
   }
-  prepared_attention_holder_ =
-      std::make_shared<PythonObjectHolder>(std::move(value));
+  prepared_attention_holder_ = share_python_object(std::move(value));
 }
 
 py::object PyAttentionMetadataView::dsa_metadata() const {
   if (!dsa_metadata_holder_) {
     return py::none();
   }
-  return std::static_pointer_cast<PythonObjectHolder>(dsa_metadata_holder_)
-      ->value;
+  return py::reinterpret_borrow<py::object>(dsa_metadata_holder_.get());
 }
 
 void PyAttentionMetadataView::set_dsa_metadata(py::object value) {
@@ -406,7 +391,7 @@ void PyAttentionMetadataView::set_dsa_metadata(py::object value) {
     dsa_metadata_holder_.reset();
     return;
   }
-  dsa_metadata_holder_ = std::make_shared<PythonObjectHolder>(std::move(value));
+  dsa_metadata_holder_ = share_python_object(std::move(value));
 }
 
 py::object PyAttentionMetadataView::dsa_positions() const {
