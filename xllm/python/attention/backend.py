@@ -861,6 +861,11 @@ class AttentionBackend(ABC):
         """Whether this backend implements MLA execution."""
         return False
 
+    @property
+    def supports_device_kv_lengths(self) -> bool:
+        """Whether a captured decode graph can take its KV lengths from device memory."""
+        return False
+
     @abstractmethod
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         pass
