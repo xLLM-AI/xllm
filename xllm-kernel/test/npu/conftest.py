@@ -9,20 +9,15 @@ import pytest
 torch_npu = pytest.importorskip("torch_npu", reason="NPU integration tests require torch_npu")
 
 # Register the packaged Ascend-C vendor before CANN initializes.
-from xllm_kernel import _ascendc_opp  # noqa: F401
-
-if (os.environ.get("XLLM_KERNEL_OVERRIDE_LASER_ATTENTION") or "mindiesd") in (
-    "mindiesd",
-    "npu.mindiesd.laser_attention",
-) and find_spec("mindiesd") is not None:
-    # The SDK must register its vendor operators before CANN initializes.
-    import mindiesd  # noqa: F401
-
-from xllm_kernel import initialize
+from xllm_kernel import (
+    _ascendc_opp,  # noqa: F401
+    initialize,
+)
 from xllm_kernel.ops.attention.dsv41 import ASCENDC_OPERATIONS as V41_ASCENDC_OPERATIONS
 from xllm_kernel.ops.attention.dsv41 import TILELANG_OPERATIONS as V41_TILELANG_OPERATIONS
 from xllm_kernel.ops.attention.dsv41 import TRITON_OPERATIONS as V41_TRITON_OPERATIONS
 from xllm_kernel.ops.attention.gdn.mega import has_mega_gdn_mtp_decode_varlen
+from xllm_kernel.ops.attention.laser import configure_npu_laser_ops
 from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2
 from xllm_kernel.ops.collectives import HCCL_OPERATIONS, has_matmul_reduce_scatter
 from xllm_kernel.ops.engram import OPERATIONS as ENGRAM_OPERATIONS
@@ -30,6 +25,8 @@ from xllm_kernel.ops.gemm import has_grouped_matmul_out
 from xllm_kernel.ops.hyper_connection import has_hc_pre_delayed
 from xllm_kernel.ops.moe import FUSED_MOE_GMM1_OPERATIONS, has_fused_moe_gmm1
 from xllm_kernel.ops.normalization import has_rms_norm_cast
+
+configure_npu_laser_ops()
 
 
 @pytest.fixture

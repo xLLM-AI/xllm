@@ -42,6 +42,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/distributed_config.h"
+#include "core/framework/config/dit_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/platform/device_name_utils.h"
 #include "core/platform/npu/native_host_path.h"
@@ -169,8 +170,6 @@ bool configure_bundled_npu_ops() {
 // links against the pip-installed torch_npu .so directly.
 // The caller owns the interpreter and holds the GIL during initialization.
 void init_npu_python_runtime(int32_t device_index) {
-  CHECK_GE(device_index, 0);
-
   const aclError acl_ret = aclInit(nullptr);
   CHECK(acl_ret == ACL_SUCCESS || acl_ret == ACL_ERROR_INTERNAL_ERROR)
       << "aclInit failed with error " << acl_ret;
@@ -195,29 +194,26 @@ void init_npu_python_runtime(int32_t device_index) {
       },
       py::call_guard<py::gil_scoped_release>()));
 
-  {
-    py::gil_scoped_acquire gil;
-    py::exec(
-        "import os, sys\n"
-        "os.environ['TORCH_DEVICE_BACKEND_AUTOLOAD'] = '0'\n"
-        "import torch\n"
-        "orig = torch._C._get_accelerator\n"
-        "try:\n"
-        "    torch._C._get_accelerator = lambda: torch.device('cpu')\n"
-        "    import torch_npu\n"
-        "finally:\n"
-        "    torch._C._get_accelerator = orig\n"
-        "import torch_npu.npu as _npu_mod\n"
-        "try:\n"
-        "    torch_npu._C._npu_init()\n"
-        "except RuntimeError as e:\n"
-        "    if 'already initialized' not in str(e).lower():\n"
-        "        raise\n"
-        "_npu_mod._initialized = True\n"
-        "_npu_mod._original_pid = os.getpid()\n"
-        "torch_npu._C._npu_setDevice(" +
-        std::to_string(device_index) + ")\n");
-  }
+  py::exec(
+      "import os, sys\n"
+      "os.environ['TORCH_DEVICE_BACKEND_AUTOLOAD'] = '0'\n"
+      "import torch\n"
+      "orig = torch._C._get_accelerator\n"
+      "try:\n"
+      "    torch._C._get_accelerator = lambda: torch.device('cpu')\n"
+      "    import torch_npu\n"
+      "finally:\n"
+      "    torch._C._get_accelerator = orig\n"
+      "import torch_npu.npu as _npu_mod\n"
+      "try:\n"
+      "    torch_npu._C._npu_init()\n"
+      "except RuntimeError as e:\n"
+      "    if 'already initialized' not in str(e).lower():\n"
+      "        raise\n"
+      "_npu_mod._initialized = True\n"
+      "_npu_mod._original_pid = os.getpid()\n"
+      "torch_npu._C._npu_setDevice(" +
+      std::to_string(device_index) + ")\n");
 }
 
 std::string build_priority_line(const std::vector<std::string>& desired_order,
@@ -734,6 +730,19 @@ std::vector<int32_t> default_npu_cpu_affinity(int32_t node_rank,
 }
 
 bool initialize_npu_startup(std::optional<int32_t> device_index) {
+  CHECK_GE(device_index.value_or(0), 0);
+  const auto& model_config = ModelConfig::get_instance();
+  if (model_config.backend() == "dit" &&
+      ModelConfig::is_python_model_impl(model_config.model_impl()) &&
+      DiTConfig::get_instance().dit_laser_attention_enabled()) {
+    try {
+      py::module_::import(/*name=*/"xllm.python")
+          .attr(/*key=*/"configure_dit_laser_ops")();
+    } catch (const py::error_already_set& error) {
+      LOG(ERROR) << error.what();
+      return false;
+    }
+  }
   if (!configure_bundled_npu_ops()) {
     return false;
   }

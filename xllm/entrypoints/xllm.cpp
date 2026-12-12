@@ -293,10 +293,6 @@ void validate_config(const std::string& model_type) {
   validate_kv_cache_store_config(
       model_type, model_config, kv_cache_config, kv_cache_store_config);
 
-  if (model_config.backend().empty()) {
-    LOG(FATAL) << "Model is not supported currently, model type: "
-               << model_type;
-  }
   if (model_config.max_encoder_cache_size() < 0) {
     LOG(FATAL) << "max_encoder_cache_size must be >= 0.";
   }
@@ -414,6 +410,10 @@ int run() {
 
   if (model_config.backend().empty()) {
     model_config.backend(xllm::get_model_backend(model_path));
+    if (model_config.backend().empty()) {
+      LOG(FATAL) << "Model is not supported currently, model type: "
+                 << xllm::get_model_type(model_path);
+    }
   }
 
   const std::string local_ip = net::get_local_ip_addr();
@@ -450,6 +450,15 @@ int run() {
 
   // validate config before creating master
   validate_config(model_type);
+
+#if defined(USE_NPU)
+  {
+    py::gil_scoped_acquire gil;
+    if (!initialize_npu_startup()) {
+      return 1;
+    }
+  }
+#endif
 
   if (distributed_config.node_rank() == 0 &&
       execution_config.random_seed() < 0) {
@@ -599,9 +608,6 @@ int main(int argc, char** argv) {
   // Reacquire the GIL before finalization so Python atexit hooks run before
   // extension-module static destructors (including Triton's pybind objects).
   py::scoped_interpreter interpreter(/*init_signal_handlers=*/false);
-  if (!initialize_npu_startup()) {
-    return 1;
-  }
   py::gil_scoped_release release;
 #endif
 
