@@ -135,7 +135,8 @@ proto::DisaggPDService_Stub* DisaggPDConnector::channel_for(
 folly::Expected<int32_t, Status> DisaggPDConnector::reserve_decode(
     Request& request,
     const InstanceInfo& prefill,
-    const InstanceInfo& decode) {
+    InstanceInfo decode,
+    bool uses_eagle_draft_input) {
   auto* stub = channel_for(decode.rpc_address);
   if (stub == nullptr) {
     return folly::makeUnexpected(
@@ -150,6 +151,7 @@ folly::Expected<int32_t, Status> DisaggPDConnector::reserve_decode(
   reqs.set_prefill_name(prefill.name);
   auto* proto_request = reqs.add_reqs();
   fill_pd_request(request, proto_request);
+  proto_request->set_uses_eagle_draft_input(uses_eagle_draft_input);
   reqs.mutable_cluster_infos()->mutable_cluster_ids()->Add(
       prefill.cluster_ids.begin(), prefill.cluster_ids.end());
   reqs.mutable_cluster_infos()->mutable_addrs()->Add(prefill.addrs.begin(),
@@ -187,6 +189,10 @@ folly::Expected<int32_t, Status> DisaggPDConnector::reserve_decode(
     return folly::makeUnexpected(
         Status{StatusCode::UNKNOWN, "Invalid Decode reservation response"});
   }
+  if (response->uses_eagle_draft_input() != uses_eagle_draft_input) {
+    return folly::makeUnexpected(
+        Status{StatusCode::UNAVAILABLE, "Incompatible Eagle draft handoff"});
+  }
   if (!proto_request->media_spans().empty() &&
       !response->supports_media_handoff()) {
     return folly::makeUnexpected(
@@ -201,7 +207,7 @@ folly::Expected<int32_t, Status> DisaggPDConnector::reserve_decode(
                                           "Invalid Decode cache mappings"});
     }
     destination->request_id = request.request_id();
-    destination->remote_instance_info = decode;
+    destination->remote_instance_info = std::move(decode);
     const auto& sequences = request.sequences();
     for (const auto& sequence : sequences) {
       sequence->kv_state().start_pd_send(&sequence == &sequences.back()

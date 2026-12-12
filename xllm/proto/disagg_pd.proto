@@ -112,6 +112,7 @@ message DisaggRequest {
   CompletionResponseType response_type = 58;
 
   repeated MediaSpan media_spans = 59;
+  bool uses_eagle_draft_input = 60;
 }
 
 // response for DisaggRequests from decode instance.
@@ -136,6 +137,7 @@ message DisaggResponse {
   // is opaque to the PD protocol.
   repeated KVTransferGroup groups = 20;
   bool supports_media_handoff = 22;
+  bool uses_eagle_draft_input = 23;
 }
 
 message KVTransferGroup {

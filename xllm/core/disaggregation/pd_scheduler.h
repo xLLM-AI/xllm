@@ -96,6 +96,7 @@ class PDScheduler : public ContinuousScheduler<> {
   void dispatch_requests();
   // prefill-2: for prefill send first token to decode
   void prefill_send_first_generation();
+  bool uses_eagle_draft_input() const;
 
   // decode-2: for decode receive first token from prefill
   bool decode_recv_first_generation(const std::string& req_id,

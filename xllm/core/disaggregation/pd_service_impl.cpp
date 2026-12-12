@@ -206,7 +206,9 @@ void PDServiceImpl::decode_recv_new_requests(
     auto* resp = response->add_resps();
     resp->set_req_id(req.req_id());
 
-    if (req.best_of() < req.n() ||
+    resp->set_uses_eagle_draft_input(scheduler_.uses_eagle_draft_input());
+    if (req.uses_eagle_draft_input() != resp->uses_eagle_draft_input() ||
+        req.best_of() < req.n() ||
         (response_options_.enable_response_formatting &&
          (req.service_req_id().empty() ||
           (req.response_type() != proto::CHAT_COMPLETION &&

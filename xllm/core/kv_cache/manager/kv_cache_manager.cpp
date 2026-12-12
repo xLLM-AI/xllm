@@ -290,7 +290,8 @@ KVCacheManager::KVCacheManager(
       dp_size,
       std::move(block_options),
       options_.num_embedding_blocks(),
-      page_allocator);
+      page_allocator,
+      options_.track_embedding_releases());
   if (options_.enable_host_offload()) {
     auto host = std::make_unique<HostKVConnector>(
         *scheduler_tasks_, *device_blocks_, options_, transfer_coordinator);

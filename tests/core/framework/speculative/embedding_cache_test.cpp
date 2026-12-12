@@ -136,6 +136,25 @@ TEST(FirstDraftCacheTest, PreservesTopkAcrossLocalBatches) {
                            torch::tensor(/*values=*/{{42}, {43}, {41}})));
 }
 
+TEST(FirstDraftCacheTest, RetainsSingleStepTokensWithoutHiddenStates) {
+  FirstDraftCache cache;
+  EmbeddingInput embedding;
+  embedding.embedding_ids = {0, 1};
+  embedding.request_ids = {"a", "b"};
+  cache.write(
+      embedding, {{torch::tensor(/*values=*/{11, 22}), {}}, nullptr, {}}, {});
+  embedding.embedding_ids = {1};
+  embedding.request_ids = {"b"};
+  cache.write(
+      embedding, {{torch::tensor(/*values=*/{33}), {}}, nullptr, {}}, {});
+  embedding.embedding_ids = {1, 0};
+  embedding.request_ids = {"b", "a"};
+  const auto draft = cache.take(embedding, /*keep_logits=*/false);
+  EXPECT_FALSE(draft.input_.hidden_states_.defined());
+  EXPECT_TRUE(torch::equal(draft.input_.token_ids_,
+                           torch::tensor(/*values=*/{33, 11})));
+}
+
 TEST(FirstDraftCacheTest, MixesTransferredAndReorderedLocalProposals) {
   FirstDraftCache cache;
   EmbeddingInput embedding;

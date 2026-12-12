@@ -58,6 +58,11 @@ limitations under the License.
 namespace xllm {
 
 namespace {
+
+bool needs_draft_logits(bool probabilistic, const SamplingParameters& target) {
+  return probabilistic && target.sampling_mode() != SamplingMode::GREEDY &&
+         !target.seeds().defined();
+}
 constexpr int64_t kMaxBoundDecodeBlockTableWidth = (1 << 15) - 1;
 
 MtpTopkStatePtr select_sampled_topk(const MtpTopkStatePtr& state,
@@ -517,7 +522,11 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
     if (!options_.enable_disagg_pd() || role != InstanceRole::PREFILL) {
       embedding_cache_->write_prefill_target_context(
           embedding.embedding_ids, embedding.request_ids, sampled_token_ids);
-      cache_first_draft(prepared, std::move(draft_output));
+      cache_first_draft(
+          prepared,
+          std::move(draft_output),
+          needs_draft_logits(options_.enable_probabilistic_draft(),
+                             input.sampling_params));
     }
   }
   output.sample_output.clear_embeddings();
@@ -528,19 +537,20 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
 void MTPWorkerImpl::cache_first_draft(
     const ForwardInput& prepared_input,
     ForwardOutput&& output,
+    bool keep_logits,
     std::span<const size_t> failed_sequence_indices) {
   const auto& embedding = prepared_input.input_params.embedding;
   auto& sample = output.sample_output;
+  const bool multi_step = options_.num_speculative_tokens() > 1;
   first_draft_cache_.write(
       embedding,
-      {{std::move(sample.next_tokens), std::move(sample.embeddings)},
-       options_.num_speculative_tokens() > 1
-           ? select_sampled_topk(
-                 output.mtp_topk_state,
-                 prepared_input.sampling_params.logits_indices())
-           : nullptr,
-       options_.enable_probabilistic_draft() ? std::move(output.logits)
-                                             : torch::Tensor()},
+      {{std::move(sample.next_tokens),
+        multi_step ? std::move(sample.embeddings) : torch::Tensor()},
+       multi_step ? select_sampled_topk(
+                        output.mtp_topk_state,
+                        prepared_input.sampling_params.logits_indices())
+                  : nullptr,
+       keep_logits ? std::move(output.logits) : torch::Tensor()},
       failed_sequence_indices);
 }
 
@@ -577,17 +587,18 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
           << embedding.request_ids[i];
     }
   }
-  const auto& target_sampling = raw_input.sampling_params;
-  const bool keep_draft_logits =
-      options_.enable_probabilistic_draft() &&
-      target_sampling.sampling_mode() != SamplingMode::GREEDY &&
-      !target_sampling.seeds().defined();
+  const bool keep_draft_logits = needs_draft_logits(
+      options_.enable_probabilistic_draft(), raw_input.sampling_params);
   Timer draft_timer;
   std::vector<ForwardOutput> draft_outputs;
   draft_outputs.reserve(num_speculative_tokens);
   MtpTopkStatePtr mtp_topk_state;
   if (!warmup) {
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+    if (!embedding.eagle_draft_input_indices_.empty()) {
+      CHECK(compute_stream_->wait_event(raw_input.runtime.metadata_ready_event))
+          << "Failed to wait for transferred MTP draft input";
+    }
     auto proposal = first_draft_cache_.take(embedding, keep_draft_logits);
     auto& draft = draft_outputs.emplace_back();
     draft.sample_output.next_tokens = std::move(proposal.input_.token_ids_);
@@ -818,11 +829,19 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
       draft_token_ids = torch::stack(draft_token_steps, /*dim=*/1);
     }
     torch::Tensor draft_logits;
-    if (draft_outputs.front().logits.defined()) {
+    const auto with_logits = std::ranges::find_if(
+        draft_outputs,
+        [](const auto& output) { return output.logits.defined(); });
+    if (with_logits != draft_outputs.end()) {
       std::vector<torch::Tensor> draft_logit_steps;
       draft_logit_steps.reserve(draft_outputs.size());
       for (const auto& draft_output : draft_outputs) {
-        draft_logit_steps.push_back(draft_output.logits);
+        draft_logit_steps.push_back(
+            draft_output.logits.defined()
+                ? draft_output.logits
+                : FirstDraftCache::deterministic_logits(
+                      draft_output.sample_output.next_tokens,
+                      with_logits->logits));
       }
       draft_logits = torch::stack(draft_logit_steps, /*dim=*/1);
     }
@@ -859,7 +878,6 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
     CHECK(target_context_ready_event == nullptr ||
           target_context_ready_event->synchronize())
         << "failed to wait for accepted MTP tokens before JSON replay";
-    target_context_ready_event.reset();
 
     const auto mismatches = detail::find_json_token_mismatches(
         input.json_object_states, accepted_tokens_host);
@@ -917,10 +935,9 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
         .ready_event_ = target_context_ready_event,
     });
   } else {
-    CHECK(!target_context_ready_event ||
+    CHECK(has_json || !target_context_ready_event ||
           target_context_ready_event->synchronize())
         << "failed to wait for pending MTP target context";
-    target_context_ready_event.reset();
     host_prefix =
         to_cpu_contiguous(accepted_tokens_host, /*dtype=*/torch::kInt64);
     embedding_cache_->write_target_context(embedding.embedding_ids,
@@ -957,7 +974,13 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
     CHECK_EQ(draft.sample_output.next_tokens.numel(), batch_size);
     maybe_broadcast_spec_tokens(draft.sample_output.next_tokens,
                                 prepared.sampling_params.sampling_mode());
-    cache_first_draft(prepared, std::move(draft), failed_sequence_indices);
+    cache_first_draft(prepared,
+                      std::move(draft),
+                      needs_draft_logits(options_.enable_probabilistic_draft(),
+                                         input.sampling_params),
+                      overlap
+                          ? std::span<const size_t>{}
+                          : std::span<const size_t>(failed_sequence_indices));
     COUNTER_ADD(speculative_execution_latency_seconds_draft,
                 draft_timer.elapsed_seconds());
   }

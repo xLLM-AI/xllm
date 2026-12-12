@@ -50,7 +50,8 @@ class DisaggPDConnector final : public PDConnector, private KVConnector {
   folly::Expected<int32_t, Status> reserve_decode(
       Request& request,
       const InstanceInfo& prefill,
-      const InstanceInfo& decode) override;
+      InstanceInfo decode,
+      bool uses_eagle_draft_input) override;
   PDConnector::Allocation reserve_destination(
       const std::shared_ptr<Request>& request) override;
   void bind_batch(BatchGroup& batches, uint32_t kv_split_size) override;

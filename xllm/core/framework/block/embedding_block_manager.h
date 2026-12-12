@@ -24,12 +24,14 @@ namespace xllm {
 
 class EmbeddingBlockManager final : public BlockManagerImpl {
  public:
-  explicit EmbeddingBlockManager(uint32_t num_blocks);
+  explicit EmbeddingBlockManager(uint32_t num_blocks,
+                                 bool track_releases = true);
   void free(int32_t block_id) override;
   std::vector<int32_t> take_released_ids();
 
  private:
   std::mutex mutex_;
+  std::vector<char> pending_release_;
   std::vector<int32_t> released_ids_;
 };
 

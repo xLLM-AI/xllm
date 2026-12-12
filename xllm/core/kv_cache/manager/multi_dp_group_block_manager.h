@@ -32,7 +32,8 @@ class MultiDPGroupBlockManager final {
   MultiDPGroupBlockManager(int32_t dp_size,
                            BlockManager::Options block_options,
                            uint32_t num_embedding_blocks,
-                           VmmKVPageAllocator* page_allocator);
+                           VmmKVPageAllocator* page_allocator,
+                           bool track_releases = true);
   size_t size() const { return block_managers_.size(); }
   CompositeBlockManager& at(size_t rank) { return *block_managers_.at(rank); }
   const CompositeBlockManager& at(size_t rank) const {

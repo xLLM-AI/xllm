@@ -381,7 +381,7 @@ void PDScheduler::dispatch_requests() {
       continue;
     }
 
-    const InstanceInfo remote_info =
+    InstanceInfo remote_info =
         xservice_client_->get_instance_info(selected_instance);
     if (remote_info.name.empty()) {
       output_dispatcher_->process_failed_request(
@@ -411,7 +411,10 @@ void PDScheduler::dispatch_requests() {
               << remote_topo.tp_size;
     }
     const auto reservation =
-        pd_connector_->reserve_decode(*request, instance_info_, remote_info);
+        pd_connector_->reserve_decode(*request,
+                                      instance_info_,
+                                      std::move(remote_info),
+                                      uses_eagle_draft_input());
     if (!reservation.hasValue()) {
       release_failed_request(request);
       output_dispatcher_->process_failed_request(request, reservation.error());
@@ -456,6 +459,11 @@ void PDScheduler::dispatch_requests() {
   }
 }
 
+bool PDScheduler::uses_eagle_draft_input() const {
+  return options_.num_speculative_tokens() > 0 &&
+         SpeculativeConfig::is_eagle_family(options_.speculative_algorithm());
+}
+
 void PDScheduler::prefill_send_first_generation() {
   if (running_sequences_.empty()) {
     return;
@@ -483,9 +491,7 @@ void PDScheduler::prefill_send_first_generation() {
                                 requests = std::move(requests)]() mutable {
     const bool include_linear =
         has_linear_attention_layers(engine_->model_args());
-    const bool requires_eagle_draft_input =
-        options_.num_speculative_tokens() > 0 &&
-        SpeculativeConfig::is_eagle_family(options_.speculative_algorithm());
+    const bool requires_eagle_draft_input = uses_eagle_draft_input();
     for (auto& request : requests) {
       const Status status = pd_connector_->send_first_generation(
           *request, instance_info_, include_linear, requires_eagle_draft_input);
@@ -549,9 +555,7 @@ bool PDScheduler::decode_recv_first_generation(
     return false;
   }
   Sequence* sequence = request->sequences().front().get();
-  const bool requires_eagle_draft_input =
-      options_.num_speculative_tokens() > 0 &&
-      SpeculativeConfig::is_eagle_family(options_.speculative_algorithm());
+  const bool requires_eagle_draft_input = uses_eagle_draft_input();
   if (requires_eagle_draft_input) {
     if (sequence->get_embedding_block_id() < 0) {
       LOG(ERROR) << "Invalid Eagle draft slot, request_id: " << req_id;

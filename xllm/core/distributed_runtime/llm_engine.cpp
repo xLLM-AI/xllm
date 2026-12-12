@@ -39,6 +39,7 @@ limitations under the License.
 #include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/speculative/draft_config.h"
+#include "core/framework/speculative/eagle_draft_input.h"
 #include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
 #include "core/kv_cache/storage/host_cache_layout.h"
@@ -52,6 +53,17 @@ limitations under the License.
 #include "util/pretty_print.h"
 
 namespace xllm {
+
+bool LLMEngine::uses_first_draft_cache() const {
+  return options_.num_speculative_tokens() > 0 &&
+         SpeculativeConfig::is_eagle_family(options_.speculative_algorithm());
+}
+
+bool LLMEngine::accepts_eagle_draft(const EagleDraftInput& input) const {
+  return uses_first_draft_cache() &&
+         input.valid_handoff(
+             args_.vocab_size(), mtp_hidden_state_width(args_), dtype_);
+}
 
 LLMEngine::LLMEngine(const runtime::Options& options)
     : options_(options), dp_size_(options.dp_size()) {
@@ -289,6 +301,7 @@ bool LLMEngine::allocate_kv_cache(
           is_draft_engine))
       .max_seqs_per_batch(options_.max_seqs_per_batch())
       .num_speculative_tokens(num_speculative_tokens)
+      .track_embedding_releases(uses_first_draft_cache())
       // DECODE-side prefix cache participation is per-leaf and gated by the
       // predicate in composite_block_manager.cpp; a linear-attention
       // decode instance disables the LINEAR prefix cache.
@@ -409,7 +422,7 @@ ForwardOutput LLMEngine::step(BatchGroup& batch) {
   std::vector<ForwardInput> forward_inputs;
   const bool is_graph_warmup =
       forward_input_factory_->create_inputs(batch, args_, forward_inputs);
-  if (options_.num_speculative_tokens() > 0) {
+  if (uses_first_draft_cache()) {
     for (size_t rank = 0; rank < forward_inputs.size(); ++rank) {
       forward_inputs[rank].input_params.embedding.released_embedding_ids_ =
           kv_cache_manager_->take_released_embedding_ids(rank);

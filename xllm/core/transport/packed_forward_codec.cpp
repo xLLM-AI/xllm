@@ -1344,7 +1344,7 @@ const char* prepare_device_buffer_session(DeviceBufferSession& session,
 #endif
 }
 
-inline void deserialize_forward_input_payload(
+inline bool deserialize_forward_input_payload(
     const char* payload_base,
     const RawInputLayoutHeader& layout,
     ForwardInput& forward_input,
@@ -1473,16 +1473,20 @@ inline void deserialize_forward_input_payload(
   read_vector(context, draft_indices);
   EagleDraftInput draft_input;
   if (!draft_indices.empty()) {
-    CHECK(draft_indices.front() >= 0 &&
-          static_cast<size_t>(draft_indices.back()) <
-              embedding.embedding_ids.size() &&
-          std::ranges::adjacent_find(draft_indices, std::greater_equal<>()) ==
-              draft_indices.end())
-        << "Invalid packed Eagle draft input indices";
     read_tensor(context, draft_input.token_ids_, stream);
     read_tensor(context, draft_input.hidden_states_, stream);
-    CHECK(draft_input.has_sequences(draft_indices.size()))
-        << "Invalid packed Eagle draft input tensors";
+    if (draft_indices.front() < 0 ||
+        static_cast<size_t>(draft_indices.back()) >=
+            embedding.embedding_ids.size() ||
+        std::ranges::adjacent_find(draft_indices, std::greater_equal<>()) !=
+            draft_indices.end() ||
+        !draft_input.has_sequences(draft_indices.size())) {
+      if (has_device_buffer(context) && stream != nullptr) {
+        CHECK_EQ(stream->synchronize(), 0);
+      }
+      LOG(ERROR) << "Invalid packed Eagle draft input";
+      return false;
+    }
   }
   embedding.eagle_draft_input_ = std::move(draft_input);
   if (input_params.multimodal.has_value()) {
@@ -1599,6 +1603,7 @@ inline void deserialize_forward_input_payload(
   }
   runtime.input_host_buffer_has_layout = true;
   runtime.device_tensors_ready = device_tensors_ready;
+  return true;
 }
 
 bool packed_proto_to_forward_input_impl(
@@ -2031,13 +2036,15 @@ bool unpack_from_input_host_buffer(const ForwardInput& input,
       supports_contiguous_input_buffer(device.type()) &&
       ExecutionConfig::get_instance().use_contiguous_input_buffer();
   output = input.clone();
-  deserialize_forward_input_payload(
-      static_cast<const char*>(output.runtime.input_host_buffer.data_ptr()),
-      layout,
-      output,
-      device,
-      /*stream=*/nullptr,
-      materialize_device_buffer);
+  if (!deserialize_forward_input_payload(
+          static_cast<const char*>(output.runtime.input_host_buffer.data_ptr()),
+          layout,
+          output,
+          device,
+          /*stream=*/nullptr,
+          materialize_device_buffer)) {
+    return false;
+  }
   CHECK(input.input_host_sample_count == kUnknownPackedSampleCount ||
         input.input_host_sample_count == output.input_host_sample_count)
       << "Packed sample count does not match the sampling sequence count";
@@ -2244,10 +2251,8 @@ bool PackedForwardCodec::read_token_input(
     data_ptr =
         static_cast<const char*>(input.runtime.input_host_buffer.data_ptr());
   }
-  deserialize_forward_input_payload(
+  return deserialize_forward_input_payload(
       data_ptr, layout, input, device, stream_, materialize_device_buffer);
-
-  return true;
 }
 
 bool PackedForwardCodec::input_write(const ForwardInput& input) {

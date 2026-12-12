@@ -146,6 +146,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
                                     const torch::Tensor& verifier_kv_seq_lens);
   void cache_first_draft(const ForwardInput& prepared_input,
                          ForwardOutput&& output,
+                         bool keep_logits,
                          std::span<const size_t> failed_sequence_indices = {});
   std::optional<ForwardOutput> run_validate(
       const ForwardInput& input,

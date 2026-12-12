@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #include "core/framework/model/model_input_types.h"
@@ -49,8 +50,10 @@ Proposal take_indexed_batch(std::span<const IndexedProposal> proposals,
         async_h2d_tensor(cached_indices, draft_input.token_ids_.device());
     draft_input.token_ids_ =
         draft_input.token_ids_.index_select(/*dim=*/0, index);
-    draft_input.hidden_states_ =
-        draft_input.hidden_states_.index_select(/*dim=*/0, index);
+    if (draft_input.hidden_states_.defined()) {
+      draft_input.hidden_states_ =
+          draft_input.hidden_states_.index_select(/*dim=*/0, index);
+    }
     if (output.logits_.defined()) {
       output.logits_ = output.logits_.index_select(/*dim=*/0, index);
     }
@@ -68,11 +71,11 @@ Proposal assemble_proposals(std::span<const IndexedProposal> proposals,
   std::vector<torch::Tensor> tokens, hidden, logits;
   std::vector<MtpTopkState::TopkSource> topk;
   tokens.reserve(batch_size);
-  hidden.reserve(batch_size);
-  const bool collect_logits =
-      keep_logits && std::ranges::all_of(proposals, [](const auto& row) {
-        return row.second && row.second->logits_.defined();
-      });
+
+  const auto with_logits = std::ranges::find_if(proposals, [](const auto& row) {
+    return row.second && row.second->logits_.defined();
+  });
+  const bool collect_logits = keep_logits && with_logits != proposals.end();
   if (collect_logits) {
     logits.reserve(batch_size);
   }
@@ -83,18 +86,37 @@ Proposal assemble_proposals(std::span<const IndexedProposal> proposals,
     }
     auto draft_input = source.input_.select(proposal_index);
     tokens.emplace_back(std::move(draft_input.token_ids_));
-    hidden.emplace_back(std::move(draft_input.hidden_states_));
+    if (draft_input.hidden_states_.defined()) {
+      hidden.emplace_back(std::move(draft_input.hidden_states_));
+    }
     if (collect_logits) {
       logits.emplace_back(
-          source.logits_.narrow(/*dim=*/0, proposal_index, /*length=*/1));
+          source.logits_.defined()
+              ? source.logits_.narrow(/*dim=*/0, proposal_index, /*length=*/1)
+              : FirstDraftCache::deterministic_logits(
+                    tokens.back(), with_logits->second->logits_));
     }
   }
-  return {{torch::cat(tokens), torch::cat(hidden)},
+  return {{torch::cat(tokens),
+           hidden.size() == batch_size ? torch::cat(hidden) : torch::Tensor()},
           topk.size() == batch_size ? topk.front().first->gather_topk(topk)
                                     : nullptr,
           collect_logits ? torch::cat(logits) : torch::Tensor()};
 }
 }  // namespace
+
+torch::Tensor FirstDraftCache::deterministic_logits(
+    const torch::Tensor& tokens,
+    const torch::Tensor& reference) {
+  auto logits = torch::full({tokens.numel(), reference.size(/*dim=*/-1)},
+                            -std::numeric_limits<float>::infinity(),
+                            reference.options());
+  logits.scatter_(
+      /*dim=*/1,
+      tokens.to(/*dtype=*/torch::kLong).reshape(/*shape=*/{-1, 1}),
+      /*value=*/0.0);
+  return logits;
+}
 
 void FirstDraftCache::index_latest_batch() {
   if (!latest_draft_.input_.defined()) {
@@ -141,10 +163,12 @@ void FirstDraftCache::write(const EmbeddingInput& embedding,
         continue;
       }
       auto draft_input = previous->input_.select(proposal_index);
-      Proposal retained{
-          {draft_input.token_ids_.clone(), draft_input.hidden_states_.clone()},
-          nullptr,
-          {}};
+      Proposal retained{{draft_input.token_ids_.clone(),
+                         draft_input.hidden_states_.defined()
+                             ? draft_input.hidden_states_.clone()
+                             : torch::Tensor()},
+                        nullptr,
+                        {}};
       if (previous->topk_) {
         const MtpTopkState::TopkSource row{
             previous->topk_.get(), static_cast<int64_t>(proposal_index)};

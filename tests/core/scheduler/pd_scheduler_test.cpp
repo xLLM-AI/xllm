@@ -417,8 +417,8 @@ class TestPDScheduler final : public PDScheduler {
     decode.rpc_address = address;
     decode.cluster_ids = {2};
     decode.addrs = {"decode-worker"};
-    const auto reservation =
-        pd_connector_->reserve_decode(request, instance_info_, decode);
+    const auto reservation = pd_connector_->reserve_decode(
+        request, instance_info_, decode, uses_eagle_draft_input());
     return reservation.hasValue() && *reservation == 200;
   }
 

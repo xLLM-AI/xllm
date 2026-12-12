@@ -54,7 +54,9 @@ class EagleDraftInput final {
 
   EagleDraftInput select(int64_t sequence_index) const {
     return {token_ids_.narrow(/*dim=*/0, sequence_index, /*length=*/1),
-            hidden_states_.narrow(/*dim=*/0, sequence_index, /*length=*/1)};
+            hidden_states_.defined()
+                ? hidden_states_.narrow(/*dim=*/0, sequence_index, /*length=*/1)
+                : torch::Tensor()};
   }
 
   EagleDraftInput to(const torch::Device& device) const {

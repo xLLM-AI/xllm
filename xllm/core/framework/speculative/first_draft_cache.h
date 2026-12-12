@@ -37,6 +37,9 @@ class FirstDraftCache final {
     torch::Tensor logits_;
   };
 
+  static torch::Tensor deterministic_logits(const torch::Tensor& tokens,
+                                            const torch::Tensor& reference);
+
   void release(std::span<const int32_t> ids);
   void write(const EmbeddingInput& embedding,
              Proposal draft,
