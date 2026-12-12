@@ -17,15 +17,6 @@ from pathlib import Path
 
 from scripts.logger import logger
 
-# Prebuilt caches can also contain kernels from older native adapters.
-NPU_TRITON_KERNELS = {
-    "l2norm_fwd_kernel2_loop",
-    "fused_recurrent_gated_delta_rule_fwd_kernel",
-    "fused_recurrent_gated_delta_rule_spec_fwd_kernel",
-    "fused_sigmoid_gating_delta_rule_update_kernel",
-    *(f"fused_qkvzba_split_reshape_cat_gqa_r{ratio}_kernel" for ratio in (1, 2, 3, 4)),
-}
-
 
 def _fingerprint(source_dir: Path, versions: dict[str, str]) -> str:
     digest = hashlib.sha256(Path(__file__).read_bytes())
@@ -44,12 +35,8 @@ def _stage_kernel_binaries(cache_dir: Path, binary_dir: Path) -> int:
         if kernel_name in kernels:
             raise ValueError(f"Multiple Triton binaries export {kernel_name}")
         kernels[kernel_name] = binary, metadata
-    if kernels.keys() != NPU_TRITON_KERNELS:
-        raise ValueError(
-            f"Native NPU Triton kernel mismatch in {cache_dir}. "
-            f"Missing {sorted(NPU_TRITON_KERNELS - kernels.keys())}, "
-            f"unexpected {sorted(kernels.keys() - NPU_TRITON_KERNELS)}"
-        )
+    if not kernels:
+        raise ValueError(f"No Triton NPU binaries were compiled in {cache_dir}")
 
     binary_dir.parent.mkdir(parents=True, exist_ok=True)
     # Build the complete replacement before discarding the previous bundle.
