@@ -65,13 +65,11 @@ void Options::validate_shared_python_kv_cache(const ModelArgs& args) const {
   const auto& model_type = args.model_type();
   const bool is_draft = is_draft_engine();
   const bool mtp_draft = is_draft && is_qwen3_5_mtp_model_type(model_type);
-  const bool qwen_target = is_qwen3_5_target_model_type(model_type);
-  CHECK(model_type == "qwen3_next" || qwen_target || mtp_draft)
-      << "Shared Python KV cache requires a supported Qwen hybrid target "
+  CHECK(is_qwen3_5_target_model_type(model_type) || mtp_draft)
+      << "Shared Python KV cache requires a Qwen3.5 target "
          "or full-attention MTP draft.";
   CHECK((num_speculative_tokens() <= 0 && !is_draft) ||
-        (SpeculativeConfig::is_mtp_algorithm(speculative_algorithm()) &&
-         (qwen_target || mtp_draft)))
+        SpeculativeConfig::is_mtp_algorithm(speculative_algorithm()))
       << "Shared Python KV cache supports Qwen3.5 MTP only.";
   CHECK(!is_draft || (mtp_draft && !has_linear_attention_layers(args)))
       << "Shared Python KV cache requires a full-attention-only MTP draft.";

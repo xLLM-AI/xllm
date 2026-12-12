@@ -84,9 +84,8 @@ void validate_shared_kv_cache_config(const ModelArgs& args,
     CHECK_EQ(options.npu_kernel_backend(), "TORCH");
     options.validate_shared_python_kv_cache(args);
   } else {
-    CHECK(model_type == "qwen3_next" ||
-          is_qwen3_5_target_model_type(model_type))
-        << "Shared native KV cache requires a supported Qwen hybrid model.";
+    CHECK(is_qwen3_5_target_model_type(model_type))
+        << "Shared native KV cache requires a Qwen3.5 target.";
     CHECK(options.num_speculative_tokens() == 0 &&
           cache_namespace == CacheNamespace::MAIN && !options.enable_graph())
         << "Shared native KV cache requires ordinary eager decoding.";
