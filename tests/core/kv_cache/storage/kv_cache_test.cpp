@@ -296,7 +296,8 @@ TEST(NativeKVCacheTest, FP8PagesMatchBudgetAndKeepLinearStateDtypes) {
   estimate.block_size = 16;
   estimate.cache_size_in_bytes = 1024 * 1024;
   estimate.max_seqs_per_batch = 4;
-  const KVCacheCapacity capacity = KVCacheEstimator(args).estimate(estimate);
+  const KVCacheCapacity capacity = KVCacheEstimator::estimate(
+      KVCacheEstimator(args).layout(estimate), estimate);
   const KVCacheShape shape(capacity, args, /*world_size=*/1);
   const auto paged = build_paged_cache_partition(CachePartitionId{},
                                                  *capacity.model_layout(),
@@ -405,7 +406,6 @@ class GenericIndexerAllocationTest : public ::testing::Test {
     capacity.n_blocks(2).block_size(4);
     ModelArgs model_args;
     model_args.model_type("glm_moe_dsa")
-        .enable_mla(true)
         .n_heads(8)
         .n_kv_heads(2)
         .head_dim(8)
@@ -527,7 +527,6 @@ TEST_F(NpuKVCacheTest, VirtualMemoryPreservesSharedIndexerOwnership) {
   ModelArgs model_args;
   model_args.model_type("glm_moe_dsa")
       .n_layers(4)
-      .enable_mla(true)
       .n_heads(8)
       .n_kv_heads(2)
       .head_dim(8)
@@ -603,7 +602,6 @@ TEST_F(NpuKVCacheTest, PlannedPackedMlaPreservesAliasesAndIndexerStorage) {
   ModelArgs args;
   args.model_type("glm_moe_dsa")
       .n_layers(2)
-      .enable_mla(true)
       .n_heads(8)
       .n_kv_heads(2)
       .head_dim(576)
@@ -682,7 +680,6 @@ TEST_F(NpuKVCacheTest, PlannedLayoutPreservesNpuTensorDescriptors) {
   ModelArgs args;
   args.model_type("deepseek_v3")
       .n_layers(1)
-      .enable_mla(true)
       .kv_lora_rank(16)
       .qk_rope_head_dim(16);
   KVCacheCapacity capacity;
@@ -717,10 +714,9 @@ TEST_F(NpuKVCacheTest, VirtualMemoryRejectsNpuNzLayout) {
   KVCacheCapacity capacity;
   capacity.n_blocks(2).block_size(4);
   ModelArgs model_args;
-  model_args.model_type("deepseek_v3")
-      .enable_mla(true)
-      .kv_lora_rank(8)
-      .qk_rope_head_dim(4);
+  model_args.model_type(/*value=*/"deepseek_v3")
+      .kv_lora_rank(/*value=*/8)
+      .qk_rope_head_dim(/*value=*/4);
   const KVCacheShape shape(capacity, model_args, /*world_size=*/1);
 
   KVCacheCreateOptions options;
@@ -740,7 +736,6 @@ TEST_F(NpuKVCacheTest, InjectedAllocatorOwnsInt8IndexerAndFp16Scale) {
   capacity.n_blocks(2).block_size(4).enable_indexer_cache_quant(true);
   ModelArgs model_args;
   model_args.model_type("glm_moe_dsa")
-      .enable_mla(true)
       .n_heads(8)
       .n_kv_heads(2)
       .head_dim(8)
@@ -789,7 +784,6 @@ TEST(KVCacheTest, VirtualMemoryRejectsQuantizedIndexerCache) {
   capacity.n_blocks(2).block_size(4).enable_indexer_cache_quant(true);
   ModelArgs model_args;
   model_args.model_type("glm_moe_dsa")
-      .enable_mla(true)
       .n_heads(8)
       .n_kv_heads(2)
       .head_dim(8)
@@ -1131,13 +1125,10 @@ TEST(KVCacheTest, DraftShapeBorrowsSharedArenaCapabilityAndLogicalCapacity) {
   ModelArgs draft_args;
   draft_args.n_layers(1).n_heads(4).n_kv_heads(2).head_dim(16);
 
-  const KVCacheShape draft =
-      build_speculative_draft_kv_cache_shape(target,
-                                             KVCacheCapacity{},
-                                             draft_args,
-                                             /*block_size=*/16,
-                                             /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"auto");
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  const auto draft =
+      target.with_layout(ModelCacheLayout::for_storage(draft_args, options));
 
   EXPECT_EQ(draft.shared_draft_layers(), 1);
   EXPECT_EQ(draft.shared_slab_count(), 0);
@@ -1504,7 +1495,6 @@ TEST(KVCacheTest, MluSharedDsaLayersAllocateOnlyMlaCache) {
 
   ModelArgs model_args;
   model_args.model_type("glm_moe_dsa")
-      .enable_mla(true)
       .n_heads(8)
       .n_kv_heads(2)
       .head_dim(64)
@@ -1548,7 +1538,6 @@ TEST(KVCacheTest, MluMixedDsaLayersUseInjectedAllocatorForActualRoles) {
 
   ModelArgs model_args;
   model_args.model_type("glm_moe_dsa")
-      .enable_mla(true)
       .n_heads(8)
       .n_kv_heads(2)
       .head_dim(8)
@@ -2266,17 +2255,12 @@ TEST_P(DcpIndexerShapeTest, DraftUsesItsOwnSplitWithTargetBlockCount) {
   target_capacity.n_blocks(3).block_size(16).kv_split_size(8);
   const KVCacheShape target_shape(
       target_capacity, model_args, /*world_size=*/1);
-  KVCacheCapacity draft_capacity;
-  draft_capacity.kv_split_size(effective_kv_split_size())
-      .enable_indexer_cache_quant(true);
-
-  const KVCacheShape draft_shape =
-      build_speculative_draft_kv_cache_shape(target_shape,
-                                             draft_capacity,
-                                             model_args,
-                                             /*block_size=*/16,
-                                             /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"auto");
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  options.kv_split_size = effective_kv_split_size();
+  options.indexer_cache_dtype = "int8";
+  const auto draft_shape = target_shape.with_layout(
+      ModelCacheLayout::for_storage(model_args, options));
 
   EXPECT_EQ(draft_shape.key_cache_shape(), target_shape.key_cache_shape());
   ASSERT_TRUE(draft_shape.has_index_cache_shape());

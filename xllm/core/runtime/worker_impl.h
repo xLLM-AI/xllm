@@ -103,25 +103,13 @@ class WorkerImpl {
     return static_full_block_slots_ != nullptr;
   }
 
-  KVCacheCreateOptions shared_kv_cache_layout() const;
-  const ModelCacheLayout& cache_layout() const { return *cache_layout_; }
-
   // allocate kv cache. blocking call
   virtual bool allocate_kv_cache(const KVCacheShape& kv_cache_shape);
-  void allocate_kv_cache(const KVCacheShape& shape,
-                         const KVCacheCreateOptions& layout,
-                         std::shared_ptr<KVTransfer> transfer = nullptr);
   CausalLM* get_causal_lm() const { return model_.get(); }
   std::vector<KVCache>& kv_caches() { return kv_caches_; }
 
   virtual bool allocate_kv_cache_with_transfer(
       const KVCacheShape& kv_cache_shape);
-
-#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
-  virtual bool allocate_kv_cache_with_transfer(
-      std::shared_ptr<KVTransfer> kv_transfer,
-      const KVCacheShape& kv_cache_shape);
-#endif
 
   virtual void get_cache_info(uint64_t& cluster_id,
                               std::string& addr,
@@ -356,15 +344,6 @@ class WorkerImpl {
   bool can_prepare_npu_graph_decode_input(const BatchInputMeta& meta) const;
   bool can_skip_npu_graph_decode_sync(const BatchInputMeta& meta) const;
 
-  void allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
-                                 bool use_huge_page_allocator = false,
-                                 const KVCacheCreateOptions* layout = nullptr);
-
-  void configure_shared_kv_allocation(const KVCacheShape& kv_cache_shape,
-                                      KVCacheCreateOptions& create_options,
-                                      bool use_huge_page_allocator);
-  void register_kv_transfer(const KVCacheShape& kv_cache_shape);
-
   // Virtual memory residency sleep path.
   virtual bool virtual_memory_sleep(MasterStatus master_status);
 
@@ -374,7 +353,15 @@ class WorkerImpl {
 #endif
 
  private:
+  friend class DraftModelSpecWorkerImpl;
   friend class ScheduleOverlap;
+
+  void initialize_cache_layout(const KVCacheShape& shape,
+                               bool bind_model_shape = false);
+  KVCacheCreateOptions shared_kv_cache_layout() const;
+  void allocate_kv_cache(const KVCacheShape& shape,
+                         std::shared_ptr<KVTransfer> transfer,
+                         const KVCacheCreateOptions* shared_layout = nullptr);
 
   bool init_model_impl(const std::string& model_weights_path,
                        int32_t random_seed,

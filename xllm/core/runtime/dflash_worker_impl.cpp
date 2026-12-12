@@ -598,7 +598,7 @@ void DFlashWorkerImpl::write_context_kv(
           input.transfer_kv_infos,
           draft_impl_->context_.get_parallel_args(),
           layer_synchronizer,
-          /*is_spec_draft=*/true));
+          draft_impl_->kv_caches()));
     }
     return KVTransferCompletion{};
   }();

@@ -71,8 +71,6 @@ class MooncakeKVTransferState final {
   std::optional<WorkerCacheLayoutManifest> local_cache_layout() const;
   Status set_cache_peer(const WorkerCacheLayoutManifest& peer_manifest,
                         CachePeerMode mode);
-  bool has_outgoing_plan(const std::string& remote_addr,
-                         CacheNamespace cache_namespace) const;
   bool has_reshard_plan(const std::string& remote_addr) const;
   Status bind_outgoing_regions(const std::string& remote_addr,
                                const std::vector<KVTransferMapping>& mappings,
@@ -122,8 +120,6 @@ class MooncakeKVTransferEngine : public MooncakeTransferEngine {
       std::vector<VirtualKVCacheLayerGlobalOffsets>* layer_offsets,
       VmmKVPullSession* session = nullptr);
 
-  bool has_outgoing_plan(const std::string& remote_addr,
-                         CacheNamespace cache_namespace) const;
   virtual bool has_reshard_plan(const std::string& remote_addr) const;
 
   Status bind_outgoing_regions(const std::string& remote_addr,

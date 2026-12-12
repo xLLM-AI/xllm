@@ -78,7 +78,6 @@ limitations under the License.
 #include "core/kv_cache/storage/static_kv_tensor_allocator.h"
 #include "core/kv_cache/storage/vmm_kv_tensor_allocator.h"
 #include "core/kv_cache/transfer/vmm_kv_transfer_factory.h"
-#include "core/runtime/worker_cache_layout_creator.h"
 #include "core/runtime/worker_memory_resources.h"
 #include "core/runtime/worker_rendezvous.h"
 #include "framework/model/model_params.h"
@@ -291,46 +290,21 @@ KVCacheCreateOptions WorkerImpl::shared_kv_cache_layout() const {
   return layout;
 }
 
-void WorkerImpl::configure_shared_kv_allocation(
-    const KVCacheShape& kv_cache_shape,
-    KVCacheCreateOptions& create_options,
-    bool use_huge_page_allocator) {
-  if (KVCacheConfig::get_instance().enable_shared_kv_cache()) {
-    CHECK(!use_huge_page_allocator &&
-          create_options.tensor_allocator() == nullptr &&
-          kv_transfer_ == nullptr)
-        << "Shared KV cache owns its static allocator and does not support "
-           "huge pages or cache transfer.";
-    auto allocator =
-        create_static_kv_tensor_allocator(kv_cache_shape, create_options);
-    const StaticKVLayout& layout = allocator->layout();
-    static_full_block_slots_ = std::make_shared<LinearStateSlotTable>(
-        layout.num_slots(), layout.full_layer_count(), device_.unwrap());
-    create_options
-        .linear_state_slot_table(std::make_shared<LinearStateSlotTable>(
-            layout.num_slots(), layout.num_linear_groups(), device_.unwrap()))
-        .full_block_slot_table(static_full_block_slots_)
-        .static_layout(
-            std::shared_ptr<const StaticKVLayout>(allocator, &layout));
-    static_kv_cache_allocator_ = allocator;
-    create_options.tensor_allocator(std::move(allocator));
+void WorkerImpl::allocate_kv_cache(const KVCacheShape& kv_cache_shape,
+                                   std::shared_ptr<KVTransfer> transfer,
+                                   const KVCacheCreateOptions* shared_layout) {
+  const bool owns_shared_cache = kv_cache_shape.shared_slab_count() > 0;
+  const bool enable_vmm = KVCacheConfig::get_instance().enable_vmm_kvcache();
+  if (owns_shared_cache) {
+    CHECK(!shared_layout && !transfer && !enable_vmm)
+        << "Static shared KV allocation cannot use VMM or transfer.";
   }
-}
-
-void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
-                                           bool use_huge_page_allocator,
-                                           const KVCacheCreateOptions* layout) {
-  CHECK(model_ != nullptr) << "Model is not initialized.";
-  CHECK(kv_caches_.empty()) << "KV caches are already initialized.";
-
+  kv_transfer_ = std::move(transfer);
   const ModelArgs& args = context_.get_model_args();
   const int64_t num_layers = args.n_layers();
-  cache_layout_.emplace(create_worker_cache_layout(
-      args, options_, parallel_args_, kv_cache_shape, dtype_));
   KVCacheCreateOptions create_options(*cache_layout_);
   create_options.device(device_).model_id(options_.model_id());
 
-  const bool enable_vmm = KVCacheConfig::get_instance().enable_vmm_kvcache();
   const int32_t layerwise_split_size = parallel_args_.layerwise_split_size();
   if (layerwise_split_size > 1) {
     const int32_t split_rank = parallel_args_.rank() % layerwise_split_size;
@@ -358,7 +332,8 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
     CHECK(!options_.enable_disagg_pd())
         << "KV Cache quantization is not supported in PD disaggregation mode.";
   }
-  auto tensor_allocator = layout ? layout->tensor_allocator() : nullptr;
+  auto tensor_allocator =
+      shared_layout ? shared_layout->tensor_allocator() : nullptr;
   if (enable_vmm) {
     CHECK(!cache_layout_->is_grouped())
         << "Grouped KV cache layout does not support VirtualMemory cache.";
@@ -381,47 +356,45 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
   create_options.enable_vmm_kvcache(enable_vmm)
       .tensor_allocator(std::move(tensor_allocator));
 #if defined(USE_NPU)
-  create_options.enable_kv_cache_huge_page_allocator(use_huge_page_allocator);
+  create_options.enable_kv_cache_huge_page_allocator(kv_transfer_ != nullptr);
 #endif
-  if (layout == nullptr) {
-    configure_shared_kv_allocation(
-        kv_cache_shape, create_options, use_huge_page_allocator);
-  } else {
-    create_options.static_layout(layout->static_layout())
-        .shared_draft_cache(layout->shared_draft_cache())
-        .full_block_slot_table(layout->full_block_slot_table());
+  if (shared_layout) {
+    create_options.static_layout(shared_layout->static_layout())
+        .shared_draft_cache(shared_layout->shared_draft_cache())
+        .full_block_slot_table(shared_layout->full_block_slot_table());
     static_full_block_slots_ = create_options.full_block_slot_table();
+  } else if (owns_shared_cache) {
+    static_kv_cache_allocator_ =
+        create_static_kv_tensor_allocator(kv_cache_shape, create_options);
+    const auto& layout = static_kv_cache_allocator_->layout();
+    static_full_block_slots_ = std::make_shared<LinearStateSlotTable>(
+        layout.num_slots(), layout.full_layer_count(), device_.unwrap());
+    create_options
+        .linear_state_slot_table(std::make_shared<LinearStateSlotTable>(
+            layout.num_slots(), layout.num_linear_groups(), device_.unwrap()))
+        .full_block_slot_table(static_full_block_slots_)
+        .static_layout({static_kv_cache_allocator_, &layout})
+        .tensor_allocator(static_kv_cache_allocator_);
   }
 
   allocate_kv_caches(kv_caches_, kv_cache_shape, create_options);
   init_hierarchy_kv_transfer(kv_cache_shape, create_options);
+  if (kv_transfer_) {
+    kv_transfer_->configure_cache_layout(parallel_args_, *cache_layout_);
+    kv_transfer_->register_kv_cache(kv_caches_, kv_cache_shape, dtype_);
+  }
+  status_ = Status::READY;
 }
 
 bool WorkerImpl::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
-  allocate_kv_cache_storage(kv_cache_shape);
-
-  status_ = Status::READY;
+  initialize_cache_layout(kv_cache_shape);
+  allocate_kv_cache(kv_cache_shape, /*transfer=*/nullptr);
   return true;
-}
-
-void WorkerImpl::allocate_kv_cache(const KVCacheShape& shape,
-                                   const KVCacheCreateOptions& layout,
-                                   std::shared_ptr<KVTransfer> transfer) {
-  kv_transfer_ = std::move(transfer);
-  allocate_kv_cache_storage(shape, kv_transfer_ != nullptr, &layout);
-  status_ = Status::READY;
-}
-
-void WorkerImpl::register_kv_transfer(const KVCacheShape& kv_cache_shape) {
-  kv_transfer_->configure_cache_layout(
-      parallel_args_, *cache_layout_, options_.block_size(), false);
-  kv_transfer_->register_kv_cache(kv_caches_, kv_cache_shape, dtype_);
 }
 
 bool WorkerImpl::allocate_kv_cache_with_transfer(
     const KVCacheShape& kv_cache_shape) {
-  CHECK(model_ != nullptr) << "Model is not initialized.";
-  CHECK(kv_caches_.empty()) << "KV caches are already initialized.";
+  initialize_cache_layout(kv_cache_shape);
 
   const ModelArgs& model_args = context_.get_model_args();
   std::unique_ptr<VmmKVTransferProvider> memory_provider;
@@ -432,46 +405,19 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
         GlobalVirtualMemoryRegion::get_instance());
   }
 #endif
-  kv_transfer_ = KVTransferFactory::create(options_.transfer_listen_port(),
-                                           device_,
-                                           model_args.model_type(),
-                                           options_.model_id(),
-                                           std::move(memory_provider));
-  if (kv_transfer_ == nullptr) {
+  auto transfer = KVTransferFactory::create(options_.transfer_listen_port(),
+                                            device_,
+                                            model_args.model_type(),
+                                            options_.model_id(),
+                                            std::move(memory_provider));
+  if (!transfer) {
     LOG(ERROR) << "Failed to create KV cache transfer backend.";
     return false;
   }
-  kv_transfer_->initialize(device_.index());
-
-#if defined(USE_MLU)
-  constexpr bool use_huge_page_allocator = false;
-#else
-  constexpr bool use_huge_page_allocator = true;
-#endif
-  allocate_kv_cache_storage(kv_cache_shape, use_huge_page_allocator);
-  register_kv_transfer(kv_cache_shape);
-
-  status_ = Status::READY;
+  transfer->initialize(device_.index());
+  allocate_kv_cache(kv_cache_shape, std::move(transfer));
   return true;
 }
-
-#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
-bool WorkerImpl::allocate_kv_cache_with_transfer(
-    std::shared_ptr<KVTransfer> kv_transfer,
-    const KVCacheShape& kv_cache_shape) {
-  CHECK(model_ != nullptr) << "Model is not initialized.";
-  CHECK(kv_caches_.empty()) << "KV caches are already initialized.";
-
-  kv_transfer_ = kv_transfer;
-
-  allocate_kv_cache_storage(kv_cache_shape, /*use_huge_page_allocator=*/true);
-
-  register_kv_transfer(kv_cache_shape);
-
-  status_ = Status::READY;
-  return true;
-}
-#endif
 
 void WorkerImpl::get_cache_info(uint64_t& cluster_id,
                                 std::string& addr,

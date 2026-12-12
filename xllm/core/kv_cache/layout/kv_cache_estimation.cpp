@@ -22,6 +22,7 @@ limitations under the License.
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -44,9 +45,14 @@ namespace xllm {
 
 namespace {
 
-CacheLayoutOptions cache_layout_options(const KVCacheEstimateOptions& options) {
-  if (options.kv_cache_dtype == "fp8_e4m3") {
-    CHECK(!options.enable_shared_kv_cache)
+CacheLayoutOptions cache_layout_options(std::string_view model_type,
+                                        const KVCacheEstimateOptions& options) {
+  if (options.enable_shared_kv_cache) {
+    const bool grouped = is_deepseek_v4_family(model_type);
+    CHECK(grouped || !is_mla_model_type(model_type))
+        << "Shared static storage requires standard full attention.";
+    CHECK(grouped ? options.kv_cache_dtype != "fp8_e4m3"
+                  : options.kv_cache_dtype == "auto")
         << "Shared static storage requires model-dtype Full KV rows.";
   }
   CacheLayoutOptions layout;
@@ -296,7 +302,8 @@ void init_dsv4_counts(const ModelCacheLayout& layout,
         << "DSV4 draft options must be provided with draft model args";
     const ModelCacheLayout draft_layout(
         *options.draft_model_args,
-        cache_layout_options(*options.draft_options));
+        cache_layout_options(options.draft_model_args->model_type(),
+                             *options.draft_options));
     CHECK(draft_layout.is_grouped())
         << "DSV4 speculative kv cache estimation only supports DeepSeek V4 "
            "draft";
@@ -421,8 +428,6 @@ StaticKVLayoutSpec shared_layout_spec(const ModelCacheLayout& layout) {
   spec.ssm_row_bytes = static_cast<size_t>(layout.ssm_row_bytes());
   spec.checkpoint_stride =
       static_cast<size_t>(layout.linear_ssm_checkpoint_stride());
-  spec.full_layer_ids.reserve(layout.full_layers().size());
-  spec.linear_layer_ids.reserve(layout.linear_layers().size());
   spec.full_layer_ids.assign(layout.full_layers().begin(),
                              layout.full_layers().end());
   spec.linear_layer_ids.assign(layout.linear_layers().begin(),
@@ -438,13 +443,10 @@ void init_shared_counts(const ModelCacheLayout& model_layout,
   CHECK_EQ(options.layerwise_split_size, 1);
   CHECK_EQ(options.max_linear_state_cache_slots, 0)
       << "Shared static storage derives linear capacity from its arena.";
-  CHECK_EQ(options.kv_cache_dtype, "auto")
-      << "Shared static storage requires model-dtype Full KV rows.";
   CHECK_EQ(options.embedding_context_bytes_per_block, 0);
   CHECK_EQ(capacity->index_block_bytes(), 0);
   CHECK_EQ(capacity->scale_slot_size(), 0);
   CHECK_EQ(capacity->kpool_tail_slot_size(), 0);
-  CHECK(!model_layout.enable_mla());
   CHECK_EQ(model_layout.linear_key_head_dim(),
            model_layout.linear_value_head_dim());
   StaticKVLayoutSpec spec = shared_layout_spec(model_layout);
@@ -712,7 +714,7 @@ int64_t estimate_layerwise_split_block_count(
 
 int64_t KVCacheEstimator::estimate_memory_budget(
     const runtime::Options& options,
-    const KVCacheEstimateContext& context) const {
+    const KVCacheEstimateContext& context) {
   if (context.virtual_memory_cache_size.has_value()) {
     CHECK_GT(*context.virtual_memory_cache_size, 0)
         << "VirtualMemory KV cache budget must be positive";
@@ -757,9 +759,9 @@ int64_t KVCacheEstimator::estimate_memory_budget(
   return cache_size_in_bytes;
 }
 
-KVCacheCapacity KVCacheEstimator::estimate(
+KVCacheEstimateOptions KVCacheEstimator::runtime_options(
     const runtime::Options& options,
-    const KVCacheEstimateContext& context) const {
+    const KVCacheEstimateContext& context) {
   KVCacheEstimateOptions estimate_options;
   estimate_options.dtype = context.dtype;
   estimate_options.enable_shared_kv_cache =
@@ -798,34 +800,33 @@ KVCacheCapacity KVCacheEstimator::estimate(
   estimate_options.enable_dp_fair_token_budget =
       options.enable_dp_fair_token_budget();
   if (!context.is_multimodal) {
-    if (options.enable_mtp_draft_body_tp1() && options.is_draft_engine()) {
+    if (options.is_draft_engine() && options.enable_mtp_draft_body_tp1()) {
       estimate_options.world_size = 1;
     }
     estimate_options.layerwise_split_size =
         options.is_draft_engine() ? 1 : options.layerwise_split_size();
   }
 
-  return estimate(std::move(estimate_options));
+  return estimate_options;
 }
 
-namespace {
-
-KVCacheCapacity estimate_layout_capacity(
-    std::shared_ptr<const ModelCacheLayout> model_layout,
+KVCacheCapacity KVCacheEstimator::estimate(
+    ModelCacheLayout&& model_layout,
     const KVCacheEstimateOptions& options) {
   KVCacheCapacity kv_cache_cap;
   kv_cache_cap.cache_size_in_bytes(
       std::max<int64_t>(options.cache_size_in_bytes, 0));
   CHECK_GT(kv_cache_cap.cache_size_in_bytes(), 0)
       << "Available kv cache size must be greater than 0";
-  const ModelCacheLayout& layout = *model_layout;
-  const bool enable_dsv4_estimation = layout.is_grouped();
+  const bool enable_dsv4_estimation = model_layout.is_grouped();
   if (options.draft_model_args != nullptr) {
     CHECK(enable_dsv4_estimation) << "DSV4 speculative kv cache estimation "
                                      "only supports DeepSeek V4 target";
   }
-  kv_cache_cap.model_layout(std::move(model_layout))
-      .slot_size(layout.slot_size())
+  kv_cache_cap.model_layout(
+      std::make_shared<ModelCacheLayout>(std::move(model_layout)));
+  const auto& layout = *kv_cache_cap.model_layout();
+  kv_cache_cap.slot_size(layout.slot_size())
       .scale_slot_size(layout.scale_slot_size())
       .full_kv_dtype(layout.full_kv_dtype())
       .index_slot_size(layout.index_slot_size())
@@ -854,25 +855,22 @@ KVCacheCapacity estimate_layout_capacity(
   return kv_cache_cap;
 }
 
-}  // namespace
-
-KVCacheCapacity KVCacheEstimator::estimate(
-    KVCacheEstimateOptions options) const {
-  CacheLayoutOptions layout_options = cache_layout_options(options);
-  // Runtime consumers provide topology; the model adapter alone resolves heads.
+ModelCacheLayout KVCacheEstimator::layout(
+    const KVCacheEstimateOptions& options) const {
+  CacheLayoutOptions layout_options =
+      cache_layout_options(model_args_.model_type(), options);
   layout_options.n_local_kv_heads.reset();
   layout_options.n_local_linear_k_heads.reset();
   layout_options.n_local_linear_v_heads.reset();
-  return estimate_layout_capacity(
-      std::make_shared<ModelCacheLayout>(model_args_, layout_options), options);
+  return ModelCacheLayout(model_args_, layout_options);
 }
 
 KVCacheCapacity estimate_kv_cache_capacity(
     const ModelArgs& model_args,
     const KVCacheEstimateOptions& options) {
-  return estimate_layout_capacity(
-      std::make_shared<ModelCacheLayout>(model_args,
-                                         cache_layout_options(options)),
+  return KVCacheEstimator::estimate(
+      ModelCacheLayout(model_args,
+                       cache_layout_options(model_args.model_type(), options)),
       options);
 }
 

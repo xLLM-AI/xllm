@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <sstream>
@@ -180,26 +181,20 @@ void MooncakeKVTransferBase::initialize(int32_t device_id) {
 
 void MooncakeKVTransferBase::configure_cache_layout(
     const ParallelArgs& parallel_args,
-    const ModelCacheLayout& model_layout,
-    int32_t block_token_capacity,
-    bool is_spec_draft) {
+    const ModelCacheLayout& model_layout) {
   CHECK_GT(parallel_args.dp_size(), 0);
   CHECK_GT(parallel_args.cp_size(), 0);
   CHECK_GT(parallel_args.world_size(), 0);
-  CHECK_EQ(parallel_args.world_size() % parallel_args.dp_size(), 0);
-  CHECK_EQ(parallel_args.world_size() %
-               (parallel_args.dp_size() * parallel_args.cp_size()),
-           0);
+  const int64_t dp_cp_size =
+      int64_t{parallel_args.dp_size()} * parallel_args.cp_size();
+  CHECK_EQ(parallel_args.world_size() % dp_cp_size, 0);
+  const int32_t tp_size = parallel_args.world_size() / dp_cp_size;
+  const int32_t dp_group_size =
+      parallel_args.world_size() / parallel_args.dp_size();
+  const int32_t rank_in_dp = parallel_args.rank() % dp_group_size;
 
   CacheRegistrationContext context;
-  context.cache_namespace =
-      is_spec_draft ? CacheNamespace::SPEC_DRAFT : CacheNamespace::MAIN;
-  const int32_t tp_size = parallel_args.world_size() / parallel_args.dp_size() /
-                          parallel_args.cp_size();
-  const int32_t rank_in_dp =
-      parallel_args.rank() % (parallel_args.cp_size() * tp_size);
-  context.coordinates.dp_rank =
-      parallel_args.rank() / (parallel_args.cp_size() * tp_size);
+  context.coordinates.dp_rank = parallel_args.rank() / dp_group_size;
   context.coordinates.dp_size = parallel_args.dp_size();
   context.coordinates.tp_rank = rank_in_dp % tp_size;
   context.coordinates.tp_size = tp_size;
@@ -210,7 +205,6 @@ void MooncakeKVTransferBase::configure_cache_layout(
 
   context.tensor_layout = model_layout.tensor_layout_context(
       context.coordinates.tp_rank, context.coordinates.tp_size);
-  context.tensor_layout.block_token_capacity = block_token_capacity;
   context.layout_family = context.tensor_layout.head_major_layout
                               ? "head_token_dim"
                               : "token_head_dim";
@@ -225,9 +219,6 @@ void MooncakeKVTransferBase::configure_cache_layout(
   context.backend = "cpu";
 #endif
   context.fingerprint = model_layout.fingerprint();
-  context.cluster_id = cluster_id_;
-  context.addr = addr_;
-  context.listen_port = listen_port_;
   pending_registration_context_ = std::move(context);
 }
 
@@ -294,20 +285,14 @@ MooncakeKVTransferDefault::MooncakeKVTransferDefault(
 void MooncakeKVTransferDefault::register_kv_cache(
     std::vector<xllm::KVCache>& kv_caches,
     const KVCacheShape& kv_cache_shape,
-    torch::ScalarType dtype) {
-  const bool is_spec_draft = main_layout_.registered;
-  CHECK(!is_spec_draft || !spec_layout_.registered)
-      << "Spec draft kv cache is already registered.";
+    torch::ScalarType) {
+  CHECK(!kv_caches.empty()) << "KV cache registration requires caches.";
+  CHECK(!spec_layout_.first_cache_ &&
+        main_layout_.first_cache_ != kv_caches.data())
+      << "KV caches already registered.";
+  const bool is_spec_draft = main_layout_.first_cache_ != nullptr;
 
   const int64_t num_layers = static_cast<int64_t>(kv_caches.size());
-  bool has_v_cache = true;
-  if (!kv_caches.empty()) {
-    torch::Tensor value_cache = kv_caches[0].get_v_cache();
-    has_v_cache = value_cache.defined() && value_cache.numel() > 0;
-  }
-
-  (void)dtype;
-
   const int64_t ssm_checkpoint_stride =
       kv_cache_shape.linear_ssm_checkpoint_stride();
   if (pending_registration_context_.has_value()) {
@@ -335,7 +320,7 @@ void MooncakeKVTransferDefault::register_kv_cache(
   }
 
   BufLayout layout;
-  layout.num_layers = num_layers;
+  layout.first_cache_ = kv_caches.data();
   layout.layers.resize(static_cast<size_t>(num_layers));
   if (is_spec_draft) {
     layout.offset = main_layout_.offset + main_layout_.total_buf_cnt;
@@ -384,7 +369,7 @@ void MooncakeKVTransferDefault::register_kv_cache(
         CHECK(described_tensor.shard_descriptor.has_value());
         CacheTensorManifest tensor_manifest;
         tensor_manifest.cache_namespace =
-            pending_registration_context_->cache_namespace;
+            is_spec_draft ? CacheNamespace::SPEC_DRAFT : CacheNamespace::MAIN;
         tensor_manifest.layer_id = layer_id;
         tensor_manifest.role = static_cast<int32_t>(
             static_cast<KVCacheTensorRole::Value>(cache_tensor.role));
@@ -419,15 +404,7 @@ void MooncakeKVTransferDefault::register_kv_cache(
     CHECK(!layer_buffers.empty())
         << "No Mooncake cache tensor registered at layer " << layer_id;
   }
-  layout.registered = true;
-
-  if (!is_spec_draft) {
-    num_layers_ = num_layers;
-    has_v_cache_ = has_v_cache;
-    main_layout_ = layout;
-  } else {
-    spec_layout_ = layout;
-  }
+  (is_spec_draft ? spec_layout_ : main_layout_) = std::move(layout);
 
   register_kv_cache_impl(kv_caches, ssm_checkpoint_stride);
   if (pending_registration_context_.has_value()) {
@@ -440,16 +417,16 @@ void MooncakeKVTransferBase::publish_cache_layout(
     const std::vector<CacheTensorManifest>& tensor_manifests,
     const CacheRegistrationContext& registration_context) {
   CHECK(!tensor_manifests.empty());
-  if (registration_context.cache_namespace == CacheNamespace::MAIN) {
+  if (tensor_manifests.front().cache_namespace == CacheNamespace::MAIN) {
     local_cache_layout_.tensors.clear();
     local_cache_layout_.schema_version = kCacheLayoutSchemaVersion;
     local_cache_layout_.incarnation_id = incarnation_id_;
     local_cache_layout_.fingerprint = registration_context.fingerprint;
     local_cache_layout_.backend = registration_context.backend;
     local_cache_layout_.layout_family = registration_context.layout_family;
-    local_cache_layout_.cluster_id = registration_context.cluster_id;
-    local_cache_layout_.addr = registration_context.addr;
-    local_cache_layout_.listen_port = registration_context.listen_port;
+    local_cache_layout_.cluster_id = cluster_id_;
+    local_cache_layout_.addr = addr_;
+    local_cache_layout_.listen_port = listen_port_;
     local_cache_layout_.coordinates = registration_context.coordinates;
   } else {
     CHECK(!local_cache_layout_.tensors.empty())
@@ -472,15 +449,6 @@ void MooncakeKVTransferBase::publish_cache_layout(
   const Status status =
       mooncake_te_->set_local_cache_layout(local_cache_layout_);
   CHECK(status.ok()) << "Failed to publish cache layout: " << status.message();
-}
-
-void MooncakeKVTransferDefault::register_kv_cache_spec(
-    std::vector<xllm::KVCache>& kv_caches,
-    const KVCacheShape& kv_cache_shape,
-    torch::ScalarType dtype) {
-  CHECK(main_layout_.registered)
-      << "Main KV cache must be registered before spec draft KV cache.";
-  register_kv_cache(kv_caches, kv_cache_shape, dtype);
 }
 
 void MooncakeKVTransferDefault::add_buf(
@@ -545,8 +513,7 @@ bool MooncakeKVTransferDefault::append_buffer_mappings(
     std::vector<MooncakeTransferEngine::BufferTransferMapping>* buffer_mappings)
     const {
   CHECK(buffer_mappings != nullptr);
-  CHECK(layout.registered) << "KV cache is not registered.";
-  CHECK_EQ(layout.layers.size(), static_cast<size_t>(layout.num_layers));
+  CHECK(layout.first_cache_) << "KV cache is not registered.";
 
   std::unordered_map<int32_t, const KVTransferMapping*> mappings_by_group;
   mappings_by_group.reserve(mappings.size());
@@ -566,7 +533,7 @@ bool MooncakeKVTransferDefault::append_buffer_mappings(
 
   std::vector<int64_t> active_layer_ids;
   if (layer_ids.empty()) {
-    active_layer_ids.resize(static_cast<size_t>(layout.num_layers));
+    active_layer_ids.resize(layout.layers.size());
     std::iota(active_layer_ids.begin(), active_layer_ids.end(), 0);
   } else {
     active_layer_ids = layer_ids;
@@ -574,7 +541,7 @@ bool MooncakeKVTransferDefault::append_buffer_mappings(
 
   for (int64_t layer_id : active_layer_ids) {
     CHECK_GE(layer_id, 0) << "layer_id must be non-negative";
-    CHECK_LT(layer_id, layout.num_layers) << "layer_id out of range";
+    CHECK_LT(layer_id, std::ssize(layout.layers)) << "layer_id out of range";
   }
 
   for (int64_t layer_id : active_layer_ids) {
@@ -651,7 +618,7 @@ bool MooncakeKVTransferDefault::pull_kv_blocks(
           main_layout_, layer_ids, mappings, &buffer_mappings)) {
     return false;
   }
-  if (spec_layout_.registered &&
+  if (spec_layout_.first_cache_ &&
       !append_buffer_mappings(
           spec_layout_, layer_ids, mappings, &buffer_mappings)) {
     return false;
@@ -697,12 +664,15 @@ void MooncakeKVTransferBase::merge_kv_blocks(
 std::vector<std::string> MooncakeKVTransferDefault::push_kv_blocks(
     std::unordered_map<std::string, KVCacheInfo>& merged_kv_infos,
     std::shared_ptr<KVPushSynchronizerImpl>& layer_synchronizer,
-    bool is_spec_draft,
+    std::span<const KVCache> source_caches,
     int32_t kv_split_rank,
     int32_t kv_split_size) {
+  const bool is_spec_draft = source_caches.data() == spec_layout_.first_cache_;
   const BufLayout& layout = is_spec_draft ? spec_layout_ : main_layout_;
-  CHECK(layout.registered) << "KV cache is not registered.";
-  const int64_t num_layers = layout.num_layers;
+  CHECK(layout.first_cache_ && layout.first_cache_ == source_caches.data() &&
+        layout.layers.size() == source_caches.size())
+      << "Source KV cache is not registered.";
+  const int64_t num_layers = std::ssize(layout.layers);
 
   std::vector<std::string> keys;
   keys.reserve(merged_kv_infos.size());
@@ -844,7 +814,6 @@ void MooncakeVmmKVTransfer::register_kv_cache(
         CHECK(described_tensor.shard_descriptor.has_value());
 
         CacheTensorManifest manifest;
-        manifest.cache_namespace = registration_context->cache_namespace;
         manifest.layer_id = layer_id;
         manifest.role = static_cast<int32_t>(
             static_cast<KVCacheTensorRole::Value>(cache_tensor.role));
@@ -1009,10 +978,9 @@ bool MooncakeVmmKVTransfer::pull_kv_blocks(
 std::vector<std::string> MooncakeVmmKVTransfer::push_kv_blocks(
     std::unordered_map<std::string, KVCacheInfo>& merged_kv_infos,
     std::shared_ptr<KVPushSynchronizerImpl>& layer_synchronizer,
-    bool is_spec_draft,
+    std::span<const KVCache>,
     int32_t kv_split_rank,
     int32_t kv_split_size) {
-  (void)is_spec_draft;
   return push_kv_blocks_impl(
       merged_kv_infos, layer_synchronizer, kv_split_rank, kv_split_size);
 }

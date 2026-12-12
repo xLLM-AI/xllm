@@ -128,6 +128,22 @@ KVCacheShape::KVCacheShape(const KVCacheCapacity& capacity,
   }
 }
 
+KVCacheShape KVCacheShape::with_layout(const ModelCacheLayout& layout) const {
+  CHECK(!layout.enable_linear_attention())
+      << "Rebinding requires an explicit linear-state capacity.";
+  CHECK(!layout.enable_kpool_cache() ||
+        kpool_layout_ != KPoolCacheLayout::COMPRESSED_WITH_TAIL ||
+        has_kpool_tail_shape())
+      << "Compressed KPool requires a planned tail shape.";
+  KVCacheCapacity capacity;
+  capacity.n_blocks(key_cache_shape().front())
+      .shared_draft_layers(shared_draft_layers_);
+  if (has_kpool_tail_shape()) {
+    capacity.num_linear_state_blocks(kpool_tail_shape().front());
+  }
+  return KVCacheShape(capacity, layout);
+}
+
 const std::vector<int64_t>& KVCacheShape::key_cache_shape() const {
   CHECK(key_cache_shape_.has_value()) << "key_cache_shape is not initialized.";
   return *key_cache_shape_;
@@ -340,46 +356,6 @@ KVCacheShape KVCacheShape::from_proto(const proto::KVCacheShape& proto_shape) {
 const std::vector<int64_t>& KVCacheShape::empty_shape() {
   static const std::vector<int64_t> kEmptyShape;
   return kEmptyShape;
-}
-
-KVCacheShape build_speculative_draft_kv_cache_shape(
-    const KVCacheShape& target_kv_cache_shape,
-    KVCacheCapacity draft_capacity,
-    const ModelArgs& draft_model_args,
-    int64_t block_size,
-    int64_t draft_world_size,
-    const std::string& kv_cache_dtype) {
-  CHECK(!target_kv_cache_shape.key_cache_shape().empty())
-      << "target KV cache shape must contain key cache shape";
-  if (target_kv_cache_shape.has_grouped_cache_layout()) {
-    return target_kv_cache_shape;
-  }
-
-  const bool has_linear_capacity = draft_capacity.num_linear_state_blocks() > 0;
-  draft_capacity
-      .shared_draft_layers(target_kv_cache_shape.shared_draft_layers())
-      .n_blocks(target_kv_cache_shape.key_cache_shape()[0])
-      .block_size(block_size)
-      .kpool_layout(target_kv_cache_shape.kpool_layout());
-  if (target_kv_cache_shape.has_kpool_tail_shape()) {
-    draft_capacity
-        .num_linear_state_blocks(target_kv_cache_shape.kpool_tail_shape()[0])
-        .kpool_tail_len(target_kv_cache_shape.kpool_tail_shape()[2]);
-  }
-  CacheLayoutOptions options = storage_layout_options(
-      draft_capacity, draft_model_args, draft_world_size);
-  options.kv_cache_dtype = kv_cache_dtype;
-  options.mla_packed_c8.reset();
-  const ModelCacheLayout layout =
-      ModelCacheLayout::for_storage(draft_model_args, options);
-  CHECK(!layout.enable_linear_attention() || has_linear_capacity)
-      << "Linear drafts require an explicit linear-state capacity.";
-  CHECK(!layout.enable_kpool_cache() ||
-        target_kv_cache_shape.kpool_layout() !=
-            KPoolCacheLayout::COMPRESSED_WITH_TAIL ||
-        target_kv_cache_shape.has_kpool_tail_shape())
-      << "Compressed KPool drafts require a target KPool tail shape.";
-  return KVCacheShape(draft_capacity, layout);
 }
 
 }  // namespace xllm

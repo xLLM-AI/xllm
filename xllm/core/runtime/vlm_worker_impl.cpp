@@ -149,7 +149,7 @@ std::optional<ForwardOutput> VLMWorkerImpl::step_internal(
           kv_transfer_->push_kv_blocks_async(input.transfer_kv_infos,
                                              context_.get_parallel_args(),
                                              std::move(layer_synchronizer),
-                                             options_.is_draft_engine()));
+                                             kv_caches_));
     }
 #endif
     return KVTransferCompletion{};

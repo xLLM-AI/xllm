@@ -66,29 +66,6 @@ ParallelArgs configure_draft_parallel_args(ParallelArgs parallel_args) {
   return parallel_args;
 }
 
-KVCacheCreateOptions DraftModelSpecWorkerImpl::build_draft_kv_cache_layout(
-    const KVCacheShape& shape) const {
-  const ModelArgs& args = draft_impl_->context_.get_model_args();
-  const int64_t num_layers = args.n_layers();
-  KVCacheCreateOptions layout;
-  if (shape.shared_draft_layers() > 0) {
-    const auto shared = impl_->shared_kv_cache_layout();
-    CHECK_EQ(shared.static_layout()->draft_layer_count(), num_layers);
-    CHECK(kv_transfer_ == nullptr && !shape.has_grouped_cache_layout() &&
-          !shape.has_conv_cache_shape() && args.index_n_heads() == 0 &&
-          draft_impl_->options().kv_cache_dtype() != "int8" &&
-          draft_impl_->options().indexer_cache_dtype() != "int8")
-        << "Static shared draft storage requires ordinary Full-only layers";
-    layout.static_layout(shared.static_layout())
-        .shared_draft_cache(true)
-        .full_block_slot_table(shared.full_block_slot_table())
-        .tensor_allocator(create_static_draft_kv_tensor_allocator(
-            std::static_pointer_cast<StaticKVTensorAllocator>(
-                shared.tensor_allocator())));
-  }
-  return layout;
-}
-
 #if defined(USE_NPU)
 void DraftModelSpecWorkerImpl::prepare_draft_padding(
     ModelParams& params,
@@ -275,25 +252,9 @@ bool DraftModelSpecWorkerImpl::init_model(const std::string& model_weights_path,
   return result;
 }
 
-KVCacheShape DraftModelSpecWorkerImpl::draft_kv_cache_shape(
-    const KVCacheShape& target_kv_cache_shape) const {
-  const ParallelArgs& draft_parallel_args =
-      draft_impl_->context_.get_parallel_args();
-  const int64_t draft_world_size =
-      target_kv_cache_shape.has_grouped_cache_layout()
-          ? -1
-          : get_dp_local_tp_size(draft_parallel_args);
-  KVCacheCapacity draft_capacity;
-  draft_capacity.kv_split_size(draft_parallel_args.kv_split_size_effective())
-      .enable_indexer_cache_quant(
-          draft_impl_->options().indexer_cache_dtype() == "int8");
-  return build_speculative_draft_kv_cache_shape(
-      target_kv_cache_shape,
-      draft_capacity,
-      draft_impl_->context_.get_model_args(),
-      options_.block_size(),
-      draft_world_size,
-      options_.kv_cache_dtype());
+bool DraftModelSpecWorkerImpl::bind_draft_model_cache_shape(
+    const KVCacheShape& target_shape) const {
+  return !target_shape.has_grouped_cache_layout();
 }
 
 std::tuple<int64_t, int64_t>
@@ -405,53 +366,92 @@ EmbeddingCache::Retention DraftModelSpecWorkerImpl::embedding_retention()
   return EmbeddingCache::Retention::TOKENS_ONLY;
 }
 
-bool DraftModelSpecWorkerImpl::allocate_pools(
+void DraftModelSpecWorkerImpl::allocate_pools(
     const KVCacheShape& kv_cache_shape,
-    absl::FunctionRef<bool(WorkerImpl&, const KVCacheShape&)> allocate) {
-  const WorkerImpl::Status target_status = impl_->get_status();
-  const bool bind_vmm_group =
-      KVCacheConfig::get_instance().enable_vmm_kvcache() &&
-      target_status == WorkerImpl::Status::LOADED &&
-      draft_impl_->get_status() == WorkerImpl::Status::LOADED &&
-      impl_->context_.get_model_id() != draft_impl_->context_.get_model_id();
-  bool target_allocated = true;
-  if (target_status == WorkerImpl::Status::LOADED) {
-    target_allocated = allocate(*impl_, kv_cache_shape);
-  } else {
-    CHECK_EQ(target_status, WorkerImpl::Status::READY);
-  }
-  if (draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
-    const auto shape = draft_kv_cache_shape(kv_cache_shape);
-    draft_impl_->allocate_kv_cache(
-        shape, build_draft_kv_cache_layout(shape), kv_transfer_);
-    if (kv_transfer_) {
-      kv_transfer_->configure_cache_layout(
-          draft_impl_->context_.get_parallel_args(),
-          draft_impl_->cache_layout(),
-          draft_impl_->options().block_size(),
-          true);
-      kv_transfer_->register_kv_cache_spec(
-          draft_impl_->kv_caches(), shape, draft_impl_->dtype());
-    }
-  } else {
-    CHECK_EQ(draft_impl_->get_status(), WorkerImpl::Status::READY);
+    bool with_transfer) {
+  const auto& planned_key_shape = kv_cache_shape.key_cache_shape();
+  CHECK(!planned_key_shape.empty()) << "Missing planned KV cache capacity.";
+  const auto target_status = impl_->get_status();
+  const auto draft_status = draft_impl_->get_status();
+  const bool allocate_target = target_status == WorkerImpl::Status::LOADED;
+  const bool allocate_draft = draft_status == WorkerImpl::Status::LOADED;
+  CHECK(allocate_target || target_status == WorkerImpl::Status::READY);
+  CHECK(allocate_draft || draft_status == WorkerImpl::Status::READY);
+  if (with_transfer && allocate_draft && !allocate_target) {
+    CHECK(kv_transfer_ && impl_->kv_transfer_ == kv_transfer_)
+        << "Target KV cache must be registered on the draft transfer.";
   }
 
-  embedding_cache_ = std::make_unique<EmbeddingCache>(
-      kv_cache_shape.key_cache_shape()[0], embedding_retention());
-  if (target_allocated) {
-    if (bind_vmm_group) {
-      // The scheduler's block IDs address both caches. Bind their mappings
-      // before the master reserves its first (padding) page group.
-      CHECK(WorkerMemoryResources::get_instance()
-                .kv_cache_memory()
-                .bind_mapping_group(impl_->context_.get_model_id(),
-                                    {impl_->context_.get_model_id(),
-                                     draft_impl_->context_.get_model_id()}));
-    }
-    finalize_hierarchy_kv_transfers();
+  const int64_t shared_draft_layers = kv_cache_shape.shared_draft_layers();
+  const bool shared_draft = allocate_draft && shared_draft_layers > 0;
+  KVCacheShape rebound_draft_shape;
+  const KVCacheShape* draft_shape = &kv_cache_shape;
+  if (allocate_target) {
+    impl_->initialize_cache_layout(kv_cache_shape);
   }
-  return target_allocated;
+  if (allocate_draft) {
+    const bool bind_model_shape = bind_draft_model_cache_shape(kv_cache_shape);
+    draft_impl_->initialize_cache_layout(kv_cache_shape, bind_model_shape);
+    if (bind_model_shape) {
+      rebound_draft_shape =
+          kv_cache_shape.with_layout(*draft_impl_->cache_layout_);
+      draft_shape = &rebound_draft_shape;
+    }
+  }
+  if (shared_draft) {
+    const ModelArgs& args = draft_impl_->context_.get_model_args();
+    CHECK(!with_transfer && !draft_shape->has_grouped_cache_layout() &&
+          !draft_shape->has_conv_cache_shape() && args.index_n_heads() == 0 &&
+          draft_impl_->options().kv_cache_dtype() != "int8" &&
+          draft_impl_->options().indexer_cache_dtype() != "int8")
+        << "Static shared draft storage requires ordinary Full-only layers";
+    CHECK_EQ(shared_draft_layers, args.n_layers());
+  }
+
+  prepare_hierarchy_kv_transfers();
+#if defined(USE_NPU) || defined(USE_MLU)
+  if (with_transfer && !kv_transfer_) {
+    kv_transfer_ = std::make_shared<MooncakeKVTransferDefault>(
+        device_.index(),
+        options_.transfer_listen_port(),
+        device_,
+        context_.get_model_args().model_type());
+    kv_transfer_->initialize(device_.index());
+  }
+#endif
+  const auto transfer = with_transfer ? kv_transfer_ : nullptr;
+  if (allocate_target) {
+    impl_->allocate_kv_cache(kv_cache_shape, transfer);
+  }
+  if (allocate_draft) {
+    KVCacheCreateOptions allocation;
+    if (shared_draft) {
+      const auto shared = impl_->shared_kv_cache_layout();
+      allocation.static_layout(shared.static_layout())
+          .shared_draft_cache(/*value=*/true)
+          .full_block_slot_table(shared.full_block_slot_table())
+          .tensor_allocator(create_static_draft_kv_tensor_allocator(
+              std::static_pointer_cast<StaticKVTensorAllocator>(
+                  shared.tensor_allocator())));
+    }
+    draft_impl_->allocate_kv_cache(
+        *draft_shape, transfer, shared_draft ? &allocation : nullptr);
+  }
+
+  embedding_cache_ = std::make_unique<EmbeddingCache>(planned_key_shape.front(),
+                                                      embedding_retention());
+  if (KVCacheConfig::get_instance().enable_vmm_kvcache() && allocate_target &&
+      allocate_draft &&
+      impl_->context_.get_model_id() != draft_impl_->context_.get_model_id()) {
+    // The scheduler's block IDs address both caches. Bind their mappings
+    // before the master reserves its first (padding) page group.
+    CHECK(WorkerMemoryResources::get_instance()
+              .kv_cache_memory()
+              .bind_mapping_group(impl_->context_.get_model_id(),
+                                  {impl_->context_.get_model_id(),
+                                   draft_impl_->context_.get_model_id()}));
+  }
+  finalize_hierarchy_kv_transfers();
 }
 
 std::optional<ForwardOutput> DraftModelSpecWorkerImpl::step(
@@ -470,29 +470,15 @@ std::optional<ForwardOutput> DraftModelSpecWorkerImpl::step(
 
 bool DraftModelSpecWorkerImpl::allocate_kv_cache(
     const KVCacheShape& kv_cache_shape) {
-  prepare_hierarchy_kv_transfers();
-  return allocate_pools(kv_cache_shape,
-                        [](WorkerImpl& worker, const KVCacheShape& shape) {
-                          return worker.allocate_kv_cache(shape);
-                        });
+  allocate_pools(kv_cache_shape, /*with_transfer=*/false);
+  return true;
 }
 
 #if defined(USE_NPU) || defined(USE_MLU)
 bool DraftModelSpecWorkerImpl::allocate_kv_cache_with_transfer(
     const KVCacheShape& kv_cache_shape) {
-  prepare_hierarchy_kv_transfers();
-  if (kv_transfer_ == nullptr) {
-    kv_transfer_ = std::make_shared<MooncakeKVTransferDefault>(
-        device_.index(),
-        options_.transfer_listen_port(),
-        device_,
-        context_.get_model_args().model_type());
-    kv_transfer_->initialize(device_.index());
-  }
-  return allocate_pools(
-      kv_cache_shape, [this](WorkerImpl& worker, const KVCacheShape& shape) {
-        return worker.allocate_kv_cache_with_transfer(kv_transfer_, shape);
-      });
+  allocate_pools(kv_cache_shape, /*with_transfer=*/true);
+  return true;
 }
 #endif
 

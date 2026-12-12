@@ -221,7 +221,6 @@ def _create_attention_backend(
             device=device,
             dtype=dtype,
             causal=first_attention.causal,
-            kv_cache_storage_head_dim=int(config.get("kv_cache_storage_head_dim", 0)),
         )
     raise NotImplementedError(f"No attention backend available for device type '{device.type}'")
 

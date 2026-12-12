@@ -19,17 +19,11 @@ limitations under the License.
 
 namespace xllm {
 
-class KVCacheShape;
-struct ParallelArgs;
-
 namespace runtime {
 class Options;
 }
 
-ModelCacheLayout create_worker_cache_layout(const ModelArgs& model_args,
-                                            const runtime::Options& options,
-                                            const ParallelArgs& parallel_args,
-                                            const KVCacheShape& cache_shape,
-                                            torch::ScalarType dtype);
+void pad_kv_cache_for_flashinfer(const runtime::Options& options,
+                                 ModelCacheLayout& layout);
 
 }  // namespace xllm

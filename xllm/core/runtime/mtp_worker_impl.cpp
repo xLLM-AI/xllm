@@ -263,15 +263,12 @@ int64_t MTPWorkerImpl::get_embedding_placeholder_size() const {
   return mtp_hidden_state_width(impl_->context_.get_model_args());
 }
 
-KVCacheShape MTPWorkerImpl::draft_kv_cache_shape(
-    const KVCacheShape& target_kv_cache_shape) const {
-  if (options_.enable_mtp_draft_body_tp1() ||
-      KVCacheConfig::get_instance().enable_vmm_kvcache() ||
-      target_kv_cache_shape.shared_draft_layers() > 0) {
-    return DraftModelSpecWorkerImpl::draft_kv_cache_shape(
-        target_kv_cache_shape);
-  }
-  return target_kv_cache_shape;
+bool MTPWorkerImpl::bind_draft_model_cache_shape(
+    const KVCacheShape& target_shape) const {
+  return (options_.enable_mtp_draft_body_tp1() ||
+          KVCacheConfig::get_instance().enable_vmm_kvcache() ||
+          target_shape.shared_draft_layers() > 0) &&
+         DraftModelSpecWorkerImpl::bind_draft_model_cache_shape(target_shape);
 }
 
 EmbeddingCache::Retention MTPWorkerImpl::embedding_retention() const {

@@ -189,7 +189,7 @@ class DeferredPushTransfer final : public KVTransfer {
   std::vector<std::string> push_kv_blocks(
       std::unordered_map<std::string, KVCacheInfo>& /*infos*/,
       std::shared_ptr<KVPushSynchronizerImpl>& /*synchronizer*/,
-      bool /*is_spec_draft*/,
+      std::span<const KVCache> /*source_caches*/,
       int32_t /*kv_split_rank*/,
       int32_t /*kv_split_size*/) override {
     return {};
@@ -198,8 +198,8 @@ class DeferredPushTransfer final : public KVTransfer {
       const std::vector<TransferKVInfo>& /*transfers*/,
       const ParallelArgs& /*parallel_args*/,
       std::shared_ptr<KVPushSynchronizerImpl> synchronizer,
-      bool is_spec_draft) override {
-    EXPECT_FALSE(is_spec_draft);
+      std::span<const KVCache> source_caches) override {
+    EXPECT_EQ(source_caches.size(), 1u);
     ++calls_;
     synchronizer_ = std::move(synchronizer);
     return completion_.getSemiFuture();
@@ -227,7 +227,12 @@ class PushTestWorker final : public Worker {
   bool allocate_registered_cache(const KVCacheShape& shape,
                                  std::shared_ptr<KVTransfer> transfer) {
     this->dtype_ = torch::kFloat32;
-    return this->allocate_kv_cache_with_transfer(std::move(transfer), shape);
+    if (!this->allocate_kv_cache(shape)) {
+      return false;
+    }
+    transfer->register_kv_cache(this->kv_caches_, shape, this->dtype_);
+    this->kv_transfer_ = std::move(transfer);
+    return true;
   }
   void disable_result_driver() {
     this->driver_ = false;

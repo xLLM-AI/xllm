@@ -81,13 +81,14 @@ std::optional<PagedCachePartition> make_paged_partition(
     return std::nullopt;
   }
   const CacheScalarType value_dtype = cache_scalar_type(options.dtype);
+  const bool is_mla = model_args.enable_mla();
   const bool packed_mla = layout.enable_mla_kv_cache_quant();
   const bool quantized_kv = layout.scale_slot_size() > 0;
   const CacheScalarType kv_dtype =
       packed_mla || quantized_kv ? CacheScalarType::INT8 : value_dtype;
   std::vector<CacheComponent> components;
   components.reserve(8);
-  if (model_args.enable_mla()) {
+  if (is_mla) {
     components.emplace_back(
         CacheComponent{CacheComponentRole::MLA_LATENT, kv_dtype, layers});
     if (model_args.qk_rope_head_dim() > 0) {
@@ -111,7 +112,7 @@ std::optional<PagedCachePartition> make_paged_partition(
   if (quantized_kv && !packed_mla) {
     components.emplace_back(CacheComponent{
         CacheComponentRole::KEY_SCALE, CacheScalarType::FLOAT32, layers});
-    if (!model_args.enable_mla() || model_args.qk_rope_head_dim() > 0) {
+    if (!is_mla || model_args.qk_rope_head_dim() > 0) {
       components.emplace_back(CacheComponent{
           CacheComponentRole::VALUE_SCALE, CacheScalarType::FLOAT32, layers});
     }
@@ -287,9 +288,7 @@ std::vector<bool> resolve_indexer_cache_enabled_layers(const ModelArgs& args) {
 
 ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
                                    const CacheLayoutOptions& options)
-    : ModelCacheLayout(args,
-                       options,
-                       /*geometry_only=*/false) {}
+    : ModelCacheLayout(args, options, /*geometry_only=*/false) {}
 
 ModelCacheLayout ModelCacheLayout::for_storage(
     const ModelArgs& args,
@@ -305,7 +304,6 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
       ssm_dtype_(args.linear_num_value_heads() > 0
                      ? resolve_ssm_dtype(args.mamba_ssm_dtype(), options.dtype)
                      : options.dtype),
-      enable_mla_(args.enable_mla()),
       linear_key_head_dim_(args.linear_key_head_dim()),
       linear_value_head_dim_(args.linear_value_head_dim()),
       block_size_(options.block_size),
@@ -326,6 +324,19 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
       budget_sliding_window_(args.sliding_window()) {
   KVCacheConfig::validate_dtype(options.kv_cache_dtype);
   CHECK_GT(options.world_size, 0) << "world_size must be positive";
+  tensor_layout_context_.enable_mla = args.enable_mla();
+  if (options.kv_cache_dtype == "fp8_e4m3") {
+#if defined(USE_CUDA)
+    CHECK_EQ(options.kv_split_size, 1)
+        << "Native FP8 KV requires local attention pages.";
+    CHECK(options.dtype == torch::kBFloat16 ||
+          options.dtype == torch::kFloat16);
+    CHECK(!tensor_layout_context_.enable_mla && args.index_n_heads() == 0)
+        << "Native CUDA KV formats require standard full attention.";
+    CHECK(head_dim_ == 128 || head_dim_ == 256);
+#endif
+    full_kv_dtype_ = CacheScalarType::FLOAT8_E4M3FN;
+  }
 #if defined(USE_NPU)
   use_npu_nz_layout_ = use_npu_nz_kv_cache_layout(args.model_type());
 #endif
@@ -372,7 +383,6 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
       args.linear_num_value_heads();
   tensor_layout_context_.linear_key_head_dim = linear_key_head_dim_;
   tensor_layout_context_.linear_value_head_dim = linear_value_head_dim_;
-  tensor_layout_context_.enable_mla = enable_mla_;
 #if defined(USE_MLU) || defined(USE_ILU)
   tensor_layout_context_.head_major_layout = true;
 #endif
@@ -381,26 +391,12 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
                  std::to_string(head_dim_) + ":" +
                  std::to_string(tensor_layout_context_.index_head_count);
   enable_mla_kv_cache_quant_ =
-      args.enable_mla() &&
+      tensor_layout_context_.enable_mla &&
       util::enable_mla_packed_c8(enable_kv_cache_quant_, args.model_type());
   if (geometry_only && options.mla_packed_c8) {
     enable_mla_kv_cache_quant_ = *options.mla_packed_c8;
   }
   enable_indexer_cache_quant_ = options.indexer_cache_dtype == "int8";
-  if (options.kv_cache_dtype == "fp8_e4m3") {
-    full_kv_dtype_ = CacheScalarType::FLOAT8_E4M3FN;
-#if defined(USE_CUDA)
-    CHECK_EQ(options.kv_split_size, 1)
-        << "Native FP8 KV requires local attention pages.";
-    CHECK(options.dtype == torch::kBFloat16 ||
-          options.dtype == torch::kFloat16);
-    CHECK(!args.enable_mla() && args.index_n_heads() == 0)
-        << "Native CUDA KV formats require standard full attention.";
-    CHECK(args.head_dim() == 128 || args.head_dim() == 256);
-    CHECK_EQ(get_kv_cache_storage_head_dim(args), args.head_dim())
-        << "Native quantized KV does not support padded head dimensions.";
-#endif
-  }
   kpool_layout_ = options.kpool_layout.value_or(
       Platform::is_npu() ? (uses_compressed_kpool_tail_cache(args)
                                 ? KPoolCacheLayout::COMPRESSED_WITH_TAIL
@@ -520,6 +516,16 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
   }
 }
 
+void ModelCacheLayout::pad_full_kv_heads_for_flashinfer() {
+  if (grouped_cache_ || tensor_layout_context_.enable_mla ||
+      key_block_shape_.back() != 96) {
+    return;
+  }
+  slot_size_ = (slot_size_ / key_block_shape_.back()) * 128;
+  key_block_shape_.back() = 128;
+  value_block_shape_->back() = 128;
+}
+
 void ModelCacheLayout::initialize_storage_geometry(const ModelArgs& args) {
   tensor_layout_context_.linear_ssm_checkpoint_stride =
       linear_ssm_checkpoint_stride_;
@@ -531,7 +537,7 @@ void ModelCacheLayout::initialize_storage_geometry(const ModelArgs& args) {
         mla_packed_c8_row_bytes(args.kv_lora_rank(), args.qk_rope_head_dim());
     key_block_shape_ = {block_size_, 1, packed_width};
     value_block_shape_ = key_block_shape_;
-  } else if (enable_mla_) {
+  } else if (tensor_layout_context_.enable_mla) {
     if (use_npu_nz_layout_) {
       constexpr int64_t kNzAlignment = 16;
       key_block_shape_ = {
@@ -554,8 +560,7 @@ void ModelCacheLayout::initialize_storage_geometry(const ModelArgs& args) {
       }
     }
   } else {
-    key_block_shape_ = {
-        block_size_, n_local_kv_heads_, get_kv_cache_storage_head_dim(args)};
+    key_block_shape_ = {block_size_, n_local_kv_heads_, head_dim_};
     value_block_shape_ = key_block_shape_;
   }
   if (enable_indexer_cache_) {
@@ -605,7 +610,7 @@ void ModelCacheLayout::initialize_storage_geometry(const ModelArgs& args) {
   }
 #endif
 #if defined(USE_MLU) || defined(USE_DCU)
-  if (enable_mla_) {
+  if (tensor_layout_context_.enable_mla) {
     key_block_shape_.back() = args.kv_lora_rank() + args.qk_rope_head_dim();
     value_block_shape_.reset();
   }
@@ -625,7 +630,7 @@ void ModelCacheLayout::initialize_costs(const ModelArgs& args,
       full_kv_dtype_ == CacheScalarType::FLOAT8_E4M3FN) {
     cache_dtype_size = 1;
   }
-  if (args.enable_mla()) {
+  if (tensor_layout_context_.enable_mla) {
     if (enable_mla_kv_cache_quant_) {
       slot_size_ =
           mla_packed_c8_row_bytes(args.kv_lora_rank(), args.qk_rope_head_dim());
@@ -650,11 +655,10 @@ void ModelCacheLayout::initialize_costs(const ModelArgs& args,
       }
     }
   } else {
-    slot_size_ = 2 * cache_dtype_size * get_kv_cache_storage_head_dim(args) *
-                 n_local_kv_heads_;
+    slot_size_ = 2 * cache_dtype_size * head_dim_ * n_local_kv_heads_;
   }
   if (enable_kv_cache_quant_ && !enable_mla_kv_cache_quant_) {
-    scale_slot_size_ = args.enable_mla()
+    scale_slot_size_ = tensor_layout_context_.enable_mla
                            ? sizeof(float)
                            : 2 * sizeof(float) * n_local_kv_heads_;
   }

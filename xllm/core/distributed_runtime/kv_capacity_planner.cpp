@@ -20,6 +20,7 @@ limitations under the License.
 #include <algorithm>
 #include <limits>
 #include <tuple>
+#include <utility>
 
 #include "core/common/metrics.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
@@ -28,6 +29,7 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/kv_cache/layout/vmm_kv_layout.h"
 #include "core/runtime/options.h"
+#include "core/runtime/worker_cache_layout_creator.h"
 #include "core/runtime/worker_client.h"
 #include "models/model_registry.h"
 
@@ -121,9 +123,12 @@ void KVCapacityPlanner::prepare_virtual_memory(
 }
 
 KVCacheCapacity KVCapacityPlanner::plan(bool initialize_virtual_memory) const {
-  const KVCacheEstimateContext context = observe_memory();
+  const auto estimate_options =
+      KVCacheEstimator::runtime_options(options_, observe_memory());
+  auto layout = KVCacheEstimator(model_args_).layout(estimate_options);
+  pad_kv_cache_for_flashinfer(options_, layout);
   KVCacheCapacity capacity =
-      KVCacheEstimator(model_args_).estimate(options_, context);
+      KVCacheEstimator::estimate(std::move(layout), estimate_options);
   if (KVCacheConfig::get_instance().enable_vmm_kvcache() &&
       initialize_virtual_memory) {
     prepare_virtual_memory(capacity);

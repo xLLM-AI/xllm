@@ -48,16 +48,10 @@ class FlashInferBackend(AttentionBackend):
         device: torch.device,
         dtype: torch.dtype,
         causal: bool = True,
-        *,
-        kv_cache_storage_head_dim: int = 0,
     ) -> None:
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
-        self._kernel_head_dim = kv_cache_storage_head_dim or head_dim
-        if self._kernel_head_dim < head_dim:
-            raise ValueError("kv_cache_storage_head_dim must be at least the logical head_dim")
-        self._head_dim_padding = self._kernel_head_dim - head_dim
         self.scale = scale
         self.sliding_window = sliding_window
         self.causal = causal
@@ -91,14 +85,19 @@ class FlashInferBackend(AttentionBackend):
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         if not kv_caches:
             raise ValueError("FlashInferBackend requires at least one KV cache")
+        physical_dim = None
         for layer_id, cache in enumerate(kv_caches):
             for tensor in (cache.key, cache.value):
-                if (
-                    tensor is not None
-                    and tensor.numel()
-                    and tuple(tensor.shape[-2:]) != (self.num_kv_heads, self._kernel_head_dim)
-                ):
-                    raise ValueError(f"layer {layer_id}: KV cache must use physical head_dim={self._kernel_head_dim}")
+                if tensor is None or not tensor.numel():
+                    continue
+                if physical_dim is None:
+                    physical_dim = tensor.size(-1)
+                    if physical_dim < self.head_dim:
+                        raise ValueError("KV cache head width is smaller than the logical head dimension")
+                if tuple(tensor.shape[-2:]) != (self.num_kv_heads, physical_dim):
+                    raise ValueError(f"layer {layer_id}: KV cache must use physical head_dim={physical_dim}")
+        self._kernel_head_dim = physical_dim if physical_dim is not None else self.head_dim
+        self._head_dim_padding = self._kernel_head_dim - self.head_dim
         self._kv_caches = kv_caches
 
     @property

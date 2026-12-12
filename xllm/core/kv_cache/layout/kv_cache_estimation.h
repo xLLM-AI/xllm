@@ -29,7 +29,7 @@ limitations under the License.
 
 namespace xllm {
 
-class ModelArgs;
+struct ModelArgs;
 namespace runtime {
 class Options;
 }
@@ -99,14 +99,16 @@ class KVCacheEstimator final {
   explicit KVCacheEstimator(const ModelArgs& model_args)
       : model_args_(model_args) {}
 
-  KVCacheCapacity estimate(KVCacheEstimateOptions options) const;
-
-  KVCacheCapacity estimate(const runtime::Options& options,
-                           const KVCacheEstimateContext& context) const;
+  static KVCacheEstimateOptions runtime_options(
+      const runtime::Options& options,
+      const KVCacheEstimateContext& context);
+  ModelCacheLayout layout(const KVCacheEstimateOptions& options) const;
+  static KVCacheCapacity estimate(ModelCacheLayout&& model_layout,
+                                  const KVCacheEstimateOptions& options);
 
  private:
-  int64_t estimate_memory_budget(const runtime::Options& options,
-                                 const KVCacheEstimateContext& context) const;
+  static int64_t estimate_memory_budget(const runtime::Options& options,
+                                        const KVCacheEstimateContext& context);
 
   const ModelArgs& model_args_;
 };
