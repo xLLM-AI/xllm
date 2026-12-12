@@ -48,8 +48,13 @@ pre-commit install
 git submodule update --init --recursive
 ```
 
+根目录构建会复用已安装的 kernel SDK。如果没有可用的 SDK，构建脚本会在独立目录中编译 `xllm-kernel/`。此时 `bdist_wheel` 会生成 kernel 和运行时两个 wheel，`install` 会安装这两个包。
+
 在新镜像中，第一次编译 xllm 耗时较长，因为需要编译 vcpkg 中的所有依赖，但是后续编译会很快。
 ```bash
+# 可选，单独开发 kernel 时先编译安装 kernel SDK
+python -m pip install ./xllm-kernel --no-build-isolation --no-deps
+
 # 编译 C++ 二进制文件和 Python 扩展，不编译单测目标
 python setup.py build
 
@@ -75,6 +80,8 @@ python setup.py install
 `SKIP_EXPORT=1` 控制普通构建是否编译 Python 扩展。
 使用 `MAX_JOBS` 控制原生代码的编译并发数。运行 NPU 单测时建议设置
 `CTEST_PARALLEL=1`，避免超过设备允许的进程数。
+
+Diffusion 需要在安装 xLLM 后独立构建：执行 `cd xllm-diffusion && python setup.py install`。它使用已安装的 kernel 和 xLLM SDK，不会重复编译这两个依赖。详见 [DiT 架构说明](/zh/dev_guide/dit_architecture/)。
 
 ## 启动xllm
 请参考 [xllm 启动方式](/zh/getting_started/launch_xllm/)。

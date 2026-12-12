@@ -17,6 +17,7 @@ then build and install from the xLLM repository root:
 ```bash
 git submodule update --init --recursive
 python setup.py install --device npu
+(cd xllm-diffusion && python setup.py install --device npu)
 ```
 
 Before starting the service, load the Ascend environment and dependency library
@@ -74,7 +75,7 @@ export MODEL_PATH=/path/to/MiniMax-H3
 export OMP_NUM_THREADS=8
 export HCCL_BUFFSIZE=256
 
-xllm serve \
+xllm-diffusion serve \
   --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3 \
   --tp_size=2 --sp_size=2 --cfg_size=1 --vae_size=4 \
   --text_encoder_tp_size=1 --dit_h3_task_type=fl2va \

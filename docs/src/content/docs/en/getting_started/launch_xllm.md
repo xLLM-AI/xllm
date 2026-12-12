@@ -9,6 +9,7 @@ Install the xllm wheel package in advance, or use a release image:
 
 ```bash
 # from source
+python -m pip install ./xllm-kernel --no-build-isolation --no-deps
 python setup.py install
 ```
 

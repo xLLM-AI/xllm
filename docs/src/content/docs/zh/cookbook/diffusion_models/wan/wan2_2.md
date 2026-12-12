@@ -56,10 +56,12 @@ git submodule update --init --recursive
 pip install --upgrade pre-commit
 ```
 
-执行编译，在`build/`下生成可执行文件`build/xllm/core/server/xllm`：
+从仓库根目录安装共享运行时及独立的 `xllm_diffusion` 应用：
 
 ```bash
-python setup.py build --device npu
+python setup.py install --device npu
+(cd xllm-diffusion && python setup.py install --device npu)
+export XLLM_DIFFUSION_BINARY="$(python -c 'from pathlib import Path; import xllm_diffusion; print(Path(xllm_diffusion.__file__).parent / "xllm_diffusion")')"
 ```
 
 ## 3. 权重准备
@@ -125,7 +127,7 @@ export HCCL_IF_BASE_PORT=41433
 
 ```bash
 # 4. 推理配置
-XLLM_PATH="./build/xllm/core/server/xllm"
+XLLM_PATH="$XLLM_DIFFUSION_BINARY"
 MODEL_PATH="/export/home/models/wan2_2"
 MASTER_NODE_ADDR="127.0.0.1:17372"
 START_PORT=18013

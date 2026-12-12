@@ -55,10 +55,12 @@ Install dependencies:
 pip install --upgrade pre-commit
 ```
 
-Build the project to generate the executable `build/xllm/core/server/xllm` under the `build/` directory:
+Install the shared runtime and the standalone `xllm_diffusion` application from the repository root:
 
 ```bash
-python setup.py build --device npu
+python setup.py install --device npu
+(cd xllm-diffusion && python setup.py install --device npu)
+export XLLM_DIFFUSION_BINARY="$(python -c 'from pathlib import Path; import xllm_diffusion; print(Path(xllm_diffusion.__file__).parent / "xllm_diffusion")')"
 ```
 
 ## 3. Model Weight Preparation
@@ -123,7 +125,7 @@ export HCCL_IF_BASE_PORT=41433
 
 ```bash
 # 4. Inference configuration
-XLLM_PATH="./build/xllm/core/server/xllm"
+XLLM_PATH="$XLLM_DIFFUSION_BINARY"
 MODEL_PATH="/export/home/models/wan2_2"
 MASTER_NODE_ADDR="127.0.0.1:17372"
 START_PORT=18013
