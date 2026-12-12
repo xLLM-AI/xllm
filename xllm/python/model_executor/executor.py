@@ -332,6 +332,7 @@ class ModelExecutor:
                 enable_mega_moe_token_mask=bool(config.get("enable_mega_moe", False)),
                 enable_graph_mode_decode_no_padding=bool(config.get("enable_graph_mode_decode_no_padding", False)),
                 kv_capacity_mode=config.get("kv_capacity_mode"),
+                enable_double_buffer=bool(config.get("enable_graph_double_buffer", False)),
             )
         self.requires_input_batch_metadata = any(
             runner is not None and runner.execution_metadata_builders
@@ -393,6 +394,24 @@ class ModelExecutor:
                     return True
         write_context_kv = cast("Callable[..., torch.Tensor | None]", self.execution_model.write_context_kv)
         return write_context_kv(target_hidden, positions, slots, self._layer_caches, layer_synchronizer) is not None
+
+    @property
+    def prepares_graph_input(self) -> bool:
+        """Whether the worker should call `prepare_graph_input` one step ahead; asked once at startup."""
+        from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
+
+        runner = self.decode_graph_runner
+        return isinstance(runner, DecodeAclGraphRunner) and runner.has_prepared_slots
+
+    @torch.inference_mode()
+    def prepare_graph_input(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        metadata: AttentionMetadata,
+    ) -> None:
+        """Fill the next decode graph slot from the worker's prepare thread."""
+        cast("DecodeAclGraphRunner", self.decode_graph_runner).prepare_next_slot(input_ids, positions, metadata)
 
     @torch.inference_mode()
     def execute(

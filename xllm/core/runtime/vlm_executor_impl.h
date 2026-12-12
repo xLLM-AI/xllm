@@ -51,7 +51,7 @@ class VlmExecutorImpl : public ExecutorImpl {
   void prepare_graph_input(const torch::Tensor& tokens,
                            const torch::Tensor& positions,
                            std::vector<KVCache>& kv_caches,
-                           const ModelParams& params) override;
+                           ModelParams& params) override;
 
   void set_dp_process_group(ProcessGroup* group) override;
 

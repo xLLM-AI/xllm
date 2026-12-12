@@ -59,6 +59,7 @@ from xllm.python.model_executor.forward_context import (
 if TYPE_CHECKING:
     from xllm.python.layers.attention import Attention
     from xllm.python.model_executor.cp_utils import CpContext
+    from xllm.python.model_executor.forward_context import AclGraphExecutionState
 
 from xllm.python.attention.kda_linear_attention import (
     KdaLinearAttentionMixin,
@@ -575,6 +576,16 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         # calculate physical tables there. Ordinary decode does not retain
         # prepared metadata, so replay must continue updating on the Host.
         self._prepare(metadata, graph_mode=True, update_shared_full_tables=not graph_owns_full_tables)
+
+    @property
+    def prepares_graph_step(self) -> bool:
+        # Shared KV layouts rewrite tables per step, and MLA keeps its lengths on the backend.
+        return not self._is_mla and self._shared_kv_layout is None
+
+    def prepare_graph_step(self, metadata: AttentionMetadata, execution_state: AclGraphExecutionState) -> None:
+        graph_batch_size = metadata.block_table.shape[0]
+        # Task closures hold this list from capture; the query lengths of a decode entry never change.
+        execution_state.paged_attention[graph_batch_size].kv[:] = metadata.kv_seq_lens_host_values[:graph_batch_size]
 
     def _prepare(
         self,

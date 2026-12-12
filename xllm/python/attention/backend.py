@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from xllm.python.layers.attention import Attention
     from xllm.python.layers.kda import KdaForgetGate
     from xllm.python.model_executor.cp_utils import CpContext
+    from xllm.python.model_executor.forward_context import AclGraphExecutionState
 
 
 def normalize_attention_lse(
@@ -874,6 +875,15 @@ class AttentionBackend(ABC):
     def prepare_graph_replay(self, metadata: AttentionMetadata) -> None:
         """Install live metadata for an already captured graph entry."""
         self.prepare(metadata, graph_mode=True)
+
+    @property
+    def prepares_graph_step(self) -> bool:
+        """Whether ``prepare_graph_step`` can replace ``prepare_graph_replay`` for a decode entry."""
+        return False
+
+    def prepare_graph_step(self, metadata: AttentionMetadata, execution_state: AclGraphExecutionState) -> None:
+        """Write a captured entry's replay parameters into its own state, leaving the backend untouched."""
+        raise NotImplementedError("attention backend does not prepare graph steps outside the forward")
 
     @property
     def is_mla(self) -> bool:
