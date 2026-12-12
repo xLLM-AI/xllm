@@ -13,12 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <glog/logging.h>
 #include <torch_npu/csrc/aten/CustomFunctions.h>
 
 #include <vector>
 
-#include "csrc/npu/atb_adapter/ops_api.h"
-#include "npu_ops_api.h"
+#include "core/kernels/npu/npu_ops_api.h"
 
 namespace xllm::kernel::npu {
 namespace {

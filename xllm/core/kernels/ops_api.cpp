@@ -1315,12 +1315,6 @@ std::pair<torch::Tensor, torch::Tensor> fused_gdn_gating(
                                          params.dt_bias,
                                          params.beta,
                                          params.threshold);
-  // return npu::npu_fused_gdn_gating(params.A_log,
-  //                                  params.a,
-  //                                  params.b,
-  //                                  params.dt_bias,
-  //                                  params.beta,
-  //                                  params.threshold);
 #elif defined(USE_MUSA)
   return musa::fused_gdn_gating(params);
 #else

@@ -13,10 +13,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <acl/acl.h>
+#ifdef TORCH_HIGHER_THAN_PTA6
+#include <torch_npu/csrc/core/npu/NPUFormat.h>
+#else
+#include <torch_npu/csrc/aten/NPUNativeFunctions.h>
+#endif
+
 #include <cstdint>
 #include <cstring>
 
-#include "npu_ops_api.h"
+#include "core/kernels/npu/npu_ops_api.h"
 
 namespace xllm::kernel::npu {
 

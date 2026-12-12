@@ -45,7 +45,7 @@ cc_library(
     $ENV{PYTORCH_NPU_INSTALL_PATH}/include/third_party/op-plugin
   DEPS
     :util
-    atb
+    :triton_adapter
     Python::Python
     torch_npu
     gflags::gflags

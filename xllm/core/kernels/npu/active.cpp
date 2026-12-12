@@ -16,8 +16,7 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch_npu/csrc/aten/CustomFunctions.h>
 
-#include "csrc/npu/atb_adapter/ops_api.h"
-#include "npu_ops_api.h"
+#include "core/kernels/npu/npu_ops_api.h"
 
 namespace xllm::kernel::npu {
 
