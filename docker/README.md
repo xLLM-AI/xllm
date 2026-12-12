@@ -105,18 +105,29 @@ This target uses the same inference dependencies as the release target.
 
 ## Build a development image
 
-Initialize the pinned build-dependency submodules before building A2, A3 or
-CUDA development images:
+Initialize the pinned Mooncake source before building A2, A3 or CUDA
+development images:
 
 ```bash
+git submodule sync -- third_party/Mooncake
 git submodule update --init third_party/Mooncake
-git -C third_party/Mooncake submodule update --init extern/yalantinglibs
 ```
 
-Development builds install yalantinglibs, msgpack-cxx, zstd, liburing, xxHash
-and the Go toolchain through `docker/install_mooncake_dependencies.sh`. Go follows
-`GOVER` in the pinned `third_party/Mooncake/dependencies.sh`; yalantinglibs uses
-the pinned submodule. BuildKit mounts these sources only during installation.
+Development builds install Mooncake's system build dependencies through
+`docker/install_mooncake_dependencies.sh`: RDMA, glog/gflags, JSON, unwind,
+NUMA, OpenSSL, Protobuf, yaml-cpp, curl, hiredis, jemalloc, ZeroMQ, zstd,
+liburing, xxHash, msgpack-cxx and CLI11. Ubuntu also installs gRPC development
+tools and standalone Asio; xLLM's ABI-matched gRPC and other configured libraries
+continue to come from vcpkg. Distribution packages provide most libraries;
+Ascend's `MSGPACK_CXX_VERSION` and `CLI11_VERSION` build arguments select the
+header releases when those headers are unavailable.
+
+Mooncake is pinned to the official `v0.3.14` release. Go satisfies both `GOVER`
+in `third_party/Mooncake/dependencies.sh` and the etcd module's `go.mod`
+(currently Go 1.26.10). Ascend development images upgrade `/usr/local/go` in place
+and put its `bin` directory first on PATH. Mooncake fetches
+its pinned yalantinglibs dependency during CMake configuration. BuildKit mounts
+the Mooncake sources only during installation.
 A fresh development container already satisfies the dependency checks used by
 `setup.py`.
 
@@ -139,4 +150,4 @@ Other component versions remain build arguments in the Dockerfiles.
 
 The Docker-specific installer is `docker/install_mooncake_dependencies.sh`.
 Use `--ensure-go` to install only the required Go toolchain. Source builds continue
-to use the unchanged `scripts/build_support/install_dependencies.sh` when needed.
+to use `scripts/build_support/install_dependencies.sh` when needed.

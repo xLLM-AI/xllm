@@ -693,8 +693,11 @@ bool MooncakeTransferEngine::move_memory_regions(
     }
     const bool transfer_success = wait_batch(engine, batch_id);
     const mooncake::Status free_status = engine->freeBatchID(batch_id);
-    if (!free_status.ok() || !transfer_success) {
-      LOG(ERROR) << "MoonCake byte-region batch failed";
+    // Deferred cleanup invalidates the handle but preserves completed copies.
+    if (!transfer_success ||
+        (!free_status.ok() && !free_status.IsBatchCleanupDeferred())) {
+      LOG(ERROR) << "MoonCake byte-region batch failed, cleanup_status="
+                 << free_status.ToString();
       COUNTER_INC(mooncake_transfer_failed_total);
       return false;
     }

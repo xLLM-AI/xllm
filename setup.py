@@ -276,21 +276,22 @@ def _stage_mooncake_runtime_binaries(cmake_dir: str, extdir: str) -> None:
     must carry its soname for deployment on images without liburing installed.
     The binaries' ``$ORIGIN`` rpath resolves these copies beside them.
     """
-    uring_library = _get_cmake_library(cmake_dir, "URING_LIB")
+    uring_library = _get_cmake_library(cmake_dir, "MOONCAKE_LIBURING_LIBRARY")
     resolved_uring_library = os.path.realpath(uring_library)
     if not os.path.basename(resolved_uring_library).startswith("liburing.so.2"):
         raise RuntimeError(
             f"Mooncake requires liburing.so.2, but CMake resolved an incompatible library: {uring_library}"
         )
 
-    libraries = {
-        "libasio.so": os.path.join(cmake_dir, "mooncake-common", "libasio.so"),
-        "liburing.so.2": resolved_uring_library,
-    }
+    with open(os.path.join(cmake_dir, "mooncake_runtime_libraries.txt"), encoding="utf-8") as runtime_file:
+        libraries = dict(line.rstrip("\n").split("\t") for line in runtime_file if line.strip())
+    libraries["liburing.so.2"] = resolved_uring_library
     for soname, source in libraries.items():
         if not os.path.isfile(source):
             raise RuntimeError(f"Mooncake runtime library was not found: {source}")
-        shutil.copy2(source, os.path.join(extdir, soname))
+        destination = os.path.join(extdir, soname)
+        if os.path.realpath(source) != os.path.realpath(destination):
+            shutil.copy2(source, destination)
         logger.info(f"Staged Mooncake runtime library {soname} into extdir")
 
 

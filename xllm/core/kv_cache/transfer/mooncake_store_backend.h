@@ -15,10 +15,7 @@ limitations under the License.
 
 #pragma once
 
-#pragma push_macro("BLOCK_SIZE")
-#include <Mooncake/mooncake-store/include/real_client.h>
-#pragma pop_macro("BLOCK_SIZE")
-
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -26,6 +23,10 @@ limitations under the License.
 #include <vector>
 
 #include "core/kv_cache/transfer/kv_store_backend.h"
+
+namespace mooncake {
+class RealClient;
+}  // namespace mooncake
 
 namespace xllm {
 
@@ -58,7 +59,7 @@ class MooncakeStoreBackend final : public KVStoreBackend {
   void unregister_ranges();
 
  private:
-  mooncake::ReplicateConfig rep_config_;
+  int32_t replica_num_ = 1;
   std::shared_ptr<mooncake::RealClient> client_ptr_;
   std::vector<StoreBufferRange> registered_ranges_;
 };

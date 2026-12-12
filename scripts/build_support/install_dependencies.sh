@@ -22,8 +22,11 @@ NC="\033[0m" # No Color
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-INSTALL_PREFIX="$(python3 -c 'import os; print(os.path.abspath(os.path.expanduser(os.getenv("YALANTINGLIBS_PREFIX", "/usr/local"))))')"
 GOVER="$(sed -n 's/^GOVER=["\x27]*\([0-9.]*\).*/\1/p' "${REPO_ROOT}/third_party/Mooncake/dependencies.sh")"
+GOVER=$(printf '%s\n' "$GOVER"; \
+    sed -n -E 's/^(go |toolchain go)([0-9]+\.[0-9]+\.[0-9]+)$/\2/p' \
+        "${REPO_ROOT}/third_party/Mooncake/mooncake-common/etcd/go.mod")
+GOVER=$(printf '%s\n' "$GOVER" | sort -V | tail -n 1)
 GO_INSTALL_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/xllm/go${GOVER}"
 
 print_section() {
@@ -145,50 +148,6 @@ ensure_go() {
     install_go
 }
 
-patch_yalantinglibs_config() {
-    local config_file="$1"
-    if [ -f "${config_file}" ]; then
-        run_or_die \
-            "Failed to patch yalantinglibs config.cmake" \
-            sed -i \
-            's|target_link_libraries(${ylt_target_name} -libverbs)|target_link_libraries(${ylt_target_name} INTERFACE -libverbs)|' \
-            "${config_file}"
-    fi
-}
-
-install_yalantinglibs() {
-    print_section "Installing yalantinglibs"
-
-    local yalanting_source_dir="${REPO_ROOT}/third_party/Mooncake/extern/yalantinglibs"
-    local yalanting_build_dir="${REPO_ROOT}/build/dependencies/yalantinglibs"
-    local yalanting_config_file="${INSTALL_PREFIX}/lib/cmake/yalantinglibs/config.cmake"
-
-    if [ ! -f "${yalanting_source_dir}/CMakeLists.txt" ]; then
-        print_error "Initialize the pinned Mooncake/extern/yalantinglibs submodule first"
-    fi
-
-    echo "Configuring yalantinglibs..."
-    run_or_die \
-        "Failed to configure yalantinglibs" \
-        cmake \
-        -S "${yalanting_source_dir}" \
-        -B "${yalanting_build_dir}" \
-        -DCMAKE_INSTALL_PREFIX="${INSTALL_PREFIX}" \
-        -DBUILD_EXAMPLES=OFF \
-        -DBUILD_BENCHMARK=OFF \
-        -DBUILD_UNIT_TESTS=OFF \
-        -DYLT_ENABLE_IBV=ON
-
-    echo "Building yalantinglibs (using $(nproc) cores)..."
-    run_or_die "Failed to build yalantinglibs" cmake --build "${yalanting_build_dir}" -j"$(nproc)"
-
-    echo "Installing yalantinglibs..."
-    run_or_die "Failed to install yalantinglibs" cmake --install "${yalanting_build_dir}"
-
-    patch_yalantinglibs_config "${yalanting_config_file}"
-    print_success "yalantinglibs installed successfully to ${INSTALL_PREFIX}"
-}
-
 header_exists() {
     local header_name="$1"
     [ -f "/usr/include/${header_name}" ] || \
@@ -282,9 +241,6 @@ install_msgpack_cxx_headers() {
 }
 
 install_build_dependencies() {
-    ensure_dir "${INSTALL_PREFIX}" "Failed to create install directory: ${INSTALL_PREFIX}"
-    echo -e "${YELLOW}Installing to: ${INSTALL_PREFIX}${NC}"
-
     if system_dependencies_ready; then
         print_success "Mooncake system development dependencies are already installed"
     else
@@ -292,12 +248,6 @@ install_build_dependencies() {
     fi
 
     install_msgpack_cxx_headers
-
-    if [ -f "${INSTALL_PREFIX}/lib/cmake/yalantinglibs/config.cmake" ]; then
-        print_success "yalantinglibs is already installed to ${INSTALL_PREFIX}"
-    else
-        install_yalantinglibs
-    fi
 
     if ! system_dependencies_ready; then
         print_error \
