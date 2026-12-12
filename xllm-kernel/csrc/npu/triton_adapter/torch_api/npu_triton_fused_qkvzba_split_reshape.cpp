@@ -14,6 +14,15 @@
  * ==============================================================================
  */
 
+#include <acl/acl.h>
+#include <c10/util/Exception.h>
+#include <glog/logging.h>
+#include <torch_npu/csrc/core/npu/NPUStream.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <tuple>
+
 #include "csrc/npu/triton_adapter/torch_api/operation_factory.h"
 #include "csrc/npu/triton_adapter/torch_api/triton_ops_api.h"
 

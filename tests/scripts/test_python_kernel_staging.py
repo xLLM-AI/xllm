@@ -22,6 +22,7 @@ import textwrap
 import unittest
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import patch
 
 from scripts.build_support.utils import load_setup_module as _load_setup_module
 
@@ -54,6 +55,38 @@ class PythonKernelStagingTest(unittest.TestCase):
         # ships without kernels and xllm/python/__init__.py rejects the
         # platform at import.
         self.assertEqual(self._stage("mlu", peers=("cuda", "npu")), [])
+
+    def test_npu_wheel_excludes_retired_kernels_from_prebuilt_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "prebuilt"
+            source.mkdir()
+            package = Path(root) / "xllm"
+            destination = package / "triton_npu" / "binary"
+            destination.mkdir(parents=True)
+            (destination / "rope_inplace_kernel.npubin").touch()
+            live = "l2norm_fwd_kernel2_loop"
+            for name in (live, "chunk_fwd_kernel_o"):
+                (source / f"{name}.npubin").write_bytes(b"kernel")
+                (source / f"{name}.json").write_text("{}", encoding="utf-8")
+
+            with patch.dict(os.environ, {"TRITON_BINARY_PATH": str(source)}):
+                self.setup._stage_triton_npu_runtime_binaries(_REPO_ROOT, str(package), "npu")
+
+            self.assertEqual({path.name for path in destination.iterdir()}, {f"{live}.npubin", f"{live}.json"})
+            self.assertEqual((source / "chunk_fwd_kernel_o.npubin").read_bytes(), b"kernel")
+
+    def test_prebuilt_cache_requires_a_supported_npu_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            cache = Path(root) / "prebuilt"
+            cache.mkdir()
+            (cache / "chunk_fwd_kernel_o.npubin").touch()
+            (cache / "l2norm_fwd_kernel2_loop.json").touch()
+
+            with (
+                patch.dict(os.environ, {"TRITON_BINARY_PATH": str(cache)}),
+                self.assertRaisesRegex(RuntimeError, "No supported Triton NPU runtime binaries"),
+            ):
+                self.setup._stage_triton_npu_runtime_binaries(_REPO_ROOT, root, "npu")
 
     def test_triton_compiler_imports_from_staged_package(self) -> None:
         with tempfile.TemporaryDirectory() as install_root:

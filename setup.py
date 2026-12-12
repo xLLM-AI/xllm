@@ -41,6 +41,7 @@ from scripts.build_support.env import (
     set_musa_envs,
     set_npu_envs,
 )
+from scripts.build_support.npu_triton import NPU_TRITON_KERNELS
 from scripts.build_support.utils import (
     check_and_install_pre_commit,
     configure_ccache,
@@ -162,24 +163,23 @@ def _stage_triton_npu_runtime_binaries(base_dir: str, extdir: str, device: str) 
             "TRITON_BINARY_PATH to a directory containing pre-built binaries."
         )
 
+    kernels = [
+        name for name in sorted(NPU_TRITON_KERNELS) if os.path.isfile(os.path.join(source_dir, f"{name}.npubin"))
+    ]
+    if not kernels:
+        raise RuntimeError(f"No supported Triton NPU runtime binaries were found under: {source_dir}")
+
     dest_dir = os.path.join(extdir, "triton_npu", "binary")
     if os.path.isdir(dest_dir):
         shutil.rmtree(dest_dir)
     os.makedirs(dest_dir, exist_ok=True)
 
-    copied_count = 0
-    for item in sorted(os.listdir(source_dir)):
-        if not item.endswith((".npubin", ".json")):
-            continue
-        source_path = os.path.join(source_dir, item)
-        if not os.path.isfile(source_path):
-            continue
-        shutil.copy2(source_path, os.path.join(dest_dir, item))
-        copied_count += 1
-
-    if copied_count == 0:
-        raise RuntimeError(f"No Triton NPU runtime binaries were found under: {source_dir}")
-    logger.info(f"Staged {copied_count} Triton NPU runtime asset(s) into {dest_dir}")
+    for name in kernels:
+        shutil.copy2(os.path.join(source_dir, f"{name}.npubin"), dest_dir)
+        metadata = os.path.join(source_dir, f"{name}.json")
+        if os.path.isfile(metadata):
+            shutil.copy2(metadata, dest_dir)
+    logger.info(f"Staged {len(kernels)} native Triton NPU kernels into {dest_dir}")
 
 
 def _stage_mlu_triton_kernels(base_dir: str, extdir: str, device: str) -> None:
