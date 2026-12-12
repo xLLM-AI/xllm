@@ -814,7 +814,7 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
     constexpr bool kkt_solve_wave_count_supported = false;
 #endif
     const bool use_kkt_solve_pipeline =
-        EnableKktSolvePipeline && CanPipelineKktSolve && reuse_group_kk &&
+        EnableKktSolvePipeline && CanPipelineKktSolve && D >= C && reuse_group_kk &&
         (static_cast<uint32_t>(H) == 2u * num_key_heads ||
          static_cast<uint32_t>(H) == 3u * num_key_heads) &&
         (num_matrices % kkt_solve_group_size) == 0 &&
@@ -824,10 +824,14 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
                                    reinterpret_cast<__gm__ float *>(g_t_ptr), total_tokens, H);
     mega_transpose_TH_to_HT<ComputeT>(reinterpret_cast<__gm__ ComputeT *>(beta_ptr),
                                   reinterpret_cast<__gm__ ComputeT *>(beta_t_ptr), total_tokens, H);
+    // Solve writes A_inv while other cores can still be reading packed K*K^T
+    // tiles. W is unused until WY, after the solve barrier.
+    auto *group_kk_cache = reinterpret_cast<__gm__ ComputeT *>(
+        use_kkt_solve_pipeline ? w_ptr : A_inv_ptr);
     if (reuse_group_kk) {
         mk_kkt::BuildGroupKkCache<D, C>(
             reinterpret_cast<__gm__ ComputeT *>(k_ptr),
-            reinterpret_cast<__gm__ ComputeT *>(A_inv_ptr),
+            group_kk_cache,
             reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr),
             batch_size, num_matrices, static_cast<uint32_t>(H),
             num_key_heads);
@@ -845,7 +849,7 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
         reinterpret_cast<__gm__ ComputeT *>(k_ptr), reinterpret_cast<__gm__ ComputeT *>(beta_t_ptr),
         reinterpret_cast<__gm__ float *>(g_t_ptr), reinterpret_cast<__gm__ float *>(msk_lower_ptr),
         reinterpret_cast<__gm__ ComputeT *>(kkt_ws_ptr), reinterpret_cast<__gm__ ComputeT *>(A_ptr),
-        reinterpret_cast<__gm__ ComputeT *>(A_inv_ptr),
+        group_kk_cache,
         reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr), batch_size, seq_len, total_tokens,
         static_cast<uint32_t>(H), num_key_heads, num_matrices, ffts_addr,
         reuse_group_kk ? 1u : 0u,

@@ -3977,6 +3977,10 @@ AICORE void GDN_CHUNK_O_KERNEL(__gm__ ComputeT* Q_handle,
                    qk_ub,
                    pto::RoundMode::CAST_NONE);  // float→ComputeT for GM store
 
+              // The ready signal lets Cube overwrite the QS mailbox with QKV.
+              // Finish reading QS before publishing the gated tile.
+              set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+              wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
               // Store QK_gated → workspace
               set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
               wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -4002,8 +4006,6 @@ AICORE void GDN_CHUNK_O_KERNEL(__gm__ ComputeT* Q_handle,
 
               // Scale QS by exp(g): QS_scaled = QS * exp(g_row)[:, None]
               // (same inter-chunk state scaling as fixed-length path)
-              set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-              wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
               TCVT(qs_ub,
                    qs_ub_half,
                    pto::RoundMode::CAST_NONE);  // ComputeT→float for Vec math
