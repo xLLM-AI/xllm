@@ -30,13 +30,13 @@ limitations under the License.
 
 #include "core/common/scheduler_task_queue.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
-#include "core/distributed_runtime/distributed_worker_manager.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/request/sequence.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator_impl.h"
+#include "core/runtime/worker_client.h"
 
 namespace xllm {
 
@@ -269,31 +269,9 @@ class ModelResidencyCoordinatorTest : public ::testing::Test {
         .vmm_elastic(saved_vmm_elastic_);
   }
 
-  std::shared_ptr<DistributedWorkerManager> make_manager(
-      std::vector<std::shared_ptr<RecordingWorkerClient>> clients) {
-    std::vector<std::shared_ptr<WorkerClient>> worker_clients;
-    worker_clients.reserve(clients.size());
-    for (auto& client : clients) {
-      worker_clients.emplace_back(std::move(client));
-    }
-    return std::shared_ptr<DistributedWorkerManager>(
-        new DistributedWorkerManager(std::move(worker_clients)));
-  }
-
-  ModelResidencyCoordinator make_coordinator(
-      bool enabled,
-      std::shared_ptr<DistributedWorkerManager> manager) {
-    return make_coordinator(enabled, std::move(manager), model_id_);
-  }
-
-  ModelResidencyCoordinator make_coordinator(
-      bool enabled,
-      std::shared_ptr<DistributedWorkerManager> manager,
-      std::string model_id) {
-    ModelResidencyCoordinator::Options options;
-    options.enabled = enabled;
-    options.model_id = std::move(model_id);
-    return ModelResidencyCoordinator(std::move(options), std::move(manager));
+  ModelResidencyCoordinator make_coordinator(WorkerClientList clients) {
+    return ModelResidencyCoordinator(
+        model_id_, std::make_shared<WorkerClientList>(std::move(clients)));
   }
 
   void register_model_for_test(const std::string& model_id,
@@ -321,8 +299,7 @@ class ModelResidencyCoordinatorTest : public ::testing::Test {
     ASSERT_NE(page, nullptr);
     auto first = std::make_shared<RecordingWorkerClient>(model_id_);
     auto second = std::make_shared<RecordingWorkerClient>(model_id_);
-    auto coordinator =
-        make_coordinator(/*enabled=*/true, make_manager({first, second}));
+    auto coordinator = make_coordinator({first, second});
     ASSERT_TRUE(coordinator.sleep(MasterStatus::DEEP_SLEEP, physical_cache_));
     ASSERT_EQ(memory.get_worker_free_page_counts(),
               std::vector<size_t>({8, 8}));
@@ -380,7 +357,7 @@ TEST_F(ModelResidencyCoordinatorTest, SleepDropsDevicePrefixesBeforePageReuse) {
       DistributedVmmCoordinator::get_instance().vmm_kv_page_allocator();
   ASSERT_TRUE(pages.register_model(model_id_, /*num_layers=*/2));
   auto worker = std::make_shared<RecordingWorkerClient>(model_id_);
-  auto coordinator = make_coordinator(/*enabled=*/true, make_manager({worker}));
+  auto coordinator = make_coordinator({worker});
 
   // Keep the prefix on the padding page so eviction alone cannot unmap it.
   auto options = make_cache_options();
@@ -477,8 +454,7 @@ TEST_F(ModelResidencyCoordinatorTest,
   ASSERT_NE(page, nullptr);
   auto first = std::make_shared<RecordingWorkerClient>(model_id_);
   auto second = std::make_shared<RecordingWorkerClient>(model_id_);
-  auto coordinator =
-      make_coordinator(/*enabled=*/true, make_manager({first, second}));
+  auto coordinator = make_coordinator({first, second});
   ASSERT_TRUE(coordinator.sleep(MasterStatus::DEEP_SLEEP, physical_cache_));
   memory.set_weight_page_count(model_id_, /*num_pages=*/3);
   const auto free_pages = memory.get_worker_free_page_counts();
@@ -502,8 +478,9 @@ TEST_F(ModelResidencyCoordinatorTest,
 TEST_F(ModelResidencyCoordinatorTest,
        DisabledOperationsPreserveOutputsAndModelState) {
   auto worker = std::make_shared<RecordingWorkerClient>(model_id_);
-  auto coordinator =
-      make_coordinator(/*enabled=*/false, make_manager({worker}));
+  LoadConfig::get_instance().enable_vmm_weights(/*enabled=*/false);
+  KVCacheConfig::get_instance().enable_vmm_kvcache(/*enabled=*/false);
+  auto coordinator = make_coordinator({worker});
   const MetadataModelLoader model_loader{};
   EXPECT_TRUE(coordinator.initialize_model(model_loader,
                                            /*num_layers=*/0,
@@ -532,9 +509,9 @@ TEST_F(ModelResidencyCoordinatorTest,
 
 TEST_F(ModelResidencyCoordinatorTest,
        KvOnlyDoesNotRequireWeightMetadataOrReserveWeightPages) {
-  LoadConfig::get_instance().enable_vmm_weights(false);
+  LoadConfig::get_instance().enable_vmm_weights(/*enabled=*/false);
   auto worker = std::make_shared<RecordingWorkerClient>(model_id_);
-  auto coordinator = make_coordinator(/*enabled=*/true, make_manager({worker}));
+  auto coordinator = make_coordinator({worker});
   const MetadataModelLoader model_loader{};
   auto& memory = DistributedVmmCoordinator::get_instance();
   const auto free_pages = memory.get_worker_free_page_counts();
@@ -557,11 +534,11 @@ TEST_F(ModelResidencyCoordinatorTest,
 
 TEST_F(ModelResidencyCoordinatorTest,
        WeightOnlyRestoresResidencyWithoutVirtualKvTensors) {
-  KVCacheConfig::get_instance().enable_vmm_kvcache(false);
+  KVCacheConfig::get_instance().enable_vmm_kvcache(/*enabled=*/false);
   const std::string model_id = model_id_ + "_weights_only";
   auto worker = std::make_shared<RecordingWorkerClient>(model_id);
-  auto coordinator = make_coordinator(
-      /*enabled=*/true, make_manager({worker}), model_id);
+  auto coordinator = ModelResidencyCoordinator(
+      model_id, std::make_shared<WorkerClientList>(WorkerClientList{worker}));
   MetadataModelLoader model_loader{};
   model_loader.total_weight_size_ = 1;
   auto& memory = DistributedVmmCoordinator::get_instance();
@@ -609,8 +586,9 @@ TEST_F(ModelResidencyCoordinatorTest,
     register_model_for_test(model_id, /*num_layers=*/2);
     auto first = std::make_shared<RecordingWorkerClient>(model_id);
     auto second = std::make_shared<RecordingWorkerClient>(model_id);
-    auto coordinator = make_coordinator(
-        /*enabled=*/true, make_manager({first, second}), model_id);
+    auto coordinator = ModelResidencyCoordinator(
+        model_id,
+        std::make_shared<WorkerClientList>(WorkerClientList{first, second}));
 
     ASSERT_TRUE(coordinator.initialize_model(model_loader,
                                              /*num_layers=*/2,
@@ -655,8 +633,9 @@ TEST_F(ModelResidencyCoordinatorTest,
   register_model_for_test(model_id, /*num_layers=*/10);
   auto first = std::make_shared<RecordingWorkerClient>(model_id);
   auto second = std::make_shared<RecordingWorkerClient>(model_id);
-  auto coordinator = make_coordinator(
-      /*enabled=*/true, make_manager({first, second}), model_id);
+  auto coordinator = ModelResidencyCoordinator(
+      model_id,
+      std::make_shared<WorkerClientList>(WorkerClientList{first, second}));
 
   ASSERT_TRUE(coordinator.initialize_model(model_loader,
                                            /*num_layers=*/10,
@@ -698,8 +677,9 @@ TEST_F(ModelResidencyCoordinatorTest,
         model_id_ + "_invalid_" + std::to_string(index);
     auto first = std::make_shared<RecordingWorkerClient>(model_id);
     auto second = std::make_shared<RecordingWorkerClient>(model_id);
-    auto coordinator = make_coordinator(
-        /*enabled=*/true, make_manager({first, second}), model_id);
+    auto coordinator = ModelResidencyCoordinator(
+        model_id,
+        std::make_shared<WorkerClientList>(WorkerClientList{first, second}));
 
     EXPECT_FALSE(coordinator.initialize_model(model_loader,
                                               /*num_layers=*/2,
@@ -713,7 +693,7 @@ TEST_F(ModelResidencyCoordinatorTest,
 }
 
 TEST_F(ModelResidencyCoordinatorTest, AwakeInitializationLeavesModelAwake) {
-  auto coordinator = make_coordinator(/*enabled=*/true, make_manager({}));
+  auto coordinator = make_coordinator({});
 
   EXPECT_TRUE(coordinator.finish_initialization(MasterStatus::WAKEUP));
   EXPECT_FALSE(DistributedVmmCoordinator::get_instance()
@@ -721,34 +701,8 @@ TEST_F(ModelResidencyCoordinatorTest, AwakeInitializationLeavesModelAwake) {
                    .is_suspended(model_id_));
 }
 
-TEST_F(ModelResidencyCoordinatorTest, MissingWorkerManagerPreservesModelState) {
-  auto coordinator = make_coordinator(/*enabled=*/true, nullptr);
-  MetadataModelLoader model_loader{};
-  model_loader.total_weight_size_ = 1;
-  EXPECT_FALSE(coordinator.initialize_model(model_loader,
-                                            /*num_layers=*/2,
-                                            /*dp_size=*/1,
-                                            /*tp_size=*/1,
-                                            MasterStatus::DEEP_SLEEP));
-  EXPECT_EQ(
-      DistributedVmmCoordinator::get_instance().get_model_parallel_strategy(
-          model_id_),
-      std::make_pair(/*dp_size=*/1, /*tp_size=*/2));
-  EXPECT_FALSE(coordinator.sleep(MasterStatus::DEEP_SLEEP, physical_cache_));
-  EXPECT_FALSE(DistributedVmmCoordinator::get_instance()
-                   .vmm_kv_page_allocator()
-                   .is_suspended(model_id_));
-
-  suspend_model_pages();
-  EXPECT_FALSE(
-      coordinator.wakeup(make_wakeup_options(MasterStatus::DEEP_SLEEP)));
-  EXPECT_TRUE(DistributedVmmCoordinator::get_instance()
-                  .vmm_kv_page_allocator()
-                  .is_suspended(model_id_));
-}
-
 TEST_F(ModelResidencyCoordinatorTest, EmptyWorkerManagerPreservesModelState) {
-  auto coordinator = make_coordinator(/*enabled=*/true, make_manager({}));
+  auto coordinator = make_coordinator({});
   MetadataModelLoader model_loader{};
   model_loader.total_weight_size_ = 1;
   EXPECT_FALSE(coordinator.initialize_model(model_loader,
@@ -774,7 +728,7 @@ TEST_F(ModelResidencyCoordinatorTest, EmptyWorkerManagerPreservesModelState) {
 }
 
 TEST_F(ModelResidencyCoordinatorTest, ReportsSharedPageCountsWithoutWorkerRpc) {
-  auto coordinator = make_coordinator(/*enabled=*/true, nullptr);
+  auto coordinator = make_coordinator({});
   std::vector<size_t> free_pages = {3, 5};
   std::unordered_map<std::string, std::vector<WeightSegment>> weight_segments =
       {{"stale", {{7, 11}}}};
@@ -788,8 +742,7 @@ TEST_F(ModelResidencyCoordinatorTest, ReportsSharedPageCountsWithoutWorkerRpc) {
 TEST_F(ModelResidencyCoordinatorTest, BroadcastsLifecycleAfterPageTransitions) {
   auto first = std::make_shared<RecordingWorkerClient>(model_id_);
   auto second = std::make_shared<RecordingWorkerClient>(model_id_);
-  auto coordinator =
-      make_coordinator(/*enabled=*/true, make_manager({first, second}));
+  auto coordinator = make_coordinator({first, second});
 
   // An awake model cannot wake up again and must not dispatch to workers.
   EXPECT_FALSE(
@@ -817,8 +770,7 @@ TEST_F(ModelResidencyCoordinatorTest,
   auto first = std::make_shared<RecordingWorkerClient>(model_id_);
   auto second = std::make_shared<RecordingWorkerClient>(model_id_);
   first->sleep_result_ = false;
-  auto coordinator =
-      make_coordinator(/*enabled=*/true, make_manager({first, second}));
+  auto coordinator = make_coordinator({first, second});
 
   EXPECT_FALSE(coordinator.sleep(MasterStatus::LIGHT_SLEEP, physical_cache_));
   EXPECT_TRUE(DistributedVmmCoordinator::get_instance()
@@ -844,8 +796,7 @@ TEST_F(ModelResidencyCoordinatorTest, SleepExceptionPreservesPendingState) {
   auto first = std::make_shared<RecordingWorkerClient>(model_id_);
   auto second = std::make_shared<RecordingWorkerClient>(model_id_);
   first->sleep_exception_ = true;
-  auto coordinator =
-      make_coordinator(/*enabled=*/true, make_manager({first, second}));
+  auto coordinator = make_coordinator({first, second});
 
   EXPECT_FALSE(coordinator.sleep(MasterStatus::LIGHT_SLEEP, physical_cache_));
   EXPECT_TRUE(coordinator.is_suspended());
@@ -863,7 +814,7 @@ TEST_F(ModelResidencyCoordinatorTest, SleepExceptionPreservesPendingState) {
 
 TEST_F(ModelResidencyCoordinatorTest, InvalidSleepModeLeavesModelAwake) {
   auto worker = std::make_shared<RecordingWorkerClient>(model_id_);
-  auto coordinator = make_coordinator(/*enabled=*/true, make_manager({worker}));
+  auto coordinator = make_coordinator({worker});
   EXPECT_FALSE(coordinator.sleep(MasterStatus::WAKEUP, physical_cache_));
   EXPECT_FALSE(coordinator.is_suspended());
   EXPECT_EQ(worker->sleep_calls_, 0);
@@ -880,8 +831,7 @@ TEST_F(ModelResidencyCoordinatorTest, WrongWakeupModePreservesSuspendedPages) {
   auto first = std::make_shared<RecordingWorkerClient>(model_id_);
   auto second = std::make_shared<RecordingWorkerClient>(model_id_);
   first->sleep_result_ = false;
-  auto coordinator =
-      make_coordinator(/*enabled=*/true, make_manager({first, second}));
+  auto coordinator = make_coordinator({first, second});
   ASSERT_FALSE(coordinator.sleep(MasterStatus::LIGHT_SLEEP, physical_cache_));
   const int32_t map_calls = mapper.map_calls_;
   const int32_t unmap_calls = mapper.unmap_calls_;
@@ -913,8 +863,7 @@ TEST_F(ModelResidencyCoordinatorTest, WrongWakeupModePreservesSuspendedPages) {
 TEST_F(ModelResidencyCoordinatorTest, NewSleepAdvancesTransitionGeneration) {
   auto first = std::make_shared<RecordingWorkerClient>(model_id_);
   auto second = std::make_shared<RecordingWorkerClient>(model_id_);
-  auto coordinator =
-      make_coordinator(/*enabled=*/true, make_manager({first, second}));
+  auto coordinator = make_coordinator({first, second});
 
   for (uint64_t generation = 1; generation <= 2; ++generation) {
     ASSERT_TRUE(coordinator.sleep(MasterStatus::LIGHT_SLEEP, physical_cache_));
@@ -940,8 +889,7 @@ TEST_F(ModelResidencyCoordinatorTest, WakeupCompletesPendingSleepBeforeMap) {
   auto first = std::make_shared<RecordingWorkerClient>(model_id_);
   auto second = std::make_shared<RecordingWorkerClient>(model_id_);
   first->sleep_result_ = false;
-  auto coordinator =
-      make_coordinator(/*enabled=*/true, make_manager({first, second}));
+  auto coordinator = make_coordinator({first, second});
   EXPECT_FALSE(coordinator.sleep(MasterStatus::LIGHT_SLEEP, physical_cache_));
   const int32_t map_calls = mapper.map_calls_;
   const int32_t unmap_calls = mapper.unmap_calls_;
@@ -980,8 +928,7 @@ TEST_F(ModelResidencyCoordinatorTest,
        AssignsP2pSourcesAndSegmentsByWorkerRank) {
   auto first = std::make_shared<RecordingWorkerClient>(model_id_);
   auto second = std::make_shared<RecordingWorkerClient>(model_id_);
-  auto coordinator =
-      make_coordinator(/*enabled=*/true, make_manager({first, second}));
+  auto coordinator = make_coordinator({first, second});
   suspend_model_pages();
 
   WakeupOptions options;
@@ -1008,8 +955,7 @@ TEST_F(ModelResidencyCoordinatorTest,
        MissingP2pSegmentsStayEmptyForTheCorrespondingRank) {
   auto first = std::make_shared<RecordingWorkerClient>(model_id_);
   auto second = std::make_shared<RecordingWorkerClient>(model_id_);
-  auto coordinator =
-      make_coordinator(/*enabled=*/true, make_manager({first, second}));
+  auto coordinator = make_coordinator({first, second});
   suspend_model_pages();
 
   WakeupOptions options;
@@ -1031,8 +977,7 @@ TEST_F(ModelResidencyCoordinatorTest,
        BroadcastsSharedSourcesWhenRankCountsDiffer) {
   auto first = std::make_shared<RecordingWorkerClient>(model_id_);
   auto second = std::make_shared<RecordingWorkerClient>(model_id_);
-  auto coordinator =
-      make_coordinator(/*enabled=*/true, make_manager({first, second}));
+  auto coordinator = make_coordinator({first, second});
   suspend_model_pages();
 
   WakeupOptions options;
@@ -1050,8 +995,7 @@ TEST_F(ModelResidencyCoordinatorTest,
   auto first = std::make_shared<RecordingWorkerClient>(model_id_);
   auto second = std::make_shared<RecordingWorkerClient>(model_id_);
   first->wakeup_result_ = false;
-  auto coordinator =
-      make_coordinator(/*enabled=*/true, make_manager({first, second}));
+  auto coordinator = make_coordinator({first, second});
   suspend_model_pages();
 
   EXPECT_FALSE(
@@ -1078,8 +1022,7 @@ TEST_F(ModelResidencyCoordinatorTest, WakeupRetryRetainsMappedPagesAndBudget) {
   ASSERT_NE(page, nullptr);
   auto first = std::make_shared<RecordingWorkerClient>(model_id_);
   auto second = std::make_shared<RecordingWorkerClient>(model_id_);
-  auto coordinator =
-      make_coordinator(/*enabled=*/true, make_manager({first, second}));
+  auto coordinator = make_coordinator({first, second});
   ASSERT_TRUE(coordinator.sleep(MasterStatus::DEEP_SLEEP, physical_cache_));
   first->wakeup_result_ = false;
   const int32_t map_calls = mapper.map_calls_;
@@ -1114,8 +1057,7 @@ TEST_F(ModelResidencyCoordinatorTest, WakeupExceptionPreservesPendingState) {
   auto first = std::make_shared<RecordingWorkerClient>(model_id_);
   auto second = std::make_shared<RecordingWorkerClient>(model_id_);
   first->wakeup_exception_ = true;
-  auto coordinator =
-      make_coordinator(/*enabled=*/true, make_manager({first, second}));
+  auto coordinator = make_coordinator({first, second});
   suspend_model_pages();
 
   EXPECT_FALSE(
@@ -1137,8 +1079,7 @@ TEST_F(ModelResidencyCoordinatorTest, WakeupRetryRejectsChangedOptions) {
   auto first = std::make_shared<RecordingWorkerClient>(model_id_);
   auto second = std::make_shared<RecordingWorkerClient>(model_id_);
   first->wakeup_result_ = false;
-  auto coordinator =
-      make_coordinator(/*enabled=*/true, make_manager({first, second}));
+  auto coordinator = make_coordinator({first, second});
   suspend_model_pages();
   WakeupOptions options;
   options.master_status = MasterStatus::LIGHT_SLEEP;

@@ -173,8 +173,8 @@ Worker::estimate_kv_cache_capacity_async() {
   return impl_->estimate_kv_cache_capacity_async();
 }
 
-folly::SemiFuture<folly::Unit> Worker::process_group_test_async() {
-  return impl_->process_group_test_async();
+folly::SemiFuture<folly::Unit> Worker::warmup_process_group_async() {
+  return impl_->warmup_process_group_async();
 }
 
 // initialize model, cache manager. async call
@@ -223,8 +223,6 @@ StoreKeyHits Worker::prefetch_kv_blocks(
     Slice<BlockTransferInfo>& block_transfer_info) {
   return impl_->prefetch_kv_blocks(block_transfer_info);
 }
-
-const torch::Device& Worker::device() const { return impl_->device(); }
 
 folly::SemiFuture<std::optional<ForwardOutput>>
 Worker::get_last_step_result_async() {

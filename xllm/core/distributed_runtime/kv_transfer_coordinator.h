@@ -17,15 +17,15 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "core/common/types.h"
 #include "core/kv_cache/transfer/kv_transfer_coordinator_base.h"
+#include "core/runtime/worker_client.h"
 
 namespace xllm {
-
-class DistributedWorkerManager;
 
 // Coordinates KV transfer participation and completion across distributed
 // workers. The master composes this alongside the model engine.
@@ -37,9 +37,8 @@ class KVTransferCoordinator final : public KVTransferCoordinatorBase {
     uint32_t prefetch_batch_size = 2;
   };
 
-  KVTransferCoordinator(
-      Options options,
-      std::shared_ptr<DistributedWorkerManager> distributed_worker_manager);
+  KVTransferCoordinator(Options options,
+                        std::shared_ptr<const WorkerClientList> worker_clients);
 
   bool pull_kv_blocks(int32_t src_dp_size,
                       int32_t src_dp_rank,
@@ -68,8 +67,11 @@ class KVTransferCoordinator final : public KVTransferCoordinatorBase {
       PrefetchResult::DoneCallback done) override;
 
  private:
+  std::span<const std::shared_ptr<WorkerClient>> workers_for_dp_rank(
+      uint32_t dp_rank) const;
+
   const Options options_;
-  std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
+  std::shared_ptr<const WorkerClientList> worker_clients_;
 };
 
 }  // namespace xllm

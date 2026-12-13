@@ -26,10 +26,10 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/types.h"
+#include "core/runtime/worker_client.h"
 
 namespace xllm {
 
-class DistributedWorkerManager;
 class KVCacheManager;
 class ModelLoader;
 
@@ -37,14 +37,9 @@ class ModelLoader;
 // workers. Resource ownership and shared capacity live in separate services.
 class ModelResidencyCoordinator final {
  public:
-  struct Options {
-    bool enabled = false;
-    std::string model_id;
-  };
-
   ModelResidencyCoordinator(
-      Options options,
-      std::shared_ptr<DistributedWorkerManager> distributed_worker_manager);
+      std::string model_id,
+      std::shared_ptr<const WorkerClientList> worker_clients);
 
   // Prepare the model's page budget before workers load its weights.
   bool initialize_model(const ModelLoader& model_loader,
@@ -84,8 +79,9 @@ class ModelResidencyCoordinator final {
   bool suspend_memory(bool skip_weight_release);
   bool finish_worker_sleep();
 
-  const Options options_;
-  std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
+  const std::string model_id_;
+  const bool enabled_;
+  const std::shared_ptr<const WorkerClientList> worker_clients_;
   std::mutex lifecycle_mutex_;
   uint64_t transition_id_ = 0;
   std::optional<MasterStatus> sleep_status_;

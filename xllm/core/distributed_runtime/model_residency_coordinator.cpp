@@ -25,13 +25,13 @@ limitations under the License.
 
 #include "core/common/scheduler_task_queue.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
-#include "core/distributed_runtime/distributed_worker_manager.h"
 #include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator_impl.h"
+#include "core/runtime/worker_client.h"
 #include "core/runtime/worker_memory_resources.h"
 
 namespace xllm {
@@ -124,10 +124,14 @@ int64_t get_effective_weight_size(const ModelLoader& model_loader,
 }  // namespace
 
 ModelResidencyCoordinator::ModelResidencyCoordinator(
-    Options options,
-    std::shared_ptr<DistributedWorkerManager> distributed_worker_manager)
-    : options_(std::move(options)),
-      distributed_worker_manager_(std::move(distributed_worker_manager)) {}
+    std::string model_id,
+    std::shared_ptr<const WorkerClientList> worker_clients)
+    : model_id_(std::move(model_id)),
+      enabled_(KVCacheConfig::get_instance().enable_vmm_kvcache() ||
+               LoadConfig::get_instance().enable_vmm_weights()),
+      worker_clients_(std::move(worker_clients)) {
+  CHECK(worker_clients_);
+}
 
 bool ModelResidencyCoordinator::initialize_model(
     const ModelLoader& model_loader,
@@ -136,11 +140,10 @@ bool ModelResidencyCoordinator::initialize_model(
     int32_t tp_size,
     MasterStatus master_status) {
   std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-  if (!options_.enabled || !LoadConfig::get_instance().enable_vmm_weights()) {
+  if (!enabled_ || !LoadConfig::get_instance().enable_vmm_weights()) {
     return true;
   }
-  if (distributed_worker_manager_ == nullptr ||
-      distributed_worker_manager_->get_worker_clients().empty()) {
+  if (worker_clients_->empty()) {
     LOG(ERROR) << "No worker clients available to initialize model residency.";
     return false;
   }
@@ -153,8 +156,7 @@ bool ModelResidencyCoordinator::initialize_model(
     auto& phy_pool = PhysicalPagePool::get_instance();
     CHECK(phy_pool.is_initialized())
         << "PhysicalPagePool must precede the shared worker page budget";
-    const int32_t worker_count = static_cast<int32_t>(
-        distributed_worker_manager_->get_worker_clients().size());
+    const int32_t worker_count = static_cast<int32_t>(worker_clients_->size());
     coordinator.init_page_budget(
         phy_pool.num_total(),
         dp_size,
@@ -163,13 +165,12 @@ bool ModelResidencyCoordinator::initialize_model(
         /*enable_prealloc=*/KVCacheConfig::get_instance().enable_vmm_kvcache());
   }
 
-  const std::string& model_id = options_.model_id;
-  coordinator.set_model_parallel_strategy(model_id, dp_size, tp_size);
+  coordinator.set_model_parallel_strategy(model_id_, dp_size, tp_size);
 
   // Weight-only VMM still uses the residency transaction, with an empty KV
   // mapping plan. Physical KV tensors remain owned by their normal allocator.
   if (!KVCacheConfig::get_instance().enable_vmm_kvcache() &&
-      !coordinator.vmm_kv_page_allocator().register_model(model_id,
+      !coordinator.vmm_kv_page_allocator().register_model(model_id_,
                                                           num_layers)) {
     return false;
   }
@@ -193,7 +194,7 @@ bool ModelResidencyCoordinator::initialize_model(
             << ", master_status=" << master_status;
 
   if (master_status == MasterStatus::WAKEUP) {
-    if (!coordinator.reserve_weight_pages(model_id, num_pages)) {
+    if (!coordinator.reserve_weight_pages(model_id_, num_pages)) {
       LOG(ERROR) << "Failed to allocate weight pages";
       return false;
     }
@@ -202,7 +203,7 @@ bool ModelResidencyCoordinator::initialize_model(
            "will load to device";
   } else if (master_status == MasterStatus::LIGHT_SLEEP ||
              master_status == MasterStatus::DEEP_SLEEP) {
-    coordinator.set_weight_page_count(model_id, num_pages);
+    coordinator.set_weight_page_count(model_id_, num_pages);
     LOG(INFO) << "master_status=" << master_status
               << " (SLEEP): Recorded weight pages, num_pages=" << num_pages;
   }
@@ -213,19 +214,18 @@ bool ModelResidencyCoordinator::initialize_model(
 bool ModelResidencyCoordinator::finish_initialization(
     MasterStatus master_status) {
   std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-  if (!options_.enabled || !LoadConfig::get_instance().enable_vmm_weights() ||
+  if (!enabled_ || !LoadConfig::get_instance().enable_vmm_weights() ||
       master_status == MasterStatus::WAKEUP) {
     return true;
   }
 
   // KV cache allocation must finish before releasing initial resources.
   if (!suspend_memory(/*skip_weight_release=*/true)) {
-    LOG(ERROR) << "Failed to sleep model " << options_.model_id
-               << " after init";
+    LOG(ERROR) << "Failed to sleep model " << model_id_ << " after init";
     return false;
   }
   sleep_status_ = master_status;
-  LOG(INFO) << "Model " << options_.model_id
+  LOG(INFO) << "Model " << model_id_
             << " put to sleep after init (master_status=" << master_status
             << ")";
   return true;
@@ -235,7 +235,7 @@ void ModelResidencyCoordinator::get_virtual_memory_info(
     std::vector<size_t>& worker_free_phy_pages,
     std::unordered_map<std::string, std::vector<WeightSegment>>&
         model_weight_segments) const {
-  if (!options_.enabled) {
+  if (!enabled_) {
     return;
   }
 
@@ -250,36 +250,34 @@ void ModelResidencyCoordinator::get_virtual_memory_info(
 bool ModelResidencyCoordinator::sleep(MasterStatus master_status,
                                       KVCacheManager& cache) {
   std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-  if (!options_.enabled || !LoadConfig::get_instance().enable_vmm_weights()) {
+  if (!enabled_ || !LoadConfig::get_instance().enable_vmm_weights()) {
     LOG(WARNING) << "sleep requires --enable_vmm_weights=true";
     return false;
   }
   if (!is_sleep_status(master_status)) {
-    LOG(ERROR) << "Invalid sleep status for model " << options_.model_id;
+    LOG(ERROR) << "Invalid sleep status for model " << model_id_;
     return false;
   }
-  if (distributed_worker_manager_ == nullptr ||
-      distributed_worker_manager_->get_worker_clients().empty()) {
+  if (worker_clients_->empty()) {
     LOG(ERROR) << "No worker clients available to sleep.";
     return false;
   }
   if (pending_wakeup_.has_value()) {
-    LOG(ERROR) << "Cannot sleep model " << options_.model_id
+    LOG(ERROR) << "Cannot sleep model " << model_id_
                << " while worker wakeup acknowledgements are pending";
     return false;
   }
   if (pending_sleep_.has_value()) {
     if (pending_sleep_->master_status != master_status) {
       LOG(ERROR) << "Cannot change the pending sleep status for model "
-                 << options_.model_id;
+                 << model_id_;
       return false;
     }
     return finish_worker_sleep();
   }
 
-  const auto& worker_clients =
-      distributed_worker_manager_->get_worker_clients();
-  LOG(INFO) << "Starting to sleep model " << options_.model_id
+  const auto& worker_clients = *worker_clients_;
+  LOG(INFO) << "Starting to sleep model " << model_id_
             << ". Worker clients count: " << worker_clients.size();
 
   // Eviction can free the last block on a page. Run it on the scheduler
@@ -292,7 +290,7 @@ bool ModelResidencyCoordinator::sleep(MasterStatus master_status,
           completion.set_value(cache.evict_device_prefix_cache());
         });
     if (!cleared.get()) {
-      LOG(ERROR) << "Cannot suspend model " << options_.model_id
+      LOG(ERROR) << "Cannot suspend model " << model_id_
                  << " while device cache blocks are still in use";
       return false;
     }
@@ -313,36 +311,32 @@ bool ModelResidencyCoordinator::sleep(MasterStatus master_status,
 
 bool ModelResidencyCoordinator::wakeup(const WakeupOptions& options) {
   std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-  if (!options_.enabled || !LoadConfig::get_instance().enable_vmm_weights()) {
+  if (!enabled_ || !LoadConfig::get_instance().enable_vmm_weights()) {
     LOG(WARNING) << "wakeup requires --enable_vmm_weights=true";
     return false;
   }
   if (!is_sleep_status(options.master_status) ||
       (sleep_status_.has_value() && *sleep_status_ != options.master_status)) {
-    LOG(ERROR) << "Wakeup must match the sleep status for model "
-               << options_.model_id;
+    LOG(ERROR) << "Wakeup must match the sleep status for model " << model_id_;
     return false;
   }
-  if (LoadConfig::get_instance().enable_vmm_weights() &&
-      KVCacheConfig::get_instance().vmm_elastic() &&
+  if (KVCacheConfig::get_instance().vmm_elastic() &&
       !options.remote_addrs.empty()) {
     // The current transport requires a dense, fully resident shared arena.
     // Reject this capability before reserving or restoring model resources.
     LOG(ERROR) << "Remote weight wakeup requires --vmm_elastic=false";
     return false;
   }
-  if (distributed_worker_manager_ == nullptr ||
-      distributed_worker_manager_->get_worker_clients().empty()) {
+  if (worker_clients_->empty()) {
     LOG(ERROR) << "No worker clients available to wakeup.";
     return false;
   }
 
-  const auto& worker_clients =
-      distributed_worker_manager_->get_worker_clients();
+  const auto& worker_clients = *worker_clients_;
   if (pending_wakeup_.has_value() &&
       !same_wakeup_options(pending_wakeup_->options, options)) {
     LOG(ERROR) << "Cannot change the pending wakeup options for model "
-               << options_.model_id;
+               << model_id_;
     return false;
   }
   // A failed sleep may have left workers retaining different host state.
@@ -350,39 +344,38 @@ bool ModelResidencyCoordinator::wakeup(const WakeupOptions& options) {
   if (pending_sleep_.has_value() && !finish_worker_sleep()) {
     return false;
   }
-  LOG(INFO) << "Starting to wakeup model " << options_.model_id
+  LOG(INFO) << "Starting to wakeup model " << model_id_
             << ". Worker clients count: " << worker_clients.size();
 
   // Restore weight and KV cache pages before workers load or transfer weights.
   auto& coordinator = DistributedVmmCoordinator::get_instance();
   auto& pages = coordinator.vmm_kv_page_allocator();
   if (!pending_wakeup_.has_value()) {
-    const auto plan = pages.begin_resume(options_.model_id);
+    const auto plan = pages.begin_resume(model_id_);
     if (!plan.has_value()) {
       return false;
     }
-    if (!coordinator.try_reserve_model_memory(options_.model_id, *plan)) {
-      pages.finish_resume(options_.model_id, /*success=*/false);
-      LOG(ERROR) << "Insufficient shared capacity to wake model "
-                 << options_.model_id;
+    if (!coordinator.try_reserve_model_memory(model_id_, *plan)) {
+      pages.finish_resume(model_id_, /*success=*/false);
+      LOG(ERROR) << "Insufficient shared capacity to wake model " << model_id_;
       return false;
     }
-    if (!pages.map_pages(options_.model_id, *plan)) {
-      coordinator.release_model_memory_budget(options_.model_id, *plan);
-      pages.finish_resume(options_.model_id, /*success=*/false);
+    if (!pages.map_pages(model_id_, *plan)) {
+      coordinator.release_model_memory_budget(model_id_, *plan);
+      pages.finish_resume(model_id_, /*success=*/false);
       LOG(ERROR)
           << "Insufficient physical memory to restore KV pages for model "
-          << options_.model_id;
+          << model_id_;
       return false;
     }
-    if (!coordinator.restore_weight_pages(options_.model_id)) {
+    if (!coordinator.restore_weight_pages(model_id_)) {
       // The weight transaction has already confirmed its rollback on every
       // worker. Release restored KV before returning the combined reservation.
-      pages.unmap_pages(options_.model_id, *plan);
-      coordinator.release_model_memory_budget(options_.model_id, *plan);
-      pages.finish_resume(options_.model_id, /*success=*/false);
+      pages.unmap_pages(model_id_, *plan);
+      coordinator.release_model_memory_budget(model_id_, *plan);
+      pages.finish_resume(model_id_, /*success=*/false);
       LOG(ERROR) << "Insufficient physical memory to restore weights for model "
-                 << options_.model_id;
+                 << model_id_;
       return false;
     }
     // Keep the allocator frozen in RESUMING while any worker can be using
@@ -394,22 +387,22 @@ bool ModelResidencyCoordinator::wakeup(const WakeupOptions& options) {
                       std::vector<bool>(worker_clients.size(), false)});
   }
 
-  LOG(INFO) << "Waking up model " << options_.model_id
+  LOG(INFO) << "Waking up model " << model_id_
             << ", remote_addrs.size()=" << options.remote_addrs.size();
   std::vector<folly::SemiFuture<bool>> futures;
   futures.reserve(worker_clients.size());
   std::vector<size_t> pending_ranks;
   pending_ranks.reserve(worker_clients.size());
   auto& pending = *pending_wakeup_;
-  CHECK_EQ(pending.worker_acked.size(), worker_clients.size());
   const auto& prepared_options = pending.options;
+  const bool map_sources_by_rank =
+      prepared_options.remote_addrs.size() == worker_clients.size();
   for (size_t rank = 0; rank < worker_clients.size(); ++rank) {
     if (pending.worker_acked[rank]) {
       continue;
     }
     pending_ranks.emplace_back(rank);
-    if (!prepared_options.remote_addrs.empty() &&
-        prepared_options.remote_addrs.size() == worker_clients.size()) {
+    if (map_sources_by_rank) {
       // Each worker pulls weights from the source at the same global rank.
       WakeupOptions per_worker_options;
       per_worker_options.master_status = prepared_options.master_status;
@@ -435,33 +428,31 @@ bool ModelResidencyCoordinator::wakeup(const WakeupOptions& options) {
       pending.worker_acked[rank] = true;
       continue;
     }
-    LOG(ERROR) << "Wakeup failed for model " << options_.model_id
-               << " on worker " << rank;
+    LOG(ERROR) << "Wakeup failed for model " << model_id_ << " on worker "
+               << rank;
     all_acked = false;
   }
   if (!all_acked) {
     return false;
   }
-  pages.finish_resume(options_.model_id, /*success=*/true);
+  pages.finish_resume(model_id_, /*success=*/true);
   pending_wakeup_.reset();
-  LOG(INFO) << "Wakeup finished for model " << options_.model_id << ".";
+  LOG(INFO) << "Wakeup finished for model " << model_id_ << ".";
   return true;
 }
 
 bool ModelResidencyCoordinator::is_suspended() const {
-  if (!options_.enabled || !LoadConfig::get_instance().enable_vmm_weights()) {
+  if (!enabled_ || !LoadConfig::get_instance().enable_vmm_weights()) {
     return false;
   }
   auto& coordinator = DistributedVmmCoordinator::get_instance();
   return coordinator.is_initialized() &&
-         coordinator.vmm_kv_page_allocator().is_suspended(options_.model_id);
+         coordinator.vmm_kv_page_allocator().is_suspended(model_id_);
 }
 
 bool ModelResidencyCoordinator::finish_worker_sleep() {
-  const auto& worker_clients =
-      distributed_worker_manager_->get_worker_clients();
+  const auto& worker_clients = *worker_clients_;
   auto& pending = *pending_sleep_;
-  CHECK_EQ(pending.worker_acked.size(), worker_clients.size());
   std::vector<folly::SemiFuture<bool>> futures;
   futures.reserve(worker_clients.size());
   std::vector<size_t> pending_ranks;
@@ -484,8 +475,8 @@ bool ModelResidencyCoordinator::finish_worker_sleep() {
       pending.worker_acked[rank] = true;
       continue;
     }
-    LOG(ERROR) << "Sleep failed for model " << options_.model_id
-               << " on worker " << rank;
+    LOG(ERROR) << "Sleep failed for model " << model_id_ << " on worker "
+               << rank;
     all_acked = false;
   }
   if (all_acked) {
@@ -497,16 +488,16 @@ bool ModelResidencyCoordinator::finish_worker_sleep() {
 bool ModelResidencyCoordinator::suspend_memory(bool skip_weight_release) {
   auto& coordinator = DistributedVmmCoordinator::get_instance();
   auto& pages = coordinator.vmm_kv_page_allocator();
-  const auto plan = pages.begin_suspend(options_.model_id);
+  const auto plan = pages.begin_suspend(model_id_);
   if (!plan.has_value()) {
     return false;
   }
   if (!skip_weight_release) {
-    coordinator.release_weight_pages(options_.model_id);
+    coordinator.release_weight_pages(model_id_);
   }
-  pages.unmap_pages(options_.model_id, *plan);
-  coordinator.release_kv_mapping_budget(options_.model_id, *plan);
-  pages.finish_suspend(options_.model_id);
+  pages.unmap_pages(model_id_, *plan);
+  coordinator.release_kv_mapping_budget(model_id_, *plan);
+  pages.finish_suspend(model_id_);
   return true;
 }
 

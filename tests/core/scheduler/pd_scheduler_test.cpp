@@ -56,7 +56,6 @@ limitations under the License.
 #include "core/kv_cache/transfer/pd_cache_transfer.h"
 #include "core/platform/device.h"
 #include "core/util/scope_guard.h"
-#include "distributed_runtime/distributed_worker_manager.h"
 #include "distributed_runtime/engine.h"
 #include "distributed_runtime/kv_transfer_coordinator.h"
 #include "framework/model/model_args.h"
@@ -94,10 +93,10 @@ class PDSchedulerTestPeer final {
  public:
   static std::shared_ptr<KVTransferCoordinator> make_transfer_coordinator(
       std::vector<std::shared_ptr<WorkerClient>> worker_clients) {
-    auto manager = std::shared_ptr<DistributedWorkerManager>(
-        new DistributedWorkerManager(std::move(worker_clients)));
     return std::make_shared<KVTransferCoordinator>(
-        KVTransferCoordinator::Options{}, std::move(manager));
+        KVTransferCoordinator::Options{},
+        std::make_shared<std::vector<std::shared_ptr<WorkerClient>>>(
+            std::move(worker_clients)));
   }
 };
 

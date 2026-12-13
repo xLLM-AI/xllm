@@ -27,7 +27,7 @@ limitations under the License.
 #include <mutex>
 
 #include "core/distributed_runtime/remote_worker.h"
-#include "core/transport/worker_transport.h"
+#include "core/runtime/options.h"
 #include "core/util/tensor_codec.h"
 #include "runtime/forward_params.h"
 
@@ -232,14 +232,13 @@ class RpcChannelTest : public ::testing::Test {
   ModelRoutingService service_;
   brpc::Server server_;
   RpcChannel rpc_;
-  CommChannel& channel_ = rpc_;
 };
 
 TEST_F(RpcChannelTest, RoutesLLMInputToItsOwnRpc) {
   ForwardInput input;
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
-  channel_.execute_llm_model_async(input, promise);
+  rpc_.execute_model_async(input, promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
   ASSERT_EQ(output->outputs.size(), 1);
@@ -248,15 +247,15 @@ TEST_F(RpcChannelTest, RoutesLLMInputToItsOwnRpc) {
 }
 
 TEST_F(RpcChannelTest, PreservesResidencyGenerationAcrossLifecycleRpcs) {
-  ASSERT_TRUE(channel_.sleep(MasterStatus::DEEP_SLEEP, /*transition_id=*/41));
   WakeupOptions options;
   options.master_status = MasterStatus::DEEP_SLEEP;
   options.transition_id = 41;
+  ASSERT_TRUE(rpc_.sleep(options.master_status, options.transition_id));
   options.remote_addrs = {"source:1234"};
   options.src_weight_segments = {{{128, 256}}};
-  EXPECT_TRUE(channel_.wakeup(options));
+  EXPECT_TRUE(rpc_.wakeup(options));
   options.transition_id = 40;
-  EXPECT_FALSE(channel_.wakeup(options));
+  EXPECT_FALSE(rpc_.wakeup(options));
 }
 
 TEST_F(RpcChannelTest, RestoreAcknowledgesRegistrationBeforeCopyCompletion) {
@@ -264,12 +263,8 @@ TEST_F(RpcChannelTest, RestoreAcknowledgesRegistrationBeforeCopyCompletion) {
       butil::endpoint2str(server_.listen_address()).c_str();
   runtime::Options options;
   options.enable_shm(false);
-  auto channel = std::make_unique<WorkerTransport>(
-      address, /*rank=*/0, /*dp_local_tp_size=*/1, options);
-  RemoteWorker worker(/*global_rank=*/0,
-                      address,
-                      torch::Device(torch::kCPU),
-                      std::move(channel));
+  RemoteWorker worker(
+      /*global_rank=*/0, address, options);
   auto release_restore = folly::makeGuard([this]() {
     service_.allow_restore_registration();
     service_.allow_restore_completion();
@@ -302,14 +297,14 @@ TEST_F(RpcChannelTest, RestoreAcknowledgesRegistrationBeforeCopyCompletion) {
 }
 
 TEST_F(RpcChannelTest, RejectsCompletionForAnUnregisteredRestore) {
-  EXPECT_FALSE(channel_.wait_for_kv_blocks_transfer(/*batch_id=*/73));
+  EXPECT_FALSE(rpc_.wait_for_kv_blocks_transfer(/*batch_id=*/73));
 }
 
 TEST_F(RpcChannelTest, RoutesVLMInputToItsOwnRpc) {
   ForwardInput input(/*is_multimodal=*/true);
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
-  channel_.execute_vlm_model_async(input, promise);
+  rpc_.execute_model_async(input, promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
   ASSERT_EQ(output->outputs.size(), 1);
@@ -321,7 +316,7 @@ TEST_F(RpcChannelTest, RoutesDITInputToItsOwnRpc) {
   DiTForwardInput input;
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
-  channel_.execute_dit_model_async(input, promise);
+  rpc_.execute_dit_model_async(input, promise);
   const auto output = std::move(future).get();
   ASSERT_TRUE(output.has_value());
   ASSERT_EQ(output->dit_forward_output.audio_tensors.size(), 1);
@@ -332,7 +327,7 @@ TEST_F(RpcChannelTest, RoutesDITInputToItsOwnRpc) {
 TEST_F(RpcChannelTest, CompletesPromiseWhenLastLLMResultRpcFails) {
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
-  EXPECT_FALSE(channel_.get_last_llm_step_result_async(promise));
+  rpc_.get_last_llm_step_result_async(promise);
   ASSERT_TRUE(future.isReady());
   EXPECT_FALSE(std::move(future).get().has_value());
 }
@@ -340,7 +335,7 @@ TEST_F(RpcChannelTest, CompletesPromiseWhenLastLLMResultRpcFails) {
 TEST_F(RpcChannelTest, CompletesPromiseWhenLastVLMResultRpcFails) {
   folly::Promise<std::optional<RawForwardOutput>> promise;
   auto future = promise.getSemiFuture();
-  EXPECT_FALSE(channel_.get_last_vlm_step_result_async(promise));
+  rpc_.get_last_vlm_step_result_async(promise);
   ASSERT_TRUE(future.isReady());
   EXPECT_FALSE(std::move(future).get().has_value());
 }

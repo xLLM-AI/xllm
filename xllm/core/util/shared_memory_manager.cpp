@@ -22,9 +22,8 @@ limitations under the License.
 #include <unistd.h>
 
 #include <cerrno>
-#include <csignal>
 #include <cstring>
-#include <mutex>
+#include <limits>
 #include <new>
 
 namespace xllm {
@@ -40,75 +39,39 @@ class alignas(64) SharedMemoryLayoutHeader final {
   uint32_t version = kSharedMemoryLayoutVersion;
   uint32_t header_size = sizeof(SharedMemoryLayoutHeader);
   uint64_t payload_size = 0;
-  uint64_t generation = 1;
-  uint64_t reserved[4] = {};
 };
 
 static_assert(sizeof(SharedMemoryLayoutHeader) == 64);
 
 }  // namespace
 
-SharedMemoryManager::SharedMemoryManager(const std::string& name,
-                                         size_t size,
-                                         bool& is_creator)
-    : shm_name_(name),
-      size_(static_cast<int64_t>(size)),
-      mapping_size_(static_cast<int64_t>(sizeof(SharedMemoryLayoutHeader)) +
-                    static_cast<int64_t>(size)) {
-  // Register cleanup handlers for signals (once per process)
-  static std::once_flag flag;
-  std::call_once(flag, [] {
-    signal(SIGINT, cleanup_handler);
-    signal(SIGTERM, cleanup_handler);
-    // signal(SIGSEGV, cleanup_handler);
-  });
+SharedMemoryManager::SharedMemoryManager(const std::string& name, size_t size)
+    : shm_name_(name) {
+  CHECK_GT(size, 0) << "Shared memory payload size must be positive.";
+  CHECK_LE(size,
+           static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) -
+               sizeof(SharedMemoryLayoutHeader))
+      << "Shared memory mapping size overflow.";
+  size_ = static_cast<int64_t>(size);
+  mapping_size_ = size_ + sizeof(SharedMemoryLayoutHeader);
 
-  CHECK_GT(size_, 0) << "Shared memory payload size must be positive.";
-  CHECK_GT(mapping_size_, size_) << "Shared memory mapping size overflow.";
-
-  // A single persistent lock serializes name generation transitions for every
-  // xLLM SHM object. Its namespace is bounded and it prevents
-  // open/unlink/create races without leaking one lock object per service port
-  // or test name.
+  // One persistent lock serializes open and unlink for all segment names.
   lock_fd_ = shm_open(kGenerationLockName, O_CREAT | O_RDWR, 0666);
-  if (lock_fd_ == -1) {
-    LOG(FATAL) << "shm_open lock failed: " << strerror(errno);
-  }
-  if (flock(lock_fd_, LOCK_EX) == -1) {
-    close(lock_fd_);
-    lock_fd_ = -1;
-    LOG(FATAL) << "flock generation lock failed: " << strerror(errno);
-  }
+  PCHECK(lock_fd_ != -1) << "shm_open lock failed";
+  PCHECK(flock(lock_fd_, LOCK_EX) == 0) << "flock generation lock failed";
 
-  bool created_exclusively = false;
   fd_ = shm_open(name.c_str(), O_CREAT | O_RDWR | O_EXCL, 0666);
-  if (fd_ != -1) {
-    created_exclusively = true;
-  } else if (errno == EEXIST) {
-    fd_ = shm_open(name.c_str(), O_RDWR, 0666);
-    if (fd_ == -1) {
-      LOG(FATAL) << "shm_open failed: " << strerror(errno);
-    }
-  } else {
-    LOG(FATAL) << "shm_open create failed: " << strerror(errno);
-  }
-
+  const bool created_exclusively = fd_ != -1;
   if (created_exclusively) {
-    if (flock(fd_, LOCK_EX) == -1) {
-      close(fd_);
-      LOG(FATAL) << "flock(LOCK_EX) failed: " << strerror(errno);
-    }
-    if (ftruncate(fd_, mapping_size_) == -1) {
-      close(fd_);
-      LOG(FATAL) << "ftruncate failed: " << strerror(errno);
-    }
+    PCHECK(flock(fd_, LOCK_EX) == 0) << "flock(LOCK_EX) failed";
+    PCHECK(ftruncate(fd_, mapping_size_) == 0) << "ftruncate failed";
     is_creator_ = true;
   } else {
+    PCHECK(errno == EEXIST) << "shm_open create failed";
+    fd_ = shm_open(name.c_str(), O_RDWR, /*mode=*/0666);
+    PCHECK(fd_ != -1) << "shm_open failed";
     struct stat st;
-    if (fstat(fd_, &st) == -1) {
-      close(fd_);
-      LOG(FATAL) << "fstat failed: " << strerror(errno);
-    }
+    PCHECK(fstat(fd_, &st) == 0) << "fstat failed";
     if (st.st_size != static_cast<off_t>(mapping_size_)) {
       close(fd_);
       LOG(FATAL) << "incompatible shared memory layout for " << name
@@ -118,23 +81,16 @@ SharedMemoryManager::SharedMemoryManager(const std::string& name,
                     "object before upgrading.";
     }
     is_creator_ = (flock(fd_, LOCK_EX | LOCK_NB) == 0);
-    if (!is_creator_ && errno != EWOULDBLOCK && errno != EAGAIN) {
-      close(fd_);
-      LOG(FATAL) << "flock(LOCK_EX) failed: " << strerror(errno);
-    }
-    if (!is_creator_ && flock(fd_, LOCK_SH) == -1) {
-      close(fd_);
-      LOG(FATAL) << "flock(LOCK_SH) failed: " << strerror(errno);
+    if (!is_creator_) {
+      PCHECK(errno == EWOULDBLOCK || errno == EAGAIN)
+          << "flock(LOCK_EX) failed";
+      PCHECK(flock(fd_, LOCK_SH) == 0) << "flock(LOCK_SH) failed";
     }
   }
-  is_creator = is_creator_;
 
   addr_ =
       mmap(nullptr, mapping_size_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
-  if (addr_ == MAP_FAILED) {
-    close(fd_);
-    LOG(FATAL) << "mmap failed: " << strerror(errno);
-  }
+  PCHECK(addr_ != MAP_FAILED) << "mmap failed";
   auto* header = static_cast<SharedMemoryLayoutHeader*>(addr_);
   payload_addr_ = static_cast<char*>(addr_) + sizeof(SharedMemoryLayoutHeader);
 
@@ -150,39 +106,17 @@ SharedMemoryManager::SharedMemoryManager(const std::string& name,
         << "incompatible shared memory layout header size for " << name;
     CHECK_EQ(header->payload_size, static_cast<uint64_t>(size_))
         << "incompatible shared memory payload size for " << name;
-    if (is_creator_) {
-      ++header->generation;
-    }
   }
 
   if (is_creator_) {
     std::memset(payload_addr_, 0, size_);
-    if (flock(fd_, LOCK_SH) == -1) {
-      munmap(addr_, mapping_size_);
-      close(fd_);
-      LOG(FATAL) << "flock(LOCK_SH) failed: " << strerror(errno);
-    }
+    PCHECK(flock(fd_, LOCK_SH) == 0) << "flock(LOCK_SH) failed";
   }
-
-  if (flock(lock_fd_, LOCK_UN) == -1) {
-    munmap(addr_, mapping_size_);
-    close(fd_);
-    close(lock_fd_);
-    fd_ = -1;
-    lock_fd_ = -1;
-    LOG(FATAL) << "flock generation unlock failed: " << strerror(errno);
-  }
+  PCHECK(flock(lock_fd_, LOCK_UN) == 0) << "flock generation unlock failed";
 }
 
 SharedMemoryManager::~SharedMemoryManager() {
-  LOG(INFO) << "Delete ~SharedMemoryManager";
-  if (addr_ != MAP_FAILED) {
-    munmap(addr_, mapping_size_);
-  }
-
-  if (fd_ == -1 || lock_fd_ == -1) {
-    return;
-  }
+  munmap(addr_, mapping_size_);
 
   if (flock(lock_fd_, LOCK_EX) == -1) {
     PLOG(ERROR) << "flock generation lock failed while releasing " << shm_name_;
@@ -205,14 +139,6 @@ SharedMemoryManager::~SharedMemoryManager() {
                 << shm_name_;
   }
   close(lock_fd_);
-}
-
-void SharedMemoryManager::cleanup_handler(int sig) {
-  // Avoid non-async-signal-safe operations (mutex, logging, shm_unlink, exit).
-  // Just restore default handler and re-raise to terminate normally.
-  // TODO: support cleaning up shared memory properly when signal is received.
-  signal(sig, SIG_DFL);
-  kill(getpid(), sig);
 }
 
 }  // namespace xllm

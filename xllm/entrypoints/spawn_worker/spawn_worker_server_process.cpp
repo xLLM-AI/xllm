@@ -288,6 +288,7 @@ int main(int argc, char* argv[]) {
       .task_type(task_type)
       .instance_role(instance_role)
       .max_encoder_cache_size(max_encoder_cache_size);
+  runner_options.validate_startup();
   xllm::load_native_libraries();
 
   LOG(INFO)
@@ -349,8 +350,7 @@ int main(int argc, char* argv[]) {
 #endif
 
   {
-    xllm::SpawnWorkerServer worker(local_rank,
-                                   global_rank,
+    xllm::SpawnWorkerServer worker(global_rank,
                                    device_idx,
                                    worker_type,
                                    runner_options,

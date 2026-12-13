@@ -123,11 +123,8 @@ LLMMaster::LLMMaster(const Options& options)
       llm_engine_.get(),
       speculative_engine_.get());
   model_residency_coordinator_ = std::make_shared<ModelResidencyCoordinator>(
-      ModelResidencyCoordinator::Options{
-          .enabled = KVCacheConfig::get_instance().enable_vmm_kvcache() ||
-                     LoadConfig::get_instance().enable_vmm_weights(),
-          .model_id = engine_options.model_id()},
-      distributed_worker_manager_);
+      engine_options.model_id(),
+      share_worker_clients(distributed_worker_manager_));
   if (!is_leader()) {
     return;
   }
@@ -137,7 +134,7 @@ LLMMaster::LLMMaster(const Options& options)
           .dp_size = options_.dp_size(),
           .prefetch_timeout_ms = options_.prefetch_timeout(),
           .prefetch_batch_size = options_.prefetch_batch_size()},
-      distributed_worker_manager_);
+      share_worker_clients(distributed_worker_manager_));
 
   const LLMEngine::ModelInitCallback prepare_model =
       [this](const ModelLoader& model_loader,
@@ -583,11 +580,12 @@ bool LLMMaster::wakeup(const WakeupOptions& options) {
 }
 
 bool LLMMaster::link_p2p(const std::vector<std::string>& remote_addrs) {
-  return distributed_worker_manager_->link_p2p(remote_addrs);
+  return distributed_worker_manager_->set_p2p_link(remote_addrs, /*link=*/true);
 }
 
 bool LLMMaster::unlink_p2p(const std::vector<std::string>& remote_addrs) {
-  return distributed_worker_manager_->unlink_p2p(remote_addrs);
+  return distributed_worker_manager_->set_p2p_link(remote_addrs,
+                                                   /*link=*/false);
 }
 
 bool LLMMaster::start_profile() {

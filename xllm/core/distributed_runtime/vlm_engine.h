@@ -20,7 +20,6 @@ limitations under the License.
 
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 #include "common/macros.h"
@@ -45,10 +44,7 @@ class VLMEngine : public Engine {
   using ModelInitCallback = std::function<
       bool(const ModelLoader&, int64_t, int32_t, int32_t, MasterStatus)>;
 
-  // create an engine with the given devices
-  VLMEngine(const runtime::Options& options,
-            std::shared_ptr<DistributedWorkerManager>
-                distributed_worker_manager = nullptr);
+  explicit VLMEngine(const runtime::Options& options);
 
   virtual ~VLMEngine() = default;
 
@@ -82,9 +78,6 @@ class VLMEngine : public Engine {
   bool allocate_kv_cache(
       const KVCachePlan& plan,
       std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator);
-  void setup_workers(const runtime::Options& options);
-  void process_group_test();
-  bool profile_workers(bool is_start);
 
  private:
   // options
@@ -93,12 +86,8 @@ class VLMEngine : public Engine {
   // dtype
   torch::ScalarType dtype_;
 
-  // a list of workers, with each worker handling a partial of model
-  std::vector<std::shared_ptr<WorkerClient>> worker_clients_;
-
   // common frequently used args
   uint32_t dp_size_;
-  uint32_t worker_clients_num_;
   uint32_t dp_local_size_;
   uint32_t dp_local_tp_size_;
 
@@ -107,7 +96,6 @@ class VLMEngine : public Engine {
 
   std::unique_ptr<ForwardInputFactory> forward_input_factory_;
   std::unique_ptr<EplbController> eplb_controller_;
-  std::mutex profile_mutex_;
   int64_t initial_weight_reservation_bytes_ = 0;
 };
 

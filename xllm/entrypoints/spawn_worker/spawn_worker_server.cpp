@@ -32,12 +32,12 @@ limitations under the License.
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
 #include "core/platform/numa_utils.h"
 #endif
+#include "core/runtime/forward_params.h"
 #include "core/runtime/options.h"
 
 namespace xllm {
 
-SpawnWorkerServer::SpawnWorkerServer(int32_t local_rank,
-                                     int32_t global_rank,
+SpawnWorkerServer::SpawnWorkerServer(int32_t global_rank,
                                      int32_t device_idx,
                                      WorkerType worker_type,
                                      const runtime::Options& options,
@@ -95,14 +95,8 @@ SpawnWorkerServer::SpawnWorkerServer(int32_t local_rank,
   }
 #endif
 
-  ParallelArgs parallel_args(global_rank,
-                             options.world_size(),
-                             options.dp_size(),
-                             options.cp_size(),
-                             /* process_group = */ nullptr,
-                             options.ep_size());
-  worker_server_ = std::make_unique<WorkerServer>(
-      local_rank, done_, parallel_args, device, options, worker_type);
+  worker_server_ =
+      std::make_unique<WorkerServer>(global_rank, device, options, worker_type);
 }
 
 SpawnWorkerServer::~SpawnWorkerServer() = default;

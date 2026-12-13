@@ -491,15 +491,11 @@ std::tuple<int64_t, int64_t> WorkerImpl::estimate_kv_cache_capacity() {
   return {available_memory + torch_cache, total_memory};
 }
 
-void WorkerImpl::process_group_test() {
+void WorkerImpl::warmup_process_group() {
   device_.set_device();
-
-  // create random tensors
   const auto options = torch::dtype(torch::kHalf).device(device_);
   torch::Tensor tensor = torch::randn({10, 10}, options);
-  // call allreduce
   parallel_state::reduce(tensor, parallel_args_.process_group_);
-  // call allgather
   parallel_state::gather(tensor, parallel_args_.process_group_);
 }
 
@@ -1017,11 +1013,11 @@ ForwardOutput WorkerImpl::get_last_step_result() {
   return schedule_overlap_.consume();
 }
 
-folly::SemiFuture<folly::Unit> WorkerImpl::process_group_test_async() {
+folly::SemiFuture<folly::Unit> WorkerImpl::warmup_process_group_async() {
   folly::Promise<folly::Unit> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule([this, promise = std::move(promise)]() mutable {
-    this->process_group_test();
+    warmup_process_group();
     promise.setValue();
   });
   return future;
