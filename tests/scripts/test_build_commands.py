@@ -38,7 +38,6 @@ class BuildCommandsTest(unittest.TestCase):
         self.cmake_dir.mkdir(parents=True)
         self.extdir.mkdir(parents=True)
         (self.cmake_dir / "mooncake_ha_runtime_libraries.txt").touch()
-        (self.extdir / "xllm").write_text("native executable", encoding="utf-8")
         compiler = self.root / "xllm" / "compiler"
         (compiler / "triton").mkdir(parents=True)
         (self.root / "xllm" / "__init__.py").write_text("STAGED_ROOT = True\n", encoding="utf-8")
@@ -69,7 +68,6 @@ class BuildCommandsTest(unittest.TestCase):
                 stack.enter_context(mock.patch.object(self.setup, "BUILD_EXPORT", export))
                 for stage in (
                     "_stage_native_sdk",
-                    "_stage_triton_npu_runtime_binaries",
                     "_stage_mooncake_runtime_binaries",
                     "_stage_mlu_triton_kernels",
                     "_stage_triton_compiler_package",
@@ -98,10 +96,7 @@ class BuildCommandsTest(unittest.TestCase):
                 self.assertEqual(targets, expected)
                 self.assertEqual(build.kwargs["env"], self.env)
 
-        self.assertEqual(
-            (self.root / "build" / "xllm" / "core" / "server" / "xllm").read_text(encoding="utf-8"),
-            "native executable",
-        )
+        self.assertFalse((self.root / "build" / "xllm").exists())
 
     def test_native_build_uses_job_budget_and_preserves_operator_override(self) -> None:
         for override, expected in (({}, None), ({"OPS_CPU_NUMBER": "4"}, "4")):

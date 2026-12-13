@@ -8,9 +8,6 @@ function error() {
 
 IMAGE="quay.io/jd_xllm/xllm-ai:xllm-dev-a2-x86-cann9-20260911"
 
-TRITON_BINARY_CACHE="/export/home/npu_triton_binary_cache"
-mkdir -p "${TRITON_BINARY_CACHE}"
-
 RUN_OPTS=(
   --rm
   -t
@@ -28,10 +25,8 @@ RUN_OPTS=(
   -v /export/home:/export/home
   -v /export/home/npu_vcpkg_cache_abi_1:/root/.cache/vcpkg # cached vcpkg installed dir
   -v /export/home/npu_ccache:/root/.cache/ccache # cached compiler cache (CCACHE_DIR)
-  -v "${TRITON_BINARY_CACHE}":"${TRITON_BINARY_CACHE}" # cached triton_npu binary dir
   -v /etc/hccn.conf:/etc/hccn.conf
   -w /export/home
-  -e TRITON_BINARY_PATH="${TRITON_BINARY_CACHE}"
   -e CCACHE_DIR=/root/.cache/ccache
 )
 

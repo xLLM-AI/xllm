@@ -140,48 +140,6 @@ def _stage_python_kernel_package(py_pkg_src: str, py_pkg_dst: str, device: str) 
     )
 
 
-def _stage_triton_npu_runtime_binaries(base_dir: str, extdir: str, device: str) -> None:
-    if device != "npu":
-        return
-
-    env_path = os.environ.get("TRITON_BINARY_PATH")
-    if env_path:
-        source_dir = env_path
-    else:
-        source_dir = os.path.join(
-            get_cmake_dir(),
-            "xllm-kernel",
-            "triton_npu",
-            "binary",
-        )
-
-    if not os.path.isdir(source_dir):
-        raise RuntimeError(
-            f"Triton NPU binary directory does not exist: {source_dir}\n"
-            "Hint: Ensure the CMake build completed successfully, or set "
-            "TRITON_BINARY_PATH to a directory containing pre-built binaries."
-        )
-
-    dest_dir = os.path.join(extdir, "triton_npu", "binary")
-    if os.path.isdir(dest_dir):
-        shutil.rmtree(dest_dir)
-    os.makedirs(dest_dir, exist_ok=True)
-
-    copied_count = 0
-    for item in sorted(os.listdir(source_dir)):
-        if not item.endswith((".npubin", ".json")):
-            continue
-        source_path = os.path.join(source_dir, item)
-        if not os.path.isfile(source_path):
-            continue
-        shutil.copy2(source_path, os.path.join(dest_dir, item))
-        copied_count += 1
-
-    if copied_count == 0:
-        raise RuntimeError(f"No Triton NPU runtime binaries were found under: {source_dir}")
-    logger.info(f"Staged {copied_count} Triton NPU runtime asset(s) into {dest_dir}")
-
-
 def _stage_mlu_triton_kernels(base_dir: str, extdir: str, device: str) -> None:
     if device != "mlu":
         return
@@ -582,20 +540,10 @@ class ExtBuild(build_ext):
         subprocess.check_call(build_cmd + build_targets, cwd=cmake_dir, env=env)
         _stage_native_sdk(cmake_cmd, cmake_dir, extdir, env)
 
-        server_output_dir = os.path.join(os.path.dirname(cmake_dir), "xllm/core/server/")
-        os.makedirs(server_output_dir, exist_ok=True)
-        shutil.copy(
-            os.path.join(extdir, ext.name),
-            server_output_dir,
-        )
         for name in ("libetcd_wrapper.so", "libk8s_lease_wrapper.so"):
-            if name in ha_libraries:
-                shutil.copy2(os.path.join(extdir, name), server_output_dir)
-                continue
-            for directory in (extdir, server_output_dir):
-                runtime_library = os.path.join(directory, name)
-                if os.path.lexists(runtime_library):
-                    os.remove(runtime_library)
+            runtime_library = os.path.join(extdir, name)
+            if name not in ha_libraries and os.path.lexists(runtime_library):
+                os.remove(runtime_library)
 
         # Stage the Python model-executor package into the wheel as the
         # ``xllm.python`` subpackage (xllm/python/...). The installed ``xllm``
@@ -616,8 +564,6 @@ class ExtBuild(build_ext):
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "kernels_*"),
             )
             _stage_python_kernel_package(py_pkg_src, py_pkg_dst, self.device)
-
-        _stage_triton_npu_runtime_binaries(self.base_dir, extdir, self.device)
 
         # Operators come from CANN and xllm-kernel; remove old vendor bundles.
         legacy_opp = os.path.join(extdir, "opp")

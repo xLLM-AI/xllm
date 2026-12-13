@@ -22,6 +22,9 @@
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include <system_error>
+
+#include "core/platform/npu/native_host_path.h"
 
 namespace xllm::kernel::npu {
 
@@ -116,20 +119,24 @@ bool KernelRegistry::parse_json_config(const std::string& json_path,
   return true;
 }
 
-bool KernelRegistry::register_kernel(const std::string& kernel_name,
-                                     const std::string& binary_path) {
-  if (kernel_infos_.find(kernel_name) != kernel_infos_.end()) {
-    LOG(INFO) << "Kernel '" << kernel_name << "' is already registered";
+bool KernelRegistry::register_kernel(const std::string& kernel_name) {
+  if (is_kernel_registered(kernel_name)) {
     return true;
   }
 
-  std::string json_path = binary_path;
-  size_t last_dot = json_path.find_last_of('.');
-  if (last_dot != std::string::npos) {
-    json_path = json_path.substr(0, last_dot) + ".json";
-  } else {
-    json_path = binary_path + ".json";
+  static const int32_t kRegistryAnchor = 0;
+  std::error_code error;
+  const auto host = native_host_path(&kRegistryAnchor, error);
+  if (error) {
+    LOG(ERROR) << "Cannot locate the native host for Triton kernel '"
+               << kernel_name << "': " << error.message();
+    return false;
   }
+  const auto binary_dir =
+      host.parent_path().parent_path() / "xllm_kernel/triton_npu/binary";
+  const std::string binary_path =
+      (binary_dir / (kernel_name + ".npubin")).string();
+  const std::string json_path = (binary_dir / (kernel_name + ".json")).string();
 
   std::string parsed_kernel_name = kernel_name;
   std::string mix_mode = "aiv";

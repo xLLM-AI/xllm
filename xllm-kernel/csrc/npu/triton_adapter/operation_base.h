@@ -17,28 +17,20 @@
 #pragma once
 
 #include <acl/acl.h>
-#include <dlfcn.h>
 #include <glog/logging.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
-#include <unistd.h>
 
 #include <cstdint>
 #include <cstdlib>
-#include <filesystem>
-#include <iostream>
 #include <mutex>
 #include <string>
-#include <system_error>
+#include <utility>
 #include <vector>
 
 #include "csrc/npu/triton_adapter/args_builder.h"
 #include "csrc/npu/triton_adapter/kernel_registry.h"
-namespace xllm::kernel::npu {
 
-inline bool is_regular_file_path(const std::filesystem::path& path) {
-  std::error_code error_code;
-  return std::filesystem::is_regular_file(path, error_code);
-}
+namespace xllm::kernel::npu {
 
 inline bool is_ascend950_soc() {
   static const bool is_ascend950 = []() {
@@ -69,96 +61,10 @@ inline uint32_t get_physical_block_limit(const std::string& mix_mode) {
   return mix_mode == "aiv" ? ai_core_count * 2U : ai_core_count;
 }
 
-inline void append_unique_path(std::vector<std::filesystem::path>* paths,
-                               const std::filesystem::path& path) {
-  if (path.empty()) {
-    return;
-  }
-
-  std::filesystem::path normalized_path = path.lexically_normal();
-  for (const auto& existing_path : *paths) {
-    if (existing_path == normalized_path) {
-      return;
-    }
-  }
-  paths->push_back(std::move(normalized_path));
-}
-
-inline void append_env_binary_root(std::vector<std::filesystem::path>* paths,
-                                   const char* env_name) {
-  const char* env_value = std::getenv(env_name);
-  if (env_value == nullptr || env_value[0] == '\0') {
-    return;
-  }
-  append_unique_path(paths, std::filesystem::path(env_value));
-}
-
-inline std::filesystem::path get_current_object_dir() {
-  Dl_info dl_info{};
-  if (dladdr(reinterpret_cast<const void*>(&get_current_object_dir),
-             &dl_info) == 0 ||
-      dl_info.dli_fname == nullptr) {
-    return {};
-  }
-
-  return std::filesystem::path(dl_info.dli_fname).parent_path();
-}
-
-inline std::filesystem::path get_executable_dir() {
-  std::vector<char> buffer(/*capacity=*/4096, '\0');
-  ssize_t length = readlink("/proc/self/exe", buffer.data(), buffer.size() - 1);
-  if (length <= 0) {
-    return {};
-  }
-
-  return std::filesystem::path(std::string(buffer.data(), length))
-      .parent_path();
-}
-
-inline std::vector<std::filesystem::path> get_candidate_binary_roots() {
-  std::vector<std::filesystem::path> roots;
-
-  append_env_binary_root(&roots, "TRITON_BINARY_PATH");
-
-#ifdef TRITON_BINARY_PATH
-  append_unique_path(&roots, std::filesystem::path(TRITON_BINARY_PATH));
-#endif
-
-  std::filesystem::path current_object_dir = get_current_object_dir();
-  if (!current_object_dir.empty()) {
-    append_unique_path(&roots, current_object_dir / "triton_npu" / "binary");
-  }
-
-  std::filesystem::path executable_dir = get_executable_dir();
-  if (!executable_dir.empty()) {
-    append_unique_path(&roots, executable_dir / "triton_npu" / "binary");
-  }
-
-  return roots;
-}
-
-inline std::string resolve_npubin_path_by_kernel(
-    const std::string& kernel_name) {
-  std::string kernel_file_name = kernel_name + ".npubin";
-  for (const auto& binary_root : get_candidate_binary_roots()) {
-    std::filesystem::path candidate_path = binary_root / kernel_file_name;
-    if (is_regular_file_path(candidate_path)) {
-      return candidate_path.string();
-    }
-  }
-#ifdef TRITON_BINARY_PATH
-  return (std::filesystem::path(TRITON_BINARY_PATH) / kernel_file_name)
-      .string();
-#else
-  return {};
-#endif
-}
-
 class OperationBase {
  public:
-  explicit OperationBase(std::string kernel_name, std::string npubin_path = "")
-      : kernel_name_(std::move(kernel_name)),
-        npubin_path_(std::move(npubin_path)) {}
+  explicit OperationBase(std::string kernel_name)
+      : kernel_name_(std::move(kernel_name)) {}
 
   virtual ~OperationBase() = default;
 
@@ -171,7 +77,7 @@ class OperationBase {
     aclmdlRICaptureStatus capture_status = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
     aclmdlRI model_ri = nullptr;
     (void)aclmdlRICaptureGetInfo(stream, &capture_status, &model_ri);
-    if (!ensure_registered()) {
+    if (!KernelRegistry::get_instance().register_kernel(kernel_name_)) {
       return static_cast<rtError_t>(-1);
     }
 
@@ -266,46 +172,6 @@ class OperationBase {
  protected:
   const std::string& kernel_name() const { return kernel_name_; }
 
-  virtual std::string resolve_npubin_path() const {
-    if (!npubin_path_.empty()) {
-      return npubin_path_;
-    }
-
-    std::string kernel_file_name = kernel_name_ + ".npubin";
-    for (const auto& binary_root : get_candidate_binary_roots()) {
-      std::filesystem::path candidate_path = binary_root / kernel_file_name;
-      if (is_regular_file_path(candidate_path)) {
-        return candidate_path.string();
-      }
-    }
-
-#ifdef TRITON_BINARY_PATH
-    return (std::filesystem::path(TRITON_BINARY_PATH) / kernel_file_name)
-        .string();
-#else
-    return {};
-#endif
-  }
-
-  bool ensure_registered() {
-    auto& reg = KernelRegistry::get_instance();
-    if (reg.is_kernel_registered(kernel_name_)) {
-      return true;
-    }
-
-    const std::string bin = resolve_npubin_path();
-    if (bin.empty()) {
-      LOG(ERROR) << "Empty npubin path for kernel '" << kernel_name_ << "'";
-      return false;
-    }
-    if (!reg.register_kernel(kernel_name_, bin)) {
-      LOG(ERROR) << "Failed to register kernel '" << kernel_name_ << "' from "
-                 << bin;
-      return false;
-    }
-    return true;
-  }
-
   aclError setup_workspace(uint32_t block_num, void** workspace, void** lock) {
     *workspace = nullptr;
     *lock = nullptr;
@@ -397,7 +263,6 @@ class OperationBase {
 
  private:
   std::string kernel_name_;
-  std::string npubin_path_;
   std::mutex pending_mu_;
   std::vector<PendingRelease> pending_releases_;
 };
