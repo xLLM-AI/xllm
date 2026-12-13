@@ -398,15 +398,15 @@ TEST_F(FastTokenizerTest, BatchEncodeMatchesSingleEncode) {
   args.eos_token() = "<|eos|>";
 
   FastTokenizer tokenizer(args);
-  const std::vector<std::string> texts = {"hello", "world", "hello world"};
+  const std::vector<std::string> texts = {"hello world", "hello", "", "world"};
 
   for (bool add_special_tokens : {false, true}) {
     std::vector<std::vector<int32_t>> batch_ids = {{-1}};
     ASSERT_TRUE(tokenizer.batch_encode(texts, &batch_ids, add_special_tokens));
     ASSERT_EQ(batch_ids.size(), texts.size());
 
+    std::vector<int32_t> single_ids;
     for (size_t index = 0; index < texts.size(); ++index) {
-      std::vector<int32_t> single_ids;
       ASSERT_TRUE(
           tokenizer.encode(texts[index], &single_ids, add_special_tokens));
       EXPECT_EQ(batch_ids[index], single_ids);
