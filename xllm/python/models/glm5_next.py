@@ -64,7 +64,14 @@ from xllm.python.layers.moe_parallel import (
     TokenParallelLayout,
     dp_gather_tokens,
     reduce_and_scatter,
+    run_ep_moe_w8a8,
     shared_expert_stream,
+)
+from xllm.python.layers.moe_parallel import (
+    Eplv2Metadata as Glm5NextEplv2Metadata,
+)
+from xllm.python.layers.moe_parallel import (
+    Eplv2MetadataBuilder as Glm5NextEplv2MetadataBuilder,
 )
 from xllm.python.layers.qlinear import QLinear
 from xllm.python.model_executor.cp_utils import (
@@ -91,8 +98,6 @@ from xllm.python.models.glm5_next_kpool import (
 from xllm.python.models.glm5_next_kpool import pooled_states as _kpool_pooled_states
 
 if TYPE_CHECKING:
-    from xllm.python.attention.backend import ExecutionMetadataSource, LayerCache
-    from xllm.python.model_executor.input_batch import InputBatch
     from xllm.python.models.glm5_next_mtp import Glm5NextMtpModel
 
 
@@ -1595,85 +1600,6 @@ class Glm5NextExperts(nn.Module):
         return current.sum(1).to(hidden_states.dtype)
 
 
-@dataclass(slots=True)
-class Glm5NextEplv2Metadata:
-    local_token_mask: torch.Tensor
-
-
-class Glm5NextEplv2MetadataBuilder:
-    metadata_type = Glm5NextEplv2Metadata
-
-    def __init__(self, dp_size: int, dp_rank: int) -> None:
-        if dp_size <= 0 or not 0 <= dp_rank < dp_size:
-            raise ValueError(f"invalid GLM EPLv2 DP geometry: size={dp_size}, rank={dp_rank}")
-        self._dp_size = dp_size
-        self._dp_rank = dp_rank
-
-    def bind_layer_caches(self, layer_caches: list[LayerCache]) -> None:
-        del layer_caches
-
-    def build(
-        self,
-        input_batch: InputBatch,
-        metadata: ExecutionMetadataSource,
-    ) -> Glm5NextEplv2Metadata:
-        mask = torch.empty(
-            input_batch.num_tokens,
-            dtype=torch.bool,
-            device=input_batch.input_ids.device,
-        )
-        result = Glm5NextEplv2Metadata(mask)
-        self.update_persistent(result, input_batch, metadata)
-        return result
-
-    def allocate_persistent(
-        self,
-        input_batch: InputBatch,
-        metadata: ExecutionMetadataSource,
-    ) -> Glm5NextEplv2Metadata:
-        capacity = input_batch.num_tokens_after_padding
-        if capacity <= 0:
-            raise ValueError("GLM EPLv2 graph token capacity must be positive")
-        return Glm5NextEplv2Metadata(
-            torch.zeros(
-                capacity,
-                dtype=torch.bool,
-                device=input_batch.input_ids.device,
-            )
-        )
-
-    def update_persistent(
-        self,
-        persistent_metadata: object,
-        input_batch: InputBatch,
-        metadata: ExecutionMetadataSource,
-    ) -> None:
-        if not isinstance(persistent_metadata, Glm5NextEplv2Metadata):
-            raise TypeError("GLM EPLv2 received invalid persistent execution metadata")
-        mask = persistent_metadata.local_token_mask
-        if mask.dim() != 1 or mask.device != input_batch.input_ids.device:
-            raise ValueError("GLM EPLv2 local token mask must be a device one-dimensional tensor")
-        if input_batch.num_tokens > mask.numel():
-            raise RuntimeError(
-                "GLM EPLv2 local token mask capacity is smaller than the execution batch: "
-                f"tokens={input_batch.num_tokens}, capacity={mask.numel()}"
-            )
-        if self._dp_size > 1:
-            counts = metadata.raw_dp_execution_token_counts
-            if len(counts) != self._dp_size:
-                raise RuntimeError("GLM EPLv2 local masks require raw execution counts for every DP rank")
-            valid_rows = counts[self._dp_rank]
-            if valid_rows < 0 or valid_rows > input_batch.num_tokens:
-                raise RuntimeError(
-                    "GLM EPLv2 local active-token rows exceed the execution batch: "
-                    f"rows={valid_rows}, tokens={input_batch.num_tokens}"
-                )
-        else:
-            valid_rows = 0 if input_batch.is_dummy else input_batch.num_tokens
-        mask[valid_rows:].zero_()
-        mask[:valid_rows].fill_(True)
-
-
 def _eplv2_token_layout(
     cfg: Glm5NextConfig,
     hidden: torch.Tensor,
@@ -1944,50 +1870,25 @@ class Glm5NextMoE(nn.Module):
         backend = layout.routed_backend
         if backend not in ("mc2", "alltoall"):
             raise ValueError(f"Unknown EPLv2 routed backend: {backend}")
-        if layout.valid_tokens:
-            # Match the FP32 router in _forward_w8a8 without changing expert
-            # inputs. Apply routed_scaling once after expert computation.
-            weights, indices = kernels.moe_gate_routing(
-                self.gate(hidden.float()),
-                self.e_score_correction_bias,
-                self.topk,
-                self.topk_group,
-                self.n_group,
-                self.cfg.norm_topk_prob,
-                routed_scaling_factor=1.0,
-            )
-        else:
-            weights = hidden.new_zeros((layout.shard_tokens, self.topk), dtype=torch.float32)
-            indices = hidden.new_zeros((layout.shard_tokens, self.topk), dtype=torch.int32)
-        use_all_to_all = backend == "alltoall"
-        if not use_all_to_all:
-            group_info = self._ep_dispatch_group_info
-            if group_info is None:
+        mc2_group = None
+        if backend == "mc2":
+            if self._ep_dispatch_group_info is None:
                 raise RuntimeError("GLM EPLv2 communication group must be initialized before execution")
-            group_ep = group_info[0]
-            hidden = layout.pad_dispatch(hidden)
-            weights = layout.pad_dispatch(weights)
-            indices = layout.pad_dispatch(indices)
-            mask = layout.pad_dispatch(mask)
-        else:
-            group_ep = "moe_ep"
-        output = kernels.ep_moe_w8a8(
+            mc2_group = self._ep_dispatch_group_info[0]
+        return run_ep_moe_w8a8(
+            self,
             hidden,
-            weights,
-            indices,
-            self.experts_w13,
-            self.experts_w2,
-            self.experts_w13_scale,
-            self.experts_w2_scale,
-            group_ep=group_ep,
+            layout,
+            mask,
+            mc2_group=mc2_group,
             ep_size=self.cfg.ep_size,
             ep_rank=self.cfg.ep_rank,
-            num_experts=self.num_experts,
-            x_active_mask=mask,
+            topk=self.topk,
+            topk_group=self.topk_group,
+            n_group=self.n_group,
+            norm_topk_prob=self.cfg.norm_topk_prob,
             swiglu_limit=self.cfg.swiglu_limit,
-            use_all_to_all=use_all_to_all,
         )
-        return output if use_all_to_all else output[: layout.shard_tokens]
 
     def _forward_sp(
         self,
@@ -2291,11 +2192,7 @@ class Glm5NextModel(nn.Module):
                 cfg.eplv2_mc2_max_tokens_per_rank,
                 cfg.eplv2_comm_mode,
             )
-            # Only a capture whose per-TP-rank dispatch fits the MC2 HCCL window
-            # may be graphed; zero disables graph capture for this model.
-            self.graph_capture_token_limit = (
-                0 if self._comm_policy.mode == "alltoall" else self._comm_policy.mc2_capacity * cfg.tp_size
-            )
+            self.graph_capture_token_limit = self._comm_policy.graph_capture_token_limit(cfg.tp_size)
         else:
             self._comm_policy = None
         self.embed_tokens = HiddenParallelEmbedding(

@@ -16,11 +16,16 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol
 
 import torch
 
 from xllm.python import distributed
 from xllm.python.model_executor.forward_context import get_forward_context
+
+if TYPE_CHECKING:
+    from xllm.python.attention.backend import ExecutionMetadataSource, LayerCache
+    from xllm.python.model_executor.input_batch import InputBatch
 
 _SHARED_EXPERT_STREAMS: dict[tuple[str, int | None], torch.npu.Stream] = {}
 
@@ -142,6 +147,10 @@ class Eplv2CommPolicy:
             capacity = 0
         return cls(capacity, mode)
 
+    def graph_capture_token_limit(self, tp_size: int) -> int:
+        """Limit graph buckets to the per-rank MC2 HCCL window after TP sharding."""
+        return 0 if self.mode == "alltoall" else self.mc2_capacity * tp_size
+
     def select(self, source_rows: int, *, graph: bool = False) -> str:
         if source_rows <= 0:
             raise ValueError("EPLv2 source rows must include at least one padded row")
@@ -152,6 +161,91 @@ class Eplv2CommPolicy:
         if graph and backend != "mc2":
             raise ValueError("EPLv2 All-to-AllV requires eager execution; Graph rows must fit MC2 capacity")
         return backend
+
+
+@dataclass(slots=True)
+class Eplv2Metadata:
+    local_token_mask: torch.Tensor
+
+
+class Eplv2MetadataBuilder:
+    metadata_type = Eplv2Metadata
+
+    def __init__(self, dp_size: int, dp_rank: int) -> None:
+        if dp_size <= 0 or not 0 <= dp_rank < dp_size:
+            raise ValueError(f"invalid EPLv2 DP geometry: size={dp_size}, rank={dp_rank}")
+        self._dp_size = dp_size
+        self._dp_rank = dp_rank
+
+    def bind_layer_caches(self, layer_caches: list[LayerCache]) -> None:
+        del layer_caches
+
+    def build(
+        self,
+        input_batch: InputBatch,
+        metadata: ExecutionMetadataSource,
+    ) -> Eplv2Metadata:
+        mask = torch.empty(
+            input_batch.num_tokens,
+            dtype=torch.bool,
+            device=input_batch.input_ids.device,
+        )
+        result = Eplv2Metadata(mask)
+        self.update_persistent(result, input_batch, metadata)
+        return result
+
+    def allocate_persistent(
+        self,
+        input_batch: InputBatch,
+        metadata: ExecutionMetadataSource,
+    ) -> Eplv2Metadata:
+        capacity = input_batch.num_tokens_after_padding
+        if capacity <= 0:
+            raise ValueError("EPLv2 graph token capacity must be positive")
+        return Eplv2Metadata(
+            torch.zeros(
+                capacity,
+                dtype=torch.bool,
+                device=input_batch.input_ids.device,
+            )
+        )
+
+    def update_persistent(
+        self,
+        persistent_metadata: object,
+        input_batch: InputBatch,
+        metadata: ExecutionMetadataSource,
+    ) -> None:
+        if not isinstance(persistent_metadata, Eplv2Metadata):
+            raise TypeError("EPLv2 received invalid persistent execution metadata")
+        mask = persistent_metadata.local_token_mask
+        if mask.dim() != 1 or mask.device != input_batch.input_ids.device:
+            raise ValueError("EPLv2 local token mask must be a device one-dimensional tensor")
+        if input_batch.num_tokens > mask.numel():
+            raise RuntimeError(
+                "EPLv2 local token mask capacity is smaller than the execution batch: "
+                f"tokens={input_batch.num_tokens}, capacity={mask.numel()}"
+            )
+        # The graph runner supplies a live device mask for both empty DP
+        # ranks and bucket padding. Its static counts describe capacity.
+        padding = getattr(input_batch, "is_padding", None)
+        if padding is not None:
+            torch.logical_not(padding, out=mask)
+            return
+        if self._dp_size > 1:
+            counts = getattr(metadata, "raw_dp_execution_token_counts", ())
+            if len(counts) != self._dp_size:
+                raise RuntimeError("EPLv2 local masks require raw execution counts for every DP rank")
+            valid_rows = counts[self._dp_rank]
+            if valid_rows < 0 or valid_rows > input_batch.num_tokens:
+                raise RuntimeError(
+                    "EPLv2 local active-token rows exceed the execution batch: "
+                    f"rows={valid_rows}, tokens={input_batch.num_tokens}"
+                )
+        else:
+            valid_rows = 0 if input_batch.is_dummy else input_batch.num_tokens
+        mask[valid_rows:].zero_()
+        mask[:valid_rows].fill_(True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,3 +341,75 @@ class TokenParallelLayout:
             return tensor[: self.num_tokens]
         gathered = distributed.tp_all_gather(tensor.contiguous(), 0, self.tp_size)
         return gathered[: self.num_tokens]
+
+
+class _W8A8Experts(Protocol):
+    gate: torch.nn.Linear
+    e_score_correction_bias: torch.Tensor
+    experts_w13: torch.Tensor
+    experts_w2: torch.Tensor
+    experts_w13_scale: torch.Tensor
+    experts_w2_scale: torch.Tensor
+
+
+def run_ep_moe_w8a8(
+    experts: _W8A8Experts,
+    hidden: torch.Tensor,
+    layout: TokenParallelLayout,
+    active_mask: torch.Tensor,
+    *,
+    mc2_group: str | None,
+    ep_size: int,
+    ep_rank: int,
+    topk: int,
+    swiglu_limit: float,
+    topk_group: int = 1,
+    n_group: int = 1,
+    norm_topk_prob: bool = True,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
+    is_dummy: bool = False,
+) -> torch.Tensor:
+    """Route a local token shard. The caller applies scaling after the EP collective."""
+    from xllm.python import kernels
+
+    if layout.valid_tokens and not is_dummy:
+        weights, indices = kernels.moe_gate_routing(
+            experts.gate(hidden.float()),
+            experts.e_score_correction_bias,
+            topk,
+            topk_group,
+            n_group,
+            norm_topk_prob,
+            routed_scaling_factor=1.0,
+        )
+    else:
+        # Empty source ranks must still evaluate their experts for remote tokens.
+        weights = hidden.new_zeros((layout.shard_tokens, topk), dtype=torch.float32)
+        indices = hidden.new_zeros((layout.shard_tokens, topk), dtype=torch.int32)
+    if mc2_group is not None:
+        hidden = layout.pad_dispatch(hidden)
+        weights = layout.pad_dispatch(weights)
+        indices = layout.pad_dispatch(indices)
+        # Some eager models build the dispatch-sized mask once per batch.
+        if active_mask.shape[0] == layout.shard_tokens:
+            active_mask = layout.pad_dispatch(active_mask)
+    output = kernels.ep_moe_w8a8(
+        hidden,
+        weights,
+        indices,
+        experts.experts_w13,
+        experts.experts_w2,
+        experts.experts_w13_scale,
+        experts.experts_w2_scale,
+        group_ep=mc2_group if mc2_group is not None else "moe_ep",
+        ep_size=ep_size,
+        ep_rank=ep_rank,
+        num_experts=experts.gate.out_features,
+        x_active_mask=active_mask,
+        swiglu_limit=swiglu_limit,
+        use_all_to_all=mc2_group is None,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_beta=swiglu_beta,
+    )
+    return output if mc2_group is None else output[: layout.shard_tokens]
