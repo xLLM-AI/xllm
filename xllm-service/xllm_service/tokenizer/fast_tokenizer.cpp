@@ -13,21 +13,31 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "fast_tokenizer.h"
+#include "tokenizer/fast_tokenizer.h"
 
 #include <glog/logging.h>
 
+#include <utility>
+
 namespace xllm_service {
 
-FastTokenizer::FastTokenizer(const std::string& tokenizer_json_path)
-    : tokenizer_json_path_(tokenizer_json_path) {
-  handle_ = tokenizers_new_from_path(tokenizer_json_path.c_str());
+FastTokenizer::FastTokenizer(std::string tokenizer_json_path,
+                             std::optional<xllm::FastTokenizerImpl> impl)
+    : tokenizer_json_path_(std::move(tokenizer_json_path)) {
+  const char* path = tokenizer_json_path_.c_str();
+  handle_ =
+      impl.has_value()
+          ? tokenizers_new_from_path_with_impl(path,
+                                               static_cast<int32_t>(*impl),
+                                               /*keep_json_settings=*/true)
+          : tokenizers_new_from_path(path, /*keep_json_settings=*/true);
   CHECK(handle_ != nullptr)
-      << "Failed to load tokenizer from file: " << tokenizer_json_path;
+      << "Failed to load tokenizer from file: " << tokenizer_json_path_;
+  impl_ = static_cast<xllm::FastTokenizerImpl>(tokenizers_get_impl(handle_));
 }
 
 std::unique_ptr<Tokenizer> FastTokenizer::clone() const {
-  return std::make_unique<FastTokenizer>(tokenizer_json_path_);
+  return std::make_unique<FastTokenizer>(tokenizer_json_path_, impl_);
 }
 
 FastTokenizer::~FastTokenizer() { tokenizers_free(handle_); }
@@ -35,15 +45,15 @@ FastTokenizer::~FastTokenizer() { tokenizers_free(handle_); }
 bool FastTokenizer::encode(const std::string_view& text,
                            std::vector<int32_t>* ids,
                            bool add_special_tokens) const {
-  TokenizerEncodeResult result;
-  tokenizers_encode(
-      handle_, text.data(), text.size(), add_special_tokens ? 1 : 0, &result);
-
-  std::vector<int32_t> ret(result.token_ids, result.token_ids + result.len);
-  *ids = std::move(ret);
-  if (result.token_ids != nullptr && result.len > 0) {
-    tokenizers_free_encode_results(&result, 1);
+  TokenizerEncodeResult result{};
+  if (!tokenizers_encode(
+          handle_, text.data(), text.size(), add_special_tokens, &result)) {
+    ids->clear();
+    return false;
   }
+
+  ids->assign(result.token_ids, result.token_ids + result.len);
+  tokenizers_free_encode_results(&result, /*num_seqs=*/1);
 
   return true;
 }
@@ -52,12 +62,13 @@ std::string FastTokenizer::decode(const Slice<int32_t>& ids,
                                   bool skip_special_tokens) const {
   const char* data = nullptr;
   size_t len = 0;
-  tokenizers_decode(handle_,
-                    reinterpret_cast<const uint32_t*>(ids.data()),
-                    ids.size(),
-                    skip_special_tokens,
-                    &data,
-                    &len);
+  CHECK(tokenizers_decode(handle_,
+                          reinterpret_cast<const uint32_t*>(ids.data()),
+                          ids.size(),
+                          skip_special_tokens,
+                          &data,
+                          &len))
+      << "Failed to decode token IDs";
   return {data, len};
 }
 

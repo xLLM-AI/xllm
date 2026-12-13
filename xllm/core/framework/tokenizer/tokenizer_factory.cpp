@@ -38,8 +38,10 @@ std::unique_ptr<Tokenizer> TokenizerFactory::create_tokenizer(
         std::make_unique<RwkvTokenizer>(model_weights_path, tokenizer_args);
   } else if (tokenizer_args.tokenizer_type() == "fast") {
     // 1. fast tokenizer
-    LOG(INFO) << "Create fast tokenizer.";
-    tokenizer = std::make_unique<FastTokenizer>(tokenizer_args);
+    auto fast = std::make_unique<FastTokenizer>(tokenizer_args);
+    LOG(INFO) << "Fast tokenizer implementation: "
+              << fast_tokenizer_impl_name(fast->impl());
+    tokenizer = std::move(fast);
   } else if (tokenizer_args.tokenizer_type() == "tiktoken" ||
              tokenizer_args.tokenizer_class() == "TikTokenTokenizer") {
     // 2. create tiktoken tokenizer

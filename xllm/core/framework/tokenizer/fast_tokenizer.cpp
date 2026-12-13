@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "fast_tokenizer.h"
+#include "core/framework/tokenizer/fast_tokenizer.h"
 
 #include <glog/logging.h>
 
@@ -155,12 +155,22 @@ std::string decode_byte_level_piece(std::string_view token) {
 
 }  // namespace
 
-FastTokenizer::FastTokenizer(const TokenizerArgs& tokenizer_args)
+FastTokenizer::FastTokenizer(const TokenizerArgs& tokenizer_args,
+                             std::optional<FastTokenizerImpl> impl)
     : tokenizer_args_(tokenizer_args),
       byte_level_decoder_(has_byte_level_decoder(tokenizer_args.vocab_file())) {
-  handle_ = tokenizers_new_from_path(tokenizer_args.vocab_file().c_str());
+  const char* path = tokenizer_args.vocab_file().c_str();
+  handle_ =
+      impl.has_value()
+          ? tokenizers_new_from_path_with_impl(path,
+                                               static_cast<int32_t>(*impl),
+                                               /*keep_json_settings=*/false)
+          : tokenizers_new_from_path(path, /*keep_json_settings=*/false);
   CHECK(handle_ != nullptr)
       << "Failed to load tokenizer from file: " << tokenizer_args.vocab_file();
+
+  // Pin the resolved implementation for batch dispatch and thread-local clones.
+  impl_ = static_cast<FastTokenizerImpl>(tokenizers_get_impl(handle_));
 
   if (tokenizer_args_.add_bos_token() && !tokenizer_args_.bos_token().empty()) {
     bos_token_id_ = token_to_id(tokenizer_args_.bos_token());
@@ -171,7 +181,7 @@ FastTokenizer::FastTokenizer(const TokenizerArgs& tokenizer_args)
 }
 
 std::unique_ptr<Tokenizer> FastTokenizer::clone() const {
-  return std::make_unique<FastTokenizer>(tokenizer_args_);
+  return std::make_unique<FastTokenizer>(tokenizer_args_, impl_);
 }
 
 FastTokenizer::~FastTokenizer() { tokenizers_free(handle_); }
@@ -226,8 +236,11 @@ bool FastTokenizer::encode(const std::string_view& text,
                            std::vector<int32_t>* ids,
                            bool add_special_tokens) const {
   TokenizerEncodeResult result{};
-  tokenizers_encode(
-      handle_, text.data(), text.size(), add_special_tokens, &result);
+  if (!tokenizers_encode(
+          handle_, text.data(), text.size(), add_special_tokens, &result)) {
+    ids->clear();
+    return false;
+  }
 
   copy_token_ids(result, ids, /*extra_capacity=*/2);
 
@@ -259,12 +272,18 @@ bool FastTokenizer::encode(const std::string_view& text,
 }
 
 bool FastTokenizer::parallel_batch_encode_enabled() const {
-  return tokenizers_parallel_batch_encode_enabled() != 0;
+  return impl() == FastTokenizerImpl::HF &&
+         tokenizers_parallel_batch_encode_enabled() != 0;
 }
 
 bool FastTokenizer::batch_encode(const std::vector<std::string>& texts,
                                  std::vector<std::vector<int32_t>>* ids,
                                  bool add_special_tokens) const {
+  // Fastokens returns one Result for the whole batch. Preserve the successful
+  // prefix and leave inputs after the first failure untouched.
+  if (impl() == FastTokenizerImpl::FASTOKENS) {
+    return Tokenizer::batch_encode(texts, ids, add_special_tokens);
+  }
   ids->clear();
   ids->reserve(texts.size());
   if (texts.empty()) {
@@ -281,12 +300,15 @@ bool FastTokenizer::batch_encode(const std::vector<std::string>& texts,
   }
 
   std::vector<TokenizerEncodeResult> results(texts.size());
-  tokenizers_encode_batch(handle_,
-                          input_data.data(),
-                          input_lengths.data(),
-                          texts.size(),
-                          add_special_tokens,
-                          results.data());
+  if (!tokenizers_encode_batch(handle_,
+                               input_data.data(),
+                               input_lengths.data(),
+                               texts.size(),
+                               add_special_tokens,
+                               results.data())) {
+    // Recover the valid prefix when HF rejects the batch as a whole.
+    return Tokenizer::batch_encode(texts, ids, add_special_tokens);
+  }
 
   for (const TokenizerEncodeResult& result : results) {
     ids->emplace_back();
@@ -322,12 +344,13 @@ std::string FastTokenizer::decode(const Slice<int32_t>& ids,
                                   bool skip_special_tokens) const {
   const char* data = nullptr;
   size_t len = 0;
-  tokenizers_decode(handle_,
-                    reinterpret_cast<const uint32_t*>(ids.data()),
-                    ids.size(),
-                    skip_special_tokens,
-                    &data,
-                    &len);
+  CHECK(tokenizers_decode(handle_,
+                          reinterpret_cast<const uint32_t*>(ids.data()),
+                          ids.size(),
+                          skip_special_tokens,
+                          &data,
+                          &len))
+      << "Failed to decode token IDs";
   return {data, len};
 }
 

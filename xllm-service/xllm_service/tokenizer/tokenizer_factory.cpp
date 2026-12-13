@@ -30,8 +30,10 @@ std::unique_ptr<Tokenizer> TokenizerFactory::create_tokenizer(
       model_weights_path + "/tokenizer.json";
   if (std::filesystem::exists(tokenizer_json_path)) {
     // 1. fast tokenizer
-    LOG(INFO) << "Create fast tokenizer.";
-    return std::make_unique<FastTokenizer>(tokenizer_json_path);
+    auto tokenizer = std::make_unique<FastTokenizer>(tokenizer_json_path);
+    LOG(INFO) << "Fast tokenizer implementation: "
+              << xllm::fast_tokenizer_impl_name(tokenizer->impl());
+    return tokenizer;
   } else if (tokenizer_args->tokenizer_type() == "tiktoken" ||
              tokenizer_args->tokenizer_class() == "TikTokenTokenizer") {
     // 2. create tiktoken tokenizer

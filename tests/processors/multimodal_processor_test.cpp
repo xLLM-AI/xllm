@@ -19,6 +19,7 @@ limitations under the License.
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -27,12 +28,13 @@ limitations under the License.
 
 #include "core/framework/tokenizer/fast_tokenizer.h"
 #include "core/framework/tokenizer/tokenizer.h"
+#include "core/framework/tokenizer/tokenizer_factory.h"
 #include "core/util/hash_util.h"
+#include "core/util/scope_guard.h"
 #include "processors/cacheable_multimodal_processor.h"
 #include "processors/multimodal_processor_pipeline.h"
 #include "processors/qwen3_vl_prompt_processor.h"
 #include "processors/text_prompt_processor.h"
-#include "util/scope_guard.h"
 
 namespace xllm {
 namespace {
@@ -98,6 +100,92 @@ TEST(MultimodalProcessorTest, SuppliedTextTokensAreNotEncodedAgain) {
   std::vector<int32_t> tokens{29, 30};
   ASSERT_TRUE(processor.process_prompt_tokens(data, tokens));
   EXPECT_EQ(tokens, (std::vector<int32_t>{29, 30}));
+}
+
+TEST(MultimodalProcessorTest, FastokensPreservesQwenImageAndVideoSpans) {
+  const auto path =
+      std::filesystem::temp_directory_path() /
+      ("xllm-vlm-fastokens-" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()) +
+       ".json");
+  ScopeGuard cleanup([&path] {
+    std::error_code error;
+    std::filesystem::remove(path, error);
+  });
+
+  // Give each frame timestamp a single ID so the gaps in the video mask
+  // can be checked independently of the tokenizer implementation.
+  auto json = nlohmann::json::parse(R"({
+    "version":"1.0",
+    "model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2},"merges":["a b"]}
+  })");
+  const std::vector<std::string> tokens = {"<|vision_start|>",
+                                           "<|vision_end|>",
+                                           "<|image_pad|>",
+                                           "<|video_pad|>",
+                                           "<0.0 seconds>",
+                                           "<1.0 seconds>"};
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    json["added_tokens"].push_back({{"id", i + 3},
+                                    {"content", tokens[i]},
+                                    {"single_word", false},
+                                    {"lstrip", false},
+                                    {"rstrip", false},
+                                    {"normalized", false},
+                                    {"special", i < 4}});
+  }
+
+  ModelArgs model;
+  model.vision_start_token_id(3)
+      .vision_end_token_id(4)
+      .image_token_id(5)
+      .video_token_id(6)
+      .mm_image_merge_size(1)
+      .mm_temporal_patch_size(1);
+  TokenizerArgs args;
+  args.tokenizer_type("fast").vocab_file(path.string());
+  // Whitespace is unsupported by Fastokens and selects the HF fallback.
+  for (bool use_whitespace : {false, true}) {
+    SCOPED_TRACE(use_whitespace);
+    if (use_whitespace) {
+      json["pre_tokenizer"] = {{"type", "Whitespace"}};
+    }
+    ASSERT_TRUE(std::ofstream(path) << json);
+    auto tokenizer =
+        TokenizerFactory::create_tokenizer(path.parent_path().string(), args);
+    MultimodalProcessor<Qwen3VLPromptProcessor> processor(
+        model, tokenizer->clone(), args);
+    VideoMetadata metadata;
+    metadata.timestamps = {0.0, 1.0};
+    MMData data(
+        MMType::IMAGE | MMType::VIDEO,
+        MMItemVec{
+            MMDataItem(MMType::IMAGE,
+                       MMDict{{"image_grid_thw", torch::tensor({{1, 1, 2}})}}),
+            MMDataItem(MMType::VIDEO,
+                       MMDict{{"video_grid_thw", torch::tensor({{2, 1, 1}})}},
+                       metadata)});
+    std::string prompt =
+        "ab<|vision_start|><|image_pad|><|vision_end|>"
+        "<|vision_start|><|video_pad|><|vision_end|>ab";
+    std::vector<int32_t> ids;
+    ASSERT_TRUE(processor.process_prompt(
+        prompt, data, ids, /*add_special_tokens=*/false));
+    EXPECT_EQ(ids,
+              (std::vector<int32_t>{2, 3, 5, 5, 4, 7, 3, 6, 4, 8, 3, 6, 4, 2}));
+    const auto& items = data.items<MMItemVec>();
+    ASSERT_EQ(items.size(), 2);
+    EXPECT_EQ(items[0].state().token_pos().offset, 2);
+    EXPECT_EQ(items[0].state().token_pos().length, 2);
+    const auto& video = items[1].state();
+    EXPECT_EQ(video.token_pos().offset, 7);
+    EXPECT_EQ(video.token_pos().length, 5);
+    EXPECT_EQ(video.mm_token_num(), 2);
+    EXPECT_TRUE(torch::equal(
+        video.mm_token_mask(),
+        torch::tensor({true, false, false, false, true}, torch::kBool)));
+  }
 }
 
 TEST(MultimodalProcessorTest, SuppliedVisualTokensPopulateMatchingSpans) {

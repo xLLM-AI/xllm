@@ -1,101 +1,154 @@
 // copied from https://github.com/mlc-ai/tokenizers-cpp/blob/v0.1.1/rust/src/lib.rs
 
-// A simple C wrapper of tokenzier library
-use std::{collections::HashMap, str::FromStr};
-use std::fs;
 use std::ffi::{c_char, CStr};
-use std::io;
-use tokenizers::tokenizer::Tokenizer;
+use std::{fs, ptr, slice, str};
+use tokenizers::{Result, Tokenizer};
+
+// Keep in sync with FastTokenizerImpl in core/framework/tokenizer/fast_tokenizer_impl.h.
+const HF: i32 = 0;
+const FASTOKENS: i32 = 1;
+
+enum TokenizerImpl {
+    Hf(Tokenizer),
+    Fastokens(fastokens::Tokenizer),
+}
+
+impl TokenizerImpl {
+    fn load(path: &CStr, requested: Option<i32>, keep_json_settings: bool) -> Result<Self> {
+        let bytes = fs::read(path.to_str()?)?;
+        match requested {
+            Some(HF) => {}
+            Some(FASTOKENS) => return Self::load_fastokens(&bytes, keep_json_settings),
+            Some(_) => return Err("Invalid fast tokenizer implementation".into()),
+            None => match Self::load_fastokens(&bytes, keep_json_settings) {
+                Ok(tokenizer) => return Ok(tokenizer),
+                Err(error) => eprintln!(
+                    "Fastokens cannot load {:?}: {}. Falling back to HF.",
+                    path, error
+                ),
+            },
+        }
+
+        // The engine owns padding and truncation. The gateway honors both
+        // policies from the same tokenizer.json, including after fallback.
+        let mut tokenizer = Tokenizer::from_bytes(bytes)?;
+        if !keep_json_settings {
+            tokenizer.with_padding(None);
+            tokenizer.with_truncation(None)?;
+        }
+        Ok(Self::Hf(tokenizer))
+    }
+
+    fn load_fastokens(bytes: &[u8], keep_json_settings: bool) -> Result<Self> {
+        // from_file would also merge added tokens from tokenizer_config.json.
+        let json: serde_json::Value = serde_json::from_slice(bytes)?;
+        if json["model"]["type"] != "BPE" {
+            return Err("Fastokens requires a BPE tokenizer.json".into());
+        }
+        let mut tokenizer = fastokens::Tokenizer::from_json(json)?;
+        if !keep_json_settings {
+            tokenizer.set_padding(None);
+            tokenizer.set_truncation(None);
+        }
+        Ok(Self::Fastokens(tokenizer))
+    }
+
+    fn encode(&self, input: &[u8], add_special_tokens: bool) -> Result<Vec<u32>> {
+        let text = str::from_utf8(input)?;
+        match self {
+            Self::Hf(t) => Ok(t.encode(text, add_special_tokens)?.get_ids().to_vec()),
+            Self::Fastokens(t) => Ok(t.encode_with_special_tokens(text, add_special_tokens)?),
+        }
+    }
+
+    fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> Result<String> {
+        match self {
+            Self::Hf(t) => t.decode(ids, skip_special_tokens),
+            // HF joins tokens with spaces when tokenizer.json has no decoder.
+            Self::Fastokens(t) if t.decoder().is_none() => Ok(ids
+                .iter()
+                .copied()
+                .filter(|&id| !skip_special_tokens || !t.is_special_token(id))
+                .filter_map(|id| t.id_to_token(id))
+                .collect::<Vec<_>>()
+                .join(" ")),
+            Self::Fastokens(t) => Ok(t.decode(ids, skip_special_tokens)?),
+        }
+    }
+}
 
 pub struct TokenizerWrapper {
-    tokenizer: Tokenizer,
+    tokenizer: TokenizerImpl,
     decode_str: String,
     id_to_token_result: String,
 }
 
-pub type Vocab = HashMap<String, u32>;
-pub type Merges = Vec<(String, String)>;
-
 #[repr(C)]
+#[derive(Default)]
 pub struct TokenizerEncodeResult {
     token_ids: *mut u32,
     len: usize,
 }
 
-fn read_file_as_u8(path: &str) -> Result<Vec<u8>, io::Error> {
-    fs::read(path)
+impl From<Vec<u32>> for TokenizerEncodeResult {
+    fn from(ids: Vec<u32>) -> Self {
+        Self {
+            len: ids.len(),
+            token_ids: Box::into_raw(ids.into_boxed_slice()) as *mut u32,
+        }
+    }
 }
 
-impl TokenizerWrapper {
-    pub fn from_str(json: &str) -> TokenizerWrapper {
-        let mut tokenizer: Tokenizer = Tokenizer::from_str(json).unwrap().into();
-        // `tokenizer.json` may contain export-time truncation/padding policies
-        // (for example a fixed `max_length` / `pad_to` value from an offline
-        // preprocessing or calibration pipeline). xllm uses this tokenizer for
-        // online serving, where prompt length, padding, and batching are
-        // controlled by the server/runtime instead of by HuggingFace tokenizer
-        // defaults embedded in model artifacts.
-        //
-        // Clearing these policies avoids silently truncating prompts or padding
-        // every request to a fixed length when loading tokenizer.json from such
-        // exports.
-        //
-        // Behavior change / risk:
-        // - tokenization here may differ from raw HuggingFace `Tokenizer` behavior
-        //   for models whose tokenizer.json intentionally embeds truncation or
-        //   padding settings;
-        // - workflows that rely on tokenizer-level fixed-length preprocessing
-        //   should apply truncation/padding explicitly outside xllm.
-        tokenizer.with_padding(None);
-        tokenizer.with_truncation(None).unwrap();
-        TokenizerWrapper {
+// Empty C++ views can have a null data pointer, unlike Rust slices.
+unsafe fn input_slice<'a, T>(data: *const T, len: usize) -> &'a [T] {
+    if len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(data, len)
+    }
+}
+
+#[no_mangle]
+extern "C" fn tokenizers_new_from_path(
+    path: *const c_char,
+    keep_json_settings: i32,
+) -> *mut TokenizerWrapper {
+    new_from_path(path, None, keep_json_settings)
+}
+
+#[no_mangle]
+extern "C" fn tokenizers_new_from_path_with_impl(
+    path: *const c_char,
+    impl_id: i32,
+    keep_json_settings: i32,
+) -> *mut TokenizerWrapper {
+    new_from_path(path, Some(impl_id), keep_json_settings)
+}
+
+fn new_from_path(
+    path: *const c_char,
+    requested: Option<i32>,
+    keep_json_settings: i32,
+) -> *mut TokenizerWrapper {
+    let path = unsafe { CStr::from_ptr(path) };
+    match TokenizerImpl::load(path, requested, keep_json_settings != 0) {
+        Ok(tokenizer) => Box::into_raw(Box::new(TokenizerWrapper {
             tokenizer,
             decode_str: String::new(),
             id_to_token_result: String::new(),
+        })),
+        Err(error) => {
+            eprintln!("Failed to load tokenizer {:?}: {}", path, error);
+            ptr::null_mut()
         }
-    }
-
-    pub fn encode(&mut self, text: &str, add_special_tokens: bool) -> Vec<u32> {
-        let encoded = self.tokenizer.encode(text, add_special_tokens).unwrap();
-        return encoded.get_ids().to_vec();
-    }
-
-    pub fn encode_batch(&mut self, texts: Vec<&str>, add_special_tokens: bool) -> Vec<Vec<u32>> {
-        let results = self.tokenizer.encode_batch(texts, add_special_tokens).unwrap()
-            .into_iter()
-            .map(|encoded| encoded.get_ids().to_vec())
-            .collect::<Vec<Vec<u32>>>();
-        return results;
-    }
-
-    pub fn decode(&mut self, ids: &[u32], skip_special_tokens: bool) {
-        self.decode_str = self.tokenizer.decode(ids, skip_special_tokens).unwrap();
     }
 }
 
 #[no_mangle]
-extern "C" fn tokenizers_new_from_str(input_cstr: *const u8, len: usize) -> *mut TokenizerWrapper {
-    unsafe {
-        let json = &String::from_utf8_lossy(std::slice::from_raw_parts(input_cstr, len));
-        return Box::into_raw(Box::new(TokenizerWrapper::from_str(json)));
-    }
-}
-
-#[no_mangle]
-extern "C" fn tokenizers_new_from_path(path: *const c_char) -> *mut TokenizerWrapper {
-    let c_str = unsafe { CStr::from_ptr(path) };
-    let path_str = match c_str.to_str() {
-        Ok(s) => s,
-        Err(_) => panic!("Failed to convert C path string to Rust string"),
-    };
-
-    match read_file_as_u8(path_str) {
-        Ok(bytes) => {
-            return tokenizers_new_from_str(bytes.as_ptr(), bytes.len());
-        }
-        Err(_) => {
-            panic!("Failed to read tokenizer file.");
-        }
+extern "C" fn tokenizers_get_impl(handle: *const TokenizerWrapper) -> i32 {
+    match unsafe { &(*handle).tokenizer } {
+        TokenizerImpl::Hf(_) => HF,
+        TokenizerImpl::Fastokens(_) => FASTOKENS,
     }
 }
 
@@ -106,15 +159,20 @@ extern "C" fn tokenizers_encode(
     len: usize,
     add_special_tokens: i32,
     out_result: *mut TokenizerEncodeResult,
-) {
+) -> i32 {
     unsafe {
-        let input_data = std::str::from_utf8(std::slice::from_raw_parts(input_cstr, len)).unwrap();
-        let encoded = (*handle).encode(input_data, add_special_tokens != 0);
-        let len = encoded.len();
-        *out_result = TokenizerEncodeResult {
-            token_ids: Box::into_raw(encoded.into_boxed_slice()) as *mut u32,
-            len: len,
-        };
+        let input = input_slice(input_cstr, len);
+        match (*handle).tokenizer.encode(input, add_special_tokens != 0) {
+            Ok(ids) => {
+                *out_result = ids.into();
+                1
+            }
+            Err(error) => {
+                eprintln!("Tokenizer encode failed: {}", error);
+                *out_result = TokenizerEncodeResult::default();
+                0
+            }
+        }
     }
 }
 
@@ -134,22 +192,27 @@ extern "C" fn tokenizers_encode_batch(
     num_seqs: usize,
     add_special_tokens: i32,
     out_result: *mut TokenizerEncodeResult,
-) {
+) -> i32 {
     unsafe {
-        let input_data = (0..num_seqs)
-            .map(|i| {
-                std::str::from_utf8(std::slice::from_raw_parts(*input_cstr.offset(i as isize), *input_len.offset(i as isize))).unwrap()
-            })
-            .collect::<Vec<&str>>();
-        let encoded_batch = (*handle).encode_batch(input_data, add_special_tokens != 0);
-        for (i, encoded) in encoded_batch.into_iter().enumerate() {
-            let len = encoded.len();
-            let result = TokenizerEncodeResult {
-                token_ids: Box::into_raw(encoded.into_boxed_slice()) as *mut u32,
-                len: len,
+        let tokenizer = match &(*handle).tokenizer {
+            TokenizerImpl::Hf(t) => t,
+            TokenizerImpl::Fastokens(_) => return 0,
+        };
+        let mut texts = Vec::with_capacity(num_seqs);
+        for i in 0..num_seqs {
+            let input = input_slice(*input_cstr.add(i), *input_len.add(i));
+            let Ok(text) = str::from_utf8(input) else {
+                return 0;
             };
-            *out_result.offset(i as isize) = result;
+            texts.push(text);
         }
+        let Ok(batch) = tokenizer.encode_batch(texts, add_special_tokens != 0) else {
+            return 0;
+        };
+        for (i, encoded) in batch.into_iter().enumerate() {
+            *out_result.add(i) = encoded.get_ids().to_vec().into();
+        }
+        1
     }
 }
 
@@ -179,15 +242,22 @@ extern "C" fn tokenizers_decode(
     input_ids: *const u32,
     len: usize,
     skip_special_tokens: i32,
-    out_cstr: *mut *mut u8,
+    out_cstr: *mut *const u8,
     out_len: *mut usize,
-) {
+) -> i32 {
     unsafe {
-        let input_data = std::slice::from_raw_parts(input_ids, len);
-        (*handle).decode(input_data, skip_special_tokens != 0);
-
-        *out_cstr = (*handle).decode_str.as_mut_ptr();
-        *out_len = (&(*handle).decode_str).len();
+        let ids = input_slice(input_ids, len);
+        let wrapper = &mut *handle;
+        match wrapper.tokenizer.decode(ids, skip_special_tokens != 0) {
+            Ok(text) => wrapper.decode_str = text,
+            Err(error) => {
+                eprintln!("Tokenizer decode failed: {}", error);
+                return 0;
+            }
+        }
+        *out_cstr = wrapper.decode_str.as_ptr();
+        *out_len = wrapper.decode_str.len();
+        1
     }
 }
 
@@ -201,7 +271,10 @@ extern "C" fn tokenizers_free(wrapper: *mut TokenizerWrapper) {
 #[no_mangle]
 extern "C" fn tokenizers_get_vocab_size(handle: *mut TokenizerWrapper, size: *mut usize) {
     unsafe {
-        *size = (*handle).tokenizer.get_vocab_size(true);
+        *size = match &(*handle).tokenizer {
+            TokenizerImpl::Hf(t) => t.get_vocab_size(true),
+            TokenizerImpl::Fastokens(t) => t.vocab_size(),
+        };
     }
 }
 
@@ -209,18 +282,20 @@ extern "C" fn tokenizers_get_vocab_size(handle: *mut TokenizerWrapper, size: *mu
 extern "C" fn tokenizers_id_to_token(
     handle: *mut TokenizerWrapper,
     id: u32,
-    out_cstr: *mut *mut u8,
+    out_cstr: *mut *const u8,
     out_len: *mut usize,
 ) {
     unsafe {
-        let str = (*handle).tokenizer.id_to_token(id);
-        (*handle).id_to_token_result = match str {
-            Some(s) => s,
-            None => String::from(""),
+        let wrapper = &mut *handle;
+        let token = match &wrapper.tokenizer {
+            TokenizerImpl::Hf(t) => {
+                wrapper.id_to_token_result = t.id_to_token(id).unwrap_or_default();
+                wrapper.id_to_token_result.as_str()
+            }
+            TokenizerImpl::Fastokens(t) => t.id_to_token(id).unwrap_or_default(),
         };
-
-        *out_cstr = (*handle).id_to_token_result.as_mut_ptr();
-        *out_len = (&(*handle).id_to_token_result).len();
+        *out_cstr = token.as_ptr();
+        *out_len = token.len();
     }
 }
 
@@ -232,8 +307,11 @@ extern "C" fn tokenizers_token_to_id(
     out_id: *mut i32,
 ) {
     unsafe {
-        let token: &str = &String::from_utf8_lossy(std::slice::from_raw_parts(token, len));
-        let id = (*handle).tokenizer.token_to_id(token);
+        let token: &str = &String::from_utf8_lossy(input_slice(token, len));
+        let id = match &(*handle).tokenizer {
+            TokenizerImpl::Hf(t) => t.token_to_id(token),
+            TokenizerImpl::Fastokens(t) => t.token_to_id(token),
+        };
         *out_id = match id {
             Some(id) => id as i32,
             None => -1,

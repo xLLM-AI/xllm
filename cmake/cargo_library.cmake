@@ -6,9 +6,9 @@ include(CMakeParseArguments)
 function(cargo_library)
   cmake_parse_arguments(
       CARGO # prefix
-      "" # options
+      "SHARED" # options
       "NAME" # one value args
-      "HDRS" # multi value args
+      "HDRS;ENV" # multi value args
       ${ARGN}
   )
 
@@ -52,7 +52,9 @@ function(cargo_library)
     set(LIB_BUILD_TYPE "release")
   endif()
 
-  if(IOS)
+  if(CARGO_SHARED)
+    set(CARGO_ARGS rustc --lib --crate-type cdylib --target ${LIB_TARGET})
+  elseif(IOS)
     set(CARGO_ARGS "lipo")
   else()
     set(CARGO_ARGS "build")
@@ -63,29 +65,32 @@ function(cargo_library)
     list(APPEND CARGO_ARGS "--release")
   endif()
 
-  file(GLOB_RECURSE LIB_SOURCES "*.rs")
+  file(GLOB_RECURSE LIB_SOURCES CONFIGURE_DEPENDS "src/*.rs")
 
-  set(CARGO_ENV_COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}")
+  set(CARGO_ENV_COMMAND ${CMAKE_COMMAND} -E env ${CARGO_ENV} "CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}")
 
   # build the library target with cargo
-  set(STATIC_LIB_NAME
-    "${CMAKE_STATIC_LIBRARY_PREFIX}${LIB_NAME}${CMAKE_STATIC_LIBRARY_SUFFIX}")
-  set(LIB_FILE 
-    "${CMAKE_CURRENT_BINARY_DIR}/${LIB_TARGET}/${LIB_BUILD_TYPE}/${STATIC_LIB_NAME}")
-  
+  if(CARGO_SHARED)
+    set(LIB_TYPE SHARED)
+  else()
+    set(LIB_TYPE STATIC)
+  endif()
+  set(LIB_FILE
+    "${CMAKE_CURRENT_BINARY_DIR}/${LIB_TARGET}/${LIB_BUILD_TYPE}/${CMAKE_${LIB_TYPE}_LIBRARY_PREFIX}${LIB_NAME}${CMAKE_${LIB_TYPE}_LIBRARY_SUFFIX}")
+
   message(STATUS "running: ${CARGO_ENV_COMMAND} ${CARGO_EXECUTABLE} ARGS ${CARGO_ARGS}")
 
   add_custom_command(
       OUTPUT ${LIB_FILE}
       COMMAND ${CARGO_ENV_COMMAND} ${CARGO_EXECUTABLE} ARGS ${CARGO_ARGS}
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-      DEPENDS ${LIB_SOURCES}
+      DEPENDS ${LIB_SOURCES} Cargo.toml
       COMMENT "Building cargo library ${LIB_FILE}"
   )
   add_custom_target(${CARGO_NAME}_target ALL DEPENDS ${LIB_FILE})
 
   # add the library target
-  add_library(${CARGO_NAME} STATIC IMPORTED GLOBAL)
+  add_library(${CARGO_NAME} ${LIB_TYPE} IMPORTED GLOBAL)
   add_dependencies(${CARGO_NAME} ${CARGO_NAME}_target)
   set_target_properties(${CARGO_NAME} PROPERTIES 
     IMPORTED_LOCATION ${LIB_FILE}
