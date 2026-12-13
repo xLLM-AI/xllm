@@ -32,6 +32,7 @@ if current_platform.is_npu():
     from xllm_kernel.ops.normalization._triton.indexed_adaln import minimax_h3_residual_mean_square, round_to_bf16
     from xllm_kernel.ops.normalization._triton.wan_gated_residual import wan_gated_residual
     from xllm_kernel.ops.normalization._triton.wan_layer_norm_modulation import wan_layer_norm_modulation
+    from xllm_kernel.ops.normalization._triton.wan_rms_norm import supports_wan_rms_norm_5120, wan_rms_norm_5120
 
     register_kernel(
         name="npu.triton.wan_layer_norm_modulation",
@@ -90,7 +91,7 @@ if current_platform.is_npu():
         name="npu.triton.wan_rms_norm",
         platform=PlatformEnum.NPU,
         execution_modes=("eager",),
-        input_domain="Contiguous BF16 NPU [1, tokens, width], BF16/FP32 weight; eager ATen FP32 statistics.",
+        input_domain="Contiguous BF16 NPU [1, tokens, width], BF16/FP32 weight; eager-compatible FP32 statistics.",
         solution="triton",
         variant="jit",
         binding="python",
@@ -114,11 +115,14 @@ if current_platform.is_npu():
             or not weight.is_contiguous()
         ):
             raise ValueError("Wan RMSNorm weight must be contiguous BF16 or FP32 [width] on the input device")
+        # Wan's shortest attention context has 257 image tokens. CANN selects
+        # a different reduction for short inputs, so retain ATen there.
+        if width == 5120 and tokens >= 257 and supports_wan_rms_norm_5120(hidden.device):
+            return wan_rms_norm_5120(hidden, weight, eps)
+
         squares = torch.empty_like(hidden, dtype=torch.float32)
         block_size = triton.next_power_of_2(width)
         _squares_kernel[(tokens,)](hidden, squares, width, block_size, num_warps=8, enable_fp_fusion=False)
-        # Fused RMSNorm's different rstd changes BF16 ties and the sampling trajectory.
-        # Keep the exact eager reduction shape and FP32 add/rsqrt boundaries.
         inverse_rms = torch.rsqrt(squares.mean(dim=-1, keepdim=True) + eps)
         del squares
         output = torch.empty_like(hidden)

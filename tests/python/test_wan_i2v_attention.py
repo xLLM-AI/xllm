@@ -1,5 +1,5 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
-"""Exercise Wan attention with the real MindIE-SD operator on an idle NPU."""
+"""Exercise Wan Q/K normalization, rotary embedding and attention on an idle NPU."""
 
 import os
 from collections.abc import Callable
@@ -11,7 +11,7 @@ from diffusers.models.transformers.transformer_wan import WanAttention
 from torch.nn import functional as F
 
 from xllm.python.dit.models.transformers.wan_i2v import _attention, _WanAttentionProcessor
-from xllm.python.dit.parallel import SequenceParallel
+from xllm.python.dit.parallel import ParallelRMSNorm, SequenceParallel, TensorParallel
 
 pytestmark = pytest.mark.skipif(os.environ.get("XLLM_TEST_NPU") != "1", reason="requires an idle NPU")
 
@@ -82,6 +82,39 @@ def _identity(tensor: torch.Tensor) -> torch.Tensor:
 
 def _exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
     return tensor
+
+
+@pytest.mark.parametrize(
+    ("tokens", "weight_dtype", "eps"),
+    [(257, torch.bfloat16, 1e-6), (512, torch.float32, 1e-5), (8190, torch.float32, 1e-6)],
+)
+def test_wan_qk_rms_norm_matches_eager(tokens: int, weight_dtype: torch.dtype, eps: float) -> None:
+    from xllm_kernel.ops.normalization._triton.wan_rms_norm import supports_wan_rms_norm_5120, wan_rms_norm_5120
+
+    if not supports_wan_rms_norm_5120(torch.device("npu", 0)):
+        pytest.skip("Wan 5120-wide RMSNorm requires Ascend 910B with CANN 9.3")
+
+    generator = torch.Generator().manual_seed(42)
+    states = torch.randn(1, tokens, 5120, generator=generator, dtype=torch.bfloat16)
+    weight = torch.randn(5120, generator=generator, dtype=weight_dtype)
+    # Adding the last square first moves column 2048 across a BF16 midpoint.
+    states[0, 0].zero_()
+    states[0, 0, ::2048] = torch.tensor([5, 31, 4480], dtype=states.dtype)
+    weight[2048] = 1
+    states[0, -1].mul_(1e-3)  # Make the tail row sensitive to epsilon.
+    states, weight = states.npu(), weight.npu()
+    tp = TensorParallel(0, 1, _identity, _identity)
+    reference = ParallelRMSNorm(torch.nn.RMSNorm(5120, eps=eps), tp)
+    reference.load_state_dict({"weight": weight}, assign=True)
+    expected = reference(states)
+
+    torch.npu.reset_peak_memory_stats()
+    before = torch.npu.memory_allocated()
+    actual = wan_rms_norm_5120(states, weight, eps)
+    peak = torch.npu.max_memory_allocated() - before
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    # A materialized plane of FP32 squares would exceed this bound.
+    assert peak < states.numel() * 4
 
 
 def test_processor_fused_rotary_matches_fp32_path() -> None:

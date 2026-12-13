@@ -285,8 +285,8 @@ def wan_rms_norm(input: torch.Tensor, weight: torch.Tensor, eps: float) -> torch
     """Preserve Wan's eager FP32 mean/rsqrt and final BF16 rounding.
 
     Input is nonempty contiguous BF16 NPU [1, tokens, width]. Weight is
-    contiguous BF16 or FP32 [width] on the same device. Pointwise conversion,
-    squaring, normalization and weighting are fused around ATen statistics.
+    contiguous BF16 or FP32 [width] on the same device. The Wan 14B kernel
+    keeps squared values on chip when it can reproduce the ATen reduction.
     """
     return WAN_RMS_NORM_OPERATION.get_prepared().function(input, weight, eps)
 
