@@ -28,7 +28,7 @@ from transformers import (
 
 from xllm.python.dit import ComponentLoad
 from xllm.python.dit.models.transformers.wan_i2v import load_transformer
-from xllm.python.dit.models.vaes.wan_vae import load_vae
+from xllm.python.dit.models.vaes.wan_vae import WanVAEParallel, load_vae
 from xllm.python.dit.parallel import SequenceParallel, StateDictShard, TensorParallel, load_component_weights
 
 
@@ -55,6 +55,9 @@ class WanI2VPipeline:
         self._is_driver = is_driver
         self._tp = TensorParallel(tp_rank, tp_size, tp_reduce, tp_gather)
         self._sp = SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange)
+        # Only the contiguous VAE group containing the driver produces a video.
+        self._participates_in_decode = sp_rank * tp_size + tp_rank < vae_size
+        self._vae_parallel = WanVAEParallel(vae_rank, vae_size, vae_gather) if vae_size > 1 else None
         self._laser_attention_enabled = laser_attention_enabled
         self._components: dict[str, Any] = {}
         self._cache_reduce_mean: Callable[[torch.Tensor], torch.Tensor] | None = None
@@ -101,7 +104,7 @@ class WanI2VPipeline:
         elif name == "image_processor":
             component = CLIPImageProcessor.from_pretrained(path, local_files_only=True)
         elif name == "vae":
-            component = load_vae(path, shards, self._device)
+            component = load_vae(path, shards, self._device, self._vae_parallel)
         elif name == "scheduler":
             config = UniPCMultistepScheduler.load_config(path)
             if config.get("_class_name") != "UniPCMultistepScheduler" or not config.get("use_flow_sigmas"):
@@ -184,11 +187,13 @@ class WanI2VPipeline:
             for branch in pipeline.transformer.cache_stacks:
                 self._cache_runtimes[branch].end_request()
 
-        if not self._is_driver:
+        if not self._participates_in_decode:
             return [], []
         mean = latents.new_tensor(pipeline.vae.config.latents_mean).view(1, -1, 1, 1, 1)
         std = latents.new_tensor(pipeline.vae.config.latents_std).view(1, -1, 1, 1, 1)
         video = pipeline.vae.decode(latents * std + mean, return_dict=False)[0]
+        if not self._is_driver:
+            return [], []
         video = video.float().mul_(0.5).add_(0.5).clamp_(0, 1).mul_(255).to(torch.uint8)
         # The native video encoder consumes B,F,C,H,W RGB8 tensors.
         return [video.permute(0, 2, 1, 3, 4).contiguous()], []

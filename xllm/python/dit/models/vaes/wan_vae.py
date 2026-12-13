@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from math import prod
 
 import torch
 from diffusers import AutoencoderKLWan
@@ -22,9 +23,75 @@ from torch.nn import functional as F
 
 from xllm.python.dit.parallel import StateDictShard, load_component_weights
 
+# CANN 9.3 on 910B changes channel reduction order on small planes.
+# Wan's 96/192/384-channel reductions matched the full plane from 64K
+# elements per channel onward, so keep the large activations sharded.
+_MIN_LOCAL_NORM_ELEMENTS = 64 * 1024
+
+
+class WanVAEParallel:
+    """Split the decoder along height after its last global attention."""
+
+    def __init__(self, rank: int, size: int, gather: Callable[[torch.Tensor], torch.Tensor]) -> None:
+        self.rank = rank
+        self.size = size
+        self._gather = gather
+
+    def set_height(self, height: int) -> None:
+        if height < self.size:
+            raise ValueError(f"Wan latent height {height} is smaller than vae_size {self.size}")
+        self._height = height
+        rows, self._remainder = divmod(height, self.size)
+        self._start = self.rank * rows + min(self.rank, self._remainder)
+        self._rows = rows + int(self.rank < self._remainder)
+
+    def split(self, _module: torch.nn.Module, _inputs: tuple[torch.Tensor, ...], x: torch.Tensor) -> torch.Tensor:
+        return x.narrow(-2, self._start, self._rows).contiguous()
+
+    def pad_to_full_height(self, x: torch.Tensor) -> tuple[torch.Tensor, slice]:
+        # Norm and 1x1x1 projection do not mix rows. Restore their original
+        # tiling and row offsets without communicating other ranks' features.
+        scale = x.size(-2) // self._rows
+        start = self._start * scale
+        end = start + x.size(-2)
+        return F.pad(x, (0, 0, start, self._height * scale - end)), slice(start, end)
+
+    def add_halo(self, x: torch.Tensor) -> torch.Tensor:
+        # A 3x3 spatial kernel needs one row on either side. Only the two
+        # outer edges of the image see the convolution's original zero padding.
+        rows = self._gather(torch.stack((x[..., :1, :], x[..., -1:, :])))
+        top = rows[self.rank - 1, 1] if self.rank else torch.zeros_like(rows[0, 0])
+        bottom = rows[self.rank + 1, 0] if self.rank + 1 < self.size else torch.zeros_like(rows[0, 0])
+        return torch.cat((top, x, bottom), dim=-2)
+
+    def merge(self, x: torch.Tensor) -> torch.Tensor:
+        # Ranks without an extra latent row need padding for the final
+        # equal-size collective. Discard it before joining the stripes.
+        if not self._remainder:
+            return torch.cat(self._gather(x).unbind(), dim=-2)
+        scale = x.size(-2) // self._rows
+        if self.rank >= self._remainder:
+            x = F.pad(x, (0, 0, 0, scale))
+        parts = self._gather(x).unbind()
+        return torch.cat([p if i < self._remainder else p[..., :-scale, :] for i, p in enumerate(parts)], dim=-2)
+
+
+class _WanUpsampleConv2d(torch.nn.Conv2d):
+    def __init__(self, convolution: torch.nn.Conv2d, parallel: WanVAEParallel) -> None:
+        super().__init__(
+            convolution.in_channels,
+            convolution.out_channels,
+            convolution.kernel_size,
+            padding=(0, convolution.padding[1]),
+        )
+        self._parallel = parallel
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return super().forward(self._parallel.add_halo(x))
+
 
 class _WanCausalConv3d(WanCausalConv3d):
-    def __init__(self, convolution: WanCausalConv3d) -> None:
+    def __init__(self, convolution: WanCausalConv3d, parallel: WanVAEParallel | None = None) -> None:
         width, _, height, _, temporal, _ = convolution._padding
         super().__init__(
             convolution.in_channels,
@@ -33,7 +100,8 @@ class _WanCausalConv3d(WanCausalConv3d):
             convolution.stride,
             padding=(temporal // 2, height, width),
         )
-        self.padding = (0, height, width)
+        self._parallel = parallel
+        self.padding = (0, 0 if parallel else height, width)
         self._temporal_padding = temporal
 
     def forward(self, x: torch.Tensor, cache_x: torch.Tensor | None = None) -> torch.Tensor:
@@ -44,20 +112,45 @@ class _WanCausalConv3d(WanCausalConv3d):
         # PyTorch copies the full tensor when F.pad is called with all zeros.
         if temporal_padding:
             x = F.pad(x, (0, 0, 0, 0, temporal_padding, 0))
+        if self._parallel is not None:
+            if self.kernel_size == (1, 1, 1):
+                # The residual projection changes accumulation order at 720p
+                # when its height is reduced, even with FP32 activations.
+                full, rows = self._parallel.pad_to_full_height(x)
+                return torch.nn.Conv3d.forward(self, full)[..., rows, :].contiguous()
+            if self.kernel_size[-2] > 1:
+                # Include cached frames in the current chunk's halo exchange.
+                x = self._parallel.add_halo(x)
         return torch.nn.Conv3d.forward(self, x)
 
 
 class _WanRMSNorm(WanRMS_norm):
+    def __init__(self, norm: WanRMS_norm, parallel: WanVAEParallel | None) -> None:
+        super().__init__(
+            norm.gamma.numel(),
+            channel_first=norm.channel_first,
+            images=norm.gamma.ndim == 3,
+            bias=isinstance(norm.bias, torch.Tensor),
+        )
+        self._parallel = parallel
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # The Wan loader keeps VAE weights and activations in FP32. Retain the
         # two separate multiplications and their original rounding boundaries.
-        normalized = F.normalize(x, dim=1 if self.channel_first else -1)
+        if self._parallel is not None and prod(x.shape[2:]) < _MIN_LOCAL_NORM_ELEMENTS:
+            full, rows = self._parallel.pad_to_full_height(x)
+            norm = full.norm(2, dim=1, keepdim=True)[..., rows, :].clamp_min_(1e-12)
+            normalized = x / norm
+        else:
+            normalized = F.normalize(x, dim=1 if self.channel_first else -1)
         output = normalized.mul_(self.scale).mul_(self.gamma)
         return output + self.bias if isinstance(self.bias, torch.Tensor) else output
 
 
 class WanVAE(AutoencoderKLWan):
     """Keep causal chunks unchanged and materialize their output only once."""
+
+    parallel: WanVAEParallel | None = None
 
     def _encode(self, x: torch.Tensor) -> torch.Tensor:
         _, _, frames, height, width = x.shape
@@ -82,8 +175,12 @@ class WanVAE(AutoencoderKLWan):
         tile_height = self.tile_sample_min_height // self.spatial_compression_ratio
         tile_width = self.tile_sample_min_width // self.spatial_compression_ratio
         if self.use_tiling and (width > tile_width or height > tile_height):
+            if self.parallel is not None:
+                raise ValueError("Wan spatial decoding cannot be combined with Diffusers VAE tiling")
             return self.tiled_decode(z, return_dict=return_dict)
 
+        if self.parallel is not None:
+            self.parallel.set_height(height)
         self.clear_cache()
         x = self.post_quant_conv(z)
         chunks = []
@@ -102,25 +199,29 @@ class WanVAE(AutoencoderKLWan):
             decoded = unpatchify(decoded, patch_size=self.config.patch_size)
         decoded = torch.clamp(decoded, min=-1.0, max=1.0)
         self.clear_cache()
+        if self.parallel is not None:
+            decoded = self.parallel.merge(decoded)
         return DecoderOutput(sample=decoded) if return_dict else (decoded,)
 
 
-def load_vae(path: str, shards: Sequence[StateDictShard], device: torch.device) -> WanVAE:
+def load_vae(
+    path: str, shards: Sequence[StateDictShard], device: torch.device, parallel: WanVAEParallel | None = None
+) -> WanVAE:
     config = WanVAE.load_config(path)
     with torch.device("meta"):
         model = WanVAE.from_config(config)
+        model.parallel = parallel
+        if parallel is not None:
+            model.decoder.mid_block.register_forward_hook(parallel.split)
         for name, layer in model.named_modules():
+            spatial = (
+                parallel if name.startswith(("decoder.up_blocks.", "decoder.norm_out", "decoder.conv_out")) else None
+            )
             if isinstance(layer, WanCausalConv3d):
-                model.set_submodule(name, _WanCausalConv3d(layer))
+                model.set_submodule(name, _WanCausalConv3d(layer, spatial))
+            elif spatial and isinstance(layer, torch.nn.Conv2d):
+                model.set_submodule(name, _WanUpsampleConv2d(layer, spatial))
             elif isinstance(layer, WanRMS_norm):
-                model.set_submodule(
-                    name,
-                    _WanRMSNorm(
-                        layer.gamma.numel(),
-                        channel_first=layer.channel_first,
-                        images=layer.gamma.ndim == 3,
-                        bias=isinstance(layer.bias, torch.Tensor),
-                    ),
-                )
+                model.set_submodule(name, _WanRMSNorm(layer, spatial))
     load_component_weights(model, shards, device, lambda _: torch.float32)
     return model

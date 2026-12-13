@@ -40,8 +40,14 @@ xllm serve \
 设置 `--model_impl=libtorch` 可使用 libtorch 组图。Python 组图使用 dense eager
 执行。TP 切分注意力和 FFN 权重，SP 切分
 视频 token；`TP * SP` 必须整除 40 个注意力头，TP 必须整除 FFN 宽度。
-CFG、DP、VAE 和文本编码器 TP 均设为 1。VAE 使用 FP32 完整空间编码，
-去噪后仅 driver 执行解码。
+CFG、DP 和文本编码器 TP 均设为 1。
+
+### VAE 空间并行解码
+
+默认使用 `--vae_size=1`，由主卡解码。将上例中的参数改成 `--vae_size=4`
+即可让四张卡共同解码。VAE 组复用现有设备，组大小须整除总卡数。
+VAE 编码仍在各卡上以 FP32 处理完整图像。解码器完成全图注意力后按高度分片，
+卷积前交换相邻边界行，最后由主卡输出视频。latent 高度无需被组大小整除。
 
 ## Laser Attention
 

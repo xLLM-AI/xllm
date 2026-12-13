@@ -42,9 +42,18 @@ xllm serve \
 Set `--model_impl=libtorch` to use the libtorch pipeline. The Python pipeline
 uses dense eager execution. TP shards attention
 and FFN weights; SP shards video tokens. `TP * SP` must divide the 40
-attention heads, and TP must divide the FFN width. Set CFG, DP, VAE, and text
-encoder TP to 1. The VAE encodes the full spatial extent in FP32; only the
-driver performs decoding after denoising.
+attention heads, and TP must divide the FFN width. Set CFG, DP, and text
+encoder TP to 1.
+
+### Spatially parallel VAE decoding
+
+By default, the driver decodes the video with `--vae_size=1`. Set
+`--vae_size=4` in the example above to decode on all four devices. The VAE
+group reuses the existing devices and its size must divide the world size.
+Each rank still encodes the full image in FP32. After global attention, the
+decoder splits the image along the height axis and exchanges neighboring rows
+before spatial convolutions. The driver returns the assembled video. The
+latent height does not need to be divisible by the group size.
 
 ## Laser Attention
 

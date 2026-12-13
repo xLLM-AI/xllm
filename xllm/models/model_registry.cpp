@@ -758,9 +758,10 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
             !LoadConfig::get_instance().enable_rolling_load())
           << "Python Wan2.1 I2V requires dense eager execution";
       CHECK(parallel.cfg_size() == 1 && parallel.dp_size() == 1 &&
-            parallel.vae_size() == 1 && parallel.text_encoder_tp_size() == 1)
-          << "Python Wan2.1 I2V supports TP/SP with CFG1, DP1, VAE1 and text "
-             "encoder TP1";
+            parallel.text_encoder_tp_size() == 1)
+          << "Python Wan2.1 I2V requires CFG1, DP1 and text encoder TP1";
+      CHECK(parallel.vae_size() == 1 || parallel.dit_vae_group_ != nullptr)
+          << "Python Wan2.1 I2V requires a VAE group when vae_size > 1";
       CHECK_EQ(config.max_requests_per_batch(), 1);
       CHECK(context.get_quant_args("transformer").quant_method().empty())
           << "Python Wan2.1 I2V requires dense floating point weights";
