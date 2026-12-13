@@ -172,12 +172,22 @@ TEST_P(RuntimeOptionsCreatorTest, PreservesDisaggregatedPdIdentity) {
   EXPECT_EQ(actual.server_idx(), 42);
 }
 
-TEST_P(RuntimeOptionsCreatorTest, UsesResolvedConfigAtConstruction) {
-  ModelConfig::get_instance().model_impl("python");
-  const runtime::Options actual = create_runtime_options(options_, {});
-  ModelConfig::get_instance().model_impl("");
+TEST_P(RuntimeOptionsCreatorTest, ModelImplementationFollowsEachInstance) {
+  ModelConfig& config = ModelConfig::get_instance();
+  config.model_impl(/*value=*/"native");
+  options_.model_impl(/*value=*/"py");
+  const runtime::Options python = create_runtime_options(options_, {});
 
-  EXPECT_EQ(actual.model_impl(), "python");
+  config.model_impl(/*value=*/"python");
+  options_.model_impl(/*value=*/"native");
+  const runtime::Options native = create_runtime_options(options_, {});
+  Options defaults;
+  defaults.backend(GetParam());
+  const runtime::Options default_runtime = create_runtime_options(defaults, {});
+
+  EXPECT_EQ(python.model_impl(), "py");
+  EXPECT_EQ(native.model_impl(), "native");
+  EXPECT_TRUE(default_runtime.model_impl().empty());
 }
 
 TEST_P(RuntimeOptionsCreatorTest,

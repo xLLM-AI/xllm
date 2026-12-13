@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/common/xllm_build_info.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
 #if defined(USE_NPU)
@@ -115,6 +116,7 @@ void validate_rank_tablefile_backend() {
 
 Master::Master(const Options& options)
     : options_(options), rate_limiter_(options.max_concurrent_requests()) {
+  options_.model_impl(ModelConfig::get_instance().model_impl());
   options_.validate();
   options_.resolve_prefill_options();
   options_.initialize_eplb_options(EPLBConfig::get_instance());

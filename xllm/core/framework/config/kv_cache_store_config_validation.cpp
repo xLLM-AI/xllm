@@ -70,7 +70,7 @@ void validate_shared_kv_cache_config(const ModelArgs& args,
     return;
   }
   const std::string& model_type = args.model_type();
-  const std::string& model_impl = ModelConfig::get_instance().model_impl();
+  const std::string& model_impl = options.model_impl();
   const bool python_model = ModelConfig::is_python_model_impl(model_impl);
   CHECK(Platform::is_npu() &&
         (options.backend() == "llm" || options.backend() == "vlm") &&

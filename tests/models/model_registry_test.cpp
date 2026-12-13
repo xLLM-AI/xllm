@@ -162,6 +162,11 @@ TEST(ModelRegistryTest, NpuResolutionUsesEachInstanceExtensionSelection) {
   EXPECT_EQ(selected_options.extension_impl(), family);
   EXPECT_TRUE(builtin_options.extension_impl().empty());
   EXPECT_EQ(execution_config.extension_impl(), "unrelated_process_extension");
+
+  Options python_options;
+  python_options.model_impl(/*value=*/"py").npu_kernel_backend(/*value=*/"ATB");
+  resolve_npu_kernel_backend(&python_options, /*model_component=*/"causal_lm");
+  EXPECT_EQ(python_options.npu_kernel_backend(), "TORCH");
 }
 
 TEST(ModelRegistryTest, SelectedLlmExtensionResolvesBeforeBuiltinBackendRules) {

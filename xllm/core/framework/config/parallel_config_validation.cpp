@@ -41,8 +41,7 @@ std::optional<std::string> validate_context_parallel_config(
     if (!Platform::is_npu() || kv_split == 1) {
       return std::nullopt;
     }
-    if (ModelConfig::is_python_model_impl(
-            ModelConfig::get_instance().model_impl())) {
+    if (ModelConfig::is_python_model_impl(options.model_impl())) {
       if (dp_size == 1) {
         return std::nullopt;
       }
@@ -137,8 +136,8 @@ std::optional<std::string> validate_context_parallel_config(
     if (options.task_type() != "generate") {
       return "Model-side CP supports only the generate task";
     }
-    const bool is_python = ModelConfig::is_python_model_impl(
-        ModelConfig::get_instance().model_impl());
+    const bool is_python =
+        ModelConfig::is_python_model_impl(options.model_impl());
     if (engine_type == EngineType::SSM &&
         SpeculativeConfig::requires_aux_hidden_capture(
             options.speculative_algorithm()) &&

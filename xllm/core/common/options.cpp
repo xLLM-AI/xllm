@@ -96,8 +96,7 @@ void Options::validate() const {
   CHECK(cp_size() == 1 || num_speculative_tokens() == 0 ||
         !SpeculativeConfig::is_eagle3_algorithm(speculative_algorithm()))
       << "EAGLE-3 speculative decoding does not support context parallelism.";
-  if (ModelConfig::is_python_model_impl(
-          ModelConfig::get_instance().model_impl())) {
+  if (ModelConfig::is_python_model_impl(model_impl())) {
     ExecutionConfig::validate_python_graph_dp(dp_size(),
                                               enable_torch_compile());
   }
@@ -121,8 +120,7 @@ void Options::validate() const {
 }
 
 void Options::validate(std::string_view model_type) const {
-  const auto& model_impl = ModelConfig::get_instance().model_impl();
-  const bool is_python = ModelConfig::is_python_model_impl(model_impl);
+  const bool is_python = ModelConfig::is_python_model_impl(model_impl());
   CHECK(!is_python || !enable_attn_dp_weight_sharding() ||
         is_glm5_2_family(model_type))
       << "--enable_attn_dp_weight_sharding only supports Python GLM MLA models";
@@ -225,6 +223,7 @@ std::string Options::to_string() const {
   std::stringstream ss;
   ss << "Options: [";
   ss << "model_path: " << model_path() << ", random_seed: " << random_seed()
+     << ", model_impl: " << model_impl()
      << ", extension_impl: " << extension_impl()
      << ", draft_model_path: " << draft_model_path().value_or("null")
      << ", backend: " << backend()

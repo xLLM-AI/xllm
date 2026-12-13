@@ -44,15 +44,17 @@ TEST(SharedKVCacheConfigTest, IndexerCacheDtypeUsesInstanceOptions) {
   cache_config.enable_shared_kv_cache(/*value=*/true)
       .enable_vmm_kvcache(/*value=*/false)
       .indexer_cache_dtype(/*value=*/"int8");
-  model_config.model_impl(/*value=*/"native");
+  model_config.model_impl(/*value=*/"python");
 
   ModelArgs args;
   args.model_type(/*value=*/"qwen3_5_text");
   const ParallelArgs parallel_args(
       /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
   runtime::Options options;
-  options.backend(/*value=*/"llm")
+  options.model_impl(/*value=*/"native")
+      .backend(/*value=*/"llm")
       .task_type(/*value=*/"generate")
+      .npu_kernel_backend(/*value=*/"AUTO")
       .host_blocks_factor(/*value=*/0.0)
       .indexer_cache_dtype(/*value=*/"auto");
   validate_shared_kv_cache_config(args, options, parallel_args);

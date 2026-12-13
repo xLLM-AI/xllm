@@ -398,8 +398,8 @@ PYBIND11_MODULE(xllm_export, m) {
   // 13. export VLMMaster
   // The offline Python API has no command-line flags, so Options.model_impl
   // is the only way to select the Python model executor there. Mirror it into
-  // the ModelConfig singleton before the engine reads it (VLMMaster and the
-  // spawned workers both consume ModelConfig, never this Options field).
+  // startup ModelConfig before Master captures it. Legacy loaders still
+  // read ModelConfig.
   py::class_<VLMMaster>(m, "VLMMaster")
       .def(py::init([](const Options& options) {
              if (!options.model_impl().empty()) {

@@ -21,7 +21,6 @@ limitations under the License.
 
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/scheduler_config.h"
@@ -41,17 +40,12 @@ const std::string kQwen35 = "qwen3_5";
 const std::string kQwen35Text = "qwen3_5_text";
 
 TEST(NpuCpCapabilityTest, VlmTextDecoderRetainsLlmCpCapabilityChecks) {
-  ModelConfig& model_config = ModelConfig::get_instance();
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
-  const std::string original_impl = model_config.model_impl();
   const ExecutionConfig original_execution_config = execution_config;
-  ScopeGuard restore([&] {
-    model_config.model_impl(original_impl);
-    execution_config = original_execution_config;
-  });
-  model_config.model_impl("python");
+  ScopeGuard restore([&] { execution_config = original_execution_config; });
   execution_config.enable_graph(/*value=*/false);
   Options options;
+  options.model_impl(/*value=*/"python");
   options.nnodes(/*value=*/4);
   options.task_type("generate")
       .cp_size(/*value=*/2)
@@ -69,17 +63,12 @@ TEST(NpuCpCapabilityTest, VlmTextDecoderRetainsLlmCpCapabilityChecks) {
 }
 
 TEST(NpuCpCapabilityTest, VlmNativeDcpUsesTextDecoderLimits) {
-  ModelConfig& model_config = ModelConfig::get_instance();
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
-  const std::string original_impl = model_config.model_impl();
   const bool original_fia = execution_config.enable_fia_decode();
-  ScopeGuard restore([&] {
-    model_config.model_impl(original_impl);
-    execution_config.enable_fia_decode(original_fia);
-  });
-  model_config.model_impl("native");
+  ScopeGuard restore([&] { execution_config.enable_fia_decode(original_fia); });
   execution_config.enable_fia_decode(/*value=*/false);
   Options options;
+  options.model_impl(/*value=*/"native");
   options.nnodes(/*value=*/8);
   options.task_type("generate")
       .cp_size(/*value=*/1)
@@ -128,12 +117,8 @@ TEST(NpuCpCapabilityTest, VlmNativeDcpUsesTextDecoderLimits) {
 }
 
 TEST(NpuCpCapabilityTest, PythonDcpRejectsCrossDpGroupsBeforePcpEarlyReturn) {
-  ModelConfig& model_config = ModelConfig::get_instance();
-  const std::string original_model_impl = model_config.model_impl();
-  ScopeGuard config_guard(
-      [&] { model_config.model_impl(original_model_impl); });
-  model_config.model_impl("python");
   Options options;
+  options.model_impl(/*value=*/"python");
   options.nnodes(/*value=*/8);
   options.cp_size(/*value=*/1)
       .kv_split_size(/*value=*/2)
@@ -145,7 +130,7 @@ TEST(NpuCpCapabilityTest, PythonDcpRejectsCrossDpGroupsBeforePcpEarlyReturn) {
   ASSERT_TRUE(error.has_value());
   EXPECT_NE(error->find("Python DCP requires dp_size == 1"), std::string::npos);
 
-  model_config.model_impl("py");
+  options.model_impl(/*value=*/"py");
   EXPECT_TRUE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
                   .has_value());
   options.dp_size(1);
@@ -155,26 +140,21 @@ TEST(NpuCpCapabilityTest, PythonDcpRejectsCrossDpGroupsBeforePcpEarlyReturn) {
   options.kv_split_size(/*value=*/1);
   EXPECT_FALSE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
                    .has_value());
-  options.kv_split_size(/*value=*/2);
-  model_config.model_impl("native");
+  options.kv_split_size(/*value=*/2).model_impl(/*value=*/"native");
   EXPECT_TRUE(validate_context_parallel_config(options, kLlmEngine, kGlm52)
                   .has_value());
 }
 
 TEST(NpuCpCapabilityTest, PythonCpAllowsAclGraphAndRejectsTorchCompile) {
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
-  ModelConfig& model_config = ModelConfig::get_instance();
   const ExecutionConfig original_execution_config = execution_config;
-  const std::string original_model_impl = model_config.model_impl();
-  ScopeGuard config_guard([&] {
-    model_config.model_impl(original_model_impl);
-    execution_config = original_execution_config;
-  });
+  ScopeGuard config_guard(
+      [&] { execution_config = original_execution_config; });
   execution_config.enable_torch_compile(/*value=*/true)
       .enable_graph(/*value=*/false);
-  model_config.model_impl("python");
 
   Options options;
+  options.model_impl(/*value=*/"python");
   options.nnodes(/*value=*/16);
   options.task_type("generate")
       .cp_size(/*value=*/4)
@@ -202,17 +182,13 @@ TEST(NpuCpCapabilityTest, PythonCpAllowsAclGraphAndRejectsTorchCompile) {
 
 TEST(NpuCpCapabilityTest, PythonCpPreservesQwenAndRestrictsGlm) {
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
-  ModelConfig& model_config = ModelConfig::get_instance();
   const ExecutionConfig original_execution_config = execution_config;
-  const std::string original_model_impl = model_config.model_impl();
-  ScopeGuard config_guard([&] {
-    model_config.model_impl(original_model_impl);
-    execution_config = original_execution_config;
-  });
+  ScopeGuard config_guard(
+      [&] { execution_config = original_execution_config; });
   execution_config.enable_graph(/*value=*/false);
-  model_config.model_impl("python");
 
   Options options;
+  options.model_impl(/*value=*/"python");
   options.nnodes(/*value=*/16);
   options.task_type("generate")
       .cp_size(/*value=*/4)
@@ -271,21 +247,18 @@ TEST(NpuCpCapabilityTest, PythonCpPreservesQwenAndRestrictsGlm) {
 
 TEST(NpuCpCapabilityTest, PythonGlm5NextCapabilityGate) {
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
-  ModelConfig& model_config = ModelConfig::get_instance();
   SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();
   const ExecutionConfig original_execution_config = execution_config;
-  const std::string original_model_impl = model_config.model_impl();
   const bool original_mix_batch = scheduler_config.enable_mix_batch();
   ScopeGuard config_guard([&] {
     scheduler_config.enable_mix_batch(original_mix_batch);
-    model_config.model_impl(original_model_impl);
     execution_config = original_execution_config;
   });
-  model_config.model_impl("python");
   execution_config.enable_graph(/*value=*/false);
   scheduler_config.enable_mix_batch(false);
 
   Options options;
+  options.model_impl(/*value=*/"python");
   options.nnodes(/*value=*/8);
   options.task_type("generate")
       .cp_size(/*value=*/2)
@@ -391,23 +364,20 @@ TEST(NpuCpCapabilityTest, PythonGlm5NextCapabilityGate) {
 
 TEST(NpuCpCapabilityTest, PythonGlmMtpSupportsCpWithDecodeAclGraph) {
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
-  ModelConfig& model_config = ModelConfig::get_instance();
   ParallelConfig& parallel_config = ParallelConfig::get_instance();
   const ExecutionConfig original_execution_config = execution_config;
-  const std::string original_model_impl = model_config.model_impl();
   const int32_t original_kv_split_size = parallel_config.kv_split_size();
   const int32_t original_cp_size = parallel_config.cp_size();
   ScopeGuard config_guard([&] {
     parallel_config.cp_size(original_cp_size);
     parallel_config.kv_split_size(original_kv_split_size);
-    model_config.model_impl(original_model_impl);
     execution_config = original_execution_config;
   });
-  model_config.model_impl("python");
   execution_config.enable_graph(/*value=*/true);
   parallel_config.cp_size(/*value=*/1).kv_split_size(/*value=*/3);
 
   Options options;
+  options.model_impl(/*value=*/"python");
   options.nnodes(/*value=*/16);
   options.task_type("generate")
       .cp_size(/*value=*/2)

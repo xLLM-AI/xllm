@@ -231,8 +231,7 @@ void resolve_npu_kernel_backend(Options* options,
   CHECK(options != nullptr) << "options must not be null";
 
   // Python executors use the Torch kernel implementation.
-  if (ModelConfig::is_python_model_impl(
-          ModelConfig::get_instance().model_impl())) {
+  if (ModelConfig::is_python_model_impl(options->model_impl())) {
     options->npu_kernel_backend("TORCH");
     KernelConfig::get_instance().npu_kernel_backend("TORCH");
     LOG(INFO) << "Forced npu_kernel_backend=TORCH for python model_impl";
