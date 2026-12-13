@@ -37,12 +37,18 @@ class NativeSdkStagingTest(unittest.TestCase):
         fixtures = {
             "xllm/core/common/native_library.h": "#pragma once\n",
             "xllm/ignored.cpp": "not a header\n",
-            "third_party/xxHash/xxhash.h": "#pragma once\n",
+            "vcpkg/include/xxhash.h": "#define XLLM_SDK_XXHASH_HEADER 1\n",
             "xllm-kernel/csrc/npu/atb_adapter/ops_api.h": "#pragma once\n",
             "xllm-kernel/csrc/npu/triton_adapter/kernel_registry.h": "#pragma once\n",
             "runtime.txt": "not part of the SDK\n",
             "cmake/XLLMNativeConfig.cmake.in": (repo / "cmake/XLLMNativeConfig.cmake.in").read_text(),
-            "sdk_fixture.cpp": """#include <cstdint>
+            "sdk_fixture.cpp": """#include <xxhash.h>
+
+#include <cstdint>
+
+#ifndef XLLM_SDK_XXHASH_HEADER
+#error The extension must use the selected xxHash header.
+#endif
 
 #ifndef XLLM_SDK_LOGGING_HEADERS
 #error Logging compile requirements must reach the extension.
@@ -59,6 +65,8 @@ foreach(dependency torch glog::glog gflags::gflags Folly::folly Boost::boost
     protobuf::libprotobuf absl::flat_hash_map absl::strings nlohmann_json::nlohmann_json)
   add_library(${{dependency}} INTERFACE IMPORTED)
 endforeach()
+add_library(xxHash::xxhash INTERFACE IMPORTED)
+target_include_directories(xxHash::xxhash INTERFACE "${{CMAKE_CURRENT_SOURCE_DIR}}/vcpkg/include")
 target_compile_definitions(glog::glog INTERFACE XLLM_SDK_LOGGING_HEADERS)
 target_link_options(glog::glog INTERFACE -Wl,--xllm-sdk-must-not-link-host-dependencies)
 include("{repo}/cmake/native_extension.cmake")
@@ -106,12 +114,15 @@ install(FILES runtime.txt DESTINATION bin)
                     "include/xllm/core/common/native_library_build_info.h",
                     "include/xllm/core/common/xllm_build_info.h",
                     "include/xllm/proto/example.pb.h",
-                    "include/xllm/xxHash/xxhash.h",
                     "lib/cmake/XLLMNative/XLLMNativeConfig.cmake",
                     "lib/cmake/XLLMNative/XLLMNativeTargets.cmake",
                 ]
                 for name in expected:
                     self.assertTrue((self.package / name).is_file(), name)
+                self.assertEqual(
+                    (self.package / "include/xllm/xxhash.h").read_bytes(),
+                    (self.source / "vcpkg/include/xxhash.h").read_bytes(),
+                )
                 for adapter, header in (
                     ("atb_adapter", "ops_api.h"),
                     ("triton_adapter", "kernel_registry.h"),

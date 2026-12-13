@@ -15,7 +15,7 @@ limitations under the License.
 
 #include <benchmark/benchmark.h>
 #include <glog/logging.h>
-#include <xxHash/xxhash.h>
+#include <xxhash.h>
 
 #include <algorithm>
 #include <cstdint>

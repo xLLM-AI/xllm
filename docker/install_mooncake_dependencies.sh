@@ -51,8 +51,7 @@ library_exists() {
 
 system_dependencies_ready() {
     header_exists zstd.h && library_exists libzstd.so &&
-        header_exists liburing.h && library_exists liburing.so &&
-        header_exists xxhash.h && library_exists libxxhash.so
+        header_exists liburing.h && library_exists liburing.so
 }
 
 install_system_dependencies() {
@@ -64,14 +63,14 @@ install_system_dependencies() {
         export DEBIAN_FRONTEND=noninteractive
         apt-get update
         apt-get install -y --no-install-recommends \
-            libzstd-dev liburing-dev libxxhash-dev libmsgpack-cxx-dev
+            libzstd-dev liburing-dev libmsgpack-cxx-dev
         apt-get clean
         rm -rf /var/lib/apt/lists/*
     elif command -v dnf >/dev/null 2>&1; then
-        dnf install -y zstd-devel liburing-devel xxhash-devel
+        dnf install -y zstd-devel liburing-devel
         dnf clean all
     elif command -v yum >/dev/null 2>&1; then
-        yum install -y zstd-devel liburing-devel xxhash-devel
+        yum install -y zstd-devel liburing-devel
         yum clean all
     else
         echo "Unsupported package manager: apt-get, dnf or yum is required" >&2

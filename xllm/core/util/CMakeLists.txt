@@ -69,7 +69,7 @@ cc_library(
     absl::synchronization
     absl::time
     absl::random_random
-    xxHash
+    xxHash::xxhash
     spdlog::spdlog
 )
 

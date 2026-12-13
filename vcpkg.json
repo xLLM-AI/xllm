@@ -1,6 +1,9 @@
 {
   "name": "xllm",
   "version": "0.0.1",
+  "vcpkg-configuration": {
+    "overlay-ports": ["cmake/vcpkg-ports"]
+  },
   "dependencies": [
     {
       "name": "abseil",
@@ -57,6 +60,10 @@
     {
       "name": "eigen3",
       "version>=": "3.4.0"
+    },
+    {
+      "name": "xxhash",
+      "version>=": "0.8.3"
     }
   ],
   "default-features": ["engine"],

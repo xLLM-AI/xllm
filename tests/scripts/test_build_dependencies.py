@@ -25,11 +25,8 @@ class BuildDependenciesTest(unittest.TestCase):
             dependencies = utils._get_required_dependency_files()
 
         self.assertIn("/usr/include/msgpack.hpp", dependencies["msgpack-cxx"])
-        self.assertIn("/usr/include/xxhash.h", dependencies["xxhash-header"])
-        self.assertIn(
-            "/usr/lib/x86_64-linux-gnu/libxxhash.so",
-            dependencies["xxhash-library"],
-        )
+        self.assertNotIn("xxhash-header", dependencies)
+        self.assertNotIn("xxhash-library", dependencies)
         self.assertIn("/usr/include/zstd.h", dependencies["zstd-header"])
         self.assertIn(
             "/usr/lib/x86_64-linux-gnu/libzstd.so",
@@ -43,20 +40,20 @@ class BuildDependenciesTest(unittest.TestCase):
 
     def test_dependency_requires_header_and_library(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            header = os.path.join(temp_dir, "include", "xxhash.h")
-            library = os.path.join(temp_dir, "lib", "libxxhash.so")
+            header = os.path.join(temp_dir, "include", "zstd.h")
+            library = os.path.join(temp_dir, "lib", "libzstd.so")
             os.makedirs(os.path.dirname(header))
             os.makedirs(os.path.dirname(library))
             open(header, "w", encoding="utf-8").close()
 
             dependencies = {
-                "xxhash-header": [header],
-                "xxhash-library": [library],
+                "zstd-header": [header],
+                "zstd-library": [library],
             }
             missing = utils._collect_missing_dependencies(dependencies)
 
-        self.assertNotIn("xxhash-header", missing)
-        self.assertIn("xxhash-library", missing)
+        self.assertNotIn("zstd-header", missing)
+        self.assertIn("zstd-library", missing)
 
     def test_yalantinglibs_uses_mooncake_install_prefix(self) -> None:
         with mock.patch.dict(os.environ):

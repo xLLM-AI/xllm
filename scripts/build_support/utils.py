@@ -488,11 +488,6 @@ def _get_required_dependency_files() -> dict[str, list[str]]:
             "/usr/local/include/liburing.h",
         ],
         "liburing-library": [os.path.join(path, "liburing.so") for path in library_dirs],
-        "xxhash-header": [
-            "/usr/include/xxhash.h",
-            "/usr/local/include/xxhash.h",
-        ],
-        "xxhash-library": [os.path.join(path, "libxxhash.so") for path in library_dirs],
         "msgpack-cxx": [
             "/usr/include/msgpack.hpp",
             "/usr/local/include/msgpack.hpp",
