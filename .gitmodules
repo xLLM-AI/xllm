@@ -14,10 +14,6 @@
 	path = third_party/sentencepiece
 	url = https://gitcode.com/xLLM-AI/sentencepiece.git
 	fetchRecurseSubmodules = false
-[submodule "third_party/smhasher"]
-	path = third_party/smhasher
-	url = https://gitcode.com/xLLM-AI/smhasher.git
-	fetchRecurseSubmodules = false
 [submodule "third_party/etcd_cpp_apiv3"]
 	path = third_party/etcd_cpp_apiv3
 	url = https://gitcode.com/xLLM-AI/etcd-cpp-apiv3.git

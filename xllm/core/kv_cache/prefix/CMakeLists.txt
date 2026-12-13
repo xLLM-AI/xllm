@@ -54,7 +54,6 @@ cc_library(
     absl::strings
     absl::time
     Boost::serialization
-    SMHasherSupport
     torch
     xxHash
 )
@@ -72,7 +71,6 @@ cc_binary(
     benchmark::benchmark
     benchmark::benchmark_main
     :xllm_server
-    SMHasherSupport
     xxHash
 )
 

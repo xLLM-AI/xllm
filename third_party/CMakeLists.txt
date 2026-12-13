@@ -3,7 +3,6 @@ include(cc_library)
 add_subdirectory(sentencepiece)
 add_subdirectory(minja)
 add_subdirectory(brpc)
-add_subdirectory(smhasher/src)
 include(cpprestsdk)
 if(USE_MUSA AND TARGET cpprest)
   # mcc_wrapper diagnoses signed conversions in cpprestsdk headers more
@@ -46,16 +45,6 @@ if(USE_ILU)
         CXX_STANDARD_REQUIRED ON
     )
     message(STATUS "Set C++20 for transfer_engine target")
-  endif()
-  if(TARGET SMHasherSupport)
-      set_target_properties(SMHasherSupport PROPERTIES
-          CXX_STANDARD 11
-          CXX_STANDARD_REQUIRED ON
-          CXX_EXTENSIONS OFF
-      )
-      message(STATUS "SMHasherSupport target found and configured")
-  else()
-      message(WARNING "SMHasherSupport target not found after adding smhasher")
   endif()
 endif()
 
