@@ -131,14 +131,14 @@ LLMRequestFactory::get_json_object_grammar(bool reasoning_enabled,
 }
 
 std::optional<std::vector<int>> LLMRequestFactory::encode_and_validate_prompt(
-    const std::string& prompt,
+    const PromptText& prompt,
     std::optional<std::vector<int>> prompt_tokens,
     const RequestParams& sp,
     const OutputCallback& callback) {
   // A request is valid as long as it carries either text or pre-tokenized
   // prompt tokens; pure-token input (no text) is a first-class input.
   const bool has_prompt_tokens = prompt_tokens.has_value();
-  if (prompt.empty() && !has_prompt_tokens) {
+  if (prompt.text().empty() && !has_prompt_tokens) {
     CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
                         "Prompt is empty",
                         sp.service_request_id,
@@ -152,9 +152,9 @@ std::optional<std::vector<int>> LLMRequestFactory::encode_and_validate_prompt(
   if (has_prompt_tokens) {
     local_prompt_tokens = std::move(prompt_tokens.value());
   } else {
-    if (!tokenizer_->encode(
+    if (!tokenizer_->encode_prompt(
             prompt, &local_prompt_tokens, sp.add_special_tokens)) {
-      LOG(ERROR) << "Failed to encode prompt: " << prompt;
+      LOG(ERROR) << "Failed to encode prompt: " << prompt.text();
       CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
                           "Failed to encode prompt",
                           sp.service_request_id,
@@ -315,6 +315,23 @@ std::shared_ptr<Request> LLMRequestFactory::create(
     OutputCallback callback,
     std::optional<ChatTemplateGenerationMode> generation_mode,
     std::chrono::steady_clock::time_point arrival_time) {
+  return create_from_prompt(PromptText(std::move(prompt)),
+                            std::move(prompt_tokens),
+                            sp,
+                            call,
+                            std::move(callback),
+                            generation_mode,
+                            arrival_time);
+}
+
+std::shared_ptr<Request> LLMRequestFactory::create_from_prompt(
+    PromptText prompt,
+    std::optional<std::vector<int>> prompt_tokens,
+    const RequestParams& sp,
+    std::optional<Call*> call,
+    OutputCallback callback,
+    std::optional<ChatTemplateGenerationMode> generation_mode,
+    std::chrono::steady_clock::time_point arrival_time) {
   // The caller (service_impl) has already incremented the rate limiter's
   // slot via is_limited() returning false. This guard releases it on any
   // early return below; we dismiss it right before Request takes ownership.
@@ -412,7 +429,7 @@ std::shared_ptr<Request> LLMRequestFactory::create(
   // results cannot be streamed when best_of != n
   const bool stream = sp.streaming && best_of == sp.n;
 
-  RequestState req_state(std::move(prompt),
+  RequestState req_state(std::move(prompt).take_text(),
                          std::move(local_prompt_tokens),
                          std::move(sampling_param),
                          std::move(scheduler_param),
@@ -465,7 +482,7 @@ std::shared_ptr<Request> LLMRequestFactory::create(
     OutputCallback callback,
     std::chrono::steady_clock::time_point arrival_time) {
   // Guard the rate-limit slot the caller acquired via is_limited(). The
-  // string-prompt overload installs its own guard once we forward there;
+  // common prompt path installs its own guard once we forward there;
   // we dismiss ours right before that call so the slot is not released
   // twice.
   xllm::ScopeGuard rate_limit_guard(
@@ -488,13 +505,13 @@ std::shared_ptr<Request> LLMRequestFactory::create(
   COUNTER_ADD(chat_template_latency_seconds, timer.elapsed_seconds());
 
   rate_limit_guard.dismiss();
-  return create(std::move(render_result->prompt),
-                std::move(prompt_tokens),
-                sp,
-                call,
-                std::move(callback),
-                render_result->generation_mode,
-                arrival_time);
+  return create_from_prompt(std::move(render_result->prompt),
+                            std::move(prompt_tokens),
+                            sp,
+                            call,
+                            std::move(callback),
+                            render_result->generation_mode,
+                            arrival_time);
 }
 
 std::vector<std::shared_ptr<Request>> LLMRequestFactory::create_batch(
@@ -530,7 +547,7 @@ std::vector<std::shared_ptr<Request>> LLMRequestFactory::create_batch(
           return std::nullopt;
         }
         COUNTER_ADD(chat_template_latency_seconds, timer.elapsed_seconds());
-        return BatchPrompt{std::move(rendered->prompt),
+        return BatchPrompt{std::move(rendered->prompt).take_text(),
                            rendered->generation_mode};
       },
       arrival_time);

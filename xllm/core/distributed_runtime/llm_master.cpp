@@ -302,7 +302,7 @@ void LLMMaster::count_chat_tokens(
                          callback = std::move(callback)]() {
     xllm::ScopeGuard rate_limit_guard(
         [this] { get_rate_limiter()->decrease_one_request(); });
-    std::optional<std::string> prompt = chat_template_->apply(
+    auto prompt = chat_template_->render_prompt(
         messages, params.tools, params.chat_template_kwargs);
     if (!prompt.has_value()) {
       callback(Status(StatusCode::INVALID_ARGUMENT,
@@ -311,7 +311,7 @@ void LLMMaster::count_chat_tokens(
       return;
     }
     std::vector<int32_t> tokens;
-    if (!tokenizer_->encode(
+    if (!tokenizer_->encode_prompt(
             prompt.value(), &tokens, params.add_special_tokens)) {
       callback(Status(StatusCode::INVALID_ARGUMENT, "Failed to encode prompt"),
                0);

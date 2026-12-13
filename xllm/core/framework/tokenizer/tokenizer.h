@@ -21,6 +21,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/common/prompt_text.h"
 #include "core/util/slice.h"
 
 namespace xllm {
@@ -83,6 +84,12 @@ class Tokenizer {
   // Whether batch encoding can use multiple workers in the current backend.
   // Query before dispatch so sequential backends can use request workers.
   virtual bool parallel_batch_encode_enabled() const { return false; }
+
+  virtual bool encode_prompt(const PromptText& prompt,
+                             std::vector<int32_t>* ids,
+                             bool add_special_tokens) const {
+    return encode(prompt.text(), ids, add_special_tokens);
+  }
 };
 
 }  // namespace xllm

@@ -7,6 +7,7 @@ cc_test(
   SRCS
     fast_tokenizer_test.cpp
   DEPS
+    :rust_chat_template
     :tokenizer
     glog::glog
     GTest::gtest_main

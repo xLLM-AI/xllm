@@ -564,7 +564,7 @@ VLMRequestFactory::prepare_chat_prompt(std::vector<Message> messages,
     auto rendered = chat_template_->apply_with_generation_mode(
         messages, sp.tools, sp.chat_template_kwargs);
     if (rendered.has_value()) {
-      prompt = std::move(rendered->prompt);
+      prompt = std::move(rendered->prompt).take_text();
       generation_mode = rendered->generation_mode;
     }
   }

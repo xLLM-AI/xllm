@@ -235,8 +235,26 @@ void copy_token_ids(const TokenizerEncodeResult& result,
 bool FastTokenizer::encode(const std::string_view& text,
                            std::vector<int32_t>* ids,
                            bool add_special_tokens) const {
+  return encode_impl(text, ids, add_special_tokens, tokenizers_encode);
+}
+
+bool FastTokenizer::encode_prompt(const PromptText& prompt,
+                                  std::vector<int32_t>* ids,
+                                  bool add_special_tokens) const {
+  return encode_impl(prompt.text(),
+                     ids,
+                     add_special_tokens,
+                     prompt.has_validated_utf8()
+                         ? tokenizers_encode_validated_utf8
+                         : tokenizers_encode);
+}
+
+bool FastTokenizer::encode_impl(std::string_view text,
+                                std::vector<int32_t>* ids,
+                                bool add_special_tokens,
+                                decltype(&tokenizers_encode) encode_fn) const {
   TokenizerEncodeResult result{};
-  if (!tokenizers_encode(
+  if (!encode_fn(
           handle_, text.data(), text.size(), add_special_tokens, &result)) {
     ids->clear();
     return false;

@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <future>
 #include <string>
+#include <utility>
 
 #include "core/framework/chat_template/rust_chat_template.h"
 #include "core/framework/config/model_config.h"
@@ -133,11 +134,28 @@ TEST(ChatTemplateFactory, MiniJinjaRendersGlmToolsAndReasoning) {
   const auto rendered = impl->apply_with_generation_mode(
       messages, tools, {{"reasoning_effort", "high"}});
   ASSERT_TRUE(rendered.has_value());
-  EXPECT_EQ(rendered->prompt,
+  EXPECT_EQ(rendered->prompt.text(),
             R"([gMASK]<sop>High{"z": "天气<&>", "a": true}plan)"
             "<arg_key>z</arg_key><arg_value>北京</arg_value>"
             "<arg_key>a</arg_key><arg_value>2</arg_value>id1=晴<think>");
   EXPECT_EQ(rendered->generation_mode, ChatTemplateGenerationMode::REASONING);
+}
+
+TEST(ChatTemplateFactory, OnlyMiniJinjaGuaranteesUtf8ForTheTokenizer) {
+  TokenizerArgs args;
+  args.chat_template("{{ messages[0].content }}");
+  const ChatMessages messages = {{"user", "北京"}};
+  for (const bool use_minijinja : {false, true}) {
+    ScopedChatTemplateConfig config(/*enabled=*/false, use_minijinja);
+    auto renderer = ChatTemplateFactory::create(args, "glm_moe_dsa");
+    auto prompt = renderer->render_prompt(messages, {}, {});
+    ASSERT_TRUE(prompt.has_value());
+    EXPECT_EQ(prompt->text(), "北京");
+    EXPECT_EQ(prompt->has_validated_utf8(), use_minijinja);
+    std::string text = std::move(*prompt).take_text();
+    EXPECT_EQ(text, "北京");
+    EXPECT_FALSE(PromptText(std::move(text)).has_validated_utf8());
+  }
 }
 
 TEST(ChatTemplateFactory, NativeDeepseekTakesPrecedenceOverMiniJinja) {
@@ -163,7 +181,7 @@ TEST(RustChatTemplate, EmptyToolsAndThinkingFlagsUseRequestDefaults) {
   const auto chat = renderer.apply_with_generation_mode(
       messages, {}, {{"enable_thinking", false}});
   ASSERT_TRUE(chat.has_value());
-  EXPECT_EQ(chat->prompt, "0:</think>");
+  EXPECT_EQ(chat->prompt.text(), "0:</think>");
   EXPECT_EQ(chat->generation_mode, ChatTemplateGenerationMode::CHAT);
   EXPECT_EQ(renderer.apply(messages, {}, {{"add_generation_prompt", false}}),
             "0:");

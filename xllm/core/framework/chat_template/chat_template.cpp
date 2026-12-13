@@ -19,18 +19,25 @@ limitations under the License.
 
 namespace xllm {
 
+std::optional<PromptText> ChatTemplate::render_prompt(
+    const ChatMessages& messages,
+    const std::vector<JsonTool>& tools,
+    const nlohmann::ordered_json& chat_template_kwargs) const {
+  return std::optional<PromptText>(
+      apply(messages, tools, chat_template_kwargs));
+}
+
 std::optional<ChatTemplateRenderResult>
 ChatTemplate::apply_with_generation_mode(
     const ChatMessages& messages,
     const std::vector<xllm::JsonTool>& json_tools,
     const nlohmann::ordered_json& chat_template_kwargs) const {
-  std::optional<std::string> prompt =
-      apply(messages, json_tools, chat_template_kwargs);
+  auto prompt = render_prompt(messages, json_tools, chat_template_kwargs);
   if (!prompt.has_value()) {
     return std::nullopt;
   }
   const ChatTemplateGenerationMode generation_mode =
-      generation_mode_from_prompt(prompt.value());
+      generation_mode_from_prompt(prompt->text());
   return ChatTemplateRenderResult{std::move(prompt.value()), generation_mode};
 }
 

@@ -632,9 +632,10 @@ void AnthropicServiceImpl::process_async_impl(
   if (saved_streaming && !prompt_tokens.has_value() &&
       !model_master->uses_multimodal_processor()) {
     prompt_tokens.emplace();
-    if (!model_master->tokenizer().encode(rendered->prompt,
-                                          &prompt_tokens.value(),
-                                          request_params.add_special_tokens)) {
+    if (!model_master->tokenizer().encode_prompt(
+            rendered->prompt,
+            &prompt_tokens.value(),
+            request_params.add_special_tokens)) {
       call->finish_with_error(StatusCode::INVALID_ARGUMENT,
                               "Failed to encode prompt");
       return;
