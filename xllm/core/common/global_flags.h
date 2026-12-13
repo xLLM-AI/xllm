@@ -356,6 +356,7 @@ DECLARE_string(mmrs_comm_mode);
 
 // --- chat template config ---
 DECLARE_bool(use_cpp_chat_template);
+DECLARE_bool(use_minijinja);
 
 DECLARE_int32(health_check_interval_ms);
 

@@ -588,17 +588,27 @@ std::string normalize_minja_tests(std::string chat_template) {
 
 }  // namespace
 
-JinjaChatTemplate::JinjaChatTemplate(const TokenizerArgs& args) : args_(args) {
+JinjaChatTemplate::JinjaChatTemplate(const TokenizerArgs& args,
+                                     bool use_minijinja) {
+  if (use_minijinja) {
+    rust_renderer_ =
+        std::make_unique<xllm::MiniJinjaRenderer>(args.chat_template(),
+                                                  args.bos_token(),
+                                                  args.eos_token(),
+                                                  args.pad_token());
+    LOG(INFO) << "Using Rust MiniJinja chat template";
+    return;
+  }
   try {
     template_ = std::make_unique<minja::chat_template>(
-        normalize_minja_tests(args_.chat_template()),
-        args_.bos_token(),
-        args_.eos_token());
+        normalize_minja_tests(args.chat_template()),
+        args.bos_token(),
+        args.eos_token());
     LOG(INFO) << "Jinja chat template init succeed.";
 
   } catch (const std::exception& e) {
-    LOG(FATAL) << "Failed to parse jinja chat template, TokenizerArgs: "
-               << args_ << std::endl
+    LOG(FATAL) << "Failed to parse jinja chat template, TokenizerArgs: " << args
+               << std::endl
                << "Error message: " << e.what();
   }
 }
@@ -629,6 +639,26 @@ std::optional<std::string> JinjaChatTemplate::apply(
     const ChatMessages& messages,
     const std::vector<xllm_service::JsonTool>& json_tools,
     const nlohmann::ordered_json& chat_template_kwargs) const {
+  if (rust_renderer_) {
+    xllm::MiniJinjaInputs inputs;
+    inputs.project(messages, json_tools, [&](const Message::MMContent& part) {
+      if (part.type == "thinking") {
+        inputs.string("thinking", part.thinking);
+        if (!part.signature.empty()) {
+          inputs.string("signature", part.signature);
+        }
+      } else if (part.type == "redacted_thinking") {
+        inputs.string("data", part.data);
+      } else if (part.type == "tool_use") {
+        inputs.string("id", part.id);
+        inputs.string("name", part.name);
+        inputs.json("input", part.input);
+      } else {
+        inputs.string(part.type, "mm place holder");
+      }
+    });
+    return rust_renderer_->render(std::move(inputs), chat_template_kwargs);
+  }
   // convert the messages to json object
   nlohmann::ordered_json messages_json = nlohmann::json::array();
   for (const auto& message : messages) {
@@ -644,16 +674,10 @@ std::optional<std::string> JinjaChatTemplate::apply(
     if (message.tool_calls.has_value()) {
       nlohmann::ordered_json tool_calls_json = nlohmann::json::array();
       for (const auto& tool_call : *message.tool_calls) {
-        // Tool-call arguments arrive as a JSON string (OpenAI wire format), but
-        // chat templates such as GLM iterate `arguments.items()`, which only
-        // works on a JSON object. A non-object value (truncated/malformed JSON,
-        // or a JSON array/scalar) makes minja throw "Unknown method: items",
-        // which would abort the whole process. Always hand the template an
-        // object: parse when possible and fall back to an empty object
-        // otherwise, so rendering can never throw on this field.
         nlohmann::ordered_json arguments_json =
             nlohmann::ordered_json::object();
         if (!tool_call.function.arguments.empty()) {
+          // minja requires an object for .items(), even for malformed history.
           try {
             auto parsed = nlohmann::json::parse(tool_call.function.arguments);
             if (parsed.is_object()) {
@@ -738,6 +762,17 @@ std::optional<std::string> JinjaChatTemplate::apply(
                        ? kChatTemplateKwargsPresence
                        : kChatTemplateKwargsPresenceState);
     return std::nullopt;
+  }
+
+  if (rust_renderer_) {
+    if (!messages.is_array()) {
+      LOG(ERROR) << "messages must be an array";
+      return std::nullopt;
+    }
+    xllm::MiniJinjaInputs inputs;
+    inputs.json_messages(messages);
+    inputs.json("tools", tools);
+    return rust_renderer_->render(std::move(inputs), chat_template_kwargs);
   }
 
   minja::chat_template_inputs input;

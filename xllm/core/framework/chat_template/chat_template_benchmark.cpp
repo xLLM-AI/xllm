@@ -82,6 +82,7 @@ limitations under the License.
 #include "core/framework/chat_template/deepseek_v32_cpp_template.h"
 #include "core/framework/chat_template/deepseek_v4_cpp_template.h"
 #include "core/framework/chat_template/jinja_chat_template.h"
+#include "core/framework/chat_template/rust_chat_template.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 
 namespace xllm {
@@ -401,8 +402,9 @@ void BM_ChatTemplate_DeepseekPayload(benchmark::State& state) {
   state.counters["payload_bytes"] = static_cast<double>(payload_bytes);
 }
 
+template <typename Template>
 void BM_ChatTemplate_JinjaRender(benchmark::State& state) {
-  const JinjaChatTemplate chat_template(make_tokenizer_args());
+  const Template chat_template(make_tokenizer_args());
   const ChatMessages messages =
       make_messages(static_cast<size_t>(state.range(0)));
   const std::vector<JsonTool> no_tools;
@@ -421,8 +423,9 @@ void BM_ChatTemplate_JinjaRender(benchmark::State& state) {
                           static_cast<int64_t>(content_bytes(messages)));
 }
 
+template <typename Template>
 void BM_ChatTemplate_JinjaRenderWithTools(benchmark::State& state) {
-  const JinjaChatTemplate chat_template(make_tokenizer_args());
+  const Template chat_template(make_tokenizer_args());
   const ChatMessages messages = make_tool_messages();
   const std::vector<JsonTool> tools =
       make_tools(static_cast<size_t>(state.range(0)));
@@ -566,12 +569,20 @@ void BM_ChatTemplate_AllocatorControl(benchmark::State& state) {
 }
 
 // Conversation length in messages.
-BENCHMARK(BM_ChatTemplate_JinjaRender)
+BENCHMARK_TEMPLATE(BM_ChatTemplate_JinjaRender, JinjaChatTemplate)
+    ->RangeMultiplier(4)
+    ->Range(1, 64)
+    ->Unit(benchmark::kMicrosecond);
+BENCHMARK_TEMPLATE(BM_ChatTemplate_JinjaRender, RustChatTemplate)
     ->RangeMultiplier(4)
     ->Range(1, 64)
     ->Unit(benchmark::kMicrosecond);
 // Number of tools, each with a parameter schema.
-BENCHMARK(BM_ChatTemplate_JinjaRenderWithTools)
+BENCHMARK_TEMPLATE(BM_ChatTemplate_JinjaRenderWithTools, JinjaChatTemplate)
+    ->RangeMultiplier(4)
+    ->Range(1, 16)
+    ->Unit(benchmark::kMicrosecond);
+BENCHMARK_TEMPLATE(BM_ChatTemplate_JinjaRenderWithTools, RustChatTemplate)
     ->RangeMultiplier(4)
     ->Range(1, 16)
     ->Unit(benchmark::kMicrosecond);

@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <memory>
 #include <minja/chat-template.hpp>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -24,6 +25,7 @@ limitations under the License.
 
 #include "chat_template/chat_template.h"
 #include "common/types.h"
+#include "core/framework/chat_template/minijinja_renderer.h"
 #include "tokenizer/tokenizer_args.h"
 
 namespace xllm_service {
@@ -85,7 +87,8 @@ struct Message {
 // A chat template implementation that uses jinja2 as the template engine.
 class JinjaChatTemplate : public ChatTemplate {
  public:
-  JinjaChatTemplate(const TokenizerArgs& args);
+  explicit JinjaChatTemplate(const TokenizerArgs& args,
+                             bool use_minijinja = false);
 
   bool encode_add_special_tokens() const override { return true; }
 
@@ -116,7 +119,7 @@ class JinjaChatTemplate : public ChatTemplate {
   nlohmann::ordered_json get_mm_content(const Message::MMContentVec& vec) const;
 
  private:
-  TokenizerArgs args_;
+  std::unique_ptr<xllm::MiniJinjaRenderer> rust_renderer_;
   std::unique_ptr<minja::chat_template> template_;
 };
 

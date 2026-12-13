@@ -95,8 +95,9 @@ def _infer_model_type_and_backend(model_path: str) -> tuple[str | None, str]:
 def _configure_cpp_chat_template(
     use_cpp_chat_template: bool,
     model_type: str,
+    use_minijinja: bool,
 ) -> None:
     configure = getattr(xllm_export, "configure_cpp_chat_template", None)
     if not callable(configure):
         raise ValueError("xllm_export.configure_cpp_chat_template is not available. Please rebuild xllm_export.")
-    configure(use_cpp_chat_template, model_type)
+    configure(use_cpp_chat_template, model_type, use_minijinja)

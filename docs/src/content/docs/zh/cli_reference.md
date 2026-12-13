@@ -53,6 +53,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `audio_max_upload_file_mb` | `int32` | `25` | 语音转文本音频上传大小上限，单位 MiB，必须为正数。 |
 | `audio_max_decode_duration_s` | `int32` | `600` | 语音转文本音频解码后的时长上限，单位秒。`0` 表示不限制。 |
 | `use_cpp_chat_template` | `bool` | `true` | 对支持的模型使用原生 C++ chat template，例如 `deepseek_v32`、`deepseek_v4`、`deepseek_v41`；设为 `false` 可回退到 Jinja 以便调试。 |
+| `use_minijinja` | `bool` | `false` | 使用 Rust MiniJinja 渲染 Jinja 聊天模板。已启用的原生 C++ 模板优先。DeepSeek 如需使用模型提供的 Jinja 模板，还需设置 `use_cpp_chat_template=false`。 |
 
 ## LoadConfig
 

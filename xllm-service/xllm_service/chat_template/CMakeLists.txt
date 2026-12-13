@@ -1,5 +1,23 @@
 include(cc_library)
 
+set(XLLM_CHAT_TEMPLATE_DIR "${XLLM_ROOT}/xllm/core/framework/chat_template")
+add_subdirectory("${XLLM_CHAT_TEMPLATE_DIR}/rust" rust)
+
+cc_library(
+  NAME
+    minijinja_renderer
+  HDRS
+    ${XLLM_CHAT_TEMPLATE_DIR}/minijinja_renderer.h
+  SRCS
+    ${XLLM_CHAT_TEMPLATE_DIR}/minijinja_renderer.cpp
+  INCLUDES
+    ${XLLM_ROOT}/xllm
+  DEPS
+    rust_chat_renderer
+    nlohmann_json::nlohmann_json
+    glog::glog
+)
+
 cc_library (
   NAME
     chat_template
@@ -10,6 +28,7 @@ cc_library (
     jinja_chat_template.cpp
   DEPS
     :minja
+    :minijinja_renderer
     :tokenizer
     nlohmann_json::nlohmann_json
     glog::glog

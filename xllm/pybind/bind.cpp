@@ -439,13 +439,17 @@ PYBIND11_MODULE(xllm_export, m) {
         py::arg("model_type"));
   m.def(
       "configure_cpp_chat_template",
-      [](bool use_cpp_chat_template, const std::string& model_type) {
+      [](bool use_cpp_chat_template,
+         const std::string& model_type,
+         bool use_minijinja) {
+        ModelConfig::get_instance().use_minijinja(use_minijinja);
         ModelConfig::get_instance().use_cpp_chat_template(
             use_cpp_chat_template);
         ModelConfig::get_instance().normalize_cpp_chat_template(model_type);
       },
       py::arg("use_cpp_chat_template"),
-      py::arg("model_type"));
+      py::arg("model_type"),
+      py::arg("use_minijinja") = false);
 }
 
 }  // namespace xllm

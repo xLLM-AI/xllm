@@ -299,12 +299,12 @@ struct InstanceMetaInfo {
 struct JsonFunction {
   std::string name;
   std::string description;
-  nlohmann::json parameters;
+  nlohmann::ordered_json parameters;
 
   JsonFunction() = default;
   JsonFunction(const std::string& func_name,
                const std::string& desc,
-               const nlohmann::json& params)
+               const nlohmann::ordered_json& params)
       : name(func_name), description(desc), parameters(params) {}
 };
 

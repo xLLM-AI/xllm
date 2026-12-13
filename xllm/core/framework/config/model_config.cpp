@@ -123,6 +123,11 @@ DEFINE_bool(use_cpp_chat_template,
             "(e.g. deepseek_v32, deepseek_v4, deepseek_v41) instead of Jinja. "
             "Set to false to fallback to Jinja for debugging.");
 
+DEFINE_bool(use_minijinja,
+            false,
+            "Render Jinja chat templates with Rust MiniJinja. Native C++ "
+            "templates still take precedence when enabled.");
+
 namespace xllm {
 namespace {
 
@@ -153,6 +158,7 @@ void ModelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(flashinfer_workspace_buffer_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(use_audio_in_video);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(use_cpp_chat_template);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(use_minijinja);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(audio_max_upload_file_mb);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(audio_max_decode_duration_s);
 }
@@ -196,6 +202,7 @@ void ModelConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(flashinfer_workspace_buffer_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(use_audio_in_video);
   XLLM_CONFIG_ASSIGN_FROM_JSON(use_cpp_chat_template);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(use_minijinja);
   XLLM_CONFIG_ASSIGN_FROM_JSON(audio_max_upload_file_mb);
   XLLM_CONFIG_ASSIGN_FROM_JSON(audio_max_decode_duration_s);
 }
@@ -235,6 +242,8 @@ void ModelConfig::append_config_json(
       config_json, default_config, use_audio_in_video);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, use_cpp_chat_template);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, use_minijinja);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, audio_max_upload_file_mb);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

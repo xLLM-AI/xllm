@@ -1,0 +1,16 @@
+# Copyright 2026 The xLLM Authors. Licensed under the Apache License, Version 2.0.
+[package]
+name = "rust_chat_renderer"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+minijinja = { version = "=2.24.0", features = ["unstable_machinery", "preserve_order", "loop_controls"] }
+minijinja-contrib = { version = "=2.24.0", features = ["pycompat"] }
+serde-json-fmt = "0.1"
+serde_json = { version = "1.0.124", features = ["preserve_order"] }
+simdutf8 = "0.1.5"

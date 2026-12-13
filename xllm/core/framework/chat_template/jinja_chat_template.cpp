@@ -24,19 +24,13 @@ limitations under the License.
 #include <optional>
 #include <sstream>
 #include <string>
-#include <unordered_map>
 #include <utility>
-#include <variant>
+
+#include "core/framework/chat_template/template_inputs.h"
 
 namespace xllm {
 
 namespace {
-
-struct MessageFeatures {
-  bool has_tool_calls = false;
-  bool has_tool_responses = false;
-  bool has_string_content = false;
-};
 
 bool requires_polyfills(const minja::chat_template_caps& caps,
                         const MessageFeatures& features,
@@ -66,13 +60,6 @@ minja::Value make_strftime_now() {
         return minja::Value(out.str());
       });
 }
-const std::unordered_map<std::string, std::string> kTypeToModality = {
-    {"video_url", "video"},
-    {"image_url", "image"},
-    {"audio_url", "audio"},
-    {"image_embedding", "image"},
-    {"video_embedding", "video"},
-    {"audio_embedding", "audio"}};
 
 void replace_undefined_tests(std::string& block) {
   char quote = '\0';
@@ -191,78 +178,13 @@ std::optional<std::string> JinjaChatTemplate::apply(
     const ChatMessages& messages,
     const std::vector<xllm::JsonTool>& json_tools,
     const nlohmann::ordered_json& chat_template_kwargs) const {
-  // convert the messages to json object
-  nlohmann::ordered_json messages_json = nlohmann::json::array();
-  messages_json.get_ref<nlohmann::ordered_json::array_t&>().reserve(
-      messages.size());
-  MessageFeatures features;
-  for (const auto& message : messages) {
-    nlohmann::ordered_json message_json;
-    message_json["role"] = message.role;
-    features.has_tool_responses |= message.role == "tool";
-
-    if (std::holds_alternative<std::string>(message.content)) {
-      message_json["content"] = std::get<std::string>(message.content);
-      features.has_string_content = true;
-    } else if (std::holds_alternative<MMContentVec>(message.content)) {
-      message_json["content"] =
-          get_mm_content(std::get<MMContentVec>(message.content));
-    }
-
-    if (message.tool_call_id.has_value()) {
-      message_json["tool_call_id"] = *message.tool_call_id;
-    }
-
-    if (message.reasoning_content.has_value()) {
-      message_json["reasoning_content"] = *message.reasoning_content;
-    }
-
-    if (message.tool_calls.has_value()) {
-      features.has_tool_calls = true;
-      nlohmann::ordered_json tool_calls_json = nlohmann::json::array();
-      const auto& tool_calls = *message.tool_calls;
-      tool_calls_json.get_ref<nlohmann::ordered_json::array_t&>().reserve(
-          tool_calls.size());
-
-      for (const auto& tool_call : tool_calls) {
-        tool_calls_json.emplace_back(nlohmann::ordered_json{
-            {"id", tool_call.id},
-            {"type", tool_call.type},
-            {"function",
-             nlohmann::ordered_json{
-                 {"name", tool_call.function.name},
-                 {"arguments", tool_call.function.arguments}}}});
-      }
-      message_json["tool_calls"] = std::move(tool_calls_json);
-    }
-
-    messages_json.emplace_back(std::move(message_json));
-  }
-
-  nlohmann::ordered_json tools_json = nlohmann::json::array();
-  tools_json.get_ref<nlohmann::ordered_json::array_t&>().reserve(
-      json_tools.size());
-
-  for (const auto& json_tool : json_tools) {
-    tools_json.emplace_back(nlohmann::ordered_json{
-        {"type", json_tool.type},
-        {"function",
-         nlohmann::ordered_json{
-             {"name", json_tool.function.name},
-             {"description", json_tool.function.description},
-             {"parameters", json_tool.function.parameters}}}});
-    if (json_tool.function.defer_loading.has_value()) {
-      tools_json.back()["function"]["defer_loading"] =
-          *json_tool.function.defer_loading;
-    }
-  }
-  // apply the template
+  auto inputs = make_template_inputs(messages, json_tools);
   return apply_impl(
-      std::move(messages_json),
-      std::move(tools_json),
+      std::move(inputs.messages),
+      std::move(inputs.tools),
       chat_template_kwargs,
       requires_polyfills(
-          template_->original_caps(), features, !json_tools.empty()));
+          template_->original_caps(), inputs.features, !json_tools.empty()));
 }
 
 std::optional<std::string> JinjaChatTemplate::apply(
@@ -350,31 +272,6 @@ std::string JinjaChatTemplate::render_native(
     }
   }
   return template_root_->render(context);
-}
-
-nlohmann::ordered_json JinjaChatTemplate::get_mm_content(
-    const MMContentVec& vec) const {
-  nlohmann::ordered_json content_json = nlohmann::json::array();
-  content_json.get_ref<nlohmann::ordered_json::array_t&>().reserve(vec.size());
-
-  for (const auto& item : vec) {
-    nlohmann::ordered_json item_json;
-    item_json["type"] = item.type;
-    if (item.type == "text") {
-      item_json["text"] = item.text;
-    } else if (auto it = kTypeToModality.find(item.type);
-               it != kTypeToModality.end()) {
-      const std::string& modality = it->second;
-      item_json[modality] = "mm place holder";
-      item_json[item.type] = "mm place holder";
-    } else {
-      item_json[item.type] = "mm place holder";
-    }
-
-    content_json.emplace_back(std::move(item_json));
-  }
-
-  return content_json;
 }
 
 }  // namespace xllm

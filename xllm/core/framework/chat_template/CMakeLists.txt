@@ -1,14 +1,31 @@
 include(cc_binary)
 include(cc_library)
 
+add_subdirectory(rust)
+
+cc_library(
+  NAME
+    minijinja_renderer
+  HDRS
+    minijinja_renderer.h
+  SRCS
+    minijinja_renderer.cpp
+  DEPS
+    rust_chat_renderer
+    nlohmann_json::nlohmann_json
+    glog::glog
+)
+
 # Base class (independent of concrete implementations)
 cc_library (
   NAME
     chat_template
   HDRS
     chat_template.h
+    template_inputs.h
   SRCS
     chat_template.cpp
+    template_inputs.cpp
   DEPS
     :common
     nlohmann_json::nlohmann_json
@@ -59,6 +76,19 @@ cc_library (
     absl::strings
 )
 
+cc_library(
+  NAME
+    rust_chat_template
+  HDRS
+    rust_chat_template.h
+  SRCS
+    rust_chat_template.cpp
+  DEPS
+    :chat_template
+    :minijinja_renderer
+    :tokenizer
+)
+
 # Factory (depends on all implementations)
 cc_library (
   NAME
@@ -71,6 +101,7 @@ cc_library (
     :chat_template
     :config
     :jinja_chat_template
+    :rust_chat_template
     :deepseek_v32_cpp_template
     :deepseek_v4_cpp_template
     nlohmann_json::nlohmann_json
@@ -86,6 +117,7 @@ cc_binary(
     chat_template_benchmark.cpp
   DEPS
     :jinja_chat_template
+    :rust_chat_template
     :deepseek_v32_cpp_template
     :deepseek_v4_cpp_template
     nlohmann_json::nlohmann_json

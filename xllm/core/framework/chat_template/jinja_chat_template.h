@@ -56,8 +56,6 @@ class JinjaChatTemplate : public ChatTemplate {
       const ChatMessages& messages,
       const nlohmann::ordered_json& chat_template_kwargs) const;
 
-  nlohmann::ordered_json get_mm_content(const MMContentVec& vec) const;
-
   // Whether minja::chat_template::apply would rewrite these inputs before
   // rendering (system-role, tools, tool-call, tool-response, object-argument
   // or typed-content polyfills), given what the template natively supports.

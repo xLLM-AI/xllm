@@ -34,6 +34,74 @@ TEST(JinjaChatTemplate, EncodeAddsSpecialTokensViaBase) {
   EXPECT_TRUE(tmpl->encode_add_special_tokens());
 }
 
+TEST(JinjaChatTemplate, MiniJinjaPreservesGlmArgumentOrder) {
+  TokenizerArgs args;
+  args.chat_template(
+      "{% for k,v in messages[0].tool_calls[0].function.arguments.items() %}"
+      "{{ k }}={{ v }};{% endfor %}"
+      "{% generation %}{{ reasoning_effort | capitalize }}{% endgeneration %}"
+      "{{ tools[0].function.parameters | tojson }}");
+  const JinjaChatTemplate renderer(args, /*use_minijinja=*/true);
+  ChatMessages messages = {{"assistant", ""}};
+  messages[0].tool_calls = Message::ToolCallVec{
+      {"id1", "function", {"weather", R"({"z":"北京","a":2})"}}};
+  const std::vector<JsonTool> tools = {
+      {"function",
+       JsonFunction(
+           "weather",
+           "",
+           {{"type", "object"}, {"properties", {{"city", "string"}}}})}};
+  EXPECT_EQ(
+      renderer.apply(messages, tools, {{"reasoning_effort", "high"}}),
+      R"(z=北京;a=2;High{"type": "object", "properties": {"city": "string"}})");
+  messages[0].tool_calls->front().function.arguments = "{";
+  EXPECT_FALSE(renderer.apply(messages, tools).has_value());
+}
+
+TEST(JinjaChatTemplate, MiniJinjaPreservesStructuredServiceContent) {
+  TokenizerArgs args;
+  args.chat_template(
+      "{% for part in messages[0].content %}"
+      "{{ part.type }}={{ part.text }}{{ part.thinking }}{{ part.signature }}"
+      "{{ part.data }}{{ part.id }}{{ part.name }}"
+      "{% if part.input is defined %}{{ part.input | tojson }}{% endif %};"
+      "{% endfor %}{{ messages[1].tool_call_id }}"
+      "{{ messages[0].keys() | join(',') }}");
+  const JinjaChatTemplate renderer(args, /*use_minijinja=*/true);
+  Message::MMContentVec parts;
+  auto& thinking = parts.emplace_back("thinking");
+  thinking.thinking = "plan";
+  thinking.signature = "sig";
+  parts.emplace_back("text", "answer");
+  parts.emplace_back("redacted_thinking").data = "hidden";
+  auto& tool = parts.emplace_back("tool_use");
+  tool.id = "id";
+  tool.name = "weather";
+  tool.input = {{"city", "北京"}, {"days", 2}};
+  ChatMessages messages = {{"assistant", parts}, {"tool", "result"}};
+  messages[0].tool_calls.emplace();
+  messages[0].reasoning_content = "plan";
+  messages[1].tool_call_id = "id";
+  EXPECT_EQ(renderer.apply(messages),
+            "thinking=plansig;text=answer;redacted_thinking=hidden;"
+            R"(tool_use=idweather{"city": "北京", "days": 2};id)"
+            "role,content,tool_calls,reasoning_content");
+}
+
+TEST(JinjaChatTemplate, MiniJinjaDecodesOnlyHistoricalFunctionArguments) {
+  TokenizerArgs args;
+  args.chat_template(
+      "{{ messages[0].tool_calls[0].function.arguments.city }}"
+      "{{ messages[0].content.arguments }}");
+  const JinjaChatTemplate renderer(args, /*use_minijinja=*/true);
+  auto messages = nlohmann::ordered_json::parse(
+      R"([{"role":"assistant","content":{"arguments":"literal"},)"
+      R"("tool_calls":[{"function":{"arguments":"{\"city\":\"北京\"}"}}]}])");
+  EXPECT_EQ(renderer.apply(messages), "北京literal");
+  messages = nlohmann::ordered_json::object();
+  EXPECT_FALSE(renderer.apply(messages).has_value());
+}
+
 TEST(JinjaChatTemplate, OpenChatModel) {
   // clang-format off
   const std::string template_str =

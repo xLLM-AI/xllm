@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include "core/framework/chat_template/chat_template.h"
+#include "core/framework/chat_template/rust_chat_template.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 #include "framework/chat_template/deepseek_v32_cpp_template.h"
@@ -29,7 +30,8 @@ namespace xllm {
 std::unique_ptr<ChatTemplate> ChatTemplateFactory::create(
     const TokenizerArgs& tokenizer_args,
     const std::string& model_type) {
-  if (::xllm::ModelConfig::get_instance().use_cpp_chat_template()) {
+  const auto& config = ModelConfig::get_instance();
+  if (config.use_cpp_chat_template()) {
     if (model_type == "deepseek_v32") {
       LOG(INFO) << "Using native C++ chat template for "
                 << "model_type: " << model_type;
@@ -42,6 +44,11 @@ std::unique_ptr<ChatTemplate> ChatTemplateFactory::create(
       LOG(FATAL) << "cpp_chat_template only support deepseekv32, deepseekv4 "
                     "and deepseekv41 models currently.";
     }
+  }
+  if (config.use_minijinja()) {
+    LOG(INFO) << "Using Rust MiniJinja chat template for model_type: "
+              << model_type;
+    return std::make_unique<RustChatTemplate>(tokenizer_args);
   }
   LOG(INFO) << "Using Jinja chat template for "
             << "model_type: " << model_type;
