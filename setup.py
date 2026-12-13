@@ -540,25 +540,10 @@ class ExtBuild(build_ext):
         subprocess.check_call(build_cmd + build_targets, cwd=cmake_dir, env=env)
         _stage_native_sdk(cmake_cmd, cmake_dir, extdir, env)
 
-        server_output_dir = os.path.join(os.path.dirname(cmake_dir), "xllm/core/server/")
-        os.makedirs(server_output_dir, exist_ok=True)
-        executable = os.path.join(extdir, ext.name)
-        server = os.path.join(server_output_dir, ext.name)
-        if os.path.lexists(server):
-            os.unlink(server)
-        if self.device == "npu":
-            # Keep the native host beside xllm_kernel when launched through build/xllm/core/server.
-            os.symlink(os.path.relpath(executable, server_output_dir), server)
-        else:
-            shutil.copy(executable, server)
         for name in ("libetcd_wrapper.so", "libk8s_lease_wrapper.so"):
-            if name in ha_libraries:
-                shutil.copy2(os.path.join(extdir, name), server_output_dir)
-                continue
-            for directory in (extdir, server_output_dir):
-                runtime_library = os.path.join(directory, name)
-                if os.path.lexists(runtime_library):
-                    os.remove(runtime_library)
+            runtime_library = os.path.join(extdir, name)
+            if name not in ha_libraries and os.path.lexists(runtime_library):
+                os.remove(runtime_library)
 
         # Stage the Python model-executor package into the wheel as the
         # ``xllm.python`` subpackage (xllm/python/...). The installed ``xllm``

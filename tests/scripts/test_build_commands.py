@@ -38,7 +38,6 @@ class BuildCommandsTest(unittest.TestCase):
         self.cmake_dir.mkdir(parents=True)
         self.extdir.mkdir(parents=True)
         (self.cmake_dir / "mooncake_ha_runtime_libraries.txt").touch()
-        (self.extdir / "xllm").write_text("native executable", encoding="utf-8")
         compiler = self.root / "xllm" / "compiler"
         (compiler / "triton").mkdir(parents=True)
         (self.root / "xllm" / "__init__.py").write_text("STAGED_ROOT = True\n", encoding="utf-8")
@@ -97,8 +96,7 @@ class BuildCommandsTest(unittest.TestCase):
                 self.assertEqual(targets, expected)
                 self.assertEqual(build.kwargs["env"], self.env)
 
-        server = self.root / "build/xllm/core/server/xllm"
-        self.assertEqual(server.resolve(), self.extdir / "xllm")
+        self.assertFalse((self.root / "build" / "xllm").exists())
 
     def test_native_build_uses_job_budget_and_preserves_operator_override(self) -> None:
         for override, expected in (({}, None), ({"OPS_CPU_NUMBER": "4"}, "4")):
