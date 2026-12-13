@@ -36,6 +36,7 @@ from xllm.python.dit.models.transformers.minimax_h3 import (
     fill_audio_rope_positions,
     video_rope_time_positions,
 )
+from xllm.python.dit.models.transformers.minimax_h3_weights import minimax_h3_w8a8_tensor_names
 from xllm.python.dit.models.vaes.minimax_h3_vae import (
     TileParallel,
     encode_reference_media,
@@ -219,6 +220,7 @@ class MiniMaxH3Pipeline:
         laser_attention_enabled: bool = False,
         rainfusion_enabled: bool = False,
         w8a8_enabled: bool = False,
+        component_quantization: Mapping[str, tuple[str, Mapping[str, str]]] | None = None,
         vae_decoder_partition: bool = False,
         video_vae_fp16: bool = False,
         vae_barrier: Callable[[], None] | None = None,
@@ -241,6 +243,11 @@ class MiniMaxH3Pipeline:
         self._video_vae_fp16 = video_vae_fp16
         self._is_driver = is_driver
         self._task_type = task_type
+        self._transformer_component = "transformer_ref" if task_type == "ref2va" else "transformer"
+        quant_method, descriptions = (component_quantization or {}).get(self._transformer_component, ("", {}))
+        self._serialized_w8a8_tensors = minimax_h3_w8a8_tensor_names(quant_method, descriptions)
+        if w8a8_enabled and self._serialized_w8a8_tensors:
+            raise ValueError("Disable dit_online_quantization when loading a serialized MiniMax-H3 W8A8 checkpoint")
         self._prepare_reference_media = prepare_reference_media
         self._prepare_reference_audio = prepare_reference_audio
         self._rainfusion_enabled = rainfusion_enabled
@@ -277,10 +284,9 @@ class MiniMaxH3Pipeline:
             self._tp_collectives = comm_name, gather_tokens
 
     def checkpoint_components(self) -> tuple[ComponentLoad, ...]:
-        transformer = "transformer_ref" if self._task_type == "ref2va" else "transformer"
         audio_weights = self._tp.rank == 0 if self._task_type == "ref2va" else self._is_driver
         return (
-            ComponentLoad(transformer),
+            ComponentLoad(self._transformer_component),
             ComponentLoad("vae"),
             ComponentLoad("audio_vae", load_weights=audio_weights),
             ComponentLoad("scheduler", required=False, load_weights=False),
@@ -288,7 +294,7 @@ class MiniMaxH3Pipeline:
         )
 
     def load_component(self, name: str, path: str, shards: Sequence[StateDictShard]) -> None:
-        if name in ("transformer", "transformer_ref"):
+        if name == self._transformer_component:
             self._denoiser = MiniMaxH3Denoiser(
                 path,
                 shards,
@@ -299,6 +305,7 @@ class MiniMaxH3Pipeline:
                 tp_collectives=self._tp_collectives,
                 rainfusion_enabled=self._rainfusion_enabled,
                 w8a8_enabled=self._w8a8_enabled,
+                serialized_w8a8_tensors=self._serialized_w8a8_tensors,
             )
         elif name == "vae":
             self._video_decoder = load_video_decoder(

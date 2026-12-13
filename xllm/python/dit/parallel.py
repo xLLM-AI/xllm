@@ -103,14 +103,55 @@ class W8A8ParallelLinear(ParallelLinear):
 
     weight_scale: torch.Tensor
 
+    def __init__(
+        self,
+        base: nn.Linear,
+        group: TensorParallel,
+        *,
+        row: bool = False,
+        gather: bool = False,
+        packed: bool = False,
+        serialized: bool = False,
+        requires_weight_offset: bool = False,
+    ) -> None:
+        super().__init__(base, group, row=row, gather=gather, packed=packed)
+        self.serialized = serialized
+        self.requires_weight_offset = requires_weight_offset
+        self._checkpoint_shape = base.weight.shape
+        if serialized:
+            self.weight = nn.Parameter(torch.empty_like(self.weight, dtype=torch.int8), requires_grad=False)
+            self.register_buffer("weight_scale", torch.empty(self.weight.size(0), device="meta", dtype=torch.float32))
+
+    def _channel_vector(self, name: str, value: torch.Tensor) -> torch.Tensor:
+        channels = self._checkpoint_shape[0]
+        if value.shape not in ((channels,), (channels, 1)):
+            raise ValueError(f"DiT tensor {name} must have shape [{channels}] or [{channels}, 1]")
+        return value.reshape(channels)
+
+    def validate_weight_offset(self, name: str, value: torch.Tensor) -> None:
+        if torch.count_nonzero(self._channel_vector(name, value)).item() != 0:
+            raise ValueError(f"DiT tensor {name} must be zero for symmetric W8A8")
+
+    def shard_serialized_parameter(self, name: str, key: str, value: torch.Tensor) -> torch.Tensor:
+        if key == "weight":
+            if value.dtype != torch.int8 or value.shape != self._checkpoint_shape:
+                raise ValueError(f"DiT weight {name} must be INT8 with shape {tuple(self._checkpoint_shape)}")
+            return self.shard(value, key)
+        scale = self._channel_vector(name, value)
+        if scale.dtype != torch.float32 or not (scale.isfinite() & (scale > 0)).all().item():
+            raise ValueError(f"DiT scale {name} must contain finite, positive FP32 values")
+        # Row-parallel shards contain different columns of the same output channels.
+        return scale if self._row else self.shard(scale, key)
+
     def prepare_weight(self, weight: torch.Tensor) -> torch.Tensor:
         from xllm.python.kernels_npu.linear import prepare_quant_weight
-        from xllm.python.kernels_npu.quantization import dynamic_quant
 
-        quantized, scale = dynamic_quant(weight)
-        packed_weight = prepare_quant_weight(quantized)
-        self.register_buffer("weight_scale", scale, persistent=False)
-        return packed_weight
+        if not self.serialized:
+            from xllm.python.kernels_npu.quantization import dynamic_quant
+
+            weight, scale = dynamic_quant(weight)
+            self.register_buffer("weight_scale", scale, persistent=False)
+        return prepare_quant_weight(weight)
 
     def _project_local(self, hidden_states: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
         from xllm.python.kernels_npu.quantization import dynamic_quant, quant_matmul
@@ -172,23 +213,42 @@ def load_component_weights(
     for name, parameter in model.named_parameters(remove_duplicate=False):
         aliases.setdefault(id(parameter), []).append(name)
     tied_names = {name: names for names in aliases.values() for name in names}
+    serialized_layers = {
+        name: module
+        for name, module in model.named_modules()
+        if isinstance(module, W8A8ParallelLinear) and module.serialized
+    }
+    missing.update(f"{name}.weight_offset" for name, layer in serialized_layers.items() if layer.requires_weight_offset)
     pending_transfers: list[torch.Tensor] = []
     pending_bytes = 0
     for shard in shards:
         for name in shard.keys():
-            if name not in missing:
-                continue
             parent, _, key = name.rpartition(".")
+            serialized = serialized_layers.get(parent)
+            if serialized is not None and key == "weight_offset":
+                serialized.validate_weight_offset(name, shard.get_tensor(name))
+                missing.discard(name)
+                continue
+            if name not in missing:
+                if serialized is not None and key in ("weight", "weight_scale"):
+                    raise ValueError(f"Duplicate DiT tensor {name}")
+                continue
             module = model.get_submodule(parent)
             target = getattr(module, key)
             value = shard.get_tensor(name)
-            if isinstance(module, (ParallelLinear, ParallelRMSNorm)):
-                value = module.shard(value, key)
-            if target.shape != value.shape:
-                raise ValueError(f"DiT weight {name} has shape {tuple(value.shape)}, expected {tuple(target.shape)}")
-            if not value.is_floating_point() and target.is_floating_point():
-                raise ValueError(f"DiT weight {name} must be a dense floating point tensor")
-            dtype = dtype_for(name) if value.is_floating_point() else target.dtype
+            if serialized is not None and key in ("weight", "weight_scale"):
+                value = serialized.shard_serialized_parameter(name, key, value)
+                dtype = target.dtype
+            else:
+                if isinstance(module, (ParallelLinear, ParallelRMSNorm)):
+                    value = module.shard(value, key)
+                if target.shape != value.shape:
+                    raise ValueError(
+                        f"DiT weight {name} has shape {tuple(value.shape)}, expected {tuple(target.shape)}"
+                    )
+                if not value.is_floating_point() and target.is_floating_point():
+                    raise ValueError(f"DiT weight {name} must be a dense floating point tensor")
+                dtype = dtype_for(name) if value.is_floating_point() else target.dtype
             if device.type == "npu" and value.device.type == "cpu":
                 # Pack the local shard on the host and enqueue the transfer.
                 # Keep the pinned staging buffer alive until its batch completes.

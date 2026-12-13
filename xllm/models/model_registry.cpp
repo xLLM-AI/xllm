@@ -874,11 +874,6 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
              "on 4, 8 or 16 A3 ranks, with TP*SP=world, VAE=world, CFG1 and "
              "DP1";
       CHECK_EQ(config.max_requests_per_batch(), 1);
-      const char* transformer_component =
-          task_type == "ref2va" ? "transformer_ref" : "transformer";
-      CHECK(
-          context.get_quant_args(transformer_component).quant_method().empty())
-          << "Python MiniMax-H3 requires dense floating point weights";
       return std::make_unique<PyDiTModel>(context);
     }
     LOG(ERROR) << "Python DiT is unavailable for " << context.model_type()

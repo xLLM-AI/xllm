@@ -29,6 +29,10 @@ from torch import nn
 from torch.nn import functional as F
 
 from xllm.python import _load_kernel_package
+from xllm.python.dit.models.transformers.minimax_h3_weights import (
+    MINIMAX_H3_BLOCK_PROJECTIONS,
+    minimax_h3_w8a8_weight_names,
+)
 from xllm.python.dit.parallel import (
     ParallelLinear,
     SequenceParallel,
@@ -561,14 +565,23 @@ class MiniMaxH3Denoiser(nn.Module):
         tp_collectives: tuple[Callable[[], str], Callable[[torch.Tensor], torch.Tensor]] | None = None,
         rainfusion_enabled: bool = False,
         w8a8_enabled: bool = False,
+        serialized_w8a8_tensors: frozenset[str] = frozenset(),
     ) -> None:
         super().__init__()
         self._tp = tp
         self._sp = sp
         self._laser: _LaserAttention | None = None
         self._fuse_block = _supports_fused_block(device)
+        config = MiniMaxH3Transformer3DModel.load_config(path)
+        with torch.device("meta"):
+            model = MiniMaxH3Transformer3DModel.from_config(config)
+        serialized = {name for name in serialized_w8a8_tensors if name.endswith(".weight")}
+        if serialized:
+            unsupported = serialized - minimax_h3_w8a8_weight_names(len(model.transformer_blocks))
+            if unsupported:
+                raise ValueError(f"Unsupported MiniMax-H3 W8A8 projection: {min(unsupported)}")
         operations = []
-        if w8a8_enabled:
+        if w8a8_enabled or serialized:
             # The fused TP collectives take floating-point projection weights.
             tp_collectives = None
             operations.extend(("dynamic_quant", "quant_matmul", "pack_fractal_nz"))
@@ -602,9 +615,6 @@ class MiniMaxH3Denoiser(nn.Module):
             from xllm_kernel.ops.attention.laser import laser_attention
 
             self._laser = laser_attention
-        config = MiniMaxH3Transformer3DModel.load_config(path)
-        with torch.device("meta"):
-            model = MiniMaxH3Transformer3DModel.from_config(config)
         cfg = model.config
         head_parallel_size = tp.size * sp.size
         padded_split_heads = (
@@ -638,7 +648,6 @@ class MiniMaxH3Denoiser(nn.Module):
             )
         for index, block in enumerate([*model.transformer_blocks, *model.token_refiner.refiner_blocks]):
             is_transformer_block = index < len(model.transformer_blocks)
-            linear = W8A8ParallelLinear if w8a8_enabled and is_transformer_block else ParallelLinear
             attn = block.attn
             if (
                 is_transformer_block
@@ -647,16 +656,26 @@ class MiniMaxH3Denoiser(nn.Module):
                 and all(layer.bias is None for layer in (attn.to_out[0], block.ff.net[0].proj, block.ff.net[2]))
             ):
                 block._token_sharded_ffn = token_ffn
-            attn.to_q = linear(attn.to_q, tp)
-            attn.to_k = linear(attn.to_k, tp)
-            attn.to_v = linear(attn.to_v, tp)
-            attn.to_out[0] = linear(
-                attn.to_out[0], tp, row=True, row_matmul=attention_matmul if is_transformer_block else None
-            )
-            block.ff.net[0].proj = linear(block.ff.net[0].proj, tp, packed=True)
-            block.ff.net[2] = linear(
-                block.ff.net[2], tp, row=True, row_matmul=ffn_matmul if is_transformer_block else None
-            )
+            for projection in MINIMAX_H3_BLOCK_PROJECTIONS:
+                base = block.get_submodule(projection.path)
+                weight_name = f"transformer_blocks.{index}.{projection.path}.weight"
+                if is_transformer_block and (w8a8_enabled or weight_name in serialized):
+                    linear = W8A8ParallelLinear(
+                        base,
+                        tp,
+                        row=projection.row,
+                        packed=projection.packed,
+                        serialized=weight_name in serialized,
+                        requires_weight_offset=f"{weight_name}_offset" in serialized_w8a8_tensors,
+                    )
+                else:
+                    row_matmul = None
+                    if is_transformer_block and projection.row:
+                        row_matmul = attention_matmul if projection.path.startswith("attn.") else ffn_matmul
+                    linear = ParallelLinear(
+                        base, tp, row=projection.row, packed=projection.packed, row_matmul=row_matmul
+                    )
+                block.set_submodule(projection.path, linear)
         for block in model.token_refiner.refiner_blocks:
             block.attn.set_processor(_RefinerAttention(self._laser))
         for block in model.transformer_blocks:
