@@ -14,3 +14,8 @@ minijinja-contrib = { version = "=2.24.0", features = ["pycompat"] }
 serde-json-fmt = "0.1"
 serde_json = { version = "1.0.124", features = ["preserve_order"] }
 simdutf8 = "0.1.5"
+
+# Optimize across the template interpreter's hot paths without combining
+# the independent Rust static libraries linked into the engine.
+[profile.release.package.minijinja]
+codegen-units = 1

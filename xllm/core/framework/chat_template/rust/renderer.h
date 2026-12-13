@@ -62,15 +62,22 @@ struct RustChatBuffer {
   size_t len;
 };
 
-// Arguments are borrowed for the duration of each call. Release both prompt
-// and error buffers with rust_chat_buffer_free, including empty strings.
+// The writer and its context are borrowed synchronously. A failed render
+// can leave a prefix in the destination. Discard it and free the error buffer.
+struct RustChatWriter {
+  void* context;
+  bool (*append)(void* context, const char* data, size_t len) noexcept;
+};
+
+// Release error buffers from failed calls with rust_chat_buffer_free.
 RustChatRenderer* rust_chat_compile(const char* source,
                                     size_t len,
                                     RustChatBuffer* error);
-bool rust_chat_render(const RustChatRenderer* renderer,
-                      const RustChatField* fields,
-                      size_t len,
-                      RustChatBuffer* result);
+bool rust_chat_render_to(const RustChatRenderer* renderer,
+                         const RustChatField* fields,
+                         size_t len,
+                         RustChatWriter writer,
+                         RustChatBuffer* error);
 void rust_chat_buffer_free(RustChatBuffer buffer);
 void rust_chat_renderer_free(RustChatRenderer* renderer);
 }
