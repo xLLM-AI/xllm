@@ -219,7 +219,6 @@ def moe_expert_compute(
     w2: torch.Tensor,
     w13_scale: torch.Tensor,
     w2_scale: torch.Tensor,
-    topk: int,
 ) -> torch.Tensor:
     """Reject the NPU-specific split expert path on CUDA."""
     del (
@@ -230,7 +229,6 @@ def moe_expert_compute(
         w2,
         w13_scale,
         w2_scale,
-        topk,
     )
     raise NotImplementedError("moe_expert_compute is only implemented by the NPU grouped-MoE path")
 
@@ -238,10 +236,9 @@ def moe_expert_compute(
 def moe_token_dispatch(
     hidden_states: torch.Tensor,
     topk_ids: torch.Tensor,
-    topk: int,
     num_experts: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    del hidden_states, topk_ids, topk, num_experts
+    del hidden_states, topk_ids, num_experts
     raise NotImplementedError("moe_token_dispatch is only implemented by the NPU grouped-MoE path")
 
 

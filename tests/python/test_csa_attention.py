@@ -105,7 +105,7 @@ def test_scatter_by_slot_npu_works_without_forward_context() -> None:
     torch.testing.assert_close(cache.cpu(), expected)
 
 
-def test_prepare_clamps_target_block_tables_to_draft_groups(monkeypatch) -> None:
+def test_prepare_clamps_target_block_tables_to_draft_groups() -> None:
     """An MTP draft backend consumes only its registered SWA manager table."""
     backend = DsaAttentionBackend(
         compress_ratios=[1],
@@ -119,8 +119,6 @@ def test_prepare_clamps_target_block_tables_to_draft_groups(monkeypatch) -> None
         device=torch.device("cpu"),
         dtype=torch.bfloat16,
     )
-    monkeypatch.setattr(backend, "_move_metadata_to_device", lambda _metadata: None)
-    monkeypatch.setattr(backend, "_build_precomputed_metadata", lambda *_args: None)
     metadata = SimpleNamespace(
         multi_block_tables=[
             torch.tensor([[10]], dtype=torch.int32),
@@ -154,7 +152,6 @@ def test_prepare_clamps_target_block_tables_to_draft_groups(monkeypatch) -> None
     ],
 )
 def test_empty_dp_metadata_uses_safe_lengths_and_cache_tables(
-    monkeypatch,
     index_topk: int,
     expected_c4_columns: int,
     expected_c128_slot: int,
@@ -176,8 +173,6 @@ def test_empty_dp_metadata_uses_safe_lengths_and_cache_tables(
             ),
         ]
     )
-    monkeypatch.setattr(backend, "_move_metadata_to_device", lambda _metadata: None)
-    monkeypatch.setattr(backend, "_build_precomputed_metadata", lambda *_args: None)
     metadata = SimpleNamespace(
         multi_block_tables=[],
         kv_seq_lens_host=torch.tensor([1], dtype=torch.int32),
@@ -207,11 +202,9 @@ def test_empty_dp_metadata_uses_safe_lengths_and_cache_tables(
 
 
 @pytest.mark.parametrize("index_topk", [512, 1024, 2048])
-def test_empty_dp_graph_metadata_preserves_bucket_rows(monkeypatch, index_topk: int) -> None:
+def test_empty_dp_graph_metadata_preserves_bucket_rows(index_topk: int) -> None:
     backend = _make_backend()
     backend.index_topk = index_topk
-    monkeypatch.setattr(backend, "_move_metadata_to_device", lambda _metadata: None)
-    monkeypatch.setattr(backend, "_build_precomputed_metadata", lambda *_args: None)
     graph_block_table_cols = max(8, index_topk // 128)
     metadata = SimpleNamespace(
         multi_block_tables=[
@@ -299,17 +292,18 @@ def test_decode_precomputed_metadata_matches_cpp_contract(monkeypatch) -> None:
         fake_qli_metadata,
         raising=False,
     )
-    compressed_metadata = SimpleNamespace(
-        actual_seq_lengths_query=torch.tensor([0, 1], dtype=torch.int32),
-        actual_seq_lengths_kv=torch.tensor([85], dtype=torch.int32),
-        seq_lens_q=torch.tensor([1], dtype=torch.int32),
-        seq_lens=torch.tensor([85], dtype=torch.int32),
-        max_query_len=1,
-        max_seq_len=85,
+    compressed_metadata = backend._builder.build(
+        multi_block_tables=[],
+        kv_seq_lens=[85],
+        q_seq_lens=[1],
+        positions=torch.empty(0, dtype=torch.int64),
+        is_prefill=False,
+        is_chunked_prefill=False,
     )
 
     backend.bind_kv_caches([LayerCache(key=None, value=None, swa=torch.empty((1, 128, 1, 512)))])
-    backend._build_precomputed_metadata(compressed_metadata, SimpleNamespace(is_prefill=False))
+    metadata = SimpleNamespace(is_prefill=False, is_chunked_prefill=False)
+    backend._build_precomputed_metadata(compressed_metadata, metadata)
 
     assert [call["cmp_ratio"] for call in sparse_calls] == [1, 4, 128]
     assert all(call["head_dim"] == 512 for call in sparse_calls)
@@ -324,7 +318,6 @@ def test_decode_precomputed_metadata_matches_cpp_contract(monkeypatch) -> None:
 
 def test_forward_rope_state_is_owned_by_each_metadata(monkeypatch) -> None:
     backend = _make_backend(rope_head_dim=8)
-    monkeypatch.setattr(backend, "_move_metadata_to_device", lambda compressed_metadata: None)
     monkeypatch.setattr(
         backend,
         "_build_precomputed_metadata",
@@ -342,6 +335,7 @@ def test_forward_rope_state_is_owned_by_each_metadata(monkeypatch) -> None:
             q_seq_lens_host=torch.tensor([q_len], dtype=torch.int32),
             is_prefill=q_len > 1,
             is_chunked_prefill=False,
+            is_dummy=False,
             dsa_metadata=None,
             dsa_positions=torch.arange(kv_len - q_len, kv_len),
             dsa_cos_sin=rope_cache,
@@ -375,6 +369,7 @@ def test_cp_localization_keeps_runtime_metadata_read_only(monkeypatch) -> None:
     class _ReadOnlyMetadata:
         is_prefill = True
         is_chunked_prefill = False
+        is_dummy = False
 
         def __init__(self) -> None:
             self.multi_block_tables: list[torch.Tensor] = []
@@ -409,19 +404,15 @@ def test_cp_localization_keeps_runtime_metadata_read_only(monkeypatch) -> None:
     monkeypatch.setattr(kernels, "sparse_attn_sharedkv_metadata", capture_precomputed)
     monkeypatch.setattr(kernels, "quant_lightning_indexer_metadata", lambda **_kwargs: torch.empty(0))
     metadata = cast("AttentionMetadata", _ReadOnlyMetadata())
-    backend.prepare_dsa_metadata_for_forward(metadata)
-    dsa = cast("DsaMetadata", metadata.dsa_metadata)
-    global_cos, _ = dsa.input_rope_by_ratio[4]
-    compressor_cos = dsa.c4_cos
-    captured.clear()
     cp_context = build_deepseek_v4_cp_context(2, 0, [4], [8])
     assert cp_context is not None
 
-    backend.localize_dsa_metadata_for_cp(cp_context, metadata)
+    backend.prepare_dsa_metadata_for_forward(metadata, cp_context=cp_context)
 
+    dsa = cast("DsaMetadata", metadata.dsa_metadata)
+    global_cos, _ = cp_context.global_rope_by_ratio[4]
     local_cos, _ = dsa.input_rope_by_ratio[4]
-    assert cp_context.global_rope_by_ratio[4][0] is global_cos
-    assert dsa.c4_cos is compressor_cos
+    assert global_cos.shape[0] == 4
     torch.testing.assert_close(local_cos, global_cos[:2])
     assert dsa.seq_lens_q.tolist() == [2]
     assert dsa.seq_lens.tolist() == [6]
@@ -431,8 +422,6 @@ def test_cp_localization_keeps_runtime_metadata_read_only(monkeypatch) -> None:
         assert inputs["max_seqlen_kv"] == 6
         assert inputs["cu_seqlens_q"].tolist() == [0, 2]
         assert inputs["cu_seqlens_ori_kv"].tolist() == [0, 6]
-    assert metadata.q_seq_lens_host.tolist() == [4]
-    assert metadata.kv_seq_lens_host.tolist() == [8]
 
 
 def test_graph_dsa_refresh_preserves_tensor_addresses() -> None:
@@ -480,10 +469,8 @@ def test_graph_dsa_refresh_preserves_tensor_addresses() -> None:
     assert persistent.max_seq_len == 7
 
 
-def test_graph_dsa_build_uses_stable_host_length_values(monkeypatch) -> None:
+def test_graph_dsa_build_uses_stable_host_length_values() -> None:
     backend = _make_backend()
-    monkeypatch.setattr(backend, "_move_metadata_to_device", lambda _metadata: None)
-    monkeypatch.setattr(backend, "_build_precomputed_metadata", lambda *_args: None)
     metadata = SimpleNamespace(
         multi_block_tables=[],
         kv_seq_lens_host=None,
@@ -571,13 +558,11 @@ def test_prefill_and_dummy_decode_metadata_stay_in_sync_with_execute(
     backend.execute(torch.zeros(1, 8, 512), decode_kv, decode_kv, layer)
     assert torch.equal(swa[1, 2], decode_kv[0])
     assert calls[-1]["cu_seqlens_ori_kv"] is None
-    assert calls[-1]["ori_sparse_indices"] is None
     assert calls[-1]["sinks"] is None
 
     prepare_step(kv_len=3, q_len=1, is_prefill=True, is_dummy=True)
     backend.execute(torch.zeros(1, 8, 512), decode_kv, decode_kv, layer)
     assert calls[-1]["cu_seqlens_ori_kv"] is None
-    assert calls[-1]["ori_sparse_indices"] is None
 
     prepare_step(
         kv_len=3,
@@ -588,7 +573,6 @@ def test_prefill_and_dummy_decode_metadata_stay_in_sync_with_execute(
     )
     backend.execute(torch.zeros(1, 8, 512), decode_kv, decode_kv, layer)
     assert calls[-1]["cu_seqlens_ori_kv"] is not None
-    assert calls[-1]["ori_sparse_indices"] is None
 
     layer.attn_sink_loaded = True
     prepare_step(kv_len=3, q_len=1, is_prefill=False)

@@ -23,7 +23,20 @@ from xllm_kernel.ops.activation import silu_and_mul
 _DEQUANT_SWIGLU_QUANT = torch_npu.npu_dequant_swiglu_quant
 
 
-def _check_output_gate(input: torch.Tensor, gate: torch.Tensor) -> None:
+def clipped_swiglu(value: torch.Tensor, limit: float) -> torch.Tensor:
+    return torch_npu.npu_clipped_swiglu(
+        value.float(),
+        dim=-1,
+        alpha=1.0,
+        limit=limit,
+        bias=0.0,
+        interleaved=False,
+    )
+
+
+@torch.library.custom_op("xllm_python::fused_sigmoid_mul", mutates_args=())
+def fused_sigmoid_mul(input: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """Apply a fused Triton gate, adapting an optional head dimension."""
     torch._check(input.ndim == 2)
     torch._check(gate.ndim in (2, 3))
     torch._check(input.shape[0] == gate.shape[0])
@@ -34,12 +47,6 @@ def _check_output_gate(input: torch.Tensor, gate: torch.Tensor) -> None:
     torch._check(input.dtype == gate.dtype)
     torch._check(input.device == gate.device)
     torch._check(input.device.type in ("npu", "privateuseone"))
-
-
-@torch.library.custom_op("xllm_python::fused_sigmoid_mul", mutates_args=())
-def fused_sigmoid_mul(input: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-    """Apply a fused Triton gate, adapting an optional head dimension."""
-    _check_output_gate(input, gate)
     from .triton.fused_sigmoid_mul import fused_sigmoid_mul as triton_fused_sigmoid_mul
 
     with torch.npu.device(input.device):
@@ -77,5 +84,6 @@ def dequant_swiglu_quant(
 __all__ = [
     "fused_sigmoid_mul",
     "silu_and_mul",
+    "clipped_swiglu",
     "dequant_swiglu_quant",
 ]

@@ -24,10 +24,11 @@ limitations under the License.
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
+#include "core/framework/parallel_state/parallel_args.h"
 #if defined(USE_NPU)
 #include "core/framework/config/kernel_config.h"
+#include "core/util/env_var.h"
 #endif
-#include "core/framework/parallel_state/parallel_args.h"
 
 namespace xllm::runtime {
 
@@ -64,6 +65,17 @@ void Options::validate_startup() const {
       << "num_speculative_tokens must leave room for the target token";
   CHECK(!enable_kvcache_store() || host_blocks_factor() > 1.0)
       << "KV cache Store requires Host cache blocks.";
+#if defined(USE_NPU)
+  if (enable_graph() && ModelConfig::is_python_model_impl(model_impl()) &&
+      util::get_int_env(/*key=*/"TASK_QUEUE_ENABLE", /*defaultValue=*/1) == 2) {
+    CHECK(util::get_int_env(/*key=*/"ASCEND_LAUNCH_BLOCKING",
+                            /*defaultValue=*/0) != 0 ||
+          util::get_int_env(/*key=*/"ASCEND_RT_LAUNCH_BLOCKING",
+                            /*defaultValue=*/0) != 0)
+        << "Python ACL Graph does not support task queue mode 2. "
+           "Set TASK_QUEUE_ENABLE=1.";
+  }
+#endif
 }
 
 void Options::validate(std::string_view model_type) const {

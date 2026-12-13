@@ -238,7 +238,7 @@ def moe_init_routing_v2(
     expert_idx: torch.Tensor,
     *,
     scale: torch.Tensor | None,
-    active_num: int,
+    active_num: int | None = None,
     expert_num: int,
     expert_tokens_num_type: int,
     expert_tokens_num_flag: bool,
@@ -246,6 +246,8 @@ def moe_init_routing_v2(
     quant_mode: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Expand routed token rows, optionally quantize them, and return the row map and expert counts."""
+    if active_num is None:
+        active_num = expert_idx.numel()
     return _ROUTING_V2.get_prepared().function(
         x,
         expert_idx,

@@ -48,7 +48,7 @@ def _metadata() -> SimpleNamespace:
 
 
 @pytest.fixture
-def runner(monkeypatch: pytest.MonkeyPatch) -> DecodeAclGraphRunner:
+def runner(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> DecodeAclGraphRunner:
     backend = SimpleNamespace(
         page_size=4,
         is_mla=False,
@@ -58,7 +58,7 @@ def runner(monkeypatch: pytest.MonkeyPatch) -> DecodeAclGraphRunner:
         nn.Identity(),
         backend,
         torch.device("cpu"),
-        max_batch=8,
+        max_batch=getattr(request, "param", 8),
         max_model_len=8,
     )
     runner._stream = Mock()
@@ -497,11 +497,9 @@ def test_metadata_reuse_preserves_dp_capture_and_replay_coordination(
     assert reduce.call_count == 4
 
 
-@pytest.mark.parametrize("query_width", [1, 4])
+@pytest.mark.parametrize(("runner", "query_width"), [(4, 1), (16, 4)], indirect=["runner"])
 def test_uniform_decode_replays_with_request_aligned_kv_pages(runner: DecodeAclGraphRunner, query_width: int) -> None:
     runner.num_decode_tokens_per_req = query_width
-    runner.max_batch = 4 * query_width
-    runner._serial_buffers = type(runner._serial_buffers)(runner.max_batch)
     for requests in (3, 4, 3):
         tokens = torch.arange(requests * query_width, dtype=torch.int32)
         metadata = _metadata()

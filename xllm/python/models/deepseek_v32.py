@@ -649,8 +649,10 @@ class W8A8DynamicLinear(nn.Module):
 
 
 def _swiglu_with_clamp(x: torch.Tensor, limit: float) -> torch.Tensor:
-    gate, up = x.chunk(2, dim=-1)
     if 0.0 < limit < 1_000_000.0:
+        if x.device.type == "npu":
+            return kernels.clipped_swiglu(x, limit).to(x.dtype)
+        gate, up = x.chunk(2, dim=-1)
         gate = gate.float().clamp_max(limit)
         up = up.float().clamp(min=-limit, max=limit)
         return (torch.nn.functional.silu(gate) * up).to(x.dtype)
@@ -1282,7 +1284,7 @@ class DeepseekV3Indexer(nn.Module):
         cos = cos.view(-1, self.rope_dim)
         sin = sin.view(-1, self.rope_dim)
         rope_input = value.unsqueeze(1) if value.ndim == 2 else value
-        kernels.npu_inplace_partial_rotary_mul(rope_input, cos, sin, 0, self.rope_dim)
+        kernels.npu_inplace_partial_rotary_mul(rope_input, cos, sin, 0)
         return value
 
     def refresh_key_cache(
@@ -1865,7 +1867,6 @@ class DeepseekV3MoE(nn.Module):
                 self.experts_w2,
                 self.experts_w13_scale,
                 self.experts_w2_scale_compute,
-                self.topk,
             )
             current_stream.wait_event(shared_done_event)
         else:
@@ -1911,7 +1912,7 @@ class DeepseekV3MoE(nn.Module):
         current_stream.wait_stream(gate_stream)
         before_dispatch_event.record(current_stream)
         sorted_hidden_i8, expanded_row_idx, group_list, pt_scale = kernels.moe_token_dispatch(
-            hidden, topk_ids, self.topk, self.num_experts
+            hidden, topk_ids, self.num_experts
         )
         act_i8, act_pt = kernels.moe_gmm1(
             sorted_hidden_i8,

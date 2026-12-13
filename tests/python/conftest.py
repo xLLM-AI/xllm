@@ -119,7 +119,6 @@ def _grouped_moe_bf16_reference(
     w2: torch.Tensor,
     num_total_experts: int,
     start_expert_id: int,
-    num_experts_per_rank: int,
     swiglu_limit: float = 0.0,
     router_weight_before_down: bool = False,
 ) -> torch.Tensor:
@@ -131,7 +130,7 @@ def _grouped_moe_bf16_reference(
     down_w = w2.transpose(1, 2).contiguous()
     out_dtype = torch.float32 if router_weight_before_down else dtype
     output = torch.zeros(hidden_states.shape[0], w2.shape[-1], dtype=out_dtype, device=hidden_states.device)
-    for slot in range(num_experts_per_rank):
+    for slot in range(w13.shape[0]):
         rows, slots = (topk_ids == start_expert_id + slot).nonzero(as_tuple=True)
         if rows.numel() == 0:
             continue

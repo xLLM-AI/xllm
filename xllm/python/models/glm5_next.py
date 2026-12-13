@@ -616,16 +616,6 @@ _CP_MERGED_POSITIONS_KEY = (__name__, "cp_merged_positions")
 _CP_ATTENTION_MASK_KEY = (__name__, "cp_attention_mask")
 
 
-def _kpool_valid_rows(attention_mask: torch.Tensor, slot_mapping: torch.Tensor) -> torch.Tensor:
-    """Exclude padding and speculative placeholder rows from KPool updates."""
-    if slot_mapping.numel() != attention_mask.numel():
-        raise RuntimeError(
-            "kPool slot mapping must contain one entry per token row: "
-            f"slots={slot_mapping.numel()}, rows={attention_mask.numel()}"
-        )
-    return attention_mask.to(torch.bool) & (slot_mapping.reshape(attention_mask.shape) > 0)
-
-
 # ---------------------------------------------------------------------------
 # kPool DSA indexer (assembled from small ops, faithful to transformers)
 # ---------------------------------------------------------------------------
@@ -1031,7 +1021,12 @@ class Glm5NextIndexer(nn.Module):
                     raise RuntimeError("compressed kPool requires linear-state read/write indices")
                 kpool_tail_read_indices = kpool.tail_read_indices
                 kpool_tail_write_indices = kpool.tail_write_indices
-                kpool_valid_rows = _kpool_valid_rows(attention_mask, ctx.slot_mapping)
+                if ctx.slot_mapping.numel() != attention_mask.numel():
+                    raise RuntimeError(
+                        "kPool slot mapping must contain one entry per token row: "
+                        f"slots={ctx.slot_mapping.numel()}, rows={attention_mask.numel()}"
+                    )
+                kpool_valid_rows = attention_mask.to(torch.bool) & (ctx.slot_mapping.reshape(attention_mask.shape) > 0)
                 triton_query_len = _compact_kpool_triton_query_len(q_lens, self.index_kpool)
                 # Decode/spec-verify resolves read/write to the same tensor. A
                 # distinct prefix-restore destination needs the torch path's
@@ -1907,7 +1902,6 @@ class Glm5NextMoE(nn.Module):
             self.experts_w2_scale,
             num_total_experts=self.num_experts,
             start_expert_id=self.local_expert_start,
-            num_experts_per_rank=self.num_local_experts,
             swiglu_limit=self.cfg.swiglu_limit,
         )
         out = (out * self.routed_scaling).float()

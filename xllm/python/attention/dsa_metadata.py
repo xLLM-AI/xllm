@@ -89,6 +89,7 @@ class DsaMetadata:
     c128_cos: torch.Tensor | None = None
     c128_sin: torch.Tensor | None = None
     input_rope_by_ratio: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+    inverse_input_sin_by_ratio: dict[int, torch.Tensor] = field(default_factory=dict[int, torch.Tensor])
 
     # block_tables / slot_mappings: [n_layers][n_caches_per_layer]; caches in the
     # same group share the same underlying tensor (no copy).
@@ -113,10 +114,13 @@ class DsaMetadata:
     # Tensor fields above may be views into this buffer, matching C++
     # DSAMetadata::packed_metadata_buffer.
     packed_metadata_buffer: torch.Tensor | None = None
+    packed_metadata_layout: tuple[torch.Size, ...] = ()
 
     is_acl_graph: bool = False
 
     graph_token_capacity: int = 0
+
+    swa_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None
 
     # Per-forward DeepSeek-V4 context-parallel state. This is the Python
     # counterpart of DSAMetadata::v4_cp_context; it is populated only for

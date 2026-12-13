@@ -22,52 +22,7 @@ import torch
 import torch.nn as nn
 
 from xllm.python.attention.dsa_metadata import build_cache_specs
-from xllm.python.model_executor.runners.decode_acl_graph import (
-    DecodeAclGraphPreparation,
-    DecodeAclGraphRunner,
-)
-
-
-def test_linear_verify_state_pads_accepted_counts_and_indices_for_bucket_tail() -> None:
-    counts = (3, 1)
-    entry = SimpleNamespace(
-        static_metadata=SimpleNamespace(
-            max_query_len=4,
-            linear_state_indices=torch.full((5,), 7, dtype=torch.int32),
-            num_accepted_tokens=torch.full((5,), 5, dtype=torch.int32),
-            num_accepted_tokens_host_values=(9, 9),
-        ),
-    )
-    DecodeAclGraphRunner._fill_linear_verify_state(
-        entry,
-        SimpleNamespace(
-            num_accepted_tokens=torch.tensor(counts, dtype=torch.int32),
-            num_accepted_tokens_host_values=tuple(counts),
-            linear_state_indices=torch.tensor([5, 9], dtype=torch.int32),
-        ),
-    )
-    assert entry.static_metadata.linear_state_indices.tolist() == [5, 9, 0, 0, 0]
-    assert entry.static_metadata.num_accepted_tokens.tolist() == [*counts, 1, 1, 1]
-    assert entry.static_metadata.num_accepted_tokens_host_values == (*counts, 1, 1, 1)
-
-
-def test_linear_verify_state_requires_sequence_scoped_accepted_counts() -> None:
-    entry = SimpleNamespace(
-        static_metadata=SimpleNamespace(
-            max_query_len=4,
-            linear_state_indices=torch.zeros(5, dtype=torch.int32),
-            num_accepted_tokens=torch.zeros(5, dtype=torch.int32),
-            num_accepted_tokens_host_values=(),
-        ),
-    )
-    with pytest.raises(ValueError, match="sequence-scoped"):
-        DecodeAclGraphRunner._fill_linear_verify_state(
-            entry,
-            SimpleNamespace(
-                num_accepted_tokens=torch.ones(3, dtype=torch.int32),
-                linear_state_indices=torch.tensor([5, 9], dtype=torch.int32),
-            ),
-        )
+from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
 
 
 def _dsa_metadata(tables: tuple = (), *, dummy: bool = True) -> SimpleNamespace:
@@ -125,21 +80,20 @@ def test_empty_dp_shard_normalized_entry_fills_and_keeps_table_zero() -> None:
     runner = _dsa_runner()
     input_ids = torch.tensor([1], dtype=torch.int32)
     positions = torch.zeros_like(input_ids)
-    metadata = runner._normalize_dsa_metadata(_dsa_metadata())
-
-    decode_metadata = runner._decode_metadata(metadata)
-    entry = runner._allocate_entry(
-        input_ids, DecodeAclGraphPreparation(metadata, 4, padded_num_requests=4, decode_metadata=decode_metadata)
-    )
+    metadata = _dsa_metadata()
+    metadata.dp_execution_token_counts = (4, 1)
+    preparation = runner.prepare_execution(input_ids, metadata)
+    assert preparation is not None
+    entry = runner._allocate_entry(input_ids, preparation)
     entry.static_metadata.new_cache_slots_host_values = [99]
     with patch("xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", create=True):
         runner._fill_entry(
             entry,
             input_ids,
             positions,
-            metadata,
+            preparation.metadata,
             input_embedding=None,
-            decode_metadata=decode_metadata,
+            decode_metadata=preparation.decode_metadata,
         )
 
     assert entry.static_metadata.new_cache_slots_host_values == []
@@ -200,8 +154,8 @@ def test_non_dsa_rank_still_requires_a_flat_slot_source(has_manager_tables: bool
         max_model_len=8,
     )
     metadata = _dsa_metadata(dummy=False)
-    metadata.multi_block_tables = (torch.ones((1, 1), dtype=torch.int32),) if has_manager_tables else ()
+    metadata.block_table = torch.ones((1, 1), dtype=torch.int32)
+    metadata.multi_block_tables = (metadata.block_table,) if has_manager_tables else ()
     metadata.new_cache_slots_host_values = []
 
-    with pytest.raises(RuntimeError, match="one scheduler cache slot per token"):
-        runner._effective_slot_mapping(metadata, 1, torch.device("cpu"))
+    assert runner.prepare_execution(torch.ones(1, dtype=torch.int32), metadata) is None
