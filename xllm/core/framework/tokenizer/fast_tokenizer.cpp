@@ -156,13 +156,16 @@ std::string decode_byte_level_piece(std::string_view token) {
 }  // namespace
 
 FastTokenizer::FastTokenizer(const TokenizerArgs& tokenizer_args,
-                             FastTokenizerBackend backend)
+                             std::optional<FastTokenizerBackend> backend)
     : tokenizer_args_(tokenizer_args),
       byte_level_decoder_(has_byte_level_decoder(tokenizer_args.vocab_file())) {
-  handle_ =
-      tokenizers_new_from_path_with_options(tokenizer_args.vocab_file().c_str(),
-                                            static_cast<int32_t>(backend),
-                                            /*keep_json_settings=*/false);
+  const char* path = tokenizer_args.vocab_file().c_str();
+  handle_ = backend.has_value()
+                ? tokenizers_new_from_path_with_backend(
+                      path,
+                      static_cast<int32_t>(*backend),
+                      /*keep_json_settings=*/false)
+                : tokenizers_new_from_path(path, /*keep_json_settings=*/false);
   CHECK(handle_ != nullptr)
       << "Failed to load tokenizer from file: " << tokenizer_args.vocab_file();
 

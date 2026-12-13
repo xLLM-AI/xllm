@@ -19,17 +19,11 @@ limitations under the License.
 
 namespace xllm {
 
-// These values cross the Rust tokenizer ABI. AUTO is resolved at load time.
-enum class FastTokenizerBackend : int32_t { HF = 0, FASTOKENS = 1, AUTO = 2 };
+// These values cross the Rust tokenizer ABI.
+enum class FastTokenizerBackend : int32_t { HF = 0, FASTOKENS = 1 };
 
 inline const char* fast_tokenizer_backend_name(FastTokenizerBackend backend) {
-  if (backend == FastTokenizerBackend::HF) {
-    return "hf";
-  }
-  if (backend == FastTokenizerBackend::FASTOKENS) {
-    return "fastokens";
-  }
-  return "auto";
+  return backend == FastTokenizerBackend::HF ? "hf" : "fastokens";
 }
 
 }  // namespace xllm

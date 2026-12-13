@@ -18,6 +18,8 @@ limitations under the License.
 
 #include <tokenizers.h>
 
+#include <optional>
+
 #include "core/framework/tokenizer/fast_tokenizer_backend.h"
 #include "tokenizer/tokenizer.h"
 
@@ -27,7 +29,7 @@ class FastTokenizer : public Tokenizer {
  public:
   explicit FastTokenizer(
       std::string tokenizer_json_path,
-      xllm::FastTokenizerBackend backend = xllm::FastTokenizerBackend::AUTO);
+      std::optional<xllm::FastTokenizerBackend> backend = std::nullopt);
 
   ~FastTokenizer() override;
 

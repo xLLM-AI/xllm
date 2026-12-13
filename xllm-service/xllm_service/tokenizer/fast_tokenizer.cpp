@@ -22,11 +22,15 @@ limitations under the License.
 namespace xllm_service {
 
 FastTokenizer::FastTokenizer(std::string tokenizer_json_path,
-                             xllm::FastTokenizerBackend backend)
+                             std::optional<xllm::FastTokenizerBackend> backend)
     : tokenizer_json_path_(std::move(tokenizer_json_path)) {
-  handle_ = tokenizers_new_from_path_with_options(tokenizer_json_path_.c_str(),
-                                                  static_cast<int32_t>(backend),
-                                                  /*keep_json_settings=*/true);
+  const char* path = tokenizer_json_path_.c_str();
+  handle_ = backend.has_value()
+                ? tokenizers_new_from_path_with_backend(
+                      path,
+                      static_cast<int32_t>(*backend),
+                      /*keep_json_settings=*/true)
+                : tokenizers_new_from_path(path, /*keep_json_settings=*/true);
   CHECK(handle_ != nullptr)
       << "Failed to load tokenizer from file: " << tokenizer_json_path_;
   backend_ =

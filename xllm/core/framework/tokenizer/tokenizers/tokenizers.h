@@ -17,13 +17,16 @@ typedef struct {
   size_t len;
 } TokenizerEncodeResult;
 
-// Set keep_json_settings to preserve the export's padding and truncation.
-TokenizerHandle tokenizers_new_from_path_with_options(
+// Try Fastokens, then HF. The gateway preserves the exported JSON settings.
+TokenizerHandle tokenizers_new_from_path(const char* path,
+                                         int32_t keep_json_settings);
+
+// Load a specific implementation without fallback for clones and comparisons.
+TokenizerHandle tokenizers_new_from_path_with_backend(
     const char* path,
-    int32_t requested_backend,
+    int32_t backend,
     int32_t keep_json_settings);
 
-// Returns the resolved backend (HF or Fastokens), never AUTO.
 int32_t tokenizers_get_backend(TokenizerHandle handle);
 
 // Returns 1 on success or 0 on error, with an empty result.

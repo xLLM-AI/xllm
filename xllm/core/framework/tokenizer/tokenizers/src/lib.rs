@@ -7,7 +7,6 @@ use tokenizers::{Result, Tokenizer};
 // Keep in sync with FastTokenizerBackend in core/framework/tokenizer/fast_tokenizer_backend.h.
 const HF: i32 = 0;
 const FASTOKENS: i32 = 1;
-const AUTO: i32 = 2;
 
 enum Backend {
     Hf(Tokenizer),
@@ -15,19 +14,19 @@ enum Backend {
 }
 
 impl Backend {
-    fn load(path: &CStr, requested: i32, keep_json_settings: bool) -> Result<Self> {
+    fn load(path: &CStr, requested: Option<i32>, keep_json_settings: bool) -> Result<Self> {
         let bytes = fs::read(path.to_str()?)?;
         match requested {
-            HF => {}
-            FASTOKENS => return Self::load_fastokens(&bytes, keep_json_settings),
-            AUTO => match Self::load_fastokens(&bytes, keep_json_settings) {
+            Some(HF) => {}
+            Some(FASTOKENS) => return Self::load_fastokens(&bytes, keep_json_settings),
+            Some(_) => return Err("Invalid fast tokenizer backend".into()),
+            None => match Self::load_fastokens(&bytes, keep_json_settings) {
                 Ok(backend) => return Ok(backend),
                 Err(error) => eprintln!(
                     "Fastokens cannot load {:?}: {}. Falling back to HF.",
                     path, error
                 ),
             },
-            _ => return Err("Invalid fast tokenizer backend".into()),
         }
 
         // The engine owns padding and truncation. The gateway honors both
@@ -110,9 +109,25 @@ unsafe fn input_slice<'a, T>(data: *const T, len: usize) -> &'a [T] {
 }
 
 #[no_mangle]
-extern "C" fn tokenizers_new_from_path_with_options(
+extern "C" fn tokenizers_new_from_path(
     path: *const c_char,
-    requested: i32,
+    keep_json_settings: i32,
+) -> *mut TokenizerWrapper {
+    new_from_path(path, None, keep_json_settings)
+}
+
+#[no_mangle]
+extern "C" fn tokenizers_new_from_path_with_backend(
+    path: *const c_char,
+    backend: i32,
+    keep_json_settings: i32,
+) -> *mut TokenizerWrapper {
+    new_from_path(path, Some(backend), keep_json_settings)
+}
+
+fn new_from_path(
+    path: *const c_char,
+    requested: Option<i32>,
     keep_json_settings: i32,
 ) -> *mut TokenizerWrapper {
     let path = unsafe { CStr::from_ptr(path) };

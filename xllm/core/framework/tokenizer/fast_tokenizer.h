@@ -29,7 +29,7 @@ class FastTokenizer : public Tokenizer {
  public:
   explicit FastTokenizer(
       const TokenizerArgs& tokenizer_args,
-      FastTokenizerBackend backend = FastTokenizerBackend::AUTO);
+      std::optional<FastTokenizerBackend> backend = std::nullopt);
 
   ~FastTokenizer() override;
 

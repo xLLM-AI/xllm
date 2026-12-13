@@ -761,6 +761,11 @@ TEST_F(FastTokenizerTest, FastokensMatchesHfThroughProxyAndClone) {
   args.add_eos_token(true).eos_token("<|eos|>");
   FastTokenizer hf(args, FastTokenizerBackend::HF);
   ASSERT_EQ(hf.backend(), FastTokenizerBackend::HF);
+  // A fresh selection on this compatible BPE file would switch to Fastokens.
+  auto hf_clone = hf.clone();
+  const auto* cloned_hf = dynamic_cast<const FastTokenizer*>(hf_clone.get());
+  ASSERT_NE(cloned_hf, nullptr);
+  EXPECT_EQ(cloned_hf->backend(), FastTokenizerBackend::HF);
   auto proxy = TokenizerFactory::create_tokenizer(test_dir_.string(), args);
   auto tokenizer = proxy->clone();
   EXPECT_FALSE(tokenizer->parallel_batch_encode_enabled());
