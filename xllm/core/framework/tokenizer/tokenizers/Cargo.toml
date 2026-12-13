@@ -12,3 +12,4 @@ tokenizers = { version = "0.21.0", default-features = false, features = ["onig"]
 unicode-segmentation = "=1.11.0"
 fastokens = { version = "=0.3.6", default-features = false }
 serde_json = "1"
+simdutf8 = "0.1.5"

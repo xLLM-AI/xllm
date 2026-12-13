@@ -1,7 +1,7 @@
 // copied from https://github.com/mlc-ai/tokenizers-cpp/blob/v0.1.1/rust/src/lib.rs
 
 use std::ffi::{c_char, CStr};
-use std::{fs, ptr, slice, str};
+use std::{fs, ptr, slice};
 use tokenizers::{Result, Tokenizer};
 
 // Keep in sync with FastTokenizerImpl in core/framework/tokenizer/fast_tokenizer_impl.h.
@@ -54,7 +54,7 @@ impl TokenizerImpl {
     }
 
     fn encode(&self, input: &[u8], add_special_tokens: bool) -> Result<Vec<u32>> {
-        let text = str::from_utf8(input)?;
+        let text = simdutf8::compat::from_utf8(input)?;
         match self {
             Self::Hf(t) => Ok(t.encode(text, add_special_tokens)?.get_ids().to_vec()),
             Self::Fastokens(t) => Ok(t.encode_with_special_tokens(text, add_special_tokens)?),
@@ -201,7 +201,7 @@ extern "C" fn tokenizers_encode_batch(
         let mut texts = Vec::with_capacity(num_seqs);
         for i in 0..num_seqs {
             let input = input_slice(*input_cstr.add(i), *input_len.add(i));
-            let Ok(text) = str::from_utf8(input) else {
+            let Ok(text) = simdutf8::compat::from_utf8(input) else {
                 return 0;
             };
             texts.push(text);
