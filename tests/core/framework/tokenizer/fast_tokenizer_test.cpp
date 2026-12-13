@@ -717,6 +717,35 @@ TEST_F(FastTokenizerTest, HfBatchStopsAtInvalidUtf8) {
   EXPECT_EQ(ids, (std::vector<std::vector<int32_t>>{{2}}));
 }
 
+TEST_F(FastTokenizerTest, ValidatesUtf8AcrossBlockBoundaries) {
+  TokenizerArgs args;
+  args.vocab_file(CreateByteLevelTokenizerJson(tokenizer_json_path_.string()));
+  // Start the multibyte sequence at the last byte of a 64-byte block.
+  const std::string prefix(63, '{');
+  const std::string valid = prefix + "é";
+  const std::string malformed = prefix + "\xc3}";
+  const std::string truncated = prefix + "\xe4\xb8";
+  std::vector<int32_t> expected(63, 0);
+  expected.insert(expected.end(), {7, 8});
+
+  for (const auto impl :
+       {FastTokenizerImpl::FASTOKENS, FastTokenizerImpl::HF}) {
+    FastTokenizer tokenizer(args, impl);
+    std::vector<int32_t> ids;
+    ASSERT_TRUE(tokenizer.encode(valid, &ids));
+    EXPECT_EQ(ids, expected);
+    EXPECT_FALSE(tokenizer.encode(malformed, &ids));
+    EXPECT_TRUE(ids.empty());
+
+    std::vector<std::vector<int32_t>> batch;
+    EXPECT_FALSE(tokenizer.batch_encode({valid, truncated, "{}"}, &batch));
+    ASSERT_EQ(batch.size(), 1);
+    EXPECT_EQ(batch.front(), expected);
+    ASSERT_TRUE(tokenizer.batch_encode({valid}, &batch));
+    EXPECT_EQ(batch, (std::vector<std::vector<int32_t>>{expected}));
+  }
+}
+
 TEST_F(FastTokenizerTest, AutoFallsBackToHfForWordPiece) {
   std::ofstream(tokenizer_json_path_) << R"({
     "version":"1.0",
