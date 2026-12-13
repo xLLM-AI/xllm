@@ -16,8 +16,11 @@ limitations under the License.
 #pragma once
 
 #include <string>
+#include <string_view>
 
 namespace xllm {
+
+bool use_flashinfer_head_padding(std::string_view model_impl);
 
 // Whether NPU KV cache should use FRACTAL_NZ layout for a model type.
 bool use_npu_nz_kv_cache_layout(const std::string& model_type,
