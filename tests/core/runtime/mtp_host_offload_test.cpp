@@ -334,13 +334,12 @@ TEST(SpeculativeDraftKVCacheShapeTest, ReusesGroupedTargetPoolCounts) {
   const KVCacheShape target_shape(
       target_capacity, target_model_args, /*world_size=*/8);
 
-  const KVCacheShape draft_shape =
-      build_speculative_draft_kv_cache_shape(target_shape,
-                                             KVCacheCapacity(),
-                                             draft_model_args,
-                                             kBlockSize,
-                                             /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"auto");
+  const KVCacheShape draft_shape = build_speculative_draft_kv_cache_shape(
+      target_shape,
+      KVCacheCapacity(),
+      draft_model_args,
+      runtime::Options().block_size(kBlockSize),
+      /*draft_world_size=*/1);
 
   EXPECT_TRUE(draft_shape.has_grouped_cache_layout());
   EXPECT_EQ(draft_shape.key_cache_shape(), (std::vector<int64_t>{2, 3, 5}));
@@ -698,13 +697,14 @@ TEST(SpeculativeDraftKVCacheShapeTest,
   ModelArgs draft_args = target_args;
   draft_args.model_type("glm_moe_dsa_mtp");
 
-  const KVCacheShape draft_shape =
-      build_speculative_draft_kv_cache_shape(target_shape,
-                                             KVCacheCapacity(),
-                                             draft_args,
-                                             kMtpTestBlockSize,
-                                             /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"int8");
+  const KVCacheShape draft_shape = build_speculative_draft_kv_cache_shape(
+      target_shape,
+      KVCacheCapacity(),
+      draft_args,
+      runtime::Options()
+          .block_size(kMtpTestBlockSize)
+          .kv_cache_dtype(/*value=*/"int8"),
+      /*draft_world_size=*/1);
   ASSERT_TRUE(draft_shape.has_key_cache_shape());
   EXPECT_EQ(draft_shape.key_cache_shape(), target_shape.key_cache_shape());
   ASSERT_TRUE(draft_shape.has_value_cache_shape());
@@ -728,13 +728,12 @@ TEST(SpeculativeDraftKVCacheShapeTest, KeepsBf16LayoutWhenKvCacheDtypeIsAuto) {
   ModelArgs draft_args = target_args;
   draft_args.model_type("glm_moe_dsa_mtp");
 
-  const KVCacheShape draft_shape =
-      build_speculative_draft_kv_cache_shape(target_shape,
-                                             KVCacheCapacity(),
-                                             draft_args,
-                                             kMtpTestBlockSize,
-                                             /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"auto");
+  const KVCacheShape draft_shape = build_speculative_draft_kv_cache_shape(
+      target_shape,
+      KVCacheCapacity(),
+      draft_args,
+      runtime::Options().block_size(kMtpTestBlockSize),
+      /*draft_world_size=*/1);
   ASSERT_TRUE(draft_shape.has_key_cache_shape());
   EXPECT_EQ(draft_shape.key_cache_shape(), target_shape.key_cache_shape());
   EXPECT_EQ(draft_shape.key_cache_shape().back(), kMtpTestKvLoraRank);

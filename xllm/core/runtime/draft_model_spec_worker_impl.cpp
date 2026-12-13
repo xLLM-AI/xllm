@@ -278,9 +278,8 @@ KVCacheShape DraftModelSpecWorkerImpl::draft_kv_cache_shape(
       target_kv_cache_shape,
       draft_capacity,
       draft_impl_->context_.get_model_args(),
-      options_.block_size(),
-      draft_world_size,
-      options_.kv_cache_dtype());
+      draft_impl_->options(),
+      draft_world_size);
 }
 
 std::tuple<int64_t, int64_t>

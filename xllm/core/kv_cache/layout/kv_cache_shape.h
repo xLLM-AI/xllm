@@ -28,10 +28,17 @@ limitations under the License.
 
 namespace xllm {
 
+namespace runtime {
+class Options;
+}  // namespace runtime
+
 namespace proto {
 class StoreKeyLayout;
 class KVCacheShape;
 }  // namespace proto
+
+void pad_kv_cache_for_flashinfer(const runtime::Options& options,
+                                 ModelCacheLayout& layout);
 
 class KVCacheShape final {
  public:
@@ -114,8 +121,7 @@ KVCacheShape build_speculative_draft_kv_cache_shape(
     const KVCacheShape& target_kv_cache_shape,
     KVCacheCapacity draft_capacity,
     const ModelArgs& draft_model_args,
-    int64_t block_size,
-    int64_t draft_world_size,
-    const std::string& kv_cache_dtype);
+    const runtime::Options& draft_options,
+    int64_t draft_world_size);
 
 }  // namespace xllm

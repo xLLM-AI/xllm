@@ -522,6 +522,19 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
   }
 }
 
+void ModelCacheLayout::pad_full_kv_heads_for_flashinfer() {
+  // FlashInfer FA2 verification needs 128-wide storage for 96-wide heads.
+  constexpr int64_t kLogicalHeadDim = 96;
+  constexpr int64_t kPaddedHeadDim = 128;
+  if (grouped_cache_ || tensor_layout_context_.enable_mla ||
+      key_block_shape_.back() != kLogicalHeadDim) {
+    return;
+  }
+  slot_size_ = slot_size_ / kLogicalHeadDim * kPaddedHeadDim;
+  key_block_shape_.back() = kPaddedHeadDim;
+  value_block_shape_->back() = kPaddedHeadDim;
+}
+
 void ModelCacheLayout::initialize_storage_geometry(const ModelArgs& args) {
   tensor_layout_context_.linear_ssm_checkpoint_stride =
       linear_ssm_checkpoint_stride_;
@@ -556,7 +569,7 @@ void ModelCacheLayout::initialize_storage_geometry(const ModelArgs& args) {
       }
     }
   } else {
-    key_block_shape_ = {block_size_, n_local_kv_heads_, args.head_dim()};
+    key_block_shape_ = {block_size_, n_local_kv_heads_, head_dim_};
     value_block_shape_ = key_block_shape_;
   }
   if (enable_indexer_cache_) {
@@ -651,7 +664,7 @@ void ModelCacheLayout::initialize_costs(const ModelArgs& args,
       }
     }
   } else {
-    slot_size_ = 2 * cache_dtype_size * args.head_dim() * n_local_kv_heads_;
+    slot_size_ = 2 * cache_dtype_size * head_dim_ * n_local_kv_heads_;
   }
   if (enable_kv_cache_quant_ && !enable_mla_kv_cache_quant_) {
     scale_slot_size_ = args.enable_mla()

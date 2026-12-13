@@ -52,7 +52,9 @@ ModelCacheLayout create_worker_cache_layout(const ModelArgs& model_args,
   if (cache_shape.has_kpool_tail_shape()) {
     layout_options.kpool_tail_len = cache_shape.kpool_tail_shape()[2];
   }
-  return ModelCacheLayout::for_storage(model_args, layout_options);
+  auto layout = ModelCacheLayout::for_storage(model_args, layout_options);
+  pad_kv_cache_for_flashinfer(options, layout);
+  return layout;
 }
 
 }  // namespace xllm
