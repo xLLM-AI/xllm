@@ -577,6 +577,7 @@ class W8A8DynamicLinear(nn.Module):
         self.in_features = in_features
         self.out_features = out_features
         self.transpose_weight_after_loading = transpose_weight_after_loading
+        self.register_parameter("bias", None)
         self._weight_is_transposed = False
         self.weight = nn.Parameter(
             torch.empty(out_features, in_features, dtype=torch.int8, device=device),

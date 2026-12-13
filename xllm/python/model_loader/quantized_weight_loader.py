@@ -23,6 +23,27 @@ from pathlib import Path
 import torch
 
 from .model_weight_loader import ModelWeightLoader
+from .scoped_weight_loader import ScopedWeightLoader
+
+
+def read_symmetric_w8a8_projection(weights: ScopedWeightLoader, name: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read ModelSlim dynamic INT8 weights and a flat scale per output channel."""
+    if weights.has(f"{name}.deq_scale"):
+        raise ValueError(f"{name} does not support static W8A8")
+    weight = weights.get_tensor(f"{name}.weight")
+    if weight.ndim != 2 or weight.dtype != torch.int8:
+        raise TypeError(f"{name} W8A8_DYNAMIC checkpoint weight must be a 2D int8 tensor")
+    channels = weight.shape[0]
+    scale = weights.get_tensor(f"{name}.weight_scale")
+    offset = weights.get_tensor(f"{name}.weight_offset")
+    for suffix, tensor in (("weight_scale", scale), ("weight_offset", offset)):
+        if not tensor.is_floating_point():
+            raise TypeError(f"{name}.{suffix} must be floating-point")
+        if tensor.shape not in ((channels,), (channels, 1)):
+            raise ValueError(f"{name}.{suffix} must have shape [{channels}] or [{channels}, 1]")
+    if offset.any():
+        raise ValueError(f"{name} W8A8_DYNAMIC checkpoint requires zero weight_offset")
+    return weight, scale.flatten()
 
 
 def load_kv_cache_scales(model_path: str | Path) -> tuple[float, float]:

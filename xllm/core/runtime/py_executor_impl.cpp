@@ -213,7 +213,8 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
                                const runtime::Options& options)
     : py_causal_lm_(dynamic_cast<PyCausalLM*>(model)),
       device_(device),
-      enable_mla_(args.enable_mla()) {
+      enable_mla_(args.enable_mla()),
+      requires_paged_prefill_(!args.indexer_enabled_layers().empty()) {
   CHECK(py_causal_lm_ != nullptr) << "PyExecutorImpl requires PyCausalLM";
   if (options.backend() == "vlm" && options.max_encoder_cache_size() > 0) {
     encoder_cache_ = std::make_unique<EncoderCache>(
@@ -234,6 +235,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
       py::module_::import("xllm.python.model_executor.executor");
   py::dict executor_config =
       py_causal_lm_->model_config().attr(/*key=*/"copy")();
+  executor_config["backend"] = options.backend();
   executor_config["kv_cache_dtype"] = options.kv_cache_dtype();
   executor_config["enable_mega_moe"] = py_causal_lm_->has_mega_moe();
   executor_config["enable_graph"] = options.enable_graph();
@@ -389,6 +391,10 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
 
   const std::shared_ptr<layer::AttentionMetadata> attn_metadata =
       claim_attn_metadata(params);
+  if (requires_paged_prefill_ && attn_metadata->is_prefill() &&
+      !attn_metadata->block_table.defined()) {
+    attn_metadata->block_table = params.attention.device.block_tables;
+  }
   const auto& kv_load_synchronizer =
       params.parallel.layer_wise_load_synchronizer;
   const bool layerwise_kv_load =

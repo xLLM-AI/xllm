@@ -84,6 +84,7 @@ def initialize_runtime() -> None:
 
         from scripts.logger import logger
 
+        has_tilelang = find_spec("tilelang") is not None
         prepared = xllm_kernel.initialize(
             device="npu",
             operations=(
@@ -162,7 +163,12 @@ def initialize_runtime() -> None:
                         "fused_gdn_gating",
                         "causal_conv1d_decode",
                     )
-                    if find_spec("tilelang") is not None
+                    if has_tilelang
+                    else ()
+                ),
+                *(
+                    ("minimax_m3_sparse_attention",)
+                    if has_tilelang and current_platform.get_ascend_soc_generation() == "a3"
                     else ()
                 ),
                 "fused_attention",

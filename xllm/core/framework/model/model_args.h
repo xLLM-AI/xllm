@@ -311,6 +311,8 @@ class IndexerArgs final {
   PROPERTY(int32_t, index_skip_topk_offset) = 0;
   PROPERTY(bool, index_share_for_mtp_iteration) = false;
   PROPERTY(std::vector<std::string>, indexer_types) = {};
+  // Optional per-layer indexer presence for models mixing dense and sparse GQA.
+  PROPERTY(std::vector<int32_t>, indexer_enabled_layers) = {};
 };
 
 // DeepSeek-V4 low-rank attention, routing, and hashing geometry.
@@ -791,6 +793,7 @@ struct ModelArgs {
   FORWARD_PROPERTY(int32_t, index_skip_topk_offset, indexer_args);
   FORWARD_PROPERTY(bool, index_share_for_mtp_iteration, indexer_args);
   FORWARD_PROPERTY(std::vector<std::string>, indexer_types, indexer_args);
+  FORWARD_PROPERTY(std::vector<int32_t>, indexer_enabled_layers, indexer_args);
 
   PROPERTY(DeepseekV4Args, deepseek_v4_args);
 

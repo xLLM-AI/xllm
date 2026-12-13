@@ -72,6 +72,32 @@ class MultimodalEmbeddings:
     deepstack_input_embeds: tuple[torch.Tensor, ...] | None = None
 
 
+def merge_visual_embeddings(
+    input_ids: torch.Tensor,
+    embed_tokens: nn.Module,
+    hidden_size: int,
+    modalities: Sequence[tuple[torch.Tensor | None, int]],
+) -> MultimodalEmbeddings:
+    """Match per-chunk features to distinct image and video placeholder IDs."""
+    visual_rows = []
+    for embeds, token_id in modalities:
+        if embeds is None:
+            continue
+        indices = (input_ids == token_id).nonzero().flatten()
+        expected_shape = (indices.numel(), hidden_size)
+        if tuple(embeds.shape) != expected_shape:
+            raise ValueError(f"visual embedding shape {tuple(embeds.shape)} does not match {expected_shape}")
+        if expected_shape[0] == 0:
+            continue
+        visual_rows.append((embeds, indices))
+
+    inputs_embeds = embed_tokens(input_ids)
+    for embeds, indices in visual_rows:
+        # Copy whole token rows; elementwise masked_scatter uses AI CPU on Ascend.
+        inputs_embeds.index_copy_(0, indices, embeds.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype))
+    return MultimodalEmbeddings(inputs_embeds)
+
+
 class PyModelBase(nn.Module):
     """Base class for causal LMs the C++ ``PyCausalLM`` bridge drives.
 

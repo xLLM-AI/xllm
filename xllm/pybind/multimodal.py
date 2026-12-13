@@ -50,6 +50,32 @@ def initialize_image_processor(model: str) -> None:
     __cache_image_processor(model, trust_remote_code=True)
 
 
+@lru_cache(maxsize=1)
+def _minimax_m3_video_processor() -> Any:
+    from transformers.models.minimax_m3_vl.video_processing_minimax_m3_vl import MiniMaxM3VLVideoProcessor
+
+    return MiniMaxM3VLVideoProcessor()
+
+
+def preprocess_minimax_m3_video(video: torch.Tensor, fps: float) -> tuple[torch.Tensor, torch.Tensor, list[float]]:
+    """Keep one xLLM media item per clip, with timestamps at temporal patch starts."""
+    from transformers.video_utils import VideoMetadata
+
+    processor = _minimax_m3_video_processor()
+    data = processor(
+        videos=[video],
+        video_metadata=[VideoMetadata(total_num_frames=video.shape[0], fps=fps)],
+        do_sample_frames=True,
+        # MiniMaxM3Vision splits attention segments after the per-clip cache lookup.
+        vision_segment_max_frames=None,
+        return_metadata=True,
+        return_tensors="pt",
+    )
+    indices = data["video_metadata"][0].frames_indices
+    timestamps = [float(frame) / fps for frame in indices[:: processor.temporal_patch_size]]
+    return data["pixel_values_videos"], data["video_grid_thw"], timestamps
+
+
 def try_cat_feature(item):
     if isinstance(item, torch.Tensor):
         return item

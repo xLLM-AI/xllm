@@ -601,7 +601,10 @@ void load_vision_preprocessor_args(const JsonReader& reader,
   args.mm_image_patch_size() = field(/*key=*/"patch_size", /*default_value=*/0);
   args.mm_image_temporal_patch_size() =
       field(/*key=*/"temporal_patch_size", /*default_value=*/0);
-  args.mm_image_merge_size() = field(/*key=*/"merge_size", /*default_value=*/0);
+  args.mm_image_merge_size() = field(
+      /*key=*/"merge_size",
+      field(/*key=*/"img_token_compression_config.spatial_merge_size",
+            /*default_value=*/0));
   args.mm_image_feature_size() =
       field(/*key=*/"image_feature_size", /*default_value=*/0);
   args.mm_scale_resolution() =

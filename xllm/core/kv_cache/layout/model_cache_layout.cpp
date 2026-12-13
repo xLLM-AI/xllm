@@ -282,6 +282,10 @@ std::vector<bool> resolve_indexer_cache_enabled_layers(const ModelArgs& args) {
   if (!Platform::supports_dsa_indexer_cache_elision()) {
     return {};
   }
+  const auto& enabled = args.indexer_enabled_layers();
+  if (!enabled.empty()) {
+    return std::vector<bool>(enabled.begin(), enabled.end());
+  }
   return layer::get_dsa_indexer_layer_mask(args);
 }
 
