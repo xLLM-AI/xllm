@@ -38,6 +38,12 @@ bool TokenizerProxy::encode(const std::string_view& text,
   return get_tls_tokenizer()->encode(text, ids, add_special_tokens);
 }
 
+bool TokenizerProxy::encode_prompt(const PromptText& prompt,
+                                   std::vector<int32_t>* ids,
+                                   bool add_special_tokens) const {
+  return get_tls_tokenizer()->encode_prompt(prompt, ids, add_special_tokens);
+}
+
 bool TokenizerProxy::parallel_batch_encode_enabled() const {
   return tokenizer_->parallel_batch_encode_enabled();
 }

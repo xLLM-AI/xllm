@@ -37,6 +37,17 @@ std::optional<std::string> RustChatTemplate::apply(
     const ChatMessages& messages,
     const std::vector<JsonTool>& tools,
     const nlohmann::ordered_json& chat_template_kwargs) const {
+  auto prompt = render_prompt(messages, tools, chat_template_kwargs);
+  if (!prompt) {
+    return std::nullopt;
+  }
+  return std::move(*prompt).take_text();
+}
+
+std::optional<PromptText> RustChatTemplate::render_prompt(
+    const ChatMessages& messages,
+    const std::vector<JsonTool>& tools,
+    const nlohmann::ordered_json& chat_template_kwargs) const {
   MiniJinjaInputs inputs;
   inputs.project(messages, tools, [&](const MMContent& part) {
     const std::string_view modality = template_modality(part.type);
@@ -45,7 +56,13 @@ std::optional<std::string> RustChatTemplate::apply(
     }
     inputs.string(part.type, "mm place holder");
   });
-  return renderer_.render(std::move(inputs), chat_template_kwargs);
+  std::optional<PromptText> prompt(
+      renderer_.render(std::move(inputs), chat_template_kwargs));
+  if (prompt) {
+    // The writer appends MiniJinja's UTF-8 output verbatim.
+    prompt->validated_utf8_ = true;
+  }
+  return prompt;
 }
 
 }  // namespace xllm

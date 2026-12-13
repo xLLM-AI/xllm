@@ -79,8 +79,7 @@ class LLMRequestFactory final {
       std::chrono::steady_clock::time_point arrival_time =
           std::chrono::steady_clock::now());
 
-  // chat: renders messages through the chat template, then delegates to the
-  // text-prompt overload above.
+  // Chat requests retain the template output until tokenization.
   std::shared_ptr<Request> create(
       const std::vector<Message>& messages,
       std::optional<std::vector<int>> prompt_tokens,
@@ -108,6 +107,15 @@ class LLMRequestFactory final {
           std::chrono::steady_clock::now());
 
  private:
+  std::shared_ptr<Request> create_from_prompt(
+      PromptText prompt,
+      std::optional<std::vector<int>> prompt_tokens,
+      const RequestParams& sp,
+      std::optional<Call*> call,
+      OutputCallback callback,
+      std::optional<ChatTemplateGenerationMode> generation_mode,
+      std::chrono::steady_clock::time_point arrival_time);
+
   struct BatchPrompt {
     std::string text;
     std::optional<ChatTemplateGenerationMode> generation_mode;
@@ -124,7 +132,7 @@ class LLMRequestFactory final {
   // against the vocabulary range and the context-length limit. Returns the
   // token ids, or std::nullopt after firing an error callback.
   std::optional<std::vector<int>> encode_and_validate_prompt(
-      const std::string& prompt,
+      const PromptText& prompt,
       std::optional<std::vector<int>> prompt_tokens,
       const RequestParams& sp,
       const OutputCallback& callback);

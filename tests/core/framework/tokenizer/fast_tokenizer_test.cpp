@@ -28,6 +28,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/chat_template/rust_chat_template.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 #include "core/framework/tokenizer/tokenizer_factory.h"
 #include "core/framework/tokenizer/tokenizer_proxy.h"
@@ -743,6 +744,43 @@ TEST_F(FastTokenizerTest, ValidatesUtf8AcrossBlockBoundaries) {
     EXPECT_EQ(batch.front(), expected);
     ASSERT_TRUE(tokenizer.batch_encode({valid}, &batch));
     EXPECT_EQ(batch, (std::vector<std::vector<int32_t>>{expected}));
+  }
+}
+
+TEST_F(FastTokenizerTest, OnlyUnmodifiedMiniJinjaOutputSkipsUtf8Validation) {
+  TokenizerArgs args;
+  args.vocab_file(CreateByteLevelTokenizerJson(tokenizer_json_path_.string()));
+  args.chat_template("{{ messages[0].content }}");
+  args.add_eos_token(true);
+  args.eos_token("}");
+  const RustChatTemplate renderer(args);
+  const ChatMessages messages = {{"user", std::string(63, '{') + "é"}};
+  auto rendered = renderer.apply_with_generation_mode(messages, {}, {});
+  ASSERT_TRUE(rendered.has_value());
+  ASSERT_TRUE(rendered->prompt.has_validated_utf8());
+
+  for (const auto impl :
+       {FastTokenizerImpl::FASTOKENS, FastTokenizerImpl::HF}) {
+    TokenizerProxy tokenizer(std::make_unique<FastTokenizer>(args, impl));
+    std::vector<int32_t> expected;
+    std::vector<int32_t> actual;
+    for (const bool add_special_tokens : {false, true}) {
+      ASSERT_TRUE(tokenizer.encode(
+          rendered->prompt.text(), &expected, add_special_tokens));
+      ASSERT_TRUE(tokenizer.encode_prompt(
+          rendered->prompt, &actual, add_special_tokens));
+      EXPECT_EQ(actual, expected);
+      ASSERT_FALSE(actual.empty());
+      EXPECT_EQ(actual.back(), add_special_tokens ? 1 : 8);
+    }
+
+    std::string truncated = rendered->prompt.text();
+    truncated.pop_back();
+    const PromptText raw(std::move(truncated));
+    ASSERT_FALSE(raw.has_validated_utf8());
+    EXPECT_FALSE(
+        tokenizer.encode_prompt(raw, &actual, /*add_special_tokens=*/false));
+    EXPECT_TRUE(actual.empty());
   }
 }
 

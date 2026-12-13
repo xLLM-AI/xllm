@@ -23,6 +23,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/message.h"
+#include "core/common/prompt_text.h"
 #include "core/common/types.h"
 
 namespace xllm {
@@ -34,7 +35,7 @@ enum class ChatTemplateGenerationMode : uint8_t {
 };
 
 struct ChatTemplateRenderResult final {
-  std::string prompt;
+  PromptText prompt;
   ChatTemplateGenerationMode generation_mode =
       ChatTemplateGenerationMode::UNKNOWN;
 };
@@ -50,6 +51,11 @@ class ChatTemplate {
       const ChatMessages& messages,
       const std::vector<xllm::JsonTool>& json_tools,
       const nlohmann::ordered_json& chat_template_kwargs) const = 0;
+
+  virtual std::optional<PromptText> render_prompt(
+      const ChatMessages& messages,
+      const std::vector<JsonTool>& tools,
+      const nlohmann::ordered_json& chat_template_kwargs) const;
 
   std::optional<ChatTemplateRenderResult> apply_with_generation_mode(
       const ChatMessages& messages,

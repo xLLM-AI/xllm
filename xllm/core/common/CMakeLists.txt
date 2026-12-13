@@ -31,6 +31,7 @@ cc_library(
     $<$<BOOL:${USE_NPU}>:mspti_helper.h>
     options.h
     prefill_policy.h
+    prompt_text.h
     rate_limiter.h
     scheduler_task_queue.h
     types.h

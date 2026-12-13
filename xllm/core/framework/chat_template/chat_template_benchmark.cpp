@@ -329,8 +329,9 @@ void run_deepseek_benchmark(benchmark::State& state,
       expected_generation_mode.value_or(
           thinking ? ChatTemplateGenerationMode::REASONING
                    : ChatTemplateGenerationMode::CHAT);
-  if (!expected.has_value() || expected->prompt.empty() ||
-      !repeated.has_value() || repeated->prompt != expected->prompt ||
+  if (!expected.has_value() || expected->prompt.text().empty() ||
+      !repeated.has_value() ||
+      repeated->prompt.text() != expected->prompt.text() ||
       expected->generation_mode != expected_mode ||
       repeated->generation_mode != expected_mode) {
     state.SkipWithError(
@@ -349,12 +350,13 @@ void run_deepseek_benchmark(benchmark::State& state,
   }
   state.SetItemsProcessed(state.iterations());  // One item is one request.
   state.SetBytesProcessed(state.iterations() *
-                          static_cast<int64_t>(expected->prompt.size()));
+                          static_cast<int64_t>(expected->prompt.text().size()));
   state.counters["messages"] = static_cast<double>(messages.size());
   state.counters["schemas"] = static_cast<double>(tools.size());
-  state.counters["prompt_bytes"] = static_cast<double>(expected->prompt.size());
+  state.counters["prompt_bytes"] =
+      static_cast<double>(expected->prompt.text().size());
   state.counters["prompt_fingerprint"] =
-      static_cast<double>(prompt_fingerprint(expected->prompt));
+      static_cast<double>(prompt_fingerprint(expected->prompt.text()));
 }
 
 template <typename Template>
@@ -417,7 +419,7 @@ void BM_ChatTemplate_JinjaRender(benchmark::State& state) {
       state.SkipWithError("chat template render failed");
       break;
     }
-    do_not_optimize(rendered->prompt.data());
+    do_not_optimize(rendered->prompt.text().data());
   }
   state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
                           static_cast<int64_t>(content_bytes(messages)));
@@ -438,7 +440,7 @@ void BM_ChatTemplate_JinjaRenderWithTools(benchmark::State& state) {
       state.SkipWithError("chat template render failed");
       break;
     }
-    do_not_optimize(rendered->prompt.data());
+    do_not_optimize(rendered->prompt.text().data());
   }
 }
 

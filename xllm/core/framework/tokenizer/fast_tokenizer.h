@@ -38,6 +38,10 @@ class FastTokenizer : public Tokenizer {
               std::vector<int32_t>* ids,
               bool add_special_tokens = true) const override;
 
+  bool encode_prompt(const PromptText& prompt,
+                     std::vector<int32_t>* ids,
+                     bool add_special_tokens) const override;
+
   bool parallel_batch_encode_enabled() const override;
 
   bool batch_encode(const std::vector<std::string>& texts,
@@ -59,6 +63,11 @@ class FastTokenizer : public Tokenizer {
   std::unique_ptr<Tokenizer> clone() const override;
 
  private:
+  bool encode_impl(std::string_view text,
+                   std::vector<int32_t>* ids,
+                   bool add_special_tokens,
+                   decltype(&tokenizers_encode) encode_fn) const;
+
   TokenizerArgs tokenizer_args_;
   FastTokenizerImpl impl_;
   bool byte_level_decoder_ = false;

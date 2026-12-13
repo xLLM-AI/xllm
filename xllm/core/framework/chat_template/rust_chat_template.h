@@ -33,6 +33,11 @@ class RustChatTemplate final : public ChatTemplate {
       const std::vector<JsonTool>& tools,
       const nlohmann::ordered_json& chat_template_kwargs) const override;
 
+  std::optional<PromptText> render_prompt(
+      const ChatMessages& messages,
+      const std::vector<JsonTool>& tools,
+      const nlohmann::ordered_json& chat_template_kwargs) const override;
+
  private:
   MiniJinjaRenderer renderer_;
 };

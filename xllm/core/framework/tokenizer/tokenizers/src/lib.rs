@@ -53,8 +53,7 @@ impl TokenizerImpl {
         Ok(Self::Fastokens(tokenizer))
     }
 
-    fn encode(&self, input: &[u8], add_special_tokens: bool) -> Result<Vec<u32>> {
-        let text = simdutf8::compat::from_utf8(input)?;
+    fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
         match self {
             Self::Hf(t) => Ok(t.encode(text, add_special_tokens)?.get_ids().to_vec()),
             Self::Fastokens(t) => Ok(t.encode_with_special_tokens(text, add_special_tokens)?),
@@ -160,18 +159,38 @@ extern "C" fn tokenizers_encode(
     add_special_tokens: i32,
     out_result: *mut TokenizerEncodeResult,
 ) -> i32 {
-    unsafe {
-        let input = input_slice(input_cstr, len);
-        match (*handle).tokenizer.encode(input, add_special_tokens != 0) {
-            Ok(ids) => {
-                *out_result = ids.into();
-                1
-            }
-            Err(error) => {
-                eprintln!("Tokenizer encode failed: {}", error);
-                *out_result = TokenizerEncodeResult::default();
-                0
-            }
+    let input = unsafe { input_slice(input_cstr, len) };
+    let tokenizer = unsafe { &(*handle).tokenizer };
+    let result = simdutf8::compat::from_utf8(input)
+        .map_err(Into::into)
+        .and_then(|text| tokenizer.encode(text, add_special_tokens != 0));
+    store_encoding(result, unsafe { &mut *out_result })
+}
+
+// SAFETY: the caller must pass the unchanged bytes of a successful UTF-8 render.
+#[no_mangle]
+unsafe extern "C" fn tokenizers_encode_validated_utf8(
+    handle: *mut TokenizerWrapper,
+    input_cstr: *const u8,
+    len: usize,
+    add_special_tokens: i32,
+    out_result: *mut TokenizerEncodeResult,
+) -> i32 {
+    let text = std::str::from_utf8_unchecked(input_slice(input_cstr, len));
+    let result = (*handle).tokenizer.encode(text, add_special_tokens != 0);
+    store_encoding(result, &mut *out_result)
+}
+
+fn store_encoding(result: Result<Vec<u32>>, out: &mut TokenizerEncodeResult) -> i32 {
+    match result {
+        Ok(ids) => {
+            *out = ids.into();
+            1
+        }
+        Err(error) => {
+            eprintln!("Tokenizer encode failed: {}", error);
+            *out = TokenizerEncodeResult::default();
+            0
         }
     }
 }

@@ -35,6 +35,13 @@ int32_t tokenizers_encode(TokenizerHandle handle,
                           int add_special_token,
                           TokenizerEncodeResult* result);
 
+// Requires valid UTF-8. Use tokenizers_encode for arbitrary input.
+int32_t tokenizers_encode_validated_utf8(TokenizerHandle handle,
+                                         const char* data,
+                                         size_t len,
+                                         int add_special_token,
+                                         TokenizerEncodeResult* result);
+
 int32_t tokenizers_parallel_batch_encode_enabled(void);
 
 // Returns 0 without allocating results if the batch cannot be encoded.
