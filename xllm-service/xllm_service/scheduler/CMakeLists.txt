@@ -38,8 +38,6 @@ cc_library(
     :kv_directory
     :managers
     :request
-    cpprest
-    etcd-cpp-api
     glog::glog
     nlohmann_json::nlohmann_json
 )

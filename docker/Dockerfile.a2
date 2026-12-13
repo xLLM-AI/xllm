@@ -166,7 +166,8 @@ ENV PATH=/usr/local/go/bin:${PATH} \
     GOPROXY=https://goproxy.cn,https://goproxy.io,direct
 
 COPY vcpkg.json /opt/xllm/vcpkg-manifest/vcpkg.json
-COPY docker/install_development.sh docker/install_mooncake_dependencies.sh /opt/xllm/docker/
+COPY docker/install_development.sh docker/install_mooncake_dependencies.sh \
+    docker/install_etcd_cpp.sh docker/etcd-cpp-api-config.cmake /opt/xllm/docker/
 COPY third_party/Mooncake/dependencies.sh /opt/xllm/third_party/Mooncake/dependencies.sh
 RUN --mount=type=bind,source=third_party/Mooncake,target=/opt/xllm/third_party/Mooncake,ro \
     bash /opt/xllm/docker/install_development.sh
