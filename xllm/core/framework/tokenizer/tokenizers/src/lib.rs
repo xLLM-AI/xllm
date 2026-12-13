@@ -4,24 +4,24 @@ use std::ffi::{c_char, CStr};
 use std::{fs, ptr, slice, str};
 use tokenizers::{Result, Tokenizer};
 
-// Keep in sync with FastTokenizerBackend in core/framework/tokenizer/fast_tokenizer_backend.h.
+// Keep in sync with FastTokenizerImpl in core/framework/tokenizer/fast_tokenizer_impl.h.
 const HF: i32 = 0;
 const FASTOKENS: i32 = 1;
 
-enum Backend {
+enum TokenizerImpl {
     Hf(Tokenizer),
     Fastokens(fastokens::Tokenizer),
 }
 
-impl Backend {
+impl TokenizerImpl {
     fn load(path: &CStr, requested: Option<i32>, keep_json_settings: bool) -> Result<Self> {
         let bytes = fs::read(path.to_str()?)?;
         match requested {
             Some(HF) => {}
             Some(FASTOKENS) => return Self::load_fastokens(&bytes, keep_json_settings),
-            Some(_) => return Err("Invalid fast tokenizer backend".into()),
+            Some(_) => return Err("Invalid fast tokenizer implementation".into()),
             None => match Self::load_fastokens(&bytes, keep_json_settings) {
-                Ok(backend) => return Ok(backend),
+                Ok(tokenizer) => return Ok(tokenizer),
                 Err(error) => eprintln!(
                     "Fastokens cannot load {:?}: {}. Falling back to HF.",
                     path, error
@@ -78,7 +78,7 @@ impl Backend {
 }
 
 pub struct TokenizerWrapper {
-    backend: Backend,
+    tokenizer: TokenizerImpl,
     decode_str: String,
     id_to_token_result: String,
 }
@@ -117,12 +117,12 @@ extern "C" fn tokenizers_new_from_path(
 }
 
 #[no_mangle]
-extern "C" fn tokenizers_new_from_path_with_backend(
+extern "C" fn tokenizers_new_from_path_with_impl(
     path: *const c_char,
-    backend: i32,
+    impl_id: i32,
     keep_json_settings: i32,
 ) -> *mut TokenizerWrapper {
-    new_from_path(path, Some(backend), keep_json_settings)
+    new_from_path(path, Some(impl_id), keep_json_settings)
 }
 
 fn new_from_path(
@@ -131,9 +131,9 @@ fn new_from_path(
     keep_json_settings: i32,
 ) -> *mut TokenizerWrapper {
     let path = unsafe { CStr::from_ptr(path) };
-    match Backend::load(path, requested, keep_json_settings != 0) {
-        Ok(backend) => Box::into_raw(Box::new(TokenizerWrapper {
-            backend,
+    match TokenizerImpl::load(path, requested, keep_json_settings != 0) {
+        Ok(tokenizer) => Box::into_raw(Box::new(TokenizerWrapper {
+            tokenizer,
             decode_str: String::new(),
             id_to_token_result: String::new(),
         })),
@@ -145,10 +145,10 @@ fn new_from_path(
 }
 
 #[no_mangle]
-extern "C" fn tokenizers_get_backend(handle: *const TokenizerWrapper) -> i32 {
-    match unsafe { &(*handle).backend } {
-        Backend::Hf(_) => HF,
-        Backend::Fastokens(_) => FASTOKENS,
+extern "C" fn tokenizers_get_impl(handle: *const TokenizerWrapper) -> i32 {
+    match unsafe { &(*handle).tokenizer } {
+        TokenizerImpl::Hf(_) => HF,
+        TokenizerImpl::Fastokens(_) => FASTOKENS,
     }
 }
 
@@ -162,7 +162,7 @@ extern "C" fn tokenizers_encode(
 ) -> i32 {
     unsafe {
         let input = input_slice(input_cstr, len);
-        match (*handle).backend.encode(input, add_special_tokens != 0) {
+        match (*handle).tokenizer.encode(input, add_special_tokens != 0) {
             Ok(ids) => {
                 *out_result = ids.into();
                 1
@@ -194,9 +194,9 @@ extern "C" fn tokenizers_encode_batch(
     out_result: *mut TokenizerEncodeResult,
 ) -> i32 {
     unsafe {
-        let tokenizer = match &(*handle).backend {
-            Backend::Hf(t) => t,
-            Backend::Fastokens(_) => return 0,
+        let tokenizer = match &(*handle).tokenizer {
+            TokenizerImpl::Hf(t) => t,
+            TokenizerImpl::Fastokens(_) => return 0,
         };
         let mut texts = Vec::with_capacity(num_seqs);
         for i in 0..num_seqs {
@@ -248,7 +248,7 @@ extern "C" fn tokenizers_decode(
     unsafe {
         let ids = input_slice(input_ids, len);
         let wrapper = &mut *handle;
-        match wrapper.backend.decode(ids, skip_special_tokens != 0) {
+        match wrapper.tokenizer.decode(ids, skip_special_tokens != 0) {
             Ok(text) => wrapper.decode_str = text,
             Err(error) => {
                 eprintln!("Tokenizer decode failed: {}", error);
@@ -271,9 +271,9 @@ extern "C" fn tokenizers_free(wrapper: *mut TokenizerWrapper) {
 #[no_mangle]
 extern "C" fn tokenizers_get_vocab_size(handle: *mut TokenizerWrapper, size: *mut usize) {
     unsafe {
-        *size = match &(*handle).backend {
-            Backend::Hf(t) => t.get_vocab_size(true),
-            Backend::Fastokens(t) => t.vocab_size(),
+        *size = match &(*handle).tokenizer {
+            TokenizerImpl::Hf(t) => t.get_vocab_size(true),
+            TokenizerImpl::Fastokens(t) => t.vocab_size(),
         };
     }
 }
@@ -287,12 +287,12 @@ extern "C" fn tokenizers_id_to_token(
 ) {
     unsafe {
         let wrapper = &mut *handle;
-        let token = match &wrapper.backend {
-            Backend::Hf(t) => {
+        let token = match &wrapper.tokenizer {
+            TokenizerImpl::Hf(t) => {
                 wrapper.id_to_token_result = t.id_to_token(id).unwrap_or_default();
                 wrapper.id_to_token_result.as_str()
             }
-            Backend::Fastokens(t) => t.id_to_token(id).unwrap_or_default(),
+            TokenizerImpl::Fastokens(t) => t.id_to_token(id).unwrap_or_default(),
         };
         *out_cstr = token.as_ptr();
         *out_len = token.len();
@@ -308,9 +308,9 @@ extern "C" fn tokenizers_token_to_id(
 ) {
     unsafe {
         let token: &str = &String::from_utf8_lossy(input_slice(token, len));
-        let id = match &(*handle).backend {
-            Backend::Hf(t) => t.token_to_id(token),
-            Backend::Fastokens(t) => t.token_to_id(token),
+        let id = match &(*handle).tokenizer {
+            TokenizerImpl::Hf(t) => t.token_to_id(token),
+            TokenizerImpl::Fastokens(t) => t.token_to_id(token),
         };
         *out_id = match id {
             Some(id) => id as i32,

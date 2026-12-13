@@ -39,8 +39,8 @@ std::unique_ptr<Tokenizer> TokenizerFactory::create_tokenizer(
   } else if (tokenizer_args.tokenizer_type() == "fast") {
     // 1. fast tokenizer
     auto fast = std::make_unique<FastTokenizer>(tokenizer_args);
-    LOG(INFO) << "Fast tokenizer backend: "
-              << fast_tokenizer_backend_name(fast->backend());
+    LOG(INFO) << "Fast tokenizer implementation: "
+              << fast_tokenizer_impl_name(fast->impl());
     tokenizer = std::move(fast);
   } else if (tokenizer_args.tokenizer_type() == "tiktoken" ||
              tokenizer_args.tokenizer_class() == "TikTokenTokenizer") {

@@ -77,12 +77,12 @@ TEST(Tokenizer, FastTokenizerPoolPreservesExportedPadding) {
     "model":{"type":"BPE","vocab":{"<pad>":0,"a":1,"b":2,"ab":3},"merges":["a b"]}
   })";
   TokenizerArgs args;
-  FastTokenizer hf(path.string(), xllm::FastTokenizerBackend::HF);
+  FastTokenizer hf(path.string(), xllm::FastTokenizerImpl::HF);
   std::vector<int32_t> expected;
   ASSERT_TRUE(hf.encode("ab", &expected));
   EXPECT_EQ(expected, (std::vector<int32_t>{3, 0, 0}));
   FastTokenizer selected(path.string());
-  EXPECT_EQ(selected.backend(), xllm::FastTokenizerBackend::FASTOKENS);
+  EXPECT_EQ(selected.impl(), xllm::FastTokenizerImpl::FASTOKENS);
   TokenizerPool fast(TokenizerFactory::create_tokenizer(dir, &args),
                      /*size=*/2);
   for (const std::string& text : std::vector<std::string>{"ab", "ba"}) {
@@ -101,7 +101,7 @@ TEST(Tokenizer, FastTokenizerPoolPreservesExportedPadding) {
     "model":{"type":"WordLevel","vocab":{"<pad>":0,"<unk>":1,"ab":2},"unk_token":"<unk>"}
   })";
   FastTokenizer fallback(path.string());
-  ASSERT_EQ(fallback.backend(), xllm::FastTokenizerBackend::HF);
+  ASSERT_EQ(fallback.impl(), xllm::FastTokenizerImpl::HF);
   ASSERT_TRUE(fallback.clone()->encode("ab", &expected));
   EXPECT_EQ(expected, (std::vector<int32_t>{2, 0, 0}));
   std::filesystem::remove(path);

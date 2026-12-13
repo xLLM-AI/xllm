@@ -5,7 +5,7 @@
 extern "C" {
 #endif
 
-// The C interface to the Rust tokenizer backends
+// The C interface to the Rust tokenizer implementations
 // ported from https://github.com/mlc-ai/tokenizers-cpp
 #include <stddef.h>
 #include <stdint.h>
@@ -22,12 +22,11 @@ TokenizerHandle tokenizers_new_from_path(const char* path,
                                          int32_t keep_json_settings);
 
 // Load a specific implementation without fallback for clones and comparisons.
-TokenizerHandle tokenizers_new_from_path_with_backend(
-    const char* path,
-    int32_t backend,
-    int32_t keep_json_settings);
+TokenizerHandle tokenizers_new_from_path_with_impl(const char* path,
+                                                   int32_t impl,
+                                                   int32_t keep_json_settings);
 
-int32_t tokenizers_get_backend(TokenizerHandle handle);
+int32_t tokenizers_get_impl(TokenizerHandle handle);
 
 // Returns 1 on success or 0 on error, with an empty result.
 int32_t tokenizers_encode(TokenizerHandle handle,

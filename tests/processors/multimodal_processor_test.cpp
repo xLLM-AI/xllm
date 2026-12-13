@@ -115,7 +115,7 @@ TEST(MultimodalProcessorTest, FastokensPreservesQwenImageAndVideoSpans) {
   });
 
   // Give each frame timestamp a single ID so the gaps in the video mask
-  // can be checked independently of the backend.
+  // can be checked independently of the tokenizer implementation.
   auto json = nlohmann::json::parse(R"({
     "version":"1.0",
     "model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2},"merges":["a b"]}

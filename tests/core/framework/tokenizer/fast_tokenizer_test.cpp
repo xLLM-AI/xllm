@@ -679,7 +679,7 @@ TEST_F(FastTokenizerTest, AutoPrefersFastokensForSupportedBpe) {
   TokenizerArgs args;
   args.vocab_file(CreateByteLevelTokenizerJson(tokenizer_json_path_.string()));
   FastTokenizer tokenizer(args);
-  ASSERT_EQ(tokenizer.backend(), FastTokenizerBackend::FASTOKENS);
+  ASSERT_EQ(tokenizer.impl(), FastTokenizerImpl::FASTOKENS);
   EXPECT_FALSE(tokenizer.parallel_batch_encode_enabled());
   std::vector<int32_t> ids;
   ASSERT_TRUE(tokenizer.encode("{}", &ids));
@@ -690,7 +690,7 @@ TEST_F(FastTokenizerTest, AutoFallsBackToHfForUnsupportedPreTokenizer) {
   TokenizerArgs args;
   args.vocab_file(tokenizer_json_path_.string());
   FastTokenizer tokenizer(args);
-  ASSERT_EQ(tokenizer.backend(), FastTokenizerBackend::HF);
+  ASSERT_EQ(tokenizer.impl(), FastTokenizerImpl::HF);
   EXPECT_EQ(tokenizer.parallel_batch_encode_enabled(),
             tokenizers_parallel_batch_encode_enabled() != 0);
   auto clone = tokenizer.clone();
@@ -727,7 +727,7 @@ TEST_F(FastTokenizerTest, AutoFallsBackToHfForWordPiece) {
   TokenizerArgs args;
   args.vocab_file(tokenizer_json_path_.string());
   FastTokenizer tokenizer(args);
-  ASSERT_EQ(tokenizer.backend(), FastTokenizerBackend::HF);
+  ASSERT_EQ(tokenizer.impl(), FastTokenizerImpl::HF);
   std::vector<int32_t> ids;
   ASSERT_TRUE(tokenizer.clone()->encode("words", &ids));
   EXPECT_EQ(ids, (std::vector<int32_t>{1, 2}));
@@ -759,13 +759,13 @@ TEST_F(FastTokenizerTest, FastokensMatchesHfThroughProxyAndClone) {
   TokenizerArgs args;
   args.tokenizer_type("fast").vocab_file(tokenizer_json_path_.string());
   args.add_eos_token(true).eos_token("<|eos|>");
-  FastTokenizer hf(args, FastTokenizerBackend::HF);
-  ASSERT_EQ(hf.backend(), FastTokenizerBackend::HF);
+  FastTokenizer hf(args, FastTokenizerImpl::HF);
+  ASSERT_EQ(hf.impl(), FastTokenizerImpl::HF);
   // A fresh selection on this compatible BPE file would switch to Fastokens.
   auto hf_clone = hf.clone();
   const auto* cloned_hf = dynamic_cast<const FastTokenizer*>(hf_clone.get());
   ASSERT_NE(cloned_hf, nullptr);
-  EXPECT_EQ(cloned_hf->backend(), FastTokenizerBackend::HF);
+  EXPECT_EQ(cloned_hf->impl(), FastTokenizerImpl::HF);
   auto proxy = TokenizerFactory::create_tokenizer(test_dir_.string(), args);
   auto tokenizer = proxy->clone();
   EXPECT_FALSE(tokenizer->parallel_batch_encode_enabled());

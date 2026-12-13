@@ -22,23 +22,22 @@ limitations under the License.
 namespace xllm_service {
 
 FastTokenizer::FastTokenizer(std::string tokenizer_json_path,
-                             std::optional<xllm::FastTokenizerBackend> backend)
+                             std::optional<xllm::FastTokenizerImpl> impl)
     : tokenizer_json_path_(std::move(tokenizer_json_path)) {
   const char* path = tokenizer_json_path_.c_str();
-  handle_ = backend.has_value()
-                ? tokenizers_new_from_path_with_backend(
-                      path,
-                      static_cast<int32_t>(*backend),
-                      /*keep_json_settings=*/true)
-                : tokenizers_new_from_path(path, /*keep_json_settings=*/true);
+  handle_ =
+      impl.has_value()
+          ? tokenizers_new_from_path_with_impl(path,
+                                               static_cast<int32_t>(*impl),
+                                               /*keep_json_settings=*/true)
+          : tokenizers_new_from_path(path, /*keep_json_settings=*/true);
   CHECK(handle_ != nullptr)
       << "Failed to load tokenizer from file: " << tokenizer_json_path_;
-  backend_ =
-      static_cast<xllm::FastTokenizerBackend>(tokenizers_get_backend(handle_));
+  impl_ = static_cast<xllm::FastTokenizerImpl>(tokenizers_get_impl(handle_));
 }
 
 std::unique_ptr<Tokenizer> FastTokenizer::clone() const {
-  return std::make_unique<FastTokenizer>(tokenizer_json_path_, backend_);
+  return std::make_unique<FastTokenizer>(tokenizer_json_path_, impl_);
 }
 
 FastTokenizer::~FastTokenizer() { tokenizers_free(handle_); }

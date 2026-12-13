@@ -20,7 +20,7 @@ limitations under the License.
 
 #include <optional>
 
-#include "core/framework/tokenizer/fast_tokenizer_backend.h"
+#include "core/framework/tokenizer/fast_tokenizer_impl.h"
 #include "tokenizer/tokenizer.h"
 
 namespace xllm_service {
@@ -29,11 +29,11 @@ class FastTokenizer : public Tokenizer {
  public:
   explicit FastTokenizer(
       std::string tokenizer_json_path,
-      std::optional<xllm::FastTokenizerBackend> backend = std::nullopt);
+      std::optional<xllm::FastTokenizerImpl> impl = std::nullopt);
 
   ~FastTokenizer() override;
 
-  xllm::FastTokenizerBackend backend() const { return backend_; }
+  xllm::FastTokenizerImpl impl() const { return impl_; }
 
   bool encode(const std::string_view& text,
               std::vector<int32_t>* ids,
@@ -53,7 +53,7 @@ class FastTokenizer : public Tokenizer {
 
  private:
   std::string tokenizer_json_path_;
-  xllm::FastTokenizerBackend backend_;
+  xllm::FastTokenizerImpl impl_;
 
   TokenizerHandle handle_ = nullptr;
 };

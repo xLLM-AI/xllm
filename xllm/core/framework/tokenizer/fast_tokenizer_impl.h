@@ -20,10 +20,10 @@ limitations under the License.
 namespace xllm {
 
 // These values cross the Rust tokenizer ABI.
-enum class FastTokenizerBackend : int32_t { HF = 0, FASTOKENS = 1 };
+enum class FastTokenizerImpl : int32_t { HF = 0, FASTOKENS = 1 };
 
-inline const char* fast_tokenizer_backend_name(FastTokenizerBackend backend) {
-  return backend == FastTokenizerBackend::HF ? "hf" : "fastokens";
+inline const char* fast_tokenizer_impl_name(FastTokenizerImpl impl) {
+  return impl == FastTokenizerImpl::HF ? "hf" : "fastokens";
 }
 
 }  // namespace xllm
