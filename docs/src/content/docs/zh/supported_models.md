@@ -46,6 +46,7 @@ sidebar:
 | GLM-5 | ✅ | ✅ | ❌ | [部署指南 ↗](/zh/cookbook/autoregressive_models/glm/glm_5/) |
 | GLM-5.1 / GLM-5.2 / GLM-5.3 | ✅ | ✅ | — | [部署指南 ↗](/zh/cookbook/autoregressive_models/glm/glm_5/) |
 | GLM-5.3-Flash | ✅ | — | — | [预览版指南 ↗](/zh/cookbook/autoregressive_models/glm/glm_5_3_flash/) |
+| MiniMax-M3（W8A8，A3） | ✅ | — | — | 指南待补充 |
 
 </div>
 
