@@ -91,7 +91,7 @@ def _gate_stream(device: torch.device) -> torch.npu.Stream:
     return stream
 
 
-def _create_hadamard_matrix(
+def create_hadamard_matrix(
     dim: int,
     dtype: torch.dtype,
     device: torch.device,
@@ -1247,7 +1247,7 @@ class DeepseekV3Indexer(nn.Module):
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6, dtype=dtype, device=device)
         self.register_buffer(
             "hadamard",
-            _create_hadamard_matrix(self.head_dim, dtype, device),
+            create_hadamard_matrix(self.head_dim, dtype, device),
             persistent=False,
         )
 

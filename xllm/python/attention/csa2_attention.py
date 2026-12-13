@@ -298,8 +298,8 @@ class Csa2AttentionBackend(DsaAttentionBackend):
     def _build_precomputed_metadata(self, compressed_metadata: DsaMetadata, metadata: AttentionMetadata) -> None:
         pass
 
-    def swa_group_metadata(self, dsa: DsaMetadata | None) -> _SwaGroupMetadata | None:
-        if dsa is None or not self._kv_caches:
+    def swa_group_metadata(self, dsa: DsaMetadata) -> _SwaGroupMetadata | None:
+        if not self._kv_caches:
             return None
         _, mapping = self._cache_mappings[0]
         layer_cache = self._kv_caches[0]
@@ -477,7 +477,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             if layer.indexer is not None and layer.indexer.owns_k:
                 index_k = layer.indexer_key(latent)
                 index_k = apply_interleaved_rope(index_k, all_starts, ctx.cos_sin_cache)
-                index_k = fp4_act_qdq_e8m0(index_k, 32)
+                index_k = fp4_act_qdq_e8m0(index_k)
                 if layer_cache.index is not None:
                     index_slots = _token_cache_slots(
                         index_block_table,
@@ -488,7 +488,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                     )
                     scatter_by_slot(layer_cache.index, index_slots, index_k)
             rotated = apply_interleaved_rope(latent, all_starts, ctx.cos_sin_cache)
-            rotated = fp4_act_qdq_e4m3_scale(rotated, 16)
+            rotated = fp4_act_qdq_e4m3_scale(rotated)
             if layer_cache.key is not None:
                 key_slots = _token_cache_slots(
                     key_block_table,
@@ -528,7 +528,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
 
         q_idx = layer.indexer_query(ctx.qr)
         q_idx = apply_interleaved_rope(q_idx, ctx.positions, ctx.cos_sin_cache)
-        q_idx = fp4_act_qdq_e8m0(q_idx, 32)
+        q_idx = fp4_act_qdq_e8m0(q_idx)
         weights = layer.indexer_weights(ctx.x)
 
         candidates_per_seq: list[torch.Tensor | None] | None = None

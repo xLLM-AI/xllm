@@ -38,7 +38,6 @@ from xllm.python.models.deepseek_v4 import (
     _find_checkpoint_prefix,
     _hc_head_merge,
     _require_checkpoint_key,
-    _require_tensor,
 )
 
 
@@ -63,43 +62,24 @@ class DeepseekV4MtpLayer(DeepseekV4DecoderLayer):
         self.hc_head_base = nn.Parameter(torch.empty(cfg.hc_mult, dtype=torch.float32, device=device))
         self.hc_head_scale = nn.Parameter(torch.empty(1, dtype=torch.float32, device=device))
 
-    def _fuse_hidden_states(
-        self,
-        inputs_embeds: torch.Tensor,
-        previous_hidden_states: torch.Tensor,
-    ) -> torch.Tensor:
-        hidden_size = self.cfg.hidden_size
-        hc_mult = self.cfg.hc_mult
-        input_width = previous_hidden_states.size(-1)
-        expected_aux_width = hc_mult * hidden_size
-        embedded = self.e_proj(self.enorm(inputs_embeds))
-        if input_width == expected_aux_width:
-            previous = self.hnorm(previous_hidden_states.reshape(-1, hidden_size))
-            projected = self.h_proj(previous).reshape(-1, hc_mult, hidden_size)
-            return embedded.unsqueeze(1) + projected
-        previous = self.hnorm(previous_hidden_states)
-        fused: torch.Tensor = embedded + self.h_proj(previous)
-        return fused.unsqueeze(1).repeat(1, hc_mult, 1)
-
-    def _merge_hc_hidden(self, hidden: torch.Tensor) -> torch.Tensor:
-        return _hc_head_merge(
-            hidden,
-            self.hc_head_fn,
-            self.hc_head_base,
-            self.hc_head_scale,
-            self.cfg.rms_norm_eps,
-            self.cfg.hc_eps,
-        )
-
     def forward(
         self,
         inputs_embeds: torch.Tensor,
         previous_hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        hidden = self._fuse_hidden_states(inputs_embeds, previous_hidden_states)
+        hidden_size, hc_mult = self.cfg.hidden_size, self.cfg.hc_mult
+        embedded = self.e_proj(self.enorm(inputs_embeds))
+        if previous_hidden_states.size(-1) == hc_mult * hidden_size:
+            previous = self.hnorm(previous_hidden_states.reshape(-1, hidden_size))
+            projected = self.h_proj(previous).reshape(-1, hc_mult, hidden_size)
+            hidden = embedded.unsqueeze(1) + projected
+        else:
+            fused = embedded + self.h_proj(self.hnorm(previous_hidden_states))
+            hidden = fused.unsqueeze(1).repeat(1, hc_mult, 1)
         hidden = super().forward(hidden, input_ids)
-        return self._merge_hc_hidden(hidden), hidden
+        merged = _hc_head_merge(hidden, self.hc_head_fn, self.hc_head_base, self.hc_head_scale, self.cfg)
+        return merged, hidden
 
 
 class DeepseekV4MtpModel(_DeepseekV4ForwardSetup, nn.Module):
@@ -127,11 +107,10 @@ class DeepseekV4MtpModel(_DeepseekV4ForwardSetup, nn.Module):
         positions: torch.Tensor,
         input_embedding: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        context = get_forward_context()
         hidden_size = self.cfg.hidden_size
         aux_width = self.cfg.hc_mult * hidden_size
         if input_embedding is None:
-            if not context.metadata.is_dummy:
+            if not get_forward_context().metadata.is_dummy:
                 message = "DeepSeek-V4 MTP requires input_embedding from the target or previous draft step"
                 raise ValueError(message)
             input_embedding = self.norm.weight.new_zeros((input_ids.shape[0], aux_width), device=input_ids.device)
@@ -142,18 +121,15 @@ class DeepseekV4MtpModel(_DeepseekV4ForwardSetup, nn.Module):
             )
             raise ValueError(message)
 
-        positions = positions.to(torch.int64).contiguous()
-        cp_ctx = self._prepare_dsa_forward(context, positions)
         hidden = self.embed_tokens(input_ids).masked_fill((positions == 0).unsqueeze(-1), 0)
+        cp_ctx = self._prepare_dsa_forward(positions)
 
         if cp_ctx is not None:
             hidden = cp_ctx.shard_rows(hidden)
             input_embedding = cp_ctx.shard_rows(input_embedding)
 
-        previous_hidden_states = input_embedding
-        aux_hidden = torch.empty(0, dtype=hidden.dtype, device=hidden.device)
         for layer_id, layer in enumerate(self.layers):
-            hidden, aux_hidden = layer(hidden, previous_hidden_states, input_ids)
+            hidden, aux_hidden = layer(hidden, input_embedding, input_ids)
             record_layer_event(layer_id)
 
         if cp_ctx is not None:
@@ -203,32 +179,7 @@ class DeepseekV4MtpForCausalLM(DeepseekV4ForCausalLM):
             if checkpoint_prefix is None:
                 raise KeyError(f"DeepSeek-V4 MTP layer {layer_id} weights not found")
             layer_prefixes.append(checkpoint_prefix)
-            parameter_prefix = f"model.layers.{layer_id}."
 
-            self._load_dsv4_decoder_layer(
-                loader,
-                checkpoint_prefix,
-                parameter_prefix,
-                layer_id,
-                description="DeepSeek-V4 MTP",
-            )
-
-            for name in (
-                "enorm.weight",
-                "hnorm.weight",
-                "e_proj.weight",
-                "h_proj.weight",
-                "hc_head_fn",
-                "hc_head_base",
-                "hc_head_scale",
-            ):
-                loader.copy_in(
-                    parameter_prefix + name,
-                    _require_tensor(loader, checkpoint_prefix + name, f"DeepSeek-V4 MTP layer {layer_id} {name}"),
-                )
-
-        # Match C++ DeepseekV4MtpModelImpl::load_state_dict: the embedding,
-        # final norm and output head come from the first draft layer's prefix.
         first_prefix = layer_prefixes[0]
         embed_key = _require_checkpoint_key(
             loader,
@@ -239,22 +190,28 @@ class DeepseekV4MtpForCausalLM(DeepseekV4ForCausalLM):
             ),
             "DeepSeek-V4 MTP embedding weight",
         )
-        loader.copy_in(
-            "model.embed_tokens.weight",
-            loader.shard(loader.get_tensor(embed_key), dim=1),
-        )
-        norm_key = _require_checkpoint_key(
-            loader,
-            (first_prefix + "norm.weight",),
-            "DeepSeek-V4 MTP final norm",
-        )
-        loader.copy_in("model.norm.weight", loader.get_tensor(norm_key))
-        head_key = _require_checkpoint_key(
-            loader,
-            (first_prefix + "head.weight",),
-            "DeepSeek-V4 MTP output-head weight",
-        )
-        loader.copy_in(
-            "lm_head.weight",
-            loader.shard(loader.get_tensor(head_key), dim=0),
-        )
+        norm = loader.get_tensor(first_prefix + "norm.weight")
+        head = loader.get_tensor(first_prefix + "head.weight")
+        embed = loader.get_tensor(embed_key)
+
+        for layer_id, checkpoint_prefix in enumerate(layer_prefixes):
+            parameter_prefix = f"model.layers.{layer_id}."
+            weights = {
+                name: loader.get_tensor(checkpoint_prefix + name)
+                for name in (
+                    "enorm.weight",
+                    "hnorm.weight",
+                    "e_proj.weight",
+                    "h_proj.weight",
+                    "hc_head_fn",
+                    "hc_head_base",
+                    "hc_head_scale",
+                )
+            }
+            self._load_dsv4_decoder_layer(loader, checkpoint_prefix, layer_id)
+            for name, tensor in weights.items():
+                loader.copy_in(parameter_prefix + name, tensor)
+
+        loader.copy_in("model.embed_tokens.weight", loader.shard(embed, dim=1))
+        loader.copy_in("model.norm.weight", norm)
+        loader.copy_in("lm_head.weight", loader.shard(head, dim=0))

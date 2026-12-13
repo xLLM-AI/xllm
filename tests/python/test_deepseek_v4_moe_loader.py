@@ -18,8 +18,10 @@ from typing import cast
 import pytest
 import torch
 
+from xllm.python.model_loader import W8A8WeightLoader
+from xllm.python.model_loader.sharding import shard_tensor
 from xllm.python.models import deepseek_v4 as deepseek_v4_module
-from xllm.python.models.deepseek_v4 import DeepseekV4ForCausalLM
+from xllm.python.models.deepseek_v4 import DeepseekV4ForCausalLM, DeepseekV4MoE
 
 # Quantization buffers that _load_dsv4_moe resolves via owner.get_buffer.
 _MOE_QUANT_BUFFER_NAMES = [
@@ -34,20 +36,19 @@ _MOE_QUANT_BUFFER_NAMES = [
 ]
 
 
-class _StubDeepseekV4MoE(torch.nn.Module):
+class _StubDeepseekV4MoE(DeepseekV4MoE):
     def __init__(
         self,
         cfg: SimpleNamespace,
         *,
-        hash_layer: bool = True,
         moe_tp_size: int = 1,
         moe_tp_rank: int = 0,
         start_expert_id: int = 0,
         num_experts_per_rank: int = 1,
     ) -> None:
-        super().__init__()
-        self.cfg = cfg
-        self.hash_layer = hash_layer
+        torch.nn.Module.__init__(self)
+        self.cfg = cast("deepseek_v4_module.DeepseekV4Config", cfg)
+        self.tid2eid = torch.nn.Parameter(torch.empty(0, dtype=torch.int32), requires_grad=False)
         self.moe_tp_size = moe_tp_size
         self.moe_tp_rank = moe_tp_rank
         self.start_expert_id = start_expert_id
@@ -66,60 +67,14 @@ class _StubDeepseekV4MoE(torch.nn.Module):
         self.process_calls += 1
 
 
-@pytest.mark.parametrize(
-    ("hash_layer", "metadata_suffix", "parameter_name"),
-    [
-        (True, "tid2eid.weight", "model.layers.0.mlp.tid2eid"),
-        (False, "e_score_correction_bias", "model.layers.0.mlp.e_score_correction_bias"),
-    ],
-)
-def test_moe_routing_loader_accepts_native_metadata_aliases(
-    hash_layer: bool,
-    metadata_suffix: str,
-    parameter_name: str,
-) -> None:
-    gate_prefix = "layers.0.gate."
-    tensors = {
-        gate_prefix + "weight": torch.arange(6).reshape(2, 3),
-        gate_prefix + metadata_suffix: torch.arange(2),
-    }
-
-    class FakeLoader:
-        def __init__(self) -> None:
-            self.loaded: dict[str, torch.Tensor] = {}
-
-        def get_tensor(self, name: str) -> torch.Tensor:
-            return tensors[name]
-
-        def has(self, name: str) -> bool:
-            return name in tensors
-
-        def copy_in(self, name: str, tensor: torch.Tensor) -> None:
-            self.loaded[name] = tensor
-
-    loader = FakeLoader()
-    DeepseekV4ForCausalLM._load_dsv4_moe_routing(
-        loader,
-        gate_prefix,
-        "model.layers.0.",
-        SimpleNamespace(hash_layer=hash_layer),
-        layer_id=0,
-    )
-
-    torch.testing.assert_close(
-        loader.loaded["model.layers.0.mlp.gate.weight"],
-        tensors[gate_prefix + "weight"],
-    )
-    torch.testing.assert_close(loader.loaded[parameter_name], tensors[gate_prefix + metadata_suffix])
-
-
 def test_moe_loader_uses_native_projection_names_and_local_expert_range() -> None:
     prefix = "layers.0.mlp."
     expert_prefix = prefix + "experts.3."
     shared_prefix = prefix + "shared_experts."
     tensors = {
         prefix + "gate.weight": torch.arange(6).reshape(2, 3),
-        prefix + "gate.tid2eid": torch.arange(2),
+        prefix + "gate.tid2eid.weight": torch.arange(2),
+        prefix + "experts.0.gate_proj.weight": torch.empty(4, 3, dtype=torch.int8),
         expert_prefix + "gate_proj.weight": torch.arange(12, dtype=torch.int8).reshape(4, 3),
         expert_prefix + "up_proj.weight": torch.arange(12, 24, dtype=torch.int8).reshape(4, 3),
         expert_prefix + "down_proj.weight": torch.arange(12, dtype=torch.int8).reshape(3, 4),
@@ -135,29 +90,22 @@ def test_moe_loader_uses_native_projection_names_and_local_expert_range() -> Non
     loader = SimpleNamespace(
         has=tensors.__contains__,
         get_tensor=tensors.__getitem__,
-        shard=lambda tensor, dim, world=None, rank=None: tensor.chunk(world or 2, dim=dim)[
-            1 if rank is None else rank
-        ].contiguous(),
+        shard=lambda tensor, dim, world=2, rank=1, contiguous=True: shard_tensor(
+            tensor, dim, rank, world, contiguous=contiguous
+        ),
         copy_in=copied.__setitem__,
     )
     mlp = _StubDeepseekV4MoE(
         SimpleNamespace(moe_intermediate_size=4, hidden_size=3),
-        hash_layer=True,
         moe_tp_size=2,
         moe_tp_rank=1,
         start_expert_id=3,
         num_experts_per_rank=1,
     )
 
-    DeepseekV4ForCausalLM._load_dsv4_moe(
-        mlp,
-        loader,
-        "layers.0.",
-        "model.layers.0.",
-        layer_id=0,
-        source_prefix=prefix,
-    )
+    DeepseekV4ForCausalLM._load_dsv4_moe(mlp, cast("W8A8WeightLoader", loader), "layers.0.", 0)
 
+    torch.testing.assert_close(copied["model.layers.0.mlp.tid2eid"], tensors[prefix + "gate.tid2eid.weight"])
     torch.testing.assert_close(
         mlp.experts_w13[0],
         torch.cat([tensors[expert_prefix + "gate_proj.weight"][2:], tensors[expert_prefix + "up_proj.weight"][2:]]),
@@ -197,74 +145,44 @@ def test_load_weights_reaches_routed_expert_aliases(
     prefix = f"layers.0.{module_name}."
     expert_prefix = prefix + "experts.0."
     gate_prefix = prefix + "gate." if gate_location == "nested" else "layers.0.gate."
-    tensors = {
-        "embed.weight": torch.zeros(1),
-        "norm.weight": torch.zeros(1),
-        "lm_head.weight": torch.zeros(1),
-        gate_prefix + "weight": torch.arange(6).reshape(2, 3),
-        gate_prefix + "tid2eid": torch.arange(2),
-        expert_prefix + gate_name + ".weight": torch.arange(12, dtype=torch.int8).reshape(4, 3),
-        expert_prefix + up_name + ".weight": torch.arange(12, 24, dtype=torch.int8).reshape(4, 3),
-        expert_prefix + down_name + ".weight": torch.arange(12, dtype=torch.int8).reshape(3, 4),
-        expert_prefix + gate_name + ".weight_scale": torch.ones(4, 1),
-        expert_prefix + up_name + ".weight_scale": torch.ones(4, 1),
-        expert_prefix + down_name + ".weight_scale": torch.ones(3, 1),
-    }
+    tensors = dict.fromkeys(
+        ("embed.weight", "norm.weight", "lm_head.weight", "hc_head_fn", "hc_head_base", "hc_head_scale"),
+        torch.zeros(1),
+    )
+    tensors.update(
+        {
+            gate_prefix + "weight": torch.arange(6).reshape(2, 3),
+            gate_prefix + "tid2eid": torch.arange(2),
+            expert_prefix + gate_name + ".weight": torch.arange(12, dtype=torch.int8).reshape(4, 3),
+            expert_prefix + up_name + ".weight": torch.arange(12, 24, dtype=torch.int8).reshape(4, 3),
+            expert_prefix + down_name + ".weight": torch.arange(12, dtype=torch.int8).reshape(3, 4),
+            expert_prefix + gate_name + ".weight_scale": torch.ones(4, 1),
+            expert_prefix + up_name + ".weight_scale": torch.ones(4, 1),
+            expert_prefix + down_name + ".weight_scale": torch.ones(3, 1),
+        }
+    )
 
-    class FakeWeightLoader:
-        def __init__(self, *args, **kwargs) -> None:
-            pass
+    class FakeWeightLoader(W8A8WeightLoader):
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            self.tp_size = 1
+            self.tp_rank = 0
 
         def has(self, name: str) -> bool:
             return name in tensors
 
         def get_tensor(self, name: str) -> torch.Tensor:
-            return tensors.get(name, torch.zeros(1))
-
-        def shard(
-            self,
-            tensor: torch.Tensor,
-            dim: int,
-            world: int | None = None,
-            rank: int | None = None,
-        ) -> torch.Tensor:
-            return tensor
+            return tensors[name]
 
         def copy_in(self, name: str, tensor: torch.Tensor) -> None:
             pass
 
-        def copy_shard(self, name: str, dim: int) -> None:
-            self.copy_in(name, self.shard(self.get_tensor(name), dim))
-
     monkeypatch.setattr(deepseek_v4_module, "W8A8WeightLoader", FakeWeightLoader)
 
-    mlp = _StubDeepseekV4MoE(
-        SimpleNamespace(moe_intermediate_size=4, hidden_size=3),
-        hash_layer=True,
-        moe_tp_size=1,
-        moe_tp_rank=0,
-        start_expert_id=0,
-        num_experts_per_rank=1,
-    )
-    attention = SimpleNamespace(
-        indexer=None,
-        process_weights_after_loading=lambda: None,
-    )
-
-    def _load_attention(*_args: object, **_kwargs: object) -> SimpleNamespace:
-        return attention
-
+    mlp = _StubDeepseekV4MoE(SimpleNamespace(moe_intermediate_size=4, hidden_size=3))
     owner = SimpleNamespace(
-        cfg=SimpleNamespace(
-            tp_size=1,
-            tp_rank=0,
-            n_layers=1,
-            n_heads=1,
-            moe_intermediate_size=4,
-            hidden_size=3,
-        ),
-        model=SimpleNamespace(layers=[SimpleNamespace(self_attn=attention, mlp=mlp)]),
-        _load_dsv4_attention=_load_attention,
+        cfg=SimpleNamespace(tp_size=1, tp_rank=0, n_layers=1),
+        model=SimpleNamespace(layers=[SimpleNamespace(self_attn=None, mlp=mlp)]),
+        _load_dsv4_attention=lambda *_args: None,
         _load_dsv4_moe=DeepseekV4ForCausalLM._load_dsv4_moe,
     )
     owner._load_dsv4_decoder_layer = MethodType(DeepseekV4ForCausalLM._load_dsv4_decoder_layer, owner)
@@ -283,7 +201,7 @@ def test_load_weights_reaches_routed_expert_aliases(
     assert mlp.process_calls == 1
 
 
-def _minimal_moe_loader_state(tensors: dict[str, torch.Tensor]) -> tuple[_StubDeepseekV4MoE, SimpleNamespace]:
+def _minimal_moe_loader_state(tensors: dict[str, torch.Tensor]) -> tuple[_StubDeepseekV4MoE, W8A8WeightLoader]:
     copied: dict[str, torch.Tensor] = {}
     loader = SimpleNamespace(
         has=tensors.__contains__,
@@ -292,7 +210,7 @@ def _minimal_moe_loader_state(tensors: dict[str, torch.Tensor]) -> tuple[_StubDe
         copy_in=copied.__setitem__,
     )
     mlp = _StubDeepseekV4MoE(SimpleNamespace(moe_intermediate_size=4, hidden_size=4))
-    return mlp, loader
+    return mlp, cast("W8A8WeightLoader", loader)
 
 
 @pytest.mark.parametrize(
@@ -319,14 +237,7 @@ def test_moe_loader_rejects_invalid_quantized_weight_layout(
     mlp, loader = _minimal_moe_loader_state(tensors)
 
     with pytest.raises(ValueError, match=error):
-        DeepseekV4ForCausalLM._load_dsv4_moe(
-            mlp,
-            loader,
-            "layers.0.",
-            "model.layers.0.",
-            layer_id=0,
-            source_prefix=prefix,
-        )
+        DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, "layers.0.", 0)
 
 
 def test_moe_loader_rejects_missing_quantization_scale() -> None:
@@ -343,15 +254,8 @@ def test_moe_loader_rejects_missing_quantization_scale() -> None:
     }
     mlp, loader = _minimal_moe_loader_state(tensors)
 
-    with pytest.raises(KeyError, match="expert 0 down scale not found"):
-        DeepseekV4ForCausalLM._load_dsv4_moe(
-            mlp,
-            loader,
-            "layers.0.",
-            "model.layers.0.",
-            layer_id=0,
-            source_prefix=prefix,
-        )
+    with pytest.raises(KeyError, match=r"experts\.0\.down_proj\.weight_scale"):
+        DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, "layers.0.", 0)
 
 
 def test_moe_loader_loads_packed_w4a8_expert_tensors() -> None:
@@ -375,14 +279,7 @@ def test_moe_loader_loads_packed_w4a8_expert_tensors() -> None:
     }
     mlp, loader = _minimal_moe_loader_state(tensors)
 
-    DeepseekV4ForCausalLM._load_dsv4_moe(
-        mlp,
-        loader,
-        "layers.0.",
-        "model.layers.0.",
-        layer_id=0,
-        source_prefix=prefix,
-    )
+    DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, "layers.0.", 0)
 
     assert mlp.w4a8_dynamic
     assert mlp.get_parameter("experts_w13").shape == (1, 4, 4)
@@ -412,14 +309,7 @@ def test_moe_loader_rejects_packed_w4a8_with_odd_hidden_size() -> None:
     mlp.cfg.hidden_size = 5
 
     with pytest.raises(ValueError, match="requires an even hidden size"):
-        DeepseekV4ForCausalLM._load_dsv4_moe(
-            mlp,
-            loader,
-            "layers.0.",
-            "model.layers.0.",
-            layer_id=0,
-            source_prefix=prefix,
-        )
+        DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, "layers.0.", 0)
 
 
 def test_moe_loader_preserves_legacy_shared_up_projection_scale() -> None:
@@ -436,7 +326,7 @@ def test_moe_loader_preserves_legacy_shared_up_projection_scale() -> None:
     }
     mlp, loader = _minimal_moe_loader_state(tensors)
 
-    DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, "layers.0.", "model.layers.0.", layer_id=0, source_prefix=prefix)
+    DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, "layers.0.", 0)
 
     torch.testing.assert_close(
         mlp.get_buffer("experts_w13_scale")[0],
