@@ -26,7 +26,6 @@ limitations under the License.
 #include <vector>
 
 #include "core/distributed_runtime/worker_model_codec.h"
-#include "core/framework/config/execution_config.h"
 #include "core/kv_cache/transfer/kv_transport_codec.h"
 #include "core/kv_cache/transfer/prefetch_result.h"
 #include "core/runtime/forward_input_encoding.h"
@@ -208,22 +207,6 @@ TEST(TransportCodecTest, PackedOutputRoundTripWithoutSharedMemory) {
   EXPECT_EQ(decoded.outputs[1].tokens[0].id, 9);
   EXPECT_EQ(decoded.prepared_token, 42);
 }
-
-class ScopedRawOutputTransport final {
- public:
-  ScopedRawOutputTransport()
-      : previous_(
-            ExecutionConfig::get_instance().use_contiguous_input_buffer()) {
-    // RAW_OUTPUT serialization uses Host tensors and needs no Device stream.
-    ExecutionConfig::get_instance().use_contiguous_input_buffer(false);
-  }
-  ~ScopedRawOutputTransport() {
-    ExecutionConfig::get_instance().use_contiguous_input_buffer(previous_);
-  }
-
- private:
-  bool previous_;
-};
 
 BlockTransferInfo make_block(int32_t src_id = 7,
                              TransferType transfer_type = TransferType::G2H,
@@ -953,18 +936,9 @@ TEST(TransportCodecTest, MissingLegacyVerifiedRoundsDecodeAsZeroOnReuse) {
 
 TEST(TransportCodecTest,
      SharedOutputPreservesVerifiedRoundsAndFollowingFields) {
-  const ScopedRawOutputTransport host_only;
-  const std::string name = SharedMemoryTransport::create_unique_name(
-      "verified_rounds_" + std::to_string(static_cast<int64_t>(getpid())),
-      /*dp_group=*/0,
-      ForwardType::RAW_OUTPUT,
-      /*rank=*/0);
-  bool writer_is_creator = false;
-  SharedMemoryTransport writer(
-      name, /*size=*/4096, writer_is_creator, ForwardType::RAW_OUTPUT);
-  bool reader_is_creator = false;
-  SharedMemoryTransport reader(
-      name, /*size=*/4096, reader_is_creator, ForwardType::RAW_OUTPUT);
+  const std::string name = "verified_rounds_" + std::to_string(getpid());
+  SharedMemoryTransport writer(name, /*size=*/4096);
+  SharedMemoryTransport reader(name, /*size=*/4096);
   constexpr int64_t kLargeRoundCount = (int64_t{1} << 33) + 7;
   const std::vector<SpeculativeTokenStats> stats{
       {1, 3, 1}, {0, 0, 1}, {2, 7, kLargeRoundCount}};

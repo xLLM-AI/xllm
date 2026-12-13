@@ -33,15 +33,6 @@ namespace xllm {
 using WorkerStepResults =
     std::vector<folly::Try<std::optional<RawForwardOutput>>>;
 
-// Validate the fixed worker grouping once, during engine initialization.
-// Non-driver engines have no worker clients and therefore a group width of 0.
-inline uint32_t get_workers_per_dp_rank(uint32_t worker_count,
-                                        uint32_t dp_size) {
-  CHECK_GT(dp_size, 0);
-  CHECK_EQ(worker_count % dp_size, 0);
-  return worker_count / dp_size;
-}
-
 // Inputs and their borrowed tensor storage stay alive until every RPC
 // completes. A successful empty shard still returns a RawForwardOutput.
 // RPC and shared-memory read failures must stop the step before the engine

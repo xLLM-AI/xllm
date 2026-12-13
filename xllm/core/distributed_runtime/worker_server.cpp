@@ -45,6 +45,7 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/parallel_state/parallel_topology.h"
 #include "core/platform/platform.h"
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
 #include "core/platform/numa_utils.h"
@@ -377,24 +378,17 @@ void WorkerServer::prepare_shm(
     std::unique_ptr<SharedMemoryTransport>& input_shm_manager,
     std::unique_ptr<SharedMemoryTransport>& output_shm_manager) {
   if (options.is_local() && options.enable_shm()) {
-    bool is_creator;
-    int32_t dp_local_tp_size =
-        parallel_args.world_size() / parallel_args.dp_size();
+    int32_t dp_local_tp_size = parallel_state::get_workers_per_dp_rank(
+        parallel_args.world_size(), parallel_args.dp_size());
     int32_t dp_group = parallel_args.rank() / dp_local_tp_size;
 
-    std::string name_prefix =
-        "xllm_" + net::extract_port(options.master_node_addr().value());
-    std::string name = SharedMemoryTransport::create_unique_name(
-        name_prefix, dp_group, ForwardType::RAW_INPUT, parallel_args.rank());
+    const auto& master_addr = options.master_node_addr().value();
     input_shm_manager = std::make_unique<SharedMemoryTransport>(
-        name, options.input_shm_size(), is_creator, ForwardType::RAW_INPUT);
-    LOG(INFO) << "Create input shared memory manager with name: " << name;
-
-    name = SharedMemoryTransport::create_unique_name(
-        name_prefix, dp_group, ForwardType::RAW_OUTPUT, parallel_args.rank());
+        SharedMemoryTransport::input_name(master_addr, dp_group),
+        options.input_shm_size());
     output_shm_manager = std::make_unique<SharedMemoryTransport>(
-        name, options.output_shm_size(), is_creator, ForwardType::RAW_OUTPUT);
-    LOG(INFO) << "Create output shared memory manager with name: " << name;
+        SharedMemoryTransport::output_name(master_addr, parallel_args.rank()),
+        options.output_shm_size());
   }
 }
 

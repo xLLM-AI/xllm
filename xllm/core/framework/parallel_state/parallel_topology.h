@@ -15,6 +15,8 @@ limitations under the License.
 
 #pragma once
 
+#include <glog/logging.h>
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -22,6 +24,13 @@ limitations under the License.
 #include "core/framework/parallel_state/rank_generator.h"
 
 namespace xllm::parallel_state {
+
+inline uint32_t get_workers_per_dp_rank(uint32_t worker_count,
+                                        int64_t dp_size) {
+  CHECK_GT(dp_size, 0);
+  CHECK_EQ(worker_count % dp_size, 0);
+  return worker_count / dp_size;
+}
 
 // Native LLM rank layout: DP x PCP x TP; MoE EP overlays the same world.
 // CP/DCP retain the public cp_size/kv_split_size configuration names. DCP

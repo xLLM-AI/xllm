@@ -31,7 +31,8 @@ limitations under the License.
 #include "core/distributed_runtime/remote_worker.h"
 #include "core/framework/config/execution_config.h"
 #include "core/kv_cache/layout/kv_cache_allocation.h"
-#include "core/transport/worker_transport.h"
+#include "core/runtime/options.h"
+#include "core/util/tensor_codec.h"
 #include "runtime/forward_params.h"
 
 namespace xllm {
@@ -257,7 +258,6 @@ class RpcChannelTest : public ::testing::Test {
   ModelRoutingService service_;
   brpc::Server server_;
   RpcChannel rpc_;
-  CommChannel& channel_ = rpc_;
 };
 
 KVCacheAllocation make_cache_allocation(CacheNamespace cache_namespace) {
@@ -279,15 +279,15 @@ TEST_F(RpcChannelTest, NegotiatesCacheAllocationBeforeSendingMetadata) {
   const auto allocation = make_cache_allocation(CacheNamespace::MAIN);
   const KVCacheAllocation legacy{allocation.shape, nullptr, nullptr};
   service_.advertise_allocation_version(/*version=*/1);
-  ASSERT_TRUE(channel_.hello());
-  EXPECT_TRUE(channel_.allocate_kv_cache(legacy));
+  ASSERT_TRUE(rpc_.hello());
+  EXPECT_TRUE(rpc_.allocate_kv_cache(legacy, /*with_transfer=*/false));
   EXPECT_EQ(service_.allocations_with_transfer(), 0);
-  EXPECT_TRUE(channel_.allocate_kv_cache_with_transfer(legacy));
+  EXPECT_TRUE(rpc_.allocate_kv_cache(legacy, /*with_transfer=*/true));
   EXPECT_EQ(service_.allocations_with_transfer(), 1);
   EXPECT_EQ(service_.legacy_allocations(), 2);
-  EXPECT_TRUE(channel_.allocate_kv_cache(allocation));
+  EXPECT_TRUE(rpc_.allocate_kv_cache(allocation, /*with_transfer=*/false));
   EXPECT_EQ(service_.allocations_with_transfer(), 1);
-  EXPECT_TRUE(channel_.allocate_kv_cache_with_transfer(allocation));
+  EXPECT_TRUE(rpc_.allocate_kv_cache(allocation, /*with_transfer=*/true));
   EXPECT_EQ(service_.allocations_with_transfer(), 2);
   EXPECT_EQ(service_.versioned_allocations(), 2);
 
@@ -296,10 +296,10 @@ TEST_F(RpcChannelTest, NegotiatesCacheAllocationBeforeSendingMetadata) {
   for (const uint32_t version : {0u, 2u}) {
     SCOPED_TRACE(version);
     service_.advertise_allocation_version(version);
-    ASSERT_TRUE(channel_.hello());
-    EXPECT_FALSE(channel_.allocate_kv_cache(allocation));
-    EXPECT_FALSE(channel_.allocate_kv_cache_with_transfer(allocation));
-    EXPECT_TRUE(channel_.allocate_kv_cache(legacy));
+    ASSERT_TRUE(rpc_.hello());
+    EXPECT_FALSE(rpc_.allocate_kv_cache(allocation, /*with_transfer=*/false));
+    EXPECT_FALSE(rpc_.allocate_kv_cache(allocation, /*with_transfer=*/true));
+    EXPECT_TRUE(rpc_.allocate_kv_cache(legacy, /*with_transfer=*/false));
   }
   EXPECT_EQ(service_.allocations_with_transfer(), 2);
   EXPECT_EQ(service_.legacy_allocations(), 4);
@@ -318,21 +318,16 @@ TEST_F(RpcChannelTest, RemoteWorkerNegotiatesDraftBeforeEitherAllocationRpc) {
       .master_node_addr(address)
       .input_shm_size(4096)
       .output_shm_size(4096);
-  auto transport = std::make_unique<WorkerTransport>(
-      address, /*rank=*/0, /*dp_local_tp_size=*/1, options);
-  RemoteWorker worker(/*global_rank=*/0,
-                      address,
-                      torch::Device(torch::kCPU),
-                      std::move(transport));
-
-  EXPECT_TRUE(worker.allocate_kv_cache_async(allocation).get());
-  EXPECT_TRUE(worker.allocate_kv_cache_with_transfer_async(allocation).get());
-  EXPECT_EQ(service_.draft_allocations(), 2);
-  EXPECT_EQ(service_.allocations_with_transfer(), 1);
-
+  {
+    RemoteWorker worker(/*global_rank=*/0, address, options);
+    EXPECT_TRUE(worker.allocate_kv_cache_async(allocation).get());
+    EXPECT_TRUE(worker.allocate_kv_cache_with_transfer_async(allocation).get());
+    EXPECT_EQ(service_.draft_allocations(), 2);
+    EXPECT_EQ(service_.allocations_with_transfer(), 1);
+  }
   // The first v1 workers understand only the target layout.
   service_.advertise_allocation_version(/*version=*/1);
-  ASSERT_TRUE(worker.wait_for_server_ready(address));
+  RemoteWorker worker(/*global_rank=*/0, address, options);
   EXPECT_FALSE(worker.allocate_kv_cache_async(allocation).get());
   EXPECT_FALSE(worker.allocate_kv_cache_with_transfer_async(allocation).get());
   EXPECT_EQ(service_.versioned_allocations(), 2);
@@ -345,7 +340,7 @@ TEST_F(RpcChannelTest, PreservesBothInputDomainsOnOneForwardChannel) {
     ForwardInput input(multimodal);
     folly::Promise<std::optional<RawForwardOutput>> promise;
     auto future = promise.getSemiFuture();
-    channel_.execute_model_async(input, promise);
+    rpc_.execute_model_async(input, promise, /*encoding=*/nullptr);
     const auto output = std::move(future).get();
     ASSERT_TRUE(output.has_value());
     ASSERT_EQ(output->outputs.size(), 1);
@@ -353,10 +348,7 @@ TEST_F(RpcChannelTest, PreservesBothInputDomainsOnOneForwardChannel) {
     const int64_t expected_token = multimodal ? 2 : 1;
     EXPECT_EQ(output->outputs[0].tokens[0].id, expected_token);
 
-    folly::Promise<std::optional<RawForwardOutput>> last_promise;
-    auto last_future = last_promise.getSemiFuture();
-    ASSERT_TRUE(channel_.get_last_step_result_async(last_promise));
-    const auto last = std::move(last_future).get();
+    const auto last = rpc_.get_last_step_result();
     ASSERT_TRUE(last.has_value());
     ASSERT_EQ(last->outputs.size(), 1);
     ASSERT_EQ(last->outputs[0].tokens.size(), 1);
@@ -365,15 +357,15 @@ TEST_F(RpcChannelTest, PreservesBothInputDomainsOnOneForwardChannel) {
 }
 
 TEST_F(RpcChannelTest, PreservesResidencyGenerationAcrossLifecycleRpcs) {
-  ASSERT_TRUE(channel_.sleep(MasterStatus::DEEP_SLEEP, /*transition_id=*/41));
   WakeupOptions options;
   options.master_status = MasterStatus::DEEP_SLEEP;
   options.transition_id = 41;
+  ASSERT_TRUE(rpc_.sleep(options.master_status, options.transition_id));
   options.remote_addrs = {"source:1234"};
   options.src_weight_segments = {{{128, 256}}};
-  EXPECT_TRUE(channel_.wakeup(options));
+  EXPECT_TRUE(rpc_.wakeup(options));
   options.transition_id = 40;
-  EXPECT_FALSE(channel_.wakeup(options));
+  EXPECT_FALSE(rpc_.wakeup(options));
 }
 
 TEST_F(RpcChannelTest, RestoreAcknowledgesRegistrationBeforeCopyCompletion) {
@@ -381,12 +373,8 @@ TEST_F(RpcChannelTest, RestoreAcknowledgesRegistrationBeforeCopyCompletion) {
       butil::endpoint2str(server_.listen_address()).c_str();
   runtime::Options options;
   options.enable_shm(false);
-  auto channel = std::make_unique<WorkerTransport>(
-      address, /*rank=*/0, /*dp_local_tp_size=*/1, options);
-  RemoteWorker worker(/*global_rank=*/0,
-                      address,
-                      torch::Device(torch::kCPU),
-                      std::move(channel));
+  RemoteWorker worker(
+      /*global_rank=*/0, address, options);
   auto release_restore = folly::makeGuard([this]() {
     service_.allow_restore_registration();
     service_.allow_restore_completion();
@@ -400,7 +388,7 @@ TEST_F(RpcChannelTest, RestoreAcknowledgesRegistrationBeforeCopyCompletion) {
   ASSERT_EQ(registration_requested.wait_for(std::chrono::seconds(5)),
             std::future_status::ready);
   ForwardInput input;
-  auto forward = worker.step_remote_async(input);
+  auto forward = worker.step_remote_async(input, /*encoding=*/nullptr);
   EXPECT_EQ(completion_requested.wait_for(std::chrono::milliseconds(50)),
             std::future_status::timeout);
   EXPECT_FALSE(forward.isReady());
@@ -419,15 +407,11 @@ TEST_F(RpcChannelTest, RestoreAcknowledgesRegistrationBeforeCopyCompletion) {
 }
 
 TEST_F(RpcChannelTest, RejectsCompletionForAnUnregisteredRestore) {
-  EXPECT_FALSE(channel_.wait_for_kv_blocks_transfer(/*batch_id=*/73));
+  EXPECT_FALSE(rpc_.wait_for_kv_blocks_transfer(/*batch_id=*/73));
 }
 
-TEST_F(RpcChannelTest, CompletesPromiseWhenLastStepResultRpcFails) {
-  folly::Promise<std::optional<RawForwardOutput>> promise;
-  auto future = promise.getSemiFuture();
-  EXPECT_FALSE(channel_.get_last_step_result_async(promise));
-  ASSERT_TRUE(future.isReady());
-  EXPECT_FALSE(std::move(future).get().has_value());
+TEST_F(RpcChannelTest, RejectsFailedLastStepResults) {
+  EXPECT_FALSE(rpc_.get_last_step_result());
 }
 
 }  // namespace

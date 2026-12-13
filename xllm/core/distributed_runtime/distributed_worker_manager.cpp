@@ -501,7 +501,8 @@ void DistributedWorkerManager::connect_worker_clients(
   const auto& devices = options.devices();
   const int32_t each_node_ranks = static_cast<int32_t>(devices.size());
   const int32_t world_size = each_node_ranks * options.nnodes();
-  const int32_t dp_local_tp_size = world_size / options.dp_size();
+  auto client_options = options;
+  client_options.world_size(world_size);
   auto collective_service = std::make_shared<CollectiveService>(world_size);
   XllmServer* collective_server =
       ServerRegistry::get_instance().register_server(collective_server_name_);
@@ -519,14 +520,8 @@ void DistributedWorkerManager::connect_worker_clients(
     const auto it = worker_addrs_map.find(rank);
     CHECK(it != worker_addrs_map.end())
         << "Not all workers connected to engine server. Missing rank " << rank;
-    // TODO(CP): support shared memory with CP.
-    auto transport = std::make_unique<WorkerTransport>(
-        it->second, rank, dp_local_tp_size, options);
     worker_clients_.emplace_back(
-        std::make_shared<RemoteWorker>(rank,
-                                       it->second,
-                                       devices[rank % each_node_ranks],
-                                       std::move(transport)));
+        std::make_shared<RemoteWorker>(rank, it->second, client_options));
   }
 }
 
