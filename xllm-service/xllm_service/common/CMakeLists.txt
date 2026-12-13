@@ -39,7 +39,6 @@ cc_library(
     glog::glog
     gflags::gflags
     nlohmann_json::nlohmann_json
-    SMHasherSupport
     proto_xllm
     xxHash
 )

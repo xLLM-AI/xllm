@@ -4,7 +4,7 @@ sidebar:
   order: 50
 ---
 ## 功能介绍
-xLLM支持prefix_cache匹配。prefix_cache基于mermer_hash，使用lru淘汰策略，提供更极致的匹配效率，同时提高prefix_cache命中率。
+xLLM 使用 128 位 XXH3 哈希值匹配缓存的前缀，并按照最近最少使用（LRU）策略淘汰缓存块。
 同时对prefix_cache进行了优化，支持continuous_scheduler和chunked_scheduler，在prefill之后即更新
 prefix_cache，提高匹配时效性，同时对于chunked_scheduler，支持多阶段chunked_prefill匹配，减少计算量并尽可能减少kv_cache占用。
 

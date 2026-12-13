@@ -60,7 +60,7 @@ xllm-service/
 git clone https://github.com/xLLM-AI/xllm.git
 cd xllm
 git submodule update --init third_party/brpc third_party/cpprestsdk third_party/etcd_cpp_apiv3 \
-    third_party/minja third_party/sentencepiece third_party/smhasher third_party/xxHash
+    third_party/minja third_party/sentencepiece third_party/xxHash
 cd xllm-service
 ```
 #### 编译

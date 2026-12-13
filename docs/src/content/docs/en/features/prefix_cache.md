@@ -4,7 +4,7 @@ sidebar:
   order: 50
 ---
 ## Feature Introduction
-xLLM supports prefix cache matching. The prefix cache is based on `murmur_hash` and uses an LRU eviction policy, delivering superior matching efficiency and increased prefix cache hit rates.
+xLLM uses 128-bit XXH3 hashes to match cached prefixes and evicts blocks using a least recently used (LRU) policy.
 Additionally, the prefix cache has been optimized to support the `continuous_scheduler` and `chunked_scheduler`. The cache is updated immediately after prefill operations, enhancing matching timeliness. For the `chunked_scheduler`, multi-stage chunked prefill matching is supported, reducing computational overhead and minimizing KV cache usage as much as possible.
 
 ## Usage

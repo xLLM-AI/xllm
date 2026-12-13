@@ -76,7 +76,6 @@ cc_library(
     :kv_transfer_completion
     glog::glog
     Boost::serialization
-    SMHasherSupport
     torch
 )
 target_link_libraries(kv_cache_block PRIVATE Folly::folly)
