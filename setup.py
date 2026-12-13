@@ -580,13 +580,12 @@ class ExtBuild(build_ext):
             )
             _stage_python_kernel_package(py_pkg_src, py_pkg_dst, self.device)
 
-        # Incremental builds may still contain operator bundles under xllm.
-        for name in ("opp", "triton_npu"):
-            legacy_bundle = os.path.join(extdir, name)
-            if os.path.islink(legacy_bundle) or os.path.isfile(legacy_bundle):
-                os.remove(legacy_bundle)
-            elif os.path.isdir(legacy_bundle):
-                shutil.rmtree(legacy_bundle)
+        # Operators come from CANN and xllm-kernel; remove old vendor bundles.
+        legacy_opp = os.path.join(extdir, "opp")
+        if os.path.islink(legacy_opp) or os.path.isfile(legacy_opp):
+            os.remove(legacy_opp)
+        elif os.path.isdir(legacy_opp):
+            shutil.rmtree(legacy_opp)
 
         _stage_mooncake_runtime_binaries(cmake_dir, extdir)
 

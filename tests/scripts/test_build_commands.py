@@ -80,14 +80,10 @@ class BuildCommandsTest(unittest.TestCase):
                 stale_vendor = self.extdir / "opp" / "vendors" / "custom_xllm_math"
                 stale_vendor.mkdir(parents=True)
                 (stale_vendor / "old-kernel.o").write_bytes(b"stale operator")
-                stale_triton = self.extdir / "triton_npu/binary"
-                stale_triton.mkdir(parents=True)
-                (stale_triton / "old.npubin").touch()
 
                 self._build_targets(command)
 
                 self.assertFalse((self.extdir / "opp").exists())
-                self.assertFalse((self.extdir / "triton_npu").exists())
                 self.setup._stage_native_sdk.assert_called_once_with(
                     "cmake", str(self.cmake_dir), str(self.extdir), self.env
                 )
