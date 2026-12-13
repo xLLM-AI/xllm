@@ -25,7 +25,6 @@ limitations under the License.
 
 #include "api_service/call.h"
 #include "common/metrics.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/service_config.h"
 #include "dit_engine.h"
@@ -46,9 +45,8 @@ DiTMaster::DiTMaster(const Options& options) : Master(options) {
       << "Disaggregated PD is not supported by the DiT engine.";
   CHECK(options_.host_blocks_factor() <= 1.0)
       << "Basic host KV cache offload is not supported by the DiT engine.";
-  const std::string& model_impl = ModelConfig::get_instance().model_impl();
   const DiTRequestPolicy request_policy =
-      resolve_dit_request_policy(options_, model_impl);
+      resolve_dit_request_policy(options_, options_.model_impl());
   if (request_policy.required_batch_size.has_value()) {
     CHECK_EQ(options_.max_requests_per_batch(),
              *request_policy.required_batch_size);
@@ -59,7 +57,7 @@ DiTMaster::DiTMaster(const Options& options) : Master(options) {
   engine_options.model_path(options_.model_path())
       .model_id(options_.model_id())
       .random_seed(options_.random_seed())
-      .model_impl(model_impl)
+      .model_impl(options_.model_impl())
       .extension_impl(options_.extension_impl())
       .devices(devices_)
       .backend(options_.backend())
