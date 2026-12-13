@@ -59,6 +59,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-dir", type=Path, required=True)
     parser.add_argument("--binary-dir", type=Path, required=True)
+    parser.add_argument("--stamp", type=Path, required=True)
     args = parser.parse_args()
     target = driver.active.get_current_target()
     source_dir = args.source_dir.resolve()
@@ -67,8 +68,9 @@ def main() -> None:
     versions["python"] = platform.python_version()
     versions["target"] = str(target)
     fingerprint = _fingerprint(source_dir, versions)
-    marker = binary_dir / ".cache_fingerprint"
+    marker = args.stamp
     if marker.is_file() and marker.read_text().strip() == fingerprint and any(binary_dir.glob("*.npubin")):
+        marker.touch()
         logger.info("Native NPU Triton binaries are up to date: %s", binary_dir)
         return
 

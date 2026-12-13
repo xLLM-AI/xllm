@@ -69,7 +69,6 @@ class BuildCommandsTest(unittest.TestCase):
                 stack.enter_context(mock.patch.object(self.setup, "BUILD_EXPORT", export))
                 for stage in (
                     "_stage_native_sdk",
-                    "_stage_triton_npu_runtime_binaries",
                     "_stage_mooncake_runtime_binaries",
                     "_stage_mlu_triton_kernels",
                     "_stage_triton_compiler_package",
@@ -81,10 +80,14 @@ class BuildCommandsTest(unittest.TestCase):
                 stale_vendor = self.extdir / "opp" / "vendors" / "custom_xllm_math"
                 stale_vendor.mkdir(parents=True)
                 (stale_vendor / "old-kernel.o").write_bytes(b"stale operator")
+                stale_triton = self.extdir / "triton_npu/binary"
+                stale_triton.mkdir(parents=True)
+                (stale_triton / "old.npubin").touch()
 
                 self._build_targets(command)
 
                 self.assertFalse((self.extdir / "opp").exists())
+                self.assertFalse((self.extdir / "triton_npu").exists())
                 self.setup._stage_native_sdk.assert_called_once_with(
                     "cmake", str(self.cmake_dir), str(self.extdir), self.env
                 )
@@ -98,10 +101,8 @@ class BuildCommandsTest(unittest.TestCase):
                 self.assertEqual(targets, expected)
                 self.assertEqual(build.kwargs["env"], self.env)
 
-        self.assertEqual(
-            (self.root / "build" / "xllm" / "core" / "server" / "xllm").read_text(encoding="utf-8"),
-            "native executable",
-        )
+        server = self.root / "build/xllm/core/server/xllm"
+        self.assertEqual(server.resolve(), self.extdir / "xllm")
 
     def test_native_build_uses_job_budget_and_preserves_operator_override(self) -> None:
         for override, expected in (({}, None), ({"OPS_CPU_NUMBER": "4"}, "4")):

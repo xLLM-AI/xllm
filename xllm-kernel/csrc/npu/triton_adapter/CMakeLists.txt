@@ -25,31 +25,34 @@ cc_library(
     glog::glog
 )
 
-if(DEFINED ENV{TRITON_BINARY_PATH} AND NOT "$ENV{TRITON_BINARY_PATH}" STREQUAL "")
-  # User-provided bundles are read-only inputs, never compiler output.
-  set(TRITON_BIN_PATH "$ENV{TRITON_BINARY_PATH}" CACHE INTERNAL "NPU Triton binaries")
+# Native tests and the wheel share the same package layout.
+if(CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+  get_filename_component(_package_root "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}" DIRECTORY)
 else()
-  set(TRITON_BIN_PATH "${CMAKE_BINARY_DIR}/xllm-kernel/triton_npu/binary"
-    CACHE INTERNAL "NPU Triton binaries")
-
-  find_package(Python3 COMPONENTS Interpreter REQUIRED)
-  file(GLOB_RECURSE TRITON_KERNEL_SOURCES CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.py")
-  set(_triton_builder "${PROJECT_SOURCE_DIR}/scripts/build_support/npu_triton.py")
-  set(_triton_stamp "${CMAKE_CURRENT_BINARY_DIR}/binaries.stamp")
-  add_custom_command(
-    OUTPUT "${_triton_stamp}"
-    COMMAND ${CMAKE_COMMAND} -E env
-      "PYTHONPATH=${PROJECT_SOURCE_DIR}:$ENV{PYTHONPATH}"
-      ${Python3_EXECUTABLE} "${_triton_builder}"
-        --source-dir "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
-        --binary-dir "${TRITON_BIN_PATH}"
-    COMMAND ${CMAKE_COMMAND} -E touch "${_triton_stamp}"
-    DEPENDS "${_triton_builder}" ${TRITON_KERNEL_SOURCES}
-    COMMENT "Compiling native NPU Triton kernels"
-    VERBATIM)
-  add_custom_target(triton_npu_binaries DEPENDS "${_triton_stamp}")
-  add_dependencies(triton_adapter triton_npu_binaries)
+  set(_package_root "${CMAKE_BINARY_DIR}")
 endif()
-target_compile_definitions(triton_adapter PUBLIC
-  TRITON_BINARY_PATH="${TRITON_BIN_PATH}")
+set(_triton_dir "${_package_root}/xllm_kernel/triton_npu/binary")
+set(_triton_stamp "${CMAKE_CURRENT_BINARY_DIR}/binaries.stamp")
+# The wheel build tree may be cleaned independently of the CMake tree.
+if(NOT IS_DIRECTORY "${_triton_dir}")
+  file(REMOVE "${_triton_stamp}")
+endif()
+
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+file(GLOB_RECURSE TRITON_KERNEL_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.py")
+set(_triton_builder "${PROJECT_SOURCE_DIR}/scripts/build_support/npu_triton.py")
+add_custom_command(
+  OUTPUT "${_triton_stamp}"
+  COMMAND ${CMAKE_COMMAND} -E env
+    "PYTHONPATH=${PROJECT_SOURCE_DIR}:$ENV{PYTHONPATH}"
+    ${Python3_EXECUTABLE} "${_triton_builder}"
+      --source-dir "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
+      --binary-dir "${_triton_dir}"
+      --stamp "${_triton_stamp}"
+  DEPENDS "${_triton_builder}" ${TRITON_KERNEL_SOURCES}
+  COMMENT "Compiling native NPU Triton kernels"
+  VERBATIM)
+add_custom_target(triton_npu_binaries DEPENDS "${_triton_stamp}")
+add_dependencies(triton_adapter triton_npu_binaries)
+install(DIRECTORY "${_triton_dir}" DESTINATION xllm_kernel/triton_npu)

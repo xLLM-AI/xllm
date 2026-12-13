@@ -73,8 +73,7 @@ class KernelRegistry {
   KernelRegistry(const KernelRegistry&) = delete;
   KernelRegistry& operator=(const KernelRegistry&) = delete;
 
-  bool register_kernel(const std::string& kernel_name,
-                       const std::string& binary_path);
+  bool register_kernel(const std::string& kernel_name);
 
   // return kernel stub handle, which is used to call the kernel function
   KernelStubHandle get_kernel_stub(const std::string& kernel_name) const;
