@@ -37,7 +37,6 @@ limitations under the License.
 #include <utility>
 
 #include "common/metrics.h"
-#include "core/common/fast_tokenizer_backend.h"
 #include "core/distributed_runtime/spawn_worker_protocol.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
@@ -46,6 +45,7 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/tokenizer/fast_tokenizer_backend.h"
 #include "core/platform/platform.h"
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
 #include "core/platform/numa_utils.h"

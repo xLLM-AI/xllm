@@ -24,7 +24,6 @@ limitations under the License.
 #include <string_view>
 #include <vector>
 
-#include "core/common/fast_tokenizer_backend.h"
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 #include "core/framework/config/distributed_config.h"
@@ -37,6 +36,7 @@ limitations under the License.
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
+#include "core/framework/tokenizer/fast_tokenizer_backend.h"
 
 namespace xllm::config {
 namespace {

@@ -25,13 +25,13 @@ limitations under the License.
 #include "core/platform/npu/startup.h"
 #endif
 
-#include "core/common/fast_tokenizer_backend.h"
 #include "core/common/native_library.h"
 #include "core/common/prefill_policy.h"
 #include "core/distributed_runtime/spawn_worker_protocol.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/eplb/eplb_options.h"
+#include "core/framework/tokenizer/fast_tokenizer_backend.h"
 #include "core/framework/transfer/mooncake_transfer_engine.h"
 #include "core/runtime/forward_params.h"
 #include "core/runtime/options.h"

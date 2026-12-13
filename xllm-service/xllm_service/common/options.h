@@ -19,7 +19,7 @@ limitations under the License.
 #include <string>
 
 #include "common/macros.h"
-#include "core/common/fast_tokenizer_backend.h"
+#include "core/framework/tokenizer/fast_tokenizer_backend.h"
 
 namespace xllm_service {
 

@@ -30,7 +30,6 @@ namespace py = pybind11;
 #include <vector>
 
 #include "api_service/api_service.h"
-#include "core/common/fast_tokenizer_backend.h"
 #include "core/common/global_flags.h"
 #include "core/common/instance_name.h"
 #include "core/common/metrics.h"
@@ -62,6 +61,7 @@ namespace py = pybind11;
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model_loader/hf_model_config.h"
+#include "core/framework/tokenizer/fast_tokenizer_backend.h"
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
 #include "core/framework/transfer/mooncake_transfer_engine.h"
 #endif

@@ -23,8 +23,8 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "core/common/fast_tokenizer_backend.h"
 #include "core/common/macros.h"
+#include "core/framework/tokenizer/fast_tokenizer_backend.h"
 
 namespace xllm {
 

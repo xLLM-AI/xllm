@@ -18,7 +18,7 @@ limitations under the License.
 
 #include <tokenizers.h>
 
-#include "core/common/fast_tokenizer_backend.h"
+#include "core/framework/tokenizer/fast_tokenizer_backend.h"
 #include "tokenizer/tokenizer.h"
 
 namespace xllm_service {

@@ -12,6 +12,7 @@ cc_library(
     tiktoken_tokenizer.h
     sentencepiece_tokenizer.h
     fast_tokenizer.h
+    fast_tokenizer_backend.h
     rwkv_tokenizer.h
     tokenizer_proxy.h
   SRCS

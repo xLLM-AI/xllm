@@ -26,8 +26,8 @@ limitations under the License.
 
 #include "common/macros.h"
 #include "common/types.h"
-#include "core/common/fast_tokenizer_backend.h"
 #include "core/framework/eplb/eplb_options.h"
+#include "core/framework/tokenizer/fast_tokenizer_backend.h"
 
 namespace xllm {
 

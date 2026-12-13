@@ -4,7 +4,7 @@ use std::ffi::{c_char, CStr};
 use std::{fs, ptr, slice, str};
 use tokenizers::{Result, Tokenizer};
 
-// Keep in sync with FastTokenizerBackend in core/common/fast_tokenizer_backend.h.
+// Keep in sync with FastTokenizerBackend in core/framework/tokenizer/fast_tokenizer_backend.h.
 const HF: i32 = 0;
 const FASTOKENS: i32 = 1;
 const AUTO: i32 = 2;

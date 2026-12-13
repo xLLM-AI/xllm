@@ -21,7 +21,7 @@ limitations under the License.
 #include "common/global_gflags.h"
 #include "common/types.h"
 #include "common/utils.h"
-#include "core/common/fast_tokenizer_backend.h"
+#include "core/framework/tokenizer/fast_tokenizer_backend.h"
 
 namespace xllm_service {
 
