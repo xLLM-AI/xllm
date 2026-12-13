@@ -25,6 +25,7 @@ limitations under the License.
 #include <utility>
 
 #include "common/macros.h"
+#include "core/disaggregation/pd_kv_response.h"
 #include "core/disaggregation/pd_request_converter.h"
 #include "core/distributed_runtime/kv_transfer_coordinator.h"
 #include "core/framework/batch/batch_group.h"
@@ -43,22 +44,10 @@ namespace xllm {
 std::unique_ptr<PDConnector> PDConnector::create(
     SchedulerTaskQueue& scheduler_tasks,
     KVCacheManager* cache,
-    std::shared_ptr<KVTransferCoordinator> transport) {
+    std::shared_ptr<KVTransferCoordinator> transport,
+    std::string transfer_mode) {
   return std::make_unique<DisaggPDConnector>(
-      scheduler_tasks, cache, std::move(transport));
-}
-
-bool has_rank_preserving_kv_groups(const proto::DisaggResponse& response) {
-  return std::all_of(
-      response.groups().begin(),
-      response.groups().end(),
-      [](const proto::KVTransferGroup& group) {
-        const std::optional<BlockType> block_type =
-            block_type_from_cache_group_id(group.group_id());
-        return block_type.has_value() &&
-               (block_type.value() == BlockType::KV ||
-                !is_kv_split_cache_block_type(block_type.value()));
-      });
+      scheduler_tasks, cache, std::move(transport), std::move(transfer_mode));
 }
 
 namespace {
@@ -113,11 +102,21 @@ void install_push_destination(Request& request,
                               const InstanceInfo& remote_info,
                               const proto::DisaggResponse& resp,
                               int32_t kv_split_size) {
+  const bool rank_local_mapping =
+      kv_split_size > 1 &&
+      std::all_of(resp.groups().begin(),
+                  resp.groups().end(),
+                  [](const proto::KVTransferGroup& group) {
+                    const std::optional<BlockType> block_type =
+                        block_type_from_cache_group_id(group.group_id());
+                    return block_type.has_value() &&
+                           (block_type.value() == BlockType::KV ||
+                            !is_kv_split_cache_block_type(block_type.value()));
+                  });
   for (auto& sequence : request.sequences()) {
     TransferKVInfo info;
     info.request_id = request.request_id();
-    info.rank_local_mapping =
-        kv_split_size > 1 && has_rank_preserving_kv_groups(resp);
+    info.rank_local_mapping = rank_local_mapping;
     info.mappings.reserve(resp.groups_size());
     for (const proto::KVTransferGroup& proto_group : resp.groups()) {
       KVTransferMapping mapping;
@@ -130,7 +129,6 @@ void install_push_destination(Request& request,
     info.dp_rank = resp.dp_rank();
     info.remote_instance_info = remote_info;
 
-    // VirtualMemory mode: save destination offsets from D-node
     if (resp.virtual_kv_cache_layer_global_offsets_size() > 0) {
       info.dst_virtual_kv_cache_layer_global_offsets.reserve(
           resp.virtual_kv_cache_layer_global_offsets_size());
@@ -160,8 +158,10 @@ void install_push_destination(Request& request,
 DisaggPDConnector::DisaggPDConnector(
     SchedulerTaskQueue& scheduler_tasks,
     KVCacheManager* cache,
-    std::shared_ptr<KVTransferCoordinator> transport)
+    std::shared_ptr<KVTransferCoordinator> transport,
+    std::string transfer_mode)
     : KVConnector(scheduler_tasks),
+      transfer_mode_(std::move(transfer_mode)),
       cache_(cache),
       transport_(std::move(transport)) {}
 
@@ -186,14 +186,14 @@ proto::DisaggPDService_Stub* DisaggPDConnector::channel_for(
   return channels_.emplace(address, std::move(stub)).first->second.get();
 }
 
-Status DisaggPDConnector::reserve_decode(Request& request,
-                                         const InstanceInfo& prefill,
-                                         const InstanceInfo& decode,
-                                         bool push,
-                                         int32_t& remote_status) {
+folly::Expected<int32_t, Status> DisaggPDConnector::reserve_decode(
+    Request& request,
+    const InstanceInfo& prefill,
+    const InstanceInfo& decode) {
   auto* stub = channel_for(decode.rpc_address);
   if (stub == nullptr) {
-    return {StatusCode::UNKNOWN, "Fail to create rpc channel"};
+    return folly::makeUnexpected(
+        Status{StatusCode::UNKNOWN, "Fail to create rpc channel"});
   }
   if (request.state().pd_reservation_id.empty()) {
     request.state().pd_reservation_id = ShortUUID().random();
@@ -202,8 +202,8 @@ Status DisaggPDConnector::reserve_decode(Request& request,
   proto::DisaggRequests reqs;
   proto::DisaggResponses resps;
   reqs.set_prefill_name(prefill.name);
-  // The RPC supports batches; dispatch admits one request at a time.
-  fill_pd_request(request, reqs.add_reqs());
+  auto* proto_request = reqs.add_reqs();
+  fill_pd_request(request, proto_request);
   reqs.mutable_cluster_infos()->mutable_cluster_ids()->Add(
       prefill.cluster_ids.begin(), prefill.cluster_ids.end());
   reqs.mutable_cluster_infos()->mutable_addrs()->Add(prefill.addrs.begin(),
@@ -219,33 +219,36 @@ Status DisaggPDConnector::reserve_decode(Request& request,
   stub->AddNewRequests(&cntl, &reqs, &resps, nullptr);
   const double allocation_rpc_seconds = allocation_rpc_timer.elapsed_seconds();
 
-  // An ambiguous RPC failure also needs a release at the endpoint that
-  // received the allocation. A later discovery update cannot redirect it.
-  const std::string endpoint =
-      cntl.remote_side().port > 0
-          ? butil::endpoint2str(cntl.remote_side()).c_str()
-          : decode.rpc_address;
-  if (cntl.Failed()) {
-    request.state().decode_rpc_address = endpoint;
+  const bool rpc_failed = cntl.Failed();
+  const auto* response = !rpc_failed && resps.resps_size() == 1
+                             ? &resps.resps(/*index=*/0)
+                             : nullptr;
+  if (response && response->status_code() != 200) {
+    return response->status_code();
+  }
+  // An ambiguous failure still needs a release at the original endpoint.
+  const auto endpoint = cntl.remote_side();
+  request.state().decode_rpc_address =
+      endpoint.port > 0 ? butil::endpoint2str(endpoint).c_str()
+                        : decode.rpc_address;
+  if (rpc_failed) {
     LOG(ERROR) << "Decode reservation RPC failed for " << request.request_id()
                << ": " << cntl.ErrorText();
-    return {StatusCode::UNKNOWN,
-            "Failed to add new requests to decode instance"};
+    return folly::makeUnexpected(Status{
+        StatusCode::UNKNOWN, "Failed to add new requests to decode instance"});
   }
-  CHECK_EQ(resps.resps_size(), 1);
-  const auto& response = resps.resps(0);
-  remote_status = response.status_code();
-  if (remote_status != 200) {
-    return {};
+  if (!response) {
+    return folly::makeUnexpected(
+        Status{StatusCode::UNKNOWN, "Invalid Decode reservation response"});
   }
-  request.state().decode_rpc_address = endpoint;
-  if (!reqs.reqs(0).media_spans().empty() &&
-      !response.supports_media_handoff()) {
-    return {StatusCode::UNAVAILABLE,
-            "The Decode instance does not support image handoff."};
+  if (!proto_request->media_spans().empty() &&
+      !response->supports_media_handoff()) {
+    return folly::makeUnexpected(
+        Status{StatusCode::UNAVAILABLE,
+               "The Decode instance does not support image handoff."});
   }
-  if (push) {
-    install_push_destination(request, decode, response, prefill.kv_split_size);
+  if (transfer_mode_ == "PUSH") {
+    install_push_destination(request, decode, *response, prefill.kv_split_size);
   }
   VLOG(1) << "Prefill Decode allocation request_id=" << request.request_id()
           << ", request_count=1"
@@ -253,34 +256,50 @@ Status DisaggPDConnector::reserve_decode(Request& request,
           << ", rpc_ms=" << allocation_rpc_seconds * 1000.0 << ", total_ms="
           << decode_allocation_timer.elapsed_seconds() * 1000.0;
 
-  return {};
+  return 200;
 }
 
 Status DisaggPDConnector::send_first_generation(
     Request& request,
     const InstanceInfo& prefill,
-    const std::string& transfer_mode,
     bool include_linear,
     bool requires_bootstrap_hidden) {
   auto& sequence = *request.sequences().front();
   const auto source_operation = sequence.kv_state().pd_transfer();
-  const auto source_lease =
-      transfer_mode == "PULL" ? sequence.kv_state().retain_blocks() : nullptr;
   if (source_operation) {
     source_operation->wait_for_push();
   }
   if (request.cancelled()) {
     return {StatusCode::CANCELLED, "Request cancelled before decode handoff"};
   }
+  const auto& first_token = sequence.first_token();
+  if (!first_token) {
+    return {StatusCode::UNAVAILABLE, "Missing first token for decode handoff"};
+  }
+  torch::Tensor embedding;
+  if (requires_bootstrap_hidden) {
+    embedding = sequence.get_mtp_bootstrap_embedding();
+    if (!embedding.defined()) {
+      LOG(ERROR) << "Missing MTP bootstrap embedding, request_id: "
+                 << request.request_id();
+      return {StatusCode::UNKNOWN, "Missing MTP bootstrap embedding"};
+    }
+  }
   Timer first_generation_timer;
-  // TODO: support batch request later
+  auto* stub = channel_for(request.state().decode_rpc_address);
+  if (stub == nullptr) {
+    return {StatusCode::UNAVAILABLE,
+            "Failed to create first generation channel"};
+  }
+  const bool pull = transfer_mode_ == "PULL";
+  const auto source_lease =
+      pull ? sequence.kv_state().retain_blocks() : nullptr;
   proto::DisaggGenerationsRequests gens;
   brpc::Controller cntl;
-  auto gen = gens.mutable_multi_gens()->Add();
+  auto* gen = gens.add_multi_gens();
   gen->set_req_id(request.request_id());
   gen->set_reservation_id(request.state().pd_reservation_id);
-  gen->set_mrope_position_delta(
-      request.sequences().front()->get_mrope_position_delta());
+  gen->set_mrope_position_delta(sequence.get_mrope_position_delta());
   gen->set_x_request_id(request.x_request_id());
   gen->set_x_request_time(request.x_request_time());
   const size_t num_cached_tokens = request.num_prefix_cache_tokens();
@@ -290,47 +309,30 @@ Status DisaggPDConnector::send_first_generation(
                  << request.request_id()
                  << ", num_cached_tokens: " << num_cached_tokens
                  << ". Falling back to 0.";
-    gen->set_num_cached_tokens(0);
   } else {
     gen->set_num_cached_tokens(static_cast<int32_t>(num_cached_tokens));
   }
-  if (request.sequences()[0]->first_token().has_value()) {
-    auto token = gen->mutable_tokens()->Add();
-    token->set_token_id(request.sequences()[0]->first_token().value().token_id);
-    token->set_time_to_first_token_latency_seconds(
-        request.sequences()[0]->time_to_first_token_latency_seconds());
-    if (request.sequences()[0]
-            ->first_token()
-            .value()
-            .token_logprob.has_value()) {
-      token->set_logprob(
-          request.sequences()[0]->first_token().value().token_logprob.value());
-      token->set_has_logprob(true);
-    } else {
-      token->set_has_logprob(false);
-    }
-    ADD_VECTOR_TO_PROTO(
-        token->mutable_top_tokens(),
-        request.sequences()[0]->first_token().value().token_top_tokens);
-    ADD_VECTOR_TO_PROTO(
-        token->mutable_top_logprobs(),
-        request.sequences()[0]->first_token().value().token_top_logprobs);
+  auto* token = gen->add_tokens();
+  token->set_token_id(first_token->token_id);
+  token->set_time_to_first_token_latency_seconds(
+      sequence.time_to_first_token_latency_seconds());
+  if (first_token->token_logprob) {
+    token->set_logprob(*first_token->token_logprob);
+    token->set_has_logprob(/*value=*/true);
   }
-  gen->set_kv_cache_transfer_mode(transfer_mode);
-  // PUSH is completed before FirstGeneration. Only native PULL needs
-  // source cache metadata in this request.
-  if (transfer_mode == "PULL") {
-    advertise_pull_source(
-        *request.sequences().front(), prefill, include_linear, *gen);
+  ADD_VECTOR_TO_PROTO(token->mutable_top_tokens(),
+                      first_token->token_top_tokens);
+  ADD_VECTOR_TO_PROTO(token->mutable_top_logprobs(),
+                      first_token->token_top_logprobs);
+  gen->set_kv_cache_transfer_mode(transfer_mode_);
+  if (pull) {
+    ADD_VECTOR_TO_PROTO(gen->mutable_cluster_ids(), prefill.cluster_ids);
+    ADD_VECTOR_TO_PROTO(gen->mutable_addrs(), prefill.addrs);
+    append_pd_kv_transfer_groups(sequence.kv_state(), include_linear, gen);
+    gen->set_dp_size(prefill.dp_size);
+    gen->set_dp_rank(sequence.dp_rank());
   }
   if (requires_bootstrap_hidden) {
-    torch::Tensor embedding =
-        request.sequences()[0]->get_mtp_bootstrap_embedding();
-    if (!embedding.defined()) {
-      LOG(ERROR) << "Missing MTP bootstrap embedding, request_id: "
-                 << request.request_id();
-      return {StatusCode::UNKNOWN, "Missing MTP bootstrap embedding"};
-    }
     torch::Tensor embedding_cpu = safe_to(embedding, torch::kCPU);
     // Match the large-output attachment threshold; keep small bootstrap
     // vectors inline to avoid extra IOBuf segments.
@@ -348,14 +350,9 @@ Status DisaggPDConnector::send_first_generation(
       return {StatusCode::UNKNOWN,
               "Failed to serialize MTP bootstrap embedding"};
     }
-    request.sequences()[0]->clear_mtp_bootstrap_embedding();
+    sequence.clear_mtp_bootstrap_embedding();
   }
   const double prepare_seconds = first_generation_timer.elapsed_seconds();
-  auto* stub = channel_for(request.state().decode_rpc_address);
-  if (stub == nullptr) {
-    return {StatusCode::UNAVAILABLE,
-            "Failed to create first generation channel"};
-  }
   Timer rpc_timer;
   gen->set_upstream_elapsed_seconds(request.end_to_end_latency_seconds());
   proto::Status response;
@@ -400,59 +397,6 @@ void DisaggPDConnector::release_remote(Request& request) {
   release_thread_.schedule([req_id, reservation_id, address] {
     send_reservation_release(req_id, reservation_id, address);
   });
-}
-
-void DisaggPDConnector::advertise_pull_source(
-    Sequence& sequence,
-    const InstanceInfo& prefill,
-    bool include_linear,
-    proto::DisaggGenerationsRequest& generation) {
-  ADD_VECTOR_TO_PROTO(generation.mutable_cluster_ids(), prefill.cluster_ids);
-  ADD_VECTOR_TO_PROTO(generation.mutable_addrs(), prefill.addrs);
-  const auto& kv = sequence.kv_state();
-  if (kv.has_multi_block_export()) {
-    for (const BlockType block_type : kMultiBlockExportOrder) {
-      const auto blocks = kv.blocks(block_type);
-      if (blocks.empty()) {
-        continue;
-      }
-      proto::KVTransferGroup* group = generation.add_source_groups();
-      group->set_group_id(cache_group_id(block_type));
-      group->mutable_ids()->Reserve(blocks.size());
-      for (const Block& block : blocks) {
-        if (block.is_valid()) {
-          group->add_ids(static_cast<uint64_t>(block.id()));
-        }
-      }
-    }
-  } else {
-    const Slice<Block> blocks = kv.blocks(/*type=*/BlockType::KV);
-    proto::KVTransferGroup* group = generation.add_source_groups();
-    group->set_group_id(cache_group_id(BlockType::KV));
-    group->mutable_ids()->Reserve(blocks.size());
-    for (const Block& block : blocks) {
-      CHECK(block.is_valid());
-      group->add_ids(static_cast<uint64_t>(block.id()));
-    }
-  }
-  if (include_linear) {
-    const int32_t linear_state_id = sequence.get_linear_state_slot_id();
-    CHECK_GE(linear_state_id, 0)
-        << "Prefill did not allocate a linear-state slot.";
-    proto::KVTransferGroup* group = generation.add_source_groups();
-    group->set_group_id(cache_group_id(BlockType::LINEAR));
-    group->add_ids(static_cast<uint64_t>(linear_state_id));
-  }
-  generation.set_dp_size(prefill.dp_size);
-  generation.set_dp_rank(sequence.dp_rank());
-}
-
-bool DisaggPDConnector::reserve(const std::shared_ptr<Request>& request,
-                                const std::string& peer) {
-  std::lock_guard lock(reservations_mutex_);
-  const auto& id = request->request_id();
-  return !cancelled_.contains(id, request->state().pd_reservation_id) &&
-         waiting_.try_emplace(id, request, peer).second;
 }
 
 std::shared_ptr<Request> DisaggPDConnector::take_locked(
@@ -505,14 +449,24 @@ class DisaggPDConnector::DecodeReservation final
     : public PDConnector::Reservation {
  public:
   DecodeReservation(DisaggPDConnector& owner, std::shared_ptr<Request> request)
-      : owner(owner), request(std::move(request)) {}
+      : owner_(owner), request_(std::move(request)) {}
   ~DecodeReservation() override {
-    if (request) {
-      owner.retire(std::move(request), false).get();
+    if (request_) {
+      owner_.retire(std::move(request_), /*cache_prefix=*/false).get();
     }
   }
-  DisaggPDConnector& owner;
-  std::shared_ptr<Request> request;
+
+  bool publish_reservation(const std::string& peer) && override {
+    std::lock_guard lock(owner_.reservations_mutex_);
+    const auto& id = request_->request_id();
+    return !owner_.cancelled_.contains(id,
+                                       request_->state().pd_reservation_id) &&
+           owner_.waiting_.try_emplace(id, std::move(request_), peer).second;
+  }
+
+ private:
+  DisaggPDConnector& owner_;
+  std::shared_ptr<Request> request_;
 };
 
 PDConnector::Allocation DisaggPDConnector::reserve_destination(
@@ -523,17 +477,6 @@ PDConnector::Allocation DisaggPDConnector::reserve_destination(
   }
   return std::unique_ptr<PDConnector::Reservation>(
       std::make_unique<DecodeReservation>(*this, request));
-}
-
-bool DisaggPDConnector::register_destination(
-    std::unique_ptr<PDConnector::Reservation> dest,
-    const std::string& peer) {
-  auto& reserved = static_cast<DecodeReservation&>(*dest);
-  if (!reserve(reserved.request, peer)) {
-    return false;
-  }
-  reserved.request.reset();
-  return true;
 }
 
 class DisaggPDConnector::PushPlan final : public TransferPlan {
@@ -638,24 +581,20 @@ void DisaggPDConnector::bind_batch(BatchGroup& batches,
 
 bool DisaggPDConnector::complete_receive(
     Request& request,
-    Sequence& sequence,
-    const std::string& transfer_mode,
-    int32_t src_dp_size,
-    int32_t src_dp_rank,
-    const std::vector<uint64_t>& src_cluster_ids,
-    const std::vector<std::string>& src_addrs,
-    std::vector<KVTransferMapping> mappings) {
+    std::optional<PDPullSource>&& pull_source) {
+  auto& sequence = *request.sequences().front();
   const auto receive = sequence.kv_state().pd_transfer();
-  if (transfer_mode == "PULL") {
+  if (pull_source) {
     Timer pull_timer;
-    if (!receive->prepare_pull(std::move(mappings))) {
+    if (request.cancelled() ||
+        !receive->prepare_pull(std::move(pull_source->mappings_))) {
       return false;
     }
     CHECK(transport_);
-    if (!transport_->pull_kv_blocks(src_dp_size,
-                                    src_dp_rank,
-                                    src_cluster_ids,
-                                    src_addrs,
+    if (!transport_->pull_kv_blocks(pull_source->dp_size_,
+                                    pull_source->dp_rank_,
+                                    pull_source->cluster_ids_,
+                                    pull_source->addrs_,
                                     sequence.dp_rank(),
                                     receive->info().mappings)) {
       LOG(ERROR) << "Failed to pull KV blocks, request_id: "
@@ -681,9 +620,7 @@ std::future<void> DisaggPDConnector::retire(std::shared_ptr<Request> request,
       cache_->deallocate(request.get());
     } else {
       for (const auto& sequence : request->sequences()) {
-        if (sequence) {
-          cache_->deallocate_without_cache(sequence.get());
-        }
+        cache_->deallocate_without_cache(sequence.get());
       }
     }
     released.set_value();

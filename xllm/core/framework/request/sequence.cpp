@@ -302,29 +302,21 @@ void Sequence::update_mm_embeddings(
 }
 
 void Sequence::update_embeddings(const torch::Tensor& embeddings) {
-  // cannot update embeddings to a finished sequence
   if (finished_) {
     return;
   }
-  if (embeddings.defined()) {
-    output_embedding_ = embeddings;
-  }
+  output_embedding_ = embeddings;
   if (sequence_params_.sampling_param->is_embeddings) {
-    // invalidate the finish status once a new token is appended
     finish_status_invalidated_ = false;
     finished_ = true;
     finish_reason_ = FinishReason::STOP;
-  } else {
-    if (output_embedding_.dim() == 1) {
-      output_embedding_ = output_embedding_.unsqueeze(0);
-    }
+  } else if (output_embedding_.dim() == 1) {
+    output_embedding_ = output_embedding_.unsqueeze(/*dim=*/0);
   }
 }
 
 void Sequence::update_mtp_bootstrap_embedding(const torch::Tensor& embedding) {
-  if (embedding.defined()) {
-    mtp_bootstrap_embedding_ = embedding.detach().clone();
-  }
+  mtp_bootstrap_embedding_ = embedding.detach().clone();
 }
 
 size_t Sequence::num_valid_tokens() const {

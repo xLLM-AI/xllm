@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -32,7 +33,6 @@ limitations under the License.
 #include "core/disaggregation/pd_scheduler.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/distributed_runtime/engine.h"
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/request/request_output.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
@@ -64,32 +64,10 @@ PDServiceImpl::PDServiceImpl(PDScheduler& scheduler,
   CHECK(xservice_client_->initialize_done()) << "XServiceClient not init.";
 }
 
-std::shared_ptr<const JsonObjectGrammar> PDServiceImpl::get_json_object_grammar(
-    bool reasoning_enabled,
-    std::string* error) {
-  std::lock_guard<std::mutex> lock(json_object_grammar_mutex_);
-  std::shared_ptr<const JsonObjectGrammar>& grammar =
-      reasoning_enabled ? json_reasoning_grammar_ : json_object_grammar_;
-  if (grammar == nullptr) {
-    grammar = JsonObjectGrammar::create_from_tokenizer(
-        *scheduler_.engine_->tokenizer(),
-        scheduler_.engine_->model_args().eos_token_id(),
-        scheduler_.engine_->model_args().stop_token_ids(),
-        scheduler_.engine_->model_args().vocab_size(),
-        reasoning_enabled,
-        error);
-  }
-  return grammar;
-}
-
 std::shared_ptr<Request> PDServiceImpl::generate_request(
     const proto::DisaggRequest& req) {
-  // best_of > 1 in disaggregated PD requires prefix cache on the decode
-  // instance: only the first sequence's KV is pulled from prefill, and
-  // the remaining best_of-1 sequences are expanded locally and reuse the
-  // first sequence's prompt KV via prefix cache.
-  if (req.best_of() > 1 &&
-      !::xllm::KVCacheConfig::get_instance().enable_prefix_cache()) {
+  // Additional Decode sequences reuse the first sequence's cached prompt.
+  if (req.best_of() > 1 && !scheduler_.options_.enable_prefix_cache()) {
     LOG(ERROR) << "best_of > 1 in disaggregated PD mode requires "
                << "enable_prefix_cache=true on the decode instance, "
                << "request_id=" << req.req_id()
@@ -102,14 +80,32 @@ std::shared_ptr<Request> PDServiceImpl::generate_request(
     LOG(ERROR) << "Invalid media spans in P/D request " << req.req_id();
     return nullptr;
   }
-  std::string prompt = req.prompt();
-  std::vector<int32_t> prompt_tokens(req.prompt_tokens().begin(),
-                                     req.prompt_tokens().end());
+  std::shared_ptr<ServiceOutputFormatter> response_formatter;
+  if (response_options_.enable_response_formatting) {
+    response_formatter =
+        make_decode_output_formatter(req,
+                                     response_options_.tool_parser_format,
+                                     response_options_.reasoning_parser_format,
+                                     response_options_.system_fingerprint);
+  }
 
-  RequestSamplingParam sampling_param = make_pd_sampling_param(req);
-  const bool json_object = sampling_param.json_object;
-  SchedulerParam scheduler_param = make_pd_scheduler_param(req);
-  StoppingChecker stopping_checker = make_pd_stopping_checker(req);
+  const bool json_object = req.json_object();
+  const bool json_reasoning_enabled =
+      json_object && req.json_reasoning_enabled();
+  std::shared_ptr<const JsonObjectGrammar> grammar;
+  if (json_object) {
+    std::string grammar_error;
+    grammar = json_object_grammar_cache_.get_or_create(
+        *scheduler_.engine_->tokenizer(),
+        scheduler_.engine_->model_args(),
+        json_reasoning_enabled,
+        grammar_error);
+    if (!grammar) {
+      LOG(ERROR) << "Failed to initialize json_object constraint: "
+                 << grammar_error << ", request_id=" << req.req_id();
+      return nullptr;
+    }
+  }
 
   // Queued outputs can outlive the RPC service during scheduler shutdown.
   // Capture the process-wide client without retaining the service.
@@ -123,60 +119,36 @@ std::shared_ptr<Request> PDServiceImpl::generate_request(
         return client->generations(outputs);
       };
 
-  std::shared_ptr<ServiceOutputFormatter> response_formatter;
-  if (response_options_.enable_response_formatting) {
-    response_formatter =
-        make_decode_output_formatter(req,
-                                     response_options_.tool_parser_format,
-                                     response_options_.reasoning_parser_format,
-                                     response_options_.system_fingerprint);
-    if (!response_formatter) {
-      return nullptr;
-    }
-  }
-
-  RequestState req_state(std::move(prompt),
-                         std::move(prompt_tokens),
-                         std::move(sampling_param),
-                         std::move(scheduler_param),
-                         std::move(stopping_checker),
-                         req.seq_capacity(),
-                         req.n(),
-                         req.best_of(),
-                         req.logprobs(),
-                         req.stream(),
-                         req.echo(),
-                         req.skip_special_tokens(),
-                         scheduler_.enable_schedule_overlap(),
-                         output_callback,
-                         batch_output_callback);
+  RequestState req_state(
+      req.prompt(),
+      {req.prompt_tokens().begin(), req.prompt_tokens().end()},
+      make_pd_sampling_param(req),
+      make_pd_scheduler_param(req),
+      make_pd_stopping_checker(req),
+      req.seq_capacity(),
+      req.n(),
+      req.best_of(),
+      req.logprobs(),
+      req.stream(),
+      req.echo(),
+      req.skip_special_tokens(),
+      scheduler_.enable_schedule_overlap(),
+      output_callback,
+      batch_output_callback);
   req_state.mm_data = std::move(*media);
   req_state.retain_first_token = true;
   req_state.include_stop_str_in_output = req.include_stop_str_in_output();
 
-  if (json_object) {
-    std::string grammar_error;
-    req_state.json_object_grammar =
-        get_json_object_grammar(req.json_reasoning_enabled(), &grammar_error);
-    if (req_state.json_object_grammar == nullptr) {
-      LOG(ERROR) << "Failed to initialize json_object constraint: "
-                 << grammar_error << ", request_id=" << req.req_id();
-      return nullptr;
-    }
-    req_state.json_reasoning_enabled = req.json_reasoning_enabled();
-  }
-
+  req_state.json_object_grammar = std::move(grammar);
+  req_state.json_reasoning_enabled = json_reasoning_enabled;
   req_state.pd_reservation_id = req.reservation_id();
   req_state.response_formatter = std::move(response_formatter);
-  auto new_request = std::make_shared<Request>(req.req_id(),
-                                               req.x_request_id(),
-                                               req.x_request_time(),
-                                               std::move(req_state),
-                                               req.service_req_id(),
-                                               req.source_xservice_addr());
-
-  // add one sequence, rest will be added by scheduler
-  return new_request;
+  return std::make_shared<Request>(req.req_id(),
+                                   req.x_request_id(),
+                                   req.x_request_time(),
+                                   std::move(req_state),
+                                   req.service_req_id(),
+                                   req.source_xservice_addr());
 }
 
 void PDServiceImpl::release_reservation(
@@ -189,9 +161,7 @@ void PDServiceImpl::release_reservation(
                            : proto::ReleaseReservationResponse::NOT_WAITING);
 }
 
-bool PDServiceImpl::append_vmm_kv_offsets(int32_t dp_rank,
-                                          const std::string& request_id,
-                                          const std::vector<int32_t>& block_ids,
+bool PDServiceImpl::append_vmm_kv_offsets(const std::vector<int32_t>& block_ids,
                                           proto::DisaggResponse* response) {
   if (block_ids.empty()) {
     return true;
@@ -200,13 +170,13 @@ bool PDServiceImpl::append_vmm_kv_offsets(int32_t dp_rank,
   std::vector<VirtualKVCacheLayerGlobalOffsets> layer_offsets;
   const bool offsets_available =
       DistributedVmmCoordinator::get_instance().get_vmm_kv_offsets(
-          dp_rank,
+          response->dp_rank(),
           scheduler_.kv_cache_manager_->model_id(),
           block_ids,
           layer_offsets);
   if (!offsets_available) {
     LOG(ERROR) << "Failed to get VirtualMemory offsets for request "
-               << request_id;
+               << response->req_id();
     return false;
   }
 
@@ -214,23 +184,14 @@ bool PDServiceImpl::append_vmm_kv_offsets(int32_t dp_rank,
   layers->Reserve(layers->size() + static_cast<int32_t>(layer_offsets.size()));
   for (const auto& offsets : layer_offsets) {
     auto* layer = layers->Add();
-    layer->mutable_k_offsets()->Reserve(
-        static_cast<int32_t>(offsets.k_offsets.size()));
-    layer->mutable_v_offsets()->Reserve(
-        static_cast<int32_t>(offsets.v_offsets.size()));
-    layer->mutable_index_offsets()->Reserve(
-        static_cast<int32_t>(offsets.index_offsets.size()));
-    for (uint64_t offset : offsets.k_offsets) {
-      layer->add_k_offsets(offset);
-    }
-    for (uint64_t offset : offsets.v_offsets) {
-      layer->add_v_offsets(offset);
-    }
-    for (uint64_t offset : offsets.index_offsets) {
-      layer->add_index_offsets(offset);
-    }
+    layer->mutable_k_offsets()->Add(offsets.k_offsets.begin(),
+                                    offsets.k_offsets.end());
+    layer->mutable_v_offsets()->Add(offsets.v_offsets.begin(),
+                                    offsets.v_offsets.end());
+    layer->mutable_index_offsets()->Add(offsets.index_offsets.begin(),
+                                        offsets.index_offsets.end());
   }
-  VLOG(5) << "VirtualMemory offsets added for request " << request_id
+  VLOG(5) << "VirtualMemory offsets added for request " << response->req_id()
           << ", num_blocks=" << block_ids.size()
           << ", num_layers=" << layer_offsets.size();
   return true;
@@ -245,13 +206,14 @@ void PDServiceImpl::decode_recv_new_requests(
     auto* resp = response->add_resps();
     resp->set_req_id(req.req_id());
 
-    if (response_options_.enable_response_formatting &&
-        (!xservice_client_->is_registered_service(req.source_xservice_addr()) ||
-         req.service_req_id().empty() ||
-         (req.response_type() != proto::CHAT_COMPLETION &&
-          req.response_type() != proto::TEXT_COMPLETION))) {
-      LOG(ERROR) << "Invalid PD service response metadata, request_id="
-                 << req.req_id();
+    if (req.best_of() < req.n() ||
+        (response_options_.enable_response_formatting &&
+         (req.service_req_id().empty() ||
+          (req.response_type() != proto::CHAT_COMPLETION &&
+           req.response_type() != proto::TEXT_COMPLETION) ||
+          !xservice_client_->is_registered_service(
+              req.source_xservice_addr())))) {
+      LOG(ERROR) << "Invalid PD request metadata, request_id=" << req.req_id();
       resp->set_status_code(kDecodeAddNewInvalidRequestStatusCode);
       continue;
     }
@@ -262,21 +224,15 @@ void PDServiceImpl::decode_recv_new_requests(
       continue;
     }
 
-    Sequence* sequence = new_request->sequences()[0].get();
     auto dest = scheduler_.reserve_decode_destination(new_request);
     if (!dest.hasValue()) {
-      if (scheduler_.exceeds_decode_capacity(sequence)) {
-        LOG(ERROR) << "Decode cannot fit request prompt at any load, "
-                   << "request_id=" << req.req_id()
-                   << ", prompt_tokens=" << sequence->num_prompt_tokens();
-        resp->set_status_code(kDecodeAddNewPromptTooLongStatusCode);
-      } else {
-        // Current cache pressure can be relieved, so Prefill may retry.
-        resp->set_status_code(404);
-      }
+      resp->set_status_code(dest.error().code() == StatusCode::INVALID_ARGUMENT
+                                ? kDecodeAddNewPromptTooLongStatusCode
+                                : 404);
       continue;
     }
 
+    Sequence* sequence = new_request->sequences().front().get();
     resp->set_dp_rank(sequence->dp_rank());
     std::vector<int32_t> virtual_memory_block_ids;
     append_pd_kv_transfer_groups(
@@ -286,22 +242,16 @@ void PDServiceImpl::decode_recv_new_requests(
         scheduler_.kv_cache_manager_->uses_virtual_memory()
             ? &virtual_memory_block_ids
             : nullptr);
-    if (!append_vmm_kv_offsets(sequence->dp_rank(),
-                               req.req_id(),
-                               virtual_memory_block_ids,
-                               resp)) {
+    if (!append_vmm_kv_offsets(virtual_memory_block_ids, resp)) {
       resp->clear_groups();
-      resp->clear_virtual_kv_cache_layer_global_offsets();
       resp->set_status_code(500);
       continue;
     }
 
     // Publish the reservation only after its transfer metadata is complete.
-    if (!scheduler_.register_decode_destination(std::move(*dest),
-                                                request->prefill_name())) {
+    if (!std::move(**dest).publish_reservation(request->prefill_name())) {
       LOG(ERROR) << "Failed to schedule new decode instance request: "
                  << req.req_id();
-      // Request and blocks are released in scheduler.
       resp->clear_groups();
       resp->clear_virtual_kv_cache_layer_global_offsets();
       resp->set_status_code(500);
@@ -316,7 +266,6 @@ void PDServiceImpl::decode_recv_first_generation(
     const proto::DisaggGenerationsRequests* request,
     proto::Status* response,
     const BinaryPayload& attachment) {
-  // TODO: we only support one request generation currently
   for (const auto& gen : request->multi_gens()) {
     if (gen.tokens().empty()) {
       response->set_ok(false);
@@ -345,35 +294,34 @@ void PDServiceImpl::decode_recv_first_generation(
         return;
       }
     }
-    std::vector<uint64_t> cluster_ids(gen.cluster_ids().begin(),
-                                      gen.cluster_ids().end());
-    std::vector<std::string> addrs(gen.addrs().begin(), gen.addrs().end());
-    std::vector<KVTransferMapping> source_mappings;
-    source_mappings.reserve(gen.source_groups_size());
-    for (const proto::KVTransferGroup& proto_group : gen.source_groups()) {
-      KVTransferMapping mapping;
-      mapping.group_id = proto_group.group_id();
-      mapping.remote_ids.assign(proto_group.ids().begin(),
-                                proto_group.ids().end());
-      source_mappings.emplace_back(std::move(mapping));
+    std::optional<PDPullSource> pull_source;
+    if (gen.kv_cache_transfer_mode() == "PULL") {
+      auto& source = pull_source.emplace(PDPullSource{
+          .dp_size_ = gen.dp_size(),
+          .dp_rank_ = gen.dp_rank(),
+          .cluster_ids_ = {gen.cluster_ids().begin(), gen.cluster_ids().end()},
+          .addrs_ = {gen.addrs().begin(), gen.addrs().end()},
+          .mappings_ = {},
+      });
+      source.mappings_.reserve(gen.source_groups_size());
+      for (const auto& group : gen.source_groups()) {
+        KVTransferMapping mapping;
+        mapping.group_id = group.group_id();
+        mapping.remote_ids.assign(group.ids().begin(), group.ids().end());
+        source.mappings_.emplace_back(std::move(mapping));
+      }
     }
 
-    bool success = scheduler_.decode_recv_first_generation(
-        gen.req_id(),
-        gen.reservation_id(),
-        first_token,
-        wire_token.time_to_first_token_latency_seconds(),
-        gen.upstream_elapsed_seconds(),
-        gen.kv_cache_transfer_mode(),
-        std::move(cluster_ids),
-        std::move(addrs),
-        std::move(source_mappings),
-        gen.dp_size(),
-        gen.dp_rank(),
-        std::move(mtp_bootstrap_embedding),
-        gen.num_cached_tokens(),
-        gen.mrope_position_delta());
-    if (!success) {
+    if (!scheduler_.decode_recv_first_generation(
+            gen.req_id(),
+            gen.reservation_id(),
+            first_token,
+            wire_token.time_to_first_token_latency_seconds(),
+            gen.upstream_elapsed_seconds(),
+            std::move(pull_source),
+            std::move(mtp_bootstrap_embedding),
+            gen.num_cached_tokens(),
+            gen.mrope_position_delta())) {
       response->set_ok(false);
       return;
     }
@@ -384,56 +332,32 @@ void PDServiceImpl::decode_recv_first_generation(
 
 void PDServiceImpl::link_instance(const proto::InstanceClusterInfo* request,
                                   proto::Status* response) {
-  // Extract parameters from proto request
-  std::vector<uint64_t> cluster_ids(request->cluster_ids().begin(),
-                                    request->cluster_ids().end());
-  std::vector<std::string> addrs(request->addrs().begin(),
-                                 request->addrs().end());
-  std::vector<uint16_t> ports(request->ports().begin(), request->ports().end());
-  int32_t dp_size = request->dp_size();
-  int32_t kv_split_size = request->kv_split_size();
-
-  bool success = scheduler_.link_instance(request->instance_name(),
-                                          cluster_ids,
-                                          addrs,
-                                          ports,
-                                          dp_size,
-                                          kv_split_size);
-
+  const bool success = scheduler_.link_instance(
+      request->instance_name(),
+      {request->cluster_ids().begin(), request->cluster_ids().end()},
+      {request->addrs().begin(), request->addrs().end()},
+      {request->ports().begin(), request->ports().end()},
+      request->dp_size(),
+      request->kv_split_size());
   if (!success) {
     LOG(ERROR) << "Failed to link instance: " << request->instance_name();
-    response->set_ok(false);
-    return;
   }
-
-  response->set_ok(true);
+  response->set_ok(success);
 }
 
 void PDServiceImpl::unlink_instance(const proto::InstanceClusterInfo* request,
                                     proto::Status* response) {
-  // Extract parameters from proto request
-  std::vector<uint64_t> cluster_ids(request->cluster_ids().begin(),
-                                    request->cluster_ids().end());
-  std::vector<std::string> addrs(request->addrs().begin(),
-                                 request->addrs().end());
-  std::vector<uint16_t> ports(request->ports().begin(), request->ports().end());
-  int32_t dp_size = request->dp_size();
-  int32_t kv_split_size = request->kv_split_size();
-
-  bool success = scheduler_.unlink_instance(request->instance_name(),
-                                            cluster_ids,
-                                            addrs,
-                                            ports,
-                                            dp_size,
-                                            kv_split_size);
-
+  const bool success = scheduler_.unlink_instance(
+      request->instance_name(),
+      {request->cluster_ids().begin(), request->cluster_ids().end()},
+      {request->addrs().begin(), request->addrs().end()},
+      {request->ports().begin(), request->ports().end()},
+      request->dp_size(),
+      request->kv_split_size());
   if (!success) {
     LOG(ERROR) << "Failed to unlink instance: " << request->instance_name();
-    response->set_ok(false);
-    return;
   }
-
-  response->set_ok(true);
+  response->set_ok(success);
 }
 
 }  // namespace xllm

@@ -19,71 +19,117 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <span>
 #include <vector>
 
 #include "core/framework/request/sequence_kv_state.h"
 #include "core/kv_cache/block/block.h"
 
 namespace xllm {
+namespace {
+
+constexpr auto kFlatBlockType = BlockType::KV;
+constexpr auto kLinearBlockType = BlockType::LINEAR;
+constexpr size_t kLinearSlotCount = 1;
+
+proto::KVTransferGroup& add_transfer_group(
+    google::protobuf::RepeatedPtrField<proto::KVTransferGroup>& groups,
+    BlockType block_type,
+    size_t count) {
+  auto& group = *groups.Add();
+  group.set_group_id(cache_group_id(block_type));
+  group.mutable_ids()->Reserve(static_cast<int32_t>(count));
+  return group;
+}
+
+}  // namespace
 
 void append_pd_kv_transfer_groups(
     const KVCacheState& kv_state,
     bool include_linear_state,
     proto::DisaggResponse* response,
     std::vector<int32_t>* virtual_memory_block_ids) {
+  int32_t linear_id = -1;
+  if (include_linear_state) {
+    linear_id = kv_state.get_linear_block_id();
+    CHECK_GE(linear_id, 0) << "Decode did not allocate a linear-state slot.";
+  }
+
+  auto& groups = *response->mutable_groups();
   if (kv_state.has_multi_block_export()) {
-    // Iterate borrowed slices directly, without allocating an export-view
-    // vector or copying reference-counted Block handles.
     for (const BlockType block_type : kMultiBlockExportOrder) {
       const auto blocks = kv_state.blocks(block_type);
       if (blocks.empty()) {
         continue;
       }
-      proto::KVTransferGroup* group = response->add_groups();
-      group->set_group_id(cache_group_id(block_type));
-      // P uses this cursor to skip grouped blocks already cached on D.
-      group->set_remote_shared_num(
+      auto& group = add_transfer_group(groups, block_type, blocks.size());
+      group.set_remote_shared_num(
           static_cast<uint32_t>(kv_state.shared_blocks_num(block_type)));
-      group->mutable_ids()->Reserve(static_cast<int32_t>(blocks.size()));
       for (const auto& block : blocks) {
         const bool valid = block.is_valid();
         CHECK(valid || block_type == BlockType::SWA)
             << "Decode allocated an invalid grouped KV block under a "
-            << "non-SWA leaf, group_id=" << cache_group_id(block_type);
-        // Expired SWA slots must preserve their logical indices on the wire.
-        const int64_t block_id = valid ? block.id() : -1;
-        group->add_ids(static_cast<uint64_t>(block_id));
+            << "non-SWA leaf, group_id=" << group.group_id();
+        group.add_ids(valid ? static_cast<uint64_t>(block.id())
+                            : std::numeric_limits<uint64_t>::max());
       }
     }
   } else {
-    const auto blocks = kv_state.blocks(BlockType::KV);
-    const size_t shared_num = kv_state.shared_blocks_num(BlockType::KV);
-    CHECK_LE(shared_num, blocks.size());
-    proto::KVTransferGroup* group = response->add_groups();
-    group->set_group_id(cache_group_id(BlockType::KV));
-    group->set_remote_shared_num(static_cast<uint32_t>(shared_num));
-    group->mutable_ids()->Reserve(
-        static_cast<int32_t>(blocks.size() - shared_num));
+    const size_t shared_num = kv_state.shared_blocks_num(kFlatBlockType);
+    const auto blocks = kv_state.blocks(kFlatBlockType).slice(shared_num);
+    auto& group = add_transfer_group(groups, kFlatBlockType, blocks.size());
+    group.set_remote_shared_num(static_cast<uint32_t>(shared_num));
     if (virtual_memory_block_ids != nullptr) {
       virtual_memory_block_ids->reserve(virtual_memory_block_ids->size() +
-                                        blocks.size() - shared_num);
+                                        blocks.size());
     }
-    for (size_t i = shared_num; i < blocks.size(); ++i) {
-      const int32_t block_id = blocks[i].id();
-      group->add_ids(static_cast<uint64_t>(block_id));
+    for (const auto& block : blocks) {
+      const int32_t block_id = block.id();
+      group.add_ids(static_cast<uint64_t>(block_id));
       if (virtual_memory_block_ids != nullptr) {
         virtual_memory_block_ids->push_back(block_id);
       }
     }
   }
+  if (linear_id >= 0) {
+    add_transfer_group(groups, kLinearBlockType, kLinearSlotCount)
+        .add_ids(static_cast<uint64_t>(linear_id));
+  }
+}
 
+void append_pd_kv_transfer_groups(const KVCacheState& kv_state,
+                                  bool include_linear_state,
+                                  proto::DisaggGenerationsRequest* request) {
+  int32_t linear_id = -1;
   if (include_linear_state) {
-    const int32_t linear_state_id = kv_state.get_linear_block_id();
-    CHECK_GE(linear_state_id, 0)
-        << "Decode did not allocate a linear-state slot.";
-    proto::KVTransferGroup* group = response->add_groups();
-    group->set_group_id(cache_group_id(BlockType::LINEAR));
-    group->add_ids(static_cast<uint64_t>(linear_state_id));
+    linear_id = kv_state.get_linear_block_id();
+    CHECK_GE(linear_id, 0) << "Prefill did not allocate a linear-state slot.";
+  }
+
+  auto& groups = *request->mutable_source_groups();
+  constexpr BlockType kFlatBlockExportOrder[] = {kFlatBlockType};
+  const bool grouped = kv_state.has_multi_block_export();
+  const auto block_types =
+      grouped ? std::span<const BlockType>(kMultiBlockExportOrder)
+              : std::span<const BlockType>(kFlatBlockExportOrder);
+  for (const BlockType block_type : block_types) {
+    const auto blocks = kv_state.blocks(block_type);
+    if (grouped && blocks.empty()) {
+      continue;
+    }
+    auto& group = add_transfer_group(groups, block_type, blocks.size());
+    for (const auto& block : blocks) {
+      if (!block.is_valid()) {
+        CHECK(grouped);
+        continue;
+      }
+      group.add_ids(static_cast<uint64_t>(block.id()));
+    }
+  }
+  if (linear_id >= 0) {
+    add_transfer_group(groups, kLinearBlockType, kLinearSlotCount)
+        .add_ids(static_cast<uint64_t>(linear_id));
   }
 }
 

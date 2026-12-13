@@ -150,10 +150,7 @@ void ScheduleOverlapState::retire_prior_inputs() {
   }
   // Only one deferred release can be pending; a full one waits for its device
   // work before being replaced.
-  if (deferred_release_.has_value()) {
-    CHECK(deferred_release_->ready_event->synchronize())
-        << "failed to retire deferred overlap input";
-  }
+  retire_deferred_inputs(/*wait=*/true);
   deferred_release_ =
       DeferredRelease{prior_output_.ready_event,
                       std::exchange(prior_output_.retained_inputs, {})};

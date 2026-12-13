@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -29,10 +28,8 @@ limitations under the License.
 namespace xllm {
 
 class Request;
-class Sequence;
 class PDScheduler;
 class Options;
-class ModelArgs;
 
 // Immutable response configuration supplied when the PD RPC service starts.
 struct PDServiceOptions {
@@ -48,7 +45,7 @@ PDServiceOptions make_pd_service_options(const Options& options,
 class PDServiceImpl final {
  public:
   explicit PDServiceImpl(PDScheduler& scheduler,
-                         PDServiceOptions response_options = {});
+                         PDServiceOptions response_options);
 
   void decode_recv_new_requests(const proto::DisaggRequests* request,
                                 proto::DisaggResponses* response);
@@ -56,7 +53,7 @@ class PDServiceImpl final {
   void decode_recv_first_generation(
       const proto::DisaggGenerationsRequests* request,
       proto::Status* response,
-      const BinaryPayload& attachment = {});
+      const BinaryPayload& attachment);
 
   void link_instance(const proto::InstanceClusterInfo* request,
                      proto::Status* response);
@@ -70,20 +67,12 @@ class PDServiceImpl final {
  private:
   std::shared_ptr<Request> generate_request(const proto::DisaggRequest& req);
 
-  std::shared_ptr<const JsonObjectGrammar> get_json_object_grammar(
-      bool reasoning_enabled,
-      std::string* error);
-
   PDScheduler& scheduler_;
   const PDServiceOptions response_options_;
   XServiceClient* const xservice_client_;
-  std::mutex json_object_grammar_mutex_;
-  std::shared_ptr<const JsonObjectGrammar> json_object_grammar_;
-  std::shared_ptr<const JsonObjectGrammar> json_reasoning_grammar_;
+  JsonObjectGrammarCache json_object_grammar_cache_;
 
-  bool append_vmm_kv_offsets(int32_t dp_rank,
-                             const std::string& request_id,
-                             const std::vector<int32_t>& block_ids,
+  bool append_vmm_kv_offsets(const std::vector<int32_t>& block_ids,
                              proto::DisaggResponse* response);
 };
 

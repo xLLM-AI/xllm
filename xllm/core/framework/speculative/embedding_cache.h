@@ -33,12 +33,6 @@ class EmbeddingCache final {
   // same token_id and position_offset drive both schedule-overlap correction
   // and next-step draft extend input construction.
   struct DecodeState {
-    // False only for storage entries that have not received target output yet.
-    // Public read APIs materialize these entries into fake decode states.
-    bool valid = false;
-
-    bool all_draft_accepted = false;
-
     // Last accepted target token and its correction offset relative to the
     // scheduler-provided decode row. All model input builders should derive the
     // current real position from this offset.
@@ -95,8 +89,6 @@ class EmbeddingCache final {
       const torch::Tensor& target_hidden_states,
       std::span<const size_t> failed_sequence_indices = {});
 
-  // Non-failing read used by PD first decode. Missing entries are materialized
-  // as fake target states so workers can follow the normal decode path.
   std::vector<DecodeState> read_decode_states(
       const std::vector<int32_t>& embedding_ids,
       const std::vector<std::string>& request_ids) const;

@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <future>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -31,7 +32,14 @@ class KVCacheManager;
 class KVTransferCoordinator;
 class Request;
 class SchedulerTaskQueue;
-class Sequence;
+
+struct PDPullSource {
+  int32_t dp_size_;
+  int32_t dp_rank_;
+  std::vector<uint64_t> cluster_ids_;
+  std::vector<std::string> addrs_;
+  std::vector<KVTransferMapping> mappings_;
+};
 
 class PDConnector {
  public:
@@ -40,37 +48,29 @@ class PDConnector {
   static std::unique_ptr<PDConnector> create(
       SchedulerTaskQueue& scheduler_tasks,
       KVCacheManager* cache,
-      std::shared_ptr<KVTransferCoordinator> transport);
+      std::shared_ptr<KVTransferCoordinator> transport,
+      std::string transfer_mode);
 
   class Reservation {
    public:
     virtual ~Reservation() = default;
+    virtual bool publish_reservation(const std::string& peer) && = 0;
   };
   using Allocation = folly::Expected<std::unique_ptr<Reservation>, Status>;
 
-  virtual Status reserve_decode(Request& request,
-                                const InstanceInfo& prefill,
-                                const InstanceInfo& decode,
-                                bool push,
-                                int32_t& remote_status) = 0;
+  virtual folly::Expected<int32_t, Status> reserve_decode(
+      Request& request,
+      const InstanceInfo& prefill,
+      const InstanceInfo& decode) = 0;
   virtual Allocation reserve_destination(
       const std::shared_ptr<Request>& request) = 0;
-  virtual bool register_destination(std::unique_ptr<Reservation> reservation,
-                                    const std::string& peer) = 0;
   virtual void bind_batch(BatchGroup& batches, uint32_t kv_split_size) = 0;
   virtual Status send_first_generation(Request& request,
                                        const InstanceInfo& prefill,
-                                       const std::string& transfer_mode,
                                        bool include_linear,
                                        bool requires_bootstrap_hidden) = 0;
   virtual bool complete_receive(Request& request,
-                                Sequence& sequence,
-                                const std::string& transfer_mode,
-                                int32_t src_dp_size,
-                                int32_t src_dp_rank,
-                                const std::vector<uint64_t>& src_cluster_ids,
-                                const std::vector<std::string>& src_addrs,
-                                std::vector<KVTransferMapping> mappings) = 0;
+                                std::optional<PDPullSource>&& pull_source) = 0;
 
   virtual std::shared_ptr<Request> claim(const std::string& id,
                                          const std::string& reservation) = 0;

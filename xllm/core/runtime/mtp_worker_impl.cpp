@@ -689,8 +689,9 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
       const bool allow_placeholder = enable_schedule_overlap();
       for (size_t i = 0; i < states.size(); ++i) {
         const auto& state = states[i];
-        CHECK(state.valid) << "MTP decode missing target state, request_id="
-                           << embedding.request_ids[i];
+        CHECK_GE(state.token_id, 0)
+            << "MTP decode missing target state, request_id="
+            << embedding.request_ids[i];
         if (!defer_host_decode_update) {
           const int32_t token_id = token_ids[i];
           CHECK(token_id == state.token_id ||
@@ -1751,9 +1752,10 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
     for (int32_t seq_id = 0; seq_id < batch_ctx.num_requests; ++seq_id) {
       const auto& state = last_states[seq_id];
       const int32_t span = static_cast<int32_t>(state.replay_token_ids.size());
-      CHECK(state.valid || input_params.meta.is_graph_warmup)
-          << "MTP replay requires target context";
-      if (state.valid) {
+      if (state.token_id < 0) {
+        CHECK(input_params.meta.is_graph_warmup)
+            << "MTP replay requires target context";
+      } else {
         CHECK_EQ(state.token_id, batch_ctx.token_ids[seq_id]);
         CHECK_GE(batch_ctx.positions[seq_id], span);
       }
@@ -1841,13 +1843,14 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
       dp_enabled ||
       (Platform::is_npu() && (is_qwen3_5_target_model_type(model_type) ||
                               is_glm5_next_target_model_type(model_type)));
+  const int32_t num_speculative_tokens = options_.num_speculative_tokens();
+  const auto all_draft_accepted =
+      [num_speculative_tokens](const EmbeddingCache::DecodeState& state) {
+        return state.position_offset == num_speculative_tokens;
+      };
   const bool include_previous =
       use_placeholder || dp_enabled ||
-      std::any_of(last_states.begin(),
-                  last_states.end(),
-                  [](const EmbeddingCache::DecodeState& state) {
-                    return state.all_draft_accepted;
-                  });
+      std::any_of(last_states.begin(), last_states.end(), all_draft_accepted);
   const int32_t query_width = include_previous ? uniform_width : 1;
 
   DecodeBatchContext batch_ctx = make_decode_batch_context(base_input);
@@ -1864,7 +1867,7 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
   static const EmbeddingCache::DecodeState placeholder_state;
   const int32_t placeholder_slot = Platform::is_mlu() ? kPadSlotId : 0;
   const int32_t position_advance =
-      advance_step ? options_.num_speculative_tokens() + 1 : 0;
+      advance_step ? num_speculative_tokens + 1 : 0;
 
   for (int32_t seq_id = 0; seq_id < num_sequences; ++seq_id) {
     auto add_row = [&](int32_t token_id,
@@ -1892,12 +1895,12 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
     const auto& state =
         use_placeholder ? placeholder_state : last_states[seq_id];
     const int32_t token_id = batch_ctx.token_ids[seq_id];
-    const bool has_context = state.valid && state.token_id == token_id;
+    const bool has_context = state.token_id >= 0 && state.token_id == token_id;
     const auto& embedding =
         has_context ? state.embedding : placeholder_state.embedding;
     if (include_previous) {
       const bool has_previous = has_context && state.prev_token_id >= 0 &&
-                                (repair_partial || state.all_draft_accepted);
+                                (repair_partial || all_draft_accepted(state));
       add_row(has_previous ? state.prev_token_id : token_id,
               has_previous ? -1 : 0,
               has_previous ? state.prev_embedding : embedding,

@@ -34,4 +34,8 @@ void append_pd_kv_transfer_groups(
     proto::DisaggResponse* response,
     std::vector<int32_t>* virtual_memory_block_ids = nullptr);
 
+void append_pd_kv_transfer_groups(const KVCacheState& kv_state,
+                                  bool include_linear_state,
+                                  proto::DisaggGenerationsRequest* request);
+
 }  // namespace xllm

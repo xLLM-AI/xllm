@@ -76,7 +76,6 @@ void EmbeddingCache::write_prefill_target_context(
     DecodeTail tail;
     auto& [request_id, state] = tail;
     request_id = request_ids[i];
-    state.valid = true;
     state.token_id = static_cast<int32_t>(token);
     if (retention_ != Retention::TOKENS_ONLY) {
       state.embedding =
@@ -106,13 +105,10 @@ void EmbeddingCache::write_mtp_bootstrap_context(
   CHECK(embedding.defined()) << "MTP bootstrap embedding is undefined";
   CHECK_GE(token_id, 0) << "MTP bootstrap token should be valid";
   auto& tail = decode_tails_[embedding_slot_index(embedding_id)];
-  const auto& [cached_request_id, cached_state] = tail;
-  if (cached_state.valid && !request_id.empty() &&
-      cached_request_id == request_id) {
+  if (!request_id.empty() && tail.first == request_id) {
     return;
   }
   DecodeState state;
-  state.valid = true;
   state.token_id = token_id;
   state.embedding = clone_contiguous_detached_tensor(embedding);
   if (retention_ == Retention::REPLAY) {
@@ -144,15 +140,13 @@ void EmbeddingCache::write_target_context(
     }
     return;
   }
+  CHECK_EQ(request_ids.size(), num_ids) << "accepted request id count mismatch";
   CHECK_EQ(accepted_tokens.dim(), 2)
       << "accepted target tokens should be [batch, width]";
   CHECK_EQ(target_hidden_states.dim(), 3)
       << "target embeddings must be [batch, width, hidden]";
   CHECK_EQ(accepted_tokens.size(0), static_cast<int64_t>(ids.size()))
       << "accepted token batch mismatch";
-  const bool has_request_ids = !request_ids.empty();
-  CHECK(!has_request_ids || request_ids.size() == ids.size())
-      << "accepted request id count mismatch";
   CHECK_EQ(target_hidden_states.size(/*dim=*/0),
            static_cast<int64_t>(ids.size()))
       << "accepted embedding batch mismatch";
@@ -192,11 +186,7 @@ void EmbeddingCache::write_target_context(
     const int32_t last_idx = accepted_len - 1;
     DecodeTail updated;
     auto& [request_id, state] = updated;
-    if (has_request_ids) {
-      request_id = request_ids[i];
-    }
-    state.valid = true;
-    state.all_draft_accepted = accepted_len == token_width;
+    request_id = request_ids[i];
     state.token_id = static_cast<int32_t>(request_token_ids[last_idx]);
     state.position_offset = last_idx;
     if (retention_ == Retention::TOKENS_ONLY) {
@@ -229,20 +219,17 @@ void EmbeddingCache::write_target_context(
 std::vector<EmbeddingCache::DecodeState> EmbeddingCache::read_decode_states(
     const std::vector<int32_t>& ids,
     const std::vector<std::string>& request_ids) const {
-  CHECK(!ids.empty()) << "decode ids should not be empty";
   const size_t num_ids = ids.size();
-  const bool has_request_ids = !request_ids.empty();
-  CHECK(!has_request_ids || request_ids.size() == num_ids)
-      << "decode request id count mismatch";
+  CHECK_EQ(request_ids.size(), num_ids) << "decode request id count mismatch";
   std::vector<DecodeState> states;
   states.reserve(num_ids);
   for (size_t i = 0; i < num_ids; ++i) {
     const auto& [request_id, state] =
         decode_tails_[embedding_slot_index(ids[i])];
-    if (state.valid && (!has_request_ids || request_id == request_ids[i])) {
+    if (request_id == request_ids[i]) {
       states.push_back(state);
     } else {
-      states.emplace_back().token_id = 0;
+      states.emplace_back();
     }
   }
   return states;
@@ -252,18 +239,15 @@ std::vector<int32_t> EmbeddingCache::read_accepted_prefix_lengths(
     const std::vector<int32_t>& ids,
     const std::vector<std::string>& request_ids) const {
   const size_t num_ids = ids.size();
-  CHECK_GT(num_ids, 0) << "decode ids should not be empty";
-  const bool has_request_ids = !request_ids.empty();
-  CHECK(!has_request_ids || request_ids.size() == num_ids)
+  CHECK_EQ(request_ids.size(), num_ids)
       << "embedding_id / request_id count mismatch";
   std::vector<int32_t> accepted_prefix_lengths;
   accepted_prefix_lengths.reserve(num_ids);
   for (size_t i = 0; i < num_ids; ++i) {
     const auto& [request_id, state] =
         decode_tails_[embedding_slot_index(ids[i])];
-    const bool valid =
-        state.valid && (!has_request_ids || request_id == request_ids[i]);
-    accepted_prefix_lengths.push_back(valid ? state.position_offset + 1 : 1);
+    accepted_prefix_lengths.push_back(
+        request_id == request_ids[i] ? state.position_offset + 1 : 1);
   }
   return accepted_prefix_lengths;
 }

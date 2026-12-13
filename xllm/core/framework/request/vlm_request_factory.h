@@ -20,7 +20,6 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -28,6 +27,7 @@ limitations under the License.
 #include "common/message.h"
 #include "common/options.h"
 #include "common/rate_limiter.h"
+#include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "framework/chat_template/chat_template.h"
@@ -188,9 +188,7 @@ class VLMRequestFactory final {
   const Options* options_ = nullptr;
   RateLimiter* rate_limiter_ = nullptr;
   OutputsFunc batch_callback_;
-  std::mutex json_object_grammar_mutex_;
-  std::shared_ptr<const JsonObjectGrammar> json_object_grammar_;
-  std::shared_ptr<const JsonObjectGrammar> json_reasoning_grammar_;
+  JsonObjectGrammarCache json_object_grammar_cache_;
 };
 
 }  // namespace xllm

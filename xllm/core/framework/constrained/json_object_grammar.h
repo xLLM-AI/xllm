@@ -33,6 +33,7 @@ limitations under the License.
 namespace xllm {
 
 class JsonObjectGrammar;
+struct ModelArgs;
 
 struct JsonTokenMismatch final {
   size_t token_offset = 0;
@@ -224,6 +225,20 @@ class JsonObjectGrammar final {
   std::shared_ptr<const std::vector<uint32_t>> reasoning_cached_mask_;
 
   std::shared_ptr<FilterMaskCache> filter_mask_cache_;
+};
+
+class JsonObjectGrammarCache final {
+ public:
+  std::shared_ptr<const JsonObjectGrammar> get_or_create(
+      const Tokenizer& tokenizer,
+      const ModelArgs& model_args,
+      bool reasoning_enabled,
+      std::string& error);
+
+ private:
+  std::mutex mutex_;
+  std::shared_ptr<const JsonObjectGrammar> grammar_;
+  std::shared_ptr<const JsonObjectGrammar> reasoning_grammar_;
 };
 
 torch::Tensor build_json_object_filter_bitmask(
