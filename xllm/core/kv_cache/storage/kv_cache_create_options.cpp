@@ -39,6 +39,27 @@ KVCacheCreateOptions::KVCacheCreateOptions(const ModelCacheLayout& layout)
       head_dim_(layout.head_dim()),
       index_head_dim_(layout.index_head_dim()),
       compress_ratios_(layout.compress_ratios()),
-      kv_source_layer_ids_(layout.kv_source_layer_ids()) {}
+      kv_source_layer_ids_(layout.kv_source_layer_ids()),
+      resolved_kv_dtype_(layout.kv_dtype()),
+      resolved_index_dtype_(layout.index_dtype()),
+      resolved_index_scale_dtype_(layout.index_scale_dtype()) {}
+
+torch::ScalarType KVCacheCreateOptions::kv_dtype() const {
+  return resolved_kv_dtype_.value_or(
+      mla_packed_c8_ || enable_kv_cache_quant_ ? torch::kChar : dtype_);
+}
+
+torch::ScalarType KVCacheCreateOptions::index_dtype() const {
+  return resolved_index_dtype_.value_or(
+      enable_indexer_cache_quant_ ? torch::kChar : dtype_);
+}
+
+torch::ScalarType KVCacheCreateOptions::index_scale_dtype() const {
+#if defined(USE_NPU)
+  return resolved_index_scale_dtype_.value_or(torch::kFloat16);
+#else
+  return resolved_index_scale_dtype_.value_or(torch::kFloat32);
+#endif
+}
 
 }  // namespace xllm

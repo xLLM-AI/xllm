@@ -38,8 +38,15 @@ class KVCacheCreateOptions final {
   explicit KVCacheCreateOptions(const ModelCacheLayout& layout);
 
   PROPERTY(torch::Device, device) = torch::Device(torch::kCPU);
-  // kvcache dtype for key/value cache, index cache
+  // Legacy cache dtype; layout-bound construction resolves each tensor role.
   PROPERTY(torch::ScalarType, dtype) = torch::kBFloat16;
+  torch::ScalarType kv_dtype() const;
+  torch::ScalarType index_dtype() const;
+  torch::ScalarType index_scale_dtype() const;
+  KVCacheCreateOptions& kv_dtype(torch::ScalarType dtype) {
+    resolved_kv_dtype_ = dtype;
+    return *this;
+  }
   // Conv state normally shares the KV dtype. Compressed KV keeps the model
   // dtype here.
   PROPERTY(std::optional<torch::ScalarType>, conv_dtype);
@@ -83,6 +90,12 @@ class KVCacheCreateOptions final {
   PROPERTY(int64_t, index_head_dim) = 0;
   PROPERTY(std::vector<int32_t>, compress_ratios);
   PROPERTY(std::vector<int32_t>, kv_source_layer_ids);
+
+ private:
+  // Standalone callers still derive storage types from dtype and legacy flags.
+  std::optional<torch::ScalarType> resolved_kv_dtype_;
+  std::optional<torch::ScalarType> resolved_index_dtype_;
+  std::optional<torch::ScalarType> resolved_index_scale_dtype_;
 };
 
 }  // namespace xllm

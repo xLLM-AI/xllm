@@ -47,6 +47,7 @@ struct HostCacheValidationOptions {
   bool has_ssm_cache_shape = false;
   bool has_kpool_tail_shape = false;
   bool requires_indexer_row_folding = false;
+  bool use_npu_nz_layout = false;
   std::string kv_cache_dtype = "auto";
   std::string indexer_cache_dtype = "auto";
   std::string model_type;

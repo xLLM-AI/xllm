@@ -658,6 +658,14 @@ TEST_F(NpuKVCacheTest, PlannedPackedMlaPreservesAliasesAndIndexerStorage) {
       caches[0].get_indexer_cache_scale()->count_nonzero().item<int64_t>(), 0);
   EXPECT_FALSE(caches[1].get_index_cache().defined());
   EXPECT_FALSE(caches[1].get_indexer_cache_scale().has_value());
+  const int64_t allocated_bytes = caches[0].get_k_cache().nbytes() +
+                                  caches[1].get_k_cache().nbytes() +
+                                  caches[0].get_index_cache().nbytes() +
+                                  caches[0].get_indexer_cache_scale()->nbytes();
+  EXPECT_EQ(allocated_bytes,
+            capacity.n_blocks() *
+                (args.n_layers() * layout.block_size() * layout.slot_size() +
+                 layout.index_block_bytes()));
 }
 
 TEST_F(NpuKVCacheTest, PlannedLayoutPreservesNpuTensorDescriptors) {
@@ -689,10 +697,11 @@ TEST_F(NpuKVCacheTest, PlannedLayoutPreservesNpuTensorDescriptors) {
   capacity.n_blocks(2).block_size(16);
   for (const bool enable_prefix_cache : {false, true}) {
     SCOPED_TRACE(enable_prefix_cache);
-    PrefixCacheConfigGuard guard(enable_prefix_cache);
+    PrefixCacheConfigGuard guard(!enable_prefix_cache);
     CacheLayoutOptions layout_options;
     layout_options.block_size = capacity.block_size();
     layout_options.enable_prefix_cache = enable_prefix_cache;
+    layout_options.use_npu_nz_layout = enable_prefix_cache;
     const ModelCacheLayout layout(args, layout_options);
     const KVCacheShape shape(capacity, layout);
     KVCacheCreateOptions options(layout);
@@ -2023,6 +2032,29 @@ TEST_F(HostKVCacheConfigTest, AcceptsLinearAttentionKVCacheStore) {
 
   EXPECT_FALSE(validate_host_cache_options(options).has_value());
 }
+
+#if defined(USE_NPU)
+TEST_F(HostKVCacheConfigTest, SplitIndexerUsesSelectedNzFormat) {
+  HostCacheValidationOptions options;
+  options.host_blocks_factor = 2.0;
+  options.device_block_count = 128;
+  options.supports_host_kv_offload = true;
+  options.requires_indexer_row_folding = true;
+  options.model_type = "deepseek_v3";
+  for (const bool use_nz : {false, true}) {
+    SCOPED_TRACE(use_nz);
+    PrefixCacheConfigGuard guard(!use_nz);
+    options.use_npu_nz_layout = use_nz;
+    const std::optional<std::string> error =
+        validate_host_cache_options(options);
+    EXPECT_EQ(error.has_value(), use_nz);
+    if (error.has_value()) {
+      EXPECT_NE(error->find("split indexer host offload requires ND"),
+                std::string::npos);
+    }
+  }
+}
+#endif
 
 TEST_F(HostKVCacheConfigTest, RejectsPartialLinearAttentionCache) {
   HostCacheValidationOptions options;

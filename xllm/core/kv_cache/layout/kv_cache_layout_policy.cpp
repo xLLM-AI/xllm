@@ -15,14 +15,13 @@ limitations under the License.
 
 #include "core/kv_cache/layout/kv_cache_layout_policy.h"
 
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/model/model_type.h"
 
 namespace xllm {
 
-bool use_npu_nz_kv_cache_layout(const std::string& model_type) {
-  return is_deepseek_v3_family(model_type) &&
-         ::xllm::KVCacheConfig::get_instance().enable_prefix_cache();
+bool use_npu_nz_kv_cache_layout(const std::string& model_type,
+                                bool enable_prefix_cache) {
+  return is_deepseek_v3_family(model_type) && enable_prefix_cache;
 }
 
 }  // namespace xllm

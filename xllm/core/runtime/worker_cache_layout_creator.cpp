@@ -15,8 +15,8 @@ limitations under the License.
 
 #include "core/runtime/worker_cache_layout_creator.h"
 
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/parallel_state/parallel_args.h"
+#include "core/kv_cache/layout/kv_cache_layout_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/runtime/options.h"
 
@@ -39,8 +39,8 @@ ModelCacheLayout create_worker_cache_layout(const ModelArgs& model_args,
   layout_options.num_speculative_tokens = options.num_speculative_tokens();
   layout_options.is_draft_engine = options.is_draft_engine();
   layout_options.instance_role = options.instance_role();
-  layout_options.enable_prefix_cache =
-      KVCacheConfig::get_instance().enable_prefix_cache();
+  layout_options.use_npu_nz_layout = use_npu_nz_kv_cache_layout(
+      model_args.model_type(), options.enable_prefix_cache());
   // The RPC shape carries the selected state lengths, including shared draft
   // tails. Model adaptation owns their layout; workers only bind local storage.
   layout_options.linear_ssm_checkpoint_stride =

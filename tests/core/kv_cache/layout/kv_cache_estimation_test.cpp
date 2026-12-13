@@ -46,6 +46,12 @@ limitations under the License.
 namespace xllm {
 namespace {
 
+#if defined(USE_NPU)
+constexpr int64_t kInt8IndexScaleBytes = 2;
+#else
+constexpr int64_t kInt8IndexScaleBytes = 4;
+#endif
+
 class DcpIndexerEstimationTest : public test::DcpIndexerConfigTest {};
 
 class VirtualMemoryPrefixEstimationTest : public ::testing::Test {
@@ -486,7 +492,7 @@ TEST(KVCacheEstimationTest, UserIndexerCacheDtypeDirectlyControlsQuantization) {
   options.indexer_cache_dtype = "int8";
   KVCacheCapacity int8_capacity =
       estimate_kv_cache_capacity(model_args, options);
-  EXPECT_EQ(int8_capacity.index_slot_size(), 20);
+  EXPECT_EQ(int8_capacity.index_slot_size(), 16 + kInt8IndexScaleBytes);
   EXPECT_TRUE(int8_capacity.enable_indexer_cache_quant());
 
 #if defined(USE_NPU)
@@ -540,7 +546,10 @@ TEST(KVCacheEstimationTest, IndexerScaleUsesLogicalCacheCapacity) {
   const KVCacheCapacity capacity =
       estimate_kv_cache_capacity(model_args, options);
 
-  EXPECT_EQ(capacity.n_blocks(), 1107);
+  const int64_t bytes_per_token = 128 + 16 + kInt8IndexScaleBytes;
+  EXPECT_EQ(capacity.n_blocks(),
+            options.cache_size_in_bytes /
+                (model_args.n_layers() * options.block_size * bytes_per_token));
 }
 
 #if defined(USE_MLU) || defined(USE_NPU)
@@ -2444,7 +2453,8 @@ TEST_P(DcpIndexerEstimationTest, RuntimeDtypeControlsCapacityAndScaleLayout) {
         KVCacheEstimator(model_args).estimate(quantized_runtime, context);
     EXPECT_EQ(ordinary.index_slot_size(), 32 * expected_factor());
     EXPECT_EQ(ordinary.kv_split_size(), effective_kv_split_size());
-    EXPECT_EQ(quantized.index_slot_size(), 20 * expected_factor());
+    EXPECT_EQ(quantized.index_slot_size(),
+              (16 + kInt8IndexScaleBytes) * expected_factor());
     EXPECT_EQ(quantized.slot_size(), ordinary.slot_size());
     EXPECT_GT(quantized.n_blocks(), ordinary.n_blocks());
     const KVCacheShape ordinary_shape(ordinary, model_args, /*world_size=*/1);
@@ -2468,7 +2478,8 @@ TEST_P(DcpIndexerEstimationTest, IncludesAllIndexerBytes) {
   options.indexer_cache_dtype = "int8";
   const KVCacheCapacity quantized =
       estimate_kv_cache_capacity(model_args, options);
-  EXPECT_EQ(quantized.index_slot_size(), 20 * expected_factor());
+  EXPECT_EQ(quantized.index_slot_size(),
+            (16 + kInt8IndexScaleBytes) * expected_factor());
   EXPECT_EQ(quantized.slot_size(), ordinary.slot_size());
 
   model_args.index_n_heads(0);
@@ -2810,36 +2821,88 @@ TEST(ModelCacheLayoutTest, TreatsRwkvLayersAsRecurrentWithNoInterval) {
 }
 
 #if defined(USE_NPU)
-TEST(KVCacheEstimationTest,
-     RetainedNzGeometryUsesStoragePrefixGateForMtpDraft) {
+TEST(KVCacheEstimationTest, ExplicitNzChoiceIgnoresPrefixConfigForMtpDraft) {
   const KVCacheConfig saved = KVCacheConfig::get_instance();
   ScopeGuard restore([&saved]() { KVCacheConfig::get_instance() = saved; });
-  KVCacheConfig::get_instance().enable_prefix_cache(true);
   ModelArgs args = make_standard_args();
   args.model_type("deepseek_v3_mtp")
       .enable_mla(true)
       .kv_lora_rank(130)
       .qk_rope_head_dim(18);
-  CacheLayoutOptions options;
-  options.block_size = 16;
-  options.is_draft_engine = true;
-  // Draft prefix reuse is disabled independently from the physical NZ layout.
-  options.enable_prefix_cache = false;
-  const ModelCacheLayout retained(args, options);
-  const ModelCacheLayout worker = ModelCacheLayout::for_storage(args, options);
-  KVCacheConfig::get_instance().enable_prefix_cache(false);
-  KVCacheCapacity capacity;
-  capacity.n_blocks(5);
-  const KVCacheShape shape(capacity, retained);
-  const KVCacheShape worker_shape(capacity, worker);
-  EXPECT_TRUE(retained.use_npu_nz_layout());
-  EXPECT_TRUE(worker.use_npu_nz_layout());
-  EXPECT_EQ(shape.key_cache_shape(), (std::vector<int64_t>{5, 9, 16, 16}));
-  EXPECT_EQ(shape.value_cache_shape(), (std::vector<int64_t>{5, 2, 16, 16}));
-  EXPECT_EQ(worker_shape.key_cache_shape(), shape.key_cache_shape());
-  EXPECT_EQ(worker_shape.value_cache_shape(), shape.value_cache_shape());
-  // Preserve the existing draft-budget formula while changing its consumers.
-  EXPECT_EQ(retained.slot_size(), 2 * (130 + 18));
+  for (const bool use_nz : {false, true}) {
+    SCOPED_TRACE(use_nz);
+    KVCacheConfig::get_instance().enable_prefix_cache(!use_nz);
+    CacheLayoutOptions options;
+    options.block_size = 16;
+    options.is_draft_engine = true;
+    // Draft prefix reuse is independent of the explicitly selected format.
+    options.enable_prefix_cache = false;
+    options.use_npu_nz_layout = use_nz;
+    const ModelCacheLayout retained(args, options);
+    const ModelCacheLayout storage =
+        ModelCacheLayout::for_storage(args, options);
+    KVCacheConfig::get_instance().enable_prefix_cache(use_nz);
+    KVCacheCapacity capacity;
+    capacity.n_blocks(5);
+    const KVCacheShape shape(capacity, retained);
+    const KVCacheShape storage_shape(capacity, storage);
+    const KVCacheCreateOptions create_options(retained);
+    EXPECT_EQ(retained.use_npu_nz_layout(), use_nz);
+    EXPECT_EQ(storage.use_npu_nz_layout(), use_nz);
+    EXPECT_EQ(create_options.use_npu_nz_layout(), use_nz);
+    const std::vector<int64_t> expected_key =
+        use_nz ? std::vector<int64_t>{5, 9, 16, 16}
+               : std::vector<int64_t>{5, 16, 1, 130};
+    const std::vector<int64_t> expected_value =
+        use_nz ? std::vector<int64_t>{5, 2, 16, 16}
+               : std::vector<int64_t>{5, 16, 1, 18};
+    EXPECT_EQ(shape.key_cache_shape(), expected_key);
+    EXPECT_EQ(shape.value_cache_shape(), expected_value);
+    EXPECT_EQ(storage_shape.key_cache_shape(), expected_key);
+    EXPECT_EQ(storage_shape.value_cache_shape(), expected_value);
+    EXPECT_EQ(retained.slot_size(), use_nz ? 352 : 296);
+  }
+}
+
+TEST(KVCacheEstimationTest, RuntimeNzSelectionPreservesMtpPhysicalFormat) {
+  const KVCacheConfig saved = KVCacheConfig::get_instance();
+  ScopeGuard restore([&saved]() { KVCacheConfig::get_instance() = saved; });
+  ModelArgs args = make_standard_args();
+  args.model_type("deepseek_v3_mtp")
+      .enable_mla(true)
+      .kv_lora_rank(130)
+      .qk_rope_head_dim(18);
+  runtime::Options options;
+  options.max_memory_utilization(1.0)
+      .block_size(16)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_batch(64)
+      .is_draft_engine(true)
+      .speculative_algorithm("mtp");
+  KVCacheEstimateContext context;
+  context.worker_memory = {{1LL << 20, 1LL << 20}};
+  for (const bool enable_prefix_cache : {false, true}) {
+    SCOPED_TRACE(enable_prefix_cache);
+    options.enable_prefix_cache(enable_prefix_cache);
+    KVCacheConfig::get_instance().enable_prefix_cache(!enable_prefix_cache);
+    const KVCacheCapacity capacity =
+        KVCacheEstimator(args).estimate(options, context);
+    const ModelCacheLayout& retained = *capacity.model_layout();
+    EXPECT_EQ(retained.use_npu_nz_layout(), enable_prefix_cache);
+    EXPECT_EQ(retained.slot_size(), enable_prefix_cache ? 352 : 296);
+    const KVCacheShape bound(capacity, retained);
+    const KVCacheShape legacy(capacity, args, /*world_size=*/1);
+    EXPECT_EQ(legacy.key_cache_shape(), bound.key_cache_shape());
+    EXPECT_EQ(legacy.value_cache_shape(), bound.value_cache_shape());
+    KVCacheEstimateOptions explicit_options = make_estimate_options();
+    explicit_options.use_npu_nz_layout = enable_prefix_cache;
+    explicit_options.is_draft_engine = true;
+    const KVCacheCapacity direct =
+        estimate_kv_cache_capacity(args, explicit_options);
+    EXPECT_EQ(direct.model_layout()->use_npu_nz_layout(), enable_prefix_cache);
+    EXPECT_EQ(direct.model_layout()->key_block_shape(),
+              retained.key_block_shape());
+  }
 }
 
 TEST(KVCacheEstimationTest, SharedTailAdjustmentAlsoBindsItsPhysicalShape) {
@@ -2861,6 +2924,7 @@ TEST(KVCacheEstimationTest, SharedTailAdjustmentAlsoBindsItsPhysicalShape) {
   EXPECT_EQ(initial.kpool_tail_shape(), (std::vector<int64_t>{5, 2, 4, 64}));
   EXPECT_EQ(bound.kpool_tail_shape(), (std::vector<int64_t>{5, 2, 9, 64}));
   EXPECT_EQ(bound.index_cache_shape(), initial.index_cache_shape());
+  EXPECT_EQ(adjusted.kpool_tail_slot_size(), 2 * 9 * 64 * 2);
   EXPECT_EQ(adjusted.tensor_layout_context(0, 1).index_block_capacity, 4);
 }
 #endif

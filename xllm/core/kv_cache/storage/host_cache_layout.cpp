@@ -23,7 +23,6 @@ limitations under the License.
 #include <sstream>
 
 #include "core/kv_cache/layout/kv_cache_capacity.h"
-#include "core/kv_cache/layout/kv_cache_layout_policy.h"
 
 namespace xllm {
 
@@ -131,8 +130,7 @@ std::optional<std::string> validate_host_cache_options(
     violations.emplace_back("KV cache has no key-cache tensor to offload");
   }
 #if defined(USE_NPU)
-  if (options.requires_indexer_row_folding &&
-      use_npu_nz_kv_cache_layout(options.model_type)) {
+  if (options.requires_indexer_row_folding && options.use_npu_nz_layout) {
     violations.emplace_back(
         "split indexer host offload requires ND cache storage");
   }

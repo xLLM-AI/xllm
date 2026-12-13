@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "core/framework/config/kv_cache_config.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
+#include "core/kv_cache/layout/kv_cache_layout_policy.h"
 #include "worker.pb.h"
 
 namespace xllm {
@@ -45,8 +46,12 @@ CacheLayoutOptions storage_layout_options(const KVCacheCapacity& capacity,
   options.linear_ssm_checkpoint_stride =
       std::max<int64_t>(capacity.linear_ssm_checkpoint_stride(), 1);
   options.kpool_tail_len = capacity.kpool_tail_len();
-  options.enable_prefix_cache =
-      KVCacheConfig::get_instance().enable_prefix_cache();
+  options.use_npu_nz_layout =
+      capacity.model_layout()
+          ? capacity.model_layout()->use_npu_nz_layout()
+          : use_npu_nz_kv_cache_layout(
+                model_args.model_type(),
+                KVCacheConfig::get_instance().enable_prefix_cache());
   return options;
 }
 

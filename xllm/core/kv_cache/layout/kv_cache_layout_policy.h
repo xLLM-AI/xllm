@@ -20,6 +20,7 @@ limitations under the License.
 namespace xllm {
 
 // Whether NPU KV cache should use FRACTAL_NZ layout for a model type.
-bool use_npu_nz_kv_cache_layout(const std::string& model_type);
+bool use_npu_nz_kv_cache_layout(const std::string& model_type,
+                                bool enable_prefix_cache);
 
 }  // namespace xllm

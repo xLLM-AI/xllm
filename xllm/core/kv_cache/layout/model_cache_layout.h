@@ -77,6 +77,8 @@ struct CacheLayoutOptions {
   int64_t num_speculative_tokens = 0;
   bool is_draft_engine = false;
   bool enable_prefix_cache = false;
+  // Physical format is independent of draft prefix-reuse eligibility.
+  bool use_npu_nz_layout = false;
   // Explicit storage metadata used by shape-only boundary callers.
   std::optional<bool> mla_packed_c8;
   std::optional<int64_t> linear_conv_state_len;
@@ -108,6 +110,9 @@ class ModelCacheLayout final {
   int64_t budget_sliding_window() const { return budget_sliding_window_; }
   int64_t num_layers() const { return num_layers_; }
   torch::ScalarType dtype() const { return dtype_; }
+  torch::ScalarType kv_dtype() const { return kv_dtype_; }
+  torch::ScalarType index_dtype() const { return index_dtype_; }
+  torch::ScalarType index_scale_dtype() const { return index_scale_dtype_; }
   torch::ScalarType ssm_dtype() const { return ssm_dtype_; }
   bool enable_mla() const { return enable_mla_; }
   int64_t linear_key_head_dim() const { return linear_key_head_dim_; }
@@ -199,10 +204,14 @@ class ModelCacheLayout final {
                    const CacheLayoutOptions& options,
                    bool geometry_only);
   void initialize_storage_geometry(const ModelArgs& model_args);
-  void initialize_costs(const ModelArgs& model_args,
-                        const CacheLayoutOptions& options);
+  void initialize_state_lengths(const ModelArgs& model_args,
+                                const CacheLayoutOptions& options);
+  void initialize_costs();
   int64_t num_layers_ = 0;
   torch::ScalarType dtype_;
+  torch::ScalarType kv_dtype_;
+  torch::ScalarType index_dtype_;
+  torch::ScalarType index_scale_dtype_;
   torch::ScalarType ssm_dtype_;
   bool enable_mla_;
   int64_t linear_key_head_dim_;

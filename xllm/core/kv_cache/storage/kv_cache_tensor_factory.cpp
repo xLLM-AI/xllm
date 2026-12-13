@@ -46,15 +46,6 @@ void free_acl_tensor(void* ptr) {
 }
 #endif
 
-// Per-token fp32 scale tensor, shaped as the cache shape with the trailing
-// (head_dim) dimension removed.
-torch::Tensor alloc_scale(const std::vector<int64_t>& cache_shape,
-                          const torch::Device& device) {
-  std::vector<int64_t> scale_shape(cache_shape.begin(), cache_shape.end() - 1);
-  return torch::zeros(scale_shape,
-                      torch::dtype(torch::kFloat32).device(device));
-}
-
 torch::Tensor alloc_cache_tensor(KVCacheTensorRole role,
                                  const std::vector<int64_t>& shape,
                                  torch::ScalarType dtype,
@@ -140,23 +131,23 @@ KVCacheTensors create_kv_cache_tensors(
 #if defined(USE_MLU)
   tensors.key_cache = alloc_cache_tensor(KVCacheTensorRole::KEY,
                                          kv_cache_shape.key_cache_shape(),
-                                         create_options.dtype(),
+                                         create_options.kv_dtype(),
                                          create_options);
   if (kv_cache_shape.has_value_cache_shape()) {
     tensors.value_cache = alloc_cache_tensor(KVCacheTensorRole::VALUE,
                                              kv_cache_shape.value_cache_shape(),
-                                             create_options.dtype(),
+                                             create_options.kv_dtype(),
                                              create_options);
   }
 #elif defined(USE_NPU)
   if (create_options.static_layout() != nullptr) {
     tensors.key_cache = alloc_cache_tensor(KVCacheTensorRole::KEY,
                                            kv_cache_shape.key_cache_shape(),
-                                           create_options.dtype(),
+                                           create_options.kv_dtype(),
                                            create_options);
     tensors.value_cache = alloc_cache_tensor(KVCacheTensorRole::VALUE,
                                              kv_cache_shape.value_cache_shape(),
-                                             create_options.dtype(),
+                                             create_options.kv_dtype(),
                                              create_options);
     return tensors;
   }
@@ -185,29 +176,28 @@ KVCacheTensors create_kv_cache_tensors(
                      torch::dtype(dtype).device(create_options.device())),
         npu_format_type);
   };
-  tensors.key_cache =
-      allocate(KVCacheTensorRole::KEY,
-               kv_cache_shape.key_cache_shape(),
-               mla_packed_c8 ? torch::kChar : create_options.dtype());
+  tensors.key_cache = allocate(KVCacheTensorRole::KEY,
+                               kv_cache_shape.key_cache_shape(),
+                               create_options.kv_dtype());
   // Packed main KV stores NoPE, RoPE and scale bytes once; K and V alias.
   if (mla_packed_c8) {
     tensors.value_cache = tensors.key_cache;
   } else if (kv_cache_shape.has_value_cache_shape()) {
     tensors.value_cache = allocate(KVCacheTensorRole::VALUE,
                                    kv_cache_shape.value_cache_shape(),
-                                   create_options.dtype());
+                                   create_options.kv_dtype());
   }
 #else
   tensors.key_cache = alloc_cache_tensor(KVCacheTensorRole::KEY,
                                          kv_cache_shape.key_cache_shape(),
-                                         create_options.dtype(),
+                                         create_options.kv_dtype(),
                                          create_options);
 
   // deepseek_v3 model has no value cache on mlu device
   if (!kv_cache_shape.value_cache_shape().empty()) {
     tensors.value_cache = alloc_cache_tensor(KVCacheTensorRole::VALUE,
                                              kv_cache_shape.value_cache_shape(),
-                                             create_options.dtype(),
+                                             create_options.kv_dtype(),
                                              create_options);
   }
 #endif
@@ -254,18 +244,13 @@ IndexedKVCacheTensors create_indexed_kv_cache_tensors(
         create_kv_cache_tensors(kv_cache_shape, create_options);
   }
 
+  const torch::ScalarType index_dtype = create_options.index_dtype();
 #if defined(USE_MLU)
-  const torch::ScalarType index_dtype =
-      create_options.enable_indexer_cache_quant() ? torch::kChar
-                                                  : create_options.dtype();
   tensors.index_cache = alloc_cache_tensor(KVCacheTensorRole::INDEX,
                                            kv_cache_shape.index_cache_shape(),
                                            index_dtype,
                                            create_options);
 #elif defined(USE_NPU)
-  const torch::ScalarType index_dtype =
-      create_options.enable_indexer_cache_quant() ? torch::kChar
-                                                  : create_options.dtype();
   // Keep INDEX's descriptor consistent with the main KV tensors. NZ + virtual
   // memory is rejected before reaching this allocation path.
   const aclFormat npu_format_type =
@@ -289,7 +274,7 @@ IndexedKVCacheTensors create_indexed_kv_cache_tensors(
 #else
   tensors.index_cache = alloc_cache_tensor(KVCacheTensorRole::INDEX,
                                            kv_cache_shape.index_cache_shape(),
-                                           create_options.dtype(),
+                                           index_dtype,
                                            create_options);
   if (!create_options.enable_vmm_kvcache() &&
       create_options.tensor_allocator() != nullptr) {
@@ -300,46 +285,20 @@ IndexedKVCacheTensors create_indexed_kv_cache_tensors(
 #if !defined(USE_MLU) && !defined(USE_NPU)
     CHECK(false) << "Indexer cache INT8 is unsupported on this backend.";
 #endif
-    if (kv_cache_shape.has_index_cache_scale_shape()) {
-#if defined(USE_MLU)
-      tensors.index_cache_scale =
-          alloc_cache_tensor(KVCacheTensorRole::INDEX_SCALE,
-                             kv_cache_shape.index_cache_scale_shape(),
-                             torch::kFloat32,
-                             create_options);
-#elif defined(USE_NPU)
-      if (create_options.tensor_allocator() != nullptr) {
-        tensors.index_cache_scale =
-            alloc_cache_tensor(KVCacheTensorRole::INDEX_SCALE,
-                               kv_cache_shape.index_cache_scale_shape(),
-                               torch::kFloat16,
-                               create_options)
-                .zero_();
-      } else {
-        tensors.index_cache_scale = torch::zeros(
-            kv_cache_shape.index_cache_scale_shape(),
-            torch::dtype(torch::kFloat16).device(create_options.device()));
-      }
-#else
-      tensors.index_cache_scale = torch::zeros(
-          kv_cache_shape.index_cache_scale_shape(),
-          torch::dtype(torch::kFloat32).device(create_options.device()));
+    const std::vector<int64_t>& index_shape =
+        kv_cache_shape.index_cache_shape();
+    const std::vector<int64_t> scale_shape =
+        kv_cache_shape.has_index_cache_scale_shape()
+            ? kv_cache_shape.index_cache_scale_shape()
+            : std::vector<int64_t>(index_shape.begin(), index_shape.end() - 1);
+    tensors.index_cache_scale =
+        alloc_cache_tensor(KVCacheTensorRole::INDEX_SCALE,
+                           scale_shape,
+                           create_options.index_scale_dtype(),
+                           create_options);
+#if defined(USE_NPU)
+    tensors.index_cache_scale->zero_();
 #endif
-    } else {
-#if defined(USE_MLU)
-      std::vector<int64_t> scale_shape(
-          kv_cache_shape.index_cache_shape().begin(),
-          kv_cache_shape.index_cache_shape().end() - 1);
-      tensors.index_cache_scale =
-          alloc_cache_tensor(KVCacheTensorRole::INDEX_SCALE,
-                             scale_shape,
-                             torch::kFloat32,
-                             create_options);
-#else
-      tensors.index_cache_scale = alloc_scale(
-          kv_cache_shape.index_cache_shape(), create_options.device());
-#endif
-    }
   }
   return tensors;
 }
@@ -356,7 +315,7 @@ QuantizedKVCacheTensors create_quantized_kv_cache_tensors(
 
   QuantizedKVCacheTensors tensors;
   KVCacheCreateOptions quantized_options = create_options;
-  quantized_options.dtype(torch::kChar);
+  quantized_options.kv_dtype(torch::kChar);
   tensors.kv_cache_tensors =
       create_kv_cache_tensors(kv_cache_shape, quantized_options);
 

@@ -20,6 +20,7 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
@@ -29,6 +30,7 @@ limitations under the License.
 #include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/options.h"
 #include "core/runtime/worker_cache_layout_creator.h"
+#include "core/util/scope_guard.h"
 
 namespace xllm {
 namespace {
@@ -69,6 +71,41 @@ runtime::Options make_runtime_options(double host_blocks_factor) {
       .cp_size(1);
   return options;
 }
+
+#if defined(USE_NPU)
+TEST(WorkerCacheLayoutTest, UsesExplicitPrefixOptionForNzFormat) {
+  const KVCacheConfig saved = KVCacheConfig::get_instance();
+  ScopeGuard restore([&saved]() { KVCacheConfig::get_instance() = saved; });
+  ModelArgs args = make_model_args();
+  args.model_type("deepseek_v3_mtp")
+      .enable_mla(true)
+      .kv_lora_rank(130)
+      .qk_rope_head_dim(18);
+  runtime::Options options = make_runtime_options(/*host_blocks_factor=*/0.0);
+  options.is_draft_engine(true);
+  const ParallelArgs parallel_args(
+      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
+  for (const bool enable_prefix_cache : {false, true}) {
+    SCOPED_TRACE(enable_prefix_cache);
+    options.enable_prefix_cache(enable_prefix_cache);
+    KVCacheConfig::get_instance().enable_prefix_cache(!enable_prefix_cache);
+    KVCacheCapacity capacity;
+    capacity.n_blocks(kBlockCount).block_size(kBlockSize);
+    CacheLayoutOptions layout_options;
+    layout_options.block_size = kBlockSize;
+    layout_options.use_npu_nz_layout = enable_prefix_cache;
+    const KVCacheShape shape(capacity, ModelCacheLayout(args, layout_options));
+    const ModelCacheLayout layout = create_worker_cache_layout(
+        args, options, parallel_args, shape, torch::kBFloat16);
+    const KVCacheCreateOptions create_options(layout);
+    EXPECT_EQ(layout.use_npu_nz_layout(), enable_prefix_cache);
+    EXPECT_EQ(create_options.use_npu_nz_layout(), enable_prefix_cache);
+    const KVCacheShape worker_shape(capacity, layout);
+    EXPECT_EQ(worker_shape.key_cache_shape(), shape.key_cache_shape());
+    EXPECT_EQ(worker_shape.value_cache_shape(), shape.value_cache_shape());
+  }
+}
+#endif
 
 class TestHierarchyWorker final : public LLMWorkerImpl {
  public:
