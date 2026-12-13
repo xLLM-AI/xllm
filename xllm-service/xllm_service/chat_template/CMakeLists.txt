@@ -90,7 +90,8 @@ cc_library (
     deepseek_v4_cpp_chat_template.h
   SRCS
     deepseek_v4_cpp_chat_template.cpp
-    ${XLLM_ROOT}/xllm/core/framework/chat_template/deepseek_v4_cpp_template.cpp
+    ${XLLM_CHAT_TEMPLATE_DIR}/chat_template.cpp
+    ${XLLM_CHAT_TEMPLATE_DIR}/deepseek_v4_cpp_template.cpp
   INCLUDES
     ${XLLM_ROOT}
     ${XLLM_ROOT}/xllm
