@@ -220,7 +220,8 @@ TEST(RustChatTemplate, ValidatesMultibyteTextAcrossSimdBlocks) {
 TEST(RustChatTemplate, RequestFailuresDoNotChangeCompiledTemplate) {
   TokenizerArgs args;
   args.chat_template(
-      "{% if fail %}{{ raise_exception('invalid') }}{% endif %}"
+      "{% if fail %}{{ messages[0].content }}{{ raise_exception('invalid') }}"
+      "{% endif %}"
       "{% if flag is undefined %}missing{% elif flag is none %}null{% endif %}"
       "{{ messages[0].content }}{% raw %}{% generation %}{% endraw %}");
   const RustChatTemplate renderer(args);

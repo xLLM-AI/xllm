@@ -23,6 +23,8 @@ use minijinja::value::{Kwargs, ViaDeserialize};
 use minijinja::{Environment, Error, ErrorKind, Value};
 use serde_json::Value as Json;
 use serde_json_fmt::JsonFormat;
+use std::ffi::c_void;
+use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::{ptr, slice, str};
 
@@ -138,25 +140,48 @@ pub unsafe extern "C" fn rust_chat_compile(
     ptr::null_mut()
 }
 
+#[repr(C)]
+pub struct RustChatWriter {
+    context: *mut c_void,
+    append: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool,
+}
+
+impl Write for RustChatWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        // The caller owns the string and copies the entire chunk during this call.
+        if unsafe { (self.append)(self.context, bytes.as_ptr(), bytes.len()) } {
+            Ok(bytes.len())
+        } else {
+            Err(io::Error::other("failed to append chat template output"))
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[no_mangle]
-pub unsafe extern "C" fn rust_chat_render(
+pub unsafe extern "C" fn rust_chat_render_to(
     renderer: &Environment<'static>,
     fields: *const RustChatField,
     len: usize,
-    result: &mut RustChatBuffer,
+    writer: RustChatWriter,
+    error: &mut RustChatBuffer,
 ) -> bool {
-    // Only the compiled environment is shared. All callback state is request-local.
     let rendered = catch_unwind(AssertUnwindSafe(|| {
         let context = input::context(slice::from_raw_parts(fields, len))?;
-        renderer.get_template("chat")?.render(context)
+        renderer
+            .get_template("chat")?
+            .render_captured_to(context, writer)
+            .map(|_| ())
     }));
-    let (success, text) = match rendered {
-        Ok(Ok(text)) => (true, text),
-        Ok(Err(e)) => (false, e.to_string()),
-        Err(_) => (false, String::from("panic while rendering chat template")),
-    };
-    *result = text.into();
-    success
+    match rendered {
+        Ok(Ok(())) => return true,
+        Ok(Err(e)) => *error = e.to_string().into(),
+        Err(_) => *error = String::from("panic while rendering chat template").into(),
+    }
+    false
 }
 
 #[no_mangle]

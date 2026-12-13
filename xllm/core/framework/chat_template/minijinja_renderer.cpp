@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <exception>
 #include <nlohmann/json.hpp>
 #include <utility>
 
@@ -24,6 +25,23 @@ limitations under the License.
 
 namespace xllm {
 namespace {
+
+bool append_prompt(void* context, const char* data, size_t len) noexcept {
+  // Report allocation or length failures to MiniJinja across the C ABI.
+  try {
+    auto& prompt = *static_cast<std::string*>(context);
+    // Leave room for role and generation markers so a short suffix does
+    // not double the capacity immediately after a long message.
+    constexpr size_t kSuffixReserve = 128;
+    if (len > kSuffixReserve && len > prompt.capacity()) {
+      prompt.reserve(prompt.size() + len + kSuffixReserve);
+    }
+    prompt.append(data, len);
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
 
 std::string take_buffer(RustChatBuffer buffer) {
   const ScopeGuard release([buffer] { rust_chat_buffer_free(buffer); });
@@ -143,16 +161,18 @@ std::optional<std::string> MiniJinjaRenderer::render(
   inputs.string("eos_token", eos_token_);
   inputs.string("pad_token", pad_token_);
 
-  RustChatBuffer output{};
-  if (!rust_chat_render(renderer_.get(),
-                        inputs.fields_.data(),
-                        inputs.fields_.size(),
-                        &output)) {
+  std::string prompt;
+  RustChatBuffer error{};
+  if (!rust_chat_render_to(renderer_.get(),
+                           inputs.fields_.data(),
+                           inputs.fields_.size(),
+                           {&prompt, append_prompt},
+                           &error)) {
     LOG(ERROR) << "Failed to render MiniJinja chat template: "
-               << take_buffer(output);
+               << take_buffer(error);
     return std::nullopt;
   }
-  return take_buffer(output);
+  return prompt;
 }
 
 }  // namespace xllm

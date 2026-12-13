@@ -32,7 +32,7 @@ impl RustChatString {
         if self.len == 0 {
             return Ok("");
         }
-        // The request and model own these bytes until rust_chat_render returns.
+        // The request and model own these bytes until rust_chat_render_to returns.
         let bytes = unsafe { slice::from_raw_parts(self.data, self.len) };
         simdutf8::compat::from_utf8(bytes).map_err(invalid)
     }
