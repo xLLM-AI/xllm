@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import torch
 from torch import nn
@@ -26,14 +26,16 @@ from torch import nn
 from xllm.python.layers.linear import ColumnParallelLinear, RowParallelLinear
 from xllm.python.layers.moe_parallel import (
     Eplv2CommPolicy,
-    Eplv2Metadata,
     TokenParallelLayout,
-    run_ep_moe_w8a8,
     shared_expert_stream,
 )
 from xllm.python.model_executor.forward_context import get_execution_context, get_forward_context, in_acl_graph
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.model_loader.quantized_weight_loader import read_symmetric_w8a8_projection
+
+if TYPE_CHECKING:
+    from xllm.python.attention.backend import AttentionMetadata, ExecutionMetadataSource, LayerCache
+    from xllm.python.model_executor.input_batch import InputBatch
 
 
 class _MiniMaxM3MoEConfig(Protocol):
@@ -66,7 +68,14 @@ class MiniMaxM3MoEBatch:
     is_dummy: bool
 
 
+@dataclass(slots=True)
+class _MiniMaxM3TokenMask:
+    active: torch.Tensor
+
+
 class MiniMaxM3Dispatch:
+    metadata_type = _MiniMaxM3TokenMask
+
     def __init__(self, cfg: _MiniMaxM3MoEConfig, device: torch.device) -> None:
         from xllm_kernel.ops.moe import has_moe_distribute
 
@@ -84,21 +93,55 @@ class MiniMaxM3Dispatch:
 
     @property
     def graph_capture_token_limit(self) -> int:
-        return self._policy.graph_capture_token_limit(self._cfg.tp_size)
+        return 0 if self._policy.mode == "alltoall" else self._policy.mc2_capacity * self._cfg.tp_size
+
+    def bind_layer_caches(self, layer_caches: list[LayerCache]) -> None:
+        del layer_caches
+
+    def build(self, input_batch: InputBatch, metadata: AttentionMetadata) -> _MiniMaxM3TokenMask:
+        cfg = self._cfg
+        if cfg.dp_size > 1:
+            counts = metadata.raw_dp_execution_token_counts
+            if len(counts) != cfg.dp_size:
+                raise ValueError("MiniMax-M3 requires raw execution counts for every DP rank")
+            valid = counts[cfg.dp_rank]
+            if not 0 <= valid <= input_batch.num_tokens:
+                raise ValueError("MiniMax-M3 active token count exceeds the local batch")
+        else:
+            valid = 0 if input_batch.is_dummy else input_batch.num_tokens
+        active = torch.empty(input_batch.num_tokens, dtype=torch.bool, device=input_batch.input_ids.device)
+        active[valid:].zero_()
+        active[:valid].fill_(True)
+        return _MiniMaxM3TokenMask(active)
+
+    def allocate_persistent(self, input_batch: InputBatch, metadata: ExecutionMetadataSource) -> _MiniMaxM3TokenMask:
+        capacity = input_batch.num_tokens_after_padding
+        return _MiniMaxM3TokenMask(torch.zeros(capacity, dtype=torch.bool, device=input_batch.input_ids.device))
+
+    def update_persistent(
+        self, persistent_metadata: object, input_batch: InputBatch, metadata: ExecutionMetadataSource
+    ) -> None:
+        # Graph DP counts describe the bucket. Only the runner's padding mask
+        # tracks the live requests when an empty rank becomes active on replay.
+        if not isinstance(persistent_metadata, _MiniMaxM3TokenMask) or input_batch.is_padding is None:
+            raise ValueError("MiniMax-M3 graph dispatch requires a persistent mask and padding information")
+        if input_batch.is_padding.shape != persistent_metadata.active.shape:
+            raise ValueError("MiniMax-M3 graph padding mask must match the capture bucket")
+        torch.logical_not(input_batch.is_padding, out=persistent_metadata.active)
 
     def prepare(self, hidden: torch.Tensor) -> MiniMaxM3MoEBatch:
         from xllm.python import distributed
 
         cfg = self._cfg
         metadata = get_forward_context().metadata
-        execution = get_execution_context(Eplv2Metadata)
+        execution = get_execution_context(_MiniMaxM3TokenMask)
         if execution is None:
             raise RuntimeError("MiniMax-M3 requires EPLv2 execution metadata")
         layout = TokenParallelLayout.from_dp(
             hidden.shape[0], cfg.tp_size, cfg.tp_rank, cfg.dp_size, cfg.dp_rank, metadata.dp_execution_token_counts
         )
         graph = in_acl_graph()
-        mask = layout.shard(execution.local_token_mask)
+        mask = layout.shard(execution.active)
         group = None
         if self._policy.select(layout.dispatch_tokens, graph=graph) == "mc2":
             if self._mc2_group is None:
@@ -306,21 +349,49 @@ class MiniMaxM3MoE(nn.Module):
                 self._shared_stream = shared_expert_stream(self.gate.weight.device)
 
     def _run_routed(self, local: torch.Tensor, moe_batch: MiniMaxM3MoEBatch) -> torch.Tensor:
+        from xllm.python import kernels
+
         cfg = self._cfg
-        return run_ep_moe_w8a8(
-            self,
+        layout = moe_batch.layout
+        topk = cfg.num_experts_per_tok
+        if layout.valid_tokens and not moe_batch.is_dummy:
+            weights, indices = kernels.moe_gate_routing(
+                self.gate(local.float()),
+                self.e_score_correction_bias,
+                topk,
+                1,
+                1,
+                True,
+                routed_scaling_factor=1.0,
+            )
+        else:
+            # Empty source ranks still participate in EP for remote tokens.
+            weights = local.new_zeros((layout.shard_tokens, topk), dtype=torch.float32)
+            indices = local.new_zeros((layout.shard_tokens, topk), dtype=torch.int32)
+        group = moe_batch.mc2_group
+        if group is not None:
+            local = layout.pad_dispatch(local)
+            weights = layout.pad_dispatch(weights)
+            indices = layout.pad_dispatch(indices)
+        output = kernels.ep_moe_w8a8(
             local,
-            moe_batch.layout,
-            moe_batch.active_mask,
-            mc2_group=moe_batch.mc2_group,
+            weights,
+            indices,
+            self.experts_w13,
+            self.experts_w2,
+            self.experts_w13_scale,
+            self.experts_w2_scale,
+            group_ep=group if group is not None else "moe_ep",
             ep_size=cfg.ep_size,
             ep_rank=cfg.ep_rank,
-            topk=cfg.num_experts_per_tok,
+            num_experts=cfg.num_experts,
+            x_active_mask=moe_batch.active_mask,
             swiglu_limit=cfg.swiglu_limit,
+            use_all_to_all=group is None,
             swiglu_alpha=cfg.swiglu_alpha,
             swiglu_beta=cfg.swiglu_beta,
-            is_dummy=moe_batch.is_dummy,
         )
+        return output if group is None else output[: layout.shard_tokens]
 
     def forward(self, hidden: torch.Tensor, *, moe_batch: MiniMaxM3MoEBatch) -> torch.Tensor:
         layout = moe_batch.layout

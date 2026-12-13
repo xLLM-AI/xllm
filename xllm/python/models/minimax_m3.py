@@ -37,7 +37,7 @@ from xllm.python.layers.minimax_m3_moe import (
     MiniMaxM3MoE,
     MiniMaxM3MoEBatch,
 )
-from xllm.python.layers.moe_parallel import Eplv2MetadataBuilder, TokenParallelLayout
+from xllm.python.layers.moe_parallel import TokenParallelLayout
 from xllm.python.layers.rotary_embedding import gather_half_rope_cos_sin
 from xllm.python.model_executor.forward_context import (
     get_forward_context,
@@ -55,7 +55,7 @@ from xllm.python.model_loader import (
     load_gqa_fused_attention,
 )
 from xllm.python.model_loader.quantized_weight_loader import read_symmetric_w8a8_projection
-from xllm.python.models.base import MultimodalEmbeddings, PyModelBase, merge_visual_embeddings
+from xllm.python.models.base import MultimodalEmbeddings, PyModelBase
 from xllm.python.models.deepseek_v32 import W8A8DynamicLinear
 
 
@@ -203,6 +203,9 @@ class MiniMaxM3Attention(nn.Module):
         self.scale = cfg.head_dim**-0.5
         self.qkv_proj = W8A8DynamicLinear(cfg.hidden_size, self.q_size + 2 * self.kv_size, device)
         self.o_proj = W8A8DynamicLinear(self.q_size, cfg.hidden_size, device)
+        # The shared GQA loader reads both projections' optional bias.
+        self.qkv_proj.register_parameter("bias", None)
+        self.o_proj.register_parameter("bias", None)
         self.q_norm = GemmaRMSNorm(cfg.head_dim, cfg.rms_norm_eps, device=device)
         self.k_norm = GemmaRMSNorm(cfg.head_dim, cfg.rms_norm_eps, device=device)
         if sparse_attention is None:
@@ -367,7 +370,7 @@ class MiniMaxM3Model(nn.Module):
         sparse_attention = MiniMaxM3SparseAttention()
         self._moe_dispatch = MiniMaxM3Dispatch(cfg, device) if any(cfg.moe_layers) else None
         if self._moe_dispatch is not None:
-            self.execution_metadata_builders = (Eplv2MetadataBuilder(cfg.dp_size, cfg.dp_rank),)
+            self.execution_metadata_builders = (self._moe_dispatch,)
             self.graph_capture_token_limit = self._moe_dispatch.graph_capture_token_limit
         self.embed_tokens = HiddenParallelEmbedding(
             cfg.vocab_size, cfg.hidden_size // cfg.tp_size, cfg.tp_size, dtype=cfg.dtype, device=device
@@ -429,12 +432,21 @@ class MiniMaxM3ForCausalLM(PyModelBase):
         video_embeds: torch.Tensor | None = None,
     ) -> MultimodalEmbeddings:
         vision = self.vision_model
-        return merge_visual_embeddings(
-            input_ids,
-            self.model.embed_tokens,
-            self.cfg.hidden_size,
-            [(image_embeds, vision.image_token_id), (video_embeds, vision.video_token_id)],
-        )
+        # The runtime supplies only the visual rows in the current prefill chunk.
+        visual_rows = []
+        for embeds, token_id in ((image_embeds, vision.image_token_id), (video_embeds, vision.video_token_id)):
+            if embeds is None:
+                continue
+            indices = (input_ids == token_id).nonzero().flatten()
+            expected_shape = (indices.numel(), self.cfg.hidden_size)
+            if tuple(embeds.shape) != expected_shape:
+                raise ValueError(f"visual embedding shape {tuple(embeds.shape)} does not match {expected_shape}")
+            if indices.numel():
+                visual_rows.append((indices, embeds))
+        inputs_embeds = self.model.embed_tokens(input_ids)
+        for indices, embeds in visual_rows:
+            inputs_embeds.index_copy_(0, indices, embeds.to(inputs_embeds))
+        return MultimodalEmbeddings(inputs_embeds)
 
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         if hasattr(self, "vision_model"):

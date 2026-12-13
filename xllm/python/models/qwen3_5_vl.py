@@ -22,7 +22,7 @@ from typing import Any, cast
 import torch
 
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader, StateDictLike
-from xllm.python.models.base import MultimodalEmbeddings, merge_visual_embeddings
+from xllm.python.models.base import MultimodalEmbeddings
 from xllm.python.models.qwen3_5 import Qwen3_5ForCausalLM
 from xllm.python.models.qwen3_vl import Qwen3VLVisionConfig, Qwen3VLVisionTransformer
 
@@ -53,7 +53,23 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5ForCausalLM):
     ) -> MultimodalEmbeddings:
         """Merge the current chunk's visual rows selected by the C++ MM gather."""
         modalities = [(image_embeds, self.image_token_id), (video_embeds, self.video_token_id)]
-        return merge_visual_embeddings(input_ids, self.model.embed_tokens, self.cfg.hidden_size, modalities)
+        visual_rows = []
+        for embeds, token_id in modalities:
+            if embeds is None:
+                continue
+            indices = (input_ids == token_id).nonzero().flatten()
+            expected_shape = (indices.numel(), self.cfg.hidden_size)
+            if tuple(embeds.shape) != expected_shape:
+                raise ValueError(f"visual embedding shape {tuple(embeds.shape)} does not match {expected_shape}")
+            if expected_shape[0] == 0:
+                continue
+            visual_rows.append((embeds, indices))
+
+        inputs_embeds = self.model.embed_tokens(input_ids)
+        for embeds, indices in visual_rows:
+            # Copy whole token rows; elementwise masked_scatter uses AI CPU on Ascend.
+            inputs_embeds.index_copy_(0, indices, embeds.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype))
+        return MultimodalEmbeddings(inputs_embeds)
 
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         self.vision_model.load_weights(ScopedWeightLoader(state_dicts, src_prefixes=("model.visual.",)))
