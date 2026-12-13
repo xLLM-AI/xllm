@@ -251,16 +251,13 @@ class Platform:
     def get_npu_chip(cls) -> str:
         """Lowercase NPU chip identifier (e.g. ``910b2c``), or ``"unknown"``.
 
-        Prefers ``npu-smi`` (reliable in the launcher) and falls back to
-        ``acl``.
+        Prefer ``npu-smi`` and use ``acl`` for missing or ambiguous chip names.
         """
         chip = _npu_chip_from_smi()
-        if chip is not None:
-            return chip
-        chip = _npu_chip_from_acl()
-        if chip is not None:
-            return chip
-        return "unknown"
+        # Some A3 drivers report only Ascend910 in the Name column.
+        if chip is None or chip == "910":
+            return _npu_chip_from_acl() or chip or "unknown"
+        return chip
 
     @classmethod
     @functools.lru_cache(maxsize=1)
