@@ -18,10 +18,6 @@
 	path = third_party/etcd_cpp_apiv3
 	url = https://gitcode.com/xLLM-AI/etcd-cpp-apiv3.git
 	fetchRecurseSubmodules = false
-[submodule "third_party/spdlog"]
-	path = third_party/spdlog
-	url = https://gitcode.com/xLLM-AI/spdlog.git
-	fetchRecurseSubmodules = false
 [submodule "third_party/Mooncake"]
 	path = third_party/Mooncake
 	url = https://gitcode.com/xLLM-AI/Mooncake.git

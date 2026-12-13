@@ -14,10 +14,6 @@ cc_test(
 )
 target_link_libraries(qwen3_5_shared_state_test PRIVATE
                       ascendcl hccl c_sec nnopbase atb)
-target_link_options(qwen3_5_shared_state_test PRIVATE
-  "-Wl,--whole-archive"
-  "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
-  "-Wl,--no-whole-archive")
 
 cc_test(
   NAME
@@ -53,11 +49,6 @@ target_link_libraries(npu_deepseek_v4_indexer_test
                       nnopbase
                       atb)
 
-target_link_options(npu_deepseek_v4_indexer_test PRIVATE
-  "-Wl,--whole-archive"
-  "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
-  "-Wl,--no-whole-archive")
-
 cc_test(
   NAME
     deepseek_v4_eplb_test
@@ -78,11 +69,6 @@ target_link_libraries(deepseek_v4_eplb_test
                       c_sec
                       nnopbase
                       atb)
-
-target_link_options(deepseek_v4_eplb_test PRIVATE
-  "-Wl,--whole-archive"
-  "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
-  "-Wl,--no-whole-archive")
 
 cc_test(
   NAME
@@ -109,11 +95,6 @@ target_link_libraries(npu_linear_w8a8_dynamic_test
                       c_sec
                       nnopbase
                       atb)
-
-target_link_options(npu_linear_w8a8_dynamic_test PRIVATE
-  "-Wl,--whole-archive"
-  "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
-  "-Wl,--no-whole-archive")
 
 cc_library(
   NAME

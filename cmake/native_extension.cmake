@@ -69,7 +69,6 @@ if(USE_NPU)
     BUILD_LIBTORCH TORCH_SETCUSTOMHANDLER=ON TORCH_HIGHER_THAN_PTA6
   )
   target_include_directories(native_extension INTERFACE
-    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/third_party/spdlog/include>
     $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/xllm-kernel>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/xllm/xllm-kernel>
   )
