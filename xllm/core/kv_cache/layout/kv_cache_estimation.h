@@ -77,6 +77,7 @@ struct KVCacheEstimateOptions {
   int64_t linear_state_cache_block_limit = 0;
   std::optional<int64_t> linear_ssm_checkpoint_stride_;
   bool enable_prefix_cache = false;
+  bool pad_flashinfer_heads_ = false;
   bool use_npu_nz_layout = false;
   bool enable_shared_kv_cache = false;
   CacheNamespace cache_namespace = CacheNamespace::MAIN;

@@ -126,6 +126,8 @@ KVCacheEstimateOptions make_kv_cache_estimate_options(
   const int64_t n_kv_heads = model_args.n_kv_heads().value_or(n_heads);
 
   KVCacheEstimateOptions estimate_options;
+  estimate_options.pad_flashinfer_heads_ =
+      use_flashinfer_head_padding(options.model_impl());
   estimate_options.cache_namespace = options.cache_namespace();
   estimate_options.dtype = context.get_tensor_options().dtype().toScalarType();
   estimate_options.kv_cache_dtype = options.kv_cache_dtype();
@@ -298,7 +300,8 @@ KVCacheShape DraftModelSpecWorkerImpl::draft_kv_cache_shape(
       draft_world_size,
       options_.kv_cache_dtype(),
       use_npu_nz_kv_cache_layout(draft_model_args.model_type(),
-                                 draft_impl_->options().enable_prefix_cache()));
+                                 draft_impl_->options().enable_prefix_cache()),
+      use_flashinfer_head_padding(draft_impl_->options().model_impl()));
 }
 
 std::tuple<int64_t, int64_t>

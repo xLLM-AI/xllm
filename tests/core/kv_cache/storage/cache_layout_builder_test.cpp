@@ -335,6 +335,22 @@ TEST(KVShardLayoutTest, MapsTokensAndSlots) {
 
 }  // namespace
 
+TEST(CacheLayoutBuilderTest, FlashInferPaddingUpdatesShapeAndBudget) {
+  ModelArgs model_args;
+  model_args.head_dim(/*value=*/96).n_heads(/*value=*/32).n_layers(/*value=*/1);
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  options.world_size = 2;
+  KVCacheCapacity capacity;
+  capacity.n_blocks(/*value=*/8).block_size(options.block_size);
+  options.pad_flashinfer_heads_ = true;
+  ModelCacheLayout layout(model_args, options);
+  const KVCacheShape shape(capacity, layout);
+  EXPECT_EQ(layout.slot_size(), 2 * 2 * 16 * 128);
+  EXPECT_EQ(shape.key_cache_shape().back(), 128);
+  EXPECT_EQ(shape.value_cache_shape().back(), 128);
+}
+
 TEST(CacheLayoutBuilderTest, DefaultCacheWidthRetainsLogicalHeadWidth) {
   ModelArgs model_args;
   model_args.head_dim(128).n_heads(32).n_kv_heads(32);
