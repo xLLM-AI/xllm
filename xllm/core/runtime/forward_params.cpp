@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <cstring>
 
+#include "core/runtime/options.h"
 #include "core/util/utils.h"
 
 namespace xllm {
@@ -367,6 +368,27 @@ ForwardInput make_llm_draft_input(const ForwardInput& target,
   clear_independent_draft_mapping(draft.input_params.attention,
                                   shared_full_cache);
   return draft;
+}
+
+WorkerType::WorkerType(const runtime::Options& options) {
+  const auto& backend = options.backend();
+  const auto& task = options.task_type();
+  if (backend == "dit") {
+    value_ = DIT;
+  } else if (backend == "llm" && task == "generate") {
+    value_ = LLM;
+  } else if (backend == "llm" && task == "embed") {
+    value_ = ELM;
+  } else if (backend == "vlm" && task == "generate") {
+    value_ = VLM;
+  } else if (backend == "vlm" && task == "embed") {
+    value_ = EVLM;
+  } else if (backend == "vlm" && task == "mm_embed") {
+    value_ = MMEVLM;
+  } else {
+    LOG(FATAL) << "Unsupported worker backend " << backend << " for task "
+               << task;
+  }
 }
 
 }  // namespace xllm

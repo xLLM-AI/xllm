@@ -36,11 +36,9 @@ limitations under the License.
 
 namespace xllm {
 
-SpawnWorkerServer::SpawnWorkerServer(int32_t local_rank,
-                                     int32_t global_rank,
+SpawnWorkerServer::SpawnWorkerServer(int32_t global_rank,
                                      int32_t device_idx,
-                                     WorkerType worker_type,
-                                     const runtime::Options& options,
+                                     runtime::Options options,
                                      const std::string& communication_backend,
                                      const std::string& rank_tablefile) {
   ExecutionConfig::get_instance().extension_impl(options.extension_impl());
@@ -95,14 +93,9 @@ SpawnWorkerServer::SpawnWorkerServer(int32_t local_rank,
   }
 #endif
 
-  ParallelArgs parallel_args(global_rank,
-                             options.world_size(),
-                             options.dp_size(),
-                             options.cp_size(),
-                             /* process_group = */ nullptr,
-                             options.ep_size());
+  options.devices({device.unwrap()});
   worker_server_ = std::make_unique<WorkerServer>(
-      local_rank, done_, parallel_args, device, options, worker_type);
+      global_rank, options, /*use_spawn_worker=*/false);
 }
 
 SpawnWorkerServer::~SpawnWorkerServer() = default;

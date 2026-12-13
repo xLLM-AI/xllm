@@ -15,81 +15,41 @@ limitations under the License.
 
 #pragma once
 
-#include <brpc/server.h>
-#include <folly/futures/Future.h>
 #include <sys/types.h>
-#include <torch/types.h>
 
-#include <atomic>
 #include <cstdint>
+#include <string>
 #include <thread>
 
 #include "common/macros.h"
-#include "core/transport/shared_memory_transport.h"
-#include "distributed_runtime/worker_service.h"
-#include "framework/model/model_args.h"
-#include "framework/model/model_params.h"
-#include "runtime/executor.h"
-#include "runtime/forward_params.h"
-#include "runtime/options.h"
-#include "runtime/worker_impl.h"
-#include "worker.pb.h"
+#include "core/util/blocking_counter.h"
 
 namespace xllm {
+namespace runtime {
+class Options;
+}  // namespace runtime
 
-class WorkerServer {
+class WorkerServer final {
  public:
-  WorkerServer(int32_t local_worker_idx,
-               std::atomic<bool>& done,
-               const ParallelArgs& parallel_args,
-               const torch::Device& d,
+  WorkerServer(int32_t global_rank,
                const runtime::Options& options,
-               WorkerType worker_type,
-               bool use_spawn_worker = false);
+               bool use_spawn_worker);
 
-  virtual ~WorkerServer();
+  ~WorkerServer();
 
-  void stop();
+  void wait_until_ready() { ready_.wait(); }
 
  private:
   DISALLOW_COPY_AND_ASSIGN(WorkerServer);
 
-  void create_server(const runtime::Options& options,
-                     std::atomic<bool>& done,
-                     const torch::Device& d,
-                     ParallelArgs startup_parallel_args,
-                     int32_t local_rank,
-                     WorkerType worker_type);
+  void create_server(const runtime::Options& options, int32_t global_rank);
 
-  void create_spawn_server(int32_t local_rank,
-                           std::atomic<bool>& done,
-                           const ParallelArgs& parallel_args,
-                           const torch::Device& d,
-                           const runtime::Options& options,
-                           WorkerType& worker_type);
+  void create_spawn_server(int32_t global_rank,
+                           const runtime::Options& options);
 
-  void create_shared_memory_polling(
-      std::unique_ptr<SharedMemoryTransport> input_shm_manager,
-      std::unique_ptr<SharedMemoryTransport> output_shm_manager);
-
-  void stop_spawn_worker();
-
-  bool sync_master_node(const std::string& master_node_addr,
-                        proto::AddressInfo& addr_info,
-                        proto::CommUniqueIdList& uids);
-
-  void prepare_shm(const ParallelArgs& parallel_args,
-                   const runtime::Options& options,
-                   std::unique_ptr<SharedMemoryTransport>& input_shm_manager,
-                   std::unique_ptr<SharedMemoryTransport>& output_shm_manager);
-
- private:
-  std::unique_ptr<std::thread> worker_thread_;
-
-  // for offline inference spawn process worker.
-  bool use_spwan_worker_ = false;
+  BlockingCounter ready_{1};
+  std::thread worker_thread_;
   pid_t spawned_worker_pid_ = -1;
-  std::atomic<bool> stopped_{false};
   std::string server_name_;
 };
 

@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdlib>
 #include <limits>
 #include <string>
+#include <utility>
 
 #if defined(USE_NPU)
 #include "core/platform/npu/startup.h"
@@ -301,6 +302,7 @@ int main(int argc, char* argv[]) {
       .enable_return_mm_full_embeddings(*enable_return_mm_full_embeddings)
       .instance_role(instance_role)
       .max_encoder_cache_size(max_encoder_cache_size);
+  runner_options.validate_startup();
   xllm::load_native_libraries();
 
   LOG(INFO)
@@ -362,11 +364,9 @@ int main(int argc, char* argv[]) {
 #endif
 
   {
-    xllm::SpawnWorkerServer worker(local_rank,
-                                   global_rank,
+    xllm::SpawnWorkerServer worker(global_rank,
                                    device_idx,
-                                   worker_type,
-                                   runner_options,
+                                   std::move(runner_options),
                                    communication_backend,
                                    rank_tablefile);
     worker.run();

@@ -24,6 +24,8 @@ limitations under the License.
 
 #include <algorithm>
 
+#include "core/framework/parallel_state/parallel_topology.h"
+
 #if defined(USE_NPU)
 #include "acl/acl.h"
 #include "torch_npu/csrc/core/NPUStorageImpl.h"
@@ -157,13 +159,6 @@ void prepare_linear_state_mask(ModelParams& input_params) {
 
 #endif
 
-bool is_dp_driver(const ParallelArgs& parallel_args) {
-  const int32_t tp_size = parallel_args.world_size() /
-                          (parallel_args.dp_size() * parallel_args.cp_size());
-  return parallel_args.dp_size() > 1 &&
-         parallel_args.rank() % (tp_size * parallel_args.cp_size()) == 0;
-}
-
 }  // namespace
 
 WorkerImpl::WorkerImpl(const ParallelArgs& parallel_args,
@@ -172,7 +167,11 @@ WorkerImpl::WorkerImpl(const ParallelArgs& parallel_args,
                        bool is_input_release_deferred)
     : options_(options),
       driver_(parallel_args.rank() == 0),
-      dp_driver_(is_dp_driver(parallel_args)),
+      dp_driver_(parallel_args.dp_size() > 1 &&
+                 parallel_args.rank() % parallel_state::get_workers_per_dp_rank(
+                                            parallel_args.world_size(),
+                                            parallel_args.dp_size()) ==
+                     0),
       schedule_overlap_(
           is_driver(),
           options.eplb_worker_config().enabled,
@@ -505,15 +504,11 @@ std::tuple<int64_t, int64_t> WorkerImpl::estimate_kv_cache_capacity() {
   return {available_memory + torch_cache, total_memory};
 }
 
-void WorkerImpl::process_group_test() {
+void WorkerImpl::warmup_process_group() {
   device_.set_device();
-
-  // create random tensors
   const auto options = torch::dtype(torch::kHalf).device(device_);
   torch::Tensor tensor = torch::randn({10, 10}, options);
-  // call allreduce
   parallel_state::reduce(tensor, parallel_args_.process_group_);
-  // call allgather
   parallel_state::gather(tensor, parallel_args_.process_group_);
 }
 
@@ -1031,11 +1026,11 @@ ForwardOutput WorkerImpl::get_last_step_result() {
   return schedule_overlap_.consume();
 }
 
-folly::SemiFuture<folly::Unit> WorkerImpl::process_group_test_async() {
+folly::SemiFuture<folly::Unit> WorkerImpl::warmup_process_group_async() {
   folly::Promise<folly::Unit> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule([this, promise = std::move(promise)]() mutable {
-    this->process_group_test();
+    warmup_process_group();
     promise.setValue();
   });
   return future;
@@ -1679,11 +1674,9 @@ std::shared_ptr<HierarchyKVTransfer> WorkerImpl::create_hierarchy_kv_transfer(
     const Stream& producer_stream) {
   CHECK_GT(options_.host_blocks_factor(), 1.0)
       << "Hierarchy KV cache transfer requires Host cache blocks.";
-  CHECK_GT(options_.dp_size(), 0u);
-  CHECK_EQ(options_.world_size() % options_.dp_size(), 0u);
+  const auto dp_local_size = parallel_state::get_workers_per_dp_rank(
+      options_.world_size(), options_.dp_size());
   CHECK_GT(options_.cp_size(), 0u);
-  const uint32_t dp_local_size =
-      static_cast<uint32_t>(options_.world_size() / options_.dp_size());
   CHECK_EQ(dp_local_size % options_.cp_size(), 0u);
   const bool mlu_overlap = options_.cp_size() > 1 &&
                            Platform::uses_model_cp_sharding() &&

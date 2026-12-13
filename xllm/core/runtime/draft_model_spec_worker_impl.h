@@ -68,7 +68,6 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   DraftModelSpecWorkerImpl(const ParallelArgs& parallel_args,
                            const torch::Device& device,
                            const runtime::Options& options,
-                           WorkerType worker_type,
                            ParallelArgs draft_parallel_args,
                            const runtime::Options& draft_opts);
 

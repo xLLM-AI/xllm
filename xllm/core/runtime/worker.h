@@ -19,6 +19,8 @@ limitations under the License.
 #include <folly/futures/Future.h>
 #include <torch/types.h>
 
+#include <memory>
+
 #include "common/types.h"
 #include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/transfer/kv_store_backend.h"
@@ -36,30 +38,23 @@ limitations under the License.
 namespace xllm {
 class ForwardInput;
 
-class Worker {
+class Worker final {
  public:
   Worker(const ParallelArgs& parallel_args,
          const torch::Device& device,
-         const runtime::Options& options,
-         WorkerType worker_type);
+         const runtime::Options& options);
 
   ~Worker();
 
   // Stop ingress before waking result waiters and draining service queues.
   void begin_shutdown();
 
-  // initialize model, cache manager. blocking call
-  bool init_model(const std::string& model_weights_path,
-                  int32_t random_seed,
-                  MasterStatus master_status);
-
-  bool sleep(MasterStatus master_status, uint64_t transition_id = 0);
+  bool sleep(MasterStatus master_status, uint64_t transition_id);
 
   bool wakeup(const WakeupOptions& options);
 
   folly::SemiFuture<bool> wakeup_async(const WakeupOptions& options);
 
-  // Start/stop online timeline profiling on this worker's device.
   bool start_profile();
 
   bool stop_profile();
@@ -67,8 +62,6 @@ class Worker {
   folly::SemiFuture<bool> start_profile_async();
 
   folly::SemiFuture<bool> stop_profile_async();
-
-  std::tuple<int64_t, int64_t> estimate_kv_cache_capacity();
 
   bool has_draft_cache() const { return impl_->has_draft_cache(); }
   std::shared_ptr<const ModelCacheLayout> resolve_cache_layout(
@@ -78,9 +71,6 @@ class Worker {
     return impl_->resolve_cache_layout(
         shape, use_npu_nz_layout, cache_namespace);
   }
-
-  // allocate kv cache. blocking call
-  bool allocate_kv_cache(const KVCacheAllocation& allocation);
 
   void get_store_key_layout(proto::StoreKeyLayout* layout);
 
@@ -94,13 +84,11 @@ class Worker {
                       const std::vector<std::string>& addrs,
                       const std::vector<uint16_t>& ports);
 
-  // P2P link for weight transfer
   bool link_p2p(const std::string& remote_addr);
   bool unlink_p2p(const std::string& remote_addr);
 
-  const bool is_driver();
+  bool is_driver() const;
 
-  // initialize model, cache manager. async call
   folly::SemiFuture<bool> init_model_async(
       const std::string& model_weights_path,
       int32_t random_seed,
@@ -109,34 +97,29 @@ class Worker {
   folly::SemiFuture<std::tuple<int64_t, int64_t>>
   estimate_kv_cache_capacity_async();
 
-  // initialize kv cache. async call
   folly::SemiFuture<bool> allocate_kv_cache_async(
       const KVCacheAllocation& allocation);
 
-  // initialize kv cache with kv cache transfer. async call
-  virtual folly::SemiFuture<bool> allocate_kv_cache_with_transfer_async(
+  folly::SemiFuture<bool> allocate_kv_cache_with_transfer_async(
       const KVCacheAllocation& allocation);
 
-  virtual folly::SemiFuture<bool> pull_kv_blocks_async(
+  folly::SemiFuture<bool> pull_kv_blocks_async(
       const uint64_t src_cluster_id,
       const std::string& src_addr,
       const std::vector<KVTransferMapping>& mappings);
 
-  virtual uint32_t transfer_kv_blocks(
+  uint32_t transfer_kv_blocks(
       const uint64_t batch_id,
       const std::vector<BlockTransferInfo>& block_transfer_info);
 
-  virtual bool wait_for_kv_blocks_transfer(uint64_t batch_id,
-                                           bool writeback = false);
+  bool wait_for_kv_blocks_transfer(uint64_t batch_id, bool writeback);
 
-  virtual uint32_t transfer_kv_blocks(
-      const uint64_t batch_id,
+  uint32_t transfer_kv_blocks(const uint64_t batch_id,
+                              Slice<BlockTransferInfo>& block_transfer_info);
+
+  StoreKeyHits prefetch_kv_blocks(
       Slice<BlockTransferInfo>& block_transfer_info);
 
-  virtual StoreKeyHits prefetch_kv_blocks(
-      Slice<BlockTransferInfo>& block_transfer_info);
-
-  // Run the model asynchronously.
   folly::SemiFuture<std::optional<ForwardOutput>> step_async(
       const ForwardInput& inputs);
 
@@ -147,10 +130,10 @@ class Worker {
 
   const torch::Device& device() const;
 
-  folly::SemiFuture<std::optional<ForwardOutput>> get_last_step_result_async();
+  ForwardOutput get_last_step_result();
 
  private:
-  WorkerImpl* impl_ = nullptr;
+  std::unique_ptr<WorkerImpl> impl_;
   ThreadPool threadpool_{/*num_threads=*/1,
                          /*cpu_binding=*/false,
                          /*pool_name=*/"Worker.async"};

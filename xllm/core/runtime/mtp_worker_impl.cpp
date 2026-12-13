@@ -154,24 +154,20 @@ runtime::Options MTPWorkerImpl::draft_options(const runtime::Options& options) {
 
 MTPWorkerImpl::MTPWorkerImpl(const ParallelArgs& parallel_args,
                              const torch::Device& device,
-                             const runtime::Options& options,
-                             WorkerType worker_type)
+                             const runtime::Options& options)
     : MTPWorkerImpl(parallel_args,
                     device,
                     options,
-                    MTPWorkerImpl::draft_options(options),
-                    worker_type) {}
+                    MTPWorkerImpl::draft_options(options)) {}
 
 MTPWorkerImpl::MTPWorkerImpl(const ParallelArgs& parallel_args,
                              const torch::Device& device,
                              const runtime::Options& options,
-                             const runtime::Options& draft_opts,
-                             WorkerType worker_type)
+                             const runtime::Options& draft_opts)
     : DraftModelSpecWorkerImpl(
           parallel_args,
           device,
           options,
-          worker_type,
           [&] {
             if (!options.enable_mtp_draft_body_tp1()) {
               return parallel_args;
