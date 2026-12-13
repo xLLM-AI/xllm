@@ -226,8 +226,8 @@ void copy_token_ids(const TokenizerEncodeResult& result,
                     size_t extra_capacity = 0) {
   ids->clear();
   ids->reserve(result.len + extra_capacity);
-  for (size_t index = 0; index < result.len; ++index) {
-    ids->push_back(static_cast<int32_t>(result.token_ids[index]));
+  if (result.len != 0) {
+    ids->assign(result.token_ids, result.token_ids + result.len);
   }
 }
 }  // namespace
