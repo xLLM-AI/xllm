@@ -18,7 +18,7 @@ from xllm_kernel.ops.attention.msa import MINIMAX_M3_SPARSE_ATTENTION
 from xllm_kernel.platform import PlatformEnum, current_platform
 from xllm_kernel.registry import register_kernel
 
-if current_platform.is_npu() and current_platform.get_ascend_soc_generation() == "a3":
+if current_platform.is_npu() and current_platform.get_ascend_soc_generation(resolve_ambiguous=True) == "a3":
     import tilelang  # noqa: F401
     import torch
     import torch_npu  # noqa: F401

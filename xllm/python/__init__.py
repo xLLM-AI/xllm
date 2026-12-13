@@ -52,8 +52,8 @@ def configure_dit_laser_ops() -> None:
     configure_npu_laser_ops()
 
 
-def initialize_runtime() -> None:
-    """Initialize and publish the active platform's Python kernel package."""
+def initialize_runtime(model_type: str | None = None) -> None:
+    """Bind platform and model kernels before the worker registry is frozen."""
 
     global _runtime_kernels
     if _runtime_kernels is not None:
@@ -166,11 +166,7 @@ def initialize_runtime() -> None:
                     if has_tilelang
                     else ()
                 ),
-                *(
-                    ("minimax_m3_sparse_attention",)
-                    if has_tilelang and current_platform.get_ascend_soc_generation() == "a3"
-                    else ()
-                ),
+                *(("minimax_m3_sparse_attention",) if has_tilelang and model_type == "minimax_m3_vl" else ()),
                 "fused_attention",
             ),
         )
