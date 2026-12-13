@@ -77,9 +77,7 @@ TEST(Tokenizer, FastTokenizerPoolPreservesExportedPadding) {
     "model":{"type":"BPE","vocab":{"<pad>":0,"a":1,"b":2,"ab":3},"merges":["a b"]}
   })";
   TokenizerArgs args;
-  TokenizerPool hf(TokenizerFactory::create_tokenizer(
-                       dir, &args, xllm::FastTokenizerBackend::HF),
-                   /*size=*/2);
+  FastTokenizer hf(path.string(), xllm::FastTokenizerBackend::HF);
   std::vector<int32_t> expected;
   ASSERT_TRUE(hf.encode("ab", &expected));
   EXPECT_EQ(expected, (std::vector<int32_t>{3, 0, 0}));

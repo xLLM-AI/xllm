@@ -37,11 +37,6 @@ DEFINE_string(
     "Choose the backend model type. 'llm' for text-only, "
     "'vlm' for multimodal (text and images), 'dit' for diffusion models.");
 
-DEFINE_string(fast_tokenizer_backend,
-              "auto",
-              "Backend for tokenizer.json: auto (try Fastokens then HF at load "
-              "time), hf, or fastokens (require supported BPE).");
-
 DEFINE_string(model_impl,
               "",
               "Model executor implementation. Empty/'native' uses the built-in "
@@ -144,7 +139,6 @@ void ModelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(model_impl);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(python_model_path);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(backend);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(fast_tokenizer_backend);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(task);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_return_embedding_modality_tags);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(limit_image_per_prompt);
@@ -188,7 +182,6 @@ void ModelConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(model_id);
   XLLM_CONFIG_ASSIGN_FROM_JSON(model_impl);
   XLLM_CONFIG_ASSIGN_FROM_JSON(backend);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(fast_tokenizer_backend);
   XLLM_CONFIG_ASSIGN_FROM_JSON(task);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_return_embedding_modality_tags);
   XLLM_CONFIG_ASSIGN_FROM_JSON(limit_image_per_prompt);
@@ -215,8 +208,6 @@ void ModelConfig::append_config_json(
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, model_impl);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, backend);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, fast_tokenizer_backend);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(config_json, default_config, task);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_return_embedding_modality_tags);

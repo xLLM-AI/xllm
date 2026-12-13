@@ -37,12 +37,10 @@ namespace xllm {
 
 DiTFolderLoader::DiTFolderLoader(const std::string& folder_path,
                                  const std::string& component_name,
-                                 const std::string& model_type,
-                                 FastTokenizerBackend fast_tokenizer_backend)
+                                 const std::string& model_type)
     : model_weights_path_(folder_path),
       component_name_(component_name),
       model_type_(model_type) {
-  tokenizer_args_.fast_tokenizer_backend(fast_tokenizer_backend);
   CHECK(load_args(folder_path))
       << "Failed to load model args from " << folder_path;
   // try to load safetensors first
@@ -530,8 +528,7 @@ bool DiTFolderLoader::load_quant_args(const std::string& model_weights_path) {
   return true;
 }
 
-DiTModelLoader::DiTModelLoader(const std::string& model_root_path,
-                               FastTokenizerBackend fast_tokenizer_backend)
+DiTModelLoader::DiTModelLoader(const std::string& model_root_path)
     : model_root_path_(model_root_path) {
   if (!std::filesystem::exists(model_root_path_)) {
     LOG(FATAL) << "Model root path does not exist: " << model_root_path_;
@@ -560,7 +557,7 @@ DiTModelLoader::DiTModelLoader(const std::string& model_root_path,
         model_type_opt.has_value() ? model_type_opt.value() : "";
     set_model_type(model_type);
     name_to_loader_["model"] = std::make_unique<DiTFolderLoader>(
-        model_root_path_, "model", model_type, fast_tokenizer_backend);
+        model_root_path_, "model", model_type);
     return;
   }
 
@@ -613,7 +610,7 @@ DiTModelLoader::DiTModelLoader(const std::string& model_root_path,
 
     // create model loader for each Folder
     std::unique_ptr<DiTFolderLoader> loader = std::make_unique<DiTFolderLoader>(
-        component_folder, component_name, model_type, fast_tokenizer_backend);
+        component_folder, component_name, model_type);
     if (!loader) {
       LOG(FATAL) << "Failed to create loader for: " << component_name;
       continue;

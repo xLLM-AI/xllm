@@ -31,7 +31,6 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/eplb/eplb_options.h"
-#include "core/framework/tokenizer/fast_tokenizer_backend.h"
 #include "core/framework/transfer/mooncake_transfer_engine.h"
 #include "core/runtime/forward_params.h"
 #include "core/runtime/options.h"
@@ -239,8 +238,6 @@ int main(int argc, char* argv[]) {
   runner_options.block_size(kv_cache_config.block_size())
       .indexer_cache_dtype(kv_cache_config.indexer_cache_dtype())
       .backend(backend)
-      .fast_tokenizer_backend(xllm::parse_fast_tokenizer_backend(
-          argv[protocol::kFastTokenizerBackendArgumentIndex]))
       .profile_backend(profile_backend)
       .profile_dir(profile_dir)
       .model_impl(model_impl)

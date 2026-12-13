@@ -45,7 +45,6 @@ limitations under the License.
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
-#include "core/framework/tokenizer/fast_tokenizer_backend.h"
 #include "core/platform/platform.h"
 #if defined(USE_CUDA) || defined(USE_MLU) || defined(USE_DCU)
 #include "core/platform/numa_utils.h"
@@ -373,8 +372,6 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
             << ", ep_size=" << parallel_args.ep_size()
             << ", cp_sharding_stage=" << cp_sharding_stage
             << ", instance_role=" << options.instance_role().to_string();
-  const char* tokenizer_backend =
-      fast_tokenizer_backend_name(options.fast_tokenizer_backend());
   const char* argv[] = {spawn_worker_bin_path.c_str(),
                         master_node_addr.c_str(),
                         local_rank_ptr,
@@ -433,7 +430,6 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
                         options.enable_torch_compile() ? "1" : "0",
                         options.enable_dsa_multi_stream() ? "1" : "0",
                         options.enable_attn_dp_weight_sharding() ? "1" : "0",
-                        tokenizer_backend,
                         nullptr};
   static_assert(std::size(argv) == spawn_worker_protocol::kArgumentCount + 1);
   pid_t pid;

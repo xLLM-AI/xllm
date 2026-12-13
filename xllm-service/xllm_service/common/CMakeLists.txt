@@ -43,5 +43,5 @@ cc_library(
     proto_xllm
     xxHash
 )
-target_include_directories(common PUBLIC ${XLLM_ROOT}/xllm)
+target_include_directories(common PRIVATE ${XLLM_ROOT}/xllm)
 add_dependencies(common brpc-static)

@@ -155,19 +155,19 @@ std::string decode_byte_level_piece(std::string_view token) {
 
 }  // namespace
 
-FastTokenizer::FastTokenizer(const TokenizerArgs& tokenizer_args)
+FastTokenizer::FastTokenizer(const TokenizerArgs& tokenizer_args,
+                             FastTokenizerBackend backend)
     : tokenizer_args_(tokenizer_args),
       byte_level_decoder_(has_byte_level_decoder(tokenizer_args.vocab_file())) {
-  handle_ = tokenizers_new_from_path_with_options(
-      tokenizer_args.vocab_file().c_str(),
-      static_cast<int32_t>(tokenizer_args.fast_tokenizer_backend()),
-      /*keep_json_settings=*/false);
+  handle_ =
+      tokenizers_new_from_path_with_options(tokenizer_args.vocab_file().c_str(),
+                                            static_cast<int32_t>(backend),
+                                            /*keep_json_settings=*/false);
   CHECK(handle_ != nullptr)
       << "Failed to load tokenizer from file: " << tokenizer_args.vocab_file();
 
   // Pin the resolved backend for batch dispatch and thread-local clones.
-  tokenizer_args_.fast_tokenizer_backend(
-      static_cast<FastTokenizerBackend>(tokenizers_get_backend(handle_)));
+  backend_ = static_cast<FastTokenizerBackend>(tokenizers_get_backend(handle_));
 
   if (tokenizer_args_.add_bos_token() && !tokenizer_args_.bos_token().empty()) {
     bos_token_id_ = token_to_id(tokenizer_args_.bos_token());
@@ -178,7 +178,7 @@ FastTokenizer::FastTokenizer(const TokenizerArgs& tokenizer_args)
 }
 
 std::unique_ptr<Tokenizer> FastTokenizer::clone() const {
-  return std::make_unique<FastTokenizer>(tokenizer_args_);
+  return std::make_unique<FastTokenizer>(tokenizer_args_, backend_);
 }
 
 FastTokenizer::~FastTokenizer() { tokenizers_free(handle_); }

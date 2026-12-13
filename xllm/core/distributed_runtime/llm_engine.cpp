@@ -184,10 +184,8 @@ bool LLMEngine::init_model(MasterStatus master_status,
     adapt_args = build_target_model_args_adapter(
         options_.speculative_algorithm(), options_.draft_model_path());
   }
-  auto model_loader = ModelLoader::create(model_path,
-                                          options_.backend(),
-                                          std::move(adapt_args),
-                                          options_.fast_tokenizer_backend());
+  auto model_loader = ModelLoader::create(
+      model_path, options_.backend(), std::move(adapt_args));
   LOG(INFO) << "Initializing model from: " << model_path;
 
   args_ = model_loader->model_args();

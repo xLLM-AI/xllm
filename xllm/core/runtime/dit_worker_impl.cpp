@@ -61,8 +61,7 @@ bool DiTWorkerImpl::init_model(const std::string& model_weights_path,
   // set same random seed for all worker
   device_.set_seed(random_seed);
 
-  auto loader = std::make_unique<DiTModelLoader>(
-      model_weights_path, options_.fast_tokenizer_backend());
+  auto loader = std::make_unique<DiTModelLoader>(model_weights_path);
   dtype_ = util::parse_dtype(loader->get_torch_dtype(), device_);
 
   auto tensor_options = torch::dtype(dtype_).device(device_);

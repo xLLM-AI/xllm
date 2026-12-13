@@ -39,7 +39,6 @@ inline runtime::Options create_runtime_options(
       .extension_impl(options.extension_impl())
       .devices(std::move(devices))
       .backend(options.backend())
-      .fast_tokenizer_backend(options.fast_tokenizer_backend())
       .max_memory_utilization(options.max_memory_utilization())
       .enable_prefix_cache(options.enable_prefix_cache())
       .indexer_cache_dtype(options.indexer_cache_dtype())

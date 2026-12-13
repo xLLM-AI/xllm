@@ -32,4 +32,5 @@ cc_library(
     rust_tokenizers
     re2::re2
 )
+target_include_directories(tokenizer PUBLIC ${XLLM_ROOT}/xllm)
 

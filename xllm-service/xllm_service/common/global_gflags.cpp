@@ -123,10 +123,6 @@ DEFINE_int32(block_size,
              "Number of slots per kv cache block. Default is 128.");
 
 DEFINE_string(tokenizer_path, "", "tokenizer config path.");
-DEFINE_string(fast_tokenizer_backend,
-              "auto",
-              "Backend for tokenizer.json: auto (try Fastokens then HF at load "
-              "time), hf, or fastokens (require supported BPE).");
 
 DEFINE_string(
     kv_events_config_file,

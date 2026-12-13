@@ -27,7 +27,6 @@ limitations under the License.
 #include "common/macros.h"
 #include "common/types.h"
 #include "core/framework/eplb/eplb_options.h"
-#include "core/framework/tokenizer/fast_tokenizer_backend.h"
 
 namespace xllm {
 
@@ -78,9 +77,6 @@ class Options {
 
   // model backend
   PROPERTY(std::string, backend);
-
-  PROPERTY(FastTokenizerBackend,
-           fast_tokenizer_backend) = FastTokenizerBackend::AUTO;
 
   // max image num per prompt, default 8
   PROPERTY(int32_t, limit_image_per_prompt) = 8;

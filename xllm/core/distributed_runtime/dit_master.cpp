@@ -63,7 +63,6 @@ DiTMaster::DiTMaster(const Options& options) : Master(options) {
       .extension_impl(options_.extension_impl())
       .devices(devices_)
       .backend(options_.backend())
-      .fast_tokenizer_backend(options_.fast_tokenizer_backend())
       .max_memory_utilization(options_.max_memory_utilization())
       .enable_prefix_cache(options_.enable_prefix_cache())
       .task_type(options_.task_type())

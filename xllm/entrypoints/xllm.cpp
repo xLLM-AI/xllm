@@ -61,7 +61,6 @@ namespace py = pybind11;
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model_loader/hf_model_config.h"
-#include "core/framework/tokenizer/fast_tokenizer_backend.h"
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
 #include "core/framework/transfer/mooncake_transfer_engine.h"
 #endif
@@ -148,8 +147,6 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .task_type(model_config.task())
       .draft_model_path(speculative_config.draft_model())
       .backend(model_config.backend())
-      .fast_tokenizer_backend(
-          parse_fast_tokenizer_backend(model_config.fast_tokenizer_backend()))
       .limit_image_per_prompt(model_config.limit_image_per_prompt())
       .audio_max_upload_file_mb(model_config.audio_max_upload_file_mb())
       .audio_max_decode_duration_s(model_config.audio_max_decode_duration_s())

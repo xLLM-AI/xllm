@@ -24,7 +24,6 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/macros.h"
-#include "core/framework/tokenizer/fast_tokenizer_backend.h"
 
 namespace xllm {
 
@@ -34,9 +33,6 @@ struct TokenizerArgs {
   // Type of tokenizer to use. valid values are "fast", "sentencepiece",
   // "tiktoken", and "rwkv".
   PROPERTY(std::string, tokenizer_type) = "sentencepiece";
-
-  PROPERTY(FastTokenizerBackend,
-           fast_tokenizer_backend) = FastTokenizerBackend::AUTO;
 
   // Vocab file name.
   PROPERTY(std::string, vocab_file) = "tokenizer.model";

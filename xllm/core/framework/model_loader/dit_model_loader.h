@@ -28,11 +28,9 @@ limitations under the License.
 namespace xllm {
 class DiTFolderLoader : public ModelLoader {
  public:
-  DiTFolderLoader(
-      const std::string& folder_path,
-      const std::string& component_name,
-      const std::string& model_type,
-      FastTokenizerBackend fast_tokenizer_backend = FastTokenizerBackend::AUTO);
+  DiTFolderLoader(const std::string& folder_path,
+                  const std::string& component_name,
+                  const std::string& model_type);
 
   std::unique_ptr<Tokenizer> tokenizer() const override;
   std::vector<std::unique_ptr<StateDict>>& get_state_dicts() override;
@@ -67,9 +65,7 @@ class DiTFolderLoader : public ModelLoader {
 
 class DiTModelLoader {
  public:
-  explicit DiTModelLoader(
-      const std::string& model_root_path,
-      FastTokenizerBackend fast_tokenizer_backend = FastTokenizerBackend::AUTO);
+  explicit DiTModelLoader(const std::string& model_root_path);
 
   std::unique_ptr<DiTFolderLoader> take_component_loader(
       const std::string& component);

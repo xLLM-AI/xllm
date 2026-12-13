@@ -15,10 +15,7 @@ limitations under the License.
 
 #pragma once
 
-#include <glog/logging.h>
-
 #include <cstdint>
-#include <string_view>
 
 namespace xllm {
 
@@ -33,19 +30,6 @@ inline const char* fast_tokenizer_backend_name(FastTokenizerBackend backend) {
     return "fastokens";
   }
   return "auto";
-}
-
-inline FastTokenizerBackend parse_fast_tokenizer_backend(
-    std::string_view name) {
-  if (name == "auto") {
-    return FastTokenizerBackend::AUTO;
-  }
-  if (name == "hf") {
-    return FastTokenizerBackend::HF;
-  }
-  CHECK(name == "fastokens") << "Invalid fast_tokenizer_backend: " << name
-                             << ". Expected auto, hf or fastokens.";
-  return FastTokenizerBackend::FASTOKENS;
 }
 
 }  // namespace xllm

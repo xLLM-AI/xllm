@@ -31,10 +31,6 @@ std::unique_ptr<Tokenizer> TokenizerFactory::create_tokenizer(
     const std::string& model_weights_path,
     TokenizerArgs tokenizer_args,
     bool proxy) {
-  CHECK(tokenizer_args.fast_tokenizer_backend() !=
-            FastTokenizerBackend::FASTOKENS ||
-        tokenizer_args.tokenizer_type() == "fast")
-      << "Fastokens requires a BPE tokenizer.json in " << model_weights_path;
   std::unique_ptr<Tokenizer> tokenizer;
   if (tokenizer_args.tokenizer_type() == "rwkv") {
     LOG(INFO) << "Create RWKV trie tokenizer.";

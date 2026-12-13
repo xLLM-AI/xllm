@@ -19,7 +19,6 @@ limitations under the License.
 #include <string>
 
 #include "common/macros.h"
-#include "core/framework/tokenizer/fast_tokenizer_backend.h"
 
 namespace xllm_service {
 
@@ -84,8 +83,6 @@ class Options {
 
   // tokenizer options
   PROPERTY(std::string, tokenizer_path);
-  PROPERTY(xllm::FastTokenizerBackend,
-           fast_tokenizer_backend) = xllm::FastTokenizerBackend::AUTO;
 
   // trace options
   PROPERTY(bool, enable_request_trace) = false;

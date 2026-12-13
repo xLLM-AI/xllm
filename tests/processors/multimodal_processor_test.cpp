@@ -135,7 +135,6 @@ TEST(MultimodalProcessorTest, FastokensPreservesQwenImageAndVideoSpans) {
                                     {"normalized", false},
                                     {"special", i < 4}});
   }
-  ASSERT_TRUE(std::ofstream(path) << json);
 
   ModelArgs model;
   model.vision_start_token_id(3)
@@ -144,14 +143,15 @@ TEST(MultimodalProcessorTest, FastokensPreservesQwenImageAndVideoSpans) {
       .video_token_id(6)
       .mm_image_merge_size(1)
       .mm_temporal_patch_size(1);
-  for (FastTokenizerBackend backend : {FastTokenizerBackend::HF,
-                                       FastTokenizerBackend::FASTOKENS,
-                                       FastTokenizerBackend::AUTO}) {
-    SCOPED_TRACE(::testing::PrintToString(backend));
-    TokenizerArgs args;
-    args.tokenizer_type("fast")
-        .vocab_file(path.string())
-        .fast_tokenizer_backend(backend);
+  TokenizerArgs args;
+  args.tokenizer_type("fast").vocab_file(path.string());
+  // Whitespace is unsupported by Fastokens and selects the HF fallback.
+  for (bool use_whitespace : {false, true}) {
+    SCOPED_TRACE(use_whitespace);
+    if (use_whitespace) {
+      json["pre_tokenizer"] = {{"type", "Whitespace"}};
+    }
+    ASSERT_TRUE(std::ofstream(path) << json);
     auto tokenizer =
         TokenizerFactory::create_tokenizer(path.parent_path().string(), args);
     MultimodalProcessor<Qwen3VLPromptProcessor> processor(

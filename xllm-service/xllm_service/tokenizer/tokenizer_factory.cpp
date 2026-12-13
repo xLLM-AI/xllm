@@ -23,19 +23,14 @@ namespace xllm_service {
 
 std::unique_ptr<Tokenizer> TokenizerFactory::create_tokenizer(
     const std::string& model_weights_path,
-    TokenizerArgs* tokenizer_args,
-    xllm::FastTokenizerBackend backend) {
+    TokenizerArgs* tokenizer_args) {
   load_tokenizer_args(model_weights_path, *tokenizer_args);
 
   const std::string tokenizer_json_path =
       model_weights_path + "/tokenizer.json";
-  const bool has_json = std::filesystem::exists(tokenizer_json_path);
-  CHECK(backend != xllm::FastTokenizerBackend::FASTOKENS || has_json)
-      << "Fastokens requires a BPE tokenizer.json in " << model_weights_path;
-  if (has_json) {
+  if (std::filesystem::exists(tokenizer_json_path)) {
     // 1. fast tokenizer
-    auto tokenizer =
-        std::make_unique<FastTokenizer>(tokenizer_json_path, backend);
+    auto tokenizer = std::make_unique<FastTokenizer>(tokenizer_json_path);
     LOG(INFO) << "Fast tokenizer backend: "
               << xllm::fast_tokenizer_backend_name(tokenizer->backend());
     return tokenizer;
