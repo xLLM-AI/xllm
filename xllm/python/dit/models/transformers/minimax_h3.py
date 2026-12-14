@@ -461,6 +461,23 @@ def _supports_fused_block(device: torch.device) -> bool:
     return "ascend" in backends
 
 
+def batch_block_adaln(
+    blocks: Sequence[nn.Module], temb: torch.Tensor, tp: TensorParallel
+) -> tuple[tuple[torch.Tensor, ...], ...]:
+    # Activate in the timestep embedding's FP32 precision before casting to
+    # each BF16 projection, matching diffusers' per-block AdaLN order.
+    activated = F.silu(temb).to(blocks[0].adaln_proj.linear.weight.dtype)
+    local_outputs = []
+    for block in blocks:
+        linear = block.adaln_proj.linear
+        local_outputs.append(F.linear(activated, linear.weight, linear.bias))
+    outputs = tp.gather(torch.stack(local_outputs))
+    return tuple(
+        output.view(-1, 6 * block.adaln_proj.hidden_size).chunk(6, dim=-1)
+        for block, output in zip(blocks, outputs, strict=True)
+    )
+
+
 def _forward_block(
     block: nn.Module,
     hidden: torch.Tensor,
@@ -727,18 +744,7 @@ class MiniMaxH3Denoiser(nn.Module):
             MinimaxH3RainfusionBackend().prepare_specialization(device)
 
     def _batch_block_adaln(self, temb: torch.Tensor) -> tuple[tuple[torch.Tensor, ...], ...]:
-        # Activate in the timestep embedding's FP32 precision before casting to
-        # each BF16 projection, matching diffusers' per-block AdaLN order.
-        activated = F.silu(temb)
-        local_outputs = []
-        for block in self.model.transformer_blocks:
-            linear = block.adaln_proj.linear
-            local_outputs.append(F.linear(activated.to(linear.weight.dtype), linear.weight, linear.bias))
-        outputs = self._tp.gather(torch.stack(local_outputs))
-        return tuple(
-            output.view(-1, 6 * block.adaln_proj.hidden_size).chunk(6, dim=-1)
-            for block, output in zip(self.model.transformer_blocks, outputs)
-        )
+        return batch_block_adaln(self.model.transformer_blocks, temb, self._tp)
 
     def prepare_conditioning(self, prompt_embed: torch.Tensor, layout: PackedLayout) -> PackedConditioning:
         text = self.model.token_refiner(self.model.context_embedder(prompt_embed.to(torch.bfloat16)))
@@ -816,8 +822,6 @@ class MiniMaxH3Denoiser(nn.Module):
         if self.cache_stack is not None:
             hidden = self.cache_stack(hidden, rainfusion=rainfusion, **block_kwargs)
         else:
-            # The pipeline requires resident eager weights. Keep precomputation
-            # outside the cache path so skipped blocks do no extra projection.
             adaln_params = (
                 self._batch_block_adaln(temb) if self._tp.size > 1 and not torch.compiler.is_compiling() else None
             )

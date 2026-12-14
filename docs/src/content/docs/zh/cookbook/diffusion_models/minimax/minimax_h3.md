@@ -256,7 +256,7 @@ ffprobe -v error -show_entries \
 
 TP 大于 1 且关闭 Cache-DiT 时，权重驻留的 Python eager 路径先计算各层本地 AdaLN 投影，
 再在每次 denoiser 调用中合并为一次 gather，保持 FP32 SiLU 和 BF16 调制的运算顺序。
-开启 Cache-DiT 时仍逐层计算 AdaLN，跳过的 block 不会被额外预计算。
+TP 大于 1 且开启 Cache-DiT 时，首尾层的 AdaLN 默认合并为一次 gather，仅在执行中间层时再做一次 gather。
 
 `--model_impl=python` 可启用 Cache-DiT 1.5.1，T2VA 支持上表中的 Python FL2VA 配置。
 Ref2VA 支持 4、8 或 16 张昇腾 A3 NPU，分别使用 TP2/SP2/VAE4、TP2/SP4/VAE8 和

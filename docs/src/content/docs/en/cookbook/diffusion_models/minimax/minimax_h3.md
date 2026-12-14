@@ -347,7 +347,8 @@ any reason for dense attention. [Cache-DiT](#python-eager-cache-dit) is optional
 With TP greater than one and Cache-DiT disabled, the resident Python eager
 pipeline computes each block's local AdaLN projection and gathers them together
 once per denoiser call. The FP32 SiLU and BF16 modulation order are preserved.
-Cache-DiT keeps per-block AdaLN so skipped blocks do not perform extra projections.
+With TP greater than one, Cache-DiT gathers the first and last groups together
+and only gathers the middle blocks when they run.
 
 With `--model_impl=python`, optional Cache-DiT 1.5.1 supports T2VA with the
 Python FL2VA layouts above. Ref2VA supports the [910B2 layouts](#ref2va-rainfusion)
