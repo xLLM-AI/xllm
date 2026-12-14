@@ -104,7 +104,8 @@ VAE 保持 FP32，每张参与的 NPU 都会加载完整的视频 VAE 权重，�
 
 在昇腾 910B2 上运行 Python Ref2VA 时，使用上面的四卡命令，设置
 `--model_impl=python --dit_h3_task_type=ref2va`，保留 TP2/SP2/VAE4，
-并关闭 Laser、稀疏注意力、RainFusion 和 VAE 解码器分区。
+并关闭 Laser、稀疏注意力和 VAE 解码器分区。使用稠密注意力时保持 RainFusion 关闭，
+如需启用，请参阅[英文版 Ref2VA RainFusion 指南](/en/cookbook/diffusion_models/minimax/minimax_h3/#ref2va-rainfusion)。
 
 ## 离线 W8A8 权重
 

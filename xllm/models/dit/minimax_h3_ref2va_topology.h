@@ -35,25 +35,31 @@ inline const char* minimax_h3_ref2va_topology_reject_reason(
     const DiTConfig& config) {
   const int32_t ranks = parallel.world_size();
   const bool a3 = target == MiniMaxH3Ref2VATarget::ASCEND_A3;
-  if ((config.dit_minimax_h3_rainfusion_enabled() ||
-       config.dit_minimax_h3_vae_decoder_partition()) &&
-      (!a3 || ranks != 16)) {
-    return "dit_minimax_h3_rainfusion_enabled and "
-           "dit_minimax_h3_vae_decoder_partition require Python MiniMax-H3 "
+  const bool b2 = target == MiniMaxH3Ref2VATarget::ASCEND_910B2;
+  if (config.dit_minimax_h3_vae_decoder_partition() && (!a3 || ranks != 16)) {
+    return "dit_minimax_h3_vae_decoder_partition requires Python MiniMax-H3 "
            "Ref2VA on 16 Ascend A3 ranks with TP2, SP8 and VAE16";
+  }
+  if (config.dit_minimax_h3_rainfusion_enabled() && !b2 &&
+      (!a3 || ranks != 16)) {
+    return "RainFusion requires Python MiniMax-H3 Ref2VA on 4 or 8 Ascend "
+           "910B2 ranks or 16 Ascend A3 ranks";
   }
   if (target == MiniMaxH3Ref2VATarget::DISABLED) {
     return nullptr;
   }
-  const bool valid_ranks =
-      a3 ? ranks == 4 || ranks == 8 || ranks == 16
-         : target == MiniMaxH3Ref2VATarget::ASCEND_910B2 && ranks == 4;
-  if (!valid_ranks || parallel.tp_size() != 2 ||
-      parallel.sp_size() != ranks / 2 || parallel.vae_size() != ranks ||
+  const bool tp2 = parallel.tp_size() == 2 && parallel.sp_size() == ranks / 2;
+  const bool valid_a3 = a3 && tp2 && (ranks == 4 || ranks == 8 || ranks == 16);
+  const bool valid_b2 =
+      b2 && ((ranks == 4 && tp2) ||
+             (ranks == 8 &&
+              (tp2 || (parallel.tp_size() == 4 && parallel.sp_size() == 2) ||
+               (parallel.tp_size() == 8 && parallel.sp_size() == 1))));
+  if ((!valid_a3 && !valid_b2) || parallel.vae_size() != ranks ||
       parallel.cfg_size() != 1 || parallel.dp_size() != 1) {
-    return "Python MiniMax-H3 Ref2VA requires TP2 on 4 Ascend 910B2 ranks or "
-           "4, 8 or 16 Ascend A3 ranks, with SP=world/2, VAE=world, CFG1 "
-           "and DP1";
+    return "Python MiniMax-H3 Ref2VA requires TP2 on 4, 8 or 16 Ascend A3 "
+           "ranks, TP2 on 4 Ascend 910B2 ranks or TP2, TP4 or TP8 on 8 "
+           "Ascend 910B2 ranks, with TP*SP=world, VAE=world, CFG1 and DP1";
   }
   return nullptr;
 }

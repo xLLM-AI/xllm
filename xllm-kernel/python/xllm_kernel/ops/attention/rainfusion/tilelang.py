@@ -188,7 +188,7 @@ if current_platform.is_npu():
         contract=RAINFUSION_SELECTOR_OPERATION.contract,
         platform=PlatformEnum.NPU,
         execution_modes=("eager",),
-        input_domain="A3 BF16 packed Q/K/V, four 128-wide heads, qualified MiniMax-H3 Ref2VA geometry.",
+        input_domain="A3 or A2 BF16 packed Q/K/V, four 128-wide heads, qualified MiniMax-H3 Ref2VA geometry.",
         solution="tilelang",
         binding="ctypes",
     )
@@ -234,7 +234,7 @@ if current_platform.is_npu():
         contract=RAINFUSION_ATTENTION_OPERATION.contract,
         platform=PlatformEnum.NPU,
         execution_modes=("eager",),
-        input_domain="A3 BF16 MiniMax-H3 Ref2VA workspace containing the rf_v2 plan and reordered Q/K/V.",
+        input_domain="A3 or A2 BF16 MiniMax-H3 Ref2VA workspace containing the rf_v2 plan and reordered Q/K/V.",
         solution="tilelang",
         binding="ctypes",
     )
@@ -315,19 +315,19 @@ def _toolchain_identity() -> dict[str, object]:
     }
 
 
-def _cache_identity() -> dict[str, object]:
+def _cache_identity(platform: str) -> dict[str, object]:
     return {
         "recipe": _RECIPE_VERSION,
         "target": "ascendc",
-        "platform": "A3",
+        "platform": platform,
         "tilelang": _tilelang_version(),
         "toolchain": _toolchain_identity(),
         "sources": _recipe_sources(),
     }
 
 
-def _cache_key(identity: dict[str, object] | None = None) -> str:
-    payload = json.dumps(_cache_identity() if identity is None else identity, sort_keys=True, separators=(",", ":"))
+def _cache_key(identity: dict[str, object]) -> str:
+    payload = json.dumps(identity, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
@@ -408,7 +408,7 @@ def _child_env() -> dict[str, str]:
     return env
 
 
-def _run_compiler(destination: Path) -> None:
+def _run_compiler(destination: Path, platform: str) -> None:
     env = _child_env()
     argv = [
         _python_executable(env),
@@ -417,6 +417,8 @@ def _run_compiler(destination: Path) -> None:
         "xllm_kernel.ops.attention.rainfusion._compile",
         "--output-dir",
         str(destination),
+        "--platform",
+        platform,
     ]
     completed = subprocess.run(
         argv,
@@ -489,8 +491,8 @@ def _validated_pair(directory: Path, key: str, identity: dict[str, object]) -> t
     return paths[0], paths[1]
 
 
-def _ensure_compiled_pair() -> tuple[Path, Path]:
-    identity = _cache_identity()
+def _ensure_compiled_pair(platform: str) -> tuple[Path, Path]:
+    identity = _cache_identity(platform)
     key = _cache_key(identity)
     root = _cache_root()
     root.mkdir(parents=True, exist_ok=True)
@@ -505,7 +507,7 @@ def _ensure_compiled_pair() -> tuple[Path, Path]:
                 shutil.rmtree(kernel_dir)
             temporary = Path(tempfile.mkdtemp(prefix=f".{key}.", dir=root))
             try:
-                _run_compiler(temporary)
+                _run_compiler(temporary, platform)
                 _write_manifest(temporary, key, identity)
                 if _validated_pair(temporary, key, identity) is None:
                     raise RuntimeError("RainFusion isolated compiler produced an incomplete kernel pair")
@@ -571,25 +573,29 @@ def allocate_workspace(
 
 
 @cache
-def prepare_kernels(device_type: str, device_index: int | None) -> RainfusionKernels:
-    """Prepare the cached shared libraries and load their typed callables once."""
-    if device_type == "privateuseone":
-        device_type = "npu"
-    elif device_type != "npu":
-        raise ValueError("MiniMax-H3 RainFusion TileLang kernels require an NPU device")
-
-    selector_library, attention_library = _ensure_compiled_pair()
+def _prepare_device_kernels(device_index: int) -> RainfusionKernels:
+    generation = current_platform.get_ascend_soc_generation()
+    if generation not in ("a3", "a2"):
+        raise ValueError(f"MiniMax-H3 RainFusion requires Ascend A3 or A2, got {current_platform.get_npu_chip()!r}")
+    selector_library, attention_library = _ensure_compiled_pair(generation.upper())
     return RainfusionKernels(
         selector=_NpuKernel(selector_library, _SELECTOR_POINTER_ARGS),
         attention=_NpuKernel(attention_library, _ATTENTION_POINTER_ARGS),
     )
 
 
+def prepare_kernels(device_index: int | None) -> RainfusionKernels:
+    """Prepare the cached specialization pair for the selected NPU."""
+    if not current_platform.is_npu():
+        raise ValueError("MiniMax-H3 RainFusion TileLang kernels require an NPU device")
+    if device_index is None:
+        device_index = torch.npu.current_device()
+    return _prepare_device_kernels(device_index)
+
+
 def prepare_for_device(device: torch.device) -> RainfusionKernels:
     """Return the cached specialization pair for this torch NPU device."""
-    if device.type not in ("npu", "privateuseone"):
-        raise ValueError("MiniMax-H3 RainFusion TileLang kernels require an NPU device")
-    return prepare_kernels("npu", device.index)
+    return prepare_kernels(device.index)
 
 
 __all__ = [

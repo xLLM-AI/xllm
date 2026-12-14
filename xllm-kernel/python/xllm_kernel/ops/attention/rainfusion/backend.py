@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 _HEADS = plan.HEADS
 _HEAD_DIM = plan.HEAD_DIM
 _ROW_WIDTH = plan.ROW_WIDTH
+_SUPPORTED_LOCAL_HEADS = (_HEADS, 7, 14)
 
 
 @dataclass(frozen=True)
@@ -79,15 +80,16 @@ class MinimaxH3RainfusionRequest:
         live_rows: int,
     ) -> torch.Tensor:
         """Run the JIT selector and attention on packed local Q/K/V."""
-        sp_rows = query.size(1)
         if (
-            query.shape != key.shape
+            query.ndim != 4
+            or query.shape != key.shape
             or query.shape != value.shape
             or query.size(0) != 1
-            or query.size(2) != _HEADS
+            or query.size(2) not in _SUPPORTED_LOCAL_HEADS
             or query.size(3) != _HEAD_DIM
         ):
-            raise ValueError("MiniMax-H3 RainFusion requires [1, rows, 4, 128] Q/K/V")
+            raise ValueError("MiniMax-H3 RainFusion requires [1, rows, heads, 128] Q/K/V with 4, 7 or 14 heads")
+        sp_rows = query.size(1)
         if live_rows != self.geometry.valid_rows:
             raise ValueError("MiniMax-H3 RainFusion live rows differ from the prepared geometry")
         if sp_rows < live_rows or sp_rows > self.geometry.total_rows:
@@ -98,6 +100,16 @@ class MinimaxH3RainfusionRequest:
             raise ValueError("MiniMax-H3 RainFusion request workspace is on a different device")
         if query.dtype is not torch.bfloat16 or key.dtype is not torch.bfloat16 or value.dtype is not torch.bfloat16:
             raise ValueError("MiniMax-H3 RainFusion requires BF16 Q/K/V")
+
+        with torch.npu.device(query.device):
+            if query.size(2) == _HEADS:
+                return self._attention_four_heads(query, key, value, live_rows)
+            return self._attention_grouped(query, key, value, live_rows)
+
+    def _attention_four_heads(
+        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, live_rows: int
+    ) -> torch.Tensor:
+        sp_rows = query.size(1)
 
         def pack(tensor: torch.Tensor) -> torch.Tensor:
             if sp_rows == self.geometry.total_rows and tensor.is_contiguous():
@@ -111,15 +123,37 @@ class MinimaxH3RainfusionRequest:
             storage[live_rows:].zero_()
             return storage.view(self.geometry.total_rows, _ROW_WIDTH)
 
-        query_packed = pack(query)
-        key_packed = pack(key)
-        value_packed = pack(value)
-        with torch.npu.device(query.device):
-            self.selector.function(
-                self.kernels.selector, self.geometry, query_packed, key_packed, value_packed, self.workspace
-            )
-            self.attention_kernel.function(self.kernels.attention, self.geometry, self.workspace, self.output)
+        self._run_packed(pack(query), pack(key), pack(value))
         return self.output.narrow(0, 0, sp_rows).view(query.shape)
+
+    def _attention_grouped(
+        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, live_rows: int
+    ) -> torch.Tensor:
+        # The selector and attention are independent per head. Reuse their
+        # four-head workspace for each group and discard the final padded heads.
+        shape = (self.geometry.total_rows, _HEADS, _HEAD_DIM)
+        packed_qkv = tuple(query.new_empty(shape) for _ in range(3))
+        packed_inputs = tuple(tensor.flatten(1) for tensor in packed_qkv)
+        for tensor in packed_qkv:
+            tensor[live_rows:].zero_()
+
+        rows, heads = query.shape[1:3]
+        output = query.new_empty(query.shape)
+        group_output = self.output[:rows].view(rows, _HEADS, _HEAD_DIM)
+        for start in range(0, heads, _HEADS):
+            stop = min(start + _HEADS, heads)
+            count = stop - start
+            for source, packed in zip((query, key, value), packed_qkv, strict=True):
+                packed[:live_rows, :count].copy_(source[0, :live_rows, start:stop])
+                if count != _HEADS:
+                    packed[:live_rows, count:].zero_()
+            self._run_packed(*packed_inputs)
+            output[0, :, start:stop].copy_(group_output[:, :count])
+        return output
+
+    def _run_packed(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> None:
+        self.selector.function(self.kernels.selector, self.geometry, query, key, value, self.workspace)
+        self.attention_kernel.function(self.kernels.attention, self.geometry, self.workspace, self.output)
 
 
 def _geometry(
