@@ -36,6 +36,7 @@ from xllm.python.layers.minimax_m3_moe import (
     MiniMaxM3MLP,
     MiniMaxM3MoE,
     MiniMaxM3MoEBatch,
+    read_symmetric_w8a8_projection,
 )
 from xllm.python.layers.moe_parallel import TokenParallelLayout
 from xllm.python.layers.rotary_embedding import gather_half_rope_cos_sin
@@ -54,7 +55,6 @@ from xllm.python.model_loader import (
     load_causal_lm_weights,
     load_gqa_fused_attention,
 )
-from xllm.python.model_loader.quantized_weight_loader import read_symmetric_w8a8_projection
 from xllm.python.models.base import MultimodalEmbeddings, PyModelBase
 from xllm.python.models.deepseek_v32 import W8A8DynamicLinear
 
@@ -68,6 +68,7 @@ if TYPE_CHECKING:
 _NUM_HEADS = 64
 _NUM_KV_HEADS = 4
 _HEAD_DIM = 128
+_PAGE_SIZE = 128
 
 
 @dataclass(frozen=True)
@@ -116,7 +117,7 @@ class MiniMaxM3Config:
             sparse["sparse_init_block"],
             sparse["sparse_local_block"],
             sparse["sparse_score_type"],
-        ) != (_NUM_KV_HEADS, _HEAD_DIM, 128, 16, 0, 1, "max"):
+        ) != (_NUM_KV_HEADS, _HEAD_DIM, _PAGE_SIZE, 16, 0, 1, "max"):
             raise ValueError("Unsupported MiniMax-M3 sparse attention configuration")
         if any(
             on and not disabled
@@ -206,18 +207,35 @@ def _query_offsets(metadata: AttentionMetadata, device: torch.device, num_reques
     return offsets.contiguous()
 
 
+def _prefill_block_table(metadata: AttentionMetadata, num_requests: int) -> torch.Tensor:
+    """Dense prefill exposes KV pages in CSR form. Only the sparse layers need a padded table."""
+    indptr = metadata.paged_kv_indptr
+    pages = metadata.paged_kv_indices
+    if indptr is None or pages is None or indptr.numel() != num_requests + 1 or not pages.numel():
+        raise ValueError("MiniMax-M3 requires paged KV metadata for prefill")
+    if num_requests == 1:
+        return pages.view(1, -1)
+
+    width = (metadata.max_seq_len + _PAGE_SIZE - 1) // _PAGE_SIZE
+    positions = indptr[:-1, None] + torch.arange(width, dtype=indptr.dtype, device=indptr.device)
+    padding = positions >= indptr[1:, None]
+    positions.masked_fill_(padding, 0)
+    table = pages.index_select(0, positions.flatten()).view_as(positions)
+    return table.masked_fill_(padding, 0)
+
+
 def _page_batch(context: ForwardContext, device: torch.device) -> _PageBatch:
     cached = context.layer_shared_cache.get(_PageBatch)
     if isinstance(cached, _PageBatch):
         return cached
 
     metadata = context.metadata
-    table = metadata.block_table
-    if table is None and metadata.is_prefill:
-        table = getattr(metadata, "prefill_block_table", None)
     lengths = metadata.kv_seq_lens
-    if table is None or lengths is None:
+    table = metadata.block_table
+    if lengths is None or (table is None and not metadata.is_prefill):
         raise ValueError("MiniMax-M3 requires paged block tables and KV lengths")
+    if table is None:
+        table = _prefill_block_table(metadata, lengths.numel())
     batch = _PageBatch(
         table.to(device=device, dtype=torch.int32).contiguous(),
         _query_offsets(metadata, device, lengths.numel()),
@@ -321,7 +339,7 @@ class MiniMaxM3Attention(nn.Module):
         if cache.full_block_rows is not None or metadata.has_kv_shard:
             raise RuntimeError("MiniMax-M3 requires unsharded paged KV block tables")
         if any(
-            pool.ndim != 4 or pool.shape[1:] != (128, 1, _HEAD_DIM) or pool.dtype != torch.bfloat16
+            pool.ndim != 4 or pool.shape[1:] != (_PAGE_SIZE, 1, _HEAD_DIM) or pool.dtype != torch.bfloat16
             for pool in (cache.key, cache.value, cache.index)
         ):
             raise ValueError("MiniMax-M3 requires BF16 K/V and index caches with 128-token pages")

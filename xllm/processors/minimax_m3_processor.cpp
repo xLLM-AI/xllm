@@ -118,7 +118,7 @@ bool MiniMaxM3VideoProcessor::process(const torch::Tensor& video,
   }
   py::gil_scoped_acquire gil;
   try {
-    auto mm = py::module_::import("xllm.pybind.multimodal");
+    auto mm = py::module_::import("xllm.python.models.minimax_m3_vl");
     py::tuple result =
         mm.attr("preprocess_minimax_m3_video")(video, metadata.fps);
     VideoMetadata sampled = metadata;

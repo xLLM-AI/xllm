@@ -12,27 +12,57 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MiniMax-M3's replicated BF16 image/video encoder for eager inference."""
+"""MiniMax-M3 video preprocessing and replicated BF16 vision encoder."""
 
 from __future__ import annotations
 
-from typing import Any
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
-from transformers.initialization import no_init_weights
-from transformers.models.minimax_m3_vl.modeling_minimax_m3_vl import (
-    MiniMaxM3VLConfig,
-    MiniMaxM3VLMultiModalProjector,
-    MiniMaxM3VLVisionModel,
-)
 
-from xllm.python.model_loader import ScopedWeightLoader
 from xllm.python.models.base import vision_grid_dimensions
+
+if TYPE_CHECKING:
+    from xllm.python.model_loader import ScopedWeightLoader
+
+
+@lru_cache(maxsize=1)
+def _minimax_m3_video_processor() -> Any:
+    from transformers.models.minimax_m3_vl.video_processing_minimax_m3_vl import MiniMaxM3VLVideoProcessor
+
+    return MiniMaxM3VLVideoProcessor()
+
+
+def preprocess_minimax_m3_video(video: torch.Tensor, fps: float) -> tuple[torch.Tensor, torch.Tensor, list[float]]:
+    """Keep one xLLM media item per clip, with timestamps at temporal patch starts."""
+    from transformers.video_utils import VideoMetadata
+
+    processor = _minimax_m3_video_processor()
+    data = processor(
+        videos=[video],
+        video_metadata=[VideoMetadata(total_num_frames=video.shape[0], fps=fps)],
+        do_sample_frames=True,
+        # MiniMaxM3Vision splits attention segments after the per-clip cache lookup.
+        vision_segment_max_frames=None,
+        return_metadata=True,
+        return_tensors="pt",
+    )
+    indices = data["video_metadata"][0].frames_indices
+    timestamps = [float(frame) / fps for frame in indices[:: processor.temporal_patch_size]]
+    return data["pixel_values_videos"], data["video_grid_thw"], timestamps
 
 
 class MiniMaxM3Vision(nn.Module):
     def __init__(self, config: dict[str, Any], device: torch.device) -> None:
+        from transformers.initialization import no_init_weights
+        from transformers.models.minimax_m3_vl.modeling_minimax_m3_vl import (
+            MiniMaxM3VLConfig,
+            MiniMaxM3VLMultiModalProjector,
+            MiniMaxM3VLVisionModel,
+        )
+
         super().__init__()
         cfg = MiniMaxM3VLConfig.from_pretrained(config["model_path"], local_files_only=True)
         vision = cfg.vision_config

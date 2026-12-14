@@ -57,7 +57,6 @@ class PyAttentionMetadataView final {
   pybind11::object uniform_query_shape() const;
   pybind11::list multi_block_tables() const;
   pybind11::object block_table() const;
-  pybind11::object prefill_block_table() const;
   pybind11::object shared_full_block_table() const;
   pybind11::object shared_full_slot_mapping() const;
   int32_t shared_full_read_padding_page() const;
@@ -111,7 +110,6 @@ class PyAttentionMetadataView final {
   bool chunked_prefill_ = false;
   std::vector<int32_t> new_cache_slots_host_values_;
   std::vector<torch::Tensor> multi_block_tables_;
-  torch::Tensor prefill_block_table_;
   torch::Tensor shared_full_block_table_;
   torch::Tensor shared_full_slot_mapping_;
   int32_t shared_full_read_padding_page_ = 0;
