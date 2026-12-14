@@ -52,8 +52,8 @@ void ServiceImplFactory::create(
                  llm_master, models, self->master_manager_);
          self->sample_service_impl_ = std::make_unique<SampleServiceImpl>(
              llm_master, models, self->master_manager_);
-         self->chat_service_impl_ = std::make_unique<ChatServiceImpl>(
-             llm_master, models, self->master_manager_);
+         self->chat_service_impl_ =
+             std::make_unique<ChatServiceImpl>(self->master_manager_);
        }},
       {static_cast<int8_t>(ServingMode::VLM),
        [](APIService* self,
@@ -68,10 +68,8 @@ void ServiceImplFactory::create(
                  vlm_master, models, self->master_manager_);
          self->sample_service_impl_ = std::make_unique<SampleServiceImpl>(
              vlm_master, models, self->master_manager_);
-         self->chat_service_impl_ = std::make_unique<ChatServiceImpl>(
-             vlm_master, models, self->master_manager_);
-         self->mm_chat_service_impl_ =
-             std::make_unique<MMChatServiceImpl>(vlm_master, models);
+         self->chat_service_impl_ =
+             std::make_unique<ChatServiceImpl>(self->master_manager_);
          self->mm_embedding_service_impl_ =
              std::make_unique<MMEmbeddingServiceImpl>(vlm_master, models);
          self->audio_transcription_service_impl_ =

@@ -464,6 +464,27 @@ TEST(RequestParamsTest, ResolvesVocabularyDependentConstraints) {
 
 namespace xllm {
 namespace {
+TEST(RequestParamsTest, ChatPreservesControlTokensOnlyForActiveTools) {
+  auto check = [](auto request) {
+    request.set_skip_special_tokens(true);
+    auto make_params = [&request](bool has_parser) {
+      return RequestParams(request, /*x_rid=*/"", /*x_rtime=*/"", has_parser);
+    };
+    EXPECT_TRUE(make_params(/*has_parser=*/true).skip_special_tokens);
+    request.add_tools()->mutable_function()->set_name("weather");
+    EXPECT_TRUE(make_params(/*has_parser=*/false).skip_special_tokens);
+    EXPECT_FALSE(make_params(/*has_parser=*/true).skip_special_tokens);
+    request.mutable_routing()->set_decode_name("decode");
+    EXPECT_FALSE(make_params(/*has_parser=*/true).skip_special_tokens);
+    request.set_tool_choice("none");
+    EXPECT_TRUE(make_params(/*has_parser=*/true).skip_special_tokens);
+    request.set_skip_special_tokens(false);
+    EXPECT_FALSE(make_params(/*has_parser=*/false).skip_special_tokens);
+  };
+  check(proto::ChatRequest{});
+  check(proto::MMChatRequest{});
+}
+
 TEST(RequestParamsTest, ServiceOwnershipPreservesExplicitParserOptions) {
   proto::ChatRequest request;
   request.set_model("model");

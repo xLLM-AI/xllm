@@ -34,6 +34,8 @@ class CacheableMultimodalProcessor final : public MultimodalProcessorBase {
                                int64_t max_cache_items);
   ~CacheableMultimodalProcessor() override = default;
 
+  bool supports_media() const override { return inner_->supports_media(); }
+
   bool process_prompt(std::string& prompt,
                       MMData& mm_data,
                       std::vector<int32_t>& token_ids,

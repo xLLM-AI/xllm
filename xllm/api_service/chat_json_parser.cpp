@@ -171,7 +171,7 @@ std::pair<Status, std::string> LlmChatJsonParser::preprocess(
           if (!item.contains("type") || item["type"] != "text") {
             return {Status(StatusCode::INVALID_ARGUMENT,
                            "Non-text content (e.g., image_url) requires "
-                           "multimodal backend (-backend vlm)"),
+                           "a multimodal model."),
                     ""};
           }
           if (!item.contains("text") || !item["text"].is_string()) {

@@ -61,10 +61,12 @@ class RequestParams final {
                 const std::string& x_rtime);
   RequestParams(const proto::ChatRequest& request,
                 const std::string& x_rid,
-                const std::string& x_rtime);
+                const std::string& x_rtime,
+                bool has_tool_call_parser = false);
   RequestParams(const proto::MMChatRequest& request,
                 const std::string& x_rid,
-                const std::string& x_rtime);
+                const std::string& x_rtime,
+                bool has_tool_call_parser = false);
   RequestParams(const proto::EmbeddingRequest& request,
                 const std::string& x_rid,
                 const std::string& x_rtime);

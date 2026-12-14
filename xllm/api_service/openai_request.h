@@ -27,11 +27,13 @@ enum class OpenAIEndpoint { CHAT, COMPLETION, EMBEDDING, MM_EMBEDDING };
 // Normalize the public HTTP schema before decoding the internal protobuf.
 // When provided, error_param is cleared and set for attributed validation
 // errors. schema_error distinguishes request-schema errors from engine errors.
+// On success, model receives the resolved name, including the default if used.
 std::pair<Status, std::string> normalize_openai_request(
     std::string body,
     OpenAIEndpoint endpoint,
     const std::string& default_model,
     std::string* error_param = nullptr,
-    bool* schema_error = nullptr);
+    bool* schema_error = nullptr,
+    std::string* model = nullptr);
 
 }  // namespace xllm::api_service

@@ -24,6 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "butil/base64.h"
+#include "chat.pb.h"
 #include "core/common/message.h"
 #include "core/common/types.h"
 #include "multimodal.pb.h"
@@ -86,6 +87,43 @@ auto* initialize_generation_response(Response& response,
   return response.mutable_output();
 }
 
+template <typename ChatMessage>
+void copy_chat_history(const ChatMessage& req_message, Message& msg) {
+  if (req_message.has_reasoning_content()) {
+    msg.reasoning_content = req_message.reasoning_content();
+  }
+
+  if (req_message.has_tool_call_id()) {
+    msg.tool_call_id = req_message.tool_call_id();
+  }
+
+  if (req_message.tool_calls_size() > 0) {
+    Message::ToolCallVec tool_calls;
+    tool_calls.reserve(req_message.tool_calls_size());
+    for (const auto& tool_call : req_message.tool_calls()) {
+      tool_calls.emplace_back();
+      auto& tc = tool_calls.back();
+      if (tool_call.has_id()) {
+        tc.id = tool_call.id();
+      }
+      tc.type = tool_call.type();
+      tc.function.name = tool_call.function().name();
+      tc.function.arguments = tool_call.function().arguments();
+    }
+    msg.tool_calls = std::move(tool_calls);
+  }
+}
+
+inline ChatMessages build_text_messages(const proto::ChatRequest& request) {
+  ChatMessages messages;
+  messages.reserve(request.messages_size());
+  for (const auto& message : request.messages()) {
+    messages.emplace_back(message.role(), message.content());
+    copy_chat_history(message, messages.back());
+  }
+  return messages;
+}
+
 template <typename Call>
 bool build_messages(const google::protobuf::RepeatedPtrField<
                         xllm::proto::MMChatMessage>& req_messages,
@@ -140,31 +178,7 @@ bool build_messages(const google::protobuf::RepeatedPtrField<
     }
 
     out_messages.emplace_back(req_message.role(), std::move(contents));
-    auto& msg = out_messages.back();
-
-    if (req_message.has_reasoning_content()) {
-      msg.reasoning_content = req_message.reasoning_content();
-    }
-
-    if (req_message.has_tool_call_id()) {
-      msg.tool_call_id = req_message.tool_call_id();
-    }
-
-    if (req_message.tool_calls_size() > 0) {
-      Message::ToolCallVec tool_calls;
-      tool_calls.reserve(req_message.tool_calls_size());
-      for (const auto& tool_call : req_message.tool_calls()) {
-        tool_calls.emplace_back();
-        auto& tc = tool_calls.back();
-        if (tool_call.has_id()) {
-          tc.id = tool_call.id();
-        }
-        tc.type = tool_call.type();
-        tc.function.name = tool_call.function().name();
-        tc.function.arguments = tool_call.function().arguments();
-      }
-      msg.tool_calls = std::move(tool_calls);
-    }
+    copy_chat_history(req_message, out_messages.back());
   }
 
   for (auto& msg : out_messages) {

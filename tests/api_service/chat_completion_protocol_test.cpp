@@ -32,10 +32,14 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
+#include "api_service/chat_json_parser.h"
 #include "api_service/chat_request_decoder.h"
+#include "api_service/mm_service_utils.h"
 #include "api_service/openai_json.h"
 #include "api_service/openai_request.h"
 #include "api_service/stream_call.h"
+#include "core/framework/chat_template/deepseek_v32_cpp_template.h"
+#include "core/framework/chat_template/deepseek_v4_cpp_template.h"
 #include "tests/api_service/http_protocol_test_fixture.h"
 
 namespace xllm::api_service {
@@ -56,6 +60,63 @@ TEST(ChatCompletionRequestTest, ChatAliasesAndNullableDefaults) {
   EXPECT_EQ(json["temperature"], 1.0);
   EXPECT_EQ(json["model"], "model");
   EXPECT_FALSE(json.contains("tool_choice"));
+}
+
+TEST(ChatCompletionRequestTest, TextContentReachesNativeTemplates) {
+  const std::pair<std::string, std::string> cases[] = {
+      {R"({"model":"fork","messages":[{"role":"user","content":"hello\nworld"}]})",
+       "fork"},
+      {R"({"messages":[{"role":"user","content":[
+          {"type":"text","text":"hello"},{"type":"text","text":"world"}]}]})",
+       "default"}};
+  for (const auto& [body, expected_model] : cases) {
+    SCOPED_TRACE(body);
+    std::string model;
+    auto [status, normalized] = normalize_openai_request(
+        body, OpenAIEndpoint::CHAT, "default", nullptr, nullptr, &model);
+    ASSERT_TRUE(status.ok()) << status.message();
+    EXPECT_EQ(model, expected_model);
+    auto [parsed, json] =
+        ChatJsonParser::get(ServingMode::LLM).preprocess(std::move(normalized));
+    ASSERT_TRUE(parsed.ok()) << parsed.message();
+    proto::ChatRequest request;
+    ASSERT_TRUE(decode_chat_request(std::move(json), &request).ok());
+    EXPECT_EQ(request.model(), model);
+    const auto messages = mm_service_utils::build_text_messages(request);
+    TokenizerArgs args;
+    args.bos_token("<｜begin▁of▁sentence｜>");
+    const std::string expected =
+        "<｜begin▁of▁sentence｜><｜User｜>hello\nworld<｜Assistant｜></think>";
+    const nlohmann::ordered_json kwargs = {{"thinking", false}};
+    EXPECT_EQ(DeepseekV32CppTemplate(args).apply(messages, {}, kwargs),
+              expected);
+    EXPECT_EQ(DeepseekV4CppTemplate(args).apply(messages, {}, kwargs),
+              expected);
+  }
+}
+
+TEST(ChatCompletionRequestTest, TextMessagesPreserveReasoningAndToolHistory) {
+  auto [status, body] = normalize_openai_request(
+      R"({"messages":[{"role":"assistant","content":null,"reasoning":"lookup",
+          "tool_calls":[{"id":"call_1","type":"function",
+                         "function":{"name":"weather","arguments":"{}"}}]},
+          {"role":"tool","tool_call_id":"call_1","content":"sunny"}]})",
+      OpenAIEndpoint::CHAT,
+      "model");
+  ASSERT_TRUE(status.ok()) << status.message();
+  proto::ChatRequest request;
+  ASSERT_TRUE(decode_chat_request(std::move(body), &request).ok());
+  const auto messages = mm_service_utils::build_text_messages(request);
+  ASSERT_EQ(messages.size(), 2U);
+  EXPECT_EQ(messages[0].reasoning_content, "lookup");
+  ASSERT_TRUE(messages[0].tool_calls.has_value());
+  ASSERT_EQ(messages[0].tool_calls->size(), 1U);
+  const auto& call = messages[0].tool_calls->front();
+  EXPECT_EQ(call.function.name, "weather");
+  EXPECT_EQ(call.function.arguments, "{}");
+  EXPECT_EQ(call.id, "call_1");
+  EXPECT_EQ(messages[1].tool_call_id, call.id);
+  EXPECT_EQ(std::get<std::string>(messages[1].content), "sunny");
 }
 
 TEST(ChatCompletionRequestTest, InvalidParametersAreClientErrors) {
