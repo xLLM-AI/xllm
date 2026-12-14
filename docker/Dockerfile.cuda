@@ -31,7 +31,6 @@ FROM ghcr.io/astral-sh/uv:0.11.21 AS uv
 FROM ${RUNTIME_IMAGE} AS runtime-cuda
 
 ARG UBUNTU_MIRROR
-ARG GIT_HTTPS_MIRROR_PREFIX
 ARG ETCD_VERSION=3.6.1
 COPY docker/install_runtime.sh /opt/xllm/docker/
 RUN if [ -n "$UBUNTU_MIRROR" ]; then \
@@ -89,7 +88,6 @@ ARG TORCH_INDEX_URL
 ARG FLASHINFER_VERSION
 ARG FLASHINFER_CUDA_ARCH_LIST
 ARG TVM_FFI_VERSION
-ARG GIT_HTTPS_MIRROR_PREFIX
 ARG UV_DEFAULT_INDEX
 ENV UV_PYTHON_INSTALL_DIR=/opt/xllm/python UV_LINK_MODE=copy UV_HTTP_TIMEOUT=500
 COPY --from=runtime-cuda /opt/xllm/python/ /opt/xllm/python/
@@ -134,7 +132,6 @@ FROM cuda-devel AS development-toolchain
 
 ARG VCPKG_VERSION=2024.02.14
 ARG VCPKG_BUILD_JOBS=16
-ARG GIT_HTTPS_MIRROR_PREFIX
 ARG CMAKE_VERSION=3.27.9
 ARG UV_DEFAULT_INDEX
 ENV VCPKG_DEFAULT_TRIPLET=x64-linux \
@@ -173,7 +170,7 @@ RUN curl -fsSL --retry 3 https://sh.rustup.rs -o /tmp/rustup-init.sh \
 # xLLM builds its own CUDA kernels and only needs the CUTLASS headers.
 RUN set -eu; \
     curl -fL --retry 3 --retry-all-errors -o /tmp/cutlass.tar.gz \
-      "${GIT_HTTPS_MIRROR_PREFIX}https://github.com/NVIDIA/cutlass/archive/refs/tags/v4.2.1.tar.gz"; \
+      "https://github.com/NVIDIA/cutlass/archive/refs/tags/v4.2.1.tar.gz"; \
     echo "a4513ba33ae82fd754843c6d8437bee1ac71a6ef1c74df886de2338e3917d4df  /tmp/cutlass.tar.gz" | sha256sum -c -; \
     mkdir -p /opt/cutlass; \
     tar -xzf /tmp/cutlass.tar.gz -C /opt/cutlass --strip-components=1 \

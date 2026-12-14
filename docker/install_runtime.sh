@@ -44,7 +44,7 @@ esac
 # etcd is a runtime service; the Go compiler is only needed in development.
 ETCD_DIR="etcd-v${ETCD_VERSION}-linux-${BINARY_ARCH}"
 curl -fsSL --max-time 600 -o /tmp/etcd.tar.gz \
-    "${GIT_HTTPS_MIRROR_PREFIX:-}https://github.com/etcd-io/etcd/releases/download/v${ETCD_VERSION}/${ETCD_DIR}.tar.gz"
+    "https://github.com/etcd-io/etcd/releases/download/v${ETCD_VERSION}/${ETCD_DIR}.tar.gz"
 tar -xzf /tmp/etcd.tar.gz -C /tmp
 install -m 0755 "/tmp/${ETCD_DIR}/etcd" "/tmp/${ETCD_DIR}/etcdctl" \
     "/tmp/${ETCD_DIR}/etcdutl" /usr/local/bin/

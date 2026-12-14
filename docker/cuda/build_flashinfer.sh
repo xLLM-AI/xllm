@@ -15,10 +15,6 @@
 
 set -euo pipefail
 
-if [[ -n "${GIT_HTTPS_MIRROR_PREFIX:-}" ]]; then
-    git config --global url."${GIT_HTTPS_MIRROR_PREFIX}https://github.com/".insteadOf https://github.com/
-fi
-
 git clone --depth 1 --branch "v${FLASHINFER_VERSION}" --recurse-submodules \
     https://github.com/flashinfer-ai/flashinfer.git /tmp/flashinfer
 cd /tmp/flashinfer

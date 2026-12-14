@@ -98,7 +98,7 @@ EOF
 chmod -R a+w "$CARGO_HOME"
 
 # install vcpkg
-git clone --branch "${VCPKG_VERSION}" "${GIT_HTTPS_MIRROR_PREFIX:-}https://github.com/microsoft/vcpkg.git" "$VCPKG_ROOT"
+git clone --branch "${VCPKG_VERSION}" https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
 
 # Autoconf ports expect GNU-prefixed native tool names on both distributions.
 for tool in gcc g++ ar as ld nm objcopy objdump ranlib readelf size strings strip pkg-config; do
