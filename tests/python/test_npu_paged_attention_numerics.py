@@ -1554,3 +1554,68 @@ def test_non_causal_decode_matches_live_prefix_without_prefill_flags(width: int,
         expected = torch.tensor([(lengths[0] - 1) / 2, 10 + (lengths[1] - 1) / 2])
         expected = expected.repeat_interleave(width).view(-1, 1).expand(2 * width, heads * dimension)
         torch.testing.assert_close(actual.float().cpu(), expected, rtol=_OUTPUT_RTOL, atol=_OUTPUT_ATOL)
+
+
+@torch.inference_mode()
+def test_packed_causal_verify_replays_across_page_boundary() -> None:
+    from xllm.python.attention.backend import LayerCache
+    from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
+    from xllm.python.layers.attention import Attention
+    from xllm.python.model_executor.runners.acl_graph import StaticGraphAttentionMetadata
+    from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
+
+    device = torch.device("npu:0")
+    # Three draft tokens plus one target token share each request's KV pages.
+    requests, width, heads, dimension, page_size = 2, 4, 8, 256, 128
+    shape = (5, page_size, 1, dimension)
+    key = torch.zeros(shape, device=device, dtype=torch.bfloat16)
+    page_values = torch.arange(5, dtype=torch.float32).unsqueeze(1).expand(-1, page_size).clone()
+    # Make the verify rows distinguishable even when the result is BF16.
+    page_values[:, :2] += 32
+    page_values[:, 119:] += 32
+    value = page_values.view(5, page_size, 1, 1).expand(shape).contiguous().to(device=device, dtype=key.dtype)
+    caches = [LayerCache(key, value)]
+    backend = NpuPagedAttentionBackend(heads, 1, dimension, dimension**-0.5, 0, False, device, key.dtype)
+    backend.bind_kv_caches(caches)
+    attention = Attention(heads, 1, dimension, dimension**-0.5, 0, 0)
+    rows = requests * width
+    query = torch.zeros(rows, heads * dimension, device=device, dtype=key.dtype)
+    projected = torch.zeros(rows, dimension, device=device, dtype=key.dtype)
+
+    class _PackedVerify(torch.nn.Module):
+        def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+            return attention(query, projected, projected)
+
+    runner = DecodeAclGraphRunner(_PackedVerify(), backend, device, rows, 2 * page_size)
+    runner.bind_layer_caches(caches)
+    tokens = torch.zeros(rows, dtype=torch.int32, device=device)
+    # Keep the graph input shape fixed while changing live lengths and page IDs.
+    graph_key = None
+    for lengths, pages in (([127, 123], [[1, 0], [3, 0]]), ([130, 129], [[2, 1], [4, 3]])):
+        metadata = StaticGraphAttentionMetadata(
+            slot_mapping=torch.full_like(tokens, -1),
+            q_seq_lens=torch.full((requests,), width, dtype=torch.int32, device=device),
+            q_seq_lens_host=torch.full((requests,), width, dtype=torch.int32),
+            q_cu_seq_lens=torch.tensor([0, width, rows], dtype=torch.int32, device=device),
+            q_cu_seq_lens_host_values=[width, rows],
+            block_table=torch.tensor(pages, dtype=torch.int32, device=device),
+            kv_seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
+            kv_seq_lens_host_values=lengths,
+            max_query_len=width,
+            is_causal=True,
+            num_requests=requests,
+        )
+        preparation = runner.prepare_execution(tokens, metadata)
+        assert preparation is not None
+        current_key = runner.warmup(tokens, tokens, metadata, preparation=preparation)
+        if graph_key is not None:
+            assert current_key == graph_key
+        graph_key = current_key
+        actual = runner.execute(tokens, tokens, metadata, graph_key=graph_key, preparation=preparation)
+        # Zero queries and keys give uniform attention over each visible prefix.
+        expected = []
+        for length, page_ids in zip(lengths, pages, strict=True):
+            logical_values = page_values[page_ids].to(key.dtype).float().flatten()
+            expected.extend(logical_values[:prefix].mean() for prefix in range(length - width + 1, length + 1))
+        reference = torch.stack(expected).view(rows, 1).expand(rows, heads * dimension)
+        torch.testing.assert_close(actual.float().cpu(), reference, rtol=_OUTPUT_RTOL, atol=_OUTPUT_ATOL)
