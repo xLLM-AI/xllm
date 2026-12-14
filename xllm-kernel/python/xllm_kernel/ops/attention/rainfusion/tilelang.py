@@ -188,7 +188,7 @@ if current_platform.is_npu():
         contract=RAINFUSION_SELECTOR_OPERATION.contract,
         platform=PlatformEnum.NPU,
         execution_modes=("eager",),
-        input_domain="A3 or 910B2 BF16 packed Q/K/V, four 128-wide heads, qualified MiniMax-H3 Ref2VA geometry.",
+        input_domain="A3 or A2 BF16 packed Q/K/V, four 128-wide heads, qualified MiniMax-H3 Ref2VA geometry.",
         solution="tilelang",
         binding="ctypes",
     )
@@ -234,7 +234,7 @@ if current_platform.is_npu():
         contract=RAINFUSION_ATTENTION_OPERATION.contract,
         platform=PlatformEnum.NPU,
         execution_modes=("eager",),
-        input_domain="A3 or 910B2 BF16 MiniMax-H3 Ref2VA workspace containing the rf_v2 plan and reordered Q/K/V.",
+        input_domain="A3 or A2 BF16 MiniMax-H3 Ref2VA workspace containing the rf_v2 plan and reordered Q/K/V.",
         solution="tilelang",
         binding="ctypes",
     )
@@ -574,16 +574,10 @@ def allocate_workspace(
 
 @cache
 def _prepare_device_kernels(device_index: int) -> RainfusionKernels:
-    device_name = torch.npu.get_device_name(device_index)
-    soc_name = device_name.upper()
-    # Match the CANN SoC names used by the MiniMax-H3 model registry.
-    if "ASCEND910_93" in soc_name or "910C" in soc_name:
-        platform = "A3"
-    elif soc_name == "ASCEND910B2":
-        platform = "A2"
-    else:
-        raise ValueError(f"MiniMax-H3 RainFusion requires Ascend A3 or Ascend 910B2, got {device_name!r}")
-    selector_library, attention_library = _ensure_compiled_pair(platform)
+    generation = current_platform.get_ascend_soc_generation()
+    if generation not in ("a3", "a2"):
+        raise ValueError(f"MiniMax-H3 RainFusion requires Ascend A3 or A2, got {current_platform.get_npu_chip()!r}")
+    selector_library, attention_library = _ensure_compiled_pair(generation.upper())
     return RainfusionKernels(
         selector=_NpuKernel(selector_library, _SELECTOR_POINTER_ARGS),
         attention=_NpuKernel(attention_library, _ATTENTION_POINTER_ARGS),
@@ -592,7 +586,7 @@ def _prepare_device_kernels(device_index: int) -> RainfusionKernels:
 
 def prepare_kernels(device_type: str, device_index: int | None) -> RainfusionKernels:
     """Prepare the cached specialization pair for the selected NPU."""
-    if device_type not in ("npu", "privateuseone"):
+    if not current_platform.is_npu() or device_type not in ("npu", "privateuseone"):
         raise ValueError("MiniMax-H3 RainFusion TileLang kernels require an NPU device")
     if device_index is None:
         device_index = torch.npu.current_device()
