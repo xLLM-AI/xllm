@@ -280,11 +280,11 @@ AICORE inline void sync_solve_pipes(event_t event) {
 // The diagonal blocks are independent until the recursive assembly. Pack
 // them in a single column for transfers, then multiply each block separately.
 template <uint32_t Block, typename Mat>
-AICORE inline void invert_diagonal_blocks(Mat negative,
+AICORE inline void invert_diagonal_blocks(Mat inverse,
                                           Mat identity,
                                           Mat negative_identity,
-                                          Mat inverse,
-                                          Mat scratch,
+                                          Mat x_scratch,
+                                          Mat y_scratch,
                                           event_t event) {
   using InputT = typename Mat::DType;
   constexpr uint32_t kSize = Mat::Rows;
@@ -323,8 +323,8 @@ AICORE inline void invert_diagonal_blocks(Mat negative,
     TASSIGN(y[i], (kColumnElems + offset) * sizeof(float));
     TASSIGN(negative_d[i], offset * sizeof(InputT));
     TASSIGN(right[i], offset * sizeof(InputT));
-    TEXTRACT(negative_d[i], negative, i * Block, i * Block);
-    TEXTRACT(right[i], negative, i * Block, i * Block);
+    TEXTRACT(negative_d[i], inverse, i * Block, i * Block);
+    TEXTRACT(right[i], inverse, i * Block, i * Block);
   }
   sync_solve_pipes<PIPE_MTE1, PIPE_M>(event);
 
@@ -345,8 +345,8 @@ AICORE inline void invert_diagonal_blocks(Mat negative,
   constexpr uint32_t kXOffset = kColumnElems + kBlockElems;
   constexpr uint32_t kYOffset = kXOffset + kColumnElems;
   Column x_l1, y_l1;
-  TASSIGN(x_l1, reinterpret_cast<std::uintptr_t>(inverse.data()));
-  TASSIGN(y_l1, reinterpret_cast<std::uintptr_t>(scratch.data()));
+  TASSIGN(x_l1, reinterpret_cast<std::uintptr_t>(x_scratch.data()));
+  TASSIGN(y_l1, reinterpret_cast<std::uintptr_t>(y_scratch.data()));
   TileLeft<InputT, kSize, Block> x_left, y_left;
   TileRight<InputT, kSize, Block> operand;
   TASSIGN(x_left, kXOffset * sizeof(InputT));
@@ -428,156 +428,154 @@ AICORE inline void invert_diagonal_blocks(Mat negative,
   sync_solve_pipes<PIPE_FIX, PIPE_MTE1>(event);
 }
 
-/*
- * @brief: Inverts a single matrix / tile of the global tensor.
- * The first part of the algorithm inverts the FractalSize * FractalSize
- * diagonal blocks of the input matrix (inv_trick part). The second phase
- * assembles the partial inverses using the cube unig (recursive part).
- *
- * @tparam InputT The type of the input elements.
- * @tparam TileL1AB The type of the input tiles in L1.
- * @tparam TileL0A The type of the input tiles in L0A.
- * @tparam TileL0B The type of the input tiles in L0B.
- * @tparam TileL0C The type of the input tiles in L0C.
- * @tparam MatrixSize Size of the entire input/output matrices.
- * @tparam FractalSize Size of matrix fractals.
- * @tparam NumTilesPerCubeIter How many matrices to load and invert in a single
- * cube iteration.
- *
- * @param X_l1_tile Tile in L1 used for intermediate computations.
- * @param I_l1_tile Tile containing the identity matrix.
- * @param I_neg_l1_tile Tile containing the negative identity matrix.
- * @param M_neg_l1_tile Tile containing the negative input matrix.
- * @param Zero_l1_tile Tile containing the all-zero matrix.
- * @param Y_l1_tile Tile in L1 used for intermediate computations.
- * @param a_l0_tile* Array of two tiles in L0A (for double-buffering).
- * @param b_l0_tile* Array of two tiles in L0B (for double-buffering).
- * @param c_l0_tile* Tile in L0C for matmuls.
- * @param tile_id Index of the current tile (used for sync).
- */
-template <typename InputT,
-          typename TileL1AB,
-          typename TileL0A,
-          typename TileL0B,
-          typename TileL0C,
-          uint32_t MatrixSize,
-          uint32_t FractalSize,
-          uint32_t NumTilesPerCubeIter>
-AICORE inline void InvertSingleTile(TileL1AB X_l1_tile,
-                                    TileL1AB I_l1_tile,
-                                    TileL1AB I_neg_l1_tile,
-                                    TileL1AB M_neg_l1_tile,
-                                    TileL1AB Zero_l1_tile,
-                                    TileL1AB Y_l1_tile,
-                                    TileL0A* a_l0_tile,
-                                    TileL0B* b_l0_tile,
-                                    TileL0C* c_l0_tile,
-                                    const uint32_t tile_id,
-                                    const bool swap_parity = false,
-                                    const bool use_precomputed_m_neg = false) {
-  const event_t event_0 = static_cast<event_t>(tile_id);
-  const event_t event_1 = static_cast<event_t>(tile_id + NumTilesPerCubeIter);
-
-  if (!use_precomputed_m_neg) {
-    TMOV(b_l0_tile[0], Y_l1_tile);
-    TMOV(a_l0_tile[0], I_neg_l1_tile);
-    sync_solve_pipes<PIPE_MTE1, PIPE_M>(event_0);
-    TMATMUL(c_l0_tile[0], a_l0_tile[0], b_l0_tile[0]);
-    sync_solve_pipes<PIPE_M, PIPE_FIX>(event_0);
-    TMOV(M_neg_l1_tile, c_l0_tile[0]);
-    sync_solve_pipes<PIPE_FIX, PIPE_MTE1>(event_0);
+// At this level the diagonal blocks contain inverses and the untouched
+// cross blocks still contain -M. For a lower triangular pair [A 0; B D],
+// the new block is (D^-1 @ -B) @ A^-1. Swap row and column for upper.
+// Each level needs just the cross blocks of disjoint pairs.
+template <uint32_t Block, typename Mat, typename Acc>
+AICORE inline void merge_triangular_blocks(Mat inverse,
+                                           Mat identity,
+                                           Mat scratch,
+                                           Acc result,
+                                           bool lower,
+                                           event_t event) {
+  using InputT = typename Mat::DType;
+  constexpr uint32_t kSize = Mat::Rows;
+  constexpr uint32_t kPairs = kSize / (2 * Block);
+  static_assert(kSize % (2 * Block) == 0);
+  constexpr uint32_t kGroupElems = kPairs * Block * Block;
+  using Left = TileLeft<InputT, Block, Block>;
+  using Right = TileRight<InputT, Block, Block>;
+  using Product = TileAcc<float, Block, Block>;
+  Left left[kPairs];
+  Right cross[kPairs], right[kPairs];
+  Product product[kPairs];
+  const uint32_t row = lower ? Block : 0;
+  const uint32_t col = lower ? 0 : Block;
+#pragma unroll
+  for (uint32_t i = 0; i < kPairs; ++i) {
+    const uint32_t offset = i * Block * Block;
+    const uint32_t base = i * 2 * Block;
+    TASSIGN(left[i], offset * sizeof(InputT));
+    TASSIGN(cross[i], offset * sizeof(InputT));
+    TASSIGN(right[i], (kGroupElems + offset) * sizeof(InputT));
+    TASSIGN(product[i], offset * sizeof(float));
+    TEXTRACT(left[i], inverse, base + row, base + row);
+    TEXTRACT(cross[i], inverse, base + row, base + col);
+    TEXTRACT(right[i], inverse, base + col, base + col);
   }
-  invert_diagonal_blocks<FractalSize>(
-      M_neg_l1_tile, I_l1_tile, I_neg_l1_tile, X_l1_tile, Y_l1_tile, event_0);
-
-  /*
-   * Unrolled recursion part:
-   * Upper-tri (swap_parity=false):
-   *   LX = even_blocks(X), RX = odd_blocks(X)
-   *   Y = LX @ (-M) + I, X = Y @ RX + LX
-   * Lower-tri (swap_parity=true):
-   *   RX = even→L0A(odd via swap), LX = odd→L0B(even via swap)
-   *   Y = RX @ (-M) + I, X = Y @ LX + RX
-   */
-  TMOV(b_l0_tile[1], M_neg_l1_tile);  // b_l0[1] contains M_neg
-  TMOV(a_l0_tile[0], I_l1_tile);      // a_l0[0] contains I
-
-  if constexpr (MatrixSize > FractalSize) {
-    set_flag(PIPE_FIX, PIPE_M, event_1);
+  sync_solve_pipes<PIPE_MTE1, PIPE_M>(event);
+#pragma unroll
+  for (uint32_t i = 0; i < kPairs; ++i) {
+    TMATMUL(product[i], left[i], cross[i]);
   }
-  set_flag(PIPE_M, PIPE_MTE1, event_1);
-  set_flag(PIPE_M, PIPE_MTE1, event_0);
-  set_flag(PIPE_FIX, PIPE_MTE1, event_1);
-  set_flag(PIPE_FIX, PIPE_M, event_0);
-  for (uint32_t block_size = FractalSize; block_size < MatrixSize;
-       block_size *= 2) {
-    wait_flag(PIPE_M, PIPE_MTE1, event_0);  // Wait for last iter a_l0[1]
-    TMOV(a_l0_tile[1], Zero_l1_tile);
+  sync_solve_pipes<PIPE_M, PIPE_FIX>(event);
 
-    wait_flag(PIPE_M, PIPE_MTE1, event_1);
-    TMOV(b_l0_tile[0], I_l1_tile);
-    set_flag(PIPE_MTE1, PIPE_M, event_0);
-
-    wait_flag(PIPE_FIX, PIPE_MTE1, event_1);  // Wait to write last X
-    CopyOddOrEvenBlocksL1ToL0<InputT, FractalSize, MatrixSize>(
-        X_l1_tile,
-        a_l0_tile[1],
-        block_size,
-        swap_parity);  // a_l0[1]: even(LX) or odd(RX)
-    set_flag(PIPE_MTE1, PIPE_M, event_1);
-
-    wait_flag(PIPE_MTE1, PIPE_M, event_0);
-    wait_flag(PIPE_FIX, PIPE_M, event_0);  // Wait c_l0[0] from previous iter
-    TMATMUL(c_l0_tile[0], a_l0_tile[0], b_l0_tile[0]);  // c_l0[0] has I
-
-    wait_flag(PIPE_MTE1, PIPE_M, event_1);
-    wait_flag(PIPE_FIX, PIPE_M, event_1);  // Wait c_l0[1] from previous iter
-    TMATMUL(c_l0_tile[1], a_l0_tile[1], b_l0_tile[0]);  // c_l0[1] contains LX
-    set_flag(PIPE_M, PIPE_MTE1, event_1);  // allow to load RX on b_l0[0]
-
-    TMATMUL_ACC(c_l0_tile[0],
-                c_l0_tile[0],
-                a_l0_tile[1],
-                b_l0_tile[1]);  // c_l0[0] <- LX * M_neg + I
-    set_flag(PIPE_M, PIPE_FIX, event_0);
-    set_flag(PIPE_M, PIPE_MTE1, event_0);
-
-    wait_flag(PIPE_M, PIPE_FIX, event_0);
-    TMOV(Y_l1_tile, c_l0_tile[0]);  // Y_l1 contains LX * M_neg + I
-    set_flag(PIPE_FIX, PIPE_MTE1, event_0);
-    set_flag(PIPE_FIX, PIPE_M, event_0);
-
-    /* Load complementary blocks of X in L0B */
-    wait_flag(PIPE_M, PIPE_MTE1, event_1);
-    TMOV(b_l0_tile[0], Zero_l1_tile);
-    CopyOddOrEvenBlocksL1ToL0<InputT, FractalSize, MatrixSize>(
-        X_l1_tile,
-        b_l0_tile[0],
-        block_size,
-        swap_parity);  // b_l0[0]: odd(RX) or even(LX)
-
-    wait_flag(PIPE_M, PIPE_MTE1, event_0);  // Wait for previous use of a_l0[1]
-    wait_flag(PIPE_FIX, PIPE_MTE1, event_0);  // Wait for Y_l1
-    TMOV(a_l0_tile[1], Y_l1_tile);            // a_l0[1] contains LX * M_neg + I
-    set_flag(PIPE_MTE1, PIPE_M, event_0);
-
-    wait_flag(PIPE_MTE1, PIPE_M, event_0);
-    TMATMUL_ACC(c_l0_tile[1], c_l0_tile[1], a_l0_tile[1], b_l0_tile[0]);
-    set_flag(PIPE_M, PIPE_MTE1, event_0);  // next iter can read on a_l0[1]
-    set_flag(PIPE_M, PIPE_MTE1, event_1);  // next iter can read on b_l0[0]
-    set_flag(PIPE_M, PIPE_FIX, event_0);
-    wait_flag(PIPE_M, PIPE_FIX, event_0);
-
-    if (block_size < MatrixSize / 2) {  // Update X_l1 except in last iteration
-      TMOV(X_l1_tile, c_l0_tile[1]);
-      set_flag(PIPE_FIX, PIPE_M, event_1);  // release c_l0[1] for next iter
+  // In column-major L0C the adjacent products form one wide strip.
+  // Narrow all first products in one move, as in the original recurrence.
+  constexpr uint32_t kWidth = kPairs * Block;
+  TileAcc<float, Block, kWidth> products;
+  Tile<TileType::Mat,
+       InputT,
+       Block,
+       kWidth,
+       BLayout::ColMajor,
+       Block,
+       kWidth,
+       SLayout::RowMajor,
+       512>
+      packed;
+  TASSIGN(products, 0);
+  TASSIGN(packed, reinterpret_cast<std::uintptr_t>(scratch.data()));
+  TMOV(packed, products);
+  sync_solve_pipes<PIPE_FIX, PIPE_MTE1>(event);
+  if constexpr (kPairs > 1) {
+#pragma unroll
+    for (uint32_t i = 0; i < kPairs; ++i) {
+      TEXTRACT(left[i], packed, 0, i * Block);
     }
-    set_flag(PIPE_FIX, PIPE_MTE1, event_1);
+    sync_solve_pipes<PIPE_MTE1, PIPE_M>(event);
+#pragma unroll
+    for (uint32_t i = 0; i < kPairs; ++i) {
+      TMATMUL(product[i], left[i], right[i]);
+    }
+    sync_solve_pipes<PIPE_M, PIPE_FIX>(event);
+#pragma unroll
+    for (uint32_t i = 0; i < kPairs; ++i) {
+      const uint32_t base = i * 2 * Block;
+      TINSERT(inverse, product[i], base + row, base + col);
+    }
+    sync_solve_pipes<PIPE_FIX, PIPE_MTE1>(event);
+    merge_triangular_blocks<2 * Block>(
+        inverse, identity, scratch, result, lower, event);
+  } else {
+    // Finish directly in the two contiguous column halves of L0C, so
+    // the final product stays FP32 until the caller stores it. For lower
+    // triangular inputs these are [I; D^-1 @ -B] @ A^-1 and [0; I] @ D^-1.
+    // L0A stores block rows contiguously on A2/A3.
+    TileLeft<InputT, kSize, Block> mixed, selector;
+    TileAcc<float, kSize, Block> mixed_out, diagonal_out;
+    Left unit, update;
+    const auto dst = reinterpret_cast<std::uintptr_t>(result.data());
+    TASSIGN(mixed, 0);
+    TASSIGN(selector, kSize * Block * sizeof(InputT));
+    TASSIGN(unit, col * Block * sizeof(InputT));
+    TASSIGN(update, row * Block * sizeof(InputT));
+    TASSIGN(mixed_out, dst + col * kSize * sizeof(float));
+    TASSIGN(diagonal_out, dst + row * kSize * sizeof(float));
+    TMOV(update, packed);
+    TEXTRACT(unit, identity, 0, 0);
+    TEXTRACT(selector, identity, 0, row);
+    TEXTRACT(cross[0], inverse, row, row);
+    sync_solve_pipes<PIPE_MTE1, PIPE_M>(event);
+    TMATMUL(mixed_out, mixed, right[0]);
+    TMATMUL(diagonal_out, selector, cross[0]);
+
+    // FIX consumes the result, while the next tile can reuse L0A/B
+    // independently. Release the operands only after the final multiply.
+    set_flag(PIPE_M, PIPE_MTE1, event);
+    sync_solve_pipes<PIPE_M, PIPE_FIX>(event);
+    wait_flag(PIPE_M, PIPE_MTE1, event);
   }
-  wait_flag(PIPE_M, PIPE_MTE1, event_0);
-  wait_flag(PIPE_M, PIPE_MTE1, event_1);
-  wait_flag(PIPE_FIX, PIPE_M, event_0);
-  wait_flag(PIPE_FIX, PIPE_MTE1, event_1);  // Write c_l0[1] to X_l1
+}
+
+// The input tile is already padded to the full triangular shape. Reuse it
+// and the negative tile for the inverse and one of the two column buffers.
+template <uint32_t Block,
+          typename Mat,
+          typename Left,
+          typename Right,
+          typename Acc>
+AICORE inline void invert_single_tile(Mat scratch,
+                                      Mat identity,
+                                      Mat negative_identity,
+                                      Mat negative,
+                                      Mat input,
+                                      Left* left,
+                                      Right* right,
+                                      Acc* result,
+                                      uint32_t tile_id,
+                                      bool lower,
+                                      bool precomputed_negative = false) {
+  const event_t event = static_cast<event_t>(tile_id);
+  if (!precomputed_negative) {
+    TMOV(right[0], input);
+    TMOV(left[0], negative_identity);
+    sync_solve_pipes<PIPE_MTE1, PIPE_M>(event);
+    TMATMUL(result[0], left[0], right[0]);
+    sync_solve_pipes<PIPE_M, PIPE_FIX>(event);
+    TMOV(negative, result[0]);
+    sync_solve_pipes<PIPE_FIX, PIPE_MTE1>(event);
+  }
+
+  Mat inverse = precomputed_negative ? input : negative;
+  Mat power = precomputed_negative ? negative : input;
+  invert_diagonal_blocks<Block>(
+      inverse, identity, negative_identity, scratch, power, event);
+  if constexpr (Mat::Rows > Block) {
+    merge_triangular_blocks<Block>(
+        inverse, identity, scratch, result[1], lower, event);
+  }
 }
 
 #if defined(MEGA_CHUNK_GDN_INTERLEAVED_SOLVE) || \
@@ -1283,24 +1281,16 @@ AICORE inline void TriInvRecUnrollKernel(__gm__ StoreT* M_inv,
         wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
         set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
         wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
-        InvertSingleTile<InputT,
-                         TileL1AB,
-                         TileL0A,
-                         TileL0B,
-                         TileL0C,
-                         MatrixSize,
-                         FractalSize,
-                         2>(X_l1_tile[0],
-                            I_l1_tile,
-                            I_neg_l1_tile,
-                            M_neg_l1_tile[0],
-                            Zero_l1_tile,
-                            Y_l1_tile[0],
-                            a_l0_tile,
-                            b_l0_tile,
-                            c_l0_tile,
-                            0,
-                            is_lower != 0);
+        invert_single_tile<FractalSize>(X_l1_tile[0],
+                                        I_l1_tile,
+                                        I_neg_l1_tile,
+                                        M_neg_l1_tile[0],
+                                        Y_l1_tile[0],
+                                        a_l0_tile,
+                                        b_l0_tile,
+                                        c_l0_tile,
+                                        0,
+                                        is_lower != 0);
         constexpr uint32_t final_c_buffer_index =
             MatrixSize > FractalSize ? 1 : 0;
         if (valid_size < MatrixSize) {
@@ -1444,76 +1434,18 @@ AICORE inline void TriInvRecUnrollKernel(__gm__ StoreT* M_inv,
         // Wait for loading new matrices from GM
         wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(tile_id));
 
-        if (use_precomputed_m_neg) {
-          __gm__ InputT* M_neg_precomputed = M;
-          if constexpr (IsBSND) {
-            const uint32_t bsnd_offset = bsnd_tile_offsets[tile_id];
-            const uint32_t valid_size = bsnd_tile_valid_sizes[tile_id];
-            const int row_stride =
-                static_cast<int>(MatrixSize * num_bsnd_heads);
-            if (valid_size < MatrixSize) {
-              TileL1ABDynamic M_neg_dyn_l1_tile(valid_size, valid_size);
-#if defined(MEGA_CHUNK_GDN_INTERLEAVED_SOLVE) || \
-    defined(MEGA_CHUNK_GDN_STREAMED_PAIR_SOLVE)
-              TASSIGN(M_neg_dyn_l1_tile,
-                      0x0 + (3 + tile_id) * TileLen * sizeof(InputT));
-#else
-            TASSIGN(M_neg_dyn_l1_tile, 0x0 + 3 * TileLen * sizeof(InputT));
-#endif
-              GlobalTileDynamicIn M_neg_global_in_dyn(
-                  M_neg_precomputed + bsnd_offset,
-                  {1,
-                   1,
-                   1,
-                   static_cast<int>(valid_size),
-                   static_cast<int>(valid_size)},
-                  {1, 1, 1, row_stride, 1});
-              TLOAD(M_neg_dyn_l1_tile, M_neg_global_in_dyn);
-            } else {
-              GlobalTileIn M_neg_global_in(
-                  M_neg_precomputed + bsnd_offset, {}, {row_stride});
-#if defined(MEGA_CHUNK_GDN_INTERLEAVED_SOLVE) || \
-    defined(MEGA_CHUNK_GDN_STREAMED_PAIR_SOLVE)
-              TLOAD(M_neg_l1_tile[tile_id], M_neg_global_in);
-#else
-            TLOAD(M_neg_l1_tile, M_neg_global_in);
-#endif
-            }
-          } else {
-            GlobalTileIn M_neg_global_in(M_neg_precomputed +
-                                         global_tile_ids[tile_id] * TileLen);
-#if defined(MEGA_CHUNK_GDN_INTERLEAVED_SOLVE) || \
-    defined(MEGA_CHUNK_GDN_STREAMED_PAIR_SOLVE)
-            TLOAD(M_neg_l1_tile[tile_id], M_neg_global_in);
-#else
-          TLOAD(M_neg_l1_tile, M_neg_global_in);
-#endif
-          }
-          set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(tile_id));
-          wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(tile_id));
-        }
-
-        InvertSingleTile<InputT,
-                         TileL1AB,
-                         TileL0A,
-                         TileL0B,
-                         TileL0C,
-                         MatrixSize,
-                         FractalSize,
-                         NumTilesPerCubeIter>(
+        invert_single_tile<FractalSize>(
 #if defined(MEGA_CHUNK_GDN_INTERLEAVED_SOLVE) || \
     defined(MEGA_CHUNK_GDN_STREAMED_PAIR_SOLVE)
             X_l1_tile[tile_id],
             I_l1_tile,
             I_neg_l1_tile,
             M_neg_l1_tile[tile_id],
-            Zero_l1_tile,
 #else
           X_l1_tile,
           I_l1_tile,
           I_neg_l1_tile,
           M_neg_l1_tile,
-          Zero_l1_tile,
 #endif
             Y_l1_tile[tile_id],
             a_l0_tile,
@@ -1791,24 +1723,16 @@ AICORE inline void TriInvA5Split64RecursiveKernel(
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
     wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-    InvertSingleTile<InputT,
-                     TileL1AB,
-                     TileL0A,
-                     TileL0B,
-                     TileL0C,
-                     HalfSize,
-                     FractalSize,
-                     1>(x_l1_tile,
-                        i_l1_tile,
-                        i_neg_l1_tile,
-                        m_neg_l1_tile,
-                        zero_l1_tile,
-                        y_l1_tile,
-                        a_l0_tile,
-                        b_l0_tile,
-                        c_l0_tile,
-                        0,
-                        true);
+    invert_single_tile<FractalSize>(x_l1_tile,
+                                    i_l1_tile,
+                                    i_neg_l1_tile,
+                                    m_neg_l1_tile,
+                                    y_l1_tile,
+                                    a_l0_tile,
+                                    b_l0_tile,
+                                    c_l0_tile,
+                                    0,
+                                    true);
     constexpr uint32_t FinalBuffer = 1;
     TMOV(a_inv_l1_tile, c_l0_tile[FinalBuffer]);
     PackedGlobal global_a_inv(packed_out);
@@ -1828,24 +1752,16 @@ AICORE inline void TriInvA5Split64RecursiveKernel(
     set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
     wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-    InvertSingleTile<InputT,
-                     TileL1AB,
-                     TileL0A,
-                     TileL0B,
-                     TileL0C,
-                     HalfSize,
-                     FractalSize,
-                     1>(x_l1_tile,
-                        i_l1_tile,
-                        i_neg_l1_tile,
-                        m_neg_l1_tile,
-                        zero_l1_tile,
-                        y_l1_tile,
-                        a_l0_tile,
-                        b_l0_tile,
-                        c_l0_tile,
-                        0,
-                        true);
+    invert_single_tile<FractalSize>(x_l1_tile,
+                                    i_l1_tile,
+                                    i_neg_l1_tile,
+                                    m_neg_l1_tile,
+                                    y_l1_tile,
+                                    a_l0_tile,
+                                    b_l0_tile,
+                                    c_l0_tile,
+                                    0,
+                                    true);
     TMOV(d_inv_l1_tile, c_l0_tile[FinalBuffer]);
     PackedGlobal global_d_inv(packed_out + HalfLen);
     TSTORE(global_d_inv, c_l0_tile[FinalBuffer]);
@@ -2311,24 +2227,16 @@ AICORE inline void TriInvA5PackedRecursiveKernel(
     wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
 
-    InvertSingleTile<InputT,
-                     TileL1AB,
-                     TileL0A,
-                     TileL0B,
-                     TileL0C,
-                     MatrixSize,
-                     FractalSize,
-                     1>(x_l1_tile,
-                        i_l1_tile,
-                        i_neg_l1_tile,
-                        m_neg_l1_tile,
-                        zero_l1_tile,
-                        y_l1_tile,
-                        a_l0_tile,
-                        b_l0_tile,
-                        c_l0_tile,
-                        0,
-                        is_lower != 0);
+    invert_single_tile<FractalSize>(x_l1_tile,
+                                    i_l1_tile,
+                                    i_neg_l1_tile,
+                                    m_neg_l1_tile,
+                                    y_l1_tile,
+                                    a_l0_tile,
+                                    b_l0_tile,
+                                    c_l0_tile,
+                                    0,
+                                    is_lower != 0);
 
     constexpr uint32_t FinalBuffer = MatrixSize > FractalSize ? 1 : 0;
 #ifdef MEGA_CHUNK_GDN_A5_PACKED_RECURSIVE_IDENTITY_PROBE
