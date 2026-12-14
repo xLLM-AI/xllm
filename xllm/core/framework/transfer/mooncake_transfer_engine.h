@@ -127,6 +127,8 @@ class MooncakeTransferEngine {
                          const torch::Device& device);
   virtual ~MooncakeTransferEngine() = default;
 
+  uint16_t listen_port() const { return listen_port_; }
+
   virtual std::string initialize();
 
   virtual bool register_memory(std::vector<void*> addrs,

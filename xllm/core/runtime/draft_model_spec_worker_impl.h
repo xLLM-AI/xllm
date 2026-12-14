@@ -15,8 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <absl/functional/function_ref.h>
-
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -81,9 +79,6 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
 
   void prepare_hierarchy_kv_transfers();
   void finalize_hierarchy_kv_transfers();
-  bool allocate_pools(
-      const KVCacheShape& kv_cache_shape,
-      absl::FunctionRef<bool(WorkerImpl&, const KVCacheShape&)> allocate);
 
   void write_target_prefill_context(const ForwardInput& input,
                                     ForwardOutput& output);
@@ -122,8 +117,6 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
 
   std::unique_ptr<LLMWorkerImpl> draft_impl_;
 
-  KVCacheCreateOptions build_draft_kv_cache_layout(
-      const KVCacheShape& shape) const;
 #if defined(USE_NPU)
   void prepare_draft_padding(ModelParams& params,
                              bool acquire_graph_capture_lock = false);
@@ -134,6 +127,11 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   DraftVocabMapping draft_vocab_;
 
  private:
+  void allocate_draft_kv_cache(const KVCacheShape& shape,
+                               const std::shared_ptr<KVTransfer>& transfer);
+  void prepare_shared_pd_kv_transfer();
+  void finish_kv_cache_allocation(int64_t blocks);
+  bool allocate_pools(const KVCacheShape& kv_cache_shape, bool with_transfer);
   bool use_orthogonal_cp_consensus() const;
 };
 

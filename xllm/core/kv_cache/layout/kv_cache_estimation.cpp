@@ -30,7 +30,6 @@ limitations under the License.
 #include "core/common/prefill_policy.h"
 #include "core/common/types.h"
 #include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_type.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 #include "core/platform/platform.h"
@@ -44,7 +43,8 @@ namespace xllm {
 
 namespace {
 
-CacheLayoutOptions cache_layout_options(const KVCacheEstimateOptions& options) {
+CacheLayoutOptions cache_layout_options(const ModelArgs& model_args,
+                                        const KVCacheEstimateOptions& options) {
   if (options.kv_cache_dtype == "fp8_e4m3") {
     CHECK(!options.enable_shared_kv_cache)
         << "Shared static storage requires model-dtype Full KV rows.";
@@ -63,9 +63,20 @@ CacheLayoutOptions cache_layout_options(const KVCacheEstimateOptions& options) {
   layout.n_local_linear_k_heads = options.n_local_linear_k_heads;
   layout.n_local_linear_v_heads = options.n_local_linear_v_heads;
   layout.num_speculative_tokens = options.num_speculative_tokens;
-  layout.is_draft_engine = options.is_draft_engine;
+  layout.linear_ssm_checkpoint_stride = options.linear_ssm_checkpoint_stride_;
   layout.enable_prefix_cache = options.enable_prefix_cache;
-  layout.instance_role = options.instance_role;
+  if (!layout.linear_ssm_checkpoint_stride &&
+      options.num_speculative_tokens > 0) {
+    const auto& model_type = model_args.model_type();
+    const bool qwen_target = is_qwen3_5_target_model_type(model_type);
+    // Qwen GDN on A2/A3 uses the stride to select BF16 gate rounding in
+    // prefill.
+    if (options.instance_role == InstanceRole::PREFILL
+            ? qwen_target && Platform::is_npu() && !Platform::is_ascend950()
+            : qwen_target || is_glm5_next_target_model_type(model_type)) {
+      layout.linear_ssm_checkpoint_stride = options.num_speculative_tokens + 1;
+    }
+  }
   return layout;
 }
 
@@ -296,7 +307,8 @@ void init_dsv4_counts(const ModelCacheLayout& layout,
         << "DSV4 draft options must be provided with draft model args";
     const ModelCacheLayout draft_layout(
         *options.draft_model_args,
-        cache_layout_options(*options.draft_options));
+        cache_layout_options(*options.draft_model_args,
+                             *options.draft_options));
     CHECK(draft_layout.is_grouped())
         << "DSV4 speculative kv cache estimation only supports DeepSeek V4 "
            "draft";
@@ -576,29 +588,21 @@ void init_standard_counts(const ModelCacheLayout& layout,
 
 }  // namespace
 
-SharedKPoolPlan plan_shared_kpool(KVCacheCapacity target_cap,
-                                  KVCacheCapacity draft_cap,
+KVCacheCapacity plan_shared_kpool(KVCacheCapacity target_cap,
+                                  const KVCacheCapacity& draft_cap,
                                   const ModelArgs& draft_args) {
   CHECK_EQ(target_cap.block_size(), draft_cap.block_size());
   CHECK_GT(target_cap.kpool_tail_slot_size(), 0);
+  CHECK_GT(draft_cap.kpool_tail_len(), 0);
   CHECK_GT(draft_cap.kpool_tail_slot_size(), 0);
   CHECK_EQ(draft_cap.num_linear_attention_layers(), 0);
-  // The draft serves the target's requests, so it keeps the target's request
-  // slots and verify window instead of its standalone estimate.
   const int64_t draft_tail_len =
       std::max<int64_t>(target_cap.kpool_tail_len(), draft_args.index_kpool());
-  auto draft_layout = std::make_shared<ModelCacheLayout>(
-      draft_cap.model_layout()->with_kpool_tail_len(draft_tail_len));
-  const int64_t draft_tail_slot_size = draft_layout->kpool_tail_slot_size();
-  draft_cap.model_layout(std::move(draft_layout));
-  draft_cap.num_linear_state_blocks(target_cap.num_linear_state_blocks())
-      .kpool_tail_len(draft_tail_len)
-      .kpool_tail_slot_size(draft_tail_slot_size)
-      .linear_cache_size_in_bytes(draft_cap.num_indexer_layers() *
-                                  target_cap.num_linear_state_blocks() *
-                                  draft_tail_slot_size);
-  const int64_t state_bytes = target_cap.linear_cache_size_in_bytes() +
-                              draft_cap.linear_cache_size_in_bytes();
+  const int64_t state_bytes =
+      target_cap.linear_cache_size_in_bytes() +
+      draft_cap.num_indexer_layers() * target_cap.num_linear_state_blocks() *
+          (draft_cap.kpool_tail_slot_size() / draft_cap.kpool_tail_len()) *
+          draft_tail_len;
   const int64_t budget = std::min(target_cap.cache_size_in_bytes(),
                                   draft_cap.cache_size_in_bytes());
   CHECK_GT(budget, state_bytes)
@@ -609,12 +613,11 @@ SharedKPoolPlan plan_shared_kpool(KVCacheCapacity target_cap,
   const int64_t n_blocks = (budget - state_bytes) / block_bytes;
   CHECK_GT(n_blocks, 0) << "no memory for a shared KPool block";
   target_cap.n_blocks(n_blocks).cache_size_in_bytes(budget);
-  draft_cap.n_blocks(n_blocks).cache_size_in_bytes(budget);
-  return {std::move(target_cap), std::move(draft_cap)};
+  return target_cap;
 }
 
-SharedStaticKVCachePlan plan_shared_static_kv_cache(KVCacheCapacity target_cap,
-                                                    KVCacheCapacity draft_cap) {
+KVCacheCapacity plan_shared_static_kv_cache(KVCacheCapacity target_cap,
+                                            const KVCacheCapacity& draft_cap) {
   CHECK_GT(target_cap.shared_slot_bytes(), 0);
   CHECK_EQ(target_cap.linear_cache_size_in_bytes(), 0);
   CHECK_EQ(draft_cap.shared_slot_bytes(), 0);
@@ -668,11 +671,7 @@ SharedStaticKVCachePlan plan_shared_static_kv_cache(KVCacheCapacity target_cap,
       .shared_min_slab_count(minimum_slabs)
       .shared_reserved_slab_count(reserved_slabs)
       .cache_size_in_bytes(slabs * slab_bytes);
-  // Target owns the arena; the draft only borrows its companion-bank views.
-  draft_cap.n_blocks(slots)
-      .shared_draft_layers(draft_cap.n_layers())
-      .cache_size_in_bytes(0);
-  return {std::move(target_cap), std::move(draft_cap)};
+  return target_cap;
 }
 
 int64_t estimate_layerwise_split_block_count(
@@ -762,9 +761,10 @@ KVCacheCapacity KVCacheEstimator::estimate(
     const KVCacheEstimateContext& context) const {
   KVCacheEstimateOptions estimate_options;
   estimate_options.dtype = context.dtype;
+  const CacheNamespace cache_namespace = options.cache_namespace();
   estimate_options.enable_shared_kv_cache =
       KVCacheConfig::get_instance().enable_shared_kv_cache() &&
-      !options.is_draft_engine();
+      cache_namespace == CacheNamespace::MAIN;
   estimate_options.kv_cache_dtype = options.kv_cache_dtype();
   estimate_options.indexer_cache_dtype = options.indexer_cache_dtype();
   estimate_options.cache_size_in_bytes =
@@ -784,13 +784,12 @@ KVCacheCapacity KVCacheEstimator::estimate(
       options.max_linear_state_cache_slots();
   estimate_options.linear_state_cache_block_limit =
       context.linear_state_cache_block_limit;
-  estimate_options.is_draft_engine = options.is_draft_engine();
+  if (cache_namespace == CacheNamespace::SPEC_DRAFT) {
+    estimate_options.linear_ssm_checkpoint_stride_ = 1;
+  }
   estimate_options.enable_chunked_prefill = options.enable_chunked_prefill();
   estimate_options.enable_schedule_overlap = options.enable_schedule_overlap();
-  estimate_options.enable_prefix_cache =
-      options.enable_prefix_cache() &&
-      (!estimate_options.is_draft_engine ||
-       !SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm()));
+  estimate_options.enable_prefix_cache = options.enable_prefix_cache();
   estimate_options.enable_disagg_pd = options.enable_disagg_pd();
   estimate_options.instance_role = options.instance_role();
   estimate_options.num_speculative_tokens = options.num_speculative_tokens();
@@ -798,11 +797,11 @@ KVCacheCapacity KVCacheEstimator::estimate(
   estimate_options.enable_dp_fair_token_budget =
       options.enable_dp_fair_token_budget();
   if (!context.is_multimodal) {
-    if (options.enable_mtp_draft_body_tp1() && options.is_draft_engine()) {
-      estimate_options.world_size = 1;
-    }
+    estimate_options.world_size =
+        options.effective_kv_cache_tp_size(estimate_options.world_size);
     estimate_options.layerwise_split_size =
-        options.is_draft_engine() ? 1 : options.layerwise_split_size();
+        cache_namespace == CacheNamespace::MAIN ? options.layerwise_split_size()
+                                                : 1;
   }
 
   return estimate(std::move(estimate_options));
@@ -858,7 +857,8 @@ KVCacheCapacity estimate_layout_capacity(
 
 KVCacheCapacity KVCacheEstimator::estimate(
     KVCacheEstimateOptions options) const {
-  CacheLayoutOptions layout_options = cache_layout_options(options);
+  CacheLayoutOptions layout_options =
+      cache_layout_options(model_args_, options);
   // Runtime consumers provide topology; the model adapter alone resolves heads.
   layout_options.n_local_kv_heads.reset();
   layout_options.n_local_linear_k_heads.reset();
@@ -871,8 +871,8 @@ KVCacheCapacity estimate_kv_cache_capacity(
     const ModelArgs& model_args,
     const KVCacheEstimateOptions& options) {
   return estimate_layout_capacity(
-      std::make_shared<ModelCacheLayout>(model_args,
-                                         cache_layout_options(options)),
+      std::make_shared<ModelCacheLayout>(
+          model_args, cache_layout_options(model_args, options)),
       options);
 }
 

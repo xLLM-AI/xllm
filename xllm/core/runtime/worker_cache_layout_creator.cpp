@@ -36,9 +36,6 @@ ModelCacheLayout create_worker_cache_layout(const ModelArgs& model_args,
   layout_options.world_size = parallel_args.world_size() /
                               parallel_args.dp_size() / parallel_args.cp_size();
   layout_options.kpool_layout = cache_shape.kpool_layout();
-  layout_options.num_speculative_tokens = options.num_speculative_tokens();
-  layout_options.is_draft_engine = options.is_draft_engine();
-  layout_options.instance_role = options.instance_role();
   layout_options.enable_prefix_cache =
       KVCacheConfig::get_instance().enable_prefix_cache();
   // The RPC shape carries the selected state lengths, including shared draft

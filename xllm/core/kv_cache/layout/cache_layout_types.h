@@ -21,6 +21,11 @@ limitations under the License.
 
 namespace xllm {
 
+enum class CacheNamespace : int8_t {
+  MAIN = 0,
+  SPEC_DRAFT = 1,
+};
+
 // Selected once by the backend, then carried with capacity and shape metadata.
 enum class KPoolCacheLayout : int8_t { PACKED = 0, COMPRESSED_WITH_TAIL = 1 };
 

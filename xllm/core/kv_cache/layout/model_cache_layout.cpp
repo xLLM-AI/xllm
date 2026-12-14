@@ -20,6 +20,7 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/model/model_type.h"
 #include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
 #include "core/kv_cache/layout/kpool_cache_policy.h"
 #include "core/kv_cache/layout/kv_cache_layout_policy.h"
@@ -31,17 +32,6 @@ limitations under the License.
 
 namespace xllm {
 namespace {
-
-bool is_glm5_next_cache_model(const ModelArgs& args) {
-  return is_glm5_next_target_model_type(args.model_type()) ||
-         args.model_type() == "glm5_next_mtp";
-}
-
-bool supports_recurrent_partition(const ModelArgs& args) {
-  return args.model_type() == "qwen3_next" ||
-         is_qwen3_5_target_model_type(args.model_type()) ||
-         is_glm5_next_cache_model(args);
-}
 
 CacheScalarType cache_scalar_type(torch::ScalarType dtype) {
   switch (dtype) {
@@ -69,11 +59,12 @@ std::optional<PagedCachePartition> make_paged_partition(
     const ModelArgs& model_args,
     const CacheLayoutOptions& options,
     const ModelCacheLayout& layout) {
-  if (is_deepseek_v4_family(model_args.model_type()) ||
-      (model_args.index_kpool_compress() &&
-       !is_glm5_next_cache_model(model_args)) ||
+  const auto& model_type = model_args.model_type();
+  if (is_deepseek_v4_family(model_type) ||
+      (model_args.index_kpool_compress() && !is_glm5_next_family(model_type) &&
+       model_type != "glm5_next_text") ||
       (has_linear_attention_layers(model_args) &&
-       !supports_recurrent_partition(model_args))) {
+       !supports_recurrent_partition(model_type))) {
     return std::nullopt;
   }
   const auto& layers = layout.full_layers();
@@ -323,7 +314,9 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
       enable_kpool_cache_(args.index_kpool_compress()),
       compress_ratios_(args.compress_ratios()),
       kv_source_layer_ids_(args.kv_source_layer_ids()),
-      budget_sliding_window_(args.sliding_window()) {
+      budget_sliding_window_(args.sliding_window()),
+      linear_ssm_checkpoint_stride_(
+          options.linear_ssm_checkpoint_stride.value_or(1)) {
   KVCacheConfig::validate_dtype(options.kv_cache_dtype);
   CHECK_GT(options.world_size, 0) << "world_size must be positive";
 #if defined(USE_NPU)
@@ -363,7 +356,8 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
       indexer_layers_.emplace_back(layer);
     }
   }
-  tensor_layout_context_.block_token_capacity = block_size_;
+  tensor_layout_context_.block_token_capacity =
+      std::max(block_size_, int64_t{0});
   tensor_layout_context_.kv_head_count =
       args.n_kv_heads().value_or(args.n_heads());
   tensor_layout_context_.index_head_count = args.index_n_heads();
@@ -409,8 +403,6 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
   if (geometry_only) {
     linear_conv_state_len_ = options.linear_conv_state_len.value_or(
         args.linear_conv_kernel_dim() - 1);
-    linear_ssm_checkpoint_stride_ =
-        options.linear_ssm_checkpoint_stride.value_or(1);
     kpool_tail_len_ = std::max<int64_t>(args.index_kpool(),
                                         options.kpool_tail_len.value_or(0));
     // Storage shapes historically resolve state heads from topology even when
@@ -484,7 +476,7 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
     return;
   }
   paged_partition_ = make_paged_partition(args, options, *this);
-  if (!supports_recurrent_partition(args)) {
+  if (!supports_recurrent_partition(args.model_type())) {
     return;
   }
   std::vector<CacheComponent> components;
@@ -658,18 +650,8 @@ void ModelCacheLayout::initialize_costs(const ModelArgs& args,
                            ? sizeof(float)
                            : 2 * sizeof(float) * n_local_kv_heads_;
   }
-  const bool qwen_target = is_qwen3_5_target_model_type(args.model_type());
-  // On A2/A3, Qwen GDN prefill uses the checkpoint stride to select BF16
-  // gate rounding. Match the mixed engine's layout on the Prefill peer.
-  const bool uses_speculative_layout =
-      options.num_speculative_tokens > 0 && !options.is_draft_engine &&
-      (options.instance_role == InstanceRole::PREFILL
-           ? qwen_target && Platform::is_npu() && !Platform::is_ascend950()
-           : qwen_target || is_glm5_next_target_model_type(args.model_type()));
-  const int64_t verify_tokens =
-      uses_speculative_layout ? options.num_speculative_tokens : 0;
-  linear_conv_state_len_ = args.linear_conv_kernel_dim() - 1 + verify_tokens;
-  linear_ssm_checkpoint_stride_ = verify_tokens + 1;
+  linear_conv_state_len_ =
+      args.linear_conv_kernel_dim() - 2 + linear_ssm_checkpoint_stride_;
   if (args.linear_num_value_heads() > 0) {
     conv_row_bytes_ =
         dtype_size *
@@ -745,32 +727,6 @@ int64_t ModelCacheLayout::grouped_block_bytes(
   const auto it = grouped_block_bytes_.find(key);
   CHECK(it != grouped_block_bytes_.end());
   return it->second;
-}
-
-ModelCacheLayout ModelCacheLayout::with_kpool_tail_len(
-    int64_t tail_tokens) const {
-  CHECK_GT(kpool_tail_slot_size_, 0);
-  CHECK_GT(tail_tokens, 0);
-  CHECK_LE(tail_tokens, std::numeric_limits<int32_t>::max());
-  ModelCacheLayout result = *this;
-  result.kpool_tail_len_ = tail_tokens;
-  result.kpool_tail_slot_size_ = 2 * static_cast<int64_t>(sizeof(uint16_t)) *
-                                 tail_tokens * index_head_dim_;
-  if (result.kpool_tail_state_shape_) {
-    (*result.kpool_tail_state_shape_)[1] = tail_tokens;
-  }
-  if (result.recurrent_partition_) {
-    const auto& partition = *result.recurrent_partition_;
-    RecurrentCachePartition updated(partition.id(),
-                                    partition.checkpoint_stride(),
-                                    partition.ssm_snapshots_per_slot(),
-                                    partition.enable_prefix_cache(),
-                                    partition.components(),
-                                    static_cast<int32_t>(tail_tokens));
-    result.recurrent_partition_ = std::move(updated);
-  }
-
-  return result;
 }
 
 }  // namespace xllm

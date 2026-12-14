@@ -192,12 +192,15 @@ bool SpeculativeWorkerImpl::allocate_kv_cache(
   return impl_->allocate_kv_cache(kv_cache_shape);
 }
 
-#if defined(USE_NPU)
 bool SpeculativeWorkerImpl::allocate_kv_cache_with_transfer(
     const KVCacheShape& kv_cache_shape) {
+#if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
+  if (kv_transfer_) {
+    return impl_->allocate_kv_cache_with_transfer(kv_transfer_, kv_cache_shape);
+  }
+#endif
   return impl_->allocate_kv_cache_with_transfer(kv_cache_shape);
 }
-#endif
 
 std::shared_ptr<const JsonObjectGrammar>
 SpeculativeWorkerImpl::ensure_json_object_grammar(bool reasoning_enabled) {

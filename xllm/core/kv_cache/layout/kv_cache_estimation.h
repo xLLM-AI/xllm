@@ -74,7 +74,7 @@ struct KVCacheEstimateOptions {
   int64_t max_tokens_per_chunk_for_prefill = 0;
   int64_t max_linear_state_cache_slots = 0;
   int64_t linear_state_cache_block_limit = 0;
-  bool is_draft_engine = false;
+  std::optional<int64_t> linear_ssm_checkpoint_stride_;
   bool enable_prefix_cache = false;
   bool enable_shared_kv_cache = false;
   int32_t layerwise_split_size = 1;
@@ -137,26 +137,11 @@ KVCacheCapacity estimate_kv_cache_capacity(
     const ModelArgs& model_args,
     const KVCacheEstimateOptions& options);
 
-// Co-located full-attention KPool target and draft share one cache budget.
-// The draft inherits the target's request slots and verify window; each
-// capacity keeps its own model's layer counts and page costs.
-struct SharedKPoolPlan {
-  KVCacheCapacity target;
-  KVCacheCapacity draft;
-};
-
-SharedKPoolPlan plan_shared_kpool(KVCacheCapacity target_cap,
-                                  KVCacheCapacity draft_cap,
+KVCacheCapacity plan_shared_kpool(KVCacheCapacity target_cap,
+                                  const KVCacheCapacity& draft_cap,
                                   const ModelArgs& draft_args);
 
-// Target Full/GDN and the co-located Full-only draft share one physical arena
-// and the same final Full pages. The draft capacity owns no separate storage.
-struct SharedStaticKVCachePlan {
-  KVCacheCapacity target;
-  KVCacheCapacity draft;
-};
-
-SharedStaticKVCachePlan plan_shared_static_kv_cache(KVCacheCapacity target_cap,
-                                                    KVCacheCapacity draft_cap);
+KVCacheCapacity plan_shared_static_kv_cache(KVCacheCapacity target_cap,
+                                            const KVCacheCapacity& draft_cap);
 
 }  // namespace xllm

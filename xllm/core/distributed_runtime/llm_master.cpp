@@ -100,9 +100,7 @@ LLMMaster::LLMMaster(const Options& options)
 
   runtime::Options engine_options = create_runtime_options(options_, devices_);
 
-  if (!use_speculative_engine) {
-    llm_engine_ = std::make_unique<LLMEngine>(engine_options);
-  } else {
+  if (use_speculative_engine) {
     engine_options.draft_model_path(options_.draft_model_path())
         .num_speculative_tokens(options_.num_speculative_tokens())
         .speculative_algorithm(options_.speculative_algorithm())
@@ -112,8 +110,13 @@ LLMMaster::LLMMaster(const Options& options)
             options_.speculative_suffix_cache_max_depth())
         .speculative_suffix_max_cached_requests(
             options_.speculative_suffix_max_cached_requests());
+  }
+  if (use_speculative_engine && !SpeculativeConfig::is_suffix_algorithm(
+                                    options_.speculative_algorithm())) {
     speculative_engine_ =
         std::make_unique<SpeculativeEngineBase<LLMEngine>>(engine_options);
+  } else {
+    llm_engine_ = std::make_unique<LLMEngine>(engine_options);
   }
   distributed_worker_manager_ = dispatch_engine(
       [](auto* engine) { return engine->get_distributed_worker_manager(); },
@@ -145,11 +148,13 @@ LLMMaster::LLMMaster(const Options& options)
         return model_residency_coordinator_->initialize_model(
             model_loader, num_layers, dp_size, tp_size, master_status);
       };
-  auto initialize_engine = [this, &prepare_model, &engine_options](
-                               auto* engine) {
+  auto initialize_engine = [this,
+                            &prepare_model,
+                            &engine_options,
+                            use_speculative_engine](auto* engine) {
     CHECK(
         engine->init(master_status_, prepare_model, kv_transfer_coordinator_));
-    if (llm_engine_ != nullptr) {
+    if (!use_speculative_engine) {
       CHECK(
           model_residency_coordinator_->finish_initialization(master_status_));
     }
@@ -225,16 +230,18 @@ LLMMaster::LLMMaster(const Options& options)
       .server_idx(options_.server_idx());
   PDServiceOptions response_options =
       make_pd_service_options(options_, model_args_);
-  auto create_scheduler =
-      [this, &scheduler_options, &response_options](auto* engine) {
-        scheduler_ = create_continuous_scheduler(
-            engine,
-            scheduler_options,
-            distributed_worker_manager_,
-            llm_engine_ != nullptr ? model_residency_coordinator_ : nullptr,
-            kv_transfer_coordinator_,
-            std::move(response_options));
-      };
+  auto create_scheduler = [this,
+                           &scheduler_options,
+                           &response_options,
+                           use_speculative_engine](auto* engine) {
+    scheduler_ = create_continuous_scheduler(
+        engine,
+        scheduler_options,
+        distributed_worker_manager_,
+        use_speculative_engine ? nullptr : model_residency_coordinator_,
+        kv_transfer_coordinator_,
+        std::move(response_options));
+  };
   dispatch_engine(
       create_scheduler, llm_engine_.get(), speculative_engine_.get());
 
@@ -552,7 +559,7 @@ std::vector<bool> LLMMaster::handle_rpc_responses(
 }
 
 bool LLMMaster::sleep() {
-  if (llm_engine_ == nullptr) {
+  if (options_.num_speculative_tokens() > 0) {
     LOG(ERROR) << "Sleep is not supported for speculative engines.";
     return false;
   }
@@ -565,7 +572,7 @@ bool LLMMaster::requires_wakeup() const {
 }
 
 bool LLMMaster::wakeup(const WakeupOptions& options) {
-  if (llm_engine_ == nullptr) {
+  if (options_.num_speculative_tokens() > 0) {
     LOG(ERROR) << "Wakeup is not supported for speculative engines.";
     return false;
   }

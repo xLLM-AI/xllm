@@ -26,8 +26,11 @@ limitations under the License.
 #include "common/macros.h"
 #include "common/types.h"
 #include "core/framework/eplb/eplb_options.h"
+#include "core/kv_cache/layout/cache_layout_types.h"
 
 namespace xllm {
+
+class ModelArgs;
 
 struct ParallelArgs;
 
@@ -94,6 +97,11 @@ class Options {
   PROPERTY(bool, enable_mtp_draft_body_tp1) = false;
 
   PROPERTY(bool, is_draft_engine) = false;
+
+  CacheNamespace cache_namespace() const;
+  Options& cache_namespace(CacheNamespace cache_namespace);
+  void validate_shared_python_kv_cache(const ModelArgs& args) const;
+  int64_t effective_kv_cache_tp_size(int64_t tp_size) const;
 
   PROPERTY(EplbControllerConfig, eplb_controller_config);
 

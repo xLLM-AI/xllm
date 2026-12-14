@@ -49,6 +49,10 @@ class DistributedWorkerManager final {
     return worker_clients_;
   }
 
+  bool init_model(const std::string& model_path,
+                  int32_t random_seed,
+                  MasterStatus master_status) const;
+
   void connect_global_kv_store(KVCacheManager& manager,
                                const runtime::Options& options) const;
 

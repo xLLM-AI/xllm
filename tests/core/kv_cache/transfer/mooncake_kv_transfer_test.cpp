@@ -221,10 +221,6 @@ class RecordingMooncakeTransferEngine final : public MooncakeKVTransferEngine {
     return move_memory_regions(remote_addr, regions, opcode);
   }
 
-  bool has_reshard_plan(const std::string& remote_addr) const override {
-    return planned_addrs.find(remote_addr) != planned_addrs.end();
-  }
-
   bool fetch_cache_layout(uint64_t cluster_id,
                           const std::string& remote_addr,
                           WorkerCacheLayoutManifest* manifest) override {
@@ -303,7 +299,6 @@ class RecordingMooncakeTransferEngine final : public MooncakeKVTransferEngine {
   WorkerCacheLayoutManifest virtual_offset_manifest;
   std::vector<VirtualKVCacheLayerGlobalOffsets> virtual_layer_offsets;
   std::vector<VirtualOffsetQuery> virtual_offset_queries;
-  std::unordered_set<std::string> planned_addrs;
   std::unordered_map<std::string, WorkerCacheLayoutManifest> remote_layouts;
   size_t fetch_cache_layout_calls = 0;
   std::string failed_peer;
@@ -412,9 +407,9 @@ void register_vmm_transfer_cache(MooncakeVmmKVTransfer& transfer) {
 TEST(MooncakeVmmKVTransferTest, EachAdapterReceivesBufferMetadataAndLease) {
   auto shared_state = std::make_shared<SharedTransferMemoryState>();
   MooncakeVmmKVTransfer first_transfer(
-      /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
+      /*model_id=*/"glm-test",
       std::make_unique<RecordingVmmKVTransferProvider>(shared_state));
   auto first_engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
@@ -436,9 +431,9 @@ TEST(MooncakeVmmKVTransferTest, EachAdapterReceivesBufferMetadataAndLease) {
   EXPECT_EQ(first_engine_ptr->registered_lifetimes[0], shared_state);
 
   MooncakeVmmKVTransfer second_transfer(
-      /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
+      /*model_id=*/"glm-test",
       std::make_unique<RecordingVmmKVTransferProvider>(shared_state));
   auto second_engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
@@ -463,9 +458,9 @@ TEST(MooncakeVmmKVTransferDeathTest,
   auto state = std::make_shared<SharedTransferMemoryState>();
   state->fully_resident = false;
   MooncakeVmmKVTransfer transfer(
-      /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
+      /*model_id=*/"glm-test",
       std::make_unique<RecordingVmmKVTransferProvider>(state));
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
@@ -489,16 +484,15 @@ TEST(MooncakeVmmKVTransferTest,
   state->page_size = kPageSize;
   state->backing.resize(8 * kPageSize);
   MooncakeVmmKVTransfer transfer(
-      /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
+      /*model_id=*/"glm-test",
       std::make_unique<RecordingVmmKVTransferProvider>(state));
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
   RecordingMooncakeTransferEngine* engine_observer = engine.get();
   transfer.mooncake_te_ = std::move(engine);
   transfer.addr_ = "virtual-mla";
-  transfer.set_model_id("glm-test");
 
   ModelArgs model_args;
   model_args.model_type("glm_moe_dsa")
@@ -534,9 +528,7 @@ TEST(MooncakeVmmKVTransferTest,
       make_args(/*rank=*/1,
                 /*world_size=*/2,
                 /*dp_size=*/1),
-      transfer_model_layout(model_args, kBlockTokens),
-      kBlockTokens,
-      /*is_spec_draft=*/false);
+      transfer_model_layout(model_args, kBlockTokens));
 
   transfer.register_kv_cache(caches, shape, torch::kBFloat16);
 
@@ -628,15 +620,14 @@ class MooncakeVirtualKVCachePullTest : public testing::Test {
     state_->page_size = kPageBytes;
     state_->backing.resize(10 * kPageBytes);
     transfer_ = std::make_unique<MooncakeVmmKVTransfer>(
-        /*device_id=*/0,
         /*listen_port=*/0,
         torch::Device(torch::kCPU),
+        /*model_id=*/"glm-pull",
         std::make_unique<RecordingVmmKVTransferProvider>(state_));
     auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
         /*listen_port=*/0, torch::Device(torch::kCPU));
     engine_ = engine.get();
     transfer_->mooncake_te_ = std::move(engine);
-    transfer_->set_model_id("glm-pull");
     transfer_->addr_ = "destination";
 
     ModelArgs model_args;
@@ -673,9 +664,7 @@ class MooncakeVirtualKVCachePullTest : public testing::Test {
         make_args(/*rank=*/1,
                   /*world_size=*/2,
                   /*dp_size=*/1),
-        transfer_model_layout(model_args, kBlockTokens),
-        kBlockTokens,
-        /*is_spec_draft=*/false);
+        transfer_model_layout(model_args, kBlockTokens));
     transfer_->register_kv_cache(caches, shape, torch::kBFloat16);
 
     mapping_.group_id = cache_group_id(BlockType::KV);
@@ -849,15 +838,6 @@ TEST_F(MooncakeVirtualKVCachePullTest,
   }
 }
 
-TEST_F(MooncakeVirtualKVCachePullTest,
-       MissingModelIdentityRejectsBeforeRemoteQuery) {
-  transfer_->set_model_id("");
-  EXPECT_FALSE(pull());
-  EXPECT_TRUE(engine_->virtual_offset_queries.empty());
-  EXPECT_TRUE(state_->offset_queries.empty());
-  expect_no_move();
-}
-
 #if defined(USE_NPU)
 TEST(MooncakeVmmKVTransferTest,
      FactoryRejectsVirtualMemoryWithoutModelIdentity) {
@@ -866,7 +846,6 @@ TEST(MooncakeVmmKVTransferTest,
   EXPECT_EQ(KVTransferFactory::create(
                 /*transfer_listen_port=*/0,
                 device,
-                /*model_type=*/"glm_moe_dsa",
                 /*model_id=*/"",
                 std::make_unique<RecordingVmmKVTransferProvider>(state)),
             nullptr);
@@ -1555,20 +1534,20 @@ TEST(MooncakeVmmKVTransferTest, PushUsesIndependentLocalAndRemoteRoleOffsets) {
   auto state = std::make_shared<SharedTransferMemoryState>();
   state->role_offsets = {{3, {16, 80, 128}}, {4, {32, 96, 160}}};
   MooncakeVmmKVTransfer transfer(
-      /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
+      /*model_id=*/"glm-test",
       std::make_unique<RecordingVmmKVTransferProvider>(state));
-  transfer.set_model_id("glm-test");
   KVTransferMapping mapping;
   mapping.group_id = cache_group_id(BlockType::KV);
   mapping.local_ids = {3, 4};
   mapping.remote_ids = {21, 22};
   VirtualKVCacheLayerGlobalOffsets destination{
       {1000, 2000}, {3000, 4000}, {5000, 6000}};
+  constexpr int64_t kLayerId = 7;
   std::vector<ExplicitResourceMapping> mappings;
-  ASSERT_TRUE(
-      transfer.build_explicit_mappings(mapping, destination, 7, &mappings));
+  ASSERT_TRUE(transfer.build_explicit_mappings(
+      mapping, destination, kLayerId, mappings));
   ASSERT_EQ(mappings.size(), 3U);
   EXPECT_EQ(mappings[0].role, static_cast<int32_t>(KVCacheTensorRole::KEY));
   EXPECT_EQ(mappings[0].local_offsets, (std::vector<uint64_t>{16, 32}));
@@ -1585,7 +1564,7 @@ TEST(MooncakeVmmKVTransferTest, PushUsesIndependentLocalAndRemoteRoleOffsets) {
   ASSERT_EQ(state->offset_queries.size(), 2U);
   for (const auto& query : state->offset_queries) {
     EXPECT_EQ(query.model_id, "glm-test");
-    EXPECT_EQ(query.layer_id, 7);
+    EXPECT_EQ(query.layer_id, kLayerId);
   }
 }
 
@@ -1594,41 +1573,42 @@ TEST(MooncakeVmmKVTransferTest,
   auto state = std::make_shared<SharedTransferMemoryState>();
   state->role_offsets = {{3, {16, 80, std::nullopt}}};
   MooncakeVmmKVTransfer transfer(
-      /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
+      /*model_id=*/"glm-test",
       std::make_unique<RecordingVmmKVTransferProvider>(state));
   KVTransferMapping mapping;
   mapping.group_id = cache_group_id(BlockType::KV);
   mapping.local_ids = {3};
   mapping.remote_ids = {21};
   VirtualKVCacheLayerGlobalOffsets destination{{1000}, {2000}, {}};
+  constexpr int64_t kLayerId = 1;
   std::vector<ExplicitResourceMapping> mappings;
-  ASSERT_TRUE(
-      transfer.build_explicit_mappings(mapping, destination, 1, &mappings));
+  ASSERT_TRUE(transfer.build_explicit_mappings(
+      mapping, destination, kLayerId, mappings));
   EXPECT_EQ(mappings.size(), 2U);
   destination.index_offsets = {3000};
-  EXPECT_FALSE(
-      transfer.build_explicit_mappings(mapping, destination, 1, &mappings));
+  EXPECT_FALSE(transfer.build_explicit_mappings(
+      mapping, destination, kLayerId, mappings));
   state->role_offsets[3].index_offset = 128;
   destination.index_offsets.clear();
-  EXPECT_FALSE(
-      transfer.build_explicit_mappings(mapping, destination, 1, &mappings));
+  EXPECT_FALSE(transfer.build_explicit_mappings(
+      mapping, destination, kLayerId, mappings));
   destination.index_offsets = {3000, 4000};
-  EXPECT_FALSE(
-      transfer.build_explicit_mappings(mapping, destination, 1, &mappings));
+  EXPECT_FALSE(transfer.build_explicit_mappings(
+      mapping, destination, kLayerId, mappings));
   destination.index_offsets = {3000};
   state->role_offsets.clear();
-  EXPECT_FALSE(
-      transfer.build_explicit_mappings(mapping, destination, 1, &mappings));
+  EXPECT_FALSE(transfer.build_explicit_mappings(
+      mapping, destination, kLayerId, mappings));
 }
 
 TEST(MooncakeVmmKVTransferTest, MergePreservesSparseIndexOffsets) {
   auto state = std::make_shared<SharedTransferMemoryState>();
   MooncakeVmmKVTransfer transfer(
-      /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
+      /*model_id=*/"glm-test",
       std::make_unique<RecordingVmmKVTransferProvider>(state));
   TransferKVInfo first = make_info(1, 1, 0);
   first.dst_virtual_kv_cache_layer_global_offsets = {
@@ -1668,9 +1648,9 @@ TEST(MooncakeVmmKVTransferTest, KvSplitFiltersAllRoleOffsetsWithRemoteIds) {
 TEST(MooncakeVmmKVTransferTest, MergeAllowsEmptyKvSplitOffsets) {
   auto state = std::make_shared<SharedTransferMemoryState>();
   MooncakeVmmKVTransfer transfer(
-      /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
+      /*model_id=*/"glm-test",
       std::make_unique<RecordingVmmKVTransferProvider>(state));
   TransferKVInfo first = make_info(1, 1, 0);
   first.dst_virtual_kv_cache_layer_global_offsets = {
@@ -1702,9 +1682,9 @@ TEST(MooncakeVmmKVTransferTest,
      MergeAllowsAuxiliaryOnlyInfoWithEmptyKvOffsets) {
   auto state = std::make_shared<SharedTransferMemoryState>();
   MooncakeVmmKVTransfer transfer(
-      /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
+      /*model_id=*/"glm-test",
       std::make_unique<RecordingVmmKVTransferProvider>(state));
 
   TransferKVInfo auxiliary_only = make_info(1, 1, 0);
@@ -1757,9 +1737,9 @@ TEST(MooncakeVmmKVTransferTest, MergeRejectsMalformedVirtualKvCacheOffsets) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   auto state = std::make_shared<SharedTransferMemoryState>();
   MooncakeVmmKVTransfer transfer(
-      /*device_id=*/0,
       /*listen_port=*/0,
       torch::Device(torch::kCPU),
+      /*model_id=*/"glm-test",
       std::make_unique<RecordingVmmKVTransferProvider>(state));
 
   const auto expect_rejected =
@@ -1974,38 +1954,10 @@ TEST(MooncakeKVTransferEngineTest, LinkFailureRollsBackAttemptedPcpSources) {
 }
 
 TEST(MooncakeKVTransferDefaultTest,
-     MergeIncludesActiveAndPlanOnlyDestinations) {
-  auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
-      /*listen_port=*/0, torch::Device(torch::kCPU));
-  engine->planned_addrs = {"addr_1", "addr_3"};
-  MooncakeKVTransferDefault transfer(/*device_id=*/0,
-                                     /*listen_port=*/0,
-                                     torch::Device(torch::kCPU),
-                                     /*model_type=*/"test",
-                                     std::move(engine));
-  const TransferKVInfo info = make_info(/*dst_dp_size=*/1,
-                                        /*dst_tp_size=*/4,
-                                        /*dst_dp_rank=*/0);
-  std::unordered_map<std::string, KVTransfer::KVCacheInfo> merged_kv_infos;
-
-  transfer.merge_kv_blocks(merged_kv_infos, {info});
-
-  ASSERT_EQ(merged_kv_infos.size(), 4U);
-  EXPECT_NE(merged_kv_infos.find("100_addr_0"), merged_kv_infos.end());
-  EXPECT_NE(merged_kv_infos.find("101_addr_1"), merged_kv_infos.end());
-  EXPECT_NE(merged_kv_infos.find("102_addr_2"), merged_kv_infos.end());
-  EXPECT_NE(merged_kv_infos.find("103_addr_3"), merged_kv_infos.end());
-}
-
-TEST(MooncakeKVTransferDefaultTest,
      MissingNegotiationSurfacesEveryDestinationToPush) {
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
-  MooncakeKVTransferDefault transfer(/*device_id=*/0,
-                                     /*listen_port=*/0,
-                                     torch::Device(torch::kCPU),
-                                     /*model_type=*/"test",
-                                     std::move(engine));
+  MooncakeKVTransferDefault transfer(std::move(engine));
   const TransferKVInfo info = make_info(/*dst_dp_size=*/1,
                                         /*dst_tp_size=*/4,
                                         /*dst_dp_rank=*/0);
@@ -2192,7 +2144,8 @@ NpuMixedTransferCaches register_npu_mixed_transfer_caches(
   ModelArgs model_args;
   model_args.model_type("test").n_layers(2).n_heads(1).head_dim(512);
   transfer.configure_cache_layout(
-      make_args(0, 1, 1), transfer_model_layout(model_args, 1024), 1024, false);
+      make_args(/*rank=*/0, /*world_size=*/1, /*dp_size=*/1),
+      transfer_model_layout(model_args, /*block_tokens=*/1024));
   transfer.register_kv_cache(tensors.caches, KVCacheShape(), torch::kBFloat16);
   return tensors;
 }
@@ -2248,15 +2201,14 @@ int run_npu_round_trip_peer(int command_fd,
   remote_device.set_device();
   remote_device.init_device_context();
   const torch::Device remote_torch_device = remote_device.unwrap();
-  MooncakeKVTransferDefault remote_transfer(device_index,
-                                            listen_port,
-                                            remote_torch_device,
-                                            /*model_type=*/"test");
-  remote_transfer.initialize(device_index);
+  MooncakeKVTransferDefault remote_transfer(
+      std::make_unique<MooncakeKVTransferEngine>(listen_port,
+                                                 remote_torch_device));
+  remote_transfer.initialize();
   NpuMixedTransferCaches remote_caches =
       register_npu_mixed_transfer_caches(remote_transfer, remote_torch_device);
 
-  const auto& layers = remote_transfer.main_layout_.layers;
+  const auto& layers = remote_transfer.main_layout_;
   const bool layout_matches =
       layers.size() == 2 && layers[0].size() == 2 && layers[1].size() == 4 &&
       layers[0][0].role == KVCacheTensorRole::CONV &&
@@ -2454,14 +2406,12 @@ TEST(MooncakeKVTransferServiceTest, CachePeerTransitionsAreIdempotent) {
   WorkerCacheLayoutManifest mismatched = destination;
   mismatched.incarnation_id = "new-destination";
   EXPECT_TRUE(core.set_cache_peer(mismatched, CachePeerMode::ABSENT).ok());
-  EXPECT_TRUE(core.has_reshard_plan(destination.addr));
 
   WorkerCacheLayoutManifest updated_local = local;
   updated_local.layout_generation = 2;
   EXPECT_FALSE(core.set_local_cache_layout(updated_local).ok());
 
   EXPECT_TRUE(core.set_cache_peer(destination, CachePeerMode::ABSENT).ok());
-  EXPECT_FALSE(core.has_reshard_plan(destination.addr));
   EXPECT_TRUE(core.set_local_cache_layout(updated_local).ok());
 }
 
@@ -2474,7 +2424,6 @@ TEST(MooncakeKVTransferServiceTest, ActiveSessionFailureDoesNotPublishPeer) {
       make_peer_manifest("unreachable", "active-failure-destination", 1);
 
   EXPECT_FALSE(core.set_cache_peer(destination, CachePeerMode::ACTIVE).ok());
-  EXPECT_FALSE(core.has_reshard_plan(destination.addr));
 
   MooncakeKVTransferEngine transfer(/*listen_port=*/0,
                                     torch::Device(torch::kCPU));
@@ -2504,11 +2453,7 @@ TEST(MooncakeKVTransferDefaultTest,
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
   RecordingMooncakeTransferEngine* engine_observer = engine.get();
-  MooncakeKVTransferDefault transfer(/*device_id=*/0,
-                                     /*listen_port=*/0,
-                                     torch::Device(torch::kCPU),
-                                     /*model_type=*/"test",
-                                     std::move(engine));
+  MooncakeKVTransferDefault transfer(std::move(engine));
   std::vector<KVCache> caches;
   caches.emplace_back(
       KVCacheTensors{torch::zeros({4, 2}), torch::zeros({4, 2})});
@@ -2548,11 +2493,7 @@ TEST(MooncakeKVTransferDefaultTest,
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
   RecordingMooncakeTransferEngine* engine_observer = engine.get();
-  MooncakeKVTransferDefault transfer(/*device_id=*/0,
-                                     /*listen_port=*/0,
-                                     torch::Device(torch::kCPU),
-                                     /*model_type=*/"qwen3_5",
-                                     std::move(engine));
+  MooncakeKVTransferDefault transfer(std::move(engine));
   transfer.addr_ = "local";
   ModelArgs model_args;
   model_args.model_type("qwen3_5")
@@ -2566,9 +2507,7 @@ TEST(MooncakeKVTransferDefaultTest,
       make_args(/*rank=*/0,
                 /*world_size=*/1,
                 /*dp_size=*/1),
-      transfer_model_layout(model_args, /*block_token_capacity=*/0),
-      /*block_token_capacity=*/0,
-      /*is_spec_draft=*/false);
+      transfer_model_layout(model_args, /*block_token_capacity=*/0));
 
   proto::KVCacheShape proto_shape;
   for (int64_t dim : {2, 1, 6}) {
@@ -2611,11 +2550,7 @@ TEST(MooncakeKVTransferDefaultTest, RegistersCompressedIndexAndKpoolTail) {
     auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
         /*listen_port=*/0, torch::Device(torch::kCPU));
     RecordingMooncakeTransferEngine* engine_observer = engine.get();
-    MooncakeKVTransferDefault transfer(/*device_id=*/0,
-                                       /*listen_port=*/0,
-                                       torch::Device(torch::kCPU),
-                                       /*model_type=*/"glm5",
-                                       std::move(engine));
+    MooncakeKVTransferDefault transfer(std::move(engine));
     transfer.addr_ = "local";
     ModelArgs args;
     args.n_layers(1)
@@ -2645,9 +2580,7 @@ TEST(MooncakeKVTransferDefaultTest, RegistersCompressedIndexAndKpoolTail) {
         make_args(/*rank=*/0,
                   /*world_size=*/1,
                   /*dp_size=*/1),
-        transfer_model_layout(args, /*block_token_capacity=*/16),
-        /*block_token_capacity=*/16,
-        /*is_spec_draft=*/false);
+        transfer_model_layout(args, /*block_token_capacity=*/16));
     transfer.register_kv_cache(caches, shape, torch::kBFloat16);
 
     const auto& manifests = transfer.local_cache_layout_.tensors;
@@ -2696,11 +2629,7 @@ TEST(MooncakeKVTransferDefaultTest, RegistersCompressedIndexAndKpoolTail) {
 TEST(MooncakeKVTransferDefaultTest, RegistersTp1SpecDraftBesideTp2MainCache) {
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
-  MooncakeKVTransferDefault transfer(/*device_id=*/0,
-                                     /*listen_port=*/0,
-                                     torch::Device(torch::kCPU),
-                                     /*model_type=*/"qwen3_5",
-                                     std::move(engine));
+  MooncakeKVTransferDefault transfer(std::move(engine));
   transfer.addr_ = "local-draft-body-tp1";
   ModelArgs model_args;
   model_args.model_type("qwen3_5")
@@ -2715,9 +2644,7 @@ TEST(MooncakeKVTransferDefaultTest, RegistersTp1SpecDraftBesideTp2MainCache) {
       make_args(/*rank=*/0,
                 /*world_size=*/2,
                 /*dp_size=*/1),
-      transfer_model_layout(model_args, /*block_token_capacity=*/3),
-      /*block_token_capacity=*/3,
-      /*is_spec_draft=*/false);
+      transfer_model_layout(model_args, /*block_token_capacity=*/3));
   const KVCacheShape main_shape(cache_capacity, model_args, /*world_size=*/2);
   std::vector<KVCache> main_caches;
   main_caches.emplace_back(
@@ -2729,15 +2656,16 @@ TEST(MooncakeKVTransferDefaultTest, RegistersTp1SpecDraftBesideTp2MainCache) {
       make_args(/*rank=*/0,
                 /*world_size=*/1,
                 /*dp_size=*/1),
-      transfer_model_layout(model_args, /*block_token_capacity=*/3),
-      /*block_token_capacity=*/3,
-      /*is_spec_draft=*/true);
+      transfer_model_layout(model_args, /*block_token_capacity=*/3));
   const KVCacheShape draft_shape(cache_capacity, model_args, /*world_size=*/1);
   std::vector<KVCache> draft_caches;
   draft_caches.emplace_back(
       KVCacheTensors{torch::zeros(draft_shape.key_cache_shape()),
                      torch::zeros(draft_shape.value_cache_shape())});
-  transfer.register_kv_cache_spec(draft_caches, draft_shape, torch::kFloat32);
+  transfer.register_kv_cache(draft_caches,
+                             draft_shape,
+                             /*dtype=*/torch::kFloat32,
+                             /*cache_namespace=*/CacheNamespace::SPEC_DRAFT);
 
   EXPECT_EQ(transfer.local_cache_layout_.coordinates.tp_size, 2);
   ASSERT_EQ(transfer.local_cache_layout_.tensors.size(), 4U);
@@ -2754,11 +2682,7 @@ TEST(MooncakeKVTransferDefaultTest, GroupedPullUsesSwaAndCompressedMappings) {
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
   RecordingMooncakeTransferEngine* engine_observer = engine.get();
-  MooncakeKVTransferDefault transfer(/*device_id=*/0,
-                                     /*listen_port=*/0,
-                                     torch::Device(torch::kCPU),
-                                     /*model_type=*/"deepseek_v4",
-                                     std::move(engine));
+  MooncakeKVTransferDefault transfer(std::move(engine));
   DeepSeekV4KVCacheTensors tensors;
   tensors.key_cache = torch::zeros({4, 2});
   tensors.swa_cache = torch::zeros({4, 3});
@@ -2792,11 +2716,7 @@ TEST(MooncakeKVTransferDefaultTest, PullCoversMainAndSpecLayoutsInOneRead) {
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
   RecordingMooncakeTransferEngine* engine_observer = engine.get();
-  MooncakeKVTransferDefault transfer(/*device_id=*/0,
-                                     /*listen_port=*/0,
-                                     torch::Device(torch::kCPU),
-                                     /*model_type=*/"test",
-                                     std::move(engine));
+  MooncakeKVTransferDefault transfer(std::move(engine));
   std::vector<KVCache> main_caches;
   main_caches.emplace_back(
       KVCacheTensors{torch::zeros({4, 2}), torch::zeros({4, 2})});
@@ -2804,7 +2724,10 @@ TEST(MooncakeKVTransferDefaultTest, PullCoversMainAndSpecLayoutsInOneRead) {
   spec_caches.emplace_back(LinearAttentionKVCacheTensors{torch::zeros({1, 3}),
                                                          torch::zeros({1, 5})});
   transfer.register_kv_cache(main_caches, KVCacheShape(), torch::kFloat32);
-  transfer.register_kv_cache_spec(spec_caches, KVCacheShape(), torch::kFloat32);
+  transfer.register_kv_cache(spec_caches,
+                             KVCacheShape(),
+                             /*dtype=*/torch::kFloat32,
+                             /*cache_namespace=*/CacheNamespace::SPEC_DRAFT);
 
   KVTransferMapping kv_mapping;
   kv_mapping.group_id = cache_group_id(BlockType::KV);
@@ -2831,11 +2754,7 @@ TEST(MooncakeKVTransferDefaultTest, PullRejectsInvalidMappings) {
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
   RecordingMooncakeTransferEngine* engine_observer = engine.get();
-  MooncakeKVTransferDefault transfer(/*device_id=*/0,
-                                     /*listen_port=*/0,
-                                     torch::Device(torch::kCPU),
-                                     /*model_type=*/"test",
-                                     std::move(engine));
+  MooncakeKVTransferDefault transfer(std::move(engine));
   std::vector<KVCache> caches;
   caches.emplace_back(
       KVCacheTensors{torch::zeros({4, 2}), torch::zeros({4, 2})});
@@ -2869,11 +2788,7 @@ TEST(MooncakeKVTransferDefaultTest, PushRejectsDuplicateMappingsBeforeMerge) {
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
   RecordingMooncakeTransferEngine* engine_observer = engine.get();
-  MooncakeKVTransferDefault transfer(/*device_id=*/0,
-                                     /*listen_port=*/0,
-                                     torch::Device(torch::kCPU),
-                                     /*model_type=*/"test",
-                                     std::move(engine));
+  MooncakeKVTransferDefault transfer(std::move(engine));
   std::vector<KVCache> caches;
   caches.emplace_back(
       KVCacheTensors{torch::zeros({4, 2}), torch::zeros({4, 2})});
@@ -2889,8 +2804,10 @@ TEST(MooncakeKVTransferDefaultTest, PushRejectsDuplicateMappingsBeforeMerge) {
   std::shared_ptr<KVPushSynchronizerImpl> synchronizer;
 
   folly::SemiFuture<std::vector<std::string>> future =
-      transfer.push_kv_blocks_async(
-          {info}, parallel_args, synchronizer, /*is_spec_draft=*/false);
+      transfer.push_kv_blocks_async({info},
+                                    parallel_args,
+                                    synchronizer,
+                                    /*cache_namespace=*/CacheNamespace::MAIN);
   const std::vector<std::string> results = std::move(future).get();
   EXPECT_EQ(results, (std::vector<std::string>{"req"}));
   EXPECT_TRUE(engine_observer->move_calls.empty());
@@ -2954,11 +2871,7 @@ TEST(MooncakeKVTransferDefaultTest,
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
   RecordingMooncakeTransferEngine* engine_observer = engine.get();
-  MooncakeKVTransferDefault transfer(/*device_id=*/0,
-                                     /*listen_port=*/0,
-                                     torch::Device(torch::kCPU),
-                                     /*model_type=*/"test",
-                                     std::move(engine));
+  MooncakeKVTransferDefault transfer(std::move(engine));
   std::vector<KVCache> caches;
   caches.emplace_back(
       KVCacheTensors{torch::zeros({4, 2}), torch::zeros({4, 2})});
@@ -2975,8 +2888,10 @@ TEST(MooncakeKVTransferDefaultTest,
   std::shared_ptr<KVPushSynchronizerImpl> synchronizer;
 
   folly::SemiFuture<std::vector<std::string>> future =
-      transfer.push_kv_blocks_async(
-          {info}, parallel_args, synchronizer, /*is_spec_draft=*/false);
+      transfer.push_kv_blocks_async({info},
+                                    parallel_args,
+                                    synchronizer,
+                                    /*cache_namespace=*/CacheNamespace::MAIN);
   const std::vector<std::string> results = std::move(future).get();
   EXPECT_EQ(results, (std::vector<std::string>{"req"}));
   EXPECT_TRUE(engine_observer->move_calls.empty());
@@ -2987,11 +2902,7 @@ TEST(MooncakeKVTransferDefaultTest,
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
   RecordingMooncakeTransferEngine* engine_observer = engine.get();
-  MooncakeKVTransferDefault transfer(/*device_id=*/0,
-                                     /*listen_port=*/0,
-                                     torch::Device(torch::kCPU),
-                                     /*model_type=*/"test",
-                                     std::move(engine));
+  MooncakeKVTransferDefault transfer(std::move(engine));
   std::vector<KVCache> caches;
   caches.emplace_back(
       KVCacheTensors{torch::zeros({4, 2}), torch::zeros({4, 2})});
@@ -3008,8 +2919,10 @@ TEST(MooncakeKVTransferDefaultTest,
   std::shared_ptr<KVPushSynchronizerImpl> synchronizer;
 
   folly::SemiFuture<std::vector<std::string>> future =
-      transfer.push_kv_blocks_async(
-          {info}, parallel_args, synchronizer, /*is_spec_draft=*/false);
+      transfer.push_kv_blocks_async({info},
+                                    parallel_args,
+                                    synchronizer,
+                                    /*cache_namespace=*/CacheNamespace::MAIN);
   const std::vector<std::string> results = std::move(future).get();
   EXPECT_EQ(results, (std::vector<std::string>{"req"}));
   EXPECT_TRUE(engine_observer->move_calls.empty());
@@ -3145,33 +3058,19 @@ TEST(MooncakeKVTransferDefaultTest, NpuLinearIndexerScalePushAndPullRoundTrip) {
   local_device.init_device_context();
   const torch::Device local_torch_device = local_device.unwrap();
   MooncakeKVTransferDefault local_transfer(
-      /*device_id=*/0,
-      static_cast<uint16_t>(local_listen_port),
-      local_torch_device,
-      /*model_type=*/"test");
-  local_transfer.initialize(/*device_id=*/0);
+      std::make_unique<MooncakeKVTransferEngine>(
+          static_cast<uint16_t>(local_listen_port), local_torch_device));
+  local_transfer.initialize();
   NpuMixedTransferCaches local_caches =
       register_npu_mixed_transfer_caches(local_transfer, local_torch_device);
 
-  ASSERT_EQ(local_transfer.main_layout_.layers.size(), 2U);
-  ASSERT_EQ(local_transfer.main_layout_.layers[0].size(), 2U);
-  ASSERT_EQ(local_transfer.main_layout_.layers[1].size(), 4U);
-  EXPECT_EQ(local_transfer.main_layout_.layers[0][0].role,
-            KVCacheTensorRole::CONV);
-  EXPECT_EQ(local_transfer.main_layout_.layers[0][1].role,
-            KVCacheTensorRole::SSM);
-  EXPECT_EQ(local_transfer.main_layout_.layers[1][0].role,
-            KVCacheTensorRole::KEY);
-  EXPECT_EQ(local_transfer.main_layout_.layers[1][1].role,
-            KVCacheTensorRole::VALUE);
-  EXPECT_EQ(local_transfer.main_layout_.layers[1][2].role,
-            KVCacheTensorRole::INDEX);
-  EXPECT_EQ(local_transfer.main_layout_.layers[1][3].role,
-            KVCacheTensorRole::INDEX_SCALE);
-  for (const auto& buffer : local_transfer.main_layout_.layers[0]) {
+  ASSERT_EQ(local_transfer.main_layout_.size(), 2U);
+  ASSERT_EQ(local_transfer.main_layout_[0].size(), 2U);
+  ASSERT_EQ(local_transfer.main_layout_[1].size(), 4U);
+  for (const auto& buffer : local_transfer.main_layout_[0]) {
     EXPECT_EQ(buffer.group_id, cache_group_id(BlockType::LINEAR));
   }
-  for (const auto& buffer : local_transfer.main_layout_.layers[1]) {
+  for (const auto& buffer : local_transfer.main_layout_[1]) {
     EXPECT_EQ(buffer.group_id, cache_group_id(BlockType::KV));
   }
 
@@ -3228,7 +3127,7 @@ TEST(MooncakeKVTransferDefaultTest, NpuLinearIndexerScalePushAndPullRoundTrip) {
   const std::vector<std::string> results =
       local_transfer.push_kv_blocks(merged_infos,
                                     synchronizer,
-                                    /*is_spec_draft=*/false,
+                                    /*cache_namespace=*/CacheNamespace::MAIN,
                                     /*kv_split_rank=*/0,
                                     /*kv_split_size=*/1);
   EXPECT_TRUE(results.empty());
@@ -3288,11 +3187,7 @@ TEST(MooncakeKVTransferDefaultTest, PushPropagatesSynchronizeLayerFailure) {
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch::Device(torch::kCPU));
   RecordingMooncakeTransferEngine* engine_observer = engine.get();
-  MooncakeKVTransferDefault transfer(/*device_id=*/0,
-                                     /*listen_port=*/0,
-                                     torch::Device(torch::kCPU),
-                                     /*model_type=*/"test",
-                                     std::move(engine));
+  MooncakeKVTransferDefault transfer(std::move(engine));
   std::vector<KVCache> caches;
   caches.emplace_back(
       KVCacheTensors{torch::zeros({4, 2}), torch::zeros({4, 2})});
@@ -3315,7 +3210,7 @@ TEST(MooncakeKVTransferDefaultTest, PushPropagatesSynchronizeLayerFailure) {
   const std::vector<std::string> results =
       transfer.push_kv_blocks(merged_infos,
                               synchronizer,
-                              /*is_spec_draft=*/false,
+                              /*cache_namespace=*/CacheNamespace::MAIN,
                               /*kv_split_rank=*/0,
                               /*kv_split_size=*/1);
   EXPECT_EQ(results, (std::vector<std::string>{"req"}));
@@ -3325,33 +3220,6 @@ TEST(MooncakeKVTransferDefaultTest, PushPropagatesSynchronizeLayerFailure) {
 #endif
 
 #if defined(USE_MLU)
-TEST(MooncakeKVTransferDefaultTest,
-     AddBufUsesLogicalLengthWithoutChangingBlockBytes) {
-  if (Platform::device_count() < 1) {
-    GTEST_SKIP() << "MLU device is required for Mooncake registration tests.";
-  }
-  Device device(/*device_id=*/0);
-  device.set_device();
-  const torch::Device torch_device = device.unwrap();
-  MooncakeKVTransferDefault transfer(
-      /*device_id=*/0,
-      /*listen_port=*/0,
-      torch_device,
-      /*model_type=*/"test");
-  const torch::Tensor tensor = torch::zeros(
-      {2, 96, 1}, torch::dtype(torch::kFloat32).device(torch_device));
-  std::vector<void*> addrs;
-  std::vector<size_t> lens;
-  std::vector<uint64_t> block_bytes;
-
-  transfer.add_buf(tensor, addrs, lens, block_bytes);
-
-  ASSERT_EQ(addrs.size(), 1U);
-  EXPECT_EQ(addrs[0], tensor.data_ptr());
-  EXPECT_EQ(lens[0], tensor.nbytes());
-  EXPECT_EQ(block_bytes[0], kScaleBlockBytes);
-}
-
 TEST(MooncakeKVTransferDefaultTest,
      RegistersMixedLayersFromProtocolRolesInStableOrder) {
   if (Platform::device_count() < 1) {
@@ -3363,11 +3231,7 @@ TEST(MooncakeKVTransferDefaultTest,
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch_device);
   RecordingMooncakeTransferEngine* engine_observer = engine.get();
-  MooncakeKVTransferDefault transfer(/*device_id=*/0,
-                                     /*listen_port=*/0,
-                                     torch_device,
-                                     /*model_type=*/"glm_moe_dsa",
-                                     std::move(engine));
+  MooncakeKVTransferDefault transfer(std::move(engine));
   std::vector<KVCache> caches = make_mixed_transfer_caches(torch_device);
   const KVCacheShape shape = make_indexer_int8_transfer_shape();
 
@@ -3422,11 +3286,7 @@ TEST(MooncakeKVTransferDefaultTest,
   auto engine = std::make_unique<RecordingMooncakeTransferEngine>(
       /*listen_port=*/0, torch_device);
   RecordingMooncakeTransferEngine* engine_observer = engine.get();
-  MooncakeKVTransferDefault transfer(/*device_id=*/0,
-                                     /*listen_port=*/0,
-                                     torch_device,
-                                     /*model_type=*/"glm_moe_dsa",
-                                     std::move(engine));
+  MooncakeKVTransferDefault transfer(std::move(engine));
   std::vector<KVCache> main_caches = make_mixed_transfer_caches(torch_device);
   std::vector<KVCache> draft_source = make_mixed_transfer_caches(torch_device);
   std::vector<KVCache> draft_caches;
@@ -3436,36 +3296,20 @@ TEST(MooncakeKVTransferDefaultTest,
   const KVCacheShape shape = make_indexer_int8_transfer_shape();
 
   transfer.register_kv_cache(main_caches, shape, torch::kBFloat16);
-  transfer.register_kv_cache_spec(draft_caches, shape, torch::kBFloat16);
+  transfer.register_kv_cache(draft_caches,
+                             shape,
+                             /*dtype=*/torch::kBFloat16,
+                             /*cache_namespace=*/CacheNamespace::SPEC_DRAFT);
 
   ASSERT_EQ(engine_observer->registered_addrs.size(), 2U);
   EXPECT_EQ(engine_observer->registered_addrs[0].size(), 10U);
   EXPECT_EQ(engine_observer->registered_addrs[1].size(), 5U);
-  ASSERT_EQ(transfer.spec_layout_.layers.size(), 2U);
-  ASSERT_EQ(transfer.spec_layout_.layers[0].size(), 2U);
-  ASSERT_EQ(transfer.spec_layout_.layers[1].size(), 3U);
-  EXPECT_EQ(transfer.spec_layout_.layers[0][0].buf_id, 10);
-  EXPECT_EQ(transfer.spec_layout_.layers[0][1].buf_id, 11);
-  EXPECT_EQ(transfer.spec_layout_.layers[1][0].buf_id, 12);
-  EXPECT_EQ(transfer.spec_layout_.layers[1][1].buf_id, 13);
-  EXPECT_EQ(transfer.spec_layout_.layers[1][2].buf_id, 14);
-}
-
-TEST(MooncakeKVTransferDefaultTest, AddBufRejectsNonContiguousTensor) {
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
-  MooncakeKVTransferDefault transfer(
-      /*device_id=*/0,
-      /*listen_port=*/0,
-      torch::Device(torch::kCPU),
-      /*model_type=*/"test");
-  torch::Tensor tensor = torch::zeros({2, 96, 2}, torch::kFloat32)
-                             .transpose(/*dim0=*/1, /*dim1=*/2);
-  std::vector<void*> addrs;
-  std::vector<size_t> lens;
-  std::vector<uint64_t> block_bytes;
-
-  EXPECT_DEATH(transfer.add_buf(tensor, addrs, lens, block_bytes),
-               "contiguous");
+  ASSERT_EQ(transfer.spec_layout_.size(), 2U);
+  ASSERT_EQ(transfer.spec_layout_[0].size(), 2U);
+  ASSERT_EQ(transfer.spec_layout_[1].size(), 3U);
+  EXPECT_EQ(transfer.spec_layout_[0][0].buf_id, 10);
+  EXPECT_EQ(transfer.spec_layout_[1][0].buf_id, 12);
+  EXPECT_EQ(transfer.spec_layout_[1][2].buf_id, 14);
 }
 
 TEST(MooncakeKVTransferDefaultTest,
@@ -3480,12 +3324,9 @@ TEST(MooncakeKVTransferDefaultTest,
   const int32_t listen_port = net::get_local_free_port();
   ASSERT_GT(listen_port, 0);
 
-  MooncakeKVTransferDefault transfer(
-      /*device_id=*/0,
-      static_cast<uint16_t>(listen_port),
-      torch_device,
-      /*model_type=*/"deepseek_v32");
-  transfer.initialize(/*device_id=*/0);
+  MooncakeKVTransferDefault transfer(std::make_unique<MooncakeKVTransferEngine>(
+      static_cast<uint16_t>(listen_port), torch_device));
+  transfer.initialize();
 
   const KVCacheShape shape = make_indexer_int8_transfer_shape();
   KVCacheCreateOptions options;
@@ -3521,11 +3362,10 @@ TEST(MooncakeKVTransferDefaultTest,
 
   transfer.register_kv_cache(caches, shape, torch::kBFloat16);
 
-  ASSERT_EQ(transfer.main_layout_.layers.size(), 1U);
-  ASSERT_EQ(transfer.main_layout_.layers[0].size(), 4U);
-  for (size_t index = 0; index < transfer.main_layout_.layers[0].size();
-       ++index) {
-    EXPECT_EQ(transfer.main_layout_.layers[0][index].buf_id,
+  ASSERT_EQ(transfer.main_layout_.size(), 1U);
+  ASSERT_EQ(transfer.main_layout_[0].size(), 4U);
+  for (size_t index = 0; index < transfer.main_layout_[0].size(); ++index) {
+    EXPECT_EQ(transfer.main_layout_[0][index].buf_id,
               static_cast<int64_t>(index));
   }
 

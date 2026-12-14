@@ -668,9 +668,8 @@ TEST_F(KVCacheManagerTest, GlmMtpTailOnlyUsesCheckpointStateWithoutSsmRows) {
   CacheLayoutOptions layout_options;
   layout_options.block_size = 8;
   layout_options.kpool_layout = KPoolCacheLayout::COMPRESSED_WITH_TAIL;
-  layout_options.is_draft_engine = true;
-  auto model_layout =
-      ModelCacheLayout(args, layout_options).with_kpool_tail_len(9);
+  layout_options.kpool_tail_len = capacity.kpool_tail_len();
+  auto model_layout = ModelCacheLayout::for_storage(args, layout_options);
   capacity.model_layout(
       std::make_shared<const ModelCacheLayout>(std::move(model_layout)));
   auto result = KVCacheManagerFactory::create(

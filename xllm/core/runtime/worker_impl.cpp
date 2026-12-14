@@ -413,8 +413,7 @@ void WorkerImpl::allocate_kv_cache(const KVCacheShape& shape,
 }
 
 void WorkerImpl::register_kv_transfer(const KVCacheShape& kv_cache_shape) {
-  kv_transfer_->configure_cache_layout(
-      parallel_args_, *cache_layout_, options_.block_size(), false);
+  kv_transfer_->configure_cache_layout(parallel_args_, *cache_layout_);
   kv_transfer_->register_kv_cache(kv_caches_, kv_cache_shape, dtype_);
 }
 
@@ -423,7 +422,6 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
   CHECK(model_ != nullptr) << "Model is not initialized.";
   CHECK(kv_caches_.empty()) << "KV caches are already initialized.";
 
-  const ModelArgs& model_args = context_.get_model_args();
   std::unique_ptr<VmmKVTransferProvider> memory_provider;
 #if defined(USE_NPU)
   if (::xllm::KVCacheConfig::get_instance().enable_vmm_kvcache()) {
@@ -434,14 +432,13 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
 #endif
   kv_transfer_ = KVTransferFactory::create(options_.transfer_listen_port(),
                                            device_,
-                                           model_args.model_type(),
                                            options_.model_id(),
                                            std::move(memory_provider));
   if (kv_transfer_ == nullptr) {
     LOG(ERROR) << "Failed to create KV cache transfer backend.";
     return false;
   }
-  kv_transfer_->initialize(device_.index());
+  kv_transfer_->initialize();
 
 #if defined(USE_MLU)
   constexpr bool use_huge_page_allocator = false;

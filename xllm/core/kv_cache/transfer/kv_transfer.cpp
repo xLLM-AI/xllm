@@ -258,7 +258,7 @@ folly::SemiFuture<std::vector<std::string>> KVTransfer::push_kv_blocks_async(
     const std::vector<TransferKVInfo>& transfer_kv_infos,
     const ParallelArgs& parallel_args,
     std::shared_ptr<KVPushSynchronizerImpl> layer_synchronizer,
-    bool is_spec_draft) {
+    CacheNamespace cache_namespace) {
   folly::Promise<std::vector<std::string>> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule([this,
@@ -266,7 +266,7 @@ folly::SemiFuture<std::vector<std::string>> KVTransfer::push_kv_blocks_async(
                         kv_split_size = parallel_args.kv_split_size_effective(),
                         kv_split_rank = parallel_args.kv_split_rank(),
                         layer_synchronizer,
-                        is_spec_draft,
+                        cache_namespace,
                         promise = std::move(promise)]() mutable {
     std::unordered_map<std::string, KVCacheInfo> merged_kv_infos;
     std::vector<TransferKVInfo> filtered_kv_infos;
@@ -297,7 +297,7 @@ folly::SemiFuture<std::vector<std::string>> KVTransfer::push_kv_blocks_async(
     if (!merged_kv_infos.empty()) {
       results = this->push_kv_blocks(merged_kv_infos,
                                      layer_synchronizer,
-                                     is_spec_draft,
+                                     cache_namespace,
                                      kv_split_rank,
                                      kv_split_size);
     }
@@ -310,16 +310,10 @@ folly::SemiFuture<std::vector<std::string>> KVTransfer::push_kv_blocks_async(
 std::shared_ptr<KVTransfer> KVTransferFactory::create(
     uint16_t transfer_listen_port,
     const Device& device,
-    const std::string& model_type,
     const std::string& model_id,
     std::unique_ptr<VmmKVTransferProvider> memory_provider) {
-  std::shared_ptr<KVTransfer> transfer;
-
-  int32_t device_id = device.index();
-
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
   LOG(INFO) << "Create Mooncake KVTransfer.";
-  std::shared_ptr<MooncakeKVTransferBase> mooncake_transfer;
 #if defined(USE_NPU)
   if (memory_provider != nullptr) {
     if (model_id.empty()) {
@@ -327,24 +321,17 @@ std::shared_ptr<KVTransfer> KVTransferFactory::create(
           << "VirtualMemory KV cache transfer requires a non-empty model_id";
       return nullptr;
     }
-    auto vmm_transfer = std::make_shared<MooncakeVmmKVTransfer>(
-        device_id, transfer_listen_port, device, std::move(memory_provider));
-    vmm_transfer->set_model_id(model_id);
     LOG(INFO) << "VirtualMemory mode enabled for MooncakeKVTransfer, model_id="
               << model_id;
-    mooncake_transfer = vmm_transfer;
-  } else {
-    mooncake_transfer = std::make_shared<MooncakeKVTransferDefault>(
-        device_id, transfer_listen_port, device, model_type);
+    return std::make_shared<MooncakeVmmKVTransfer>(
+        transfer_listen_port, device, model_id, std::move(memory_provider));
   }
+#endif
+  return std::make_shared<MooncakeKVTransferDefault>(
+      std::make_unique<MooncakeKVTransferEngine>(transfer_listen_port, device));
 #else
-  mooncake_transfer = std::make_shared<MooncakeKVTransferDefault>(
-      device_id, transfer_listen_port, device, model_type);
+  return nullptr;
 #endif
-  transfer = mooncake_transfer;
-#endif
-
-  return transfer;
 }
 
 }  // namespace xllm
