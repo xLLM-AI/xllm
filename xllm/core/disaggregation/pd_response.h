@@ -26,6 +26,14 @@ class DisaggRequest;
 
 namespace xllm {
 
+class RequestParams;
+
+std::shared_ptr<ServiceOutputFormatter> make_service_output_formatter(
+    const RequestParams& params,
+    const std::string& tool_parser_format,
+    const std::string& reasoning_parser_format,
+    std::string system_fingerprint);
+
 // Per-request parser state, shared by the request and its queued outputs.
 // XServiceClient selects typed RPC frames or encoded HTTP output.
 std::shared_ptr<ServiceOutputFormatter> make_decode_output_formatter(

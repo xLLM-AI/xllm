@@ -11,7 +11,9 @@ xLLM 可以分别为 KV Cache 和模型权重启用虚拟内存管理（VMM）�
 | `enable_vmm_kvcache` | 为 KV Cache 使用 VMM。关闭时使用物理 KV Cache 实现。 |
 | `enable_vmm_weights` | 为模型权重使用 VMM。 |
 
-两个开关可以单独启用，也可以同时启用，使 KV Cache 和模型权重共享 VMM 池。仅启用权重 VMM 时继续使用物理 KV Cache。权重 VMM 目前仅支持 LLM 后端。模型休眠、唤醒和 fork 需要设置 `enable_vmm_weights=true`。仅启用权重 VMM 时要求 `vmm_elastic=true`，避免固定权重页池占用物理 KV Cache 所需的显存。所有开关和默认值见 [CLI 参数参考](/zh/cli_reference/)。
+两个开关可以单独启用，也可以同时启用，使 KV Cache 和模型权重共享 VMM 池。仅启用权重 VMM 时继续使用物理 KV Cache。权重 VMM 支持 LLM 后端，以及 VLM 后端的 Python 模型。模型休眠、唤醒和 fork 需要设置 `enable_vmm_weights=true`。仅启用权重 VMM 时要求 `vmm_elastic=true`，避免固定权重页池占用物理 KV Cache 所需的显存。所有开关和默认值见 [CLI 参数参考](/zh/cli_reference/)。
+
+Python 模型先将权重加载到普通设备张量，再绑定到 VMM 区域，因此启动和唤醒时需要在预留权重页面之外留出临时设备内存。唤醒后会重建执行器和解码图。Python VLM 模型在休眠前会清理设备前缀缓存，避免复用已释放 KV 映射中的内容；唤醒后的请求会重新填充缓存。
 
 ## 虚拟 KV Cache 的前缀缓存
 

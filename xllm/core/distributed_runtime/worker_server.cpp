@@ -482,6 +482,7 @@ WorkerServer::WorkerServer(int32_t local_worker_idx,
     : server_name_("DistributeWorkerServer") {
   options.validate_startup();
   server_name_.append(std::to_string(options.server_idx()));
+  server_name_.append("_" + std::to_string(parallel_args.rank()));
   // Eagle3/DFlash targets capture aux hidden states and don't support spawned
   // workers yet.
   const std::string& speculative_algorithm = options.speculative_algorithm();

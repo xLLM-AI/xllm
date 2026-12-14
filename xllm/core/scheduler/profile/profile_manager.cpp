@@ -63,6 +63,11 @@ ProfileManager::ProfileManager(
       options.enable_profile_kv_blocks(), true /*is_prefill*/);
   decode_time_predictor_ = std::make_unique<TimePredictor>(
       options.enable_profile_kv_blocks(), false /*is_prefill*/);
+  if (!options_.model_is_resident()) {
+    LOG(INFO)
+        << "Skip profiling and warmup while model weights are not resident.";
+    return;
+  }
   if (options.enable_profile_step_time()) {
     LOG(INFO) << "Starting profiliing step time.";
     profile_step_time();

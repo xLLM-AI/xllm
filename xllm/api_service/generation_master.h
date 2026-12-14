@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/vlm_master.h"
+#include "core/framework/config/model_config.h"
 
 namespace xllm {
 
@@ -65,6 +66,12 @@ class GenerationMaster final {
     return std::holds_alternative<std::shared_ptr<VLMMaster>>(master_);
   }
 
+  bool supports_text_embeddings() const {
+    return options().task_type() == "embed" &&
+           (!uses_multimodal_processor() ||
+            !ModelConfig::get_instance().enable_return_mm_full_embeddings());
+  }
+
   bool supports_image_input() const {
     return uses_multimodal_processor() && model_args()->image_token_id() != 0;
   }
@@ -97,6 +104,15 @@ class GenerationMaster final {
                              std::move(params),
                              call,
                              std::move(callback));
+    });
+  }
+
+  void handle_batch_request(std::vector<std::string> prompts,
+                            std::vector<RequestParams> params,
+                            BatchOutputCallback callback) const {
+    visit([&](const auto& master) {
+      master->handle_batch_request(
+          std::move(prompts), std::move(params), std::move(callback));
     });
   }
 
