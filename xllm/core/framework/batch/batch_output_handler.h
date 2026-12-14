@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "core/framework/batch/batch_input_data.h"
@@ -43,12 +44,11 @@ class BatchOutputHandler final {
 
  private:
   struct OutputTarget {
-    Sequence* sequence = nullptr;
-    size_t sample_id = 0;
+    std::reference_wrapper<Sequence> sequence;
     bool from_sample_slot = false;
   };
 
-  void add_sequence_targets(Sequence* sequence, uint32_t token_budget);
+  void add_sequence_targets(Sequence& sequence, uint32_t token_budget);
   void append_token_for_sequence(Sequence* sequence,
                                  const Token& token,
                                  int32_t token_idx,

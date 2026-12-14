@@ -31,7 +31,6 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/common/message.h"
 #include "core/framework/config/model_config.h"
-#include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/model/vocab_validation.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
@@ -447,28 +446,16 @@ bool VLMRequestFactory::apply_json_object_grammar(
       generation_mode.has_value()
           ? generation_mode == ChatTemplateGenerationMode::REASONING
           : sp.thinking_enabled(options_->reasoning_parser());
-  std::lock_guard<std::mutex> lock(json_object_grammar_mutex_);
-  auto& grammar =
-      reasoning_enabled ? json_reasoning_grammar_ : json_object_grammar_;
-  if (grammar == nullptr) {
-    std::string error;
-    grammar =
-        JsonObjectGrammar::create_from_tokenizer(*tokenizer_,
-                                                 model_args_->eos_token_id(),
-                                                 model_args_->stop_token_ids(),
-                                                 model_args_->vocab_size(),
-                                                 reasoning_enabled,
-                                                 &error);
-    if (grammar == nullptr) {
-      CALLBACK_WITH_ERROR(
-          StatusCode::INVALID_ARGUMENT,
-          "Failed to initialize json_object constraint: " + error,
-          sp.service_request_id,
-          sp.source_xservice_addr);
-      return false;
-    }
+  std::string error;
+  state.json_object_grammar = json_object_grammar_cache_.get_or_create(
+      *tokenizer_, *model_args_, reasoning_enabled, error);
+  if (!state.json_object_grammar) {
+    CALLBACK_WITH_ERROR(/*code=*/StatusCode::INVALID_ARGUMENT,
+                        "Failed to initialize json_object constraint: " + error,
+                        sp.service_request_id,
+                        sp.source_xservice_addr);
+    return false;
   }
-  state.json_object_grammar = grammar;
   state.json_reasoning_enabled = reasoning_enabled;
   return true;
 }

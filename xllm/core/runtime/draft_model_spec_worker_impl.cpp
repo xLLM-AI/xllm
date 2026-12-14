@@ -652,14 +652,16 @@ void DraftModelSpecWorkerImpl::update_decode_step_input(
   auto& kv_seq_lens = input.input_params.attention.host.kv_seq_lens;
 
   for (int32_t seq_id = 0; seq_id < num_sequences; ++seq_id) {
-    const auto& state = last_states[seq_id];
-    const int32_t token = input_token_ids[seq_id];
-    const bool replace_placeholder = enable_overlap && token < 0;
-    const int32_t offset =
-        replace_placeholder && state.valid ? state.position_offset : 0;
-    token_data[seq_id] = replace_placeholder ? state.token_id : token;
-    position_data[seq_id] = input_positions[seq_id] + offset;
-    kv_seq_lens[seq_id] += offset;
+    int32_t token = input_token_ids[seq_id];
+    int32_t position = input_positions[seq_id];
+    if (enable_overlap && token < 0) {
+      const auto& state = last_states[seq_id];
+      token = std::max(state.token_id, /*b=*/0);
+      position += state.position_offset;
+      kv_seq_lens[seq_id] += state.position_offset;
+    }
+    token_data[seq_id] = token;
+    position_data[seq_id] = position;
   }
 
   kv_seq_lens.resize(num_sequences);

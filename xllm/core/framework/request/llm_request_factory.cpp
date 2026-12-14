@@ -112,24 +112,6 @@ LLMRequestFactory::LLMRequestFactory(const Tokenizer* tokenizer,
   }
 }
 
-std::shared_ptr<const JsonObjectGrammar>
-LLMRequestFactory::get_json_object_grammar(bool reasoning_enabled,
-                                           std::string* error) {
-  std::lock_guard<std::mutex> lock(json_object_grammar_mutex_);
-  std::shared_ptr<const JsonObjectGrammar>& grammar =
-      reasoning_enabled ? json_reasoning_grammar_ : json_object_grammar_;
-  if (grammar == nullptr) {
-    grammar =
-        JsonObjectGrammar::create_from_tokenizer(*tokenizer_,
-                                                 model_args_->eos_token_id(),
-                                                 model_args_->stop_token_ids(),
-                                                 model_args_->vocab_size(),
-                                                 reasoning_enabled,
-                                                 error);
-  }
-  return grammar;
-}
-
 std::optional<std::vector<int>> LLMRequestFactory::encode_and_validate_prompt(
     const PromptText& prompt,
     std::optional<std::vector<int>> prompt_tokens,
@@ -276,25 +258,22 @@ bool LLMRequestFactory::apply_json_object_grammar(
     const RequestParams& sp,
     std::optional<ChatTemplateGenerationMode> generation_mode,
     const OutputCallback& callback) {
-  std::string grammar_error;
-  bool reasoning_enabled = false;
-  if (generation_mode.has_value()) {
-    if (generation_mode == ChatTemplateGenerationMode::UNKNOWN) {
-      CALLBACK_WITH_ERROR(
-          StatusCode::INVALID_ARGUMENT,
-          "JSON object constraint requires a recognizable chat generation "
-          "mode",
-          sp.service_request_id,
-          sp.source_xservice_addr);
-      return false;
-    }
-    reasoning_enabled =
-        generation_mode == ChatTemplateGenerationMode::REASONING;
-  } else {
-    reasoning_enabled = sp.thinking_enabled(options_->reasoning_parser());
+  if (generation_mode == ChatTemplateGenerationMode::UNKNOWN) {
+    CALLBACK_WITH_ERROR(
+        /*code=*/StatusCode::INVALID_ARGUMENT,
+        /*msg=*/
+        "JSON object constraint requires a recognizable chat generation mode",
+        sp.service_request_id,
+        sp.source_xservice_addr);
+    return false;
   }
-  req_state.json_object_grammar =
-      get_json_object_grammar(reasoning_enabled, &grammar_error);
+  const bool reasoning_enabled =
+      generation_mode.has_value()
+          ? generation_mode == ChatTemplateGenerationMode::REASONING
+          : sp.thinking_enabled(options_->reasoning_parser());
+  std::string grammar_error;
+  req_state.json_object_grammar = json_object_grammar_cache_.get_or_create(
+      *tokenizer_, *model_args_, reasoning_enabled, grammar_error);
   if (req_state.json_object_grammar == nullptr) {
     CALLBACK_WITH_ERROR(
         StatusCode::INVALID_ARGUMENT,

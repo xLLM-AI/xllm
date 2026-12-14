@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -43,8 +44,6 @@ class KVTransferCoordinator;
 
 inline constexpr int32_t kDecodeAddNewInvalidRequestStatusCode = 400;
 inline constexpr int32_t kDecodeAddNewPromptTooLongStatusCode = 413;
-
-bool is_permanent_rejection(int32_t status_code);
 
 class PDScheduler : public ContinuousScheduler<> {
  public:
@@ -98,45 +97,23 @@ class PDScheduler : public ContinuousScheduler<> {
   void prefill_send_first_generation();
 
   // decode-2: for decode receive first token from prefill
-  bool decode_recv_first_generation(
-      const std::string& req_id,
-      const std::string& reservation_id,
-      const Token& first_token,
-      double time_to_first_token_latency_seconds,
-      double upstream_elapsed_seconds,
-      const std::string& kv_cache_transfer_mode,
-      std::vector<uint64_t> src_cluster_ids,
-      std::vector<std::string> src_addrs,
-      std::vector<KVTransferMapping> source_mappings,
-      int32_t src_dp_size,
-      int32_t src_dp_rank,
-      torch::Tensor mtp_bootstrap_embedding = torch::Tensor(),
-      int32_t num_cached_tokens = 0,
-      int32_t mrope_position_delta = 0);
+  bool decode_recv_first_generation(const std::string& req_id,
+                                    const std::string& reservation_id,
+                                    const Token& first_token,
+                                    double time_to_first_token_latency_seconds,
+                                    double upstream_elapsed_seconds,
+                                    std::optional<PDPullSource>&& pull_source,
+                                    torch::Tensor mtp_bootstrap_embedding,
+                                    int32_t num_cached_tokens,
+                                    int32_t mrope_position_delta);
 
   // Only consumes a matching waiting reservation, never a running request.
   bool release_reservation(const std::string& req_id,
                            const std::string& reservation_id);
 
-  // RPC and handoff threads retain the request until the scheduler has
-  // retired its blocks. Acknowledgement follows the actual release.
-  void release_request_blocks(std::shared_ptr<Request> request,
-                              bool cache_prefix);
-
   // decode allocate blocks with prefix cache.
   PDConnector::Allocation reserve_decode_destination(
       const std::shared_ptr<Request>& request);
-  bool register_decode_destination(
-      std::unique_ptr<PDConnector::Reservation> destination,
-      const std::string& peer) {
-    return pd_connector_->register_destination(std::move(destination), peer);
-  }
-
-  // Classifies a failed allocation as permanently oversized.
-  // DSV4 multi-manager and VirtualMemory layouts conservatively return false
-  // because their effective token capacity cannot be derived from the flat KV
-  // count.
-  bool exceeds_decode_capacity(Sequence* sequence) const;
 
   bool enable_schedule_overlap() const {
     return options_.enable_schedule_overlap();
@@ -184,18 +161,16 @@ class PDScheduler : public ContinuousScheduler<> {
                               std::move(distributed_worker_manager)),
         pd_connector_(PDConnector::create(*scheduler_tasks_,
                                           kv_cache_manager_,
-                                          std::move(kv_transfer_coordinator))),
+                                          std::move(kv_transfer_coordinator),
+                                          options.kv_cache_transfer_mode())),
         server_name_("PDServer") {}
 
   BatchGroup prepare_batch() override;
   void release_failed_request(const std::shared_ptr<Request>& request) override;
 
-  void do_permanent_rejection(const std::shared_ptr<Request>& request,
-                              int32_t status_code);
-
   size_t num_queued_requests() const override;
   bool enqueue_ready_request(std::shared_ptr<Request> request) override;
-  bool enqueue_dispatched_request(std::shared_ptr<Request> request);
+  void enqueue_dispatched_request(std::shared_ptr<Request> request);
   void release_dispatch_admission();
 
   // Pre-execute prefill requests of different lengths at startup and obtain the
@@ -203,10 +178,6 @@ class PDScheduler : public ContinuousScheduler<> {
   void profile_ttft();
 
   void profile_tpot();
-
-  void restore_disaggregated_latency(Request* request,
-                                     double time_to_first_token_latency_seconds,
-                                     double upstream_elapsed_seconds);
 
   void start_rpc_server(PDServiceOptions response_options);
 

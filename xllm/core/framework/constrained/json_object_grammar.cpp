@@ -22,6 +22,7 @@ limitations under the License.
 #include <optional>
 
 #include "core/common/metrics.h"
+#include "core/framework/model/model_args.h"
 
 namespace xllm {
 namespace {
@@ -686,6 +687,25 @@ JsonObjectGrammar::create_from_tokenizer(
                                model_vocab_size,
                                reasoning_end_token_ids,
                                error);
+}
+
+std::shared_ptr<const JsonObjectGrammar> JsonObjectGrammarCache::get_or_create(
+    const Tokenizer& tokenizer,
+    const ModelArgs& model_args,
+    bool reasoning_enabled,
+    std::string& error) {
+  std::lock_guard lock(mutex_);
+  auto& grammar = reasoning_enabled ? reasoning_grammar_ : grammar_;
+  if (!grammar) {
+    grammar =
+        JsonObjectGrammar::create_from_tokenizer(tokenizer,
+                                                 model_args.eos_token_id(),
+                                                 model_args.stop_token_ids(),
+                                                 model_args.vocab_size(),
+                                                 reasoning_enabled,
+                                                 &error);
+  }
+  return grammar;
 }
 
 JsonObjectGrammarState JsonObjectGrammar::initial_state(

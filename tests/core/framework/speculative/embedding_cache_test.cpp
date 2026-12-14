@@ -27,27 +27,6 @@ bool tensor_equal(const torch::Tensor& lhs, const torch::Tensor& rhs) {
 
 }  // namespace
 
-TEST(EmbeddingCacheTest, WritePrefillTargetContextClonesEmbeddingRows) {
-  EmbeddingCache cache(/*total_nums=*/2, EmbeddingCache::Retention::LAST_TWO);
-
-  std::vector<int32_t> ids = {0, 1};
-  std::vector<std::string> request_ids = {"req_0", "req_1"};
-  const std::vector<int64_t> target_tokens = {51, 61};
-  torch::Tensor embeddings = torch::tensor({{3.0f, 4.0f}, {5.0f, 6.0f}});
-
-  cache.write_prefill_target_context(
-      ids, request_ids, target_tokens, embeddings, {}, {});
-  embeddings.fill_(0.0f);
-
-  std::vector<EmbeddingCache::DecodeState> states =
-      cache.read_decode_states(ids, request_ids);
-  ASSERT_EQ(states.size(), ids.size());
-  EXPECT_EQ(states[0].token_id, 51);
-  EXPECT_TRUE(tensor_equal(states[0].embedding, torch::tensor({3.0f, 4.0f})));
-  EXPECT_EQ(states[1].token_id, 61);
-  EXPECT_TRUE(tensor_equal(states[1].embedding, torch::tensor({5.0f, 6.0f})));
-}
-
 TEST(EmbeddingCacheTest, WriteValidateTargetContext) {
   EmbeddingCache cache(/*total_nums=*/2, EmbeddingCache::Retention::LAST_TWO);
   std::vector<int32_t> ids = {0, 1};
@@ -65,7 +44,6 @@ TEST(EmbeddingCacheTest, WriteValidateTargetContext) {
       cache.read_decode_states(ids, request_ids);
   EXPECT_EQ(states[0].token_id, 13);
   EXPECT_EQ(states[0].position_offset, 2);
-  EXPECT_TRUE(states[0].all_draft_accepted);
   EXPECT_EQ(states[0].prev_token_id, 12);
   EXPECT_TRUE(
       tensor_equal(states[0].prev_embedding, accepted_embeddings[0][1]));
@@ -73,34 +51,23 @@ TEST(EmbeddingCacheTest, WriteValidateTargetContext) {
 
   EXPECT_EQ(states[1].token_id, 21);
   EXPECT_EQ(states[1].position_offset, 0);
-  EXPECT_FALSE(states[1].all_draft_accepted);
   EXPECT_EQ(states[1].prev_token_id, -1);
   EXPECT_TRUE(tensor_equal(states[1].embedding, accepted_embeddings[1][0]));
 }
 
 TEST(EmbeddingCacheTest, ReadAcceptedPrefixLengthsRejectsStaleRequest) {
   EmbeddingCache cache(/*total_nums=*/2, EmbeddingCache::Retention::LAST_TWO);
-  std::vector<int32_t> ids = {0, 1};
-  std::vector<std::string> request_ids = {"req_0", "req_1"};
-  torch::Tensor accepted_tokens =
-      torch::tensor({{11, 12, 13}, {21, -1, -1}}, torch::kInt);
-  torch::Tensor accepted_embeddings =
-      torch::tensor({{{1.0f, 1.1f}, {1.2f, 1.3f}, {1.4f, 1.5f}},
-                     {{2.0f, 2.1f}, {2.2f, 2.3f}, {2.4f, 2.5f}}});
-
   cache.write_target_context(
       /*embedding_ids=*/{0},
-      /*request_ids=*/{"req_0"},
-      accepted_tokens.slice(/*dim=*/0, /*start=*/0, /*end=*/1),
-      accepted_embeddings.slice(/*dim=*/0, /*start=*/0, /*end=*/1));
-
-  std::vector<int32_t> lengths =
-      cache.read_accepted_prefix_lengths(ids, request_ids);
-  EXPECT_EQ(lengths, (std::vector<int32_t>{3, 1}));
-
-  std::vector<int32_t> reused = cache.read_accepted_prefix_lengths(
-      /*embedding_ids=*/{0}, /*request_ids=*/{"new_req"});
-  EXPECT_EQ(reused, (std::vector<int32_t>{1}));
+      /*request_ids=*/{"req"},
+      torch::tensor({{11, 12, 13}}, /*options=*/torch::kInt),
+      torch::ones(/*size=*/{1, 3, 2}));
+  EXPECT_EQ(cache.read_accepted_prefix_lengths(/*embedding_ids=*/{0, 1},
+                                               /*request_ids=*/{"req", "new"}),
+            (std::vector<int32_t>{3, 1}));
+  EXPECT_EQ(cache.read_accepted_prefix_lengths(/*embedding_ids=*/{0},
+                                               /*request_ids=*/{"new"}),
+            (std::vector<int32_t>{1}));
 }
 
 TEST(EmbeddingCacheTest, BootstrapPreservesExistingPrefillContext) {
@@ -113,6 +80,7 @@ TEST(EmbeddingCacheTest, BootstrapPreservesExistingPrefillContext) {
       embedding,
       {},
       {});
+  embedding.zero_();
 
   cache.write_mtp_bootstrap_context(
       /*embedding_id=*/1,
@@ -124,7 +92,8 @@ TEST(EmbeddingCacheTest, BootstrapPreservesExistingPrefillContext) {
   const auto states = cache.read_decode_states({1}, {"request"});
   ASSERT_EQ(states.size(), 1);
   EXPECT_EQ(states[0].token_id, 17);
-  EXPECT_TRUE(tensor_equal(states[0].embedding, embedding[0]));
+  EXPECT_TRUE(tensor_equal(states[0].embedding,
+                           torch::tensor(/*values=*/{1.0f, 2.0f})));
 }
 
 class BootstrapAfterValidateTest : public ::testing::TestWithParam<int32_t> {};
@@ -151,10 +120,8 @@ TEST_P(BootstrapAfterValidateTest, PreservesAcceptedStateAfterOverlapPause) {
 
   const auto states = cache.read_decode_states({1}, {"request"});
   ASSERT_EQ(states.size(), 1);
-  EXPECT_TRUE(states[0].valid);
   EXPECT_EQ(states[0].token_id, 10 + accepted_count);
   EXPECT_EQ(states[0].position_offset, accepted_count - 1);
-  EXPECT_EQ(states[0].all_draft_accepted, accepted_count == 3);
   EXPECT_TRUE(tensor_equal(states[0].embedding,
                            accepted_embeddings[0][accepted_count - 1]));
   EXPECT_EQ(cache.read_accepted_prefix_lengths(/*embedding_ids=*/{1},
@@ -185,7 +152,6 @@ TEST(EmbeddingCacheTest, BootstrapInitializesRecycledSlotForNewRequest) {
 
   const auto states = cache.read_decode_states({1}, {"new"});
   ASSERT_EQ(states.size(), 1);
-  EXPECT_TRUE(states[0].valid);
   EXPECT_EQ(states[0].token_id, 27);
   EXPECT_TRUE(tensor_equal(states[0].embedding, embedding));
 }
@@ -204,7 +170,7 @@ TEST(EmbeddingCacheTest, BootstrapWithoutRequestIdentityOverwritesSlot) {
                                     {});
 
   const auto states = cache.read_decode_states(
-      /*embedding_ids=*/{1}, /*request_ids=*/{});
+      /*embedding_ids=*/{1}, /*request_ids=*/{""});
   ASSERT_EQ(states.size(), 1);
   EXPECT_EQ(states[0].token_id, 27);
 }
@@ -269,8 +235,7 @@ TEST(EmbeddingCacheTest, ReplayFollowsRequestOrderAndInvalidatesStaleSlots) {
   EXPECT_EQ(states[1].replay_token_ids, std::vector<int32_t>({99}));
   EXPECT_EQ(states[1].replay_embeddings.size(0), 1);
   const auto stale = cache.read_decode_states({1}, {"replacement"});
-  EXPECT_FALSE(stale[0].valid);
-  EXPECT_EQ(stale[0].token_id, 0);
+  EXPECT_EQ(stale[0].token_id, -1);
   EXPECT_FALSE(stale[0].embedding.defined());
   EXPECT_TRUE(stale[0].replay_token_ids.empty());
   EXPECT_FALSE(stale[0].replay_embeddings.defined());

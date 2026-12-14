@@ -19,7 +19,6 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -163,10 +162,6 @@ class LLMRequestFactory final {
       std::optional<ChatTemplateGenerationMode> generation_mode,
       const OutputCallback& callback);
 
-  std::shared_ptr<const JsonObjectGrammar> get_json_object_grammar(
-      bool reasoning_enabled,
-      std::string* error);
-
   const Tokenizer* tokenizer_ = nullptr;
   const ChatTemplate* chat_template_ = nullptr;
   const ModelArgs* model_args_ = nullptr;
@@ -182,9 +177,7 @@ class LLMRequestFactory final {
   bool skip_prompt_finish_check_ = false;
   OutputsFunc batch_callback_;
 
-  std::mutex json_object_grammar_mutex_;
-  std::shared_ptr<const JsonObjectGrammar> json_object_grammar_;
-  std::shared_ptr<const JsonObjectGrammar> json_reasoning_grammar_;
+  JsonObjectGrammarCache json_object_grammar_cache_;
 };
 
 }  // namespace xllm

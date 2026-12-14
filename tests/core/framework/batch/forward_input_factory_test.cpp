@@ -489,38 +489,34 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
         const auto local_blocks = sequence.kv_state().blocks(block_type);
         std::vector<Input> inputs;
         SchedulerTaskQueue scheduler_tasks;
-        auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
-        BatchGroup first_chunk(1);
-        first_chunk[0].add(&sequence, /*allowed_max_token=*/4);
-        connector->bind_batch(first_chunk,
-                              kv_split_size == 0 ? 2 : kv_split_size);
-        factory.create_inputs(first_chunk, ModelArgs(), inputs);
-        ASSERT_EQ(inputs.size(), 1u);
-        ASSERT_EQ(inputs[0].transfer_kv_infos.size(), 1u);
-        ASSERT_EQ(inputs[0].transfer_kv_infos[0].mappings.size(), 1u);
-        const auto& first_mapping = inputs[0].transfer_kv_infos[0].mappings[0];
-        EXPECT_EQ(
-            first_mapping.local_ids,
-            std::vector<uint64_t>{static_cast<uint64_t>(local_blocks[0].id())});
-        EXPECT_EQ(first_mapping.remote_ids, first_remote_ids);
-        first_chunk[0].process_sample_output(RawForwardOutput{},
-                                             BatchOutputAction::IMMEDIATE);
-        scheduler_tasks.run_ready();
-
-        global_config.cp_size(1).kv_split_size(4);
-        BatchGroup second_chunk(1);
-        second_chunk[0].add(&sequence, /*allowed_max_token=*/4);
-        connector->bind_batch(second_chunk,
-                              kv_split_size == 0 ? 2 : kv_split_size);
-        factory.create_inputs(second_chunk, ModelArgs(), inputs);
-        ASSERT_EQ(inputs.size(), 1u);
-        ASSERT_EQ(inputs[0].transfer_kv_infos.size(), 1u);
-        ASSERT_EQ(inputs[0].transfer_kv_infos[0].mappings.size(), 1u);
-        const auto& second_mapping = inputs[0].transfer_kv_infos[0].mappings[0];
-        EXPECT_EQ(
-            second_mapping.local_ids,
-            std::vector<uint64_t>{static_cast<uint64_t>(local_blocks[1].id())});
-        EXPECT_EQ(second_mapping.remote_ids, second_remote_ids);
+        auto connector = PDConnector::create(scheduler_tasks,
+                                             /*cache=*/nullptr,
+                                             /*transport=*/nullptr,
+                                             /*transfer_mode=*/"PUSH");
+        const int32_t connector_split_size =
+            kv_split_size == 0 ? 2 : kv_split_size;
+        for (size_t chunk_index = 0; chunk_index < 2; ++chunk_index) {
+          BatchGroup chunk(1);
+          chunk[0].add(&sequence, /*allowed_max_token=*/4);
+          connector->bind_batch(chunk, connector_split_size);
+          factory.create_inputs(chunk, ModelArgs(), inputs);
+          ASSERT_EQ(inputs.size(), 1u);
+          ASSERT_EQ(inputs[0].transfer_kv_infos.size(), 1u);
+          const auto& mappings = inputs[0].transfer_kv_infos[0].mappings;
+          ASSERT_EQ(mappings.size(), 1u);
+          EXPECT_EQ(mappings[0].local_ids,
+                    std::vector<uint64_t>{
+                        static_cast<uint64_t>(local_blocks[chunk_index].id())});
+          EXPECT_EQ(mappings[0].remote_ids,
+                    chunk_index == 0 ? first_remote_ids : second_remote_ids);
+          if (chunk_index == 0) {
+            chunk[0].process_sample_output(
+                RawForwardOutput{},
+                /*action=*/BatchOutputAction::IMMEDIATE);
+            scheduler_tasks.run_ready();
+            global_config.cp_size(/*value=*/1).kv_split_size(/*value=*/4);
+          }
+        }
       }
     }
   }

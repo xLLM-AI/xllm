@@ -650,7 +650,10 @@ TEST(BatchTest, PDPlanPinsEveryPartitionAfterSequenceReset) {
     }
     sequence.kv_state().start_pd_send(std::move(info));
     SchedulerTaskQueue scheduler_tasks;
-    auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
+    auto connector = PDConnector::create(scheduler_tasks,
+                                         /*cache=*/nullptr,
+                                         /*transport=*/nullptr,
+                                         /*transfer_mode=*/"PUSH");
     ForwardInput prepared;
     ForwardInput cloned;
     {
@@ -709,7 +712,10 @@ TEST(BatchTest, ThreadedPDPlanRetainsSourcesAfterInputClonesAreReleased) {
     sequence->kv_state().start_pd_send(std::move(info));
   }
   SchedulerTaskQueue scheduler_tasks;
-  auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
+  auto connector = PDConnector::create(scheduler_tasks,
+                                       /*cache=*/nullptr,
+                                       /*transport=*/nullptr,
+                                       /*transfer_mode=*/"PUSH");
   ThreadPool thread_pool(/*num_threads=*/2);
   BatchGroup batches(/*dp_size=*/1);
   auto& batch = batches[0];
@@ -760,7 +766,10 @@ TEST(BatchTest, PDPlanRetiresSourcesAfterForwardCompletion) {
     info.mappings.emplace_back(make_mapping(BlockType::KV, {100}));
     sequence.kv_state().start_pd_send(std::move(info));
     SchedulerTaskQueue scheduler_tasks;
-    auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
+    auto connector = PDConnector::create(scheduler_tasks,
+                                         /*cache=*/nullptr,
+                                         /*transport=*/nullptr,
+                                         /*transfer_mode=*/"PUSH");
     BatchGroup batches(/*dp_size=*/1);
     auto& batch = batches[0];
     batch.add(&sequence);
@@ -2192,7 +2201,10 @@ TEST(BatchTest, ChunkedPDTransferUsesStepWindow) {
   seq.kv_state().start_pd_send(std::move(info));
 
   SchedulerTaskQueue scheduler_tasks;
-  auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
+  auto connector = PDConnector::create(scheduler_tasks,
+                                       /*cache=*/nullptr,
+                                       /*transport=*/nullptr,
+                                       /*transfer_mode=*/"PUSH");
   BatchGroup batches(1);
   auto& batch = batches[0];
   batch.add(&seq, 8);
@@ -2252,7 +2264,10 @@ TEST(BatchTest, PrefixCacheTransferIgnoresKvCacheCursor) {
   seq.kv_state().start_pd_send(std::move(info));
 
   SchedulerTaskQueue scheduler_tasks;
-  auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
+  auto connector = PDConnector::create(scheduler_tasks,
+                                       /*cache=*/nullptr,
+                                       /*transport=*/nullptr,
+                                       /*transfer_mode=*/"PUSH");
   BatchGroup batches(1);
   auto& batch = batches[0];
   batch.add(&seq, 2);
@@ -2270,58 +2285,6 @@ TEST(BatchTest, PrefixCacheTransferIgnoresKvCacheCursor) {
   const auto next = seq.kv_state().prepare_pd_push(/*seq_len=*/10,
                                                    /*kv_split_size=*/1);
   EXPECT_EQ(next.info.mappings.front().remote_ids, std::vector<uint64_t>{102});
-}
-
-TEST(BatchTest, ForwardInputPreservesTransferInfoAndBatchId) {
-  BlockManager::Options options;
-  options.num_blocks(8).block_size(4);
-  BlockManagerImpl manager(options);
-
-  RequestSamplingParam sampling_param;
-  StoppingChecker stopping_checker;
-  stopping_checker.set_max_generated_tokens(4);
-  SequenceParams seq_params;
-  seq_params.seq_capacity = 32;
-  seq_params.stopping_checker = &stopping_checker;
-  seq_params.sampling_param = &sampling_param;
-  seq_params.skip_special_tokens = true;
-  seq_params.echo = false;
-  seq_params.logprobs = false;
-  seq_params.enable_schedule_overlap = false;
-  seq_params.request_id = "req-1";
-
-  torch::Tensor input_embedding;
-  MMData mm_data;
-  IncrementalDecoder decoder("", 1, false, false);
-  Sequence seq(/*index=*/0,
-               /*token_ids=*/{1, 2, 3, 4, 5, 6, 7, 8},
-               input_embedding,
-               mm_data,
-               std::move(decoder),
-               seq_params);
-  seq.add_blocks(BlockType::KV, manager.allocate(2));
-
-  TransferKVInfo info;
-  info.request_id = "req-1";
-  info.mappings.emplace_back(make_mapping(BlockType::KV, {100, 101, 102, 103}));
-  info.dp_rank = 0;
-  info.remote_instance_info.dp_size = 1;
-  seq.kv_state().start_pd_send(std::move(info));
-
-  SchedulerTaskQueue scheduler_tasks;
-  auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
-  BatchGroup batches(1);
-  auto& batch = batches[0];
-  batch.add(&seq, 8);
-  connector->bind_batch(batches, 1);
-  ForwardInput input = batch.prepare_forward_input(ModelArgs());
-
-  ASSERT_EQ(input.transfer_kv_infos.size(), 1u);
-  const KVTransferMapping& mapping =
-      find_mapping(input.transfer_kv_infos[0], BlockType::KV);
-  EXPECT_EQ(mapping.local_ids, (std::vector<uint64_t>{1, 2}));
-  EXPECT_EQ(mapping.remote_ids, (std::vector<uint64_t>{100, 101}));
-  EXPECT_EQ(input.input_params.meta.batch_id, batch.batch_id());
 }
 
 TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
@@ -2363,7 +2326,10 @@ TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
   seq.kv_state().start_pd_send(std::move(info));
 
   SchedulerTaskQueue scheduler_tasks;
-  auto connector = PDConnector::create(scheduler_tasks, nullptr, nullptr);
+  auto connector = PDConnector::create(scheduler_tasks,
+                                       /*cache=*/nullptr,
+                                       /*transport=*/nullptr,
+                                       /*transfer_mode=*/"PUSH");
   BatchGroup batches(1);
   auto& batch = batches[0];
   batch.add(&seq, 4);

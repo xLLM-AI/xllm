@@ -38,40 +38,27 @@ class KVCacheManager;
 class KVTransferCoordinator;
 class PDCacheTransfer;
 class Request;
-class Sequence;
-
-bool has_rank_preserving_kv_groups(const proto::DisaggResponse& response);
 
 class DisaggPDConnector final : public PDConnector, private KVConnector {
  public:
   DisaggPDConnector(SchedulerTaskQueue& scheduler_tasks,
                     KVCacheManager* cache,
-                    std::shared_ptr<KVTransferCoordinator> transport);
+                    std::shared_ptr<KVTransferCoordinator> transport,
+                    std::string transfer_mode);
 
-  Status reserve_decode(Request& request,
-                        const InstanceInfo& prefill,
-                        const InstanceInfo& decode,
-                        bool push,
-                        int32_t& remote_status) override;
+  folly::Expected<int32_t, Status> reserve_decode(
+      Request& request,
+      const InstanceInfo& prefill,
+      const InstanceInfo& decode) override;
   PDConnector::Allocation reserve_destination(
       const std::shared_ptr<Request>& request) override;
-  bool register_destination(
-      std::unique_ptr<PDConnector::Reservation> reservation,
-      const std::string& peer) override;
   void bind_batch(BatchGroup& batches, uint32_t kv_split_size) override;
   Status send_first_generation(Request& request,
                                const InstanceInfo& prefill,
-                               const std::string& transfer_mode,
                                bool include_linear,
                                bool requires_bootstrap_hidden) override;
   bool complete_receive(Request& request,
-                        Sequence& sequence,
-                        const std::string& transfer_mode,
-                        int32_t src_dp_size,
-                        int32_t src_dp_rank,
-                        const std::vector<uint64_t>& src_cluster_ids,
-                        const std::vector<std::string>& src_addrs,
-                        std::vector<KVTransferMapping> mappings) override;
+                        std::optional<PDPullSource>&& pull_source) override;
   void release_remote(Request& request) override;
   std::shared_ptr<Request> claim(const std::string& id,
                                  const std::string& reservation) override;
@@ -84,8 +71,6 @@ class DisaggPDConnector final : public PDConnector, private KVConnector {
   void finish_transfers() override { wait_for_transfers(); }
 
  private:
-  friend class PDSchedulerTestPeer;
-
   struct PushOption final : TransferOption {
     PushOption(uint32_t rank, Batch& batch, uint32_t split)
         : dp_rank(rank), batch(batch), kv_split_size(split) {}
@@ -94,13 +79,6 @@ class DisaggPDConnector final : public PDConnector, private KVConnector {
     uint32_t kv_split_size;
   };
   BuildResult build_transfer_plan(TransferOption&& option) override;
-  static void advertise_pull_source(
-      Sequence& sequence,
-      const InstanceInfo& prefill,
-      bool include_linear,
-      proto::DisaggGenerationsRequest& generation);
-  bool reserve(const std::shared_ptr<Request>& request,
-               const std::string& peer);
   class DecodeReservation;
   class PushPlan;
   struct Waiting {
@@ -111,6 +89,7 @@ class DisaggPDConnector final : public PDConnector, private KVConnector {
   std::shared_ptr<Request> take_locked(const std::string& id,
                                        const std::string& reservation);
 
+  const std::string transfer_mode_;
   KVCacheManager* cache_;
   std::shared_ptr<KVTransferCoordinator> transport_;
   std::mutex channels_mutex_;

@@ -51,6 +51,8 @@ namespace {
 using RequestPtr = std::shared_ptr<Request>;
 
 constexpr int32_t kDecodeAllocationRetryBackoffMs = 10;
+constexpr char kDecodePromptTooLong[] =
+    "Request prompt exceeds decode KV cache capacity";
 
 // Returns true when |a| has lower scheduling priority than |b| (i.e. |a|
 // should be dispatched after |b|).  std::priority_queue is a max-heap, so the
@@ -92,11 +94,6 @@ void drain_dispatch_queue(
 }
 
 }  // namespace
-
-bool is_permanent_rejection(int32_t status_code) {
-  return status_code == kDecodeAddNewInvalidRequestStatusCode ||
-         status_code == kDecodeAddNewPromptTooLongStatusCode;
-}
 
 PDScheduler::~PDScheduler() {
   if (xservice_client_ != nullptr) {
@@ -314,7 +311,7 @@ void PDScheduler::release_dispatch_admission() {
   --pending_dispatch_requests_;
 }
 
-bool PDScheduler::enqueue_dispatched_request(std::shared_ptr<Request> request) {
+void PDScheduler::enqueue_dispatched_request(std::shared_ptr<Request> request) {
   bool queued = false;
   {
     std::lock_guard<std::mutex> lock(request_admission_mutex_);
@@ -329,7 +326,6 @@ bool PDScheduler::enqueue_dispatched_request(std::shared_ptr<Request> request) {
         {StatusCode::RESOURCE_EXHAUSTED,
          "Prefill request queue is full after Decode allocation"});
   }
-  return queued;
 }
 
 // prefill send new request to remote instance
@@ -368,7 +364,7 @@ void PDScheduler::dispatch_requests() {
     pending.pop();
     ScopeGuard release_admission([this] { release_dispatch_admission(); });
 
-    std::string selected_instance = request->state().decode_address;
+    const auto& selected_instance = request->state().decode_address;
     if (selected_instance.empty()) {
       output_dispatcher_->process_failed_request(
           request,
@@ -414,34 +410,39 @@ void PDScheduler::dispatch_requests() {
               << ", remote dp/tp=" << remote_topo.dp_size << "/"
               << remote_topo.tp_size;
     }
-    int32_t remote_status = 0;
-    Status status = pd_connector_->reserve_decode(
-        *request,
-        instance_info_,
-        remote_info,
-        options_.kv_cache_transfer_mode() == "PUSH",
-        remote_status);
-    if (!status.ok()) {
+    const auto reservation =
+        pd_connector_->reserve_decode(*request, instance_info_, remote_info);
+    if (!reservation.hasValue()) {
       release_failed_request(request);
-      output_dispatcher_->process_failed_request(request, status);
+      output_dispatcher_->process_failed_request(request, reservation.error());
       continue;
     }
     {
       std::lock_guard lock(linked_instances_mutex_);
       linked_instance_.emplace(selected_instance);
     }
+    const int32_t remote_status = *reservation;
     if (remote_status != 200) {
-      if (is_permanent_rejection(remote_status)) {
+      const bool invalid_request =
+          remote_status == kDecodeAddNewInvalidRequestStatusCode;
+      if (invalid_request ||
+          remote_status == kDecodeAddNewPromptTooLongStatusCode) {
         LOG(ERROR) << "Decode permanently rejected request, status_code="
                    << remote_status << ", request_id=" << request->request_id()
                    << ", prompt_tokens="
                    << request->state().prompt_tokens.size()
                    << ", selected_instance=" << selected_instance;
-        do_permanent_rejection(request, remote_status);
+        output_dispatcher_->process_failed_request(
+            request,
+            {invalid_request ? StatusCode::INVALID_ARGUMENT
+                             : StatusCode::RESOURCE_EXHAUSTED,
+             invalid_request ? "Decode rejected invalid PD service metadata"
+                             : kDecodePromptTooLong});
+        pd_connector_->retire(std::move(request), /*cache_prefix=*/true).get();
       } else {
         // Keep created_time order: retry from the local pending queue instead
         // of the MPMC queue, which is not FIFO across HTTP threads.
-        pending.push(request);
+        pending.push(std::move(request));
         release_admission.dismiss();
         // Decode cache pressure can last for an entire generation. Avoid
         // repeatedly issuing allocation RPCs while capacity is unchanged.
@@ -450,7 +451,7 @@ void PDScheduler::dispatch_requests() {
     } else {
       // Push to request_queue_; it will be executed by the engine.
       release_admission.dismiss();
-      enqueue_dispatched_request(request);
+      enqueue_dispatched_request(std::move(request));
     }
   }
 }
@@ -462,7 +463,6 @@ void PDScheduler::prefill_send_first_generation() {
 
   std::vector<std::shared_ptr<Request>> requests;
   for (auto& request : running_requests_) {
-    // Check if the request is a recently completed prefill request
     if (request->sequences()[0]->num_generated_tokens() == 1) {
       if (!options_.disable_log_stats()) {
         request->log_statistic(request->elapsed_seconds());
@@ -475,54 +475,39 @@ void PDScheduler::prefill_send_first_generation() {
       requests.emplace_back(std::move(request));
     }
   }
-  // No prefill request needs to be transferred to decode.
   if (requests.empty()) {
     return;
   }
 
-  prefill_threadpool_.schedule(
-      [this, requests = std::move(requests)]() mutable {
-        // send request first token to remote instance
-        // TODO: here we only support one sequence for now.
-        auto fail_request = [this](const std::shared_ptr<Request>& request,
-                                   Status status) {
-          release_failed_request(request);
-          output_dispatcher_->process_failed_request(request, status);
-          output_dispatcher_->wait_completion();
-          release_request_blocks(request, /*cache_prefix=*/true);
-        };
-        for (auto& request : requests) {
-          const Status status = pd_connector_->send_first_generation(
-              *request,
-              instance_info_,
-              options_.kv_cache_transfer_mode(),
-              has_linear_attention_layers(engine_->model_args()),
-              options_.num_speculative_tokens() > 0 &&
-                  SpeculativeConfig::is_eagle_family(
-                      options_.speculative_algorithm()));
-          if (!status.ok()) {
-            fail_request(request, status);
-            continue;
-          }
-          // Measure the handoff on the original ingress clock. Decode
-          // acknowledges only after restoring KV and accepting the first
-          // output; this includes the acknowledgement's return trip without
-          // comparing clocks on hosts.
-          request->record_server_first_token();
-          output_dispatcher_->wait_completion();
+  prefill_threadpool_.schedule([this,
+                                requests = std::move(requests)]() mutable {
+    const bool include_linear =
+        has_linear_attention_layers(engine_->model_args());
+    const bool requires_bootstrap_hidden =
+        options_.num_speculative_tokens() > 0 &&
+        SpeculativeConfig::is_eagle_family(options_.speculative_algorithm());
+    for (auto& request : requests) {
+      const Status status = pd_connector_->send_first_generation(
+          *request, instance_info_, include_linear, requires_bootstrap_hidden);
+      if (!status.ok()) {
+        release_failed_request(request);
+        output_dispatcher_->process_failed_request(request, status);
+      } else {
+        request->record_server_first_token();
+      }
+      output_dispatcher_->wait_completion();
+      auto release =
           pd_connector_->retire(std::move(request), /*cache_prefix=*/true);
-        }
-      });
+      if (!status.ok()) {
+        release.get();
+      }
+    }
+  });
 }
 
 void PDScheduler::release_failed_request(
     const std::shared_ptr<Request>& request) {
   pd_connector_->release_remote(*request);
-}
-
-void PDScheduler::release_request_blocks(std::shared_ptr<Request> request,
-                                         bool cache_prefix) {
-  pd_connector_->retire(std::move(request), cache_prefix).get();
 }
 
 bool PDScheduler::release_reservation(const std::string& req_id,
@@ -531,7 +516,7 @@ bool PDScheduler::release_reservation(const std::string& req_id,
   if (!request) {
     return false;
   }
-  release_request_blocks(std::move(request), /*cache_prefix=*/false);
+  pd_connector_->retire(std::move(request), /*cache_prefix=*/false).get();
   return true;
 }
 
@@ -541,12 +526,7 @@ bool PDScheduler::decode_recv_first_generation(
     const Token& first_token,
     double time_to_first_token_latency_seconds,
     double upstream_elapsed_seconds,
-    const std::string& kv_cache_transfer_mode,
-    std::vector<uint64_t> src_cluster_ids,
-    std::vector<std::string> src_addrs,
-    std::vector<KVTransferMapping> source_mappings,
-    int32_t src_dp_size,
-    int32_t src_dp_rank,
+    std::optional<PDPullSource>&& pull_source,
     torch::Tensor mtp_bootstrap_embedding,
     int32_t num_cached_tokens,
     int32_t mrope_position_delta) {
@@ -558,19 +538,30 @@ bool PDScheduler::decode_recv_first_generation(
   }
   bool kv_restored = false;
   ScopeGuard release_unqueued_blocks([this, &request, &kv_restored] {
-    release_request_blocks(std::move(request), kv_restored);
+    pd_connector_->retire(std::move(request), kv_restored).get();
   });
+  if (request->cancelled()) {
+    return false;
+  }
   if (!first_token.validate()) {
     LOG(ERROR) << "Invalid first token in Decode handoff, request_id: "
                << req_id;
     return false;
   }
-  const auto& sequences = request->sequences();
-  if (sequences.empty() || !sequences.front()) {
-    LOG(ERROR) << "Request has no valid sequences, request_id: " << req_id;
-    return false;
+  Sequence* sequence = request->sequences().front().get();
+  const bool requires_bootstrap_hidden =
+      options_.num_speculative_tokens() > 0 &&
+      SpeculativeConfig::is_eagle_family(options_.speculative_algorithm());
+  if (requires_bootstrap_hidden) {
+    const int64_t embedding_rank =
+        mtp_bootstrap_embedding.defined() ? mtp_bootstrap_embedding.dim() : 0;
+    if (embedding_rank != 1 &&
+        (embedding_rank != 2 || mtp_bootstrap_embedding.size(/*dim=*/0) != 1)) {
+      LOG(ERROR) << "Expected one MTP bootstrap embedding row, request_id: "
+                 << req_id;
+      return false;
+    }
   }
-  Sequence* sequence = sequences.front().get();
   if (num_cached_tokens < 0 ||
       static_cast<size_t>(num_cached_tokens) > sequence->num_prompt_tokens()) {
     LOG(WARNING) << "Invalid num_cached_tokens from prefill, request_id: "
@@ -581,24 +572,20 @@ bool PDScheduler::decode_recv_first_generation(
   }
   request->record_num_prefix_cache_tokens(
       static_cast<size_t>(num_cached_tokens));
-  if (options_.num_speculative_tokens() > 0 &&
-      SpeculativeConfig::is_eagle_family(options_.speculative_algorithm())) {
-    if (sequence->get_embedding_block_id() < 0) {
-      LOG(ERROR) << "Invalid MTP bootstrap slot, request_id: " << req_id;
-      return false;
-    }
-    if (!mtp_bootstrap_embedding.defined()) {
-      LOG(ERROR) << "Missing MTP bootstrap embedding, request_id: " << req_id;
-      return false;
-    }
-
-    sequence->update_mtp_bootstrap_embedding(mtp_bootstrap_embedding);
-  }
 
   sequence->set_mrope_position_delta(mrope_position_delta);
-  restore_disaggregated_latency(request.get(),
-                                time_to_first_token_latency_seconds,
-                                upstream_elapsed_seconds);
+  if (time_to_first_token_latency_seconds > 0 &&
+      sequence->time_to_first_token_latency_seconds() <= 0) {
+    sequence->set_time_to_first_token_latency_seconds(
+        time_to_first_token_latency_seconds);
+  }
+
+  const double cumulative_upstream_latency_seconds =
+      std::max(upstream_elapsed_seconds,
+               sequence->time_to_first_token_latency_seconds());
+  if (cumulative_upstream_latency_seconds > 0) {
+    request->set_upstream_latency_seconds(cumulative_upstream_latency_seconds);
+  }
   // Rebase the ITL clock to the moment Decode receives the first token. The
   // cumulative handoff latency is tracked by Request, while ITL only measures
   // the local interval after the first token is received.
@@ -606,17 +593,13 @@ bool PDScheduler::decode_recv_first_generation(
 
   const double prepare_seconds = receive_timer.elapsed_seconds();
 
-  if (!pd_connector_->complete_receive(*request,
-                                       *sequence,
-                                       kv_cache_transfer_mode,
-                                       src_dp_size,
-                                       src_dp_rank,
-                                       src_cluster_ids,
-                                       src_addrs,
-                                       std::move(source_mappings))) {
+  if (!pd_connector_->complete_receive(*request, std::move(pull_source))) {
     return false;
   }
   kv_restored = true;
+  if (requires_bootstrap_hidden) {
+    sequence->update_mtp_bootstrap_embedding(mtp_bootstrap_embedding);
+  }
   // Heterogeneous TP now restores the Prefill KV/linear state before Decode,
   // so its first token follows the same overlap protocol as every other PD
   // transfer path.  Appending the real token here bypasses last_step_token and
@@ -655,56 +638,25 @@ bool PDScheduler::decode_recv_first_generation(
   return true;
 }
 
-void PDScheduler::restore_disaggregated_latency(
-    Request* request,
-    double time_to_first_token_latency_seconds,
-    double upstream_elapsed_seconds) {
-  CHECK(request != nullptr);
-  CHECK(!request->sequences().empty());
-
-  Sequence* sequence = request->sequences()[0].get();
-  if (time_to_first_token_latency_seconds > 0 &&
-      sequence->time_to_first_token_latency_seconds() <= 0) {
-    sequence->set_time_to_first_token_latency_seconds(
-        time_to_first_token_latency_seconds);
-  }
-
-  const double cumulative_upstream_latency_seconds =
-      std::max(upstream_elapsed_seconds,
-               sequence->time_to_first_token_latency_seconds());
-  if (cumulative_upstream_latency_seconds > 0) {
-    request->set_upstream_latency_seconds(cumulative_upstream_latency_seconds);
-  }
-}
-
 PDConnector::Allocation PDScheduler::reserve_decode_destination(
     const std::shared_ptr<Request>& request) {
-  if (kv_cache_manager_->kv_cache_utilization() >=
-      options_.prefill_scheduling_memory_usage_threshold()) {
+  auto destination =
+      kv_cache_manager_->kv_cache_utilization() >=
+              options_.prefill_scheduling_memory_usage_threshold()
+          ? PDConnector::Allocation(folly::makeUnexpected(
+                Status{StatusCode::RESOURCE_EXHAUSTED,
+                       "Decode cache admission threshold reached"}))
+          : pd_connector_->reserve_destination(request);
+  auto* sequence = request->sequences().front().get();
+  if (!destination.hasValue() &&
+      kv_cache_manager_->exceeds_decode_capacity(sequence)) {
+    LOG(ERROR) << "Decode cannot fit request prompt at any load, "
+               << "request_id=" << request->request_id()
+               << ", prompt_tokens=" << sequence->num_prompt_tokens();
     return folly::makeUnexpected(
-        Status{StatusCode::RESOURCE_EXHAUSTED,
-               "Decode cache admission threshold reached"});
+        Status{StatusCode::INVALID_ARGUMENT, kDecodePromptTooLong});
   }
-  return pd_connector_->reserve_destination(request);
-}
-
-bool PDScheduler::exceeds_decode_capacity(Sequence* sequence) const {
-  return kv_cache_manager_->exceeds_decode_capacity(sequence);
-}
-
-void PDScheduler::do_permanent_rejection(
-    const std::shared_ptr<Request>& request,
-    int32_t status_code) {
-  CHECK(request != nullptr);
-  const bool invalid_request =
-      status_code == kDecodeAddNewInvalidRequestStatusCode;
-  output_dispatcher_->process_failed_request(
-      request,
-      {invalid_request ? StatusCode::INVALID_ARGUMENT
-                       : StatusCode::RESOURCE_EXHAUSTED,
-       invalid_request ? "Decode rejected invalid PD service metadata"
-                       : "Request prompt exceeds decode KV cache capacity"});
-  release_request_blocks(request, /*cache_prefix=*/true);
+  return destination;
 }
 
 void PDScheduler::get_latency_metrics(std::vector<int64_t>& ttft,
@@ -742,7 +694,7 @@ bool PDScheduler::unlink_instance(const std::string& instance_name,
                                   const int32_t dp_size,
                                   const int32_t src_kv_split_size) {
   for (auto& request : pd_connector_->detach(instance_name)) {
-    release_request_blocks(std::move(request), /*cache_prefix=*/false);
+    pd_connector_->retire(std::move(request), /*cache_prefix=*/false).get();
   }
 
   std::lock_guard<std::mutex> lock(linked_instances_mutex_);

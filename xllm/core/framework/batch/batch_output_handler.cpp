@@ -25,7 +25,7 @@ limitations under the License.
 #include <unordered_set>
 #include <vector>
 
-#include "core/util/tensor_helper.h"
+#include "core/util/slice.h"
 
 namespace xllm {
 namespace {
@@ -47,13 +47,13 @@ Token make_empty_logprob_placeholder(const Sequence& seq) {
   return Token(placeholder_token_id);
 }
 
-void update_sequence_embedding(Sequence* seq, const torch::Tensor& embedding) {
-  if (seq->cancelled() || !embedding.defined()) {
+void update_sequence_embedding(Sequence& seq, const torch::Tensor& embedding) {
+  if (seq.cancelled()) {
     return;
   }
-  torch::Tensor cur_seq_embed = safe_to(embedding, torch::kFloat32);
-  seq->update_embeddings(cur_seq_embed);
-  seq->update_mtp_bootstrap_embedding(cur_seq_embed);
+  torch::Tensor cur_seq_embed = embedding.to(/*dtype=*/torch::kFloat32);
+  seq.update_embeddings(cur_seq_embed);
+  seq.update_mtp_bootstrap_embedding(cur_seq_embed);
 }
 
 void fail_requests(const std::vector<Sequence*>& sequences,
@@ -101,15 +101,15 @@ void BatchOutputHandler::prepare(const BatchInputData& data) {
   clear();
   output_targets_.reserve(data.sequences.size());
   for (size_t seq_index = 0; seq_index < data.sequences.size(); ++seq_index) {
-    add_sequence_targets(data.sequences[seq_index],
+    add_sequence_targets(*data.sequences[seq_index],
                          data.allowed_max_tokens[seq_index]);
   }
 }
 
-void BatchOutputHandler::add_sequence_targets(Sequence* sequence,
+void BatchOutputHandler::add_sequence_targets(Sequence& sequence,
                                               uint32_t token_budget) {
-  const uint32_t n_tokens = static_cast<uint32_t>(sequence->tokens().size());
-  const uint32_t n_kv_cache_tokens = sequence->kv_state().kv_cache_tokens_num();
+  const uint32_t n_tokens = static_cast<uint32_t>(sequence.tokens().size());
+  const uint32_t n_kv_cache_tokens = sequence.kv_state().kv_cache_tokens_num();
   if (n_tokens <= n_kv_cache_tokens) {
     return;
   }
@@ -117,7 +117,7 @@ void BatchOutputHandler::add_sequence_targets(Sequence* sequence,
   const uint32_t q_seq_len =
       std::min(n_tokens - n_kv_cache_tokens, token_budget);
   const uint32_t seq_len = q_seq_len + n_kv_cache_tokens;
-  const auto& sample_slots = sequence->sample_slots();
+  const auto& sample_slots = sequence.sample_slots();
 
   if (sample_slots.empty()) {
     if (seq_len == n_tokens) {
@@ -132,8 +132,8 @@ void BatchOutputHandler::add_sequence_targets(Sequence* sequence,
         sample_source_position >= seq_len) {
       continue;
     }
-    output_targets_.emplace_back(OutputTarget{
-        sequence, sample_slot.sample_id, /*from_sample_slot=*/true});
+    output_targets_.emplace_back(
+        OutputTarget{sequence, /*from_sample_slot=*/true});
   }
 }
 
@@ -143,26 +143,26 @@ void BatchOutputHandler::process_sample_output(
     BatchOutputAction action) {
   const bool replace_fake_token = action == BatchOutputAction::COMMIT_PENDING;
   fail_requests(sequences, raw_output);
+  const auto& outputs = raw_output.outputs;
+  const size_t num_outputs = outputs.size();
 
   for (size_t output_idx = 0; output_idx < output_targets_.size();
        ++output_idx) {
     const auto& target = output_targets_[output_idx];
-    auto* seq = target.sequence;
-    CHECK(seq != nullptr);
+    auto* seq = &target.sequence.get();
 
     if (seq->cancelled() || seq->error_status().has_value()) {
       continue;
     }
 
-    if (output_idx < raw_output.outputs.size()) {
-      seq->record_speculative_token_stats(
-          raw_output.outputs[output_idx].speculative_token_stats);
-      const auto& seq_mm_embeddings =
-          raw_output.outputs[output_idx].mm_embeddings;
-      if (!seq_mm_embeddings.empty()) {
-        seq->update_mm_embeddings(
-            seq_mm_embeddings,
-            raw_output.outputs[output_idx].mm_embeddings_metadata);
+    Slice<RawToken> tokens;
+    if (output_idx < num_outputs) {
+      const auto& raw_sample = outputs[output_idx];
+      tokens = raw_sample.tokens;
+      seq->record_speculative_token_stats(raw_sample.speculative_token_stats);
+      if (!raw_sample.mm_embeddings.empty()) {
+        seq->update_mm_embeddings(raw_sample.mm_embeddings,
+                                  raw_sample.mm_embeddings_metadata);
       }
     }
 
@@ -170,10 +170,7 @@ void BatchOutputHandler::process_sample_output(
       continue;
     }
 
-    const bool missing_output = output_idx >= raw_output.outputs.size();
-    const bool empty_output =
-        !missing_output && raw_output.outputs[output_idx].tokens.empty();
-    if (missing_output || empty_output) {
+    if (tokens.empty()) {
       if (target.from_sample_slot) {
         append_token_for_sequence(
             seq, make_empty_logprob_placeholder(*seq), 0, replace_fake_token);
@@ -181,10 +178,9 @@ void BatchOutputHandler::process_sample_output(
       continue;
     }
 
-    const auto& raw_sample_output = raw_output.outputs[output_idx];
-    for (size_t token_idx = 0; token_idx < raw_sample_output.tokens.size();
-         ++token_idx) {
-      const auto& raw_token = raw_sample_output.tokens[token_idx];
+    const size_t num_tokens = tokens.size();
+    for (size_t token_idx = 0; token_idx < num_tokens; ++token_idx) {
+      const auto& raw_token = tokens[token_idx];
       append_token_for_sequence(
           seq, make_token(raw_token), token_idx, replace_fake_token);
       if (seq->error_status().has_value()) {
@@ -215,54 +211,45 @@ void BatchOutputHandler::process_sample_output(
                                sample_output.next_tokens.numel() > 0;
   const bool next_tokens_are_spec_width =
       has_next_tokens && sample_output.next_tokens.dim() == 2;
-  if (sample_output.embeddings.defined() && !next_tokens_are_spec_width) {
-    const int64_t num_seqs = sample_output.embeddings.size(0);
-    int64_t output_idx = 0;
-    for (auto* seq : sequences) {
-      CHECK_LT(output_idx, num_seqs);
-      update_sequence_embedding(seq, sample_output.embeddings[output_idx++]);
-    }
-  }
-  if (sample_output.embeddings.defined() && next_tokens_are_spec_width) {
-    const int64_t num_embedding_rows = sample_output.embeddings.size(0);
-    const int64_t num_token_rows = sample_output.next_tokens.size(0);
-    int64_t output_idx = 0;
-    for (auto* seq : sequences) {
-      CHECK_LT(output_idx, num_token_rows);
-      CHECK_LT(output_idx, num_embedding_rows);
-      const auto curr_next_tokens = sample_output.next_tokens[output_idx];
-
-      int64_t last_token_idx = -1;
-      const int64_t num_tokens = curr_next_tokens.size(0);
-      for (int64_t token_idx = 0; token_idx < num_tokens; ++token_idx) {
-        if (curr_next_tokens[token_idx].item<int64_t>() < 0) {
-          break;
-        }
-        last_token_idx = token_idx;
+  constexpr int64_t kSequenceAxis = 0;
+  const auto& embeddings = sample_output.embeddings;
+  if (embeddings.defined()) {
+    const int64_t num_sequences = static_cast<int64_t>(sequences.size());
+    CHECK_LE(num_sequences, embeddings.size(kSequenceAxis));
+    if (!next_tokens_are_spec_width) {
+      for (int64_t i = 0; i < num_sequences; ++i) {
+        update_sequence_embedding(*sequences[i], embeddings[i]);
       }
-
-      if (last_token_idx >= 0) {
-        torch::Tensor token_embeddings = sample_output.embeddings[output_idx];
+    } else {
+      CHECK_LE(num_sequences, sample_output.next_tokens.size(kSequenceAxis));
+      for (int64_t i = 0; i < num_sequences; ++i) {
+        const auto next_tokens = sample_output.next_tokens[i];
+        const int64_t num_token_slots = next_tokens.numel();
+        int64_t num_accepted = 0;
+        while (num_accepted < num_token_slots &&
+               next_tokens[num_accepted].item<int64_t>() >= 0) {
+          ++num_accepted;
+        }
+        if (num_accepted == 0) {
+          continue;
+        }
+        auto token_embeddings = embeddings[i];
         if (token_embeddings.dim() > 1) {
-          CHECK_LT(last_token_idx, token_embeddings.size(0))
-              << "speculative embedding token index out of range";
-          token_embeddings = token_embeddings[last_token_idx];
+          token_embeddings = token_embeddings[num_accepted - 1];
         }
-        update_sequence_embedding(seq, token_embeddings);
+        update_sequence_embedding(*sequences[i], token_embeddings);
       }
-      ++output_idx;
     }
   }
 
-  // if sample_output.next_tokens not defined,
-  // sample_output.next_tokens.size(0) value is 0,
-  // this means all sequences are in prefill stage status.
-  const int64_t num_outputs = sample_output.next_tokens.size(0);
+  const size_t num_outputs =
+      has_next_tokens
+          ? static_cast<size_t>(sample_output.next_tokens.size(kSequenceAxis))
+          : 0;
   for (size_t output_idx = 0; output_idx < output_targets_.size();
        ++output_idx) {
     const auto& target = output_targets_[output_idx];
-    auto* seq = target.sequence;
-    CHECK(seq != nullptr);
+    auto* seq = &target.sequence.get();
     if (seq->cancelled() || seq->error_status().has_value()) {
       continue;
     }
@@ -271,7 +258,7 @@ void BatchOutputHandler::process_sample_output(
       continue;
     }
 
-    if (output_idx >= static_cast<size_t>(num_outputs)) {
+    if (output_idx >= num_outputs) {
       if (target.from_sample_slot) {
         append_token_for_sequence(
             seq, make_empty_logprob_placeholder(*seq), 0, replace_fake_token);
@@ -307,7 +294,6 @@ void BatchOutputHandler::process_sample_output(
     const Token token =
         sample_output.token_at(static_cast<int64_t>(output_idx));
 
-    // always append a token, maybe true or fake token
     append_token_for_sequence(seq, token, 0, replace_fake_token);
   }
   finish_sample_output(action);
@@ -323,7 +309,6 @@ void BatchOutputHandler::append_token_for_sequence(Sequence* seq,
                                                    const Token& token,
                                                    int32_t token_idx,
                                                    bool replace_fake_token) {
-  // always append a token, maybe true or fake token
   if (!replace_fake_token) {
     seq->append_token(token);
   } else if (!seq->cancelled()) {
