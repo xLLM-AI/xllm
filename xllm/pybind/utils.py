@@ -96,8 +96,9 @@ def _configure_cpp_chat_template(
     use_cpp_chat_template: bool,
     model_type: str,
     use_minijinja: bool,
+    use_glm53_chat_template: bool,
 ) -> None:
     configure = getattr(xllm_export, "configure_cpp_chat_template", None)
     if not callable(configure):
         raise ValueError("xllm_export.configure_cpp_chat_template is not available. Please rebuild xllm_export.")
-    configure(use_cpp_chat_template, model_type, use_minijinja)
+    configure(use_cpp_chat_template, model_type, use_minijinja, use_glm53_chat_template)

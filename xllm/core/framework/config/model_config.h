@@ -38,6 +38,8 @@ class ModelConfig final {
   void from_json(const JsonReader& json);
   void append_config_json(nlohmann::ordered_json& config_json) const;
   void initialize();
+  [[nodiscard]] bool use_glm53_chat_template_for(
+      std::string_view model_type) const;
   void normalize_cpp_chat_template(const std::string& model_type);
 
   [[nodiscard]] static bool is_python_model_impl(std::string_view model_impl);
@@ -65,6 +67,7 @@ class ModelConfig final {
          "use_audio_in_video",
          "use_cpp_chat_template",
          "use_minijinja",
+         "use_glm53_chat_template",
          "audio_max_upload_file_mb",
          "audio_max_decode_duration_s"}};
     return kOptionCategory;
@@ -108,6 +111,8 @@ class ModelConfig final {
   PROPERTY(bool, use_cpp_chat_template) = true;
 
   PROPERTY(bool, use_minijinja) = false;
+
+  PROPERTY(bool, use_glm53_chat_template) = false;
 
   PROPERTY(int32_t, audio_max_upload_file_mb) = 25;
 

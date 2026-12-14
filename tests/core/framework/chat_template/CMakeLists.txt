@@ -9,6 +9,7 @@ cc_test (
   DEPS
     :config
     :chat_template_factory
+    :glm53_chat_template
     :rust_chat_template
     :jinja_chat_template
     :deepseek_v32_cpp_template
@@ -46,5 +47,16 @@ cc_test (
     deepseek_v4_cpp_template_test.cpp
   DEPS
     :deepseek_v4_cpp_template
+    GTest::gtest_main
+)
+
+cc_test(
+  CPU_ONLY
+  NAME
+    glm53_chat_template_test
+  SRCS
+    glm53_chat_template_test.cpp
+  DEPS
+    :glm53_chat_template
     GTest::gtest_main
 )

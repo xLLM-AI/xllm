@@ -21,6 +21,7 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "core/framework/chat_template/glm53_chat_template.h"
 #include "core/framework/chat_template/rust_chat_template.h"
 #include "core/framework/config/model_config.h"
 #include "framework/chat_template/chat_template_factory.h"
@@ -36,7 +37,9 @@ class ScopedChatTemplateConfig final {
  public:
   explicit ScopedChatTemplateConfig(bool enabled, bool use_minijinja = false)
       : old_value_(ModelConfig::get_instance().use_cpp_chat_template()),
-        old_minijinja_(ModelConfig::get_instance().use_minijinja()) {
+        old_minijinja_(ModelConfig::get_instance().use_minijinja()),
+        old_glm53_(ModelConfig::get_instance().use_glm53_chat_template()) {
+    ModelConfig::get_instance().use_glm53_chat_template(false);
     ModelConfig::get_instance().use_minijinja(use_minijinja);
     ModelConfig::get_instance().use_cpp_chat_template(enabled);
   }
@@ -44,11 +47,13 @@ class ScopedChatTemplateConfig final {
   ~ScopedChatTemplateConfig() {
     ModelConfig::get_instance().use_cpp_chat_template(old_value_);
     ModelConfig::get_instance().use_minijinja(old_minijinja_);
+    ModelConfig::get_instance().use_glm53_chat_template(old_glm53_);
   }
 
  private:
   bool old_value_;
   bool old_minijinja_;
+  bool old_glm53_;
 };
 
 TEST(ChatTemplateFactory, DeepseekV32FallsBackToJinjaWhenFlagDisabled) {
@@ -102,6 +107,46 @@ TEST(ChatTemplateFactory, NonDeepseekModelUsesJinjaWhenFlagEnabled) {
   EXPECT_NE(dynamic_cast<JinjaChatTemplate*>(impl.get()), nullptr);
   EXPECT_EQ(dynamic_cast<DeepseekV32CppTemplate*>(impl.get()), nullptr);
   EXPECT_EQ(dynamic_cast<DeepseekV4CppTemplate*>(impl.get()), nullptr);
+}
+
+TEST(ChatTemplateFactory, Glm53RequiresExplicitOptInOnSharedModelType) {
+  ScopedChatTemplateConfig flags(/*enabled=*/true, /*use_minijinja=*/true);
+  auto& config = ModelConfig::get_instance();
+  TokenizerArgs args;
+  args.chat_template("custom");
+  config.normalize_cpp_chat_template("glm_moe_dsa");
+  const auto legacy = ChatTemplateFactory::create(args, "glm_moe_dsa");
+  EXPECT_EQ(legacy->apply({}), "custom");
+
+  config.use_cpp_chat_template(true);
+  config.use_glm53_chat_template(true);
+  config.normalize_cpp_chat_template("glm_moe_dsa");
+  const auto native = ChatTemplateFactory::create(args, "glm_moe_dsa");
+  EXPECT_NE(dynamic_cast<Glm53ChatTemplate*>(native.get()), nullptr);
+  EXPECT_EQ(native->apply({}),
+            "[gMASK]<sop><|system|>Reasoning Effort: Max<|assistant|><think>");
+
+  config.use_cpp_chat_template(false);
+  const auto custom = ChatTemplateFactory::create(args, "glm_moe_dsa");
+  EXPECT_EQ(custom->apply({}), "custom");
+}
+
+TEST(ChatTemplateFactory, Glm53FlashRendersMediaOnlyForTargetModels) {
+  ScopedChatTemplateConfig flags(/*enabled=*/true);
+  auto& config = ModelConfig::get_instance();
+  config.use_glm53_chat_template(true);
+  const ChatMessages messages = {
+      {"user", MMContentVec{{"image_url", ImageURL{}}}}};
+  for (const char* type : {"glm5_next", "glm5_3_flash", "glm5_next_text"}) {
+    config.normalize_cpp_chat_template(type);
+    const auto impl = ChatTemplateFactory::create(TokenizerArgs{}, type);
+    EXPECT_EQ(
+        impl->apply(messages),
+        "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>"
+        "<|begin_of_image|><|image|><|end_of_image|><|assistant|><think>");
+  }
+  config.normalize_cpp_chat_template("qwen3");
+  EXPECT_FALSE(config.use_cpp_chat_template());
 }
 
 TEST(ChatTemplateFactory, MiniJinjaRendersGlmToolsAndReasoning) {

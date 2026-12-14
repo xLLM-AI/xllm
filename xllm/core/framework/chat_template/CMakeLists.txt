@@ -89,6 +89,17 @@ cc_library(
     :tokenizer
 )
 
+cc_library(
+  NAME
+    glm53_chat_template
+  HDRS
+    glm53_chat_template.h
+  SRCS
+    glm53_chat_template.cpp
+  DEPS
+    :chat_template
+)
+
 # Factory (depends on all implementations)
 cc_library (
   NAME
@@ -100,6 +111,7 @@ cc_library (
   DEPS
     :chat_template
     :config
+    :glm53_chat_template
     :jinja_chat_template
     :rust_chat_template
     :deepseek_v32_cpp_template

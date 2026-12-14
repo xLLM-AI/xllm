@@ -19,6 +19,7 @@ limitations under the License.
 
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
+#include "core/framework/model/model_type.h"
 
 DEFINE_string(model_id, "", "hf model name.");
 
@@ -128,6 +129,12 @@ DEFINE_bool(use_minijinja,
             "Render Jinja chat templates with Rust MiniJinja. Native C++ "
             "templates still take precedence when enabled.");
 
+DEFINE_bool(use_glm53_chat_template,
+            false,
+            "Enable the native GLM-5.3 or GLM-5.3-Flash renderer when "
+            "use_cpp_chat_template is enabled. Earlier GLM models sharing "
+            "glm_moe_dsa require their own Jinja templates.");
+
 namespace xllm {
 namespace {
 
@@ -159,6 +166,7 @@ void ModelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(use_audio_in_video);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(use_cpp_chat_template);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(use_minijinja);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(use_glm53_chat_template);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(audio_max_upload_file_mb);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(audio_max_decode_duration_s);
 }
@@ -170,12 +178,20 @@ bool ModelConfig::is_python_model_impl(std::string_view model_impl) {
   return model_impl == "python" || model_impl == "py";
 }
 
+bool ModelConfig::use_glm53_chat_template_for(
+    std::string_view model_type) const {
+  return use_cpp_chat_template() && use_glm53_chat_template() &&
+         (model_type == "glm_moe_dsa" ||
+          is_glm5_next_target_model_type(model_type));
+}
+
 void ModelConfig::normalize_cpp_chat_template(const std::string& model_type) {
   if (!use_cpp_chat_template()) {
     return;
   }
 
-  if (is_cpp_chat_template_supported_model(model_type)) {
+  if (is_cpp_chat_template_supported_model(model_type) ||
+      use_glm53_chat_template_for(model_type)) {
     return;
   }
 
@@ -203,6 +219,7 @@ void ModelConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(use_audio_in_video);
   XLLM_CONFIG_ASSIGN_FROM_JSON(use_cpp_chat_template);
   XLLM_CONFIG_ASSIGN_FROM_JSON(use_minijinja);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(use_glm53_chat_template);
   XLLM_CONFIG_ASSIGN_FROM_JSON(audio_max_upload_file_mb);
   XLLM_CONFIG_ASSIGN_FROM_JSON(audio_max_decode_duration_s);
 }
@@ -244,6 +261,8 @@ void ModelConfig::append_config_json(
       config_json, default_config, use_cpp_chat_template);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, use_minijinja);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, use_glm53_chat_template);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, audio_max_upload_file_mb);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

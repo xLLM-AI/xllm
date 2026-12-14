@@ -233,6 +233,14 @@ class ArgumentParser:
             help="Whether to use native C++ chat template for supported models.",
         )
         self.parser.add_argument(
+            "--use_glm53_chat_template",
+            nargs="?",
+            const=True,
+            default=False,
+            type=_str_to_bool,
+            help="Enable the native GLM-5.3 or GLM-5.3-Flash renderer with use_cpp_chat_template.",
+        )
+        self.parser.add_argument(
             "--use_minijinja",
             nargs="?",
             const=True,

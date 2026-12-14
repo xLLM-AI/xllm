@@ -18,8 +18,10 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include "core/framework/chat_template/chat_template.h"
+#include "core/framework/chat_template/glm53_chat_template.h"
 #include "core/framework/chat_template/rust_chat_template.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 #include "framework/chat_template/deepseek_v32_cpp_template.h"
 #include "framework/chat_template/deepseek_v4_cpp_template.h"
@@ -31,6 +33,12 @@ std::unique_ptr<ChatTemplate> ChatTemplateFactory::create(
     const TokenizerArgs& tokenizer_args,
     const std::string& model_type) {
   const auto& config = ModelConfig::get_instance();
+  if (config.use_glm53_chat_template_for(model_type)) {
+    LOG(INFO) << "Using native GLM-5.3 chat template for model_type: "
+              << model_type;
+    return std::make_unique<Glm53ChatTemplate>(
+        /*multimodal=*/is_glm5_next_target_model_type(model_type));
+  }
   if (config.use_cpp_chat_template()) {
     if (model_type == "deepseek_v32") {
       LOG(INFO) << "Using native C++ chat template for "
@@ -41,8 +49,8 @@ std::unique_ptr<ChatTemplate> ChatTemplateFactory::create(
                 << "model_type: " << model_type;
       return std::make_unique<DeepseekV4CppTemplate>(tokenizer_args);
     } else {
-      LOG(FATAL) << "cpp_chat_template only support deepseekv32, deepseekv4 "
-                    "and deepseekv41 models currently.";
+      LOG(FATAL) << "No native chat template enabled for model_type: "
+                 << model_type;
     }
   }
   if (config.use_minijinja()) {
