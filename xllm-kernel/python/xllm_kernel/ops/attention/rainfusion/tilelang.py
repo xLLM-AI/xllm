@@ -584,9 +584,9 @@ def _prepare_device_kernels(device_index: int) -> RainfusionKernels:
     )
 
 
-def prepare_kernels(device_type: str, device_index: int | None) -> RainfusionKernels:
+def prepare_kernels(device_index: int | None) -> RainfusionKernels:
     """Prepare the cached specialization pair for the selected NPU."""
-    if not current_platform.is_npu() or device_type not in ("npu", "privateuseone"):
+    if not current_platform.is_npu():
         raise ValueError("MiniMax-H3 RainFusion TileLang kernels require an NPU device")
     if device_index is None:
         device_index = torch.npu.current_device()
@@ -595,7 +595,7 @@ def prepare_kernels(device_type: str, device_index: int | None) -> RainfusionKer
 
 def prepare_for_device(device: torch.device) -> RainfusionKernels:
     """Return the cached specialization pair for this torch NPU device."""
-    return prepare_kernels(device.type, device.index)
+    return prepare_kernels(device.index)
 
 
 __all__ = [
