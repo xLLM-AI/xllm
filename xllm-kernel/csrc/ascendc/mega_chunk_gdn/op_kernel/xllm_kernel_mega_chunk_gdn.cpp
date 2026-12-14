@@ -794,8 +794,11 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
             reinterpret_cast<__gm__ int32_t *>(cu_seqlens_ptr));
 #ifdef MEGA_CHUNK_GDN_BLOCKED_SOLVE
     constexpr bool CanPipelineKktSolve = false;
+    constexpr bool use_precomputed_m_neg = false;
 #else
     constexpr bool CanPipelineKktSolve = true;
+    // Only the single-tile solver can consume -M directly from KKT.
+    constexpr bool use_precomputed_m_neg = !mk_solve::kPairedSolve;
 #endif
     const uint32_t kkt_solve_group_size =
         static_cast<uint32_t>(H) / num_key_heads;
@@ -838,12 +841,6 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
     }
 
     GDN_STAGE_SYNC();
-
-#ifdef MEGA_CHUNK_GDN_PRECOMPUTED_M_NEG
-    const bool use_precomputed_m_neg = !reuse_group_kk;
-#else
-    constexpr bool use_precomputed_m_neg = false;
-#endif
 
     mk_kkt::kkt_kernel<D, C>(
         reinterpret_cast<__gm__ ComputeT *>(k_ptr), reinterpret_cast<__gm__ ComputeT *>(beta_t_ptr),

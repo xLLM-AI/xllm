@@ -620,9 +620,8 @@ AICORE inline void invert_single_tile(Mat scratch,
   wait_flag(PIPE_FIX, PIPE_MTE1, EVENT_ID0)
 /*
  * An even number of independent 128x128 inverses share the two L0 buffer
- * sets.  The arithmetic and every FP16 L1 rounding boundary match
- * InvertSingleTile;
- * only independent matrices are interleaved so MTE1, Cube and FixPipe can
+ * sets. This paired solver consumes the original KKT matrix and
+ * forms -M itself. Only independent matrices interleave so the pipelines can
  * overlap.  X and Y are intentionally swapped after initialization to avoid
  * keeping a fourth per-matrix L1 tile.
  */
@@ -889,6 +888,11 @@ AICORE inline void InvertTilesInterleavedBSND(
 #undef GDN_PAIR_MATMUL_KEEP_C
 #undef GDN_PAIR_COMMIT_AB
 #undef GDN_PAIR_ACQUIRE_AB
+
+// Paired solves form -M internally, including when mixed with a tail tile.
+constexpr bool kPairedSolve = true;
+#else
+constexpr bool kPairedSolve = false;
 #endif
 
 /*
@@ -932,7 +936,6 @@ AICORE inline void TriInvRecUnrollKernel(__gm__ StoreT* M_inv,
   /* Initializations */
   constexpr uint32_t TileLen = MatrixSize * MatrixSize;
   constexpr uint32_t FractalSize = 16;  // fractal size for half
-  constexpr uint32_t NumFractalsRowWise = MatrixSize / FractalSize;
   constexpr uint32_t NumL0Buffers = 2;
 
   const uint32_t core_id = get_block_idx();
