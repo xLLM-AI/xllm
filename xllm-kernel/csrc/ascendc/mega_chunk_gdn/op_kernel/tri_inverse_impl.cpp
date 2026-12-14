@@ -472,6 +472,45 @@ AICORE inline void InvertSingleTile(TileL1AB X_l1_tile,
   wait_flag(PIPE_M, PIPE_MTE1, event_0);
   wait_flag(PIPE_FIX, PIPE_M, event_0);
 
+  // Repeated keys and a near-unit update gate make the diagonal power
+  // series cancel large FP16 intermediates. Correct the 16x16 inverses
+  // with one Newton-Schulz step before the recursive products amplify it.
+  // For A = I + diag_blocks(M), form R = I - X - diag_blocks(M) @ X
+  // in FP32. The negative matrix and both scratch tiles are already local.
+  TMOV(a_l0_tile[0], I_neg_l1_tile);
+  TMOV(b_l0_tile[0], I_neg_l1_tile);
+  TMOV(b_l0_tile[1], X_l1_tile);
+  TMOV(a_l0_tile[1], Zero_l1_tile);
+  set_flag(PIPE_MTE1, PIPE_M, event_0);
+  wait_flag(PIPE_MTE1, PIPE_M, event_0);
+  TMATMUL(c_l0_tile[1], a_l0_tile[0], b_l0_tile[0]);
+  TMATMUL_ACC(c_l0_tile[1], c_l0_tile[1], a_l0_tile[0], b_l0_tile[1]);
+  CopyDiagonalFractalsL1ToL0<InputT, FractalSize, MatrixSize>(M_neg_l1_tile,
+                                                              a_l0_tile[1]);
+  set_flag(PIPE_MTE1, PIPE_M, event_1);
+  wait_flag(PIPE_MTE1, PIPE_M, event_1);
+  TMATMUL_ACC(c_l0_tile[1], c_l0_tile[1], a_l0_tile[1], b_l0_tile[1]);
+  set_flag(PIPE_M, PIPE_FIX, event_0);
+  wait_flag(PIPE_M, PIPE_FIX, event_0);
+  TMOV(Y_l1_tile, c_l0_tile[1]);
+  set_flag(PIPE_FIX, PIPE_MTE1, event_0);
+  wait_flag(PIPE_FIX, PIPE_MTE1, event_0);
+
+  // X <- X + X @ R squares the residual in exact arithmetic. Keep X in
+  // c_l0_tile[0] for the single-fractal case, which skips recursion.
+  TMOV(a_l0_tile[0], X_l1_tile);
+  TMOV(b_l0_tile[0], I_l1_tile);
+  TMOV(b_l0_tile[1], Y_l1_tile);
+  set_flag(PIPE_MTE1, PIPE_M, event_0);
+  wait_flag(PIPE_MTE1, PIPE_M, event_0);
+  TMATMUL(c_l0_tile[0], a_l0_tile[0], b_l0_tile[0]);
+  TMATMUL_ACC(c_l0_tile[0], c_l0_tile[0], a_l0_tile[0], b_l0_tile[1]);
+  set_flag(PIPE_M, PIPE_FIX, event_1);
+  wait_flag(PIPE_M, PIPE_FIX, event_1);
+  TMOV(X_l1_tile, c_l0_tile[0]);
+  set_flag(PIPE_FIX, PIPE_MTE1, event_1);
+  wait_flag(PIPE_FIX, PIPE_MTE1, event_1);
+
   /*
    * Unrolled recursion part:
    * Upper-tri (swap_parity=false):

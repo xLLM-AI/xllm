@@ -208,3 +208,67 @@ def test_mtp_rejected_prefix_matches_single_token_recurrence(draft_width: int, g
                     torch.roll(checkpoints_cpu, shifts=1, dims=0), checkpoints_cpu, rtol=_STATE_RTOL, atol=_STATE_ATOL
                 )
     torch.npu.synchronize()
+
+
+@pytest.mark.parametrize("key_heads,value_heads", [(1, 1), (4, 12)])
+def test_repeated_key_prefill_matches_single_token_recurrence(key_heads: int, value_heads: int) -> None:
+    # Two full chunks and a tail. With a strong update gate and little decay,
+    # repeated keys give nearly unit entries below the triangular diagonal.
+    device = torch.device("npu:0")
+    tokens, dim = 257, 128
+    channels = (2 * key_heads + value_heads) * dim
+    qkv = torch.zeros((tokens, channels), device=device, dtype=torch.bfloat16)
+    qkv[:, ::dim] = 1
+    z = torch.ones((tokens, value_heads, dim), device=device, dtype=torch.bfloat16)
+    b = torch.full((tokens, value_heads), 4.0, device=device, dtype=torch.bfloat16)
+    a = torch.full_like(b, -5.0)
+    conv_weight = torch.zeros((4, channels), device=device, dtype=torch.bfloat16)
+    conv_weight[-1].fill_(1)
+    a_log = torch.zeros(value_heads, device=device, dtype=torch.float32)
+    dt_bias = torch.zeros_like(a_log)
+    norm_weight = torch.ones(dim, device=device, dtype=torch.bfloat16)
+    slot = torch.zeros(1, device=device, dtype=torch.int32)
+    no_state = torch.full_like(slot, -1)
+    conv = torch.zeros((1, 3, channels), device=device, dtype=torch.bfloat16)
+    state = torch.zeros((1, value_heads, dim, dim), device=device, dtype=torch.float32)
+    reference_conv, reference_state = conv.clone(), state.clone()
+
+    output = torch.ops.xllm_ops.mega_gdn_prefill(
+        qkv,
+        b,
+        a,
+        z,
+        conv_weight,
+        conv,
+        a_log,
+        dt_bias,
+        no_state,
+        slot,
+        no_state,
+        slot,
+        state,
+        torch.tensor([0, tokens], device=device, dtype=torch.int32),
+        norm_weight,
+        value_heads * ((tokens + 127) // 128),
+    )
+    expected = [
+        torch.ops.xllm_ops.mega_gdn_decode(
+            qkv[:1],
+            z[:1],
+            b[:1],
+            a[:1],
+            conv_weight,
+            reference_conv,
+            a_log,
+            dt_bias,
+            reference_state,
+            slot,
+            slot,
+            norm_weight,
+            True,
+        )
+        for _ in range(tokens)
+    ]
+    torch.testing.assert_close(output, torch.cat(expected), rtol=_OUTPUT_RTOL, atol=_OUTPUT_ATOL)
+    torch.testing.assert_close(conv, reference_conv, rtol=0, atol=0)
+    torch.testing.assert_close(state, reference_state, rtol=_STATE_RTOL, atol=_STATE_ATOL)
