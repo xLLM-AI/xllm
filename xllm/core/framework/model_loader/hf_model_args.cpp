@@ -602,10 +602,8 @@ void load_vision_preprocessor_args(const JsonReader& reader,
   args.mm_image_temporal_patch_size() =
       field(/*key=*/"temporal_patch_size", /*default_value=*/0);
   const int32_t default_merge_size =
-      args.model_type() == "minimax_m3_vl"
-          ? field(/*key=*/"img_token_compression_config.spatial_merge_size",
-                  /*default_value=*/0)
-          : 0;
+      field(/*key=*/"img_token_compression_config.spatial_merge_size",
+            /*default_value=*/0);
   args.mm_image_merge_size() = field(/*key=*/"merge_size", default_merge_size);
   args.mm_image_feature_size() =
       field(/*key=*/"image_feature_size", /*default_value=*/0);
