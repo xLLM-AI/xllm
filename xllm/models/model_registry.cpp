@@ -739,6 +739,11 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
   const std::string& task_type = config.dit_h3_task_type();
   const bool a3_ref2va = python_npu && minimax_h3 && task_type == "ref2va" &&
                          Platform::is_ascend_a3();
+  if (config.w8a8_dynamic_enabled()) {
+    CHECK(python_npu && minimax_h3)
+        << "dit_online_quantization=w8a8_dynamic requires Python MiniMax-H3 "
+           "on Ascend NPU";
+  }
   if (config.dit_minimax_h3_rainfusion_enabled() ||
       config.dit_minimax_h3_vae_decoder_partition()) {
     CHECK(a3_ref2va && parallel.world_size() == 16)
@@ -790,11 +795,6 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
              "on 4, 8 or 16 A3 ranks, with TP*SP=world, VAE=world, CFG1 and "
              "DP1";
       CHECK_EQ(config.max_requests_per_batch(), 1);
-      const char* transformer_component =
-          task_type == "ref2va" ? "transformer_ref" : "transformer";
-      CHECK(
-          context.get_quant_args(transformer_component).quant_method().empty())
-          << "Python MiniMax-H3 requires dense floating point weights";
       return std::make_unique<PyDiTModel>(context);
     }
     LOG(ERROR) << "Python DiT is unavailable for " << context.model_type()
