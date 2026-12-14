@@ -154,6 +154,10 @@ class PackedConditioning:
     local_rows: int
     padded_rows: int
 
+    def local_indices(self, indices: torch.Tensor) -> torch.Tensor:
+        padding = self.padded_rows - self.layout.tags.numel()
+        return F.pad(indices, (0, padding)).narrow(0, self.local_start, self.local_rows)
+
 
 def _local_rows(tensor: torch.Tensor, offset: int, start: int, end: int) -> torch.Tensor:
     return tensor[:, max(0, start - offset) : max(0, end - offset)]
@@ -803,9 +807,7 @@ class MiniMaxH3Denoiser(nn.Module):
         hidden = self._pack_hidden(video, audio, conditioning)
         temb = model.time_embedder(model.time_proj(timestep))
 
-        padding = conditioning.padded_rows - layout.tags.numel()
-        modulation_indices = F.pad(timestep_indices * 3 + layout.tags, (0, padding))
-        modulation_indices = modulation_indices.narrow(0, conditioning.local_start, conditioning.local_rows)
+        modulation_indices = conditioning.local_indices(timestep_indices * 3 + layout.tags)
         block_kwargs = dict(
             temb=temb,
             modulation_indices=modulation_indices,
@@ -872,10 +874,7 @@ class MiniMaxH3Denoiser(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         model = self.model
         layout = conditioning.layout
-        padding = conditioning.padded_rows - layout.tags.numel()
-        local_timesteps = F.pad(timestep_indices, (0, padding)).narrow(
-            0, conditioning.local_start, conditioning.local_rows
-        )
+        local_timesteps = conditioning.local_indices(timestep_indices)
         hidden = model.norm_out(hidden, temb, local_timesteps).float()
         video = model.proj_out(hidden)
         audio = model.audio_proj_out(hidden)
