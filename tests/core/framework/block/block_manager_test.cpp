@@ -171,7 +171,7 @@ KVCacheManager::Options make_linear_state_pool_options(
 
 ModelArgs make_shared_cache_model_args() {
   ModelArgs args;
-  args.model_type("qwen3_next")
+  args.model_type("qwen3_5_text")
       .n_layers(4)
       .n_heads(1)
       .n_kv_heads(1)

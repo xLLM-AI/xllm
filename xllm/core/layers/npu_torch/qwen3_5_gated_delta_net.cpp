@@ -24,6 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/constants.h"
+#include "core/common/flash_comm1_context.h"
 #include "core/kernels/npu/xllm_ops/mega_gdn_constants.h"
 #include "core/kernels/ops_api.h"
 #include "core/util/tensor_helper.h"
@@ -216,12 +217,48 @@ Qwen3_5GatedDeltaNetImpl::Qwen3_5GatedDeltaNetImpl(
     const ModelArgs& args,
     const QuantArgs& quant_args,
     const ParallelArgs& parallel_args,
-    const torch::TensorOptions& options)
-    : Qwen3NextGatedDeltaNetImpl(args,
-                                 quant_args,
-                                 parallel_args,
-                                 options,
-                                 /*init_projections=*/false) {
+    const torch::TensorOptions& options) {
+  tp_size_ = parallel_args.tp_group_->world_size();
+  rank_ = parallel_args.tp_group_->rank();
+  num_k_heads_ = args.linear_num_key_heads();
+  num_v_heads_ = args.linear_num_value_heads();
+  head_k_dim_ = args.linear_key_head_dim();
+  head_v_dim_ = args.linear_value_head_dim();
+  k_size_ = num_k_heads_ * head_k_dim_;
+  v_size_ = num_v_heads_ * head_v_dim_;
+  conv_kernel_size_ = args.linear_conv_kernel_dim();
+
+  conv1d_ = register_module("conv1d",
+                            ColumnParallelLinear(args.linear_conv_kernel_dim(),
+                                                 k_size_ * 2 + v_size_,
+                                                 /*bias=*/false,
+                                                 /*gather_output=*/false,
+                                                 quant_args,
+                                                 parallel_args.tp_group_,
+                                                 options));
+
+  auto opts = options.dtype(torch::kFloat32);
+  dt_bias_ = register_parameter("dt_bias",
+                                torch::ones({num_v_heads_ / tp_size_}, opts),
+                                /*requires_grad=*/false);
+
+  A_log_ = register_parameter("A_log",
+                              torch::empty({num_v_heads_ / tp_size_}, opts),
+                              /*requires_grad=*/false);
+
+  o_proj_ = register_module("out_proj",
+                            RowParallelLinear(v_size_,
+                                              args.hidden_size(),
+                                              /*bias=*/false,
+                                              /*input_is_parallelized=*/true,
+                                              /*if_reduce_results=*/true,
+                                              quant_args,
+                                              parallel_args.tp_group_,
+                                              options));
+
+  norm_ = register_module(
+      "norm", RmsNormGated(head_v_dim_, args.rms_norm_eps(), options));
+
   CHECK_EQ(num_k_heads_ % tp_size_, 0)
       << "MegaGdn operators require key heads divisible by TP size.";
   CHECK_EQ(num_v_heads_ % tp_size_, 0)
@@ -289,11 +326,8 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
   const bool is_any_prefill =
       attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
 
-  auto split_inputs =
+  auto [mixed_qkv, z, b, a] =
       project_split_inputs(gathered_hidden_states, attn_metadata);
-  CHECK(split_inputs.has_value())
-      << "Qwen3.5 requires separate qkv, z, b, and a projections.";
-  auto [mixed_qkv, z, b, a] = split_inputs.value();
   const int64_t batch_size = mixed_qkv.size(0);
   const int64_t sequence_length = mixed_qkv.size(1);
 
@@ -450,7 +484,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
       params.num_accepted_tokens =
           accepted_indices.slice(0, start, end).contiguous();
       params.norm_weight = contiguous_norm_weight;
-      params.fla_ssm_state_layout = use_fla_ssm_state_layout();
+      params.fla_ssm_state_layout = true;
       torch::Tensor chunk_output;
       std::tie(std::ignore, std::ignore, std::ignore, chunk_output) =
           xllm::kernel::mega_gdn_mtp_decode(params);
@@ -563,7 +597,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
       params.write_state_indices =
           state_indices.slice(0, start, end).contiguous();
       params.norm_weight = contiguous_norm_weight;
-      params.fla_ssm_state_layout = use_fla_ssm_state_layout();
+      params.fla_ssm_state_layout = true;
       if (kv_cache.is_static_shared()) {
         // MegaGdnDecode uses the same index for Conv and SSM. Shared storage
         // assigns each role independently, so execute on sequence-local state
@@ -633,8 +667,7 @@ torch::Tensor Qwen3_5GatedDeltaNetImpl::forward(
   return o_proj_->forward(projected_input);
 }
 
-std::optional<
-    std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>>
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 Qwen3_5GatedDeltaNetImpl::project_split_inputs(
     const torch::Tensor& hidden_states,
     const AttentionMetadata& attn_metadata) {
@@ -656,8 +689,79 @@ Qwen3_5GatedDeltaNetImpl::project_split_inputs(
   return std::make_tuple(qkv, z, b, a);
 }
 
-void Qwen3_5GatedDeltaNetImpl::load_projection_state_dict(
-    const StateDict& state_dict) {
+torch::Tensor Qwen3_5GatedDeltaNetImpl::reshape_qkvz_unpad(
+    const AttentionMetadata& attn_metadata,
+    const torch::Tensor& padded_qkvz) const {
+  const bool has_padded_queries =
+      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
+  if (!has_padded_queries) {
+    return padded_qkvz;
+  }
+  std::vector<torch::Tensor> valid_batches;
+  const auto& query_lengths = attn_metadata.q_seq_lens_vec();
+  const bool has_host_lens = !query_lengths.empty();
+  int64_t bs = has_host_lens ? static_cast<int64_t>(query_lengths.size())
+                             : attn_metadata.q_seq_lens.size(/*dim=*/0);
+  valid_batches.reserve(bs);
+  int64_t max_len = attn_metadata.max_query_len();
+  const auto& ori_seq_lens = attn_metadata.q_seq_lens;
+  auto reshaped_qkvz = padded_qkvz.view({bs, max_len, -1});
+  for (int64_t b = 0; b < bs; ++b) {
+    int64_t ori_len = has_host_lens ? query_lengths[b]
+                                    : ori_seq_lens[b].template item<int64_t>();
+    torch::Tensor valid_batch =
+        reshaped_qkvz[b].slice(/*dim=*/0, /*start=*/0, ori_len);
+    valid_batches.emplace_back(valid_batch);
+  }
+  if (valid_batches.size() == 1) {
+    return valid_batches[0].contiguous();
+  }
+  return torch::cat(valid_batches, 0).contiguous();
+}
+
+torch::Tensor Qwen3_5GatedDeltaNetImpl::reshape_projected_tokens_with_pad(
+    const AttentionMetadata& attn_metadata,
+    const torch::Tensor& projected_tokens) const {
+  const auto& query_lengths = attn_metadata.q_seq_lens_vec();
+  const bool has_host_lens = !query_lengths.empty();
+  int64_t bs = has_host_lens ? static_cast<int64_t>(query_lengths.size())
+                             : attn_metadata.q_seq_lens.size(/*dim=*/0);
+  int64_t max_len = attn_metadata.max_query_len();
+  const auto& start_loc = attn_metadata.q_seq_lens;
+  const bool need_padding =
+      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill();
+  if (!need_padding) {
+    return projected_tokens.view({bs, -1, projected_tokens.size(-1)});
+  }
+  if (has_host_lens && bs == 1 && projected_tokens.dim() == 2 &&
+      projected_tokens.size(/*dim=*/0) == max_len) {
+    return projected_tokens.view({1, max_len, projected_tokens.size(-1)});
+  }
+  std::vector<torch::Tensor> batches;
+  batches.reserve(bs);
+  int64_t idx = 0;
+  for (int64_t b = 0; b < bs; ++b) {
+    int64_t cur_len = has_host_lens ? query_lengths[b]
+                                    : start_loc[b].template item<int64_t>();
+    torch::Tensor batch =
+        projected_tokens.slice(/*dim=*/0, idx, idx + cur_len).contiguous();
+    idx = idx + cur_len;
+    if (batch.size(0) != max_len) {
+      batch = batch.size(0) > max_len
+                  ? batch.slice(/*dim=*/0, /*start=*/0, max_len).contiguous()
+                  : torch::nn::functional::pad(
+                        batch,
+                        torch::nn::functional::PadFuncOptions(
+                            {0, 0, 0, max_len - batch.size(0)}))
+                        .contiguous();
+    }
+    batches.emplace_back(batch);
+  }
+  auto ret = torch::stack(batches, 0).contiguous();
+  return ret;
+}
+
+void Qwen3_5GatedDeltaNetImpl::load_state_dict(const StateDict& state_dict) {
   auto in_proj_qkv_state_dict = state_dict.get_dict_with_prefix("in_proj_qkv.");
   if (in_proj_qkv_state_dict.size() > 0 && !in_proj_qkv_->is_weight_loaded()) {
     in_proj_qkv_->load_state_dict(
@@ -681,9 +785,30 @@ void Qwen3_5GatedDeltaNetImpl::load_projection_state_dict(
   if (in_proj_a_state_dict.size() > 0 && !in_proj_a_->is_weight_loaded()) {
     in_proj_a_->load_state_dict(in_proj_a_state_dict);
   }
+
+  const int64_t rank = rank_;
+  const int64_t world_size = tp_size_;
+  const int32_t shard_tensor_count = 3;
+  const std::vector<int64_t> shard_sizes = {
+      k_size_ / tp_size_, k_size_ / tp_size_, v_size_ / tp_size_};
+
+  if (auto w = state_dict.get_tensor("conv1d.weight"); w.defined()) {
+    conv1d_->load_state_dict(
+        StateDict({{"weight", w.squeeze(1)}},
+                  static_cast<std::string>(state_dict.prefix()) + "conv1d."),
+        shard_tensor_count,
+        shard_sizes);
+    conv1d_->weight().set_(conv1d_->weight().transpose(0, 1).contiguous());
+  }
+  o_proj_->load_state_dict(state_dict.get_dict_with_prefix("out_proj."));
+  if (auto w = state_dict.get_tensor("norm.weight"); w.defined()) {
+    norm_->load_state_dict(StateDict({{"weight", w}}));
+  }
+  LOAD_SHARDED_WEIGHT(dt_bias, 0);
+  LOAD_SHARDED_WEIGHT(A_log, 0);
 }
 
-void Qwen3_5GatedDeltaNetImpl::verify_projection_weights(
+void Qwen3_5GatedDeltaNetImpl::verify_loaded_weights(
     const std::string& prefix) const {
   CHECK(in_proj_qkv_ && in_proj_qkv_->is_weight_loaded())
       << "Missing required weight after all shards loaded: " << prefix
@@ -697,6 +822,11 @@ void Qwen3_5GatedDeltaNetImpl::verify_projection_weights(
   CHECK(in_proj_a_ && in_proj_a_->is_weight_loaded())
       << "Missing required weight after all shards loaded: " << prefix
       << "in_proj_a.weight";
+  CHECK(dt_bias_is_loaded_)
+      << "Missing required weight after all shards loaded: " << prefix
+      << "dt_bias";
+  CHECK(A_log_is_loaded_) << "Missing required weight after all shards loaded: "
+                          << prefix << "A_log";
 }
 
 }  // namespace layer

@@ -299,7 +299,7 @@ void AclGraph::capture(CausalLM* model,
   aclrtStream stream =
       c10_npu::getCurrentNPUStream(tensor_options.device().index()).stream();
 
-  // For hybrid models (e.g., qwen3_next with mixed GDN/full_attention layers),
+  // For hybrid models (e.g., Qwen3.5 with mixed GDN/full_attention layers),
   // we need to find the first Full Attention layer to get the correct kv_cache.
   // GDN layers have empty key_cache_/value_cache_ while Full Attention layers
   // have valid kv caches. Using layer 0's cache directly would be incorrect
@@ -685,7 +685,7 @@ ModelOutput AclGraph::replay(CausalLM* model,
 
   // Update persistent parameters with new input data
   // Note: tiling_data is updated in update() if needed - for hybrid models
-  // (e.g., qwen3_next with mixed GDN/attention layers), tiling should only
+  // (e.g., Qwen3.5 with mixed GDN/attention layers), tiling should only
   // be updated when Full Attention layers are involved, which is determined
   // by k_cache being valid and non-empty
   const bool needs_graph_metadata = model->requires_graph_forward_metadata() ||

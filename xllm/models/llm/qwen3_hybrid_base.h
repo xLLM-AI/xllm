@@ -38,7 +38,7 @@ limitations under the License.
 #include "core/layers/common/word_embedding.h"
 #include "models/llm/llm_model_base.h"
 #if defined(USE_NPU)
-#include "core/layers/npu_torch/qwen3_next_hybrid_decoder_layer_base.h"
+#include "core/layers/npu_torch/qwen3_5_decoder_layer_impl.h"
 #elif defined(USE_MLU)
 #include "core/layers/mlu/qwen3_5/qwen3_5_hybrid_decoder_layer_base.h"
 #elif defined(USE_MUSA)

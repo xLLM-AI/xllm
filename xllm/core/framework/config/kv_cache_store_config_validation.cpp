@@ -83,26 +83,21 @@ void validate_shared_kv_cache_config(const ModelArgs& args,
   if (python_model) {
     CHECK_EQ(options.npu_kernel_backend(), "TORCH");
     const bool mtp_draft =
-        options.is_draft_engine() &&
-        (model_type == "qwen3_5_mtp" || model_type == "qwen3_5_moe_mtp");
-    CHECK(model_type == "qwen3_next" ||
-          is_qwen3_5_target_model_type(model_type) || mtp_draft)
-        << "Shared Python KV cache requires a supported Qwen hybrid target "
+        options.is_draft_engine() && is_qwen3_5_mtp_model_type(model_type);
+    CHECK(is_qwen3_5_target_model_type(model_type) || mtp_draft)
+        << "Shared Python KV cache requires a Qwen3.5 target "
            "or full-attention MTP draft.";
     const bool speculative =
         options.num_speculative_tokens() > 0 || options.is_draft_engine();
-    CHECK(
-        !speculative ||
-        (SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm()) &&
-         (is_qwen3_5_target_model_type(model_type) || mtp_draft)))
+    CHECK(!speculative ||
+          SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm()))
         << "Shared Python KV cache supports Qwen3.5 MTP only.";
     CHECK(!options.is_draft_engine() ||
           (mtp_draft && !has_linear_attention_layers(args)))
         << "Shared Python KV cache requires a full-attention-only MTP draft.";
   } else {
-    CHECK(model_type == "qwen3_next" ||
-          is_qwen3_5_target_model_type(model_type))
-        << "Shared native KV cache requires a supported Qwen hybrid model.";
+    CHECK(is_qwen3_5_target_model_type(model_type))
+        << "Shared native KV cache requires a Qwen3.5 target.";
     CHECK(options.num_speculative_tokens() == 0 && !options.is_draft_engine() &&
           !options.enable_graph())
         << "Shared native KV cache requires ordinary eager decoding.";

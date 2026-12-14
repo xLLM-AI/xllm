@@ -8,12 +8,8 @@ cc_library(
     attention.h
     fused_infer_attention_graph.h
     dcp_attention.h
-    qwen3_gated_delta_net_base.h
-    qwen3_next_attention.h
-    qwen3_next_gated_delta_net.h
+    qwen3_5_attention.h
     qwen3_5_gated_delta_net.h
-    qwen3_next_hybrid_decoder_layer_base.h
-    qwen3_next_decoder_layer_impl.h
     qwen3_5_decoder_layer_impl.h
     deepseek_v4_eplb_load_utils.h
     deepseek_v4_eplb_utils.h
@@ -26,12 +22,8 @@ cc_library(
     attention.cpp
     fused_infer_attention_graph.cpp
     dcp_attention.cpp
-    qwen3_gated_delta_net_base.cpp
-    qwen3_next_attention.cpp
-    qwen3_next_gated_delta_net.cpp
-    qwen3_next_hybrid_decoder_layer_base.cpp
+    qwen3_5_attention.cpp
     qwen3_5_gated_delta_net.cpp
-    qwen3_next_decoder_layer_impl.cpp
     qwen3_5_decoder_layer_impl.cpp
     deepseek_sparse_attention.cpp
     compressor.cpp

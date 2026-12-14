@@ -26,17 +26,17 @@ limitations under the License.
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA) || \
     defined(USE_DCU)
 #include "core/layers/qwen3_5_decoder_layer.h"
-#include "qwen3_next.h"
+#include "models/llm/qwen3_hybrid_base.h"
 #endif
 
 namespace xllm {
 
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_MUSA) || \
     defined(USE_DCU)
-class Qwen3_5ModelImpl : public Qwen3NextModelImpl {
+class Qwen3_5ModelImpl final : public Qwen3HybridModelImplBase {
  public:
   explicit Qwen3_5ModelImpl(const ModelContext& context)
-      : Qwen3NextModelImpl(context, /*init_decoder_layers=*/false) {
+      : Qwen3HybridModelImplBase(context) {
     const int32_t n_layers = context.get_model_args().n_layers();
     for (int32_t layer_id = 0; layer_id < n_layers; ++layer_id) {
       add_decoder_layer(
@@ -46,20 +46,21 @@ class Qwen3_5ModelImpl : public Qwen3NextModelImpl {
 };
 TORCH_MODULE(Qwen3_5Model);
 
-class Qwen3_5ForCausalLMImpl : public Qwen3NextForCausalLMImpl {
+class Qwen3_5ForCausalLMImpl final : public Qwen3HybridForCausalLMImplBase {
  public:
   explicit Qwen3_5ForCausalLMImpl(const ModelContext& context)
-      : Qwen3NextForCausalLMImpl(context,
-                                 std::make_shared<Qwen3_5ModelImpl>(context)) {}
+      : Qwen3HybridForCausalLMImplBase(
+            context,
+            std::make_shared<Qwen3_5ModelImpl>(context)) {}
 
   void load_model(std::unique_ptr<ModelLoader> loader) {
-    Qwen3NextForCausalLMImpl::load_model(
+    Qwen3HybridForCausalLMImplBase::load_model(
         std::move(loader), "model.language_model.", "lm_head.");
   }
 
   void load_model(std::unique_ptr<ModelLoader> loader,
                   std::string model_prefix) override {
-    Qwen3NextForCausalLMImpl::load_model(
+    Qwen3HybridForCausalLMImplBase::load_model(
         std::move(loader), model_prefix, "lm_head.");
   }
 };

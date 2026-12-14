@@ -106,10 +106,8 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
       << "Shared KV cache manager requires shared storage capacity metadata.";
   options.enable_shared_kv_cache(enable_shared_kv_cache);
   if (enable_shared_kv_cache) {
-    const std::string& model_type = model_args.model_type();
-    CHECK(model_type == "qwen3_next" ||
-          is_qwen3_5_target_model_type(model_type))
-        << "Shared KV cache requires a supported Qwen hybrid model.";
+    CHECK(is_qwen3_5_target_model_type(model_args.model_type()))
+        << "Shared KV cache requires a Qwen3.5 target.";
     CHECK(options.enable_linear_state() && !options.enable_vmm_kvcache() &&
           !options.enable_host_offload() && !options.enable_disagg_pd() &&
           !options.enable_kvcache_store() &&

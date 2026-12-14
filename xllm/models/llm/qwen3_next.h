@@ -15,51 +15,37 @@ limitations under the License.
 
 #pragma once
 
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
-#if defined(USE_MUSA)
 #include "core/layers/musa/qwen3_next_decoder_layer_impl.h"
-#else
-#include "core/layers/npu_torch/qwen3_next_decoder_layer_impl.h"
-#endif
+#include "models/llm/qwen3_hybrid_base.h"
 #include "models/model_registry.h"
-#include "qwen3_next_hybrid_base.h"
 
 namespace xllm {
 
-class Qwen3NextModelImpl : public Qwen3HybridModelImplBase {
+class Qwen3NextModelImpl final : public Qwen3HybridModelImplBase {
  public:
   explicit Qwen3NextModelImpl(const ModelContext& context)
-      : Qwen3NextModelImpl(context, /*init_decoder_layers=*/true) {}
-
- protected:
-  explicit Qwen3NextModelImpl(const ModelContext& context,
-                              bool init_decoder_layers)
       : Qwen3HybridModelImplBase(context) {
-    if (init_decoder_layers) {
-      const int32_t n_layers = context.get_model_args().n_layers();
-      for (int32_t layer_id = 0; layer_id < n_layers; ++layer_id) {
-        add_decoder_layer(std::make_shared<layer::Qwen3NextDecoderLayerImpl>(
-            context, layer_id));
-      }
+    const int32_t n_layers = context.get_model_args().n_layers();
+    for (int32_t layer_id = 0; layer_id < n_layers; ++layer_id) {
+      add_decoder_layer(std::make_shared<layer::Qwen3NextDecoderLayerImpl>(
+          context, layer_id));
     }
   }
 };
 TORCH_MODULE(Qwen3NextModel);
 
-class Qwen3NextForCausalLMImpl : public Qwen3HybridForCausalLMImplBase {
+class Qwen3NextForCausalLMImpl final : public Qwen3HybridForCausalLMImplBase {
  public:
   explicit Qwen3NextForCausalLMImpl(const ModelContext& context)
-      : Qwen3NextForCausalLMImpl(
+      : Qwen3HybridForCausalLMImplBase(
             context,
             std::make_shared<Qwen3NextModelImpl>(context)) {}
-
- protected:
-  Qwen3NextForCausalLMImpl(const ModelContext& context,
-                           Qwen3HybridModelModulePtr model)
-      : Qwen3HybridForCausalLMImplBase(context, std::move(model)) {}
 };
 TORCH_MODULE(Qwen3NextForCausalLM);
 

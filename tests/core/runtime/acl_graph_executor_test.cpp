@@ -43,7 +43,7 @@ limitations under the License.
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/storage/kv_cache_tensors.h"
 #include "core/layers/common/attention_metadata.h"
-#include "core/layers/npu_torch/qwen3_next_attention.h"
+#include "core/layers/npu_torch/qwen3_5_attention.h"
 #include "core/layers/npu_torch/tests_utils.h"
 #include "core/runtime/acl_graph_executor_impl.h"
 #include "core/runtime/acl_graph_persistent_param.h"

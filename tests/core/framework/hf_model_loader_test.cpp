@@ -435,6 +435,16 @@ TEST(HFModelLoaderTest, KeepLegacyFp8ConfigUnchanged) {
 }
 
 #if defined(USE_NPU)
+TEST(HFModelLoaderTest, NpuRegistersQwen35WithoutQwen3Next) {
+  EXPECT_FALSE(ModelRegistry::get_causallm_factory("qwen3_next", "native"));
+  EXPECT_FALSE(ModelRegistry::get_model_args_loader("qwen3_next"));
+  for (const char* model_type : {"qwen3_5_text", "qwen3_5_moe_text"}) {
+    SCOPED_TRACE(model_type);
+    EXPECT_TRUE(ModelRegistry::get_causallm_factory(model_type, "native"));
+    EXPECT_TRUE(ModelRegistry::get_model_args_loader(model_type));
+  }
+}
+
 TEST(HFModelLoaderTest, Eagle3DraftVocabSizeWinsOverFullVocab) {
   constexpr char kModelType[] = "qwen3_eagle3";
   auto loader = ModelRegistry::get_model_args_loader(kModelType);

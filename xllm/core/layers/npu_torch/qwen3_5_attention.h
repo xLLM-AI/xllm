@@ -17,17 +17,17 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
-#include "attention.h"
 #include "core/framework/model_context/model_context.h"
+#include "core/framework/state_dict/state_dict.h"
 #include "core/kv_cache/storage/kv_cache.h"
-#include "framework/state_dict/state_dict.h"
-#include "kernels/ops_api.h"
-#include "layers/common/linear.h"
-#include "layers/common/partial_rotary_embedding.h"
-#include "layers/common/qwen3_next_rms_norm.h"
+#include "core/layers/common/linear.h"
+#include "core/layers/common/partial_rotary_embedding.h"
+#include "core/layers/common/qwen3_next_rms_norm.h"
+#include "core/layers/npu_torch/attention.h"
 
 namespace xllm {
 namespace layer {
@@ -36,10 +36,10 @@ bool is_qwen3_5_model_type(const std::string& model_type);
 bool should_enable_qwen3_5_fia_decode(const std::string& model_type,
                                       bool enable_fia_decode);
 
-class Qwen3NextAttentionImpl : public torch::nn::Module {
+class Qwen3_5AttentionImpl final : public torch::nn::Module {
  public:
-  Qwen3NextAttentionImpl() = default;
-  Qwen3NextAttentionImpl(const ModelContext& context, int32_t layer_id);
+  Qwen3_5AttentionImpl() = default;
+  Qwen3_5AttentionImpl(const ModelContext& context, int32_t layer_id);
 
   torch::Tensor forward(const torch::Tensor& positions,
                         const torch::Tensor& hidden_states,
@@ -81,7 +81,7 @@ class Qwen3NextAttentionImpl : public torch::nn::Module {
   Attention attn_{nullptr};
   PartialRotaryEmbedding rotary_emb_{nullptr};
 };
-TORCH_MODULE(Qwen3NextAttention);
+TORCH_MODULE(Qwen3_5Attention);
 
 }  // namespace layer
 }  // namespace xllm

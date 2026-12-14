@@ -25,7 +25,7 @@ limitations under the License.
 
 #include "core/layers/common/linear.h"
 #include "core/layers/qwen3_5_decoder_layer.h"
-#include "models/llm/qwen3_next_hybrid_base.h"
+#include "models/llm/qwen3_hybrid_base.h"
 #include "models/model_registry.h"
 
 namespace xllm {
