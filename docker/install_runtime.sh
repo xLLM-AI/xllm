@@ -21,12 +21,12 @@ if command -v apt-get >/dev/null 2>&1; then
     apt-get update
     apt-get install -y --no-install-recommends \
         ca-certificates curl tar g++ ninja-build libgoogle-perftools4 \
-        libibverbs1 libnuma1 libunwind8 libxxhash0 libzstd1 libnl-3-200
+        libibverbs1 libnuma1 libunwind8 libzstd1 libnl-3-200
     apt-get clean
     rm -rf /var/lib/apt/lists/*
 elif command -v yum >/dev/null 2>&1; then
     yum install -y ca-certificates curl tar gcc-c++ ninja-build \
-        gperftools-libs libibverbs numactl-libs libunwind xxhash-libs zstd \
+        gperftools-libs libibverbs numactl-libs libunwind zstd \
         libnl3
     yum clean all
     rm -rf /var/cache/yum

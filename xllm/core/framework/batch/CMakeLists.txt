@@ -65,7 +65,6 @@ cc_library(
     :mposition
     absl::inlined_vector
     glog::glog
-    xxHash
 )
 
 # Request-path hop 4: Batch -> ForwardInput -> packed proto -> worker output

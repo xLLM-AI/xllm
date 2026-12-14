@@ -40,7 +40,6 @@ cc_library(
     gflags::gflags
     nlohmann_json::nlohmann_json
     proto_xllm
-    xxHash
 )
 target_include_directories(common PRIVATE ${XLLM_ROOT}/xllm)
 add_dependencies(common brpc-static)

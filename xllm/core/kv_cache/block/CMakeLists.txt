@@ -25,7 +25,6 @@ cc_library(
     :common
     glog::glog
     torch
-    xxHash
 )
 
 cc_library(

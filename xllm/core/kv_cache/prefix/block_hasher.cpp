@@ -16,7 +16,7 @@ limitations under the License.
 #include "core/kv_cache/prefix/block_hasher.h"
 
 #include <absl/container/inlined_vector.h>
-#include <xxHash/xxhash.h>
+#include <xxhash.h>
 
 #include <cstring>
 #include <iterator>

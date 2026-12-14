@@ -23,7 +23,9 @@ include(GNUInstallDirs)
 add_library(native_extension INTERFACE)
 add_library(XLLM::native_extension ALIAS native_extension)
 target_compile_features(native_extension INTERFACE cxx_std_20)
+get_target_property(_xllm_xxhash_include_dir xxHash::xxhash INTERFACE_INCLUDE_DIRECTORIES)
 target_include_directories(native_extension INTERFACE
+  $<BUILD_INTERFACE:${_xllm_xxhash_include_dir}>
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/xllm>
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/xllm/core>
@@ -109,9 +111,8 @@ install(FILES
 install(DIRECTORY ${PROJECT_BINARY_DIR}/xllm/proto/
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/proto COMPONENT native_sdk
   FILES_MATCHING PATTERN "*.pb.h")
-install(DIRECTORY ${PROJECT_SOURCE_DIR}/third_party/xxHash/
-  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm/xxHash COMPONENT native_sdk
-  FILES_MATCHING PATTERN "*.h")
+install(FILES "${_xllm_xxhash_include_dir}/xxhash.h"
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/xllm COMPONENT native_sdk)
 if(USE_NPU)
   install(DIRECTORY
     ${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/atb_adapter

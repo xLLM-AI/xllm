@@ -147,8 +147,8 @@ CMD ["--help"]
 FROM xllm-runtime AS xllm-development
 
 # Toolchain versions.
-# Match the C++11 ABI vcpkg tag in CMakeLists.txt.
-ARG VCPKG_VERSION="2024.02.14"
+# Match the vcpkg tag in cmake/vcpkg.cmake.
+ARG VCPKG_VERSION="2026.10.16"
 ARG VCPKG_BUILD_JOBS="32"
 
 ENV CARGO_HOME=/root/.cargo

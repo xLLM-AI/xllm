@@ -14,7 +14,7 @@ cc_library(
   DEPS
     glog::glog
     nlohmann_json::nlohmann_json
-    xxHash
+    xxHash::xxhash
 )
 
 if(TARGET libzmq-static)

@@ -15,7 +15,7 @@ cc_library(
     absl::inlined_vector
     glog::glog
     torch
-    xxHash
+    xxHash::xxhash
 )
 
 cc_library(
@@ -55,7 +55,6 @@ cc_library(
     absl::time
     Boost::serialization
     torch
-    xxHash
 )
 
 cc_binary(
@@ -71,7 +70,7 @@ cc_binary(
     benchmark::benchmark
     benchmark::benchmark_main
     :xllm_server
-    xxHash
+    xxHash::xxhash
 )
 
 target_link_libraries(prefix_cache_benchmark PRIVATE brpc OpenSSL::SSL OpenSSL::Crypto)

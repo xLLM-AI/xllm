@@ -10,4 +10,5 @@ cc_library(
   DEPS
     glog::glog
     torch
+    xxHash::xxhash
 )

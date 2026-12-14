@@ -17,7 +17,7 @@ limitations under the License.
 
 #include <absl/strings/escaping.h>
 #include <absl/strings/str_cat.h>
-#include <xxHash/xxhash.h>
+#include <xxhash.h>
 
 #include <bit>
 #include <cstdint>

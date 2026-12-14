@@ -3,9 +3,6 @@ set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 
 enable_testing()
 
-# TODO: FIXME later
-option(USE_ASCEND "Enable NPU support" ON)
-
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -34,8 +31,8 @@ execute_process(
 if(NOT TORCH_ABI_CHECK_RESULT EQUAL 0)
     message(WARNING "Failed to detect PyTorch CXX11 ABI! "
             "Reason: ${TORCH_ABI_CHECK_RESULT}\n"
-            "Fallback to _GLIBCXX_USE_CXX11_ABI=0 (default)")
-    set(TORCH_CXX11_ABI_VALUE 0)
+            "Fallback to _GLIBCXX_USE_CXX11_ABI=1 (default)")
+    set(TORCH_CXX11_ABI_VALUE 1)
 else()
     message(STATUS "Detected PyTorch CXX11 ABI: ${TORCH_CXX11_ABI_VALUE} "
             "(0=OFF, 1=ON)")
@@ -81,41 +78,7 @@ set(VCPKG_MANIFEST_DIR "${XLLM_ROOT}")
 set(VCPKG_MANIFEST_NO_DEFAULT_FEATURES ON)
 list(APPEND VCPKG_MANIFEST_FEATURES service)
 
-# configure vcpkg
-# have to set CMAKE_TOOLCHAIN_FILE before first project call.
-# if (DEFINED ENV{VCPKG_ROOT} AND NOT DEFINED CMAKE_TOOLCHAIN_FILE)
-if (DEFINED ENV{VCPKG_ROOT})
-  set(CMAKE_TOOLCHAIN_FILE "$ENV{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
-      CACHE STRING "Vcpkg toolchain file")
-  message(STATUS "VCPKG_ROOT found, using vcpkg at $ENV{VCPKG_ROOT}")
-else()
-  include(FetchContent)
-  if (DEFINED ENV{DEPENDENCES_ROOT})
-    set(VCPKG_SOURCE_DIR $ENV{DEPENDENCES_ROOT}/vcpkg-src)
-  else()
-    set(VCPKG_SOURCE_DIR ${FETCHCONTENT_BASE_DIR}/vcpkg-src)
-  endif()
-
-  if (USE_CXX11_ABI)
-    FetchContent_Declare(vcpkg
-      GIT_REPOSITORY "https://github.com/microsoft/vcpkg.git"
-      GIT_TAG "2024.02.14"
-      SOURCE_DIR ${VCPKG_SOURCE_DIR}
-    )
-  else()
-    FetchContent_Declare(vcpkg
-      GIT_REPOSITORY "https://github.com/vectorch-ai/vcpkg.git"
-      GIT_TAG "ffc42e97c866ce9692f5c441394832b86548422c" # disable cxx11_abi
-      SOURCE_DIR ${VCPKG_SOURCE_DIR}
-    )
-    message(STATUS "Using custom vcpkg with cxx11_abi disabled")
-  endif()
-  FetchContent_MakeAvailable(vcpkg)
-
-  message(STATUS "Downloading and using vcpkg at ${vcpkg_SOURCE_DIR}")
-  set(CMAKE_TOOLCHAIN_FILE ${vcpkg_SOURCE_DIR}/scripts/buildsystems/vcpkg.cmake
-      CACHE STRING "Vcpkg toolchain file")
-endif()
+include("${XLLM_ROOT}/cmake/vcpkg.cmake")
 
 project("xllm_service" LANGUAGES C CXX)
 
@@ -146,6 +109,7 @@ find_package(Protobuf CONFIG REQUIRED)
 find_package(gRPC CONFIG REQUIRED)
 find_package(GTest CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
+find_package(xxHash 0.8.3 EXACT CONFIG REQUIRED)
 find_package(ZeroMQ CONFIG REQUIRED)
 
 if (USE_CXX11_ABI)
@@ -165,18 +129,7 @@ list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/xllm_service/include
 list(APPEND COMMON_INCLUDE_DIRS ${XLLM_THIRD_PARTY_DIR})
 list(APPEND COMMON_INCLUDE_DIRS ${XLLM_THIRD_PARTY_DIR}/etcd_cpp_apiv3)
 
-set(VCPKG_ARCH x64)
-if(CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
-    set(VCPKG_ARCH arm64)
-endif()
-
 # cpprestsdk
-if (DEFINED ENV{VCPKG_ROOT} AND USE_ASCEND)
-    include_directories("$ENV{VCPKG_ROOT}/packages/boost-locale_${VCPKG_ARCH}-linux/include")
-    link_directories("$ENV{VCPKG_ROOT}/packages/boost-locale_${VCPKG_ARCH}-linux/lib")
-    include_directories("$ENV{VCPKG_ROOT}/packages/boost-interprocess_${VCPKG_ARCH}-linux/include")
-    link_directories("$ENV{VCPKG_ROOT}/packages/boost-interprocess_${VCPKG_ARCH}-linux/lib")
-endif()
 set(CPPREST_EXCLUDE_WEBSOCKETS ON CACHE BOOL "Exclude websockets functionality." FORCE)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-format-truncation")
 
@@ -186,10 +139,6 @@ include_directories(${XLLM_THIRD_PARTY_DIR}/cpprestsdk)
 link_directories(${ETCD_CLIENT_OUTPUT_DIR}/src)
 
 # brpc
-if (DEFINED ENV{VCPKG_ROOT} AND USE_ASCEND)
-    include_directories("$ENV{VCPKG_ROOT}/packages/zlib_${VCPKG_ARCH}-linux/include")
-    link_directories("$ENV{VCPKG_ROOT}/packages/zlib_${VCPKG_ARCH}-linux/lib")
-endif()
 set(BRPC_OUTPUT_DIR ${CMAKE_BINARY_DIR}/third_party/brpc/output)
 include_directories(${BRPC_OUTPUT_DIR}/include)
 link_directories(${BRPC_OUTPUT_DIR}/lib)

@@ -44,7 +44,7 @@ if command -v apt-get >/dev/null 2>&1; then
         libdbus-1-dev rpm libgoogle-perftools-dev libunwind-dev \
         nasm bison libx11-dev libxft-dev libxext-dev autoconf automake \
         libtool libxi-dev libxtst-dev libxrandr-dev locales \
-        gdb ccache numactl libnuma-dev zstd libzstd-dev libxxhash-dev \
+        gdb ccache numactl libnuma-dev zstd libzstd-dev \
         libboost-all-dev cmake libssl-dev patchelf pkg-config libmsgpack-cxx-dev \
         python3-dev python3-pip zlib1g-dev rustc cargo \
         libgoogle-glog-dev libgtest-dev libjsoncpp-dev libjemalloc-dev \
@@ -60,7 +60,7 @@ elif command -v yum >/dev/null 2>&1; then
         nasm bison libX11-devel libXft-devel libXext-devel autoconf automake \
         libtool libXi-devel libXtst-devel libXrandr-devel glibc-langpack-zh \
         gdb ccache numactl numactl-libs numactl-devel zstd zstd-devel \
-        xxhash-libs xxhash-devel boost-devel cmake make openssl-devel \
+        boost-devel cmake make openssl-devel \
         patchelf pkgconf-pkg-config python3-devel zlib-devel rust cargo \
         glog-devel gtest-devel jsoncpp-devel jemalloc-devel liburing-devel \
         libnl3

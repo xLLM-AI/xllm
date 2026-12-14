@@ -15,7 +15,7 @@ limitations under the License.
 
 #pragma once
 
-#include <xxHash/xxhash.h>
+#include <xxhash.h>
 
 #include <algorithm>
 #include <array>

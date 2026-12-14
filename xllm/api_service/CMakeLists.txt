@@ -28,7 +28,7 @@ cc_library(
     glog::glog
     nlohmann_json::nlohmann_json
     proto::xllm_proto
-    xxHash
+    xxHash::xxhash
 )
 
 cc_library(
