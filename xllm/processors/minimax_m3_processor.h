@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -28,19 +29,27 @@ namespace xllm {
 class MiniMaxM3PromptProcessor final : public PromptProcessor {
  public:
   explicit MiniMaxM3PromptProcessor(const ModelArgs& args)
-      : spans_(args), merge_size_(args.mm_image_merge_size()) {}
+      : spans_(args),
+        merge_size_(args.mm_image_merge_size()),
+        hidden_size_(args.hidden_size()),
+        max_positions_(args.max_position_embeddings()) {}
 
   bool process(std::string& prompt, const MMData& mm_data) override;
 
   bool find_mm_spans(const std::vector<int32_t>& token_ids,
-                     MMData& mm_data) override {
-    // Both models use one delimited span per image or temporal patch.
-    return spans_.find_mm_spans(token_ids, mm_data);
-  }
+                     MMData& mm_data) override;
 
  private:
+  struct VisualGrid {
+    int64_t frames;
+    int64_t tokens_per_frame;
+  };
+  std::optional<VisualGrid> visual_grid(const MMDataItem& item) const;
+
   Qwen3VLPromptProcessor spans_;
   int32_t merge_size_;
+  int64_t hidden_size_;
+  int64_t max_positions_;
 };
 
 class MiniMaxM3ImageProcessor final : public ImageProcessor {

@@ -207,6 +207,7 @@ def _paged_topk(
         indices: T.Tensor((1, total, 16), "int32"),  # type: ignore
         counts: T.Tensor((1, total), "int32"),  # type: ignore
         stage: T.Tensor((slots, cores, group, stage_rows, 128), "float32"),  # type: ignore
+        # Match A3 CANN's FP16 ranking ties after FP32 QK accumulation.
         page_scores: T.Tensor((wave, stride), "float16"),  # type: ignore
     ):
         with T.Kernel(cores, is_npu=True) as (cid, vid):

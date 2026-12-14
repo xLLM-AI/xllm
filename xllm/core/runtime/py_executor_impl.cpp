@@ -520,6 +520,13 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     if (!image_embeds.is_none() || !video_embeds.is_none() ||
         !audio_embeds.is_none()) {
       py::kwargs embedding_kwargs;
+      if (py::getattr(top_model, "accepts_visual_masks", py::bool_(false))
+              .cast<bool>()) {
+        embedding_kwargs["image_mask"] =
+            optional_tensor(mm_data.get<torch::Tensor>("image|mask"));
+        embedding_kwargs["video_mask"] =
+            optional_tensor(mm_data.get<torch::Tensor>("video|mask"));
+      }
       if (!audio_embeds.is_none()) {
         const auto audio_mask = mm_data.get<torch::Tensor>("audio|mask");
         CHECK(audio_mask.has_value());

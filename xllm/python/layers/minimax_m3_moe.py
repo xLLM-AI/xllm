@@ -55,6 +55,8 @@ def read_symmetric_w8a8_projection(weights: ScopedWeightLoader, name: str) -> tu
             raise ValueError(f"{name}.{suffix} must have shape [{channels}] or [{channels}, 1]")
     if offset.any():
         raise ValueError(f"{name} W8A8_DYNAMIC checkpoint requires zero weight_offset")
+    if not (torch.isfinite(scale) & (scale > 0)).all():
+        raise ValueError(f"{name}.weight_scale must contain finite positive values")
     return weight, scale.flatten()
 
 

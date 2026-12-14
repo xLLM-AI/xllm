@@ -32,6 +32,27 @@ namespace py = pybind11;
 
 namespace xllm {
 
+std::optional<MiniMaxM3PromptProcessor::VisualGrid>
+MiniMaxM3PromptProcessor::visual_grid(const MMDataItem& item) const {
+  const bool video = item.type() == MMType::VIDEO;
+  const auto grid =
+      item.get<torch::Tensor>(video ? "video_grid_thw" : "image_grid_thw");
+  if (!grid || grid->numel() != 3 ||
+      !torch::isIntegralType(grid->scalar_type(), /*includeBool=*/false)) {
+    return std::nullopt;
+  }
+  const auto thw = grid->reshape({3});
+  const int64_t frames = thw[0].item<int64_t>();
+  const int64_t height = thw[1].item<int64_t>();
+  const int64_t width = thw[2].item<int64_t>();
+  if (frames <= 0 || (!video && frames != 1) || height <= 0 || width <= 0 ||
+      height % merge_size_ != 0 || width % merge_size_ != 0 ||
+      height / merge_size_ > max_positions_ / frames / (width / merge_size_)) {
+    return std::nullopt;
+  }
+  return VisualGrid{frames, (height / merge_size_) * (width / merge_size_)};
+}
+
 bool MiniMaxM3PromptProcessor::process(std::string& prompt,
                                        const MMData& mm_data) {
   if (mm_data.empty()) {
@@ -53,15 +74,11 @@ bool MiniMaxM3PromptProcessor::process(std::string& prompt,
         item.type() != (video ? MMType::VIDEO : MMType::IMAGE)) {
       return false;
     }
-    const auto grid =
-        item.get<torch::Tensor>(video ? "video_grid_thw" : "image_grid_thw");
-    if (!grid || grid->numel() != 3) {
+    const auto grid = visual_grid(item);
+    if (!grid) {
       return false;
     }
-    const auto thw = grid->reshape({3});
-    const int64_t frames = thw[0].item<int64_t>();
-    const int64_t tokens = thw[1].item<int64_t>() * thw[2].item<int64_t>() /
-                           (merge_size_ * merge_size_);
+    const auto [frames, tokens] = *grid;
     const auto metadata = item.get_metadata<VideoMetadata>();
     if (video && (!metadata ||
                   metadata->timestamps.size() != static_cast<size_t>(frames))) {
@@ -92,6 +109,33 @@ bool MiniMaxM3PromptProcessor::process(std::string& prompt,
   expanded.append(prompt, begin);
   prompt = std::move(expanded);
   return true;
+}
+
+bool MiniMaxM3PromptProcessor::find_mm_spans(
+    const std::vector<int32_t>& token_ids,
+    MMData& mm_data) {
+  if (mm_data.empty()) {
+    return true;
+  }
+  // Pretokenized requests bypass process(). Both models use one delimited
+  // span per image or temporal patch.
+  if (merge_size_ <= 0 || !mm_data.hold<MMItemVec>()) {
+    return false;
+  }
+  for (const auto& item : mm_data.items<MMItemVec>()) {
+    const auto embedding =
+        item.get<torch::Tensor>(get_embedding_key(item.type()));
+    if (!embedding) {
+      continue;
+    }
+    const auto grid = visual_grid(item);
+    if (!grid || embedding->dim() != 2 ||
+        embedding->size(0) != grid->frames * grid->tokens_per_frame ||
+        embedding->size(1) != hidden_size_) {
+      return false;
+    }
+  }
+  return spans_.find_mm_spans(token_ids, mm_data);
 }
 
 MiniMaxM3ImageProcessor::MiniMaxM3ImageProcessor(const ModelArgs& args)

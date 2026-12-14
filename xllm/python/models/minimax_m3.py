@@ -40,12 +40,7 @@ from xllm.python.layers.minimax_m3_moe import (
 )
 from xllm.python.layers.moe_parallel import TokenParallelLayout
 from xllm.python.layers.rotary_embedding import gather_half_rope_cos_sin
-from xllm.python.model_executor.forward_context import (
-    get_forward_context,
-    in_acl_graph,
-    record_layer_event,
-    wait_for_kv_layer,
-)
+from xllm.python.model_executor.forward_context import get_forward_context, in_acl_graph, record_layer_event
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
@@ -346,7 +341,6 @@ class MiniMaxM3Attention(nn.Module):
         index_q, index_k = self.indexer_proj(hidden).split((self.kv_size, _HEAD_DIM), dim=-1)
         index_q = self._normalize_and_rotate(index_q, self.index_q_norm, cos, sin)
         index_k = self._normalize_and_rotate(index_k, self.index_k_norm, cos, sin)
-        wait_for_kv_layer(self.layer_id)
         reshape_paged_cache(slots, k, v, cache.key, cache.value)
         reshape_paged_cache(slots, index_k, index_k, cache.index, cache.index)
         assert self.sparse_attention is not None
@@ -374,11 +368,14 @@ class MiniMaxM3Attention(nn.Module):
         if self.sparse_attention is not None:
             # The index query selects pages for the same KV head on every replica.
             _, kv_rank, kv_world_size = shards[1]
-            weights.load_fused(
-                self.indexer_proj.weight,
-                (("index_q_proj.weight", kv_rank, kv_world_size), ("index_k_proj.weight", 0, 1)),
-                "indexer_proj.weight",
-            )
+            index_shards = (("index_q_proj.weight", kv_rank, kv_world_size), ("index_k_proj.weight", 0, 1))
+            for (name, _, size), width in zip(index_shards, (self.kv_size, _HEAD_DIM), strict=True):
+                weight = weights.get_tensor(name)
+                if not weight.is_floating_point():
+                    raise TypeError(f"MiniMax-M3 {name} must be floating-point")
+                if weight.shape != (width * size, self.cfg.hidden_size):
+                    raise ValueError(f"MiniMax-M3 {name} has unexpected shape {tuple(weight.shape)}")
+            weights.load_fused(self.indexer_proj.weight, index_shards, "indexer_proj.weight")
             weights.load_tensor(self.index_q_norm.weight, "index_q_norm.weight")
             weights.load_tensor(self.index_k_norm.weight, "index_k_norm.weight")
         self.qkv_proj.process_weights_after_loading()
@@ -477,6 +474,8 @@ class MiniMaxM3Model(nn.Module):
 
 
 class MiniMaxM3ForCausalLM(PyModelBase):
+    accepts_visual_masks = True
+
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
         self.cfg = MiniMaxM3Config.from_config(config)
@@ -507,14 +506,18 @@ class MiniMaxM3ForCausalLM(PyModelBase):
         input_ids: torch.Tensor,
         image_embeds: torch.Tensor | None = None,
         video_embeds: torch.Tensor | None = None,
+        *,
+        image_mask: torch.Tensor | None = None,
+        video_mask: torch.Tensor | None = None,
     ) -> MultimodalEmbeddings:
-        vision = self.vision_model
-        # The runtime supplies only the visual rows in the current prefill chunk.
+        # Text in another sequence may contain the same token ID as a visual placeholder.
         visual_rows = []
-        for embeds, token_id in ((image_embeds, vision.image_token_id), (video_embeds, vision.video_token_id)):
+        for embeds, mask in ((image_embeds, image_mask), (video_embeds, video_mask)):
             if embeds is None:
                 continue
-            indices = (input_ids == token_id).nonzero().flatten()
+            if mask is None or mask.shape != input_ids.shape:
+                raise ValueError("MiniMax-M3 requires a visual mask aligned with the scheduled tokens")
+            indices = mask.nonzero().flatten()
             expected_shape = (indices.numel(), self.cfg.hidden_size)
             if tuple(embeds.shape) != expected_shape:
                 raise ValueError(f"visual embedding shape {tuple(embeds.shape)} does not match {expected_shape}")

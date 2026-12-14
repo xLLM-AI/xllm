@@ -67,8 +67,6 @@ class MiniMaxM3Vision(nn.Module):
         cfg = MiniMaxM3VLConfig.from_pretrained(config["model_path"], local_files_only=True)
         vision = cfg.vision_config
         self.segment_size = vision.vision_segment_max_frames
-        self.image_token_id = cfg.image_token_index
-        self.video_token_id = cfg.video_token_index
         with no_init_weights():
             self.vision_tower = MiniMaxM3VLVisionModel(vision)
             self.multi_modal_projector = MiniMaxM3VLMultiModalProjector(cfg)
