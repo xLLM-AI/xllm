@@ -15,6 +15,12 @@
 
 set -euo pipefail
 
+if command -v yum >/dev/null 2>&1; then
+    yum install -y libboundscheck
+    yum clean all
+    rm -rf /var/cache/yum
+fi
+
 cat >> /root/.bashrc <<'EOF'
 export ASCEND_CUSTOM_OPP_PATH=${ASCEND_CUSTOM_OPP_PATH:-${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}/opp/vendors/custom_xllm_math}
 export LD_LIBRARY_PATH=${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}/opp/vendors/custom_xllm_math/op_api/lib/:${LD_LIBRARY_PATH}

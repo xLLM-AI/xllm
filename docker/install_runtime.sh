@@ -27,7 +27,7 @@ if command -v apt-get >/dev/null 2>&1; then
 elif command -v yum >/dev/null 2>&1; then
     yum install -y ca-certificates curl tar gcc-c++ ninja-build \
         gperftools-libs libibverbs numactl-libs libunwind xxhash-libs zstd \
-        libnl3 libboundscheck
+        libnl3
     yum clean all
     rm -rf /var/cache/yum
 else

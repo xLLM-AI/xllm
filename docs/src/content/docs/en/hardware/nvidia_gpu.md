@@ -18,7 +18,7 @@ Set up an xLLM environment for NVIDIA GPU and start a service with the unified `
 Run the following commands on the host. The image is the platform image listed in [Quick Start](/en/getting_started/quick_start/).
 
 ```bash
-XLLM_IMAGE="quay.io/jd_xllm/xllm-ai:xllm-dev-cuda-x86"
+XLLM_IMAGE="quay.io/xllm-ai/xllm:latest-cuda-x86_64"
 docker pull "$XLLM_IMAGE"
 ```
 

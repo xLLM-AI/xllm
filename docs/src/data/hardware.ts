@@ -21,7 +21,7 @@ export interface HardwareConfig {
 }
 
 const quay = 'quay.io/jd_xllm/xllm-ai:';
-const npuDevQuay = 'quay.io/xllm-ai/xllm:';
+const devQuay = 'quay.io/xllm-ai/xllm:';
 const npuDocker: DockerRunConfig = {
 	container: 'xllm-npu',
 	options: [
@@ -49,7 +49,7 @@ export const hardwareConfigs: readonly HardwareConfig[] = [
 			},
 			arm: {
 				release: `${quay}xllm-0.10.0-release-hb-rc2-arm`,
-				dev: `${npuDevQuay}latest-a2-arm64`,
+				dev: `${devQuay}latest-a2-arm64`,
 			},
 		},
 	},
@@ -58,7 +58,7 @@ export const hardwareConfigs: readonly HardwareConfig[] = [
 		images: {
 			arm: {
 				release: `${quay}xllm-0.10.0-release-hc-rc2-arm`,
-				dev: `${npuDevQuay}latest-a3-arm64`,
+				dev: `${devQuay}latest-a3-arm64`,
 			},
 		},
 	},
@@ -68,12 +68,7 @@ export const hardwareConfigs: readonly HardwareConfig[] = [
 			container: 'xllm-cuda',
 			options: ['--gpus all', '--privileged', '--shm-size=128g', '--ipc=host', '--network=host', '--pid=host'],
 		},
-		images: {
-			x86: {
-				release: `${quay}xllm-0.8.0-release-cuda-x86`,
-				dev: `${quay}xllm-dev-cuda-x86`,
-			},
-		},
+		images: { x86: { dev: `${devQuay}latest-cuda-x86_64` } },
 	},
 	{
 		id: 'mlu', labels: { en: 'Cambricon MLU', zh: '寒武纪 MLU' }, guide: 'cambricon_mlu',

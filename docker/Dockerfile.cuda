@@ -1,215 +1,226 @@
+# Copyright 2026 The xLLM Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
+# Build from the repository root. The default target is xllm-development.
 ARG CUDA_VERSION=12.8.0
 ARG BASE_IMAGE=nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu24.04
-
-FROM ${BASE_IMAGE}
-
-
-ARG CUDA_VERSION
+ARG RUNTIME_IMAGE=nvidia/cuda:${CUDA_VERSION}-cudnn-runtime-ubuntu24.04
 ARG PYTHON_VERSION=3.11
-ARG CMAKE_VERSION=3.27.9
-
 ARG TORCH_VERSION=2.7.1
 ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cu128
-ARG TORCH_CUDA_ARCH_LIST="8.0 8.9 9.0a 10.0a 12.0a"
-
 ARG FLASHINFER_VERSION=0.6.2
-ARG FLASHINFER_PYTHON_VERSION=0.6.14
 ARG FLASHINFER_CUDA_ARCH_LIST="8.0 8.9 9.0a 10.0a 12.0a"
+# xLLM's CUDA operators use tvm::ffi::Optional<Function>::defined().
+ARG TVM_FFI_VERSION=0.1.13.post3
 
-ARG GET_PIP_URL="https://bootstrap.pypa.io/get-pip.py"
+###################################################################################################
+## [RUNTIME 1/3] CUDA runtime libraries and Python
+###################################################################################################
+FROM ghcr.io/astral-sh/uv:0.11.21 AS uv
+FROM ${RUNTIME_IMAGE} AS runtime-cuda
 
-# Optional: use proxy for network access
-ARG http_proxy=
-ARG https_proxy=
-# Optional: use pypi mirror (e.g. https://pypi.tuna.tsinghua.edu.cn/simple)
-ARG UV_DEFAULT_INDEX=
-ARG PIP_INDEX_URL=
-# Optional: accelerate github https clone (e.g. https://gh-proxy.com/)
-ARG GIT_HTTPS_MIRROR_PREFIX=
-# Optional: use rustup proxy (example: https://rsproxy.cn)
-ARG RUSTUP_DIST_SERVER=
-ARG RUSTUP_UPDATE_ROOT=
+ARG UBUNTU_MIRROR
+ARG ETCD_VERSION=3.6.1
+COPY docker/install_runtime.sh /opt/xllm/docker/
+RUN if [ -n "$UBUNTU_MIRROR" ]; then \
+        sed -i -E "s#http://(archive|security).ubuntu.com/ubuntu#$UBUNTU_MIRROR#g" /etc/apt/sources.list.d/ubuntu.sources; \
+    fi && bash /opt/xllm/docker/install_runtime.sh
 
+# Keep the interpreter and its packages relocatable between the two CUDA bases.
+COPY --from=uv /uv /usr/local/bin/uv
+ARG PYTHON_VERSION
+ARG UV_PYTHON_INSTALL_MIRROR
+ARG UV_DEFAULT_INDEX
+ENV PYTHON_VERSION=${PYTHON_VERSION} \
+    UV_PYTHON_INSTALL_DIR=/opt/xllm/python \
+    VIRTUAL_ENV=/opt/xllm/venv \
+    PATH=/opt/xllm/venv/bin:$PATH \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+RUN uv venv --managed-python --python "$PYTHON_VERSION" --seed "$VIRTUAL_ENV"
 
-SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+###################################################################################################
+## [RUNTIME 2/3] PyTorch and inference packages
+###################################################################################################
+FROM runtime-cuda AS runtime-torch
+
+ARG TORCH_VERSION
+ARG TORCH_INDEX_URL
+ARG PIP_INDEX_URL
+ARG FLASHINFER_PYTHON_VERSION=0.6.14
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --progress-bar off "torch==${TORCH_VERSION}" --index-url "$TORCH_INDEX_URL"
+ARG TVM_FFI_VERSION
+COPY docker/cuda/requirements.txt /opt/xllm/docker/cuda/requirements.txt
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --progress-bar off -r /opt/xllm/docker/cuda/requirements.txt
+
+###################################################################################################
+## [BUILD] CUDA development tools and ahead-of-time FlashInfer kernels
+###################################################################################################
+FROM ${BASE_IMAGE} AS cuda-devel
+
+ARG UBUNTU_MIRROR
+RUN if [ -n "$UBUNTU_MIRROR" ]; then \
+        sed -i -E "s#http://(archive|security).ubuntu.com/ubuntu#$UBUNTU_MIRROR#g" /etc/apt/sources.list.d/ubuntu.sources; \
+    fi && apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl git build-essential ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=uv /uv /usr/local/bin/uv
+
+FROM cuda-devel AS flashinfer-builder
+
+ARG CUDA_VERSION
+ARG PYTHON_VERSION
+ARG TORCH_VERSION
+ARG TORCH_INDEX_URL
+ARG FLASHINFER_VERSION
+ARG FLASHINFER_CUDA_ARCH_LIST
+ARG TVM_FFI_VERSION
+ARG UV_DEFAULT_INDEX
+ENV UV_PYTHON_INSTALL_DIR=/opt/xllm/python UV_LINK_MODE=copy UV_HTTP_TIMEOUT=500
+COPY --from=runtime-cuda /opt/xllm/python/ /opt/xllm/python/
+COPY docker/cuda/build_flashinfer.sh /opt/xllm/docker/
+RUN --mount=type=cache,target=/root/.cache/uv \
+    bash /opt/xllm/docker/build_flashinfer.sh
+
+###################################################################################################
+## [RUNTIME 3/3] FlashInfer operators and the shared TVM-FFI library
+###################################################################################################
+FROM runtime-torch AS xllm-runtime
+
+ARG FLASHINFER_VERSION
+ARG FLASHINFER_CUDA_ARCH_LIST
+ENV FLASHINFER_VERSION=${FLASHINFER_VERSION} \
+    FLASHINFER_CUDA_ARCH_LIST=${FLASHINFER_CUDA_ARCH_LIST} \
+    FLASHINFER_OPS_PATH=/flashinfer_ops \
+    LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH
+COPY --from=flashinfer-builder /flashinfer_ops/ /flashinfer_ops/
+# Use the same TVM-FFI shared objects from C++ and Python to avoid duplicate registrations.
+RUN tvm_ffi="$(python -c 'import sysconfig; print(sysconfig.get_path("platlib"))')/tvm_ffi" \
+    && test -f "$tvm_ffi/lib/libtvm_ffi.so" \
+    && ln -s "$tvm_ffi"/lib/libtvm_ffi*.so /usr/local/lib/
 WORKDIR /workspace
+CMD ["/bin/bash"]
 
-ENV CUDA_VERSION=${CUDA_VERSION}
-ENV PYTHON_VERSION=${PYTHON_VERSION}
-ENV CMAKE_VERSION=${CMAKE_VERSION}
+###################################################################################################
+## [RELEASE] Install a matching wheel from dist/
+###################################################################################################
+FROM xllm-runtime AS xllm-release
 
-ENV TORCH_VERSION=${TORCH_VERSION}
-ENV TORCH_INDEX_URL=${TORCH_INDEX_URL}
-ENV TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST}
+ARG XLLM_WHEEL
+RUN --mount=type=bind,source=dist,target=/tmp/wheels,ro \
+    pip install --no-cache-dir --progress-bar off "/tmp/wheels/${XLLM_WHEEL}"
+ENTRYPOINT ["xllm", "serve"]
+CMD ["--help"]
 
+###################################################################################################
+## [DEV] Toolchain, Mooncake and the precompiled vcpkg manifest
+###################################################################################################
+FROM cuda-devel AS development-toolchain
 
-ENV DEBIAN_FRONTEND=noninteractive
-ENV http_proxy=${http_proxy}
-ENV https_proxy=${https_proxy}
-ENV PIP_DISABLE_PIP_VERSION_CHECK=1 
-ENV PYTHONDONTWRITEBYTECODE=1
-
-# # Install system dependencies including build tools 
-RUN set -eux; \
-    echo "tzdata tzdata/Areas select Asia" | debconf-set-selections; \
-    echo "tzdata tzdata/Zones/Asia select Shanghai" | debconf-set-selections; \
-    apt-get update -y && apt-get install -y --no-install-recommends \
-      ca-certificates gdb wget curl vim git zip unzip bison build-essential \
-      libx11-dev libxft-dev libxext-dev tar \
-      autoconf automake libtool pkg-config \
-      libxi-dev libxtst-dev ccache \
-      libwayland-dev libxrandr-dev libxinerama-dev libxcursor-dev libepoxy-dev libgtk-3-dev \
-    libnuma-dev libibverbs-dev nasm software-properties-common; \
-    add-apt-repository ppa:deadsnakes/ppa -y; \
-    apt install -y --no-install-recommends python${PYTHON_VERSION}-full python${PYTHON_VERSION}-dev python${PYTHON_VERSION}-venv; \
-    update-alternatives --install /usr/bin/python3 python3 /usr/bin/python${PYTHON_VERSION} 1; \
-    update-alternatives --install /usr/bin/python python /usr/bin/python${PYTHON_VERSION} 1; \
-    update-alternatives --set python3 /usr/bin/python${PYTHON_VERSION}; \
-    update-alternatives --set python /usr/bin/python${PYTHON_VERSION}; \
-    ln -sf /usr/bin/python${PYTHON_VERSION}-config /usr/bin/python3-config; \
-    rm -rf /var/lib/apt/lists/*; \
-    wget -q https://bootstrap.pypa.io/get-pip.py && python get-pip.py --break-system-packages && rm get-pip.py; \
-    # Allow pip to install packages globally (PEP 668 workaround for Ubuntu 24.04)
-    python -m pip config set global.break-system-packages true; \
-    python --version && pip --version; \
-    apt-get clean
-
-
-# UV envs
-# Enable bytecode compilation
-ENV UV_COMPILE_BYTECODE=1
-ENV UV_DEFAULT_INDEX=${UV_DEFAULT_INDEX}
-# This timeout (in seconds) is necessary when installing some dependencies via uv since it's likely to time out
-# Reference: https://github.com/astral-sh/uv/pull/1694
-ENV UV_HTTP_TIMEOUT=500
-ENV UV_INDEX_STRATEGY="unsafe-best-match"
-# Use copy mode to avoid hardlink failures with Docker cache mounts
-ENV UV_LINK_MODE=copy
-# Omit development dependencies
-ENV UV_NO_DEV=1
-# Ensure installed tools can be executed out of the box
-ENV UV_TOOL_BIN_DIR=/usr/local/bin
-
-ENV PIP_INDEX_URL=${PIP_INDEX_URL}
-# Install python dependencies
-RUN set -eux; \
-    pip install "torch==${TORCH_VERSION}" --index-url "${TORCH_INDEX_URL}"; \
-    pip install uv ninja "numpy<2" nvshmem4py-cu12 nvidia-nvshmem-cu12 \
-    aiohttp requests tqdm transformers
-
-ENV NVSHMEM_HOME=/usr/local
-
-# Install cmake
-RUN set -eux; \
-    github_url="https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz"; \
-    url="${GIT_HTTPS_MIRROR_PREFIX}${github_url}"; \
-    curl -fL --retry 3 --retry-all-errors --retry-delay 2 \
-      -o /tmp/cmake.tar.gz "${url}"; \
-    mkdir -p /opt/cmake; \
-    tar -xzf /tmp/cmake.tar.gz -C /opt/cmake --strip-components=1; \
-    rm -f /tmp/cmake.tar.gz; \
-    ln -sf /opt/cmake/bin/cmake /usr/local/bin/cmake; \
-    cmake --version
-
-# Install Rust (minimal profile)
-ENV RUSTUP_DIST_SERVER=${RUSTUP_DIST_SERVER}
-ENV RUSTUP_UPDATE_ROOT=${RUSTUP_UPDATE_ROOT}
-ENV CARGO_HOME=/root/.cargo
-ENV RUSTUP_HOME=/root/.rustup
-ENV PATH=${CARGO_HOME}/bin:$PATH
-RUN set -eux; \
-    curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable; \
-    rustup --version; cargo --version; rustc --version
-
-# Optional: use https mirror for git clone if provided
-ENV GIT_HTTPS_MIRROR_PREFIX=${GIT_HTTPS_MIRROR_PREFIX}
-RUN if [[ -n "${GIT_HTTPS_MIRROR_PREFIX}" ]]; then \
-      git config --global url."${GIT_HTTPS_MIRROR_PREFIX}".insteadOf https://; \
-    fi
-
-# Install tvm-ffi
-RUN set -eux; \
-    git clone --depth 1 --recurse-submodules https://github.com/apache/tvm-ffi.git /workspace/tvm-ffi; \
-    git -C /workspace/tvm-ffi submodule update --init --recursive; \
-    cmake -S /workspace/tvm-ffi -B /workspace/tvm-ffi/build_cpp -DCMAKE_BUILD_TYPE=RelWithDebInfo; \
-    cmake --build /workspace/tvm-ffi/build_cpp --parallel --config RelWithDebInfo --target tvm_ffi_shared; \
-    cmake --install /workspace/tvm-ffi/build_cpp --config RelWithDebInfo; \
-    rm -rf /workspace/tvm-ffi
-
-# Install flashinfer + AOT compile
-ENV FLASHINFER_VERSION=${FLASHINFER_VERSION}
-ENV FLASHINFER_CUDA_ARCH_LIST=${FLASHINFER_CUDA_ARCH_LIST}
-RUN set -eux; \
-    git clone --depth 1 --branch "v${FLASHINFER_VERSION}" --recurse-submodules https://github.com/flashinfer-ai/flashinfer.git /workspace/flashinfer; \
-    cd /workspace/flashinfer; \
-    uv venv --python ${PYTHON_VERSION} && source .venv/bin/activate; \
-    uv pip install -v .; \
-    uv pip install "torch==${TORCH_VERSION}" --index-url "${TORCH_INDEX_URL}"; \
-    uv pip install "cuda-python==${CUDA_VERSION}"; \
-    python -m flashinfer.aot; \
-    deactivate; \
-    ln -sf /root/.cache/flashinfer/${FLASHINFER_VERSION}/*/cached_ops /flashinfer_ops; \
-    rm -rf /workspace/flashinfer
-
-ENV FLASHINFER_OPS_PATH=/flashinfer_ops
-
-# Install FlashInfer globally after the AOT build. Point the Python package at
-# the TVM-FFI library linked by xLLM to avoid duplicate global registrations.
-RUN set -eux; \
-    pip install --ignore-installed "packaging>=24.2"; \
-    pip install "flashinfer-python==${FLASHINFER_PYTHON_VERSION}"; \
-    site_packages="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"; \
-    tvm_ffi_lib_dir="${site_packages}/tvm_ffi/lib"; \
-    test -f "${tvm_ffi_lib_dir}/libtvm_ffi.so"; \
-    test -f "${tvm_ffi_lib_dir}/libtvm_ffi_testing.so"; \
-    cp -f "${tvm_ffi_lib_dir}/libtvm_ffi_testing.so" \
-      /usr/local/lib/libtvm_ffi_testing.so; \
-    ln -sfn /usr/local/lib/libtvm_ffi.so \
-      "${tvm_ffi_lib_dir}/libtvm_ffi.so"; \
-    ln -sfn /usr/local/lib/libtvm_ffi_testing.so \
-      "${tvm_ffi_lib_dir}/libtvm_ffi_testing.so"; \
-    test "$(stat -Lc '%d:%i' /usr/local/lib/libtvm_ffi.so)" = \
-      "$(stat -Lc '%d:%i' "${tvm_ffi_lib_dir}/libtvm_ffi.so")"; \
-    test "$(stat -Lc '%d:%i' /usr/local/lib/libtvm_ffi_testing.so)" = \
-      "$(stat -Lc '%d:%i' "${tvm_ffi_lib_dir}/libtvm_ffi_testing.so")"
-
-ENV LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH
-ENV LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH
-
-# Install VCPKG
-RUN set -eux; \
-    git clone https://github.com/microsoft/vcpkg.git /vcpkg
-
-ENV VCPKG_ROOT=/vcpkg
-
-# Install chip-independent build dependencies from the pinned Mooncake sources.
-COPY docker/install_mooncake_dependencies.sh /opt/xllm/docker/install_mooncake_dependencies.sh
-COPY third_party/Mooncake/dependencies.sh /opt/xllm/third_party/Mooncake/dependencies.sh
-ENV PATH=/usr/local/go/bin:$PATH \
+ARG VCPKG_VERSION=2024.02.14
+ARG VCPKG_BUILD_JOBS=16
+ARG CMAKE_VERSION=3.27.9
+ARG UV_DEFAULT_INDEX
+ENV VCPKG_DEFAULT_TRIPLET=x64-linux \
+    VCPKG_TARGET_TRIPLET=x64-linux \
+    VCPKG_ROOT=/vcpkg \
+    VCPKG_FORCE_SYSTEM_BINARIES=1 \
+    VCPKG_BINARY_SOURCES="clear;files,/opt/xllm/vcpkg-cache,read;default,readwrite" \
+    CARGO_HOME=/root/.cargo \
+    PATH=/usr/local/go/bin:/root/.cargo/bin:$PATH \
     GOTOOLCHAIN=local \
-    GOPROXY="https://goproxy.cn|https://goproxy.io|direct"
-RUN --mount=type=bind,source=third_party/Mooncake,target=/opt/xllm/third_party/Mooncake,ro \
-    bash /opt/xllm/docker/install_mooncake_dependencies.sh \
-    && GO_INSTALL_DIR=/usr/local/go bash /opt/xllm/docker/install_mooncake_dependencies.sh --ensure-go
+    GOPROXY="https://goproxy.cn|https://goproxy.io|direct" \
+    CCACHE_NOHASHDIR=1
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 vim libwayland-dev libxinerama-dev libxcursor-dev libepoxy-dev libgtk-3-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && uv pip install --system --break-system-packages "cmake==${CMAKE_VERSION}"
 
-# xLLM compiles its own CUDA kernels and only needs the CUTLASS headers.
-RUN set -eux; \
+COPY vcpkg.json /opt/xllm/vcpkg-manifest/vcpkg.json
+COPY docker/install_development.sh docker/install_mooncake_dependencies.sh /opt/xllm/docker/
+RUN --mount=type=bind,source=third_party/Mooncake,target=/opt/xllm/third_party/Mooncake,ro \
+    --mount=type=cache,id=xllm-vcpkg-downloads-x64-linux,target=/var/cache/vcpkg \
+    VCPKG_DOWNLOADS=/var/cache/vcpkg bash /opt/xllm/docker/install_development.sh
+
+FROM development-toolchain AS xllm-development
+
+# fastokens uses Rust 2024, which Ubuntu 24.04's default compiler cannot parse.
+ARG RUST_VERSION=1.96.0
+ARG RUSTUP_DIST_SERVER
+ARG RUSTUP_UPDATE_ROOT
+ENV RUSTUP_HOME=/root/.rustup
+RUN curl -fsSL --retry 3 https://sh.rustup.rs -o /tmp/rustup-init.sh \
+    && sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain "$RUST_VERSION" --no-modify-path \
+    && rm /tmp/rustup-init.sh \
+    && rustc --version && cargo --version
+
+# xLLM builds its own CUDA kernels and only needs the CUTLASS headers.
+RUN set -eu; \
     curl -fL --retry 3 --retry-all-errors -o /tmp/cutlass.tar.gz \
-      "${GIT_HTTPS_MIRROR_PREFIX}https://github.com/NVIDIA/cutlass/archive/refs/tags/v4.2.1.tar.gz"; \
+      "https://github.com/NVIDIA/cutlass/archive/refs/tags/v4.2.1.tar.gz"; \
     echo "a4513ba33ae82fd754843c6d8437bee1ac71a6ef1c74df886de2338e3917d4df  /tmp/cutlass.tar.gz" | sha256sum -c -; \
     mkdir -p /opt/cutlass; \
     tar -xzf /tmp/cutlass.tar.gz -C /opt/cutlass --strip-components=1 \
       cutlass-4.2.1/include cutlass-4.2.1/tools/util/include; \
     rm /tmp/cutlass.tar.gz
 
-# Cleanup
-RUN if [[ -n "${GIT_HTTPS_MIRROR_PREFIX}" ]]; then \
-      git config --global --unset-all url."${GIT_HTTPS_MIRROR_PREFIX}".insteadOf 2>/dev/null || true; \
-    fi; \
-    pip cache purge; \
-    uv cache clean
+ARG PYTHON_VERSION
+ARG FLASHINFER_VERSION
+ARG FLASHINFER_CUDA_ARCH_LIST
+ARG TORCH_CUDA_ARCH_LIST="8.0 8.9 9.0a 10.0a 12.0a"
+ENV PYTHON_VERSION=${PYTHON_VERSION} \
+    UV_PYTHON_INSTALL_DIR=/opt/xllm/python \
+    VIRTUAL_ENV=/opt/xllm/venv \
+    PATH=/opt/xllm/venv/bin:$PATH \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST} \
+    FLASHINFER_VERSION=${FLASHINFER_VERSION} \
+    FLASHINFER_CUDA_ARCH_LIST=${FLASHINFER_CUDA_ARCH_LIST} \
+    FLASHINFER_OPS_PATH=/flashinfer_ops \
+    NVSHMEM_HOME=/usr/local \
+    LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH
+COPY --from=xllm-runtime /opt/xllm/ /opt/xllm/
+COPY --from=xllm-runtime /usr/local/bin/etcd* /usr/local/bin/
+COPY --from=xllm-runtime /flashinfer_ops/ /flashinfer_ops/
 
-USER root
-ENV CCACHE_NOHASHDIR=1
+ARG PIP_INDEX_URL
+ARG SETUPTOOLS_MAX_VERSION=81.0.0
+ARG CLANG_FORMAT_VERSION=20.1.6
+ARG RUFF_VERSION=0.14.0
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --progress-bar off pre-commit pytest build "setuptools<=${SETUPTOOLS_MAX_VERSION}" \
+        "clang-format==${CLANG_FORMAT_VERSION}" "ruff==${RUFF_VERSION}"
+
+# COPY of individual libraries would dereference the runtime's symlinks.
+RUN tvm_ffi="$(python -c 'import sysconfig; print(sysconfig.get_path("platlib"))')/tvm_ffi" \
+    && ln -s "$tvm_ffi"/lib/libtvm_ffi*.so /usr/local/lib/ \
+    && ln -s "$tvm_ffi/include/tvm" "$tvm_ffi/include/dlpack" /usr/local/include/ \
+    && test -f /usr/local/include/tvm/ffi/function.h \
+    && test -f /usr/local/include/dlpack/dlpack.h
+
+# FindPython's Development-only lookup can otherwise pick Ubuntu's system ABI.
+ENV Python_ROOT_DIR=/opt/xllm/python-dev
+RUN ln -s "$(python -c 'import sys; print(sys.base_prefix)')" "$Python_ROOT_DIR"
+
+# Fail the image build if any port needs a download or a source build on first use.
+RUN --network=none VCPKG_BINARY_SOURCES="clear;files,/opt/xllm/vcpkg-cache,read" \
+    "$VCPKG_ROOT/vcpkg" install --triplet="$VCPKG_TARGET_TRIPLET" \
+        --x-manifest-root=/opt/xllm/vcpkg-manifest \
+        --x-install-root=/tmp/xllm-vcpkg-check --only-binarycaching --no-downloads \
+    && rm -rf /tmp/xllm-vcpkg-check "$VCPKG_ROOT/buildtrees" "$VCPKG_ROOT/packages"
+WORKDIR /workspace
 CMD ["/bin/bash"]
