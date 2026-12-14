@@ -631,6 +631,9 @@ class MiniMaxH3Pipeline:
                         branch="ref2va" if self._task_type == "ref2va" else "transformer",
                     )
                 self._cache_runtime.begin_request(self._cache_stack, cache_parameters, steps)
+                self._cache_stack.configure_adaln(
+                    self._tp, cache_parameters["Fn_compute_blocks"], cache_parameters["Bn_compute_blocks"]
+                )
                 self._denoiser.cache_stack = self._cache_stack
             yield
             if cache_parameters is not None:
