@@ -763,11 +763,14 @@ include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/third_party/Mooncake/moon
 
 # CUTLASS - CUDA kernel library for scaled matmul
 if(USE_CUDA)
-  set(CUTLASS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/cutlass)
-  set(CUTLASS_INCLUDE_DIR ${CUTLASS_DIR}/include)
-  set(CUTLASS_TOOLS_UTIL_INCLUDE_DIR ${CUTLASS_DIR}/tools/util/include)
-  include_directories(SYSTEM ${CUTLASS_INCLUDE_DIR})
-  include_directories(SYSTEM ${CUTLASS_TOOLS_UTIL_INCLUDE_DIR})
+  set(CUTLASS_DIR "/opt/cutlass" CACHE PATH "Root of the CUTLASS header tree")
+  if(NOT EXISTS "${CUTLASS_DIR}/include/cutlass/cutlass.h" OR
+     NOT EXISTS "${CUTLASS_DIR}/tools/util/include/cutlass/util/packed_stride.hpp")
+    message(FATAL_ERROR
+      "Missing CUTLASS headers under ${CUTLASS_DIR}. Use the CUDA development "
+      "image or set -DCUTLASS_DIR=/path/to/cutlass-4.2.1.")
+  endif()
+  include_directories(SYSTEM "${CUTLASS_DIR}/include" "${CUTLASS_DIR}/tools/util/include")
 endif()
 
 # sentencepiece - mark as system headers to suppress warnings from third-party code

@@ -193,6 +193,16 @@ RUN --mount=type=bind,source=third_party/Mooncake,target=/opt/xllm/third_party/M
     bash /opt/xllm/docker/install_mooncake_dependencies.sh \
     && GO_INSTALL_DIR=/usr/local/go bash /opt/xllm/docker/install_mooncake_dependencies.sh --ensure-go
 
+# xLLM compiles its own CUDA kernels and only needs the CUTLASS headers.
+RUN set -eux; \
+    curl -fL --retry 3 --retry-all-errors -o /tmp/cutlass.tar.gz \
+      "${GIT_HTTPS_MIRROR_PREFIX}https://github.com/NVIDIA/cutlass/archive/refs/tags/v4.2.1.tar.gz"; \
+    echo "a4513ba33ae82fd754843c6d8437bee1ac71a6ef1c74df886de2338e3917d4df  /tmp/cutlass.tar.gz" | sha256sum -c -; \
+    mkdir -p /opt/cutlass; \
+    tar -xzf /tmp/cutlass.tar.gz -C /opt/cutlass --strip-components=1 \
+      cutlass-4.2.1/include cutlass-4.2.1/tools/util/include; \
+    rm /tmp/cutlass.tar.gz
+
 # Cleanup
 RUN if [[ -n "${GIT_HTTPS_MIRROR_PREFIX}" ]]; then \
       git config --global --unset-all url."${GIT_HTTPS_MIRROR_PREFIX}".insteadOf 2>/dev/null || true; \
