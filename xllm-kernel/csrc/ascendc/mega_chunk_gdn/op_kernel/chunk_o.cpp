@@ -2804,16 +2804,8 @@ AICORE void GDN_CHUNK_O_KERNEL(__gm__ ComputeT* Q_handle,
             const int32_t mailbox_slot =
                 use_precomputed_qs ? static_cast<int32_t>(cube_owned_idx_v & 1)
                                    : 0;
-            if (use_precomputed_qs) {
-              if (cube_owned_idx_v >= 2) {
-                wait_flag_dev(6 + mailbox_slot);
-              }
-            } else if (!first_cube_iter_v) {
-#if defined(PTO_NPU_ARCH_A5)
-              gdn_sync::Wait<PIPE_FIX>(3);
-#else
-              wait_flag_dev(3);
-#endif
+            if (use_precomputed_qs && cube_owned_idx_v >= 2) {
+              wait_flag_dev(6 + mailbox_slot);
             }
             __gm__ ComputeT* qk_mailbox =
                 mailbox_slot == 0
@@ -2969,6 +2961,17 @@ AICORE void GDN_CHUNK_O_KERNEL(__gm__ ComputeT* Q_handle,
               wait_flag(PIPE_MTE1, PIPE_MTE2, _we);
               set_flag(PIPE_M, PIPE_FIX, _we);
               wait_flag(PIPE_M, PIPE_FIX, _we);
+            }
+
+            // The H barrier made the inputs available. QK and QS can run in
+            // local tiles while Vector finishes the previous output. Wait
+            // for its release before the first store to the shared workspace.
+            if (!use_precomputed_qs && !first_cube_iter_v) {
+#if defined(PTO_NPU_ARCH_A5)
+              gdn_sync::Wait<PIPE_FIX>(3);
+#else
+              wait_flag_dev(3);
+#endif
             }
 
             // Store QK → workspace
