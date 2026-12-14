@@ -20,14 +20,14 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 import torch.nn as nn
+from xllm_kernel.ops.attention.msa import MINIMAX_M3_SPARSE_ATTENTION, prepare_minimax_m3_sparse_attention
 from xllm_kernel.ops.kv_cache import reshape_paged_cache
 from xllm_kernel.ops.positional_encoding import partial_rotary_embedding
 
-from xllm.python.attention.minimax_m3 import MiniMaxM3SparseAttention
 from xllm.python.distributed.collectives import tp_all_reduce
 from xllm.python.layers import Attention, ColumnParallelLinear, HiddenParallelEmbedding, RotaryEmbedding
 from xllm.python.layers.layernorm import GemmaRMSNorm
@@ -58,14 +58,21 @@ from xllm.python.model_loader.quantized_weight_loader import read_symmetric_w8a8
 from xllm.python.models.base import MultimodalEmbeddings, PyModelBase
 from xllm.python.models.deepseek_v32 import W8A8DynamicLinear
 
+if TYPE_CHECKING:
+    from xllm_kernel.registry import PreparedKernel
+
+    from xllm.python.attention.backend import AttentionMetadata, LayerCache
+    from xllm.python.model_executor.forward_context import ForwardContext
+
+# The query projection is wider than the residual stream.
+_NUM_HEADS = 64
+_NUM_KV_HEADS = 4
+_HEAD_DIM = 128
+
 
 @dataclass(frozen=True)
 class MiniMaxM3Config:
     hidden_size: int
-    n_layers: int
-    n_heads: int
-    n_kv_heads: int
-    head_dim: int
     moe_intermediate_size: int
     dense_intermediate_size: int
     shared_intermediate_size: int
@@ -85,17 +92,9 @@ class MiniMaxM3Config:
     moe_layers: tuple[bool, ...]
     sparse_layers: tuple[bool, ...]
     dtype: torch.dtype
-    tp_size: int
-    tp_rank: int
-    dp_size: int
-    dp_rank: int
-    ep_size: int
-    ep_rank: int
-    moe_tp_size: int
-    moe_tp_rank: int
 
     @classmethod
-    def from_config(cls, config: dict[str, Any], parallel: dict[str, Any]) -> MiniMaxM3Config:
+    def from_config(cls, config: dict[str, Any]) -> MiniMaxM3Config:
         # ModelArgs owns the cache layout. Only M3-specific options and
         # the MoE layer map need to be read from the checkpoint.
         m3_path = Path(config["model_path"]) / "config.json"
@@ -104,10 +103,8 @@ class MiniMaxM3Config:
         moe_layers = tuple(bool(layer) for layer in text["moe_layer_freq"])
         sparse_layers = tuple(bool(layer) for layer in config["indexer_enabled_layers"])
         n_layers = int(config["n_layers"])
-        n_heads = int(config["n_heads"])
-        n_kv_heads = int(config["n_kv_heads"])
-        head_dim = int(config["head_dim"])
-        if (n_heads, n_kv_heads, head_dim) != (64, 4, 128):
+        heads = (int(config["n_heads"]), int(config["n_kv_heads"]), int(config["head_dim"]))
+        if heads != (_NUM_HEADS, _NUM_KV_HEADS, _HEAD_DIM):
             raise ValueError("MiniMax-M3 expects 64 query heads, 4 KV heads and head dimension 128")
         if len(moe_layers) != n_layers or len(sparse_layers) != n_layers:
             raise ValueError("MiniMax-M3 layer maps must contain one entry per decoder layer")
@@ -119,7 +116,7 @@ class MiniMaxM3Config:
             sparse["sparse_init_block"],
             sparse["sparse_local_block"],
             sparse["sparse_score_type"],
-        ) != (n_kv_heads, head_dim, 128, 16, 0, 1, "max"):
+        ) != (_NUM_KV_HEADS, _HEAD_DIM, 128, 16, 0, 1, "max"):
             raise ValueError("Unsupported MiniMax-M3 sparse attention configuration")
         if any(
             on and not disabled
@@ -138,28 +135,15 @@ class MiniMaxM3Config:
         ):
             raise ValueError("Unsupported MiniMax-M3 normalization, attention or MoE settings")
         dtype = PyModelBase.resolve_dtype(config)
-        tp_size = int(parallel["tp_size"])
-        dp_size = int(parallel["dp_size"])
-        ep_size = int(parallel["ep_size"])
-        moe_tp_size = int(parallel["moe_tp_size"])
-        if dtype != torch.bfloat16 or int(parallel.get("cp_size", 1)) != 1:
-            raise ValueError("MiniMax-M3 requires BF16 activations and CP1")
-        if tp_size not in (n_kv_heads, 2 * n_kv_heads, 4 * n_kv_heads):
-            raise ValueError("MiniMax-M3 requires evenly split Q heads and 1, 2, or 4 TP ranks per KV head")
-        num_experts = int(config["n_routed_experts"])
-        if ep_size != tp_size * dp_size or moe_tp_size != 1 or num_experts % ep_size:
-            raise ValueError("MiniMax-M3 requires full-world EP with an even expert split")
+        if dtype != torch.bfloat16:
+            raise ValueError("MiniMax-M3 requires BF16 activations")
         return cls(
             hidden_size=int(config["hidden_size"]),
-            n_layers=n_layers,
-            n_heads=n_heads,
-            n_kv_heads=n_kv_heads,
-            head_dim=head_dim,
             moe_intermediate_size=int(config["moe_intermediate_size"]),
             dense_intermediate_size=int(config["intermediate_size"]),
             shared_intermediate_size=int(config["shared_expert_intermediate_size"]),
             n_shared_experts=int(config["n_shared_experts"]),
-            num_experts=num_experts,
+            num_experts=int(config["n_routed_experts"]),
             num_experts_per_tok=int(config["num_experts_per_tok"]),
             routed_scaling_factor=float(config["routed_scaling_factor"]),
             swiglu_alpha=float(text["swiglu_alpha"]),
@@ -174,48 +158,117 @@ class MiniMaxM3Config:
             moe_layers=moe_layers,
             sparse_layers=sparse_layers,
             dtype=dtype,
-            tp_size=tp_size,
-            tp_rank=int(parallel["tp_rank"]),
-            dp_size=dp_size,
-            dp_rank=int(parallel["dp_rank"]),
-            ep_size=ep_size,
-            ep_rank=int(parallel["ep_rank"]),
-            moe_tp_size=moe_tp_size,
-            moe_tp_rank=int(parallel["moe_tp_rank"]),
         )
+
+
+def _parallel_context(parallel: dict[str, Any], num_experts: int) -> ParallelLoadContext:
+    tp_size = int(parallel["tp_size"])
+    dp_size = int(parallel["dp_size"])
+    ep_size = int(parallel["ep_size"])
+    moe_tp_size = int(parallel["moe_tp_size"])
+    if int(parallel.get("cp_size", 1)) != 1:
+        raise ValueError("MiniMax-M3 requires CP1")
+    if tp_size not in (_NUM_KV_HEADS, 2 * _NUM_KV_HEADS, 4 * _NUM_KV_HEADS):
+        raise ValueError("MiniMax-M3 requires evenly split Q heads and 1, 2, or 4 TP ranks per KV head")
+    if ep_size != tp_size * dp_size or moe_tp_size != 1 or num_experts % ep_size:
+        raise ValueError("MiniMax-M3 requires full-world EP with an even expert split")
+    return ParallelLoadContext(
+        tp_size=tp_size,
+        tp_rank=int(parallel["tp_rank"]),
+        dp_size=dp_size,
+        dp_rank=int(parallel["dp_rank"]),
+        ep_size=ep_size,
+        ep_rank=int(parallel["ep_rank"]),
+        moe_tp_size=moe_tp_size,
+        moe_tp_rank=int(parallel["moe_tp_rank"]),
+    )
+
+
+class _PageBatch(NamedTuple):
+    table: torch.Tensor
+    offsets: torch.Tensor
+    lengths: torch.Tensor
+
+
+def _query_offsets(metadata: AttentionMetadata, device: torch.device, num_requests: int) -> torch.Tensor:
+    offsets = metadata.q_cu_seq_lens
+    if offsets is None:
+        lengths = metadata.q_seq_lens
+        if lengths is None:
+            raise ValueError("MiniMax-M3 requires query lengths or cumulative query offsets")
+        offsets = lengths.to(device=device).cumsum(0, dtype=torch.int32)
+    else:
+        offsets = offsets.to(device=device, dtype=torch.int32)
+    if offsets.numel() == num_requests:
+        offsets = torch.cat((offsets.new_zeros(1), offsets))
+    if offsets.numel() != num_requests + 1:
+        raise ValueError("MiniMax-M3 query offsets must cover all live requests")
+    return offsets.contiguous()
+
+
+def _page_batch(context: ForwardContext, device: torch.device) -> _PageBatch:
+    cached = context.layer_shared_cache.get(_PageBatch)
+    if isinstance(cached, _PageBatch):
+        return cached
+
+    metadata = context.metadata
+    table = metadata.block_table
+    if table is None and metadata.is_prefill:
+        table = getattr(metadata, "prefill_block_table", None)
+    lengths = metadata.kv_seq_lens
+    if table is None or lengths is None:
+        raise ValueError("MiniMax-M3 requires paged block tables and KV lengths")
+    batch = _PageBatch(
+        table.to(device=device, dtype=torch.int32).contiguous(),
+        _query_offsets(metadata, device, lengths.numel()),
+        lengths.to(device=device, dtype=torch.int32).contiguous(),
+    )
+    context.layer_shared_cache[_PageBatch] = batch
+    return batch
+
+
+class _MiniMaxM3DenseAttention(Attention):
+    """The dense layers share a paged GQA backend with the indexed layers."""
+
+    @staticmethod
+    def prepare_indexed_gqa(cache: LayerCache, num_q_heads: int, scale: float) -> None:
+        if cache.key is None or cache.value is None or cache.index is None:
+            raise ValueError("MiniMax-M3 requires bound K/V and Index K pages")
+        prepare_minimax_m3_sparse_attention(cache.key, cache.value, cache.index, num_q_heads, scale)
 
 
 class MiniMaxM3Attention(nn.Module):
     def __init__(
         self,
         cfg: MiniMaxM3Config,
+        tp_size: int,
         layer_id: int,
         device: torch.device,
-        sparse_attention: MiniMaxM3SparseAttention | None,
+        sparse_attention: PreparedKernel | None,
     ) -> None:
         super().__init__()
         self.cfg = cfg
         self.layer_id = layer_id
         self.sparse_attention = sparse_attention
-        self.num_heads, self.num_kv_heads = gqa_head_split(cfg.n_heads, cfg.n_kv_heads, cfg.tp_size)
-        self.q_size = self.num_heads * cfg.head_dim
-        self.kv_size = self.num_kv_heads * cfg.head_dim
-        self.scale = cfg.head_dim**-0.5
+        self.num_heads, self.num_kv_heads = gqa_head_split(_NUM_HEADS, _NUM_KV_HEADS, tp_size)
+        self.q_size = self.num_heads * _HEAD_DIM
+        self.kv_size = self.num_kv_heads * _HEAD_DIM
+        self.scale = _HEAD_DIM**-0.5
         self.qkv_proj = W8A8DynamicLinear(cfg.hidden_size, self.q_size + 2 * self.kv_size, device)
         self.o_proj = W8A8DynamicLinear(self.q_size, cfg.hidden_size, device)
         # The shared GQA loader reads both projections' optional bias.
         self.qkv_proj.register_parameter("bias", None)
         self.o_proj.register_parameter("bias", None)
-        self.q_norm = GemmaRMSNorm(cfg.head_dim, cfg.rms_norm_eps, device=device)
-        self.k_norm = GemmaRMSNorm(cfg.head_dim, cfg.rms_norm_eps, device=device)
+        self.q_norm = GemmaRMSNorm(_HEAD_DIM, cfg.rms_norm_eps, device=device)
+        self.k_norm = GemmaRMSNorm(_HEAD_DIM, cfg.rms_norm_eps, device=device)
         if sparse_attention is None:
-            self.attn = Attention(self.num_heads, self.num_kv_heads, cfg.head_dim, self.scale, 0, layer_id)
+            self.attn = _MiniMaxM3DenseAttention(self.num_heads, self.num_kv_heads, _HEAD_DIM, self.scale, 0, layer_id)
         else:
             self.indexer_proj = nn.Linear(
-                cfg.hidden_size, self.kv_size + cfg.head_dim, bias=False, dtype=cfg.dtype, device=device
+                cfg.hidden_size, self.kv_size + _HEAD_DIM, bias=False, dtype=cfg.dtype, device=device
             )
-            self.index_q_norm = GemmaRMSNorm(cfg.head_dim, cfg.rms_norm_eps, device=device)
-            self.index_k_norm = GemmaRMSNorm(cfg.head_dim, cfg.rms_norm_eps, device=device)
+            self.index_q_norm = GemmaRMSNorm(_HEAD_DIM, cfg.rms_norm_eps, device=device)
+            self.index_k_norm = GemmaRMSNorm(_HEAD_DIM, cfg.rms_norm_eps, device=device)
 
     def _normalize_and_rotate(
         self,
@@ -224,7 +277,7 @@ class MiniMaxM3Attention(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
     ) -> torch.Tensor:
-        value = norm(value.unflatten(-1, (-1, self.cfg.head_dim)))
+        value = norm(value.unflatten(-1, (-1, _HEAD_DIM)))
         return partial_rotary_embedding(value, cos, sin)
 
     def forward(
@@ -236,7 +289,7 @@ class MiniMaxM3Attention(nn.Module):
         q, k, v = self.qkv_proj(hidden).split((self.q_size, self.kv_size, self.kv_size), dim=-1)
         q = self._normalize_and_rotate(q, self.q_norm, cos, sin)
         k = self._normalize_and_rotate(k, self.k_norm, cos, sin)
-        v = v.unflatten(-1, (-1, self.cfg.head_dim)).contiguous()
+        v = v.unflatten(-1, (-1, _HEAD_DIM)).contiguous()
         if self.sparse_attention is None:
             output = self.attn(q.flatten(-2), k.flatten(-2), v.flatten(-2))
         else:
@@ -244,8 +297,7 @@ class MiniMaxM3Attention(nn.Module):
         output = self.o_proj(output.reshape(-1, self.q_size))
         if layout is not None:
             return layout.reduce_scatter(output)
-        if self.cfg.tp_size > 1:
-            tp_all_reduce(output)
+        tp_all_reduce(output)
         return output
 
     def _sparse_forward(
@@ -269,23 +321,26 @@ class MiniMaxM3Attention(nn.Module):
         if cache.full_block_rows is not None or metadata.has_kv_shard:
             raise RuntimeError("MiniMax-M3 requires unsharded paged KV block tables")
         if any(
-            pool.ndim != 4 or pool.shape[1:] != (128, 1, 128) or pool.dtype != torch.bfloat16
+            pool.ndim != 4 or pool.shape[1:] != (128, 1, _HEAD_DIM) or pool.dtype != torch.bfloat16
             for pool in (cache.key, cache.value, cache.index)
         ):
             raise ValueError("MiniMax-M3 requires BF16 K/V and index caches with 128-token pages")
-        index_q, index_k = self.indexer_proj(hidden).split((self.kv_size, self.cfg.head_dim), dim=-1)
+        index_q, index_k = self.indexer_proj(hidden).split((self.kv_size, _HEAD_DIM), dim=-1)
         index_q = self._normalize_and_rotate(index_q, self.index_q_norm, cos, sin)
         index_k = self._normalize_and_rotate(index_k, self.index_k_norm, cos, sin)
         wait_for_kv_layer(self.layer_id)
         reshape_paged_cache(slots, k, v, cache.key, cache.value)
         reshape_paged_cache(slots, index_k, index_k, cache.index, cache.index)
         assert self.sparse_attention is not None
-        return self.sparse_attention.forward(q, index_q, cache.key, cache.value, cache.index, context, self.scale)
+        batch = _page_batch(context, q.device)
+        return self.sparse_attention.function(
+            q, index_q, cache.key, cache.value, cache.index, batch.table, batch.offsets, batch.lengths, self.scale
+        )
 
     def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
         # Validate each source before fusion can hide mismatched Q/K/V widths
         # or copy a floating-point checkpoint into an INT8 destination.
-        shards = gqa_qkv_shards("", self.cfg.n_kv_heads, context.tp_rank, context.tp_size)
+        shards = gqa_qkv_shards("", _NUM_KV_HEADS, context.tp_rank, context.tp_size)
         scales = []
         for (name, rank, size), width in zip(shards, (self.q_size, self.kv_size, self.kv_size), strict=True):
             weight, scale = read_symmetric_w8a8_projection(weights, name)
@@ -293,7 +348,7 @@ class MiniMaxM3Attention(nn.Module):
                 raise ValueError(f"MiniMax-M3 {name} has unexpected shape {tuple(weight.shape)}")
             scales.append(weights.shard_value(scale, f"{name}.weight_scale", 0, rank, size))
         _, output_scale = read_symmetric_w8a8_projection(weights, "o_proj")
-        load_gqa_fused_attention(self, weights, context, self.cfg.n_kv_heads)
+        load_gqa_fused_attention(self, weights, context, _NUM_KV_HEADS)
         weights.copy(self.qkv_proj.weight_scale, torch.cat(scales).unsqueeze(-1), "qkv_proj.weight_scale")
         weights.copy(self.o_proj.weight_scale, output_scale.unsqueeze(-1), "o_proj.weight_scale")
         self.qkv_proj.weight_offset.zero_()
@@ -316,20 +371,21 @@ class MiniMaxM3DecoderLayer(nn.Module):
     def __init__(
         self,
         cfg: MiniMaxM3Config,
+        parallel: ParallelLoadContext,
         layer_id: int,
         device: torch.device,
-        sparse_attention: MiniMaxM3SparseAttention,
+        sparse_attention: PreparedKernel,
     ) -> None:
         super().__init__()
         self.input_layernorm = GemmaRMSNorm(cfg.hidden_size, cfg.rms_norm_eps, device=device)
         self.post_attention_layernorm = GemmaRMSNorm(cfg.hidden_size, cfg.rms_norm_eps, device=device)
         backend = sparse_attention if cfg.sparse_layers[layer_id] else None
-        self.self_attn = MiniMaxM3Attention(cfg, layer_id, device, backend)
+        self.self_attn = MiniMaxM3Attention(cfg, parallel.tp_size, layer_id, device, backend)
         self.is_moe = cfg.moe_layers[layer_id]
         if self.is_moe:
-            self.block_sparse_moe = MiniMaxM3MoE(cfg, device)
+            self.block_sparse_moe = MiniMaxM3MoE(cfg, parallel, device)
         else:
-            self.mlp = MiniMaxM3MLP(cfg, device, intermediate_size=cfg.dense_intermediate_size)
+            self.mlp = MiniMaxM3MLP(cfg, parallel.tp_size, device, intermediate_size=cfg.dense_intermediate_size)
 
     def forward(
         self,
@@ -365,21 +421,23 @@ class MiniMaxM3DecoderLayer(nn.Module):
 
 
 class MiniMaxM3Model(nn.Module):
-    def __init__(self, cfg: MiniMaxM3Config, device: torch.device) -> None:
+    def __init__(self, cfg: MiniMaxM3Config, parallel: ParallelLoadContext, device: torch.device) -> None:
         super().__init__()
-        sparse_attention = MiniMaxM3SparseAttention()
-        self._moe_dispatch = MiniMaxM3Dispatch(cfg, device) if any(cfg.moe_layers) else None
+        sparse_attention = MINIMAX_M3_SPARSE_ATTENTION.prepared
+        if sparse_attention is None:
+            raise RuntimeError("MiniMax-M3 sparse attention requires Ascend A3 with TileLang enabled")
+        self._moe_dispatch = MiniMaxM3Dispatch(cfg, parallel, device) if any(cfg.moe_layers) else None
         if self._moe_dispatch is not None:
             self.execution_metadata_builders = (self._moe_dispatch,)
             self.graph_capture_token_limit = self._moe_dispatch.graph_capture_token_limit
         self.embed_tokens = HiddenParallelEmbedding(
-            cfg.vocab_size, cfg.hidden_size // cfg.tp_size, cfg.tp_size, dtype=cfg.dtype, device=device
+            cfg.vocab_size, cfg.hidden_size // parallel.tp_size, parallel.tp_size, dtype=cfg.dtype, device=device
         )
         self.rotary = RotaryEmbedding(
             cfg.rotary_dim, cfg.max_position_embeddings, cfg.rope_theta, dtype=cfg.dtype, device=device
         )
         self.layers = nn.ModuleList(
-            MiniMaxM3DecoderLayer(cfg, i, device, sparse_attention) for i in range(cfg.n_layers)
+            MiniMaxM3DecoderLayer(cfg, parallel, i, device, sparse_attention) for i in range(len(cfg.sparse_layers))
         )
         self.norm = GemmaRMSNorm(cfg.hidden_size, cfg.rms_norm_eps, device=device)
 
@@ -403,12 +461,13 @@ class MiniMaxM3Model(nn.Module):
 class MiniMaxM3ForCausalLM(PyModelBase):
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
-        self.cfg = MiniMaxM3Config.from_config(config, parallel_config)
-        self.model = MiniMaxM3Model(self.cfg, device)
+        self.cfg = MiniMaxM3Config.from_config(config)
+        self._parallel = _parallel_context(parallel_config, self.cfg.num_experts)
+        self.model = MiniMaxM3Model(self.cfg, self._parallel, device)
         self.lm_head = ColumnParallelLinear(
             self.cfg.hidden_size,
-            self.cfg.vocab_size // self.cfg.tp_size,
-            self.cfg.tp_size,
+            self.cfg.vocab_size // self._parallel.tp_size,
+            self._parallel.tp_size,
             gather_output=True,
             dtype=self.cfg.dtype,
             device=device,
@@ -461,6 +520,6 @@ class MiniMaxM3ForCausalLM(PyModelBase):
             self.model,
             self.lm_head.weight,
             weights,
-            ParallelLoadContext.from_config(self.cfg),
+            self._parallel,
             tie_word_embeddings=self.cfg.tie_word_embeddings,
         )

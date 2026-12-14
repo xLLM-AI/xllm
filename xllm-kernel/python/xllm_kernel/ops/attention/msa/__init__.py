@@ -16,10 +16,11 @@
 
 from __future__ import annotations
 
+from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
 from xllm_kernel.catalog import BackendModule, Operation
-from xllm_kernel.platform import PlatformEnum
+from xllm_kernel.platform import PlatformEnum, current_platform
 from xllm_kernel.registry import OpContract
 
 if TYPE_CHECKING:
@@ -38,6 +39,15 @@ MINIMAX_M3_SPARSE_ATTENTION = Operation(
     include_by_default=False,
 )
 OPERATIONS = (MINIMAX_M3_SPARSE_ATTENTION,)
+
+
+def has_minimax_m3_sparse_attention() -> bool:
+    """Only request the TileLang backend on supported Ascend hardware."""
+    return (
+        current_platform.is_npu()
+        and find_spec("tilelang") is not None
+        and current_platform.get_ascend_soc_generation(resolve_ambiguous=True) == "a3"
+    )
 
 
 def prepare_minimax_m3_sparse_attention(

@@ -213,8 +213,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
                                const runtime::Options& options)
     : py_causal_lm_(dynamic_cast<PyCausalLM*>(model)),
       device_(device),
-      enable_mla_(args.enable_mla()),
-      requires_paged_prefill_(!args.indexer_enabled_layers().empty()) {
+      enable_mla_(args.enable_mla()) {
   CHECK(py_causal_lm_ != nullptr) << "PyExecutorImpl requires PyCausalLM";
   if (options.backend() == "vlm" && options.max_encoder_cache_size() > 0) {
     encoder_cache_ = std::make_unique<EncoderCache>(
@@ -391,10 +390,6 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
 
   const std::shared_ptr<layer::AttentionMetadata> attn_metadata =
       claim_attn_metadata(params);
-  if (requires_paged_prefill_ && attn_metadata->is_prefill() &&
-      !attn_metadata->block_table.defined()) {
-    attn_metadata->block_table = params.attention.device.block_tables;
-  }
   const auto& kv_load_synchronizer =
       params.parallel.layer_wise_load_synchronizer;
   const bool layerwise_kv_load =

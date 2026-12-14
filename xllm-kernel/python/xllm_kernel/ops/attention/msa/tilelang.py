@@ -14,11 +14,11 @@
 
 """A3 MiniMax-M3 attention with logical page selection local to each layer."""
 
-from xllm_kernel.ops.attention.msa import MINIMAX_M3_SPARSE_ATTENTION
-from xllm_kernel.platform import PlatformEnum, current_platform
+from xllm_kernel.ops.attention.msa import MINIMAX_M3_SPARSE_ATTENTION, has_minimax_m3_sparse_attention
+from xllm_kernel.platform import PlatformEnum
 from xllm_kernel.registry import register_kernel
 
-if current_platform.is_npu() and current_platform.get_ascend_soc_generation(resolve_ambiguous=True) == "a3":
+if has_minimax_m3_sparse_attention():
     import tilelang  # noqa: F401
     import torch
     import torch_npu  # noqa: F401

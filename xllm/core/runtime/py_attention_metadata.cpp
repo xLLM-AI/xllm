@@ -86,6 +86,8 @@ void register_attention_metadata_views(py::module_& module) {
                              &PyAttentionMetadataView::multi_block_tables)
       .def_property_readonly("block_table",
                              &PyAttentionMetadataView::block_table)
+      .def_property_readonly("prefill_block_table",
+                             &PyAttentionMetadataView::prefill_block_table)
       .def_property_readonly("shared_full_block_table",
                              &PyAttentionMetadataView::shared_full_block_table)
       .def_property_readonly("shared_full_slot_mapping",
@@ -174,6 +176,10 @@ PyAttentionMetadataView::PyAttentionMetadataView(
     new_cache_slots_host_values_ = params.attention.host.new_cache_slots;
   }
   multi_block_tables_ = params.multi_block_tables;
+  // Keep the original page layout without switching dense prefill to paged KV.
+  if (metadata_->is_prefill() && !metadata_->block_table.defined()) {
+    prefill_block_table_ = params.attention.device.block_tables;
+  }
   shared_full_block_table_ = params.attention.device.shared_full_block_table;
   shared_full_slot_mapping_ = params.attention.device.shared_full_slot_mapping;
   shared_full_read_padding_page_ =
@@ -294,6 +300,10 @@ PyAttentionMetadataView::new_cache_slots_host_values() const {
 
 py::object PyAttentionMetadataView::block_table() const {
   return optional_tensor(metadata_->block_table);
+}
+
+py::object PyAttentionMetadataView::prefill_block_table() const {
+  return optional_tensor(prefill_block_table_);
 }
 
 py::object PyAttentionMetadataView::shared_full_block_table() const {

@@ -180,11 +180,6 @@ def _create_attention_backend(
             NpuPagedAttentionBackend,
         )
 
-        prepare_indexed_gqa = None
-        if model_type == "minimax_m3_vl":
-            from xllm.python.attention.minimax_m3 import prepare_minimax_m3_attention
-
-            prepare_indexed_gqa = prepare_minimax_m3_attention
         return NpuPagedAttentionBackend(
             num_heads=first_attention.num_heads,
             num_kv_heads=first_attention.num_kv_heads,
@@ -195,7 +190,7 @@ def _create_attention_backend(
             device=device,
             dtype=dtype,
             causal=first_attention.causal,
-            prepare_indexed_gqa=prepare_indexed_gqa,
+            prepare_indexed_gqa=getattr(first_attention, "prepare_indexed_gqa", None),
         )
     if current_platform.is_cuda():
         cache_dtype = config.get("kv_cache_dtype", "auto")

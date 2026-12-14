@@ -50,12 +50,6 @@ class _MiniMaxM3MoEConfig(Protocol):
     num_experts: int
     num_experts_per_tok: int
     routed_scaling_factor: float
-    tp_size: int
-    tp_rank: int
-    dp_size: int
-    dp_rank: int
-    ep_size: int
-    ep_rank: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,16 +70,16 @@ class _MiniMaxM3TokenMask:
 class MiniMaxM3Dispatch:
     metadata_type = _MiniMaxM3TokenMask
 
-    def __init__(self, cfg: _MiniMaxM3MoEConfig, device: torch.device) -> None:
+    def __init__(self, cfg: _MiniMaxM3MoEConfig, parallel: ParallelLoadContext, device: torch.device) -> None:
         from xllm_kernel.ops.moe import has_moe_distribute
 
-        self._cfg = cfg
+        self._parallel = parallel
         self._mc2_group: str | None = None
         supports_mc2 = device.type in ("npu", "privateuseone") and has_moe_distribute()
         self._policy = Eplv2CommPolicy.from_geometry(
             cfg.hidden_size,
             cfg.num_experts,
-            cfg.ep_size,
+            parallel.ep_size,
             cfg.num_experts_per_tok,
             int(os.getenv("HCCL_BUFFSIZE", "200")),
             mode="auto" if supports_mc2 else "alltoall",
@@ -93,18 +87,18 @@ class MiniMaxM3Dispatch:
 
     @property
     def graph_capture_token_limit(self) -> int:
-        return 0 if self._policy.mode == "alltoall" else self._policy.mc2_capacity * self._cfg.tp_size
+        return 0 if self._policy.mode == "alltoall" else self._policy.mc2_capacity * self._parallel.tp_size
 
     def bind_layer_caches(self, layer_caches: list[LayerCache]) -> None:
         del layer_caches
 
     def build(self, input_batch: InputBatch, metadata: AttentionMetadata) -> _MiniMaxM3TokenMask:
-        cfg = self._cfg
-        if cfg.dp_size > 1:
+        parallel = self._parallel
+        if parallel.dp_size > 1:
             counts = metadata.raw_dp_execution_token_counts
-            if len(counts) != cfg.dp_size:
+            if len(counts) != parallel.dp_size:
                 raise ValueError("MiniMax-M3 requires raw execution counts for every DP rank")
-            valid = counts[cfg.dp_rank]
+            valid = counts[parallel.dp_rank]
             if not 0 <= valid <= input_batch.num_tokens:
                 raise ValueError("MiniMax-M3 active token count exceeds the local batch")
         else:
@@ -132,13 +126,18 @@ class MiniMaxM3Dispatch:
     def prepare(self, hidden: torch.Tensor) -> MiniMaxM3MoEBatch:
         from xllm.python import distributed
 
-        cfg = self._cfg
+        parallel = self._parallel
         metadata = get_forward_context().metadata
         execution = get_execution_context(_MiniMaxM3TokenMask)
         if execution is None:
             raise RuntimeError("MiniMax-M3 requires EPLv2 execution metadata")
         layout = TokenParallelLayout.from_dp(
-            hidden.shape[0], cfg.tp_size, cfg.tp_rank, cfg.dp_size, cfg.dp_rank, metadata.dp_execution_token_counts
+            hidden.shape[0],
+            parallel.tp_size,
+            parallel.tp_rank,
+            parallel.dp_size,
+            parallel.dp_rank,
+            metadata.dp_execution_token_counts,
         )
         graph = in_acl_graph()
         mask = layout.shard(execution.active)
@@ -146,7 +145,7 @@ class MiniMaxM3Dispatch:
         if self._policy.select(layout.dispatch_tokens, graph=graph) == "mc2":
             if self._mc2_group is None:
                 name, rank, size = distributed.moe_ep_hccl_info(hidden.device)
-                if (rank, size) != (cfg.ep_rank, cfg.ep_size):
+                if (rank, size) != (parallel.ep_rank, parallel.ep_size):
                     raise ValueError("MiniMax-M3 HCCL group does not match the configured EP rank and size")
                 self._mc2_group = name
             group = self._mc2_group
@@ -163,13 +162,13 @@ class MiniMaxM3MLP(nn.Module):
     up_proj: nn.Module
     down_proj: nn.Module
 
-    def __init__(self, cfg: _MiniMaxM3MoEConfig, device: torch.device, intermediate_size: int) -> None:
+    def __init__(self, cfg: _MiniMaxM3MoEConfig, tp_size: int, device: torch.device, intermediate_size: int) -> None:
         super().__init__()
-        if intermediate_size <= 0 or intermediate_size % cfg.tp_size:
+        if intermediate_size <= 0 or intermediate_size % tp_size:
             raise ValueError("MiniMax-M3 MLP width must be positive and divisible by attention TP")
         self._hidden_size = cfg.hidden_size
-        self._local_intermediate = intermediate_size // cfg.tp_size
-        self._tp_size = cfg.tp_size
+        self._local_intermediate = intermediate_size // tp_size
+        self._tp_size = tp_size
         self._dtype = cfg.dtype
         self._device = device
         self._alpha = cfg.swiglu_alpha
@@ -295,10 +294,11 @@ class MiniMaxM3MLP(nn.Module):
 class MiniMaxM3MoE(nn.Module):
     """W8A8 routed experts with MC2 and eager All-to-AllV dispatch."""
 
-    def __init__(self, cfg: _MiniMaxM3MoEConfig, device: torch.device) -> None:
+    def __init__(self, cfg: _MiniMaxM3MoEConfig, parallel: ParallelLoadContext, device: torch.device) -> None:
         super().__init__()
         self._cfg = cfg
-        self._local_experts = cfg.num_experts // cfg.ep_size
+        self._parallel = parallel
+        self._local_experts = cfg.num_experts // parallel.ep_size
         self.gate = nn.Linear(cfg.hidden_size, cfg.num_experts, bias=False, device=device, dtype=torch.float32)
         self.register_buffer(
             "e_score_correction_bias", torch.empty(cfg.num_experts, dtype=torch.float32, device=device)
@@ -312,7 +312,9 @@ class MiniMaxM3MoE(nn.Module):
         self.register_buffer(
             "experts_w2_scale", torch.empty(self._local_experts, cfg.hidden_size, dtype=cfg.dtype, device=device)
         )
-        self.shared_experts = MiniMaxM3MLP(cfg, device, cfg.shared_intermediate_size) if cfg.n_shared_experts else None
+        self.shared_experts = (
+            MiniMaxM3MLP(cfg, parallel.tp_size, device, cfg.shared_intermediate_size) if cfg.n_shared_experts else None
+        )
         self._shared_stream: torch.npu.Stream | None = None
 
     def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
@@ -382,8 +384,8 @@ class MiniMaxM3MoE(nn.Module):
             self.experts_w13_scale,
             self.experts_w2_scale,
             group_ep=group if group is not None else "moe_ep",
-            ep_size=cfg.ep_size,
-            ep_rank=cfg.ep_rank,
+            ep_size=self._parallel.ep_size,
+            ep_rank=self._parallel.ep_rank,
             num_experts=cfg.num_experts,
             x_active_mask=moe_batch.active_mask,
             swiglu_limit=cfg.swiglu_limit,

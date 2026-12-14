@@ -52,10 +52,10 @@ namespace xllm {
 PyCausalLM::PyCausalLM(const ModelContext& context,
                        std::string python_model_name)
     : options_(context.get_tensor_options()) {
+  ensure_python_interpreter();
+
   const ModelArgs& model_args = context.get_model_args();
   const std::string& model_type = model_args.model_type();
-  ensure_python_interpreter(model_type);
-
   const torch::Device model_device = device();
   const ParallelArgs& parallel_args = context.get_parallel_args();
   tp_group_ = parallel_args.tp_group_;
