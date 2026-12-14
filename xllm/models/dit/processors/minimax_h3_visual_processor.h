@@ -220,12 +220,12 @@ class MiniMaxH3VisualProcessorImpl final : public torch::nn::Module {
                                        int64_t width,
                                        bool is_follower) {
     validate_rgb_image(image, "MiniMax-H3 keyframe image");
-    image = image.unsqueeze(0).to(torch::kFloat32);
-    const int64_t source_height = image.size(2);
-    const int64_t source_width = image.size(3);
+    const int64_t source_height = image.size(1);
+    const int64_t source_width = image.size(2);
     if (source_height == height && source_width == width) {
-      return image.squeeze(0).to(torch::kUInt8).contiguous();
+      return image.to(torch::kUInt8).contiguous();
     }
+    image = image.to(torch::kCPU, torch::kFloat32).unsqueeze(0);
     if (!is_follower) {
       return to_uint8_pixels(
           image_processor_->resize(image, height, width, "bilinear")
@@ -243,12 +243,24 @@ class MiniMaxH3VisualProcessorImpl final : public torch::nn::Module {
         std::max(height,
                  static_cast<int64_t>(
                      std::llround(static_cast<double>(source_height) * scale)));
-    torch::Tensor resized = image_processor_->resize(
-        image, resized_height, resized_width, "bilinear");
-    const int64_t left = std::max<int64_t>(0, (resized_width - width) / 2);
-    const int64_t top = std::max<int64_t>(0, (resized_height - height) / 2);
-    return to_uint8_pixels(resized.slice(2, top, top + height)
-                               .slice(3, left, left + width)
+    const int64_t left = (resized_width - width) / 2;
+    const int64_t top = (resized_height - height) / 2;
+    // Sample the center crop using the full resize's half-pixel coordinates.
+    torch::Tensor x = (torch::arange(width, image.options()) + left + 0.5) *
+                          (2.0 / static_cast<double>(resized_width)) -
+                      1.0;
+    torch::Tensor y = (torch::arange(height, image.options()) + top + 0.5) *
+                          (2.0 / static_cast<double>(resized_height)) -
+                      1.0;
+    const auto coordinates = torch::meshgrid({y, x}, "ij");
+    torch::Tensor grid = torch::stack({coordinates[1], coordinates[0]}, -1);
+    namespace F = torch::nn::functional;
+    return to_uint8_pixels(F::grid_sample(image,
+                                          grid.unsqueeze(0),
+                                          F::GridSampleFuncOptions()
+                                              .mode(torch::kBilinear)
+                                              .padding_mode(torch::kBorder)
+                                              .align_corners(false))
                                .squeeze(0));
   }
 
