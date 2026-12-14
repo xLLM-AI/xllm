@@ -149,8 +149,7 @@ TEST_F(PreprocessChatJsonTest, ImageUrlErrorsOnTextOnly) {
     }]
   })";
   LlmChatJsonParser llm_parser;
-  expect_error(input, llm_parser, "multimodal backend");
-  expect_error(input, llm_parser, "-backend vlm");
+  expect_error(input, llm_parser, "multimodal model");
 }
 
 TEST_F(PreprocessChatJsonTest, MultipleMessagesWithMixedContent) {
@@ -341,7 +340,7 @@ TEST_F(PreprocessChatJsonTest, UnknownContentTypeErrorsOnTextOnly) {
     }]
   })";
   LlmChatJsonParser llm_parser;
-  expect_error(input, llm_parser, "multimodal backend");
+  expect_error(input, llm_parser, "multimodal model");
 }
 
 // =============================================================================

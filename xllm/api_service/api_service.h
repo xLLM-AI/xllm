@@ -15,7 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -38,7 +37,6 @@ limitations under the License.
 
 namespace xllm {
 
-class ClosureGuard;
 class ServiceImplFactory;
 
 class APIService : public proto::XllmAPIService {
@@ -237,23 +235,14 @@ class APIService : public proto::XllmAPIService {
                      ::google::protobuf::Closure* done) override;
 
  private:
-  using ChatHttpHandler = std::function<void(ClosureGuard&,
-                                             brpc::Controller*,
-                                             const proto::HttpRequest*,
-                                             proto::HttpResponse*)>;
-
-  void register_chat_completions_handler();
-
   std::shared_ptr<MasterManager> master_manager_;
   std::unique_ptr<ControlServiceImpl> control_service_impl_;
   std::string default_model_;
   std::string system_fingerprint_;
-  ChatHttpHandler chat_completions_handler_;
   std::unique_ptr<AnthropicServiceImpl> anthropic_service_impl_;
   std::unique_ptr<CompletionServiceImpl> completion_service_impl_;
   std::unique_ptr<SampleServiceImpl> sample_service_impl_;
   std::unique_ptr<ChatServiceImpl> chat_service_impl_;
-  std::unique_ptr<MMChatServiceImpl> mm_chat_service_impl_;
   std::unique_ptr<EmbeddingServiceImpl> embedding_service_impl_;
   std::unique_ptr<MMEmbeddingServiceImpl> mm_embedding_service_impl_;
   std::unique_ptr<ModelsServiceImpl> models_service_impl_;

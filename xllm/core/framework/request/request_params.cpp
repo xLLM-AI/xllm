@@ -336,7 +336,9 @@ std::vector<xllm::JsonTool> parse_tools_from_proto(
 }
 
 template <typename ChatRequest>
-void init_from_chat_request(RequestParams& params, const ChatRequest& request) {
+void init_from_chat_request(RequestParams& params,
+                            const ChatRequest& request,
+                            bool has_tool_call_parser) {
   if (!request.source_xservice_addr().empty()) {
     params.response_model = request.model();
     params.response_tools.assign(request.tools().begin(),
@@ -479,6 +481,10 @@ void init_from_chat_request(RequestParams& params, const ChatRequest& request) {
       params.tool_choice = "none";
     } else {
       params.tools = parse_tools_from_proto(request.tools());
+      // Detectors need the model's control tokens in the decoded output.
+      if (has_tool_call_parser) {
+        params.skip_special_tokens = false;
+      }
       params.tool_choice =
           request.has_tool_choice() ? request.tool_choice() : "auto";
     }
@@ -499,7 +505,8 @@ void init_from_chat_request(RequestParams& params, const ChatRequest& request) {
 
 RequestParams::RequestParams(const proto::ChatRequest& request,
                              const std::string& x_rid,
-                             const std::string& x_rtime) {
+                             const std::string& x_rtime,
+                             bool has_tool_call_parser) {
   request_id = generate_chat_request_id();
   x_request_id = x_rid;
   x_request_time = x_rtime;
@@ -510,17 +517,18 @@ RequestParams::RequestParams(const proto::ChatRequest& request,
     x_request_time = request.x_request_time();
   }
 
-  init_from_chat_request(*this, request);
+  init_from_chat_request(*this, request, has_tool_call_parser);
 }
 
 RequestParams::RequestParams(const proto::MMChatRequest& request,
                              const std::string& x_rid,
-                             const std::string& x_rtime) {
+                             const std::string& x_rtime,
+                             bool has_tool_call_parser) {
   request_id = generate_chat_request_id();
   x_request_id = x_rid;
   x_request_time = x_rtime;
 
-  init_from_chat_request(*this, request);
+  init_from_chat_request(*this, request, has_tool_call_parser);
 }
 
 RequestParams::RequestParams(const proto::EmbeddingRequest& request,

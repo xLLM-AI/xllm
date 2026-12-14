@@ -75,6 +75,12 @@ template <typename PromptProcessor,
           typename AudioProcessor = AudioNoneProcessor>
 class MultimodalProcessor final : public MultimodalProcessorPipeline {
  public:
+  bool supports_multimodal() const override {
+    return !std::is_same_v<ImageProcessor, ImageNoneProcessor> ||
+           !std::is_same_v<VideoProcessor, VideoNoneProcessor> ||
+           !std::is_same_v<AudioProcessor, AudioNoneProcessor>;
+  }
+
   MultimodalProcessor(const ModelArgs& model_args,
                       std::shared_ptr<Tokenizer> tokenizer,
                       const TokenizerArgs& tokenizer_args,

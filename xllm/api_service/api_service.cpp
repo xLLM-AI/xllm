@@ -171,7 +171,6 @@ APIService::APIService(Master* master,
       master->options(), master->model_args());
   ServiceImplFactory::create(
       this, master, model_names, model_repository_names, model_versions);
-  register_chat_completions_handler();
 }
 
 void APIService::Completions(::google::protobuf::RpcController* controller,
@@ -436,41 +435,18 @@ void media_generation_http_impl(std::unique_ptr<Service>& service,
   service->process_async(call);
 }
 
-template <typename ChatCall, typename Service>
-void chat_completions_http_impl(std::unique_ptr<Service>& service,
+template <typename ChatCall, typename SelectedMaster>
+void chat_completions_http_impl(ChatServiceImpl& service,
                                 xllm::ClosureGuard& guard,
                                 brpc::Controller* ctrl,
-                                const proto::HttpRequest* request,
-                                proto::HttpResponse* /*response*/,
-                                const ChatJsonParser& chat_json_parser,
-                                const std::string& default_model,
+                                std::string normalized,
+                                SelectedMaster master,
                                 const std::string& system_fingerprint) {
-  auto [body_status, attachment] = api_service::openai_request_body(
-      *ctrl, /*binary_input=*/std::is_same_v<ChatCall, MMChatCall>);
-  if (!body_status.ok()) {
-    api_service::write_openai_error(
-        ctrl, body_status.code(), body_status.message());
-    return;
-  }
-  std::string error_param;
-  bool schema_error = false;
-  auto [normalization_status, normalized] =
-      api_service::normalize_openai_request(std::move(attachment),
-                                            api_service::OpenAIEndpoint::CHAT,
-                                            default_model,
-                                            &error_param,
-                                            &schema_error);
-  if (!normalization_status.ok()) {
-    api_service::write_openai_error(ctrl,
-                                    normalization_status.code(),
-                                    normalization_status.message(),
-                                    error_param,
-                                    schema_error);
-    return;
-  }
-
+  constexpr ServingMode mode = std::is_same_v<ChatCall, MMChatCall>
+                                   ? ServingMode::VLM
+                                   : ServingMode::LLM;
   auto [preprocess_status, processed_json] =
-      chat_json_parser.preprocess(std::move(normalized));
+      ChatJsonParser::get(mode).preprocess(std::move(normalized));
   if (!preprocess_status.ok()) {
     api_service::write_openai_error(
         ctrl, preprocess_status.code(), preprocess_status.message());
@@ -517,44 +493,10 @@ void chat_completions_http_impl(std::unique_ptr<Service>& service,
     }
   }
   call->set_system_fingerprint(system_fingerprint);
-  service->process_async(call);
+  service.process_http(std::move(call), std::move(master));
 }
 
 }  // namespace
-
-void APIService::register_chat_completions_handler() {
-  if (mm_chat_service_impl_) {
-    chat_completions_handler_ = [this](ClosureGuard& guard,
-                                       brpc::Controller* ctrl,
-                                       const proto::HttpRequest* request,
-                                       proto::HttpResponse* response) {
-      chat_completions_http_impl<MMChatCall, MMChatServiceImpl>(
-          mm_chat_service_impl_,
-          guard,
-          ctrl,
-          request,
-          response,
-          ChatJsonParser::get(ServingMode::VLM),
-          default_model_,
-          system_fingerprint_);
-    };
-  } else if (chat_service_impl_) {
-    chat_completions_handler_ = [this](ClosureGuard& guard,
-                                       brpc::Controller* ctrl,
-                                       const proto::HttpRequest* request,
-                                       proto::HttpResponse* response) {
-      chat_completions_http_impl<ChatCall, ChatServiceImpl>(
-          chat_service_impl_,
-          guard,
-          ctrl,
-          request,
-          response,
-          ChatJsonParser::get(ServingMode::LLM),
-          default_model_,
-          system_fingerprint_);
-    };
-  }
-}
 
 void APIService::ChatCompletions(::google::protobuf::RpcController* controller,
                                  const proto::ChatRequest* request,
@@ -602,7 +544,7 @@ void APIService::ChatCompletionsHttp(
   auto ctrl = reinterpret_cast<brpc::Controller*>(controller);
   api_service::ensure_http_x_request_id(ctrl);
 
-  if (!chat_completions_handler_) {
+  if (!chat_service_impl_) {
     api_service::write_openai_error(
         ctrl,
         StatusCode::INVALID_ARGUMENT,
@@ -610,7 +552,63 @@ void APIService::ChatCompletionsHttp(
     LOG(ERROR) << "No chat completions handler registered";
     return;
   }
-  chat_completions_handler_(done_guard, ctrl, request, response);
+  auto [body_status, attachment] = api_service::openai_request_body(*ctrl);
+  if (!body_status.ok()) {
+    api_service::write_openai_error(
+        ctrl, body_status.code(), body_status.message());
+    return;
+  }
+  const bool has_binary_payload =
+      attachment.size() < ctrl->request_attachment().size();
+  std::string model;
+  std::string error_param;
+  bool schema_error = false;
+  auto [normalization_status, normalized] =
+      api_service::normalize_openai_request(std::move(attachment),
+                                            api_service::OpenAIEndpoint::CHAT,
+                                            default_model_,
+                                            &error_param,
+                                            &schema_error,
+                                            &model);
+  if (!normalization_status.ok()) {
+    api_service::write_openai_error(ctrl,
+                                    normalization_status.code(),
+                                    normalization_status.message(),
+                                    error_param,
+                                    schema_error);
+    return;
+  }
+
+  auto master = chat_service_impl_->get_model_master(model);
+  if (!master) {
+    api_service::write_openai_error(ctrl,
+                                    StatusCode::NOT_FOUND,
+                                    "The model `" + model + "` does not exist.",
+                                    "model");
+    return;
+  }
+  if (auto vlm = master->multimodal_chat_master()) {
+    chat_completions_http_impl<MMChatCall>(*chat_service_impl_,
+                                           done_guard,
+                                           ctrl,
+                                           std::move(normalized),
+                                           std::move(vlm),
+                                           system_fingerprint_);
+    return;
+  }
+  if (has_binary_payload) {
+    api_service::write_openai_error(
+        ctrl,
+        StatusCode::INVALID_ARGUMENT,
+        "A text model cannot accept a binary payload.");
+    return;
+  }
+  chat_completions_http_impl<ChatCall>(*chat_service_impl_,
+                                       done_guard,
+                                       ctrl,
+                                       std::move(normalized),
+                                       std::move(*master),
+                                       system_fingerprint_);
 }
 
 void APIService::Embeddings(::google::protobuf::RpcController* controller,

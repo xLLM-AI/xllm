@@ -456,7 +456,8 @@ std::pair<Status, std::string> normalize_openai_request(
     OpenAIEndpoint endpoint,
     const std::string& default_model,
     std::string* error_param,
-    bool* schema_error) {
+    bool* schema_error,
+    std::string* model) {
   bool local_schema_error = true;
   bool& is_schema_error =
       schema_error != nullptr ? *schema_error : local_schema_error;
@@ -505,8 +506,13 @@ std::pair<Status, std::string> normalize_openai_request(
         status = invalid("encoding_format must be float or base64.");
       }
     }
-    return status.ok() ? std::make_pair(Status(), json.dump())
-                       : std::make_pair(status, std::string());
+    if (!status.ok()) {
+      return {status, ""};
+    }
+    if (model != nullptr) {
+      *model = json["model"].get_ref<const std::string&>();
+    }
+    return {Status(), json.dump()};
   } catch (const nlohmann::json::exception& error) {
     is_schema_error = true;
     return {invalid("Invalid request JSON: " + std::string(error.what())), ""};

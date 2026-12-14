@@ -53,6 +53,11 @@ class GenerationMaster final {
     return std::nullopt;
   }
 
+  std::shared_ptr<Master> handle() const {
+    return visit(
+        [](const auto& master) -> std::shared_ptr<Master> { return master; });
+  }
+
   const Options& options() const {
     return visit(
         [](const auto& master) -> const Options& { return master->options(); });
@@ -64,6 +69,11 @@ class GenerationMaster final {
 
   bool uses_multimodal_processor() const {
     return std::holds_alternative<std::shared_ptr<VLMMaster>>(master_);
+  }
+
+  std::shared_ptr<VLMMaster> multimodal_chat_master() const {
+    const auto* vlm = std::get_if<std::shared_ptr<VLMMaster>>(&master_);
+    return vlm && (*vlm)->supports_multimodal() ? *vlm : nullptr;
   }
 
   bool supports_text_embeddings() const {

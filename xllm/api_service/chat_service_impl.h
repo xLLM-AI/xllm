@@ -17,12 +17,12 @@ limitations under the License.
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 
-#include "api_service/api_service_impl.h"
+#include "api_service/generation_master.h"
 #include "api_service/stream_call.h"
 #include "chat.pb.h"
-#include "generation_master.h"
 #include "multimodal.pb.h"
 
 namespace xllm {
@@ -30,52 +30,26 @@ namespace xllm {
 class MasterManager;
 
 using ChatCall = StreamCall<proto::ChatRequest, proto::ChatResponse>;
-
-// a class to handle completion requests
-class ChatServiceImpl final : public APIServiceImpl<ChatCall> {
- public:
-  // Constructor for a text-generation master.
-  ChatServiceImpl(Master* master,
-                  const std::vector<std::string>& models,
-                  std::shared_ptr<MasterManager> master_manager);
-
-  // brpc call_data needs to use shared_ptr
-  void process_async_impl(std::shared_ptr<ChatCall> call) override;
-
-  void process_async_rpc_impl(const proto::ChatRequest* request) override;
-
- private:
-  // Service-owned requests return output through XServiceClient.
-  void process_request_from_service(const proto::ChatRequest& request,
-                                    const std::string& x_request_id = "",
-                                    const std::string& x_request_time = "");
-  std::optional<GenerationMaster> get_model_master(
-      const std::string& model) const;
-
-  DISALLOW_COPY_AND_ASSIGN(ChatServiceImpl);
-
-  std::shared_ptr<MasterManager> master_manager_;
-  const std::string tool_call_parser_format_;
-  const std::string reasoning_parser_format_;
-};
-
-class VLMMaster;
 using MMChatCall = StreamCall<proto::MMChatRequest, proto::ChatResponse>;
 
-// a class to handle mm chat completion requests
-class MMChatServiceImpl : public APIServiceImpl<MMChatCall> {
+class ChatServiceImpl final {
  public:
-  MMChatServiceImpl(VLMMaster* master, const std::vector<std::string>& models);
+  explicit ChatServiceImpl(std::shared_ptr<MasterManager> master_manager);
 
-  // brpc call_data needs to use shared_ptr
-  void process_async_impl(std::shared_ptr<MMChatCall> call);
+  std::optional<GenerationMaster> get_model_master(
+      const std::string& model) const;
+  void process_http(std::shared_ptr<ChatCall> call, GenerationMaster master);
+  void process_http(std::shared_ptr<MMChatCall> call,
+                    std::shared_ptr<VLMMaster> master);
+  void process_async_rpc_impl(const proto::ChatRequest* request);
 
  private:
-  DISALLOW_COPY_AND_ASSIGN(MMChatServiceImpl);
+  void process_request_from_service(const proto::ChatRequest& request,
+                                    std::optional<GenerationMaster> master,
+                                    const std::string& x_request_id = "",
+                                    const std::string& x_request_time = "");
 
-  VLMMaster* master_ = nullptr;
-  const std::string tool_call_parser_format_;
-  const std::string reasoning_parser_format_;
+  std::shared_ptr<MasterManager> master_manager_;
 };
 
 }  // namespace xllm
