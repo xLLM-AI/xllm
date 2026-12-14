@@ -3009,6 +3009,40 @@ AICORE void GDN_CHUNK_O_KERNEL(__gm__ ComputeT* Q_handle,
             // Cube→Vec: QK & QS ready (flag 0)
             ffts_cross_core_sync(PIPE_FIX, 1 | (2 << 4) | (qk_ready_flag << 8));
 
+            // H has published V before this item starts. Its L1 tile is
+            // independent of gated QK, so load it while Vector applies the
+            // gate.
+            {
+#if defined(GDN_A5_KERNEL) && defined(MEGA_CHUNK_GDN_A5_HO_OVERLAP)
+              if (use_precomputed_qs) {
+                constexpr int32_t DcciCacheLineElems =
+                    64 / static_cast<int32_t>(sizeof(ComputeT));
+                for (int32_t row = 0; row < valid_rows; ++row) {
+                  for (int32_t r = 0; r < HiddenSize; r += DcciCacheLineElems) {
+                    dcci(static_cast<__gm__ void*>(V_handle + v_off +
+                                                   row * HiddenSize + r),
+                         SINGLE_CACHE_LINE);
+                  }
+                }
+                dsb(DSB_DDR);
+              }
+#endif
+              L1Mat<ComputeT, ChunkSize, HiddenSize, DYNAMIC, DYNAMIC> _l1(
+                  valid_rows, HiddenSize);
+              TASSIGN(_l1, 131072);
+              Shape<1, 1, 1, DYNAMIC, DYNAMIC> _gs;
+              _gs.shape[3] = valid_rows;
+              _gs.shape[4] = HiddenSize;
+#ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
+              GmStride2D _stride(HiddenSize);
+#else
+              GmStride2D _stride(BSND_V_STRIDE);
+#endif
+              GmTensor2D<ComputeT> _gm(V_handle + v_off, _gs, _stride);
+              TLOAD(_l1, _gm);
+              if (valid_rows != ChunkSize) TFILLPAD(_l1, _l1);
+            }
+
             // Wait Vec→Cube: QK_gated ready (flag 1)
             if (use_precomputed_qs) {
 #if defined(PTO_NPU_ARCH_A5)
@@ -3042,37 +3076,6 @@ AICORE void GDN_CHUNK_O_KERNEL(__gm__ ComputeT* Q_handle,
                           static_cast<int64_t>(cid) * WsGatedSize,
                       _gs);
               TLOAD(_l1, _gm);
-            }
-            // Load V
-            {
-#if defined(GDN_A5_KERNEL) && defined(MEGA_CHUNK_GDN_A5_HO_OVERLAP)
-              if (use_precomputed_qs) {
-                constexpr int32_t DcciCacheLineElems =
-                    64 / static_cast<int32_t>(sizeof(ComputeT));
-                for (int32_t row = 0; row < valid_rows; ++row) {
-                  for (int32_t r = 0; r < HiddenSize; r += DcciCacheLineElems) {
-                    dcci(static_cast<__gm__ void*>(V_handle + v_off +
-                                                   row * HiddenSize + r),
-                         SINGLE_CACHE_LINE);
-                  }
-                }
-                dsb(DSB_DDR);
-              }
-#endif
-              L1Mat<ComputeT, ChunkSize, HiddenSize, DYNAMIC, DYNAMIC> _l1(
-                  valid_rows, HiddenSize);
-              TASSIGN(_l1, 131072);
-              Shape<1, 1, 1, DYNAMIC, DYNAMIC> _gs;
-              _gs.shape[3] = valid_rows;
-              _gs.shape[4] = HiddenSize;
-#ifdef MEGA_CHUNK_GDN_A5_PACKED_WUV
-              GmStride2D _stride(HiddenSize);
-#else
-              GmStride2D _stride(BSND_V_STRIDE);
-#endif
-              GmTensor2D<ComputeT> _gm(V_handle + v_off, _gs, _stride);
-              TLOAD(_l1, _gm);
-              if (valid_rows != ChunkSize) TFILLPAD(_l1, _l1);
             }
 
             // GEMM 3: QKV = QK_gated @ V
