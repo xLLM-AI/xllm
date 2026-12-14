@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import torch
-import torch_npu
 from xllm_kernel.ops.gemm import grouped_matmul, pack_fractal_nz
 
 
@@ -52,6 +51,8 @@ def prepare_row_parallel_weight(
     """
     if weight.device.type == "cpu":
         return weight, False
+    import torch_npu
+
     # Avoid TransData when the runtime would discard the requested NZ format.
     if torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") != b"enable":
         return weight, False

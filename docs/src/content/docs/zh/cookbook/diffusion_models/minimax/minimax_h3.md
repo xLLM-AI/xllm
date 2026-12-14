@@ -102,6 +102,28 @@ VAE 保持 FP32，每张参与的 NPU 都会加载完整的视频 VAE 权重，�
 `heads % (TP * SP) == 0`、`video_patch_dim % TP == 0` 和
 `audio_in_channels % TP == 0`。
 
+## 离线 W8A8 权重
+
+昇腾上的 Python MiniMax-H3 可以加载 INT8 DiT 权重和逐输出通道的 FP32 scale。
+在仓库根目录使用 CPU PyTorch 和 safetensors 导出 Diffusers checkpoint：
+
+```bash
+python tools/quantize_minimax_h3.py \
+  --input-dir /path/to/MiniMax-H3 \
+  --output-dir /path/to/MiniMax-H3-W8A8 \
+  --component transformer
+```
+
+Ref2VA 使用 `--component transformer_ref`。同时传入两个组件选项可一次导出
+两套 transformer。导出目录通过符号链接复用原模型的其他组件目录，部署时
+需要保留原模型目录。
+
+沿用上面的服务命令和并行配置，指定 `--model_impl=python`、
+`--model=/path/to/MiniMax-H3-W8A8` 以及对应的任务。加载器根据所选
+transformer 的 `quant_model_description.json` 启用离线 W8A8。使用离线
+checkpoint 时设置 `--dit_online_quantization=none`。推理时逐 token 动态
+量化激活，W8A8 投影输出为 BF16。
+
 ## Laser Attention
 
 在 Ascend NPU 上启用 Laser 时，将上述服务启动参数改为

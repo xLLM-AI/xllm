@@ -38,6 +38,7 @@ class DiTConfig final {
   void from_json(const JsonReader& json);
   void append_config_json(nlohmann::ordered_json& config_json) const;
   void initialize();
+  [[nodiscard]] bool w8a8_dynamic_enabled() const;
 
   [[nodiscard]] static const OptionCategory& option_category() {
     static const OptionCategory kOptionCategory = {
@@ -49,6 +50,7 @@ class DiTConfig final {
          "dit_debug_print",
          "dit_laser_attention_enabled",
          "dit_h3_task_type",
+         "dit_online_quantization",
          "dit_minimax_h3_video_vae_fp16",
          "dit_minimax_h3_rainfusion_enabled",
          "dit_minimax_h3_vae_decoder_partition",
@@ -78,6 +80,8 @@ class DiTConfig final {
   PROPERTY(bool, dit_laser_attention_enabled) = false;
 
   PROPERTY(std::string, dit_h3_task_type) = "fl2va";
+
+  PROPERTY(std::string, dit_online_quantization) = "none";
 
   PROPERTY(bool, dit_minimax_h3_rainfusion_enabled) = false;
 

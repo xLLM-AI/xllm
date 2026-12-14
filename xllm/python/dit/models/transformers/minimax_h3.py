@@ -29,11 +29,16 @@ from torch import nn
 from torch.nn import functional as F
 
 from xllm.python import _load_kernel_package
+from xllm.python.dit.models.transformers.minimax_h3_weights import (
+    MINIMAX_H3_BLOCK_PROJECTIONS,
+    minimax_h3_w8a8_weight_names,
+)
 from xllm.python.dit.parallel import (
     ParallelLinear,
     SequenceParallel,
     StateDictShard,
     TensorParallel,
+    W8A8ParallelLinear,
     load_component_weights,
 )
 
@@ -47,6 +52,15 @@ _ROPE_FRAME_SCALE = 5 / 3
 
 _LaserAttention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
 
+# Padded rows across SP ranks for the validated 124- and 209-frame workloads.
+_TOKEN_SHARDED_FFN_PACKED_ROWS = {
+    (2, 2): (37760, 63232),
+    (2, 4): (37760,),
+    (4, 1): (37760,),
+    (4, 2): (37760,),
+    (8, 1): (37760,),
+}
+
 
 @dataclass(frozen=True)
 class _TokenShardedFFN:
@@ -56,11 +70,15 @@ class _TokenShardedFFN:
     size: int
     comm_name: Callable[[], str]
     gather_tokens: Callable[[torch.Tensor], torch.Tensor]
+    sp_local_rows: frozenset[int] | None = None
+    reduce_scatter_mode: str | None = None
 
     def project_shard(self, states: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         from xllm_kernel.ops.collectives import matmul_reduce_scatter
 
-        result = matmul_reduce_scatter(states.flatten(0, 1), weight.t(), self.comm_name(), self.size, comm_mode=None)
+        result = matmul_reduce_scatter(
+            states.flatten(0, 1), weight.t(), self.comm_name(), self.size, comm_mode=self.reduce_scatter_mode
+        )
         return result.unsqueeze(0)
 
     def gather_and_project(self, states: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -481,7 +499,11 @@ def _forward_block(
         )
         token_ffn = getattr(block, "_token_sharded_ffn", None)
         tokens = hidden.size(1)
-        if token_ffn is not None and (not 8192 <= tokens <= 65536 or tokens % token_ffn.size):
+        if token_ffn is not None and (
+            not 8192 <= tokens <= 65536
+            or tokens % token_ffn.size
+            or (token_ffn.sp_local_rows is not None and tokens not in token_ffn.sp_local_rows)
+        ):
             token_ffn = None
         attended = _dense_attention(
             block.attn,
@@ -559,26 +581,39 @@ class MiniMaxH3Denoiser(nn.Module):
         laser_attention_enabled: bool = False,
         tp_collectives: tuple[Callable[[], str], Callable[[torch.Tensor], torch.Tensor]] | None = None,
         rainfusion_enabled: bool = False,
+        w8a8_enabled: bool = False,
+        serialized_w8a8_tensors: frozenset[str] = frozenset(),
     ) -> None:
         super().__init__()
         self._tp = tp
         self._sp = sp
         self._laser: _LaserAttention | None = None
         self._fuse_block = _supports_fused_block(device)
+        config = MiniMaxH3Transformer3DModel.load_config(path)
+        with torch.device("meta"):
+            model = MiniMaxH3Transformer3DModel.from_config(config)
+        serialized = {name for name in serialized_w8a8_tensors if name.endswith(".weight")}
+        if serialized:
+            unsupported = serialized - minimax_h3_w8a8_weight_names(len(model.transformer_blocks))
+            if unsupported:
+                raise ValueError(f"Unsupported MiniMax-H3 W8A8 projection: {min(unsupported)}")
         operations = []
+        if w8a8_enabled or serialized:
+            # The fused TP collectives take floating-point projection weights.
+            tp_collectives = None
+            operations.extend(("dynamic_quant", "quant_matmul", "pack_fractal_nz"))
         if laser_attention_enabled:
             operations.append("laser_attention")
         if rainfusion_enabled:
             operations.extend(("minimax_h3_rainfusion_selector", "minimax_h3_rainfusion_attention"))
-        deterministic_tp4 = (
-            tp_collectives is not None
-            and tp.size == 4
-            and sp.size == 1
-            and os.getenv("HCCL_DETERMINISTIC") in {"true", "strict"}
+        deterministic = os.getenv("HCCL_DETERMINISTIC") in {"true", "strict"}
+        deterministic_tp4 = tp_collectives is not None and tp.size == 4 and sp.size == 1 and deterministic
+        packed_rows = (
+            () if deterministic or rainfusion_enabled else _TOKEN_SHARDED_FFN_PACKED_ROWS.get((tp.size, sp.size), ())
         )
         if tp_collectives is not None:
             operations.extend(("matmul_all_reduce", "matmul_reduce_scatter"))
-            if deterministic_tp4:
+            if deterministic_tp4 or packed_rows:
                 _load_kernel_package()
                 from xllm_kernel.ops.collectives import has_all_gather_matmul
 
@@ -596,9 +631,6 @@ class MiniMaxH3Denoiser(nn.Module):
             from xllm_kernel.ops.attention.laser import laser_attention
 
             self._laser = laser_attention
-        config = MiniMaxH3Transformer3DModel.load_config(path)
-        with torch.device("meta"):
-            model = MiniMaxH3Transformer3DModel.from_config(config)
         cfg = model.config
         head_parallel_size = tp.size * sp.size
         padded_split_heads = (
@@ -622,7 +654,17 @@ class MiniMaxH3Denoiser(nn.Module):
             attention_matmul = partial(_fused_tp_matmul, get_comm_name=get_comm_name, tp_size=tp.size)
             # The fused AIV reduce-scatter can reorder BF16 contributions on the TP4/SP1 path.
             if "all_gather_matmul" in operations:
-                token_ffn = _TokenShardedFFN(tp.rank, tp.size, get_comm_name, gather_tokens)
+                if deterministic_tp4:
+                    token_ffn = _TokenShardedFFN(tp.rank, tp.size, get_comm_name, gather_tokens)
+                elif cfg.num_attention_heads == 56:
+                    token_ffn = _TokenShardedFFN(
+                        tp.rank,
+                        tp.size,
+                        get_comm_name,
+                        gather_tokens,
+                        sp_local_rows=frozenset(rows // sp.size for rows in packed_rows),
+                        reduce_scatter_mode="aiv",
+                    )
             ffn_matmul = partial(
                 _fused_tp_matmul,
                 get_comm_name=get_comm_name,
@@ -640,16 +682,26 @@ class MiniMaxH3Denoiser(nn.Module):
                 and all(layer.bias is None for layer in (attn.to_out[0], block.ff.net[0].proj, block.ff.net[2]))
             ):
                 block._token_sharded_ffn = token_ffn
-            attn.to_q = ParallelLinear(attn.to_q, tp)
-            attn.to_k = ParallelLinear(attn.to_k, tp)
-            attn.to_v = ParallelLinear(attn.to_v, tp)
-            attn.to_out[0] = ParallelLinear(
-                attn.to_out[0], tp, row=True, row_matmul=attention_matmul if is_transformer_block else None
-            )
-            block.ff.net[0].proj = ParallelLinear(block.ff.net[0].proj, tp, packed=True)
-            block.ff.net[2] = ParallelLinear(
-                block.ff.net[2], tp, row=True, row_matmul=ffn_matmul if is_transformer_block else None
-            )
+            for projection in MINIMAX_H3_BLOCK_PROJECTIONS:
+                base = block.get_submodule(projection.path)
+                weight_name = f"transformer_blocks.{index}.{projection.path}.weight"
+                if is_transformer_block and (w8a8_enabled or weight_name in serialized):
+                    linear = W8A8ParallelLinear(
+                        base,
+                        tp,
+                        row=projection.row,
+                        packed=projection.packed,
+                        serialized=weight_name in serialized,
+                        requires_weight_offset=f"{weight_name}_offset" in serialized_w8a8_tensors,
+                    )
+                else:
+                    row_matmul = None
+                    if is_transformer_block and projection.row:
+                        row_matmul = attention_matmul if projection.path.startswith("attn.") else ffn_matmul
+                    linear = ParallelLinear(
+                        base, tp, row=projection.row, packed=projection.packed, row_matmul=row_matmul
+                    )
+                block.set_submodule(projection.path, linear)
         for block in model.token_refiner.refiner_blocks:
             block.attn.set_processor(_RefinerAttention(self._laser))
         for block in model.transformer_blocks:

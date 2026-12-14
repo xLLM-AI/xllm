@@ -112,6 +112,31 @@ it based on the compressed MP4. The standard checkpoint has 56 attention heads,
 `heads % (TP * SP) == 0`, `video_patch_dim % TP == 0`, and
 `audio_in_channels % TP == 0`.
 
+## Offline W8A8 weights
+
+The Python MiniMax-H3 implementation on Ascend can load INT8 DiT weights with
+FP32 per-output-channel scales. Export the Diffusers checkpoint from the
+repository root with CPU PyTorch and safetensors:
+
+```bash
+python tools/quantize_minimax_h3.py \
+  --input-dir /path/to/MiniMax-H3 \
+  --output-dir /path/to/MiniMax-H3-W8A8 \
+  --component transformer
+```
+
+Use `--component transformer_ref` for Ref2VA, or pass both component options
+to export both transformers. The output links to the original model's
+unconverted component directories. Keep the original directory available
+while serving the exported checkpoint.
+
+Use the service command above with `--model_impl=python`,
+`--model=/path/to/MiniMax-H3-W8A8`, and the same task and parallel layout.
+The loader selects offline W8A8 from the selected transformer's
+`quant_model_description.json`. Set `--dit_online_quantization=none` when
+using an offline checkpoint. Activations are quantized per token at inference
+time and the W8A8 projections return BF16.
+
 ## Laser Attention
 
 To enable Laser on Ascend NPUs, change the service argument above to
