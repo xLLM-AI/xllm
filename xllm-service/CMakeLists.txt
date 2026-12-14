@@ -31,8 +31,8 @@ execute_process(
 if(NOT TORCH_ABI_CHECK_RESULT EQUAL 0)
     message(WARNING "Failed to detect PyTorch CXX11 ABI! "
             "Reason: ${TORCH_ABI_CHECK_RESULT}\n"
-            "Fallback to _GLIBCXX_USE_CXX11_ABI=0 (default)")
-    set(TORCH_CXX11_ABI_VALUE 0)
+            "Fallback to _GLIBCXX_USE_CXX11_ABI=1 (default)")
+    set(TORCH_CXX11_ABI_VALUE 1)
 else()
     message(STATUS "Detected PyTorch CXX11 ABI: ${TORCH_CXX11_ABI_VALUE} "
             "(0=OFF, 1=ON)")

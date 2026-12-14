@@ -76,7 +76,7 @@ if(USE_MSPTI)
 endif()
 
 option(USE_CCACHE "Attempt using CCache to wrap the compilation" ON)
-option(USE_CXX11_ABI "Use the new C++-11 ABI, which is not backwards compatible." OFF)
+option(USE_CXX11_ABI "Use the new C++-11 ABI, which is not backwards compatible." ON)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

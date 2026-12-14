@@ -34,13 +34,6 @@ else()
   FetchContent_MakeAvailable(vcpkg)
 endif()
 
-# The vcpkg toolchain caches overlay paths across CMake reconfigurations.
-set(_xllm_legacy_triplets "${CMAKE_CURRENT_LIST_DIR}/vcpkg-triplets/legacy-abi")
-list(REMOVE_ITEM VCPKG_OVERLAY_TRIPLETS "${_xllm_legacy_triplets}")
-if(NOT USE_CXX11_ABI)
-  list(APPEND VCPKG_OVERLAY_TRIPLETS "${_xllm_legacy_triplets}")
-endif()
-
 message(STATUS "Using vcpkg at ${vcpkg_SOURCE_DIR}")
 set(CMAKE_TOOLCHAIN_FILE "${vcpkg_SOURCE_DIR}/scripts/buildsystems/vcpkg.cmake"
     CACHE FILEPATH "Vcpkg toolchain file")
