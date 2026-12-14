@@ -38,6 +38,7 @@ limitations under the License.
 #include "core/platform/platform.h"
 #include "llm/py_causal_lm.h"
 #include "models.h"
+#include "models/dit/minimax_h3_ref2va_topology.h"
 #include "models/dit/py_dit_model.h"
 #include "processors/cacheable_multimodal_processor.h"
 #include "processors/multimodal_processor_pipeline.h"
@@ -737,19 +738,25 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
       python_impl && Platform::is_npu() &&
       context.get_tensor_options().device().type() == Platform::type_torch();
   const std::string& task_type = config.dit_h3_task_type();
-  const bool a3_ref2va = python_npu && minimax_h3 && task_type == "ref2va" &&
-                         Platform::is_ascend_a3();
   if (config.w8a8_dynamic_enabled()) {
     CHECK(python_npu && minimax_h3)
         << "dit_online_quantization=w8a8_dynamic requires Python MiniMax-H3 "
            "on Ascend NPU";
   }
-  if (config.dit_minimax_h3_rainfusion_enabled() ||
-      config.dit_minimax_h3_vae_decoder_partition()) {
-    CHECK(a3_ref2va && parallel.world_size() == 16)
-        << "dit_minimax_h3_rainfusion_enabled and "
-           "dit_minimax_h3_vae_decoder_partition require Python MiniMax-H3 "
-           "Ref2VA on 16 Ascend A3 ranks with TP2, SP8 and VAE16";
+  const bool ref2va = python_npu && minimax_h3 && task_type == "ref2va";
+  MiniMaxH3Ref2VATarget ref2va_target = MiniMaxH3Ref2VATarget::DISABLED;
+  if (ref2va) {
+    if (Platform::is_ascend_a3()) {
+      ref2va_target = MiniMaxH3Ref2VATarget::ASCEND_A3;
+    } else if (Platform::is_ascend_a2()) {
+      ref2va_target = MiniMaxH3Ref2VATarget::ASCEND_910B2;
+    } else {
+      ref2va_target = MiniMaxH3Ref2VATarget::UNSUPPORTED;
+    }
+  }
+  if (const char* error = minimax_h3_ref2va_topology_reject_reason(
+          ref2va_target, parallel, config)) {
+    LOG(FATAL) << error;
   }
   if (config.enable_cache_dit()) {
     CHECK(python_impl && (minimax_h3 || wan_i2v))
@@ -779,21 +786,18 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
             !ExecutionConfig::get_instance().enable_graph() &&
             !LoadConfig::get_instance().enable_rolling_load())
           << "Python MiniMax-H3 requires dense eager execution";
-      const int32_t world_size = parallel.world_size();
-      const bool fl2va =
-          task_type == "fl2va" && (world_size == 4 || world_size == 8);
-      const bool ref2va =
-          a3_ref2va &&
-          (world_size == 4 || world_size == 8 || world_size == 16) &&
-          parallel.tp_size() == 2 && parallel.sp_size() == world_size / 2;
-      CHECK((fl2va || ref2va) && parallel.vae_size() == world_size &&
-            parallel.cfg_size() == 1 && parallel.dp_size() == 1 &&
-            (parallel.tp_size() == 1 || parallel.dit_tp_group_ != nullptr) &&
+      if (!ref2va) {
+        const int32_t world_size = parallel.world_size();
+        CHECK(task_type == "fl2va" && (world_size == 4 || world_size == 8) &&
+              parallel.vae_size() == world_size && parallel.cfg_size() == 1 &&
+              parallel.dp_size() == 1)
+            << "Python MiniMax-H3 FL2VA requires 4 or 8 ranks, with "
+               "TP*SP=world, VAE=world, CFG1 and DP1";
+      }
+      CHECK((parallel.tp_size() == 1 || parallel.dit_tp_group_ != nullptr) &&
             (parallel.sp_size() == 1 || parallel.dit_sp_group_ != nullptr) &&
             parallel.dit_vae_group_ != nullptr)
-          << "Python MiniMax-H3 requires FL2VA on 4 or 8 ranks or TP2 Ref2VA "
-             "on 4, 8 or 16 A3 ranks, with TP*SP=world, VAE=world, CFG1 and "
-             "DP1";
+          << "Python MiniMax-H3 requires the configured TP, SP and VAE groups";
       CHECK_EQ(config.max_requests_per_batch(), 1);
       return std::make_unique<PyDiTModel>(context);
     }

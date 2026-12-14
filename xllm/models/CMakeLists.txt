@@ -14,6 +14,7 @@ cc_library(
     speech_model.h
     models.h
     dit/dit_model_policy.h
+    dit/minimax_h3_ref2va_topology.h
     dit/utils/lanczos_resample.h
     dit/py_dit_model.h
     $<$<BOOL:${USE_NPU}>:dit/utils/dit_block_weight_manager.h>

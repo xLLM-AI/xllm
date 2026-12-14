@@ -111,6 +111,10 @@ it based on the compressed MP4. The standard checkpoint has 56 attention heads,
 `heads % (TP * SP) == 0`, `video_patch_dim % TP == 0`, and
 `audio_in_channels % TP == 0`.
 
+For Python Ref2VA on Ascend 910B2, use the four-NPU command above with
+`--model_impl=python --dit_h3_task_type=ref2va` and TP2/SP2/VAE4.
+Keep Laser, sparse attention, RainFusion and VAE decoder partitioning disabled.
+
 ## Offline W8A8 weights
 
 The Python MiniMax-H3 implementation on Ascend can load INT8 DiT weights with

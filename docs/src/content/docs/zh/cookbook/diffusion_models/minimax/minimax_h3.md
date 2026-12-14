@@ -102,6 +102,10 @@ VAE 保持 FP32，每张参与的 NPU 都会加载完整的视频 VAE 权重，�
 `heads % (TP * SP) == 0`、`video_patch_dim % TP == 0` 和
 `audio_in_channels % TP == 0`。
 
+在昇腾 910B2 上运行 Python Ref2VA 时，使用上面的四卡命令，设置
+`--model_impl=python --dit_h3_task_type=ref2va`，保留 TP2/SP2/VAE4，
+并关闭 Laser、稀疏注意力、RainFusion 和 VAE 解码器分区。
+
 ## 离线 W8A8 权重
 
 昇腾上的 Python MiniMax-H3 可以加载 INT8 DiT 权重和逐输出通道的 FP32 scale。
