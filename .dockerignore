@@ -21,6 +21,8 @@
 !docker/install_*.sh
 !docker/ascend/
 !docker/ascend/**
+!docker/cuda/
+!docker/cuda/**
 !dist/
 !dist/*.whl
 !third_party/

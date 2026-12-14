@@ -53,15 +53,17 @@ if command -v apt-get >/dev/null 2>&1; then
     apt-get clean
     rm -rf /var/lib/apt/lists/*
 
-    # Ubuntu does not package the secure-C runtime required by custom ops.
-    mkdir -p /tmp/libboundscheck
-    curl -fsSL --max-time 600 -o /tmp/libboundscheck.tar.gz \
-        "https://github.com/openeuler-mirror/libboundscheck/archive/refs/tags/${LIBBOUNDSCHECK_VERSION}.tar.gz"
-    tar -xzf /tmp/libboundscheck.tar.gz -C /tmp/libboundscheck --strip-components=1
-    make -C /tmp/libboundscheck -j "${VCPKG_BUILD_JOBS}"
-    install -m 0755 /tmp/libboundscheck/lib/libboundscheck.so /usr/local/lib/
-    ldconfig
-    rm -rf /tmp/libboundscheck /tmp/libboundscheck.tar.gz
+    if [[ -n "${LIBBOUNDSCHECK_VERSION:-}" ]]; then
+        # Ubuntu does not package the secure-C runtime required by custom ops.
+        mkdir -p /tmp/libboundscheck
+        curl -fsSL --max-time 600 -o /tmp/libboundscheck.tar.gz \
+            "https://github.com/openeuler-mirror/libboundscheck/archive/refs/tags/${LIBBOUNDSCHECK_VERSION}.tar.gz"
+        tar -xzf /tmp/libboundscheck.tar.gz -C /tmp/libboundscheck --strip-components=1
+        make -C /tmp/libboundscheck -j "${VCPKG_BUILD_JOBS}"
+        install -m 0755 /tmp/libboundscheck/lib/libboundscheck.so /usr/local/lib/
+        ldconfig
+        rm -rf /tmp/libboundscheck /tmp/libboundscheck.tar.gz
+    fi
 elif command -v yum >/dev/null 2>&1; then
     yum install -y gcc-c++ ca-certificates curl wget git zip unzip tar xz \
         ninja-build gmp-devel mpfr-devel libtermcap-devel \
@@ -96,7 +98,7 @@ EOF
 chmod -R a+w "$CARGO_HOME"
 
 # install vcpkg
-git clone --branch "${VCPKG_VERSION}" https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
+git clone --branch "${VCPKG_VERSION}" "${GIT_HTTPS_MIRROR_PREFIX:-}https://github.com/microsoft/vcpkg.git" "$VCPKG_ROOT"
 
 # Autoconf ports expect GNU-prefixed native tool names on both distributions.
 for tool in gcc g++ ar as ld nm objcopy objdump ranlib readelf size strings strip pkg-config; do
