@@ -1,9 +1,6 @@
 {
   "name": "xllm",
   "version": "0.0.1",
-  "vcpkg-configuration": {
-    "overlay-ports": ["cmake/vcpkg-ports"]
-  },
   "dependencies": [
     {
       "name": "abseil",

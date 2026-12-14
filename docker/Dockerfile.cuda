@@ -130,7 +130,7 @@ CMD ["--help"]
 ###################################################################################################
 FROM cuda-devel AS development-toolchain
 
-ARG VCPKG_VERSION=2024.02.14
+ARG VCPKG_VERSION=2026.10.16
 ARG VCPKG_BUILD_JOBS=16
 ARG CMAKE_VERSION=3.27.9
 ARG UV_DEFAULT_INDEX
