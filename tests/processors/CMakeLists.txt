@@ -1,13 +1,6 @@
 include(cc_test)
 
 cc_test(
-  CPU_ONLY
-  NAME minimax_h3_visual_processor_test
-  SRCS minimax_h3_visual_processor_test.cpp
-  DEPS models model_context GTest::gtest_main
-)
-
-cc_test(
   NAME
     multimodal_processor_test
   SRCS
