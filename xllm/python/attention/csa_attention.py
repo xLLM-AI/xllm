@@ -198,6 +198,7 @@ class DsaAttentionBackend(AttentionBackend):
             raise RuntimeError("ACL graph DSA metadata must be captured before replay")
         self.prepare(metadata, graph_mode=True)
         refreshed = self._build_dsa_metadata_for_forward(metadata)
+        self._build_inverse_input_sin(refreshed)
         self._build_precomputed_metadata(refreshed, metadata)
         self._copy_graph_dsa_metadata(persistent, refreshed)
 
@@ -238,6 +239,7 @@ class DsaAttentionBackend(AttentionBackend):
             dsa.seq_lens = dsa.actual_seq_lengths_kv = torch.tensor(local_kv, dtype=torch.int32, device=self.device)
             dsa.kv_cu_seq_lens = cp_context.local_kv_cu_seq_lens.to(self.device)
             dsa.max_seq_len = max(local_kv, default=0)
+        self._build_inverse_input_sin(dsa)
         self._build_precomputed_metadata(dsa, metadata)
         metadata.dsa_metadata = dsa
 
@@ -430,7 +432,12 @@ class DsaAttentionBackend(AttentionBackend):
 
         for ratio, persistent_pair in persistent.input_rope_by_ratio.items():
             refreshed_pair = refreshed.input_rope_by_ratio[ratio]
-            for name, target, source in zip(("cos", "sin"), persistent_pair, refreshed_pair, strict=True):
+            for name, target, source in zip(
+                ("cos", "sin", "inverse_sin"),
+                (*persistent_pair, persistent.inverse_input_sin_by_ratio[ratio]),
+                (*refreshed_pair, refreshed.inverse_input_sin_by_ratio[ratio]),
+                strict=True,
+            ):
                 target_id, source_id = id(target), id(source)
                 if copied_fields.get(target_id) != source_id:
                     cls._copy_graph_tensor(target, source, f"input_rope[{ratio}].{name}")
@@ -506,6 +513,12 @@ class DsaAttentionBackend(AttentionBackend):
                 setattr(dsa, f"c{ratio}_cos", cos)
                 setattr(dsa, f"c{ratio}_sin", sin)
         dsa.input_rope_by_ratio = query_rope
+
+    @staticmethod
+    def _build_inverse_input_sin(dsa: DsaMetadata) -> None:
+        query_rope = dsa.input_rope_by_ratio
+        inverse_sines = {sin: -sin for sin in dict.fromkeys(sin for _, sin in query_rope.values())}
+        dsa.inverse_input_sin_by_ratio = {ratio: inverse_sines[sin] for ratio, (_, sin) in query_rope.items()}
 
     def execute(
         self,
@@ -810,15 +823,16 @@ class DsaAttentionBackend(AttentionBackend):
             for tensor, offset in offsets.items():
                 packed[offset : offset + tensor.numel()].copy_(tensor.reshape(-1))
             layout = tuple(tensor.shape for tensor in offsets)
-            device_buffer = (
-                captured.packed_metadata_buffer
-                if captured is not None and captured.packed_metadata_layout == layout
-                else None
-            )
-            if device_buffer is None:
-                device_buffer = packed.to(self.device)
-            else:
+            if (
+                captured is not None
+                and captured.packed_metadata_layout == layout
+                and captured.packed_metadata_buffer is not None
+            ):
+                device_buffer = captured.packed_metadata_buffer
                 device_buffer.copy_(packed, non_blocking=True)
+                captured.packed_metadata_host_buffer = packed
+            else:
+                device_buffer = packed.to(self.device)
             compressed_metadata.packed_metadata_buffer = device_buffer
             compressed_metadata.packed_metadata_layout = layout
             for tensor, offset in offsets.items():

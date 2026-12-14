@@ -114,6 +114,8 @@ class DsaMetadata:
     # Tensor fields above may be views into this buffer, matching C++
     # DSAMetadata::packed_metadata_buffer.
     packed_metadata_buffer: torch.Tensor | None = None
+    # Retains the pinned source for the replay metadata H2D copy.
+    packed_metadata_host_buffer: torch.Tensor | None = None
     packed_metadata_layout: tuple[torch.Size, ...] = ()
 
     is_acl_graph: bool = False

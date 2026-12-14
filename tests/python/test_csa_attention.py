@@ -411,9 +411,11 @@ def test_cp_localization_keeps_runtime_metadata_read_only(monkeypatch) -> None:
 
     dsa = cast("DsaMetadata", metadata.dsa_metadata)
     global_cos, _ = cp_context.global_rope_by_ratio[4]
-    local_cos, _ = dsa.input_rope_by_ratio[4]
+    local_cos, local_sin = dsa.input_rope_by_ratio[4]
     assert global_cos.shape[0] == 4
     torch.testing.assert_close(local_cos, global_cos[:2])
+    torch.testing.assert_close(dsa.inverse_input_sin_by_ratio[4], -local_sin)
+    assert dsa.inverse_input_sin_by_ratio[4] is dsa.inverse_input_sin_by_ratio[128]
     assert dsa.seq_lens_q.tolist() == [2]
     assert dsa.seq_lens.tolist() == [6]
     assert len(captured) == 3
@@ -427,12 +429,14 @@ def test_cp_localization_keeps_runtime_metadata_read_only(monkeypatch) -> None:
 def test_graph_dsa_refresh_preserves_tensor_addresses() -> None:
     def make_metadata(value: int, seq_rows: int) -> SimpleNamespace:
         query_rope = (torch.full((2, 2), value, dtype=torch.float32),) * 2
+        inverse_sin = -query_rope[1]
         return SimpleNamespace(
             seq_lens=torch.full((seq_rows,), value, dtype=torch.int32),
             seq_lens_q_host=[value] * seq_rows,
             block_tables=[[torch.full((seq_rows, 2), value, dtype=torch.int32)]],
             slot_mappings=[[torch.full((seq_rows,), value, dtype=torch.int32)]],
             input_rope_by_ratio={1: query_rope, 4: query_rope, 128: query_rope},
+            inverse_input_sin_by_ratio={1: inverse_sin, 4: inverse_sin, 128: inverse_sin},
             c4_cos=torch.full((seq_rows, 2), value, dtype=torch.float32),
             ori_sparse_indices=torch.full((seq_rows, 1, 128), value, dtype=torch.int32),
             ori_topk_length=torch.full((seq_rows, 1), value, dtype=torch.int32),
@@ -448,6 +452,7 @@ def test_graph_dsa_refresh_preserves_tensor_addresses() -> None:
     seq_lens_ptr = persistent.seq_lens.data_ptr()
     block_table_ptr = persistent.block_tables[0][0].data_ptr()
     rope_ptr = persistent.input_rope_by_ratio[4][0].data_ptr()
+    inverse_sin_ptr = persistent.inverse_input_sin_by_ratio[4].data_ptr()
     c4_cos_ptr = persistent.c4_cos.data_ptr()
     topk_length_ptr = persistent.ori_topk_length.data_ptr()
 
@@ -460,6 +465,8 @@ def test_graph_dsa_refresh_preserves_tensor_addresses() -> None:
     assert persistent.slot_mappings[0][0].tolist() == [7, 7, -1, -1]
     assert persistent.input_rope_by_ratio[4][0].data_ptr() == rope_ptr
     assert persistent.input_rope_by_ratio[128][0].tolist() == [[7.0, 7.0], [7.0, 7.0]]
+    assert persistent.inverse_input_sin_by_ratio[4].data_ptr() == inverse_sin_ptr
+    torch.testing.assert_close(persistent.inverse_input_sin_by_ratio[128], -persistent.input_rope_by_ratio[128][1])
     assert persistent.c4_cos.data_ptr() == c4_cos_ptr
     assert persistent.c4_cos.tolist() == [[7.0, 7.0], [7.0, 7.0], [0.0, 0.0], [0.0, 0.0]]
     assert persistent.ori_sparse_indices[:, 0, 0].tolist() == [7, 7, -1, -1]

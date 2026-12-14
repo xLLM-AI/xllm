@@ -1339,11 +1339,6 @@ class _DeepseekV4ForwardSetup:
             metadata.dsa_cos_sin = self.rotary.cos_sin_cache
             metadata.dsa_c4_cos_sin = metadata.dsa_c128_cos_sin = self.compress_rotary.cos_sin_cache
             backend.prepare_dsa_metadata_for_forward(metadata, cp_context=cp_ctx)
-        dsa = cast("DsaMetadata", metadata.dsa_metadata)
-        inverse_sines = {sin: -sin for sin in dict.fromkeys(sin for _, sin in dsa.input_rope_by_ratio.values())}
-        dsa.inverse_input_sin_by_ratio = {
-            ratio: inverse_sines[sin] for ratio, (_, sin) in dsa.input_rope_by_ratio.items()
-        }
         return cp_ctx
 
 
