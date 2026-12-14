@@ -242,11 +242,15 @@ def minimax_h3_ref2va_rf_v2_selector_rfa(
     assert M_TILE * dim * 2 <= 64 * 1024
     assert RING_SLOTS * M_TILE * N_TILE * 4 <= 128 * 1024
 
+    q_stride = T.symbolic("q_stride")
+    k_stride = T.symbolic("k_stride")
+    v_stride = T.symbolic("v_stride")
+
     @T.prim_func
     def main(
-        q_gm: T.Tensor([cap_total_rows, heads * dim], dtype),
-        k_gm: T.Tensor([cap_total_rows, heads * dim], dtype),
-        v_gm: T.Tensor([cap_total_rows, heads * dim], dtype),
+        q_gm: T.Tensor([cap_total_rows, q_stride], dtype),
+        k_gm: T.Tensor([cap_total_rows, k_stride], dtype),
+        v_gm: T.Tensor([cap_total_rows, v_stride], dtype),
         records_gm: T.Tensor([cap_records_padded * 4], "int32"),
         plan_ids_gm: T.Tensor([cap_total_blocks, heads, capacity_pad], "int32"),
         plan_count_gm: T.Tensor([cap_total_blocks, 8], "int32"),
@@ -274,6 +278,7 @@ def minimax_h3_ref2va_rf_v2_selector_rfa(
         rt_ff_blocks: T.int32,
         rt_vfb: T.int32,
         rt_num_sq: T.int32,
+        rt_group_width: T.int32,
     ) -> None:
         with T.Kernel(num_cores, is_npu=True) as (cid, vid):
             count_var = T.alloc_var("int32", init=0)
@@ -337,6 +342,7 @@ def minimax_h3_ref2va_rf_v2_selector_rfa(
             # through the 64 KiB ping-pong stage (slot = it % 2):
             #   wait slot free -> GM->UB -> wait loaded -> UB->GM -> slot free.
             with T.Scope("V"):
+                # The GM-to-UB copy zero-pads the unused columns of short groups.
                 T.set_flag("MTE3", "MTE2", 0)  # initial: both stage slots free
                 T.set_flag("MTE3", "MTE2", 1)
                 worker = cid * VEC_NUM + vid
@@ -363,21 +369,30 @@ def minimax_h3_ref2va_rf_v2_selector_rfa(
                     rows = records_ub[it * 4 + 2]
                     # Q span: GM -> stage -> reordered GM.
                     T.wait_flag("MTE3", "MTE2", it % 2)
-                    T.copy(q_gm[src0 : src0 + rows, :], stage_ub[it % 2, 0:rows, :])
+                    T.copy(
+                        q_gm[src0 : src0 + rows, :rt_group_width],
+                        stage_ub[it % 2, 0:rows, :rt_group_width],
+                    )
                     T.set_flag("MTE2", "MTE3", it % 2)
                     T.wait_flag("MTE2", "MTE3", it % 2)
                     T.copy(stage_ub[it % 2, 0:rows, :], rq_gm[dst0 : dst0 + rows, :])
                     T.set_flag("MTE3", "MTE2", it % 2)
                     # K span: same chain over the same stage slot.
                     T.wait_flag("MTE3", "MTE2", it % 2)
-                    T.copy(k_gm[src0 : src0 + rows, :], stage_ub[it % 2, 0:rows, :])
+                    T.copy(
+                        k_gm[src0 : src0 + rows, :rt_group_width],
+                        stage_ub[it % 2, 0:rows, :rt_group_width],
+                    )
                     T.set_flag("MTE2", "MTE3", it % 2)
                     T.wait_flag("MTE2", "MTE3", it % 2)
                     T.copy(stage_ub[it % 2, 0:rows, :], rk_gm[dst0 : dst0 + rows, :])
                     T.set_flag("MTE3", "MTE2", it % 2)
                     # V span: same chain over the same stage slot (RFA addition).
                     T.wait_flag("MTE3", "MTE2", it % 2)
-                    T.copy(v_gm[src0 : src0 + rows, :], stage_ub[it % 2, 0:rows, :])
+                    T.copy(
+                        v_gm[src0 : src0 + rows, :rt_group_width],
+                        stage_ub[it % 2, 0:rows, :rt_group_width],
+                    )
                     T.set_flag("MTE2", "MTE3", it % 2)
                     T.wait_flag("MTE2", "MTE3", it % 2)
                     T.copy(stage_ub[it % 2, 0:rows, :], rv_gm[dst0 : dst0 + rows, :])

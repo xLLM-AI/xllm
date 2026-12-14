@@ -50,7 +50,6 @@ _MANIFEST_FILE = "manifest.json"
 _SELECTOR_LIBRARY = "selector.so"
 _ATTENTION_LIBRARY = "attention.so"
 _KERNEL_SYMBOL = "call"
-_SCALAR_COUNT = 8
 _RECIPE_VERSION = "rainfusion-isolated-jit-v1"
 
 _SELECTOR_POINTER_ARGS = (
@@ -76,7 +75,9 @@ _SELECTOR_SCALAR_ARGS = (
     "rt_ff_blocks",
     "rt_vfb",
     "rt_num_sq",
+    "rt_group_width",
 )
+_SELECTOR_STRIDE_ARGS = ("q_stride", "k_stride", "v_stride")
 _ATTENTION_POINTER_ARGS = (
     "reordered_q_handle",
     "reordered_k_handle",
@@ -101,10 +102,12 @@ _ATTENTION_SCALAR_ARGS = (
     "rt_record_count",
     "rt_records_per_worker",
     "rt_pack_row_tiles",
+    "rt_group_width",
 )
+_ATTENTION_STRIDE_ARGS = ("output_stride",)
 _KERNEL_ABI = {
-    "selector": (_SELECTOR_LIBRARY, _SELECTOR_POINTER_ARGS, _SELECTOR_SCALAR_ARGS),
-    "attention": (_ATTENTION_LIBRARY, _ATTENTION_POINTER_ARGS, _ATTENTION_SCALAR_ARGS),
+    "selector": (_SELECTOR_LIBRARY, _SELECTOR_POINTER_ARGS, _SELECTOR_SCALAR_ARGS + _SELECTOR_STRIDE_ARGS),
+    "attention": (_ATTENTION_LIBRARY, _ATTENTION_POINTER_ARGS, _ATTENTION_SCALAR_ARGS + _ATTENTION_STRIDE_ARGS),
 }
 _TOOLCHAIN_ENV = (
     "ASCEND_HOME_PATH",
@@ -148,27 +151,34 @@ class RainfusionWorkspace:
 class _NpuKernel:
     """One cached RainFusion shared library bound to its verified C ABI."""
 
-    def __init__(self, library: Path, pointer_args: tuple[str, ...]) -> None:
+    def __init__(
+        self, library: Path, pointer_args: tuple[str, ...], scalar_args: tuple[str, ...], stride_args: tuple[str, ...]
+    ) -> None:
         self._lib = ctypes.CDLL(str(library), mode=ctypes.RTLD_LOCAL)
         self._function = getattr(self._lib, _KERNEL_SYMBOL)
+        # TileLang appends symbolic strides as int64 after the explicit int32 arguments.
         self._function.argtypes = (
-            [ctypes.c_void_p] * len(pointer_args) + [ctypes.c_int32] * _SCALAR_COUNT + [ctypes.c_void_p]
+            [ctypes.c_void_p] * len(pointer_args)
+            + [ctypes.c_int32] * len(scalar_args)
+            + [ctypes.c_int64] * len(stride_args)
+            + [ctypes.c_void_p]
         )
         self._function.restype = None
         self._pointer_count = len(pointer_args)
+        self._scalar_count = len(scalar_args) + len(stride_args)
 
     def run(self, tensors: Sequence[torch.Tensor], scalars: Sequence[int]) -> None:
         """Launch one kernel on the current stream of the tensors' device."""
         if len(tensors) != self._pointer_count:
             raise ValueError(f"RainFusion kernel expects {self._pointer_count} tensors, got {len(tensors)}")
-        if len(scalars) != _SCALAR_COUNT:
-            raise ValueError(f"RainFusion kernel expects {_SCALAR_COUNT} scalars, got {len(scalars)}")
+        if len(scalars) != self._scalar_count:
+            raise ValueError(f"RainFusion kernel expects {self._scalar_count} scalars, got {len(scalars)}")
         device = tensors[0].device
         with torch.npu.device(device):
             stream = torch.npu.current_stream(device)
             self._function(
                 *(ctypes.c_void_p(tensor.data_ptr()) for tensor in tensors),
-                *(ctypes.c_int32(value) for value in scalars),
+                *scalars,
                 ctypes.c_void_p(int(stream.npu_stream)),
             )
 
@@ -188,7 +198,7 @@ if current_platform.is_npu():
         contract=RAINFUSION_SELECTOR_OPERATION.contract,
         platform=PlatformEnum.NPU,
         execution_modes=("eager",),
-        input_domain="A3 or A2 BF16 packed Q/K/V, four 128-wide heads, qualified MiniMax-H3 Ref2VA geometry.",
+        input_domain="A3 or A2 BF16 Q/K/V row views, up to four 128-wide heads, qualified MiniMax-H3 Ref2VA geometry.",
         solution="tilelang",
         binding="ctypes",
     )
@@ -226,6 +236,10 @@ if current_platform.is_npu():
                 derived.ff_blocks,
                 derived.video_full_blocks,
                 derived.num_sq,
+                query.size(1),
+                query.stride(0),
+                key.stride(0),
+                value.stride(0),
             ),
         )
 
@@ -271,6 +285,8 @@ if current_platform.is_npu():
                 workspace.record_count,
                 _records_per_worker(workspace.record_count),
                 plan.ceildiv(geometry.valid_rows, plan.KV_PACK_ROWS),
+                output.size(1),
+                output.stride(0),
             ),
         )
 
@@ -579,8 +595,10 @@ def _prepare_device_kernels(device_index: int) -> RainfusionKernels:
         raise ValueError(f"MiniMax-H3 RainFusion requires Ascend A3 or A2, got {current_platform.get_npu_chip()!r}")
     selector_library, attention_library = _ensure_compiled_pair(generation.upper())
     return RainfusionKernels(
-        selector=_NpuKernel(selector_library, _SELECTOR_POINTER_ARGS),
-        attention=_NpuKernel(attention_library, _ATTENTION_POINTER_ARGS),
+        selector=_NpuKernel(selector_library, _SELECTOR_POINTER_ARGS, _SELECTOR_SCALAR_ARGS, _SELECTOR_STRIDE_ARGS),
+        attention=_NpuKernel(
+            attention_library, _ATTENTION_POINTER_ARGS, _ATTENTION_SCALAR_ARGS, _ATTENTION_STRIDE_ARGS
+        ),
     )
 
 
