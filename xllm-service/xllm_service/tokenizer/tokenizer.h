@@ -23,9 +23,11 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "common/slice.h"
+#include "core/util/slice.h"
 
 namespace xllm_service {
+
+using xllm::Slice;
 
 class Tokenizer {
  public:

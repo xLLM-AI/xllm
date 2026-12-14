@@ -7,33 +7,26 @@ cc_library(
     anthropic_tracer.h
     call_data.h
     closure_guard.h
-    concurrent_queue.h
     global_gflags.h
-    json_reader.h
     macros.h
-    slice.h
     threadpool.h
     time_predictor.h
     types.h
     utils.h
-    timer.h
     metrics.h
     xllm/output.h
     xllm/status.h
-    xllm/uuid.h
   SRCS
     anthropic_tracer.cpp
     call_data.cpp
     ${XLLM_ROOT}/xllm/api_service/openai_generation_json.cpp
     global_gflags.cpp
-    json_reader.cpp
     threadpool.cpp
     time_predictor.cpp
     utils.cpp
-    timer.cpp
     metrics.cpp
-    xllm/uuid.cpp
   DEPS
+    XLLM::base
     absl::random_random
     absl::strings
     glog::glog

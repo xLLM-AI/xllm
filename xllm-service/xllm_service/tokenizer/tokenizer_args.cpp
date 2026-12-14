@@ -17,16 +17,16 @@ limitations under the License.
 
 #include <fstream>
 
-#include "common/json_reader.h"
+#include "core/util/json_reader.h"
 
 namespace xllm_service {
 namespace {
 std::optional<std::string> load_chat_template_file(const std::string& dir) {
   // chat_template.json
   const std::string chat_template_path = dir + "/chat_template.json";
-  JsonReader reader;
+  xllm::JsonReader reader;
   if (reader.parse(chat_template_path);
-      auto v = reader.value<std::string>("chat_template")) {
+      auto v = reader.scalar<std::string>("chat_template")) {
     return v;
   }
   // chat_template.jinja
@@ -45,41 +45,41 @@ std::optional<std::string> load_chat_template_file(const std::string& dir) {
 void load_tokenizer_args(const std::string& model_weights_path,
                          TokenizerArgs& tokenizer_args) {
   // tokenizer args from tokenizer_config.json
-  JsonReader tokenizer_reader;
+  xllm::JsonReader tokenizer_reader;
   const std::string tokenizer_args_file_path =
       model_weights_path + "/tokenizer_config.json";
   if (tokenizer_reader.parse(tokenizer_args_file_path)) {
     // read chat template if exists
     if (auto v = load_chat_template_file(model_weights_path)) {
       tokenizer_args.chat_template() = v.value();
-    } else if (auto v = tokenizer_reader.value<std::string>("chat_template")) {
+    } else if (auto v = tokenizer_reader.scalar<std::string>("chat_template")) {
       tokenizer_args.chat_template() = v.value();
     }
-    if (auto v = tokenizer_reader.value<bool>("add_bos_token")) {
+    if (auto v = tokenizer_reader.scalar<bool>("add_bos_token")) {
       tokenizer_args.add_bos_token() = v.value();
     }
-    if (auto v = tokenizer_reader.value<bool>("add_eos_token")) {
+    if (auto v = tokenizer_reader.scalar<bool>("add_eos_token")) {
       tokenizer_args.add_eos_token() = v.value();
     }
-    if (auto v = tokenizer_reader.value<std::string>("tokenizer_class")) {
+    if (auto v = tokenizer_reader.scalar<std::string>("tokenizer_class")) {
       tokenizer_args.tokenizer_class() = v.value();
     }
     // read bos_token
-    if (auto v = tokenizer_reader.value<std::string>("bos_token.content")) {
+    if (auto v = tokenizer_reader.scalar<std::string>("bos_token.content")) {
       tokenizer_args.bos_token() = v.value();
-    } else if (auto v = tokenizer_reader.value<std::string>("bos_token")) {
+    } else if (auto v = tokenizer_reader.scalar<std::string>("bos_token")) {
       tokenizer_args.bos_token() = v.value();
     }
     // read eos_token
-    if (auto v = tokenizer_reader.value<std::string>("eos_token.content")) {
+    if (auto v = tokenizer_reader.scalar<std::string>("eos_token.content")) {
       tokenizer_args.eos_token() = v.value();
-    } else if (auto v = tokenizer_reader.value<std::string>("eos_token")) {
+    } else if (auto v = tokenizer_reader.scalar<std::string>("eos_token")) {
       tokenizer_args.eos_token() = v.value();
     }
     // read pad_token
-    if (auto v = tokenizer_reader.value<std::string>("pad_token.content")) {
+    if (auto v = tokenizer_reader.scalar<std::string>("pad_token.content")) {
       tokenizer_args.pad_token() = v.value();
-    } else if (auto v = tokenizer_reader.value<std::string>("pad_token")) {
+    } else if (auto v = tokenizer_reader.scalar<std::string>("pad_token")) {
       tokenizer_args.pad_token() = v.value();
     }
   }

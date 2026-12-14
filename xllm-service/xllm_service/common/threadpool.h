@@ -19,7 +19,7 @@ limitations under the License.
 #include <functional>
 #include <thread>
 
-#include "concurrent_queue.h"
+#include "core/util/concurrent_queue.h"
 
 namespace xllm_service {
 
@@ -48,7 +48,7 @@ class ThreadPool final {
   void internal_loop();
 
   std::vector<std::thread> threads_;
-  ConcurrentQueue<Task> queue_;
+  xllm::ConcurrentQueue<Task> queue_;
 };
 
 }  // namespace xllm_service

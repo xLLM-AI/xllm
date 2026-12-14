@@ -21,7 +21,7 @@ limitations under the License.
 #include <string_view>
 #include <vector>
 
-#include "common/concurrent_queue.h"
+#include "core/util/concurrent_queue.h"
 #include "tokenizer/tokenizer.h"
 
 namespace xllm_service {
@@ -41,7 +41,7 @@ class TokenizerPool final {
   class Lease;
   Lease acquire() const;
 
-  mutable ConcurrentQueue<std::unique_ptr<Tokenizer>> available_;
+  mutable xllm::ConcurrentQueue<std::unique_ptr<Tokenizer>> available_;
 };
 
 }  // namespace xllm_service

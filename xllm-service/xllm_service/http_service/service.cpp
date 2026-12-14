@@ -32,8 +32,8 @@ limitations under the License.
 #include "common/closure_guard.h"
 #include "common/utils.h"
 #include "common/xllm/status.h"
-#include "common/xllm/uuid.h"
 #include "completion.pb.h"
+#include "core/util/uuid.h"
 #include "http_service/anthropic_adapter.h"
 #include "http_service/chat_json_parser.h"
 #include "scheduler/scheduler.h"
@@ -42,7 +42,7 @@ limitations under the License.
 namespace xllm_service {
 
 namespace {
-thread_local llm::ShortUUID short_uuid;
+thread_local xllm::ShortUUID short_uuid;
 std::string generate_service_request_id(const std::string& method) {
   std::stringstream ss;
   ss << method << "-";

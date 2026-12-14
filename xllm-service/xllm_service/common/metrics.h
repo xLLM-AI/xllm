@@ -18,7 +18,7 @@ limitations under the License.
 #include <bvar/bvar.h>
 #include <bvar/multi_dimension.h>
 
-#include "timer.h"
+#include "core/util/timer.h"
 
 namespace xllm_service {
 
@@ -38,7 +38,7 @@ class AutoCounter final {
   bvar::Adder<double>& counter_;
 
   // the timer
-  Timer timer_;
+  xllm::Timer timer_;
 };
 
 }  // namespace xllm_service
