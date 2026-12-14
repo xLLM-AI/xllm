@@ -175,6 +175,8 @@ def minimax_h3_rainfusion_attention(
     p_ready = 2
     o_ready = 4
 
+    output_stride = T.symbolic("output_stride")
+
     @T.prim_func
     def main(
         reordered_q: T.Tensor([cap_total_rows, heads * dim], dtype),  # type: ignore
@@ -183,7 +185,7 @@ def minimax_h3_rainfusion_attention(
         plan_ids: T.Tensor([cap_num_blocks, heads, plan_width], "int32"),  # type: ignore
         plan_count: T.Tensor([cap_num_blocks, PLAN_ALIGN], "int32"),  # type: ignore
         reorder_records_flat: T.Tensor([cap_records_padded * 4], "int32"),  # type: ignore
-        output: T.Tensor([cap_total_rows, heads * dim], dtype),  # type: ignore
+        output: T.Tensor([cap_total_rows, output_stride], dtype),  # type: ignore
         workspace_s: T.Tensor([TASK_SLOTS, num_cores, block, STACK_BLOCKS * block], accum_dtype),  # type: ignore
         workspace_p: T.Tensor([TASK_SLOTS, num_cores, block, STACK_BLOCKS * block], dtype),  # type: ignore
         workspace_o: T.Tensor([TASK_SLOTS, num_cores, block, dim], accum_dtype),  # type: ignore
@@ -202,6 +204,7 @@ def minimax_h3_rainfusion_attention(
         rt_record_count: T.int32,
         rt_records_per_worker: T.int32,
         rt_pack_row_tiles: T.int32,
+        rt_group_width: T.int32,
     ) -> None:
         with T.Kernel(num_cores, is_npu=True) as (cid, vid):
             q_l1 = T.alloc_L1([block, dim], dtype)
@@ -1235,8 +1238,8 @@ def minimax_h3_rainfusion_attention(
                     T.set_flag("MTE2", "MTE3", record_iter % 2)
                     T.wait_flag("MTE2", "MTE3", record_iter % 2)
                     T.copy(
-                        inverse_stage_ub[record_iter % 2, 0:row_count, :],
-                        output[src_row : src_row + row_count, :],
+                        inverse_stage_ub[record_iter % 2, 0:row_count, :rt_group_width],
+                        output[src_row : src_row + row_count, :rt_group_width],
                     )
                     T.set_flag("MTE3", "MTE2", record_iter % 2)
                 T.wait_flag("MTE3", "MTE2", 0)

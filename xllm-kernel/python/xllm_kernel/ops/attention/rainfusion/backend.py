@@ -39,6 +39,17 @@ _ROW_WIDTH = plan.ROW_WIDTH
 _SUPPORTED_LOCAL_HEADS = (_HEADS, 7, 14)
 
 
+def _has_linear_storage(tensor: torch.Tensor) -> bool:
+    import torch_npu
+
+    # Raw pointers do not resolve lazy negation or unpack blocked NPU formats.
+    return not tensor.is_neg() and torch_npu.get_npu_format(tensor) in (
+        torch_npu.Format.ND,
+        torch_npu.Format.NCHW,
+        torch_npu.Format.NCDHW,
+    )
+
+
 @dataclass(frozen=True)
 class MinimaxH3RainfusionPolicy:
     """Native rf_v2 step/layer window; the model owns where it is applied."""
@@ -79,7 +90,7 @@ class MinimaxH3RainfusionRequest:
         value: torch.Tensor,
         live_rows: int,
     ) -> torch.Tensor:
-        """Run the JIT selector and attention on packed local Q/K/V."""
+        """Run the JIT selector and attention on local Q/K/V in four-head groups."""
         if (
             query.ndim != 4
             or query.shape != key.shape
@@ -112,7 +123,7 @@ class MinimaxH3RainfusionRequest:
         sp_rows = query.size(1)
 
         def pack(tensor: torch.Tensor) -> torch.Tensor:
-            if sp_rows == self.geometry.total_rows and tensor.is_contiguous():
+            if sp_rows == self.geometry.total_rows and tensor.is_contiguous() and _has_linear_storage(tensor):
                 return tensor.view(sp_rows, _ROW_WIDTH)
             storage = torch.empty(
                 (self.geometry.total_rows, _HEADS, _HEAD_DIM),
@@ -123,37 +134,47 @@ class MinimaxH3RainfusionRequest:
             storage[live_rows:].zero_()
             return storage.view(self.geometry.total_rows, _ROW_WIDTH)
 
-        self._run_packed(pack(query), pack(key), pack(value))
+        self._run_group(pack(query), pack(key), pack(value), self.output)
         return self.output.narrow(0, 0, sp_rows).view(query.shape)
 
     def _attention_grouped(
         self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, live_rows: int
     ) -> torch.Tensor:
-        # The selector and attention are independent per head. Reuse their
-        # four-head workspace for each group and discard the final padded heads.
-        shape = (self.geometry.total_rows, _HEADS, _HEAD_DIM)
-        packed_qkv = tuple(query.new_empty(shape) for _ in range(3))
-        packed_inputs = tuple(tensor.flatten(1) for tensor in packed_qkv)
-        for tensor in packed_qkv:
-            tensor[live_rows:].zero_()
-
         rows, heads = query.shape[1:3]
-        output = query.new_empty(query.shape)
-        group_output = self.output[:rows].view(rows, _HEADS, _HEAD_DIM)
+
+        inputs = []
+        for tensor in (query, key, value):
+            if (
+                tensor.stride()[2:] == (_HEAD_DIM, 1)
+                and tensor.stride(1) >= heads * _HEAD_DIM
+                and _has_linear_storage(tensor)
+            ):
+                inputs.append((tensor.view(rows, heads * _HEAD_DIM), None))
+            else:
+                packed = torch.empty((live_rows * _HEADS, _HEAD_DIM), dtype=tensor.dtype, device=tensor.device)
+                inputs.append((packed, tensor[0, :live_rows]))
+
+        output = torch.empty((rows, heads * _HEAD_DIM), dtype=query.dtype, device=query.device)
+        if rows > live_rows:
+            output[live_rows:].zero_()
         for start in range(0, heads, _HEADS):
             stop = min(start + _HEADS, heads)
-            count = stop - start
-            for source, packed in zip((query, key, value), packed_qkv, strict=True):
-                packed[:live_rows, :count].copy_(source[0, :live_rows, start:stop])
-                if count != _HEADS:
-                    packed[:live_rows, count:].zero_()
-            self._run_packed(*packed_inputs)
-            output[0, :, start:stop].copy_(group_output[:, :count])
-        return output
+            group = slice(start * _HEAD_DIM, stop * _HEAD_DIM)
+            qkv = []
+            for storage, source in inputs:
+                if source is None:
+                    qkv.append(storage[:, group])
+                else:
+                    count = stop - start
+                    packed = storage[: live_rows * count].view(live_rows, count, _HEAD_DIM)
+                    packed.copy_(source[:, start:stop])
+                    qkv.append(packed.flatten(1))
+            self._run_group(*qkv, output[:, group])
+        return output.view(query.shape)
 
-    def _run_packed(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> None:
+    def _run_group(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, output: torch.Tensor) -> None:
         self.selector.function(self.kernels.selector, self.geometry, query, key, value, self.workspace)
-        self.attention_kernel.function(self.kernels.attention, self.geometry, self.workspace, self.output)
+        self.attention_kernel.function(self.kernels.attention, self.geometry, self.workspace, output)
 
 
 def _geometry(
