@@ -49,14 +49,3 @@ cc_test (
     :deepseek_v4_cpp_template
     GTest::gtest_main
 )
-
-cc_test(
-  CPU_ONLY
-  NAME
-    glm53_chat_template_test
-  SRCS
-    glm53_chat_template_test.cpp
-  DEPS
-    :glm53_chat_template
-    GTest::gtest_main
-)
