@@ -37,9 +37,7 @@ class ScopedChatTemplateConfig final {
  public:
   explicit ScopedChatTemplateConfig(bool enabled, bool use_minijinja = false)
       : old_value_(ModelConfig::get_instance().use_cpp_chat_template()),
-        old_minijinja_(ModelConfig::get_instance().use_minijinja()),
-        old_glm53_(ModelConfig::get_instance().use_glm53_chat_template()) {
-    ModelConfig::get_instance().use_glm53_chat_template(false);
+        old_minijinja_(ModelConfig::get_instance().use_minijinja()) {
     ModelConfig::get_instance().use_minijinja(use_minijinja);
     ModelConfig::get_instance().use_cpp_chat_template(enabled);
   }
@@ -47,13 +45,11 @@ class ScopedChatTemplateConfig final {
   ~ScopedChatTemplateConfig() {
     ModelConfig::get_instance().use_cpp_chat_template(old_value_);
     ModelConfig::get_instance().use_minijinja(old_minijinja_);
-    ModelConfig::get_instance().use_glm53_chat_template(old_glm53_);
   }
 
  private:
   bool old_value_;
   bool old_minijinja_;
-  bool old_glm53_;
 };
 
 TEST(ChatTemplateFactory, DeepseekV32FallsBackToJinjaWhenFlagDisabled) {
@@ -109,44 +105,50 @@ TEST(ChatTemplateFactory, NonDeepseekModelUsesJinjaWhenFlagEnabled) {
   EXPECT_EQ(dynamic_cast<DeepseekV4CppTemplate*>(impl.get()), nullptr);
 }
 
-TEST(ChatTemplateFactory, Glm53RequiresExplicitOptInOnSharedModelType) {
+TEST(ChatTemplateFactory, Glm53SelectsNativeForTheCheckpointTemplate) {
   ScopedChatTemplateConfig flags(/*enabled=*/true, /*use_minijinja=*/true);
   auto& config = ModelConfig::get_instance();
+  config.normalize_cpp_chat_template("glm_moe_dsa");
   TokenizerArgs args;
-  args.chat_template("custom");
-  config.normalize_cpp_chat_template("glm_moe_dsa");
-  const auto legacy = ChatTemplateFactory::create(args, "glm_moe_dsa");
-  EXPECT_EQ(legacy->apply({}), "custom");
-
-  config.use_cpp_chat_template(true);
-  config.use_glm53_chat_template(true);
-  config.normalize_cpp_chat_template("glm_moe_dsa");
+  args.chat_template(
+      "[gMASK]<sop>{% set effective_reasoning_effort = 'high' %}"
+      "{% macro is_list_of_outputs(m) %}{% endmacro %}");
   const auto native = ChatTemplateFactory::create(args, "glm_moe_dsa");
   EXPECT_NE(dynamic_cast<Glm53ChatTemplate*>(native.get()), nullptr);
-  EXPECT_EQ(native->apply({}),
-            "[gMASK]<sop><|system|>Reasoning Effort: Max<|assistant|><think>");
+  EXPECT_EQ(native->apply({{"user", "Q"}}),
+            "[gMASK]<sop><|system|>Reasoning Effort: "
+            "Max<|user|>Q<|assistant|><think>");
 
   config.use_cpp_chat_template(false);
-  const auto custom = ChatTemplateFactory::create(args, "glm_moe_dsa");
-  EXPECT_EQ(custom->apply({}), "custom");
+  const auto fallback = ChatTemplateFactory::create(args, "glm_moe_dsa");
+  EXPECT_EQ(fallback->apply({}), "[gMASK]<sop>");
 }
 
-TEST(ChatTemplateFactory, Glm53FlashRendersMediaOnlyForTargetModels) {
+TEST(ChatTemplateFactory, EarlierGlmCheckpointsKeepTheirTemplate) {
+  for (const bool use_minijinja : {false, true}) {
+    ScopedChatTemplateConfig flags(/*enabled=*/true, use_minijinja);
+    ModelConfig::get_instance().normalize_cpp_chat_template("glm_moe_dsa");
+    TokenizerArgs args;
+    args.chat_template(
+        "[gMASK]<sop>{% set effective_reasoning_effort = 'high' %}"
+        "{{ effective_reasoning_effort }}");
+    const auto legacy = ChatTemplateFactory::create(args, "glm_moe_dsa");
+    EXPECT_EQ(legacy->apply({{"user", "Q"}}), "[gMASK]<sop>high");
+  }
+}
+
+TEST(ChatTemplateFactory, Glm53FlashSelectsNativeByModelType) {
   ScopedChatTemplateConfig flags(/*enabled=*/true);
-  auto& config = ModelConfig::get_instance();
-  config.use_glm53_chat_template(true);
   const ChatMessages messages = {
       {"user", MMContentVec{{"image_url", ImageURL{}}}}};
   for (const char* type : {"glm5_next", "glm5_3_flash", "glm5_next_text"}) {
-    config.normalize_cpp_chat_template(type);
+    ModelConfig::get_instance().normalize_cpp_chat_template(type);
     const auto impl = ChatTemplateFactory::create(TokenizerArgs{}, type);
     EXPECT_EQ(
         impl->apply(messages),
         "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>"
         "<|begin_of_image|><|image|><|end_of_image|><|assistant|><think>");
   }
-  config.normalize_cpp_chat_template("qwen3");
-  EXPECT_FALSE(config.use_cpp_chat_template());
 }
 
 TEST(ChatTemplateFactory, MiniJinjaRendersGlmToolsAndReasoning) {

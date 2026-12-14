@@ -96,7 +96,6 @@ class VLM:
         acl_graph_decode_batch_size_limit: int = 16,
         disable_graph_warmup: bool = False,
         use_minijinja: bool = False,
-        use_glm53_chat_template: bool = False,
         **kwargs: Any,
     ) -> None:
         signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
@@ -161,7 +160,7 @@ class VLM:
         options.input_shm_size = input_shm_size
         options.output_shm_size = output_shm_size
         options.disable_log_stats = disable_log_stats
-        utils._configure_cpp_chat_template(use_cpp_chat_template, model_type, use_minijinja, use_glm53_chat_template)
+        utils._configure_cpp_chat_template(use_cpp_chat_template, model_type, use_minijinja)
         self.master = VLMMaster(options)
 
     def finish(self) -> None:
