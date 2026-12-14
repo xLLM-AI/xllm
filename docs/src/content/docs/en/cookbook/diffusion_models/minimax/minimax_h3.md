@@ -7,7 +7,8 @@ sidebar:
 This guide serves MiniMax-H3 on Ascend NPUs with xLLM and generates video with
 audio through `/v1/video/generation`. BF16 inference is validated with four
 NPUs using TP2/SP2 and eight NPUs using TP2/SP4. The `fl2va` pipeline performs
-text-to-video-and-audio (T2VA) when no image conditions are supplied.
+text-to-video-and-audio (T2VA) when no image conditions are supplied. See
+[Ref2VA RainFusion](#ref2va-rainfusion) for the Python Ref2VA path.
 
 ## Environment
 
@@ -57,7 +58,7 @@ features, and tags must come from the same encoding operation:
 | --- | --- | --- |
 | `prompt` | String | Prompt used to produce the conditioning |
 | `prompt_embed` | BF16 Tensor, `[1, L, 5120]` | H3 text features |
-| `prompt_token_tags` | INT64 Tensor, `[L]` | Encoder token tags with values `0` or `1` |
+| `prompt_token_tags` | INT64 Tensor, `[L]` | Encoder token tags. T2VA requires text tags (`1`). Ref2VA accepts video (`0`) and text (`1`) tags. |
 
 Send the embedding with shape `[L, 5120]` in the HTTP request; the server adds
 the batch dimension. Put the token tags in the tensor's
@@ -249,6 +250,58 @@ duration must be between 5 and 15 seconds. The request above produces
 1344×768 video with 124 frames at 24 FPS. Other tasks, checkpoint formats,
 dtypes, and parallel layouts require separate validation.
 
+## Ref2VA RainFusion
+
+Run the BF16 Python Ref2VA path in the xLLM Ascend environment above. The
+runtime needs `torch_npu` and TileLang for the service's Python version, and
+the CANN compiler (`bisheng`) on `PATH`. Keep the `transformer_ref`
+component in the model directory from [Checkpoint](#checkpoint).
+
+Use the [service command](#start-the-service) with one of these layouts. Set
+`ASCEND_RT_VISIBLE_DEVICES` to the selected devices and keep
+`--cfg_size=1 --dp_size=1 --max_requests_per_batch=1`.
+
+| Device | `--nnodes` | `--tp_size` | `--sp_size` | `--vae_size` |
+| --- | ---: | ---: | ---: | ---: |
+| Ascend 910B2 | 4 | 2 | 2 | 4 |
+| Ascend 910B2 | 8 | 2 | 4 | 8 |
+| Ascend 910B2 | 8 | 4 | 2 | 8 |
+| Ascend 910B2 | 8 | 8 | 1 | 8 |
+| Ascend A3 | 16 | 2 | 8 | 16 |
+
+Set `--model_impl=python`, `--dit_h3_task_type=ref2va`, and
+`--dit_minimax_h3_rainfusion_enabled=true`. Keep
+`--dit_laser_attention_enabled=false` and `--dit_sparse_attention_enabled=false`.
+Set `--enable_graph=false` and `--enable_rolling_load=false` for eager execution
+with resident weights. Keep `--dit_minimax_h3_vae_decoder_partition=false` on
+Ascend 910B2. The service prepares the TileLang kernels at startup and
+rejects unsupported parallel layouts.
+
+Follow [Text conditioning](#text-conditioning) and
+[Generate video and audio](#generate-video-and-audio) to send one prompt with
+its `input.prompt_embed` and `prompt_token_tags` to `/v1/video/generation`.
+The request example works with text-only conditioning. When using references,
+prepare conditioning with the matching H3 Ref2VA encoder for the prompt and
+ordered references, then send the same media in order in `input.media_sources`.
+For a reference image, add an entry of this form to the array.
+
+```json
+{"type": "base64", "modality": "image", "base64": "<base64-encoded image bytes>"}
+```
+
+Ref2VA accepts up to nine images, one video, and one standalone audio input.
+For video and audio, use `modality: "video"` or `modality: "audio"` with the
+Base64-encoded file bytes. Reference images and videos must have an aspect
+ratio between 1:4 and 4:1. Reference videos must have finite, positive FPS.
+Keep `sampling_rate=32000` and `num_videos_per_prompt=1`.
+
+RainFusion uses sparse attention at zero-based steps `[8, 36)` for eligible
+50-step requests. The output video grid and packed token sequence, including
+reference and prompt tokens, must fit the sparse kernels' capacity. Requests
+with other step counts or unsupported token geometry use dense attention.
+Check `MINIMAX_H3_RF_ADMISSION` in the service logs for the selected path and
+any reason for dense attention. [Cache-DiT](#python-eager-cache-dit) is optional.
+
 ## Python eager Cache-DiT
 
 With TP greater than one and Cache-DiT disabled, the resident Python eager
@@ -257,9 +310,10 @@ once per denoiser call. The FP32 SiLU and BF16 modulation order are preserved.
 Cache-DiT keeps per-block AdaLN so skipped blocks do not perform extra projections.
 
 With `--model_impl=python`, optional Cache-DiT 1.5.1 supports T2VA with the
-Python FL2VA layouts above. Ref2VA supports four, eight, or 16 Ascend A3 NPUs
-with TP2 and SP2/VAE4, SP4/VAE8, or SP8/VAE16, respectively. The A2/A3 Docker
-images install the dependency using the `CACHE_DIT_VERSION` build argument.
+Python FL2VA layouts above. Ref2VA supports the [910B2 layouts](#ref2va-rainfusion)
+and TP2/SP2/VAE4, TP2/SP4/VAE8, and TP2/SP8/VAE16 on Ascend A3.
+The A2/A3 Docker images install the dependency using the
+`CACHE_DIT_VERSION` build argument.
 
 Keep `--enable_graph=false --enable_rolling_load=false`.
 Cache-DiT is approximate: skipped middle blocks use cached residuals or Taylor

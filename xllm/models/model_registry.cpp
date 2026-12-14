@@ -737,14 +737,28 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
       python_impl && Platform::is_npu() &&
       context.get_tensor_options().device().type() == Platform::type_torch();
   const std::string& task_type = config.dit_h3_task_type();
-  const bool a3_ref2va = python_npu && minimax_h3 && task_type == "ref2va" &&
-                         Platform::is_ascend_a3();
-  if (config.dit_minimax_h3_rainfusion_enabled() ||
-      config.dit_minimax_h3_vae_decoder_partition()) {
-    CHECK(a3_ref2va && parallel.world_size() == 16)
-        << "dit_minimax_h3_rainfusion_enabled and "
-           "dit_minimax_h3_vae_decoder_partition require Python MiniMax-H3 "
-           "Ref2VA on 16 Ascend A3 ranks with TP2, SP8 and VAE16";
+  const int32_t world_size = parallel.world_size();
+  const bool ref2va = python_npu && minimax_h3 && task_type == "ref2va";
+  const bool tp2 =
+      parallel.tp_size() == 2 && parallel.sp_size() == world_size / 2;
+  const bool b2_eight_rank_layout =
+      world_size == 8 &&
+      (tp2 || (parallel.tp_size() == 4 && parallel.sp_size() == 2) ||
+       (parallel.tp_size() == 8 && parallel.sp_size() == 1));
+  const bool a3_ref2va = ref2va && tp2 && Platform::is_ascend_a3();
+  const bool a3_ref2va_16 = a3_ref2va && world_size == 16;
+  const bool b2_ref2va = ref2va && Platform::is_ascend_910b2() &&
+                         ((world_size == 4 && tp2) || b2_eight_rank_layout);
+  if (config.dit_minimax_h3_rainfusion_enabled()) {
+    CHECK(a3_ref2va_16 || b2_ref2va)
+        << "MiniMax-H3 RainFusion requires Python Ref2VA with TP2/SP8/VAE16 "
+           "on Ascend A3. Ascend 910B2 supports TP2/SP2/VAE4, TP2/SP4/VAE8, "
+           "TP4/SP2/VAE8 or TP8/SP1/VAE8";
+  }
+  if (config.dit_minimax_h3_vae_decoder_partition()) {
+    CHECK(a3_ref2va_16)
+        << "MiniMax-H3 VAE decoder partition requires Python Ref2VA with "
+           "TP2/SP8/VAE16 on Ascend A3";
   }
   if (config.enable_cache_dit()) {
     CHECK(python_impl && (minimax_h3 || wan_i2v))
@@ -774,21 +788,20 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
             !ExecutionConfig::get_instance().enable_graph() &&
             !LoadConfig::get_instance().enable_rolling_load())
           << "Python MiniMax-H3 requires dense eager execution";
-      const int32_t world_size = parallel.world_size();
       const bool fl2va =
           task_type == "fl2va" && (world_size == 4 || world_size == 8);
-      const bool ref2va =
-          a3_ref2va &&
-          (world_size == 4 || world_size == 8 || world_size == 16) &&
-          parallel.tp_size() == 2 && parallel.sp_size() == world_size / 2;
-      CHECK((fl2va || ref2va) && parallel.vae_size() == world_size &&
+      const bool supported_ref2va =
+          b2_ref2va || (a3_ref2va && (world_size == 4 || world_size == 8 ||
+                                      world_size == 16));
+      CHECK((fl2va || supported_ref2va) && parallel.vae_size() == world_size &&
             parallel.cfg_size() == 1 && parallel.dp_size() == 1 &&
             (parallel.tp_size() == 1 || parallel.dit_tp_group_ != nullptr) &&
             (parallel.sp_size() == 1 || parallel.dit_sp_group_ != nullptr) &&
             parallel.dit_vae_group_ != nullptr)
-          << "Python MiniMax-H3 requires FL2VA on 4 or 8 ranks or TP2 Ref2VA "
-             "on 4, 8 or 16 A3 ranks, with TP*SP=world, VAE=world, CFG1 and "
-             "DP1";
+          << "Python MiniMax-H3 requires FL2VA on 4 or 8 ranks, TP2 Ref2VA "
+             "on 4, 8 or 16 A3 or 4 or 8 Ascend 910B2 ranks, or TP4 or TP8 "
+             "Ref2VA on 8 Ascend 910B2 ranks, with "
+             "TP*SP=world, VAE=world, CFG1 and DP1";
       CHECK_EQ(config.max_requests_per_batch(), 1);
       const char* transformer_component =
           task_type == "ref2va" ? "transformer_ref" : "transformer";

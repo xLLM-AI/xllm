@@ -55,7 +55,9 @@ DEFINE_string(dit_h3_task_type,
 DEFINE_bool(dit_minimax_h3_rainfusion_enabled,
             false,
             "Enable MiniMax-H3 RainFusion on the PyTorch Ref2VA path. Requires "
-            "A3, the Python TileLang JIT kernels, and Ref2VA TP2/SP8/VAE16; an "
+            "Python TileLang JIT kernels and TP2/SP8/VAE16 on A3 or "
+            "TP2/SP2/VAE4, TP2/SP4/VAE8, TP4/SP2/VAE8 or TP8/SP1/VAE8 "
+            "on Ascend 910B2; an "
             "unmet topology fails model creation. Uses the fixed "
             "sparse-middle-steps policy on zero-based steps [8, 36) of an "
             "eligible 50-step request; unsupported geometries or step counts "

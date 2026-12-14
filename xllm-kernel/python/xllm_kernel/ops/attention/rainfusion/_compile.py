@@ -93,7 +93,7 @@ def _kernel_library_path(kernel: object) -> Path:
     raise RuntimeError("isolated TileLang compile produced no shared library path")
 
 
-def _compile_into(output_dir: Path) -> None:
+def _compile_into(output_dir: Path, platform: str) -> None:
     """Compile both production specializations into ``output_dir``."""
     # TileLang's Cython adapter builds torch.device("npu"); this side-effect
     # import registers the alias without initializing or allocating a device.
@@ -114,14 +114,14 @@ def _compile_into(output_dir: Path) -> None:
         _selector_program(),
         execution_backend="cython",
         target="ascendc",
-        platform="A3",
+        platform=platform,
         pass_configs=SELECTOR_PASS_CONFIGS,
     )
     attention = tilelang.compile(
         _attention_program(),
         execution_backend="cython",
         target="ascendc",
-        platform="A3",
+        platform=platform,
         pass_configs=ATTENTION_PASS_CONFIGS,
     )
     shutil.copyfile(_kernel_library_path(selector), output_dir / _SELECTOR_LIBRARY)
@@ -132,8 +132,9 @@ def main() -> None:
     """Run the isolated compile requested by the RainFusion launcher."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--platform", required=True, choices=("A2", "A3"))
     args = parser.parse_args()
-    _compile_into(args.output_dir)
+    _compile_into(args.output_dir, args.platform)
 
 
 if __name__ == "__main__":
