@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cctype>
 #include <mutex>
+#include <string_view>
 
 #if defined(USE_NPU)
 #include <acl/acl.h>
@@ -80,6 +81,15 @@ bool Platform::is_ascend950() {
   const char* soc_name = aclrtGetSocName();
   return soc_name != nullptr &&
          std::string(soc_name).find("Ascend950") != std::string::npos;
+#else
+  return false;
+#endif
+}
+
+bool Platform::is_ascend_a2() {
+#if defined(USE_NPU)
+  const char* soc_name = aclrtGetSocName();
+  return soc_name != nullptr && std::string_view(soc_name) == "Ascend910B2";
 #else
   return false;
 #endif
