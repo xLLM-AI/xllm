@@ -271,6 +271,163 @@ AICORE inline void PrepareAuxiliaryMatrices(TileL1AB I_neg_l1_tile,
   wait_flag(PIPE_FIX, PIPE_MTE1, static_cast<event_t>(0));
 }
 
+template <pipe_t Producer, pipe_t Consumer>
+AICORE inline void sync_solve_pipes(event_t event) {
+  set_flag(Producer, Consumer, event);
+  wait_flag(Producer, Consumer, event);
+}
+
+// The diagonal blocks are independent until the recursive assembly. Pack
+// them in a single column for transfers, then multiply each block separately.
+template <uint32_t Block, typename Mat>
+AICORE inline void invert_diagonal_blocks(Mat negative,
+                                          Mat identity,
+                                          Mat negative_identity,
+                                          Mat inverse,
+                                          Mat scratch,
+                                          event_t event) {
+  using InputT = typename Mat::DType;
+  constexpr uint32_t kSize = Mat::Rows;
+  constexpr uint32_t kBlocks = kSize / Block;
+  constexpr uint32_t kBlockElems = Block * Block;
+  constexpr uint32_t kColumnElems = kSize * Block;
+  using Left = TileLeft<InputT, Block, Block>;
+  using Right = TileRight<InputT, Block, Block>;
+  using Acc = TileAcc<float, Block, Block>;
+  using Column = Tile<TileType::Mat,
+                      InputT,
+                      kSize,
+                      Block,
+                      BLayout::ColMajor,
+                      kSize,
+                      Block,
+                      SLayout::RowMajor,
+                      512>;
+
+  // L0C holds two adjacent columns. X starts in the caller's first
+  // accumulator, which is also the final result for a single block.
+  TileAcc<float, kSize, Block> x_column, y_column;
+  TASSIGN(x_column, 0);
+  TASSIGN(y_column, kColumnElems * sizeof(float));
+  Acc x[kBlocks], y[kBlocks];
+  Left negative_d[kBlocks], one_left, minus_one;
+  Right right[kBlocks], one_right;
+  TASSIGN(one_left, kColumnElems * sizeof(InputT));
+  TASSIGN(one_right, kColumnElems * sizeof(InputT));
+  TEXTRACT(one_left, identity, 0, 0);
+  TEXTRACT(one_right, identity, 0, 0);
+#pragma unroll
+  for (uint32_t i = 0; i < kBlocks; ++i) {
+    const uint32_t offset = i * kBlockElems;
+    TASSIGN(x[i], offset * sizeof(float));
+    TASSIGN(y[i], (kColumnElems + offset) * sizeof(float));
+    TASSIGN(negative_d[i], offset * sizeof(InputT));
+    TASSIGN(right[i], offset * sizeof(InputT));
+    TEXTRACT(negative_d[i], negative, i * Block, i * Block);
+    TEXTRACT(right[i], negative, i * Block, i * Block);
+  }
+  sync_solve_pipes<PIPE_MTE1, PIPE_M>(event);
+
+  // For each strictly triangular D, start at X = I - D, Y = D^2.
+#pragma unroll
+  for (uint32_t i = 0; i < kBlocks; ++i) {
+    TMATMUL(x[i], negative_d[i], one_right);
+    TMATMUL(y[i], negative_d[i], right[i]);
+  }
+#pragma unroll
+  for (uint32_t i = 0; i < kBlocks; ++i) {
+    TMATMUL_ACC(x[i], x[i], one_left, one_right);
+  }
+  sync_solve_pipes<PIPE_M, PIPE_FIX>(event);
+
+  // Keep -D and I in L0A through the correction. L0B's packed column
+  // supplies the right operand successively for Y, X and the residual.
+  constexpr uint32_t kXOffset = kColumnElems + kBlockElems;
+  constexpr uint32_t kYOffset = kXOffset + kColumnElems;
+  Column x_l1, y_l1;
+  TASSIGN(x_l1, reinterpret_cast<std::uintptr_t>(inverse.data()));
+  TASSIGN(y_l1, reinterpret_cast<std::uintptr_t>(scratch.data()));
+  TileLeft<InputT, kSize, Block> x_left, y_left;
+  TileRight<InputT, kSize, Block> operand;
+  TASSIGN(x_left, kXOffset * sizeof(InputT));
+  TASSIGN(y_left, kYOffset * sizeof(InputT));
+  TASSIGN(operand, 0);
+  TASSIGN(minus_one, (kYOffset + kColumnElems) * sizeof(InputT));
+  TEXTRACT(minus_one, negative_identity, 0, 0);
+  Left x_blocks[kBlocks], y_blocks[kBlocks];
+#pragma unroll
+  for (uint32_t i = 0; i < kBlocks; ++i) {
+    const uint32_t offset = i * kBlockElems;
+    TASSIGN(x_blocks[i], (kXOffset + offset) * sizeof(InputT));
+    TASSIGN(y_blocks[i], (kYOffset + offset) * sizeof(InputT));
+  }
+
+  // X <- X + XY, Y <- Y^2. Each doubling covers twice as many powers.
+  // The last update uses Y without needing its square.
+  for (uint32_t degree = 2; degree < Block; degree *= 2) {
+    TMOV(x_l1, x_column);
+    TMOV(y_l1, y_column);
+    sync_solve_pipes<PIPE_FIX, PIPE_MTE1>(event);
+    TMOV(x_left, x_l1);
+    TMOV(operand, y_l1);
+    if (degree < Block / 2) {
+      TMOV(y_left, y_l1);
+    }
+    sync_solve_pipes<PIPE_MTE1, PIPE_M>(event);
+#pragma unroll
+    for (uint32_t i = 0; i < kBlocks; ++i) {
+      TMATMUL(x[i], x_blocks[i], one_right);
+      if (degree < Block / 2) {
+        TMATMUL(y[i], y_blocks[i], right[i]);
+      }
+    }
+#pragma unroll
+    for (uint32_t i = 0; i < kBlocks; ++i) {
+      TMATMUL_ACC(x[i], x[i], x_blocks[i], right[i]);
+    }
+    sync_solve_pipes<PIPE_M, PIPE_FIX>(event);
+  }
+
+  // Repeated keys can cause catastrophic cancellation in the FP16 powers.
+  // Accumulate R = I - X - DX in FP32 and reuse Y for the rounded residual.
+  TMOV(x_l1, x_column);
+  sync_solve_pipes<PIPE_FIX, PIPE_MTE1>(event);
+  TMOV(x_left, x_l1);
+  TMOV(operand, x_l1);
+  sync_solve_pipes<PIPE_MTE1, PIPE_M>(event);
+#pragma unroll
+  for (uint32_t i = 0; i < kBlocks; ++i) {
+    TMATMUL(y[i], one_left, one_right);
+    TMATMUL(x[i], x_blocks[i], one_right);
+  }
+#pragma unroll
+  for (uint32_t i = 0; i < kBlocks; ++i) {
+    TMATMUL_ACC(y[i], y[i], minus_one, right[i]);
+  }
+#pragma unroll
+  for (uint32_t i = 0; i < kBlocks; ++i) {
+    TMATMUL_ACC(y[i], y[i], negative_d[i], right[i]);
+  }
+  sync_solve_pipes<PIPE_M, PIPE_FIX>(event);
+  TMOV(y_l1, y_column);
+  sync_solve_pipes<PIPE_FIX, PIPE_MTE1>(event);
+  TMOV(operand, y_l1);
+  sync_solve_pipes<PIPE_MTE1, PIPE_M>(event);
+
+  // One Newton-Schulz step X <- X + XR squares the residual in exact
+  // arithmetic before errors can propagate into the larger blocks.
+#pragma unroll
+  for (uint32_t i = 0; i < kBlocks; ++i) {
+    TMATMUL_ACC(x[i], x[i], x_blocks[i], right[i]);
+  }
+  sync_solve_pipes<PIPE_M, PIPE_FIX>(event);
+#pragma unroll
+  for (uint32_t i = 0; i < kBlocks; ++i) {
+    TINSERT(inverse, x[i], i * Block, i * Block);
+  }
+  sync_solve_pipes<PIPE_FIX, PIPE_MTE1>(event);
+}
+
 /*
  * @brief: Inverts a single matrix / tile of the global tensor.
  * The first part of the algorithm inverts the FractalSize * FractalSize
@@ -322,194 +479,16 @@ AICORE inline void InvertSingleTile(TileL1AB X_l1_tile,
   const event_t event_1 = static_cast<event_t>(tile_id + NumTilesPerCubeIter);
 
   if (!use_precomputed_m_neg) {
-    TMOV(b_l0_tile[0], Y_l1_tile);      // b_l0[0] contains M
-    TMOV(a_l0_tile[0], I_neg_l1_tile);  // a_l0[0] contains I_neg
-    set_flag(PIPE_MTE1, PIPE_M, event_0);
-  }
-  TMOV(a_l0_tile[1], Zero_l1_tile);
-  TMOV(b_l0_tile[1], Zero_l1_tile);
-  set_flag(PIPE_MTE1, PIPE_M, event_1);
-  wait_flag(PIPE_MTE1, PIPE_M, event_1);
-  set_flag(PIPE_M, PIPE_MTE1, event_1);
-  wait_flag(PIPE_M, PIPE_MTE1, event_1);
-  CopyDiagonalFractalsL1ToL0<InputT, FractalSize, MatrixSize>(
-      Y_l1_tile, a_l0_tile[1]);  // a_l0[1] = diag_fractals(M)
-  CopyDiagonalFractalsL1ToL0<InputT, FractalSize, MatrixSize>(
-      Y_l1_tile, b_l0_tile[1]);  // b_l0[1] = diag_fractals(M)
-  set_flag(PIPE_MTE1, PIPE_M, event_1);
-
-  if (!use_precomputed_m_neg) {
-    /* First Matmul: event_0 */
-    wait_flag(PIPE_MTE1, PIPE_M, event_0);
-    TMATMUL(c_l0_tile[0],
-            a_l0_tile[0],
-            b_l0_tile[0]);  // c_l0[0] contains M_neg
-    set_flag(PIPE_M, PIPE_FIX, event_0);
-    set_flag(PIPE_M, PIPE_MTE1, event_0);
-
-    wait_flag(PIPE_M, PIPE_FIX, event_0);
-    TMOV(M_neg_l1_tile, c_l0_tile[0]);
-    set_flag(PIPE_FIX, PIPE_M, event_0);
-  } else {
-    set_flag(PIPE_M, PIPE_MTE1, event_0);
-    set_flag(PIPE_FIX, PIPE_M, event_0);
-  }
-
-  /* Second Matmul: event_1 */
-  wait_flag(PIPE_MTE1, PIPE_M, event_1);
-  set_flag(PIPE_MTE1, PIPE_M, event_1);
-  TMATMUL(c_l0_tile[1],
-          a_l0_tile[1],
-          b_l0_tile[1]);  // c_l0[1] contains diag_fractals(M)^2
-  set_flag(PIPE_M, PIPE_FIX, event_1);
-  wait_flag(PIPE_M, PIPE_FIX, event_1);
-  TMOV(Y_l1_tile,
-       c_l0_tile[1]);  // Y_l1 now contains diag_fractals(M)^2
-  set_flag(PIPE_FIX, PIPE_M, event_1);
-  wait_flag(PIPE_FIX, PIPE_M, event_1);
-
-  /* Third Matmul: event_0*/
-  wait_flag(PIPE_M, PIPE_MTE1, event_0);
-  if (use_precomputed_m_neg) {
-    TMOV(b_l0_tile[0], I_l1_tile);
-    TMOV(a_l0_tile[0], I_l1_tile);
-  } else {
-    TMOV(b_l0_tile[0], I_neg_l1_tile);
+    TMOV(b_l0_tile[0], Y_l1_tile);
     TMOV(a_l0_tile[0], I_neg_l1_tile);
+    sync_solve_pipes<PIPE_MTE1, PIPE_M>(event_0);
+    TMATMUL(c_l0_tile[0], a_l0_tile[0], b_l0_tile[0]);
+    sync_solve_pipes<PIPE_M, PIPE_FIX>(event_0);
+    TMOV(M_neg_l1_tile, c_l0_tile[0]);
+    sync_solve_pipes<PIPE_FIX, PIPE_MTE1>(event_0);
   }
-  set_flag(PIPE_MTE1, PIPE_M, event_0);
-
-  wait_flag(PIPE_MTE1, PIPE_M, event_0);
-  wait_flag(PIPE_FIX, PIPE_M, event_0);
-  wait_flag(PIPE_MTE1, PIPE_M, event_1);
-  TMATMUL(c_l0_tile[0],
-          a_l0_tile[1],
-          b_l0_tile[0]);  // c_l0[0] = diag_fractals(M_neg)
-  set_flag(PIPE_M, PIPE_FIX, event_0);
-  wait_flag(PIPE_M, PIPE_FIX, event_0);
-  set_flag(PIPE_FIX, PIPE_M, event_0);
-  wait_flag(PIPE_FIX, PIPE_M, event_0);
-
-  TMATMUL_ACC(c_l0_tile[0],
-              c_l0_tile[0],
-              a_l0_tile[0],
-              b_l0_tile[0]);  // c_l0[0] has I-diag_fractals(M)
-  set_flag(PIPE_M, PIPE_FIX, event_1);
-  wait_flag(PIPE_M, PIPE_FIX, event_1);
-  TMOV(X_l1_tile, c_l0_tile[0]);  // X_l1 now contains I-diag_fractals(M)
-
-  /*
-   * Inv Trick part:
-   * X = I - M
-   * Y = M
-   * block_size = 1
-   * while block_size < FractalSize / 2:
-   *     Y = Y @ Y
-   *     X = X + X @ Y
-   *     block_size *= 2
-   */
-  set_flag(PIPE_FIX, PIPE_M, event_0);   // store c
-  set_flag(PIPE_M, PIPE_MTE1, event_0);  // load matrices for matmuls
-  set_flag(PIPE_FIX, PIPE_MTE1, event_0);
-  set_flag(PIPE_FIX, PIPE_M, event_1);     // only for update Y
-  set_flag(PIPE_M, PIPE_MTE1, event_1);    // only for update Y
-  set_flag(PIPE_FIX, PIPE_MTE1, event_1);  // only for update Y
-  for (uint32_t block_size = 1; block_size < FractalSize / 2; block_size *= 2) {
-    wait_flag(PIPE_M, PIPE_MTE1, event_0);
-    TMOV(b_l0_tile[0], I_l1_tile);
-    wait_flag(PIPE_FIX, PIPE_MTE1, event_0);
-    TMOV(a_l0_tile[0], X_l1_tile);
-    set_flag(PIPE_MTE1, PIPE_M, event_0);
-
-    wait_flag(PIPE_FIX, PIPE_MTE1, event_1);
-    TMOV(b_l0_tile[1], Y_l1_tile);
-    set_flag(PIPE_MTE1, PIPE_M, event_1);
-
-    wait_flag(PIPE_FIX, PIPE_M, event_0);   // from previous iter
-    wait_flag(PIPE_MTE1, PIPE_M, event_0);  // from loading a_l0[0], b_l0[0]
-    TMATMUL(c_l0_tile[0], a_l0_tile[0], b_l0_tile[0]);  // c_l0[0] contains X
-    set_flag(PIPE_M, PIPE_FIX, event_0);
-    wait_flag(PIPE_M, PIPE_FIX, event_0);
-    set_flag(PIPE_FIX, PIPE_M, event_0);
-    wait_flag(PIPE_FIX, PIPE_M, event_0);
-
-    if (block_size < FractalSize / 4) {  // Update Y except in last iteration
-      wait_flag(PIPE_M, PIPE_MTE1, event_1);  // from previous iter
-      TMOV(a_l0_tile[1], Y_l1_tile);
-      wait_flag(PIPE_MTE1, PIPE_M, event_1);
-      set_flag(PIPE_MTE1, PIPE_M, event_1);
-
-      wait_flag(PIPE_MTE1, PIPE_M, event_1);
-      wait_flag(PIPE_FIX, PIPE_M, event_1);  // from previous iter
-      TMATMUL(c_l0_tile[1], a_l0_tile[1], b_l0_tile[1]);
-      set_flag(PIPE_M, PIPE_MTE1, event_1);  // for next iter
-      set_flag(PIPE_M, PIPE_FIX, event_1);
-      set_flag(PIPE_MTE1, PIPE_M, event_1);
-
-      wait_flag(PIPE_M, PIPE_FIX, event_1);
-      TMOV(Y_l1_tile, c_l0_tile[1]);
-      set_flag(PIPE_FIX, PIPE_M, event_1);  // for next iter
-    }
-    set_flag(PIPE_FIX, PIPE_MTE1, event_1);  // for next iter
-
-    wait_flag(PIPE_MTE1, PIPE_M, event_1);
-    TMATMUL_ACC(c_l0_tile[0],
-                c_l0_tile[0],
-                a_l0_tile[0],
-                b_l0_tile[1]);  // c_l0[0] has X + X @ Y
-    set_flag(PIPE_M, PIPE_MTE1, event_0);
-    set_flag(PIPE_M, PIPE_FIX, event_0);
-
-    wait_flag(PIPE_M, PIPE_FIX, event_0);
-    TMOV(X_l1_tile, c_l0_tile[0]);
-    set_flag(PIPE_FIX, PIPE_M, event_0);     // for next iter
-    set_flag(PIPE_FIX, PIPE_MTE1, event_0);  // for next iter
-  }
-  wait_flag(PIPE_FIX, PIPE_MTE1, event_1);  // only for update Y
-  wait_flag(PIPE_M, PIPE_MTE1, event_1);    // only for update Y
-  wait_flag(PIPE_FIX, PIPE_M, event_1);     // only for update Y
-  wait_flag(PIPE_FIX, PIPE_MTE1, event_0);
-  wait_flag(PIPE_M, PIPE_MTE1, event_0);
-  wait_flag(PIPE_FIX, PIPE_M, event_0);
-
-  // Repeated keys and a near-unit update gate make the diagonal power
-  // series cancel large FP16 intermediates. Correct the 16x16 inverses
-  // with one Newton-Schulz step before the recursive products amplify it.
-  // For A = I + diag_blocks(M), form R = I - X - diag_blocks(M) @ X
-  // in FP32. The negative matrix and both scratch tiles are already local.
-  TMOV(a_l0_tile[0], I_neg_l1_tile);
-  TMOV(b_l0_tile[0], I_neg_l1_tile);
-  TMOV(b_l0_tile[1], X_l1_tile);
-  TMOV(a_l0_tile[1], Zero_l1_tile);
-  set_flag(PIPE_MTE1, PIPE_M, event_0);
-  wait_flag(PIPE_MTE1, PIPE_M, event_0);
-  TMATMUL(c_l0_tile[1], a_l0_tile[0], b_l0_tile[0]);
-  TMATMUL_ACC(c_l0_tile[1], c_l0_tile[1], a_l0_tile[0], b_l0_tile[1]);
-  CopyDiagonalFractalsL1ToL0<InputT, FractalSize, MatrixSize>(M_neg_l1_tile,
-                                                              a_l0_tile[1]);
-  set_flag(PIPE_MTE1, PIPE_M, event_1);
-  wait_flag(PIPE_MTE1, PIPE_M, event_1);
-  TMATMUL_ACC(c_l0_tile[1], c_l0_tile[1], a_l0_tile[1], b_l0_tile[1]);
-  set_flag(PIPE_M, PIPE_FIX, event_0);
-  wait_flag(PIPE_M, PIPE_FIX, event_0);
-  TMOV(Y_l1_tile, c_l0_tile[1]);
-  set_flag(PIPE_FIX, PIPE_MTE1, event_0);
-  wait_flag(PIPE_FIX, PIPE_MTE1, event_0);
-
-  // X <- X + X @ R squares the residual in exact arithmetic. Keep X in
-  // c_l0_tile[0] for the single-fractal case, which skips recursion.
-  TMOV(a_l0_tile[0], X_l1_tile);
-  TMOV(b_l0_tile[0], I_l1_tile);
-  TMOV(b_l0_tile[1], Y_l1_tile);
-  set_flag(PIPE_MTE1, PIPE_M, event_0);
-  wait_flag(PIPE_MTE1, PIPE_M, event_0);
-  TMATMUL(c_l0_tile[0], a_l0_tile[0], b_l0_tile[0]);
-  TMATMUL_ACC(c_l0_tile[0], c_l0_tile[0], a_l0_tile[0], b_l0_tile[1]);
-  set_flag(PIPE_M, PIPE_FIX, event_1);
-  wait_flag(PIPE_M, PIPE_FIX, event_1);
-  TMOV(X_l1_tile, c_l0_tile[0]);
-  set_flag(PIPE_FIX, PIPE_MTE1, event_1);
-  wait_flag(PIPE_FIX, PIPE_MTE1, event_1);
+  invert_diagonal_blocks<FractalSize>(
+      M_neg_l1_tile, I_l1_tile, I_neg_l1_tile, X_l1_tile, Y_l1_tile, event_0);
 
   /*
    * Unrolled recursion part:
