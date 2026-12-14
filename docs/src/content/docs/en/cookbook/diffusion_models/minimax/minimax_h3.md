@@ -378,10 +378,15 @@ this example aligns with the explicit H3 comparison recipe:
 Without a file, defaults are Fn=1, Bn=0, warmup=4, threshold=0.24,
 continuous limit=3, TaylorSeer=false and order=1. Each request may set
 `parameters.enable_cache_dit` and partially override `parameters.cache_dit_params`
-with these same seven keys. Explicit `false` disables caching even when the
-service enables it; `0` and `-1` are preserved. A continuous limit of `0` disables
+with individual fields. Explicit `false` disables caching even when the
+service enables it; `0` and `-1` are preserved. In dynamic mode, a limit of `0` disables
 cache hits, and `-1` removes this limit. Unknown fields are rejected. Cache-DiT 1.5.1 requires Fn >= 1 and Bn >= 0 when enabled; their sum must
 not exceed the number of Transformer blocks.
+
+Set `Fn_compute_blocks=1` and `Bn_compute_blocks=0` in the example to run only the first block on hits.
+For the balanced 50-step schedule, also set `"static_step_mask": "11110000100001000001000001000000100000010000010000"`.
+The mask starts with 1 and sets one bit per step (1 computes, 0 reuses), overriding the dynamic threshold
+and consecutive hit limit. An empty string restores dynamic decisions (default). Both options can affect video and audio quality.
 
 Each request starts with empty residuals, derivatives and step counters. The
 actual scheduler layouts determine the cache step count, including joint
@@ -389,4 +394,4 @@ video/audio timesteps. Cache statistics in each rank's log report the effective
 configuration, computed/cached steps, residual differences and actual block
 calls. TP/SP decisions use the existing xLLM C++ process groups.
 
-Server and workers must use the same build; this integration uses packed input schema 14.
+Server and workers must use the same build.

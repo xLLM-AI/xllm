@@ -63,6 +63,9 @@ class CacheDiTRuntime:
             self._library = cache_dit
         library = self._library
         config = dict(parameters)
+        if mask := config.pop("static_step_mask", ""):
+            config["steps_computation_mask"] = [int(bit) for bit in mask]
+            config["steps_computation_policy"] = "static"
         fn, bn = config["Fn_compute_blocks"], config["Bn_compute_blocks"]
         blocks = len(stack.blocks)
         if fn < 1 or bn < 0 or fn + bn > blocks:
@@ -123,6 +126,8 @@ class CacheDiTRuntime:
                 reason = "cache_hit"
             elif context.is_in_warmup():
                 reason = "warmup"
+            elif config.get("steps_computation_policy") == "static":
+                reason = "static_step_mask"
             elif config["max_continuous_cached_steps"] == 0:
                 reason = "continuous_cache_disabled"
             elif config["residual_diff_threshold"] <= 0:

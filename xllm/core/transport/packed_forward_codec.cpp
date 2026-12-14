@@ -92,7 +92,7 @@ PackedInputDomain packed_input_domain(const ForwardInput& input) {
                                 : PackedInputDomain::LLM;
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
-constexpr uint16_t kPackedInputSchemaVersion = 17;
+constexpr uint16_t kPackedInputSchemaVersion = 18;
 constexpr uint32_t kPackedInputHeaderBytes = 40;
 
 struct RawInputLayoutHeader final {
@@ -840,6 +840,7 @@ inline void write_dit_generation_params(RawInputSerializeContext& context,
              params.cache_dit_params.max_continuous_cached_steps);
   write_data(context.descriptor, params.cache_dit_params.enable_taylorseer);
   write_data(context.descriptor, params.cache_dit_params.taylorseer_order);
+  write_string(context.descriptor, params.cache_dit_params.static_step_mask);
 }
 
 inline void write_dit_forward_input(RawInputSerializeContext& context,
@@ -1768,6 +1769,7 @@ inline void read_dit_generation_params(ReadContext& context,
   read_data(context, params.cache_dit_params.max_continuous_cached_steps);
   read_data(context, params.cache_dit_params.enable_taylorseer);
   read_data(context, params.cache_dit_params.taylorseer_order);
+  read_string(context, params.cache_dit_params.static_step_mask);
 }
 
 inline void clone_tensor_if_defined(torch::Tensor& tensor) {

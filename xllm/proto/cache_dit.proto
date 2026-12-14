@@ -25,4 +25,6 @@ message CacheDiTParams {
   optional int32 max_continuous_cached_steps = 5;
   optional bool enable_taylorseer = 6;
   optional int32 taylorseer_order = 7;
+  // One bit per denoising step. Empty restores dynamic cache decisions.
+  optional string static_step_mask = 8;
 }

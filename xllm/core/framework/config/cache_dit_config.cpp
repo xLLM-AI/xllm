@@ -43,6 +43,9 @@ void CacheDiTConfig::merge_from_proto(const proto::CacheDiTParams& overrides) {
   if (overrides.has_taylorseer_order()) {
     taylorseer_order = overrides.taylorseer_order();
   }
+  if (overrides.has_static_step_mask()) {
+    static_step_mask = overrides.static_step_mask();
+  }
 }
 
 void CacheDiTConfig::to_proto(proto::CacheDiTParams* output) const {
@@ -53,6 +56,7 @@ void CacheDiTConfig::to_proto(proto::CacheDiTParams* output) const {
   output->set_max_continuous_cached_steps(max_continuous_cached_steps);
   output->set_enable_taylorseer(enable_taylorseer);
   output->set_taylorseer_order(taylorseer_order);
+  output->set_static_step_mask(static_step_mask);
 }
 
 std::string CacheDiTConfig::validation_error() const {
@@ -66,6 +70,13 @@ std::string CacheDiTConfig::validation_error() const {
     return "Cache-DiT requires max_continuous_cached_steps >= -1 and "
            "taylorseer_order >= 1";
   }
+  // The first step must populate the residual before it can be reused.
+  if (!static_step_mask.empty() &&
+      (static_step_mask.front() != '1' ||
+       static_step_mask.find_first_not_of("01") != std::string::npos)) {
+    return "Cache-DiT static_step_mask must start with 1 and contain only 0 or "
+           "1";
+  }
   return {};
 }
 
@@ -76,13 +87,15 @@ bool CacheDiTConfig::operator==(const CacheDiTConfig& other) const {
                   residual_diff_threshold,
                   max_continuous_cached_steps,
                   enable_taylorseer,
-                  taylorseer_order) ==
+                  taylorseer_order,
+                  static_step_mask) ==
          std::tie(other.fn_compute_blocks,
                   other.bn_compute_blocks,
                   other.max_warmup_steps,
                   other.residual_diff_threshold,
                   other.max_continuous_cached_steps,
                   other.enable_taylorseer,
-                  other.taylorseer_order);
+                  other.taylorseer_order,
+                  other.static_step_mask);
 }
 }  // namespace xllm
