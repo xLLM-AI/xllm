@@ -23,8 +23,7 @@ limitations under the License.
 namespace xllm {
 
 RustChatTemplate::RustChatTemplate(const TokenizerArgs& args)
-    : use_modality_as_content_type_(args.use_modality_as_content_type()),
-      renderer_(args.chat_template(),
+    : renderer_(args.chat_template(),
                 args.bos_token(),
                 args.eos_token(),
                 args.pad_token()) {}
@@ -52,7 +51,6 @@ std::optional<PromptText> RustChatTemplate::render_prompt(
   MiniJinjaInputs inputs;
   inputs.project(messages, tools, [&](const MMContent& part) {
     project_media_part(part.type,
-                       use_modality_as_content_type_,
                        [&](std::string_view key, std::string_view value) {
                          inputs.string(key, value);
                        });

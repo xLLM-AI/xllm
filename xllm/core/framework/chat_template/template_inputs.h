@@ -39,17 +39,11 @@ struct TemplateInputs {
 
 std::string_view template_modality(const std::string& type);
 
+// Templates may check the modality in "type" or look up the original API key.
 template <typename Write>
-void project_media_part(const std::string& type,
-                        bool use_modality_as_content_type,
-                        Write write) {
+void project_media_part(const std::string& type, Write write) {
   const std::string_view modality = template_modality(type);
-  if (use_modality_as_content_type && !modality.empty()) {
-    write("type", modality);
-    write(modality, "mm place holder");
-    return;
-  }
-  write("type", type);
+  write("type", modality.empty() ? std::string_view(type) : modality);
   if (!modality.empty()) {
     write(modality, "mm place holder");
   }
@@ -57,7 +51,6 @@ void project_media_part(const std::string& type,
 }
 
 TemplateInputs make_template_inputs(const ChatMessages& messages,
-                                    const std::vector<JsonTool>& json_tools,
-                                    bool use_modality_as_content_type = false);
+                                    const std::vector<JsonTool>& json_tools);
 
 }  // namespace xllm

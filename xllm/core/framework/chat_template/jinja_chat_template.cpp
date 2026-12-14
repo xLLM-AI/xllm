@@ -128,8 +128,7 @@ std::string normalize_minja_tests(std::string chat_template) {
 }
 }  // namespace
 
-JinjaChatTemplate::JinjaChatTemplate(const TokenizerArgs& args)
-    : use_modality_as_content_type_(args.use_modality_as_content_type()) {
+JinjaChatTemplate::JinjaChatTemplate(const TokenizerArgs& args) {
   try {
     template_ = std::make_unique<minja::chat_template>(
         normalize_minja_tests(args.chat_template()),
@@ -179,8 +178,7 @@ std::optional<std::string> JinjaChatTemplate::apply(
     const ChatMessages& messages,
     const std::vector<xllm::JsonTool>& json_tools,
     const nlohmann::ordered_json& chat_template_kwargs) const {
-  auto inputs =
-      make_template_inputs(messages, json_tools, use_modality_as_content_type_);
+  auto inputs = make_template_inputs(messages, json_tools);
   return apply_impl(
       std::move(inputs.messages),
       std::move(inputs.tools),

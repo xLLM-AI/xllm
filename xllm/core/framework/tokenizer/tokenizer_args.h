@@ -53,10 +53,6 @@ struct TokenizerArgs {
   // chat template
   PROPERTY(std::string, chat_template);
 
-  // Render "image_url" and "image_embedding" as "image" for templates
-  // that match on the media modality.
-  PROPERTY(bool, use_modality_as_content_type) = false;
-
   // add_bos_token
   PROPERTY(bool, add_bos_token) = false;
 

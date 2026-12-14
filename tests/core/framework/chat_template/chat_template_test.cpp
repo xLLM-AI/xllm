@@ -276,7 +276,7 @@ TEST(RustChatTemplate, ConcurrentRendersPreserveMediaOrderAndIsolateKwargs) {
               {"options", {{"z", i}, {"a", true}}}};
           for (int32_t n = 0; n < 16; ++n) {
             EXPECT_EQ(renderer.apply(messages, {}, kwargs),
-                      R"(Aimage_urlB{"a":true,"z":)" + std::to_string(i) + "}");
+                      R"(AimageB{"a":true,"z":)" + std::to_string(i) + "}");
           }
         }));
   }

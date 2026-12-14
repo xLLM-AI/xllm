@@ -31,8 +31,7 @@ const std::unordered_map<std::string, std::string> kTypeToModality = {
     {"video_embedding", "video"},
     {"audio_embedding", "audio"}};
 
-nlohmann::ordered_json get_mm_content(const MMContentVec& vec,
-                                      bool use_modality_as_content_type) {
+nlohmann::ordered_json get_mm_content(const MMContentVec& vec) {
   nlohmann::ordered_json content_json = nlohmann::json::array();
   content_json.get_ref<nlohmann::ordered_json::array_t&>().reserve(vec.size());
 
@@ -43,7 +42,6 @@ nlohmann::ordered_json get_mm_content(const MMContentVec& vec,
       item_json["text"] = item.text;
     } else {
       project_media_part(item.type,
-                         use_modality_as_content_type,
                          [&](std::string_view key, std::string_view value) {
                            item_json[key] = value;
                          });
@@ -64,8 +62,7 @@ std::string_view template_modality(const std::string& type) {
 }
 
 TemplateInputs make_template_inputs(const ChatMessages& messages,
-                                    const std::vector<JsonTool>& json_tools,
-                                    bool use_modality_as_content_type) {
+                                    const std::vector<JsonTool>& json_tools) {
   // convert the messages to json object
   nlohmann::ordered_json messages_json = nlohmann::json::array();
   messages_json.get_ref<nlohmann::ordered_json::array_t&>().reserve(
@@ -81,8 +78,7 @@ TemplateInputs make_template_inputs(const ChatMessages& messages,
       features.has_string_content = true;
     } else if (std::holds_alternative<MMContentVec>(message.content)) {
       message_json["content"] =
-          get_mm_content(std::get<MMContentVec>(message.content),
-                         use_modality_as_content_type);
+          get_mm_content(std::get<MMContentVec>(message.content));
     }
 
     if (message.tool_call_id.has_value()) {
