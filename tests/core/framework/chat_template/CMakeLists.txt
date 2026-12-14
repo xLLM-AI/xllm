@@ -9,6 +9,7 @@ cc_test (
   DEPS
     :config
     :chat_template_factory
+    :glm53_chat_template
     :rust_chat_template
     :jinja_chat_template
     :deepseek_v32_cpp_template

@@ -21,6 +21,7 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "core/framework/chat_template/glm53_chat_template.h"
 #include "core/framework/chat_template/rust_chat_template.h"
 #include "core/framework/config/model_config.h"
 #include "framework/chat_template/chat_template_factory.h"
@@ -102,6 +103,52 @@ TEST(ChatTemplateFactory, NonDeepseekModelUsesJinjaWhenFlagEnabled) {
   EXPECT_NE(dynamic_cast<JinjaChatTemplate*>(impl.get()), nullptr);
   EXPECT_EQ(dynamic_cast<DeepseekV32CppTemplate*>(impl.get()), nullptr);
   EXPECT_EQ(dynamic_cast<DeepseekV4CppTemplate*>(impl.get()), nullptr);
+}
+
+TEST(ChatTemplateFactory, Glm53SelectsNativeForTheCheckpointTemplate) {
+  ScopedChatTemplateConfig flags(/*enabled=*/true, /*use_minijinja=*/true);
+  auto& config = ModelConfig::get_instance();
+  config.normalize_cpp_chat_template("glm_moe_dsa");
+  TokenizerArgs args;
+  args.chat_template(
+      "[gMASK]<sop>{% set effective_reasoning_effort = 'high' %}"
+      "{% macro is_list_of_outputs(m) %}{% endmacro %}");
+  const auto native = ChatTemplateFactory::create(args, "glm_moe_dsa");
+  EXPECT_NE(dynamic_cast<Glm53ChatTemplate*>(native.get()), nullptr);
+  EXPECT_EQ(native->apply({{"user", "Q"}}),
+            "[gMASK]<sop><|system|>Reasoning Effort: "
+            "Max<|user|>Q<|assistant|><think>");
+
+  config.use_cpp_chat_template(false);
+  const auto fallback = ChatTemplateFactory::create(args, "glm_moe_dsa");
+  EXPECT_EQ(fallback->apply({}), "[gMASK]<sop>");
+}
+
+TEST(ChatTemplateFactory, EarlierGlmCheckpointsKeepTheirTemplate) {
+  for (const bool use_minijinja : {false, true}) {
+    ScopedChatTemplateConfig flags(/*enabled=*/true, use_minijinja);
+    ModelConfig::get_instance().normalize_cpp_chat_template("glm_moe_dsa");
+    TokenizerArgs args;
+    args.chat_template(
+        "[gMASK]<sop>{% set effective_reasoning_effort = 'high' %}"
+        "{{ effective_reasoning_effort }}");
+    const auto legacy = ChatTemplateFactory::create(args, "glm_moe_dsa");
+    EXPECT_EQ(legacy->apply({{"user", "Q"}}), "[gMASK]<sop>high");
+  }
+}
+
+TEST(ChatTemplateFactory, Glm53FlashSelectsNativeByModelType) {
+  ScopedChatTemplateConfig flags(/*enabled=*/true);
+  const ChatMessages messages = {
+      {"user", MMContentVec{{"image_url", ImageURL{}}}}};
+  for (const char* type : {"glm5_next", "glm5_3_flash", "glm5_next_text"}) {
+    ModelConfig::get_instance().normalize_cpp_chat_template(type);
+    const auto impl = ChatTemplateFactory::create(TokenizerArgs{}, type);
+    EXPECT_EQ(
+        impl->apply(messages),
+        "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>"
+        "<|begin_of_image|><|image|><|end_of_image|><|assistant|><think>");
+  }
 }
 
 TEST(ChatTemplateFactory, MiniJinjaRendersGlmToolsAndReasoning) {

@@ -19,6 +19,7 @@ limitations under the License.
 
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
+#include "core/framework/model/model_type.h"
 
 DEFINE_string(model_id, "", "hf model name.");
 
@@ -133,7 +134,8 @@ namespace {
 
 bool is_cpp_chat_template_supported_model(const std::string& model_type) {
   return model_type == "deepseek_v32" || model_type == "deepseek_v4" ||
-         model_type == "deepseek_v41";
+         model_type == "deepseek_v41" || model_type == "glm_moe_dsa" ||
+         is_glm5_next_target_model_type(model_type);
 }
 
 }  // namespace
