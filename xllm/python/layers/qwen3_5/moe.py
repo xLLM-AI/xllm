@@ -33,6 +33,8 @@ from xllm.python.model_loader import (
 class Qwen3_5SparseMoEBlockBase(nn.Module, ABC):
     """Backend-neutral Qwen3.5 sparse-MoE orchestration."""
 
+    shared_expert_cls: type[GatedMLP] = GatedMLP
+
     def __init__(
         self,
         cfg: Qwen3_5MoEConfig,
@@ -43,7 +45,7 @@ class Qwen3_5SparseMoEBlockBase(nn.Module, ABC):
         self.fuse_reductions = (
             cfg.dp_size == 1 and cfg.ep_size == 1 and cfg.tp_size == cfg.moe_tp_size and cfg.tp_size > 1
         )
-        self.shared_expert = GatedMLP(
+        self.shared_expert = self.shared_expert_cls(
             cfg.hidden_size,
             cfg.shared_expert_intermediate_size,
             cfg.tp_size,

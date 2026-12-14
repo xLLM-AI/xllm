@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 import torch_npu
 from xllm_kernel.ops.gemm import grouped_matmul, grouped_matmul_out, has_grouped_matmul_out, pack_fractal_nz
@@ -401,6 +403,36 @@ def grouped_moe_bf16(
     swiglu_limit: float = 0.0,
     router_weight_before_down: bool = False,
 ) -> torch.Tensor:
+    return grouped_moe_bf16_staged(
+        hidden_states,
+        topk_weights,
+        topk_ids,
+        w13,
+        w2,
+        num_total_experts,
+        start_expert_id,
+        num_experts_per_rank,
+        swiglu_limit,
+        router_weight_before_down,
+    )
+
+
+def grouped_moe_bf16_staged(
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    num_total_experts: int,
+    start_expert_id: int,
+    num_experts_per_rank: int,
+    swiglu_limit: float = 0.0,
+    router_weight_before_down: bool = False,
+    *,
+    fuse_ep_combine: bool = False,
+    before_gmm2: Callable[[], None] | None = None,
+    before_combine: Callable[[], None] | None = None,
+) -> torch.Tensor:
     if router_weight_before_down and hidden_states.shape[0] == 0:
         return torch.empty_like(hidden_states, dtype=torch.float32)
     active_expert_range = [start_expert_id, start_expert_id + num_experts_per_rank]
@@ -454,6 +486,8 @@ def grouped_moe_bf16(
         from xllm.python import kernels as _kernels
 
         activated = _kernels.silu_and_mul(gate_up)
+    if before_gmm2 is not None:
+        before_gmm2()
     expert_output = _group_gemm(
         x=activated,
         weight=w2,
@@ -465,6 +499,20 @@ def grouped_moe_bf16(
         group_list_type=1,
         output_dtype=hidden_states.dtype,
     )
+    if before_combine is not None:
+        before_combine()
+    if fuse_ep_combine and num_experts_per_rank < num_total_experts and not router_weight_before_down:
+        # Drop-pad mode 3 reads row offsets directly and skips foreign routes.
+        return torch_npu.npu_moe_finalize_routing(
+            expert_output.view(topk_ids.shape[1], *hidden_states.shape),
+            None,
+            None,
+            None,
+            topk_weights,
+            expanded_row_idx,
+            None,
+            drop_pad_mode=3,
+        )
     if router_weight_before_down:
         # Grouped GEMM leaves padding uninitialized; clear it before unpermute to avoid NaNs.
         valid = torch.arange(expert_output.shape[0], device=expert_output.device) < group_list.sum()
@@ -928,6 +976,15 @@ def moe_fused_topk(
         topk,
         renormalize,
     )
+
+
+def moe_fused_topk_v2(gating_output: torch.Tensor, topk: int, renormalize: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute softmax, top-k and optional renormalization in one launch."""
+    op = getattr(torch_npu, "npu_moe_gating_top_k_softmax_v2", None)
+    if op is None:
+        return moe_gating_top_k_softmax(gating_output, topk, renormalize)
+    weights, indices, _ = op(gating_output, k=topk, finished=None, renorm=int(renormalize), output_softmax=False)
+    return weights, indices
 
 
 def cutlass_fused_moe(

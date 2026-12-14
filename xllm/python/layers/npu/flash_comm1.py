@@ -19,8 +19,8 @@ from __future__ import annotations
 import torch
 
 from xllm.python.layers.flash_comm1 import get_flash_comm1_context
-from xllm.python.layers.gated_mlp import GatedMLP
 from xllm.python.layers.linear import RowParallelLinear
+from xllm.python.layers.npu.gated_mlp import NpuGatedMLP
 
 
 class FlashComm1RowParallelLinear(RowParallelLinear):
@@ -50,7 +50,7 @@ class FlashComm1RowParallelLinear(RowParallelLinear):
         return output if self.bias is None else output + self.bias
 
 
-class FlashComm1GatedMLP(GatedMLP):
+class FlashComm1GatedMLP(NpuGatedMLP):
     row_parallel_cls = FlashComm1RowParallelLinear
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:

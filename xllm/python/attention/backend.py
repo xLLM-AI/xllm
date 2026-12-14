@@ -771,6 +771,8 @@ class AttentionMetadata(ExecutionMetadataSource, Protocol):
 
 def resolve_linear_state_io_indices(
     metadata: ExecutionMetadataSource,
+    *,
+    supports_distinct_slots: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Resolve linear-state read and live/write slots for one forward."""
     write_indices = getattr(metadata, "linear_state_write_indices", None)
@@ -787,7 +789,7 @@ def resolve_linear_state_io_indices(
             f"read={tuple(read_indices.shape)}, write={tuple(write_indices.shape)}"
         )
     is_prefill = metadata.is_prefill or metadata.is_chunked_prefill
-    if not is_prefill:
+    if not is_prefill and not supports_distinct_slots:
         if not torch.equal(read_indices, write_indices):
             raise RuntimeError("linear-state read/write separation is only supported when extending the prefix")
         # Canonicalize equal metadata to one object. Hot-path state users can

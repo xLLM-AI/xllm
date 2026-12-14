@@ -238,7 +238,9 @@ class Qwen3_5GdnMetadataBuilder:
         device = input_batch.input_ids.device
         if device != self._device:
             raise ValueError("Qwen3.5 GDN input and state caches must use one device")
-        read_indices, write_indices = resolve_linear_state_io_indices(metadata)
+        read_indices, write_indices = resolve_linear_state_io_indices(
+            metadata, supports_distinct_slots=self._checkpoint_stride == 1
+        )
         if read_indices is None or write_indices is None:
             raise RuntimeError("Qwen3.5 GDN requires read/write state indices")
         if read_indices.dim() != 1 or write_indices.shape != read_indices.shape:

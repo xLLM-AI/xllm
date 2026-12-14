@@ -179,15 +179,20 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   linear_state_indices_ = params.embedding.linear_state_indices;
   num_accepted_tokens_ = params.num_accepted_tokens;
   num_accepted_tokens_host_values_ = params.num_accepted_tokens_host;
-  if (!params.embedding.linear_state_read_ids.empty() &&
-      forward_type.no_decode()) {
+  const auto& read_indices = params.embedding.linear_state_read_indices;
+  bool pass_read_indices = forward_type.no_decode();
+#if defined(USE_NPU)
+  pass_read_indices |=
+      read_indices.defined() && !read_indices.is_same(linear_state_indices_);
+#endif
+  if (!params.embedding.linear_state_read_ids.empty() && pass_read_indices) {
     CHECK(linear_state_indices_.defined());
     CHECK_EQ(params.embedding.linear_state_read_ids.size(),
              params.embedding.linear_state_ids.size());
     CHECK_EQ(params.embedding.linear_state_read_ids.size(),
              static_cast<size_t>(linear_state_indices_.numel()))
         << "linear-state read ids must align with Python metadata rows";
-    linear_state_read_indices_ = params.embedding.linear_state_read_indices;
+    linear_state_read_indices_ = read_indices;
     if (!linear_state_read_indices_.defined()) {
       materialize_linear_state_indices(params.embedding,
                                        linear_state_indices_.device());

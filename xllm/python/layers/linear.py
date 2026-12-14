@@ -129,7 +129,10 @@ class RowParallelLinear(nn.Module):
         return torch.nn.functional.linear(x, self.weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = self._forward_matmul(x)
+        return self.forward_reduce(self._forward_matmul(x))
+
+    def forward_reduce(self, out: torch.Tensor) -> torch.Tensor:
+        """Finish a local matmul with TP reduction and bias."""
         if self.tp_size > 1 and self.reduce_results:
             distributed.tp_all_reduce(out)
         if self.bias is not None:

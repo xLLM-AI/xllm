@@ -387,3 +387,13 @@ class Qwen3_5ForCausalLM(PyModelBase):
             tie_word_embeddings=self.cfg.tie_word_embeddings,
             embed_fallback=True,
         )
+        weight = self.lm_head.weight
+        if weight.device.type not in ("npu", "privateuseone") or weight.dtype != torch.bfloat16:
+            return
+        from xllm.python.kernels_npu.weight_layout import prepare_bf16_weight_nz
+        from xllm.python.layers.npu.qwen3_5.decoder_layer import NpuQwen3_5DecoderLayer
+
+        weight.data = prepare_bf16_weight_nz(weight.data)
+        for layer in self.model.layers:
+            if isinstance(layer, NpuQwen3_5DecoderLayer):
+                layer.prepare_weights_nz(pack_row_parallel=not self.cfg.enable_flashcomm1)

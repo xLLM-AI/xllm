@@ -20,6 +20,7 @@ import torch
 from xllm_kernel.ops.positional_encoding import prepare_split_qkv_rmsnorm_mrope
 
 from xllm.python import kernels
+from xllm.python.kernels_npu.weight_layout import prepare_bf16_weight_nz
 from xllm.python.layers.flash_comm1 import get_flash_comm1_context
 from xllm.python.layers.npu.flash_comm1 import FlashComm1RowParallelLinear
 from xllm.python.layers.npu.layernorm import NpuGemmaRMSNorm
@@ -97,6 +98,11 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
             self.q_norm.weight.add_(1.0)
             self.k_norm.weight.add_(1.0)
         self._weights_reordered = True
+
+    def prepare_weights_nz(self, *, pack_output: bool) -> None:
+        self.qkv_proj.weight.data = prepare_bf16_weight_nz(self.qkv_proj.weight.data)
+        if pack_output:
+            self.o_proj.weight.data = prepare_bf16_weight_nz(self.o_proj.weight.data)
 
     def forward(
         self,

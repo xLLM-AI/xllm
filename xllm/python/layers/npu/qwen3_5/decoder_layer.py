@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 from xllm.python.layers.npu.flash_comm1 import FlashComm1GatedMLP
 from xllm.python.layers.npu.layernorm import NpuGemmaRMSNorm
 from xllm.python.layers.npu.qwen3_5.attention import NpuQwen3_5Attention
@@ -30,3 +32,11 @@ class NpuQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
     sparse_moe_cls = NpuQwen3_5SparseMoEBlock
     normalization_cls = NpuGemmaRMSNorm
     dense_mlp_cls = FlashComm1GatedMLP
+
+    def prepare_weights_nz(self, *, pack_row_parallel: bool) -> None:
+        if self.layer_type == "full_attention":
+            cast(NpuQwen3_5Attention, self.self_attn).prepare_weights_nz(pack_output=pack_row_parallel)
+        if isinstance(self.mlp, NpuQwen3_5SparseMoEBlock):
+            self.mlp.prepare_weights_nz()
+        else:
+            cast(FlashComm1GatedMLP, self.mlp).prepare_weights_nz(pack_down=pack_row_parallel)

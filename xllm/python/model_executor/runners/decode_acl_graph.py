@@ -583,6 +583,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
             mtp_topk_indices,
             token_capacity_bucket=decode_metadata.token_capacity_bucket,
         )
+        if getattr(preparation.metadata, "linear_state_read_indices", None) is not None:
+            # Prefix restores can give GDN separate read and live slots.
+            graph_key = (*graph_key, "distinct_linear_slots")
         if preparation.page_capacity:
             graph_key = (*graph_key, preparation.page_capacity)
         return self._synchronize_dp_graph_key(graph_key, input_ids)
@@ -921,6 +924,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
             # initialized; the request metadata and live state stay untouched.
             self._initialize_linear_graph_scratch()
             entry.static_metadata.linear_state_indices.zero_()
+            if entry.static_metadata.linear_state_read_indices is not None:
+                entry.static_metadata.linear_state_read_indices.zero_()
             accepted = entry.static_metadata.num_accepted_tokens
             if accepted is not None:
                 accepted.fill_(1)
@@ -1084,6 +1089,11 @@ class DecodeAclGraphRunner(AclGraphRunner):
                     dtype=torch.int32,
                 )
                 if not uses_request_page_layout
+                else None
+            ),
+            linear_state_read_indices=(
+                allocate("linear_state_read_indices", (padded_num_kv_sequences,), dtype=torch.int32)
+                if not uses_request_page_layout and getattr(metadata, "linear_state_read_indices", None) is not None
                 else None
             ),
             num_accepted_tokens=(
@@ -1262,6 +1272,11 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 if linear_state_indices is not None:
                     state_indices_buffer[:num_requests].copy_(linear_state_indices)
                 state_indices_buffer[num_requests:].zero_()
+                read_buffer = static_metadata.linear_state_read_indices
+                if read_buffer is not None:
+                    source = cast("torch.Tensor", metadata.linear_state_read_indices)
+                    read_buffer[:num_requests].copy_(source)
+                    read_buffer[num_requests:].zero_()
         if kv_seq_lens_host_values is not None:
             static_kv_seq_lens = cast("list[int]", static_metadata.kv_seq_lens_host_values)
             static_kv_seq_lens[:num_requests] = kv_seq_lens_host_values

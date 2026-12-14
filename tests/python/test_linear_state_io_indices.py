@@ -121,6 +121,18 @@ def test_read_and_write_indices_must_have_matching_shapes() -> None:
         _resolve_linear_state_io_indices(_metadata(write_indices, read_indices, is_prefill=True))
 
 
+def test_separate_gdn_decode_slots_are_preserved() -> None:
+    from xllm.python.attention.backend import resolve_linear_state_io_indices
+
+    read = torch.tensor([2, 5], dtype=torch.int32)
+    write = torch.tensor([3, 7], dtype=torch.int32)
+    actual_read, actual_write = resolve_linear_state_io_indices(
+        _metadata(write, read, is_prefill=False), supports_distinct_slots=True
+    )
+    assert actual_read is read
+    assert actual_write is write
+
+
 def test_read_indices_require_write_indices() -> None:
     read_indices = torch.tensor([2], dtype=torch.int32)
 

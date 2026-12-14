@@ -676,16 +676,33 @@ void WorkerImpl::prepare_linear_state_cache(ModelParams& params) {
   const ModelArgs& args = context_.get_model_args();
   const bool is_python_model =
       ModelConfig::is_python_model_impl(context_.get_model_impl());
+  const bool qwen_target = is_qwen3_5_target_model_type(args.model_type());
+  const bool extends_prefix = params.meta.batch_forward_type.no_decode();
+  const bool distinct_qwen_slots =
+      qwen_target &&
+      (extends_prefix || options_.num_speculative_tokens() == 0) &&
+      !params.embedding.linear_state_read_ids.empty() &&
+      params.embedding.linear_state_ids !=
+          params.embedding.linear_state_read_ids;
   reads_distinct_state =
-      (is_python_model && is_glm5_next_target_model_type(args.model_type()) &&
-       params.meta.batch_forward_type.no_decode()) ||
-      (!is_python_model && is_qwen3_5_target_model_type(args.model_type()));
+      (is_python_model &&
+       ((is_glm5_next_target_model_type(args.model_type()) && extends_prefix) ||
+        distinct_qwen_slots)) ||
+      (!is_python_model && qwen_target);
 #endif
   restore_linear_state_slots(kv_caches_,
                              params.embedding.linear_state_ids,
                              params.embedding.linear_state_read_ids,
                              params.linear_state_validity_mask,
                              reads_distinct_state);
+#if defined(USE_NPU)
+  if (!reads_distinct_state &&
+      params.embedding.linear_state_indices.defined()) {
+    // Restore populated the live slot. Keep read ids for cache bookkeeping.
+    params.embedding.linear_state_read_indices =
+        params.embedding.linear_state_indices;
+  }
+#endif
 #endif
 }
 
