@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "common/macros.h"
 #include "common/metrics.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/model/model_params.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/kv_cache/storage/kv_cache.h"
@@ -63,10 +64,16 @@ bool VLMWorkerImpl::init_model(ModelContext& context) {
                                           ? context.get_model_impl()
                                           : context.get_extension_impl();
   // A model type may register both a text decoder and a vision wrapper.
-  const bool text_model = ModelRegistry::get_causalvlm_factory(
-                              canonical_model_registration_name(model_type),
-                              implementation) == nullptr &&
-                          ModelRegistry::get_model_backend(model_type) == "llm";
+  const std::string canonical_name =
+      canonical_model_registration_name(model_type);
+  const bool has_vlm_impl =
+      ModelRegistry::get_causalvlm_factory(canonical_name, implementation) !=
+          nullptr ||
+      (ModelConfig::is_python_model_impl(implementation) &&
+       ModelRegistry::get_multimodal_processor_factory(canonical_name) !=
+           nullptr);
+  const bool text_model =
+      !has_vlm_impl && ModelRegistry::get_model_backend(model_type) == "llm";
   model_ = text_model ? create_llm_model(context) : create_vlm_model(context);
   CHECK(model_ != nullptr) << "Failed to create model.";
   if (options_.eplb_worker_config().enabled) {

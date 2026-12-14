@@ -103,7 +103,9 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
 #if defined(USE_NPU)
   const auto& kernel_config = KernelConfig::get_instance();
   const bool enable_glm_mega_moe =
-      kernel_config.enable_mega_moe() && model_type == "glm_moe_dsa" &&
+      kernel_config.enable_mega_moe() &&
+      (model_type == "glm_moe_dsa" ||
+       is_glm5_next_target_model_type(model_type)) &&
       ep_size > 1 && EPLBConfig::get_instance().expert_parallel_degree() == 2 &&
       !eplb_config.enabled;
   const bool enable_qwen3_5_mega_moe =

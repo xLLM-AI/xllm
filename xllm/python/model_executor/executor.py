@@ -329,7 +329,14 @@ class ModelExecutor:
                 dp_size,
                 dp_rank,
                 num_decode_tokens_per_req=int(config.get("num_decode_tokens_per_req", 1)),
-                enable_mega_moe_token_mask=bool(config.get("enable_mega_moe", False)),
+                enable_mega_moe_token_mask=bool(
+                    config.get("enable_mega_moe", False)
+                    and not (
+                        config.get("model_type") in ("glm5_next", "glm5_next_text")
+                        and int(config.get("expert_parallel_degree", 0)) == 2
+                        and int(config.get("ep_size", 1)) > 1
+                    )
+                ),
                 enable_graph_mode_decode_no_padding=bool(config.get("enable_graph_mode_decode_no_padding", False)),
                 kv_capacity_mode=config.get("kv_capacity_mode"),
             )

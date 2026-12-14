@@ -612,7 +612,17 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
         if text_cfg_dict is not config:
             text_config = {
                 **text_cfg_dict,
-                **{key: config[key] for key in ("enable_mega_moe", "enable_fused_mc2") if key in config},
+                **{
+                    key: config[key]
+                    for key in (
+                        "enable_mega_moe",
+                        "mega_moe_context",
+                        "mega_moe_ccl_buffer_size",
+                        "mega_moe_num_max_tokens_per_rank",
+                        "enable_fused_mc2",
+                    )
+                    if key in config
+                },
                 "dtype": (
                     config.get("dtype")
                     or config.get("torch_dtype")

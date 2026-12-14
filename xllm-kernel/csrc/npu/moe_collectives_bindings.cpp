@@ -12,7 +12,8 @@ TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
       "topk_weights, Tensor[] weight1, Tensor[] weight2, Tensor[] "
       "weight_scales1, Tensor[] weight_scales2, int moe_expert_num, int "
       "ep_world_size, int ccl_buffer_size, int num_max_tokens_per_rank, "
-      "Tensor? x_active_mask=None) -> (Tensor, Tensor)");
+      "Tensor? x_active_mask=None, float swiglu_limit=0.0) -> (Tensor, "
+      "Tensor)");
   m.def("npu_all_reduce(Tensor(a!) x, int comm) -> ()");
   m.def("npu_all_gather(Tensor input, Tensor(a!) output, int comm) -> ()");
   m.def("npu_reduce_scatter(Tensor input, Tensor(a!) output, int comm) -> ()");

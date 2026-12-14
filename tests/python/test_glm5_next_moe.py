@@ -73,8 +73,29 @@ def _config(**overrides: object) -> glm5_next.Glm5NextConfig:
         ({"tp_size": 4, "ep_size": 2, "moe_tp_size": 1}, "must equal"),
         ({"expert_parallel_degree": 2}, "requires EP > 1"),
         ({"expert_parallel_degree": 3}, "must be 0, 1 or 2"),
-        ({"enable_mega_moe": True}, "does not support enable_mega_moe"),
-        ({"enable_fused_mc2": True}, "does not support enable_fused_mc2"),
+        ({"enable_mega_moe": True}, "requires expert_parallel_degree == 2"),
+        (
+            {
+                "ep_size": 2,
+                "tp_size": 2,
+                "moe_tp_size": 1,
+                "expert_parallel_degree": 2,
+                "enable_mega_moe": True,
+            },
+            "positive communication buffer size",
+        ),
+        (
+            {
+                "ep_size": 2,
+                "tp_size": 2,
+                "moe_tp_size": 1,
+                "expert_parallel_degree": 2,
+                "enable_mega_moe": True,
+                "mega_moe_ccl_buffer_size": 64,
+                "mega_moe_num_max_tokens_per_rank": 16,
+            },
+            "runtime communication context tensor",
+        ),
     ],
 )
 def test_invalid_parallel_config(overrides: dict[str, object], message: str) -> None:
@@ -675,3 +696,72 @@ def test_router_loading_preserves_fp32_weights_and_bias_after_model_cast(
     pointers = (module.gate.weight.data_ptr(), module.e_score_correction_bias.data_ptr())
     model._load_mlp(loader, prefix, 0)
     assert pointers == (module.gate.weight.data_ptr(), module.e_score_correction_bias.data_ptr())
+
+
+def test_native_fused_mc2_is_ignored_in_glm_config() -> None:
+    cfg = _config(ep_size=2, tp_size=2, moe_tp_size=1, expert_parallel_degree=2, enable_fused_mc2=True)
+    assert cfg.enable_fused_mc2 is True
+
+
+def test_eplv2_comm_policy_selects_megamoe_and_caps_graph_tokens() -> None:
+    from xllm.python.layers.moe_parallel import Eplv2CommPolicy
+
+    policy = Eplv2CommPolicy.from_geometry(4096, 8, 4, 2, buffer_mb=64, mega_moe_capacity=32)
+    assert policy.graph_token_limit == 32
+    assert policy.select(16, graph=True) == "megamoe"
+    assert policy.select(32, graph=True) == "megamoe"
+    assert policy.select(33, graph=False) == "alltoall"
+    with pytest.raises(ValueError, match="MegaMoE capacity"):
+        policy.select(33, graph=True)
+
+
+def test_glm5_next_moe_megamoe_dispatches_with_swiglu_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python.layers.moe_parallel import Eplv2CommPolicy, TokenParallelLayout
+
+    context = torch.zeros(4, dtype=torch.int32)
+    cfg = _config(
+        ep_size=2,
+        tp_size=2,
+        moe_tp_size=1,
+        expert_parallel_degree=2,
+        enable_mega_moe=True,
+        mega_moe_context=context,
+        mega_moe_ccl_buffer_size=128,
+        mega_moe_num_max_tokens_per_rank=8,
+        swiglu_limit=10.0,
+        dtype="bfloat16",
+    )
+    policy = Eplv2CommPolicy.from_geometry(
+        cfg.hidden_size, cfg.n_routed_experts, cfg.ep_size, cfg.num_experts_per_tok, 200, mega_moe_capacity=8
+    )
+    moe = glm5_next.Glm5NextMoE(cfg, torch.device("cpu"), comm_policy=policy)
+    moe.use_w8a8 = True
+    moe.experts_w13 = torch.zeros(
+        moe.num_local_experts, cfg.hidden_size, 2 * cfg.moe_intermediate_size, dtype=torch.int8
+    )
+    moe.experts_w2 = torch.zeros(moe.num_local_experts, cfg.moe_intermediate_size, cfg.hidden_size, dtype=torch.int8)
+    moe.mega_moe_w13_scale = torch.ones(moe.num_local_experts, 2 * cfg.moe_intermediate_size, dtype=torch.int64)
+    moe.mega_moe_w2_scale = torch.ones(moe.num_local_experts, cfg.hidden_size, dtype=torch.int64)
+
+    captured: dict[str, object] = {}
+
+    def fake_gate(logits, bias, topk, topk_group, n_group, norm, routed_scaling_factor=1.0):
+        n = logits.shape[0]
+        return torch.ones((n, topk), dtype=torch.float32), torch.zeros((n, topk), dtype=torch.int32)
+
+    def fake_mega_moe(ctx, hidden, ids, weights, w13, w2, s13, s2, nexp, ep, ccl_buf, max_tok, **kwargs):
+        captured["swiglu_limit"] = kwargs["swiglu_limit"]
+        captured["mask"] = kwargs["x_active_mask"]
+        captured["shape"] = tuple(hidden.shape)
+        return torch.full_like(hidden, 3.0)
+
+    monkeypatch.setattr(glm5_next.kernels, "moe_gate_routing", fake_gate)
+    monkeypatch.setattr(glm5_next.kernels, "mega_moe", fake_mega_moe)
+
+    hidden = torch.ones((2, cfg.hidden_size), dtype=torch.bfloat16)
+    layout = TokenParallelLayout(num_tokens=4, tp_size=2, tp_rank=0, routed_backend="megamoe", dispatch_rows=4)
+    mask = torch.tensor([True, True])
+    out = moe._run_routed_sp(hidden, layout, mask)
+    assert out.shape == hidden.shape
+    assert captured["swiglu_limit"] == 10.0
+    assert captured["shape"] == (4, cfg.hidden_size)

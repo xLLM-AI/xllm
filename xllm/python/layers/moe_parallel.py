@@ -111,6 +111,17 @@ class Eplv2CommPolicy:
 
     mc2_capacity: int
     mode: str = "auto"
+    mega_moe_capacity: int = 0
+
+    @property
+    def _routed_backend(self) -> str:
+        return "megamoe" if self.mega_moe_capacity > 0 else "mc2"
+
+    @property
+    def graph_token_limit(self) -> int:
+        if self.mode == "alltoall":
+            return 0
+        return self.mega_moe_capacity if self.mega_moe_capacity > 0 else self.mc2_capacity
 
     @classmethod
     def from_geometry(
@@ -122,9 +133,13 @@ class Eplv2CommPolicy:
         buffer_mb: int,
         token_limit: int = 512,
         mode: str = "auto",
+        *,
+        mega_moe_capacity: int = 0,
     ) -> Eplv2CommPolicy:
         if mode not in ("auto", "mc2", "alltoall"):
             raise ValueError("EPLv2 communication mode must be auto, mc2 or alltoall")
+        if mega_moe_capacity < 0:
+            raise ValueError("EPLv2 MegaMoE capacity must be nonnegative")
         if buffer_mb <= 0 or not 0 < token_limit <= 512:
             raise ValueError("EPLv2 requires positive HCCL buffer MB and a MC2 token limit in [1, 512]")
         if ep_size <= 1 or num_experts <= 0 or num_experts % ep_size or not 0 < topk <= num_experts:
@@ -140,17 +155,21 @@ class Eplv2CommPolicy:
         capacity = min(token_limit, buffer_mb * 1024 * 1024 // row_bytes)
         if not 1024 <= hidden_size <= 8192 or topk > 16:
             capacity = 0
-        return cls(capacity, mode)
+        return cls(capacity, mode, mega_moe_capacity)
 
     def select(self, source_rows: int, *, graph: bool = False) -> str:
         if source_rows <= 0:
             raise ValueError("EPLv2 source rows must include at least one padded row")
-        eligible = source_rows <= self.mc2_capacity
+        limit = self.graph_token_limit
+        eligible = source_rows <= limit
         if self.mode == "mc2" and not eligible:
-            raise ValueError(f"EPLv2 MC2 source rows {source_rows} exceed capacity {self.mc2_capacity}")
-        backend = "mc2" if self.mode != "alltoall" and eligible else "alltoall"
-        if graph and backend != "mc2":
-            raise ValueError("EPLv2 All-to-AllV requires eager execution; Graph rows must fit MC2 capacity")
+            raise ValueError(f"EPLv2 MC2 source rows {source_rows} exceed capacity {limit}")
+        backend = self._routed_backend if self.mode != "alltoall" and eligible else "alltoall"
+        if graph and backend == "alltoall":
+            capacity_name = "MegaMoE" if self._routed_backend == "megamoe" else "MC2"
+            raise ValueError(
+                f"EPLv2 All-to-AllV requires eager execution; Graph rows must fit {capacity_name} capacity"
+            )
         return backend
 
 

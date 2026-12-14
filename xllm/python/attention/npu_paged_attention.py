@@ -1626,7 +1626,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             1,
             "TND",
             "PA_BSND",
-            torch.empty_like(q_latent),
+            torch.empty_like(q_latent, memory_format=torch.contiguous_format),
         )  # [T, H, kv_lora]
 
     def _mla_block_fia_v2(

@@ -21,7 +21,8 @@ inline std::tuple<torch::Tensor, torch::Tensor> mega_moe(
     int64_t ep_world_size,
     int64_t ccl_buffer_size,
     int64_t num_max_tokens_per_rank,
-    const std::optional<torch::Tensor>& x_active_mask) {
+    const std::optional<torch::Tensor>& x_active_mask,
+    double swiglu_limit = 0.0) {
   CHECK_EQ(weight_scales1.empty(), weight_scales2.empty())
       << "MegaMoe weight scales must be provided for both projections or "
          "neither.";
@@ -50,7 +51,9 @@ inline std::tuple<torch::Tensor, torch::Tensor> mega_moe(
       /*comm_alg=*/"",
       num_max_tokens_per_rank,
       /*activation=*/"swiglu",
-      /*activation_clamp=*/std::numeric_limits<float>::max(),
+      /*activation_clamp=*/swiglu_limit > 0.0
+          ? static_cast<float>(swiglu_limit)
+          : std::numeric_limits<float>::max(),
       use_w8a8 ? xllm::kernel::npu::kMegaMoeDtypeInt8
                : xllm::kernel::npu::kMegaMoeDtypeUndefined);
 }

@@ -386,6 +386,7 @@ def mega_moe(
     ccl_buffer_size: int,
     num_max_tokens_per_rank: int,
     x_active_mask: torch.Tensor | None = None,
+    swiglu_limit: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return fused EP outputs and local counts. CANN may mark masked entries in topk_ids."""
     return _MEGA_MOE.get_prepared().function(
@@ -402,4 +403,5 @@ def mega_moe(
         ccl_buffer_size,
         num_max_tokens_per_rank,
         x_active_mask,
+        float(swiglu_limit),
     )
