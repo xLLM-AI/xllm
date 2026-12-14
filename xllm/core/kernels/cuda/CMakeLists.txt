@@ -1,6 +1,5 @@
 include(cc_library)
 
-# CUTLASS headers are provided by root CMakeLists.txt via submodule (third_party/cutlass)
 include_directories(${CMAKE_CURRENT_LIST_DIR})
 
 #
