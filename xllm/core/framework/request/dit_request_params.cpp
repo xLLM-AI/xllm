@@ -614,6 +614,16 @@ bool DiTRequestParams::verify_params(
     return false;
   }
 
+  const std::string& mask = generation_params.cache_dit_params.static_step_mask;
+  if (generation_params.enable_cache_dit && !mask.empty() &&
+      mask.size() !=
+          static_cast<size_t>(generation_params.num_inference_steps)) {
+    CALLBACK_WITH_ERROR(
+        StatusCode::INVALID_ARGUMENT,
+        "Cache-DiT static_step_mask must have one bit per inference step.");
+    return false;
+  }
+
   if (generation_params.num_images_per_prompt == 0) {
     CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
                         "num_images_per_prompt must be greater than 0.");

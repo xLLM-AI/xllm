@@ -38,6 +38,7 @@ class CacheDiTConfig final {
   int32_t max_continuous_cached_steps = 3;
   bool enable_taylorseer = false;
   int32_t taylorseer_order = 1;
+  std::string static_step_mask;
 };
 
 }  // namespace xllm

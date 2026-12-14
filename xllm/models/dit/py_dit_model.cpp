@@ -65,6 +65,9 @@ py::dict build_generation_params(const DiTGenerationParams& params) {
       params.cache_dit_params.max_continuous_cached_steps;
   cache["enable_taylorseer"] = params.cache_dit_params.enable_taylorseer;
   cache["taylorseer_order"] = params.cache_dit_params.taylorseer_order;
+  if (!params.cache_dit_params.static_step_mask.empty()) {
+    cache["static_step_mask"] = params.cache_dit_params.static_step_mask;
+  }
   result["cache_dit_params"] = std::move(cache);
   result["width"] = params.width;
   result["height"] = params.height;
