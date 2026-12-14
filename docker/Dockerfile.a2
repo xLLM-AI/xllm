@@ -33,8 +33,9 @@ ENV TZ=Asia/Shanghai \
     PYTHON_SHORT_VERSION=${PYTHON_SHORT_VERSION}
 
 ARG ETCD_VERSION="3.6.1"
-COPY docker/install_runtime.sh /opt/xllm/docker/install_runtime.sh
-RUN bash /opt/xllm/docker/install_runtime.sh
+COPY docker/install_runtime.sh /opt/xllm/docker/
+COPY docker/ascend/install_runtime.sh /opt/xllm/docker/ascend/
+RUN bash /opt/xllm/docker/install_runtime.sh && bash /opt/xllm/docker/ascend/install_runtime.sh
 
 ###################################################################################################
 ## [BUILD] ATB customization plugin against the runtime CANN libraries
@@ -100,9 +101,6 @@ FROM runtime-torch AS xllm-runtime
 
 COPY --from=atb-plugin-builder /opt/xllm/atb-customize/ ${ATB_HOME_PATH}/
 
-COPY docker/ascend/install_runtime.sh /opt/xllm/docker/install_runtime.sh
-RUN bash /opt/xllm/docker/install_runtime.sh
-
 # The Python extension needs tcmalloc loaded at startup on AArch64.
 # Keep libc first in symbol lookup, including for its allocation functions.
 ENV LD_PRELOAD="libc.so.6:libtcmalloc.so.4"
@@ -152,7 +150,6 @@ FROM xllm-runtime AS xllm-development
 # Match the C++11 ABI vcpkg tag in CMakeLists.txt.
 ARG VCPKG_VERSION="2024.02.14"
 ARG VCPKG_BUILD_JOBS="32"
-ARG LIBBOUNDSCHECK_VERSION="v1.1.16"
 
 ENV CARGO_HOME=/root/.cargo
 ENV PATH=${CARGO_HOME}/bin:$PATH
@@ -173,6 +170,10 @@ COPY docker/install_development.sh docker/install_mooncake_dependencies.sh /opt/
 COPY third_party/Mooncake/dependencies.sh /opt/xllm/third_party/Mooncake/dependencies.sh
 RUN --mount=type=bind,source=third_party/Mooncake,target=/opt/xllm/third_party/Mooncake,ro \
     bash /opt/xllm/docker/install_development.sh
+
+ARG LIBBOUNDSCHECK_VERSION="v1.1.16"
+COPY docker/ascend/install_development.sh /opt/xllm/docker/ascend/
+RUN bash /opt/xllm/docker/ascend/install_development.sh
 
 ARG MODELSCOPE_VERSION="1.40.1"
 ARG MINDSTUDIO_RELEASE_TAG="tag_MindStudio_26.1.0.B100_002"

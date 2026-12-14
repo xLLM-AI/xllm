@@ -52,18 +52,6 @@ if command -v apt-get >/dev/null 2>&1; then
     locale-gen zh_CN.UTF-8
     apt-get clean
     rm -rf /var/lib/apt/lists/*
-
-    if [[ -n "${LIBBOUNDSCHECK_VERSION:-}" ]]; then
-        # Ubuntu does not package the secure-C runtime required by custom ops.
-        mkdir -p /tmp/libboundscheck
-        curl -fsSL --max-time 600 -o /tmp/libboundscheck.tar.gz \
-            "https://github.com/openeuler-mirror/libboundscheck/archive/refs/tags/${LIBBOUNDSCHECK_VERSION}.tar.gz"
-        tar -xzf /tmp/libboundscheck.tar.gz -C /tmp/libboundscheck --strip-components=1
-        make -C /tmp/libboundscheck -j "${VCPKG_BUILD_JOBS}"
-        install -m 0755 /tmp/libboundscheck/lib/libboundscheck.so /usr/local/lib/
-        ldconfig
-        rm -rf /tmp/libboundscheck /tmp/libboundscheck.tar.gz
-    fi
 elif command -v yum >/dev/null 2>&1; then
     yum install -y gcc-c++ ca-certificates curl wget git zip unzip tar xz \
         ninja-build gmp-devel mpfr-devel libtermcap-devel \
@@ -75,7 +63,7 @@ elif command -v yum >/dev/null 2>&1; then
         xxhash-libs xxhash-devel boost-devel cmake make openssl-devel \
         patchelf pkgconf-pkg-config python3-devel zlib-devel rust cargo \
         glog-devel gtest-devel jsoncpp-devel jemalloc-devel liburing-devel \
-        libnl3 libboundscheck
+        libnl3
     yum clean all
     rm -rf /var/cache/yum
 else
