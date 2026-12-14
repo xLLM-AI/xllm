@@ -333,6 +333,14 @@ class ModelExecutor:
                 enable_graph_mode_decode_no_padding=bool(config.get("enable_graph_mode_decode_no_padding", False)),
                 kv_capacity_mode=config.get("kv_capacity_mode"),
             )
+        self._static_kernel = None
+        self._skip_graph_warmup = bool(config.get("disable_graph_warmup", False))
+        if config.get("enable_static_kernel"):
+            if not enable_graph or platform != PlatformEnum.NPU:
+                raise ValueError("Static Kernel requires Python NPU ACL graphs")
+            from xllm.python.model_executor.static_kernel import StaticKernelWorker
+
+            self._static_kernel = StaticKernelWorker(config, parallel_config, device)
         self.requires_input_batch_metadata = any(
             runner is not None and runner.execution_metadata_builders
             for runner in (
@@ -461,6 +469,27 @@ class ModelExecutor:
                     input_ids, metadata, input_embedding, mtp_topk_indices, is_graph_warmup=is_graph_warmup
                 )
                 if preparation is not None:
+                    static_kernel = self._static_kernel if is_graph_warmup else None
+                    if static_kernel is not None:
+                        collected = static_kernel.prepare(
+                            lambda: graph_runner.collect_static_inputs(
+                                lambda: graph_runner.warmup(
+                                    input_ids,
+                                    positions,
+                                    metadata,
+                                    input_embedding,
+                                    mtp_topk_indices,
+                                    eplb=eplb,
+                                    preparation=preparation,
+                                    is_graph_warmup=True,
+                                    input_batch=input_batch,
+                                ),
+                                static_kernel.collect_forward,
+                                input_ids.numel(),
+                            )
+                        )
+                        if self._skip_graph_warmup and collected is not None:
+                            return collected
                     graph_key = graph_runner.warmup(
                         input_ids,
                         positions,

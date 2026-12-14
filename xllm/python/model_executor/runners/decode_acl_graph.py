@@ -34,7 +34,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from operator import eq
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import torch
 import torch.distributed as dist
@@ -69,6 +69,9 @@ from xllm.python.model_executor.runners.kv_capacity import (
     kv_capacity_buckets,
     request_decode_kv_capacity_buckets,
 )
+
+if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
 
 _GraphKey = tuple[object, ...]
 
@@ -166,6 +169,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self._has_linear_cache = False
         self._checkpoint_stride: int | None = None
         self._graphs: dict[_GraphKey | int, AclGraphEntry] = {}
+        self._static_collection: Callable[[], AbstractContextManager[None]] | None = None
         self._startup_batch_shapes: set[tuple[int, int | None]] = set()
         self._dp_graph_variants: dict[_GraphKey, int] = {}
         self._enable_mega_moe_token_mask = enable_mega_moe_token_mask
@@ -612,6 +616,28 @@ class DecodeAclGraphRunner(AclGraphRunner):
             kv_seq_lens_host_values=lengths,
         )
 
+    def collect_static_inputs(
+        self,
+        warmup: Callable[[], _GraphKey],
+        collect: Callable[[], AbstractContextManager[None]],
+        num_tokens: int,
+    ) -> ModelExecutionOutput | None:
+        """Collect from capture inputs without publishing executable graphs."""
+        graphs, startup_shapes = self._graphs, self._startup_batch_shapes
+        self._graphs = graphs.copy()
+        self._startup_batch_shapes = startup_shapes.copy()
+        self._static_collection = collect
+        try:
+            key = warmup()
+            entry = self._graphs.get(key)
+            if entry is not None and entry is not graphs.get(key):
+                return self._slice_output(entry.static_output, num_tokens)
+            return None
+        finally:
+            self._static_collection = None
+            self._graphs = graphs
+            self._startup_batch_shapes = startup_shapes
+
     def warmup(
         self,
         input_ids: torch.Tensor,
@@ -929,7 +955,10 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self._bind_graph_input_batch(entry, input_batch)
         self._prepare_attention(entry, replay=not uses_request_page_layout and not first_capture)
         if first_capture:
-            self._capture(entry)
+            if self._static_collection is None:
+                self._capture(entry)
+            else:
+                self._capture(entry, collect=self._static_collection)
             if capture_linear_state:
                 # Capture reads the persistent state indices. Restore real
                 # metadata only after capture, then refresh derived tables in place.

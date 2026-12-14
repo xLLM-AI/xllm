@@ -121,6 +121,8 @@ void Options::validate() const {
 
 void Options::validate(std::string_view model_type) const {
   const bool is_python = ModelConfig::is_python_model_impl(model_impl());
+  CHECK(!ExecutionConfig::get_instance().enable_static_kernel() || is_python)
+      << "Static Kernel requires --model_impl=python";
   CHECK(!is_python || !enable_attn_dp_weight_sharding() ||
         is_glm5_2_family(model_type))
       << "--enable_attn_dp_weight_sharding only supports Python GLM MLA models";

@@ -218,6 +218,14 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   executor_config["kv_cache_dtype"] = options.kv_cache_dtype();
   executor_config["enable_mega_moe"] = py_causal_lm_->has_mega_moe();
   executor_config["enable_graph"] = options.enable_graph();
+  const auto& execution_config = ExecutionConfig::get_instance();
+  if (options.enable_graph() && execution_config.enable_static_kernel()) {
+    executor_config["enable_static_kernel"] = true;
+    executor_config["static_kernel_cache_dir"] =
+        execution_config.static_kernel_cache_dir();
+    executor_config["disable_graph_warmup"] = options.disable_graph_warmup();
+    executor_config["is_draft_engine"] = options.is_draft_engine();
+  }
   executor_config["enable_torch_compile"] = options.enable_torch_compile();
   executor_config["enable_disagg_pd"] = options.enable_disagg_pd();
   executor_config["max_encoder_cache_size"] = options.max_encoder_cache_size();

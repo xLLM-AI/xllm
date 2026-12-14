@@ -42,6 +42,7 @@ _GRAPH_POOL: tuple[int, int] | None = None
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from contextlib import AbstractContextManager
 
     from xllm.python.model_executor.forward_context import AclGraphExecutionState
     from xllm.python.model_executor.input_batch import InputBatch
@@ -310,6 +311,8 @@ class AclGraphRunner(BaseRunner):
         self,
         entry: AclGraphEntry,
         forward: Callable[[AclGraphEntry], ModelExecutionOutput] | None = None,
+        *,
+        collect: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> None:
         stream = self._stream
         context = None
@@ -334,6 +337,10 @@ class AclGraphRunner(BaseRunner):
                 layer_shared_cache=entry.layer_shared_cache.copy(),
             )
         with nullcontext() if context is None else forward_context(context), torch.npu.stream(stream):
+            if collect is not None:
+                with collect():
+                    entry.static_output = forward(entry)
+                return
             for _ in range(_CAPTURE_WARMUP_STEPS):
                 forward(entry)
 

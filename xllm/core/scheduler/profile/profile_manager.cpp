@@ -26,6 +26,7 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/distributed_runtime/distributed_worker_manager.h"
 #include "core/framework/batch/batch_factory.h"
+#include "core/framework/config/execution_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/request/request_state.h"
@@ -75,6 +76,10 @@ ProfileManager::ProfileManager(
 #if defined(USE_NPU) || defined(USE_CUDA) || defined(USE_MLU)
   if (options_.enable_graph()) {
     if (options_.disable_graph_warmup()) {
+      if (ExecutionConfig::get_instance().enable_static_kernel() &&
+          options_.instance_role() != InstanceRole::PREFILL) {
+        warmup_decode_for_graph();
+      }
       LOG(INFO) << "Graph warmup disabled by instance options; graphs will "
                    "be captured lazily from real requests";
     } else {

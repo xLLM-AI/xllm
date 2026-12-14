@@ -60,6 +60,8 @@ class ExecutionConfig final {
         "EXECUTION OPTIONS",
         {"extension_impl",
          "enable_graph",
+         "enable_static_kernel",
+         "static_kernel_cache_dir",
          "disable_graph_warmup",
          "enable_graph_mm_encoder",
          "mm_encoder_graph_capture_shapes",
@@ -84,6 +86,9 @@ class ExecutionConfig final {
   PROPERTY(std::string, extension_impl) = "";
 
   PROPERTY(bool, enable_graph) = false;
+
+  PROPERTY(bool, enable_static_kernel) = false;
+  PROPERTY(std::string, static_kernel_cache_dir) = "";
 
   PROPERTY(bool, disable_graph_warmup) = false;
 

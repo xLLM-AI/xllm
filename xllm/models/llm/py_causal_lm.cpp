@@ -25,6 +25,7 @@ limitations under the License.
 #include <string>
 
 #include "core/framework/config/eplb_config.h"
+#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
@@ -224,6 +225,13 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
       uses_compressed_kpool_tail_cache(model_args);
   py::dict parallel_config;
   parallel_config["world_size"] = parallel_args.world_size();
+  if (ExecutionConfig::get_instance().enable_static_kernel()) {
+    parallel_config["rank"] = parallel_args.rank();
+    parallel_config["python_rendezvous_host"] =
+        parallel_args.python_rendezvous_host_;
+    parallel_config["python_rendezvous_port"] =
+        parallel_args.python_rendezvous_port_;
+  }
   parallel_config["tp_size"] = tp_size;
   parallel_config["tp_rank"] = tp_rank;
   parallel_config["dp_size"] = dp_size;
