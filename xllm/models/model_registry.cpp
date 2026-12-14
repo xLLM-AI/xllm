@@ -137,6 +137,24 @@ bool validate_implementation_selection(const ModelContext& context) {
   return true;
 }
 
+void check_h3_parallel_config(const ParallelArgs& parallel,
+                              bool is_fl2va,
+                              bool a3_ref2va) {
+  const int32_t world_size = parallel.world_size();
+  const bool fl2va = is_fl2va && (world_size == 4 || world_size == 8);
+  const bool ref2va =
+      a3_ref2va && (world_size == 4 || world_size == 8 || world_size == 16) &&
+      parallel.tp_size() == 2 && parallel.sp_size() == world_size / 2;
+  CHECK((fl2va || ref2va) && parallel.vae_size() == world_size &&
+        parallel.cfg_size() == 1 && parallel.dp_size() == 1 &&
+        (parallel.tp_size() == 1 || parallel.dit_tp_group_ != nullptr) &&
+        (parallel.sp_size() == 1 || parallel.dit_sp_group_ != nullptr) &&
+        parallel.dit_vae_group_ != nullptr)
+      << "Python MiniMax-H3 requires FL2VA on 4 or 8 ranks or TP2 Ref2VA "
+         "on 4, 8 or 16 A3 ranks, with TP*SP=world, VAE=world, CFG1 and "
+         "DP1";
+}
+
 }  // namespace
 
 bool resolve_model_registration(const std::string& model_type,
@@ -774,21 +792,7 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
             !ExecutionConfig::get_instance().enable_graph() &&
             !LoadConfig::get_instance().enable_rolling_load())
           << "Python MiniMax-H3 requires dense eager execution";
-      const int32_t world_size = parallel.world_size();
-      const bool fl2va =
-          task_type == "fl2va" && (world_size == 4 || world_size == 8);
-      const bool ref2va =
-          a3_ref2va &&
-          (world_size == 4 || world_size == 8 || world_size == 16) &&
-          parallel.tp_size() == 2 && parallel.sp_size() == world_size / 2;
-      CHECK((fl2va || ref2va) && parallel.vae_size() == world_size &&
-            parallel.cfg_size() == 1 && parallel.dp_size() == 1 &&
-            (parallel.tp_size() == 1 || parallel.dit_tp_group_ != nullptr) &&
-            (parallel.sp_size() == 1 || parallel.dit_sp_group_ != nullptr) &&
-            parallel.dit_vae_group_ != nullptr)
-          << "Python MiniMax-H3 requires FL2VA on 4 or 8 ranks or TP2 Ref2VA "
-             "on 4, 8 or 16 A3 ranks, with TP*SP=world, VAE=world, CFG1 and "
-             "DP1";
+      check_h3_parallel_config(parallel, task_type == "fl2va", a3_ref2va);
       CHECK_EQ(config.max_requests_per_batch(), 1);
       const char* transformer_component =
           task_type == "ref2va" ? "transformer_ref" : "transformer";
