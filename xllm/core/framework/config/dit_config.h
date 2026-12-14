@@ -72,6 +72,12 @@ class DiTConfig final {
   PROPERTY(bool, enable_cache_dit) = false;
   PROPERTY(std::string, cache_dit_config);
   PROPERTY(CacheDiTConfig, cache_dit_params);
+  PROPERTY(CacheDiTConfig, minimax_h3_cache_dit_params) = {
+    .residual_diff_threshold = 0.4,
+    .max_continuous_cached_steps = 4,
+    .enable_taylorseer = true,
+    .taylorseer_order = 2,
+  };
 
   PROPERTY(bool, dit_sp_communication_overlap) = true;
 

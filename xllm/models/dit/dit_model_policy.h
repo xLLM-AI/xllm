@@ -19,6 +19,8 @@ limitations under the License.
 #include <optional>
 #include <string>
 
+#include "core/framework/config/cache_dit_config.h"
+
 namespace xllm {
 
 class Options;
@@ -29,6 +31,7 @@ using DiTRequestValidator = const char* (*)(const DiTRequestParams&);
 struct DiTRequestPolicy {
   DiTRequestValidator validator = nullptr;
   std::optional<int32_t> required_batch_size;
+  CacheDiTConfig cache_dit_params;
 };
 
 std::string resolve_dit_model_type(const std::string& checkpoint_model_type,

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "audio_generation.pb.h"
+#include "core/framework/config/dit_config.h"
 #include "core/util/binary_payload.h"
 #include "dit_request_output.h"
 #include "dit_request_state.h"
@@ -36,7 +37,9 @@ struct DiTRequestParams {
   DiTRequestParams(const proto::VideoGenerationRequest& request,
                    const std::string& x_rid,
                    const std::string& x_rtime,
-                   const BinaryPayload& request_payload = {});
+                   const BinaryPayload& request_payload = {},
+                   const CacheDiTConfig& cache_defaults =
+                       DiTConfig::get_instance().cache_dit_params());
 
   bool verify_params(DiTOutputCallback callback) const;
 

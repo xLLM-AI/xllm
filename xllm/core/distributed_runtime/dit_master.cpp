@@ -45,13 +45,11 @@ DiTMaster::DiTMaster(const Options& options) : Master(options) {
       << "Disaggregated PD is not supported by the DiT engine.";
   CHECK(options_.host_blocks_factor() <= 1.0)
       << "Basic host KV cache offload is not supported by the DiT engine.";
-  const DiTRequestPolicy request_policy =
-      resolve_dit_request_policy(options_, options_.model_impl());
-  if (request_policy.required_batch_size.has_value()) {
+  request_policy_ = resolve_dit_request_policy(options_, options_.model_impl());
+  if (request_policy_.required_batch_size.has_value()) {
     CHECK_EQ(options_.max_requests_per_batch(),
-             *request_policy.required_batch_size);
+             *request_policy_.required_batch_size);
   }
-  request_validator_ = request_policy.validator;
 
   runtime::Options engine_options;
   engine_options.model_path(options_.model_path())
@@ -149,8 +147,9 @@ void DiTMaster::handle_request(DiTRequestParams params,
     if (!params.verify_params(callback)) {
       return;
     }
-    if (const char* error =
-            request_validator_ ? request_validator_(params) : nullptr) {
+    if (const char* error = request_policy_.validator
+                                ? request_policy_.validator(params)
+                                : nullptr) {
       CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT, error);
       return;
     }

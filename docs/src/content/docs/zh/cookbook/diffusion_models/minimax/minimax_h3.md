@@ -267,14 +267,13 @@ TP2/SP8/VAE16。A2/A3 Docker 镜像构建时安装此依赖，版本由 `CACHE_D
 Cache-DiT 是近似计算：命中时使用缓存残差或 Taylor 外推替代中间 blocks。
 音视频质量需要独立评估。
 
-在 Python 服务启动命令中增加
-`--enable_cache_dit=true --cache_dit_config=/path/to/cache_dit.json`。
-JSON 文件接受以下七个字段，示例使用 H3 显式对照配置：
+Cache-DiT 默认关闭。设置 `--enable_cache_dit=true` 后，MiniMax-H3 默认使用以下动态减层配置。
+可选的 `--cache_dit_config=/path/to/cache_dit.json` 可覆盖其中任意字段。
 
 ```json
 {
-  "Fn_compute_blocks": 2,
-  "Bn_compute_blocks": 1,
+  "Fn_compute_blocks": 1,
+  "Bn_compute_blocks": 0,
   "max_warmup_steps": 4,
   "residual_diff_threshold": 0.4,
   "max_continuous_cached_steps": 4,
@@ -283,15 +282,14 @@ JSON 文件接受以下七个字段，示例使用 H3 显式对照配置：
 }
 ```
 
-未提供文件时默认值为 Fn=1、Bn=0、warmup=4、threshold=0.24、连续命中上限=3、
-TaylorSeer=false、order=1。每次请求可通过 `parameters.enable_cache_dit` 开关，
+每次请求可通过 `parameters.enable_cache_dit` 开关，
 并使用 `parameters.cache_dit_params` 中显式出现的字段覆盖服务配置。
 显式 `false` 会关闭服务默认开启的缓存，`0` 和 `-1` 原样保留。
 动态模式下，连续命中上限 `0` 禁止缓存命中，`-1` 不限制；未知字段会报错。
 Cache-DiT 1.5.1 开启时要求 Fn >= 1、Bn >= 0，且和不能超过 Transformer 的 block 数量。
 
-在上述示例中设 `Fn_compute_blocks=1`、`Bn_compute_blocks=0`，命中时只执行首层。
-50 步均衡方案还需设置 `"static_step_mask": "11110000100001000001000001000000100000010000010000"`。
+默认命中时只执行首层。设 `Fn_compute_blocks=2`、`Bn_compute_blocks=1` 可恢复之前的示例配置。
+如需启用 50 步均衡方案，设置 `"static_step_mask": "11110000100001000001000001000000100000010000010000"`。
 掩码以 1 开头，每步一位，1 全算、0 复用，取代动态阈值和连续命中上限。默认空串使用动态策略。
 两种方案都可能影响画面和音频质量。
 

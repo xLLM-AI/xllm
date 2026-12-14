@@ -254,6 +254,7 @@ void DiTConfig::initialize() {
         google::protobuf::util::JsonStringToMessage(contents, &overrides);
     CHECK(status.ok()) << "Invalid Cache-DiT config: " << status.ToString();
     cache_dit_params_.merge_from_proto(overrides);
+    minimax_h3_cache_dit_params_.merge_from_proto(overrides);
   }
   if (enable_cache_dit()) {
     CHECK_GT(cache_dit_params_.fn_compute_blocks, 0)

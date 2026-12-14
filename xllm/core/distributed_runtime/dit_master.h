@@ -42,6 +42,10 @@ class DiTMaster : public Master {
     return dit_engine_ != nullptr ? &dit_engine_->model_args() : nullptr;
   }
 
+  const CacheDiTConfig& cache_dit_params() const {
+    return request_policy_.cache_dit_params;
+  }
+
   // handle a request, the engine will execute the request asynchronously
   void handle_request(DiTRequestParams params,
                       std::optional<Call*> call,
@@ -59,7 +63,7 @@ class DiTMaster : public Master {
   void generate();
 
  private:
-  DiTRequestValidator request_validator_ = nullptr;
+  DiTRequestPolicy request_policy_;
   std::unique_ptr<DiTEngine> dit_engine_;
   // Scheduler must be destroyed before the engine it references.
   std::unique_ptr<DiTScheduler> scheduler_;

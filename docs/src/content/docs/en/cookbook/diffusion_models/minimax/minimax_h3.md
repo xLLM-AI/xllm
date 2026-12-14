@@ -360,14 +360,13 @@ Keep `--enable_graph=false --enable_rolling_load=false`.
 Cache-DiT is approximate: skipped middle blocks use cached residuals or Taylor
 forecasts. Video/audio output quality must be evaluated separately from latency.
 
-Add `--enable_cache_dit=true --cache_dit_config=/path/to/cache_dit.json` to the
-Python service command. The JSON file contains any of the following fields;
-this example aligns with the explicit H3 comparison recipe:
+Cache-DiT is off by default. Set `--enable_cache_dit=true` to use these MiniMax-H3
+dynamic defaults. An optional `--cache_dit_config=/path/to/cache_dit.json` overrides individual fields.
 
 ```json
 {
-  "Fn_compute_blocks": 2,
-  "Bn_compute_blocks": 1,
+  "Fn_compute_blocks": 1,
+  "Bn_compute_blocks": 0,
   "max_warmup_steps": 4,
   "residual_diff_threshold": 0.4,
   "max_continuous_cached_steps": 4,
@@ -376,16 +375,15 @@ this example aligns with the explicit H3 comparison recipe:
 }
 ```
 
-Without a file, defaults are Fn=1, Bn=0, warmup=4, threshold=0.24,
-continuous limit=3, TaylorSeer=false and order=1. Each request may set
+Each request may set
 `parameters.enable_cache_dit` and partially override `parameters.cache_dit_params`
 with individual fields. Explicit `false` disables caching even when the
 service enables it; `0` and `-1` are preserved. In dynamic mode, a limit of `0` disables
 cache hits, and `-1` removes this limit. Unknown fields are rejected. Cache-DiT 1.5.1 requires Fn >= 1 and Bn >= 0 when enabled; their sum must
 not exceed the number of Transformer blocks.
 
-Set `Fn_compute_blocks=1` and `Bn_compute_blocks=0` in the example to run only the first block on hits.
-For the balanced 50-step schedule, also set `"static_step_mask": "11110000100001000001000001000000100000010000010000"`.
+Hits run only the first block. Set `Fn_compute_blocks=2` and `Bn_compute_blocks=1` to restore the previous cookbook example.
+For the optional balanced 50-step schedule, add `"static_step_mask": "11110000100001000001000001000000100000010000010000"`.
 The mask starts with 1 and sets one bit per step (1 computes, 0 reuses), overriding the dynamic threshold
 and consecutive hit limit. An empty string restores dynamic decisions (default). Both options can affect video and audio quality.
 

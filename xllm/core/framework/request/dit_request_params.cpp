@@ -485,7 +485,8 @@ DiTRequestParams::DiTRequestParams(const proto::AudioGenerationRequest& request,
 DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
                                    const std::string& x_rid,
                                    const std::string& x_rtime,
-                                   const BinaryPayload& request_payload) {
+                                   const BinaryPayload& request_payload,
+                                   const CacheDiTConfig& cache_defaults) {
   request_kind = DiTRequestKind::kVideo;
   request_id = request.has_request_id() ? request.request_id()
                                         : generate_request_id("vidgen-");
@@ -498,7 +499,7 @@ DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
   generation_params.enable_cache_dit = cache_overrides.has_enable_cache_dit()
                                            ? cache_overrides.enable_cache_dit()
                                            : cache_config.enable_cache_dit();
-  generation_params.cache_dit_params = cache_config.cache_dit_params();
+  generation_params.cache_dit_params = cache_defaults;
   generation_params.cache_dit_params.merge_from_proto(
       cache_overrides.cache_dit_params());
   const std::string cache_error =
