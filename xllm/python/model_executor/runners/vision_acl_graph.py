@@ -44,7 +44,7 @@ import torch
 import torch.nn as nn
 
 from scripts.logger import logger
-from xllm.python.model_executor.runners.acl_graph import _get_graph_pool
+from xllm.python.model_executor.runners.acl_graph import _get_graph_pool, device_capture_lock
 from xllm.python.model_executor.runners.decode_cuda_graph import _CAPTURE_WARMUP_STEPS
 from xllm.python.platform import current_platform
 
@@ -56,26 +56,6 @@ _VisionGraphKey = tuple[tuple[tuple[int, int, int], ...], int]
 # How often an encode that found the budget full reports coverage. Traffic can
 # hold more layouts than the budget, so this is sampled rather than per layout.
 _EAGER_LOG_INTERVAL = 1024
-
-
-def _device_capture_lock(device: torch.device) -> object:
-    """Hold the worker's per-device capture lock for the duration of a capture.
-
-    The worker takes this lock around the H2D copies that prepare the next
-    batch, because they break an ACL graph capture even when the streams
-    differ and the capture mode is thread-local. These captures happen on live
-    traffic -- a layout is only known when its first image arrives -- so they
-    have to take the same lock. A build without the native bridge, such as a
-    standalone test, has nothing to serialise against.
-    """
-    try:
-        import xllm_runtime
-    except ImportError:
-        return nullcontext()
-    lock = getattr(xllm_runtime, "DeviceCaptureLock", None)
-    if lock is None:
-        return nullcontext()
-    return lock(device_index=device.index or 0)
 
 
 @dataclass(slots=True)
@@ -169,7 +149,7 @@ class VisionAclGraphRunner:
         # Capture reads the pixels copied above and the encoder weights, both
         # written on the caller's stream.
         stream.wait_stream(caller_stream)
-        capture_lock = _device_capture_lock(self.device)
+        capture_lock = device_capture_lock(self.device)
         with torch.npu.stream(stream):
             for _ in range(_CAPTURE_WARMUP_STEPS):
                 self.vision_model(static_pixels, grid_rows)

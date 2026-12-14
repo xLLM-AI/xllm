@@ -86,7 +86,7 @@ bool Executor::write_context_kv(const torch::Tensor& target_hidden,
 void Executor::prepare_graph_input(const torch::Tensor& tokens,
                                    const torch::Tensor& positions,
                                    std::vector<KVCache>& kv_caches,
-                                   const ModelParams& params) {
+                                   ModelParams& params) {
   impl_->prepare_graph_input(tokens, positions, kv_caches, params);
 }
 
