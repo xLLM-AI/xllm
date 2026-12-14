@@ -73,7 +73,7 @@ class GenerationMaster final {
 
   std::shared_ptr<VLMMaster> multimodal_chat_master() const {
     const auto* vlm = std::get_if<std::shared_ptr<VLMMaster>>(&master_);
-    return vlm && (*vlm)->supports_media() ? *vlm : nullptr;
+    return vlm && (*vlm)->supports_multimodal() ? *vlm : nullptr;
   }
 
   bool supports_text_embeddings() const {

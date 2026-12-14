@@ -145,7 +145,7 @@ class VLMMaster : public Master {
   bool link_p2p(const std::vector<std::string>& remote_addrs);
   bool unlink_p2p(const std::vector<std::string>& remote_addrs);
 
-  bool supports_media() const { return processor_->supports_media(); }
+  bool supports_multimodal() const { return processor_->supports_multimodal(); }
 
   int get_image_limit() { return options_.limit_image_per_prompt(); }
 

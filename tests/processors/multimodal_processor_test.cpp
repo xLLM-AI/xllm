@@ -82,7 +82,7 @@ TEST(MultimodalProcessorTest, PaddingIsSelectedPerProcessor) {
 TEST(MultimodalProcessorTest, TextModelUsesTokenizerWithoutVisualSpans) {
   MultimodalProcessor<TextPromptProcessor> processor(
       ModelArgs{}, std::make_shared<FixedTokenizer>(), TokenizerArgs{});
-  EXPECT_FALSE(processor.supports_media());
+  EXPECT_FALSE(processor.supports_multimodal());
   std::string prompt = "hello";
   MMData data(MMType::NONE, MMItemVec{});
   std::vector<int32_t> ids;
@@ -286,7 +286,7 @@ TEST(MultimodalProcessorTest, CacheRestoresMixedHitsAndMissesInInputOrder) {
       std::make_unique<Pipeline>(
           ModelArgs{}, std::make_shared<FixedTokenizer>(), TokenizerArgs{}),
       4);
-  EXPECT_TRUE(processor.supports_media());
+  EXPECT_TRUE(processor.supports_multimodal());
   MMInputItem first;
   first.type = MMType::IMAGE;
   first.hash_key = hash_string(/*value=*/"first", /*seed=*/0);
