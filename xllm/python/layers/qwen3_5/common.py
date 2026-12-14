@@ -68,6 +68,7 @@ class Qwen3_5MoEConfig(Protocol):
     mega_moe_context: torch.Tensor | None
     mega_moe_ccl_buffer_size: int
     mega_moe_num_max_tokens_per_rank: int
+    expert_parallel_degree: int
 
 
 class Qwen3_5DecoderConfig(

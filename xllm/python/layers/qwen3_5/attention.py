@@ -26,6 +26,7 @@ import torch.nn as nn
 from xllm.python.layers.attention import Attention
 from xllm.python.layers.layernorm import GemmaRMSNorm
 from xllm.python.layers.linear import ColumnParallelLinear, RowParallelLinear
+from xllm.python.layers.moe_parallel import TokenParallelLayout
 from xllm.python.layers.qwen3_5.common import (
     PartialRotaryEmbedding,
     Qwen3_5AttentionConfig,
@@ -108,11 +109,23 @@ class Qwen3_5Attention(nn.Module):
         load_gqa_fused_attention(self, state, context, self.cfg.n_kv_heads)
         self._finish_loading()
 
+    def _project_output(
+        self,
+        output: torch.Tensor,
+        output_layout: TokenParallelLayout | None = None,
+    ) -> torch.Tensor:
+        if output_layout is None:
+            return self.o_proj(output)
+        reduced = output_layout.reduce_scatter(self.o_proj._forward_matmul(output))
+        return reduced if self.o_proj.bias is None else reduced + self.o_proj.bias
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden: torch.Tensor,
         mrope_cos_sin: torch.Tensor | None = None,
+        *,
+        output_layout: TokenParallelLayout | None = None,
     ) -> torch.Tensor:
         if positions.dim() not in (1, 2) or (positions.dim() == 2 and positions.shape[0] != 3):
             raise ValueError("unfused Qwen3.5 attention requires [N] or [3, N] positions")
@@ -139,4 +152,4 @@ class Qwen3_5Attention(nn.Module):
         output = self.attn(q, k, v)
         if gate is not None:
             output = output * torch.sigmoid(gate.reshape(-1, self.q_size))
-        return self.o_proj(output)
+        return self._project_output(output, output_layout)

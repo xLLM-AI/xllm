@@ -16,8 +16,9 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 import torch
@@ -26,9 +27,21 @@ import torch.nn as nn
 from xllm.python import distributed
 from xllm.python.layers import ColumnParallelLinear, HiddenParallelEmbedding
 from xllm.python.layers.flash_comm1 import FlashComm1MetadataBuilder, get_flash_comm1_context
+from xllm.python.layers.moe_parallel import (
+    Eplv2CommPolicy,
+    Eplv2Metadata,
+    Eplv2MetadataBuilder,
+    TokenParallelLayout,
+)
 from xllm.python.layers.qwen3_5.common import PartialRotaryEmbedding
 from xllm.python.layers.qwen3_5.decoder_layer import Qwen3_5DecoderLayer, get_qwen3_5_decoder_layer_class
-from xllm.python.model_executor.forward_context import ExecutionMetadataBuilder, record_layer_event
+from xllm.python.model_executor.forward_context import (
+    ExecutionMetadataBuilder,
+    get_execution_context,
+    get_forward_context_or_none,
+    in_acl_graph,
+    record_layer_event,
+)
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
@@ -85,6 +98,10 @@ class Qwen3_5Config:
     mega_moe_context: torch.Tensor | None
     mega_moe_ccl_buffer_size: int
     mega_moe_num_max_tokens_per_rank: int
+    expert_parallel_degree: int = 0
+    eplv2_sequence_parallel: bool = True
+    eplv2_comm_mode: str = "auto"
+    eplv2_mc2_max_tokens_per_rank: int = 512
     enable_flashcomm1: bool = False
     flashcomm1_min_prefill_tokens: int = 8192
     enable_mmrs_fusion: bool = False
@@ -107,6 +124,16 @@ class Qwen3_5Config:
         dp_size = int(pick_config_value(parallel_config, "dp_size", default=1))
         world_size = int(pick_config_value(parallel_config, "world_size", default=tp_size * dp_size))
         ep_size = int(pick_config_value(parallel_config, "ep_size", default=1))
+        expert_parallel_degree = int(pick_config_value(parallel_config, "expert_parallel_degree", default=0))
+        eplv2_sp = bool(
+            int(pick_config_value(d, "eplv2_sequence_parallel", default=os.getenv("XLLM_EPLV2_SEQUENCE_PARALLEL", "1")))
+        )
+        eplv2_comm_mode = str(
+            pick_config_value(d, "eplv2_comm_mode", default=os.getenv("XLLM_EPLV2_COMM_MODE", "auto"))
+        )
+        eplv2_mc2_max_tokens = int(
+            pick_config_value(d, "eplv2_mc2_max_tokens_per_rank", default=os.getenv("XLLM_EPLV2_MC2_MAX_TOKENS", "512"))
+        )
         rope_parameters = pick_config_value(d, "rope_parameters", default={})
         if not isinstance(rope_parameters, dict):
             rope_parameters = {}
@@ -174,6 +201,10 @@ class Qwen3_5Config:
             mega_moe_context=d.get("mega_moe_context"),
             mega_moe_ccl_buffer_size=int(pick_config_value(d, "mega_moe_ccl_buffer_size", default=0)),
             mega_moe_num_max_tokens_per_rank=int(pick_config_value(d, "mega_moe_num_max_tokens_per_rank", default=0)),
+            expert_parallel_degree=expert_parallel_degree,
+            eplv2_sequence_parallel=eplv2_sp,
+            eplv2_comm_mode=eplv2_comm_mode,
+            eplv2_mc2_max_tokens_per_rank=eplv2_mc2_max_tokens,
             enable_flashcomm1=bool(pick_config_value(d, "enable_flashcomm1", default=False)),
             flashcomm1_min_prefill_tokens=int(pick_config_value(d, "flashcomm1_min_prefill_tokens", default=8192)),
             enable_mmrs_fusion=bool(pick_config_value(d, "enable_mmrs_fusion", default=False)),
@@ -238,6 +269,15 @@ class Qwen3_5Config:
                 raise ValueError("shared_expert_intermediate_size must be positive for Qwen3.5 MoE")
             if self.shared_expert_intermediate_size % self.tp_size:
                 raise ValueError("shared_expert_intermediate_size must be divisible by tp_size")
+        if self.expert_parallel_degree not in (0, 1, 2):
+            raise ValueError("expert_parallel_degree must be 0, 1, or 2")
+        if self.expert_parallel_degree == 2 and self.num_experts > 0 and not self.enable_mega_moe:
+            if self.ep_size <= 1 or self.moe_tp_size != 1 or self.ep_size != self.world_size:
+                raise ValueError("Qwen3.5 EPLv2 requires ep_size == world_size > 1 and moe_tp_size == 1")
+            if self.eplv2_comm_mode not in ("auto", "mc2", "alltoall"):
+                raise ValueError("Qwen3.5 EPLv2 communication mode must be auto, mc2, or alltoall")
+            if not 0 < self.eplv2_mc2_max_tokens_per_rank <= 512:
+                raise ValueError("eplv2_mc2_max_tokens_per_rank must be in [1, 512]")
         if self.enable_mega_moe:
             if self.num_experts <= 0 or self.tp_size <= 1 or self.dp_size <= 1:
                 raise ValueError("MegaMoe token ownership requires MoE, TP > 1 and DP > 1")
@@ -261,9 +301,12 @@ class Qwen3_5Config:
 
 class Qwen3_5Model(nn.Module):
     supports_layerwise_kv_load = True
+    _comm_policy: Eplv2CommPolicy | None = None
 
     def __init__(self, cfg: Qwen3_5Config, device: torch.device) -> None:
         super().__init__()
+        self.cfg = cfg
+        self._comm_policy: Eplv2CommPolicy | None = None
         if device.type in ("npu", "privateuseone"):
             builders: list[ExecutionMetadataBuilder] = []
             if cfg.enable_flashcomm1 and cfg.num_experts == 0 and cfg.tp_size > 1:
@@ -286,6 +329,20 @@ class Qwen3_5Model(nn.Module):
                 from xllm.python.layers.npu.mega_moe_metadata_builder import TokenOwnerMegaMoeMetadataBuilder
 
                 builders.append(TokenOwnerMegaMoeMetadataBuilder(cfg))
+            elif cfg.expert_parallel_degree == 2 and cfg.num_experts > 0:
+                self._comm_policy = Eplv2CommPolicy.from_geometry(
+                    cfg.hidden_size,
+                    cfg.num_experts,
+                    cfg.ep_size,
+                    cfg.num_experts_per_tok,
+                    int(os.getenv("HCCL_BUFFSIZE", "200")),
+                    cfg.eplv2_mc2_max_tokens_per_rank,
+                    cfg.eplv2_comm_mode,
+                )
+                self.graph_capture_token_limit = (
+                    0 if self._comm_policy.mode == "alltoall" else self._comm_policy.mc2_capacity * cfg.tp_size
+                )
+                builders.append(Eplv2MetadataBuilder(cfg.dp_size, cfg.dp_rank))
             dcp_group = distributed.dcp_group(device)
             if dcp_group is not None and dcp_group.size() > 1:
                 from xllm.python.attention.dense_dcp_metadata_builder import DenseDcpMetadataBuilder
@@ -314,10 +371,14 @@ class Qwen3_5Model(nn.Module):
             mrope_interleaved=cfg.rope_scaling_mrope_interleaved,
         )
         decoder_layer_cls = get_qwen3_5_decoder_layer_class(device)
-        self.layers = cast(
-            Sequence[Qwen3_5DecoderLayer],
-            nn.ModuleList(decoder_layer_cls(cfg, i, device, self.rotary) for i in range(cfg.n_layers)),
-        )
+        if self._comm_policy is not None:
+            layer_list = [
+                decoder_layer_cls(cfg, i, device, self.rotary, comm_policy=self._comm_policy)
+                for i in range(cfg.n_layers)
+            ]
+        else:
+            layer_list = [decoder_layer_cls(cfg, i, device, self.rotary) for i in range(cfg.n_layers)]
+        self.layers = cast(Sequence[Qwen3_5DecoderLayer], nn.ModuleList(layer_list))
         self._use_fused_mrope = any(
             layer.layer_type == "full_attention" and layer.self_attn.use_fused_qkv for layer in self.layers
         )
@@ -329,6 +390,30 @@ class Qwen3_5Model(nn.Module):
         )
         self.aux_hidden_capture = AuxHiddenCapture(cfg.layers_to_capture)
 
+    def _plan_eplv2_layout(self, hidden: torch.Tensor) -> tuple[TokenParallelLayout, torch.Tensor]:
+        assert self._comm_policy is not None
+        context = get_forward_context_or_none()
+        metadata = context.metadata if context is not None else None
+        counts = getattr(metadata, "dp_execution_token_counts", None)
+        rows = hidden.shape[0]
+        layout = TokenParallelLayout.from_dp(
+            rows,
+            self.cfg.tp_size,
+            self.cfg.tp_rank,
+            self.cfg.dp_size,
+            self.cfg.dp_rank,
+            counts,
+        )
+        execution_metadata = get_execution_context(Eplv2Metadata) if context is not None else None
+        if not isinstance(execution_metadata, Eplv2Metadata):
+            raise ValueError("Qwen3.5 EPLv2 requires Eplv2Metadata with an active-token mask")
+        mask = execution_metadata.local_token_mask
+        if mask.shape != (rows,) or mask.dtype != torch.bool or mask.device != hidden.device:
+            raise ValueError("Qwen3.5 EPLv2 active-token mask must match local execution rows")
+        graph = in_acl_graph() or getattr(context, "execution_state", None) is not None
+        backend = self._comm_policy.select(layout.dispatch_tokens, graph=graph)
+        return replace(layout, routed_backend=backend), layout.shard(mask)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -338,16 +423,40 @@ class Qwen3_5Model(nn.Module):
         mrope_cos_sin = self.rotary.build_mrope_cos_sin(positions) if self._use_fused_mrope else None
         hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
         flash_comm1 = get_flash_comm1_context()
+        eplv2_layout: TokenParallelLayout | None = None
+        eplv2_mask: torch.Tensor | None = None
+        if (
+            self._comm_policy is not None
+            and self.cfg.eplv2_sequence_parallel
+            and all(self.cfg.is_moe_layer(i) for i in range(self.cfg.n_layers))
+        ):
+            eplv2_layout, eplv2_mask = self._plan_eplv2_layout(hidden)
         if flash_comm1 is not None:
             hidden = flash_comm1.shard(hidden)
+        elif eplv2_layout is not None:
+            hidden = eplv2_layout.shard(hidden)
         residual: torch.Tensor | None = None
         aux_hidden_buffer = self.aux_hidden_capture.create_buffer(hidden)
         for layer_id, layer in enumerate(self.layers):
-            hidden, residual = layer(hidden, residual, positions, mrope_cos_sin)
+            if eplv2_layout is not None:
+                hidden, residual = layer(
+                    hidden,
+                    residual,
+                    positions,
+                    mrope_cos_sin,
+                    output_layout=eplv2_layout,
+                    token_mask=eplv2_mask,
+                )
+            else:
+                hidden, residual = layer(hidden, residual, positions, mrope_cos_sin)
             self.aux_hidden_capture.capture_layer(layer_id, hidden, residual, aux_hidden_buffer)
             record_layer_event(layer_id)
         hidden, _ = self.norm(hidden, residual)
-        if flash_comm1 is not None:
+        if eplv2_layout is not None:
+            hidden = eplv2_layout.gather(hidden)
+            if aux_hidden_buffer is not None:
+                aux_hidden_buffer = eplv2_layout.gather(aux_hidden_buffer)
+        elif flash_comm1 is not None:
             hidden = flash_comm1.gather(hidden)
             if aux_hidden_buffer is not None:
                 aux_hidden_buffer = flash_comm1.gather(aux_hidden_buffer)

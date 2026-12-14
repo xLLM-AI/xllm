@@ -68,6 +68,7 @@ _EXPORTS = {
         "supports_mla_kv_cache_slot_reuse",
     ),
     "moe": (
+        "ep_moe_bf16",
         "ep_moe_w8a8",
         "cutlass_fused_moe",
         "format_cast_nz",
@@ -150,6 +151,7 @@ _EXPORTS = {
 }
 
 __all__ = [
+    "ep_moe_bf16",
     "ep_moe_w8a8",
     "rms_norm",
     "gemma_rms_norm",

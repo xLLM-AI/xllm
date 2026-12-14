@@ -100,7 +100,7 @@ class Qwen3_5DecoderLayer(nn.Module):
             device=device,
         )
         if cfg.is_moe_layer(layer_id):
-            self.mlp = self.sparse_moe_cls(cfg, dtype, device)
+            self.mlp = self._build_sparse_moe(cfg, dtype, device)
         else:
             self.mlp = self.dense_mlp_cls(
                 cfg.hidden_size,
@@ -109,6 +109,14 @@ class Qwen3_5DecoderLayer(nn.Module):
                 dtype,
                 device,
             )
+
+    def _build_sparse_moe(
+        self,
+        cfg: Qwen3_5DecoderConfig,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> nn.Module:
+        return self.sparse_moe_cls(cfg, dtype, device)
 
     def load_weights(
         self,

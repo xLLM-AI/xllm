@@ -21,6 +21,7 @@ from xllm_kernel.ops.positional_encoding import prepare_split_qkv_rmsnorm_mrope
 
 from xllm.python import kernels
 from xllm.python.layers.flash_comm1 import get_flash_comm1_context
+from xllm.python.layers.moe_parallel import TokenParallelLayout
 from xllm.python.layers.npu.flash_comm1 import FlashComm1RowParallelLinear
 from xllm.python.layers.npu.layernorm import NpuGemmaRMSNorm
 from xllm.python.layers.qwen3_5.attention import Qwen3_5Attention
@@ -103,12 +104,14 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
         positions: torch.Tensor,
         hidden: torch.Tensor,
         mrope_cos_sin: torch.Tensor | None = None,
+        *,
+        output_layout: TokenParallelLayout | None = None,
     ) -> torch.Tensor:
-        flash_comm1 = get_flash_comm1_context()
+        flash_comm1 = get_flash_comm1_context() if output_layout is None else None
         if flash_comm1 is not None:
             hidden = flash_comm1.gather(hidden)
         if not self.use_fused_qkv:
-            return super().forward(positions, hidden)
+            return super().forward(positions, hidden, mrope_cos_sin, output_layout=output_layout)
         if self._mrope_gather_pattern is None:
             raise RuntimeError("fused QKV mRoPE gather pattern is unavailable")
 
@@ -134,4 +137,4 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
             value.view(num_tokens, self.kv_size),
         )
         output = output * torch.sigmoid_(gate.view(num_tokens, self.q_size))
-        return self.o_proj(output)
+        return self._project_output(output, output_layout)

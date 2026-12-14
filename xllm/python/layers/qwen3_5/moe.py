@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import replace
 
 import torch
 import torch.nn as nn
@@ -38,18 +39,26 @@ class Qwen3_5SparseMoEBlockBase(nn.Module, ABC):
         cfg: Qwen3_5MoEConfig,
         dtype: torch.dtype,
         device: torch.device,
+        *,
+        replicate_shared_expert: bool = False,
     ) -> None:
         super().__init__()
+        self._replicate_shared_expert = replicate_shared_expert
         self.fuse_reductions = (
-            cfg.dp_size == 1 and cfg.ep_size == 1 and cfg.tp_size == cfg.moe_tp_size and cfg.tp_size > 1
+            not replicate_shared_expert
+            and cfg.dp_size == 1
+            and cfg.ep_size == 1
+            and cfg.tp_size == cfg.moe_tp_size
+            and cfg.tp_size > 1
         )
+        shared_tp_size = 1 if replicate_shared_expert else cfg.tp_size
         self.shared_expert = GatedMLP(
             cfg.hidden_size,
             cfg.shared_expert_intermediate_size,
-            cfg.tp_size,
+            shared_tp_size,
             dtype,
             device,
-            reduce_results=not self.fuse_reductions,
+            reduce_results=not self.fuse_reductions and shared_tp_size > 1,
         )
         self.shared_expert_gate = nn.Linear(
             cfg.hidden_size,
@@ -96,7 +105,8 @@ class Qwen3_5SparseMoEBlockBase(nn.Module, ABC):
         down = state.shard_value(down, "experts.down_proj", 2, context.moe_tp_rank, context.moe_tp_size)
         state.copy(self.experts.w2, self._pack_down(down), "experts.down_proj")
 
-        self.shared_expert.load_weights(state.with_prefix("shared_expert."), context)
+        shared_context = replace(context, tp_size=1, tp_rank=0) if self._replicate_shared_expert else context
+        self.shared_expert.load_weights(state.with_prefix("shared_expert."), shared_context)
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
         routed = self.experts(hidden)

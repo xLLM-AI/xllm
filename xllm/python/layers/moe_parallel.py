@@ -16,11 +16,15 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 
 from xllm.python import distributed
 from xllm.python.model_executor.forward_context import get_forward_context
+
+if TYPE_CHECKING:
+    from xllm.python.model_executor.forward_context import ExecutionMetadataSource, InputBatch, LayerCache
 
 _SHARED_EXPERT_STREAMS: dict[tuple[str, int | None], torch.npu.Stream] = {}
 
@@ -247,3 +251,87 @@ class TokenParallelLayout:
             return tensor[: self.num_tokens]
         gathered = distributed.tp_all_gather(tensor.contiguous(), 0, self.tp_size)
         return gathered[: self.num_tokens]
+
+
+@dataclass(slots=True)
+class Eplv2Metadata:
+    """Device-resident mask marking active local execution rows for EPLv2."""
+
+    local_token_mask: torch.Tensor
+
+
+class Eplv2MetadataBuilder:
+    """Builds and refreshes graph-stable active-token masks for EPLv2 models."""
+
+    metadata_type = Eplv2Metadata
+
+    def __init__(self, dp_size: int, dp_rank: int) -> None:
+        if dp_size <= 0 or not 0 <= dp_rank < dp_size:
+            raise ValueError(f"invalid EPLv2 DP geometry: size={dp_size}, rank={dp_rank}")
+        self._dp_size = dp_size
+        self._dp_rank = dp_rank
+
+    def bind_layer_caches(self, layer_caches: list[LayerCache]) -> None:
+        del layer_caches
+
+    def build(
+        self,
+        input_batch: InputBatch,
+        metadata: ExecutionMetadataSource,
+    ) -> Eplv2Metadata:
+        mask = torch.empty(
+            input_batch.num_tokens,
+            dtype=torch.bool,
+            device=input_batch.input_ids.device,
+        )
+        result = Eplv2Metadata(mask)
+        self.update_persistent(result, input_batch, metadata)
+        return result
+
+    def allocate_persistent(
+        self,
+        input_batch: InputBatch,
+        metadata: ExecutionMetadataSource,
+    ) -> Eplv2Metadata:
+        del metadata
+        capacity = input_batch.num_tokens_after_padding
+        if capacity <= 0:
+            raise ValueError("EPLv2 graph token capacity must be positive")
+        return Eplv2Metadata(
+            torch.zeros(
+                capacity,
+                dtype=torch.bool,
+                device=input_batch.input_ids.device,
+            )
+        )
+
+    def update_persistent(
+        self,
+        persistent_metadata: object,
+        input_batch: InputBatch,
+        metadata: ExecutionMetadataSource,
+    ) -> None:
+        if not isinstance(persistent_metadata, Eplv2Metadata):
+            raise TypeError("EPLv2 received invalid persistent execution metadata")
+        mask = persistent_metadata.local_token_mask
+        if mask.dim() != 1 or mask.device != input_batch.input_ids.device:
+            raise ValueError("EPLv2 local token mask must be a device one-dimensional tensor")
+        if input_batch.num_tokens > mask.numel():
+            raise RuntimeError(
+                "EPLv2 local token mask capacity is smaller than the execution batch: "
+                f"tokens={input_batch.num_tokens}, capacity={mask.numel()}"
+            )
+        if self._dp_size > 1:
+            counts = metadata.raw_dp_execution_token_counts
+            if len(counts) != self._dp_size:
+                raise RuntimeError("EPLv2 local masks require raw execution counts for every DP rank")
+            valid_rows = counts[self._dp_rank]
+            if valid_rows < 0 or valid_rows > input_batch.num_tokens:
+                raise RuntimeError(
+                    "EPLv2 local active-token rows exceed the execution batch: "
+                    f"rows={valid_rows}, tokens={input_batch.num_tokens}"
+                )
+        else:
+            valid_rows = 0 if input_batch.is_dummy else input_batch.num_tokens
+        mask[valid_rows:].zero_()
+        mask[:valid_rows].fill_(True)

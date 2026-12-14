@@ -25,6 +25,7 @@ import torch.nn as nn
 from xllm.python import kernels
 from xllm.python.layers.flash_comm1 import get_flash_comm1_context
 from xllm.python.layers.linear import ColumnParallelLinear
+from xllm.python.layers.moe_parallel import TokenParallelLayout
 from xllm.python.layers.npu.flash_comm1 import FlashComm1RowParallelLinear
 from xllm.python.layers.npu.qwen3_5.gdn_metadata import (
     GdnDecodeMetadata,
@@ -335,14 +336,21 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
             output = output.index_select(0, metadata.packed_to_dense)
         return output
 
-    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
-        flash_comm1 = get_flash_comm1_context()
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        *,
+        output_layout: TokenParallelLayout | None = None,
+    ) -> torch.Tensor:
+        flash_comm1 = get_flash_comm1_context() if output_layout is None else None
         if flash_comm1 is not None:
             hidden = flash_comm1.gather(hidden)
         metadata = get_execution_context(GdnMetadata)
         if metadata is None:
             raise RuntimeError("Qwen3.5 GDN metadata is unavailable")
         if isinstance(metadata, GdnDummyMetadata):
+            if output_layout is not None:
+                return hidden.new_zeros((output_layout.shard_tokens, hidden.shape[-1]))
             return torch.zeros_like(hidden)
         state_cache = metadata.state_caches[self.layer_id]
         if isinstance(metadata, GdnVerifyMetadata):
@@ -362,4 +370,8 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
             )
         else:
             raise TypeError(f"Unsupported Qwen3.5 GDN metadata: {type(metadata).__name__}")
-        return self.out_proj(output.reshape(-1, self.value_dim))
+        flat_output = output.reshape(-1, self.value_dim)
+        if output_layout is None:
+            return self.out_proj(flat_output)
+        reduced = output_layout.reduce_scatter(self.out_proj._forward_matmul(flat_output))
+        return reduced if self.out_proj.bias is None else reduced + self.out_proj.bias

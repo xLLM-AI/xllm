@@ -254,7 +254,8 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
       flash_comm1_options.enable_mmrs_fusion;
   constructor_config["mmrs_comm_mode"] = flash_comm1_options.mmrs_comm_mode;
   constructor_config["enable_fused_mc2"] = kernel_config.enable_fused_mc2() > 0;
-  if (is_glm5_next_target_model_type(model_args.model_type())) {
+  if (is_glm5_next_target_model_type(model_args.model_type()) ||
+      is_qwen3_5_moe_family(model_args.model_type())) {
     parallel_config["expert_parallel_degree"] =
         EPLBConfig::get_instance().expert_parallel_degree();
   }

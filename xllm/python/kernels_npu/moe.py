@@ -904,6 +904,243 @@ def ep_moe_w8a8(
     return routed_output.reshape(original_shape)
 
 
+def _alltoall_variable_rows(
+    tensor: torch.Tensor,
+    send_splits: list[int],
+    recv_splits: list[int],
+    group: torch.distributed.ProcessGroup,
+) -> torch.Tensor:
+    """Exchange variable rows, padding zero-work edges with one transport row for A3 HCCL."""
+    from xllm.python import distributed as _distributed
+
+    transport_send = [max(1, count) for count in send_splits]
+    transport_recv = [max(1, count) for count in recv_splits]
+    if transport_send != send_splits:
+        pieces = []
+        offset = 0
+        for count in send_splits:
+            pieces.append(tensor[offset : offset + count] if count else tensor.new_zeros((1, tensor.shape[1])))
+            offset += count
+        tensor = torch.cat(pieces, dim=0)
+    received = tensor.new_empty((sum(transport_recv), tensor.shape[1]))
+    _distributed.all_to_all_single_(
+        received,
+        tensor,
+        group,
+        output_split_sizes=transport_recv,
+        input_split_sizes=transport_send,
+    )
+    if transport_recv == recv_splits:
+        return received
+    pieces = []
+    offset = 0
+    for count, capacity in zip(recv_splits, transport_recv):
+        pieces.append(received[offset : offset + count])
+        offset += capacity
+    return torch.cat(pieces, dim=0)
+
+
+def _ep_grouped_bf16(
+    expanded: torch.Tensor,
+    expert_token_nums: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+) -> torch.Tensor:
+    """Compute BF16 experts for rows already grouped by local expert."""
+    if expanded.shape[0] == 0:
+        return expanded.new_empty((0, w2.shape[-1]))
+
+    from xllm.python import kernels as _kernels
+
+    group_list = expert_token_nums.to(torch.int64).contiguous()
+    gate_up = _group_gemm(
+        x=expanded,
+        weight=w13,
+        scale=None,
+        per_token_scale=None,
+        group_list=group_list,
+        split_item=2,
+        group_type=0,
+        group_list_type=1,
+        output_dtype=expanded.dtype,
+    )
+    activated = _kernels.silu_and_mul(gate_up)
+    return _group_gemm(
+        x=activated,
+        weight=w2,
+        scale=None,
+        per_token_scale=None,
+        group_list=group_list,
+        split_item=2,
+        group_type=0,
+        group_list_type=1,
+        output_dtype=expanded.dtype,
+    )
+
+
+@torch.library.custom_op("xllm_python::ep_moe_bf16", mutates_args=())
+def ep_moe_bf16(
+    hidden: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    group_ep: str,
+    ep_size: int,
+    ep_rank: int,
+    num_experts: int,
+    x_active_mask: torch.Tensor | None = None,
+    use_all_to_all: bool = False,
+) -> torch.Tensor:
+    """Run routed BF16 experts with EP transport selected by ``use_all_to_all``."""
+    from xllm.python import distributed as _distributed
+    from xllm.python.model_executor.forward_context import in_acl_graph
+
+    if hidden.ndim < 2 or hidden.shape[-1] == 0:
+        raise ValueError("EP MoE BF16 hidden must be at least 2D with positive width")
+    if hidden.dtype != torch.bfloat16:
+        raise TypeError(f"EP MoE BF16 hidden must use bfloat16, got {hidden.dtype}")
+    if topk_ids.ndim < 2 or topk_ids.shape[-1] == 0 or topk_weights.shape != topk_ids.shape:
+        raise ValueError("EP MoE BF16 topk_weights and topk_ids must have matching >=2D shapes")
+    num_tokens = hidden.numel() // hidden.shape[-1]
+    if topk_ids.numel() != num_tokens * topk_ids.shape[-1]:
+        raise ValueError("EP MoE BF16 routing token count must match hidden")
+    if not group_ep or ep_size <= 1 or not 0 <= ep_rank < ep_size:
+        raise ValueError("EP MoE BF16 requires valid EP group geometry")
+    if num_experts <= 0 or num_experts % ep_size != 0:
+        raise ValueError("EP MoE BF16 num_experts must be positive and divisible by ep_size")
+    local_experts = num_experts // ep_size
+    if w13.ndim != 3 or w2.ndim != 3 or w13.shape[0] != local_experts or w2.shape[0] != local_experts:
+        raise ValueError("EP MoE BF16 weights must match local expert count")
+    if w13.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16:
+        raise TypeError("EP MoE BF16 weights must use bfloat16")
+    if w13.shape[1] != hidden.shape[-1] or w2.shape[2] != hidden.shape[-1] or w13.shape[2] != 2 * w2.shape[1]:
+        raise ValueError("EP MoE BF16 weight dimensions must match hidden size and gate/up layout")
+    if x_active_mask is not None:
+        if x_active_mask.ndim != 1 or x_active_mask.numel() != num_tokens or x_active_mask.dtype != torch.bool:
+            raise ValueError(f"EP MoE BF16 x_active_mask must be 1D bool of length {num_tokens}")
+
+    original_shape = hidden.shape
+    topk = topk_ids.shape[-1]
+    if use_all_to_all:
+        if in_acl_graph():
+            raise ValueError("Variable-size All-to-AllV requires eager execution")
+        group = _distributed.get_process_group(hidden.device, group_ep)
+        if group.size() != ep_size or group.rank() != ep_rank:
+            raise ValueError("All-to-AllV process group does not match the configured EP layout")
+        flat = hidden.reshape(-1, hidden.shape[-1])
+        mask = (
+            x_active_mask
+            if x_active_mask is not None
+            else torch.ones(flat.shape[0], dtype=torch.bool, device=flat.device)
+        )
+        active = flat[mask]
+        ids = topk_ids.reshape(flat.shape[0], topk)[mask].to(torch.int32).contiguous()
+        weights = topk_weights.reshape(flat.shape[0], topk)[mask].to(flat.dtype).contiguous()
+        if active.shape[0]:
+            expanded, row_map, counts, _ = moe_init_routing_v2(
+                active,
+                ids,
+                scale=None,
+                active_num=ids.numel(),
+                expert_num=num_experts,
+                expert_tokens_num_type=1,
+                expert_tokens_num_flag=True,
+                active_expert_range=[0, num_experts],
+                quant_mode=-1,
+            )
+            counts = counts[:num_experts].to(torch.int64).contiguous()
+        else:
+            counts = torch.zeros(num_experts, dtype=torch.int64, device=flat.device)
+            row_map = torch.empty(0, dtype=torch.int32, device=flat.device)
+            expanded = flat.new_empty((0, flat.shape[1]))
+
+        received_counts = torch.empty_like(counts)
+        torch.distributed.all_to_all_single(received_counts, counts, group=group)
+        host_counts = torch.stack((counts, received_counts)).cpu().reshape(2, ep_size, local_experts)
+        send_splits = host_counts[0].sum(1).tolist()
+        recv_splits = host_counts[1].sum(1).tolist()
+        recv_rows = sum(recv_splits)
+        received = _alltoall_variable_rows(expanded, send_splits, recv_splits, group)
+
+        # Keep permutation on AiCore: integer argsort falls back to AiCPU.
+        expert_ids = torch.arange(local_experts, dtype=torch.float32, device=flat.device).repeat(ep_size)
+        recv_experts = torch.repeat_interleave(expert_ids, received_counts, output_size=recv_rows)
+        order = torch.argsort(recv_experts, stable=True)
+        grouped = received.index_select(0, order)
+        group_list = received_counts.reshape(ep_size, local_experts).sum(0)
+        expert_output = _ep_grouped_bf16(grouped, group_list, w13, w2)
+        unsorted = torch.empty_like(expert_output)
+        unsorted.index_copy_(0, order, expert_output)
+        returned = _alltoall_variable_rows(unsorted, recv_splits, send_splits, group)
+        output = torch.zeros_like(flat)
+        if active.shape[0]:
+            output[mask] = moe_token_unpermute(
+                permuted_tokens=returned,
+                sorted_indices=row_map.abs().to(torch.int32),
+                probs=weights,
+            )
+        return output.reshape(original_shape)
+
+    hidden_2d = hidden.reshape(-1, hidden.shape[-1]).contiguous()
+    if hidden_2d.shape[0] > 512:
+        raise ValueError("A3 MC2 dispatch supports at most 512 source rows per rank")
+    topk_ids_2d = topk_ids.reshape(-1, topk).to(torch.int32).contiguous()
+    # Preserve Qwen BF16 routing-weight rounding before MC2's FP32 interface.
+    topk_weights_2d = topk_weights.reshape(-1, topk).to(hidden.dtype).to(torch.float32).contiguous()
+    active_mask = x_active_mask.contiguous() if x_active_mask is not None else None
+    (
+        expand_x,
+        _,
+        assist_info_for_combine,
+        expert_token_nums,
+        ep_recv_counts,
+        tp_recv_counts,
+        _,
+    ) = moe_distribute_dispatch_v2(
+        x=hidden_2d,
+        expert_ids=topk_ids_2d,
+        x_active_mask=active_mask,
+        group_ep=group_ep,
+        ep_world_size=ep_size,
+        ep_rank_id=ep_rank,
+        moe_expert_num=num_experts,
+    )
+    expert_output = _ep_grouped_bf16(expand_x, expert_token_nums, w13, w2)
+    routed_output = moe_distribute_combine_v2(
+        expand_x=expert_output,
+        expert_ids=topk_ids_2d,
+        assist_info_for_combine=assist_info_for_combine,
+        ep_send_counts=ep_recv_counts,
+        expert_scales=topk_weights_2d,
+        tp_send_counts=tp_recv_counts,
+        x_active_mask=active_mask,
+        group_ep=group_ep,
+        ep_world_size=ep_size,
+        ep_rank_id=ep_rank,
+        moe_expert_num=num_experts,
+    )
+    return routed_output.reshape(original_shape)
+
+
+@ep_moe_bf16.register_fake
+def _ep_moe_bf16_fake(
+    hidden: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    group_ep: str,
+    ep_size: int,
+    ep_rank: int,
+    num_experts: int,
+    x_active_mask: torch.Tensor | None = None,
+    use_all_to_all: bool = False,
+) -> torch.Tensor:
+    del topk_weights, topk_ids, w13, w2, group_ep, ep_size, ep_rank, num_experts, x_active_mask, use_all_to_all
+    return torch.empty_like(hidden)
+
+
 def moe_fused_topk(
     gating_output: torch.Tensor,
     topk: int,
@@ -1291,6 +1528,7 @@ def moe_gmm2_combine(
 
 
 __all__ = [
+    "ep_moe_bf16",
     "ep_moe_w8a8",
     "dequant_swiglu_quant",
     "moe_gating_top_k_hash",

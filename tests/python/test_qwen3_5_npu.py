@@ -2274,3 +2274,231 @@ def test_npu_moe_falls_back_when_capacity_exceeds_limit(
     assert output is expected
     fallback.assert_called_once_with(hidden)
     mega_moe.assert_not_called()
+
+
+def _eplv2_qwen3_5_config(**overrides: object) -> Qwen3_5Config:
+    model_cfg: dict[str, object] = {
+        "hidden_size": 1024,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 2,
+        "head_dim": 128,
+        "intermediate_size": 2048,
+        "layer_types": ["full_attention"],
+        "linear_num_key_heads": 4,
+        "linear_num_value_heads": 8,
+        "num_experts": 8,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 256,
+        "shared_expert_intermediate_size": 256,
+        "dtype": "bfloat16",
+    }
+    parallel_cfg: dict[str, object] = {
+        "tp_size": 2,
+        "tp_rank": 0,
+        "dp_size": 2,
+        "dp_rank": 0,
+        "world_size": 4,
+        "moe_tp_size": 1,
+        "moe_tp_rank": 0,
+        "ep_size": 4,
+        "ep_rank": 0,
+        "expert_parallel_degree": 2,
+    }
+    for k, v in overrides.items():
+        if k in parallel_cfg:
+            parallel_cfg[k] = v
+        else:
+            model_cfg[k] = v
+    return Qwen3_5Config.from_dict(model_cfg, parallel_cfg)
+
+
+def test_qwen3_5_eplv2_mc2_and_alltoall_dispatch_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xllm.python.layers.moe_parallel import Eplv2CommPolicy, TokenParallelLayout
+
+    cfg = _eplv2_qwen3_5_config(
+        hidden_size=1024,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        head_dim=128,
+        num_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=256,
+        shared_expert_intermediate_size=256,
+        tp_size=2,
+        tp_rank=0,
+        dp_size=2,
+        dp_rank=0,
+        world_size=4,
+        moe_tp_size=1,
+        moe_tp_rank=0,
+        ep_size=4,
+        ep_rank=0,
+        expert_parallel_degree=2,
+    )
+    policy = Eplv2CommPolicy(mc2_capacity=4, mode="auto")
+    block = NpuQwen3_5SparseMoEBlock(cfg, torch.bfloat16, torch.device("cpu"), comm_policy=policy)
+    assert block._replicate_shared_expert is True
+    assert block.fuse_reductions is False
+    assert block.shared_expert.gate_up_proj.weight.shape == (512, 1024)
+
+    monkeypatch.setattr(distributed, "moe_ep_hccl_info", lambda _dev: ("ep_group_0", 0, 4))
+    block.process_weights_after_loading()
+    assert block.experts._ep_group_name == "ep_group_0"
+
+    calls: list[dict[str, object]] = []
+
+    def fake_ep_moe_bf16(
+        hidden: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        *,
+        group_ep: str,
+        ep_size: int,
+        ep_rank: int,
+        num_experts: int,
+        x_active_mask: torch.Tensor | None = None,
+        use_all_to_all: bool = False,
+    ) -> torch.Tensor:
+        calls.append(
+            {
+                "rows": hidden.shape[0],
+                "group_ep": group_ep,
+                "ep_size": ep_size,
+                "ep_rank": ep_rank,
+                "num_experts": num_experts,
+                "mask": x_active_mask.clone() if x_active_mask is not None else None,
+                "use_all_to_all": use_all_to_all,
+            }
+        )
+        return torch.ones_like(hidden)
+
+    monkeypatch.setattr(kernels, "ep_moe_bf16", fake_ep_moe_bf16, raising=False)
+    monkeypatch.setattr(block, "_forward_shared_expert", lambda h: torch.full_like(h, 2))
+    monkeypatch.setattr(
+        block.experts,
+        "_route",
+        lambda logits: (
+            torch.full((logits.shape[0], 2), 0.5, dtype=logits.dtype),
+            torch.zeros((logits.shape[0], 2), dtype=torch.int32),
+        ),
+    )
+
+    # Case 1: MC2 path with DP padding (shard=2, dispatch_rows=4) and inactive tail row.
+    layout_mc2 = TokenParallelLayout(num_tokens=3, tp_size=2, tp_rank=0, routed_backend="mc2", dispatch_rows=4)
+    hidden = torch.zeros(2, 1024, dtype=torch.bfloat16)
+    mask = torch.tensor([True, False], dtype=torch.bool)
+    out = block(hidden, token_layout=layout_mc2, token_mask=mask)
+    assert out.shape == (2, 1024)
+    assert calls[-1]["use_all_to_all"] is False
+    assert calls[-1]["rows"] == 4
+    assert calls[-1]["group_ep"] == "ep_group_0"
+    assert torch.equal(calls[-1]["mask"], torch.tensor([True, False, False, False]))
+    assert torch.all(out[0] == 3)
+    assert torch.all(out[1] == 0)
+
+    # Case 2: All-to-AllV path (eager rows exceeding MC2 capacity).
+    layout_a2a = TokenParallelLayout(num_tokens=12, tp_size=2, tp_rank=0, routed_backend="alltoall", dispatch_rows=6)
+    hidden_a2a = torch.zeros(6, 1024, dtype=torch.bfloat16)
+    mask_a2a = torch.ones(6, dtype=torch.bool)
+    out_a2a = block(hidden_a2a, token_layout=layout_a2a, token_mask=mask_a2a)
+    assert out_a2a.shape == (6, 1024)
+    assert calls[-1]["use_all_to_all"] is True
+    assert calls[-1]["rows"] == 6
+    assert calls[-1]["group_ep"] == "moe_ep"
+
+
+def test_qwen3_5_eplv2_config_validation() -> None:
+    cfg = _eplv2_qwen3_5_config(
+        num_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=256,
+        shared_expert_intermediate_size=256,
+        tp_size=2,
+        dp_size=2,
+        world_size=4,
+        moe_tp_size=2,
+        ep_size=2,
+        expert_parallel_degree=2,
+    )
+    with pytest.raises(ValueError, match="ep_size == world_size"):
+        cfg.validate()
+
+
+def test_qwen3_5_eplv2_sp_decoder_layer_gathers_and_reduce_scatters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xllm.python.layers.moe_parallel import Eplv2CommPolicy, TokenParallelLayout
+    from xllm.python.layers.npu.qwen3_5.decoder_layer import NpuQwen3_5DecoderLayer
+    from xllm.python.layers.qwen3_5.common import PartialRotaryEmbedding
+
+    cfg = _eplv2_qwen3_5_config(
+        hidden_size=1024,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        head_dim=128,
+        num_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=256,
+        shared_expert_intermediate_size=256,
+        layer_types=["full_attention"],
+        num_hidden_layers=1,
+        tp_size=2,
+        tp_rank=0,
+        dp_size=2,
+        dp_rank=0,
+        world_size=4,
+        moe_tp_size=1,
+        moe_tp_rank=0,
+        ep_size=4,
+        ep_rank=0,
+        expert_parallel_degree=2,
+    )
+    policy = Eplv2CommPolicy(mc2_capacity=4, mode="auto")
+    rotary = PartialRotaryEmbedding(128, 32, 128, 1e6, torch.bfloat16, torch.device("cpu"))
+    layer = NpuQwen3_5DecoderLayer(cfg, 0, torch.device("cpu"), rotary, comm_policy=policy)
+    monkeypatch.setattr(layer.input_layernorm, "forward", lambda x, r=None: (x, x) if r is not None else x)
+    monkeypatch.setattr(layer.post_attention_layernorm, "forward", lambda x, r: (x + r, x + r))
+
+    seen: dict[str, object] = {}
+
+    def fake_attn(positions, attn_input, mrope_cos_sin=None, *, output_layout=None):
+        seen["attn_rows"] = attn_input.shape[0]
+        seen["output_layout"] = output_layout
+        return attn_input[: output_layout.shard_tokens]
+
+    def fake_mlp(hidden, *, token_layout=None, token_mask=None):
+        seen["mlp_rows"] = hidden.shape[0]
+        seen["token_layout"] = token_layout
+        seen["token_mask"] = token_mask
+        return hidden
+
+    monkeypatch.setattr(layer.self_attn, "forward", fake_attn)
+    monkeypatch.setattr(layer.mlp, "forward", fake_mlp)
+
+    layout = TokenParallelLayout(num_tokens=4, tp_size=2, tp_rank=0, routed_backend="mc2", dispatch_rows=2)
+    monkeypatch.setattr(
+        distributed,
+        "tp_all_gather",
+        lambda tensor, dim, world_size: tensor.repeat(world_size, 1),
+    )
+    hidden = torch.ones(2, 1024, dtype=torch.bfloat16)
+    mask = torch.tensor([True, True], dtype=torch.bool)
+    out, residual = layer(
+        hidden,
+        None,
+        torch.arange(4),
+        output_layout=layout,
+        token_mask=mask,
+    )
+    assert out.shape == (2, 1024)
+    assert residual is not None and residual.shape == (2, 1024)
+    assert seen["attn_rows"] == 4
+    assert seen["mlp_rows"] == 2
+    assert seen["output_layout"] is layout
+    assert seen["token_layout"] is layout
+    assert seen["token_mask"] is mask
