@@ -87,7 +87,25 @@ class HostLinearStateBlockManager final : public BlockManagerImpl {
  public:
   explicit HostLinearStateBlockManager(BlockManager::Options options);
 
+  CacheBlockGrowthRequirements cache_growth_requirements(
+      const Sequence& sequence,
+      const KVCacheState& kv_state,
+      size_t num_tokens) const override;
+
+  std::optional<CacheGrowthReservation> reserve_for_sequence(
+      Sequence* seq,
+      const KVCacheState& kv_state,
+      size_t num_tokens) override;
+
+  void commit_for_sequence(Sequence* seq,
+                           KVCacheState& kv_state,
+                           const CacheGrowthReservation& reserved) override;
+
   void trim_prefetch_blocks(Sequence& seq, size_t max_hit_tokens) override;
+
+ private:
+  size_t target_checkpoint_index(const Sequence& sequence,
+                                 size_t num_tokens) const;
 };
 
 }  // namespace xllm

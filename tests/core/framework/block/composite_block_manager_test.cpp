@@ -1648,6 +1648,73 @@ TEST(CompositeBlockManagerTest,
 }
 
 TEST(CompositeBlockManagerTest,
+     LinearTailCheckpointPublishesAndReusesSubChunkPrefix) {
+  BlockManager::Options options;
+  options.num_blocks(64)
+      .block_size(4)
+      .enable_prefix_cache(true)
+      .enable_linear_state(true)
+      .linear_state_num_slots(16)
+      .linear_state_chunk_stride(4);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
+
+  // First prompt has 10 tokens (< chunk_stride=16): prefill caps at block-
+  // aligned tail 8, then processes remaining 2 tokens to publish checkpoint 8.
+  Sequence first = MakeTestSequence(0, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+  ASSERT_TRUE(manager.allocate_sequence(&first, 8));
+  first.kv_state().set_kv_cache_tokens_num(8);
+  ASSERT_TRUE(manager.allocate_sequence(&first, 10));
+  const int32_t published_slot =
+      first.kv_state().blocks(BlockType::LINEAR).front().id();
+  first.kv_state().set_kv_cache_tokens_num(10);
+  manager.publish_prefix(&first, 10);
+
+  // Second prompt shares the first 8 tokens with a different suffix.
+  Sequence second = MakeTestSequence(1, {1, 2, 3, 4, 5, 6, 7, 8, 99, 100});
+  manager.allocate_shared_for_sequence(&second);
+  EXPECT_EQ(second.kv_cache_tokens_num(), 8u);
+  EXPECT_EQ(second.get_linear_state_slot_id(), published_slot);
+
+  manager.deallocate_for_sequence(&second);
+  manager.deallocate_for_sequence(&first);
+}
+
+TEST(CompositeBlockManagerTest,
+     HostLinearStateBlockManagerAllocatesSingleSlotAtCheckpointIndex) {
+  BlockManager::Options host_opts;
+  host_opts.num_blocks(16)
+      .block_size(4)
+      .enable_prefix_cache(true)
+      .enable_linear_state(true);
+  HostLinearStateBlockManager host_mgr(host_opts);
+
+  Sequence seq =
+      MakeTestSequence(0, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14});
+  // Simulate device progress at token 12 (checkpoint index 3).
+  seq.kv_state().set_kv_cache_tokens_num(12);
+
+  const auto req =
+      host_mgr.cache_growth_requirements(seq, seq.host_kv_state(), 12);
+  EXPECT_EQ(req.additional_blocks, 1u);
+
+  auto reserved = host_mgr.reserve_for_sequence(&seq, seq.host_kv_state(), 12);
+  ASSERT_TRUE(reserved.has_value());
+  ASSERT_EQ(reserved->size(), 1u);
+  host_mgr.commit_for_sequence(&seq, seq.host_kv_state(), *reserved);
+  auto blocks = std::move(*reserved).take_blocks();
+  seq.host_kv_state().add_blocks(host_mgr.partition_id(), blocks);
+
+  const Slice<Block> host_blocks =
+      seq.host_kv_state().blocks(host_mgr.partition_id());
+  ASSERT_EQ(host_blocks.size(), 3u);
+  EXPECT_FALSE(host_blocks[0].is_valid());
+  EXPECT_FALSE(host_blocks[1].is_valid());
+  EXPECT_TRUE(host_blocks[2].is_valid());
+  // Only 1 physical block was consumed out of 15 usable blocks (16 - padding).
+  EXPECT_EQ(host_mgr.num_free_blocks(), 14u);
+}
+
+TEST(CompositeBlockManagerTest,
      LinearPrefixCacheRejectsUnresolvedCheckpointInterval) {
   BlockManager::Options options;
   options.num_blocks(64)

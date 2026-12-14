@@ -55,6 +55,7 @@ namespace xllm {
 class DistributedWorkerManager;
 class RequestPriorityQueue;
 class SchedulerPolicy;
+class LinearPrefixAdmissionPolicy;
 class ModelResidencyCoordinator;
 struct SchedulerState;
 
@@ -172,6 +173,7 @@ class ContinuousSchedulerBase : public Scheduler {
 
   // Policy object that encapsulates all batch-assembly logic.
   std::unique_ptr<SchedulerPolicy> policy_;
+  std::unique_ptr<LinearPrefixAdmissionPolicy> linear_prefix_admission_policy_;
 
   // the engine to run the batch
   Engine* resource_engine_;

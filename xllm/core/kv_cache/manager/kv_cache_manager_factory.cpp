@@ -54,8 +54,15 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
     CHECK_LE(prefill_policy.chunk_tokens(),
              static_cast<int64_t>(std::numeric_limits<int32_t>::max()))
         << "Linear checkpoint interval exceeds int32_t range";
+    // Use KV block_size as LINEAR checkpoint granularity when prefill prefix
+    // caching is enabled so block-aligned tails and hot front prefixes can be
+    // published and restored at sub-chunk boundaries.
+    const bool prefill_prefix_cache =
+        options.enable_prefix_cache() && !options.instance_is_decode();
     options.linear_state_chunk_stride(
-        static_cast<int32_t>(prefill_policy.chunk_tokens()));
+        prefill_prefix_cache
+            ? static_cast<int32_t>(options.block_size())
+            : static_cast<int32_t>(prefill_policy.chunk_tokens()));
   }
   const ModelCacheLayout& model_layout = *kv_cache_capacity.model_layout();
   KVCacheShape shape(kv_cache_capacity, model_layout);

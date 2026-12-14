@@ -44,6 +44,7 @@ limitations under the License.
 #include "core/scheduler/scheduler_policy.h"
 #include "core/util/timer.h"
 #include "core/util/utils.h"
+#include "scheduler/linear_prefix_admission_policy.h"
 
 namespace xllm {
 
@@ -144,6 +145,28 @@ ContinuousSchedulerBase::ContinuousSchedulerBase(
 
   // Construct the scheduling policy from the resolved BatchMode.
   policy_ = create_scheduler_policy(batch_mode_, options_);
+
+  const auto& cache_options = kv_cache_manager_->options();
+  const int32_t block_size = kv_cache_manager_->block_size();
+  const int32_t chunk_size =
+      static_cast<int32_t>(prefill_policy_.chunk_tokens());
+  const bool admission_enabled =
+      options_.enable_prefix_cache() && cache_options.enable_prefix_cache() &&
+      batch_mode_.enable_chunked_prefill &&
+      ::xllm::has_linear_attention_layers(resource_engine_->model_args()) &&
+      cache_options.enable_linear_state() &&
+      options_.instance_role() != InstanceRole::DECODE && block_size > 0 &&
+      chunk_size > 0 && block_size % chunk_size != 0;
+  if (admission_enabled) {
+    LinearPrefixAdmissionPolicy::Options admission_options{
+        .chunk_size = chunk_size,
+        .num_lookahead_tokens_ =
+            static_cast<size_t>(std::max(options_.num_speculative_tokens(), 0)),
+    };
+    linear_prefix_admission_policy_ =
+        std::make_unique<LinearPrefixAdmissionPolicy>(
+            static_cast<size_t>(block_size), admission_options);
+  }
 
   cancel_request_queue_ = std::make_shared<CancelRequestQueue>();
   output_dispatcher_ = std::make_unique<RequestOutputDispatcher>(
@@ -413,6 +436,7 @@ SchedulerState ContinuousSchedulerBase::make_state() {
       .running_sequences = running_sequences_,
       .running_sequences_budgets = running_sequences_budgets_,
       .kv_cache_manager = kv_cache_manager_,
+      .linear_prefix_admission_policy = linear_prefix_admission_policy_.get(),
       .profile_manager = profile_manager_.get(),
       .output_dispatcher = output_dispatcher_.get(),
       .model_args = resource_engine_->model_args(),

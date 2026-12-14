@@ -119,6 +119,7 @@ class KVCacheManager {
     return options_.enable_vmm_kvcache();
   }
   virtual const std::string& model_id() const { return options_.model_id(); }
+  const Options& options() const { return options_; }
 
   virtual void begin_prefix_batch();
   virtual void prepare_prefix_consumer(Sequence* sequence);

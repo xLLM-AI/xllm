@@ -285,7 +285,14 @@ class Sequence final {
   // Extend `linear_state_hashes_` to cover any newly completed full chunks at
   // the given stride. Cheap (no-op) when no new full chunk is available, so it
   // is safe to call before every match()/save-boundary check.
-  void update_linear_state_hashes(uint32_t chunk_stride);
+  void update_linear_state_hashes(uint32_t block_size);
+
+  std::optional<size_t> linear_prefix_checkpoint_tokens() const {
+    return linear_prefix_checkpoint_tokens_;
+  }
+  void set_linear_prefix_checkpoint_tokens(size_t checkpoint_tokens) {
+    linear_prefix_checkpoint_tokens_ = checkpoint_tokens;
+  }
 
   // whether the prefill stage has been cached.
   bool if_cache_block_for_prefill() {
@@ -527,9 +534,13 @@ class Sequence final {
   // token rewrite; see linear_state_hashes()/update_linear_state_hashes().
   std::vector<XXH3Key> linear_state_hashes_;
 
-  // Chunk stride used to compute `linear_state_hashes_` (0 until first
+  // Block stride used to compute `linear_state_hashes_` (0 until first
   // computed).
   uint32_t linear_hash_stride_ = 0;
+
+  // Planned hot front prefix checkpoint length in tokens for linear-state
+  // chunked prefill (empty until planned once per sequence).
+  std::optional<size_t> linear_prefix_checkpoint_tokens_;
 
   std::optional<JsonObjectGrammarState> json_object_state_;
 

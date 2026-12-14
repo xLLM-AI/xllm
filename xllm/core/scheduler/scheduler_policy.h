@@ -41,6 +41,8 @@ class ModelArgs;
 // SchedulerState provides explicit access to the scheduler's internal state.
 // The SchedulerPolicy operates solely through this boundary -- it never
 // accesses ContinuousScheduler members directly.
+class LinearPrefixAdmissionPolicy;
+
 struct SchedulerState {
   // Queues (unified -- no separate online/offline distinction).
   // prefill_queue: holds new prefill requests (kv_cache_tokens_num == 0)
@@ -60,6 +62,7 @@ struct SchedulerState {
 
   // Infrastructure.
   KVCacheManager* kv_cache_manager;
+  LinearPrefixAdmissionPolicy* linear_prefix_admission_policy = nullptr;
   ProfileManager* profile_manager;
   RequestOutputDispatcher* output_dispatcher;
   const ModelArgs& model_args;

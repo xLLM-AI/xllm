@@ -182,6 +182,72 @@ HostLinearStateBlockManager::HostLinearStateBlockManager(
                            .num_lookahead_tokens(/*value=*/0)
                            .cache_retention(CacheRetention::RECURRENT)) {}
 
+size_t HostLinearStateBlockManager::target_checkpoint_index(
+    const Sequence& sequence,
+    size_t num_tokens) const {
+  const KVCacheState& device_state = sequence.kv_state();
+  size_t checkpoint = device_state.num_cached_blocks(BlockType::LINEAR);
+  const size_t ready = device_state.kv_cache_tokens_num();
+  const size_t width = block_size();
+  if (width > 0) {
+    if (ready > 0 && ready % width == 0) {
+      checkpoint = std::max(checkpoint, ready / width);
+    }
+    if (num_tokens > 0 && num_tokens % width == 0) {
+      checkpoint = std::max(checkpoint, num_tokens / width);
+    }
+  }
+  return checkpoint;
+}
+
+CacheBlockGrowthRequirements
+HostLinearStateBlockManager::cache_growth_requirements(
+    const Sequence& sequence,
+    const KVCacheState& kv_state,
+    size_t num_tokens) const {
+  const size_t checkpoint = target_checkpoint_index(sequence, num_tokens);
+  const Slice<Block> existing = kv_state.blocks(partition_id());
+  const bool needs_slot = checkpoint > existing.size();
+  return {.additional_blocks = needs_slot ? 1u : 0u};
+}
+
+std::optional<CacheGrowthReservation>
+HostLinearStateBlockManager::reserve_for_sequence(Sequence* seq,
+                                                  const KVCacheState& kv_state,
+                                                  size_t num_tokens) {
+  if (seq == nullptr) {
+    return std::nullopt;
+  }
+  const size_t checkpoint = target_checkpoint_index(*seq, num_tokens);
+  const Slice<Block> existing = kv_state.blocks(partition_id());
+  if (checkpoint <= existing.size()) {
+    return CacheGrowthReservation{};
+  }
+  std::vector<Block> allocated = allocate(1);
+  if (allocated.empty()) {
+    return std::nullopt;
+  }
+  return CacheGrowthReservation(
+      std::move(allocated),
+      RecurrentCheckpointCommit{.index = checkpoint, .publish = false});
+}
+
+void HostLinearStateBlockManager::commit_for_sequence(
+    Sequence* /*seq*/,
+    KVCacheState& kv_state,
+    const CacheGrowthReservation& reserved) {
+  const auto& checkpoint = reserved.checkpoint();
+  if (!checkpoint.has_value() || checkpoint->index == 0) {
+    return;
+  }
+  std::vector<Block>* blocks = kv_state.mutable_blocks(partition_id());
+  if (blocks->size() < checkpoint->index - 1) {
+    // Keep intermediate logical indices as empty placeholders so the single
+    // physical host slot lands at exact index `checkpoint->index - 1`.
+    blocks->resize(checkpoint->index - 1);
+  }
+}
+
 void HostLinearStateBlockManager::trim_prefetch_blocks(Sequence& seq,
                                                        size_t max_hit_tokens) {
   KVCacheState& host_state = seq.host_kv_state();

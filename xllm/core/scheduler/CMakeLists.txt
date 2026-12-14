@@ -16,8 +16,10 @@ cc_library(
     scheduler_metrics.h
     scheduler_notifier.h
     kv_cache_prefetcher.h
+    linear_prefix_admission_policy.h
   SRCS
     scheduler_policy.cpp
+    linear_prefix_admission_policy.cpp
     prefill_first_policy.cpp
     decode_first_policy.cpp
     unified_policy.cpp

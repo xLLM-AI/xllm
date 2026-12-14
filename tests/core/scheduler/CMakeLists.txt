@@ -32,6 +32,7 @@ cc_test(
     scheduler_metrics_test.cpp
     continuous_scheduler_test.cpp
     scheduler_policy_test.cpp
+    linear_prefix_admission_policy_test.cpp
   DEPS ${_scheduler_test_deps}
 )
 

@@ -631,10 +631,13 @@ void Sequence::invalidate_block_hashes_from(size_t token_index) {
   }
 }
 
-void Sequence::update_linear_state_hashes(uint32_t chunk_stride) {
-  linear_hash_stride_ = chunk_stride;
+void Sequence::update_linear_state_hashes(uint32_t block_size) {
+  if (block_size == 0) {
+    return;
+  }
+  linear_hash_stride_ = block_size;
   extend_prefix_hashes(
-      mm_data_, this->tokens(), chunk_stride, linear_state_hashes_);
+      mm_data_, this->tokens(), block_size, linear_state_hashes_);
 }
 
 void Sequence::invalidate_linear_state_hashes_from(size_t token_index) {

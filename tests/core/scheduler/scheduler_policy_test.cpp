@@ -4519,4 +4519,43 @@ TEST(SchedulerPolicyTest, FcfsDecodeHandoffAndTerminalCleanup) {
   EXPECT_EQ(running_requests.front(), older_waiter);
 }
 
+TEST(SchedulerPolicyTest, LinearTailAndHotFrontPrefixCapPrefillChunks) {
+  ScopedConfigValue<bool> chunked_guard(
+      SchedulerConfig::get_instance().enable_chunked_prefill(), true);
+  ScopedConfigValue<bool> cache_guard(
+      KVCacheConfig::get_instance().enable_prefix_cache(), true);
+
+  auto options = create_scheduler_options(/*max_tokens_per_batch=*/1024,
+                                          /*max_seqs_per_batch=*/16,
+                                          /*max_decode_rounds=*/0,
+                                          /*max_tokens_per_chunk=*/512,
+                                          /*dp_size=*/1,
+                                          "fcfs");
+  options.enable_mix_batch(true);
+  FakeEngine engine(/*num_blocks=*/128,
+                    /*block_size=*/128,
+                    /*enable_prefix_cache=*/true,
+                    /*dp_size=*/1,
+                    /*enable_linear_attention=*/true,
+                    /*speculative_tokens=*/0,
+                    /*linear_state_chunk_stride=*/512);
+  TestableContinuousScheduler scheduler(&engine, options);
+
+  // Prompt of 300 tokens (< chunk_stride=512, not multiple of block_size=128)
+  // must stop at block-aligned tail 256 before finishing remaining 44 tokens.
+  auto tail_reqs =
+      generate_request({300}, {1}, std::nullopt, std::nullopt, 10000);
+  Sequence* tail_seq = tail_reqs.front()->sequences().front().get();
+  scheduler.add_request(tail_reqs.front());
+  for (const size_t expected : {256u, 44u}) {
+    auto batches = scheduler.prepare_batch_test();
+    ASSERT_EQ(batches.size(), 1u);
+    ASSERT_EQ(batches.front().size(), 1u);
+    EXPECT_EQ(batches.front().get_allowed_max_tokens().front(), expected);
+    tail_seq->kv_state().set_kv_cache_tokens_num(
+        tail_seq->kv_cache_tokens_num() + expected);
+  }
+  engine.kv_cache_manager()->deallocate(tail_seq);
+}
+
 }  // namespace xllm

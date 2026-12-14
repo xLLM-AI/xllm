@@ -30,6 +30,7 @@ limitations under the License.
 #include "framework/batch/batch_factory.h"
 #include "framework/model/model_args.h"
 #include "framework/request/priority_comparator.h"
+#include "scheduler/linear_prefix_admission_policy.h"
 #include "util/timer.h"
 #include "util/utils.h"
 
@@ -581,6 +582,62 @@ SchedulerPolicy::schedule_one_prefill_request(
              : PrefillScheduleResult::DEFERRED;
 }
 
+namespace {
+
+size_t maybe_cap_linear_state_prefill_chunk(size_t current_tokens,
+                                            size_t candidate_tokens,
+                                            size_t chunk_stride,
+                                            const SchedulerState& state,
+                                            Sequence* seq) {
+  if (candidate_tokens == 0 || !state.enable_prefix_cache ||
+      !has_linear_attention_layers(state.model_args) ||
+      state.kv_cache_manager == nullptr || seq == nullptr ||
+      !seq->is_prefill_stage()) {
+    return candidate_tokens;
+  }
+  if (state.options.instance_role() == InstanceRole::DECODE) {
+    return candidate_tokens;
+  }
+
+  const int32_t block_size = state.kv_cache_manager->block_size();
+  if (chunk_stride == 0 || block_size <= 0) {
+    return candidate_tokens;
+  }
+
+  const size_t prompt_tokens = seq->num_prompt_tokens();
+  const size_t offset = current_tokens % chunk_stride;
+  size_t tokens_to_next_checkpoint =
+      (offset == 0) ? chunk_stride : (chunk_stride - offset);
+
+  // Stop at the last KV-block-aligned tail before an unaligned prompt end so
+  // subsequent requests sharing that prefix can restore the linear state.
+  const size_t block_aligned_tail =
+      (prompt_tokens / static_cast<size_t>(block_size)) *
+      static_cast<size_t>(block_size);
+  const bool has_unaligned_tail =
+      (prompt_tokens > static_cast<size_t>(block_size)) &&
+      (block_aligned_tail != prompt_tokens) &&
+      (block_aligned_tail % chunk_stride != 0);
+  if (has_unaligned_tail && block_aligned_tail > current_tokens) {
+    tokens_to_next_checkpoint = std::min(tokens_to_next_checkpoint,
+                                         block_aligned_tail - current_tokens);
+  }
+
+  // Also stop at a hot front prefix boundary observed across distinct suffixes.
+  const size_t hot_prefix =
+      state.linear_prefix_admission_policy == nullptr
+          ? 0
+          : state.linear_prefix_admission_policy->plan_checkpoint(seq);
+  if (seq->kv_state().prefix_cache_matched() && hot_prefix > current_tokens) {
+    tokens_to_next_checkpoint =
+        std::min(tokens_to_next_checkpoint, hot_prefix - current_tokens);
+  }
+
+  return std::min(candidate_tokens, tokens_to_next_checkpoint);
+}
+
+}  // namespace
+
 size_t SchedulerPolicy::compute_prefill_tokens(Sequence* seq,
                                                size_t remaining_budget,
                                                const SchedulerState& state) {
@@ -607,7 +664,8 @@ size_t SchedulerPolicy::compute_prefill_tokens(Sequence* seq,
                                            state.kv_cache_manager->block_size(),
                                            remaining_in_seq);
 
-  return num_tokens;
+  return maybe_cap_linear_state_prefill_chunk(
+      kv_cache_tokens_num, num_tokens, max_tokens_per_chunk, state, seq);
 }
 
 bool SchedulerPolicy::allocate_for_prefill(Sequence* seq,
@@ -634,17 +692,14 @@ bool SchedulerPolicy::allocate_for_prefill(Sequence* seq,
   }
 
   const size_t kv_cache_tokens_num = seq->kv_cache_tokens_num();
-  size_t max_handle_num_tokens =
+  token_budget = maybe_cap_linear_state_prefill_chunk(
+      kv_cache_tokens_num,
+      token_budget,
+      static_cast<size_t>(prefill_policy_.chunk_tokens()),
+      state,
+      seq);
+  const size_t max_handle_num_tokens =
       std::min(kv_cache_tokens_num + token_budget, seq->num_tokens());
-  if (has_linear_attention_layers(state.model_args) &&
-      state.enable_prefix_cache && seq->is_prefill_stage()) {
-    const size_t chunk_stride =
-        static_cast<size_t>(prefill_policy_.chunk_tokens());
-    const size_t aligned = max_handle_num_tokens / chunk_stride * chunk_stride;
-    if (aligned > kv_cache_tokens_num) {
-      max_handle_num_tokens = aligned;
-    }
-  }
 
   CHECK_GT(max_handle_num_tokens, kv_cache_tokens_num);
   *actual_tokens = max_handle_num_tokens - kv_cache_tokens_num;
@@ -656,6 +711,9 @@ bool SchedulerPolicy::allocate_for_prefill(Sequence* seq,
 void SchedulerPolicy::allocate_shared_blocks_for(Sequence* seq,
                                                  SchedulerState& state,
                                                  bool in_batch) {
+  if (state.linear_prefix_admission_policy != nullptr) {
+    state.linear_prefix_admission_policy->plan_checkpoint(seq);
+  }
   if (in_batch) {
     state.kv_cache_manager->prepare_prefix_consumer(seq);
   }
