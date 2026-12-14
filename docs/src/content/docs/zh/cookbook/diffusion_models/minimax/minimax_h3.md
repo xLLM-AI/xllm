@@ -102,6 +102,11 @@ VAE 保持 FP32，每张参与的 NPU 都会加载完整的视频 VAE 权重，�
 `heads % (TP * SP) == 0`、`video_patch_dim % TP == 0` 和
 `audio_in_channels % TP == 0`。
 
+在昇腾 910B2 上运行 Python Ref2VA 时，使用上面的四卡命令，设置
+`--model_impl=python --dit_h3_task_type=ref2va`，保留 TP2/SP2/VAE4，
+并关闭 Laser、稀疏注意力和 VAE 解码器分区。使用稠密注意力时保持 RainFusion 关闭，
+如需启用，请参阅[英文版 Ref2VA RainFusion 指南](/en/cookbook/diffusion_models/minimax/minimax_h3/#ref2va-rainfusion)。
+
 ## 离线 W8A8 权重
 
 昇腾上的 Python MiniMax-H3 可以加载 INT8 DiT 权重和逐输出通道的 FP32 scale。
@@ -235,6 +240,13 @@ ffprobe -v error -show_entries \
   stream=codec_type,width,height,nb_frames,r_frame_rate,sample_rate,channels \
   -of json output.mp4
 ```
+
+使用 FL2VA 关键帧时，在 `input.media_sources` 中先传首帧，可再传一张尾帧。
+每项的 `name` 和 `modality` 都设为 `image`。使用 Base64 传输时，将
+`type` 设为 `base64`，并将编码后的图像数据填入 `base64` 字段。
+生成 prompt embedding 和 token tags 时，使用同一组图片和顺序。
+`--model_impl=python` 支持相同的请求格式。各 TP 组的主 rank 启动时将视频编码器权重
+保存在主存，在首个关键帧请求时移入 NPU，后续请求复用驻留的编码器。
 
 当前服务仅支持 batch 1 和 `num_videos_per_prompt=1`。分辨率和帧数会按模型要求
 对齐，对齐后时长需在 5～15 秒之间；上述请求生成 1344×768、124 帧、24 FPS 的音视频。

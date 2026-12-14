@@ -112,6 +112,12 @@ it based on the compressed MP4. The standard checkpoint has 56 attention heads,
 `heads % (TP * SP) == 0`, `video_patch_dim % TP == 0`, and
 `audio_in_channels % TP == 0`.
 
+For Python Ref2VA on Ascend 910B2, use the four-NPU command above with
+`--model_impl=python --dit_h3_task_type=ref2va` and TP2/SP2/VAE4.
+Keep Laser, sparse attention and VAE decoder partitioning disabled. Leave
+RainFusion off for dense attention or follow [Ref2VA RainFusion](#ref2va-rainfusion)
+to enable it.
+
 ## Offline W8A8 weights
 
 The Python MiniMax-H3 implementation on Ascend can load INT8 DiT weights with
@@ -268,6 +274,15 @@ ffprobe -v error -show_entries \
   stream=codec_type,width,height,nb_frames,r_frame_rate,sample_rate,channels \
   -of json output.mp4
 ```
+
+For FL2VA with keyframes, add an `input.media_sources` entry for the first
+frame and optionally a second entry for the last frame, in that order. Set
+`name` and `modality` to `image` on each entry. For Base64 input, set `type` to
+`base64` and put the encoded image bytes in `base64`. Generate the prompt
+embedding and token tags with the same images in the same order. This request
+format also works with `--model_impl=python`. The Python video encoder starts
+on the host and moves to the NPU on the first keyframe request on each TP
+leader. Subsequent requests reuse the resident encoder.
 
 The current service supports batch one and `num_videos_per_prompt=1`.
 Resolution and frame count are aligned to model requirements; the resulting

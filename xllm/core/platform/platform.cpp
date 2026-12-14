@@ -86,6 +86,15 @@ bool Platform::is_ascend950() {
 #endif
 }
 
+bool Platform::is_ascend_a2() {
+#if defined(USE_NPU)
+  const char* soc_name = aclrtGetSocName();
+  return soc_name != nullptr && std::string_view(soc_name) == "Ascend910B2";
+#else
+  return false;
+#endif
+}
+
 bool Platform::is_ascend_a3() {
 #if defined(USE_NPU)
   const char* soc_name = aclrtGetSocName();
@@ -98,15 +107,6 @@ bool Platform::is_ascend_a3() {
   }
   return upper_soc_name.find("ASCEND910_93") != std::string::npos ||
          upper_soc_name.find("910C") != std::string::npos;
-#else
-  return false;
-#endif
-}
-
-bool Platform::is_ascend_910b2() {
-#if defined(USE_NPU)
-  const char* soc_name = aclrtGetSocName();
-  return soc_name != nullptr && std::string_view(soc_name) == "Ascend910B2";
 #else
   return false;
 #endif

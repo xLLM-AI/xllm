@@ -373,6 +373,7 @@ def load_video_decoder(
     group: TileParallel,
     *,
     with_encoder: bool = False,
+    encoder_on_cpu: bool = False,
     partition: TensorParallel | None = None,
     decode_fp16: bool = False,
 ) -> MiniMaxH3VideoDecoder:
@@ -393,7 +394,8 @@ def load_video_decoder(
     # These projections already use FP16 during autocast. Load them at compute precision.
     use_fp16_weights = decode_fp16 and device.type == "npu" and group.size == 4 and partition is None
     dtype_for = _video_projection_dtype if use_fp16_weights else _fp32
-    load_component_weights(model, shards, device, dtype_for)
+    cpu_weight_prefixes = ("encoder.", "quant_conv.") if encoder_on_cpu else ()
+    load_component_weights(model, shards, device, dtype_for, cpu_weight_prefixes=cpu_weight_prefixes)
     if stages is not None:
         stages.set_ready(torch.ones((1,), dtype=torch.int32, device=device))
     head_dim = int(model.config.decoder_attention_head_dim * model.config.decoder_rope_dim_ratio)
