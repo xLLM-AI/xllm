@@ -319,6 +319,24 @@ def _apply_rotary(states: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor
     return torch.cat((position, states[..., rotary_dims:]), dim=-1)
 
 
+def _tnd_head_groups(query: torch.Tensor, live_rows: int, sp_size: int) -> int:
+    rows, heads, head_dim = query.shape[1:]
+    if (
+        sp_size != 2
+        or heads != 14
+        or head_dim != 128
+        or query.dtype != torch.bfloat16
+        or not 24576 <= live_rows <= rows <= 114688
+    ):
+        return 1
+    # At larger lengths, two heads per document recover some layout and scheduling cost.
+    if rows >= 81920:
+        return heads // 2
+    if rows >= 45056:
+        return heads
+    return 2
+
+
 def _dense_attention(
     attn: MiniMaxH3Attention,
     states: torch.Tensor,
@@ -361,6 +379,26 @@ def _dense_attention(
     key_work = _exchange(_normalize(attn.to_k(states).unflatten(-1, (-1, attn.head_dim)), attn.norm_k))
     value_work = _exchange(attn.to_v(states).unflatten(-1, (-1, attn.head_dim)))
     query, key, value = query_work(), key_work(), value_work()
+    attended = _apply_attention(query, key, value, live_rows, sp.size if sp is not None else 1, laser, rainfusion)
+    if sp is not None:
+        attended = sp.exchange(attended, False)
+        if head_padding:
+            attended = attended.narrow(2, 0, local_heads).contiguous()
+    attended = attended.flatten(-2)
+    if token_ffn is not None:
+        return token_ffn.project_shard(attended, attn.to_out[0].weight)
+    return attn.to_out[0](attended)
+
+
+def _apply_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    live_rows: int | None,
+    sp_size: int,
+    laser: _LaserAttention | None,
+    rainfusion: "MinimaxH3RainfusionRequest | None",
+) -> torch.Tensor:
     rows, heads, head_dim = query.shape[1:]
     if live_rows is None:
         live_rows = rows
@@ -380,28 +418,12 @@ def _dense_attention(
             attended = F.pad(attended, (0, 0, 0, rows - live_rows))
         # Reverse Ulysses already packs the transposed view for All-to-All.
         attended = attended.transpose(1, 2)
-        if sp is None or sp.size == 1:
+        if sp_size == 1:
             attended = attended.contiguous()
     else:
         # Each group folds disjoint heads into independent TND documents.
         sequence_ends = [live_rows] if live_rows == rows else [live_rows, rows]
-        groups = 1
-        if (
-            sp is not None
-            and sp.size == 2
-            and heads == 14
-            and head_dim == 128
-            and query.dtype == torch.bfloat16
-            and 24576 <= live_rows <= rows <= 114688
-        ):
-            # Independent head tiling helps long sequences. At larger lengths,
-            # two heads per document recover some layout and scheduling cost.
-            if rows >= 81920:
-                groups = heads // 2
-            elif rows >= 45056:
-                groups = heads
-            else:
-                groups = 2
+        groups = _tnd_head_groups(query, live_rows, sp_size)
         group_heads = heads // groups
         qkv = (query[0], key[0], value[0])
         if groups > 1:
@@ -422,14 +444,7 @@ def _dense_attention(
         if groups > 1:
             attended = attended.unflatten(0, (groups, rows)).transpose(0, 1).reshape(rows, heads, head_dim)
         attended = attended.unsqueeze(0)
-    if sp is not None:
-        attended = sp.exchange(attended, False)
-        if head_padding:
-            attended = attended.narrow(2, 0, local_heads).contiguous()
-    attended = attended.flatten(-2)
-    if token_ffn is not None:
-        return token_ffn.project_shard(attended, attn.to_out[0].weight)
-    return attn.to_out[0](attended)
+    return attended
 
 
 def _supports_fused_block(device: torch.device) -> bool:
