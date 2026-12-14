@@ -50,6 +50,24 @@ set(mega_prefill_host "${CMAKE_CURRENT_SOURCE_DIR}/mega_gdn_prefill_op/op_host")
 set(mega_decode_host "${CMAKE_CURRENT_SOURCE_DIR}/mega_gdn_decode/op_host")
 set(mega_mtp_host "${CMAKE_CURRENT_SOURCE_DIR}/mega_gdn_mtp_decode/op_host")
 set(mega_varlen_host "${CMAKE_CURRENT_SOURCE_DIR}/mega_gdn_mtp_decode_varlen/op_host")
+if("ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
+    set(kda_verify_host "${CMAKE_CURRENT_SOURCE_DIR}/kda_replayssm_verify_record/op_host")
+    set(kda_fold_host "${CMAKE_CURRENT_SOURCE_DIR}/kda_replayssm_correction_fold/op_host")
+    list(APPEND op_definitions
+        "${kda_verify_host}/kda_replayssm_verify_record_def.cpp"
+        "${kda_fold_host}/kda_replayssm_correction_fold_def.cpp"
+    )
+    set(kda_replayssm_api
+        "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_kda_replayssm_verify_record.cpp"
+        "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_kda_replayssm_correction_fold.cpp"
+    )
+    set(kda_replayssm_tiling
+        "${kda_verify_host}/kda_replayssm_verify_record_tiling.cpp"
+        "${kda_verify_host}/kda_replayssm_verify_record_infershape.cpp"
+        "${kda_fold_host}/kda_replayssm_correction_fold_tiling.cpp"
+        "${kda_fold_host}/kda_replayssm_correction_fold_infershape.cpp"
+    )
+endif()
 set(qli "${CMAKE_CURRENT_SOURCE_DIR}/quant_lightning_indexer")
 set(qli_metadata "${CMAKE_CURRENT_SOURCE_DIR}/quant_lightning_indexer_metadata")
 if("ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
@@ -238,6 +256,7 @@ npu_op_library(cust_opapi ACLNN
     "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_mega_gdn_decode.cpp"
     "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_mega_gdn_mtp_decode.cpp"
     ${mega_varlen_api}
+    ${kda_replayssm_api}
     "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_quant_lightning_indexer.cpp"
     "${qli_metadata}/op_api/aclnn_quant_lightning_indexer_metadata.cpp"
     "${qli_metadata}/op_api/l0_quant_lightning_indexer_metadata.cpp"
@@ -309,6 +328,7 @@ npu_op_library(cust_optiling TILING
     "${mega_mtp_host}/mega_gdn_mtp_decode_tiling.cpp"
     "${mega_mtp_host}/mega_gdn_mtp_decode_proto.cpp"
     ${mega_varlen_tiling}
+    ${kda_replayssm_tiling}
     "${qli}/op_host/quant_lightning_indexer_infershape.cpp"
     "${qli}/op_host/quant_lightning_indexer_tiling.cpp"
     "${qli_metadata}/op_host/quant_lightning_indexer_metadata_infershape.cpp"
@@ -450,6 +470,16 @@ if("ascend950" IN_LIST ASCEND_COMPUTE_UNIT)
         message(FATAL_ERROR "MegaGdnPrefillOp on Ascend950 requires CANN 9.1.0 or newer.")
     endif()
 
+endif()
+if(kda_replayssm_api)
+    npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelKdaReplayssmVerifyRecord
+        KERNEL_DIR kda_replayssm_verify_record/op_kernel KERNEL_FILE xllm_kernel_kda_replayssm_verify_record.cpp)
+    npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelKdaReplayssmCorrectionFold
+        KERNEL_DIR kda_replayssm_correction_fold/op_kernel KERNEL_FILE xllm_kernel_kda_replayssm_correction_fold.cpp)
+    foreach(op_type XllmKernelKdaReplayssmVerifyRecord XllmKernelKdaReplayssmCorrectionFold)
+        npu_op_kernel_options(ascendc_kernels ${op_type}
+            OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations -Werror)
+    endforeach()
 endif()
 if(a2_aclnn_sources)
     npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelRmsNormCastVa

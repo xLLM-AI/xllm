@@ -17,6 +17,7 @@ from xllm_kernel.ops.attention.dsv41 import ASCENDC_OPERATIONS as V41_ASCENDC_OP
 from xllm_kernel.ops.attention.dsv41 import TILELANG_OPERATIONS as V41_TILELANG_OPERATIONS
 from xllm_kernel.ops.attention.dsv41 import TRITON_OPERATIONS as V41_TRITON_OPERATIONS
 from xllm_kernel.ops.attention.gdn.mega import has_mega_gdn_mtp_decode_varlen
+from xllm_kernel.ops.attention.kda.replayssm import has_kda_replayssm
 from xllm_kernel.ops.attention.laser import configure_npu_laser_ops
 from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2
 from xllm_kernel.ops.collectives import HCCL_OPERATIONS, has_matmul_reduce_scatter
@@ -78,6 +79,7 @@ def _prepare_kernels() -> None:
             "causal_conv1d_update_v2",
             "chunk_kda_fwd",
             "recurrent_kda",
+            *(("kda_replayssm_verify_record", "kda_replayssm_correction_fold") if has_kda_replayssm() else ()),
             "matmul_ein_sum",
             "matmul_ein_sum_out",
             "compressor",

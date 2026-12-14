@@ -143,6 +143,7 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                 "csrc/npu/decode_graph_metadata.cpp",
                 "csrc/npu/gamma_add_rms_norm.cpp",
                 "csrc/npu/gdn.cpp",
+                "csrc/npu/kda_replayssm.cpp",
                 "csrc/npu/grouped_matmul.cpp",
                 "csrc/npu/hyper_connection.cpp",
                 "csrc/npu/inplace_partial_rotary_mul.cpp",

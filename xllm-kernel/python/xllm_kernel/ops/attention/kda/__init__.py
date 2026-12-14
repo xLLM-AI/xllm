@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from xllm_kernel.catalog import BackendModule, Operation
@@ -40,6 +41,20 @@ CAUSAL_CONV1D_OPERATION = Operation(
 )
 CHUNK_KDA_FWD_CONTRACT = OpContract("chunk_kda_fwd", 1, (), False, "fp32_state_chunk_kda")
 RECURRENT_KDA_CONTRACT = OpContract("recurrent_kda", 1, ("initial_state",), True, "fp32_state_recurrent_kda")
+KDA_REPLAYSSM_VERIFY_RECORD_CONTRACT = OpContract(
+    "kda_replayssm_verify_record",
+    1,
+    ("normalized_keys", "corrections", "decays"),
+    False,
+    "fp32_replayssm_verify_record",
+)
+KDA_REPLAYSSM_CORRECTION_FOLD_CONTRACT = OpContract(
+    "kda_replayssm_correction_fold",
+    1,
+    ("states",),
+    True,
+    "fp32_replayssm_correction_fold",
+)
 
 
 def _ascendc_operation(contract: OpContract) -> Operation:
@@ -58,11 +73,31 @@ def _ascendc_operation(contract: OpContract) -> Operation:
 
 CHUNK_KDA_FWD_OPERATION = _ascendc_operation(CHUNK_KDA_FWD_CONTRACT)
 RECURRENT_KDA_OPERATION = _ascendc_operation(RECURRENT_KDA_CONTRACT)
+
+
+def _replayssm_operation(contract: OpContract) -> Operation:
+    return Operation(
+        contract,
+        (
+            BackendModule(
+                module="xllm_kernel.ops.attention.kda.replayssm",
+                platform=PlatformEnum.NPU,
+                requires=("torch_npu",),
+                implementations=(f"npu.ascendc.{contract.operation}",),
+            ),
+        ),
+    )
+
+
+KDA_REPLAYSSM_VERIFY_RECORD_OPERATION = _replayssm_operation(KDA_REPLAYSSM_VERIFY_RECORD_CONTRACT)
+KDA_REPLAYSSM_CORRECTION_FOLD_OPERATION = _replayssm_operation(KDA_REPLAYSSM_CORRECTION_FOLD_CONTRACT)
 OPERATIONS = (
     CAUSAL_CONV1D_UPDATE_V2_OPERATION,
     CAUSAL_CONV1D_OPERATION,
     CHUNK_KDA_FWD_OPERATION,
     RECURRENT_KDA_OPERATION,
+    KDA_REPLAYSSM_VERIFY_RECORD_OPERATION,
+    KDA_REPLAYSSM_CORRECTION_FOLD_OPERATION,
 )
 
 
@@ -245,4 +280,79 @@ def recurrent_kda(
         safe_gate,
         lower_bound,
         state_v_first,
+    )
+
+
+def build_kda_replayssm_state_indices(slots: Sequence[int | None]) -> torch.Tensor:
+    """Pack nullable linear-state slot IDs into int32 indices with -1 sentinel.
+
+    Live (non-negative) slots must be distinct so parallel ReplaySSM updates
+    never race on the same state row.
+    """
+    import torch
+
+    indices: list[int] = []
+    seen: set[int] = set()
+    for slot in slots:
+        if slot is None:
+            indices.append(-1)
+            continue
+        slot_id = int(slot)
+        if slot_id >= 0:
+            if slot_id in seen:
+                raise ValueError(f"duplicate ReplaySSM slot {slot_id}")
+            seen.add(slot_id)
+        indices.append(slot_id)
+    return torch.tensor(indices, dtype=torch.int32)
+
+
+def kda_replayssm_verify_record(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    gate: torch.Tensor,
+    beta: torch.Tensor,
+    state: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state_indices: torch.Tensor,
+    normalized_keys: torch.Tensor,
+    corrections: torch.Tensor,
+    decays: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """Verify 8 draft tokens per sequence and record ReplaySSM correction vectors."""
+    return KDA_REPLAYSSM_VERIFY_RECORD_OPERATION.get_prepared().function(
+        query,
+        key,
+        value,
+        gate,
+        beta,
+        state,
+        a_log,
+        dt_bias,
+        state_indices,
+        normalized_keys,
+        corrections,
+        decays,
+        scale,
+    )
+
+
+def kda_replayssm_correction_fold(
+    states: Sequence[torch.Tensor],
+    normalized_keys: Sequence[torch.Tensor],
+    corrections: Sequence[torch.Tensor],
+    decays: Sequence[torch.Tensor],
+    state_indices: torch.Tensor,
+    accepted_lengths: torch.Tensor,
+) -> None:
+    """Fold accepted ReplaySSM corrections back into multi-layer SSM states in place."""
+    KDA_REPLAYSSM_CORRECTION_FOLD_OPERATION.get_prepared().function(
+        states,
+        normalized_keys,
+        corrections,
+        decays,
+        state_indices,
+        accepted_lengths,
     )
