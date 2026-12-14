@@ -128,16 +128,51 @@ static ge::graphStatus MegaGdnDecodeTiling(gert::TilingContext* context) {
   if (flaSsmStateLayout == nullptr) {
     return ge::GRAPH_FAILED;
   }
+  const auto* ssmDesc = context->GetInputDesc(8);
+  const auto* ssmOutDesc = context->GetOutputDesc(2);
+  if (ssmDesc == nullptr) {
+    return ge::GRAPH_FAILED;
+  }
+  const ge::DataType ssmDtype = ssmDesc->GetDataType();
+  if (ssmOutDesc != nullptr && ssmOutDesc->GetDataType() != ssmDtype) {
+    return ge::GRAPH_FAILED;
+  }
+  uint64_t stateKeyOffset = 0;
+  if (ssmDtype == ge::DT_FLOAT) {
+    stateKeyOffset = 0;
+  } else if (ssmDtype == ge::DT_FLOAT16) {
+    stateKeyOffset = 10000;
+  } else if (ssmDtype == ge::DT_BF16) {
+    stateKeyOffset = 20000;
+  } else {
+    return ge::GRAPH_FAILED;
+  }
+
   auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
   const uint32_t aicCoreNum = platform.GetCoreNumAic();
   const uint32_t aivCoreNum = platform.GetCoreNumAiv();
+  if (aivCoreNum == 0) {
+    return ge::GRAPH_FAILED;
+  }
   const bool isAscend950 =
       platform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950;
+  uint64_t ubSize = 0;
+  platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+  if (isAscend950 && ubSize < 192ULL * 1024ULL) {
+    return ge::GRAPH_FAILED;
+  }
+  // B=4 deferred-Norm FP32 uses <= 192 KiB UB; FP16/BF16 adds one 32-KiB
+  // staging tile above TMP_UB (224 KiB total), fitting inside 248-KiB SKUs
+  // (e.g., Ascend950PR_9579) with 24 KiB margin. Fall back to the general
+  // <=192-KiB typed kernel if a SKU reports smaller UB capacity.
+  const uint64_t requiredA5B4UbBytes =
+      ssmDtype == ge::DT_FLOAT ? (192ULL * 1024ULL) : (224ULL * 1024ULL);
+  const bool hasA5B4UbCapacity = ubSize >= requiredA5B4UbBytes;
   const uint32_t headCount = static_cast<uint32_t>(batchSize * numVHeads);
   const bool useA5B4DeferredNorm =
-      *flaSsmStateLayout && isAscend950 && batchSize == 4 &&
-      numVHeads == 3 * numKHeads && headCount > aivCoreNum &&
-      headCount <= 4 * aivCoreNum;
+      *flaSsmStateLayout && isAscend950 && hasA5B4UbCapacity &&
+      batchSize == 4 && numVHeads == 3 * numKHeads &&
+      headCount > aivCoreNum && headCount <= 4 * aivCoreNum;
   // Keep the row-streaming RegBase experiment limited to the local 27B
   // TP1/TP2 head shapes.  Other A5 B4 ratio-3 shapes retain the proven
   // deferred-Norm implementation, and A2/A3 never select either A5 key.
@@ -145,8 +180,9 @@ static ge::graphStatus MegaGdnDecodeTiling(gert::TilingContext* context) {
       useA5B4DeferredNorm && ((numKHeads == 16 && numVHeads == 48) ||
                               (numKHeads == 8 && numVHeads == 24));
   const bool useA5B4RegBase2B =
-      *flaSsmStateLayout && isAscend950 && batchSize == 4 && numKHeads == 16 &&
-      numVHeads == 16 && headCount > aivCoreNum && headCount <= 4 * aivCoreNum;
+      *flaSsmStateLayout && isAscend950 && hasA5B4UbCapacity &&
+      batchSize == 4 && numKHeads == 16 && numVHeads == 16 &&
+      headCount > aivCoreNum && headCount <= 4 * aivCoreNum;
   uint64_t tilingKey =
       useA5B4RegBase2B
           ? kA5B4RegBase2BTilingKey
@@ -159,7 +195,7 @@ static ge::graphStatus MegaGdnDecodeTiling(gert::TilingContext* context) {
   if (splitIndices) {
     tilingKey = *flaSsmStateLayout ? 2001 : 2011;
   }
-  context->SetTilingKey(tilingKey);
+  context->SetTilingKey(stateKeyOffset + tilingKey);
 
   const uint32_t convTaskCount = static_cast<uint32_t>(convTileCount);
   const uint32_t taskCount = batchSize == 1 && !isAscend950

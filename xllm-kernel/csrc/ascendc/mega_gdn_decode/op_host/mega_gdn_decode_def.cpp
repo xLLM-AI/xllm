@@ -1,3 +1,5 @@
+#include <vector>
+
 #include "register/op_def_registry.h"
 
 namespace ops {
@@ -5,87 +7,98 @@ namespace ops {
 class XllmKernelMegaGdnDecode : public OpDef {
  public:
   explicit XllmKernelMegaGdnDecode(const char* name) : OpDef(name) {
+    const std::vector<ge::DataType> bf16Types = {
+        ge::DT_BF16, ge::DT_BF16, ge::DT_BF16};
+    const std::vector<ge::DataType> fp32Types = {
+        ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT};
+    const std::vector<ge::DataType> int32Types = {
+        ge::DT_INT32, ge::DT_INT32, ge::DT_INT32};
+    const std::vector<ge::DataType> stateTypes = {
+        ge::DT_FLOAT, ge::DT_FLOAT16, ge::DT_BF16};
+    const std::vector<ge::Format> ndFormats = {
+        ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND};
+
     this->Input("qkv")
         .ParamType(REQUIRED)
-        .DataType({ge::DT_BF16})
-        .FormatList({ge::FORMAT_ND})
+        .DataType(bf16Types)
+        .FormatList(ndFormats)
         .AutoContiguous();
     this->Input("z")
         .ParamType(REQUIRED)
-        .DataType({ge::DT_BF16})
-        .FormatList({ge::FORMAT_ND})
+        .DataType(bf16Types)
+        .FormatList(ndFormats)
         .AutoContiguous();
     this->Input("b")
         .ParamType(REQUIRED)
-        .DataType({ge::DT_BF16})
-        .FormatList({ge::FORMAT_ND})
+        .DataType(bf16Types)
+        .FormatList(ndFormats)
         .AutoContiguous();
     this->Input("a")
         .ParamType(REQUIRED)
-        .DataType({ge::DT_BF16})
-        .FormatList({ge::FORMAT_ND})
+        .DataType(bf16Types)
+        .FormatList(ndFormats)
         .AutoContiguous();
     this->Input("convWeight")
         .ParamType(REQUIRED)
-        .DataType({ge::DT_BF16})
-        .FormatList({ge::FORMAT_ND})
+        .DataType(bf16Types)
+        .FormatList(ndFormats)
         .AutoContiguous();
     this->Input("convState")
         .ParamType(REQUIRED)
-        .DataType({ge::DT_BF16})
-        .FormatList({ge::FORMAT_ND})
+        .DataType(bf16Types)
+        .FormatList(ndFormats)
         .AutoContiguous();
-    this->Input("a_log")
+    this->Input("aLog")
         .ParamType(REQUIRED)
-        .DataType({ge::DT_FLOAT})
-        .FormatList({ge::FORMAT_ND})
+        .DataType(fp32Types)
+        .FormatList(ndFormats)
         .AutoContiguous();
     this->Input("dtBias")
         .ParamType(REQUIRED)
-        .DataType({ge::DT_FLOAT})
-        .FormatList({ge::FORMAT_ND})
+        .DataType(fp32Types)
+        .FormatList(ndFormats)
         .AutoContiguous();
     this->Input("ssmState")
         .ParamType(REQUIRED)
-        .DataType({ge::DT_FLOAT})
-        .FormatList({ge::FORMAT_ND})
+        .DataType(stateTypes)
+        .FormatList(ndFormats)
         .AutoContiguous();
     this->Input("readStateIndices")
         .ParamType(REQUIRED)
-        .DataType({ge::DT_INT32})
-        .FormatList({ge::FORMAT_ND})
+        .DataType(int32Types)
+        .FormatList(ndFormats)
         .AutoContiguous();
     this->Input("writeStateIndices")
         .ParamType(REQUIRED)
-        .DataType({ge::DT_INT32})
-        .FormatList({ge::FORMAT_ND})
+        .DataType(int32Types)
+        .FormatList(ndFormats)
         .AutoContiguous();
     this->Input("normWeight")
         .ParamType(REQUIRED)
-        .DataType({ge::DT_BF16})
-        .FormatList({ge::FORMAT_ND})
+        .DataType(bf16Types)
+        .FormatList(ndFormats)
         .AutoContiguous();
     this->Attr("flaSsmStateLayout").AttrType(OPTIONAL).Bool(true);
 
     this->Output("convOut")
         .ParamType(REQUIRED)
-        .DataType({ge::DT_BF16})
-        .FormatList({ge::FORMAT_ND})
+        .DataType(bf16Types)
+        .FormatList(ndFormats)
         .AutoContiguous();
     this->Output("convStateOut")
         .ParamType(REQUIRED)
-        .DataType({ge::DT_BF16})
-        .FormatList({ge::FORMAT_ND})
+        .DataType(bf16Types)
+        .FormatList(ndFormats)
         .AutoContiguous();
     this->Output("ssmStateOut")
         .ParamType(REQUIRED)
-        .DataType({ge::DT_FLOAT})
-        .FormatList({ge::FORMAT_ND})
+        .DataType(stateTypes)
+        .FormatList(ndFormats)
         .AutoContiguous();
     this->Output("out")
         .ParamType(REQUIRED)
-        .DataType({ge::DT_BF16})
-        .FormatList({ge::FORMAT_ND})
+        .DataType(bf16Types)
+        .FormatList(ndFormats)
         .AutoContiguous();
 
     OpAICoreConfig config;

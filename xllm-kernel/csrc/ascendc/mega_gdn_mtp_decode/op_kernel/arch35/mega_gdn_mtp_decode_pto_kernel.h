@@ -344,9 +344,10 @@ AICORE PTO_INLINE void LoadFloatScalar(__gm__ float* handle,
       handle, ub_address, 0, 1, 1);
 }
 
-AICORE PTO_INLINE void LoadState(__gm__ float* handle, int32_t ub_address) {
-  mega_gdn_decode_pto::CopyGmToUb<float,
-                                  float,
+template <typename StateT = float>
+AICORE PTO_INLINE void LoadState(__gm__ StateT* handle, int32_t ub_address) {
+  mega_gdn_decode_pto::CopyGmToUb<StateT,
+                                  StateT,
                                   1,
                                   1,
                                   1,
@@ -363,9 +364,10 @@ AICORE PTO_INLINE void LoadState(__gm__ float* handle, int32_t ub_address) {
       handle, ub_address, 0, 128, 128);
 }
 
-AICORE PTO_INLINE void StoreState(__gm__ float* handle, int32_t ub_address) {
+template <typename StateT = float>
+AICORE PTO_INLINE void StoreState(__gm__ StateT* handle, int32_t ub_address) {
   mega_gdn_decode_pto::
-      CopyUbToGm<float, float, 1, 1, 1, 128, 128, 1, 1, 1, 128, 1, 128, 128>(
+      CopyUbToGm<StateT, StateT, 1, 1, 1, 128, 128, 1, 1, 1, 128, 1, 128, 128>(
           handle, ub_address, 0, 128, 128);
 }
 
@@ -659,7 +661,8 @@ AICORE PTO_INLINE void RunConvPhase(__gm__ bfloat16_t* qkv_handle,
   }
 }
 
-AICORE PTO_INLINE void LoadInitialState(__gm__ float* ssm_state_handle,
+template <typename StateT = float>
+AICORE PTO_INLINE void LoadInitialState(__gm__ StateT* ssm_state_handle,
                                         __gm__ bfloat16_t* norm_weight_handle,
                                         __gm__ float* a_log_handle,
                                         __gm__ float* dt_bias_handle,
@@ -681,7 +684,14 @@ AICORE PTO_INLINE void LoadInitialState(__gm__ float* ssm_state_handle,
   TileUbDataND<float, 1, 8, 1, 1> a_log_static;
   TASSIGN(a_log_static, kUbALogStatic);
 
-  LoadState(ssm_state_handle + read_state_offset, kUbState);
+  if constexpr (std::is_same_v<StateT, float>) {
+    LoadState<float>(ssm_state_handle + read_state_offset, kUbState);
+  } else {
+    // Previous head's RunDeferredNorm may have used kUbStateCompute on V/MTE3;
+    // drain before staging the next head's 16-bit state on MTE2.
+    pipe_barrier(PIPE_ALL);
+    LoadState<StateT>(ssm_state_handle + read_state_offset, kUbStateCompute);
+  }
   if (load_norm_weight) {
     LoadBf16Row(norm_weight_handle, kUbNormWeightHalf);
   }
@@ -689,6 +699,13 @@ AICORE PTO_INLINE void LoadInitialState(__gm__ float* ssm_state_handle,
   LoadFloatScalar(dt_bias_handle + head_idx, kUbDtBiasStatic);
   set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
   wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+  if constexpr (!std::is_same_v<StateT, float>) {
+    TileUbDataND<float, 128, 128> state_fp32;
+    TASSIGN(state_fp32, kUbState);
+    TileUbDataND<StateT, 128, 128> state_stage;
+    TASSIGN(state_stage, kUbStateCompute);
+    TCVT(state_fp32, state_stage, RoundMode::CAST_NONE);
+  }
   if (load_norm_weight) {
     TCVT(norm_weight_fp32, norm_weight_half, RoundMode::CAST_NONE);
   }
@@ -858,7 +875,8 @@ AICORE PTO_INLINE void RunRecurrentStep(int32_t q_token_address,
   }
 }
 
-AICORE PTO_INLINE void WriteCheckpoint(__gm__ float* ssm_state_out_handle,
+template <typename StateT = float>
+AICORE PTO_INLINE void WriteCheckpoint(__gm__ StateT* ssm_state_out_handle,
                                        int32_t write_slot,
                                        int32_t sequence_length,
                                        int32_t ssm_checkpoint_stride,
@@ -868,11 +886,25 @@ AICORE PTO_INLINE void WriteCheckpoint(__gm__ float* ssm_state_out_handle,
   const int64_t write_state_offset =
       static_cast<int64_t>(write_checkpoint) * ssm_checkpoint_stride +
       head_idx * kSsmHeadElements;
-  set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
-  wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
-  StoreState(ssm_state_out_handle + write_state_offset, kUbState);
-  set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
-  wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
+  if constexpr (std::is_same_v<StateT, float>) {
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+    StoreState<float>(ssm_state_out_handle + write_state_offset, kUbState);
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
+  } else {
+    TileUbDataND<float, 128, 128> state_fp32;
+    TASSIGN(state_fp32, kUbState);
+    TileUbDataND<StateT, 128, 128> state_stage;
+    TASSIGN(state_stage, kUbStateCompute);
+    TCVT(state_stage, state_fp32, RoundMode::CAST_RINT);
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+    StoreState<StateT>(ssm_state_out_handle + write_state_offset,
+                       kUbStateCompute);
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
+  }
 }
 
 template <int32_t SpeculativeTokens>
@@ -1183,13 +1215,15 @@ template <int32_t SpeculativeTokens,
           bool UseDeferredNorm = UseQkGroupCache,
           bool UseTwoOwnerQkGroups = false,
           bool FlaSsmStateLayout = true,
-          bool UseRegBase = false>
+          bool UseRegBase = false,
+          typename StateT = float>
 #else
 template <int32_t SpeculativeTokens,
           bool UseQkGroupCache,
           bool UseDeferredNorm = UseQkGroupCache,
           bool FlaSsmStateLayout = true,
-          bool UseRegBase = false>
+          bool UseRegBase = false,
+          typename StateT = float>
 #endif
 AICORE PTO_INLINE void Run(__gm__ bfloat16_t* qkv_handle,
                            __gm__ bfloat16_t* z_handle,
@@ -1199,14 +1233,14 @@ AICORE PTO_INLINE void Run(__gm__ bfloat16_t* qkv_handle,
                            __gm__ bfloat16_t* conv_state_handle,
                            __gm__ float* a_log_handle,
                            __gm__ float* dt_bias_handle,
-                           __gm__ float* ssm_state_handle,
+                           __gm__ StateT* ssm_state_handle,
                            __gm__ int* read_state_indices_handle,
                            __gm__ int* write_state_indices_handle,
                            __gm__ int* num_accepted_tokens_handle,
                            __gm__ bfloat16_t* norm_weight_handle,
                            __gm__ bfloat16_t* conv_out_handle,
                            __gm__ bfloat16_t* conv_state_out_handle,
-                           __gm__ float* ssm_state_out_handle,
+                           __gm__ StateT* ssm_state_out_handle,
                            __gm__ bfloat16_t* out_handle,
                            int32_t num_k_heads,
                            int32_t num_v_heads,
@@ -1272,7 +1306,7 @@ AICORE PTO_INLINE void Run(__gm__ bfloat16_t* qkv_handle,
   TileUbDataND<float, 1, 128> z_fp32;
   TASSIGN(z_fp32, kUbZ);
   // Full-span alias keeps the static UB footprint parser aware of the
-  // dynamically addressed all-token Q/K sub-tiles.
+  // dynamically addressed all-token Q/K subtiles.
   TileUbDataND<float, 2 * kQkGroupCacheSequenceLength, 128> qk_cache_tail;
   TASSIGN(qk_cache_tail, kUbQkCacheTail);
   TileUbDataND<bfloat16_t, kRunDeferredNormRows, kHeadDim>
@@ -1533,16 +1567,16 @@ AICORE PTO_INLINE void Run(__gm__ bfloat16_t* qkv_handle,
     }
     const int32_t accepted =
         sequence_length == 1 ? 1 : *(num_accepted_tokens_handle + batch_idx);
-    LoadInitialState(ssm_state_handle,
-                     norm_weight_handle,
-                     a_log_handle,
-                     dt_bias_handle,
-                     read_slot,
-                     accepted,
-                     state_index_width == 2 ? 1 : sequence_length,
-                     ssm_checkpoint_stride,
-                     head_idx,
-                     load_norm_weight);
+    LoadInitialState<StateT>(ssm_state_handle,
+                             norm_weight_handle,
+                             a_log_handle,
+                             dt_bias_handle,
+                             read_slot,
+                             accepted,
+                             state_index_width == 2 ? 1 : sequence_length,
+                             ssm_checkpoint_stride,
+                             head_idx,
+                             load_norm_weight);
 
     for (int32_t token_idx = 0; token_idx < sequence_length; ++token_idx) {
       if constexpr (kUseTokenIoPipeline<SpeculativeTokens>) {
@@ -1655,12 +1689,12 @@ AICORE PTO_INLINE void Run(__gm__ bfloat16_t* qkv_handle,
           kRunDeferredReadoutHalf + token_idx * kHeadDim * sizeof(bfloat16_t);
       RunRecurrentStep<UseDeferredNorm, FlaSsmStateLayout, UseRegBase>(
           q_token_address, k_token_address, deferred_readout_address);
-      WriteCheckpoint(ssm_state_out_handle,
-                      write_slot,
-                      state_index_width == 2 ? 1 : sequence_length,
-                      ssm_checkpoint_stride,
-                      head_idx,
-                      token_idx);
+      WriteCheckpoint<StateT>(ssm_state_out_handle,
+                              write_slot,
+                              state_index_width == 2 ? 1 : sequence_length,
+                              ssm_checkpoint_stride,
+                              head_idx,
+                              token_idx);
       if constexpr (!UseDeferredNorm) {
         RunNormStep<SpeculativeTokens>(out_handle,
                                        batch_idx,

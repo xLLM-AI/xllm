@@ -21,6 +21,21 @@ static ge::graphStatus InferShapeMegaGdnDecode(
   return ge::GRAPH_SUCCESS;
 }
 
-IMPL_OP_INFERSHAPE(XllmKernelMegaGdnDecode).InferShape(InferShapeMegaGdnDecode);
+static ge::graphStatus InferDataTypeMegaGdnDecode(
+    gert::InferDataTypeContext* context) {
+  const ge::DataType qkvDtype = context->GetInputDataType(0);
+  const ge::DataType convStateDtype = context->GetInputDataType(5);
+  const ge::DataType ssmStateDtype = context->GetInputDataType(8);
+  const ge::DataType zDtype = context->GetInputDataType(1);
+  context->SetOutputDataType(0, qkvDtype);
+  context->SetOutputDataType(1, convStateDtype);
+  context->SetOutputDataType(2, ssmStateDtype);
+  context->SetOutputDataType(3, zDtype);
+  return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(XllmKernelMegaGdnDecode)
+    .InferShape(InferShapeMegaGdnDecode)
+    .InferDataType(InferDataTypeMegaGdnDecode);
 
 }  // namespace ops

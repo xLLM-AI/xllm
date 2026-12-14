@@ -1249,7 +1249,7 @@ AICORE PTO_INLINE void Run(__gm__ bfloat16_t* qkv_handle,
   TileUbDataND<float, 1, 128> z_fp32;
   TASSIGN(z_fp32, kUbZ);
   // Full-span alias keeps the static UB footprint parser aware of the
-  // dynamically addressed all-token Q/K sub-tiles.
+  // dynamically addressed all-token Q/K subtiles.
   TileUbDataND<float, 2 * kQkGroupCacheSequenceLength, 128> qk_cache_tail;
   TASSIGN(qk_cache_tail, kUbQkCacheTail);
   TileUbDataND<bfloat16_t, kRunDeferredNormRows, kHeadDim>

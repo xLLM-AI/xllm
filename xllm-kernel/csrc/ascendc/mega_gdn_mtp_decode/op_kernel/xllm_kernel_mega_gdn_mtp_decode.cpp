@@ -1,4 +1,4 @@
-// Preserve upstream main for non-A5 targets.
+// Preserve upstream arch35/A5 target.
 #if defined(GDN_PREFILL_TARGET_A5) ||                  \
     (defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510) || \
     (defined(__CCE_AICORE__) && __CCE_AICORE__ == 310)
@@ -6,9 +6,8 @@
 #else
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
 
-#include "mega_gdn_mtp_decode_pto_kernel.h"
+#include "mega_gdn_mtp_decode_opt_kernel.h"
 
-// The included PTO implementation owns its explicit MTE2/V/MTE3 event chain.
 struct MegaGdnMtpDecodeTilingData {
   int64_t batch_size;
   int64_t sequence_length;
@@ -17,217 +16,618 @@ struct MegaGdnMtpDecodeTilingData {
   int64_t state_index_width;
 };
 
-#if defined(PTO_NPU_ARCH_A5)
-template <int32_t SpeculativeTokens,
-          bool UseQkGroupCache,
-          bool UseDeferredNorm,
-          bool UseTwoOwnerQkGroups = false,
-          bool FlaSsmStateLayout = true>
-#else
-template <int32_t SpeculativeTokens,
-          bool UseQkGroupCache,
-          bool UseDeferredNorm,
-          bool FlaSsmStateLayout = true>
-#endif
-AICORE PTO_INLINE void RunMegaGdnMtpDecode(GM_ADDR qkv,
-                                           GM_ADDR z,
-                                           GM_ADDR b,
-                                           GM_ADDR a,
-                                           GM_ADDR conv_weight,
-                                           GM_ADDR conv_state,
-                                           GM_ADDR a_log,
-                                           GM_ADDR dt_bias,
-                                           GM_ADDR ssm_state,
-                                           GM_ADDR read_state_indices,
-                                           GM_ADDR write_state_indices,
-                                           GM_ADDR num_accepted_tokens,
-                                           GM_ADDR norm_weight,
-                                           GM_ADDR conv_out,
-                                           GM_ADDR conv_state_out,
-                                           GM_ADDR ssm_state_out,
-                                           GM_ADDR out,
-                                           int32_t num_k_heads,
-                                           int32_t num_v_heads,
-                                           int32_t batch_size,
-                                           int32_t runtime_sequence_length,
-                                           int32_t state_index_width) {
-#if defined(PTO_NPU_ARCH_A5)
-  mega_gdn_mtp_decode_pto::Run<SpeculativeTokens,
-                               UseQkGroupCache,
-                               UseDeferredNorm,
-                               UseTwoOwnerQkGroups,
-                               FlaSsmStateLayout>(
-#else
-  mega_gdn_mtp_decode_pto::Run<SpeculativeTokens,
-                               UseQkGroupCache,
-                               UseDeferredNorm,
-                               FlaSsmStateLayout>(
-#endif
-      reinterpret_cast<__gm__ bfloat16_t*>(qkv),
-      reinterpret_cast<__gm__ bfloat16_t*>(z),
-      reinterpret_cast<__gm__ bfloat16_t*>(b),
-      reinterpret_cast<__gm__ bfloat16_t*>(a),
-      reinterpret_cast<__gm__ bfloat16_t*>(conv_weight),
-      reinterpret_cast<__gm__ bfloat16_t*>(conv_state),
-      reinterpret_cast<__gm__ float*>(a_log),
-      reinterpret_cast<__gm__ float*>(dt_bias),
-      reinterpret_cast<__gm__ float*>(ssm_state),
-      reinterpret_cast<__gm__ int*>(read_state_indices),
-      reinterpret_cast<__gm__ int*>(write_state_indices),
-      reinterpret_cast<__gm__ int*>(num_accepted_tokens),
-      reinterpret_cast<__gm__ bfloat16_t*>(norm_weight),
-      reinterpret_cast<__gm__ bfloat16_t*>(conv_out),
-      reinterpret_cast<__gm__ bfloat16_t*>(conv_state_out),
-      reinterpret_cast<__gm__ float*>(ssm_state_out),
-      reinterpret_cast<__gm__ bfloat16_t*>(out),
-      num_k_heads,
-      num_v_heads,
-      batch_size,
-      runtime_sequence_length,
-      nullptr,
-      state_index_width);
-}
-
 extern "C" __global__ __aicore__ void xllm_kernel_mega_gdn_mtp_decode(
     GM_ADDR qkv,
     GM_ADDR z,
     GM_ADDR b,
     GM_ADDR a,
-    GM_ADDR conv_weight,
-    GM_ADDR conv_state,
-    GM_ADDR a_log,
-    GM_ADDR dt_bias,
-    GM_ADDR ssm_state,
-    GM_ADDR read_state_indices,
-    GM_ADDR write_state_indices,
-    GM_ADDR num_accepted_tokens,
-    GM_ADDR norm_weight,
-    GM_ADDR conv_out,
-    GM_ADDR conv_state_out,
-    GM_ADDR ssm_state_out,
+    GM_ADDR convWeight,
+    GM_ADDR convState,
+    GM_ADDR aLog,
+    GM_ADDR dtBias,
+    GM_ADDR ssmState,
+    GM_ADDR readStateIndices,
+    GM_ADDR writeStateIndices,
+    GM_ADDR numAcceptedTokens,
+    GM_ADDR normWeight,
+    GM_ADDR convOut,
+    GM_ADDR convStateOut,
+    GM_ADDR ssmStateOut,
     GM_ADDR out,
     GM_ADDR workspace,
     GM_ADDR tiling) {
-#if defined(PTO_NPU_ARCH_A5)
-  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-#else
-  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-#endif
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  KERNEL_TASK_TYPE(204, KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(214, KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(200, KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(210, KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(10204, KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(10214, KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(10200, KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(10210, KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(20204, KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(20214, KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(20200, KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(20210, KERNEL_TYPE_MIX_AIV_1_0);
+  if ASCEND_IS_AIC {
+    return;
+  }
   REGISTER_TILING_DEFAULT(MegaGdnMtpDecodeTilingData);
-  GET_TILING_DATA_WITH_STRUCT(MegaGdnMtpDecodeTilingData, tiling_data, tiling);
+  GET_TILING_DATA_WITH_STRUCT(MegaGdnMtpDecodeTilingData, td, tiling);
   (void)workspace;
 
-#if defined(PTO_NPU_ARCH_A5)
-#define RUN_MTP_IMPL(K,                        \
-                     USE_QK_GROUP_CACHE,       \
-                     USE_DEFERRED_NORM,        \
-                     USE_TWO_OWNER_QK_GROUPS,  \
-                     FLA_SSM_STATE_LAYOUT)     \
-  RunMegaGdnMtpDecode<K,                       \
-                      USE_QK_GROUP_CACHE,      \
-                      USE_DEFERRED_NORM,       \
-                      USE_TWO_OWNER_QK_GROUPS, \
-                      FLA_SSM_STATE_LAYOUT>
-#else
-#define RUN_MTP_IMPL(K,                       \
-                     USE_QK_GROUP_CACHE,      \
-                     USE_DEFERRED_NORM,       \
-                     USE_TWO_OWNER_QK_GROUPS, \
-                     FLA_SSM_STATE_LAYOUT)    \
-  RunMegaGdnMtpDecode<K,                      \
-                      USE_QK_GROUP_CACHE,     \
-                      USE_DEFERRED_NORM,      \
-                      FLA_SSM_STATE_LAYOUT>
-#endif
+  const int32_t B = static_cast<int32_t>(td.batch_size);
+  const int32_t S = static_cast<int32_t>(td.sequence_length);
+  const int32_t NK = static_cast<int32_t>(td.num_k_heads);
+  const int32_t NV = static_cast<int32_t>(td.num_v_heads);
+  const int32_t SIW = static_cast<int32_t>(td.state_index_width);
 
-#define RUN_MTP(K,                                       \
-                USE_QK_GROUP_CACHE,                      \
-                USE_DEFERRED_NORM,                       \
-                USE_TWO_OWNER_QK_GROUPS,                 \
-                FLA_SSM_STATE_LAYOUT)                    \
-  RUN_MTP_IMPL(K,                                        \
-               USE_QK_GROUP_CACHE,                       \
-               USE_DEFERRED_NORM,                        \
-               USE_TWO_OWNER_QK_GROUPS,                  \
-               FLA_SSM_STATE_LAYOUT)(                    \
-      qkv,                                               \
-      z,                                                 \
-      b,                                                 \
-      a,                                                 \
-      conv_weight,                                       \
-      conv_state,                                        \
-      a_log,                                             \
-      dt_bias,                                           \
-      ssm_state,                                         \
-      read_state_indices,                                \
-      write_state_indices,                               \
-      num_accepted_tokens,                               \
-      norm_weight,                                       \
-      conv_out,                                          \
-      conv_state_out,                                    \
-      ssm_state_out,                                     \
-      out,                                               \
-      static_cast<int32_t>(tiling_data.num_k_heads),     \
-      static_cast<int32_t>(tiling_data.num_v_heads),     \
-      static_cast<int32_t>(tiling_data.batch_size),      \
-      static_cast<int32_t>(tiling_data.sequence_length), \
-      static_cast<int32_t>(tiling_data.state_index_width))
+  auto* pQkv = reinterpret_cast<__gm__ bfloat16_t*>(qkv);
+  auto* pZ = reinterpret_cast<__gm__ bfloat16_t*>(z);
+  auto* pB = reinterpret_cast<__gm__ bfloat16_t*>(b);
+  auto* pA = reinterpret_cast<__gm__ bfloat16_t*>(a);
+  auto* pCW = reinterpret_cast<__gm__ bfloat16_t*>(convWeight);
+  auto* pCS = reinterpret_cast<__gm__ bfloat16_t*>(convState);
+  auto* pAL = reinterpret_cast<__gm__ float*>(aLog);
+  auto* pDT = reinterpret_cast<__gm__ float*>(dtBias);
+  auto* pRI = reinterpret_cast<__gm__ int32_t*>(readStateIndices);
+  auto* pWI = reinterpret_cast<__gm__ int32_t*>(writeStateIndices);
+  auto* pAcc = reinterpret_cast<__gm__ int32_t*>(numAcceptedTokens);
+  auto* pNW = reinterpret_cast<__gm__ bfloat16_t*>(normWeight);
+  auto* pCO = reinterpret_cast<__gm__ bfloat16_t*>(convOut);
+  auto* pCSO = reinterpret_cast<__gm__ bfloat16_t*>(convStateOut);
+  auto* pOut = reinterpret_cast<__gm__ bfloat16_t*>(out);
 
-  if constexpr (TILING_KEY_IS(101)) {
-    RUN_MTP(1, false, false, false, true);
-  } else if constexpr (TILING_KEY_IS(102)) {
-    RUN_MTP(2, false, false, false, true);
-  } else if constexpr (TILING_KEY_IS(103)) {
-    RUN_MTP(3, false, false, false, true);
-  } else if constexpr (TILING_KEY_IS(104)) {
-    RUN_MTP(4, false, false, false, true);
-  } else if constexpr (TILING_KEY_IS(105)) {
-    RUN_MTP(5, false, false, false, true);
-  } else if constexpr (TILING_KEY_IS(108)) {
-    RUN_MTP(8, false, false, false, true);
-  } else if constexpr (TILING_KEY_IS(208)) {
-    RUN_MTP(8, true, true, false, true);
-#if defined(PTO_NPU_ARCH_A5)
-  } else if constexpr (TILING_KEY_IS(308)) {
-    RUN_MTP(8, true, true, true, true);
-#endif
-  } else if constexpr (TILING_KEY_IS(210)) {
-    RUN_MTP(10, false, true, false, true);
-  } else if constexpr (TILING_KEY_IS(211)) {
-    RUN_MTP(11, false, true, false, true);
-  } else if constexpr (TILING_KEY_IS(212)) {
-    RUN_MTP(12, false, true, false, true);
-  } else if constexpr (TILING_KEY_IS(213)) {
-    RUN_MTP(13, false, true, false, true);
-  } else if constexpr (TILING_KEY_IS(214)) {
-    RUN_MTP(14, false, true, false, true);
-  } else if constexpr (TILING_KEY_IS(215)) {
-    RUN_MTP(15, false, true, false, true);
-  } else if constexpr (TILING_KEY_IS(216)) {
-    RUN_MTP(16, false, true, false, true);
-  } else if constexpr (TILING_KEY_IS(100)) {
-    RUN_MTP(0, false, false, false, true);
-  } else if constexpr (TILING_KEY_IS(1101)) {
-    RUN_MTP(1, false, false, false, false);
-  } else if constexpr (TILING_KEY_IS(1102)) {
-    RUN_MTP(2, false, false, false, false);
-  } else if constexpr (TILING_KEY_IS(1103)) {
-    RUN_MTP(3, false, false, false, false);
-  } else if constexpr (TILING_KEY_IS(1104)) {
-    RUN_MTP(4, false, false, false, false);
-  } else if constexpr (TILING_KEY_IS(1105)) {
-    RUN_MTP(5, false, false, false, false);
-  } else if constexpr (TILING_KEY_IS(1108)) {
-    RUN_MTP(8, false, false, false, false);
-  } else if constexpr (TILING_KEY_IS(1100)) {
-    RUN_MTP(0, false, false, false, false);
+  auto* pSS_f32 = reinterpret_cast<__gm__ float*>(ssmState);
+  auto* pSSO_f32 = reinterpret_cast<__gm__ float*>(ssmStateOut);
+  auto* pSS_f16 = reinterpret_cast<__gm__ half*>(ssmState);
+  auto* pSSO_f16 = reinterpret_cast<__gm__ half*>(ssmStateOut);
+  auto* pSS_bf16 = reinterpret_cast<__gm__ bfloat16_t*>(ssmState);
+  auto* pSSO_bf16 = reinterpret_cast<__gm__ bfloat16_t*>(ssmStateOut);
+
+  // FP32 ssm_state (0..214)
+  if (TILING_KEY_IS(104)) {
+    mega_gdn_mtp_opt::RunFusedQkGroup<true, 4, float>(pQkv,
+                                                      pZ,
+                                                      pB,
+                                                      pA,
+                                                      pCW,
+                                                      pCS,
+                                                      pAL,
+                                                      pDT,
+                                                      pSS_f32,
+                                                      pRI,
+                                                      pWI,
+                                                      pAcc,
+                                                      pNW,
+                                                      pCO,
+                                                      pCSO,
+                                                      pSSO_f32,
+                                                      pOut,
+                                                      B,
+                                                      4,
+                                                      NK,
+                                                      NV);
+  } else if (TILING_KEY_IS(114)) {
+    mega_gdn_mtp_opt::RunFusedQkGroup<false, 4, float>(pQkv,
+                                                       pZ,
+                                                       pB,
+                                                       pA,
+                                                       pCW,
+                                                       pCS,
+                                                       pAL,
+                                                       pDT,
+                                                       pSS_f32,
+                                                       pRI,
+                                                       pWI,
+                                                       pAcc,
+                                                       pNW,
+                                                       pCO,
+                                                       pCSO,
+                                                       pSSO_f32,
+                                                       pOut,
+                                                       B,
+                                                       4,
+                                                       NK,
+                                                       NV);
+  } else if (TILING_KEY_IS(100)) {
+    mega_gdn_mtp_opt::RunFusedQkGroup<true, 0, float>(pQkv,
+                                                      pZ,
+                                                      pB,
+                                                      pA,
+                                                      pCW,
+                                                      pCS,
+                                                      pAL,
+                                                      pDT,
+                                                      pSS_f32,
+                                                      pRI,
+                                                      pWI,
+                                                      pAcc,
+                                                      pNW,
+                                                      pCO,
+                                                      pCSO,
+                                                      pSSO_f32,
+                                                      pOut,
+                                                      B,
+                                                      S,
+                                                      NK,
+                                                      NV);
+  } else if (TILING_KEY_IS(110)) {
+    mega_gdn_mtp_opt::RunFusedQkGroup<false, 0, float>(pQkv,
+                                                       pZ,
+                                                       pB,
+                                                       pA,
+                                                       pCW,
+                                                       pCS,
+                                                       pAL,
+                                                       pDT,
+                                                       pSS_f32,
+                                                       pRI,
+                                                       pWI,
+                                                       pAcc,
+                                                       pNW,
+                                                       pCO,
+                                                       pCSO,
+                                                       pSSO_f32,
+                                                       pOut,
+                                                       B,
+                                                       S,
+                                                       NK,
+                                                       NV);
+  } else if (TILING_KEY_IS(204)) {
+    mega_gdn_mtp_opt::RunHeadBalanced<true, 4, float>(pQkv,
+                                                      pZ,
+                                                      pB,
+                                                      pA,
+                                                      pCW,
+                                                      pCS,
+                                                      pAL,
+                                                      pDT,
+                                                      pSS_f32,
+                                                      pRI,
+                                                      pWI,
+                                                      pAcc,
+                                                      pNW,
+                                                      pCO,
+                                                      pCSO,
+                                                      pSSO_f32,
+                                                      pOut,
+                                                      B,
+                                                      4,
+                                                      NK,
+                                                      NV,
+                                                      1);
+  } else if (TILING_KEY_IS(214)) {
+    mega_gdn_mtp_opt::RunHeadBalanced<false, 4, float>(pQkv,
+                                                       pZ,
+                                                       pB,
+                                                       pA,
+                                                       pCW,
+                                                       pCS,
+                                                       pAL,
+                                                       pDT,
+                                                       pSS_f32,
+                                                       pRI,
+                                                       pWI,
+                                                       pAcc,
+                                                       pNW,
+                                                       pCO,
+                                                       pCSO,
+                                                       pSSO_f32,
+                                                       pOut,
+                                                       B,
+                                                       4,
+                                                       NK,
+                                                       NV,
+                                                       1);
+  } else if (TILING_KEY_IS(200)) {
+    mega_gdn_mtp_opt::RunHeadBalanced<true, 0, float>(pQkv,
+                                                      pZ,
+                                                      pB,
+                                                      pA,
+                                                      pCW,
+                                                      pCS,
+                                                      pAL,
+                                                      pDT,
+                                                      pSS_f32,
+                                                      pRI,
+                                                      pWI,
+                                                      pAcc,
+                                                      pNW,
+                                                      pCO,
+                                                      pCSO,
+                                                      pSSO_f32,
+                                                      pOut,
+                                                      B,
+                                                      S,
+                                                      NK,
+                                                      NV,
+                                                      SIW);
+  } else if (TILING_KEY_IS(210)) {
+    mega_gdn_mtp_opt::RunHeadBalanced<false, 0, float>(pQkv,
+                                                       pZ,
+                                                       pB,
+                                                       pA,
+                                                       pCW,
+                                                       pCS,
+                                                       pAL,
+                                                       pDT,
+                                                       pSS_f32,
+                                                       pRI,
+                                                       pWI,
+                                                       pAcc,
+                                                       pNW,
+                                                       pCO,
+                                                       pCSO,
+                                                       pSSO_f32,
+                                                       pOut,
+                                                       B,
+                                                       S,
+                                                       NK,
+                                                       NV,
+                                                       SIW);
+    // FP16 ssm_state (10100..10214)
+  } else if (TILING_KEY_IS(10104)) {
+    mega_gdn_mtp_opt::RunFusedQkGroup<true, 4, half>(pQkv,
+                                                     pZ,
+                                                     pB,
+                                                     pA,
+                                                     pCW,
+                                                     pCS,
+                                                     pAL,
+                                                     pDT,
+                                                     pSS_f16,
+                                                     pRI,
+                                                     pWI,
+                                                     pAcc,
+                                                     pNW,
+                                                     pCO,
+                                                     pCSO,
+                                                     pSSO_f16,
+                                                     pOut,
+                                                     B,
+                                                     4,
+                                                     NK,
+                                                     NV);
+  } else if (TILING_KEY_IS(10114)) {
+    mega_gdn_mtp_opt::RunFusedQkGroup<false, 4, half>(pQkv,
+                                                      pZ,
+                                                      pB,
+                                                      pA,
+                                                      pCW,
+                                                      pCS,
+                                                      pAL,
+                                                      pDT,
+                                                      pSS_f16,
+                                                      pRI,
+                                                      pWI,
+                                                      pAcc,
+                                                      pNW,
+                                                      pCO,
+                                                      pCSO,
+                                                      pSSO_f16,
+                                                      pOut,
+                                                      B,
+                                                      4,
+                                                      NK,
+                                                      NV);
+  } else if (TILING_KEY_IS(10100)) {
+    mega_gdn_mtp_opt::RunFusedQkGroup<true, 0, half>(pQkv,
+                                                     pZ,
+                                                     pB,
+                                                     pA,
+                                                     pCW,
+                                                     pCS,
+                                                     pAL,
+                                                     pDT,
+                                                     pSS_f16,
+                                                     pRI,
+                                                     pWI,
+                                                     pAcc,
+                                                     pNW,
+                                                     pCO,
+                                                     pCSO,
+                                                     pSSO_f16,
+                                                     pOut,
+                                                     B,
+                                                     S,
+                                                     NK,
+                                                     NV);
+  } else if (TILING_KEY_IS(10110)) {
+    mega_gdn_mtp_opt::RunFusedQkGroup<false, 0, half>(pQkv,
+                                                      pZ,
+                                                      pB,
+                                                      pA,
+                                                      pCW,
+                                                      pCS,
+                                                      pAL,
+                                                      pDT,
+                                                      pSS_f16,
+                                                      pRI,
+                                                      pWI,
+                                                      pAcc,
+                                                      pNW,
+                                                      pCO,
+                                                      pCSO,
+                                                      pSSO_f16,
+                                                      pOut,
+                                                      B,
+                                                      S,
+                                                      NK,
+                                                      NV);
+  } else if (TILING_KEY_IS(10204)) {
+    mega_gdn_mtp_opt::RunHeadBalanced<true, 4, half>(pQkv,
+                                                     pZ,
+                                                     pB,
+                                                     pA,
+                                                     pCW,
+                                                     pCS,
+                                                     pAL,
+                                                     pDT,
+                                                     pSS_f16,
+                                                     pRI,
+                                                     pWI,
+                                                     pAcc,
+                                                     pNW,
+                                                     pCO,
+                                                     pCSO,
+                                                     pSSO_f16,
+                                                     pOut,
+                                                     B,
+                                                     4,
+                                                     NK,
+                                                     NV,
+                                                     1);
+  } else if (TILING_KEY_IS(10214)) {
+    mega_gdn_mtp_opt::RunHeadBalanced<false, 4, half>(pQkv,
+                                                      pZ,
+                                                      pB,
+                                                      pA,
+                                                      pCW,
+                                                      pCS,
+                                                      pAL,
+                                                      pDT,
+                                                      pSS_f16,
+                                                      pRI,
+                                                      pWI,
+                                                      pAcc,
+                                                      pNW,
+                                                      pCO,
+                                                      pCSO,
+                                                      pSSO_f16,
+                                                      pOut,
+                                                      B,
+                                                      4,
+                                                      NK,
+                                                      NV,
+                                                      1);
+  } else if (TILING_KEY_IS(10200)) {
+    mega_gdn_mtp_opt::RunHeadBalanced<true, 0, half>(pQkv,
+                                                     pZ,
+                                                     pB,
+                                                     pA,
+                                                     pCW,
+                                                     pCS,
+                                                     pAL,
+                                                     pDT,
+                                                     pSS_f16,
+                                                     pRI,
+                                                     pWI,
+                                                     pAcc,
+                                                     pNW,
+                                                     pCO,
+                                                     pCSO,
+                                                     pSSO_f16,
+                                                     pOut,
+                                                     B,
+                                                     S,
+                                                     NK,
+                                                     NV,
+                                                     SIW);
+  } else if (TILING_KEY_IS(10210)) {
+    mega_gdn_mtp_opt::RunHeadBalanced<false, 0, half>(pQkv,
+                                                      pZ,
+                                                      pB,
+                                                      pA,
+                                                      pCW,
+                                                      pCS,
+                                                      pAL,
+                                                      pDT,
+                                                      pSS_f16,
+                                                      pRI,
+                                                      pWI,
+                                                      pAcc,
+                                                      pNW,
+                                                      pCO,
+                                                      pCSO,
+                                                      pSSO_f16,
+                                                      pOut,
+                                                      B,
+                                                      S,
+                                                      NK,
+                                                      NV,
+                                                      SIW);
+    // BF16 ssm_state (20100..20214)
+  } else if (TILING_KEY_IS(20104)) {
+    mega_gdn_mtp_opt::RunFusedQkGroup<true, 4, bfloat16_t>(pQkv,
+                                                           pZ,
+                                                           pB,
+                                                           pA,
+                                                           pCW,
+                                                           pCS,
+                                                           pAL,
+                                                           pDT,
+                                                           pSS_bf16,
+                                                           pRI,
+                                                           pWI,
+                                                           pAcc,
+                                                           pNW,
+                                                           pCO,
+                                                           pCSO,
+                                                           pSSO_bf16,
+                                                           pOut,
+                                                           B,
+                                                           4,
+                                                           NK,
+                                                           NV);
+  } else if (TILING_KEY_IS(20114)) {
+    mega_gdn_mtp_opt::RunFusedQkGroup<false, 4, bfloat16_t>(pQkv,
+                                                            pZ,
+                                                            pB,
+                                                            pA,
+                                                            pCW,
+                                                            pCS,
+                                                            pAL,
+                                                            pDT,
+                                                            pSS_bf16,
+                                                            pRI,
+                                                            pWI,
+                                                            pAcc,
+                                                            pNW,
+                                                            pCO,
+                                                            pCSO,
+                                                            pSSO_bf16,
+                                                            pOut,
+                                                            B,
+                                                            4,
+                                                            NK,
+                                                            NV);
+  } else if (TILING_KEY_IS(20100)) {
+    mega_gdn_mtp_opt::RunFusedQkGroup<true, 0, bfloat16_t>(pQkv,
+                                                           pZ,
+                                                           pB,
+                                                           pA,
+                                                           pCW,
+                                                           pCS,
+                                                           pAL,
+                                                           pDT,
+                                                           pSS_bf16,
+                                                           pRI,
+                                                           pWI,
+                                                           pAcc,
+                                                           pNW,
+                                                           pCO,
+                                                           pCSO,
+                                                           pSSO_bf16,
+                                                           pOut,
+                                                           B,
+                                                           S,
+                                                           NK,
+                                                           NV);
+  } else if (TILING_KEY_IS(20110)) {
+    mega_gdn_mtp_opt::RunFusedQkGroup<false, 0, bfloat16_t>(pQkv,
+                                                            pZ,
+                                                            pB,
+                                                            pA,
+                                                            pCW,
+                                                            pCS,
+                                                            pAL,
+                                                            pDT,
+                                                            pSS_bf16,
+                                                            pRI,
+                                                            pWI,
+                                                            pAcc,
+                                                            pNW,
+                                                            pCO,
+                                                            pCSO,
+                                                            pSSO_bf16,
+                                                            pOut,
+                                                            B,
+                                                            S,
+                                                            NK,
+                                                            NV);
+  } else if (TILING_KEY_IS(20204)) {
+    mega_gdn_mtp_opt::RunHeadBalanced<true, 4, bfloat16_t>(pQkv,
+                                                           pZ,
+                                                           pB,
+                                                           pA,
+                                                           pCW,
+                                                           pCS,
+                                                           pAL,
+                                                           pDT,
+                                                           pSS_bf16,
+                                                           pRI,
+                                                           pWI,
+                                                           pAcc,
+                                                           pNW,
+                                                           pCO,
+                                                           pCSO,
+                                                           pSSO_bf16,
+                                                           pOut,
+                                                           B,
+                                                           4,
+                                                           NK,
+                                                           NV,
+                                                           1);
+  } else if (TILING_KEY_IS(20214)) {
+    mega_gdn_mtp_opt::RunHeadBalanced<false, 4, bfloat16_t>(pQkv,
+                                                            pZ,
+                                                            pB,
+                                                            pA,
+                                                            pCW,
+                                                            pCS,
+                                                            pAL,
+                                                            pDT,
+                                                            pSS_bf16,
+                                                            pRI,
+                                                            pWI,
+                                                            pAcc,
+                                                            pNW,
+                                                            pCO,
+                                                            pCSO,
+                                                            pSSO_bf16,
+                                                            pOut,
+                                                            B,
+                                                            4,
+                                                            NK,
+                                                            NV,
+                                                            1);
+  } else if (TILING_KEY_IS(20200)) {
+    mega_gdn_mtp_opt::RunHeadBalanced<true, 0, bfloat16_t>(pQkv,
+                                                           pZ,
+                                                           pB,
+                                                           pA,
+                                                           pCW,
+                                                           pCS,
+                                                           pAL,
+                                                           pDT,
+                                                           pSS_bf16,
+                                                           pRI,
+                                                           pWI,
+                                                           pAcc,
+                                                           pNW,
+                                                           pCO,
+                                                           pCSO,
+                                                           pSSO_bf16,
+                                                           pOut,
+                                                           B,
+                                                           S,
+                                                           NK,
+                                                           NV,
+                                                           SIW);
+  } else if (TILING_KEY_IS(20210)) {
+    mega_gdn_mtp_opt::RunHeadBalanced<false, 0, bfloat16_t>(pQkv,
+                                                            pZ,
+                                                            pB,
+                                                            pA,
+                                                            pCW,
+                                                            pCS,
+                                                            pAL,
+                                                            pDT,
+                                                            pSS_bf16,
+                                                            pRI,
+                                                            pWI,
+                                                            pAcc,
+                                                            pNW,
+                                                            pCO,
+                                                            pCSO,
+                                                            pSSO_bf16,
+                                                            pOut,
+                                                            B,
+                                                            S,
+                                                            NK,
+                                                            NV,
+                                                            SIW);
   }
-#undef RUN_MTP
-#undef RUN_MTP_IMPL
 }
-
-// Keep this include last; generated mixed-kernel wrappers call
-// matmul::clearWorkspace.
-#include "lib/matmul_intf.h"
-
 #endif

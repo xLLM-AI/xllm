@@ -1,5 +1,3 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved. */
-
 #include "mega_gdn_mtp_decode_tiling.h"
 
 #include <algorithm>
@@ -22,18 +20,23 @@ constexpr int64_t kMinSequenceLength = 2;
 constexpr int64_t kMaxSequenceLength = 17;
 constexpr int64_t kMaxBatchSize = 32;
 constexpr int64_t kMaxNumCacheSlots = 1024;
-constexpr uint64_t kRequiredUbBytes = 175360;
-constexpr uint64_t kQkGroupCacheRequiredUbBytes = 187936;
-constexpr uint64_t kQkGroupCacheTilingKey = 208;
-constexpr uint64_t kA5TwoOwnerQkGroupTilingKey = 308;
-constexpr int64_t kMinDeferredNormSpeculativeTokens = 10;
-constexpr uint64_t kDeferredNormRequiredUbBytes = 182816;
-constexpr uint64_t kDeferredNormTilingKeyBase = 200;
-constexpr uint32_t kQkGroupCacheRequiredAivCores = 32;
-constexpr uint32_t kAivPerA2A3MixedBlock = 2;
-constexpr uint32_t kAivPerA5MixedBlock = 2;
 constexpr size_t kFlaSsmStateLayoutAttr = 0;
-constexpr uint64_t kNonFlaTilingKeyOffset = 1000;
+
+// Multi-concurrency kernel templates:
+//   104 / 114 : FUSED_QK_GRP_S4  (AIV_ONLY, zero-sync, upfront multi-group
+//   Conv+Norm+Gates, static S=4) 100 / 110 : FUSED_QK_GRP_DYN (AIV_ONLY,
+//   zero-sync, dynamic S in [2,17], Fla / NonFla) 204 / 214 : HEAD_BALANCED_S4
+//   (MIX_AIV_1_0, 1-shot SyncAll, per-V-head balanced, static S=4) 200 / 210 :
+//   HEAD_BALANCED_DYN(MIX_AIV_1_0, 1-shot SyncAll, per-V-head balanced +
+//   splitIndices)
+constexpr uint64_t kKeyFusedS4Fla = 104;
+constexpr uint64_t kKeyFusedS4NonFla = 114;
+constexpr uint64_t kKeyFusedDynFla = 100;
+constexpr uint64_t kKeyFusedDynNonFla = 110;
+constexpr uint64_t kKeyBalS4Fla = 204;
+constexpr uint64_t kKeyBalS4NonFla = 214;
+constexpr uint64_t kKeyBalDynFla = 200;
+constexpr uint64_t kKeyBalDynNonFla = 210;
 
 enum InputIndex : size_t {
   kQkv = 0,
@@ -53,12 +56,10 @@ enum InputIndex : size_t {
 
 struct ShapeInfo {
   int64_t batch_size = 0;
-  int64_t speculative_tokens = 0;
   int64_t sequence_length = 0;
   int64_t conv_state_length = 0;
   int64_t num_k_heads = 0;
   int64_t num_v_heads = 0;
-  int64_t conv_tile_count = 0;
   int64_t state_index_width = 1;
 };
 
@@ -146,7 +147,6 @@ ge::graphStatus GetShapeInfo(gert::TilingContext* context, ShapeInfo& info) {
                           HasShape(write_indices, {info.batch_size});
   info.sequence_length = qkv.GetDim(1);
   const int64_t conv_dim = qkv.GetDim(2);
-  info.speculative_tokens = info.sequence_length - 1;
   info.conv_state_length = info.sequence_length + 2;
   info.num_v_heads = z.GetDim(2);
   const int64_t qk_width = conv_dim - info.num_v_heads * kHeadDim;
@@ -185,22 +185,7 @@ ge::graphStatus GetShapeInfo(gert::TilingContext* context, ShapeInfo& info) {
   if (!IsSupportedHeadGeometry(info.num_k_heads, info.num_v_heads)) {
     return ge::GRAPH_FAILED;
   }
-  info.conv_tile_count = conv_dim / kHeadDim;
   return ge::GRAPH_SUCCESS;
-}
-
-uint64_t GetTilingKey(int64_t speculative_tokens) {
-  switch (speculative_tokens) {
-    case 1:
-    case 2:
-    case 3:
-    case 4:
-    case 5:
-    case 8:
-      return static_cast<uint64_t>(100 + speculative_tokens);
-    default:
-      return 100;
-  }
 }
 
 }  // namespace
@@ -216,99 +201,110 @@ static ge::graphStatus MegaGdnMtpDecodeTiling(gert::TilingContext* context) {
     return ge::GRAPH_FAILED;
   }
 
-  auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-  uint64_t ub_size = 0;
-  platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ub_size);
-  if (ub_size < kRequiredUbBytes) {
-    return ge::GRAPH_FAILED;
-  }
-  const uint32_t aic_core_count = platform.GetCoreNumAic();
-  const uint32_t aiv_core_count = platform.GetCoreNumAiv();
   const auto* attrs = context->GetAttrs();
-  const bool* fla_ssm_state_layout =
+  const bool* fla_ptr =
       attrs == nullptr ? nullptr
                        : attrs->GetAttrPointer<bool>(kFlaSsmStateLayoutAttr);
-  if (fla_ssm_state_layout == nullptr) {
+  if (fla_ptr == nullptr) {
     return ge::GRAPH_FAILED;
   }
-  const uint32_t recurrent_tasks =
-      static_cast<uint32_t>(info.batch_size * info.num_v_heads);
-  const uint32_t conv_tasks = static_cast<uint32_t>(info.conv_tile_count);
-  const bool is_ascend950 =
-      platform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950;
-  const bool is_qk_group_cache_shape =
-      info.speculative_tokens == 8 && info.batch_size == 4 &&
-      info.num_k_heads == 8 && info.num_v_heads == 24;
-  const uint32_t qk_group_count =
+  const bool is_fla = *fla_ptr;
+
+  const ge::DataType ssm_dtype =
+      context->GetInputDesc(kSsmState)->GetDataType();
+  const auto* ssm_out_desc = context->GetOutputDesc(2);
+  if (ssm_out_desc != nullptr && ssm_out_desc->GetDataType() != ssm_dtype) {
+    return ge::GRAPH_FAILED;
+  }
+  uint64_t state_key_offset = 0;
+  if (ssm_dtype == ge::DT_FLOAT) {
+    state_key_offset = 0;
+  } else if (ssm_dtype == ge::DT_FLOAT16) {
+    state_key_offset = 10000;
+  } else if (ssm_dtype == ge::DT_BF16) {
+    state_key_offset = 20000;
+  } else {
+    return ge::GRAPH_FAILED;
+  }
+
+  auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
+  const uint32_t aiv_cores = platform.GetCoreNumAiv();
+  if (aiv_cores == 0) {
+    return ge::GRAPH_FAILED;
+  }
+  const uint32_t qk_groups =
       static_cast<uint32_t>(info.batch_size * info.num_k_heads);
-  const uint32_t a5_mixed_aiv_core_count =
-      std::min(aiv_core_count, aic_core_count * kAivPerA5MixedBlock);
-  const uint32_t schedulable_aiv_core_count =
-      is_ascend950 ? a5_mixed_aiv_core_count : aiv_core_count;
-  const uint32_t min_two_owner_aiv_cores = (recurrent_tasks + 1) / 2;
-  const uint32_t max_useful_two_owner_aiv_cores = 2 * qk_group_count;
-  const bool use_a5_two_owner_qk_group =
-      *fla_ssm_state_layout && is_ascend950 && is_qk_group_cache_shape &&
-      schedulable_aiv_core_count >= min_two_owner_aiv_cores &&
-      ub_size >= kQkGroupCacheRequiredUbBytes;
-  const uint32_t recurrent_dispatch_tasks =
-      use_a5_two_owner_qk_group
-          ? std::min(recurrent_tasks, max_useful_two_owner_aiv_cores)
-          : recurrent_tasks;
-  const uint32_t task_count = std::max(conv_tasks, recurrent_dispatch_tasks);
-  const uint32_t used_aiv_cores =
-      std::min(task_count, schedulable_aiv_core_count);
-  const uint32_t block_dim =
-      is_ascend950
-          ? (used_aiv_cores + kAivPerA5MixedBlock - 1) / kAivPerA5MixedBlock
-          : platform.CalcTschBlockDim(
-                used_aiv_cores, aic_core_count, aiv_core_count);
+  const uint32_t total_heads =
+      static_cast<uint32_t>(info.batch_size * info.num_v_heads);
+  const uint32_t ratio =
+      static_cast<uint32_t>(info.num_v_heads / info.num_k_heads);
+
+  const uint32_t grp_cap = std::min(qk_groups, aiv_cores);
+  const uint32_t max_grps = (qk_groups + grp_cap - 1) / grp_cap;
+  // Tighten active cores when qk_groups divides evenly by max_grps (e.g.,
+  // 64/2=32 on 48 or 40 AIV) so all active cores do uniform work with less
+  // contention.
+  const uint32_t grp_blocks =
+      (qk_groups % max_grps == 0) ? (qk_groups / max_grps) : grp_cap;
+  const uint32_t max_heads_grp = max_grps * ratio;
+
+  const uint32_t bal_blocks = std::min(total_heads, aiv_cores);
+  const uint32_t max_heads_bal = (total_heads + bal_blocks - 1) / bal_blocks;
+
+  const bool split_indices = (info.state_index_width == 2);
+  // In FP32, when 0-SyncAll distributes qk_groups evenly across >= 32 active
+  // cores (high HBM saturation, e.g. B=8 -> 32c on 48-AIV), saving just 1 head
+  // via V-head balancing is offset by SyncAll + convOut GM roundtrip.
+  const bool fp32_even_grp_prefers_nosync =
+      (state_key_offset == 0) && (grp_blocks < grp_cap) && (grp_blocks >= 32) &&
+      (max_heads_bal + 1 == max_heads_grp) && (max_heads_grp >= 4) &&
+      (max_heads_grp <= 6);
+  const bool use_head_balanced =
+      split_indices ||
+      ((max_heads_bal < max_heads_grp) && !fp32_even_grp_prefers_nosync);
+  const bool is_s4 = (info.sequence_length == 4);
+
+  uint64_t tiling_key = 0;
+  uint32_t block_dim = 0;
+  if (use_head_balanced) {
+    if (is_s4 && !split_indices) {
+      tiling_key = is_fla ? kKeyBalS4Fla : kKeyBalS4NonFla;
+    } else {
+      tiling_key = is_fla ? kKeyBalDynFla : kKeyBalDynNonFla;
+    }
+    block_dim = bal_blocks;
+  } else {
+    if (is_s4) {
+      tiling_key = is_fla ? kKeyFusedS4Fla : kKeyFusedS4NonFla;
+    } else {
+      tiling_key = is_fla ? kKeyFusedDynFla : kKeyFusedDynNonFla;
+    }
+    block_dim = grp_blocks;
+  }
+
   if (block_dim == 0) {
     return ge::GRAPH_FAILED;
-  }
-  const uint32_t launched_aiv_cores = is_ascend950
-                                          ? block_dim * kAivPerA5MixedBlock
-                                          : block_dim * kAivPerA2A3MixedBlock;
-  const bool use_qk_group_cache =
-      *fla_ssm_state_layout && is_qk_group_cache_shape &&
-      launched_aiv_cores >= kQkGroupCacheRequiredAivCores &&
-      ub_size >= kQkGroupCacheRequiredUbBytes;
-  const bool use_deferred_norm =
-      *fla_ssm_state_layout &&
-      info.speculative_tokens >= kMinDeferredNormSpeculativeTokens &&
-      ub_size >= kDeferredNormRequiredUbBytes;
-  uint64_t tiling_key = GetTilingKey(info.speculative_tokens);
-  if (use_a5_two_owner_qk_group) {
-    tiling_key = kA5TwoOwnerQkGroupTilingKey;
-  } else if (use_qk_group_cache) {
-    tiling_key = kQkGroupCacheTilingKey;
-  } else if (use_deferred_norm) {
-    tiling_key = kDeferredNormTilingKeyBase +
-                 static_cast<uint64_t>(info.speculative_tokens);
-  }
-  if (!*fla_ssm_state_layout) {
-    tiling_key += kNonFlaTilingKeyOffset;
   }
 
   MegaGdnMtpDecodeTilingData tiling;
   tiling.set_batch_size(info.batch_size);
-  tiling.set_state_index_width(info.state_index_width);
   tiling.set_sequence_length(info.sequence_length);
   tiling.set_num_k_heads(info.num_k_heads);
   tiling.set_num_v_heads(info.num_v_heads);
-  const size_t lib_workspace_size = platform.GetLibApiWorkSpaceSize();
+  tiling.set_state_index_width(info.state_index_width);
   tiling.SaveToBuffer(context->GetRawTilingData()->GetData(),
                       context->GetRawTilingData()->GetCapacity());
   context->GetRawTilingData()->SetDataSize(tiling.GetDataSize());
-  context->SetTilingKey(tiling_key);
-
+  context->SetTilingKey(state_key_offset + tiling_key);
   context->SetBlockDim(block_dim);
-  if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
-    return ge::GRAPH_FAILED;
+  if (use_head_balanced) {
+    if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
+      return ge::GRAPH_FAILED;
+    }
   }
 
   size_t* workspace_sizes = context->GetWorkspaceSizes(1);
-  workspace_sizes[0] = lib_workspace_size;
+  workspace_sizes[0] = platform.GetLibApiWorkSpaceSize();
   return ge::GRAPH_SUCCESS;
 }
 

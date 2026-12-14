@@ -747,10 +747,22 @@ constexpr int32_t kUbCachedZHalf =
     kUbCachedReadoutHalf + 4 * kHeadDim * sizeof(bfloat16_t);
 constexpr int32_t kUbCachedRowsEnd =
     kUbCachedZHalf + 4 * kHeadDim * sizeof(bfloat16_t);
+// Single 32-KiB 16-bit state-cache staging tile above PTO's 8-KiB TMP_UB
+// scratch (184..192 KiB). Ends at 224 KiB so it fits inside all Ascend 950
+// SKUs including 248-KiB Ascend950PR_9579. Next-head MTE2 prefetch loads into
+// the just-consumed 64-KiB FP32 state slot after TCVT finishes reading it,
+// keeping MTE3 store (from kUbStateStage) and MTE2 prefetch fully overlapped.
+constexpr int32_t kUbStateStage = 192 * 1024;
+constexpr int32_t kUbMaxAscend950UsableBytes = 248 * 1024;
 
 static_assert(kUbState0 + kSsmHeadElements * sizeof(float) == kUbV);
 static_assert(kUbState1 + kSsmHeadElements * sizeof(float) == kUbPrediction);
 static_assert(kUbCachedRowsEnd <= static_cast<int32_t>(pto::TMP_UB_OFFSET));
+static_assert(kUbStateStage >=
+              static_cast<int32_t>(pto::TMP_UB_OFFSET + pto::TMP_UB_SIZE));
+static_assert(kUbStateStage +
+                  kSsmHeadElements * static_cast<int32_t>(sizeof(half)) <=
+              kUbMaxAscend950UsableBytes);
 
 template <int32_t Rows>
 AICORE PTO_INLINE void LoadBf16Rows(__gm__ bfloat16_t* handle,
@@ -1051,14 +1063,17 @@ AICORE PTO_INLINE void RunDeferredNorm(__gm__ bfloat16_t* out_handle,
       kHeadDim);
 }
 
-template <int32_t Rows, bool FlaSsmStateLayout, bool UseRegBase = false>
+template <int32_t Rows,
+          bool FlaSsmStateLayout,
+          bool UseRegBase = false,
+          typename StateT = float>
 AICORE PTO_INLINE void RunHeads(__gm__ bfloat16_t* z_handle,
                                 __gm__ bfloat16_t* conv_out_handle,
-                                __gm__ float* ssm_state_handle,
+                                __gm__ StateT* ssm_state_handle,
                                 __gm__ int* read_state_indices_handle,
                                 __gm__ int* write_state_indices_handle,
                                 __gm__ bfloat16_t* norm_weight_handle,
-                                __gm__ float* ssm_state_out_handle,
+                                __gm__ StateT* ssm_state_out_handle,
                                 __gm__ bfloat16_t* out_handle,
                                 int32_t num_k_heads,
                                 int32_t num_v_heads,
@@ -1112,29 +1127,61 @@ AICORE PTO_INLINE void RunHeads(__gm__ bfloat16_t* z_handle,
   const int32_t first_head_idx = first_head_index % num_v_heads;
   const int32_t first_read_state_idx =
       *(read_state_indices_handle + first_batch_idx);
-  CopyGmToUb<float,
-             float,
-             1,
-             1,
-             1,
-             128,
-             128,
-             kMaxSsmStateElements,
-             kMaxNumVHeads * kSsmHeadElements,
-             kSsmHeadElements,
-             128,
-             1,
-             128,
-             128,
-             pto::PadValue::Zero>(ssm_state_handle +
-                                      first_read_state_idx * ssm_state_stride +
-                                      first_head_idx * kSsmHeadElements,
-                                  kUbState0,
-                                  0,
-                                  128,
-                                  128);
-  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
-  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+  if constexpr (std::is_same_v<StateT, float>) {
+    CopyGmToUb<float,
+               float,
+               1,
+               1,
+               1,
+               128,
+               128,
+               kMaxSsmStateElements,
+               kMaxNumVHeads * kSsmHeadElements,
+               kSsmHeadElements,
+               128,
+               1,
+               128,
+               128,
+               pto::PadValue::Zero>(
+        ssm_state_handle +
+            static_cast<int64_t>(first_read_state_idx) * ssm_state_stride +
+            first_head_idx * kSsmHeadElements,
+        kUbState0,
+        0,
+        128,
+        128);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+  } else {
+    CopyGmToUb<StateT,
+               StateT,
+               1,
+               1,
+               1,
+               128,
+               128,
+               kMaxSsmStateElements,
+               kMaxNumVHeads * kSsmHeadElements,
+               kSsmHeadElements,
+               128,
+               1,
+               128,
+               128,
+               pto::PadValue::Zero>(
+        ssm_state_handle +
+            static_cast<int64_t>(first_read_state_idx) * ssm_state_stride +
+            first_head_idx * kSsmHeadElements,
+        kUbStateStage,
+        0,
+        128,
+        128);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+    TileUbDataND<StateT, 128, 128> state_stage_in;
+    TASSIGN(state_stage_in, kUbStateStage);
+    TCVT(state0, state_stage_in, RoundMode::CAST_NONE);
+    VectorBarrier();
+  }
 
   int32_t cached_qk_group = -1;
   for (int32_t task_idx = 0; task_idx < Rows; ++task_idx) {
@@ -1284,37 +1331,10 @@ AICORE PTO_INLINE void RunHeads(__gm__ bfloat16_t* z_handle,
 
     const int32_t write_state_idx = *(write_state_indices_handle + batch_idx);
     const int32_t state_address = (task_idx & 1) == 0 ? kUbState0 : kUbState1;
-    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID3);
-    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID3);
-    CopyUbToGm<float,
-               float,
-               1,
-               1,
-               1,
-               128,
-               128,
-               kMaxSsmStateElements,
-               kMaxNumVHeads * kSsmHeadElements,
-               kSsmHeadElements,
-               128,
-               1,
-               128,
-               128>(ssm_state_out_handle + write_state_idx * ssm_state_stride +
-                        head_idx * kSsmHeadElements,
-                    state_address,
-                    0,
-                    128,
-                    128);
-
-    if (task_idx + 1 < Rows) {
-      const int32_t next_head_index = head_index + 1;
-      const int32_t next_batch_idx = next_head_index / num_v_heads;
-      const int32_t next_head_idx = next_head_index % num_v_heads;
-      const int32_t next_read_state_idx =
-          *(read_state_indices_handle + next_batch_idx);
-      const int32_t next_state_address =
-          (task_idx & 1) == 0 ? kUbState1 : kUbState0;
-      CopyGmToUb<float,
+    if constexpr (std::is_same_v<StateT, float>) {
+      set_flag(PIPE_V, PIPE_MTE3, EVENT_ID3);
+      wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID3);
+      CopyUbToGm<float,
                  float,
                  1,
                  1,
@@ -1327,18 +1347,121 @@ AICORE PTO_INLINE void RunHeads(__gm__ bfloat16_t* z_handle,
                  128,
                  1,
                  128,
-                 128,
-                 pto::PadValue::Zero>(
-          ssm_state_handle + next_read_state_idx * ssm_state_stride +
-              next_head_idx * kSsmHeadElements,
-          next_state_address,
+                 128>(
+          ssm_state_out_handle +
+              static_cast<int64_t>(write_state_idx) * ssm_state_stride +
+              head_idx * kSsmHeadElements,
+          state_address,
           0,
           128,
           128);
-      // The current MTE3 state store and next MTE2 state load target
-      // disjoint UB/GM ranges and therefore run concurrently.  Drain
-      // both before swapping their state/scratch roles.
-      pipe_barrier(PIPE_ALL);
+    } else {
+      TileUbDataND<StateT, 128, 128> state_stage_out;
+      TASSIGN(state_stage_out, kUbStateStage);
+      if ((task_idx & 1) == 0) {
+        TCVT(state_stage_out, state0, RoundMode::CAST_RINT);
+      } else {
+        TCVT(state_stage_out, state1, RoundMode::CAST_RINT);
+      }
+      set_flag(PIPE_V, PIPE_MTE3, EVENT_ID3);
+      wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID3);
+      CopyUbToGm<StateT,
+                 StateT,
+                 1,
+                 1,
+                 1,
+                 128,
+                 128,
+                 kMaxSsmStateElements,
+                 kMaxNumVHeads * kSsmHeadElements,
+                 kSsmHeadElements,
+                 128,
+                 1,
+                 128,
+                 128>(
+          ssm_state_out_handle +
+              static_cast<int64_t>(write_state_idx) * ssm_state_stride +
+              head_idx * kSsmHeadElements,
+          kUbStateStage,
+          0,
+          128,
+          128);
+    }
+
+    if (task_idx + 1 < Rows) {
+      const int32_t next_head_index = head_index + 1;
+      const int32_t next_batch_idx = next_head_index / num_v_heads;
+      const int32_t next_head_idx = next_head_index % num_v_heads;
+      const int32_t next_read_state_idx =
+          *(read_state_indices_handle + next_batch_idx);
+      const int32_t next_state_address =
+          (task_idx & 1) == 0 ? kUbState1 : kUbState0;
+      if constexpr (std::is_same_v<StateT, float>) {
+        CopyGmToUb<float,
+                   float,
+                   1,
+                   1,
+                   1,
+                   128,
+                   128,
+                   kMaxSsmStateElements,
+                   kMaxNumVHeads * kSsmHeadElements,
+                   kSsmHeadElements,
+                   128,
+                   1,
+                   128,
+                   128,
+                   pto::PadValue::Zero>(
+            ssm_state_handle +
+                static_cast<int64_t>(next_read_state_idx) * ssm_state_stride +
+                next_head_idx * kSsmHeadElements,
+            next_state_address,
+            0,
+            128,
+            128);
+        // The current MTE3 state store and next MTE2 state load target
+        // disjoint UB/GM ranges and therefore run concurrently.  Drain
+        // both before swapping their state/scratch roles.
+        pipe_barrier(PIPE_ALL);
+      } else {
+        // Wait for the TCVT above to finish reading state_address before MTE2
+        // stages the next head's 16-bit state into that dead 64-KiB slot.
+        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+        CopyGmToUb<StateT,
+                   StateT,
+                   1,
+                   1,
+                   1,
+                   128,
+                   128,
+                   kMaxSsmStateElements,
+                   kMaxNumVHeads * kSsmHeadElements,
+                   kSsmHeadElements,
+                   128,
+                   1,
+                   128,
+                   128,
+                   pto::PadValue::Zero>(
+            ssm_state_handle +
+                static_cast<int64_t>(next_read_state_idx) * ssm_state_stride +
+                next_head_idx * kSsmHeadElements,
+            state_address,
+            0,
+            128,
+            128);
+        // MTE3 reads kUbStateStage while MTE2 writes state_address on disjoint
+        // UB/GM ranges. Drain both before converting into next_state_address.
+        pipe_barrier(PIPE_ALL);
+        TileUbDataND<StateT, 128, 128> state_stage_in;
+        TASSIGN(state_stage_in, state_address);
+        if ((task_idx & 1) == 0) {
+          TCVT(state1, state_stage_in, RoundMode::CAST_NONE);
+        } else {
+          TCVT(state0, state_stage_in, RoundMode::CAST_NONE);
+        }
+        VectorBarrier();
+      }
     }
   }
 
@@ -1359,7 +1482,8 @@ template <bool IsBatchOne,
           bool FlaSsmStateLayout,
           bool UseA5B4DeferredNorm = false,
           bool UseA5B4RegBase = false,
-          bool SplitStateIndices = false>
+          bool SplitStateIndices = false,
+          typename StateT = float>
 AICORE PTO_INLINE void Run(__gm__ bfloat16_t* qkv_handle,
                            __gm__ bfloat16_t* z_handle,
                            __gm__ bfloat16_t* b_handle,
@@ -1368,13 +1492,13 @@ AICORE PTO_INLINE void Run(__gm__ bfloat16_t* qkv_handle,
                            __gm__ bfloat16_t* conv_state_handle,
                            __gm__ float* a_log_handle,
                            __gm__ float* dt_bias_handle,
-                           __gm__ float* ssm_state_handle,
+                           __gm__ StateT* ssm_state_handle,
                            __gm__ int* read_state_indices_handle,
                            __gm__ int* write_state_indices_handle,
                            __gm__ bfloat16_t* norm_weight_handle,
                            __gm__ bfloat16_t* conv_out_handle,
                            __gm__ bfloat16_t* conv_state_out_handle,
-                           __gm__ float* ssm_state_out_handle,
+                           __gm__ StateT* ssm_state_out_handle,
                            __gm__ bfloat16_t* out_handle,
                            int32_t num_k_heads,
                            int32_t num_v_heads,
@@ -2193,7 +2317,7 @@ AICORE PTO_INLINE void Run(__gm__ bfloat16_t* qkv_handle,
     static_assert(!IsBatchOne && FlaSsmStateLayout);
     static_assert(!UseA5B4RegBase || UseA5B4DeferredNorm);
     if (contiguous_head_count == 4) {
-      a5_b4_deferred::RunHeads<4, FlaSsmStateLayout, UseA5B4RegBase>(
+      a5_b4_deferred::RunHeads<4, FlaSsmStateLayout, UseA5B4RegBase, StateT>(
           z_handle,
           conv_out_handle,
           ssm_state_handle,
@@ -2206,7 +2330,7 @@ AICORE PTO_INLINE void Run(__gm__ bfloat16_t* qkv_handle,
           num_v_heads,
           contiguous_head_start);
     } else if (contiguous_head_count == 3) {
-      a5_b4_deferred::RunHeads<3, FlaSsmStateLayout, UseA5B4RegBase>(
+      a5_b4_deferred::RunHeads<3, FlaSsmStateLayout, UseA5B4RegBase, StateT>(
           z_handle,
           conv_out_handle,
           ssm_state_handle,
@@ -2219,7 +2343,7 @@ AICORE PTO_INLINE void Run(__gm__ bfloat16_t* qkv_handle,
           num_v_heads,
           contiguous_head_start);
     } else if (contiguous_head_count == 2) {
-      a5_b4_deferred::RunHeads<2, FlaSsmStateLayout, UseA5B4RegBase>(
+      a5_b4_deferred::RunHeads<2, FlaSsmStateLayout, UseA5B4RegBase, StateT>(
           z_handle,
           conv_out_handle,
           ssm_state_handle,
@@ -2232,7 +2356,7 @@ AICORE PTO_INLINE void Run(__gm__ bfloat16_t* qkv_handle,
           num_v_heads,
           contiguous_head_start);
     } else if (contiguous_head_count == 1) {
-      a5_b4_deferred::RunHeads<1, FlaSsmStateLayout, UseA5B4RegBase>(
+      a5_b4_deferred::RunHeads<1, FlaSsmStateLayout, UseA5B4RegBase, StateT>(
           z_handle,
           conv_out_handle,
           ssm_state_handle,
@@ -2572,31 +2696,63 @@ AICORE PTO_INLINE void Run(__gm__ bfloat16_t* qkv_handle,
           0,
           1,
           128);
-      mega_gdn_decode_pto::CopyGmToUb<float,
-                                      float,
-                                      1,
-                                      1,
-                                      1,
-                                      128,
-                                      128,
-                                      kMaxSsmStateElements,
-                                      kMaxNumVHeads * kSsmHeadElements,
-                                      kSsmHeadElements,
-                                      128,
-                                      1,
-                                      128,
-                                      128,
-                                      pto::PadValue::Zero>(
-          ssm_state_handle +
-              static_cast<int64_t>(read_state_idx) * ssm_state_stride +
-              head_idx * kSsmHeadElements,
-          kUbState,
-          0,
-          128,
-          128);
-      set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
-      wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
-      TCVT(v_fp32, v_half, RoundMode::CAST_NONE);
+      if constexpr (std::is_same_v<StateT, float>) {
+        mega_gdn_decode_pto::CopyGmToUb<float,
+                                        float,
+                                        1,
+                                        1,
+                                        1,
+                                        128,
+                                        128,
+                                        kMaxSsmStateElements,
+                                        kMaxNumVHeads * kSsmHeadElements,
+                                        kSsmHeadElements,
+                                        128,
+                                        1,
+                                        128,
+                                        128,
+                                        pto::PadValue::Zero>(
+            ssm_state_handle +
+                static_cast<int64_t>(read_state_idx) * ssm_state_stride +
+                head_idx * kSsmHeadElements,
+            kUbState,
+            0,
+            128,
+            128);
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+        TCVT(v_fp32, v_half, RoundMode::CAST_NONE);
+      } else {
+        mega_gdn_decode_pto::CopyGmToUb<StateT,
+                                        StateT,
+                                        1,
+                                        1,
+                                        1,
+                                        128,
+                                        128,
+                                        kMaxSsmStateElements,
+                                        kMaxNumVHeads * kSsmHeadElements,
+                                        kSsmHeadElements,
+                                        128,
+                                        1,
+                                        128,
+                                        128,
+                                        pto::PadValue::Zero>(
+            ssm_state_handle +
+                static_cast<int64_t>(read_state_idx) * ssm_state_stride +
+                head_idx * kSsmHeadElements,
+            kUbStateCompute,
+            0,
+            128,
+            128);
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+        TCVT(v_fp32, v_half, RoundMode::CAST_NONE);
+        mega_gdn_decode_pto::TileUbDataND<StateT, 128, 128> state_stage;
+        TASSIGN(state_stage, kUbStateCompute);
+        TCVT(h_vec, state_stage, RoundMode::CAST_NONE);
+        VectorBarrier();
+      }
       TMULS(h_vec, h_vec, decay);
       VectorBarrier();
       mega_gdn_decode_pto::StateVectorProduct128<FlaSsmStateLayout>(
@@ -2612,29 +2768,58 @@ AICORE PTO_INLINE void Run(__gm__ bfloat16_t* qkv_handle,
       TCVT(out_half, pred, RoundMode::CAST_RINT);
       VectorBarrier();
       TMOV(norm_half, out_half);
-      set_flag(PIPE_V, PIPE_MTE3, EVENT_ID3);
-      wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID3);
-      mega_gdn_decode_pto::CopyUbToGm<float,
-                                      float,
-                                      1,
-                                      1,
-                                      1,
-                                      128,
-                                      128,
-                                      kMaxSsmStateElements,
-                                      kMaxNumVHeads * kSsmHeadElements,
-                                      kSsmHeadElements,
-                                      128,
-                                      1,
-                                      128,
-                                      128>(
-          ssm_state_out_handle +
-              static_cast<int64_t>(write_state_idx) * ssm_state_stride +
-              head_idx * kSsmHeadElements,
-          kUbState,
-          0,
-          128,
-          128);
+      if constexpr (std::is_same_v<StateT, float>) {
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID3);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID3);
+        mega_gdn_decode_pto::CopyUbToGm<float,
+                                        float,
+                                        1,
+                                        1,
+                                        1,
+                                        128,
+                                        128,
+                                        kMaxSsmStateElements,
+                                        kMaxNumVHeads * kSsmHeadElements,
+                                        kSsmHeadElements,
+                                        128,
+                                        1,
+                                        128,
+                                        128>(
+            ssm_state_out_handle +
+                static_cast<int64_t>(write_state_idx) * ssm_state_stride +
+                head_idx * kSsmHeadElements,
+            kUbState,
+            0,
+            128,
+            128);
+      } else {
+        mega_gdn_decode_pto::TileUbDataND<StateT, 128, 128> state_stage;
+        TASSIGN(state_stage, kUbStateCompute);
+        TCVT(state_stage, h_vec, RoundMode::CAST_RINT);
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID3);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID3);
+        mega_gdn_decode_pto::CopyUbToGm<StateT,
+                                        StateT,
+                                        1,
+                                        1,
+                                        1,
+                                        128,
+                                        128,
+                                        kMaxSsmStateElements,
+                                        kMaxNumVHeads * kSsmHeadElements,
+                                        kSsmHeadElements,
+                                        128,
+                                        1,
+                                        128,
+                                        128>(
+            ssm_state_out_handle +
+                static_cast<int64_t>(write_state_idx) * ssm_state_stride +
+                head_idx * kSsmHeadElements,
+            kUbStateCompute,
+            0,
+            128,
+            128);
+      }
       mega_gdn_decode_pto::CopyGmToUb<bfloat16_t,
                                       bfloat16_t,
                                       1,
