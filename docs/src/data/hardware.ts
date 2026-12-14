@@ -21,7 +21,7 @@ export interface HardwareConfig {
 }
 
 const quay = 'quay.io/jd_xllm/xllm-ai:';
-const npuDevQuay = 'quay.io/xllm-ai/xllm:';
+const devQuay = 'quay.io/xllm-ai/xllm:';
 const npuDocker: DockerRunConfig = {
 	container: 'xllm-npu',
 	options: [
@@ -49,7 +49,7 @@ export const hardwareConfigs: readonly HardwareConfig[] = [
 			},
 			arm: {
 				release: `${quay}xllm-0.10.0-release-hb-rc2-arm`,
-				dev: `${npuDevQuay}latest-a2-arm64`,
+				dev: `${devQuay}latest-a2-arm64`,
 			},
 		},
 	},
@@ -58,7 +58,7 @@ export const hardwareConfigs: readonly HardwareConfig[] = [
 		images: {
 			arm: {
 				release: `${quay}xllm-0.10.0-release-hc-rc2-arm`,
-				dev: `${npuDevQuay}latest-a3-arm64`,
+				dev: `${devQuay}latest-a3-arm64`,
 			},
 		},
 	},
@@ -71,7 +71,7 @@ export const hardwareConfigs: readonly HardwareConfig[] = [
 		images: {
 			x86: {
 				release: `${quay}xllm-0.8.0-release-cuda-x86`,
-				dev: `${quay}xllm-dev-cuda-x86`,
+				dev: `${devQuay}latest-cuda-x86_64`,
 			},
 		},
 	},

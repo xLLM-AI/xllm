@@ -18,7 +18,7 @@ sidebar:
 以下命令在宿主机执行。镜像与 [快速开始](/zh/getting_started/quick_start/) 中的平台配置一致。
 
 ```bash
-XLLM_IMAGE="quay.io/jd_xllm/xllm-ai:xllm-dev-cuda-x86"
+XLLM_IMAGE="quay.io/xllm-ai/xllm:latest-cuda-x86_64"
 docker pull "$XLLM_IMAGE"
 ```
 
