@@ -79,6 +79,7 @@ class JinjaChatTemplate : public ChatTemplate {
       const nlohmann::ordered_json& tools,
       const nlohmann::ordered_json& chat_template_kwargs) const;
 
+  const bool use_modality_as_content_type_;
   std::unique_ptr<minja::chat_template> template_;
   // The parsed template and the builtin globals it renders against; both are
   // read-only after construction and shared by every render.

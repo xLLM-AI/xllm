@@ -30,7 +30,6 @@ limitations under the License.
 #include "common/macros.h"
 #include "common/metrics.h"
 #include "core/common/message.h"
-#include "core/framework/chat_template/template_inputs.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/model/vocab_validation.h"
@@ -562,20 +561,6 @@ VLMRequestFactory::prepare_chat_prompt(std::vector<Message> messages,
       throw_prompt_as_is_error(messages);
     }
   } else {
-    // M3's template matches "image" and "video". Keep the original URL
-    // types until media loading has consumed them.
-    if (model_args_->model_type() == "minimax_m3_vl" && !mm_inputs.empty()) {
-      for (auto& message : messages) {
-        if (auto* parts = std::get_if<MMContentVec>(&message.content)) {
-          for (auto& part : *parts) {
-            if (const auto modality = template_modality(part.type);
-                !modality.empty()) {
-              part.type = modality;
-            }
-          }
-        }
-      }
-    }
     auto rendered = chat_template_->apply_with_generation_mode(
         messages, sp.tools, sp.chat_template_kwargs);
     if (rendered.has_value()) {

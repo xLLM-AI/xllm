@@ -35,6 +35,9 @@ using MiniMaxM3Processor = MultimodalProcessor<MiniMaxM3PromptProcessor,
                                                MiniMaxM3VideoProcessor>;
 REGISTER_MULTIMODAL_PROCESSOR(minimax_m3_vl, MiniMaxM3Processor);
 
+REGISTER_TOKENIZER_ARGS(minimax_m3_vl,
+                        [&] { SET_ARG(use_modality_as_content_type, true); });
+
 REGISTER_MODEL_ARGS_LOADER(
     minimax_m3_vl,
     [](const JsonReader& json, ModelArgs* args) {

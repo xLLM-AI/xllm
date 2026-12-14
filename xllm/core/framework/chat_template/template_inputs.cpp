@@ -31,21 +31,22 @@ const std::unordered_map<std::string, std::string> kTypeToModality = {
     {"video_embedding", "video"},
     {"audio_embedding", "audio"}};
 
-nlohmann::ordered_json get_mm_content(const MMContentVec& vec) {
+nlohmann::ordered_json get_mm_content(const MMContentVec& vec,
+                                      bool use_modality_as_content_type) {
   nlohmann::ordered_json content_json = nlohmann::json::array();
   content_json.get_ref<nlohmann::ordered_json::array_t&>().reserve(vec.size());
 
   for (const auto& item : vec) {
     nlohmann::ordered_json item_json;
-    item_json["type"] = item.type;
     if (item.type == "text") {
+      item_json["type"] = item.type;
       item_json["text"] = item.text;
     } else {
-      const std::string_view modality = template_modality(item.type);
-      if (!modality.empty()) {
-        item_json[modality] = "mm place holder";
-      }
-      item_json[item.type] = "mm place holder";
+      project_media_part(item.type,
+                         use_modality_as_content_type,
+                         [&](std::string_view key, std::string_view value) {
+                           item_json[key] = value;
+                         });
     }
 
     content_json.emplace_back(std::move(item_json));
@@ -63,7 +64,8 @@ std::string_view template_modality(const std::string& type) {
 }
 
 TemplateInputs make_template_inputs(const ChatMessages& messages,
-                                    const std::vector<JsonTool>& json_tools) {
+                                    const std::vector<JsonTool>& json_tools,
+                                    bool use_modality_as_content_type) {
   // convert the messages to json object
   nlohmann::ordered_json messages_json = nlohmann::json::array();
   messages_json.get_ref<nlohmann::ordered_json::array_t&>().reserve(
@@ -79,7 +81,8 @@ TemplateInputs make_template_inputs(const ChatMessages& messages,
       features.has_string_content = true;
     } else if (std::holds_alternative<MMContentVec>(message.content)) {
       message_json["content"] =
-          get_mm_content(std::get<MMContentVec>(message.content));
+          get_mm_content(std::get<MMContentVec>(message.content),
+                         use_modality_as_content_type);
     }
 
     if (message.tool_call_id.has_value()) {

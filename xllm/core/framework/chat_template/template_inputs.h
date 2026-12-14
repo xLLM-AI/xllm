@@ -39,7 +39,25 @@ struct TemplateInputs {
 
 std::string_view template_modality(const std::string& type);
 
+template <typename Write>
+void project_media_part(const std::string& type,
+                        bool use_modality_as_content_type,
+                        Write write) {
+  const std::string_view modality = template_modality(type);
+  if (use_modality_as_content_type && !modality.empty()) {
+    write("type", modality);
+    write(modality, "mm place holder");
+    return;
+  }
+  write("type", type);
+  if (!modality.empty()) {
+    write(modality, "mm place holder");
+  }
+  write(type, "mm place holder");
+}
+
 TemplateInputs make_template_inputs(const ChatMessages& messages,
-                                    const std::vector<JsonTool>& json_tools);
+                                    const std::vector<JsonTool>& json_tools,
+                                    bool use_modality_as_content_type = false);
 
 }  // namespace xllm

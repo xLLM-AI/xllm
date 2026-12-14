@@ -49,8 +49,8 @@ class MiniJinjaInputs final {
         string("content", *text);
       } else {
         objects("content", std::get<1>(message.content), [&](const auto& part) {
-          string("type", part.type);
           if (part.type == "text") {
+            string("type", part.type);
             string("text", part.text);
           } else {
             add_part(part);

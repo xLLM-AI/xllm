@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -35,6 +35,7 @@ from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 if TYPE_CHECKING:
     from xllm.python.attention.backend import AttentionMetadata, ExecutionMetadataSource, LayerCache
     from xllm.python.model_executor.input_batch import InputBatch
+    from xllm.python.models.minimax_m3 import MiniMaxM3Config
 
 
 def read_symmetric_w8a8_projection(weights: ScopedWeightLoader, name: str) -> tuple[torch.Tensor, torch.Tensor]:
@@ -57,20 +58,6 @@ def read_symmetric_w8a8_projection(weights: ScopedWeightLoader, name: str) -> tu
     return weight, scale.flatten()
 
 
-class _MiniMaxM3MoEConfig(Protocol):
-    hidden_size: int
-    dtype: torch.dtype
-    swiglu_alpha: float
-    swiglu_beta: float
-    swiglu_limit: float
-    moe_intermediate_size: int
-    n_shared_experts: int
-    shared_intermediate_size: int
-    num_experts: int
-    num_experts_per_tok: int
-    routed_scaling_factor: float
-
-
 @dataclass(frozen=True, slots=True)
 class MiniMaxM3MoEBatch:
     """One EP decision and local token mask shared by all MoE layers in a forward."""
@@ -89,7 +76,7 @@ class _MiniMaxM3TokenMask:
 class MiniMaxM3Dispatch:
     metadata_type = _MiniMaxM3TokenMask
 
-    def __init__(self, cfg: _MiniMaxM3MoEConfig, parallel: ParallelLoadContext, device: torch.device) -> None:
+    def __init__(self, cfg: MiniMaxM3Config, parallel: ParallelLoadContext, device: torch.device) -> None:
         from xllm_kernel.ops.moe import has_moe_distribute
 
         self._parallel = parallel
@@ -181,7 +168,7 @@ class MiniMaxM3MLP(nn.Module):
     up_proj: nn.Module
     down_proj: nn.Module
 
-    def __init__(self, cfg: _MiniMaxM3MoEConfig, tp_size: int, device: torch.device, intermediate_size: int) -> None:
+    def __init__(self, cfg: MiniMaxM3Config, tp_size: int, device: torch.device, intermediate_size: int) -> None:
         super().__init__()
         if intermediate_size <= 0 or intermediate_size % tp_size:
             raise ValueError("MiniMax-M3 MLP width must be positive and divisible by attention TP")
@@ -313,7 +300,7 @@ class MiniMaxM3MLP(nn.Module):
 class MiniMaxM3MoE(nn.Module):
     """W8A8 routed experts with MC2 and eager All-to-AllV dispatch."""
 
-    def __init__(self, cfg: _MiniMaxM3MoEConfig, parallel: ParallelLoadContext, device: torch.device) -> None:
+    def __init__(self, cfg: MiniMaxM3Config, parallel: ParallelLoadContext, device: torch.device) -> None:
         super().__init__()
         self._cfg = cfg
         self._parallel = parallel

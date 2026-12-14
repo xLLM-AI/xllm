@@ -39,6 +39,7 @@ class RustChatTemplate final : public ChatTemplate {
       const nlohmann::ordered_json& chat_template_kwargs) const override;
 
  private:
+  const bool use_modality_as_content_type_;
   MiniJinjaRenderer renderer_;
 };
 
