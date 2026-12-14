@@ -111,6 +111,17 @@ class CacheDiTRuntime:
         library.refresh_context(stack, cache_config=self._cache_config, calibrator_config=self._calibrator_config)
         stack._context_manager.set_context(stack._context_names[0])
         self._steps = steps
+        self._register_request_hooks(stack, config)
+        logger.info(
+            "Cache-DiT begin rank=%s TPxSP=%s steps=%s blocks=%s config=%s",
+            self._rank,
+            self._parallel_size,
+            steps,
+            blocks,
+            json.dumps(config, sort_keys=True),
+        )
+
+    def _register_request_hooks(self, stack: nn.Module, config: Mapping[str, Any]) -> None:
         self._trace = []
 
         def record_stack(module: nn.Module, args: tuple[Any, ...], output: torch.Tensor) -> None:
@@ -136,21 +147,13 @@ class CacheDiTRuntime:
             self._trace.append(dict(step=step, cached=cached, diff=diff, reason=reason))
 
         self._hooks.append(stack.register_forward_hook(record_stack))
-        self._block_counts = [0] * blocks
+        self._block_counts = [0] * len(stack.blocks)
         for index, block in enumerate(stack.blocks):
 
             def count_call(module: nn.Module, args: tuple[Any, ...], index: int = index) -> None:
                 self._block_counts[index] += 1
 
             self._hooks.append(block.register_forward_pre_hook(count_call))
-        logger.info(
-            "Cache-DiT begin rank=%s TPxSP=%s steps=%s blocks=%s config=%s",
-            self._rank,
-            self._parallel_size,
-            steps,
-            blocks,
-            json.dumps(config, sort_keys=True),
-        )
 
     def end_request(self) -> dict[str, Any]:
         self._remove_request_hooks()
