@@ -19,6 +19,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from xllm_kernel.platform import current_platform
 
 from xllm.python import distributed, kernels
 from xllm.python.layers.moe_parallel import dp_gather_tokens, reduce_and_scatter
@@ -26,6 +27,17 @@ from xllm.python.layers.npu.mega_moe_metadata import MegaMoeMetadata
 from xllm.python.layers.qwen3_5.common import Qwen3_5MoEConfig
 from xllm.python.layers.qwen3_5.moe import Qwen3_5SparseMoEBlockBase
 from xllm.python.model_executor.forward_context import get_execution_context
+from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
+
+
+def _match_expert_layout(weight: torch.Tensor, parameter: torch.Tensor) -> torch.Tensor:
+    if parameter.device.type == "npu":
+        import torch_npu
+
+        # A reload must write into the storage already referenced by a captured graph.
+        if torch_npu.get_npu_format(parameter) == torch_npu.Format.FRACTAL_NZ:
+            return kernels.format_cast_nz(weight.to(device=parameter.device, dtype=parameter.dtype))
+    return weight
 
 
 def _pad_token_rows(tensor: torch.Tensor, token_capacity: int) -> torch.Tensor:
@@ -200,12 +212,30 @@ class NpuQwen3_5SparseMoEBlock(Qwen3_5SparseMoEBlockBase):
             reduce_results=not self.fuse_reductions,
         )
 
+    def load_weights(self, state: ScopedWeightLoader, context: ParallelLoadContext) -> None:
+        super().load_weights(state, context)
+        experts = self.experts
+        if (
+            not experts._enable_mega_moe
+            and experts.w13.device.type == "npu"
+            and experts.w13.dtype == torch.bfloat16
+            and experts.w2.shape[1] % 32 == 0
+            and experts.w2.shape[2] % 32 == 0
+            and current_platform.get_ascend_soc_generation() == "a3"
+        ):
+            import torch_npu
+
+            for parameter in (experts.w13, experts.w2):
+                if torch_npu.get_npu_format(parameter) != torch_npu.Format.FRACTAL_NZ:
+                    parameter.data = kernels.format_cast_nz(parameter.detach())
+
     def _pack_gate_up(
         self,
         gate: torch.Tensor,
         up: torch.Tensor,
     ) -> torch.Tensor:
-        return torch.cat((gate, up), dim=1).transpose(1, 2).contiguous()
+        weight = torch.cat((gate, up), dim=1).transpose(1, 2).contiguous()
+        return _match_expert_layout(weight, self.experts.w13)
 
     def _pack_down(self, down: torch.Tensor) -> torch.Tensor:
-        return down.transpose(1, 2).contiguous()
+        return _match_expert_layout(down.transpose(1, 2).contiguous(), self.experts.w2)

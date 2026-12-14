@@ -38,6 +38,7 @@ from xllm_kernel.ops.moe import mega_moe as _mega_moe
 from xllm_kernel.ops.moe import (
     moe_gating_top_k_hash as moe_gating_top_k_hash,
 )
+from xllm_kernel.platform import current_platform
 
 # The installed torch_npu runtime uses 1 for int8. Keep this named instead of
 # using a magic value at the call site.
@@ -404,13 +405,24 @@ def grouped_moe_bf16(
     if router_weight_before_down and hidden_states.shape[0] == 0:
         return torch.empty_like(hidden_states, dtype=torch.float32)
     active_expert_range = [start_expert_id, start_expert_id + num_experts_per_rank]
+    all_experts_local = start_expert_id == 0 and num_experts_per_rank == num_total_experts
+    # CANN supports expert/count pairs for up to 5120 experts. Using the route
+    # count guarantees an empty entry without inspecting device data.
+    sparse_groups = (
+        not router_weight_before_down
+        and all_experts_local
+        and 0 < topk_ids.numel() < num_total_experts <= 5120
+        and hidden_states.dtype == torch.bfloat16
+        and current_platform.get_ascend_soc_generation() == "a3"
+    )
+    group_list_type = 2 if sparse_groups else 1
     expanded_hidden, expanded_row_idx, group_list, _ = moe_init_routing_v2(
         hidden_states,
         topk_ids,
         scale=None,
         active_num=hidden_states.shape[0] * topk_ids.shape[1],
         expert_num=num_total_experts,
-        expert_tokens_num_type=1,
+        expert_tokens_num_type=group_list_type,
         expert_tokens_num_flag=True,
         active_expert_range=active_expert_range,
         quant_mode=-1,
@@ -424,7 +436,7 @@ def grouped_moe_bf16(
         group_list=group_list,
         split_item=2,
         group_type=0,
-        group_list_type=1,
+        group_list_type=group_list_type,
         output_dtype=hidden_states.dtype,
     )
     clamp_swiglu = 0.0 < swiglu_limit < 1_000_000.0
@@ -462,7 +474,7 @@ def grouped_moe_bf16(
         group_list=group_list,
         split_item=2,
         group_type=0,
-        group_list_type=1,
+        group_list_type=group_list_type,
         output_dtype=hidden_states.dtype,
     )
     if router_weight_before_down:
@@ -471,7 +483,7 @@ def grouped_moe_bf16(
         expert_output = torch.where(valid.unsqueeze(-1), expert_output, 0).float()
         probs = local_expert_mask.float()
         sorted_indices = expanded_row_idx.abs()
-    elif start_expert_id == 0 and num_experts_per_rank == num_total_experts:
+    elif all_experts_local:
         # The rank owns every expert, so no route is foreign: the local mask is
         # all ones and routing marks no row with a negative index. Skipping the
         # mask and the abs that exist for the expert-parallel case removes five

@@ -740,6 +740,171 @@ def test_npu_moe_loads_native_weight_order() -> None:
     torch.testing.assert_close(layer.mlp.experts.w2, expected_w2.to(torch.bfloat16))
 
 
+@pytest.fixture
+def a3_moe_device() -> torch.device:
+    if os.environ.get("XLLM_TEST_NPU") != "1":
+        pytest.skip("requires an explicitly selected idle NPU and XLLM_TEST_NPU=1")
+    pytest.importorskip("torch_npu")
+    from xllm_kernel.platform import current_platform
+
+    if not torch.npu.is_available() or current_platform.get_ascend_soc_generation() != "a3":
+        pytest.skip("requires an Ascend A3")
+    return torch.device("npu")
+
+
+@pytest.mark.parametrize("pack_weights", [False, True], ids=["nd", "nz"])
+@pytest.mark.parametrize(
+    ("tokens", "repeated_experts", "group_list_type"),
+    [
+        pytest.param(15, False, 2, id="sparse-distinct"),
+        pytest.param(15, True, 2, id="sparse-repeated"),
+        pytest.param(16, False, 1, id="dense-at-boundary"),
+        pytest.param(17, True, 1, id="dense-above-boundary"),
+    ],
+)
+def test_npu_moe_sparse_groups_match_dense(
+    monkeypatch: pytest.MonkeyPatch,
+    a3_moe_device: torch.device,
+    pack_weights: bool,
+    tokens: int,
+    repeated_experts: bool,
+    group_list_type: int,
+) -> None:
+    from xllm.python.kernels_npu import moe
+
+    num_experts, hidden, intermediate = 32, 96, 64
+    generator = torch.Generator().manual_seed(72)
+    x = torch.randn(tokens, hidden, generator=generator).to(a3_moe_device, torch.bfloat16)
+    w13 = (torch.randn(num_experts, hidden, 2 * intermediate, generator=generator) / 8).to(x)
+    w2 = (torch.randn(num_experts, intermediate, hidden, generator=generator) / 8).to(x)
+    if pack_weights:
+        w13, w2 = moe.format_cast_nz(w13), moe.format_cast_nz(w2)
+    if repeated_experts:
+        pattern = torch.tensor([[0, 31], [19, 31], [0, 8], [5, 0]], dtype=torch.int32)
+        experts = pattern[torch.arange(tokens) % len(pattern)]
+    else:
+        experts = (torch.arange(tokens * 2, dtype=torch.int32).reshape(tokens, 2) * 11) % num_experts
+    probabilities = torch.randn(tokens, 2, generator=generator).softmax(-1).to(a3_moe_device)
+    args = (x, probabilities, experts.to(a3_moe_device), w13, w2, num_experts, 0, num_experts)
+
+    routing = MagicMock(wraps=moe.moe_init_routing_v2)
+    gemm = MagicMock(wraps=moe.grouped_matmul)
+    monkeypatch.setattr(moe, "moe_init_routing_v2", routing)
+    monkeypatch.setattr(moe, "grouped_matmul", gemm)
+    actual = moe.grouped_moe_bf16(*args)
+    assert routing.call_args.kwargs["expert_tokens_num_type"] == group_list_type
+    assert [call.kwargs["group_list_type"] for call in gemm.call_args_list] == [group_list_type] * 2
+    if group_list_type == 2:
+        counts = torch.bincount(experts.flatten(), minlength=num_experts)
+        active = counts.nonzero().squeeze(1)
+        group_list = gemm.call_args.kwargs["group_list"].cpu()
+        torch.testing.assert_close(group_list[: len(active)], torch.stack((active, counts[active]), dim=1))
+        assert group_list[len(active), 1] == 0
+
+    monkeypatch.setattr(moe, "current_platform", SimpleNamespace(get_ascend_soc_generation=lambda: "a2"))
+    torch.testing.assert_close(actual, moe.grouped_moe_bf16(*args), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("router_weight_before_down", [False, True], ids=["ep", "weight-before-down"])
+def test_npu_moe_keeps_dense_counts_for_other_grouped_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    a3_moe_device: torch.device,
+    router_weight_before_down: bool,
+) -> None:
+    from xllm.python.kernels_npu import moe
+
+    num_experts = 32
+    start = 0 if router_weight_before_down else num_experts // 2
+    local_experts = num_experts - start
+    x = torch.ones(3, 64, device=a3_moe_device, dtype=torch.bfloat16)
+    weights = torch.full((local_experts, 64, 128), 1 / 64, dtype=x.dtype, device=x.device)
+    down = torch.full((local_experts, 64, 64), 1 / 64, dtype=x.dtype, device=x.device)
+    topk_ids = torch.tensor([[0, 31], [31, 17], [1, 22]], dtype=torch.int32, device=x.device)
+    probabilities = torch.full((3, 2), 0.5, dtype=torch.float32, device=x.device)
+    gemm = MagicMock(wraps=moe.grouped_matmul)
+    monkeypatch.setattr(moe, "grouped_matmul", gemm)
+
+    out = moe.grouped_moe_bf16(
+        x,
+        probabilities,
+        topk_ids,
+        weights,
+        down,
+        num_experts,
+        start,
+        local_experts,
+        router_weight_before_down=router_weight_before_down,
+    )
+
+    assert [call.kwargs["group_list_type"] for call in gemm.call_args_list] == [1, 1]
+    active = (topk_ids.cpu() >= start).sum(dim=1, keepdim=True) / 2
+    expected = (torch.nn.functional.silu(torch.ones(())) * active).expand_as(out.cpu())
+    torch.testing.assert_close(out.cpu().float(), expected, atol=2e-3, rtol=0)
+
+
+@pytest.mark.parametrize(("moe_tp_size", "ep_size"), [(1, 1), (2, 1), (1, 2)])
+def test_npu_moe_reloads_packed_experts_in_place(
+    a3_moe_device: torch.device,
+    moe_tp_size: int,
+    ep_size: int,
+) -> None:
+    import torch_npu
+
+    world_size = moe_tp_size * ep_size
+    moe_tp_rank, ep_rank = moe_tp_size - 1, ep_size - 1
+    context = ParallelLoadContext(
+        tp_rank=world_size - 1,
+        tp_size=world_size,
+        moe_tp_rank=moe_tp_rank,
+        moe_tp_size=moe_tp_size,
+        ep_rank=ep_rank,
+        ep_size=ep_size,
+    )
+    cfg = _config(
+        tp_rank=context.tp_rank,
+        tp_size=world_size,
+        moe_tp_rank=moe_tp_rank,
+        moe_tp_size=moe_tp_size,
+        ep_rank=ep_rank,
+        ep_size=ep_size,
+        world_size=world_size,
+        hidden_size=96,
+        moe_intermediate_size=64,
+    )
+    layer = NpuQwen3_5SparseMoEBlock(cfg, torch.bfloat16, a3_moe_device)
+    local_experts = cfg.num_experts // ep_size
+    groups = torch.ones(local_experts, dtype=torch.int64, device=a3_moe_device)
+
+    def _project(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        return torch_npu.npu_grouped_matmul(
+            [x], [w], group_list=groups, split_item=2, group_type=0, group_list_type=1, output_dtype=x.dtype
+        )[0]
+
+    w13, w2 = layer.experts.w13, layer.experts.w2
+    inputs = [torch.randn(local_experts, w.shape[1], dtype=w.dtype, device=w.device) for w in (w13, w2)]
+    graph = torch.npu.NPUGraph()
+    for reload in (False, True):
+        state = {key: torch.randn_like(v).bfloat16() for key, v in _moe_checkpoint(cfg).items()}
+        layer.load_weights(ScopedWeightLoader([_StateDict(state)]), context)
+        assert all(torch_npu.get_npu_format(w) == torch_npu.Format.FRACTAL_NZ for w in (w13, w2))
+        if reload:
+            assert pointers == (w13.data_ptr(), w2.data_ptr())
+        else:
+            pointers = (w13.data_ptr(), w2.data_ptr())
+            for x, weight in zip(inputs, (w13, w2), strict=True):
+                _project(x, weight)
+            torch.npu.synchronize()
+            with torch.npu.graph(graph):
+                outputs = [_project(x, weight) for x, weight in zip(inputs, (w13, w2), strict=True)]
+        graph.replay()
+        gate, up = state["experts.gate_up_proj"].chunk(ep_size)[ep_rank].chunk(2, dim=1)
+        gate_up = torch.cat([value.chunk(moe_tp_size, dim=1)[moe_tp_rank] for value in (gate, up)], dim=1)
+        down = state["experts.down_proj"].chunk(ep_size)[ep_rank].chunk(moe_tp_size, dim=2)[moe_tp_rank]
+        references = [value.transpose(1, 2).contiguous().to(a3_moe_device) for value in (gate_up, down)]
+        for output, x, reference in zip(outputs, inputs, references, strict=True):
+            torch.testing.assert_close(output, _project(x, reference), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("num_tokens", [1, 17])
 def test_npu_gdn_uses_npu_prefill_fusion_boundary(
     monkeypatch: pytest.MonkeyPatch,
