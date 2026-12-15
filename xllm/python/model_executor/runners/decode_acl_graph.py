@@ -157,8 +157,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
             self._capture_error_mode = "thread_local"
         self._serial_workspace_pool: list[torch.Tensor] = []
         self._serial_buffers = AclGraphBufferPool(self.max_batch)
-        if kv_capacity_mode in ("device", "fixed_device") and not attention_backend.supports_device_kv_lengths:
-            kv_capacity_mode = None
         self._kv_capacity_graphs = kv_capacity_mode is not None
         if self._kv_capacity_graphs and dp_size != 1:
             raise ValueError("KV-capacity ACL graphs require DP size one")
@@ -176,6 +174,12 @@ class DecodeAclGraphRunner(AclGraphRunner):
 
     def bind_layer_caches(self, layer_caches: list[LayerCache]) -> None:
         super().bind_layer_caches(layer_caches)
+        # The backend classifies itself as MLA from the caches it is given, so
+        # its device-length support is only settled once they are bound.
+        if self._device_kv_lengths and not self.attention_backend.supports_device_kv_lengths:
+            self._kv_capacity_graphs = False
+            self._device_kv_lengths = False
+            self._fixed_graph_kv_bound = False
         self._has_index_cache = any(cache.index is not None for cache in layer_caches)
         self._has_linear_cache = any(cache.conv is not None or cache.ssm is not None for cache in layer_caches)
         self._checkpoint_stride = next(
