@@ -365,7 +365,6 @@ class Flux2PipelineImpl final : public Flux2PipelineBaseImpl {
   int32_t default_sample_size_;
   int32_t vae_scale_factor_;
   Flux2PosEmbed pos_embed_{nullptr};
-  // std::unique_ptr<JinjaChatTemplate> chat_template_;
 };
 TORCH_MODULE(Flux2Pipeline);
 

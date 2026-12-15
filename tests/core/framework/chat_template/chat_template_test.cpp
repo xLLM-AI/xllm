@@ -27,7 +27,6 @@ limitations under the License.
 #include "framework/chat_template/chat_template_factory.h"
 #include "framework/chat_template/deepseek_v32_cpp_template.h"
 #include "framework/chat_template/deepseek_v4_cpp_template.h"
-#include "framework/chat_template/jinja_chat_template.h"
 #include "framework/tokenizer/tokenizer_args.h"
 
 namespace xllm {
@@ -35,23 +34,17 @@ namespace {
 
 class ScopedChatTemplateConfig final {
  public:
-  explicit ScopedChatTemplateConfig(
-      bool enabled,
-      bool use_minijinja = ModelConfig().use_minijinja())
-      : old_value_(ModelConfig::get_instance().use_cpp_chat_template()),
-        old_minijinja_(ModelConfig::get_instance().use_minijinja()) {
-    ModelConfig::get_instance().use_minijinja(use_minijinja);
+  explicit ScopedChatTemplateConfig(bool enabled)
+      : old_value_(ModelConfig::get_instance().use_cpp_chat_template()) {
     ModelConfig::get_instance().use_cpp_chat_template(enabled);
   }
 
   ~ScopedChatTemplateConfig() {
     ModelConfig::get_instance().use_cpp_chat_template(old_value_);
-    ModelConfig::get_instance().use_minijinja(old_minijinja_);
   }
 
  private:
   bool old_value_;
-  bool old_minijinja_;
 };
 
 TEST(ChatTemplateFactory, DeepseekUsesMiniJinjaWhenNativeDisabled) {
@@ -76,7 +69,7 @@ TEST(ChatTemplateFactory, DeepseekV4UsesCppTemplateWhenFlagEnabled) {
       ChatTemplateFactory::create(args, /*model_type=*/"deepseek_v4");
 
   ASSERT_TRUE(impl != nullptr);
-  EXPECT_EQ(dynamic_cast<JinjaChatTemplate*>(impl.get()), nullptr);
+  EXPECT_EQ(dynamic_cast<RustChatTemplate*>(impl.get()), nullptr);
   EXPECT_EQ(dynamic_cast<DeepseekV32CppTemplate*>(impl.get()), nullptr);
   EXPECT_NE(dynamic_cast<DeepseekV4CppTemplate*>(impl.get()), nullptr);
 }
@@ -85,8 +78,7 @@ TEST(ChatTemplateFactory, UsesMiniJinjaByDefaultForModelTemplates) {
   ModelConfig config;
   config.from_flags();
   config.normalize_cpp_chat_template("qwen3");
-  ScopedChatTemplateConfig scoped_flag(config.use_cpp_chat_template(),
-                                       config.use_minijinja());
+  ScopedChatTemplateConfig scoped_flag(config.use_cpp_chat_template());
   TokenizerArgs args;
   args.chat_template(
       "{% generation %}{{ messages[0].content }}{% endgeneration %}");
@@ -102,7 +94,7 @@ TEST(ChatTemplateFactory, MissingTemplateOnlyFailsChatRendering) {
 }
 
 TEST(ChatTemplateFactory, Glm53SelectsNativeForTheCheckpointTemplate) {
-  ScopedChatTemplateConfig flags(/*enabled=*/true, /*use_minijinja=*/true);
+  ScopedChatTemplateConfig flags(/*enabled=*/true);
   auto& config = ModelConfig::get_instance();
   config.normalize_cpp_chat_template("glm_moe_dsa");
   TokenizerArgs args;
@@ -121,16 +113,14 @@ TEST(ChatTemplateFactory, Glm53SelectsNativeForTheCheckpointTemplate) {
 }
 
 TEST(ChatTemplateFactory, EarlierGlmCheckpointsKeepTheirTemplate) {
-  for (const bool use_minijinja : {false, true}) {
-    ScopedChatTemplateConfig flags(/*enabled=*/true, use_minijinja);
-    ModelConfig::get_instance().normalize_cpp_chat_template("glm_moe_dsa");
-    TokenizerArgs args;
-    args.chat_template(
-        "[gMASK]<sop>{% set effective_reasoning_effort = 'high' %}"
-        "{{ effective_reasoning_effort }}");
-    const auto legacy = ChatTemplateFactory::create(args, "glm_moe_dsa");
-    EXPECT_EQ(legacy->apply({{"user", "Q"}}), "[gMASK]<sop>high");
-  }
+  ScopedChatTemplateConfig flags(/*enabled=*/true);
+  ModelConfig::get_instance().normalize_cpp_chat_template("glm_moe_dsa");
+  TokenizerArgs args;
+  args.chat_template(
+      "[gMASK]<sop>{% set effective_reasoning_effort = 'high' %}"
+      "{{ effective_reasoning_effort }}");
+  const auto legacy = ChatTemplateFactory::create(args, "glm_moe_dsa");
+  EXPECT_EQ(legacy->apply({{"user", "Q"}}), "[gMASK]<sop>high");
 }
 
 TEST(ChatTemplateFactory, Glm53FlashSelectsNativeByModelType) {
@@ -148,8 +138,7 @@ TEST(ChatTemplateFactory, Glm53FlashSelectsNativeByModelType) {
 }
 
 TEST(ChatTemplateFactory, MiniJinjaRendersGlmToolsAndReasoning) {
-  ScopedChatTemplateConfig scoped_flag(/*enabled=*/false,
-                                       /*use_minijinja=*/true);
+  ScopedChatTemplateConfig scoped_flag(/*enabled=*/false);
   TokenizerArgs args;
   args.bos_token("[gMASK]<sop>");
   args.chat_template(
@@ -184,25 +173,23 @@ TEST(ChatTemplateFactory, MiniJinjaRendersGlmToolsAndReasoning) {
   EXPECT_EQ(rendered->generation_mode, ChatTemplateGenerationMode::REASONING);
 }
 
-TEST(ChatTemplateFactory, OnlyMiniJinjaGuaranteesUtf8ForTheTokenizer) {
+TEST(ChatTemplateFactory, MiniJinjaGuaranteesUtf8ForTheTokenizer) {
   TokenizerArgs args;
   args.chat_template("{{ messages[0].content }}");
   const ChatMessages messages = {{"user", "北京"}};
-  for (const bool use_minijinja : {false, true}) {
-    ScopedChatTemplateConfig config(/*enabled=*/false, use_minijinja);
-    auto renderer = ChatTemplateFactory::create(args, "glm_moe_dsa");
-    auto prompt = renderer->render_prompt(messages, {}, {});
-    ASSERT_TRUE(prompt.has_value());
-    EXPECT_EQ(prompt->text(), "北京");
-    EXPECT_EQ(prompt->has_validated_utf8(), use_minijinja);
-    std::string text = std::move(*prompt).take_text();
-    EXPECT_EQ(text, "北京");
-    EXPECT_FALSE(PromptText(std::move(text)).has_validated_utf8());
-  }
+  ScopedChatTemplateConfig config(/*enabled=*/false);
+  auto renderer = ChatTemplateFactory::create(args, "glm_moe_dsa");
+  auto prompt = renderer->render_prompt(messages, {}, {});
+  ASSERT_TRUE(prompt.has_value());
+  EXPECT_EQ(prompt->text(), "北京");
+  EXPECT_TRUE(prompt->has_validated_utf8());
+  std::string text = std::move(*prompt).take_text();
+  EXPECT_EQ(text, "北京");
+  EXPECT_FALSE(PromptText(std::move(text)).has_validated_utf8());
 }
 
 TEST(ChatTemplateFactory, NativeDeepseekTakesPrecedenceOverMiniJinja) {
-  ScopedChatTemplateConfig config(/*enabled=*/true, /*use_minijinja=*/true);
+  ScopedChatTemplateConfig config(/*enabled=*/true);
   const TokenizerArgs args;
   for (const std::string model_type : {"deepseek_v4", "deepseek_v41"}) {
     auto impl = ChatTemplateFactory::create(args, model_type);

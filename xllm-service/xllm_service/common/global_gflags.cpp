@@ -123,10 +123,6 @@ DEFINE_int32(block_size,
              "Number of slots per kv cache block. Default is 128.");
 
 DEFINE_string(tokenizer_path, "", "tokenizer config path.");
-DEFINE_bool(use_minijinja,
-            true,
-            "Render Jinja chat templates with Rust MiniJinja. Set to false "
-            "to use minja.");
 
 DEFINE_string(
     kv_events_config_file,

@@ -16,7 +16,7 @@ For a user-local installation, set `ETCD_CPP_INSTALL_PREFIX` to a writable direc
 ```bash
 git clone https://github.com/xLLM-AI/xllm.git
 cd xllm
-git submodule update --init third_party/minja third_party/sentencepiece
+git submodule update --init third_party/sentencepiece
 cd xllm-service
 cmake -S . -B build
 cmake --build build --target xllm_master_serving --parallel 8

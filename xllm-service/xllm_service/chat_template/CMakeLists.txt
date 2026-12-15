@@ -27,7 +27,6 @@ cc_library (
   SRCS
     jinja_chat_template.cpp
   DEPS
-    :minja
     :minijinja_renderer
     :tokenizer
     nlohmann_json::nlohmann_json

@@ -71,6 +71,19 @@ void MiniJinjaInputs::string(std::string_view key, std::string_view text) {
   fields_.push_back({view(key), {RustChatKind::String, {.text = view(text)}}});
 }
 
+void MiniJinjaInputs::media(std::string_view type) {
+  // Templates may check the modality in "type" or look up the original API key.
+  const std::string_view modality = type.substr(0, type.find('_'));
+  if ((modality == "image" || modality == "video" || modality == "audio") &&
+      (type.ends_with("_url") || type.ends_with("_embedding"))) {
+    string("type", modality);
+    string(modality, "mm place holder");
+  } else {
+    string("type", type);
+  }
+  string(type, "mm place holder");
+}
+
 void MiniJinjaInputs::boolean(std::string_view key, bool value) {
   fields_.push_back({view(key), {RustChatKind::Bool, {.boolean = value}}});
 }

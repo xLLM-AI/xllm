@@ -1,7 +1,3 @@
-[submodule "third_party/minja"]
-	path = third_party/minja
-	url = https://gitcode.com/xLLM-AI/minja.git
-	fetchRecurseSubmodules = false
 [submodule "third_party/sentencepiece"]
 	path = third_party/sentencepiece
 	url = https://gitcode.com/xLLM-AI/sentencepiece.git

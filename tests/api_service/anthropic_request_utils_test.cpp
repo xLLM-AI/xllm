@@ -19,8 +19,9 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include "api_service/chat_json_parser.h"
-#include "core/framework/chat_template/jinja_chat_template.h"
+#include "core/framework/chat_template/rust_chat_template.h"
 #include "core/framework/request/request_params.h"
+#include "core/framework/tokenizer/tokenizer_args.h"
 
 namespace xllm {
 namespace {
@@ -232,7 +233,7 @@ TEST(AnthropicRequestUtilsTest,
       R"({})"};
   TokenizerArgs args;
   args.chat_template("{% for tool in tools %}{{ tool | tojson }}{% endfor %}");
-  JinjaChatTemplate chat_template(args);
+  RustChatTemplate chat_template(args);
   for (bool count_tokens : {false, true}) {
     for (const std::string& schema : schemas) {
       SCOPED_TRACE(schema);

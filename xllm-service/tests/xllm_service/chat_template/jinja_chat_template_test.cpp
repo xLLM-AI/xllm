@@ -67,7 +67,7 @@ TEST(JinjaChatTemplate, MiniJinjaPreservesStructuredServiceContent) {
       "{% if part.input is defined %}{{ part.input | tojson }}{% endif %};"
       "{% endfor %}{{ messages[1].tool_call_id }}"
       "{{ messages[0].keys() | join(',') }}");
-  const JinjaChatTemplate renderer(args, /*use_minijinja=*/true);
+  const JinjaChatTemplate renderer(args);
   Message::MMContentVec parts;
   auto& thinking = parts.emplace_back("thinking");
   thinking.thinking = "plan";
@@ -93,7 +93,7 @@ TEST(JinjaChatTemplate, MiniJinjaDecodesOnlyHistoricalFunctionArguments) {
   args.chat_template(
       "{{ messages[0].tool_calls[0].function.arguments.city }}"
       "{{ messages[0].content.arguments }}");
-  const JinjaChatTemplate renderer(args, /*use_minijinja=*/true);
+  const JinjaChatTemplate renderer(args);
   auto messages = nlohmann::ordered_json::parse(
       R"([{"role":"assistant","content":{"arguments":"literal"},)"
       R"("tool_calls":[{"function":{"arguments":"{\"city\":\"北京\"}"}}]}])");
@@ -551,8 +551,6 @@ TEST(JinjaChatTemplate, SupportsNestedBracesBeforeUndefinedTest) {
   // Unfiltered maps use the renderer's own quote style.
   const JinjaChatTemplate renderer(args);
   EXPECT_EQ(renderer.apply(messages), R"({"a": {}})");
-  const JinjaChatTemplate legacy(args, /*use_minijinja=*/false);
-  EXPECT_EQ(legacy.apply(messages), "{'a': {}}");
 }
 
 TEST(JinjaChatTemplate, PreservesBinaryOperandInUndefinedTest) {
@@ -564,12 +562,9 @@ TEST(JinjaChatTemplate, PreservesBinaryOperandInUndefinedTest) {
   const auto tools = nlohmann::ordered_json::array();
   const nlohmann::ordered_json kwargs = {{"value", 2}};
 
-  // Jinja2 and MiniJinja parse 1 + (value is undefined). The minja
-  // compatibility rewrite tests the entire arithmetic expression.
+  // The undefined test binds to value before addition.
   const JinjaChatTemplate renderer(args);
   EXPECT_EQ(renderer.apply(messages, tools, kwargs), "missing");
-  const JinjaChatTemplate legacy(args, /*use_minijinja=*/false);
-  EXPECT_EQ(legacy.apply(messages, tools, kwargs), "defined");
 }
 
 TEST(JinjaChatTemplate, DoesNotConflateLiteralDotsInPresencePaths) {
@@ -753,14 +748,41 @@ TEST(JinjaChatTemplate, RendersPreservedThinkingForStringTemplates) {
   Message tool("tool", "TRB_marker");
   tool.tool_call_id = "toolu_1";
 
-  for (const bool use_minijinja : {false, true}) {
-    const JinjaChatTemplate renderer(args, use_minijinja);
-    const auto result = renderer.apply(ChatMessages{assistant, tool});
-    ASSERT_TRUE(result.has_value());
-    EXPECT_NE(result->find("<think>PTB_marker</think>"), std::string::npos);
-    EXPECT_NE(result->find("TIB_marker"), std::string::npos);
-    EXPECT_NE(result->find("TRB_marker"), std::string::npos);
-  }
+  const JinjaChatTemplate renderer(args);
+  const auto result = renderer.apply(ChatMessages{assistant, tool});
+  ASSERT_TRUE(result.has_value());
+  EXPECT_NE(result->find("<think>PTB_marker</think>"), std::string::npos);
+  EXPECT_NE(result->find("TIB_marker"), std::string::npos);
+  EXPECT_NE(result->find("TRB_marker"), std::string::npos);
+}
+
+TEST(JinjaChatTemplate, DistinguishesEmptyAndNullToolCallHistory) {
+  TokenizerArgs args;
+  args.chat_template("{% for m in messages %}{{ m.content }}|{% endfor %}");
+  const JinjaChatTemplate renderer(args);
+  auto messages = nlohmann::ordered_json::parse(R"([
+    {"role":"assistant","content":"first","tool_calls":[]},
+    {"role":"assistant","content":"second","tool_calls":null}
+  ])");
+  EXPECT_EQ(renderer.apply(messages),
+            "{\n  \"tool_calls\": [],\n  \"content\": \"first\"\n}|second|");
+}
+
+TEST(JinjaChatTemplate, ProjectsMediaTypesAndKeysInInputOrder) {
+  TokenizerArgs args;
+  args.chat_template(
+      "{% for part in messages[0].content %}"
+      "{% if 'video' in part or 'image' in part or 'audio' in part %}"
+      "<{{ part.type }}>"
+      "{% else %}{{ part.text }}{% endif %}{% endfor %}");
+  const JinjaChatTemplate renderer(args);
+  const Message::MMContentVec parts = {{"text", "start"},
+                                       {"image_url"},
+                                       {"text", "middle"},
+                                       {"video_url"},
+                                       {"audio_url"}};
+  EXPECT_EQ(renderer.apply(ChatMessages{{"user", parts}}),
+            "start<image>middle<video><audio>");
 }
 
 }  // namespace xllm_service

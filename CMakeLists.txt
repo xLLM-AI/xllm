@@ -737,7 +737,6 @@ endif()
 # This must be added before add_subdirectory(third_party) to ensure it takes precedence
 include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sentencepiece)
 # Also add other commonly used third_party directories as system headers
-include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/third_party/minja)
 if(USE_MUSA)
   set(CMAKE_MUSA_FLAGS_DEBUG "-g -std=gnu++20 -fPIC --offload-arch=mp_31")
   set(CMAKE_MUSA_FLAGS_RELEASE "-O2 -DNDEBUG -std=gnu++20 -fPIC --offload-arch=mp_31")

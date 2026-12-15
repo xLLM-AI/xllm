@@ -15,8 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <memory>
-#include <minja/chat-template.hpp>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
@@ -84,11 +82,10 @@ struct Message {
   std::string tool_call_id;
 };
 
-// A chat template implementation that uses jinja2 as the template engine.
+// Render service messages with the shared Rust MiniJinja renderer.
 class JinjaChatTemplate : public ChatTemplate {
  public:
-  explicit JinjaChatTemplate(const TokenizerArgs& args,
-                             bool use_minijinja = true);
+  explicit JinjaChatTemplate(const TokenizerArgs& args);
 
   bool encode_add_special_tokens() const override { return true; }
 
@@ -121,11 +118,7 @@ class JinjaChatTemplate : public ChatTemplate {
       const std::vector<JsonTool>& json_tools,
       const nlohmann::ordered_json& chat_template_kwargs) const;
 
-  nlohmann::ordered_json get_mm_content(const Message::MMContentVec& vec) const;
-
- private:
-  std::unique_ptr<xllm::MiniJinjaRenderer> rust_renderer_;
-  std::unique_ptr<minja::chat_template> template_;
+  xllm::MiniJinjaRenderer renderer_;
 };
 
 }  // namespace xllm_service

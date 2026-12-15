@@ -36,6 +36,7 @@ class MiniJinjaInputs final {
   void json(std::string_view key, const nlohmann::ordered_json& value) {
     add_json(key, value, {});
   }
+  void media(std::string_view type);
   void json_messages(const nlohmann::ordered_json& messages);
 
   template <typename Message, typename Tool, typename AddPart>

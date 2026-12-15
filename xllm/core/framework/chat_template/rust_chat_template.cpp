@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <utility>
 
-#include "core/framework/chat_template/template_inputs.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 
 namespace xllm {
@@ -49,12 +48,8 @@ std::optional<PromptText> RustChatTemplate::render_prompt(
     const std::vector<JsonTool>& tools,
     const nlohmann::ordered_json& chat_template_kwargs) const {
   MiniJinjaInputs inputs;
-  inputs.project(messages, tools, [&](const MMContent& part) {
-    project_media_part(part.type,
-                       [&](std::string_view key, std::string_view value) {
-                         inputs.string(key, value);
-                       });
-  });
+  inputs.project(
+      messages, tools, [&](const MMContent& part) { inputs.media(part.type); });
   std::optional<PromptText> prompt(
       renderer_.render(std::move(inputs), chat_template_kwargs));
   if (prompt) {
