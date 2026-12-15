@@ -117,4 +117,60 @@ def rms_norm_sigmoid_gated(
     return output.reshape(original_shape)
 
 
-__all__ = ["rms_norm_sigmoid_gated"]
+@triton.jit
+def _tp_add_rms_norm_kernel(
+    partials,
+    residual,
+    weight,
+    output,
+    updated_residual,
+    eps,
+    ROWS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    RANKS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    columns = tl.arange(0, BLOCK)
+    valid = columns < WIDTH
+    offsets = row * WIDTH + columns
+    total = tl.full((BLOCK,), 0.0, tl.float32)
+    for rank in range(RANKS):
+        partial = tl.load(partials + rank * ROWS * WIDTH + offsets, valid, 0)
+        total += partial.to(tl.float32)
+    reduced = total.to(residual.dtype.element_ty).to(tl.float32)
+    previous = tl.load(residual + offsets, valid, 0).to(tl.float32)
+    updated = (previous + reduced).to(residual.dtype.element_ty).to(tl.float32)
+    inv_rms = tl.rsqrt(tl.sum(updated * updated, axis=0) / WIDTH + eps)
+    gamma = tl.load(weight + columns, valid, 0).to(tl.float32)
+    tl.store(output + offsets, updated * inv_rms * gamma, valid)
+    tl.store(updated_residual + offsets, updated, valid)
+
+
+def tp_add_rms_norm(
+    partials: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reduce rank-major TP partials, add the residual, and normalize in one kernel."""
+    rows, width = residual.shape
+    output = torch.empty_like(residual)
+    updated_residual = torch.empty_like(residual)
+    _tp_add_rms_norm_kernel[(rows,)](
+        partials,
+        residual,
+        weight,
+        output,
+        updated_residual,
+        eps,
+        ROWS=rows,
+        WIDTH=width,
+        BLOCK=triton.next_power_of_2(width),
+        RANKS=partials.shape[0] // rows,
+        num_warps=4,
+    )
+    return output, updated_residual
+
+
+__all__ = ["rms_norm_sigmoid_gated", "tp_add_rms_norm"]
