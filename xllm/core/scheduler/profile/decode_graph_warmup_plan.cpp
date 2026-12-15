@@ -94,7 +94,8 @@ std::vector<int32_t> select_graph_capture_batches(
 std::vector<int32_t> build_decode_graph_warmup_plan(
     const DecodeGraphWarmupConfig& warmup_config,
     int32_t max_global_batch_size,
-    int32_t dp_size) {
+    int32_t dp_size,
+    bool warmup_draft_by_request) {
   const bool no_padding = warmup_config.enable_graph_mode_decode_no_padding;
   const int32_t local_graph_batch_limit = warmup_config.max_graph_batch_size;
   if (!Platform::supports_mtp_decode_graph_warmup() ||
@@ -150,8 +151,9 @@ std::vector<int32_t> build_decode_graph_warmup_plan(
     target_batches.emplace_back(max_global_batch_size);
   }
 
-  if (no_padding || !SpeculativeConfig::is_mtp_algorithm(
-                        warmup_config.speculative_algorithm)) {
+  if (no_padding ||
+      (!warmup_draft_by_request && !SpeculativeConfig::is_mtp_algorithm(
+                                       warmup_config.speculative_algorithm))) {
     return target_batches;
   }
 

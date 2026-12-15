@@ -647,8 +647,16 @@ void ProfileManager::warmup_decode_for_graph() {
       decode_batch_sizes.emplace_back(batch_size);
     }
   } else {
-    decode_batch_sizes = build_decode_graph_warmup_plan(
-        config, allocatable_sequences, options_.dp_size());
+    // V4.1 buckets the target by verification tokens and the draft by
+    // requests. Target-only warmup misses e.g. four requests for DSpark5.
+    const bool warmup_draft_by_request =
+        is_npu && is_deepseek_v41_family(engine_->model_args().model_type()) &&
+        SpeculativeConfig::is_dspark_algorithm(config.speculative_algorithm);
+    decode_batch_sizes =
+        build_decode_graph_warmup_plan(config,
+                                       allocatable_sequences,
+                                       options_.dp_size(),
+                                       warmup_draft_by_request);
   }
   const int32_t decode_bucket_count =
       static_cast<int32_t>(decode_batch_sizes.size());
