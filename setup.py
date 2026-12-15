@@ -533,7 +533,13 @@ class ExtBuild(build_ext):
 
         # Build every native executable shipped in the wheel so stale Mooncake
         # binaries cannot be reused from a previous build directory.
-        build_targets = [ext.name, "mooncake_master", "mooncake_client", "stage_mooncake_ha_runtime"]
+        build_targets = [
+            ext.name,
+            "xllm_image_decode_worker",
+            "mooncake_master",
+            "mooncake_client",
+            "stage_mooncake_ha_runtime",
+        ]
         if BUILD_EXPORT:
             build_targets.append("export_module")
         build_cmd = [cmake_cmd, "--build", ".", "--verbose"] + build_args + ["--target"]

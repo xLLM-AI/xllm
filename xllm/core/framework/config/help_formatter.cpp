@@ -25,6 +25,7 @@ limitations under the License.
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/option_category.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/profile_config.h"
@@ -60,6 +61,7 @@ const std::vector<OptionCategory>& HelpFormatter::option_categories() {
       ProfileConfig::option_category(),
       ExecutionConfig::option_category(),
       KernelConfig::option_category(),
+      MultimodalConfig::option_category(),
       DiTConfig::option_category(),
   };
   return kOptionCategories;

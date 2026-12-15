@@ -15,9 +15,24 @@ limitations under the License.
 ==============================================================================*/
 #include "mm_codec.h"
 
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <thread>
 #include <type_traits>
 
 extern "C" {
@@ -31,7 +46,11 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#include "core/framework/config/multimodal_config.h"
+#include "core/framework/multimodal/image_decode_limits.h"
 #include "core/util/scope_guard.h"
+
+extern char** environ;
 
 namespace xllm {
 
@@ -95,50 +114,6 @@ struct Reader {
     return pos;
   }
 };
-
-// Downstream multimodal preprocess expects a 3-channel RGB image. For BGRA
-// input, blend alpha onto a white background instead of dropping alpha
-// directly, so transparent regions keep visually stable colors.
-void blend_bgra_to_rgb_with_white_background(const cv::Mat& image,
-                                             cv::Mat& rgb_image) {
-  rgb_image = cv::Mat(image.rows, image.cols, CV_8UC3);
-
-  for (int32_t row = 0; row < image.rows; ++row) {
-    const cv::Vec4b* src_row = image.ptr<cv::Vec4b>(row);
-    cv::Vec3b* dst_row = rgb_image.ptr<cv::Vec3b>(row);
-
-    for (int32_t col = 0; col < image.cols; ++col) {
-      const float alpha = src_row[col][3] / 255.0f;
-      const float blue = src_row[col][0];
-      const float green = src_row[col][1];
-      const float red = src_row[col][2];
-
-      dst_row[col][0] = static_cast<uint8_t>(
-          std::round(red * alpha + 255.0f * (1.0f - alpha)));
-      dst_row[col][1] = static_cast<uint8_t>(
-          std::round(green * alpha + 255.0f * (1.0f - alpha)));
-      dst_row[col][2] = static_cast<uint8_t>(
-          std::round(blue * alpha + 255.0f * (1.0f - alpha)));
-    }
-  }
-}
-
-// OpenCV decodes different image formats into different channel layouts:
-// 1 channel -> GRAY, 3 channels -> BGR, 4 channels -> BGRA. Normalize them
-// here so the decoder path always returns a 3-channel RGB image.
-void convert_decoded_image_to_rgb(const cv::Mat& image, cv::Mat& rgb_image) {
-  const int32_t channels = image.channels();
-
-  if (channels == 4) {
-    blend_bgra_to_rgb_with_white_background(image, rgb_image);
-  } else if (channels == 3) {
-    cv::cvtColor(image, rgb_image, cv::COLOR_BGR2RGB);
-  } else if (channels == 1) {
-    cv::cvtColor(image, rgb_image, cv::COLOR_GRAY2RGB);
-  } else {
-    LOG(FATAL) << "unsupported channel count: " << channels;
-  }
-}
 
 }  // namespace
 
@@ -578,28 +553,441 @@ class MemoryAudioReader : public MemoryMediaReader {
   std::vector<float> pcm_;
 };
 
-bool OpenCVImageDecoder::decode(std::string_view raw_data, torch::Tensor& t) {
-  cv::Mat buffer(1, raw_data.size(), CV_8UC1, (void*)raw_data.data());
-  if (raw_data.empty()) {
-    LOG(ERROR) << "opencv image decode got empty data";
+namespace {
+
+std::atomic<uint64_t> inflight_image_bytes{0};
+
+class DecodeMemoryReservation final {
+ public:
+  explicit DecodeMemoryReservation(std::atomic<uint64_t>& used) : used_(used) {}
+  DecodeMemoryReservation(const DecodeMemoryReservation&) = delete;
+  DecodeMemoryReservation& operator=(const DecodeMemoryReservation&) = delete;
+
+  ~DecodeMemoryReservation() {
+    used_.fetch_sub(bytes_, std::memory_order_relaxed);
+  }
+
+  bool acquire(uint64_t bytes, uint64_t budget) {
+    if (bytes > budget) {
+      return false;
+    }
+    uint64_t used = used_.load(std::memory_order_relaxed);
+    while (used <= budget - bytes) {
+      if (used_.compare_exchange_weak(
+              used, used + bytes, std::memory_order_relaxed)) {
+        bytes_ = bytes;
+        return true;
+      }
+    }
     return false;
   }
-  cv::Mat image = cv::imdecode(buffer, cv::IMREAD_UNCHANGED);
-  if (image.empty()) {
-    LOG(INFO) << "opencv image decode failed";
+
+ private:
+  std::atomic<uint64_t>& used_;
+  uint64_t bytes_ = 0;
+};
+
+uint32_t read_image_uint(std::string_view data,
+                         size_t offset,
+                         size_t count,
+                         bool little_endian) {
+  uint32_t value = 0;
+  for (size_t index = 0; index < count; ++index) {
+    const size_t source = little_endian ? count - index - 1 : index;
+    value = (value << 8) | static_cast<uint8_t>(data[offset + source]);
+  }
+  return value;
+}
+
+std::optional<cv::Size> jpeg_dimensions(std::string_view data) {
+  size_t offset = 2;
+  std::optional<cv::Size> dimensions;
+  while (offset < data.size()) {
+    if (static_cast<uint8_t>(data[offset++]) != 0xff) {
+      return std::nullopt;
+    }
+    while (offset < data.size() && static_cast<uint8_t>(data[offset]) == 0xff) {
+      ++offset;
+    }
+    if (offset >= data.size()) {
+      return std::nullopt;
+    }
+    const uint8_t marker = static_cast<uint8_t>(data[offset++]);
+    if (marker == 0xda) {
+      return dimensions;
+    }
+    if (marker == 0xd9 || marker == 0 || marker == 0xd8 ||
+        data.size() - offset < 2) {
+      return std::nullopt;
+    }
+    const uint32_t length = read_image_uint(data, offset, 2, false);
+    if (length < 2 || length > data.size() - offset) {
+      return std::nullopt;
+    }
+    if (marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 &&
+        marker != 0xcc) {
+      if (dimensions || length < 8 || data[offset + 2] != 8) {
+        return std::nullopt;
+      }
+      const uint32_t components = static_cast<uint8_t>(data[offset + 7]);
+      if ((components != 1 && components != 3 && components != 4) ||
+          length != 8 + components * 3) {
+        return std::nullopt;
+      }
+      dimensions = cv::Size(read_image_uint(data, offset + 5, 2, false),
+                            read_image_uint(data, offset + 3, 2, false));
+    }
+    offset += length;
+  }
+  return std::nullopt;
+}
+
+std::optional<cv::Size> webp_dimensions(std::string_view data) {
+  if (data.size() < 20 ||
+      read_image_uint(data, 4, 4, true) != data.size() - 8) {
+    return std::nullopt;
+  }
+  std::optional<cv::Size> canvas;
+  std::optional<cv::Size> dimensions;
+  size_t offset = 12;
+  while (data.size() - offset >= 8) {
+    const std::string_view chunk = data.substr(offset, 4);
+    const uint32_t length = read_image_uint(data, offset + 4, 4, true);
+    offset += 8;
+    if (length > data.size() - offset) {
+      return std::nullopt;
+    }
+    if (chunk == "ANIM" || chunk == "ANMF") {
+      return std::nullopt;
+    }
+    if (chunk == "VP8X") {
+      if (canvas || length != 10 || (data[offset] & 2) != 0) {
+        return std::nullopt;
+      }
+      canvas = cv::Size(1 + read_image_uint(data, offset + 4, 3, true),
+                        1 + read_image_uint(data, offset + 7, 3, true));
+    } else if (chunk == "VP8 ") {
+      if (dimensions || length < 10 || (data[offset] & 1) != 0 ||
+          data.substr(offset + 3, 3) != "\x9d\x01\x2a") {
+        return std::nullopt;
+      }
+      dimensions =
+          cv::Size(read_image_uint(data, offset + 6, 2, true) & 0x3fff,
+                   read_image_uint(data, offset + 8, 2, true) & 0x3fff);
+    } else if (chunk == "VP8L") {
+      if (dimensions || length < 5 ||
+          static_cast<uint8_t>(data[offset]) != 0x2f) {
+        return std::nullopt;
+      }
+      const uint32_t bits = read_image_uint(data, offset + 1, 4, true);
+      if ((bits >> 29) != 0) {
+        return std::nullopt;
+      }
+      dimensions = cv::Size(1 + (bits & 0x3fff), 1 + ((bits >> 14) & 0x3fff));
+    }
+    const uint64_t padded_length = static_cast<uint64_t>(length) + (length & 1);
+    if (padded_length > data.size() - offset) {
+      return std::nullopt;
+    }
+    offset += padded_length;
+  }
+  if (offset != data.size() || (canvas && dimensions != canvas)) {
+    return std::nullopt;
+  }
+  return dimensions;
+}
+
+std::optional<cv::Size> image_dimensions(std::string_view data) {
+  if (data.size() >= 33 && data.substr(0, 8) == "\x89PNG\r\n\x1a\n" &&
+      read_image_uint(data, 8, 4, false) == 13 &&
+      data.substr(12, 4) == "IHDR") {
+    const uint32_t width = read_image_uint(data, 16, 4, false);
+    const uint32_t height = read_image_uint(data, 20, 4, false);
+    if (width > INT32_MAX || height > INT32_MAX ||
+        static_cast<uint8_t>(data[24]) > 8) {
+      return std::nullopt;
+    }
+    constexpr size_t kChunkOverhead = 12;
+    for (size_t offset = 33; data.size() - offset >= kChunkOverhead;) {
+      const uint32_t length = read_image_uint(data, offset, 4, false);
+      const std::string_view type = data.substr(offset + 4, 4);
+      if (length > data.size() - offset - kChunkOverhead || type == "acTL" ||
+          type == "fcTL" || type == "fdAT") {
+        return std::nullopt;
+      }
+      if (type == "IEND") {
+        if (length == 0 && data.size() - offset == kChunkOverhead) {
+          return cv::Size(width, height);
+        }
+        return std::nullopt;
+      }
+      offset += length + kChunkOverhead;
+    }
+    return std::nullopt;
+  }
+  if (data.size() >= 2 && static_cast<uint8_t>(data[0]) == 0xff &&
+      static_cast<uint8_t>(data[1]) == 0xd8) {
+    return jpeg_dimensions(data);
+  }
+  if (data.size() >= 12 && data.substr(0, 4) == "RIFF" &&
+      data.substr(8, 4) == "WEBP") {
+    return webp_dimensions(data);
+  }
+  return std::nullopt;
+}
+
+int32_t open_decoder_buffer(const char* name) {
+  const int32_t fd = memfd_create(name, MFD_CLOEXEC);
+  if (fd < 0 || fd > STDERR_FILENO) {
+    return fd;
+  }
+  const int32_t relocated = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+  close(fd);
+  return relocated;
+}
+
+bool wait_for_decoder(pid_t pid,
+                      std::chrono::steady_clock::time_point deadline) {
+  int32_t status = 0;
+  while (std::chrono::steady_clock::now() < deadline) {
+    const pid_t result = waitpid(pid, &status, WNOHANG);
+    if (result == pid) {
+      return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+    if (result < 0 && errno != EINTR) {
+      return false;
+    }
+    std::this_thread::sleep_until(std::min(
+        deadline,
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(1)));
+  }
+  // Check ownership before signalling in case the child already exited.
+  pid_t result;
+  do {
+    result = waitpid(pid, &status, WNOHANG);
+  } while (result < 0 && errno == EINTR);
+  if (result == 0) {
+    kill(pid, SIGKILL);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+  }
+  LOG(WARNING) << "Image decoder exceeded its wall-clock deadline";
+  return false;
+}
+
+std::string image_decode_worker_path() {
+  if (const char* path = std::getenv("XLLM_IMAGE_DECODE_WORKER");
+      path && *path) {
+    return path;
+  }
+  const auto find_sibling = [](const std::filesystem::path& binary) {
+    const auto sibling = binary.parent_path() / "xllm_image_decode_worker";
+    return !binary.empty() && access(sibling.c_str(), X_OK) == 0
+               ? sibling.string()
+               : std::string{};
+  };
+  std::error_code error;
+  const auto executable =
+      std::filesystem::read_symlink("/proc/self/exe", error);
+  if (std::string path = find_sibling(executable); !path.empty()) {
+    return path;
+  }
+  static int32_t library_anchor = 0;
+  Dl_info library_info{};
+  if (dladdr(&library_anchor, &library_info) != 0) {
+    if (std::string path = find_sibling(library_info.dli_fname);
+        !path.empty()) {
+      return path;
+    }
+  }
+#ifdef XLLM_IMAGE_DECODE_WORKER_BUILD_PATH
+  return XLLM_IMAGE_DECODE_WORKER_BUILD_PATH;
+#else
+  return {};
+#endif
+}
+
+bool decode_in_worker(std::string_view input,
+                      cv::Size size,
+                      int32_t channels,
+                      int32_t timeout_ms,
+                      int32_t memory_mib,
+                      torch::Tensor& output) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  const int32_t in = open_decoder_buffer("xllm-image-input");
+  if (in < 0) {
     return false;
   }
+  ScopeGuard close_in([in] { close(in); });
+  const int32_t out = open_decoder_buffer("xllm-image-output");
+  if (out < 0) {
+    return false;
+  }
+  ScopeGuard close_out([out] { close(out); });
+  size_t offset = 0;
+  while (offset < input.size()) {
+    const ssize_t n =
+        pwrite(in, input.data() + offset, input.size() - offset, offset);
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n <= 0) {
+      return false;
+    }
+    offset += n;
+  }
 
-  cv::Mat rgb_image;
-  convert_decoded_image_to_rgb(image, rgb_image);
-
-  torch::Tensor tensor =
-      torch::from_blob(rgb_image.data,
-                       {rgb_image.rows, rgb_image.cols, 3},
-                       torch::TensorOptions().dtype(torch::kUInt8));
-
-  t = tensor.permute({2, 0, 1}).clone();  // [C, H, W]
+  posix_spawn_file_actions_t actions;
+  if (posix_spawn_file_actions_init(&actions) != 0) {
+    return false;
+  }
+  ScopeGuard destroy_actions(
+      [&actions] { posix_spawn_file_actions_destroy(&actions); });
+  if (posix_spawn_file_actions_adddup2(&actions, in, STDIN_FILENO) != 0 ||
+      posix_spawn_file_actions_adddup2(&actions, out, STDOUT_FILENO) != 0) {
+    return false;
+  }
+#if defined(__GLIBC__) && __GLIBC_PREREQ(2, 34)
+  if (posix_spawn_file_actions_addclosefrom_np(&actions, STDERR_FILENO + 1) !=
+      0) {
+    return false;
+  }
+#endif
+  std::string path = image_decode_worker_path();
+  std::string width = std::to_string(size.width);
+  std::string height = std::to_string(size.height);
+  std::string depth = std::to_string(channels);
+  std::string limit = std::to_string(memory_mib);
+  char* args[] = {path.data(),
+                  width.data(),
+                  height.data(),
+                  depth.data(),
+                  limit.data(),
+                  nullptr};
+  pid_t pid = 0;
+  const int32_t error =
+      posix_spawn(&pid, path.c_str(), &actions, nullptr, args, environ);
+  if (error != 0) {
+    LOG(WARNING) << "Could not start image decoder: " << strerror(error);
+    return false;
+  }
+  if (!wait_for_decoder(pid, deadline)) {
+    return false;
+  }
+  const size_t bytes = static_cast<size_t>(size.width) * size.height * channels;
+  struct stat result;
+  if (fstat(out, &result) != 0 || result.st_size != static_cast<off_t>(bytes)) {
+    return false;
+  }
+  auto tensor =
+      torch::empty({size.height, size.width, channels}, torch::kUInt8);
+  auto* pixels = tensor.data_ptr<uint8_t>();
+  offset = 0;
+  while (offset < bytes) {
+    const ssize_t n = pread(out, pixels + offset, bytes - offset, offset);
+    if (n < 0 && errno == EINTR) {
+      continue;
+    }
+    if (n <= 0) {
+      return false;
+    }
+    offset += n;
+  }
+  output = tensor.permute({2, 0, 1});
   return true;
+}
+
+}  // namespace
+
+ImageDecodeBudget::ImageDecodeBudget()
+    : ImageDecodeBudget(
+          static_cast<uint64_t>(std::max(
+              0,
+              MultimodalConfig::get_instance().image_decode_request_mib())) *
+          1024 * 1024) {}
+
+bool ImageDecodeBudget::reserve(uint64_t bytes) {
+  if (bytes > max_bytes_) {
+    return false;
+  }
+  uint64_t used = used_bytes_.load(std::memory_order_relaxed);
+  while (used <= max_bytes_ - bytes) {
+    if (used_bytes_.compare_exchange_weak(
+            used, used + bytes, std::memory_order_relaxed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool OpenCVImageDecoder::decode(std::string_view raw_data,
+                                torch::Tensor& t,
+                                bool preserve_alpha,
+                                ImageDecodeBudget* budget) {
+  t.reset();
+  if (raw_data.empty() || raw_data.size() > kMaxEncodedImageBytes) {
+    LOG(ERROR) << "opencv image decode got empty or oversized data";
+    return false;
+  }
+  const auto dimensions = image_dimensions(raw_data);
+  const auto& config = MultimodalConfig::get_instance();
+  if (config.image_decode_max_pixels() <= 0 ||
+      config.image_decode_max_dimension() <= 0 ||
+      config.image_decode_request_mib() <= 0 ||
+      config.image_decode_total_mib() <= 0 ||
+      config.image_decode_timeout_ms() <= 0 ||
+      config.image_decode_worker_mib() <= 0) {
+    LOG(ERROR) << "Image decode configuration requires positive pixel, "
+                  "dimension, request budget, process budget, worker memory "
+                  "and timeout limits";
+    return false;
+  }
+  if (!dimensions || dimensions->width <= 0 || dimensions->height <= 0 ||
+      dimensions->width > config.image_decode_max_dimension() ||
+      dimensions->height > config.image_decode_max_dimension()) {
+    LOG(WARNING)
+        << "Image requires a supported JPEG, static PNG, or static WebP header "
+           "within the original dimension limits";
+    return false;
+  }
+  const uint64_t pixels = static_cast<uint64_t>(dimensions->width) *
+                          static_cast<uint64_t>(dimensions->height);
+  constexpr uint64_t kDecodeBytesPerPixel = 16;
+  if (pixels > static_cast<uint64_t>(config.image_decode_max_pixels()) ||
+      pixels > UINT64_MAX / kDecodeBytesPerPixel) {
+    LOG(WARNING) << "Image exceeds original pixel limit";
+    return false;
+  }
+  const uint64_t decode_bytes = pixels * kDecodeBytesPerPixel;
+  const uint64_t total_budget =
+      static_cast<uint64_t>(config.image_decode_total_mib()) * 1024 * 1024;
+  DecodeMemoryReservation reservation(inflight_image_bytes);
+  if (!reservation.acquire(decode_bytes, total_budget)) {
+    LOG(WARNING) << "Image exceeds process-wide in-flight decode budget";
+    return false;
+  }
+  const int32_t channels = preserve_alpha ? 4 : 3;
+  const uint64_t output_bytes = pixels * channels;
+  ImageDecodeBudget local_budget;
+  if (!(budget ? budget : &local_budget)->reserve(output_bytes)) {
+    LOG(WARNING) << "Image exceeds cumulative request decoded image budget";
+    return false;
+  }
+  try {
+    return decode_in_worker(raw_data,
+                            *dimensions,
+                            channels,
+                            config.image_decode_timeout_ms(),
+                            config.image_decode_worker_mib(),
+                            t);
+  } catch (const std::bad_alloc&) {
+    LOG(WARNING) << "Could not allocate image decoder output";
+  } catch (const c10::Error& error) {
+    LOG(WARNING) << "Could not create image decoder output: "
+                 << error.what_without_backtrace();
+  }
+  return false;
 }
 
 bool OpenCVImageEncoder::encode(const torch::Tensor& t, std::string& raw_data) {
