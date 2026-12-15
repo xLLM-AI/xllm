@@ -66,8 +66,7 @@ Scheduler::Scheduler(const Options& options) : options_(options) {
                 << model_type.value_or("") << ").";
       break;
     case ChatTemplateKind::kJinja:
-      chat_template_ = std::make_unique<JinjaChatTemplate>(
-          tokenizer_args_, options_.use_minijinja());
+      chat_template_ = std::make_unique<JinjaChatTemplate>(tokenizer_args_);
       LOG(INFO) << "Selected JinjaChatTemplate (model_type="
                 << model_type.value_or("") << ").";
       break;

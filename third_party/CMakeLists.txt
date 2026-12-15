@@ -1,7 +1,6 @@
 include(cc_library)
 
 add_subdirectory(sentencepiece)
-add_subdirectory(minja)
 
 # Mooncake uses find_path/find_library. Supply the same vcpkg target and
 # headers even when an older system xxHash is installed or cached.

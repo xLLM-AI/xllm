@@ -64,10 +64,12 @@ xllm-service/
 
 ## 4. Quick Start
 #### Installation
+Install Rust and Cargo to build the tokenizer and the MiniJinja renderer.
+
 ```bash
 git clone https://github.com/xLLM-AI/xllm.git
 cd xllm
-git submodule update --init third_party/minja third_party/sentencepiece
+git submodule update --init third_party/sentencepiece
 cd xllm-service
 ```
 #### Compilation

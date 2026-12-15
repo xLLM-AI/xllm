@@ -27,7 +27,6 @@ limitations under the License.
 #include "core/framework/tokenizer/tokenizer_args.h"
 #include "framework/chat_template/deepseek_v32_cpp_template.h"
 #include "framework/chat_template/deepseek_v4_cpp_template.h"
-#include "framework/chat_template/jinja_chat_template.h"
 
 namespace xllm {
 namespace {
@@ -67,14 +66,9 @@ std::unique_ptr<ChatTemplate> ChatTemplateFactory::create(
                  << model_type;
     }
   }
-  if (config.use_minijinja()) {
-    LOG(INFO) << "Using Rust MiniJinja chat template for model_type: "
-              << model_type;
-    return std::make_unique<RustChatTemplate>(tokenizer_args);
-  }
-  LOG(INFO) << "Using Jinja chat template for "
-            << "model_type: " << model_type;
-  return std::make_unique<JinjaChatTemplate>(tokenizer_args);
+  LOG(INFO) << "Using Rust MiniJinja chat template for model_type: "
+            << model_type;
+  return std::make_unique<RustChatTemplate>(tokenizer_args);
 }
 
 }  // namespace xllm

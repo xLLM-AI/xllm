@@ -72,7 +72,6 @@ DECLARE_int32(block_size);
 DECLARE_string(kv_events_config_file);
 
 DECLARE_string(tokenizer_path);
-DECLARE_bool(use_minijinja);
 
 DECLARE_bool(enable_request_trace);
 

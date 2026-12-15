@@ -302,6 +302,7 @@ cc_test(
     anthropic_request_utils_test.cpp
   DEPS
     api_service
+    :rust_chat_template
     GTest::gtest_main
   ENVIRONMENT
     "${_api_json_test_env}"

@@ -13,28 +13,20 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "framework/chat_template/jinja_chat_template.h"
-
 #include <gtest/gtest.h>
 
 #include <ctime>
 #include <future>
-#include <minja/chat-template.hpp>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <utility>
 #include <vector>
+
+#include "framework/chat_template/rust_chat_template.h"
+#include "framework/tokenizer/tokenizer_args.h"
 
 namespace xllm {
 namespace {
-
-class TestableJinjaChatTemplate : public JinjaChatTemplate {
- public:
-  TestableJinjaChatTemplate(const TokenizerArgs& args)
-      : JinjaChatTemplate(args) {}
-
-  using JinjaChatTemplate::apply;
-  using JinjaChatTemplate::needs_polyfills;
-};
 
 // Qwen2.5's published template: supports system messages, tools, tool calls
 // and tool responses natively, and renders tool-call arguments with `tojson`.
@@ -94,324 +86,166 @@ constexpr char kQwen25ChatTemplate[] = R"JINJA({%- if tools %}
 {%- endif %}
 )JINJA";
 
-// What minja::chat_template::apply itself produces for these inputs; the
-// native render must match it byte for byte.
-std::string reference_render(const std::string& template_str,
-                             const std::string& eos_token,
-                             const nlohmann::ordered_json& messages,
-                             const nlohmann::ordered_json& tools,
-                             const nlohmann::ordered_json& kwargs) {
-  minja::chat_template reference(template_str, "", eos_token);
-  minja::chat_template_inputs inputs;
-  inputs.messages = messages;
-  inputs.tools = tools;
-  inputs.add_generation_prompt = true;
-  inputs.extra_context = kwargs;
-  return reference.apply(inputs, minja::chat_template_options());
-}
-
-nlohmann::ordered_json make_weather_tools() {
-  return nlohmann::ordered_json::array(
-      {{{"type", "function"},
-        {"function",
-         {{"name", "get_weather"},
-          {"description", "Get the weather for a city."},
-          {"parameters",
-           {{"type", "object"},
-            {"properties", {{"city", {{"type", "string"}}}}},
-            {"required", {"city"}}}}}}}});
-}
-
-void expect_both_paths_match_minja(const std::string& template_str,
-                                   const ChatMessages& messages,
-                                   const nlohmann::ordered_json& messages_json,
-                                   const std::vector<JsonTool>& tools,
-                                   const nlohmann::ordered_json& tools_json,
-                                   const nlohmann::ordered_json& kwargs,
-                                   bool polyfills) {
-  TokenizerArgs args;
-  args.chat_template(template_str);
-  TestableJinjaChatTemplate chat_template(args);
-  EXPECT_EQ(chat_template.needs_polyfills(messages_json, tools_json),
-            polyfills);
-  const std::string expected =
-      reference_render(template_str, "", messages_json, tools_json, kwargs);
-  const auto typed_result = chat_template.apply(messages, tools, kwargs);
-  ASSERT_TRUE(typed_result.has_value());
-  EXPECT_EQ(*typed_result, expected);
-  const auto json_result =
-      chat_template.apply(messages_json, tools_json, kwargs);
-  ASSERT_TRUE(json_result.has_value());
-  EXPECT_EQ(*json_result, expected);
-}
-
-TEST(JinjaChatTemplate, TypedMessagesMatchMinjaAcrossCapabilities) {
-  const ChatMessages messages = {Message("system", "be brief"),
-                                 Message("user", "hello")};
-  const nlohmann::ordered_json messages_json = {
-      {{"role", "system"}, {"content", "be brief"}},
-      {{"role", "user"}, {"content", "hello"}}};
-  const nlohmann::ordered_json kwargs = {{"mode", "fast"}};
-  const std::vector<JsonTool> no_tools;
-  const nlohmann::ordered_json no_tools_json = nlohmann::ordered_json::array();
-  const std::string native_template =
-      "{% for message in messages %}"
-      "{{ message.role }}:{{ message.content }}|{% endfor %}{{ mode }}";
-  expect_both_paths_match_minja(native_template,
-                                messages,
-                                messages_json,
-                                no_tools,
-                                no_tools_json,
-                                kwargs,
-                                /*polyfills=*/false);
-  const std::string no_system_template =
-      "{% for message in messages %}{% if message.role != 'system' %}"
-      "{{ message.role }}:{{ message.content }}|{% endif %}{% endfor %}"
-      "{{ mode }}";
-  expect_both_paths_match_minja(no_system_template,
-                                messages,
-                                messages_json,
-                                no_tools,
-                                no_tools_json,
-                                kwargs,
-                                /*polyfills=*/true);
-
-  JsonTool weather_tool;
-  weather_tool.function.name = "get_weather";
-  weather_tool.function.description = "Get the weather for a city.";
-  weather_tool.function.parameters = {
-      {"type", "object"},
-      {"properties", {{"city", {{"type", "string"}}}}},
-      {"required", {"city"}}};
-  const std::vector<JsonTool> tools = {weather_tool};
-  for (const std::string& template_str :
-       {native_template, std::string(kQwen25ChatTemplate)}) {
-    expect_both_paths_match_minja(
-        template_str,
-        messages,
-        messages_json,
-        tools,
-        make_weather_tools(),
-        kwargs,
-        /*polyfills=*/template_str == native_template);
-  }
-}
-
-TEST(JinjaChatTemplate, TypedToolCallsAndResponsesMatchMinja) {
-  ChatMessages messages = {Message("user", "weather?"),
-                           Message("assistant", ""),
-                           Message("tool", "18C")};
-  messages[1].tool_calls = Message::ToolCallVec{
-      {"call_1", "function", {"get_weather", R"({"city":"Paris"})"}}};
-  messages[1].reasoning_content = "look up weather";
-  messages[2].tool_call_id = "call_1";
-  const nlohmann::ordered_json messages_json = {
-      {{"role", "user"}, {"content", "weather?"}},
-      {{"role", "assistant"},
-       {"content", ""},
-       {"reasoning_content", "look up weather"},
-       {"tool_calls",
-        {{{"id", "call_1"},
-          {"type", "function"},
-          {"function",
-           {{"name", "get_weather"}, {"arguments", R"({"city":"Paris"})"}}}}}}},
-      {{"role", "tool"}, {"content", "18C"}, {"tool_call_id", "call_1"}}};
-  const std::vector<JsonTool> tools;
-  const nlohmann::ordered_json tools_json = nlohmann::ordered_json::array();
-  const nlohmann::ordered_json kwargs = nlohmann::ordered_json::object();
-  for (const std::string& template_str :
-       {std::string(kQwen25ChatTemplate),
-        std::string("{% for message in messages %}"
-                    "{{ message.role }}:{{ message.content }}|{% endfor %}")}) {
-    expect_both_paths_match_minja(template_str,
-                                  messages,
-                                  messages_json,
-                                  tools,
-                                  tools_json,
-                                  kwargs,
-                                  /*polyfills=*/true);
-  }
-}
-
-TEST(JinjaChatTemplate, EmptyAndNullToolCallsKeepPolyfillSemantics) {
-  const std::string template_str =
-      "{% for message in messages %}{{ message.content }}|{% endfor %}";
-  ChatMessages messages = {Message("assistant", "")};
-  messages[0].tool_calls = Message::ToolCallVec();
-  const nlohmann::ordered_json messages_json = {
-      {{"role", "assistant"},
-       {"content", ""},
-       {"tool_calls", nlohmann::ordered_json::array()}}};
-  const std::vector<JsonTool> tools;
-  const nlohmann::ordered_json tools_json = nlohmann::ordered_json::array();
-  const nlohmann::ordered_json kwargs;
-  expect_both_paths_match_minja(template_str,
-                                messages,
-                                messages_json,
-                                tools,
-                                tools_json,
-                                kwargs,
-                                /*polyfills=*/true);
-
-  TokenizerArgs args;
-  args.chat_template(template_str);
-  TestableJinjaChatTemplate chat_template(args);
-  const nlohmann::ordered_json null_calls = {
-      {{"role", "assistant"}, {"content", ""}, {"tool_calls", nullptr}}};
-  EXPECT_FALSE(chat_template.needs_polyfills(null_calls, tools_json));
-  const auto result = chat_template.apply(null_calls, tools_json, kwargs);
-  ASSERT_TRUE(result.has_value());
-  EXPECT_EQ(*result,
-            reference_render(template_str, "", null_calls, tools_json, kwargs));
-  EXPECT_EQ(*result, "|");
-}
-
-TEST(JinjaChatTemplate, TypedContentAndMultimodalArraysMatchMinja) {
-  const std::string template_str =
-      "{% for message in messages %}{% for part in message.content %}"
-      "{% if part.type == 'text' %}{{ part.text }}"
-      "{% else %}{{ part.type }}:{{ part.image }}:{{ part.image_url }}"
-      "{% endif %}"
-      "{% endfor %}|{% endfor %}";
-  const std::vector<JsonTool> tools;
-  const nlohmann::ordered_json tools_json = nlohmann::ordered_json::array();
-  const nlohmann::ordered_json kwargs = nlohmann::ordered_json::object();
-  const ChatMessages string_messages = {Message("system", "be brief"),
-                                        Message("user", "hello")};
-  const nlohmann::ordered_json string_messages_json = {
-      {{"role", "system"}, {"content", "be brief"}},
-      {{"role", "user"}, {"content", "hello"}}};
-  expect_both_paths_match_minja(template_str,
-                                string_messages,
-                                string_messages_json,
-                                tools,
-                                tools_json,
-                                kwargs,
-                                /*polyfills=*/true);
-
-  const ChatMessages typed_messages = {
-      Message("system", MMContentVec{MMContent("text", std::string("brief"))}),
-      Message("user",
-              MMContentVec{MMContent("text", std::string("hello")),
-                           MMContent("image_url", ImageURL{"unused", {}})}),
-      Message("assistant", MMContentVec{})};
-  const nlohmann::ordered_json typed_messages_json = {
-      {{"role", "system"},
-       {"content", {{{"type", "text"}, {"text", "brief"}}}}},
-      {{"role", "user"},
-       {"content",
-        {{{"type", "text"}, {"text", "hello"}},
-         {{"type", "image"},
-          {"image", "mm place holder"},
-          {"image_url", "mm place holder"}}}}},
-      {{"role", "assistant"}, {"content", nlohmann::ordered_json::array()}}};
-  expect_both_paths_match_minja(template_str,
-                                typed_messages,
-                                typed_messages_json,
-                                tools,
-                                tools_json,
-                                kwargs,
-                                /*polyfills=*/false);
-}
-
-TEST(JinjaChatTemplate, RenderErrorsReturnNulloptForBothInputPaths) {
+TEST(RustChatTemplate, MergesSystemInstructionsOnlyWhenUnsupported) {
   TokenizerArgs args;
   args.chat_template(
-      "{% for message in messages %}{{ message.content }}{% endfor %}"
-      "{% if fail %}{{ raise_exception('request rejected') }}{% endif %}");
-  TestableJinjaChatTemplate chat_template(args);
-  const ChatMessages messages = {Message("user", "hello")};
-  const nlohmann::ordered_json messages_json = {
-      {{"role", "user"}, {"content", "hello"}}};
-  const nlohmann::ordered_json kwargs = {{"fail", true}};
-  const std::vector<JsonTool> tools;
-  const nlohmann::ordered_json tools_json = nlohmann::ordered_json::array();
-  EXPECT_FALSE(chat_template.apply(messages, tools, kwargs).has_value());
-  EXPECT_FALSE(
-      chat_template.apply(messages_json, tools_json, kwargs).has_value());
+      "{% for m in messages %}{% if m.role == 'system' %}"
+      "{{ raise_exception('system unsupported') }}{% endif %}"
+      "{{ m.role }}:{{ m.content }}|{% endfor %}");
+  const RustChatTemplate renderer(args);
+  EXPECT_EQ(renderer.apply({{"system", "be brief"},
+                            {"system", "in French"},
+                            {"user", "hello"},
+                            {"assistant", "salut"}}),
+            "user:be brief\nin French\nhello|assistant:salut|");
+  EXPECT_EQ(renderer.apply({{"user", "hello"}}), "user:hello|");
 }
 
-TEST(JinjaChatTemplate, NativeRenderMatchesMinja) {
-  const nlohmann::ordered_json messages = {
-      {{"role", "system"}, {"content", "You are a helpful assistant."}},
-      {{"role", "user"}, {"content", "hi"}},
-      {{"role", "assistant"}, {"content", "Hello! How can I help?"}},
-      {{"role", "user"}, {"content", "What is the weather in Paris?"}}};
-  const nlohmann::ordered_json kwargs = nlohmann::ordered_json::object();
-
+TEST(RustChatTemplate, RejectsMalformedToolArgumentsInEngine) {
   TokenizerArgs args;
-  args.chat_template(kQwen25ChatTemplate);
-  args.bos_token("");
-  args.eos_token("<|im_end|>");
-  TestableJinjaChatTemplate template_(args);
+  args.chat_template(
+      "{{ messages[0].tool_calls[0].function.arguments | tojson }}");
+  const RustChatTemplate renderer(args);
+  ChatMessages messages = {{"assistant", ""}};
+  messages[0].tool_calls =
+      Message::ToolCallVec{{"id", "function", {"weather", "{bad"}}};
+  EXPECT_FALSE(renderer.apply(messages).has_value());
+  messages[0].tool_calls->front().function.arguments = "[]";
+  EXPECT_FALSE(renderer.apply(messages).has_value());
+}
 
-  // A plain conversation and one carrying tool definitions both render
-  // natively on this template.
-  for (const nlohmann::ordered_json& tools :
-       {nlohmann::ordered_json::array(), make_weather_tools()}) {
-    EXPECT_FALSE(template_.needs_polyfills(messages, tools));
-    auto result = template_.apply(messages, tools, kwargs);
-    ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(result.value(),
-              reference_render(
-                  kQwen25ChatTemplate, "<|im_end|>", messages, tools, kwargs));
+TEST(RustChatTemplate, AdaptsToolsAndParallelHistoryForUserAssistantTemplates) {
+  TokenizerArgs args;
+  args.chat_template(
+      "{% for m in messages if m.role in ['user', 'assistant'] %}"
+      "{{ m.role }}:{{ m.content }}|{% endfor %}");
+  const RustChatTemplate renderer(args);
+  ChatMessages messages = {{"system", "be brief"},
+                           {"user", "weather?"},
+                           {"assistant", "checking"},
+                           {"tool", "18C"},
+                           {"tool", "20C"}};
+  messages[2].tool_calls = Message::ToolCallVec{
+      {"id1", "function", {"weather", R"({"city":"Paris"})"}},
+      {"id2", "function", {"weather", R"({"city":"Rome"})"}}};
+  messages[3].tool_call_id = "id2";
+  messages[4].tool_call_id = "id1";
+  const std::vector<JsonTool> tools = {
+      {"function",
+       JsonFunction("weather", "Get the temperature", {{"type", "object"}})}};
+  const auto prompt = renderer.apply(messages, tools, {});
+  ASSERT_TRUE(prompt.has_value());
+  EXPECT_TRUE(prompt->starts_with("user:be brief\n\nYou can call"));
+  EXPECT_NE(prompt->find("Get the temperature"), std::string::npos);
+  EXPECT_NE(prompt->find("Example tool call syntax:"), std::string::npos);
+  EXPECT_NE(prompt->find("\nweather?|assistant:"), std::string::npos);
+  EXPECT_TRUE(prompt->ends_with(R"(|assistant:{
+  "tool_calls": [
+    {
+      "name": "weather",
+      "arguments": {
+        "city": "Paris"
+      },
+      "id": "id1"
+    },
+    {
+      "name": "weather",
+      "arguments": {
+        "city": "Rome"
+      },
+      "id": "id2"
+    }
+  ],
+  "content": "checking"
+}|user:{
+  "tool_response": {
+    "content": "18C",
+    "tool_call_id": "id2"
   }
+}|user:{
+  "tool_response": {
+    "content": "20C",
+    "tool_call_id": "id1"
+  }
+}|)"));
+  EXPECT_EQ(renderer.apply({{"user", "next"}}), "user:next|");
 }
 
-TEST(JinjaChatTemplate, PolyfilledInputsMatchMinja) {
-  // Qwen2.5 renders tool-call arguments with `tojson`, so minja rewrites
-  // string arguments into objects first; whichever path that takes, the
-  // output must equal minja's own.
-  const nlohmann::ordered_json messages = {
-      {{"role", "system"}, {"content", "You are a helpful assistant."}},
-      {{"role", "user"}, {"content", "What is the weather in Paris?"}},
-      {{"role", "assistant"},
-       {"content", ""},
-       {"tool_calls",
-        {{{"id", "call_1"},
-          {"type", "function"},
-          {"function",
-           {{"name", "get_weather"}, {"arguments", R"({"city":"Paris"})"}}}}}}},
-      {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "18C"}}};
-  const nlohmann::ordered_json tools = make_weather_tools();
-  const nlohmann::ordered_json kwargs = nlohmann::ordered_json::object();
+TEST(RustChatTemplate, AdaptsOnlyUnsupportedToolResponses) {
+  TokenizerArgs args;
+  ChatMessages messages = {
+      {"user", "weather?"}, {"assistant", ""}, {"tool", "18C"}};
+  messages[1].tool_calls = Message::ToolCallVec{
+      {"id1", "function", {"weather", R"({"city":"Paris"})"}}};
+  messages[2].tool_call_id = "id1";
+  args.chat_template(
+      "{% for m in messages if m.role != 'tool' %}{{ m.role }}:{{ m.content }}"
+      "{% for c in m.tool_calls %}{{ c.function.name }}={{ "
+      "c.function.arguments | tojson }}"
+      "{% endfor %}|{% endfor %}");
+  const auto result = RustChatTemplate(args).apply(messages);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(*result,
+            "user:weather?|assistant:weather={\"city\": \"Paris\"}|user:{\n"
+            "  \"tool_response\": {\n    \"content\": \"18C\",\n"
+            "    \"tool_call_id\": \"id1\"\n  }\n}|");
+}
 
+TEST(RustChatTemplate, WrapsPlainTextWithoutReorderingMedia) {
+  TokenizerArgs args;
+  args.chat_template(
+      "{% for m in messages %}{% for p in m.content %}"
+      "{% if p.type == 'text' %}{{ p.text }}"
+      "{% elif p.image and p.image_url %}<image>{% endif %}"
+      "{% endfor %}|{% endfor %}");
+  const RustChatTemplate renderer(args);
+  const MMContentVec parts = {{"text", std::string("before")},
+                              {"image_url", ImageURL{}},
+                              {"text", std::string("after")}};
+  EXPECT_EQ(renderer.apply({{"system", "be brief"},
+                            {"user", parts},
+                            {"assistant", MMContentVec{}}}),
+            "be brief|before<image>after||");
+  EXPECT_EQ(renderer.apply({{"user", "plain"}}), "plain|");
+}
+
+TEST(RustChatTemplate, QwenRendersStructuredCallsAndToolResponsesDirectly) {
   TokenizerArgs args;
   args.chat_template(kQwen25ChatTemplate);
-  args.bos_token("");
-  args.eos_token("<|im_end|>");
-  TestableJinjaChatTemplate template_(args);
-
-  auto result = template_.apply(messages, tools, kwargs);
-  ASSERT_TRUE(result.has_value());
-  EXPECT_EQ(result.value(),
-            reference_render(
-                kQwen25ChatTemplate, "<|im_end|>", messages, tools, kwargs));
+  ChatMessages messages = {{"system", "be brief"},
+                           {"user", "weather?"},
+                           {"assistant", ""},
+                           {"tool", "18C"}};
+  messages[2].tool_calls = Message::ToolCallVec{
+      {"id1", "function", {"weather", R"({"city":"Paris"})"}}};
+  messages[3].tool_call_id = "id1";
+  EXPECT_EQ(RustChatTemplate(args).apply(messages),
+            "<|im_start|>system\nbe brief<|im_end|>\n"
+            "<|im_start|>user\nweather?<|im_end|>\n"
+            "<|im_start|>assistant\n<tool_call>\n"
+            "{\"name\": \"weather\", \"arguments\": {\"city\": \"Paris\"}}\n"
+            "</tool_call><|im_end|>\n<|im_start|>user\n"
+            "<tool_response>\n18C\n</tool_response><|im_end|>\n"
+            "<|im_start|>assistant\n");
 }
 
-TEST(JinjaChatTemplate, NativeRenderDefinesMinjaGlobals) {
-  // bos_token / eos_token, strftime_now and chat_template_kwargs are globals
-  // minja::chat_template::apply installs; the native render must too.
+TEST(RustChatTemplate, DefinesTemplateGlobals) {
   const std::string template_str =
       "{{ bos_token }}"
       "{% for message in messages %}"
       "{{ message['role'] + ': ' + message['content'] }}{{ eos_token }}"
       "{% endfor %}"
       "{{ strftime_now('%Y') }}|{{ mode }}";
-  const nlohmann::ordered_json messages = {
-      {{"role", "system"}, {"content", "be brief"}},
-      {{"role", "user"}, {"content", "hello"}}};
-  const nlohmann::ordered_json tools = nlohmann::ordered_json::array();
+  const ChatMessages messages = {{"system", "be brief"}, {"user", "hello"}};
   const nlohmann::ordered_json kwargs = {{"mode", "fast"}};
 
   TokenizerArgs args;
   args.chat_template(template_str);
   args.bos_token("<s>");
   args.eos_token("</s>");
-  TestableJinjaChatTemplate template_(args);
-  ASSERT_FALSE(template_.needs_polyfills(messages, tools));
+  RustChatTemplate template_(args);
 
-  auto result = template_.apply(messages, tools, kwargs);
+  auto result = template_.apply(messages, {}, kwargs);
   ASSERT_TRUE(result.has_value());
 
   const std::time_t now = std::time(nullptr);
@@ -422,19 +256,13 @@ TEST(JinjaChatTemplate, NativeRenderDefinesMinjaGlobals) {
       std::string("<s>system: be brief</s>user: hello</s>") + year + "|fast");
 }
 
-TEST(JinjaChatTemplate, ConcurrentRendersKeepRequestContextsIndependent) {
+TEST(RustChatTemplate, ConcurrentRendersKeepRequestContextsIndependent) {
   TokenizerArgs args;
   args.chat_template(
       "{{ strftime_now('%Y') }}|{{ mode }}|"
       "{% for message in messages %}{{ message['content'] }}{% endfor %}"
       "|{{ strftime_now('%Y') }}");
-  const TestableJinjaChatTemplate encoder(args);
-  const nlohmann::ordered_json native_messages = {
-      {{"role", "system"}, {"content", "shared"}},
-      {{"role", "user"}, {"content", "request"}}};
-  ASSERT_FALSE(encoder.needs_polyfills(native_messages,
-                                       nlohmann::ordered_json::array()));
-
+  const RustChatTemplate encoder(args);
   constexpr int32_t kWorkerCount = 8;
   constexpr int32_t kRenderCount = 32;
   std::vector<std::future<bool>> renders;
@@ -447,7 +275,7 @@ TEST(JinjaChatTemplate, ConcurrentRendersKeepRequestContextsIndependent) {
       messages.emplace_back("system", "shared");
       messages.emplace_back("user", request);
       for (int32_t iteration = 0; iteration < kRenderCount; ++iteration) {
-        const auto result = encoder.apply(messages, kwargs);
+        const auto result = encoder.apply(messages, {}, kwargs);
         if (!result.has_value()) {
           return false;
         }
@@ -469,7 +297,7 @@ TEST(JinjaChatTemplate, ConcurrentRendersKeepRequestContextsIndependent) {
   }
 }
 
-TEST(JinjaChatTemplate, OpenChatModel) {
+TEST(RustChatTemplate, OpenChatModel) {
   // clang-format off
   const std::string template_str =
       "<s>"
@@ -478,11 +306,11 @@ TEST(JinjaChatTemplate, OpenChatModel) {
       "{% endfor %}"
       "{% if add_generation_prompt %}{{ 'GPT4 Correct Assistant:' }}{% endif %}";
 
-  nlohmann::ordered_json messages = {
-      {{"role", "system"}, {"content", "you are a helpful assistant."}},
-      {{"role", "user"}, {"content", "hi"}},
-      {{"role", "assistant"}, {"content", "what i can do for you?"}},
-      {{"role", "user"}, {"content", "how are you?"}}};
+  const ChatMessages messages = {
+      {"system", "you are a helpful assistant."},
+      {"user", "hi"},
+      {"assistant", "what i can do for you?"},
+      {"user", "how are you?"}};
   const std::string expected =
     "<s>"
     "GPT4 Correct system: you are a helpful assistant.<|end_of_turn|>"
@@ -496,14 +324,14 @@ TEST(JinjaChatTemplate, OpenChatModel) {
   args.chat_template(template_str);
   args.bos_token("");
   args.eos_token("<|end_of_turn|>");
-  TestableJinjaChatTemplate template_(args);
+  RustChatTemplate template_(args);
   auto result = template_.apply(messages);
   ASSERT_TRUE(result.has_value());
 
   EXPECT_EQ(result.value(), expected);
 }
 
-TEST(JinjaChatTemplate, AppliesChatTemplateKwargs) {
+TEST(RustChatTemplate, AppliesChatTemplateKwargs) {
   const std::string template_str =
       "{% if enable_thinking %}<think>{% endif %}"
       "{% for message in messages %}"
@@ -511,23 +339,21 @@ TEST(JinjaChatTemplate, AppliesChatTemplateKwargs) {
       "{% endfor %}"
       "{% if not enable_thinking %}<no_think>{% endif %}";
 
-  nlohmann::ordered_json messages = {
-      {{"role", "user"}, {"content", "describe this image"}}};
+  const ChatMessages messages = {{"user", "describe this image"}};
   nlohmann::ordered_json chat_template_kwargs = {{"enable_thinking", false}};
 
   TokenizerArgs args;
   args.chat_template(template_str);
   args.bos_token("");
   args.eos_token("");
-  TestableJinjaChatTemplate template_(args);
-  const nlohmann::ordered_json tools = nlohmann::json::array();
-  auto result = template_.apply(messages, tools, chat_template_kwargs);
+  RustChatTemplate template_(args);
+  auto result = template_.apply(messages, {}, chat_template_kwargs);
   ASSERT_TRUE(result.has_value());
 
   EXPECT_EQ(result.value(), "user: describe this image<no_think>");
 }
 
-TEST(JinjaChatTemplate, ReportsRenderedGenerationMode) {
+TEST(RustChatTemplate, ReportsRenderedGenerationMode) {
   const std::string template_str =
       "{% if enable_thinking %}<think>{% else %}</think>{% endif %}";
   ChatMessages messages;
@@ -536,7 +362,7 @@ TEST(JinjaChatTemplate, ReportsRenderedGenerationMode) {
   args.chat_template(template_str);
   args.bos_token("");
   args.eos_token("");
-  TestableJinjaChatTemplate template_(args);
+  RustChatTemplate template_(args);
 
   const std::vector<JsonTool> tools;
   auto reasoning = template_.apply_with_generation_mode(
@@ -550,7 +376,7 @@ TEST(JinjaChatTemplate, ReportsRenderedGenerationMode) {
   EXPECT_EQ(chat->generation_mode, ChatTemplateGenerationMode::CHAT);
 
   args.chat_template("assistant:");
-  TestableJinjaChatTemplate unknown_template(args);
+  RustChatTemplate unknown_template(args);
   auto unknown = unknown_template.apply_with_generation_mode(
       messages, tools, nlohmann::ordered_json::object());
   ASSERT_TRUE(unknown.has_value());
@@ -566,7 +392,7 @@ TEST(ChatTemplate, ClassifiesTerminalGenerationMarkers) {
             ChatTemplateGenerationMode::UNKNOWN);
 }
 
-TEST(JinjaChatTemplate, SupportsUndefinedTests) {
+TEST(RustChatTemplate, SupportsUndefinedTests) {
   // Qwen3.8 uses both forms for optional chat-template arguments. Quoted text
   // must remain unchanged while executable Jinja expressions are normalized.
   const std::string template_str =
@@ -577,12 +403,12 @@ TEST(JinjaChatTemplate, SupportsUndefinedTests) {
       "{% if enable_thinking is not undefined %}present"
       "{% else %}missing{% endif %}";
 
-  nlohmann::ordered_json messages = {{{"role", "user"}, {"content", "hello"}}};
+  const ChatMessages messages = {{"user", "hello"}};
   TokenizerArgs args;
   args.chat_template(template_str);
   args.bos_token("");
   args.eos_token("");
-  TestableJinjaChatTemplate template_(args);
+  RustChatTemplate template_(args);
 
   auto default_result = template_.apply(messages);
   ASSERT_TRUE(default_result.has_value());
@@ -590,16 +416,15 @@ TEST(JinjaChatTemplate, SupportsUndefinedTests) {
             "plain text: value is undefined|quoted value is undefined|default|"
             "missing");
 
-  const nlohmann::ordered_json tools = nlohmann::json::array();
   const nlohmann::ordered_json kwargs = {{"enable_thinking", false}};
-  auto configured_result = template_.apply(messages, tools, kwargs);
+  auto configured_result = template_.apply(messages, {}, kwargs);
   ASSERT_TRUE(configured_result.has_value());
   EXPECT_EQ(configured_result.value(),
             "plain text: value is undefined|quoted value is undefined|"
             "configured|present");
 }
 
-TEST(JinjaChatTemplate, PreservesGlmToolResponses) {
+TEST(RustChatTemplate, PreservesGlmToolResponses) {
   const std::string template_str = R"JINJA(
 {%- macro is_list_of_outputs(m) -%}
   {%- if m.content and m.content.0.output is defined -%}1{%- endif -%}
@@ -620,11 +445,8 @@ TEST(JinjaChatTemplate, PreservesGlmToolResponses) {
 )JINJA";
   TokenizerArgs args;
   args.chat_template(template_str);
-  TestableJinjaChatTemplate template_(args);
-  const nlohmann::ordered_json tools = nlohmann::ordered_json::array();
-  const nlohmann::ordered_json string_messages = {
-      {{"role", "tool"}, {"content", "Paris is sunny."}}};
-  EXPECT_FALSE(template_.needs_polyfills(string_messages, tools));
+  RustChatTemplate template_(args);
+  const ChatMessages string_messages = {{"tool", "Paris is sunny."}};
   auto string_result = template_.apply(string_messages);
   ASSERT_TRUE(string_result.has_value());
   EXPECT_EQ(*string_result,
@@ -633,24 +455,29 @@ TEST(JinjaChatTemplate, PreservesGlmToolResponses) {
   const nlohmann::ordered_json list_messages = {
       {{"role", "tool"},
        {"content", {{{"output", "Paris "}}, {{"output", "is sunny."}}}}}};
-  auto list_result = template_.apply(list_messages);
+  MiniJinjaRenderer renderer(template_str, "", "", "");
+  MiniJinjaInputs inputs;
+  inputs.json_messages(list_messages);
+  const auto tools = nlohmann::ordered_json::array();
+  inputs.json("tools", tools);
+  auto list_result = renderer.render(std::move(inputs), {});
   ASSERT_TRUE(list_result.has_value());
   EXPECT_EQ(*list_result, *string_result);
 
   args.chat_template(
       "m.content.0.output is defined|"
       "{{ 'm.content.0.output is defined' }}");
-  TestableJinjaChatTemplate literal_template(args);
+  RustChatTemplate literal_template(args);
   auto literal_result = literal_template.apply(string_messages);
   ASSERT_TRUE(literal_result.has_value());
   EXPECT_EQ(*literal_result,
             "m.content.0.output is defined|m.content.0.output is defined");
 }
 
-TEST(JinjaChatTemplate, PreservesDeferredToolMetadata) {
+TEST(RustChatTemplate, PreservesDeferredToolMetadata) {
   TokenizerArgs args;
   args.chat_template(kQwen25ChatTemplate);
-  TestableJinjaChatTemplate chat_template(args);
+  RustChatTemplate chat_template(args);
   const ChatMessages messages = {Message("user", "hello")};
   JsonTool tool;
   tool.function.name = "search";

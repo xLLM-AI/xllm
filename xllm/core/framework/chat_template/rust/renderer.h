@@ -38,6 +38,7 @@ enum class RustChatKind : uint32_t {
   Arguments,
   Array,
   Object,
+  HistoryArguments,
 };
 
 struct RustChatValue {
@@ -80,4 +81,7 @@ bool rust_chat_render_to(const RustChatRenderer* renderer,
                          RustChatBuffer* error);
 void rust_chat_buffer_free(RustChatBuffer buffer);
 void rust_chat_renderer_free(RustChatRenderer* renderer);
+
+// Implemented by the C++ caller. Keep argument contents out of the log.
+void rust_chat_warn_invalid_arguments(size_t len) noexcept;
 }

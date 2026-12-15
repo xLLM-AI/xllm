@@ -37,7 +37,7 @@ limitations under the License.
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "framework/chat_template/chat_template_factory.h"
-#include "framework/chat_template/jinja_chat_template.h"
+#include "framework/chat_template/rust_chat_template.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request_params.h"
 #include "framework/tokenizer/tokenizer_args.h"
@@ -118,12 +118,12 @@ class DisconnectableCall final : public Call {
   bool disconnected_ = false;
 };
 
-// Jinja chat template stub. The base constructor parses a trivial literal
-// template (no Jinja tags, so it never fails to parse), while apply is
-// overridden to return a fixed prompt or report failure on demand.
-class FakeJinjaChatTemplate final : public JinjaChatTemplate {
+class FakeChatTemplate final : public ChatTemplate {
  public:
-  FakeJinjaChatTemplate() : JinjaChatTemplate(make_template_args()) {}
+  std::optional<std::string> apply(
+      const ChatMessages& messages) const override {
+    return apply(messages, {}, {});
+  }
 
   std::optional<std::string> apply(
       const ChatMessages& /*messages*/,
@@ -138,12 +138,6 @@ class FakeJinjaChatTemplate final : public JinjaChatTemplate {
   void set_succeed(bool succeed) { succeed_ = succeed; }
 
  private:
-  static TokenizerArgs make_template_args() {
-    TokenizerArgs args;
-    args.chat_template("hello");
-    return args;
-  }
-
   bool succeed_ = true;
   std::string rendered_prompt_ = "rendered prompt";
 };
@@ -164,7 +158,7 @@ class VLMRequestFactoryTest : public ::testing::Test {
   std::unique_ptr<VLMRequestFactory> make_factory(int32_t vocab_size = 1000,
                                                   int32_t max_position = 2048) {
     processor_ = std::make_unique<FakeProcessor>();
-    chat_template_ = std::make_unique<FakeJinjaChatTemplate>();
+    chat_template_ = std::make_unique<FakeChatTemplate>();
     tokenizer_ = std::make_unique<FakeTokenizer>(vocab_size);
     model_args_.vocab_size(vocab_size)
         .max_position_embeddings(max_position)
@@ -181,7 +175,7 @@ class VLMRequestFactoryTest : public ::testing::Test {
   }
 
   std::unique_ptr<FakeProcessor> processor_;
-  std::unique_ptr<FakeJinjaChatTemplate> chat_template_;
+  std::unique_ptr<FakeChatTemplate> chat_template_;
   std::unique_ptr<FakeTokenizer> tokenizer_;
   ModelArgs model_args_;
   Options options_;
@@ -957,7 +951,7 @@ class VLMTextBatchTest : public ::testing::Test {
         std::make_unique<MultimodalProcessor<TextPromptProcessor>>(
             model_args_, tokenizer_, args, pad_length),
         8);
-    chat_template_ = std::make_unique<JinjaChatTemplate>(args);
+    chat_template_ = std::make_unique<RustChatTemplate>(args);
     return std::make_unique<VLMRequestFactory>(processor_.get(),
                                                chat_template_.get(),
                                                tokenizer_.get(),

@@ -22,28 +22,11 @@ cc_library (
     chat_template
   HDRS
     chat_template.h
-    template_inputs.h
   SRCS
     chat_template.cpp
-    template_inputs.cpp
   DEPS
     :common
     nlohmann_json::nlohmann_json
-)
-
-cc_library (
-  NAME
-    jinja_chat_template
-  HDRS
-    jinja_chat_template.h
-  SRCS
-    jinja_chat_template.cpp
-  DEPS
-    :chat_template
-    :minja
-    :tokenizer
-    nlohmann_json::nlohmann_json
-    glog::glog
 )
 
 cc_library (
@@ -112,7 +95,6 @@ cc_library (
     :chat_template
     :config
     :glm53_chat_template
-    :jinja_chat_template
     :rust_chat_template
     :deepseek_v32_cpp_template
     :deepseek_v4_cpp_template
@@ -128,7 +110,6 @@ cc_binary(
   SRCS
     chat_template_benchmark.cpp
   DEPS
-    :jinja_chat_template
     :rust_chat_template
     :deepseek_v32_cpp_template
     :deepseek_v4_cpp_template
