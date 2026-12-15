@@ -106,7 +106,7 @@ class VideoRequest(BaseModel):
         return self
 
     def generation_payload(
-        self, model_id: str, job_id: str, index: int, embedding: bytes, tags: list[int]
+        self, model_id: str, job_id: str, index: int, embedding: bytes, tags: list[int], control_id: str | None = None
     ) -> tuple[bytes, dict[str, str]]:
         # Infer-Content-Length counts JSON bytes. Every tensor/media offset is relative to the attachment.
         tensor: dict[str, Any] = {
@@ -120,6 +120,8 @@ class VideoRequest(BaseModel):
                 "prompt_token_tags": {"int64_tensor_param": tags},
             },
         }
+        if control_id:
+            tensor["parameters"]["video_job_id"] = {"string_param": control_id}
         offset = len(embedding)
         sources = []
         for item in self.media_sources:

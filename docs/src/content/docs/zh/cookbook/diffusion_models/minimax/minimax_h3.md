@@ -66,6 +66,11 @@ curl http://127.0.0.1:8001/v1/videos -H 'Content-Type: application/json' \
 网关默认每帧最多 1,032,192 像素（`--max-image-area`），已保存和接收中的 MP4
 共用 1024 MiB（`--result-cache-mib`）。优先淘汰最早提交的已结束任务，活动任务超出预算时生成失败。
 
+逐步进度与步间取消要求驱动和同机网关或控制服务共享可写的 `XLLM_VIDEO_JOB_DIR`，每步增加一次跨卡同步。
+跨主机时在各后端运行 `xllm video-control --host 0.0.0.0 --cert-file "$CERT" --key-file "$KEY"`，
+网关指定 `--control-port 8002`，双方配置相同的 `XLLM_VIDEO_CONTROL_TOKEN`（至少 32 字符）。
+WSS 校验后端主机名和证书链，私有 CA 可在网关启动前设置 `SSL_CERT_FILE`。
+
 设置 `task=fl2va` 或 `ref2va`，并按序传入包含模态和 Base64 数据的 `media_sources`。
 FL2VA 接受一张或两张图像。单尾帧设置 `name=last_image`。Ref2VA 要求视觉输入，
 最多接受九张图、三个视频和三段独立音频，总数不超过十二项。视频参考可设置

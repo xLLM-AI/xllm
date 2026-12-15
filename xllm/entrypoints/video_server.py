@@ -20,9 +20,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import time
 from collections.abc import AsyncIterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -30,12 +32,19 @@ from uuid import uuid4
 
 from aiohttp import ClientResponse, ClientSession, ClientTimeout, web
 from pydantic import ValidationError
+from yarl import URL
 
 from scripts.logger import logger
+from xllm.python.dit.video_progress import VideoProgress, video_progress
 from xllm.python.dit.video_request import VideoRequest, parse_video_header
 
 if TYPE_CHECKING:
     from xllm.python.dit.minimax_h3_conditioning import MiniMaxH3Conditioner
+
+
+@dataclass
+class _RemoteProgress:
+    step: int = -1
 
 
 _DEFAULT_MAX_IMAGE_AREA = 1344 * 768
@@ -58,13 +67,28 @@ class _VideoJob:
     results: list[dict[str, Any]] = field(default_factory=list)
     result_bytes: int = 0
     videos: dict[int, bytes] = field(default_factory=dict)
+    delivered: dict[int, asyncio.Event] = field(default_factory=dict)
     timings: dict[str, float] = field(default_factory=dict)
     work: asyncio.Task[None] | None = None
+    controls: dict[int, VideoProgress | _RemoteProgress | None] = field(default_factory=dict)
+
+    def cancel_candidates(self) -> None:
+        for control in self.controls.values():
+            if isinstance(control, VideoProgress):
+                control.cancel()
 
     def metadata(self) -> dict[str, Any]:
         status = "in_progress" if self.stage in ("encoding", "waiting_for_backend", "generating") else self.stage
-        completed = len(self.results)
-        progress = 100 * completed // self.count
+        stage = self.stage
+        steps = {index: control.step for index, control in self.controls.items() if control}
+        current = [step for step in steps.values() if step >= 0]
+        step = min(current, default=-1)
+        if stage == "generating":
+            if not self.controls:
+                stage = "waiting_for_backend"
+            elif step >= 0:
+                stage = "denoising" if step < self.steps else "decoding"
+        units = len(self.results) * (self.steps + 1) + sum(current)
         return {
             "id": self.id,
             "object": "video",
@@ -76,10 +100,12 @@ class _VideoJob:
             "requested_frames": self.frames,
             "num_inference_steps": self.steps,
             "status": status,
-            "stage": self.stage,
-            "progress": progress,
+            "stage": stage,
+            "denoising_step": step if step >= 0 else None,
+            "progress": 100 * units // (self.count * (self.steps + 1)),
             "num_outputs_per_prompt": self.count,
-            "outputs": self.results,
+            "outputs": sorted(self.results, key=lambda output: output["index"]),
+            "candidate_steps": {str(i): n for i, n in steps.items() if n >= 0},
             "timings": self.timings,
             "error": {"message": self.error} if self.error else None,
         }
@@ -136,17 +162,25 @@ class _VideoService:
         ttl: int,
         max_image_area: int,
         max_result_bytes: int,
+        control_port: int | None,
     ) -> None:
         if capacity < 1 or ttl < 1:
             raise ValueError("Video job capacity and TTL must be positive")
-        if any(not urls for urls in backends.values()):
-            raise ValueError("Each configured video partition requires at least one backend")
+        if control_port is not None and not 1 <= control_port <= 65535:
+            raise ValueError("Video control port must be between 1 and 65535")
+        self._control_port = control_port
+        self._control_token = os.getenv("XLLM_VIDEO_CONTROL_TOKEN")
+        if control_port is not None and (not self._control_token or len(self._control_token) < 32):
+            raise ValueError("Set XLLM_VIDEO_CONTROL_TOKEN to a secret with at least 32 characters")
         self._encoder = encoder
         self._model_id = model_id
         self._backends: dict[str, asyncio.Queue[str]] = {}
+        if any(not urls for urls in backends.values()):
+            raise ValueError("Each configured video partition requires at least one backend")
         for partition, urls in backends.items():
-            available: asyncio.Queue[str] = asyncio.Queue()
-            for url in dict.fromkeys(urls):
+            replicas = dict.fromkeys(urls)
+            available: asyncio.Queue[str] = asyncio.Queue(maxsize=len(replicas))
+            for url in replicas:
                 available.put_nowait(url)
             self._backends[partition] = available
         if max_image_area < 1 or max_result_bytes < 1:
@@ -167,6 +201,24 @@ class _VideoService:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             self._encoder_pool.shutdown(wait=True, cancel_futures=True)
+
+    async def _condition(self, job: _VideoJob, spec: VideoRequest) -> tuple[bytes, list[int]]:
+        started = time.monotonic()
+        async with self._encoder_lock:
+            job.timings["queue_s"] = time.monotonic() - started
+            job.stage = "encoding"
+            encode_start = time.monotonic()
+            output = await asyncio.get_running_loop().run_in_executor(
+                self._encoder_pool,
+                self._encoder.encode,
+                spec.prompt,
+                spec.task,
+                spec.media_sources,
+                *spec.dimensions,
+                spec.frames,
+            )
+            job.timings["conditioning_s"] = time.monotonic() - encode_start
+            return output
 
     def _reserve_result(self, job: _VideoJob, size: int) -> None:
         # Each job owns its stored and in-flight bytes. Removing a job releases both.
@@ -200,43 +252,77 @@ class _VideoService:
 
     async def _generate(self, job: _VideoJob, spec: VideoRequest, available: asyncio.Queue[str]) -> None:
         started = time.monotonic()
-        async with self._encoder_lock:
-            job.timings["queue_s"] = time.monotonic() - started
-            job.stage = "encoding"
-            encode_start = time.monotonic()
-            embedding, tags = await asyncio.get_running_loop().run_in_executor(
-                self._encoder_pool,
-                self._encoder.encode,
-                spec.prompt,
-                spec.task,
-                spec.media_sources,
-                *spec.dimensions,
-                spec.frames,
-            )
-            job.timings["conditioning_s"] = time.monotonic() - encode_start
+        embedding, tags = await self._condition(job, spec)
+        job.stage = "generating"
         for index in range(job.count):
-            job.stage = "waiting_for_backend"
-            ready = time.monotonic()
-            url = await available.get()
+            await self._candidate(job, spec, available, index, embedding, tags)
+        job.timings["total_s"] = time.monotonic() - started
+
+    @asynccontextmanager
+    async def _control(self, url: str) -> AsyncIterator[tuple[str | None, VideoProgress | _RemoteProgress | None]]:
+        if self._control_port is None:
+            control_id = f"video_{uuid4().hex}"
+            with video_progress(control_id, create=True) as control:
+                yield control_id if control else None, control
+            return
+
+        endpoint = URL.build(scheme="wss", host=URL(url).host, port=self._control_port, path="/v1/video/control")
+        async with self._client.ws_connect(
+            endpoint, headers={"Authorization": f"Bearer {self._control_token}"}
+        ) as socket:
+            remote_id = await socket.receive_str()
+            progress = _RemoteProgress()
+
+            async def receive_steps() -> None:
+                async for message in socket:
+                    progress.step = int(message.data)
+
+            reader = asyncio.create_task(receive_steps())
             try:
-                job.timings[f"backend_queue_{index}_s"] = time.monotonic() - ready
-                job.stage = "generating"
+                yield remote_id, progress
+            finally:
+                await socket.close()
+                await reader
+
+    async def _candidate(
+        self,
+        job: _VideoJob,
+        spec: VideoRequest,
+        available: asyncio.Queue[str],
+        index: int,
+        embedding: bytes,
+        tags: list[int],
+    ) -> None:
+        ready = time.monotonic()
+        url = await available.get()
+        try:
+            job.timings[f"backend_queue_{index}_s"] = time.monotonic() - ready
+            async with self._control(url) as (control_id, control):
+                job.controls[index] = control
                 body, headers = await asyncio.to_thread(
-                    spec.generation_payload, job.model, job.id, index, embedding, tags
+                    spec.generation_payload, job.model, job.id, index, embedding, tags, control_id
                 )
                 sent = time.monotonic()
                 async with self._client.post(url, data=body, headers=headers) as response:
                     response.raise_for_status()
                     result = await self._receive_result(response, job, index)
-                job.timings[f"generation_{index}_s"] = time.monotonic() - sent
-                result.update(index=index, seed=spec.seed + index, url=f"/v1/videos/{job.id}/content?index={index}")
-                job.results.append(result)
-            finally:
-                available.put_nowait(url)
-        job.timings["total_s"] = time.monotonic() - started
+                received = time.monotonic()
+                if isinstance(control, VideoProgress):
+                    job.timings.update(control.timings(index, sent, received))
+            job.timings[f"generation_{index}_s"] = received - sent
+            result.update(index=index, seed=spec.seed + index, url=f"/v1/videos/{job.id}/content?index={index}")
+            job.results.append(result)
+            if index in job.delivered:
+                job.delivered[index].set()
+        finally:
+            job.controls.pop(index, None)
+            available.put_nowait(url)
 
     def _finish(self, job: _VideoJob, task: asyncio.Task[None]) -> None:
+        # This is the asynchronous job boundary. Never retry a failed generation.
         job.work = None
+        for event in job.delivered.values():
+            event.set()
         if task.cancelled():
             job.stage = "cancelled"
         elif error := task.exception():
@@ -292,6 +378,7 @@ class _VideoService:
     async def delete(self, request: web.Request) -> web.Response:
         job = self._lookup(request)
         if job.work and job.work.cancel():
+            job.cancel_candidates()
             job.stage = "cancelled"
             return web.json_response(job.metadata())
         del self._jobs[job.id]
@@ -302,12 +389,11 @@ class _VideoService:
         index = request.query.get("index", "0")
         if not index.isdecimal() or len(index) > 2 or int(index) >= job.count:
             raise web.HTTPBadRequest(text="Invalid output index")
-        output_index = int(index)
-        if request.query.get("wait") == "true" and job.work:
-            await asyncio.wait([job.work])
-        if output_index >= len(job.videos):
+        if request.query.get("wait") == "true" and job.work and int(index) not in job.videos:
+            await job.delivered.setdefault(int(index), asyncio.Event()).wait()
+        if int(index) not in job.videos:
             raise web.HTTPConflict(text="Video not available")
-        return web.Response(body=job.videos[output_index], content_type="video/mp4")
+        return web.Response(body=job.videos[int(index)], content_type="video/mp4")
 
 
 def create_app(
@@ -317,6 +403,7 @@ def create_app(
     ref2va_urls: list[str] | None,
     capacity: int,
     ttl: int,
+    control_port: int | None = None,
     *,
     max_image_area: int = _DEFAULT_MAX_IMAGE_AREA,
     max_result_bytes: int = _DEFAULT_RESULT_CACHE_MIB << 20,
@@ -324,7 +411,7 @@ def create_app(
     backends = {"fl2va": fl2va_urls}
     if ref2va_urls:
         backends["ref2va"] = ref2va_urls
-    service = _VideoService(encoder, model_id, backends, capacity, ttl, max_image_area, max_result_bytes)
+    service = _VideoService(encoder, model_id, backends, capacity, ttl, max_image_area, max_result_bytes, control_port)
     app = web.Application(client_max_size=128 * 1024 * 1024)
     app.cleanup_ctx.append(service.lifecycle)
     app.router.add_post("/v1/videos", service.create)
@@ -342,6 +429,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--encoder-device", default="cpu")
     parser.add_argument("--fl2va-url", action="append", help="Repeat for each FL2VA replica on /v1/video/generation")
     parser.add_argument("--ref2va-url", action="append", help="Repeat for each Ref2VA replica on /v1/video/generation")
+    parser.add_argument("--control-port", type=int, help="Video control service port on each backend host")
     parser.add_argument(
         "--max-image-area", type=int, default=_DEFAULT_MAX_IMAGE_AREA, help="Maximum pixels per video frame"
     )
@@ -353,6 +441,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8001)
     args = parser.parse_args(argv)
+    if args.control_port is not None:
+        token = os.getenv("XLLM_VIDEO_CONTROL_TOKEN")
+        if not token or len(token) < 32:
+            parser.error("--control-port requires XLLM_VIDEO_CONTROL_TOKEN with at least 32 characters")
     if min(args.max_jobs, args.result_ttl, args.max_image_area, args.result_cache_mib) < 1:
         parser.error("--max-jobs, --result-ttl, --max-image-area and --result-cache-mib must be positive")
     from xllm.python.dit.minimax_h3_conditioning import MiniMaxH3Conditioner
@@ -366,6 +458,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.ref2va_url,
         args.max_jobs,
         args.result_ttl,
+        args.control_port,
         max_image_area=args.max_image_area,
         max_result_bytes=args.result_cache_mib << 20,
     )

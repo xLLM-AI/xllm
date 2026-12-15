@@ -601,6 +601,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         serve_video(args[1:])
         return
 
+    if args and args[0] == "video-control":
+        from xllm.entrypoints.video_control import main as serve_video_control
+
+        serve_video_control(args[1:])
+        return
+
     if args and args[0] == "serve":
         raise SystemExit(launch_server(args[1:]))
 

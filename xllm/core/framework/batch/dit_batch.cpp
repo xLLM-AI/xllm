@@ -35,6 +35,18 @@ DiTForwardInput DiTBatch::prepare_forward_input() {
 }
 
 void DiTBatch::process_forward_output(const DiTForwardOutput& output) {
+  // The Python driver returns no media when a video job stops between steps.
+  if (output.tensors.empty() && request_vec_.size() == 1) {
+    auto& request = request_vec_.front();
+    const auto& state = request->state();
+    auto prompt =
+        state.input_params().tensor_sources.get_named_tensor("prompt_embed");
+    if (state.request_kind() == DiTRequestKind::kVideo && prompt &&
+        prompt->get().parameters.count("video_job_id")) {
+      request->set_cancel();
+      return;
+    }
+  }
   CHECK(request_vec_.size() == output.tensors.size());
   CHECK(output.audio_tensors.empty() ||
         output.audio_tensors.size() == output.tensors.size());

@@ -70,6 +70,13 @@ The gateway defaults to 1,032,192 pixels per frame (`--max-image-area`) and
 1024 MiB for stored and incoming MP4s (`--result-cache-mib`). It evicts the oldest
 finished jobs first and fails a generation if active jobs need more than the budget.
 
+For step progress and cancellation, share a writable `XLLM_VIDEO_JOB_DIR` between
+the driver and local gateway or control service. This adds one collective per step.
+Across hosts run `xllm video-control --host 0.0.0.0 --cert-file "$CERT" --key-file "$KEY"`
+on each backend and set gateway `--control-port 8002`. Both services need the same
+`XLLM_VIDEO_CONTROL_TOKEN` (at least 32 characters). WSS verifies the backend hostname
+and certificate chain. For a private CA set `SSL_CERT_FILE` before starting the gateway.
+
 Set `task` to `fl2va` or `ref2va` and pass ordered `media_sources` with
 `modality` and Base64 data. FL2VA accepts one or two images. Set
 `name=last_image` for a tail-only keyframe. Ref2VA requires visual input and
