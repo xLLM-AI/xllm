@@ -101,6 +101,19 @@ TEST(RustChatTemplate, MergesSystemInstructionsOnlyWhenUnsupported) {
   EXPECT_EQ(renderer.apply({{"user", "hello"}}), "user:hello|");
 }
 
+TEST(RustChatTemplate, RejectsMalformedToolArgumentsInEngine) {
+  TokenizerArgs args;
+  args.chat_template(
+      "{{ messages[0].tool_calls[0].function.arguments | tojson }}");
+  const RustChatTemplate renderer(args);
+  ChatMessages messages = {{"assistant", ""}};
+  messages[0].tool_calls =
+      Message::ToolCallVec{{"id", "function", {"weather", "{bad"}}};
+  EXPECT_FALSE(renderer.apply(messages).has_value());
+  messages[0].tool_calls->front().function.arguments = "[]";
+  EXPECT_FALSE(renderer.apply(messages).has_value());
+}
+
 TEST(RustChatTemplate, AdaptsToolsAndParallelHistoryForUserAssistantTemplates) {
   TokenizerArgs args;
   args.chat_template(

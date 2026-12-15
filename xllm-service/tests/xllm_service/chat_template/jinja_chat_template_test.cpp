@@ -54,8 +54,23 @@ TEST(JinjaChatTemplate, DefaultRendererPreservesGlmArgumentOrder) {
   EXPECT_EQ(
       renderer.apply(messages, tools, {{"reasoning_effort", "high"}}),
       R"(z=北京;a=2;High{"type": "object", "properties": {"city": "string"}})");
-  messages[0].tool_calls->front().function.arguments = "{";
-  EXPECT_FALSE(renderer.apply(messages, tools).has_value());
+}
+
+TEST(JinjaChatTemplate, PreservesLaterTurnsAfterMalformedToolCalls) {
+  TokenizerArgs args;
+  args.chat_template(
+      "{% for m in messages %}{% for c in m.tool_calls %}"
+      "{{ c.id }}={{ c.function.arguments | tojson }}|{% endfor %}"
+      "{{ m.content }}{% endfor %}");
+  const JinjaChatTemplate renderer(args);
+  ChatMessages messages = {{"assistant", ""}, {"user", "continue"}};
+  messages[0].tool_calls = Message::ToolCallVec{
+      {"bad", "function", {"weather", "{bad"}},
+      {"list", "function", {"weather", "[]"}},
+      {"empty", "function", {"weather", ""}},
+      {"ok", "function", {"weather", R"({"city":"Paris"})"}}};
+  EXPECT_EQ(renderer.apply(messages),
+            R"(bad={}|list={}|empty={}|ok={"city": "Paris"}|continue)");
 }
 
 TEST(JinjaChatTemplate, MiniJinjaPreservesStructuredServiceContent) {
@@ -98,8 +113,29 @@ TEST(JinjaChatTemplate, MiniJinjaDecodesOnlyHistoricalFunctionArguments) {
       R"([{"role":"assistant","content":{"arguments":"literal"},)"
       R"("tool_calls":[{"function":{"arguments":"{\"city\":\"北京\"}"}}]}])");
   EXPECT_EQ(renderer.apply(messages), "北京literal");
+  auto& arguments = messages[0]["tool_calls"][0]["function"]["arguments"];
+  arguments = {{"city", "Paris"}};
+  EXPECT_EQ(renderer.apply(messages), "Parisliteral");
   messages = nlohmann::ordered_json::object();
   EXPECT_FALSE(renderer.apply(messages).has_value());
+}
+
+TEST(JinjaChatTemplate, ReplacesInvalidJsonHistoryArgumentsWithEmptyObjects) {
+  TokenizerArgs args;
+  args.chat_template(
+      "{{ messages[0].tool_calls[0].function.arguments | tojson }}");
+  const JinjaChatTemplate renderer(args);
+  auto messages = nlohmann::ordered_json::parse(R"([
+    {"role":"assistant","tool_calls":[{"function":{"name":"weather"}}]}
+  ])");
+  EXPECT_EQ(renderer.apply(messages), "{}");
+  auto& arguments = messages[0]["tool_calls"][0]["function"]["arguments"];
+  const auto invalid = nlohmann::ordered_json::parse(
+      R"(["{bad", "[]", "42", "true", "null", "", null, 42, false, []])");
+  for (const auto& value : invalid) {
+    arguments = value;
+    EXPECT_EQ(renderer.apply(messages), "{}") << value;
+  }
 }
 
 TEST(JinjaChatTemplate, OpenChatModel) {

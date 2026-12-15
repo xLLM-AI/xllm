@@ -65,9 +65,13 @@ class MiniJinjaInputs final {
           string("tool_call_id", *message.tool_call_id);
         }
         reasoning(message.reasoning_content);
-        tool_calls(message.tool_calls);
+        tool_calls(message.tool_calls, RustChatKind::Arguments);
       } else {
-        tool_calls(message.tool_calls);
+        // Service must be able to replay a conversation even when an
+        // earlier assistant turn contains malformed function arguments.
+        tool_calls(message.tool_calls,
+                   message.role == "assistant" ? RustChatKind::HistoryArguments
+                                               : RustChatKind::Arguments);
         reasoning(message.reasoning_content);
         if (!message.tool_call_id.empty()) {
           string("tool_call_id", message.tool_call_id);
@@ -102,7 +106,8 @@ class MiniJinjaInputs final {
   }
 
   template <typename Calls>
-  void tool_calls(const std::optional<Calls>& calls) {
+  void tool_calls(const std::optional<Calls>& calls,
+                  RustChatKind argument_kind) {
     if (!calls) {
       return;
     }
@@ -111,12 +116,13 @@ class MiniJinjaInputs final {
       string("type", call.type);
       object("function", [&] {
         string("name", call.function.name);
-        arguments(call.function.arguments);
+        arguments(call.function.arguments, argument_kind);
       });
     });
   }
 
-  void arguments(std::string_view text);
+  void arguments(std::string_view text, RustChatKind kind);
+  void history_arguments(const nlohmann::ordered_json& value);
   void boolean(std::string_view key, bool value);
   void add_json(std::string_view key,
                 const nlohmann::ordered_json& value,

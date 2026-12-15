@@ -23,6 +23,11 @@ limitations under the License.
 
 #include "core/util/scope_guard.h"
 
+extern "C" void rust_chat_warn_invalid_arguments(size_t len) noexcept {
+  LOG(WARNING) << "Invalid historical tool arguments (" << len
+               << " bytes), rendering an empty object";
+}
+
 namespace xllm {
 namespace {
 
@@ -88,9 +93,8 @@ void MiniJinjaInputs::boolean(std::string_view key, bool value) {
   fields_.push_back({view(key), {RustChatKind::Bool, {.boolean = value}}});
 }
 
-void MiniJinjaInputs::arguments(std::string_view text) {
-  fields_.push_back(
-      {view("arguments"), {RustChatKind::Arguments, {.text = view(text)}}});
+void MiniJinjaInputs::arguments(std::string_view text, RustChatKind kind) {
+  fields_.push_back({view("arguments"), {kind, {.text = view(text)}}});
 }
 
 void MiniJinjaInputs::json_messages(const nlohmann::ordered_json& messages) {
@@ -98,7 +102,16 @@ void MiniJinjaInputs::json_messages(const nlohmann::ordered_json& messages) {
   // arguments only at the OpenAI tool call path, never in arbitrary schemas.
   static constexpr std::string_view kArgumentPath[] = {
       "tool_calls", "function", "arguments"};
-  add_json("messages", messages, kArgumentPath);
+  array("messages", [&] {
+    for (const auto& message : messages) {
+      const auto role = message.find("role");
+      if (role != message.end() && *role == "assistant") {
+        add_json("", message, kArgumentPath);
+      } else {
+        json("", message);
+      }
+    }
+  });
 }
 
 // Schemas and template kwargs are already dynamic values. Walk them in place
@@ -115,11 +128,14 @@ void MiniJinjaInputs::add_json(
         for (const auto& [name, member] : value.items()) {
           if (argument_path.empty() || argument_path.front() != name) {
             json(name, member);
-          } else if (argument_path.size() == 1 && member.is_string()) {
-            arguments(member.get_ref<const std::string&>());
-          } else {
+          } else if (argument_path.size() > 1) {
             add_json(name, member, argument_path.subspan(1));
+          } else {
+            history_arguments(member);
           }
+        }
+        if (argument_path.size() == 1 && !value.contains("arguments")) {
+          object("arguments", [] {});
         }
       });
       break;
@@ -153,6 +169,20 @@ void MiniJinjaInputs::add_json(
     default:
       fields_.push_back({view(key), {RustChatKind::Null, {}}});
       break;
+  }
+}
+
+void MiniJinjaInputs::history_arguments(const nlohmann::ordered_json& value) {
+  if (value.is_string()) {
+    arguments(value.get_ref<const std::string&>(),
+              RustChatKind::HistoryArguments);
+  } else if (value.is_object()) {
+    json("arguments", value);
+  } else {
+    LOG_IF(WARNING, !value.is_null())
+        << "Historical tool arguments have type " << value.type_name()
+        << ", rendering an empty object";
+    object("arguments", [] {});
   }
 }
 
