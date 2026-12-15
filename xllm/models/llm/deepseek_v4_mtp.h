@@ -392,7 +392,8 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
         fill_empty_dp_rank_graph_metadata_input_params(
             modified_input_params,
             static_cast<int32_t>(group_infos_.size()),
-            /*min_kv_len=*/1);
+            /*min_kv_len=*/1,
+            /*dummy_block_num=*/1);
       } else {
         fill_empty_dp_rank_input_params(modified_input_params);
       }
@@ -431,6 +432,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     group_infos_ = {{DSACacheType::SLIDING_WINDOW, 1, sliding_window},
                     {DSACacheType::TOKEN, 4, kBaseBlockSize},
                     {DSACacheType::TOKEN, 128, kBaseBlockSize}};
+    check_dsa_group_export_alignment(group_infos_);
     caches_info_.assign(static_cast<size_t>(model_args_.n_layers()), {});
     for (int32_t layer_id = 0; layer_id < model_args_.n_layers(); ++layer_id) {
       const int32_t cr = deepseek_v4_normalize_compress_ratio(

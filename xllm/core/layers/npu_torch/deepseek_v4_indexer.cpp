@@ -65,11 +65,29 @@ void write_index_cache(torch::Tensor& index_cache,
   auto flat_index_cache = index_cache.view({-1, head_dim});
   auto flat_scale_cache = scale_cache.view(/*size=*/{-1, 1});
 
-  auto indices = slots.clamp_min(/*min=*/0).reshape(/*shape=*/{-1, 1});
+  // Same fail-safe routing as scatter_by_slot in
+  // deepseek_sparse_attention.cpp: invalid slots (negative padding or
+  // >= cache_rows) go to the reserved padding row 0 instead of being clamped
+  // onto a real row. ScatterNdUpdateV2 dedups duplicate indices, so clamping
+  // to cache_rows - 1 could let an invalid write replace a legal one. Row 0
+  // belongs to BlockManager's reserved padding block and no legal slot targets
+  // it.
+  const int64_t cache_rows = flat_index_cache.size(0);
+  CHECK_GT(cache_rows, 0) << "write_index_cache requires cache rows > 0, cache "
+                          << index_cache.sizes();
+  auto valid_slots = slots.ge(0).logical_and(slots.lt(cache_rows));
+  auto safe_slots = torch::where(valid_slots, slots, torch::zeros_like(slots));
+  auto safe_indices = safe_slots.reshape(/*shape=*/{-1, 1});
+  auto old_index_values = flat_index_cache.index_select(/*dim=*/0, safe_slots);
+  auto safe_index_values = torch::where(
+      valid_slots.unsqueeze(1), quantized_updates, old_index_values);
+  auto old_scale_values = flat_scale_cache.index_select(/*dim=*/0, safe_slots);
+  auto safe_scale_values =
+      torch::where(valid_slots.unsqueeze(1), scale_updates, old_scale_values);
   xllm::kernel::npu::scatter_nd_update(
-      flat_index_cache, indices, quantized_updates);
+      flat_index_cache, safe_indices, safe_index_values);
   xllm::kernel::npu::scatter_nd_update(
-      flat_scale_cache, indices, scale_updates);
+      flat_scale_cache, safe_indices, safe_scale_values);
 }
 
 std::tuple<torch::Tensor, torch::Tensor> dynamic_quant_int8(

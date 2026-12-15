@@ -218,8 +218,25 @@ void scatter_by_slot(torch::Tensor& cache,
   auto value_slice =
       value_2d.slice(/*dim=*/0, /*start=*/0, /*end=*/update_rows);
 
+  // Route invalid slots (negative padding or >= cache_rows) to the reserved
+  // padding row 0 instead of clamping them onto a real row. Clamping to
+  // cache_rows - 1 would alias the last real row, and ScatterNdUpdateV2 dedups
+  // duplicate indices, so the legal write could be lost. Legal slots are
+  // block_id * block_size + offset with block_id >= 1 and never reach row 0,
+  // so the rerouted invalid rows only overwrite row 0 with its own content.
+  // The known producer of out-of-range ids — DSA group/table order
+  // misalignment — is guarded at startup by check_dsa_group_export_alignment.
+  const int64_t cache_rows = cache_2d.size(0);
+  CHECK_GT(cache_rows, 0) << "scatter_by_slot requires cache rows > 0, cache "
+                          << cache.sizes();
+  auto valid_slots = slots_slice.ge(0).logical_and(slots_slice.lt(cache_rows));
+  auto safe_slots =
+      torch::where(valid_slots, slots_slice, torch::zeros_like(slots_slice));
+  auto old_values = cache_2d.index_select(/*dim=*/0, safe_slots);
+  auto safe_values =
+      torch::where(valid_slots.unsqueeze(1), value_slice, old_values);
   xllm::kernel::npu::scatter_nd_update(
-      cache_2d, slots_slice.reshape(/*shape=*/{-1, 1}), value_slice);
+      cache_2d, safe_slots.reshape(/*shape=*/{-1, 1}), safe_values);
 }
 
 // Pack prefill TND KV [total_tokens, n, d] into temporary PA_ND blocks

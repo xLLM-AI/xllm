@@ -380,12 +380,24 @@ inline void build_deepseek_v4_cache_config(
 
   register_group(
       /*type=*/DSACacheType::SLIDING_WINDOW, /*ratio=*/1, sliding_window);
-  for (const int32_t ratio : compress_ratios) {
-    const int32_t cr = deepseek_v4_normalize_compress_ratio(ratio);
-    if (cr == 4 || cr == 128) {
+  // Register TOKEN groups in the fixed kMultiBlockExportOrder (C4 before
+  // C128), not config first-seen order. DeepSeek-V4-Pro lists 128 before 4, so
+  // first-seen order would build [SWA, C128, C4] and the index pairing in the
+  // metadata builders would feed the C128 group the C4 block table.
+  auto has_compress_ratio = [&compress_ratios](int32_t want) {
+    for (const int32_t ratio : compress_ratios) {
+      if (deepseek_v4_normalize_compress_ratio(ratio) == want) {
+        return true;
+      }
+    }
+    return false;
+  };
+  for (const int32_t cr : {4, 128}) {
+    if (has_compress_ratio(cr)) {
       register_group(DSACacheType::TOKEN, cr, base_block_size);
     }
   }
+  check_dsa_group_export_alignment(group_infos);
 
   caches_info.resize(model_args.n_layers());
   for (int32_t layer_id = 0; layer_id < model_args.n_layers(); ++layer_id) {
@@ -488,9 +500,11 @@ inline void normalize_graph_metadata_input_params(ModelParams& params) {
   params.meta.actual_num_sequences = static_cast<int32_t>(actual_metadata_rows);
 }
 
-inline void fill_empty_dp_rank_graph_metadata_input_params(ModelParams& params,
-                                                           int32_t group_count,
-                                                           int32_t min_kv_len) {
+inline void fill_empty_dp_rank_graph_metadata_input_params(
+    ModelParams& params,
+    int32_t group_count,
+    int32_t min_kv_len,
+    int32_t dummy_block_num) {
   params.attn_metadata = nullptr;
   const int64_t metadata_batch_size =
       std::max<int64_t>(params.meta.num_sequences, 1);
@@ -505,7 +519,8 @@ inline void fill_empty_dp_rank_graph_metadata_input_params(ModelParams& params,
   if (has_full_multi_block_tables) {
     for (const auto& block_table : params.multi_block_tables) {
       if (!block_table.defined() || block_table.dim() != 2 ||
-          block_table.size(0) < metadata_batch_size) {
+          block_table.size(0) < metadata_batch_size ||
+          block_table.size(1) < dummy_block_num) {
         has_full_multi_block_tables = false;
         break;
       }
@@ -523,7 +538,7 @@ inline void fill_empty_dp_rank_graph_metadata_input_params(ModelParams& params,
   params.multi_block_tables.reserve(group_count);
   for (int32_t manager_id = 0; manager_id < group_count; ++manager_id) {
     params.multi_block_tables.emplace_back(
-        torch::zeros({metadata_batch_size, 1}, cpu_int_options));
+        torch::zeros({metadata_batch_size, dummy_block_num}, cpu_int_options));
   }
 }
 
@@ -722,11 +737,13 @@ class DeepseekV4ModelImpl
       // would capture a too-small packed metadata buffer and later replay can
       // exceed that persistent capacity when another DP shard has real tokens.
       if (modified_input_params.meta.num_sequences > 0) {
+        const int32_t dummy_kv_len = static_cast<int32_t>(
+            std::max<int64_t>({index_topk_, sliding_window_, 1}));
         fill_empty_dp_rank_graph_metadata_input_params(
             modified_input_params,
             static_cast<int32_t>(group_infos_.size()),
-            static_cast<int32_t>(
-                std::max<int64_t>({index_topk_, sliding_window_, 1})));
+            dummy_kv_len,
+            dsa_dummy_block_num(dummy_kv_len));
       } else {
         fill_empty_dp_rank_input_params(modified_input_params);
       }
@@ -1186,6 +1203,24 @@ class DeepseekV4ModelImpl
     return attn_metadata;
   }
 
+  // Dummy sequences need a block table wide enough for every group: DSA
+  // kernels resolve kv blocks through block_table[seq][block_idx], and groups
+  // carry different block sizes — SWA registers with block_size = window_size,
+  // which can be smaller than the KV base block size. Divide by the smallest
+  // group block size so every dummy table covers ceil(dummy_kv_len /
+  // block_size). A too-narrow table with a padded kv length reads past its end
+  // and raises an AICore MTE fault.
+  int32_t dsa_dummy_block_num(int32_t dummy_kv_len) const {
+    int32_t min_block_size =
+        static_cast<int32_t>(KVCacheConfig::get_instance().block_size());
+    for (const DSAGroupInfo& group : group_infos_) {
+      min_block_size =
+          std::min<int32_t>(min_block_size, std::max(group.block_size, 1));
+    }
+    return std::max<int32_t>(
+        (dummy_kv_len + min_block_size - 1) / min_block_size, 1);
+  }
+
   void fill_empty_dp_rank_input_params(
       ModelParams& params,
       const std::vector<KVCache>* kv_caches = nullptr) const {
@@ -1204,6 +1239,8 @@ class DeepseekV4ModelImpl
     // dummy kv length so it can hold the configured sparse top-k and window.
     const int32_t dummy_kv_len = static_cast<int32_t>(
         std::max<int64_t>({index_topk_, sliding_window_, 1}));
+    // Block tables must cover the padded dummy kv length, not one row.
+    const int32_t dummy_block_num = dsa_dummy_block_num(dummy_kv_len);
     params.meta.num_sequences = 1;
     params.meta.actual_num_sequences = 1;
     params.meta.kv_max_seq_len =
@@ -1227,7 +1264,7 @@ class DeepseekV4ModelImpl
     params.attention.device.new_cache_slots =
         torch::tensor({0}, cpu_int_options);
     params.attention.device.block_tables =
-        torch::zeros({1, 1}, cpu_int_options);
+        torch::zeros({1, dummy_block_num}, cpu_int_options);
 
     if (!params.multi_block_tables.empty()) {
       return;
@@ -1241,7 +1278,9 @@ class DeepseekV4ModelImpl
         block_num = empty_dp_rank_cache_blocks_for_group(manager_id,
                                                          kv_caches->front());
       }
-      block_num = std::max<int64_t>(block_num, 1);
+      // Without live kv caches fall back to the dummy padding width, never a
+      // 1-wide table (see dummy_block_num above).
+      block_num = std::max<int64_t>(block_num, dummy_block_num);
       params.multi_block_tables.emplace_back(
           torch::zeros({1, block_num}, cpu_int_options));
     }

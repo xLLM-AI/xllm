@@ -15,9 +15,13 @@ limitations under the License.
 
 #pragma once
 
+#include <glog/logging.h>
 #include <torch/types.h>
 
+#include <algorithm>
 #include <vector>
+
+#include "core/kv_cache/block/block.h"
 
 namespace xllm {
 
@@ -41,6 +45,55 @@ struct DSAGroupInfo {
   int32_t ratio;
   int32_t block_size;
 };
+
+// DSA group registration order must match the worker-side multi_block_tables
+// export order (kMultiBlockExportOrder, with absent groups skipped): sliding
+// window first, then token groups C4 before C128. The metadata builders pair
+// tables[m] with group_infos[m] by index, so any other order silently feeds
+// every group the wrong pool's block ids. DeepSeek-V4-Pro lists compress_ratios
+// 128-first, and the old first-seen order built [SWA, C128, C4], making the
+// C128 group read the C4 block table. Fail at startup instead of corrupting
+// the caches at runtime.
+inline void check_dsa_group_export_alignment(
+    const std::vector<DSAGroupInfo>& group_infos) {
+  auto group_block_type = [](const DSAGroupInfo& group,
+                             BlockType* out) -> bool {
+    if (group.type == DSACacheType::SLIDING_WINDOW) {
+      *out = BlockType::SWA;
+      return true;
+    }
+    if (group.type == DSACacheType::TOKEN) {
+      *out = group.ratio == 4 ? BlockType::C4 : BlockType::C128;
+      return true;
+    }
+    return false;  // SEQUENCE groups have no export-order slot.
+  };
+  std::vector<BlockType> registered;
+  registered.reserve(group_infos.size());
+  for (const DSAGroupInfo& group : group_infos) {
+    BlockType block_type;
+    CHECK(group_block_type(group, &block_type))
+        << "deepseek_v4 group with type " << static_cast<int32_t>(group.type)
+        << " has no slot in kMultiBlockExportOrder";
+    registered.push_back(block_type);
+  }
+  std::vector<BlockType> expected;
+  expected.reserve(registered.size());
+  for (const BlockType block_type : kMultiBlockExportOrder) {
+    if (std::find(registered.begin(), registered.end(), block_type) !=
+        registered.end()) {
+      expected.push_back(block_type);
+    }
+  }
+  CHECK_EQ(registered.size(), expected.size());
+  for (size_t i = 0; i < registered.size(); ++i) {
+    CHECK_EQ(static_cast<int32_t>(registered[i]),
+             static_cast<int32_t>(expected[i]))
+        << "DSA group registration order does not match the fixed "
+        << "multi_block_tables export order (kMultiBlockExportOrder); group "
+        << i << " would read the wrong pool's block table.";
+  }
+}
 
 namespace layer {
 
