@@ -124,8 +124,9 @@ DEFINE_int32(block_size,
 
 DEFINE_string(tokenizer_path, "", "tokenizer config path.");
 DEFINE_bool(use_minijinja,
-            false,
-            "Use Rust MiniJinja for Jinja chat templates.");
+            true,
+            "Render Jinja chat templates with Rust MiniJinja. Set to false "
+            "to use minja.");
 
 DEFINE_string(
     kv_events_config_file,

@@ -53,7 +53,7 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | `audio_max_upload_file_mb` | `int32` | `25` | Maximum speech-to-text audio upload size in MiB. Must be positive. |
 | `audio_max_decode_duration_s` | `int32` | `600` | Maximum decoded speech-to-text audio duration in seconds. `0` disables the limit. |
 | `use_cpp_chat_template` | `bool` | `true` | Use native C++ chat templates for DeepSeek V3.2, V4, V4.1, GLM-5.3 and GLM-5.3-Flash. For the shared `glm_moe_dsa` type, xLLM detects GLM-5.3 from the checkpoint template. Set to `false` to render the supplied Jinja template. |
-| `use_minijinja` | `bool` | `false` | Use Rust MiniJinja for Jinja chat templates. Native C++ templates take precedence when enabled. Set `use_cpp_chat_template=false` to use a model-provided Jinja template on these models. |
+| `use_minijinja` | `bool` | `true` | Render Jinja chat templates with Rust MiniJinja. Set to `false` to use minja. Native C++ templates take precedence when enabled. Set `use_cpp_chat_template=false` to use the model-provided Jinja template instead. |
 
 ## LoadConfig
 

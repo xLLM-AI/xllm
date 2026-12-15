@@ -13,11 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "jinja_chat_template.h"
+#include "chat_template/jinja_chat_template.h"
 
 #include <glog/logging.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <optional>
@@ -84,107 +85,45 @@ void append_present_paths(const nlohmann::ordered_json& value,
   }
 }
 
-bool get_str_field(const nlohmann::ordered_json& json,
-                   const char* key,
-                   std::string* value) {
-  if (!json.contains(key) || !json[key].is_string()) {
-    return false;
-  }
-  *value = json[key].get<std::string>();
-  return true;
-}
-
-std::vector<std::string> thinking_texts(
-    const nlohmann::ordered_json& messages) {
-  std::vector<std::string> texts;
+bool has_all_thinking(const std::string& prompt, const ChatMessages& messages) {
   for (const auto& message : messages) {
-    if (!message.contains("content") || !message["content"].is_array()) {
+    const auto* parts = std::get_if<Message::MMContentVec>(&message.content);
+    if (!parts) {
       continue;
     }
-    for (const auto& item : message["content"]) {
-      std::string type;
-      std::string thinking;
-      if (get_str_field(item, "type", &type) && type == "thinking" &&
-          get_str_field(item, "thinking", &thinking) && !thinking.empty()) {
-        texts.emplace_back(std::move(thinking));
+    for (const auto& part : *parts) {
+      if (part.type == "thinking" &&
+          prompt.find(part.thinking) == std::string::npos) {
+        return false;
       }
-    }
-  }
-  return texts;
-}
-
-bool has_all_thinking(const std::string& prompt,
-                      const nlohmann::ordered_json& messages) {
-  for (const auto& thinking : thinking_texts(messages)) {
-    if (prompt.find(thinking) == std::string::npos) {
-      return false;
     }
   }
   return true;
 }
 
-std::string join_parts(const std::vector<std::string>& parts) {
-  std::string text;
-  for (const auto& part : parts) {
-    if (part.empty()) {
+ChatMessages with_thinking_fallback(ChatMessages messages) {
+  for (auto& message : messages) {
+    const auto* parts = std::get_if<Message::MMContentVec>(&message.content);
+    if (!parts || std::ranges::none_of(*parts, [](const auto& part) {
+          return part.type == "thinking";
+        })) {
       continue;
     }
-    if (!text.empty()) {
-      text += '\n';
-    }
-    text += part;
-  }
-  return text;
-}
-
-std::string prompt_content(const nlohmann::ordered_json& content) {
-  std::vector<std::string> parts;
-  for (const auto& item : content) {
-    std::string type;
-    if (!get_str_field(item, "type", &type)) {
-      continue;
-    }
-    if (type == "thinking") {
-      std::string thinking;
-      if (get_str_field(item, "thinking", &thinking) && !thinking.empty()) {
-        parts.emplace_back("<think>" + thinking + "</think>");
-      }
-    } else if (type == "text") {
-      std::string text;
-      if (get_str_field(item, "text", &text) && !text.empty()) {
-        parts.emplace_back(std::move(text));
+    std::string text;
+    for (const auto& part : *parts) {
+      if (part.type == "thinking" && !part.thinking.empty()) {
+        text += "<think>" + part.thinking + "</think>\n";
+      } else if (part.type == "text" && !part.text.empty()) {
+        text += part.text;
+        text += '\n';
       }
     }
-  }
-  return join_parts(parts);
-}
-
-bool has_thinking_block(const nlohmann::ordered_json& content) {
-  for (const auto& item : content) {
-    std::string type;
-    if (get_str_field(item, "type", &type) && type == "thinking") {
-      return true;
-    }
-  }
-  return false;
-}
-
-nlohmann::ordered_json with_thinking_fallback(
-    const nlohmann::ordered_json& messages) {
-  auto fallback = messages;
-  for (auto& message : fallback) {
-    if (!message.contains("content") || !message["content"].is_array()) {
-      continue;
-    }
-    if (!has_thinking_block(message["content"])) {
-      continue;
-    }
-    auto text = prompt_content(message["content"]);
     if (!text.empty()) {
-      message["content"] = std::move(text);
+      text.pop_back();
+      message.content = std::move(text);
     }
   }
-  return fallback;
+  return messages;
 }
 
 void replace_undefined_tests(std::string& block) {
@@ -639,6 +578,25 @@ std::optional<std::string> JinjaChatTemplate::apply(
     const ChatMessages& messages,
     const std::vector<xllm_service::JsonTool>& json_tools,
     const nlohmann::ordered_json& chat_template_kwargs) const {
+  auto prompt = render_messages(messages, json_tools, chat_template_kwargs);
+  if (!prompt || has_all_thinking(*prompt, messages)) {
+    return prompt;
+  }
+
+  // Some templates only render string content. Preserve the thinking blocks
+  // they skipped, without flattening messages for templates that support them.
+  auto fallback_prompt = render_messages(
+      with_thinking_fallback(messages), json_tools, chat_template_kwargs);
+  if (fallback_prompt) {
+    return fallback_prompt;
+  }
+  return prompt;
+}
+
+std::optional<std::string> JinjaChatTemplate::render_messages(
+    const ChatMessages& messages,
+    const std::vector<JsonTool>& json_tools,
+    const nlohmann::ordered_json& chat_template_kwargs) const {
   if (rust_renderer_) {
     xllm::MiniJinjaInputs inputs;
     inputs.project(messages, json_tools, [&](const Message::MMContent& part) {
@@ -726,19 +684,7 @@ std::optional<std::string> JinjaChatTemplate::apply(
     tool_json["function"] = function_json;
     tools_json.push_back(tool_json);
   }
-  // apply the template
-  auto prompt = apply(messages_json, tools_json, chat_template_kwargs);
-  if (!prompt.has_value() || has_all_thinking(prompt.value(), messages_json)) {
-    return prompt;
-  }
-
-  auto fallback_messages = with_thinking_fallback(messages_json);
-  auto fallback_prompt =
-      apply(fallback_messages, tools_json, chat_template_kwargs);
-  if (fallback_prompt.has_value()) {
-    return fallback_prompt;
-  }
-  return prompt;
+  return apply(messages_json, tools_json, chat_template_kwargs);
 }
 
 std::optional<std::string> JinjaChatTemplate::apply(

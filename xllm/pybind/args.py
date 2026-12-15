@@ -236,9 +236,10 @@ class ArgumentParser:
             "--use_minijinja",
             nargs="?",
             const=True,
-            default=False,
+            default=True,
             type=_str_to_bool,
-            help="Render Jinja templates with Rust MiniJinja. Native C++ templates take precedence.",
+            help="Render Jinja templates with Rust MiniJinja. Set to false to use minja. "
+            "Enabled native C++ templates take precedence.",
         )
         self.parser.add_argument(
             "--disable_log_stats",

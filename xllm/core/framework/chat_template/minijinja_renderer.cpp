@@ -57,7 +57,10 @@ MiniJinjaRenderer::MiniJinjaRenderer(const std::string& source,
     : bos_token_(std::move(bos_token)),
       eos_token_(std::move(eos_token)),
       pad_token_(std::move(pad_token)) {
-  CHECK(!source.empty()) << "MiniJinja requires a model chat template";
+  // Completion and embedding models can start without a chat template.
+  if (source.empty()) {
+    return;
+  }
   RustChatBuffer error{};
   renderer_.reset(rust_chat_compile(source.data(), source.size(), &error));
   CHECK(renderer_) << "Failed to compile MiniJinja chat template: "
@@ -143,6 +146,10 @@ void MiniJinjaInputs::add_json(
 std::optional<std::string> MiniJinjaRenderer::render(
     MiniJinjaInputs inputs,
     const nlohmann::ordered_json& kwargs) const {
+  if (!renderer_) {
+    LOG(ERROR) << "MiniJinja requires a model chat template";
+    return std::nullopt;
+  }
   if (!kwargs.is_null() && !kwargs.is_object()) {
     LOG(ERROR) << "chat_template_kwargs must be a JSON object";
     return std::nullopt;

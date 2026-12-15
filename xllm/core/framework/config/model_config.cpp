@@ -125,9 +125,9 @@ DEFINE_bool(use_cpp_chat_template,
             "Set to false to fallback to Jinja for debugging.");
 
 DEFINE_bool(use_minijinja,
-            false,
-            "Render Jinja chat templates with Rust MiniJinja. Native C++ "
-            "templates still take precedence when enabled.");
+            true,
+            "Render Jinja chat templates with Rust MiniJinja. Set to false "
+            "to use minja. Enabled native C++ templates take precedence.");
 
 namespace xllm {
 namespace {

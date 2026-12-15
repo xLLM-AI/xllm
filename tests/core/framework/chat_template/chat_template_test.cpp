@@ -35,7 +35,9 @@ namespace {
 
 class ScopedChatTemplateConfig final {
  public:
-  explicit ScopedChatTemplateConfig(bool enabled, bool use_minijinja = false)
+  explicit ScopedChatTemplateConfig(
+      bool enabled,
+      bool use_minijinja = ModelConfig().use_minijinja())
       : old_value_(ModelConfig::get_instance().use_cpp_chat_template()),
         old_minijinja_(ModelConfig::get_instance().use_minijinja()) {
     ModelConfig::get_instance().use_minijinja(use_minijinja);
@@ -52,30 +54,18 @@ class ScopedChatTemplateConfig final {
   bool old_minijinja_;
 };
 
-TEST(ChatTemplateFactory, DeepseekV32FallsBackToJinjaWhenFlagDisabled) {
+TEST(ChatTemplateFactory, DeepseekUsesMiniJinjaWhenNativeDisabled) {
   ScopedChatTemplateConfig scoped_flag(/*enabled=*/false);
   TokenizerArgs args;
-
-  std::unique_ptr<ChatTemplate> impl =
-      ChatTemplateFactory::create(args, /*model_type=*/"deepseek_v32");
-
-  ASSERT_TRUE(impl != nullptr);
-  EXPECT_NE(dynamic_cast<JinjaChatTemplate*>(impl.get()), nullptr);
-  EXPECT_EQ(dynamic_cast<DeepseekV32CppTemplate*>(impl.get()), nullptr);
-  EXPECT_EQ(dynamic_cast<DeepseekV4CppTemplate*>(impl.get()), nullptr);
-}
-
-TEST(ChatTemplateFactory, DeepseekV4FallsBackToJinjaWhenFlagDisabled) {
-  ScopedChatTemplateConfig scoped_flag(/*enabled=*/false);
-  TokenizerArgs args;
-
-  std::unique_ptr<ChatTemplate> impl =
-      ChatTemplateFactory::create(args, /*model_type=*/"deepseek_v4");
-
-  ASSERT_TRUE(impl != nullptr);
-  EXPECT_NE(dynamic_cast<JinjaChatTemplate*>(impl.get()), nullptr);
-  EXPECT_EQ(dynamic_cast<DeepseekV32CppTemplate*>(impl.get()), nullptr);
-  EXPECT_EQ(dynamic_cast<DeepseekV4CppTemplate*>(impl.get()), nullptr);
+  args.chat_template("{{ messages[0].content }}");
+  for (const char* model_type :
+       {"deepseek_v32", "deepseek_v4", "deepseek_v41"}) {
+    const auto impl = ChatTemplateFactory::create(args, model_type);
+    const auto prompt = impl->render_prompt({{"user", "hello"}}, {}, {});
+    ASSERT_TRUE(prompt.has_value());
+    EXPECT_EQ(prompt->text(), "hello");
+    EXPECT_TRUE(prompt->has_validated_utf8());
+  }
 }
 
 TEST(ChatTemplateFactory, DeepseekV4UsesCppTemplateWhenFlagEnabled) {
@@ -91,18 +81,24 @@ TEST(ChatTemplateFactory, DeepseekV4UsesCppTemplateWhenFlagEnabled) {
   EXPECT_NE(dynamic_cast<DeepseekV4CppTemplate*>(impl.get()), nullptr);
 }
 
-TEST(ChatTemplateFactory, NonDeepseekModelUsesJinjaWhenFlagEnabled) {
-  ScopedChatTemplateConfig scoped_flag(/*enabled=*/true);
+TEST(ChatTemplateFactory, UsesMiniJinjaByDefaultForModelTemplates) {
+  ModelConfig config;
+  config.from_flags();
+  config.normalize_cpp_chat_template("qwen3");
+  ScopedChatTemplateConfig scoped_flag(config.use_cpp_chat_template(),
+                                       config.use_minijinja());
   TokenizerArgs args;
+  args.chat_template(
+      "{% generation %}{{ messages[0].content }}{% endgeneration %}");
 
-  ModelConfig::get_instance().use_cpp_chat_template(false);
-  std::unique_ptr<ChatTemplate> impl =
-      ChatTemplateFactory::create(args, /*model_type=*/"qwen3");
+  const auto impl = ChatTemplateFactory::create(args, "qwen3");
+  EXPECT_EQ(impl->apply({{"user", "hello"}}), "hello");
+}
 
-  ASSERT_TRUE(impl != nullptr);
-  EXPECT_NE(dynamic_cast<JinjaChatTemplate*>(impl.get()), nullptr);
-  EXPECT_EQ(dynamic_cast<DeepseekV32CppTemplate*>(impl.get()), nullptr);
-  EXPECT_EQ(dynamic_cast<DeepseekV4CppTemplate*>(impl.get()), nullptr);
+TEST(ChatTemplateFactory, MissingTemplateOnlyFailsChatRendering) {
+  ScopedChatTemplateConfig scoped_flag(/*enabled=*/false);
+  const auto impl = ChatTemplateFactory::create(TokenizerArgs{}, "qwen3");
+  EXPECT_FALSE(impl->apply({{"user", "hello"}}).has_value());
 }
 
 TEST(ChatTemplateFactory, Glm53SelectsNativeForTheCheckpointTemplate) {

@@ -449,7 +449,7 @@ PYBIND11_MODULE(xllm_export, m) {
       },
       py::arg("use_cpp_chat_template"),
       py::arg("model_type"),
-      py::arg("use_minijinja") = false);
+      py::arg("use_minijinja") = true);
 }
 
 }  // namespace xllm

@@ -107,7 +107,7 @@ class ModelConfig final {
 
   PROPERTY(bool, use_cpp_chat_template) = true;
 
-  PROPERTY(bool, use_minijinja) = false;
+  PROPERTY(bool, use_minijinja) = true;
 
   PROPERTY(int32_t, audio_max_upload_file_mb) = 25;
 

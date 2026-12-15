@@ -34,14 +34,14 @@ TEST(JinjaChatTemplate, EncodeAddsSpecialTokensViaBase) {
   EXPECT_TRUE(tmpl->encode_add_special_tokens());
 }
 
-TEST(JinjaChatTemplate, MiniJinjaPreservesGlmArgumentOrder) {
+TEST(JinjaChatTemplate, DefaultRendererPreservesGlmArgumentOrder) {
   TokenizerArgs args;
   args.chat_template(
       "{% for k,v in messages[0].tool_calls[0].function.arguments.items() %}"
       "{{ k }}={{ v }};{% endfor %}"
       "{% generation %}{{ reasoning_effort | capitalize }}{% endgeneration %}"
       "{{ tools[0].function.parameters | tojson }}");
-  const JinjaChatTemplate renderer(args, /*use_minijinja=*/true);
+  const JinjaChatTemplate renderer(args);
   ChatMessages messages = {{"assistant", ""}};
   messages[0].tool_calls = Message::ToolCallVec{
       {"id1", "function", {"weather", R"({"z":"北京","a":2})"}}};
@@ -544,41 +544,32 @@ TEST(JinjaChatTemplate, PreservesUnderscoreBindingDuringPresenceTracking) {
 }
 
 TEST(JinjaChatTemplate, SupportsNestedBracesBeforeUndefinedTest) {
-  const std::string template_str = "{{ {\"a\": {}} or opt is undefined }}";
-
   TokenizerArgs args;
-  args.chat_template(template_str);
-  args.bos_token("");
-  args.eos_token("");
-  JinjaChatTemplate template_(args);
+  args.chat_template(R"({{ {"a": {}} or opt is undefined }})");
+  auto messages = nlohmann::ordered_json::array();
 
-  nlohmann::ordered_json messages = nlohmann::json::array();
-  const nlohmann::ordered_json tools = nlohmann::json::array();
-  const nlohmann::ordered_json kwargs = nlohmann::json::object();
-
-  auto result = template_.apply(messages, tools, kwargs);
-  ASSERT_TRUE(result.has_value());
-  EXPECT_EQ(result.value(), "{'a': {}}");
+  // Unfiltered maps use the renderer's own quote style.
+  const JinjaChatTemplate renderer(args);
+  EXPECT_EQ(renderer.apply(messages), R"({"a": {}})");
+  const JinjaChatTemplate legacy(args, /*use_minijinja=*/false);
+  EXPECT_EQ(legacy.apply(messages), "{'a': {}}");
 }
 
 TEST(JinjaChatTemplate, PreservesBinaryOperandInUndefinedTest) {
-  const std::string template_str =
-      "{% if 1 + value is undefined %}missing"
-      "{% else %}defined{% endif %}";
-
   TokenizerArgs args;
-  args.chat_template(template_str);
-  args.bos_token("");
-  args.eos_token("");
-  JinjaChatTemplate template_(args);
-
-  nlohmann::ordered_json messages = nlohmann::json::array();
-  const nlohmann::ordered_json tools = nlohmann::json::array();
+  args.chat_template(
+      "{% if 1 + value is undefined %}missing"
+      "{% else %}defined{% endif %}");
+  auto messages = nlohmann::ordered_json::array();
+  const auto tools = nlohmann::ordered_json::array();
   const nlohmann::ordered_json kwargs = {{"value", 2}};
 
-  auto result = template_.apply(messages, tools, kwargs);
-  ASSERT_TRUE(result.has_value());
-  EXPECT_EQ(result.value(), "defined");
+  // Jinja2 and MiniJinja parse 1 + (value is undefined). The minja
+  // compatibility rewrite tests the entire arithmetic expression.
+  const JinjaChatTemplate renderer(args);
+  EXPECT_EQ(renderer.apply(messages, tools, kwargs), "missing");
+  const JinjaChatTemplate legacy(args, /*use_minijinja=*/false);
+  EXPECT_EQ(legacy.apply(messages, tools, kwargs), "defined");
 }
 
 TEST(JinjaChatTemplate, DoesNotConflateLiteralDotsInPresencePaths) {
@@ -737,7 +728,6 @@ TEST(JinjaChatTemplate, RendersPreservedThinkingForStringTemplates) {
   args.chat_template(template_str);
   args.bos_token("");
   args.eos_token("");
-  JinjaChatTemplate template_(args);
 
   Message::MMContent thinking("thinking");
   thinking.thinking = "PTB_marker";
@@ -763,11 +753,14 @@ TEST(JinjaChatTemplate, RendersPreservedThinkingForStringTemplates) {
   Message tool("tool", "TRB_marker");
   tool.tool_call_id = "toolu_1";
 
-  auto result = template_.apply(ChatMessages{assistant, tool});
-  ASSERT_TRUE(result.has_value());
-  EXPECT_NE(result->find("<think>PTB_marker</think>"), std::string::npos);
-  EXPECT_NE(result->find("TIB_marker"), std::string::npos);
-  EXPECT_NE(result->find("TRB_marker"), std::string::npos);
+  for (const bool use_minijinja : {false, true}) {
+    const JinjaChatTemplate renderer(args, use_minijinja);
+    const auto result = renderer.apply(ChatMessages{assistant, tool});
+    ASSERT_TRUE(result.has_value());
+    EXPECT_NE(result->find("<think>PTB_marker</think>"), std::string::npos);
+    EXPECT_NE(result->find("TIB_marker"), std::string::npos);
+    EXPECT_NE(result->find("TRB_marker"), std::string::npos);
+  }
 }
 
 }  // namespace xllm_service

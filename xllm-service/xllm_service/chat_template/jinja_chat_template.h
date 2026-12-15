@@ -88,7 +88,7 @@ struct Message {
 class JinjaChatTemplate : public ChatTemplate {
  public:
   explicit JinjaChatTemplate(const TokenizerArgs& args,
-                             bool use_minijinja = false);
+                             bool use_minijinja = true);
 
   bool encode_add_special_tokens() const override { return true; }
 
@@ -116,6 +116,11 @@ class JinjaChatTemplate : public ChatTemplate {
       const nlohmann::ordered_json& chat_template_kwargs) const;
 
  private:
+  std::optional<std::string> render_messages(
+      const ChatMessages& messages,
+      const std::vector<JsonTool>& json_tools,
+      const nlohmann::ordered_json& chat_template_kwargs) const;
+
   nlohmann::ordered_json get_mm_content(const Message::MMContentVec& vec) const;
 
  private:

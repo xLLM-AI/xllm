@@ -119,7 +119,7 @@ class LLM:
         enable_graph_double_buffer: bool = True,
         acl_graph_decode_batch_size_limit: int = 16,
         disable_graph_warmup: bool = False,
-        use_minijinja: bool = False,
+        use_minijinja: bool = True,
         **kwargs: Any,
     ) -> None:
         signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
