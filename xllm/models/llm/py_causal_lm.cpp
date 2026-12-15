@@ -25,7 +25,9 @@ limitations under the License.
 #include <string>
 
 #include "core/framework/config/eplb_config.h"
+#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_output.h"
@@ -162,7 +164,8 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   const bool is_v41 = is_deepseek_v41_family(model_type);
   const bool is_deepseek_v4 = model_type == "deepseek_v4" || is_v41;
   const bool needs_decode_tp_group =
-      is_v41 && tp_size == 4 && Platform::is_npu() && context.enable_graph();
+      is_v41 && tp_size == 4 && Platform::is_npu() &&
+      ExecutionConfig::get_instance().enable_graph();
 #if defined(USE_NPU)
   const bool enable_engram_host_offload =
       model_type == "deepseek_v41" && model_device.is_privateuseone() &&
@@ -252,6 +255,8 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   visit_properties(model_args, model_visitor);
   model_config.attr(/*key=*/"pop")(/*key=*/"max_concurrent_prefills_per_dp");
   model_config["dtype"] = options_.dtype().toScalarType();
+  model_config["enable_swa_bounded_replay"] =
+      KVCacheConfig::get_instance().uses_swa_bounded_replay(model_type);
   model_config["model_path"] = context.get_model_path();
   model_config["num_decode_tokens_per_req"] =
       context.num_decode_tokens_per_req();

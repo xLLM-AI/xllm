@@ -97,7 +97,8 @@ bool DFlashWorkerImpl::prepare_draft_metadata(ForwardInput& query_input) {
       !params.multi_block_tables.empty() ||
       (meta.num_sequences == 0 && !draft_impl_->kv_caches().empty() &&
        draft_impl_->kv_caches().front().get_swa_cache().defined());
-  if (grouped_kv && !uses_request_row_draft_kv()) {
+  // V4.1 shares the committed SWA pages across all queries in one request.
+  if (grouped_kv && !is_v41_dspark_) {
     meta.q_max_seq_len = 1;
     meta.actual_num_sequences *= num_decode_tokens_per_req;
     return false;
@@ -177,6 +178,8 @@ bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
   if (draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
     const auto& target_args = impl_->context_.get_model_args();
     target_is_hybrid_recurrent_ = has_linear_attention_layers(target_args);
+    is_v41_dspark_ = draft_impl_->context_.get_model_args().model_type() ==
+                     kDeepseekV41DSparkModelType;
     expected_context_hidden_size_ =
         AuxHiddenCapture::aux_hidden_dim(target_args);
   }
@@ -242,6 +245,9 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
         << "DFlash prefill hidden/position count mismatch.";
     const auto& params = target_forward_input.input_params;
     torch::Tensor context_cache_slots = params.attention.device.new_cache_slots;
+    std::vector<int64_t> tail_indices;
+    const auto& replay_starts = params.meta.swa_replay.decoder_starts;
+    const bool write_tail = is_v41_dspark_ && !replay_starts.empty();
     if (!params.multi_block_tables.empty()) {
       const auto& lengths = params.attention.host;
       const auto& swa_blocks = params.multi_block_tables.front();
@@ -257,6 +263,10 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
       const int32_t block_size = options_.block_size();
       std::vector<int32_t> grouped_swa_slots;
       grouped_swa_slots.reserve(positions.size());
+      int64_t offset = 0;
+      if (write_tail) {
+        CHECK_EQ(replay_starts.size(), static_cast<size_t>(num_reqs));
+      }
       for (int32_t req_id = 0; req_id < num_reqs; ++req_id) {
         const int32_t q_len = query_lengths[req_id];
         const int32_t kv_len = lengths.kv_seq_lens[req_id];
@@ -264,11 +274,19 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
             << "grouped prefill kv length must cover the query";
         const Slice<int32_t> block_table(block_ids + req_id * table_stride,
                                          table_stride);
-        for (int32_t pos = kv_len - q_len; pos < kv_len; ++pos) {
+        // Only the replay suffix has decoder states to project into draft KV.
+        const int32_t start = kv_len - q_len;
+        const int32_t first =
+            write_tail ? std::max(start, replay_starts[req_id]) : start;
+        for (int32_t pos = first; pos < kv_len; ++pos) {
+          if (write_tail) {
+            tail_indices.emplace_back(offset + pos - start);
+          }
           grouped_swa_slots.emplace_back(
               util::compute_slot_mapping</*Ring=*/true>(
                   block_table, pos, block_size));
         }
+        offset += q_len;
       }
       c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
       context_cache_slots =
@@ -276,7 +294,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
     }
     CHECK(context_cache_slots.defined())
         << "DFlash prefill requires context cache slots.";
-    CHECK_EQ(static_cast<size_t>(context_cache_slots.numel()), positions.size())
+    CHECK_EQ(static_cast<size_t>(context_cache_slots.numel()),
+             write_tail ? tail_indices.size() : positions.size())
         << "DFlash prefill hidden/cache slot count mismatch.";
 
     AUTO_COUNTER(speculative_execution_latency_seconds_draft);
@@ -287,10 +306,18 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
           positions_host.to(target_forward_input.positions.options(),
                             /*non_blocking=*/true);
     }
-    write_context_kv(target_forward_input,
-                     embeddings,
-                     positions_device,
-                     context_cache_slots);
+    if (!write_tail || tail_indices.size() == positions.size()) {
+      write_context_kv(target_forward_input,
+                       embeddings,
+                       positions_device,
+                       context_cache_slots);
+    } else if (!tail_indices.empty()) {
+      const auto indices = async_h2d_tensor(tail_indices, device_.unwrap());
+      write_context_kv(target_forward_input,
+                       embeddings.index_select(0, indices),
+                       positions_device.index_select(0, indices),
+                       context_cache_slots);
+    }
   }
 
   if (input.sampling_params.num_sample_seqs() > 0) {
@@ -337,9 +364,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_draft_and_verify(
       run_decode_draft(input, validate_input, draft_forward_input);
   ForwardInput target_forward_input;
   const auto& params = input.sampling_params;
-  if (draft_impl_->context_.get_model_args().model_type() ==
-          kDeepseekV41DSparkModelType &&
-      options_.cp_size() == 1 &&
+  if (is_v41_dspark_ && options_.cp_size() == 1 &&
       ModelConfig::is_python_model_impl(impl_->options().model_impl()) &&
       params.is_all_greedy() && !params.is_embeddings() &&
       !params.logits_bias().defined() &&
@@ -358,12 +383,18 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_draft_and_verify(
   auto target =
       run_target_forward(draft_token_ids, validate_input, target_forward_input);
   Timer validation_timer;
-  auto sample = validate_input.runtime.fixed_greedy_verify_width != 0 &&
-                        target.sample_output.next_tokens.defined()
-                    ? rejection_sample_greedy_tokens(
-                          draft_token_ids, target.sample_output.next_tokens)
-                    : rejection_sample(
-                          params, draft_token_ids, draft_logits, target.logits);
+  SampleOutput sample;
+  if (validate_input.runtime.fixed_greedy_verify_width != 0 &&
+      target.sample_output.next_tokens.defined()) {
+    sample.next_tokens = greedy_rejection_sample(
+        draft_token_ids,
+        target.sample_output.next_tokens.view(
+            {draft_token_ids.size(0),
+             validate_input.runtime.fixed_greedy_verify_width}));
+  } else {
+    sample =
+        rejection_sample(params, draft_token_ids, draft_logits, target.logits);
+  }
   COUNTER_ADD(speculative_execution_latency_seconds_validation,
               validation_timer.elapsed_seconds());
   return finalize_verify(
@@ -405,7 +436,7 @@ ForwardOutput DFlashWorkerImpl::run_target_forward(
   // V4.1's verification inputs are already resident and its Python executor
   // refreshes graph tensors on the caller's stream.
   Stream* target_prepare_stream = prepare_stream_.get();
-  if (uses_request_row_draft_kv() &&
+  if (is_v41_dspark_ &&
       ModelConfig::is_python_model_impl(impl_->options().model_impl())) {
     validate_input.runtime.metadata_ready_event.reset();
     target_prepare_stream = nullptr;
@@ -434,7 +465,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::finalize_verify(
   torch::Tensor host_accepted_tokens;
   torch::Tensor device_accepted_tokens;
   StreamEventPtr host_tokens_ready;
-  if (verify_input != nullptr && uses_request_row_draft_kv() &&
+  if (verify_input != nullptr && is_v41_dspark_ &&
       draft_impl_->options().enable_graph() &&
       !input.input_params.parallel.layer_synchronizer &&
       !input.input_params.parallel.layer_wise_load_synchronizer &&
@@ -666,12 +697,6 @@ void DFlashWorkerImpl::write_context_kv(
       << "DFlash context hidden must already be on the compute device.";
 
   c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
-  torch::Tensor hidden = context_hidden;
-  torch::Tensor positions = positions_device;
-  torch::Tensor slots = new_cache_slots_device;
-  if (!prepare_context_kv_write(input, hidden, positions, slots)) {
-    return;
-  }
   if (auto& load_synchronizer =
           input.input_params.parallel.layer_wise_load_synchronizer) {
     draft_impl_->set_hierarchy_layer_synchronizer(input.input_params);
@@ -702,8 +727,10 @@ void DFlashWorkerImpl::write_context_kv(
   }();
 #endif
 
-  CHECK(draft_impl_->write_context_kv(
-      hidden, positions, slots, input.input_params))
+  CHECK(draft_impl_->write_context_kv(context_hidden,
+                                      positions_device,
+                                      new_cache_slots_device,
+                                      input.input_params))
       << "DFlash context-KV scatter failed (layer_synchronizer record_event "
          "returned false); PD-PUSH transfer would deadlock.";
 

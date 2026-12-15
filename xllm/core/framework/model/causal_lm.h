@@ -127,15 +127,6 @@ class CausalLM : public torch::nn::Module, public Model {
     return logits(hidden_states, seleted_idxes);
   }
 
-  virtual torch::Tensor fixed_greedy_verify_tokens(
-      const torch::Tensor& hidden,
-      const torch::Tensor& selected,
-      const torch::Tensor& stop_ids,
-      const torch::Tensor& remaining,
-      int64_t width) {
-    return {};
-  }
-
   const torch::Tensor& d2t() const { return d2t_; }
 
   virtual bool has_own_lm_head() const { return false; }
@@ -186,12 +177,6 @@ class CausalLM : public torch::nn::Module, public Model {
       const torch::Tensor& unary_logits,
       const torch::Tensor& anchor_token_ids) {
     NOT_IMPLEMENTED();
-    return {};
-  }
-
-  virtual torch::Tensor dspark_greedy_proposal(
-      const torch::Tensor& logits,
-      const torch::Tensor& anchor_token_ids) {
     return {};
   }
 

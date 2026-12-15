@@ -17,70 +17,22 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <utility>
-#include <vector>
 
 #include "common/metrics.h"
 #include "core/common/types.h"
-#include "core/framework/config/model_config.h"
-#include "core/framework/model/model_type.h"
-#include "core/framework/model/seq_lens.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/util/tensor_helper.h"
+#include "models/llm/py_causal_lm.h"
 #include "runtime/forward_params.h"
 #include "runtime/llm_worker_impl.h"
 #include "util/timer.h"
 #include "util/utils.h"
 
 namespace xllm {
-
-bool DSparkWorkerImpl::uses_request_row_draft_kv() const {
-  return draft_impl_->context_.get_model_args().model_type() ==
-         kDeepseekV41DSparkModelType;
-}
-
-bool DSparkWorkerImpl::prepare_context_kv_write(const ForwardInput& input,
-                                                torch::Tensor& hidden,
-                                                torch::Tensor& positions,
-                                                torch::Tensor& slots) const {
-  const auto& params = input.input_params;
-  const auto& replay_starts = params.meta.swa_replay.decoder_starts;
-  if (replay_starts.empty() || params.meta.batch_forward_type.is_decode() ||
-      !uses_request_row_draft_kv()) {
-    return true;
-  }
-  const auto query_lengths =
-      util::q_seq_lens_view(params.attention.host.q_cu_seq_lens);
-  const auto& kv_lengths = params.attention.host.kv_seq_lens;
-  CHECK_EQ(query_lengths.size(), replay_starts.size());
-  CHECK_EQ(kv_lengths.size(), replay_starts.size());
-  std::vector<int64_t> tail_rows;
-  tail_rows.reserve(positions.numel());
-  int64_t end = 0;
-  for (size_t seq = 0; seq < replay_starts.size(); ++seq) {
-    end += query_lengths[seq];
-    const int32_t keep =
-        std::clamp(kv_lengths[seq] - replay_starts[seq], 0, query_lengths[seq]);
-    for (int64_t row = end - keep; row < end; ++row) {
-      tail_rows.emplace_back(row);
-    }
-  }
-  CHECK_EQ(end, positions.numel());
-  if (tail_rows.empty()) {
-    return false;
-  }
-  if (tail_rows.size() != static_cast<size_t>(end)) {
-    const torch::Tensor rows = async_h2d_tensor(tail_rows, positions.device());
-    hidden = hidden.index_select(0, rows);
-    positions = positions.index_select(0, rows);
-    slots = slots.index_select(0, rows);
-  }
-  return true;
-}
 
 torch::Tensor DSparkWorkerImpl::build_draft_logits_indices(
     int32_t num_reqs) const {
@@ -123,14 +75,15 @@ std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::run_decode_draft(
                                            num_reqs * num_speculative_tokens,
                                            num_speculative_tokens)
                                     .to(torch::kLong);
-  if (uses_request_row_draft_kv() && draft_impl_->options().enable_graph() &&
+  if (is_v41_dspark_ && draft_impl_->options().enable_graph() &&
       sampling.is_all_greedy() && !sampling.logits_bias().defined() &&
       !sampling.frequency_penalties().defined() &&
       !sampling.presence_penalties().defined() &&
       !sampling.repetition_penalties().defined() &&
       !draft_impl_->get_causal_lm()->d2t().defined()) {
-    auto proposal = draft_impl_->get_causal_lm()->dspark_greedy_proposal(
-        base_logits, anchors);
+    auto* draft = dynamic_cast<PyCausalLM*>(draft_impl_->get_causal_lm());
+    CHECK(draft != nullptr);
+    auto proposal = draft->dspark_greedy_proposal(base_logits, anchors);
     if (proposal.defined()) {
       COUNTER_ADD(speculative_execution_latency_seconds_draft,
                   draft_timer.elapsed_seconds());

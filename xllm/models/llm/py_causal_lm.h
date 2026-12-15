@@ -72,7 +72,7 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
                                            const torch::Tensor& selected,
                                            const torch::Tensor& stop_ids,
                                            const torch::Tensor& remaining,
-                                           int64_t width) override;
+                                           int64_t width);
 
   torch::Tensor pooler(const torch::Tensor& hidden_states,
                        const torch::Tensor& selected_idxes) override;
@@ -90,9 +90,9 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
       const torch::Tensor& unary_logits,
       const torch::Tensor& anchor_token_ids) override;
 
-  torch::Tensor dspark_greedy_proposal(
-      const torch::Tensor& logits,
-      const torch::Tensor& anchor_token_ids) override;
+  torch::Tensor dspark_greedy_proposal(const torch::Tensor& logits,
+                                       const torch::Tensor& anchor_token_ids);
+
   torch::Tensor dspark_markov_bias(
       const torch::Tensor& previous_token_ids) override;
 

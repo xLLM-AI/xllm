@@ -433,6 +433,7 @@ def test_non_causal_graph_rejects_prefill(phase: str) -> None:
 @pytest.mark.parametrize("width", [3, 5])
 def test_fixed_draft_graph_uses_host_offsets_without_reading_device_lengths(width: int) -> None:
     backend = _FakeNonCausalAttentionBackend()
+    backend.private_swa_window = True
     backend.group_infos = (SimpleNamespace(),)
     runner = DecodeAclGraphRunner(
         nn.Identity(),
@@ -441,8 +442,6 @@ def test_fixed_draft_graph_uses_host_offsets_without_reading_device_lengths(widt
         max_batch=2 * width,
         max_model_len=16,
         num_decode_tokens_per_req=width + 1,
-        private_swa_window=True,
-        fixed_dp_graph_layout=True,
     )
     table = torch.tensor([[2, 3], [5, 7]], dtype=torch.int32)
     metadata = _non_causal_metadata(table, width)

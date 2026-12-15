@@ -139,8 +139,6 @@ prepare_resample_inputs(const torch::Tensor& draft_token_ids,
           std::move(valid_reject)};
 }
 
-namespace {
-
 torch::Tensor greedy_rejection_sample(const torch::Tensor& draft_token_ids,
                                       const torch::Tensor& target_token_ids) {
   const int64_t draft_width = draft_token_ids.size(/*dim=*/1);
@@ -163,6 +161,8 @@ torch::Tensor greedy_rejection_sample(const torch::Tensor& draft_token_ids,
   const auto final_token = target_token_ids.gather(/*dim=*/1, first_reject);
   return build_accepted_tokens(draft_token_ids, first_reject, final_token);
 }
+
+namespace {
 
 SampleOutput build_sample_output(const SamplingParameters& params,
                                  torch::Tensor next_tokens,
@@ -301,17 +301,6 @@ SampleOutput finalize_rejection_sample(const SamplingParameters& params,
     next_tokens = torch::where(do_sample, next_tokens, greedy);
   }
   return build_sample_output(params, std::move(next_tokens), raw_logprobs);
-}
-
-SampleOutput rejection_sample_greedy_tokens(
-    const torch::Tensor& draft_token_ids,
-    const torch::Tensor& target_token_ids) {
-  SampleOutput output;
-  output.next_tokens = greedy_rejection_sample(
-      draft_token_ids,
-      target_token_ids.view(
-          {draft_token_ids.size(0), draft_token_ids.size(1) + 1}));
-  return output;
 }
 
 SampleOutput rejection_sample(const SamplingParameters& params,

@@ -89,7 +89,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
     def context_projection_weight(self) -> torch.Tensor:
         return self.main_proj.weight
 
-    def write_context_kv_graph(
+    def write_decode_context_kv(
         self,
         target_hidden: torch.Tensor,
         positions: torch.Tensor,
@@ -267,18 +267,6 @@ class DeepseekV41DSparkForCausalLM(DeepseekV41ForCausalLM, DSparkForCausalLMBase
     ) -> torch.Tensor | None:
         return self.model.write_context_kv(
             target_hidden, positions, cache_slots, kv_caches, layer_synchronizer, graph_mode=graph_mode
-        )
-
-    def write_decode_context_kv(
-        self,
-        target_hidden: torch.Tensor,
-        positions: torch.Tensor,
-        cache_slots: torch.Tensor,
-        kv_caches: list[LayerCacheInput],
-        layer_synchronizer: LayerSynchronizer | None,
-    ) -> torch.Tensor | None:
-        return self.write_context_kv(
-            target_hidden, positions, cache_slots, kv_caches, layer_synchronizer, graph_mode=True
         )
 
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:

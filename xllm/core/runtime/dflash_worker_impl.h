@@ -65,14 +65,6 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
       SampleOutput val_output,
       const ForwardInput* verify_input = nullptr);
 
-  virtual bool uses_request_row_draft_kv() const { return false; }
-  virtual bool prepare_context_kv_write(const ForwardInput&,
-                                        torch::Tensor&,
-                                        torch::Tensor&,
-                                        torch::Tensor&) const {
-    return true;
-  }
-
   virtual torch::Tensor build_draft_logits_indices(int32_t num_requests) const;
 
   ForwardInput make_draft_query_input(const ForwardInput& input) const;
@@ -97,6 +89,7 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   int64_t expected_context_hidden_size_ = 0;
   // Whether the target model owns recurrent (linear attention) layers.
   bool target_is_hybrid_recurrent_ = false;
+  bool is_v41_dspark_ = false;
 
  private:
   CachedDeviceIndices draft_logits_indices_;

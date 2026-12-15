@@ -81,6 +81,11 @@ class KVCacheConfig final {
 
   PROPERTY(bool, enable_prefix_cache) = true;
   PROPERTY(bool, enable_swa_bounded_replay) = true;
+
+  bool uses_swa_bounded_replay(std::string_view model_type) const {
+    return enable_swa_bounded_replay() && model_type == "deepseek_v41";
+  }
+
   PROPERTY(std::string, kv_events_config);
 
   PROPERTY(bool, enable_in_batch_prefix_cache) = false;

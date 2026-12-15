@@ -171,7 +171,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
         enable_graph_mode_decode_no_padding: bool = False,
         kv_capacity_mode: Literal["host", "device", "fixed_device"] | None = None,
         enable_double_buffer: bool = False,
-        private_swa_window: bool = False,
         fixed_dp_graph_layout: bool = False,
     ) -> None:
         super().__init__(model, attention_backend, device)
@@ -180,8 +179,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self.max_batch = (max_batch + dp_size - 1) // dp_size
         self.max_model_len = max_model_len
         self.num_decode_tokens_per_req = num_decode_tokens_per_req
-        self._private_swa_window = private_swa_window
-        self._fixed_dp_graph_layout = fixed_dp_graph_layout
+        self._private_swa_window = getattr(attention_backend, "private_swa_window", False)
+        self._fixed_dp_graph_layout = self._private_swa_window or fixed_dp_graph_layout
         self._graph_context_kv_writer: Callable[..., torch.Tensor] | None = None
         self._max_capture_tokens: int | None = getattr(model, "graph_capture_token_limit", None)
         self._enable_decode_no_padding = enable_graph_mode_decode_no_padding
@@ -229,7 +228,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
             ),
             None,
         )
-        self._graph_context_kv_writer = getattr(self.model, "write_context_kv_graph", None)
+        self._graph_context_kv_writer = getattr(self.model, "write_decode_context_kv", None)
         if (
             self._graph_context_kv_writer is None
             and getattr(self.model, "context_projection_weight", None) is not None
@@ -508,7 +507,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         elif len(tables) < len(group_infos) or tables[0].dim() != 2:
             return metadata
         block_table = getattr(metadata, "block_table", None)
-        if block_table is None or self._private_swa_window:
+        if block_table is None:
             block_table = tables[0]
         return cast(
             "AttentionMetadata",

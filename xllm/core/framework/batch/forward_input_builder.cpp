@@ -33,6 +33,7 @@ limitations under the License.
 
 #include "core/common/metrics.h"
 #include "core/framework/batch/shared_kv_mapping_tracker.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_params.h"
 #include "core/framework/multimodal/mm_visitor.h"
@@ -81,7 +82,8 @@ ForwardInputBuilder::ForwardInputBuilder(
       shared_kv_mapping_tracker_(mapping_tracker) {
   build_swa_replay_ = options_.build_execution_batch && args_ != nullptr &&
                       !data.forward_type.is_decode() &&
-                      args_->enable_swa_bounded_replay();
+                      KVCacheConfig::get_instance().uses_swa_bounded_replay(
+                          args_->model_type());
   const size_t reserve_size = 1024;
   size_t token_reserve = 0;
   size_t block_reserve = 0;

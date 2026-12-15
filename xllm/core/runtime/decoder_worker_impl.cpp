@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
 #include "core/runtime/executor.h"
 #include "core/util/timer.h"
+#include "models/llm/py_causal_lm.h"
 
 namespace xllm {
 namespace {
@@ -192,7 +193,9 @@ std::optional<ForwardOutput> DecoderWorkerImpl::step_internal(
         remap_logits_indices(sampling_params.logits_indices(),
                              input.input_params.parallel,
                              model_output.hidden_states);
-    output.sample_output.next_tokens = model_->fixed_greedy_verify_tokens(
+    auto* target = dynamic_cast<PyCausalLM*>(model_.get());
+    CHECK(target != nullptr);
+    output.sample_output.next_tokens = target->fixed_greedy_verify_tokens(
         model_output.hidden_states,
         lm_head_input_indices,
         sampling_params.min_token_ids(),

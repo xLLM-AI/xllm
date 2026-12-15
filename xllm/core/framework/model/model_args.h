@@ -261,7 +261,6 @@ class KVCacheArgs final {
   REFLECT_PROPERTIES(KVCacheArgs);
 
   PROPERTY(int64_t, kv_cache_storage_head_dim) = 0;
-  PROPERTY(bool, enable_swa_bounded_replay) = false;
   PROPERTY(int64_t, max_batch_size) = 0;
   PROPERTY(int64_t, max_seq_len) = 0;
 };
@@ -655,7 +654,6 @@ struct ModelArgs {
   // Storage elements per full-attention K/V head, including backend padding.
   // Zero reuses the logical head_dim.
   FORWARD_PROPERTY(int64_t, kv_cache_storage_head_dim, kv_cache_args);
-  FORWARD_PROPERTY(bool, enable_swa_bounded_replay, kv_cache_args);
 
   PROPERTY(SpeculativeArgs, speculative_args);
 

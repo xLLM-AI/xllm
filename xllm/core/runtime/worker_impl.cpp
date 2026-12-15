@@ -1363,7 +1363,6 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
       is_draft,
       options_.speculative_algorithm());
   context.set_model_impl(options_.model_impl());
-  context.set_enable_graph(options_.enable_graph());
   context.set_enable_dsa_multi_stream(options_.enable_dsa_multi_stream());
   context.set_enable_attn_dp_weight_sharding(
       options_.enable_attn_dp_weight_sharding());

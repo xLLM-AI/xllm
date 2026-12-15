@@ -173,18 +173,17 @@ void Options::validate(std::string_view model_type) const {
       CHECK(is_python)
           << "DeepSeek-V4.1 SWA bounded replay requires the Python model.";
     }
-    if (num_speculative_tokens() > 0 || has_draft_model) {
-      CHECK(is_python &&
-            SpeculativeConfig::is_dspark_algorithm(speculative_algorithm()))
-          << "DeepSeek-V4.1 speculative decoding requires the Python DSpark "
-             "model.";
-    }
     CHECK(!enable_disagg_pd())
         << "DeepSeek-V4.1 does not support disaggregated PD: the grouped "
            "TOKEN KV (C1/C2) transfer path is not implemented.";
   }
   const auto& algorithm = speculative_algorithm();
   if (num_speculative_tokens() > 0) {
+    if (model_type == "deepseek_v41") {
+      CHECK(is_python && SpeculativeConfig::is_dspark_algorithm(algorithm))
+          << "DeepSeek-V4.1 supports --speculative_algorithm=dspark with "
+             "--model_impl=python.";
+    }
     if (is_python && (model_type == "qwen3_5" ||
                       model_type.starts_with(/*prefix=*/"qwen3_5_"))) {
       bool supported = false;

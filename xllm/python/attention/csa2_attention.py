@@ -464,6 +464,8 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         self._kv_caches: list[LayerCache] = []
         self.uses_device_length_indexer = False
         self.uses_full_kv_graph_tables = False
+        # Draft queries share committed SWA pages. Candidate KV stays private
+        # until verification selects which tokens to commit.
         self.private_swa_window = private_swa_window
         self._decode_tiling_stream = (
             get_device_stream(device, "v41_draft_swa_metadata" if private_swa_window else "v41_target_tiling")

@@ -281,7 +281,7 @@ class ModelExecutor:
         first_parameter = next(model.parameters())
         device = first_parameter.device
         model_type = config.get("model_type")
-        decode_width = _decode_batch_width(config)
+        decode_batch_width = _decode_batch_width(config)
         self.attention_backend = _create_attention_backend(
             first_attention,
             device,
@@ -315,7 +315,7 @@ class ModelExecutor:
                 int(config["max_position_embeddings"]),
                 dp_size,
                 dp_rank,
-                num_decode_tokens_per_req=_decode_batch_width(config),
+                num_decode_tokens_per_req=decode_batch_width,
             )
         elif enable_graph and platform == PlatformEnum.NPU:
             from xllm.python.model_executor.runners.decode_acl_graph import (
@@ -326,25 +326,20 @@ class ModelExecutor:
             batch_size_limit = config.get("acl_graph_decode_batch_size_limit")
             if batch_size_limit is not None:
                 max_local_seqs = min(max_local_seqs, max(1, int(batch_size_limit)))
-            private_swa_window = getattr(self.attention_backend, "private_swa_window", False)
-            fixed_dp_graph_layout = private_swa_window or (
-                dp_size > 1 and model_type == "deepseek_v41" and decode_width > 1
-            )
             self.decode_graph_runner = DecodeAclGraphRunner(
                 execution_model,
                 self.attention_backend,
                 device,
-                max_local_seqs * decode_width * dp_size,
+                max_local_seqs * decode_batch_width * dp_size,
                 int(config["max_position_embeddings"]),
                 dp_size,
                 dp_rank,
                 num_decode_tokens_per_req=int(config.get("num_decode_tokens_per_req", 1)),
                 enable_mega_moe_token_mask=bool(config.get("enable_mega_moe", False)),
                 enable_graph_mode_decode_no_padding=bool(config.get("enable_graph_mode_decode_no_padding", False)),
-                private_swa_window=private_swa_window,
                 kv_capacity_mode=config.get("kv_capacity_mode"),
                 enable_double_buffer=bool(config.get("enable_graph_double_buffer", False)),
-                fixed_dp_graph_layout=fixed_dp_graph_layout,
+                fixed_dp_graph_layout=dp_size > 1 and model_type == "deepseek_v41" and decode_batch_width > 1,
             )
         self.requires_input_batch_metadata = any(
             runner is not None and runner.execution_metadata_builders
