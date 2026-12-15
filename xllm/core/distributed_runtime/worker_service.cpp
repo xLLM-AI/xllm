@@ -519,7 +519,7 @@ void WorkerService::poll_llm_shm(
   while (true) {
     ForwardInput input;
     if (!input_shm_manager_->input_read(input, device_, policy) ||
-        input.has_multimodal()) {
+        input.uses_vlm_transport()) {
       break;
     }
     Timer timer;
@@ -561,7 +561,7 @@ void WorkerService::ExecuteLLMModel(
         attachment.empty()
             ? input.from_packed_proto(request->packed_input())
             : input.from_packed_attachment(request->packed_input(), attachment);
-    if (!decoded || input.has_multimodal()) {
+    if (!decoded || input.uses_vlm_transport()) {
       controller->SetFailed("Invalid LLM input domain, schema, or layout");
       return;
     }
@@ -711,7 +711,7 @@ void WorkerService::poll_vlm_shm(
   while (true) {
     ForwardInput input(/*is_multimodal=*/true);
     if (!input_shm_manager_->input_read(input, device_, policy) ||
-        !input.has_multimodal()) {
+        !input.uses_vlm_transport()) {
       break;
     }
     Timer timer;
@@ -753,7 +753,7 @@ void WorkerService::ExecuteVLMModel(
         attachment.empty()
             ? input.from_packed_proto(request->packed_input())
             : input.from_packed_attachment(request->packed_input(), attachment);
-    if (!decoded || !input.has_multimodal()) {
+    if (!decoded || !input.uses_vlm_transport()) {
       controller->SetFailed("Invalid VLM input domain, schema, or layout");
       return;
     }

@@ -468,8 +468,9 @@ bool load_hf_model_args(const std::filesystem::path& model_weights_path,
     }
   }
 
+  const ModelLoadMode mode = model_load_mode(backend);
   const std::string model_type =
-      get_model_type(reader, model_weights_path, backend);
+      get_model_type(reader, model_weights_path, mode);
 
   std::string resolved_model_type;
   std::string error_message;
@@ -511,6 +512,7 @@ bool load_hf_model_args(const std::filesystem::path& model_weights_path,
       std::vector<std::string>{"text_config.layers_to_capture",
                                "layers_to_capture"},
       args->layers_to_capture()));
+  args->supports_multimodal(supports_multimodal(resolved_model_type, mode));
   args->enable_mla(should_enable_mla(model_type, backend));
 
   return true;

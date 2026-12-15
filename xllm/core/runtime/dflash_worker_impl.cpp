@@ -51,7 +51,7 @@ namespace xllm {
 
 torch::Tensor DFlashWorkerImpl::draft_positions_host(
     const ForwardInput& input) const {
-  if (!input.has_multimodal()) {
+  if (!input.uses_mrope()) {
     return input.host_positions();
   } else {
     // Draft RoPE follows logical token positions, independently of target
@@ -74,7 +74,7 @@ torch::Tensor DFlashWorkerImpl::draft_positions_host(
 ForwardInput DFlashWorkerImpl::make_draft_query_input(
     const ForwardInput& input) const {
   ForwardInput query_input = make_llm_draft_input(input);
-  if (input.has_multimodal()) {
+  if (input.uses_mrope()) {
     query_input.positions_host = draft_positions_host(input);
     query_input.positions = query_input.positions_host;
     query_input.runtime.device_tensors_ready = false;
@@ -280,7 +280,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
     AUTO_COUNTER(speculative_execution_latency_seconds_draft);
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
     torch::Tensor positions_device = target_forward_input.positions;
-    if (input.has_multimodal()) {
+    if (target_forward_input.uses_mrope()) {
       positions_device =
           positions_host.to(target_forward_input.positions.options(),
                             /*non_blocking=*/true);
@@ -411,7 +411,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::finalize_verify(
                          /*emit_token=*/false);
   std::vector<int64_t> accepted_idxes;
   accepted_idxes.reserve(capacity);
-  const bool use_cache_positions = input.has_multimodal();
+  const bool use_cache_positions = input.uses_mrope();
   std::vector<int32_t> cache_positions;
   if (use_cache_positions) {
     cache_positions.reserve(capacity);

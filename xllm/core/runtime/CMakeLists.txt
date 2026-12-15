@@ -14,9 +14,22 @@ cc_library(
 
 cc_library(
   NAME
-    runtime
+    runtime_options
   HDRS
     options.h
+  SRCS
+    options.cpp
+  DEPS
+    :common
+    :config
+    glog::glog
+    torch
+)
+
+cc_library(
+  NAME
+    runtime
+  HDRS
     forward_params.h
     forward_runtime_state.h
     dit_forward_params.h
@@ -61,7 +74,6 @@ cc_library(
     dspark_worker_impl.h
     worker_rendezvous.h
   SRCS
-    options.cpp
     executor.cpp
     forward_params.cpp
     json_object_decode_adapter.cpp
@@ -104,6 +116,7 @@ cc_library(
   DEPS
     :content_hash
     :decode_graph_bucket
+    :runtime_options
     :suffix_decoding
     torch
     $<$<BOOL:${USE_NPU}>:torch_npu>

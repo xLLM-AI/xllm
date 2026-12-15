@@ -899,15 +899,16 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
       supports_combined_first_draft_ || use_verified_draft_prefix_;
   const bool has_min_token_positions =
       input.sampling_params.min_token_positions().defined();
-  const bool is_vlm = input.has_multimodal();
+  const bool use_mrope = target_decode_input.uses_mrope();
   torch::Tensor first_positions;
-  if (retain_device_context || (has_min_token_positions && !is_vlm)) {
-    first_positions =
-        target_decode_input.positions.view({batch_size, num_val_tokens})
-            .select(/*dim=*/1, /*index=*/0);
+  if (retain_device_context || (has_min_token_positions && !use_mrope)) {
+    const auto& positions = target_decode_input.positions;
+    first_positions = (use_mrope ? positions[0] : positions)
+                          .view({batch_size, num_val_tokens})
+                          .select(/*dim=*/1, /*index=*/0);
   }
   torch::Tensor request_kv_seq_lens;
-  if (retain_device_context || (has_min_token_positions && is_vlm)) {
+  if (retain_device_context || (has_min_token_positions && use_mrope)) {
     request_kv_seq_lens =
         target_decode_input.input_params.attention.device.kv_seq_lens;
   }
@@ -921,7 +922,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
       // Overlap can leave the scheduler's generated count behind accepted
       // tokens. Use the corrected target positions; rejection sampling applies
       // the candidate and bonus offsets within each verify row.
-      if (is_vlm) {
+      if (use_mrope) {
         // mRoPE coordinates cannot count committed text and visual tokens.
         verify_params.min_tokens_remaining() =
             verify_params.min_token_positions() -

@@ -157,7 +157,7 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
         return ModelOutput();
       }
 
-      if (input_params.has_multimodal()) {
+      if (input_params.multimodal.has_value()) {
         const auto& deep_stacks = input_params.multimodal->deep_stacks;
         if (i < deep_stacks.size()) {
           h = h + deep_stacks[i];

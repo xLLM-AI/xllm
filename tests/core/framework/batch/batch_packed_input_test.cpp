@@ -805,7 +805,7 @@ TEST(BatchPackedInputTest, NativeVlmDecodeKeepsDomainWithoutVisionData) {
   ASSERT_TRUE(source.to_packed_proto(&payload));
   ForwardInput lazy_input;
   ASSERT_TRUE(lazy_input.from_packed_proto(payload));
-  ASSERT_TRUE(lazy_input.has_multimodal());
+  ASSERT_TRUE(lazy_input.uses_vlm_transport());
   const auto prepared =
       lazy_input.to(torch::Device(torch::kCPU), torch::kFloat32);
   EXPECT_TRUE(prepared.input_params.meta.batch_forward_type.is_decode());
@@ -814,7 +814,7 @@ TEST(BatchPackedInputTest, NativeVlmDecodeKeepsDomainWithoutVisionData) {
   ForwardInput llm_input;
   DiTForwardInput dit_input;
   ASSERT_TRUE(llm_input.from_packed_proto(payload));
-  EXPECT_TRUE(llm_input.has_multimodal());
+  EXPECT_TRUE(llm_input.uses_vlm_transport());
   EXPECT_FALSE(dit_input.from_packed_proto(payload));
   payload.mutable_payload()->at(10) = 3;
   EXPECT_FALSE(lazy_input.from_packed_proto(payload));
@@ -830,10 +830,10 @@ TEST(BatchPackedInputTest, PackedDecodeReplacesMultimodalIdentity) {
   ASSERT_TRUE(source.to_packed_proto(&payload));
   ForwardInput decoded(/*is_multimodal=*/true);
   ASSERT_TRUE(decoded.from_packed_proto(payload));
-  EXPECT_FALSE(decoded.has_multimodal());
+  EXPECT_FALSE(decoded.uses_vlm_transport());
   const ForwardInput prepared =
       decoded.to(torch::Device(torch::kCPU), torch::kFloat32);
-  EXPECT_FALSE(prepared.has_multimodal());
+  EXPECT_FALSE(prepared.uses_vlm_transport());
   EXPECT_TRUE(prepared.token_ids.device().is_cpu());
   EXPECT_TRUE(torch::equal(prepared.token_ids, source.token_ids));
 }
@@ -1152,7 +1152,7 @@ TEST(BatchPackedInputTest, SnapshotRetainsDomainAndIndependentHostMetadata) {
     return retained;
   }();
   EXPECT_EQ(snapshot.attention.host.kv_seq_lens, (std::vector<int32_t>{2}));
-  EXPECT_TRUE(snapshot.has_multimodal());
+  ASSERT_TRUE(snapshot.multimodal.has_value());
   ASSERT_EQ(snapshot.multimodal->deep_stacks.size(), 1u);
   EXPECT_TRUE(torch::equal(snapshot.multimodal->deep_stacks[0],
                            torch::tensor({1.0F, 3.0F})));
@@ -1206,7 +1206,7 @@ TEST(BatchPackedInputTest, VlmDraftConversionExcludesTargetOnlyState) {
       torch::tensor({17}, torch::kInt32);
   target.input_params.linear_state_validity_mask = {0};
   auto draft = make_llm_draft_input(target);
-  EXPECT_FALSE(draft.has_multimodal());
+  EXPECT_FALSE(draft.uses_vlm_transport());
   EXPECT_TRUE(torch::equal(draft.token_ids, target.token_ids));
   EXPECT_TRUE(torch::equal(draft.positions, target.positions));
   EXPECT_TRUE(draft.input_params.embedding.linear_state_ids.empty());

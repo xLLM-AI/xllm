@@ -206,9 +206,9 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
       device_(device),
       enable_mla_(args.enable_mla()) {
   CHECK(py_causal_lm_ != nullptr) << "PyExecutorImpl requires PyCausalLM";
-  if (options.backend() == "vlm" && options.max_encoder_cache_size() > 0) {
-    encoder_cache_ = std::make_unique<EncoderCache>(
-        options.max_encoder_cache_size() * 1024 * 1024);
+  const int64_t encoder_cache_bytes = options.encoder_cache_size_bytes(args);
+  if (encoder_cache_bytes > 0) {
+    encoder_cache_ = std::make_unique<EncoderCache>(encoder_cache_bytes);
   }
   py::gil_scoped_acquire gil;
   const py::object& parallel_config = py_causal_lm_->parallel_config();
@@ -231,7 +231,8 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   executor_config["enable_graph"] = options.enable_graph();
   executor_config["enable_torch_compile"] = options.enable_torch_compile();
   executor_config["enable_disagg_pd"] = options.enable_disagg_pd();
-  executor_config["max_encoder_cache_size"] = options.max_encoder_cache_size();
+  executor_config["max_encoder_cache_size"] =
+      encoder_cache_bytes / (1024 * 1024);
   const auto& speculative_algorithm = options.speculative_algorithm();
   executor_config["max_seqs_per_batch"] = options.max_seqs_per_batch();
   executor_config["acl_graph_decode_batch_size_limit"] =
@@ -418,7 +419,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
 
   // Full encoder outputs belong to the MM items; the shared gather selects
   // this step's chunk rows and builds modality masks before Python merges them.
-  if (params.has_multimodal() && params.multimodal->mm_data.valid()) {
+  if (params.has_multimodal_input()) {
     auto& mm_data = params.multimodal->mm_data;
     if (encoder_cache_) {
       EncoderCacheLookupVisitor lookup(encoder_cache_.get());

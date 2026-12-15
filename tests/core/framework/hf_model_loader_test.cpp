@@ -177,6 +177,8 @@ TEST_F(HFModelLoaderBackendTest, ExplicitVlmAndTextLoadersCanCoexist) {
   auto visual = ModelLoader::create(model_path_.string(), /*backend=*/"vlm");
   auto text = ModelLoader::create(model_path_.string(), /*backend=*/"llm");
 
+  EXPECT_TRUE(visual->model_args().supports_multimodal());
+  EXPECT_FALSE(text->model_args().supports_multimodal());
   EXPECT_EQ(visual->model_args().model_type(), "qwen3_5");
   EXPECT_EQ(visual->model_args().mm_hidden_size(), 16);
   EXPECT_EQ(visual->model_args().mm_num_hidden_layers(), 2);
@@ -275,6 +277,7 @@ TEST_F(HFModelLoaderBackendTest, VlmBackendKeepsTextOnlyCheckpointTextOnly) {
   })json";
   auto loader = ModelLoader::create(model_path_.string(), /*backend=*/"vlm");
 
+  EXPECT_FALSE(loader->model_args().supports_multimodal());
   EXPECT_EQ(loader->model_args().model_type(), "qwen3_5_text");
   EXPECT_EQ(loader->model_args().mm_hidden_size(), 0);
 }
@@ -300,8 +303,11 @@ TEST(HFModelLoaderTest, Qwen35DenseBackendAwareModelTypeSelection) {
 
   const std::filesystem::path fake_model_path("/tmp/Qwen3.5-9B");
   EXPECT_EQ(get_model_type(reader, fake_model_path), "qwen3_5_text");
-  EXPECT_EQ(get_model_type(reader, fake_model_path, "llm"), "qwen3_5_text");
-  EXPECT_EQ(get_model_type(reader, fake_model_path, "vlm"), "qwen3_5");
+  EXPECT_EQ(get_model_type(reader, fake_model_path, ModelLoadMode::TEXT_ONLY),
+            "qwen3_5_text");
+  EXPECT_EQ(
+      get_model_type(reader, fake_model_path, ModelLoadMode::ALLOW_MULTIMODAL),
+      "qwen3_5");
   EXPECT_EQ(ModelRegistry::get_model_backend("qwen3_5_text"), "llm");
 }
 
@@ -326,8 +332,11 @@ TEST(HFModelLoaderTest, Qwen35MoeBackendAwareModelTypeSelection) {
 
   const std::filesystem::path fake_model_path("/tmp/Qwen3.5-MoE");
   EXPECT_EQ(get_model_type(reader, fake_model_path), "qwen3_5_moe_text");
-  EXPECT_EQ(get_model_type(reader, fake_model_path, "llm"), "qwen3_5_moe_text");
-  EXPECT_EQ(get_model_type(reader, fake_model_path, "vlm"), "qwen3_5_moe");
+  EXPECT_EQ(get_model_type(reader, fake_model_path, ModelLoadMode::TEXT_ONLY),
+            "qwen3_5_moe_text");
+  EXPECT_EQ(
+      get_model_type(reader, fake_model_path, ModelLoadMode::ALLOW_MULTIMODAL),
+      "qwen3_5_moe");
   EXPECT_EQ(ModelRegistry::get_model_backend("qwen3_5_moe_text"), "llm");
 }
 

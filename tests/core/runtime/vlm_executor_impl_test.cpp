@@ -232,21 +232,25 @@ TEST(VlmExecutorImplTest, RoutingUsesIndependentInstanceGraphModes) {
     EXPECT_EQ(model.encoder_calls, 0);
     EXPECT_EQ(model.embedding_calls, 0);
 
-    ModelParams prefill_params(/*is_multimodal=*/true);
-    prefill_params.meta.batch_forward_type = BatchForwardType::PREFILL;
-    prefill_params.meta.num_sequences = 1;
-    prefill_params.meta.q_max_seq_len = 3;
-    prefill_params.attention.host.q_cu_seq_lens = {0, 3};
-    prefill_params.attention.host.kv_seq_lens = {3};
-    ModelParams& prefill_view = prefill_params;
-    const ModelOutput output =
-        executor.run(tokens, positions[0], caches, prefill_view);
-    EXPECT_TRUE(torch::equal(output.hidden_states, expected));
-    EXPECT_EQ(model.encoder_calls, 1);
-    EXPECT_EQ(model.embedding_calls, 1);
-    EXPECT_EQ(
-        model.executor_runs,
-        (enable_graph ? 2 : 0) + (enable_graph || test_case.prefill ? 1 : 0));
+    int32_t expected_runs = model.executor_runs;
+    for (const bool use_vlm_transport : {false, true}) {
+      ModelParams prefill_params(use_vlm_transport);
+      prefill_params.meta.batch_forward_type = BatchForwardType::PREFILL;
+      prefill_params.meta.num_sequences = 1;
+      prefill_params.meta.q_max_seq_len = 3;
+      prefill_params.attention.host.q_cu_seq_lens = {0, 3};
+      prefill_params.attention.host.kv_seq_lens = {3};
+      ModelParams& prefill_view = prefill_params;
+      const ModelOutput output =
+          executor.run(tokens, positions[0], caches, prefill_view);
+      EXPECT_TRUE(torch::equal(output.hidden_states, expected));
+      EXPECT_EQ(model.encoder_calls, 0);
+      EXPECT_EQ(model.embedding_calls, 0);
+      if (enable_graph || test_case.prefill) {
+        ++expected_runs;
+      }
+      EXPECT_EQ(model.executor_runs, expected_runs);
+    }
   }
 }
 

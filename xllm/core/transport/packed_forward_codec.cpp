@@ -89,8 +89,8 @@ inline uint64_t get_aligned_tensor_arena_bytes(uint64_t data_bytes) {
 enum class PackedInputDomain : uint8_t { LLM = 1, VLM = 2, DIT = 4 };
 
 PackedInputDomain packed_input_domain(const ForwardInput& input) {
-  return input.has_multimodal() ? PackedInputDomain::VLM
-                                : PackedInputDomain::LLM;
+  return input.uses_vlm_transport() ? PackedInputDomain::VLM
+                                    : PackedInputDomain::LLM;
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
 constexpr uint16_t kPackedInputSchemaVersion = 21;
