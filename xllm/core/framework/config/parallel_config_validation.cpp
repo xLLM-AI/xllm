@@ -188,12 +188,17 @@ std::optional<std::string> validate_context_parallel_config(
           return "Python GLM-5.x Loop CP requires cp_size=2, kv_split_size=1, "
                  "TP >= 2 and ep_size equal to world_size";
         }
-        if (engine_type != EngineType::LLM ||
+        const auto tokens = options.num_speculative_tokens();
+        const bool plain = engine_type == EngineType::LLM && tokens == 0;
+        const bool mtp = engine_type == EngineType::SSM &&
+                         SpeculativeConfig::is_mtp_algorithm(
+                             options.speculative_algorithm()) &&
+                         (tokens == 1 || tokens == 3);
+        if ((!plain && !mtp) ||
             options.instance_role() != InstanceRole::DEFAULT ||
-            options.enable_disagg_pd() ||
-            options.num_speculative_tokens() != 0) {
+            options.enable_disagg_pd()) {
           return "Python GLM-5.x Loop CP requires DEFAULT generation "
-                 "without disaggregated PD or speculative decoding";
+                 "without disaggregated PD and supports only MTP1 or MTP3";
         }
       }
       if (is_glm5_next) {

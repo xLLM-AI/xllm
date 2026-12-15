@@ -200,7 +200,11 @@ def test_graph_indexer_selects_only_long_rows(monkeypatch: pytest.MonkeyPatch) -
     cos = torch.ones(2, 1, 1)
     cache = torch.zeros(5, 2, 1, 2)
     selected = indexer(x, x, cos, cos * 0, cache, torch.tensor([2, 9]), rows, None)
-    assert selected[0].tolist() == [[[0, -1]], [[3, 1]]]
+    assert selected[0].tolist() == [[0, 1], [3, 1]]
+    monkeypatch.setattr(loop, "lightning_indexer", lambda *args: pytest.fail("unexpected index recomputation"))
+    reused = torch.tensor([[3, 2], [2, 0]], dtype=torch.int32)
+    result = indexer(x, x, cos, cos * 0, cache, torch.tensor([2, 9]), rows, None, reused)
+    assert result[0].tolist() == [[0, 1], [2, 0]]
 
 
 def test_graph_bank_merge_uses_lse_and_masks_empty_windows() -> None:
@@ -230,7 +234,28 @@ def test_graph_paged_banks_pass_live_device_lengths_and_merge(monkeypatch: pytes
     monkeypatch.setattr(torch.ops.xllm_kernel, "paged_sparse_flash_attention_v2", attend, raising=False)
     keys = torch.ones(6, 1)
     query = torch.ones(1, 1, 2)
-    indices = torch.tensor([[[0, 1, 2, -1]]], dtype=torch.int32)
+    indices = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32)
     out = loop._decode_paged_banks(query, (keys * 4, keys), (keys, keys), rows, indices, True, 1, 1.0)
     assert calls == [[[[0, 1, 2, -1]]], [[[1, 2]]]]
     torch.testing.assert_close(out, torch.full((1, 1, 1), 3.0))
+
+
+@pytest.mark.parametrize("width", [1, 2, 4])
+def test_loop_verify_lanes_have_per_token_causal_lengths(width: int) -> None:
+    metadata = SimpleNamespace(
+        block_table=torch.tensor([[2, 3], [4, 5]], dtype=torch.int32),
+        kv_seq_lens=torch.tensor([7, 5], dtype=torch.int32),
+    )
+    rows = loop._graph_rows(metadata, 4, 2, width)
+    assert rows.lengths.tolist() == [n for end in (7, 5) for n in range(end - width + 1, end + 1)]
+    assert rows.table.tolist() == [[2, 3]] * width + [[4, 5]] * width
+    assert rows.query_ends.tolist() == list(range(1, width * 2 + 1))
+    assert rows.window[:, 0, -1].tolist() == (rows.lengths - 1).tolist()
+
+
+def test_mtp_seed_extends_short_rows_without_changing_long_selections() -> None:
+    short = torch.arange(2046, dtype=torch.int32).expand(2, -1)
+    result = loop._complete_topk_seed(short, 2048)
+    torch.testing.assert_close(result, torch.arange(2048, dtype=torch.int32).expand(2, -1))
+    assert loop._complete_topk_seed(result, 2048) is result
+    assert get_model_class("glm_loop_mtp") is loop.GlmLoopMtpForCausalLM

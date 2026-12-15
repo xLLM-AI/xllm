@@ -46,6 +46,16 @@ REGISTER_MODEL_ARGS(glm_loop, [&] {
   SET_ARG(num_nextn_predict_layers, 0);
 });
 
+REGISTER_MODEL_ARGS(glm_loop_mtp, [&] {
+  glm5_next_args::load_model_args(json, args);
+  CHECK_EQ(args->n_layers(), 1);
+  CHECK_EQ(args->num_nextn_predict_layers(), 1);
+  // The exported draft config disables generic DSA sharing. Loop keeps the
+  // first draft's selection across iterations, including short contexts.
+  SET_ARG(index_share_for_mtp_iteration, true);
+});
+
 REGISTER_MODEL_BACKEND(glm_loop, "llm");
+REGISTER_MODEL_BACKEND(glm_loop_mtp, "llm");
 
 }  // namespace xllm

@@ -299,11 +299,18 @@ class _GraphRows:
     page_size: int
 
 
-def _graph_rows(metadata: AttentionMetadata, page_size: int, window: int) -> _GraphRows:
+def _graph_rows(metadata: AttentionMetadata, page_size: int, window: int, width_per_request: int = 1) -> _GraphRows:
     table = _block_table(metadata)
     # Padding lanes use reserved page zero. All lengths and indices are
     # derived from the runner's device buffers on every replay.
-    lengths = metadata.kv_seq_lens.clamp_min(1)
+    lengths = metadata.kv_seq_lens
+    if width_per_request > 1:
+        # Each lane is a separate one-token query ending at its absolute
+        # causal KV length. The runner retains one page table per request.
+        offsets = torch.arange(1 - width_per_request, 1, dtype=lengths.dtype, device=table.device)
+        lengths = (lengths[:, None] + offsets).flatten()
+        table = table[:, None, :].expand(-1, width_per_request, -1).reshape(-1, table.shape[1]).contiguous()
+    lengths = lengths.clamp_min(1)
     query_ends = torch.arange(1, table.shape[0] + 1, device=table.device, dtype=torch.int32)
     width = min(window, table.shape[1] * page_size)
     positions = (lengths[:, None] - window).clamp_min(0) + torch.arange(width, device=table.device, dtype=torch.int32)
@@ -384,6 +391,22 @@ def _pcp_request_rows(requests: list[_RequestRows], context: CpContext) -> list[
     return segments
 
 
+def _prepare_rows(
+    metadata: AttentionMetadata, page_size: int, window: int, x: torch.Tensor, pcp: CpContext | None
+) -> tuple[list[_RequestRows] | _GraphRows, torch.Tensor]:
+    slots = metadata.slot_mapping.flatten().long()
+    if in_acl_graph():
+        width, remainder = divmod(x.shape[0], _block_table(metadata).shape[0])
+        if remainder or width not in (1, 2, 4):
+            raise ValueError("GLM-5.x graph decode requires 1, 2 or 4 rows per request")
+        padding = torch.arange(slots.numel(), device=slots.device) % page_size
+        return _graph_rows(metadata, page_size, window, width), torch.where(slots >= 0, slots, padding)
+    requests = _request_rows(metadata, page_size, window, x.device)
+    if pcp is not None:
+        requests = _pcp_request_rows(requests, pcp)
+    return requests, slots
+
+
 def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     left, right = x[..., ::2], x[..., 1::2]
     return torch.cat((left * cos - right * sin, right * cos + left * sin), dim=-1)
@@ -433,6 +456,7 @@ class _Indexer(nn.Module):
         slots: torch.Tensor,
         requests: list[_RequestRows] | _GraphRows,
         pcp: CpContext | None,
+        mtp_topk_indices: torch.Tensor | None = None,
     ) -> list[torch.Tensor]:
         # Maintain the index cache even when the current request takes the short-context shortcut.
         key = self.key(x)
@@ -445,7 +469,9 @@ class _Indexer(nn.Module):
             width = min(self.topk, requests.table.shape[1] * requests.page_size)
             positions = torch.arange(width, device=x.device, dtype=torch.int32)[None, :]
             lengths = requests.lengths[:, None]
-            if width == self.topk:
+            if mtp_topk_indices is not None:
+                positions = torch.where(lengths > self.topk, mtp_topk_indices[:, :width], positions)
+            elif width == self.topk:
                 q = self._rotate(self.query(q_c).reshape(-1, self.heads, self.dim), cos, sin)
                 weights = self.score(x.float()) * self.heads**-0.5
                 indices = lightning_indexer(
@@ -465,9 +491,9 @@ class _Indexer(nn.Module):
                 )
                 positions = torch.where(lengths > self.topk, indices.reshape(-1, self.topk), positions)
             # Keep one batched selection for all layers sharing this indexer.
-            return [torch.where(positions < lengths, positions, -1).unsqueeze(1)]
+            return [positions.expand(lengths.shape[0], -1)]
         # Eager execution scores and selects indices in Torch.
-        use_scores = any(rows.slots.numel() > self.topk for rows in requests)
+        use_scores = mtp_topk_indices is None and any(rows.slots.numel() > self.topk for rows in requests)
         if use_scores:
             q = self._rotate(self.query(q_c).reshape(-1, self.heads, self.dim), cos, sin).float()
             weights = self.score(x.float()) * self.heads**-0.5
@@ -477,6 +503,9 @@ class _Indexer(nn.Module):
             positions = torch.arange(rows.slots.numel(), device=x.device)
             if rows.slots.numel() <= self.topk:
                 result.append(positions.expand(rows.stop - rows.start, -1))
+                continue
+            if mtp_topk_indices is not None:
+                result.append(mtp_topk_indices[rows.start : rows.stop])
                 continue
             keys = storage.index_select(0, rows.slots).float().T
             selected = []
@@ -549,7 +578,8 @@ def _decode_paged_banks(
         lse = (maximum + denominator.log()).squeeze(0).unsqueeze(-1)
         return output, lse
 
-    prefix_out, prefix_lse = attend(prefix, indices)
+    selection = torch.where(indices < lengths[:, None], indices, -1).to(torch.int32).unsqueeze(1)
+    prefix_out, prefix_lse = attend(prefix, selection)
     if not later_cycle:
         return prefix_out
     window_out, window_lse = attend(stored, rows.window)
@@ -649,6 +679,7 @@ class _Mla(Attention):
         requests: list[_RequestRows] | _GraphRows,
         topk: list[torch.Tensor] | None,
         pcp: CpContext | None,
+        mtp_topk_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         q_c = self.q_norm(_attention_linear(self.q_a, x))
         kv = _attention_linear(self.kv_a, x)
@@ -669,7 +700,7 @@ class _Mla(Attention):
         if source is None and self.indexer is not None:
             if cache.index is None:
                 raise ValueError("GLM-5.x full indexer requires an index cache")
-            topk = self.indexer(x, q_c, cos, sin, cache.index, slots, requests, pcp)
+            topk = self.indexer(x, q_c, cos, sin, cache.index, slots, requests, pcp, mtp_topk_indices)
         if topk is None:
             raise ValueError("GLM-5.x attention requires indices from its full indexer")
 
@@ -728,8 +759,11 @@ class _DecoderLayer(nn.Module):
         requests: list[_RequestRows] | _GraphRows,
         topk: list[torch.Tensor] | None,
         pcp: CpContext | None,
+        mtp_topk_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        attn, topk = self.attn(self.input_norm(x), cos, sin, slots, cache, source, requests, topk, pcp)
+        attn, topk = self.attn(
+            self.input_norm(x), cos, sin, slots, cache, source, requests, topk, pcp, mtp_topk_indices
+        )
         from xllm.python.kernels_npu.triton.rms_norm import tp_add_rms_norm
 
         partials = distributed.tp_all_gather(attn, dim=0, world_size=self.size)
@@ -794,17 +828,7 @@ class _GlmLoopModel(nn.Module):
         angles = positions.reshape(-1, 1).float() * self.inv_freq
         cos, sin = angles.cos().to(x.dtype).unsqueeze(1), angles.sin().to(x.dtype).unsqueeze(1)
         page_size = caches[0].key.shape[1]
-        slots = context.metadata.slot_mapping.flatten().long()
-        if in_acl_graph():
-            requests = _graph_rows(context.metadata, page_size, layout.window)
-            if requests.table.shape[0] != x.shape[0]:
-                raise ValueError("GLM-5.x graph decode requires one token per request")
-            padding = torch.arange(slots.numel(), device=slots.device) % page_size
-            slots = torch.where(slots >= 0, slots, padding)
-        else:
-            requests = _request_rows(context.metadata, page_size, layout.window, x.device)
-            if pcp is not None:
-                requests = _pcp_request_rows(requests, pcp)
+        requests, slots = _prepare_rows(context.metadata, page_size, layout.window, x, pcp)
 
         def run(
             value: torch.Tensor,
@@ -919,3 +943,85 @@ class GlmLoopForCausalLM(PyModelBase):
             layer.load(ckpt, f"{prefix}layers.{layer_id}.", tp_rank, tp_size)
             if tp_rank == 0 and (layer_id + 1) % 8 == 0:
                 logger.info(f"GLM-5.x loaded {layer_id + 1}/{len(self.model.layers)} physical layers")
+
+
+class _GlmLoopMtpModel(nn.Module):
+    def __init__(self, cfg: dict, device: torch.device, rank: int, size: int) -> None:
+        super().__init__()
+        self.embed_tokens: nn.Module | None = None
+        hidden = cfg["hidden_size"]
+        norm = dict(eps=cfg["rms_norm_eps"], dtype=torch.bfloat16, device=device)
+        self.enorm = nn.RMSNorm(hidden, **norm)
+        self.hnorm = nn.RMSNorm(hidden, **norm)
+        self.norm = nn.RMSNorm(hidden, **norm)
+        self.eh_proj = ColumnParallelLinear(
+            2 * hidden, hidden // size, size, gather_output=True, dtype=torch.bfloat16, device=device
+        )
+        self.index_topk = cfg["index_topk"]
+        self.layer = _DecoderLayer(cfg, 0, device, rank, size)
+        rope = cfg["qk_rope_head_dim"]
+        theta = cfg["rope_parameters"]["rope_theta"]
+        self.register_buffer(
+            "inv_freq", theta ** (-torch.arange(0, rope, 2, device=device, dtype=torch.float32) / rope)
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        input_embedding: torch.Tensor | None = None,
+        mtp_topk_indices: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, None, torch.Tensor]:
+        if self.embed_tokens is None or input_embedding is None:
+            raise RuntimeError("GLM-5.x MTP requires the target embedding and carried hidden states")
+        context = get_forward_context()
+        positions = positions.flatten()
+        tokens = self.embed_tokens(input_ids.flatten()).masked_fill(positions[:, None] == 0, 0)
+        x = self.eh_proj(torch.cat((self.enorm(tokens), self.hnorm(input_embedding)), dim=-1))
+        angles = positions[:, None].float() * self.inv_freq
+        cos, sin = angles.cos().to(x.dtype).unsqueeze(1), angles.sin().to(x.dtype).unsqueeze(1)
+        (cache,) = context.layer_caches
+        if cache.key is None:
+            raise ValueError("GLM-5.x MTP requires a paged MLA cache")
+        requests, slots = _prepare_rows(context.metadata, cache.key.shape[1], 1, x, None)
+        wait_for_kv_layer(0)
+        x, topk = self.layer(x, cos, sin, slots, cache, None, requests, None, None, mtp_topk_indices)
+        record_layer_event(0)
+        seeds = [_complete_topk_seed(indices, self.index_topk) for indices in topk]
+        return self.norm(x), None, torch.cat(seeds)
+
+
+def _complete_topk_seed(indices: torch.Tensor, topk: int) -> torch.Tensor:
+    # A short seed must remain sequential when the next draft crosses Top-K.
+    if indices.shape[1] == topk:
+        return indices
+    suffix = torch.arange(indices.shape[1], topk, device=indices.device, dtype=indices.dtype)
+    return torch.cat((indices, suffix.expand(indices.shape[0], -1)), dim=1)
+
+
+class GlmLoopMtpForCausalLM(PyModelBase):
+    def __init__(self, config: dict, parallel_config: dict, device: torch.device) -> None:
+        super().__init__()
+        cfg = _loop_config(config, parallel_config, device)
+        self.rank, self.size = parallel_config["tp_rank"], parallel_config["tp_size"]
+        self.model = _GlmLoopMtpModel(cfg, device, self.rank, self.size)
+        self.lm_head = None
+
+    @torch.no_grad()
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        ckpt = _Checkpoint(state_dicts)
+        root = next(
+            (
+                r
+                for r in ("model.language_model.layers.78.", "model.layers.78.", "model.layers.0.")
+                if ckpt.has(r + "eh_proj.weight")
+            ),
+            "model.",
+        )
+        layer = "model.layers.0." if root == "model." else root
+        self.model.layer.load(ckpt, layer, self.rank, self.size)
+        head = root if ckpt.has(root + "shared_head.norm.weight") else "model."
+        self.model.norm.weight.copy_(ckpt.get_tensor(head + "shared_head.norm.weight"))
+        self.model.enorm.weight.copy_(ckpt.get_tensor(root + "enorm.weight"))
+        self.model.hnorm.weight.copy_(ckpt.get_tensor(root + "hnorm.weight"))
+        self.model.eh_proj.weight.copy_(ckpt.get_tensor(root + "eh_proj.weight").chunk(self.size, 0)[self.rank])

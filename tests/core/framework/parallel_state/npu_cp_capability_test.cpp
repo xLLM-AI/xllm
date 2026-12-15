@@ -270,7 +270,19 @@ TEST(NpuCpCapabilityTest, PythonGlmLoopCpRequiresGlobalEpAndReplicatedKv) {
   EXPECT_FALSE(invalid());
   options.num_speculative_tokens(3);
   EXPECT_TRUE(invalid());
-  options.num_speculative_tokens(0);
+  const auto invalid_spec = [&] {
+    return validate_context_parallel_config(options, kSsmEngine, "glm_loop")
+        .has_value();
+  };
+  options.speculative_algorithm("MTP");
+  EXPECT_FALSE(invalid_spec());
+  options.num_speculative_tokens(1);
+  EXPECT_FALSE(invalid_spec());
+  options.num_speculative_tokens(2);
+  EXPECT_TRUE(invalid_spec());
+  options.num_speculative_tokens(3).speculative_algorithm("Eagle3");
+  EXPECT_TRUE(invalid_spec());
+  options.num_speculative_tokens(0).speculative_algorithm("MTP");
   EXPECT_TRUE(validate_context_parallel_config(options, kLlmEngine, kGlm5Next)
                   .has_value());
   EXPECT_TRUE(validate_context_parallel_config(options, kSsmEngine, "glm_loop")

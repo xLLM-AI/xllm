@@ -193,6 +193,12 @@ def _register_builtin_models() -> None:
         "GlmLoopForCausalLM",
     )
     _register_model_path(
+        "xllm.python.models.glm_loop",
+        "GlmLoopMtpForCausalLM",
+        "glm_loop_mtp",
+        "GlmLoopMtpForCausalLM",
+    )
+    _register_model_path(
         "xllm.python.models.glm5_next",
         "Glm5NextForCausalLM",
         *GLM5_NEXT_TARGET_FAMILY,
