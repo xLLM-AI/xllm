@@ -19,7 +19,6 @@ limitations under the License.
 
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
-#include "core/framework/model/model_type.h"
 
 DEFINE_string(model_id, "", "hf model name.");
 
@@ -116,24 +115,7 @@ DEFINE_int32(audio_max_decode_duration_s,
              "Maximum decoded speech-to-text audio duration in seconds. "
              "0 disables the limit.");
 
-// NOTE: This is an experimental flag,
-//       it needs to be removed after the function is stable.
-DEFINE_bool(use_cpp_chat_template,
-            true,
-            "Use native C++ chat template for supported models "
-            "(e.g. deepseek_v32, deepseek_v4, deepseek_v41) instead of Jinja. "
-            "Set to false to fallback to Jinja for debugging.");
-
 namespace xllm {
-namespace {
-
-bool is_cpp_chat_template_supported_model(const std::string& model_type) {
-  return model_type == "deepseek_v32" || model_type == "deepseek_v4" ||
-         model_type == "deepseek_v41" || model_type == "glm_moe_dsa" ||
-         is_glm5_next_target_model_type(model_type);
-}
-
-}  // namespace
 
 void ModelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(model_id);
@@ -154,7 +136,6 @@ void ModelConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(mm_download_headers);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(flashinfer_workspace_buffer_size);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(use_audio_in_video);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(use_cpp_chat_template);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(audio_max_upload_file_mb);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(audio_max_decode_duration_s);
 }
@@ -164,20 +145,6 @@ bool ModelConfig::is_python_model_impl(std::string_view model_impl) {
   // their model_impl comparison through here, so the raw config value is never
   // normalized: no separate canonicalization step is needed.
   return model_impl == "python" || model_impl == "py";
-}
-
-void ModelConfig::normalize_cpp_chat_template(const std::string& model_type) {
-  if (!use_cpp_chat_template()) {
-    return;
-  }
-
-  if (is_cpp_chat_template_supported_model(model_type)) {
-    return;
-  }
-
-  use_cpp_chat_template(false);
-  LOG(WARNING) << "use_cpp_chat_template is not supported for model_type="
-               << model_type << ", forcing use_cpp_chat_template=false.";
 }
 
 void ModelConfig::from_json(const JsonReader& json) {
@@ -197,7 +164,6 @@ void ModelConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(mm_download_headers);
   XLLM_CONFIG_ASSIGN_FROM_JSON(flashinfer_workspace_buffer_size);
   XLLM_CONFIG_ASSIGN_FROM_JSON(use_audio_in_video);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(use_cpp_chat_template);
   XLLM_CONFIG_ASSIGN_FROM_JSON(audio_max_upload_file_mb);
   XLLM_CONFIG_ASSIGN_FROM_JSON(audio_max_decode_duration_s);
 }
@@ -235,8 +201,6 @@ void ModelConfig::append_config_json(
       config_json, default_config, flashinfer_workspace_buffer_size);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, use_audio_in_video);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, use_cpp_chat_template);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, audio_max_upload_file_mb);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(

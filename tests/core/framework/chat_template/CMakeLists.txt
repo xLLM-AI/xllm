@@ -7,7 +7,6 @@ cc_test (
   SRCS
     chat_template_test.cpp
   DEPS
-    :config
     :chat_template_factory
     :glm53_chat_template
     :rust_chat_template

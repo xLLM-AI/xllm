@@ -91,9 +91,9 @@ cc_library (
     chat_template_factory.h
   SRCS
     chat_template_factory.cpp
+    native_chat_template.cpp
   DEPS
     :chat_template
-    :config
     :glm53_chat_template
     :rust_chat_template
     :deepseek_v32_cpp_template

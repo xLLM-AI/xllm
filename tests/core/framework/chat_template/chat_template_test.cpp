@@ -23,7 +23,6 @@ limitations under the License.
 
 #include "core/framework/chat_template/glm53_chat_template.h"
 #include "core/framework/chat_template/rust_chat_template.h"
-#include "core/framework/config/model_config.h"
 #include "framework/chat_template/chat_template_factory.h"
 #include "framework/chat_template/deepseek_v32_cpp_template.h"
 #include "framework/chat_template/deepseek_v4_cpp_template.h"
@@ -32,53 +31,18 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-class ScopedChatTemplateConfig final {
- public:
-  explicit ScopedChatTemplateConfig(bool enabled)
-      : old_value_(ModelConfig::get_instance().use_cpp_chat_template()) {
-    ModelConfig::get_instance().use_cpp_chat_template(enabled);
-  }
-
-  ~ScopedChatTemplateConfig() {
-    ModelConfig::get_instance().use_cpp_chat_template(old_value_);
-  }
-
- private:
-  bool old_value_;
-};
-
-TEST(ChatTemplateFactory, DeepseekUsesMiniJinjaWhenNativeDisabled) {
-  ScopedChatTemplateConfig scoped_flag(/*enabled=*/false);
+TEST(ChatTemplateFactory, NativeDeepseekIgnoresTheCheckpointTemplate) {
   TokenizerArgs args;
-  args.chat_template("{{ messages[0].content }}");
-  for (const char* model_type :
-       {"deepseek_v32", "deepseek_v4", "deepseek_v41"}) {
-    const auto impl = ChatTemplateFactory::create(args, model_type);
-    const auto prompt = impl->render_prompt({{"user", "hello"}}, {}, {});
-    ASSERT_TRUE(prompt.has_value());
-    EXPECT_EQ(prompt->text(), "hello");
-    EXPECT_TRUE(prompt->has_validated_utf8());
+  args.chat_template("{{ invalid Jinja");
+  const auto v32 = ChatTemplateFactory::create(args, "deepseek_v32");
+  EXPECT_NE(dynamic_cast<DeepseekV32CppTemplate*>(v32.get()), nullptr);
+  for (const char* type : {"deepseek_v4", "deepseek_v41"}) {
+    const auto impl = ChatTemplateFactory::create(args, type);
+    EXPECT_NE(dynamic_cast<DeepseekV4CppTemplate*>(impl.get()), nullptr);
   }
 }
 
-TEST(ChatTemplateFactory, DeepseekV4UsesCppTemplateWhenFlagEnabled) {
-  ScopedChatTemplateConfig scoped_flag(/*enabled=*/true);
-  TokenizerArgs args;
-
-  std::unique_ptr<ChatTemplate> impl =
-      ChatTemplateFactory::create(args, /*model_type=*/"deepseek_v4");
-
-  ASSERT_TRUE(impl != nullptr);
-  EXPECT_EQ(dynamic_cast<RustChatTemplate*>(impl.get()), nullptr);
-  EXPECT_EQ(dynamic_cast<DeepseekV32CppTemplate*>(impl.get()), nullptr);
-  EXPECT_NE(dynamic_cast<DeepseekV4CppTemplate*>(impl.get()), nullptr);
-}
-
-TEST(ChatTemplateFactory, UsesMiniJinjaByDefaultForModelTemplates) {
-  ModelConfig config;
-  config.from_flags();
-  config.normalize_cpp_chat_template("qwen3");
-  ScopedChatTemplateConfig scoped_flag(config.use_cpp_chat_template());
+TEST(ChatTemplateFactory, UsesMiniJinjaForModelTemplates) {
   TokenizerArgs args;
   args.chat_template(
       "{% generation %}{{ messages[0].content }}{% endgeneration %}");
@@ -88,15 +52,11 @@ TEST(ChatTemplateFactory, UsesMiniJinjaByDefaultForModelTemplates) {
 }
 
 TEST(ChatTemplateFactory, MissingTemplateOnlyFailsChatRendering) {
-  ScopedChatTemplateConfig scoped_flag(/*enabled=*/false);
   const auto impl = ChatTemplateFactory::create(TokenizerArgs{}, "qwen3");
   EXPECT_FALSE(impl->apply({{"user", "hello"}}).has_value());
 }
 
 TEST(ChatTemplateFactory, Glm53SelectsNativeForTheCheckpointTemplate) {
-  ScopedChatTemplateConfig flags(/*enabled=*/true);
-  auto& config = ModelConfig::get_instance();
-  config.normalize_cpp_chat_template("glm_moe_dsa");
   TokenizerArgs args;
   args.chat_template(
       "[gMASK]<sop>{% set effective_reasoning_effort = 'high' %}"
@@ -106,15 +66,9 @@ TEST(ChatTemplateFactory, Glm53SelectsNativeForTheCheckpointTemplate) {
   EXPECT_EQ(native->apply({{"user", "Q"}}),
             "[gMASK]<sop><|system|>Reasoning Effort: "
             "Max<|user|>Q<|assistant|><think>");
-
-  config.use_cpp_chat_template(false);
-  const auto fallback = ChatTemplateFactory::create(args, "glm_moe_dsa");
-  EXPECT_EQ(fallback->apply({}), "[gMASK]<sop>");
 }
 
 TEST(ChatTemplateFactory, EarlierGlmCheckpointsKeepTheirTemplate) {
-  ScopedChatTemplateConfig flags(/*enabled=*/true);
-  ModelConfig::get_instance().normalize_cpp_chat_template("glm_moe_dsa");
   TokenizerArgs args;
   args.chat_template(
       "[gMASK]<sop>{% set effective_reasoning_effort = 'high' %}"
@@ -124,11 +78,9 @@ TEST(ChatTemplateFactory, EarlierGlmCheckpointsKeepTheirTemplate) {
 }
 
 TEST(ChatTemplateFactory, Glm53FlashSelectsNativeByModelType) {
-  ScopedChatTemplateConfig flags(/*enabled=*/true);
   const ChatMessages messages = {
       {"user", MMContentVec{{"image_url", ImageURL{}}}}};
   for (const char* type : {"glm5_next", "glm5_3_flash", "glm5_next_text"}) {
-    ModelConfig::get_instance().normalize_cpp_chat_template(type);
     const auto impl = ChatTemplateFactory::create(TokenizerArgs{}, type);
     EXPECT_EQ(
         impl->apply(messages),
@@ -138,7 +90,6 @@ TEST(ChatTemplateFactory, Glm53FlashSelectsNativeByModelType) {
 }
 
 TEST(ChatTemplateFactory, MiniJinjaRendersGlmToolsAndReasoning) {
-  ScopedChatTemplateConfig scoped_flag(/*enabled=*/false);
   TokenizerArgs args;
   args.bos_token("[gMASK]<sop>");
   args.chat_template(
@@ -177,7 +128,6 @@ TEST(ChatTemplateFactory, MiniJinjaGuaranteesUtf8ForTheTokenizer) {
   TokenizerArgs args;
   args.chat_template("{{ messages[0].content }}");
   const ChatMessages messages = {{"user", "北京"}};
-  ScopedChatTemplateConfig config(/*enabled=*/false);
   auto renderer = ChatTemplateFactory::create(args, "glm_moe_dsa");
   auto prompt = renderer->render_prompt(messages, {}, {});
   ASSERT_TRUE(prompt.has_value());
@@ -186,15 +136,6 @@ TEST(ChatTemplateFactory, MiniJinjaGuaranteesUtf8ForTheTokenizer) {
   std::string text = std::move(*prompt).take_text();
   EXPECT_EQ(text, "北京");
   EXPECT_FALSE(PromptText(std::move(text)).has_validated_utf8());
-}
-
-TEST(ChatTemplateFactory, NativeDeepseekTakesPrecedenceOverMiniJinja) {
-  ScopedChatTemplateConfig config(/*enabled=*/true);
-  const TokenizerArgs args;
-  for (const std::string model_type : {"deepseek_v4", "deepseek_v41"}) {
-    auto impl = ChatTemplateFactory::create(args, model_type);
-    EXPECT_NE(dynamic_cast<DeepseekV4CppTemplate*>(impl.get()), nullptr);
-  }
 }
 
 TEST(RustChatTemplate, EmptyToolsAndThinkingFlagsUseRequestDefaults) {

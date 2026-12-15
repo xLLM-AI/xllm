@@ -354,9 +354,6 @@ DECLARE_bool(enable_mmrs_fusion);
 DECLARE_string(mmrs_comm_mode);
 #endif
 
-// --- chat template config ---
-DECLARE_bool(use_cpp_chat_template);
-
 DECLARE_int32(health_check_interval_ms);
 
 DECLARE_bool(enable_json_object_output);

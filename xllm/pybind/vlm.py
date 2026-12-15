@@ -88,7 +88,6 @@ class VLM:
         is_local: bool = True,
         input_shm_size: int = 1024,
         output_shm_size: int = 128,
-        use_cpp_chat_template: bool = True,
         disable_log_stats: bool = True,
         extension_impl: str = "",
         model_impl: str = "",
@@ -107,7 +106,6 @@ class VLM:
         if not os.path.exists(model):
             raise ValueError(f"model {model} not exists")
         self.model = model
-        model_type = utils._infer_model_type(model)
 
         options = Options()
         options.model_path = model
@@ -159,7 +157,6 @@ class VLM:
         options.input_shm_size = input_shm_size
         options.output_shm_size = output_shm_size
         options.disable_log_stats = disable_log_stats
-        utils._configure_cpp_chat_template(use_cpp_chat_template, model_type)
         self.master = VLMMaster(options)
 
     def finish(self) -> None:

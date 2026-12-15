@@ -13,11 +13,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "chat_template/deepseek_v4_cpp_chat_template.h"
+#include "chat_template/chat_template_factory.h"
 
 #include <gtest/gtest.h>
-
-#include <memory>
 
 #include "chat_template/chat_template.h"
 #include "chat_template/jinja_chat_template.h"
@@ -32,21 +30,55 @@ TokenizerArgs make_v4_args() {
   return args;
 }
 
-TEST(DeepseekV4CppChatTemplate, EncodeDoesNotAddSpecialTokens) {
-  std::unique_ptr<ChatTemplate> tmpl =
-      std::make_unique<DeepseekV4CppChatTemplate>(make_v4_args());
+TEST(ChatTemplateFactory, DeepseekModelsIgnoreTheCheckpointTemplate) {
+  TokenizerArgs args;
+  args.chat_template("{{ invalid Jinja");
+  for (const char* type : {"deepseek_v32", "deepseek_v4", "deepseek_v41"}) {
+    const auto tmpl = create_chat_template(args, type);
+    EXPECT_FALSE(tmpl->encode_add_special_tokens());
+    EXPECT_EQ(tmpl->apply({{"user", "Hello"}}, {}, {{"thinking", false}}),
+              "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜></think>");
+  }
+}
+
+TEST(ChatTemplateFactory, Glm53UsesNativeOnlyForMatchingCheckpoints) {
+  TokenizerArgs args;
+  args.chat_template(
+      "[gMASK]<sop>{% set effective_reasoning_effort = 'high' %}"
+      "{% macro is_list_of_outputs(m) %}{% endmacro %}");
+  const auto native = create_chat_template(args, "glm_moe_dsa");
+  EXPECT_FALSE(native->encode_add_special_tokens());
+  EXPECT_EQ(native->apply({{"user", "Q"}}, {}, {}),
+            "[gMASK]<sop><|system|>Reasoning Effort: "
+            "Max<|user|>Q<|assistant|><think>");
+  args.chat_template("jinja:{{ messages[0].content }}");
+  for (const char* type : {"glm_moe_dsa", "qwen3", ""}) {
+    const auto tmpl = create_chat_template(args, type);
+    EXPECT_TRUE(tmpl->encode_add_special_tokens());
+    EXPECT_EQ(tmpl->apply({{"user", "Q"}}, {}, {}), "jinja:Q");
+  }
+}
+
+TEST(ChatTemplateFactory, Glm53FlashPreservesMediaOrder) {
+  const Message::MMContentVec parts = {
+      {"text", "A"}, {"image_url"}, {"text", "B"}};
+  const auto tmpl = create_chat_template(TokenizerArgs{}, "glm5_3_flash");
   EXPECT_FALSE(tmpl->encode_add_special_tokens());
+  EXPECT_EQ(
+      tmpl->apply({{"user", parts}}, {}, {}),
+      "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>"
+      "A<|begin_of_image|><|image|><|end_of_image|>B<|assistant|><think>");
 }
 
 TEST(DeepseekV4CppChatTemplate, PlainTextMatchesUpstreamGolden) {
-  DeepseekV4CppChatTemplate tmpl(make_v4_args());
+  const auto tmpl = create_chat_template(make_v4_args(), "deepseek_v4");
 
   ChatMessages messages;
   messages.emplace_back("system", "You are a helpful assistant.");
   messages.emplace_back("user", "Hello");
 
   nlohmann::ordered_json kwargs = {{"thinking", false}};
-  auto prompt = tmpl.apply(messages, {}, kwargs);
+  auto prompt = tmpl->apply(messages, {}, kwargs);
   ASSERT_TRUE(prompt.has_value());
   EXPECT_EQ(*prompt,
             "<｜begin▁of▁sentence｜>You are a helpful assistant."
@@ -54,7 +86,7 @@ TEST(DeepseekV4CppChatTemplate, PlainTextMatchesUpstreamGolden) {
 }
 
 TEST(DeepseekV4CppChatTemplate, MMContentVecIsFlattened) {
-  DeepseekV4CppChatTemplate tmpl(make_v4_args());
+  const auto tmpl = create_chat_template(make_v4_args(), "deepseek_v4");
 
   // Adjacent text blocks are flattened (joined by '\n') for the upstream
   // template.
@@ -63,7 +95,7 @@ TEST(DeepseekV4CppChatTemplate, MMContentVecIsFlattened) {
   ChatMessages messages{Message("user", blocks)};
 
   nlohmann::ordered_json kwargs = {{"thinking", false}};
-  auto prompt = tmpl.apply(messages, {}, kwargs);
+  auto prompt = tmpl->apply(messages, {}, kwargs);
   ASSERT_TRUE(prompt.has_value());
   EXPECT_EQ(*prompt,
             "<｜begin▁of▁sentence｜><｜User｜>first\nsecond"
@@ -71,7 +103,7 @@ TEST(DeepseekV4CppChatTemplate, MMContentVecIsFlattened) {
 }
 
 TEST(DeepseekV4CppChatTemplate, ToolCallsBlockAndReasoningAreProjected) {
-  DeepseekV4CppChatTemplate tmpl(make_v4_args());
+  const auto tmpl = create_chat_template(make_v4_args(), "deepseek_v4");
 
   ChatMessages messages;
   messages.emplace_back("user", "weather?");
@@ -88,7 +120,7 @@ TEST(DeepseekV4CppChatTemplate, ToolCallsBlockAndReasoningAreProjected) {
 
   nlohmann::ordered_json kwargs = nlohmann::ordered_json::object();
   kwargs["thinking"] = true;
-  auto prompt = tmpl.apply(messages, {}, kwargs);
+  auto prompt = tmpl->apply(messages, {}, kwargs);
   ASSERT_TRUE(prompt.has_value());
 
   EXPECT_NE(prompt->find("<｜DSML｜tool_calls>"), std::string::npos);
@@ -96,7 +128,7 @@ TEST(DeepseekV4CppChatTemplate, ToolCallsBlockAndReasoningAreProjected) {
 }
 
 TEST(DeepseekV4CppChatTemplate, ToolResultMergesViaToolCallId) {
-  DeepseekV4CppChatTemplate tmpl(make_v4_args());
+  const auto tmpl = create_chat_template(make_v4_args(), "deepseek_v4");
 
   ChatMessages messages;
   messages.emplace_back("user", "weather?");
@@ -116,7 +148,7 @@ TEST(DeepseekV4CppChatTemplate, ToolResultMergesViaToolCallId) {
   messages.push_back(tool_msg);
 
   nlohmann::ordered_json kwargs = {{"thinking", false}};
-  auto prompt = tmpl.apply(messages, {}, kwargs);
+  auto prompt = tmpl->apply(messages, {}, kwargs);
   ASSERT_TRUE(prompt.has_value());
 
   EXPECT_NE(prompt->find("<｜User｜><tool_result>{\"temperature\":22}"
@@ -125,7 +157,7 @@ TEST(DeepseekV4CppChatTemplate, ToolResultMergesViaToolCallId) {
 }
 
 TEST(DeepseekV4CppChatTemplate, ToolsInjectionRendersV4Schema) {
-  DeepseekV4CppChatTemplate tmpl(make_v4_args());
+  const auto tmpl = create_chat_template(make_v4_args(), "deepseek_v4");
 
   ChatMessages messages;
   messages.emplace_back("user", "weather in beijing");
@@ -139,7 +171,7 @@ TEST(DeepseekV4CppChatTemplate, ToolsInjectionRendersV4Schema) {
       {"type", "object"}, {"properties", {{"city", {{"type", "string"}}}}}};
   tools.push_back(tool);
 
-  auto prompt = tmpl.apply(messages, tools, nlohmann::ordered_json::object());
+  auto prompt = tmpl->apply(messages, tools, nlohmann::ordered_json::object());
   ASSERT_TRUE(prompt.has_value());
 
   EXPECT_NE(prompt->find("### Available Tool Schemas"), std::string::npos);
@@ -147,13 +179,13 @@ TEST(DeepseekV4CppChatTemplate, ToolsInjectionRendersV4Schema) {
 }
 
 TEST(DeepseekV4CppChatTemplate, ThinkingKwargTogglesThinkBlock) {
-  DeepseekV4CppChatTemplate tmpl(make_v4_args());
+  const auto tmpl = create_chat_template(make_v4_args(), "deepseek_v4");
 
   ChatMessages messages{Message("user", "Hello")};
 
   nlohmann::ordered_json kwargs = nlohmann::ordered_json::object();
   kwargs["thinking"] = true;
-  auto thinking_on = tmpl.apply(messages, {}, kwargs);
+  auto thinking_on = tmpl->apply(messages, {}, kwargs);
   ASSERT_TRUE(thinking_on.has_value());
   EXPECT_NE(thinking_on->find("Reasoning Effort: Absolute maximum"),
             std::string::npos);
@@ -161,17 +193,17 @@ TEST(DeepseekV4CppChatTemplate, ThinkingKwargTogglesThinkBlock) {
             std::string::npos);
 
   kwargs["thinking"] = false;
-  auto thinking_off = tmpl.apply(messages, {}, kwargs);
+  auto thinking_off = tmpl->apply(messages, {}, kwargs);
   ASSERT_TRUE(thinking_off.has_value());
   EXPECT_EQ(*thinking_off,
             "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜></think>");
 }
 
 TEST(DeepseekV4CppChatTemplate, BareRequestDefaultsToHighThinking) {
-  DeepseekV4CppChatTemplate tmpl(make_v4_args());
+  const auto tmpl = create_chat_template(make_v4_args(), "deepseek_v4");
   ChatMessages messages{Message("user", "Hello")};
 
-  auto prompt = tmpl.apply(messages, {}, nlohmann::ordered_json::object());
+  auto prompt = tmpl->apply(messages, {}, nlohmann::ordered_json::object());
 
   ASSERT_TRUE(prompt.has_value());
   EXPECT_NE(prompt->find("Reasoning Effort: Absolute maximum"),
@@ -180,12 +212,12 @@ TEST(DeepseekV4CppChatTemplate, BareRequestDefaultsToHighThinking) {
 }
 
 TEST(DeepseekV4CppChatTemplate, MaxEffortWithThinkingAddsMaximumPrefix) {
-  DeepseekV4CppChatTemplate tmpl(make_v4_args());
+  const auto tmpl = create_chat_template(make_v4_args(), "deepseek_v4");
   ChatMessages messages{Message("user", "Hello")};
 
   nlohmann::ordered_json kwargs = {{"thinking", true},
                                    {"reasoning_effort", "max"}};
-  auto prompt = tmpl.apply(messages, {}, kwargs);
+  auto prompt = tmpl->apply(messages, {}, kwargs);
 
   ASSERT_TRUE(prompt.has_value());
   EXPECT_NE(prompt->find("Reasoning Effort: Beyond maximum"),
