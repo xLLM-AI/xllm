@@ -35,6 +35,7 @@ limitations under the License.
 #include "core/framework/model/dit_model_params.h"
 #include "core/framework/model_context/dit_model_context.h"
 #include "core/framework/model_loader/dit_model_loader.h"
+#include "core/framework/request/dit_request_params.h"
 #if defined(USE_NPU)
 #include "core/layers/npu/loader/rolling_weight_buffer.h"
 #endif
@@ -200,7 +201,10 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
     CHECK_EQ(generation_params.audio_sampling_rate,
              audio_processor_->sampling_rate())
         << "MiniMax-H3 sampling_rate must match the audio VAE config";
-    validate_media_sources(input.media_sources);
+    const bool is_ref2va = task_type_ == "ref2va";
+    const char* media_error =
+        minimax_h3_media_reject_reason(input.media_sources, is_ref2va);
+    CHECK(media_error == nullptr) << media_error;
     const int64_t requested_height = generation_params.height;
     const int64_t requested_width = generation_params.width;
     CHECK_GT(requested_height, 0);
@@ -237,21 +241,13 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
     const int64_t seed =
         generation_params.seed_is_set ? generation_params.seed : 42;
 
-    const bool is_ref2va = task_type_ == "ref2va";
     std::vector<std::string> keyframe_anchors;
-    size_t image_count = 0;
-    for (const MediaNamedTensor& source : input.media_sources.entries()) {
-      if (source.name == "image") {
-        ++image_count;
+    if (!is_ref2va) {
+      for (const MediaNamedTensor& source : input.media_sources.entries()) {
+        const bool last =
+            source.name == "last_image" || !keyframe_anchors.empty();
+        keyframe_anchors.emplace_back(last ? "last" : "first");
       }
-    }
-    const bool has_first_keyframe = !is_ref2va && image_count > 0;
-    const bool has_last_keyframe = !is_ref2va && image_count == 2;
-    if (has_first_keyframe) {
-      keyframe_anchors.emplace_back("first");
-    }
-    if (has_last_keyframe) {
-      keyframe_anchors.emplace_back("last");
     }
     const bool has_keyframes = !keyframe_anchors.empty();
     const bool has_video_tags =
@@ -483,42 +479,6 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
   }
 
  private:
-  void validate_media_sources(const DiTMediaSources& media_sources) const {
-    size_t image_count = 0;
-    size_t video_count = 0;
-    size_t audio_count = 0;
-    size_t video_audio_count = 0;
-    const std::vector<MediaNamedTensor>& sources = media_sources.entries();
-    for (size_t index = 0; index < sources.size(); ++index) {
-      const std::string& name = sources[index].name;
-      if (name == "image") {
-        ++image_count;
-      } else if (name == "prompt_video") {
-        ++video_count;
-      } else if (name == "prompt_audio") {
-        ++audio_count;
-      } else if (name == "prompt_audio_in_video") {
-        CHECK_GT(index, static_cast<size_t>(0));
-        CHECK_EQ(sources[index - 1].name, "prompt_video")
-            << "MiniMax-H3 embedded audio must follow its prompt_video";
-        ++video_audio_count;
-      } else {
-        CHECK(false) << "MiniMax-H3 unsupported media source name: " << name;
-      }
-    }
-    if (task_type_ == "fl2va") {
-      CHECK_LE(image_count, static_cast<size_t>(2));
-      CHECK_EQ(video_count, static_cast<size_t>(0));
-      CHECK_EQ(audio_count, static_cast<size_t>(0));
-      CHECK_EQ(video_audio_count, static_cast<size_t>(0));
-      return;
-    }
-    CHECK_LE(image_count, static_cast<size_t>(9));
-    CHECK_LE(video_count, static_cast<size_t>(1));
-    CHECK_LE(audio_count, static_cast<size_t>(1));
-    CHECK_LE(video_audio_count, video_count);
-  }
-
 #if defined(USE_NPU)
   void init_rolling_transformer() {
     torch::DeviceGuard guard(options_.device());
@@ -1263,11 +1223,10 @@ class MiniMaxH3PipelineImpl final : public torch::nn::Module {
 
     std::vector<torch::Tensor> keyframes;
     keyframes.reserve(keyframe_anchors.size());
-    const std::vector<torch::Tensor> image_sources =
-        input.media_sources.get({"image", "image"});
+    const auto& image_sources = input.media_sources.entries();
     for (size_t index = 0; index < image_sources.size(); ++index) {
       keyframes.emplace_back(visual_processor_->prepare_keyframe_image(
-          image_sources[index].select(0, 0),
+          image_sources[index].tensor.select(0, 0),
           height,
           width,
           /*is_follower=*/index > 0));

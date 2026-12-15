@@ -841,6 +841,7 @@ inline void write_dit_generation_params(RawInputSerializeContext& context,
   write_data(context.descriptor, params.cache_dit_params.enable_taylorseer);
   write_data(context.descriptor, params.cache_dit_params.taylorseer_order);
   write_string(context.descriptor, params.cache_dit_params.static_step_mask);
+  write_data(context.descriptor, params.use_seconds);
 }
 
 inline void write_dit_forward_input(RawInputSerializeContext& context,
@@ -1770,6 +1771,7 @@ inline void read_dit_generation_params(ReadContext& context,
   read_data(context, params.cache_dit_params.enable_taylorseer);
   read_data(context, params.cache_dit_params.taylorseer_order);
   read_string(context, params.cache_dit_params.static_step_mask);
+  read_data(context, params.use_seconds);
 }
 
 inline void clone_tensor_if_defined(torch::Tensor& tensor) {
@@ -1936,7 +1938,7 @@ class DiTDescriptorValidator final {
            skip(2 * sizeof(int32_t)) && skip_string() &&
            skip(sizeof(int32_t)) && skip_bool() &&
            skip(3 * sizeof(int32_t) + sizeof(double) + sizeof(int32_t)) &&
-           skip_bool() && skip(sizeof(int32_t));
+           skip_bool() && skip(sizeof(int32_t)) && skip_string() && skip_bool();
   }
 
   bool skip_named_tensors(bool has_modality) {

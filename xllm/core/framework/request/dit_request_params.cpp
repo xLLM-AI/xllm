@@ -38,7 +38,9 @@ namespace xllm {
 namespace {
 thread_local ShortUUID short_uuid;
 
-constexpr int64_t kMaxH3FrameAlignment = 16;
+// H3's causal VAE decodes 5 initial frames plus whole 17-frame clips.
+constexpr int64_t kH3InitialFrames = 5;
+constexpr int64_t kH3ClipLength = 17;
 
 std::string generate_request_id(const std::string& prefix) {
   return prefix + InstanceName::name()->get_name_hash() + "-" +
@@ -223,11 +225,19 @@ const char* minimax_h3_generation_reject_reason(
       generation_params.video_fps <= 0.0) {
     return "MiniMax-H3 fps must be finite and positive";
   }
-  const double frames = static_cast<double>(generation_params.num_frames);
-  const double duration = frames / generation_params.video_fps;
-  const double max_aligned_duration =
-      (frames + kMaxH3FrameAlignment) / generation_params.video_fps;
-  if (duration < 5.0 || max_aligned_duration > 15.0) {
+  if (generation_params.use_seconds) {
+    if (generation_params.video_fps != 24.0 || generation_params.seconds < 4 ||
+        generation_params.seconds > 15) {
+      return "Python MiniMax-H3 seconds requires 4 to 15 seconds at 24 fps";
+    }
+    return nullptr;
+  }
+  const int64_t frames = generation_params.num_frames;
+  const int64_t padding =
+      (kH3InitialFrames + kH3ClipLength - frames % kH3ClipLength) %
+      kH3ClipLength;
+  if (frames / generation_params.video_fps < 5.0 ||
+      (frames + padding) / generation_params.video_fps > 15.0) {
     return "MiniMax-H3 duration must be between 5 and 15 seconds";
   }
   return nullptr;
@@ -258,11 +268,14 @@ const char* minimax_h3_media_reject_reason(const DiTMediaSources& media_sources,
   size_t image_count = 0;
   size_t video_count = 0;
   size_t audio_count = 0;
-  size_t video_audio_count = 0;
   const auto& sources = media_sources.entries();
   for (size_t index = 0; index < sources.size(); ++index) {
     const MediaNamedTensor& source = sources[index];
-    if (source.name == "image") {
+    if (source.name == "image" || source.name == "last_image") {
+      if (source.name == "last_image" &&
+          (is_ref2va || index + 1 != sources.size())) {
+        return "MiniMax-H3 last_image must be the final FL2VA keyframe";
+      }
       if (source.modality != "image") {
         return "MiniMax-H3 image source must use image modality";
       }
@@ -282,20 +295,24 @@ const char* minimax_h3_media_reject_reason(const DiTMediaSources& media_sources,
           sources[index - 1].name != "prompt_video") {
         return "MiniMax-H3 embedded audio must follow a prompt_video";
       }
-      ++video_audio_count;
     } else {
       return "MiniMax-H3 unsupported media source name";
     }
   }
   if (is_ref2va) {
-    if (image_count > 9 || video_count > 1 || audio_count > 1 ||
-        video_audio_count > video_count) {
-      return "MiniMax-H3 Ref2VA accepts at most 9 images, 1 video, 1 audio";
+    if (image_count + video_count == 0) {
+      return "MiniMax-H3 Ref2VA requires an image or video reference";
+    }
+    // A soundtrack belongs to the preceding video, not to the standalone audio
+    // quota.
+    if (image_count > 9 || video_count > 3 || audio_count > 3 ||
+        image_count + video_count + audio_count > 12) {
+      return "MiniMax-H3 Ref2VA accepts up to 9 images, 3 videos, 3 audio "
+             "clips and 12 references total";
     }
     return nullptr;
   }
-  if (image_count > 2 || video_count > 0 || audio_count > 0 ||
-      video_audio_count > 0) {
+  if (image_count > 2 || video_count > 0 || audio_count > 0) {
     return "MiniMax-H3 FL2VA accepts at most two images";
   }
   return nullptr;
@@ -569,6 +586,11 @@ DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
     }
     if (params.has_seconds()) {
       generation_params.seconds = params.seconds();
+      // Preserve frame-based requests from clients that populate both fields.
+      generation_params.use_seconds =
+          !params.has_num_frames() &&
+          ModelConfig::is_python_model_impl(
+              ModelConfig::get_instance().model_impl());
     }
     if (params.has_boundary_ratio()) {
       generation_params.boundary_ratio = params.boundary_ratio();

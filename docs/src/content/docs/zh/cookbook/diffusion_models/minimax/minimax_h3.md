@@ -44,9 +44,35 @@ hf download MiniMaxAI/MiniMax-H3 \
 
 ## 文本条件
 
-当前 H3 管线要求调用方提供与模型配套的文本编码器生成的文本条件，
-不会仅根据 `input.prompt` 自动执行文本编码。xLLM 当前不提供 H3 文本编码的
-预处理命令；以下请求从已有编码器输出开始，不能直接仅用原始文本运行。
+原始提示词可通过 `xllm video` 启动 Python 视频网关。它默认在 CPU 上加载配套的
+Qwen3-VL 编码器，也可用 `--encoder-device` 指定独立设备。在 H3 环境安装
+`aiohttp` 和 `pydantic>=2`。
+
+```bash
+xllm video --model "$MODEL_PATH" --port 8001
+```
+
+```bash
+curl http://127.0.0.1:8001/v1/videos -H 'Content-Type: application/json' \
+  -d '{"prompt":"Three cats walk along a beach"}'
+```
+
+`POST /v1/videos` 创建任务。`GET /v1/videos` 列出任务，
+`GET /v1/videos/{id}` 查询生命周期和进度，
+`GET /v1/videos/{id}/content?index=0&wait=true` 等待并下载结果。
+`DELETE /v1/videos/{id}` 取消活动任务或删除已完成记录。结果在内存保留一小时，
+默认最多 64 个任务。可重复指定 `--fl2va-url`、`--ref2va-url` 配置各分区。
+
+网关默认每帧最多 1,032,192 像素（`--max-image-area`），已保存和接收中的 MP4
+共用 1024 MiB（`--result-cache-mib`）。优先淘汰最早提交的已结束任务，活动任务超出预算时生成失败。
+
+设置 `task=fl2va` 或 `ref2va`，并按序传入包含模态和 Base64 数据的 `media_sources`。
+FL2VA 接受一张或两张图像。单尾帧设置 `name=last_image`。Ref2VA 要求视觉输入，
+最多接受九张图、三个视频和三段独立音频，总数不超过十二项。视频参考可设置
+`use_audio=true` 复用同一文件的音轨。Ref2VA 也接受 multipart 文件上传，按序传入
+`media_sources` JSON 描述及对应的 `media=@file` 字段。
+
+直接调用同步接口 `/v1/video/generation` 时仍须提供预编码条件。
 先取得配套 H3 编码器生成的特征和 token 标签，再将包含以下字段的 PyTorch
 字典保存为 `conditioning.pt`。提示词、特征和标签必须来自同一次编码：
 
@@ -242,17 +268,21 @@ ffprobe -v error -show_entries \
 ```
 
 使用 FL2VA 关键帧时，在 `input.media_sources` 中先传首帧，可再传一张尾帧。
-每项的 `name` 和 `modality` 都设为 `image`。使用 Base64 传输时，将
+默认使用 `image`，单尾帧设置 `name=last_image`、`modality=image`。使用 Base64 传输时，将
 `type` 设为 `base64`，并将编码后的图像数据填入 `base64` 字段。
 生成 prompt embedding 和 token tags 时，使用同一组图片和顺序。
 `--model_impl=python` 支持相同的请求格式。各 TP 组的主 rank 启动时将视频编码器权重
 保存在主存，在首个关键帧请求时移入 NPU，后续请求复用驻留的编码器。
 
-当前服务仅支持 batch 1 和 `num_videos_per_prompt=1`。分辨率和帧数会按模型要求
-对齐，对齐后时长需在 5～15 秒之间；上述请求生成 1344×768、124 帧、24 FPS 的音视频。
+同步接口仅支持 batch 1 和 `num_videos_per_prompt=1`。使用 `num_frames` 时按模型对齐到
+5～15 秒，上述请求生成 1344×768、124 帧、24 FPS 的音视频。Python 后端也可单独传
+`seconds`（24 FPS 下 4～15 秒），按指定时长裁剪音视频。
 其他任务、权重格式、精度和并行布局需单独验证。
 
 ## Python eager Cache-DiT
+
+Python TP 可用 `--dit_minimax_h3_adaln_cache_steps=50` 跨请求复用 50 步的 AdaLN 投影，
+默认值 0 关闭复用。每卡额外保留一套调制表。
 
 TP 大于 1 且关闭 Cache-DiT 时，权重驻留的 Python eager 路径先计算各层本地 AdaLN 投影，
 再在每次 denoiser 调用中合并为一次 gather，保持 FP32 SiLU 和 BF16 调制的运算顺序。

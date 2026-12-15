@@ -578,7 +578,7 @@ def launch_server(argv: Sequence[str] | None = None) -> int:
 def _exec_binary(argv: Sequence[str]) -> NoReturn:
     # Replace this process with the packaged xllm binary so `xllm <args>`
     # behaves exactly like invoking the binary directly (same pid, signals,
-    # stdio, and exit code). Any argument other than the `serve` subcommand is
+    # stdio, and exit code). Arguments outside the Python subcommands are
     # forwarded verbatim, which keeps `xllm --model ...` working for users who
     # start the server through the binary directly.
     try:
@@ -594,6 +594,12 @@ def _exec_binary(argv: Sequence[str]) -> NoReturn:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = list(sys.argv[1:] if argv is None else argv)
+
+    if args and args[0] == "video":
+        from xllm.entrypoints.video_server import main as serve_video
+
+        serve_video(args[1:])
+        return
 
     if args and args[0] == "serve":
         raise SystemExit(launch_server(args[1:]))

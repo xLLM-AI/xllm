@@ -100,4 +100,5 @@ message DiTGenerationParams {
   optional int32 audio_sampling_rate = 30;
   bool enable_cache_dit = 31;
   CacheDiTParams cache_dit_params = 32;
+  bool use_seconds = 33;
 }
