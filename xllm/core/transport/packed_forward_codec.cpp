@@ -2360,10 +2360,16 @@ inline void deserialize_forward_input_payload(
                 manager_table,
                 /*stream=*/nullptr,
                 /*force_host_materialize=*/true);
-    // Clone to decouple from shared memory buffer. With schedule_overlap the
-    // buffer may be overwritten by the next step while the worker is still
-    // reading multi_block_tables (which stay on CPU for DSA metadata).
-    input_params.multi_block_tables.emplace_back(manager_table.clone());
+    // Keep the table independent of the shared buffer across overlapping steps.
+    // Graph replay uploads request tables directly. A pageable clone makes
+    // even a non-blocking H2D copy wait for the preceding draft graph on NPU.
+    const bool pin_table = device.is_privateuseone() &&
+                           input_params.meta.is_prefilling_.has_value() &&
+                           input_params.meta.num_sequences > 0;
+    auto& table =
+        input_params.multi_block_tables.emplace_back(torch::empty_like(
+            manager_table, manager_table.options().pinned_memory(pin_table)));
+    table.copy_(manager_table);
   }
   CHECK_EQ(context.descriptor_cursor, descriptor_base + layout.descriptor_bytes)
       << "forward input descriptor was not consumed exactly";
