@@ -106,7 +106,7 @@ class StaticGraphAttentionMetadata:
     kv_split_size: int = 1
     kv_split_rank: int = 0
     has_kv_shard: bool = False
-    multi_block_tables: Sequence[torch.Tensor | None] = ()
+    multi_block_tables: tuple[torch.Tensor, ...] = ()
     dsa_metadata: object | None = None
     dsa_positions: torch.Tensor | None = None
     dsa_cos_sin: torch.Tensor | None = None

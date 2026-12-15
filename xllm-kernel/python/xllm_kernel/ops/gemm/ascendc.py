@@ -13,6 +13,7 @@ if current_platform.is_npu():
     from xllm_kernel import _ascendc_opp  # noqa: F401
 
     torch.ops.xllm_kernel.prepare_quant_matmul_out()
+    _native_quant_matmul = getattr(torch.ops.xllm_ops, "quant_matmul", None)
     _quant_matmul_out = torch.ops.xllm_kernel.quant_matmul_out.default
     register_kernel(
         name="npu.ascendc.quant_matmul_out",
@@ -53,5 +54,7 @@ if current_platform.is_npu():
                 bias=bias,
                 output_dtype=output_dtype,
             )
+        if _native_quant_matmul is not None:
+            return _native_quant_matmul.default(x1, x2, transpose2, scale, offset, pertoken_scale, bias, output_dtype)
         output = x1.new_empty((*x1.shape[:-1], x2.shape[0]), dtype=output_dtype or torch.int8)
         return _quant_matmul_out(x1, x2, transpose2, scale, offset, pertoken_scale, bias, output_dtype, output)

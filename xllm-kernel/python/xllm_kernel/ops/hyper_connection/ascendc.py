@@ -17,7 +17,7 @@ register_kernel(
     solution="ascendc",
     binding="aclnn",
     contract=HC_PRE_CONTRACT,
-)(torch.ops.xllm_kernel.hc_pre.default)
+)(getattr(torch.ops.xllm_ops, "hc_pre", torch.ops.xllm_kernel.hc_pre).default)
 register_kernel(
     name="npu.ascendc.hc_post",
     platform=PlatformEnum.NPU,
@@ -26,7 +26,7 @@ register_kernel(
     solution="ascendc",
     binding="aclnn",
     contract=HC_POST_CONTRACT,
-)(torch.ops.xllm_kernel.hc_post.default)
+)(getattr(torch.ops.xllm_ops, "hc_post", torch.ops.xllm_kernel.hc_post).default)
 
 HAS_HC_PRE_DELAYED = torch.ops.xllm_kernel.supports_fused_hc_pre()
 if HAS_HC_PRE_DELAYED:

@@ -804,7 +804,6 @@ class DeepseekMoE(nn.Module):
             self.w2,
             self.num_experts,
             0,
-            self.num_experts,
         )
         return routed + self.shared_experts(hidden)
 

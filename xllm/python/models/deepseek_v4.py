@@ -704,16 +704,14 @@ class DeepseekV4Attention(Attention):
         hidden: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
+        *,
+        pertoken_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        kv = self.kv_a_layernorm(self.kv_proj(hidden))
-        kv = kv.view(-1, 1, self.head_dim)
-        kernels.npu_inplace_partial_rotary_mul(
-            kv,
-            cos,
-            sin,
-            self.nope_head_dim,
-            self.rope_head_dim,
+        projected = (
+            self.kv_proj(hidden) if pertoken_scale is None else self.kv_proj.forward_quantized(hidden, pertoken_scale)
         )
+        kv = self.kv_a_layernorm(projected).view(-1, 1, self.head_dim)
+        kernels.npu_inplace_partial_rotary_mul(kv, cos, sin, self.nope_head_dim)
         return kv
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:  # type: ignore[override]
@@ -725,20 +723,21 @@ class DeepseekV4Attention(Attention):
         cp_ctx = dsa.v4_cp_context
         kv_hidden = cp_ctx.gather_restore(hidden) if cp_ctx is not None else hidden
 
-        q_a = self.q_a_proj(hidden)
+        hidden_int8, hidden_scale = kernels.dynamic_quant(hidden)
+        q_a = self.q_a_proj.forward_quantized(hidden_int8, hidden_scale)
         qr, qr_pertoken_scale = rms_norm_dynamic_quant(q_a, self.q_a_layernorm.weight, self.q_a_layernorm.eps)
         q = self.q_b_proj.forward_quantized(qr, qr_pertoken_scale).view(num_tokens, self.num_heads, self.head_dim)
         q = cast("torch.Tensor", kernels.rms_norm(q, self.q_rms_gamma, self.q_a_layernorm.eps))
 
         ratio = self.compress_ratio
         cos, sin = dsa.input_rope_by_ratio[ratio]
-        kernels.npu_inplace_partial_rotary_mul(q, cos, sin, self.nope_head_dim, self.rope_head_dim)
+        kernels.npu_inplace_partial_rotary_mul(q, cos, sin, self.nope_head_dim)
 
-        if cp_ctx is not None:
-            kv_cos, kv_sin = cp_ctx.global_rope_by_ratio[ratio]
+        if cp_ctx is None:
+            kv_tensor = self.project_kv(hidden_int8, cos, sin, pertoken_scale=hidden_scale)
         else:
-            kv_cos, kv_sin = cos, sin
-        kv_tensor = self.project_kv(kv_hidden, kv_cos, kv_sin)
+            kv_cos, kv_sin = cp_ctx.global_rope_by_ratio[ratio]
+            kv_tensor = self.project_kv(kv_hidden, kv_cos, kv_sin)
 
         attn_out = backend.execute(
             q,
@@ -754,10 +753,8 @@ class DeepseekV4Attention(Attention):
         kernels.npu_inplace_partial_rotary_mul(
             attn_out,
             cos,
-            sin,
+            dsa.inverse_input_sin_by_ratio[ratio],
             self.nope_head_dim,
-            self.rope_head_dim,
-            inverse=True,
         )
         out = attn_out.view(num_tokens, self.n_local_groups, -1)
         # Match C++ DSAttentionImpl exactly. A flattened F.linear is
@@ -881,9 +878,7 @@ class DeepseekV4Indexer(nn.Module):
         if self.rope_dim > 0:
             cos, sin = dsa.input_rope_by_ratio[4]
             rope_start_dim = max(self.head_dim - self.rope_dim, 0)
-            kernels.npu_inplace_partial_rotary_mul(
-                q_idx, cos.to(q_idx.dtype), sin.to(q_idx.dtype), rope_start_dim, self.rope_dim
-            )
+            kernels.npu_inplace_partial_rotary_mul(q_idx, cos.to(q_idx.dtype), sin.to(q_idx.dtype), rope_start_dim)
         q_idx = self._rotate_hadamard(q_idx)
         weights = self.weights_proj(hidden) * self.softmax_scale
         kv = _compress_kv(
@@ -1006,13 +1001,11 @@ class DeepseekV4MoE(nn.Module):
         self.experts_w2 = nn.Parameter(torch.empty(0, dtype=torch.int8, device=device), requires_grad=False)
         self.register_buffer("experts_w13_scale", torch.empty(0, dtype=torch.float32, device=device))
         self.register_buffer("experts_w13_scale_second", torch.empty(0, dtype=torch.float32, device=device))
-        self.register_buffer("experts_w13_offset", torch.empty(0, dtype=torch.float32, device=device))
         self.register_buffer(
             "experts_w2_scale",
             torch.empty(0, dtype=torch.bfloat16 if dtype == torch.bfloat16 else torch.float32, device=device),
         )
         self.register_buffer("experts_w2_scale_second", torch.empty(0, dtype=torch.float32, device=device))
-        self.register_buffer("experts_w2_offset", torch.empty(0, dtype=torch.float32, device=device))
         self.register_buffer("experts_w13_scale_bias", torch.empty(0, dtype=torch.float32, device=device))
         self.register_buffer("experts_w2_scale_bias", torch.empty(0, dtype=torch.float32, device=device))
 
@@ -1062,8 +1055,14 @@ class DeepseekV4MoE(nn.Module):
             self.experts_w2_scale_bias.data = self.experts_w2_scale_bias.transpose(1, 2).contiguous().sum(1)
         else:
             # W8A8 grouped path: [expert, out, in] -> [expert, in, out].
-            self.experts_w13.data = self.experts_w13.data.transpose(1, 2).contiguous()
-            self.experts_w2.data = self.experts_w2.data.transpose(1, 2).contiguous()
+            w13 = self.experts_w13.data.transpose(1, 2)
+            w2 = self.experts_w2.data.transpose(1, 2)
+            if w13.device.type == "npu":
+                w13, w2 = kernels.prepare_grouped_moe_weights(w13, w2)
+            else:
+                w13, w2 = w13.contiguous(), w2.contiguous()
+            self.experts_w13.data = w13
+            self.experts_w2.data = w2
             self.experts_w13_scale.data = self.experts_w13_scale.data.squeeze(-1).contiguous()
             scale_dtype = torch.bfloat16 if self.shared_expert_gate.weight.dtype == torch.bfloat16 else torch.float32
             self.experts_w2_scale.data = self.experts_w2_scale.data.squeeze(-1).to(scale_dtype).contiguous()
@@ -1102,21 +1101,17 @@ class DeepseekV4MoE(nn.Module):
             out_flag=False,
         )
 
-        if self.ep_size > 1 or self.w4a8_dynamic:
+        if self.w4a8_dynamic:
             local_mask = (topk_idx >= self.start_expert_id) & (
                 topk_idx < self.start_expert_id + self.num_experts_per_rank
             )
             topk_weights = topk_weights * local_mask.to(topk_weights.dtype)
-
-        # 3) Expert computation with pre-selected routing (EP-sharded).
-        if self.w4a8_dynamic:
             # W4A8_DYNAMIC uses the same two grouped GEMMs as C++
             # forward_expert: W4 GMM1 -> SwiGLU -> dynamic int8 -> W4 GMM2.
-            sorted_hidden, expanded_row_idx, group_list, per_token = moe_init_routing_v2(
+            sorted_hidden, expanded_row_idx, group_list, _ = moe_init_routing_v2(
                 hidden,
                 topk_idx.to(torch.int32),
                 scale=None,
-                active_num=hidden.size(0) * topk_idx.size(-1),
                 expert_num=self.num_total_experts,
                 expert_tokens_num_type=1,
                 expert_tokens_num_flag=True,
@@ -1174,12 +1169,10 @@ class DeepseekV4MoE(nn.Module):
                 self.experts_w2,
                 self.experts_w13_scale,
                 self.experts_w2_scale,
-                self.experts_w13_offset,
-                self.experts_w2_offset,
-                self.num_total_experts,
-                self.start_expert_id,
-                self.num_experts_per_rank,
-                self.cfg.swiglu_limit,
+                num_total_experts=self.num_total_experts,
+                start_expert_id=self.start_expert_id,
+                swiglu_limit=self.cfg.swiglu_limit,
+                fuse_input_quantization=True,
             )
         # 4) Shared experts + C++-ordered TP/EP reductions.
         shared_out: torch.Tensor = self.shared_experts(hidden)
@@ -1345,9 +1338,7 @@ class _DeepseekV4ForwardSetup:
             metadata.dsa_positions = positions.to(torch.int64).contiguous()
             metadata.dsa_cos_sin = self.rotary.cos_sin_cache
             metadata.dsa_c4_cos_sin = metadata.dsa_c128_cos_sin = self.compress_rotary.cos_sin_cache
-            backend.prepare_dsa_metadata_for_forward(metadata)
-        if cp_ctx is not None:
-            backend.localize_dsa_metadata_for_cp(cp_ctx, metadata)
+            backend.prepare_dsa_metadata_for_forward(metadata, cp_context=cp_ctx)
         return cp_ctx
 
 
@@ -1762,9 +1753,6 @@ class DeepseekV4ForCausalLM(PyModelBase):
         if probe_down_bias is not None:
             w13_scale_bias.data = torch.empty_like(w13_scale)
             w2_scale_bias.data = torch.empty(nepr, *probe_down_bias.shape, dtype=torch.float32, device=device)
-        else:
-            mlp.get_buffer("experts_w13_offset").data = torch.zeros_like(w13_scale)
-            mlp.get_buffer("experts_w2_offset").data = torch.zeros_like(w2_scale, dtype=torch.float32)
         for local_idx in range(nepr):
             e = source_prefix + f"experts.{start + local_idx}."
             gate_weight = probe_gate if local_idx == 0 else _read_expert_weight(e + gate_name + ".weight", gate_shape)

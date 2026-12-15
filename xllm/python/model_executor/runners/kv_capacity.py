@@ -22,22 +22,6 @@ from collections.abc import Sequence
 REQUEST_DECODE_WARMUP_CONTEXT_PAGES = 16
 
 
-def request_decode_kv_capacity_buckets(
-    page_size: int, max_pages: int, num_tokens: int, num_requests: int
-) -> tuple[int, ...]:
-    """Cover the full request-row KV context with capacities, largest first."""
-    if any(type(value) is not int or value <= 0 for value in (page_size, max_pages, num_tokens, num_requests)):
-        raise ValueError("Request-row decode graph page and query capacities must be positive integers")
-    query_width = num_tokens // num_requests
-    minimum_pages = REQUEST_DECODE_WARMUP_CONTEXT_PAGES + (query_width + page_size - 1) // page_size
-    pages = min(1 << (minimum_pages - 1).bit_length(), max_pages)
-    buckets = [pages]
-    while pages < max_pages:
-        pages = min(pages * 2, max_pages)
-        buckets.append(pages)
-    return tuple(reversed(buckets))
-
-
 def kv_capacity_buckets(max_pages: int) -> tuple[int, ...]:
     """Retain full context with four-page, eightfold-growing graph tiers.
 

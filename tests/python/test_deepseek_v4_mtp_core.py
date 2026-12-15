@@ -152,11 +152,10 @@ def test_mtp_forward_uses_dummy_flag_from_graph_metadata() -> None:
     metadata = StaticGraphAttentionMetadata(
         slot_mapping=torch.zeros(1, dtype=torch.int32),
         is_dummy=True,
+        dsa_graph_mode=True,
+        dsa_metadata=SimpleNamespace(input_rope_by_ratio={}),
     )
-    backend = SimpleNamespace(
-        reset_forward=lambda _metadata: None,
-        prepare_dsa_metadata_for_forward=lambda _metadata: None,
-    )
+    backend = SimpleNamespace()
 
     input_ids = torch.tensor([1], dtype=torch.int32)
     positions = torch.tensor([0], dtype=torch.int32)

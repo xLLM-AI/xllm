@@ -645,12 +645,11 @@ class TestDecodeAclGraphSpeculativeMetadata:
         )
         embedding = torch.zeros(batch_size, 3) if with_embedding else None
         topk = torch.zeros(batch_size, 1, 1, dtype=torch.int32) if with_topk else None
-        graph_key = runner._graph_key(
-            padded_batch_size,
-            padded_num_requests=padded_batch_size,
-            input_embedding=embedding,
-            mtp_topk_indices=topk,
-        )
+        metadata = self._decode_metadata(batch_size)
+        tokens = torch.arange(batch_size, dtype=torch.int32)
+        preparation = runner.prepare_execution(tokens, metadata, embedding, topk)
+        assert preparation is not None
+        graph_key = runner._resolve_graph_key(tokens, preparation, embedding, topk)
         runner._graphs[graph_key] = entry
 
         replay_stream = MagicMock()
@@ -665,20 +664,12 @@ class TestDecodeAclGraphSpeculativeMetadata:
             Stream=MagicMock(return_value=update_stream),
             Event=MagicMock(side_effect=[replay_done_event, update_done_event]),
         )
-        metadata = self._decode_metadata(batch_size)
-
         with (
             patch.object(torch, "npu", fake_npu, create=True),
             patch.object(runner, "_fill_entry"),
             patch.object(runner, "_update_graph_tasks") as update_graph_tasks,
         ):
-            output = runner.execute(
-                torch.arange(batch_size, dtype=torch.int32),
-                torch.arange(batch_size, dtype=torch.int32),
-                metadata,
-                embedding,
-                topk,
-            )
+            output = runner.execute(tokens, tokens, metadata, embedding, topk, preparation=preparation)
 
         assert output.shape == (batch_size, 3)
         detached = num_decode_tokens_per_req > 1 or with_embedding or with_topk
@@ -989,7 +980,6 @@ def test_eager_runner_installs_cp_context(is_mla: bool, model_owned_cp: bool) ->
         runner.execute(torch.zeros(8), torch.arange(8), metadata)
     if model_owned_cp:
         build.assert_not_called()
-        assert runner.attention_backend._metadata is metadata
     else:
         build.assert_called_once_with([3, 5], kv_lengths, 4, 2, torch.device("cpu"))
     runner.model.assert_called_once()
