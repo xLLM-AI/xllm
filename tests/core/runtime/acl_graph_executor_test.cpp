@@ -49,6 +49,7 @@ limitations under the License.
 #include "core/runtime/acl_graph_persistent_param.h"
 #include "core/runtime/base_executor_impl.h"
 #include "core/runtime/decode_graph_bucket.h"
+#include "core/runtime/dspark_proposal_graph.h"
 #include "core/runtime/options.h"
 #include "core/runtime/speculative_worker_impl.h"
 #include "core/util/scope_guard.h"
@@ -87,6 +88,22 @@ class AclGraphExecutorTestEnvironment : public ::testing::Environment {
     ::testing::AddGlobalTestEnvironment(new AclGraphExecutorTestEnvironment);
 
 namespace xllm {
+
+TEST(DSparkProposalGraphTest, ReplayReadsNewInputsAndKeepsPriorTokens) {
+  const torch::Device device("npu:0");
+  const auto logits = torch::tensor({{1.0f, 2.0f}, {3.0f, 0.0f}}).to(device);
+  const auto anchors = torch::tensor({1, 0}, torch::kLong).to(device);
+  auto propose = [](const torch::Tensor& scores, const torch::Tensor& ids) {
+    return scores.index_select(0, ids).argmax(-1);
+  };
+  npu::DSparkProposalGraph graph(logits, anchors, propose);
+  auto first = graph.replay(logits, anchors);
+  auto updated = -logits;
+  auto next = torch::zeros_like(anchors);
+  auto second = graph.replay(updated, next);
+  EXPECT_TRUE(torch::equal(first, propose(logits, anchors)));
+  EXPECT_TRUE(torch::equal(second, propose(updated, next)));
+}
 
 TEST(DeepseekV4MetadataInputTest, KeepsOnlyDraftRegisteredBlockTables) {
   ModelParams target_input_params;

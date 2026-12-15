@@ -59,6 +59,7 @@ cc_library(
     dflash_worker_impl.h
     dflash2_worker_impl.h
     dspark_worker_impl.h
+    $<$<BOOL:${USE_NPU}>:dspark_proposal_graph.h>
     worker_rendezvous.h
   SRCS
     options.cpp

@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "core/common/types.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/util/tensor_helper.h"
@@ -32,6 +33,16 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
+
+#if defined(USE_NPU)
+bool DSparkWorkerImpl::init_model(const std::string& model_weights_path,
+                                  int32_t random_seed,
+                                  MasterStatus master_status) {
+  proposal_graphs_.clear();
+  return DFlashWorkerImpl::init_model(
+      model_weights_path, random_seed, master_status);
+}
+#endif
 
 torch::Tensor DSparkWorkerImpl::build_draft_logits_indices(
     int32_t num_reqs) const {
@@ -67,8 +78,6 @@ std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::run_decode_draft(
 
   const int64_t num_reqs = base_logits.size(/*dim=*/0);
   const int64_t draft_vocab_size = base_logits.size(/*dim=*/-1);
-  auto token_ids =
-      torch::empty({num_reqs, num_speculative_tokens}, anchors.options());
   const auto logits_options = probabilistic
                                   ? base_logits.options().dtype(torch::kFloat32)
                                   : base_logits.options();
@@ -86,31 +95,67 @@ std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::run_decode_draft(
   if (remap_draft_logits) {
     draft_logits.fill_(-std::numeric_limits<float>::infinity());
   }
-  const auto workspace =
-      !retain_draft_logits || remap_draft_logits
-          ? torch::empty({num_reqs, draft_vocab_size}, logits_options)
-          : torch::Tensor();
-  auto previous = anchors;
-  for (int64_t step = 0; step < num_speculative_tokens; ++step) {
-    auto bias = draft_impl_->get_causal_lm()->dspark_markov_bias(previous);
-    CHECK_EQ(bias.sizes(), torch::IntArrayRef({num_reqs, draft_vocab_size}))
-        << "DSpark markov bias must be [rows, draft_model_vocab].";
-    torch::Tensor step_logits =
-        workspace.defined() ? workspace : draft_logits.select(/*dim=*/1, step);
-    torch::add_out(step_logits, base_logits.select(/*dim=*/1, step), bias);
+  auto propose = [&](const torch::Tensor& proposal_logits,
+                     const torch::Tensor& proposal_anchors) {
+    auto token_ids = torch::empty({num_reqs, num_speculative_tokens},
+                                  proposal_anchors.options());
+    const auto workspace =
+        !retain_draft_logits || remap_draft_logits
+            ? torch::empty({num_reqs, draft_vocab_size}, logits_options)
+            : torch::Tensor();
+    auto previous = proposal_anchors;
+    for (int64_t step = 0; step < num_speculative_tokens; ++step) {
+      auto bias = draft_impl_->get_causal_lm()->dspark_markov_bias(previous);
+      CHECK_EQ(bias.sizes(), torch::IntArrayRef({num_reqs, draft_vocab_size}))
+          << "DSpark markov bias must be [rows, draft_model_vocab].";
+      torch::Tensor step_logits = workspace.defined()
+                                      ? workspace
+                                      : draft_logits.select(/*dim=*/1, step);
+      torch::add_out(
+          step_logits, proposal_logits.select(/*dim=*/1, step), bias);
 
-    auto sampled = sample(step_logits, sampling);
-    maybe_broadcast_spec_tokens(sampled.next_tokens, sampling.sampling_mode());
-    if (remap_draft_logits) {
-      draft_vocab_.draft_id_to_target_id(sampled.next_tokens,
-                                         &step_logits,
-                                         draft_logits.select(/*dim=*/1, step));
-    } else {
-      draft_vocab_.draft_id_to_target_id(sampled.next_tokens);
+      auto sampled = sample(step_logits, sampling);
+      maybe_broadcast_spec_tokens(sampled.next_tokens,
+                                  sampling.sampling_mode());
+      if (remap_draft_logits) {
+        draft_vocab_.draft_id_to_target_id(
+            sampled.next_tokens,
+            &step_logits,
+            draft_logits.select(/*dim=*/1, step));
+      } else {
+        draft_vocab_.draft_id_to_target_id(sampled.next_tokens);
+      }
+      token_ids.select(/*dim=*/1, step).copy_(sampled.next_tokens);
+      previous = sampled.next_tokens;
     }
-    token_ids.select(/*dim=*/1, step).copy_(sampled.next_tokens);
-    previous = sampled.next_tokens;
+    return token_ids;
+  };
+
+  torch::Tensor token_ids;
+#if defined(USE_NPU)
+  // Capture only fixed greedy shapes with no request-owned logits transforms
+  // or CP broadcasts. Each graph retains a full block of vocabulary logits.
+  constexpr int64_t kMaxProposalBatch = 32;
+  const bool capture_proposal =
+      options_.enable_graph() && !probabilistic &&
+      parallel_args_.cp_size() == 1 &&
+      is_deepseek_v4_family(impl_->context_.get_model_args().model_type()) &&
+      num_reqs > 0 && num_reqs <= kMaxProposalBatch &&
+      (num_reqs & (num_reqs - 1)) == 0 && !sampling.logits_bias().defined() &&
+      !sampling.repetition_penalties().defined() &&
+      !sampling.frequency_penalties().defined() &&
+      !sampling.presence_penalties().defined();
+  if (capture_proposal) {
+    auto graph =
+        proposal_graphs_.try_emplace(num_reqs, base_logits, anchors, propose)
+            .first;
+    token_ids = graph->second.replay(base_logits, anchors);
+  } else {
+    token_ids = propose(base_logits, anchors);
   }
+#else
+  token_ids = propose(base_logits, anchors);
+#endif
   COUNTER_ADD(speculative_execution_latency_seconds_draft,
               draft_timer.elapsed_seconds());
   return {std::move(token_ids), std::move(draft_logits)};
