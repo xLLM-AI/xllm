@@ -142,4 +142,5 @@ VCPKG_BINARY_SOURCES="clear;files,/opt/xllm/vcpkg-cache,readwrite" \
 "$VCPKG_ROOT/vcpkg" list --x-install-root=/tmp/xllm-vcpkg-installed \
     > /opt/xllm/vcpkg-manifest/packages.txt
 git -C "$VCPKG_ROOT" rev-parse HEAD > /opt/xllm/vcpkg-manifest/vcpkg.commit
+bash "$SCRIPT_DIR/install_etcd_cpp.sh" /tmp/xllm-vcpkg-installed
 rm -rf /tmp/xllm-vcpkg-installed "$VCPKG_ROOT/buildtrees" "$VCPKG_ROOT/packages"

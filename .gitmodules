@@ -1,7 +1,3 @@
-[submodule "third_party/cpprestsdk"]
-	path = third_party/cpprestsdk
-	url = https://gitcode.com/xLLM-AI/cpprestsdk.git
-	fetchRecurseSubmodules = false
 [submodule "third_party/minja"]
 	path = third_party/minja
 	url = https://gitcode.com/xLLM-AI/minja.git
@@ -9,10 +5,6 @@
 [submodule "third_party/sentencepiece"]
 	path = third_party/sentencepiece
 	url = https://gitcode.com/xLLM-AI/sentencepiece.git
-	fetchRecurseSubmodules = false
-[submodule "third_party/etcd_cpp_apiv3"]
-	path = third_party/etcd_cpp_apiv3
-	url = https://gitcode.com/xLLM-AI/etcd-cpp-apiv3.git
 	fetchRecurseSubmodules = false
 [submodule "third_party/Mooncake"]
 	path = third_party/Mooncake

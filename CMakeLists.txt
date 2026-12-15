@@ -183,9 +183,6 @@ endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/vcpkg.cmake")
 
-set(CPPREST_EXCLUDE_WEBSOCKETS ON CACHE BOOL "Exclude websockets functionality." FORCE)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-format-truncation")
-
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_LIST_DIR}/cmake)
 set(_XLLM_MUSIFY_COPTS "")
 
@@ -308,6 +305,7 @@ if(Protobuf_INCLUDE_DIRS)
 endif()
 find_package(unofficial-brpc CONFIG REQUIRED)
 find_package(gRPC CONFIG REQUIRED)
+find_package(etcd-cpp-api CONFIG REQUIRED HINTS "/opt/xllm/etcd")
 find_package(GTest CONFIG REQUIRED)
 find_package(benchmark CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
@@ -714,7 +712,6 @@ list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR})
 list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/xllm/core)
 # Note: third_party is not added to COMMON_INCLUDE_DIRS to avoid warnings
 # Individual third_party directories are added as SYSTEM headers below
-list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/etcd_cpp_apiv3)
 
 # Mooncake - mark as system headers to suppress warnings from third-party code
 # Add third_party as SYSTEM to support #include <Mooncake/...> style includes

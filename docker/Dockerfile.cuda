@@ -150,7 +150,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && uv pip install --system --break-system-packages "cmake==${CMAKE_VERSION}"
 
 COPY vcpkg.json /opt/xllm/vcpkg-manifest/vcpkg.json
-COPY docker/install_development.sh docker/install_mooncake_dependencies.sh /opt/xllm/docker/
+COPY docker/install_development.sh docker/install_mooncake_dependencies.sh \
+    docker/install_etcd_cpp.sh docker/etcd-cpp-api-config.cmake /opt/xllm/docker/
 RUN --mount=type=bind,source=third_party/Mooncake,target=/opt/xllm/third_party/Mooncake,ro \
     --mount=type=cache,id=xllm-vcpkg-downloads-x64-linux,target=/var/cache/vcpkg \
     VCPKG_DOWNLOADS=/var/cache/vcpkg bash /opt/xllm/docker/install_development.sh
