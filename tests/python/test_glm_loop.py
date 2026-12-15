@@ -159,3 +159,78 @@ def test_cp_rejects_invalid_topology_before_loading(override: dict) -> None:
     )
     with pytest.raises(ValueError, match="requires"):
         loop._loop_config({}, axes | override, torch.device("npu"))
+
+
+def test_graph_rows_use_device_lengths_for_window_and_padding() -> None:
+    metadata = SimpleNamespace(
+        block_table=torch.tensor([[2, 3], [0, 0]], dtype=torch.int32),
+        kv_seq_lens=torch.tensor([5, 0], dtype=torch.int32),
+        kv_seq_lens_host_values=[8, 8],
+    )
+    rows = loop._graph_rows(metadata, 4, 3)
+    assert rows.query_ends.tolist() == [1, 2]
+    assert rows.lengths.tolist() == [5, 1]
+    assert rows.window.tolist() == [[[2, 3, 4]], [[0, -1, -1]]]
+    metadata.kv_seq_lens.copy_(torch.tensor([2, 7]))
+    metadata.block_table[1] = torch.tensor([4, 5])
+    refreshed = loop._graph_rows(metadata, 4, 3)
+    assert refreshed.window.tolist() == [[[0, 1, -1]], [[4, 5, 6]]]
+    assert refreshed.table[1].tolist() == [4, 5]
+
+
+def test_graph_indexer_selects_only_long_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    metadata = SimpleNamespace(
+        block_table=torch.tensor([[1, 2], [3, 4]], dtype=torch.int32),
+        kv_seq_lens=torch.tensor([1, 4], dtype=torch.int32),
+    )
+    rows = loop._graph_rows(metadata, 2, 2)
+    indexer = loop._Indexer(
+        dict(index_n_heads=1, index_head_dim=2, index_topk=2, hidden_size=2), torch.device("cpu"), 2
+    )
+    indexer.key = indexer.query = torch.nn.Identity()
+
+    def select(q, cache, weights, ends, lengths, table, *args):
+        assert ends.tolist() == [1, 2]
+        assert lengths.tolist() == [1, 4]
+        assert table is metadata.block_table
+        return torch.tensor([[[1, 0]], [[3, 1]]], dtype=torch.int32)
+
+    monkeypatch.setattr(loop, "lightning_indexer", select)
+    x = torch.ones(2, 2)
+    cos = torch.ones(2, 1, 1)
+    cache = torch.zeros(5, 2, 1, 2)
+    selected = indexer(x, x, cos, cos * 0, cache, torch.tensor([2, 9]), rows, None)
+    assert selected[0].tolist() == [[[0, -1]], [[3, 1]]]
+
+
+def test_graph_bank_merge_uses_lse_and_masks_empty_windows() -> None:
+    prefix = torch.tensor([2.0, 4.0, float("nan")])
+    window = torch.tensor([6.0, float("nan"), float("nan")])
+    prefix_lse = torch.tensor([1.0, 1.0, 0.0]).log()
+    window_lse = torch.tensor([3.0, 0.0, 0.0]).log()
+    merged = loop._merge_banks(prefix, prefix_lse, window, window_lse)
+    torch.testing.assert_close(merged, torch.tensor([5.0, 4.0, 0.0]))
+
+
+def test_graph_paged_banks_pass_live_device_lengths_and_merge(monkeypatch: pytest.MonkeyPatch) -> None:
+    metadata = SimpleNamespace(
+        block_table=torch.tensor([[2, 1]], dtype=torch.int32),
+        kv_seq_lens=torch.tensor([3], dtype=torch.int32),
+    )
+    rows = loop._graph_rows(metadata, 2, 2)
+    calls = []
+
+    def attend(q, key, selection, table, ends, lengths, rope, key_rope, scale):
+        assert key.shape == key_rope.shape == (3, 2, 1, 1)
+        assert table is rows.table and ends is rows.query_ends and lengths is rows.lengths
+        calls.append(selection.tolist())
+        scores = torch.ones(1, 1, 1)
+        return key[0, 0].unsqueeze(0), scores, scores * len(calls)
+
+    monkeypatch.setattr(torch.ops.xllm_kernel, "paged_sparse_flash_attention_v2", attend, raising=False)
+    keys = torch.ones(6, 1)
+    query = torch.ones(1, 1, 2)
+    indices = torch.tensor([[[0, 1, 2, -1]]], dtype=torch.int32)
+    out = loop._decode_paged_banks(query, (keys * 4, keys), (keys, keys), rows, indices, True, 1, 1.0)
+    assert calls == [[[[0, 1, 2, -1]]], [[[1, 2]]]]
+    torch.testing.assert_close(out, torch.full((1, 1, 1), 3.0))

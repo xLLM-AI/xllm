@@ -190,9 +190,9 @@ std::optional<std::string> validate_context_parallel_config(
         }
         if (engine_type != EngineType::LLM ||
             options.instance_role() != InstanceRole::DEFAULT ||
-            options.enable_disagg_pd() || options.enable_graph() ||
+            options.enable_disagg_pd() ||
             options.num_speculative_tokens() != 0) {
-          return "Python GLM-5.x Loop CP requires DEFAULT Eager generation "
+          return "Python GLM-5.x Loop CP requires DEFAULT generation "
                  "without disaggregated PD or speculative decoding";
         }
       }

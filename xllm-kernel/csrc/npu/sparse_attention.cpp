@@ -40,9 +40,18 @@ const auto& sparse_attention_apis() {
 }
 
 void GetApiFunc(const char* name,
-                const char* /*workspace_name*/,
+                const char* workspace_name,
                 void*& launch,
                 void*& workspace) {
+  if (std::string_view(name) == "aclnnSparseFlashAttentionV2") {
+    static const AscendcApi api{GetOpApiFuncAddr(name),
+                                GetOpApiFuncAddr(workspace_name)};
+    TORCH_CHECK(api.launch && api.workspace,
+                "SparseFlashAttentionV2 is unavailable");
+    launch = api.launch;
+    workspace = api.workspace;
+    return;
+  }
   for (const auto& [api_name, api] : sparse_attention_apis()) {
     if (std::string_view(name) == api_name) {
       launch = api.launch;
@@ -619,6 +628,55 @@ sparse_flash_attention_lse(
   return {attention_output, softmax_max, softmax_sum};
 }
 
+// Ascend950 paged MLA uses the transformer V2 ABI, including the optional
+// sinks argument. The packaged RoPE kernel has a different ABI.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+paged_sparse_flash_attention_v2(const torch::Tensor& query,
+                                const torch::Tensor& key,
+                                const torch::Tensor& indices,
+                                const torch::Tensor& table,
+                                const torch::Tensor& query_ends,
+                                const torch::Tensor& lengths,
+                                const torch::Tensor& query_rope,
+                                const torch::Tensor& key_rope,
+                                double scale) {
+  const torch::DeviceGuard guard(query.device());
+  check_sparse_flash_attention_lse_inputs(
+      query, key, key, indices, 1, "TND", "PA_BSND");
+  auto outputs = construct_sparse_flash_attention_lse_outputs(
+      query, key, "TND", "PA_BSND", true);
+  const std::optional<torch::Tensor> sinks;
+  char* q_layout = const_cast<char*>("TND");
+  char* kv_layout = const_cast<char*>("PA_BSND");
+  int64_t block_size = 1, sparse_mode = 3, tokens = INT64_MAX,
+          attention_mode = 2;
+  bool return_lse = true;
+  EXEC_NPU_CMD_EXT(aclnnSparseFlashAttentionV2,
+                   query,
+                   key,
+                   key,
+                   indices,
+                   table,
+                   query_ends,
+                   lengths,
+                   query_rope,
+                   key_rope,
+                   sinks,
+                   scale,
+                   block_size,
+                   q_layout,
+                   kv_layout,
+                   sparse_mode,
+                   tokens,
+                   tokens,
+                   attention_mode,
+                   return_lse,
+                   std::get<0>(outputs),
+                   std::get<1>(outputs),
+                   std::get<2>(outputs));
+  return outputs;
+}
+
 torch::Tensor sparse_flash_attention_lse_out(
     const torch::Tensor& query,
     const torch::Tensor& key,
@@ -713,6 +771,11 @@ TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
       "has_ori_kv, bool has_cmp_kv) -> Tensor",
       &sparse_attn_sharedkv_metadata);
   m.def(
+      "paged_sparse_flash_attention_v2(Tensor query, Tensor key, Tensor "
+      "indices, "
+      "Tensor table, Tensor query_ends, Tensor lengths, Tensor query_rope, "
+      "Tensor key_rope, float scale) -> (Tensor, Tensor, Tensor)");
+  m.def(
       "sparse_flash_attention_lse(Tensor query, Tensor key, Tensor value, "
       "Tensor sparse_indices, Tensor? block_table, Tensor? "
       "actual_seq_lengths_query, Tensor? actual_seq_lengths_kv, Tensor? "
@@ -734,6 +797,8 @@ TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
 TORCH_LIBRARY_IMPL(xllm_kernel, PrivateUse1, m) {
   m.impl("compressor", TORCH_FN(compressor));
   m.impl("sparse_attn_sharedkv", TORCH_FN(sparse_attn_sharedkv));
+  m.impl("paged_sparse_flash_attention_v2",
+         TORCH_FN(paged_sparse_flash_attention_v2));
   m.impl("sparse_flash_attention_lse", TORCH_FN(sparse_flash_attention_lse));
   m.impl("sparse_flash_attention_lse_out",
          TORCH_FN(sparse_flash_attention_lse_out));

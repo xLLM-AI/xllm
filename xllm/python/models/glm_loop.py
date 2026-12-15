@@ -31,11 +31,17 @@ from scripts.logger import logger
 from xllm.python import distributed
 from xllm.python.attention.backend import AttentionMetadata, LayerCache
 from xllm.python.kernels_npu.mxfp import E8M0, dynamic_mx_quant, quant_matmul_mx
+from xllm.python.kernels_npu.sparse_attention import lightning_indexer
 from xllm.python.layers.attention import Attention
 from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.linear import ColumnParallelLinear
 from xllm.python.model_executor.cp_utils import CpContext, cp_merge_rows, cp_shard_positions, cp_shard_rows
-from xllm.python.model_executor.forward_context import get_forward_context, record_layer_event, wait_for_kv_layer
+from xllm.python.model_executor.forward_context import (
+    get_forward_context,
+    in_acl_graph,
+    record_layer_event,
+    wait_for_kv_layer,
+)
 from xllm.python.model_loader import ScopedWeightLoader, StateDictLike
 from xllm.python.models.base import PyModelBase
 from xllm.python.platform import current_platform
@@ -218,10 +224,19 @@ class _MoE(nn.Module):
             **args,
         )
         groups = counts.to(torch.int64).cumsum(dim=0)
-        valid_rows = int(groups[-1].item())
-        returned = torch.zeros_like(expanded)
-        if valid_rows:
-            returned[:valid_rows].copy_(self._experts_forward(expanded[:valid_rows], groups))
+        if in_acl_graph():
+            # Dispatch supplies fixed capacity and device-resident expert counts.
+            # Assign unused rows to the final group, as zero inputs, so both
+            # grouped matmuls cover the complete buffer on each replay.
+            live = torch.arange(expanded.shape[0], device=x.device) < groups[-1]
+            expanded = expanded.masked_fill(~live[:, None], 0)
+            graph_groups = torch.cat((groups[:-1], torch.full_like(groups[-1:], expanded.shape[0])))
+            returned = self._experts_forward(expanded, graph_groups).masked_fill(~live[:, None], 0)
+        else:
+            valid_rows = int(groups[-1].item())
+            returned = torch.zeros_like(expanded)
+            if valid_rows:
+                returned[:valid_rows].copy_(self._experts_forward(expanded[:valid_rows], groups))
         combined = torch_npu.npu_moe_distribute_combine_v2(
             expand_x=returned,
             expert_ids=expert_ids,
@@ -273,6 +288,27 @@ class _RequestRows:
     slots: torch.Tensor
     causal_ends: torch.Tensor
     window_indices: torch.Tensor
+
+
+@dataclass(frozen=True)
+class _GraphRows:
+    table: torch.Tensor
+    lengths: torch.Tensor
+    query_ends: torch.Tensor
+    window: torch.Tensor
+    page_size: int
+
+
+def _graph_rows(metadata: AttentionMetadata, page_size: int, window: int) -> _GraphRows:
+    table = _block_table(metadata)
+    # Padding lanes use reserved page zero. All lengths and indices are
+    # derived from the runner's device buffers on every replay.
+    lengths = metadata.kv_seq_lens.clamp_min(1)
+    query_ends = torch.arange(1, table.shape[0] + 1, device=table.device, dtype=torch.int32)
+    width = min(window, table.shape[1] * page_size)
+    positions = (lengths[:, None] - window).clamp_min(0) + torch.arange(width, device=table.device, dtype=torch.int32)
+    indices = positions.masked_fill(positions >= lengths[:, None], -1)
+    return _GraphRows(table, lengths, query_ends, indices.unsqueeze(1), page_size)
 
 
 def _block_table(metadata: AttentionMetadata) -> torch.Tensor:
@@ -395,7 +431,7 @@ class _Indexer(nn.Module):
         sin: torch.Tensor,
         cache: torch.Tensor,
         slots: torch.Tensor,
-        requests: list[_RequestRows],
+        requests: list[_RequestRows] | _GraphRows,
         pcp: CpContext | None,
     ) -> list[torch.Tensor]:
         # Maintain the index cache even when the current request takes the short-context shortcut.
@@ -405,6 +441,31 @@ class _Indexer(nn.Module):
             key = cp_merge_rows(key, pcp)
         storage = cache.view(-1, self.dim)
         storage.index_copy_(0, slots, key)
+        if isinstance(requests, _GraphRows):
+            width = min(self.topk, requests.table.shape[1] * requests.page_size)
+            positions = torch.arange(width, device=x.device, dtype=torch.int32)[None, :]
+            lengths = requests.lengths[:, None]
+            if width == self.topk:
+                q = self._rotate(self.query(q_c).reshape(-1, self.heads, self.dim), cos, sin)
+                weights = self.score(x.float()) * self.heads**-0.5
+                indices = lightning_indexer(
+                    q.contiguous(),
+                    cache.reshape(*cache.shape[:2], 1, self.dim),
+                    weights.to(x.dtype).contiguous(),
+                    requests.query_ends,
+                    requests.lengths,
+                    requests.table,
+                    "TND",
+                    "PA_BSND",
+                    self.topk,
+                    3,
+                    2**63 - 1,
+                    2**63 - 1,
+                    False,
+                )
+                positions = torch.where(lengths > self.topk, indices.reshape(-1, self.topk), positions)
+            # Keep one batched selection for all layers sharing this indexer.
+            return [torch.where(positions < lengths, positions, -1).unsqueeze(1)]
         # Eager execution scores and selects indices in Torch.
         use_scores = any(rows.slots.numel() > self.topk for rows in requests)
         if use_scores:
@@ -433,6 +494,8 @@ class _Indexer(nn.Module):
 
 def _attention_linear(layer: _MxLinear, x: torch.Tensor) -> torch.Tensor:
     """Dequantize MXFP8 weights to BF16 for eager attention projections."""
+    if in_acl_graph():
+        return layer(x)
     exponent = layer.scale.permute(0, 2, 1).reshape(-1, layer.scale.shape[-2]).float() - 127
     blocked = layer.weight.contiguous().float().reshape(exponent.shape[0], 32, exponent.shape[1])
     weight = (blocked * torch.exp2(exponent).unsqueeze(1)).flatten(0, 1).to(torch.bfloat16)
@@ -452,16 +515,59 @@ def _gather_bank(
     return torch.cat((latent, rotary), dim=-1).reshape(*slots.shape, key.shape[-1] + rope.shape[-1])
 
 
+def _merge_banks(
+    prefix: torch.Tensor, prefix_lse: torch.Tensor, window: torch.Tensor, window_lse: torch.Tensor
+) -> torch.Tensor:
+    prefix_empty = torch.isneginf(prefix_lse)
+    window_empty = torch.isneginf(window_lse)
+    delta = (window_lse - prefix_lse).masked_fill(prefix_empty & window_empty, 0)
+    window_weight = torch.sigmoid(delta)
+    prefix = prefix.masked_fill(prefix_empty, 0)
+    window = window.masked_fill(window_empty, 0)
+    return (prefix.float() * (1 - window_weight) + window.float() * window_weight).to(prefix.dtype)
+
+
+def _decode_paged_banks(
+    q: torch.Tensor,
+    stored: tuple[torch.Tensor, torch.Tensor],
+    prefix: tuple[torch.Tensor, torch.Tensor],
+    rows: _GraphRows,
+    indices: torch.Tensor,
+    later_cycle: bool,
+    latent_dim: int,
+    scale: float,
+) -> torch.Tensor:
+    table, lengths, query_ends, page_size = rows.table, rows.lengths, rows.query_ends, rows.page_size
+    query, rope = q.split((latent_dim, q.shape[-1] - latent_dim), dim=-1)
+    query, rope = query.contiguous(), rope.contiguous()
+
+    def attend(bank: tuple[torch.Tensor, torch.Tensor], selection: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        key, key_rope = (values.view(-1, page_size, 1, values.shape[-1]) for values in bank)
+        output, maximum, denominator = torch.ops.xllm_kernel.paged_sparse_flash_attention_v2(
+            query, key, selection, table, query_ends, lengths, rope, key_rope, scale
+        )
+        lse = (maximum + denominator.log()).squeeze(0).unsqueeze(-1)
+        return output, lse
+
+    prefix_out, prefix_lse = attend(prefix, indices)
+    if not later_cycle:
+        return prefix_out
+    window_out, window_lse = attend(stored, rows.window)
+    return _merge_banks(prefix_out, prefix_lse, window_out, window_lse)
+
+
 def _attend(
     q: torch.Tensor,
     stored: tuple[torch.Tensor, torch.Tensor],
     prefix: tuple[torch.Tensor, torch.Tensor],
-    requests: list[_RequestRows],
+    requests: list[_RequestRows] | _GraphRows,
     topk: list[torch.Tensor],
     later_cycle: bool,
     latent_dim: int,
     scale: float,
 ) -> torch.Tensor:
+    if isinstance(requests, _GraphRows):
+        return _decode_paged_banks(q, stored, prefix, requests, topk[0], later_cycle, latent_dim, scale)
     # Keep both banks in one FP32 softmax for prefill and decode. Short BNSD
     # decode with separate latent and rotary inputs can stall on A5/CANN 9.1.
     output = []
@@ -540,7 +646,7 @@ class _Mla(Attention):
         slots: torch.Tensor,
         cache: LayerCache,
         source: LayerCache | None,
-        requests: list[_RequestRows],
+        requests: list[_RequestRows] | _GraphRows,
         topk: list[torch.Tensor] | None,
         pcp: CpContext | None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
@@ -619,7 +725,7 @@ class _DecoderLayer(nn.Module):
         slots: torch.Tensor,
         cache: LayerCache,
         source: LayerCache | None,
-        requests: list[_RequestRows],
+        requests: list[_RequestRows] | _GraphRows,
         topk: list[torch.Tensor] | None,
         pcp: CpContext | None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
@@ -681,17 +787,24 @@ class _GlmLoopModel(nn.Module):
             raise ValueError("GLM-5.x requires a paged MLA cache")
         x = self.embed_tokens(input_ids.flatten()) if inputs_embeds is None else inputs_embeds
         # Match the reference model's replicated path for short prompts.
-        pcp = context.cp_context if x.shape[0] >= 256 else None
+        pcp = context.cp_context if x.shape[0] >= 256 and not in_acl_graph() else None
         if pcp is not None:
             x = cp_shard_rows(x, pcp)
             positions = cp_shard_positions(positions, pcp)
         angles = positions.reshape(-1, 1).float() * self.inv_freq
         cos, sin = angles.cos().to(x.dtype).unsqueeze(1), angles.sin().to(x.dtype).unsqueeze(1)
         page_size = caches[0].key.shape[1]
-        requests = _request_rows(context.metadata, page_size, layout.window, x.device)
-        if pcp is not None:
-            requests = _pcp_request_rows(requests, pcp)
         slots = context.metadata.slot_mapping.flatten().long()
+        if in_acl_graph():
+            requests = _graph_rows(context.metadata, page_size, layout.window)
+            if requests.table.shape[0] != x.shape[0]:
+                raise ValueError("GLM-5.x graph decode requires one token per request")
+            padding = torch.arange(slots.numel(), device=slots.device) % page_size
+            slots = torch.where(slots >= 0, slots, padding)
+        else:
+            requests = _request_rows(context.metadata, page_size, layout.window, x.device)
+            if pcp is not None:
+                requests = _pcp_request_rows(requests, pcp)
 
         def run(
             value: torch.Tensor,

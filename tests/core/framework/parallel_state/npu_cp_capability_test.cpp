@@ -266,6 +266,11 @@ TEST(NpuCpCapabilityTest, PythonGlmLoopCpRequiresGlobalEpAndReplicatedKv) {
         .has_value();
   };
   EXPECT_FALSE(invalid());
+  options.enable_graph(true);
+  EXPECT_FALSE(invalid());
+  options.num_speculative_tokens(3);
+  EXPECT_TRUE(invalid());
+  options.num_speculative_tokens(0);
   EXPECT_TRUE(validate_context_parallel_config(options, kLlmEngine, kGlm5Next)
                   .has_value());
   EXPECT_TRUE(validate_context_parallel_config(options, kSsmEngine, "glm_loop")
