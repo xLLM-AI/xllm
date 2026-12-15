@@ -516,7 +516,7 @@ AICORE inline void merge_triangular_blocks(Mat inverse,
     TileLeft<InputT, kSize, Block> mixed, selector;
     TileAcc<float, kSize, Block> mixed_out, diagonal_out;
     Left unit, update;
-    const auto dst = reinterpret_cast<std::uintptr_t>(result.data());
+    const std::uintptr_t dst = reinterpret_cast<std::uintptr_t>(result.data());
     TASSIGN(mixed, 0);
     TASSIGN(selector, kSize * Block * sizeof(InputT));
     TASSIGN(unit, col * Block * sizeof(InputT));
