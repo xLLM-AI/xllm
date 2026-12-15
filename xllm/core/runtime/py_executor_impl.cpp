@@ -234,6 +234,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
       py::module_::import("xllm.python.model_executor.executor");
   py::dict executor_config =
       py_causal_lm_->model_config().attr(/*key=*/"copy")();
+  executor_config["backend"] = options.backend();
   executor_config["kv_cache_dtype"] = options.kv_cache_dtype();
   executor_config["enable_mega_moe"] = py_causal_lm_->has_mega_moe();
   executor_config["enable_graph"] = options.enable_graph();
@@ -519,6 +520,13 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     if (!image_embeds.is_none() || !video_embeds.is_none() ||
         !audio_embeds.is_none()) {
       py::kwargs embedding_kwargs;
+      if (py::getattr(top_model, "accepts_visual_masks", py::bool_(false))
+              .cast<bool>()) {
+        embedding_kwargs["image_mask"] =
+            optional_tensor(mm_data.get<torch::Tensor>("image|mask"));
+        embedding_kwargs["video_mask"] =
+            optional_tensor(mm_data.get<torch::Tensor>("video|mask"));
+      }
       if (!audio_embeds.is_none()) {
         const auto audio_mask = mm_data.get<torch::Tensor>("audio|mask");
         CHECK(audio_mask.has_value());

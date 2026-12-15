@@ -37,15 +37,14 @@ nlohmann::ordered_json get_mm_content(const MMContentVec& vec) {
 
   for (const auto& item : vec) {
     nlohmann::ordered_json item_json;
-    item_json["type"] = item.type;
     if (item.type == "text") {
+      item_json["type"] = item.type;
       item_json["text"] = item.text;
     } else {
-      const std::string_view modality = template_modality(item.type);
-      if (!modality.empty()) {
-        item_json[modality] = "mm place holder";
-      }
-      item_json[item.type] = "mm place holder";
+      project_media_part(item.type,
+                         [&](std::string_view key, std::string_view value) {
+                           item_json[key] = value;
+                         });
     }
 
     content_json.emplace_back(std::move(item_json));

@@ -50,11 +50,10 @@ std::optional<PromptText> RustChatTemplate::render_prompt(
     const nlohmann::ordered_json& chat_template_kwargs) const {
   MiniJinjaInputs inputs;
   inputs.project(messages, tools, [&](const MMContent& part) {
-    const std::string_view modality = template_modality(part.type);
-    if (!modality.empty()) {
-      inputs.string(modality, "mm place holder");
-    }
-    inputs.string(part.type, "mm place holder");
+    project_media_part(part.type,
+                       [&](std::string_view key, std::string_view value) {
+                         inputs.string(key, value);
+                       });
   });
   std::optional<PromptText> prompt(
       renderer_.render(std::move(inputs), chat_template_kwargs));

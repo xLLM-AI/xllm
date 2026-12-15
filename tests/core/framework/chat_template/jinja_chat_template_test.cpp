@@ -270,7 +270,8 @@ TEST(JinjaChatTemplate, TypedContentAndMultimodalArraysMatchMinja) {
   const std::string template_str =
       "{% for message in messages %}{% for part in message.content %}"
       "{% if part.type == 'text' %}{{ part.text }}"
-      "{% else %}{{ part.image }}:{{ part.image_url }}{% endif %}"
+      "{% else %}{{ part.type }}:{{ part.image }}:{{ part.image_url }}"
+      "{% endif %}"
       "{% endfor %}|{% endfor %}";
   const std::vector<JsonTool> tools;
   const nlohmann::ordered_json tools_json = nlohmann::ordered_json::array();
@@ -300,7 +301,7 @@ TEST(JinjaChatTemplate, TypedContentAndMultimodalArraysMatchMinja) {
       {{"role", "user"},
        {"content",
         {{{"type", "text"}, {"text", "hello"}},
-         {{"type", "image_url"},
+         {{"type", "image"},
           {"image", "mm place holder"},
           {"image_url", "mm place holder"}}}}},
       {{"role", "assistant"}, {"content", nlohmann::ordered_json::array()}}};

@@ -642,6 +642,7 @@ std::optional<std::string> JinjaChatTemplate::apply(
   if (rust_renderer_) {
     xllm::MiniJinjaInputs inputs;
     inputs.project(messages, json_tools, [&](const Message::MMContent& part) {
+      inputs.string("type", part.type);
       if (part.type == "thinking") {
         inputs.string("thinking", part.thinking);
         if (!part.signature.empty()) {

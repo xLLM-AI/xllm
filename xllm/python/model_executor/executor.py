@@ -190,6 +190,7 @@ def _create_attention_backend(
             device=device,
             dtype=dtype,
             causal=first_attention.causal,
+            prepare_indexed_gqa=getattr(first_attention, "prepare_indexed_gqa", None),
         )
     if current_platform.is_cuda():
         cache_dtype = config.get("kv_cache_dtype", "auto")

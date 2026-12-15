@@ -21,6 +21,7 @@ Prefill uses FIA TND with causal mask; decode uses FIA TND with block_table.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from itertools import accumulate
 from typing import TYPE_CHECKING, cast
@@ -246,6 +247,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         device: torch.device,
         dtype: torch.dtype,
         causal: bool = True,
+        prepare_indexed_gqa: Callable[[LayerCache, int, float], None] | None = None,
     ) -> None:
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
@@ -259,6 +261,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         self._fia_with_rope = self._fused_attention.with_separate_rope
         self._paged_fia = self._fia_with_rope or self._fused_attention
         self._is_mla = is_mla
+        self._prepare_indexed_gqa = prepare_indexed_gqa
         self._uses_sparse_mla = False
         self._kda_checkpoint_stride: int | None = None
         self._kda_query_start_locs: dict[tuple[int, int, torch.device], torch.Tensor] = {}
@@ -337,7 +340,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         return block_table
 
     @property
-    def graph_index_history_max_kv(self) -> int:
+    def graph_index_history_max_kv(self) -> int | None:
         """Static KV-length cap for the kPool graph gather.
 
         The graph branch of ``gather_index_history`` densifies each sequence
@@ -347,6 +350,9 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         the eager runner (see DecodeAclGraphRunner), which keeps the dynamic
         gather. Override with XLLM_GRAPH_INDEX_HISTORY_MAX_KV.
         """
+        # Indexed GQA scores pages in place and never materializes kPool history.
+        if self._prepare_indexed_gqa is not None:
+            return None
         if self._graph_index_history_max_kv is None:
             self._graph_index_history_max_kv = int(os.environ.get("XLLM_GRAPH_INDEX_HISTORY_MAX_KV", "32768"))
         return self._graph_index_history_max_kv
@@ -402,7 +408,8 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             if len(checkpoint_strides) > 1:
                 raise RuntimeError("linear-attention layers use inconsistent checkpoint capacities")
             self._kda_checkpoint_stride = checkpoint_strides.pop() if checkpoint_strides else None
-        has_sparse_index = any(cache.index is not None for cache in kv_caches)
+        indexed = next((cache for cache in kv_caches if cache.index is not None), None)
+        has_sparse_index = indexed is not None
         # glm5_next DSA layers are NoPE: the latent lives in the key slot and
         # the value/rope slot is a 0-dim tensor normalized to None, while the
         # kPool indexer adds a paged index cache. Either signal marks this
@@ -411,7 +418,14 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         has_latent_only_cache = any(
             cache.key is not None and cache.value is None and cache.conv is None for cache in kv_caches
         )
-        if has_sparse_index or has_latent_only_cache:
+        if self._prepare_indexed_gqa is not None:
+            # Indexed GQA uses full K/V pools. Its index alone does not imply MLA.
+            if self._is_mla or has_latent_only_cache:
+                raise ValueError("indexed GQA requires separate K and V caches, not MLA")
+            if indexed is None:
+                raise ValueError("indexed GQA requires an index cache")
+            self._prepare_indexed_gqa(indexed, self.num_heads, self.scale)
+        elif has_latent_only_cache or has_sparse_index:
             self._is_mla = True
         self._uses_sparse_mla = self._is_mla and has_sparse_index
 
@@ -875,6 +889,9 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         state = graph_state.paged_attention.get(graph_batch_size)
         if state is None:
             workspace_actual_seq_kv = self._actual_seq_kv
+            if workspace_kv_length is None and self._prepare_indexed_gqa is not None:
+                # A dummy first capture can grow to a full table on replay.
+                workspace_kv_length = self._block_table_i32.shape[1] * self.page_size
             if workspace_kv_length is not None:
                 workspace_actual_seq_kv = [workspace_kv_length] * graph_batch_size
             state = PagedAttentionGraphState(
@@ -1565,10 +1582,9 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             # mask: the valid channel alone cannot be trusted because a
             # recycled block still carries a previous owner's valid=1 rows,
             # and a padded block-table column points at block 0.
-            max_kv = min(
-                block_table.shape[1] * block_size,
-                self.graph_index_history_max_kv,
-            )
+            history_limit = self.graph_index_history_max_kv
+            assert history_limit is not None, "kPool requires a bounded graph history"
+            max_kv = min(block_table.shape[1] * block_size, history_limit)
             num_blocks = (max_kv + block_size - 1) // block_size
             out = torch.empty(num_seqs, max_kv, width, dtype=index_cache.dtype, device=device)
             flat = index_cache.view(-1, width)

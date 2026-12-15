@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <boost/algorithm/string.hpp>
 #include <cmath>
+#include <initializer_list>
 #include <optional>
 #include <regex>
 #include <utility>
@@ -530,10 +531,13 @@ void load_vision_preprocessor_args(const JsonReader& reader,
     }
     return reader.resolve(key);
   };
-  const auto field = [&](const std::string& key, auto default_value) {
-    if (const auto* value = resolve_field(key);
-        value != nullptr && !value->is_null() && !value->is_object()) {
-      return value->get<decltype(default_value)>();
+  const auto field = [&](std::initializer_list<const char*> keys,
+                         auto default_value) {
+    for (const char* key : keys) {
+      if (const auto* value = resolve_field(key);
+          value != nullptr && !value->is_null() && !value->is_object()) {
+        return value->get<decltype(default_value)>();
+      }
     }
     return default_value;
   };
@@ -547,68 +551,76 @@ void load_vision_preprocessor_args(const JsonReader& reader,
 
   if (is_video) {
     args.mm_video_shortest_edge() =
-        field(/*key=*/"size.shortest_edge", /*default_value=*/0);
+        field(/*keys=*/{"size.shortest_edge"}, /*default_value=*/0);
     args.mm_video_longest_edge() =
-        field(/*key=*/"size.longest_edge", /*default_value=*/0);
+        field(/*keys=*/{"size.longest_edge"}, /*default_value=*/0);
     load_array(/*key=*/"image_mean", args.mm_video_normalize_mean());
     load_array(/*key=*/"image_std", args.mm_video_normalize_std());
     args.mm_video_patch_size() =
-        field(/*key=*/"patch_size", /*default_value=*/0);
+        field(/*keys=*/{"patch_size"}, /*default_value=*/0);
     args.mm_video_temporal_patch_size() =
-        field(/*key=*/"temporal_patch_size", /*default_value=*/0);
+        field(/*keys=*/{"temporal_patch_size"}, /*default_value=*/0);
     args.mm_video_merge_size() =
-        field(/*key=*/"merge_size", /*default_value=*/0);
+        field(/*keys=*/{"merge_size"}, /*default_value=*/0);
     args.mm_video_do_rescale() =
-        field(/*key=*/"do_rescale", /*default_value=*/false);
+        field(/*keys=*/{"do_rescale"}, /*default_value=*/false);
     args.mm_video_min_tokens() =
-        field(/*key=*/"min_image_tokens", /*default_value=*/0);
+        field(/*keys=*/{"min_image_tokens"}, /*default_value=*/0);
     args.mm_video_max_tokens() =
-        field(/*key=*/"max_image_tokens", /*default_value=*/0);
+        field(/*keys=*/{"max_image_tokens"}, /*default_value=*/0);
     return;
   }
 
   args.mm_image_do_center_crop() =
-      field(/*key=*/"do_center_crop", /*default_value=*/false);
+      field(/*keys=*/{"do_center_crop"}, /*default_value=*/false);
   args.mm_image_crop_height_size() =
-      field(/*key=*/"crop_size.height", /*default_value=*/335);
+      field(/*keys=*/{"crop_size.height"}, /*default_value=*/335);
   args.mm_image_crop_width_size() =
-      field(/*key=*/"crop_size.width", /*default_value=*/335);
+      field(/*keys=*/{"crop_size.width"}, /*default_value=*/335);
   args.mm_image_do_resize() =
-      field(/*key=*/"do_resize", /*default_value=*/false);
+      field(/*keys=*/{"do_resize"}, /*default_value=*/false);
   args.mm_image_resize_shortest_edge() =
-      field(/*key=*/"size.shortest_edge", /*default_value=*/335);
-  args.mm_image_resample() = field(/*key=*/"resample", /*default_value=*/335);
+      field(/*keys=*/{"size.shortest_edge"}, /*default_value=*/335);
+  args.mm_image_resample() =
+      field(/*keys=*/{"resample"}, /*default_value=*/335);
   args.mm_image_do_rescale() =
-      field(/*key=*/"do_rescale", /*default_value=*/false);
+      field(/*keys=*/{"do_rescale"}, /*default_value=*/false);
   args.mm_image_rescale_factor() =
-      field(/*key=*/"rescale_factor", /*default_value=*/0.0);
+      field(/*keys=*/{"rescale_factor"}, /*default_value=*/0.0);
   args.mm_image_do_normalize() =
-      field(/*key=*/"do_normalize", /*default_value=*/false);
+      field(/*keys=*/{"do_normalize"}, /*default_value=*/false);
   load_array(/*key=*/"image_mean", args.mm_image_normalize_mean());
   load_array(/*key=*/"image_std", args.mm_image_normalize_std());
   load_array(/*key=*/"norm_mean", args.mm_image_normalize_mean());
   load_array(/*key=*/"norm_std", args.mm_image_normalize_std());
   args.mm_image_shortest_edge() =
-      field(/*key=*/"size.shortest_edge", /*default_value=*/0);
+      field(/*keys=*/{"size.shortest_edge"}, /*default_value=*/0);
   args.mm_image_longest_edge() =
-      field(/*key=*/"size.longest_edge", /*default_value=*/0);
-  args.mm_image_min_pixels() = field(/*key=*/"min_pixels", /*default_value=*/0);
-  args.mm_image_max_pixels() = field(/*key=*/"max_pixels", /*default_value=*/0);
+      field(/*keys=*/{"size.longest_edge"}, /*default_value=*/0);
+  args.mm_image_min_pixels() =
+      field(/*keys=*/{"min_pixels"}, /*default_value=*/0);
+  args.mm_image_max_pixels() =
+      field(/*keys=*/{"max_pixels"}, /*default_value=*/0);
   args.mm_image_min_tokens() =
-      field(/*key=*/"min_image_tokens", /*default_value=*/0);
+      field(/*keys=*/{"min_image_tokens"}, /*default_value=*/0);
   args.mm_image_max_tokens() =
-      field(/*key=*/"max_image_tokens", /*default_value=*/0);
-  args.mm_image_patch_size() = field(/*key=*/"patch_size", /*default_value=*/0);
+      field(/*keys=*/{"max_image_tokens"}, /*default_value=*/0);
+  args.mm_image_patch_size() =
+      field(/*keys=*/{"patch_size"}, /*default_value=*/0);
   args.mm_image_temporal_patch_size() =
-      field(/*key=*/"temporal_patch_size", /*default_value=*/0);
-  args.mm_image_merge_size() = field(/*key=*/"merge_size", /*default_value=*/0);
+      field(/*keys=*/{"temporal_patch_size"}, /*default_value=*/0);
+  args.mm_image_merge_size() = field(
+      /*keys=*/{"merge_size",
+                "img_token_compression_config.spatial_merge_size"},
+      /*default_value=*/0);
   args.mm_image_feature_size() =
-      field(/*key=*/"image_feature_size", /*default_value=*/0);
+      field(/*keys=*/{"image_feature_size"}, /*default_value=*/0);
   args.mm_scale_resolution() =
-      field(/*key=*/"scale_resolution", /*default_value=*/0);
-  args.mm_slice_mode() = field(/*key=*/"slice_mode", /*default_value=*/false);
+      field(/*keys=*/{"scale_resolution"}, /*default_value=*/0);
+  args.mm_slice_mode() =
+      field(/*keys=*/{"slice_mode"}, /*default_value=*/false);
   args.mm_use_image_id() =
-      field(/*key=*/"use_image_id", /*default_value=*/false);
+      field(/*keys=*/{"use_image_id"}, /*default_value=*/false);
 }
 
 }  // namespace

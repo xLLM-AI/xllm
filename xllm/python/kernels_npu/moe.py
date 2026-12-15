@@ -600,6 +600,8 @@ def _grouped_w8a8_experts(
     w2_scale: torch.Tensor,
     output_dtype: torch.dtype,
     swiglu_limit: float,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
 ) -> torch.Tensor:
     from xllm.python import kernels as _kernels
 
@@ -632,8 +634,8 @@ def _grouped_w8a8_experts(
         quant_mode=1,
         swiglu_mode=1,
         clamp_limit=swiglu_limit,
-        glu_alpha=1.0,
-        glu_bias=0.0,
+        glu_alpha=swiglu_alpha,
+        glu_bias=swiglu_beta,
     )
     return _group_gemm(
         x=act_i8,
@@ -664,6 +666,8 @@ def ep_moe_w8a8(
     x_active_mask: torch.Tensor | None = None,
     swiglu_limit: float = 10.0,
     use_all_to_all: bool = False,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
 ) -> torch.Tensor:
     """Run routed W8A8 experts with EP transport selected by ``use_all_to_all``.
 
@@ -826,6 +830,8 @@ def ep_moe_w8a8(
             w2_scale,
             hidden.dtype,
             swiglu_limit,
+            swiglu_alpha,
+            swiglu_beta,
         )
         unsorted = torch.empty_like(expert_output)
         unsorted.index_copy_(0, order, expert_output)
@@ -887,6 +893,8 @@ def ep_moe_w8a8(
         w2_scale,
         hidden.dtype,
         swiglu_limit,
+        swiglu_alpha,
+        swiglu_beta,
     )
     routed_output = moe_distribute_combine_v2(
         expand_x=expert_output,
