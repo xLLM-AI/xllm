@@ -83,6 +83,8 @@ void replace_undefined_tests(std::string& block) {
     static constexpr char kIsUndefined[] = " is undefined";
     static constexpr char kIsNone[] = " is none";
     static constexpr char kGlmOutputTest[] = "m.content.0.output is defined";
+    static constexpr char kGlmBracketOutputTest[] =
+        "m.content[0].output is defined";
     static constexpr char kGuardedGlmOutputTest[] =
         "(m.content is not string and m.content.0.output is defined)";
     if (block.compare(pos, sizeof(kIsNotUndefined) - 1, kIsNotUndefined) == 0) {
@@ -93,6 +95,12 @@ void replace_undefined_tests(std::string& block) {
     } else if (block.compare(pos, sizeof(kGlmOutputTest) - 1, kGlmOutputTest) ==
                0) {
       block.replace(pos, sizeof(kGlmOutputTest) - 1, kGuardedGlmOutputTest);
+      pos += sizeof(kGuardedGlmOutputTest) - 2;
+    } else if (block.compare(pos,
+                             sizeof(kGlmBracketOutputTest) - 1,
+                             kGlmBracketOutputTest) == 0) {
+      block.replace(
+          pos, sizeof(kGlmBracketOutputTest) - 1, kGuardedGlmOutputTest);
       pos += sizeof(kGuardedGlmOutputTest) - 2;
     }
   }

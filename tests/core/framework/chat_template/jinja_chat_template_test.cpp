@@ -637,6 +637,14 @@ TEST(JinjaChatTemplate, PreservesGlmToolResponses) {
   ASSERT_TRUE(list_result.has_value());
   EXPECT_EQ(*list_result, *string_result);
 
+  auto bracket_template = template_str;
+  bracket_template.replace(bracket_template.find(".0."), 3, "[0].");
+  args.chat_template(bracket_template);
+  TestableJinjaChatTemplate bracket(args);
+  EXPECT_FALSE(bracket.needs_polyfills(string_messages, tools));
+  EXPECT_EQ(bracket.apply(string_messages), string_result);
+  EXPECT_EQ(bracket.apply(list_messages), list_result);
+
   args.chat_template(
       "m.content.0.output is defined|"
       "{{ 'm.content.0.output is defined' }}");
