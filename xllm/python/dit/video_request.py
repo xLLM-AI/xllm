@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 from typing import Any, Literal
 
@@ -61,6 +62,7 @@ class VideoRequest(BaseModel):
     seed: int = Field(default=42, ge=0, le=2**63 - 1)
     num_inference_steps: int = Field(default=50, ge=1, le=2**31 - 1)
     num_outputs_per_prompt: int = Field(default=1, ge=1, le=10)
+    quality: Literal["full", "dynamic", "balanced"] | None = None
     enable_cache_dit: bool | None = None
     cache_dit_params: CacheDiTParams | None = None
     media_sources: list[Media] = Field(default_factory=list)
@@ -84,6 +86,25 @@ class VideoRequest(BaseModel):
             raise ValueError("Output seeds must fit in int64")
         if any(length % 32 for length in self.dimensions):
             raise ValueError("H3 dimensions must be multiples of 32")
+        if self.quality:
+            if self.enable_cache_dit is not None or self.cache_dit_params is not None:
+                raise ValueError("Use either quality or explicit Cache-DiT settings")
+            self.enable_cache_dit = self.quality != "full"
+            if self.enable_cache_dit:
+                if self.quality == "balanced" and self.num_inference_steps != 50:
+                    raise ValueError("Balanced quality requires 50 steps")
+                self.cache_dit_params = CacheDiTParams(
+                    Fn_compute_blocks=1,
+                    Bn_compute_blocks=0,
+                    max_warmup_steps=4,
+                    residual_diff_threshold=0.4,
+                    max_continuous_cached_steps=4,
+                    enable_taylorseer=True,
+                    taylorseer_order=2,
+                    static_step_mask="11110000100001000001000001000000100000010000010000"
+                    if self.quality == "balanced"
+                    else "",
+                )
         if self.cache_dit_params:
             mask = self.cache_dit_params.static_step_mask
             if mask and len(mask) != self.num_inference_steps:
@@ -104,6 +125,15 @@ class VideoRequest(BaseModel):
             if kinds.count("image") > 9 or kinds.count("video") > 3 or kinds.count("audio") > 3 or len(kinds) > 12:
                 raise ValueError("Ref2VA accepts up to 9 images, 3 videos, 3 audio clips and 12 references total")
         return self
+
+    def conditioning_key(self) -> bytes:
+        # Text-only encoding never consumes the target canvas or duration.
+        inputs: list[Any] = [self.prompt, self.task]
+        if self.media_sources:
+            inputs.extend((self.size, self.frames))
+            for item in self.media_sources:
+                inputs.append((item.modality, item.name, item.use_audio, hashlib.sha256(item.data).hexdigest()))
+        return hashlib.sha256(json.dumps(inputs, ensure_ascii=False).encode()).digest()
 
     def generation_payload(
         self, model_id: str, job_id: str, index: int, embedding: bytes, tags: list[int], control_id: str | None = None

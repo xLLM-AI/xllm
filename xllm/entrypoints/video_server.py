@@ -22,6 +22,7 @@ import asyncio
 import json
 import os
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -68,6 +69,8 @@ class _VideoJob:
     result_bytes: int = 0
     videos: dict[int, bytes] = field(default_factory=dict)
     delivered: dict[int, asyncio.Event] = field(default_factory=dict)
+    settings: dict[str, Any] = field(default_factory=dict)
+    conditioning_cache_hit: bool = False
     timings: dict[str, float] = field(default_factory=dict)
     work: asyncio.Task[None] | None = None
     controls: dict[int, VideoProgress | _RemoteProgress | None] = field(default_factory=dict)
@@ -106,6 +109,8 @@ class _VideoJob:
             "num_outputs_per_prompt": self.count,
             "outputs": sorted(self.results, key=lambda output: output["index"]),
             "candidate_steps": {str(i): n for i, n in steps.items() if n >= 0},
+            "conditioning_cache_hit": self.conditioning_cache_hit,
+            **self.settings,
             "timings": self.timings,
             "error": {"message": self.error} if self.error else None,
         }
@@ -162,10 +167,11 @@ class _VideoService:
         ttl: int,
         max_image_area: int,
         max_result_bytes: int,
+        cache_bytes: int,
         control_port: int | None,
     ) -> None:
-        if capacity < 1 or ttl < 1:
-            raise ValueError("Video job capacity and TTL must be positive")
+        if capacity < 1 or ttl < 1 or cache_bytes < 0:
+            raise ValueError("Video job capacity and TTL must be positive and cache budget nonnegative")
         if control_port is not None and not 1 <= control_port <= 65535:
             raise ValueError("Video control port must be between 1 and 65535")
         self._control_port = control_port
@@ -190,6 +196,9 @@ class _VideoService:
         self._capacity = capacity
         self._ttl = ttl
         self._jobs: dict[str, _VideoJob] = {}
+        self._cache: OrderedDict[bytes, tuple[bytes, list[int]]] = OrderedDict()
+        self._cache_bytes = cache_bytes
+        self._used_bytes = 0
         self._encoder_lock = asyncio.Lock()
         self._encoder_pool = ThreadPoolExecutor(max_workers=1)
 
@@ -202,13 +211,26 @@ class _VideoService:
             await asyncio.gather(*tasks, return_exceptions=True)
             self._encoder_pool.shutdown(wait=True, cancel_futures=True)
 
+    def _cached_condition(self, job: _VideoJob, key: bytes | None) -> tuple[bytes, list[int]] | None:
+        if key is None or key not in self._cache:
+            return None
+        self._cache.move_to_end(key)
+        job.conditioning_cache_hit = True
+        return self._cache[key]
+
     async def _condition(self, job: _VideoJob, spec: VideoRequest) -> tuple[bytes, list[int]]:
-        started = time.monotonic()
+        # A hit can bypass a long video encode. Recheck after waiting for an identical miss.
+        job.timings["queue_s"] = 0.0
+        key = await asyncio.to_thread(spec.conditioning_key) if self._cache_bytes else None
+        if cached := self._cached_condition(job, key):
+            return cached
+        queued = time.monotonic()
         async with self._encoder_lock:
-            job.timings["queue_s"] = time.monotonic() - started
+            job.timings["queue_s"] = time.monotonic() - queued
+            if cached := self._cached_condition(job, key):
+                return cached
             job.stage = "encoding"
-            encode_start = time.monotonic()
-            output = await asyncio.get_running_loop().run_in_executor(
+            embedding, tags = await asyncio.get_running_loop().run_in_executor(
                 self._encoder_pool,
                 self._encoder.encode,
                 spec.prompt,
@@ -217,8 +239,13 @@ class _VideoService:
                 *spec.dimensions,
                 spec.frames,
             )
-            job.timings["conditioning_s"] = time.monotonic() - encode_start
-            return output
+            if key is not None and len(embedding) <= self._cache_bytes:
+                while self._used_bytes + len(embedding) > self._cache_bytes:
+                    _, (old, _) = self._cache.popitem(last=False)
+                    self._used_bytes -= len(old)
+                self._cache[key] = embedding, tags
+                self._used_bytes += len(embedding)
+            return embedding, tags
 
     def _reserve_result(self, job: _VideoJob, size: int) -> None:
         # Each job owns its stored and in-flight bytes. Removing a job releases both.
@@ -253,9 +280,24 @@ class _VideoService:
     async def _generate(self, job: _VideoJob, spec: VideoRequest, available: asyncio.Queue[str]) -> None:
         started = time.monotonic()
         embedding, tags = await self._condition(job, spec)
+        job.timings["conditioning_s"] = time.monotonic() - started - job.timings["queue_s"]
         job.stage = "generating"
-        for index in range(job.count):
-            await self._candidate(job, spec, available, index, embedding, tags)
+        # Rejoin the queue after each candidate so a large job cannot reserve all future slots.
+        indices = iter(range(job.count))
+
+        async def generate_next() -> None:
+            for index in indices:
+                await self._candidate(job, spec, available, index, embedding, tags)
+
+        candidates = [asyncio.create_task(generate_next()) for _ in range(min(job.count, available.maxsize))]
+        try:
+            await asyncio.gather(*candidates)
+        finally:
+            # A failed candidate must not leave its siblings running.
+            job.cancel_candidates()
+            for task in candidates:
+                task.cancel()
+            await asyncio.gather(*candidates, return_exceptions=True)
         job.timings["total_s"] = time.monotonic() - started
 
     @asynccontextmanager
@@ -333,6 +375,22 @@ class _VideoService:
             job.stage = "completed"
         asyncio.get_running_loop().call_later(self._ttl, self._jobs.pop, job.id, None)
 
+    async def capabilities(self, request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "model": self._model_id,
+                "tasks": ["t2va", "fl2va"] + (["ref2va"] if "ref2va" in self._backends else []),
+                "replicas": {name: pool.maxsize for name, pool in self._backends.items()},
+                "fps": 24,
+                "sampling_rate": 32000,
+                "balanced_steps": 50,
+                "max_image_area": self._max_image_area,
+                "result_cache_bytes": self._max_result_bytes,
+                "conditioning_cache_bytes": self._cache_bytes,
+                "request_schema": VideoRequest.model_json_schema(),
+            }
+        )
+
     async def create(self, request: web.Request) -> web.Response:
         spec = await _parse_request(request)
         if spec.model is not None and spec.model != self._model_id:
@@ -357,6 +415,9 @@ class _VideoService:
             spec.num_outputs_per_prompt,
             spec.frames,
             spec.num_inference_steps,
+        )
+        job.settings = spec.model_dump(
+            include={"quality", "enable_cache_dit", "cache_dit_params"}, by_alias=True, exclude_none=True
         )
         self._jobs[job.id] = job
         job.work = asyncio.create_task(self._generate(job, spec, available))
@@ -403,6 +464,7 @@ def create_app(
     ref2va_urls: list[str] | None,
     capacity: int,
     ttl: int,
+    cache_bytes: int = 0,
     control_port: int | None = None,
     *,
     max_image_area: int = _DEFAULT_MAX_IMAGE_AREA,
@@ -411,11 +473,14 @@ def create_app(
     backends = {"fl2va": fl2va_urls}
     if ref2va_urls:
         backends["ref2va"] = ref2va_urls
-    service = _VideoService(encoder, model_id, backends, capacity, ttl, max_image_area, max_result_bytes, control_port)
+    service = _VideoService(
+        encoder, model_id, backends, capacity, ttl, max_image_area, max_result_bytes, cache_bytes, control_port
+    )
     app = web.Application(client_max_size=128 * 1024 * 1024)
     app.cleanup_ctx.append(service.lifecycle)
     app.router.add_post("/v1/videos", service.create)
     app.router.add_get("/v1/videos", service.list_jobs)
+    app.router.add_get("/v1/videos/capabilities", service.capabilities)
     app.router.add_get("/v1/videos/{id}", service.retrieve)
     app.router.add_get("/v1/videos/{id}/content", service.content)
     app.router.add_delete("/v1/videos/{id}", service.delete)
@@ -429,6 +494,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--encoder-device", default="cpu")
     parser.add_argument("--fl2va-url", action="append", help="Repeat for each FL2VA replica on /v1/video/generation")
     parser.add_argument("--ref2va-url", action="append", help="Repeat for each Ref2VA replica on /v1/video/generation")
+    parser.add_argument(
+        "--conditioning-cache-mib", type=int, default=256, help="BF16 embedding budget, 0 disables reuse"
+    )
     parser.add_argument("--control-port", type=int, help="Video control service port on each backend host")
     parser.add_argument(
         "--max-image-area", type=int, default=_DEFAULT_MAX_IMAGE_AREA, help="Maximum pixels per video frame"
@@ -441,6 +509,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8001)
     args = parser.parse_args(argv)
+    if args.conditioning_cache_mib < 0:
+        parser.error("--conditioning-cache-mib cannot be negative")
     if args.control_port is not None:
         token = os.getenv("XLLM_VIDEO_CONTROL_TOKEN")
         if not token or len(token) < 32:
@@ -458,6 +528,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.ref2va_url,
         args.max_jobs,
         args.result_ttl,
+        args.conditioning_cache_mib << 20,
         args.control_port,
         max_image_area=args.max_image_area,
         max_result_bytes=args.result_cache_mib << 20,

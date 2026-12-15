@@ -77,6 +77,14 @@ on each backend and set gateway `--control-port 8002`. Both services need the sa
 `XLLM_VIDEO_CONTROL_TOKEN` (at least 32 characters). WSS verifies the backend hostname
 and certificate chain. For a private CA set `SSL_CERT_FILE` before starting the gateway.
 
+Use `--encoder-device npu:0` for a dedicated Ascend device. The gateway reuses up to
+256 MiB of BF16 features. Set `--conditioning-cache-mib 0` to disable reuse.
+Replicas generate candidates concurrently. Download by index. Set `quality` to
+`full` (Cache-DiT off), `dynamic` (reduced blocks) or `balanced` (50 steps only),
+or supply explicit cache settings. Omit both to inherit backend settings.
+
+`GET /v1/videos/capabilities` returns tasks, replicas, limits and the request schema.
+
 Set `task` to `fl2va` or `ref2va` and pass ordered `media_sources` with
 `modality` and Base64 data. FL2VA accepts one or two images. Set
 `name=last_image` for a tail-only keyframe. Ref2VA requires visual input and
@@ -382,6 +390,9 @@ Check `MINIMAX_H3_RF_ADMISSION` in the service logs for the selected path and
 any reason for dense attention. [Cache-DiT](#python-eager-cache-dit) is optional.
 
 ## Python eager Cache-DiT
+
+For Python TP, one exact AdaLN table per rank is retained by default for reuse
+across 50-step requests. Set `--dit_minimax_h3_adaln_cache_steps=0` to disable it.
 
 For Python TP, `--dit_minimax_h3_adaln_cache_steps=50` retains one exact AdaLN
 table per rank for reuse across 50-step requests. The default is zero (off).

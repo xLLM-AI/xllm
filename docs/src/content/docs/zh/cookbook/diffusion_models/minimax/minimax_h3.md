@@ -71,6 +71,13 @@ curl http://127.0.0.1:8001/v1/videos -H 'Content-Type: application/json' \
 网关指定 `--control-port 8002`，双方配置相同的 `XLLM_VIDEO_CONTROL_TOKEN`（至少 32 字符）。
 WSS 校验后端主机名和证书链，私有 CA 可在网关启动前设置 `SSL_CERT_FILE`。
 
+可用 `--encoder-device npu:0` 指定独立昇腾卡。相同条件复用 BF16 特征，默认预算
+256 MiB，`--conditioning-cache-mib 0` 可关闭。多副本并行生成候选，按编号下载。
+`quality` 可选 `full`（关闭 Cache-DiT）、`dynamic`（减层动态）或 `balanced`（仅 50 步）。
+与显式缓存参数互斥，省略时沿用后端配置。
+
+`GET /v1/videos/capabilities` 返回任务、副本、资源限制和请求结构。
+
 设置 `task=fl2va` 或 `ref2va`，并按序传入包含模态和 Base64 数据的 `media_sources`。
 FL2VA 接受一张或两张图像。单尾帧设置 `name=last_image`。Ref2VA 要求视觉输入，
 最多接受九张图、三个视频和三段独立音频，总数不超过十二项。视频参考可设置
@@ -285,6 +292,9 @@ ffprobe -v error -show_entries \
 其他任务、权重格式、精度和并行布局需单独验证。
 
 ## Python eager Cache-DiT
+
+Python TP 默认每卡保留一套 AdaLN 投影表，供 50 步请求复用。
+设置 `--dit_minimax_h3_adaln_cache_steps=0` 可关闭。
 
 Python TP 可用 `--dit_minimax_h3_adaln_cache_steps=50` 跨请求复用 50 步的 AdaLN 投影，
 默认值 0 关闭复用。每卡额外保留一套调制表。

@@ -135,6 +135,8 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
 #endif
   if (minimax_h3) {
     pipeline_args["task_type"] = config.dit_h3_task_type();
+    pipeline_args["adaln_cache_steps"] =
+        config.dit_minimax_h3_adaln_cache_steps();
     pipeline_args["tp_broadcast"] =
         py::cpp_function([tp](const torch::Tensor& input, int32_t root_rank) {
           torch::Tensor tensor = input.contiguous();
