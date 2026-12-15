@@ -70,6 +70,8 @@ class FusedMoEImpl : public torch::nn::Module {
                const ParallelArgs& parallel_args,
                const torch::TensorOptions& options);
 
+  bool can_dispatch_prefill_cp_shard(const torch::Tensor& hidden_states,
+                                     const MoeExecutionInput& input_params);
   torch::Tensor forward_expert(
       const torch::Tensor& hidden_states,
       const torch::Tensor& router_logits,
@@ -220,6 +222,7 @@ class FusedMoEImpl : public torch::nn::Module {
   void preprocess_w4a8_dynamic_weights();
   void clear_w4a8_dynamic_source_weight_cache();
   bool should_gather_dp_inputs_for_moe() const;
+  bool use_prefill_cp_dispatch(const MoeExecutionInput& input_params) const;
   bool can_use_ep2_dispatch_combine(const MoeExecutionInput& input_params,
                                     const torch::Tensor& hidden_states) const;
   int64_t local_physical_experts_num() const;
@@ -269,6 +272,7 @@ class FusedMoEImpl : public torch::nn::Module {
   const std::string& get_mc2_group_name();
   const std::string& get_moe_ep_process_group_name();
 
+  bool enable_a3_cp_dispatch_ = false;
   bool enable_ep2_dispatch_combine_ = false;
   bool enable_eplb_ = false;
   bool reserve_eplb_staging_buffers_ = false;

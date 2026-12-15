@@ -186,6 +186,8 @@ WorkerImpl::WorkerImpl(const ParallelArgs& parallel_args,
           options.enable_schedule_overlap() || is_input_release_deferred),
       device_(device),
       parallel_args_(parallel_args) {
+  parallel_args_.prefill_only(options_.instance_role() ==
+                              InstanceRole::PREFILL);
   parallel_args_.eplb_worker_config(options_.eplb_worker_config());
   device_.set_device();
   device_.init_device_context();

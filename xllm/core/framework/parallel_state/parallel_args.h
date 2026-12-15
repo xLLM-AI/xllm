@@ -126,6 +126,7 @@ struct ParallelArgs {
   // Public configuration name for PCP size. See ParallelTopology for
   // the configuration-to-topology mapping.
   PROPERTY(int32_t, cp_size) = 1;
+  PROPERTY(bool, prefill_only) = false;
 
   // Public configuration name for DCP size. 0 means follow cp_size; prefer
   // kv_split_size_effective().

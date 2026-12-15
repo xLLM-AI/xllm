@@ -190,15 +190,16 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
     ffn_input = gather_sequence(ffn_input, *fc1_ctx);
   }
 
-  // Prefill CP shards the query axis, so ffn_input holds only this rank's rows.
-  // MoE cannot run on that shard: its expert reduce spans moe_ep_group, which
-  // crosses cp_rank, and partial expert sums are only addable when every group
-  // member holds the same tokens. Gather back to the full DP-local token set
-  // for the gate and the experts, then re-shard so the residual path stays
-  // CP-local.
-  const v4_cp::DeepseekV4CpContext* cp_ctx = dsa.v4_cp_context;
-  const bool cp_bridge_ffn = cp_ctx != nullptr && cp_ctx->enabled();
-  if (cp_bridge_ffn) {
+  // Fused dispatch returns each rank's own shard. Reduction-based MoE
+  // still requires every CP peer to start from the same global rows.
+  const auto* cp_ctx = dsa.v4_cp_context;
+  const bool cp_active = cp_ctx != nullptr && cp_ctx->enabled();
+  const bool dispatch_shard = cp_active &&
+                              !(fc1_ctx && is_sequence_sharded(*fc1_ctx)) &&
+                              moe_mlp_->can_dispatch_prefill_cp_shard(
+                                  ffn_input, MoeExecutionInput(input_params));
+  const bool gather_cp_for_moe = cp_active && !dispatch_shard;
+  if (gather_cp_for_moe) {
     ffn_input = cp_ctx->gather_restore(ffn_input).first;
   }
 
@@ -207,6 +208,10 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   if (input_ids.has_value() && input_ids.value().defined()) {
     auto flat_input_ids =
         input_ids.value().reshape({-1}).to(ffn_input.device());
+    if (dispatch_shard) {
+      CHECK_EQ(flat_input_ids.size(0), cp_ctx->global_token_count);
+      flat_input_ids = cp_ctx->shard_rows(flat_input_ids);
+    }
     const int64_t token_count = flat_input_ids.size(0);
     const int64_t hidden_rows = ffn_input_2d.size(0);
     if (token_count == hidden_rows) {
@@ -226,7 +231,7 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   ffn_input = moe_mlp_->forward_with_selected_experts(
       ffn_input, topk_weights, topk_ids, input_params);
 
-  if (cp_bridge_ffn) {
+  if (gather_cp_for_moe) {
     ffn_input = cp_ctx->shard_rows(ffn_input);
   }
 

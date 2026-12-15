@@ -37,6 +37,12 @@ torch::Tensor remap_with_log2phy(const torch::Tensor& ids,
 
 }  // namespace
 
+TEST(DeepseekV4EplbTest, PrefillCpBoundsRaggedAndUnshardedBatches) {
+  EXPECT_EQ(dsv4_eplb::prefill_cp_padded_rows(1024, 3, 4), 258);
+  EXPECT_EQ(dsv4_eplb::prefill_cp_padded_rows(9, 3, 4), 9);
+  EXPECT_EQ(dsv4_eplb::prefill_cp_padded_rows(65, 1, 2), 33);
+}
+
 TEST(DeepseekV4EplbTest, NativeExpertStorageUsesInjectedWorkerConfig) {
   EPLBConfig& global_config = EPLBConfig::get_instance();
   const bool previous_enabled = global_config.enable_eplb();

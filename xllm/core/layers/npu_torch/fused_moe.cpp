@@ -47,6 +47,7 @@ limitations under the License.
 #include "layers/common/dp_utils.h"
 #include "layers/npu_torch/deepseek_v4_eplb_load_utils.h"
 #include "platform/device.h"
+#include "platform/platform.h"
 #include "util/utils.h"
 
 namespace xllm {
@@ -618,6 +619,10 @@ FusedMoEImpl::FusedMoEImpl(const ModelArgs& model_args,
       is_deepseek_v4_ &&
       ::xllm::EPLBConfig::get_instance().expert_parallel_degree() == 2 &&
       ep_size > 1;
+  enable_a3_cp_dispatch_ =
+      enable_ep2_dispatch_combine_ && !enable_eplb_ &&
+      parallel_args.prefill_only() && parallel_args.cp_size() > 1 && tp_pg_ &&
+      tp_pg_->world_size() == 1 && Platform::is_ascend_a3();
   if (enable_ep2_dispatch_combine_) {
     CHECK(parallel_args_.moe_ep_group_ != nullptr)
         << "DeepSeek-V4 NPU EP2 dispatch/combine requires moe_ep_group.";
@@ -2347,6 +2352,26 @@ bool FusedMoEImpl::should_gather_dp_inputs_for_moe() const {
   return parallel_args_.dp_size() > 1;
 }
 
+bool FusedMoEImpl::use_prefill_cp_dispatch(
+    const MoeExecutionInput& input_params) const {
+  const auto& parallel = input_params.parallel;
+  const size_t ranks = static_cast<size_t>(parallel_args_.dp_size());
+  return enable_a3_cp_dispatch_ && fused_mc2_mode() == 1 &&
+         parallel.raw_dp_global_token_nums.size() == ranks &&
+         parallel.dp_global_sequence_nums.size() == ranks &&
+         std::any_of(parallel.dp_global_sequence_nums.begin(),
+                     parallel.dp_global_sequence_nums.end(),
+                     [](int32_t count) { return count > 0; });
+}
+
+bool FusedMoEImpl::can_dispatch_prefill_cp_shard(
+    const torch::Tensor& hidden_states,
+    const MoeExecutionInput& input_params) {
+  return use_prefill_cp_dispatch(input_params) &&
+         can_use_ep2_dispatch_combine(input_params, hidden_states) &&
+         prepare_dispatch_ffn_combine_inputs();
+}
+
 bool FusedMoEImpl::can_use_ep2_dispatch_combine(
     const MoeExecutionInput& input_params,
     const torch::Tensor& hidden_states) const {
@@ -2518,6 +2543,11 @@ torch::Tensor FusedMoEImpl::forward_with_dispatch_ffn_combine(
   params.group = get_mc2_group_name();
   params.max_output_size = dsv4_eplb::dispatch_ffn_max_output_size(
       input_2d.size(0), topk_, parallel_args_.moe_ep_group_->world_size());
+  if (use_prefill_cp_dispatch(input_params)) {
+    constexpr int64_t kPrefillDispatchCapacity = 65536;
+    params.max_output_size =
+        std::max<int64_t>(params.max_output_size, kPrefillDispatchCapacity);
+  }
   CHECK_GT(params.max_output_size, 0)
       << "DispatchFFNCombine requires a valid token capacity.";
   params.swiglu_limit = swiglu_limit_;
@@ -2645,6 +2675,45 @@ torch::Tensor FusedMoEImpl::forward_with_selected_experts_ep2(
   }
 
   if (dispatch_ffn_combine_prepared_) {
+    const auto& dp_tokens = input_params.parallel.raw_dp_global_token_nums;
+    if (use_prefill_cp_dispatch(input_params)) {
+      const auto& sequence_counts =
+          input_params.parallel.dp_global_sequence_nums;
+      const int64_t real_rows = input_2d.size(0);
+      const int64_t cp_size = parallel_args_.cp_size();
+      const int64_t max_batch_rows = std::max<int64_t>(
+          *std::max_element(dp_tokens.begin(), dp_tokens.end()), 1);
+      const int64_t padded_rows = dsv4_eplb::prefill_cp_padded_rows(
+          max_batch_rows,
+          *std::max_element(sequence_counts.begin(), sequence_counts.end()),
+          cp_size);
+      CHECK_LE(real_rows, padded_rows);
+      const int32_t dp_rank =
+          parallel_args_.dp_local_process_group_ == nullptr
+              ? 0
+              : parallel_args_.dp_local_process_group_->rank();
+      CHECK_GE(dp_rank, 0);
+      CHECK_LT(static_cast<size_t>(dp_rank), dp_tokens.size());
+      const int64_t active_rows = dp_tokens[dp_rank] > 0 ? real_rows : 0;
+      const int64_t padding = padded_rows - real_rows;
+      if (padding > 0) {
+        input_2d = torch::constant_pad_nd(input_2d, {0, 0, 0, padding}, 0);
+        ids_2d = torch::constant_pad_nd(ids_2d, {0, 0, 0, padding}, 0);
+        weights_2d = torch::constant_pad_nd(weights_2d, {0, 0, 0, padding}, 0);
+      }
+      active_token_mask =
+          torch::arange(padded_rows, ids_2d.options()).lt(active_rows);
+      auto output = forward_with_dispatch_ffn_combine(input_2d,
+                                                      weights_2d,
+                                                      ids_2d,
+                                                      active_token_mask,
+                                                      input_2d.sizes(),
+                                                      input_params);
+      if (active_rows == 0) {
+        return torch::zeros_like(hidden_states);
+      }
+      return output.slice(0, 0, real_rows).reshape(hidden_states_shape);
+    }
     return forward_with_dispatch_ffn_combine(input_2d,
                                              weights_2d,
                                              ids_2d,

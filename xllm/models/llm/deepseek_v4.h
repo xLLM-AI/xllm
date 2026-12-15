@@ -882,6 +882,12 @@ class DeepseekV4ModelImpl
           modified_input_params.attention.host.q_seq_lens,
           modified_input_params.attention.host.kv_seq_lens,
           dsa.input_positions);
+      // Native attention requires at least one query on every CP peer.
+      if (std::any_of(cp_ctx.tokens_per_rank.begin(),
+                      cp_ctx.tokens_per_rank.end(),
+                      [](int32_t rows) { return rows == 0; })) {
+        cp_ctx = {};
+      }
       if (cp_ctx.enabled()) {
         // Save the global-position RoPE per ratio before the query side is
         // rebuilt against local rows. The layer loop below picks the KV table
@@ -892,11 +898,7 @@ class DeepseekV4ModelImpl
             dsa, modified_input_params, cp_ctx, input_rope_by_ratio);
         h = cp_ctx.shard_rows(h);
         positions = cp_ctx.shard_rows(positions);
-        // tokens stays global on purpose. The decoder layer gathers the FFN
-        // input back to the full DP-local token set before the MoE gate, so the
-        // gate's input_ids must stay global to match those rows. Likewise
-        // dp_global_token_nums keeps the unsharded counts the engine published,
-        // because the MoE DP gather runs on the already CP-gathered rows.
+        // Keep global token IDs until the decoder selects the MoE path.
       }
     }
 
