@@ -1936,7 +1936,7 @@ class DiTDescriptorValidator final {
            skip(2 * sizeof(int32_t)) && skip_string() &&
            skip(sizeof(int32_t)) && skip_bool() &&
            skip(3 * sizeof(int32_t) + sizeof(double) + sizeof(int32_t)) &&
-           skip_bool() && skip(sizeof(int32_t));
+           skip_bool() && skip(sizeof(int32_t)) && skip_string();
   }
 
   bool skip_named_tensors(bool has_modality) {
