@@ -88,8 +88,7 @@ docker run --rm --privileged --network=host --shm-size=32g \
 ```
 
 The entrypoint initializes CANN/ATB and the PyTorch library paths. Override it
-with `--entrypoint bash` for an interactive shell. The image preloads libc before tcmalloc: this lets the Python extension load
-on AArch64 while keeping libc first in symbol lookup.
+with `--entrypoint bash` for an interactive shell.
 
 ## Build an environment for later wheel installation
 

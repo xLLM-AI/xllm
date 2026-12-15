@@ -101,9 +101,7 @@ FROM runtime-torch AS xllm-runtime
 
 COPY --from=atb-plugin-builder /opt/xllm/atb-customize/ ${ATB_HOME_PATH}/
 
-# The Python extension needs tcmalloc loaded at startup on AArch64.
-# Keep libc first in symbol lookup, including for its allocation functions.
-ENV LD_PRELOAD="libc.so.6:libtcmalloc.so.4"
+ENV LD_PRELOAD="libtcmalloc.so.4"
 
 # runtime envs
 ENV PYTHONPATH="${ASCEND_HOME_PATH}/python/site-packages:${ASCEND_HOME_PATH}/opp/built-in/op_impl/ai_core/tbe:${ASCEND_TOOLKIT_LATEST_HOME}/python/site-packages:${ASCEND_TOOLKIT_LATEST_HOME}/opp/built-in/op_impl/ai_core/tbe" \
