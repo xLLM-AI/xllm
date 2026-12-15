@@ -15,18 +15,19 @@ limitations under the License.
 
 #pragma once
 
-#include <torch/torch.h>
+#include <glog/logging.h>
+#include <torch/types.h>
 
-#include <string>
-#include <unordered_map>
+#include <algorithm>
 #include <vector>
+
+#include "core/kv_cache/block/block.h"
 
 namespace xllm {
 
 // DSA cache type enum for DeepSeek V4 multi-cache management
 enum class DSACacheType : int32_t {
   TOKEN = 0,           // block allocated by token count / ratio
-  SEQUENCE = 1,        // one block per sequence
   SLIDING_WINDOW = 2,  // sliding window, fixed number of blocks per seq
 };
 
@@ -45,6 +46,55 @@ struct DSAGroupInfo {
   int32_t block_size;
 };
 
+// DSA group registration order must match the worker-side multi_block_tables
+// export order (kMultiBlockExportOrder, with absent groups skipped): sliding
+// window first, then token groups C4 before C128. The metadata builders pair
+// tables[m] with group_infos[m] by index, so any other order silently feeds
+// every group the wrong pool's block ids. DeepSeek-V4-Pro lists compress_ratios
+// 128-first, and the old first-seen order built [SWA, C128, C4], making the
+// C128 group read the C4 block table. Fail at startup instead of corrupting
+// the caches at runtime.
+inline void check_dsa_group_export_alignment(
+    const std::vector<DSAGroupInfo>& group_infos) {
+  auto group_block_type = [](const DSAGroupInfo& group,
+                             BlockType* out) -> bool {
+    if (group.type == DSACacheType::SLIDING_WINDOW) {
+      *out = BlockType::SWA;
+      return true;
+    }
+    if (group.type == DSACacheType::TOKEN) {
+      *out = group.ratio == 4 ? BlockType::C4 : BlockType::C128;
+      return true;
+    }
+    return false;  // SEQUENCE groups have no export-order slot.
+  };
+  std::vector<BlockType> registered;
+  registered.reserve(group_infos.size());
+  for (const DSAGroupInfo& group : group_infos) {
+    BlockType block_type;
+    CHECK(group_block_type(group, &block_type))
+        << "deepseek_v4 group with type " << static_cast<int32_t>(group.type)
+        << " has no slot in kMultiBlockExportOrder";
+    registered.push_back(block_type);
+  }
+  std::vector<BlockType> expected;
+  expected.reserve(registered.size());
+  for (const BlockType block_type : kMultiBlockExportOrder) {
+    if (std::find(registered.begin(), registered.end(), block_type) !=
+        registered.end()) {
+      expected.push_back(block_type);
+    }
+  }
+  CHECK_EQ(registered.size(), expected.size());
+  for (size_t i = 0; i < registered.size(); ++i) {
+    CHECK_EQ(static_cast<int32_t>(registered[i]),
+             static_cast<int32_t>(expected[i]))
+        << "DSA group registration order does not match the fixed "
+        << "multi_block_tables export order (kMultiBlockExportOrder); group "
+        << i << " would read the wrong pool's block table.";
+  }
+}
+
 namespace layer {
 
 namespace v4_cp {
@@ -61,7 +111,7 @@ struct DSACompressedAttentionMetadata {
 // DSAMetadata contains DeepSeek V4 sparse attention specific metadata,
 // aligned with Python DSAMetadata(AttentionMetadata) class.
 // It is built once at the beginning of model forward pass and reused by
-// all layers. Use DSAMetadataBuilder to build instances from ModelInputParams.
+// all layers. Use DSAMetadataBuilder to build instances from ModelParams.
 struct DSAMetadata {
   // ===== Fields from Python AttentionMetadata base class =====
   // seq_lens: kv sequence lengths (context_length)
@@ -69,7 +119,6 @@ struct DSAMetadata {
   // seq_lens_q: query sequence lengths
   torch::Tensor seq_lens_q;
   // attn_mask: attention mask
-  torch::Tensor attn_mask;
   // cos_table / sin_table: base RoPE cos/sin tables
   torch::Tensor cos_table;
   torch::Tensor sin_table;
@@ -79,14 +128,9 @@ struct DSAMetadata {
   // ===== DSA-specific fields =====
   // layer_id: current layer (Python per-layer, C++ shared across layers)
   int32_t layer_id = 0;
-  // num_speculative_tokens: number of speculative decoding tokens
-  int32_t num_speculative_tokens = 0;
   // True when the metadata is consumed by ACL graph forward. Debug paths must
   // not perform host/device copies in this mode.
   bool is_acl_graph = false;
-
-  // cp_input_dict: context-parallel inputs placeholder (reserved, optional)
-  std::unordered_map<std::string, torch::Tensor> cp_input_dict;
 
   // Prefill context-parallel plan for DeepSeek-V4, non-owning. Set by the model
   // for the duration of the layer loop and cleared afterwards; null means CP is
@@ -108,11 +152,6 @@ struct DSAMetadata {
   torch::Tensor c4_sin;
   torch::Tensor c128_cos;
   torch::Tensor c128_sin;
-  // Main q/kv RoPE tensors for compressed layers at input-token length.
-  torch::Tensor c4_input_cos;
-  torch::Tensor c4_input_sin;
-  torch::Tensor c128_input_cos;
-  torch::Tensor c128_input_sin;
   torch::Tensor start_pos;
 
   // Multi-manager block tables and slot mappings
@@ -121,8 +160,6 @@ struct DSAMetadata {
   std::vector<std::vector<torch::Tensor>> block_tables;
   std::vector<std::vector<torch::Tensor>> slot_mappings;
 
-  // Host-side max lengths cached alongside the tensors so graph code can
-  // avoid scalar reads from device tensors.
   int64_t max_query_len = 0;
   int64_t max_seq_len = 0;
 
@@ -138,9 +175,6 @@ struct DSAMetadata {
   // indexer metadata builder does not recompute a host-side cumsum on every DSA
   // layer.
   torch::Tensor kv_cu_seq_lens;
-  // max_seqlen_kv / max_seqlen_q: max sequence lengths
-  torch::Tensor max_seqlen_kv;
-  torch::Tensor max_seqlen_q;
 
   // Compressed positions
   // input_positions: (total_tokens,) — token position IDs
@@ -156,12 +190,8 @@ struct DSAMetadata {
   torch::Tensor c4_metadata;
   torch::Tensor c128_metadata;
   torch::Tensor qli_metadata;
-  // ori_win_left baked into c1/c4/c128_metadata. The attention operator checks
-  // this against its runtime window to catch metadata from another model.
-  int64_t sparse_metadata_ori_win_left = -1;
-  // Operator-explicit SWA indices (currently produced by DSpark native SAS).
-  // Request-level; shared across draft decoder layers.
-  torch::Tensor explicit_swa_indices;
+  torch::Tensor ori_sparse_indices_;
+  torch::Tensor ori_topk_length_;
 
   // hadamard: Hadamard transform matrix
   torch::Tensor hadamard;
@@ -170,8 +200,6 @@ struct DSAMetadata {
   // single host-to-device transfer. Individual metadata tensors may be views
   // into this buffer.
   torch::Tensor packed_metadata_buffer;
-
-  std::unordered_map<int64_t, torch::Tensor> cmp_slots_dict;
 
   // Host-side batch metadata for MLU small operators.
   // query_start_offsets: [0, cumsum(seq_lens_q)].

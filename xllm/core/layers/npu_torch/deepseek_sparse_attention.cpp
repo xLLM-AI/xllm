@@ -19,6 +19,7 @@ limitations under the License.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <tuple>
@@ -30,7 +31,6 @@ limitations under the License.
 #include "util/utils.h"
 #include "xllm/core/kernels/npu/xllm_ops/xllm_ops_api.h"
 
-DECLARE_bool(enable_chunked_prefill);
 namespace xllm {
 namespace layer {
 namespace {
@@ -150,18 +150,18 @@ DsaCacheMapping resolve_cache_mapping(const DSAMetadata& attn_metadata,
 }
 
 void apply_partial_rope(torch::Tensor& input,
-                        int64_t rope_start_dim,
                         int64_t rope_head_dim,
                         const torch::Tensor& cos,
                         const torch::Tensor& sin,
                         bool inverse = false) {
   if (!input.defined() || !cos.defined() || !sin.defined() ||
-      rope_head_dim <= 0 || rope_start_dim < 0) {
+      rope_head_dim <= 0) {
     return;
   }
 
-  const int64_t input_last_dim = input.size(input.dim() - 1);
-  if (input_last_dim < rope_start_dim + rope_head_dim) {
+  const int64_t input_last_dim = input.size(/*dim=*/-1);
+  const int64_t rope_start_dim = input_last_dim - rope_head_dim;
+  if (rope_start_dim < 0) {
     return;
   }
 
@@ -192,7 +192,7 @@ void apply_partial_rope(torch::Tensor& input,
   rope_params.r1 = cos_4d;
   rope_params.r2 = sin_4d;
   rope_params.rotary_mode = "interleave";
-  rope_params.partial_slice = {rope_start_dim, rope_start_dim + rope_head_dim};
+  rope_params.partial_slice = {rope_start_dim, input_last_dim};
   xllm::kernel::npu_inplace_partial_rotary_mul(rope_params);
   input =
       (input.dim() == 3) ? input_4d.squeeze(2) : input_4d.squeeze(1).squeeze(1);
@@ -214,44 +214,29 @@ void scatter_by_slot(torch::Tensor& cache,
   auto slots = slot_mapping.reshape({-1}).to(torch::kLong).to(cache.device());
   const int64_t update_rows =
       std::min<int64_t>(slots.size(0), value_2d.size(0));
-  if (update_rows <= 0) {
-    return;
-  }
-
   auto slots_slice = slots.slice(/*dim=*/0, /*start=*/0, /*end=*/update_rows);
   auto value_slice =
       value_2d.slice(/*dim=*/0, /*start=*/0, /*end=*/update_rows);
 
+  // Route invalid slots (negative padding or >= cache_rows) to the reserved
+  // padding row 0 instead of clamping them onto a real row. Clamping to
+  // cache_rows - 1 would alias the last real row, and ScatterNdUpdateV2 dedups
+  // duplicate indices, so the legal write could be lost. Legal slots are
+  // block_id * block_size + offset with block_id >= 1 and never reach row 0,
+  // so the rerouted invalid rows only overwrite row 0 with its own content.
+  // The known producer of out-of-range ids — DSA group/table order
+  // misalignment — is guarded at startup by check_dsa_group_export_alignment.
   const int64_t cache_rows = cache_2d.size(0);
   CHECK_GT(cache_rows, 0) << "scatter_by_slot requires cache rows > 0, cache "
                           << cache.sizes();
-
-  if (!cache.device().is_cpu()) {
-    auto safe_slots = slots_slice.clamp_min(0);
-    auto valid_mask = slots_slice.ge(0).unsqueeze(1);
-    auto old_values = cache_2d.index_select(/*dim=*/0, safe_slots);
-    auto safe_values = torch::where(valid_mask, value_slice, old_values);
-    xllm::kernel::npu::scatter_nd_update(
-        cache_2d, safe_slots.reshape({-1, 1}), safe_values);
-    return;
-  }
-
-  auto valid_mask = slots_slice.ge(0);
-  auto valid_slots = slots_slice.index({valid_mask});
-  if (valid_slots.numel() == 0) {
-    return;
-  }
-  auto valid_values = value_slice.index({valid_mask});
-
-  const int64_t max_slot = valid_slots.max().item<int64_t>();
-  CHECK_LT(max_slot, cache_rows)
-      << "scatter_by_slot slot index out of range: max_slot=" << max_slot
-      << ", cache_rows=" << cache_rows
-      << ", slot_mapping_shape=" << slot_mapping.sizes()
-      << ", value_shape=" << value.sizes()
-      << ", value_rows=" << value_2d.size(0) << ", update_rows=" << update_rows
-      << ", cache_shape=" << cache.sizes();
-  cache_2d.index_copy_(/*dim=*/0, valid_slots, valid_values);
+  auto valid_slots = slots_slice.ge(0).logical_and(slots_slice.lt(cache_rows));
+  auto safe_slots =
+      torch::where(valid_slots, slots_slice, torch::zeros_like(slots_slice));
+  auto old_values = cache_2d.index_select(/*dim=*/0, safe_slots);
+  auto safe_values =
+      torch::where(valid_slots.unsqueeze(1), value_slice, old_values);
+  xllm::kernel::npu::scatter_nd_update(
+      cache_2d, safe_slots.reshape(/*shape=*/{-1, 1}), safe_values);
 }
 
 // Pack prefill TND KV [total_tokens, n, d] into temporary PA_ND blocks
@@ -377,9 +362,6 @@ Dsv4PreprocessOutputs run_dsv4_preprocess_fallback(
     RMSNorm& kv_layernorm,
     const torch::Tensor& hidden_states,
     int64_t n_local_heads,
-    int64_t head_dim,
-    int64_t qk_head_dim,
-    int64_t nope_head_dim,
     int64_t rope_head_dim,
     double eps,
     const torch::Tensor& q_rms_gamma,
@@ -392,6 +374,7 @@ Dsv4PreprocessOutputs run_dsv4_preprocess_fallback(
     const torch::Tensor& kv_hidden_states = torch::Tensor(),
     const torch::Tensor& kv_cos = torch::Tensor(),
     const torch::Tensor& kv_sin = torch::Tensor()) {
+  const int64_t head_dim = q_rms_gamma.size(/*dim=*/-1);
   Dsv4PreprocessOutputs outputs;
 
   auto q_down = q_a_proj->forward(hidden_states);
@@ -430,177 +413,166 @@ Dsv4PreprocessOutputs run_dsv4_preprocess_fallback(
       kv_hidden_states.defined() ? kv_hidden_states : hidden_states;
   auto kv_down = kv_proj->forward(kv_input);
   outputs.kv = std::get<0>(kv_layernorm->forward(kv_down));
-  outputs.kv = outputs.kv.view({-1, 1, qk_head_dim});
+  outputs.kv = outputs.kv.view({-1, 1, head_dim});
 
-  apply_partial_rope(outputs.q, nope_head_dim, rope_head_dim, cos, sin);
+  apply_partial_rope(outputs.q, rope_head_dim, cos, sin);
   const torch::Tensor& kv_rope_cos = kv_cos.defined() ? kv_cos : cos;
   const torch::Tensor& kv_rope_sin = kv_sin.defined() ? kv_sin : sin;
-  apply_partial_rope(
-      outputs.kv, nope_head_dim, rope_head_dim, kv_rope_cos, kv_rope_sin);
+  apply_partial_rope(outputs.kv, rope_head_dim, kv_rope_cos, kv_rope_sin);
 
   return outputs;
 }
 
-AttentionMetadata build_indexer_attention_metadata(
-    const DSAMetadata& attn_metadata,
-    const torch::Tensor& block_table,
-    const torch::Tensor& slot_mapping,
-    bool is_prefill,
-    int64_t max_query_len,
-    int64_t max_seq_len) {
-  AttentionMetadata metadata;
-  metadata.is_prefill = is_prefill;
-  metadata.is_chunked_prefill = false;
-  metadata.is_dummy = false;
-  metadata.is_causal = true;
-
-  metadata.block_table = block_table;
-  metadata.slot_mapping = slot_mapping;
-
-  metadata.q_cu_seq_lens = attn_metadata.actual_seq_lengths_query;
-  metadata.kv_seq_lens = attn_metadata.actual_seq_lengths_kv;
-  if (!metadata.kv_seq_lens.defined()) {
-    metadata.kv_seq_lens = attn_metadata.seq_lens;
-  }
-
-  if (attn_metadata.actual_seq_lengths_query.defined() &&
-      attn_metadata.actual_seq_lengths_query.dim() > 0 &&
-      attn_metadata.actual_seq_lengths_query.size(0) > 1) {
-    metadata.q_seq_lens = attn_metadata.actual_seq_lengths_query.slice(
-        /*dim=*/0,
-        /*start=*/1,
-        /*end=*/attn_metadata.actual_seq_lengths_query.size(0));
-  } else {
-    metadata.q_seq_lens = attn_metadata.seq_lens_q;
-  }
-
-  if (attn_metadata.kv_cu_seq_lens.defined() &&
-      attn_metadata.kv_cu_seq_lens.numel() > 0) {
-    // Reuse the kv cumulative sequence lengths computed once per forward in
-    // DSAMetadataBuilder, avoiding a redundant host-side cumsum on every DSA
-    // layer.
-    metadata.kv_cu_seq_lens = attn_metadata.kv_cu_seq_lens;
-  } else if (metadata.kv_seq_lens.defined()) {
-    auto kv_seq_lens = metadata.kv_seq_lens.to(torch::kInt32);
-    auto kv_cumsum = torch::cumsum(kv_seq_lens, /*dim=*/0);
-    metadata.kv_cu_seq_lens =
-        torch::cat({torch::zeros({1}, kv_seq_lens.options()), kv_cumsum});
-  }
-
-  metadata.max_query_len = max_query_len;
-  metadata.max_seq_len = max_seq_len;
-
-  metadata.dsa_metadata = std::make_shared<DSAMetadata>(attn_metadata);
-
-  return metadata;
-}
-
 }  // namespace
 
-torch::Tensor build_dspark_swa_indices(const torch::Tensor& block_table,
-                                       const torch::Tensor& query_cu_seq_lens,
-                                       const torch::Tensor& seq_lens,
-                                       int64_t window_size,
-                                       int64_t dspark_block_size,
-                                       int64_t cache_block_size) {
-  // Native DSpark SAS addresses the trailing SWA prefix plus the whole current
-  // diffusion block explicitly. The compatibility fallback never calls it
-  // because CANN 9.0 rejects a non-empty ori_sparse_indices argument.
-  CHECK(block_table.defined() && query_cu_seq_lens.defined() &&
-        seq_lens.defined());
-  CHECK_GT(block_table.size(1), 0);
-  CHECK_GT(cache_block_size, 0);
+void build_deepseek_v4_sparse_metadata(DSAMetadata& dsa,
+                                       const ModelArgs& args,
+                                       int64_t dp_local_tp_size,
+                                       bool is_prefill,
+                                       std::optional<int64_t> max_swa_kv_len) {
+  dsa.c1_metadata = torch::Tensor();
+  dsa.c4_metadata = torch::Tensor();
+  dsa.c128_metadata = torch::Tensor();
+  dsa.qli_metadata = torch::Tensor();
+  dsa.ori_sparse_indices_ = torch::Tensor();
+  dsa.ori_topk_length_ = torch::Tensor();
 
-  const torch::Device device = block_table.device();
-  torch::Tensor q_cu = query_cu_seq_lens.to(device, torch::kLong);
-  torch::Tensor kv_lens = seq_lens.to(device, torch::kLong);
-  torch::Tensor q_lens = q_cu.slice(0, 1) - q_cu.slice(0, 0, q_cu.size(0) - 1);
-  CHECK_EQ(q_lens.numel(), block_table.size(0));
-  CHECK_EQ(kv_lens.numel(), block_table.size(0));
+  torch::Device device(/*type=*/torch::kCPU);
+  if (dsa.input_positions.defined()) {
+    device = dsa.input_positions.device();
+  } else if (dsa.seq_lens_q.defined()) {
+    device = dsa.seq_lens_q.device();
+  } else if (dsa.actual_seq_lengths_kv.defined()) {
+    device = dsa.actual_seq_lengths_kv.device();
+  }
+  for (auto* lengths : {&dsa.actual_seq_lengths_query,
+                        &dsa.actual_seq_lengths_kv,
+                        &dsa.kv_cu_seq_lens,
+                        &dsa.seq_lens_q,
+                        &dsa.seq_lens}) {
+    if (lengths->defined() && lengths->device() != device) {
+      *lengths = lengths->to(device);
+    }
+  }
+  const auto& cu_seqlens_q = dsa.actual_seq_lengths_query;
+  const auto& seqused_kv = dsa.actual_seq_lengths_kv;
+  if (!cu_seqlens_q.defined() || !seqused_kv.defined()) {
+    return;
+  }
+  const int64_t tp_num_heads = args.n_heads() / dp_local_tp_size;
+  if (max_swa_kv_len && !is_prefill && dsa.max_query_len == 1 &&
+      args.head_dim() == 512 && kernel::npu::supports_sparse_flash_mla_swa()) {
+    std::tie(dsa.ori_sparse_indices_, dsa.ori_topk_length_, dsa.c1_metadata) =
+        kernel::npu::sparse_flash_mla_swa_metadata(
+            cu_seqlens_q,
+            seqused_kv,
+            dsa.block_tables.front().front(),
+            dsa.max_seq_len,
+            tp_num_heads,
+            /*page_size=*/args.sliding_window(),
+            *max_swa_kv_len);
+    return;
+  }
+  const auto& cu_seqlens_ori_kv =
+      dsa.v4_cp_context ? dsa.kv_cu_seq_lens : cu_seqlens_q;
+  const std::optional<torch::Tensor> empty_int32 = torch::empty(
+      /*size=*/{0},
+      torch::dtype(/*dtype=*/torch::kInt32).device(cu_seqlens_q.device()));
+  const auto nonempty =
+      [](const torch::Tensor& tensor) -> std::optional<torch::Tensor> {
+    return tensor.numel() > 0 ? std::optional{tensor} : std::nullopt;
+  };
+  const int64_t sparse_topk = args.index_topk();
+  const int64_t head_dim = args.o_lora_rank() + args.qk_rope_head_dim();
+  kernel::SparseAttnSharedkvMetadataParams sparse{
+      .num_heads_q = tp_num_heads,
+      .num_heads_kv = 1,
+      .head_dim = head_dim,
+      .cu_seqlens_q = nonempty(cu_seqlens_q),
+      .cu_seqlens_ori_kv =
+          is_prefill ? nonempty(cu_seqlens_ori_kv) : empty_int32,
+      .cu_seqlens_cmp_kv = empty_int32,
+      .seqused_q = empty_int32,
+      .seqused_kv = seqused_kv,
+      .max_seqlen_q = dsa.max_query_len,
+      .max_seqlen_kv = dsa.max_seq_len,
+      .sliding_window_ = args.sliding_window(),
+      .layout_q = "TND",
+      .layout_kv = "PA_ND",
+      .has_ori_kv = true,
+  };
+  dsa.c1_metadata = kernel::sparse_attn_sharedkv_metadata(sparse);
+  sparse.has_cmp_kv = true;
+  sparse.cmp_ratio = 4;
+  sparse.cmp_topk = sparse_topk;
+  dsa.c4_metadata = kernel::sparse_attn_sharedkv_metadata(sparse);
+  sparse.cmp_ratio = 128;
+  sparse.cmp_topk = 0;
+  dsa.c128_metadata = kernel::sparse_attn_sharedkv_metadata(sparse);
 
-  torch::Tensor prefix_lens = kv_lens - q_lens;
-  torch::Tensor start_pos = (prefix_lens - window_size).clamp_min(0);
-  torch::Tensor visible_lens = kv_lens - start_pos;
-  constexpr int64_t kIndexAlignment = 128;
-  const int64_t min_width = window_size + dspark_block_size;
-  const int64_t index_width = util::align_up(min_width, kIndexAlignment);
-
-  torch::Tensor columns = torch::arange(
-      index_width, torch::TensorOptions().dtype(torch::kLong).device(device));
-  torch::Tensor valid = columns.unsqueeze(0) < visible_lens.unsqueeze(1);
-  torch::Tensor positions = start_pos.unsqueeze(1) + columns.unsqueeze(0);
-  torch::Tensor block_columns = torch::floor_divide(positions, cache_block_size)
-                                    .remainder(block_table.size(1));
-  torch::Tensor block_ids = block_table.gather(/*dim=*/1, block_columns);
-  torch::Tensor slot_ids =
-      block_ids * cache_block_size + positions.remainder(cache_block_size);
-  slot_ids = torch::where(valid, slot_ids, torch::full_like(slot_ids, -1));
-  return torch::repeat_interleave(slot_ids, q_lens, /*dim=*/0)
-      .to(torch::kInt32)
-      .unsqueeze(1);
+  const torch::Tensor query_lens =
+      cu_seqlens_q.dim() > 0 && cu_seqlens_q.size(/*dim=*/0) > 1
+          ? cu_seqlens_q.slice(/*dim=*/0, /*start=*/1).clone()
+          : dsa.seq_lens_q;
+  const auto& key_lens = dsa.seq_lens.defined() ? dsa.seq_lens : seqused_kv;
+  if (!query_lens.defined() || query_lens.numel() == 0 ||
+      key_lens.numel() == 0) {
+    return;
+  }
+  const int64_t global_index_num_heads = args.index_n_heads();
+  CHECK_EQ(global_index_num_heads % dp_local_tp_size, 0)
+      << "DeepSeek-V4 index heads (" << global_index_num_heads
+      << ") must be divisible by local TP size (" << dp_local_tp_size << ")";
+  kernel::QuantLightningIndexerMetadataParams indexer{
+      .num_heads_q = global_index_num_heads,
+      .num_heads_k = 1,
+      .head_dim = args.index_head_dim(),
+      .actual_seq_lengths_query = query_lens,
+      .actual_seq_lengths_key = key_lens,
+      .max_seqlen_q = dsa.max_query_len,
+      .max_seqlen_k = dsa.max_seq_len,
+      .sparse_count = sparse_topk,
+      .cmp_ratio = 4,
+  };
+  dsa.qli_metadata = kernel::quant_lightning_indexer_metadata(indexer);
 }
 
-DSAttentionImpl::DSAttentionImpl(const ModelContext& context, int32_t layer_id)
-    : DSAttentionImpl(context.get_model_args(),
-                      context.get_quant_args(),
-                      context.get_parallel_args(),
-                      context.get_tensor_options(),
-                      layer_id) {}
-
-DSAttentionImpl::DSAttentionImpl(const ModelArgs& args,
-                                 const QuantArgs& quant_args,
-                                 const ParallelArgs& parallel_args,
-                                 const torch::TensorOptions& options,
-                                 int32_t layer_id)
-    : num_heads_(args.n_heads()),
-      head_size_(args.head_dim()),
-      n_kv_heads_(args.n_kv_heads().value()),
-      sliding_window_(-1),
-      head_dim_(args.head_dim()),
-      q_lora_rank_(args.q_lora_rank()),
-      o_lora_rank_(args.o_lora_rank()),
-      o_groups_(args.o_groups()),
-      rope_head_dim_(args.rope_head_dim()),
-      window_size_(args.window_size()),
-      compress_ratio_(1.0),
-      eps_(args.rms_norm_eps()),
-      index_n_heads_(args.index_n_heads()),
-      index_head_dim_(args.index_head_dim()),
-      index_topk_(args.index_topk()),
-      dspark_block_size_(args.dspark_block_size()),
-      dspark_use_native_sas_(args.dspark_use_native_sas()) {
+DSAttentionImpl::DSAttentionImpl(const ModelContext& context,
+                                 int32_t layer_id) {
+  const auto& args = context.get_model_args();
+  const auto& quant_args = context.get_quant_args();
+  const auto& parallel_args = context.get_parallel_args();
+  const auto& options = context.get_tensor_options();
+  num_heads_ = args.n_heads();
+  head_dim_ = args.head_dim();
+  q_lora_rank_ = args.q_lora_rank();
+  o_lora_rank_ = args.o_lora_rank();
+  o_groups_ = args.o_groups();
+  rope_head_dim_ = args.rope_head_dim();
+  eps_ = args.rms_norm_eps();
+  sliding_window_ = args.sliding_window();
   const auto& compress_ratios = args.compress_ratios();
-  CHECK(!compress_ratios.empty())
-      << "DSAttention requires non-empty compress_ratios for DeepSeek V4";
   CHECK_GE(layer_id, 0) << "DSAttention requires valid layer_id, got "
                         << layer_id;
   CHECK_LT(layer_id, static_cast<int32_t>(compress_ratios.size()))
       << "DSAttention layer_id " << layer_id << " exceeds compress_ratios size "
       << compress_ratios.size();
-  int64_t compress_ratio = compress_ratios[static_cast<size_t>(layer_id)];
-
-  CHECK(compress_ratio == 1 || compress_ratio == 4 || compress_ratio == 128)
-      << "DSAttention unsupported compress_ratio " << compress_ratio
+  compress_ratio_ = compress_ratios[static_cast<size_t>(layer_id)];
+  CHECK(compress_ratio_ == 1 || compress_ratio_ == 4 || compress_ratio_ == 128)
+      << "DSAttention unsupported compress_ratio " << compress_ratio_
       << " at layer " << layer_id;
 
-  compress_ratio_ = static_cast<double>(compress_ratio);
-
   softmax_scale_ = std::pow(head_dim_, static_cast<double>(-0.5));
-  scale_ = static_cast<float>(softmax_scale_);
-  nope_head_dim_ = head_dim_ - rope_head_dim_;
-  qk_head_dim_ = nope_head_dim_ + rope_head_dim_;
 
   const int64_t tp_size = parallel_args.tp_group_->world_size();
   tp_rank_ = parallel_args.tp_group_->rank();
-  tp_size_ = tp_size;
   int64_t hidden_size = args.hidden_size();
-  int64_t num_heads = args.n_heads();
 
   CHECK_EQ(o_groups_ % tp_size, 0)
       << "o_groups must be divisible by tensor parallel size";
-  CHECK_EQ(num_heads % tp_size, 0)
+  CHECK_EQ(num_heads_ % tp_size, 0)
       << "num_heads must be divisible by tensor parallel size";
-  n_local_heads_ = num_heads / tp_size;
+  n_local_heads_ = num_heads_ / tp_size;
   n_local_groups_ = o_groups_ / tp_size;
 
   attn_sink_ = register_parameter(
@@ -618,7 +590,7 @@ DSAttentionImpl::DSAttentionImpl(const ModelArgs& args,
 
   q_b_proj_ = register_module("q_b_proj",
                               ColumnParallelLinear(q_lora_rank_,
-                                                   num_heads * head_dim_,
+                                                   num_heads_ * head_dim_,
                                                    false,
                                                    false,
                                                    quant_args,
@@ -633,46 +605,22 @@ DSAttentionImpl::DSAttentionImpl(const ModelArgs& args,
       register_module("kv_layernorm", RMSNorm(head_dim_, eps_, options));
 
   if (compress_ratio_ > 1) {
-    compressor_ =
-        register_module("compressor",
-                        Compressor(static_cast<int64_t>(compress_ratio_),
-                                   head_dim_,
-                                   rope_head_dim_,
-                                   /*rot_mode=*/2,
-                                   eps_,
-                                   options));
+    compressor_ = register_module(
+        /*name=*/"compressor",
+        Compressor(compress_ratio_, head_dim_, rope_head_dim_, eps_, options));
   }
 
   if (compress_ratio_ == 4) {
-    if (index_n_heads_ <= 0) {
-      index_n_heads_ = num_heads_;
-    }
-    if (index_head_dim_ <= 0) {
-      index_head_dim_ = head_dim_;
-    }
-    if (index_topk_ <= 0) {
-      index_topk_ = 512;
-    }
-
-    if (index_n_heads_ > 0 && index_head_dim_ > 0 && index_topk_ > 0) {
-      indexer_ = register_module(
-          "indexer",
-          DeepseekV4Indexer(hidden_size,
-                            index_n_heads_,
-                            index_head_dim_,
-                            rope_head_dim_,
-                            index_topk_,
-                            q_lora_rank_,
-                            static_cast<int64_t>(compress_ratio_),
-                            eps_,
-                            quant_args,
-                            options));
-    } else {
-      LOG(FATAL) << "DSAttention indexer disabled due to invalid config: "
-                 << "index_n_heads=" << index_n_heads_
-                 << ", index_head_dim=" << index_head_dim_
-                 << ", index_topk=" << index_topk_;
-    }
+    indexer_ = register_module(/*name=*/"indexer",
+                               DeepseekV4Indexer(hidden_size,
+                                                 args.index_n_heads(),
+                                                 args.index_head_dim(),
+                                                 rope_head_dim_,
+                                                 args.index_topk(),
+                                                 q_lora_rank_,
+                                                 eps_,
+                                                 quant_args,
+                                                 options));
   }
 
   q_rms_gamma_ = register_buffer("q_rms_gamma",
@@ -683,7 +631,7 @@ DSAttentionImpl::DSAttentionImpl(const ModelArgs& args,
 
   o_a_proj_ =
       register_module("o_a_proj",
-                      ColumnParallelLinear(num_heads * head_dim_ / o_groups_,
+                      ColumnParallelLinear(num_heads_ * head_dim_ / o_groups_,
                                            o_groups_ * o_lora_rank_,
                                            false,
                                            true,
@@ -702,19 +650,34 @@ DSAttentionImpl::DSAttentionImpl(const ModelArgs& args,
                                                 options));
 }
 
-std::tuple<torch::Tensor, std::optional<torch::Tensor>>
-DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
-                         torch::Tensor& hidden_states,
-                         KVCache& kv_cache,
-                         KVState& kv_state,
-                         bool is_prefill,
-                         bool is_chunked_prefill,
-                         const std::tuple<torch::Tensor,
-                                          torch::Tensor,
-                                          torch::Tensor,
-                                          torch::Tensor>& compress_metadata) {
-  auto [c1_metadata, c4_metadata, c128_metadata, qli_metadata] =
-      compress_metadata;
+torch::Tensor DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
+                                       const torch::Tensor& hidden_states,
+                                       KVCache& kv_cache,
+                                       bool is_prefill,
+                                       bool is_chunked_prefill) {
+  const auto& sparse_metadata = compress_ratio_ == 1 ? attn_metadata.c1_metadata
+                                : compress_ratio_ == 4
+                                    ? attn_metadata.c4_metadata
+                                    : attn_metadata.c128_metadata;
+  CHECK(sparse_metadata.defined() && sparse_metadata.numel() > 0)
+      << "DSAttention requires precomputed sparse metadata for compress_ratio="
+      << compress_ratio_;
+
+  auto cmp_kv = kv_cache.get_k_cache();
+  const bool use_indexer = compress_ratio_ == 4 && cmp_kv.defined();
+  torch::Tensor index_cache;
+  torch::Tensor indexer_cache_scale;
+  if (use_indexer) {
+    CHECK(attn_metadata.qli_metadata.defined())
+        << "DSAttention requires precomputed qli_metadata for "
+           "compress_ratio==4.";
+    index_cache = kv_cache.get_index_cache();
+    CHECK(index_cache.defined()) << "DSAttention requires a C4 index cache";
+    CHECK(attn_metadata.start_pos.defined())
+        << "DSAttention C4 indexer requires start_pos";
+    indexer_cache_scale = kv_cache.get_indexer_cache_scale().value();
+  }
+
   auto cos = attn_metadata.cos;
   auto sin = attn_metadata.sin;
 
@@ -730,15 +693,10 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
   torch::Tensor kv_hidden_states;
   torch::Tensor kv_cos;
   torch::Tensor kv_sin;
-  // Cumulative row count of kv_hidden_states, in the compressor's (batch+1,)
-  // leading-zero layout. Stays empty when CP is off so every consumer falls
-  // back to the metadata's own query cumsum.
-  std::optional<torch::Tensor> kv_cu_seq_lens;
   if (cp_enabled) {
-    kv_hidden_states = cp_ctx->gather_restore(hidden_states);
+    kv_hidden_states = cp_ctx->gather_restore(hidden_states).first;
     kv_cos = attn_metadata.kv_cos;
     kv_sin = attn_metadata.kv_sin;
-    kv_cu_seq_lens = cp_ctx->global_q_cu_seq_lens;
   }
 
   Dsv4PreprocessOutputs preprocess_outputs =
@@ -749,9 +707,6 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
                                    kv_layernorm_,
                                    hidden_states,
                                    n_local_heads_,
-                                   head_dim_,
-                                   qk_head_dim_,
-                                   nope_head_dim_,
                                    rope_head_dim_,
                                    eps_,
                                    q_rms_gamma_,
@@ -761,14 +716,12 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
                                    kv_cos,
                                    kv_sin);
   auto qr = preprocess_outputs.qr;
-  auto qr_pertoken_scale = preprocess_outputs.qr_pertoken_scale;
   auto q = preprocess_outputs.q;
   auto kv = preprocess_outputs.kv;
 
   // 4) resolve per-layer cache mapping
-  const int64_t compress_ratio_i = static_cast<int64_t>(compress_ratio_);
   DsaCacheMapping mapping =
-      resolve_cache_mapping(attn_metadata, compress_ratio_i);
+      resolve_cache_mapping(attn_metadata, compress_ratio_);
 
   auto cmp_block_table = get_layer_cache_tensor(attn_metadata.block_tables,
                                                 attn_metadata.layer_id,
@@ -805,30 +758,7 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
                                            attn_metadata.layer_id,
                                            mapping.index_cache_idx);
 
-  auto ori_kv = std::get<0>(kv_state);
-  if (!ori_kv.defined()) {
-    ori_kv = kv_cache.get_swa_cache();
-  }
-
-  auto compressor_kv_state = std::get<1>(kv_state);
-  if (!compressor_kv_state.defined()) {
-    compressor_kv_state = kv_cache.get_compress_kv_state();
-  }
-
-  auto compressor_score_state = std::get<2>(kv_state);
-  if (!compressor_score_state.defined()) {
-    compressor_score_state = kv_cache.get_compress_score_state();
-  }
-
-  auto index_kv_state = std::get<3>(kv_state);
-  if (!index_kv_state.defined()) {
-    index_kv_state = kv_cache.get_compress_index_kv_state();
-  }
-
-  auto index_score_state = std::get<4>(kv_state);
-  if (!index_score_state.defined()) {
-    index_score_state = kv_cache.get_compress_index_score_state();
-  }
+  auto ori_kv = kv_cache.get_swa_cache();
 
   // 5) Prepare ori_kv for attention.
   // Full prefill can read a temporary PA_ND cache built from current KV.
@@ -864,20 +794,15 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
   // 6) optional compressor for cmp cache
   // Token compressed cache is PA_ND for both prefill and decode.
   torch::Tensor cmp_kv_for_attn;
-  auto cmp_kv = kv_cache.get_k_cache();
-  if (compress_ratio_i > 1 && compressor_ && cmp_kv.defined() &&
-      cmp_slot.defined() && compressor_kv_state.defined() &&
-      compressor_score_state.defined()) {
-    torch::Tensor compress_cos;
-    torch::Tensor compress_sin;
-    if (compress_ratio_i == 4) {
-      compress_cos = attn_metadata.c4_cos;
-      compress_sin = attn_metadata.c4_sin;
-    } else if (compress_ratio_i == 128) {
-      compress_cos = attn_metadata.c128_cos;
-      compress_sin = attn_metadata.c128_sin;
-    }
-
+  auto compressor_kv_state = kv_cache.get_compress_kv_state();
+  auto compressor_score_state = kv_cache.get_compress_score_state();
+  if (compressor_ && cmp_kv.defined() && cmp_slot.defined() &&
+      compressor_kv_state.defined() && compressor_score_state.defined()) {
+    const bool c4 = compress_ratio_ == 4;
+    const auto& compress_cos =
+        c4 ? attn_metadata.c4_cos : attn_metadata.c128_cos;
+    const auto& compress_sin =
+        c4 ? attn_metadata.c4_sin : attn_metadata.c128_sin;
     std::tuple<torch::Tensor, torch::Tensor> compressor_states{
         compressor_kv_state, compressor_score_state};
     std::tuple<torch::Tensor, torch::Tensor> compressor_block_tables{
@@ -901,68 +826,25 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
   }
 
   torch::Tensor compress_topk_idxs;
-  if (compress_ratio_i == 4 && cmp_kv.defined()) {
-    auto index_cache = kv_cache.get_index_cache();
-    std::optional<torch::Tensor> indexer_cache_scale =
-        kv_cache.get_indexer_cache_scale();
-    torch::Tensor& indexer_cache_scale_tensor = indexer_cache_scale.value();
-
-    std::tuple<torch::Tensor, torch::Tensor> indexer_states{index_kv_state,
-                                                            index_score_state};
+  if (use_indexer) {
+    std::tuple<torch::Tensor, torch::Tensor> indexer_states{
+        kv_cache.get_compress_index_kv_state(),
+        kv_cache.get_compress_index_score_state()};
     std::tuple<torch::Tensor, torch::Tensor> indexer_block_tables{
         index_kv_block_table, index_score_block_table};
-    auto indexer_metadata =
-        build_indexer_attention_metadata(attn_metadata,
-                                         index_block_table,
-                                         index_slot,
-                                         use_prefill_attn,
-                                         attn_metadata.max_query_len,
-                                         attn_metadata.max_seq_len);
-    CHECK(qli_metadata.defined()) << "DSAttention requires precomputed "
-                                     "qli_metadata for compress_ratio==4.";
-    auto qli_metadata_opt = std::optional<torch::Tensor>(qli_metadata);
     compress_topk_idxs =
         indexer_->select_qli(hidden_states,
                              qr,
-                             qr_pertoken_scale,
+                             std::move(preprocess_outputs.qr_pertoken_scale),
                              index_cache,
-                             &indexer_cache_scale_tensor,
-                             indexer_metadata,
-                             cos,
-                             sin,
-                             attn_metadata.c4_cos,
-                             attn_metadata.c4_sin,
-                             attn_metadata.actual_seq_lengths_query,
-                             attn_metadata.actual_seq_lengths_kv,
-                             qli_metadata_opt,
-                             use_prefill_attn,
-                             &indexer_states,
-                             &indexer_block_tables,
-                             // Global-ordered hidden for the index-cache write;
-                             // the first arg stays local for build_weights.
-                             kv_hidden_states,
-                             // Cumulative lengths of kv_hidden_states' rows.
-                             // actual_seq_lengths_query above is this rank's
-                             // localized view and would under-count them.
-                             kv_cu_seq_lens);
-    CHECK(compress_topk_idxs.defined())
-        << "DSAttention indexer returned undefined topk indices for "
-           "compress_ratio==4.";
+                             indexer_cache_scale,
+                             attn_metadata,
+                             index_block_table,
+                             index_slot,
+                             indexer_states,
+                             indexer_block_tables,
+                             kv_hidden_states);
   }
-
-  // 7) sparse shared-kv attention
-  std::optional<torch::Tensor> sparse_metadata = std::nullopt;
-  if (compress_ratio_i == 1) {
-    sparse_metadata = as_optional(c1_metadata);
-  } else if (compress_ratio_i == 4) {
-    sparse_metadata = as_optional(c4_metadata);
-  } else if (compress_ratio_i == 128) {
-    sparse_metadata = as_optional(c128_metadata);
-  }
-
-  CHECK(sparse_metadata.has_value())
-      << "DSAttention requires precomputed sparse metadata for compress_ratio="
-      << compress_ratio_i;
 
   std::optional<torch::Tensor> cu_seqlens_ori_kv_for_attn = std::nullopt;
   if (use_prefill_attn) {
@@ -976,47 +858,40 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
                    : as_optional(attn_metadata.actual_seq_lengths_query);
   }
 
-  std::optional<torch::Tensor> ori_sparse_indices = std::nullopt;
-  if (dspark_use_native_sas_ && dspark_block_size_ > 0 &&
-      compress_ratio_i == 1) {
-    CHECK(attn_metadata.explicit_swa_indices.defined())
-        << "Native DeepSeek-V4 DSpark requires precomputed SWA indices.";
-    ori_sparse_indices = as_optional(attn_metadata.explicit_swa_indices);
+  torch::Tensor attn_output;
+  if (compress_ratio_ == 1 && attn_metadata.ori_topk_length_.defined()) {
+    attn_output = kernel::npu::sparse_flash_mla_swa(
+        q,
+        ori_kv_for_attn,
+        ori_block_table_for_attn,
+        attn_metadata.actual_seq_lengths_query,
+        attn_metadata.actual_seq_lengths_kv,
+        attn_metadata.ori_sparse_indices_,
+        attn_metadata.ori_topk_length_,
+        attn_sink_loaded_ ? as_optional(attn_sink_) : std::nullopt,
+        sparse_metadata);
+  } else {
+    kernel::SparseAttnSharedkvParams sparse{
+        .q = std::move(q),
+        .ori_kv = as_optional(ori_kv_for_attn),
+        .cmp_kv = as_optional(cmp_kv_for_attn),
+        .cmp_sparse_indices = as_optional(compress_topk_idxs),
+        .ori_block_table = as_optional(ori_block_table_for_attn),
+        .cmp_block_table =
+            compress_ratio_ > 1 ? as_optional(cmp_block_table) : std::nullopt,
+        .cu_seqlens_q = as_optional(attn_metadata.actual_seq_lengths_query),
+        .cu_seqlens_ori_kv = cu_seqlens_ori_kv_for_attn,
+        .seqused_kv = as_optional(attn_metadata.actual_seq_lengths_kv),
+        .sinks = attn_sink_loaded_ ? as_optional(attn_sink_) : std::nullopt,
+        .metadata = sparse_metadata,
+        .softmax_scale = softmax_scale_,
+        .cmp_ratio = compress_ratio_,
+        .sliding_window_ = sliding_window_,
+        .layout_q = "TND",
+        .layout_kv = ori_kv_layout,
+    };
+    attn_output = std::get<0>(kernel::sparse_attn_sharedkv(sparse));
   }
-
-  const int64_t ori_win_left = deepseek_v4_ori_window_left(
-      window_size_, dspark_block_size_, dspark_use_native_sas_);
-  CHECK_EQ(attn_metadata.sparse_metadata_ori_win_left, ori_win_left)
-      << "DSAttention sparse metadata belongs to incompatible model geometry; "
-      << "rebuild attention metadata at the target/draft boundary.";
-
-  auto [attn_output, output_lse] = xllm::kernel::npu::sparse_attn_sharedkv(
-      /*q=*/q,
-      /*ori_kv=*/as_optional(ori_kv_for_attn),
-      /*cmp_kv=*/compress_ratio_i > 1 ? as_optional(cmp_kv_for_attn)
-                                      : std::nullopt,
-      /*ori_sparse_indices=*/ori_sparse_indices,
-      /*cmp_sparse_indices=*/
-      compress_ratio_i == 4 ? as_optional(compress_topk_idxs) : std::nullopt,
-      /*ori_block_table=*/as_optional(ori_block_table_for_attn),
-      /*cmp_block_table=*/
-      compress_ratio_i > 1 ? as_optional(cmp_block_table) : std::nullopt,
-      /*cu_seqlens_q=*/as_optional(attn_metadata.actual_seq_lengths_query),
-      /*cu_seqlens_ori_kv=*/cu_seqlens_ori_kv_for_attn,
-      /*cu_seqlens_cmp_kv=*/std::nullopt,
-      /*seqused_q=*/std::nullopt,
-      /*seqused_kv=*/as_optional(attn_metadata.actual_seq_lengths_kv),
-      /*sinks=*/attn_sink_loaded_ ? as_optional(attn_sink_) : std::nullopt,
-      /*metadata=*/sparse_metadata,
-      /*softmax_scale=*/softmax_scale_,
-      /*cmp_ratio=*/compress_ratio_i,
-      /*ori_mask_mode=*/4,
-      /*cmp_mask_mode=*/3,
-      /*ori_win_left=*/ori_win_left,
-      /*ori_win_right=*/0,
-      /*layout_q=*/"TND",
-      /*layout_kv=*/ori_kv_layout,
-      /*return_softmax_lse=*/false);
 
   // 8) Deferred cache write for full prefill.
   if (use_temporary_prefill_kv) {
@@ -1025,8 +900,7 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
 
   // 9) output RoPE + projection
   auto o = attn_output.view({-1, n_local_heads_, head_dim_});
-  apply_partial_rope(
-      o, nope_head_dim_, rope_head_dim_, cos, sin, /*inverse=*/true);
+  apply_partial_rope(o, rope_head_dim_, cos, sin, /*inverse=*/true);
 
   const int64_t num_tokens = o.size(0);
   auto o_group = o.view({num_tokens, n_local_groups_, -1});
@@ -1040,10 +914,7 @@ DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
   } else {
     output = o_b_proj_->forward(o_low_rank.reshape({num_tokens, -1}));
   }
-  std::optional<torch::Tensor> final_lse = std::nullopt;
-  (void)output_lse;
-
-  return std::make_tuple(output, final_lse);
+  return output;
 }
 
 void DSAttentionImpl::write_context_kv(const torch::Tensor& hidden_states,
@@ -1059,8 +930,8 @@ void DSAttentionImpl::write_context_kv(const torch::Tensor& hidden_states,
 
   torch::Tensor kv = kv_proj_->forward(hidden_states);
   kv = std::get<0>(kv_layernorm_->forward(kv));
-  kv = kv.view({-1, 1, qk_head_dim_});
-  apply_partial_rope(kv, nope_head_dim_, rope_head_dim_, cos, sin);
+  kv = kv.view({-1, 1, head_dim_});
+  apply_partial_rope(kv, rope_head_dim_, cos, sin);
 
   torch::Tensor swa_cache = kv_cache.get_swa_cache();
   CHECK(swa_cache.defined())
@@ -1083,15 +954,12 @@ void DSAttentionImpl::load_state_dict(const StateDict& state_dict) {
     attn_sink = state_dict.get_tensor("attn_sink.weight");
   }
   if (attn_sink.defined()) {
-    if (attn_sink.dim() == 1 && attn_sink.size(0) == num_heads_ &&
-        tp_size_ > 1) {
-      CHECK_EQ(num_heads_ % tp_size_, 0)
-          << "attn_sink full-head tensor size is not divisible by tp_size.";
-      const int64_t shard_size = num_heads_ / tp_size_;
-      const int64_t shard_start = tp_rank_ * shard_size;
+    if (num_heads_ != n_local_heads_ && attn_sink.dim() == 1 &&
+        attn_sink.size(/*dim=*/0) == num_heads_) {
+      const int64_t shard_start = tp_rank_ * n_local_heads_;
       attn_sink = attn_sink.slice(/*dim=*/0,
                                   /*start=*/shard_start,
-                                  /*end=*/shard_start + shard_size);
+                                  /*end=*/shard_start + n_local_heads_);
     }
 
     CHECK(attn_sink.dim() == 1 && attn_sink.size(0) == n_local_heads_)
@@ -1103,7 +971,7 @@ void DSAttentionImpl::load_state_dict(const StateDict& state_dict) {
     attn_sink_loaded_ = true;
   }
 
-  if (compressor_ && compress_ratio_ >= 4) {
+  if (compressor_) {
     auto compressor_state = state_dict.get_dict_with_prefix("compressor.");
     if (compressor_state.size() == 0) {
       compressor_state = state_dict.get_dict_with_prefix("compress.");
@@ -1113,16 +981,18 @@ void DSAttentionImpl::load_state_dict(const StateDict& state_dict) {
     }
   }
 
-  if (indexer_ && compress_ratio_ == 4) {
+  if (indexer_) {
     indexer_->load_state_dict(state_dict.get_dict_with_prefix("indexer."));
   }
 }
 
-int64_t DSAttentionImpl::non_registered_weight_bytes() const {
-  if (!compressor_) {
-    return 0;
+void DSAttentionImpl::verify_loaded_weights() const {
+  if (compressor_) {
+    compressor_->verify_loaded_weights();
   }
-  return compressor_->weight_bytes();
+  if (indexer_) {
+    indexer_->verify_loaded_weights();
+  }
 }
 
 }  // namespace layer

@@ -1,4 +1,4 @@
-/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+/* Copyright 2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -16,12 +16,11 @@ limitations under the License.
 #pragma once
 
 #include <glog/logging.h>
-#include <torch/torch.h>
+#include <torch/types.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -55,7 +54,7 @@ inline torch::Tensor maybe_to_device(const torch::Tensor& tensor,
   return tensor.to(device);
 }
 
-inline bool deepseek_v4_uses_mlu_graph(const ModelInputParams& input_params) {
+inline bool deepseek_v4_uses_mlu_graph(const ModelParams& input_params) {
   return ExecutionConfig::get_instance().enable_graph() &&
          input_params.enable_graph;
 }
@@ -169,17 +168,6 @@ inline std::string normalize_model_parameter_name(std::string name,
   return remap_parameter_name(name);
 }
 
-inline std::optional<std::string> normalize_lm_head_parameter_name(
-    std::string name) {
-  if (strip_prefix(&name, "lm_head.")) {
-    return name;
-  }
-  if (strip_prefix(&name, "head.")) {
-    return name;
-  }
-  return std::nullopt;
-}
-
 }  // namespace detail
 
 // ============================================================================
@@ -203,7 +191,7 @@ class DeepseekV4Base {
 
   void prepare_graph_forward_metadata(ModelGraphMetadataState* state,
                                       const torch::Tensor& positions,
-                                      ModelInputParams& input_params);
+                                      ModelParams& input_params);
 
  protected:
   // ==========================================================================
@@ -218,7 +206,7 @@ class DeepseekV4Base {
   torch::Tensor dsa_hadamard_;
 
   int64_t hc_mult_ = 1;
-  int64_t window_size_ = 128;
+  int64_t sliding_window_ = 128;
   int64_t max_position_embeddings_ = 0;
 
   std::vector<std::vector<DSACacheInfo>> caches_info_;
@@ -283,7 +271,6 @@ class DeepseekV4Base {
   void build_dsa_cache_info(const ModelArgs& model_args) {
     const std::vector<int32_t>& compress_ratios = model_args.compress_ratios();
     const int32_t base_block_size = KVCacheConfig::get_instance().block_size();
-    CHECK_GT(base_block_size, 0) << "DeepSeek V4 block_size must be positive.";
 
     std::unordered_map<DSAGroupKey, int32_t, DSAGroupKeyHash> group_key_map;
     auto register_group =
@@ -303,12 +290,25 @@ class DeepseekV4Base {
     };
 
     register_group(DSACacheType::SLIDING_WINDOW, 1, base_block_size);
-    for (const int32_t raw_ratio : compress_ratios) {
-      const int32_t ratio = normalize_compress_ratio(raw_ratio);
-      if (ratio == 4 || ratio == 128) {
+    // Keep DSA group ids consistent with the worker-side multi_block_tables
+    // export order (kMultiBlockExportOrder): sliding window first, then token
+    // groups in fixed order C4 -> C128 — never config first-seen order. The
+    // MLU metadata builder pairs tables[m] with group_infos_[m] by index, so a
+    // mismatched order feeds every group the wrong pool's block table.
+    auto has_compress_ratio = [&compress_ratios](int32_t want) {
+      for (const int32_t raw_ratio : compress_ratios) {
+        if (normalize_compress_ratio(raw_ratio) == want) {
+          return true;
+        }
+      }
+      return false;
+    };
+    for (const int32_t ratio : {4, 128}) {
+      if (has_compress_ratio(ratio)) {
         register_group(DSACacheType::TOKEN, ratio, base_block_size);
       }
     }
+    check_dsa_group_export_alignment(group_infos_);
 
     caches_info_.resize(static_cast<size_t>(model_args.n_layers()));
     cache_mappings_.resize(static_cast<size_t>(model_args.n_layers()));
@@ -513,7 +513,7 @@ class DeepseekV4Base {
 
   template <typename Persistent>
   void init_persistent_cache_buffers(Persistent& persistent,
-                                     const ModelInputParams& input_params,
+                                     const ModelParams& input_params,
                                      int64_t num_tokens,
                                      const torch::Device& runtime_device) {
     if (!persistent.block_tables_by_group.empty()) {
