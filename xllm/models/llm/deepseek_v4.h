@@ -45,6 +45,7 @@ limitations under the License.
 #include "core/layers/common/word_embedding.h"
 #include "core/layers/deepseek_v4_decoder_layer.h"
 #include "core/layers/npu_torch/deepseek_sparse_attention.h"
+#include "core/platform/platform.h"
 #include "core/util/linalg.h"
 #include "core/util/tensor_helper.h"
 #include "layers/npu/deepseek_v4_rotary_embedding.h"
@@ -642,6 +643,14 @@ class DeepseekV4ModelImpl
         state_dict);
     embed_tokens_->load_state_dict(state_dict.get_dict_with_prefix("embed."));
     load_hc_head_state_dict(state_dict);
+  }
+
+  void prepare_decode_weights() {
+    if (Platform::is_ascend_a3() && cp_size_ == 1) {
+      for (auto& layer : layers_) {
+        layer->prepare_decode_weights();
+      }
+    }
   }
 
   void verify_loaded_weights() const {
@@ -1415,6 +1424,7 @@ class DeepseekV4ForCausalLMImpl
     LlmForCausalLMImplBase<DeepseekV4Model>::load_model(std::move(loader),
                                                         std::move(prefix));
     model_->verify_loaded_weights();
+    model_->prepare_decode_weights();
   }
 
   bool requires_graph_forward_metadata() {

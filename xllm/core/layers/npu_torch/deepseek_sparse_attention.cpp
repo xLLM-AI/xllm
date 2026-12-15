@@ -15,6 +15,7 @@ limitations under the License.
 #include "deepseek_sparse_attention.h"
 
 #include <glog/logging.h>
+#include <torch_npu/csrc/aten/CustomFunctions.h>
 
 #include <algorithm>
 #include <cmath>
@@ -34,6 +35,10 @@ limitations under the License.
 namespace xllm {
 namespace layer {
 namespace {
+
+constexpr int64_t kDecodeOutputProjectionTokenLimit = 65536;
+// TransposeBatchMatMul on A3 requires B * K < 65536 for [M, B, K] input.
+constexpr int64_t kTransposeBatchMatmulGroupedInputLimit = 65536;
 
 struct Dsv4PreprocessOutputs {
   torch::Tensor qr;
@@ -887,8 +892,29 @@ torch::Tensor DSAttentionImpl::forward(const DSAMetadata& attn_metadata,
 
   const int64_t num_tokens = o.size(0);
   auto o_group = o.view({num_tokens, n_local_groups_, -1});
-  auto wo_a = o_a_proj_->weight().view({n_local_groups_, o_lora_rank_, -1});
-  auto o_low_rank = torch::einsum("tgd,grd->tgr", {o_group, wo_a});
+  const auto wo_a = o_a_proj_->weight();
+  torch::Tensor o_low_rank;
+  if (wo_a.dim() == 3) {
+    if (!use_prefill_attn && num_tokens > 0 &&
+        num_tokens < kDecodeOutputProjectionTokenLimit &&
+        o_group.scalar_type() == torch::kBFloat16) {
+      o_low_rank = at_npu::native::custom_ops::npu_transpose_batchmatmul(
+          o_group,
+          wo_a,
+          /*bias=*/std::nullopt,
+          /*scale=*/std::nullopt,
+          torch::IntArrayRef({1, 0, 2}),
+          torch::IntArrayRef({0, 1, 2}),
+          torch::IntArrayRef({1, 0, 2}),
+          /*batch_split_factor=*/1);
+    } else {
+      o_low_rank = torch::einsum("tgd,gdr->tgr", {o_group, wo_a});
+    }
+  } else {
+    o_low_rank = torch::einsum(
+        "tgd,grd->tgr",
+        {o_group, wo_a.view({n_local_groups_, o_lora_rank_, -1})});
+  }
   torch::Tensor output;
   const FlashComm1Context* fc1_ctx = get_current_flash_comm1_context();
   if (fc1_ctx && is_sequence_sharded(*fc1_ctx)) {
@@ -966,6 +992,26 @@ void DSAttentionImpl::load_state_dict(const StateDict& state_dict) {
 
   if (indexer_) {
     indexer_->load_state_dict(state_dict.get_dict_with_prefix("indexer."));
+  }
+}
+
+void DSAttentionImpl::prepare_decode_weights() {
+  if (n_local_groups_ != o_groups_) {
+    return;
+  }
+  auto weight = o_a_proj_->weight();
+  if (weight.dim() != 2) {
+    return;
+  }
+  if (weight.scalar_type() == torch::kBFloat16 &&
+      weight.size(0) == n_local_groups_ * o_lora_rank_ &&
+      n_local_groups_ * weight.size(1) <
+          kTransposeBatchMatmulGroupedInputLimit) {
+    // TransposeBatchMatMul projects [tokens, group, input] against [group,
+    // input, output].
+    weight.set_data(weight.view({n_local_groups_, o_lora_rank_, -1})
+                        .transpose(1, 2)
+                        .contiguous());
   }
 }
 

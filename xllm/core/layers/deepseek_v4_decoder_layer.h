@@ -43,6 +43,7 @@ class DeepseekV4DecoderLayerImpl : public torch::nn::Module {
 
   void load_state_dict(const StateDict& state_dict);
   void verify_loaded_weights() const;
+  void prepare_decode_weights() { attention_->prepare_decode_weights(); }
   void prepare_expert_weight(const std::vector<int32_t>& expert_ids);
   void start_expert_weight_transfer();
   void update_expert_weight();
