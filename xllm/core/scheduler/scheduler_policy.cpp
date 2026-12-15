@@ -541,13 +541,9 @@ SchedulerPolicy::schedule_one_prefill_request(
     }
   }
 
-  if (result != PrefillScheduleResult::SCHEDULED && prefill_sequences.empty()) {
-    if (!budget.dp_group_token_used.empty()) {
-      for (size_t i = 0; i < prefill_sequences.size(); ++i) {
-        budget.dp_group_token_used[prefill_sequences[i]->dp_rank()] -=
-            prefill_sequences_budget[i];
-      }
-    }
+  // Leave a zero-share request at the head so the caller can skip it
+  // for this round and restore it when the per-rank budget refreshes.
+  if (prefill_sequences.empty()) {
     if (allocation_deferred && record_kv_allocation_failure(request.get())) {
       return PrefillScheduleResult::BLOCKS_EXHAUSTED;
     }

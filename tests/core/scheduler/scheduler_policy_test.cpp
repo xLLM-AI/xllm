@@ -1042,6 +1042,11 @@ TEST(SchedulerPolicyTest, PrefillBudgetUsesInjectedFairAndChunkSwitches) {
       const size_t expected_tokens =
           requested_chunk < 0 ? 10u : (fair ? 4u : 6u);
       EXPECT_EQ(scheduled_tokens, expected_tokens);
+      if (fair && requested_chunk == 2) {
+        // Only two chunks fit DP 0's four-token share.
+        EXPECT_EQ(scheduler.get_running_requests().size(), 2u);
+        EXPECT_EQ(scheduler.get_waiting_requests_num(), 1u);
+      }
     }
   }
 }
