@@ -8,5 +8,4 @@ cc_library(
   DEPS
     :common
     :chat_template
-    brpc-static
 )

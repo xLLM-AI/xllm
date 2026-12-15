@@ -14,7 +14,7 @@ cc_library(
     :config
     :worker_service
     :collective_service
-    brpc
+    unofficial::brpc::brpc
     glog::glog
     protobuf::libprotobuf
 )

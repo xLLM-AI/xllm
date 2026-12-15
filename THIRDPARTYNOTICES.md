@@ -212,7 +212,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ----------------------------------------------------------------------
-Software: bRPC 1.12.1
+Software: bRPC 1.16.0
 
 Copyright notice:
 Copyright 2018-2026 The Apache Software Foundation

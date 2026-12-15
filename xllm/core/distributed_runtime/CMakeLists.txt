@@ -129,8 +129,8 @@ cc_library(
     proto::xllm_proto
 )
 
-target_link_libraries(worker_service PRIVATE brpc leveldb::leveldb protobuf::libprotobuf)
-target_link_libraries(collective_service PRIVATE brpc)
+target_link_libraries(worker_service PRIVATE unofficial::brpc::brpc protobuf::libprotobuf)
+target_link_libraries(collective_service PRIVATE unofficial::brpc::brpc)
 
 cc_library(
   NAME 

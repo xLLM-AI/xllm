@@ -104,7 +104,7 @@ cc_library(
     :api_response
     :common
     :config
-    brpc
+    unofficial::brpc::brpc
     :master
     :chat_template
     :util

@@ -51,5 +51,4 @@ target_include_directories(kv_cache_event_fixture PRIVATE
   ${PROJECT_SOURCE_DIR}/xllm)
 target_link_libraries(kv_cache_event_fixture PRIVATE
   xllm_server
-  brpc OpenSSL::SSL OpenSSL::Crypto Folly::folly c_sec)
-add_dependencies(kv_cache_event_fixture brpc-static)
+  unofficial::brpc::brpc Folly::folly c_sec)

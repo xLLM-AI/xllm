@@ -66,7 +66,6 @@ cc_library (
     nlohmann_json::nlohmann_json
     proto_xllm
 )
-target_link_libraries(message_projection PUBLIC brpc-static leveldb::leveldb ZLIB::ZLIB protobuf::libprotobuf OpenSSL::SSL OpenSSL::Crypto)
 
 # Torch is header-only here: xllm::Message pulls in <torch/torch.h>, but the V4
 # template uses no torch symbols, so we add include paths without linking libtorch.
@@ -104,7 +103,6 @@ cc_library (
     proto_xllm
 )
 target_compile_features(deepseek_v4_cpp_chat_template PRIVATE cxx_std_20)
-target_link_libraries(deepseek_v4_cpp_chat_template PUBLIC brpc-static leveldb::leveldb ZLIB::ZLIB protobuf::libprotobuf OpenSSL::SSL OpenSSL::Crypto)
 
 # Torch ships its own protobuf 3.13 headers. Adding torch via a plain -I would
 # let them shadow vcpkg's protobuf 3.21 headers that the generated .pb.h files

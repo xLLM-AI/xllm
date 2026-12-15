@@ -38,7 +38,7 @@ cc_test(
     GTest::gtest_main
     glog::glog
 )
-target_link_libraries(cutlass_scaled_mm_test PRIVATE brpc)
+target_link_libraries(cutlass_scaled_mm_test PRIVATE unofficial::brpc::brpc)
 
 cc_test(
   NAME
@@ -51,7 +51,7 @@ cc_test(
     GTest::gtest_main
     glog::glog
 )
-target_link_libraries(fp8_quant_test PRIVATE brpc)
+target_link_libraries(fp8_quant_test PRIVATE unofficial::brpc::brpc)
 
 cc_test(
   NAME

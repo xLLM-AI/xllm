@@ -17,7 +17,7 @@ pybind_extension(
     :request
     :util
     absl::strings
-    brpc
+    unofficial::brpc::brpc
     gflags::gflags
     glog::glog
     Python::Module
@@ -26,5 +26,3 @@ pybind_extension(
     c10
 )
 target_link_options(xllm_export PRIVATE -Wl,-Bsymbolic)
-target_link_libraries(common PRIVATE leveldb::leveldb OpenSSL::SSL OpenSSL::Crypto protobuf::libprotobuf)
-add_dependencies(common brpc-static)

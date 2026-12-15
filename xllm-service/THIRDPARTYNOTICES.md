@@ -8,7 +8,7 @@ THE OPEN SOURCE SOFTWARE IN THIS PRODUCT IS DISTRIBUTED IN THE HOPE THAT IT WILL
 Copyright Notice and License Texts
 
 ----------------------------------------------------------------------
-Software: bRPC 1.12.1
+Software: bRPC 1.16.0
 
 Copyright notice:
 Copyright 2018-2026 The Apache Software Foundation

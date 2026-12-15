@@ -49,7 +49,6 @@ cc_library(
     nlohmann_json::nlohmann_json
     proto_xllm
 )
-target_link_libraries(anthropic_adapter PUBLIC brpc-static leveldb::leveldb ZLIB::ZLIB protobuf::libprotobuf OpenSSL::SSL OpenSSL::Crypto)
 
 cc_library(
   NAME
@@ -70,7 +69,6 @@ cc_library(
     nlohmann_json::nlohmann_json
     proto_xllm
 )
-target_link_libraries(anthropic_stream_encoder PUBLIC brpc-static leveldb::leveldb ZLIB::ZLIB protobuf::libprotobuf OpenSSL::SSL OpenSSL::Crypto)
 
 cc_library(
   NAME
@@ -90,11 +88,11 @@ cc_library(
     absl::random_random
     absl::synchronization
     glog::glog
+    unofficial::brpc::brpc
     nlohmann_json::nlohmann_json
     proto::proto_http_service
     proto_xllm
 )
-target_link_libraries(xllm_http_service PRIVATE brpc-static leveldb::leveldb ZLIB::ZLIB protobuf::libprotobuf OpenSSL::SSL OpenSSL::Crypto)
 
 cc_binary(
   NAME 
