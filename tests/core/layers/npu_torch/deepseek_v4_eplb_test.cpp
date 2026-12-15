@@ -37,6 +37,13 @@ torch::Tensor remap_with_log2phy(const torch::Tensor& ids,
 
 }  // namespace
 
+TEST(DeepseekV4EplbTest, A3DecodeCapacityUsesAllRanks) {
+  EXPECT_EQ(dsv4_eplb::a3_decode_dispatch_capacity({0, 17, 3}, 3), 17);
+  EXPECT_EQ(dsv4_eplb::a3_decode_dispatch_capacity({512, 512}, 2), 512);
+  EXPECT_EQ(dsv4_eplb::a3_decode_dispatch_capacity({513, 1}, 2), 0);
+  EXPECT_EQ(dsv4_eplb::a3_decode_dispatch_capacity({1}, 2), 0);
+}
+
 TEST(DeepseekV4EplbTest, NativeExpertStorageUsesInjectedWorkerConfig) {
   EPLBConfig& global_config = EPLBConfig::get_instance();
   const bool previous_enabled = global_config.enable_eplb();

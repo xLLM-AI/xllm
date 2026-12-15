@@ -1364,6 +1364,9 @@ struct MoeInitRoutingV2Params {
 };
 
 struct MoeDistributeDispatchV2Params {
+  static constexpr int64_t kNoQuantMode = 0;
+  static constexpr int64_t kPerTokenInt8QuantMode = 2;
+
   torch::Tensor x;
   torch::Tensor expert_ids;
   std::optional<torch::Tensor> expert_scales = std::nullopt;
@@ -1379,7 +1382,7 @@ struct MoeDistributeDispatchV2Params {
   int64_t expert_shard_type = 0;
   int64_t shared_expert_num = 1;
   int64_t shared_expert_rank_num = 0;
-  int64_t quant_mode = 0;
+  int64_t quant_mode = kNoQuantMode;
   int64_t global_bs = 0;
   int64_t expert_token_nums_type = 1;
   std::string comm_alg;

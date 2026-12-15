@@ -19,11 +19,10 @@ limitations under the License.
 #include <tuple>
 
 #include "core/kernels/npu/aclnn/pytorch_npu_helper.hpp"
+#include "core/kernels/param.h"
 
 namespace xllm::kernel::npu {
 namespace {
-
-constexpr int64_t kNoQuantMode = 0;
 
 int64_t resolve_local_expert_num(int64_t ep_world_size,
                                  int64_t moe_expert_num,
@@ -106,9 +105,13 @@ apply_npu_moe_distribute_dispatch_v2(
       << ep_world_size;
   CHECK(tp_world_size == 0 || tp_world_size == 1 || tp_world_size == 2)
       << "tp_world_size must be 0, 1, or 2, got " << tp_world_size;
-  CHECK_EQ(quant_mode, kNoQuantMode)
-      << "xLLM currently uses MoeDistributeDispatchV2 only in "
-         "non-quantized communication mode.";
+  const bool dispatch_int8 =
+      quant_mode == MoeDistributeDispatchV2Params::kPerTokenInt8QuantMode;
+  CHECK(quant_mode == MoeDistributeDispatchV2Params::kNoQuantMode ||
+        dispatch_int8)
+      << "MoeDistributeDispatchV2 supports unquantized and dynamic INT8 "
+         "communication, got quant_mode="
+      << quant_mode;
 
   const int64_t local_bs = x.size(0);
   const int64_t hidden = x.size(1);
@@ -139,10 +142,12 @@ apply_npu_moe_distribute_dispatch_v2(
     assist_info_num = std::max(assist_info_num, scale_info_num);
   }
 
-  torch::Tensor expand_x =
-      torch::empty({capacity * tp_factor, hidden}, x.options());
+  torch::Tensor expand_x = torch::empty(
+      {capacity * tp_factor, hidden},
+      x.options().dtype(dispatch_int8 ? torch::kInt8 : x.scalar_type()));
+  const int64_t scale_capacity = dispatch_int8 ? capacity * tp_factor : 0;
   torch::Tensor dynamic_scales =
-      torch::empty({0}, x.options().dtype(torch::kFloat32));
+      torch::empty({scale_capacity}, x.options().dtype(torch::kFloat32));
   auto assist_info_for_combine =
       torch::empty({assist_info_num}, x.options().dtype(torch::kInt32));
   auto expert_token_nums =
@@ -152,7 +157,7 @@ apply_npu_moe_distribute_dispatch_v2(
   auto tp_recv_counts =
       torch::empty({tp_world_size}, x.options().dtype(torch::kInt32));
   auto expand_scales =
-      has_expert_scales
+      has_expert_scales || dispatch_int8
           ? torch::empty({capacity}, x.options().dtype(torch::kFloat32))
           : torch::empty({0}, x.options().dtype(torch::kFloat32));
 

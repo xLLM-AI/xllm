@@ -261,6 +261,12 @@ class FusedMoEImpl : public torch::nn::Module {
       at::IntArrayRef hidden_states_shape,
       int64_t global_bs,
       const MoeExecutionInput& input_params);
+  torch::Tensor forward_routed_experts_ep2(
+      const torch::Tensor& hidden_states,
+      const torch::Tensor& topk_weights,
+      const torch::Tensor& topk_ids,
+      const MoeExecutionInput& input_params,
+      int64_t mc2_capacity);
   torch::Tensor forward_with_selected_experts_ep2(
       const torch::Tensor& hidden_states,
       const torch::Tensor& topk_weights,
@@ -269,6 +275,7 @@ class FusedMoEImpl : public torch::nn::Module {
   const std::string& get_mc2_group_name();
   const std::string& get_moe_ep_process_group_name();
 
+  bool enable_a3_dispatch_ = false;
   bool enable_ep2_dispatch_combine_ = false;
   bool enable_eplb_ = false;
   bool reserve_eplb_staging_buffers_ = false;

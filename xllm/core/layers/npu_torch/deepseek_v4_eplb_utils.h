@@ -66,6 +66,18 @@ inline bool should_reserve_staging_buffers(bool enable_eplb,
   return enable_eplb && !model_type.ends_with("_mtp");
 }
 
+// Graph execution supplies padded counts. Eager ranks use the maximum so
+// that an idle rank reserves the same capacity as its peers.
+inline int64_t a3_decode_dispatch_capacity(const std::vector<int32_t>& counts,
+                                           int32_t dp_size) {
+  constexpr int32_t kMaxA3DispatchRows = 512;
+  if (dp_size <= 1 || counts.size() != static_cast<size_t>(dp_size)) {
+    return 0;
+  }
+  const int32_t rows = *std::max_element(counts.begin(), counts.end());
+  return rows > 0 && rows <= kMaxA3DispatchRows ? rows : 0;
+}
+
 inline int64_t dispatch_ffn_max_output_size(int64_t local_tokens,
                                             int64_t topk,
                                             int64_t ep_world_size) {

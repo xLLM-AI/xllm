@@ -83,7 +83,7 @@ torch::Tensor apply_npu_moe_distribute_combine_v2(
       torch::empty({expert_ids.size(0), expand_x.size(1)}, expand_x.options());
 
   auto tp_send_counts_optional =
-      tp_world_size > 1 && tp_send_counts.has_value() &&
+      tp_world_size >= 1 && tp_send_counts.has_value() &&
               tp_send_counts->defined()
           ? c10::optional<at::Tensor>(tp_send_counts.value())
           : c10::nullopt;
