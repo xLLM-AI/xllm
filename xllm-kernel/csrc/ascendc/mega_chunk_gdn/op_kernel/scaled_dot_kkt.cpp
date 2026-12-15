@@ -466,33 +466,43 @@ AICORE PTO_INLINE void kkt_kernel(__gm__ ComputeT* K_handle,
   UbND<ComputeT, HalfChunk, ChunkSize, HalfChunk, ChunkSize> a_ub_half;
   TASSIGN(a_ub_half, AUbHalfAddr);
 
+#if defined(__DAV_C220_VEC__)
+  if (use_group_kk_cache != 0 &&
+      (batch_size < 1 || cu_seqlens == nullptr ||
+       num_matrices % static_cast<uint32_t>(group) != 0)) {
+    return;
+  }
+
+  // Both KKT paths reuse this sub-block of the causal mask across chunks.
+  set_mask_norm();
+  set_vector_mask(-1, -1);
+  {
+    Shape<1, 1, 1, DYNAMIC, DYNAMIC> shape;
+    shape.shape[3] = HalfChunk;
+    shape.shape[4] = ChunkSize;
+    GlobalTensor<float, decltype(shape), Stride<1, 1, 1, ChunkSize, 1>>
+        mask_global(
+            Msk_handle + static_cast<int64_t>(vid) * HalfChunk * ChunkSize,
+            shape);
+    UbND<float, HalfChunk, ChunkSize, DYNAMIC, DYNAMIC, PadValue::Zero>
+        mask_load(HalfChunk, ChunkSize);
+    TASSIGN(mask_load, MskUbAddr);
+    TLOAD(mask_load, mask_global);
+  }
+  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+
+  // Negate the shared mask once so every KKT tile already contains -M.
+  if (emit_precomputed_m_neg != 0) {
+    TNEG(msk_ub, msk_ub);
+    pipe_barrier(PIPE_V);
+  }
+#endif
+
   if (use_group_kk_cache != 0) {
 #if defined(__DAV_C220_CUBE__)
     return;
 #elif defined(__DAV_C220_VEC__)
-    if (batch_size < 1 || cu_seqlens == nullptr ||
-        num_matrices % static_cast<uint32_t>(group) != 0) {
-      return;
-    }
-
-    set_mask_norm();
-    set_vector_mask(-1, -1);
-    {
-      Shape<1, 1, 1, DYNAMIC, DYNAMIC> shape;
-      shape.shape[3] = HalfChunk;
-      shape.shape[4] = ChunkSize;
-      GlobalTensor<float, decltype(shape), Stride<1, 1, 1, ChunkSize, 1>>
-          mask_global(
-              Msk_handle + static_cast<int64_t>(vid) * HalfChunk * ChunkSize,
-              shape);
-      UbND<float, HalfChunk, ChunkSize, DYNAMIC, DYNAMIC, PadValue::Zero>
-          mask_load(HalfChunk, ChunkSize);
-      TASSIGN(mask_load, MskUbAddr);
-      TLOAD(mask_load, mask_global);
-    }
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-
     const int64_t cached_work = num_matrices / static_cast<uint32_t>(group);
     for (int64_t group_matrix_id = static_cast<int64_t>(cid);
          group_matrix_id < cached_work;
@@ -649,10 +659,6 @@ AICORE PTO_INLINE void kkt_kernel(__gm__ ComputeT* K_handle,
         TCVT(a_ub, kk_ub_half, pto::RoundMode::CAST_NONE);
         TMUL(a_ub, a_ub, coeff_ub);
         TMUL(a_ub, a_ub, msk_ub);
-        if (emit_precomputed_m_neg != 0) {
-          TNEG(a_ub, a_ub);
-          pipe_barrier(PIPE_V);
-        }
         TCVT(output_ub_half, a_ub, pto::RoundMode::CAST_NONE);
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -890,30 +896,6 @@ AICORE PTO_INLINE void kkt_kernel(__gm__ ComputeT* K_handle,
   // ========================================================================
   // __DAV_C220_VEC__: This code only compiles for the Vec core.
 #if defined(__DAV_C220_VEC__)
-  // set_mask_norm / set_vector_mask: configure the SIMD mask for Vec ops.
-  // (-1, -1) means "all lanes active" — process every element.
-  // (Like CUDA's __activemask() returning all 1s for a full warp.)
-  set_mask_norm();
-  set_vector_mask(-1, -1);
-
-  // ── Load causal mask (lower triangular) once, reused across all chunks ──
-  // vid=0 loads the upper half (rows 0..C/2-1), vid=1 loads the lower half.
-  // The mask is [C×C] in GM; each sub-block loads its [C/2×C] portion.
-  {
-    Shape<1, 1, 1, DYNAMIC, DYNAMIC> _gs;
-    _gs.shape[3] = HalfChunk;
-    _gs.shape[4] = ChunkSize;
-    UbND<float, HalfChunk, ChunkSize, DYNAMIC, DYNAMIC, PadValue::Zero> _ld(
-        HalfChunk, ChunkSize);
-    TASSIGN(_ld, MskUbAddr);
-    GlobalTensor<float, decltype(_gs), pto::Stride<1, 1, 1, ChunkSize, 1>> _gm(
-        Msk_handle + static_cast<int64_t>(vid) * HalfChunk * ChunkSize, _gs);
-    TLOAD(_ld, _gm);
-  }
-  // MTE2→V sync: ensure mask DMA is complete before Vec reads it
-  set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-  wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-
   // Initial cross-core sync: release both workspace slots so Cube can start.
   // Vec tells Cube "slots 0 and 1 are free" by setting flags 2 and 3.
   // Without this, Cube would hang on wait_flag_dev(2/3) at the first iteration.
@@ -1293,10 +1275,6 @@ AICORE PTO_INLINE void kkt_kernel(__gm__ ComputeT* K_handle,
         // 3. Element-wise multiply by causal mask (lower triangular, zeros
         // above diagonal)
         TMUL(a_ub, a_ub, msk_ub);
-        if (emit_precomputed_m_neg != 0) {
-          TNEG(a_ub, a_ub);
-          pipe_barrier(PIPE_V);
-        }
         // 4. Convert result back to ComputeT for output
         TCVT(a_ub_half, a_ub, pto::RoundMode::CAST_NONE);
 
