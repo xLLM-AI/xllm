@@ -7,14 +7,14 @@ title: "编译与运行"
 
 使用 Linux 开发环境，准备 CMake 3.27 或更新版本、支持 C++20 的编译器、Rust/Cargo、安装了 PyTorch 的 Python、Git 及依赖所需的原生构建工具。Ascend 引擎环境参考[快速开始](/zh/getting_started/quick_start/)准备兼容的 xLLM/CANN 环境。etcd 服务端需从[官方发行版](https://github.com/etcd-io/etcd/releases)单独安装。
 
-service 通过 vcpkg 管理 Boost、gRPC、Protobuf、OpenSSL 和 ZeroMQ。CMake 会检测 PyTorch 的 C++ ABI，构建时需要保持环境一致。
+service 通过 vcpkg 管理 Boost、bRPC、gRPC、Protobuf、OpenSSL 和 ZeroMQ。编译 bRPC 的依赖 Thrift 需要 Flex 和 Bison。CMake 会检测 PyTorch 的 C++ ABI，构建时需要保持环境一致。
 
 ## 编译 service
 
 ```bash
 git clone https://github.com/xLLM-AI/xllm.git
 cd xllm
-git submodule update --init third_party/brpc third_party/cpprestsdk third_party/etcd_cpp_apiv3 \
+git submodule update --init third_party/cpprestsdk third_party/etcd_cpp_apiv3 \
     third_party/minja third_party/sentencepiece
 cd xllm-service
 cmake -S . -B build

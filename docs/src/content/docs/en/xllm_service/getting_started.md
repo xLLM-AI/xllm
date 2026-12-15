@@ -7,14 +7,14 @@ title: "Build and run"
 
 Build service in a Linux development environment with CMake 3.27 or later, a compiler supporting C++20, Rust/Cargo, Python with PyTorch, Git and the native build tools required by its dependencies. For Ascend engines, prepare the compatible xLLM/CANN environment using [Quick start](/en/getting_started/quick_start/). Install the etcd server separately using the [official releases](https://github.com/etcd-io/etcd/releases).
 
-Service uses vcpkg for dependencies including Boost, gRPC, Protobuf, OpenSSL and ZeroMQ. CMake detects PyTorch's C++ ABI; use a consistent build environment.
+Service uses vcpkg for Boost, bRPC, gRPC, Protobuf, OpenSSL and ZeroMQ. Install Flex and Bison to build Thrift, a dependency of bRPC. Use a consistent build environment so CMake detects the correct PyTorch C++ ABI.
 
 ## Build service
 
 ```bash
 git clone https://github.com/xLLM-AI/xllm.git
 cd xllm
-git submodule update --init third_party/brpc third_party/cpprestsdk third_party/etcd_cpp_apiv3 \
+git submodule update --init third_party/cpprestsdk third_party/etcd_cpp_apiv3 \
     third_party/minja third_party/sentencepiece
 cd xllm-service
 cmake -S . -B build

@@ -15,6 +15,10 @@
       "version>=": "1.84.0"
     },
     {
+      "name": "brpc",
+      "version>=": "1.16.0"
+    },
+    {
       "name": "protobuf",
       "version>=": "3.21.12",
       "features": ["zlib"]
@@ -42,17 +46,8 @@
       "default-features": false
     },
     {
-      "name": "leveldb",
-      "version>=": "1.23",
-      "default-features": false
-    },
-    {
       "name": "openssl",
       "version>=": "3.2.1"
-    },
-    {
-      "name": "snappy",
-      "version>=": "1.1.10"
     },
     {
       "name": "eigen3",

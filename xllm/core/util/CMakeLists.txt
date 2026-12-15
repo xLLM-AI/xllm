@@ -58,10 +58,7 @@ cc_library(
     CURL::libcurl
     Folly::folly
     torch
-    brpc
-    OpenSSL::SSL
-    OpenSSL::Crypto
-    leveldb::leveldb
+    unofficial::brpc::brpc
     nlohmann_json::nlohmann_json
     glog::glog
     Boost::serialization
@@ -72,8 +69,6 @@ cc_library(
     xxHash::xxhash
     spdlog::spdlog
 )
-
-add_dependencies(util brpc-static)
 
 # JSON parsing stays independent of Torch and the rest of util.
 cc_library(

@@ -116,7 +116,7 @@ cc_test(
     :distributed_vmm_coordinator
     GTest::gtest_main
     glog::glog
-    brpc
+    unofficial::brpc::brpc
 )
 
 if(USE_NPU)
@@ -188,7 +188,7 @@ cc_test(
   DEPS
     :distributed_runtime
     GTest::gtest_main
-    brpc
+    unofficial::brpc::brpc
     glog::glog
 )
 
@@ -201,6 +201,6 @@ cc_test(
   DEPS
     :worker_memory_rpc
     GTest::gtest_main
-    brpc
+    unofficial::brpc::brpc
     glog::glog
 )

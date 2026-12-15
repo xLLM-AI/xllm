@@ -2,7 +2,6 @@ include(cc_library)
 
 add_subdirectory(sentencepiece)
 add_subdirectory(minja)
-add_subdirectory(brpc)
 include(cpprestsdk)
 if(USE_MUSA AND TARGET cpprest)
   # mcc_wrapper diagnoses signed conversions in cpprestsdk headers more
@@ -24,6 +23,8 @@ unset(XXHASH_INCLUDE_DIR CACHE)
 unset(XXHASH_LIBRARY CACHE)
 get_target_property(XXHASH_INCLUDE_DIR xxHash::xxhash INTERFACE_INCLUDE_DIRECTORIES)
 set(XXHASH_LIBRARY xxHash::xxhash)
+# Mooncake and cpprestsdk both define a utils_test target.
+set(BUILD_UNIT_TESTS OFF)
 add_subdirectory(Mooncake)
 
 target_include_directories(mooncake_store PUBLIC

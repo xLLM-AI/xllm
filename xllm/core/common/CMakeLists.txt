@@ -51,6 +51,7 @@ cc_library(
     parallel_state
     absl::random_random
     absl::strings
+    unofficial::brpc::brpc
     torch
     $<$<BOOL:${USE_NPU}>:torch_npu>
     $<$<BOOL:${USE_CUDA}>:CUDA::cudart>
@@ -64,4 +65,3 @@ cc_library(
 )
 
 target_link_libraries(common PRIVATE OpenSSL::SSL OpenSSL::Crypto protobuf::libprotobuf)
-add_dependencies(common brpc-static)

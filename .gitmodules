@@ -1,7 +1,3 @@
-[submodule "third_party/brpc"]
-	path = third_party/brpc
-	url = https://gitcode.com/xLLM-AI/brpc.git
-	fetchRecurseSubmodules = false
 [submodule "third_party/cpprestsdk"]
 	path = third_party/cpprestsdk
 	url = https://gitcode.com/xLLM-AI/cpprestsdk.git

@@ -15,8 +15,7 @@ cc_test(
     Boost::serialization
     GTest::gtest_main
 )
-target_link_libraries(prefix_test PRIVATE brpc OpenSSL::SSL OpenSSL::Crypto Folly::folly :xllm_server)
-add_dependencies(prefix_test brpc-static)
+target_link_libraries(prefix_test PRIVATE unofficial::brpc::brpc Folly::folly :xllm_server)
 
 cc_test(
   NAME

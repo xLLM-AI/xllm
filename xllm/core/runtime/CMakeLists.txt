@@ -144,7 +144,7 @@ cc_library(
     :eplb
     glog::glog
     Folly::folly
-    brpc
+    unofficial::brpc::brpc
     absl::strings
     absl::function_ref
     absl::synchronization
