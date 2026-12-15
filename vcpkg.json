@@ -50,6 +50,10 @@
       "version>=": "3.2.1"
     },
     {
+      "name": "sentencepiece",
+      "version>=": "0.2.0#1"
+    },
+    {
       "name": "eigen3",
       "version>=": "3.4.0"
     },

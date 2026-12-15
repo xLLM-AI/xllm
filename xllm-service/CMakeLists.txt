@@ -82,9 +82,7 @@ include("${XLLM_ROOT}/cmake/vcpkg.cmake")
 
 project("xllm_service" LANGUAGES C CXX)
 
-set(XLLM_THIRD_PARTY_DIR "${XLLM_ROOT}/third_party")
-
-list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
+list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake ${XLLM_ROOT}/cmake)
 enable_language(Rust)
 find_package(Rust REQUIRED)
 
@@ -106,6 +104,7 @@ find_package(ZLIB REQUIRED)
 find_package(absl CONFIG REQUIRED)
 find_package(Protobuf CONFIG REQUIRED)
 find_package(unofficial-brpc CONFIG REQUIRED)
+find_package(SentencePiece REQUIRED)
 find_package(gRPC CONFIG REQUIRED)
 find_package(etcd-cpp-api CONFIG REQUIRED HINTS "/opt/xllm/etcd")
 find_package(GTest CONFIG REQUIRED)
@@ -127,9 +126,7 @@ message(STATUS "CMAKE_CXX_FLAGS_DEBUG: ${CMAKE_CXX_FLAGS_DEBUG}")
 list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR})
 list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/xllm_service)
 list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/xllm_service/include)
-list(APPEND COMMON_INCLUDE_DIRS ${XLLM_THIRD_PARTY_DIR})
 
 # add subdirectories
-add_subdirectory(third_party EXCLUDE_FROM_ALL)
 add_subdirectory(xllm_service)
 add_subdirectory(tests)

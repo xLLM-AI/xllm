@@ -25,7 +25,7 @@ cc_library(
     fast_tokenizer.cpp
   DEPS
     :common
-    :sentencepiece
+    SentencePiece::sentencepiece
     absl::flat_hash_map
     absl::strings
     glog::glog
