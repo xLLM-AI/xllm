@@ -100,7 +100,7 @@ def test_no_padding_keeps_dp_ranks_on_a_shared_token_shape(
 ) -> None:
     runner.dp_size = 2
     runner.max_batch = 160
-    runner.num_decode_tokens_per_req = 5
+    runner.num_speculative_tokens = 4
     runner.bind_layer_caches([LayerCache(None, None, conv=torch.empty(1))])
     runner._enable_decode_no_padding = no_padding
     for rank, requests in enumerate((23, 24)):
@@ -511,7 +511,7 @@ def test_metadata_reuse_preserves_dp_capture_and_replay_coordination(
 
 @pytest.mark.parametrize(("runner", "query_width"), [(4, 1), (16, 4)], indirect=["runner"])
 def test_uniform_decode_replays_with_request_aligned_kv_pages(runner: DecodeAclGraphRunner, query_width: int) -> None:
-    runner.num_decode_tokens_per_req = query_width
+    runner.num_speculative_tokens = query_width - 1
     for requests in (3, 4, 3):
         tokens = torch.arange(requests * query_width, dtype=torch.int32)
         metadata = _metadata()
@@ -624,7 +624,7 @@ def test_causal_preparation_failure_does_not_publish_graph(runner: DecodeAclGrap
 def test_causal_and_non_causal_graph_buffer_ownership(
     runner: DecodeAclGraphRunner, executor: ModelExecutor, query_width: int
 ) -> None:
-    runner.num_decode_tokens_per_req = 4
+    runner.num_speculative_tokens = 3
     runner.attention_backend.prepare_metadata = lambda metadata, **_kwargs: SimpleNamespace(
         actual_seq_q=metadata.q_cu_seq_lens_host_values[1:],
         actual_seq_kv=list(metadata.kv_seq_lens_host_values),

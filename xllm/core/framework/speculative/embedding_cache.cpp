@@ -26,8 +26,7 @@ limitations under the License.
 
 namespace xllm {
 
-EmbeddingCache::EmbeddingCache(int32_t total_nums, Retention retention)
-    : retention_(retention) {
+EmbeddingCache::EmbeddingCache(int32_t total_nums) {
   CHECK_GT(total_nums, 0) << "No embeddings to allocate";
   decode_tails_.resize(total_nums);
 }
@@ -36,36 +35,8 @@ void EmbeddingCache::write_prefill_target_context(
     const std::vector<int32_t>& ids,
     const std::vector<std::string>& request_ids,
     Slice<int64_t> next_tokens,
-    const torch::Tensor& embeddings,
-    const torch::Tensor& logits_indices,
-    const torch::Tensor& target_positions) {
-  CHECK(embeddings.defined()) << "prefill target embeddings are undefined";
-  CHECK_EQ(embeddings.dim(), 2)
-      << "prefill target embeddings should be [batch, hidden]";
-  CHECK_EQ(next_tokens.size(), ids.size())
-      << "prefill target token count mismatch";
-  CHECK_EQ(request_ids.size(), ids.size())
-      << "prefill target request id count mismatch";
-  CHECK_EQ(embeddings.size(0), static_cast<int64_t>(ids.size()))
-      << "prefill target embedding count mismatch";
-  const bool retain_replay_span = retention_ == Retention::REPLAY;
-  torch::Tensor selected_positions;
-  if (retain_replay_span && target_positions.defined() &&
-      target_positions.dim() == 2) {
-    CHECK_EQ(target_positions.size(0), 3);
-    selected_positions = target_positions;
-    if (selected_positions.size(1) != static_cast<int64_t>(ids.size())) {
-      CHECK(logits_indices.defined());
-      CHECK_EQ(logits_indices.numel(), static_cast<int64_t>(ids.size()));
-      torch::Tensor position_idxes = logits_indices.to(
-          torch::dtype(torch::kLong).device(selected_positions.device()));
-      selected_positions =
-          selected_positions.index_select(/*dim=*/1, position_idxes);
-    }
-    selected_positions = selected_positions.to(
-        torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU));
-  }
-
+    const torch::Tensor& target_hidden_states,
+    const torch::Tensor& mrope_positions) {
   const size_t num_ids = ids.size();
   for (size_t i = 0; i < num_ids; ++i) {
     const int64_t token = next_tokens[i];
@@ -77,21 +48,16 @@ void EmbeddingCache::write_prefill_target_context(
     auto& [request_id, state] = tail;
     request_id = request_ids[i];
     state.token_id = static_cast<int32_t>(token);
-    if (retention_ != Retention::TOKENS_ONLY) {
-      state.embedding =
-          clone_contiguous_detached_tensor(embeddings.select(/*dim=*/0, i));
-    }
-    if (retain_replay_span) {
-      // The prefill tail is a single emitted position; seed the replay span
-      // from the already-detached clone so later producer reuse cannot alias.
-      state.replay_token_ids = {state.token_id};
-      state.replay_embeddings = state.embedding.unsqueeze(0);
-      if (selected_positions.defined()) {
-        state.replay_mrope_positions = clone_contiguous_detached_tensor(
-            selected_positions.select(1, i).unsqueeze(1));
-      }
+    if (target_hidden_states.defined()) {
+      state.accepted_token_ids_ = {state.token_id};
+      state.accepted_embeddings_ = clone_contiguous_detached_tensor(
+          target_hidden_states.narrow(/*dim=*/0, i, /*length=*/1));
     }
 
+    if (mrope_positions.defined()) {
+      state.prefill_mrope_position_ = clone_contiguous_detached_tensor(
+          mrope_positions.select(/*dim=*/1, i));
+    }
     decode_tails_[embedding_slot_index(ids[i])] = std::move(tail);
   }
 }
@@ -101,28 +67,20 @@ void EmbeddingCache::write_mtp_bootstrap_context(
     const std::string& request_id,
     int32_t token_id,
     const torch::Tensor& embedding,
-    const torch::Tensor& target_position) {
-  CHECK(embedding.defined()) << "MTP bootstrap embedding is undefined";
-  CHECK_GE(token_id, 0) << "MTP bootstrap token should be valid";
+    const torch::Tensor& mrope_position) {
   auto& tail = decode_tails_[embedding_slot_index(embedding_id)];
   if (!request_id.empty() && tail.first == request_id) {
     return;
   }
+  CHECK_GE(token_id, 0) << "MTP bootstrap token should be valid";
   DecodeState state;
   state.token_id = token_id;
-  state.embedding = clone_contiguous_detached_tensor(embedding);
-  if (retention_ == Retention::REPLAY) {
-    state.replay_token_ids = {state.token_id};
-    state.replay_embeddings = state.embedding.unsqueeze(0);
-    if (target_position.defined() && target_position.dim() == 1 &&
-        target_position.numel() == 3) {
-      state.replay_mrope_positions =
-          clone_contiguous_detached_tensor(target_position
-                                               .to(torch::TensorOptions()
-                                                       .dtype(torch::kInt32)
-                                                       .device(torch::kCPU))
-                                               .reshape({3, 1}));
-    }
+  state.accepted_token_ids_ = {state.token_id};
+  state.accepted_embeddings_ =
+      clone_contiguous_detached_tensor(embedding.unsqueeze(/*dim=*/0));
+  if (mrope_position.defined()) {
+    state.prefill_mrope_position_ =
+        clone_contiguous_detached_tensor(mrope_position);
   }
   tail = {request_id, std::move(state)};
 }
@@ -140,26 +98,21 @@ void EmbeddingCache::write_target_context(
     }
     return;
   }
-  CHECK_EQ(request_ids.size(), num_ids) << "accepted request id count mismatch";
   CHECK_EQ(accepted_tokens.dim(), 2)
       << "accepted target tokens should be [batch, width]";
-  CHECK_EQ(target_hidden_states.dim(), 3)
-      << "target embeddings must be [batch, width, hidden]";
-  CHECK_EQ(accepted_tokens.size(0), static_cast<int64_t>(ids.size()))
+  CHECK_EQ(accepted_tokens.size(/*dim=*/0), static_cast<int64_t>(num_ids))
       << "accepted token batch mismatch";
-  CHECK_EQ(target_hidden_states.size(/*dim=*/0),
-           static_cast<int64_t>(ids.size()))
-      << "accepted embedding batch mismatch";
-  CHECK_EQ(accepted_tokens.size(/*dim=*/1),
-           target_hidden_states.size(/*dim=*/1))
-      << "accepted token/embedding width mismatch";
+  if (target_hidden_states.defined()) {
+    CHECK(target_hidden_states.sizes().slice(/*N=*/0, /*M=*/2) ==
+          accepted_tokens.sizes())
+        << "target embeddings must match accepted token rows and width";
+  }
 
   const torch::Tensor accepted_tokens_cpu =
       to_cpu_contiguous(accepted_tokens, torch::kInt64);
   const int64_t* accepted_tokens_data =
       accepted_tokens_cpu.const_data_ptr<int64_t>();
   const int32_t token_width = static_cast<int32_t>(accepted_tokens.size(1));
-  const bool retain_replay_span = retention_ == Retention::REPLAY;
   const auto failed_end = failed_sequence_indices.end();
   auto next_failed = failed_sequence_indices.begin();
   for (size_t i = 0; i < num_ids; ++i) {
@@ -189,27 +142,12 @@ void EmbeddingCache::write_target_context(
     request_id = request_ids[i];
     state.token_id = static_cast<int32_t>(request_token_ids[last_idx]);
     state.position_offset = last_idx;
-    if (retention_ == Retention::TOKENS_ONLY) {
-      tail = std::move(updated);
-      continue;
-    }
-    const auto row = target_hidden_states.select(/*dim=*/0, i);
-    if (retain_replay_span) {
-      state.replay_token_ids.assign(request_token_ids,
-                                    request_token_ids + accepted_len);
-      state.replay_embeddings = clone_contiguous_detached_tensor(
+    if (target_hidden_states.defined()) {
+      const auto row = target_hidden_states.select(/*dim=*/0, i);
+      state.accepted_token_ids_.assign(request_token_ids,
+                                       request_token_ids + accepted_len);
+      state.accepted_embeddings_ = clone_contiguous_detached_tensor(
           row.narrow(/*dim=*/0, /*start=*/0, accepted_len));
-      state.embedding = state.replay_embeddings.select(/*dim=*/0, last_idx);
-    } else if (last_idx > 0) {
-      state.prev_token_id =
-          static_cast<int32_t>(request_token_ids[last_idx - 1]);
-      const auto pair = clone_contiguous_detached_tensor(
-          row.narrow(/*dim=*/0, /*start=*/last_idx - 1, /*length=*/2));
-      state.prev_embedding = pair.select(/*dim=*/0, /*index=*/0);
-      state.embedding = pair.select(/*dim=*/0, /*index=*/1);
-    } else {
-      state.embedding =
-          clone_contiguous_detached_tensor(row.select(/*dim=*/0, last_idx));
     }
 
     tail = std::move(updated);
@@ -220,7 +158,6 @@ std::vector<EmbeddingCache::DecodeState> EmbeddingCache::read_decode_states(
     const std::vector<int32_t>& ids,
     const std::vector<std::string>& request_ids) const {
   const size_t num_ids = ids.size();
-  CHECK_EQ(request_ids.size(), num_ids) << "decode request id count mismatch";
   std::vector<DecodeState> states;
   states.reserve(num_ids);
   for (size_t i = 0; i < num_ids; ++i) {
@@ -239,8 +176,6 @@ std::vector<int32_t> EmbeddingCache::read_accepted_prefix_lengths(
     const std::vector<int32_t>& ids,
     const std::vector<std::string>& request_ids) const {
   const size_t num_ids = ids.size();
-  CHECK_EQ(request_ids.size(), num_ids)
-      << "embedding_id / request_id count mismatch";
   std::vector<int32_t> accepted_prefix_lengths;
   accepted_prefix_lengths.reserve(num_ids);
   for (size_t i = 0; i < num_ids; ++i) {

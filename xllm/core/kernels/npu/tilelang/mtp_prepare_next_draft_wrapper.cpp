@@ -17,7 +17,6 @@ limitations under the License.
 #include <torch/torch.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
-#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -43,6 +42,42 @@ bool is_on_device(const torch::Tensor& tensor, const torch::Device& device) {
   return tensor.defined() && tensor.device() == device;
 }
 
+template <torch::ScalarType TokenType>
+bool has_supported_draft_input_layout(
+    const torch::Tensor& accepted_tokens,
+    const torch::Tensor& positions,
+    const torch::Tensor& kv_seq_lens,
+    const torch::Tensor& block_tables,
+    const torch::Tensor& shared_block_tables) {
+  if (!accepted_tokens.defined() ||
+      accepted_tokens.scalar_type() != TokenType ||
+      accepted_tokens.dim() != 2 || accepted_tokens.numel() == 0 ||
+      !accepted_tokens.is_contiguous()) {
+    return false;
+  }
+  const auto device = accepted_tokens.device();
+  const int64_t batch_size = accepted_tokens.size(/*dim=*/0);
+  const auto is_index_type = [](const torch::Tensor& tensor) {
+    return tensor.scalar_type() == torch::kInt ||
+           (TokenType == torch::kLong && tensor.scalar_type() == torch::kLong);
+  };
+  if (device.type() != c10::DeviceType::PrivateUse1 ||
+      !is_on_device(positions, device) || !is_on_device(kv_seq_lens, device) ||
+      !is_on_device(block_tables, device) || !is_index_type(positions) ||
+      !is_index_type(kv_seq_lens) || !is_index_type(block_tables) ||
+      block_tables.dim() != 2 || block_tables.size(/*dim=*/0) != batch_size ||
+      block_tables.size(/*dim=*/1) == 0 || block_tables.numel() > kMaxOffset ||
+      !positions.is_contiguous() || !kv_seq_lens.is_contiguous() ||
+      !block_tables.is_contiguous()) {
+    return false;
+  }
+  return !shared_block_tables.defined() ||
+         (shared_block_tables.device() == device &&
+          shared_block_tables.scalar_type() == torch::kInt &&
+          shared_block_tables.sizes() == block_tables.sizes() &&
+          shared_block_tables.is_contiguous());
+}
+
 }  // namespace
 
 std::optional<MtpPrepareNextDraftOutput> try_mtp_prepare_next_draft(
@@ -54,83 +89,55 @@ std::optional<MtpPrepareNextDraftOutput> try_mtp_prepare_next_draft(
     const torch::Tensor& block_tables,
     int32_t block_size,
     const torch::Tensor& shared_block_tables) {
-  if (!accepted_tokens.defined() || accepted_tokens.dim() != 2 ||
-      accepted_tokens.numel() == 0) {
+  if (!has_supported_draft_input_layout<torch::kLong>(accepted_tokens,
+                                                      base_positions,
+                                                      base_kv_seq_lens,
+                                                      block_tables,
+                                                      shared_block_tables)) {
     return std::nullopt;
   }
   const auto device = accepted_tokens.device();
-  if (device.type() != c10::DeviceType::PrivateUse1 ||
-      !is_on_device(accepted_embeddings, device) ||
+  if (!is_on_device(accepted_embeddings, device) ||
       !is_on_device(embedding_placeholder, device) ||
-      !is_on_device(base_positions, device) ||
-      !is_on_device(base_kv_seq_lens, device) ||
-      !is_on_device(block_tables, device) || accepted_embeddings.dim() != 3 ||
-      block_tables.dim() != 2) {
+      accepted_embeddings.dim() != 3) {
     return std::nullopt;
   }
-
   const int64_t batch_size = accepted_tokens.size(/*dim=*/0);
   const int64_t speculative_width = accepted_tokens.size(/*dim=*/1);
   const int64_t hidden_size = accepted_embeddings.size(/*dim=*/-1);
   const torch::ScalarType embedding_type = accepted_embeddings.scalar_type();
-  if (batch_size > kMaxOffset / 2 ||
-      hidden_size > kMaxOffset / (batch_size * 2) || hidden_size == 0 ||
+  if (base_positions.numel() < batch_size ||
+      base_kv_seq_lens.numel() < batch_size || hidden_size == 0 ||
       accepted_embeddings.numel() > kMaxOffset ||
-      block_tables.size(/*dim=*/1) == 0 || block_tables.numel() > kMaxOffset ||
-      accepted_tokens.scalar_type() != torch::kLong ||
       (embedding_type != torch::kFloat16 &&
        embedding_type != torch::kBFloat16) ||
       embedding_placeholder.scalar_type() != embedding_type ||
-      (base_positions.scalar_type() != torch::kInt &&
-       base_positions.scalar_type() != torch::kLong) ||
-      (base_kv_seq_lens.scalar_type() != torch::kInt &&
-       base_kv_seq_lens.scalar_type() != torch::kLong) ||
-      (block_tables.scalar_type() != torch::kInt &&
-       block_tables.scalar_type() != torch::kLong) ||
       accepted_embeddings.size(/*dim=*/0) != batch_size ||
       accepted_embeddings.size(/*dim=*/1) != speculative_width ||
       embedding_placeholder.numel() != hidden_size ||
-      base_positions.numel() < batch_size ||
-      base_kv_seq_lens.numel() < batch_size ||
-      block_tables.size(/*dim=*/0) != batch_size ||
       (hidden_size * accepted_embeddings.element_size()) % 32 != 0 ||
-      !accepted_tokens.is_contiguous() ||
       !accepted_embeddings.is_contiguous() ||
-      !embedding_placeholder.is_contiguous() ||
-      !base_positions.is_contiguous() || !base_kv_seq_lens.is_contiguous() ||
-      !block_tables.is_contiguous()) {
+      !embedding_placeholder.is_contiguous()) {
     return std::nullopt;
   }
 
   const bool use_shared_table = shared_block_tables.defined();
-  if (use_shared_table &&
-      (shared_block_tables.device() != device ||
-       shared_block_tables.scalar_type() != torch::kInt ||
-       shared_block_tables.sizes() != block_tables.sizes() ||
-       !shared_block_tables.is_contiguous())) {
-    return std::nullopt;
-  }
-
   const auto spec = tilelang::make_mtp_prepare_next_draft_specialization(
       tilelang::MtpPrepareNextDraftPreparationMode{0});
   const auto* entry = tilelang::find_mtp_prepare_next_draft_kernel_entry(spec);
   CHECK(entry != nullptr)
       << tilelang::available_mtp_prepare_next_draft_variant_keys();
 
-  const int64_t num_draft_tokens = batch_size * 2;
-  torch::Tensor position_rows = base_positions;
-  if (position_rows.scalar_type() != torch::kInt) {
-    position_rows = position_rows.to(torch::kInt);
-  }
-  torch::Tensor kv_seq_len_rows = base_kv_seq_lens;
-  if (kv_seq_len_rows.scalar_type() != torch::kInt) {
-    kv_seq_len_rows = kv_seq_len_rows.to(torch::kInt);
-  }
-  torch::Tensor block_table_input = block_tables;
-  if (block_table_input.scalar_type() != torch::kInt) {
-    block_table_input = block_table_input.to(torch::kInt);
-  }
-
+  const int64_t num_draft_tokens = accepted_tokens.numel();
+  const auto position_rows = base_positions.scalar_type() == torch::kInt
+                                 ? base_positions
+                                 : base_positions.to(/*dtype=*/torch::kInt);
+  const auto kv_seq_len_rows = base_kv_seq_lens.scalar_type() == torch::kInt
+                                   ? base_kv_seq_lens
+                                   : base_kv_seq_lens.to(/*dtype=*/torch::kInt);
+  const auto block_table_input = block_tables.scalar_type() == torch::kInt
+                                     ? block_tables
+                                     : block_tables.to(/*dtype=*/torch::kInt);
   const torch::TensorOptions int_options =
       accepted_tokens.options().dtype(torch::kInt);
   MtpPrepareNextDraftOutput output{
@@ -138,7 +145,7 @@ std::optional<MtpPrepareNextDraftOutput> try_mtp_prepare_next_draft(
       .embeddings = torch::empty({num_draft_tokens, hidden_size},
                                  accepted_embeddings.options()),
       .positions = torch::empty({num_draft_tokens}, int_options),
-      .kv_seq_lens = torch::empty({num_draft_tokens}, int_options),
+      .kv_seq_lens = torch::empty({batch_size}, int_options),
       .cache_slots = torch::empty({num_draft_tokens}, int_options),
       .shared_cache_slots = use_shared_table
                                 ? torch::empty({num_draft_tokens}, int_options)
@@ -168,7 +175,6 @@ std::optional<MtpPrepareNextDraftOutput> try_mtp_prepare_next_draft(
             static_cast<int32_t>(hidden_size),
             static_cast<int32_t>(block_tables.size(1)),
             block_size,
-            static_cast<int32_t>(std::min(num_draft_tokens, int64_t{32})),
             static_cast<int32_t>(use_shared_table),
             stream);
   return output;
@@ -181,41 +187,24 @@ std::optional<MtpPrepareDraftPrefixOutput> try_mtp_prepare_draft_prefix(
     const torch::Tensor& block_tables,
     int32_t block_size,
     const torch::Tensor& shared_block_tables) {
-  if (!accepted_tokens.defined() || accepted_tokens.dim() != 2 ||
-      accepted_tokens.numel() == 0) {
+  if (!has_supported_draft_input_layout<torch::kInt>(accepted_tokens,
+                                                     base_positions,
+                                                     base_kv_seq_lens,
+                                                     block_tables,
+                                                     shared_block_tables)) {
     return std::nullopt;
   }
   const auto device = accepted_tokens.device();
-  if (device.type() != c10::DeviceType::PrivateUse1 ||
-      !is_on_device(base_positions, device) ||
-      !is_on_device(base_kv_seq_lens, device) ||
-      !is_on_device(block_tables, device) || block_tables.dim() != 2 ||
-      accepted_tokens.scalar_type() != torch::kInt ||
-      base_positions.scalar_type() != torch::kInt ||
-      base_kv_seq_lens.scalar_type() != torch::kInt ||
-      block_tables.scalar_type() != torch::kInt ||
-      !accepted_tokens.is_contiguous() || !base_positions.is_contiguous() ||
-      !base_kv_seq_lens.is_contiguous() || !block_tables.is_contiguous()) {
-    return std::nullopt;
-  }
-  const int64_t batch_size = accepted_tokens.size(0);
-  const int64_t width = accepted_tokens.size(1);
+  const int64_t batch_size = accepted_tokens.size(/*dim=*/0);
+  const int64_t width = accepted_tokens.size(/*dim=*/1);
   const int64_t rows = accepted_tokens.numel();
-  if (width < 2 || width > 17 || base_positions.numel() != batch_size ||
-      base_kv_seq_lens.numel() != batch_size ||
-      block_tables.size(/*dim=*/0) != batch_size ||
-      block_tables.size(/*dim=*/1) == 0 || block_tables.numel() > kMaxOffset) {
-    return std::nullopt;
-  }
-  const bool use_shared_table = shared_block_tables.defined();
-  if (use_shared_table &&
-      (shared_block_tables.device() != device ||
-       shared_block_tables.scalar_type() != torch::kInt ||
-       shared_block_tables.sizes() != block_tables.sizes() ||
-       !shared_block_tables.is_contiguous())) {
+  if (width < 2 || width > 17 || rows > kMaxOffset ||
+      base_positions.numel() != batch_size ||
+      base_kv_seq_lens.numel() != batch_size) {
     return std::nullopt;
   }
 
+  const bool use_shared_table = shared_block_tables.defined();
   const auto spec = tilelang::make_mtp_prepare_next_draft_specialization(
       tilelang::MtpPrepareNextDraftPreparationMode{3});
   const auto* entry = tilelang::find_mtp_prepare_next_draft_kernel_entry(spec);
@@ -259,7 +248,6 @@ std::optional<MtpPrepareDraftPrefixOutput> try_mtp_prepare_draft_prefix(
             /*hidden_size=*/1,
             static_cast<int32_t>(block_tables.size(/*dim=*/1)),
             block_size,
-            /*copy_cores=*/1,
             static_cast<int32_t>(use_shared_table),
             stream);
   return output;

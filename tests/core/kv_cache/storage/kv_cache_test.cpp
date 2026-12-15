@@ -939,7 +939,7 @@ TEST(KVCacheTest, DeepSeekV4DSparkUsesGroupedSwaCaches) {
   }
 }
 
-TEST(KVCacheTest, DeepSeekV41TokenGroupsUseModelDtypeIndexCache) {
+TEST(KVCacheTest, DeepSeekV41TokenGroupsUseAutoIndexCacheDtype) {
   constexpr int64_t kSwaCount = 10;
   constexpr int64_t kC1Count = 8;
   constexpr int64_t kC2Count = 4;
@@ -998,7 +998,9 @@ TEST(KVCacheTest, DeepSeekV41TokenGroupsUseModelDtypeIndexCache) {
             (std::vector<int64_t>{kSwaCount, kBlockSize, kHeadDim}));
   EXPECT_EQ(caches[2].get_compress_kv_state().dtype(), torch::kFloat32);
   EXPECT_EQ(caches[2].get_compress_score_state().dtype(), torch::kFloat32);
-  EXPECT_EQ(caches[2].get_index_cache().dtype(), torch::kBFloat16);
+  const auto index_dtype =
+      Platform::is_ascend_a3() ? torch::kInt8 : torch::kBFloat16;
+  EXPECT_EQ(caches[2].get_index_cache().dtype(), index_dtype);
   EXPECT_EQ(caches[2].get_k_cache().dtype(), torch::kBFloat16);
 
   EXPECT_EQ(shape_vec(caches[4].get_k_cache()),
@@ -1009,7 +1011,7 @@ TEST(KVCacheTest, DeepSeekV41TokenGroupsUseModelDtypeIndexCache) {
             dsv4_block_shape(kSwaCount, kBlockSize, 1, kHeadDim));
   EXPECT_FALSE(caches[4].get_compress_kv_state().defined());
   EXPECT_FALSE(caches[4].get_compress_score_state().defined());
-  EXPECT_EQ(caches[4].get_index_cache().dtype(), torch::kBFloat16);
+  EXPECT_EQ(caches[4].get_index_cache().dtype(), index_dtype);
 
   ExpectTensorGroup(caches[2], KVCacheTensorRole::WINDOW, BlockType::SWA);
   ExpectTensorGroup(caches[2], KVCacheTensorRole::KEY, BlockType::C2);

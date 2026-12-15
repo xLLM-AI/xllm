@@ -1478,6 +1478,11 @@ void WorkerImpl::set_hidden_states_for_drafter(
       !options_.is_draft_engine() &&
       (!meta.batch_forward_type.is_decode() || meta.q_max_seq_len > 1);
   const bool has_aux = model_output.aux_hidden_states.defined();
+  if (is_target_prefill_or_verify &&
+      SpeculativeConfig::requires_aux_hidden_capture(
+          options_.speculative_algorithm())) {
+    CHECK(has_aux) << "Speculative decoding requires target aux hidden states";
+  }
   const auto& target_hidden_states =
       has_aux ? model_output.aux_hidden_states : model_output.hidden_states;
   torch::Tensor sample_hidden_states;

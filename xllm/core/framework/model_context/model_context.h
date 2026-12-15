@@ -37,24 +37,6 @@ struct ModelBatchLimits {
   int32_t max_seqs_per_batch = 200;
 };
 
-// Internal optimization configuration.
-// This struct holds all optimization techniques that are automatically
-// determined from model and quantization arguments and other internal factors,
-// not set directly by users.
-struct OptimizationConfig {
-  // Enable use of fused computation kernels.
-  bool enable_fused_mla_kernel = false;
-  bool enable_fused_indexer_qk = false;
-
-  // Broadcast speculative-decoding sampling results across the TP consensus
-  // group so every rank adopts rank 0's accepted/draft tokens and avoids
-  // per-rank RNG divergence in the draft decoder's TP all-reduce.
-  bool enable_spec_token_broadcast = false;
-
-  // we can detailize this part later. for example:
-  // PROPERTY(bool, enable_fused_mlp_kernel) = false;
-};
-
 class ModelContext {
  public:
   ModelContext() : parallel_args_(1, 1, nullptr) {};
@@ -86,10 +68,6 @@ class ModelContext {
 
   const torch::TensorOptions& get_tensor_options() const {
     return tensor_options_;
-  }
-
-  const OptimizationConfig& get_optimization_config() const {
-    return optimization_config_;
   }
 
   const FlashComm1Options& get_flash_comm1_options() const {
@@ -134,10 +112,6 @@ class ModelContext {
 
   const ModelBatchLimits& batch_limits() const { return batch_limits_; }
 
-  ModelContext with_parallel_args(const ParallelArgs& parallel_args) const;
-
-  ModelContext with_quant_args(const QuantArgs& quant_args) const;
-
   void set_encoder_embedding_mode(bool encoder_embedding_mode) {
     model_args_.encoder_embedding_mode() = encoder_embedding_mode;
   }
@@ -161,10 +135,6 @@ class ModelContext {
   }
 
  private:
-  // derive optimization config based on model args, quant args and other
-  // factors
-  void derive_optimization_config();
-
   std::string
       model_id_;  // Model identifier for VirtualMemory multi-model support
   std::string model_path_;
@@ -183,7 +153,6 @@ class ModelContext {
   QuantArgs quant_args_;
   ParallelArgs parallel_args_;
   torch::TensorOptions tensor_options_;
-  OptimizationConfig optimization_config_;
   FlashComm1Options flash_comm1_options_;
   std::shared_ptr<ModelStreamRegistry> stream_registry_;
 };

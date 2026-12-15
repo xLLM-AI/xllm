@@ -89,7 +89,7 @@ class TestModel:
 class TestExecutor:
     requires_input_batch_metadata = False
     prepares_graph_input = False
-    def __init__(self, model, config, parallel_config):
+    def __init__(self, model, config, parallel_config, num_decode_tokens_per_req):
         self.supports_layerwise_kv_load = layerwise
         executor_configs.append(config)
     def bind_kv_caches(self, caches: object) -> None:

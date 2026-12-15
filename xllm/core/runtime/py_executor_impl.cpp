@@ -30,7 +30,6 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/encoder_cache/encoder_cache.h"
-#include "core/framework/model/model_type.h"
 #include "core/framework/model/mtp_topk_state.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_data.h"
@@ -39,6 +38,7 @@ limitations under the License.
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/platform/platform.h"
+#include "core/runtime/acl_graph_bucket_policy.h"
 #include "core/runtime/py_attention_metadata.h"
 #include "core/util/pybind_helper.h"
 #include "models/llm/py_causal_lm.h"
@@ -235,52 +235,16 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   executor_config["enable_disagg_pd"] = options.enable_disagg_pd();
   executor_config["max_encoder_cache_size"] =
       encoder_cache_bytes / (1024 * 1024);
-  const auto& speculative_algorithm = options.speculative_algorithm();
   executor_config["max_seqs_per_batch"] = options.max_seqs_per_batch();
   executor_config["acl_graph_decode_batch_size_limit"] =
       options.acl_graph_decode_batch_size_limit();
-  const int32_t num_speculative_tokens = options.num_speculative_tokens();
-  const int32_t num_decode_tokens_per_req =
-      SpeculativeConfig::num_decode_tokens_per_req(num_speculative_tokens,
-                                                   speculative_algorithm);
-  executor_config["num_decode_tokens_per_req"] = num_decode_tokens_per_req;
-
-  const auto& model_type = args.model_type();
-  const bool is_mtp =
-      SpeculativeConfig::is_mtp_algorithm(speculative_algorithm);
-  const int32_t dp_size = parallel_config["dp_size"].cast<int32_t>();
-  int32_t decode_batch_width = num_decode_tokens_per_req;
-  const bool is_draft_engine = options.is_draft_engine();
-  if (is_draft_engine) {
-    if (is_mtp) {
-      decode_batch_width =
-          is_qwen3_5_mtp_model_type(model_type) ? num_decode_tokens_per_req : 2;
-    } else {
-      decode_batch_width = SpeculativeConfig::num_decode_tokens_per_req(
-          num_speculative_tokens,
-          speculative_algorithm,
-          /*is_draft_engine=*/true);
-    }
-    if (SpeculativeConfig::is_dspark_algorithm(speculative_algorithm) &&
-        is_deepseek_v4_family(model_type)) {
-      executor_config["max_swa_kv_len"] =
-          args.sliding_window() + decode_batch_width;
-    }
-  }
-  if (decode_batch_width != num_decode_tokens_per_req) {
-    executor_config["decode_batch_width"] = decode_batch_width;
-  }
-  if (is_mtp && num_speculative_tokens > 0 && dp_size == 1 && cp_size == 1 &&
-      kv_split_size == 1 && options.layerwise_split_size() == 1 &&
-      options.task_type() == "generate" &&
-      (model_type == "qwen3_5" || model_type == "qwen3_5_text" ||
-       model_type == "qwen3_5_mtp") &&
-      args.n_routed_experts() == 0) {
+  executor_config["num_speculative_tokens"] = options.num_speculative_tokens();
+  if (options.task_type() == "generate" &&
+      options.num_speculative_tokens() > 0 && cp_size == 1 &&
+      kv_split_size == 1 && parallel_config["dp_size"].cast<int32_t>() == 1 &&
+      options.layerwise_split_size() == 1) {
     executor_config["kv_capacity_mode"] =
-        py::hasattr(py_causal_lm_->python_model(), /*name=*/"vision_model")
-            ? "host"
-        : is_draft_engine ? "fixed_device"
-                          : "device";
+        npu::kv_capacity_mode(args, options.speculative_algorithm());
   }
   executor_config["enable_graph_mode_decode_no_padding"] =
       options.enable_graph_mode_decode_no_padding();
@@ -288,11 +252,18 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
       options.enable_graph_mm_encoder() && !options.enable_offline_inference();
   // Draft workers prepare each step right before running it.
   executor_config["enable_graph_double_buffer"] =
-      Platform::is_npu() && options.prepares_graph_input() && !is_draft_engine;
+      Platform::is_npu() && options.prepares_graph_input() &&
+      !options.is_draft_engine();
   executor_config["mm_encoder_graph_capture_shapes"] =
       options.mm_encoder_graph_capture_shapes();
   py_executor_ = executor_module.attr("ModelExecutor")(
-      py_causal_lm_->python_model(), executor_config, parallel_config);
+      py_causal_lm_->python_model(),
+      executor_config,
+      parallel_config,
+      SpeculativeConfig::num_decode_tokens_per_req(
+          options.num_speculative_tokens(),
+          options.speculative_algorithm(),
+          options.is_draft_engine()));
   requires_input_batch_metadata_ =
       py_executor_.attr("requires_input_batch_metadata").cast<bool>();
   prepares_graph_input_ =

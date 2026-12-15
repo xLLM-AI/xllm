@@ -454,8 +454,8 @@ def test_glm_indexer_projection_overlap_matches_serial(
         values.zero_()
         return indices
 
-    def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, start: int, dim: int) -> torch.Tensor:
-        value = x[..., start : start + dim]
+    def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, start: int) -> torch.Tensor:
+        value = x[..., start : start + cos.size(-1)]
         c, s = cos[:, None, 0::2], sin[:, None, 0::2]
         even, odd = value[..., 0::2].clone(), value[..., 1::2].clone()
         value[..., 0::2] = even * c - odd * s
@@ -885,9 +885,7 @@ def test_glm_attention_selects_checkpoint_quantization(
     model = Glm52ForCausalLM(*split_parallel_config(_config(ep_rank=2)), torch.device("cpu"))
     attention = model.model.layers[0].self_attn
     attention.process_weights_after_loading = MagicMock()
-    model.model.layers[0].mlp.process_experts_w13_after_loading = MagicMock()
-    model.model.layers[0].mlp.process_experts_w2_after_loading = MagicMock()
-    model.model.layers[0].mlp.shared_experts.process_weights_after_loading = MagicMock()
+    monkeypatch.setattr(glm5_2.Glm52MoE, "load_from_checkpoint", MagicMock())
     monkeypatch.setattr(_RecordingLoader, "dynamic_activation", dynamic_activation)
     monkeypatch.setattr(deepseek_v32, "W8A8WeightLoader", _RecordingLoader)
 

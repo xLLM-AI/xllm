@@ -732,80 +732,46 @@ void check_tensor_same_across_ranks(const torch::Tensor& tensor,
   }
 }
 
-torch::Tensor run_attention_decode_once(const ModelArgs& args,
-                                        const QuantArgs& quant_args,
-                                        const ParallelArgs& parallel_args,
-                                        const torch::TensorOptions& options,
-                                        const StateDict& state_dict,
-                                        const torch::Tensor& positions,
-                                        const torch::Tensor& hidden_states,
-                                        KVCache& kv_cache,
-                                        bool enable_full_weight_path,
-                                        bool enable_fused_mla_kernel) {
-  ParallelArgs effective_parallel_args = parallel_args;
-  effective_parallel_args.cp_size() =
-      enable_full_weight_path ? parallel_args.world_size() : 1;
-  if (enable_full_weight_path) {
-    effective_parallel_args.tp_group_ = parallel_args.single_rank_group_;
-  }
-  OptimizationConfig optimization_config;
-  optimization_config.enable_fused_mla_kernel = enable_fused_mla_kernel;
-  optimization_config.enable_fused_indexer_qk = false;
-  DeepseekV2Attention attention(
-      args, quant_args, effective_parallel_args, options, optimization_config);
-  attention->load_state_dict(state_dict);
-  AttentionMetadata metadata = create_decode_metadata(options);
-  return attention->forward(positions, hidden_states, metadata, kv_cache)
-      .output;
-}
-
 AttentionRunResult run_attention_prefill_once(
     const ModelArgs& args,
-    const QuantArgs& quant_args,
-    const ParallelArgs& parallel_args,
-    const torch::TensorOptions& options,
+    ParallelArgs parallel_args,
     const StateDict& state_dict,
-    const torch::Tensor& tokens,
-    const torch::Tensor& positions,
     const torch::Tensor& hidden_states,
     KVCache& kv_cache,
-    bool enable_full_weight_path,
-    BatchForwardType batch_forward_type = BatchForwardType::PREFILL,
     int32_t prefix_len = 0,
     bool build_cp_context = true,
-    DsaTopkTransfer* topk_transfer = nullptr,
-    bool enable_indexer = true) {
-  ParallelArgs effective_parallel_args = parallel_args;
-  effective_parallel_args.cp_size() =
-      enable_full_weight_path ? parallel_args.world_size() : 1;
-  if (enable_full_weight_path) {
-    effective_parallel_args.tp_group_ = parallel_args.single_rank_group_;
-  }
+    DsaTopkTransfer* topk_transfer = nullptr) {
+  parallel_args.cp_size() = parallel_args.world_size();
+  parallel_args.tp_group_ = parallel_args.single_rank_group_;
+  const auto options = hidden_states.options();
   ModelContext model_context(
-      effective_parallel_args, args, quant_args, options);
-  DeepseekV2Attention attention(model_context, enable_indexer);
+      parallel_args, args, create_default_quant_args(), options);
+  DeepseekV2Attention attention(model_context,
+                                !topk_transfer || !topk_transfer->input());
   attention->load_state_dict(state_dict);
-  const int32_t token_num = static_cast<int32_t>(tokens.numel());
+  const int32_t token_num = hidden_states.size(/*dim=*/0);
+  auto positions = torch::arange(prefix_len,
+                                 prefix_len + token_num,
+                                 options.dtype(/*dtype=*/torch::kInt32));
   AttentionMetadata metadata =
-      batch_forward_type.is_chunked_prefill()
-          ? create_chunked_metadata(options, prefix_len, token_num)
-          : create_prefill_metadata(options, token_num);
+      prefix_len > 0 ? create_chunked_metadata(options, prefix_len, token_num)
+                     : create_prefill_metadata(options, token_num);
   std::optional<layer::v32_cp::DeepseekV32CPContext> cp_ctx;
   torch::Tensor local_positions = positions;
   torch::Tensor local_hidden_states = hidden_states;
-  if (build_cp_context && enable_full_weight_path && args.index_n_heads() > 0 &&
-      effective_parallel_args.cp_size() > 1) {
+  if (build_cp_context && args.index_n_heads() > 0 &&
+      parallel_args.cp_size() > 1) {
     ProcessGroup* cp_group = parallel_args.cp_group_ != nullptr
                                  ? parallel_args.cp_group_
                                  : parallel_args.process_group_;
     std::optional<KVShardLayout> kv_shard_layout;
-    if (effective_parallel_args.kv_split_size_effective() > 1) {
+    if (parallel_args.kv_split_size_effective() > 1) {
       kv_shard_layout.emplace(KVCacheConfig::get_instance().block_size(),
-                              effective_parallel_args.kv_split_size_effective(),
-                              effective_parallel_args.kv_split_rank());
+                              parallel_args.kv_split_size_effective(),
+                              parallel_args.kv_split_rank());
     }
     cp_ctx = layer::v32_cp::build_deepseek_v32_cp_context(
-        metadata, tokens, *cp_group, kv_shard_layout);
+        metadata, positions, *cp_group, kv_shard_layout);
     if (cp_ctx.has_value()) {
       local_positions =
           layer::v32_cp::reorder_to_local_shard(positions, cp_ctx.value());
@@ -844,7 +810,6 @@ int32_t run_attention_test_child(int32_t rank,
                                  int32_t world_size,
                                  int32_t port,
                                  const std::string& host,
-                                 bool enable_fused_mla_kernel,
                                  int64_t q_lora_rank) {
   return run_distributed_attention_child(
       rank,
@@ -852,8 +817,7 @@ int32_t run_attention_test_child(int32_t rank,
       port,
       host,
       /*enable_context_parallel=*/false,
-      [enable_fused_mla_kernel,
-       q_lora_rank](DistributedAttentionChildContext& context) {
+      [q_lora_rank](DistributedAttentionChildContext& context) {
         xllm::Device& xllm_device = context.xllm_device();
         const torch::Device& device = context.device();
         ParallelArgs& parallel_args = context.parallel_args();
@@ -873,17 +837,18 @@ int32_t run_attention_test_child(int32_t rank,
         KVCache full_weight_kv_cache =
             create_decode_kv_cache(model_args, options);
 
-        torch::Tensor full_weight_output =
-            run_attention_decode_once(model_args,
-                                      quant_args,
-                                      parallel_args,
-                                      options,
-                                      state_dict,
-                                      positions,
-                                      hidden_states,
-                                      full_weight_kv_cache,
-                                      true,
-                                      enable_fused_mla_kernel);
+        ParallelArgs decode_args = parallel_args;
+        decode_args.cp_size() = parallel_args.world_size();
+        decode_args.tp_group_ = parallel_args.single_rank_group_;
+        DeepseekV2Attention attention(
+            ModelContext(decode_args, model_args, quant_args, options));
+        attention->load_state_dict(state_dict);
+        auto metadata = create_decode_metadata(options);
+        auto full_weight_output =
+            attention
+                ->forward(
+                    positions, hidden_states, metadata, full_weight_kv_cache)
+                .output;
 
         xllm_device.synchronize_default_stream();
         CHECK_EQ(full_weight_output.size(0), 1)
@@ -913,34 +878,24 @@ int32_t run_attention_prefill_repl_test_child(int32_t rank,
         ParallelArgs& parallel_args = context.parallel_args();
         const torch::TensorOptions& options = context.options();
         ModelArgs model_args = create_attention_model_args();
-        QuantArgs quant_args = create_default_quant_args();
         StateDict state_dict = create_attention_state_dict(model_args, options);
 
         constexpr int32_t seq_len = 4;
-        torch::Tensor tokens =
-            torch::arange(seq_len, options.dtype(torch::kInt32).device(device));
         torch::Tensor hidden_states =
             seeded_tensor("attention_multi_device/prefill_hidden_states",
                           {seq_len, model_args.hidden_size()},
                           torch::kBFloat16,
                           device);
-        torch::Tensor positions =
-            torch::arange(seq_len, options.dtype(torch::kInt32).device(device));
 
         KVCache full_weight_kv_cache =
             create_decode_kv_cache(model_args, options);
         full_weight_kv_cache.get_k_cache().zero_();
 
         auto repl_result = run_attention_prefill_once(model_args,
-                                                      quant_args,
                                                       parallel_args,
-                                                      options,
                                                       state_dict,
-                                                      tokens,
-                                                      positions,
                                                       hidden_states,
-                                                      full_weight_kv_cache,
-                                                      true);
+                                                      full_weight_kv_cache);
 
         xllm_device.synchronize_default_stream();
         check_full_output_contract(repl_result,
@@ -973,34 +928,24 @@ int32_t run_attention_prefill_fallback_test_child(int32_t rank,
         ModelArgs model_args =
             create_attention_model_args(/*q_lora_rank=*/64,
                                         /*enable_indexer=*/true);
-        QuantArgs quant_args = create_default_quant_args();
         StateDict state_dict = create_attention_state_dict(model_args, options);
 
         constexpr int32_t seq_len = 1;
-        torch::Tensor tokens =
-            torch::arange(seq_len, options.dtype(torch::kInt32).device(device));
         torch::Tensor hidden_states = seeded_tensor(
             "attention_multi_device/prefill_hidden_states_fallback",
             {seq_len, model_args.hidden_size()},
             torch::kBFloat16,
             device);
-        torch::Tensor positions =
-            torch::arange(seq_len, options.dtype(torch::kInt32).device(device));
 
         KVCache full_weight_kv_cache =
             create_decode_kv_cache(model_args, options);
         full_weight_kv_cache.get_k_cache().zero_();
 
         auto repl_result = run_attention_prefill_once(model_args,
-                                                      quant_args,
                                                       parallel_args,
-                                                      options,
                                                       state_dict,
-                                                      tokens,
-                                                      positions,
                                                       hidden_states,
-                                                      full_weight_kv_cache,
-                                                      true);
+                                                      full_weight_kv_cache);
 
         xllm_device.synchronize_default_stream();
         check_full_output_contract(repl_result,
@@ -1036,35 +981,25 @@ int32_t run_attention_prefill_cp_test_child(int32_t rank,
                           : create_attention_model_args(/*q_lora_rank=*/64,
                                                         /*enable_indexer=*/
                                                         true);
-        QuantArgs quant_args = create_default_quant_args();
         StateDict state_dict = create_attention_state_dict(model_args, options);
 
         constexpr int32_t seq_len = 4;
-        torch::Tensor tokens =
-            torch::arange(seq_len, options.dtype(torch::kInt32).device(device));
         torch::Tensor hidden_states = seeded_tensor(
             use_glm5_args ? "attention_multi_device/glm5_prefill_hidden_states"
                           : "attention_multi_device/cp_prefill_hidden_states",
             {seq_len, model_args.hidden_size()},
             torch::kBFloat16,
             device);
-        torch::Tensor positions =
-            torch::arange(seq_len, options.dtype(torch::kInt32).device(device));
 
         KVCache full_weight_kv_cache =
             create_decode_kv_cache(model_args, options);
         full_weight_kv_cache.get_k_cache().zero_();
 
         auto cp_result = run_attention_prefill_once(model_args,
-                                                    quant_args,
                                                     parallel_args,
-                                                    options,
                                                     state_dict,
-                                                    tokens,
-                                                    positions,
                                                     hidden_states,
-                                                    full_weight_kv_cache,
-                                                    true);
+                                                    full_weight_kv_cache);
 
         xllm_device.synchronize_default_stream();
         check_cp_output_contract(cp_result,
@@ -1215,9 +1150,8 @@ int32_t run_attention_prefill_cp_tp_test_child(int32_t rank,
     StateDict state_dict = create_attention_state_dict(model_args, options);
 
     {
-      OptimizationConfig probe_opt;
       DeepseekV2Attention probe(
-          model_args, quant_args, parallel_args, options, probe_opt);
+          ModelContext(parallel_args, model_args, quant_args, options));
       probe->load_state_dict(state_dict);
       const auto modules = probe->named_children();
       const auto query_projection =
@@ -1337,35 +1271,24 @@ int32_t run_prefill_share_child(int32_t rank,
                        .device(device)
                        .requires_grad(false);
     ModelArgs model_args = create_glm5_attention_model_args();
-    QuantArgs quant_args = create_default_quant_args();
     StateDict state_dict = create_attention_state_dict(model_args, options);
 
     constexpr int32_t kSeqLen = 4;
-    torch::Tensor tokens =
-        torch::arange(kSeqLen, options.dtype(torch::kInt32).device(device));
     torch::Tensor hidden_states = seeded_tensor(
         "attention_multi_device/glm52_cp_topk_share_hidden_states",
         {kSeqLen, model_args.hidden_size()},
         torch::kBFloat16,
         device);
-    torch::Tensor positions =
-        torch::arange(kSeqLen, options.dtype(torch::kInt32).device(device));
 
     KVCache full_layer_cache = create_decode_kv_cache(model_args, options);
     full_layer_cache.get_k_cache().zero_();
     DsaTopkTransfer full_transfer = DsaTopkTransfer::capture_output();
     AttentionRunResult full_result =
         run_attention_prefill_once(model_args,
-                                   quant_args,
                                    parallel_args,
-                                   options,
                                    state_dict,
-                                   tokens,
-                                   positions,
                                    hidden_states,
                                    full_layer_cache,
-                                   /*enable_full_weight_path=*/true,
-                                   BatchForwardType::PREFILL,
                                    /*prefix_len=*/0,
                                    /*build_cp_context=*/use_cp,
                                    &full_transfer);
@@ -1395,20 +1318,13 @@ int32_t run_prefill_share_child(int32_t rank,
     checking_missing_slot = missing_slot;
     AttentionRunResult shared_result =
         run_attention_prefill_once(model_args,
-                                   quant_args,
                                    parallel_args,
-                                   options,
                                    state_dict,
-                                   tokens,
-                                   positions,
                                    hidden_states,
                                    shared_layer_cache,
-                                   /*enable_full_weight_path=*/true,
-                                   BatchForwardType::PREFILL,
                                    /*prefix_len=*/0,
                                    /*build_cp_context=*/use_cp,
-                                   &shared_transfer,
-                                   /*enable_indexer=*/false);
+                                   &shared_transfer);
     xllm_device.synchronize_default_stream();
 
     if (missing_slot) {
@@ -1678,19 +1594,14 @@ int32_t run_attention_prefill_cp_baseline_test_child(int32_t rank,
         ModelArgs model_args =
             create_attention_model_args(/*q_lora_rank=*/64,
                                         /*enable_indexer=*/true);
-        QuantArgs quant_args = create_default_quant_args();
         StateDict state_dict = create_attention_state_dict(model_args, options);
 
         constexpr int32_t seq_len = 4;
-        torch::Tensor tokens =
-            torch::arange(seq_len, options.dtype(torch::kInt32).device(device));
         torch::Tensor hidden_states = seeded_tensor(
             "attention_multi_device/cp_prefill_baseline_hidden_states",
             {seq_len, model_args.hidden_size()},
             torch::kBFloat16,
             device);
-        torch::Tensor positions =
-            torch::arange(seq_len, options.dtype(torch::kInt32).device(device));
 
         KVCache baseline_kv_cache = create_decode_kv_cache(model_args, options);
         baseline_kv_cache.get_k_cache().zero_();
@@ -1699,29 +1610,14 @@ int32_t run_attention_prefill_cp_baseline_test_child(int32_t rank,
 
         auto baseline_result =
             run_attention_prefill_once(model_args,
-                                       quant_args,
                                        parallel_args,
-                                       options,
                                        state_dict,
-                                       tokens,
-                                       positions,
                                        hidden_states,
                                        baseline_kv_cache,
-                                       /*enable_full_weight_path=*/true,
-                                       BatchForwardType::PREFILL,
                                        /*prefix_len=*/0,
                                        /*build_cp_context=*/false);
-        auto cp_result =
-            run_attention_prefill_once(model_args,
-                                       quant_args,
-                                       parallel_args,
-                                       options,
-                                       state_dict,
-                                       tokens,
-                                       positions,
-                                       hidden_states,
-                                       cp_kv_cache,
-                                       /*enable_full_weight_path=*/true);
+        auto cp_result = run_attention_prefill_once(
+            model_args, parallel_args, state_dict, hidden_states, cp_kv_cache);
 
         xllm_device.synchronize_default_stream();
         check_full_output_contract(baseline_result,
@@ -1760,64 +1656,39 @@ int32_t run_attention_chunked_test_child(int32_t rank,
         ModelArgs model_args =
             create_attention_model_args(/*q_lora_rank=*/64,
                                         /*enable_indexer=*/true);
-        QuantArgs quant_args = create_default_quant_args();
         StateDict state_dict = create_attention_state_dict(model_args, options);
 
         constexpr int32_t prefix_len = 8;
         constexpr int32_t chunk1_len = 4;
         constexpr int32_t chunk2_len = 4;
-        torch::Tensor prefix_tokens = torch::arange(
-            prefix_len, options.dtype(torch::kInt32).device(device));
         torch::Tensor prefix_hidden_states =
             seeded_tensor("attention_multi_device/chunked_prefix_hidden_states",
                           {prefix_len, model_args.hidden_size()},
                           torch::kBFloat16,
                           device);
-        torch::Tensor prefix_positions = torch::arange(
-            prefix_len, options.dtype(torch::kInt32).device(device));
 
-        torch::Tensor chunk1_tokens =
-            torch::arange(prefix_len,
-                          prefix_len + chunk1_len,
-                          options.dtype(torch::kInt32).device(device));
         torch::Tensor chunk1_hidden_states = seeded_tensor(
             "attention_multi_device/chunked_suffix1_hidden_states",
             {chunk1_len, model_args.hidden_size()},
             torch::kBFloat16,
             device);
-        torch::Tensor chunk1_positions =
-            torch::arange(prefix_len,
-                          prefix_len + chunk1_len,
-                          options.dtype(torch::kInt32).device(device));
 
-        torch::Tensor chunk2_tokens =
-            torch::arange(prefix_len + chunk1_len,
-                          prefix_len + chunk1_len + chunk2_len,
-                          options.dtype(torch::kInt32).device(device));
         torch::Tensor chunk2_hidden_states = seeded_tensor(
             "attention_multi_device/chunked_suffix2_hidden_states",
             {chunk2_len, model_args.hidden_size()},
             torch::kBFloat16,
             device);
-        torch::Tensor chunk2_positions =
-            torch::arange(prefix_len + chunk1_len,
-                          prefix_len + chunk1_len + chunk2_len,
-                          options.dtype(torch::kInt32).device(device));
 
         KVCache full_weight_kv_cache =
             create_decode_kv_cache(model_args, options);
         full_weight_kv_cache.get_k_cache().zero_();
 
-        auto cp_prefix_result = run_attention_prefill_once(model_args,
-                                                           quant_args,
-                                                           parallel_args,
-                                                           options,
-                                                           state_dict,
-                                                           prefix_tokens,
-                                                           prefix_positions,
-                                                           prefix_hidden_states,
-                                                           full_weight_kv_cache,
-                                                           true);
+        auto cp_prefix_result =
+            run_attention_prefill_once(model_args,
+                                       parallel_args,
+                                       state_dict,
+                                       prefix_hidden_states,
+                                       full_weight_kv_cache);
         check_cp_output_contract(cp_prefix_result,
                                  prefix_len,
                                  model_args.hidden_size(),
@@ -1828,19 +1699,12 @@ int32_t run_attention_chunked_test_child(int32_t rank,
             parallel_args.tp_group_,
             "DeepseekV2Attention chunked prefix output");
 
-        auto cp_result =
-            run_attention_prefill_once(model_args,
-                                       quant_args,
-                                       parallel_args,
-                                       options,
-                                       state_dict,
-                                       chunk1_tokens,
-                                       chunk1_positions,
-                                       chunk1_hidden_states,
-                                       full_weight_kv_cache,
-                                       true,
-                                       BatchForwardType::CHUNKED_PREFILL,
-                                       prefix_len);
+        auto cp_result = run_attention_prefill_once(model_args,
+                                                    parallel_args,
+                                                    state_dict,
+                                                    chunk1_hidden_states,
+                                                    full_weight_kv_cache,
+                                                    prefix_len);
 
         xllm_device.synchronize_default_stream();
         check_cp_output_contract(cp_result,
@@ -1855,16 +1719,10 @@ int32_t run_attention_chunked_test_child(int32_t rank,
 
         auto cp_second_result =
             run_attention_prefill_once(model_args,
-                                       quant_args,
                                        parallel_args,
-                                       options,
                                        state_dict,
-                                       chunk2_tokens,
-                                       chunk2_positions,
                                        chunk2_hidden_states,
                                        full_weight_kv_cache,
-                                       true,
-                                       BatchForwardType::CHUNKED_PREFILL,
                                        prefix_len + chunk1_len);
 
         xllm_device.synchronize_default_stream();
@@ -1957,20 +1815,10 @@ int32_t run_attention_topk_share_test_child(int32_t rank,
         // Mirror the production Full/Shared split. The Shared layer owns no
         // Indexer, so its forward can only succeed by consuming the Full
         // layer's exported sparse metadata.
-        OptimizationConfig optimization_config;
-        optimization_config.enable_fused_mla_kernel = false;
-        optimization_config.enable_fused_indexer_qk = false;
-        DeepseekV2Attention full_attention(model_args,
-                                           quant_args,
-                                           parallel_args,
-                                           options,
-                                           optimization_config,
-                                           /*enable_indexer=*/true);
-        DeepseekV2Attention shared_attention(model_args,
-                                             quant_args,
-                                             parallel_args,
-                                             options,
-                                             optimization_config,
+        ModelContext model_context(
+            parallel_args, model_args, quant_args, options);
+        DeepseekV2Attention full_attention(model_context);
+        DeepseekV2Attention shared_attention(model_context,
                                              /*enable_indexer=*/false);
         full_attention->load_state_dict(state_dict);
         shared_attention->load_state_dict(state_dict);
@@ -2088,14 +1936,8 @@ int32_t run_attention_topk_share_dummy_run_test_child(int32_t rank,
         QuantArgs quant_args = create_default_quant_args();
         StateDict state_dict = create_attention_state_dict(model_args, options);
 
-        OptimizationConfig optimization_config;
-        optimization_config.enable_fused_mla_kernel = false;
-        optimization_config.enable_fused_indexer_qk = false;
-        DeepseekV2Attention attention(model_args,
-                                      quant_args,
-                                      parallel_args,
-                                      options,
-                                      optimization_config);
+        DeepseekV2Attention attention(
+            ModelContext(parallel_args, model_args, quant_args, options));
         attention->load_state_dict(state_dict);
 
         torch::Tensor hidden_states = seeded_tensor(
@@ -2157,20 +1999,10 @@ int32_t run_attention_topk_share_bucket_test_child(int32_t rank,
         QuantArgs quant_args = create_default_quant_args();
         StateDict state_dict = create_attention_state_dict(model_args, options);
 
-        OptimizationConfig optimization_config;
-        optimization_config.enable_fused_mla_kernel = false;
-        optimization_config.enable_fused_indexer_qk = false;
-        DeepseekV2Attention full_attention(model_args,
-                                           quant_args,
-                                           parallel_args,
-                                           options,
-                                           optimization_config,
-                                           /*enable_indexer=*/true);
-        DeepseekV2Attention shared_attention(model_args,
-                                             quant_args,
-                                             parallel_args,
-                                             options,
-                                             optimization_config,
+        ModelContext model_context(
+            parallel_args, model_args, quant_args, options);
+        DeepseekV2Attention full_attention(model_context);
+        DeepseekV2Attention shared_attention(model_context,
                                              /*enable_indexer=*/false);
         full_attention->load_state_dict(state_dict);
         shared_attention->load_state_dict(state_dict);
@@ -2316,18 +2148,14 @@ class AttentionMultiDeviceTest : public ::testing::Test {
         << (result.timed_out ? " Child process timeout." : "");
   }
 
-  void run_test(bool enable_fused_mla_kernel, int64_t q_lora_rank = 0) {
+  void run_test(int64_t q_lora_rank) {
     run_child_test(
-        [enable_fused_mla_kernel, q_lora_rank](int32_t rank,
-                                               int32_t world_size,
-                                               int32_t port,
-                                               const std::string& host) {
-          return run_attention_test_child(rank,
-                                          world_size,
-                                          port,
-                                          host,
-                                          enable_fused_mla_kernel,
-                                          q_lora_rank);
+        [q_lora_rank](int32_t rank,
+                      int32_t world_size,
+                      int32_t port,
+                      const std::string& host) {
+          return run_attention_test_child(
+              rank, world_size, port, host, q_lora_rank);
         },
         "Attention multi-device equivalence test failed.");
   }
@@ -2469,12 +2297,12 @@ class AttentionMultiDeviceTest : public ::testing::Test {
 };
 
 TEST_F(AttentionMultiDeviceTest, DecodeReplicatedOutputMatchesTpBaseline) {
-  run_test(/*enable_fused_mla_kernel=*/false);
+  run_test(/*q_lora_rank=*/0);
 }
 
 TEST_F(AttentionMultiDeviceTest,
        DecodeReplicatedOutputMatchesTpBaselineFusedMLA) {
-  run_test(/*enable_fused_mla_kernel=*/true, /*q_lora_rank=*/64);
+  run_test(/*q_lora_rank=*/64);
 }
 
 TEST_F(AttentionMultiDeviceTest,
@@ -2529,24 +2357,15 @@ TEST_F(AttentionMultiDeviceTest, EmptyDcpPrefillLeavesResidentCacheUnchanged) {
               parallel.dcp_group_ = parallel.process_group_;
               const auto& options = context.options();
               ModelArgs args = create_glm5_attention_model_args();
-              QuantArgs quant_args = create_default_quant_args();
               StateDict weights = create_attention_state_dict(args, options);
               KVCache cache = create_decode_kv_cache(args, options);
               torch::Tensor original = cache.get_k_cache().clone();
-              torch::Tensor tokens =
-                  torch::empty({0}, options.dtype(torch::kInt32));
               AttentionRunResult result = run_attention_prefill_once(
                   args,
-                  quant_args,
                   parallel,
-                  options,
                   weights,
-                  tokens,
-                  tokens,
                   torch::empty({0, args.hidden_size()}, options),
                   cache,
-                  /*enable_full_weight_path=*/true,
-                  BatchForwardType::PREFILL,
                   /*prefix_len=*/0,
                   /*build_cp_context=*/false);
               CHECK_EQ(result.global_output.size(0), 0);

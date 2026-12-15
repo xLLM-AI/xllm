@@ -90,7 +90,6 @@ IndexerImpl::IndexerImpl(int64_t dim,
                          int64_t qk_rope_head_dim,
                          int64_t index_topk,
                          int64_t q_lora_rank,
-                         bool enable_fused_qk,
                          const std::shared_ptr<RotaryEmbeddingBase>& rotary_emb,
                          const QuantArgs& quant_args,
                          const ParallelArgs& parallel_args,
@@ -99,9 +98,8 @@ IndexerImpl::IndexerImpl(int64_t dim,
       head_dim_(index_head_dim),
       rope_head_dim_(qk_rope_head_dim),
       index_topk_(index_topk),
-      rotary_emb_(rotary_emb),
       softmax_scale_(std::pow(head_dim_, -0.5) * std::pow(n_heads_, -0.5)),
-      enable_fused_qk_(enable_fused_qk) {
+      rotary_emb_(rotary_emb) {
   if (parallel_args.kv_split_size_effective() > 1) {
     const KVCacheConfig& cache_config = KVCacheConfig::get_instance();
     dcp_indexer_layout_.emplace(cache_config.block_size(),
@@ -361,39 +359,22 @@ IndexerImpl::preprocess_indexer_inputs(
   if (quantize_indexer) {
     CHECK(k_cache.dtype() == torch::kChar)
         << "Indexer cache INT8 requires int8 paged index cache.";
-    CHECK(enable_fused_qk_) << "Indexer cache INT8 requires fused indexer Q/K.";
-    if (is_prefill) {
-      // Prefill (including chunked prefill) must not use the fused indexer
-      // kernels: they only support the decode layout. Mirror the dense prefill
-      // path, then dynamically quantize Q to int8 (same as the CP path).
-      q = preprocess_indexer_q(q_norm, positions, attn_metadata);
-      std::tie(q, q_scale) = quantize_dynamic(q);
-      // preprocess_indexer_k writes the suffix K into the int8 paged cache via
-      // quant_to_paged_cache (int8 values + per-token scale).
-      std::tie(k, weights) = preprocess_indexer_k(
-          x, positions, k_cache, attn_metadata, write_k_cache, k_cache_scale);
-      if (!attn_metadata.is_chunked_prefill()) {
-        // Standard prefill: the dense suffix K is the full context, so quantize
-        // it once for the select kernel. Chunked prefill rebuilds the full
-        // context from the paged cache in prepare_runtime_context, so
-        // quantizing the suffix-only dense K here would be discarded work.
-        std::tie(k, k_scale) = quantize_indexer_k(k);
-      }
-    } else {
-      std::tie(q, q_scale) = preprocess_indexer_q_fused(
-          q_norm, positions, /*quantize_output=*/true);
-      weights = preprocess_indexer_k_fused(
-          x, positions, k_cache, attn_metadata, k_cache_scale);
-    }
-  } else if (!is_prefill && enable_fused_qk_) {
-    std::tie(q, q_scale) = preprocess_indexer_q_fused(
-        q_norm, positions, /*quantize_output=*/false);
-    weights = preprocess_indexer_k_fused(
-        x, positions, k_cache, attn_metadata, k_cache_scale);
-  } else {
+  }
+  if (is_prefill) {
     q = preprocess_indexer_q(q_norm, positions, attn_metadata);
+    if (quantize_indexer) {
+      std::tie(q, q_scale) = quantize_dynamic(q);
+    }
     std::tie(k, weights) = preprocess_indexer_k(
         x, positions, k_cache, attn_metadata, write_k_cache, k_cache_scale);
+    if (quantize_indexer && !attn_metadata.is_chunked_prefill()) {
+      std::tie(k, k_scale) = quantize_indexer_k(k);
+    }
+  } else {
+    std::tie(q, q_scale) =
+        preprocess_indexer_q_fused(q_norm, positions, quantize_indexer);
+    weights = preprocess_indexer_k_fused(
+        x, positions, k_cache, attn_metadata, k_cache_scale);
   }
   return {q, k, weights, q_scale, k_scale};
 }

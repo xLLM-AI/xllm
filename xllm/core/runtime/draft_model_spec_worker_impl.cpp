@@ -27,6 +27,7 @@ limitations under the License.
 #include <tuple>
 #include <utility>
 
+#include "common/metrics.h"
 #include "core/common/types.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
@@ -43,6 +44,7 @@ limitations under the License.
 #include "core/kv_cache/transfer/hierarchy_kv_transfer.h"
 #include "core/kv_cache/transfer/kv_transfer.h"
 #include "core/platform/npu/device_capture_lock.h"
+#include "core/platform/platform.h"
 #include "core/runtime/forward_params.h"
 #include "core/util/tensor_helper.h"
 #include "models/model_registry.h"
@@ -53,19 +55,6 @@ limitations under the License.
 
 namespace xllm {
 
-ParallelArgs configure_draft_parallel_args(ParallelArgs parallel_args) {
-  parallel_args.layerwise_split_size(1);
-  auto& mapping = parallel_args.mapping_data();
-  if (mapping.contains("attnLayerwiseSplit")) {
-    auto& split = mapping["attnLayerwiseSplit"];
-    split["group_size"] = 1;
-    split["rank"] = 0;
-    split["rankIds"] =
-        std::vector<uint32_t>{static_cast<uint32_t>(parallel_args.rank())};
-  }
-  return parallel_args;
-}
-
 #if defined(USE_NPU)
 void DraftModelSpecWorkerImpl::prepare_draft_padding(
     ModelParams& params,
@@ -74,11 +63,22 @@ void DraftModelSpecWorkerImpl::prepare_draft_padding(
     return;
   }
   const auto& meta = params.meta;
-  const bool is_prefill =
-      meta.batch_forward_type.no_decode() ||
-      (meta.batch_forward_type.is_decode() && meta.q_max_seq_len > 1);
   const auto& tokens = params.parallel.dp_global_token_nums;
   const auto& raw_tokens = params.parallel.raw_dp_global_token_nums;
+  bool is_prefill = meta.batch_forward_type.no_decode();
+  if (meta.batch_forward_type.is_decode()) {
+    is_prefill = meta.q_max_seq_len > 1;
+    const auto& scheduled_tokens = raw_tokens.empty() ? tokens : raw_tokens;
+    const auto& dp_is_decode = params.parallel.dp_is_decode;
+    if (!is_prefill && scheduled_tokens.size() > 1 &&
+        scheduled_tokens.size() == dp_is_decode.size()) {
+      is_prefill = !std::ranges::equal(scheduled_tokens,
+                                       dp_is_decode,
+                                       [](int32_t token_count, int32_t decode) {
+                                         return token_count == 0 || decode != 0;
+                                       });
+    }
+  }
   if (!is_prefill) {
     if (const auto* cached = dp_ep_padding_cache_.find(tokens, raw_tokens)) {
       params.parallel.dp_ep_padding_data = *cached;
@@ -117,7 +117,6 @@ int64_t get_dp_local_tp_size(const ParallelArgs& parallel_args) {
 KVCacheEstimateOptions make_kv_cache_estimate_options(
     const ModelContext& context,
     const runtime::Options& options,
-    torch::ScalarType dtype,
     int64_t cache_size_in_bytes) {
   const ModelArgs& model_args = context.get_model_args();
   const int64_t dp_local_tp_size =
@@ -126,7 +125,7 @@ KVCacheEstimateOptions make_kv_cache_estimate_options(
   const int64_t n_kv_heads = model_args.n_kv_heads().value_or(n_heads);
 
   KVCacheEstimateOptions estimate_options;
-  estimate_options.dtype = dtype;
+  estimate_options.dtype = context.get_tensor_options().dtype().toScalarType();
   estimate_options.kv_cache_dtype = options.kv_cache_dtype();
   estimate_options.indexer_cache_dtype = options.indexer_cache_dtype();
   estimate_options.cache_size_in_bytes = cache_size_in_bytes;
@@ -174,7 +173,7 @@ DraftModelSpecWorkerImpl::DraftModelSpecWorkerImpl(
     const torch::Device& device,
     const runtime::Options& options,
     WorkerType worker_type,
-    const ParallelArgs& draft_parallel_args,
+    ParallelArgs draft_parallel_args,
     const runtime::Options& draft_opts)
     : SpeculativeWorkerImpl(
           parallel_args,
@@ -190,10 +189,20 @@ DraftModelSpecWorkerImpl::DraftModelSpecWorkerImpl(
           }(),
           worker_type),
       draft_impl_([&] {
+        draft_parallel_args.layerwise_split_size(/*value=*/1);
+        auto& mapping = draft_parallel_args.mapping_data();
+        if (mapping.contains(/*key=*/"attnLayerwiseSplit")) {
+          auto& split = mapping["attnLayerwiseSplit"];
+          split["group_size"] = 1;
+          split["rank"] = 0;
+          split["rankIds"] = std::vector<uint32_t>{
+              static_cast<uint32_t>(draft_parallel_args.rank())};
+        }
         auto prepare_input = [this](ForwardInput& input) {
           ::xllm::prepare_dummy_input(input, *draft_impl_);
 #if defined(USE_NPU)
-          prepare_draft_padding(input.input_params);
+          prepare_draft_padding(input.input_params,
+                                !draft_impl_->options().enable_graph());
 #endif
         };
         return std::make_unique<
@@ -292,12 +301,10 @@ DraftModelSpecWorkerImpl::estimate_kv_cache_capacity() {
   const ModelArgs& draft_model_args = draft_impl_->context_.get_model_args();
   KVCacheEstimateOptions target_estimate_options =
       make_kv_cache_estimate_options(
-          impl_->context_, impl_->options(), dtype_, cache_size_in_bytes);
+          impl_->context_, impl_->options(), cache_size_in_bytes);
   const KVCacheEstimateOptions draft_estimate_options =
-      make_kv_cache_estimate_options(draft_impl_->context_,
-                                     draft_impl_->options(),
-                                     dtype_,
-                                     cache_size_in_bytes);
+      make_kv_cache_estimate_options(
+          draft_impl_->context_, draft_impl_->options(), cache_size_in_bytes);
   target_estimate_options.draft_model_args = &draft_model_args;
   target_estimate_options.draft_options = &draft_estimate_options;
 
@@ -378,11 +385,6 @@ void DraftModelSpecWorkerImpl::finalize_hierarchy_kv_transfers() {
   }
 }
 
-EmbeddingCache::Retention DraftModelSpecWorkerImpl::embedding_retention()
-    const {
-  return EmbeddingCache::Retention::TOKENS_ONLY;
-}
-
 void DraftModelSpecWorkerImpl::allocate_draft_kv_cache(
     const KVCacheShape& shape,
     const std::shared_ptr<KVTransfer>& transfer) {
@@ -431,8 +433,7 @@ void DraftModelSpecWorkerImpl::finish_kv_cache_allocation(int64_t blocks) {
   }
 
   finalize_hierarchy_kv_transfers();
-  embedding_cache_ =
-      std::make_unique<EmbeddingCache>(blocks, embedding_retention());
+  embedding_cache_ = std::make_unique<EmbeddingCache>(blocks);
 }
 
 bool DraftModelSpecWorkerImpl::allocate_pools(
@@ -535,7 +536,7 @@ void DraftModelSpecWorkerImpl::maybe_broadcast_spec_tokens(
     torch::Tensor& tokens,
     SamplingMode sampling_mode) const {
   if (use_orthogonal_cp_consensus() ||
-      (context_.get_optimization_config().enable_spec_token_broadcast &&
+      ((Platform::is_npu() || Platform::is_mlu()) &&
        sampling_mode != SamplingMode::GREEDY)) {
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
     broadcast_spec_tokens(tokens);
@@ -559,29 +560,25 @@ void DraftModelSpecWorkerImpl::prepare_verify_token_ids(
   validate_input.runtime.device_tensors_ready = true;
 }
 
-std::optional<ForwardOutput> DraftModelSpecWorkerImpl::step_no_sync(
-    WorkerImpl& worker,
-    const ForwardInput& input,
-    ForwardInput& processed_input,
-    Stream* prepare_stream,
-    WorkerImpl::ForwardCompletion completion) {
-  Stream& compute_stream = *compute_stream_;
-  Stream& input_stream = prepare_stream ? *prepare_stream : compute_stream;
-  worker.prepare_work_before_execute(
-      input, processed_input, &input_stream, &input_stream != &compute_stream);
-  if (&worker == draft_impl_.get() &&
-      processed_input.input_params.parallel.layer_wise_load_synchronizer) {
-    worker.set_hierarchy_layer_synchronizer(processed_input.input_params);
-  }
-  return worker.execute_no_sync_on_stream(
-      processed_input, compute_stream, completion);
-}
-
 std::optional<ForwardOutput> DraftModelSpecWorkerImpl::run_draft_forward(
     const ForwardInput& input,
     ForwardInput& draft_forward_input,
     Stream* prepare_stream) {
-  return step_no_sync(*draft_impl_, input, draft_forward_input, prepare_stream);
+  Stream* input_stream =
+      prepare_stream ? prepare_stream : compute_stream_.get();
+  draft_impl_->prepare_work_before_execute(
+      input,
+      draft_forward_input,
+      input_stream,
+      input_stream != compute_stream_.get());
+  auto& params = draft_forward_input.input_params;
+  if (params.parallel.layer_wise_load_synchronizer) {
+    draft_impl_->set_hierarchy_layer_synchronizer(params);
+  }
+  return draft_impl_->execute_no_sync_on_stream(
+      draft_forward_input,
+      *compute_stream_,
+      /*completion=*/ForwardCompletion::CALLER_RETAINS_INPUT);
 }
 
 ForwardOutput DraftModelSpecWorkerImpl::run_target_forward(
@@ -589,50 +586,56 @@ ForwardOutput DraftModelSpecWorkerImpl::run_target_forward(
     ForwardInput& target_forward_input,
     Stream* prepare_stream) {
   auto output =
-      step_no_sync(*impl_, validate_input, target_forward_input, prepare_stream)
+      step_target_async(validate_input, target_forward_input, prepare_stream)
           .value();
   auto& embeddings = output.sample_output.embeddings;
   if (embeddings.defined()) {
     const int64_t num_verify_tokens = options_.num_speculative_tokens() + 1;
-    embeddings = embeddings.view(
-        {validate_input.sampling_params.num_sample_seqs() / num_verify_tokens,
-         num_verify_tokens,
-         embeddings.size(/*dim=*/-1)});
+    embeddings =
+        embeddings.view({-1, num_verify_tokens, embeddings.size(/*dim=*/-1)});
   }
   return output;
 }
 
-std::vector<int32_t> DraftModelSpecWorkerImpl::read_accepted_prefix_lengths(
-    const ModelParams& params) const {
-  const auto& embedding = params.embedding;
-  if (embedding_cache_ && !embedding.embedding_ids.empty()) {
-    return embedding_cache_->read_accepted_prefix_lengths(
-        embedding.embedding_ids, embedding.request_ids);
+ForwardOutput DraftModelSpecWorkerImpl::run_target_prefill(
+    const ForwardInput& input,
+    ForwardInput& processed_input,
+    ForwardCompletion completion) {
+  AUTO_COUNTER(speculative_execution_latency_seconds_target);
+  const auto& embedding = input.input_params.embedding;
+  const auto num_samples = input.sampling_params.num_sample_seqs();
+  if (num_samples > 0) {
+    CHECK_EQ(embedding.embedding_ids.size(), static_cast<size_t>(num_samples));
+    CHECK_EQ(embedding.request_ids.size(), embedding.embedding_ids.size());
   }
-  return std::vector<int32_t>(params.meta.num_sequences, /*value=*/1);
+  auto output = step_target_async(
+                    input, processed_input, prepare_stream_.get(), completion)
+                    .value();
+  if (num_samples > 0) {
+    CHECK(output.sample_output.next_tokens.sizes().equals({num_samples}))
+        << "prefill requires one target token per sampled row";
+  }
+  return output;
 }
 
-void DraftModelSpecWorkerImpl::write_target_prefill_context(
-    const ForwardInput& input,
+Slice<int64_t> DraftModelSpecWorkerImpl::prepare_target_prefill_output(
     ForwardOutput& output) {
-  c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
   auto& sample = output.sample_output;
-  if (!output.next_tokens_host.defined()) {
-    CHECK(sample.next_tokens.defined() && sample.next_tokens.dim() == 1)
-        << "prefill target tokens must be a 1D tensor";
-    output.next_tokens_host =
-        to_cpu_contiguous(sample.next_tokens, /*dtype=*/torch::kInt64);
-  }
-  const torch::Tensor& sample_hidden_states = sample.selected_embeddings;
-  embedding_cache_->write_prefill_target_context(
-      input.input_params.embedding.embedding_ids,
-      input.input_params.embedding.request_ids,
-      tensor_slice<int64_t>(output.next_tokens_host),
-      sample_hidden_states,
-      input.sampling_params.logits_indices(),
-      input.host_positions());
-  sample.embeddings = sample_hidden_states.detach();
+  output.next_tokens_host =
+      to_cpu_contiguous(sample.next_tokens, /*dtype=*/torch::kInt64);
+  sample.embeddings = sample.selected_embeddings.detach();
   sample.selected_embeddings = torch::Tensor();
+  return tensor_slice<int64_t>(output.next_tokens_host);
+}
+
+void DraftModelSpecWorkerImpl::validate_decode_input(
+    const ForwardInput& input) const {
+  const auto& params = input.input_params;
+  const auto& embedding = params.embedding;
+  CHECK_EQ(embedding.embedding_ids.size(),
+           static_cast<size_t>(params.meta.num_sequences));
+  CHECK_EQ(embedding.request_ids.size(), embedding.embedding_ids.size());
+  CHECK_GE(input.token_ids_host.numel(), params.meta.num_sequences);
 }
 
 void DraftModelSpecWorkerImpl::update_decode_step_input(

@@ -17,7 +17,26 @@ limitations under the License.
 
 #include <algorithm>
 
+#include "core/framework/config/speculative_config.h"
+#include "core/framework/model/model_args.h"
+
 namespace xllm::npu {
+
+std::optional<std::string> kv_capacity_mode(const ModelArgs& args,
+                                            std::string_view algorithm) {
+  if (!SpeculativeConfig::is_mtp_algorithm(algorithm) ||
+      args.n_routed_experts() != 0) {
+    return std::nullopt;
+  }
+  const auto& type = args.model_type();
+  if (type == "qwen3_5_mtp") {
+    return "fixed_device";
+  }
+  if (type == "qwen3_5" || type == "qwen3_5_text") {
+    return args.supports_multimodal() ? "host" : "device";
+  }
+  return std::nullopt;
+}
 
 bool is_acl_graph_decode_capture_allowed(uint32_t batch_size,
                                          uint32_t max_batch_size,

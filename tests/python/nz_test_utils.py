@@ -25,6 +25,7 @@ import torch_npu
 
 from scripts.logger import logger
 from xllm import xllm_export  # noqa: F401
+from xllm.python import initialize_runtime
 from xllm.python.distributed.all_gather_nz_bytes import ACL_FORMAT_FRACTAL_NZ
 
 ACL_FORMAT_ND = int(torch_npu.Format.ND)
@@ -74,6 +75,7 @@ def init_hccl(timeout_s: int = 180) -> tuple[int, int, int]:
     world = int(os.environ["WORLD_SIZE"])
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.npu.set_device(local_rank)
+    initialize_runtime()
     torch.npu.config.allow_internal_format = True
     dist.init_process_group(
         backend="hccl",

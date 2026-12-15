@@ -81,7 +81,8 @@ bool SpeculativeEngineBase<TargetEngine>::init(
       draft_options.model_path(),
       draft_options.backend(),
       build_draft_model_args_adapter(draft_options.speculative_algorithm(),
-                                     draft_options.model_impl()));
+                                     draft_options.model_impl(),
+                                     &model_args_));
   const ModelArgs draft_model_args = draft_loader->model_args();
   draft_options.validate(draft_model_args.model_type());
   const torch::ScalarType draft_dtype = util::parse_dtype(

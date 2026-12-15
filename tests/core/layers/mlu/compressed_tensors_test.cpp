@@ -184,14 +184,9 @@ TEST(CompressedTensorsMluTest, AttentionPreservesBothCheckpointFormats) {
       const std::string prefix =
           (compressed ? "model.language_model.layers." : "model.layers.") +
           std::to_string(layer) + ".self_attn.";
-      OptimizationConfig optimization;
-      optimization.enable_fused_mla_kernel = true;
-      DeepseekV2Attention attention(args,
-                                    quant,
-                                    parallel,
-                                    mlu_options(),
-                                    optimization,
-                                    /*enable_indexer=*/false);
+      DeepseekV2Attention attention(
+          ModelContext(parallel, args, quant, mlu_options()),
+          /*enable_indexer=*/false);
       const auto weights = attention_weights(args, compressed);
       // Load scale/smooth separately from weights, as safetensors shards can.
       Weights tensors;
@@ -285,12 +280,10 @@ TEST(CompressedTensorsMluDeathTest, AttentionRejectsIncompleteCheckpoint) {
     for (const std::string& missing :
          {compressed ? "q_a_proj.weight_scale" : "q_b_proj.qweight",
           compressed ? "q_a_proj.smooth" : "o_proj.smooth"}) {
-      DeepseekV2Attention attention(args,
-                                    attention_quant(compressed),
-                                    parallel,
-                                    mlu_options(),
-                                    OptimizationConfig(),
-                                    /*enable_indexer=*/false);
+      DeepseekV2Attention attention(
+          ModelContext(
+              parallel, args, attention_quant(compressed), mlu_options()),
+          /*enable_indexer=*/false);
       auto weights = attention_weights(args, compressed);
       weights.erase(missing);
       attention->load_state_dict(

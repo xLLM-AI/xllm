@@ -15,8 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <string_view>
-
 #include "runtime/mtp_worker_impl.h"
 
 namespace xllm {
@@ -28,14 +26,8 @@ class Eagle3WorkerImpl final : public MTPWorkerImpl {
                    const runtime::Options& options,
                    WorkerType worker_type);
 
-  ~Eagle3WorkerImpl() override;
-
   // EAGLE-3 draft input_embedding is num_aux_layers * target_hidden_size
   int64_t get_embedding_placeholder_size() const override;
-
- protected:
-  void check_draft_input_embedding(const torch::Tensor& embedding,
-                                   std::string_view phase) const override;
 };
 
 }  // namespace xllm

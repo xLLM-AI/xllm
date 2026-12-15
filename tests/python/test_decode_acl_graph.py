@@ -41,7 +41,7 @@ def _runner(
     max_batch: int = 8,
     max_model_len: int = 8,
     dp_size: int = 1,
-    num_decode_tokens_per_req: int = 1,
+    num_speculative_tokens: int = 0,
     enable_graph_mode_decode_no_padding: bool = False,
     enable_mega_moe_token_mask: bool = False,
     kv_capacity_mode: Literal["host", "device"] | None = None,
@@ -62,7 +62,7 @@ def _runner(
         max_batch=max_batch,
         max_model_len=max_model_len,
         dp_size=dp_size,
-        num_decode_tokens_per_req=num_decode_tokens_per_req,
+        num_speculative_tokens=num_speculative_tokens,
         enable_graph_mode_decode_no_padding=enable_graph_mode_decode_no_padding,
         enable_mega_moe_token_mask=enable_mega_moe_token_mask,
         kv_capacity_mode=kv_capacity_mode,
@@ -105,7 +105,7 @@ def _capacity_metadata(rows: int, kv_length: int = 1, query_width: int = 1, page
 
 
 def test_fixed_dp_verify_reuses_capture_when_a_rank_becomes_empty() -> None:
-    runner = _runner(max_batch=32, dp_size=2, num_decode_tokens_per_req=6, fixed_dp_graph_layout=True)
+    runner = _runner(max_batch=32, dp_size=2, num_speculative_tokens=5, fixed_dp_graph_layout=True)
     runner.attention_backend.uses_full_kv_graph_tables = True
     entry = AclGraphEntry()
     entry.graph = Mock()
@@ -171,7 +171,7 @@ def test_target_graph_key_is_independent_of_kv_length_with_device_lengths() -> N
 
 
 def test_shared_gdn_verify_admission_uses_bound_model_capability() -> None:
-    runner = _runner(num_decode_tokens_per_req=2)
+    runner = _runner(num_speculative_tokens=1)
     builder = SimpleNamespace(decode_graph_checkpoint_stride=None)
 
     def bind(_caches: list[LayerCache]) -> None:
@@ -188,7 +188,7 @@ def test_shared_gdn_verify_admission_uses_bound_model_capability() -> None:
 
 
 def test_shared_kda_verify_still_requires_role_specific_graph_support() -> None:
-    runner = _runner(num_decode_tokens_per_req=2)
+    runner = _runner(num_speculative_tokens=1)
     runner.attention_backend.shared_kv_layout = object()
 
     assert runner.prepare_execution(torch.arange(4, dtype=torch.int32), _capacity_metadata(4, query_width=2)) is None
@@ -276,7 +276,7 @@ def test_capacity_warmup_bounds_long_synthetic_lengths_without_mutating_source(
 def test_decode_startup_tracks_uniform_query_shapes() -> None:
     runner = _runner(
         max_batch=160,
-        num_decode_tokens_per_req=5,
+        num_speculative_tokens=4,
         enable_graph_mode_decode_no_padding=True,
         kv_capacity_mode="device",
     )
@@ -441,7 +441,7 @@ def test_fixed_draft_graph_uses_host_offsets_without_reading_device_lengths(widt
         torch.device("cpu"),
         max_batch=2 * width,
         max_model_len=16,
-        num_decode_tokens_per_req=width + 1,
+        num_speculative_tokens=width,
     )
     table = torch.tensor([[2, 3], [5, 7]], dtype=torch.int32)
     metadata = _non_causal_metadata(table, width)
@@ -980,7 +980,7 @@ def test_dspark_graph_capacity_failure_preserves_static_inputs() -> None:
 
 def test_non_causal_execute_uses_shared_replay_and_preserves_output_ownership() -> None:
     runner = _non_causal_runner()
-    runner.num_decode_tokens_per_req = 3
+    runner.num_speculative_tokens = 2
     runner._stream = Mock()
     caller = Mock()
     metadata = _non_causal_metadata(torch.tensor([[10, 11, 12]], dtype=torch.int32))
@@ -1347,7 +1347,7 @@ def test_capture_preserves_live_state_until_first_replay(
         device=device,
         max_batch=max(8, 2 * width),
         max_model_len=max(8, 2 * width),
-        num_decode_tokens_per_req=width,
+        num_speculative_tokens=width - 1,
         enable_graph_mode_decode_no_padding=no_padding,
     )
     runner.attention_backend.is_mla = is_mla
@@ -1760,7 +1760,7 @@ def test_mla_speculative_decode_ignores_unused_linear_state_rows(speculative_tok
         max_batch=dp_size * rows,
         max_model_len=32,
         dp_size=dp_size,
-        num_decode_tokens_per_req=rows,
+        num_speculative_tokens=rows - 1,
     )
     runner.bind_layer_caches([LayerCache(torch.zeros(1), torch.zeros(1), index=torch.zeros(1))])
     metadata = _metadata(torch.arange(rows, dtype=torch.int32))

@@ -249,8 +249,6 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   model_config.attr(/*key=*/"pop")(/*key=*/"max_concurrent_prefills_per_dp");
   model_config["dtype"] = options_.dtype().toScalarType();
   model_config["model_path"] = context.get_model_path();
-  model_config["num_decode_tokens_per_req"] =
-      context.num_decode_tokens_per_req();
   model_config["requires_kpool_tail_cache"] =
       uses_compressed_kpool_tail_cache(model_args);
   py::dict parallel_config;
@@ -270,6 +268,8 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   parallel_config["layerwise_split_size"] = layerwise_split_size;
   parallel_config["layerwise_split_rank"] = layerwise_split_rank;
   py::dict constructor_config = model_config.attr(/*key=*/"copy")();
+  constructor_config["num_speculative_tokens"] =
+      context.num_speculative_tokens();
   constructor_config["enable_engram_host_offload"] =
       ModelConfig::get_instance().enable_engram_host_offload();
   constructor_config["enable_dsa_multi_stream"] =

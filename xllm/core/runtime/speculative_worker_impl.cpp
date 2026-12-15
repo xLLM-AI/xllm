@@ -42,11 +42,15 @@ void prepare_dummy_input(ForwardInput& input, const WorkerImpl& worker) {
        parallel.mapping_data().empty())) {
     return;
   }
-  const auto& options = worker.options();
-  const int32_t query_width = SpeculativeConfig::num_decode_tokens_per_req(
-      options.num_speculative_tokens(),
-      options.speculative_algorithm(),
-      options.is_draft_engine());
+  int32_t query_width = context.num_decode_tokens_per_req();
+  const auto& token_counts = params.parallel.dp_global_token_nums;
+  if (token_counts.size() == static_cast<size_t>(parallel.dp_size())) {
+    const auto* dp_group = parallel.dp_local_process_group_;
+    const int32_t dp_rank = dp_group ? dp_group->rank() : 0;
+    if (token_counts[dp_rank] > 0) {
+      query_width = token_counts[dp_rank];
+    }
+  }
   if (query_width == 1 && input.token_ids.defined() &&
       input.token_ids.numel() != 0) {
     return;
@@ -284,6 +288,21 @@ std::optional<ForwardOutput> SpeculativeWorkerImpl::finalize_step_output(
         std::move(output), std::move(*verify_output), json_object_states);
   }
   return output;
+}
+
+std::optional<ForwardOutput> SpeculativeWorkerImpl::step_target_async(
+    const ForwardInput& input,
+    ForwardInput& processed_input,
+    Stream* prepare_stream,
+    ForwardCompletion completion) {
+  Stream* input_stream =
+      prepare_stream ? prepare_stream : compute_stream_.get();
+  impl_->prepare_work_before_execute(input,
+                                     processed_input,
+                                     input_stream,
+                                     input_stream != compute_stream_.get());
+  return impl_->execute_no_sync_on_stream(
+      processed_input, *compute_stream_, completion);
 }
 
 int32_t SpeculativeWorkerImpl::logical_block_size() const {

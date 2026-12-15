@@ -60,6 +60,7 @@ class DSAMetadataBuilderMlu final {
                                   torch::Tensor& out_slots);
 
   static void process_swa_group(const torch::Tensor& raw_bt,
+                                const std::vector<int32_t>& cache_slots,
                                 int32_t block_size,
                                 const std::vector<int32_t>& ctx_lens,
                                 const std::vector<int32_t>& q_lens,

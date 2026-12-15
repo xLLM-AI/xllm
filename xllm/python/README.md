@@ -263,30 +263,7 @@ With `--python_model_path` pointing to the checkout root, a service restart
 picks up Python model and layer edits. Changes to C++ or Python DSL kernels
 compiled into native AOT artifacts require rebuilding those artifacts.
 
-## Decode input layout
-
-`num_speculative_tokens` describes the speculative candidate budget. Workers
-resolve each forward's query rows per request as `num_decode_tokens_per_req`.
-The Python executor receives the target width as `num_decode_tokens_per_req` for
-verification and context KV graph sizing.
-For a candidate budget of `K`, the current producers use:
-
-| Execution role | Query width | Attention semantics | Logits selection |
-| --- | --- | --- | --- |
-| Ordinary decode | 1 | Causal decode | One position per request. |
-| Target verify | K + 1 | Causal verification | All verification positions. |
-| MTP/Eagle draft decode | 1 | Causal decode | One proposal per iteration. |
-| MTP tail repair | Up to 2 | Causal repair | Existing repair selection. |
-| DFlash/DFlash2 draft | K + 1 | Non-causal block | Last K query positions. |
-| DSpark draft | K | Non-causal block | All K query positions. |
-
-The worker retains responsibility for the execution role and sampling indices.
-
-Decode metadata carries one query length, KV length and block-table row per
-request. Query tokens, positions and cache write slots stay packed in token order.
-The attention backend uses the query lengths to map tokens to their requests.
-
-### Decode graph preparation
+## Decode graph preparation
 
 `DecodeAclGraphRunner` derives the uniform width from the request count and
 validates host query boundaries before capture or replay. It pads to whole

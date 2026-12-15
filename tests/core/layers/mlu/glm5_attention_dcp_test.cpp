@@ -442,14 +442,11 @@ void run_attention(int32_t rank,
   ParallelArgs sharded = base;
   sharded.kv_split_size() = kRanks;
   sharded.dcp_group_ = group.get();
-  OptimizationConfig optimization;
-  optimization.enable_fused_mla_kernel = true;
-  optimization.enable_fused_indexer_qk = true;
   StateDict weights = make_weights(config.args, options);
-  DeepseekV2Attention reference(
-      config.args, config.quant, base, options, optimization, !sparse);
-  DeepseekV2Attention actual(
-      config.args, config.quant, sharded, options, optimization, !sparse);
+  ModelContext base_context(base, config.args, config.quant, options);
+  ModelContext sharded_context(sharded, config.args, config.quant, options);
+  DeepseekV2Attention reference(base_context, !sparse);
+  DeepseekV2Attention actual(sharded_context, !sparse);
   reference->load_state_dict(weights);
   actual->load_state_dict(weights);
   reference->verify_loaded_weights();
@@ -483,10 +480,8 @@ void run_attention(int32_t rank,
     batch.check_topk(*dcp_transfer.output());
   }
   if (shared) {
-    DeepseekV2Attention ref_shared(
-        config.args, config.quant, base, options, optimization, false);
-    DeepseekV2Attention dcp_shared(
-        config.args, config.quant, sharded, options, optimization, false);
+    DeepseekV2Attention ref_shared(base_context, false);
+    DeepseekV2Attention dcp_shared(sharded_context, false);
     ref_shared->load_state_dict(weights);
     dcp_shared->load_state_dict(weights);
     DsaTopkTransfer ref_reuse = DsaTopkTransfer::reuse(*ref_transfer.output());

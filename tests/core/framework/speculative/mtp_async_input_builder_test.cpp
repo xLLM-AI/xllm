@@ -20,14 +20,11 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <cstdlib>
-#include <filesystem>
 #include <memory>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "core/framework/model/model_params.h"
-#include "core/kernels/xllm_torch_ops.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/runtime/py_attention_metadata.h"
 
@@ -36,91 +33,56 @@ namespace py = pybind11;
 namespace xllm {
 namespace {
 
-void prepend_python_model_path() {
-  std::filesystem::path repo_root(__FILE__);
-  for (int32_t depth = 0; depth < 5; ++depth) {
-    repo_root = repo_root.parent_path();
+class MtpAsyncInputBuilderTest : public ::testing::Test {
+ protected:
+  static void SetUpTestSuite() {
+    if (!Py_IsInitialized()) {
+      setenv(/*name=*/"TORCH_DEVICE_BACKEND_AUTOLOAD",
+             /*value=*/"0",
+             /*overwrite=*/1);
+      Py_InitializeEx(/*initsigs=*/0);
+    }
+    py::gil_scoped_acquire gil;
+    py::module_::import(/*name=*/"torch");
+    py::module_ main_module = py::module_::import(/*name=*/"__main__");
+    if (!py::hasattr(main_module, /*name=*/"AttentionMetadataView")) {
+      register_attention_metadata_views(main_module);
+    }
   }
-  py::list sys_path = py::module_::import("sys").attr("path");
-  sys_path.attr("insert")(0, repo_root.string());
-}
+};
 
-TEST(MtpAsyncInputBuilderTest, PybindViewOwnsGlobalDpKvMaxSequenceLengths) {
-  ensure_xllm_torch_ops_registered();
-  if (!Py_IsInitialized()) {
-    setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0", 1);
-    Py_InitializeEx(0);
-  }
+TEST_F(MtpAsyncInputBuilderTest, PybindViewOwnsGlobalDpKvMaxSequenceLengths) {
   py::gil_scoped_acquire gil;
-  prepend_python_model_path();
-  py::module_::import("xllm.python._npu_bootstrap");
-  py::module_::import("xllm.python").attr("initialize_runtime")();
-  py::module_ main_module = py::module_::import("__main__");
-  if (!py::hasattr(main_module, "AttentionMetadataView")) {
-    register_attention_metadata_views(main_module);
-  }
-
   auto metadata = std::make_shared<layer::AttentionMetadata>();
   metadata->kv_seq_lens_vec = {1};
   metadata->max_seq_len = 1;
 
-  const std::vector<std::vector<int32_t>> histories = {{32769, 0}, {0, 32769}};
-  for (const std::vector<int32_t>& expected : histories) {
-    py::object py_metadata;
-    {
-      ModelParams storage;
-      ModelParams& params = storage;
-      params.parallel.dp_global_token_nums = {expected[0] == 0 ? 0 : 1,
-                                              expected[1] == 0 ? 0 : 1};
-      params.parallel.dp_global_kv_max_seq_lens = expected;
-      py_metadata = py::cast(PyAttentionMetadataView(metadata, params));
-      EXPECT_EQ(py_metadata.attr("raw_dp_execution_token_counts")
-                    .cast<std::vector<int32_t>>(),
-                params.parallel.dp_global_token_nums);
-      EXPECT_EQ(py_metadata.attr("dp_global_kv_max_seq_lens")
-                    .cast<std::vector<int32_t>>(),
-                expected);
-
-      params.parallel.dp_global_kv_max_seq_lens = {7, 9};
-      EXPECT_EQ(py_metadata.attr("dp_global_kv_max_seq_lens")
-                    .cast<std::vector<int32_t>>(),
-                expected);
-    }
-
-    EXPECT_EQ(py_metadata.attr("dp_global_kv_max_seq_lens")
+  const std::vector<int32_t> expected{0, 32769};
+  py::object py_metadata;
+  {
+    ModelParams params;
+    params.parallel.dp_global_token_nums = {0, 1};
+    params.parallel.dp_global_kv_max_seq_lens = expected;
+    py_metadata = py::cast(PyAttentionMetadataView(metadata, params));
+    EXPECT_EQ(py_metadata.attr(/*key=*/"raw_dp_execution_token_counts")
                   .cast<std::vector<int32_t>>(),
-              expected);
-    py::list lengths = py_metadata.attr("dp_global_kv_max_seq_lens");
-    lengths[0] = py::int_(123);
-    EXPECT_EQ(py_metadata.attr("dp_global_kv_max_seq_lens")
-                  .cast<std::vector<int32_t>>(),
-              expected);
-    EXPECT_THROW(
-        py::setattr(py_metadata, "dp_global_kv_max_seq_lens", py::none()),
-        py::error_already_set);
+              params.parallel.dp_global_token_nums);
+    params.parallel.dp_global_kv_max_seq_lens = {7, 9};
   }
+
+  py::list lengths = py_metadata.attr(/*key=*/"dp_global_kv_max_seq_lens");
+  lengths[0] = py::int_(/*value=*/123);
+  EXPECT_EQ(py_metadata.attr(/*key=*/"dp_global_kv_max_seq_lens")
+                .cast<std::vector<int32_t>>(),
+            expected);
 }
 
-TEST(MtpAsyncInputBuilderTest, PybindViewExposesLinearStateReadAndWriteSlots) {
-  ensure_xllm_torch_ops_registered();
-  if (!Py_IsInitialized()) {
-    setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0", 1);
-    Py_InitializeEx(0);
-  }
+TEST_F(MtpAsyncInputBuilderTest,
+       PybindViewExposesLinearStateReadAndWriteSlots) {
   py::gil_scoped_acquire gil;
-  prepend_python_model_path();
-  py::module_::import("xllm.python._npu_bootstrap");
-  py::module_::import("xllm.python").attr("initialize_runtime")();
-  py::module_ main_module = py::module_::import("__main__");
-  if (!py::hasattr(main_module, "AttentionMetadataView")) {
-    register_attention_metadata_views(main_module);
-  }
-
   auto metadata = std::make_shared<layer::AttentionMetadata>();
-  metadata->use_ragged_kv_ = true;
 
-  ModelParams params_owner;
-  ModelParams& params = params_owner;
+  ModelParams params;
   params.embedding.linear_state_ids = {3, 7};
   params.embedding.linear_state_indices = torch::tensor({3, 7}, torch::kInt);
   params.embedding.linear_state_read_ids = {2, 6};
@@ -135,23 +97,9 @@ TEST(MtpAsyncInputBuilderTest, PybindViewExposesLinearStateReadAndWriteSlots) {
       torch::tensor({2, 6}, torch::kInt)));
 }
 
-TEST(MtpAsyncInputBuilderTest, PybindViewsPreserveGraphMetadataStorage) {
-  ensure_xllm_torch_ops_registered();
-  if (!Py_IsInitialized()) {
-    setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0", 1);
-    Py_InitializeEx(0);
-  }
+TEST_F(MtpAsyncInputBuilderTest, PybindViewsPreserveGraphMetadataStorage) {
   py::gil_scoped_acquire gil;
-  prepend_python_model_path();
-  py::module_::import("xllm.python._npu_bootstrap");
-  py::module_::import("xllm.python").attr("initialize_runtime")();
-  py::module_ main_module = py::module_::import("__main__");
-  if (!py::hasattr(main_module, "AttentionMetadataView")) {
-    register_attention_metadata_views(main_module);
-  }
-
-  ModelParams params_owner;
-  ModelParams& params = params_owner;
+  ModelParams params;
   params.meta.num_sequences = 6;
   params.parallel.dp_global_token_nums = {6, 0};
   params.parallel = params.parallel.to(torch::Device(torch::kCPU));

@@ -723,19 +723,19 @@ class TestDecodeAclGraphSpeculativeMetadata:
 
     @pytest.mark.parametrize("task_updates", [False, True])
     @pytest.mark.parametrize(
-        ("num_decode_tokens_per_req", "with_embedding", "with_topk"),
-        [(1, False, False), (4, False, False), (1, True, False), (1, False, True)],
+        ("num_speculative_tokens", "with_embedding", "with_topk"),
+        [(0, False, False), (3, False, False), (0, True, False), (0, False, True)],
         ids=["ordinary", "speculative", "repair", "shared-topk"],
     )
     def test_replay_output_ownership_and_stream_ordering(
         self,
         task_updates: bool,
-        num_decode_tokens_per_req: int,
+        num_speculative_tokens: int,
         with_embedding: bool,
         with_topk: bool,
     ) -> None:
         runner = self._runner()
-        runner.num_decode_tokens_per_req = num_decode_tokens_per_req
+        runner.num_speculative_tokens = num_speculative_tokens
         prepare_replay = MagicMock()
         runner.attention_backend.prepare_graph_replay = prepare_replay
         batch_size = 3
@@ -782,7 +782,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
             output = runner.execute(tokens, tokens, metadata, embedding, topk, preparation=preparation)
 
         assert output.shape == (batch_size, 3)
-        detached = num_decode_tokens_per_req > 1 or with_embedding or with_topk
+        detached = num_speculative_tokens > 0 or with_embedding or with_topk
         assert (output.data_ptr() != static_output.data_ptr()) == detached
         expected = output.clone()
         static_output.add_(100)
@@ -990,15 +990,12 @@ def test_cp_mtp_decode_acl_replays_persistent_rows_and_detaches_outputs() -> Non
 
     device = torch.device("npu:0")
     runner = DecodeAclGraphRunner(
-        _GraphModel(), _GraphBackend(), device, max_batch=4, max_model_len=16, num_decode_tokens_per_req=4
+        _GraphModel(), _GraphBackend(), device, max_batch=4, max_model_len=16, num_speculative_tokens=3
     )
     bindings: dict[tuple, tuple[int, ...]] = {}
     retained: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
-    # Verify K+1 rows, repair two rows, then draft one row; repeat after a page
-    # boundary and a new request reuses the same graph buckets. No per-replay
-    # CPU synchronization is inserted between these invocations.
     for cycle in range(3):
-        for phase, rows in enumerate((4, 2, 1)):
+        for phase, rows in enumerate((4, 4, 1)):
             lengths = [cycle * 4 + 3 + row for row in range(rows)]
             metadata = _mtp_graph_metadata(lengths, device)
             tokens_cpu = torch.arange(rows, dtype=torch.int32) + cycle * 10 + phase + 1
@@ -1430,11 +1427,11 @@ def test_qwen_mtp_capacity_buckets_keep_vlm_on_host_lengths(
                     "max_seqs_per_batch": 2,
                     "model_type": "qwen3_5",
                     "kv_capacity_mode": "host" if backend == "vlm" else "device",
-                    "num_decode_tokens_per_req": 4,
                     "enable_graph": True,
                     "max_position_embeddings": 512,
                 }
             ),
+            num_decode_tokens_per_req=4,
         )
     runner = executor.decode_graph_runner
     assert isinstance(runner, DecodeAclGraphRunner)
@@ -1507,9 +1504,9 @@ def test_acl_graph_capacity_preserves_complete_decode_requests(
             *split_parallel_config(
                 {
                     "max_seqs_per_batch": 5,
+                    "num_speculative_tokens": 3,
                     "acl_graph_decode_batch_size_limit": 4,
                     "dp_size": dp_size,
-                    "num_decode_tokens_per_req": 4,
                     "enable_graph": True,
                     "max_position_embeddings": 128,
                 }
@@ -1526,7 +1523,7 @@ def test_context_kv_eager_fallback_keeps_cache_and_synchronizer(
     _mock_platform: MagicMock, layer_synchronized: bool
 ) -> None:
     config = {
-        "num_decode_tokens_per_req": 3,
+        "num_speculative_tokens": 2,
         "enable_graph": True,
         "max_position_embeddings": 128,
     }
@@ -1574,8 +1571,7 @@ def test_eager_runner_skips_cp_for_empty_rank() -> None:
 @pytest.mark.parametrize("query_width", [2, 3])
 def test_block_diffusion_draft_replays_acl_graph(query_width: int) -> None:
     config = {
-        "num_decode_tokens_per_req": 3,
-        "decode_batch_width": query_width,
+        "num_speculative_tokens": 2,
         "max_position_embeddings": 128,
         "enable_graph": True,
     }
@@ -1586,7 +1582,11 @@ def test_block_diffusion_draft_replays_acl_graph(query_width: int) -> None:
             "xllm.python.model_executor.executor._create_attention_backend", return_value=_PagedStubAttentionBackend()
         ),
     ):
-        executor = ModelExecutor(_FakeModel(), *split_parallel_config({**config, "max_seqs_per_batch": 2}))
+        executor = ModelExecutor(
+            _FakeModel(),
+            *split_parallel_config({**config, "max_seqs_per_batch": 2}),
+            num_decode_tokens_per_req=query_width,
+        )
     runner = executor.decode_graph_runner
     assert isinstance(runner, DecodeAclGraphRunner)
     cache = torch.empty(2, 4, 2, 64)
@@ -1610,7 +1610,5 @@ def test_block_diffusion_draft_replays_acl_graph(query_width: int) -> None:
         patch.object(executor.eager_runner, "execute") as eager,
     ):
         assert executor.execute(tokens, tokens, metadata) is expected
-    preparation = warmup.call_args.kwargs["preparation"]
-    assert preparation.page_capacity > 0
-    assert replay.call_args.kwargs["preparation"] is preparation
+    assert replay.call_args.kwargs["preparation"] is warmup.call_args.kwargs["preparation"]
     eager.assert_not_called()

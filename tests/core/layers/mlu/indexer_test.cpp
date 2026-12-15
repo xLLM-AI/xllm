@@ -354,7 +354,7 @@ class IndexerTest : public ::testing::Test {
                                 0.01f);
   }
 
-  Indexer create_indexer(TestInputs& inputs, bool enable_fused_qk) {
+  Indexer create_indexer(TestInputs& inputs) {
     StateDict state_dict(inputs.weights);
     QuantArgs quant_args;
     Indexer indexer = Indexer(IndexerImpl(test_config_.dim,
@@ -363,7 +363,6 @@ class IndexerTest : public ::testing::Test {
                                           test_config_.qk_rope_head_dim,
                                           test_config_.index_topk,
                                           test_config_.q_lora_rank,
-                                          enable_fused_qk,
                                           rotary_emb_,
                                           quant_args,
                                           parallel_args_,
@@ -394,7 +393,7 @@ class IndexerTest : public ::testing::Test {
     selector_metadata.max_seq_len = test_config_.index_topk;
     selector_metadata.total_kv_len = 0;
 
-    Indexer indexer = create_indexer(inputs, /*enable_fused_qk=*/true);
+    Indexer indexer = create_indexer(inputs);
     const DcpIndexerLocalCandidates candidates =
         indexer->forward_dcp_local_prefill(inputs.x,
                                            inputs.q_norm,
@@ -423,17 +422,16 @@ class IndexerTest : public ::testing::Test {
                     .item<bool>());
   }
 
-  std::tuple<torch::Tensor, torch::Tensor> run_indexer(TestInputs& inputs,
-                                                       bool is_prefill,
-                                                       bool enable_fused_qk) {
-    Indexer indexer = create_indexer(inputs, enable_fused_qk);
-    return indexer->forward(inputs.x,
-                            inputs.q_norm,
-                            inputs.positions,
-                            inputs.k_cache,
-                            inputs.metadata,
-                            is_prefill,
-                            inputs.k_cache_scale);
+  std::tuple<torch::Tensor, torch::Tensor> run_indexer(TestInputs& inputs) {
+    Indexer indexer = create_indexer(inputs);
+    return indexer->forward(
+        inputs.x,
+        inputs.q_norm,
+        inputs.positions,
+        inputs.k_cache,
+        inputs.metadata,
+        inputs.metadata.is_prefill() || inputs.metadata.is_chunked_prefill(),
+        inputs.k_cache_scale);
   }
 
   void expect_select_output(const torch::Tensor& block_tables,
@@ -505,11 +503,9 @@ TEST_F(IndexerTest, PrefillBatch) {
   int64_t batch_size = 2;
   int64_t max_query_len = 4096;
   const bool is_prefill = true;
-  const bool enable_fused_qk = false;
   int64_t num_tokens = batch_size * max_query_len;
   TestInputs inputs = create_inputs(batch_size, max_query_len, is_prefill);
-  auto [new_block_tables, new_context_lens] =
-      run_indexer(inputs, is_prefill, enable_fused_qk);
+  auto [new_block_tables, new_context_lens] = run_indexer(inputs);
 
   EXPECT_EQ(new_block_tables.sizes().size(), 2)
       << "new_block_tables should be 2D tensor";
@@ -533,11 +529,9 @@ TEST_F(IndexerTest, ChunkedPrefillBatch) {
   int64_t num_new_tokens = batch_size * current_len;
   const bool is_prefill = true;
   const bool is_chunked = true;
-  const bool enable_fused_qk = false;
   TestInputs inputs = create_inputs(
       batch_size, current_len, is_prefill, is_chunked, history_len);
-  auto [new_block_tables, new_context_lens] =
-      run_indexer(inputs, is_prefill, enable_fused_qk);
+  auto [new_block_tables, new_context_lens] = run_indexer(inputs);
 
   // Validations
   // Shape Verification
@@ -682,7 +676,7 @@ class DcpIndexerScoreTest : public IndexerTest {
     inputs.weights.at("weights_proj.weight").zero_();
     inputs.weights.at("weights_proj.weight").index_put_({0, 0}, 1);
     inputs.weights.at("weights_proj.weight").index_put_({1, 0}, -2);
-    Indexer indexer = create_indexer(inputs, /*enable_fused_qk=*/true);
+    Indexer indexer = create_indexer(inputs);
     IndexerCPPreOut reference = indexer->cp_pre(
         inputs.x, inputs.q_norm, inputs.positions, inputs.metadata);
     if (quantized_cache) {
@@ -773,7 +767,7 @@ TEST_F(DcpIndexerScoreTest, CpCandidatesPreserveGlobalTopk) {
     const KVShardLayout layout(
         /*physical_block_size=*/1, /*dcp_size=*/2, rank);
     TestInputs inputs;
-    Indexer indexer = create_indexer(inputs, /*enable_fused_qk=*/true);
+    Indexer indexer = create_indexer(inputs);
     const int32_t ctx_len = 1025 - rank;
     torch::Tensor keys = torch::zeros({ctx_len, 1, 1, 128}, options_);
     keys.select(/*dim=*/3, /*index=*/0).fill_(20);
@@ -818,7 +812,7 @@ TEST_F(DcpIndexerScoreTest, GenericCpPreservesInt8Scales) {
   const KVShardLayout layout(
       /*physical_block_size=*/1, /*dcp_size=*/2, /*dcp_rank=*/0);
   TestInputs empty_inputs;
-  Indexer indexer = create_indexer(empty_inputs, /*enable_fused_qk=*/true);
+  Indexer indexer = create_indexer(empty_inputs);
   for (const bool quantized_query : {false, true}) {
     SCOPED_TRACE(quantized_query);
     IndexerCPPreOut pre_out;
@@ -897,68 +891,11 @@ TEST_F(DcpIndexerScoreTest, GenericChunkedPrefillPreservesInt8Scales) {
                       /*quantized_cache=*/true);
 }
 
-TEST_F(IndexerTest, CompareFusedVsNonFusedDecode) {
-  LOG(INFO) << "Testing Decode";
-  TestInputs inputs = create_inputs(128, 1, false);
-
-  auto [base_block_tables, base_context_lens] =
-      run_indexer(inputs, false, false);
-  auto [fused_block_tables, fused_context_lens] =
-      run_indexer(inputs, false, true);
-
-  auto fused_block_tables_slice = fused_block_tables.slice(1, 0, 1);
-  auto base_block_tables_slice = base_block_tables.slice(1, 0, 1);
-  test::verify_tensor_close(fused_context_lens.to(torch::kFloat32),
-                            base_context_lens.to(torch::kFloat32));
-  test::verify_tensor_close(fused_block_tables_slice.to(torch::kFloat32),
-                            base_block_tables_slice.to(torch::kFloat32));
-}
-
-TEST_F(IndexerTest, CompareFusedVsNonFusedMultipleRuns) {
-  LOG(INFO) << "Testing with multiple random seeds";
-
-  Device device(options_.device());
-  for (int i = 0; i < 3; ++i) {
-    LOG(INFO) << "Random seed iteration: " << i;
-    device.set_seed(i * 100);
-    TestInputs inputs = create_inputs(128, 1, false);
-
-    auto [base_block_tables, base_context_lens] =
-        run_indexer(inputs, false, false);
-    auto [fused_block_tables, fused_context_lens] =
-        run_indexer(inputs, false, true);
-
-    auto fused_block_tables_slice = fused_block_tables.slice(1, 0, 1);
-    auto base_block_tables_slice = base_block_tables.slice(1, 0, 1);
-    test::verify_tensor_close(fused_context_lens.to(torch::kFloat32),
-                              base_context_lens.to(torch::kFloat32));
-    test::verify_tensor_close(fused_block_tables_slice.to(torch::kFloat32),
-                              base_block_tables_slice.to(torch::kFloat32));
-  }
-}
-
-TEST_F(IndexerTest, CompareFusedVsNonFusedEdgeCaseSmall) {
-  LOG(INFO) << "Testing Edge Case (Very Small Input)";
-  TestInputs inputs = create_inputs(16, 1, false);
-
-  auto [base_block_tables, base_context_lens] =
-      run_indexer(inputs, false, false);
-  auto [fused_block_tables, fused_context_lens] =
-      run_indexer(inputs, false, true);
-
-  auto fused_block_tables_slice = fused_block_tables.slice(1, 0, 1);
-  auto base_block_tables_slice = base_block_tables.slice(1, 0, 1);
-  test::verify_tensor_close(fused_context_lens.to(torch::kFloat32),
-                            base_context_lens.to(torch::kFloat32));
-  test::verify_tensor_close(fused_block_tables_slice.to(torch::kFloat32),
-                            base_block_tables_slice.to(torch::kFloat32));
-}
-
 TEST_F(IndexerTest, DefaultRopeDecodePath) {
   LOG(INFO) << "Testing default rope decode path";
   TestInputs inputs = create_inputs(32, 1, false, false, 0, true);
 
-  auto [block_tables, context_lens] = run_indexer(inputs, false, false);
+  auto [block_tables, context_lens] = run_indexer(inputs);
 
   EXPECT_EQ(block_tables.dim(), 2);
   EXPECT_EQ(block_tables.size(0), 32);
@@ -973,8 +910,7 @@ TEST_F(IndexerTest, Int8NormalPrefillWritesCacheScaleAndSelectsBlocks) {
   TestInputs inputs =
       create_quantized_inputs(kBatchSize, kQueryLen, /*is_prefill=*/true);
 
-  auto [block_tables, context_lens] =
-      run_indexer(inputs, /*is_prefill=*/true, /*enable_fused_qk=*/true);
+  auto [block_tables, context_lens] = run_indexer(inputs);
 
   expect_select_output(block_tables, context_lens, kBatchSize * kQueryLen);
   expect_quantized_cache_updated(inputs);
@@ -995,8 +931,7 @@ TEST_F(IndexerTest, Int8ChunkedPrefillSelectsAcrossNoncontiguousPages) {
                               /*use_noncontiguous_blocks=*/true);
   fill_quantized_cache(inputs);
 
-  auto [block_tables, context_lens] =
-      run_indexer(inputs, /*is_prefill=*/true, /*enable_fused_qk=*/true);
+  auto [block_tables, context_lens] = run_indexer(inputs);
 
   expect_select_output(block_tables, context_lens, kBatchSize * kQueryLen);
   expect_quantized_cache_updated(inputs);
@@ -1007,8 +942,7 @@ TEST_F(IndexerTest, Int8DecodeWritesCacheScaleAndSelectsBlocks) {
   TestInputs inputs = create_quantized_inputs(
       kBatchSize, /*max_query_len=*/1, /*is_prefill=*/false);
 
-  auto [block_tables, context_lens] =
-      run_indexer(inputs, /*is_prefill=*/false, /*enable_fused_qk=*/true);
+  auto [block_tables, context_lens] = run_indexer(inputs);
 
   expect_select_output(block_tables, context_lens, kBatchSize);
   expect_quantized_cache_updated(inputs);
@@ -1018,7 +952,7 @@ TEST_F(IndexerTest, Int8CpPrefillWritesCacheScaleAndSelectsBlocks) {
   constexpr int64_t kTokenNum = 128;
   TestInputs inputs = create_quantized_inputs(
       /*batch_size=*/1, kTokenNum, /*is_prefill=*/true);
-  Indexer indexer = create_indexer(inputs, /*enable_fused_qk=*/true);
+  Indexer indexer = create_indexer(inputs);
   v32_cp::DeepseekV32CPContext cp_ctx =
       make_single_rank_cp_context(inputs, kTokenNum);
 
@@ -1057,12 +991,9 @@ TEST_F(IndexerTest, Int8CpChunkedPrefillMatchesSingleRankNormalPath) {
   cp_inputs.k_cache = normal_inputs.k_cache.clone();
   cp_inputs.k_cache_scale = normal_inputs.k_cache_scale->clone();
 
-  auto [normal_block_tables, normal_context_lens] =
-      run_indexer(normal_inputs,
-                  /*is_prefill=*/true,
-                  /*enable_fused_qk=*/true);
+  auto [normal_block_tables, normal_context_lens] = run_indexer(normal_inputs);
 
-  Indexer indexer = create_indexer(cp_inputs, /*enable_fused_qk=*/true);
+  Indexer indexer = create_indexer(cp_inputs);
   v32_cp::DeepseekV32CPContext cp_ctx =
       make_single_rank_cp_context(cp_inputs, kQueryLen);
   IndexerCPPreOut pre_out = indexer->cp_pre(

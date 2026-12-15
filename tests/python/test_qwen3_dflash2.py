@@ -53,7 +53,7 @@ def _config_dict(**overrides) -> dict:
         "dp_size": 1,
         "dp_rank": 0,
         "dtype": "float32",
-        "num_decode_tokens_per_req": 4,
+        "num_speculative_tokens": 3,
     }
     values.update(overrides)
     return values
@@ -77,45 +77,16 @@ class _StateDict:
 
 
 def test_config_accepts_nested_and_reflected_dflash_geometry() -> None:
+    geometry = {"conv_group_size": 2, "conv_kernel_size": 2, "selector_rank": 2, "selector_top_k": 2}
+    unset = {f"dflash2_{key}": None for key in geometry}
     reflected = _config()
-    nested = _config(
-        dflash2_conv_group_size=None,
-        dflash2_conv_kernel_size=None,
-        dflash2_selector_rank=None,
-        dflash2_selector_top_k=None,
-        dflash_config={
-            "conv_group_size": 2,
-            "conv_kernel_size": 2,
-            "selector_rank": 2,
-            "selector_top_k": 2,
-        },
-    )
-
-    speculators = _config(
-        dflash2_conv_group_size=None,
-        dflash2_conv_kernel_size=None,
-        dflash2_selector_rank=None,
-        dflash2_selector_top_k=None,
-        conv_group_size=2,
-        conv_kernel_size=2,
-        selector_rank=2,
-        selector_top_k=2,
-    )
-
-    assert nested.conv_group_size == reflected.conv_group_size
-    assert nested.conv_kernel_size == reflected.conv_kernel_size
-    assert nested.selector_rank == reflected.selector_rank
-    assert nested.selector_top_k == reflected.selector_top_k
-    assert speculators.conv_group_size == reflected.conv_group_size
-    assert speculators.conv_kernel_size == reflected.conv_kernel_size
-    assert speculators.selector_rank == reflected.selector_rank
-    assert speculators.selector_top_k == reflected.selector_top_k
+    assert _config(**unset, dflash_config=geometry) == reflected
+    assert _config(**unset, **geometry) == reflected
 
 
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
-        ({"num_decode_tokens_per_req": 1}, "geometry values"),
         ({"dflash2_conv_group_size": 3}, "must divide hidden_size"),
         ({"dflash2_selector_top_k": 9}, "must not exceed vocab_size"),
     ],

@@ -288,7 +288,7 @@ def test_dspark_swa_context_graph_preserves_padding_and_matches_eager(
         device,
         max_batch=4,
         max_model_len=128,
-        num_decode_tokens_per_req=4,
+        num_speculative_tokens=3,
     )
     runner.bind_layer_caches(caches)
     assert runner.captures_kv_writes
@@ -2508,7 +2508,7 @@ def test_native_target_graph_refreshes_tables_across_kv_lengths() -> None:
         max_batch=32,
         max_model_len=32767,
         dp_size=4,
-        num_decode_tokens_per_req=6,
+        num_speculative_tokens=5,
         fixed_dp_graph_layout=True,
     )
     inputs = torch.arange(6)

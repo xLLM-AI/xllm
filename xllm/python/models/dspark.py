@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import cast
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
@@ -57,6 +57,10 @@ class DSparkForCausalLMBase(PyModelBase):
             dtype,
             device,
         )
+
+    def configure_runtime(self, config: dict[str, Any]) -> None:
+        """Keep draft SWA writes separate from the target window."""
+        config["private_swa_window"] = True
 
     def dspark_markov_bias(self, previous_token_ids: torch.Tensor) -> torch.Tensor:
         return self.markov_head.bias(previous_token_ids)

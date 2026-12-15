@@ -19,12 +19,12 @@ if(USE_NPU)
   file(GLOB test_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test_*.py")
   # These modules require a CUDA device and contain no NPU-testable cases.
   list(FILTER test_sources EXCLUDE REGEX
-    "/test_(kda_triton_ops|triton_ops)\\.py$")
+    "/test_(kda_triton_ops|triton_ops|qwen3_5_cuda)\\.py$")
 elseif(USE_CUDA)
   # Register the CUDA model path and its shared loading/backend regressions.
   # The remaining Python suite includes NPU-specific imports and entrypoints.
   set(test_sources)
-  foreach(test_name IN ITEMS native_fp8_cache native_xqa_decode
+  foreach(test_name IN ITEMS qwen3_5_cuda native_fp8_cache native_xqa_decode
       registry decode_cuda_graph model_executor pybind_native_extension_api)
     list(APPEND test_sources "${CMAKE_CURRENT_SOURCE_DIR}/test_${test_name}.py")
   endforeach()

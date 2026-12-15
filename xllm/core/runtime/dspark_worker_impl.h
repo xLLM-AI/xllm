@@ -29,8 +29,6 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
   std::optional<ForwardOutput> run_draft_and_verify(
       const ForwardInput& input) override;
 
-  torch::Tensor build_draft_logits_indices(int32_t num_requests) const override;
-
   std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
       const ForwardInput& input,
       ForwardInput& validate_input,

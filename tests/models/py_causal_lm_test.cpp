@@ -156,12 +156,13 @@ TEST(PyCausalLMConfigBridgeTest, AscendCheckpointCreatesEngramOffloadGroup) {
   ScopeGuard restore(
       [&] { distributed.attr("init_process_group") = original; });
   PyCausalLM model(context, kBridgeTestModelType);
-  EXPECT_TRUE(model.config_dict()["enable_engram_host_offload"].cast<bool>());
+  EXPECT_TRUE(model.python_model()
+                  .attr(/*key=*/"config")[/*key=*/"enable_engram_host_offload"]
+                  .cast<bool>());
   EXPECT_EQ(groups, std::vector<std::string>{"engram_tp"});
 }
 
-TEST(PyCausalLMConfigBridgeTest,
-     PreservesIndependentEplbSnapshotsAcrossContextCopies) {
+TEST(PyCausalLMConfigBridgeTest, UsesWorkerEplbInsteadOfGlobalConfig) {
   EPLBConfig& global_config = EPLBConfig::get_instance();
   const bool previous_enabled = global_config.enable_eplb();
   ScopeGuard restore_config(
@@ -172,16 +173,10 @@ TEST(PyCausalLMConfigBridgeTest,
   enabled_config.enabled = true;
   const ModelContext context = make_bridge_model_context(
       kBridgeTestModelType, ModelArgs{}, enabled_config);
-  const ModelContext copied_context = context;
-  PyCausalLM enabled_model(copied_context.with_quant_args(QuantArgs{}),
-                           kBridgeTestModelType);
+  PyCausalLM enabled_model(context, kBridgeTestModelType);
 
-  enabled_config.enabled = false;
-  ParallelArgs disabled_parallel_args = context.get_parallel_args();
-  disabled_parallel_args.eplb_worker_config(enabled_config);
-  disabled_parallel_args.eplb_group_ = nullptr;
   global_config.enable_eplb(/*value=*/true);
-  PyCausalLM disabled_model(context.with_parallel_args(disabled_parallel_args),
+  PyCausalLM disabled_model(make_bridge_model_context(kBridgeTestModelType),
                             kBridgeTestModelType);
 
   py::gil_scoped_acquire gil;
@@ -211,14 +206,10 @@ TEST(PyCausalLMConfigBridgeTest,
     context.set_enable_dsa_multi_stream(enabled);
     context.set_enable_attn_dp_weight_sharding(!enabled);
     const ModelContext copied_context = context;
-    const ModelContext parallel_context =
-        copied_context.with_parallel_args(context.get_parallel_args());
-    const ModelContext quantized_context =
-        parallel_context.with_quant_args(QuantArgs{});
     context.set_enable_dsa_multi_stream(!enabled);
     context.set_enable_attn_dp_weight_sharding(enabled);
 
-    PyCausalLM model(quantized_context, kBridgeTestModelType);
+    PyCausalLM model(copied_context, kBridgeTestModelType);
     global_config.enable_dsa_multi_stream(enabled)
         .enable_attn_dp_weight_sharding(!enabled);
     py::gil_scoped_acquire gil;

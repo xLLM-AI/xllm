@@ -16,8 +16,18 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace xllm {
+class ModelArgs;
+}  // namespace xllm
 
 namespace xllm::npu {
+
+std::optional<std::string> kv_capacity_mode(const ModelArgs& args,
+                                            std::string_view algorithm);
 
 inline bool is_acl_graph_compatibility_batch_size(uint64_t batch_size,
                                                   uint64_t max_batch_size) {

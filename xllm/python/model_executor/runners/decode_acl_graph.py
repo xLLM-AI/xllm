@@ -165,7 +165,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         max_model_len: int,
         dp_size: int = 1,
         dp_rank: int = 0,
-        num_decode_tokens_per_req: int = 1,
+        num_speculative_tokens: int = 0,
         enable_mega_moe_token_mask: bool = False,
         *,
         enable_graph_mode_decode_no_padding: bool = False,
@@ -178,7 +178,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self.dp_rank = dp_rank
         self.max_batch = (max_batch + dp_size - 1) // dp_size
         self.max_model_len = max_model_len
-        self.num_decode_tokens_per_req = num_decode_tokens_per_req
+        self.num_speculative_tokens = num_speculative_tokens
         self._private_swa_window = getattr(attention_backend, "private_swa_window", False)
         self._fixed_dp_graph_layout = self._private_swa_window or fixed_dp_graph_layout
         self._graph_context_kv_writer: Callable[..., torch.Tensor] | None = None
@@ -248,7 +248,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
 
     @torch.inference_mode()
     def _capture_kv_write_variants(self, metadata: AttentionMetadata) -> None:
-        max_rows = (cast("torch.Tensor", metadata.q_cu_seq_lens).numel() - 1) * self.num_decode_tokens_per_req
+        max_rows = (metadata.q_cu_seq_lens.numel() - 1) * (self.num_speculative_tokens + 1)
         missing_rows = [
             1 << power for power in reversed(range((max_rows - 1).bit_length() + 1)) if (1 << power) not in self._graphs
         ]
@@ -539,7 +539,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 raise RuntimeError("DP index-history lengths must be nonnegative host integers")
             # All ranks, including dummy ranks, decide from the same logical history.
             # Target verify appends rows after the scheduler publishes its plan.
-            max_verify_kv = max(global_kv_lengths) + self.num_decode_tokens_per_req - 1
+            max_verify_kv = max(global_kv_lengths) + self.num_speculative_tokens
             return max_verify_kv <= max_kv_cap
 
         return block_table.shape[1] * self._logical_page_size <= max_kv_cap
@@ -835,9 +835,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
             and mtp_topk_indices is None
             and eplb is None
         )
-        slot_index, entry = self._claim_slot(metadata, claimable)
-        prepared_ahead = entry is not None
-        if prepared_ahead:
+        slot_index, prepared_entry = self._claim_slot(metadata, claimable)
+        if prepared_entry is not None:
+            entry = prepared_entry
             # The worker writes the sampled tokens only after its prepare call returns.
             entry.static_input_ids[:batch_size].copy_(input_ids)
             # A discarded fill never releases its tasks, so the update after that replay still applies.
@@ -869,7 +869,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 entry.static_output,
                 batch_size,
                 detach=(
-                    (entry.execution_state.serial_buffers is not None and self.num_decode_tokens_per_req > 1)
+                    (entry.execution_state.serial_buffers is not None and self.num_speculative_tokens > 0)
                     or input_embedding is not None
                     or mtp_topk_indices is not None
                 ),
@@ -888,7 +888,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
             )
             entry.replay_logged = True
 
-        if has_task_updates and prepared_ahead:
+        if has_task_updates and prepared_entry is not None:
             # The prepare thread rebound this entry's tasks before its ready event.
             self._record_replay_done(replay_stream)
             self._taskless_replay_stream = None

@@ -41,50 +41,12 @@ Eagle3WorkerImpl::Eagle3WorkerImpl(const ParallelArgs& parallel_args,
           }(),
           worker_type) {}
 
-Eagle3WorkerImpl::~Eagle3WorkerImpl() { this->drain_pending_execution(); }
-
 int64_t Eagle3WorkerImpl::get_embedding_placeholder_size() const {
   const auto& args = context_.get_model_args();
   constexpr int64_t kDefaultCaptureLayers = 3;
   return args.layers_to_capture().empty()
              ? kDefaultCaptureLayers * args.hidden_size()
              : AuxHiddenCapture::aux_hidden_dim(args);
-}
-
-void Eagle3WorkerImpl::check_draft_input_embedding(
-    const torch::Tensor& embedding,
-    std::string_view phase) const {
-  if (!embedding.defined()) {
-    CHECK_NE(phase, "prefill")
-        << "Eagle3 prefill requires verifier aux hidden-state embeddings. "
-        << "Check that the target model captures its aux hidden-state layers.";
-    return;
-  }
-
-  const int64_t expected_hidden_size = get_embedding_placeholder_size();
-  const int64_t draft_hidden_size =
-      draft_impl_->context_.get_model_args().hidden_size();
-  CHECK_EQ(embedding.dim(), 2)
-      << "Eagle3 " << phase << " embedding must be a 2-D tensor, got dim "
-      << embedding.dim();
-  CHECK_GT(embedding.size(0), 0)
-      << "Eagle3 " << phase << " embedding must contain at least one row.";
-  if (phase == "decode") {
-    CHECK(embedding.size(-1) == expected_hidden_size ||
-          embedding.size(-1) == draft_hidden_size)
-        << "Eagle3 " << phase
-        << " embedding hidden size mismatch, expected target aux hidden size "
-        << expected_hidden_size << " or draft hidden size " << draft_hidden_size
-        << ", got " << embedding.size(-1);
-    return;
-  }
-
-  CHECK_EQ(embedding.size(-1), expected_hidden_size)
-      << "Eagle3 " << phase
-      << " embedding hidden size mismatch, expected target aux hidden size "
-      << expected_hidden_size << ", got " << embedding.size(-1)
-      << ". Check that the target model captures its aux hidden-state layers "
-         "for Eagle3.";
 }
 
 }  // namespace xllm

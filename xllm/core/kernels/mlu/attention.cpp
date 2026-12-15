@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "core/framework/model/seq_lens.h"
 #include "core/kernels/param.h"
 #include "mlu_ops_api.h"
 
@@ -131,27 +132,39 @@ void batch_prefill(const torch::Tensor& query,
                                   return_lse);
 }
 
-void batch_decode(const torch::Tensor& query,
-                  const torch::Tensor& k_cache,
-                  torch::Tensor& output,
-                  const torch::Tensor& block_table,
-                  const torch::Tensor& seq_lens,
-                  const std::optional<torch::Tensor>& v_cache,
-                  std::optional<torch::Tensor>& output_lse,
-                  const std::optional<torch::Tensor>& q_quant_scale,
-                  const std::optional<torch::Tensor>& k_cache_quant_scale,
-                  const std::optional<torch::Tensor>& v_cache_quant_scale,
-                  const std::optional<torch::Tensor>& out_quant_scale,
-                  const std::optional<torch::Tensor>& alibi_slope,
-                  const std::optional<torch::Tensor>& mask,
-                  const std::string& compute_dtype,
-                  int64_t max_seq_len,
-                  int64_t sliding_window,
-                  float scale,
-                  bool return_lse,
-                  int64_t kv_cache_quant_bit_size,
-                  const std::optional<torch::Tensor>& sink) {
-  const int64_t query_width = query.size(/*dim=*/1);
+std::optional<torch::Tensor> batch_decode(
+    torch::Tensor query,
+    const torch::Tensor& k_cache,
+    const std::optional<torch::Tensor>& v_cache,
+    torch::Tensor output,
+    const torch::Tensor& block_table,
+    const torch::Tensor& seq_lens,
+    int64_t max_seq_len,
+    int64_t sliding_window,
+    float scale,
+    bool return_lse,
+    const std::string& compute_dtype,
+    const torch::Tensor& q_cu_seq_lens,
+    const std::vector<int64_t>& q_cu_seq_lens_host,
+    const std::optional<torch::Tensor>& sink,
+    const std::optional<torch::Tensor>& k_cache_quant_scale,
+    const std::optional<torch::Tensor>& v_cache_quant_scale) {
+  const int64_t tokens = query.size(/*dim=*/0);
+  const int64_t heads = query.size(/*dim=*/1);
+  const int64_t batch = block_table.size(/*dim=*/0);
+  const int64_t query_width =
+      tokens == batch ? 1 : util::max_query_len(q_cu_seq_lens_host);
+  const bool packed = tokens != batch * query_width;
+  if (!packed) {
+    query = query.view({batch, query_width, heads, -1});
+    output = output.view({batch, query_width, heads, -1});
+  }
+  std::optional<torch::Tensor> output_lse;
+  if (return_lse) {
+    const auto options = query.options().dtype(/*dtype=*/torch::kFloat32);
+    output_lse = packed ? torch::empty({heads, tokens}, options)
+                        : torch::empty({batch, heads, query_width}, options);
+  }
   tmo::torch_api::single_query_cached_kv_attn(
       query,
       k_cache,
@@ -160,22 +173,27 @@ void batch_decode(const torch::Tensor& query,
       seq_lens,
       v_cache,
       output_lse,
-      q_quant_scale,
+      /*q_quant_scale=*/std::nullopt,
       k_cache_quant_scale,
-      v_cache_quant_scale,
-      out_quant_scale,
-      alibi_slope,
-      mask,
+      k_cache_quant_scale ? v_cache_quant_scale : std::nullopt,
+      /*out_quant_scale=*/std::nullopt,
+      /*alibi_slope=*/std::nullopt,
+      /*mask=*/std::nullopt,
       compute_dtype,
       max_seq_len,
       /*window_left=*/sliding_window - 1,
       /*window_right=*/-1,
       scale,
       return_lse,
-      kv_cache_quant_bit_size,
-      /*cu_seq_q=*/std::nullopt,
+      /*kv_cache_quant_bit_size=*/k_cache_quant_scale ? 8 : -1,
+      packed ? std::optional(q_cu_seq_lens) : std::nullopt,
       /*max_seq_q=*/query_width > 1 ? query_width : -1,
       sink);
+  if (return_lse && query_width > 1) {
+    output_lse = output_lse->transpose(/*dim0=*/-2, /*dim1=*/-1)
+                     .reshape({tokens, heads, 1});
+  }
+  return output_lse;
 }
 
 void update_out_and_lse(torch::Tensor& out,

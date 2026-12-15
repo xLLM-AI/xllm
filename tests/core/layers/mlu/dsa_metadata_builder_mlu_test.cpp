@@ -228,6 +228,27 @@ TEST(DSAMetadataBuilderMluTest, SwaSlotsUseAbsoluteBlockColumns) {
   EXPECT_EQ(tensor_vec(dsa.slot_mappings[0][0]), std::vector<int64_t>({47}));
 }
 
+TEST(DSAMetadataBuilderMluTest, DraftPaddingPreservesSwaHistory) {
+  auto params = make_params(/*forward_type=*/BatchForwardType::DECODE,
+                            /*q_cu_lens=*/{0, 4},
+                            /*kv_cu_lens=*/{0, 100});
+  params.attention.host.new_cache_slots = {-1, -1, -1, 99};
+  params.multi_block_tables = {
+      torch::tensor(/*data=*/{{3}}, /*options=*/torch::kInt32)};
+  const std::vector<DSAGroupInfo> groups = {
+      {DSACacheType::SLIDING_WINDOW, 1, 128}};
+  const std::vector<std::vector<DSACacheInfo>> caches = {
+      {{0, DSACacheType::SLIDING_WINDOW, 1, 128}}};
+  auto metadata = DSAMetadataBuilderMlu::build(
+      params,
+      torch::tensor(/*data=*/{99, 99, 99, 99}, /*options=*/torch::kInt32),
+      caches,
+      groups,
+      /*window_size=*/128);
+  EXPECT_EQ(tensor_vec(metadata.dsa_metadata->slot_mappings[0][0]),
+            (std::vector<int64_t>{-1, -1, -1, 483}));
+}
+
 TEST(DSAMetadataBuilderMluTest, SwaKeepsSparseAbsoluteReadTable) {
   ModelParams params =
       make_params(BatchForwardType::CHUNKED_PREFILL, {0, 2, 5}, {0, 24, 43});

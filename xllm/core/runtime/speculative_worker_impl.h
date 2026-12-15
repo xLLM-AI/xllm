@@ -156,6 +156,11 @@ class SpeculativeWorkerImpl : public WorkerImpl {
 
   int32_t logical_block_size() const;
   void correct_target_decode_positions(ForwardInput& input) const;
+  std::optional<ForwardOutput> step_target_async(
+      const ForwardInput& input,
+      ForwardInput& processed_input,
+      Stream* prepare_stream,
+      ForwardCompletion completion = ForwardCompletion::CALLER_RETAINS_INPUT);
 
   // Algorithm-specific virtual methods for subclasses to implement
   virtual std::optional<ForwardOutput> step_prefill(

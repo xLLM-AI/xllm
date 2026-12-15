@@ -29,55 +29,33 @@ namespace xllm {
 
 class EmbeddingCache final {
  public:
-  // Per-request decode state from the last target prefill/validate output. The
-  // same token_id and position_offset drive both schedule-overlap correction
-  // and next-step draft extend input construction.
   struct DecodeState {
     // Last accepted target token and its correction offset relative to the
     // scheduler-provided decode row. All model input builders should derive the
     // current real position from this offset.
     int32_t token_id = -1;
     int32_t position_offset = 0;
-    // Store detached copies of target outputs. The MTP cache is consumed by
-    // later overlapped steps, so it must not depend on producer output storage.
-    torch::Tensor embedding;
-
-    // Previous accepted target token. Its position is derived as
-    // position_offset - 1 when a 2-row draft extend is required.
-    int32_t prev_token_id = -1;
-    torch::Tensor prev_embedding;
-
-    // Full emitted prefix (accepted drafts plus correction/bonus), paired
-    // with the target hidden states that predicted those tokens. Retained
-    // only when the draft requires replay of every verified KV position.
-    std::vector<int32_t> replay_token_ids;
-    torch::Tensor replay_embeddings;
-    torch::Tensor replay_mrope_positions;
+    std::vector<int32_t> accepted_token_ids_;
+    torch::Tensor accepted_embeddings_;
+    torch::Tensor prefill_mrope_position_;
   };
 
-  enum class Retention : uint8_t { TOKENS_ONLY, LAST_TWO, REPLAY };
-
-  EmbeddingCache(int32_t total_nums, Retention retention);
-
-  ~EmbeddingCache() = default;
+  explicit EmbeddingCache(int32_t total_nums);
 
   DISALLOW_COPY_AND_ASSIGN(EmbeddingCache);
 
-  // Seed target context from prefill output or PD handoff. The embeddings
-  // contain one selected hidden row per sequence; draft output is excluded.
-  void write_prefill_target_context(const std::vector<int32_t>& embedding_ids,
-                                    const std::vector<std::string>& request_ids,
-                                    Slice<int64_t> next_tokens,
-                                    const torch::Tensor& embeddings,
-                                    const torch::Tensor& logits_indices,
-                                    const torch::Tensor& target_positions);
+  void write_prefill_target_context(
+      const std::vector<int32_t>& embedding_ids,
+      const std::vector<std::string>& request_ids,
+      Slice<int64_t> next_tokens,
+      const torch::Tensor& target_hidden_states = {},
+      const torch::Tensor& mrope_positions = {});
 
-  // Seeds PD handoff context without replacing an active request tail.
   void write_mtp_bootstrap_context(int32_t embedding_id,
                                    const std::string& request_id,
                                    int32_t token_id,
                                    const torch::Tensor& embedding,
-                                   const torch::Tensor& target_position);
+                                   const torch::Tensor& mrope_position);
 
   // Writes target validate output after rejection sampling. accepted_tokens is
   // a contiguous accepted prefix padded by -1; target_hidden_states keeps the
@@ -86,7 +64,7 @@ class EmbeddingCache final {
       const std::vector<int32_t>& embedding_ids,
       const std::vector<std::string>& request_ids,
       const torch::Tensor& accepted_tokens,
-      const torch::Tensor& target_hidden_states,
+      const torch::Tensor& target_hidden_states = {},
       std::span<const size_t> failed_sequence_indices = {});
 
   std::vector<DecodeState> read_decode_states(
@@ -99,7 +77,6 @@ class EmbeddingCache final {
  private:
   using DecodeTail = std::pair<std::string, DecodeState>;
   std::vector<DecodeTail> decode_tails_;
-  const Retention retention_;
 
   size_t embedding_slot_index(int32_t embedding_id) const;
 };
