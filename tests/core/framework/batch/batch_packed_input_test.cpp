@@ -862,7 +862,7 @@ TEST(BatchPackedInputTest, NativeDiTPackedProtoRejectsMalformedPayloads) {
       read_packed_uint64(packed_input.payload(), /*offset=*/32);
 
   std::vector<std::pair<std::string, std::string>> malformed_payloads;
-  malformed_payloads.reserve(14);
+  malformed_payloads.reserve(15);
   malformed_payloads.emplace_back("empty", "");
   malformed_payloads.emplace_back("truncated header",
                                   packed_input.payload().substr(0, 39));
@@ -893,6 +893,11 @@ TEST(BatchPackedInputTest, NativeDiTPackedProtoRejectsMalformedPayloads) {
   overwrite_packed_uint64(malformed_payloads.back().second,
                           /*offset=*/16,
                           std::numeric_limits<uint64_t>::max());
+  malformed_payloads.emplace_back("missing static step mask",
+                                  packed_input.payload());
+  overwrite_packed_uint64(malformed_payloads.back().second,
+                          /*offset=*/16,
+                          descriptor_bytes - sizeof(uint64_t));
   malformed_payloads.emplace_back(
       "truncated arena",
       packed_input.payload().substr(0, packed_input.payload().size() - 1));
