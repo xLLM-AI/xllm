@@ -80,8 +80,39 @@ curl http://127.0.0.1:8000/v1/image/generation \
 `guidance_scale=3.5`；不使用 negative prompt 和 CFG。输出沿用现有的
 Base64/binary 返回协议。
 
+## FLUX.1-Fill 和 FLUX.1-Canny
+
+这两个模型只有 Python 组图能跑。libtorch 侧按默认的 64 通道建 `x_embedder`，
+而它们的 `transformer/config.json` 写的是 384 和 128，权重加载过不了形状检查。
+
+启动参数和上面一致，只换 `--model` 和 `--model_id`，权重目录要命名为
+`fluxfill` 和 `flux_control`。
+
+FLUX.1-Fill 要一张 `image` 和一张 `mask_image`，两个 source 的 `modality`
+都必须是 `image`，掩码为白的地方被重绘：
+
+```bash
+curl http://127.0.0.1:8000/v1/image/generation \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "fluxfill",
+    "input": {
+      "prompt": "a red ceramic mug",
+      "media_sources": [
+        {"name": "image", "modality": "image", "type": "base64", "base64": "'"$IMAGE_B64"'"},
+        {"name": "mask_image", "modality": "image", "type": "base64", "base64": "'"$MASK_B64"'"}
+      ]
+    },
+    "parameters": {"size": "1024*1024", "num_inference_steps": 28, "seed": 42}
+  }'
+```
+
+FLUX.1-Canny 只要一张边缘图，名字用 `image`，出的图跟着这张边缘走。两个模型的
+`guidance_scale` 按各自的模型卡取，和 FLUX.1-dev 不一样。
+
 ## 当前限制
 
 Python 组图运行在单卡上，TP、SP、CFG、DP 均为 1，要求 dense eager 执行，
 transformer 权重为浮点。Cache-DiT 和 `dit_online_quantization` 这两个开关
-当前只服务别的 Python 管线，对 FLUX.1-dev 不生效。
+当前只服务别的 Python 管线，对这三个模型都不生效。`strength` 字段还没有接到
+请求参数上，FLUX.1-Fill 始终按完整步数重绘。

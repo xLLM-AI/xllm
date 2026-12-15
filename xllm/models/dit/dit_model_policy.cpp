@@ -21,6 +21,7 @@ limitations under the License.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -43,10 +44,21 @@ namespace xllm {
 namespace {
 
 constexpr int64_t kFluxLatentChannels = 16;
-// An 8x VAE downsample times diffusers' 2x2 patch.
-constexpr int64_t kFluxLatentUnit = 16;
+constexpr int64_t kFluxVaeScale = 8;
+// The VAE downsample times diffusers' 2x2 patch.
+constexpr int64_t kFluxLatentUnit = kFluxVaeScale * 2;
 constexpr int64_t kFluxTextWidth = 4096;
 constexpr int64_t kFluxPooledWidth = 768;
+
+// diffusers takes a given latent already packed.
+bool is_packed_latent(const torch::Tensor& tensor,
+                      const DiTGenerationParams& generation,
+                      int64_t channels) {
+  const int64_t positions = (generation.height / kFluxLatentUnit) *
+                            (generation.width / kFluxLatentUnit);
+  return tensor.dim() == 2 && tensor.size(0) == positions &&
+         tensor.size(1) == channels && tensor.is_floating_point();
+}
 
 // Every Python DiT pipeline runs one request at a time without graph capture.
 void require_eager_single_request(const char* pipeline) {
@@ -300,6 +312,52 @@ const char* validate_minimax_h3_request(const DiTRequestParams& params) {
              : validate_minimax_h3_fl2va_request(params);
 }
 
+// The pipelines read their tensor sources by name and would drop any other.
+const char* flux_tensor_source_reject_reason(const DiTRequestParams& params,
+                                             std::string_view task_source) {
+  const auto& generation = params.generation_params;
+  const auto& sources = params.input_params.tensor_sources;
+  // encode_prompt only pools the prompt it embeds itself.
+  if (sources.contains("prompt_embed") !=
+      sources.contains("pooled_prompt_embed")) {
+    return "Python FLUX.1 takes prompt_embed and pooled_prompt_embed together";
+  }
+  // Each shape is the one request's own; the batch dimension is added when the
+  // forward input is built.
+  for (const NamedTensor& source : sources.entries()) {
+    const torch::Tensor& tensor = source.tensor;
+    if (source.name != "prompt_embed" && source.name != "pooled_prompt_embed" &&
+        source.name != "latent" && source.name != task_source) {
+      return "Unsupported tensor source for Python FLUX.1";
+    }
+    if (source.name == "prompt_embed" &&
+        (tensor.dim() != 2 || tensor.size(0) == 0 ||
+         tensor.size(1) != kFluxTextWidth || !tensor.is_floating_point())) {
+      return "Python FLUX.1 prompt_embed must be floating point [L, 4096]";
+    }
+    if (source.name == "pooled_prompt_embed" &&
+        (tensor.dim() != 1 || tensor.size(0) != kFluxPooledWidth ||
+         !tensor.is_floating_point())) {
+      return "Python FLUX.1 pooled_prompt_embed must be floating point [768]";
+    }
+    if (source.name == "latent" &&
+        !is_packed_latent(tensor, generation, 4 * kFluxLatentChannels)) {
+      return "Python FLUX.1 latent must be floating point [height/16 * "
+             "width/16, 64]";
+    }
+    if (source.name == "masked_image_latent" &&
+        !is_packed_latent(
+            tensor,
+            generation,
+            4 * (kFluxLatentChannels + kFluxVaeScale * kFluxVaeScale))) {
+      return "Python FLUX.1 Fill masked_image_latent must be floating point "
+             "[height/16 * width/16, 320]";
+    }
+  }
+  return nullptr;
+}
+
+// What the three FLUX.1 tasks require of every request they serve.
 const char* validate_flux_request(const DiTRequestParams& params) {
   const auto& generation = params.generation_params;
   if (params.request_kind != DiTRequestKind::kImage ||
@@ -315,41 +373,39 @@ const char* validate_flux_request(const DiTRequestParams& params) {
     return "Python FLUX.1 requires positive 16-aligned dimensions, positive "
            "steps and max_sequence_length, and a finite guidance_scale";
   }
-  const auto& sources = params.input_params.tensor_sources;
-  // encode_prompt only pools the prompt it embeds itself.
-  if (sources.contains("prompt_embed") !=
-      sources.contains("pooled_prompt_embed")) {
-    return "Python FLUX.1 takes prompt_embed and pooled_prompt_embed together";
-  }
-  // Each shape is the one request's own; the batch dimension is added when the
-  // forward input is built.
-  for (const NamedTensor& source : sources.entries()) {
-    const torch::Tensor& tensor = source.tensor;
-    if (source.name == "prompt_embed") {
-      if (tensor.dim() != 2 || tensor.size(0) == 0 ||
-          tensor.size(1) != kFluxTextWidth || !tensor.is_floating_point()) {
-        return "Python FLUX.1 prompt_embed must be floating point [L, 4096]";
-      }
-    } else if (source.name == "pooled_prompt_embed") {
-      if (tensor.dim() != 1 || tensor.size(0) != kFluxPooledWidth ||
-          !tensor.is_floating_point()) {
-        return "Python FLUX.1 pooled_prompt_embed must be floating point [768]";
-      }
-    } else if (source.name == "latent") {
-      // diffusers takes a given latent already packed.
-      if (tensor.dim() != 2 ||
-          tensor.size(0) != (generation.height / kFluxLatentUnit) *
-                                (generation.width / kFluxLatentUnit) ||
-          tensor.size(1) != 4 * kFluxLatentChannels ||
-          !tensor.is_floating_point()) {
-        return "Python FLUX.1 latent must be floating point [height/16 * "
-               "width/16, 64]";
-      }
-    } else {
-      return "Unsupported tensor source for Python FLUX.1";
-    }
-  }
   return nullptr;
+}
+
+const char* validate_flux_t2i_request(const DiTRequestParams& params) {
+  if (const char* error = validate_flux_request(params)) {
+    return error;
+  }
+  return flux_tensor_source_reject_reason(params, "");
+}
+
+const char* validate_flux_fill_request(const DiTRequestParams& params) {
+  if (const char* error = validate_flux_request(params)) {
+    return error;
+  }
+  const auto& media = params.input_params.media_sources;
+  // mask_image is not a canonical name, so its modality is not cross-checked.
+  if (media.size() != 2 || !media.contains("image") ||
+      !media.contains("mask_image") || media.at(0).modality != "image" ||
+      media.at(1).modality != "image") {
+    return "Python FLUX.1 Fill requires one image and one mask_image";
+  }
+  return flux_tensor_source_reject_reason(params, "masked_image_latent");
+}
+
+const char* validate_flux_control_request(const DiTRequestParams& params) {
+  if (const char* error = validate_flux_request(params)) {
+    return error;
+  }
+  const auto& media = params.input_params.media_sources;
+  if (media.size() != 1 || media.at(0).modality != "image") {
+    return "Python FLUX.1 Control requires one control image";
+  }
+  return flux_tensor_source_reject_reason(params, "");
 }
 
 // Keyed the way resolve_dit_model_type reports a model: by the checkpoint
@@ -365,7 +421,14 @@ const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
         .validate = validate_wan_i2v,
         .validate_request = validate_wan_i2v_request}},
       {"flux",
-       {.validate = validate_flux, .validate_request = validate_flux_request}},
+       {.validate = validate_flux,
+        .validate_request = validate_flux_t2i_request}},
+      {"fluxfill",
+       {.validate = validate_flux,
+        .validate_request = validate_flux_fill_request}},
+      {"flux_control",
+       {.validate = validate_flux,
+        .validate_request = validate_flux_control_request}},
       {"MiniMaxH3ModularPipeline",
        {.cache_dit = true,
         .online_quantization = true,

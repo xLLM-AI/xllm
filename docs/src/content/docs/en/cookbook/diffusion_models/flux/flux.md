@@ -84,9 +84,42 @@ Width and height must be positive multiples of 16. FLUX.1-dev works with
 `num_inference_steps=28` and `guidance_scale=3.5`; it uses no negative prompt
 and no CFG. Output follows the existing Base64 and binary response protocol.
 
+## FLUX.1-Fill and FLUX.1-Canny
+
+Only the Python graph serves these two. The libtorch path builds `x_embedder`
+with the default 64 input channels, while their `transformer/config.json`
+declares 384 and 128, so the weight load fails its shape check.
+
+The launch arguments are the ones above with a different `--model` and
+`--model_id`; name the weight directory `fluxfill` or `flux_control`.
+
+FLUX.1-Fill takes one `image` and one `mask_image`, both with `modality` set to
+`image`. The white part of the mask is repainted:
+
+```bash
+curl http://127.0.0.1:8000/v1/image/generation \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "fluxfill",
+    "input": {
+      "prompt": "a red ceramic mug",
+      "media_sources": [
+        {"name": "image", "modality": "image", "type": "base64", "base64": "'"$IMAGE_B64"'"},
+        {"name": "mask_image", "modality": "image", "type": "base64", "base64": "'"$MASK_B64"'"}
+      ]
+    },
+    "parameters": {"size": "1024*1024", "num_inference_steps": 28, "seed": 42}
+  }'
+```
+
+FLUX.1-Canny takes one edge map, named `image`, and the output follows it. Take
+`guidance_scale` for both models from their own model cards; it differs from
+FLUX.1-dev.
+
 ## Limits
 
 The Python graph runs on one card with TP, SP, CFG and DP all set to 1, needs
 dense eager execution, and needs floating point transformer weights. Cache-DiT
 and `dit_online_quantization` serve other Python pipelines and have no effect on
-FLUX.1-dev.
+any of the three. The `strength` field is not wired to the request parameters,
+so FLUX.1-Fill always repaints over the full schedule.
