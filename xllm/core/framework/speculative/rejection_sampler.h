@@ -29,6 +29,10 @@ SampleOutput rejection_sample(const SamplingParameters& params,
                               const torch::Tensor& draft_logits,
                               torch::Tensor target_logits);
 
+SampleOutput rejection_sample_greedy_tokens(
+    const torch::Tensor& draft_token_ids,
+    const torch::Tensor& target_token_ids);
+
 std::pair<torch::Tensor, torch::Tensor> prepare_target_logits(
     const SamplingParameters& params,
     const torch::Tensor& draft_token_ids,

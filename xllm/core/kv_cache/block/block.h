@@ -61,7 +61,7 @@ enum class BlockType : int8_t {
 // Fixed column order of worker multi_block_tables. The exported tables must
 // follow this order so they line up with the worker-side DSA group_infos; it
 // must never depend on std::map iteration order or config traversal order.
-// V4 exports [SWA, C4, C128]; V4.1 exports [SWA, C1, C2].
+// Request-local window partitions follow these groups in worker tables only.
 inline constexpr std::array<BlockType, 5> kMultiBlockExportOrder = {
     BlockType::SWA,
     BlockType::C1,

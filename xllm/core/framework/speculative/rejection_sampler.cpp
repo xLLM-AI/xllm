@@ -209,7 +209,7 @@ std::pair<torch::Tensor, torch::Tensor> prepare_target_logits(
                                    params.frequency_penalties().defined();
   const bool has_bad_words = params.bad_words().defined();
   const bool has_min_tokens = params.min_token_ids().defined();
-  if (has_token_penalties || has_bad_words || has_min_tokens) {
+  if (has_token_penalties || has_bad_words) {
     SamplingParameters step_params = params;
     step_params.logits_bias() = torch::Tensor();
     auto first_logits = grouped_logits.select(/*dim=*/1, /*index=*/0);
@@ -238,6 +238,20 @@ std::pair<torch::Tensor, torch::Tensor> prepare_target_logits(
       torch::Tensor row_logits = grouped_logits.select(1, column);
       apply_sampling_penalties(row_logits, step_params);
     }
+  } else if (has_min_tokens) {
+    // Verify columns share their stop ids but have different remaining lengths.
+    const torch::Tensor& ids = params.min_token_ids();
+    const torch::Tensor& remaining = params.min_tokens_remaining();
+    const torch::Tensor columns =
+        torch::arange(num_val_tokens, remaining.options());
+    SamplingParameters row_params;
+    row_params.min_tokens_remaining() =
+        (remaining.reshape({batch_size, 1}) - columns).reshape({-1});
+    row_params.min_token_ids() =
+        ids.unsqueeze(1)
+            .expand({batch_size, num_val_tokens, ids.size(1)})
+            .reshape({target_logits.size(0), ids.size(1)});
+    apply_sampling_penalties(target_logits, row_params);
   }
   const auto expand_per_request =
       [num_val_tokens](const torch::Tensor& tensor) {
@@ -287,6 +301,17 @@ SampleOutput finalize_rejection_sample(const SamplingParameters& params,
     next_tokens = torch::where(do_sample, next_tokens, greedy);
   }
   return build_sample_output(params, std::move(next_tokens), raw_logprobs);
+}
+
+SampleOutput rejection_sample_greedy_tokens(
+    const torch::Tensor& draft_token_ids,
+    const torch::Tensor& target_token_ids) {
+  SampleOutput output;
+  output.next_tokens = greedy_rejection_sample(
+      draft_token_ids,
+      target_token_ids.view(
+          {draft_token_ids.size(0), draft_token_ids.size(1) + 1}));
+  return output;
 }
 
 SampleOutput rejection_sample(const SamplingParameters& params,

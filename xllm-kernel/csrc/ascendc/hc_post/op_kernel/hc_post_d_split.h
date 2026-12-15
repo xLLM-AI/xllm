@@ -73,9 +73,7 @@ class HcPostKernelDSplit {
                                      int64_t dealNum);
   __aicore__ inline void DoCompute(LocalTensor<float> sumTempBuf,
                                    LocalTensor<float> postBrcb,
-                                   LocalTensor<float> comBrcb,
-                                   LocalTensor<T2> combUb,
-                                   LocalTensor<float> comCastBuf,
+                                   LocalTensor<float> combBrcb,
                                    int64_t batchIndex,
                                    int64_t dLoop,
                                    int64_t dealNum);
@@ -96,6 +94,7 @@ class HcPostKernelDSplit {
   int64_t dSplitTime_ = 0;
   int64_t isFrontCore_ = 0;
   int64_t hcParamAlign_ = 0;
+  int64_t comb_broadcast_stride_ = 0;
   static constexpr int32_t ONE_BLOCK_SIZE = 32;
   int32_t perBlock32 = ONE_BLOCK_SIZE / sizeof(float);
 
@@ -144,6 +143,7 @@ __aicore__ inline void HcPostKernelDSplit<T1, T2>::Init(
   isFrontCore_ = blkIdx_ < tilingData->frontCore;
   int64_t frontCore = tilingData->frontCore;
   hcParamAlign_ = RoundUp<T2>(hcParam_);
+  comb_broadcast_stride_ = CeilAlign(hcParam_, REPEAT_NUM);
 
   int64_t xOffset = blkIdx_ * batchOneCore_ * dParam_;
   int64_t residualOffset = blkIdx_ * batchOneCore_ * hcParam_ * dParam_;
@@ -180,7 +180,8 @@ __aicore__ inline void HcPostKernelDSplit<T1, T2>::Init(
                       hcParam_ * RoundUp<T2>(hcParam_) * sizeof(float));
   }
   pipe_->InitBuffer(postBrcbBuf_, 64 * sizeof(float));
-  pipe_->InitBuffer(combBrcbBuf_, 64 * sizeof(float));
+  pipe_->InitBuffer(combBrcbBuf_,
+                    hcParam_ * comb_broadcast_stride_ * sizeof(float));
   pipe_->InitBuffer(tempSumBuf_, hcParam_ * dOnceDealing_ * sizeof(float));
 }
 
@@ -369,9 +370,7 @@ template <typename T1, typename T2>
 __aicore__ inline void HcPostKernelDSplit<T1, T2>::DoCompute(
     LocalTensor<float> sumTempBuf,
     LocalTensor<float> postBrcb,
-    LocalTensor<float> comBrcb,
-    LocalTensor<T2> combUb,
-    LocalTensor<float> combCastBuf,
+    LocalTensor<float> combBrcb,
     int64_t batchIndex,
     int64_t dLoop,
     int64_t dealNum) {
@@ -407,28 +406,16 @@ __aicore__ inline void HcPostKernelDSplit<T1, T2>::DoCompute(
   }
 
   for (int64_t hcIndex = 0; hcIndex < hcParam_; hcIndex++) {
-    uint32_t repeatTimes = CeilDiv(hcParam_, REPEAT_NUM);
-    if constexpr (sizeof(T2) == 2) {
-      Brcb(comBrcb,
-           combCastBuf[hcIndex * RoundUp<float>(hcParam_)],
-           repeatTimes,
-           {DEFAULT_BLOCK_STRIDE, DEFAULT_REPEAT_STRIDE});
-    } else {
-      Brcb(comBrcb,
-           combUb[hcIndex * RoundUp<float>(hcParam_)],
-           repeatTimes,
-           {DEFAULT_BLOCK_STRIDE, DEFAULT_REPEAT_STRIDE});
-    }
-    PipeBarrier<PIPE_V>();
+    auto coefficients = combBrcb[hcIndex * comb_broadcast_stride_];
     if constexpr (sizeof(T1) == 2) {
       DoMal<float>(inputCastBuf[hcIndex * RoundUp<float>(dealNum)],
-                   comBrcb,
+                   coefficients,
                    sumTempBuf,
                    hcParam_,
                    dealNum);
     } else {
       DoMal<float>(residualUb[hcIndex * RoundUp<T1>(dealNum)],
-                   comBrcb,
+                   coefficients,
                    sumTempBuf,
                    hcParam_,
                    dealNum);
@@ -464,7 +451,7 @@ __aicore__ inline void HcPostKernelDSplit<T1, T2>::DoProcess(
     LocalTensor<T2> postUb = postQue_.DeQue<T2>();
     LocalTensor<float> postBrcb = postBrcbBuf_.Get<float>();
     DoBrcb<T2>(postUb, postBrcb, postCastBuf_, hcParam_);
-    LocalTensor<float> comBrcb = combBrcbBuf_.Get<float>();
+    LocalTensor<float> combBrcb = combBrcbBuf_.Get<float>();
     DataCopyInComb(batchIndex);
     LocalTensor<T2> combUb = combQue_.DeQue<T2>();
     LocalTensor<float> combCastBuf;
@@ -476,24 +463,34 @@ __aicore__ inline void HcPostKernelDSplit<T1, T2>::DoProcess(
              RoundMode::CAST_NONE,
              hcParam_);
       }
+      PipeBarrier<PIPE_V>();
     }
+    // All hidden tiles of this sequence use the same residual mix.
+    const uint32_t repeats = comb_broadcast_stride_ / REPEAT_NUM;
+    for (int64_t hcIndex = 0; hcIndex < hcParam_; hcIndex++) {
+      auto coefficients = combBrcb[hcIndex * comb_broadcast_stride_];
+      if constexpr (sizeof(T2) == 2) {
+        Brcb(coefficients,
+             combCastBuf[hcIndex * RoundUp<float>(hcParam_)],
+             repeats,
+             {DEFAULT_BLOCK_STRIDE, DEFAULT_REPEAT_STRIDE});
+      } else {
+        Brcb(coefficients,
+             combUb[hcIndex * hcParamAlign_],
+             repeats,
+             {DEFAULT_BLOCK_STRIDE, DEFAULT_REPEAT_STRIDE});
+      }
+    }
+    PipeBarrier<PIPE_V>();
     for (int64_t dLoop = 0; dLoop < dSplitTime_; dLoop++) {
-      DoCompute(sumTempBuf,
-                postBrcb,
-                comBrcb,
-                combUb,
-                combCastBuf,
-                batchIndex,
-                dLoop,
-                dOnceDealing_);
+      DoCompute(
+          sumTempBuf, postBrcb, combBrcb, batchIndex, dLoop, dOnceDealing_);
       PipeBarrier<PIPE_V>();
     }
     if (dLastDealing_ != 0) {
       DoCompute(sumTempBuf,
                 postBrcb,
-                comBrcb,
-                combUb,
-                combCastBuf,
+                combBrcb,
                 batchIndex,
                 dSplitTime_,
                 dLastDealing_);

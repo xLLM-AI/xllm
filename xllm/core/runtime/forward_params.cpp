@@ -178,6 +178,8 @@ void copy_forward_metadata(const ForwardInput& source, ForwardInput& target) {
   target.input_host_sample_count = source.input_host_sample_count;
   target.runtime.cache_lease = source.runtime.cache_lease;
   target.runtime.kv_slot_layout = source.runtime.kv_slot_layout;
+  target.runtime.fixed_greedy_verify_width =
+      source.runtime.fixed_greedy_verify_width;
   target.runtime.metadata_ready_event = source.runtime.metadata_ready_event;
   target.runtime.retained_device_tensors =
       source.runtime.retained_device_tensors;

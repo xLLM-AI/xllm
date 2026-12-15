@@ -59,9 +59,19 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   ForwardOutput run_target_forward(const torch::Tensor& draft_token_ids,
                                    ForwardInput& validate_input,
                                    ForwardInput& target_forward_input);
-  std::optional<ForwardOutput> finalize_verify(const ForwardInput& input,
-                                               ForwardOutput target_output,
-                                               SampleOutput val_output);
+  std::optional<ForwardOutput> finalize_verify(
+      const ForwardInput& input,
+      ForwardOutput target_output,
+      SampleOutput val_output,
+      const ForwardInput* verify_input = nullptr);
+
+  virtual bool uses_request_row_draft_kv() const { return false; }
+  virtual bool prepare_context_kv_write(const ForwardInput&,
+                                        torch::Tensor&,
+                                        torch::Tensor&,
+                                        torch::Tensor&) const {
+    return true;
+  }
 
   virtual torch::Tensor build_draft_logits_indices(int32_t num_requests) const;
 
@@ -78,7 +88,8 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   void write_context_kv(const ForwardInput& input,
                         const torch::Tensor& context_hidden,
                         const torch::Tensor& positions_device,
-                        const torch::Tensor& new_cache_slots_device);
+                        const torch::Tensor& new_cache_slots_device,
+                        bool wait_for_write = true);
 
  protected:
   torch::Tensor anchor_token_ids(const ForwardInput& input) const;

@@ -26,6 +26,12 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
   using DFlashWorkerImpl::DFlashWorkerImpl;
 
  protected:
+  bool uses_request_row_draft_kv() const override;
+  bool prepare_context_kv_write(const ForwardInput& input,
+                                torch::Tensor& hidden,
+                                torch::Tensor& positions,
+                                torch::Tensor& slots) const override;
+
   torch::Tensor build_draft_logits_indices(int32_t num_requests) const override;
 
   std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
