@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import torch
@@ -34,6 +34,7 @@ from xllm.python.kernels_npu.mxfp import E8M0, dynamic_mx_quant, quant_matmul_mx
 from xllm.python.layers.attention import Attention
 from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.linear import ColumnParallelLinear
+from xllm.python.model_executor.cp_utils import CpContext, cp_merge_rows, cp_shard_positions, cp_shard_rows
 from xllm.python.model_executor.forward_context import get_forward_context, record_layer_event, wait_for_kv_layer
 from xllm.python.model_loader import ScopedWeightLoader, StateDictLike
 from xllm.python.models.base import PyModelBase
@@ -147,10 +148,12 @@ class _MoE(nn.Module):
         super().__init__()
         self.device = device
         self.experts = cfg["n_routed_experts"]
-        self.ep_size = size
-        self.ep_rank = rank
-        self.local = self.experts // size
-        self.start = rank * self.local
+        self.owner_count = size
+        self.ep_size = cfg.get("ep_size", size)
+        self.ep_rank = cfg.get("ep_rank", rank)
+        self.primary = self.ep_rank < size
+        self.local = self.experts // self.ep_size
+        self.start = self.ep_rank * self.local
         self.comm_name = cfg["ep_comm_name"]
         self.topk = cfg["num_experts_per_tok"]
         self.routed_scale = cfg["routed_scaling_factor"]
@@ -161,7 +164,8 @@ class _MoE(nn.Module):
     def load(self, ckpt: _Checkpoint, name: str, rank: int, size: int) -> None:
         self.gate = ckpt.get_tensor(name + "gate.weight").to(self.device, torch.float32)
         self.correction = ckpt.get_tensor(name + "gate.e_score_correction_bias").to(self.device, torch.float32)
-        self.shared.load(ckpt, name + "shared_experts.", rank, size)
+        if self.primary:
+            self.shared.load(ckpt, name + "shared_experts.", rank, size)
         gate_up, gate_up_scales, down, down_scales = [], [], [], []
         for expert in range(self.start, self.start + self.local):
             prefix = f"{name}experts.{expert}."
@@ -192,8 +196,8 @@ class _MoE(nn.Module):
     ) -> torch.Tensor:
         # TP has replicated rows. Dispatch each token once and let the layer's
         # existing FP32 TP reduction combine the returned rows and shared experts.
-        owner_count = self.ep_size
-        owned_rows = slice(self.ep_rank, None, owner_count)
+        owner_count = self.owner_count
+        owned_rows = slice(self.ep_rank, None, owner_count) if self.primary else slice(0, 0)
         source = x[owned_rows]
         rows = source.shape[0]
         capacity = (x.shape[0] + owner_count - 1) // owner_count
@@ -247,18 +251,19 @@ class _MoE(nn.Module):
         bytes_per_token = ((2 * hidden + 512) * self.experts + 2 * hidden * self.topk) * 2
         window_bytes = int(os.environ.get("HCCL_BUFFSIZE", "200")) * 1024**2
         per_rank = min(256, max(1, 9 * window_bytes // (10 * bytes_per_token)))
-        dispatch_rows = self.ep_size * per_rank
+        dispatch_rows = self.owner_count * per_rank
         if x.shape[0] <= dispatch_rows:
-            return self._dispatch_experts(x, (indices, weights)) + self.shared(x).float()
-        routed = torch.cat(
-            [
-                self._dispatch_experts(tokens, (experts, scales))
-                for tokens, experts, scales in zip(
-                    x.split(dispatch_rows), indices.split(dispatch_rows), weights.split(dispatch_rows), strict=True
-                )
-            ]
-        )
-        return routed + self.shared(x).float()
+            routed = self._dispatch_experts(x, (indices, weights))
+        else:
+            routed = torch.cat(
+                [
+                    self._dispatch_experts(tokens, (experts, scales))
+                    for tokens, experts, scales in zip(
+                        x.split(dispatch_rows), indices.split(dispatch_rows), weights.split(dispatch_rows), strict=True
+                    )
+                ]
+            )
+        return routed + self.shared(x).float() if self.primary else routed
 
 
 @dataclass(frozen=True)
@@ -316,6 +321,33 @@ def _request_rows(
     return requests
 
 
+def _pcp_request_rows(requests: list[_RequestRows], context: CpContext) -> list[_RequestRows]:
+    segments = []
+    offset = 0
+    for request in requests:
+        length = request.stop - request.start
+        chunk = (length + 2 * context.cp_size - 1) // (2 * context.cp_size)
+        for i, owner in enumerate((context.cp_rank, 2 * context.cp_size - 1 - context.cp_rank)):
+            start = owner * chunk
+            stop = min(start + chunk, length)
+            if start < stop:
+                local_start = offset + i * chunk
+                # Give this segment its absolute prefix, ending with its last query.
+                prefix = request.slots.numel() - length
+                segments.append(
+                    replace(
+                        request,
+                        start=local_start,
+                        stop=local_start + stop - start,
+                        slots=request.slots[: prefix + stop],
+                        causal_ends=request.causal_ends[start:stop],
+                        window_indices=request.window_indices[start:stop],
+                    )
+                )
+        offset += 2 * chunk
+    return segments
+
+
 def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     left, right = x[..., ::2], x[..., 1::2]
     return torch.cat((left * cos - right * sin, right * cos + left * sin), dim=-1)
@@ -364,10 +396,13 @@ class _Indexer(nn.Module):
         cache: torch.Tensor,
         slots: torch.Tensor,
         requests: list[_RequestRows],
+        pcp: CpContext | None,
     ) -> list[torch.Tensor]:
         # Maintain the index cache even when the current request takes the short-context shortcut.
         key = self.key(x)
         key = self._rotate(self.norm(key.float()).to(x.dtype).unsqueeze(1), cos, sin).squeeze(1)
+        if pcp is not None:
+            key = cp_merge_rows(key, pcp)
         storage = cache.view(-1, self.dim)
         storage.index_copy_(0, slots, key)
         # Eager execution scores and selects indices in Torch.
@@ -507,6 +542,7 @@ class _Mla(Attention):
         source: LayerCache | None,
         requests: list[_RequestRows],
         topk: list[torch.Tensor] | None,
+        pcp: CpContext | None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         q_c = self.q_norm(_attention_linear(self.q_a, x))
         kv = _attention_linear(self.kv_a, x)
@@ -518,12 +554,16 @@ class _Mla(Attention):
             raise ValueError("GLM-5.x requires separate MLA latent and rotary caches")
         latent = self.kv_norm(k_c)
         rotary = _rope(k_rope[:, None], cos, sin).squeeze(1)
+        if pcp is not None:
+            latent, rotary = cp_merge_rows(torch.cat((latent, rotary), dim=-1), pcp).split(
+                (self.latent, self.rope), dim=-1
+            )
         cache.key.view(-1, self.latent).index_copy_(0, slots, latent)
         cache.value.view(-1, self.rope).index_copy_(0, slots, rotary)
         if source is None and self.indexer is not None:
             if cache.index is None:
                 raise ValueError("GLM-5.x full indexer requires an index cache")
-            topk = self.indexer(x, q_c, cos, sin, cache.index, slots, requests)
+            topk = self.indexer(x, q_c, cos, sin, cache.index, slots, requests, pcp)
         if topk is None:
             raise ValueError("GLM-5.x attention requires indices from its full indexer")
 
@@ -546,13 +586,19 @@ class _Mla(Attention):
             self.scale,
         )
         v = torch.bmm(attended.transpose(0, 1).contiguous(), self.w_uv).transpose(0, 1)
-        return _attention_linear(self.out, v.reshape(-1, self.heads * self.v_dim)), topk
+        projected = _attention_linear(self.out, v.reshape(-1, self.heads * self.v_dim))
+        if pcp is not None and pcp.query_index.numel() != pcp.total_local:
+            projected = projected.new_zeros((pcp.total_local, projected.shape[-1])).index_copy_(
+                0, pcp.query_index, projected
+            )
+        return projected, topk
 
 
 class _DecoderLayer(nn.Module):
     def __init__(self, cfg: dict, layer_id: int, device: torch.device, rank: int, size: int) -> None:
         super().__init__()
         self.size = size
+        self.cp_size = cfg["cp_size"]
         self.attn = _Mla(cfg, layer_id, device, size)
         norm_args = dict(eps=cfg["rms_norm_eps"], device=device, dtype=torch.bfloat16)
         self.input_norm = nn.RMSNorm(cfg["hidden_size"], **norm_args)
@@ -575,14 +621,27 @@ class _DecoderLayer(nn.Module):
         source: LayerCache | None,
         requests: list[_RequestRows],
         topk: list[torch.Tensor] | None,
+        pcp: CpContext | None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        attn, topk = self.attn(self.input_norm(x), cos, sin, slots, cache, source, requests, topk)
+        attn, topk = self.attn(self.input_norm(x), cos, sin, slots, cache, source, requests, topk, pcp)
         from xllm.python.kernels_npu.triton.rms_norm import tp_add_rms_norm
 
         partials = distributed.tp_all_gather(attn, dim=0, world_size=self.size)
         normalized, x = tp_add_rms_norm(partials, x, self.post_norm.weight, self.post_norm.eps)
-        ffn = self.mlp(normalized)
-        distributed.tp_all_reduce(ffn)
+        if self.cp_size > 1 and isinstance(self.mlp, _MoE):
+            # Only the first TP group owns routed inputs and shared experts.
+            # All EP ranks participate, including those with no input rows.
+            if pcp is not None:
+                normalized = cp_merge_rows(normalized, pcp)
+            ffn = self.mlp(normalized)
+            if self.mlp.primary:
+                distributed.tp_all_reduce(ffn)
+            ffn = distributed.all_gather(ffn, 0, self.cp_size, "cp")[: ffn.shape[0]]
+            if pcp is not None:
+                ffn = cp_shard_rows(ffn, pcp)
+        else:
+            ffn = self.mlp(normalized)
+            distributed.tp_all_reduce(ffn)
         return x + ffn.to(x.dtype), topk
 
 
@@ -621,10 +680,17 @@ class _GlmLoopModel(nn.Module):
         if caches[0].key is None:
             raise ValueError("GLM-5.x requires a paged MLA cache")
         x = self.embed_tokens(input_ids.flatten()) if inputs_embeds is None else inputs_embeds
+        # Match the reference model's replicated path for short prompts.
+        pcp = context.cp_context if x.shape[0] >= 256 else None
+        if pcp is not None:
+            x = cp_shard_rows(x, pcp)
+            positions = cp_shard_positions(positions, pcp)
         angles = positions.reshape(-1, 1).float() * self.inv_freq
         cos, sin = angles.cos().to(x.dtype).unsqueeze(1), angles.sin().to(x.dtype).unsqueeze(1)
         page_size = caches[0].key.shape[1]
         requests = _request_rows(context.metadata, page_size, layout.window, x.device)
+        if pcp is not None:
+            requests = _pcp_request_rows(requests, pcp)
         slots = context.metadata.slot_mapping.flatten().long()
 
         def run(
@@ -635,7 +701,7 @@ class _GlmLoopModel(nn.Module):
             indices: list[torch.Tensor] | None,
         ) -> tuple[torch.Tensor, list[torch.Tensor]]:
             wait_for_kv_layer(slot)
-            result = self.layers[physical](value, cos, sin, slots, caches[slot], source, requests, indices)
+            result = self.layers[physical](value, cos, sin, slots, caches[slot], source, requests, indices, pcp)
             record_layer_event(slot)
             return result
 
@@ -656,15 +722,18 @@ class _GlmLoopModel(nn.Module):
             x = cycle_input + beta * (x - cycle_input)
         for physical in range(layout.loop_end, len(self.layers)):
             x, topk = run(x, physical, physical + layout.extra_slots, None, topk)
-        return self.norm(x)
+        hidden = self.norm(x)
+        return cp_merge_rows(hidden, pcp) if pcp is not None else hidden
 
 
 def _loop_config(config: dict, parallel: dict, device: torch.device) -> dict:
     size, rank = parallel["tp_size"], parallel["tp_rank"]
-    if any(parallel[key] != 1 for key in ("dp_size", "cp_size", "kv_split_size", "layerwise_split_size")):
-        raise ValueError("GLM-5.x requires DP1, CP1, KV split 1 and a single layerwise split")
-    if size < 2 or (parallel["ep_size"], parallel["ep_rank"]) != (size, rank):
-        raise ValueError("GLM-5.x requires matching TP and EP groups")
+    cp_size, cp_rank = parallel["cp_size"], parallel.get("cp_rank", 0)
+    if cp_size not in (1, 2) or any(parallel[key] != 1 for key in ("dp_size", "kv_split_size", "layerwise_split_size")):
+        raise ValueError("GLM-5.x requires DP1, CP1/2, KV split 1 and a single layerwise split")
+    expected_ep = (rank + size * cp_rank, size * cp_size)
+    if size < 2 or not 0 <= cp_rank < cp_size or (parallel["ep_rank"], parallel["ep_size"]) != expected_ep:
+        raise ValueError("GLM-5.x requires global EP ordered by CP then TP")
     if device.type != "npu" or current_platform.get_ascend_soc_generation() != "a5" or E8M0 is None:
         raise ValueError("GLM-5.x requires Ascend A5 with MXFP8 support")
     root = json.loads((Path(config["model_path"]) / "config.json").read_text())
@@ -685,10 +754,11 @@ def _loop_config(config: dict, parallel: dict, device: torch.device) -> dict:
             "hidden_size",
             "vocab_size",
             "num_attention_heads",
-            "n_routed_experts",
         )
     ) or any(cfg[key] % (64 * size) for key in ("intermediate_size", "moe_intermediate_size")):
         raise ValueError("GLM-5.x weights are incompatible with the requested tensor parallel size")
+    if cfg["n_routed_experts"] % parallel["ep_size"]:
+        raise ValueError("GLM-5.x experts must divide evenly across EP ranks")
     if cfg["n_group"] != 1 or cfg["topk_group"] != 1 or not cfg["norm_topk_prob"]:
         raise ValueError("GLM-5.x requires single-group normalized sigmoid routing")
     if (
@@ -698,9 +768,9 @@ def _loop_config(config: dict, parallel: dict, device: torch.device) -> dict:
     ):
         raise ValueError("GLM-5.x requires interleaved default RoPE")
     comm_name, ep_rank, ep_size = distributed.moe_ep_hccl_info(device)
-    if (ep_rank, ep_size) != (rank, size):
+    if (ep_rank, ep_size) != expected_ep:
         raise ValueError("GLM-5.x HCCL rank does not match expert ownership")
-    cfg["ep_comm_name"] = comm_name
+    cfg.update(ep_comm_name=comm_name, ep_rank=ep_rank, ep_size=ep_size, cp_size=cp_size)
     return cfg
 
 

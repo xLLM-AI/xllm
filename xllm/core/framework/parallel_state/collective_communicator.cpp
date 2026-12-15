@@ -256,7 +256,23 @@ void CollectiveCommunicator::create_process_groups(
   if (::xllm::KernelConfig::get_instance().npu_kernel_backend() == "TORCH" &&
       tp_group_count > 1) {
     const int32_t tp_group_start = topology.tp().ranks.front();
-    tp_host = get_rank_table_server_host(tp_group_start, host);
+    if (tp_group_start != 0 && tp_size > 1 && normalized_cp_size > 1 &&
+        ModelConfig::is_python_model_impl(topology_options_.model_impl) &&
+        EPLBConfig::get_instance().rank_tablefile().empty()) {
+      // A TP group can start on another host. Publish only its root address
+      // through the world store, without changing global HCCL selection.
+      auto store = create_tcp_store(host, world_group_port, global_rank);
+      const auto key = "pcp/tp_root/" + std::to_string(tp_group_start);
+      if (global_rank == tp_group_start) {
+        const auto address = net::get_route_ip(master_addr);
+        CHECK(!address.empty()) << "Cannot resolve TP rendezvous address";
+        store->set(key, std::vector<uint8_t>(address.begin(), address.end()));
+      }
+      const auto address = store->get(key);
+      tp_host.assign(address.begin(), address.end());
+    } else {
+      tp_host = get_rank_table_server_host(tp_group_start, host);
+    }
   }
 #endif
   tp_group_ = create_process_group(global_rank,

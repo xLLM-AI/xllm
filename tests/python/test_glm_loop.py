@@ -102,3 +102,60 @@ def test_a5_mxfp8_matmul_and_tp_norm() -> None:
     expected = residual + partials.float().sum(0).bfloat16()
     torch.testing.assert_close(updated, expected, rtol=0, atol=0)
     torch.testing.assert_close(norm, torch.nn.functional.rms_norm(expected.float(), (6144,), eps=1e-6).bfloat16())
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_cp_segments_follow_packed_queries_and_absolute_prefixes(rank: int) -> None:
+    from xllm.python.model_executor.cp_utils import build_cp_context
+
+    ctx = build_cp_context([7, 1, 5], [10, 1, 13], 2, rank, torch.device("cpu"))
+    metadata = SimpleNamespace(
+        block_table=torch.arange(12).reshape(3, 4),
+        kv_seq_lens_host_values=[10, 1, 13],
+        q_cu_seq_lens_host_values=[0, 7, 8, 13],
+    )
+    full = loop._request_rows(metadata, 4, 4, torch.device("cpu"))
+    segments = loop._pcp_request_rows(full, ctx)
+    local = [i for segment in segments for i in range(segment.start, segment.stop)]
+    assert local == ctx.query_index.tolist()
+    assert [len(segment.slots) for segment in segments] == ctx.segment_kv_seq_lens
+    global_rows = ctx.shard_index[local]
+    expected = torch.cat([row.causal_ends for row in full])[global_rows]
+    torch.testing.assert_close(torch.cat([segment.causal_ends for segment in segments]), expected)
+    for segment in segments:
+        torch.testing.assert_close(segment.window_indices[:, -1] + 1, segment.causal_ends.long())
+
+
+def test_cp_global_expert_ownership() -> None:
+    owned = []
+    for rank in range(16):
+        cfg = dict(
+            n_routed_experts=256,
+            ep_rank=rank,
+            ep_size=16,
+            ep_comm_name="",
+            num_experts_per_tok=8,
+            routed_scaling_factor=2,
+        )
+        moe = loop._MoE(cfg, torch.device("cpu"), rank % 8, 8)
+        assert moe.primary == (rank < 8)
+        assert moe.owner_count == 8
+        owned.extend(range(moe.start, moe.start + moe.local))
+    assert owned == list(range(256))
+
+
+@pytest.mark.parametrize("override", [dict(ep_rank=0), dict(ep_size=8), dict(kv_split_size=2), dict(dp_size=2)])
+def test_cp_rejects_invalid_topology_before_loading(override: dict) -> None:
+    axes = dict(
+        tp_size=8,
+        tp_rank=0,
+        ep_size=16,
+        ep_rank=8,
+        dp_size=1,
+        cp_size=2,
+        cp_rank=1,
+        kv_split_size=1,
+        layerwise_split_size=1,
+    )
+    with pytest.raises(ValueError, match="requires"):
+        loop._loop_config({}, axes | override, torch.device("npu"))

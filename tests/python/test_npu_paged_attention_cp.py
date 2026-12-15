@@ -55,9 +55,6 @@ def test_mla_index_context_accepts_decode_graph_static_metadata() -> None:
     slot_mapping = torch.arange(2, dtype=torch.int64)
     backend._metadata = StaticGraphAttentionMetadata(
         slot_mapping=slot_mapping,
-        paged_kv_indptr=torch.arange(3, dtype=torch.int32),
-        paged_kv_indices=torch.arange(2, dtype=torch.int32),
-        paged_kv_last_page_len=torch.ones(2, dtype=torch.int32),
     )
     assert not backend._metadata.is_prefill
     assert not backend._metadata.has_kv_shard
@@ -457,9 +454,6 @@ def test_mla_uses_each_steps_query_layout_without_prefill_flags(width: int, prep
     for query_width in (width, 1, width):
         metadata = StaticGraphAttentionMetadata(
             slot_mapping=torch.full((2 * query_width,), -1, dtype=torch.int32),
-            paged_kv_indptr=torch.tensor([0, 1, 2], dtype=torch.int32),
-            paged_kv_indices=torch.tensor([1, 2], dtype=torch.int32),
-            paged_kv_last_page_len=torch.tensor([32, 64], dtype=torch.int32),
             q_seq_lens=torch.full((2,), query_width, dtype=torch.int32),
             q_cu_seq_lens=torch.tensor([0, query_width, 2 * query_width], dtype=torch.int32),
             q_cu_seq_lens_host_values=[query_width, 2 * query_width],

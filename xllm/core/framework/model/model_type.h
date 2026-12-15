@@ -45,7 +45,7 @@ inline bool is_glm5_next_target_model_type(std::string_view model_type) {
 
 inline bool is_npu_python_cp_model_type(std::string_view model_type) {
   return model_type == "qwen3" || model_type == "glm_moe_dsa" ||
-         model_type == "deepseek_v4" ||
+         model_type == "deepseek_v4" || model_type == "glm_loop" ||
          is_glm5_next_target_model_type(model_type);
 }
 
