@@ -81,6 +81,10 @@
           "default-features": false
         },
         {
+          "name": "spdlog",
+          "version>=": "1.13.0"
+        },
+        {
           "name": "ffmpeg",
           "default-features": false,
           "features": ["avcodec", "avformat", "swscale", "swresample", "x264"]

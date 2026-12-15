@@ -151,10 +151,6 @@ if(USE_NPU)
                         hccl
                         c_sec
                         nnopbase)
-  target_link_options(worker_service_test PRIVATE
-    "-Wl,--whole-archive"
-    "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
-    "-Wl,--no-whole-archive")
 endif()
 
 cc_test(

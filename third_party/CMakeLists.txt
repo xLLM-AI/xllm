@@ -15,7 +15,6 @@ endif()
 set(CPPREST_LIB ${CMAKE_BINARY_DIR}/third_party/cpprestsdk/Release/Binaries/libcpprest.a)
 
 add_subdirectory(etcd_cpp_apiv3)
-add_subdirectory(spdlog)
 
 # Mooncake uses find_path/find_library. Supply the same vcpkg target and
 # headers even when an older system xxHash is installed or cached.

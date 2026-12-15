@@ -365,7 +365,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ----------------------------------------------------------------------
-Software: spdlog 1.12.0
+Software: spdlog 1.13.0
 
 Copyright notice:
 Copyright (c) 2016 - present, Gabi Melman and spdlog contributors.
