@@ -27,6 +27,24 @@ class DecoderWorkerImpl : public WorkerImpl {
  public:
   using WorkerImpl::WorkerImpl;
 
+  static std::unique_ptr<DecoderWorkerImpl> create_for_speculation(
+      WorkerType target_type,
+      const ParallelArgs& parallel_args,
+      const torch::Device& device,
+      const runtime::Options& options,
+      bool defer_input_release,
+      std::function<void(ForwardInput&)> prepare_input);
+
+  bool write_context_kv(const torch::Tensor& target_hidden,
+                        const torch::Tensor& positions,
+                        const torch::Tensor& slots,
+                        const ModelParams& params);
+
+#if defined(USE_NPU)
+  void prepare_decode_graph_tasks(const DecodeGraphTaskSignal& signal,
+                                  const Stream& signal_stream);
+#endif
+
   std::optional<ForwardOutput> step(const ForwardInput& input) override;
 
   std::optional<ForwardOutput> execute_no_sync_on_stream(

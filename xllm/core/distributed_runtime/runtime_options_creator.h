@@ -21,6 +21,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/options.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/runtime/options.h"
 
 namespace xllm {
@@ -114,6 +115,21 @@ inline runtime::Options create_runtime_options(
       .prefetch_timeout(options.prefetch_timeout())
       .layers_wise_copy_batchs(options.layers_wise_copy_batchs())
       .kv_cache_dtype(options.kv_cache_dtype());
+  if (options.num_speculative_tokens() > 0) {
+    engine_options.num_speculative_tokens(options.num_speculative_tokens())
+        .speculative_algorithm(options.speculative_algorithm())
+        .enable_probabilistic_draft(options.enable_probabilistic_draft())
+        .enable_mtp_draft_body_tp1(options.enable_mtp_draft_body_tp1())
+        .speculative_suffix_cache_max_depth(
+            options.speculative_suffix_cache_max_depth())
+        .speculative_suffix_max_cached_requests(
+            options.speculative_suffix_max_cached_requests());
+    // Suffix proposes tokens from its cache and only loads the target.
+    if (!SpeculativeConfig::is_suffix_algorithm(
+            options.speculative_algorithm())) {
+      engine_options.draft_model_path(options.draft_model_path());
+    }
+  }
   const EplbControllerConfig& controller_config =
       options.eplb_controller_config();
   engine_options.eplb_worker_config(EplbWorkerConfig{

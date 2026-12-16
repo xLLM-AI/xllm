@@ -80,6 +80,7 @@ KVCacheShape make_dsv4_cache_shape(const ModelArgs& model_args,
 runtime::Options make_runtime_options(double host_blocks_factor) {
   runtime::Options options;
   options.model_id("test_target")
+      .draft_model_path(/*value=*/"test_draft")
       .block_size(kBlockSize)
       .num_speculative_tokens(1)
       .host_blocks_factor(host_blocks_factor)

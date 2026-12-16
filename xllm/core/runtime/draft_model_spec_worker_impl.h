@@ -31,7 +31,6 @@ namespace xllm {
 
 ParallelArgs configure_draft_parallel_args(ParallelArgs parallel_args);
 
-class LLMWorkerImpl;
 class ForwardInput;
 
 // Base for draft-model speculative workers (MTP, DFlash/DSpark); Suffix has no
@@ -115,7 +114,7 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   void maybe_broadcast_spec_tokens(torch::Tensor& tokens,
                                    SamplingMode sampling_mode) const;
 
-  std::unique_ptr<LLMWorkerImpl> draft_impl_;
+  std::unique_ptr<DecoderWorkerImpl> draft_impl_;
 
 #if defined(USE_NPU)
   void prepare_draft_padding(ModelParams& params,

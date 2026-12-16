@@ -27,8 +27,6 @@ limitations under the License.
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/util/tensor_helper.h"
 #include "runtime/decode_graph_bucket.h"
-#include "runtime/llm_worker_impl.h"
-#include "runtime/vlm_worker_impl.h"
 
 namespace xllm {
 
@@ -139,23 +137,12 @@ SpeculativeWorkerImpl::SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
     impl_->prepare_dp_ep_padding(params);
 #endif
   };
-  auto make_impl = [&]<typename BaseWorker>() {
-    return std::make_unique<
-        SpeculativeModelWorkerImpl<BaseWorker, decltype(prepare_input)>>(
-        std::move(prepare_input),
-        parallel_args,
-        device,
-        target_options,
-        parallel_args.dp_size() > 1);
-  };
-  if (worker_type == WorkerType::LLM) {
-    impl_ = make_impl.template operator()<LLMWorkerImpl>();
-  } else if (worker_type == WorkerType::VLM) {
-    impl_ = make_impl.template operator()<VLMWorkerImpl>();
-  } else {
-    LOG(FATAL) << "Unsupported speculative worker type: "
-               << worker_type.to_string();
-  }
+  impl_ = DecoderWorkerImpl::create_for_speculation(worker_type,
+                                                    parallel_args,
+                                                    device,
+                                                    target_options,
+                                                    parallel_args.dp_size() > 1,
+                                                    std::move(prepare_input));
 }
 
 SpeculativeWorkerImpl::~SpeculativeWorkerImpl() {

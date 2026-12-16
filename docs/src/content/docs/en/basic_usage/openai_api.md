@@ -268,9 +268,8 @@ Leave `best_of` unset for streaming examples; xLLM streams only when `best_of` e
 
 ## Compatibility limits and errors
 
-- For the LLM backend, all implemented sampling controls support schedule overlap either enabled or disabled. MTP also supports `seed` and `bad_words`: constraints and penalties advance through each candidate and bonus token using accepted generated history. Seeded MTP verifies independently sampled target tokens at logical token offsets; fixed seeds are independent of batch position. VLM restrictions are unchanged.
-- The seed and bad-word speculative support described above applies to MTP; other speculative algorithms retain their existing restrictions.
-- For the LLM backend, `min_tokens` supports ordinary generation and MTP. MTP applies the minimum only to target sampling, including each verification candidate and the bonus token; draft sampling remains unconstrained. VLM requests with `min_tokens` still require `num_speculative_tokens=0`.
+- Both LLM and VLM requests accept `seed`, `bad_words`, and `min_tokens` with schedule overlap enabled or disabled. This applies to ordinary generation and to Suffix, MTP, Eagle3, DFlash, DFlash2, and DSpark on supported models and devices.
+- During speculative decoding, the target checks each candidate and the bonus token in order. It uses the logical token position for seeded sampling and blocks tokens that would complete a banned sequence. The target allows EOS and stop-token IDs as soon as the accepted output reaches `min_tokens`. Draft proposals can include tokens that the target will reject.
 - Non-null `prompt_logprobs`, `logprob_token_ids`, `structured_outputs`, and `prompt_embeds` remain unsupported and return HTTP 400.
 - Frequency and presence penalties count generated tokens only; repetition penalties include prompt tokens. Explicit `stop_token_ids` remain active when `ignore_eos=true`.
 - `response_format={"type": "json_schema"}` is unsupported. Chat `json_object` requires the server's JSON-output configuration; it is not JSON Schema support.

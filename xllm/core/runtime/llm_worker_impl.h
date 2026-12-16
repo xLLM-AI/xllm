@@ -27,16 +27,6 @@ class LLMWorkerImpl : public DecoderWorkerImpl {
                 bool is_input_release_deferred = false);
 
   bool init_model(ModelContext& context) override;
-
-  bool write_context_kv(const torch::Tensor& target_hidden,
-                        const torch::Tensor& positions,
-                        const torch::Tensor& slots,
-                        const ModelParams& params);
-
-#if defined(USE_NPU)
-  void prepare_decode_graph_tasks(const DecodeGraphTaskSignal& signal,
-                                  const Stream& signal_stream);
-#endif
 };
 
 }  // namespace xllm
