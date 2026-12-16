@@ -43,7 +43,7 @@ install_system_dependencies() {
         apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build git ca-certificates curl wget \
             unzip pkg-config patchelf libc6-dev libc-bin libibverbs-dev \
-            libgoogle-glog-dev libgflags-dev libjsoncpp-dev libunwind-dev \
+            libjsoncpp-dev libunwind-dev \
             libnuma-dev libpython3-dev libssl-dev libgrpc-dev libgrpc++-dev \
             libprotobuf-dev libyaml-cpp-dev protobuf-compiler-grpc \
             libcurl4-openssl-dev libhiredis-dev liburing-dev libjemalloc-dev \
@@ -60,8 +60,8 @@ install_system_dependencies() {
         package_manager=$(command -v dnf || command -v yum)
         "$package_manager" install -y \
             gcc-c++ make cmake ninja-build git ca-certificates curl wget unzip \
-            pkgconf-pkg-config patchelf libibverbs-devel glog-devel \
-            gflags-devel jsoncpp-devel libunwind-devel numactl-devel \
+            pkgconf-pkg-config patchelf libibverbs-devel \
+            jsoncpp-devel libunwind-devel numactl-devel \
             python3-devel openssl-devel protobuf-devel yaml-cpp-devel \
             libcurl-devel hiredis-devel liburing-devel jemalloc-devel \
             zeromq-devel zstd-devel \
