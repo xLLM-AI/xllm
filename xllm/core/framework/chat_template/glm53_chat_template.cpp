@@ -179,6 +179,42 @@ void append_content(const Message::Content& content,
   }
 }
 
+// GLM has no developer marker. Merge only the initial instruction block,
+// leaving later developer turns at their original positions.
+size_t append_leading_instructions(std::span<const Message> messages,
+                                   bool multimodal,
+                                   std::string& out) {
+  size_t count = 0;
+  bool has_developer = false;
+  for (const auto& message : messages) {
+    if (message.role == "developer") {
+      has_developer = true;
+    } else if (message.role != "system") {
+      break;
+    }
+    ++count;
+  }
+  if (!has_developer) {
+    return 0;
+  }
+
+  out += "<|system|>";
+  bool ends_with_text = false;
+  for (const auto& message : messages.first(count)) {
+    const auto& content = message.content;
+    if (std::visit([](const auto& value) { return value.empty(); }, content)) {
+      continue;
+    }
+    const auto* parts = std::get_if<MMContentVec>(&content);
+    if (ends_with_text && (parts == nullptr || parts->front().type == "text")) {
+      out += "\n\n";
+    }
+    append_content(content, multimodal, out);
+    ends_with_text = parts == nullptr || parts->back().type == "text";
+  }
+  return count;
+}
+
 // Python str.strip() also recognizes U+001C..U+001F and Unicode whitespace.
 std::string_view strip_answer(std::string_view answer) {
   constexpr std::string_view kAscii = " \t\n\r\v\f\x1c\x1d\x1e\x1f";
@@ -371,9 +407,11 @@ std::optional<std::string> Glm53ChatTemplate::apply(
   }
   const bool clear = option_enabled(
       chat_template_kwargs, "clear_thinking", /*fallback=*/false);
-  for (size_t i = 0; i < messages.size(); ++i) {
+  const size_t start = append_leading_instructions(messages, multimodal_, out);
+  for (size_t i = start; i < messages.size(); ++i) {
     const auto& message = messages[i];
-    if (message.role == "user" || message.role == "system") {
+    if (message.role == "user" || message.role == "system" ||
+        message.role == "developer") {
       out += message.role == "user" ? "<|user|>" : "<|system|>";
       append_content(message.content, multimodal_, out);
     } else if (message.role == "assistant") {

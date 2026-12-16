@@ -25,6 +25,11 @@ struct TokenizerArgs;
 
 class ChatTemplateFactory final {
  public:
+  // Service shares the native templates but projects its own Jinja inputs.
+  static std::unique_ptr<ChatTemplate> create_native(
+      const TokenizerArgs& tokenizer_args,
+      const std::string& model_type);
+
   static std::unique_ptr<ChatTemplate> create(
       const TokenizerArgs& tokenizer_args,
       const std::string& model_type);

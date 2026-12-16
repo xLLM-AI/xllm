@@ -30,7 +30,7 @@ checkpoint, device, batch size, or parallel configuration has been validated.
 | Launch and configuration | [`xllm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/xllm.cpp) initializes configuration, assembles runtime options, and creates the master. [`DiTConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/dit_config.h) owns DiT flags; [`ParallelConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/parallel_config.h) owns parallel sizes. |
 | Master and engine | [`DiTMaster`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/dit_master.cpp) connects the engine, scheduler, and request handling. [`DiTEngine::init_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/dit_engine.cpp) initializes workers through the existing distributed worker manager. |
 | Components and weights | [`DiTModelLoader`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/model_loader/dit_model_loader.cpp) reads `model_index.json` and component configurations. Component loaders are transferred to the pipeline for weight loading. A component directory declared in the index may be required even if the pipeline does not execute that component. |
-| Model construction | [`DiTWorkerImpl::init_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/dit_worker_impl.cpp) builds `DiTModelContext`, calls [`create_dit_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/model_registry.cpp), loads weights, and creates `DiTExecutor`. Pipeline registrations select the implementation; the worker can fall back to the configured model ID. |
+| Model construction | [`DiTWorkerImpl::init_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/dit_worker_impl.cpp) builds `DiTModelContext`, calls [`create_dit_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/model_registry.cpp), loads weights, and creates `DiTExecutor`. The worker uses the registered DiT type from the checkpoint and falls back to the configured model ID for unknown types. |
 
 Keep model/component arguments and parallel groups in the existing
 [`DiTModelContext`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/model_context/dit_model_context.h).
@@ -92,7 +92,7 @@ The parallel column concerns the diffusion transformer, not its text encoder.
 | [Flux2](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_flux2.h) | Pipeline text encoder | TP connected; SP not connected in [transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_flux2.h) | Not connected | Pipeline-local image VAE |
 | [Qwen-Image Edit Plus](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_qwenimage_edit_plus.h) | Pipeline Qwen2.5-VL / supplied embeddings | SP connected in [transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_qwen_image.h); no explicit DiT TP wiring | Not connected | Width-parallel VAE; pipeline reads `dit_enable_vae_tiling` |
 | [Wan I2V](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_wan_i2v.h) | Pipeline UMT5 / supplied embeddings | TP and SP connected in [transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_wan.h) | NPU Laser for equal-length Q/K; sparse path selected before dense/Laser | Width-parallel video VAE |
-| [MiniMax-H3](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_minimax_h3.h) | Supplied H3 embeddings and token tags; no raw-text encoder execution | TP and SP connected in [transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_minimax_h3.h) | Opt-in NPU Laser; packed dense attention by default; no sparse path | Video VAE with spatial tile distribution; audio VAE decoded on TP drivers |
+| [MiniMax-H3](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/pipelines/minimax_h3.py) | Supplied H3 embeddings and token tags; no raw-text encoder execution | TP and SP connected in [transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/models/transformers/minimax_h3.py) | Dense by default, optional Laser for FL2VA or RainFusion for supported Ref2VA layouts | Spatially tiled video VAE and driver-side audio decoding |
 
 Other registered paths include [LongCat-Image](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_image.h),
 [LongCat-Image Edit](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_image_edit.h),
@@ -107,33 +107,25 @@ Registration alone does not imply the image/video capabilities in the table.
 | `tp_size`, `sp_size`, `cfg_size` | [`DiTMapping`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/parallel_state/dit_mapping.cpp) checks `TP × SP × CFG × DP = world_size`; CFG is 1 or 2. Current DiT result collection assumes DP = 1. The model must actually use the groups. Wan uses `CFGParallelMixin`; Qwen-Image has its own CFG branch. |
 | `vae_size`, `text_encoder_tp_size` | Overlay subgroups on the same world, not extra ranks multiplied into the world size. Group sizes must divide the world size. The selected VAE/encoder must use the group. H3 does not execute a text encoder. |
 | `dit_sp_communication_overlap` | A model/attention call-site choice, not a new scheduling mode. H3 uses it for SP exchange; overlap does not fuse the separate Q/K/V collectives. |
-| `dit_laser_attention_enabled` | Read by Wan and H3 NPU attention. Wan selects Laser for equal-length Q/K after the sparse branch. H3 selects Laser for at least 2,048 live tokens and head dimensions up to 128, excluding SP padding first. The [Laser wrapper](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/kernels/npu/xllm_ops/laser_attention.cpp) accepts BNSD tensors, preserves BF16/FP16 input dtype, and pads sequence/head dimensions. |
+| `dit_laser_attention_enabled` | Read by Wan and H3 NPU attention. Wan selects Laser for equal-length Q/K after the sparse branch. H3 FL2VA selects Laser for at least 2,048 live tokens and head dimensions up to 128, excluding SP padding first. The [Laser wrapper](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/kernels/npu/xllm_ops/laser_attention.cpp) accepts BNSD tensors, preserves BF16/FP16 input dtype, and pads sequence/head dimensions. |
 | `dit_sparse_attention_*` | Wired through Wan's sparse attention path. Not a generic switch for H3 or the other transformers in the table. |
 | `dit_enable_vae_tiling` | Read by the Qwen-Image Edit Plus pipeline. It does not control H3's model-specific tiling and is separate from `vae_size`. |
 
 ### MiniMax-H3 boundaries
 
-The current H3 pipeline requires batch size 1 and one video per prompt. Its
-conditioning contract is documented in the [H3 recipe](/en/cookbook/diffusion_models/minimax/minimax_h3/).
-`prepare_conditioning()` projects/refines supplied features and prepares rotary
-data once before denoising; it does not tokenize or encode a raw prompt.
+MiniMax-H3 runs with `--model_impl=python` on Ascend. The
+[backend registration](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/npu_model_metadata.h)
+preserves the checkpoint type even with a custom `--model_id`.
+[`PyDiTModel`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/py_dit_model.cpp)
+provides media preprocessing and process group operations to the Python pipeline.
 
-C++ H3 executes every transformer block. Python H3 supports optional Cache-DiT with resident weights and eager execution; see the [H3 recipe](/en/cookbook/diffusion_models/minimax/minimax_h3/).
+Each request supplies H3 prompt embeddings and token tags for one video.
+`prepare_conditioning()` refines these features before denoising. The
+[H3 recipe](/en/cookbook/diffusion_models/minimax/minimax_h3/) covers input
+format, parallel layouts and optional Cache-DiT with resident weights.
 
-H3 uses one `ColumnParallelLinear` with output width `3 × inner_dim` for fused
-QKV projection; its loader accepts the separate Q/K/V checkpoint prefixes. SP still
-exchanges Q, K, and V separately before attention and exchanges the output back.
-On NPU, the default attention path uses packed TND data with live/padding
-boundaries. Opt-in Laser excludes SP padding, uses BNSD tensors, and restores
-padding before the output exchange. When SP is enabled, the total sequence
-length is padded to a multiple of `lcm(SP, 64)`
-before partitioning; head counts must be divisible by TP × SP, and the
-pipeline also checks video/audio projection divisibility. A replacement attention
-kernel must preserve packed boundaries, padding exclusion, dtype, and layout.
-
-The [video VAE](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/autoencoders/autoencoder_kl_minimax_h3_video.h)
-already distributes spatial tiles across `dit_vae_group_`, gathers them, and
-blends overlaps. It runs tiles locally when the group has one rank or there are
-fewer tiles than ranks. This differs from `VaeParallelMixin`'s width partition.
-With `vae_size=1`, H3 decodes locally on TP drivers; increasing SP alone does not
-distribute VAE decoding. Only the worker driver returns the final RPC result.
+The [video VAE](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/models/vaes/minimax_h3_vae.py)
+uses all ranks (`vae_size = world_size`). When there are at least as many
+spatial tiles as ranks, the group distributes and gathers the tiles and the
+driver blends their overlaps. With fewer tiles, the default decoder runs
+locally on the driver.

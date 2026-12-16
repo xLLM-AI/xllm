@@ -57,9 +57,11 @@ xllm serve \
   output shared memory per worker.
 - Keep `TP × SP = N`, CFG1 and DP1. Other layouts include TP2/SP2 on four
   devices and TP2/SP4 or TP4/SP2 on eight.
-- The BF16 backbone uses MindIE-SD Laser Attention. All devices decode spatial
-  video tiles in parallel. The audio VAE does not use tiling. Set
-  `--dit_minimax_h3_video_vae_fp16=false` to restore FP32 video decoding.
+- `--vae_size` must equal `--nnodes`. Devices decode spatial video tiles in
+  parallel when there are enough tiles for all ranks. Otherwise, the driver
+  decodes video locally. The driver always decodes audio.
+- The BF16 backbone uses MindIE-SD Laser Attention. Set
+  `--dit_minimax_h3_video_vae_fp16=false` to restore the default FP32 video decoding.
 
 ## Request format
 

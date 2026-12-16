@@ -52,8 +52,10 @@ xllm serve \
 
 - `fl2va` 不传首尾帧时执行 T2VA。每个 worker 需要 16 MiB 输入和 640 MiB 输出共享内存。
 - 保持 `TP × SP = N`、CFG1、DP1。4 卡也可用 TP2/SP2，8 卡也可用 TP2/SP4 或 TP4/SP2。
-- BF16 主干使用 MindIE-SD Laser Attention。视频 VAE 在全部卡上并行解码空间切片，
-  音频 VAE 不参与切片。设置 `--dit_minimax_h3_video_vae_fp16=false` 可恢复 FP32 视频解码。
+- `--vae_size` 必须等于 `--nnodes`。视频空间切片数足够时，各卡并行解码，
+  否则由主进程本地解码。音频始终由主进程解码。
+- BF16 主干使用 MindIE-SD Laser Attention。设置 `--dit_minimax_h3_video_vae_fp16=false`
+  可恢复默认的 FP32 视频解码。
 
 ## 请求约定
 

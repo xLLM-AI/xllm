@@ -192,7 +192,7 @@ const char* validate_minimax_h3_ref2va_request(const DiTRequestParams& params) {
 
 std::string resolve_dit_model_type(const std::string& checkpoint_model_type,
                                    const std::string& model_id) {
-  return ModelRegistry::has_dit_model_factory(checkpoint_model_type)
+  return ModelRegistry::get_model_backend(checkpoint_model_type) == "dit"
              ? checkpoint_model_type
              : model_id;
 }

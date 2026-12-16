@@ -81,22 +81,11 @@ def _get_model_backend(model_type: str) -> str:
     return backend
 
 
-def _infer_model_type_and_backend(model_path: str) -> tuple[str | None, str]:
+def _infer_backend(model_path: str) -> str:
     model_index_path = os.path.join(model_path, "model_index.json")
     if os.path.exists(model_index_path):
         data = _read_json(model_index_path)
         if "_diffusers_version" in data:
-            return None, "dit"
+            return "dit"
 
-    model_type = _infer_model_type(model_path)
-    return model_type, _get_model_backend(model_type)
-
-
-def _configure_cpp_chat_template(
-    use_cpp_chat_template: bool,
-    model_type: str,
-) -> None:
-    configure = getattr(xllm_export, "configure_cpp_chat_template", None)
-    if not callable(configure):
-        raise ValueError("xllm_export.configure_cpp_chat_template is not available. Please rebuild xllm_export.")
-    configure(use_cpp_chat_template, model_type)
+    return _get_model_backend(_infer_model_type(model_path))

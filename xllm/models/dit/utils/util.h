@@ -16,14 +16,15 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
-#include <cstddef>
+#include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
+#include <utility>
 #include <vector>
 
-#include "core/framework/state_dict/state_dict.h"
-#include "lanczos_resample.h"
 #include "models/dit/schedulers/flowmatch_euler_discrete_scheduler.h"
+#include "models/dit/utils/lanczos_resample.h"
 
 namespace xllm::dit {
 
@@ -134,55 +135,6 @@ inline int64_t product_checked(const std::vector<int64_t>& factors) {
   return product;
 }
 
-inline torch::Tensor normalize_latents(const torch::Tensor& latents,
-                                       const torch::Tensor& mean,
-                                       const torch::Tensor& stddev) {
-  return ((latents.to(torch::kFloat32) - mean.to(latents.device())) /
-          stddev.to(latents.device()))
-      .contiguous();
-}
-
-inline torch::Tensor denormalize_latents(const torch::Tensor& latents,
-                                         const torch::Tensor& mean,
-                                         const torch::Tensor& stddev) {
-  return (latents.to(torch::kFloat32) * stddev.to(latents.device()) +
-          mean.to(latents.device()))
-      .contiguous();
-}
-
-// FP32 RMS normalization over the last dimension, optionally scaled by
-// `weight` (skipped when undefined). Shared by the MiniMax-H3 transformer
-// qk-norm modules and its video VAE attention.
-inline torch::Tensor rms_norm(const torch::Tensor& input,
-                              const torch::Tensor& weight,
-                              double eps) {
-  torch::Tensor x = input.to(torch::kFloat32);
-  torch::Tensor variance = x.pow(2).mean(-1, true);
-  torch::Tensor output = x * torch::rsqrt(variance + eps);
-  if (weight.defined()) {
-    output = output * weight.to(output.device(), output.scalar_type());
-  }
-  return output.to(input.scalar_type());
-}
-
-// Applies rotary position embedding over the leading `cos.size(-1)` features
-// of `hidden_states` (the trailing features pass through unchanged). `cos` and
-// `sin` must already be broadcastable against `hidden_states`, e.g. [B,S,D]
-// for a [B,S,D] input or [B,S,1,D] for a [B,S,H,D] input. Shared by the
-// MiniMax-H3 transformer attention and its video VAE attention.
-inline torch::Tensor apply_rotary(const torch::Tensor& hidden_states,
-                                  const torch::Tensor& cos,
-                                  const torch::Tensor& sin) {
-  const int64_t rotary_dim = cos.size(-1);
-  torch::Tensor rotary = hidden_states.slice(-1, 0, rotary_dim);
-  torch::Tensor pass = hidden_states.slice(-1, rotary_dim);
-  std::vector<torch::Tensor> chunks = rotary.chunk(2, -1);
-  torch::Tensor rotated = torch::cat({-chunks[1], chunks[0]}, -1);
-  rotary = rotary * cos.to(hidden_states.scalar_type()) +
-           rotated * sin.to(hidden_states.scalar_type());
-  return torch::cat({rotary, pass}, -1).contiguous();
-}
-
 // Slices the TP rank-local shard out of a fused SwiGLU projection weight.
 //
 // Checkpoints store the fused gate/up projection as two stacked halves, so a
@@ -200,28 +152,6 @@ inline torch::Tensor shard_swiglu_weight(const torch::Tensor& weight,
   const torch::Tensor& second = weight.slice(0, ffn_dim);
   return torch::cat(
       {first.chunk(tp_size, 0)[tp_rank], second.chunk(tp_size, 0)[tp_rank]}, 0);
-}
-
-// Loads/verifies every block of a ModuleList with the "prefix<i>." scheme.
-template <typename Block>
-void load_module_list(torch::nn::ModuleListImpl& list,
-                      const StateDict& state_dict,
-                      const std::string& prefix,
-                      size_t index_offset = 0) {
-  for (size_t i = 0; i < list.size(); ++i) {
-    list[i]->as<Block>()->load_state_dict(state_dict.get_dict_with_prefix(
-        prefix + std::to_string(i + index_offset) + "."));
-  }
-}
-
-template <typename Block>
-void verify_module_list(torch::nn::ModuleListImpl& list,
-                        const std::string& prefix,
-                        size_t index_offset = 0) {
-  for (size_t i = 0; i < list.size(); ++i) {
-    list[i]->as<Block>()->verify_loaded_weights(
-        prefix + std::to_string(i + index_offset) + ".");
-  }
 }
 
 }  // namespace xllm::dit

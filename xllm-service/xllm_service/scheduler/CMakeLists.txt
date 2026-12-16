@@ -30,7 +30,7 @@ cc_library(
   DEPS
     :response_handler
     :chat_template
-    :deepseek_v4_cpp_chat_template
+    :chat_template_factory
     :model_type
     :common
     :etcd_client
