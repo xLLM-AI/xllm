@@ -60,14 +60,20 @@ DEFINE_string(dit_online_quantization,
 
 DEFINE_bool(dit_minimax_h3_rainfusion_enabled,
             false,
-            "Enable MiniMax-H3 RainFusion on the PyTorch Ref2VA path. Requires "
-            "Python TileLang JIT kernels and TP2/SP8/VAE16 on A3 or "
+            "Enable Python MiniMax-H3 RainFusion with TileLang. T2VA requires "
+            "FL2VA without keyframes and TP4/SP1/VAE4 on Ascend 910B2. "
+            "Ref2VA requires TP2/SP8/VAE16 on A3 or "
             "TP2/SP2/VAE4, TP2/SP4/VAE8, TP4/SP2/VAE8 or TP8/SP1/VAE8 "
             "on Ascend 910B2; an "
-            "unmet topology fails model creation. Uses the fixed "
+            "unmet topology fails model creation. Defaults to the "
             "sparse-middle-steps policy on zero-based steps [8, 36) of an "
             "eligible 50-step request; unsupported geometries or step counts "
             "use dense attention.");
+
+DEFINE_bool(dit_minimax_h3_rainfusion_wide,
+            false,
+            "Extend enabled T2VA RainFusion to steps [4, 46) instead of "
+            "[8, 36). This can reduce generation quality.");
 
 DEFINE_bool(dit_minimax_h3_vae_decoder_partition,
             false,
@@ -144,6 +150,7 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_online_quantization);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_video_vae_fp16);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_rainfusion_enabled);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_rainfusion_wide);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_vae_decoder_partition);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_generation_image_area_max);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_image_size);
@@ -168,6 +175,7 @@ void DiTConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_online_quantization);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_video_vae_fp16);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_rainfusion_enabled);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_rainfusion_wide);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_vae_decoder_partition);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_generation_image_area_max);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_vae_image_size);
@@ -201,6 +209,8 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
       config_json, default_config, dit_online_quantization);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_minimax_h3_rainfusion_enabled);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_minimax_h3_rainfusion_wide);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_minimax_h3_vae_decoder_partition);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -244,6 +254,10 @@ void DiTConfig::initialize() {
   CHECK(dit_online_quantization() == "none" || w8a8_dynamic_enabled())
       << "Invalid dit_online_quantization: " << dit_online_quantization()
       << ". Expected none or w8a8_dynamic.";
+  if (dit_minimax_h3_rainfusion_wide()) {
+    CHECK(dit_minimax_h3_rainfusion_enabled() && dit_h3_task_type() == "fl2va")
+        << "dit_minimax_h3_rainfusion_wide requires enabled T2VA RainFusion";
+  }
   if (!cache_dit_config().empty()) {
     std::ifstream file(cache_dit_config());
     CHECK(file.is_open()) << "Cannot open Cache-DiT config: "
