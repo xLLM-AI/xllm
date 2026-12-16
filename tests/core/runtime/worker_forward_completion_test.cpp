@@ -512,6 +512,59 @@ class WorkerForwardCompletionTest
                      torch::tensor({8, 13, 13}, torch::kInt64)));
   }
 
+  template <typename Worker>
+  void verify_min_tokens(const std::string& backend) {
+    const bool overlap = std::get<2>(GetParam());
+    const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+    const ParallelArgs parallel_args(
+        /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
+    runtime::Options options;
+    options.backend(backend).enable_schedule_overlap(overlap).enable_graph(
+        false);
+    Worker worker(parallel_args, device, options);
+    auto observation = std::make_shared<ForwardObservation>();
+    ASSERT_TRUE(
+        initialize_model(worker, parallel_args, device, backend, observation));
+
+    Device execution_device(device);
+    auto stream = execution_device.current_stream();
+    for (const bool use_mrope : {false, true}) {
+      SCOPED_TRACE(use_mrope);
+      ForwardInput input(/*is_multimodal=*/backend == "vlm");
+      auto& params = input.input_params;
+      params.meta.num_sequences = 3;
+      params.meta.batch_forward_type = BatchForwardType::PREFILL;
+      const auto integers =
+          torch::TensorOptions().device(device).dtype(torch::kInt32);
+      const auto longs = integers.dtype(torch::kInt64);
+      input.token_ids = torch::tensor({1, 2, 3, 4, 5}, integers);
+      // The middle chunk has no logits. The selected tokens are at logical
+      // positions 6 and 7 even when the rotary coordinates are compressed.
+      input.positions = use_mrope ? torch::zeros({3, 5}, integers)
+                                  : torch::tensor({5, 6, 3, 4, 7}, integers);
+      params.attention.device.q_cu_seq_lens =
+          torch::tensor({0, 2, 4, 5}, integers);
+      params.attention.device.kv_seq_lens = torch::tensor({7, 5, 8}, integers);
+      auto& sampling = input.sampling_params;
+      sampling.logits_indices() = torch::tensor({1, 4}, integers);
+      sampling.min_token_positions() = torch::tensor({7, 7}, longs);
+      sampling.min_token_ids() = torch::tensor({{2}, {2}}, longs);
+      sampling.min_tokens_remaining() = torch::tensor({0, 1}, longs);
+      observation->logits =
+          torch::tensor({{0.0F, 1.0F, 9.0F}, {0.0F, 1.0F, 9.0F}},
+                        integers.dtype(torch::kFloat32));
+      auto output = overlap ? worker.execute_no_sync_on_stream(
+                                  input, *stream, std::get<1>(GetParam()))
+                            : worker.step(input);
+      ASSERT_EQ(stream->synchronize(), 0);
+      ASSERT_TRUE(output.has_value());
+      EXPECT_TRUE(torch::equal(output->sample_output.next_tokens.cpu(),
+                               torch::tensor({1, 2}, torch::kInt64)));
+      EXPECT_TRUE(torch::equal(sampling.min_tokens_remaining().cpu(),
+                               torch::tensor({0, 1}, torch::kInt64)));
+    }
+  }
+
   template <typename Worker, typename Input>
   void verify_kv_push(const std::string& backend,
                       bool emit_hidden,
@@ -718,6 +771,14 @@ TEST_P(WorkerForwardCompletionTest, PreparesSamplingAfterForwardAndLogits) {
     verify_sampling_history<LLMWorkerImpl, ForwardInput>("llm");
   } else {
     verify_sampling_history<VLMWorkerImpl, ForwardInput>("vlm");
+  }
+}
+
+TEST_P(WorkerForwardCompletionTest, AllowsEosAtTheMinimumLogicalPosition) {
+  if (std::get<0>(GetParam()) == WorkerKind::LLM) {
+    verify_min_tokens<LLMWorkerImpl>("llm");
+  } else {
+    verify_min_tokens<VLMWorkerImpl>("vlm");
   }
 }
 

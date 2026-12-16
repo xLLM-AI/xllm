@@ -16,23 +16,29 @@ limitations under the License.
 #pragma once
 
 #include <atb/atb_infer.h>
-#include <glog/logging.h>
+#include <c10/util/Logging.h>
 
 #include <memory>
 #include <unordered_map>
 
 namespace xllm_kernel {
 
+inline void check_atb_status(atb::Status status, const char* operation) {
+  CHECK(status == 0) << "ATB " << operation << " failed with status " << status;
+}
+
 // Contexts retain ATB tiling resources used by captured graphs. Keep them for
 // the worker lifetime, independently of each capture's temporary operation.
 class AtbContext final {
  public:
   explicit AtbContext(aclrtStream stream) {
-    CHECK_EQ(atb::CreateContext(&context_), 0);
-    CHECK_EQ(context_->SetExecuteStream(stream), 0);
+    check_atb_status(atb::CreateContext(&context_), "CreateContext");
+    check_atb_status(context_->SetExecuteStream(stream), "SetExecuteStream");
   }
 
-  ~AtbContext() { CHECK_EQ(atb::DestroyContext(context_), 0); }
+  ~AtbContext() {
+    check_atb_status(atb::DestroyContext(context_), "DestroyContext");
+  }
 
   AtbContext(const AtbContext&) = delete;
   AtbContext& operator=(const AtbContext&) = delete;

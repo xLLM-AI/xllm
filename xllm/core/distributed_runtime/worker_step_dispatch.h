@@ -43,8 +43,9 @@ inline uint32_t get_workers_per_dp_rank(uint32_t worker_count,
 }
 
 // Inputs and their borrowed tensor storage stay alive until every RPC
-// completes. Engines retain their own policy for absent outputs, including
-// empty VLM ranks.
+// completes. A successful empty shard still returns a RawForwardOutput.
+// RPC and shared-memory read failures must stop the step before the engine
+// acknowledges the shared KV mappings or submits EPLB results.
 template <typename Input>
 WorkerStepResults dispatch_worker_step(
     const std::vector<std::shared_ptr<WorkerClient>>& workers,
@@ -70,8 +71,13 @@ WorkerStepResults dispatch_worker_step(
   }
 
   auto results = folly::collectAll(futures).get();
-  for (const auto& result : results) {
-    CHECK(result.hasValue()) << "Failed to execute model, worker RPC failed";
+  for (size_t rank = 0; rank < results.size(); ++rank) {
+    const auto& result = results[rank];
+    CHECK(result.hasValue())
+        << "Failed to execute model, worker RPC failed at rank " << rank << ": "
+        << result.exception().what();
+    CHECK(result.value().has_value())
+        << "Failed to execute model, missing result from worker rank " << rank;
   }
   return results;
 }
@@ -94,9 +100,11 @@ WorkerStepResults collect_worker_step_results(
     futures.emplace_back(std::invoke(get_result, *workers[worker_rank]));
   }
   auto results = folly::collectAll(futures).get();
-  for (const auto& result : results) {
+  for (size_t index = 0; index < results.size(); ++index) {
+    const auto& result = results[index];
     CHECK(result.hasValue() && result.value().has_value())
-        << "Failed to get last step results, result has no value";
+        << "Failed to get last step results, result has no value at rank "
+        << index * stride;
   }
   return results;
 }

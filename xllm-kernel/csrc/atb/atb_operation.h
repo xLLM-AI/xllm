@@ -16,7 +16,6 @@ limitations under the License.
 #pragma once
 
 #include <atb/atb_infer.h>
-#include <glog/logging.h>
 #include <torch/types.h>
 #include <torch_npu/csrc/core/npu/NPUGraphsUtils.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
@@ -37,28 +36,32 @@ class AtbOperation final {
   template <typename Param>
   AtbOperation(aclrtStream stream, const Param& param)
       : context_(get_context(stream)) {
-    CHECK_EQ(atb::CreateOperation(param, &operation_), 0);
+    check_atb_status(atb::CreateOperation(param, &operation_),
+                     "CreateOperation");
   }
 
-  ~AtbOperation() { CHECK_EQ(atb::DestroyOperation(operation_), 0); }
+  ~AtbOperation() {
+    check_atb_status(atb::DestroyOperation(operation_), "DestroyOperation");
+  }
 
   AtbOperation(const AtbOperation&) = delete;
   AtbOperation& operator=(const AtbOperation&) = delete;
 
   uint64_t setup(const atb::VariantPack& pack) {
     uint64_t workspace_size = 0;
-    CHECK_EQ(operation_->Setup(pack, workspace_size, context_->get()), 0);
+    check_atb_status(operation_->Setup(pack, workspace_size, context_->get()),
+                     "Setup");
     return workspace_size;
   }
 
   void execute(const atb::VariantPack& pack,
                void* workspace,
                uint64_t workspace_size) {
-    CHECK_EQ(operation_->Execute(pack,
-                                 static_cast<uint8_t*>(workspace),
-                                 workspace_size,
-                                 context_->get()),
-             0);
+    check_atb_status(operation_->Execute(pack,
+                                         static_cast<uint8_t*>(workspace),
+                                         workspace_size,
+                                         context_->get()),
+                     "Execute");
   }
 
  private:

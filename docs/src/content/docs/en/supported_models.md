@@ -40,8 +40,8 @@ Language models for chat, reasoning, and text generation.
 | DeepSeek-V3.2 | ✅ | ✅ | ❌ | Not yet available |
 | DeepSeek-V4 | ✅ | ✅ | — | [Guide ↗](/en/cookbook/autoregressive_models/deepseek/deepseek_v4/) |
 | Qwen2 / Qwen2.5 / QwQ | ❌ | ✅ | ✅ | Not yet available |
-| Qwen3 | ✅ | ✅ | ✅ | Not yet available |
-| Qwen3 MoE | ✅ | ✅ | ✅ | Not yet available |
+| Qwen3 | ✅ | ✅ | ✅ | [Guide ↗](/en/cookbook/autoregressive_models/qwen/qwen3/) |
+| Qwen3 MoE | ✅ | ✅ | ✅ | [Guide ↗](/en/cookbook/autoregressive_models/qwen/qwen3/) |
 | Qwen3.5 | ✅ | ✅ | — | [Guide ↗](/en/cookbook/autoregressive_models/qwen/qwen3_5/) |
 | GLM-5 | ✅ | ✅ | ❌ | [Guide ↗](/en/cookbook/autoregressive_models/glm/glm_5/) |
 | GLM-5.1 / GLM-5.2 / GLM-5.3 | ✅ | ✅ | — | [Guide ↗](/en/cookbook/autoregressive_models/glm/glm_5/) |
@@ -63,7 +63,7 @@ Vision-language models for understanding images and text.
 | Model / family | Ascend NPU | Cambricon MLU | Hygon DCU | Deployment guide |
 | :--- | :---: | :---: | :---: | :--- |
 | Qwen2.5-VL | ❌ | ✅ | ✅ | Not yet available |
-| Qwen3-VL (dense) | ✅ | ✅ | ✅ | Not yet available |
+| Qwen3-VL (dense) | ✅ | ✅ | ✅ | [Guide ↗](/en/cookbook/autoregressive_models/qwen/qwen3_vl/) |
 | Qwen3-VL MoE | ❌ | ✅ | ✅ | Not yet available |
 | GLM-5.3-Flash-VL | ✅ | — | — | [Preview guide ↗](/en/cookbook/autoregressive_models/glm/glm_5_3_flash/) |
 
