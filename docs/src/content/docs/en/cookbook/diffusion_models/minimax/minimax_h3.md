@@ -4,10 +4,8 @@ sidebar:
   order: 1
 ---
 
-Generate an MP4 with stereo audio on one Ascend 910B2 host using Python eager
-execution, a BF16 backbone, MindIE-SD Laser Attention, FP16 video VAE and Cache-DiT.
-With no keyframes, `fl2va` runs text-to-video-and-audio (T2VA). **Prepare text
-conditioning first**: a prompt string alone is not enough.
+This guide shows how to deploy MiniMax-H3 for text-to-video-and-audio (T2VA)
+using xLLM's Python pipeline on a single host with 4 or 8 Ascend 910B2 NPUs.
 
 ## Choose a layout
 
@@ -26,7 +24,9 @@ quality ranking. Check your own prompts before choosing a layout.
 | 8 | 8 | 1 | 8 | 36.576 | 30,331 |
 | 8 | 4 | 2 | 8 | 38.014 | 35,177 |
 
-Measured on xLLM `1696e73e2` with CANN 9.3.0.P256, using the 50-step recipe
+The benchmark used `fl2va` without keyframes, a BF16 backbone, MindIE-SD Laser
+Attention, FP16 video VAE and Cache-DiT. We measured latency on xLLM `1696e73e2`
+with CANN 9.3.0.P256, using the 50-step recipe
 below at 1344×768, 124 frames and 24 FPS. Each layout ran one four-step warm-up,
 then three sequential requests (bedroom, violin and stream), once each.
 The mean covers local HTTP submission through the full response read, excluding
