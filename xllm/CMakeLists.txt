@@ -109,9 +109,7 @@ if(USE_NPU)
   endforeach()
 endif()
 
-# link brpc
-target_link_libraries(xllm PRIVATE glog::glog brpc leveldb::leveldb protobuf::libprotobuf ${OpenCV_LIBS} ${FFMPEG_LIBRARIES})
-add_dependencies(xllm brpc-static)
+target_link_libraries(xllm PRIVATE glog::glog unofficial::brpc::brpc protobuf::libprotobuf ${OpenCV_LIBS} ${FFMPEG_LIBRARIES})
 
 if(USE_NPU)
   set(COMMON_LIBS

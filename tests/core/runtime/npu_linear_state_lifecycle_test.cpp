@@ -25,6 +25,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/model/seq_lens.h"
 #include "framework/config/model_config.h"
 #include "framework/model/model_args.h"
 #include "framework/model/model_params.h"
@@ -281,7 +282,8 @@ class NpuLinearStateLifecycleTest
     input.input_params.meta.num_sequences = rows;
     input.input_params.meta.q_max_seq_len = 1;
     input.input_params.meta.batch_forward_type = forward_type;
-    input.input_params.attention.host.q_seq_lens.assign(rows, 1);
+    util::fill_query_start_loc(input.input_params.attention.host.q_cu_seq_lens,
+                               std::vector<int32_t>(rows, /*value=*/1));
     input.input_params.attention.host.kv_cache_tokens_nums =
         std::move(cached_tokens);
     input.input_params.embedding.linear_state_ids = std::move(write_ids);

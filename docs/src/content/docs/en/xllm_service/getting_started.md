@@ -7,21 +7,18 @@ title: "Build and run"
 
 Build service in a Linux development environment with CMake 3.27 or later, a compiler supporting C++20, Rust/Cargo, Python with PyTorch, Git and the native build tools required by its dependencies. For Ascend engines, prepare the compatible xLLM/CANN environment using [Quick start](/en/getting_started/quick_start/). Install the etcd server separately using the [official releases](https://github.com/etcd-io/etcd/releases).
 
-Service uses vcpkg for dependencies including Boost, gRPC, Protobuf, OpenSSL and ZeroMQ. CMake detects PyTorch's C++ ABI; use a consistent build environment.
+The development image includes the synchronous etcd C++ client under `/opt/xllm/etcd`. On an older image or a custom Linux installation, set `VCPKG_ROOT` to a bootstrapped vcpkg checkout and run `bash docker/install_etcd_cpp.sh` from the xLLM repository root before configuring Service.
+
+For a user-local installation, set `ETCD_CPP_INSTALL_PREFIX` to a writable directory before running the script. Add that directory to `CMAKE_PREFIX_PATH` when configuring Service.
 
 ## Build service
 
 ```bash
 git clone https://github.com/xLLM-AI/xllm.git
-cd xllm
-git submodule update --init third_party/brpc third_party/cpprestsdk third_party/etcd_cpp_apiv3 \
-    third_party/minja third_party/sentencepiece
-cd xllm-service
+cd xllm/xllm-service
 cmake -S . -B build
 cmake --build build --target xllm_master_serving --parallel 8
 ```
-
-If Boost locale/interprocess headers are missing when reusing a vcpkg installation, repair those packages with the triplet matching your architecture (`arm64-linux` or `x64-linux`) and rerun CMake. Avoid copying a vcpkg build from a different architecture or ABI.
 
 ## Run the service tests
 

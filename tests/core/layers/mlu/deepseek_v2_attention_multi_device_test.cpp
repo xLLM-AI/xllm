@@ -31,6 +31,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/framework/model_context/model_context.h"
 #include "core/framework/parallel_state/parallel_topology.h"
 #include "core/framework/quantization/quant_args.h"
@@ -567,7 +568,7 @@ AttentionMetadata create_decode_metadata(const torch::TensorOptions& options) {
   metadata.block_table = torch::zeros({1, 4}, int_options);
   metadata.block_table[0][0] = 1;
   metadata.slot_mapping = torch::tensor({1}, int_options);
-  metadata.set_query_lengths(/*lengths=*/{1});
+  metadata.q_cu_seq_lens_host_ = {0, 1};
   metadata.max_seq_len = 1;
   metadata.total_kv_len = 1;
   metadata.compute_dtype = "half";
@@ -591,7 +592,8 @@ AttentionMetadata create_batch_decode_metadata(
     metadata.block_table[i][0] = i + 1;
   }
   metadata.slot_mapping = torch::arange(1, batch_size + 1, int_options);
-  metadata.set_query_lengths(std::vector<int32_t>(batch_size, /*value=*/1));
+  metadata.q_cu_seq_lens_host_ = util::query_start_loc<int64_t>(
+      std::vector<int32_t>(batch_size, /*value=*/1));
   metadata.max_seq_len = 1;
   metadata.total_kv_len = batch_size;
   metadata.compute_dtype = "half";
@@ -607,7 +609,7 @@ AttentionMetadata create_prefill_metadata(const torch::TensorOptions& options,
   metadata.kv_seq_lens = torch::tensor({seq_len}, int_options);
   metadata.block_table = torch::zeros({1, 4}, int_options);
   metadata.slot_mapping = torch::arange(seq_len, int_options);
-  metadata.set_query_lengths({seq_len});
+  metadata.q_cu_seq_lens_host_ = {0, seq_len};
   metadata.max_seq_len = seq_len;
   metadata.total_kv_len = seq_len;
   metadata.compute_dtype = "half";
@@ -627,7 +629,7 @@ AttentionMetadata create_chunked_metadata(const torch::TensorOptions& options,
   metadata.block_table = torch::zeros({1, 4}, int_options);
   metadata.block_table[0][0] = 1;
   metadata.slot_mapping = torch::arange(prefix_len, ctx_len, int_options);
-  metadata.set_query_lengths({chunk_len});
+  metadata.q_cu_seq_lens_host_ = {0, chunk_len};
   metadata.max_seq_len = ctx_len;
   metadata.total_kv_len = ctx_len;
   metadata.compute_dtype = "half";
@@ -1481,8 +1483,9 @@ int32_t run_sparse_prefill_child(int32_t rank,
              torch::arange(160,
                            160 + std::max(second_length - 32, int32_t{0}),
                            int_options)});
-        metadata.set_query_lengths(/*lengths=*/{17, second_length});
-        metadata.max_seq_len = metadata.max_query_len();
+        metadata.q_cu_seq_lens_host_ = {0, 17, 17 + second_length};
+        metadata.max_seq_len =
+            util::max_query_len(metadata.q_cu_seq_lens_host_);
         torch::Tensor positions =
             torch::cat({torch::arange(17, int_options),
                         torch::arange(second_length, int_options)});
@@ -2106,7 +2109,7 @@ int32_t run_attention_topk_share_dummy_run_test_child(int32_t rank,
         // Output-layer pass on a dummy run: the indexer is skipped, so no fresh
         // sparse block table is computed.
         AttentionMetadata dummy_metadata = create_decode_metadata(options);
-        dummy_metadata.is_dummy = true;
+        dummy_metadata.q_cu_seq_lens_host_ = {0};
         DsaTopkTransfer output_transfer = DsaTopkTransfer::capture_output();
         attention->forward(positions,
                            hidden_states,
@@ -2116,10 +2119,6 @@ int32_t run_attention_topk_share_dummy_run_test_child(int32_t rank,
                            &output_transfer);
         xllm_device.synchronize_default_stream();
 
-        // A dummy run must not yield a usable sparse top-k table (width
-        // index_topk), so a Shared layer cannot legally reuse it. The decoder
-        // therefore has to disable cross-layer sharing whenever
-        // attn_metadata.is_dummy is set.
         const DsaTopkState* dummy_topk = output_transfer.output();
         const bool produced_sparse_topk =
             dummy_topk != nullptr && dummy_topk->block_tables().dim() == 2 &&

@@ -38,8 +38,8 @@ limitations under the License.
 #include "api_service/openai_json.h"
 #include "api_service/openai_request.h"
 #include "api_service/stream_call.h"
-#include "core/framework/chat_template/deepseek_v32_cpp_template.h"
-#include "core/framework/chat_template/deepseek_v4_cpp_template.h"
+#include "core/framework/chat_template/deepseek_v32_chat_template.h"
+#include "core/framework/chat_template/deepseek_v4_chat_template.h"
 #include "tests/api_service/http_protocol_test_fixture.h"
 
 namespace xllm::api_service {
@@ -83,15 +83,11 @@ TEST(ChatCompletionRequestTest, TextContentReachesNativeTemplates) {
     ASSERT_TRUE(decode_chat_request(std::move(json), &request).ok());
     EXPECT_EQ(request.model(), model);
     const auto messages = mm_service_utils::build_text_messages(request);
-    TokenizerArgs args;
-    args.bos_token("<｜begin▁of▁sentence｜>");
     const std::string expected =
         "<｜begin▁of▁sentence｜><｜User｜>hello\nworld<｜Assistant｜></think>";
     const nlohmann::ordered_json kwargs = {{"thinking", false}};
-    EXPECT_EQ(DeepseekV32CppTemplate(args).apply(messages, {}, kwargs),
-              expected);
-    EXPECT_EQ(DeepseekV4CppTemplate(args).apply(messages, {}, kwargs),
-              expected);
+    EXPECT_EQ(DeepseekV32ChatTemplate().apply(messages, {}, kwargs), expected);
+    EXPECT_EQ(DeepseekV4ChatTemplate().apply(messages, {}, kwargs), expected);
   }
 }
 

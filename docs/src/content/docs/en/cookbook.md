@@ -17,6 +17,7 @@ support across families.
 | Qwen | [Qwen3.5](/en/cookbook/autoregressive_models/qwen/qwen3_5/), [Qwen3](/en/cookbook/autoregressive_models/qwen/qwen3/), [Qwen3-Next](/en/cookbook/autoregressive_models/qwen/qwen3_next/), [Qwen3-VL](/en/cookbook/autoregressive_models/qwen/qwen3_vl/), [Qwen2.5-VL](/en/cookbook/autoregressive_models/qwen/qwen2_5_vl/) |
 | DeepSeek | [DeepSeek-V4](/en/cookbook/autoregressive_models/deepseek/deepseek_v4/), [DeepSeek-V3.2](/en/cookbook/autoregressive_models/deepseek/deepseek_v3_2/), [DeepSeek-V3.1](/en/cookbook/autoregressive_models/deepseek/deepseek_v3_1/), [DeepSeek-V3](/en/cookbook/autoregressive_models/deepseek/deepseek_v3/), [DeepSeek-R1](/en/cookbook/autoregressive_models/deepseek/deepseek_r1/) |
 | GLM | [GLM-5.3-Flash](/en/cookbook/autoregressive_models/glm/glm_5_3_flash/), [GLM-5.2](/en/cookbook/autoregressive_models/glm/glm_5_2/), [GLM-5.1](/en/cookbook/autoregressive_models/glm/glm_5_1/), [GLM-5](/en/cookbook/autoregressive_models/glm/glm_5/) |
+| MiniMax | [MiniMax-M3](/en/cookbook/autoregressive_models/minimax/minimax_m3/) |
 
 ## Diffusion models
 

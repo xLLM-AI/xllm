@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_output.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/framework/request/sequence.h"
@@ -169,7 +170,7 @@ class HybridConv1dMockLM final : public CausalLM {
     const bool register_graph_task =
         graph_context != nullptr && graph_context->capturing;
     if (register_graph_task && params.meta.batch_forward_type.is_decode() &&
-        params.meta.q_max_seq_len > 1) {
+        util::max_query_len(params.attention.host.q_cu_seq_lens) > 1) {
       captured_spec_verify_block_tables_ = params.attention.device.block_tables;
     }
 
@@ -186,11 +187,13 @@ class HybridConv1dMockLM final : public CausalLM {
 
       const bool is_target_verify =
           params.meta.batch_forward_type.is_decode() &&
-          params.meta.q_max_seq_len > 1;
+          util::max_query_len(params.attention.host.q_cu_seq_lens) > 1;
       const std::vector<int64_t> empty_host_args;
       const std::vector<int64_t> cache_indices(
           params.embedding.linear_state_ids.begin(),
           params.embedding.linear_state_ids.end());
+      const auto& offsets = params.attention.host.q_cu_seq_lens;
+      const std::vector<int64_t> q_cu_seq_lens(offsets.begin(), offsets.end());
       const auto& nat_ref =
           is_target_verify ? params.num_accepted_tokens_host : empty_host_args;
 
@@ -208,7 +211,7 @@ class HybridConv1dMockLM final : public CausalLM {
             conv_weight_,
             conv_cache,
             std::optional<torch::Tensor>(),
-            torch::IntArrayRef(params.parallel.query_start_loc),
+            torch::IntArrayRef(q_cu_seq_lens),
             torch::IntArrayRef(cache_indices),
             torch::IntArrayRef(empty_host_args),
             torch::IntArrayRef(nat_ref),
@@ -240,7 +243,7 @@ class HybridConv1dMockLM final : public CausalLM {
             conv_weight_,
             conv_cache,
             std::optional<torch::Tensor>(),
-            torch::IntArrayRef(params.parallel.query_start_loc),
+            torch::IntArrayRef(q_cu_seq_lens),
             torch::IntArrayRef(cache_indices),
             torch::IntArrayRef(empty_host_args),
             torch::IntArrayRef(nat_ref),
@@ -464,17 +467,6 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
     return cloned;
   }
 
-  void populate_query_start_loc(ModelParams& params) {
-    const auto& q_seq_lens = params.attention.host.q_seq_lens;
-    params.parallel.query_start_loc.clear();
-    params.parallel.query_start_loc.reserve(q_seq_lens.size() + 1);
-    params.parallel.query_start_loc.push_back(0);
-    for (auto len : q_seq_lens) {
-      params.parallel.query_start_loc.push_back(
-          params.parallel.query_start_loc.back() + len);
-    }
-  }
-
   std::unique_ptr<Batch> create_decode_batch(uint32_t batch_size,
                                              int32_t token_seed = 100) {
     auto batch = std::make_unique<Batch>();
@@ -556,7 +548,6 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
     auto capture_fi =
         capture_batch->prepare_forward_input(model_args_, nullptr);
     capture_fi = capture_fi.to(*device_, kDtype);
-    populate_query_start_loc(capture_fi.input_params);
 
     auto kv_graph = create_hybrid_kv_caches();
     auto graph_exec = std::make_unique<npu::AclGraphExecutorImpl>(
@@ -575,7 +566,6 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
         create_decode_batch_with_prompts(replay_prompts, /*token_seed=*/300);
     auto replay_fi = replay_batch->prepare_forward_input(model_args_, nullptr);
     replay_fi = replay_fi.to(*device_, kDtype);
-    populate_query_start_loc(replay_fi.input_params);
 
     auto kv_eager = clone_kv_caches(kv_graph);
     auto graph_out = graph_exec->run({replay_fi.token_ids},
@@ -612,8 +602,10 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
     fi.input_params.meta.q_max_seq_len = num_spec_tokens;
     fi.input_params.meta.num_sequences = num_sequences;
 
-    fi.input_params.attention.host.q_seq_lens.assign(
-        static_cast<size_t>(num_sequences), num_spec_tokens);
+    util::fill_query_start_loc(
+        fi.input_params.attention.host.q_cu_seq_lens,
+        std::vector<int32_t>(static_cast<size_t>(num_sequences),
+                             num_spec_tokens));
     auto& mask = fi.input_params.linear_state_validity_mask;
     mask.clear();
     for (int32_t count : fi.input_params.attention.host.kv_cache_tokens_nums) {
@@ -678,8 +670,6 @@ class AclGraphTaskUpdateTest : public ::testing::Test {
     }
     fi.input_params.attention.host.q_cu_seq_lens = q_cu_vec;
 
-    populate_query_start_loc(fi.input_params);
-
     fi.input_params.attention.rebuild_device_buffer(*device_);
   }
 
@@ -710,7 +700,6 @@ TEST_F(AclGraphTaskUpdateTest, CaptureReplayVsEagerDecodeBranch) {
     auto batch = create_decode_batch(/*batch_size=*/3);
     auto input = batch->prepare_forward_input(model_args_, nullptr);
     input = input.to(*device_, kDtype);
-    populate_query_start_loc(input.input_params);
     const auto original_ids = input.input_params.embedding.linear_state_ids;
     const auto original_device_ids =
         input.input_params.embedding.linear_state_indices.clone();
@@ -759,7 +748,6 @@ TEST_F(AclGraphTaskUpdateTest, DcpReplayUpdatesZeroShardAcrossBlockBoundary) {
         {std::vector<int32_t>(prompt_size, token_seed)}, token_seed);
     auto input = batch->prepare_forward_input(model_args_, nullptr);
     input = input.to(*device_, kDtype);
-    populate_query_start_loc(input.input_params);
     return input;
   };
 
@@ -803,7 +791,6 @@ TEST_F(AclGraphTaskUpdateTest,
 
   auto forward_input = batch->prepare_forward_input(model_args_, nullptr);
   forward_input = forward_input.to(*device_, kDtype);
-  populate_query_start_loc(forward_input.input_params);
 
   auto kv_eager = create_hybrid_kv_caches();
   auto eager_out = shared_workspace_model->forward({forward_input.token_ids},
@@ -841,7 +828,6 @@ TEST_F(AclGraphTaskUpdateTest,
   ASSERT_FALSE(batch->empty());
   auto forward_input = batch->prepare_forward_input(model_args_, nullptr);
   forward_input = forward_input.to(*device_, kDtype);
-  populate_query_start_loc(forward_input.input_params);
 
   auto kv_eager = create_hybrid_kv_caches();
   auto eager_out = non_qwen_model->forward({forward_input.token_ids},
@@ -913,7 +899,6 @@ TEST_F(AclGraphTaskUpdateTest,
       create_decode_batch_with_prompts(prompts_run1, /*token_seed=*/100);
   auto fi1 = batch1->prepare_forward_input(model_args_, nullptr);
   fi1 = fi1.to(*device_, kDtype);
-  populate_query_start_loc(fi1.input_params);
 
   auto kv_graph = create_hybrid_kv_caches();
   auto graph_exec = std::make_unique<npu::AclGraphExecutorImpl>(
@@ -938,7 +923,6 @@ TEST_F(AclGraphTaskUpdateTest,
       create_decode_batch_with_prompts(prompts_run2, /*token_seed=*/200);
   auto fi2 = batch2->prepare_forward_input(model_args_, nullptr);
   fi2 = fi2.to(*device_, kDtype);
-  populate_query_start_loc(fi2.input_params);
 
   EXPECT_NE(fi1.input_params.embedding.linear_state_ids,
             fi2.input_params.embedding.linear_state_ids)

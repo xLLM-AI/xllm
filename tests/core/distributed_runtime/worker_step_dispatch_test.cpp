@@ -64,7 +64,7 @@ class RecordingStepWorker final : public WorkerClient {
   folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
       const ForwardInput& input,
       std::shared_ptr<ForwardInputEncoding> encoding) override {
-    if (input.has_multimodal()) {
+    if (input.uses_vlm_transport()) {
       ++vlm_step_calls_;
     } else {
       ++llm_step_calls_;

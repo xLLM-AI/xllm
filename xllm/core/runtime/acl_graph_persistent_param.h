@@ -182,17 +182,12 @@ class GraphPersistentParam final {
   torch::Tensor persistent_mask_fill_template_;
   torch::Tensor hidden_states_;
 
-  torch::Tensor q_seq_lens_;
   torch::Tensor kv_seq_lens_;
   torch::Tensor seq_lens_default_;
-  std::vector<int32_t> persistent_host_q_seq_lens_;
   std::vector<int32_t> persistent_host_kv_seq_lens_;
-  std::vector<int32_t> capture_host_q_seq_lens_;
-  std::vector<int32_t> capture_host_kv_seq_lens_;
 
   // for deepseekv3.2
   torch::Tensor q_cu_seq_lens_;
-  torch::Tensor q_cu_seq_lens_default_;
 
   // for mtp model
   torch::Tensor persistent_embedding_;

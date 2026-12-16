@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_output.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/framework/model_context/model_context.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/request/sequence.h"
@@ -909,7 +910,9 @@ TEST(AclGraphPersistentParamTest, PaddingUsesInstanceOptionsForLmHead) {
   ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 3;
-  params.attention.host.q_seq_lens = {1, 1, 1};
+  params.attention.host.q_cu_seq_lens = {0, 1, 2, 3};
+  params.attention.device.q_cu_seq_lens =
+      make_cpu_tensor(params.attention.host.q_cu_seq_lens);
   params.attention.host.kv_seq_lens = {1, 1, 1};
   params.parallel.dp_ep_padding_data
       .attn_padding_idx(torch::tensor({0, 1, 2}, torch::kInt32))
@@ -963,10 +966,11 @@ TEST(AclGraphPersistentParamTest, SpecVerifyMetadataUsesTokenCapacity) {
   ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = kValidateRows;
-  params.attention.host.q_seq_lens.assign(kValidateRows, 1);
+  util::fill_query_start_loc(params.attention.host.q_cu_seq_lens,
+                             std::vector<int32_t>(kValidateRows, /*value=*/1));
   params.attention.host.kv_seq_lens.assign(kValidateRows, 8);
-  params.attention.device.q_seq_lens =
-      torch::ones({kValidateRows}, int_options);
+  params.attention.device.q_cu_seq_lens =
+      torch::arange(kValidateRows + 1, int_options);
   params.attention.device.kv_seq_lens =
       torch::full({kValidateRows}, 8, int_options);
   params.attention.device.new_cache_slots =
@@ -983,8 +987,8 @@ TEST(AclGraphPersistentParamTest, SpecVerifyMetadataUsesTokenCapacity) {
                               /*padded_num_tokens=*/kValidateRows,
                               /*return_capture_params=*/true);
   ASSERT_TRUE(capture_params.has_value());
-  EXPECT_EQ(capture_params->attention.device.q_seq_lens.size(/*dim=*/0),
-            kValidateRows);
+  EXPECT_EQ(capture_params->attention.device.q_cu_seq_lens.numel(),
+            kValidateRows + 1);
   EXPECT_EQ(capture_params->attention.device.block_tables.size(/*dim=*/0),
             kValidateRows);
 }
@@ -1028,10 +1032,11 @@ TEST_P(HybridSpecVerifyPaddingTest, MetadataCoversBucketPadding) {
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = kNumSequences;
   params.meta.q_max_seq_len = kSpecWidth;
-  params.attention.host.q_seq_lens.assign(kNumSequences, kSpecWidth);
+  util::fill_query_start_loc(params.attention.host.q_cu_seq_lens,
+                             std::vector<int32_t>(kNumSequences, kSpecWidth));
   params.attention.host.kv_seq_lens.assign(kNumSequences, 8);
-  params.attention.device.q_seq_lens =
-      torch::full({kNumSequences}, kSpecWidth, int_options);
+  params.attention.device.q_cu_seq_lens = torch::arange(
+      /*start=*/0, (kNumSequences) * (kSpecWidth) + 1, kSpecWidth, int_options);
   params.attention.device.kv_seq_lens =
       torch::full({kNumSequences}, 8, int_options);
   params.attention.device.new_cache_slots =
@@ -1070,9 +1075,10 @@ TEST_P(HybridSpecVerifyPaddingTest, MetadataCoversBucketPadding) {
   EXPECT_TRUE(
       torch::equal(capture_params->embedding.linear_state_read_indices.cpu(),
                    torch::tensor(expected_read_ids, torch::kInt32)));
-  EXPECT_EQ(capture_params->attention.host.q_seq_lens, expected_query_lengths);
+  EXPECT_EQ(util::make_q_seq_lens(capture_params->attention.host.q_cu_seq_lens),
+            expected_query_lengths);
   EXPECT_TRUE(
-      torch::equal(capture_params->attention.device.q_seq_lens.cpu(),
+      torch::equal(capture_params->attention.device.q_cu_seq_lens.diff().cpu(),
                    torch::tensor(expected_query_lengths, torch::kInt32)));
 }
 
@@ -1199,7 +1205,6 @@ TEST(AclGraphPersistentParamTest, SpecVerifyGraphUpdateSupportsRuntimeBatch) {
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = kBatchSize;
   params.meta.q_max_seq_len = kSpecWidth;
-  params.attention.host.q_seq_lens = {kSpecWidth, kSpecWidth};
   params.attention.host.kv_seq_lens = {20, 30};
   params.attention.host.new_cache_slots = {31, 32, 33, 34, 41, 42, 43, 44};
   params.attention.host.block_tables =
@@ -1281,7 +1286,9 @@ TEST(AclGraphPersistentParamTest, DecodeUpdatesEplbMaskWithoutSpecAttention) {
   ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 2;
-  params.attention.host.q_seq_lens = {1, 1};
+  params.attention.host.q_cu_seq_lens = {0, 1, 2};
+  params.attention.device.q_cu_seq_lens =
+      make_cpu_tensor(params.attention.host.q_cu_seq_lens);
   params.attention.host.kv_seq_lens = {1, 1};
   params.expert.eplb_decode_token_mask =
       torch::tensor({true, false}, torch::kBool);
@@ -1303,7 +1310,9 @@ TEST(AclGraphPersistentParamTest, DecodeUpdatesEplbMaskWithoutSpecAttention) {
                    torch::tensor({true, false, false, false}, torch::kBool)));
 
   params.meta.num_sequences = 1;
-  params.attention.host.q_seq_lens = {1};
+  params.attention.host.q_cu_seq_lens = {0, 1};
+  params.attention.device.q_cu_seq_lens =
+      make_cpu_tensor(params.attention.host.q_cu_seq_lens);
   params.attention.host.kv_seq_lens = {1};
   params.expert.eplb_decode_token_mask = torch::tensor({false}, torch::kBool);
   tokens = torch::tensor({3}, torch::kInt);
@@ -1339,7 +1348,9 @@ TEST(AclGraphPersistentParamTest, DecodePadsEachDpRankEplbMaskIndependently) {
   ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 3;
-  params.attention.host.q_seq_lens = {1, 1, 1};
+  params.attention.host.q_cu_seq_lens = {0, 1, 2, 3};
+  params.attention.device.q_cu_seq_lens =
+      make_cpu_tensor(params.attention.host.q_cu_seq_lens);
   params.attention.host.kv_seq_lens = {1, 1, 1};
   params.parallel.dp_global_token_nums = {1, 2};
   params.expert.eplb_decode_token_mask =

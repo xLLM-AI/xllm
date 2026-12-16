@@ -37,7 +37,7 @@ limitations under the License.
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "framework/chat_template/chat_template_factory.h"
-#include "framework/chat_template/jinja_chat_template.h"
+#include "framework/chat_template/rust_chat_template.h"
 #include "framework/model/model_args.h"
 #include "framework/request/request_params.h"
 #include "framework/tokenizer/tokenizer_args.h"
@@ -118,12 +118,12 @@ class DisconnectableCall final : public Call {
   bool disconnected_ = false;
 };
 
-// Jinja chat template stub. The base constructor parses a trivial literal
-// template (no Jinja tags, so it never fails to parse), while apply is
-// overridden to return a fixed prompt or report failure on demand.
-class FakeJinjaChatTemplate final : public JinjaChatTemplate {
+class FakeChatTemplate final : public ChatTemplate {
  public:
-  FakeJinjaChatTemplate() : JinjaChatTemplate(make_template_args()) {}
+  std::optional<std::string> apply(
+      const ChatMessages& messages) const override {
+    return apply(messages, {}, {});
+  }
 
   std::optional<std::string> apply(
       const ChatMessages& /*messages*/,
@@ -138,12 +138,6 @@ class FakeJinjaChatTemplate final : public JinjaChatTemplate {
   void set_succeed(bool succeed) { succeed_ = succeed; }
 
  private:
-  static TokenizerArgs make_template_args() {
-    TokenizerArgs args;
-    args.chat_template("hello");
-    return args;
-  }
-
   bool succeed_ = true;
   std::string rendered_prompt_ = "rendered prompt";
 };
@@ -164,7 +158,7 @@ class VLMRequestFactoryTest : public ::testing::Test {
   std::unique_ptr<VLMRequestFactory> make_factory(int32_t vocab_size = 1000,
                                                   int32_t max_position = 2048) {
     processor_ = std::make_unique<FakeProcessor>();
-    chat_template_ = std::make_unique<FakeJinjaChatTemplate>();
+    chat_template_ = std::make_unique<FakeChatTemplate>();
     tokenizer_ = std::make_unique<FakeTokenizer>(vocab_size);
     model_args_.vocab_size(vocab_size)
         .max_position_embeddings(max_position)
@@ -181,7 +175,7 @@ class VLMRequestFactoryTest : public ::testing::Test {
   }
 
   std::unique_ptr<FakeProcessor> processor_;
-  std::unique_ptr<FakeJinjaChatTemplate> chat_template_;
+  std::unique_ptr<FakeChatTemplate> chat_template_;
   std::unique_ptr<FakeTokenizer> tokenizer_;
   ModelArgs model_args_;
   Options options_;
@@ -823,16 +817,10 @@ TEST_F(VLMRequestFactoryTest,
 }
 
 class VLMChatTemplateTest
-    : public ::testing::TestWithParam<std::tuple<std::string, bool, bool>> {};
+    : public ::testing::TestWithParam<std::tuple<std::string, bool>> {};
 
 TEST_P(VLMChatTemplateTest, GenerationAndCountingUseSelectedTemplate) {
-  const auto& [model_type, use_cpp_template, thinking] = GetParam();
-  auto& model_config = ModelConfig::get_instance();
-  const bool previous_use_cpp = model_config.use_cpp_chat_template();
-  ScopeGuard restore_config([previous_use_cpp] {
-    ModelConfig::get_instance().use_cpp_chat_template(previous_use_cpp);
-  });
-  model_config.use_cpp_chat_template(use_cpp_template);
+  const auto& [model_type, thinking] = GetParam();
 
   TokenizerArgs tokenizer_args;
   tokenizer_args.bos_token("<｜begin▁of▁sentence｜>")
@@ -865,8 +853,9 @@ TEST_P(VLMChatTemplateTest, GenerationAndCountingUseSelectedTemplate) {
   messages.emplace_back("user", std::string("hello"));
 
   std::string expected =
-      use_cpp_template ? "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜>"
-                       : "jinja:hello";
+      model_type == "qwen3"
+          ? "jinja:hello"
+          : "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜>";
   expected += thinking ? "<think>" : "</think>";
   std::vector<int32_t> expected_tokens;
   ASSERT_TRUE(tokenizer->encode(expected, &expected_tokens));
@@ -884,12 +873,12 @@ TEST_P(VLMChatTemplateTest, GenerationAndCountingUseSelectedTemplate) {
   EXPECT_EQ(request->state().prompt_tokens, expected_tokens);
 }
 
-INSTANTIATE_TEST_SUITE_P(Deepseek,
+INSTANTIATE_TEST_SUITE_P(ModelTemplates,
                          VLMChatTemplateTest,
                          ::testing::Combine(::testing::Values("deepseek_v32",
                                                               "deepseek_v4",
-                                                              "deepseek_v41"),
-                                            ::testing::Bool(),
+                                                              "deepseek_v41",
+                                                              "qwen3"),
                                             ::testing::Bool()));
 
 class BatchTextTokenizer final : public Tokenizer {
@@ -957,7 +946,7 @@ class VLMTextBatchTest : public ::testing::Test {
         std::make_unique<MultimodalProcessor<TextPromptProcessor>>(
             model_args_, tokenizer_, args, pad_length),
         8);
-    chat_template_ = std::make_unique<JinjaChatTemplate>(args);
+    chat_template_ = std::make_unique<RustChatTemplate>(args);
     return std::make_unique<VLMRequestFactory>(processor_.get(),
                                                chat_template_.get(),
                                                tokenizer_.get(),
@@ -988,6 +977,43 @@ class VLMTextBatchTest : public ::testing::Test {
   std::vector<std::optional<RequestOutput>> outputs_;
   std::vector<int32_t> calls_;
 };
+
+TEST_F(VLMTextBatchTest, RejectsOnlyMediaRowsOnATextDecoder) {
+  auto factory = make_factory();
+  acquire_slots(/*count=*/3);
+  std::vector<MMData> data(3);
+  data[1] = MMData(MMType::IMAGE, MMItemVec{MMDataItem(MMType::IMAGE)});
+  auto requests =
+      factory->create_batch(std::vector<std::string>{"left", "image", "right"},
+                            std::move(data),
+                            {RequestParams{}},
+                            capture(/*size=*/3));
+
+  ASSERT_EQ(requests.size(), 3u);
+  EXPECT_NE(requests[0], nullptr);
+  EXPECT_EQ(requests[1], nullptr);
+  EXPECT_NE(requests[2], nullptr);
+  EXPECT_EQ(calls_, (std::vector<int32_t>{0, 1, 0}));
+  ASSERT_TRUE(outputs_[1].has_value());
+  EXPECT_EQ(outputs_[1]->status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 2);
+  requests.clear();
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(VLMTextBatchTest, RejectsMediaWhenCountingChatTokens) {
+  auto factory = make_factory();
+  MMInputItem image;
+  image.type = MMType::IMAGE;
+  image.decode_image = torch::ones({3, 2, 2});
+  int32_t count = 0;
+  std::vector<Message> messages;
+  messages.emplace_back("user", std::string("image question"));
+  const Status status = factory->count_chat_tokens(
+      std::move(messages), RequestParams{}, MMInput({image}), count);
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(status.message(), "Media input requires a multimodal model.");
+}
 
 TEST_F(VLMTextBatchTest, JsonReasoningUsesInstanceDefaultsAndRequestOverrides) {
   struct TestCase {

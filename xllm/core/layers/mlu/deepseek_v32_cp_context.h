@@ -19,11 +19,11 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
-#include <numeric>
 #include <optional>
 #include <utility>
 #include <vector>
 
+#include "core/framework/model/seq_lens.h"
 #include "core/kv_cache/layout/kv_shard_layout.h"
 #include "core/layers/mlu/dcp_batch_metadata.h"
 #include "framework/parallel_state/parallel_state.h"
@@ -34,18 +34,6 @@ limitations under the License.
 namespace xllm::layer::v32_cp {
 
 using PaddedGatherHandle = xllm::parallel_state::GatherAsyncCtx;
-
-inline torch::Tensor make_cp_prefix(const std::vector<int32_t>& seq_lens,
-                                    const torch::TensorOptions& options) {
-  std::vector<int32_t> cu_lens = {0};
-  cu_lens.reserve(seq_lens.size() + 1);
-  int32_t token_num = 0;
-  for (int32_t seq_len : seq_lens) {
-    token_num += seq_len;
-    cu_lens.push_back(token_num);
-  }
-  return torch::tensor(cu_lens, options);
-}
 
 inline AttentionMetadata build_local_prefill_attention_metadata(
     const AttentionMetadata& base_attn_metadata,
@@ -68,29 +56,20 @@ inline AttentionMetadata build_local_prefill_attention_metadata(
 
   AttentionMetadata local_attn_metadata = base_attn_metadata;
   const torch::Device device = base_attn_metadata.q_cu_seq_lens.device();
+  local_attn_metadata.q_cu_seq_lens_host_ =
+      util::query_start_loc<int64_t>(seg_q_tokens);
   local_attn_metadata.q_cu_seq_lens =
-      make_cp_prefix(seg_q_tokens, int32_options).to(device);
+      torch::tensor(local_attn_metadata.q_cu_seq_lens_host_, int32_options)
+          .to(device);
   local_attn_metadata.kv_cu_seq_lens =
-      make_cp_prefix(seg_suffix_k_lens, int32_options).to(device);
+      torch::tensor(util::query_start_loc(seg_suffix_k_lens), int32_options)
+          .to(device);
   // Local CP metadata stays on the live suffix view. Cached prefix tokens are
   // addressed later through seg_ctx_lens + block_table in the indexer path.
   local_attn_metadata.kv_seq_lens =
       torch::tensor(seg_suffix_k_lens, int32_options).to(device);
-  local_attn_metadata.set_query_lengths(std::move(seg_q_tokens));
   local_attn_metadata.max_seq_len = max_seq_len;
   return local_attn_metadata;
-}
-
-inline std::vector<int32_t> build_seq_offsets(
-    const std::vector<int32_t>& seq_lens) {
-  std::vector<int32_t> offsets;
-  offsets.reserve(seq_lens.size());
-  int32_t offset = 0;
-  for (int32_t seq_len : seq_lens) {
-    offsets.push_back(offset);
-    offset += seq_len;
-  }
-  return offsets;
 }
 
 template <typename GetLength>
@@ -131,8 +110,6 @@ struct DeepseekV32CPContext {
   v32_cp::DeepseekV32CPCommPlan comm_plan;
   AttentionMetadata local_attn_metadata;
   std::vector<v32_cp::DeepseekV32CPSegment> local_segments;
-  std::vector<int32_t> seg_q_starts_cpu;
-  std::vector<int32_t> req_q_offsets_cpu;
   std::vector<int32_t> req_ctx_offsets_cpu;
 
   torch::Tensor seg_q_cu_lens_2col;
@@ -164,26 +141,20 @@ inline std::optional<DeepseekV32CPContext> build_deepseek_v32_cp_context(
   const int32_t world_size = cp_group.world_size();
   const int32_t curr_rank = cp_group.rank();
 
-  const std::vector<int32_t> q_seq_lens =
-      v32_cp::extract_q_seq_lens(base_attn_metadata);
-  const std::vector<int32_t> ctx_seq_lens =
-      v32_cp::extract_ctx_seq_lens(base_attn_metadata);
-  CHECK(!q_seq_lens.empty())
-      << "deepseek_v32 context parallel requires non-empty prefill requests.";
-  for (int32_t seq_len : q_seq_lens) {
-    if (seq_len < world_size) {
-      return std::nullopt;
-    }
+  const auto& q_cu_seq_lens = base_attn_metadata.q_cu_seq_lens_host_;
+  if (q_cu_seq_lens.size() == 1) {
+    return std::nullopt;
   }
-
   const int32_t total_tokens = static_cast<int32_t>(tokens.numel());
-  CHECK_EQ(total_tokens,
-           std::accumulate(q_seq_lens.begin(), q_seq_lens.end(), int32_t{0}))
+  CHECK_EQ(q_cu_seq_lens.back(), total_tokens)
       << "tokens.numel() must match total prefill tokens.";
-
-  DeepseekV32CPContext context;
+  if (std::ranges::min(util::q_seq_lens_view(q_cu_seq_lens)) < world_size) {
+    return std::nullopt;
+  }
+  const auto ctx_seq_lens = v32_cp::extract_ctx_seq_lens(base_attn_metadata);
   const auto all_segments =
-      v32_cp::build_all_cp_segments(world_size, q_seq_lens, ctx_seq_lens);
+      v32_cp::build_all_cp_segments(world_size, q_cu_seq_lens, ctx_seq_lens);
+  DeepseekV32CPContext context;
   context.local_segments =
       v32_cp::build_local_cp_segments(curr_rank, all_segments);
   const auto& local_segments = context.local_segments;
@@ -210,14 +181,8 @@ inline std::optional<DeepseekV32CPContext> build_deepseek_v32_cp_context(
     context.local_attn_metadata.block_table =
         base_attn_metadata.block_table.index_select(0, request_index);
   }
-  context.seg_q_starts_cpu.reserve(local_segments.size());
-  int32_t segment_query_start = 0;
-  for (const auto& segment : local_segments) {
-    context.seg_q_starts_cpu.push_back(segment_query_start);
-    segment_query_start += segment.q_tokens;
-  }
-  context.req_q_offsets_cpu = build_seq_offsets(q_seq_lens);
-  context.req_ctx_offsets_cpu = build_seq_offsets(ctx_seq_lens);
+  context.req_ctx_offsets_cpu = util::query_start_loc(ctx_seq_lens);
+  context.req_ctx_offsets_cpu.pop_back();
   context.seg_q_cu_lens_2col = build_segment_length_matrix(
       local_segments,
       [](const auto& segment) { return segment.q_tokens; },
@@ -252,7 +217,7 @@ inline std::optional<DeepseekV32CPContext> build_deepseek_v32_cp_context(
     context.local_attn_metadata.slot_mapping =
         reorder_by_index(base_attn_metadata.slot_mapping, local_reorder_index);
     if (kv_shard_layout.has_value()) {
-      if (base_attn_metadata.is_prefill() && !base_attn_metadata.is_dummy) {
+      if (base_attn_metadata.is_prefill()) {
         auto [sorted_slots, sorted_rows] =
             build_prefill_slot_order(context.gathered_slot_mapping);
         context.sorted_gathered_slot_mapping_int64 =

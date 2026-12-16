@@ -338,15 +338,13 @@ def _capture_test_model(
     backend = SimpleNamespace(
         reset_forward=MagicMock(),
         prepare_dsa_metadata_for_forward=MagicMock(),
-        localize_dsa_metadata_for_cp=MagicMock(),
     )
     metadata = SimpleNamespace(
         dsa_graph_mode=False,
         dsa_metadata=SimpleNamespace(input_rope_by_ratio={}),
-        is_dummy=True,
         is_prefill=False,
         is_chunked_prefill=False,
-        q_seq_lens_host=None,
+        q_cu_seq_lens_host_values=[0],
         kv_seq_lens_host=torch.empty(0, dtype=torch.int32),
     )
     monkeypatch.setattr(
@@ -446,9 +444,8 @@ def test_layer_capture_restores_global_rows_with_context_parallelism(
     )
     input_ids = torch.arange(1, token_count + 1)
     positions = torch.arange(token_count)
-    metadata.is_dummy = False
     metadata.is_prefill = True
-    metadata.q_seq_lens_host = torch.tensor([token_count])
+    metadata.q_cu_seq_lens_host_values = [0, token_count]
     metadata.kv_seq_lens_host = torch.tensor([token_count])
     for rotary in (model.rotary, model.compress_rotary):
         rotary.cos_sin_cache = torch.zeros((token_count, 2))
@@ -619,7 +616,6 @@ def test_moe_loader_prepares_down_scales_for_each_quantization(
         expected_scale = expected_scale.transpose(1, 2).contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
     else:
         assert moe.experts_w13_scale.dtype == torch.float32
-        assert moe.experts_w2_offset.dtype == torch.float32
         expected_scale = expected_scale.squeeze(-1).to(torch.bfloat16)
     torch.testing.assert_close(moe.experts_w2_scale, expected_scale, rtol=0, atol=0)
 
@@ -692,7 +688,9 @@ def test_moe_reduction_collective_order(
     monkeypatch.setattr(
         deepseek_v4, "moe_gating_top_k_hash", lambda **_: (torch.ones(1, 1), torch.zeros(1, 1, dtype=torch.int32), None)
     )
-    monkeypatch.setattr(kernels, "grouped_moe_with_selected_experts", lambda hidden, *_: torch.ones_like(hidden))
+    monkeypatch.setattr(
+        kernels, "grouped_moe_with_selected_experts", lambda hidden, *_, **_kwargs: torch.ones_like(hidden)
+    )
     monkeypatch.setattr(moe.shared_experts, "forward", lambda hidden: torch.full_like(hidden, 2.0))
     output = moe(torch.zeros(1, 4))
 

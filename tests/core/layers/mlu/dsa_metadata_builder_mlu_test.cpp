@@ -38,25 +38,17 @@ ModelParams make_params(BatchForwardType forward_type,
   params.meta.batch_forward_type = forward_type;
   params.meta.num_sequences = static_cast<int32_t>(q_cu_lens.size()) - 1;
   params.meta.actual_num_sequences = params.meta.num_sequences;
-  params.meta.q_max_seq_len = 0;
   params.meta.kv_max_seq_len = 0;
-  std::vector<int32_t> q_lens;
   std::vector<int32_t> kv_lens;
-  q_lens.reserve(q_cu_lens.size() - 1);
   kv_lens.reserve(kv_cu_lens.size() - 1);
   for (int32_t idx = 1; idx < static_cast<int32_t>(q_cu_lens.size()); ++idx) {
-    const int32_t q_len = q_cu_lens[idx] - q_cu_lens[idx - 1];
     const int32_t kv_len = kv_cu_lens[idx] - kv_cu_lens[idx - 1];
-    q_lens.emplace_back(q_len);
     kv_lens.emplace_back(kv_len);
-    params.meta.q_max_seq_len = std::max(params.meta.q_max_seq_len, q_len);
     params.meta.kv_max_seq_len = std::max(params.meta.kv_max_seq_len, kv_len);
   }
-  params.attention.host.q_seq_lens = q_lens;
   params.attention.host.kv_seq_lens = kv_lens;
-  params.attention.host.q_cu_seq_lens.assign(q_cu_lens.begin() + 1,
+  params.attention.host.q_cu_seq_lens.assign(q_cu_lens.begin(),
                                              q_cu_lens.end());
-  params.attention.device.q_seq_lens = torch::tensor(q_lens, torch::kInt32);
   params.attention.device.kv_seq_lens = torch::tensor(kv_lens, torch::kInt32);
   params.attention.device.q_cu_seq_lens =
       torch::tensor(params.attention.host.q_cu_seq_lens, torch::kInt32);
@@ -95,9 +87,8 @@ TEST(DSAMetadataBuilderMluTest, BuildsCanonicalSeqMetadataFromCuLens) {
             std::vector<int64_t>({0, 2, 3}));
   EXPECT_EQ(tensor_vec(metadata.kv_cu_seq_lens),
             std::vector<int64_t>({0, 5, 9}));
-  EXPECT_EQ(tensor_vec(metadata.q_seq_lens), std::vector<int64_t>({2, 1}));
   EXPECT_EQ(tensor_vec(metadata.kv_seq_lens), std::vector<int64_t>({5, 4}));
-  EXPECT_EQ(tensor_vec(dsa.q_seq_lens), std::vector<int64_t>({2, 1}));
+  EXPECT_EQ(tensor_vec(dsa.q_seq_lens), (std::vector<int64_t>{2, 1}));
   EXPECT_EQ(tensor_vec(dsa.kv_seq_lens), std::vector<int64_t>({5, 4}));
   EXPECT_EQ(dsa.query_start_offsets, std::vector<int64_t>({0, 2, 3}));
   EXPECT_EQ(dsa.start_pos_vec, std::vector<int64_t>({3, 3}));
@@ -110,7 +101,6 @@ TEST(DSAMetadataBuilderMluTest, EmptyDpRankParamsBuildOneTokenDsaMetadata) {
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 0;
   params.meta.actual_num_sequences = 0;
-  params.meta.q_max_seq_len = 0;
   params.meta.kv_max_seq_len = 0;
   params.parallel.dp_global_token_nums = {1, 0, 1, 0};
   std::vector<DSAGroupInfo> group_infos = {{DSACacheType::SLIDING_WINDOW, 1, 1},
@@ -121,10 +111,8 @@ TEST(DSAMetadataBuilderMluTest, EmptyDpRankParamsBuildOneTokenDsaMetadata) {
 
   ASSERT_EQ(params.meta.num_sequences, 1);
   ASSERT_EQ(params.meta.actual_num_sequences, 1);
-  ASSERT_EQ(params.meta.q_max_seq_len, 1);
   ASSERT_GE(params.meta.kv_max_seq_len, 128);
   ASSERT_TRUE(params.attention.device.new_cache_slots.defined());
-  ASSERT_TRUE(params.attention.device.q_seq_lens.defined());
   ASSERT_TRUE(params.attention.device.kv_seq_lens.defined());
   ASSERT_EQ(params.multi_block_tables.size(), group_infos.size());
 
@@ -140,31 +128,9 @@ TEST(DSAMetadataBuilderMluTest, EmptyDpRankParamsBuildOneTokenDsaMetadata) {
                                    /*window_size=*/128);
 
   ASSERT_NE(metadata.dsa_metadata, nullptr);
-  EXPECT_FALSE(metadata.is_dummy);
-  EXPECT_EQ(tensor_vec(metadata.q_seq_lens), std::vector<int64_t>({1}));
   EXPECT_EQ(tensor_vec(metadata.kv_seq_lens), std::vector<int64_t>({128}));
   EXPECT_TRUE(
       torch::equal(metadata.slot_mapping, torch::tensor({0}, torch::kInt32)));
-}
-
-TEST(DSAMetadataBuilderMluTest, UsesAttentionMetadataSeqLens) {
-  ModelParams params =
-      make_params(BatchForwardType::PREFILL, {0, 2, 3}, {0, 5, 9});
-  params.attention.host.q_cu_seq_lens.clear();
-  params.attention.host.kv_cu_seq_lens.clear();
-  params.attention.host.q_seq_lens = {99};
-  params.attention.host.kv_seq_lens = {199};
-
-  AttentionMetadata metadata =
-      build_metadata(params, torch::tensor({3, 4, 8}, torch::kInt32));
-
-  ASSERT_NE(metadata.dsa_metadata, nullptr);
-  EXPECT_EQ(tensor_vec(metadata.q_cu_seq_lens),
-            std::vector<int64_t>({0, 2, 3}));
-  EXPECT_EQ(tensor_vec(metadata.kv_cu_seq_lens),
-            std::vector<int64_t>({0, 5, 9}));
-  EXPECT_EQ(tensor_vec(metadata.q_seq_lens), std::vector<int64_t>({2, 1}));
-  EXPECT_EQ(tensor_vec(metadata.kv_seq_lens), std::vector<int64_t>({5, 4}));
 }
 
 TEST(DSAMetadataBuilderMluTest, PreservesAttentionFlags) {
@@ -182,10 +148,9 @@ TEST(DSAMetadataBuilderMluTest, PreservesAttentionFlags) {
   EXPECT_TRUE(mixed_metadata.is_chunked_prefill());
 
   ModelParams dummy = make_params(BatchForwardType::DECODE, {0}, {0});
-  dummy.meta.q_max_seq_len = 0;
   AttentionMetadata dummy_metadata =
       build_metadata(dummy, torch::empty({0}, torch::kInt32));
-  EXPECT_TRUE(dummy_metadata.is_dummy);
+  EXPECT_EQ(dummy_metadata.q_cu_seq_lens_host_.size(), 1);
 }
 
 TEST(DSAMetadataBuilderMluTest, BuildsCompressedPositionMetadata) {
@@ -360,26 +325,6 @@ TEST(DSAMetadataBuilderMluTest, BuildsDecodeCompressedSlotMapping) {
   ASSERT_EQ(metadata.dsa_metadata->slot_mappings[0].size(), 1);
   EXPECT_EQ(tensor_vec(metadata.dsa_metadata->slot_mappings[0][0]),
             std::vector<int64_t>({192}));
-}
-
-TEST(DSAMetadataBuilderMluTest, IgnoresLegacyCuLensFields) {
-  ModelParams params =
-      make_params(BatchForwardType::PREFILL, {0, 2, 3}, {0, 5, 9});
-  params.attention.host.q_cu_seq_lens = {99, 100};
-  params.attention.host.kv_cu_seq_lens = {88, 89};
-
-  AttentionMetadata metadata =
-      build_metadata(params, torch::tensor({3, 4, 8}, torch::kInt32));
-
-  ASSERT_NE(metadata.dsa_metadata, nullptr);
-  EXPECT_EQ(tensor_vec(metadata.q_cu_seq_lens),
-            std::vector<int64_t>({0, 2, 3}));
-  EXPECT_EQ(tensor_vec(metadata.kv_cu_seq_lens),
-            std::vector<int64_t>({0, 5, 9}));
-  EXPECT_EQ(tensor_vec(metadata.dsa_metadata->q_seq_lens),
-            std::vector<int64_t>({2, 1}));
-  EXPECT_EQ(tensor_vec(metadata.dsa_metadata->kv_seq_lens),
-            std::vector<int64_t>({5, 4}));
 }
 
 }  // namespace

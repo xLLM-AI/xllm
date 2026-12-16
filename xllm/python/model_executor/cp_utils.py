@@ -44,6 +44,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from operator import index
 from typing import TYPE_CHECKING, cast
 
@@ -60,25 +61,22 @@ def cp_host_seq_lens(
     metadata: AttentionMetadata,
     *,
     include_prefix: bool,
-) -> tuple[list[int], list[int]] | None:
+) -> tuple[list[int], list[int]]:
     """Per-sequence query and KV lengths for the packed prefill batch.
 
     Read the host-side, non-cumulative lengths without a D2H copy. MLA chunked
     prefill keeps the full KV length so its cached prefix is visible; non-MLA
     CP preserves the existing query-only contract by using the query length for
-    both values. Returns None when a required field is absent.
+    both values.
     """
-    q_lens = metadata.q_seq_lens_host
-    kv_lens = metadata.kv_seq_lens_host if include_prefix else q_lens
-    if q_lens is None or kv_lens is None:
-        return None
-    vectors = (("query", q_lens), ("KV", kv_lens)) if include_prefix else (("query", q_lens),)
-    for name, lengths in vectors:
-        if lengths.device.type != "cpu" or lengths.ndim != 1 or lengths.dtype not in (torch.int32, torch.int64):
-            message = f"CP {name} host lengths must be a CPU int32/int64 vector"
-            raise ValueError(message)
-    query = cast("list[int]", q_lens.tolist())  # pyright: ignore[reportUnknownMemberType]
-    return query, cast("list[int]", kv_lens.tolist()) if include_prefix else query  # pyright: ignore[reportUnknownMemberType]
+    q_cu_seq_lens = metadata.q_cu_seq_lens_host_values
+    query = [end - start for start, end in pairwise(q_cu_seq_lens)]
+    if not include_prefix:
+        return query, query
+    kv_lens = metadata.kv_seq_lens_host
+    if kv_lens is None:
+        raise RuntimeError("Python Context-Parallel requires host KV sequence lengths")
+    return query, cast("list[int]", kv_lens.tolist())  # pyright: ignore[reportUnknownMemberType]
 
 
 @dataclass(frozen=True)

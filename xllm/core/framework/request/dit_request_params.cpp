@@ -269,11 +269,12 @@ const char* minimax_h3_media_reject_reason(const DiTMediaSources& media_sources,
   size_t video_count = 0;
   size_t audio_count = 0;
   const auto& sources = media_sources.entries();
-  for (size_t index = 0; index < sources.size(); ++index) {
+  const size_t source_count = sources.size();
+  for (size_t index = 0; index < source_count; ++index) {
     const MediaNamedTensor& source = sources[index];
     if (source.name == "image" || source.name == "last_image") {
       if (source.name == "last_image" &&
-          (is_ref2va || index + 1 != sources.size())) {
+          (is_ref2va || index + 1 != source_count)) {
         return "MiniMax-H3 last_image must be the final FL2VA keyframe";
       }
       if (source.modality != "image") {

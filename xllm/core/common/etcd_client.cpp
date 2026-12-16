@@ -13,13 +13,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "etcd_client.h"
+#include "xllm/core/common/etcd_client.h"
 
 #include <glog/logging.h>
 
-#include <etcd/Client.hpp>
 #include <etcd/Response.hpp>
-#include <nlohmann/json.hpp>
 
 #include "xllm/core/common/etcd_utils.h"
 
@@ -160,7 +158,7 @@ bool EtcdClient::get_all_xservices(const std::string& key_prefix,
 bool EtcdClient::register_instance(const std::string& key,
                                    const std::string& value,
                                    const int ttl) {
-  auto keep_alive = std::make_shared<etcd::KeepAlive>(&client_, ttl);
+  auto keep_alive = std::make_shared<etcd::KeepAlive>(client_, ttl);
   auto response = client_.put(namespaced_key(key), value, keep_alive->Lease());
   if (!response.is_ok()) {
     LOG(ERROR) << "etcd set " << key << " failed: " << response.error_message();

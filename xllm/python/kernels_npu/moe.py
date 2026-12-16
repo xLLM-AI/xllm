@@ -38,6 +38,9 @@ from xllm_kernel.ops.moe import mega_moe as _mega_moe
 from xllm_kernel.ops.moe import (
     moe_gating_top_k_hash as moe_gating_top_k_hash,
 )
+from xllm_kernel.ops.quantization import dynamic_quant
+
+from .activation import clipped_swiglu
 
 # The installed torch_npu runtime uses 1 for int8. Keep this named instead of
 # using a magic value at the call site.
@@ -262,7 +265,6 @@ def _grouped_moe_impl(
         w2,
         w13_scale,
         w2_scale,
-        topk,
         num_experts=gating_output.shape[1],
         active_expert_range=active_expert_range,
         expert_tokens_num_type=expert_tokens_num_type,
@@ -397,18 +399,17 @@ def grouped_moe_bf16(
     w2: torch.Tensor,
     num_total_experts: int,
     start_expert_id: int,
-    num_experts_per_rank: int,
     swiglu_limit: float = 0.0,
     router_weight_before_down: bool = False,
 ) -> torch.Tensor:
     if router_weight_before_down and hidden_states.shape[0] == 0:
         return torch.empty_like(hidden_states, dtype=torch.float32)
+    num_experts_per_rank = w13.shape[0]
     active_expert_range = [start_expert_id, start_expert_id + num_experts_per_rank]
     expanded_hidden, expanded_row_idx, group_list, _ = moe_init_routing_v2(
         hidden_states,
         topk_ids,
         scale=None,
-        active_num=hidden_states.shape[0] * topk_ids.shape[1],
         expert_num=num_total_experts,
         expert_tokens_num_type=1,
         expert_tokens_num_flag=True,
@@ -430,14 +431,7 @@ def grouped_moe_bf16(
     clamp_swiglu = 0.0 < swiglu_limit < 1_000_000.0
     if router_weight_before_down or clamp_swiglu:
         if clamp_swiglu:
-            activated = torch_npu.npu_clipped_swiglu(
-                gate_up.float(),
-                dim=-1,
-                alpha=1.0,
-                limit=swiglu_limit,
-                bias=0.0,
-                interleaved=False,
-            )
+            activated = clipped_swiglu(gate_up, swiglu_limit)
         else:
             gate, up = gate_up.chunk(2, dim=-1)
             activated = torch.nn.functional.silu(gate.float()) * up.float()
@@ -490,73 +484,6 @@ def grouped_moe_bf16(
     )
 
 
-def _grouped_moe_with_selected_experts_impl(
-    hidden_states: torch.Tensor,
-    topk_weights: torch.Tensor,
-    topk_ids: torch.Tensor,
-    w13: torch.Tensor,
-    w2: torch.Tensor,
-    w13_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
-    w13_offset: torch.Tensor | None = None,
-    w2_offset: torch.Tensor | None = None,
-    num_total_experts: int = -1,
-    start_expert_id: int = 0,
-    num_experts_per_rank: int = -1,
-    swiglu_limit: float = 0.0,
-) -> torch.Tensor:
-    """Run grouped quantized experts with pre-computed routing (no gate).
-
-    The routing and W8A8 grouped-matmul sequence mirrors the native NPU
-    ``FusedMoEImpl::select_experts`` and ``forward_expert`` paths.
-    """
-    from xllm.python import kernels as _kernels
-
-    num_tokens = hidden_states.shape[0]
-    expert_num = num_total_experts if num_total_experts > 0 else w13.shape[0]
-    local_expert_count = num_experts_per_rank if num_experts_per_rank > 0 else w13.shape[0]
-    active_range = [start_expert_id, start_expert_id + local_expert_count]
-    if start_expert_id < 0 or active_range[1] > expert_num:
-        raise ValueError(f"active expert range {active_range} is outside [0, {expert_num})")
-    if w13.shape[0] != local_expert_count or w2.shape[0] != local_expert_count:
-        raise ValueError("local expert count must match the first dimension of w13 and w2")
-    expanded_hidden, expanded_row_idx, expert_tokens, _ = moe_init_routing_v2(
-        hidden_states,
-        topk_ids,
-        scale=None,
-        active_num=num_tokens * topk_ids.size(-1),
-        expert_num=expert_num,
-        expert_tokens_num_type=1,
-        expert_tokens_num_flag=True,
-        active_expert_range=active_range,
-        quant_mode=-1,
-    )
-
-    sorted_hidden_i8, pertoken_scale = _kernels.dynamic_quant(expanded_hidden)
-    if pertoken_scale is None:
-        raise RuntimeError("dynamic_quant did not return a per-token scale")
-    if expert_tokens.numel() < local_expert_count:
-        raise RuntimeError("npu_moe_init_routing_v2 returned fewer groups than local experts")
-    output = _grouped_w8a8_experts(
-        sorted_hidden_i8,
-        pertoken_scale,
-        expert_tokens[:local_expert_count],
-        w13,
-        w2,
-        w13_scale,
-        w2_scale,
-        hidden_states.dtype,
-        swiglu_limit,
-    )
-    local_mask = (topk_ids >= active_range[0]) & (topk_ids < active_range[1])
-    local_topk_weights = topk_weights * local_mask
-    return moe_token_unpermute(
-        permuted_tokens=output,
-        sorted_indices=expanded_row_idx.abs(),
-        probs=_unpermute_probs(local_topk_weights, output),
-    )
-
-
 @torch.library.custom_op("xllm_python::grouped_moe_with_selected_experts", mutates_args=())
 def grouped_moe_with_selected_experts(
     hidden_states: torch.Tensor,
@@ -566,27 +493,49 @@ def grouped_moe_with_selected_experts(
     w2: torch.Tensor,
     w13_scale: torch.Tensor,
     w2_scale: torch.Tensor,
-    w13_offset: torch.Tensor | None = None,
-    w2_offset: torch.Tensor | None = None,
-    num_total_experts: int = -1,
-    start_expert_id: int = 0,
-    num_experts_per_rank: int = -1,
+    *,
+    num_total_experts: int,
+    start_expert_id: int,
     swiglu_limit: float = 0.0,
+    fuse_input_quantization: bool = False,
 ) -> torch.Tensor:
-    return _grouped_moe_with_selected_experts_impl(
+    local_expert_count = w13.shape[0]
+    active_range = [start_expert_id, start_expert_id + local_expert_count]
+    if start_expert_id < 0 or active_range[1] > num_total_experts:
+        raise ValueError(f"active expert range {active_range} is outside [0, {num_total_experts})")
+    if w2.shape[0] != local_expert_count:
+        raise ValueError("gate/up and down weights must have the same number of experts")
+    expanded_input, expanded_row_idx, expert_tokens, pertoken_scale = moe_init_routing_v2(
         hidden_states,
-        topk_weights,
         topk_ids,
+        scale=None,
+        expert_num=num_total_experts,
+        expert_tokens_num_type=1,
+        expert_tokens_num_flag=True,
+        active_expert_range=active_range,
+        quant_mode=1 if fuse_input_quantization else -1,
+    )
+
+    if expert_tokens.numel() < local_expert_count:
+        raise RuntimeError("npu_moe_init_routing_v2 returned fewer groups than local experts")
+    if not fuse_input_quantization:
+        expanded_input, pertoken_scale = dynamic_quant(expanded_input)
+    output = _grouped_w8a8_experts(
+        expanded_input,
+        pertoken_scale,
+        expert_tokens[:local_expert_count],
         w13,
         w2,
         w13_scale,
         w2_scale,
-        w13_offset,
-        w2_offset,
-        num_total_experts,
-        start_expert_id,
-        num_experts_per_rank,
+        hidden_states.dtype,
         swiglu_limit,
+    )
+    topk_weights = topk_weights * ((topk_ids >= active_range[0]) & (topk_ids < active_range[1]))
+    return moe_token_unpermute(
+        permuted_tokens=output,
+        sorted_indices=expanded_row_idx.abs(),
+        probs=_unpermute_probs(topk_weights, output),
     )
 
 
@@ -600,6 +549,8 @@ def _grouped_w8a8_experts(
     w2_scale: torch.Tensor,
     output_dtype: torch.dtype,
     swiglu_limit: float,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
 ) -> torch.Tensor:
     from xllm.python import kernels as _kernels
 
@@ -632,8 +583,8 @@ def _grouped_w8a8_experts(
         quant_mode=1,
         swiglu_mode=1,
         clamp_limit=swiglu_limit,
-        glu_alpha=1.0,
-        glu_bias=0.0,
+        glu_alpha=swiglu_alpha,
+        glu_bias=swiglu_beta,
     )
     return _group_gemm(
         x=act_i8,
@@ -664,6 +615,8 @@ def ep_moe_w8a8(
     x_active_mask: torch.Tensor | None = None,
     swiglu_limit: float = 10.0,
     use_all_to_all: bool = False,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
 ) -> torch.Tensor:
     """Run routed W8A8 experts with EP transport selected by ``use_all_to_all``.
 
@@ -775,7 +728,6 @@ def ep_moe_w8a8(
                 active,
                 ids,
                 scale=None,
-                active_num=ids.numel(),
                 expert_num=num_experts,
                 expert_tokens_num_type=1,
                 expert_tokens_num_flag=True,
@@ -826,6 +778,8 @@ def ep_moe_w8a8(
             w2_scale,
             hidden.dtype,
             swiglu_limit,
+            swiglu_alpha,
+            swiglu_beta,
         )
         unsorted = torch.empty_like(expert_output)
         unsorted.index_copy_(0, order, expert_output)
@@ -887,6 +841,8 @@ def ep_moe_w8a8(
         w2_scale,
         hidden.dtype,
         swiglu_limit,
+        swiglu_alpha,
+        swiglu_beta,
     )
     routed_output = moe_distribute_combine_v2(
         expand_x=expert_output,
@@ -1070,7 +1026,6 @@ def _moe_expert_compute_impl(
     w2: torch.Tensor,
     w13_scale: torch.Tensor,
     w2_scale: torch.Tensor,
-    topk: int,
     *,
     num_experts: int | None = None,
     active_expert_range: list[int] | None = None,
@@ -1078,7 +1033,6 @@ def _moe_expert_compute_impl(
     group_list_type: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run preselected experts and return their output and source row indices."""
-    num_tokens = hidden_states.shape[0]
     num_experts = w13.shape[0] if num_experts is None else num_experts
     expert_range = active_expert_range if active_expert_range is not None else [0, num_experts]
     use_fused_gmm1 = (
@@ -1092,16 +1046,15 @@ def _moe_expert_compute_impl(
         sorted_hidden_i8, expanded_row_idx, group_list, pertoken_scale = moe_init_routing_v3(
             hidden_states,
             topk_ids,
-            num_tokens * topk,
-            num_experts,
-            expert_range,
+            active_num=0,
+            expert_num=num_experts,
+            active_expert_range=expert_range,
         )
     else:
         sorted_hidden_i8, expanded_row_idx, group_list, pertoken_scale = moe_init_routing_v2(
             hidden_states,
             topk_ids,
             scale=None,
-            active_num=num_tokens * topk,
             expert_num=num_experts,
             # Match the grouped matmul group-list format requested by the model.
             expert_tokens_num_type=expert_tokens_num_type,
@@ -1164,7 +1117,6 @@ def moe_expert_compute(
     w2: torch.Tensor,
     w13_scale: torch.Tensor,
     w2_scale: torch.Tensor,
-    topk: int,
 ) -> torch.Tensor:
     """Expert dispatch + grouped matmul + combine (gate-free)."""
     output, sorted_indices = _moe_expert_compute_impl(
@@ -1174,7 +1126,6 @@ def moe_expert_compute(
         w2,
         w13_scale,
         w2_scale,
-        topk,
     )
     return moe_token_unpermute(
         permuted_tokens=output,
@@ -1191,7 +1142,6 @@ def moe_expert_compute_with_routing(
     w2: torch.Tensor,
     w13_scale: torch.Tensor,
     w2_scale: torch.Tensor,
-    topk: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run preselected experts without unpermuting their output.
 
@@ -1205,7 +1155,6 @@ def moe_expert_compute_with_routing(
         w2,
         w13_scale,
         w2_scale,
-        topk,
     )
     # Keep the unchanged probabilities outside the custom-op output boundary:
     # returning them from that op would require a clone to avoid input aliasing.
@@ -1220,7 +1169,6 @@ def _moe_expert_compute_permuted(
     w2: torch.Tensor,
     w13_scale: torch.Tensor,
     w2_scale: torch.Tensor,
-    topk: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Expose only newly produced tensors across the custom-op boundary."""
     return _moe_expert_compute_impl(
@@ -1230,7 +1178,6 @@ def _moe_expert_compute_permuted(
         w2,
         w13_scale,
         w2_scale,
-        topk,
     )
 
 
@@ -1238,15 +1185,12 @@ def _moe_expert_compute_permuted(
 def moe_token_dispatch(
     hidden_states: torch.Tensor,
     topk_ids: torch.Tensor,
-    topk: int,
     num_experts: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    num_tokens = hidden_states.shape[0]
     return moe_init_routing_v2(
         hidden_states,
         topk_ids,
         scale=None,
-        active_num=num_tokens * topk,
         expert_num=num_experts,
         expert_tokens_num_type=0,
         expert_tokens_num_flag=True,

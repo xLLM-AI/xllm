@@ -51,17 +51,16 @@ cc_library(
     parallel_state
     absl::random_random
     absl::strings
+    unofficial::brpc::brpc
     torch
     $<$<BOOL:${USE_NPU}>:torch_npu>
     $<$<BOOL:${USE_CUDA}>:CUDA::cudart>
     $<$<BOOL:${USE_MSPTI}>:mspti>
     $<$<BOOL:${USE_NPU}>:ms_tools_ext>
     Boost::serialization
-    cpprest
-    etcd-cpp-api
+    etcd-cpp-api-core
     $<$<BOOL:${USE_MLU}>:torch_mlu>
     $<$<BOOL:${USE_MUSA}>:torch_musa>
 )
 
 target_link_libraries(common PRIVATE OpenSSL::SSL OpenSSL::Crypto protobuf::libprotobuf)
-add_dependencies(common brpc-static)

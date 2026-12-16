@@ -17,6 +17,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields
+from itertools import pairwise
 from math import gcd, lcm
 from typing import TYPE_CHECKING, Protocol, TypeGuard
 
@@ -710,12 +711,31 @@ def normalize_layer_caches(caches: Sequence[LayerCacheInput]) -> list[LayerCache
     return normalized
 
 
+def max_query_len(q_cu_seq_lens: Sequence[int]) -> int:
+    return max((end - start for start, end in pairwise(q_cu_seq_lens)), default=0)
+
+
+def uniform_q_len(q_cu_seq_lens: Sequence[int]) -> int:
+    if len(q_cu_seq_lens) == 1:
+        return 0
+    width = q_cu_seq_lens[1]
+    return width if width > 0 and all(offset == i * width for i, offset in enumerate(q_cu_seq_lens)) else 0
+
+
+def execution_q_cu_seq_lens(metadata: ExecutionMetadataSource) -> Sequence[int]:
+    graph_offsets = getattr(metadata, "graph_q_cu_seq_lens_host_values", None)
+    if graph_offsets is not None:
+        return graph_offsets
+    offsets = metadata.q_cu_seq_lens_host_values
+    if len(offsets) == 1 and metadata.q_cu_seq_lens.numel() == 2:
+        return (0, 1)
+    return offsets
+
+
 class ExecutionMetadataSource(Protocol):
-    num_requests: int
     slot_mapping: torch.Tensor
-    q_cu_seq_lens: torch.Tensor | None
-    q_cu_seq_lens_host_values: list[int] | None
-    q_seq_lens_host: torch.Tensor | None
+    q_cu_seq_lens: torch.Tensor
+    q_cu_seq_lens_host_values: Sequence[int]
     linear_state_indices: torch.Tensor | None
     linear_state_read_indices: torch.Tensor | None
     num_accepted_tokens: torch.Tensor | None
@@ -725,7 +745,6 @@ class ExecutionMetadataSource(Protocol):
     is_prefill: bool
     is_chunked_prefill: bool
     is_mixed: bool
-    is_dummy: bool
 
 
 class AttentionMetadata(ExecutionMetadataSource, Protocol):
@@ -739,7 +758,6 @@ class AttentionMetadata(ExecutionMetadataSource, Protocol):
     paged_kv_indptr: torch.Tensor
     paged_kv_indices: torch.Tensor
     paged_kv_last_page_len: torch.Tensor
-    qo_indptr: torch.Tensor | None
     kv_cu_seq_lens: torch.Tensor | None
     kv_seq_lens_host: torch.Tensor | None
     kv_seq_lens_host_values: list[int] | None
@@ -748,7 +766,6 @@ class AttentionMetadata(ExecutionMetadataSource, Protocol):
     paged_kv_last_page_len_host: torch.Tensor | None
     block_table: torch.Tensor | None
     kv_seq_lens: torch.Tensor | None
-    max_query_len: int
     max_seq_len: int
     multi_block_tables: Sequence[torch.Tensor | None]
     # Legacy C++/pybind DSAMetadata field names retained for ABI compatibility.
@@ -763,7 +780,6 @@ class AttentionMetadata(ExecutionMetadataSource, Protocol):
     # Host-planned logical KV lengths, including the query; empty ranks keep zero.
     dp_global_kv_max_seq_lens: Sequence[int]
     dp_is_decode: Sequence[int]
-    q_seq_lens: torch.Tensor | None
     local_slot_mapping: torch.Tensor | None
     kv_split_size: int
     kv_split_rank: int
@@ -892,11 +908,6 @@ class AttentionBackend(ABC):
         v: torch.Tensor,
         layer: Attention,
     ) -> torch.Tensor:
-        pass
-
-    @property
-    @abstractmethod
-    def num_kv_blocks(self) -> int:
         pass
 
     @property

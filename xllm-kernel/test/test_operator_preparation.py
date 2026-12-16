@@ -220,7 +220,16 @@ def test_fused_attention_prepares_optional_split_rope_and_preserves_graph_buffer
         plan = registry.prepare(FUSED_ATTENTION_OPERATION.contract, device="npu", execution_mode="aclgraph")
         monkeypatch.setattr(FUSED_ATTENTION_OPERATION, "prepared", plan)
         fia = get_fused_attention()
-        assert fia.run is v1.default and fia.out is v1.out and fia.workspace is workspace_v1
+        query = torch.empty(2, 2, 8)
+        key = torch.empty(4, 16, 1, 8)
+        table = torch.zeros((2, 1), dtype=torch.int32)
+        q_cu_seq_lens = [0, 1, 2]
+        fia(query, key, key, q_cu_seq_lens=q_cu_seq_lens, block_table=table, causal=True)
+        fia.workspace(query, key, key, q_cu_seq_lens=q_cu_seq_lens, block_table=table, causal=True)
+        kwargs = v1.default.call_args.kwargs
+        assert kwargs["actual_seq_lengths"] == [1, 2]
+        assert v1.default.call_args.args[1].shape == (4, 16, 8)
+        assert workspace_v1.call_args.kwargs["atten_mask"] is kwargs["atten_mask"]
         if not has_split_rope:
             assert fia.with_separate_rope is None
             return

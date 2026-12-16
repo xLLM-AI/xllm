@@ -328,7 +328,6 @@ def test_native_attention_matches_dense_reference(
     metadata = SimpleNamespace(
         is_prefill=prefill,
         is_chunked_prefill=mixed,
-        qo_indptr=None if prefill else qo_indptr,
         q_cu_seq_lens=qo_indptr,
         kv_seq_lens_host=torch.tensor([17, 3], dtype=torch.int32),
         paged_kv_indptr=indptr.cuda(),

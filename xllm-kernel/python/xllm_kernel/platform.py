@@ -263,8 +263,8 @@ class Platform:
         return "unknown"
 
     @classmethod
-    @functools.lru_cache(maxsize=1)
-    def get_ascend_soc_generation(cls) -> str | None:
+    @functools.lru_cache(maxsize=2)
+    def get_ascend_soc_generation(cls, *, resolve_ambiguous: bool = False) -> str | None:
         """Ascend SoC generation (``a2``/``a3``/``a5``), or None if not an NPU.
 
         Derived from the chip name so it does not require a second ``acl.init``.
@@ -272,6 +272,9 @@ class Platform:
         910B -> a2, 910C / 910_93 -> a3, 950 -> a5, other 910 -> a2.
         """
         chip = cls.get_npu_chip()
+        # Only generation-specific kernels need to disambiguate a bare 910.
+        if resolve_ambiguous and chip == "910":
+            chip = _npu_chip_from_acl() or chip
         if chip == "unknown":
             return None
         if chip.startswith("910b"):

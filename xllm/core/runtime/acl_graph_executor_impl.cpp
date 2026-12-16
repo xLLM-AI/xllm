@@ -58,7 +58,7 @@ constexpr uint64_t kMlaGraphKeyPayloadMask = (1ull << 62) - 1;
 
 std::optional<StaticGraphTaskSignature> make_static_graph_task_signature(
     const ModelParams& params) {
-  if (params.parallel.query_start_loc.size() != 2 ||
+  if (params.attention.host.q_cu_seq_lens.size() != 2 ||
       params.embedding.linear_state_ids.size() != 1 ||
       params.num_accepted_tokens_host.size() != 1) {
     return std::nullopt;
@@ -66,8 +66,6 @@ std::optional<StaticGraphTaskSignature> make_static_graph_task_signature(
   return StaticGraphTaskSignature{
       .linear_state_id = params.embedding.linear_state_ids.front(),
       .num_accepted_tokens = params.num_accepted_tokens_host.front(),
-      .query_start_loc_begin = params.parallel.query_start_loc.front(),
-      .query_start_loc_end = params.parallel.query_start_loc.back(),
   };
 }
 
@@ -188,9 +186,7 @@ uint64_t build_graph_task_key(uint64_t base_key,
                               const StaticGraphTaskSignature& signature) {
   return absl::HashOf(base_key,
                       signature.linear_state_id,
-                      signature.num_accepted_tokens,
-                      signature.query_start_loc_begin,
-                      signature.query_start_loc_end) |
+                      signature.num_accepted_tokens) |
          kDecodeGraphKeyMask;
 }
 
@@ -207,23 +203,22 @@ std::pair<torch::Tensor, torch::Tensor> find_attention_plan_kv_cache(
   return {torch::Tensor(), torch::Tensor()};
 }
 
-std::optional<std::array<const void*, 9>> bound_decode_input_addresses(
+std::optional<std::array<const void*, 8>> bound_decode_input_addresses(
     const torch::Tensor& positions,
     const ModelParams& params) {
   // The graph key fixes tensor view shapes; this address list protects their
   // backing storage. Fixed-capacity packed buffers keep the corresponding
   // strides stable across replay generations.
-  const std::array<const torch::Tensor*, 9> sources = {
+  const std::array<const torch::Tensor*, 8> sources = {
       &params.graph.input_tokens_override,
       &positions,
-      &params.attention.device.q_seq_lens,
       &params.attention.device.kv_seq_lens,
       &params.attention.device.new_cache_slots,
       &params.attention.device.block_tables,
       &params.embedding.linear_state_indices,
       &params.embedding.linear_state_read_indices,
       &params.attention.device.q_cu_seq_lens};
-  std::array<const void*, 9> addresses;
+  std::array<const void*, 8> addresses;
   for (size_t i = 0; i < sources.size(); ++i) {
     if (!sources[i]->defined()) {
       return std::nullopt;
@@ -467,17 +462,19 @@ void AclGraph::replay_and_update_task_params(const ModelParams& params,
   }
 
   const auto& state_ids = params.embedding.linear_state_ids;
+  std::vector<int64_t> q_cu_seq_lens_host;
   if (has_causal_conv1d_tasks) {
-    const auto& query_start_loc = params.parallel.query_start_loc;
-    CHECK_EQ(query_start_loc.size(), state_ids.size() + 1)
+    const auto& q_cu_seq_lens = params.attention.host.q_cu_seq_lens;
+    CHECK_EQ(q_cu_seq_lens.size(), state_ids.size() + 1)
         << "causal_conv1d cache indices must be sequence-scoped";
-    CHECK_EQ(query_start_loc.back(),
+    CHECK_EQ(q_cu_seq_lens.back(),
              causal_conv1d_tasks.front().x.size(/*dim=*/0))
         << "causal_conv1d query offsets must cover the captured input";
     if (!params.num_accepted_tokens_host.empty()) {
       CHECK_EQ(params.num_accepted_tokens_host.size(), state_ids.size())
           << "causal_conv1d requires one accepted-token count per sequence";
     }
+    q_cu_seq_lens_host.assign(q_cu_seq_lens.begin(), q_cu_seq_lens.end());
   }
 
   c10::ArrayRef<int32_t> kv_lengths;
@@ -525,7 +522,7 @@ void AclGraph::replay_and_update_task_params(const ModelParams& params,
         task.weight,
         task.conv_state,
         /*bias_opt=*/std::nullopt,
-        torch::IntArrayRef(params.parallel.query_start_loc),
+        torch::IntArrayRef(q_cu_seq_lens_host),
         torch::IntArrayRef(linear_state_indices_host),
         /*initial_state_mode_opt=*/torch::IntArrayRef(),
         torch::IntArrayRef(params.num_accepted_tokens_host),
@@ -855,12 +852,9 @@ bool AclGraphExecutorImpl::supports_graph_input(
     return false;
   }
 
-  const auto& query_lengths = params.attention.host.q_seq_lens;
-  return !query_lengths.empty() &&
-         query_lengths.size() == params.attention.host.kv_seq_lens.size() &&
-         std::ranges::all_of(query_lengths, [&](int32_t length) {
-           return length == params.meta.q_max_seq_len;
-         });
+  const auto& host = params.attention.host;
+  return host.q_cu_seq_lens.size() == host.kv_seq_lens.size() + 1 &&
+         util::uniform_q_len(host.q_cu_seq_lens).has_value();
 }
 
 ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
@@ -994,7 +988,7 @@ ModelOutput AclGraphExecutorImpl::run(const torch::Tensor& tokens,
   auto& active_persistent_param = *active_slot.persistent_param;
 
   std::optional<StaticGraphTaskSignature> static_task_signature;
-  if (!active_persistent_param.uses_fia_decode(params.meta.q_max_seq_len) &&
+  if (!active_persistent_param.uses_fia_decode(query_width) &&
       uses_bound_paged_decode_inputs(*model_, params, bucket_num_tokens)) {
     uint64_t attention_plan_class = 0;
     const auto& kv_lengths = params.attention.host.kv_seq_lens;
@@ -1234,8 +1228,6 @@ void AclGraphExecutorImpl::prepare_decode_graph_tasks(
   const StaticGraphTaskSignature signature{
       .linear_state_id = signal.linear_state_id,
       .num_accepted_tokens = signal.num_accepted_tokens,
-      .query_start_loc_begin = 0,
-      .query_start_loc_end = num_decode_tokens_per_req_,
   };
   const uint64_t graph_key = build_graph_task_key(base_key, signature);
   std::shared_ptr<AclGraph> graph;

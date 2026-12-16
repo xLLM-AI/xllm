@@ -23,6 +23,7 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
+#include "core/framework/model/seq_lens.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "core/kv_cache/storage/kv_cache_tensors.h"
 #include "core/util/tensor_helper.h"
@@ -266,7 +267,8 @@ class Qwen3_5AttentionTest : public ::testing::Test {
     metadata.slot_mapping = MakeSlotMap(batch_size, seq_len, seq_len);
     metadata.kv_seq_lens = torch::full({batch_size}, seq_len, opts_int);
     metadata.block_table = MakeBlockTable(batch_size, seq_len);
-    metadata.set_query_lengths(std::vector<int32_t>(batch_size, seq_len));
+    metadata.q_cu_seq_lens_host_ = util::query_start_loc<int64_t>(
+        std::vector<int32_t>(batch_size, seq_len));
     metadata.max_seq_len = seq_len;
     metadata.total_kv_len = batch_size * seq_len;
     metadata.compute_dtype = "half";
@@ -283,7 +285,8 @@ class Qwen3_5AttentionTest : public ::testing::Test {
     metadata.slot_mapping = MakeSlotMap(batch_size, 1, seq_len);
     metadata.kv_seq_lens = torch::full({batch_size}, seq_len, opts_int);
     metadata.block_table = MakeBlockTable(batch_size, seq_len);
-    metadata.set_query_lengths(std::vector<int32_t>(batch_size, /*value=*/1));
+    metadata.q_cu_seq_lens_host_ = util::query_start_loc<int64_t>(
+        std::vector<int32_t>(batch_size, /*value=*/1));
     metadata.max_seq_len = seq_len;
     metadata.total_kv_len = batch_size * seq_len;
     metadata.compute_dtype = "half";

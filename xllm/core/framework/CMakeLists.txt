@@ -1,11 +1,6 @@
 include(cc_library)
 
 include_directories(.)
-if(USE_NPU)
-  include_directories(
-    ${CMAKE_SOURCE_DIR}/third_party/spdlog/include
-  )
-endif()
 add_subdirectory(batch)
 add_subdirectory(block)
 add_subdirectory(allocator)

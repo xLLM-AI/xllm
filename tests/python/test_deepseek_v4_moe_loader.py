@@ -29,8 +29,6 @@ _MOE_QUANT_BUFFER_NAMES = [
     "experts_w13_scale_second",
     "experts_w2_scale",
     "experts_w2_scale_second",
-    "experts_w13_offset",
-    "experts_w2_offset",
     "experts_w13_scale_bias",
     "experts_w2_scale_bias",
 ]

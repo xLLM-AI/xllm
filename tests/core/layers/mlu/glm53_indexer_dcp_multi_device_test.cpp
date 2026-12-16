@@ -35,6 +35,7 @@ limitations under the License.
 
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/parallel_config.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/layers/mlu/dcp_decode_context.h"
 #include "core/layers/mlu/indexer.h"
 #include "core/layers/mlu/multi_device_test_utils.h"
@@ -189,7 +190,7 @@ AttentionMetadata make_metadata(const Pages& pages,
       torch::full({pages.batch()}, pages.history() + pages.query(), ints);
   metadata.block_table = pages.table().to(device);
   metadata.slot_mapping = pages.new_slots().to(device);
-  metadata.set_query_lengths(
+  metadata.q_cu_seq_lens_host_ = util::query_start_loc<int64_t>(
       std::vector<int32_t>(pages.batch(), pages.query()));
   metadata.max_seq_len = pages.history() + pages.query();
   metadata.total_kv_len = pages.batch() * metadata.max_seq_len;

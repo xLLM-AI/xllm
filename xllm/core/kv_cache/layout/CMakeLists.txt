@@ -165,6 +165,7 @@ cc_library(
   SRCS
     kv_cache_estimation.cpp
   DEPS
+    :runtime_options
     :util
     :common
     :config

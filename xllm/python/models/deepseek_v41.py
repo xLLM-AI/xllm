@@ -366,7 +366,6 @@ class DeepseekV41Attention(Attention):
             num_heads=num_heads,
             num_kv_heads=1,
             head_dim=head_dim,
-            scale=head_dim**-0.5,
             sliding_window=cfg.sliding_window,
             layer_id=layer_id,
         )
@@ -622,7 +621,6 @@ class DeepseekV41MoE(nn.Module):
             self.experts_w2.transpose(1, 2),
             self.n_routed_experts,
             self.start_expert_id,
-            self.num_experts_per_rank,
             swiglu_limit=self.swiglu_limit,
             router_weight_before_down=True,
         )

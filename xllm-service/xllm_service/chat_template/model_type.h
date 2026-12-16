@@ -20,14 +20,6 @@ limitations under the License.
 
 namespace xllm_service {
 
-enum class ChatTemplateKind {
-  kJinja,
-  kDeepseekV4Cpp,
-};
-
-ChatTemplateKind select_chat_template_kind(
-    const std::optional<std::string>& model_type);
-
 std::optional<std::string> load_model_type(
     const std::string& model_weights_path);
 

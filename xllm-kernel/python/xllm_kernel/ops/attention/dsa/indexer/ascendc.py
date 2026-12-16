@@ -20,6 +20,9 @@ for operation, domain in zip(
     strict=True,
 ):
     name = operation.contract.operation
+    packet = getattr(torch.ops.xllm_kernel, name)
+    if name == "scatter_nd_update":
+        packet = getattr(torch.ops.xllm_ops, name, packet)
     register_kernel(
         name=operation.implementations[0],
         platform=PlatformEnum.NPU,
@@ -28,4 +31,4 @@ for operation, domain in zip(
         solution="ascendc",
         binding="aclnn",
         contract=operation.contract,
-    )(getattr(torch.ops.xllm_kernel, name).default)
+    )(packet.default)

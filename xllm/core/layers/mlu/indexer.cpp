@@ -240,7 +240,7 @@ torch::Tensor IndexerImpl::preprocess_indexer_q(
   rotary_emb_->forward(q_pe,
                        positions,
                        attn_metadata.q_cu_seq_lens,
-                       attn_metadata.max_query_len(),
+                       util::max_query_len(attn_metadata.q_cu_seq_lens_host_),
                        attn_metadata.is_prefill());
 
   q = util::hadamard_transform(q, hadamard_matrix_);
@@ -267,7 +267,7 @@ std::tuple<torch::Tensor, torch::Tensor> IndexerImpl::preprocess_indexer_k(
   rotary_emb_->forward(k_pe,
                        positions,
                        attn_metadata.q_cu_seq_lens,
-                       attn_metadata.max_query_len(),
+                       util::max_query_len(attn_metadata.q_cu_seq_lens_host_),
                        attn_metadata.is_prefill());
   k = util::hadamard_transform(k, hadamard_matrix_);
 
@@ -426,14 +426,13 @@ std::tuple<torch::Tensor, torch::Tensor> IndexerImpl::cp_post(
     const torch::Tensor& k_gathered,
     torch::Tensor& k_cache,
     const AttentionMetadata& attn_metadata,
-    const torch::Tensor& gathered_slot_mapping,
     const v32_cp::DeepseekV32CPContext& cp_ctx,
     const std::optional<torch::Tensor>& k_cache_scale) {
   CHECK(attn_metadata.block_table.defined())
       << "deepseek_v32 context parallel indexer requires block_table.";
   CHECK(attn_metadata.slot_mapping.defined())
       << "deepseek_v32 context parallel indexer requires slot_mapping.";
-  CHECK(gathered_slot_mapping.defined())
+  CHECK(cp_ctx.gathered_slot_mapping.defined())
       << "deepseek_v32 context parallel indexer requires gathered "
          "slot_mapping.";
   for (const auto& segment : cp_ctx.local_segments) {
@@ -446,7 +445,7 @@ std::tuple<torch::Tensor, torch::Tensor> IndexerImpl::cp_post(
   // Write the suffix before reading full history; suffix-only K truncates
   // context.
   write_prefill_k_cache(
-      k_gathered, k_cache, gathered_slot_mapping, k_cache_scale);
+      k_gathered, k_cache, cp_ctx.gathered_slot_mapping, k_cache_scale);
   // `k_gathered` stays in rank-packed gather order for paged-cache placement.
   // The non-chunked segmented select path, however, slices dense K with
   // request-global offsets and therefore must consume original token order.
@@ -667,8 +666,8 @@ IndexerImpl::run_indexer_select_kernel_cp_segmented(
       continue;
     }
 
-    const int32_t q_start = cp_ctx.seg_q_starts_cpu[i];
-    const int32_t req_q_start = cp_ctx.req_q_offsets_cpu[segment.req_idx];
+    const int64_t q_start = cp_ctx.local_attn_metadata.q_cu_seq_lens_host_[i];
+
     const int32_t req_ctx_start = cp_ctx.req_ctx_offsets_cpu[segment.req_idx];
 
     torch::Tensor q_seg = pre_out.q.narrow(0, q_start, segment.q_tokens);
@@ -686,6 +685,8 @@ IndexerImpl::run_indexer_select_kernel_cp_segmented(
       }
       cu_seq_k_lens_seg = cp_ctx.seg_ctx_k_cu_lens_2col.select(0, i);
     } else {
+      const auto req_q_start =
+          attn_metadata.q_cu_seq_lens_host_[segment.req_idx];
       k_seg = k_select.narrow(0, req_q_start, segment.suffix_k_len);
       if (k_select_scale.has_value()) {
         k_scale_seg =

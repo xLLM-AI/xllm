@@ -114,7 +114,7 @@ class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
     auto& attn_metadata = *(local_params.attn_metadata);
     if (positions.dim() == 2 && !mrope_section_.empty() &&
         (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
-         attn_metadata.max_query_len() > 1)) {
+         util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1)) {
       std::tie(attn_metadata.mrope_cos, attn_metadata.mrope_sin) =
           apply_mrope(positions);
     }
@@ -133,7 +133,7 @@ class QWen3ModelImpl : public LlmModelImplBase<layer::Qwen3DecoderLayer> {
         return ModelOutput();
       }
 
-      if (local_params.has_multimodal()) {
+      if (local_params.multimodal.has_value()) {
         const auto& deep_stacks = local_params.multimodal->deep_stacks;
         if (i < deep_stacks.size()) {
           h = h + deep_stacks[i];

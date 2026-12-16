@@ -279,10 +279,11 @@ class Qwen3HybridModelImplBase : public Qwen3HybridModelModule {
     }
 
     std::vector<torch::Tensor> req_mask_vec;
+    const auto& q_cu_seq_lens = input_params.attention.host.q_cu_seq_lens;
     req_mask_vec.reserve(num_sequences);
     for (int32_t j = 0; j < num_sequences; ++j) {
       req_mask_vec.emplace_back(
-          attn_mask_.gen_append_mask(input_params.attention.host.q_seq_lens[j],
+          attn_mask_.gen_append_mask(q_cu_seq_lens[j + 1] - q_cu_seq_lens[j],
                                      input_params.attention.host.kv_seq_lens[j],
                                      max_seq_len_,
                                      dtype_,

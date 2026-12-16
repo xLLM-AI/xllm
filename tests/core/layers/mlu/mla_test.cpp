@@ -18,6 +18,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "framework/model/model_args.h"
 #include "framework/parallel_state/parallel_args.h"
@@ -223,7 +224,8 @@ class DeepseekMLATest : public ::testing::Test {
     metadata.slot_mapping =
         torch::arange(1, batch_size * max_query_len + 1, option_int);
 
-    metadata.set_query_lengths(std::vector<int32_t>(batch_size, max_query_len));
+    metadata.q_cu_seq_lens_host_ = util::query_start_loc<int64_t>(
+        std::vector<int32_t>(batch_size, max_query_len));
     metadata.max_seq_len = max_seq_len;
     metadata.total_kv_len = batch_size * max_query_len;
     metadata.compute_dtype = "half";

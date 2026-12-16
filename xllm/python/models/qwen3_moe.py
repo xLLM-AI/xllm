@@ -190,7 +190,6 @@ class Qwen3MoeSparseBlock(nn.Module):
             self.w2,
             self.num_experts,
             0,
-            self.num_experts,
         )
         return reduce_and_scatter(
             output,

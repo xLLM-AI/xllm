@@ -115,7 +115,6 @@ DcuGraphPersistentParam::DcuGraphPersistentParam(
 
   q_seq_lens_ = torch::zeros({max_seqs_per_batch + 1}, int_tensor_options);
   kv_seq_lens_ = torch::zeros({max_seqs_per_batch + 1}, int_tensor_options);
-  q_seq_lens_values_ = torch::zeros({max_seqs_per_batch}, int_tensor_options);
   kv_seq_lens_values_ = torch::zeros({max_seqs_per_batch}, int_tensor_options);
 
   output_ =
@@ -138,13 +137,10 @@ DcuGraphPersistentParam::update_prefill_metadata(const torch::Tensor& tokens,
   auto attn_metadata = build_graph_attention_metadata(params, args_);
   copy_input_buffers(tokens, positions, params, padded_num_tokens);
 
-  const auto [q_lens, q_cu_lens] =
-      stage_seq_lens(params.attention.host.q_seq_lens,
-                     params.attention.device.q_seq_lens,
-                     q_seq_lens_values_,
-                     q_seq_lens_);
-  attn_metadata->q_seq_lens = q_lens;
-  attn_metadata->q_cu_seq_lens = q_cu_lens;
+  const auto& q_cu_seq_lens = params.attention.device.q_cu_seq_lens;
+  attn_metadata->q_cu_seq_lens =
+      q_seq_lens_.narrow(/*dim=*/0, /*start=*/0, q_cu_seq_lens.numel());
+  attn_metadata->q_cu_seq_lens.copy_(q_cu_seq_lens, /*non_blocking=*/true);
   const auto [kv_lens, kv_cu_lens] =
       stage_seq_lens(params.attention.host.kv_seq_lens,
                      params.attention.device.kv_seq_lens,
@@ -207,7 +203,8 @@ ModelParams DcuGraphPersistentParam::init_prefill_params(
   auto params_for_capture = params.clone();
   params_for_capture.enable_graph = true;
   params_for_capture.attn_metadata = attn_metadata;
-  params_for_capture.attention.device.q_seq_lens = attn_metadata->q_seq_lens;
+  params_for_capture.attention.device.q_cu_seq_lens =
+      attn_metadata->q_cu_seq_lens;
   params_for_capture.attention.device.kv_seq_lens = attn_metadata->kv_seq_lens;
   params_for_capture.attention.device.new_cache_slots =
       attn_metadata->slot_mapping;
@@ -305,15 +302,13 @@ void DcuGraphPersistentParam::update_decode_input_buffer(
       copy_input_buffers(tokens, positions, params, padded_num_tokens);
   const int32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
 
-  std::vector<int32_t> q_seq_lens_vec(params.attention.host.q_seq_lens);
-  std::vector<int32_t> kv_seq_lens_vec(params.attention.host.kv_seq_lens);
-
-  util::pad_uniform_decode_lens(
-      q_seq_lens_vec, kv_seq_lens_vec, padding_needed / query_width);
-  stage_seq_lens(q_seq_lens_vec,
-                 params.attention.device.q_seq_lens,
-                 q_seq_lens_values_,
-                 q_seq_lens_);
+  auto q_cu_seq_lens = params.attention.host.q_cu_seq_lens;
+  const auto num_extra_requests = padding_needed / query_width;
+  util::append_indptr(q_cu_seq_lens, query_width, num_extra_requests);
+  q_seq_lens_.narrow(/*dim=*/0, /*start=*/0, q_cu_seq_lens.size())
+      .copy_(make_pinned_cpu_tensor(q_cu_seq_lens), /*non_blocking=*/true);
+  auto kv_seq_lens_vec = params.attention.host.kv_seq_lens;
+  kv_seq_lens_vec.resize(kv_seq_lens_vec.size() + num_extra_requests);
   stage_seq_lens(kv_seq_lens_vec,
                  params.attention.device.kv_seq_lens,
                  kv_seq_lens_values_,
@@ -332,8 +327,8 @@ ModelParams DcuGraphPersistentParam::init_decode_params(
   decode_params.enable_graph = true;
   const uint32_t padded_requests =
       padded_num_tokens / std::max(params.meta.q_max_seq_len, /*b=*/1);
-  decode_params.attention.device.q_seq_lens =
-      q_seq_lens_values(padded_requests);
+  decode_params.attention.device.q_cu_seq_lens =
+      q_seq_lens_.slice(/*dim=*/0, /*start=*/0, /*end=*/padded_requests + 1);
   decode_params.attention.device.kv_seq_lens =
       kv_seq_lens_values(padded_requests);
   decode_params.attention.device.new_cache_slots =
@@ -345,22 +340,19 @@ ModelParams DcuGraphPersistentParam::init_decode_params(
         input_embeds_.slice(0, 0, padded_num_tokens);
   }
 
-  auto attn_metadata = std::make_shared<layer::AttentionMetadata>();
-  attn_metadata->q_cu_seq_lens =
-      q_seq_lens_.slice(/*dim=*/0, /*start=*/0, /*end=*/padded_requests + 1);
+  const auto& q_cu_seq_lens = params.attention.host.q_cu_seq_lens;
+  auto attn_metadata = std::make_shared<layer::AttentionMetadata>(
+      std::vector<int64_t>(q_cu_seq_lens.begin(), q_cu_seq_lens.end()));
+  attn_metadata->q_cu_seq_lens = decode_params.attention.device.q_cu_seq_lens;
   attn_metadata->kv_cu_seq_lens =
       kv_seq_lens_.slice(/*dim=*/0, /*start=*/0, /*end=*/padded_requests + 1);
-  attn_metadata->qo_indptr = attn_metadata->q_cu_seq_lens;
-  attn_metadata->q_seq_lens = decode_params.attention.device.q_seq_lens;
   attn_metadata->kv_seq_lens = decode_params.attention.device.kv_seq_lens;
   attn_metadata->block_table = decode_params.attention.device.block_tables;
   attn_metadata->slot_mapping = decode_params.attention.device.new_cache_slots;
-  attn_metadata->set_query_lengths(params.attention.host.q_seq_lens);
   attn_metadata->max_seq_len = graph_max_seq_len > 0
                                    ? graph_max_seq_len
                                    : args_.max_position_embeddings();
   attn_metadata->compute_dtype = "float";
-  attn_metadata->is_dummy = (params.meta.q_max_seq_len == 0);
   attn_metadata->is_causal = params.attention.host.is_causal;
   attn_metadata->enable_cuda_graph = true;
 
@@ -413,7 +405,6 @@ std::size_t DcuGraphPersistentParam::get_persistent_tensor_bytes() const {
   total += tensor_bytes(block_table_);
   total += tensor_bytes(q_seq_lens_);
   total += tensor_bytes(kv_seq_lens_);
-  total += tensor_bytes(q_seq_lens_values_);
   total += tensor_bytes(kv_seq_lens_values_);
 
   total += tensor_bytes(paged_kv_indptr_);
@@ -650,9 +641,9 @@ ModelOutput DcuGraphExecutorImpl::run(const torch::Tensor& tokens,
   uint32_t actual_num_tokens = local_actual_tokens;
 
   const uint32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
-  bool graph_mode = is_decode && options_.enable_graph() &&
-                    local_actual_tokens ==
-                        params.attention.host.q_seq_lens.size() * query_width;
+  bool graph_mode =
+      is_decode && options_.enable_graph() &&
+      local_actual_tokens == params.meta.num_sequences * query_width;
 
   if (params.parallel.dp_global_token_nums.size() > 1) {
     actual_num_tokens =

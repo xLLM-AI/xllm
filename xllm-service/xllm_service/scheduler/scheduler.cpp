@@ -17,7 +17,7 @@ limitations under the License.
 
 #include <utility>
 
-#include "chat_template/deepseek_v4_cpp_chat_template.h"
+#include "chat_template/chat_template_factory.h"
 #include "chat_template/model_type.h"
 #include "common/metrics.h"
 #include "common/utils.h"
@@ -56,22 +56,10 @@ Scheduler::Scheduler(const Options& options) : options_(options) {
                                          &tokenizer_args_),
       static_cast<size_t>(options_.num_threads()));
 
-  // Select the chat template by config.json model_type (jinja by default).
-  const auto model_type = load_model_type(options_.tokenizer_path());
-  switch (select_chat_template_kind(model_type)) {
-    case ChatTemplateKind::kDeepseekV4Cpp:
-      chat_template_ =
-          std::make_unique<DeepseekV4CppChatTemplate>(tokenizer_args_);
-      LOG(INFO) << "Selected DeepseekV4CppChatTemplate (model_type="
-                << model_type.value_or("") << ").";
-      break;
-    case ChatTemplateKind::kJinja:
-      chat_template_ = std::make_unique<JinjaChatTemplate>(
-          tokenizer_args_, options_.use_minijinja());
-      LOG(INFO) << "Selected JinjaChatTemplate (model_type="
-                << model_type.value_or("") << ").";
-      break;
-  }
+  const std::string model_type =
+      load_model_type(options_.tokenizer_path()).value_or("");
+  chat_template_ = create_chat_template(tokenizer_args_, model_type);
+  LOG(INFO) << "Initialized chat template for model_type=" << model_type;
 
   const std::string etcd_username =
       utils::get_optional_string_env(kEtcdUsernameEnvVar).value_or("");

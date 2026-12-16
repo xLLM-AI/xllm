@@ -1712,12 +1712,8 @@ struct MegaChunkGdnParams {
   std::optional<torch::Tensor> initial_state = std::nullopt;
   // Whether to output the final state.
   bool output_final_state = false;
-  // Optional cumulative sequence lengths. Shape: [num_sequences + 1]. Dtype:
-  // int32.
-  std::optional<torch::Tensor> cu_seqlens = std::nullopt;
-  // Optional non-owning host sequence lengths. When provided, these avoid
-  // copying cu_seqlens from the device merely to derive the chunk count.
-  c10::ArrayRef<int32_t> q_seq_lens = {};
+  torch::Tensor cu_seqlens;
+  c10::ArrayRef<int64_t> q_cu_seq_lens_host_;
   // Whether to apply L2 norm to q and k inside the kernel. Default: false.
   bool use_qk_l2norm_in_kernel = false;
 };

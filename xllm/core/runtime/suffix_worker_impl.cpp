@@ -115,12 +115,10 @@ std::optional<ForwardOutput> SuffixWorkerImpl::step_prefill(
   if (request_ids.size() == static_cast<size_t>(num_sequences)) {
     const auto token_ids = tensor_slice(input.token_ids_host);
 
-    int32_t start_idx = 0;
+    const auto& q_cu_seq_lens = input_params.attention.host.q_cu_seq_lens;
     for (int32_t seq_id = 0; seq_id < num_sequences; ++seq_id) {
-      int32_t q_len =
-          input_params.attention.host.q_seq_lens[static_cast<size_t>(seq_id)];
-      Slice<int32_t> seq_tokens = token_ids.slice(start_idx, start_idx + q_len);
-      start_idx += q_len;
+      const auto seq_tokens =
+          token_ids.slice(q_cu_seq_lens[seq_id], q_cu_seq_lens[seq_id + 1]);
 
       const std::string& req_id = request_ids[seq_id];
       if (req_id.empty()) {

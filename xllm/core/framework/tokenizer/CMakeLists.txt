@@ -24,7 +24,7 @@ cc_library(
     tokenizer_proxy.cpp
   DEPS
     :common
-    :sentencepiece
+    SentencePiece::sentencepiece
     state_dict
     absl::flat_hash_map
     absl::flat_hash_set

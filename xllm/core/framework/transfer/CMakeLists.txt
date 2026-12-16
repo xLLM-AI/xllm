@@ -35,5 +35,5 @@ cc_library(
     torch
     mooncake_store
     proto::xllm_proto
-    brpc
+    unofficial::brpc::brpc
 )

@@ -63,8 +63,7 @@ struct DSAMetadata {
   // ===== Fields from Python AttentionMetadata base class =====
   // seq_lens: kv sequence lengths (context_length)
   torch::Tensor seq_lens;
-  // seq_lens_q: query sequence lengths
-  torch::Tensor seq_lens_q;
+  torch::Tensor q_seq_lens;
   // attn_mask: attention mask
   // cos_table / sin_table: base RoPE cos/sin tables
   torch::Tensor cos_table;
@@ -149,9 +148,7 @@ struct DSAMetadata {
   torch::Tensor packed_metadata_buffer;
 
   // Host-side batch metadata for MLU small operators.
-  // query_start_offsets: [0, cumsum(seq_lens_q)].
   std::vector<int64_t> query_start_offsets;
-  // start_pos_vec[i] = actual_seq_lengths_kv[i] - seq_lens_q[i].
   std::vector<int64_t> start_pos_vec;
   // SWA window plan derived from start_pos_vec and model window_size.
   // swa_start_pos_vec[i] is the absolute first token retained for sequence i.
@@ -167,9 +164,7 @@ struct DSAMetadata {
   // q_cu_seq_lens: (batch_size+1,) with leading 0.
   // (kv_cu_seq_lens is declared above in the general sequence-length section.)
   torch::Tensor q_cu_seq_lens;
-  // kv_seq_lens / q_seq_lens: (batch_size,) per-sequence lengths.
   torch::Tensor kv_seq_lens;
-  torch::Tensor q_seq_lens;
   // index_c4_seq_lens: (batch_size,) compressed kv lengths for indexer.
   torch::Tensor index_c4_seq_lens;
   int64_t index_total_c4_len = 0;

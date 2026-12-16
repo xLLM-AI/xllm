@@ -206,6 +206,9 @@ std::tuple<torch::Tensor, torch::Tensor> chunk_gated_delta_rule_npu(
     torch::Tensor beta,
     torch::Tensor initial_state,
     torch::Tensor cu_seqlens) {
+  const auto host_offsets =
+      cu_seqlens.to(/*device=*/torch::kCPU, /*dtype=*/torch::kInt64)
+          .contiguous();
   return xllm::kernel::npu::npu_mega_chunk_gdn(
       q,
       k,
@@ -216,7 +219,8 @@ std::tuple<torch::Tensor, torch::Tensor> chunk_gated_delta_rule_npu(
       /*initial_state=*/initial_state,
       /*output_final_state=*/true,
       /*cu_seqlens=*/cu_seqlens,
-      /*q_seq_lens=*/{},
+      c10::ArrayRef<int64_t>(host_offsets.const_data_ptr<int64_t>(),
+                             host_offsets.numel()),
       /*use_qk_l2norm_in_kernel=*/true);
 }
 

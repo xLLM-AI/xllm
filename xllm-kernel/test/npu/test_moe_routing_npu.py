@@ -64,7 +64,6 @@ def test_routing_v2_groups_and_restores_tokens(quant_mode: int) -> None:
             tokens,
             expert_ids,
             scale=None,
-            active_num=expert_ids.numel(),
             expert_num=4,
             expert_tokens_num_type=1,
             expert_tokens_num_flag=True,
@@ -186,7 +185,7 @@ def test_routing_v3_grouped_swiglu_and_graph_replay() -> None:
 
     def forward() -> tuple[torch.Tensor, ...]:
         expanded, row_idx, groups, scale = moe_init_routing_v3(
-            hidden_npu, experts_npu, hidden_npu.shape[0], num_experts, [0, num_experts]
+            hidden_npu, experts_npu, active_num=0, expert_num=num_experts, active_expert_range=[0, num_experts]
         )
         output, out_scale = moe_grouped_matmul_swiglu_quant(expanded, nz_weight, weight_scale_npu, scale, groups)
         return expanded, row_idx, groups, scale, output, out_scale

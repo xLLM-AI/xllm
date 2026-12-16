@@ -2042,7 +2042,7 @@ std::pair<torch::Tensor, torch::Tensor> mega_chunk_gdn(
                                  params.initial_state,
                                  params.output_final_state,
                                  params.cu_seqlens,
-                                 params.q_seq_lens,
+                                 params.q_cu_seq_lens_host_,
                                  params.use_qk_l2norm_in_kernel);
 #else
   NOT_IMPLEMENTED();

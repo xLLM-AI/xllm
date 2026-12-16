@@ -24,6 +24,7 @@ limitations under the License.
 
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "framework/model/model_args.h"
 #include "framework/model/model_params.h"
@@ -771,17 +772,18 @@ class DeepseekV2DecoderLayerTest : public ::testing::Test {
     ModelParams& input_params = input_params_owner;
     input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
     input_params.meta.num_sequences = batch_size;
-    input_params.meta.q_max_seq_len = seq_len;
     input_params.meta.kv_max_seq_len = batch_size * seq_len;
-    input_params.attention.device.q_seq_lens = torch::full(
-        {batch_size},
+    input_params.attention.device.q_cu_seq_lens = torch::arange(
+        /*start=*/0,
+        (batch_size) * (seq_len) + 1,
         seq_len,
         torch::TensorOptions().dtype(torch::kInt32).device(options_.device()));
     input_params.attention.device.kv_seq_lens = torch::full(
         {batch_size},
         seq_len,
         torch::TensorOptions().dtype(torch::kInt32).device(options_.device()));
-    input_params.attention.host.q_seq_lens.resize(batch_size, seq_len);
+    util::fill_query_start_loc(input_params.attention.host.q_cu_seq_lens,
+                               std::vector<int32_t>(batch_size, seq_len));
     input_params.attention.host.kv_seq_lens.resize(batch_size, seq_len);
     input_params.attention.device.new_cache_slots = torch::arange(
         1,
@@ -1368,15 +1370,14 @@ TEST_F(DeepseekV2DecoderLayerTest, ForwardMixedDpMoEReturnsLocalSlice) {
   ModelParams& input_params = input_params_owner;
   input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
   input_params.meta.num_sequences = 2;
-  input_params.meta.q_max_seq_len = 1;
   input_params.meta.kv_max_seq_len = 2;
-  input_params.attention.device.q_seq_lens = torch::tensor(
-      {1, 1},
+  input_params.attention.device.q_cu_seq_lens = torch::tensor(
+      /*tensor_data_container=*/{0, 1, 2},
       torch::TensorOptions().dtype(torch::kInt32).device(options_.device()));
   input_params.attention.device.kv_seq_lens = torch::tensor(
       {1, 1},
       torch::TensorOptions().dtype(torch::kInt32).device(options_.device()));
-  input_params.attention.host.q_seq_lens = {1, 1};
+  input_params.attention.host.q_cu_seq_lens = {0, 1, 2};
   input_params.attention.host.kv_seq_lens = {1, 1};
   input_params.attention.device.new_cache_slots = torch::arange(
       1,

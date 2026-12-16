@@ -82,9 +82,7 @@ include("${XLLM_ROOT}/cmake/vcpkg.cmake")
 
 project("xllm_service" LANGUAGES C CXX)
 
-set(XLLM_THIRD_PARTY_DIR "${XLLM_ROOT}/third_party")
-
-list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
+list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake ${XLLM_ROOT}/cmake)
 enable_language(Rust)
 find_package(Rust REQUIRED)
 
@@ -95,18 +93,20 @@ if(UNIX)
   set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -Og")
 endif()
 
-# find all dependencies from vcpkg
+# Find native dependencies.
 find_package(Boost REQUIRED)
 find_package(Boost REQUIRED COMPONENTS serialization)
 find_package(Eigen3 CONFIG REQUIRED)
 find_package(glog CONFIG REQUIRED)
 find_package(gflags CONFIG REQUIRED)
-find_package(leveldb CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(absl CONFIG REQUIRED)
 find_package(Protobuf CONFIG REQUIRED)
+find_package(unofficial-brpc CONFIG REQUIRED)
+find_package(SentencePiece REQUIRED)
 find_package(gRPC CONFIG REQUIRED)
+find_package(etcd-cpp-api CONFIG REQUIRED HINTS "/opt/xllm/etcd")
 find_package(GTest CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(xxHash 0.8.3 EXACT CONFIG REQUIRED)
@@ -126,24 +126,7 @@ message(STATUS "CMAKE_CXX_FLAGS_DEBUG: ${CMAKE_CXX_FLAGS_DEBUG}")
 list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR})
 list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/xllm_service)
 list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/xllm_service/include)
-list(APPEND COMMON_INCLUDE_DIRS ${XLLM_THIRD_PARTY_DIR})
-list(APPEND COMMON_INCLUDE_DIRS ${XLLM_THIRD_PARTY_DIR}/etcd_cpp_apiv3)
-
-# cpprestsdk
-set(CPPREST_EXCLUDE_WEBSOCKETS ON CACHE BOOL "Exclude websockets functionality." FORCE)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-format-truncation")
-
-# etcd client v3
-set(ETCD_CLIENT_OUTPUT_DIR ${CMAKE_BINARY_DIR}/third_party/etcd_cpp_apiv3)
-include_directories(${XLLM_THIRD_PARTY_DIR}/cpprestsdk)
-link_directories(${ETCD_CLIENT_OUTPUT_DIR}/src)
-
-# brpc
-set(BRPC_OUTPUT_DIR ${CMAKE_BINARY_DIR}/third_party/brpc/output)
-include_directories(${BRPC_OUTPUT_DIR}/include)
-link_directories(${BRPC_OUTPUT_DIR}/lib)
 
 # add subdirectories
-add_subdirectory(third_party EXCLUDE_FROM_ALL)
 add_subdirectory(xllm_service)
 add_subdirectory(tests)

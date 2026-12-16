@@ -124,7 +124,6 @@ class _NpuQwen3_5Experts(nn.Module):
             self.w2,
             self.num_experts,
             self.start_expert,
-            self.local_experts,
         )
         return reduce_and_scatter(
             output,

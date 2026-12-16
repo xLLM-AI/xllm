@@ -14,9 +14,5 @@ cc_binary(
     pybind11::embed
 )
 
-target_include_directories(spawn_worker PRIVATE
-  ${CMAKE_SOURCE_DIR}/third_party/spdlog/include
-)
-
 xllm_export_native_host(spawn_worker)
 add_dependencies(export_module spawn_worker)

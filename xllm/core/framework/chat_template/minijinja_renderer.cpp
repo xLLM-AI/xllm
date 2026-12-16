@@ -23,6 +23,11 @@ limitations under the License.
 
 #include "core/util/scope_guard.h"
 
+extern "C" void rust_chat_warn_invalid_arguments(size_t len) noexcept {
+  LOG(WARNING) << "Invalid historical tool arguments (" << len
+               << " bytes), rendering an empty object";
+}
+
 namespace xllm {
 namespace {
 
@@ -57,7 +62,10 @@ MiniJinjaRenderer::MiniJinjaRenderer(const std::string& source,
     : bos_token_(std::move(bos_token)),
       eos_token_(std::move(eos_token)),
       pad_token_(std::move(pad_token)) {
-  CHECK(!source.empty()) << "MiniJinja requires a model chat template";
+  // Completion and embedding models can start without a chat template.
+  if (source.empty()) {
+    return;
+  }
   RustChatBuffer error{};
   renderer_.reset(rust_chat_compile(source.data(), source.size(), &error));
   CHECK(renderer_) << "Failed to compile MiniJinja chat template: "
@@ -68,13 +76,25 @@ void MiniJinjaInputs::string(std::string_view key, std::string_view text) {
   fields_.push_back({view(key), {RustChatKind::String, {.text = view(text)}}});
 }
 
+void MiniJinjaInputs::media(std::string_view type) {
+  // Templates may check the modality in "type" or look up the original API key.
+  const std::string_view modality = type.substr(0, type.find('_'));
+  if ((modality == "image" || modality == "video" || modality == "audio") &&
+      (type.ends_with("_url") || type.ends_with("_embedding"))) {
+    string("type", modality);
+    string(modality, "mm place holder");
+  } else {
+    string("type", type);
+  }
+  string(type, "mm place holder");
+}
+
 void MiniJinjaInputs::boolean(std::string_view key, bool value) {
   fields_.push_back({view(key), {RustChatKind::Bool, {.boolean = value}}});
 }
 
-void MiniJinjaInputs::arguments(std::string_view text) {
-  fields_.push_back(
-      {view("arguments"), {RustChatKind::Arguments, {.text = view(text)}}});
+void MiniJinjaInputs::arguments(std::string_view text, RustChatKind kind) {
+  fields_.push_back({view("arguments"), {kind, {.text = view(text)}}});
 }
 
 void MiniJinjaInputs::json_messages(const nlohmann::ordered_json& messages) {
@@ -82,7 +102,16 @@ void MiniJinjaInputs::json_messages(const nlohmann::ordered_json& messages) {
   // arguments only at the OpenAI tool call path, never in arbitrary schemas.
   static constexpr std::string_view kArgumentPath[] = {
       "tool_calls", "function", "arguments"};
-  add_json("messages", messages, kArgumentPath);
+  array("messages", [&] {
+    for (const auto& message : messages) {
+      const auto role = message.find("role");
+      if (role != message.end() && *role == "assistant") {
+        add_json("", message, kArgumentPath);
+      } else {
+        json("", message);
+      }
+    }
+  });
 }
 
 // Schemas and template kwargs are already dynamic values. Walk them in place
@@ -99,11 +128,14 @@ void MiniJinjaInputs::add_json(
         for (const auto& [name, member] : value.items()) {
           if (argument_path.empty() || argument_path.front() != name) {
             json(name, member);
-          } else if (argument_path.size() == 1 && member.is_string()) {
-            arguments(member.get_ref<const std::string&>());
-          } else {
+          } else if (argument_path.size() > 1) {
             add_json(name, member, argument_path.subspan(1));
+          } else {
+            history_arguments(member);
           }
+        }
+        if (argument_path.size() == 1 && !value.contains("arguments")) {
+          object("arguments", [] {});
         }
       });
       break;
@@ -140,9 +172,27 @@ void MiniJinjaInputs::add_json(
   }
 }
 
+void MiniJinjaInputs::history_arguments(const nlohmann::ordered_json& value) {
+  if (value.is_string()) {
+    arguments(value.get_ref<const std::string&>(),
+              RustChatKind::HistoryArguments);
+  } else if (value.is_object()) {
+    json("arguments", value);
+  } else {
+    LOG_IF(WARNING, !value.is_null())
+        << "Historical tool arguments have type " << value.type_name()
+        << ", rendering an empty object";
+    object("arguments", [] {});
+  }
+}
+
 std::optional<std::string> MiniJinjaRenderer::render(
     MiniJinjaInputs inputs,
     const nlohmann::ordered_json& kwargs) const {
+  if (!renderer_) {
+    LOG(ERROR) << "MiniJinja requires a model chat template";
+    return std::nullopt;
+  }
   if (!kwargs.is_null() && !kwargs.is_object()) {
     LOG(ERROR) << "chat_template_kwargs must be a JSON object";
     return std::nullopt;
