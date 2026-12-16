@@ -50,7 +50,7 @@ def _make_inputs(
     if layout in ("q_split", "q_offset"):
         offset = int(layout == "q_offset")
         backing = torch.randn((tokens + offset, heads, input_dim + 64), generator=generator, dtype=_DTYPE).to("npu")
-        x = backing[offset:, :, :input_dim]
+        x, _ = backing[offset:].split((input_dim, 64), dim=-1)
     elif layout == "v_narrow":
         backing = torch.randn((tokens, heads * 2, input_dim), generator=generator, dtype=_DTYPE).to("npu")
         x = backing.narrow(1, heads, heads)
@@ -64,7 +64,7 @@ def _make_inputs(
     return backing, x, weight
 
 
-@pytest.mark.parametrize("tokens", (1, 4, 8, 128))
+@pytest.mark.parametrize("tokens", (1, 4, 8, 128, 129))
 @pytest.mark.parametrize("layout", ("q_split", "q_offset", "q_contiguous", "v_contiguous", "v_narrow"))
 @pytest.mark.parametrize("heads,q_dim,v_dim", ((4, 192, 256), (8, 128, 128)), ids=("glm", "deepseek"))
 @pytest.mark.parametrize("mode", ("eager", "graph"))
@@ -118,14 +118,14 @@ def test_projection(
         assert torch.isfinite(current).all()
         torch.testing.assert_close(current.float(), reference, rtol=_RTOL, atol=_ATOL)
         torch.testing.assert_close(actual, legacy, rtol=_RTOL, atol=_ATOL)
-        if tokens == 4 and mode == "eager" and scale == 1.0 and layout != "v_narrow":
+        if tokens == 4 and mode == "eager" and scale == 1.0:
             baseline = torch.ops.npu.npu_transpose_batchmatmul(
                 x, weight, perm_x1=(1, 0, 2), perm_x2=(0, 1, 2), perm_y=(1, 0, 2)
             )
             torch.testing.assert_close(baseline.cpu().float(), reference, rtol=_RTOL, atol=_ATOL)
             max_abs = (current.float() - baseline.cpu().float()).abs().max().item()
             limit = 0 if layout.startswith("q_") else 0.25
-            assert max_abs <= limit, f"ATB/TBMM {layout} max_abs={max_abs}"
+            assert max_abs <= limit, f"PP/TBMM {layout} max_abs={max_abs}"
         torch.testing.assert_close(backing.cpu(), expected_backing, rtol=0, atol=0)
         torch.testing.assert_close(weight.cpu(), expected_weight, rtol=0, atol=0)
         if graph is not None:
@@ -136,35 +136,21 @@ def test_projection(
     torch.npu.synchronize()
 
 
-@pytest.mark.parametrize("layout", ("q_contiguous", "q_split", "q_offset", "v_contiguous"))
-@pytest.mark.parametrize("heads,q_dim,v_dim", ((4, 192, 256), (8, 128, 128)), ids=("glm", "deepseek"))
-def test_atb_ein_sum_projection(
-    project: _Project,
-    layout: str,
-    heads: int,
-    q_dim: int,
-    v_dim: int,
-) -> None:
-    _, x, weight = _make_inputs(4, layout, heads, q_dim, v_dim)
-    actual = project(x, weight)
-    baseline = torch.ops.npu.npu_transpose_batchmatmul(
-        x, weight, perm_x1=(1, 0, 2), perm_x2=(0, 1, 2), perm_y=(1, 0, 2)
-    )
-    torch.npu.synchronize()
+@pytest.mark.parametrize(
+    "tokens,heads,layout",
+    ((4, 1, "q_contiguous"), (4, 1, "q_split"), (2049, 1, "q_split"), (2, 128, "v_narrow")),
+)
+def test_projection_dynamic_shapes(project: _Project, tokens: int, heads: int, layout: str) -> None:
+    _, x, weight = _make_inputs(tokens, layout, heads, 128, 128)
     reference = torch.einsum("thd,hdo->tho", x.cpu().float(), weight.cpu().float())
-    assert actual.shape == reference.shape
-    assert actual.dtype == x.dtype and actual.device == x.device and actual.is_contiguous()
-    torch.testing.assert_close(actual.cpu().float(), reference, rtol=_RTOL, atol=_ATOL)
-    torch.testing.assert_close(baseline.cpu().float(), reference, rtol=_RTOL, atol=_ATOL)
-    max_abs = (actual.float() - baseline.float()).abs().max().item()
-    assert max_abs <= (0 if layout.startswith("q_") else 0.25), f"ATB/TBMM {layout} max_abs={max_abs}"
+    torch.testing.assert_close(project(x, weight).cpu().float(), reference, rtol=_RTOL, atol=_ATOL)
 
 
 @pytest.mark.parametrize("tokens", (1, 4, 8))
 @pytest.mark.parametrize("layout", ("q_split", "q_offset", "v_contiguous", "v_narrow"))
 @pytest.mark.parametrize("mode", ("eager", "graph"))
 def test_projection_out_updates_caller_buffer(project: _Project, tokens: int, layout: str, mode: str) -> None:
-    from xllm_kernel.ops.gemm import matmul_ein_sum_out as atb_matmul_ein_sum_out
+    from xllm_kernel.ops.gemm import matmul_ein_sum_out
 
     backing, x, weight = _make_inputs(tokens, layout, 4, 192, 256)
     original = backing.cpu()
@@ -176,18 +162,18 @@ def test_projection_out_updates_caller_buffer(project: _Project, tokens: int, la
         stream.wait_stream(torch.npu.current_stream())
         with torch.npu.stream(stream):
             for _ in range(3):
-                atb_matmul_ein_sum_out(x, weight, output)
+                matmul_ein_sum_out(x, weight, output)
         torch.npu.synchronize()
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph, stream=stream):
-            result = atb_matmul_ein_sum_out(x, weight, output)
+            result = matmul_ein_sum_out(x, weight, output)
 
     previous = None
     for scale in (1.0, -0.5):
         backing.copy_(original * scale)
         torch.npu.synchronize()
         if graph is None:
-            result = atb_matmul_ein_sum_out(x, weight, output)
+            result = matmul_ein_sum_out(x, weight, output)
         else:
             graph.replay()
         expected = project(x, weight)
@@ -252,7 +238,7 @@ import torch_npu
 from xllm_kernel import initialize
 from xllm_kernel.ops.gemm import matmul_ein_sum, matmul_ein_sum_out
 plans = initialize(device='npu', operations=('matmul_ein_sum', 'matmul_ein_sum_out'))
-assert all(plan.spec.binding == 'atb' for plan in plans.values())
+assert all(plan.spec.solution == 'ascendc' and plan.spec.binding == 'aclnn' for plan in plans.values())
 x = torch.randn(3, 4, 128, dtype=torch.bfloat16, device='npu')
 w = torch.randn(4, 128, 64, dtype=torch.bfloat16, device='npu') / 16
 out = torch.empty(3, 4, 64, dtype=x.dtype, device=x.device)
@@ -265,14 +251,38 @@ torch.testing.assert_close(out.cpu().float(), reference, rtol=0.01, atol=0.02)
     subprocess.run([sys.executable, "-c", script], cwd=tmp_path, check=True)
 
 
-@pytest.mark.parametrize("overlap", ("input", "weight"))
+@pytest.mark.parametrize("overlap", ("input", "strided_input", "weight"))
 def test_out_rejects_operand_overlap_before_writing(project: _Project, overlap: str) -> None:
     from xllm_kernel.ops.gemm import matmul_ein_sum_out
 
     value = torch.randn((4, 4, 4), dtype=_DTYPE, device="npu")
     weight = torch.randn_like(value)
-    out = value if overlap == "input" else weight
+    out = weight if overlap == "weight" else value
+    if overlap == "strided_input":
+        value = torch.randn((4, 4, 8), dtype=_DTYPE, device="npu")
+        out = value.view(-1)[32:96].view(4, 4, 4)
+        value = value[..., :4]
     before = out.cpu()
     with pytest.raises(RuntimeError, match="single memory location"):
         matmul_ein_sum_out(value, weight, out)
     torch.testing.assert_close(out.cpu(), before, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("layout", ("features", "tokens", "weight", "out"))
+def test_unsupported_layout_leaves_out_unchanged(layout: str) -> None:
+    from xllm_kernel.ops.gemm import matmul_ein_sum_out
+
+    x = torch.randn(4, 4, 16, device="npu", dtype=_DTYPE)
+    weight = torch.randn(4, 16, 16, device="npu", dtype=_DTYPE)
+    out = torch.zeros_like(x)
+    if layout == "features":
+        x = torch.randn(4, 4, 32, device="npu", dtype=_DTYPE)[..., ::2]
+    elif layout == "tokens":
+        x = x[:1].expand_as(x)
+    elif layout == "weight":
+        weight = weight.transpose(1, 2)
+    else:
+        out = out.transpose(0, 1)
+    with pytest.raises(RuntimeError, match="contiguous"):
+        matmul_ein_sum_out(x, weight, out)
+    assert not out.cpu().any()

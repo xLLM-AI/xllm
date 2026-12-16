@@ -12,40 +12,35 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-r"""Profile ATB and transpose-BMM device kernels with the Ascend NPU profiler.
+r"""Profile MLA projections from xllm-kernel and the NPU transpose-BMM operator.
 
-This is a manual profiling workload, not a pytest correctness test.
 Run from the repository root in an NPU container with the CANN/ATB environment
 loaded, matching torch/torch_npu packages, and the standalone xllm-kernel package
 installed. The examples below use CANN 9.0 msprof's positional
-application syntax; check the installed ``msprof --help`` for other versions.
+application syntax. Check the installed ``msprof --help`` for other versions.
 Use a free device and a new output directory for each capture.
 
 Capture Q split inputs separately for each implementation::
 
-    ASCEND_RT_VISIBLE_DEVICES=0 msprof --output=./profile_atb_q_split \
+    ASCEND_RT_VISIBLE_DEVICES=0 msprof --output=./profile_xllm_q_split \
         --task-time=on --ai-core=on --aicpu=on \
-        python tests/python/profile_atb_matmul_ein_sum.py \
-        --device 0 --implementation atb --projection q --input-layout q_split \
+        python tests/python/profile_matmul_ein_sum.py \
+        --device 0 --implementation xllm --projection q --input-layout q_split \
         --tokens 4 --heads 4 --warmup 30 --iterations 200
 
     ASCEND_RT_VISIBLE_DEVICES=0 msprof --output=./profile_tbmm_q_split \
         --task-time=on --ai-core=on --aicpu=on \
-        python tests/python/profile_atb_matmul_ein_sum.py \
+        python tests/python/profile_matmul_ein_sum.py \
         --device 0 --implementation tbmm --projection q --input-layout q_split \
         --tokens 4 --heads 4 --warmup 30 --iterations 200
 
-For contiguous Q or V, set ``--input-layout contiguous`` and ``--projection q``
-or ``v`` for both captures, with distinct output directories. Operands are BF16:
-Q uses [T,H,192] x [H,192,512]; V uses [T,H,512] x [H,512,256]. Q split keeps a
-non-contiguous view of [T,H,256] storage rather than copying it before the call.
+For DeepSeek, pass ``--model deepseek --heads 8``. For a V view, use
+``--projection v --input-layout v_narrow``. To compare with an earlier
+xllm-kernel package, repeat the xllm run with that package installed.
 
-Compare device durations in the exported msprof kernel timeline, not Python
-wall-clock time. Discard the first 30 projection calls (or the selected warmup
-count), then measure the next 200. For Q split, include each Slice copy and its
-following matmul kernel in both implementations; discard complete warmup pairs.
-Report core and copy durations separately. Their sum excludes host/queue gaps
-and is not model E2E latency. This example adds no host timer or graph replay.
+Compare device tasks for each call after warmup, including any Slice before
+the matmul. Both contiguous inputs and split/narrow views should issue one
+PP kernel on the Ascend C implementation.
 """
 
 from __future__ import annotations
@@ -53,15 +48,16 @@ from __future__ import annotations
 import argparse
 
 import torch
-import torch_npu  # noqa: F401
+import torch_npu
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, required=True)
-    parser.add_argument("--implementation", choices=("atb", "tbmm"), required=True)
+    parser.add_argument("--implementation", choices=("xllm", "tbmm"), required=True)
+    parser.add_argument("--model", choices=("glm", "deepseek"), default="glm")
     parser.add_argument("--projection", choices=("q", "v"), default="v")
-    parser.add_argument("--input-layout", choices=("contiguous", "q_split"), default="contiguous")
+    parser.add_argument("--input-layout", choices=("contiguous", "q_split", "v_narrow"), default="contiguous")
     parser.add_argument("--tokens", type=int, default=4)
     parser.add_argument("--heads", type=int, default=4)
     parser.add_argument("--warmup", type=int, default=30)
@@ -71,21 +67,26 @@ def main() -> None:
         parser.error("tokens, heads, warmup and iterations must be positive")
     if args.input_layout == "q_split" and args.projection != "q":
         parser.error("q_split input layout requires --projection q")
+    if args.input_layout == "v_narrow" and args.projection != "v":
+        parser.error("v_narrow input layout requires --projection v")
 
-    torch.npu.set_device(args.device)
     from xllm_kernel import initialize
     from xllm_kernel.ops.gemm import matmul_ein_sum
 
-    if args.implementation == "atb":
+    # Register the package OPP before set_device initializes CANN.
+    if args.implementation == "xllm":
         initialize(device="npu", operations=("matmul_ein_sum",))
-    dim, out_dim = (192, 512) if args.projection == "q" else (512, 256)
+    torch.npu.set_device(args.device)
+    q_dim, v_dim = (192, 256) if args.model == "glm" else (128, 128)
+    dim, out_dim = (q_dim, 512) if args.projection == "q" else (512, v_dim)
     generator = torch.Generator().manual_seed(20260923)
     input_dim = dim + 64 if args.input_layout == "q_split" else dim
-    backing = torch.randn((args.tokens, args.heads, input_dim), generator=generator, dtype=torch.bfloat16).npu()
-    x = backing[..., :dim]
+    heads = args.heads * 2 if args.input_layout == "v_narrow" else args.heads
+    backing = torch.randn((args.tokens, heads, input_dim), generator=generator, dtype=torch.bfloat16).npu()
+    x = backing.narrow(1, heads - args.heads, args.heads)[..., :dim]
     weight = torch.randn((args.heads, dim, out_dim), generator=generator, dtype=torch.bfloat16).npu()
-    kernel = matmul_ein_sum if args.implementation == "atb" else torch.ops.npu.npu_transpose_batchmatmul
-    kwargs = {} if args.implementation == "atb" else {"perm_x1": (1, 0, 2), "perm_x2": (0, 1, 2), "perm_y": (1, 0, 2)}
+    kernel = matmul_ein_sum if args.implementation == "xllm" else torch_npu.npu_transpose_batchmatmul
+    kwargs = {} if args.implementation == "xllm" else {"perm_x1": (1, 0, 2), "perm_x2": (0, 1, 2), "perm_y": (1, 0, 2)}
     with torch.inference_mode():
         for _ in range(args.warmup):
             kernel(x, weight, **kwargs)

@@ -87,7 +87,7 @@ for operation in (*GDN_OPERATIONS, *KDA_OPERATIONS):
 for operation in (MATMUL_EIN_SUM_OPERATION, MATMUL_EIN_SUM_OUT_OPERATION):
     name = operation.contract.operation
     assert catalog[name] is operation
-    assert operation.implementations == ('npu.atb.' + name,)
+    assert operation.implementations == ('npu.ascendc.' + name,)
     assert operation.prepared is None
 assert callable(matmul_ein_sum) and callable(matmul_ein_sum_out)
 for name, mutates, aliases in (
@@ -332,7 +332,7 @@ def test_torch_modules_do_not_import_or_register_npu_on_other_platforms(
         "xllm_kernel.ops.normalization.triton",
         "xllm_kernel.ops.attention.gdn.triton",
         "xllm_kernel.ops.attention.kda.triton",
-        "xllm_kernel.ops.gemm.atb",
+        "xllm_kernel.ops.gemm.ascendc",
         "xllm_kernel.ops.attention.dsa.tilelang",
         "xllm_kernel.ops.kv_cache.decode_metadata",
         "xllm_kernel.ops.kv_cache.tilelang",
