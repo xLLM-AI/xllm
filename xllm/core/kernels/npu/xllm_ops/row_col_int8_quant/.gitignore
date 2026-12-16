@@ -1,0 +1,6 @@
+# Copyright 2026 The xLLM Authors.
+/aclnn/build_out/
+/aclnn_install/
+/build/
+__pycache__/
+.pytest_cache/

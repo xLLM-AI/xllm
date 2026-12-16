@@ -1,85 +1,133 @@
-#include "acl/acl.h"
-#include "aclnn_row_col_int8_quant.h"
+/* Copyright 2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <glog/logging.h>
+
+#include <array>
 #include <cstdint>
-#include <cstring>
-#include <iostream>
-#include <stdexcept>
+#include <memory>
 #include <string>
 #include <vector>
 
-void Check(aclError status) {
-  if (status!=ACL_SUCCESS) throw std::runtime_error("ACL error "+std::to_string(status));
-}
-class Buffer {
+#include "acl/acl.h"
+#include "aclnn_row_col_int8_quant.h"
+
+namespace {
+
+using Descriptor = std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)>;
+
+class Buffer final {
  public:
-  explicit Buffer(size_t bytes): bytes_(bytes) {
-    if (bytes) Check(aclrtMalloc(&ptr_,bytes,ACL_MEM_MALLOC_HUGE_FIRST));
+  explicit Buffer(size_t bytes) : bytes_(bytes) {
+    if (bytes) {
+      CHECK_EQ(aclrtMalloc(&data_, bytes, ACL_MEM_MALLOC_HUGE_FIRST),
+               ACL_SUCCESS);
+    }
   }
-  ~Buffer() { if(ptr_) aclrtFree(ptr_); }
-  Buffer(const Buffer&)=delete;
-  Buffer& operator=(const Buffer&)=delete;
-  uint8_t* ptr(){return static_cast<uint8_t*>(ptr_);}
-  template<class T> void Write(const std::vector<T>& data) {
-    if(data.size()*sizeof(T)!=bytes_) throw std::runtime_error("input size mismatch");
-    if(bytes_) Check(aclrtMemcpy(ptr_,bytes_,data.data(),bytes_,ACL_MEMCPY_HOST_TO_DEVICE));
+  ~Buffer() {
+    if (data_) {
+      CHECK_EQ(aclrtFree(data_), ACL_SUCCESS);
+    }
   }
-  template<class T> std::vector<T> Read() {
-    std::vector<T> data(bytes_/sizeof(T));
-    if(bytes_) Check(aclrtMemcpy(data.data(),bytes_,ptr_,bytes_,ACL_MEMCPY_DEVICE_TO_HOST));
-    return data;
+
+  Buffer(const Buffer&) = delete;
+  Buffer& operator=(const Buffer&) = delete;
+
+  void* data() const { return data_; }
+
+  Descriptor tensor(aclDataType dtype, bool matrix) const {
+    constexpr int64_t kShape[] = {2, 2};
+    constexpr int64_t kStrides[] = {2, 1};
+    const uint64_t rank = matrix ? 2 : 1;
+    Descriptor result(aclCreateTensor(kShape,
+                                      rank,
+                                      dtype,
+                                      kStrides + 2 - rank,
+                                      /*offset=*/0,
+                                      ACL_FORMAT_ND,
+                                      kShape,
+                                      rank,
+                                      data_),
+                      aclDestroyTensor);
+    CHECK(result);
+    return result;
   }
- private: void* ptr_=nullptr; size_t bytes_;
+
+  template <typename T>
+  std::vector<T> read() const {
+    std::vector<T> values(bytes_ / sizeof(T));
+    CHECK_EQ(
+        aclrtMemcpy(
+            values.data(), bytes_, data_, bytes_, ACL_MEMCPY_DEVICE_TO_HOST),
+        ACL_SUCCESS);
+    return values;
+  }
+
+ private:
+  void* data_ = nullptr;
+  size_t bytes_;
 };
 
+void run_example(aclrtStream stream) {
+  // FP16 bit patterns for [[0, 2], [-4, 0]].
+  const std::array<uint16_t, 4> input{0, 0x4000, 0xc400, 0};
+  Buffer x(sizeof(input)), qr(4), qc(4), r(2 * sizeof(float)),
+      c(2 * sizeof(float));
+  CHECK_EQ(aclrtMemcpy(x.data(),
+                       sizeof(input),
+                       input.data(),
+                       sizeof(input),
+                       ACL_MEMCPY_HOST_TO_DEVICE),
+           ACL_SUCCESS);
+  const auto tx = x.tensor(ACL_FLOAT16, /*matrix=*/true);
+  const auto tqr = qr.tensor(ACL_INT8, /*matrix=*/true);
+  const auto tqc = qc.tensor(ACL_INT8, /*matrix=*/true);
+  const auto tr = r.tensor(ACL_FLOAT, /*matrix=*/false);
+  const auto tc = c.tensor(ACL_FLOAT, /*matrix=*/false);
 
-class Tensor {
- public:
-  Tensor(std::vector<int64_t> shape,aclDataType dtype,Buffer& buffer){
-    std::vector<int64_t> stride(shape.size(),1);
-    for(int i=static_cast<int>(shape.size())-2;i>=0;--i)stride[i]=stride[i+1]*shape[i+1];
-    value=aclCreateTensor(shape.data(),shape.size(),dtype,stride.data(),0,ACL_FORMAT_ND,shape.data(),shape.size(),buffer.ptr());
-    if(!value)throw std::runtime_error("aclCreateTensor failed");
-  }
-  ~Tensor(){if(value)aclDestroyTensor(value);}
-  Tensor(const Tensor&)=delete;
-  Tensor& operator=(const Tensor&)=delete;
-  aclTensor* value=nullptr;
-};
-
-void Example(aclrtStream stream) {
-  Buffer x(8),pr(64*4),pc(256*4),r(8),c(8),qr(4),qc(4);
-  x.Write(std::vector<uint16_t>{0,0x4000,0xc400,0});
-  Tensor tx({2,2},ACL_FLOAT16,x),tqr({2,2},ACL_INT8,qr),tqc({2,2},ACL_INT8,qc),tr({2},ACL_FLOAT,r),tc({2},ACL_FLOAT,c);
-  uint64_t bytes=0;aclOpExecutor* executor=nullptr;
-  Check(aclnnRowColInt8QuantGetWorkspaceSize(tx.value,tqr.value,tqc.value,tr.value,tc.value,&bytes,&executor));
+  uint64_t bytes = 0;
+  aclOpExecutor* executor = nullptr;
+  CHECK_EQ(aclnnRowColInt8QuantGetWorkspaceSize(tx.get(),
+                                                tqr.get(),
+                                                tqc.get(),
+                                                tr.get(),
+                                                tc.get(),
+                                                &bytes,
+                                                &executor),
+           0);
   Buffer workspace(bytes);
-  Check(aclnnRowColInt8Quant(workspace.ptr(),bytes,executor,stream));
-  Check(aclrtSynchronizeStream(stream));
-  const std::vector<int8_t> expected{0,127,-127,0};
-  if(qr.Read<int8_t>()!=expected||qc.Read<int8_t>()!=expected||
-     r.Read<float>()!=std::vector<float>{2,4}||c.Read<float>()!=std::vector<float>{4,2})
-    throw std::runtime_error("analytic quantization mismatch");
+  CHECK_EQ(aclnnRowColInt8Quant(workspace.data(), bytes, executor, stream), 0);
+  CHECK_EQ(aclrtSynchronizeStream(stream), ACL_SUCCESS);
+  const std::vector<int8_t> expected{0, 127, -127, 0};
+  CHECK(qr.read<int8_t>() == expected);
+  CHECK(qc.read<int8_t>() == expected);
+  CHECK(r.read<float>() == std::vector<float>({2, 4}));
+  CHECK(c.read<float>() == std::vector<float>({4, 2}));
 }
 
-int main(int argc,char** argv) {
-  int device=argc>1?std::stoi(argv[1]):0;
-  aclrtStream stream=nullptr;
-  bool initialized=false,deviceSet=false;
-  try {
-    Check(aclInit(nullptr));initialized=true;
-    Check(aclrtSetDevice(device));deviceSet=true;
-    Check(aclrtCreateStream(&stream));
-    Example(stream);
-    Check(aclrtDestroyStream(stream));stream=nullptr;
-    Check(aclrtResetDevice(device));deviceSet=false;
-    Check(aclFinalize());initialized=false;
-    std::cout<<"ACLNN NPU example passed"<<std::endl;
-    return 0;
-  } catch(const std::exception& exc) {
-    std::cerr<<exc.what()<<std::endl;
-    if(stream) aclrtDestroyStream(stream);
-    if(deviceSet) aclrtResetDevice(device);
-    if(initialized) aclFinalize();
-    return 1;
-  }
+}  // namespace
+
+int main(int argc, char** argv) {
+  const int32_t device = argc > 1 ? std::stoi(argv[1]) : 0;
+  aclrtStream stream = nullptr;
+  CHECK_EQ(aclInit(nullptr), ACL_SUCCESS);
+  CHECK_EQ(aclrtSetDevice(device), ACL_SUCCESS);
+  CHECK_EQ(aclrtCreateStream(&stream), ACL_SUCCESS);
+  run_example(stream);
+  CHECK_EQ(aclrtDestroyStream(stream), ACL_SUCCESS);
+  CHECK_EQ(aclrtResetDevice(device), ACL_SUCCESS);
+  CHECK_EQ(aclFinalize(), ACL_SUCCESS);
+  return 0;
 }

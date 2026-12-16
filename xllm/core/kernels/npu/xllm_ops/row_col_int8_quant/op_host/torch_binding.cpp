@@ -1,64 +1,150 @@
-#include <ATen/ATen.h>
-#include <torch/library.h>
-#include "torch_npu/csrc/framework/OpCommand.h"
-#include "torch_npu/csrc/core/npu/NPUGuard.h"
-#include "torch_npu/csrc/core/npu/NPUStream.h"
-#include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
-#include "api.h"
+/* Copyright 2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include <torch/custom_class.h>
+#include <torch_npu/csrc/core/npu/NPUCachingAllocator.h>
+#include <torch_npu/csrc/core/npu/NPUFormat.h>
+#include <torch_npu/csrc/core/npu/NPUGuard.h>
+#include <torch_npu/csrc/core/npu/NPUStream.h>
+#include <torch_npu/csrc/framework/OpCommand.h>
+
 #include <algorithm>
-#include <cmath>
-#include <vector>
+#include <stdexcept>
+#include <utility>
 
-static uint8_t* ptr(const at::Tensor& t) { return static_cast<uint8_t*>(t.data_ptr()); }
-static void record(const std::vector<at::Tensor>& ts, c10_npu::NPUStream stream) {
-  for (const auto& t : ts) if (t.numel())
-    c10_npu::NPUCachingAllocator::recordStream(t.storage().data_ptr(), stream);
-}
-static std::vector<at::Tensor> run_native(const std::vector<at::Tensor>& in, double eps) {
-  TORCH_CHECK(in.size() == 1, "wrong input count");
-  const auto& x = in[0];
-  TORCH_CHECK(x.device().type() == c10::DeviceType::PrivateUse1, "NPU inputs required");
-  for (const auto& t : in)
-    TORCH_CHECK(t.device() == x.device() && t.scalar_type() == x.scalar_type() && t.is_contiguous(),
-                "inputs must be contiguous and share device and dtype");
-  TORCH_CHECK(x.scalar_type() == at::kHalf || false,
-              "unsupported dtype");
-  c10_npu::NPUGuard guard(x.device());
-  auto stream = c10_npu::getCurrentNPUStream(x.device().index());
-  auto raw_stream = stream.stream(false);
-  std::vector<at::Tensor> out, workspace;
-  TORCH_CHECK(x.dim()==2,"x must be a matrix");
-  auto m=x.size(0),n=x.size(1);
-  TORCH_CHECK(m>=1 && m<=4096 && n>=2 && n<=4096 && n%2==0,"shape outside contract");
-  auto rt=(m+63)/64,ct=(n+255)/256;
-  out={at::empty(x.sizes(),x.options().dtype(at::kChar)),at::empty(x.sizes(),x.options().dtype(at::kChar)),
-       at::empty({m},x.options().dtype(at::kFloat)),at::empty({n},x.options().dtype(at::kFloat))};
-  workspace={at::empty({rt*ct*64},x.options().dtype(at::kFloat)),
-             at::empty({rt*ct*256},x.options().dtype(at::kFloat))};
-  // Queue raw pointers like the native backend. The NPU caching allocator
-  // tracks use on this stream; retaining Tensor objects in the host queue
-  // would prevent same-stream reuse and inflate memory/latency for large data.
-  std::vector<uint8_t*> pointers;
-  for (const auto& tensor : in) pointers.push_back(ptr(tensor));
-  for (const auto& tensor : out) pointers.push_back(ptr(tensor));
-  for (const auto& tensor : workspace) pointers.push_back(ptr(tensor));
-  // Outputs and scratch are allocated on the current launch stream.
- // Its FIFO ordering already protects reuse. recordStream is required for
- // inputs from other streams; recording fresh outputs forces needless events.
- record(in,stream);
-  auto submit = [=]() -> int {
-    row_col_stats_launch(std::min<int64_t>(48,rt*ct),raw_stream,pointers[0],pointers[5],pointers[6],m,n);
-    row_col_merge_launch(std::min<int64_t>(48,rt+ct),raw_stream,pointers[5],pointers[6],pointers[3],pointers[4],m,n);
-    row_col_quant_launch(std::min<int64_t>(48,rt*ct),raw_stream,pointers[0],pointers[3],pointers[4],pointers[1],pointers[2],m,n);
-    return 0;
-  };
-  at_npu::native::OpCommand::RunOpApiV2("RowColInt8Quant", submit);
+#include "acl/acl.h"
+#include "core/kernels/npu/xllm_ops/row_col_int8_quant/include/api.h"
+#include "core/kernels/npu/xllm_ops/row_col_int8_quant/op_host/binding.h"
 
-  return out;
+namespace xllm::kernel::npu::row_col_int8_quant {
+
+void validate_input(const torch::Tensor& x) {
+  if (x.device().type() != torch::DeviceType::PrivateUse1 ||
+      x.scalar_type() != torch::kFloat16 || x.dim() != 2 ||
+      !x.is_contiguous()) {
+    throw std::invalid_argument("expected a contiguous FP16 matrix on NPU");
+  }
+  // FRACTAL_NZ can have the same logical strides as an ND matrix.
+  if (at_npu::native::get_npu_format(x) != ACL_FORMAT_ND) {
+    throw std::invalid_argument("x must have ND storage");
+  }
+  if (x.size(0) < 1 || x.size(0) > 4096 || x.size(1) < 2 || x.size(1) > 4096 ||
+      x.size(1) % 2 != 0) {
+    throw std::invalid_argument(
+        "expected 1 <= M <= 4096 and even 2 <= N <= 4096");
+  }
 }
+
+Outputs allocate_outputs(const torch::Tensor& x) {
+  const auto quant = x.options().dtype(torch::kInt8);
+  const auto stats = x.options().dtype(torch::kFloat32);
+  return {torch::empty(x.sizes(), quant),
+          torch::empty(x.sizes(), quant),
+          torch::empty({x.size(0)}, stats),
+          torch::empty({x.size(1)}, stats)};
+}
+
+namespace {
+
+constexpr uint32_t kVectorCores = 48;
+
+uint8_t* address(const torch::Tensor& tensor) {
+  return static_cast<uint8_t*>(tensor.data_ptr());
+}
+
+class DirectPlan final : public torch::CustomClassHolder {
+ public:
+  explicit DirectPlan(torch::Tensor x) : x_(std::move(x)) {
+    validate_input(x_);
+    c10_npu::NPUGuard guard(x_.device());
+    rows_ = static_cast<uint32_t>(x_.size(0));
+    cols_ = static_cast<uint32_t>(x_.size(1));
+    const uint32_t row_tiles = (rows_ + 63) / 64;
+    const uint32_t col_tiles = (cols_ + 255) / 256;
+    tiles_ = row_tiles * col_tiles;
+    blocks_ = std::min(kVectorCores, tiles_);
+    merge_blocks_ = std::min(kVectorCores, row_tiles + col_tiles);
+    outputs_ = allocate_outputs(x_);
+    partial_ = torch::empty({tiles_ * (64 + 256)},
+                            x_.options().dtype(torch::kFloat32));
+  }
+
+  Outputs outputs() const { return outputs_; }
+  int64_t workspace_bytes() const { return partial_.nbytes(); }
+
+  Outputs run() const {
+    // The caller retains the input and may have changed its layout since
+    // prepare().
+    validate_input(x_);
+    if (x_.size(0) != rows_ || x_.size(1) != cols_ ||
+        x_.device() != partial_.device()) {
+      throw std::invalid_argument("input changed after prepare");
+    }
+    c10_npu::NPUGuard guard(x_.device());
+    const auto stream = c10_npu::getCurrentNPUStream(x_.device().index());
+    const auto raw_stream = stream.stream(false);
+    const auto& [qr, qc, r, c] = outputs_;
+    for (const torch::Tensor* tensor : {&x_, &qr, &qc, &r, &c, &partial_}) {
+      c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(),
+                                                 stream);
+    }
+
+    // Only capture addresses and scalar metadata in the asynchronous command.
+    uint8_t* pr = address(partial_);
+    uint8_t* pc = pr + tiles_ * 64 * sizeof(float);
+    auto submit = [x = address(x_),
+                   q_row = address(qr),
+                   q_col = address(qc),
+                   row_max = address(r),
+                   col_max = address(c),
+                   pr,
+                   pc,
+                   raw_stream,
+                   rows = rows_,
+                   cols = cols_,
+                   blocks = blocks_,
+                   merge_blocks = merge_blocks_]() -> int {
+      row_col_stats_launch(blocks, raw_stream, x, pr, pc, rows, cols);
+      row_col_merge_launch(
+          merge_blocks, raw_stream, pr, pc, row_max, col_max, rows, cols);
+      row_col_quant_launch(
+          blocks, raw_stream, x, row_max, col_max, q_row, q_col, rows, cols);
+      return 0;
+    };
+    at_npu::native::OpCommand::RunOpApiV2("RowColInt8Quant", submit);
+    return outputs_;
+  }
+
+ private:
+  torch::Tensor x_;
+  Outputs outputs_;
+  torch::Tensor partial_;
+  uint32_t rows_;
+  uint32_t cols_;
+  uint32_t tiles_;
+  uint32_t blocks_;
+  uint32_t merge_blocks_;
+};
+
 TORCH_LIBRARY_FRAGMENT(cann_community, m) {
-  m.def("row_col_int8_quant(Tensor[] inputs, float epsilon=1e-5) -> Tensor[]");
+  m.class_<DirectPlan>("RowColInt8QuantPlan")
+      .def(torch::init<torch::Tensor>())
+      .def("run", &DirectPlan::run)
+      .def("outputs", &DirectPlan::outputs)
+      .def("workspace_bytes", &DirectPlan::workspace_bytes);
 }
-TORCH_LIBRARY_IMPL(cann_community, PrivateUse1, m) {
-  m.impl("row_col_int8_quant", TORCH_FN(run_native));
-}
+
+}  // namespace
+}  // namespace xllm::kernel::npu::row_col_int8_quant

@@ -1,3 +1,4 @@
+# Copyright 2026 The xLLM Authors.
 # ----------------------------------------------------------------------------------------------------------
 # Copyright (c) 2025 Huawei Technologies Co., Ltd.
 # This program is free software, you can redistribute it and/or modify it under the terms and conditions of

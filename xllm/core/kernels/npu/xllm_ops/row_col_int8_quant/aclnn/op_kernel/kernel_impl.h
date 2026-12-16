@@ -1,42 +1,69 @@
+/* Copyright 2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+
 #include "kernel_operator.h"
+
 using namespace AscendC;
 
-class RowColStatsKernel {
+class RowColStatsKernel final {
  public:
-  __aicore__ inline void Init(GM_ADDR x, GM_ADDR partialRows, GM_ADDR partialCols,
-                             uint32_t rows, uint32_t cols) {
-    rows_ = rows; cols_ = cols; colTiles_ = (cols + 255) / 256;
-    x_.SetGlobalBuffer((__gm__ half*)x);
-    pr_.SetGlobalBuffer((__gm__ float*)partialRows);
-    pc_.SetGlobalBuffer((__gm__ float*)partialCols);
+  __aicore__ inline void init(GM_ADDR x,
+                              GM_ADDR partial_rows,
+                              GM_ADDR partial_cols,
+                              uint32_t rows,
+                              uint32_t cols) {
+    rows_ = rows;
+    cols_ = cols;
+    col_tiles_ = (cols + 255) / 256;
+    x_.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(x));
+    pr_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(partial_rows));
+    pc_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(partial_cols));
     pipe_.InitBuffer(input_, 64 * 256 * sizeof(half));
     pipe_.InitBuffer(values_, 64 * 256 * sizeof(float));
-    pipe_.InitBuffer(rowMax_, 64 * sizeof(float));
-    pipe_.InitBuffer(colMax_, 256 * sizeof(float));
+    pipe_.InitBuffer(row_max_, 64 * sizeof(float));
+    pipe_.InitBuffer(col_max_, 256 * sizeof(float));
     pipe_.InitBuffer(scratch_, 256 * sizeof(float));
-    pipe_.InitBuffer(scalar_, 256);
   }
-  __aicore__ inline void Process() {
-    uint32_t jobs = ((rows_ + 63) / 64) * colTiles_;
+  __aicore__ inline void process() {
+    uint32_t jobs = ((rows_ + 63) / 64) * col_tiles_;
     auto input = input_.Get<half>();
     auto values = values_.Get<float>();
-    auto rowMax = rowMax_.Get<float>();
-    auto colMax = colMax_.Get<float>();
+    auto row_max = row_max_.Get<float>();
+    auto col_max = col_max_.Get<float>();
     auto scratch = scratch_.Get<float>();
-    auto scalar = scalar_.Get<float>();
     for (uint32_t job = GetBlockIdx(); job < jobs; job += GetBlockNum()) {
-      uint32_t row = job / colTiles_ * 64;
-      uint32_t col = job % colTiles_ * 256;
+      uint32_t row = job / col_tiles_ * 64;
+      uint32_t col = job % col_tiles_ * 256;
       uint32_t nr = rows_ - row < 64 ? rows_ - row : 64;
       uint32_t nc = cols_ - col < 256 ? cols_ - col : 256;
-      if (nr != 64 || nc != 256) Duplicate(input, static_cast<half>(0), 64 * 256);
-      Duplicate(rowMax, 0.0f, 64);
-      Duplicate(colMax, 0.0f, 256);
+      if (nr != 64 || nc != 256) {
+        Duplicate(input, static_cast<half>(0), 64 * 256);
+      }
+      Duplicate(row_max, 0.0f, 64);
+      Duplicate(col_max, 0.0f, 256);
       PipeBarrier<PIPE_ALL>();
-      DataCopyExtParams load{static_cast<uint16_t>(nr), nc * 2,
-                             (cols_ - nc) * 2, (256 - (nc + 15) / 16 * 16) / 16, 0};
+      DataCopyExtParams load{static_cast<uint16_t>(nr),
+                             nc * 2,
+                             (cols_ - nc) * 2,
+                             (256 - (nc + 15) / 16 * 16) / 16,
+                             0};
       DataCopyPadExtParams<half> padding{false, 0, 0, 0};
-      DataCopyPad(input, x_[static_cast<uint64_t>(row) * cols_ + col], load, padding);
+      DataCopyPad(
+          input, x_[static_cast<uint64_t>(row) * cols_ + col], load, padding);
       PipeBarrier<PIPE_ALL>();
       Cast(values, input, RoundMode::CAST_NONE, 64 * 256);
       PipeBarrier<PIPE_ALL>();
@@ -48,12 +75,18 @@ class RowColStatsKernel {
       // tile needs at most four groups, then four vector max operations.
       for (uint32_t offset = 0; offset < nc; offset += 64) {
         uint64_t mask = nc - offset < 64 ? nc - offset : 64;
-        WholeReduceMax(scratch[offset], values[offset], mask, static_cast<uint8_t>(nr),
-                       1, 1, 32, ReduceOrder::ORDER_ONLY_VALUE);
+        WholeReduceMax(scratch[offset],
+                       values[offset],
+                       mask,
+                       static_cast<uint8_t>(nr),
+                       1,
+                       1,
+                       32,
+                       ReduceOrder::ORDER_ONLY_VALUE);
       }
       PipeBarrier<PIPE_ALL>();
       for (uint32_t offset = 0; offset < nc; offset += 64) {
-        Max(rowMax, rowMax, scratch[offset], 64);
+        Max(row_max, row_max, scratch[offset], 64);
         PipeBarrier<PIPE_ALL>();
       }
       // Binary tree over all 64 rows; missing rows were initialized to zero.
@@ -61,39 +94,39 @@ class RowColStatsKernel {
         Max(values, values, values[step * 256], step * 256);
         PipeBarrier<PIPE_ALL>();
       }
-      DataCopy(colMax, values, 256);
+      DataCopy(col_max, values, 256);
       PipeBarrier<PIPE_ALL>();
-      DataCopy(pr_[static_cast<uint64_t>(job) * 64], rowMax, 64);
-      DataCopy(pc_[static_cast<uint64_t>(job) * 256], colMax, 256);
+      DataCopy(pr_[static_cast<uint64_t>(job) * 64], row_max, 64);
+      DataCopy(pc_[static_cast<uint64_t>(job) * 256], col_max, 256);
       PipeBarrier<PIPE_ALL>();
     }
   }
+
  private:
   TPipe pipe_;
-  TBuf<TPosition::VECCALC> input_, values_, rowMax_, colMax_, scratch_, scalar_;
+  TBuf<TPosition::VECCALC> input_, values_, row_max_, col_max_, scratch_;
   GlobalTensor<half> x_;
   GlobalTensor<float> pr_, pc_;
-  uint32_t rows_, cols_, colTiles_;
+  uint32_t rows_, cols_, col_tiles_;
 };
 
-
-#include "kernel_operator.h"
-using namespace AscendC;
-
-__aicore__ inline void RowColMerge(
-    GM_ADDR partialRows, GM_ADDR partialCols, GM_ADDR rowAbsmax,
-    GM_ADDR colAbsmax, uint32_t rows, uint32_t cols) {
+__aicore__ inline void row_col_merge_tiles(GM_ADDR partial_rows,
+                                           GM_ADDR partial_cols,
+                                           GM_ADDR row_absmax,
+                                           GM_ADDR col_absmax,
+                                           uint32_t rows,
+                                           uint32_t cols) {
   TPipe pipe;
-  TBuf<TPosition::VECCALC> accBuffer, inputBuffer;
-  pipe.InitBuffer(accBuffer, 256 * sizeof(float));
-  pipe.InitBuffer(inputBuffer, 256 * sizeof(float));
-  auto acc = accBuffer.Get<float>();
-  auto input = inputBuffer.Get<float>();
+  TBuf<TPosition::VECCALC> acc_buffer, input_buffer;
+  pipe.InitBuffer(acc_buffer, 256 * sizeof(float));
+  pipe.InitBuffer(input_buffer, 256 * sizeof(float));
+  auto acc = acc_buffer.Get<float>();
+  auto input = input_buffer.Get<float>();
   GlobalTensor<float> pr, pc, ro, co;
-  pr.SetGlobalBuffer((__gm__ float*)partialRows);
-  pc.SetGlobalBuffer((__gm__ float*)partialCols);
-  ro.SetGlobalBuffer((__gm__ float*)rowAbsmax);
-  co.SetGlobalBuffer((__gm__ float*)colAbsmax);
+  pr.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(partial_rows));
+  pc.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(partial_cols));
+  ro.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(row_absmax));
+  co.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(col_absmax));
   uint32_t rt = (rows + 63) / 64, ct = (cols + 255) / 256;
   for (uint32_t job = GetBlockIdx(); job < rt + ct; job += GetBlockNum()) {
     Duplicate(acc, 0.0f, 256);
@@ -122,50 +155,65 @@ __aicore__ inline void RowColMerge(
   }
 }
 
-#include "kernel_operator.h"
-using namespace AscendC;
-
-class RowColQuantKernel {
+class RowColQuantKernel final {
  public:
-  __aicore__ inline void Init(GM_ADDR x, GM_ADDR rows, GM_ADDR cols,
-      GM_ADDR qr, GM_ADDR qc, uint32_t m, uint32_t n) {
-    m_ = m; n_ = n; ct_ = (n + 255) / 256;
-    x_.SetGlobalBuffer((__gm__ half*)x);
-    r_.SetGlobalBuffer((__gm__ float*)rows);
-    c_.SetGlobalBuffer((__gm__ float*)cols);
-    qr_.SetGlobalBuffer((__gm__ int8_t*)qr);
-    qc_.SetGlobalBuffer((__gm__ int8_t*)qc);
+  __aicore__ inline void init(GM_ADDR x,
+                              GM_ADDR rows,
+                              GM_ADDR cols,
+                              GM_ADDR qr,
+                              GM_ADDR qc,
+                              uint32_t m,
+                              uint32_t n) {
+    m_ = m;
+    n_ = n;
+    ct_ = (n + 255) / 256;
+    x_.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(x));
+    r_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(rows));
+    c_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(cols));
+    qr_.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(qr));
+    qc_.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(qc));
     pipe_.InitBuffer(input_, 32 * 256 * sizeof(half));
     pipe_.InitBuffer(value_, 32 * 256 * sizeof(float));
-    pipe_.InitBuffer(rowOut_, 32 * 256);
-    pipe_.InitBuffer(colOut_, 32 * 256);
-    pipe_.InitBuffer(rowScale_, 32 * sizeof(float));
-    pipe_.InitBuffer(colScale_, 256 * sizeof(float));
+    pipe_.InitBuffer(row_out_, 32 * 256);
+    pipe_.InitBuffer(col_out_, 32 * 256);
+    pipe_.InitBuffer(row_scale_, 32 * sizeof(float));
+    pipe_.InitBuffer(col_scale_, 256 * sizeof(float));
     pipe_.InitBuffer(temp_, 256 * sizeof(float));
-    pipe_.InitBuffer(intTemp_, 32 * 256 * sizeof(int32_t));
-    pipe_.InitBuffer(halfTemp_, 32 * 256 * sizeof(half));
+    pipe_.InitBuffer(int_temp_, 32 * 256 * sizeof(int32_t));
+    pipe_.InitBuffer(half_temp_, 32 * 256 * sizeof(half));
   }
-  __aicore__ inline void Process() {
+  __aicore__ inline void process() {
     auto input = input_.Get<half>();
     auto value = value_.Get<float>();
-    auto rout = rowOut_.Get<int8_t>();
-    auto cout = colOut_.Get<int8_t>();
-    auto rs = rowScale_.Get<float>();
-    auto cs = colScale_.Get<float>();
+    auto rout = row_out_.Get<int8_t>();
+    auto cout = col_out_.Get<int8_t>();
+    auto rs = row_scale_.Get<float>();
+    auto cs = col_scale_.Get<float>();
     auto temp = temp_.Get<float>();
-    for (uint32_t job = GetBlockIdx(); job < ((m_ + 31) / 32) * ct_; job += GetBlockNum()) {
+    for (uint32_t job = GetBlockIdx(); job < ((m_ + 31) / 32) * ct_;
+         job += GetBlockNum()) {
       uint32_t row = job / ct_ * 32, col = job % ct_ * 256;
       uint32_t nr = m_ - row < 32 ? m_ - row : 32;
       uint32_t nc = n_ - col < 256 ? n_ - col : 256;
-      if (nr != 32 || nc != 256) Duplicate(input, static_cast<half>(0), 32 * 256);
+      if (nr != 32 || nc != 256) {
+        Duplicate(input, static_cast<half>(0), 32 * 256);
+      }
       PipeBarrier<PIPE_ALL>();
-      DataCopyPad(input, x_[static_cast<uint64_t>(row) * n_ + col],
-          DataCopyExtParams{static_cast<uint16_t>(nr), nc * 2,
-                           (n_ - nc) * 2, (256 - (nc + 15) / 16 * 16) / 16, 0},
-          DataCopyPadExtParams<half>{false, 0, 0, 0});
-      DataCopyPad(rs, r_[row], DataCopyExtParams{1, nr * 4, 0, 0, 0},
+      DataCopyPad(input,
+                  x_[static_cast<uint64_t>(row) * n_ + col],
+                  DataCopyExtParams{static_cast<uint16_t>(nr),
+                                    nc * 2,
+                                    (n_ - nc) * 2,
+                                    (256 - (nc + 15) / 16 * 16) / 16,
+                                    0},
+                  DataCopyPadExtParams<half>{false, 0, 0, 0});
+      DataCopyPad(rs,
+                  r_[row],
+                  DataCopyExtParams{1, nr * 4, 0, 0, 0},
                   DataCopyPadExtParams<float>{false, 0, 0, 0});
-      DataCopyPad(cs, c_[col], DataCopyExtParams{1, nc * 4, 0, 0, 0},
+      DataCopyPad(cs,
+                  c_[col],
+                  DataCopyExtParams{1, nc * 4, 0, 0, 0},
                   DataCopyPadExtParams<float>{false, 0, 0, 0});
       PipeBarrier<PIPE_ALL>();
       Cast(value, input, RoundMode::CAST_NONE, nr * 256);
@@ -176,10 +224,13 @@ class RowColQuantKernel {
       PipeBarrier<PIPE_ALL>();
       for (uint32_t r = 0; r < nr; ++r) {
         float scale = rs.GetValue(r);
-        Muls(value[r * 256], value[r * 256], scale == 0 ? 0.0f : 127.0f / scale, nc);
+        Muls(value[r * 256],
+             value[r * 256],
+             scale == 0 ? 0.0f : 127.0f / scale,
+             nc);
       }
       PipeBarrier<PIPE_ALL>();
-      RoundAndStore(rout, value, nr * 256);
+      round_and_store(rout, value, nr * 256);
       // The FP16 tile is unchanged by row quantization; reuse it for columns
       // instead of reading the same tile from HBM a second time.
       Cast(value, input, RoundMode::CAST_NONE, nr * 256);
@@ -188,23 +239,32 @@ class RowColQuantKernel {
       // zero source repeat stride, while rows advance by 256 FP32 elements.
       for (uint32_t offset = 0; offset < nc; offset += 64) {
         uint64_t mask = nc - offset < 64 ? nc - offset : 64;
-        Mul(value[offset], value[offset], cs[offset], mask, static_cast<uint8_t>(nr),
+        Mul(value[offset],
+            value[offset],
+            cs[offset],
+            mask,
+            static_cast<uint8_t>(nr),
             BinaryRepeatParams{1, 1, 1, 32, 32, 0});
       }
       PipeBarrier<PIPE_ALL>();
-      RoundAndStore(cout, value, nr * 256);
-      DataCopyExtParams store{static_cast<uint16_t>(nr), nc,
-                               (256 - (nc + 31) / 32 * 32) / 32, n_ - nc, 0};
+      round_and_store(cout, value, nr * 256);
+      DataCopyExtParams store{static_cast<uint16_t>(nr),
+                              nc,
+                              (256 - (nc + 31) / 32 * 32) / 32,
+                              n_ - nc,
+                              0};
       DataCopyPad(qr_[static_cast<uint64_t>(row) * n_ + col], rout, store);
       DataCopyPad(qc_[static_cast<uint64_t>(row) * n_ + col], cout, store);
       PipeBarrier<PIPE_ALL>();
     }
   }
+
  private:
-  __aicore__ inline void RoundAndStore(LocalTensor<int8_t> dst,
-      LocalTensor<float> src, uint32_t count) {
-    auto ints = intTemp_.Get<int32_t>();
-    auto halves = halfTemp_.Get<half>();
+  __aicore__ inline void round_and_store(LocalTensor<int8_t> dst,
+                                         LocalTensor<float> src,
+                                         uint32_t count) {
+    auto ints = int_temp_.Get<int32_t>();
+    auto halves = half_temp_.Get<half>();
     Maxs(src, src, -127.0f, count);
     PipeBarrier<PIPE_ALL>();
     Mins(src, src, 127.0f, count);
@@ -221,11 +281,10 @@ class RowColQuantKernel {
     PipeBarrier<PIPE_ALL>();
   }
   TPipe pipe_;
-  TBuf<TPosition::VECCALC> input_, value_, rowOut_, colOut_, rowScale_,
-      colScale_, temp_, intTemp_, halfTemp_;
+  TBuf<TPosition::VECCALC> input_, value_, row_out_, col_out_, row_scale_,
+      col_scale_, temp_, int_temp_, half_temp_;
   GlobalTensor<half> x_;
   GlobalTensor<float> r_, c_;
   GlobalTensor<int8_t> qr_, qc_;
   uint32_t m_, n_, ct_;
 };
-
