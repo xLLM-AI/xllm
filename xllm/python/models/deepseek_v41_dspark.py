@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from functools import partialmethod
+from functools import cached_property, partialmethod
 from typing import Any, Sequence
 
 import torch
@@ -168,13 +168,14 @@ class DeepseekV41DSparkForCausalLM(DeepseekV41ForCausalLM, DSparkForCausalLMBase
         )
         self.cfg = cfg
         self.quant_mode = V41_QUANT_ASCEND
-        self.markov_sampler = (
-            DSparkMarkovSampler.for_device(self.markov_head, device) if config.get("enable_graph") else None
-        )
         self.model = DeepseekV41DSparkModel(cfg, device, config)
         self.lm_head = ColumnParallelLinear(
             cfg.hidden_size, cfg.vocab_size // cfg.tp_size, cfg.tp_size, gather_output=True, dtype=dtype, device=device
         )
+
+    @cached_property
+    def markov_sampler(self) -> DSparkMarkovSampler | None:
+        return DSparkMarkovSampler.for_device(self.markov_head, self.markov_head.markov_w1.weight.device)
 
     def rotate_context_projection(self, target: PyModelBase) -> None:
         """The embedded mtp.0.main_proj already consumes the checkpoint's target residuals."""

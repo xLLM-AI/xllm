@@ -31,7 +31,6 @@ limitations under the License.
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
 #include "core/runtime/executor.h"
 #include "core/util/timer.h"
-#include "models/llm/py_causal_lm.h"
 
 namespace xllm {
 namespace {
@@ -186,31 +185,13 @@ std::optional<ForwardOutput> DecoderWorkerImpl::step_internal(
 
   torch::Tensor lm_head_input_indices;
   torch::Tensor selected_hidden;
+  torch::Tensor logits = compute_logits(model_output,
+                                        sampling_params,
+                                        input.input_params.parallel,
+                                        input.lm_head_output,
+                                        lm_head_input_indices,
+                                        selected_hidden);
   ForwardOutput output;
-  const int32_t verify_width = input.runtime.fixed_greedy_verify_width;
-  if (verify_width > 0 && sampling_params.num_sample_seqs() > 0) {
-    lm_head_input_indices =
-        remap_logits_indices(sampling_params.logits_indices(),
-                             input.input_params.parallel,
-                             model_output.hidden_states);
-    auto* target = dynamic_cast<PyCausalLM*>(model_.get());
-    CHECK(target != nullptr);
-    output.sample_output.next_tokens = target->fixed_greedy_verify_tokens(
-        model_output.hidden_states,
-        lm_head_input_indices,
-        sampling_params.min_token_ids(),
-        sampling_params.min_tokens_remaining(),
-        verify_width);
-  }
-  torch::Tensor logits;
-  if (!output.sample_output.next_tokens.defined()) {
-    logits = compute_logits(model_output,
-                            sampling_params,
-                            input.input_params.parallel,
-                            input.return_selected_hidden,
-                            lm_head_input_indices,
-                            selected_hidden);
-  }
   output.mtp_topk_state = std::move(model_output.mtp_topk_state);
   if (eplb_executor_ != nullptr) {
     output.expert_load_data = expert_load_data_;
@@ -222,7 +203,8 @@ std::optional<ForwardOutput> DecoderWorkerImpl::step_internal(
   const bool return_model_output = enable_schedule_overlap() || is_driver() ||
                                    options_.num_speculative_tokens() > 0;
   if (return_model_output) {
-    if (sampling_params.num_sample_seqs() > 0) {
+    if (sampling_params.num_sample_seqs() > 0 &&
+        input.lm_head_output != LmHeadOutput::HIDDEN_ONLY) {
       output.logprobs = sampling_params.logprobs();
       output.max_top_logprobs = sampling_params.max_top_logprobs();
       if (!input.skip_sampling_for_logits_only) {
@@ -242,7 +224,7 @@ std::optional<ForwardOutput> DecoderWorkerImpl::step_internal(
                                     selected_hidden,
                                     input.input_params.meta);
     }
-    if (input.return_selected_hidden) {
+    if (input.lm_head_output != LmHeadOutput::LOGITS) {
       output.selected_hidden = std::move(selected_hidden);
     }
   }

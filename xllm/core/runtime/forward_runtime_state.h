@@ -49,10 +49,6 @@ struct ForwardRuntimeState {
   // views. Runtime preparation can reuse them without rebuilding or copying.
   bool device_tensors_ready = false;
 
-  // Width of a worker-local greedy speculative verification, including its
-  // bonus.
-  int32_t fixed_greedy_verify_width = 0;
-
   // KV slot layout; flip after one-shot context-parallel remapping.
   KvSlotLayout kv_slot_layout = KvSlotLayout::LOGICAL_REAL;
 

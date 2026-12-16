@@ -28,6 +28,7 @@ limitations under the License.
 #include "core/framework/sampling/sampler.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/speculative/rejection_sampler.h"
+#include "core/util/pybind_helper.h"
 #include "core/util/tensor_helper.h"
 #include "models/llm/py_causal_lm.h"
 #include "runtime/forward_params.h"
@@ -37,20 +38,47 @@ limitations under the License.
 
 namespace xllm {
 
-bool DSparkWorkerImpl::init_model(const std::string& model_weights_path,
-                                  int32_t random_seed,
-                                  MasterStatus master_status) {
-  const bool result = DFlashWorkerImpl::init_model(
-      model_weights_path, random_seed, master_status);
-  is_v41_dspark_ = draft_impl_->get_status() == WorkerImpl::Status::LOADED &&
-                   draft_impl_->context_.get_model_args().model_type() ==
-                       kDeepseekV41DSparkModelType;
-  return result;
+namespace {
+
+torch::Tensor greedy_target_tokens(CausalLM* model,
+                                   const torch::Tensor& hidden,
+                                   const SamplingParameters& params,
+                                   int64_t width) {
+  auto* target = dynamic_cast<PyCausalLM*>(model);
+  CHECK(target != nullptr);
+  torch::NoGradGuard no_grad;
+  pybind11::gil_scoped_acquire gil;
+  PyCausalLM::set_active_instance(target);
+  return target->python_model()
+      .attr("greedy_target_tokens")(
+          hidden,
+          optional_tensor(params.min_token_ids()),
+          optional_tensor(params.min_tokens_remaining()),
+          width)
+      .cast<torch::Tensor>();
 }
+
+torch::Tensor sample_markov_proposal(CausalLM* model,
+                                     const torch::Tensor& logits,
+                                     const torch::Tensor& anchors) {
+  auto* draft = dynamic_cast<PyCausalLM*>(model);
+  CHECK(draft != nullptr);
+  torch::NoGradGuard no_grad;
+  pybind11::gil_scoped_acquire gil;
+  auto sampler = draft->python_model().attr("markov_sampler");
+  if (sampler.is_none()) {
+    return {};
+  }
+  auto output = sampler(logits, anchors);
+  return output.is_none() ? torch::Tensor() : output.cast<torch::Tensor>();
+}
+
+}  // namespace
 
 std::optional<ForwardOutput> DSparkWorkerImpl::run_draft_and_verify(
     const ForwardInput& input) {
-  if (!is_v41_dspark_) {
+  if (draft_impl_->context_.get_model_args().model_type() !=
+      kDeepseekV41DSparkModelType) {
     return DFlashWorkerImpl::run_draft_and_verify(input);
   }
   ForwardInput validate_input;
@@ -69,8 +97,9 @@ std::optional<ForwardOutput> DSparkWorkerImpl::run_draft_and_verify(
       !params.filter_bitmask().defined() && !params.bad_words().defined() &&
       input.json_object_states.empty() &&
       input.json_object_state_snapshots.empty()) {
-    validate_input.runtime.fixed_greedy_verify_width =
-        draft_token_ids.size(1) + 1;
+    // Project just the selected rows on each TP shard for plain greedy
+    // requests.
+    validate_input.lm_head_output = LmHeadOutput::HIDDEN_ONLY;
     validate_input.sampling_params.min_token_ids() = params.min_token_ids();
     validate_input.sampling_params.min_tokens_remaining() =
         params.min_tokens_remaining();
@@ -81,13 +110,16 @@ std::optional<ForwardOutput> DSparkWorkerImpl::run_draft_and_verify(
                                    /*prepare_on_compute_stream=*/python_target);
   Timer validation_timer;
   SampleOutput sample;
-  if (validate_input.runtime.fixed_greedy_verify_width != 0 &&
-      target.sample_output.next_tokens.defined()) {
+  if (validate_input.lm_head_output == LmHeadOutput::HIDDEN_ONLY) {
+    const int64_t width = draft_token_ids.size(1) + 1;
+    const auto tokens =
+        greedy_target_tokens(impl_->get_causal_lm(),
+                             target.selected_hidden,
+                             target_forward_input.sampling_params,
+                             width);
+    target.selected_hidden = torch::Tensor();
     sample.next_tokens = greedy_rejection_sample(
-        draft_token_ids,
-        target.sample_output.next_tokens.view(
-            {draft_token_ids.size(0),
-             validate_input.runtime.fixed_greedy_verify_width}));
+        draft_token_ids, tokens.view({draft_token_ids.size(0), width}));
   } else {
     sample =
         rejection_sample(params, draft_token_ids, draft_logits, target.logits);
@@ -205,15 +237,16 @@ std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::run_decode_draft(
                                            num_reqs * num_speculative_tokens,
                                            num_speculative_tokens)
                                     .to(torch::kLong);
-  if (is_v41_dspark_ && draft_impl_->options().enable_graph() &&
-      sampling.is_all_greedy() && !sampling.logits_bias().defined() &&
+  if (draft_impl_->context_.get_model_args().model_type() ==
+          kDeepseekV41DSparkModelType &&
+      draft_impl_->options().enable_graph() && sampling.is_all_greedy() &&
+      !sampling.logits_bias().defined() &&
       !sampling.frequency_penalties().defined() &&
       !sampling.presence_penalties().defined() &&
       !sampling.repetition_penalties().defined() &&
       !draft_impl_->get_causal_lm()->d2t().defined()) {
-    auto* draft = dynamic_cast<PyCausalLM*>(draft_impl_->get_causal_lm());
-    CHECK(draft != nullptr);
-    auto proposal = draft->try_sample_markov_tokens(base_logits, anchors);
+    auto proposal = sample_markov_proposal(
+        draft_impl_->get_causal_lm(), base_logits, anchors);
     if (proposal.defined()) {
       COUNTER_ADD(speculative_execution_latency_seconds_draft,
                   draft_timer.elapsed_seconds());

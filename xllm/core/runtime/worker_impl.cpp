@@ -1438,7 +1438,7 @@ torch::Tensor WorkerImpl::compute_logits(
     const ModelOutput& model_output,
     const SamplingParameters& sampling_params,
     const ParallelInput& parallel,
-    bool return_selected_hidden,
+    LmHeadOutput lm_head_output,
     torch::Tensor& indices,
     torch::Tensor& selected_hidden) {
   if (sampling_params.num_sample_seqs() == 0) {
@@ -1453,7 +1453,13 @@ torch::Tensor WorkerImpl::compute_logits(
   }
   const bool reuse_lm_head_hidden = options_.num_speculative_tokens() > 0 &&
                                     !model_output.aux_hidden_states.defined();
-  if (return_selected_hidden || reuse_lm_head_hidden) {
+  if (lm_head_output == LmHeadOutput::HIDDEN_ONLY) {
+    selected_hidden =
+        hidden_states.index_select(/*dim=*/0, indices.to(torch::kLong));
+    return {};
+  }
+  if (lm_head_output == LmHeadOutput::LOGITS_AND_HIDDEN ||
+      reuse_lm_head_hidden) {
     torch::Tensor logits =
         model_->logits(hidden_states, indices, selected_hidden);
     if (!selected_hidden.defined()) {

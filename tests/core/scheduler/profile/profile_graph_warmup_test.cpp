@@ -551,10 +551,8 @@ TEST(DecodeGraphWarmupPlanTest, JointCoverageUsesLocalDpGeometryAndGraphLimit) {
               .speculative_algorithm(algorithm);
           const auto config = instance_options.decode_graph_warmup_config();
           const int32_t global_capacity = local_capacity * dp_size;
-          const bool warmup_draft_by_request =
-              Platform::is_npu() && algorithm == "DSpark";
-          const std::vector<int32_t> batches = build_decode_graph_warmup_plan(
-              config, global_capacity, dp_size, warmup_draft_by_request);
+          const std::vector<int32_t> batches =
+              build_decode_graph_warmup_plan(config, global_capacity, dp_size);
           const int32_t local_limit = std::min(local_capacity, 8);
           const auto graph_rows = [local_limit](int32_t count) {
             return std::min(
@@ -573,7 +571,7 @@ TEST(DecodeGraphWarmupPlanTest, JointCoverageUsesLocalDpGeometryAndGraphLimit) {
                                  (width + 1),
                              false) == target_bucket;
                 }));
-            if (algorithm == "MTP" || warmup_draft_by_request) {
+            if (algorithm == "MTP" || Platform::is_npu()) {
               const int64_t expected = graph_rows(local);
               EXPECT_TRUE(std::any_of(
                   batches.begin(), batches.end(), [&](int32_t global) {

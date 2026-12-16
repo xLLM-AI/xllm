@@ -165,17 +165,11 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   const bool needs_decode_tp_group =
       is_v41 && tp_size == 4 && Platform::is_npu() &&
       ExecutionConfig::get_instance().enable_graph();
-#if defined(USE_NPU)
-  const bool enable_engram_host_offload =
-      model_type == "deepseek_v41" && model_device.is_privateuseone() &&
+  const bool needs_engram_tp =
+      tp_size > 1 && model_type == "deepseek_v41" &&
+      model_device.is_privateuseone() &&
       !model_args.engram_layer_ids().empty() &&
-      (quant_method == "ascend" || quant_method == kQuantMethodAscendInt4 ||
-       quant_method == kQuantMethodAscendInt8) &&
       ModelConfig::get_instance().enable_engram_host_offload();
-#else
-  constexpr bool enable_engram_host_offload = false;
-#endif
-  const bool needs_engram_tp = tp_size > 1 && enable_engram_host_offload;
   const bool needs_python_process_group =
       !is_deepseek_v4 || needs_decode_tp_group || dp_size > 1 || cp_size > 1 ||
       needs_engram_tp;
@@ -276,7 +270,8 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   parallel_config["layerwise_split_size"] = layerwise_split_size;
   parallel_config["layerwise_split_rank"] = layerwise_split_rank;
   py::dict constructor_config = model_config.attr(/*key=*/"copy")();
-  constructor_config["enable_engram_host_offload"] = enable_engram_host_offload;
+  constructor_config["enable_engram_host_offload"] =
+      ModelConfig::get_instance().enable_engram_host_offload();
   constructor_config["enable_dsa_multi_stream"] =
       context.enable_dsa_multi_stream();
   constructor_config["enable_eplb"] = eplb_config.enabled;
@@ -292,10 +287,6 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
       flash_comm1_options.enable_mmrs_fusion;
   constructor_config["mmrs_comm_mode"] = flash_comm1_options.mmrs_comm_mode;
   constructor_config["enable_fused_mc2"] = kernel_config.enable_fused_mc2() > 0;
-  if (model_type == kDeepseekV41DSparkModelType) {
-    constructor_config["enable_graph"] =
-        ExecutionConfig::get_instance().enable_graph();
-  }
   if (is_v41 && kernel_config.enable_fused_mc2() == 1 &&
       parallel_args.mc2_group_ != nullptr) {
     constructor_config["v41_mc2_comm_name"] =
@@ -407,27 +398,6 @@ torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
   return logits(hidden_states, seleted_idxes);
 }
 
-torch::Tensor PyCausalLM::fixed_greedy_verify_tokens(
-    const torch::Tensor& hidden,
-    const torch::Tensor& selected,
-    const torch::Tensor& stop_ids,
-    const torch::Tensor& remaining,
-    int64_t width) {
-  torch::NoGradGuard no_grad;
-  py::gil_scoped_acquire gil;
-  if (!py::hasattr(py_model_, "fixed_greedy_verify_tokens")) {
-    return {};
-  }
-  set_active_instance(this);
-  return py_model_
-      .attr("fixed_greedy_verify_tokens")(hidden,
-                                          optional_tensor(selected),
-                                          optional_tensor(stop_ids),
-                                          optional_tensor(remaining),
-                                          width)
-      .cast<torch::Tensor>();
-}
-
 DFlash2CandidateOutput PyCausalLM::dflash2_candidates(
     const torch::Tensor& hidden_states,
     const torch::Tensor& unary_logits,
@@ -446,19 +416,6 @@ DFlash2CandidateOutput PyCausalLM::dflash2_candidates(
   candidates.candidate_ids = tensors[0].cast<torch::Tensor>();
   candidates.edge_logits = tensors[1].cast<torch::Tensor>();
   return candidates;
-}
-
-torch::Tensor PyCausalLM::try_sample_markov_tokens(
-    const torch::Tensor& logits,
-    const torch::Tensor& anchor_token_ids) {
-  torch::NoGradGuard no_grad;
-  py::gil_scoped_acquire gil;
-  auto sampler = py_model_.attr("markov_sampler");
-  if (sampler.is_none()) {
-    return {};
-  }
-  auto output = sampler(logits, anchor_token_ids);
-  return output.is_none() ? torch::Tensor() : output.cast<torch::Tensor>();
 }
 
 torch::Tensor PyCausalLM::dspark_markov_bias(

@@ -25,7 +25,6 @@ namespace xllm {
 std::vector<int32_t> build_decode_graph_warmup_plan(
     const DecodeGraphWarmupConfig& warmup_config,
     int32_t max_global_batch_size,
-    int32_t dp_size,
-    bool warmup_draft_by_request = false);
+    int32_t dp_size);
 
 }  // namespace xllm

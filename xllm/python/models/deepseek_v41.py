@@ -1565,17 +1565,16 @@ class DeepseekV41ForCausalLM(PyModelBase):
             device=device,
         )
 
-    def fixed_greedy_verify_tokens(
+    def greedy_target_tokens(
         self,
         hidden: torch.Tensor,
-        selected: torch.Tensor,
         stop_ids: torch.Tensor | None,
         remaining: torch.Tensor | None,
         width: int,
     ) -> torch.Tensor:
         from xllm.python.distributed import tp_all_gather
 
-        logits = self.lm_head.project_shard(hidden.index_select(0, selected))
+        logits = self.lm_head.project_shard(hidden)
         shard_width = logits.size(-1)
         if stop_ids is not None:
             # Mask the stop IDs on their owning shard, including the bonus column.

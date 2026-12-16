@@ -87,8 +87,8 @@ bool DFlashWorkerImpl::prepare_draft_metadata(ForwardInput& query_input) {
   auto& meta = params.meta;
   params.attn_metadata.reset();
   params.clear_linear_attention_state();
-  params.attention.host.is_causal =
-      draft_impl_->context_.get_model_args().attention_args().causal();
+  const auto& draft_args = draft_impl_->context_.get_model_args();
+  params.attention.host.is_causal = draft_args.attention_args().causal();
   const int32_t num_decode_tokens_per_req =
       draft_impl_->context_.num_decode_tokens_per_req();
   scale_decode_parallel_token_counts(params, num_decode_tokens_per_req);
@@ -96,9 +96,14 @@ bool DFlashWorkerImpl::prepare_draft_metadata(ForwardInput& query_input) {
       !params.multi_block_tables.empty() ||
       (meta.num_sequences == 0 && !draft_impl_->kv_caches().empty() &&
        draft_impl_->kv_caches().front().get_swa_cache().defined());
-  // Some grouped drafts share one committed window across all queries in a
-  // request.
-  if (grouped_kv && !shares_draft_table_per_request()) {
+  // A window-only draft reads one committed SWA table per request.
+  // Compressed groups instead require one table per query token.
+  const auto& ratios = draft_args.compress_ratios();
+  if (grouped_kv &&
+      (ratios.empty() ||
+       std::any_of(ratios.begin(), ratios.end(), [](int32_t ratio) {
+         return ratio != 0;
+       }))) {
     meta.q_max_seq_len = 1;
     meta.actual_num_sequences *= num_decode_tokens_per_req;
     return false;

@@ -165,7 +165,7 @@ void copy_forward_request_metadata(const ForwardInput& source,
                                    ForwardInput& target) {
   target.transfer_kv_infos = source.transfer_kv_infos;
   target.skip_sampling_for_logits_only = source.skip_sampling_for_logits_only;
-  target.return_selected_hidden = source.return_selected_hidden;
+  target.lm_head_output = source.lm_head_output;
   target.sample_sequence_ids = source.sample_sequence_ids;
   target.sample_prior_output_rows = source.sample_prior_output_rows;
   target.json_object_states = source.json_object_states;
@@ -178,8 +178,6 @@ void copy_forward_metadata(const ForwardInput& source, ForwardInput& target) {
   target.input_host_sample_count = source.input_host_sample_count;
   target.runtime.cache_lease = source.runtime.cache_lease;
   target.runtime.kv_slot_layout = source.runtime.kv_slot_layout;
-  target.runtime.fixed_greedy_verify_width =
-      source.runtime.fixed_greedy_verify_width;
   target.runtime.metadata_ready_event = source.runtime.metadata_ready_event;
   target.runtime.retained_device_tensors =
       source.runtime.retained_device_tensors;

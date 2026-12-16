@@ -88,7 +88,6 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   int64_t expected_context_hidden_size_ = 0;
   // Whether the target model owns recurrent (linear attention) layers.
   bool target_is_hybrid_recurrent_ = false;
-  virtual bool shares_draft_table_per_request() const { return false; }
 
  private:
   torch::Tensor draft_positions_host(const ForwardInput& input) const;
