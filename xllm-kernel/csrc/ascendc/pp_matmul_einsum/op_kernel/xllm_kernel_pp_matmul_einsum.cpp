@@ -124,7 +124,13 @@ class Projection final {
     // Visit alternating strips in opposite directions, including a short tail.
     const uint32_t fast = ByN ? d_.n_tiles : d_.m_tiles;
     const uint32_t slow = ByN ? d_.m_tiles : d_.n_tiles;
-    const uint32_t offset = index % (fast * slow);
+    // With enough heads to fill a wave, load adjacent heads of the same
+    // tokens. Otherwise keep tiles of one head together for weight reuse.
+    const bool interleave = d_.heads >= GetBlockNum();
+    const uint32_t group_size = interleave ? d_.heads : fast * slow;
+    const uint32_t group = index / group_size;
+    const uint32_t lane = index % group_size;
+    const uint32_t offset = interleave ? group : lane;
     const uint32_t span = minimum(d_.swizzle, fast) * slow;
     const uint32_t strip = offset / span;
     const uint32_t base = strip * d_.swizzle;
@@ -134,7 +140,7 @@ class Projection final {
     const uint32_t other = strip % 2 ? slow - 1 - v : v;
     const uint32_t m = (ByN ? other : u) * d_.tile_m;
     const uint32_t n = (ByN ? u : other) * d_.tile_n;
-    return {index / (fast * slow),
+    return {interleave ? lane : group,
             m,
             n,
             minimum(d_.m - m, d_.tile_m),

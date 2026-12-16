@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-r"""Profile MLA projections from xllm-kernel and the NPU transpose-BMM operator.
+r"""Profile BF16 MLA projections with xllm-kernel and transpose-BMM.
 
 Run from the repository root in an NPU container with the CANN/ATB environment
 loaded, matching torch/torch_npu packages, and the standalone xllm-kernel package
@@ -34,13 +34,13 @@ Capture Q split inputs separately for each implementation::
         --device 0 --implementation tbmm --projection q --input-layout q_split \
         --tokens 4 --heads 4 --warmup 30 --iterations 200
 
-For DeepSeek, pass ``--model deepseek --heads 8``. For a V view, use
-``--projection v --input-layout v_narrow``. To compare with an earlier
-xllm-kernel package, repeat the xllm run with that package installed.
+For contiguous Q or V, set ``--input-layout contiguous`` and ``--projection q``
+or ``v``. For V views, use ``--projection v --input-layout v_narrow``.
+For DeepSeek, pass ``--model deepseek --heads 8``.
 
-Compare device tasks for each call after warmup, including any Slice before
-the matmul. Both contiguous inputs and split/narrow views should issue one
-PP kernel on the Ascend C implementation.
+With ``--graph --warmup 50 --iterations 50``, measure the last 50 calls of
+the second replay. Include any Slice before the matmul. The Ascend C
+implementation should launch a single PP kernel for each layout.
 """
 
 from __future__ import annotations
@@ -62,6 +62,7 @@ def main() -> None:
     parser.add_argument("--heads", type=int, default=4)
     parser.add_argument("--warmup", type=int, default=30)
     parser.add_argument("--iterations", type=int, default=200)
+    parser.add_argument("--graph", action="store_true", help="Profile fixed-input ACL graph replay.")
     args = parser.parse_args()
     if min(args.tokens, args.heads, args.warmup, args.iterations) <= 0:
         parser.error("tokens, heads, warmup and iterations must be positive")
@@ -79,15 +80,29 @@ def main() -> None:
     torch.npu.set_device(args.device)
     q_dim, v_dim = (192, 256) if args.model == "glm" else (128, 128)
     dim, out_dim = (q_dim, 512) if args.projection == "q" else (512, v_dim)
-    generator = torch.Generator().manual_seed(20260923)
+    generator = torch.Generator().manual_seed(20261216 + 37 * args.tokens + 41 * args.heads + 3 * dim + out_dim)
+    values = torch.randn((args.tokens, args.heads, dim), generator=generator, dtype=torch.bfloat16)
+    weight = (torch.randn((args.heads, dim, out_dim), generator=generator) / dim**0.5).bfloat16().npu()
     input_dim = dim + 64 if args.input_layout == "q_split" else dim
     heads = args.heads * 2 if args.input_layout == "v_narrow" else args.heads
-    backing = torch.randn((args.tokens, heads, input_dim), generator=generator, dtype=torch.bfloat16).npu()
+    # Populate identical logical inputs for each layout before profiling.
+    backing = torch.empty((args.tokens, heads, input_dim), device="npu", dtype=values.dtype)
     x = backing.narrow(1, heads - args.heads, args.heads)[..., :dim]
-    weight = torch.randn((args.heads, dim, out_dim), generator=generator, dtype=torch.bfloat16).npu()
+    x.copy_(values.npu())
     kernel = matmul_ein_sum if args.implementation == "xllm" else torch_npu.npu_transpose_batchmatmul
     kwargs = {} if args.implementation == "xllm" else {"perm_x1": (1, 0, 2), "perm_x2": (0, 1, 2), "perm_y": (1, 0, 2)}
     with torch.inference_mode():
+        if args.graph:
+            kernel(x, weight, **kwargs)
+            torch.npu.synchronize()
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                for _ in range(args.warmup + args.iterations):
+                    kernel(x, weight, **kwargs)
+            for _ in range(2):
+                graph.replay()
+                torch.npu.synchronize()
+            return
         for _ in range(args.warmup):
             kernel(x, weight, **kwargs)
         torch.npu.synchronize()
