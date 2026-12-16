@@ -132,7 +132,7 @@ def engram_gate(
     projected: torch.Tensor,
     query_weight: torch.Tensor,
     key_weight: torch.Tensor,
-    mask: torch.Tensor,
+    mask: torch.Tensor | None,
     eps: float,
     clamp: float,
 ) -> torch.Tensor:

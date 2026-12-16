@@ -1488,7 +1488,9 @@ def _quarot_gate_reference(
     keys = kv[:, : hc_mult * dim].view(num_tokens, hc_mult, dim).float()
     value = kv[:, hc_mult * dim :].float()
     h = hidden.float()
-    gate_hidden = h @ unrotate.to(torch.float32) if unrotate is not None else h
+    gate_hidden = h
+    if unrotate is not None:
+        gate_hidden = h @ torch.block_diag(*([unrotate.float()] * (dim // unrotate.size(0))))
     hidden_rms = torch.rsqrt(gate_hidden.square().mean(-1) + eng.eps)
     key_rms = torch.rsqrt(keys.square().mean(-1) + eng.eps)
     dot = (gate_hidden * eng.q_weight.float() * eng.k_weight.float() * keys).sum(-1)
@@ -1499,7 +1501,8 @@ def _quarot_gate_reference(
     return (h + gate.unsqueeze(-1) * value.unsqueeze(1)).to(hidden.dtype)
 
 
-def test_engram_gate_quarot_unrotation() -> None:
+@pytest.mark.parametrize("rotation_width", [48, 16])
+def test_engram_gate_quarot_unrotation(rotation_width: int) -> None:
     layout = EngramLayout(
         layer_ids=[1],
         num_embeddings=[290],
@@ -1512,7 +1515,7 @@ def test_engram_gate_quarot_unrotation() -> None:
     )
     dim, hc_mult = 48, 2
     g = torch.Generator().manual_seed(99)
-    q_orth = torch.linalg.qr(torch.randn(dim, dim, generator=g))[0]
+    q_orth = torch.linalg.qr(torch.randn(rotation_width, rotation_width, generator=g))[0]
 
     def make(gate_unrotate: torch.Tensor | None) -> Engram:
         eng = Engram(
@@ -1624,23 +1627,26 @@ def test_engram_gate_math_and_mask_passthrough() -> None:
 
 
 @npu_only
+@pytest.mark.parametrize(
+    "rotated,dim,dtype", [(True, 5120, torch.bfloat16), (False, 5120, torch.bfloat16), (False, 2064, torch.float16)]
+)
 @torch.inference_mode()
-def test_engram_a3_prefill_gate_matches_eager_decode() -> None:
+def test_engram_a3_prefill_gate_matches_eager_decode(rotated: bool, dim: int, dtype: torch.dtype) -> None:
     from xllm_kernel.ops import engram
 
     if not engram.has_a3_engram_gate():
         pytest.skip("requires Ascend A3 and Triton")
     device = _active_device()
     layout = _engram_test_layout()
-    tokens, heads, dim = 7, 4, 5120
-    rotation = torch.eye(dim, dtype=torch.float32, device=device).neg_()
-    gate = Engram(layout, 0, dim, heads, 1e-6, 1, 0, torch.bfloat16, device, gate_unrotate=rotation)
+    tokens, heads = 7, 4
+    rotation = -torch.eye(32, dtype=torch.float32, device=device) if rotated else None
+    gate = Engram(layout, 0, dim, heads, 1e-6, 1, 0, dtype, device, gate_unrotate=rotation)
     gate.q_weight.normal_(0, 0.1)
     gate.k_weight.normal_(0, 0.1)
-    gate._staged_rows = torch.randn(tokens, layout.n_hash_cols, layout.head_dim, dtype=torch.bfloat16, device=device)
-    hidden = torch.randn(tokens, heads, dim, dtype=torch.bfloat16, device=device)
+    gate._staged_rows = torch.randn(tokens, layout.n_hash_cols, layout.head_dim, dtype=dtype, device=device)
+    hidden = torch.randn(tokens, heads, dim + 16, dtype=dtype, device=device)[..., :dim]
     ids = torch.zeros(tokens, layout.n_hash_cols, dtype=torch.int64, device=device)
-    mask = torch.arange(tokens, device=device) != 1
+    mask = (torch.arange(tokens * 2, device=device) != 2)[::2] if rotated else None
     metadata = SimpleNamespace(is_prefill=False, is_chunked_prefill=False)
     ctx = ForwardContext(attention_backend=None, device=device, metadata=metadata, layer_caches=[])
     with forward_context(ctx), patch.object(engram, "engram_gate", wraps=engram.engram_gate) as fused:
@@ -1651,7 +1657,8 @@ def test_engram_a3_prefill_gate_matches_eager_decode() -> None:
             metadata.is_chunked_prefill = chunked
             actual = gate(hidden, ids, mask)
             torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.015625)
-            assert torch.equal(actual[1], hidden[1])
+            if mask is not None:
+                assert torch.equal(actual[1], hidden[1])
         assert fused.call_count == 2
 
 
