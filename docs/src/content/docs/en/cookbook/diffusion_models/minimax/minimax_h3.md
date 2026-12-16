@@ -4,11 +4,36 @@ sidebar:
   order: 1
 ---
 
-This guide serves MiniMax-H3 on Ascend NPUs with xLLM and generates video with
-audio through `/v1/video/generation`. BF16 inference is validated with four
-NPUs using TP2/SP2 and eight NPUs using TP2/SP4. The `fl2va` pipeline performs
-text-to-video-and-audio (T2VA) when no image conditions are supplied. See
-[Ref2VA RainFusion](#ref2va-rainfusion) for the Python Ref2VA path.
+Generate an MP4 with stereo audio on one Ascend 910B2 host using Python eager
+execution, a BF16 backbone, MindIE-SD Laser Attention, FP16 video VAE and Cache-DiT.
+With no keyframes, `fl2va` runs text-to-video-and-audio (T2VA). **Prepare text
+conditioning first**: a prompt string alone is not enough.
+
+## Choose a layout
+
+Start with **TP4/SP1 on four NPUs** or **TP8/SP1 on eight**. On eight NPUs,
+TP8/SP1 took 0.186 s longer on average than the fastest layout (TP2/SP4) but
+used 18.8 GiB less HBM per device at the sampled peak. In a manual check of
+the bedroom scene (seed 1101), only TP8/SP1 among the eight-NPU layouts
+showed the requested three cats. This is one prompt and seed, not a general
+quality ranking. Check your own prompts before choosing a layout.
+
+| NPUs | TP | SP | VAE | Mean latency (s) | Max sampled HBM per NPU (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 4 | 1 | 4 | **63.667** | 33,743 |
+| 4 | 2 | 2 | 4 | 69.773 | 47,030 |
+| 8 | 2 | 4 | 8 | **36.390** | 49,604 |
+| 8 | 8 | 1 | 8 | 36.576 | 30,331 |
+| 8 | 4 | 2 | 8 | 38.014 | 35,177 |
+
+Measured on xLLM `1696e73e2` with CANN 9.3.0.P256, using the 50-step recipe
+below at 1344×768, 124 frames and 24 FPS. Each layout ran one four-step warm-up,
+then three sequential requests (bedroom, violin and stream), once each.
+The mean covers local HTTP submission through the full response read, excluding
+text encoding, client decoding and disk writes. HBM was sampled about every 2 s.
+TP4/SP1 to TP8/SP1 gives 1.74× speedup (87.0% scaling efficiency).
+Comparing the lowest means instead gives 1.75× (87.5%).
+Single runs per scene do not establish that small differences are repeatable.
 
 ## Environment
 
@@ -67,44 +92,214 @@ from another model, or mismatched tags are not valid substitutes.
 
 ## Start the service
 
-Start the installed xLLM server on four available NPUs:
+Keep `MODEL_PATH` from the download step. Choose **one** block in the same
+shell and adjust the device IDs to match the available NPUs.
+
+Four NPUs, TP4/SP1:
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-export MODEL_PATH=/path/to/MiniMax-H3
-export OMP_NUM_THREADS=8
-export HCCL_BUFFSIZE=256
+N=4 TP=4 SP=1
+```
+
+Eight NPUs, TP8/SP1 (for the lowest measured mean, use `TP=2 SP=4` instead):
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+N=8 TP=8 SP=1
+```
+
+Install Cache-DiT 1.5.1 and MindIE-SD if missing. Allow 16 MiB of input and
+640 MiB of output shared memory per worker. In the same shell, run:
+
+```bash
+export OMP_NUM_THREADS=8 HCCL_BUFFSIZE=256
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=mindiesd
 
 xllm serve \
-  --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3 \
-  --tp_size=2 --sp_size=2 --cfg_size=1 --vae_size=4 \
-  --text_encoder_tp_size=1 --dit_h3_task_type=fl2va \
-  --dit_laser_attention_enabled=false --dit_sparse_attention_enabled=false \
+  --nnodes="$N" --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3 \
+  --model_impl=python --dit_h3_task_type=fl2va \
+  --tp_size="$TP" --sp_size="$SP" --cfg_size=1 \
+  --vae_size="$N" --text_encoder_tp_size="$N" \
+  --max_seqs_per_batch=1 --enable_rolling_load=false --enable_graph=false \
+  --enable_shm=true --input_shm_size=16 --output_shm_size=640 \
+  --dit_online_quantization=none --dit_minimax_h3_video_vae_fp16=true \
+  --dit_laser_attention_enabled=true --dit_sparse_attention_enabled=false \
+  --dit_sp_communication_overlap=true --enable_cache_dit=true \
   --master_node_addr=127.0.0.1:19885 --host=127.0.0.1 --port=8000 \
   --max_body_size=2147483648 --logtostderr=true
 ```
 
-For eight NPUs, set `ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7` and change the
-following arguments:
+## Generate video and audio
 
-| Layout | `--nnodes` | `--tp_size` | `--sp_size` | `--vae_size` |
-| --- | --- | --- | --- | --- |
-| Four NPUs | `4` | `2` | `2` | `4` |
-| Eight NPUs | `8` | `2` | `4` | `8` |
+Run this request from the directory containing `conditioning.pt`. The client
+needs PyTorch to read the conditioning; HTTP and Base64 handling use the Python
+standard library.
 
-`--vae_size` sets the VAE process group size independently of TP/SP and does
-not contribute to the `TP * SP * CFG * DP` product. It must be positive and
-divide `--nnodes`. The layouts above distribute spatial video tiles across
-all NPUs for decoding, then gather and stitch the results. This setting does
-not parallelize audio VAE decoding. This example uses FP32 video decoding. Each
-participating NPU loads the complete video VAE weights and
-holds the gathered tiles; allow device memory for these weights and decode
-intermediates before enabling this configuration.
+The first request includes initialization. For the benchmark warm-up, use the
+conditioning for seed 1100, set `num_inference_steps=4` and `seed=1100`, and remove
+`static_step_mask`. Discard that timing. Restore the 50-step settings below and
+change the conditioning file and seed for each scene.
 
-Set `--vae_size=1` for local VAE decoding without changing TP/SP. When spatial
-tiling is unnecessary or there are fewer tiles than VAE ranks, each
-participating rank uses local decoding, so increasing `--vae_size` does not
-provide tile parallelism for those inputs.
+```bash
+python - <<'PY'
+import base64
+import json
+import time
+import urllib.request
+from pathlib import Path
+
+import torch
+
+conditioning = torch.load("conditioning.pt", map_location="cpu", weights_only=True)
+embedding = conditioning["prompt_embed"].squeeze(0).float().contiguous()
+payload = {
+    "model": "minimax-h3",
+    "input": {
+        "prompt": conditioning["prompt"],
+        "prompt_embed": {
+            "name": "prompt_embed",
+            "datatype": "FP32",
+            "shape": list(embedding.shape),
+            "contents": {"fp32_contents": embedding.flatten().tolist()},
+            "parameters": {"prompt_token_tags": {"int64_tensor_param": conditioning["prompt_token_tags"].tolist()}},
+        },
+    },
+    "parameters": {
+        "size": "1344*768",
+        "num_inference_steps": 50,
+        "seed": 1101,
+        "num_frames": 124,
+        "fps": 24,
+        "sampling_rate": 32000,
+        "flow_shift": 12.0,
+        "guidance_scale": 1.0,
+        "num_videos_per_prompt": 1,
+        "output_type": "base64",
+        "enable_cache_dit": True,
+        "cache_dit_params": {
+            "Fn_compute_blocks": 1,
+            "Bn_compute_blocks": 0,
+            "max_warmup_steps": 4,
+            "residual_diff_threshold": 0.4,
+            "max_continuous_cached_steps": 4,
+            "enable_taylorseer": True,
+            "taylorseer_order": 2,
+            "static_step_mask": "11110000100001000001000001000000100000010000010000",
+        },
+    },
+}
+request = urllib.request.Request(
+    "http://127.0.0.1:8000/v1/video/generation",
+    data=json.dumps(payload).encode(),
+    headers={"Content-Type": "application/json"},
+)
+start = time.perf_counter()
+with urllib.request.urlopen(request, timeout=3600) as response:
+    body = response.read()
+print(f"Backend latency: {time.perf_counter() - start:.3f} s")
+result = json.loads(body)
+video = result["output"]["results"][0]["video"]["base64"]
+Path("output.mp4").write_bytes(base64.b64decode(video, validate=True))
+PY
+```
+
+`output.mp4` contains video and 32 kHz stereo audio. Inspect its media metadata:
+
+```bash
+ffprobe -v error -show_entries \
+  stream=codec_type,width,height,nb_frames,r_frame_rate,sample_rate,channels \
+  -of json output.mp4
+ffmpeg -v error -xerror -i output.mp4 -map 0:v -map 0:a -f null -
+```
+
+### Optional keyframes
+
+For FL2VA with keyframes, add an `input.media_sources` entry for the first
+frame and optionally a second entry for the last frame, in that order. Set
+`name` and `modality` to `image` on each entry. For Base64 input, set `type` to
+`base64` and put the encoded image bytes in `base64`. Generate the prompt
+embedding and token tags with the same images in the same order. This request
+format also works with `--model_impl=python`. The Python video encoder starts
+on the host and moves to the NPU on the first keyframe request on each TP
+leader. Subsequent requests reuse the resident encoder.
+
+The current service supports batch one and `num_videos_per_prompt=1`.
+Resolution and frame count are aligned to model requirements; the resulting
+duration must be between 5 and 15 seconds. The request above produces
+1344×768 video with 124 frames at 24 FPS. Other tasks, checkpoint formats,
+dtypes, and parallel layouts require separate validation.
+
+## Python eager Cache-DiT
+
+The Reduced Balanced mask above is specific to 50 steps. In each rank's
+`Cache-DiT end` log, expect all 50 blocks at steps 0, 1, 2, 3, 8, 13, 19, 25,
+32, 39 and 45, and only the first block on the other 39 steps: 589 calls per rank.
+For another step count, remove the mask or supply a matching one. For an uncached
+comparison, set `enable_cache_dit` to `false` in the request and remove `cache_dit_params`.
+
+With TP greater than one and Cache-DiT disabled, the resident Python eager
+pipeline computes each block's local AdaLN projection and gathers them together
+once per denoiser call. The FP32 SiLU and BF16 modulation order are preserved.
+With TP greater than one, Cache-DiT gathers the first and last groups together
+and only gathers the middle blocks when they run.
+
+With `--model_impl=python`, optional Cache-DiT 1.5.1 supports T2VA with the
+Python FL2VA layouts above. Ref2VA supports the [910B2 layouts](#ref2va-rainfusion)
+and TP2/SP2/VAE4, TP2/SP4/VAE8, and TP2/SP8/VAE16 on Ascend A3.
+The A2/A3 Docker images install the dependency using the
+`CACHE_DIT_VERSION` build argument.
+
+Keep `--enable_graph=false --enable_rolling_load=false`.
+Cache-DiT is approximate: skipped middle blocks use cached residuals or Taylor
+forecasts. Video/audio output quality must be evaluated separately from latency.
+
+To try dynamic caching, add `--cache_dit_config=/path/to/cache_dit.json` to
+the service command, remove
+`cache_dit_params` from the request and use this configuration file:
+
+```json
+{
+  "Fn_compute_blocks": 2,
+  "Bn_compute_blocks": 1,
+  "max_warmup_steps": 4,
+  "residual_diff_threshold": 0.4,
+  "max_continuous_cached_steps": 4,
+  "enable_taylorseer": true,
+  "taylorseer_order": 2
+}
+```
+
+Without a file, defaults are Fn=1, Bn=0, warmup=4, threshold=0.24,
+continuous limit=3, TaylorSeer=false and order=1. Each request may set
+`parameters.enable_cache_dit` and partially override `parameters.cache_dit_params`
+with individual fields. Explicit `false` disables caching even when the
+service enables it; `0` and `-1` are preserved. In dynamic mode, a limit of `0` disables
+cache hits, and `-1` removes this limit. Unknown fields are rejected. Cache-DiT 1.5.1 requires Fn >= 1 and Bn >= 0 when enabled; their sum must
+not exceed the number of Transformer blocks.
+
+The request's static mask starts with 1 and sets one bit per step
+(1 computes, 0 reuses), overriding the dynamic threshold
+and consecutive hit limit. An empty string restores dynamic decisions (default). Both options can affect video and audio quality.
+
+Each request starts with empty residuals, derivatives and step counters. The
+actual scheduler layouts determine the cache step count, including joint
+video/audio timesteps. Cache statistics in each rank's log report the effective
+configuration, computed/cached steps, residual differences and actual block
+calls. TP/SP decisions use the existing xLLM C++ process groups.
+
+Server and workers must use the same build.
+
+## Parallelism and precision
+
+Here `TP × SP = N`, CFG and DP are both 1, and the video VAE uses all N devices.
+The VAE group does not multiply the world size. Each device holds the full video
+VAE weights. Workers decode spatial tiles in parallel, gather them and stitch
+the output. Audio VAE decoding is separate. If tiling is unnecessary or there
+are fewer tiles than ranks, workers decode locally. For the default FP32 video
+decode, set `--dit_minimax_h3_video_vae_fp16=false`. Keep
+`--dit_minimax_h3_vae_decoder_partition=false` with FP16.
 
 `--max_body_size` allows for internal transfer of generated tensors; do not size
 it based on the compressed MP4. The standard checkpoint has 56 attention heads,
@@ -112,60 +307,11 @@ it based on the compressed MP4. The standard checkpoint has 56 attention heads,
 `heads % (TP * SP) == 0`, `video_patch_dim % TP == 0`, and
 `audio_in_channels % TP == 0`.
 
-For Python Ref2VA on Ascend 910B2, use the four-NPU command above with
-`--model_impl=python --dit_h3_task_type=ref2va` and TP2/SP2/VAE4.
-Keep Laser, sparse attention and VAE decoder partitioning disabled. Leave
-RainFusion off for dense attention or follow [Ref2VA RainFusion](#ref2va-rainfusion)
-to enable it.
-
-## Offline W8A8 weights
-
-The Python MiniMax-H3 implementation on Ascend can load INT8 DiT weights with
-FP32 per-output-channel scales. Export the Diffusers checkpoint from the
-repository root with CPU PyTorch and safetensors:
-
-```bash
-python tools/quantize_minimax_h3.py \
-  --input-dir /path/to/MiniMax-H3 \
-  --output-dir /path/to/MiniMax-H3-W8A8 \
-  --component transformer
-```
-
-Use `--component transformer_ref` for Ref2VA, or pass both component options
-to export both transformers. The output links to the original model's
-unconverted component directories. Keep the original directory available
-while serving the exported checkpoint.
-
-Use the service command above with `--model_impl=python`,
-`--model=/path/to/MiniMax-H3-W8A8`, and the same task and parallel layout.
-The loader selects offline W8A8 from the selected transformer's
-`quant_model_description.json`. Set `--dit_online_quantization=none` when
-using an offline checkpoint. Activations are quantized per token at inference
-time and the W8A8 projections return BF16.
-
 ## Laser Attention
 
-To enable Laser on Ascend NPUs, change the service argument above to
-`--dit_laser_attention_enabled=true`. The default is `false`. Keep the same
-checkpoint, text conditioning, request fields and parallel layout described
-in this recipe; enabling Laser does not run the text encoder.
+The recipe explicitly enables Laser. Use the matching xllm-kernel package.
 
-For the Python pipeline, set
-`--model_impl=python --dit_laser_attention_enabled=true`.
-FL2VA accepts TP/SP decompositions on four or eight NPUs with
-`TP * SP = --nnodes`, CFG1, DP1, and `--vae_size=--nnodes`. Checkpoint dimensions
-must satisfy the divisibility requirements above. The worker loads Laser
-Attention from the matching xllm-kernel package.
-
-| NPUs | `--tp_size` | `--sp_size` | `--vae_size` |
-| --- | --- | --- | --- |
-| Four | `2` | `2` | `4` |
-| Four | `4` | `1` | `4` |
-| Eight | `2` | `4` | `8` |
-| Eight | `4` | `2` | `8` |
-| Eight | `8` | `1` | `8` |
-
-For the four-NPU Python eager layout on Ascend 910B, set
+To opt into token sharding on four Ascend 910B NPUs, use
 `--tp_size=4 --sp_size=1 --vae_size=4` and export `HCCL_DETERMINISTIC=true`
 before starting the workers. With the standard MiniMax-H3 checkpoint and
 Triton-Ascend and the TorchNPU fused collectives available, xLLM distributes
@@ -185,7 +331,7 @@ input padding or input-range scaling is required from the user.
 
 This option provides dense, non-causal attention. It does not add support for
 external attention masks, dropout or grouped-query attention. The model and
-request limitations below still apply.
+request limitations above still apply.
 
 ### MindIE-SD backend
 
@@ -213,84 +359,36 @@ in the query dtype. Its intermediate precision differs from the original
 Ascend-C backend. Output-head and video VAE precision are separate settings; retain
 `--dit_minimax_h3_video_vae_fp16=false` for FP32 video VAE decoding.
 
-## Generate video and audio
+## Offline W8A8 weights
 
-Run this request from the directory containing `conditioning.pt`. The client
-needs PyTorch to read the conditioning; HTTP and Base64 handling use the Python
-standard library.
-
-```bash
-python - <<'PY'
-import base64
-import json
-import urllib.request
-from pathlib import Path
-
-import torch
-
-conditioning = torch.load("conditioning.pt", map_location="cpu", weights_only=True)
-embedding = conditioning["prompt_embed"].squeeze(0).float().contiguous()
-payload = {
-    "model": "minimax-h3",
-    "input": {
-        "prompt": conditioning["prompt"],
-        "prompt_embed": {
-            "name": "prompt_embed",
-            "datatype": "FP32",
-            "shape": list(embedding.shape),
-            "contents": {"fp32_contents": embedding.flatten().tolist()},
-            "parameters": {"prompt_token_tags": {"int64_tensor_param": conditioning["prompt_token_tags"].tolist()}},
-        },
-    },
-    "parameters": {
-        "size": "1344*768",
-        "num_inference_steps": 50,
-        "seed": 42,
-        "num_frames": 124,
-        "fps": 24,
-        "sampling_rate": 32000,
-        "flow_shift": 12.0,
-        "guidance_scale": 1.0,
-        "num_videos_per_prompt": 1,
-        "output_type": "base64",
-    },
-}
-request = urllib.request.Request(
-    "http://127.0.0.1:8000/v1/video/generation",
-    data=json.dumps(payload).encode(),
-    headers={"Content-Type": "application/json"},
-)
-with urllib.request.urlopen(request, timeout=3600) as response:
-    result = json.load(response)
-video = result["output"]["results"][0]["video"]["base64"]
-Path("output.mp4").write_bytes(base64.b64decode(video, validate=True))
-PY
-```
-
-`output.mp4` contains video and 32 kHz stereo audio. Inspect its media metadata:
+The Python MiniMax-H3 implementation on Ascend can load INT8 DiT weights with
+FP32 per-output-channel scales. Export the Diffusers checkpoint from the
+repository root with CPU PyTorch and safetensors:
 
 ```bash
-ffprobe -v error -show_entries \
-  stream=codec_type,width,height,nb_frames,r_frame_rate,sample_rate,channels \
-  -of json output.mp4
+python tools/quantize_minimax_h3.py \
+  --input-dir /path/to/MiniMax-H3 \
+  --output-dir /path/to/MiniMax-H3-W8A8 \
+  --component transformer
 ```
 
-For FL2VA with keyframes, add an `input.media_sources` entry for the first
-frame and optionally a second entry for the last frame, in that order. Set
-`name` and `modality` to `image` on each entry. For Base64 input, set `type` to
-`base64` and put the encoded image bytes in `base64`. Generate the prompt
-embedding and token tags with the same images in the same order. This request
-format also works with `--model_impl=python`. The Python video encoder starts
-on the host and moves to the NPU on the first keyframe request on each TP
-leader. Subsequent requests reuse the resident encoder.
+Use `--component transformer_ref` for Ref2VA, or pass both component options
+to export both transformers. The output links to the original model's
+unconverted component directories. Keep the original directory available
+while serving the exported checkpoint.
 
-The current service supports batch one and `num_videos_per_prompt=1`.
-Resolution and frame count are aligned to model requirements; the resulting
-duration must be between 5 and 15 seconds. The request above produces
-1344×768 video with 124 frames at 24 FPS. Other tasks, checkpoint formats,
-dtypes, and parallel layouts require separate validation.
+Use the service command above with `--model_impl=python`,
+`--model=/path/to/MiniMax-H3-W8A8`, and the same task and parallel layout.
+The loader selects offline W8A8 from the selected transformer's
+`quant_model_description.json`. Set `--dit_online_quantization=none` when
+using an offline checkpoint. Activations are quantized per token at inference
+time and the W8A8 projections return BF16.
 
 ## Ref2VA RainFusion
+
+Switch off the T2VA recipe's FP16 video VAE with `--dit_minimax_h3_video_vae_fp16=false`.
+Start with Cache-DiT disabled on both server and request and remove `cache_dit_params`
+when validating reference inputs.
 
 Run the BF16 Python Ref2VA path in the xLLM Ascend environment above. The
 runtime needs `torch_npu` and TileLang for the service's Python version, and
@@ -299,7 +397,7 @@ component in the model directory from [Checkpoint](#checkpoint).
 
 Use the [service command](#start-the-service) with one of these layouts. Set
 `ASCEND_RT_VISIBLE_DEVICES` to the selected devices and keep
-`--cfg_size=1 --dp_size=1 --max_requests_per_batch=1`.
+`--cfg_size=1 --dp_size=1 --max_seqs_per_batch=1`.
 
 | Device | `--nnodes` | `--tp_size` | `--sp_size` | `--vae_size` |
 | --- | ---: | ---: | ---: | ---: |
@@ -341,58 +439,3 @@ reference and prompt tokens, must fit the sparse kernels' capacity. Requests
 with other step counts or unsupported token geometry use dense attention.
 Check `MINIMAX_H3_RF_ADMISSION` in the service logs for the selected path and
 any reason for dense attention. [Cache-DiT](#python-eager-cache-dit) is optional.
-
-## Python eager Cache-DiT
-
-With TP greater than one and Cache-DiT disabled, the resident Python eager
-pipeline computes each block's local AdaLN projection and gathers them together
-once per denoiser call. The FP32 SiLU and BF16 modulation order are preserved.
-With TP greater than one, Cache-DiT gathers the first and last groups together
-and only gathers the middle blocks when they run.
-
-With `--model_impl=python`, optional Cache-DiT 1.5.1 supports T2VA with the
-Python FL2VA layouts above. Ref2VA supports the [910B2 layouts](#ref2va-rainfusion)
-and TP2/SP2/VAE4, TP2/SP4/VAE8, and TP2/SP8/VAE16 on Ascend A3.
-The A2/A3 Docker images install the dependency using the
-`CACHE_DIT_VERSION` build argument.
-
-Keep `--enable_graph=false --enable_rolling_load=false`.
-Cache-DiT is approximate: skipped middle blocks use cached residuals or Taylor
-forecasts. Video/audio output quality must be evaluated separately from latency.
-
-Add `--enable_cache_dit=true --cache_dit_config=/path/to/cache_dit.json` to the
-Python service command. The JSON file contains any of the following fields;
-this example aligns with the explicit H3 comparison recipe:
-
-```json
-{
-  "Fn_compute_blocks": 2,
-  "Bn_compute_blocks": 1,
-  "max_warmup_steps": 4,
-  "residual_diff_threshold": 0.4,
-  "max_continuous_cached_steps": 4,
-  "enable_taylorseer": true,
-  "taylorseer_order": 2
-}
-```
-
-Without a file, defaults are Fn=1, Bn=0, warmup=4, threshold=0.24,
-continuous limit=3, TaylorSeer=false and order=1. Each request may set
-`parameters.enable_cache_dit` and partially override `parameters.cache_dit_params`
-with individual fields. Explicit `false` disables caching even when the
-service enables it; `0` and `-1` are preserved. In dynamic mode, a limit of `0` disables
-cache hits, and `-1` removes this limit. Unknown fields are rejected. Cache-DiT 1.5.1 requires Fn >= 1 and Bn >= 0 when enabled; their sum must
-not exceed the number of Transformer blocks.
-
-Set `Fn_compute_blocks=1` and `Bn_compute_blocks=0` in the example to run only the first block on hits.
-For the balanced 50-step schedule, also set `"static_step_mask": "11110000100001000001000001000000100000010000010000"`.
-The mask starts with 1 and sets one bit per step (1 computes, 0 reuses), overriding the dynamic threshold
-and consecutive hit limit. An empty string restores dynamic decisions (default). Both options can affect video and audio quality.
-
-Each request starts with empty residuals, derivatives and step counters. The
-actual scheduler layouts determine the cache step count, including joint
-video/audio timesteps. Cache statistics in each rank's log report the effective
-configuration, computed/cached steps, residual differences and actual block
-calls. TP/SP decisions use the existing xLLM C++ process groups.
-
-Server and workers must use the same build.
