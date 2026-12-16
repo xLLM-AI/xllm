@@ -221,6 +221,10 @@ class DecodeAclGraphRunner(AclGraphRunner):
         # The backend classifies itself as MLA from the caches it is given, so
         # its device-length support is only settled once they are bound.
         if self._device_kv_lengths and not self.attention_backend.supports_device_kv_lengths:
+            logger.info(
+                "Python decode KV capacity graphs off: backend=%s takes its KV lengths from host",
+                type(self.attention_backend).__name__,
+            )
             self._kv_capacity_graphs = False
             self._device_kv_lengths = False
             self._fixed_graph_kv_bound = False
