@@ -29,6 +29,7 @@ limitations under the License.
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/util/scope_guard.h"
+#include "models/dit/dit_model_policy.h"
 
 namespace xllm {
 namespace {
@@ -50,6 +51,13 @@ TEST(ModelRegistryTest, PythonModelMetadataRetainsBackendDiscovery) {
   EXPECT_EQ(ModelRegistry::get_model_backend("glm_moe_dsa"), "llm");
   EXPECT_EQ(ModelRegistry::get_model_backend("glm4v"), "vlm");
   EXPECT_EQ(ModelRegistry::get_model_backend("kimi_k25"), "vlm");
+}
+
+TEST(ModelRegistryTest, ResolvesPythonOnlyDiTWithCustomModelId) {
+  constexpr char kModelType[] = "MiniMaxH3ModularPipeline";
+  EXPECT_FALSE(ModelRegistry::has_dit_model_factory(kModelType));
+  EXPECT_EQ(resolve_dit_model_type(kModelType, "minimax-h3"), kModelType);
+  EXPECT_EQ(resolve_dit_model_type("UnknownPipeline", "custom"), "custom");
 }
 
 TEST(ModelRegistryTest, DeepseekV4DSparkUsesTorchBackend) {

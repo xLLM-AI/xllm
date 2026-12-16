@@ -19,7 +19,6 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -43,13 +42,6 @@ class MiniMaxH3AudioProcessorImpl final : public torch::nn::Module {
     hop_length_ = dit::product_checked(encoder_rates);
     CHECK_EQ(sampling_rate_ % hop_length_, 0)
         << "MiniMax-H3 audio sampling rate must be divisible by hop length";
-    latents_per_second_ = sampling_rate_ / hop_length_;
-  }
-
-  int64_t sampling_rate() const { return sampling_rate_; }
-
-  int64_t audio_latents_for_video(int64_t num_frames, double fps) const {
-    return round_frames_to_rate(num_frames, fps, latents_per_second_);
   }
 
   int64_t max_reference_samples(int64_t num_frames, double fps) const {
@@ -57,12 +49,6 @@ class MiniMaxH3AudioProcessorImpl final : public torch::nn::Module {
     CHECK_GT(fps, 0.0);
     return static_cast<int64_t>(static_cast<double>(num_frames) / fps *
                                 static_cast<double>(sampling_rate_));
-  }
-
-  // Rounded sample count matching a generated video's duration, used to trim
-  // the decoded audio to the video's exact length.
-  int64_t samples_for_video(int64_t num_frames, double fps) const {
-    return round_frames_to_rate(num_frames, fps, sampling_rate_);
   }
 
   int64_t reference_audio_latents(int64_t sample_count) const {
@@ -80,18 +66,7 @@ class MiniMaxH3AudioProcessorImpl final : public torch::nn::Module {
   }
 
  private:
-  // Rounded frames/fps * rate conversion shared by the latents-per-second and
-  // samples-per-second callers; max_reference_samples intentionally truncates.
-  static int64_t round_frames_to_rate(int64_t num_frames,
-                                      double fps,
-                                      int64_t rate) {
-    CHECK_GT(num_frames, 0);
-    CHECK_GT(fps, 0.0);
-    return static_cast<int64_t>(std::llround(static_cast<double>(num_frames) /
-                                             fps * static_cast<double>(rate)));
-  }
   int64_t sampling_rate_;
-  int64_t latents_per_second_ = 0;
   int64_t channel_count_;
   int64_t hop_length_ = 0;
 };
