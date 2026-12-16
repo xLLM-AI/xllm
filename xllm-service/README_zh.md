@@ -60,9 +60,7 @@ xllm-service/
 
 ```bash
 git clone https://github.com/xLLM-AI/xllm.git
-cd xllm
-git submodule update --init third_party/sentencepiece
-cd xllm-service
+cd xllm/xllm-service
 ```
 #### 编译
 编译执行

@@ -1,7 +1,5 @@
 include(cc_library)
 
-add_subdirectory(sentencepiece)
-
 # Mooncake uses find_path/find_library. Supply the same vcpkg target and
 # headers even when an older system xxHash is installed or cached.
 unset(XXHASH_INCLUDE_DIR CACHE)

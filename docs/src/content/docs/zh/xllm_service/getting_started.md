@@ -15,9 +15,7 @@ title: "编译与运行"
 
 ```bash
 git clone https://github.com/xLLM-AI/xllm.git
-cd xllm
-git submodule update --init third_party/sentencepiece
-cd xllm-service
+cd xllm/xllm-service
 cmake -S . -B build
 cmake --build build --target xllm_master_serving --parallel 8
 ```

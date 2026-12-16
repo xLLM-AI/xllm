@@ -18,12 +18,13 @@ limitations under the License.
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
 #include <re2/re2.h>
+#include <sentencepiece_processor.h>
 
 #include <cstdint>
+#include <sstream>
 
-#include "sentencepiece/sentencepiece_processor.h"
-#include "tokenizer.h"
-#include "tokenizer_args.h"
+#include "core/framework/tokenizer/tokenizer.h"
+#include "core/framework/tokenizer/tokenizer_args.h"
 
 namespace xllm {
 

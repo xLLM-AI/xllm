@@ -304,6 +304,7 @@ if(Protobuf_INCLUDE_DIRS)
   include_directories(BEFORE SYSTEM ${Protobuf_INCLUDE_DIRS})
 endif()
 find_package(unofficial-brpc CONFIG REQUIRED)
+find_package(SentencePiece REQUIRED)
 find_package(gRPC CONFIG REQUIRED)
 find_package(etcd-cpp-api CONFIG REQUIRED HINTS "/opt/xllm/etcd")
 find_package(GTest CONFIG REQUIRED)
@@ -733,10 +734,6 @@ if(USE_CUDA)
   include_directories(SYSTEM "${CUTLASS_DIR}/include" "${CUTLASS_DIR}/tools/util/include")
 endif()
 
-# sentencepiece - mark as system headers to suppress warnings from third-party code
-# This must be added before add_subdirectory(third_party) to ensure it takes precedence
-include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sentencepiece)
-# Also add other commonly used third_party directories as system headers
 if(USE_MUSA)
   set(CMAKE_MUSA_FLAGS_DEBUG "-g -std=gnu++20 -fPIC --offload-arch=mp_31")
   set(CMAKE_MUSA_FLAGS_RELEASE "-O2 -DNDEBUG -std=gnu++20 -fPIC --offload-arch=mp_31")
