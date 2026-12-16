@@ -68,6 +68,22 @@ TEST(ChatTemplateFactory, Glm53SelectsNativeForTheCheckpointTemplate) {
             "Max<|user|>Q<|assistant|><think>");
 }
 
+TEST(Glm53ChatTemplate, RejectsInvalidHistoryArgumentsInEngine) {
+  ChatMessages messages = {{"assistant", ""}, {"user", "continue"}};
+  messages[0].tool_calls =
+      Message::ToolCallVec{{"a", "function", {"weather", "{}"}}};
+  auto& arguments = messages[0].tool_calls->front().function.arguments;
+  for (const bool multimodal : {false, true}) {
+    const Glm53ChatTemplate tmpl(multimodal);
+    arguments = "{}";
+    ASSERT_TRUE(tmpl.apply(messages).has_value());
+    for (const char* raw : {"{bad", "[]", "42", "null"}) {
+      arguments = raw;
+      EXPECT_FALSE(tmpl.apply(messages).has_value()) << raw;
+    }
+  }
+}
+
 TEST(ChatTemplateFactory, EarlierGlmCheckpointsKeepTheirTemplate) {
   TokenizerArgs args;
   args.chat_template(

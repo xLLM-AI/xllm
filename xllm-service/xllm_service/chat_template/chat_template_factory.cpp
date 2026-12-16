@@ -15,6 +15,10 @@ limitations under the License.
 
 #include "chat_template/chat_template_factory.h"
 
+#include <glog/logging.h>
+
+#include <nlohmann/json.hpp>
+#include <string>
 #include <utility>
 #include <variant>
 
@@ -29,13 +33,31 @@ limitations under the License.
 namespace xllm_service {
 namespace {
 
-xllm::Message to_xllm_message(const Message& msg, bool preserve_parts) {
+std::string glm_history_arguments(const std::string& raw) {
+  if (raw.empty()) {
+    return "{}";
+  }
+  const auto args =
+      nlohmann::ordered_json::parse(raw, nullptr, /*allow_exceptions=*/false);
+  if (args.is_object()) {
+    return raw;
+  }
+  if (!args.is_null()) {
+    // Torch headers redefine LOG, but Service does not link libc10.
+    COMPACT_GOOGLE_LOG_WARNING.stream()
+        << "Invalid historical GLM tool arguments (" << raw.size()
+        << " bytes), rendering an empty object";
+  }
+  return "{}";
+}
+
+xllm::Message to_xllm_message(const Message& msg, bool is_glm53) {
   xllm::Message out(msg.role, std::string{});
   if (const auto* text = std::get_if<std::string>(&msg.content)) {
     out.content = *text;
   } else {
     const auto& parts = std::get<Message::MMContentVec>(msg.content);
-    if (preserve_parts) {
+    if (is_glm53) {
       // GLM consumes the modality tags in their original positions.
       auto& content = out.content.emplace<xllm::MMContentVec>();
       content.reserve(parts.size());
@@ -48,6 +70,7 @@ xllm::Message to_xllm_message(const Message& msg, bool preserve_parts) {
   }
   out.reasoning_content = msg.reasoning_content;
   if (msg.tool_calls.has_value()) {
+    const bool glm_history = is_glm53 && msg.role == "assistant";
     xllm::Message::ToolCallVec calls;
     calls.reserve(msg.tool_calls->size());
     for (const auto& call : *msg.tool_calls) {
@@ -55,7 +78,9 @@ xllm::Message to_xllm_message(const Message& msg, bool preserve_parts) {
       out_call.id = call.id;
       out_call.type = call.type;
       out_call.function.name = call.function.name;
-      out_call.function.arguments = call.function.arguments;
+      out_call.function.arguments =
+          glm_history ? glm_history_arguments(call.function.arguments)
+                      : call.function.arguments;
       calls.emplace_back(std::move(out_call));
     }
     out.tool_calls = std::move(calls);
@@ -84,8 +109,8 @@ class NativeChatTemplate final : public ChatTemplate {
  public:
   explicit NativeChatTemplate(std::unique_ptr<xllm::ChatTemplate> impl)
       : impl_(std::move(impl)),
-        preserve_parts_(dynamic_cast<xllm::Glm53ChatTemplate*>(impl_.get()) !=
-                        nullptr) {}
+        is_glm53_(dynamic_cast<xllm::Glm53ChatTemplate*>(impl_.get()) !=
+                  nullptr) {}
 
   // Native templates emit their own BOS and role markers.
   bool encode_add_special_tokens() const override { return false; }
@@ -97,7 +122,7 @@ class NativeChatTemplate final : public ChatTemplate {
     xllm::ChatMessages xllm_messages;
     xllm_messages.reserve(messages.size());
     for (const auto& msg : messages) {
-      xllm_messages.emplace_back(to_xllm_message(msg, preserve_parts_));
+      xllm_messages.emplace_back(to_xllm_message(msg, is_glm53_));
     }
     return impl_->apply(
         xllm_messages, to_xllm_tools(json_tools), chat_template_kwargs);
@@ -105,7 +130,7 @@ class NativeChatTemplate final : public ChatTemplate {
 
  private:
   std::unique_ptr<xllm::ChatTemplate> impl_;
-  bool preserve_parts_;
+  bool is_glm53_;
 };
 
 }  // namespace

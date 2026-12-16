@@ -24,6 +24,10 @@ limitations under the License.
 namespace xllm_service {
 namespace {
 
+constexpr char kGlm53Template[] =
+    "[gMASK]<sop>{% set effective_reasoning_effort = 'high' %}"
+    "{% macro is_list_of_outputs(m) %}{% endmacro %}";
+
 TokenizerArgs make_v4_args() {
   TokenizerArgs args;
   args.bos_token("<｜begin▁of▁sentence｜>");
@@ -43,9 +47,7 @@ TEST(ChatTemplateFactory, DeepseekModelsIgnoreTheCheckpointTemplate) {
 
 TEST(ChatTemplateFactory, Glm53UsesNativeOnlyForMatchingCheckpoints) {
   TokenizerArgs args;
-  args.chat_template(
-      "[gMASK]<sop>{% set effective_reasoning_effort = 'high' %}"
-      "{% macro is_list_of_outputs(m) %}{% endmacro %}");
+  args.chat_template(kGlm53Template);
   const auto native = create_chat_template(args, "glm_moe_dsa");
   EXPECT_FALSE(native->encode_add_special_tokens());
   EXPECT_EQ(native->apply({{"user", "Q"}}, {}, {}),
@@ -56,6 +58,39 @@ TEST(ChatTemplateFactory, Glm53UsesNativeOnlyForMatchingCheckpoints) {
     const auto tmpl = create_chat_template(args, type);
     EXPECT_TRUE(tmpl->encode_add_special_tokens());
     EXPECT_EQ(tmpl->apply({{"user", "Q"}}, {}, {}), "jinja:Q");
+  }
+}
+
+TEST(ChatTemplateFactory, Glm53PreservesParallelHistoryAfterInvalidArguments) {
+  TokenizerArgs args;
+  args.chat_template(kGlm53Template);
+  ChatMessages messages = {{"user", "check both"},
+                           {"assistant", ""},
+                           {"tool", "noon"},
+                           {"tool", "unknown"},
+                           {"user", "continue"}};
+  messages[1].tool_calls =
+      Message::ToolCallVec{{"a", "function", {"weather", ""}},
+                           {"b", "function", {"time", R"({"city":"Paris"})"}}};
+  messages[2].tool_call_id = "b";
+  messages[3].tool_call_id = "a";
+
+  for (const char* type : {"glm_moe_dsa", "glm5_3_flash"}) {
+    SCOPED_TRACE(type);
+    const auto tmpl = create_chat_template(args, type);
+    ASSERT_FALSE(tmpl->encode_add_special_tokens());
+    for (const char* raw : {"{bad", "[]", "42", "null"}) {
+      SCOPED_TRACE(raw);
+      messages[1].tool_calls->front().function.arguments = raw;
+      EXPECT_EQ(tmpl->apply(messages, {}, {}),
+                "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>check both"
+                "<|assistant|><think></think><tool_call>weather</tool_call>"
+                "<tool_call>time<arg_key>city</arg_key><arg_value>Paris"
+                "</arg_value></tool_call><|observation|>"
+                "<tool_response>unknown</tool_response>"
+                "<tool_response>noon</tool_response>"
+                "<|user|>continue<|assistant|><think>");
+    }
   }
 }
 
