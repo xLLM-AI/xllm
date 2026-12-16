@@ -1528,6 +1528,9 @@ int32_t run_sparse_prefill_child(int32_t rank,
         auto run = [&](bool sharded) {
           ParallelArgs parallel = context.parallel_args();
           parallel.cp_size() = world_size;
+          if (use_cp) {
+            parallel.tp_group_ = parallel.single_rank_group_;
+          }
           parallel.kv_split_size() = sharded ? world_size : 1;
           parallel.dcp_group_ = parallel.process_group_;
           ModelContext model_context(parallel, args, quant_args, options);

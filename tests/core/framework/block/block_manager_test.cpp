@@ -442,6 +442,8 @@ TEST_F(KVCacheManagerTest,
       .num_speculative_tokens(2);
   CacheLayoutOptions layout_options;
   layout_options.num_speculative_tokens = 2;
+  layout_options.linear_ssm_checkpoint_stride =
+      capacity.linear_ssm_checkpoint_stride();
   attach_model_layout(capacity, args, /*block_size=*/4, layout_options);
   auto result = KVCacheManagerFactory::create(
       capacity,

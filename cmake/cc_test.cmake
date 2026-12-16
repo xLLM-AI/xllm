@@ -130,6 +130,8 @@ function(cc_test)
       )
     endif()
     target_link_libraries(${CC_TEST_NAME} PRIVATE xllm_npu_test_runtime)
+  elseif(TARGET xllm_musa_test_runtime AND NOT CC_TEST_CPU_ONLY)
+    target_link_libraries(${CC_TEST_NAME} PRIVATE xllm_musa_test_runtime)
   endif()
 
   # Native NPU executables need tcmalloc consistently. The libc-first
@@ -164,13 +166,16 @@ function(cc_test)
     return()
   endif()
 
-  # The GoogleTest source scanner does not match multiline test declarations.
-  # Normalize whitespace only in discovery copies; compile the original sources
-  # and watch them for changes so adding a test still regenerates CTest entries.
   set(_cc_test_discovery_sources "")
   foreach(src IN LISTS _CC_TEST_SRCS)
     get_filename_component(_original_source "${src}" ABSOLUTE
       BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_property(DIRECTORY APPEND PROPERTY
+      CMAKE_CONFIGURE_DEPENDS "${_original_source}")
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.30")
+      list(APPEND _cc_test_discovery_sources "${_original_source}")
+      continue()
+    endif()
     file(READ "${_original_source}" _discovery_contents)
     string(REGEX REPLACE "[\r\n\t]" " "
       _discovery_contents "${_discovery_contents}")
@@ -180,8 +185,6 @@ function(cc_test)
     file(CONFIGURE OUTPUT "${_discovery_source}"
       CONTENT "@_discovery_contents@" @ONLY)
     list(APPEND _cc_test_discovery_sources "${_discovery_source}")
-    set_property(DIRECTORY APPEND PROPERTY
-      CMAKE_CONFIGURE_DEPENDS "${_original_source}")
   endforeach()
 
   gtest_add_tests(

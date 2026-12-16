@@ -19,6 +19,7 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <cmath>
+#include <utility>
 
 #include "core/framework/model/seq_lens.h"
 #include "core/kv_cache/storage/kv_cache.h"
@@ -346,7 +347,7 @@ TEST_F(Qwen2AttentionTest, MixedSequenceLengthTest) {
   metadata.kv_seq_lens = torch::tensor(seq_lens, options_int);
   metadata.block_table = torch::zeros({seq_lens_size, 1}, options_int);
   metadata.slot_mapping = torch::arange(0, total_tokens, options_int);
-  metadata.q_cu_seq_lens_host_ = util::query_start_loc<int64_t>(seq_lens);
+  metadata.q_cu_seq_lens_host_ = std::move(cu_seq_lens);
   metadata.max_seq_len = model_args_.max_position_embeddings();
   metadata.compute_dtype = "half";
   metadata.use_ragged_kv_ = true;

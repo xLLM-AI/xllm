@@ -4240,7 +4240,7 @@ TEST_F(SharedSlabKVCacheBlockTest,
 TEST_F(SharedSlabKVCacheBlockTest,
        PressureReclaimsOrphanStateBeforeUsefulFullPrefix) {
   BlockManager::Options options =
-      slab_options(/*num_allocatable_slabs=*/6, /*enable_prefix_cache=*/true);
+      slab_options(/*num_allocatable_slabs=*/5, /*enable_prefix_cache=*/true);
   options.enable_disagg_pd(true);
   CompositeBlockManager manager(build_composite_partitions(options), options);
   Sequence grown = MakeTestSequence(
@@ -4281,7 +4281,7 @@ TEST_F(SharedSlabKVCacheBlockTest,
 TEST_F(SharedSlabKVCacheBlockTest,
        PairedEvictionPreservesFullAncestorsUsedByAnotherCheckpoint) {
   const BlockManager::Options options =
-      slab_options(/*num_allocatable_slabs=*/7, /*enable_prefix_cache=*/true);
+      slab_options(/*num_allocatable_slabs=*/6, /*enable_prefix_cache=*/true);
   CompositeBlockManager manager(build_composite_partitions(options), options);
   Sequence grown = MakeTestSequence(
       /*index=*/42, std::vector<int32_t>(/*count=*/2, /*value=*/9));
@@ -4327,7 +4327,7 @@ TEST_F(SharedSlabKVCacheBlockTest,
 TEST_F(SharedSlabKVCacheBlockTest,
        MtpBranchesSharingOneCheckpointStayInOneDependencyUnit) {
   BlockManager::Options options =
-      slab_options(/*num_allocatable_slabs=*/6, /*enable_prefix_cache=*/true);
+      slab_options(/*num_allocatable_slabs=*/5, /*enable_prefix_cache=*/true);
   options.num_lookahead_tokens(/*value=*/1);
   CompositeBlockManager manager(build_composite_partitions(options), options);
   Sequence grown = MakeTestSequence(
@@ -4351,7 +4351,7 @@ TEST_F(SharedSlabKVCacheBlockTest,
 TEST_F(SharedSlabKVCacheBlockTest,
        FullEvictionPreservesPinnedCheckpointWithAlternateMtpEndpoint) {
   BlockManager::Options options =
-      slab_options(/*num_allocatable_slabs=*/7, /*enable_prefix_cache=*/true);
+      slab_options(/*num_allocatable_slabs=*/6, /*enable_prefix_cache=*/true);
   options.num_lookahead_tokens(/*value=*/1);
   CompositeBlockManager manager(build_composite_partitions(options), options);
   Sequence grown = MakeTestSequence(

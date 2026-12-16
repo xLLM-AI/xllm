@@ -27,6 +27,11 @@ limitations under the License.
 #include <ranges>
 #include <vector>
 
+#if defined(USE_MUSA)
+#include <boost/range/adaptor/transformed.hpp>
+#include <boost/range/irange.hpp>
+#endif
+
 #include "core/common/constants.h"
 #include "core/util/slice.h"
 #include "core/util/tensor_helper.h"
@@ -51,9 +56,15 @@ inline int32_t max_len(const Slice<int32_t>& lens) {
 
 template <typename T>
 auto q_seq_lens_view(const std::vector<T>& offsets) {
+#if defined(USE_MUSA)
+  return boost::irange(size_t{1}, std::max(size_t{1}, offsets.size())) |
+         boost::adaptors::transformed(
+             [&offsets](size_t i) { return offsets[i] - offsets[i - 1]; });
+#else
   return std::views::iota(size_t{0}, offsets.size() - 1) |
          std::views::transform(
              [&offsets](size_t i) { return offsets[i + 1] - offsets[i]; });
+#endif
 }
 
 template <typename T>

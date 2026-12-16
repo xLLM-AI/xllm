@@ -26,6 +26,7 @@ limitations under the License.
 #include "core/layers/common/lm_head.h"
 #include "core/layers/common/rotary_embedding_util.h"
 #include "models/model_registry.h"
+#include "models/vlm/qwen3_vl.h"
 #include "models/vlm/qwen3_vl_base.h"
 #include "processors/multimodal_processor_pipeline.h"
 #include "processors/qwen2_vl_image_processor.h"
@@ -34,7 +35,6 @@ limitations under the License.
 
 #if defined(USE_NPU)
 #include "models/llm/qwen3_5.h"
-#include "models/vlm/qwen3_vl.h"
 #elif defined(USE_MLU) || defined(USE_DCU)
 #if defined(USE_MLU)
 #include "core/kernels/mlu/mlu_ops_api.h"
@@ -42,7 +42,6 @@ limitations under the License.
 #include "core/layers/common/qwen3_next_rms_norm.h"
 #include "core/layers/common/rms_norm.h"
 #include "core/layers/qwen3_5_decoder_layer.h"
-#include "core/layers/qwen3_vision_layer.h"
 #include "models/llm/llm_model_base.h"
 #endif
 
@@ -104,35 +103,43 @@ class Qwen3_5ModelImpl final
                       torch::Tensor positions,
                       std::vector<KVCache>& kv_caches,
                       const ModelParams& input_params) override {
+    std::optional<ModelParams> dp_input_params;
     if (dp_size_ > 1) {
-      if (tokens.numel() == 0) {
-        tokens = torch::tensor({1}).to(torch::kInt32).to(tokens.device());
-        positions = torch::tensor({1}).to(torch::kInt32).to(positions.device());
+      constexpr auto kIndexType = torch::kInt32;
+      constexpr int32_t kEmpty = 0;
+      constexpr int32_t kPadding = 1;
+      if (tokens.numel() == kEmpty) {
+        tokens = torch::ones({kPadding}, tokens.options().dtype(kIndexType));
+        positions =
+            torch::ones({kPadding}, positions.options().dtype(kIndexType));
       }
-      auto& dp_token_nums = input_params.parallel.dp_global_token_nums;
-      std::replace(dp_token_nums.begin(), dp_token_nums.end(), 0, 1);
+      const auto& counts = input_params.parallel.dp_global_token_nums;
+      if (std::find(counts.begin(), counts.end(), kEmpty) != counts.end()) {
+        dp_input_params.emplace(input_params.clone());
+        auto& padded = dp_input_params->parallel.dp_global_token_nums;
+        std::replace(padded.begin(), padded.end(), kEmpty, kPadding);
+      }
     }
+    const auto& params = dp_input_params ? *dp_input_params : input_params;
 
-    torch::Tensor h = input_params.embedding.input_embedding.defined()
-                          ? input_params.embedding.input_embedding
+    torch::Tensor h = params.embedding.input_embedding.defined()
+                          ? params.embedding.input_embedding
                           : embed_tokens_(tokens);
 
     // Prepared graph metadata preserves the captured bucket's history bounds.
     std::optional<layer::AttentionMetadata> derived_attn_metadata;
-    if (!input_params.attn_metadata) {
-      derived_attn_metadata.emplace(get_attention_metadata(input_params, h));
+    if (!params.attn_metadata) {
+      derived_attn_metadata.emplace(get_attention_metadata(params, h));
     }
-    auto& attn_metadata = input_params.attn_metadata
-                              ? *input_params.attn_metadata
-                              : *derived_attn_metadata;
+    auto& attn_metadata =
+        params.attn_metadata ? *params.attn_metadata : *derived_attn_metadata;
     std::tie(attn_metadata.mrope_cos, attn_metadata.mrope_sin) =
         apply_mrope(positions);
 
     std::optional<torch::Tensor> residual;
     for (size_t i = 0; i < layers_.size(); i++) {
       auto& layer = layers_[i];
-      h = layer(
-          h, residual, positions, attn_metadata, kv_caches[i], input_params);
+      h = layer(h, residual, positions, attn_metadata, kv_caches[i], params);
     }
     if (residual.has_value()) {
       h = h + residual.value();
@@ -292,6 +299,26 @@ const bool kQwen35VlmDcpRegistered = []() {
 }();
 #endif
 
+#define LOAD_QWEN3_5_MOE_ARGS()                                               \
+  LOAD_ARG_OR(decoder_sparse_step, "text_config.decoder_sparse_step", 1);     \
+  LOAD_ARG_OR(                                                                \
+      moe_intermediate_size, "text_config.moe_intermediate_size", 512);       \
+  LOAD_ARG_OR(num_experts, "text_config.num_experts", 512);                   \
+  LOAD_ARG_OR(num_experts_per_tok, "text_config.num_experts_per_tok", 10);    \
+  LOAD_ARG_OR(shared_expert_intermediate_size,                                \
+              "text_config.shared_expert_intermediate_size",                  \
+              512);                                                           \
+  LOAD_ARG_OR(norm_topk_prob, "text_config.norm_topk_prob", true);            \
+  LOAD_ARG_OR(                                                                \
+      n_routed_experts, "text_config.n_routed_experts", args->num_experts()); \
+  SET_ARG(n_shared_experts,                                                   \
+          args->shared_expert_intermediate_size() > 0 ? 1 : 0);               \
+  SET_ARG(scoring_func, "softmax");                                           \
+  SET_ARG(topk_method, "");                                                   \
+  SET_ARG(n_group, -1);                                                       \
+  SET_ARG(topk_group, 0);                                                     \
+  SET_ARG(routed_scaling_factor, 1.0f);
+
 REGISTER_CAUSAL_VLM_MODEL(qwen3_5, Qwen3_5ForConditionalGeneration);
 REGISTER_MPOSITION_GENERATOR(qwen3_5, Qwen3VLMPositionGenerator);
 using Qwen35MultimodalProcessor = MultimodalProcessor<Qwen3VLPromptProcessor,
@@ -316,23 +343,7 @@ REGISTER_MULTIMODAL_PROCESSOR(qwen3_5_moe, Qwen35MultimodalProcessor);
 REGISTER_MODEL_ARGS(qwen3_5_moe, [&] {
   LOAD_QWEN3_5_COMMON_ARGS();
   LOAD_QWEN3_5_VISION_ARGS();
-  LOAD_ARG_OR(decoder_sparse_step, "text_config.decoder_sparse_step", 1);
-  LOAD_ARG_OR(moe_intermediate_size, "text_config.moe_intermediate_size", 512);
-  LOAD_ARG_OR(num_experts, "text_config.num_experts", 512);
-  LOAD_ARG_OR(num_experts_per_tok, "text_config.num_experts_per_tok", 10);
-  LOAD_ARG_OR(shared_expert_intermediate_size,
-              "text_config.shared_expert_intermediate_size",
-              512);
-  LOAD_ARG_OR(norm_topk_prob, "text_config.norm_topk_prob", true);
-  LOAD_ARG_OR(
-      n_routed_experts, "text_config.n_routed_experts", args->num_experts());
-  SET_ARG(n_shared_experts,
-          args->shared_expert_intermediate_size() > 0 ? 1 : 0);
-  SET_ARG(scoring_func, "softmax");
-  SET_ARG(topk_method, "");
-  SET_ARG(n_group, -1);
-  SET_ARG(topk_group, 0);
-  SET_ARG(routed_scaling_factor, 1.0f);
+  LOAD_QWEN3_5_MOE_ARGS();
 
   SET_ARG(stop_token_ids,
           std::unordered_set<int32_t>({args->eos_token_id(), 248046}));
@@ -350,6 +361,7 @@ REGISTER_CAUSAL_MODEL_WITH_VARNAME(qwen3_5_moe_lm,
 REGISTER_CAUSAL_MODEL(qwen3_5_text, Qwen3_5ForCausalLM);
 REGISTER_MODEL_ARGS(qwen3_5_text, [&] {
   LOAD_QWEN3_5_COMMON_ARGS();
+  args->model_type(/*value=*/"qwen3_5_text");
   SET_ARG(num_experts, 0);
   SET_ARG(n_routed_experts, 0);
   SET_ARG(n_shared_experts, 0);
@@ -361,28 +373,14 @@ REGISTER_MODEL_ARGS(qwen3_5_text, [&] {
 REGISTER_CAUSAL_MODEL(qwen3_5_moe_text, Qwen3_5ForCausalLM);
 REGISTER_MODEL_ARGS(qwen3_5_moe_text, [&] {
   LOAD_QWEN3_5_COMMON_ARGS();
-  LOAD_ARG_OR(decoder_sparse_step, "text_config.decoder_sparse_step", 1);
-  LOAD_ARG_OR(moe_intermediate_size, "text_config.moe_intermediate_size", 512);
-  LOAD_ARG_OR(num_experts, "text_config.num_experts", 512);
-  LOAD_ARG_OR(num_experts_per_tok, "text_config.num_experts_per_tok", 10);
-  LOAD_ARG_OR(shared_expert_intermediate_size,
-              "text_config.shared_expert_intermediate_size",
-              512);
-  LOAD_ARG_OR(norm_topk_prob, "text_config.norm_topk_prob", true);
-  LOAD_ARG_OR(
-      n_routed_experts, "text_config.n_routed_experts", args->num_experts());
-  SET_ARG(n_shared_experts,
-          args->shared_expert_intermediate_size() > 0 ? 1 : 0);
-  SET_ARG(scoring_func, "softmax");
-  SET_ARG(topk_method, "");
-  SET_ARG(n_group, -1);
-  SET_ARG(topk_group, 0);
-  SET_ARG(routed_scaling_factor, 1.0f);
+  args->model_type(/*value=*/"qwen3_5_moe_text");
+  LOAD_QWEN3_5_MOE_ARGS();
   SET_ARG(stop_token_ids,
           std::unordered_set<int32_t>({args->eos_token_id(), 248046}));
 });
 #endif  // !defined(USE_NPU)
 
+#undef LOAD_QWEN3_5_MOE_ARGS
 #undef LOAD_QWEN3_5_VISION_ARGS
 #undef LOAD_QWEN3_5_COMMON_ARGS
 

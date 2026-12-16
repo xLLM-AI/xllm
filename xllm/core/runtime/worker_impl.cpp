@@ -244,13 +244,6 @@ void WorkerImpl::initialize_eplb(const ModelContext& context) {
   }
 }
 
-void WorkerImpl::prepare_expert_input(ExpertInput& input) const {
-  if (expert_load_data_.defined()) {
-    // Python/TORCH models also record loads without NPU mapping metadata.
-    input.expert_load_data = expert_load_data_;
-  }
-}
-
 void WorkerImpl::begin_shutdown() { schedule_overlap_.shutdown(); }
 
 void WorkerImpl::drain_pending_execution() {
@@ -931,6 +924,9 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
   auto& params = processed_input.input_params;
   params.meta.num_speculative_tokens = options_.num_speculative_tokens();
   prepare_model_input(processed_input);
+  if (expert_load_data_.defined()) {
+    params.expert.expert_load_data = expert_load_data_;
+  }
   if (params.meta.num_sequences != 0 ||
       (processed_input.token_ids.defined() &&
        processed_input.token_ids.numel() != 0)) {
@@ -963,7 +959,6 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
     if (owns_npu_parallel_input_prepare() && uses_npu_dp_ep_padding()) {
       prepare_dp_ep_padding(params);
     }
-    prepare_expert_input(params.expert);
 #endif
 
     if (has_request_state_cache()) {

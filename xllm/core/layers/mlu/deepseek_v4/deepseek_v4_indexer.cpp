@@ -142,9 +142,7 @@ DeepseekV4IndexerImpl::DeepseekV4IndexerImpl(
 
 torch::Tensor DeepseekV4IndexerImpl::preprocess_q(
     const torch::Tensor& qr,
-    const AttentionMetadata& attn_metadata,
-    const torch::Tensor& compressed_sin_table,
-    const torch::Tensor& compressed_cos_table) {
+    const AttentionMetadata& attn_metadata) {
   const DSAMetadata& dsa = *attn_metadata.dsa_metadata;
   if (!attn_metadata.is_prefill() && !attn_metadata.is_chunked_prefill()) {
     torch::Tensor output =
@@ -160,8 +158,8 @@ torch::Tensor DeepseekV4IndexerImpl::preprocess_q(
     params.w_q = weight;
     params.w_q_scale = std::nullopt;
     params.hadamard_matrix = hadamard_matrix_;
-    params.sin = compressed_sin_table;
-    params.cos = compressed_cos_table;
+    params.sin = dsa.compressed_sin_table;
+    params.cos = dsa.compressed_cos_table;
     params.position_id = dsa.input_positions;
     params.quant_mode = "none";
     params.interleaved = true;
@@ -172,145 +170,63 @@ torch::Tensor DeepseekV4IndexerImpl::preprocess_q(
 
   torch::Tensor q = wq_b_->forward(qr).view({qr.size(0), n_heads_, head_dim_});
   apply_last_dim_rope(q,
-                      compressed_sin_table,
-                      compressed_cos_table,
+                      dsa.compressed_sin_table,
+                      dsa.compressed_cos_table,
                       dsa.input_positions,
                       rope_head_dim_);
   q = util::rotate_activation(q, hadamard_matrix_);
   return q;
 }
 
-torch::Tensor DeepseekV4IndexerImpl::preprocess_weights(
-    const torch::Tensor& x,
-    std::optional<torch::Tensor> projected_weights) {
-  if (projected_weights.has_value()) {
-    return projected_weights.value();
-  }
-  return weights_proj_->forward(x);
-}
-
-torch::Tensor DeepseekV4IndexerImpl::compress_kv(
-    torch::Tensor& hidden_states,
-    torch::Tensor& compress_index_state,
-    const AttentionMetadata& attn_metadata,
-    torch::Tensor& index_cache,
-    const DeepseekV4IndexerCacheRefs& cache_refs,
-    const torch::Tensor& compressed_sin_table,
-    const torch::Tensor& compressed_cos_table,
-    std::optional<torch::Tensor> projected_kv,
-    std::optional<torch::Tensor> projected_score) {
-  auto output = compressor_->forward(attn_metadata,
-                                     hidden_states,
-                                     index_cache,
-                                     cache_refs.index_slot_mapping,
-                                     compress_index_state,
-                                     cache_refs.index_state_block_table,
-                                     compressed_sin_table,
-                                     compressed_cos_table,
-                                     projected_kv,
-                                     projected_score);
-  return output;
-}
-
 std::tuple<torch::Tensor, torch::Tensor> DeepseekV4IndexerImpl::select_topk(
-    const torch::Tensor& q,
-    const torch::Tensor& weights,
+    torch::Tensor q,
+    torch::Tensor weights,
     const torch::Tensor& current_kv,
     torch::Tensor& index_cache,
     const AttentionMetadata& attn_metadata,
-    const DeepseekV4IndexerCacheRefs& cache_refs,
-    bool is_prefill) {
+    const DeepseekV4IndexerCacheRefs& cache_refs) {
   const DSAMetadata& dsa = *attn_metadata.dsa_metadata;
-  const int64_t batch_size = attn_metadata.kv_seq_lens.size(0);
-  torch::Tensor k_source;
-  std::optional<torch::Tensor> k_cache_block_table = std::nullopt;
-  bool select_prefill = is_prefill;
-  if (is_prefill) {
-    if (attn_metadata.is_chunked_prefill()) {
-      k_source = gather_c4_cache(index_cache,
-                                 cache_refs.index_block_table,
-                                 dsa.index_c4_seq_lens,
-                                 dsa.index_total_c4_len,
-                                 dsa.index_max_c4_len);
-    } else {
-      k_source = current_kv;
-    }
-  } else {
-    const int64_t seq_len = q.size(0) / batch_size;
-    k_source = index_cache;
-    k_cache_block_table = cache_refs.index_block_table;
-    select_prefill = false;
-    (void)seq_len;
-  }
-
-  torch::Tensor new_block_tables;
-  if (select_prefill) {
-    new_block_tables =
-        torch::empty({q.size(0), index_topk_},
-                     torch::TensorOptions()
-                         .dtype(torch::kInt32)
-                         .device(cache_refs.index_block_table.device()));
-  } else {
-    const int64_t seq_len = q.size(0) / batch_size;
-    new_block_tables =
-        torch::empty({batch_size, seq_len, index_topk_},
-                     torch::TensorOptions()
-                         .dtype(torch::kInt32)
-                         .device(cache_refs.index_block_table.device()));
-  }
-  torch::Tensor new_context_lens =
-      torch::empty({q.size(0)},
-                   torch::TensorOptions()
-                       .dtype(torch::kInt32)
-                       .device(cache_refs.index_block_table.device()));
-  new_block_tables.fill_(-1);
-  new_context_lens.zero_();
+  const auto options =
+      cache_refs.index_block_table.options().dtype(/*dtype=*/torch::kInt32);
+  const auto num_tokens = q.size(/*dim=*/0);
+  auto new_block_tables =
+      torch::full({num_tokens, index_topk_}, /*fill_value=*/-1, options);
+  auto new_context_lens = torch::zeros({num_tokens}, options);
   if (dsa.index_total_c4_len == 0) {
-    if (!select_prefill) {
-      new_block_tables = new_block_tables.view({-1, index_topk_});
-    }
     return {new_block_tables, new_context_lens};
   }
 
-  xllm::kernel::MaskedIndexerSelectPagedKVParams params;
-  params.query =
-      select_prefill
-          ? q
-          : q.view({batch_size, q.size(0) / batch_size, n_heads_, head_dim_});
-  params.k_cache = k_source;
-  params.weights =
-      select_prefill
-          ? weights
-          : weights.view({batch_size, q.size(0) / batch_size, n_heads_});
+  kernel::MaskedIndexerSelectPagedKVParams params;
+  if (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill()) {
+    params.query = std::move(q);
+    params.weights = std::move(weights);
+    params.k_cache = attn_metadata.is_chunked_prefill()
+                         ? gather_c4_cache(index_cache,
+                                           cache_refs.index_block_table,
+                                           dsa.index_c4_seq_lens,
+                                           dsa.index_total_c4_len,
+                                           dsa.index_max_c4_len)
+                         : current_kv;
+    params.cu_seq_q_lens = attn_metadata.q_cu_seq_lens.contiguous();
+    params.cu_seq_k_lens = attn_metadata.kv_cu_seq_lens.contiguous();
+    params.sparse_block_table = new_block_tables;
+  } else {
+    const auto batch_size = attn_metadata.kv_seq_lens.size(/*dim=*/0);
+    const auto seq_len = num_tokens / batch_size;
+    params.query = q.view({batch_size, seq_len, n_heads_, head_dim_});
+    params.weights = weights.view({batch_size, seq_len, n_heads_});
+    params.k_cache = index_cache;
+    params.k_context_lens = attn_metadata.kv_seq_lens.contiguous();
+    params.sparse_block_table =
+        new_block_tables.view({batch_size, seq_len, index_topk_});
+  }
   params.kv_cache_block_table = cache_refs.index_block_table;
-  params.cu_seq_q_lens = select_prefill
-                             ? std::optional<torch::Tensor>(
-                                   attn_metadata.q_cu_seq_lens.contiguous())
-                             : std::nullopt;
-  params.cu_seq_k_lens = select_prefill
-                             ? std::optional<torch::Tensor>(
-                                   attn_metadata.kv_cu_seq_lens.contiguous())
-                             : std::nullopt;
-  params.k_context_lens = select_prefill
-                              ? std::nullopt
-                              : std::optional<torch::Tensor>(
-                                    attn_metadata.kv_seq_lens.contiguous());
-  params.k_cache_block_table = k_cache_block_table;
-  params.is_prefill = select_prefill;
-  params.index_topk = index_topk_;
   params.kv_cache_block_size = index_cache.size(2);
   params.softmax_scale = softmax_scale_;
-  params.q_scale = std::nullopt;
-  params.k_scale_cache = std::nullopt;
-  params.sparse_block_table = new_block_tables;
   params.sparse_context_lens = new_context_lens;
-  params.is_score_float = false;
   params.compress_ratio = kCompressRatio;
   xllm::kernel::masked_indexer_select_paged_kv(params);
 
-  if (!select_prefill) {
-    new_block_tables = new_block_tables.view({-1, index_topk_});
-  }
   return {new_block_tables, new_context_lens};
 }
 
@@ -321,32 +237,31 @@ std::tuple<torch::Tensor, torch::Tensor> DeepseekV4IndexerImpl::forward(
     torch::Tensor& compress_index_state,
     const AttentionMetadata& attn_metadata,
     const DeepseekV4IndexerCacheRefs& cache_refs,
-    bool is_prefill,
-    const torch::Tensor& compressed_sin_table,
-    const torch::Tensor& compressed_cos_table,
     std::optional<torch::Tensor> projected_weights,
     std::optional<torch::Tensor> projected_kv,
     std::optional<torch::Tensor> projected_score) {
-  torch::Tensor q = preprocess_q(
-      qr, attn_metadata, compressed_sin_table, compressed_cos_table);
+  torch::Tensor q = preprocess_q(qr, attn_metadata);
   torch::Tensor hidden_states = x;
-  torch::Tensor current_kv = compress_kv(hidden_states,
-                                         compress_index_state,
-                                         attn_metadata,
-                                         index_cache,
-                                         cache_refs,
-                                         compressed_sin_table,
-                                         compressed_cos_table,
-                                         projected_kv,
-                                         projected_score);
-  torch::Tensor weights = preprocess_weights(x, projected_weights);
-  return select_topk(q,
-                     weights,
+  const auto& dsa = *attn_metadata.dsa_metadata;
+  torch::Tensor current_kv =
+      compressor_->forward(attn_metadata,
+                           hidden_states,
+                           index_cache,
+                           cache_refs.index_slot_mapping,
+                           compress_index_state,
+                           cache_refs.index_state_block_table,
+                           dsa.compressed_sin_table,
+                           dsa.compressed_cos_table,
+                           projected_kv,
+                           projected_score);
+  torch::Tensor weights =
+      projected_weights ? *projected_weights : weights_proj_->forward(x);
+  return select_topk(std::move(q),
+                     std::move(weights),
                      current_kv,
                      index_cache,
                      attn_metadata,
-                     cache_refs,
-                     is_prefill);
+                     cache_refs);
 }
 
 void DeepseekV4IndexerImpl::load_state_dict(const StateDict& state_dict,

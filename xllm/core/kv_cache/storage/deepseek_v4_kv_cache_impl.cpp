@@ -39,7 +39,6 @@ limitations under the License.
 #include "core/kv_cache/storage/kv_cache_tensor_factory.h"
 #include "core/kv_cache/storage/kv_cache_tensors.h"
 #include "core/util/tensor_helper.h"
-#include "platform/platform.h"
 
 namespace xllm {
 namespace {
@@ -312,7 +311,7 @@ std::vector<KVCacheTensor> DeepSeekV4KVCacheImpl::get_cache_tensors() const {
   add_tensor(KVCacheTensorRole::INDEX_SCALE,
              indexer_cache_scale_,
              compressed_block_type_);
-  if (Platform::is_mlu()) {
+  if (compress_state_.packed().defined()) {
     add_tensor(KVCacheTensorRole::COMPRESS_STATE,
                compress_state_.packed(),
                BlockType::SWA);

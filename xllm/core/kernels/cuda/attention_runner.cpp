@@ -17,8 +17,6 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include "core/common/global_flags.h"
-#include "core/framework/config/execution_config.h"
 #include "cuda_ops_api.h"
 #include "global_capture_instance.h"
 
@@ -101,10 +99,7 @@ void batch_prefill_with_optional_piecewise_capture(
     double sm_scale,
     torch::Tensor output,
     std::optional<torch::Tensor>& output_lse) {
-  if (::xllm::ExecutionConfig::get_instance().enable_graph() &&
-      ::xllm::ExecutionConfig::get_instance()
-          .enable_prefill_piecewise_graph() &&
-      ::xllm::runtime::cuda::GlobalCaptureInstance::get_instance()
+  if (::xllm::runtime::cuda::GlobalCaptureInstance::get_instance()
           .is_capturing()) {
     // Create temporary runner
     AttentionRunner runner;

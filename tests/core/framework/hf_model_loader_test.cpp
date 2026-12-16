@@ -174,6 +174,10 @@ TEST_F(HFModelLoaderBackendTest, BlockTargetCaptureRequiresCheckpointLayers) {
 }
 
 TEST_F(HFModelLoaderBackendTest, ExplicitVlmAndTextLoadersCanCoexist) {
+  if (!ModelRegistry::get_causalvlm_factory(/*name=*/"qwen3_5",
+                                            /*implementation=*/"native")) {
+    GTEST_SKIP() << "Requires Qwen3.5 vision model registration";
+  }
   auto visual = ModelLoader::create(model_path_.string(), /*backend=*/"vlm");
   auto text = ModelLoader::create(model_path_.string(), /*backend=*/"llm");
 

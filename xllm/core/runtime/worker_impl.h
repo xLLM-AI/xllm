@@ -293,7 +293,6 @@ class WorkerImpl {
                                      const BatchInputMeta& meta) const;
 
   void initialize_eplb(const ModelContext& context);
-  void prepare_expert_input(ExpertInput& input) const;
 
   virtual void prepare_model_input(ForwardInput& input) {
     prepare_dummy_input(input);

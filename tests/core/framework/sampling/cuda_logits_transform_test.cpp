@@ -431,8 +431,11 @@ TEST(CudaLogitsTransformTest, LargeStridedRowsPreservePaddingAndParameters) {
     EXPECT_TRUE(
         torch::equal(torch::isfinite(input), torch::isfinite(expected)));
     EXPECT_TRUE(torch::allclose(input, expected, 1e-5, 1e-6));
-    EXPECT_TRUE(torch::allclose(
-        input.softmax(-1), expected.softmax(-1, torch::kFloat32), 3e-5, 1e-6));
+    EXPECT_TRUE(
+        torch::allclose(input.softmax(/*dim=*/-1, /*dtype=*/torch::kFloat32),
+                        expected.softmax(/*dim=*/-1, /*dtype=*/torch::kFloat32),
+                        /*rtol=*/3e-5,
+                        /*atol=*/1e-6));
     EXPECT_TRUE(torch::equal(storage.slice(0, 1, 128, 2), padding));
   }
 }
