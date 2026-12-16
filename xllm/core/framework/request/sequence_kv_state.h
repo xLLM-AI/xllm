@@ -52,8 +52,7 @@ class KVCacheState {
   // optional and exists only for worker/export callers still using BlockType.
   void bind_partition(const CachePartitionId& id,
                       CacheRetention retention,
-                      std::optional<BlockType> legacy_type = std::nullopt,
-                      bool request_local_window = false);
+                      std::optional<BlockType> legacy_type = std::nullopt);
   SequenceCacheView view(const CachePartitionId& id) const;
   Slice<Block> blocks(const CachePartitionId& id) const;
   size_t num_blocks(const CachePartitionId& id) const;
@@ -158,7 +157,7 @@ class KVCacheState {
 
   size_t current_max_tokens_capacity() const;
 
-  Slice<Block> request_local_window_blocks() const;
+  Slice<Block> secondary_window_blocks() const;
   bool has_multi_block_export() const;
 
   // Per-sequence embedding-row block (BlockType::EMBEDDING): returns the
@@ -205,8 +204,6 @@ class KVCacheState {
 
   // Compatibility bindings do not own resources and are copied on fork.
   std::map<BlockType, CachePartitionId> legacy_bindings_;
-  // Exports the request-owned decoder SWA pages in a separate worker table.
-  std::optional<CachePartitionId> request_local_window_partition_id_;
   std::map<CachePartitionId, CacheRetention> retentions_;
 
   // Sorted identities keep allocation/release traversal deterministic. Worker

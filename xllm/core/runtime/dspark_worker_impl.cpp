@@ -23,8 +23,11 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "core/common/types.h"
+#include "core/framework/config/model_config.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/framework/sampling/sampling_params.h"
+#include "core/framework/speculative/rejection_sampler.h"
 #include "core/util/tensor_helper.h"
 #include "models/llm/py_causal_lm.h"
 #include "runtime/forward_params.h"
@@ -33,6 +36,133 @@ limitations under the License.
 #include "util/utils.h"
 
 namespace xllm {
+
+bool DSparkWorkerImpl::init_model(const std::string& model_weights_path,
+                                  int32_t random_seed,
+                                  MasterStatus master_status) {
+  const bool result = DFlashWorkerImpl::init_model(
+      model_weights_path, random_seed, master_status);
+  is_v41_dspark_ = draft_impl_->get_status() == WorkerImpl::Status::LOADED &&
+                   draft_impl_->context_.get_model_args().model_type() ==
+                       kDeepseekV41DSparkModelType;
+  return result;
+}
+
+std::optional<ForwardOutput> DSparkWorkerImpl::run_draft_and_verify(
+    const ForwardInput& input) {
+  if (!is_v41_dspark_) {
+    return DFlashWorkerImpl::run_draft_and_verify(input);
+  }
+  ForwardInput validate_input;
+  ForwardInput draft_forward_input;
+  const auto [draft_token_ids, draft_logits] =
+      run_decode_draft(input, validate_input, draft_forward_input);
+  ForwardInput target_forward_input;
+  const auto& params = input.sampling_params;
+  const bool python_target =
+      ModelConfig::is_python_model_impl(impl_->options().model_impl());
+  if (python_target && options_.cp_size() == 1 && params.is_all_greedy() &&
+      !params.is_embeddings() && !params.logits_bias().defined() &&
+      !params.frequency_penalties().defined() &&
+      !params.presence_penalties().defined() &&
+      !params.repetition_penalties().defined() &&
+      !params.filter_bitmask().defined() && !params.bad_words().defined() &&
+      input.json_object_states.empty() &&
+      input.json_object_state_snapshots.empty()) {
+    validate_input.runtime.fixed_greedy_verify_width =
+        draft_token_ids.size(1) + 1;
+    validate_input.sampling_params.min_token_ids() = params.min_token_ids();
+    validate_input.sampling_params.min_tokens_remaining() =
+        params.min_tokens_remaining();
+  }
+  auto target = run_target_forward(draft_token_ids,
+                                   validate_input,
+                                   target_forward_input,
+                                   /*prepare_on_compute_stream=*/python_target);
+  Timer validation_timer;
+  SampleOutput sample;
+  if (validate_input.runtime.fixed_greedy_verify_width != 0 &&
+      target.sample_output.next_tokens.defined()) {
+    sample.next_tokens = greedy_rejection_sample(
+        draft_token_ids,
+        target.sample_output.next_tokens.view(
+            {draft_token_ids.size(0),
+             validate_input.runtime.fixed_greedy_verify_width}));
+  } else {
+    sample =
+        rejection_sample(params, draft_token_ids, draft_logits, target.logits);
+  }
+  COUNTER_ADD(speculative_execution_latency_seconds_validation,
+              validation_timer.elapsed_seconds());
+  maybe_broadcast_spec_tokens(sample.next_tokens, params.sampling_mode());
+  if (!commit_verified_slots(
+          input, validate_input, target, sample.next_tokens)) {
+    commit_accepted_tokens(
+        input, target.sample_output.embeddings, sample.next_tokens);
+  }
+  return finish_verify(input, std::move(target), std::move(sample));
+}
+
+bool DSparkWorkerImpl::commit_verified_slots(const ForwardInput& input,
+                                             const ForwardInput& verify_input,
+                                             ForwardOutput& target_output,
+                                             torch::Tensor& accepted_tokens) {
+  const auto& parallel = input.input_params.parallel;
+  if (!draft_impl_->options().enable_graph() || parallel.layer_synchronizer ||
+      parallel.layer_wise_load_synchronizer ||
+      !input.transfer_kv_infos.empty()) {
+    return false;
+  }
+  const auto& slots =
+      verify_input.input_params.attention.device.new_cache_slots;
+  const auto& positions = verify_input.positions;
+  if (!slots.defined() || slots.numel() != accepted_tokens.numel() ||
+      positions.numel() != slots.numel() || accepted_tokens.device().is_cpu()) {
+    return false;
+  }
+  const auto& embeddings = target_output.sample_output.embeddings;
+  torch::Tensor host_accepted_tokens;
+  StreamEventPtr host_tokens_ready;
+  // Reuse the verifier's SWA slots and mask rejected tokens on device.
+  // This keeps the context write at the captured width during host readback.
+  auto committed_slots = slots.masked_fill(accepted_tokens.flatten().lt(0), -1);
+  const auto device_accepted_tokens = accepted_tokens.to(torch::kInt64);
+  const auto accepted_ready = compute_stream_->record_event_or_sync();
+  {
+    c10::StreamGuard guard = prepare_stream_->set_stream_guard();
+    CHECK(prepare_stream_->wait_event(accepted_ready));
+    host_accepted_tokens = torch::empty(device_accepted_tokens.sizes(),
+                                        torch::TensorOptions()
+                                            .dtype(torch::kInt64)
+                                            .device(torch::kCPU)
+                                            .pinned_memory(true));
+    host_accepted_tokens.copy_(device_accepted_tokens,
+                               /*non_blocking=*/true);
+    host_tokens_ready = prepare_stream_->record_event_or_sync();
+  }
+#if defined(USE_NPU)
+  // Positions originate on the prepare stream. The queued write may outlive
+  // the verification input.
+  positions.record_stream(compute_stream_->get_stream()->unwrap());
+#endif
+  write_context_kv(input,
+                   embeddings.flatten(0, 1),
+                   positions,
+                   committed_slots,
+                   /*wait_for_write=*/false);
+
+  CHECK(host_tokens_ready == nullptr || host_tokens_ready->synchronize());
+  if (this->enable_schedule_overlap() && !options_.enable_disagg_pd() &&
+      options_.host_blocks_factor() <= 1.0) {
+    // The scheduler can consume accepted tokens while the draft cache write
+    // finishes. The next draft reads those slots on the same compute stream.
+    target_output.ready_event = std::move(host_tokens_ready);
+  } else {
+    target_output.ready_event = compute_stream_->record_event_or_sync();
+  }
+  accepted_tokens = std::move(host_accepted_tokens);
+  return true;
+}
 
 torch::Tensor DSparkWorkerImpl::build_draft_logits_indices(
     int32_t num_reqs) const {
@@ -83,7 +213,7 @@ std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::run_decode_draft(
       !draft_impl_->get_causal_lm()->d2t().defined()) {
     auto* draft = dynamic_cast<PyCausalLM*>(draft_impl_->get_causal_lm());
     CHECK(draft != nullptr);
-    auto proposal = draft->dspark_greedy_proposal(base_logits, anchors);
+    auto proposal = draft->try_sample_markov_tokens(base_logits, anchors);
     if (proposal.defined()) {
       COUNTER_ADD(speculative_execution_latency_seconds_draft,
                   draft_timer.elapsed_seconds());

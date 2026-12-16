@@ -25,13 +25,30 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
  public:
   using DFlashWorkerImpl::DFlashWorkerImpl;
 
+  bool init_model(const std::string& model_weights_path,
+                  int32_t random_seed,
+                  MasterStatus master_status) override;
+
  protected:
+  std::optional<ForwardOutput> run_draft_and_verify(
+      const ForwardInput& input) override;
+
   torch::Tensor build_draft_logits_indices(int32_t num_requests) const override;
 
   std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
       const ForwardInput& input,
       ForwardInput& validate_input,
       ForwardInput& draft_forward_input) override;
+
+ private:
+  bool shares_draft_table_per_request() const override {
+    return is_v41_dspark_;
+  }
+  bool commit_verified_slots(const ForwardInput& input,
+                             const ForwardInput& verify_input,
+                             ForwardOutput& target_output,
+                             torch::Tensor& accepted_tokens);
+  bool is_v41_dspark_ = false;
 };
 
 }  // namespace xllm

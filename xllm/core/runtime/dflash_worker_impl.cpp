@@ -27,7 +27,6 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "core/framework/model/model_args.h"
-#include "core/framework/model/model_type.h"
 #include "core/framework/sampling/sampling_params.h"
 #include "core/framework/speculative/rejection_sampler.h"
 #if defined(USE_NPU) || defined(USE_MLU)
@@ -97,8 +96,9 @@ bool DFlashWorkerImpl::prepare_draft_metadata(ForwardInput& query_input) {
       !params.multi_block_tables.empty() ||
       (meta.num_sequences == 0 && !draft_impl_->kv_caches().empty() &&
        draft_impl_->kv_caches().front().get_swa_cache().defined());
-  // V4.1 shares the committed SWA pages across all queries in one request.
-  if (grouped_kv && !is_v41_dspark_) {
+  // Some grouped drafts share one committed window across all queries in a
+  // request.
+  if (grouped_kv && !shares_draft_table_per_request()) {
     meta.q_max_seq_len = 1;
     meta.actual_num_sequences *= num_decode_tokens_per_req;
     return false;
@@ -178,8 +178,6 @@ bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
   if (draft_impl_->get_status() == WorkerImpl::Status::LOADED) {
     const auto& target_args = impl_->context_.get_model_args();
     target_is_hybrid_recurrent_ = has_linear_attention_layers(target_args);
-    is_v41_dspark_ = draft_impl_->context_.get_model_args().model_type() ==
-                     kDeepseekV41DSparkModelType;
     expected_context_hidden_size_ =
         AuxHiddenCapture::aux_hidden_dim(target_args);
   }
@@ -247,7 +245,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
     torch::Tensor context_cache_slots = params.attention.device.new_cache_slots;
     std::vector<int64_t> tail_indices;
     const auto& replay_starts = params.meta.swa_replay.decoder_starts;
-    const bool write_tail = is_v41_dspark_ && !replay_starts.empty();
+    const bool write_tail = !replay_starts.empty();
     if (!params.multi_block_tables.empty()) {
       const auto& lengths = params.attention.host;
       const auto& swa_blocks = params.multi_block_tables.front();
@@ -363,42 +361,14 @@ std::optional<ForwardOutput> DFlashWorkerImpl::run_draft_and_verify(
   const auto [draft_token_ids, draft_logits] =
       run_decode_draft(input, validate_input, draft_forward_input);
   ForwardInput target_forward_input;
-  const auto& params = input.sampling_params;
-  if (is_v41_dspark_ && options_.cp_size() == 1 &&
-      ModelConfig::is_python_model_impl(impl_->options().model_impl()) &&
-      params.is_all_greedy() && !params.is_embeddings() &&
-      !params.logits_bias().defined() &&
-      !params.frequency_penalties().defined() &&
-      !params.presence_penalties().defined() &&
-      !params.repetition_penalties().defined() &&
-      !params.filter_bitmask().defined() && !params.bad_words().defined() &&
-      input.json_object_states.empty() &&
-      input.json_object_state_snapshots.empty()) {
-    validate_input.runtime.fixed_greedy_verify_width =
-        draft_token_ids.size(1) + 1;
-    validate_input.sampling_params.min_token_ids() = params.min_token_ids();
-    validate_input.sampling_params.min_tokens_remaining() =
-        params.min_tokens_remaining();
-  }
   auto target =
       run_target_forward(draft_token_ids, validate_input, target_forward_input);
   Timer validation_timer;
-  SampleOutput sample;
-  if (validate_input.runtime.fixed_greedy_verify_width != 0 &&
-      target.sample_output.next_tokens.defined()) {
-    sample.next_tokens = greedy_rejection_sample(
-        draft_token_ids,
-        target.sample_output.next_tokens.view(
-            {draft_token_ids.size(0),
-             validate_input.runtime.fixed_greedy_verify_width}));
-  } else {
-    sample =
-        rejection_sample(params, draft_token_ids, draft_logits, target.logits);
-  }
+  auto sample = xllm::rejection_sample(
+      input.sampling_params, draft_token_ids, draft_logits, target.logits);
   COUNTER_ADD(speculative_execution_latency_seconds_validation,
               validation_timer.elapsed_seconds());
-  return finalize_verify(
-      input, std::move(target), std::move(sample), &validate_input);
+  return finalize_verify(input, std::move(target), std::move(sample));
 }
 
 std::pair<torch::Tensor, torch::Tensor> DFlashWorkerImpl::run_decode_draft(
@@ -427,17 +397,17 @@ std::pair<torch::Tensor, torch::Tensor> DFlashWorkerImpl::run_decode_draft(
 ForwardOutput DFlashWorkerImpl::run_target_forward(
     const torch::Tensor& draft_token_ids,
     ForwardInput& validate_input,
-    ForwardInput& target_forward_input) {
+    ForwardInput& target_forward_input,
+    bool prepare_on_compute_stream) {
   Timer target_timer;
   CHECK(
       compute_stream_->wait_event(validate_input.runtime.metadata_ready_event))
       << "failed to wait DFlash metadata ready event";
   prepare_verify_token_ids(validate_input, draft_token_ids);
-  // V4.1's verification inputs are already resident and its Python executor
-  // refreshes graph tensors on the caller's stream.
+  // A resident verification batch can refresh graph inputs on the caller's
+  // stream.
   Stream* target_prepare_stream = prepare_stream_.get();
-  if (is_v41_dspark_ &&
-      ModelConfig::is_python_model_impl(impl_->options().model_impl())) {
+  if (prepare_on_compute_stream) {
     validate_input.runtime.metadata_ready_event.reset();
     target_prepare_stream = nullptr;
   } else {
@@ -453,135 +423,86 @@ ForwardOutput DFlashWorkerImpl::run_target_forward(
   return target_output;
 }
 
+void DFlashWorkerImpl::commit_accepted_tokens(const ForwardInput& input,
+                                              const torch::Tensor& embeddings,
+                                              torch::Tensor& accepted_tokens) {
+  accepted_tokens = to_cpu_contiguous(accepted_tokens, /*dtype=*/torch::kInt64);
+  const DecodeBatchContext batch_ctx = make_decode_batch_context(input);
+  const int32_t block_size = options_.block_size();
+  const int32_t token_width = accepted_tokens.size(/*dim=*/1);
+  const size_t capacity = accepted_tokens.numel();
+  DecodeBuildBuffers buf;
+  prepare_decode_buffers(buf,
+                         batch_ctx,
+                         capacity,
+                         /*emit_block_tables=*/false,
+                         /*emit_token=*/false);
+  std::vector<int64_t> accepted_idxes;
+  accepted_idxes.reserve(capacity);
+  const bool use_cache_positions = input.uses_mrope();
+  std::vector<int32_t> cache_positions;
+  if (use_cache_positions) {
+    cache_positions.reserve(capacity);
+  }
+  const int64_t* tokens = accepted_tokens.const_data_ptr<int64_t>();
+  for (int32_t seq_id = 0; seq_id < batch_ctx.num_requests; ++seq_id) {
+    const int64_t row_offset = static_cast<int64_t>(seq_id) * token_width;
+    for (int32_t token_idx = 0; token_idx < token_width; ++token_idx) {
+      if (tokens[row_offset + token_idx] < 0) {
+        break;
+      }
+      DecodeTokenInput token_input;
+      token_input.req_id = seq_id;
+      token_input.position_offset = token_idx;
+      const int32_t cache_position =
+          append_decode_token(batch_ctx, token_input, block_size, buf);
+      if (use_cache_positions) {
+        cache_positions.emplace_back(cache_position);
+      }
+      accepted_idxes.emplace_back(row_offset + token_idx);
+    }
+  }
+  {
+    c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
+    torch::Tensor accepted_index =
+        async_h2d_tensor(accepted_idxes, embeddings.device());
+    torch::Tensor context_hidden =
+        embeddings.flatten(/*start_dim=*/0, /*end_dim=*/1)
+            .index_select(/*dim=*/0, accepted_index);
+    torch::Tensor positions_device;
+    if (use_cache_positions) {
+      positions_device = async_h2d_tensor(cache_positions, device_.unwrap());
+    } else {
+      positions_device = async_h2d_tensor(buf.out_positions, device_.unwrap());
+    }
+    torch::Tensor new_cache_slots_device =
+        async_h2d_tensor(buf.out_new_cache_slots, device_.unwrap());
+    const auto context_hidden_ready_event =
+        prepare_stream_->record_event_or_sync();
+    CHECK(compute_stream_->wait_event(context_hidden_ready_event))
+        << "failed to wait DFlash context hidden ready event";
+    write_context_kv(
+        input, context_hidden, positions_device, new_cache_slots_device);
+  }
+}
+
 std::optional<ForwardOutput> DFlashWorkerImpl::finalize_verify(
     const ForwardInput& input,
     ForwardOutput target_output,
-    SampleOutput val_output,
-    const ForwardInput* verify_input) {
+    SampleOutput val_output) {
   maybe_broadcast_spec_tokens(val_output.next_tokens,
                               input.sampling_params.sampling_mode());
+  commit_accepted_tokens(
+      input, target_output.sample_output.embeddings, val_output.next_tokens);
+  return finish_verify(input, std::move(target_output), std::move(val_output));
+}
+
+std::optional<ForwardOutput> DFlashWorkerImpl::finish_verify(
+    const ForwardInput& input,
+    ForwardOutput target_output,
+    SampleOutput val_output) {
   const auto& embeddings = target_output.sample_output.embeddings;
   const auto& embedding = input.input_params.embedding;
-  torch::Tensor host_accepted_tokens;
-  torch::Tensor device_accepted_tokens;
-  StreamEventPtr host_tokens_ready;
-  if (verify_input != nullptr && is_v41_dspark_ &&
-      draft_impl_->options().enable_graph() &&
-      !input.input_params.parallel.layer_synchronizer &&
-      !input.input_params.parallel.layer_wise_load_synchronizer &&
-      input.transfer_kv_infos.empty()) {
-    const auto& slots =
-        verify_input->input_params.attention.device.new_cache_slots;
-    const auto& positions = verify_input->positions;
-    if (slots.defined() && slots.numel() == val_output.next_tokens.numel() &&
-        positions.numel() == slots.numel() &&
-        !val_output.next_tokens.device().is_cpu()) {
-      // Validation built these rows with the same logical positions and SWA
-      // ring slots as the host append path. Mask rejected rows in place on
-      // the device so the context graph can run at a fixed verification
-      // width.
-      auto committed_slots =
-          slots.masked_fill(val_output.next_tokens.flatten().lt(0), -1);
-      device_accepted_tokens = val_output.next_tokens.to(torch::kInt64);
-      const auto accepted_ready = compute_stream_->record_event_or_sync();
-      {
-        c10::StreamGuard guard = prepare_stream_->set_stream_guard();
-        CHECK(prepare_stream_->wait_event(accepted_ready));
-        host_accepted_tokens = torch::empty(device_accepted_tokens.sizes(),
-                                            torch::TensorOptions()
-                                                .dtype(torch::kInt64)
-                                                .device(torch::kCPU)
-                                                .pinned_memory(true));
-        host_accepted_tokens.copy_(device_accepted_tokens,
-                                   /*non_blocking=*/true);
-        host_tokens_ready = prepare_stream_->record_event_or_sync();
-      }
-#if defined(USE_NPU)
-      // Positions originate on the prepare stream. The queued write may outlive
-      // the verification input.
-      positions.record_stream(compute_stream_->get_stream()->unwrap());
-#endif
-      write_context_kv(input,
-                       embeddings.flatten(0, 1),
-                       positions,
-                       committed_slots,
-                       /*wait_for_write=*/false);
-    }
-  }
-  if (host_accepted_tokens.defined()) {
-    CHECK(host_tokens_ready == nullptr || host_tokens_ready->synchronize());
-    if (this->enable_schedule_overlap() && !options_.enable_disagg_pd() &&
-        options_.host_blocks_factor() <= 1.0) {
-      // The scheduler can consume accepted tokens while the draft cache write
-      // finishes. The next draft reads those slots on the same compute stream.
-      target_output.ready_event = std::move(host_tokens_ready);
-    } else {
-      target_output.ready_event = compute_stream_->record_event_or_sync();
-    }
-    val_output.next_tokens = std::move(host_accepted_tokens);
-  } else {
-    val_output.next_tokens =
-        to_cpu_contiguous(val_output.next_tokens, /*dtype=*/torch::kInt64);
-    const auto& accepted_tokens = val_output.next_tokens;
-    const DecodeBatchContext batch_ctx = make_decode_batch_context(input);
-    const int32_t block_size = options_.block_size();
-    const int32_t token_width = accepted_tokens.size(/*dim=*/1);
-    const size_t capacity = accepted_tokens.numel();
-    DecodeBuildBuffers buf;
-    prepare_decode_buffers(buf,
-                           batch_ctx,
-                           capacity,
-                           /*emit_block_tables=*/false,
-                           /*emit_token=*/false);
-    std::vector<int64_t> accepted_idxes;
-    accepted_idxes.reserve(capacity);
-    const bool use_cache_positions = input.uses_mrope();
-    std::vector<int32_t> cache_positions;
-    if (use_cache_positions) {
-      cache_positions.reserve(capacity);
-    }
-    const int64_t* tokens = accepted_tokens.const_data_ptr<int64_t>();
-    for (int32_t seq_id = 0; seq_id < batch_ctx.num_requests; ++seq_id) {
-      const int64_t row_offset = static_cast<int64_t>(seq_id) * token_width;
-      for (int32_t token_idx = 0; token_idx < token_width; ++token_idx) {
-        if (tokens[row_offset + token_idx] < 0) {
-          break;
-        }
-        DecodeTokenInput token_input;
-        token_input.req_id = seq_id;
-        token_input.position_offset = token_idx;
-        const int32_t cache_position =
-            append_decode_token(batch_ctx, token_input, block_size, buf);
-        if (use_cache_positions) {
-          cache_positions.emplace_back(cache_position);
-        }
-        accepted_idxes.emplace_back(row_offset + token_idx);
-      }
-    }
-    {
-      c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
-      torch::Tensor accepted_index =
-          async_h2d_tensor(accepted_idxes, embeddings.device());
-      torch::Tensor context_hidden =
-          embeddings.flatten(/*start_dim=*/0, /*end_dim=*/1)
-              .index_select(/*dim=*/0, accepted_index);
-      torch::Tensor positions_device;
-      if (use_cache_positions) {
-        positions_device = async_h2d_tensor(cache_positions, device_.unwrap());
-      } else {
-        positions_device =
-            async_h2d_tensor(buf.out_positions, device_.unwrap());
-      }
-      torch::Tensor new_cache_slots_device =
-          async_h2d_tensor(buf.out_new_cache_slots, device_.unwrap());
-      const auto context_hidden_ready_event =
-          prepare_stream_->record_event_or_sync();
-      CHECK(compute_stream_->wait_event(context_hidden_ready_event))
-          << "failed to wait DFlash context hidden ready event";
-      write_context_kv(
-          input, context_hidden, positions_device, new_cache_slots_device);
-    }
-  }
   embedding_cache_->write_target_context(embedding.embedding_ids,
                                          embedding.request_ids,
                                          val_output.next_tokens,

@@ -792,6 +792,14 @@ TEST(HFModelLoaderTest, DeepseekV41ModelArgsFromConfig) {
   EXPECT_EQ(args.kv_source_layer_ids(), std::vector<int32_t>({2, 4}));
   EXPECT_EQ(args.n_layers(), 6);
   EXPECT_EQ(args.num_nextn_predict_layers(), 2);
+#if defined(USE_NPU)
+  EXPECT_TRUE(args.enable_swa_bounded_replay());
+  const auto adapt = build_draft_model_args_adapter(/*algorithm=*/"dspark",
+                                                    /*model_impl=*/"python");
+  adapt(args, reader);
+  EXPECT_EQ(args.model_type(), kDeepseekV41DSparkModelType);
+  EXPECT_FALSE(args.enable_swa_bounded_replay());
+#endif
 }
 
 TEST(HFModelLoaderDeathTest, DeepseekV41RejectsMismatchedSwaWindow) {

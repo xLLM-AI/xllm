@@ -27,7 +27,6 @@ limitations under the License.
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_output.h"
@@ -255,8 +254,6 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   visit_properties(model_args, model_visitor);
   model_config.attr(/*key=*/"pop")(/*key=*/"max_concurrent_prefills_per_dp");
   model_config["dtype"] = options_.dtype().toScalarType();
-  model_config["enable_swa_bounded_replay"] =
-      KVCacheConfig::get_instance().uses_swa_bounded_replay(model_type);
   model_config["model_path"] = context.get_model_path();
   model_config["num_decode_tokens_per_req"] =
       context.num_decode_tokens_per_req();
@@ -295,6 +292,10 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
       flash_comm1_options.enable_mmrs_fusion;
   constructor_config["mmrs_comm_mode"] = flash_comm1_options.mmrs_comm_mode;
   constructor_config["enable_fused_mc2"] = kernel_config.enable_fused_mc2() > 0;
+  if (model_type == kDeepseekV41DSparkModelType) {
+    constructor_config["enable_graph"] =
+        ExecutionConfig::get_instance().enable_graph();
+  }
   if (is_v41 && kernel_config.enable_fused_mc2() == 1 &&
       parallel_args.mc2_group_ != nullptr) {
     constructor_config["v41_mc2_comm_name"] =
@@ -447,16 +448,16 @@ DFlash2CandidateOutput PyCausalLM::dflash2_candidates(
   return candidates;
 }
 
-torch::Tensor PyCausalLM::dspark_greedy_proposal(
+torch::Tensor PyCausalLM::try_sample_markov_tokens(
     const torch::Tensor& logits,
     const torch::Tensor& anchor_token_ids) {
   torch::NoGradGuard no_grad;
   py::gil_scoped_acquire gil;
-  if (!py::hasattr(py_model_, "dspark_greedy_proposal")) {
+  auto sampler = py_model_.attr("markov_sampler");
+  if (sampler.is_none()) {
     return {};
   }
-  auto output =
-      py_model_.attr("dspark_greedy_proposal")(logits, anchor_token_ids);
+  auto output = sampler(logits, anchor_token_ids);
   return output.is_none() ? torch::Tensor() : output.cast<torch::Tensor>();
 }
 

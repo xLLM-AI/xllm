@@ -39,11 +39,7 @@ const CachePartitionId& KVCacheState::writable_partition_id(BlockType type) {
 
 void KVCacheState::bind_partition(const CachePartitionId& id,
                                   CacheRetention retention,
-                                  std::optional<BlockType> legacy_type,
-                                  bool request_local_window) {
-  if (request_local_window) {
-    request_local_window_partition_id_ = id;
-  }
+                                  std::optional<BlockType> legacy_type) {
   if (legacy_type.has_value()) {
     const CachePartitionId previous = partition_id(*legacy_type);
     if (!(previous == id)) {
@@ -404,10 +400,14 @@ size_t KVCacheState::current_max_tokens_capacity() const {
   return capacity;
 }
 
-Slice<Block> KVCacheState::request_local_window_blocks() const {
-  return request_local_window_partition_id_
-             ? blocks(*request_local_window_partition_id_)
-             : Slice<Block>();
+Slice<Block> KVCacheState::secondary_window_blocks() const {
+  const auto& primary = partition_id(BlockType::SWA);
+  for (const auto& [id, retention] : retentions_) {
+    if (retention == CacheRetention::WINDOW && id != primary) {
+      return blocks(id);
+    }
+  }
+  return {};
 }
 
 bool KVCacheState::has_multi_block_export() const {
@@ -493,7 +493,6 @@ void KVCacheState::reset() {
   block_sizes_.clear();
   exact_shared_tokens_.reset();
   swa_replay_start_.reset();
-  request_local_window_partition_id_.reset();
 }
 
 Slice<Block> KVCacheState::blocks(BlockType type) const {

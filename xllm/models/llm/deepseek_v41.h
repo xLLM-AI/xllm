@@ -32,6 +32,8 @@ namespace xllm {
 
 inline void process_deepseek_v41_args(ModelArgs* args) {
   SET_ARG(n_activated_experts, args->num_experts_per_tok());
+  SET_ARG(enable_swa_bounded_replay,
+          KVCacheConfig::get_instance().enable_swa_bounded_replay());
 
   auto& kv_sources = args->kv_source_layer_ids();
   std::sort(kv_sources.begin(), kv_sources.end());

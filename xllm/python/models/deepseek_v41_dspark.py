@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import partialmethod
 from typing import Any, Sequence
 
 import torch
@@ -28,6 +29,7 @@ from xllm.python.attention.backend import LayerCacheInput, normalize_layer_cache
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.linear import ColumnParallelLinear
 from xllm.python.model_executor.forward_context import LayerSynchronizer
+from xllm.python.model_executor.runners.dspark_markov import DSparkMarkovSampler
 from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v41 import (
@@ -89,18 +91,6 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
     def context_projection_weight(self) -> torch.Tensor:
         return self.main_proj.weight
 
-    def write_decode_context_kv(
-        self,
-        target_hidden: torch.Tensor,
-        positions: torch.Tensor,
-        cache_slots: torch.Tensor,
-        kv_caches: list[LayerCacheInput],
-        layer_synchronizer: LayerSynchronizer | None,
-    ) -> torch.Tensor | None:
-        return self.write_context_kv(
-            target_hidden, positions, cache_slots, kv_caches, layer_synchronizer, graph_mode=True
-        )
-
     def pack_context_wkv(self) -> None:
         projections = [layer.self_attn.kv_proj for layer in self.layers]
         if len(projections) <= 1 or not all(isinstance(proj, nn.Linear) for proj in projections):
@@ -158,13 +148,8 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 return None
         return projected
 
-
-@dataclass
-class _MarkovGraph:
-    graph: torch.npu.NPUGraph
-    logits: torch.Tensor
-    anchors: torch.Tensor
-    proposal: torch.Tensor
+    # Decode uses fixed-width slots, including -1 padding, even on an eager step.
+    write_decode_context_kv = partialmethod(write_context_kv, graph_mode=True)
 
 
 class DeepseekV41DSparkForCausalLM(DeepseekV41ForCausalLM, DSparkForCausalLMBase):
@@ -183,71 +168,13 @@ class DeepseekV41DSparkForCausalLM(DeepseekV41ForCausalLM, DSparkForCausalLMBase
         )
         self.cfg = cfg
         self.quant_mode = V41_QUANT_ASCEND
-        self._use_markov_graph = device.type == "npu" and torch.npu.get_device_name(device).startswith("Ascend910_93")
-        self._markov_graphs: dict[tuple[int, int], _MarkovGraph] = {}
-        if self._use_markov_graph and config.get("enable_graph"):
-            from xllm_kernel.ops.speculative.dspark_markov import prepare_greedy_markov_argmax
-
-            prepare_greedy_markov_argmax()
+        self.markov_sampler = (
+            DSparkMarkovSampler.for_device(self.markov_head, device) if config.get("enable_graph") else None
+        )
         self.model = DeepseekV41DSparkModel(cfg, device, config)
         self.lm_head = ColumnParallelLinear(
             cfg.hidden_size, cfg.vocab_size // cfg.tp_size, cfg.tp_size, gather_output=True, dtype=dtype, device=device
         )
-
-    def _greedy_markov_tokens(self, logits: torch.Tensor, previous: torch.Tensor) -> torch.Tensor:
-        from xllm_kernel.ops.speculative.dspark_markov import PARTIAL_RECORD_SIZE, VOCAB_TILE, greedy_markov_argmax
-
-        rows, steps, vocab = logits.shape
-        parts = (vocab + VOCAB_TILE - 1) // VOCAB_TILE
-        workspace = logits.new_empty((rows, parts, PARTIAL_RECORD_SIZE), dtype=torch.float32)
-        tokens = previous.new_empty((rows, steps))
-        for step, scores in enumerate(logits.unbind(1)):
-            bias = self.dspark_markov_bias(previous)
-            previous = greedy_markov_argmax(scores, bias, workspace, tokens[:, step])
-        return tokens
-
-    @torch.inference_mode()
-    def dspark_greedy_proposal(self, logits: torch.Tensor, anchors: torch.Tensor) -> torch.Tensor | None:
-        from xllm_kernel.ops.speculative.dspark_markov import MAX_PARTS, VOCAB_TILE
-
-        rows, steps, vocab = logits.shape
-        if (
-            not self._use_markov_graph
-            or not 0 < rows <= 64
-            or not 0 < vocab <= MAX_PARTS * VOCAB_TILE
-            or logits.dtype != torch.bfloat16
-        ):
-            return None
-        bucket = 1 << (rows - 1).bit_length()
-        key = (bucket, steps)
-        entry = self._markov_graphs.get(key)
-        if entry is None:
-            try:
-                from xllm_runtime import DeviceCaptureLock
-            except ImportError:
-                return None
-
-            # This graph only uses the embedded draft's replicated Markov weights.
-            # Keep its buffers in a separate pool from the model's forward graphs.
-            with DeviceCaptureLock(device_index=logits.device.index):
-                caller = torch.npu.current_stream(logits.device)
-                stream = torch.npu.Stream(device=logits.device)
-                stream.wait_stream(caller)
-                graph = torch.npu.NPUGraph()
-                with torch.npu.stream(stream):
-                    static_logits = logits.new_zeros((bucket, steps, vocab))
-                    static_anchors = anchors.new_zeros(bucket)
-                    self._greedy_markov_tokens(static_logits, static_anchors)
-                    stream.synchronize()
-                    with torch.npu.graph(graph, stream=stream):
-                        proposal = self._greedy_markov_tokens(static_logits, static_anchors)
-                caller.wait_stream(stream)
-            entry = _MarkovGraph(graph, static_logits, static_anchors, proposal)
-            self._markov_graphs[key] = entry
-        entry.logits[:rows].copy_(logits)
-        entry.anchors[:rows].copy_(anchors)
-        entry.graph.replay()
-        return entry.proposal[:rows]
 
     def rotate_context_projection(self, target: PyModelBase) -> None:
         """The embedded mtp.0.main_proj already consumes the checkpoint's target residuals."""

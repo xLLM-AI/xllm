@@ -80,7 +80,7 @@ from xllm.python.models.deepseek_v41_engram import (
 )
 
 if TYPE_CHECKING:
-    from xllm.python.attention.csa2_attention import Csa2LayerContext
+    from xllm.python.attention.csa2_attention import Csa2LayerContext, _DecoderSwaReplayPlan
 
 
 CSA2_MODE_SWA = "swa"
@@ -1147,6 +1147,14 @@ class _DecoderReplayMetadata:
         return getattr(self.source, name)
 
 
+@dataclass(slots=True)
+class _DecoderReplay:
+    plan: _DecoderSwaReplayPlan
+    metadata: _DecoderReplayMetadata
+    token_indices: torch.Tensor | None
+    dummy: bool
+
+
 class DeepseekV41Model(nn.Module):
     def __init__(
         self,
@@ -1170,8 +1178,7 @@ class DeepseekV41Model(nn.Module):
         )
         self._decode_tp_collectives: DecodeTpCollectives | None = None
         self.decoder_replay_cut = cfg.n_layers
-        self._decoder_swa_replay_logged = False
-        self._decoder_swa_skip_logged = False
+        self._logged_decoder_paths: set[str] = set()
         if config and config.get("enable_swa_bounded_replay") and cfg.kv_source_layer_ids:
             last_source = max(cfg.kv_source_layer_ids)
             last_engram = max(cfg.engram_layer_ids, default=-1)
@@ -1348,6 +1355,96 @@ class DeepseekV41Model(nn.Module):
         # The input factory sends the same replay plan to every DP rank.
         return bool(getattr(metadata, "decoder_replay_dp_token_counts", ()))
 
+    def _prepare_engram(
+        self,
+        backend: Any,
+        metadata: Any,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        replay_history: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, dict[int, tuple[torch.Tensor, torch.npu.Event]]]:
+        if self.engram_hash is None:
+            return None, None, {}
+        prefetched_engram: dict[int, tuple[torch.Tensor, torch.npu.Event]] = {}
+        prefetch_stream = self._engram_prefetch_stream
+        engram_hashes, engram_mask = self._compute_engram_hashes(
+            self.engram_hash, backend, metadata, input_ids, positions, replay_history
+        )
+        lookup_hashes = engram_hashes
+        dp_scatter = None
+        if self.engram_storage == ENGRAM_STORAGE_INT8 and self.cfg.dp_size > 1 and not self.engram_host_offload:
+            if lookup_hashes is None:
+                # Join the DP lookup even when this rank has no Engram
+                # history. Dead IDs select no rows and leave gating off.
+                layout = self.engram_hash.layout
+                lookup_hashes = input_ids.new_full(
+                    (input_ids.numel(), len(layout.layer_ids), layout.n_hash_cols),
+                    ENGRAM_DEAD_ID,
+                    dtype=torch.int32,
+                )
+            lookup_hashes, dp_scatter = dp_gather_tokens(lookup_hashes, self.cfg.dp_size, self.cfg.dp_rank)
+        if lookup_hashes is not None and prefetch_stream is not None:
+            prefetch_stream.wait_for_current()
+            with prefetch_stream.activate():
+                stream = torch.npu.current_stream(input_ids.device)
+                lookup_hashes.record_stream(stream)
+                for layer_id in self.cfg.engram_layer_ids:
+                    engram = self.layers[layer_id].engram
+                    rows = engram.embed_tokens.lookup(
+                        lookup_hashes[:, engram.layer_hash_index], tp_gather=self._engram_tp_gather
+                    )
+                    ready = torch.npu.Event()
+                    ready.record(stream)
+                    prefetched_engram[layer_id] = (rows, ready)
+        elif lookup_hashes is not None:
+            for layer in self.layers:
+                engram = getattr(layer, "engram", None)
+                if engram is not None:
+                    engram.prepare_embeddings(lookup_hashes[:, engram.layer_hash_index], dp_scatter)
+        return engram_hashes, engram_mask, prefetched_engram
+
+    def _prepare_decoder_replay(self, backend: Any, metadata: Any, input_ids: torch.Tensor) -> _DecoderReplay | None:
+        dsa = metadata.dsa_metadata
+        lengths, floors, dp_counts = self._decoder_replay_lengths(metadata)
+        if not any(dp_counts):
+            return None
+
+        dummy = not any(lengths)
+        if dummy:
+            # Join the other ranks' MoE collectives without committing a token.
+            lengths[0] = 1
+            floors[0] = dsa.seq_lens_kv_host[0] - 1
+        indices = None
+        if dummy or sum(lengths) != input_ids.size(0):
+            tokens = []
+            end = 0
+            for original_len, length in zip(dsa.seq_lens_q_host, lengths, strict=True):
+                end += original_len
+                tokens.extend(range(end - length, end))
+            indices = input_ids.new_tensor(tokens, dtype=torch.int64)
+        plan = backend.prepare_decoder_swa_replay(dsa, lengths, indices, floors, dummy=dummy)
+        tail_metadata = _DecoderReplayMetadata(
+            metadata, plan.metadata, [max(count, 1) for count in dp_counts], dp_counts
+        )
+        if indices is not None and indices.numel() == input_ids.size(0):
+            indices = None
+        return _DecoderReplay(plan, tail_metadata, indices, dummy)
+
+    def _log_decoder_replay(self, full_tokens: int, tail_tokens: int) -> None:
+        path = "replay" if tail_tokens else "skip"
+        if self.cfg.tp_rank != 0 or path in self._logged_decoder_paths:
+            return
+        logger.info(
+            "DeepSeek-V4.1 decoder SWA replay: dp_rank=%d, first_tail_layer=%d, "
+            "full_rows=%d, tail_rows=%d, cut_layer_kv_rows=%d",
+            self.cfg.dp_rank,
+            self.decoder_replay_cut,
+            full_tokens,
+            tail_tokens,
+            full_tokens,
+        )
+        self._logged_decoder_paths.add(path)
+
     def forward(
         self, input_ids: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
@@ -1385,84 +1482,15 @@ class DeepseekV41Model(nn.Module):
                 if history_ids:
                     replay_history = input_ids.new_tensor(history_ids).view(len(replay_starts), -1)
 
-        engram_hashes: torch.Tensor | None = None
-        engram_mask: torch.Tensor | None = None
-        prefetched_engram: dict[int, tuple[torch.Tensor, torch.npu.Event]] = {}
-        prefetch_stream = self._engram_prefetch_stream
-        if self.engram_hash is not None:
-            engram_hashes, engram_mask = self._compute_engram_hashes(
-                self.engram_hash, backend, metadata, input_ids, positions, replay_history
-            )
-            lookup_hashes = engram_hashes
-            dp_scatter = None
-            if self.engram_storage == ENGRAM_STORAGE_INT8 and self.cfg.dp_size > 1 and not self.engram_host_offload:
-                if lookup_hashes is None:
-                    # Join the DP lookup even when this rank has no Engram
-                    # history. Dead IDs select no rows and leave gating off.
-                    layout = self.engram_hash.layout
-                    lookup_hashes = input_ids.new_full(
-                        (input_ids.numel(), len(layout.layer_ids), layout.n_hash_cols),
-                        ENGRAM_DEAD_ID,
-                        dtype=torch.int32,
-                    )
-                lookup_hashes, dp_scatter = dp_gather_tokens(lookup_hashes, self.cfg.dp_size, self.cfg.dp_rank)
-            if lookup_hashes is not None and prefetch_stream is not None:
-                prefetch_stream.wait_for_current()
-                with prefetch_stream.activate():
-                    stream = torch.npu.current_stream(input_ids.device)
-                    lookup_hashes.record_stream(stream)
-                    for layer_id in self.cfg.engram_layer_ids:
-                        engram = self.layers[layer_id].engram
-                        rows = engram.embed_tokens.lookup(
-                            lookup_hashes[:, engram.layer_hash_index], tp_gather=self._engram_tp_gather
-                        )
-                        ready = torch.npu.Event()
-                        ready.record(stream)
-                        prefetched_engram[layer_id] = (rows, ready)
-            elif lookup_hashes is not None:
-                for layer in self.layers:
-                    engram = getattr(layer, "engram", None)
-                    if engram is not None:
-                        engram.prepare_embeddings(lookup_hashes[:, engram.layer_hash_index], dp_scatter)
-
+        engram_hashes, engram_mask, prefetched_engram = self._prepare_engram(
+            backend, metadata, input_ids, positions, replay_history
+        )
         hidden = hidden.unsqueeze(1).expand(-1, self.cfg.hc_mult, -1).contiguous()
         pre_mix = DeepseekV41HyperConnection.make_identity_pre_mix(hidden, self.cfg.hc_mult)
         replay = self._decoder_replay_enabled(metadata, graph_mode or context.acl_graph is not None)
         num_query_tokens = hidden.size(0)
-        tail_token_indices = None
-        skip_decoder = False
-        needs_compaction = False
-        dummy_decoder = False
-        replay_plan = None
-        tail_metadata = None
-        if replay:
-            dsa = metadata.dsa_metadata
-            lengths, floors, dp_counts = self._decoder_replay_lengths(metadata)
-            skip_decoder = not any(dp_counts)
-            needs_compaction = sum(lengths) != num_query_tokens
-            if not skip_decoder:
-                dummy_decoder = not any(lengths)
-                if dummy_decoder:
-                    # MoE collectives still require participation from
-                    # shards without real decoder queries.
-                    lengths[0] = 1
-                    floors[0] = dsa.seq_lens_kv_host[0] - 1
-                replay_token_indices = None
-                if needs_compaction:
-                    token_indices = []
-                    end = 0
-                    for original_len, length in zip(dsa.seq_lens_q_host, lengths, strict=True):
-                        end += original_len
-                        token_indices.extend(range(end - length, end))
-                    replay_token_indices = input_ids.new_tensor(token_indices, dtype=torch.int64)
-                    if replay_token_indices.numel() != num_query_tokens:
-                        tail_token_indices = replay_token_indices
-                replay_plan = backend.prepare_decoder_swa_replay(
-                    dsa, lengths, replay_token_indices, floors, dummy=dummy_decoder
-                )
-                tail_metadata = _DecoderReplayMetadata(
-                    metadata, replay_plan.metadata, [max(count, 1) for count in dp_counts], dp_counts
-                )
+        tail = self._prepare_decoder_replay(backend, metadata, input_ids) if replay else None
+        tail_token_indices = tail.token_indices if tail is not None else None
 
         with ExitStack() as stack:
             for layer_id, layer in enumerate(self.layers):
@@ -1470,19 +1498,10 @@ class DeepseekV41Model(nn.Module):
                     self.compress_rotary.cos_sin_cache if layer.mode.is_csa2 else self.rotary.cos_sin_cache
                 )
                 if replay and layer_id == self.decoder_replay_cut:
-                    if skip_decoder or needs_compaction:
+                    if tail is None or tail.dummy or tail_token_indices is not None:
                         layer.prepare_decoder_replay_kv(hidden, pre_mix, positions, layer_cos_sin_cache)
-                    if skip_decoder:
-                        if self.cfg.tp_rank == 0 and not self._decoder_swa_skip_logged:
-                            logger.info(
-                                "DeepSeek-V4.1 decoder SWA replay: dp_rank=%d, first_tail_layer=%d, "
-                                "full_rows=%d, tail_rows=0, cut_layer_kv_rows=%d",
-                                self.cfg.dp_rank,
-                                layer_id,
-                                num_query_tokens,
-                                num_query_tokens,
-                            )
-                            self._decoder_swa_skip_logged = True
+                    if tail is None:
+                        self._log_decoder_replay(num_query_tokens, 0)
                         output = hidden.new_zeros((num_query_tokens, self.cfg.hidden_size))
                         return self.aux_hidden_capture.finalize(
                             output, None if aux_hidden is None else aux_hidden.zero_()
@@ -1494,35 +1513,26 @@ class DeepseekV41Model(nn.Module):
                         input_ids = input_ids.index_select(0, tail_token_indices)
                         if aux_hidden is not None:
                             aux_hidden = aux_hidden.index_select(0, tail_token_indices)
-                    stack.enter_context(backend.decoder_swa_replay(replay_plan))
+                    stack.enter_context(backend.decoder_swa_replay(tail.plan))
                     stack.enter_context(
-                        forward_context(replace(context, metadata=tail_metadata, layer_shared_cache={}))
+                        forward_context(replace(context, metadata=tail.metadata, layer_shared_cache={}))
                     )
-                    if self.cfg.tp_rank == 0 and not dummy_decoder and not self._decoder_swa_replay_logged:
-                        logger.info(
-                            "DeepSeek-V4.1 decoder SWA replay: dp_rank=%d, first_tail_layer=%d, "
-                            "full_rows=%d, tail_rows=%d, cut_layer_kv_rows=%d",
-                            self.cfg.dp_rank,
-                            layer_id,
-                            num_query_tokens,
-                            hidden.size(0),
-                            num_query_tokens,
-                        )
-                        self._decoder_swa_replay_logged = True
+                    if not tail.dummy:
+                        self._log_decoder_replay(num_query_tokens, hidden.size(0))
                 # V4.1 checkpoint IDs select the residual entering the layer.
                 self.aux_hidden_capture.capture_layer(layer_id, hidden, None, aux_hidden)
                 layer_args = (hidden, positions, layer_cos_sin_cache, input_ids, pre_mix, engram_hashes, engram_mask)
                 if layer_id in prefetched_engram:
                     engram_rows, ready = prefetched_engram[layer_id]
                     torch.npu.current_stream(input_ids.device).wait_event(ready)
-                    prefetch_stream.record_on_current(engram_rows)
+                    self._engram_prefetch_stream.record_on_current(engram_rows)
                     hidden, pre_mix = layer(*layer_args, engram_rows=engram_rows)
                 else:
                     hidden, pre_mix = layer(*layer_args)
                 record_layer_event(layer_id)
             merged = self.layers[-1].hc.hc_pre(hidden, pre_mix)
             output = merged if self.cfg.model_type == "deepseek_v41_dspark" else self.norm(merged)
-        if dummy_decoder:
+        if tail is not None and tail.dummy:
             output = output.new_zeros((num_query_tokens, output.size(-1)))
             if aux_hidden is not None:
                 aux_hidden = aux_hidden.new_zeros((num_query_tokens, aux_hidden.size(-1)))

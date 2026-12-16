@@ -155,6 +155,7 @@ void adapt_dspark_args(ModelArgs& args,
     args.n_layers(num_draft_layers);
     args.n_hash_layers(0);
     args.compress_ratios(std::vector<int32_t>(num_draft_layers, 0));
+    args.enable_swa_bounded_replay(false);
     args.model_type(std::string(kDeepseekV41DSparkModelType));
     return;
   }

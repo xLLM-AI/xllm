@@ -51,6 +51,7 @@ from xllm.python.model_executor import executor as executor_module
 from xllm.python.model_executor.executor import ModelExecutor
 from xllm.python.model_executor.forward_context import AclGraphCaptureContext, ForwardContext, forward_context
 from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
+from xllm.python.model_executor.runners.dspark_markov import DSparkMarkovSampler
 from xllm.python.models import deepseek_v41 as dq
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v41 import (
@@ -79,6 +80,7 @@ from xllm.python.models.deepseek_v41_engram import (
     load_quarot_gate_unrotate,
     normalize_token_text,
 )
+from xllm.python.models.dspark import DSparkMarkovHead
 from xllm.python.platform import current_platform
 
 if TYPE_CHECKING:
@@ -204,6 +206,31 @@ def _engram_tokenizer(tmp_path_factory: pytest.TempPathFactory) -> None:
     Tokenizer(models.WordLevel(vocab)).save(str(model_path / "tokenizer.json"))
     for config in (_DSV41_TINY_CONFIG, _DSV41_FORWARD_CONFIG):
         config["model_path"] = str(model_path)
+
+
+@npu_only
+@torch.inference_mode()
+def test_dspark_markov_graph_refreshes_anchors_and_logits() -> None:
+    device = torch.device("npu:0")
+    head = DSparkMarkovHead(8192, 8192, 16, torch.bfloat16, device)
+    sampler = DSparkMarkovSampler.for_device(head, device)
+    if sampler is None:
+        pytest.skip("requires Ascend A3")
+
+    # The two anchor embeddings have opposite signs and select the other token.
+    # Each winner reverses the sign for the next step.
+    head.markov_w1.weight.zero_()
+    head.markov_w1.weight[1, 0] = 1
+    head.markov_w1.weight[4097, 0] = -1
+    head.markov_w2.weight.zero_()
+    head.markov_w2.weight[1, 0] = -1
+    head.markov_w2.weight[4097, 0] = 1
+    for anchors in ([1, 4097, 1], [4097, 1, 4097, 1]):
+        logits = torch.zeros(len(anchors), 5, 8192, dtype=torch.bfloat16, device=device)
+        logits[:, -1, len(anchors)] = 2
+        tokens = sampler(logits, torch.tensor(anchors, device=device))
+        assert tokens is not None
+        assert tokens.tolist() == [[4098 - a, a, 4098 - a, a, len(anchors)] for a in anchors]
 
 
 @npu_only

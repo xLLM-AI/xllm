@@ -1510,14 +1510,14 @@ TEST(CompositeBlockManagerTest, RestoredPrefixKeepsDecoderWindowRequestLocal) {
 
   // The private table skips restored history and starts allocating at token
   // 512.
-  const auto decoder = b.kv_state().request_local_window_blocks();
+  const auto decoder = b.kv_state().secondary_window_blocks();
   ASSERT_EQ(decoder.size(), 5u);
   for (size_t i = 0; i < 4; ++i) {
     EXPECT_FALSE(decoder[i].is_valid());
   }
   ASSERT_TRUE(decoder[4].is_valid());
   const int32_t b_page = decoder[4].id();
-  for (const Block& block : a.kv_state().request_local_window_blocks()) {
+  for (const Block& block : a.kv_state().secondary_window_blocks()) {
     EXPECT_NE(block.id(), b_page);
   }
   const BlockManager* decoder_pool = decoder[4].manager();
