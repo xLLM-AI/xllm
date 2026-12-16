@@ -37,6 +37,7 @@ _EXPORTS = {
     "activation": ("silu_and_mul", "clipped_swiglu", "fused_sigmoid_mul"),
     "attention": (
         "update_decode_graph_metadata",
+        "packed_infer_attention",
         "vision_fusion_attention",
     ),
     "causal_conv1d": (
