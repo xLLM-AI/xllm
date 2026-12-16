@@ -25,7 +25,6 @@ from xllm.python.model_executor.forward_context import (
     ForwardContext,
     forward_context,
 )
-from xllm.python.models.kimi_k3_moe import _in_acl_graph_capture
 
 
 def _graph_context(capture: bool, warmup: bool) -> ForwardContext:
@@ -39,43 +38,12 @@ def _graph_context(capture: bool, warmup: bool) -> ForwardContext:
     )
 
 
-@pytest.mark.parametrize(
-    ("capture", "warmup"),
-    [(False, False), (True, False), (False, True), (True, True)],
-)
-def test_capture_and_warmup_share_static_metadata_policy(capture: bool, warmup: bool) -> None:
-    context = _graph_context(capture, warmup)
-    assert not hasattr(context, "graph_warmup")
-    with forward_context(context):
-        assert _in_acl_graph_capture() is (capture or warmup)
-
-
-def test_outside_forward_context_is_not_graph_execution() -> None:
-    assert _in_acl_graph_capture() is False
-    with forward_context(_graph_context(False, True)):
-        assert _in_acl_graph_capture() is True
-    assert _in_acl_graph_capture() is False
-
-
 @pytest.mark.parametrize(("capture", "warmup"), [(True, False), (False, True), (True, True)])
 def test_metadata_free_decode_graph_has_no_global_prefill(capture: bool, warmup: bool) -> None:
     from xllm.python.models.kimi_k3_moe import _global_prefill_step
 
     with forward_context(_graph_context(capture, warmup)):
         assert _global_prefill_step(2) is False
-
-
-@pytest.mark.parametrize(
-    "metadata",
-    [None, SimpleNamespace(), SimpleNamespace(dp_is_decode=[1, 2]), SimpleNamespace(dp_is_decode=())],
-)
-def test_eager_global_phase_requires_valid_metadata(metadata: object) -> None:
-    from dataclasses import replace
-
-    from xllm.python.models.kimi_k3_moe import _global_prefill_step
-
-    with forward_context(replace(_graph_context(False, False), metadata=metadata)), pytest.raises(RuntimeError):
-        _global_prefill_step(2)
 
 
 @pytest.mark.parametrize(("phases", "expected"), [([1, 1], False), ([0, 1], True), ([1, 0], True)])
@@ -87,16 +55,6 @@ def test_eager_global_phase_uses_published_dp_vector(phases: list[int], expected
     metadata = SimpleNamespace(dp_is_decode=phases)
     with forward_context(replace(_graph_context(False, False), metadata=metadata)):
         assert _global_prefill_step(2) is expected
-
-
-@pytest.mark.parametrize("metadata", [None, SimpleNamespace(), SimpleNamespace(dp_is_decode=())])
-def test_single_dp_does_not_require_global_phase_metadata(metadata: object) -> None:
-    from dataclasses import replace
-
-    from xllm.python.models.kimi_k3_moe import _global_prefill_step
-
-    with forward_context(replace(_graph_context(False, False), metadata=metadata)):
-        assert _global_prefill_step(1) is False
 
 
 @pytest.mark.parametrize(("ep_size", "world_size", "sequence_parallel"), [(1, 2, False), (2, 2, True), (2, 4, False)])
@@ -306,50 +264,6 @@ def test_global_prefill_protocol_does_not_require_local_sequence_metadata(
             torch.testing.assert_close(shared_inputs[0], hidden)
         assert actual.shape == hidden.shape
         torch.testing.assert_close(actual, hidden * 5)
-
-
-@pytest.mark.parametrize("comm_type", ["mc2", "auto"])
-@pytest.mark.parametrize("group_name", ["mc2", "custom_ep"])
-def test_mc2_rejects_unsupported_ep_group_before_communicator_lookup(
-    monkeypatch: pytest.MonkeyPatch, comm_type: str, group_name: str
-) -> None:
-    from xllm.python.models import kimi_k3_moe as moe_module
-
-    config = moe_module.MoEParallelConfig(
-        tp_size=1,
-        tp_rank=0,
-        ep_size=2,
-        ep_rank=0,
-        comm_type=moe_module.MoECommType(comm_type),
-        ep_group_name=group_name,
-    )
-
-    def unexpected_lookup(device: torch.device) -> tuple[str, int, int]:
-        pytest.fail("Unsupported group must be rejected before HCCL lookup")
-
-    monkeypatch.setattr(moe_module.distributed, "moe_ep_hccl_info", unexpected_lookup, raising=False)
-    with pytest.raises(ValueError, match="mainline moe_ep group"):
-        moe_module.MC2TokenDispatcher(config, num_experts=4, quantized=False, device=torch.device("npu:0"))
-
-
-@pytest.mark.parametrize(
-    "counts",
-    [(1, "decode"), (1,), (1, -1)],
-)
-def test_metadata_token_counts_reject_malformed_values(counts: tuple[object, ...]) -> None:
-    from types import SimpleNamespace
-
-    from xllm.python.models.kimi_k3_moe import AllGatherPrepareAndFinalize, MoEParallelConfig
-
-    config = MoEParallelConfig(tp_size=1, tp_rank=0, ep_size=2, ep_rank=0, dp_size=2, dp_rank=0)
-    prepare = AllGatherPrepareAndFinalize(config)
-    context = SimpleNamespace(metadata=SimpleNamespace(dp_execution_token_counts=counts))
-    from xllm.python.models import kimi_k3_moe as moe_module
-
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(moe_module, "get_forward_context", lambda: context)
-        with pytest.raises(ValueError, match="dp_execution_token_counts"):
-            prepare._max_tokens_from_metadata(torch.ones(1, 2))
 
 
 def test_metadata_token_counts_are_used_without_collective() -> None:

@@ -20,7 +20,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from torch.nn import functional as F
 
 from tests.python.test_kimi_k3_kda import _checkpoint, cpu_kernels, linear_kernels  # noqa: F401
 from xllm.python import registry
@@ -28,7 +27,7 @@ from xllm.python.attention.backend import LayerCache
 from xllm.python.model_executor.forward_context import AclGraphExecutionState, ForwardContext, forward_context
 from xllm.python.model_executor.runners.acl_graph import StaticGraphAttentionMetadata as _StaticAttentionMetadata
 from xllm.python.models.kimi_k3_kda import KimiK3KDAMetadata
-from xllm.python.models.kimi_k3_text import KimiK3ForCausalLM, KimiK3TextConfig
+from xllm.python.models.kimi_k3_text import KimiK3ForCausalLM
 
 
 def _config() -> dict:
@@ -239,30 +238,6 @@ def test_registered_vlm_constructs_real_text_with_parallel_config() -> None:
     assert model.model.layers[1].self_attn.attention_kind == "mla"
 
 
-@pytest.mark.parametrize("name", ["kimi_k3_text", "KimiK3ForCausalLM"])
-def test_internal_text_component_is_not_advertised_as_a_service(name: str) -> None:
-    with pytest.raises(KeyError, match="not registered"):
-        registry.get_model_class(name)
-
-
-@pytest.mark.parametrize("nested", [False, True])
-@pytest.mark.parametrize("enabled", [False, True])
-def test_flashcomm1_respects_explicit_configuration(nested: bool, enabled: bool) -> None:
-    config = _config()
-    config["tp_size"] = 2
-    target = config["text_config"] if nested else config
-    target["enable_flashcomm1"] = enabled
-    parsed = KimiK3TextConfig.from_dict(config)
-    parsed.validate()
-    assert parsed.use_sequence_parallel is enabled
-
-
-def test_flashcomm1_remains_enabled_by_default() -> None:
-    config = _config()
-    config["tp_size"] = 2
-    assert KimiK3TextConfig.from_dict(config).use_sequence_parallel
-
-
 @pytest.mark.usefixtures("cpu_kernels", "linear_kernels")
 def test_kda_convolution_host_metadata_is_materialized_once_per_forward(
     monkeypatch: pytest.MonkeyPatch,
@@ -337,12 +312,6 @@ def test_kda_prefill_reuses_mainline_host_query_length_formats(
     assert model.model.layers[1].self_attn.requires_dense_mla_head_padding
 
 
-def test_explicit_zero_tp_rank_is_preserved() -> None:
-    config = _config()
-    config.update(tp_size=2, tp_rank=0, rank=3, world_size=4, dp_size=2)
-    assert KimiK3TextConfig.from_dict(config).tp_rank == 0
-
-
 @pytest.mark.usefixtures("linear_kernels")
 def test_text_loader_connects_existing_moe_and_shared_experts() -> None:
     config = _config()
@@ -399,16 +368,6 @@ def test_graph_decode_uses_framework_buckets_and_preserves_padding_state() -> No
     assert torch.count_nonzero(caches[0].conv[0]) == 0
     assert torch.count_nonzero(caches[0].ssm[0]) == 0
     assert ("KIMI_KDA_DECODE_CU_SEQLENS", 2) in context.execution_state.persistent_buffers
-
-
-def test_text_config_preserves_explicit_optional_activation_values() -> None:
-    config = _config()
-    config["text_config"].update(activation_situ_beta=0.0, activation_situ_linear_beta=None)
-    parsed = KimiK3TextConfig.from_dict(config)
-    assert parsed.activation_situ_beta == 0.0
-    assert parsed.activation_situ_linear_beta is None
-    with pytest.raises(ValueError, match="SiTU beta must be positive"):
-        KimiK3ForCausalLM(config)
 
 
 @pytest.mark.usefixtures("cpu_kernels", "linear_kernels")

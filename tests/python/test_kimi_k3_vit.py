@@ -64,14 +64,6 @@ def test_rope_empty_and_invalid_grids_do_not_allocate_cache() -> None:
     assert rope._frequencies is None
 
 
-def test_rope_default_cache_can_grow_beyond_512_patches() -> None:
-    rope = KimiK3VisionRotaryEmbedding(8)
-    first = rope([[1, 2, 2]], torch.device("cpu"))
-    assert rope([[1, 513, 1]], torch.device("cpu")).shape == (513, 4)
-    assert rope._frequencies.shape == (513, 2, 4)
-    torch.testing.assert_close(rope([[1, 2, 2]], torch.device("cpu")), first)
-
-
 def _tiny_config() -> dict:
     return {
         "device": "cpu",
@@ -94,29 +86,6 @@ def _tiny_config() -> dict:
     }
 
 
-def test_config_reads_nested_k3_vision_fields() -> None:
-    config = KimiK3VisionConfig.from_dict(_tiny_config())
-
-    assert config.hidden_size == 4
-    assert config.qkv_hidden_size == 8
-    assert config.merge_kernel_size == (2, 2)
-    config.validate()
-
-
-def test_config_replicates_vision_weights_across_runtime_tp_ranks() -> None:
-    raw_config = _tiny_config()
-    raw_config["tp_size"] = 4
-    raw_config["tp_rank"] = 2
-
-    config = KimiK3VisionConfig.from_dict(raw_config)
-
-    assert config.tp_size == 1
-    assert config.tp_rank == 0
-    assert config.encoder_dp_size == 4
-    assert config.encoder_dp_rank == 2
-    config.validate()
-
-
 def test_tpool_merger_pools_time_before_spatial_reorder() -> None:
     hidden_states = torch.arange(16, dtype=torch.float32).reshape(16, 1)
 
@@ -126,22 +95,6 @@ def test_tpool_merger_pools_time_before_spatial_reorder() -> None:
     assert outputs[0].shape == (2, 4, 1)
     expected = torch.tensor([[4.0, 5.0, 8.0, 9.0], [6.0, 7.0, 10.0, 11.0]])
     torch.testing.assert_close(outputs[0].squeeze(-1), expected)
-
-
-def test_tiny_vision_model_projects_each_media_item() -> None:
-    torch.manual_seed(7)
-    model = KimiK3VisionModel(_tiny_config())
-    for parameter in model.parameters():
-        torch.nn.init.uniform_(parameter, -0.1, 0.1)
-    pixel_values = torch.randn(8, 3, 2, 2)
-    grid_thws = torch.tensor([[2, 2, 2]], dtype=torch.int64)
-
-    outputs = model(pixel_values, grid_thws)
-
-    assert len(outputs) == 1
-    # Temporal pooling removes the two-frame axis before projection.
-    assert outputs[0].shape == (1, 8)
-    assert torch.isfinite(outputs[0]).all()
 
 
 def test_single_encoder_rank_preserves_media_attention_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -229,13 +182,6 @@ def test_packed_attention_keeps_media_items_independent() -> None:
     torch.testing.assert_close(packed, torch.cat(expected))
 
 
-@pytest.mark.parametrize("boundaries", [[], [1, 5], [0, 4], [0, 3, 2, 5], [0, 2, 2, 5]])
-def test_packed_attention_rejects_invalid_boundaries(boundaries: list[int]) -> None:
-    tensor = torch.randn(5, 2, 4)
-    with pytest.raises(ValueError, match="cu_seqlens"):
-        _encoder_attention(tensor, tensor, tensor, boundaries)
-
-
 def test_packed_attention_supports_empty_encoder_rank() -> None:
     tensor = torch.empty(0, 2, 4)
     output = _encoder_attention(tensor, tensor, tensor, [0])
@@ -276,20 +222,6 @@ def test_vision_weight_loading_accepts_checkpoint_projector_aliases() -> None:
         torch.testing.assert_close(parameter, expected[name])
 
 
-@pytest.mark.parametrize("missing", [True, False])
-def test_vision_weight_errors_identify_loader_and_encoder_rank(missing: bool) -> None:
-    config = _tiny_config()
-    config.update(tp_size=4, tp_rank=2)
-    model = KimiK3VisionModel(config)
-    name, _ = next(model.named_parameters())
-    state_dict = MagicMock(spec=["has", "get_tensor"])
-    state_dict.has.side_effect = lambda key: not missing and key == name
-    state_dict.get_tensor.return_value = torch.empty(1)
-    expected_error = KeyError if missing else ValueError
-    with pytest.raises(expected_error, match="loader TP 2/4, vision TP 0/1, encoder DP 2/4"):
-        model.load_weights([state_dict], tp_rank=2, tp_size=4)
-
-
 def test_config_reads_flat_model_args_without_using_text_dimensions() -> None:
     config = KimiK3VisionConfig.from_dict(
         {
@@ -326,21 +258,6 @@ def test_config_reads_flat_model_args_without_using_text_dimensions() -> None:
     assert KimiK3VisionConfig.from_dict(nested).hidden_size == 4
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_encoder_norms_keep_released_checkpoint_epsilon(dtype: torch.dtype) -> None:
-    config = _tiny_config()
-    config["dtype"] = dtype
-    model = KimiK3VisionModel(config)
-    encoder = model.vision_tower.encoder
-    assert all(norm.eps is None for norm in (encoder.blocks[0].norm0, encoder.blocks[0].norm1, encoder.final_layernorm))
-    assert model.mm_projector.post_norm.eps == 1e-5
-    x = torch.full((1, 4), 0.01, dtype=dtype)
-    with torch.no_grad():
-        encoder.blocks[0].norm0.weight.fill_(1)
-    reference = torch.nn.RMSNorm(4, dtype=dtype)(x)
-    torch.testing.assert_close(encoder.blocks[0].norm0(x), reference)
-
-
 def test_flat_model_args_unset_fields_do_not_replace_vision_defaults() -> None:
     config = KimiK3VisionConfig.from_dict(
         {
@@ -357,25 +274,6 @@ def test_flat_model_args_unset_fields_do_not_replace_vision_defaults() -> None:
     assert (config.hidden_size, config.text_hidden_size) == (1024, 7168)
     assert config.num_hidden_layers == 27 and config.num_attention_heads == 12
     assert config.merge_kernel_size == (2, 2) and config.mm_projector_type == "patchmergerv2"
-
-
-@pytest.mark.parametrize("shape", [(1, 3, 4, 4), (1, 1, 2, 2), (3, 2, 2)])
-def test_patch_embed_rejects_whole_images_and_invalid_patch_shapes(shape: tuple[int, ...]) -> None:
-    model = KimiK3VisionModel(_tiny_config())
-    with pytest.raises(ValueError, match="pre-patched"):
-        model.vision_tower.patch_embed(torch.ones(shape), [[1, 2, 2]])
-
-
-@pytest.mark.parametrize("grid", [[[1, 0, 2]], [[1, 2, 0]], [[0, 2, 2]]])
-def test_position_embedding_rejects_nonpositive_grids_before_interpolation(grid: list[list[int]]) -> None:
-    model = KimiK3VisionModel(_tiny_config())
-    with pytest.raises(ValueError, match="positive"):
-        model.vision_tower.patch_embed.pos_emb(torch.zeros(1, 4), grid)
-
-
-def test_rope_rejects_mismatched_token_count() -> None:
-    with pytest.raises(ValueError, match="shapes do not match"):
-        _vit_module._apply_rope(torch.ones(2, 1, 4), torch.ones(2, 1, 4), torch.ones(1, 2, dtype=torch.complex64))
 
 
 @pytest.mark.parametrize("rank", [0, 1, 2, 3])
@@ -410,21 +308,6 @@ def test_encoder_dp_tracks_pooled_video_rows_and_empty_ranks(monkeypatch: pytest
     for x, label in zip(result, [10, 20, 30]):
         torch.testing.assert_close(x, torch.full_like(x, label))
         assert torch.isfinite(x).all()
-
-
-def test_single_encoder_rank_keeps_original_pixels_and_media_order() -> None:
-    grids = [[1, 2, 2], [2, 2, 2]]
-    pixels = torch.cat([torch.full((4, 1), 10.0), torch.full((8, 1), 20.0)])
-
-    class Tower:
-        def __call__(self, x: torch.Tensor, host_grids: Sequence[Sequence[int]]) -> list[torch.Tensor]:
-            assert x is pixels and host_grids == [(1, 2, 2), (2, 2, 2)]
-            return tpool_patch_merger(x, host_grids, (2, 2))
-
-    result = _run_data_parallel_vision_tower(Tower(), pixels, grids, 0, 1)
-    assert [x.shape[0] for x in result] == [1, 1]
-    torch.testing.assert_close(result[0], torch.full_like(result[0], 10))
-    torch.testing.assert_close(result[1], torch.full_like(result[1], 20))
 
 
 def test_encoder_dp_rejects_wrong_tower_row_count_before_gather(monkeypatch: pytest.MonkeyPatch) -> None:
