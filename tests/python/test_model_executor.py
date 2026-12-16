@@ -57,6 +57,7 @@ from xllm.python.model_executor.runners.decode_acl_graph import (  # noqa: E402
 )
 from xllm.python.model_executor.runners.decode_cuda_graph import DecodeCudaGraphRunner  # noqa: E402
 from xllm.python.model_executor.runners.eager import EagerRunner  # noqa: E402
+from xllm.python.models.minimax_m3 import MiniMaxM3Attention, MiniMaxM3Config
 from xllm.python.platform import PlatformEnum  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -96,6 +97,28 @@ class _MlaStubAttentionBackend(StubAttentionBackend):
     @property
     def is_mla(self) -> bool:
         return True
+
+
+def test_minimax_m3_dense_attention_dispatches_to_its_layer_cache() -> None:
+    class _LayerCacheBackend(StubAttentionBackend):
+        def execute(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer: Attention) -> torch.Tensor:
+            key = self._kv_caches[layer.layer_id].key
+            assert key is not None
+            return key
+
+    device = torch.device("cpu")
+    cfg = cast("MiniMaxM3Config", SimpleNamespace(hidden_size=16, rms_norm_eps=1e-6))
+    attention = MiniMaxM3Attention(cfg, tp_size=1, layer_id=1, device=device, sparse_attention=None)
+    caches = [LayerCache(key=torch.tensor([0.0]), value=None), LayerCache(key=torch.tensor([1.0]), value=None)]
+    backend = _LayerCacheBackend()
+    backend.bind_kv_caches(caches)
+    query = torch.empty((1, attention.q_size))
+    key_value = torch.empty((1, attention.kv_size))
+
+    with forward_context(ForwardContext(backend, device, MagicMock(), caches)):
+        result = attention.attn(query, key_value, key_value)
+
+    assert result is caches[1].key
 
 
 def _make_attention_layer(
