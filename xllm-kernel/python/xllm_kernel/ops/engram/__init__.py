@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
+from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
 from xllm_kernel.catalog import BackendModule, Operation
-from xllm_kernel.platform import PlatformEnum
+from xllm_kernel.platform import PlatformEnum, current_platform
 from xllm_kernel.registry import OpContract
 
 if TYPE_CHECKING:
@@ -35,6 +36,14 @@ TRITON_OPERATIONS = tuple(
 )
 (_PREPARE_UNIT_QUERY_HASH, _WRITE_UNIT_QUERY_HISTORY, _HASH_ROWS, _LOOKUP_INT8, _ENGRAM_GATE) = TRITON_OPERATIONS
 OPERATIONS = TRITON_OPERATIONS
+
+
+def has_a3_engram_gate() -> bool:
+    return (
+        current_platform.is_npu()
+        and find_spec("triton") is not None
+        and current_platform.get_ascend_soc_generation(resolve_ambiguous=True) == "a3"
+    )
 
 
 def prepare_unit_query_hash(
@@ -123,7 +132,7 @@ def engram_gate(
     projected: torch.Tensor,
     query_weight: torch.Tensor,
     key_weight: torch.Tensor,
-    mask: torch.Tensor,
+    mask: torch.Tensor | None,
     eps: float,
     clamp: float,
 ) -> torch.Tensor:

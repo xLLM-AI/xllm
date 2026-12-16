@@ -26,7 +26,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from tests.python._engram_reference import _tiny_engram_hash_state
+from tests.python._engram_reference import _engram_test_layout, _tiny_engram_hash_state
 from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python import distributed
 from xllm.python.attention import csa2_attention as csa2_attention_module
@@ -50,6 +50,7 @@ from xllm.python.attention.dsa_metadata import (
 from xllm.python.layers import moe_parallel
 from xllm.python.model_executor import executor as executor_module
 from xllm.python.model_executor.executor import ModelExecutor
+from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.models import deepseek_v41 as dq
 from xllm.python.models.deepseek_v41 import (
     CSA2_MODE_FULL,
@@ -1487,7 +1488,9 @@ def _quarot_gate_reference(
     keys = kv[:, : hc_mult * dim].view(num_tokens, hc_mult, dim).float()
     value = kv[:, hc_mult * dim :].float()
     h = hidden.float()
-    gate_hidden = h @ unrotate.to(torch.float32) if unrotate is not None else h
+    gate_hidden = h
+    if unrotate is not None:
+        gate_hidden = h @ torch.block_diag(*([unrotate.float()] * (dim // unrotate.size(0))))
     hidden_rms = torch.rsqrt(gate_hidden.square().mean(-1) + eng.eps)
     key_rms = torch.rsqrt(keys.square().mean(-1) + eng.eps)
     dot = (gate_hidden * eng.q_weight.float() * eng.k_weight.float() * keys).sum(-1)
@@ -1498,7 +1501,8 @@ def _quarot_gate_reference(
     return (h + gate.unsqueeze(-1) * value.unsqueeze(1)).to(hidden.dtype)
 
 
-def test_engram_gate_quarot_unrotation() -> None:
+@pytest.mark.parametrize("rotation_width", [48, 16])
+def test_engram_gate_quarot_unrotation(rotation_width: int) -> None:
     layout = EngramLayout(
         layer_ids=[1],
         num_embeddings=[290],
@@ -1511,7 +1515,7 @@ def test_engram_gate_quarot_unrotation() -> None:
     )
     dim, hc_mult = 48, 2
     g = torch.Generator().manual_seed(99)
-    q_orth = torch.linalg.qr(torch.randn(dim, dim, generator=g))[0]
+    q_orth = torch.linalg.qr(torch.randn(rotation_width, rotation_width, generator=g))[0]
 
     def make(gate_unrotate: torch.Tensor | None) -> Engram:
         eng = Engram(
@@ -1620,6 +1624,42 @@ def test_engram_gate_math_and_mask_passthrough() -> None:
     assert torch.allclose(out_masked[1], hidden_states[1], atol=1e-6)
 
     assert cfg.image_token_id == ENGRAM_IMAGE_SENTINEL_BASE_ID
+
+
+@npu_only
+@pytest.mark.parametrize(
+    "rotated,dim,dtype", [(True, 5120, torch.bfloat16), (False, 5120, torch.bfloat16), (False, 2064, torch.float16)]
+)
+@torch.inference_mode()
+def test_engram_a3_prefill_gate_matches_eager_decode(rotated: bool, dim: int, dtype: torch.dtype) -> None:
+    from xllm_kernel.ops import engram
+
+    if not engram.has_a3_engram_gate():
+        pytest.skip("requires Ascend A3 and Triton")
+    device = _active_device()
+    layout = _engram_test_layout()
+    tokens, heads = 7, 4
+    rotation = -torch.eye(32, dtype=torch.float32, device=device) if rotated else None
+    gate = Engram(layout, 0, dim, heads, 1e-6, 1, 0, dtype, device, gate_unrotate=rotation)
+    gate.q_weight.normal_(0, 0.1)
+    gate.k_weight.normal_(0, 0.1)
+    gate._staged_rows = torch.randn(tokens, layout.n_hash_cols, layout.head_dim, dtype=dtype, device=device)
+    hidden = torch.randn(tokens, heads, dim + 16, dtype=dtype, device=device)[..., :dim]
+    ids = torch.zeros(tokens, layout.n_hash_cols, dtype=torch.int64, device=device)
+    mask = (torch.arange(tokens * 2, device=device) != 2)[::2] if rotated else None
+    metadata = SimpleNamespace(is_prefill=False, is_chunked_prefill=False)
+    ctx = ForwardContext(attention_backend=None, device=device, metadata=metadata, layer_caches=[])
+    with forward_context(ctx), patch.object(engram, "engram_gate", wraps=engram.engram_gate) as fused:
+        expected = gate(hidden, ids, mask)
+        fused.assert_not_called()
+        for chunked in (False, True):
+            metadata.is_prefill = not chunked
+            metadata.is_chunked_prefill = chunked
+            actual = gate(hidden, ids, mask)
+            torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.015625)
+            if mask is not None:
+                assert torch.equal(actual[1], hidden[1])
+        assert fused.call_count == 2
 
 
 @npu_only

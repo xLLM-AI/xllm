@@ -1,4 +1,5 @@
 # Copyright 2026 The xLLM Authors. All Rights Reserved.
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -19,6 +20,8 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+
+from xllm_kernel.platform import current_platform
 
 
 @triton.jit(do_not_specialize=["tokens", "table_cols", "table_stride"])
@@ -328,6 +331,7 @@ def lookup_int8(
     return output
 
 
+# Tiled gate adapted from vLLM Ascend, retaining xLLM's FP32 score ordering.
 @triton.jit
 def _engram_gate_kernel(
     residual,
@@ -337,6 +341,12 @@ def _engram_gate_kernel(
     key_weight,
     mask,
     output,
+    residual_token_stride,
+    residual_head_stride,
+    hidden_token_stride,
+    hidden_head_stride,
+    projected_stride,
+    HAS_MASK: tl.constexpr,
     EPS: tl.constexpr,
     CLAMP: tl.constexpr,
     HEADS: tl.constexpr,
@@ -346,24 +356,39 @@ def _engram_gate_kernel(
     row = tl.program_id(0)
     token = row // HEADS
     head = row % HEADS
-    col = tl.arange(0, TILE)
-    keep = col < DIM
-    offset = row * DIM + col
-    base = token * (HEADS + 1) * DIM
-    hidden = tl.load(gate_hidden + offset, keep, 0).to(tl.float32)
-    key = tl.load(projected + base + head * DIM + col, keep, 0).to(tl.float32)
-    qw = tl.load(query_weight + head * DIM + col, keep, 0).to(tl.float32)
-    kw = tl.load(key_weight + head * DIM + col, keep, 0).to(tl.float32)
-    dot = tl.sum(((hidden * qw) * kw) * key, axis=0)
-    hidden_rms = tl.rsqrt(tl.sum(hidden * hidden, axis=0) / DIM + EPS)
-    key_rms = tl.rsqrt(tl.sum(key * key, axis=0) / DIM + EPS)
+    lanes = tl.arange(0, TILE)
+    base = token * projected_stride
+    score_base = token * hidden_token_stride + head * hidden_head_stride
+    hidden_squares = tl.zeros((TILE,), tl.float32)
+    key_squares = tl.zeros((TILE,), tl.float32)
+    products = tl.zeros((TILE,), tl.float32)
+    for start in range(0, DIM, TILE):
+        col = start + lanes
+        keep = col < DIM
+        hidden = tl.load(gate_hidden + score_base + col, keep, 0).to(tl.float32)
+        key = tl.load(projected + base + head * DIM + col, keep, 0).to(tl.float32)
+        qw = tl.load(query_weight + head * DIM + col, keep, 0).to(tl.float32)
+        kw = tl.load(key_weight + head * DIM + col, keep, 0).to(tl.float32)
+        hidden_squares += hidden * hidden
+        key_squares += key * key
+        products += ((hidden * qw) * kw) * key
+    dot = tl.sum(products, axis=0)
+    hidden_rms = tl.rsqrt(tl.sum(hidden_squares, axis=0) / DIM + EPS)
+    key_rms = tl.rsqrt(tl.sum(key_squares, axis=0) / DIM + EPS)
     score = ((dot * hidden_rms) * key_rms) * (DIM**-0.5)
     magnitude = tl.sqrt(tl.maximum(tl.abs(score), CLAMP))
     gate = tl.sigmoid(tl.where(score < 0, -magnitude, magnitude))
-    gate = tl.where(tl.load(mask + token), gate, 0.0)
-    value = tl.load(projected + base + HEADS * DIM + col, keep, 0).to(tl.float32)
-    previous = tl.load(residual + offset, keep, 0).to(tl.float32)
-    tl.store(output + offset, previous + gate * value, keep)
+    if HAS_MASK:
+        gate = tl.where(tl.load(mask + token) != 0, gate, 0.0)
+
+    # Keep value and residual tiles out of the unified buffer until the reductions finish.
+    residual_base = token * residual_token_stride + head * residual_head_stride
+    for start in range(0, DIM, TILE):
+        col = start + lanes
+        keep = col < DIM
+        value = tl.load(projected + base + HEADS * DIM + col, keep, 0).to(tl.float32)
+        previous = tl.load(residual + residual_base + col, keep, 0).to(tl.float32)
+        tl.store(output + row * DIM + col, previous + gate * value, keep)
 
 
 def engram_gate(
@@ -372,25 +397,38 @@ def engram_gate(
     projected: torch.Tensor,
     query_weight: torch.Tensor,
     key_weight: torch.Tensor,
-    mask: torch.Tensor,
+    mask: torch.Tensor | None,
     eps: float,
     clamp: float,
 ) -> torch.Tensor:
     tokens, heads, dim = residual.shape
-    output = torch.empty_like(residual)
+    output = residual.new_empty(residual.shape)
+    if tokens == 0:
+        return output
+    tile = triton.next_power_of_2(dim)
+    if current_platform.get_ascend_soc_generation(resolve_ambiguous=True) == "a3":
+        # A full 8192-lane reduction for 5120 channels can exceed the A3 unified buffer.
+        tile = min(tile, 1024)
     _engram_gate_kernel[(tokens * heads,)](
         residual,
         gate_hidden,
         projected,
-        query_weight,
-        key_weight,
-        mask,
+        query_weight.contiguous(),
+        key_weight.contiguous(),
+        residual if mask is None else mask.contiguous(),
         output,
+        residual.stride(0),
+        residual.stride(1),
+        gate_hidden.stride(0),
+        gate_hidden.stride(1),
+        projected.stride(0),
+        mask is not None,
         eps,
         clamp,
         heads,
         dim,
-        triton.next_power_of_2(dim),
+        tile,
+        num_warps=4,
         enable_fp_fusion=False,
     )
     return output
