@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compare spatial Wan decoding against the same weights on one CPU rank."""
+"""Compare spatial Wan encoding and decoding against the same weights on one CPU rank."""
 
 from datetime import timedelta
 from pathlib import Path
 
+import pytest
 import torch
 import torch.distributed as dist
 from diffusers import AutoencoderKLWan
@@ -26,7 +27,7 @@ from xllm.python.dit.models.vaes.wan_vae import WanVAEParallel, load_vae
 
 
 @torch.no_grad()
-def _decode(rank: int, path: Path) -> None:
+def _compare_vae(rank: int, path: Path) -> None:
     torch.set_num_threads(1)
     dist.init_process_group(
         "gloo", init_method=(path / "gloo").as_uri(), rank=rank, world_size=3, timeout=timedelta(seconds=45)
@@ -43,28 +44,55 @@ def _decode(rank: int, path: Path) -> None:
             serial = load_vae(str(path), [weights], torch.device("cpu"))
             spatial = load_vae(str(path), [weights], torch.device("cpu"), group)
 
-        heights: list[int] = []
+        heights: set[int] = set()
 
         def record_height(_module: torch.nn.Module, args: tuple[torch.Tensor, ...]) -> None:
-            heights.append(args[0].size(-2))
+            heights.add(args[0].size(-2))
 
+        # Matching outputs alone would also pass if each rank ran the full VAE.
+        spatial.encoder.register_forward_pre_hook(record_height)
         spatial.decoder.up_blocks[0].register_forward_pre_hook(record_height)
         generator = torch.Generator().manual_seed(7)
+        ratio = serial.spatial_compression_ratio
         # Cover both outer boundaries, an interior rank, and uneven heights.
         # The third chunk needs both cached frames from preceding chunks.
-        for height in (6, 7):
+        for height, stripes in ((3, (1, 1, 1)), (6, (2, 2, 2)), (7, (3, 2, 2)), (8, (3, 3, 2))):
+            local_height = stripes[rank]
+            heights.clear()
+            video = torch.randn(1, 3, 9, height * ratio, 40, generator=generator)
+            expected = serial.encode(video).latent_dist.parameters
+            actual = spatial.encode(video).latent_dist.parameters
+            assert heights == {local_height * ratio}
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
             heights.clear()
             latent = torch.randn(1, 2, 3, height, 5, generator=generator)
             expected = serial.decode(latent).sample
             actual = spatial.decode(latent, return_dict=False)[0]
-            assert heights == [2 + int(height == 7 and rank == 0)] * 3
+            assert heights == {local_height}
             torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+        for height in (49, 54):
+            with pytest.raises(ValueError, match="spatial compression ratio"):
+                spatial.encode(torch.zeros(1, 3, 1, height, 40))
+        with pytest.raises(ValueError, match="smaller than vae_size"):
+            spatial.encode(torch.zeros(1, 3, 1, 16, 40))
+
+        spatial.enable_tiling(tile_sample_min_height=32)
+        with pytest.raises(ValueError, match="spatial encoding cannot be combined with Diffusers VAE tiling"):
+            spatial.encode(torch.zeros(1, 3, 1, 48, 40))
+
+        with pytest.raises(ValueError, match="global attention only in the middle blocks"):
+            load_vae(str(path / "attention"), [], torch.device("cpu"), group)
     finally:
         dist.destroy_process_group()
 
 
-def test_spatial_decode_matches_serial(tmp_path: Path) -> None:
+def test_spatial_vae_matches_serial(tmp_path: Path) -> None:
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(42)
-        AutoencoderKLWan(base_dim=4, z_dim=2, num_res_blocks=1).save_pretrained(tmp_path)
-    torch.multiprocessing.spawn(_decode, args=(tmp_path,), nprocs=3)
+        model = AutoencoderKLWan(base_dim=4, z_dim=2, num_res_blocks=1)
+        model.save_pretrained(tmp_path)
+        model.register_to_config(attn_scales=[1.0])
+        model.save_config(tmp_path / "attention")
+    torch.multiprocessing.spawn(_compare_vae, args=(tmp_path,), nprocs=3)
