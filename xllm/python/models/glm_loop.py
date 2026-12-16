@@ -786,6 +786,8 @@ class _DecoderLayer(nn.Module):
 
 
 class _GlmLoopModel(nn.Module):
+    uses_paged_indexer = True
+
     def __init__(self, cfg: dict, device: torch.device, rank: int, size: int) -> None:
         super().__init__()
         self.layout = _Layout(
@@ -946,6 +948,8 @@ class GlmLoopForCausalLM(PyModelBase):
 
 
 class _GlmLoopMtpModel(nn.Module):
+    uses_paged_indexer = True
+
     def __init__(self, cfg: dict, device: torch.device, rank: int, size: int) -> None:
         super().__init__()
         self.embed_tokens: nn.Module | None = None
