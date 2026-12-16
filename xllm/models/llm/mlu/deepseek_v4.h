@@ -57,6 +57,7 @@ struct DeepseekV4GraphMetadataState : ModelGraphMetadataState {
     // MLU-only canonical seq lengths
     torch::Tensor q_cu_seq_lens;
     torch::Tensor kv_cu_seq_lens;
+    torch::Tensor q_seq_lens_;
     torch::Tensor kv_seq_lens;
     torch::Tensor index_c4_seq_lens;
     // C128 attention

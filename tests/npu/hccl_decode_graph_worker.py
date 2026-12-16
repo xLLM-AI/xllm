@@ -137,6 +137,9 @@ def _main() -> None:
     logger.info("Rank %d initialization: %s", args.rank, json.dumps(result))
     if mixed_all_reduce:
         from xllm import xllm_export  # noqa: F401  # Registers native HCCL ops.
+        from xllm.python import initialize_runtime
+
+        initialize_runtime()
 
     dist.init_process_group(
         backend="hccl" if use_graph else "gloo",

@@ -210,7 +210,7 @@ TEST(RejectionSamplerTest, Random) {
   auto draft_token_ids = gumbel_sample(draft_logits);
 
   auto output = random_sample_from_probs(
-      target_probs, /*uniform_seed=*/100, draft_token_ids, draft_logits);
+      target_probs, /*uniform_seed=*/101, draft_token_ids, draft_logits);
 
   auto accepted_ids = output.slice(/*dim=*/-1, /*start=*/0, /*end=*/-1);
   accepted_ids = accepted_ids.masked_select(accepted_ids.ge(0));

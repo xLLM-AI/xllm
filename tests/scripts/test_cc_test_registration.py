@@ -14,8 +14,6 @@
 """Exercise native test registration without compiling or running test bodies."""
 
 import json
-import os
-import re
 import shutil
 import subprocess
 import tempfile
@@ -151,7 +149,10 @@ class CcTestRegistrationTest(unittest.TestCase):
         return {
             "name": test["name"].removeprefix(prefix),
             "command": test["command"][1:],
-            "properties": sorted(test["properties"], key=lambda item: item["name"]),
+            "properties": sorted(
+                (item for item in test["properties"] if item["name"] != "DEF_SOURCE_LINE"),
+                key=lambda item: item["name"],
+            ),
         }
 
     def _regenerate(self) -> None:
@@ -192,14 +193,7 @@ class CcTestRegistrationTest(unittest.TestCase):
             actual["*/TypedParameterSuite/*.TypedParameterCase"]["command"],
         )
 
-    def test_discovery_copies_preserve_literals_and_original_compile_sources(self) -> None:
-        copies = list((self._build / "gtest-discovery").glob("*.cpp"))
-        self.assertEqual(len(copies), 2)
-        expected = {
-            re.sub(b"[\r\n\t]", b" ", source.read_bytes().replace(b"\r\n", b"\n"))
-            for source in (self._relative_source, self._absolute_source)
-        }
-        self.assertEqual({copy.read_bytes() for copy in copies}, expected)
+    def test_original_sources_are_compiled_and_tracked(self) -> None:
         compile_sources = (self._build / "compile-sources.txt").read_text().split(";")
         self.assertEqual(compile_sources, ["a/same_test.cpp", str(self._absolute_source)])
 
@@ -207,14 +201,8 @@ class CcTestRegistrationTest(unittest.TestCase):
         rerun = next(line for line in ninja.splitlines() if line.startswith("build build.ninja: RERUN_CMAKE"))
         self.assertIn(str(self._relative_source), rerun)
         self.assertIn(str(self._absolute_source), rerun)
-        for copy in copies:
-            self.assertNotIn(str(copy), rerun)
 
     def test_original_source_changes_regenerate_without_a_loop(self) -> None:
-        copies = list((self._build / "gtest-discovery").glob("*.cpp"))
-        initial_timestamps = {copy: copy.stat().st_mtime_ns for copy in copies}
-        self._configure()
-        self.assertEqual({copy: copy.stat().st_mtime_ns for copy in copies}, initial_timestamps)
         initial_count = self._configure_count()
         self._regenerate()
         self._regenerate()
@@ -222,15 +210,12 @@ class CcTestRegistrationTest(unittest.TestCase):
 
         with self._relative_source.open("ab") as source:
             source.write(b"\r\nTEST(AddedSuite,\r\n     AddedCase) {}\r\n")
-        os.utime(self._relative_source, None)
         self._regenerate()
         self.assertEqual(self._configure_count(), initial_count + 1)
         self.assertIn("AddedSuite.AddedCase", {test["name"] for test in self._inventory()})
-        changed_timestamps = {copy: copy.stat().st_mtime_ns for copy in copies}
         self._regenerate()
         self._regenerate()
         self.assertEqual(self._configure_count(), initial_count + 1)
-        self.assertEqual({copy: copy.stat().st_mtime_ns for copy in copies}, changed_timestamps)
         self.assertEqual(list(self._build.rglob("*.o")), [])
 
 

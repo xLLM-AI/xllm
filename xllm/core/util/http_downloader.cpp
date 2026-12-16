@@ -95,7 +95,9 @@ bool download_media(const std::string& url,
     // Online callers can override only headers approved for this origin.
     if (allowed_origins) {
       const auto match = std::find_if(
-          headers.begin(), headers.end(), [&](const auto& configured) {
+          headers.begin(),
+          headers.end(),
+          [&name = name](const auto& configured) {
             return configured.first.size() == name.size() &&
                    strcasecmp(configured.first.c_str(), name.c_str()) == 0;
           });

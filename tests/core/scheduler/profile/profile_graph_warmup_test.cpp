@@ -411,6 +411,9 @@ TEST_P(LinearProfileGraphWarmupTest, PrefillRespectsSequenceLimit) {
 }
 
 TEST_P(LinearProfileGraphWarmupTest, EagerWarmupAcceptsMoreThanOneCheckpoint) {
+  if (!Platform::is_npu()) {
+    GTEST_SKIP() << "Eager startup warmup requires NPU.";
+  }
   RecordingProfileEngine engine(
       /*overlap=*/std::get<0>(GetParam()),
       /*dp_size=*/1,

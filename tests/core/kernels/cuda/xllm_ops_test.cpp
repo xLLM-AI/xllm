@@ -258,13 +258,15 @@ TEST_F(XllmOpsTest, DecodeGraphSharesMaximumBlockTableBufferAcrossBuckets) {
   py::gil_scoped_acquire gil;
   prepend_python_model_path();
 
-  py::exec(R"PY(
+  constexpr auto test_program = R"PY(
+from dataclasses import replace
 from types import SimpleNamespace
 
 import torch
 
 from xllm.python.model_executor.runners.decode_cuda_graph import (
     DecodeCudaGraphRunner,
+    _StaticAttentionMetadata,
 )
 
 device = torch.device("cuda")
@@ -272,23 +274,33 @@ backend = SimpleNamespace(page_size=4, num_kv_blocks=6)
 runner = DecodeCudaGraphRunner(
     torch.nn.Identity(), backend, device, max_batch=4, max_model_len=24
 )
-metadata = SimpleNamespace(
+metadata = _StaticAttentionMetadata(
     slot_mapping=torch.zeros(2, dtype=torch.int32, device=device),
+    q_cu_seq_lens=torch.arange(3, dtype=torch.int32, device=device),
+    q_cu_seq_lens_host_values=[0, 1, 2],
     kv_cu_seq_lens=torch.tensor([0, 24, 48], dtype=torch.int32, device=device),
-    kv_seq_lens_host=torch.tensor([0, 24, 48], dtype=torch.int32),
+    kv_seq_lens_host=torch.tensor([24, 24], dtype=torch.int32),
     paged_kv_indptr=torch.tensor([0, 6, 12], dtype=torch.int32, device=device),
     paged_kv_indices=torch.tensor(
         list(range(6)) * 2, dtype=torch.int32, device=device
     ),
-    paged_kv_last_page_len=torch.ones(2, dtype=torch.int32, device=device),
+    paged_kv_last_page_len=torch.full((2,), 4, dtype=torch.int32, device=device),
 )
 input_ids = torch.zeros(2, dtype=torch.int32, device=device)
 positions = torch.zeros(2, dtype=torch.int64, device=device)
 
-small_entry = runner._allocate_entry(2, input_ids, positions, metadata, (2,))
-runner._fill_entry(small_entry, input_ids, positions, metadata, batch_size=2)
+small_entry = runner._allocate_entry(input_ids, metadata)
+runner._fill_entry(small_entry, input_ids, positions, metadata)
 assert small_entry.static_positions.dtype == torch.int32
-large_entry = runner._allocate_entry(4, input_ids, positions, metadata, (4,))
+large_metadata = replace(
+    metadata,
+    q_cu_seq_lens=torch.arange(5, dtype=torch.int32, device=device),
+    q_cu_seq_lens_host_values=list(range(5)),
+    paged_kv_last_page_len=torch.full((4,), 4, dtype=torch.int32, device=device),
+)
+large_entry = runner._allocate_entry(
+    torch.zeros(4, dtype=torch.int32, device=device), large_metadata
+)
 
 # Four sequences with at most six model blocks each.
 expected_capacity = 4 * 6
@@ -300,7 +312,8 @@ assert (
     small_entry.static_metadata.paged_kv_indices.data_ptr()
     == large_entry.static_metadata.paged_kv_indices.data_ptr()
 )
-)PY");
+)PY";
+  py::exec(test_program);
 }
 
 TEST_F(XllmOpsTest, ModelExecutorUsesExplicitRuntimeBatchLimit) {
@@ -369,7 +382,7 @@ TEST_F(XllmOpsTest, DecodeGraphMetadataKernelMatchesReferenceAcrossShapes) {
   py::gil_scoped_acquire gil;
   prepend_python_model_path();
 
-  py::exec(R"PY(
+  constexpr auto test_program = R"PY(
 import torch
 
 device = "cuda"
@@ -441,7 +454,7 @@ for actual_batch, padded_batch in shapes:
         src["indptr"], src["indices"], src["last_page"], dst["tokens"],
         dst["positions"], dst["slots"], dst["kv_lens"],
         dst["kv_lens_delta"], dst["indptr"], dst["indices"],
-        dst["last_page"], padded_batch,
+        dst["last_page"],
     )
 
     repeated_cu = torch.cat([
@@ -468,7 +481,8 @@ for actual_batch, padded_batch in shapes:
     assert out.data_ptr() == dst["tokens"].data_ptr()
     for name, expected_tensor in expected.items():
         torch.testing.assert_close(dst[name].cpu(), expected_tensor, rtol=0, atol=0)
-)PY");
+)PY";
+  py::exec(test_program);
 }
 
 }  // namespace
