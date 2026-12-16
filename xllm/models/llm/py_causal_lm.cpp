@@ -312,6 +312,9 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
       context.num_speculative_tokens() > 0) {
     py_model_.attr(/*key=*/"model").attr(/*key=*/"capture_pre_hc_head") = true;
   }
+  if (uses_deepseek_v4_cache_layout(model_type)) {
+    model_config["cache_history_ratios"] = context.cache_history_ratios();
+  }
   model_config_ = std::move(model_config);
   parallel_config_ = std::move(parallel_config);
   py_model_.attr(/*key=*/"eval")();

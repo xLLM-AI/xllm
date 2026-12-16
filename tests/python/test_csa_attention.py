@@ -105,6 +105,29 @@ def test_scatter_by_slot_npu_works_without_forward_context() -> None:
     torch.testing.assert_close(cache.cpu(), expected)
 
 
+@pytest.mark.parametrize(("history_ratios", "block_ids"), [([128], [10, 3]), ([4, 128], [10, 41, 3])])
+@pytest.mark.parametrize("ratios", [[128], [128, 128, 4]])
+def test_draft_uses_exported_tables_and_physical_page_size(
+    history_ratios: list[int], block_ids: list[int], ratios: list[int]
+) -> None:
+    backend = _make_backend(
+        compress_ratios=ratios, n_layers=1, history_ratios=history_ratios, sliding_window=256, block_size=128
+    )
+    metadata = SimpleNamespace(
+        multi_block_tables=[torch.tensor([[block]], dtype=torch.int32) for block in block_ids],
+        kv_seq_lens_host=torch.tensor([128], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 1],
+        dsa_positions=torch.tensor([127], dtype=torch.int64),
+    )
+    dsa = backend._build_dsa_metadata_for_forward(metadata)
+
+    assert backend.page_size == 128
+    assert len(dsa.block_tables) == 1
+    assert dsa.block_tables[0][0].tolist() == [[3]]
+    assert dsa.slot_mappings[0][0].tolist() == [3 * 128]
+    assert dsa.slot_mappings[0][1].tolist() == [10 * 128 + 127]
+
+
 def test_prepare_clamps_target_block_tables_to_draft_groups() -> None:
     """An MTP draft backend consumes only its registered SWA manager table."""
     backend = DsaAttentionBackend(
