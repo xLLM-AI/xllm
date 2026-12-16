@@ -118,9 +118,8 @@ def _make_slot(batch: int, rows: int, device: torch.device, *, packed: bool) -> 
     backend = NpuPagedAttentionBackend(_HEADS, 1, _LATENT, _SCALE, 0, True, device, key.dtype)
     backend.bind_kv_caches(caches)
     metadata = SimpleNamespace(
-        q_seq_lens=torch.full((sequences,), 1 if packed else _WIDTH, dtype=torch.int32, device=device),
-        q_cu_seq_lens=torch.tensor(query_ends, dtype=torch.int32, device=device),
-        q_cu_seq_lens_host_values=query_ends,
+        q_cu_seq_lens=torch.tensor([0, *query_ends], dtype=torch.int32, device=device),
+        q_cu_seq_lens_host_values=[0, *query_ends],
         kv_seq_lens=torch.full((sequences,), 3 * _PAGE, dtype=torch.int32, device=device),
         kv_seq_lens_host_values=[3 * _PAGE] * sequences,
         block_table=torch.zeros(sequences, 3, dtype=torch.int32, device=device),

@@ -199,7 +199,6 @@ ForwardInput make_vlm_transport_input() {
   input.input_params.meta.num_sequences = 1;
   input.input_params.meta.batch_id = 47;
   input.input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
-  input.input_params.attention.host.q_seq_lens = {2};
   input.input_params.attention.host.q_cu_seq_lens = {0, 2};
   input.input_params.attention.host.kv_seq_lens = {2};
   input.input_params.attention.host.new_cache_slots = {3, 4};
@@ -272,7 +271,6 @@ TYPED_TEST(NoncontiguousSharedMemoryInputTest,
       source.token_ids = torch::tensor({11, 23}, torch::kInt32);
       source.positions = torch::tensor({0, 1}, torch::kInt32);
       source.input_params.meta.num_sequences = 1;
-      source.input_params.attention.host.q_seq_lens = {2};
       source.input_params.attention.host.q_cu_seq_lens = {0, 2};
       source.input_params.attention.host.kv_seq_lens = {2};
       source.sampling_params.logits_indices() =
@@ -345,7 +343,6 @@ TEST(BatchPackedInputTest, PackedCopyKeepsStagingAliveAfterSourceRelease) {
     source.positions = torch::tensor({0, 1}, torch::kInt32);
     source.input_params.meta.num_sequences = 1;
     source.input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
-    source.input_params.attention.host.q_seq_lens = {2};
     source.input_params.attention.host.q_cu_seq_lens = {0, 2};
     source.input_params.attention.host.kv_seq_lens = {2};
 
@@ -438,7 +435,6 @@ TEST(BatchPackedInputTest, MaterializedShmReadRebindsTaggedTensorArena) {
   source.positions = torch::tensor({0, 1}, torch::kInt32);
   source.input_params.meta.num_sequences = 1;
   source.input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
-  source.input_params.attention.host.q_seq_lens = {2};
   source.input_params.attention.host.q_cu_seq_lens = {0, 2};
   source.input_params.attention.host.kv_seq_lens = {2};
   source.input_params.attention.host.new_cache_slots = {3, 4};
@@ -508,8 +504,6 @@ TEST(BatchPackedInputTest, MaterializedShmReadRebindsTaggedTensorArena) {
       source.input_params.attention.host.block_tables));
   EXPECT_TRUE(tensor_equals_vector<int32_t>(
       materialized_input.sampling_params.logits_indices().cpu(), {1}));
-  EXPECT_EQ(materialized_input.input_params.attention.host.q_seq_lens,
-            std::vector<int32_t>({2}));
   EXPECT_EQ(materialized_input.input_params.attention.host.q_cu_seq_lens,
             std::vector<int32_t>({0, 2}));
   EXPECT_EQ(materialized_input.input_params.attention.host.kv_seq_lens,
@@ -1042,7 +1036,6 @@ TEST(BatchPackedInputTest, PackedProtoRejectsLegacyTokenLayout) {
   input.positions = torch::tensor({0, 1}, torch::kInt32);
   input.input_params.meta.num_sequences = 1;
   input.input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
-  input.input_params.attention.host.q_seq_lens = {2};
   input.input_params.attention.host.q_cu_seq_lens = {0, 2};
   input.input_params.attention.host.kv_seq_lens = {2};
   input.sample_sequence_ids = {"legacy#0"};

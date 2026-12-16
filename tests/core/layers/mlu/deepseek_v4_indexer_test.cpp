@@ -28,6 +28,7 @@ limitations under the License.
 #include <vector>
 
 #include "common/global_flags.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/util/linalg.h"
 #include "framework/model/model_params.h"
 #include "framework/state_dict/state_dict.h"
@@ -178,14 +179,10 @@ ModelParams make_c128_params(BatchForwardType batch_forward_type,
   params.meta.batch_forward_type = batch_forward_type;
   params.meta.num_sequences = num_sequences;
   params.meta.actual_num_sequences = num_sequences;
-  params.meta.q_max_seq_len = max_seq_len(q_cu_lens);
   params.meta.kv_max_seq_len = max_seq_len(kv_cu_lens);
-  params.attention.host.q_seq_lens = per_seq_lens(q_cu_lens);
   params.attention.host.kv_seq_lens = per_seq_lens(kv_cu_lens);
-  params.attention.host.q_cu_seq_lens.assign(q_cu_lens.begin() + 1,
+  params.attention.host.q_cu_seq_lens.assign(q_cu_lens.begin(),
                                              q_cu_lens.end());
-  params.attention.device.q_seq_lens =
-      torch::tensor(params.attention.host.q_seq_lens, torch::kInt32);
   params.attention.device.kv_seq_lens =
       torch::tensor(params.attention.host.kv_seq_lens, torch::kInt32);
   params.attention.device.q_cu_seq_lens =
@@ -336,11 +333,7 @@ TEST(DeepseekV4DSAMetadataBuilderTest, SyncsPrefillSeqLensToAttentionMetadata) {
   EXPECT_TRUE(torch::equal(metadata.kv_cu_seq_lens,
                            torch::tensor({0, 9, 17}, torch::kInt32)));
   EXPECT_TRUE(
-      torch::equal(metadata.q_seq_lens, torch::tensor({9, 8}, torch::kInt32)));
-  EXPECT_TRUE(
       torch::equal(metadata.kv_seq_lens, torch::tensor({9, 8}, torch::kInt32)));
-  EXPECT_TRUE(
-      torch::equal(metadata.dsa_metadata->q_seq_lens, metadata.q_seq_lens));
   EXPECT_TRUE(
       torch::equal(metadata.dsa_metadata->kv_seq_lens, metadata.kv_seq_lens));
 }
@@ -514,7 +507,6 @@ class DeepseekV4IndexerTest : public ::testing::Test {
     dsa->index_c4_seq_lens = torch::tensor(c4_lens, int_options);
     dsa->actual_seq_lengths_query = dsa->q_cu_seq_lens;
     dsa->actual_seq_lengths_kv = dsa->kv_seq_lens;
-    dsa->seq_lens_q = dsa->q_seq_lens;
     dsa->seq_lens = dsa->kv_seq_lens;
 
     torch::Tensor c4_bt = make_block_table(c4_blocks).to(device_);
@@ -524,12 +516,12 @@ class DeepseekV4IndexerTest : public ::testing::Test {
     metadata.dsa_metadata = dsa;
     metadata.use_ragged_kv_ = !(chunked);
     metadata.use_paged_prefill_ = chunked;
-    metadata.set_query_lengths({q_lens.begin(), q_lens.end()});
+    metadata.q_cu_seq_lens_host_ = util::query_start_loc<int64_t>(
+        std::vector<int32_t>{q_lens.begin(), q_lens.end()});
     metadata.max_seq_len = static_cast<int64_t>(total_c4_rows);
     metadata.total_kv_len = total_c4_rows;
     metadata.q_cu_seq_lens = dsa->q_cu_seq_lens;
     metadata.kv_cu_seq_lens = dsa->kv_cu_seq_lens;
-    metadata.q_seq_lens = dsa->q_seq_lens;
     metadata.kv_seq_lens = dsa->kv_seq_lens;
     metadata.block_table = c4_bt;
     metadata.slot_mapping = c4_slot_mapping;

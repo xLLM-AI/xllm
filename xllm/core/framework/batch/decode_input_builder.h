@@ -39,7 +39,7 @@ struct DecodeBuildBuffers {
   std::vector<int32_t> out_positions;
   std::vector<int32_t> out_mrope_positions_;
   std::vector<int32_t> out_kv_seq_lens;
-  std::vector<int32_t> out_q_seq_lens;
+  std::vector<int32_t> out_q_cu_seq_lens_{0};
   std::vector<int32_t> out_new_cache_slots;
   std::vector<int32_t> out_block_tables;
   std::vector<int32_t> out_shared_full_block_tables;
@@ -50,7 +50,6 @@ struct DecodeBuildBuffers {
   std::vector<std::vector<std::vector<int32_t>>> out_multi_block_tables;
   int32_t out_block_table_stride = 0;
   bool emit_token_ = true;
-  size_t request_token_start_ = 0;
   bool emit_block_tables = true;
   bool build_execution_batch = false;
 };

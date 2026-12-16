@@ -87,12 +87,7 @@ def _metadata(
     if slot_mapping is None:
         num_tokens = sum(query_lengths) if query_lengths is not None else num_reqs
         slot_mapping = torch.arange(num_tokens, dtype=torch.int32)
-    q_cu_seq_lens = None
-    if query_lengths is not None:
-        q_cu_seq_lens = torch.tensor(
-            [0, *torch.tensor(query_lengths, dtype=torch.int32).cumsum(0).tolist()],
-            dtype=torch.int32,
-        )
+    q_cu_seq_lens = [0, *torch.tensor(query_lengths or [1] * num_reqs).cumsum(0).tolist()]
     return SimpleNamespace(
         slot_mapping=slot_mapping,
         local_slot_mapping=local_slot_mapping,
@@ -103,9 +98,8 @@ def _metadata(
         kv_seq_lens=torch.tensor(kv_lengths, dtype=torch.int32),
         kv_seq_lens_host=torch.tensor(kv_lengths, dtype=torch.int32),
         kv_seq_lens_host_values=kv_lengths,
-        q_cu_host_values=None,
-        q_cu_seq_lens=q_cu_seq_lens,
-        q_seq_lens=(torch.tensor(query_lengths, dtype=torch.int32) if query_lengths is not None else None),
+        q_cu_seq_lens=torch.tensor(q_cu_seq_lens, dtype=torch.int32),
+        q_cu_seq_lens_host_values=q_cu_seq_lens,
         is_prefill=is_prefill,
         is_chunked_prefill=is_chunked_prefill,
         is_mixed=is_mixed,
@@ -120,18 +114,12 @@ def _context(
     builder = DenseDcpMetadataBuilder(2, backend._dcp_group.rank())
     builder.bind_layer_caches(backend._kv_caches)
     num_tokens = metadata.slot_mapping.numel()
-    query_lengths = metadata.q_seq_lens.tolist() if metadata.q_seq_lens is not None else [1] * num_tokens
+    query_lengths = metadata.q_cu_seq_lens.diff().tolist()
     batch = InputBatch.from_runtime(
         torch.zeros(num_tokens, dtype=torch.int32),
         torch.zeros(num_tokens, dtype=torch.int32),
-        SimpleNamespace(
-            num_reqs=len(query_lengths),
-            num_tokens=num_tokens,
-            num_scheduled_tokens=query_lengths,
-            num_computed_tokens=[0] * len(query_lengths),
-            query_start_loc=[0, *torch.tensor(query_lengths).cumsum(0).tolist()],
-            is_prefilling=[metadata.is_prefill or metadata.is_chunked_prefill] * len(query_lengths),
-        ),
+        [metadata.is_prefill or metadata.is_chunked_prefill] * len(query_lengths),
+        [0, *torch.tensor(query_lengths).cumsum(0).tolist()],
     )
     layer_shared_cache = {}
     if metadata.local_slot_mapping is not None:
@@ -320,7 +308,8 @@ def test_chunked_prefill_merges_current_chunk_with_sharded_prefix() -> None:
         output = backend.execute(query, key, value, layer)
 
     dcp_metadata = context.layer_shared_cache[DenseDcpMetadata]
-    assert dcp_metadata.query_seq_ends == [2, 5]
+    assert isinstance(dcp_metadata, DenseDcpMetadata)
+    assert dcp_metadata.q_cu_seq_lens == [0, 2, 5]
     assert dcp_metadata.local_kv_lengths == [0, 1]
     assert dcp_metadata.empty_kv_shards.flatten().tolist() == [True, True, False, False, False]
     assert reshape_cache.call_args.args[0] is local_slots
@@ -354,7 +343,8 @@ def test_mixed_batch_uses_chunked_prefill_metadata_contract() -> None:
     )
 
     dcp_metadata = _context(backend, metadata).layer_shared_cache[DenseDcpMetadata]
-    assert dcp_metadata.query_seq_ends == [1, 3]
+    assert isinstance(dcp_metadata, DenseDcpMetadata)
+    assert dcp_metadata.q_cu_seq_lens == [0, 1, 3]
     assert dcp_metadata.local_kv_lengths == [1, 3]
 
 
@@ -586,8 +576,7 @@ def test_pure_prefill_uses_current_kv_even_if_upstream_supplies_a_block_table(wi
     gather.assert_not_called()
     assert fia.call_args.args[1].data_ptr() == key.data_ptr()
     assert "block_table" not in fia.call_args.kwargs
-    assert fia.call_args.kwargs["actual_seq_lengths_kv"] == [6]
-    assert fia.call_args.kwargs["num_heads"] == 2
+    assert fia.call_args.kwargs["q_cu_seq_lens"] == [0, 6]
     torch.testing.assert_close(result, expected.reshape(6, 16))
 
 

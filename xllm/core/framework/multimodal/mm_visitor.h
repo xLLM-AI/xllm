@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <optional>
+#include <span>
 #include <unordered_set>
 #include <vector>
 
@@ -128,18 +129,14 @@ class EncoderEmbeddingGatherVisitor : public MMDataItem::IVisitor {
  public:
   EncoderEmbeddingGatherVisitor(const torch::Device& device,
                                 uint32_t mm_type,
-                                std::vector<int32_t> seq_lens,
-                                std::vector<int32_t> scheduled_seq_lens);
+                                std::span<const int32_t> seq_lens,
+                                std::span<const int32_t> q_cu_seq_lens);
   bool visit(MMDataItem& data) override;
   bool finish(MMBatchData& mm_data);
 
- public:
-  torch::Device device_;
-  std::string gather_prefix_ = "embedding";
-  std::vector<int32_t> per_seq_context_lens_;
-  std::vector<int32_t> per_seq_scheduled_lens_;
-  std::vector<int32_t> per_seq_scheduled_offsets_;
-  int32_t total_scheduled_tokens_ = 0;
+ private:
+  std::span<const int32_t> per_seq_context_lens_;
+  std::span<const int32_t> q_cu_seq_lens_;
   torch::Tensor image_mask_;
   torch::Tensor video_mask_;
   torch::Tensor audio_mask_;

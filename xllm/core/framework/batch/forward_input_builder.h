@@ -72,11 +72,9 @@ class ForwardInputBuilder final {
     uint32_t q_max_seq_len = 0;
     // Tracking token counts in KV cache for linear-attention state setup.
     std::vector<int32_t> kv_cache_tokens_nums;
-    std::vector<int32_t> num_scheduled_tokens;
-    std::vector<int32_t> num_computed_tokens;
     std::vector<uint8_t> is_prefilling;
     std::vector<int32_t> seq_lens;
-    std::vector<int32_t> q_seq_lens;
+    std::vector<int32_t> q_cu_seq_lens_{0};
 
     // Cache and block data
     std::vector<int32_t> new_token_slot_ids;

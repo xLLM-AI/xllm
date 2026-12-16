@@ -23,6 +23,8 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <numeric>
+#include <optional>
+#include <ranges>
 #include <vector>
 
 #include "core/common/constants.h"
@@ -47,44 +49,65 @@ inline int32_t max_len(const Slice<int32_t>& lens) {
   return lens.empty() ? 0 : *std::max_element(lens.begin(), lens.end());
 }
 
+template <typename T>
+auto q_seq_lens_view(const std::vector<T>& offsets) {
+  return std::views::iota(size_t{0}, offsets.size() - 1) |
+         std::views::transform(
+             [&offsets](size_t i) { return offsets[i + 1] - offsets[i]; });
+}
+
+template <typename T>
+T max_query_len(const std::vector<T>& q_cu_seq_lens) {
+  const auto lengths = q_seq_lens_view(q_cu_seq_lens);
+  return lengths.empty() ? 0 : std::ranges::max(lengths);
+}
+
+template <typename T>
+std::optional<T> uniform_q_len(const std::vector<T>& offsets) {
+  const auto lengths = q_seq_lens_view(offsets);
+  const T length = lengths.empty() ? 0 : lengths.front();
+  if (length <= 0 ||
+      !std::ranges::all_of(lengths, [length](T n) { return n == length; })) {
+    return std::nullopt;
+  }
+  return length;
+}
+
+template <typename T>
+std::vector<T> make_q_seq_lens(const std::vector<T>& offsets) {
+  std::vector<T> result(offsets.size() - 1);
+  std::adjacent_difference(offsets.begin() + 1, offsets.end(), result.begin());
+  return result;
+}
+
 template <typename T = int32_t>
 void fill_query_start_loc(std::vector<T>& dst, const Slice<int32_t>& lens) {
   dst.assign(lens.size() + 1, /*value=*/T{0});
   std::partial_sum(lens.begin(), lens.end(), dst.begin() + 1, std::plus<T>());
 }
 
-inline std::vector<int32_t> query_start_loc(const Slice<int32_t>& lens) {
-  std::vector<int32_t> cumulative_lens;
+template <typename T = int32_t>
+std::vector<T> query_start_loc(const Slice<int32_t>& lens) {
+  std::vector<T> cumulative_lens;
   fill_query_start_loc(cumulative_lens, lens);
   return cumulative_lens;
 }
 
-template <typename T = int32_t>
-std::vector<T> cu_num_tokens(const Slice<int32_t>& lens) {
-  std::vector<T> offsets(lens.size());
-  std::partial_sum(lens.begin(), lens.end(), offsets.begin(), std::plus<T>());
-  return offsets;
-}
-
 inline void append_indptr(std::vector<int32_t>& cumulative_lens,
-                          int32_t length) {
+                          int32_t length,
+                          int64_t count = 1) {
+  if (count > 1) {
+    cumulative_lens.reserve(std::max(cumulative_lens.size(), size_t{1}) +
+                            count);
+  }
   if (cumulative_lens.empty()) {
     cumulative_lens.emplace_back(/*value=*/0);
   }
-  cumulative_lens.emplace_back(cumulative_lens.back() + length);
-}
-
-// Padded rows keep a decode-width query but own no KV page: a non-zero KV
-// length would read the zero-filled dummy block-table rows.
-inline void pad_uniform_decode_lens(std::vector<int32_t>& q_seq_lens,
-                                    std::vector<int32_t>& kv_seq_lens,
-                                    size_t padded_requests) {
-  if (padded_requests == 0 || q_seq_lens.empty()) {
-    return;
+  int32_t offset = cumulative_lens.back();
+  for (; count > 0; --count) {
+    offset += length;
+    cumulative_lens.emplace_back(offset);
   }
-  const int32_t query_width = q_seq_lens.front();
-  q_seq_lens.resize(q_seq_lens.size() + padded_requests, query_width);
-  kv_seq_lens.resize(kv_seq_lens.size() + padded_requests, /*value=*/0);
 }
 
 inline void fill_query_start_loc(const torch::Tensor& seq_lens,

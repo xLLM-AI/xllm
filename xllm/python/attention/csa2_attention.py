@@ -283,7 +283,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
 
     def _build_dsa_metadata_for_forward(self, metadata: Any) -> DsaMetadata:
         dsa = super()._build_dsa_metadata_for_forward(metadata)
-        if bool(getattr(metadata, "is_dummy", False)):
+        if len(metadata.q_cu_seq_lens_host_values) == 1:
             # V4's synthetic tiling context is not initialized history for tensor attention.
             dsa.seq_lens.zero_()
             dsa.actual_seq_lengths_kv.zero_()

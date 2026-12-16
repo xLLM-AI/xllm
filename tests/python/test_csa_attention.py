@@ -126,11 +126,11 @@ def test_prepare_clamps_target_block_tables_to_draft_groups() -> None:
             torch.tensor([[30]], dtype=torch.int32),
         ],
         kv_seq_lens_host=torch.tensor([1], dtype=torch.int32),
-        q_seq_lens_host=torch.tensor([1], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 1],
+        q_cu_seq_lens=torch.tensor([0, 1], dtype=torch.int32),
         new_cache_slots_host_values=[1280],
         is_prefill=True,
         is_chunked_prefill=False,
-        is_dummy=False,
         dsa_positions=torch.tensor([0], dtype=torch.int64),
         dsa_cos_sin=None,
         dsa_graph_block_table_cols=0,
@@ -176,10 +176,9 @@ def test_empty_dp_metadata_uses_safe_lengths_and_cache_tables(
     metadata = SimpleNamespace(
         multi_block_tables=[],
         kv_seq_lens_host=torch.tensor([1], dtype=torch.int32),
-        q_seq_lens_host=torch.tensor([1], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0],
         is_prefill=True,
         is_chunked_prefill=False,
-        is_dummy=True,
         dsa_metadata=None,
         dsa_positions=torch.tensor([0], dtype=torch.int64),
         dsa_cos_sin=None,
@@ -214,11 +213,9 @@ def test_empty_dp_graph_metadata_preserves_bucket_rows(index_topk: int) -> None:
         ],
         kv_seq_lens_host=None,
         kv_seq_lens_host_values=[1, 0, 0, 0],
-        q_seq_lens_host=None,
-        q_seq_lens=torch.ones(4, dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0],
         is_prefill=False,
         is_chunked_prefill=False,
-        is_dummy=True,
         dsa_metadata=None,
         dsa_positions=torch.zeros(4, dtype=torch.int64),
         dsa_cos_sin=None,
@@ -295,10 +292,8 @@ def test_decode_precomputed_metadata_matches_cpp_contract(monkeypatch) -> None:
     compressed_metadata = backend._builder.build(
         multi_block_tables=[],
         kv_seq_lens=[85],
-        q_seq_lens=[1],
+        q_cu_seq_lens=[0, 1],
         positions=torch.empty(0, dtype=torch.int64),
-        is_prefill=False,
-        is_chunked_prefill=False,
     )
 
     backend.bind_kv_caches([LayerCache(key=None, value=None, swa=torch.empty((1, 128, 1, 512)))])
@@ -332,10 +327,10 @@ def test_forward_rope_state_is_owned_by_each_metadata(monkeypatch) -> None:
         return SimpleNamespace(
             multi_block_tables=[],
             kv_seq_lens_host=torch.tensor([kv_len], dtype=torch.int32),
-            q_seq_lens_host=torch.tensor([q_len], dtype=torch.int32),
+            q_cu_seq_lens_host_values=[0, q_len],
+            q_cu_seq_lens=torch.tensor([0, q_len], dtype=torch.int32),
             is_prefill=q_len > 1,
             is_chunked_prefill=False,
-            is_dummy=False,
             dsa_metadata=None,
             dsa_positions=torch.arange(kv_len - q_len, kv_len),
             dsa_cos_sin=rope_cache,
@@ -367,9 +362,9 @@ def test_cp_localization_keeps_runtime_metadata_read_only(monkeypatch) -> None:
     backend.bind_kv_caches([LayerCache(key=None, value=None, swa=torch.empty((1, 128, 1, 512)))])
 
     class _ReadOnlyMetadata:
+        q_cu_seq_lens_host_values = (0, 4)
         is_prefill = True
         is_chunked_prefill = False
-        is_dummy = False
 
         def __init__(self) -> None:
             self.multi_block_tables: list[torch.Tensor] = []
@@ -380,16 +375,8 @@ def test_cp_localization_keeps_runtime_metadata_read_only(monkeypatch) -> None:
             self.dsa_c4_cos_sin = self.dsa_c128_cos_sin = self.dsa_cos_sin + 32
 
         @property
-        def q_seq_lens_host(self) -> torch.Tensor:
-            return torch.tensor([4], dtype=torch.int32)
-
-        @property
         def kv_seq_lens_host(self) -> torch.Tensor:
             return torch.tensor([8], dtype=torch.int32)
-
-        @property
-        def max_query_len(self) -> int:
-            return 4
 
         @property
         def max_seq_len(self) -> int:
@@ -482,8 +469,7 @@ def test_graph_dsa_build_uses_stable_host_length_values() -> None:
         multi_block_tables=[],
         kv_seq_lens_host=None,
         kv_seq_lens_host_values=[9, 1],
-        q_seq_lens_host=None,
-        q_seq_lens=None,
+        q_cu_seq_lens_host_values=[0, 1, 2],
         is_prefill=False,
         is_chunked_prefill=False,
         dsa_positions=torch.tensor([8, 0], dtype=torch.int64),
@@ -536,19 +522,15 @@ def test_prefill_and_dummy_decode_metadata_stay_in_sync_with_execute(
         compressed_metadata = backend._builder.build(
             multi_block_tables=[block_table],
             kv_seq_lens=[kv_len],
-            q_seq_lens=[q_len],
+            q_cu_seq_lens=[0, q_len],
             positions=torch.arange(kv_len - q_len, kv_len, dtype=torch.int64),
-            is_prefill=is_prefill,
-            is_chunked_prefill=is_chunked_prefill,
         )
         metadata = SimpleNamespace(
             dsa_metadata=compressed_metadata,
             is_prefill=is_prefill,
             is_chunked_prefill=is_chunked_prefill,
-            is_dummy=is_dummy,
-            max_query_len=q_len,
             max_seq_len=kv_len,
-            q_seq_lens_host=torch.tensor([q_len], dtype=torch.int32),
+            q_cu_seq_lens_host_values=[0] if is_dummy else [0, q_len],
             kv_seq_lens_host=torch.tensor([kv_len], dtype=torch.int32),
         )
         backend._build_precomputed_metadata(compressed_metadata, metadata)

@@ -45,14 +45,11 @@ void fill_dsv4_empty_dp_params(ModelParams& params,
           ? BatchForwardType::CHUNKED_PREFILL
           : BatchForwardType::DECODE;
 
-  params.attention.host.q_seq_lens = {1};
   params.attention.host.kv_seq_lens = {kv_len};
-  params.attention.host.q_cu_seq_lens = {1};
+  params.attention.host.q_cu_seq_lens = {0, 1};
   params.attention.host.kv_cu_seq_lens = {kv_len};
   params.attention.host.new_cache_slots = {0};
   params.attention.host.kv_cache_tokens_nums = {1};
-  params.attention.device.q_seq_lens =
-      torch::tensor(params.attention.host.q_seq_lens, int_options);
   params.attention.device.kv_seq_lens =
       torch::tensor(params.attention.host.kv_seq_lens, int_options);
   params.attention.device.q_cu_seq_lens =

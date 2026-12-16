@@ -417,21 +417,11 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
       std::vector<Input> inputs;
       factory.create_inputs(batches, ModelArgs(), inputs);
       ASSERT_EQ(inputs.size(), 2u);
-      const auto& batch = inputs[0].input_params.meta.execution_batch;
-      EXPECT_EQ(batch.query_start_loc,
-                (build_execution_batch ? std::vector<int32_t>{0, 1}
-                                       : std::vector<int32_t>{}));
-      EXPECT_EQ(batch.num_scheduled_tokens,
-                build_execution_batch ? std::vector<int32_t>{1}
-                                      : std::vector<int32_t>{});
-      EXPECT_EQ(batch.num_computed_tokens,
-                build_execution_batch ? std::vector<int32_t>{3}
-                                      : std::vector<int32_t>{});
-      EXPECT_EQ(batch.is_prefilling,
-                build_execution_batch ? std::vector<uint8_t>{0}
-                                      : std::vector<uint8_t>{});
-      EXPECT_EQ(batch.num_reqs, build_execution_batch ? 1 : 0);
-      EXPECT_EQ(batch.num_tokens, build_execution_batch ? 1 : 0);
+      const auto& batch = inputs[0].input_params.meta.is_prefilling_;
+      EXPECT_EQ(batch.has_value(), build_execution_batch);
+      if (batch) {
+        EXPECT_EQ(*batch, (std::vector<uint8_t>{0}));
+      }
     }
   }
 }

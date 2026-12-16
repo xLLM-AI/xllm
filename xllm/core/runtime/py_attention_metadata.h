@@ -46,15 +46,12 @@ class PyAttentionMetadataView final {
   const torch::Tensor& paged_kv_indptr() const;
   const torch::Tensor& paged_kv_indices() const;
   const torch::Tensor& paged_kv_last_page_len() const;
-  pybind11::object qo_indptr() const;
-  pybind11::object q_cu_seq_lens() const;
-  const std::vector<int64_t>& q_cu_seq_lens_host_values() const;
+  const torch::Tensor& q_cu_seq_lens() const;
+  const pybind11::object& q_cu_seq_lens_host_values() const;
   pybind11::object kv_cu_seq_lens() const;
   pybind11::object kv_seq_lens_host() const;
   const std::vector<int32_t>& kv_seq_lens_host_values() const;
   const std::vector<int32_t>& new_cache_slots_host_values() const;
-  pybind11::object q_seq_lens_host() const;
-  pybind11::object uniform_query_shape() const;
   pybind11::list multi_block_tables() const;
   pybind11::object block_table() const;
   pybind11::object shared_full_block_table() const;
@@ -70,8 +67,6 @@ class PyAttentionMetadataView final {
   const std::vector<int32_t>& raw_dp_execution_token_counts() const;
   const std::vector<int32_t>& dp_global_kv_max_seq_lens() const;
   const std::vector<int32_t>& dp_is_decode() const;
-  pybind11::object q_seq_lens() const;
-  int64_t max_query_len() const;
   int64_t max_seq_len() const;
   pybind11::object prepared_attention_state() const;
   void set_prepared_attention_state(pybind11::object value);
@@ -93,19 +88,12 @@ class PyAttentionMetadataView final {
   bool is_chunked_prefill() const;
   bool is_mixed() const;
   bool is_causal() const;
-  int32_t num_requests() const;
-  bool is_dummy() const;
 
  private:
-  static torch::Tensor make_host_int32_view(
-      const std::shared_ptr<layer::AttentionMetadata>& metadata,
-      std::vector<int32_t>& host_vec);
-
   std::shared_ptr<layer::AttentionMetadata> metadata_;
-  int32_t num_requests_;
+  mutable std::shared_ptr<void> q_cu_seq_lens_host_values_;
   int64_t batch_id_ = -1;
   torch::Tensor kv_seq_lens_host_;
-  torch::Tensor q_seq_lens_host_;
   bool mixed_ = false;
   bool chunked_prefill_ = false;
   std::vector<int32_t> new_cache_slots_host_values_;

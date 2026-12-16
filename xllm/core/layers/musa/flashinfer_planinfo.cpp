@@ -166,10 +166,11 @@ void update_chunked_prefill_plan_info(const AttentionMetadata& attn_meta,
 
   const int64_t batch_size = attn_meta.paged_kv_last_page_len.size(/*dim=*/0);
   const bool has_query_offsets =
-      attn_meta.qo_indptr.has_value() && attn_meta.qo_indptr->defined();
+      attn_meta.is_chunked_prefill() ||
+      util::max_query_len(attn_meta.q_cu_seq_lens_host_) > 1;
   const torch::Tensor qo_indptr_host =
       has_query_offsets
-          ? attn_meta.qo_indptr->cpu()
+          ? attn_meta.q_cu_seq_lens.cpu()
           : get_cache_buffer(batch_size + 1, /*device=*/torch::kCPU);
 
   const Fa3AttentionMetadata& fa3_metadata = attn_meta.fa3_metadata;

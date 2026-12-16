@@ -186,22 +186,6 @@ class _PageBatch(NamedTuple):
     lengths: torch.Tensor
 
 
-def _query_offsets(metadata: AttentionMetadata, device: torch.device, num_requests: int) -> torch.Tensor:
-    offsets = metadata.q_cu_seq_lens
-    if offsets is None:
-        lengths = metadata.q_seq_lens
-        if lengths is None:
-            raise ValueError("MiniMax-M3 requires query lengths or cumulative query offsets")
-        offsets = lengths.to(device=device).cumsum(0, dtype=torch.int32)
-    else:
-        offsets = offsets.to(device=device, dtype=torch.int32)
-    if offsets.numel() == num_requests:
-        offsets = torch.cat((offsets.new_zeros(1), offsets))
-    if offsets.numel() != num_requests + 1:
-        raise ValueError("MiniMax-M3 query offsets must cover all live requests")
-    return offsets.contiguous()
-
-
 def _prefill_block_table(metadata: AttentionMetadata, num_requests: int) -> torch.Tensor:
     """Dense prefill exposes KV pages in CSR form. Only the sparse layers need a padded table."""
     indptr = metadata.paged_kv_indptr
@@ -229,11 +213,14 @@ def _page_batch(context: ForwardContext, device: torch.device) -> _PageBatch:
     table = metadata.block_table
     if lengths is None or (table is None and not metadata.is_prefill):
         raise ValueError("MiniMax-M3 requires paged block tables and KV lengths")
+    q_cu_seq_lens = metadata.q_cu_seq_lens
+    if q_cu_seq_lens.numel() != lengths.numel() + 1:
+        raise ValueError("MiniMax-M3 query offsets must cover all live requests")
     if table is None:
         table = _prefill_block_table(metadata, lengths.numel())
     batch = _PageBatch(
         table.to(device=device, dtype=torch.int32).contiguous(),
-        _query_offsets(metadata, device, lengths.numel()),
+        q_cu_seq_lens.to(device=device, dtype=torch.int32).contiguous(),
         lengths.to(device=device, dtype=torch.int32).contiguous(),
     )
     context.layer_shared_cache[_PageBatch] = batch
@@ -325,7 +312,7 @@ class MiniMaxM3Attention(nn.Module):
         context = get_forward_context()
         metadata = context.metadata
         # A DP rank that captures an empty batch can replay it with live requests.
-        if q.shape[0] == 0 or (metadata.is_dummy and not in_acl_graph()):
+        if q.shape[0] == 0 or (len(metadata.q_cu_seq_lens_host_values) == 1 and not in_acl_graph()):
             return torch.zeros_like(q)
         cache = context.layer_caches[self.layer_id]
         slots = metadata.slot_mapping

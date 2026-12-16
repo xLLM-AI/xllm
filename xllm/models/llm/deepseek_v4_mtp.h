@@ -295,7 +295,8 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
           static_cast<int32_t>(cp_size_),
           cp_group_->rank(),
           cp_group_,
-          modified_input_params.attention.host.q_seq_lens,
+          util::make_q_seq_lens(
+              modified_input_params.attention.host.q_cu_seq_lens),
           modified_input_params.attention.host.kv_seq_lens,
           dsa.input_positions);
       if (cp_ctx.enabled()) {
@@ -472,13 +473,11 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     params.meta.q_max_seq_len = 1;
     params.meta.batch_forward_type = BatchForwardType::DECODE;
     params.attention.host.kv_seq_lens = {1};
-    params.attention.host.q_seq_lens = {1};
-    params.attention.host.q_cu_seq_lens = {1};
+    params.attention.host.q_cu_seq_lens = {0, 1};
     params.attention.device.kv_seq_lens =
         torch::tensor(params.attention.host.kv_seq_lens, cpu_int_options);
-    params.attention.device.q_seq_lens =
-        torch::tensor(params.attention.host.q_seq_lens, cpu_int_options);
-    params.attention.device.q_cu_seq_lens = torch::tensor({1}, cpu_int_options);
+    params.attention.device.q_cu_seq_lens =
+        torch::tensor(params.attention.host.q_cu_seq_lens, cpu_int_options);
     params.attention.device.kv_cache_tokens_nums =
         torch::tensor({1}, cpu_int_options);
     params.attention.host.kv_cache_tokens_nums = {1};
@@ -537,9 +536,9 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
       build_dsa_rope_metadata(dsa);
     }
 
-    if (dsa.actual_seq_lengths_kv.defined() && dsa.seq_lens_q.defined()) {
-      dsa.start_pos =
-          (dsa.actual_seq_lengths_kv - dsa.seq_lens_q).to(torch::kInt32);
+    if (dsa.actual_seq_lengths_kv.defined() && dsa.q_seq_lens.defined()) {
+      dsa.start_pos = (dsa.actual_seq_lengths_kv - dsa.q_seq_lens)
+                          .to(/*dtype=*/torch::kInt32);
     }
 
     build_precomputed_metadata(dsa, input_params);
@@ -582,7 +581,8 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
 
   void build_precomputed_metadata(layer::DSAMetadata& dsa,
                                   const ModelParams& params) const {
-    const bool is_prefill = params.meta.q_max_seq_len > 1;
+    const bool is_prefill =
+        util::max_query_len(params.attention.host.q_cu_seq_lens) > 1;
     layer::build_deepseek_v4_sparse_metadata(
         dsa, model_args_, dp_local_tp_size_, is_prefill);
   }

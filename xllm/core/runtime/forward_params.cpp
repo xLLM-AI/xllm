@@ -135,8 +135,7 @@ template <typename Attention>
 bool add_attention_to_plan(const Attention& source,
                            Attention& target,
                            ForwardInputBufferPlan& plan) {
-  return plan.add(source.device.q_seq_lens, target.device.q_seq_lens) &&
-         plan.add(source.device.kv_seq_lens, target.device.kv_seq_lens) &&
+  return plan.add(source.device.kv_seq_lens, target.device.kv_seq_lens) &&
          plan.add(source.device.q_cu_seq_lens, target.device.q_cu_seq_lens) &&
          plan.add(source.device.new_cache_slots,
                   target.device.new_cache_slots) &&

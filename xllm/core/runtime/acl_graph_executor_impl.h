@@ -55,8 +55,6 @@ struct AclGraphTaskUpdateContext;
 struct StaticGraphTaskSignature {
   int64_t linear_state_id = 0;
   int64_t num_accepted_tokens = 1;
-  int64_t query_start_loc_begin = 0;
-  int64_t query_start_loc_end = 0;
 
   bool operator==(const StaticGraphTaskSignature&) const = default;
 };
@@ -125,7 +123,7 @@ class AclGraph {
   std::atomic<bool> static_tasks_signaled_{false};
   bool first_hybrid_replay_after_capture_ = false;
   std::optional<StaticGraphTaskSignature> static_graph_task_signature_;
-  std::optional<std::array<const void*, 9>>
+  std::optional<std::array<const void*, 8>>
       bound_decode_input_addresses_at_capture_;
   torch::Tensor graph_input_tokens_;
   torch::Tensor graph_paged_attention_tiling_data_;

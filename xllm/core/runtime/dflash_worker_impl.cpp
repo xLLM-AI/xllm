@@ -59,9 +59,9 @@ torch::Tensor DFlashWorkerImpl::draft_positions_host(
     const auto& attention = input.input_params.attention.host;
     std::vector<int32_t> positions;
     positions.reserve(input.host_token_ids().numel());
-    for (size_t sequence = 0; sequence < attention.q_seq_lens.size();
-         ++sequence) {
-      const int32_t query_length = attention.q_seq_lens[sequence];
+    const auto q_seq_lens = util::q_seq_lens_view(attention.q_cu_seq_lens);
+    for (size_t sequence = 0; sequence < q_seq_lens.size(); ++sequence) {
+      const int32_t query_length = q_seq_lens[sequence];
       const int32_t start = attention.kv_seq_lens[sequence] - query_length;
       for (int32_t offset = 0; offset < query_length; ++offset) {
         positions.emplace_back(start + offset);
@@ -124,7 +124,7 @@ bool DFlashWorkerImpl::prepare_draft_metadata(ForwardInput& query_input) {
   buf.out_new_cache_slots.assign(num_decode_tokens_per_req, kPadSlotId);
   buf.out_block_tables = {kPaddingBlockId};
   buf.out_kv_seq_lens = {1};
-  buf.out_q_seq_lens = {num_decode_tokens_per_req};
+  buf.out_q_cu_seq_lens_ = {0, num_decode_tokens_per_req};
   buf.out_paged_kv_indptr = {0, 1};
   buf.out_paged_kv_indices = {kPaddingBlockId};
   buf.out_paged_kv_last_page_len = {1};
@@ -199,12 +199,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
   }
 
   ForwardInput query_input = make_draft_query_input(input);
-  if (!prepare_draft_metadata(query_input)) {
-    auto& meta = query_input.input_params.meta;
-    meta.batch_forward_type = BatchForwardType::DECODE;
-    meta.num_sequences *=
-        draft_impl_->context_.num_decode_tokens_per_req() / meta.q_max_seq_len;
-  }
+  prepare_draft_metadata(query_input);
   ForwardInput draft_forward_input;
   run_draft_forward(query_input, draft_forward_input, prepare_stream_.get());
 
@@ -251,7 +246,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
       const int32_t num_reqs = params.meta.num_sequences;
       CHECK_EQ(swa_blocks.dim(), 2);
       CHECK_LE(num_reqs, swa_blocks.size(/*dim=*/0));
-      CHECK_GE(lengths.q_seq_lens.size(), static_cast<size_t>(num_reqs));
+      const auto query_lengths = util::q_seq_lens_view(lengths.q_cu_seq_lens);
+      CHECK_GE(query_lengths.size(), static_cast<size_t>(num_reqs));
       CHECK_GE(lengths.kv_seq_lens.size(), static_cast<size_t>(num_reqs));
       const torch::Tensor host_blocks = to_cpu_contiguous(swa_blocks);
       const int32_t* block_ids = host_blocks.data_ptr<int32_t>();
@@ -260,7 +256,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
       std::vector<int32_t> grouped_swa_slots;
       grouped_swa_slots.reserve(positions.size());
       for (int32_t req_id = 0; req_id < num_reqs; ++req_id) {
-        const int32_t q_len = lengths.q_seq_lens[req_id];
+        const int32_t q_len = query_lengths[req_id];
         const int32_t kv_len = lengths.kv_seq_lens[req_id];
         CHECK_GE(kv_len, q_len)
             << "grouped prefill kv length must cover the query";

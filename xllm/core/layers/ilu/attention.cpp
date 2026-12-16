@@ -68,7 +68,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
   } else {
     output = torch::empty_like(query);
   }
-  if (attn_metadata.is_dummy) {
+  if (attn_metadata.q_cu_seq_lens_host_.size() == 1) {
     return std::make_tuple(output, output_lse);
   }
 
@@ -113,18 +113,19 @@ void AttentionImpl::prefill_forward(torch::Tensor& query,
   const int64_t head_size_v = enable_mla_ ? v_head_dim_ : head_size_;
   query = query.view({-1, num_heads_, head_size_});
   output = output.view({-1, num_heads_, head_size_v});
-  xllm::kernel::ilu::batch_prefill(query,
-                                   k_cache,
-                                   v_cache,
-                                   output,
-                                   attn_metadata.q_cu_seq_lens,
-                                   attn_metadata.kv_cu_seq_lens,
-                                   attn_metadata.block_table,
-                                   attn_metadata.max_query_len(),
-                                   attn_metadata.max_seq_len,
-                                   scale_,
-                                   attn_metadata.is_causal,
-                                   sliding_window_);
+  xllm::kernel::ilu::batch_prefill(
+      query,
+      k_cache,
+      v_cache,
+      output,
+      attn_metadata.q_cu_seq_lens,
+      attn_metadata.kv_cu_seq_lens,
+      attn_metadata.block_table,
+      util::max_query_len(attn_metadata.q_cu_seq_lens_host_),
+      attn_metadata.max_seq_len,
+      scale_,
+      attn_metadata.is_causal,
+      sliding_window_);
 }
 
 void AttentionImpl::decoder_forward(torch::Tensor& query,
@@ -143,7 +144,8 @@ void AttentionImpl::decoder_forward(torch::Tensor& query,
       attn_metadata.kv_seq_lens,
       v_cache,
       scale_,
-      attn_metadata.max_query_len() > 1 && attn_metadata.is_causal,
+      util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1 &&
+          attn_metadata.is_causal,
       sliding_window_);
 }
 

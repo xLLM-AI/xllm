@@ -80,15 +80,6 @@ py::object mtp_topk_indices(const ModelParams& params) {
 
 void register_xllm_runtime_module(py::module_& m) {
   register_attention_metadata_views(m);
-  py::class_<ExecutionBatchMetadata>(m, "InputBatchMetadata")
-      .def_readonly("num_reqs", &ExecutionBatchMetadata::num_reqs)
-      .def_readonly("num_tokens", &ExecutionBatchMetadata::num_tokens)
-      .def_readonly("num_scheduled_tokens",
-                    &ExecutionBatchMetadata::num_scheduled_tokens)
-      .def_readonly("num_computed_tokens",
-                    &ExecutionBatchMetadata::num_computed_tokens)
-      .def_readonly("query_start_loc", &ExecutionBatchMetadata::query_start_loc)
-      .def_readonly("is_prefilling", &ExecutionBatchMetadata::is_prefilling);
 
   py::class_<LayerSynchronizer, std::shared_ptr<LayerSynchronizer>>(
       m, "HostKVLoadSynchronizer")
@@ -411,9 +402,9 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
 
   py::object py_metadata =
       py::cast(PyAttentionMetadataView(attn_metadata, params));
-  py::object py_input_batch_metadata =
-      requires_input_batch_metadata_
-          ? py::cast(ExecutionBatchMetadata(params.meta.execution_batch))
+  py::object py_is_prefilling =
+      requires_input_batch_metadata_ && params.meta.is_prefilling_
+          ? py::cast(*params.meta.is_prefilling_)
           : py::none();
   COUNTER_INC(num_model_execution_total_eager);
 
@@ -507,7 +498,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     EncoderEmbeddingGatherVisitor gather(device_,
                                          mm_data.type(),
                                          params.attention.host.kv_seq_lens,
-                                         params.attention.host.q_seq_lens);
+                                         params.attention.host.q_cu_seq_lens);
     CHECK(mm_data.foreach (gather));
     CHECK(gather.finish(mm_data));
 
@@ -568,7 +559,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                                    expert_load_data,
                                    eplb_decode_token_mask,
                                    params.meta.is_graph_warmup,
-                                   py_input_batch_metadata,
+                                   py_is_prefilling,
                                    **graph_kwargs);
   if (py::isinstance<py::tuple>(hidden_obj)) {
     py::tuple output = hidden_obj.cast<py::tuple>();

@@ -131,7 +131,7 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
     auto& attn_metadata = *(modified_input_params.attn_metadata);
     if (positions.dim() == 2 && !mrope_section_.empty() &&
         (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
-         attn_metadata.max_query_len() > 1)) {
+         util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1)) {
       std::tie(attn_metadata.mrope_cos, attn_metadata.mrope_sin) =
           apply_mrope(positions);
     }
@@ -225,15 +225,16 @@ class Qwen3MoeModelImpl : public LlmModelImplBase<layer::Qwen3MoeDecoderLayer> {
       const int32_t num_sequences = params.meta.num_sequences;
       if (num_sequences > 0) {
         std::vector<torch::Tensor> req_mask_vec;
+        const auto& q_cu_seq_lens = params.attention.host.q_cu_seq_lens;
         req_mask_vec.reserve(num_sequences);
 
         for (int32_t j = 0; j < num_sequences; ++j) {
-          auto mask =
-              attn_mask_.gen_append_mask(params.attention.host.q_seq_lens[j],
-                                         params.attention.host.kv_seq_lens[j],
-                                         max_kv_seq,
-                                         h.dtype().toScalarType(),
-                                         h.device());
+          auto mask = attn_mask_.gen_append_mask(
+              q_cu_seq_lens[j + 1] - q_cu_seq_lens[j],
+              params.attention.host.kv_seq_lens[j],
+              max_kv_seq,
+              h.dtype().toScalarType(),
+              h.device());
           req_mask_vec.emplace_back(mask);
         }
         attn_mask = torch::cat(req_mask_vec, 0);

@@ -565,11 +565,9 @@ torch::Tensor RWKV7DecoderLayerImpl::forward(const torch::Tensor& x,
                                              torch::Tensor& v_first) {
   const int32_t num_seqs = input_params.meta.num_sequences;
 
-  std::vector<int32_t> seq_lens(static_cast<size_t>(num_seqs));
-  for (int32_t s = 0; s < num_seqs; ++s) {
-    seq_lens[static_cast<size_t>(s)] =
-        input_params.attention.host.q_seq_lens[static_cast<size_t>(s)];
-  }
+  auto seq_lens =
+      util::make_q_seq_lens(input_params.attention.host.q_cu_seq_lens);
+  seq_lens.resize(num_seqs);
 
   // Use scheduler-provided slot indices when available; otherwise fall back
   // to sequential slot assignment [0, 1, …, num_seqs-1].

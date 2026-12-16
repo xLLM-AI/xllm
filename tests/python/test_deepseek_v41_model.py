@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import replace
+from itertools import accumulate
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, cast
@@ -295,7 +296,7 @@ def test_moe_delegates_to_one_grouped_kernel_and_matches_all_expert_reference(
     selected: int,
     dtype: torch.dtype,
 ) -> None:
-    from xllm.python import distributed, kernels
+    from xllm.python import distributed
 
     torch.manual_seed(41)
     cfg = DeepseekV41Config.from_dict(
@@ -1006,11 +1007,11 @@ class _V41ForwardHarness:
             is_prefill=is_prefill,
             is_chunked_prefill=is_chunked_prefill,
             is_mixed=False,
-            is_dummy=False,
             multi_block_tables=[self.swa_bt, self.tok1_bt, self.tok2_bt],
             kv_seq_lens_host=torch.tensor(kv_lens, dtype=torch.int32, device=_HOST_DEVICE),
             kv_seq_lens_host_values=list(kv_lens),
-            q_seq_lens_host=torch.tensor(q_lens, dtype=torch.int32, device=_HOST_DEVICE),
+            q_cu_seq_lens_host_values=list(accumulate(q_lens, initial=0)),
+            q_cu_seq_lens=torch.tensor(list(accumulate(q_lens, initial=0)), dtype=torch.int32),
         )
         return self.executor.execute(input_ids, positions, metadata)
 
@@ -1051,10 +1052,8 @@ def test_compressor_math() -> None:
                 torch.tensor([[0]], dtype=torch.int32),
             ],
             kv_seq_lens=[kv_len],
-            q_seq_lens=[q_len],
+            q_cu_seq_lens=[0, q_len],
             positions=torch.arange(start, start + q_len, dtype=torch.int64),
-            is_prefill=False,
-            is_chunked_prefill=True,
         )
 
     def expected_key_row(latent: torch.Tensor, position: int) -> torch.Tensor:
@@ -1697,10 +1696,8 @@ def test_swa_cached_long_chunk_preserves_history(monkeypatch: pytest.MonkeyPatch
             torch.tensor([[0]], dtype=torch.int32),
         ],
         kv_seq_lens=[prefix_len + chunk_len],
-        q_seq_lens=[chunk_len],
+        q_cu_seq_lens=[0, chunk_len],
         positions=positions,
-        is_prefill=False,
-        is_chunked_prefill=True,
     )
     monkeypatch.setattr(
         csa2_attention_module,
@@ -1742,10 +1739,8 @@ def test_csa2_sink_normalizer_follows_loaded_flag(monkeypatch: pytest.MonkeyPatc
             torch.tensor([[0]], dtype=torch.int32),
         ],
         kv_seq_lens=[prefix_len + chunk_len],
-        q_seq_lens=[chunk_len],
+        q_cu_seq_lens=[0, chunk_len],
         positions=torch.arange(prefix_len, prefix_len + chunk_len),
-        is_prefill=False,
-        is_chunked_prefill=True,
     )
     monkeypatch.setattr(
         csa2_attention_module,
@@ -1789,10 +1784,8 @@ def test_compressor_cached_long_chunk_preserves_partial_group() -> None:
             multi_block_tables=[torch.tensor([[0, 1]], dtype=torch.int32)]
             + [torch.tensor([[0]], dtype=torch.int32)] * 2,
             kv_seq_lens=[end],
-            q_seq_lens=[x.shape[0]],
+            q_cu_seq_lens=[0, x.shape[0]],
             positions=positions,
-            is_prefill=False,
-            is_chunked_prefill=True,
         )
         ctx = Csa2LayerContext(
             x=x, qr=torch.zeros(x.shape[0], cfg.q_lora_rank), positions=positions, cos_sin_cache=cos_sin
@@ -1941,10 +1934,8 @@ def test_compressor_mixed_padding_preserves_live_rows(ctx_lens: list[int]) -> No
             torch.tensor([[0], [1]], dtype=torch.int32),
         ],
         kv_seq_lens=ctx_lens,
-        q_seq_lens=[1, 1],
+        q_cu_seq_lens=[0, 1, 2],
         positions=positions,
-        is_prefill=False,
-        is_chunked_prefill=True,
     )
     ctx = Csa2LayerContext(
         x=torch.randn(2, cfg.hidden_size),
@@ -2023,12 +2014,10 @@ def test_graph_tables_preserve_logical_swa_and_token_capacity(max_model_len: int
         dsa = backend._builder.build(
             multi_block_tables=tables,
             kv_seq_lens=[length, length],
-            q_seq_lens=[1, 1],
+            q_cu_seq_lens=[0, 1, 2],
             positions=torch.tensor([length - 1, length - 1]),
             enable_graph=True,
             graph_block_table_capacity_cols=columns,
-            is_prefill=False,
-            is_chunked_prefill=False,
         )
         positions = torch.arange(max(0, length - window), length)
         for seq in range(2):
@@ -2099,10 +2088,8 @@ def test_swa_first_prefill_ignores_unwritten_cache_rows(monkeypatch: pytest.Monk
     dsa = backend._builder.build(
         multi_block_tables=[torch.tensor([[0, 1]], dtype=torch.int32)] * 3,
         kv_seq_lens=[length],
-        q_seq_lens=[length],
+        q_cu_seq_lens=[0, length],
         positions=torch.arange(length),
-        is_prefill=True,
-        is_chunked_prefill=False,
     )
     monkeypatch.setattr(
         csa2_attention_module,
@@ -2136,10 +2123,8 @@ def test_compressed_attention_ignores_uncommitted_capacity(poison: float) -> Non
     dsa = backend._builder.build(
         multi_block_tables=[torch.tensor([[0, 1]], dtype=torch.int32), table, table],
         kv_seq_lens=[length],
-        q_seq_lens=[length],
+        q_cu_seq_lens=[0, length],
         positions=torch.arange(length),
-        is_prefill=True,
-        is_chunked_prefill=False,
     )
     dsa.is_acl_graph = True
     dsa.graph_token_capacity = 8
@@ -2179,10 +2164,9 @@ def test_empty_dp_attention_has_no_history_or_cache_writes(
     metadata = SimpleNamespace(
         multi_block_tables=[],
         kv_seq_lens_host=torch.ones(rows, dtype=torch.int32),
-        q_seq_lens_host=torch.ones(rows, dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0],
         is_prefill=False,
         is_chunked_prefill=False,
-        is_dummy=True,
         dsa_metadata=None,
         dsa_positions=torch.zeros(rows, dtype=torch.int64),
         dsa_cos_sin=None,

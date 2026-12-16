@@ -103,7 +103,8 @@ TEST_F(TwoRequestDecodeTest, AppendDecodeRowBuildsSlotsAndKvGeometry) {
   ModelParams params;
   build_decode_metadata(params, buf);
   EXPECT_TRUE(params.meta.batch_forward_type.is_decode());
-  EXPECT_EQ(params.meta.q_max_seq_len, 1);
+  EXPECT_EQ(params.attention.host.q_cu_seq_lens,
+            (std::vector<int32_t>{0, 1, 2}));
 }
 
 TEST(DecodeInputBuilderTest, PreservesRequestGroupsAndAbsoluteHistory) {
@@ -116,12 +117,7 @@ TEST(DecodeInputBuilderTest, PreservesRequestGroupsAndAbsoluteHistory) {
                          torch::tensor({40, 80}, torch::kInt),
                          torch::tensor({{0, 1, 2}, {3, 4, 5}}, torch::kInt),
                          {5, 9});
-  input.input_params.meta.execution_batch.num_reqs = 2;
-  input.input_params.meta.execution_batch.num_tokens = 2;
-  input.input_params.meta.execution_batch.num_scheduled_tokens = {1, 1};
-  input.input_params.meta.execution_batch.num_computed_tokens = {40, 80};
-  input.input_params.meta.execution_batch.query_start_loc = {0, 1, 2};
-  input.input_params.meta.execution_batch.is_prefilling = {0, 0};
+  input.input_params.meta.is_prefilling_.emplace(std::vector<uint8_t>{0, 0});
   const DecodeBatchContext context = make_decode_batch_context(input);
 
   DecodeBuildBuffers buffers;
@@ -141,14 +137,13 @@ TEST(DecodeInputBuilderTest, PreservesRequestGroupsAndAbsoluteHistory) {
   ModelParams params;
   params.meta.actual_num_sequences = 2;
   build_decode_metadata(params, buffers);
-  const std::vector<int32_t> query_lengths{1, 2};
   const std::vector<int32_t> kv_lengths{5, 10};
   const std::vector<int32_t> query_offsets{0, 1, 3};
-  EXPECT_EQ(params.attention.host.q_seq_lens, query_lengths);
+  EXPECT_EQ(params.attention.host.q_cu_seq_lens, query_offsets);
   EXPECT_EQ(params.attention.host.kv_seq_lens, kv_lengths);
   EXPECT_EQ(params.attention.host.block_tables.size(/*dim=*/0),
             kv_lengths.size());
-  EXPECT_EQ(params.meta.execution_batch.query_start_loc, query_offsets);
+  ASSERT_TRUE(params.meta.is_prefilling_);
 }
 
 TEST_F(TwoRequestDecodeTest,
@@ -163,8 +158,7 @@ TEST_F(TwoRequestDecodeTest,
   ModelParams params;
   build_decode_metadata(params, buffers);
   EXPECT_EQ(params.meta.num_sequences, 2);
-  EXPECT_TRUE(params.meta.execution_batch.query_start_loc.empty());
-  EXPECT_TRUE(params.meta.execution_batch.num_scheduled_tokens.empty());
+  EXPECT_FALSE(params.meta.is_prefilling_);
 }
 
 TEST(DecodeInputBuilderTest,
@@ -287,8 +281,8 @@ TEST(DecodeInputBuilderTest, VlmVerifyRowsPreserveVisionState) {
       input, /*num_decode_tokens_per_req=*/1, /*block_size=*/4);
   build_decode_metadata(input.input_params, buf);
 
-  EXPECT_EQ(input.input_params.attention.host.q_seq_lens,
-            std::vector<int32_t>({1, 1}));
+  EXPECT_EQ(input.input_params.attention.host.q_cu_seq_lens,
+            (std::vector<int32_t>{0, 1, 2}));
   const auto retained_pixels =
       input.input_params.multimodal->mm_data.get<torch::Tensor>("pixel_values");
   ASSERT_TRUE(retained_pixels.has_value());

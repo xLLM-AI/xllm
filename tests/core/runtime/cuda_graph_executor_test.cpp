@@ -20,6 +20,7 @@ limitations under the License.
 #include <cmath>
 #include <cstdlib>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -253,12 +254,13 @@ ModelParams MakeDecodeParams(const torch::Device& device) {
   p.meta.num_sequences = 1;
   p.meta.kv_max_seq_len = 4;
   p.meta.q_max_seq_len = 1;
+  p.attention.host.q_cu_seq_lens = {0, 1};
   p.enable_graph = false;  // executor will set metadata->enable_cuda_graph
 
   auto iopt = torch::TensorOptions().dtype(torch::kInt32).device(device);
-  p.attention.device.q_seq_lens = torch::tensor({1}, iopt);
   p.attention.device.kv_seq_lens = torch::tensor({4}, iopt);
-  p.attention.device.q_cu_seq_lens = torch::tensor({1}, iopt);
+  p.attention.device.q_cu_seq_lens =
+      torch::tensor(/*tensor_data_container=*/{0, 1}, iopt);
 
   // slot mapping for the single token -> last slot in the 4-length kv cache
   p.attention.device.new_cache_slots = torch::tensor({3}, iopt);
@@ -283,14 +285,16 @@ ModelParams MakeBatchDecodeParams(const torch::Device& device,
   p.meta.num_sequences = num_sequences;
   p.meta.kv_max_seq_len = 1;
   p.meta.q_max_seq_len = 1;
+  p.attention.host.q_cu_seq_lens.resize(num_sequences + 1);
+  std::iota(p.attention.host.q_cu_seq_lens.begin(),
+            p.attention.host.q_cu_seq_lens.end(),
+            /*value=*/0);
   p.enable_graph = false;
 
   torch::TensorOptions iopt =
       torch::TensorOptions().dtype(torch::kInt32).device(device);
-  p.attention.device.q_seq_lens = torch::ones({num_sequences}, iopt);
   p.attention.device.kv_seq_lens = torch::ones({num_sequences}, iopt);
-  p.attention.device.q_cu_seq_lens =
-      torch::arange(/*start=*/1, num_sequences + 1, iopt);
+  p.attention.device.q_cu_seq_lens = torch::arange(num_sequences + 1, iopt);
   p.attention.device.new_cache_slots =
       torch::arange(/*start=*/0, num_sequences, iopt);
   p.attention.device.block_tables =
@@ -312,12 +316,12 @@ ModelParams MakePrefillParams(const torch::Device& device, int32_t num_tokens) {
   p.meta.num_sequences = 1;
   p.meta.kv_max_seq_len = num_tokens;
   p.meta.q_max_seq_len = num_tokens;
+  p.attention.host.q_cu_seq_lens = {0, num_tokens};
   p.enable_graph = false;  // executor will set metadata->enable_cuda_graph
 
   auto iopt = torch::TensorOptions().dtype(torch::kInt32).device(device);
-  p.attention.device.q_seq_lens = torch::tensor({num_tokens}, iopt);
   p.attention.device.kv_seq_lens = torch::tensor({num_tokens}, iopt);
-  p.attention.device.q_cu_seq_lens = torch::tensor({num_tokens}, iopt);
+  p.attention.device.q_cu_seq_lens = torch::tensor({0, num_tokens}, iopt);
 
   // prefill writes all tokens into kv-cache slots [0, num_tokens)
   p.attention.device.new_cache_slots = torch::arange(0, num_tokens, iopt);
@@ -395,13 +399,14 @@ ModelParams make_multi_sequence_decode_params(const torch::Device& device) {
   p.meta.num_sequences = 2;
   p.meta.kv_max_seq_len = 9;
   p.meta.q_max_seq_len = 1;
+  p.attention.host.q_cu_seq_lens = {0, 1, 2};
   p.enable_graph = false;
 
   torch::TensorOptions iopt =
       torch::TensorOptions().dtype(torch::kInt32).device(device);
-  p.attention.device.q_seq_lens = torch::tensor({1, 1}, iopt);
   p.attention.device.kv_seq_lens = torch::tensor({4, 5}, iopt);
-  p.attention.device.q_cu_seq_lens = torch::tensor({1, 2}, iopt);
+  p.attention.device.q_cu_seq_lens =
+      torch::tensor(/*tensor_data_container=*/{0, 1, 2}, iopt);
   p.attention.device.new_cache_slots = torch::tensor({5, 7}, iopt);
   p.attention.device.block_tables =
       torch::tensor({{0, 1, 2, 3}, {4, 5, 6, 7}}, iopt);
@@ -470,10 +475,6 @@ TEST(CudaGraphExecutorTest, DecodeMetadataFastPathUpdatesPersistentBuffers) {
   EXPECT_TRUE(
       torch::equal(metadata->paged_kv_last_page_len.cpu(),
                    torch::tensor({1, 2, 1, 1}, torch::dtype(torch::kInt32))));
-  ASSERT_TRUE(metadata->qo_indptr.has_value());
-  EXPECT_TRUE(torch::equal(
-      metadata->qo_indptr.value().cpu(),
-      torch::tensor({0, 1, 2, 3, 4}, torch::dtype(torch::kInt32))));
   EXPECT_TRUE(torch::equal(metadata->block_table.cpu(),
                            params.attention.device.block_tables.cpu()));
 }
@@ -572,10 +573,6 @@ TEST(CudaGraphExecutorTest, DecodeMetadataFastPathFallbackMatchesLegacyPath) {
                            fallback_metadata->paged_kv_indices.cpu()));
   EXPECT_TRUE(torch::equal(fast_metadata->paged_kv_last_page_len.cpu(),
                            fallback_metadata->paged_kv_last_page_len.cpu()));
-  ASSERT_TRUE(fast_metadata->qo_indptr.has_value());
-  ASSERT_TRUE(fallback_metadata->qo_indptr.has_value());
-  EXPECT_TRUE(torch::equal(fast_metadata->qo_indptr.value().cpu(),
-                           fallback_metadata->qo_indptr.value().cpu()));
 }
 
 TEST(CudaGraphExecutorTest, BatchDecodeCaptureAndReplay) {
@@ -671,9 +668,6 @@ TEST(CudaGraphExecutorTest, BatchDecodePaddedBucket100CaptureAndReplay) {
       persistent.persistent_paged_kv_last_page_len(/*actual_batch_size=*/0)
           .size(0),
       112);
-  EXPECT_EQ(
-      persistent.persistent_decode_qo_indptr(/*actual_batch_size=*/0).size(0),
-      113);
   EXPECT_EQ(persistent.persistent_block_tables(/*actual_batch_size=*/0).size(0),
             112);
 
@@ -745,9 +739,6 @@ TEST(CudaGraphExecutorTest, BatchDecodeNoPaddingBucket100CaptureAndReplay) {
       persistent.persistent_paged_kv_last_page_len(/*actual_batch_size=*/0)
           .size(0),
       100);
-  EXPECT_EQ(
-      persistent.persistent_decode_qo_indptr(/*actual_batch_size=*/0).size(0),
-      101);
   EXPECT_EQ(persistent.persistent_block_tables(/*actual_batch_size=*/0).size(0),
             100);
 

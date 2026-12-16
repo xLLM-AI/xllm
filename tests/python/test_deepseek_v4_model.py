@@ -342,10 +342,9 @@ def _capture_test_model(
     metadata = SimpleNamespace(
         dsa_graph_mode=False,
         dsa_metadata=SimpleNamespace(input_rope_by_ratio={}),
-        is_dummy=True,
         is_prefill=False,
         is_chunked_prefill=False,
-        q_seq_lens_host=None,
+        q_cu_seq_lens_host_values=[0],
         kv_seq_lens_host=torch.empty(0, dtype=torch.int32),
     )
     monkeypatch.setattr(
@@ -445,9 +444,8 @@ def test_layer_capture_restores_global_rows_with_context_parallelism(
     )
     input_ids = torch.arange(1, token_count + 1)
     positions = torch.arange(token_count)
-    metadata.is_dummy = False
     metadata.is_prefill = True
-    metadata.q_seq_lens_host = torch.tensor([token_count])
+    metadata.q_cu_seq_lens_host_values = [0, token_count]
     metadata.kv_seq_lens_host = torch.tensor([token_count])
     for rotary in (model.rotary, model.compress_rotary):
         rotary.cos_sin_cache = torch.zeros((token_count, 2))

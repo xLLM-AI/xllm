@@ -366,7 +366,6 @@ class DeepseekV41Attention(Attention):
             num_heads=num_heads,
             num_kv_heads=1,
             head_dim=head_dim,
-            scale=head_dim**-0.5,
             sliding_window=cfg.sliding_window,
             layer_id=layer_id,
         )

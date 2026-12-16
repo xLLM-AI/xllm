@@ -257,7 +257,6 @@ class Qwen3VLVisionAttention(nn.Module):
             raise ValueError("vision num_heads must be divisible by tp_size")
         self.num_heads = num_heads // tp_size
         self.head_dim = hidden_size // num_heads
-        self.scaling = self.head_dim**-0.5
         local_hidden_size = self.num_heads * self.head_dim
         self.qkv = ColumnParallelLinear(hidden_size, 3 * local_hidden_size, tp_size, bias=True)
         self.proj = RowParallelLinear(local_hidden_size, hidden_size, tp_size, bias=True)
@@ -276,18 +275,7 @@ class Qwen3VLVisionAttention(nn.Module):
 
         q, k = _apply_vision_rotary(q, k, rotary_cos_full, rotary_sin_full)
 
-        # actual_seq (CPU cumulative per-frame lengths) is pre-computed once in
-        # the ViT forward and reused across all layers — see comment there.
-        attn_output = kernels.vision_fusion_attention(
-            q.contiguous(),
-            k.contiguous(),
-            v.contiguous(),
-            actual_seq_qlen=actual_seq,
-            actual_seq_kvlen=actual_seq,
-            num_heads=self.num_heads,
-            scale=self.scaling,
-            input_layout="TND",
-        )
+        attn_output = kernels.vision_fusion_attention(q, k, v, actual_seq_lengths=actual_seq)
         attn_output = attn_output.reshape(seq_length, -1).contiguous()
         return self.proj(attn_output)
 
