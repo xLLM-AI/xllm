@@ -978,6 +978,43 @@ class VLMTextBatchTest : public ::testing::Test {
   std::vector<int32_t> calls_;
 };
 
+TEST_F(VLMTextBatchTest, RejectsOnlyMediaRowsOnATextDecoder) {
+  auto factory = make_factory();
+  acquire_slots(/*count=*/3);
+  std::vector<MMData> data(3);
+  data[1] = MMData(MMType::IMAGE, MMItemVec{MMDataItem(MMType::IMAGE)});
+  auto requests =
+      factory->create_batch(std::vector<std::string>{"left", "image", "right"},
+                            std::move(data),
+                            {RequestParams{}},
+                            capture(/*size=*/3));
+
+  ASSERT_EQ(requests.size(), 3u);
+  EXPECT_NE(requests[0], nullptr);
+  EXPECT_EQ(requests[1], nullptr);
+  EXPECT_NE(requests[2], nullptr);
+  EXPECT_EQ(calls_, (std::vector<int32_t>{0, 1, 0}));
+  ASSERT_TRUE(outputs_[1].has_value());
+  EXPECT_EQ(outputs_[1]->status->code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 2);
+  requests.clear();
+  EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+TEST_F(VLMTextBatchTest, RejectsMediaWhenCountingChatTokens) {
+  auto factory = make_factory();
+  MMInputItem image;
+  image.type = MMType::IMAGE;
+  image.decode_image = torch::ones({3, 2, 2});
+  int32_t count = 0;
+  std::vector<Message> messages;
+  messages.emplace_back("user", std::string("image question"));
+  const Status status = factory->count_chat_tokens(
+      std::move(messages), RequestParams{}, MMInput({image}), count);
+  EXPECT_EQ(status.code(), StatusCode::INVALID_ARGUMENT);
+  EXPECT_EQ(status.message(), "Media input requires a multimodal model.");
+}
+
 TEST_F(VLMTextBatchTest, JsonReasoningUsesInstanceDefaultsAndRequestOverrides) {
   struct TestCase {
     const char* name;

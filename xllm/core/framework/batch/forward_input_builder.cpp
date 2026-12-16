@@ -668,7 +668,7 @@ ForwardInput ForwardInputBuilder::build_forward_input() {
         << "EPLB decode mask must align with flattened tokens.";
   }
 
-  ForwardInput forward_input(options_.is_multimodal);
+  ForwardInput forward_input(options_.use_vlm_transport);
 
   forward_input.token_ids = make_cpu_tensor(state_.flatten_tokens_vec);
   forward_input.token_ids_host = forward_input.token_ids;
@@ -730,12 +730,13 @@ ForwardInput ForwardInputBuilder::build_forward_input() {
       make_cpu_tensor(state_.paged_kv_last_page_len);
 #endif
 
-  if (options_.is_multimodal) {
+  if (options_.use_vlm_transport &&
+      (!mm_data_vec_.empty() || !state_.scheduled_mm_data_vec.empty())) {
     std::vector<MMData> batch_mm_data_vec = mm_data_vec_;
     batch_mm_data_vec.insert(batch_mm_data_vec.end(),
                              state_.scheduled_mm_data_vec.begin(),
                              state_.scheduled_mm_data_vec.end());
-    input_params.multimodal->mm_data.batch(batch_mm_data_vec);
+    input_params.multimodal->mm_data.batch(std::move(batch_mm_data_vec));
   }
 
   util::pad_2d_vector(state_.block_tables_vec, /*pad_value=*/0);

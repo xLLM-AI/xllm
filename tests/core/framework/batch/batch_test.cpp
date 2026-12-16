@@ -1577,7 +1577,7 @@ TEST(BatchTest, DecodeForwardInputMapsSparseMtpBootstrapRows) {
                            embedding.unsqueeze(0)));
 }
 
-TEST(BatchTest, NativeVlmPrefillSchedulesOnlyVisibleVisionItems) {
+TEST(BatchTest, MixedPrefillSchedulesOnlyVisibleVisionItems) {
   BlockManager::Options options;
   options.num_blocks(8).block_size(4);
   BlockManagerImpl manager(options);
@@ -1594,17 +1594,22 @@ TEST(BatchTest, NativeVlmPrefillSchedulesOnlyVisibleVisionItems) {
       {10, 11, 12, 13, 14},
       MMData(MMType::IMAGE, MMItemVec{visible_image, later_image}));
   sequence.add_blocks(BlockType::KV, manager.allocate(/*num_blocks=*/2));
+  Sequence text = make_basic_sequence({7, 8});
+  text.add_blocks(BlockType::KV, manager.allocate(/*num_blocks=*/1));
   Batch batch;
+  batch.add(&text, /*allowed_max_token=*/2);
   batch.add(&sequence, /*allowed_max_token=*/3);
 
   ForwardInput input = batch.prepare_forward_input(
-      ModelArgs(), /*thread_pool=*/nullptr, {.is_multimodal = true});
+      ModelArgs(), /*thread_pool=*/nullptr, {.use_vlm_transport = true});
 
-  ASSERT_TRUE(input.has_multimodal());
+  ASSERT_TRUE(input.uses_vlm_transport());
+  ASSERT_TRUE(input.input_params.has_multimodal_input());
+  EXPECT_FALSE(input.uses_mrope());
   EXPECT_TRUE(input.input_params.meta.batch_forward_type.is_prefill());
-  EXPECT_EQ(input.input_params.meta.num_sequences, 1);
-  EXPECT_TRUE(equal(input.token_ids, std::vector<int32_t>{10, 11, 12}));
-  EXPECT_TRUE(equal(input.positions, std::vector<int32_t>{0, 1, 2}));
+  EXPECT_EQ(input.input_params.meta.num_sequences, 2);
+  EXPECT_TRUE(equal(input.token_ids, std::vector<int32_t>{7, 8, 10, 11, 12}));
+  EXPECT_TRUE(equal(input.positions, std::vector<int32_t>{0, 1, 0, 1, 2}));
   const MMBatchData& vision = input.input_params.multimodal->mm_data;
   ASSERT_TRUE(vision.valid());
   ASSERT_EQ(vision.mm_data_vec().size(), 1u);
@@ -1613,7 +1618,7 @@ TEST(BatchTest, NativeVlmPrefillSchedulesOnlyVisibleVisionItems) {
   const MMItemVec& scheduled_items = scheduled_data.items<MMItemVec>();
   ASSERT_EQ(scheduled_items.size(), 1u);
   const MMItemState& scheduled_state = scheduled_items.front().state();
-  EXPECT_EQ(scheduled_state.seq_index(), 0);
+  EXPECT_EQ(scheduled_state.seq_index(), 1);
   EXPECT_EQ(scheduled_state.schedule_data().start_pos, 0);
   EXPECT_EQ(scheduled_state.schedule_data().end_pos, 2);
   const auto pixels = vision.get<torch::Tensor>("pixel_values");
@@ -1636,14 +1641,14 @@ TEST(BatchTest, NativeVlmDecodeKeepsDomainWithoutVisionPayload) {
   Batch batch({&sequence});
 
   ForwardInput input = batch.prepare_forward_input(
-      ModelArgs(), /*thread_pool=*/nullptr, {.is_multimodal = true});
+      ModelArgs(), /*thread_pool=*/nullptr, {.use_vlm_transport = true});
 
-  ASSERT_TRUE(input.has_multimodal());
+  ASSERT_TRUE(input.uses_vlm_transport());
   EXPECT_TRUE(input.input_params.meta.batch_forward_type.is_decode());
   EXPECT_EQ(input.input_params.meta.num_sequences, 1);
   EXPECT_TRUE(equal(input.token_ids, std::vector<int32_t>{13}));
   EXPECT_TRUE(equal(input.positions, std::vector<int32_t>{3}));
-  EXPECT_FALSE(input.input_params.multimodal->mm_data.valid());
+  EXPECT_FALSE(input.input_params.has_multimodal_input());
   EXPECT_TRUE(input.input_params.multimodal->mm_data.mm_data_vec().empty());
   EXPECT_TRUE(sequence.mm_data().valid());
 }
@@ -1666,16 +1671,17 @@ TEST(BatchTest, NativeVlmChunkRetainsAllMropePositionAxes) {
     Batch batch;
     batch.add(&sequence, /*allowed_max_token=*/2);
     input = batch.prepare_forward_input(
-        args, /*thread_pool=*/nullptr, {.is_multimodal = true});
+        args, /*thread_pool=*/nullptr, {.use_vlm_transport = true});
   }
   sequence.set_mrope_positions(torch::Tensor());
 
   const torch::Tensor expected_positions =
       torch::tensor({{1, 2}, {11, 12}, {21, 22}}, torch::kInt);
-  ASSERT_TRUE(input.has_multimodal());
+  ASSERT_TRUE(input.uses_vlm_transport());
   EXPECT_TRUE(input.input_params.meta.batch_forward_type.is_chunked_prefill());
   EXPECT_TRUE(equal(input.token_ids, std::vector<int32_t>{11, 12}));
-  EXPECT_EQ(input.positions.dim(), 2);
+  EXPECT_FALSE(input.input_params.has_multimodal_input());
+  EXPECT_TRUE(input.uses_mrope());
   EXPECT_TRUE(torch::equal(input.positions, expected_positions));
   EXPECT_TRUE(torch::equal(input.positions_host, expected_positions));
 }

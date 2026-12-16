@@ -68,7 +68,10 @@ class ModelParams final {
     return params;
   }
 
-  bool has_multimodal() const { return multimodal.has_value(); }
+  bool has_multimodal_input() const {
+    return multimodal.has_value() && multimodal->mm_data.valid();
+  }
+
   bool record_layer(uint32_t layer_idx, const torch::Device& device) const {
 #if defined(USE_NPU)
     if (parallel.layer_synchronizer) {
@@ -99,7 +102,7 @@ class ModelParams final {
   AttentionInput attention;
   EmbeddingInput embedding;
   ParallelInput parallel;
-  // Presence identifies a VLM, including decode steps without visual data.
+  // The VLM wire format includes this slot even on steps without media.
   std::optional<VlmVisionInput> multimodal;
   ExpertInput expert;
   GraphInput graph;

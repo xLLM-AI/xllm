@@ -110,7 +110,7 @@ TEST_F(MultimodalForwardInputFactoryTest,
   batches[0].add(&prefill);
   batches[1].add(&decode);
   ForwardInputFactoryOptions options;
-  options.input_options.is_multimodal = true;
+  options.input_options.use_vlm_transport = true;
   options.dp_size = 2;
   options.input_options.build_eplb_decode_token_mask = true;
   ModelArgs model_args;
@@ -166,7 +166,7 @@ TEST_F(MultimodalForwardInputFactoryTest,
       BatchGroup batches(2);
       batches[1].add(&sequence);
       ForwardInputFactoryOptions options;
-      options.input_options.is_multimodal = true;
+      options.input_options.use_vlm_transport = true;
       options.dp_size = 2;
       options.enable_graph = enable_graph;
       ForwardInputFactory factory(options);
@@ -195,7 +195,7 @@ TEST_F(MultimodalForwardInputFactoryTest,
 TEST_F(MultimodalForwardInputFactoryTest, AllEmptyGroupClearsPreviousInputs) {
   ScopedGraphMode graph_mode(/*enabled=*/false);
   ForwardInputFactoryOptions options;
-  options.input_options.is_multimodal = true;
+  options.input_options.use_vlm_transport = true;
   options.dp_size = 2;
   options.enable_graph = true;
   ForwardInputFactory factory(options);
@@ -227,7 +227,7 @@ TEST_F(MultimodalForwardInputFactoryTest,
     warmup.kv_state().set_kv_cache_tokens_num(2);
     warmup.append_token(Token(3));
     ForwardInputFactoryOptions options;
-    options.input_options.is_multimodal = true;
+    options.input_options.use_vlm_transport = true;
     options.dp_size = 2;
     options.enable_graph = true;
     ForwardInputFactory factory(options);

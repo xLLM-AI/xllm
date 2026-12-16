@@ -833,6 +833,7 @@ struct ModelArgs {
   FORWARD_PROPERTY(int32_t, video_start_token_id, multimodal_token_args);
   FORWARD_PROPERTY(int32_t, video_end_token_id, multimodal_token_args);
 
+  PROPERTY(bool, supports_multimodal) = false;
   PROPERTY(VisionArgs, vision_args);
 
   FORWARD_PROPERTY(int32_t, query_num, vision_args);

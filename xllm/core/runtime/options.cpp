@@ -40,6 +40,12 @@ Options& Options::cache_namespace(CacheNamespace cache_namespace) {
   return is_draft_engine(cache_namespace == CacheNamespace::SPEC_DRAFT);
 }
 
+int64_t Options::encoder_cache_size_bytes(const ModelArgs& args) const {
+  return args.supports_multimodal() && cache_namespace() == CacheNamespace::MAIN
+             ? max_encoder_cache_size() * 1024 * 1024
+             : 0;
+}
+
 int64_t Options::effective_kv_cache_tp_size(int64_t tp_size) const {
   return is_draft_engine() && enable_mtp_draft_body_tp1() ? 1 : tp_size;
 }
