@@ -17,33 +17,22 @@ limitations under the License.
 
 #include <nlohmann/json.hpp>
 #include <string>
+
 namespace xllm {
-inline bool thinking_enabled(const nlohmann::json& chat_template_kwargs,
+inline bool thinking_enabled(const nlohmann::json& kwargs,
                              const std::string& reasoning_parser_format) {
-  // Default to true if reasoning_parser is configured
-  // This matches chat template defaults for models like glm47 that enable
-  // thinking by default
-  bool default_value = !reasoning_parser_format.empty();
-
-  if (chat_template_kwargs.empty()) {
-    return default_value;
+  bool has_flag = false;
+  for (const auto* key : {"enable_thinking", "thinking"}) {
+    const auto it = kwargs.find(key);
+    if (it == kwargs.end()) {
+      continue;
+    }
+    if (it->is_boolean() && it->get<bool>()) {
+      return true;
+    }
+    has_flag = true;
   }
-
-  // Check for explicit enable_thinking or thinking setting
-  // qwen3 and glm45/glm47 use enable_thinking and deepseek-v3 uses thinking
-  if (chat_template_kwargs.contains("enable_thinking") ||
-      chat_template_kwargs.contains("thinking")) {
-    auto get_bool_val = [&](const char* key) {
-      auto it = chat_template_kwargs.find(key);
-      if (it != chat_template_kwargs.end() && it->is_boolean()) {
-        return it->get<bool>();
-      }
-      return false;
-    };
-    return get_bool_val("enable_thinking") || get_bool_val("thinking");
-  }
-
-  return default_value;
+  return !has_flag && !reasoning_parser_format.empty();
 }
 
 }  // namespace xllm

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
-from enum import Enum
 from numbers import Integral
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -29,30 +28,11 @@ import torch.nn.functional as F
 import torch_npu
 
 from xllm.python import distributed
-from xllm.python.model_executor.forward_context import get_execution_context, get_forward_context
+from xllm.python.model_executor.forward_context import get_forward_context
 from xllm.python.model_executor.forward_context import in_acl_graph as _in_acl_graph_capture
 
 if TYPE_CHECKING:
     from xllm_weight_loader import StateDict
-
-
-# torch_npu uses numeric SOC_VERSION values for the A3/A5 dispatch-v2 API.
-_SOC_VERSION_A3_MIN = 250
-_SOC_VERSION_A3_MAX = 255
-_SOC_VERSION_A5 = 260
-_SOC_VERSION_A5_MIN = 300
-
-
-# Configuration and tensor metadata
-
-
-class MoECommType(str, Enum):
-    """Supported routed-expert communication strategies."""
-
-    ALL_GATHER = "all_gather"
-    ALL_TO_ALL = "all_to_all"
-    MC2 = "mc2"
-    AUTO = "auto"
 
 
 @dataclass(frozen=True)
@@ -65,8 +45,6 @@ class MoEParallelConfig:
     ep_rank: int
     dp_size: int = 1
     dp_rank: int = 0
-    comm_type: MoECommType = MoECommType.ALL_GATHER
-    mc2_tokens_capacity: int = 512
     tp_group_name: str = "moe_tp"
     ep_group_name: str = "moe_ep"
     input_tp_size: int = 0
@@ -80,8 +58,6 @@ class MoEParallelConfig:
             raise ValueError("MoE EP rank and size are invalid")
         if self.dp_size <= 0 or not 0 <= self.dp_rank < self.dp_size:
             raise ValueError("MoE DP rank and size are invalid")
-        if self.mc2_tokens_capacity <= 0:
-            raise ValueError("MoE MC2 token capacity must be positive")
         input_tp_size = self.input_tp_size or self.tp_size
         input_tp_rank = self.tp_rank if self.input_tp_rank < 0 else self.input_tp_rank
         object.__setattr__(self, "input_tp_size", input_tp_size)
@@ -151,14 +127,6 @@ class MoERoutingResult:
     topk_weights: torch.Tensor
 
 
-@dataclass(frozen=True, slots=True)
-class MC2ExecutionContext:
-    """Static MC2 bucket and live mask owned by a decode graph entry."""
-
-    padded_num_tokens: int
-    active_mask: torch.Tensor
-
-
 @dataclass(frozen=True)
 class MoEPrepareOutput:
     """Tensors prepared for routing and routed-expert execution."""
@@ -166,7 +134,6 @@ class MoEPrepareOutput:
     hidden_states: torch.Tensor
     router_logits: torch.Tensor
     padded_hidden_states_shape: torch.Size | None = None
-    active_mask: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -175,7 +142,6 @@ class MoETokenDispatchInput:
 
     hidden_states: torch.Tensor
     routing: MoERoutingResult
-    active_mask: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -230,20 +196,7 @@ class SituAndMul(nn.Module):
 # Expert routing
 
 
-class MoERouter(ABC):
-    """Select routed experts from model-produced router logits."""
-
-    @abstractmethod
-    def select_experts(
-        self,
-        hidden_states: torch.Tensor,
-        router_logits: torch.Tensor,
-        correction_bias: torch.Tensor | None = None,
-    ) -> MoERoutingResult:
-        raise NotImplementedError
-
-
-class GroupedTopKRouter(MoERouter):
+class GroupedTopKRouter:
     """Grouped top-k router using PyTorch on CPU and torch_npu on NPU."""
 
     def __init__(self, config: MoERouterConfig) -> None:
@@ -399,7 +352,7 @@ class PrepareAndFinalize(ABC):
         raise NotImplementedError
 
 
-class _ExpertParallelPrepareAndFinalize(PrepareAndFinalize):
+class ExpertParallelPrepareAndFinalize(PrepareAndFinalize):
     """Shared EP token-padding and MoE-TP reduction helpers."""
 
     def __init__(self, config: MoEParallelConfig) -> None:
@@ -532,7 +485,7 @@ class _ExpertParallelPrepareAndFinalize(PrepareAndFinalize):
         return hidden_states[: self._num_tokens]
 
 
-class AllGatherPrepareAndFinalize(_ExpertParallelPrepareAndFinalize):
+class AllGatherPrepareAndFinalize(ExpertParallelPrepareAndFinalize):
     """Gather EP tokens before experts and reduce-scatter their outputs."""
 
     def __init__(self, config: MoEParallelConfig) -> None:
@@ -707,7 +660,7 @@ class AllGatherPrepareAndFinalize(_ExpertParallelPrepareAndFinalize):
         return self._reduce_tp(hidden_states, reduce_results)
 
 
-class AllToAllPrepareAndFinalize(_ExpertParallelPrepareAndFinalize):
+class AllToAllPrepareAndFinalize(ExpertParallelPrepareAndFinalize):
     """Keep local tokens for explicit EP all-to-all dispatch/combine."""
 
     def prepare(
@@ -738,124 +691,6 @@ class AllToAllPrepareAndFinalize(_ExpertParallelPrepareAndFinalize):
         return hidden_states
 
 
-class MC2PrepareAndFinalize(_ExpertParallelPrepareAndFinalize):
-    """Pad uneven EP batches and provide MC2's active-token mask."""
-
-    def prepare(
-        self,
-        hidden_states: torch.Tensor,
-        router_logits: torch.Tensor,
-    ) -> MoEPrepareOutput:
-        self._num_tokens = hidden_states.shape[0]
-        context = get_forward_context()
-        mc2_context = get_execution_context(MC2ExecutionContext)
-        context_pad = mc2_context.padded_num_tokens if mc2_context is not None else None
-        context_mask = mc2_context.active_mask if mc2_context is not None else None
-        if self._config.partitions_replicated_input:
-            tp_size = self._config.input_tp_size
-            tp_rank = self._config.input_tp_rank
-            if context_pad is None:
-                if _in_acl_graph_capture():
-                    raise ValueError("MC2 graph execution requires a static token bucket and mask")
-                max_tokens = max(self._max_tokens_across_dp(hidden_states), self._num_tokens)
-                padded_tokens = (max_tokens + tp_size - 1) // tp_size * tp_size
-            else:
-                padded_tokens = int(context_pad)
-            if padded_tokens < self._num_tokens or padded_tokens % tp_size:
-                raise ValueError("MC2 token bucket must cover the input and be divisible by input TP")
-            if padded_tokens > self._config.mc2_tokens_capacity:
-                raise ValueError(f"MC2 token count {padded_tokens} exceeds capacity {self._config.mc2_tokens_capacity}")
-            if context_mask is not None:
-                if context_mask.dtype != torch.bool or tuple(context_mask.shape) != (padded_tokens,):
-                    raise ValueError("MC2 mask must cover the complete padded input before TP partitioning")
-                active_mask = context_mask
-            else:
-                if _in_acl_graph_capture():
-                    raise ValueError("MC2 graph execution requires a static active-token mask")
-                counts = getattr(
-                    context.metadata,
-                    "dp_execution_token_counts",
-                    (),
-                )
-                logical_tokens = (
-                    int(counts[self._config.dp_rank]) if len(counts) == self._config.dp_size else self._num_tokens
-                )
-                active_mask = torch.arange(padded_tokens, device=hidden_states.device) < logical_tokens
-            pad_size = padded_tokens - self._num_tokens
-            if pad_size:
-                hidden_states = F.pad(hidden_states, (0, 0, 0, pad_size))
-                router_logits = F.pad(router_logits, (0, 0, 0, pad_size))
-            padded_shape = hidden_states.shape
-            return MoEPrepareOutput(
-                hidden_states=torch.tensor_split(hidden_states, tp_size, dim=0)[tp_rank],
-                router_logits=torch.tensor_split(router_logits, tp_size, dim=0)[tp_rank],
-                padded_hidden_states_shape=padded_shape,
-                active_mask=torch.tensor_split(active_mask, tp_size, dim=0)[tp_rank],
-            )
-        if context_pad is not None:
-            max_tokens = int(context_pad)
-            if max_tokens < self._num_tokens or max_tokens > self._config.mc2_tokens_capacity:
-                raise ValueError("MC2 static token bucket must cover the input and fit capacity")
-            if context_mask is None or context_mask.dtype != torch.bool or tuple(context_mask.shape) != (max_tokens,):
-                raise ValueError("MC2 static active-token mask must cover the token bucket")
-            pad_size = max_tokens - self._num_tokens
-            return MoEPrepareOutput(
-                hidden_states=F.pad(hidden_states, (0, 0, 0, pad_size)),
-                router_logits=F.pad(router_logits, (0, 0, 0, pad_size)),
-                padded_hidden_states_shape=torch.Size((max_tokens, hidden_states.shape[1])),
-                active_mask=context_mask,
-            )
-        if _in_acl_graph_capture():
-            raise ValueError("MC2 graph execution requires a static token bucket and mask")
-        if self._config.ep_size == 1:
-            active_mask = torch.ones(
-                self._num_tokens,
-                dtype=torch.bool,
-                device=hidden_states.device,
-            )
-            return MoEPrepareOutput(
-                hidden_states,
-                router_logits,
-                active_mask=active_mask,
-            )
-
-        token_counts = self._gather_token_counts(hidden_states)
-        max_tokens = int(token_counts.max().item())
-        if max_tokens > self._config.mc2_tokens_capacity:
-            raise ValueError(f"MC2 token count {max_tokens} exceeds capacity {self._config.mc2_tokens_capacity}")
-        active_mask = (
-            torch.arange(
-                max_tokens,
-                device=hidden_states.device,
-            )
-            < self._num_tokens
-        )
-        pad_size = max_tokens - self._num_tokens
-        if pad_size > 0:
-            hidden_states = F.pad(hidden_states, (0, 0, 0, pad_size))
-            router_logits = F.pad(router_logits, (0, 0, 0, pad_size))
-        return MoEPrepareOutput(
-            hidden_states=hidden_states,
-            router_logits=router_logits,
-            padded_hidden_states_shape=hidden_states.shape,
-            active_mask=active_mask,
-        )
-
-    def finalize(
-        self,
-        hidden_states: torch.Tensor,
-        reduce_results: bool,
-        padded_hidden_states_shape: torch.Size | None = None,
-    ) -> torch.Tensor:
-        hidden_states = self._reduce_tp(hidden_states, reduce_results)
-        if self._config.partitions_replicated_input:
-            return self._gather_partitioned_output(
-                hidden_states,
-                padded_hidden_states_shape,
-            )
-        return hidden_states[: self._num_tokens]
-
-
 # Token dispatch and combine
 
 
@@ -869,20 +704,20 @@ def _in_prefill() -> bool:
 
 
 @dataclass(frozen=True)
-class _NativeCombineMetadata:
+class NativeCombineMetadata:
     token_indices: torch.Tensor
     routing_weights: torch.Tensor
     num_tokens: int
 
 
 @dataclass(frozen=True)
-class _FusedCombineMetadata:
+class FusedCombineMetadata:
     expanded_row_indices: torch.Tensor
     routing_weights: torch.Tensor
 
 
 @dataclass(frozen=True)
-class _AllToAllCombineMetadata:
+class AllToAllCombineMetadata:
     input_splits: list[int]
     output_splits: list[int]
     topk_weights: torch.Tensor
@@ -890,51 +725,6 @@ class _AllToAllCombineMetadata:
     reversed_global_input_permutation_mapping: torch.Tensor | None
     hidden_shape: torch.Size
     hidden_shape_before_permute: torch.Size
-
-
-@dataclass(frozen=True)
-class _LegacyAllToAllCombineMetadata:
-    input_splits: list[int]
-    output_splits: list[int]
-    token_indices: torch.Tensor
-    routing_weights: torch.Tensor
-    inverse_receive_order: torch.Tensor
-    num_tokens: int
-
-
-def _all_to_all(
-    x: torch.Tensor,
-    output_split_sizes: list[int],
-    input_split_sizes: list[int],
-    group_name: str,
-) -> torch.Tensor:
-    """Exchange token rows eagerly using PyTorch without a shared custom op."""
-    if group_name != "moe_ep":
-        raise ValueError("Kimi MoE uses the mainline moe_ep group")
-    group = distributed.get_process_group(x.device, group_name)
-    world_size = group.size()
-    if len(output_split_sizes) != world_size:
-        raise ValueError("all-to-all output splits must match group size")
-    if len(input_split_sizes) != world_size:
-        raise ValueError("all-to-all input splits must match group size")
-    if any(size < 0 for size in (*input_split_sizes, *output_split_sizes)):
-        raise ValueError("all-to-all splits must be nonnegative")
-    if sum(input_split_sizes) != x.shape[0]:
-        raise ValueError("all-to-all input splits must match tensor size")
-    output = x.new_empty((sum(output_split_sizes), *x.shape[1:]))
-    if world_size == 1:
-        if output_split_sizes != input_split_sizes:
-            raise ValueError("single-rank all-to-all input and output splits must match")
-        output.copy_(x)
-        return output
-    dist.all_to_all_single(
-        output,
-        x.contiguous(),
-        output_split_sizes=output_split_sizes,
-        input_split_sizes=input_split_sizes,
-        group=group,
-    )
-    return output
 
 
 def _async_all_to_all(
@@ -947,11 +737,19 @@ def _async_all_to_all(
         raise ValueError("Kimi MoE uses the mainline moe_ep group")
     group = distributed.get_process_group(input_tensor.device, group_name)
     if group.size() == 1:
-        # Reuse the synchronous adapter's split validation and local copy.
-        return _all_to_all(input_tensor, output_split_sizes, input_split_sizes, group_name), None
-    output = input_tensor.new_empty(
-        (sum(output_split_sizes), *input_tensor.shape[1:]),
-    )
+        if input_split_sizes != [input_tensor.shape[0]] or output_split_sizes != input_split_sizes:
+            raise ValueError("Invalid single-rank split sizes")
+        return input_tensor.clone(), None
+    output = input_tensor.new_empty((sum(output_split_sizes), *input_tensor.shape[1:]))
+    if not all(input_split_sizes) or not all(output_split_sizes):
+        distributed.all_to_all_single_(
+            output,
+            input_tensor.contiguous(),
+            group,
+            output_split_sizes=output_split_sizes,
+            input_split_sizes=input_split_sizes,
+        )
+        return output, None
     handle = dist.all_to_all_single(
         output,
         input_tensor.contiguous(),
@@ -961,17 +759,6 @@ def _async_all_to_all(
         async_op=True,
     )
     return output, handle
-
-
-@dataclass(frozen=True)
-class _MC2CombineMetadata:
-    topk_ids: torch.Tensor
-    topk_weights: torch.Tensor
-    ep_recv_counts: torch.Tensor
-    tp_recv_counts: torch.Tensor
-    assist_info: torch.Tensor
-    expand_scales: torch.Tensor
-    active_mask: torch.Tensor | None
 
 
 class MoETokenDispatcher(ABC):
@@ -1040,7 +827,7 @@ class NativeTokenDispatcher(MoETokenDispatcher):
             hidden_states=sorted_hidden_states,
             group_list=group_list,
             group_list_type=1,
-            combine_metadata=_NativeCombineMetadata(
+            combine_metadata=NativeCombineMetadata(
                 token_indices=sorted_token_indices,
                 routing_weights=sorted_weights,
                 num_tokens=num_tokens,
@@ -1052,7 +839,7 @@ class NativeTokenDispatcher(MoETokenDispatcher):
         hidden_states: torch.Tensor,
         combine_metadata: object,
     ) -> torch.Tensor:
-        if not isinstance(combine_metadata, _NativeCombineMetadata):
+        if not isinstance(combine_metadata, NativeCombineMetadata):
             raise TypeError("Native dispatcher received incompatible metadata")
         output = hidden_states.new_zeros((combine_metadata.num_tokens, hidden_states.shape[-1]))
         weighted_output = hidden_states * combine_metadata.routing_weights.to(hidden_states).unsqueeze(-1)
@@ -1127,7 +914,7 @@ class FusedAllGatherTokenDispatcher(MoETokenDispatcher):
             hidden_states=sorted_hidden_states,
             group_list=expert_tokens.to(torch.int64),
             group_list_type=1,
-            combine_metadata=_FusedCombineMetadata(
+            combine_metadata=FusedCombineMetadata(
                 expanded_row_indices=expanded_row_indices,
                 routing_weights=routing_weights,
             ),
@@ -1139,7 +926,7 @@ class FusedAllGatherTokenDispatcher(MoETokenDispatcher):
         hidden_states: torch.Tensor,
         combine_metadata: object,
     ) -> torch.Tensor:
-        if not isinstance(combine_metadata, _FusedCombineMetadata):
+        if not isinstance(combine_metadata, FusedCombineMetadata):
             raise TypeError("Fused dispatcher received incompatible metadata")
         return torch_npu.npu_moe_token_unpermute(
             permuted_tokens=hidden_states,
@@ -1148,7 +935,7 @@ class FusedAllGatherTokenDispatcher(MoETokenDispatcher):
         )
 
 
-class VaAllToAllTokenDispatcher(MoETokenDispatcher):
+class AllToAllTokenDispatcher(MoETokenDispatcher):
     def __init__(
         self,
         config: MoEParallelConfig,
@@ -1200,12 +987,7 @@ class VaAllToAllTokenDispatcher(MoETokenDispatcher):
         # histc returns exactly num_experts bins. The frozen EP config and
         # constructor divisibility check guarantee
         # num_experts == ep_size * num_local_experts for this reshape.
-        input_splits = (
-            local_counts.reshape(self._config.ep_size, self._num_local_experts)
-            .sum(dim=1)
-            .to(device="cpu", dtype=torch.int64)
-            .tolist()
-        )
+        send_counts = local_counts.reshape(self._config.ep_size, self._num_local_experts).sum(dim=1)
         global_counts = distributed.all_gather(
             local_counts,
             dim=0,
@@ -1214,7 +996,9 @@ class VaAllToAllTokenDispatcher(MoETokenDispatcher):
         ).reshape(self._config.ep_size, self._num_experts)
         local_slice = slice(self._first_expert_id, self._first_expert_id + self._num_local_experts)
         global_local_counts = global_counts[:, local_slice]
-        output_splits = global_local_counts.sum(dim=1).to(device="cpu", dtype=torch.int64).tolist()
+        input_splits, output_splits = (
+            torch.stack((send_counts, global_local_counts.sum(dim=1))).to(device="cpu", dtype=torch.int64).tolist()
+        )
         group_list = global_local_counts.sum(dim=0).to(torch.int64)
 
         num_out_tokens = topk_ids.numel()
@@ -1252,6 +1036,7 @@ class VaAllToAllTokenDispatcher(MoETokenDispatcher):
             global_expert_indices = torch.repeat_interleave(
                 self._expert_ids_for_device(grouped_hidden_states.device),
                 global_local_counts.reshape(-1).to(torch.int64),
+                output_size=grouped_hidden_states.shape[0],
             )
             grouped_hidden_states, reversed_global = torch_npu.npu_moe_token_permute(
                 tokens=grouped_hidden_states,
@@ -1268,7 +1053,7 @@ class VaAllToAllTokenDispatcher(MoETokenDispatcher):
             hidden_states=grouped_hidden_states,
             group_list=group_list,
             group_list_type=1,
-            combine_metadata=_AllToAllCombineMetadata(
+            combine_metadata=AllToAllCombineMetadata(
                 input_splits=input_splits,
                 output_splits=output_splits,
                 topk_weights=topk_weights,
@@ -1285,7 +1070,7 @@ class VaAllToAllTokenDispatcher(MoETokenDispatcher):
         hidden_states: torch.Tensor,
         combine_metadata: object,
     ) -> torch.Tensor:
-        if not isinstance(combine_metadata, _AllToAllCombineMetadata):
+        if not isinstance(combine_metadata, AllToAllCombineMetadata):
             raise TypeError("All2All dispatcher received incompatible metadata")
 
         if self._num_local_experts > 1 and combine_metadata.reversed_global_input_permutation_mapping is not None:
@@ -1308,225 +1093,6 @@ class VaAllToAllTokenDispatcher(MoETokenDispatcher):
             restore_shape=combine_metadata.hidden_shape_before_permute,
         )
         return output.view(combine_metadata.hidden_shape)
-
-
-class AllToAllTokenDispatcher(MoETokenDispatcher):
-    """Legacy token-level all-to-all dispatcher used by decode."""
-
-    def __init__(self, config: MoEParallelConfig, num_experts: int, quantized: bool) -> None:
-        if num_experts % config.ep_size != 0:
-            raise ValueError("MoE experts must divide evenly across EP ranks")
-        self._config = config
-        self._num_experts = num_experts
-        self._num_local_experts = num_experts // config.ep_size
-        self._first_expert_id = config.ep_rank * self._num_local_experts
-        self._quantized = quantized
-
-    def token_dispatch(self, token_dispatch_input: MoETokenDispatchInput) -> MoETokenDispatchOutput:
-        hidden_states = token_dispatch_input.hidden_states
-        routing = token_dispatch_input.routing
-        num_tokens = hidden_states.shape[0]
-        top_k = routing.topk_ids.shape[1]
-        token_indices = (
-            torch.arange(num_tokens, device=hidden_states.device).unsqueeze(1).expand(num_tokens, top_k).reshape(-1)
-        )
-        expert_ids = routing.topk_ids.reshape(-1).to(torch.int64)
-        routing_weights = routing.topk_weights.reshape(-1)
-        send_order = torch.argsort(expert_ids, stable=True)
-        sent_expert_ids = expert_ids.index_select(0, send_order)
-        sent_hidden_states = hidden_states.index_select(0, token_indices.index_select(0, send_order))
-        local_counts = torch.histc(
-            expert_ids.to(torch.float32), bins=self._num_experts, min=0, max=self._num_experts
-        ).to(torch.int64)
-        global_counts = distributed.all_gather(
-            local_counts,
-            dim=0,
-            world_size=self._config.ep_size,
-            group_name=self._config.ep_group_name,
-        ).view(self._config.ep_size, self._num_experts)
-        input_splits = local_counts.view(self._config.ep_size, self._num_local_experts).sum(dim=1).to("cpu").tolist()
-        local_slice = slice(self._first_expert_id, self._first_expert_id + self._num_local_experts)
-        output_splits = global_counts[:, local_slice].sum(dim=1).to("cpu").tolist()
-        received_hidden_states = _all_to_all(
-            sent_hidden_states,
-            output_split_sizes=output_splits,
-            input_split_sizes=input_splits,
-            group_name=self._config.ep_group_name,
-        )
-        received_expert_ids = _all_to_all(
-            sent_expert_ids,
-            output_split_sizes=output_splits,
-            input_split_sizes=input_splits,
-            group_name=self._config.ep_group_name,
-        )
-        local_expert_ids = received_expert_ids - self._first_expert_id
-        receive_order = torch.argsort(local_expert_ids, stable=True)
-        grouped_hidden_states = received_hidden_states.index_select(0, receive_order)
-        group_list = torch.bincount(
-            local_expert_ids.index_select(0, receive_order), minlength=self._num_local_experts
-        ).to(torch.int64)
-        dynamic_scale = None
-        if self._quantized:
-            grouped_hidden_states, dynamic_scale = torch_npu.npu_dynamic_quant(grouped_hidden_states)
-        return MoETokenDispatchOutput(
-            hidden_states=grouped_hidden_states,
-            group_list=group_list,
-            group_list_type=1,
-            combine_metadata=_LegacyAllToAllCombineMetadata(
-                input_splits=input_splits,
-                output_splits=output_splits,
-                token_indices=token_indices.index_select(0, send_order),
-                routing_weights=routing_weights.index_select(0, send_order),
-                inverse_receive_order=torch.argsort(receive_order, stable=True),
-                num_tokens=num_tokens,
-            ),
-            dynamic_scale=dynamic_scale,
-        )
-
-    def token_combine(self, hidden_states: torch.Tensor, combine_metadata: object) -> torch.Tensor:
-        if not isinstance(combine_metadata, _LegacyAllToAllCombineMetadata):
-            raise TypeError("Legacy All2All dispatcher received incompatible metadata")
-        received_order = hidden_states.index_select(0, combine_metadata.inverse_receive_order)
-        returned = _all_to_all(
-            received_order,
-            output_split_sizes=combine_metadata.input_splits,
-            input_split_sizes=combine_metadata.output_splits,
-            group_name=self._config.ep_group_name,
-        )
-        output = returned.new_zeros((combine_metadata.num_tokens, returned.shape[-1]))
-        weighted = returned * combine_metadata.routing_weights.to(returned.dtype).unsqueeze(-1)
-        output.index_add_(0, combine_metadata.token_indices, weighted)
-        return output
-
-
-class MC2TokenDispatcher(MoETokenDispatcher):
-    """Use Ascend MC2 dispatch/combine operators over the EP group."""
-
-    def __init__(
-        self,
-        config: MoEParallelConfig,
-        num_experts: int,
-        quantized: bool,
-        device: torch.device,
-    ) -> None:
-        if device.type not in ("npu", "privateuseone"):
-            raise RuntimeError("MC2 MoE requires an NPU")
-        if config.ep_group_name != "moe_ep":
-            raise ValueError("Kimi MC2 requires the mainline moe_ep group")
-        self._config = config
-        self._num_experts = num_experts
-        self._quantized = quantized
-        self._enable_v2 = hasattr(torch_npu, "npu_moe_distribute_dispatch_v2")
-        soc_version = int(torch_npu.npu.get_soc_version())
-        self._need_tp_arguments = (
-            _SOC_VERSION_A3_MIN <= soc_version <= _SOC_VERSION_A3_MAX
-            or soc_version == _SOC_VERSION_A5
-            or soc_version >= _SOC_VERSION_A5_MIN
-        )
-        self._need_expert_scales = soc_version == _SOC_VERSION_A5
-        self._group_name, rank, world_size = distributed.moe_ep_hccl_info(device)
-        if rank != config.ep_rank or world_size != config.ep_size:
-            raise RuntimeError("MC2 communicator does not match the expert partition")
-
-    def token_dispatch(
-        self,
-        token_dispatch_input: MoETokenDispatchInput,
-    ) -> MoETokenDispatchOutput:
-        routing = token_dispatch_input.routing
-        kwargs = {
-            "x": token_dispatch_input.hidden_states,
-            "expert_ids": routing.topk_ids.to(torch.int32),
-            "expert_shard_type": 0,
-            "shared_expert_rank_num": 0,
-            "moe_expert_num": self._num_experts,
-            "global_bs": 0,
-            "expert_token_nums_type": 1,
-            "x_active_mask": token_dispatch_input.active_mask,
-            "scales": None,
-            "quant_mode": 2 if self._quantized else 0,
-            "group_ep": self._group_name,
-            "ep_world_size": self._config.ep_size,
-            "ep_rank_id": self._config.ep_rank,
-        }
-        if self._need_tp_arguments:
-            kwargs.update(
-                {
-                    "group_tp": self._group_name,
-                    "tp_world_size": 1,
-                    "tp_rank_id": 0,
-                }
-            )
-        if self._need_expert_scales:
-            kwargs["expert_scales"] = routing.topk_weights.to(torch.float32)
-        dispatch = (
-            torch_npu.npu_moe_distribute_dispatch_v2(**kwargs)
-            if self._enable_v2
-            else torch_npu.npu_moe_distribute_dispatch(**kwargs)
-        )
-        (
-            expanded,
-            dynamic_scale,
-            assist_info,
-            expert_token_nums,
-            ep_recv_counts,
-            tp_recv_counts,
-            expand_scales,
-        ) = dispatch[:7]
-        return MoETokenDispatchOutput(
-            hidden_states=expanded,
-            dynamic_scale=dynamic_scale if self._quantized else None,
-            group_list=expert_token_nums.to(torch.int64),
-            group_list_type=1,
-            combine_metadata=_MC2CombineMetadata(
-                topk_ids=routing.topk_ids.to(torch.int32),
-                topk_weights=routing.topk_weights,
-                ep_recv_counts=ep_recv_counts,
-                tp_recv_counts=tp_recv_counts,
-                assist_info=assist_info,
-                expand_scales=expand_scales,
-                active_mask=token_dispatch_input.active_mask,
-            ),
-        )
-
-    def token_combine(
-        self,
-        hidden_states: torch.Tensor,
-        combine_metadata: object,
-    ) -> torch.Tensor:
-        if not isinstance(combine_metadata, _MC2CombineMetadata):
-            raise TypeError("MC2 dispatcher received incompatible metadata")
-        kwargs = {
-            "expand_x": hidden_states,
-            "expert_ids": combine_metadata.topk_ids,
-            "expert_scales": combine_metadata.topk_weights.to(torch.float32),
-            "expert_shard_type": 0,
-            "shared_expert_rank_num": 0,
-            "moe_expert_num": self._num_experts,
-            "global_bs": 0,
-            "x_active_mask": combine_metadata.active_mask,
-            "ep_send_counts": combine_metadata.ep_recv_counts,
-            "group_ep": self._group_name,
-            "ep_world_size": self._config.ep_size,
-            "ep_rank_id": self._config.ep_rank,
-            "expand_scales": combine_metadata.expand_scales,
-            "comm_quant_mode": 0,
-        }
-        if self._enable_v2:
-            kwargs["assist_info_for_combine"] = combine_metadata.assist_info
-        else:
-            kwargs["expand_idx"] = combine_metadata.assist_info
-        if self._need_tp_arguments:
-            kwargs.update(
-                {
-                    "tp_send_counts": combine_metadata.tp_recv_counts,
-                    "group_tp": self._group_name,
-                    "tp_world_size": 1,
-                    "tp_rank_id": 0,
-                }
-            )
-        if self._enable_v2:
-            return torch_npu.npu_moe_distribute_combine_v2(**kwargs)
-        return torch_npu.npu_moe_distribute_combine(**kwargs)
 
 
 # Expert computation
@@ -1779,18 +1345,7 @@ class UnquantizedRoutedExperts(RoutedExperts):
             raise KeyError("Routed expert weights are incomplete")
 
 
-class QuantizedExpertsActivation(nn.Module, ABC):
-    """Activation contract for dynamically quantized expert pipelines."""
-
-    @abstractmethod
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        raise NotImplementedError
-
-
-class FusedQuantizedSituAndMul(QuantizedExpertsActivation):
+class FusedQuantizedSituAndMul(nn.Module):
     """Fused SiTU activation producing quantized output and token scales."""
 
     def __init__(self, beta: float, linear_beta: float | None) -> None:
@@ -1815,7 +1370,7 @@ class FusedW4A8RoutedExperts(RoutedExperts):
     def __init__(
         self,
         config: MoEExpertsConfig,
-        activation: QuantizedExpertsActivation,
+        activation: FusedQuantizedSituAndMul,
         dtype: torch.dtype,
         device: torch.device,
     ) -> None:
@@ -2199,7 +1754,6 @@ class MoECommMethod:
             MoETokenDispatchInput(
                 hidden_states=prepare_output.hidden_states,
                 routing=routing,
-                active_mask=prepare_output.active_mask,
             )
         )
 
@@ -2263,31 +1817,10 @@ class AllToAllCommMethod(MoECommMethod):
         config: MoEParallelConfig,
         num_experts: int,
         quantized: bool,
-        va_prefill: bool = False,
     ) -> None:
         super().__init__(
-            (
-                VaAllToAllTokenDispatcher(config, num_experts, quantized)
-                if va_prefill
-                else AllToAllTokenDispatcher(config, num_experts, quantized)
-            ),
+            AllToAllTokenDispatcher(config, num_experts, quantized),
             AllToAllPrepareAndFinalize(config),
-        )
-
-
-class MC2CommMethod(MoECommMethod):
-    """Ascend MC2 dispatch/combine with MoE-TP reduction."""
-
-    def __init__(
-        self,
-        config: MoEParallelConfig,
-        num_experts: int,
-        quantized: bool,
-        device: torch.device,
-    ) -> None:
-        super().__init__(
-            MC2TokenDispatcher(config, num_experts, quantized, device),
-            MC2PrepareAndFinalize(config),
         )
 
 
@@ -2302,7 +1835,6 @@ class AdaptiveMoECommMethod(MoECommMethod):
         quantized: bool,
         device: torch.device,
         all_gather_config: MoEParallelConfig | None = None,
-        va_prefill: bool = False,
     ) -> None:
         self._config = config
         self._all_gather = AllGatherCommMethod(
@@ -2312,9 +1844,7 @@ class AdaptiveMoECommMethod(MoECommMethod):
             quantized,
             device,
         )
-        self._all_to_all = (
-            AllToAllCommMethod(config, num_experts, quantized, va_prefill=va_prefill) if config.ep_size > 1 else None
-        )
+        self._all_to_all = AllToAllCommMethod(config, num_experts, quantized) if config.ep_size > 1 else None
         self._active: MoECommMethod | None = None
 
     def prepare(
@@ -2358,67 +1888,23 @@ class AdaptiveMoECommMethod(MoECommMethod):
         return output
 
 
-def build_moe_comm_method(
-    config: MoEParallelConfig,
-    num_experts: int,
-    top_k: int,
-    quantized: bool,
-    device: torch.device,
-    all_gather_config: MoEParallelConfig | None = None,
-    va_prefill: bool = False,
-) -> MoECommMethod:
-    """Build the configured reusable MoE communication method."""
-    comm_type = config.comm_type
-    # Honor the explicit policy; prepare/finalize handles the global EP layout.
-    if config.ep_size == 1 or comm_type == MoECommType.ALL_GATHER:
-        return AllGatherCommMethod(
-            config,
-            num_experts,
-            top_k,
-            quantized,
-            device,
-        )
-    if comm_type == MoECommType.ALL_TO_ALL:
-        # Explicit all-to-all is used for eager prefill. During ACL graph
-        # capture AdaptiveMoECommMethod falls back to static all-gather because
-        # all-to-all split metadata is materialized on the host.
-        return AdaptiveMoECommMethod(
-            config,
-            num_experts,
-            top_k,
-            quantized,
-            device,
-            all_gather_config=all_gather_config,
-            va_prefill=va_prefill,
-        )
-    if comm_type == MoECommType.MC2:
-        return MC2CommMethod(config, num_experts, quantized, device)
-    if comm_type == MoECommType.AUTO:
-        return AdaptiveMoECommMethod(
-            config,
-            num_experts,
-            top_k,
-            quantized,
-            device,
-        )
-    raise ValueError(f"Unsupported MoE communication type: {comm_type}")
-
-
 # MoE execution
 
 TensorTransform = Callable[[torch.Tensor], torch.Tensor]
 
 
-class MoERunner:
-    """Coordinate routing, communication, experts, and shared branches."""
-
+class KimiK3MoERunner:
     def __init__(
         self,
-        router: MoERouter,
+        router: GroupedTopKRouter,
         comm_method: MoECommMethod,
+        tp_size: int,
+        tp_group_name: str,
     ) -> None:
         self.router = router
         self.comm_method = comm_method
+        self._tp_size = tp_size
+        self._tp_group_name = tp_group_name
 
     def forward(
         self,
@@ -2449,7 +1935,7 @@ class MoERunner:
         )
         routed_output = self.comm_method.finalize(
             hidden_states=fused_result.routed_out,
-            reduce_results=self._reduce_routed_results(),
+            reduce_results=True,
             padded_hidden_states_shape=(prepare_output.padded_hidden_states_shape),
         )
         if routed_output_transform is not None:
@@ -2461,18 +1947,20 @@ class MoERunner:
             shared_output = self._finalize_shared_expert_output(shared_output)
         output = routed_output if shared_output is None else routed_output + shared_output
 
-        return self._finalize_output(output)
-
-    def _reduce_routed_results(self) -> bool:
-        return True
+        return output
 
     def _finalize_shared_expert_output(
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        return hidden_states
-
-    def _finalize_output(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self._tp_size > 1:
+            if self._tp_group_name == "tp":
+                distributed.all_reduce_(hidden_states)
+            else:
+                distributed.all_reduce_(
+                    hidden_states,
+                    group_name=self._tp_group_name,
+                )
         return hidden_states
 
     @staticmethod
@@ -2529,7 +2017,6 @@ class MoE(nn.Module):
         num_experts: int,
         router_config: MoERouterConfig,
         experts: RoutedExperts,
-        comm_method: MoECommMethod,
         dtype: torch.dtype,
         device: torch.device,
         shared_experts: nn.Module | None = None,
@@ -2550,7 +2037,6 @@ class MoE(nn.Module):
         self.experts = experts
         self.shared_experts = shared_experts
         self._router = GroupedTopKRouter(router_config)
-        self._runner = MoERunner(self._router, comm_method)
         self._loaded_components: set[str] = set()
 
     def _routed_input_transform(self) -> TensorTransform | None:
@@ -2577,7 +2063,6 @@ class MoE(nn.Module):
     def load_weight(self, name: str, tensor: torch.Tensor) -> bool:
         if name == "gate.weight":
             target = self.gate.weight
-            # 减专家验证：权重含 num_experts 个专家，config 减到更少时截断前 N 行。
             if tensor.shape[0] > target.shape[0]:
                 tensor = tensor[: target.shape[0]]
             if tensor.shape != target.shape:
@@ -2657,35 +2142,6 @@ class MoE(nn.Module):
                 module.finish_weight_loading()
 
 
-class KimiK3MoERunner(MoERunner):
-    """Kimi policy for latent routed and shared expert TP reductions."""
-
-    def __init__(
-        self,
-        router: GroupedTopKRouter,
-        comm_method: MoECommMethod,
-        tp_size: int,
-        tp_group_name: str,
-    ) -> None:
-        super().__init__(router, comm_method)
-        self._tp_size = tp_size
-        self._tp_group_name = tp_group_name
-
-    def _finalize_shared_expert_output(
-        self,
-        hidden_states: torch.Tensor,
-    ) -> torch.Tensor:
-        if self._tp_size > 1:
-            if self._tp_group_name == "tp":
-                distributed.all_reduce_(hidden_states)
-            else:
-                distributed.all_reduce_(
-                    hidden_states,
-                    group_name=self._tp_group_name,
-                )
-        return hidden_states
-
-
 class KimiK3MoE(MoE):
     """Kimi latent MoE extending the reusable model-level implementation."""
 
@@ -2734,8 +2190,6 @@ class KimiK3MoE(MoE):
             ep_rank=ep_rank,
             dp_size=dp_size,
             dp_rank=dp_rank,
-            comm_type=MoECommType.ALL_TO_ALL,
-            mc2_tokens_capacity=int(getattr(config, "mc2_tokens_capacity", 512)),
             tp_group_name=tp_group_name,
             input_tp_size=input_tp_size,
             input_tp_rank=input_tp_rank,
@@ -2745,12 +2199,7 @@ class KimiK3MoE(MoE):
         # input; partitioning them once more would reduce 508 rows to 32.
         # Use a local-token MoE topology for routed experts and let the
         # sequence-parallel wrapper handle the shared expert branch below.
-        self.sequence_parallel_routed = (
-            parallel_config.comm_type == MoECommType.ALL_TO_ALL
-            and input_tp_size > 1
-            and ep_size > 1
-            and moe_tp_size == 1
-        )
+        self.sequence_parallel_routed = input_tp_size > 1 and ep_size > 1 and moe_tp_size == 1
         comm_parallel_config = (
             replace(
                 parallel_config,
@@ -2808,14 +2257,13 @@ class KimiK3MoE(MoE):
         # Static AllGather is the validated CANN 9.0.0 decode path.
         decode_comm_method = AllGatherCommMethod(parallel_config, num_experts, top_k, quantized, device)
         if self.sequence_parallel_routed:
-            prefill_comm_method = build_moe_comm_method(
+            prefill_comm_method = AdaptiveMoECommMethod(
                 config=comm_parallel_config,
                 num_experts=num_experts,
                 top_k=top_k,
                 quantized=quantized,
                 device=device,
                 all_gather_config=parallel_config,
-                va_prefill=True,
             )
         else:
             prefill_comm_method = decode_comm_method
@@ -2824,7 +2272,6 @@ class KimiK3MoE(MoE):
             num_experts=num_experts,
             router_config=router_config,
             experts=experts,
-            comm_method=decode_comm_method,
             dtype=dtype,
             device=device,
             shared_experts=shared_experts,
@@ -3043,44 +2490,3 @@ class KimiK3MoE(MoE):
             self.routed_expert_up_proj,
             *super()._weight_modules_to_finalize(),
         )
-
-
-__all__ = [
-    "AdaptiveMoECommMethod",
-    "AllGatherCommMethod",
-    "AllGatherPrepareAndFinalize",
-    "AllToAllCommMethod",
-    "AllToAllPrepareAndFinalize",
-    "AllToAllTokenDispatcher",
-    "FusedAllGatherTokenDispatcher",
-    "FusedQuantizedSituAndMul",
-    "FusedW4A8RoutedExperts",
-    "GroupedTopKRouter",
-    "KimiK3MoE",
-    "KimiK3MoERunner",
-    "MC2CommMethod",
-    "MC2ExecutionContext",
-    "MC2PrepareAndFinalize",
-    "MC2TokenDispatcher",
-    "MoE",
-    "MoECommType",
-    "MoECommMethod",
-    "MoEExpertsConfig",
-    "MoEFusedExpertsResult",
-    "MoEParallelConfig",
-    "MoEPrepareOutput",
-    "MoERouter",
-    "MoERouterConfig",
-    "MoERoutingResult",
-    "MoERunner",
-    "MoETokenDispatchInput",
-    "MoETokenDispatchOutput",
-    "MoETokenDispatcher",
-    "NativeTokenDispatcher",
-    "PrepareAndFinalize",
-    "QuantizedExpertsActivation",
-    "RoutedExperts",
-    "SituAndMul",
-    "UnquantizedRoutedExperts",
-    "build_moe_comm_method",
-]
