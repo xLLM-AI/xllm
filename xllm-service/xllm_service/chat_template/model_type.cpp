@@ -19,14 +19,6 @@ limitations under the License.
 
 namespace xllm_service {
 
-ChatTemplateKind select_chat_template_kind(
-    const std::optional<std::string>& model_type) {
-  if (model_type == "deepseek_v4") {
-    return ChatTemplateKind::kDeepseekV4Cpp;
-  }
-  return ChatTemplateKind::kJinja;
-}
-
 std::optional<std::string> load_model_type(
     const std::string& model_weights_path) {
   JsonReader reader;

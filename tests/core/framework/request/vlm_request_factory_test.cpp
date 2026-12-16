@@ -817,16 +817,10 @@ TEST_F(VLMRequestFactoryTest,
 }
 
 class VLMChatTemplateTest
-    : public ::testing::TestWithParam<std::tuple<std::string, bool, bool>> {};
+    : public ::testing::TestWithParam<std::tuple<std::string, bool>> {};
 
 TEST_P(VLMChatTemplateTest, GenerationAndCountingUseSelectedTemplate) {
-  const auto& [model_type, use_cpp_template, thinking] = GetParam();
-  auto& model_config = ModelConfig::get_instance();
-  const bool previous_use_cpp = model_config.use_cpp_chat_template();
-  ScopeGuard restore_config([previous_use_cpp] {
-    ModelConfig::get_instance().use_cpp_chat_template(previous_use_cpp);
-  });
-  model_config.use_cpp_chat_template(use_cpp_template);
+  const auto& [model_type, thinking] = GetParam();
 
   TokenizerArgs tokenizer_args;
   tokenizer_args.bos_token("<｜begin▁of▁sentence｜>")
@@ -859,8 +853,9 @@ TEST_P(VLMChatTemplateTest, GenerationAndCountingUseSelectedTemplate) {
   messages.emplace_back("user", std::string("hello"));
 
   std::string expected =
-      use_cpp_template ? "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜>"
-                       : "jinja:hello";
+      model_type == "qwen3"
+          ? "jinja:hello"
+          : "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜>";
   expected += thinking ? "<think>" : "</think>";
   std::vector<int32_t> expected_tokens;
   ASSERT_TRUE(tokenizer->encode(expected, &expected_tokens));
@@ -878,12 +873,12 @@ TEST_P(VLMChatTemplateTest, GenerationAndCountingUseSelectedTemplate) {
   EXPECT_EQ(request->state().prompt_tokens, expected_tokens);
 }
 
-INSTANTIATE_TEST_SUITE_P(Deepseek,
+INSTANTIATE_TEST_SUITE_P(ModelTemplates,
                          VLMChatTemplateTest,
                          ::testing::Combine(::testing::Values("deepseek_v32",
                                                               "deepseek_v4",
-                                                              "deepseek_v41"),
-                                            ::testing::Bool(),
+                                                              "deepseek_v41",
+                                                              "qwen3"),
                                             ::testing::Bool()));
 
 class BatchTextTokenizer final : public Tokenizer {

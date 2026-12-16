@@ -29,31 +29,29 @@ cc_library (
     nlohmann_json::nlohmann_json
 )
 
-cc_library (
+cc_library(
   NAME
-    deepseek_v32_cpp_template
+    deepseek_v32_chat_template
   HDRS
-    deepseek_v32_cpp_template.h
+    deepseek_v32_chat_template.h
   SRCS
-    deepseek_v32_cpp_template.cpp
+    deepseek_v32_chat_template.cpp
   DEPS
     :chat_template
-    :tokenizer
     nlohmann_json::nlohmann_json
     glog::glog
     absl::strings
 )
 
-cc_library (
+cc_library(
   NAME
-    deepseek_v4_cpp_template
+    deepseek_v4_chat_template
   HDRS
-    deepseek_v4_cpp_template.h
+    deepseek_v4_chat_template.h
   SRCS
-    deepseek_v4_cpp_template.cpp
+    deepseek_v4_chat_template.cpp
   DEPS
     :chat_template
-    :tokenizer
     nlohmann_json::nlohmann_json
     glog::glog
     absl::strings
@@ -91,13 +89,13 @@ cc_library (
     chat_template_factory.h
   SRCS
     chat_template_factory.cpp
+    native_chat_template.cpp
   DEPS
     :chat_template
-    :config
     :glm53_chat_template
     :rust_chat_template
-    :deepseek_v32_cpp_template
-    :deepseek_v4_cpp_template
+    :deepseek_v32_chat_template
+    :deepseek_v4_chat_template
     nlohmann_json::nlohmann_json
     glog::glog
 )
@@ -111,8 +109,8 @@ cc_binary(
     chat_template_benchmark.cpp
   DEPS
     :rust_chat_template
-    :deepseek_v32_cpp_template
-    :deepseek_v4_cpp_template
+    :deepseek_v32_chat_template
+    :deepseek_v4_chat_template
     nlohmann_json::nlohmann_json
     benchmark::benchmark
     benchmark::benchmark_main
