@@ -115,7 +115,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
   pipeline_args["laser_attention_enabled"] =
       config.dit_laser_attention_enabled();
 #if defined(USE_NPU)
-  if (minimax_h3) {
+  if (minimax_h3 || context.model_type() == "WanImageToVideoPipeline") {
     py::dict quantization;
     for (const char* component : {"transformer", "transformer_ref"}) {
       if (!context.has_component(component)) {
@@ -129,6 +129,8 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
     }
     pipeline_args["component_quantization"] = std::move(quantization);
     pipeline_args["w8a8_enabled"] = config.w8a8_dynamic_enabled();
+  }
+  if (minimax_h3) {
     pipeline_args["video_vae_fp16"] = config.dit_minimax_h3_video_vae_fp16();
   }
 #endif
@@ -217,8 +219,8 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       });
     }
   }
-  if (minimax_h3 && group_size(sp) > 1 &&
-      config.dit_sp_communication_overlap()) {
+  if ((minimax_h3 || context.model_type() == "WanImageToVideoPipeline") &&
+      group_size(sp) > 1 && config.dit_sp_communication_overlap()) {
     pipeline_args["sp_exchange_async"] =
         py::cpp_function([sp](const torch::Tensor& input, bool scatter_heads) {
           const int32_t scatter_dim = scatter_heads ? 2 : 1;

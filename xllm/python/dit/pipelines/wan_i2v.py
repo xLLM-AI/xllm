@@ -29,7 +29,13 @@ from transformers import (
 from xllm.python.dit import ComponentLoad
 from xllm.python.dit.models.transformers.wan_i2v import load_transformer
 from xllm.python.dit.models.vaes.wan_vae import WanVAEParallel, load_vae
-from xllm.python.dit.parallel import SequenceParallel, StateDictShard, TensorParallel, load_component_weights
+from xllm.python.dit.parallel import (
+    SequenceParallel,
+    StateDictShard,
+    TensorParallel,
+    load_component_weights,
+    w8a8_tensor_names,
+)
 
 
 class WanI2VPipeline:
@@ -50,11 +56,19 @@ class WanI2VPipeline:
         vae_gather: Callable[[torch.Tensor], torch.Tensor],
         *,
         laser_attention_enabled: bool = False,
+        w8a8_enabled: bool = False,
+        component_quantization: Mapping[str, tuple[str, Mapping[str, str]]] | None = None,
+        sp_exchange_async: Callable[[torch.Tensor, bool], Callable[[], torch.Tensor]] | None = None,
     ) -> None:
+        quant_method, descriptions = (component_quantization or {}).get("transformer", ("", {}))
+        self._serialized_w8a8_tensors = w8a8_tensor_names(quant_method, descriptions, "Wan2.1 I2V")
+        if w8a8_enabled and self._serialized_w8a8_tensors:
+            raise ValueError("Disable dit_online_quantization when loading a serialized Wan2.1 I2V W8A8 checkpoint")
+        self._w8a8_enabled = w8a8_enabled
         self._device = torch.device(device)
         self._is_driver = is_driver
         self._tp = TensorParallel(tp_rank, tp_size, tp_reduce, tp_gather)
-        self._sp = SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange)
+        self._sp = SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange, sp_exchange_async)
         # Only the contiguous VAE group containing the driver produces a video.
         self._participates_in_decode = sp_rank * tp_size + tp_rank < vae_size
         self._vae_parallel = WanVAEParallel(vae_rank, vae_size, vae_gather) if vae_size > 1 else None
@@ -81,7 +95,14 @@ class WanI2VPipeline:
     def load_component(self, name: str, path: str, shards: Sequence[StateDictShard]) -> None:
         if name == "transformer":
             component = load_transformer(
-                path, shards, self._device, self._tp, self._sp, laser_attention_enabled=self._laser_attention_enabled
+                path,
+                shards,
+                self._device,
+                self._tp,
+                self._sp,
+                laser_attention_enabled=self._laser_attention_enabled,
+                w8a8_enabled=self._w8a8_enabled,
+                serialized_w8a8_tensors=self._serialized_w8a8_tensors,
             )
         elif name == "text_encoder":
             config = UMT5Config.from_pretrained(path, local_files_only=True)

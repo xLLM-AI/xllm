@@ -29,6 +29,7 @@ from xllm.python.dit.parallel import (
     SequenceParallel,
     StateDictShard,
     TensorParallel,
+    W8A8ParallelLinear,
     load_component_weights,
 )
 
@@ -36,6 +37,22 @@ _LaserAttention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], to
 _NormModulation = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
 _GatedResidual = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
 _Rotary = Callable[[torch.Tensor, tuple[torch.Tensor, torch.Tensor]], torch.Tensor]
+
+_BLOCK_PROJECTIONS = (
+    "attn1.to_q",
+    "attn1.to_k",
+    "attn1.to_v",
+    "attn1.to_out.0",
+    "attn2.to_q",
+    "attn2.to_k",
+    "attn2.to_v",
+    "attn2.to_out.0",
+    "attn2.add_k_proj",
+    "attn2.add_v_proj",
+    "ffn.net.0.proj",
+    "ffn.net.2",
+)
+_ROW_PROJECTIONS = {"attn1.to_out.0", "attn2.to_out.0", "ffn.net.2"}
 
 
 def _apply_rotary(states: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
@@ -51,6 +68,7 @@ def _attention(
     live_rows: int | None = None,
     *,
     laser: _LaserAttention | None = None,
+    bsnd: bool = False,
 ) -> torch.Tensor:
     query_rows, heads, head_dim = query.shape[1:]
     padding = 0
@@ -63,27 +81,60 @@ def _attention(
             1, 2
         )
     else:
+        if not bsnd:
+            query, key, value = (tensor.transpose(1, 2) for tensor in (query, key, value))
         output = torch.ops.npu.npu_fusion_attention(
-            query.transpose(1, 2),
-            key.transpose(1, 2),
-            value.transpose(1, 2),
+            query,
+            key,
+            value,
             head_num=heads,
-            input_layout="BNSD",
+            input_layout="BSND" if bsnd else "BNSD",
             scale=head_dim**-0.5,
             pre_tockens=65535,
             next_tockens=65535,
-        )[0].transpose(1, 2)
+        )[0]
+        if not bsnd:
+            output = output.transpose(1, 2)
     return F.pad(output, (0, 0, 0, 0, 0, padding)) if padding else output
 
 
 class _WanAttentionProcessor:
     def __init__(
-        self, sp: SequenceParallel, laser: _LaserAttention | None = None, rotary: _Rotary = _apply_rotary
+        self,
+        sp: SequenceParallel,
+        laser: _LaserAttention | None = None,
+        rotary: _Rotary = _apply_rotary,
+        *,
+        quantized_qkv: bool = False,
     ) -> None:
         self._sp = sp
         self._laser = laser
         self._rotary = rotary
+        self._quantized_qkv_enabled = quantized_qkv
         self.live_rows = 0
+
+    def _quantized_qkv(
+        self, attn: WanAttention, states: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor] | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        from xllm.python.kernels_npu.quantization import dynamic_quant
+
+        tokens, scale = dynamic_quant(states.flatten(0, 1).contiguous())
+
+        def project(layer: W8A8ParallelLinear) -> torch.Tensor:
+            return layer.project_quantized(tokens, scale, states.dtype, layer.bias).unflatten(0, states.shape[:2])
+
+        def exchange(value: torch.Tensor) -> Callable[[], torch.Tensor]:
+            if self._sp.async_exchange is not None:
+                return self._sp.async_exchange(value.contiguous(), True)
+            return lambda: self._sp.exchange(value.contiguous(), True)
+
+        # Submit each Ulysses exchange as soon as its projection is ready.
+        q = attn.norm_q(project(attn.to_q)).unflatten(-1, (attn.heads, -1))
+        query = exchange(self._rotary(q, rotary) if rotary is not None else q)
+        k = attn.norm_k(project(attn.to_k)).unflatten(-1, (attn.heads, -1))
+        key = exchange(self._rotary(k, rotary) if rotary is not None else k)
+        value = exchange(project(attn.to_v).unflatten(-1, (attn.heads, -1)))
+        return query(), key(), value()
 
     def __call__(
         self,
@@ -93,31 +144,31 @@ class _WanAttentionProcessor:
         attention_mask: torch.Tensor | None = None,
         rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        image_states = None
-        if encoder_hidden_states is None:
-            context = hidden_states
+        if encoder_hidden_states is None and self._quantized_qkv_enabled:
+            query, key, value = self._quantized_qkv(attn, hidden_states, rotary_emb)
         else:
-            # Wan2.1 concatenates CLIP image tokens before 512 UMT5 tokens.
-            image_states = encoder_hidden_states[:, :-512]
-            context = encoder_hidden_states[:, -512:]
-        query = attn.norm_q(attn.to_q(hidden_states)).unflatten(-1, (attn.heads, -1))
-        key = attn.norm_k(attn.to_k(context)).unflatten(-1, (attn.heads, -1))
-        value = attn.to_v(context).unflatten(-1, (attn.heads, -1))
+            context = hidden_states if encoder_hidden_states is None else encoder_hidden_states[:, -512:]
+            query = attn.norm_q(attn.to_q(hidden_states)).unflatten(-1, (attn.heads, -1))
+            key = attn.norm_k(attn.to_k(context)).unflatten(-1, (attn.heads, -1))
+            value = attn.to_v(context).unflatten(-1, (attn.heads, -1))
+            if rotary_emb is not None:
+                query = self._rotary(query, rotary_emb)
+                key = self._rotary(key, rotary_emb)
+            if encoder_hidden_states is None:
+                query = self._sp.exchange(query.contiguous(), True)
+                key = self._sp.exchange(key.contiguous(), True)
+                value = self._sp.exchange(value.contiguous(), True)
 
-        if rotary_emb is not None:
-            query = self._rotary(query, rotary_emb)
-            key = self._rotary(key, rotary_emb)
         if encoder_hidden_states is None:
-            query = self._sp.exchange(query.contiguous(), True)
-            key = self._sp.exchange(key.contiguous(), True)
-            value = self._sp.exchange(value.contiguous(), True)
             output = _attention(query, key, value, self.live_rows, laser=self._laser)
             output = self._sp.exchange(output, False)
         else:
-            output = _attention(query, key, value)
+            # Wan2.1 concatenates CLIP image tokens before 512 UMT5 tokens.
+            image_states = encoder_hidden_states[:, :-512]
+            output = _attention(query, key, value, bsnd=self._quantized_qkv_enabled)
             image_key = attn.norm_added_k(attn.add_k_proj(image_states)).unflatten(-1, (attn.heads, -1))
             image_value = attn.add_v_proj(image_states).unflatten(-1, (attn.heads, -1))
-            output = output + _attention(query, image_key, image_value)
+            output = output + _attention(query, image_key, image_value, bsnd=self._quantized_qkv_enabled)
         return attn.to_out[1](attn.to_out[0](output.flatten(-2)))
 
 
@@ -129,6 +180,8 @@ class WanI2VBlock(torch.nn.Module):
         block: WanTransformerBlock,
         norm_modulation: _NormModulation,
         gated_residual: _GatedResidual,
+        *,
+        fused_norm: bool = False,
     ) -> None:
         super().__init__()
         # Retain the checkpoint's module names, Parameter objects and dtypes.
@@ -140,6 +193,7 @@ class WanI2VBlock(torch.nn.Module):
         self.ffn = block.ffn
         self.scale_shift_table = block.scale_shift_table
         self._norm_modulation = norm_modulation
+        self._fused_norm = fused_norm
         self._gated_residual = gated_residual
         self._cross_attn_norm = not isinstance(self.norm2, torch.nn.Identity)
 
@@ -164,7 +218,11 @@ class WanI2VBlock(torch.nn.Module):
         ffn_modulation: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
         shift, scale, gate = ffn_modulation
-        normalized = self.norm2(states.float()).type_as(states) if self._cross_attn_norm else states
+        normalized = states
+        if self._cross_attn_norm and self._fused_norm:
+            normalized = self._norm_modulation(states, self.norm2.weight, self.norm2.bias, self.norm2.eps)
+        elif self._cross_attn_norm:
+            normalized = self.norm2(states.float()).type_as(states)
         # Keep the BF16 cross-attention residual boundary before norm3.
         states = states + self.attn2(normalized, context, None, None)
         normalized = self._norm_modulation(states, scale, shift, self.norm3.eps)
@@ -310,6 +368,8 @@ def load_transformer(
     sp: SequenceParallel,
     *,
     laser_attention_enabled: bool = False,
+    w8a8_enabled: bool = False,
+    serialized_w8a8_tensors: frozenset[str] = frozenset(),
 ) -> WanI2VTransformer:
     config = WanI2VTransformer.load_config(path)
     if (
@@ -324,16 +384,25 @@ def load_transformer(
         or config.get("pos_embed_seq_len") is not None
         or tuple(config.get("patch_size", ())) != (1, 2, 2)
     ):
-        raise ValueError("Python Wan I2V requires the dense Wan2.1-I2V-14B checkpoint")
+        raise ValueError("Python Wan I2V requires the Wan2.1-I2V-14B checkpoint")
     if config["num_attention_heads"] % (tp.size * sp.size) or config["ffn_dim"] % tp.size:
         raise ValueError("Wan attention heads and feed-forward width must be divisible by the TP/SP topology")
+    serialized = {name for name in serialized_w8a8_tensors if name.endswith(".weight")}
+    if serialized:
+        unsupported = serialized.difference(
+            f"blocks.{index}.{path}.weight" for index in range(config["num_layers"]) for path in _BLOCK_PROJECTIONS
+        )
+        if unsupported:
+            raise ValueError(f"Unsupported Wan2.1 I2V W8A8 projection: {min(unsupported)}")
     operations = ("wan_layer_norm_modulation", "wan_gated_residual", "wan_rotary_mul")
+    if w8a8_enabled or serialized:
+        operations += ("dynamic_quant", "quant_matmul")
     if device.type == "npu" and tp.size == 1:
         operations += ("wan_rms_norm",)
     if laser_attention_enabled:
         operations += ("laser_attention",)
     prepared = _load_kernel_package().initialize(device="npu", execution_mode="eager", operations=operations)
-    norm_modulation = prepared["wan_layer_norm_modulation"].function
+    norm_modulation = prepared["wan_layer_norm_modulation"]
     gated_residual = prepared["wan_gated_residual"].function
     rotary = prepared["wan_rotary_mul"].function
     logger.info("Wan RoPE kernel: %s", prepared["wan_rotary_mul"].spec.name)
@@ -350,22 +419,36 @@ def load_transformer(
         logger.info("Wan self-attention kernel: %s", prepared["laser_attention"].spec.name)
     with torch.device("meta"):
         model = WanI2VTransformer.from_config(config)
-    model.blocks = torch.nn.ModuleList(WanI2VBlock(block, norm_modulation, gated_residual) for block in model.blocks)
+    model.blocks = torch.nn.ModuleList(
+        WanI2VBlock(block, norm_modulation.function, gated_residual, fused_norm=norm_modulation.spec.variant == "fused")
+        for block in model.blocks
+    )
     model._sp = sp
-    for block in model.blocks:
+    for index, block in enumerate(model.blocks):
+        for projection in _BLOCK_PROJECTIONS:
+            base = block.get_submodule(projection)
+            weight = f"blocks.{index}.{projection}.weight"
+            row = projection in _ROW_PROJECTIONS
+            # Keep the FFN down projection in BF16 online; offline precision follows the checkpoint.
+            if (w8a8_enabled and projection != "ffn.net.2") or weight in serialized:
+                linear = W8A8ParallelLinear(
+                    base,
+                    tp,
+                    row=row,
+                    serialized=weight in serialized,
+                    requires_weight_offset=f"{weight}_offset" in serialized_w8a8_tensors,
+                    use_transposed_weight=True,
+                )
+            else:
+                linear = ParallelLinear(base, tp, row=row)
+            block.set_submodule(projection, linear)
         for attn in (block.attn1, block.attn2):
-            for name in ("to_q", "to_k", "to_v"):
-                setattr(attn, name, ParallelLinear(getattr(attn, name), tp))
-            attn.to_out[0] = ParallelLinear(attn.to_out[0], tp, row=True)
             attn.norm_q = ParallelRMSNorm(attn.norm_q, tp, rms_norm=rms_norm)
             attn.norm_k = ParallelRMSNorm(attn.norm_k, tp, rms_norm=rms_norm)
             attn.heads //= tp.size
-            attn.set_processor(_WanAttentionProcessor(sp, laser, rotary))
-        block.attn2.add_k_proj = ParallelLinear(block.attn2.add_k_proj, tp)
-        block.attn2.add_v_proj = ParallelLinear(block.attn2.add_v_proj, tp)
+            quantized_qkv = all(isinstance(layer, W8A8ParallelLinear) for layer in (attn.to_q, attn.to_k, attn.to_v))
+            attn.set_processor(_WanAttentionProcessor(sp, laser, rotary, quantized_qkv=quantized_qkv))
         block.attn2.norm_added_k = ParallelRMSNorm(block.attn2.norm_added_k, tp, rms_norm=rms_norm)
-        block.ffn.net[0].proj = ParallelLinear(block.ffn.net[0].proj, tp)
-        block.ffn.net[2] = ParallelLinear(block.ffn.net[2], tp, row=True)
 
     def weight_dtype(name: str) -> torch.dtype:
         return torch.float32 if any(part in model._keep_in_fp32_modules for part in name.split(".")) else torch.bfloat16

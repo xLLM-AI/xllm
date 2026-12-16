@@ -748,9 +748,9 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
       context.get_tensor_options().device().type() == Platform::type_torch();
   const std::string& task_type = config.dit_h3_task_type();
   if (config.w8a8_dynamic_enabled()) {
-    CHECK(python_npu && minimax_h3)
+    CHECK(python_npu && (minimax_h3 || wan_i2v))
         << "dit_online_quantization=w8a8_dynamic requires Python MiniMax-H3 "
-           "on Ascend NPU";
+           "or Wan2.1 I2V on Ascend NPU";
   }
   const bool ref2va = python_npu && minimax_h3 && task_type == "ref2va";
   MiniMaxH3Ref2VATarget ref2va_target = MiniMaxH3Ref2VATarget::DISABLED;
@@ -783,8 +783,6 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
       CHECK(parallel.vae_size() == 1 || parallel.dit_vae_group_ != nullptr)
           << "Python Wan2.1 I2V requires a VAE group when vae_size > 1";
       CHECK_EQ(config.max_requests_per_batch(), 1);
-      CHECK(context.get_quant_args("transformer").quant_method().empty())
-          << "Python Wan2.1 I2V requires dense floating point weights";
       return std::make_unique<PyDiTModel>(context);
     }
     if (minimax_h3 && python_npu) {

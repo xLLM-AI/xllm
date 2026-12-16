@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Mapping
 from typing import NamedTuple
 
 
@@ -38,31 +37,3 @@ def minimax_h3_w8a8_weight_names(num_layers: int) -> frozenset[str]:
         for index in range(num_layers)
         for projection in MINIMAX_H3_BLOCK_PROJECTIONS
     )
-
-
-def minimax_h3_w8a8_tensor_names(quant_method: str, descriptions: Mapping[str, str]) -> frozenset[str]:
-    if quant_method and quant_method != "ascend_int8":
-        raise ValueError(f"Unsupported MiniMax-H3 checkpoint quantization: {quant_method}")
-    weights: set[str] = set()
-    companions: set[str] = set()
-    for name, description in descriptions.items():
-        method = description.lower()
-        if method == "float":
-            continue
-        if method != "w8a8_dynamic":
-            raise ValueError(f"Unsupported MiniMax-H3 quantization for {name}: {description}")
-        if name.endswith(".weight"):
-            weights.add(name)
-        elif name.endswith((".weight_scale", ".weight_offset")):
-            companions.add(name)
-        else:
-            raise ValueError(f"Unsupported MiniMax-H3 W8A8 tensor: {name}")
-    if quant_method and not weights:
-        raise ValueError("No W8A8_DYNAMIC weights declared for MiniMax-H3 transformer")
-    for name in sorted(companions):
-        weight, _, _ = name.rpartition("_")
-        if weight not in weights:
-            raise ValueError(f"MiniMax-H3 W8A8 tensor {name} requires a W8A8_DYNAMIC declaration for {weight}")
-    # A declared offset is required on disk even if its tensor dtype is floating point.
-    offsets = {f"{name}_offset" for name in weights if f"{name}_offset" in descriptions}
-    return frozenset(weights | offsets)
