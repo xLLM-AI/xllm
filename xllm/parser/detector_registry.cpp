@@ -45,6 +45,7 @@ const std::unordered_map<std::string, std::string> auto_paser_map = {
     {"kimi_k2", "kimi"},
     {"kimi_k25", "kimi_k25"},
     {"kimi_k3", "kimi_k3"},
+    {"kimi_k31", "kimi_k3"},
     {"step3", "step3"},
 };
 

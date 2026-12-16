@@ -139,5 +139,5 @@ def test_vision_forward_passes_frame_boundaries_in_order(monkeypatch: pytest.Mon
     block = Mock(side_effect=lambda hidden, *_: hidden)
     monkeypatch.setattr(vision.blocks[0], "forward", block)
     output = vision(torch.ones(24, 12), torch.tensor([[2, 2, 2], [1, 4, 4]]))
-    assert block.call_args.args[1] == [4, 8, 24]
+    assert block.call_args.args[1] == [0, 4, 8, 24]
     assert output.shape == (6, 4)

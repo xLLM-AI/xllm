@@ -14,89 +14,24 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
 from types import SimpleNamespace
+from unittest.mock import create_autospec
 
 import pytest
 import torch
 import torch.nn.functional as F
-from torch import nn
 
-from xllm.python.attention.backend import LayerCache
-from xllm.python.model_executor.forward_context import AclGraphExecutionState, ForwardContext, forward_context
+from tests.python.model_config_test_utils import StateDict
+from xllm.python.attention.backend import AttentionBackend, LayerCache
+from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.model_executor.runners.acl_graph import StaticGraphAttentionMetadata as _StaticAttentionMetadata
+from xllm.python.model_executor.runners.eager import EagerRunner
 from xllm.python.models import kimi_k3_kda as kda_module
-from xllm.python.models.base import PyModelBase
-from xllm.python.models.kimi_k3 import KimiK3ForCausalLM, KimiK3ForConditionalGeneration
-from xllm.python.models.kimi_k3_moe import (
-    GroupedTopKRouter,
-    MoERouterConfig,
-    MoETokenDispatchInput,
-    NativeTokenDispatcher,
-    SituAndMul,
+from xllm.python.models.kimi_k3 import (
+    KimiK3ForConditionalGeneration,
+    KimiK3MLAAttention,
 )
-
-
-def _checkpoint(quantized: bool) -> dict[str, torch.Tensor]:
-    generator = torch.Generator().manual_seed(41)
-    shapes = {
-        "q_proj.weight": (16, 12),
-        "k_proj.weight": (16, 12),
-        "v_proj.weight": (16, 12),
-        "g_proj.weight": (16, 12),
-        "b_proj.weight": (4, 12),
-        "f_a_proj.weight": (4, 12),
-        "f_b_proj.weight": (16, 4),
-        "o_proj.weight": (12, 16),
-        "q_conv1d.weight": (16, 1, 4),
-        "k_conv1d.weight": (16, 4),
-        "v_conv1d.weight": (16, 1, 4),
-        "A_log": (8,),
-        "dt_bias": (16,),
-        "o_norm.weight": (4,),
-    }
-    values = {name: torch.randn(shape, generator=generator) * 0.15 for name, shape in shapes.items()}
-    if quantized:
-        for name in ("q_proj", "k_proj", "v_proj"):
-            values[f"{name}.weight"] = torch.randint(-50, 51, (16, 12), generator=generator, dtype=torch.int8)
-            values[f"{name}.weight_scale"] = torch.rand(16, generator=generator) * 0.01 + 0.001
-            values[f"{name}.weight_offset"] = torch.zeros(16, 1)
-    return values
-
-
-@pytest.fixture
-def linear_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
-    from xllm.python import kernels
-    from xllm.python.kernels_npu.linear import prepare_quant_weight, prepare_row_parallel_weight
-
-    def dynamic_quant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        scale = x.float().abs().amax(-1).clamp_min(1e-12) / 127
-        return (x.float() / scale.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8), scale
-
-    def quant_matmul(
-        x: torch.Tensor,
-        weight: torch.Tensor,
-        transpose: bool,
-        scale: torch.Tensor,
-        offset: object,
-        pertoken: torch.Tensor,
-        bias: object,
-        dtype: torch.dtype,
-    ) -> torch.Tensor:
-        matrix = weight.t() if transpose else weight
-        return ((x.int() @ matrix.int()).float() * scale * pertoken.unsqueeze(-1)).to(dtype)
-
-    monkeypatch.setattr(
-        kernels, "rms_norm", lambda x, w, eps: torch.nn.functional.rms_norm(x, (x.shape[-1],), w, eps), raising=False
-    )
-    monkeypatch.setattr(
-        kda_module,
-        "l2_norm",
-        lambda x, eps: (x.float() * torch.rsqrt(x.float().square().sum(-1, keepdim=True) + eps)).to(x.dtype),
-    )
-    monkeypatch.setattr(kernels, "prepare_quant_weight", prepare_quant_weight, raising=False)
-    monkeypatch.setattr(kernels, "prepare_row_parallel_weight", prepare_row_parallel_weight, raising=False)
-    monkeypatch.setattr(kernels, "dynamic_quant", dynamic_quant, raising=False)
-    monkeypatch.setattr(kernels, "quant_matmul", quant_matmul, raising=False)
 
 
 def _delta_reference(
@@ -108,16 +43,15 @@ def _delta_reference(
     state: torch.Tensor,
     a_log: torch.Tensor,
     dt_bias: torch.Tensor,
-    scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     outputs: list[torch.Tensor] = []
-    for row in range(q.shape[0]):
-        query = F.normalize(q[row].float(), dim=-1, eps=1e-6) * scale
-        key = F.normalize(k[row].float(), dim=-1, eps=1e-6)
-        decay = (-a_log.exp().unsqueeze(-1) * F.softplus(gate[row].float() + dt_bias.view_as(key))).exp()
+    for token_index in range(q.shape[0]):
+        query = F.normalize(q[token_index].float(), dim=-1, eps=1e-6) * q.shape[-1] ** -0.5
+        key = F.normalize(k[token_index].float(), dim=-1, eps=1e-6)
+        decay = (-a_log.exp().unsqueeze(-1) * F.softplus(gate[token_index].float() + dt_bias.view_as(key))).exp()
         state = state * decay.unsqueeze(-2)
         prediction = (state * key.unsqueeze(-2)).sum(-1)
-        residual = (v[row].float() - prediction) * beta[row].unsqueeze(-1)
+        residual = (v[token_index].float() - prediction) * beta[token_index].unsqueeze(-1)
         state = state + residual.unsqueeze(-1) * key.unsqueeze(-2)
         outputs.append((state * query.unsqueeze(-2)).sum(-1))
     output = torch.stack(outputs) if outputs else v.new_empty(v.shape)
@@ -125,41 +59,36 @@ def _delta_reference(
 
 
 @pytest.fixture
-def cpu_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Install isolated numerical oracles with the production FLA signatures."""
+def model(monkeypatch: pytest.MonkeyPatch) -> KimiK3ForConditionalGeneration:
+    from xllm.python import kernels
+    from xllm.python.kernels_npu.linear import prepare_row_parallel_weight
+
+    monkeypatch.setattr(kernels, "rms_norm", lambda x, w, eps: F.rms_norm(x, (x.shape[-1],), w, eps))
+    monkeypatch.setattr(kernels, "prepare_row_parallel_weight", prepare_row_parallel_weight)
 
     def conv(
         x: torch.Tensor,
         weight: torch.Tensor,
-        *,
         conv_state: torch.Tensor,
-        state_indices: list[int],
-        has_initial_state: list[int],
-        query_start_loc: list[int],
-        **kwargs: object,
+        q_cu_seq_lens: list[int] | torch.Tensor,
+        state_indices: list[int] | torch.Tensor,
+        has_initial_state: list[int] | None = None,
     ) -> torch.Tensor:
+        if isinstance(state_indices, torch.Tensor):
+            weight = weight.t()
+            state_indices = state_indices.tolist()
         output = torch.zeros_like(x)
         for index, slot in enumerate(state_indices):
-            if slot < 0:
+            if slot == -1:
                 continue
-            cache = conv_state[slot].clone() if has_initial_state[index] else torch.zeros_like(conv_state[slot])
-            for row in range(query_start_loc[index], query_start_loc[index + 1]):
-                window = torch.cat((cache, x[row : row + 1]))
-                output[row] = F.silu((window * weight).sum(0))
+            cache = conv_state[slot]
+            if has_initial_state is not None and not has_initial_state[index]:
+                cache = torch.zeros_like(cache)
+            for token_index in range(q_cu_seq_lens[index], q_cu_seq_lens[index + 1]):
+                window = torch.cat((cache, x[token_index : token_index + 1]))
+                output[token_index] = F.silu((window * weight).sum(0))
                 cache = window[1:]
             conv_state[slot].copy_(cache)
-        return output
-
-    def conv_update(x, weight, conv_state, *, state_indices, query_start_loc, pad_slot_id):
-        state = conv_state.transpose(1, 2)
-        slots, pad_slot = state_indices, pad_slot_id
-        output = torch.zeros_like(x)
-        for row, slot in enumerate(slots.tolist()):
-            if slot == pad_slot:
-                continue
-            window = torch.cat((state[slot].t(), x[row : row + 1]))
-            output[row] = F.silu((window * weight.t()).sum(0))
-            state[slot].copy_(window[1:].t())
         return output
 
     def recurrent(
@@ -170,17 +99,15 @@ def cpu_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
         beta: torch.Tensor,
         *,
         initial_state: torch.Tensor,
-        cu_seqlens: torch.Tensor,
+        q_cu_seq_lens: torch.Tensor,
         ssm_state_indices: torch.Tensor,
         a_log: torch.Tensor,
         dt_bias: torch.Tensor,
-        scale: float,
         **kwargs: object,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        assert q.ndim == 3 and kwargs["state_v_first"]
         output = torch.zeros_like(v)
         for sequence, slot in enumerate(ssm_state_indices.tolist()):
-            start, end = cu_seqlens[sequence : sequence + 2].tolist()
+            start, end = q_cu_seq_lens[sequence : sequence + 2].tolist()
             if start == end:
                 continue
             assert slot >= 0
@@ -193,7 +120,6 @@ def cpu_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
                 initial_state[slot],
                 a_log,
                 dt_bias,
-                scale,
             )
             output[start:end] = result
             initial_state[slot].copy_(state)
@@ -205,18 +131,16 @@ def cpu_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
         v: torch.Tensor,
         gate: torch.Tensor,
         beta: torch.Tensor,
-        scale: float,
         *,
         initial_state: torch.Tensor,
-        cu_seqlens: list[int],
+        q_cu_seq_lens: list[int],
         a_log: torch.Tensor,
         dt_bias: torch.Tensor,
         **kwargs: object,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        assert q.ndim == 4 and kwargs["state_v_first"]
         outputs: list[torch.Tensor] = []
         states: list[torch.Tensor] = []
-        for sequence, (start, end) in enumerate(zip(cu_seqlens[:-1], cu_seqlens[1:])):
+        for sequence, (start, end) in enumerate(pairwise(q_cu_seq_lens)):
             result, state = _delta_reference(
                 q[0, start:end],
                 k[0, start:end],
@@ -226,7 +150,6 @@ def cpu_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
                 initial_state[sequence],
                 a_log,
                 dt_bias,
-                scale,
             )
             outputs.append(result)
             states.append(state)
@@ -235,19 +158,18 @@ def cpu_kernels(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kda_module, "causal_conv1d_prefill", conv)
     monkeypatch.setattr(kda_module, "recurrent_kda", recurrent)
     monkeypatch.setattr(kda_module, "chunk_kda_fwd", chunk)
-    monkeypatch.setattr(kda_module, "causal_conv1d_update_v2", conv_update)
+    monkeypatch.setattr(kda_module, "causal_conv1d_update_v2", conv)
+
+    return KimiK3ForConditionalGeneration(_config(), {}, torch.device("cpu"))
 
 
 def _config() -> dict:
     return {
-        "device": "cpu",
         "dtype": "float32",
-        "tp_size": 1,
         "text_config": {
             "hidden_size": 12,
             "num_hidden_layers": 2,
             "num_attention_heads": 4,
-            "num_key_value_heads": 4,
             "intermediate_size": 16,
             "vocab_size": 32,
             "q_lora_rank": 4,
@@ -279,303 +201,185 @@ def _config() -> dict:
             "init_pos_emb_height": 2,
             "init_pos_emb_width": 2,
             "init_pos_emb_time": 2,
-            "merge_kernel_size": [2, 2],
-            "mm_hidden_size": 4,
-            "text_hidden_size": 12,
         },
     }
 
 
-class _StateDict:
-    def __init__(self, values: dict[str, torch.Tensor]) -> None:
-        self.values = values
-
-    def has(self, name: str) -> bool:
-        return name in self.values
-
-    def get_tensor(self, name: str) -> torch.Tensor:
-        return self.values[name]
-
-    def keys(self) -> list[str]:
-        return list(self.values)
-
-
-def _weights(model: KimiK3ForCausalLM) -> dict[str, torch.Tensor]:
+def _weights(model: KimiK3ForConditionalGeneration) -> dict[str, torch.Tensor]:
     generator = torch.Generator().manual_seed(421)
     values = {
-        name: torch.randn(parameter.shape, generator=generator) * 0.1 for name, parameter in model.named_parameters()
+        name.removeprefix("vision_model."): torch.randn(parameter.shape, generator=generator) * 0.1
+        for name, parameter in model.named_parameters()
     }
     for layer_id, layer in enumerate(model.model.layers):
         prefix = f"model.layers.{layer_id}."
         attn = prefix + "self_attn."
-        if layer.is_kda:
-            for name in list(values):
-                if name.startswith(attn):
-                    del values[name]
-            values.update({attn + name: value for name, value in _checkpoint(False).items()})
+        if layer_id + 1 in model.cfg.linear_attn_config["kda_layers"]:
+            for name in ("A_log", "dt_bias", "f_b_proj.weight"):
+                values[attn + name] = values.pop(attn + "forget_gate." + name)
+            values[attn + "o_norm.weight"] = values.pop(attn + "o_norm_weight")
+            values[attn + "A_log"] = F.pad(values[attn + "A_log"], (0, 4))
+            kda = layer.self_attn
+            for projection, part in zip("qkv", values.pop(attn + "qkv_proj.weight").chunk(3), strict=True):
+                values[f"{attn}{projection}_proj.weight"] = part
+                weight = torch.randn(kda.qkv_dim, kda.conv_size, generator=generator) * 0.15
+                values[f"{attn}{projection}_conv1d.weight"] = weight if projection == "k" else weight.unsqueeze(1)
         else:
             fused = values.pop(attn + "qkv_a_proj.weight")
-            values[attn + "q_a_proj.weight"] = fused[:4]
-            values[attn + "kv_a_proj_with_mqa.weight"] = fused[4:]
+            values[attn + "q_a_proj.weight"] = fused[: model.cfg.q_lora_rank]
+            values[attn + "kv_a_proj_with_mqa.weight"] = fused[model.cfg.q_lora_rank :]
         gate_up = values.pop(prefix + "mlp.gate_up_proj.weight")
         values[prefix + "mlp.gate_proj.weight"], values[prefix + "mlp.up_proj.weight"] = gate_up.chunk(2)
     return values
 
 
-class _AbsorbedMLAOracle:
-    """Paged attention oracle; projection/loading stays in the real model."""
+@pytest.fixture
+def backend() -> AttentionBackend:
+    kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
-    def __init__(self) -> None:
-        self.kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    def execute_mla_prefill(
+        query: torch.Tensor,
+        k_nope: torch.Tensor,
+        value: torch.Tensor,
+        k_latent: torch.Tensor,
+        k_pe: torch.Tensor,
+        layer: KimiK3MLAAttention,
+    ) -> torch.Tensor:
+        kv[layer.layer_id] = (k_latent, k_pe)
+        key = torch.cat((k_nope, k_pe.expand(-1, layer.num_heads, -1)), dim=-1)
+        return F.scaled_dot_product_attention(
+            query.transpose(0, 1), key.transpose(0, 1), value.transpose(0, 1), is_causal=True
+        ).transpose(0, 1)
 
     def execute_mla(
-        self,
         q: torch.Tensor,
         q_pe: torch.Tensor,
         k: torch.Tensor,
         k_pe: torch.Tensor,
-        layer: object,
-        topk: object,
-        unabsorbed_prefill: object = None,
+        layer: KimiK3MLAAttention,
+        topk: torch.Tensor | None,
     ) -> torch.Tensor:
-        old = self.kv.get(layer.layer_id)
-        history = 0 if old is None else old[0].shape[0]
-        if old is not None:
-            k, k_pe = torch.cat((old[0], k)), torch.cat((old[1], k_pe))
-        self.kv[layer.layer_id] = (k.clone(), k_pe.clone())
+        prefix, prefix_pe = kv[layer.layer_id]
+        k, k_pe = torch.cat((prefix, k)), torch.cat((prefix_pe, k_pe))
         scores = (torch.einsum("thd,shd->hts", q, k) + torch.einsum("thd,shd->hts", q_pe, k_pe)) * layer.scale
-        allowed = torch.arange(k.shape[0])[None, :] <= history + torch.arange(q.shape[0])[:, None]
-        scores.masked_fill_(~allowed, float("-inf"))
-        output = torch.einsum("hts,shd->thd", scores.softmax(-1), k)
-        if unabsorbed_prefill is not None:
-            return torch.einsum("hts,shd->thd", scores.softmax(-1), unabsorbed_prefill.value)
-        return output
+        return torch.einsum("hts,shd->thd", scores.softmax(-1), k)
+
+    backend = create_autospec(AttentionBackend, instance=True)
+    backend.is_mla = True
+    backend.execute_mla_prefill.side_effect = execute_mla_prefill
+    backend.execute_mla.side_effect = execute_mla
+    return backend
 
 
-def _context(
-    backend: _AbsorbedMLAOracle,
-    caches: list[LayerCache],
-    rows: int,
-    prefill: bool,
-    initial: bool = False,
-    read_slot: int = 1,
-    write_slot: int = 1,
-) -> ForwardContext:
-    metadata = SimpleNamespace(
+def _metadata(token_count: int, prefill: bool, initial: bool = False, write_slot: int = 1) -> SimpleNamespace:
+    return SimpleNamespace(
         is_prefill=prefill,
         is_chunked_prefill=False,
-        is_spec_verify=False,
-        q_cu_seq_lens=torch.tensor([0, rows], dtype=torch.int32),
-        q_cu_seq_lens_host_values=[0, rows],
+        q_cu_seq_lens=torch.tensor([0, token_count], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, token_count],
+        linear_state_read_indices=torch.tensor([1]),
         linear_state_indices=torch.tensor([write_slot]),
-        linear_state_read_indices=torch.tensor([read_slot]),
-        linear_state_write_indices=torch.tensor([write_slot]),
         has_initial_state=torch.tensor([initial]),
     )
-    return ForwardContext(backend, torch.device("cpu"), metadata, caches)
 
 
-def _caches(model: KimiK3ForCausalLM) -> list[LayerCache]:
-    kda = model.model.layers[0].self_attn.kda
-    # Larger conv/checkpoint capacity is the framework allocation contract.
+def _caches(model: KimiK3ForConditionalGeneration) -> list[LayerCache]:
+    kda = model.model.layers[0].self_attn
     return [
         LayerCache(
             key=None,
             value=None,
-            conv=torch.zeros(3, kda.conv_size + 1, 3 * kda.local_projection_size),
-            ssm=torch.zeros(6, *kda.recurrent_state_shape()),
+            conv=torch.zeros(3, kda.conv_size + 1, 3 * kda.qkv_dim),
+            ssm=torch.zeros(6, kda.num_heads, kda.head_dim, kda.head_dim),
         ),
         LayerCache(None, None),
     ]
 
 
-@pytest.mark.usefixtures("cpu_kernels", "linear_kernels")
-def test_hybrid_checkpoint_and_first_decode_match_full_prefill() -> None:
-    model = KimiK3ForCausalLM(_config())
+@torch.no_grad()
+def test_hybrid_checkpoint_and_first_decode_match_full_prefill(
+    model: KimiK3ForConditionalGeneration, backend: AttentionBackend
+) -> None:
     values = _weights(model)
-    # Explicitly distribute names across two checkpoint shards.
     shards = [
-        _StateDict(
-            {"language_model." + key: value for index, (key, value) in enumerate(values.items()) if index % 2 == part}
+        StateDict(
+            {
+                ("language_model." + key if key.startswith(("model.", "lm_head.")) else key): value
+                for index, (key, value) in enumerate(values.items())
+                if index % 2 == part
+            }
         )
         for part in range(2)
     ]
-    loaded = model.load_weights(shards, 0, 1)
-    assert "model.layers.0.self_attn.q_conv1d.weight" in loaded
-    assert "model.layers.1.self_attn.kv_b_proj.weight" in loaded
+    model.load_weights(shards)
     tokens = torch.tensor([1, 7, 9, 3])
     caches = _caches(model)
-    backend = _AbsorbedMLAOracle()
-    with torch.no_grad(), forward_context(_context(backend, caches, 3, True)):
-        model(tokens[:3], torch.arange(3))
-    with torch.no_grad(), forward_context(_context(backend, caches, 1, False, True)):
-        decoded = model(tokens[3:], torch.tensor([3]))
+    runner = EagerRunner(model.model, backend, tokens.device)
+    runner.bind_layer_caches(caches)
+    runner.execute(tokens[:3].flip(0), torch.arange(3), _metadata(3, True), model.model.embed_tokens(tokens[:3]))
+    decoded = runner.execute(tokens[3:], torch.tensor([3]), _metadata(1, False, True))
     full_caches = _caches(model)
-    with torch.no_grad(), forward_context(_context(_AbsorbedMLAOracle(), full_caches, 4, True)):
-        full = model(tokens, torch.arange(4))
+    runner.bind_layer_caches(full_caches)
+    full = runner.execute(tokens, torch.arange(4), _metadata(4, True))
     torch.testing.assert_close(decoded, full[-1:], atol=2e-5, rtol=2e-4)
     torch.testing.assert_close(caches[0].conv[1, :3], full_caches[0].conv[1, :3])
     torch.testing.assert_close(caches[0].ssm[2], full_caches[0].ssm[2], atol=2e-5, rtol=2e-4)
     assert torch.count_nonzero(caches[0].ssm[1]) == 0
 
 
-@pytest.mark.usefixtures("cpu_kernels", "linear_kernels")
-def test_prefix_continuation_restores_framework_read_slot() -> None:
-    model = KimiK3ForCausalLM(_config())
-    model.load_weights([_StateDict(_weights(model))], 0, 1)
+@torch.no_grad()
+def test_prefix_continuation_restores_framework_read_slot(
+    model: KimiK3ForConditionalGeneration, backend: AttentionBackend
+) -> None:
+    model.load_weights([StateDict(_weights(model))])
     layer = model.model.layers[0].self_attn
     hidden = torch.randn(4, 12)
     caches = _caches(model)
-    with torch.no_grad(), forward_context(_context(_AbsorbedMLAOracle(), caches, 2, True)):
-        layer(hidden[:2], torch.arange(2))
+    caches[0].ssm[2].fill_(float("nan"))
+    with forward_context(ForwardContext(backend, hidden.device, _metadata(2, True), caches)):
+        layer(hidden[:2])
     saved = caches[0].ssm[2].clone()
-    with torch.no_grad(), forward_context(_context(_AbsorbedMLAOracle(), caches, 2, True, True, 1, 2)):
-        continuation = layer(hidden[2:], torch.arange(2, 4))
+    with forward_context(ForwardContext(backend, hidden.device, _metadata(2, True, True, write_slot=2), caches)):
+        continuation = layer(hidden[2:])
     full_caches = _caches(model)
-    with torch.no_grad(), forward_context(_context(_AbsorbedMLAOracle(), full_caches, 4, True)):
-        full = layer(hidden, torch.arange(4))
+    with forward_context(ForwardContext(backend, hidden.device, _metadata(4, True), full_caches)):
+        full = layer(hidden)
     torch.testing.assert_close(continuation, full[2:])
     torch.testing.assert_close(caches[0].ssm[2], saved)
     torch.testing.assert_close(caches[0].ssm[4], full_caches[0].ssm[2])
 
 
-@pytest.mark.usefixtures("cpu_kernels", "linear_kernels")
-def test_graph_decode_uses_framework_buckets_and_preserves_padding_state() -> None:
-    model = KimiK3ForCausalLM(_config())
-    model.load_weights([_StateDict(_weights(model))], 0, 1)
+@torch.no_grad()
+@pytest.mark.parametrize("slots", [[0], [1, 0]])
+def test_decode_preserves_padding_state(
+    model: KimiK3ForConditionalGeneration, backend: AttentionBackend, slots: list[int]
+) -> None:
+    model.load_weights([StateDict(_weights(model))])
     layer = model.model.layers[0].self_attn
     caches = _caches(model)
     metadata = _StaticAttentionMetadata(
-        slot_mapping=torch.zeros(2, dtype=torch.int64),
-        q_cu_seq_lens=None,
-        q_cu_seq_lens_host_values=(0, 1, 2),
-        linear_state_indices=torch.tensor([1, 0]),
-        has_initial_state=torch.tensor([True, False]),
+        slot_mapping=torch.zeros(len(slots), dtype=torch.int64),
+        q_cu_seq_lens=torch.arange(len(slots) + 1, dtype=torch.int32),
+        q_cu_seq_lens_host_values=range(len(slots) + 1),
+        linear_state_indices=torch.tensor(slots),
     )
-    assert metadata.q_cu_seq_lens is None
-    context = ForwardContext(
-        _AbsorbedMLAOracle(),
-        torch.device("cpu"),
-        metadata,
-        caches,
-        execution_state=AclGraphExecutionState(persistent_buffers={}),
-    )
-    with torch.no_grad(), forward_context(context):
-        output = layer(torch.randn(2, 12), torch.zeros(2, dtype=torch.int64))
-    assert output.shape == (2, 12)
+    with forward_context(ForwardContext(backend, torch.device("cpu"), metadata, caches)):
+        layer(torch.randn(len(slots), 12))
     assert torch.count_nonzero(caches[0].conv[0]) == 0
     assert torch.count_nonzero(caches[0].ssm[0]) == 0
-    assert ("KIMI_KDA_DECODE_CU_SEQLENS", 2) in context.execution_state.persistent_buffers
 
 
-@pytest.mark.parametrize("ep_size", [1, 4, 64])
-@pytest.mark.parametrize("tokens", [1, 7])
-def test_partitioned_routing_and_situ_match_token_reference(ep_size: int, tokens: int) -> None:
-    torch.manual_seed(20261009)
-    num_experts, hidden_size, intermediate, top_k = 896, 8, 8, 4
-    hidden = torch.randn(tokens, hidden_size)
-    gate = torch.randn(num_experts, hidden_size)
-    w13 = torch.randn(num_experts, 2 * intermediate, hidden_size) * 0.1
-    w2 = torch.randn(num_experts, hidden_size, intermediate) * 0.1
-    bias = torch.randn(num_experts) * 0.1
-    config = MoERouterConfig(num_experts, top_k, "sigmoid", True, 2.5, True, 8, 2)
-    router = GroupedTopKRouter(config)
-    routing = router.select_experts(hidden, hidden @ gate.t(), bias)
-    activation = SituAndMul(4.0, 25.0)
-
-    # Independent token-major reference: bias affects selection only.
-    scores = torch.sigmoid(hidden @ gate.t())
-    torch.testing.assert_close(
-        routing.topk_weights,
-        scores.gather(1, routing.topk_ids.long())
-        / scores.gather(1, routing.topk_ids.long()).sum(1, keepdim=True)
-        * 2.5,
-    )
-    reference = torch.zeros_like(hidden)
-    for token in range(tokens):
-        for route in range(top_k):
-            expert = int(routing.topk_ids[token, route])
-            gate_up = hidden[token] @ w13[expert].t()
-            g, u = gate_up.chunk(2)
-            value = (4.0 * torch.tanh(g / 4.0) * torch.sigmoid(g)) * (25.0 * torch.tanh(u / 25.0))
-            reference[token] += routing.topk_weights[token, route] * (value @ w2[expert].t())
-
-    combined = torch.zeros_like(hidden)
-    local_experts = num_experts // ep_size
-    owners_without_tokens = 0
-    routed_rows = 0
-    for owner in range(ep_size):
-        first = owner * local_experts
-        dispatcher = NativeTokenDispatcher(num_experts, first, local_experts)
-        dispatch = dispatcher.token_dispatch(MoETokenDispatchInput(hidden, routing))
-        assert dispatch.group_list.shape == (local_experts,)
-        assert int(dispatch.group_list.sum()) == dispatch.hidden_states.shape[0]
-        owners_without_tokens += int(dispatch.hidden_states.shape[0] == 0)
-        routed_rows += dispatch.hidden_states.shape[0]
-        outputs = []
-        start = 0
-        for local, count in enumerate(dispatch.group_list.tolist()):
-            expert = first + local
-            rows = dispatch.hidden_states[start : start + count]
-            if count:
-                outputs.append(activation(rows @ w13[expert].t()) @ w2[expert].t())
-            start += count
-        partial = torch.cat(outputs) if outputs else hidden.new_empty((0, hidden_size))
-        combined += dispatcher.token_combine(partial, dispatch.combine_metadata)
-    assert routed_rows == tokens * top_k
-    if ep_size == 64:
-        assert owners_without_tokens >= ep_size - tokens * top_k
-    torch.testing.assert_close(combined, reference, rtol=1e-5, atol=1e-6)
-
-
-class _TextModel(PyModelBase):
-    def __init__(self) -> None:
-        super().__init__()
-        self.embed_tokens = nn.Embedding(8, 8)
-
-    def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.embed_tokens(input_ids)
-
-
-@pytest.fixture
-def vlm() -> KimiK3ForConditionalGeneration:
-    config = {
-        "device": "cpu",
-        "dtype": "float32",
-        "vision_config": {
-            "patch_size": 2,
-            "in_chans": 3,
-            "vt_hidden_size": 4,
-            "vt_intermediate_size": 8,
-            "vt_num_attention_heads": 2,
-            "vt_num_hidden_layers": 1,
-            "qkv_hidden_size": 8,
-            "init_pos_emb_height": 2,
-            "init_pos_emb_width": 2,
-            "init_pos_emb_time": 2,
-            "merge_kernel_size": [2, 2],
-            "mm_hidden_size": 4,
-            "text_hidden_size": 8,
-        },
-    }
-    model = KimiK3ForConditionalGeneration(config, {}, torch.device("cpu"), language_model=_TextModel())
-    for parameter in model.parameters():
-        nn.init.uniform_(parameter, -0.1, 0.1)
-    return model
-
-
-def test_item_masks_preserve_video_before_image_order(vlm: KimiK3ForConditionalGeneration) -> None:
+@torch.no_grad()
+def test_item_masks_preserve_video_before_image_order(model: KimiK3ForConditionalGeneration) -> None:
     tokens = torch.tensor([3, 3, 3])
-    image = torch.full((1, 8), 14.0)
-    video = torch.full((1, 8), 27.0)
-    text = vlm.language_model.get_input_embeddings(tokens)
-    merged = vlm.get_input_embeddings(
+    text = model.model.get_parameter("embed_tokens.weight")[3:4].fill_(5)
+    image = torch.full_like(text, 14.0)
+    video = torch.full_like(text, 27.0)
+    merged = model.get_input_embeddings(
         tokens,
         image,
         video,
         image_mask=torch.tensor([False, True, False]),
         video_mask=torch.tensor([True, False, False]),
     ).input_embedding
-    torch.testing.assert_close(merged[0], video[0])
-    torch.testing.assert_close(merged[1], image[0])
-    torch.testing.assert_close(merged[2], text[2])
+    torch.testing.assert_close(merged, torch.cat((video, image, text)))

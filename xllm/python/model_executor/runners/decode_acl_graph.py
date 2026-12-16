@@ -316,19 +316,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         return True
 
     def _shared_kv_layout(self) -> SharedKVCacheLayout | None:
-        """Return the backend's shared physical-cache layout, when enabled.
-
-        The layout is owned by the attention backend because it is derived from
-        the cache views bound there. Keep this runner compatible with older
-        backends while the Python bridge is being rolled out: a missing
-        descriptor means the legacy per-cache allocation is in use.
-        """
-        layout = getattr(self.attention_backend, "shared_kv_layout", None)
-        if layout is None:
-            layout = getattr(self.attention_backend, "_shared_kv_layout", None)
-        if callable(layout):
-            layout = layout()
-        return layout
+        return getattr(self.attention_backend, "shared_kv_layout", None)
 
     def _initialize_linear_graph_scratch(self) -> None:
         """Initialize graph-owned recurrent state without crossing cache views."""
@@ -336,18 +324,15 @@ class DecodeAclGraphRunner(AclGraphRunner):
         for cache in self.layer_caches:
             if cache.conv is None and cache.ssm is None:
                 continue
-            if cache.conv is None or cache.ssm is None:
-                raise RuntimeError("linear graph capture requires both Conv and SSM cache views")
-            if shared_layout is None:
-                if cache.conv.shape[0] <= 0 or cache.ssm.shape[0] % cache.conv.shape[0] != 0:
-                    raise RuntimeError("linear SSM cache does not align with state slots")
-                stride = cache.ssm.shape[0] // cache.conv.shape[0]
-            else:
+            if shared_layout is not None:
+                conv, ssm = cache.conv, cache.ssm
                 stride = shared_layout.checkpoint_stride
-                if cache.conv.shape[0] == 0 or cache.ssm.shape[0] < stride:
+                if conv is None or ssm is None or not conv.shape[0] or ssm.shape[0] < stride:
                     raise RuntimeError("shared KV cache cannot hold graph scratch")
-            cache.conv[0].zero_()
-            cache.ssm[:stride].zero_()
+            else:
+                conv, ssm, stride = cache.fixed_linear_state()
+            conv[0].zero_()
+            ssm[:stride].zero_()
 
     def _reject_layout(self, reason: str) -> None:
         if self.dp_size > 1:
@@ -810,16 +795,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
         distributed.all_reduce_(presence, group_name="dp")
         return int(presence.item()) != self.dp_size
 
-    def _synchronize_dp_graph_execute(self, input_ids: torch.Tensor) -> None:
-        # Fixed layouts select the same capture shape from scheduler-provided
-        # DP metadata and skip the warmup variant/presence collectives.
-        if self._fixed_dp_graph_layout or self.dp_size <= 1 or not dist.is_initialized():
-            return
-        from xllm.python import distributed
-
-        ready = torch.ones(1, dtype=torch.int32, device=input_ids.device)
-        distributed.all_reduce_(ready, group_name="dp")
-
     def execute(
         self,
         input_ids: torch.Tensor,
@@ -841,8 +816,11 @@ class DecodeAclGraphRunner(AclGraphRunner):
             if preparation is None:
                 raise ValueError("Decode step is not eligible for ACL graph execution")
         batch_size = input_ids.shape[0]
-        if graph_key is not None:
-            self._synchronize_dp_graph_execute(input_ids)
+        if graph_key is not None and not self._fixed_dp_graph_layout and self.dp_size > 1 and dist.is_initialized():
+            from xllm.python import distributed
+
+            ready = torch.ones(1, dtype=torch.int32, device=input_ids.device)
+            distributed.all_reduce_(ready, group_name="dp")
         claimable = (
             preparation.decode_metadata is not None
             and preparation.query_width == 1

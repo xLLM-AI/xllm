@@ -969,7 +969,9 @@ REGISTER_MODEL_ARGS(kimi_k3, [&] {
   LOAD_ARG_OR(tie_word_embeddings, "text_config.tie_word_embeddings", false);
   LOAD_ARG_OR(first_k_dense_replace, "text_config.first_k_dense_replace", 1);
   LOAD_ARG_OR(hidden_act, "text_config.hidden_act", "situ");
+  LOAD_ARG_OR(moe_layer_freq, "text_config.moe_layer_freq", 1);
   LOAD_ARG_OR(n_routed_experts, "text_config.num_experts", 896);
+  SET_ARG(num_experts, args->n_routed_experts());
   LOAD_ARG_OR(n_shared_experts, "text_config.num_shared_experts", 2);
   LOAD_ARG_OR(num_experts_per_tok, "text_config.num_experts_per_token", 16);
   LOAD_ARG_OR(moe_intermediate_size, "text_config.moe_intermediate_size", 3072);
@@ -999,47 +1001,31 @@ REGISTER_MODEL_ARGS(kimi_k3, [&] {
   LOAD_ARG_OR(
       num_nextn_predict_layers, "text_config.num_nextn_predict_layers", 0);
 
-  // Kimi K3 Delta Attention. These flat linear_*
-  // fields drive the shared C++ linear-attention cache path
-  // (has_linear_attention_layers -> KVCacheShape conv/ssm allocation). Kimi-K3
-  // stores its KDA config nested under text_config.linear_attn_config, and it
-  // shares one head_dim / num_heads across q/k/v (unlike Qwen GDN), so key and
-  // value dims/heads map to the same source field.
+  LOAD_ARG_OR(index_n_heads, "text_config.dsa_config.index_num_heads", 0);
+  LOAD_ARG_OR(index_head_dim, "text_config.dsa_config.index_head_dim", 128);
+  LOAD_ARG_OR(index_topk, "text_config.dsa_config.index_topk", 2048);
   LOAD_ARG_OR(linear_conv_kernel_dim,
               "text_config.linear_attn_config.short_conv_kernel_size",
               4);
   LOAD_ARG_OR(
       linear_key_head_dim, "text_config.linear_attn_config.head_dim", 128);
-  LOAD_ARG_OR(
-      linear_value_head_dim, "text_config.linear_attn_config.head_dim", 128);
+  SET_ARG(linear_value_head_dim, args->linear_key_head_dim());
   LOAD_ARG_OR(
       linear_num_key_heads, "text_config.linear_attn_config.num_heads", 96);
-  LOAD_ARG_OR(
-      linear_num_value_heads, "text_config.linear_attn_config.num_heads", 96);
-  // The recurrent (ssm) state must stay fp32 to match the KDA layer contract.
-  // The KVCache create-option default is bf16.
+  SET_ARG(linear_num_value_heads, args->linear_num_key_heads());
   SET_ARG(mamba_ssm_dtype, /*value=*/"float32");
-  // Build per-layer types from the 1-based kda_layers list so both
-  // has_linear_attention_layers and the per-layer cache dispatch classify
-  // Kimi-K3's irregular KDA layout correctly.
-  [&] {
-    int64_t n_layers = args->n_layers();
-    auto kda_layers = json.value<std::vector<int64_t>>(
-        /*key=*/"text_config.linear_attn_config.kda_layers");
-    if (!kda_layers.has_value() || kda_layers->empty() || n_layers <= 0) {
-      return;
+  const auto kda_layers = json.value<std::vector<int64_t>>(
+      /*key=*/"text_config.linear_attn_config.kda_layers");
+  if (kda_layers && !kda_layers->empty()) {
+    auto& types = args->layer_types();
+    CHECK_GT(args->n_layers(), 0);
+    types.assign(args->n_layers(), /*value=*/"full_attention");
+    for (const auto layer : *kda_layers) {
+      CHECK_GT(layer, 0);
+      CHECK_LE(layer, args->n_layers());
+      types[layer - 1] = "linear_attention";
     }
-    std::unordered_set<int64_t> kda_layer_set(kda_layers->begin(),
-                                              kda_layers->end());
-    std::vector<std::string> layer_types;
-    layer_types.reserve(n_layers);
-    for (int64_t layer_id = 0; layer_id < n_layers; ++layer_id) {
-      // kda_layers is 1-based; a 0-based layer_id maps to layer_id + 1.
-      const bool is_kda = kda_layer_set.count(layer_id + 1) > 0;
-      layer_types.emplace_back(is_kda ? "linear_attention" : "full_attention");
-    }
-    args->layer_types() = std::move(layer_types);
-  }();
+  }
 
   LOAD_ARG_OR(mm_num_channels, "vision_config.in_chans", 3);
   LOAD_ARG_OR(mm_patch_size, "vision_config.patch_size", 14);
@@ -1057,14 +1043,15 @@ REGISTER_MODEL_ARGS(kimi_k3, [&] {
   LOAD_ARG_OR(
       mm_projector_hidden_act, "vision_config.projector_hidden_act", "gelu");
   LOAD_ARG_OR(mm_layer_norm_eps, "vision_config.projector_ln_eps", 1e-5f);
-  [&] {
-    auto merge_kernel_size = json.value<std::vector<int64_t>>(
-        /*key=*/"vision_config.merge_kernel_size");
-    args->mm_spatial_merge_size() =
-        merge_kernel_size.has_value() && !merge_kernel_size->empty()
-            ? (*merge_kernel_size)[0]
-            : int64_t(/*value=*/2);
-  }();
+  const auto merge = json.value<std::vector<int64_t>>(
+      /*key=*/"vision_config.merge_kernel_size");
+  if (merge) {
+    CHECK_EQ(merge->size(), 2);
+    CHECK_GT(merge->front(), 0);
+    CHECK_EQ(merge->front(), merge->back())
+        << "Kimi K3 requires a square vision merge kernel";
+  }
+  SET_ARG(mm_spatial_merge_size, merge ? merge->front() : 2);
   SET_ARG(mm_image_merge_size, args->mm_spatial_merge_size());
   LOAD_ARG_OR(mm_init_pos_emb_time, "vision_config.init_pos_emb_time", 4);
   LOAD_ARG_OR(mm_init_pos_emb_width, "vision_config.init_pos_emb_width", 64);
@@ -1075,8 +1062,8 @@ REGISTER_MODEL_ARGS(kimi_k3, [&] {
   SET_ARG(vision_end_token_id, /*value=*/163604);
   SET_ARG(image_token_id, /*value=*/163605);
   SET_ARG(video_token_id, /*value=*/163605);
-  SET_ARG(mm_km_patch_size, /*value=*/14);
-  SET_ARG(mm_km_merge_kernel_size, /*value=*/2);
+  SET_ARG(mm_km_patch_size, args->mm_patch_size());
+  SET_ARG(mm_km_merge_kernel_size, args->mm_spatial_merge_size());
   // TikToken token 0 is ordinary punctuation ("!"), not an end marker.
   SET_ARG(stop_token_ids,
           std::unordered_set<int32_t>(/*init=*/{163585, 163586}));

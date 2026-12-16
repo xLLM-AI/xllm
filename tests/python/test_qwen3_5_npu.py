@@ -26,11 +26,9 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from tests.python.model_config_test_utils import StateDict as _StateDict
 from tests.python.qwen3_5_test_utils import (
     ConstantModule as _ConstantModule,
-)
-from tests.python.qwen3_5_test_utils import (
-    StateDict as _StateDict,
 )
 from tests.python.qwen3_5_test_utils import (
     gemma_rms_norm as _gemma_rms_norm,
@@ -256,137 +254,37 @@ def test_npu_fused_attention_preparation_matches_unfused_after_reload() -> None:
         attention_bias=True,
     )
 
-    def new_layer() -> NpuQwen3_5Attention:
-        layer = NpuQwen3_5Attention(
-            cfg,
-            0,
-            torch.float32,
-            torch.device("cpu"),
-            MagicMock(),
-        )
-        layer.use_fused_qkv = True
-        return layer
-
-    def checkpoint(offset: float) -> dict[str, torch.Tensor]:
-        query = torch.arange(
-            2 * cfg.n_heads * cfg.head_dim * cfg.hidden_size,
-            dtype=torch.float32,
-        ).view(2 * cfg.n_heads * cfg.head_dim, cfg.hidden_size)
-        key = torch.arange(
-            cfg.n_kv_heads * cfg.head_dim * cfg.hidden_size,
-            dtype=torch.float32,
-        ).view(cfg.n_kv_heads * cfg.head_dim, cfg.hidden_size)
-        query_bias = torch.arange(
-            2 * cfg.n_heads * cfg.head_dim,
-            dtype=torch.float32,
-        )
-        key_bias = torch.arange(
-            cfg.n_kv_heads * cfg.head_dim,
-            dtype=torch.float32,
-        )
-        q_norm = torch.arange(cfg.head_dim, dtype=torch.float32)
-        return {
-            "q_proj.weight": query + offset,
-            "k_proj.weight": key + offset,
-            "v_proj.weight": key + offset + 100000,
-            "q_proj.bias": query_bias + offset,
-            "k_proj.bias": key_bias + offset,
-            "v_proj.bias": key_bias + offset + 1000,
-            "o_proj.weight": torch.full(
-                (cfg.hidden_size, cfg.n_heads * cfg.head_dim),
-                offset,
-            ),
-            "o_proj.bias": torch.full((cfg.hidden_size,), offset),
-            "q_norm.weight": q_norm + offset,
-            "k_norm.weight": q_norm + offset + 100,
-        }
-
-    def load(
-        layer: NpuQwen3_5Attention,
-        tensors: dict[str, torch.Tensor],
-    ) -> None:
-        layer.load_weights(
-            ScopedWeightLoader([_StateDict(tensors)]),
-            context,
-        )
-
+    layer = NpuQwen3_5Attention(cfg, 0, torch.float32, torch.device("cpu"), MagicMock())
+    layer.use_fused_qkv = True
     context = ParallelLoadContext(tp_rank=0, tp_size=1)
-    layer = new_layer()
-    initial_checkpoint = checkpoint(0.0)
-
-    load(layer, initial_checkpoint)
-    prepared_qkv = layer.qkv_proj.weight.detach().clone()
-    assert layer.qkv_proj.bias is not None
-    prepared_qkv_bias = layer.qkv_proj.bias.detach().clone()
-    prepared_q_norm = layer.q_norm.weight.detach().clone()
-    prepared_k_norm = layer.k_norm.weight.detach().clone()
-
-    load(layer, initial_checkpoint)
-
-    torch.testing.assert_close(layer.qkv_proj.weight, prepared_qkv)
-    assert layer.qkv_proj.bias is not None
-    torch.testing.assert_close(layer.qkv_proj.bias, prepared_qkv_bias)
-    torch.testing.assert_close(layer.q_norm.weight, prepared_q_norm)
-    torch.testing.assert_close(layer.k_norm.weight, prepared_k_norm)
-
-    updated_checkpoint = checkpoint(10.0)
-    incomplete_checkpoint = dict(updated_checkpoint)
-    del incomplete_checkpoint["k_norm.weight"]
-    with pytest.raises(KeyError, match="k_norm.weight"):
-        load(layer, incomplete_checkpoint)
-
-    load(layer, updated_checkpoint)
-    fresh_layer = new_layer()
-    load(fresh_layer, updated_checkpoint)
-
-    torch.testing.assert_close(layer.qkv_proj.weight, fresh_layer.qkv_proj.weight)
-    assert layer.qkv_proj.bias is not None
-    assert fresh_layer.qkv_proj.bias is not None
-    torch.testing.assert_close(layer.qkv_proj.bias, fresh_layer.qkv_proj.bias)
-    torch.testing.assert_close(layer.q_norm.weight, fresh_layer.q_norm.weight)
-    torch.testing.assert_close(layer.k_norm.weight, fresh_layer.k_norm.weight)
-    torch.testing.assert_close(
-        layer.q_norm.weight,
-        updated_checkpoint["q_norm.weight"] + 1.0,
-    )
-    torch.testing.assert_close(
-        layer.k_norm.weight,
-        updated_checkpoint["k_norm.weight"] + 1.0,
-    )
-
-    hidden = torch.arange(
-        2 * cfg.hidden_size,
-        dtype=torch.float32,
-    ).view(2, cfg.hidden_size)
-    torch.testing.assert_close(
-        layer.qkv_proj(hidden),
-        fresh_layer.qkv_proj(hidden),
-    )
-    unfused_qg = torch.nn.functional.linear(
-        hidden,
-        updated_checkpoint["q_proj.weight"],
-        updated_checkpoint["q_proj.bias"],
-    )
-    unfused_query, unfused_gate = unfused_qg.view(
-        2,
-        cfg.n_heads,
-        2 * cfg.head_dim,
-    ).chunk(2, dim=-1)
-    fused_qg = torch.nn.functional.linear(
-        hidden,
-        layer.qkv_proj.weight[: 2 * layer.q_size],
-        layer.qkv_proj.bias[: 2 * layer.q_size],
-    )
-    fused_query, fused_gate = fused_qg.split(layer.q_size, dim=-1)
-
-    torch.testing.assert_close(
-        fused_query,
-        unfused_query.reshape(2, layer.q_size),
-    )
-    torch.testing.assert_close(
-        fused_gate,
-        unfused_gate.reshape(2, layer.q_size),
-    )
+    generator = torch.Generator().manual_seed(42)
+    hidden = torch.randn(2, cfg.hidden_size, generator=generator)
+    for version in range(2):
+        tensors = {
+            f"{name}_proj.{suffix}": torch.randn(shape, generator=generator)
+            for name, out_features in (
+                ("q", 2 * layer.q_size),
+                ("k", layer.kv_size),
+                ("v", layer.kv_size),
+                ("o", cfg.hidden_size),
+            )
+            for suffix, shape in (("weight", (out_features, cfg.hidden_size)), ("bias", (out_features,)))
+        }
+        tensors["q_norm.weight"] = torch.randn(cfg.head_dim, generator=generator)
+        if version:
+            with pytest.raises(KeyError, match=r"k_norm\.weight"):
+                layer.load_weights(ScopedWeightLoader([_StateDict(tensors)]), context)
+        tensors["k_norm.weight"] = torch.randn(cfg.head_dim, generator=generator)
+        layer.load_weights(ScopedWeightLoader([_StateDict(tensors)]), context)
+        torch.testing.assert_close(layer.q_norm.weight, tensors["q_norm.weight"] + 1)
+        torch.testing.assert_close(layer.k_norm.weight, tensors["k_norm.weight"] + 1)
+        qg, key, value = (
+            torch.nn.functional.linear(hidden, tensors[f"{name}_proj.weight"], tensors[f"{name}_proj.bias"])
+            for name in ("q", "k", "v")
+        )
+        query, gate = qg.view(len(hidden), cfg.n_heads, 2 * cfg.head_dim).chunk(2, dim=-1)
+        expected = torch.cat((query.flatten(1), gate.flatten(1), key, value), dim=-1)
+        torch.testing.assert_close(layer.qkv_proj(hidden), expected)
 
 
 def test_npu_gdn_rejects_unsupported_rms_norm_epsilon() -> None:

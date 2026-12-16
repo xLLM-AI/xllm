@@ -16,20 +16,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Sequence, Sized
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from xllm_kernel.ops.kv_cache import reshape_paged_cache
 
-from xllm.python import distributed
 from xllm.python.layers import ColumnParallelLinear, HiddenParallelEmbedding, RMSNorm
+from xllm.python.layers.rotary_embedding import apply_rotary_half, gather_half_rope_cos_sin
 from xllm.python.model_executor.forward_context import LayerSynchronizer
 from xllm.python.model_loader import (
-    ParallelLoadContext,
     ScopedWeightLoader,
     StateDictLike,
     gqa_head_split,
@@ -43,6 +42,8 @@ if TYPE_CHECKING:
     from typing_extensions import Self
 
     from xllm.python.attention.backend import LayerCache
+    from xllm.python.models.glm5_dspark import Glm5DSparkAttention
+    from xllm.python.models.minimax_m3_dspark import MiniMaxM3DSparkModel
 
 
 @dataclass
@@ -50,14 +51,13 @@ class DFlashQwen3Config(Qwen3Config):
     supports_reduced_draft_vocab: ClassVar[bool] = False
 
     draft_vocab_size: int = 0
-    world_size: int = 1
     causal: bool = False
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Self:
         normalized_config = dict(d)
-        if normalized_config.get("causal") is None:
-            normalized_config["causal"] = cls.causal
+        nested = d.get("dflash_config") or {}
+        normalized_config["causal"] = nested.get("causal", d.get("causal") or cls.causal)
         rope_parameters = d.get("rope_parameters") or {}
         if normalized_config.get("rope_theta") is None:
             normalized_config["rope_theta"] = rope_parameters.get("rope_theta")
@@ -72,22 +72,14 @@ class DFlashQwen3Config(Qwen3Config):
             }
         cfg = super().from_dict(normalized_config, parallel_config)
         cfg.draft_vocab_size = int(d.get("draft_vocab_size", cfg.vocab_size))
-        cfg.world_size = int(parallel_config.get("world_size", cfg.tp_size * cfg.dp_size))
+        world_size = cfg.tp_size * cfg.dp_size
+        if int(parallel_config.get("world_size", world_size)) != world_size:
+            raise ValueError("world_size must equal tp_size * dp_size")
         return cfg
 
     def validate(self) -> None:
-        if self.hidden_size <= 0 or self.n_layers <= 0 or self.n_heads <= 0:
+        if self.hidden_size <= 0 or self.n_layers <= 0:
             raise ValueError("invalid Qwen3-style block-diffusion dimensions")
-        if min(self.tp_size, self.dp_size) <= 0:
-            raise ValueError("parallel sizes must be positive")
-        if self.tp_size * self.dp_size != self.world_size:
-            raise ValueError("world_size must equal tp_size * dp_size")
-        if not 0 <= self.dp_rank < self.dp_size:
-            raise ValueError("dp_rank must be in [0, dp_size)")
-        if not 0 <= self.tp_rank < self.tp_size:
-            raise ValueError("tp_rank must be in [0, tp_size)")
-        if self.hidden_size % self.tp_size:
-            raise ValueError("hidden_size must be divisible by tp_size")
         if self.vocab_size % self.tp_size:
             raise ValueError("vocab_size must be divisible by tp_size")
         if self.draft_vocab_size != self.vocab_size:
@@ -100,60 +92,45 @@ class DFlashQwen3Config(Qwen3Config):
         gqa_head_split(self.n_heads, self.n_kv_heads, self.tp_size)
 
 
+def validate_draft_kv_caches(layers: Sized, caches: list[LayerCache]) -> None:
+    if len(caches) != len(layers):
+        raise ValueError("draft KV cache layer count mismatch")
+    for layer_id, cache in enumerate(caches):
+        if cache.key is None or cache.value is None:
+            raise RuntimeError(f"draft KV cache is missing for layer {layer_id}")
+
+
 def load_draft_lm_head(
-    weights: ScopedWeightLoader,
-    cfg: DFlashQwen3Config,
-    final_norm_weight: torch.Tensor,
+    model: DFlashQwen3Model | MiniMaxM3DSparkModel, weights: ScopedWeightLoader
 ) -> ColumnParallelLinear | None:
     if not weights.has("lm_head.weight"):
         return None
 
+    cfg = model.cfg
     head = ColumnParallelLinear(
-        final_norm_weight.numel(),
+        cfg.hidden_size,
         cfg.draft_vocab_size // cfg.tp_size,
         cfg.tp_size,
         gather_output=True,
-        dtype=final_norm_weight.dtype,
-        device=final_norm_weight.device,
+        dtype=cfg.dtype,
+        device=model.norm.weight.device,
     )
     weights.load_tensor(head.weight, "lm_head.weight", dim=0, rank=cfg.tp_rank, world_size=cfg.tp_size)
     return head
 
 
-class DFlashContextProjection(nn.Module):
-    """Column-parallel projection with checkpoint-defined input width."""
+class DFlashContextProjection(ColumnParallelLinear):
+    def __init__(self, cfg: DFlashQwen3Config, device: torch.device) -> None:
+        super().__init__(
+            0, cfg.hidden_size // cfg.tp_size, cfg.tp_size, gather_output=True, dtype=cfg.dtype, device=device
+        )
+        self.tp_rank = cfg.tp_rank
 
-    def __init__(
-        self,
-        out_features: int,
-        tp_size: int,
-        dtype: torch.dtype,
-        device: torch.device,
-    ) -> None:
-        super().__init__()
-        self.out_features = out_features
-        self.tp_size = tp_size
-        self.weight = nn.Parameter(torch.empty(out_features // tp_size, 0, dtype=dtype, device=device))
-
-    def load_weight(self, weight: torch.Tensor, tp_rank: int) -> None:
-        if weight.dim() != 2 or weight.size(0) != self.out_features:
-            raise ValueError("DFlash fc.weight has an invalid shape")
-        weight = shard_tensor(weight, 0, tp_rank, self.tp_size, name="fc.weight", contiguous=False)
-        self.weight = nn.Parameter(weight.to(dtype=self.weight.dtype, device=self.weight.device).contiguous())
-
-    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
-        if self.weight.size(1) == 0:
-            raise RuntimeError("block-diffusion context projection weight is not loaded")
-        if hidden.size(-1) != self.weight.size(1):
-            raise ValueError("target auxiliary hidden size does not match the draft fc.weight")
-        output = F.linear(hidden, self.weight)
-        if self.tp_size > 1:
-            output = distributed.all_gather(
-                output,
-                dim=-1,
-                world_size=self.tp_size,
-            )
-        return output
+    def load_weight(self, weight: torch.Tensor) -> None:
+        if weight.ndim != 2 or weight.size(0) != self.weight.size(0) * self.tp_size or not weight.size(1):
+            raise ValueError("Invalid draft context projection shape")
+        shard = shard_tensor(weight, 0, self.tp_rank, self.tp_size, name="fc.weight", contiguous=False)
+        self.weight = nn.Parameter(shard.to(self.weight).contiguous())
 
 
 class DFlashQwen3Model(Qwen3Model):
@@ -175,12 +152,7 @@ class DFlashQwen3Model(Qwen3Model):
             decoder_layer_type=decoder_layer_type,
         )
         self.cfg = cfg
-        self.fc = DFlashContextProjection(
-            cfg.hidden_size,
-            cfg.tp_size,
-            cfg.dtype,
-            device,
-        )
+        self.fc = DFlashContextProjection(cfg, device)
         self.hidden_norm = RMSNorm(
             cfg.hidden_size,
             cfg.rms_norm_eps,
@@ -202,8 +174,8 @@ class DFlashQwen3Model(Qwen3Model):
             if has_bias:
                 kv_biases.append(attention.qkv_proj.bias[attention.q_size :])
             k_norm_weights.append(attention.k_norm.weight)
-        self._fused_kv_weight = torch.cat(kv_weights, dim=0).detach().contiguous()
-        self._fused_kv_bias = torch.cat(kv_biases, dim=0).detach().contiguous() if has_bias else None
+        self._fused_kv_weight = torch.cat(kv_weights, dim=0).detach()
+        self._fused_kv_bias = torch.cat(kv_biases, dim=0).detach() if has_bias else None
         self._k_norm_weights = torch.stack(k_norm_weights, dim=0).detach().float().view(self.cfg.n_layers, 1, 1, -1)
 
     def write_context_kv(
@@ -214,77 +186,70 @@ class DFlashQwen3Model(Qwen3Model):
         kv_caches: list[LayerCache],
         layer_synchronizer: LayerSynchronizer | None,
     ) -> torch.Tensor | None:
-        if len(kv_caches) != self.cfg.n_layers:
-            raise ValueError("draft KV cache layer count mismatch")
-        if self._fused_kv_weight is None or self._k_norm_weights is None:
+        validate_draft_kv_caches(self.layers, kv_caches)
+        if not self._uses_mla and self._fused_kv_weight is None:
             raise RuntimeError("draft context KV buffers are not initialized")
 
         projected_hidden = self.hidden_norm(self.fc(target_hidden))
+        if self._uses_mla:
+            cos, sin = gather_half_rope_cos_sin(self.rotary.cos_sin_cache, positions.to(torch.long))
+            for layer_id, cache in enumerate(kv_caches):
+                attention = cast("Glm5DSparkAttention", self.layers[layer_id].self_attn)
+                latent, rope = attention.project_context(projected_hidden, cos, sin)
+                reshape_paged_cache(cache_slots, latent, rope, cache.key, cache.value)
+                if layer_synchronizer is not None and layer_synchronizer.record_event(attention.layer_id) is False:
+                    return None
+            return projected_hidden
+
         all_kv = F.linear(
             projected_hidden,
             self._fused_kv_weight,
             self._fused_kv_bias,
         )
-        num_context = projected_hidden.size(0)
-        num_kv_heads = self.layers[0].self_attn.num_kv_heads
-        all_kv = all_kv.view(
-            num_context,
-            self.cfg.n_layers,
-            2,
-            num_kv_heads,
-            self.cfg.head_dim,
-        ).permute(2, 1, 0, 3, 4)
+        all_kv = all_kv.unflatten(-1, (self.cfg.n_layers, 2, -1, self.cfg.head_dim)).permute(2, 1, 0, 3, 4)
         keys_fp32 = all_kv[0].float()
         variance = keys_fp32.pow(2).mean(dim=-1, keepdim=True)
         normalized = keys_fp32 * torch.rsqrt(variance + self.cfg.rms_norm_eps)
         keys = (normalized * self._k_norm_weights).to(all_kv.dtype)
         del keys_fp32, variance, normalized
 
-        flat_keys = keys.reshape(self.cfg.n_layers * num_context, num_kv_heads, self.cfg.head_dim)
-        repeated_positions = positions.to(torch.long).repeat(self.cfg.n_layers)
-        cos_sin = self.rotary.cos_sin_cache.index_select(0, repeated_positions)
-        cos_half, sin_half = cos_sin.chunk(2, dim=-1)
-        cos = torch.cat((cos_half, cos_half), dim=-1).unsqueeze(1)
-        sin = torch.cat((sin_half, sin_half), dim=-1).unsqueeze(1)
-        first, second = flat_keys.chunk(2, dim=-1)
-        rotated = torch.cat((-second, first), dim=-1)
-        all_keys = (flat_keys * cos + rotated * sin).view_as(keys)
-        del keys, flat_keys, repeated_positions, cos_sin, cos_half, sin_half, cos, sin, first, second, rotated
+        cos, sin = gather_half_rope_cos_sin(self.rotary.cos_sin_cache, positions.to(torch.long))
+        all_keys = apply_rotary_half(keys, cos, sin)
+        del keys, cos, sin
         all_values = all_kv[1].contiguous()
 
         for layer_id, cache in enumerate(kv_caches):
-            key_cache, value_cache = cache.key, cache.value
-            if key_cache is None or value_cache is None:
-                raise RuntimeError(f"draft KV cache is missing for layer {layer_id}")
-            reshape_paged_cache(
-                cache_slots,
-                all_keys[layer_id].contiguous(),
-                all_values[layer_id],
-                key_cache,
-                value_cache,
-            )
+            reshape_paged_cache(cache_slots, all_keys[layer_id], all_values[layer_id], cache.key, cache.value)
             if layer_synchronizer is not None and layer_synchronizer.record_event(layer_id) is False:
                 return None
         return projected_hidden
 
-    def load_weights(self, weights: ScopedWeightLoader) -> None:
-        context = ParallelLoadContext(self.cfg.tp_rank, self.cfg.tp_size)
-        load_causal_lm_weights(self, None, weights, context, tie_word_embeddings=False, load_embedding=False)
+    def _load_backbone(self, weights: ScopedWeightLoader) -> ScopedWeightLoader:
+        cfg = self.cfg
+        backbone = load_causal_lm_weights(
+            self, None, weights, cfg.load_context, tie_word_embeddings=False, load_embedding=False
+        )
         if weights.has("embed_tokens.weight"):
+            reference = self.norm.weight
             embedding = HiddenParallelEmbedding(
-                self.cfg.vocab_size,
-                self.cfg.hidden_size // context.tp_size,
-                context.tp_size,
-                dtype=self.fc.weight.dtype,
-                device=self.fc.weight.device,
+                cfg.vocab_size,
+                cfg.hidden_size // cfg.tp_size,
+                cfg.tp_size,
+                dtype=reference.dtype,
+                device=reference.device,
             )
             weights.load_tensor(
-                embedding.weight, "embed_tokens.weight", dim=1, rank=context.tp_rank, world_size=context.tp_size
+                embedding.weight, "embed_tokens.weight", dim=1, rank=cfg.tp_rank, world_size=cfg.tp_size
             )
             self.embed_tokens = embedding
-        self.fc.load_weight(weights.get_tensor("fc.weight"), context.tp_rank)
+        return backbone
+
+    def load_weights(self, weights: ScopedWeightLoader) -> None:
+        self._load_backbone(weights)
+        self.fc.load_weight(weights.get_tensor("fc.weight"))
         weights.load_tensor(self.hidden_norm.weight, "hidden_norm.weight")
-        self._build_context_kv_buffers()
+        if not self._uses_mla:
+            self._build_context_kv_buffers()
 
 
 class DFlashQwen3ForCausalLM(PyModelBase):
@@ -302,6 +267,6 @@ class DFlashQwen3ForCausalLM(PyModelBase):
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         weights = ScopedWeightLoader(state_dicts, src_prefixes=("", "model."))
         self.model.load_weights(weights)
-        head = load_draft_lm_head(weights, self.cfg, self.model.norm.weight)
+        head = load_draft_lm_head(self.model, weights)
         if head is not None:
             self.lm_head = head

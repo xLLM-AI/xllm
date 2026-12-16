@@ -437,7 +437,7 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
         self.W_UK.copy_(w_uk.contiguous())
         if self.o_proj._dynamic_activation:
             owner_weight = owner_kv_b_proj.view(
-                self.num_heads_local,
+                self.num_heads,
                 self.qk_nope_head_dim + self.v_head_dim,
                 self.kv_lora_rank,
             )
@@ -533,16 +533,11 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
         hidden: torch.Tensor,
         q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         backend: AttentionBackend,
-        half_rope_cos: torch.Tensor,
-        half_rope_sin: torch.Tensor,
-        rope_cos: torch.Tensor,
-        rope_sin: torch.Tensor,
+        key_cos_sin: tuple[torch.Tensor, torch.Tensor],
         query_cos_sin: tuple[torch.Tensor, torch.Tensor] | None,
         prev_topk: torch.Tensor | None,
         reuse_topk: bool,
     ) -> torch.Tensor:
-        assert query_cos_sin is not None
-        key_cos_sin = (rope_cos, rope_sin) if self.cfg.indexer_rope_interleave else (half_rope_cos, half_rope_sin)
         ctx = get_forward_context()
         cp_context = ctx.cp_context
         layerwise = self.cfg.layerwise_split_size > 1 and not (
@@ -565,14 +560,14 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
                     device=hidden.device,
                 )
             elif layerwise or cp_context is None:
-                topk = self.indexer.select_qli(hidden, q_c, index_ctx, query_cos_sin, key_cos_sin)
+                topk = self.indexer.select_qli(hidden, q_c, index_ctx, key_cos_sin)
             else:
                 # Indexer queries are packed to real CP-owned rows.  The key
                 # side is all-gathered inside the indexer so the paged index
                 # cache remains globally addressable.
                 query_index = cp_context.query_index
                 local_q_c = (
-                    tuple(value.index_select(0, query_index) for value in q_c)
+                    (q_c[0].index_select(0, query_index), q_c[1].index_select(0, query_index))
                     if isinstance(q_c, tuple)
                     else q_c.index_select(0, query_index)
                 )
@@ -632,8 +627,8 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
             else:
                 gathered_attn_out = torch.empty_like(gathered_q_latent)
             distributed.broadcast_(gathered_attn_out, layer_owner, "layerwise")
-            head_offset = self.cfg.layerwise_split_rank * self.num_heads_local
-            attn_out = gathered_attn_out.narrow(1, head_offset, self.num_heads_local)
+            head_offset = self.cfg.layerwise_split_rank * self.num_heads
+            attn_out = gathered_attn_out.narrow(1, head_offset, self.num_heads)
         else:
             attn_out = backend.execute_mla(q_latent, q_pe, k_latent_3d, k_pe_3d, self, topk=topk)
         return attn_out
@@ -641,8 +636,7 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
     def _forward_with_topk(
         self,
         hidden: torch.Tensor,
-        half_rope_cos: torch.Tensor,
-        half_rope_sin: torch.Tensor,
+        key_cos_sin: tuple[torch.Tensor, torch.Tensor],
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
         query_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -655,8 +649,7 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
         if layout is None:
             return super()._forward_with_topk(
                 hidden,
-                half_rope_cos,
-                half_rope_sin,
+                key_cos_sin,
                 rope_cos,
                 rope_sin,
                 query_cos_sin,
@@ -674,17 +667,17 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
             raise ValueError("attention DP hidden must contain all padded DP rows")
         offset = self.cfg.dp_rank * padded_tokens
         local_hidden = hidden.narrow(0, offset, local_tokens)
-        local_rope = tuple(
-            value.narrow(0, offset, local_tokens) for value in (half_rope_cos, half_rope_sin, rope_cos, rope_sin)
+        local_rope = rope_cos.narrow(0, offset, local_tokens), rope_sin.narrow(0, offset, local_tokens)
+        local_key = (
+            local_rope
+            if self.cfg.indexer_rope_interleave
+            else (key_cos_sin[0].narrow(0, offset, local_tokens), key_cos_sin[1].narrow(0, offset, local_tokens))
         )
-        if query_cos_sin is None:
-            raise ValueError("attention DP requires indexer RoPE coefficients")
-        local_query_cos_sin = tuple(value.narrow(0, offset, local_tokens) for value in query_cos_sin)
         backend = get_forward_context().attention_backend
 
         q_c, q = self._normalize_and_project_query(self.q_a_proj(hidden))
         local_q_c = (
-            tuple(value.narrow(0, offset, local_tokens) for value in q_c)
+            (q_c[0].narrow(0, offset, local_tokens), q_c[1].narrow(0, offset, local_tokens))
             if isinstance(q_c, tuple)
             else q_c.narrow(0, offset, local_tokens)
         )
@@ -697,20 +690,18 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
             local_tokens,
         )
         q_latent, q_rope = owner_query.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-        q_pe = kernels.interleaved_rotary_embedding(q_rope, local_rope[2], local_rope[3])
+        q_pe = kernels.interleaved_rotary_embedding(q_rope, *local_rope)
         kv = self.kv_a_proj_with_mqa(local_hidden)
         k_latent_raw, k_rope = kv.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         k_latent = self.kv_a_layernorm(k_latent_raw).unsqueeze(1)
-        k_pe = kernels.interleaved_rotary_embedding(k_rope.unsqueeze(1), local_rope[2], local_rope[3])
-        topk = self._select_topk(
-            local_hidden, local_q_c, backend, *local_rope, local_query_cos_sin, prev_topk, reuse_topk
-        )
+        k_pe = kernels.interleaved_rotary_embedding(k_rope.unsqueeze(1), *local_rope)
+        topk = self._select_topk(local_hidden, local_q_c, backend, local_key, None, prev_topk, reuse_topk)
         attn_out = backend.execute_mla(q_latent.contiguous(), q_pe, k_latent, k_pe, self, topk=topk)
         if self.o_proj._dynamic_activation:
             if self.W_UV_owner.numel() == 0:
                 raise RuntimeError("dynamic attention DP requires full owner-local W_UV weights")
             owner_value = matmul_ein_sum(attn_out, self.W_UV_owner)
-            owner_value = owner_value.reshape(local_tokens, self.num_heads_local * self.v_head_dim)
+            owner_value = owner_value.reshape(local_tokens, self.num_heads * self.v_head_dim)
             value_i8, scale = kernels.dynamic_quant(owner_value)
             weight_value, weight_scale = quantized_value_all_to_all_dp_tp(
                 value_i8,
@@ -741,7 +732,7 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
         half_rope_sin: torch.Tensor,
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
-        indexer_query_cos_sin: tuple[torch.Tensor, torch.Tensor],
+        indexer_query_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
         prev_topk_indices: torch.Tensor | None = None,
         reuse_topk_indices: bool = False,
         hidden_scale: torch.Tensor | None = None,
@@ -752,8 +743,7 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
         _validate_rope_cos_sin((rope_cos, rope_sin), hidden, self.qk_rope_head_dim, True, "attention", rope_dtype)
         return self._forward_with_topk(
             hidden,
-            half_rope_cos,
-            half_rope_sin,
+            (rope_cos, rope_sin) if self.cfg.indexer_rope_interleave else (half_rope_cos, half_rope_sin),
             rope_cos,
             rope_sin,
             indexer_query_cos_sin,
@@ -925,7 +915,6 @@ class Glm52DecoderLayer(DeepseekV3DecoderLayer):
         hidden_scale: torch.Tensor | None = None,
         slot_mapping_int64: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        assert query_cos_sin is not None
         wait_for_kv_layer(self.layer_id)
         return self.self_attn(
             hidden,
@@ -952,9 +941,6 @@ class Glm52Model(DeepseekV3Model):
     def _cp_context(self) -> CpContext | None:
         return get_forward_context().cp_context
 
-    def _indexer_interleaved(self) -> bool:
-        return self.cfg.indexer_rope_interleave
-
     def _prepare_mla_slots(self) -> torch.Tensor | None:
         if len(self.layers) <= 1 or self.cfg.model_type.endswith("_mtp"):
             return None
@@ -969,7 +955,7 @@ class Glm52Model(DeepseekV3Model):
 
     def _prepare_layer_inputs(
         self, hidden: torch.Tensor, positions: torch.Tensor, cp_context: CpContext | None
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...], tuple[torch.Tensor, torch.Tensor]]:
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...], tuple[torch.Tensor, torch.Tensor] | None]:
         if self.cfg.enable_attn_dp_weight_sharding:
             if cp_context is not None:
                 raise ValueError("attention DP sharding does not support CP")

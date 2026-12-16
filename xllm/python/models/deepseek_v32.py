@@ -30,7 +30,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, Optional, cast
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from xllm_kernel.ops.attention.dsa.indexer import QLI_HEADS_PER_KV
 from xllm_kernel.ops.gemm import matmul_ein_sum, matmul_ein_sum_out
 
 from xllm.python import distributed, kernels
@@ -49,6 +48,7 @@ from xllm.python.layers import (
     gather_half_rope_cos_sin,
 )
 from xllm.python.layers.moe_parallel import shared_expert_stream
+from xllm.python.layers.rotary_embedding import yarn_ramp
 from xllm.python.model_executor.cp_utils import (
     CpContext,
     cp_gather_kv,
@@ -118,59 +118,6 @@ def _yarn_get_mscale(scale: float, mscale: float) -> float:
     return 0.1 * mscale * math.log(scale) + 1.0
 
 
-def _yarn_find_correction_dim(
-    num_rotations: int,
-    dim: int,
-    base: float,
-    max_position_embeddings: int,
-) -> float:
-    return (dim * math.log(max_position_embeddings / (num_rotations * 2 * math.pi))) / (2 * math.log(base))
-
-
-def _yarn_find_correction_range(
-    low_rot: int,
-    high_rot: int,
-    dim: int,
-    base: float,
-    max_position_embeddings: int,
-) -> tuple[int, int]:
-    low = _yarn_find_correction_dim(low_rot, dim, base, max_position_embeddings)
-    high = _yarn_find_correction_dim(high_rot, dim, base, max_position_embeddings)
-    low = math.floor(low)
-    high = math.ceil(high)
-    return max(low, 0), min(high, dim - 1)
-
-
-def _yarn_linear_ramp_mask(low: float, high: float, dim: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    if low == high:
-        high += 0.001  # Prevent singularity.
-    linear = (torch.arange(dim, dtype=dtype, device=device) - low) / (high - low)
-    return torch.clamp(linear, 0, 1)
-
-
-def _expand_interleave_rope_cos_sin(
-    half_cos: torch.Tensor, half_sin: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    cos = torch.cat([half_cos, half_cos], dim=-1).unsqueeze(1).unsqueeze(1)
-    sin = torch.cat([half_sin, half_sin], dim=-1).unsqueeze(1).unsqueeze(1)
-    return cos, sin
-
-
-def _select_indexer_query_cos_sin(
-    interleaved: bool,
-    half_rope_cos: torch.Tensor,
-    half_rope_sin: torch.Tensor,
-    rope_cos: torch.Tensor,
-    rope_sin: torch.Tensor,
-    cp_context: CpContext | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Select compact CP query rows once; cache K keeps the padded local rows."""
-    cos, sin = (rope_cos, rope_sin) if interleaved else (half_rope_cos, half_rope_sin)
-    if cp_context is not None:
-        return cos.index_select(0, cp_context.query_index), sin.index_select(0, cp_context.query_index)
-    return cos, sin
-
-
 def _validate_rope_cos_sin(
     cos_sin: tuple[torch.Tensor, torch.Tensor],
     value: torch.Tensor,
@@ -233,7 +180,8 @@ class DeepseekYarnRotaryEmbedding(RotaryEmbedding):
 
     def forward(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         half_cos, half_sin = gather_half_rope_cos_sin(self.cos_sin_cache, positions)
-        cos, sin = _expand_interleave_rope_cos_sin(half_cos, half_sin)
+        cos = torch.cat((half_cos, half_cos), dim=-1).unsqueeze(1).unsqueeze(1)
+        sin = torch.cat((half_sin, half_sin), dim=-1).unsqueeze(1).unsqueeze(1)
         return half_cos, half_sin, cos, sin
 
     @staticmethod
@@ -249,14 +197,7 @@ class DeepseekYarnRotaryEmbedding(RotaryEmbedding):
         pos_freqs = base ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32, device=device) / rotary_dim)
         inv_freq_extrapolation = 1.0 / pos_freqs
         inv_freq_interpolation = 1.0 / (scaling_factor * pos_freqs)
-        low, high = _yarn_find_correction_range(
-            beta_fast,
-            beta_slow,
-            rotary_dim,
-            base,
-            max_position_embeddings,
-        )
-        inv_freq_mask = 1 - _yarn_linear_ramp_mask(low, high, rotary_dim // 2, torch.float32, device)
+        inv_freq_mask = 1 - yarn_ramp(rotary_dim, base, max_position_embeddings, beta_fast, beta_slow, device)
         return inv_freq_interpolation * (1 - inv_freq_mask) + inv_freq_extrapolation * inv_freq_mask
 
 
@@ -285,6 +226,7 @@ class DeepseekV3Config:
     qk_nope_head_dim: int = 128
     qk_rope_head_dim: int = 64
     v_head_dim: int = 128
+    indexer_rope_interleave: ClassVar[bool] = False
     index_n_heads: int = 64
     index_head_dim: int = 128
     index_topk: int = 2048
@@ -796,7 +738,6 @@ class DeepseekV3MLAAttention(Attention):
         self.qk_rope_head_dim = qk_rope
         self.v_head_dim = v_head
         self.kv_lora_rank = kv_lora
-        self.num_heads_local = num_heads
         self.q_lora_rank = cfg.q_lora_rank
         self._use_fused_mla_decode = device.type in (
             "npu",
@@ -871,10 +812,9 @@ class DeepseekV3MLAAttention(Attention):
         return DeepseekV3Indexer(self.cfg, device) if self.cfg.index_topk > 0 else None
 
     def process_weights_after_loading(self) -> None:
+        q_b = self.q_b_proj
         projection = self._prepare_a_projection()
-        self._fused_mla_ready = projection is not None and (
-            projection._dynamic_activation == self.q_b_proj._dynamic_activation
-        )
+        self._fused_mla_ready = projection is not None and (projection._dynamic_activation == q_b._dynamic_activation)
         self._dynamic_mla_ready = self._fused_mla_ready and projection._dynamic_activation
         self._use_mlapo_v2 = self._use_mlapo_v2 and self._fused_mla_ready and not self._dynamic_mla_ready
         if self._use_mlapo_v2:
@@ -894,10 +834,10 @@ class DeepseekV3MLAAttention(Attention):
                 self._mlapo_q_b_deq_scale,
                 self._mlapo_q_b_quant_bias,
             ) = kernels.prepare_mla_preprocess_v2_q_b(
-                self.q_b_proj.weight.data,
-                self.q_b_proj.deq_scale,
-                self.q_b_proj.quant_bias,
-                self.num_heads_local,
+                q_b.weight.data,
+                q_b.deq_scale,
+                q_b.quant_bias,
+                self.num_heads,
                 self.qk_nope_head_dim,
                 self.qk_rope_head_dim,
             )
@@ -909,15 +849,15 @@ class DeepseekV3MLAAttention(Attention):
             self._mlapo_input_norm_bias = torch.zeros_like(self._mlapo_input_norm_weight)
             self._mlapo_q_norm_bias = torch.zeros_like(self.q_a_layernorm.weight)
             self._mlapo_qkv_input_offset = projection.input_offset.to(torch.int8)
-            self._mlapo_q_b_input_offset = self.q_b_proj.input_offset.to(torch.int8)
+            self._mlapo_q_b_input_offset = q_b.input_offset.to(torch.int8)
         if projection is not None:
             projection.process_weights_after_loading()
         self._prepare_separate_a_projections()
-        self.q_b_proj.process_weights_after_loading()
+        q_b.process_weights_after_loading()
         self.o_proj.process_weights_after_loading()
         w = self.kv_b_proj.weight.data
         w = w.view(
-            self.num_heads_local,
+            self.num_heads,
             self.qk_nope_head_dim + self.v_head_dim,
             self.kv_lora_rank,
         )
@@ -1006,19 +946,21 @@ class DeepseekV3MLAAttention(Attention):
         hidden_scale: torch.Tensor | None = None,
         slot_mapping_int64: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]:
+        q_b = self.q_b_proj
         projection = self._a_projection()
         assert projection is not None
+        q_norm, kv_norm = self.q_a_layernorm, self.kv_a_layernorm
         if projection._dynamic_activation:
             fuse_q_norm_quant = self._can_fuse_q_norm_quant()
             q_c, q_c_scale, q_latent, q_pe = kernels.deepseek_mla_preprocess_decode_dynamic(
                 hidden,
                 projection.weight,
                 projection.weight_scale,
-                self.q_a_layernorm.weight,
-                self.q_b_proj.weight,
-                self.q_b_proj.weight_scale,
+                q_norm.weight,
+                q_b.weight,
+                q_b.weight_scale,
                 self.W_UK,
-                self.kv_a_layernorm.weight,
+                kv_norm.weight,
                 rope_cos,
                 rope_sin,
                 context.slot_mapping[: hidden.shape[0]],
@@ -1026,11 +968,11 @@ class DeepseekV3MLAAttention(Attention):
                 context.rope_cache,
                 self.kv_lora_rank,
                 self.q_lora_rank,
-                self.num_heads_local,
+                self.num_heads,
                 self.qk_nope_head_dim,
                 self.qk_rope_head_dim,
-                self.q_a_layernorm.eps,
-                self.kv_a_layernorm.eps,
+                q_norm.eps,
+                kv_norm.eps,
                 fuse_q_norm_quant,
                 hidden_scale,
                 slot_mapping_int64[: hidden.shape[0]] if slot_mapping_int64 is not None else None,
@@ -1047,14 +989,14 @@ class DeepseekV3MLAAttention(Attention):
                 self._mlapo_qkv_weight,
                 self._mlapo_qkv_deq_scale,
                 self._mlapo_qkv_quant_bias,
-                self.q_a_layernorm.weight,
+                q_norm.weight,
                 self._mlapo_q_norm_bias,
-                self.q_b_proj.input_scale,
+                q_b.input_scale,
                 self._mlapo_q_b_input_offset,
                 self._mlapo_q_b_weight,
                 self._mlapo_q_b_deq_scale,
                 self._mlapo_q_b_quant_bias,
-                self.kv_a_layernorm.weight,
+                kv_norm.weight,
                 rope_cos,
                 rope_sin,
                 self.W_UK,
@@ -1064,7 +1006,7 @@ class DeepseekV3MLAAttention(Attention):
                 self.kv_lora_rank,
                 self.q_lora_rank,
                 self.qk_rope_head_dim,
-                self.q_a_layernorm.eps,
+                q_norm.eps,
             )
         else:
             q_c, q_latent, q_pe = kernels.deepseek_mla_preprocess_decode(
@@ -1074,14 +1016,14 @@ class DeepseekV3MLAAttention(Attention):
                 projection.weight,
                 projection.deq_scale,
                 projection.quant_bias,
-                self.q_a_layernorm.weight,
-                self.q_b_proj.input_scale,
-                self.q_b_proj.input_offset,
-                self.q_b_proj.weight,
-                self.q_b_proj.deq_scale,
-                self.q_b_proj.quant_bias,
+                q_norm.weight,
+                q_b.input_scale,
+                q_b.input_offset,
+                q_b.weight,
+                q_b.deq_scale,
+                q_b.quant_bias,
                 self.W_UK,
-                self.kv_a_layernorm.weight,
+                kv_norm.weight,
                 rope_cos,
                 rope_sin,
                 context.slot_mapping[: hidden.shape[0]],
@@ -1089,11 +1031,11 @@ class DeepseekV3MLAAttention(Attention):
                 context.rope_cache,
                 self.kv_lora_rank,
                 self.q_lora_rank,
-                self.num_heads_local,
+                self.num_heads,
                 self.qk_nope_head_dim,
                 self.qk_rope_head_dim,
-                self.q_a_layernorm.eps,
-                self.kv_a_layernorm.eps,
+                q_norm.eps,
+                kv_norm.eps,
             )
         return q_c, q_latent, q_pe
 
@@ -1105,17 +1047,14 @@ class DeepseekV3MLAAttention(Attention):
         hidden: torch.Tensor,
         q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         backend: AttentionBackend,
-        half_rope_cos: torch.Tensor,
-        half_rope_sin: torch.Tensor,
-        rope_cos: torch.Tensor,
-        rope_sin: torch.Tensor,
+        key_cos_sin: tuple[torch.Tensor, torch.Tensor],
         query_cos_sin: tuple[torch.Tensor, torch.Tensor] | None,
         prev_topk: torch.Tensor | None,
         reuse_topk: bool,
     ) -> torch.Tensor | None:
         if self.indexer is None:
             return None
-        return self.indexer.select_qli(hidden, q_c, backend.mla_index_context(self), (half_rope_cos, half_rope_sin))
+        return self.indexer.select_qli(hidden, q_c, backend.mla_index_context(self), key_cos_sin)
 
     def _execute_attention(
         self,
@@ -1136,13 +1075,13 @@ class DeepseekV3MLAAttention(Attention):
     def _project_attention_output(self, attn_out: torch.Tensor) -> torch.Tensor:
         context = get_forward_context()
         if context.execution_state is not None and self._use_fused_mla_decode:
-            value_shape = (attn_out.shape[0], self.num_heads_local, self.v_head_dim)
+            value_shape = (attn_out.shape[0], self.num_heads, self.v_head_dim)
             v_full = torch.empty(value_shape, dtype=attn_out.dtype, device=attn_out.device)
             matmul_ein_sum_out(attn_out, self.W_UV, v_full)
-            v_full = v_full.view(attn_out.shape[0], self.num_heads_local * self.v_head_dim)
+            v_full = v_full.view(attn_out.shape[0], self.num_heads * self.v_head_dim)
         else:
             v_full = matmul_ein_sum(attn_out, self.W_UV)
-            v_full = v_full.reshape(attn_out.shape[0], self.num_heads_local * self.v_head_dim)
+            v_full = v_full.reshape(attn_out.shape[0], self.num_heads * self.v_head_dim)
         if context.execution_state is None:
             return self._reduce_attention_output(self.o_proj(v_full))
         output_shape = (v_full.shape[0], self.o_proj.out_features)
@@ -1152,8 +1091,7 @@ class DeepseekV3MLAAttention(Attention):
     def _forward_with_topk(
         self,
         hidden: torch.Tensor,
-        half_rope_cos: torch.Tensor,
-        half_rope_sin: torch.Tensor,
+        key_cos_sin: tuple[torch.Tensor, torch.Tensor],
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
         query_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -1173,21 +1111,18 @@ class DeepseekV3MLAAttention(Attention):
                 hidden,
                 q_c,
                 backend,
-                half_rope_cos,
-                half_rope_sin,
-                rope_cos,
-                rope_sin,
+                key_cos_sin,
                 query_cos_sin,
                 prev_topk,
                 reuse_topk,
             )
-            attn_out = backend.execute_mla(q_latent, q_pe, None, None, self, topk=topk, cache_is_preprocessed=True)
+            attn_out = backend.execute_mla(q_latent, q_pe, None, None, self, topk=topk)
             return self._project_attention_output(attn_out), topk
         q_a, kv = self._project_qkv_a(hidden, hidden_scale)
         q_c, q = self._normalize_and_project_query(q_a)
         q = q.view(
             num_tokens,
-            self.num_heads_local,
+            self.num_heads,
             self.qk_nope_head_dim + self.qk_rope_head_dim,
         )
         q_nope, q_rope = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
@@ -1203,10 +1138,7 @@ class DeepseekV3MLAAttention(Attention):
             hidden,
             q_c,
             backend,
-            half_rope_cos,
-            half_rope_sin,
-            rope_cos,
-            rope_sin,
+            key_cos_sin,
             query_cos_sin,
             prev_topk,
             reuse_topk,
@@ -1227,8 +1159,7 @@ class DeepseekV3MLAAttention(Attention):
         self._validate_hidden_scale(hidden, hidden_scale)
         output, _ = self._forward_with_topk(
             hidden,
-            half_rope_cos,
-            half_rope_sin,
+            (half_rope_cos, half_rope_sin),
             rope_cos,
             rope_sin,
             hidden_scale=hidden_scale,
@@ -1244,7 +1175,7 @@ class DeepseekV3Indexer(nn.Module):
 
     def __init__(self, cfg: DeepseekV3Config | Glm52Config, device: torch.device) -> None:
         super().__init__()
-        self.indexer_rope_interleave = getattr(cfg, "indexer_rope_interleave", False)
+        self.indexer_rope_interleave = cfg.indexer_rope_interleave
         self._q_stream: DeviceStream | None = None
         self._weights_stream: DeviceStream | None = None
         self.n_head = cfg.index_n_heads
@@ -1295,7 +1226,7 @@ class DeepseekV3Indexer(nn.Module):
         return value
 
     def refresh_key_cache(
-        self, hidden: torch.Tensor, ctx: MlaIndexContext, cos_sin: tuple[torch.Tensor, torch.Tensor]
+        self, hidden: torch.Tensor, ctx: MlaIndexContext, cos_sin: tuple[torch.Tensor, torch.Tensor] | None
     ) -> None:
         self._update_index_cache(self._project_key(hidden), ctx, cos_sin)
 
@@ -1303,36 +1234,31 @@ class DeepseekV3Indexer(nn.Module):
         self,
         k: torch.Tensor,
         ctx: MlaIndexContext,
-        cos_sin: tuple[torch.Tensor, torch.Tensor],
+        cos_sin: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> None:
         k = self.k_norm(k)
-        if self.indexer_rope_interleave:
-            k = self._apply_interleaved_rope(k, cos_sin)
-        else:
-            _validate_rope_cos_sin(cos_sin, k, self.rope_dim, False, "indexer cache K")
-            k_pe, k_nope = torch.split(k, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1)
-            k_pe = apply_rotary_half(k_pe.unsqueeze(1), *cos_sin).squeeze(1)
-            k = torch.cat([k_pe, k_nope], dim=-1)
+        if cos_sin is not None:
+            if self.indexer_rope_interleave:
+                k = self._apply_interleaved_rope(k, cos_sin)
+            else:
+                _validate_rope_cos_sin(cos_sin, k, self.rope_dim, False, "indexer cache K")
+                k_pe, k_nope = torch.split(k, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1)
+                k_pe = apply_rotary_half(k_pe.unsqueeze(1), *cos_sin).squeeze(1)
+                k = torch.cat([k_pe, k_nope], dim=-1)
         if ctx.cp_context is not None:
             # Only the padded K rows obey the equal-size CP gather contract.
             k = cp_gather_kv(k, ctx.cp_context).contiguous()
 
-        index_cache = ctx.index_cache
-        index_cache_scale = ctx.index_cache_scale
         k_scale = None
-        use_quant_indexer = index_cache.dtype == torch.int8 and index_cache_scale is not None
-        if use_quant_indexer:
-            rotation_scale = self.head_dim**-0.5
-            k = torch.matmul(k, self.hadamard) * rotation_scale
-            k, k_scale = kernels.dynamic_quant(k)
-            assert k_scale is not None
-            k_scale = k_scale.unsqueeze(-1).to(torch.float16)
+        if ctx.index_cache.dtype == torch.int8 and ctx.index_cache_scale is not None:
+            k, k_scale = kernels.dynamic_quant(torch.matmul(k, self.hadamard) * self.head_dim**-0.5)
+            k_scale = k_scale.unsqueeze(-1).half()
         ctx.update_index_cache(k, k_scale)
 
     def _project_query(
         self,
         qr: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
-        cos_sin: tuple[torch.Tensor, torch.Tensor],
+        cos_sin: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> torch.Tensor:
         if isinstance(qr, tuple):
             assert isinstance(self.wq_b, W8A8AttentionLinear)
@@ -1340,6 +1266,8 @@ class DeepseekV3Indexer(nn.Module):
         else:
             q = self.wq_b(qr)
         q = q.view(-1, self.n_head, self.head_dim)
+        if cos_sin is None:
+            return q
         if self.indexer_rope_interleave:
             return self._apply_interleaved_rope(q, cos_sin)
         _validate_rope_cos_sin(cos_sin, q, self.rope_dim, False, "indexer query")
@@ -1352,12 +1280,14 @@ class DeepseekV3Indexer(nn.Module):
         hidden: torch.Tensor,
         qr: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         ctx: MlaIndexContext,
-        query_cos_sin: tuple[torch.Tensor, torch.Tensor],
+        query_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
         key_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
         *,
         cache_hidden: torch.Tensor | None = None,
     ) -> torch.Tensor:
         cache_hidden = hidden if cache_hidden is None else cache_hidden
+        if bool(self.rope_dim) != (query_cos_sin is not None):
+            raise ValueError("Indexer query cos/sin must match the configured rotary dimension")
         cp = ctx.cp_context
         key_rope = query_cos_sin if key_cos_sin is None else key_cos_sin
         if cp is not None and cp.query_index.numel() == 0:
@@ -1394,46 +1324,14 @@ class DeepseekV3Indexer(nn.Module):
             weights_stream.record_on_current(k)
             weights_stream.record_on_current(weights)
         self._update_index_cache(k, ctx, key_rope)
-        index_cache, index_cache_scale, block_table = ctx.materialize_index_cache()
+        pages = ctx.materialize_index_cache()
 
         if q is None:
             q = self._project_query(qr, query_cos_sin)
         elif q_stream is not None:
             q_stream.join()
             q_stream.record_on_current(q)
-        if index_cache.dtype == torch.int8 and index_cache_scale is not None:
-            required_q_heads = index_cache.size(-2) * QLI_HEADS_PER_KV
-            pad_heads = required_q_heads - self.n_head
-            if pad_heads < 0:
-                raise RuntimeError(f"Indexer expected index_n_heads<={required_q_heads}, got {self.n_head}")
-
-            rotation_scale = self.head_dim**-0.5
-            q = torch.matmul(q, self.hadamard) * rotation_scale
-            q, q_scale = kernels.dynamic_quant(q)
-            q_scale = q_scale.to(torch.float16)
-            weight_scale = rotation_scale * self.n_head**-0.5
-            if pad_heads:
-                q = torch.nn.functional.pad(q, (0, 0, 0, pad_heads))
-                q_scale = torch.nn.functional.pad(q_scale, (0, pad_heads))
-                weights = torch.nn.functional.pad(weights, (0, pad_heads))
-
-            qli_metadata = ctx.get_quant_indexer_metadata(self.topk)
-            topk = kernels.quant_lightning_indexer(
-                q,
-                index_cache,
-                (weights * weight_scale).to(torch.float16),
-                q_scale,
-                index_cache_scale,
-                qli_metadata,
-                ctx.q_cu_seq_lens,
-                ctx.kv_seq_lens,
-                block_table,
-                self.topk,
-            )
-        else:
-            topk = kernels.lightning_indexer(
-                q, index_cache, weights, ctx.q_cu_seq_lens, ctx.kv_seq_lens, block_table, self.topk
-            )
+        topk = ctx.select_topk(q, weights, self.topk, pages, self.hadamard)
         if ctx.cp_context is not None:
             local_topk = topk.new_full((ctx.cp_context.total_local, *topk.shape[1:]), -1)
             local_topk.index_copy_(0, ctx.cp_context.query_index, topk)
@@ -1768,9 +1666,8 @@ class DeepseekV3MoE(nn.Module):
             self._shared_expert_start_event = torch.npu.Event()
         if self._shared_expert_done_event is None:
             self._shared_expert_done_event = torch.npu.Event()
-        if self._gate_overlap_enabled:
-            if self._gate_done_event is None:
-                self._gate_done_event = torch.npu.Event()
+        if self._gate_overlap_enabled and self._gate_done_event is None:
+            self._gate_done_event = torch.npu.Event()
         if self._fine_overlap_enabled:
             if self._before_dispatch_event is None:
                 self._before_dispatch_event = torch.npu.Event()
@@ -2086,21 +1983,21 @@ class DeepseekV3Model(nn.Module):
     def _cp_context(self) -> CpContext | None:
         return None
 
-    def _indexer_interleaved(self) -> bool:
-        return False
-
     def _prepare_mla_slots(self) -> torch.Tensor | None:
         return None
 
     def _prepare_layer_inputs(
         self, hidden: torch.Tensor, positions: torch.Tensor, cp_context: CpContext | None
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...], tuple[torch.Tensor, torch.Tensor]]:
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...], tuple[torch.Tensor, torch.Tensor] | None]:
         positions = positions.to(torch.int64).contiguous()
         if cp_context is not None:
             hidden = cp_shard_rows(hidden, cp_context)
             positions = cp_shard_positions(positions, cp_context).contiguous()
         rope = self.rotary(positions)
-        query_cos_sin = _select_indexer_query_cos_sin(self._indexer_interleaved(), *rope, cp_context)
+        query_cos_sin = None
+        if cp_context is not None:
+            cos, sin = rope[2:] if self.cfg.indexer_rope_interleave else rope[:2]
+            query_cos_sin = cos.index_select(0, cp_context.query_index), sin.index_select(0, cp_context.query_index)
         return hidden, rope, query_cos_sin
 
     def forward(

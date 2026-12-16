@@ -33,29 +33,29 @@ def _split_qkv_rmsnorm_rope_kernel(
     q_weight_ptr,
     k_weight_ptr,
     batch_size,
-    q_hidden_size: tl.constexpr,
-    kv_hidden_size: tl.constexpr,
-    total_hidden_size: tl.constexpr,
     eps: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     ROPE_DIM: tl.constexpr,
-    HALF_ROPE_DIM: tl.constexpr,
-    num_vectorcore: tl.constexpr,
     batch_size_per_iter_per_vec: tl.constexpr,
-    qk_head_nums_per_iter_per_vec: tl.constexpr,
     q_head_num: tl.constexpr,
     kv_head_num: tl.constexpr,
-    qk_head_num_sum: tl.constexpr,
     v_batch_size_per_iter_per_vec: tl.constexpr,
     positions_gm_ptr,
     cos_sin_cache_gm_ptr,
 ):
+    dtype = input_gm_ptr.dtype.element_ty
+    HALF_ROPE_DIM: tl.constexpr = ROPE_DIM // 2
+    q_hidden_size: tl.constexpr = q_head_num * HEAD_DIM
+    kv_hidden_size: tl.constexpr = kv_head_num * HEAD_DIM
+    total_hidden_size: tl.constexpr = q_hidden_size + kv_hidden_size * 2
+    qk_head_num_sum: tl.constexpr = q_head_num + kv_head_num
+    qk_head_nums_per_iter_per_vec: tl.constexpr = batch_size_per_iter_per_vec * qk_head_num_sum
     row_pid = tl.program_id(0)
 
     q_weight_values = tl.load(q_weight_ptr + tl.arange(0, HEAD_DIM))
     k_weight_values = tl.load(k_weight_ptr + tl.arange(0, HEAD_DIM))
 
-    batch_size_per_vec = tl.cdiv(batch_size, num_vectorcore)
+    batch_size_per_vec = tl.cdiv(batch_size, tl.num_programs(0))
     iter_num_per_vec = tl.cdiv(batch_size_per_vec, batch_size_per_iter_per_vec)
     v_iter_num_per_vec = tl.cdiv(batch_size_per_vec, v_batch_size_per_iter_per_vec)
     input_batch_offset = row_pid * batch_size_per_vec
@@ -84,12 +84,12 @@ def _split_qkv_rmsnorm_rope_kernel(
         idx = (mblk_idx + pos_offset)[:, None] * total_hidden_size + nblk_idx[None, :]
         values_tmp1 = tl.load(input_gm_ptr + idx, mask=mask).reshape(qk_head_nums_per_iter_per_vec, HEAD_DIM)
 
-        values_tmp3 = tl.zeros((batch_size_per_iter_per_vec, ROPE_DIM), dtype=tl.bfloat16)
+        values_tmp3 = tl.zeros((batch_size_per_iter_per_vec, ROPE_DIM), dtype=dtype)
         for i in tl.range(batch_size_per_iter_per_vec):
             pos = get_element(x, (i,))
             values_tmp3 = insert_slice(
                 values_tmp3.reshape(batch_size_per_iter_per_vec, ROPE_DIM),
-                tl.load(pos * ROPE_DIM + cos_sin_cache_offset[:, None]).reshape(1, ROPE_DIM),
+                tl.load(pos * ROPE_DIM + cos_sin_cache_offset[:, None]).to(dtype).reshape(1, ROPE_DIM),
                 offsets=(i, 0),
                 sizes=(1, ROPE_DIM),
                 strides=(1, 1),
@@ -121,9 +121,9 @@ def _split_qkv_rmsnorm_rope_kernel(
             sizes=(batch_size_per_iter_per_vec, q_head_num, HEAD_DIM),
             strides=(1, 1, 1),
         )
-        normalized_values_tmp = (normalized_values_tmp * q_weight_values).to(tl.bfloat16)
+        normalized_values_tmp = (normalized_values_tmp * q_weight_values).to(dtype)
 
-        values_tmp = tl.zeros((batch_size_per_iter_per_vec, q_head_num, ROPE_DIM), dtype=tl.bfloat16)
+        values_tmp = tl.zeros((batch_size_per_iter_per_vec, q_head_num, ROPE_DIM), dtype=dtype)
         x1 = extract_slice(
             normalized_values_tmp,
             offsets=(0, 0, 0),
@@ -165,9 +165,9 @@ def _split_qkv_rmsnorm_rope_kernel(
             sizes=(batch_size_per_iter_per_vec, kv_head_num, HEAD_DIM),
             strides=(1, 1, 1),
         )
-        normalized_values_tmp1 = (normalized_values_tmp1 * k_weight_values).to(tl.bfloat16)
+        normalized_values_tmp1 = (normalized_values_tmp1 * k_weight_values).to(dtype)
 
-        values_tmp2 = tl.zeros((batch_size_per_iter_per_vec, kv_head_num, ROPE_DIM), dtype=tl.bfloat16)
+        values_tmp2 = tl.zeros((batch_size_per_iter_per_vec, kv_head_num, ROPE_DIM), dtype=dtype)
         x1 = extract_slice(
             normalized_values_tmp1,
             offsets=(0, 0, 0),
@@ -226,32 +226,26 @@ def split_qkv_rmsnorm_rope(
     positions: torch.Tensor,
     q_weight: torch.Tensor,
     k_weight: torch.Tensor,
-    q_hidden_size: int,
-    kv_hidden_size: int,
-    head_dim: int,
+    q_head_num: int,
+    kv_head_num: int,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    num_vectorcore = VECTOR_CORES
     rope_dim = cos_sin_cache.shape[-1]
     batch_size = qkv.shape[0]
-    total_hidden_size = q_hidden_size + kv_hidden_size * 2
+    head_dim = q_weight.numel()
+    q_hidden_size = q_head_num * head_dim
+    kv_hidden_size = kv_head_num * head_dim
 
     q_output = torch.empty(batch_size, q_hidden_size, device=qkv.device, dtype=qkv.dtype)
     k_output = torch.empty(batch_size, kv_hidden_size, device=qkv.device, dtype=qkv.dtype)
     v_output = torch.empty(batch_size, kv_hidden_size, device=qkv.device, dtype=qkv.dtype)
 
-    q_head_num = q_hidden_size // head_dim
-    kv_head_num = kv_hidden_size // head_dim
-
-    UB_SIZE = 87040
+    ub_elements = 87040 // qkv.element_size()
     factor = 5 * q_hidden_size + 3 * kv_hidden_size + rope_dim * 2 + q_head_num * rope_dim // 2
-    batch_size_per_iter_per_vec = max(1, int(UB_SIZE / qkv.element_size()) // factor)
-    qk_head_num_sum = q_head_num + kv_head_num
-    qk_head_nums_per_iter_per_vec = batch_size_per_iter_per_vec * qk_head_num_sum
-    v_batch_size_per_iter_per_vec = int(UB_SIZE / torch.bfloat16.itemsize // (kv_hidden_size + 1))
+    batch_size_per_iter_per_vec = max(1, ub_elements // factor)
+    v_batch_size_per_iter_per_vec = ub_elements // (kv_hidden_size + 1)
 
-    grid = (num_vectorcore, 1, 1)
-    _split_qkv_rmsnorm_rope_kernel[grid](
+    _split_qkv_rmsnorm_rope_kernel[(VECTOR_CORES,)](
         input_gm_ptr=qkv,
         q_gm_ptr=q_output,
         k_gm_ptr=k_output,
@@ -259,19 +253,12 @@ def split_qkv_rmsnorm_rope(
         q_weight_ptr=q_weight,
         k_weight_ptr=k_weight,
         batch_size=batch_size,
-        q_hidden_size=q_hidden_size,
-        kv_hidden_size=kv_hidden_size,
-        total_hidden_size=total_hidden_size,
         eps=eps,
         HEAD_DIM=head_dim,
         ROPE_DIM=rope_dim,
-        HALF_ROPE_DIM=rope_dim // 2,
-        num_vectorcore=num_vectorcore,
         batch_size_per_iter_per_vec=batch_size_per_iter_per_vec,
-        qk_head_nums_per_iter_per_vec=qk_head_nums_per_iter_per_vec,
         q_head_num=q_head_num,
         kv_head_num=kv_head_num,
-        qk_head_num_sum=qk_head_num_sum,
         v_batch_size_per_iter_per_vec=v_batch_size_per_iter_per_vec,
         positions_gm_ptr=positions,
         cos_sin_cache_gm_ptr=cos_sin_cache,

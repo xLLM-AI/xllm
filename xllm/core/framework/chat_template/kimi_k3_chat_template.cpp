@@ -22,11 +22,9 @@ limitations under the License.
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 
-#include "core/framework/chat_template/thinking_mode_resolver.h"
 #include "core/util/utils.h"
 
 namespace xllm {
@@ -113,23 +111,6 @@ bool append_content(std::ostringstream& output,
     }
   }
   return true;
-}
-
-std::optional<std::string> get_thinking_effort(
-    const nlohmann::ordered_json& kwargs) {
-  auto thinking_effort = kwargs.find(/*key=*/"thinking_effort");
-  if (thinking_effort == kwargs.end() || thinking_effort->is_null()) {
-    return std::string(/*s=*/"max");
-  }
-  if (!thinking_effort->is_string()) {
-    return std::nullopt;
-  }
-
-  const std::string value = thinking_effort->get<std::string>();
-  static const std::unordered_set<std::string> kValidValues = {
-      "low", "medium", "high", "max"};
-  return kValidValues.contains(value) ? std::optional<std::string>(value)
-                                      : std::nullopt;
 }
 
 void append_internal_system_message(std::ostringstream& output,
@@ -225,7 +206,6 @@ bool append_assistant_message(std::ostringstream& output,
 
 }  // namespace
 
-// XTML rendering uses checkpoint-defined delimiters rather than a Jinja source.
 KimiK3ChatTemplate::KimiK3ChatTemplate(const TokenizerArgs& /*args*/) {}
 
 std::optional<std::string> KimiK3ChatTemplate::apply(
@@ -240,12 +220,21 @@ std::optional<std::string> KimiK3ChatTemplate::apply(
     const std::vector<xllm::JsonTool>& json_tools,
     const nlohmann::ordered_json& chat_template_kwargs) const {
   const bool thinking =
-      thinking_enabled(chat_template_kwargs, /*model_type=*/"kimi_k3");
-  const std::optional<std::string> thinking_effort =
-      get_thinking_effort(chat_template_kwargs);
-  if (thinking && !thinking_effort.has_value()) {
-    LOG(ERROR) << "Kimi K3 thinking_effort must be low, medium, high, or max.";
-    return std::nullopt;
+      thinking_enabled(chat_template_kwargs, /*default_enabled=*/true);
+  std::string effort = "max";
+  if (thinking) {
+    auto it = chat_template_kwargs.find(/*key=*/"thinking_effort");
+    if (it == chat_template_kwargs.end()) {
+      it = chat_template_kwargs.find(/*key=*/"reasoning_effort");
+    }
+    if (it != chat_template_kwargs.end() && !it->is_null()) {
+      if (*it != "low" && *it != "medium" && *it != "high" && *it != "max") {
+        LOG(ERROR)
+            << "Kimi K3 thinking_effort must be low, medium, high, or max.";
+        return std::nullopt;
+      }
+      effort = it->get<std::string>();
+    }
   }
 
   std::ostringstream output;
@@ -260,7 +249,7 @@ std::optional<std::string> KimiK3ChatTemplate::apply(
         "channel (not including the response channel), supported values "
         "include `low`, `medium`, `high`, and `max`.\nNow the system is "
         "invoked with `thinking_effort=" +
-            *thinking_effort + "`.");
+            effort + "`.");
   }
 
   int32_t tool_index = 0;
@@ -314,16 +303,15 @@ std::optional<std::string> KimiK3ChatTemplate::apply(
   }
 
   const auto tool_choice = chat_template_kwargs.find(/*key=*/"tool_choice");
-  if (tool_choice != chat_template_kwargs.end() && tool_choice->is_string()) {
-    const std::string choice = tool_choice->get<std::string>();
-    if (choice == "required") {
+  if (tool_choice != chat_template_kwargs.end()) {
+    if (*tool_choice == "required") {
       append_internal_system_message(
           output,
           kToolChoice,
           /*content=*/
           "The system is invoked with `tool_choice=required`.\n"
           "You MUST call tools in the next message.");
-    } else if (choice == "none") {
+    } else if (*tool_choice == "none") {
       append_internal_system_message(
           output,
           kToolChoice,

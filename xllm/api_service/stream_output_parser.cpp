@@ -29,20 +29,16 @@ StreamOutputParser::StreamOutputParser(
       reasoning_parser_format_(reasoning_parser_format),
       force_reasoning_(force_reasoning) {
   sequence_parsers_.resize(1);
-  if (is_tool_call()) {
+  if (api_service::should_run_tool_call_parser(tools_,
+                                               tool_call_parser_format_)) {
     sequence_parsers_[0].tool_call_parser =
         std::make_unique<function_call::FunctionCallParser>(
             tools_, tool_call_parser_format_);
   }
-  if (is_reasoning()) {
-    sequence_parsers_[0].reasoning_parser_ = std::make_unique<ReasoningParser>(
-        reasoning_parser_format_, true, force_reasoning_);
-  }
 }
 
 bool StreamOutputParser::is_tool_call() {
-  return api_service::should_run_tool_call_parser(tools_,
-                                                  tool_call_parser_format_);
+  return sequence_parsers_[0].tool_call_parser != nullptr;
 }
 
 bool StreamOutputParser::is_reasoning() {
@@ -72,19 +68,18 @@ function_call::FunctionCallParser* StreamOutputParser::get_tool_call_parser(
   return sequence_parsers_[index].tool_call_parser.get();
 }
 
-ReasoningParser* StreamOutputParser::get_reasoning_parser(size_t index) {
+ReasoningDetector* StreamOutputParser::get_reasoning_parser(size_t index) {
   if (!is_reasoning()) {
     return nullptr;
   }
 
   check_resize_for_index(index);
 
-  if (!sequence_parsers_[index].reasoning_parser_) {
-    sequence_parsers_[index].reasoning_parser_ =
-        std::make_unique<ReasoningParser>(
-            reasoning_parser_format_, true, force_reasoning_);
+  auto& detector = sequence_parsers_[index].reasoning_parser_;
+  if (!detector) {
+    detector = DetectorRegistry::get_instance().get_detector(
+        reasoning_parser_format_, /*stream_reasoning=*/true, force_reasoning_);
   }
-
-  return sequence_parsers_[index].reasoning_parser_.get();
+  return detector.get();
 }
 }  // namespace xllm

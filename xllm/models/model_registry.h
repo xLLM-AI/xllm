@@ -23,6 +23,7 @@ limitations under the License.
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "core/framework/model/causal_lm.h"
@@ -96,16 +97,15 @@ struct ModelMeta {
 // key across backend, args-loader, and multimodal registrations.
 inline std::string canonical_model_registration_name(
     std::string_view model_type) {
-  if (model_type == "kimi_k31") {
-    return "kimi_k3";
-  }
-  if (model_type == "glm5_3_flash") {
-    return "glm5_next";
-  }
-  // The DeepSeek-OCR release ships HF config model_type "deepseek_vl_v2"
-  // (its architecture lineage); xllm registers the port under deepseek_ocr.
-  if (model_type == "deepseek_vl_v2") {
-    return "deepseek_ocr";
+  static constexpr std::pair<std::string_view, std::string_view> aliases[] = {
+      {"deepseek_vl_v2", "deepseek_ocr"},
+      {"glm5_3_flash", "glm5_next"},
+      {"kimi_k31", "kimi_k3"},
+  };
+  for (const auto& [alias, name] : aliases) {
+    if (model_type == alias) {
+      return std::string(name);
+    }
   }
   return std::string(model_type);
 }

@@ -37,7 +37,6 @@ _EXPORTS = {
     "activation": ("silu_and_mul", "clipped_swiglu", "fused_sigmoid_mul"),
     "attention": (
         "update_decode_graph_metadata",
-        "packed_infer_attention",
         "vision_fusion_attention",
     ),
     "causal_conv1d": (
@@ -114,10 +113,8 @@ _EXPORTS = {
     "rotary_embedding": (
         "apply_qk_rotary",
         "apply_rotary_embedding",
-        "build_split_qkv_rmsnorm_mrope_gather_pattern",
         "fused_qk_norm_rope",
         "has_fused_qk_rotary",
-        "has_split_qkv_rmsnorm_mrope_specialization",
         "interleaved_rotary_embedding",
         "npu_inplace_partial_rotary_mul",
         "split_qkv_rmsnorm_mrope",

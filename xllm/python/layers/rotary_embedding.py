@@ -35,6 +35,23 @@ def expand_half_rope_cos_sin(
     return cos, sin
 
 
+def yarn_ramp(
+    head_dim: int,
+    rope_theta: float,
+    original_max: int,
+    beta_fast: float,
+    beta_slow: float,
+    device: torch.device | str | None,
+) -> torch.Tensor:
+    def correction(rotations: float) -> float:
+        return head_dim * math.log(original_max / (rotations * 2 * math.pi)) / (2 * math.log(rope_theta))
+
+    low = max(math.floor(correction(beta_fast)), 0)
+    high = min(math.ceil(correction(beta_slow)), head_dim - 1)
+    denominator = high - low if high != low else 0.001
+    return ((torch.arange(head_dim // 2, dtype=torch.float32, device=device) - low) / denominator).clamp(0, 1)
+
+
 class RotaryEmbedding(nn.Module):
     """Holds the NEOX-style RoPE cos/sin cache in the exact layout the fused
     ``xllm_ops.fused_qk_norm_rope`` kernel expects.
@@ -71,13 +88,7 @@ class RotaryEmbedding(nn.Module):
             beta_fast = float(scaling.get("beta_fast", 32.0))
             beta_slow = float(scaling.get("beta_slow", 1.0))
 
-            def correction(rotations: float) -> float:
-                return head_dim * math.log(original_max / (rotations * 2 * math.pi)) / (2 * math.log(rope_theta))
-
-            low = max(math.floor(correction(beta_fast)), 0)
-            high = min(math.ceil(correction(beta_slow)), head_dim - 1)
-            denominator = high - low if high != low else 0.001
-            ramp = ((torch.arange(head_dim // 2, dtype=torch.float32, device=device) - low) / denominator).clamp(0, 1)
+            ramp = yarn_ramp(head_dim, rope_theta, original_max, beta_fast, beta_slow, device)
             inv_freq = inv_freq * ((1 - ramp) + ramp / factor)
             attention_factor = float(scaling.get("attention_factor") or (0.1 * math.log(factor) + 1.0))
         elif rope_type != "default":
@@ -90,7 +101,6 @@ class RotaryEmbedding(nn.Module):
             cos_half = cos_half.to(dtype)
             sin_half = sin_half.to(dtype)
 
-        device_type = torch.device(device).type if device else "cpu"
         cos_sin_cache = torch.cat([cos_half, sin_half], dim=-1)
         self.register_buffer("cos_sin_cache", cos_sin_cache.contiguous(), persistent=False)
 

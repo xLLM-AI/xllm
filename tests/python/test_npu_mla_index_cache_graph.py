@@ -130,7 +130,6 @@ def test_mla_index_cache_update_replays_dynamic_valid_rows(
             backend.prepare(metadata)
             index_context = backend.mla_index_context(SimpleNamespace(layer_id=0))
             assert index_context.index_cache is cache and index_context.index_cache_scale is scale_cache
-            assert index_context.slot_mapping is slots
             update = index_context.update_index_cache
         update(values, scales)
         torch.npu.synchronize()

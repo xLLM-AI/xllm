@@ -28,7 +28,7 @@ from xllm.python.attention.backend import AttentionBackend
 
 if TYPE_CHECKING:
     from xllm.python.attention.backend import AttentionMetadata, LayerCache
-    from xllm.python.layers.attention import Attention
+    from xllm.python.layers.attention import AttentionLayer
 
 _WORKSPACE_SIZE = 128 * 1024 * 1024
 
@@ -37,7 +37,7 @@ class FlashInferBackend(AttentionBackend):
     _paged_query_backend = "auto"
     _use_xqa = False
 
-    def __init__(self, layer: Attention, device: torch.device, dtype: torch.dtype) -> None:
+    def __init__(self, layer: AttentionLayer, device: torch.device, dtype: torch.dtype) -> None:
         self.num_heads, self.num_kv_heads, self.head_dim = layer.num_heads, layer.num_kv_heads, layer.head_dim
         self._page_size: int | None = None
         self.scale = layer.scale
@@ -230,7 +230,7 @@ class FlashInferBackend(AttentionBackend):
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        layer: Attention,
+        layer: AttentionLayer,
     ) -> torch.Tensor:
         metadata = self._metadata
         if metadata is None:

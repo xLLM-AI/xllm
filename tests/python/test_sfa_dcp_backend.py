@@ -98,7 +98,7 @@ def test_prepare_metadata_preserves_active_dcp_forward(
     assert prepared.block_table is candidate.block_table
     assert prepared.kv_seq_lens is candidate.kv_seq_lens
     candidate.kv_seq_lens_host_values[0] = 999
-    assert prepared.kv_lengths == [128, 129, 512, 513]
+    assert prepared.kv_seq_lens_host_values == [128, 129, 512, 513]
 
 
 @pytest.mark.parametrize("graph_mode", [False, True])
@@ -221,9 +221,7 @@ def test_fused_dcp_preprocess_uses_local_slots_and_indexer_uses_logical_slots(
         index_context = backend.mla_index_context(layer)
         index_cache, _, block_table = index_context.materialize_index_cache()
 
-    assert index_context.slot_mapping is metadata.slot_mapping
     assert index_cache is backend._kv_caches[0].index
-    assert block_table is index_context.block_table
     assert block_table[0].tolist() == list(range(8))
 
 
@@ -267,7 +265,6 @@ def test_execute_mla_preserves_fused_cache_write(
             key_rope,
             SimpleNamespace(layer_id=0),
             topk=topk,
-            cache_is_preprocessed=cache_is_preprocessed,
         )
 
     if cache_is_preprocessed:
@@ -361,10 +358,9 @@ def test_cp_prefill_writes_global_rows_to_kv2_owners(
         patch.object(backend._impl, "execute", side_effect=lambda q, *_: q + 10) as attention,
     ):
         index_context = backend.mla_index_context(layer)
-        assert index_context.slot_mapping is global_slots
         expected_index_pages = (table.unsqueeze(-1) * 2 + torch.arange(2, dtype=torch.int32)).flatten(1)
         torch.testing.assert_close(
-            index_context.block_table,
+            index_context.materialize_index_cache()[2],
             expected_index_pages.index_select(0, cp.segment_seq_indices),
         )
         output = backend.execute_mla(query, query_rope, local_key, local_rope, layer, topk)

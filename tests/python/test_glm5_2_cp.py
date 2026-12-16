@@ -58,7 +58,7 @@ class _DecoderLayer(nn.Module):
         half_rope_sin: torch.Tensor,
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
-        query_cos_sin: tuple[torch.Tensor, torch.Tensor],
+        query_cos_sin: tuple[torch.Tensor, torch.Tensor] | None,
         prev_topk: torch.Tensor | None,
         *,
         slot_mapping_int64: torch.Tensor | None = None,
@@ -216,8 +216,6 @@ def test_cp_one_preserves_full_rows_without_shard_or_merge() -> None:
     ]
     torch.testing.assert_close(model.rotary.positions[0], torch.tensor([0, 1, 2, 3]))
     assert len(model.rotary.positions) == 1
-    assert layers[0].query_cos_sin[0] is layers[0].rope[2]
-    assert layers[0].query_cos_sin[1] is layers[0].rope[3]
     torch.testing.assert_close(output, torch.tensor([[23.0], [43.0], [63.0], [83.0]]))
 
 
@@ -577,7 +575,7 @@ def test_glm_attention_preserves_o_projection_dtype_for_tensor_parallel() -> Non
     attention.o_proj = nn.Identity()
     attention.indexer = None
     attention._use_fused_mla_decode = False
-    attention.num_heads_local = 1
+    attention.num_heads = 1
     attention.qk_nope_head_dim = 1
     attention.qk_rope_head_dim = 1
     attention.kv_lora_rank = 1
@@ -657,7 +655,7 @@ def test_glm_attention_reuse_updates_index_cache() -> None:
     attention.kv_a_proj_with_mqa = nn.Identity()
     attention.kv_a_layernorm = nn.Identity()
     attention.o_proj = nn.Identity()
-    attention.num_heads_local = 1
+    attention.num_heads = 1
     attention.qk_nope_head_dim = 1
     attention.qk_rope_head_dim = 1
     attention.kv_lora_rank = 1
@@ -737,7 +735,7 @@ def test_glm_attention_fused_decode_preprocesses_and_writes_cache_once(
     attention._dynamic_mla_ready = False
     indexer = MagicMock()
     attention.indexer = indexer if reuse_topk_indices else None
-    attention.num_heads_local = 1
+    attention.num_heads = 1
     attention.q_lora_rank = 2
     attention.qk_nope_head_dim = 1
     attention.qk_rope_head_dim = 1
@@ -855,7 +853,6 @@ def test_glm_attention_fused_decode_preprocesses_and_writes_cache_once(
         None,
         attention,
         topk=previous_topk,
-        cache_is_preprocessed=True,
     )
     if reuse_topk_indices:
         indexer.refresh_key_cache.assert_called_once_with(hidden, backend.mla_index_context.return_value, rope[4])
@@ -873,7 +870,7 @@ def test_glm_attention_dynamic_fused_decode_reuses_topk_after_cache_write() -> N
     attention._use_mlapo_v2 = False
     attention._dynamic_mla_ready = True
     attention.indexer = MagicMock()
-    attention.num_heads_local = 1
+    attention.num_heads = 1
     attention.q_lora_rank = 2
     attention.qk_nope_head_dim = 1
     attention.qk_rope_head_dim = 1
@@ -960,7 +957,6 @@ def test_glm_attention_dynamic_fused_decode_reuses_topk_after_cache_write() -> N
         None,
         attention,
         topk=previous_topk,
-        cache_is_preprocessed=True,
     )
     torch.testing.assert_close(output, projected.reshape(2, 2))
     assert topk is previous_topk
@@ -981,13 +977,9 @@ def test_model_shares_coefficients_across_layers_for_packed_and_empty_queries(
         patch.object(deepseek_v32, "cp_shard_rows", side_effect=lambda hidden, _ctx: hidden),
         patch.object(deepseek_v32, "cp_shard_positions", return_value=local_positions),
         patch.object(deepseek_v32, "cp_merge_rows", side_effect=lambda hidden, _ctx: hidden),
-        patch.object(
-            deepseek_v32, "_select_indexer_query_cos_sin", wraps=deepseek_v32._select_indexer_query_cos_sin
-        ) as select_query,
     ):
         model(torch.arange(4), torch.arange(4))
 
-    assert len(model.rotary.positions) == select_query.call_count == 1
     assert layers[0].query_cos_sin is layers[1].query_cos_sin
     for first, second in zip(layers[0].rope, layers[1].rope):
         assert first is second

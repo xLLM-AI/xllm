@@ -32,6 +32,7 @@ foreach(component IN LISTS hc_components)
     )
 endforeach()
 if("ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
+    add_subdirectory(situ_quant)
     set(hc_va_host "${CMAKE_CURRENT_SOURCE_DIR}/hc_pre_va/op_host")
     list(APPEND op_definitions "${hc_va_host}/hc_pre_va_def.cpp")
     list(APPEND hc_tiling_sources "${hc_va_host}/hc_pre_va_tiling.cpp")
@@ -149,9 +150,7 @@ if("ascend910b" IN_LIST ASCEND_COMPUTE_UNIT OR "ascend910_93" IN_LIST ASCEND_COM
         "${moe_routing_host}/moe_init_routing_v3_tiling.cpp"
         "${moe_routing_host}/moe_init_routing_v3_tiling_base.cpp"
     )
-endif()
-# The two quantized projections have device implementations on the A2/A3 targets.
-if("ascend910b" IN_LIST ASCEND_COMPUTE_UNIT OR "ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
+
     set(cache_host "${CMAKE_CURRENT_SOURCE_DIR}/reshape_paged_cache/op_host")
     set(router_norm_host "${CMAKE_CURRENT_SOURCE_DIR}/rms_norm_cast_va/op_host")
     set(quant_gemm_host "${CMAKE_CURRENT_SOURCE_DIR}/quant_matmul_nz_decode/op_host")
@@ -487,7 +486,6 @@ npu_op_kernel_options(ascendc_kernels XllmKernelQuantLightningIndexer
     -mllvm -cce-vf-remove-membar=false -mllvm -cce-aicore-hoist-movemask=false
     "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${qli}/op_kernel")
 if("ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
-    add_subdirectory(situ_quant)
     npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelQuantLightningIndexerV3Va
         KERNEL_DIR quant_lightning_indexer_v2_va/op_kernel KERNEL_FILE xllm_kernel_quant_lightning_indexer_v3_va.cpp)
     npu_op_kernel_options(ascendc_kernels XllmKernelQuantLightningIndexerV3Va

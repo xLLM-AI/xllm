@@ -15,7 +15,6 @@ cc_library (
         glm45_detector.h
         glm47_detector.h
         function_call_parser.h
-        function_call.h
   SRCS
         base_format_detector.cpp
         qwen25_detector.cpp

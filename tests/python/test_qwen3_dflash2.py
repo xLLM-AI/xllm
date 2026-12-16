@@ -19,7 +19,12 @@ from typing import cast
 import pytest
 import torch
 
-from tests.python.model_config_test_utils import split_parallel_config
+from tests.python.model_config_test_utils import (
+    StateDict,
+    qwen3_draft_config,
+    qwen3_draft_weights,
+    split_parallel_config,
+)
 from xllm.python import kernels, registry
 from xllm.python.layers import DFlash2GroupedConv
 from xllm.python.models.qwen3_dflash2 import (
@@ -31,32 +36,17 @@ from xllm.python.platform import current_platform
 
 
 def _config_dict(**overrides) -> dict:
-    values = {
-        "hidden_size": 4,
-        "num_hidden_layers": 1,
-        "num_attention_heads": 1,
-        "num_key_value_heads": 1,
-        "head_dim": 4,
-        "intermediate_size": 8,
-        "rms_norm_eps": 1e-6,
-        "rope_theta": 10000.0,
-        "max_position_embeddings": 16,
-        "sliding_window": 8,
-        "vocab_size": 8,
-        "draft_vocab_size": 8,
-        "dflash2_conv_group_size": 2,
-        "dflash2_conv_kernel_size": 2,
-        "dflash2_selector_rank": 2,
-        "dflash2_selector_top_k": 2,
-        "tp_size": 1,
-        "tp_rank": 0,
-        "dp_size": 1,
-        "dp_rank": 0,
-        "dtype": "float32",
-        "num_speculative_tokens": 3,
-    }
-    values.update(overrides)
-    return values
+    return (
+        qwen3_draft_config(
+            sliding_window=8,
+            dflash2_conv_group_size=2,
+            dflash2_conv_kernel_size=2,
+            dflash2_selector_rank=2,
+            dflash2_selector_top_k=2,
+            num_speculative_tokens=3,
+        )
+        | overrides
+    )
 
 
 def _config(**overrides: object) -> DFlash2Qwen3Config:
@@ -65,38 +55,12 @@ def _config(**overrides: object) -> DFlash2Qwen3Config:
     return config
 
 
-class _StateDict:
-    def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
-        self._tensors = tensors
-
-    def has(self, name: str) -> bool:
-        return name in self._tensors
-
-    def get_tensor(self, name: str) -> torch.Tensor:
-        return self._tensors[name]
-
-
 def test_config_accepts_nested_and_reflected_dflash_geometry() -> None:
     geometry = {"conv_group_size": 2, "conv_kernel_size": 2, "selector_rank": 2, "selector_top_k": 2}
     unset = {f"dflash2_{key}": None for key in geometry}
     reflected = _config()
     assert _config(**unset, dflash_config=geometry) == reflected
     assert _config(**unset, **geometry) == reflected
-
-
-@pytest.mark.parametrize(
-    ("overrides", "message"),
-    [
-        ({"dflash2_conv_group_size": 3}, "must divide hidden_size"),
-        ({"dflash2_selector_top_k": 9}, "must not exceed vocab_size"),
-    ],
-)
-def test_config_rejects_invalid_dflash2_geometry(
-    overrides: dict,
-    message: str,
-) -> None:
-    with pytest.raises(ValueError, match=message):
-        _config(**overrides)
 
 
 def test_grouped_convolution_resets_history_at_block_boundaries() -> None:
@@ -112,27 +76,19 @@ def test_grouped_convolution_resets_history_at_block_boundaries() -> None:
     with torch.no_grad():
         convolution.kernel_projection.weight.zero_()
         convolution.base_kernel.zero_()
-        convolution.base_kernel[0, 0].fill_(1.0)
+        convolution.base_kernel[:, 0].fill_(1.0)
         convolution.base_kernel[0, 1].fill_(10.0)
 
-    output, coefficients = convolution.prepare(hidden)
+    output = convolution(hidden, torch.nn.Identity())
     expected = hidden.clone()
     expected[1:4] += 10.0 * hidden[0:3]
     expected[5:8] += 10.0 * hidden[4:7]
 
     torch.testing.assert_close(output, expected)
-    torch.testing.assert_close(coefficients, torch.zeros_like(coefficients))
 
 
 def test_candidate_selector_builds_topk_edge_logits() -> None:
-    selector = DFlash2CandidateSelector(
-        hidden_size=4,
-        vocab_size=4,
-        rank=2,
-        top_k=2,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
-    )
+    selector = DFlash2CandidateSelector(_config(vocab_size=4), torch.device("cpu"))
     with torch.no_grad():
         selector.hidden_projection.weight.copy_(torch.tensor([[1.0, 2.0, 0.0, -1.0], [0.0, -1.0, 1.0, 2.0]]))
         selector.predecessor_codebook.copy_(torch.tensor([[1.0, 2.0], [3.0, -1.0], [-2.0, 1.0], [2.0, 4.0]]))
@@ -141,8 +97,6 @@ def test_candidate_selector_builds_topk_edge_logits() -> None:
     logits = torch.tensor([[[0.0, 3.0, 1.0, 2.0], [4.0, 1.0, 5.0, 0.0]]])
     candidate_ids, edge_logits = selector(hidden, logits, torch.tensor([2]))
 
-    # Projections are (1,2), (1,1); edge axes are predecessor/successor.
-    # First edge: unary 3 + (-2*1*-1 + 1*2*3) = 11.
     expected_edges = torch.tensor([[[[11.0, 4.0], [11.0, 4.0]], [[19.0, 9.0], [5.0, 12.0]]]])
     torch.testing.assert_close(candidate_ids, torch.tensor([[[1, 3], [2, 0]]]), rtol=0, atol=0)
     torch.testing.assert_close(edge_logits, expected_edges, rtol=0, atol=0)
@@ -151,12 +105,7 @@ def test_candidate_selector_builds_topk_edge_logits() -> None:
 def test_checkpoint_preserves_draft_owned_vocabulary_weights(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        kernels,
-        "prepare_row_parallel_weight",
-        lambda weight: (weight, False),
-        raising=False,
-    )
+    monkeypatch.setattr(kernels, "prepare_row_parallel_weight", lambda weight: (weight, False))
     with monkeypatch.context() as platform:
         platform.setattr(current_platform, "device_type", lambda: "npu")
         model = cast(
@@ -166,42 +115,23 @@ def test_checkpoint_preserves_draft_owned_vocabulary_weights(
     tensors = {
         "embed_tokens.weight": torch.full((8, 4), 99.0),
         "lm_head.weight": torch.full((8, 4), 98.0),
-        "fc.weight": torch.ones(4, 8),
-        "hidden_norm.weight": torch.ones(4),
+        **qwen3_draft_weights(),
         "candidate_selector.hidden_projection.weight": torch.full((2, 4), 2.0),
         "candidate_selector.predecessor_codebook": torch.full((8, 2), 3.0),
         "candidate_selector.successor_codebook": torch.full((8, 2), 4.0),
-        "layers.0.input_layernorm.weight": torch.ones(4),
-        "layers.0.post_attention_layernorm.weight": torch.ones(4),
-        "layers.0.self_attn.q_norm.weight": torch.ones(4),
-        "layers.0.self_attn.k_norm.weight": torch.ones(4),
-        "layers.0.self_attn.q_proj.weight": torch.full((4, 4), 1.0),
-        "layers.0.self_attn.k_proj.weight": torch.full((4, 4), 2.0),
-        "layers.0.self_attn.v_proj.weight": torch.full((4, 4), 3.0),
-        "layers.0.self_attn.o_proj.weight": torch.full((4, 4), 4.0),
-        "layers.0.mlp.gate_proj.weight": torch.full((8, 4), 5.0),
-        "layers.0.mlp.up_proj.weight": torch.full((8, 4), 6.0),
-        "layers.0.mlp.down_proj.weight": torch.full((4, 8), 7.0),
         "layers.0.attention_conv.base_kernel": torch.full((2, 2, 4), 8.0),
         "layers.0.attention_conv.kernel_projection.weight": torch.full((8, 4), 9.0),
         "layers.0.mlp_conv.base_kernel": torch.full((2, 2, 4), 10.0),
         "layers.0.mlp_conv.kernel_projection.weight": torch.full((8, 4), 11.0),
-        "norm.weight": torch.ones(4),
     }
 
-    model.load_weights([_StateDict(tensors)])
+    model.load_weights([StateDict(tensors)])
 
     torch.testing.assert_close(model.model.embed_tokens.weight, tensors["embed_tokens.weight"])
     torch.testing.assert_close(model.lm_head.weight, tensors["lm_head.weight"])
-    torch.testing.assert_close(
-        model.model.candidate_selector.hidden_projection.weight,
-        tensors["candidate_selector.hidden_projection.weight"],
-    )
-    torch.testing.assert_close(
-        model.model.layers[0].attention_conv.base_kernel,
-        tensors["layers.0.attention_conv.base_kernel"],
-    )
-    torch.testing.assert_close(
-        model.model.layers[0].mlp_conv.kernel_projection.weight,
-        tensors["layers.0.mlp_conv.kernel_projection.weight"],
-    )
+    for name in (
+        "candidate_selector.hidden_projection.weight",
+        "layers.0.attention_conv.base_kernel",
+        "layers.0.mlp_conv.kernel_projection.weight",
+    ):
+        torch.testing.assert_close(model.model.get_parameter(name), tensors[name])

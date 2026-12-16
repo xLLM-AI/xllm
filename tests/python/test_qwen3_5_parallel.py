@@ -19,9 +19,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from tests.python.qwen3_5_test_utils import (
-    StateDict as _StateDict,
-)
+from tests.python.model_config_test_utils import StateDict as _StateDict
 from tests.python.qwen3_5_test_utils import (
     make_config as _config,
 )
@@ -37,7 +35,13 @@ from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.qwen3_5 import Qwen3_5Model
 
 
-def _known_partial_rotary() -> tuple[PartialRotaryEmbedding, torch.Tensor]:
+def test_backend_decoder_factory_rejects_unknown_device() -> None:
+    with pytest.raises(ValueError, match="no decoder implementation"):
+        get_qwen3_5_decoder_layer_class("cpu")
+
+
+@pytest.mark.parametrize("positions", [[4, 1], [[0, 3], [1, 4], [2, 5]]])
+def test_mrope_groups_axes_per_token(positions: list) -> None:
     rotary = PartialRotaryEmbedding(
         head_dim=256,
         rotary_dim=64,
@@ -48,47 +52,9 @@ def _known_partial_rotary() -> tuple[PartialRotaryEmbedding, torch.Tensor]:
     )
     cache = torch.arange(8 * 64, dtype=torch.float32).view(8, 64)
     rotary.cos_sin_cache.copy_(cache)
-    return rotary, cache
-
-
-def test_backend_decoder_factory_rejects_unknown_device() -> None:
-    with pytest.raises(ValueError, match="no decoder implementation"):
-        get_qwen3_5_decoder_layer_class("cpu")
-
-
-def test_build_mrope_cos_sin_repeats_text_positions_for_each_axis() -> None:
-    rotary, cache = _known_partial_rotary()
-    positions = torch.tensor([4, 1], dtype=torch.long)
-
-    actual = rotary.build_mrope_cos_sin(positions)
-
-    selected = cache.index_select(0, positions)
-    expected = torch.cat((selected, selected, selected), dim=-1)
-    assert actual.shape == (2, 192)
-    torch.testing.assert_close(actual, expected)
-
-
-def test_build_mrope_cos_sin_groups_three_axis_positions_per_token() -> None:
-    rotary, cache = _known_partial_rotary()
-    positions = torch.tensor(
-        [
-            [0, 3],
-            [1, 4],
-            [2, 5],
-        ],
-        dtype=torch.long,
-    )
-
-    actual = rotary.build_mrope_cos_sin(positions)
-
-    expected = torch.stack(
-        (
-            torch.cat((cache[0], cache[1], cache[2])),
-            torch.cat((cache[3], cache[4], cache[5])),
-        )
-    )
-    assert actual.shape == (2, 192)
-    torch.testing.assert_close(actual, expected)
+    indices = torch.tensor(positions)
+    expected = cache[indices.expand(3, -1).T].flatten(1)
+    torch.testing.assert_close(rotary.build_mrope_cos_sin(indices), expected)
 
 
 def test_model_records_pd_layer_events_in_order() -> None:
@@ -158,14 +124,7 @@ def test_scoped_loader_resolves_supported_model_roots() -> None:
 
 
 def test_partial_world_ep_and_moe_tp_form_a_valid_topology():
-    cfg = _config(world_size=4, dp_size=2, ep_size=2, moe_tp_size=2)
-
-    cfg.validate()
-
-    assert cfg.tp_size == 2
-    assert cfg.dp_size == 2
-    assert cfg.moe_tp_size == 2
-    assert cfg.ep_size == 2
+    _config(world_size=4, dp_size=2, ep_size=2, moe_tp_size=2).validate()
 
 
 def test_dense_model_does_not_require_expert_parallelism():

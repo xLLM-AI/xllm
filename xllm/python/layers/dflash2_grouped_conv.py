@@ -44,37 +44,17 @@ class DFlash2GroupedConv(nn.Module):
             device=device,
         )
 
-    def prepare(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        if hidden_states.size(0) % self.num_decode_tokens_per_req:
-            message = "DFlash2 convolution rows must contain complete sequence blocks"
-            raise ValueError(message)
-        coefficients = self.kernel_projection(hidden_states).view(
-            hidden_states.size(0),
-            2,
-            self.taps,
-            self.num_groups,
-        )
-        return self._convolve(hidden_states, coefficients[:, 0], side=0), coefficients[:, 1]
+    def forward(self, hidden_states: torch.Tensor, layer: nn.Module, *args: torch.Tensor) -> torch.Tensor:
+        blocks = hidden_states.view(-1, self.num_decode_tokens_per_req, self.num_groups, self.group_size)
+        delta = self.kernel_projection(hidden_states).view(hidden_states.size(0), 2, self.taps, self.num_groups)
+        hidden_states = self._convolve(blocks, delta, 0)
+        return self._convolve(layer(hidden_states, *args).view_as(blocks), delta, 1)
 
-    def finish(
-        self,
-        hidden_states: torch.Tensor,
-        coefficients: torch.Tensor,
-    ) -> torch.Tensor:
-        return self._convolve(hidden_states, coefficients, side=1)
-
-    def _convolve(
-        self,
-        hidden_states: torch.Tensor,
-        delta: torch.Tensor,
-        side: int,
-    ) -> torch.Tensor:
-        num_tokens = hidden_states.size(0)
-        tokens_per_request = self.num_decode_tokens_per_req
-        shape = (num_tokens // tokens_per_request, tokens_per_request, self.num_groups, self.group_size)
-        blocks = hidden_states.view(shape)
-        coefficients = self.base_kernel[side].view(1, self.taps, self.num_groups, self.group_size) + delta.unsqueeze(-1)
-        output = coefficients[:, 0].view(shape) * blocks
-        for tap in range(1, min(self.taps, tokens_per_request)):
-            output[:, tap:].addcmul_(coefficients[:, tap].view(shape)[:, tap:], blocks[:, :-tap])
-        return output.view_as(hidden_states)
+    def _convolve(self, blocks: torch.Tensor, delta: torch.Tensor, side: int) -> torch.Tensor:
+        coefficients = self.base_kernel[side].view(self.taps, self.num_groups, self.group_size) + delta[
+            :, side
+        ].unsqueeze(-1)
+        output = coefficients[:, 0].view_as(blocks) * blocks
+        for tap in range(1, min(self.taps, self.num_decode_tokens_per_req)):
+            output[:, tap:].addcmul_(coefficients[:, tap].view_as(blocks)[:, tap:], blocks[:, :-tap])
+        return output.view(-1, self.num_groups * self.group_size)

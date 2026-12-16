@@ -26,23 +26,15 @@ from xllm.python.kernels_npu.tilelang import (
     utils as tilelang_utils,
 )
 from xllm.python.kernels_npu.tilelang.split_qkv_rmsnorm_mrope import (
-    ALL_HEAD_CONFIGS,
     DEFAULT_DTYPE,
     DEFAULT_MROPE_SECTION,
     DEFAULT_NUM_KV_HEADS,
     DEFAULT_NUM_Q_HEADS,
-    KERNEL_PASS_CONFIGS,
+    MAX_VEC_CORE_NUM,
     NUM_TOKEN_SPECIALIZATIONS,
     REF_CHECK_EPS,
-    REF_CHECK_HEAD_CONFIGS,
     REF_CHECK_NUM_TOKENS,
-    SUPPORTED_HEAD_SPECS,
-    _run_ref_suite,
-    _validate_head_spec,
-    _validate_mrope_section,
-    _validate_specialization_num_tokens,
-    build_split_qkv_rmsnorm_mrope_kernel,
-    detect_vec_core_num,
+    _run_ref_check,
 )
 
 from ....common.spec import DispatchField, TilelangKernel, register_kernel
@@ -71,9 +63,9 @@ class SplitQkvRmsnormMropeKernel(TilelangKernel):
             "num_kv_heads": num_kv_heads,
             "dtype": DEFAULT_DTYPE,
         }
-        for head_size, rope_dim in SUPPORTED_HEAD_SPECS
+        for head_size, rope_dim in mrope_geometry.SUPPORTED_HEAD_SPECS
         for num_tokens in NUM_TOKEN_SPECIALIZATIONS
-        for num_q_heads, num_kv_heads in ALL_HEAD_CONFIGS
+        for num_q_heads, num_kv_heads in mrope_geometry.ALL_HEAD_CONFIGS
     ]
 
     @staticmethod
@@ -87,19 +79,20 @@ class SplitQkvRmsnormMropeKernel(TilelangKernel):
     ) -> str:
         if dtype != DEFAULT_DTYPE:
             raise ValueError(f"split_qkv_rmsnorm_mrope only supports dtype={DEFAULT_DTYPE}, got {dtype}")
-        _validate_head_spec(head_size=head_size, rope_dim=rope_dim)
-        _validate_specialization_num_tokens(num_tokens)
+        if num_tokens not in NUM_TOKEN_SPECIALIZATIONS:
+            raise ValueError(
+                f"Unsupported token specialization {num_tokens}, expected one of {NUM_TOKEN_SPECIALIZATIONS}"
+            )
         tilelang.disable_cache()
-        vec_core_num = detect_vec_core_num()
-        tilelang_kernel = build_split_qkv_rmsnorm_mrope_kernel(
+        tilelang_kernel = packaged_dsl.build_split_qkv_rmsnorm_mrope_kernel(
             head_size=head_size,
             rope_dim=rope_dim,
             num_q_heads=num_q_heads,
             num_kv_heads=num_kv_heads,
-            vec_core_num=vec_core_num,
+            vec_core_num=MAX_VEC_CORE_NUM,
             max_num_tokens=num_tokens,
         )
-        with tilelang.tvm.transform.PassContext(opt_level=3, config=KERNEL_PASS_CONFIGS):
+        with tilelang.tvm.transform.PassContext(opt_level=3, config=packaged_dsl.KERNEL_PASS_CONFIGS):
             kernel = tilelang.engine.lower(tilelang_kernel)
         return kernel.kernel_source
 
@@ -115,7 +108,7 @@ def _parse_head_config(text: str) -> tuple[int, int]:
 
 
 def parse_args() -> argparse.Namespace:
-    default_head_size, default_rope_dim = SUPPORTED_HEAD_SPECS[0]
+    default_head_size, default_rope_dim = mrope_geometry.SUPPORTED_HEAD_SPECS[0]
     parser = argparse.ArgumentParser(
         description=("Generate TileLang AscendC source for split_qkv_rmsnorm_mrope AOT kernel.")
     )
@@ -150,7 +143,7 @@ def parse_args() -> argparse.Namespace:
         "--ref-head-configs",
         type=_parse_head_config,
         nargs="+",
-        default=list(REF_CHECK_HEAD_CONFIGS),
+        default=mrope_geometry.ALL_HEAD_CONFIGS,
         help=(
             "Head configurations covered by the optional runtime check. "
             "Each item must use <num_q_heads>:<num_kv_heads>."
@@ -181,10 +174,15 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    _validate_mrope_section(
-        rope_dim=args.rope_dim,
-        mrope_section=tuple(args.mrope_section),
-    )
+    mrope_section = tuple(args.mrope_section)
+    if mrope_geometry.mrope_rotary_dim(mrope_section) != args.rope_dim:
+        raise ValueError("mRoPE sections must partition the half rotary dimension")
+    ref_head_configs = () if args.skip_ref_check else args.ref_head_configs
+    if ref_head_configs:
+        if not 0 < args.ref_num_tokens <= mrope_geometry.COMPILE_MAX_TOKENS:
+            raise ValueError(f"Invalid reference token count {args.ref_num_tokens}")
+        if any(min(heads) <= 0 for heads in ref_head_configs):
+            raise ValueError("Reference head counts must be positive")
     source = SplitQkvRmsnormMropeKernel.generate_source(
         head_size=args.head_size,
         rope_dim=args.rope_dim,
@@ -196,14 +194,14 @@ def main() -> None:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(source, encoding="utf-8")
 
-    if not args.skip_ref_check:
-        _run_ref_suite(
+    for num_q_heads, num_kv_heads in ref_head_configs:
+        _run_ref_check(
             num_tokens=args.ref_num_tokens,
-            head_configs=args.ref_head_configs,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
             head_size=args.head_size,
-            rope_dim=args.rope_dim,
             eps=args.eps,
-            mrope_section=tuple(args.mrope_section),
+            mrope_section=mrope_section,
             is_interleaved=args.is_interleaved,
         )
 

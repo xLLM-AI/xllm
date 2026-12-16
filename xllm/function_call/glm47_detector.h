@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -23,14 +24,6 @@ limitations under the License.
 
 namespace xllm {
 namespace function_call {
-
-enum class StreamState {
-  INIT,           // Initial state
-  BETWEEN,        // Between key-value pairs
-  IN_KEY,         // Reading key content
-  WAITING_VALUE,  // Waiting for value tag
-  IN_VALUE        // Reading value content
-};
 
 /**
  * Detector for GLM-4.7 and GLM-5 models function call format.
@@ -51,8 +44,6 @@ class Glm47Detector : public BaseFormatDetector {
 
   virtual ~Glm47Detector() = default;
 
-  bool has_tool_call(const std::string& text) override;
-
   StreamingParseResult detect_and_parse(
       const std::string& text,
       const std::vector<JsonTool>& tools) override;
@@ -70,24 +61,16 @@ class Glm47Detector : public BaseFormatDetector {
       const std::string& text,
       const std::vector<std::pair<size_t, size_t>>& ranges) const;
 
-  std::pair<std::string, std::string> parse_tool_call_content(
-      const std::string& content) const;
+  static std::pair<std::string, std::string_view> parse_tool_call_content(
+      std::string_view content);
 
-  std::vector<std::pair<std::string, std::string>> extract_argument_pairs(
-      const std::string& args_raw) const;
+  static constexpr std::string_view kValueOpen = "<arg_value>";
+  static constexpr std::string_view kValueClose = "</arg_value>";
+  static std::optional<std::string> next_key(std::string_view& raw);
 
-  StreamState stream_state_;
-  std::string current_key_;
-  std::string current_value_;
-  std::string xml_tag_buffer_;
-  bool is_first_param_;
-  bool value_started_;
-  std::string cached_value_type_;
-  std::string utf8_buffer_;  // Buffer for incomplete UTF-8 sequences
-  std::string last_arguments_;
-  size_t streamed_raw_length_;
-
-  std::string trim_whitespace(std::string_view str) const;
+  size_t cursor_ = 0;
+  bool in_value_ = false;
+  bool quoted_ = false;
 
   std::string get_argument_type(const std::string& func_name,
                                 const std::string& arg_key,
@@ -95,32 +78,9 @@ class Glm47Detector : public BaseFormatDetector {
 
   nlohmann::json convert_to_number(const std::string& value) const;
 
-  std::pair<nlohmann::json, bool> parse_arguments(
-      const std::string& json_value,
-      const std::string& arg_type) const;
-
-  std::unordered_map<std::string, nlohmann::json> parse_argument_pairs(
-      const std::vector<std::pair<std::string, std::string>>& pairs,
-      const std::string& func_name,
-      const std::vector<JsonTool>& tools) const;
-
-  std::string get_value_type(const std::string& func_name,
-                             const std::string& key,
-                             const std::vector<JsonTool>& tools) const;
-
-  std::string format_value_complete(const std::string& value,
-                                    const std::string& value_type) const;
-
-  std::string process_xml_to_json_streaming(const std::string& raw_increment,
-                                            const std::string& func_name,
-                                            const std::vector<JsonTool>& tools);
-
-  void reset_streaming_state();
-
-  // Helper to split string into complete UTF-8 part and incomplete tail
-  // Returns: {complete_utf8_string, incomplete_tail}
-  std::pair<std::string, std::string> split_incomplete_utf8(
-      const std::string& str) const;
+  nlohmann::json parse_arguments(std::string_view raw,
+                                 const std::string& func_name,
+                                 const std::vector<JsonTool>& tools) const;
 };
 
 }  // namespace function_call

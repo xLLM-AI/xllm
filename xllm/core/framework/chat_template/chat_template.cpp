@@ -92,10 +92,13 @@ ChatTemplateGenerationMode ChatTemplate::generation_mode_from_prompt(
   }
   constexpr std::string_view kThinkingMarker = "<think>";
   constexpr std::string_view kChatMarker = "</think>";
-  if (prompt.ends_with(kThinkingMarker)) {
+  constexpr std::string_view kKimiThinkingMarker = "<|open|>think<|sep|>";
+  constexpr std::string_view kKimiChatMarker = "<|open|>response<|sep|>";
+  if (prompt.ends_with(kThinkingMarker) ||
+      prompt.ends_with(kKimiThinkingMarker)) {
     return ChatTemplateGenerationMode::REASONING;
   }
-  if (prompt.ends_with(kChatMarker)) {
+  if (prompt.ends_with(kChatMarker) || prompt.ends_with(kKimiChatMarker)) {
     return ChatTemplateGenerationMode::CHAT;
   }
   return ChatTemplateGenerationMode::UNKNOWN;

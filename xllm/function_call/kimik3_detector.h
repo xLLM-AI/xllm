@@ -1,4 +1,4 @@
-/* Copyright 2026 The xLLM Authors.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -16,7 +16,9 @@ limitations under the License.
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "function_call/base_format_detector.h"
@@ -26,16 +28,11 @@ namespace function_call {
 
 class KimiK3Detector final : public BaseFormatDetector {
  public:
-  KimiK3Detector() = default;
-  ~KimiK3Detector() override = default;
-
   StreamingParseResult detect_and_parse(
       const std::string& text,
       const std::vector<JsonTool>& tools) override;
 
   bool has_tool_call(const std::string& text) override;
-
-  bool parses_response_envelope() const override { return true; }
 
   StreamingParseResult parse_streaming_increment(
       const std::string& new_text,
@@ -43,6 +40,10 @@ class KimiK3Detector final : public BaseFormatDetector {
 
  private:
   enum class StreamState { RESPONSE_START, RESPONSE, TAIL, DONE };
+
+  static std::optional<std::vector<ToolCallItem>> parse_response_tail(
+      std::string_view text,
+      const std::vector<JsonTool>& tools);
 
   StreamState stream_state_ = StreamState::RESPONSE_START;
   size_t tail_search_offset_ = 0;

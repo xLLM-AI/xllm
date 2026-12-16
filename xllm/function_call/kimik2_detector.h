@@ -15,7 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <regex>
 #include <string>
 
 #include "base_format_detector.h"
@@ -41,21 +40,6 @@ class KimiK2Detector : public BaseFormatDetector {
  public:
   KimiK2Detector();
 
-  virtual ~KimiK2Detector() = default;
-
- private:
-  std::string tool_call_start_token_;
-  std::string tool_call_end_token_;
-  std::string tool_call_argument_begin_token_;
-
-  std::regex tool_call_regex_;
-  std::regex stream_tool_call_portion_regex_;
-
-  std::string last_arguments_;
-
- public:
-  bool has_tool_call(const std::string& text) override;
-
   StreamingParseResult detect_and_parse(
       const std::string& text,
       const std::vector<JsonTool>& tools) override;
@@ -65,9 +49,7 @@ class KimiK2Detector : public BaseFormatDetector {
       const std::vector<JsonTool>& tools) override;
 
  private:
-  std::string extract_function_name(const std::string& tool_call_id) const;
-
-  int32_t extract_function_index(const std::string& tool_call_id) const;
+  static std::string extract_function_name(std::string_view id);
 };
 
 }  // namespace function_call

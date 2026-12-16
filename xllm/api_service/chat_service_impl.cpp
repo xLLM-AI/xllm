@@ -39,6 +39,7 @@ limitations under the License.
 #include "core/distributed_runtime/vlm_master.h"
 #include "core/distributed_runtime/xservice_client.h"
 #include "core/framework/request/request_params.h"
+#include "function_call/function_call_parser.h"
 
 namespace xllm {
 namespace {
@@ -119,8 +120,16 @@ OutputCallback make_service_chat_callback(
   };
 }
 
-bool has_tool_call_parser(const Options& options) {
-  return options.tool_call_parser() && !options.tool_call_parser()->empty();
+template <typename Request>
+RequestParams make_chat_params(const Request& request,
+                               const std::string& request_id,
+                               const std::string& request_time,
+                               const std::string& parser) {
+  RequestParams params(request, request_id, request_time, !parser.empty());
+  if (function_call::parses_response_envelope(parser)) {
+    params.skip_special_tokens = false;
+  }
+  return params;
 }
 
 // A forked model must stay alive until its last response has been delivered.
@@ -134,8 +143,8 @@ OutputCallback make_http_chat_callback(const std::shared_ptr<CallType>& call,
       options.tool_call_parser().value_or("");
   const std::string reasoning_parser_format =
       options.reasoning_parser().value_or("");
-  const bool is_force_reasoning = api_service::get_enable_thinking_from_request(
-      params.chat_template_kwargs, reasoning_parser_format);
+  const bool is_force_reasoning =
+      params.thinking_enabled(options.reasoning_parser());
   std::shared_ptr<StreamOutputParser> stream_parser;
   if (params.streaming &&
       (!tool_call_parser_format.empty() || !reasoning_parser_format.empty())) {
@@ -248,17 +257,13 @@ void ChatServiceImpl::process_request_from_service(
     return;
   }
 
-  RequestParams request_params(rpc_request,
-                               x_request_id,
-                               x_request_time,
-                               has_tool_call_parser(master->options()));
-  if (master->options().tool_call_parser().value_or("") == "kimi_k3") {
-    request_params.skip_special_tokens = false;
-  }
+  const auto parser = master->options().tool_call_parser().value_or("");
+  auto request_params =
+      make_chat_params(rpc_request, x_request_id, x_request_time, parser);
   if (!rpc_request.has_routing() && master->options().uses_python_model()) {
     request_params.response_formatter = make_service_output_formatter(
         request_params,
-        master->options().tool_call_parser().value_or(""),
+        parser,
         master->options().reasoning_parser().value_or(""),
         api_service::openai_system_fingerprint(master->options(),
                                                master->model_args()));
@@ -293,13 +298,11 @@ void ChatServiceImpl::process_http(std::shared_ptr<ChatCall> call,
     call->finish_with_error(admission.code(), admission.message());
     return;
   }
-  RequestParams params(request,
+  auto params =
+      make_chat_params(request,
                        call->get_x_request_id(),
                        call->get_x_request_time(),
-                       has_tool_call_parser(master.options()));
-  if (master.options().tool_call_parser().value_or("") == "kimi_k3") {
-    params.skip_special_tokens = false;
-  }
+                       master.options().tool_call_parser().value_or(""));
   auto callback = make_http_chat_callback(call, params, master.handle());
   // Keep the parser's protobuf tools. Only rendering needs the original
   // JSON key order and integer types lost in protobuf Struct.
@@ -346,13 +349,11 @@ void ChatServiceImpl::process_http(std::shared_ptr<MMChatCall> call,
     return;
   }
 
-  RequestParams params(request,
+  auto params =
+      make_chat_params(request,
                        call->get_x_request_id(),
                        call->get_x_request_time(),
-                       has_tool_call_parser(master->options()));
-  if (master->options().tool_call_parser().value_or("") == "kimi_k3") {
-    params.skip_special_tokens = false;
-  }
+                       master->options().tool_call_parser().value_or(""));
   MMInput mm_input(call->take_request_payload());
   if (request.has_routing()) {
     params.decode_address = request.routing().decode_name();

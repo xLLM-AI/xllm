@@ -318,8 +318,6 @@ def test_indexer_consumes_explicit_distinct_query_and_key_cos_sin(multi_stream: 
         indexer._weights_stream = MagicMock()
     block_table = torch.zeros(1, 1, dtype=torch.int32)
     ctx = SimpleNamespace(
-        q_cu_seq_lens=torch.tensor([0, 1]),
-        kv_seq_lens=torch.tensor([1]),
         cp_context=None,
         index_cache=index_cache,
         index_cache_scale=None,
@@ -341,6 +339,7 @@ def test_indexer_consumes_explicit_distinct_query_and_key_cos_sin(multi_stream: 
         torch.testing.assert_close(query, torch.tensor([[[1.0, 8.0, 6.0, 7.0]]]))
         return torch.zeros(1, 1, 1, dtype=torch.int32)
 
+    ctx.select_topk = select
     with (
         patch.object(indexer.wk, "forward", return_value=projected_k),
         patch.object(indexer.k_norm, "forward", return_value=projected_k),
@@ -352,7 +351,6 @@ def test_indexer_consumes_explicit_distinct_query_and_key_cos_sin(multi_stream: 
             create=True,
         ),
         forward_context(ForwardContext(None, torch.device("cpu"), None, [], execution_state=None)),
-        patch.object(kernels, "lightning_indexer", side_effect=select, create=True),
     ):
         indexer.select_qli(hidden, hidden, cast("MlaIndexContext", ctx), query_cos_sin, key_cos_sin)
 

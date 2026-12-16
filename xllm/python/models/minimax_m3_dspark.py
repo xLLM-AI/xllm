@@ -19,8 +19,9 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
@@ -42,14 +43,12 @@ from xllm.python.model_executor.forward_context import record_layer_event
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
-    StateDictLike,
     gqa_head_split,
     load_causal_lm_weights,
     load_gqa_fused_attention,
 )
-from xllm.python.models.dspark import DSparkForCausalLMBase
-from xllm.python.models.qwen3_dflash import DFlashContextProjection
-from xllm.python.models.qwen3_dspark import Qwen3DSparkConfig
+from xllm.python.models.qwen3_dflash import DFlashContextProjection, validate_draft_kv_caches
+from xllm.python.models.qwen3_dspark import Qwen3DSparkConfig, Qwen3DSparkForCausalLM
 
 if TYPE_CHECKING:
     from xllm.python.attention.backend import LayerCache
@@ -101,21 +100,6 @@ class MiniMaxM3DSparkWeightLoader(ScopedWeightLoader):
         if tensor.dtype != torch.bfloat16:
             raise TypeError(f"MiniMax-M3 DSpark expects BF16 {local_name}, got {tensor.dtype}")
         return tensor
-
-    def load_lm_head(self, cfg: MiniMaxM3DSparkConfig, device: torch.device) -> ColumnParallelLinear | None:
-        if not self.has("lm_head.weight"):
-            return None
-        # GemmaRMSNorm stores FP32 offsets, but the output head consumes BF16 activations.
-        head = ColumnParallelLinear(
-            cfg.hidden_size,
-            cfg.draft_vocab_size // cfg.tp_size,
-            cfg.tp_size,
-            gather_output=True,
-            dtype=cfg.dtype,
-            device=device,
-        )
-        self.load_tensor(head.weight, "lm_head.weight", dim=0, rank=cfg.tp_rank, world_size=cfg.tp_size)
-        return head
 
 
 class MiniMaxM3DSparkMLP(GatedMLP):
@@ -208,10 +192,13 @@ class MiniMaxM3DSparkModel(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.embed_tokens: HiddenParallelEmbedding | None = None
-        self.fc = DFlashContextProjection(cfg.hidden_size, cfg.tp_size, cfg.dtype, device)
+        self.fc = DFlashContextProjection(cfg, device)
         self.hidden_norm = GemmaRMSNorm(cfg.hidden_size, cfg.rms_norm_eps, device=device)
         self.rotary = RotaryEmbedding(cfg.rotary_dim, cfg.max_position_embeddings, cfg.rope_theta, cfg.dtype, device)
-        self.layers = nn.ModuleList(MiniMaxM3DSparkDecoderLayer(cfg, i, device) for i in range(cfg.n_layers))
+        self.layers = cast(
+            Sequence[MiniMaxM3DSparkDecoderLayer],
+            nn.ModuleList(MiniMaxM3DSparkDecoderLayer(cfg, i, device) for i in range(cfg.n_layers)),
+        )
         self.norm = GemmaRMSNorm(cfg.hidden_size, cfg.rms_norm_eps, device=device)
         self.register_buffer("_fused_kv_weight", None, persistent=False)
 
@@ -220,8 +207,8 @@ class MiniMaxM3DSparkModel(nn.Module):
         return self.fc.weight
 
     def load_weights(self, weights: ScopedWeightLoader) -> None:
-        context = ParallelLoadContext(self.cfg.tp_rank, self.cfg.tp_size)
-        self.fc.load_weight(weights.get_tensor("fc.weight"), context.tp_rank)
+        context = self.cfg.load_context
+        self.fc.load_weight(weights.get_tensor("fc.weight"))
         load_causal_lm_weights(self, None, weights, context, tie_word_embeddings=False, load_embedding=False)
         weights.load_tensor(self.hidden_norm.weight, "hidden_norm.weight")
         self._fused_kv_weight = torch.cat(
@@ -251,8 +238,7 @@ class MiniMaxM3DSparkModel(nn.Module):
         kv_caches: list[LayerCache],
         layer_synchronizer: LayerSynchronizer | None,
     ) -> torch.Tensor | None:
-        if len(kv_caches) != len(self.layers):
-            raise ValueError("MiniMax-M3 DSpark cache layer count mismatch")
+        validate_draft_kv_caches(self.layers, kv_caches)
         if self._fused_kv_weight is None:
             raise RuntimeError("MiniMax-M3 DSpark context weights have not been loaded")
         projected = self.hidden_norm(self.fc(target_hidden))
@@ -262,8 +248,6 @@ class MiniMaxM3DSparkModel(nn.Module):
         keys, values = kv.permute(2, 1, 0, 3, 4).contiguous().unbind(0)
         cos, sin = gather_half_rope_cos_sin(self.rotary.cos_sin_cache, positions.long())
         for i, (layer, cache) in enumerate(zip(self.layers, kv_caches)):
-            if cache.key is None or cache.value is None:
-                raise RuntimeError(f"MiniMax-M3 DSpark requires K/V pages for layer {i}")
             k = layer.self_attn.prepare_key(keys[i], cos, sin)
             reshape_paged_cache(cache_slots, k.contiguous(), values[i], cache.key, cache.value)
             if layer_synchronizer is not None and layer_synchronizer.record_event(i) is False:
@@ -271,28 +255,11 @@ class MiniMaxM3DSparkModel(nn.Module):
         return projected
 
 
-class MiniMaxM3DSparkForCausalLM(DSparkForCausalLMBase):
-    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
-        cfg = MiniMaxM3DSparkConfig.from_dict(config, parallel_config)
-        cfg.validate()
-        super().__init__(
-            vocab_size=cfg.vocab_size,
-            draft_vocab_size=cfg.draft_vocab_size,
-            markov_rank=cfg.markov_rank,
-            dtype=cfg.dtype,
-            device=device,
-        )
-        self.cfg = cfg
-        self.model = MiniMaxM3DSparkModel(cfg, device)
-        self.lm_head = None
-
-    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
-        weights = MiniMaxM3DSparkWeightLoader(
-            state_dicts,
-            src_prefixes=("language_model.model.dspark.",),
-            name_aliases={"norm.weight": ("final_norm.weight",)},
-        )
-        self.model.load_weights(weights)
-        self.lm_head = weights.load_lm_head(self.cfg, self.model.norm.weight.device)
-        for name in ("markov_w1", "markov_w2"):
-            weights.load_tensor(getattr(self.markov_head, name).weight, f"markov_head.{name}.weight")
+class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
+    config_cls = MiniMaxM3DSparkConfig
+    model_cls = MiniMaxM3DSparkModel
+    weight_loader = partial(
+        MiniMaxM3DSparkWeightLoader,
+        src_prefixes=("language_model.model.dspark.",),
+        name_aliases={"norm.weight": ("final_norm.weight",)},
+    )

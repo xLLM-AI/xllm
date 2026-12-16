@@ -16,19 +16,15 @@ limitations under the License.
 
 #include "reasoning_detector.h"
 
-#include <glog/logging.h>
+#include <string_view>
+#include <utility>
 
-#include "absl/strings/str_join.h"
+#include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_replace.h"
-#include "absl/strings/str_split.h"
+#include "core/util/utils.h"
 
 namespace xllm {
-namespace {
-std::string absl_trim(absl::string_view str) {
-  absl::string_view trimmed = absl::StripAsciiWhitespace(str);
-  return std::string(trimmed);
-}
-}  // namespace
 
 ReasoningDetector::ReasoningDetector(const std::string& think_start_token,
                                      const std::string& think_end_token,
@@ -39,86 +35,60 @@ ReasoningDetector::ReasoningDetector(const std::string& think_start_token,
       in_reasoning_(force_reasoning),
       stream_reasoning_(stream_reasoning) {}
 
-ReasoningResult ReasoningDetector::detect_and_parse(std::string& text) {
-  bool in_reasoning =
-      in_reasoning_ || absl::StrContains(text, think_start_token_);
-
-  if (!in_reasoning) {
-    return ReasoningResult(text, std::nullopt);
+ReasoningResult ReasoningDetector::detect_and_parse(
+    const std::string& text) const {
+  if (!in_reasoning_ && !absl::StrContains(text, think_start_token_)) {
+    return {text, std::nullopt};
   }
 
-  std::string processed_text =
-      absl::StrReplaceAll(text, {{think_start_token_, ""}});
-  processed_text = absl_trim(processed_text);
-
-  if (!absl::StrContains(processed_text, think_end_token_)) {
-    return ReasoningResult(std::nullopt, processed_text);
+  const auto stripped = absl::StrReplaceAll(text, {{think_start_token_, ""}});
+  const auto content = absl::StripAsciiWhitespace(stripped);
+  const auto end = content.find(think_end_token_);
+  if (end == std::string_view::npos) {
+    return {std::nullopt, std::string(content)};
   }
-
-  std::vector<absl::string_view> parts =
-      absl::StrSplit(processed_text, absl::MaxSplits(think_end_token_, 1));
-
-  std::string reasoning_text = std::string(parts[0]);
-  std::string normal_text = parts.size() > 1 ? absl_trim(parts[1]) : "";
-
-  return ReasoningResult(normal_text, reasoning_text);
+  return {std::string(absl::StripAsciiWhitespace(
+              content.substr(end + think_end_token_.size()))),
+          std::string(content.data(), end)};
 }
 
 ReasoningResult ReasoningDetector::parse_streaming_increment(
-    std::string& new_text) {
-  buffer_.append(new_text.data(), new_text.size());
-  std::string current_text = buffer_;
+    const std::string& new_text) {
+  buffer_.append(new_text);
 
-  // If the current text is a prefix of the think token, keep buffering
-  bool is_start_prefix = absl::StartsWith(think_start_token_, current_text) &&
-                         (think_start_token_ != current_text);
-  bool is_end_prefix = absl::StartsWith(think_end_token_, current_text) &&
-                       (think_end_token_ != current_text);
-
-  if (is_start_prefix || is_end_prefix) {
-    return ReasoningResult();
+  if (!stripped_think_start_ && buffer_.size() < think_start_token_.size() &&
+      think_start_token_.starts_with(buffer_)) {
+    return {};
   }
 
-  // Strip `<think>` token if present
   if (!stripped_think_start_ &&
-      absl::StrContains(current_text, think_start_token_)) {
+      absl::StrContains(buffer_, think_start_token_)) {
     absl::StrReplaceAll(
         {{absl::string_view(think_start_token_), absl::string_view()}},
-        &current_text);
+        &buffer_);
     stripped_think_start_ = true;
     in_reasoning_ = true;
   }
 
-  // Handle end of reasoning block
-  if (in_reasoning_ && absl::StrContains(current_text, think_end_token_)) {
-    std::vector<absl::string_view> parts =
-        absl::StrSplit(current_text, absl::MaxSplits(think_end_token_, 1));
-
-    std::string reasoning_text = std::string(parts[0]);
-    std::string normal_text = parts.size() > 1 ? absl_trim(parts[1]) : "";
-
-    buffer_.clear();
-    in_reasoning_ = false;
-
-    return ReasoningResult(normal_text, reasoning_text);
-  }
-
-  // Continue with reasoning content
-  if (in_reasoning_) {
-    if (stream_reasoning_) {
-      buffer_.clear();
-      return ReasoningResult(std::nullopt, std::string(current_text));
-    } else {
-      return ReasoningResult();
-    }
-  }
-
-  // If we're not in a reasoning block return as normal text
   if (!in_reasoning_) {
-    buffer_.clear();
-    return ReasoningResult(std::string(current_text), std::nullopt);
+    return {std::exchange(buffer_, {}), std::nullopt};
+  }
+  const size_t end = buffer_.find(think_end_token_);
+  if (end != std::string::npos) {
+    std::string normal(absl::StripAsciiWhitespace(
+        std::string_view(buffer_).substr(end + think_end_token_.size())));
+    buffer_.resize(end);
+    in_reasoning_ = false;
+    return {std::move(normal), std::exchange(buffer_, {})};
+  }
+  if (!stream_reasoning_) {
+    return {};
   }
 
-  return ReasoningResult();
+  auto reasoning = util::take_complete_text(buffer_, think_end_token_);
+  if (reasoning.empty()) {
+    return {};
+  }
+  return {std::nullopt, std::move(reasoning)};
 }
 }  // namespace xllm

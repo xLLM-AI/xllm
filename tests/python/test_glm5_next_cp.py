@@ -95,18 +95,13 @@ def _make_model(events: list[str]) -> tuple[glm5_next.Glm5NextModel, list[_Decod
 def test_cp_model_loop_shards_rows_and_merges_final_hidden(with_embedding: bool) -> None:
     events: list[str] = []
     model, layers = _make_model(events)
-    cp_context = SimpleNamespace(shard_valid_mask=torch.tensor([True, False]))
+    cp_context = SimpleNamespace(restore_index=torch.arange(4))
     merged_output = torch.tensor([[13.0], [23.0], [33.0], [43.0]])
 
     def shard_rows(hidden: torch.Tensor, context: object) -> torch.Tensor:
         assert context is cp_context
         events.append("shard_rows")
         return hidden.index_select(0, torch.tensor([3, 0]))
-
-    def shard_positions(positions: torch.Tensor, context: object) -> torch.Tensor:
-        assert context is cp_context
-        events.append("shard_positions")
-        return positions.index_select(0, torch.tensor([3, 0]))
 
     def merge_rows(hidden: torch.Tensor, context: object) -> torch.Tensor:
         assert context is cp_context
@@ -117,7 +112,6 @@ def test_cp_model_loop_shards_rows_and_merges_final_hidden(with_embedding: bool)
     with (
         patch.object(glm5_next, "get_forward_context", return_value=SimpleNamespace(cp_context=cp_context)),
         patch.object(glm5_next, "cp_shard_rows", side_effect=shard_rows),
-        patch.object(glm5_next, "cp_shard_positions", side_effect=shard_positions),
         patch.object(glm5_next, "cp_merge_rows", side_effect=merge_rows),
     ):
         output = model(
@@ -128,14 +122,13 @@ def test_cp_model_loop_shards_rows_and_merges_final_hidden(with_embedding: bool)
 
     assert events == ([] if with_embedding else ["embedding"]) + [
         "shard_rows",
-        "shard_positions",
         "layer_0",
         "layer_1",
         "norm",
         "merge_rows",
     ]
-    torch.testing.assert_close(layers[0].positions, torch.tensor([[3, 0]], dtype=torch.int32))
-    torch.testing.assert_close(layers[0].attention_mask, torch.tensor([[True, False]]))
+    torch.testing.assert_close(layers[0].positions, torch.tensor([[0, 1, 2, 3]], dtype=torch.int32))
+    torch.testing.assert_close(layers[0].attention_mask, torch.ones(1, 4, dtype=torch.bool))
     assert layers[1].prev_topk is layers[0].output_topk
     torch.testing.assert_close(output, merged_output)
 
@@ -261,15 +254,9 @@ def _patch_cp_gather(monkeypatch, remote_by_local: dict[tuple[object, ...], torc
 def _make_kda_attention() -> glm5_next.Glm5NextKdaAttention:
     attention = glm5_next.Glm5NextKdaAttention.__new__(glm5_next.Glm5NextKdaAttention)
     nn.Module.__init__(attention)
-    attention.hidden_size = 1
-    attention.layer_id = 0
     attention.head_dim = 1
-    attention.qkv_dim = 1
-    attention.conv_dim = 3
-    attention.conv_weight_t = torch.zeros(3, 2)
-    attention.activation = "silu"
-    attention.num_heads_local = 1
-    attention.tp = 1
+    attention.num_heads = 1
+    attention.cfg = SimpleNamespace(tp_size=1)
     attention.in_proj_qkvbfg_a = lambda hidden: torch.cat(
         (hidden.expand(-1, -1, 3), hidden, hidden, hidden),
         dim=-1,
@@ -297,24 +284,15 @@ def test_kda_cp_materializes_global_rows_and_reshards_output(monkeypatch) -> Non
     gather = _patch_cp_gather(monkeypatch, remote_by_local)
 
     backend = MagicMock()
-    backend.execute_linear.side_effect = (
-        lambda mixed_qkv, _beta, _layer, _weight, _gate, _activation, *, raw_gate_proj: (
-            mixed_qkv[:, :1].transpose(1, 2).unsqueeze(2)
-        )
-    )
+    backend.execute_linear.side_effect = lambda mixed_qkv, *_: mixed_qkv[:, :1].transpose(1, 2).unsqueeze(2)
     with patch.object(
         glm5_next,
-        "get_forward_context_or_none",
+        "get_forward_context",
         return_value=SimpleNamespace(attention_backend=backend, cp_context=cp_context),
     ):
-        output = attention(local_hidden, torch.tensor([[0, 3]], dtype=torch.int32), torch.tensor([[True, True]]))
+        output = attention(local_hidden)
 
-    mixed_qkv, beta, layer, conv_weight, forget_gate, activation = backend.execute_linear.call_args.args
-    assert conv_weight is attention.conv_weight_t
-    assert forget_gate is attention.forget_gate
-    assert activation == attention.activation
-    raw_gate_proj = backend.execute_linear.call_args.kwargs["raw_gate_proj"]
-    assert layer == attention.layer_id
+    mixed_qkv, beta, raw_gate_proj, _ = backend.execute_linear.call_args.args
     expected_hidden = torch.tensor([1.0, 2.0, 3.0, 4.0])
     torch.testing.assert_close(mixed_qkv, expected_hidden.view(1, 1, 4).expand(1, 3, 4))
     torch.testing.assert_close(raw_gate_proj, expected_hidden.view(1, 4, 1, 1) * 10)
@@ -333,13 +311,13 @@ def test_kda_cp_one_keeps_full_postprocessing() -> None:
     with (
         patch.object(
             glm5_next,
-            "get_forward_context_or_none",
+            "get_forward_context",
             return_value=SimpleNamespace(attention_backend=backend, cp_context=None),
         ),
         patch.object(glm5_next, "cp_merge_rows") as merge_rows,
         patch.object(glm5_next, "cp_shard_rows") as shard_rows,
     ):
-        output = attention(hidden, torch.tensor([[0, 1, 2]], dtype=torch.int32), torch.ones(1, 3, dtype=torch.bool))
+        output = attention(hidden)
 
     merge_rows.assert_not_called()
     shard_rows.assert_not_called()
@@ -383,17 +361,7 @@ class _OutputProjection(nn.Module):
 def test_kda_cp_projects_only_local_rows_and_overwrites_padding(sequence_parallel: bool) -> None:
     attention = glm5_next.Glm5NextKdaAttention.__new__(glm5_next.Glm5NextKdaAttention)
     nn.Module.__init__(attention)
-    attention.hidden_size = 3
-    attention.cfg = SimpleNamespace(hidden_size=3)
-    attention.head_dim = 2
-    attention.qkv_dim = 4
-    attention.conv_dim = 12
-    attention.layer_id = 0
-    attention.conv_weight_t = torch.zeros(12, 2)
-    attention.forget_gate = SimpleNamespace()
-    attention.activation = "silu"
-    attention.num_heads_local = 2
-    attention.tp = 2
+    attention.cfg = SimpleNamespace(hidden_size=3, tp_size=2)
     attention.input_projection_sizes = (12, 2, 4)
     attention.in_proj_qkvbfg_a = lambda hidden: torch.cat(
         (
@@ -427,20 +395,18 @@ def test_kda_cp_projects_only_local_rows_and_overwrites_padding(sequence_paralle
     with (
         patch.object(
             glm5_next,
-            "get_forward_context_or_none",
+            "get_forward_context",
             return_value=SimpleNamespace(attention_backend=backend, cp_context=cp_context),
         ),
         patch.object(glm5_next, "cp_merge_rows", merge),
         patch.object(glm5_next.distributed, "all_reduce_", side_effect=compensate, create=True) as all_reduce,
     ):
-        output = attention(
-            local_hidden, torch.tensor([[0, 0]], dtype=torch.int32), torch.tensor([[True, False]]), **kwargs
-        )
+        output = attention(local_hidden, **kwargs)
 
     assert merge.call_count == 3
     assert backend.execute_linear.call_args.args[0].shape == (1, 12, 3)
     assert backend.execute_linear.call_args.args[1].shape == (1, 3, 2)
-    assert backend.execute_linear.call_args.kwargs["raw_gate_proj"].shape == (1, 3, 2, 2)
+    assert backend.execute_linear.call_args.args[2].shape == (1, 3, 2, 2)
     assert attention.o_proj.input_shape == (1, 2, 4)
     if sequence_parallel:
         all_reduce.assert_not_called()
@@ -530,7 +496,7 @@ def test_mla_cp_projects_only_local_rows_and_overwrites_padding(sequence_paralle
     backend = MagicMock()
     backend.mla_index_context.return_value = object()
     backend.execute_mla.return_value = global_attn_out
-    merge = MagicMock(side_effect=[global_hidden.squeeze(0), global_positions.reshape(-1, 1)])
+    merge = MagicMock(return_value=global_hidden.squeeze(0))
 
     def compensate(output: torch.Tensor) -> None:
         output.add_(5)
@@ -540,19 +506,22 @@ def test_mla_cp_projects_only_local_rows_and_overwrites_padding(sequence_paralle
         patch.object(
             glm5_next,
             "get_forward_context",
-            return_value=SimpleNamespace(cp_context=cp_context, attention_backend=backend, layer_shared_cache={}),
+            return_value=SimpleNamespace(cp_context=cp_context, attention_backend=backend),
         ),
         patch.object(glm5_next, "cp_merge_rows", merge),
         patch.object(glm5_next.distributed, "all_reduce_", side_effect=compensate, create=True) as all_reduce,
     ):
         output, topk = attention(
             torch.tensor([[[1.0, 2.0, 3.0], [0.0, 0.0, 0.0]]]),
-            torch.tensor([[0, 0]], dtype=torch.int32),
-            torch.tensor([[True, False]]),
+            global_positions,
+            torch.ones_like(global_positions, dtype=torch.bool),
+            global_topk[:2],
             **kwargs,
         )
 
-    assert merge.call_count == 2
+    merge.assert_called_once()
+    assert indexer.select_qli.call_args.args[2] is global_positions
+    assert backend.execute_mla.call_args.kwargs["topk"] is global_topk
     assert backend.execute_mla.call_args.args[0].shape == (3, 2, 3)
     assert backend.execute_mla.call_args.args[2].shape == (3, 1, 3)
     assert attention.o_proj.input_shape == (2, 6)
@@ -567,63 +536,12 @@ def test_mla_cp_projects_only_local_rows_and_overwrites_padding(sequence_paralle
     torch.testing.assert_close(topk[1], torch.zeros((1, 2), dtype=torch.int32))
 
 
-@pytest.mark.parametrize("num_layers", [1, 2])
-def test_dsa_cp_full_indexer_ignores_previous_topk_and_reshards_output(
-    monkeypatch: pytest.MonkeyPatch, num_layers: int
-) -> None:
-    indexer = MagicMock()
-    global_topk = torch.tensor([[[10]], [[20]], [[30]], [[40]]], dtype=torch.int32)
-    indexer.select_qli.return_value = global_topk
-    attentions = [_make_mla_attention(indexer) for _ in range(num_layers)]
-    cp_context = _cp2_context(0)
-    previous_topk = torch.tensor([[[50]], [[80]]], dtype=torch.int32)
-    remote_by_local = {
-        (1.0, 4.0): torch.tensor([[2.0], [3.0]]),
-        (0, 3): torch.tensor([[1], [2]], dtype=torch.int32),
-    }
-    gather = _patch_cp_gather(monkeypatch, remote_by_local)
-    backend = MagicMock()
-    backend.mla_index_context.return_value = object()
-    backend.execute_mla.return_value = torch.tensor([[[11.0]], [[22.0]], [[33.0]], [[44.0]]])
-
-    with patch.object(
-        glm5_next,
-        "get_forward_context",
-        return_value=SimpleNamespace(cp_context=cp_context, attention_backend=backend, layer_shared_cache={}),
-    ):
-        outputs = [
-            attention(
-                torch.tensor([[[1.0], [4.0]]]),
-                torch.tensor([[0, 3]], dtype=torch.int32),
-                torch.tensor([[True, False]]),
-                previous_topk,
-            )
-            for attention in attentions
-        ]
-
-    assert gather.call_count == num_layers + 1
-    assert indexer.select_qli.call_count == num_layers
-    first_index_args = indexer.select_qli.call_args_list[0].args
-    for call in indexer.select_qli.call_args_list:
-        assert call.args[2] is first_index_args[2]
-        assert call.args[3] is first_index_args[3]
-    index_args = indexer.select_qli.call_args.args
-    torch.testing.assert_close(index_args[0], torch.tensor([[[1.0], [2.0], [3.0], [4.0]]]))
-    torch.testing.assert_close(index_args[2], torch.tensor([[0, 1, 2, 3]], dtype=torch.int32))
-    torch.testing.assert_close(index_args[3], torch.ones(1, 4, dtype=torch.bool))
-    torch.testing.assert_close(backend.execute_mla.call_args.kwargs["topk"], global_topk)
-    for output, topk in outputs:
-        torch.testing.assert_close(output, torch.tensor([[11.0], [44.0]]))
-        torch.testing.assert_close(topk, torch.tensor([[[10]], [[40]]], dtype=torch.int32))
-
-
 def test_dsa_cp_gathers_shared_topk_before_attention(monkeypatch) -> None:
     attention = _make_mla_attention(None)
     cp_context = _cp2_context(0)
     local_topk = torch.tensor([[[10]], [[40]]], dtype=torch.int32)
     remote_by_local = {
         (1.0, 4.0): torch.tensor([[2.0], [3.0]]),
-        (0, 3): torch.tensor([[1], [2]], dtype=torch.int32),
         (10, 40): torch.tensor([[20], [30]], dtype=torch.int32),
     }
     gather = _patch_cp_gather(monkeypatch, remote_by_local)
@@ -633,17 +551,17 @@ def test_dsa_cp_gathers_shared_topk_before_attention(monkeypatch) -> None:
     with patch.object(
         glm5_next,
         "get_forward_context",
-        return_value=SimpleNamespace(cp_context=cp_context, attention_backend=backend, layer_shared_cache={}),
+        return_value=SimpleNamespace(cp_context=cp_context, attention_backend=backend),
     ):
         output, topk = attention(
             torch.tensor([[[1.0], [4.0]]]),
-            torch.tensor([[0, 3]], dtype=torch.int32),
-            torch.tensor([[True, True]]),
+            torch.arange(4, dtype=torch.int32).unsqueeze(0),
+            torch.ones(1, 4, dtype=torch.bool),
             local_topk,
         )
 
     expected_topk = torch.tensor([[[10]], [[20]], [[30]], [[40]]], dtype=torch.int32)
-    assert gather.call_count == 3
+    assert gather.call_count == 2
     torch.testing.assert_close(backend.execute_mla.call_args.kwargs["topk"], expected_topk)
     torch.testing.assert_close(output, torch.tensor([[11.0], [44.0]]))
     torch.testing.assert_close(topk, local_topk)
@@ -655,7 +573,6 @@ def test_cp_one_preserves_full_rows_without_shard_or_merge() -> None:
     with (
         patch.object(glm5_next, "get_forward_context", return_value=SimpleNamespace(cp_context=None)),
         patch.object(glm5_next, "cp_shard_rows") as shard_rows,
-        patch.object(glm5_next, "cp_shard_positions") as shard_positions,
         patch.object(glm5_next, "cp_merge_rows") as merge_rows,
     ):
         output = model(
@@ -664,7 +581,6 @@ def test_cp_one_preserves_full_rows_without_shard_or_merge() -> None:
         )
 
     shard_rows.assert_not_called()
-    shard_positions.assert_not_called()
     merge_rows.assert_not_called()
     assert events == ["embedding", "layer_0", "layer_1", "norm"]
     torch.testing.assert_close(layers[0].positions, torch.tensor([[0, 1, 2, 3]], dtype=torch.int32))

@@ -39,7 +39,7 @@ from xllm.python.attention.backend import (  # noqa: E402
     normalize_layer_caches,
 )
 from xllm.python.attention.csa_attention import DsaAttentionBackend  # noqa: E402
-from xllm.python.layers.attention import Attention  # noqa: E402
+from xllm.python.layers.attention import Attention, KdaAttention  # noqa: E402
 from xllm.python.model_executor.executor import (  # noqa: E402
     ModelExecutor,
     _create_attention_backend,
@@ -518,29 +518,12 @@ class TestModelExecutorConstruction:
         return_value=StubAttentionBackend(),
     )
     def test_glm_next_mixed_layers_build_backend_from_dsa(self, mock_backend: MagicMock) -> None:
-        class _DsaAttention(Attention):
-            is_glm_next_mla = True
-
-        class _FakeGlmNext(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.model = nn.Linear(1, 1)
-                self.kda = _make_attention_layer(num_heads=16, num_kv_heads=16, head_dim=64, scale=0.125, layer_id=0)
-                self.dsa = _DsaAttention(
-                    num_heads=8,
-                    num_kv_heads=1,
-                    head_dim=512,
-                    scale=0.044,
-                    sliding_window=0,
-                    layer_id=3,
-                )
-                self._param = nn.Parameter(torch.zeros(1))
-
-        ModelExecutor(_FakeGlmNext(), {"max_seqs_per_batch": 4}, {})
-        first_attention = mock_backend.call_args.args[0]
-        assert first_attention.num_heads == 8
-        assert first_attention.num_kv_heads == 1
-        assert first_attention.head_dim == 512
+        model = nn.Module()
+        model.model = nn.Linear(1, 1)
+        model.kda = KdaAttention(16, 64, layer_id=0)
+        model.dsa = _make_attention_layer(num_kv_heads=1, head_dim=512, scale=0.044, layer_id=3)
+        ModelExecutor(model, {"max_seqs_per_batch": 4}, {})
+        assert mock_backend.call_args.args[0] is model.dsa
 
     @patch("xllm.python.model_executor.executor.current_platform.enum", return_value=PlatformEnum.CUDA)
     @patch("xllm.python.model_executor.executor.DecodeCudaGraphRunner")

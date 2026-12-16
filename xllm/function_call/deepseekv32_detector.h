@@ -72,9 +72,6 @@ class DeepSeekV32Detector : public BaseFormatDetector {
 
   static std::string trim_whitespace(std::string_view str);
 
-  std::pair<std::string, std::string> split_incomplete_utf8(
-      const std::string& str) const;
-
   std::vector<ToolCallItem> parse_json_tool_calls(
       const std::string& text,
       const std::vector<JsonTool>& tools);
