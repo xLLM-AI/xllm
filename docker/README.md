@@ -115,9 +115,9 @@ git submodule update --init third_party/Mooncake
 Development builds install Mooncake's system build dependencies through
 `docker/install_mooncake_dependencies.sh`: RDMA, glog/gflags, JSON, unwind,
 NUMA, OpenSSL, Protobuf, yaml-cpp, curl, hiredis, jemalloc, ZeroMQ, zstd,
-liburing, xxHash, msgpack-cxx and CLI11. Ubuntu also installs gRPC development
-tools and standalone Asio; xLLM's ABI-matched gRPC and other configured libraries
-continue to come from vcpkg. Distribution packages provide most libraries;
+liburing, msgpack-cxx and CLI11. Ubuntu also installs gRPC development tools
+and standalone Asio. xLLM and Mooncake share the same vcpkg build of xxHash.
+xLLM also uses vcpkg for ABI-matched gRPC. Distribution packages provide most libraries.
 Ascend's `MSGPACK_CXX_VERSION` and `CLI11_VERSION` build arguments select the
 header releases when those headers are unavailable.
 

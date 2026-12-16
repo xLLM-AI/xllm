@@ -69,6 +69,3 @@ endforeach()
 
 set(gflags_DIR "${_logging_prefix}/lib/cmake/gflags")
 set(glog_DIR "${_logging_prefix}/lib/cmake/glog")
-# brpc uses find_library rather than the package's imported targets.
-set(GFLAGS_LIBRARY "${_logging_prefix}/lib/libgflags.so" CACHE FILEPATH "gflags library" FORCE)
-set(GLOG_LIB "${_logging_prefix}/lib/libglog.so" CACHE FILEPATH "glog library" FORCE)

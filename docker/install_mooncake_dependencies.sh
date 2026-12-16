@@ -47,7 +47,7 @@ install_system_dependencies() {
             libnuma-dev libpython3-dev libssl-dev libgrpc-dev libgrpc++-dev \
             libprotobuf-dev libyaml-cpp-dev protobuf-compiler-grpc \
             libcurl4-openssl-dev libhiredis-dev liburing-dev libjemalloc-dev \
-            libzmq3-dev libzstd-dev libasio-dev libxxhash-dev libcli11-dev
+            libzmq3-dev libzstd-dev libasio-dev libcli11-dev
         if apt-cache show libmsgpack-cxx-dev >/dev/null 2>&1; then
             apt-get install -y --no-install-recommends libmsgpack-cxx-dev
         else
@@ -64,7 +64,7 @@ install_system_dependencies() {
             gflags-devel jsoncpp-devel libunwind-devel numactl-devel \
             python3-devel openssl-devel protobuf-devel yaml-cpp-devel \
             libcurl-devel hiredis-devel liburing-devel jemalloc-devel \
-            zeromq-devel zstd-devel xxhash-devel \
+            zeromq-devel zstd-devel \
             elfutils-libelf-devel libbsd-devel
         "$package_manager" clean all
     else

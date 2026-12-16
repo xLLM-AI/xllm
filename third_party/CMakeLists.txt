@@ -1,11 +1,13 @@
 include(cc_library)
 
-# Mooncake uses find_path/find_library. Supply the same vcpkg target and
-# headers even when an older system xxHash is installed or cached.
-unset(XXHASH_INCLUDE_DIR CACHE)
-unset(XXHASH_LIBRARY CACHE)
-get_target_property(XXHASH_INCLUDE_DIR xxHash::xxhash INTERFACE_INCLUDE_DIRECTORIES)
-set(XXHASH_LIBRARY xxHash::xxhash)
+# Mooncake creates an imported target from a library path. Use the same
+# vcpkg headers and binary as xLLM, even with a cached system xxHash.
+get_target_property(MOONCAKE_XXHASH_INCLUDE_DIR xxHash::xxhash INTERFACE_INCLUDE_DIRECTORIES)
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+  get_target_property(MOONCAKE_XXHASH_LIBRARY xxHash::xxhash IMPORTED_LOCATION_DEBUG)
+else()
+  get_target_property(MOONCAKE_XXHASH_LIBRARY xxHash::xxhash IMPORTED_LOCATION_RELEASE)
+endif()
 set(BUILD_UNIT_TESTS OFF)
 add_subdirectory(Mooncake)
 
