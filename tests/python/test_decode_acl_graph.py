@@ -482,7 +482,14 @@ def test_fixed_draft_graph_uses_host_offsets_without_reading_device_lengths(widt
     assert runner.prepare_execution(tokens[:-1], metadata) is None
     entry = runner._allocate_entry(tokens, preparation)
     runner._fill_entry(entry, tokens, tokens, preparation.metadata, None, decode_metadata=None)
-    assert entry.static_metadata.block_table.tolist() == [[2, 3, 2, 3], [5, 7, 5, 7]]
+    assert entry.static_metadata.block_table.tolist() == [[2, 3, 0, 0], [5, 7, 0, 0]]
+    # Reuse the same graph when committed history wraps the two-column ring.
+    metadata.kv_seq_lens_host_values = [16, 8]
+    metadata.kv_seq_lens[0] = 16
+    entry.static_metadata.block_table.fill_(-1)
+    runner._fill_entry(entry, tokens, tokens, preparation.metadata, None, decode_metadata=None)
+    history_pages = (16 - width + 3) // 4
+    assert entry.static_metadata.block_table[0, :history_pages].tolist() == [2, 3, 2, 3][:history_pages]
     assert entry.static_input_ids.numel() == 2 * width
     assert entry.static_metadata.q_cu_seq_lens.tolist() == [0, width, 2 * width]
 

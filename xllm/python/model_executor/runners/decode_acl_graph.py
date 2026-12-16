@@ -1300,12 +1300,17 @@ class DecodeAclGraphRunner(AclGraphRunner):
             entry.static_positions[batch_size:].zero_()
             lengths = entry.kv_seq_lens_delta
             if self._private_swa_window:
-                # Expand the draft's physical SWA ring into its fixed logical page table.
+                # Private SWA reads only committed history. The grouped table
+                # already covers it unless the caller supplies a compact ring.
                 table = static_metadata.block_table
                 source = metadata.block_table.to(device=table.device, non_blocking=True)
                 rows, columns = source.shape
-                ring = torch.arange(table.shape[1], device=table.device).remainder_(columns)
-                table[:rows].copy_(source.index_select(1, ring))
+                history = max(metadata.kv_seq_lens_host_values) - query_width
+                if history > columns * self._logical_page_size:
+                    pages = min(table.size(1), (history + self._logical_page_size - 1) // self._logical_page_size)
+                    source = source.repeat(1, (pages + columns - 1) // columns)
+                copied = min(source.size(1), table.size(1))
+                table[:rows, :copied].copy_(source[:, :copied])
                 table[rows:].zero_()
                 lengths[:rows].copy_(metadata.kv_seq_lens)
                 lengths[rows:].zero_()
