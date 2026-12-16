@@ -28,4 +28,4 @@ def get_pipeline_class(model_type: str) -> type[Any]:
     if model_type not in _PIPELINES:
         raise ValueError(f"Unsupported Python DiT pipeline: {model_type}")
     module_name, class_name = _PIPELINES[model_type]
-    return vars(import_module(module_name))[class_name]
+    return getattr(import_module(module_name), class_name)
