@@ -60,8 +60,8 @@ DEFINE_string(dit_online_quantization,
 
 DEFINE_bool(dit_minimax_h3_rainfusion_enabled,
             false,
-            "Enable Python MiniMax-H3 RainFusion with TileLang. T2VA requires "
-            "FL2VA without keyframes and TP4/SP1/VAE4 on Ascend 910B2. "
+            "Enable Python MiniMax-H3 RainFusion with TileLang. T2VA uses "
+            "the FL2VA topology on Ascend A2 or A3 without keyframes. "
             "Ref2VA requires TP2/SP8/VAE16 on A3 or "
             "TP2/SP2/VAE4, TP2/SP4/VAE8, TP4/SP2/VAE8 or TP8/SP1/VAE8 "
             "on Ascend 910B2; an "

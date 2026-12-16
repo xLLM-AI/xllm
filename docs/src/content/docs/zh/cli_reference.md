@@ -269,7 +269,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `dit_generation_image_area_max` | `int64` | `0` | 图像生成请求允许的最大图像面积（宽 * 高）；`0` 表示不限制。 |
 | `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 任务类型：`fl2va` 或 `ref2va`。 |
 | `dit_online_quantization` | `string` | `"none"` | DiT 在线量化模式。`none` 关闭在线量化。`w8a8_dynamic` 加载原始浮点权重，对 DiT 主块中的注意力和 FFN 投影使用 W8A8，投影输出为 BF16。可用于昇腾 NPU 上的 Python MiniMax-H3 T2VA（`dit_h3_task_type=fl2va`，纯文本请求）和昇腾 A3 上的 Ref2VA（`dit_h3_task_type=ref2va`），需满足相应的并行配置要求。 |
-| `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | 使用 TileLang 在 Python 组图路径启用 MiniMax-H3 RainFusion。T2VA（`fl2va` 不传首尾帧）要求 Ascend 910B2 TP4/SP1/VAE4。Ref2VA 支持 910B2 TP2/SP2/VAE4、TP2/SP4/VAE8、TP4/SP2/VAE8、TP8/SP1/VAE8 或 A3 TP2/SP8/VAE16。拓扑不满足时模型创建失败。符合条件的 50 步请求在从 0 开始计数的 `[8, 36)` 步使用稀疏注意力。带首尾帧的 FL2VA 请求、其他步数或不支持的 token 布局使用稠密注意力。 |
+| `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | 使用 TileLang 在 Python 组图路径启用 MiniMax-H3 RainFusion。T2VA（`fl2va` 不传首尾帧）沿用 Ascend A2 或 A3 上 FL2VA 的 4 卡或 8 卡并行配置。Ref2VA 支持 910B2 TP2/SP2/VAE4、TP2/SP4/VAE8、TP4/SP2/VAE8、TP8/SP1/VAE8 或 A3 TP2/SP8/VAE16。符合条件的 50 步请求在从 0 开始计数的 `[8, 36)` 步使用稀疏注意力。带首尾帧的 FL2VA 请求、其他步数或不支持的 token 布局使用稠密注意力。 |
 | `dit_minimax_h3_rainfusion_wide` | `bool` | `false` | 要求 `dit_minimax_h3_rainfusion_enabled=true` 且任务类型为 `fl2va`。将 T2VA 稀疏窗口扩展到 `[4, 46)`。两种窗口均为近似计算，扩窗可能进一步降低生成质量。 |
 | `dit_minimax_h3_vae_decoder_partition` | `bool` | `false` | 在 PyTorch Ref2VA 路径上将 MiniMax-H3 video VAE decoder block 划分到 TP2 对等节点。需要 A3、TP2/SP8/VAE16，且每个 TP2 对内使用相邻的 VAE rank。 |
 | `dit_enable_vae_tiling` | `bool` | `false` | 是否启用 VAE tiling，目前仅支持 `qwen-image-edit-plus`。 |

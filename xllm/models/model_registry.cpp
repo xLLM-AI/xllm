@@ -752,14 +752,11 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
         << "dit_online_quantization=w8a8_dynamic requires Python MiniMax-H3 "
            "on Ascend NPU";
   }
-  const bool ref2va = python_npu && minimax_h3 && task_type == "ref2va";
-  if (!ref2va && config.dit_minimax_h3_rainfusion_enabled()) {
-    CHECK(python_npu && minimax_h3 && task_type == "fl2va" &&
-          Platform::is_ascend_a2() && parallel.world_size() == 4 &&
-          parallel.tp_size() == 4 && parallel.sp_size() == 1)
-        << "MiniMax-H3 T2VA RainFusion requires Python FL2VA on four Ascend "
-           "910B2 ranks with TP4/SP1";
+  if (config.dit_minimax_h3_rainfusion_enabled()) {
+    CHECK(python_npu && minimax_h3)
+        << "RainFusion requires Python MiniMax-H3 on Ascend NPU";
   }
+  const bool ref2va = python_npu && minimax_h3 && task_type == "ref2va";
   MiniMaxH3Ref2VATarget ref2va_target = MiniMaxH3Ref2VATarget::DISABLED;
   if (ref2va) {
     if (Platform::is_ascend_a3()) {
