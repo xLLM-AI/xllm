@@ -255,6 +255,7 @@ class MiniMaxH3Pipeline:
         *,
         laser_attention_enabled: bool = False,
         rainfusion_enabled: bool = False,
+        rainfusion_wide: bool = False,
         w8a8_enabled: bool = False,
         component_quantization: Mapping[str, tuple[str, Mapping[str, str]]] | None = None,
         vae_decoder_partition: bool = False,
@@ -293,6 +294,7 @@ class MiniMaxH3Pipeline:
         self._prepare_reference_media = prepare_reference_media
         self._prepare_reference_audio = prepare_reference_audio
         self._rainfusion_enabled = rainfusion_enabled
+        self._rainfusion_wide = rainfusion_wide
         self._w8a8_enabled = w8a8_enabled
         self._tp = TensorParallel(tp_rank, tp_size, tp_reduce, tp_gather, tp_broadcast)
         self._sp = MiniMaxH3SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange, sp_exchange_async)
@@ -554,12 +556,12 @@ class MiniMaxH3Pipeline:
 
         conditioning = self._denoiser.prepare_conditioning(prompt_embed, layout)
         rainfusion_request = None
-        if self._task_type == "ref2va" and self._rainfusion_enabled:
+        if self._rainfusion_enabled:
             grid_t = geometry.latent_frames
             grid_h = geometry.latent_height // geometry.patch_height
             grid_w = geometry.latent_width // geometry.patch_width
             executed_steps = int(video_scheduler.timesteps.numel())
-            rainfusion_request, rainfusion_reason = self._denoiser.prepare_rainfusion(
+            rainfusion_request, rainfusion_reason = self._prepare_rainfusion(
                 layout, grid_t, grid_h, grid_w, executed_steps
             )
             if rainfusion_request is None:
@@ -607,6 +609,13 @@ class MiniMaxH3Pipeline:
             audio_latents,
             floor(duration * sampling_rate + 0.5),
         )
+
+    def _prepare_rainfusion(
+        self, layout: PackedLayout, grid_t: int, grid_h: int, grid_w: int, steps: int
+    ) -> tuple["MinimaxH3RainfusionRequest | None", str]:
+        if self._task_type == "fl2va" and layout.num_condition_video_rows:
+            return None, "unsupported_keyframes"
+        return self._denoiser.prepare_rainfusion(layout, grid_t, grid_h, grid_w, steps, wide=self._rainfusion_wide)
 
     @contextmanager
     def _cache_request(self, cache_parameters: Mapping[str, Any] | None, steps: int) -> Iterator[None]:

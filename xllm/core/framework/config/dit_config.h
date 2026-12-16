@@ -53,6 +53,7 @@ class DiTConfig final {
          "dit_online_quantization",
          "dit_minimax_h3_video_vae_fp16",
          "dit_minimax_h3_rainfusion_enabled",
+         "dit_minimax_h3_rainfusion_wide",
          "dit_minimax_h3_vae_decoder_partition",
          "dit_generation_image_area_max",
          "dit_vae_image_size",
@@ -84,6 +85,7 @@ class DiTConfig final {
   PROPERTY(std::string, dit_online_quantization) = "none";
 
   PROPERTY(bool, dit_minimax_h3_rainfusion_enabled) = false;
+  PROPERTY(bool, dit_minimax_h3_rainfusion_wide) = false;
 
   PROPERTY(bool, dit_minimax_h3_vae_decoder_partition) = false;
 
