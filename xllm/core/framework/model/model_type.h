@@ -91,6 +91,7 @@ inline bool is_mla_model_type(std::string_view model_type) {
       "deepseek_v32_mtp",
       "kimi_k2",
       "kimi_k25",
+      "kimi_k3",
       "glm4_moe_lite",
       "glm_moe_dsa",  // glm5 model type
       "glm_moe_dsa_mtp",
