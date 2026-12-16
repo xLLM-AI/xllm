@@ -34,6 +34,15 @@ class SuffixWorkerImpl : public SpeculativeWorkerImpl {
 
   ~SuffixWorkerImpl() override = default;
 
+  // Suffix keeps a host-side token cache. Only the target owns model weights.
+  bool sleep(MasterStatus master_status, uint64_t transition_id = 0) override {
+    return impl_->sleep(master_status, transition_id);
+  }
+
+  bool wakeup(const WakeupOptions& options) override {
+    return impl_->wakeup(options);
+  }
+
  protected:
   bool prepare_model_decode_continuation(
       ForwardInput& inputs,

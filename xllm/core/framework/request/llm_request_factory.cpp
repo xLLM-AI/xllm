@@ -28,7 +28,6 @@ limitations under the License.
 #include "common/macros.h"
 #include "common/metrics.h"
 #include "core/common/types.h"
-#include "core/framework/config/speculative_config.h"
 #include "core/framework/model/vocab_validation.h"
 #include "framework/request/request_state.h"
 #include "framework/request/stopping_checker.h"
@@ -353,18 +352,6 @@ std::shared_ptr<Request> LLMRequestFactory::create_from_prompt(
 
   const size_t best_of = sp.best_of.value_or(sp.n);
   RequestSamplingParam sampling_param = build_sampling_param(sp, best_of);
-  if (options_->num_speculative_tokens() > 0 &&
-      !SpeculativeConfig::is_mtp_algorithm(options_->speculative_algorithm()) &&
-      (sp.seed.has_value() ||
-       (sp.min_tokens > 0 && !sampling_param.device_min_tokens) ||
-       !sp.bad_words.empty())) {
-    CALLBACK_WITH_ERROR(
-        StatusCode::INVALID_ARGUMENT,
-        "seed, min_tokens and bad_words require num_speculative_tokens=0",
-        sp.service_request_id,
-        sp.source_xservice_addr);
-    return nullptr;
-  }
   if (const auto error =
           sp.prepare_sampling_constraints(sampling_param,
                                           tokenizer_,

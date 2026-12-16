@@ -866,42 +866,57 @@ TEST_F(LLMRequestFactoryTest, MtpMinimumLengthIsIndependentOfOverlap) {
   }
 }
 
-TEST_F(LLMRequestFactoryTest, MtpSamplingControlsAreIndependentOfOverlap) {
-  for (const bool overlap : {false, true}) {
-    SCOPED_TRACE(overlap);
-    options_.enable_schedule_overlap(overlap)
-        .num_speculative_tokens(4)
-        .speculative_algorithm("MTP");
-    auto factory = make_factory(/*vocab_size=*/1000, /*max_position=*/65536);
-    CallbackCapture capture;
-    RequestParams params;
-    params.max_tokens = 64;
-    params.min_tokens = 16;
-    params.seed = 42;
-    params.bad_words = {"bad"};
-    params.logit_bias = {{1, 2.0F}};
-    params.allowed_token_ids = std::vector<int32_t>{1, 2, 3};
-    params.frequency_penalty = 0.5F;
-    params.presence_penalty = 0.5F;
-    params.repetition_penalty = 1.1F;
-    params.top_k = 10;
-    params.top_p = 0.9F;
-    params.min_p = 0.1F;
-    params.logprobs = true;
-    params.top_logprobs = 5;
-    auto request = factory->create("hello",
-                                   std::nullopt,
-                                   params,
-                                   std::nullopt,
-                                   make_capture_callback(&capture));
-    ASSERT_NE(request, nullptr);
-    EXPECT_FALSE(capture.called);
-    const auto& sampling = request->state().sampling_param;
-    EXPECT_EQ(sampling.seed, 42);
-    EXPECT_TRUE(sampling.device_min_tokens);
-    EXPECT_FALSE(sampling.bad_words_token_ids.empty());
-  }
+class LLMSpeculativeSamplingTest
+    : public LLMRequestFactoryTest,
+      public ::testing::WithParamInterface<std::tuple<std::string, bool>> {};
+
+TEST_P(LLMSpeculativeSamplingTest, PreservesTargetSamplingControls) {
+  const auto& [algorithm, overlap] = GetParam();
+  options_.enable_schedule_overlap(overlap)
+      .num_speculative_tokens(4)
+      .speculative_algorithm(algorithm);
+  auto factory = make_factory(/*vocab_size=*/1000, /*max_position=*/65536);
+  CallbackCapture capture;
+  RequestParams params;
+  params.max_tokens = 64;
+  params.min_tokens = 16;
+  params.seed = 42;
+  params.bad_words = {"bad"};
+  params.logit_bias = {{1, 2.0F}};
+  params.allowed_token_ids = std::vector<int32_t>{1, 2, 3};
+  params.frequency_penalty = 0.5F;
+  params.presence_penalty = 0.5F;
+  params.repetition_penalty = 1.1F;
+  params.top_k = 10;
+  params.top_p = 0.9F;
+  params.min_p = 0.1F;
+  params.logprobs = true;
+  params.top_logprobs = 5;
+  auto request = factory->create("hello",
+                                 std::nullopt,
+                                 params,
+                                 std::nullopt,
+                                 make_capture_callback(&capture));
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(capture.called);
+  const auto& sampling = request->state().sampling_param;
+  EXPECT_EQ(sampling.seed, 42);
+  EXPECT_TRUE(sampling.device_min_tokens);
+  EXPECT_FALSE(sampling.bad_words_token_ids.empty());
+  EXPECT_EQ(sampling.min_tokens, 16U);
+  EXPECT_EQ(sampling.allowed_token_ids, params.allowed_token_ids);
+  EXPECT_EQ(sampling.logit_bias.at(1), 2.0F);
 }
+
+INSTANTIATE_TEST_SUITE_P(SpeculativeDecoding,
+                         LLMSpeculativeSamplingTest,
+                         ::testing::Combine(::testing::Values("MTP",
+                                                              "Eagle3",
+                                                              "DFlash",
+                                                              "DFlash2",
+                                                              "DSpark",
+                                                              "Suffix"),
+                                            ::testing::Bool()));
 
 TEST_F(LLMRequestFactoryTest,
        InstanceJsonObjectOptionEnablesGrammarValidation) {

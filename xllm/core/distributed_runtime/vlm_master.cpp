@@ -151,21 +151,19 @@ VLMMaster::VLMMaster(const Options& options)
         options_.kv_cache_transfer_mode() == "PUSH" ||
         (is_python_model && options_.kv_cache_transfer_mode() == "PULL"))
       << "Disaggregated VLM PULL requires a Python model implementation.";
-  const bool use_speculative_engine =
-      options_.num_speculative_tokens() > 0 &&
-      !SpeculativeConfig::is_suffix_algorithm(options_.speculative_algorithm());
+  const bool speculative_enabled = options_.num_speculative_tokens() > 0;
   const std::optional<std::string> cp_error = validate_context_parallel_config(
       options_,
-      use_speculative_engine ? EngineType::VLMSSM : EngineType::VLM,
+      speculative_enabled ? EngineType::VLMSSM : EngineType::VLM,
       model_type);
   CHECK(!cp_error.has_value()) << cp_error.value();
-  CHECK(options_.host_blocks_factor() <= 1.0 || !use_speculative_engine ||
+  CHECK(options_.host_blocks_factor() <= 1.0 || !speculative_enabled ||
         SpeculativeConfig::supports_host_kv_cache(
             options_.speculative_algorithm()))
-      << "Host KV cache requires ordinary generation or model-based "
-         "speculative decoding.";
+      << "Host KV offload is unsupported for "
+      << options_.speculative_algorithm();
 
-  if (is_python_model && !use_speculative_engine &&
+  if (is_python_model && !speculative_enabled &&
       (options_.task_type() == "embed" || options_.task_type() == "mm_embed")) {
     options_.enable_schedule_overlap(false);
     LOG(WARNING) << "Disable schedule overlap for embedding tasks.";
@@ -175,7 +173,7 @@ VLMMaster::VLMMaster(const Options& options)
   engine_options.max_encoder_cache_size(options_.max_encoder_cache_size())
       .max_processor_cache_items(options_.max_processor_cache_items());
 
-  if (use_speculative_engine) {
+  if (engine_options.draft_model_path()) {
     CHECK(
         !options_.enable_disagg_pd() ||
         (Platform::is_npu() && is_python_model &&
@@ -184,17 +182,8 @@ VLMMaster::VLMMaster(const Options& options)
     CHECK(!options_.enable_service_routing() || options_.enable_disagg_pd() ||
           is_python_model)
         << "Co-located speculative VLM routing requires a Python model.";
-    engine_options.draft_model_path(options_.draft_model_path())
-        .num_speculative_tokens(options_.num_speculative_tokens())
-        .speculative_algorithm(options_.speculative_algorithm())
-        .enable_probabilistic_draft(options_.enable_probabilistic_draft())
-        .enable_mtp_draft_body_tp1(options_.enable_mtp_draft_body_tp1())
-        .speculative_suffix_cache_max_depth(
-            options_.speculative_suffix_cache_max_depth())
-        .speculative_suffix_max_cached_requests(
-            options_.speculative_suffix_max_cached_requests());
-    speculative_engine_ =
-        std::make_unique<SpeculativeEngineBase<VLMEngine>>(engine_options);
+    speculative_engine_ = std::make_unique<SpeculativeEngine>(
+        std::make_unique<VLMEngine>(engine_options));
     draft_model_residency_coordinator_ =
         std::make_unique<ModelResidencyCoordinator>(
             ModelResidencyCoordinator::Options{
@@ -243,8 +232,8 @@ VLMMaster::VLMMaster(const Options& options)
           << "XServiceClient init fail!";
     }
   };
-  if (use_speculative_engine) {
-    const LLMEngine::ModelInitCallback prepare_draft =
+  if (speculative_engine_) {
+    const DecoderEngine::ModelInitCallback prepare_draft =
         [this](const ModelLoader& model_loader,
                int64_t num_layers,
                int32_t dp_size,
@@ -253,11 +242,13 @@ VLMMaster::VLMMaster(const Options& options)
           return draft_model_residency_coordinator_->initialize_model(
               model_loader, num_layers, dp_size, tp_size, master_status);
         };
-    CHECK(speculative_engine_->init(
-        options_.master_status(), prepare_draft, kv_transfer_coordinator_));
+    CHECK(speculative_engine_->init(master_status_,
+                                    /*prepare_target=*/{},
+                                    prepare_draft,
+                                    kv_transfer_coordinator_));
     finish_engine_initialization(speculative_engine_.get());
   } else {
-    const VLMEngine::ModelInitCallback prepare_model =
+    const DecoderEngine::ModelInitCallback prepare_model =
         [this](const ModelLoader& loader,
                int64_t num_layers,
                int32_t dp_size,
@@ -793,8 +784,8 @@ std::vector<bool> VLMMaster::handle_rpc_responses(
 }
 
 bool VLMMaster::sleep() {
-  if (vlm_engine_ == nullptr) {
-    LOG(ERROR) << "Sleep is not supported for speculative engines.";
+  if (speculative_engine_) {
+    LOG(ERROR) << "Sleep is not supported with a separate draft engine.";
     return false;
   }
   return model_residency_coordinator_->sleep(master_status_,
@@ -807,8 +798,8 @@ bool VLMMaster::requires_wakeup() const {
 }
 
 bool VLMMaster::wakeup(const WakeupOptions& options) {
-  if (vlm_engine_ == nullptr) {
-    LOG(ERROR) << "Wakeup is not supported for speculative engines.";
+  if (speculative_engine_) {
+    LOG(ERROR) << "Wakeup is not supported with a separate draft engine.";
     return false;
   }
   WakeupOptions restore_options = options;

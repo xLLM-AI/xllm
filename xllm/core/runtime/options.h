@@ -104,6 +104,7 @@ class Options {
 
   PROPERTY(bool, is_draft_engine) = false;
 
+  Options for_draft() const;
   CacheNamespace cache_namespace() const;
   Options& cache_namespace(CacheNamespace cache_namespace);
   void validate_shared_python_kv_cache(const ModelArgs& args) const;

@@ -13,66 +13,42 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "speculative_engine.h"
+#include "core/distributed_runtime/speculative_engine.h"
 
 #include <glog/logging.h>
 
 #include <algorithm>
 #include <memory>
-#include <type_traits>
 #include <utility>
 
-#include "common/metrics.h"
 #include "core/common/types.h"
 #include "core/distributed_runtime/kv_capacity_planner.h"
-#include "core/framework/eplb/eplb_controller.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/speculative/draft_config.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
 #include "core/util/tensor_options.h"
-#include "llm_engine.h"
 #include "util/utils.h"
-#include "vlm_engine.h"
 
 namespace xllm {
 
-template <typename TargetEngine>
-SpeculativeEngineBase<TargetEngine>::~SpeculativeEngineBase() = default;
+SpeculativeEngine::SpeculativeEngine(std::unique_ptr<DecoderEngine> target)
+    : engine_(std::move(target)) {}
 
-template <typename TargetEngine>
-SpeculativeEngineBase<TargetEngine>::SpeculativeEngineBase(
-    const runtime::Options& options)
-    : distributed_worker_manager_(
-          std::make_shared<DistributedWorkerManager>(options)),
-      engine_(std::make_unique<TargetEngine>(options,
-                                             distributed_worker_manager_)) {}
-
-template <typename TargetEngine>
-bool SpeculativeEngineBase<TargetEngine>::init(MasterStatus master_status) {
-  return init(master_status, /*prepare_model=*/{});
+bool SpeculativeEngine::init(MasterStatus master_status) {
+  return init(master_status, /*prepare_target=*/{}, /*prepare_draft=*/{});
 }
 
-template <typename TargetEngine>
-bool SpeculativeEngineBase<TargetEngine>::init(
+bool SpeculativeEngine::init(
     MasterStatus master_status,
-    const LLMEngine::ModelInitCallback& prepare_model,
+    const DecoderEngine::ModelInitCallback& prepare_target,
+    const DecoderEngine::ModelInitCallback& prepare_draft,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
-  const auto& draft_model_path = engine_->options().draft_model_path().value();
-  if constexpr (std::is_same_v<TargetEngine, LLMEngine>) {
-    if (!engine_->init_model(master_status, prepare_model)) {
-      return false;
-    }
-  } else {
-    if (!engine_->init_model(master_status)) {
-      return false;
-    }
+  if (!engine_->init_model(master_status, prepare_target)) {
+    return false;
   }
 
   model_args_ = engine_->model_args();
-  runtime::Options draft_options = engine_->options();
-  draft_options.model_path(draft_model_path)
-      .backend(/*value=*/"llm")
-      .cache_namespace(/*cache_namespace=*/CacheNamespace::SPEC_DRAFT);
+  const runtime::Options draft_options = engine_->options().for_draft();
   auto draft_loader = ModelLoader::create(
       draft_options.model_path(),
       draft_options.backend(),
@@ -83,14 +59,14 @@ bool SpeculativeEngineBase<TargetEngine>::init(
   draft_options.validate(draft_model_args.model_type());
   const torch::ScalarType draft_dtype = util::parse_dtype(
       draft_model_args.dtype(), draft_options.devices().front());
-  if (prepare_model && !prepare_model(*draft_loader,
+  if (prepare_draft && !prepare_draft(*draft_loader,
                                       draft_model_args.n_layers(),
                                       engine_->dp_size_,
                                       engine_->dp_local_tp_size_,
                                       /*master_status=*/MasterStatus::WAKEUP)) {
     return false;
   }
-  if (!distributed_worker_manager_->init_model(
+  if (!get_distributed_worker_manager()->init_model(
           draft_options.model_path(),
           draft_options.random_seed(),
           /*master_status=*/MasterStatus::WAKEUP)) {
@@ -112,13 +88,7 @@ bool SpeculativeEngineBase<TargetEngine>::init(
                  draft_model_args.max_position_embeddings());
   }
 
-  engine_->eplb_controller_ =
-      EplbController::create(engine_->model_args(),
-                             static_cast<int32_t>(engine_->worker_clients_num_),
-                             engine_->options_.ep_size(),
-                             engine_->options_.eplb_controller_config());
-  engine_->forward_input_factory_->set_eplb_controller(
-      engine_->eplb_controller_.get());
+  engine_->initialize_eplb();
   const KVCapacityPlanner draft_planner(draft_model_args,
                                         draft_options,
                                         draft_dtype,
@@ -128,8 +98,7 @@ bool SpeculativeEngineBase<TargetEngine>::init(
       draft_model_args, draft_planner, std::move(transfer_coordinator));
 }
 
-template <typename TargetEngine>
-bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache(
+bool SpeculativeEngine::allocate_kv_cache(
     const ModelArgs& draft_model_args,
     const KVCapacityPlanner& draft_planner,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
@@ -179,13 +148,11 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache(
 }
 
 // TODO: support dp batches later
-template <typename TargetEngine>
-ForwardOutput SpeculativeEngineBase<TargetEngine>::step(BatchGroup& batches) {
+ForwardOutput SpeculativeEngine::step(BatchGroup& batches) {
   return engine_->step(batches);
 }
 
-template <typename TargetEngine>
-int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
+int64_t SpeculativeEngine::calculate_kv_cache(
     const KVCacheCapacity& target_kv_cache_cap,
     const KVCacheCapacity& draft_kv_cache_cap) const {
   const int64_t block_size = target_kv_cache_cap.block_size();
@@ -227,14 +194,9 @@ int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
          full_attention_block_size_in_bytes;
 }
 
-template <typename TargetEngine>
-std::vector<RawForwardOutput>
-SpeculativeEngineBase<TargetEngine>::collect_step_outputs(
+std::vector<RawForwardOutput> SpeculativeEngine::collect_step_outputs(
     const BatchGroup& batch) {
   return engine_->collect_step_outputs(batch);
 }
-
-template class SpeculativeEngineBase<LLMEngine>;
-template class SpeculativeEngineBase<VLMEngine>;
 
 }  // namespace xllm

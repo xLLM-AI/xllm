@@ -262,6 +262,11 @@ class DFlashInputTestWorker final : public DFlashWorkerImpl {
         nullptr);
   }
 
+  const runtime::Options& target_options() const { return impl_->options(); }
+  const runtime::Options& draft_options() const {
+    return draft_impl_->options();
+  }
+
   void prepare_dummy(ForwardInput& input) {
     ::xllm::prepare_dummy_input(input, *impl_);
   }
@@ -280,6 +285,7 @@ TEST(DFlashInputTest, DraftPositionsFollowTargetAxesRegardlessOfTransport) {
   runtime::Options options;
   options.backend(/*value=*/"vlm")
       .model_impl(/*value=*/"python")
+      .draft_model_path(/*value=*/"draft")
       .speculative_algorithm(/*value=*/"DFlash2")
       .num_speculative_tokens(/*value=*/7)
       .block_size(/*value=*/128);
@@ -307,6 +313,7 @@ TEST(DFlashInputTest, ReorderedBatchAdvancesOnlyTheContinuingRequest) {
   runtime::Options options;
   options.backend("llm")
       .model_impl("python")
+      .draft_model_path(/*value=*/"draft")
       .speculative_algorithm("DFlash")
       .num_speculative_tokens(3)
       .enable_schedule_overlap(true);
@@ -348,6 +355,8 @@ TEST(DFlashInputPaddingTest,
     runtime::Options options;
     options.backend(backend)
         .model_impl("python")
+        .model_path(/*value=*/"target")
+        .draft_model_path(/*value=*/"draft")
         .speculative_algorithm(algorithm)
         .num_speculative_tokens(7)
         .block_size(128);
@@ -356,6 +365,15 @@ TEST(DFlashInputPaddingTest,
         device,
         options,
         is_multimodal ? WorkerType::VLM : WorkerType::LLM);
+    EXPECT_EQ(worker.target_options().backend(), backend);
+    EXPECT_EQ(worker.target_options().model_path(), "target");
+    EXPECT_EQ(worker.target_options().cache_namespace(), CacheNamespace::MAIN);
+    EXPECT_EQ(worker.draft_options().backend(), "llm");
+    EXPECT_EQ(worker.draft_options().model_path(), "draft");
+    EXPECT_EQ(worker.draft_options().cache_namespace(),
+              CacheNamespace::SPEC_DRAFT);
+    EXPECT_FALSE(worker.draft_options().enable_schedule_overlap());
+    EXPECT_FALSE(worker.draft_options().enable_torch_compile());
     ModelArgs args;
     args.layer_types({"linear_attention", "full_attention"});
     worker.set_hybrid_target_context(
