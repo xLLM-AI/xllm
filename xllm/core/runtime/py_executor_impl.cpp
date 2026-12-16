@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/encoder_cache/encoder_cache.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/model/mtp_topk_state.h"
 #include "core/framework/multimodal/mm_batch_data.h"
 #include "core/framework/multimodal/mm_data.h"
@@ -256,14 +257,21 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
       !options.is_draft_engine();
   executor_config["mm_encoder_graph_capture_shapes"] =
       options.mm_encoder_graph_capture_shapes();
-  py_executor_ = executor_module.attr("ModelExecutor")(
-      py_causal_lm_->python_model(),
-      executor_config,
-      parallel_config,
-      SpeculativeConfig::num_decode_tokens_per_req(
-          options.num_speculative_tokens(),
-          options.speculative_algorithm(),
-          options.is_draft_engine()));
+  const int32_t decode_width = SpeculativeConfig::num_decode_tokens_per_req(
+      options.num_speculative_tokens(),
+      options.speculative_algorithm(),
+      options.is_draft_engine());
+  // The V4.1 draft reads per-request lengths directly from its SWA table.
+  skip_decode_kv_cumsum_ =
+      Platform::is_npu() && options.enable_graph() &&
+      options.is_draft_engine() && decode_width > 1 &&
+      args.model_type() == kDeepseekV41DSparkModelType &&
+      SpeculativeConfig::is_dspark_algorithm(options.speculative_algorithm());
+  py_executor_ =
+      executor_module.attr("ModelExecutor")(py_causal_lm_->python_model(),
+                                            executor_config,
+                                            parallel_config,
+                                            decode_width);
   requires_input_batch_metadata_ =
       py_executor_.attr("requires_input_batch_metadata").cast<bool>();
   prepares_graph_input_ =
@@ -318,7 +326,9 @@ std::shared_ptr<layer::AttentionMetadata> PyExecutorImpl::resolve_attn_metadata(
   std::shared_ptr<layer::AttentionMetadata> metadata = params.attn_metadata;
   if (!metadata) {
     const layer::AttentionMetadataBuildOptions build_options{
-        .materialize_fia_attn_mask_ = false};
+        .materialize_fia_attn_mask_ = false,
+        .skip_cu_seq_lens = skip_decode_kv_cumsum_ &&
+                            params.meta.batch_forward_type.is_decode()};
     metadata = std::make_shared<layer::AttentionMetadata>(
         layer::AttentionMetadataBuilder::build(params,
                                                enable_mla_,
