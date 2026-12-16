@@ -116,15 +116,6 @@ struct has_requires_graph_forward_metadata<
     : std::true_type {};
 
 template <typename T, typename = void>
-struct has_supports_eplb : std::false_type {};
-
-template <typename T>
-struct has_supports_eplb<
-    T,
-    std::void_t<decltype(std::declval<const T&>()->supports_eplb())>>
-    : std::true_type {};
-
-template <typename T, typename = void>
 struct has_last_prepare_expert_weight_ok : std::false_type {};
 
 template <typename T>

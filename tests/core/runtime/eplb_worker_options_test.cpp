@@ -44,8 +44,9 @@ namespace {
 
 class EplbLoadTestModel final : public CausalLM {
  public:
-  explicit EplbLoadTestModel(const ModelContext& context)
-      : options_(context.get_tensor_options()) {}
+  explicit EplbLoadTestModel(const ModelContext& context,
+                             bool supports_eplb = true)
+      : options_(context.get_tensor_options()), supports_eplb_(supports_eplb) {}
 
   ModelOutput forward(const torch::Tensor& tokens,
                       const torch::Tensor& /*positions*/,
@@ -69,7 +70,7 @@ class EplbLoadTestModel final : public CausalLM {
 
   const torch::TensorOptions& options() const override { return options_; }
 
-  bool supports_eplb() const override { return true; }
+  bool supports_eplb() const override { return supports_eplb_; }
 
   void prepare_expert_weight(
       int32_t /*layer_id*/,
@@ -89,6 +90,7 @@ class EplbLoadTestModel final : public CausalLM {
 
  private:
   torch::TensorOptions options_;
+  bool supports_eplb_;
 };
 
 template <typename Worker>
@@ -404,48 +406,32 @@ class EplbWorkerInitializationTest : public EplbWorkerOptionsTest {};
 using EplbWorkers = testing::Types<LLMWorkerImpl, VLMWorkerImpl>;
 TYPED_TEST_SUITE(EplbWorkerInitializationTest, EplbWorkers);
 
-#if defined(USE_NPU)
 TYPED_TEST(EplbWorkerInitializationTest,
-           NativeModelsMustOptInToExpertMigration) {
+           RejectsPythonTargetWithoutExpertMigration) {
   if (Platform::device_count() < 1) {
     GTEST_SKIP() << "An accelerator is required for worker initialization.";
   }
   GTEST_FLAG_SET(death_test_style, "threadsafe");
+  using Worker = EplbInitWorkerBase<TypeParam>;
+  ASSERT_TRUE(ModelRegistry::register_causallm_factory(
+      Worker::kModelType, "python", [](const ModelContext& context) {
+        return std::make_unique<EplbLoadTestModel>(context,
+                                                   /*supports_eplb=*/false);
+      }));
+
   const torch::Device device(Platform::type_torch(), /*index=*/0);
-  ProcessGroup group(/*rank=*/0, /*world_size=*/1, device);
-  ParallelArgs parallel_args(/*rank=*/0, /*world_size=*/1, &group);
-  parallel_args.tp_group_ = &group;
+  const ParallelArgs parallel_args(/*rank=*/0,
+                                   /*world_size=*/1,
+                                   /*process_group=*/nullptr);
   runtime::Options options;
   options.backend(std::is_same_v<TypeParam, LLMWorkerImpl> ? "llm" : "vlm")
-      .model_impl("native")
+      .model_impl("python")
       .eplb_worker_config(EplbWorkerConfig{.enabled = true});
-
-  // Exercise the registered native wrappers without allocating decoder layers.
-  auto initialize = [&](const std::string& model_type) {
-    ModelArgs args;
-    args.model_type(model_type)
-        .n_layers(0)
-        .hidden_size(128)
-        .vocab_size(256)
-        .n_heads(1)
-        .head_dim(128)
-        .hc_mult(4)
-        .n_routed_experts(4);
-    ModelContext context(
-        parallel_args,
-        args,
-        QuantArgs{},
-        torch::TensorOptions().dtype(torch::kBFloat16).device(device));
-    context.set_model_impl("native");
-    EplbInitWorkerBase<TypeParam> worker(parallel_args, device, options);
-    ASSERT_TRUE(worker.init_model(context));
-    EXPECT_TRUE(worker.has_eplb_executor());
-  };
-  EXPECT_DEATH(initialize("qwen3"),
-               "does not support EPLB expert weight migration: qwen3");
-  initialize("deepseek_v4");
+  Worker worker(parallel_args, device, options);
+  auto context = worker.make_context();
+  EXPECT_DEATH(worker.init_model(context),
+               "does not support EPLB expert weight migration");
 }
-#endif
 
 TYPED_TEST(EplbWorkerInitializationTest,
            LoadsFollowInjectedConfigAndExecutorBelongsToTarget) {

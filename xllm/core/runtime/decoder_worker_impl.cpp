@@ -29,25 +29,11 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/sampling/sampler.h"
 #include "core/kv_cache/transfer/kv_transfer_completion.h"
-#if defined(USE_CUDA) || defined(USE_MUSA)
-#include "core/layers/cuda/flashinfer_workspace.h"
-#endif
 #include "core/runtime/executor.h"
-#include "core/util/env_var.h"
 #include "core/util/timer.h"
 
 namespace xllm {
 namespace {
-
-#if defined(USE_CUDA) || defined(USE_MUSA)
-void initialize_flashinfer_workspace(const torch::Device& device) {
-  auto& workspace = layer::flashinfer::FlashinferWorkspace::get_instance();
-  const auto buffer = workspace.get_int_workspace_buffer();
-  if (!buffer.defined() || buffer.device() != device) {
-    workspace.initialize(device);
-  }
-}
-#endif
 
 void wait_input_ready_events(const ForwardInput& input, const Stream& stream) {
   CHECK(stream.wait_event(input.runtime.metadata_ready_event))
@@ -85,47 +71,19 @@ SampleOutput sample_decoder_tokens(torch::Tensor& logits,
 
 }  // namespace
 
-DecoderWorkerImpl::DecoderWorkerImpl(const ParallelArgs& parallel_args,
-                                     const torch::Device& device,
-                                     const runtime::Options& options,
-                                     bool is_input_release_deferred)
-    : WorkerImpl(parallel_args, device, options, is_input_release_deferred) {
-#if defined(USE_CUDA) || defined(USE_MUSA)
-  // Python owns its workspace and TVM-FFI registration.
-  if (!ModelConfig::is_python_model_impl(options_.model_impl())) {
-    threadpool_.schedule(
-        [device]() { initialize_flashinfer_workspace(device); });
-  }
-#endif
-}
-
 bool DecoderWorkerImpl::init_decoder(
     ModelContext& context,
     std::unique_ptr<CausalLM> (*create_model)(const ModelContext&)) {
   CHECK(model_ == nullptr) << "Model is already initialized.";
-#if defined(USE_MUSA)
-  static const bool use_pool_compute_stream = util::get_bool_env(
-      "XLLM_MUSA_POOL_COMPUTE_STREAM", /*default_value=*/true);
-  const bool is_qwen3 = context.get_model_args().model_type() == "qwen3";
-  if (use_pool_compute_stream && !is_qwen3) {
-    compute_stream_ = device_.get_stream_from_pool();
-  } else if (use_pool_compute_stream) {
-    LOG(WARNING) << "MUSA pool compute streams are not validated for Qwen3 "
-                    "attention; using the default compute stream.";
-  }
-#endif
-
-#if defined(USE_CUDA) || defined(USE_MUSA)
-  // FlashInfer is thread-local. A speculative worker constructs target and
-  // draft layers on its own thread, outside the leaf worker's pool.
-  if (!ModelConfig::is_python_model_impl(context.get_model_impl())) {
-    initialize_flashinfer_workspace(device_);
-  }
-#endif
-
   model_ = create_model(context);
   CHECK(model_ != nullptr) << "Failed to create model.";
-  if (options_.eplb_worker_config().enabled && !options_.is_draft_engine()) {
+  // Only the Python target migrates experts. Keep the existing VLM check
+  // for other implementations without changing legacy LLM initialization.
+  const bool check_migration =
+      ModelConfig::is_python_model_impl(context.get_model_impl())
+          ? !options_.is_draft_engine()
+          : options_.backend() == "vlm";
+  if (options_.eplb_worker_config().enabled && check_migration) {
     CHECK(model_->supports_eplb())
         << "Model does not support EPLB expert weight migration: "
         << context.get_model_args().model_type();

@@ -25,10 +25,7 @@ namespace xllm {
 
 class DecoderWorkerImpl : public WorkerImpl {
  public:
-  DecoderWorkerImpl(const ParallelArgs& parallel_args,
-                    const torch::Device& device,
-                    const runtime::Options& options,
-                    bool is_input_release_deferred = false);
+  using WorkerImpl::WorkerImpl;
 
   std::optional<ForwardOutput> step(const ForwardInput& input) override;
 
