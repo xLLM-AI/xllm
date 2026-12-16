@@ -480,10 +480,6 @@ def _supports_fused_block(device: torch.device) -> bool:
     return "ascend" in backends
 
 
-# One set of exact per-layer modulations for a single denoising step.
-AdaLNStep = dict[int, tuple[torch.Tensor, ...]]
-
-
 def batch_block_adaln(
     blocks: Sequence[nn.Module], temb: torch.Tensor, tp: TensorParallel
 ) -> tuple[tuple[torch.Tensor, ...], ...]:
@@ -825,7 +821,6 @@ class MiniMaxH3Denoiser(nn.Module):
         timestep_indices: torch.Tensor,
         conditioning: PackedConditioning,
         *,
-        adaln_step: AdaLNStep | None = None,
         rainfusion: "MinimaxH3RainfusionRequest | None" = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         model = self.model
@@ -842,14 +837,11 @@ class MiniMaxH3Denoiser(nn.Module):
             fuse_block=self._fuse_block,
         )
         if self.cache_stack is not None:
-            hidden = self.cache_stack(hidden, adaln_step=adaln_step, rainfusion=rainfusion, **block_kwargs)
+            hidden = self.cache_stack(hidden, rainfusion=rainfusion, **block_kwargs)
         else:
-            adaln_params = adaln_step
-            if self._tp.size > 1 and not torch.compiler.is_compiling():
-                if adaln_step is None:
-                    adaln_params = self._batch_block_adaln(temb)
-                elif not adaln_step:
-                    adaln_step.update(enumerate(self._batch_block_adaln(temb)))
+            adaln_params = (
+                self._batch_block_adaln(temb) if self._tp.size > 1 and not torch.compiler.is_compiling() else None
+            )
             for layer_index, block in enumerate(model.transformer_blocks):
                 hidden = _forward_block(
                     block,

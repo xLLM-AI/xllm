@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
-from xllm.python.dit.models.transformers.minimax_h3 import AdaLNStep, _forward_block, _LaserAttention, batch_block_adaln
+from xllm.python.dit.models.transformers.minimax_h3 import _forward_block, _LaserAttention, batch_block_adaln
 from xllm.python.dit.parallel import SequenceParallel, TensorParallel
 
 if TYPE_CHECKING:
@@ -77,16 +77,14 @@ class MiniMaxH3CacheStack(nn.Module):
         if fn < end:
             self._groups[fn] = (tuple(range(fn, end)), self._layers[fn:end])
 
-    def forward(
-        self, hidden_states: torch.Tensor, *, temb: torch.Tensor, adaln_step: AdaLNStep | None = None, **kwargs: object
-    ) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, *, temb: torch.Tensor, **kwargs: object) -> torch.Tensor:
         tp = self._tp
         if tp is not None and tp.size > 1:
-            # A Cache-DiT hit never requests layer Fn. Populate that group only on a full step.
-            params = adaln_step if adaln_step is not None else {}
+            # Keep projections local to this step. A cache hit never requests layer Fn.
+            params: dict[int, tuple[torch.Tensor, ...]] = {}
 
             def get_adaln(index: int) -> tuple[torch.Tensor, ...]:
-                if index not in params and index in self._groups:
+                if index in self._groups:
                     indices, layers = self._groups[index]
                     params.update(zip(indices, batch_block_adaln(layers, temb, tp), strict=True))
                 return params[index]

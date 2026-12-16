@@ -28,7 +28,6 @@ from xllm.python.dit import ComponentLoad
 from xllm.python.dit.models.transformers.minimax_h3 import AUDIO_CHANNELS as _AUDIO_CHANNELS
 from xllm.python.dit.models.transformers.minimax_h3 import (
     ROPE_FRAME_SCALE,
-    AdaLNStep,
     MiniMaxH3Denoiser,
     MiniMaxH3SequenceParallel,
     PackedConditioning,
@@ -263,7 +262,6 @@ class MiniMaxH3Pipeline:
         component_quantization: Mapping[str, tuple[str, Mapping[str, str]]] | None = None,
         vae_decoder_partition: bool = False,
         video_vae_fp16: bool = False,
-        adaln_cache_steps: int = 50,
         vae_barrier: Callable[[], None] | None = None,
         sp_exchange_async: Callable[[torch.Tensor, bool], Callable[[], torch.Tensor]] | None = None,
         prepare_keyframe_image: Callable[[torch.Tensor, int, int, bool], torch.Tensor] | None = None,
@@ -287,9 +285,6 @@ class MiniMaxH3Pipeline:
         self._device = torch.device(device)
         self._laser_attention_enabled = laser_attention_enabled
         self._video_vae_fp16 = video_vae_fp16
-        self._adaln_cache_steps = adaln_cache_steps if tp_size > 1 else 0
-        self._adaln_key: tuple[object, ...] | None = None
-        self._adaln_table: list[AdaLNStep] = []
         self._is_driver = is_driver
         self._task_type = task_type
         self._transformer_component = "transformer_ref" if task_type == "ref2va" else "transformer"
@@ -345,8 +340,6 @@ class MiniMaxH3Pipeline:
 
     def load_component(self, name: str, path: str, shards: Sequence[StateDictShard]) -> None:
         if name == self._transformer_component:
-            self._adaln_key = None
-            self._adaln_table.clear()
             self._denoiser = MiniMaxH3Denoiser(
                 path,
                 shards,
@@ -681,30 +674,6 @@ class MiniMaxH3Pipeline:
         finally:
             self._denoiser.cache_stack = None
 
-    def _adaln_for_schedule(
-        self, steps: int, layout: PackedLayout, cache_parameters: Mapping[str, Any] | None
-    ) -> list[AdaLNStep] | None:
-        if steps != self._adaln_cache_steps or torch.compiler.is_compiling():
-            return None
-        # The model, dtype and TP group are fixed for this pipeline. The shifts
-        # and media row kinds determine all timestep values in build_step_layouts.
-        # Group boundaries matter because a cache hit can leave the middle empty.
-        key = (
-            self._scheduler_shifts["scheduler"],
-            self._scheduler_shifts["audio_scheduler"],
-            _KEYFRAME_NOISE_AUG,
-            layout.timestep_indices is None,
-            bool(layout.num_condition_video_rows),
-            bool(layout.num_condition_audio_rows),
-            (cache_parameters["Fn_compute_blocks"], cache_parameters["Bn_compute_blocks"])
-            if cache_parameters
-            else None,
-        )
-        if key != self._adaln_key:
-            self._adaln_key = key
-            self._adaln_table = [{} for _ in range(steps)]
-        return self._adaln_table
-
     def _denoise(
         self,
         video: torch.Tensor,
@@ -721,7 +690,6 @@ class MiniMaxH3Pipeline:
         layout = conditioning.layout
         time_inputs = build_step_layouts(layout, video_scheduler.timesteps, step_layouts, _KEYFRAME_NOISE_AUG)
         ref2va = self._task_type == "ref2va"
-        adaln_table = self._adaln_for_schedule(len(time_inputs), layout, cache_parameters)
         with self._cache_request(cache_parameters, len(time_inputs)):
             for step, (times, timestep_indices) in enumerate(time_inputs):
                 if controlled and self._step_cancelled(progress, step, len(time_inputs)):
@@ -737,7 +705,6 @@ class MiniMaxH3Pipeline:
                     times,
                     timestep_indices,
                     conditioning,
-                    adaln_step=adaln_table[step] if adaln_table is not None else None,
                     rainfusion=step_rainfusion,
                 )
                 video = _step_generated_rows(

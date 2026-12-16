@@ -46,16 +46,12 @@ hf download MiniMaxAI/MiniMax-H3 \
 
 ## Text conditioning
 
-For raw prompts, run the Python video gateway with `xllm video`. It loads the
+For raw prompts, add `--video-api-port=8010` to `xllm serve` below. It loads the
 matching Qwen3-VL encoder on CPU by default. Use `--encoder-device` to select a
 separate device. Install `aiohttp` and `pydantic>=2` in the H3 environment.
 
 ```bash
-xllm video --model "$MODEL_PATH" --port 8001
-```
-
-```bash
-curl http://127.0.0.1:8001/v1/videos -H 'Content-Type: application/json' \
+curl http://127.0.0.1:8010/v1/videos -H 'Content-Type: application/json' \
   -d '{"prompt":"Three cats walk along a beach"}'
 ```
 
@@ -70,10 +66,11 @@ The gateway defaults to 1,032,192 pixels per frame (`--max-image-area`) and
 1024 MiB for stored and incoming MP4s (`--result-cache-mib`). It evicts the oldest
 finished jobs first and fails a generation if active jobs need more than the budget.
 
-For step progress and cancellation, share a writable `XLLM_VIDEO_JOB_DIR` between
-the driver and local gateway or control service. This adds one collective per step.
-Across hosts run `xllm video-control --host 0.0.0.0 --cert-file "$CERT" --key-file "$KEY"`
-on each backend and set gateway `--control-port 8002`. Both services need the same
+`xllm serve` manages local progress and cancellation automatically. Controlled jobs
+add one collective per step. For remote replicas, add `--video-control-port 8011`
+and `--video-control-cert "$CERT" --video-control-key "$KEY"` to the remote
+`xllm serve` command with a reachable `--host`. Add `--control-port 8011` on
+the gateway host. Both services need the same
 `XLLM_VIDEO_CONTROL_TOKEN` (at least 32 characters). WSS verifies the backend hostname
 and certificate chain. For a private CA set `SSL_CERT_FILE` before starting the gateway.
 
@@ -381,9 +378,6 @@ Check `MINIMAX_H3_RF_ADMISSION` in the service logs for the selected path and
 any reason for dense attention. [Cache-DiT](#python-eager-cache-dit) is optional.
 
 ## Python eager Cache-DiT
-
-For Python TP, one exact AdaLN table per rank is retained by default for reuse
-across 50-step requests. Set `--dit_minimax_h3_adaln_cache_steps=0` to disable it.
 
 With TP greater than one and Cache-DiT disabled, the resident Python eager
 pipeline computes each block's local AdaLN projection and gathers them together

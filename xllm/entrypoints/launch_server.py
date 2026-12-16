@@ -22,6 +22,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -36,7 +37,7 @@ from xllm._npu_runtime import configure_npu_runtime
 
 @dataclass
 class ServerProcess:
-    rank: int
+    rank: int | str
     process: subprocess.Popen
     log_file: TextIO | None
 
@@ -201,7 +202,105 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print the commands that would be launched and exit.",
     )
+    video = parser.add_argument_group("MiniMax-H3 asynchronous video jobs")
+    video.add_argument("--video-api-port", type=int, help="Serve /v1/videos alongside the rank-zero DiT server")
+    video.add_argument("--video-control-port", type=int, help="Serve TLS progress updates for remote gateways")
+    video.add_argument("--video-control-cert", help="PEM certificate chain for remote progress")
+    video.add_argument("--video-control-key", help="PEM key for remote progress")
+    video.add_argument("--control-port", type=int, help="Connect to remote replicas on this control port")
+    video.add_argument("--encoder-device", help="Text encoder device (default: cpu)")
+    video.add_argument("--conditioning-cache-mib", type=int, help="BF16 embedding budget in MiB (0 disables reuse)")
+    video.add_argument("--fl2va-url", action="append", help="Additional FL2VA generation endpoint")
+    video.add_argument("--ref2va-url", action="append", help="Additional Ref2VA generation endpoint")
+    video.add_argument("--max-image-area", type=int)
+    video.add_argument("--result-cache-mib", type=int)
+    video.add_argument("--max-jobs", type=int)
+    video.add_argument("--result-ttl", type=int)
     return parser
+
+
+def _video_commands(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    extra_args: Sequence[str],
+    config: dict[str, object],
+    targets: list[tuple[int, int]],
+) -> dict[str, list[str]]:
+    options = (
+        "control_port",
+        "encoder_device",
+        "conditioning_cache_mib",
+        "fl2va_url",
+        "ref2va_url",
+        "max_image_area",
+        "result_cache_mib",
+        "max_jobs",
+        "result_ttl",
+    )
+    if args.video_api_port is None and any(getattr(args, name) is not None for name in options):
+        parser.error("video job options require --video-api-port")
+    tls = (args.video_control_port, args.video_control_cert, args.video_control_key)
+    if any(item is not None for item in tls) and not all(tls):
+        parser.error("--video-control-port, --video-control-cert and --video-control-key must be set together")
+    if args.video_api_port is None and args.video_control_port is None:
+        return {}
+    if targets[0][0] != 0:
+        return {}
+    used = {port for _, port in targets}
+    for port in (args.video_api_port, args.video_control_port):
+        if port is not None:
+            if not 1 <= port <= 65535 or port in used:
+                parser.error("video listeners require distinct ports outside the rank port range")
+            used.add(port)
+    if args.video_control_port is not None or args.control_port is not None:
+        if len(os.getenv("XLLM_VIDEO_CONTROL_TOKEN", "")) < 32:
+            parser.error("remote progress requires XLLM_VIDEO_CONTROL_TOKEN with at least 32 characters")
+
+    # Read shared settings without consuming the native server's arguments.
+    native = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    for name in ("model", "model_id", "host", "backend", "dit_h3_task_type"):
+        native.add_argument(f"--{name}")
+    flags, _ = native.parse_known_args(extra_args)
+    settings = vars(flags) | config
+    model = settings["model"]
+    if not model or settings["backend"] not in (None, "", "dit"):
+        parser.error("video services require a MiniMax-H3 DiT model")
+    host = settings["host"] or "127.0.0.1"
+    services = {}
+    if args.video_control_port is not None:
+        services["video_control"] = [
+            sys.executable,
+            "-m",
+            "xllm.entrypoints.video_control",
+            f"--host={host}",
+            f"--port={args.video_control_port}",
+            f"--cert-file={args.video_control_cert}",
+            f"--key-file={args.video_control_key}",
+        ]
+    if args.video_api_port is None:
+        return services
+    address = "127.0.0.1" if host == "0.0.0.0" else host
+    local_url = f"http://{address}:{args.start_port}/v1/video/generation"
+    partition = settings["dit_h3_task_type"] or "fl2va"
+    model_id = settings["model_id"] or os.path.basename(os.path.normpath(model))
+    command = [
+        sys.executable,
+        "-m",
+        "xllm.entrypoints.video_server",
+        f"--model={model}",
+        f"--model-id={model_id}",
+        f"--host={host}",
+        f"--port={args.video_api_port}",
+        f"--{partition}-url={local_url}",
+        f"--local-url={local_url}",
+    ]
+    for name in options:
+        value = getattr(args, name)
+        if value is not None:
+            for item in value if isinstance(value, list) else [value]:
+                command.append(f"--{name.replace('_', '-')}={item}")
+    services["video_api"] = command
+    return services
 
 
 def _load_config_json(
@@ -366,7 +465,7 @@ def _build_command(
     return command
 
 
-def _open_log_file(log_dir: str | None, rank: int) -> TextIO | None:
+def _open_log_file(log_dir: str | None, rank: int | str) -> TextIO | None:
     if log_dir is None:
         return None
     os.makedirs(log_dir, exist_ok=True)
@@ -374,8 +473,9 @@ def _open_log_file(log_dir: str | None, rank: int) -> TextIO | None:
     return open(log_path, "w", encoding="utf-8")
 
 
-def _start_process(command: Sequence[str], rank: int, log_dir: str | None) -> ServerProcess:
-    configure_npu_runtime(command[0])
+def _start_process(command: Sequence[str], rank: int | str, log_dir: str | None) -> ServerProcess:
+    if isinstance(rank, int):
+        configure_npu_runtime(command[0])
     log_file = _open_log_file(log_dir, rank)
     try:
         process = subprocess.Popen(
@@ -541,9 +641,12 @@ def launch_server(argv: Sequence[str] | None = None) -> int:
 
     targets = _resolve_launch_targets(parser, args)
     commands = [_build_command(binary_path, args, rank, port, extra_args) for rank, port in targets]
+    services = _video_commands(parser, args, extra_args, config_json or {}, targets)
 
     for (rank, port), command in zip(targets, commands):
         logger.info("rank %s (port %s): %s", rank, port, _format_command(command))
+    for name, command in services.items():
+        logger.info("%s: %s", name, _format_command(command))
 
     if args.dry_run:
         return 0
@@ -551,7 +654,11 @@ def launch_server(argv: Sequence[str] | None = None) -> int:
     _install_signal_handlers()
     processes: list[ServerProcess] = []
     readiness_stop_event: threading.Event | None = None
+    job_dir = None
     try:
+        if services and "XLLM_VIDEO_JOB_DIR" not in os.environ:
+            job_dir = tempfile.TemporaryDirectory(prefix="xllm-video-")
+            os.environ["XLLM_VIDEO_JOB_DIR"] = job_dir.name
         for (rank, _port), command in zip(targets, commands):
             processes.append(_start_process(command, rank, args.log_dir))
             if args.log_dir is not None:
@@ -560,6 +667,8 @@ def launch_server(argv: Sequence[str] | None = None) -> int:
                     rank,
                     os.path.join(args.log_dir, f"node_{rank}.log"),
                 )
+        for name, command in services.items():
+            processes.append(_start_process(command, name, args.log_dir))
         # Only rank 0 (the master node) serves the HTTP API, so probe its port
         # for readiness when this machine hosts it.
         rank_0_port = next((port for rank, port in targets if rank == 0), None)
@@ -573,6 +682,9 @@ def launch_server(argv: Sequence[str] | None = None) -> int:
         if readiness_stop_event is not None:
             readiness_stop_event.set()
         _close_logs(processes)
+        if job_dir is not None:
+            os.environ.pop("XLLM_VIDEO_JOB_DIR", None)
+            job_dir.cleanup()
 
 
 def _exec_binary(argv: Sequence[str]) -> NoReturn:
@@ -594,18 +706,6 @@ def _exec_binary(argv: Sequence[str]) -> NoReturn:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = list(sys.argv[1:] if argv is None else argv)
-
-    if args and args[0] == "video":
-        from xllm.entrypoints.video_server import main as serve_video
-
-        serve_video(args[1:])
-        return
-
-    if args and args[0] == "video-control":
-        from xllm.entrypoints.video_control import main as serve_video_control
-
-        serve_video_control(args[1:])
-        return
 
     if args and args[0] == "serve":
         raise SystemExit(launch_server(args[1:]))
