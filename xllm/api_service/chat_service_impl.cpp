@@ -252,6 +252,9 @@ void ChatServiceImpl::process_request_from_service(
                                x_request_id,
                                x_request_time,
                                has_tool_call_parser(master->options()));
+  if (master->options().tool_call_parser().value_or("") == "kimi_k3") {
+    request_params.skip_special_tokens = false;
+  }
   if (!rpc_request.has_routing() && master->options().uses_python_model()) {
     request_params.response_formatter = make_service_output_formatter(
         request_params,
@@ -294,6 +297,9 @@ void ChatServiceImpl::process_http(std::shared_ptr<ChatCall> call,
                        call->get_x_request_id(),
                        call->get_x_request_time(),
                        has_tool_call_parser(master.options()));
+  if (master.options().tool_call_parser().value_or("") == "kimi_k3") {
+    params.skip_special_tokens = false;
+  }
   auto callback = make_http_chat_callback(call, params, master.handle());
   // Keep the parser's protobuf tools. Only rendering needs the original
   // JSON key order and integer types lost in protobuf Struct.
@@ -344,6 +350,9 @@ void ChatServiceImpl::process_http(std::shared_ptr<MMChatCall> call,
                        call->get_x_request_id(),
                        call->get_x_request_time(),
                        has_tool_call_parser(master->options()));
+  if (master->options().tool_call_parser().value_or("") == "kimi_k3") {
+    params.skip_special_tokens = false;
+  }
   MMInput mm_input(call->take_request_payload());
   if (request.has_routing()) {
     params.decode_address = request.routing().decode_name();

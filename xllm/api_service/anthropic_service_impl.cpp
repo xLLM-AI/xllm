@@ -32,6 +32,7 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/master_manager.h"
+#include "core/framework/chat_template/thinking_mode_resolver.h"
 #include "core/framework/request/request_params.h"
 #include "core/util/scope_guard.h"
 #include "core/util/uuid.h"
@@ -97,7 +98,8 @@ void generate_chat_response(proto::ChatResponse& response,
     }
 
     // 2) handle tool call output
-    if (!tools.empty() && !tool_call_parser_format.empty() &&
+    if (api_service::should_run_tool_call_parser(tools,
+                                                 tool_call_parser_format) &&
         !cur_text.empty()) {
       auto* arena = response.GetArena();
       auto result =
@@ -589,7 +591,13 @@ void AnthropicServiceImpl::process_async_impl(
     return;
   }
   const bool force_reasoning =
-      rendered->generation_mode == ChatTemplateGenerationMode::REASONING;
+      reasoning_parser_format_ == "kimi_k3"
+          ? thinking_enabled(request_params.chat_template_kwargs,
+                             reasoning_parser_format_)
+          : rendered->generation_mode == ChatTemplateGenerationMode::REASONING;
+  if (tool_call_parser_format_ == "kimi_k3") {
+    request_params.skip_special_tokens = false;
+  }
   // vLLM disables reasoning extraction even when the model's template still
   // ends in <think>, as GLM-5.3's template does.
   const bool reasoning_disabled =

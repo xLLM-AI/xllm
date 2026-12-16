@@ -22,3 +22,5 @@ add_detector_test(deepseekv3_detector_test)
 add_detector_test(glm45_detector_test)
 add_detector_test(glm47_detector_test)
 add_detector_test(deepseekv32_detector_test)
+
+add_detector_test(kimi_k3_detector_test)
