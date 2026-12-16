@@ -374,9 +374,6 @@ any reason for dense attention. [Cache-DiT](#python-eager-cache-dit) is optional
 
 ## Python eager Cache-DiT
 
-For Python TP, `--dit_minimax_h3_adaln_cache_steps=50` retains one exact AdaLN
-table per rank for reuse across 50-step requests. The default is zero (off).
-
 With TP greater than one and Cache-DiT disabled, the resident Python eager
 pipeline computes each block's local AdaLN projection and gathers them together
 once per denoiser call. The FP32 SiLU and BF16 modulation order are preserved.
