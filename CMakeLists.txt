@@ -750,7 +750,7 @@ add_subdirectory(third_party)
 # shared dependencies. Python packaging consumes the actual CMake targets.
 set(MOONCAKE_RUNTIME_LIBRARIES "")
 foreach(runtime_target asio_shared mooncake_common transfer_engine mooncake_store
-                       ascend_transport ascend_allocator glog::glog ${GFLAGS_TARGET})
+                       ascend_transport ascend_allocator glog::glog gflags::gflags)
   if(TARGET ${runtime_target})
     get_target_property(runtime_type ${runtime_target} TYPE)
     if(runtime_type STREQUAL "SHARED_LIBRARY")
