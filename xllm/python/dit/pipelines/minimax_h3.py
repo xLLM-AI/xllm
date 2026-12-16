@@ -700,12 +700,7 @@ class MiniMaxH3Pipeline:
                     rainfusion if rainfusion is not None and rainfusion.policy.includes_step(step) else None
                 )
                 video_pred, audio_pred = self._denoiser(
-                    video,
-                    audio,
-                    times,
-                    timestep_indices,
-                    conditioning,
-                    rainfusion=step_rainfusion,
+                    video, audio, times, timestep_indices, conditioning, rainfusion=step_rainfusion
                 )
                 video = _step_generated_rows(
                     video_scheduler, video_t, video, video_pred, layout.num_condition_video_rows, ref2va
