@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <cmath>
 #include <cstdlib>
+#include <future>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -36,8 +37,11 @@ limitations under the License.
 #include "core/layers/cuda/flashinfer_workspace.h"
 #include "core/platform/device.h"
 #include "core/runtime/cuda_graph_executor_impl.h"
+#include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/options.h"
+#include "core/runtime/vlm_worker_impl.h"
 #include "layers/common/attention_metadata_builder.h"
+#include "models/model_registry.h"
 
 namespace xllm {
 namespace {
@@ -414,6 +418,78 @@ ModelParams make_multi_sequence_decode_params(const torch::Device& device) {
   p.attention.device.paged_kv_indices = torch::tensor({2, 4, 6}, iopt);
   p.attention.device.paged_kv_last_page_len = torch::tensor({1, 2}, iopt);
   return p.clone();
+}
+
+template <typename Worker>
+class WorkspaceTestWorker final : public Worker {
+ public:
+  using Worker::Worker;
+
+  torch::Tensor pool_workspace() {
+    std::promise<torch::Tensor> promise;
+    auto future = promise.get_future();
+    this->threadpool_.schedule([promise = std::move(promise)]() mutable {
+      promise.set_value(layer::flashinfer::FlashinferWorkspace::get_instance()
+                            .get_int_workspace_buffer());
+    });
+    return future.get();
+  }
+};
+
+TEST(CudaGraphExecutorTest, InitializesNativeDecoderWorkspacesOnBothThreads) {
+  if (!torch::cuda::is_available()) {
+    GTEST_SKIP() << "CUDA is not available at runtime.";
+  }
+  const torch::Device device = InitXllmCudaDeviceForTest(/*device_index=*/0);
+  static const bool registered = ModelRegistry::register_causallm_factory(
+      "workspace_test", "native", [](const ModelContext& context) {
+        const auto buffer =
+            layer::flashinfer::FlashinferWorkspace::get_instance()
+                .get_int_workspace_buffer();
+        EXPECT_TRUE(buffer.defined());
+        EXPECT_EQ(buffer.device(), context.get_tensor_options().device());
+        return std::make_unique<FakeAttnCausalLM>(
+            context.get_model_args(), context.get_tensor_options().device());
+      });
+  ASSERT_TRUE(registered);
+
+  // Start with fresh thread-local storage, as in synchronous target/draft
+  // setup.
+  auto check_workspace = [device]<typename Worker>(const std::string& backend,
+                                                   bool is_draft) {
+    const ParallelArgs parallel_args(
+        /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
+    runtime::Options options;
+    options.backend(backend).is_draft_engine(is_draft).model_impl("python");
+    WorkspaceTestWorker<Worker> python_worker(parallel_args, device, options);
+    EXPECT_FALSE(python_worker.pool_workspace().defined());
+
+    options.model_impl("native");
+    WorkspaceTestWorker<Worker> worker(parallel_args, device, options);
+    const auto pool_buffer = worker.pool_workspace();
+    ASSERT_TRUE(pool_buffer.defined());
+    EXPECT_EQ(pool_buffer.device(), device);
+    auto args = make_test_model_args();
+    args.model_type("workspace_test");
+    ModelContext context(parallel_args,
+                         args,
+                         QuantArgs{},
+                         torch::dtype(torch::kBFloat16).device(device));
+    context.set_model_impl("native");
+    ASSERT_TRUE(worker.init_model(context));
+    EXPECT_NE(pool_buffer.data_ptr(),
+              layer::flashinfer::FlashinferWorkspace::get_instance()
+                  .get_int_workspace_buffer()
+                  .data_ptr());
+  };
+  std::async(std::launch::async, [&] {
+    check_workspace.template operator()<VLMWorkerImpl>("vlm",
+                                                       /*is_draft=*/false);
+  }).get();
+  std::async(std::launch::async, [&] {
+    check_workspace.template operator()<LLMWorkerImpl>("llm",
+                                                       /*is_draft=*/true);
+  }).get();
 }
 
 TEST(CudaGraphExecutorTest, DecodeMetadataFastPathUpdatesPersistentBuffers) {

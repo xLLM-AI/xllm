@@ -404,6 +404,49 @@ class EplbWorkerInitializationTest : public EplbWorkerOptionsTest {};
 using EplbWorkers = testing::Types<LLMWorkerImpl, VLMWorkerImpl>;
 TYPED_TEST_SUITE(EplbWorkerInitializationTest, EplbWorkers);
 
+#if defined(USE_NPU)
+TYPED_TEST(EplbWorkerInitializationTest,
+           NativeModelsMustOptInToExpertMigration) {
+  if (Platform::device_count() < 1) {
+    GTEST_SKIP() << "An accelerator is required for worker initialization.";
+  }
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  const torch::Device device(Platform::type_torch(), /*index=*/0);
+  ProcessGroup group(/*rank=*/0, /*world_size=*/1, device);
+  ParallelArgs parallel_args(/*rank=*/0, /*world_size=*/1, &group);
+  parallel_args.tp_group_ = &group;
+  runtime::Options options;
+  options.backend(std::is_same_v<TypeParam, LLMWorkerImpl> ? "llm" : "vlm")
+      .model_impl("native")
+      .eplb_worker_config(EplbWorkerConfig{.enabled = true});
+
+  // Exercise the registered native wrappers without allocating decoder layers.
+  auto initialize = [&](const std::string& model_type) {
+    ModelArgs args;
+    args.model_type(model_type)
+        .n_layers(0)
+        .hidden_size(128)
+        .vocab_size(256)
+        .n_heads(1)
+        .head_dim(128)
+        .hc_mult(4)
+        .n_routed_experts(4);
+    ModelContext context(
+        parallel_args,
+        args,
+        QuantArgs{},
+        torch::TensorOptions().dtype(torch::kBFloat16).device(device));
+    context.set_model_impl("native");
+    EplbInitWorkerBase<TypeParam> worker(parallel_args, device, options);
+    ASSERT_TRUE(worker.init_model(context));
+    EXPECT_TRUE(worker.has_eplb_executor());
+  };
+  EXPECT_DEATH(initialize("qwen3"),
+               "does not support EPLB expert weight migration: qwen3");
+  initialize("deepseek_v4");
+}
+#endif
+
 TYPED_TEST(EplbWorkerInitializationTest,
            LoadsFollowInjectedConfigAndExecutorBelongsToTarget) {
   if (Platform::device_count() < 1) {
@@ -528,17 +571,15 @@ TYPED_TEST(EplbWorkerInitializationTest,
     EXPECT_EQ(worker.model().transfers, 1);
     EXPECT_EQ(worker.model().updates_at_forward, 0);
     EXPECT_EQ(worker.model().updates.load(), 1);
-    if constexpr (std::is_same_v<TypeParam, VLMWorkerImpl>) {
-      input = Input(/*is_multimodal=*/true);
-      output = execute();
-      ASSERT_TRUE(output.has_value());
-      ASSERT_TRUE(output->expert_load_data.defined());
-      EXPECT_EQ(
-          output->expert_load_data.count_nonzero().template item<int64_t>(), 0);
-      EXPECT_EQ(output->prepared_token, -1);
-      if (overlap) {
-        EXPECT_NE(output->ready_event, nullptr);
-      }
+    input = Input(/*is_multimodal=*/std::is_same_v<TypeParam, VLMWorkerImpl>);
+    output = execute();
+    ASSERT_TRUE(output.has_value());
+    ASSERT_TRUE(output->expert_load_data.defined());
+    EXPECT_EQ(output->expert_load_data.count_nonzero().template item<int64_t>(),
+              0);
+    EXPECT_EQ(output->prepared_token, -1);
+    if (overlap) {
+      EXPECT_NE(output->ready_event, nullptr);
     }
   }
 }
