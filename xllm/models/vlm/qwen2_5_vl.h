@@ -15,7 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include "core/framework/config/model_config.h"
 #include "core/framework/model/model_output.h"
 #include "core/framework/multimodal/mposition.h"
 #include "core/layers/common/lm_head.h"
@@ -463,7 +462,9 @@ class Qwen2_5_VLForConditionalGenerationImpl : public torch::nn::Module {
  public:
   Qwen2_5_VLForConditionalGenerationImpl(const ModelContext& context)
       : model_args_(context.get_model_args()),
-        options_(context.get_tensor_options()) {
+        options_(context.get_tensor_options()),
+        enable_return_mm_full_embeddings_(
+            context.enable_return_mm_full_embeddings()) {
     visual_ = register_module("visual", Qwen2_5_VisionTransformer(context));
 
     language_model_ =
@@ -582,9 +583,7 @@ class Qwen2_5_VLForConditionalGenerationImpl : public torch::nn::Module {
   torch::Tensor pooler(const torch::Tensor& hidden_states,
                        const torch::Tensor& seleted_idxes) {
     auto h = hidden_states;
-    // return full embeddings if set flag
-    if (::xllm::ModelConfig::get_instance()
-            .enable_return_mm_full_embeddings()) {
+    if (enable_return_mm_full_embeddings_) {
       return h;
     }
 
@@ -620,6 +619,7 @@ class Qwen2_5_VLForConditionalGenerationImpl : public torch::nn::Module {
  private:
   ModelArgs model_args_;
   torch::TensorOptions options_;
+  bool enable_return_mm_full_embeddings_;
 
   Qwen2_5_VisionTransformer visual_{nullptr};
   QWen2ForCausalLM language_model_{nullptr};

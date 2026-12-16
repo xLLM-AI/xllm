@@ -58,6 +58,10 @@ PYBIND11_MODULE(xllm_export, m) {
       .def_readwrite("enable_prefix_cache", &Options::enable_prefix_cache_)
       .def_readwrite("max_encoder_cache_size",
                      &Options::max_encoder_cache_size_)
+      .def_readwrite("enable_return_mm_full_embeddings",
+                     &Options::enable_return_mm_full_embeddings_)
+      .def_readwrite("enable_return_embedding_modality_tags",
+                     &Options::enable_return_embedding_modality_tags_)
       .def_readwrite("max_processor_cache_items",
                      &Options::max_processor_cache_items_)
       .def_readwrite("max_tokens_per_batch", &Options::max_tokens_per_batch_)

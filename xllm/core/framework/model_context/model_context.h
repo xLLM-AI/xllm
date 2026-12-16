@@ -123,6 +123,14 @@ class ModelContext {
     enable_attn_dp_weight_sharding_ = enabled;
   }
 
+  bool enable_return_mm_full_embeddings() const {
+    return enable_return_mm_full_embeddings_;
+  }
+
+  void set_enable_return_mm_full_embeddings(bool enabled) {
+    enable_return_mm_full_embeddings_ = enabled;
+  }
+
   const ModelBatchLimits& batch_limits() const { return batch_limits_; }
 
   ModelContext with_parallel_args(const ParallelArgs& parallel_args) const;
@@ -169,6 +177,7 @@ class ModelContext {
   bool enable_fia_decode_ = false;
   bool enable_dsa_multi_stream_ = false;
   bool enable_attn_dp_weight_sharding_ = false;
+  bool enable_return_mm_full_embeddings_ = false;
   ModelBatchLimits batch_limits_;
   QuantArgs quant_args_;
   ParallelArgs parallel_args_;

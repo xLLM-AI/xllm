@@ -77,6 +77,10 @@ class Options {
   // maximum encoder cache size in MB (0 disables encoder cache)
   PROPERTY(int64_t, max_encoder_cache_size) = 0;
 
+  PROPERTY(bool, enable_return_mm_full_embeddings) = false;
+
+  PROPERTY(bool, enable_return_embedding_modality_tags) = false;
+
   // maximum processor cache item count (default 256; 0 disables)
   PROPERTY(int64_t, max_processor_cache_items) = 256;
 

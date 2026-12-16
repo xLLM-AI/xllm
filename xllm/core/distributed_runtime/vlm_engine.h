@@ -85,6 +85,8 @@ class VLMEngine : public Engine {
       std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator,
       const VmmKVLayout* shared_vmm_layout = nullptr);
   void setup_workers(const runtime::Options& options);
+  void attach_embedding_output_metadata(const std::vector<Sequence*>& sequences,
+                                        RawForwardOutput& output) const;
   void process_group_test();
   bool profile_workers(bool is_start);
 

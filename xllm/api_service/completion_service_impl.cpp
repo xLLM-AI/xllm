@@ -39,6 +39,7 @@ limitations under the License.
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/master_manager.h"
 #include "core/distributed_runtime/xservice_client.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/request/request_output.h"
 #include "core/util/utils.h"
 

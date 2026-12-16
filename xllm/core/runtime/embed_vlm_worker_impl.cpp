@@ -88,8 +88,7 @@ std::optional<ForwardOutput> EmbedVLMWorkerImpl::step(
       input.sampling_params.is_embeddings()) {
     // split full embeddings and add them to mm_embeddings
     // so that the user could receive embeddings of images and texts
-    if (::xllm::ModelConfig::get_instance()
-            .enable_return_mm_full_embeddings()) {
+    if (options_.enable_return_mm_full_embeddings()) {
       const auto& q_seq_len_vec = input.input_params.attention.host.q_seq_lens;
       torch::Tensor embeddings = hidden_states;
       sample_output.mm_embeddings.reserve(q_seq_len_vec.size());
