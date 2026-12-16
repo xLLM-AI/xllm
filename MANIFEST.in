@@ -8,7 +8,7 @@ include .gitmodules
 recursive-include src *.*
 recursive-include xllm *.py
 recursive-include xllm-kernel *.py *.toml *.md *.cpp *.h
-recursive-include xllm-kernel/csrc/ascendc CMakeLists.txt *.cmake *.txt *.hpp *.inc
+recursive-include xllm-kernel/csrc/ascendc CMakeLists.txt *.asc *.cmake *.txt *.hpp *.inc
 recursive-include xllm-kernel/csrc/npu CMakeLists.txt *.cmake
 prune xllm-kernel/third_party/catlass
 recursive-include xllm-kernel/third_party/catlass/include *.h *.hpp
