@@ -51,7 +51,6 @@ limitations under the License.
 #include "core/layers/common/dsa_topk_share_plan.h"
 #include "core/platform/platform.h"
 #include "core/util/tensor_helper.h"
-#include "runtime/llm_worker_impl.h"
 #include "util/slice.h"
 #include "util/timer.h"
 #include "util/utils.h"
@@ -141,14 +140,11 @@ void set_decode_cache_slots(AttentionDeviceInput& attention,
 }  // namespace
 
 runtime::Options MTPWorkerImpl::draft_options(const runtime::Options& options) {
-  runtime::Options draft_options = options;
+  runtime::Options draft_options = options.for_draft();
   if (KVCacheConfig::get_instance().enable_vmm_kvcache()) {
     draft_options.model_id(options.model_id() + "::mtp_draft");
   }
-  draft_options.backend("llm")
-      .enable_schedule_overlap(false)
-      .is_draft_engine(true)
-      .enable_graph_aux_hidden_states(true);
+  draft_options.enable_graph_aux_hidden_states(/*value=*/true);
   return draft_options;
 }
 
@@ -676,18 +672,16 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
         host_attention.block_tables.defined() &&
         embedding.linear_state_ids.size() == 1 &&
         host_attention.kv_seq_lens.size() == 1) {
-      if (auto* llm_target = dynamic_cast<LLMWorkerImpl*>(impl_.get())) {
-        const auto accepted_prefix_lengths =
-            embedding_cache_->read_accepted_prefix_lengths(
-                embedding.embedding_ids, embedding.request_ids);
-        const DecodeGraphTaskSignal signal{
-            .linear_state_id = embedding.linear_state_ids.front(),
-            .num_accepted_tokens = accepted_prefix_lengths.front(),
-            .max_kv_seq_len = int64_t{host_attention.kv_seq_lens.front()} +
-                              num_speculative_tokens,
-        };
-        llm_target->prepare_decode_graph_tasks(signal, *compute_stream_);
-      }
+      const auto accepted_prefix_lengths =
+          embedding_cache_->read_accepted_prefix_lengths(
+              embedding.embedding_ids, embedding.request_ids);
+      const DecodeGraphTaskSignal signal{
+          .linear_state_id = embedding.linear_state_ids.front(),
+          .num_accepted_tokens = accepted_prefix_lengths.front(),
+          .max_kv_seq_len = int64_t{host_attention.kv_seq_lens.front()} +
+                            num_speculative_tokens,
+      };
+      impl_->prepare_decode_graph_tasks(signal, *compute_stream_);
     }
 #endif
     if (reuse_mtp_topk_state) {

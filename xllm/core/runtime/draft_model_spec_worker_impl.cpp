@@ -49,7 +49,6 @@ limitations under the License.
 #include "core/runtime/forward_params.h"
 #include "core/util/tensor_helper.h"
 #include "models/model_registry.h"
-#include "runtime/llm_worker_impl.h"
 #include "runtime/worker_memory_resources.h"
 #include "util/hash_util.h"
 #include "util/utils.h"
@@ -208,14 +207,14 @@ DraftModelSpecWorkerImpl::DraftModelSpecWorkerImpl(
                                 !draft_impl_->options().enable_graph());
 #endif
         };
-        return std::make_unique<
-            SpeculativeModelWorkerImpl<LLMWorkerImpl, decltype(prepare_input)>>(
-            std::move(prepare_input),
-            &impl_->context_,
+        return DecoderWorkerImpl::create_for_speculation(
+            worker_type,
             draft_parallel_args,
             device,
             draft_opts,
-            parallel_args.dp_size() > 1);
+            parallel_args.dp_size() > 1,
+            std::move(prepare_input),
+            &impl_->context_);
       }()) {
 }
 
@@ -336,24 +335,8 @@ void DraftModelSpecWorkerImpl::prepare_hierarchy_kv_transfers() {
     return;
   }
 
-  const auto target_transfer = impl_->get_hierarchy_kv_transfer();
   const auto draft_transfer = draft_impl_->get_hierarchy_kv_transfer();
-  auto unified_transfer =
-      hierarchy_kv_transfer_ ? hierarchy_kv_transfer_ : target_transfer;
-  if (unified_transfer == nullptr) {
-    unified_transfer =
-        draft_transfer ? draft_transfer
-                       : impl_->create_hierarchy_kv_transfer(*compute_stream_);
-  }
-
-  if (target_transfer == nullptr) {
-    impl_->bind_hierarchy_kv_transfer(
-        unified_transfer, /*role=*/HierarchyKVTransfer::CacheRole::TARGET);
-  } else {
-    CHECK_EQ(target_transfer.get(), unified_transfer.get())
-        << "Speculative target worker hierarchy KV cache transfer changed "
-           "unexpectedly.";
-  }
+  prepare_target_hierarchy_kv_transfer(draft_transfer);
 
   if (draft_transfer == nullptr) {
     std::string store_key_component =
@@ -377,17 +360,13 @@ void DraftModelSpecWorkerImpl::prepare_hierarchy_kv_transfers() {
           reinterpret_cast<const char*>(hash.data), sizeof(hash.data)));
     }
     draft_impl_->bind_hierarchy_kv_transfer(
-        unified_transfer,
+        hierarchy_kv_transfer_,
         HierarchyKVTransfer::CacheRole::DRAFT,
         std::move(store_key_component));
   } else {
-    CHECK_EQ(draft_transfer.get(), unified_transfer.get())
+    CHECK_EQ(draft_transfer.get(), hierarchy_kv_transfer_.get())
         << "Speculative draft worker hierarchy KV cache transfer changed "
            "unexpectedly.";
-  }
-
-  if (hierarchy_kv_transfer_ == nullptr) {
-    set_hierarchy_kv_transfer(std::move(unified_transfer));
   }
 }
 
