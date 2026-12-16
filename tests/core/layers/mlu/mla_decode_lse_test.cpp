@@ -68,7 +68,9 @@ TEST(MluMlaDecodeLseTest, ReturnsFloat32NaturalLogNormalizer) {
                                                    device);
   KVCache kv_cache(KVCacheTensors{cache_tensor, torch::Tensor()});
 
-  AttentionMetadata metadata;
+  AttentionMetadata metadata(/*q_cu_seq_lens=*/{0, 1});
+  metadata.q_cu_seq_lens =
+      torch::tensor(metadata.q_cu_seq_lens_host_, int_options);
   metadata.block_table = torch::zeros({1, 1}, int_options);
   metadata.kv_seq_lens = torch::tensor({kContextLength}, int_options);
   metadata.slot_mapping = torch::full({1}, -1, int_options);
@@ -143,7 +145,9 @@ TEST(MluMlaDecodeLseTest, ArtificialShardMergeMatchesFullCacheDecode) {
   auto run_decode = [&](const torch::Tensor& cache_tensor,
                         int64_t context_length) {
     KVCache kv_cache(KVCacheTensors{cache_tensor, torch::Tensor()});
-    AttentionMetadata metadata;
+    AttentionMetadata metadata(/*q_cu_seq_lens=*/{0, 1});
+    metadata.q_cu_seq_lens =
+        torch::tensor(metadata.q_cu_seq_lens_host_, int_options);
     metadata.block_table = torch::zeros({1, 1}, int_options);
     metadata.kv_seq_lens = torch::tensor({context_length}, int_options);
     metadata.slot_mapping = torch::full({1}, -1, int_options);
@@ -215,7 +219,9 @@ TEST(MluMlaDecodeLseTest, SupportsInt8CacheAndUnequalBatchContexts) {
                               cache_scale,
                               torch::Tensor()});
 
-  AttentionMetadata metadata;
+  AttentionMetadata metadata(/*q_cu_seq_lens=*/{0, 1, 2});
+  metadata.q_cu_seq_lens =
+      torch::tensor(metadata.q_cu_seq_lens_host_, int_options);
   metadata.block_table = torch::tensor({0, 1}, int_options).reshape({2, 1});
   metadata.kv_seq_lens = torch::tensor({2, 4}, int_options);
   metadata.slot_mapping = torch::full({kBatchSize}, -1, int_options);
