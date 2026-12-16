@@ -26,7 +26,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from tests.python._engram_reference import _tiny_engram_hash_state
+from tests.python._engram_reference import _engram_test_layout, _tiny_engram_hash_state
 from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python import distributed
 from xllm.python.attention import csa2_attention as csa2_attention_module
@@ -50,6 +50,7 @@ from xllm.python.attention.dsa_metadata import (
 from xllm.python.layers import moe_parallel
 from xllm.python.model_executor import executor as executor_module
 from xllm.python.model_executor.executor import ModelExecutor
+from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.models import deepseek_v41 as dq
 from xllm.python.models.deepseek_v41 import (
     CSA2_MODE_FULL,
@@ -1620,6 +1621,38 @@ def test_engram_gate_math_and_mask_passthrough() -> None:
     assert torch.allclose(out_masked[1], hidden_states[1], atol=1e-6)
 
     assert cfg.image_token_id == ENGRAM_IMAGE_SENTINEL_BASE_ID
+
+
+@npu_only
+@torch.inference_mode()
+def test_engram_a3_prefill_gate_matches_eager_decode() -> None:
+    from xllm_kernel.ops import engram
+
+    if not engram.has_a3_engram_gate():
+        pytest.skip("requires Ascend A3 and Triton")
+    device = _active_device()
+    layout = _engram_test_layout()
+    tokens, heads, dim = 7, 4, 5120
+    rotation = torch.eye(dim, dtype=torch.float32, device=device).neg_()
+    gate = Engram(layout, 0, dim, heads, 1e-6, 1, 0, torch.bfloat16, device, gate_unrotate=rotation)
+    gate.q_weight.normal_(0, 0.1)
+    gate.k_weight.normal_(0, 0.1)
+    gate._staged_rows = torch.randn(tokens, layout.n_hash_cols, layout.head_dim, dtype=torch.bfloat16, device=device)
+    hidden = torch.randn(tokens, heads, dim, dtype=torch.bfloat16, device=device)
+    ids = torch.zeros(tokens, layout.n_hash_cols, dtype=torch.int64, device=device)
+    mask = torch.arange(tokens, device=device) != 1
+    metadata = SimpleNamespace(is_prefill=False, is_chunked_prefill=False)
+    ctx = ForwardContext(attention_backend=None, device=device, metadata=metadata, layer_caches=[])
+    with forward_context(ctx), patch.object(engram, "engram_gate", wraps=engram.engram_gate) as fused:
+        expected = gate(hidden, ids, mask)
+        fused.assert_not_called()
+        for chunked in (False, True):
+            metadata.is_prefill = not chunked
+            metadata.is_chunked_prefill = chunked
+            actual = gate(hidden, ids, mask)
+            torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.015625)
+            assert torch.equal(actual[1], hidden[1])
+        assert fused.call_count == 2
 
 
 @npu_only

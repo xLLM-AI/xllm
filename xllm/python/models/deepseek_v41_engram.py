@@ -27,7 +27,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from xllm.python.attention.dsa_metadata import last_ring_writes
-from xllm.python.model_executor.forward_context import in_acl_graph
+from xllm.python.model_executor.forward_context import get_forward_context_or_none, in_acl_graph
 
 # Cache value for tokens that take no part in an n-gram (image spans).
 ENGRAM_DEAD_ID = -1
@@ -664,6 +664,11 @@ class Engram(nn.Module):
         # QuaRot gates need the original basis; unrotated checkpoints leave this unset.
         self.register_buffer("gate_unrotate", gate_unrotate, persistent=False)
         self._staged_rows: torch.Tensor | None = None
+        self._fuse_prefill_gate = False
+        if device.type in ("npu", "privateuseone") and dtype == torch.bfloat16 and hidden_size == 5120:
+            from xllm_kernel.ops.engram import has_a3_engram_gate
+
+            self._fuse_prefill_gate = has_a3_engram_gate()
 
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
         self._staged_rows = self.embed_tokens.lookup(hash_ids)
@@ -682,13 +687,29 @@ class Engram(nn.Module):
         rows = self.embed(hash_ids).to(self.wkv.weight.dtype)
         kv = self.wkv(rows.flatten(-2))
         num_tokens, hc_mult, dim = hidden_states.shape
-        keys = kv[:, : hc_mult * dim].view(num_tokens, hc_mult, dim).float()
-        value = kv[:, hc_mult * dim :].float()
         hidden = hidden_states.float()
         # The gate needs the original basis; wkv already produces rotated values.
         gate_hidden = hidden
         if self.gate_unrotate is not None:
             gate_hidden = hidden @ self.gate_unrotate
+        ctx = get_forward_context_or_none() if self._fuse_prefill_gate else None
+        if (
+            ctx is not None
+            and (ctx.metadata.is_prefill or ctx.metadata.is_chunked_prefill)
+            and num_tokens > 0
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and token_mask is not None
+            and token_mask.numel() == num_tokens
+            and token_mask.is_contiguous()
+        ):
+            from xllm_kernel.ops.engram import engram_gate
+
+            return engram_gate(
+                hidden_states, gate_hidden, kv, self.q_weight, self.k_weight, token_mask, self.eps, _ENGRAM_GATE_CLAMP
+            )
+        keys = kv[:, : hc_mult * dim].view(num_tokens, hc_mult, dim).float()
+        value = kv[:, hc_mult * dim :].float()
         hidden_rms = torch.rsqrt(gate_hidden.square().mean(-1) + self.eps)
         key_rms = torch.rsqrt(keys.square().mean(-1) + self.eps)
         dot = (gate_hidden * self.q_weight.float() * self.k_weight.float() * keys).sum(-1)

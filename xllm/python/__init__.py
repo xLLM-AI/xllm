@@ -74,6 +74,7 @@ def initialize_runtime() -> None:
         from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2
         from xllm_kernel.ops.attention.msa import has_minimax_m3_sparse_attention
         from xllm_kernel.ops.collectives import HCCL_OPERATIONS, has_matmul_reduce_scatter
+        from xllm_kernel.ops.engram import has_a3_engram_gate
         from xllm_kernel.ops.gemm import has_grouped_matmul_out
         from xllm_kernel.ops.moe import (
             FUSED_MOE_GMM1_OPERATIONS,
@@ -97,6 +98,7 @@ def initialize_runtime() -> None:
                 "rms_norm_dynamic_quant",
                 "hc_pre",
                 "hc_post",
+                *(("engram_gate",) if has_a3_engram_gate() else ()),
                 "l2_norm",
                 "matmul_ein_sum",
                 "matmul_ein_sum_out",
