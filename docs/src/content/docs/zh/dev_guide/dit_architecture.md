@@ -29,7 +29,7 @@ limitations under the License.
 | 启动与配置 | [`xllm.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/entrypoints/xllm.cpp) 初始化配置、组装运行选项并创建 master。[`DiTConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/dit_config.h) 管理 DiT 参数；[`ParallelConfig`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/config/parallel_config.h) 管理并行规模。 |
 | Master 与 engine | [`DiTMaster`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/dit_master.cpp) 连接 engine、调度器和请求处理。[`DiTEngine::init_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/dit_engine.cpp) 通过已有 distributed worker manager 初始化 worker。 |
 | 组件与权重 | [`DiTModelLoader`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/model_loader/dit_model_loader.cpp) 读取 `model_index.json` 和各组件配置，组件 loader 随后转移给 pipeline 加载权重。即使 pipeline 不执行某个组件，索引声明的目录也可能仍须存在。 |
-| 模型构造 | [`DiTWorkerImpl::init_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/dit_worker_impl.cpp) 构建 `DiTModelContext`，调用 [`create_dit_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/model_registry.cpp)，加载权重、创建 `DiTExecutor`。Pipeline 注册决定实现；worker 可回退到配置中的 model ID。 |
+| 模型构造 | [`DiTWorkerImpl::init_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/dit_worker_impl.cpp) 构建 `DiTModelContext`，调用 [`create_dit_model()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/model_registry.cpp)，加载权重、创建 `DiTExecutor`。worker 优先使用 checkpoint 中已注册的 DiT 类型，类型未识别时才使用配置中的 model ID。 |
 
 模型和组件参数、并行组沿用现有
 [`DiTModelContext`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/model_context/dit_model_context.h)。
@@ -87,7 +87,7 @@ loader；张量分布复用并行线性层和 collective。复用 mixin 前，�
 | [Flux2](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_flux2.h) | Pipeline 内文本编码器 | [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_flux2.h) 已接入 TP，未接入 SP | 未接入 | Pipeline 内图像 VAE |
 | [Qwen-Image Edit Plus](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_qwenimage_edit_plus.h) | Pipeline 内 Qwen2.5-VL / 外部 embedding | [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_qwen_image.h) 已接入 SP，未显式接入 DiT TP | 未接入 | 按宽度并行的 VAE；pipeline 读取 `dit_enable_vae_tiling` |
 | [Wan I2V](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_wan_i2v.h) | Pipeline 内 UMT5 / 外部 embedding | [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_wan.h) 已接入 TP、SP | NPU Laser 用于 Q/K 等长路径；稀疏分支优先于 dense/Laser | 按宽度并行的视频 VAE |
-| [MiniMax-H3](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_minimax_h3.h) | 外部 H3 embedding 和 token tags；不执行原始文本编码 | [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_minimax_h3.h) 已接入 TP、SP | 可显式开启 NPU Laser；默认 packed dense attention；未接入稀疏路径 | 视频 VAE 支持空间 tile 分发；音频 VAE 在 TP driver 解码 |
+| [MiniMax-H3](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/pipelines/minimax_h3.py) | 外部 H3 embedding 和 token tags；不执行原始文本编码 | [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/models/transformers/minimax_h3.py) 已接入 TP、SP | 默认使用稠密注意力，FL2VA 可启用 Laser，指定 Ref2VA 配置可启用 RainFusion | 视频 VAE 支持空间切片并行，主进程解码音频 |
 
 其他已注册路径包括 [LongCat-Image](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_image.h)、
 [LongCat-Image Edit](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_image_edit.h)、
@@ -102,30 +102,23 @@ loader；张量分布复用并行线性层和 collective。复用 mixin 前，�
 | `tp_size`、`sp_size`、`cfg_size` | [`DiTMapping`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/parallel_state/dit_mapping.cpp) 检查 `TP × SP × CFG × DP = world_size`；CFG 为 1 或 2。当前 DiT 结果收集假设 DP = 1，且模型必须实际使用相应组。Wan 使用 `CFGParallelMixin`；Qwen-Image 有自己的 CFG 分支。 |
 | `vae_size`、`text_encoder_tp_size` | 在同一个 world 上建立子组，不额外乘入 world size；组大小须整除 world size。所选 VAE/编码器还必须实际使用该组。H3 不执行文本编码器。 |
 | `dit_sp_communication_overlap` | 作用于模型/attention 调用处，不是新的调度模式。H3 用它控制 SP 通信；启用 overlap 不会合并独立的 Q/K/V collective。 |
-| `dit_laser_attention_enabled` | 由 Wan 和 H3 的 NPU attention 读取。Wan 在稀疏分支之后，对 Q/K 等长路径选择 Laser。H3 对有效长度至少为 2,048、head dimension 不超过 128 的输入选择 Laser，并先排除 SP padding。[Laser wrapper](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/kernels/npu/xllm_ops/laser_attention.cpp) 接受 BNSD 张量，保留 BF16/FP16 输入 dtype，并 padding 序列和 head 维度。 |
+| `dit_laser_attention_enabled` | 由 Wan 和 H3 的 NPU attention 读取。Wan 在稀疏分支之后，对 Q/K 等长路径选择 Laser。H3 FL2VA 对有效长度至少为 2,048、head dimension 不超过 128 的输入选择 Laser，并先排除 SP padding。[Laser wrapper](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/kernels/npu/xllm_ops/laser_attention.cpp) 接受 BNSD 张量，保留 BF16/FP16 输入 dtype，并 padding 序列和 head 维度。 |
 | `dit_sparse_attention_*` | 接入 Wan 稀疏 attention 路径，不是 H3 或表中其他 transformer 的通用开关。 |
 | `dit_enable_vae_tiling` | 由 Qwen-Image Edit Plus pipeline 读取；不控制 H3 专用 tiling，且与 `vae_size` 含义不同。 |
 
 ### MiniMax-H3 的具体边界
 
-当前 H3 pipeline 要求 batch size 为 1，每个 prompt 生成一个视频。条件输入契约见
-[H3 使用文档](/zh/cookbook/diffusion_models/minimax/minimax_h3/)。
-`prepare_conditioning()` 在去噪前完成已有特征的投影/refiner 和 rotary 数据准备，
-不会对原始 prompt 执行分词或文本编码。
+MiniMax-H3 在昇腾上使用 `--model_impl=python`。
+[后端注册](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/npu_model_metadata.h)
+保留 checkpoint 中的模型类型，允许用户自定义 `--model_id`。
+[`PyDiTModel`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/py_dit_model.cpp)
+为 Python pipeline 提供媒体预处理和进程组通信操作。
 
-C++ H3 执行全部 transformer blocks。Python H3 支持常驻权重、eager 执行下的可选 Cache-DiT，参见 [H3 使用指南](/zh/cookbook/diffusion_models/minimax/minimax_h3/)。
+每个请求提供一个视频的 H3 prompt embedding 和 token tags。
+`prepare_conditioning()` 在去噪前处理这些特征。
+输入格式、并行配置和常驻权重下的可选 Cache-DiT 见
+[H3 使用指南](/zh/cookbook/diffusion_models/minimax/minimax_h3/)。
 
-H3 通过一个输出宽度为 `3 × inner_dim` 的 `ColumnParallelLinear` 融合 QKV
-投影，loader 接受分开的 Q/K/V 权重前缀。SP 在 attention 前仍分别
-交换 Q、K、V，计算后再反向交换输出。NPU 默认 attention 路径使用带有效段/padding
-边界的 packed TND 数据。显式启用的 Laser 路径先排除 SP padding，使用 BNSD 张量，
-再在输出交换前恢复 padding。启用 SP 时，切分前的总序列长度补齐到 `lcm(SP, 64)` 的倍数；
-head 数必须能被 TP × SP 整除，pipeline
-还检查视频/音频投影的整除约束。替换 attention 内核必须保留 packed 边界、padding
-排除、dtype 和布局语义。
-
-[视频 VAE](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/autoencoders/autoencoder_kl_minimax_h3_video.h)
-已有按空间 tile 向 `dit_vae_group_` 分发、gather 和重叠混合的实现。组大小为 1，
-或 tile 数少于 rank 数时，执行本地 tile 计算。这与 `VaeParallelMixin` 的宽度切分
-不同。`vae_size=1` 时，H3 在 TP driver 本地解码；仅增加 SP 不会分布 VAE 解码。
-最终 RPC 结果只由 worker driver 返回。
+[视频 VAE](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/models/vaes/minimax_h3_vae.py)
+要求 `vae_size = world_size`。空间切片数达到进程组大小时，各 rank 分担解码，
+聚合后由主进程融合重叠区域。切片数不足时，默认由主进程本地解码。

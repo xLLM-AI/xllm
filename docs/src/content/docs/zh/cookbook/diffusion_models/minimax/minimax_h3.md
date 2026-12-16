@@ -62,7 +62,7 @@ token 标签放在该张量的 `parameters.prompt_token_tags.int64_tensor_param`
 
 ## 启动服务
 
-使用已安装的 xLLM，在四张可用 NPU 上启动服务：
+MiniMax-H3 在昇腾上使用 Python 组图。以下命令使用四张空闲 NPU，以常驻权重和 eager 模式启动服务。
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
@@ -72,6 +72,7 @@ export HCCL_BUFFSIZE=256
 
 xllm serve \
   --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3 \
+  --model_impl=python --enable_graph=false --enable_rolling_load=false \
   --tp_size=2 --sp_size=2 --cfg_size=1 --vae_size=4 \
   --text_encoder_tp_size=1 --dit_h3_task_type=fl2va \
   --dit_laser_attention_enabled=false --dit_sparse_attention_enabled=false \
@@ -86,16 +87,10 @@ xllm serve \
 | 四卡 | `4` | `2` | `2` | `4` |
 | 八卡 | `8` | `2` | `4` | `8` |
 
-`--vae_size` 设置独立于 TP/SP 的 VAE 进程组大小，不计入
-`TP * SP * CFG * DP` 的乘积；其值必须为正数，且能整除 `--nnodes`。
-上述配置将视频空间切片分配到所有 NPU 上解码，再聚合、拼接输出；
-该参数不会并行音频 VAE 解码。
-VAE 保持 FP32，每张参与的 NPU 都会加载完整的视频 VAE 权重，并保存聚合后的切片；
-启用前需为这些权重和解码中间张量留出显存。
-
-设置 `--vae_size=1` 可使用本地 VAE 解码，无需更改 TP/SP 配置。
-未触发空间切片或切片数小于 VAE 组大小时，各参与 rank 使用本地解码路径，
-不会因增加 `--vae_size` 获得切片并行收益。
+H3 要求 `--vae_size` 等于 `--nnodes`。VAE 组与 Transformer 共用设备，
+总卡数仍为 `TP * SP * CFG * DP`。视频空间切片数足够时，各卡分担解码，
+否则由主进程本地解码。默认每张卡都加载完整的 FP32 视频解码器，
+音频由主进程解码。
 
 `--max_body_size` 为生成结果的内部传输预留空间，不能按压缩后 MP4 的大小设置。
 标准权重有 56 个注意力头、96 个视频 patch 通道和 32 个音频通道；并行配置需满足
@@ -135,7 +130,6 @@ checkpoint 时设置 `--dit_online_quantization=none`。推理时逐 token 动�
 `--dit_laser_attention_enabled=true`，默认值为 `false`。继续使用本文说明的
 checkpoint、文本条件、请求字段及并行配置；启用 Laser 不会运行文本编码器。
 
-Python 路径设置 `--model_impl=python --dit_laser_attention_enabled=true`。
 FL2VA 在四卡或八卡上接受满足 `TP * SP = --nnodes` 的 TP/SP 分解，要求
 CFG1、DP1 和 `--vae_size=--nnodes`，checkpoint 维度仍须满足上文的整除条件。
 Worker 从同一版本的 xllm-kernel 加载 Laser Attention。
@@ -245,7 +239,7 @@ ffprobe -v error -show_entries \
 每项的 `name` 和 `modality` 都设为 `image`。使用 Base64 传输时，将
 `type` 设为 `base64`，并将编码后的图像数据填入 `base64` 字段。
 生成 prompt embedding 和 token tags 时，使用同一组图片和顺序。
-`--model_impl=python` 支持相同的请求格式。各 TP 组的主 rank 启动时将视频编码器权重
+各 TP 组的主 rank 启动时将视频编码器权重
 保存在主存，在首个关键帧请求时移入 NPU，后续请求复用驻留的编码器。
 
 当前服务仅支持 batch 1 和 `num_videos_per_prompt=1`。分辨率和帧数会按模型要求
