@@ -51,6 +51,7 @@ class DiTConfig final {
          "dit_laser_attention_enabled",
          "dit_h3_task_type",
          "dit_online_quantization",
+         "dit_minimax_h3_adaln_cache_steps",
          "dit_minimax_h3_video_vae_fp16",
          "dit_minimax_h3_rainfusion_enabled",
          "dit_minimax_h3_vae_decoder_partition",
@@ -107,6 +108,7 @@ class DiTConfig final {
 
   PROPERTY(int32_t, max_sequence_length) = 0;
 
+  PROPERTY(int32_t, dit_minimax_h3_adaln_cache_steps) = 50;
   PROPERTY(bool, dit_minimax_h3_video_vae_fp16) = false;
 };
 

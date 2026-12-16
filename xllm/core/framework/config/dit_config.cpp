@@ -74,6 +74,12 @@ DEFINE_bool(dit_minimax_h3_vae_decoder_partition,
             "Partition MiniMax-H3 video VAE decoder blocks between TP2 peers "
             "on A3 Ref2VA with TP2, SP8 and VAE16.");
 
+DEFINE_int32(
+    dit_minimax_h3_adaln_cache_steps,
+    50,
+    "Retain exact Python MiniMax-H3 AdaLN projections across TP requests "
+    "with this step count. Zero disables retention.");
+
 DEFINE_bool(dit_minimax_h3_video_vae_fp16,
             false,
             "Use FP16 autocast for the Python MiniMax-H3 video VAE on NPU. "
@@ -142,6 +148,7 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_laser_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_task_type);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_online_quantization);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_adaln_cache_steps);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_video_vae_fp16);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_rainfusion_enabled);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_vae_decoder_partition);
@@ -166,6 +173,7 @@ void DiTConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_laser_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_task_type);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_online_quantization);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_adaln_cache_steps);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_video_vae_fp16);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_rainfusion_enabled);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_vae_decoder_partition);
@@ -204,6 +212,8 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_minimax_h3_vae_decoder_partition);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_minimax_h3_adaln_cache_steps);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_minimax_h3_video_vae_fp16);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_generation_image_area_max);
@@ -241,6 +251,7 @@ void DiTConfig::initialize() {
   if (const auto& json_config = config::get_parsed_json_config()) {
     from_json(*json_config);
   }
+  CHECK_GE(dit_minimax_h3_adaln_cache_steps(), 0);
   CHECK(dit_online_quantization() == "none" || w8a8_dynamic_enabled())
       << "Invalid dit_online_quantization: " << dit_online_quantization()
       << ". Expected none or w8a8_dynamic.";
