@@ -531,15 +531,6 @@ TokenizerArgsLoader ModelRegistry::get_tokenizer_args_loader(
   return instance->model_registry_[name].tokenizer_args_loader;
 }
 
-bool ModelRegistry::has_dit_model_factory(const std::string& name) {
-  ModelRegistry* instance = get_instance();
-  const auto it = instance->model_registry_.find(name);
-  if (it == instance->model_registry_.end()) {
-    return false;
-  }
-  return it->second.dit_model_factory != nullptr;
-}
-
 void ModelRegistry::register_graph_kv_capacity(const std::string& name,
                                                GraphKVCapacityAdapter adapter) {
   get_instance()->model_registry_[name].graph_kv_capacity_adapter =

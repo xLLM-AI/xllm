@@ -22,10 +22,15 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from xllm_kernel.ops.kv_cache import reshape_paged_cache
 
+from xllm.python.attention.backend import LayerCache
 from xllm.python.layers import DFlash2GroupedConv
+from xllm.python.layers.rotary_embedding import gather_half_rope_cos_sin
+from xllm.python.model_executor.forward_context import LayerSynchronizer
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
-from xllm.python.models.qwen3 import Qwen3DecoderLayer
+from xllm.python.models.glm5_dspark import Glm5DSparkAttention, Glm5DSparkConfig
+from xllm.python.models.qwen3 import Qwen3Attention, Qwen3DecoderLayer
 from xllm.python.models.qwen3_dflash import (
     DFlashQwen3Config,
     DFlashQwen3ForCausalLM,
@@ -40,6 +45,7 @@ class DFlash2Qwen3Config(DFlashQwen3Config):
     conv_kernel_size: int = 0
     selector_rank: int = 0
     selector_top_k: int = 0
+    mla: Glm5DSparkConfig | None = None
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> DFlash2Qwen3Config:
@@ -55,6 +61,12 @@ class DFlash2Qwen3Config(DFlashQwen3Config):
             raise ValueError(message)
 
         cfg.num_speculative_tokens = int(d["num_speculative_tokens"])
+        if dflash_config.get("attention_mode") == "mla" or (d.get("enable_mla") and d.get("kv_lora_rank")):
+            cfg.mla = Glm5DSparkConfig.from_dict(d, parallel_config)
+            cfg.mla.causal = dflash_config.get("causal", True)
+            cfg.head_dim = cfg.mla.qk_rope_head_dim
+            if min(cfg.mla.q_lora_rank, cfg.mla.kv_lora_rank, cfg.mla.v_head_dim, cfg.head_dim) <= 0:
+                raise ValueError("Invalid DFlash2 MLA projection dimensions")
         cfg.conv_group_size = pick("conv_group_size")
         cfg.conv_kernel_size = pick("conv_kernel_size")
         cfg.selector_rank = pick("selector_rank")
@@ -118,6 +130,16 @@ class DFlash2CandidateSelector(nn.Module):
 
 
 class DFlash2Qwen3DecoderLayer(Qwen3DecoderLayer):
+    @staticmethod
+    def build_attention(
+        cfg: DFlash2Qwen3Config, layer_id: int, device: torch.device
+    ) -> Qwen3Attention | Glm5DSparkAttention:
+        if cfg.mla is None:
+            return Qwen3Attention(cfg, layer_id, device)
+        attention = Glm5DSparkAttention(cfg.mla, layer_id, device)
+        attention.sliding_window = cfg.sliding_window
+        return attention
+
     def __init__(
         self,
         cfg: DFlash2Qwen3Config,
@@ -161,7 +183,11 @@ class DFlash2Qwen3DecoderLayer(Qwen3DecoderLayer):
             hidden, residual = self.input_layernorm(hidden, residual)
 
         hidden, attention_coefficients = self.attention_conv.prepare(hidden)
-        hidden = self.self_attn(positions, hidden, cos_sin_cache, cos, sin, mrope_section)
+        if isinstance(self.self_attn, Glm5DSparkAttention):
+            cos, sin = gather_half_rope_cos_sin(cos_sin_cache, positions)
+            hidden = self.self_attn(hidden, cos, sin)
+        else:
+            hidden = self.self_attn(positions, hidden, cos_sin_cache, cos, sin, mrope_section)
         hidden = self.attention_conv.finish(hidden, attention_coefficients)
 
         hidden, residual = self.post_attention_layernorm(hidden, residual)
@@ -190,6 +216,29 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
             dtype,
             device,
         )
+
+    def _build_context_kv_buffers(self) -> None:
+        if self.cfg.mla is None:
+            super()._build_context_kv_buffers()
+
+    def write_context_kv(
+        self,
+        target_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        cache_slots: torch.Tensor,
+        kv_caches: list[LayerCache],
+        layer_synchronizer: LayerSynchronizer | None,
+    ) -> torch.Tensor | None:
+        if self.cfg.mla is None:
+            return super().write_context_kv(target_hidden, positions, cache_slots, kv_caches, layer_synchronizer)
+        hidden = self.hidden_norm(self.fc(target_hidden))
+        cos, sin = gather_half_rope_cos_sin(self.rotary.cos_sin_cache, positions.long())
+        for layer, cache in zip(self.layers, kv_caches, strict=True):
+            latent, rope = layer.self_attn.project_context(hidden, cos, sin)
+            reshape_paged_cache(cache_slots, latent, rope, cache.key, cache.value)
+            if layer_synchronizer is not None and layer_synchronizer.record_event(layer.layer_id) is False:
+                return None
+        return hidden
 
     def load_weights(self, weights: ScopedWeightLoader) -> None:
         super().load_weights(weights)

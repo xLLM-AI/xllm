@@ -903,7 +903,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                     offsets = self._q_cu_seq_lens
                     if not offsets or (layer.causal and not self._kv_seq_lens):
                         raise RuntimeError("dense MLA requires host sequence lengths")
-                    if not layer.causal and (
+                    if (not layer.causal or layer.sliding_window > 0) and (
                         len(offsets) < 2 or offsets[-1] != (len(offsets) - 1) * (max_query_length(offsets) or 1)
                     ):
                         raise ValueError("MLA block attention requires fixed-width queries")
@@ -1197,13 +1197,20 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             "block_table": block_table,
             "scale": layer.scale,
         }
-        context = get_forward_context() if layer.causal else None
-        if layer.causal:
+        context = None
+        if layer.causal and layer.sliding_window <= 0:
+            context = get_forward_context()
             common_kwargs.update(causal=offsets[-1] > len(offsets) - 1, kv_seq_lens=self._kv_seq_lens)
         else:
             capacity = block_table.shape[1] * nope_cache.shape[1]
             common_kwargs.update(
-                **self._fia_visibility.options(q_latent, cast("torch.Tensor", self._mla_kv_seq_lens), capacity),
+                **self._fia_visibility.options(
+                    q_latent,
+                    cast("torch.Tensor", self._mla_kv_seq_lens),
+                    capacity,
+                    causal=layer.causal,
+                    sliding_window=layer.sliding_window,
+                ),
                 kv_seq_lens=[capacity] * block_table.shape[0],
             )
         if context is None or context.execution_state is None:

@@ -96,6 +96,9 @@ struct ModelMeta {
 // key across backend, args-loader, and multimodal registrations.
 inline std::string canonical_model_registration_name(
     std::string_view model_type) {
+  if (model_type == "kimi_k31") {
+    return "kimi_k3";
+  }
   if (model_type == "glm5_3_flash") {
     return "glm5_next";
   }
@@ -184,8 +187,6 @@ class ModelRegistry {
       const std::string& name);
 
   static SpeechModelFactory get_speech_model_factory(const std::string& name);
-
-  static bool has_dit_model_factory(const std::string& name);
 
   static std::string get_model_backend(const std::string& name);
 

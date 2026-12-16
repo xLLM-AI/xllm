@@ -70,7 +70,12 @@ def get_model_class(name: str) -> type[nn.Module]:
 
 def _register_builtin_models() -> None:
     _register_model_path(
-        "xllm.python.models.kimi_k3", "KimiK3ForConditionalGeneration", "kimi_k3", "KimiK3ForConditionalGeneration"
+        "xllm.python.models.kimi_k3",
+        "KimiK3ForConditionalGeneration",
+        "kimi_k3",
+        "kimi_k31",
+        "KimiK3ForConditionalGeneration",
+        "KimiK31ForConditionalGeneration",
     )
     _register_model_path(
         "xllm.python.models.glm5_dspark",

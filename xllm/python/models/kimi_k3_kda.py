@@ -19,7 +19,7 @@ backend. Linear layers, quantization and checkpoint access reuse mainline
 implementations. State allocation and scheduling remain with their owners.
 The layer retains no conv/recurrent cache or
 block references between calls. Prefill uses BSND, recurrent decode uses TND,
-and recurrent states use VK layout. Speculative decode and CP are unsupported.
+and recurrent states use VK layout. Verification uses the shared KDA backend checkpoints.
 """
 
 from __future__ import annotations
@@ -32,6 +32,9 @@ from torch import nn
 from xllm_kernel.ops.attention.gdn import causal_conv1d_prefill
 from xllm_kernel.ops.attention.kda import causal_conv1d_update_v2, chunk_kda_fwd, recurrent_kda
 from xllm_kernel.ops.normalization import l2_norm
+
+from xllm.python.layers.kda import KdaForgetGate
+from xllm.python.model_executor.forward_context import get_forward_context
 
 if TYPE_CHECKING:
     from xllm.python.model_loader import ScopedWeightLoader
@@ -294,21 +297,21 @@ class KimiK3KDACore(nn.Module):
         valid = state_indices >= 0
         num_sequences = state_indices.numel()
         order = None
-        row_counts = None
+        valid_token_counts = None
         if num_sequences > 1:
             positions = torch.arange(num_sequences, device=state_indices.device, dtype=torch.float32)
             order = torch.argsort((~valid).float() * num_sequences + positions)
             # Use one INT32 prefix sum both to construct valid-first boundaries
             # and to restore original row positions. INT64 cumsum can fall back
             # to AICPU; a second scan/gather is unnecessary for padding.
-            row_counts = valid.to(torch.int32).cumsum(0, dtype=torch.int32)
+            valid_token_counts = valid.to(torch.int32).cumsum(0, dtype=torch.int32)
         # A one-row graph has no later valid row to lose when the kernel
         # skips a padding slot. Preserve the existing boundaries in this case.
         packed_cu = (
             cu_seqlens
             if num_sequences == 1
             else torch.minimum(
-                torch.arange(num_sequences + 1, device=state_indices.device, dtype=torch.int32), row_counts[-1]
+                torch.arange(num_sequences + 1, device=state_indices.device, dtype=torch.int32), valid_token_counts[-1]
             )
         )
 
@@ -346,8 +349,8 @@ class KimiK3KDACore(nn.Module):
             # Boundaries and slots both follow the packed order. Restore the
             # original token order using each valid row's compacted index.
             # Padding selects an arbitrary initialized row and is cleared below.
-            rows = (row_counts - 1).clamp_min(0)
-            output = output.index_select(0, rows)
+            token_indices = (valid_token_counts - 1).clamp_min(0)
+            output = output.index_select(0, token_indices)
         output = output.masked_fill(~valid.reshape(-1, 1, 1), 0)
         return output.reshape(v.shape)
 
@@ -463,14 +466,12 @@ class KimiK3DeltaAttention(nn.Module):
         self.b_proj = ColumnParallelLinear(hidden_size, self.local_num_heads, tp_size, dtype=dtype, device=device)
         # The low-rank decay-gate input is replicated, not head-sharded.
         self.f_a_proj = ColumnParallelLinear(hidden_size, self.head_dim, tp_size, dtype=dtype, device=device)
-        self.f_b_proj = ColumnParallelLinear(self.head_dim, local_proj, tp_size, dtype=dtype, device=device)
+        self.forget_gate = KdaForgetGate(
+            self.head_dim, self.local_num_heads, self.gate_lower_bound if self.gate_lower_bound is not None else -5.0
+        ).to(device=device, dtype=dtype)
         self.conv1d_weight = nn.Parameter(
             torch.empty(3 * local_proj, 1, self.conv_size, dtype=torch.float32, device=device), requires_grad=False
         )
-        self.A_log = nn.Parameter(
-            torch.empty(self.local_num_heads, dtype=torch.float32, device=device), requires_grad=False
-        )
-        self.dt_bias = nn.Parameter(torch.empty(local_proj, dtype=torch.float32, device=device), requires_grad=False)
         self.o_norm_weight = nn.Parameter(torch.empty(self.head_dim, dtype=dtype, device=device), requires_grad=False)
         # Preserve KDA's checkpoint-layout projection rounding through the
         # mainline row-linear option. Reduction is deferred per forward.
@@ -519,7 +520,8 @@ class KimiK3DeltaAttention(nn.Module):
                     value = weights.shard_value(value, key, 0, self.tp_rank, self.tp_size)
                     weights.copy(getattr(projection, suffix), value, key)
                     loaded.add(key)
-        for name in ("g_proj", "b_proj", "f_b_proj"):
+        load(self.forget_gate.f_b_proj.weight, "f_b_proj.weight", 0)
+        for name in ("g_proj", "b_proj"):
             load(getattr(self, name).weight, f"{name}.weight", 0)
         load(self.f_a_proj.weight, "f_a_proj.weight")
         load(self.o_proj.weight, "o_proj.weight", 1)
@@ -543,9 +545,9 @@ class KimiK3DeltaAttention(nn.Module):
             raise ValueError("Kimi KDA A_log must contain at least num_heads entries")
         # Official checkpoints pad this array (e.g. 96 heads in 128 entries).
         a_log = shard_tensor(a_log[: self.num_heads], 0, self.tp_rank, self.tp_size, name="A_log")
-        weights.copy(self.A_log, a_log, "A_log")
+        weights.copy(self.forget_gate.A_log, a_log, "A_log")
         loaded.add("A_log")
-        load(self.dt_bias, "dt_bias", 0)
+        load(self.forget_gate.dt_bias, "dt_bias", 0)
         load(self.o_norm_weight, "o_norm.weight")
         self._weights_loaded = True
         return loaded
@@ -568,8 +570,8 @@ class KimiK3DeltaAttention(nn.Module):
         conv_weight_t = self.conv1d_weight.detach().squeeze(1).t().contiguous().to(self.o_norm_weight.dtype)
         self._core = KimiK3KDACore(
             conv_weight_t,
-            self.A_log,
-            self.dt_bias,
+            self.forget_gate.A_log,
+            self.forget_gate.dt_bias,
             self.o_norm_weight,
             rms_norm_eps=self.o_norm_eps,
             gate_lower_bound=self.gate_lower_bound if self.gate_lower_bound is not None else -5.0,
@@ -582,6 +584,7 @@ class KimiK3DeltaAttention(nn.Module):
         conv_state: torch.Tensor,
         recurrent_state: torch.Tensor,
         reduce_o_proj: bool | None = None,
+        verify_layer: int | None = None,
     ) -> torch.Tensor:
         if self._core is None:
             raise RuntimeError("Kimi KDA requires layout preparation before forward")
@@ -591,10 +594,24 @@ class KimiK3DeltaAttention(nn.Module):
         mixed_qkv = torch.cat(
             (self.q_proj(hidden_states), self.k_proj(hidden_states), self.v_proj(hidden_states)), dim=-1
         )
-        raw_gate = self.f_b_proj(self.f_a_proj(hidden_states)).reshape(gate_shape)
+        raw_gate = self.forget_gate.f_b_proj(self.f_a_proj(hidden_states)).reshape(gate_shape)
         beta = self.b_proj(hidden_states).float().sigmoid()
         output_gate = self.g_proj(hidden_states).reshape(gate_shape)
-        local_out = self._core(mixed_qkv, raw_gate, beta, output_gate, metadata, conv_state, recurrent_state)
+        if verify_layer is None:
+            local_out = self._core(mixed_qkv, raw_gate, beta, output_gate, metadata, conv_state, recurrent_state)
+        else:
+            core = get_forward_context().attention_backend.execute_linear(
+                mixed_qkv.T.unsqueeze(0),
+                beta.unsqueeze(0),
+                verify_layer,
+                self._core.conv_weight_t,
+                self.forget_gate,
+                "silu",
+                raw_gate.unsqueeze(0),
+            )
+            local_out = self._core._gated_rms_norm(core, output_gate.unsqueeze(0)).reshape(
+                -1, self.local_projection_size
+            )
         output = self.o_proj(local_out)
         reduce_results = self.reduce_o_proj if reduce_o_proj is None else reduce_o_proj
         if self.tp_size > 1 and reduce_results:
