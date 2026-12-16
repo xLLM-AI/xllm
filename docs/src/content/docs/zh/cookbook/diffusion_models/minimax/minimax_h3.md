@@ -275,9 +275,6 @@ ffprobe -v error -show_entries \
 
 ## Python eager Cache-DiT
 
-Python TP 可用 `--dit_minimax_h3_adaln_cache_steps=50` 跨请求复用 50 步的 AdaLN 投影，
-默认值 0 关闭复用。每卡额外保留一套调制表。
-
 TP 大于 1 且关闭 Cache-DiT 时，权重驻留的 Python eager 路径先计算各层本地 AdaLN 投影，
 再在每次 denoiser 调用中合并为一次 gather，保持 FP32 SiLU 和 BF16 调制的运算顺序。
 TP 大于 1 且开启 Cache-DiT 时，首尾层的 AdaLN 默认合并为一次 gather，仅在执行中间层时再做一次 gather。
