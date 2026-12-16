@@ -71,7 +71,7 @@ bool resolve_attention_layer_types(ModelArgs& args) {
   for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
     std::string& label = layer_types[layer_id];
     const auto kind = parse_attention_layer_kind(label);
-    if (!kind || (label == "rwkv7" && model_type != "rwkv7")) {
+    if (!kind) {
       LOG(ERROR) << "Unsupported layer_types entry for " << model_type
                  << " at layer " << layer_id << ": " << label;
       return false;

@@ -1107,7 +1107,7 @@ inline std::optional<AttentionLayerKind> parse_attention_layer_kind(
       label == "deepseek_sparse_attention") {
     return AttentionLayerKind::FULL;
   }
-  if (label == "linear_attention" || label == "rwkv7") {
+  if (label == "linear_attention") {
     return AttentionLayerKind::LINEAR;
   }
   return std::nullopt;

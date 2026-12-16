@@ -2770,10 +2770,10 @@ TEST(KVCacheEstimationTest, SharesExplicitAttentionLayerOwnershipWithStorage) {
   EXPECT_EQ(create_options.linear_layer_ids(), (std::vector<int32_t>{0}));
 }
 
-TEST(ModelCacheLayoutTest, TreatsRwkvLayersAsRecurrentWithNoInterval) {
+TEST(ModelCacheLayoutTest, ExplicitLinearLayersOverrideFullAttentionInterval) {
   ModelArgs args = make_linear_attention_args();
-  args.model_type("rwkv7").full_attention_interval(1).layer_types(
-      {"rwkv7", "rwkv7", "rwkv7", "rwkv7"});
+  args.full_attention_interval(1).layer_types(
+      std::vector<std::string>(args.n_layers(), "linear_attention"));
   CacheLayoutOptions options;
   options.block_size = 16;
   const ModelCacheLayout layout(args, options);
