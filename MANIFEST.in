@@ -1,6 +1,6 @@
 include MANIFEST.in
 include CMakeLists.txt
-include vcpkg.json vcpkg-configuration.json
+include vcpkg.json
 recursive-include cmake *.cmake *.in
 include LICENSE THIRDPARTYNOTICES.md
 include .gitmodules

@@ -15,7 +15,6 @@
 # Keep the build context limited to image recipes, shared installers and vcpkg.
 **
 !vcpkg.json
-!vcpkg-configuration.json
 !cmake/
 !cmake/vcpkg/
 !cmake/vcpkg/**

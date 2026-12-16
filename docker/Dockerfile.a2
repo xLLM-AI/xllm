@@ -165,7 +165,7 @@ ENV PATH=/usr/local/go/bin:${PATH} \
     GOTOOLCHAIN=local \
     GOPROXY=https://goproxy.cn,https://goproxy.io,direct
 
-COPY vcpkg.json vcpkg-configuration.json /opt/xllm/vcpkg-manifest/
+COPY vcpkg.json /opt/xllm/vcpkg-manifest/vcpkg.json
 COPY cmake/vcpkg/ /opt/xllm/vcpkg-manifest/cmake/vcpkg/
 COPY docker/install_development.sh docker/install_mooncake_dependencies.sh \
     docker/install_etcd_cpp.sh docker/etcd-cpp-api-config.cmake /opt/xllm/docker/
