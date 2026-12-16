@@ -295,6 +295,23 @@ TEST(DeepseekV4ChatTemplate, ToolsInjectionUsesV4SchemaText) {
   EXPECT_EQ(prompt->find("<functions>"), std::string::npos);
 }
 
+TEST(DeepseekV4ChatTemplate, AttachesToolsToFirstSystemMessage) {
+  const DeepseekV4ChatTemplate encoder;
+  const ChatMessages messages = {{"system", "first instruction"},
+                                 {"system", "second instruction"},
+                                 {"user", "hello"}};
+  const std::vector<JsonTool> tools = {
+      {"function", {"lookup", "search", {{"type", "object"}}}}};
+  const auto prompt = encoder.apply(messages, tools, {{"thinking", false}});
+  ASSERT_TRUE(prompt.has_value());
+  EXPECT_TRUE(prompt->starts_with(
+      "<｜begin▁of▁sentence｜>first instruction\n\n## Tools"));
+  const size_t schema = prompt->find("lookup");
+  ASSERT_NE(schema, std::string::npos);
+  EXPECT_NE(prompt->find("second instruction<｜User｜>hello", schema),
+            std::string::npos);
+}
+
 TEST(DeepseekV4ChatTemplate, ToolsKeepHistoricalReasoning) {
   const DeepseekV4ChatTemplate encoder;
 
@@ -314,6 +331,7 @@ TEST(DeepseekV4ChatTemplate, ToolsKeepHistoricalReasoning) {
 
   nlohmann::ordered_json kwargs = nlohmann::json::object();
   kwargs["thinking"] = true;
+  kwargs["drop_thinking"] = true;
   auto prompt = encoder.apply(messages, tools, kwargs);
   ASSERT_TRUE(prompt.has_value());
 
@@ -508,6 +526,27 @@ TEST(DeepseekV4ChatTemplate, ThinkingHistoryDropsReasoningBeforeLastUser) {
             "<｜begin▁of▁sentence｜><｜User｜>first question"
             "<｜Assistant｜></think>first answer<｜end▁of▁sentence｜>"
             "<｜User｜>second question<｜Assistant｜><think>");
+}
+
+TEST(DeepseekV4ChatTemplate, KeepsReasoningAcrossToolResultsWhenRequested) {
+  const DeepseekV4ChatTemplate encoder;
+  ChatMessages messages = {{"user", "check"},
+                           make_assistant_tool_call("", "a", "lookup", "{}"),
+                           {"tool", "found"},
+                           {"assistant", "done"},
+                           {"user", "continue"}};
+  messages[1].reasoning_content = "search first";
+  messages[2].tool_call_id = "a";
+  messages[3].reasoning_content = "check result";
+  const auto prompt = encoder.apply(
+      messages, {}, {{"thinking", true}, {"drop_thinking", false}});
+  ASSERT_TRUE(prompt.has_value());
+  EXPECT_NE(prompt->find("<｜Assistant｜><think>search first</think>\n\n"
+                         "<｜DSML｜tool_calls>"),
+            std::string::npos);
+  EXPECT_NE(prompt->find("<tool_result>found</tool_result>"
+                         "<｜Assistant｜><think>check result</think>done"),
+            std::string::npos);
 }
 
 std::optional<std::string> render_with_effort(const std::string& effort) {

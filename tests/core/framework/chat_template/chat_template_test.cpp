@@ -68,6 +68,24 @@ TEST(ChatTemplateFactory, Glm53SelectsNativeForTheCheckpointTemplate) {
             "Max<|user|>Q<|assistant|><think>");
 }
 
+TEST(Glm53ChatTemplate, MergesLeadingInstructionsAndKeepsLaterDeveloperTurns) {
+  const ChatMessages messages = {{"system", "Be helpful."},
+                                 {"developer", ""},
+                                 {"developer", "Reply in French."},
+                                 {"user", "Hi"},
+                                 {"assistant", "Bonjour !"},
+                                 {"developer", "Be brief."},
+                                 {"user", "Thanks"}};
+  for (const bool multimodal : {false, true}) {
+    const Glm53ChatTemplate tmpl(multimodal);
+    EXPECT_EQ(tmpl.apply(messages),
+              "[gMASK]<sop><|system|>Reasoning Effort: Max"
+              "<|system|>Be helpful.\n\nReply in French.<|user|>Hi"
+              "<|assistant|><think></think>Bonjour !"
+              "<|system|>Be brief.<|user|>Thanks<|assistant|><think>");
+  }
+}
+
 TEST(Glm53ChatTemplate, RejectsInvalidHistoryArgumentsInEngine) {
   ChatMessages messages = {{"assistant", ""}, {"user", "continue"}};
   messages[0].tool_calls =

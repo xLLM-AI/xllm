@@ -617,10 +617,14 @@ nlohmann::ordered_json normalize_messages(
       openai_tool["function"] = std::move(function);
       tools_json.emplace_back(std::move(openai_tool));
     }
-    nlohmann::ordered_json sys_msg;
-    sys_msg["role"] = kRoleSystem;
-    sys_msg["tools"] = std::move(tools_json);
-    out.insert(out.begin(), std::move(sys_msg));
+    auto system = std::find_if(out.begin(), out.end(), [](const auto& msg) {
+      return msg.at("role") == kRoleSystem;
+    });
+    if (system == out.end()) {
+      system = out.insert(out.begin(),
+                          nlohmann::ordered_json{{"role", kRoleSystem}});
+    }
+    (*system)["tools"] = std::move(tools_json);
   }
   return out;
 }
@@ -825,22 +829,10 @@ std::optional<std::string> DeepseekV4ChatTemplate::apply(
     normalized = merge_tool_messages(std::move(normalized));
     normalized = sort_tool_results_by_call_order(std::move(normalized));
 
-    // drop_thinking = last msg is user
-    bool drop_thinking = false;
-    if (!normalized.empty()) {
-      std::string last_role = normalized.back().value("role", "");
-      drop_thinking = (last_role == kRoleUser);
-    }
-
-    // V4: disable drop_thinking when tools exist
-    if (drop_thinking) {
-      for (const auto& m : normalized) {
-        if (m.contains("tools")) {
-          drop_thinking = false;
-          break;
-        }
-      }
-    }
+    // V4 keeps reasoning whenever the request supplies tool definitions.
+    const auto drop = chat_template_kwargs.find("drop_thinking");
+    const bool drop_thinking =
+        tools.empty() && (drop == chat_template_kwargs.end() || *drop != false);
 
     if (thinking_mode == kThinkingModeThinking && drop_thinking) {
       normalized = drop_thinking_messages(std::move(normalized));

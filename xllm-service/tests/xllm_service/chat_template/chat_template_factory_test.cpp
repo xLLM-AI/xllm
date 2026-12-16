@@ -94,6 +94,20 @@ TEST(ChatTemplateFactory, Glm53PreservesParallelHistoryAfterInvalidArguments) {
   }
 }
 
+TEST(ChatTemplateFactory, Glm53FlashPreservesMediaInDeveloperInstructions) {
+  const Message::MMContentVec parts = {{"image_url"}, {"text", "B"}};
+  const auto tmpl = create_chat_template(TokenizerArgs{}, "glm5_3_flash");
+  EXPECT_EQ(tmpl->apply({{"system", "A"},
+                         {"developer", parts},
+                         {"developer", "C"},
+                         {"user", "Q"}},
+                        {},
+                        {}),
+            "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>A"
+            "<|begin_of_image|><|image|><|end_of_image|>B\n\nC"
+            "<|user|>Q<|assistant|><think>");
+}
+
 TEST(ChatTemplateFactory, Glm53FlashPreservesMediaOrder) {
   const Message::MMContentVec parts = {
       {"text", "A"}, {"image_url"}, {"text", "B"}};

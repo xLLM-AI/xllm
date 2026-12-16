@@ -141,40 +141,21 @@ nlohmann::ordered_json tool_calls_from_openai_format(
   for (const Message::ToolCall& tool_call : tool_calls) {
     prompt_capacity += tool_call.function.name.size() +
                        tool_call.function.arguments.size() + 128;
-    nlohmann::ordered_json args_json = nlohmann::json::object();
-    if (!tool_call.function.arguments.empty()) {
-      try {
-        args_json = nlohmann::json::parse(tool_call.function.arguments);
-      } catch (const std::exception&) {
-        args_json = nlohmann::json::object();
-      }
-    }
+    auto arguments = nlohmann::json::parse(
+        tool_call.function.arguments, nullptr, /*allow_exceptions=*/false);
     nlohmann::ordered_json item;
     item["name"] = tool_call.function.name;
-    item["arguments"] = std::move(args_json);
+    item["arguments"] =
+        arguments.is_object() ? std::move(arguments) : nlohmann::json::object();
     out.emplace_back(std::move(item));
   }
   return out;
 }
 
-std::string encode_arguments_to_dsml(const nlohmann::ordered_json& tool_call) {
+std::string encode_arguments_to_dsml(const nlohmann::ordered_json& arguments) {
   std::ostringstream oss;
-  nlohmann::ordered_json parsed_arguments = nlohmann::ordered_json::object();
-  const nlohmann::ordered_json* arguments = &parsed_arguments;
-  if (const auto it = tool_call.find("arguments"); it != tool_call.end()) {
-    arguments = &*it;
-    if (arguments->is_string()) {
-      try {
-        parsed_arguments =
-            nlohmann::json::parse(arguments->get_ref<const std::string&>());
-      } catch (const std::exception&) {
-        parsed_arguments = nlohmann::ordered_json::object();
-      }
-      arguments = &parsed_arguments;
-    }
-  }
   bool first = true;
-  for (auto it = arguments->begin(); it != arguments->end(); ++it) {
+  for (auto it = arguments.begin(); it != arguments.end(); ++it) {
     if (!first) {
       oss << "\n";
     }
@@ -245,7 +226,7 @@ std::string render_assistant_tool_calls(
         std::string(kToolCallTemplate),
         {{"{dsml_token}", kDsmlToken},
          {"{name}", tool_call.value("name", "")},
-         {"{arguments}", encode_arguments_to_dsml(tool_call)}});
+         {"{arguments}", encode_arguments_to_dsml(tool_call.at("arguments"))}});
     chunks.emplace_back(std::move(invoke));
   }
   std::string rendered =

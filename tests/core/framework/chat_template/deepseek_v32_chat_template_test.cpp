@@ -266,6 +266,36 @@ Message make_tool_assistant(int32_t call_count) {
   return assistant;
 }
 
+TEST(DeepseekV32ChatTemplate, InvalidArgumentsOnlyEmptyTheAffectedCall) {
+  const DeepseekV32ChatTemplate encoder;
+  ChatMessages messages = {{"user", "run tools"},
+                           make_tool_assistant(/*call_count=*/2),
+                           {"tool", "unknown"},
+                           {"tool", "found"},
+                           {"user", "continue"}};
+  auto& arguments = messages[1].tool_calls->front().function.arguments;
+  arguments = "{}";
+  const auto expected = encoder.apply(messages);
+  ASSERT_TRUE(expected.has_value());
+  ASSERT_NE(
+      expected->find("<｜DSML｜invoke name=\"lookup\">\n\n"
+                     "</｜DSML｜invoke>\n<｜DSML｜invoke name=\"lookup\">\n"
+                     "<｜DSML｜parameter name=\"query\" string=\"true\">value"),
+      std::string::npos);
+  for (const char* raw : {"{bad",
+                          "[1,2]",
+                          "42",
+                          "true",
+                          "null",
+                          R"("oops")",
+                          R"("{\"key\":1}")",
+                          ""}) {
+    SCOPED_TRACE(raw);
+    arguments = raw;
+    EXPECT_EQ(encoder.apply(messages), expected);
+  }
+}
+
 TEST(DeepseekV32ChatTemplate, PreservesEmptyAndBinaryToolResults) {
   const DeepseekV32ChatTemplate encoder;
   const std::string tool_content =
