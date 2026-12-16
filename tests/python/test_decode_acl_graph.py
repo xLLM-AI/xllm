@@ -51,6 +51,7 @@ def _runner(
     attention_backend = SimpleNamespace(
         page_size=4,
         is_mla=False,
+        supports_device_kv_lengths=True,
         create_graph_block_tables=lambda *_: (),
     )
     model = nn.Identity()

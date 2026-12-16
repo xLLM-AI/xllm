@@ -69,6 +69,11 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
         self._dcp_group = dcp_group
         self._fia = DenseDcpFia(num_heads * dcp_group.size(), scale, dtype)
 
+    @property
+    def supports_device_kv_lengths(self) -> bool:
+        # This backend replaces the paged decode path that consumes them.
+        return False
+
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         super().bind_kv_caches(kv_caches)
         self._fia.bind_layer_caches(kv_caches)
