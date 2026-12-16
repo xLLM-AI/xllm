@@ -15,11 +15,12 @@ limitations under the License.
 #pragma once
 
 #include "processors/kimi25_image_processor.h"
-#include "processors/multimodal_processor.h"
+#include "processors/multimodal_processor_pipeline.h"
 
 namespace xllm {
 REGISTER_MODEL_BACKEND(kimi_k3, "vlm");
-using KimiK3MultimodalProcessor =
-    MultimodalProcessor<KimiK25PromptProcessor, KimiK25ImageProcessor>;
+using KimiK3MultimodalProcessor = MultimodalProcessor<KimiK25PromptProcessor,
+                                                      KimiK25ImageProcessor,
+                                                      KimiK25VideoProcessor>;
 REGISTER_MULTIMODAL_PROCESSOR(kimi_k3, KimiK3MultimodalProcessor);
 }  // namespace xllm

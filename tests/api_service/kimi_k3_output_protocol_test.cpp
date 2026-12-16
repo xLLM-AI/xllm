@@ -23,7 +23,7 @@ limitations under the License.
 #include "api_service/chat_json_parser.h"
 #include "api_service/chat_response_builder.h"
 #include "api_service/stream_output_parser.h"
-#include "core/framework/chat_template/kimi_k3_cpp_template.h"
+#include "core/framework/chat_template/kimi_k3_chat_template.h"
 #include "core/framework/request/request_params.h"
 #include "function_call/function_call_parser.h"
 #include "multimodal.pb.h"
@@ -173,7 +173,7 @@ TEST(KimiK3OutputProtocolTest,
       DetectorRegistry::get_instance().prompt_opens_think("kimi_k3") &&
       api_service::get_enable_thinking_from_request(params.chat_template_kwargs,
                                                     "kimi_k3");
-  KimiK3CppTemplate chat_template(TokenizerArgs{});
+  KimiK3ChatTemplate chat_template(TokenizerArgs{});
   const auto prompt = chat_template.apply(
       {Message("user", "hello")}, params.tools, params.chat_template_kwargs);
   ASSERT_TRUE(prompt.has_value());
@@ -246,7 +246,7 @@ TEST(KimiK3OutputProtocolTest, ThinkingMatchesTemplateAndParserChain) {
         api_service::get_enable_thinking_from_request(
             params.chat_template_kwargs, "kimi_k3");
     EXPECT_EQ(force_reasoning, thinking);
-    KimiK3CppTemplate chat_template(TokenizerArgs{});
+    KimiK3ChatTemplate chat_template(TokenizerArgs{});
     const auto prompt = chat_template.apply(
         {Message("user", "hello")}, {}, params.chat_template_kwargs);
     ASSERT_TRUE(prompt.has_value());
@@ -352,7 +352,7 @@ TEST(KimiK3OutputProtocolTest, PeerThinkingDoesNotSelectKimiEnvelopeRules) {
 }
 
 TEST(KimiK3OutputProtocolTest, EffortAloneDoesNotSelectThinkingMode) {
-  KimiK3CppTemplate chat_template(TokenizerArgs{});
+  KimiK3ChatTemplate chat_template(TokenizerArgs{});
   const ChatMessages messages = {Message("user", "hello")};
   const auto expected = chat_template.apply(messages);
   ASSERT_TRUE(expected.has_value());

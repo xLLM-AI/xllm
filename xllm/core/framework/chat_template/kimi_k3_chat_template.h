@@ -27,9 +27,9 @@ limitations under the License.
 
 namespace xllm {
 
-class KimiK3CppTemplate final : public ChatTemplate {
+class KimiK3ChatTemplate final : public ChatTemplate {
  public:
-  explicit KimiK3CppTemplate(const TokenizerArgs& args);
+  explicit KimiK3ChatTemplate(const TokenizerArgs& args);
 
   std::optional<std::string> apply(const ChatMessages& messages) const override;
 
