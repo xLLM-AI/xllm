@@ -235,6 +235,8 @@ class Qwen3Attention(nn.Module):
 
 
 class Qwen3DecoderLayer(nn.Module):
+    build_attention = Qwen3Attention
+
     def __init__(
         self,
         cfg: Qwen3Config,
@@ -245,7 +247,7 @@ class Qwen3DecoderLayer(nn.Module):
         dtype = cfg.dtype
         self.layer_id = layer_id
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.self_attn = Qwen3Attention(cfg, layer_id, device)
+        self.self_attn = self.build_attention(cfg, layer_id, device)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.mlp = GatedMLP(
             cfg.hidden_size,

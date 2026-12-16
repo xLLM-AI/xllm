@@ -84,6 +84,9 @@ struct ModelMeta {
 // key for argument loaders and multimodal processors.
 inline std::string canonical_model_registration_name(
     std::string_view model_type) {
+  if (model_type == "kimi_k31") {
+    return "kimi_k3";
+  }
   if (model_type == "glm5_3_flash") {
     return "glm5_next";
   }

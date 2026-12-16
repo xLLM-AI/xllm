@@ -40,6 +40,7 @@ from xllm.python.model_executor.forward_context import (
     wait_for_kv_layer,
 )
 from xllm.python.model_loader import ScopedWeightLoader, StateDictLike
+from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.base import MultimodalEmbeddings, PyModelBase
 from xllm.python.models.deepseek_v32 import W8A8DynamicLinear
 from xllm.python.models.kimi_k3_kda import KDA_CHUNK_SIZE, KimiK3DeltaAttention, KimiK3KDAMetadata, _build_chunk_indices
@@ -109,6 +110,7 @@ class KimiK3TextConfig:
     latent_moe_use_norm: bool = True
     activation_situ_beta: float | None = 4.0
     activation_situ_linear_beta: float | None = 25.0
+    layers_to_capture: tuple[int, ...] = ()
     attn_res_block_size: int = 12
     q_lora_rank: int = 1536
     kv_lora_rank: int = 512
@@ -212,6 +214,7 @@ class KimiK3TextConfig:
                 if pick("activation_situ_linear_beta", default=25.0) is None
                 else float(pick("activation_situ_linear_beta", default=25.0))
             ),
+            layers_to_capture=tuple(config.get("layers_to_capture", ())),
             attn_res_block_size=int(pick("attn_res_block_size", default=12)),
             q_lora_rank=int(pick("q_lora_rank", default=1536)),
             kv_lora_rank=int(pick("kv_lora_rank", default=512)),
@@ -250,6 +253,10 @@ class KimiK3TextConfig:
             raise ValueError("Kimi K3 vocab_size must be positive and divisible by tp_size")
         if self.n_layers <= 0 or self.n_heads <= 0 or self.head_dim <= 0:
             raise ValueError("Kimi K3 layer and attention dimensions must be positive")
+        if len(set(self.layers_to_capture)) != len(self.layers_to_capture) or any(
+            not 0 <= layer < self.n_layers for layer in self.layers_to_capture
+        ):
+            raise ValueError("Kimi K3 capture layers must be unique and within the decoder")
         if self.rms_norm_eps <= 0:
             raise ValueError("Kimi K3 rms_norm_eps must be positive")
         if self.n_heads % self.tp_size != 0:
@@ -592,8 +599,8 @@ class KimiK3KDAAttention(Attention):
     ) -> torch.Tensor:
         del positions
         context = get_forward_context()
-        if context.cp_context is not None or getattr(context.metadata, "is_spec_verify", False):
-            raise NotImplementedError("Kimi KDA currently supports non-speculative execution without CP")
+        if context.cp_context is not None:
+            raise NotImplementedError("Kimi KDA requires CP=1")
         cache = context.layer_caches[self.layer_id]
         if cache.conv is None or cache.ssm is None:
             raise RuntimeError(f"Kimi KDA layer {self.layer_id} requires framework conv/ssm caches")
@@ -609,7 +616,13 @@ class KimiK3KDAAttention(Attention):
         state = cache.ssm[::stride]
         if state.shape[1:] != self.kda.recurrent_state_shape():
             raise RuntimeError("Kimi KDA framework state must use local-head VK layout")
-        if read_indices is not write_indices:
+        verify = (
+            not (context.metadata.is_prefill or context.metadata.is_chunked_prefill)
+            and hidden_states.shape[0] > write_indices.numel()
+        )
+        if verify and (not write_indices.numel() or stride < hidden_states.shape[0] // write_indices.numel()):
+            raise ValueError("Kimi verification requires a recurrent checkpoint for each token")
+        if read_indices is not write_indices and not verify:
             # Prefix continuation restores from read slots before advancing the
             # caller-owned live/write slots. No cache ownership escapes forward.
             valid = write_indices > 0
@@ -660,7 +673,14 @@ class KimiK3KDAAttention(Attention):
                 conv_starts,
             )
             context.layer_shared_cache[key] = metadata
-        return self.kda(hidden_states, metadata, conv, state, reduce_o_proj=reduce_results)
+        return self.kda(
+            hidden_states,
+            metadata,
+            conv,
+            state,
+            reduce_o_proj=reduce_results,
+            verify_layer=self.layer_id if verify else None,
+        )
 
     def load_weights(self, weights: ScopedWeightLoader) -> set[str]:
         loaded = self.kda.load_weights(weights)
@@ -970,6 +990,8 @@ class KimiK3DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         block_residual: torch.Tensor,
+        capture: AuxHiddenCapture | None = None,
+        buffer: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # With FlashComm1 the residual trunk is sequence-parallel: hidden_states
         # and block_residual carry this rank's token shard. Per-token ops
@@ -989,6 +1011,9 @@ class KimiK3DecoderLayer(nn.Module):
                 self.self_attention_res_proj,
                 self.self_attention_res_norm,
             )
+        if capture is not None:
+            captured = layout.gather(hidden_states) if layout is not None else hidden_states
+            capture.capture_layer(self.layer_id - 1, captured, None, buffer)
         if self.layer_id % self.attn_res_block_size == 0:
             block_residual = torch.cat((block_residual, prefix_sum.unsqueeze(1)), dim=1)
             prefix_sum = None
@@ -1067,6 +1092,7 @@ class KimiK3TextModel(nn.Module):
             device=device,
         )
         self.layers = nn.ModuleList([KimiK3DecoderLayer(config, i, dtype, device) for i in range(config.n_layers)])
+        self.aux_hidden_capture = AuxHiddenCapture(config.layers_to_capture)
         self.output_attn_res_norm = RMSNorm(
             config.hidden_size,
             config.rms_norm_eps,
@@ -1090,9 +1116,11 @@ class KimiK3TextModel(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         hidden_states = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
         num_tokens = hidden_states.shape[0]
+        capture = self.aux_hidden_capture
+        buffer = capture.create_buffer(hidden_states)
 
         sp_active = _sp_active(self._sp)
         layout = TokenParallelLayout(num_tokens, self.tp_size, self.tp_rank) if sp_active else None
@@ -1103,7 +1131,9 @@ class KimiK3TextModel(nn.Module):
             hidden_states = layout.shard(hidden_states)
         block_residual = hidden_states.new_zeros((hidden_states.shape[0], 0, hidden_states.shape[-1]))
         for layer in self.layers:
-            hidden_states, block_residual = layer(hidden_states, positions, block_residual)
+            # DFlash2 consumes the materialized residual at the next layer boundary.
+            selected = capture if buffer is not None and layer.layer_id - 1 in self.config.layers_to_capture else None
+            hidden_states, block_residual = layer(hidden_states, positions, block_residual, selected, buffer)
         hidden_states = _apply_attention_residual(
             hidden_states,
             block_residual,
@@ -1112,8 +1142,8 @@ class KimiK3TextModel(nn.Module):
         )
         if sp_active:
             hidden_states = layout.gather(hidden_states)
-        output = self.norm(hidden_states)
-        return output
+        capture.capture_layer(len(self.layers) - 1, hidden_states, None, buffer)
+        return capture.finalize(self.norm(hidden_states), buffer)
 
     def load_weights(self, weights: ScopedWeightLoader, names: tuple[str, ...]) -> set[str]:
         loaded: set[str] = set()
@@ -1140,8 +1170,8 @@ class KimiK3ForCausalLM(PyModelBase):
         super().__init__()
         self.cfg = KimiK3TextConfig.from_dict(config)
         self.cfg.validate()
-        if int(config.get("cp_size", 1)) != 1 or int(config.get("num_speculative_tokens", 0)):
-            raise NotImplementedError("Kimi K3 supports CP=1 and non-speculative execution")
+        if int(config.get("cp_size", 1)) != 1:
+            raise NotImplementedError("Kimi K3 requires CP=1")
         dtype = self.resolve_dtype(config)
         device = torch.device(config.get("device", "npu:0"))
         self.model = KimiK3TextModel(self.cfg, dtype, device)
@@ -1160,7 +1190,7 @@ class KimiK3ForCausalLM(PyModelBase):
 
     def forward(
         self, input_ids: torch.Tensor, positions: torch.Tensor, inputs_embeds: torch.Tensor | None = None
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return self.model(input_ids, positions, inputs_embeds)
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:

@@ -39,6 +39,7 @@ MODEL_PLATFORM_SUPPORT: dict[str, dict[str, bool]] = {
     "glm5_4_mtp": {"cuda": False, "npu": True},
     "glm_loop_mtp": {"cuda": False, "npu": True},
     "glm_loop": {"cuda": False, "npu": True},
+    "kimi_k31": {"cuda": False, "npu": True},
     "kimi_k3": {"cuda": False, "npu": True},
     "glm5_next": {"cuda": False, "npu": True},
     "glm5_next_vl": {"cuda": False, "npu": True},
