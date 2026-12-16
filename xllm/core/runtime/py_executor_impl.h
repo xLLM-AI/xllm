@@ -76,6 +76,7 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
   PyCausalLM* py_causal_lm_;
   torch::Device device_;
   bool enable_mla_ = false;
+  bool skip_decode_kv_cumsum_ = false;
   std::optional<KVShardLayout> kv_shard_layout_;
 
   pybind11::object py_executor_;

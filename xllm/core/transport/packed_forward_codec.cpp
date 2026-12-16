@@ -36,6 +36,7 @@ limitations under the License.
 #if defined(USE_MUSA)
 #include "layers/common/attention_metadata.h"
 #endif
+#include "platform/platform.h"
 #include "platform/stream.h"
 #include "runtime/forward_params.h"
 #if defined(USE_MUSA)
@@ -2124,7 +2125,10 @@ const char* prepare_device_buffer_session(DeviceBufferSession& session,
     runtime.device_input_buffer =
         safe_to(host_input_buffer, device_options, /*non_blocking=*/true);
   } else {
-    runtime.device_input_buffer = safe_to(host_input_buffer, device_options);
+    // The NPU worker already guards the prepare stream. The input owns the
+    // pinned storage, so enqueue the copy without draining that stream.
+    runtime.device_input_buffer = safe_to(
+        host_input_buffer, device_options, /*non_blocking=*/Platform::is_npu());
   }
 
   session.owner_buffer = runtime.device_input_buffer;
