@@ -44,16 +44,12 @@ hf download MiniMaxAI/MiniMax-H3 \
 
 ## 文本条件
 
-原始提示词可通过 `xllm video` 启动 Python 视频网关。它默认在 CPU 上加载配套的
+如需直接传入提示词，在下方 `xllm serve` 命令中添加 `--video-api-port=8010`。默认在 CPU 上加载配套的
 Qwen3-VL 编码器，也可用 `--encoder-device` 指定独立设备。在 H3 环境安装
 `aiohttp` 和 `pydantic>=2`。
 
 ```bash
-xllm video --model "$MODEL_PATH" --port 8001
-```
-
-```bash
-curl http://127.0.0.1:8001/v1/videos -H 'Content-Type: application/json' \
+curl http://127.0.0.1:8010/v1/videos -H 'Content-Type: application/json' \
   -d '{"prompt":"Three cats walk along a beach"}'
 ```
 
@@ -66,9 +62,10 @@ curl http://127.0.0.1:8001/v1/videos -H 'Content-Type: application/json' \
 网关默认每帧最多 1,032,192 像素（`--max-image-area`），已保存和接收中的 MP4
 共用 1024 MiB（`--result-cache-mib`）。优先淘汰最早提交的已结束任务，活动任务超出预算时生成失败。
 
-逐步进度与步间取消要求驱动和同机网关或控制服务共享可写的 `XLLM_VIDEO_JOB_DIR`，每步增加一次跨卡同步。
-跨主机时在各后端运行 `xllm video-control --host 0.0.0.0 --cert-file "$CERT" --key-file "$KEY"`，
-网关指定 `--control-port 8002`，双方配置相同的 `XLLM_VIDEO_CONTROL_TOKEN`（至少 32 字符）。
+`xllm serve` 自动管理本机进度和取消，受控任务每步增加一次跨卡同步。
+跨主机时在远端 `xllm serve` 指定可访问的 `--host`，并添加
+`--video-control-port 8011 --video-control-cert "$CERT" --video-control-key "$KEY"`。
+网关指定 `--control-port 8011`，双方配置相同的 `XLLM_VIDEO_CONTROL_TOKEN`（至少 32 字符）。
 WSS 校验后端主机名和证书链，私有 CA 可在网关启动前设置 `SSL_CERT_FILE`。
 
 设置 `task=fl2va` 或 `ref2va`，并按序传入包含模态和 Base64 数据的 `media_sources`。

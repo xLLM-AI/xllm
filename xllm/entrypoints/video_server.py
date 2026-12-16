@@ -163,12 +163,14 @@ class _VideoService:
         max_image_area: int,
         max_result_bytes: int,
         control_port: int | None,
+        local_url: str | None,
     ) -> None:
         if capacity < 1 or ttl < 1:
             raise ValueError("Video job capacity and TTL must be positive")
         if control_port is not None and not 1 <= control_port <= 65535:
             raise ValueError("Video control port must be between 1 and 65535")
         self._control_port = control_port
+        self._local_url = local_url
         self._control_token = os.getenv("XLLM_VIDEO_CONTROL_TOKEN")
         if control_port is not None and (not self._control_token or len(self._control_token) < 32):
             raise ValueError("Set XLLM_VIDEO_CONTROL_TOKEN to a secret with at least 32 characters")
@@ -260,12 +262,15 @@ class _VideoService:
 
     @asynccontextmanager
     async def _control(self, url: str) -> AsyncIterator[tuple[str | None, VideoProgress | _RemoteProgress | None]]:
-        if self._control_port is None:
+        if url == self._local_url or (self._local_url is None and self._control_port is None):
             control_id = f"video_{uuid4().hex}"
             with video_progress(control_id, create=True) as control:
                 yield control_id if control else None, control
             return
 
+        if self._control_port is None:
+            yield None, None
+            return
         endpoint = URL.build(scheme="wss", host=URL(url).host, port=self._control_port, path="/v1/video/control")
         async with self._client.ws_connect(
             endpoint, headers={"Authorization": f"Bearer {self._control_token}"}
@@ -405,13 +410,16 @@ def create_app(
     ttl: int,
     control_port: int | None = None,
     *,
+    local_url: str | None = None,
     max_image_area: int = _DEFAULT_MAX_IMAGE_AREA,
     max_result_bytes: int = _DEFAULT_RESULT_CACHE_MIB << 20,
 ) -> web.Application:
-    backends = {"fl2va": fl2va_urls}
+    backends = {"fl2va": fl2va_urls} if fl2va_urls else {}
     if ref2va_urls:
         backends["ref2va"] = ref2va_urls
-    service = _VideoService(encoder, model_id, backends, capacity, ttl, max_image_area, max_result_bytes, control_port)
+    service = _VideoService(
+        encoder, model_id, backends, capacity, ttl, max_image_area, max_result_bytes, control_port, local_url
+    )
     app = web.Application(client_max_size=128 * 1024 * 1024)
     app.cleanup_ctx.append(service.lifecycle)
     app.router.add_post("/v1/videos", service.create)
@@ -430,6 +438,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--fl2va-url", action="append", help="Repeat for each FL2VA replica on /v1/video/generation")
     parser.add_argument("--ref2va-url", action="append", help="Repeat for each Ref2VA replica on /v1/video/generation")
     parser.add_argument("--control-port", type=int, help="Video control service port on each backend host")
+    parser.add_argument("--local-url", required=True)
     parser.add_argument(
         "--max-image-area", type=int, default=_DEFAULT_MAX_IMAGE_AREA, help="Maximum pixels per video frame"
     )
@@ -450,7 +459,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     from xllm.python.dit.minimax_h3_conditioning import MiniMaxH3Conditioner
 
     encoder = MiniMaxH3Conditioner(args.model, args.encoder_device)
-    fl2va_urls = args.fl2va_url or ["http://127.0.0.1:8000/v1/video/generation"]
+    fl2va_urls = args.fl2va_url or []
     app = create_app(
         encoder,
         args.model_id,
@@ -459,6 +468,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.max_jobs,
         args.result_ttl,
         args.control_port,
+        local_url=args.local_url,
         max_image_area=args.max_image_area,
         max_result_bytes=args.result_cache_mib << 20,
     )
