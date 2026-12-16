@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from itertools import accumulate
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -92,9 +93,8 @@ def _prepared_metadata() -> SimpleNamespace:
         block_table=torch.tensor([[0, 1]] * 4, dtype=torch.int32),
         kv_seq_lens=torch.tensor([128, 129, 512, 513], dtype=torch.int32),
         kv_seq_lens_host_values=[128, 129, 512, 513],
-        q_cu_seq_lens=torch.arange(1, 5, dtype=torch.int32),
-        q_cu_seq_lens_host_values=[1, 2, 3, 4],
-        q_seq_lens=torch.ones(4, dtype=torch.int32),
+        q_cu_seq_lens=torch.arange(5, dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 1, 2, 3, 4],
         has_kv_shard=False,
         is_prefill=False,
         is_chunked_prefill=False,
@@ -103,7 +103,6 @@ def _prepared_metadata() -> SimpleNamespace:
 
 def test_dcp_derived_buffers_are_not_direct_metadata_consumers(prepared_backend: SfaDcpAttentionBackend) -> None:
     metadata = _prepared_metadata()
-    metadata.q_cu_seq_lens = None
     with forward_context(_cpu_context(AclGraphExecutionState({}))):
         prepared_backend.prepare(metadata, graph_mode=True)
     assert prepared_backend._local_slot_mapping.data_ptr() != metadata.slot_mapping.data_ptr()
@@ -137,7 +136,7 @@ def test_prepare_metadata_preserves_active_dcp_forward(
     assert prepared.block_table is candidate.block_table
     assert prepared.actual_seq_kv is candidate.kv_seq_lens
     candidate.kv_seq_lens_host_values[0] = 999
-    candidate.q_cu_seq_lens_host_values[0] = 999
+    candidate.q_cu_seq_lens_host_values[1] = 999
     assert prepared.kv_lengths == [128, 129, 512, 513]
     assert prepared.query_ends == [1, 2, 3, 4]
 
@@ -379,8 +378,8 @@ def test_graph_prepare_keeps_valid_indexer_pages_for_padded_lanes(prepared_backe
         kv_seq_lens=kv_seq_lens,
         kv_seq_lens_host=None,
         kv_seq_lens_host_values=None,
-        q_cu_seq_lens=None,
-        q_seq_lens=None,
+        q_cu_seq_lens=torch.arange(9, dtype=torch.int32),
+        q_cu_seq_lens_host_values=list(range(9)),
         is_prefill=False,
         is_chunked_prefill=False,
     )
@@ -406,9 +405,8 @@ def test_dcp_verify_uses_request_block_tables(prepared_backend: SfaDcpAttentionB
         block_table=block_table,
         kv_seq_lens=torch.tensor(lengths, dtype=torch.int32),
         kv_seq_lens_host_values=lengths,
-        q_cu_seq_lens=None,
-        q_seq_lens=torch.tensor([4, 4], dtype=torch.int32),
-        max_query_len=4,
+        q_cu_seq_lens=torch.tensor([0, 4, 8], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 4, 8],
         is_prefill=False,
         is_chunked_prefill=False,
         has_kv_shard=False,
@@ -493,8 +491,8 @@ def test_execute_mla_nope_accepts_none_q_pe_and_k_pe() -> None:
         kv_seq_lens=torch.tensor([8], dtype=torch.int32),
         kv_seq_lens_host=None,
         kv_seq_lens_host_values=None,
-        q_cu_seq_lens=None,
-        q_seq_lens=None,
+        q_cu_seq_lens=torch.arange(2, dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 1],
         is_prefill=False,
         is_chunked_prefill=False,
     )
@@ -569,8 +567,8 @@ def test_gather_index_history_dcp_covers_tokens_in_one_logical_page() -> None:
         kv_seq_lens=torch.tensor([kv_len], dtype=torch.int32),
         kv_seq_lens_host=None,
         kv_seq_lens_host_values=None,
-        q_cu_seq_lens=None,
-        q_seq_lens=None,
+        q_cu_seq_lens=torch.tensor([0, kv_len], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, kv_len],
         is_prefill=True,
         is_chunked_prefill=False,
         has_kv_shard=False,
@@ -623,14 +621,14 @@ def test_cp_prefill_writes_global_rows_to_kv2_owners(
             for i, length in enumerate(query_lengths)
         ]
     ).to(torch.int32)
-    lengths = torch.tensor(query_lengths, dtype=torch.int32)
+    q_cu_seq_lens = list(accumulate(query_lengths, initial=0))
     metadata = SimpleNamespace(
         slot_mapping=global_slots,
         block_table=table,
         kv_seq_lens=torch.tensor(kv_lengths, dtype=torch.int32),
         kv_seq_lens_host_values=kv_lengths,
-        q_seq_lens=lengths,
-        q_cu_seq_lens=lengths.cumsum(0, dtype=torch.int32),
+        q_cu_seq_lens=torch.tensor(q_cu_seq_lens, dtype=torch.int32),
+        q_cu_seq_lens_host_values=q_cu_seq_lens,
         is_prefill=False,
         is_chunked_prefill=True,
         has_kv_shard=False,

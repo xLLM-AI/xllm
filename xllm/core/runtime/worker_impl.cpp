@@ -129,32 +129,27 @@ void prepare_linear_state_mask(ModelParams& input_params) {
   auto& mask = input_params.linear_state_validity_mask;
   mask.clear();
   const auto& cached_tokens = input_params.attention.host.kv_cache_tokens_nums;
-  const auto& query_lengths = input_params.attention.host.q_seq_lens;
+  const auto& q_cu_seq_lens = input_params.attention.host.q_cu_seq_lens;
+  const size_t num_requests = q_cu_seq_lens.size() - 1;
 #if defined(USE_MLU)
   auto& state_ids = input_params.embedding.linear_state_ids;
-  if (cached_tokens.empty() && query_lengths.empty() && state_ids.empty()) {
+  if (cached_tokens.empty() && num_requests == 0 && state_ids.empty()) {
     state_ids = {kPaddingLinearStateId};
     return;
   }
-  CHECK_EQ(query_lengths.size(), state_ids.size());
+  CHECK_EQ(num_requests, state_ids.size());
 #else
-  if (input_params.meta.q_max_seq_len == 0 ||
-      input_params.meta.num_sequences == 0) {
+  if (q_cu_seq_lens.back() == 0 || input_params.meta.num_sequences == 0) {
     return;
   }
 #endif
-  CHECK(!cached_tokens.empty())
-      << "linear-state input requires host KV cache token counts";
 #if defined(USE_MUSA)
   const bool padded_decode = input_params.meta.batch_forward_type.is_decode();
+  CHECK(padded_decode
+            ? !cached_tokens.empty() && cached_tokens.size() <= num_requests
+            : cached_tokens.size() == num_requests);
 #else
-  constexpr bool padded_decode = false;
-#endif
-  CHECK(padded_decode ? cached_tokens.size() <= query_lengths.size()
-                      : cached_tokens.size() == query_lengths.size());
-#if defined(USE_NPU) || defined(USE_MUSA)
-  util::fill_query_start_loc(input_params.parallel.query_start_loc,
-                             Slice<int32_t>(query_lengths));
+  CHECK_EQ(cached_tokens.size(), num_requests);
 #endif
   mask.reserve(cached_tokens.size());
   for (int32_t count : cached_tokens) {
@@ -827,13 +822,7 @@ void build_dummy_forward_input(ForwardInput& input,
   input.input_params.embedding.linear_state_indices = torch::zeros(
       {query_width}, token_options.dtype(torch::kInt32).device(device));
   if (ModelConfig::is_python_model_impl(context.get_model_impl())) {
-    auto& execution_batch = input.input_params.meta.execution_batch;
-    execution_batch.num_reqs = 0;
-    execution_batch.num_tokens = query_width;
-    execution_batch.num_scheduled_tokens.clear();
-    execution_batch.num_computed_tokens.clear();
-    execution_batch.is_prefilling.clear();
-    execution_batch.query_start_loc = {0};
+    input.input_params.meta.is_prefilling_.emplace();
   }
 }
 
@@ -1840,12 +1829,12 @@ void WorkerImpl::prepare_mla_prefixcache_inputs(ModelParams& input_params) {
       input_params.meta.num_sequences > 0 &&
       input_params.attention.device.kv_cache_tokens_nums.defined() &&
       input_params.attention.device.kv_cache_tokens_nums.numel() > 0 &&
-      input_params.attention.device.q_seq_lens.defined() &&
-      input_params.attention.device.q_seq_lens.numel() > 0;
+      input_params.attention.host.q_cu_seq_lens.size() > 1;
   if (!has_prefixcache_metadata) {
     return;
   }
-  const auto& q_seq_lens = input_params.attention.host.q_seq_lens;
+  const auto q_seq_lens_host =
+      util::make_q_seq_lens(input_params.attention.host.q_cu_seq_lens);
   const auto& cached_tokens = input_params.attention.host.kv_cache_tokens_nums;
   const int32_t sum_prefix =
       std::accumulate(cached_tokens.begin(), cached_tokens.end(), int32_t{0});
@@ -1857,23 +1846,22 @@ void WorkerImpl::prepare_mla_prefixcache_inputs(ModelParams& input_params) {
       torch::empty({sum_prefix, context_.get_model_args().qk_rope_head_dim()},
                    torch::TensorOptions().dtype(dtype_).device(device_));
 
+  const auto q_seq_lens = input_params.attention.device.q_cu_seq_lens.diff();
   input_params.attention.device.ring_cur_seqlen =
-      torch::stack({input_params.attention.device.q_seq_lens,
-                    input_params.attention.device.q_seq_lens})
-          .to(device_);
+      torch::stack({q_seq_lens, q_seq_lens}).to(device_);
 
   input_params.attention.device.ring_cache_seqlen =
       torch::stack(
-          {input_params.attention.device.q_seq_lens,
+          {q_seq_lens,
            input_params.attention.device.kv_cache_tokens_nums.to(device_)})
           .to(device_);
 
-  input_params.attention.host.ring_cur_seqlen = q_seq_lens;
+  input_params.attention.host.ring_cur_seqlen = q_seq_lens_host;
   input_params.attention.host.ring_cur_seqlen.insert(
       input_params.attention.host.ring_cur_seqlen.end(),
-      q_seq_lens.begin(),
-      q_seq_lens.end());
-  input_params.attention.host.ring_cache_seqlen = q_seq_lens;
+      q_seq_lens_host.begin(),
+      q_seq_lens_host.end());
+  input_params.attention.host.ring_cache_seqlen = q_seq_lens_host;
   input_params.attention.host.ring_cache_seqlen.insert(
       input_params.attention.host.ring_cache_seqlen.end(),
       cached_tokens.begin(),

@@ -139,15 +139,13 @@ void DiTRequest::log_statistic(double total_latency) {
             << "total_latency: " << total_latency * 1000 << "ms";
 }
 
-void DiTRequest::update_connection_status() {
-  if (!state_.call().has_value()) {
-    return;
-  }
-  Call* call = state_.call().value();
+bool DiTRequest::cancel_if_disconnected() {
+  Call* call = state_.call().value_or(nullptr);
   if (call == nullptr || !call->is_disconnected()) {
-    return;
+    return false;
   }
   set_cancel();
+  return true;
 }
 
 void DiTRequest::handle_forward_output(torch::Tensor output,

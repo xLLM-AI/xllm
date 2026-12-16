@@ -286,6 +286,18 @@ export default defineConfig({
 										},
 									],
 								},
+								{
+									label: 'MiniMax',
+									translations: { 'zh-CN': 'MiniMax' },
+									collapsed: true,
+									items: [
+										{
+											label: 'MiniMax-M3',
+											translations: { 'zh-CN': 'MiniMax-M3' },
+											slug: 'cookbook/autoregressive_models/minimax/minimax_m3',
+										},
+									],
+								},
 							],
 						},
 						{

@@ -20,6 +20,7 @@ limitations under the License.
 #include <optional>
 #include <vector>
 
+#include "core/framework/model/seq_lens.h"
 #include "framework/batch/batch_forward_type.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "layers/common/attention_metadata.h"
@@ -78,17 +79,11 @@ AttentionMetadata make_prefill_metadata(
     const std::vector<int32_t>& ctx_seq_lens = {},
     const std::optional<torch::Tensor>& block_table = std::nullopt,
     BatchForwardType batch_forward_type = BatchForwardType::PREFILL) {
-  AttentionMetadata attn_metadata;
-  std::vector<int32_t> q_cu_seq_lens = {0};
-  int32_t total = 0;
-  for (int32_t q_seq_len : q_seq_lens) {
-    total += q_seq_len;
-    q_cu_seq_lens.push_back(total);
-  }
-
+  AttentionMetadata attn_metadata(util::query_start_loc<int64_t>(q_seq_lens));
   auto int32_options = torch::TensorOptions().dtype(torch::kInt32);
-  attn_metadata.q_cu_seq_lens = torch::tensor(q_cu_seq_lens, int32_options);
-  attn_metadata.kv_cu_seq_lens = torch::tensor(q_cu_seq_lens, int32_options);
+  attn_metadata.q_cu_seq_lens =
+      torch::tensor(attn_metadata.q_cu_seq_lens_host_, int32_options);
+  attn_metadata.kv_cu_seq_lens = attn_metadata.q_cu_seq_lens.clone();
   attn_metadata.kv_seq_lens = torch::tensor(
       ctx_seq_lens.empty() ? q_seq_lens : ctx_seq_lens, int32_options);
   if (block_table.has_value()) {
@@ -97,7 +92,6 @@ AttentionMetadata make_prefill_metadata(
   attn_metadata.use_ragged_kv_ = batch_forward_type.is_prefill();
   attn_metadata.use_paged_prefill_ =
       batch_forward_type.is_chunked_prefill() || batch_forward_type.is_mixed();
-  attn_metadata.set_query_lengths(q_seq_lens);
   return attn_metadata;
 }
 
@@ -162,7 +156,8 @@ void expect_int32_contiguous(const torch::Tensor& tensor) {
 
 TEST(DeepseekV32CPUtilsTest,
      BuildZigzagSplitPlanMatchesSingleRequestWithoutPadding) {
-  const auto all_segments = build_all_cp_segments(4, {16}, {16});
+  const auto all_segments = build_all_cp_segments(
+      /*world_size=*/4, /*q_cu_seq_lens=*/{0, 16}, /*ctx_seq_lens=*/{16});
   const auto runtime_artifacts =
       build_cp_runtime_artifacts(0, 4, all_segments, /*total_tokens=*/16);
   const auto& rank0 = runtime_artifacts.comm_plan;
@@ -188,7 +183,8 @@ TEST(DeepseekV32CPUtilsTest,
 
 TEST(DeepseekV32CPUtilsTest,
      BuildZigzagSplitPlanMatchesSingleRequestWithPadding) {
-  const auto all_segments = build_all_cp_segments(4, {10}, {10});
+  const auto all_segments = build_all_cp_segments(
+      /*world_size=*/4, /*q_cu_seq_lens=*/{0, 10}, /*ctx_seq_lens=*/{10});
   const auto runtime_artifacts =
       build_cp_runtime_artifacts(2, 4, all_segments, /*total_tokens=*/10);
   const auto& rank2 = runtime_artifacts.comm_plan;
@@ -210,13 +206,9 @@ TEST(DeepseekV32CPUtilsTest,
 }
 
 TEST(DeepseekV32CPUtilsTest, BuildZigzagSplitPlanTracksContextLens) {
-  AttentionMetadata attn_metadata = make_prefill_metadata({4, 6}, {16, 22});
-
-  EXPECT_EQ(extract_q_seq_lens(attn_metadata), (std::vector<int32_t>{4, 6}));
-  EXPECT_EQ(extract_ctx_seq_lens(attn_metadata),
-            (std::vector<int32_t>{16, 22}));
-
-  const auto all_segments = build_all_cp_segments(4, {4, 6}, {16, 22});
+  const auto all_segments = build_all_cp_segments(/*world_size=*/4,
+                                                  /*q_cu_seq_lens=*/{0, 4, 10},
+                                                  /*ctx_seq_lens=*/{16, 22});
   const auto segments = build_local_cp_segments(1, all_segments);
   EXPECT_EQ(extract_segment_q_tokens(segments),
             (std::vector<int32_t>{1, 0, 1, 1}));
@@ -266,7 +258,6 @@ TEST(DeepseekV32CPUtilsTest,
       torch::equal(context.local_attn_metadata.kv_seq_lens,
                    torch::tensor({2, 0, 2, 5, 4, 10},
                                  torch::TensorOptions().dtype(torch::kInt32))));
-  EXPECT_EQ(context.local_attn_metadata.max_query_len(), 2);
   EXPECT_EQ(context.local_attn_metadata.max_seq_len, 10);
   EXPECT_EQ(extract_segment_req_idx(context.local_segments),
             (std::vector<int32_t>{0, 0, 1, 1, 2, 2}));
@@ -276,8 +267,6 @@ TEST(DeepseekV32CPUtilsTest,
             (std::vector<int32_t>{2, 0, 2, 5, 4, 10}));
   EXPECT_EQ(extract_segment_ctx_lens(context.local_segments),
             (std::vector<int32_t>{10, 8, 12, 15, 25, 31}));
-  EXPECT_EQ(context.seg_q_starts_cpu, (std::vector<int32_t>{0, 1, 1, 2, 3, 5}));
-  EXPECT_EQ(context.req_q_offsets_cpu, (std::vector<int32_t>{0, 4, 10}));
   EXPECT_EQ(context.req_ctx_offsets_cpu, (std::vector<int32_t>{0, 12, 28}));
   expect_int32_contiguous(context.seg_q_cu_lens_2col);
   expect_int32_contiguous(context.seg_suffix_k_cu_lens_2col);
@@ -344,7 +333,6 @@ TEST(DeepseekV32CPUtilsTest,
       torch::equal(context.seg_ctx_lens_1col,
                    torch::tensor({14, 12, 18, 21},
                                  torch::TensorOptions().dtype(torch::kInt32))));
-  EXPECT_EQ(context.req_q_offsets_cpu, (std::vector<int32_t>{0, 4}));
   EXPECT_EQ(context.req_ctx_offsets_cpu, (std::vector<int32_t>{0, 16}));
   EXPECT_TRUE(
       torch::equal(context.seg_suffix_k_cu_lens_2col,
@@ -387,7 +375,9 @@ TEST(DeepseekV32CPUtilsTest, BuildCPContextDerivesSegmentRowsForDcpMetadata) {
 
 TEST(DeepseekV32CPUtilsTest, BuildSegmentTensorCacheTracksPartialPrefixHit) {
   AttentionMetadata attn_metadata = make_prefill_metadata({4, 6}, {16, 22});
-  const auto all_segments = build_all_cp_segments(4, {4, 6}, {16, 22});
+  const auto all_segments = build_all_cp_segments(/*world_size=*/4,
+                                                  /*q_cu_seq_lens=*/{0, 4, 10},
+                                                  /*ctx_seq_lens=*/{16, 22});
   const auto local_segments = build_local_cp_segments(1, all_segments);
   const auto local_attn_metadata =
       build_local_prefill_attention_metadata(attn_metadata, local_segments);
@@ -468,7 +458,9 @@ TEST(DeepseekV32CPUtilsTest,
      BuildLocalPrefillMetadataKeepsSuffixOnlyLensForChunkedPrefill) {
   AttentionMetadata attn_metadata = make_prefill_metadata(
       {4, 6}, {16, 22}, std::nullopt, BatchForwardType::CHUNKED_PREFILL);
-  const auto all_segments = build_all_cp_segments(4, {4, 6}, {16, 22});
+  const auto all_segments = build_all_cp_segments(/*world_size=*/4,
+                                                  /*q_cu_seq_lens=*/{0, 4, 10},
+                                                  /*ctx_seq_lens=*/{16, 22});
   const auto local_segments = build_local_cp_segments(1, all_segments);
   const auto local_attn_metadata =
       build_local_prefill_attention_metadata(attn_metadata, local_segments);
@@ -485,7 +477,6 @@ TEST(DeepseekV32CPUtilsTest,
       torch::equal(local_attn_metadata.kv_seq_lens,
                    torch::tensor({2, 0, 2, 5},
                                  torch::TensorOptions().dtype(torch::kInt32))));
-  EXPECT_EQ(local_attn_metadata.max_query_len(), 1);
   EXPECT_EQ(local_attn_metadata.max_seq_len, 5);
   EXPECT_FALSE(
       torch::equal(local_attn_metadata.kv_seq_lens,
@@ -661,14 +652,14 @@ TEST(DeepseekV32CPUtilsTest,
   const auto& right_segment = context.local_segments[1];
   EXPECT_EQ(right_segment.q_tokens, 1);
   EXPECT_EQ(right_segment.suffix_k_len, 4);
-  EXPECT_EQ(context.req_q_offsets_cpu[right_segment.req_idx], 0);
 
   torch::Tensor k_gathered = context.gathered_reorder_index.to(
       torch::TensorOptions().dtype(torch::kFloat32));
   torch::Tensor k_restored =
       restore_gathered_to_global_order(k_gathered, context);
 
-  const int32_t req_q_start = context.req_q_offsets_cpu[right_segment.req_idx];
+  const auto req_q_start =
+      attn_metadata.q_cu_seq_lens_host_[right_segment.req_idx];
   torch::Tensor packed_slice =
       k_gathered.narrow(0, req_q_start, right_segment.suffix_k_len);
   torch::Tensor restored_slice =

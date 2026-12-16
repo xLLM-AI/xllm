@@ -46,10 +46,6 @@ if(USE_NPU)
     DEPS :runtime GTest::gtest_main
   )
   target_link_libraries(worker_shutdown_test PRIVATE nnopbase)
-  target_link_options(worker_shutdown_test PRIVATE
-    "-Wl,--whole-archive"
-    "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
-    "-Wl,--no-whole-archive")
 
   cc_test(
     NAME py_executor_kv_load_test
@@ -57,10 +53,6 @@ if(USE_NPU)
     DEPS :runtime GTest::gtest_main
   )
   target_link_libraries(py_executor_kv_load_test PRIVATE nnopbase)
-  target_link_options(py_executor_kv_load_test PRIVATE
-    "-Wl,--whole-archive"
-    "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
-    "-Wl,--no-whole-archive")
 
   cc_test(
     NAME
@@ -96,10 +88,6 @@ if(USE_NPU)
     DEPS :runtime GTest::gtest_main
   )
   target_link_libraries(schedule_overlap_test PRIVATE nnopbase)
-  target_link_options(schedule_overlap_test PRIVATE
-    "-Wl,--whole-archive"
-    "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
-    "-Wl,--no-whole-archive")
 
   cc_test(
     NAME worker_forward_completion_test
@@ -107,10 +95,6 @@ if(USE_NPU)
     DEPS :runtime GTest::gtest_main
   )
   target_link_libraries(worker_forward_completion_test PRIVATE nnopbase)
-  target_link_options(worker_forward_completion_test PRIVATE
-    "-Wl,--whole-archive"
-    "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
-    "-Wl,--no-whole-archive")
 
   cc_test(
     NAME
@@ -132,10 +116,6 @@ if(USE_NPU)
                         hccl
                         c_sec
                         nnopbase)
-  target_link_options(npu_linear_state_lifecycle_test PRIVATE
-    "-Wl,--whole-archive"
-    "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
-    "-Wl,--no-whole-archive")
 
   cc_test(
     NAME
@@ -163,10 +143,6 @@ if(USE_NPU)
                         hccl
                         c_sec
                         nnopbase)
-  target_link_options(acl_graph_executor_test PRIVATE
-    "-Wl,--whole-archive"
-    "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
-    "-Wl,--no-whole-archive")
 
   cc_test(
     NAME
@@ -194,10 +170,6 @@ if(USE_NPU)
                         hccl
                         c_sec
                         nnopbase)
-  target_link_options(acl_graph_task_update_test PRIVATE
-    "-Wl,--whole-archive"
-    "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
-    "-Wl,--no-whole-archive")
 
   # This case captures and replays six ACL graphs on NPU 0. Running it
   # alongside hundreds of torch_npu test processes can stall graph cleanup.
@@ -336,7 +308,3 @@ cc_test(
   SRCS dspark_sampler_test.cpp
   DEPS :speculative GTest::gtest_main
 )
-target_link_options(dspark_sampler_test PRIVATE
-  "-Wl,--whole-archive"
-  "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
-  "-Wl,--no-whole-archive")

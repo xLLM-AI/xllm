@@ -248,7 +248,8 @@ GraphPersistentParam::GraphPersistentParam(const ModelArgs& args,
   new_cache_slots_ = torch::zeros({max_tokens}, int_tensor_options);
   block_table_ = torch::zeros({graph_tokens_capacity, max_num_blocks_per_req},
                               int_tensor_options);
-  q_seq_lens_ = torch::zeros({graph_tokens_capacity}, int_tensor_options);
+  q_cu_seq_lens_ =
+      torch::zeros({graph_tokens_capacity + 1}, int_tensor_options);
   kv_seq_lens_ = torch::zeros({graph_tokens_capacity}, int_tensor_options);
   // Padding decode rows can still execute stateful graph kernels. Point them
   // at the reserved padding slot so they cannot update a live request state.
@@ -261,8 +262,8 @@ void GraphPersistentParam::bind_buffers(ModelParams& graph_params,
   const GraphLayout& layout = plan.layout;
   const int64_t num_seqs = layout.padded_num_reqs;
   auto& attention = graph_params.attention.device;
-  attention.q_seq_lens = q_seq_lens_.slice(0, 0, num_seqs);
-  attention.q_cu_seq_lens = torch::Tensor();
+  attention.q_cu_seq_lens =
+      q_cu_seq_lens_.slice(/*dim=*/0, /*start=*/0, num_seqs + 1);
   attention.kv_seq_lens = kv_seq_lens_.slice(0, 0, num_seqs);
   attention.new_cache_slots =
       new_cache_slots_.slice(0, 0, layout.padded_num_tokens);
@@ -294,7 +295,7 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
                                                ModelParams& graph_params,
                                                const GraphPlan& plan) {
   const GraphLayout& layout = plan.layout;
-  const int64_t extra_rows = layout.padded_num_reqs - layout.num_reqs;
+  const int64_t num_reqs = params.meta.num_sequences;
   const int32_t dim = use_mrope_ ? 1 : 0;
   const auto copy_rows = [](const torch::Tensor& dst,
                             const torch::Tensor& src,
@@ -323,13 +324,17 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
       positions_.slice(dim, 0, layout.padded_num_tokens), positions, 0, dim);
 
   auto& host = graph_params.attention.host;
-  host.q_seq_lens = params.attention.host.q_seq_lens;
+  host.q_cu_seq_lens = params.attention.host.q_cu_seq_lens;
+  const int64_t query_width = layout.padded_num_tokens / layout.padded_num_reqs;
+  util::append_indptr(
+      host.q_cu_seq_lens, query_width, layout.padded_num_reqs - num_reqs);
   host.kv_seq_lens = params.attention.host.kv_seq_lens;
-  util::pad_uniform_decode_lens(host.q_seq_lens, host.kv_seq_lens, extra_rows);
+  host.kv_seq_lens.resize(layout.padded_num_reqs);
   auto& attention = graph_params.attention.device;
-  copy_rows(attention.q_seq_lens,
-            params.attention.device.q_seq_lens,
-            layout.padded_num_tokens / layout.padded_num_reqs);
+  torch::arange_out(attention.q_cu_seq_lens,
+                    host.q_cu_seq_lens.front(),
+                    host.q_cu_seq_lens.back() + query_width,
+                    query_width);
   copy_rows(attention.kv_seq_lens, params.attention.device.kv_seq_lens, 0);
 
   copy_rows(attention.new_cache_slots,
@@ -366,7 +371,7 @@ void GraphPersistentParam::update_input_buffer(const torch::Tensor& tokens,
   } else {
     graph_params.embedding.linear_state_indices.fill_(kPaddingLinearStateId);
     copy_host(graph_params.embedding.linear_state_indices.narrow(
-                  0, 0, layout.num_reqs),
+                  /*dim=*/0, /*start=*/0, num_reqs),
               params.embedding.linear_state_ids);
   }
   copy_rows(graph_params.embedding.input_embedding,
@@ -401,7 +406,7 @@ std::size_t GraphPersistentParam::get_persistent_tensor_bytes() const {
   total += tensor_bytes(tokens_);
   total += tensor_bytes(new_cache_slots_);
   total += tensor_bytes(block_table_);
-  total += tensor_bytes(q_seq_lens_);
+  total += tensor_bytes(q_cu_seq_lens_);
   total += tensor_bytes(kv_seq_lens_);
   total += tensor_bytes(input_embeds_);
   total += tensor_bytes(aux_hidden_states_);
@@ -427,8 +432,6 @@ void MluGraph::prepare_model_graph_metadata(CausalLM* model,
   ModelParams& graph_params = graph_input.mutable_params();
   // Captured metadata must use bucket-shaped tensors.
   const ModelParams& captured = params_.value();
-  graph_params.attention.device.q_seq_lens =
-      captured.attention.device.q_seq_lens;
   graph_params.attention.device.kv_seq_lens =
       captured.attention.device.kv_seq_lens;
   graph_params.attention.device.q_cu_seq_lens =
@@ -437,7 +440,8 @@ void MluGraph::prepare_model_graph_metadata(CausalLM* model,
       captured.attention.device.new_cache_slots;
   graph_params.attention.device.block_tables =
       captured.attention.device.block_tables;
-  graph_params.attention.host.q_seq_lens = captured.attention.host.q_seq_lens;
+  graph_params.attention.host.q_cu_seq_lens =
+      captured.attention.host.q_cu_seq_lens;
   graph_params.attention.host.kv_seq_lens = captured.attention.host.kv_seq_lens;
   graph_params.embedding.linear_state_indices =
       captured.embedding.linear_state_indices;

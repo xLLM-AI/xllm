@@ -42,24 +42,6 @@ int64_t get_bucket_num_tokens(int64_t num_tokens,
       num_tokens, options.enable_graph_mode_decode_no_padding());
 }
 
-bool allows_graph_mode(const xllm::runtime::Options& options,
-                       xllm::mlu::GraphContextPolicy context_policy,
-                       const xllm::ModelParams& params) {
-  if (!params.meta.batch_forward_type.is_decode()) {
-    return false;
-  }
-  if (options.is_draft_engine()) {
-    return true;
-  }
-  if (options.num_speculative_tokens() > 0 &&
-      xllm::SpeculativeConfig::is_mtp_algorithm(
-          options.speculative_algorithm()) &&
-      context_policy != xllm::mlu::GraphContextPolicy::MAX_CONTEXT) {
-    return params.meta.q_max_seq_len > 1;
-  }
-  return params.meta.q_max_seq_len <= 1;
-}
-
 uint32_t get_tp_size(const xllm::runtime::Options& options) {
   int32_t world_size = options.world_size();
   int32_t dp_size = options.dp_size();
@@ -128,7 +110,7 @@ bool supports_grouped_graph(const xllm::runtime::Options& options,
     return false;
   }
   return params.attention.device.block_tables.defined() &&
-         params.attention.device.q_seq_lens.defined() &&
+         params.attention.device.q_cu_seq_lens.defined() &&
          params.attention.device.kv_seq_lens.defined() &&
          params.attention.device.new_cache_slots.defined();
 }
@@ -154,22 +136,16 @@ std::optional<GraphLayout> get_graph_layout(
     const xllm::runtime::Options& options,
     bool grouped,
     bool state_required) {
-  const auto& q_seq_lens = params.attention.host.q_seq_lens;
-  if (q_seq_lens.empty()) {
+  const auto& host = params.attention.host;
+  const auto query_len = util::uniform_q_len(host.q_cu_seq_lens);
+  if (!query_len) {
     return std::nullopt;
   }
   GraphLayout layout;
-  const int64_t tokens_per_request = q_seq_lens.front();
-  layout.num_reqs = static_cast<int64_t>(q_seq_lens.size());
-  if (tokens_per_request <= 0 ||
-      tokens != layout.num_reqs * tokens_per_request ||
-      params.meta.num_sequences != layout.num_reqs ||
-      params.meta.q_max_seq_len != tokens_per_request ||
-      !std::all_of(q_seq_lens.begin(),
-                   q_seq_lens.end(),
-                   [tokens_per_request](int32_t len) {
-                     return len == tokens_per_request;
-                   })) {
+  const int64_t tokens_per_request = *query_len;
+  layout.num_reqs = std::ssize(host.q_cu_seq_lens) - 1;
+  if (tokens != layout.num_reqs * tokens_per_request ||
+      params.meta.num_sequences != layout.num_reqs) {
     return std::nullopt;
   }
   const auto& state_ids = params.embedding.linear_state_ids;
@@ -182,7 +158,7 @@ std::optional<GraphLayout> get_graph_layout(
   }
   const auto& attention = params.attention.device;
   if (grouped &&
-      (attention.q_seq_lens.numel() != layout.num_reqs ||
+      (attention.q_cu_seq_lens.numel() != layout.num_reqs + 1 ||
        attention.kv_seq_lens.numel() != layout.num_reqs ||
        attention.block_tables.size(/*dim=*/0) != layout.num_reqs ||
        attention.new_cache_slots.numel() != tokens ||
@@ -274,13 +250,22 @@ MluGraphPlanner::MluGraphPlanner(GraphPlannerConfig config)
 GraphDecision MluGraphPlanner::plan(int64_t tokens,
                                     const ModelParams& params) const {
   const runtime::Options& options = config_.options;
-  if (!allows_graph_mode(options, config_.context_policy_, params)) {
+  if (!params.meta.batch_forward_type.is_decode()) {
     return EagerReason::NON_DECODE;
+  }
+  const bool is_verify = params.meta.q_max_seq_len > 1;
+  if (!options.is_draft_engine()) {
+    const bool use_verify_graph =
+        options.num_speculative_tokens() > 0 &&
+        SpeculativeConfig::is_mtp_algorithm(options.speculative_algorithm()) &&
+        config_.context_policy_ != GraphContextPolicy::MAX_CONTEXT;
+    if (is_verify != use_verify_graph) {
+      return EagerReason::NON_DECODE;
+    }
   }
   const bool grouped =
       config_.context_policy_ != GraphContextPolicy::MAX_CONTEXT &&
-      (config_.state_required || options.is_draft_engine() ||
-       params.meta.q_max_seq_len > 1);
+      (config_.state_required || options.is_draft_engine() || is_verify);
   if (params.mtp_topk_state != nullptr ||
       (grouped ? !supports_grouped_graph(options, params)
                : !supports_ordinary_graph(options, params))) {

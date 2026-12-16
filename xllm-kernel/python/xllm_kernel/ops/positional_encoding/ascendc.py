@@ -8,7 +8,19 @@ from xllm_kernel.ops.positional_encoding import INPLACE_PARTIAL_ROTARY_MUL_CONTR
 from xllm_kernel.platform import PlatformEnum
 from xllm_kernel.registry import register_kernel
 
-torch.ops.xllm_kernel.prepare_inplace_partial_rotary_mul()
+native_rotary_mul = getattr(torch.ops.xllm_ops, "npu_inplace_partial_rotary_mul", None)
+if native_rotary_mul is None:
+    torch.ops.xllm_kernel.prepare_inplace_partial_rotary_mul()
+    _inplace_partial_rotary_mul = torch.ops.xllm_kernel.inplace_partial_rotary_mul.default
+else:
+    _native_rotary_mul = native_rotary_mul.default
+
+    def _inplace_partial_rotary_mul(
+        value: torch.Tensor, cosine: torch.Tensor, sine: torch.Tensor, start: int, end: int
+    ) -> None:
+        _native_rotary_mul(value, cosine, sine, "interleave", [start, end])
+
+
 register_kernel(
     name="npu.ascendc.inplace_partial_rotary_mul",
     platform=PlatformEnum.NPU,
@@ -17,4 +29,4 @@ register_kernel(
     solution="ascendc",
     binding="aclnn",
     contract=INPLACE_PARTIAL_ROTARY_MUL_CONTRACT,
-)(torch.ops.xllm_kernel.inplace_partial_rotary_mul.default)
+)(_inplace_partial_rotary_mul)

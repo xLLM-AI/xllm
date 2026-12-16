@@ -42,7 +42,7 @@ if command -v apt-get >/dev/null 2>&1; then
         build-essential ca-certificates curl wget git zip unzip tar xz-utils \
         ninja-build libgmp-dev libmpfr-dev libncurses-dev libibverbs-dev \
         libdbus-1-dev rpm libgoogle-perftools-dev libunwind-dev \
-        nasm bison libx11-dev libxft-dev libxext-dev autoconf automake \
+        nasm bison flex libx11-dev libxft-dev libxext-dev autoconf automake \
         libtool libxi-dev libxtst-dev libxrandr-dev locales \
         gdb ccache numactl libnuma-dev zstd libzstd-dev \
         libboost-all-dev cmake libssl-dev patchelf pkg-config libmsgpack-cxx-dev \
@@ -57,7 +57,7 @@ elif command -v yum >/dev/null 2>&1; then
         ninja-build gmp-devel mpfr-devel libtermcap-devel \
         libibverbs libibverbs-devel dbus-libs dbus-devel rpm-build \
         gperftools-libs gperftools-devel libunwind \
-        nasm bison libX11-devel libXft-devel libXext-devel autoconf automake \
+        nasm bison flex libX11-devel libXft-devel libXext-devel autoconf automake \
         libtool libXi-devel libXtst-devel libXrandr-devel glibc-langpack-zh \
         gdb ccache numactl numactl-libs numactl-devel zstd zstd-devel \
         boost-devel cmake make openssl-devel \
@@ -142,4 +142,5 @@ VCPKG_BINARY_SOURCES="clear;files,/opt/xllm/vcpkg-cache,readwrite" \
 "$VCPKG_ROOT/vcpkg" list --x-install-root=/tmp/xllm-vcpkg-installed \
     > /opt/xllm/vcpkg-manifest/packages.txt
 git -C "$VCPKG_ROOT" rev-parse HEAD > /opt/xllm/vcpkg-manifest/vcpkg.commit
+bash "$SCRIPT_DIR/install_etcd_cpp.sh" /tmp/xllm-vcpkg-installed
 rm -rf /tmp/xllm-vcpkg-installed "$VCPKG_ROOT/buildtrees" "$VCPKG_ROOT/packages"

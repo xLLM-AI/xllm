@@ -148,7 +148,7 @@ inline void deepseek_v4_collect_cpu_metadata_tensors(
     const torch::Device& runtime_device,
     std::vector<DeepseekV4PackedTensorSpec>& specs) {
   deepseek_v4_add_packed_tensor(dsa.seq_lens, runtime_device, specs);
-  deepseek_v4_add_packed_tensor(dsa.seq_lens_q, runtime_device, specs);
+  deepseek_v4_add_packed_tensor(dsa.q_seq_lens, runtime_device, specs);
   deepseek_v4_add_packed_tensor(
       dsa.actual_seq_lengths_query, runtime_device, specs);
   deepseek_v4_add_packed_tensor(
@@ -227,7 +227,7 @@ inline void deepseek_v4_move_dsa_metadata_to_device(
     layer::DSAMetadata& dsa,
     const torch::Device& runtime_device) {
   dsa.seq_lens = maybe_to_device(dsa.seq_lens, runtime_device);
-  dsa.seq_lens_q = maybe_to_device(dsa.seq_lens_q, runtime_device);
+  dsa.q_seq_lens = maybe_to_device(dsa.q_seq_lens, runtime_device);
   dsa.actual_seq_lengths_query =
       maybe_to_device(dsa.actual_seq_lengths_query, runtime_device);
   dsa.actual_seq_lengths_kv =
@@ -435,21 +435,19 @@ inline void build_dcp_local_seq_lens(
   std::vector<int32_t> local_kv = cp_ctx.local_kv_seq_lens;
   torch::Tensor local_kv_cu_seq_lens = cp_ctx.local_kv_cu_seq_lens;
   const torch::Device device =
-      dsa.seq_lens_q.defined() ? dsa.seq_lens_q.device() : fallback_device;
+      dsa.q_seq_lens.defined() ? dsa.q_seq_lens.device() : fallback_device;
   const auto int_options =
       torch::TensorOptions().dtype(torch::kInt32).device(device);
 
   torch::Tensor q_lens = torch::tensor(local_q, int_options);
-  params.attention.device.q_seq_lens = q_lens;
-  dsa.seq_lens_q = q_lens;
+  dsa.q_seq_lens = q_lens;
   dsa.actual_seq_lengths_query = util::make_query_start_loc(q_lens);
   params.attention.device.q_cu_seq_lens = dsa.actual_seq_lengths_query;
-  params.attention.host.q_cu_seq_lens = util::cu_num_tokens(local_q);
+  util::fill_query_start_loc(params.attention.host.q_cu_seq_lens, local_q);
 
   const int64_t local_q_max = util::max_len(local_q);
   params.meta.q_max_seq_len = static_cast<int32_t>(local_q_max);
   dsa.max_query_len = local_q_max;
-  params.attention.host.q_seq_lens = std::move(local_q);
 
   const int64_t local_kv_max = util::max_len(local_kv);
   torch::Tensor kv_lens = torch::tensor(local_kv, int_options);
@@ -474,16 +472,18 @@ inline void normalize_graph_metadata_input_params(ModelParams& params) {
     padded_metadata_rows = 1;
   }
 
-  auto trim_lens_vec = [padded_metadata_rows,
-                        actual_metadata_rows](std::vector<int32_t>& lens) {
-    lens.resize(static_cast<size_t>(padded_metadata_rows), 0);
-    std::fill(lens.begin() + actual_metadata_rows, lens.end(), 0);
-  };
-
-  // Graph forward tensors are padded to the decode bucket. Build metadata
-  // for the same padded row count so compressor/attention inputs agree.
-  trim_lens_vec(params.attention.host.kv_seq_lens);
-  trim_lens_vec(params.attention.host.q_seq_lens);
+  auto& q_cu_seq_lens = params.attention.host.q_cu_seq_lens;
+  const auto q_end = q_cu_seq_lens[std::min<size_t>(actual_metadata_rows,
+                                                    q_cu_seq_lens.size() - 1)];
+  q_cu_seq_lens.resize(padded_metadata_rows + 1, q_end);
+  std::fill(q_cu_seq_lens.begin() + actual_metadata_rows + 1,
+            q_cu_seq_lens.end(),
+            q_end);
+  auto& kv_seq_lens = params.attention.host.kv_seq_lens;
+  kv_seq_lens.resize(padded_metadata_rows);
+  std::fill(kv_seq_lens.begin() + actual_metadata_rows,
+            kv_seq_lens.end(),
+            /*value=*/0);
   params.meta.num_sequences = static_cast<int32_t>(padded_metadata_rows);
   params.meta.actual_num_sequences = static_cast<int32_t>(actual_metadata_rows);
 }
@@ -497,7 +497,6 @@ inline void fill_empty_dp_rank_graph_metadata_input_params(ModelParams& params,
   params.meta.num_sequences = static_cast<int32_t>(metadata_batch_size);
   params.meta.kv_max_seq_len =
       std::max<int32_t>(params.meta.kv_max_seq_len, min_kv_len);
-  params.meta.q_max_seq_len = 1;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
 
   bool has_full_multi_block_tables =
@@ -744,9 +743,9 @@ class DeepseekV4ModelImpl
     }
     auto& persistent = deepseek_v4_state->dsa_metadata_persistent;
     copy_to_graph_packed_metadata_buffer(dsa, persistent, positions.device());
-    if (dsa.actual_seq_lengths_kv.defined() && dsa.seq_lens_q.defined()) {
+    if (dsa.actual_seq_lengths_kv.defined() && dsa.q_seq_lens.defined()) {
       dsa.start_pos =
-          copy_to_persistent_tensor((dsa.actual_seq_lengths_kv - dsa.seq_lens_q)
+          copy_to_persistent_tensor((dsa.actual_seq_lengths_kv - dsa.q_seq_lens)
                                         .to(/*dtype=*/torch::kInt32),
                                     persistent.start_pos);
     }
@@ -840,9 +839,9 @@ class DeepseekV4ModelImpl
           dsa.hadamard = dsa_hadamard_;
         }
         deepseek_v4_pack_dsa_metadata_to_device(dsa, runtime_device);
-        if (dsa.actual_seq_lengths_kv.defined() && dsa.seq_lens_q.defined()) {
-          dsa.start_pos =
-              (dsa.actual_seq_lengths_kv - dsa.seq_lens_q).to(torch::kInt32);
+        if (dsa.actual_seq_lengths_kv.defined() && dsa.q_seq_lens.defined()) {
+          dsa.start_pos = (dsa.actual_seq_lengths_kv - dsa.q_seq_lens)
+                              .to(/*dtype=*/torch::kInt32);
         }
       }
       build_dsa_rope_metadata(dsa, input_rope_by_ratio);
@@ -879,7 +878,8 @@ class DeepseekV4ModelImpl
           static_cast<int32_t>(cp_size_),
           cp_group_->rank(),
           cp_group_,
-          modified_input_params.attention.host.q_seq_lens,
+          util::make_q_seq_lens(
+              modified_input_params.attention.host.q_cu_seq_lens),
           modified_input_params.attention.host.kv_seq_lens,
           dsa.input_positions);
       if (cp_ctx.enabled()) {
@@ -1213,12 +1213,9 @@ class DeepseekV4ModelImpl
                                          ? BatchForwardType::CHUNKED_PREFILL
                                          : BatchForwardType::DECODE;
     params.attention.host.kv_seq_lens = {dummy_kv_len};
-    params.attention.host.q_seq_lens = {1};
-    params.attention.host.q_cu_seq_lens = {1};
+    params.attention.host.q_cu_seq_lens = {0, 1};
     params.attention.device.kv_seq_lens =
         torch::tensor(params.attention.host.kv_seq_lens, cpu_int_options);
-    params.attention.device.q_seq_lens =
-        torch::tensor(params.attention.host.q_seq_lens, cpu_int_options);
     params.attention.device.q_cu_seq_lens =
         torch::tensor(params.attention.host.q_cu_seq_lens, cpu_int_options);
     params.attention.device.kv_cache_tokens_nums =

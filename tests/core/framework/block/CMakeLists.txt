@@ -30,7 +30,6 @@ if(USE_NPU)
   target_link_libraries(mtp_prefix_cache_test PRIVATE
     Folly::folly OpenSSL::SSL OpenSSL::Crypto protobuf::libprotobuf c_sec
     :xllm_server)
-  add_dependencies(mtp_prefix_cache_test brpc-static)
 endif()
 
 if(USE_NPU)
@@ -55,7 +54,6 @@ if(USE_NPU)
   )
 
   target_link_libraries(block_test PRIVATE Folly::folly OpenSSL::SSL OpenSSL::Crypto protobuf::libprotobuf c_sec)
-  add_dependencies(block_test brpc-static)
 
   # Keep physical NPU cache construction separate from CPU block contracts.
   cc_test(
@@ -74,5 +72,4 @@ if(USE_NPU)
   )
   target_link_libraries(glm_cache_partition_test PRIVATE
     Folly::folly OpenSSL::SSL OpenSSL::Crypto protobuf::libprotobuf c_sec)
-  add_dependencies(glm_cache_partition_test brpc-static)
 endif()

@@ -22,7 +22,7 @@ cc_test(
     glog::glog
     :state_dict
 )
-target_link_libraries(sampler_test PRIVATE brpc OpenSSL::SSL OpenSSL::Crypto leveldb::leveldb protobuf::libprotobuf)
+target_link_libraries(sampler_test PRIVATE unofficial::brpc::brpc)
 target_link_libraries(sampler_test
                       PUBLIC
                       Python::Python
@@ -31,7 +31,6 @@ target_link_libraries(sampler_test
                       $<$<BOOL:${USE_NPU}>:hccl>
                       $<$<BOOL:${USE_NPU}>:c_sec>
                       $<$<BOOL:${USE_NPU}>:nnopbase>)
-add_dependencies(sampler_test brpc-static)
 
 set(SAMPLER_CONTROLS_DEVICE_TEST_SRCS)
 if(USE_CUDA AND NOT USE_MACA)
@@ -45,7 +44,7 @@ cc_test(
   DEPS absl::strings GTest::gtest_main :config :sampler :speculative glog::glog :state_dict
 )
 target_link_libraries(sampler_controls_test PRIVATE
-  brpc OpenSSL::SSL OpenSSL::Crypto leveldb::leveldb protobuf::libprotobuf
+  unofficial::brpc::brpc
   Python::Python
   $<$<BOOL:${USE_NPU}>:torch_npu>
   $<$<BOOL:${USE_NPU}>:ascendcl>
@@ -53,7 +52,6 @@ target_link_libraries(sampler_controls_test PRIVATE
   $<$<BOOL:${USE_NPU}>:hccl>
   $<$<BOOL:${USE_NPU}>:c_sec>
   $<$<BOOL:${USE_NPU}>:nnopbase>)
-add_dependencies(sampler_controls_test brpc-static)
 
 cc_test(
   NAME

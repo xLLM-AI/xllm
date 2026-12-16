@@ -73,8 +73,6 @@ torch::Tensor localize_kv_shard_context_lens(
 KVShardCausalSelectorMetadata build_kv_shard_causal_selector_metadata(
     const AttentionMetadata& attention_metadata,
     const KVShardLayout& layout) {
-  CHECK(attention_metadata.q_cu_seq_lens.defined())
-      << "cache-shard causal selector requires query cumulative lengths";
   CHECK(attention_metadata.kv_cu_seq_lens.defined())
       << "cache-shard causal selector requires KV cumulative lengths";
   CHECK(attention_metadata.block_table.defined())
@@ -134,17 +132,14 @@ std::shared_ptr<KVShardBatchMetadata> build_kv_shard_batch_metadata(
   auto metadata = std::make_shared<KVShardBatchMetadata>();
   metadata->kv_split_size = layout.dcp_size();
   metadata->kv_split_rank = layout.dcp_rank();
-  metadata->local_slot_mapping =
-      localize_kv_shard_slots(attention_metadata.slot_mapping, layout);
-  if (materialize_attention_lengths) {
+  if (materialize_attention_lengths &&
+      attention_metadata.q_cu_seq_lens_host_.size() > 1) {
     const auto& global_lengths = attention_metadata.kv_seq_lens_vec;
-    metadata->query_end_offsets = attention_metadata.q_cu_seq_lens_host_vec;
-    if (metadata->query_end_offsets.size() == global_lengths.size() + 1 &&
-        metadata->query_end_offsets.front() == 0) {
-      metadata->query_end_offsets.erase(metadata->query_end_offsets.begin());
-    }
-    CHECK_EQ(metadata->query_end_offsets.size(), global_lengths.size())
+    const auto& q_cu_seq_lens = attention_metadata.q_cu_seq_lens_host_;
+    CHECK_EQ(q_cu_seq_lens.size(), global_lengths.size() + 1)
         << "cache-shard query and KV lengths must describe the same batch";
+    metadata->query_end_offsets.assign(q_cu_seq_lens.begin() + 1,
+                                       q_cu_seq_lens.end());
     const bool is_prefill = attention_metadata.is_prefill() ||
                             attention_metadata.is_chunked_prefill();
     metadata->local_kv_lengths.reserve(global_lengths.size());
@@ -175,6 +170,8 @@ std::shared_ptr<KVShardBatchMetadata> build_kv_shard_batch_metadata(
     }
 #endif
   }
+  metadata->local_slot_mapping =
+      localize_kv_shard_slots(attention_metadata.slot_mapping, layout);
   return metadata;
 }
 

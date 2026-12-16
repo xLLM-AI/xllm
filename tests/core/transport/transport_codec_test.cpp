@@ -1047,6 +1047,7 @@ TEST(TransportCodecTest, GenerationParamsAcceptLegacyAndExplicitZeroSeed) {
 
 TEST(TransportCodecTest, CacheDiTResolvedParametersSurviveProtoRoundTrip) {
   DiTGenerationParams source;
+  source.num_inference_steps = 4;
   source.enable_cache_dit = true;
   source.cache_dit_params.fn_compute_blocks = 2;
   source.cache_dit_params.bn_compute_blocks = 1;
@@ -1055,6 +1056,7 @@ TEST(TransportCodecTest, CacheDiTResolvedParametersSurviveProtoRoundTrip) {
   source.cache_dit_params.max_continuous_cached_steps = -1;
   source.cache_dit_params.enable_taylorseer = false;
   source.cache_dit_params.taylorseer_order = 2;
+  source.cache_dit_params.static_step_mask = "1010";
   proto::DiTGenerationParams encoded;
   ASSERT_TRUE(source.to_proto(&encoded));
   DiTGenerationParams decoded;

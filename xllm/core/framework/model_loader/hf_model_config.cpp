@@ -21,7 +21,7 @@ limitations under the License.
 #include <filesystem>
 #include <optional>
 #include <string>
-#include <utility>
+#include <string_view>
 
 #include "core/framework/model/model_type.h"
 #include "core/util/json_reader.h"
@@ -30,9 +30,20 @@ limitations under the License.
 
 namespace xllm {
 
+ModelLoadMode model_load_mode(std::string_view backend) {
+  return backend == "vlm" ? ModelLoadMode::ALLOW_MULTIMODAL
+                          : ModelLoadMode::TEXT_ONLY;
+}
+
+bool supports_multimodal(const std::string& model_type, ModelLoadMode mode) {
+  return mode == ModelLoadMode::ALLOW_MULTIMODAL &&
+         ModelRegistry::get_multimodal_processor_factory(
+             canonical_model_registration_name(model_type)) != nullptr;
+}
+
 std::string get_model_type(const JsonReader& reader,
                            const std::filesystem::path& model_path,
-                           std::optional<std::string> backend) {
+                           ModelLoadMode mode) {
   // Prefer model_type (e.g. LLM/VLM); fall back to model_name for configs
   // that only have model_name (e.g. LongCat-Image: {"model_name":
   // "LongCat-Image"}).
@@ -54,8 +65,7 @@ std::string get_model_type(const JsonReader& reader,
 
   const bool is_qwen35_native_model_type =
       *model_type == "qwen3_5" || *model_type == "qwen3_5_moe";
-  const bool use_vlm_model_type = backend.has_value() && *backend == "vlm";
-  if (!is_qwen35_native_model_type || use_vlm_model_type) {
+  if (!is_qwen35_native_model_type || mode == ModelLoadMode::ALLOW_MULTIMODAL) {
     return *model_type;
   }
 
@@ -72,7 +82,7 @@ std::string get_model_type(const JsonReader& reader,
 }
 
 std::string get_model_type(const std::filesystem::path& model_path,
-                           std::optional<std::string> backend) {
+                           std::string_view backend) {
   JsonReader reader;
   const std::filesystem::path model_index_path =
       model_path / "model_index.json";
@@ -95,7 +105,7 @@ std::string get_model_type(const std::filesystem::path& model_path,
                << model_path;
   }
 
-  return get_model_type(reader, model_path, std::move(backend));
+  return get_model_type(reader, model_path, model_load_mode(backend));
 }
 
 std::string get_model_backend(const std::filesystem::path& model_path) {

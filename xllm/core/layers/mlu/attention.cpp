@@ -70,7 +70,7 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
   } else {
     output = torch::empty_like(query);
   }
-  if (attn_metadata.is_dummy) {
+  if (attn_metadata.q_cu_seq_lens_host_.size() == 1) {
     return std::make_tuple(output, output_lse);
   }
 
@@ -91,7 +91,8 @@ std::tuple<torch::Tensor, std::optional<torch::Tensor>> AttentionImpl::forward(
 
   const bool skip_process_cache =
       enable_mla &&
-      (only_prefill || use_fused_mla_qkv_ || attn_metadata.max_query_len() > 1);
+      (only_prefill || use_fused_mla_qkv_ ||
+       util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1);
   if (!skip_process_cache) {
     xllm::kernel::ReshapePagedCacheParams reshape_paged_cache_params;
     reshape_paged_cache_params.key = key.view({-1, num_kv_heads, head_size_});
@@ -223,27 +224,28 @@ void AttentionImpl::prefill_forward(
     }
   }
 
-  xllm::kernel::mlu::batch_prefill(query,
-                                   key,
-                                   value,
-                                   output,
-                                   output_lse,
-                                   attn_metadata.q_cu_seq_lens,
-                                   attn_metadata.kv_cu_seq_lens,
-                                   /*alibi_slope=*/std::nullopt,
-                                   /*alibi_bias=*/std::nullopt,
-                                   /*q_quant_scale=*/std::nullopt,
-                                   /*k_quant_scale=*/std::nullopt,
-                                   /*v_quant_scale=*/std::nullopt,
-                                   /*out_quant_scale=*/std::nullopt,
-                                   block_tables,
-                                   attn_metadata.max_query_len(),
-                                   attn_metadata.max_seq_len,
-                                   scale_,
-                                   /*is_causal=*/true,
-                                   sliding_window_,
-                                   /*compute_dtype=*/"float",
-                                   return_lse);
+  xllm::kernel::mlu::batch_prefill(
+      query,
+      key,
+      value,
+      output,
+      output_lse,
+      attn_metadata.q_cu_seq_lens,
+      attn_metadata.kv_cu_seq_lens,
+      /*alibi_slope=*/std::nullopt,
+      /*alibi_bias=*/std::nullopt,
+      /*q_quant_scale=*/std::nullopt,
+      /*k_quant_scale=*/std::nullopt,
+      /*v_quant_scale=*/std::nullopt,
+      /*out_quant_scale=*/std::nullopt,
+      block_tables,
+      util::max_query_len(attn_metadata.q_cu_seq_lens_host_),
+      attn_metadata.max_seq_len,
+      scale_,
+      /*is_causal=*/true,
+      sliding_window_,
+      /*compute_dtype=*/"float",
+      return_lse);
 }
 
 void AttentionImpl::decoder_forward(

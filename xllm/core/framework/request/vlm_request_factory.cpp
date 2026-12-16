@@ -167,6 +167,14 @@ std::shared_ptr<Request> VLMRequestFactory::create(
     return nullptr;
   }
 
+  if (!mm_data.empty() && !processor_->supports_multimodal()) {
+    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                        "Media input requires a multimodal model.",
+                        sp.service_request_id,
+                        sp.source_xservice_addr);
+    return nullptr;
+  }
+
   const bool supplied_tokens = prompt_tokens.has_value();
   std::vector<int32_t> tokens =
       supplied_tokens ? std::move(*prompt_tokens) : std::vector<int32_t>{};
@@ -526,6 +534,13 @@ VLMRequestFactory::prepare_chat_prompt(std::vector<Message> messages,
 
   MMData mm_data;
   if (!mm_inputs.empty()) {
+    if (!processor_->supports_multimodal()) {
+      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                          "Media input requires a multimodal model.",
+                          sp.service_request_id,
+                          sp.source_xservice_addr);
+      return std::nullopt;
+    }
     Timer preprocess_timer;
     const bool processed = processor_->process_multimodal(mm_inputs, mm_data);
     HISTOGRAM_OBSERVE(

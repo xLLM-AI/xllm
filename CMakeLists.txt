@@ -183,9 +183,6 @@ endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/vcpkg.cmake")
 
-set(CPPREST_EXCLUDE_WEBSOCKETS ON CACHE BOOL "Exclude websockets functionality." FORCE)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-format-truncation")
-
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_LIST_DIR}/cmake)
 set(_XLLM_MUSIFY_COPTS "")
 
@@ -290,8 +287,8 @@ find_package(Threads REQUIRED)
 set(GFLAGS_USE_TARGET_NAMESPACE TRUE)
 find_package(gflags CONFIG REQUIRED)
 find_package(glog CONFIG REQUIRED)
+find_package(spdlog CONFIG REQUIRED)
 find_package(folly CONFIG REQUIRED)
-find_package(leveldb CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(absl CONFIG REQUIRED)
 find_package(Protobuf CONFIG REQUIRED)
@@ -306,7 +303,10 @@ endif()
 if(Protobuf_INCLUDE_DIRS)
   include_directories(BEFORE SYSTEM ${Protobuf_INCLUDE_DIRS})
 endif()
+find_package(unofficial-brpc CONFIG REQUIRED)
+find_package(SentencePiece REQUIRED)
 find_package(gRPC CONFIG REQUIRED)
+find_package(etcd-cpp-api CONFIG REQUIRED HINTS "/opt/xllm/etcd")
 find_package(GTest CONFIG REQUIRED)
 find_package(benchmark CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
@@ -713,12 +713,6 @@ list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR})
 list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/xllm/core)
 # Note: third_party is not added to COMMON_INCLUDE_DIRS to avoid warnings
 # Individual third_party directories are added as SYSTEM headers below
-list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/etcd_cpp_apiv3)
-
-# brpc - mark as system headers to suppress warnings from third-party code
-set(BRPC_OUTPUT_DIR ${CMAKE_BINARY_DIR}/third_party/brpc/output)
-include_directories(SYSTEM ${BRPC_OUTPUT_DIR}/include)
-link_directories(${BRPC_OUTPUT_DIR}/lib)
 
 # Mooncake - mark as system headers to suppress warnings from third-party code
 # Add third_party as SYSTEM to support #include <Mooncake/...> style includes
@@ -740,11 +734,6 @@ if(USE_CUDA)
   include_directories(SYSTEM "${CUTLASS_DIR}/include" "${CUTLASS_DIR}/tools/util/include")
 endif()
 
-# sentencepiece - mark as system headers to suppress warnings from third-party code
-# This must be added before add_subdirectory(third_party) to ensure it takes precedence
-include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sentencepiece)
-# Also add other commonly used third_party directories as system headers
-include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/third_party/minja)
 if(USE_MUSA)
   set(CMAKE_MUSA_FLAGS_DEBUG "-g -std=gnu++20 -fPIC --offload-arch=mp_31")
   set(CMAKE_MUSA_FLAGS_RELEASE "-O2 -DNDEBUG -std=gnu++20 -fPIC --offload-arch=mp_31")
@@ -781,9 +770,6 @@ foreach(backend etcd k8s_lease)
 endforeach()
 file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/mooncake_ha_runtime_libraries.txt"
      CONTENT "$<JOIN:${MOONCAKE_HA_RUNTIME_LIBRARIES},\n>")
-if(TARGET brpc-static AND NOT TARGET brpc)
-  add_library(brpc ALIAS brpc-static)
-endif()
 # Define the extension SDK before adding sibling directories so the build-tree
 # target is visible to xllm, tests, and downstream extension fixtures.
 include(native_extension)

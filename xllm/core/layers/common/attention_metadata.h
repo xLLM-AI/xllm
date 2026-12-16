@@ -27,7 +27,9 @@ namespace ffi = tvm::ffi;
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 
+#include "core/framework/model/seq_lens.h"
 #include "dsa_metadata.h"
 #include "layers/common/kv_shard_batch_metadata.h"
 
@@ -59,7 +61,7 @@ struct MegaGdnPrefillIndicesCache {
 #endif
 
 struct KPoolBatchMetadata {
-  std::vector<int32_t> q_seq_lens;
+  std::vector<int64_t> q_cu_seq_lens_host_;
   std::vector<int32_t> kv_seq_lens;
   torch::Tensor row_batch;
   torch::Tensor query_starts;
@@ -98,26 +100,17 @@ struct Fa3AttentionMetadata {
 // AttentionMetadataBuilder to build instances from ModelParams.
 class AttentionMetadata {
  public:
-  void set_query_lengths(std::vector<int32_t> lengths);
-  const std::vector<int32_t>& q_seq_lens_vec() const {
-    static const std::vector<int32_t> empty;
-    return host_query_lengths_ ? host_query_lengths_->values_ : empty;
-  }
-  torch::Tensor query_lengths_host_tensor() const;
-  int64_t max_query_len() const {
-    return host_query_lengths_ ? host_query_lengths_->maximum_ : 0;
-  }
-  void use_query_layout(const AttentionMetadata& source);
+  AttentionMetadata() = default;
+  explicit AttentionMetadata(std::vector<int64_t> q_cu_seq_lens)
+      : q_cu_seq_lens_host_(std::move(q_cu_seq_lens)) {}
   bool is_prefill() const { return use_ragged_kv_; }
   bool is_chunked_prefill() const { return use_paged_prefill_; }
 
+  std::vector<int64_t> q_cu_seq_lens_host_{0};
   torch::Tensor q_cu_seq_lens;
   torch::Tensor kv_seq_lens_host;
-  // Matches q_cu_seq_lens; consumers account for any leading zero.
-  std::vector<int64_t> q_cu_seq_lens_host_vec;
   torch::Tensor kv_cu_seq_lens;
   torch::Tensor kv_seq_lens;
-  torch::Tensor q_seq_lens;
   std::vector<int32_t> kv_seq_lens_vec;
 
   torch::Tensor block_table;
@@ -139,7 +132,6 @@ class AttentionMetadata {
   bool use_paged_prefill_ = false;
   // Run prefill attention without writing key/value tensors to paged cache.
   bool prefill_without_cache = false;
-  bool is_dummy = false;
   // Whether to apply causal mask. Default: true.
   bool is_causal = true;
 #if defined(USE_DCU)
@@ -164,14 +156,6 @@ class AttentionMetadata {
   // cache. Since pages are fixed-size (block_size), the last page may be
   // partially filled. Shape: [batch_size]. Type: int32.
   torch::Tensor paged_kv_last_page_len;
-  // Query/Output index pointer tensor for decode mode with tensor core.
-  // Similar to row_splits in ragged tensor: cumulative sum of sequence lengths.
-  // qo_indptr[i] is the start index of sequence i in the packed query/output
-  // tensor, qo_indptr[i+1] is the end index (exclusive). qo_indptr[0] = 0,
-  // qo_indptr[batch_size] = total_tokens. Shape: [batch_size + 1]. Type: int32.
-  // Used when use_tensor_core=true. If not defined (use .defined() to check),
-  // will be created internally in batch_decode.
-  std::optional<torch::Tensor> qo_indptr;
   // FlashInfer execution plan information for attention computation.
   // Contains kernel URI and plan tensor that specifies how to execute the
   // attention kernel. Only updated at layer 0 (shared across all layers). The
@@ -180,12 +164,6 @@ class AttentionMetadata {
 #if defined(USE_CUDA) || defined(USE_MUSA)
   std::shared_ptr<PlanInfo> plan_info;
 #endif
-  // for CUDA graph - CPU tensors for plan_info update (avoid .to(CPU) during
-  // graph capture) torch::Tensor q_cu_seq_lens_host;      // Prefill mode:
-  // q_cu_seq_lens on CPU torch::Tensor kv_cu_seq_lens_host;    // Prefill mode:
-  // kv_cu_seq_lens on CPU torch::Tensor paged_kv_indptr_host;    // Decode
-  // mode: paged_kv_indptr on CPU torch::Tensor kv_seq_lens_host;        //
-  // Decode mode (tensor_core) / NPU: kv_seq_lens on CPU for CUDA graph
   bool enable_cuda_graph = false;
 
   // for GDN attention
@@ -226,16 +204,6 @@ class AttentionMetadata {
   // Non-cumulative per-sequence lengths for chunked_prefill mode.
   std::vector<int64_t> kv_seq_lens_host_vec;
 #endif
-
- private:
-  class HostQueryLengths final {
-   public:
-    explicit HostQueryLengths(std::vector<int32_t> lengths);
-
-    std::vector<int32_t> values_;
-    int32_t maximum_;
-  };
-  std::shared_ptr<HostQueryLengths> host_query_lengths_;
 };
 
 }  // namespace xllm::layer

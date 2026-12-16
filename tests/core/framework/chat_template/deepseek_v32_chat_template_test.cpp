@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "framework/chat_template/deepseek_v32_cpp_template.h"
+#include "core/framework/chat_template/deepseek_v32_chat_template.h"
 
 #include <gtest/gtest.h>
 
@@ -22,9 +22,8 @@ limitations under the License.
 
 namespace xllm {
 
-TEST(DeepseekV32CppTemplate, PreservesLastUserThinkingAfterDroppingDeveloper) {
-  const TokenizerArgs args;
-  const DeepseekV32CppTemplate encoder(args);
+TEST(DeepseekV32ChatTemplate, PreservesLastUserThinkingAfterDroppingDeveloper) {
+  const DeepseekV32ChatTemplate encoder;
   ChatMessages messages;
   messages.emplace_back("developer", "old instruction");
   messages.emplace_back("user", "hello");
@@ -37,11 +36,10 @@ TEST(DeepseekV32CppTemplate, PreservesLastUserThinkingAfterDroppingDeveloper) {
             "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜><think>");
 }
 
-TEST(DeepseekV32CppTemplate, SnapshotsCustomBosToken) {
-  TokenizerArgs args;
-  args.bos_token("<custom-bos>");
-  const DeepseekV32CppTemplate encoder(args);
-  args.bos_token("<changed-bos>");
+TEST(DeepseekV32ChatTemplate, SnapshotsCustomBosToken) {
+  std::string bos_token = "<custom-bos>";
+  const DeepseekV32ChatTemplate encoder(bos_token);
+  bos_token = "<changed-bos>";
   ChatMessages messages;
   messages.emplace_back("user", "hello");
 
@@ -51,9 +49,8 @@ TEST(DeepseekV32CppTemplate, SnapshotsCustomBosToken) {
   EXPECT_EQ(*prompt, "<custom-bos><｜User｜>hello<｜Assistant｜></think>");
 }
 
-TEST(DeepseekV32CppTemplate, RendersHistoryWithoutUserMessages) {
-  const TokenizerArgs args;
-  const DeepseekV32CppTemplate encoder(args);
+TEST(DeepseekV32ChatTemplate, RendersHistoryWithoutUserMessages) {
+  const DeepseekV32ChatTemplate encoder;
   ChatMessages messages;
   constexpr int32_t kMessageCount = 64;
   messages.reserve(kMessageCount);
@@ -69,8 +66,8 @@ TEST(DeepseekV32CppTemplate, RendersHistoryWithoutUserMessages) {
   EXPECT_EQ(*prompt, expected);
 }
 
-TEST(DeepseekV32CppTemplate, PreservesLongPayloadBytesAndLiteralPlaceholders) {
-  const DeepseekV32CppTemplate encoder{TokenizerArgs()};
+TEST(DeepseekV32ChatTemplate, PreservesLongPayloadBytesAndLiteralPlaceholders) {
+  const DeepseekV32ChatTemplate encoder;
   const std::string literals =
       "中文🙂{content}{thinking_content}{reasoning}{tool_calls}{dsml_token}";
   const std::string system_content =
@@ -104,10 +101,8 @@ TEST(DeepseekV32CppTemplate, PreservesLongPayloadBytesAndLiteralPlaceholders) {
   }
 }
 
-TEST(DeepseekV32CppTemplate, BasicUserMessage) {
-  TokenizerArgs args;
-  args.bos_token("<｜begin▁of▁sentence｜>");
-  DeepseekV32CppTemplate encoder(args);
+TEST(DeepseekV32ChatTemplate, BasicUserMessage) {
+  const DeepseekV32ChatTemplate encoder;
 
   ChatMessages messages;
   messages.emplace_back("user", "hello");
@@ -120,10 +115,8 @@ TEST(DeepseekV32CppTemplate, BasicUserMessage) {
   EXPECT_NE(prompt->find("<｜User｜>hello<｜Assistant｜>"), std::string::npos);
 }
 
-TEST(DeepseekV32CppTemplate, DefaultThinkingModeIsChat) {
-  TokenizerArgs args;
-  args.bos_token("<｜begin▁of▁sentence｜>");
-  DeepseekV32CppTemplate encoder(args);
+TEST(DeepseekV32ChatTemplate, DefaultThinkingModeIsChat) {
+  const DeepseekV32ChatTemplate encoder;
 
   ChatMessages messages;
   messages.emplace_back("user", "hello");
@@ -136,10 +129,8 @@ TEST(DeepseekV32CppTemplate, DefaultThinkingModeIsChat) {
   EXPECT_EQ(prompt->find("<think>"), std::string::npos);
 }
 
-TEST(DeepseekV32CppTemplate, ThinkingModeEnabledByKwargs) {
-  TokenizerArgs args;
-  args.bos_token("<｜begin▁of▁sentence｜>");
-  DeepseekV32CppTemplate encoder(args);
+TEST(DeepseekV32ChatTemplate, ThinkingModeEnabledByKwargs) {
+  const DeepseekV32ChatTemplate encoder;
 
   ChatMessages messages;
   messages.emplace_back("user", "hello");
@@ -153,10 +144,8 @@ TEST(DeepseekV32CppTemplate, ThinkingModeEnabledByKwargs) {
   EXPECT_NE(prompt->find("<think>"), std::string::npos);
 }
 
-TEST(DeepseekV32CppTemplate, ReportsRenderedGenerationMode) {
-  TokenizerArgs args;
-  args.bos_token("<｜begin▁of▁sentence｜>");
-  DeepseekV32CppTemplate encoder(args);
+TEST(DeepseekV32ChatTemplate, ReportsRenderedGenerationMode) {
+  const DeepseekV32ChatTemplate encoder;
   ChatMessages messages;
   messages.emplace_back("user", "hello");
 
@@ -171,10 +160,8 @@ TEST(DeepseekV32CppTemplate, ReportsRenderedGenerationMode) {
   EXPECT_EQ(reasoning->generation_mode, ChatTemplateGenerationMode::REASONING);
 }
 
-TEST(DeepseekV32CppTemplate, ToolsInjectionFormat) {
-  TokenizerArgs args;
-  args.bos_token("<｜begin▁of▁sentence｜>");
-  DeepseekV32CppTemplate encoder(args);
+TEST(DeepseekV32ChatTemplate, ToolsInjectionFormat) {
+  const DeepseekV32ChatTemplate encoder;
 
   ChatMessages messages;
   messages.emplace_back("user", "weather in beijing");
@@ -203,10 +190,8 @@ TEST(DeepseekV32CppTemplate, ToolsInjectionFormat) {
             std::string::npos);
 }
 
-TEST(DeepseekV32CppTemplate, ToolsInjectedAsNewSystemMessage) {
-  TokenizerArgs args;
-  args.bos_token("<｜begin▁of▁sentence｜>");
-  DeepseekV32CppTemplate encoder(args);
+TEST(DeepseekV32ChatTemplate, ToolsInjectedAsNewSystemMessage) {
+  const DeepseekV32ChatTemplate encoder;
 
   ChatMessages messages;
   messages.emplace_back("system", "You are helpful.");
@@ -232,10 +217,8 @@ TEST(DeepseekV32CppTemplate, ToolsInjectedAsNewSystemMessage) {
   EXPECT_LT(tools_pos, content_pos);
 }
 
-TEST(DeepseekV32CppTemplate, DropThinkingOnlyWhenLastMessageIsUser) {
-  TokenizerArgs args;
-  args.bos_token("<｜begin▁of▁sentence｜>");
-  DeepseekV32CppTemplate encoder(args);
+TEST(DeepseekV32ChatTemplate, DropThinkingOnlyWhenLastMessageIsUser) {
+  const DeepseekV32ChatTemplate encoder;
 
   // user -> assistant(with reasoning) -> tool
   ChatMessages messages;
@@ -283,8 +266,38 @@ Message make_tool_assistant(int32_t call_count) {
   return assistant;
 }
 
-TEST(DeepseekV32CppTemplate, PreservesEmptyAndBinaryToolResults) {
-  const DeepseekV32CppTemplate encoder{TokenizerArgs()};
+TEST(DeepseekV32ChatTemplate, InvalidArgumentsOnlyEmptyTheAffectedCall) {
+  const DeepseekV32ChatTemplate encoder;
+  ChatMessages messages = {{"user", "run tools"},
+                           make_tool_assistant(/*call_count=*/2),
+                           {"tool", "unknown"},
+                           {"tool", "found"},
+                           {"user", "continue"}};
+  auto& arguments = messages[1].tool_calls->front().function.arguments;
+  arguments = "{}";
+  const auto expected = encoder.apply(messages);
+  ASSERT_TRUE(expected.has_value());
+  ASSERT_NE(
+      expected->find("<｜DSML｜invoke name=\"lookup\">\n\n"
+                     "</｜DSML｜invoke>\n<｜DSML｜invoke name=\"lookup\">\n"
+                     "<｜DSML｜parameter name=\"query\" string=\"true\">value"),
+      std::string::npos);
+  for (const char* raw : {"{bad",
+                          "[1,2]",
+                          "42",
+                          "true",
+                          "null",
+                          R"("oops")",
+                          R"("{\"key\":1}")",
+                          ""}) {
+    SCOPED_TRACE(raw);
+    arguments = raw;
+    EXPECT_EQ(encoder.apply(messages), expected);
+  }
+}
+
+TEST(DeepseekV32ChatTemplate, PreservesEmptyAndBinaryToolResults) {
+  const DeepseekV32ChatTemplate encoder;
   const std::string tool_content =
       std::string("工具结果🙂") + '\0' +
       "{content}{thinking_content}{reasoning}{tool_calls}{dsml_token}";
@@ -317,8 +330,8 @@ TEST(DeepseekV32CppTemplate, PreservesEmptyAndBinaryToolResults) {
   EXPECT_EQ(*prompt, expected);
 }
 
-TEST(DeepseekV32CppTemplate, ConsecutiveToolResultsKeepRoundBoundaries) {
-  const DeepseekV32CppTemplate encoder{TokenizerArgs()};
+TEST(DeepseekV32ChatTemplate, ConsecutiveToolResultsKeepRoundBoundaries) {
+  const DeepseekV32ChatTemplate encoder;
   ChatMessages messages;
   messages.emplace_back("user", "run tools");
   messages.emplace_back(make_tool_assistant(/*call_count=*/3));
@@ -346,8 +359,8 @@ TEST(DeepseekV32CppTemplate, ConsecutiveToolResultsKeepRoundBoundaries) {
   }
 }
 
-TEST(DeepseekV32CppTemplate, PartialToolResultsLeaveResultBlockOpen) {
-  const DeepseekV32CppTemplate encoder{TokenizerArgs()};
+TEST(DeepseekV32ChatTemplate, PartialToolResultsLeaveResultBlockOpen) {
+  const DeepseekV32ChatTemplate encoder;
   ChatMessages messages;
   messages.emplace_back("user", "run tools");
   messages.emplace_back(make_tool_assistant(/*call_count=*/2));
@@ -358,8 +371,8 @@ TEST(DeepseekV32CppTemplate, PartialToolResultsLeaveResultBlockOpen) {
   EXPECT_EQ(prompt->substr(prompt->size() - ending.size()), ending);
 }
 
-TEST(DeepseekV32CppTemplate, RejectsToolResultAfterInterveningUser) {
-  const DeepseekV32CppTemplate encoder{TokenizerArgs()};
+TEST(DeepseekV32ChatTemplate, RejectsToolResultAfterInterveningUser) {
+  const DeepseekV32ChatTemplate encoder;
   ChatMessages messages;
   messages.emplace_back("user", "run tools");
   messages.emplace_back(make_tool_assistant(/*call_count=*/1));
@@ -370,8 +383,8 @@ TEST(DeepseekV32CppTemplate, RejectsToolResultAfterInterveningUser) {
                "Tool message does not follow assistant");
 }
 
-TEST(DeepseekV32CppTemplate, RejectsMoreResultsThanAssistantCalls) {
-  const DeepseekV32CppTemplate encoder{TokenizerArgs()};
+TEST(DeepseekV32ChatTemplate, RejectsMoreResultsThanAssistantCalls) {
+  const DeepseekV32ChatTemplate encoder;
   ChatMessages messages;
   messages.emplace_back("user", "run tools");
   messages.emplace_back(make_tool_assistant(/*call_count=*/1));

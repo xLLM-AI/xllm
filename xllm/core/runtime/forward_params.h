@@ -168,7 +168,13 @@ class ForwardInput final {
   bool from_packed_attachment(const proto::PackedForwardInput& metadata,
                               const butil::IOBuf& attachment);
 
-  bool has_multimodal() const { return input_params.multimodal.has_value(); }
+  bool uses_vlm_transport() const {
+    return input_params.multimodal.has_value();
+  }
+
+  bool uses_mrope() const {
+    return host_positions().defined() && host_positions().dim() == 2;
+  }
 
   ForwardInput clone() const;
   ForwardInput to(const torch::Device& device, torch::ScalarType dtype) const;

@@ -423,15 +423,15 @@ void build_deepseek_v4_sparse_metadata(DSAMetadata& dsa,
   torch::Device device(/*type=*/torch::kCPU);
   if (dsa.input_positions.defined()) {
     device = dsa.input_positions.device();
-  } else if (dsa.seq_lens_q.defined()) {
-    device = dsa.seq_lens_q.device();
+  } else if (dsa.q_seq_lens.defined()) {
+    device = dsa.q_seq_lens.device();
   } else if (dsa.actual_seq_lengths_kv.defined()) {
     device = dsa.actual_seq_lengths_kv.device();
   }
   for (auto* lengths : {&dsa.actual_seq_lengths_query,
                         &dsa.actual_seq_lengths_kv,
                         &dsa.kv_cu_seq_lens,
-                        &dsa.seq_lens_q,
+                        &dsa.q_seq_lens,
                         &dsa.seq_lens}) {
     if (lengths->defined() && lengths->device() != device) {
       *lengths = lengths->to(device);
@@ -496,7 +496,7 @@ void build_deepseek_v4_sparse_metadata(DSAMetadata& dsa,
   const torch::Tensor query_lens =
       cu_seqlens_q.dim() > 0 && cu_seqlens_q.size(/*dim=*/0) > 1
           ? cu_seqlens_q.slice(/*dim=*/0, /*start=*/1).clone()
-          : dsa.seq_lens_q;
+          : dsa.q_seq_lens;
   const auto& key_lens = dsa.seq_lens.defined() ? dsa.seq_lens : seqused_kv;
   if (!query_lens.defined() || query_lens.numel() == 0 ||
       key_lens.numel() == 0) {

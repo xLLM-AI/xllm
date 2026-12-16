@@ -502,12 +502,12 @@ std::pair<torch::Tensor, torch::Tensor> npu_mega_chunk_gdn(
     torch::Tensor& v,
     torch::Tensor& g,
     torch::Tensor& beta,
-    const std::optional<float>& scale = std::nullopt,
-    const std::optional<torch::Tensor>& initial_state = std::nullopt,
-    bool output_final_state = false,
-    const std::optional<torch::Tensor>& cu_seqlens = std::nullopt,
-    c10::ArrayRef<int32_t> q_seq_lens = {},
-    bool use_qk_l2norm_in_kernel = false);
+    const std::optional<float>& scale,
+    const std::optional<torch::Tensor>& initial_state,
+    bool output_final_state,
+    const torch::Tensor& cu_seqlens,
+    c10::ArrayRef<int64_t> q_cu_seq_lens_host,
+    bool use_qk_l2norm_in_kernel);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> npu_mega_gdn_prefill(
     const torch::Tensor& mixed_qkv,

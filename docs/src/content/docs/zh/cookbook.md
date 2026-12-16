@@ -14,6 +14,7 @@ description: "xLLM 实践示例和部署案例"
 | Qwen | [Qwen3.5](/zh/cookbook/autoregressive_models/qwen/qwen3_5/)、[Qwen3](/zh/cookbook/autoregressive_models/qwen/qwen3/)、[Qwen3-Next](/zh/cookbook/autoregressive_models/qwen/qwen3_next/)、[Qwen3-VL](/zh/cookbook/autoregressive_models/qwen/qwen3_vl/)、[Qwen2.5-VL](/zh/cookbook/autoregressive_models/qwen/qwen2_5_vl/) |
 | DeepSeek | [DeepSeek-V4](/zh/cookbook/autoregressive_models/deepseek/deepseek_v4/)、[DeepSeek-V3.2](/zh/cookbook/autoregressive_models/deepseek/deepseek_v3_2/)、[DeepSeek-V3.1](/zh/cookbook/autoregressive_models/deepseek/deepseek_v3_1/)、[DeepSeek-V3](/zh/cookbook/autoregressive_models/deepseek/deepseek_v3/)、[DeepSeek-R1](/zh/cookbook/autoregressive_models/deepseek/deepseek_r1/) |
 | GLM | [GLM-5.3-Flash](/zh/cookbook/autoregressive_models/glm/glm_5_3_flash/)、[GLM-5.2](/zh/cookbook/autoregressive_models/glm/glm_5_2/)、[GLM-5.1](/zh/cookbook/autoregressive_models/glm/glm_5_1/)、[GLM-5](/zh/cookbook/autoregressive_models/glm/glm_5/) |
+| MiniMax | [MiniMax-M3](/zh/cookbook/autoregressive_models/minimax/minimax_m3/) |
 
 ## 扩散模型
 

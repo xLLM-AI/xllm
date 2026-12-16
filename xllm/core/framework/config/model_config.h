@@ -38,7 +38,6 @@ class ModelConfig final {
   void from_json(const JsonReader& json);
   void append_config_json(nlohmann::ordered_json& config_json) const;
   void initialize();
-  void normalize_cpp_chat_template(const std::string& model_type);
 
   [[nodiscard]] static bool is_python_model_impl(std::string_view model_impl);
 
@@ -63,8 +62,6 @@ class ModelConfig final {
          "mm_download_headers",
          "flashinfer_workspace_buffer_size",
          "use_audio_in_video",
-         "use_cpp_chat_template",
-         "use_minijinja",
          "audio_max_upload_file_mb",
          "audio_max_decode_duration_s"}};
     return kOptionCategory;
@@ -104,10 +101,6 @@ class ModelConfig final {
   PROPERTY(int32_t, flashinfer_workspace_buffer_size) = 128 * 1024 * 1024;
 
   PROPERTY(bool, use_audio_in_video) = false;
-
-  PROPERTY(bool, use_cpp_chat_template) = true;
-
-  PROPERTY(bool, use_minijinja) = false;
 
   PROPERTY(int32_t, audio_max_upload_file_mb) = 25;
 

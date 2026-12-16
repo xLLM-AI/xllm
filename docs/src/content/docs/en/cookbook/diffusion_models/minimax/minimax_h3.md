@@ -103,7 +103,8 @@ from another model, or mismatched tags are not valid substitutes.
 
 ## Start the service
 
-Start the installed xLLM server on four available NPUs:
+MiniMax-H3 requires the Python pipeline on Ascend. Start the server on four
+available NPUs with resident weights and eager execution.
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
@@ -113,6 +114,7 @@ export HCCL_BUFFSIZE=256
 
 xllm serve \
   --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3 \
+  --model_impl=python --enable_graph=false --enable_rolling_load=false \
   --tp_size=2 --sp_size=2 --cfg_size=1 --vae_size=4 \
   --text_encoder_tp_size=1 --dit_h3_task_type=fl2va \
   --dit_laser_attention_enabled=false --dit_sparse_attention_enabled=false \
@@ -128,19 +130,11 @@ following arguments:
 | Four NPUs | `4` | `2` | `2` | `4` |
 | Eight NPUs | `8` | `2` | `4` | `8` |
 
-`--vae_size` sets the VAE process group size independently of TP/SP and does
-not contribute to the `TP * SP * CFG * DP` product. It must be positive and
-divide `--nnodes`. The layouts above distribute spatial video tiles across
-all NPUs for decoding, then gather and stitch the results. This setting does
-not parallelize audio VAE decoding. This example uses FP32 video decoding. Each
-participating NPU loads the complete video VAE weights and
-holds the gathered tiles; allow device memory for these weights and decode
-intermediates before enabling this configuration.
-
-Set `--vae_size=1` for local VAE decoding without changing TP/SP. When spatial
-tiling is unnecessary or there are fewer tiles than VAE ranks, each
-participating rank uses local decoding, so increasing `--vae_size` does not
-provide tile parallelism for those inputs.
+`--vae_size` must equal `--nnodes` for H3. The VAE group uses the same ranks
+as the transformer, so the world size is still `TP * SP * CFG * DP`. The
+video decoder distributes spatial tiles across the group when there are
+enough tiles for all ranks. Otherwise the driver decodes locally. By default
+each rank loads the full FP32 video decoder. The driver decodes the audio.
 
 `--max_body_size` allows for internal transfer of generated tensors; do not size
 it based on the compressed MP4. The standard checkpoint has 56 attention heads,
@@ -186,8 +180,6 @@ To enable Laser on Ascend NPUs, change the service argument above to
 checkpoint, text conditioning, request fields and parallel layout described
 in this recipe; enabling Laser does not run the text encoder.
 
-For the Python pipeline, set
-`--model_impl=python --dit_laser_attention_enabled=true`.
 FL2VA accepts TP/SP decompositions on four or eight NPUs with
 `TP * SP = --nnodes`, CFG1, DP1, and `--vae_size=--nnodes`. Checkpoint dimensions
 must satisfy the divisibility requirements above. The worker loads Laser
@@ -316,10 +308,9 @@ frame and optionally a second entry for the last frame, in that order. Set
 `name` and `modality` to `image` on each entry. For a last frame alone, use
 `name=last_image`. For Base64 input, set `type` to
 `base64` and put the encoded image bytes in `base64`. Generate the prompt
-embedding and token tags with the same images in the same order. This request
-format also works with `--model_impl=python`. The Python video encoder starts
-on the host and moves to the NPU on the first keyframe request on each TP
-leader. Subsequent requests reuse the resident encoder.
+embedding and token tags with the same images in the same order. The video
+encoder starts on the host and moves to the NPU on the first keyframe request
+on each TP leader. Subsequent requests reuse the resident encoder.
 
 The current service supports batch one and `num_videos_per_prompt=1`.
 For `num_frames`, H3 aligns the canvas to whole VAE clips within 5–15 seconds.

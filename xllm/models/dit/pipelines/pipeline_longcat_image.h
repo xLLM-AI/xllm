@@ -68,11 +68,14 @@ inline ModelParams build_longcat_prefill_params(const torch::Tensor& positions,
   }
   params.meta.q_max_seq_len = seq_len;
   params.meta.kv_max_seq_len = seq_len;
-  params.attention.host.q_seq_lens = {static_cast<int32_t>(seq_len)};
-  auto per_seq_lens = torch::tensor(params.attention.host.q_seq_lens,
+  params.attention.host.q_cu_seq_lens = {0, static_cast<int32_t>(seq_len)};
+  auto per_seq_lens = torch::tensor({static_cast<int32_t>(seq_len)},
                                     /*options=*/torch::kInt)
                           .to(device);
-  params.attention.device.q_seq_lens = per_seq_lens;
+  params.attention.device.q_cu_seq_lens =
+      torch::tensor(params.attention.host.q_cu_seq_lens,
+                    /*options=*/torch::kInt)
+          .to(device);
   params.attention.device.kv_seq_lens = per_seq_lens;
   params.meta.batch_forward_type = BatchForwardType::PREFILL;
   return params;

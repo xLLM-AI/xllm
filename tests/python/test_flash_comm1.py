@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import replace
+from itertools import pairwise
 from types import SimpleNamespace
 
 import pytest
@@ -48,35 +49,34 @@ def _input_batch(num_tokens: int, scheduled: tuple[int, ...], device: torch.devi
     return InputBatch(
         input_ids=torch.zeros(num_tokens, dtype=torch.long, device=device),
         positions=torch.zeros(num_tokens, dtype=torch.long, device=device),
-        num_reqs=len(scheduled),
         num_tokens=num_tokens,
-        num_tokens_after_padding=num_tokens,
-        num_scheduled_tokens=scheduled,
-        num_computed_tokens=(0,) * len(scheduled),
         query_start_loc=tuple(starts),
         is_prefilling=(True,) * len(scheduled),
         is_padding=None,
-        is_dummy=False,
     )
 
 
-def _flashcomm_inputs(num_tokens: int, **overrides: bool) -> tuple[InputBatch, SimpleNamespace]:
+def _flashcomm_inputs(num_tokens: int, **overrides: list[int] | bool) -> tuple[InputBatch, SimpleNamespace]:
     scheduled = (num_tokens,) if num_tokens else ()
     metadata = _metadata(num_tokens, **overrides)
     return _input_batch(num_tokens, scheduled, torch.device("cpu")), metadata
 
 
 def _gdn_build(builder: Qwen3_5GdnMetadataBuilder, metadata: SimpleNamespace) -> GdnMetadata:
-    lengths_host = getattr(metadata, "q_seq_lens_host", None)
-    if metadata.is_prefill and lengths_host is not None:
-        lengths = tuple(int(value) for value in lengths_host.tolist())
+    if metadata.is_prefill:
+        lengths = tuple(end - start for start, end in pairwise(metadata.q_cu_seq_lens_host_values))
     else:
         lengths = (1,) * metadata.slot_mapping.numel()
     return builder.build(_input_batch(sum(lengths), lengths, metadata.slot_mapping.device), metadata)
 
 
-def _metadata(num_tokens: int, **overrides: bool) -> SimpleNamespace:
-    fields = {"is_prefill": True, "is_chunked_prefill": False, "is_mixed": False, "is_dummy": False}
+def _metadata(num_tokens: int, **overrides: list[int] | bool) -> SimpleNamespace:
+    fields = {
+        "is_prefill": True,
+        "is_chunked_prefill": False,
+        "is_mixed": False,
+        "q_cu_seq_lens_host_values": [0, num_tokens],
+    }
     fields.update(overrides)
     return SimpleNamespace(slot_mapping=torch.zeros(num_tokens, dtype=torch.int32), **fields)
 
@@ -136,9 +136,9 @@ def test_prefill_threshold(num_tokens: int, active: bool) -> None:
         assert context.local_num_tokens * context.tp_size >= num_tokens
 
 
-@pytest.mark.parametrize("excluded", ["is_mixed", "is_dummy"])
-def test_excluded_batches_keep_replicated_rows(excluded: str) -> None:
-    assert FlashComm1MetadataBuilder(2, 0, 0).build(*_flashcomm_inputs(33, **{excluded: True})) is None
+@pytest.mark.parametrize("overrides", [{"is_mixed": True}, {"q_cu_seq_lens_host_values": [0]}])
+def test_excluded_batches_keep_replicated_rows(overrides: dict[str, list[int] | bool]) -> None:
+    assert FlashComm1MetadataBuilder(2, 0, 0).build(*_flashcomm_inputs(33, **overrides)) is None
 
 
 def test_decode_stays_replicated_and_pure_chunked_prefill_can_shard() -> None:
@@ -359,7 +359,6 @@ def test_distributed_gdn_preserves_prefill_and_decode_state(
     metadata.slot_mapping = metadata.slot_mapping.to(device)
     metadata.linear_state_indices = torch.tensor([1, 2], dtype=torch.int32, device=device)
     metadata.has_initial_state = torch.zeros(2, dtype=torch.bool, device=device)
-    metadata.q_seq_lens_host = torch.tensor([17, 20], dtype=torch.int32)
     metadata.q_cu_seq_lens = torch.tensor([0, 17, 37], dtype=torch.int32, device=device)
     metadata.q_cu_seq_lens_host_values = [0, 17, 37]
     plan = FlashComm1MetadataBuilder(world_size, rank, 0).build(_input_batch(37, (17, 20), device), metadata)
@@ -517,7 +516,6 @@ def test_distributed_mmrs_gdn_preserves_state_and_decode(
     metadata.slot_mapping = metadata.slot_mapping.to(device)
     metadata.linear_state_indices = torch.tensor([1, 2], dtype=torch.int32, device=device)
     metadata.has_initial_state = torch.zeros(2, dtype=torch.bool, device=device)
-    metadata.q_seq_lens_host = torch.tensor([17, 20], dtype=torch.int32)
     metadata.q_cu_seq_lens = torch.tensor([0, 17, 37], dtype=torch.int32, device=device)
     metadata.q_cu_seq_lens_host_values = [0, 17, 37]
     plan = FlashComm1MetadataBuilder(world_size, rank, 0).build(_input_batch(37, (17, 20), device), metadata)

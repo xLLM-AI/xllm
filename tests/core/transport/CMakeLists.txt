@@ -28,10 +28,6 @@ cc_test(
 if(USE_NPU)
   target_link_libraries(worker_transport_test PRIVATE nnopbase)
 endif()
-target_link_options(worker_transport_test PRIVATE
-  "-Wl,--whole-archive"
-  "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
-  "-Wl,--no-whole-archive")
 
 cc_test(
   NO_NPU_RUNTIME
@@ -53,10 +49,6 @@ cc_test(
 if(USE_NPU)
   target_link_libraries(shared_memory_output_test PRIVATE nnopbase)
 endif()
-target_link_options(shared_memory_output_test PRIVATE
-  "-Wl,--whole-archive"
-  "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
-  "-Wl,--no-whole-archive")
 
 cc_test(
   NO_NPU_RUNTIME
@@ -67,10 +59,6 @@ cc_test(
 if(USE_NPU)
   target_link_libraries(shared_memory_input_test PRIVATE nnopbase)
 endif()
-target_link_options(shared_memory_input_test PRIVATE
-  "-Wl,--whole-archive"
-  "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
-  "-Wl,--no-whole-archive")
 
 cc_test(
   NAME transport_codec_test
@@ -80,7 +68,3 @@ cc_test(
 if(USE_NPU)
   target_link_libraries(transport_codec_test PRIVATE nnopbase)
 endif()
-target_link_options(transport_codec_test PRIVATE
-  "-Wl,--whole-archive"
-  "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
-  "-Wl,--no-whole-archive")

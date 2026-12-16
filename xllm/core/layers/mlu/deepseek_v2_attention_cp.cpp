@@ -41,7 +41,8 @@ torch::Tensor DeepseekV2AttentionImpl::forward_cp(
          "or reused top-k state.";
   CHECK(is_prefill_or_chunked_prefill)
       << "deepseek_v32 context parallel only supports prefill batches.";
-  const bool use_dcp = enable_mla_cache_sharding_ && !attn_metadata.is_dummy;
+  const bool use_dcp = enable_mla_cache_sharding_ &&
+                       attn_metadata.q_cu_seq_lens_host_.size() > 1;
   std::optional<torch::Tensor> k_cache_scale = kv_cache.get_k_cache_scale();
   QueryPrep query_prep = prep_query(hidden_states);
 
@@ -54,7 +55,8 @@ torch::Tensor DeepseekV2AttentionImpl::forward_cp(
   int64_t candidate_topk = 0;
   const DsaTopkState* reused_topk =
       topk_transfer != nullptr ? topk_transfer->input() : nullptr;
-  const bool compute_topk = !attn_metadata.is_dummy && reused_topk == nullptr;
+  const bool compute_topk =
+      attn_metadata.q_cu_seq_lens_host_.size() > 1 && reused_topk == nullptr;
 
   Device device(hidden_states.device());
   CHECK(cp_comm_stream_ != nullptr)
@@ -155,7 +157,6 @@ torch::Tensor DeepseekV2AttentionImpl::forward_cp(
                                          k_gathered,
                                          index_cache,
                                          attn_metadata,
-                                         cp_ctx.gathered_slot_mapping,
                                          cp_ctx,
                                          index_cache_scale);
       topk_state.emplace(std::get<0>(index_out), std::get<1>(index_out));
@@ -188,7 +189,7 @@ torch::Tensor DeepseekV2AttentionImpl::forward_cp(
         v32_cp::reorder_to_local_shard(global_topk.context_lens(), cp_ctx));
   }
 
-  if (attn_metadata.is_dummy) {
+  if (attn_metadata.q_cu_seq_lens_host_.size() == 1) {
     topk_state.reset();
   } else {
     if (reused_topk != nullptr) {
@@ -213,7 +214,9 @@ torch::Tensor DeepseekV2AttentionImpl::forward_cp(
 
   AttentionMetadata kernel_metadata =
       build_mla_attention_metadata(attn_metadata, topk_state);
-  kernel_metadata.use_query_layout(cp_ctx.local_attn_metadata);
+  kernel_metadata.q_cu_seq_lens = cp_ctx.local_attn_metadata.q_cu_seq_lens;
+  kernel_metadata.q_cu_seq_lens_host_ =
+      cp_ctx.local_attn_metadata.q_cu_seq_lens_host_;
 
   torch::Tensor attn_output_local;
   if (use_dcp && attn_metadata.is_chunked_prefill()) {

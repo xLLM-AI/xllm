@@ -19,6 +19,7 @@
 !docker/Dockerfile.*
 !docker/requirements*.txt
 !docker/install_*.sh
+!docker/etcd-cpp-api-config.cmake
 !docker/ascend/
 !docker/ascend/**
 !docker/cuda/

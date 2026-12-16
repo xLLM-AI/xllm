@@ -199,7 +199,6 @@ ForwardInput make_vlm_transport_input() {
   input.input_params.meta.num_sequences = 1;
   input.input_params.meta.batch_id = 47;
   input.input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
-  input.input_params.attention.host.q_seq_lens = {2};
   input.input_params.attention.host.q_cu_seq_lens = {0, 2};
   input.input_params.attention.host.kv_seq_lens = {2};
   input.input_params.attention.host.new_cache_slots = {3, 4};
@@ -272,7 +271,6 @@ TYPED_TEST(NoncontiguousSharedMemoryInputTest,
       source.token_ids = torch::tensor({11, 23}, torch::kInt32);
       source.positions = torch::tensor({0, 1}, torch::kInt32);
       source.input_params.meta.num_sequences = 1;
-      source.input_params.attention.host.q_seq_lens = {2};
       source.input_params.attention.host.q_cu_seq_lens = {0, 2};
       source.input_params.attention.host.kv_seq_lens = {2};
       source.sampling_params.logits_indices() =
@@ -345,7 +343,6 @@ TEST(BatchPackedInputTest, PackedCopyKeepsStagingAliveAfterSourceRelease) {
     source.positions = torch::tensor({0, 1}, torch::kInt32);
     source.input_params.meta.num_sequences = 1;
     source.input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
-    source.input_params.attention.host.q_seq_lens = {2};
     source.input_params.attention.host.q_cu_seq_lens = {0, 2};
     source.input_params.attention.host.kv_seq_lens = {2};
 
@@ -438,7 +435,6 @@ TEST(BatchPackedInputTest, MaterializedShmReadRebindsTaggedTensorArena) {
   source.positions = torch::tensor({0, 1}, torch::kInt32);
   source.input_params.meta.num_sequences = 1;
   source.input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
-  source.input_params.attention.host.q_seq_lens = {2};
   source.input_params.attention.host.q_cu_seq_lens = {0, 2};
   source.input_params.attention.host.kv_seq_lens = {2};
   source.input_params.attention.host.new_cache_slots = {3, 4};
@@ -508,8 +504,6 @@ TEST(BatchPackedInputTest, MaterializedShmReadRebindsTaggedTensorArena) {
       source.input_params.attention.host.block_tables));
   EXPECT_TRUE(tensor_equals_vector<int32_t>(
       materialized_input.sampling_params.logits_indices().cpu(), {1}));
-  EXPECT_EQ(materialized_input.input_params.attention.host.q_seq_lens,
-            std::vector<int32_t>({2}));
   EXPECT_EQ(materialized_input.input_params.attention.host.q_cu_seq_lens,
             std::vector<int32_t>({0, 2}));
   EXPECT_EQ(materialized_input.input_params.attention.host.kv_seq_lens,
@@ -811,7 +805,7 @@ TEST(BatchPackedInputTest, NativeVlmDecodeKeepsDomainWithoutVisionData) {
   ASSERT_TRUE(source.to_packed_proto(&payload));
   ForwardInput lazy_input;
   ASSERT_TRUE(lazy_input.from_packed_proto(payload));
-  ASSERT_TRUE(lazy_input.has_multimodal());
+  ASSERT_TRUE(lazy_input.uses_vlm_transport());
   const auto prepared =
       lazy_input.to(torch::Device(torch::kCPU), torch::kFloat32);
   EXPECT_TRUE(prepared.input_params.meta.batch_forward_type.is_decode());
@@ -820,7 +814,7 @@ TEST(BatchPackedInputTest, NativeVlmDecodeKeepsDomainWithoutVisionData) {
   ForwardInput llm_input;
   DiTForwardInput dit_input;
   ASSERT_TRUE(llm_input.from_packed_proto(payload));
-  EXPECT_TRUE(llm_input.has_multimodal());
+  EXPECT_TRUE(llm_input.uses_vlm_transport());
   EXPECT_FALSE(dit_input.from_packed_proto(payload));
   payload.mutable_payload()->at(10) = 3;
   EXPECT_FALSE(lazy_input.from_packed_proto(payload));
@@ -836,10 +830,10 @@ TEST(BatchPackedInputTest, PackedDecodeReplacesMultimodalIdentity) {
   ASSERT_TRUE(source.to_packed_proto(&payload));
   ForwardInput decoded(/*is_multimodal=*/true);
   ASSERT_TRUE(decoded.from_packed_proto(payload));
-  EXPECT_FALSE(decoded.has_multimodal());
+  EXPECT_FALSE(decoded.uses_vlm_transport());
   const ForwardInput prepared =
       decoded.to(torch::Device(torch::kCPU), torch::kFloat32);
-  EXPECT_FALSE(prepared.has_multimodal());
+  EXPECT_FALSE(prepared.uses_vlm_transport());
   EXPECT_TRUE(prepared.token_ids.device().is_cpu());
   EXPECT_TRUE(torch::equal(prepared.token_ids, source.token_ids));
 }
@@ -862,7 +856,7 @@ TEST(BatchPackedInputTest, NativeDiTPackedProtoRejectsMalformedPayloads) {
       read_packed_uint64(packed_input.payload(), /*offset=*/32);
 
   std::vector<std::pair<std::string, std::string>> malformed_payloads;
-  malformed_payloads.reserve(14);
+  malformed_payloads.reserve(15);
   malformed_payloads.emplace_back("empty", "");
   malformed_payloads.emplace_back("truncated header",
                                   packed_input.payload().substr(0, 39));
@@ -893,6 +887,11 @@ TEST(BatchPackedInputTest, NativeDiTPackedProtoRejectsMalformedPayloads) {
   overwrite_packed_uint64(malformed_payloads.back().second,
                           /*offset=*/16,
                           std::numeric_limits<uint64_t>::max());
+  malformed_payloads.emplace_back("missing static step mask",
+                                  packed_input.payload());
+  overwrite_packed_uint64(malformed_payloads.back().second,
+                          /*offset=*/16,
+                          descriptor_bytes - sizeof(uint64_t));
   malformed_payloads.emplace_back(
       "truncated arena",
       packed_input.payload().substr(0, packed_input.payload().size() - 1));
@@ -1037,7 +1036,6 @@ TEST(BatchPackedInputTest, PackedProtoRejectsLegacyTokenLayout) {
   input.positions = torch::tensor({0, 1}, torch::kInt32);
   input.input_params.meta.num_sequences = 1;
   input.input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
-  input.input_params.attention.host.q_seq_lens = {2};
   input.input_params.attention.host.q_cu_seq_lens = {0, 2};
   input.input_params.attention.host.kv_seq_lens = {2};
   input.sample_sequence_ids = {"legacy#0"};
@@ -1154,7 +1152,7 @@ TEST(BatchPackedInputTest, SnapshotRetainsDomainAndIndependentHostMetadata) {
     return retained;
   }();
   EXPECT_EQ(snapshot.attention.host.kv_seq_lens, (std::vector<int32_t>{2}));
-  EXPECT_TRUE(snapshot.has_multimodal());
+  ASSERT_TRUE(snapshot.multimodal.has_value());
   ASSERT_EQ(snapshot.multimodal->deep_stacks.size(), 1u);
   EXPECT_TRUE(torch::equal(snapshot.multimodal->deep_stacks[0],
                            torch::tensor({1.0F, 3.0F})));
@@ -1208,7 +1206,7 @@ TEST(BatchPackedInputTest, VlmDraftConversionExcludesTargetOnlyState) {
       torch::tensor({17}, torch::kInt32);
   target.input_params.linear_state_validity_mask = {0};
   auto draft = make_llm_draft_input(target);
-  EXPECT_FALSE(draft.has_multimodal());
+  EXPECT_FALSE(draft.uses_vlm_transport());
   EXPECT_TRUE(torch::equal(draft.token_ids, target.token_ids));
   EXPECT_TRUE(torch::equal(draft.positions, target.positions));
   EXPECT_TRUE(draft.input_params.embedding.linear_state_ids.empty());

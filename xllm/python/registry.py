@@ -89,6 +89,11 @@ def _register_builtin_models() -> None:
         "qwen3_moe",
     )
     _register_model_path(
+        "xllm.python.models.minimax_m3",
+        "MiniMaxM3ForCausalLM",
+        "minimax_m3_vl",
+    )
+    _register_model_path(
         "xllm.python.models.qwen3_5",
         "Qwen3_5ForCausalLM",
         "Qwen3_5ForCausalLM",

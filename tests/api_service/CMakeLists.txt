@@ -33,9 +33,8 @@ cc_test(
     GTest::gtest_main
     nlohmann_json::nlohmann_json
     glog::glog
+    unofficial::brpc::brpc
 )
-target_link_libraries(anthropic_service_test PRIVATE brpc leveldb::leveldb OpenSSL::SSL OpenSSL::Crypto protobuf::libprotobuf)
-add_dependencies(anthropic_service_test brpc-static)
 
 cc_test(
   NAME
@@ -128,7 +127,7 @@ cc_test(
     mm_service_utils_test.cpp
   DEPS
     proto::xllm_proto
-    brpc
+    unofficial::brpc::brpc
     GTest::gtest_main
 )
 
@@ -230,9 +229,8 @@ cc_test(
     GTest::gtest_main
     nlohmann_json::nlohmann_json
     glog::glog
+    unofficial::brpc::brpc
 )
-target_link_libraries(openai_service_test PRIVATE brpc leveldb::leveldb OpenSSL::SSL OpenSSL::Crypto protobuf::libprotobuf)
-add_dependencies(openai_service_test brpc-static)
 
 option(XLLM_ENABLE_SDK_TESTS
        "Enable official SDK compatibility tests in CTest"
@@ -304,6 +302,7 @@ cc_test(
     anthropic_request_utils_test.cpp
   DEPS
     api_service
+    :rust_chat_template
     GTest::gtest_main
   ENVIRONMENT
     "${_api_json_test_env}"

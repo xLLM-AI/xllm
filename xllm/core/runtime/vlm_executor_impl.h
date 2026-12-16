@@ -66,6 +66,8 @@ class VlmExecutorImpl : public ExecutorImpl {
   std::unique_ptr<EncoderCache> encoder_cache_;
 
  private:
+  void prepare_multimodal_embeddings(const torch::Tensor& tokens,
+                                     ModelParams& params);
   torch::Tensor collapse_mrope_decode_positions(
       const torch::Tensor& positions) const;
 };

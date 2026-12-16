@@ -109,12 +109,21 @@ void DiTAsyncResponseProcessor::wait_completion() {
 
 void DiTAsyncResponseProcessor::process_completed_request(
     std::shared_ptr<DiTRequest> request) {
+  if (request->cancel_if_disconnected()) {
+    return;
+  }
+  // Closing the control socket can cancel a job while its POST is still open.
+  if (request->cancelled()) {
+    process_failed_request(
+        std::move(request),
+        {StatusCode::CANCELLED, "Video generation cancelled"});
+    return;
+  }
   const bool disable_log_stats = disable_log_stats_;
   response_threadpool_.schedule([disable_log_stats,
                                  request = std::move(request)]() {
     // Skip expensive generate_output() if the client has already disconnected.
-    request->update_connection_status();
-    if (request->cancelled()) {
+    if (request->cancel_if_disconnected()) {
       return;
     }
 
@@ -213,7 +222,7 @@ std::vector<DiTBatch> DiTDynamicBatchScheduler::prepare_batch() {
   auto read_next_active_request =
       [&read_next_request](std::shared_ptr<DiTRequest>& next_request) {
         while (read_next_request(next_request)) {
-          next_request->update_connection_status();
+          next_request->cancel_if_disconnected();
           if (!next_request->cancelled()) {
             return true;
           }
@@ -288,18 +297,8 @@ std::vector<DiTBatch> DiTDynamicBatchScheduler::schedule_request(
 }
 
 void DiTDynamicBatchScheduler::process_batch_output() {
-  // Remove requests whose clients have already disconnected before
-  // scheduling them into the (potentially multi-threaded) response pool.
   for (auto& request : running_requests_) {
-    request->update_connection_status();
-  }
-  auto it = std::remove_if(running_requests_.begin(),
-                           running_requests_.end(),
-                           [](const auto& req) { return req->cancelled(); });
-  running_requests_.erase(it, running_requests_.end());
-
-  for (auto& request : running_requests_) {
-    response_handler_->process_completed_request(request);
+    response_handler_->process_completed_request(std::move(request));
   }
 
   running_requests_.clear();

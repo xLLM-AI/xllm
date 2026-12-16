@@ -167,7 +167,7 @@ class MtpDecoderLayerImplBase : public torch::nn::Module {
 
     torch::Tensor embedding_data = input_params.embedding.input_embedding;
     // for dummy data parallel run, we set a empty embedding
-    if (attn_metadata.is_dummy) {
+    if (attn_metadata.q_cu_seq_lens_host_.size() == 1) {
       const int64_t embed_cols = mtp_hidden_state_width(model_args_);
       embedding_data =
           torch::zeros({embed.size(0), embed_cols}, embed.options());

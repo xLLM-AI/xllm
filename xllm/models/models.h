@@ -20,7 +20,6 @@ limitations under the License.
 #include "dit/pipelines/pipeline_flux2.h"                // IWYU pragma: keep
 #include "dit/pipelines/pipeline_flux_control.h"         // IWYU pragma: keep
 #include "dit/pipelines/pipeline_flux_fill.h"            // IWYU pragma: keep
-#include "dit/pipelines/pipeline_minimax_h3.h"           // IWYU pragma: keep
 #include "dit/pipelines/pipeline_qwenimage_edit_plus.h"  // IWYU pragma: keep
 #include "dit/pipelines/pipeline_wan_i2v.h"              // IWYU pragma: keep
 #include "llm/deepseek_v4.h"                             // IWYU pragma: keep
@@ -29,6 +28,7 @@ limitations under the License.
 #include "llm/deepseek_v4_mtp.h"                         // IWYU pragma: keep
 #include "llm/glm5_dspark.h"                             // IWYU pragma: keep
 #include "llm/glm5_next.h"                               // IWYU pragma: keep
+#include "llm/minimax_m3.h"                              // IWYU pragma: keep
 #include "llm/qwen3.h"                                   // IWYU pragma: keep
 #include "llm/qwen3_5.h"                                 // IWYU pragma: keep
 #include "llm/qwen3_5_mtp.h"                             // IWYU pragma: keep

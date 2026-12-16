@@ -236,13 +236,23 @@ TEST(KVCacheEstimationTest, RuntimeBudgetCapsBeforeVlmEncoderReservation) {
   context.worker_memory = {
       {8 * 1024 * 1024, 10 * 1024 * 1024},
   };
-  context.is_multimodal = true;
+  runtime_options.backend(/*value=*/"vlm");
+  const KVCacheCapacity text =
+      KVCacheEstimator(model_args).estimate(runtime_options, context);
+  EXPECT_EQ(text.cache_size_in_bytes(), 5 * 1024 * 1024);
 
+  model_args.supports_multimodal(/*value=*/true);
   const KVCacheCapacity capacity =
       KVCacheEstimator(model_args).estimate(runtime_options, context);
 
   // min(8 MiB - 20%, 5 MiB) - 1 MiB = 4 MiB.
   EXPECT_EQ(capacity.cache_size_in_bytes(), 4 * 1024 * 1024);
+
+  runtime_options.cache_namespace(
+      /*cache_namespace=*/CacheNamespace::SPEC_DRAFT);
+  const KVCacheCapacity draft =
+      KVCacheEstimator(model_args).estimate(runtime_options, context);
+  EXPECT_EQ(draft.cache_size_in_bytes(), text.cache_size_in_bytes());
 }
 
 TEST(KVCacheEstimationTest, SleepingWeightsKeepTheirFutureDeviceCapacity) {
@@ -285,8 +295,11 @@ TEST(KVCacheEstimationTest, SleepingWeightReservationPrecedesExplicitKvCap) {
 TEST(KVCacheEstimationTest, VirtualMemoryBudgetBypassesWorkerAndRuntimeCaps) {
   ModelArgs model_args = make_standard_args();
   runtime::Options runtime_options;
-  runtime_options.max_memory_utilization(0.1).max_cache_size(1024).block_size(
-      16);
+  model_args.supports_multimodal(/*value=*/true);
+  runtime_options.max_memory_utilization(0.1)
+      .max_cache_size(1024)
+      .max_encoder_cache_size(/*value=*/1)
+      .block_size(16);
 
   KVCacheEstimateContext context;
   context.dtype = torch::kFloat16;
@@ -353,8 +366,8 @@ TEST(KVCacheEstimationTest, RuntimeLayerwiseBudgetsIgnoreGlobalSplit) {
   context.dtype = torch::kFloat16;
   context.world_size = 2;
   context.virtual_memory_cache_size = 1024 * 1024;
-  KVCacheEstimateContext multimodal_context = context;
-  multimodal_context.is_multimodal = true;
+  ModelArgs multimodal_args = model_args;
+  multimodal_args.supports_multimodal(/*value=*/true);
 
   for (const int32_t global_split_size : {1, 4}) {
     SCOPED_TRACE(global_split_size);
@@ -374,15 +387,14 @@ TEST(KVCacheEstimationTest, RuntimeLayerwiseBudgetsIgnoreGlobalSplit) {
     const KVCacheCapacity draft =
         KVCacheEstimator(model_args).estimate(draft_runtime, context);
     const KVCacheCapacity multimodal =
-        KVCacheEstimator(model_args)
-            .estimate(split_runtime, multimodal_context);
+        KVCacheEstimator(multimodal_args).estimate(split_runtime, context);
 
     // A full-attention layer costs 2048 bytes per block. Split ranks retain
     // two owned layers and one scratch layer; unsplit paths retain all four.
     EXPECT_EQ(split.n_blocks(), 170);
     EXPECT_EQ(unsplit.n_blocks(), 128);
     EXPECT_EQ(draft.n_blocks(), 128);
-    EXPECT_EQ(multimodal.n_blocks(), 128);
+    EXPECT_EQ(multimodal.n_blocks(), split.n_blocks());
   }
 }
 
@@ -765,14 +777,14 @@ TEST_F(SharedStaticRuntimeEstimationTest, VlmTp4UsesOnlyDecoderCacheGeometry) {
   KVCacheEstimateContext context;
   context.dtype = torch::kBFloat16;
   context.world_size = 4;
-  context.is_multimodal = true;
+  args.supports_multimodal(/*value=*/true);
   context.virtual_memory_cache_size = 256 * 1024 * 1024;
   const KVCacheCapacity vlm = KVCacheEstimator(args).estimate(options, context);
   const KVCacheShape vlm_shape(vlm, args, /*world_size=*/4);
 
   args.model_type("qwen3_5_text").mm_num_hidden_layers(0).mm_hidden_size(0);
   options.backend("llm");
-  context.is_multimodal = false;
+  args.supports_multimodal(/*value=*/false);
   const KVCacheCapacity text =
       KVCacheEstimator(args).estimate(options, context);
   const KVCacheShape text_shape(text, args, /*world_size=*/4);
@@ -1329,7 +1341,7 @@ TEST(KVCacheEstimationTest, MultimodalRuntimeReservesMtpCheckpoints) {
   context.dtype = torch::kFloat16;
   context.world_size = 1;
   context.virtual_memory_cache_size = 1024 * 1024;
-  context.is_multimodal = true;
+  model_args.supports_multimodal(/*value=*/true);
 
   const KVCacheCapacity capacity =
       KVCacheEstimator(model_args).estimate(runtime_options, context);
@@ -1725,7 +1737,7 @@ TEST(KVCacheEstimationTest, MultimodalMtpReservesPerTokenRecurrentCheckpoints) {
   context.dtype = torch::kFloat16;
   context.world_size = 1;
   context.worker_memory = {{256LL << 20, 256LL << 20}};
-  context.is_multimodal = true;
+  model_args.supports_multimodal(/*value=*/true);
   const KVCacheCapacity ordinary =
       KVCacheEstimator(model_args).estimate(options, context);
   options.num_speculative_tokens(4);
@@ -2186,10 +2198,17 @@ TEST(KVCacheEstimationTest, InstancePrefillSettingsControlSwaBurstReservation) {
   for (const bool fair : {false, true}) {
     SchedulerConfig::get_instance().enable_dp_fair_token_budget(!fair);
     options.enable_dp_fair_token_budget(fair);
+    const runtime::Options runtime_options =
+        create_runtime_options(options, {});
     const KVCacheCapacity capacity =
-        KVCacheEstimator(model_args)
-            .estimate(create_runtime_options(options, {}), context);
+        KVCacheEstimator(model_args).estimate(runtime_options, context);
     EXPECT_EQ(capacity.swa_count(), fair ? 50 : 146);
+
+    ModelArgs multimodal_args = model_args;
+    multimodal_args.supports_multimodal(/*value=*/true);
+    const KVCacheCapacity multimodal =
+        KVCacheEstimator(multimodal_args).estimate(runtime_options, context);
+    EXPECT_EQ(multimodal.swa_count(), capacity.swa_count());
   }
   options.max_tokens_per_chunk_for_prefill(-1);
   const KVCacheCapacity automatic_capacity =
@@ -2201,13 +2220,6 @@ TEST(KVCacheEstimationTest, InstancePrefillSettingsControlSwaBurstReservation) {
       KVCacheEstimator(model_args)
           .estimate(create_runtime_options(options, {}), context);
   EXPECT_EQ(full_prefill_capacity.swa_count(), 146);
-  options.enable_chunked_prefill(true);
-  // Multimodal capacity retains the existing full-budget estimate.
-  context.is_multimodal = true;
-  const KVCacheCapacity capacity =
-      KVCacheEstimator(model_args)
-          .estimate(create_runtime_options(options, {}), context);
-  EXPECT_EQ(capacity.swa_count(), 146);
   SchedulerConfig::get_instance() = saved_config;
 }
 

@@ -96,7 +96,7 @@ torch::Tensor DeepseekV2AttentionImpl::forward_dcp(
     bool is_prefill_or_chunked_prefill,
     DsaTopkTransfer* topk_transfer) {
   CHECK(enable_mla_cache_sharding_);
-  CHECK(!attn_metadata.is_dummy);
+  CHECK(attn_metadata.q_cu_seq_lens_host_.size() > 1);
   CHECK(dcp_decode_context_ != nullptr);
 
   if (attn_metadata.is_prefill() && hidden_states.size(/*dim=*/0) == 0) {

@@ -857,6 +857,32 @@ TEST(ContinuousSchedulerTest, ResponseWorkersUseInstanceThreadCount) {
   }
 }
 
+TEST(DiTAsyncResponseProcessorTest, CancelledVideoReturnsErrorToWaitingCaller) {
+  int responses = 0;
+  DiTRequestState state(
+      DiTInputParams{},
+      DiTGenerationParams{},
+      [&responses](const DiTRequestOutput& output) {
+        ++responses;
+        EXPECT_TRUE(output.cancelled);
+        EXPECT_TRUE(output.outputs.empty());
+        EXPECT_TRUE(output.status.has_value());
+        if (output.status) {
+          EXPECT_EQ(output.status->code(), StatusCode::CANCELLED);
+        }
+        return true;
+      },
+      DiTRequestKind::kVideo);
+  auto request =
+      std::make_shared<DiTRequest>("video", "", "", std::move(state));
+  request->set_cancel();
+  DiTAsyncResponseProcessor processor(/*num_response_handling_threads=*/1,
+                                      /*disable_log_stats=*/true);
+  processor.process_completed_request(std::move(request));
+  processor.wait_completion();
+  EXPECT_EQ(responses, 1);
+}
+
 TEST(DiTAsyncResponseProcessorTest, ResponseWorkersUseExplicitThreadCount) {
   ScopedConfigValue<int32_t> global_response_threads(
       ServiceConfig::get_instance().num_response_handling_threads(), 1);

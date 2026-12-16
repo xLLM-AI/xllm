@@ -141,9 +141,8 @@ def _assert_fia_capacity_graphs(
     metadata = SimpleNamespace(
         slot_mapping=torch.arange(rows, device=device, dtype=torch.int32),
         block_table=table,
-        q_seq_lens=torch.ones(rows, device=device, dtype=torch.int32),
-        q_cu_seq_lens=torch.arange(1, rows + 1, device=device, dtype=torch.int32),
-        q_cu_seq_lens_host_values=list(range(1, rows + 1)),
+        q_cu_seq_lens=torch.arange(rows + 1, device=device, dtype=torch.int32),
+        q_cu_seq_lens_host_values=list(range(rows + 1)),
         kv_seq_lens=lengths,
         kv_seq_lens_host_values=[512] * rows,
         kv_cu_seq_lens=None,

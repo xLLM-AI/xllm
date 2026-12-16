@@ -187,7 +187,6 @@ def test_grouped_moe_collectives_and_local_range(
     def grouped_moe(inputs: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
         assert inputs.shape[0] == (3 if dp_size == 2 else 2)
         assert kwargs["start_expert_id"] == layer.local_expert_start
-        assert kwargs["num_experts_per_rank"] == layer.num_local_experts
         assert kwargs["num_total_experts"] == layer.num_experts
         assert kwargs["swiglu_limit"] == config.swiglu_limit
         calls.append("grouped")

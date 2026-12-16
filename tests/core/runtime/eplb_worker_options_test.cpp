@@ -384,26 +384,15 @@ TEST_F(EplbWorkerOptionsTest, ModelImplementationFollowsTargetAndDraftOptions) {
 
     auto verify_dummy_input = [&]<typename Input>(const ModelContext& context) {
       Input input;
-      auto& batch = input.input_params.meta.execution_batch;
-      batch.num_reqs = 2;
-      batch.num_tokens = 2;
-      batch.num_scheduled_tokens = {1, 1};
-      batch.num_computed_tokens = {5, 6};
-      batch.is_prefilling = {false, false};
-      batch.query_start_loc = {0, 1, 2};
+      auto& batch = input.input_params.meta.is_prefilling_;
+      batch.emplace(std::vector<uint8_t>{0, 0});
       build_dummy_forward_input(input, /*query_width=*/3, context);
       EXPECT_EQ(input.token_ids.numel(), 3);
       EXPECT_EQ(input.token_ids.device(), device);
       EXPECT_EQ(input.positions.numel(), 3);
       EXPECT_EQ(input.input_params.embedding.linear_state_indices.numel(), 3);
-      EXPECT_EQ(batch.num_reqs, is_python ? 0 : 2);
-      EXPECT_EQ(batch.num_tokens, is_python ? 3 : 2);
-      EXPECT_EQ(batch.num_scheduled_tokens.empty(), is_python);
-      EXPECT_EQ(batch.num_computed_tokens.empty(), is_python);
-      EXPECT_EQ(batch.is_prefilling.empty(), is_python);
-      const std::vector<int32_t> expected_starts =
-          is_python ? std::vector<int32_t>{0} : std::vector<int32_t>{0, 1, 2};
-      EXPECT_EQ(batch.query_start_loc, expected_starts);
+      ASSERT_TRUE(batch);
+      EXPECT_EQ(batch->empty(), is_python);
     };
     verify_dummy_input.template operator()<ForwardInput>(target_context);
     verify_dummy_input.template operator()<ForwardInput>(derived_context);

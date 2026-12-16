@@ -42,7 +42,6 @@ class KVCapacityPlanner final {
       torch::ScalarType dtype,
       int64_t world_size,
       const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
-      bool is_multimodal = false,
       int64_t reserved_memory_bytes = 0);
 
   // A speculative pair defers VMM preparation until both state budgets and
@@ -58,7 +57,6 @@ class KVCapacityPlanner final {
   const std::vector<std::shared_ptr<WorkerClient>>& worker_clients_;
   torch::ScalarType dtype_;
   int64_t world_size_;
-  bool is_multimodal_;
   int64_t reserved_memory_bytes_;
 };
 

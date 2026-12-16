@@ -1,9 +1,3 @@
-if(USE_NPU OR USE_CUDA OR USE_MUSA OR USE_MLU OR USE_DCU)
-  include_directories(
-    ${CMAKE_SOURCE_DIR}/third_party/spdlog/include
-  )
-endif()
-
 cc_library(
   NAME
     runtime_options_creator
@@ -73,7 +67,6 @@ cc_library(
     :batch
     :worker_model_codec
     :chat_template_factory
-    :jinja_chat_template
     :models
     :model_loader
     :speculative
@@ -129,8 +122,8 @@ cc_library(
     proto::xllm_proto
 )
 
-target_link_libraries(worker_service PRIVATE brpc leveldb::leveldb protobuf::libprotobuf)
-target_link_libraries(collective_service PRIVATE brpc)
+target_link_libraries(worker_service PRIVATE unofficial::brpc::brpc protobuf::libprotobuf)
+target_link_libraries(collective_service PRIVATE unofficial::brpc::brpc)
 
 cc_library(
   NAME 
@@ -164,7 +157,6 @@ cc_library(
     :parallel_config_validation
     $<$<BOOL:${USE_NPU}>:npu_layers>
     :chat_template_factory
-    :jinja_chat_template
     glog::glog
     $<$<BOOL:${USE_MLU}>:torch_mlu>
 )

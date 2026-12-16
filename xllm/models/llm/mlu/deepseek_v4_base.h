@@ -381,7 +381,6 @@ class DeepseekV4Base {
                              const layer::DSAMetadata& dsa) const {
     attn_metadata.q_cu_seq_lens = dsa.q_cu_seq_lens;
     attn_metadata.kv_cu_seq_lens = dsa.kv_cu_seq_lens;
-    attn_metadata.q_seq_lens = dsa.q_seq_lens;
     attn_metadata.kv_seq_lens = dsa.kv_seq_lens;
   }
 

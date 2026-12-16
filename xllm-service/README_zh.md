@@ -56,12 +56,11 @@ xllm-service/
 
 ## 4. 快速开始
 #### 安装
+请先安装 Rust 和 Cargo，用于构建分词器和 MiniJinja 渲染器。
+
 ```bash
 git clone https://github.com/xLLM-AI/xllm.git
-cd xllm
-git submodule update --init third_party/brpc third_party/cpprestsdk third_party/etcd_cpp_apiv3 \
-    third_party/minja third_party/sentencepiece
-cd xllm-service
+cd xllm/xllm-service
 ```
 #### 编译
 编译执行

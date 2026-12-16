@@ -110,7 +110,6 @@ void sync_dsa_seq_metadata(AttentionMetadata& attn_metadata,
                            const DSAMetadata& dsa_metadata) {
   attn_metadata.q_cu_seq_lens = dsa_metadata.q_cu_seq_lens;
   attn_metadata.kv_cu_seq_lens = dsa_metadata.kv_cu_seq_lens;
-  attn_metadata.q_seq_lens = dsa_metadata.q_seq_lens;
   attn_metadata.kv_seq_lens = dsa_metadata.kv_seq_lens;
 }
 
@@ -164,7 +163,7 @@ AttentionMetadata DSAMetadataBuilderMlu::build(
 
   // 2. Keep DSA metadata independent while syncing base attention tensors.
   auto dsa_metadata = std::make_shared<DSAMetadata>();
-  if (attn_metadata.is_dummy) {
+  if (attn_metadata.q_cu_seq_lens_host_.size() == 1) {
     attn_metadata.dsa_metadata = std::move(dsa_metadata);
     return attn_metadata;
   }
@@ -533,10 +532,10 @@ void DSAMetadataBuilderMlu::build_seq_lengths(
   torch::Tensor q_lens;
   torch::Tensor kv_lens;
 
-  q_lens_vec = seq_lens_to_vec(attn_metadata.q_seq_lens,
-                               attn_metadata.q_seq_lens_vec(),
-                               batch_size,
-                               "q_seq_lens");
+  const auto q_seq_lens =
+      util::q_seq_lens_view(attn_metadata.q_cu_seq_lens_host_);
+  q_lens_vec.assign(q_seq_lens.begin(), q_seq_lens.end());
+  CHECK_GE(std::ssize(q_lens_vec), batch_size);
   kv_lens_vec = seq_lens_to_vec(attn_metadata.kv_seq_lens,
                                 attn_metadata.kv_seq_lens_vec,
                                 batch_size,
@@ -544,7 +543,7 @@ void DSAMetadataBuilderMlu::build_seq_lengths(
 
   q_cu_lens = attn_metadata.q_cu_seq_lens.to(torch::kInt32).contiguous();
   kv_cu_lens = attn_metadata.kv_cu_seq_lens.to(torch::kInt32).contiguous();
-  q_lens = attn_metadata.q_seq_lens.to(torch::kInt32).contiguous();
+  q_lens = q_cu_lens.diff();
   kv_lens = attn_metadata.kv_seq_lens.to(torch::kInt32).contiguous();
 
   std::vector<int32_t> index_c4_lens_vec;

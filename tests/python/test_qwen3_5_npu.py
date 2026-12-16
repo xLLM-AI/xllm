@@ -18,8 +18,6 @@ from __future__ import annotations
 
 import os
 import sys
-import types
-from dataclasses import replace
 from itertools import accumulate
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -71,7 +69,6 @@ from xllm.python.layers.npu.qwen3_5.gdn_metadata import (
 from xllm.python.layers.npu.qwen3_5.gdn_metadata_builder import (
     Qwen3_5GdnMetadataBuilder,
     _build_mega_prefill_indices,
-    _compute_mega_prefill_num_matrices,
 )
 from xllm.python.layers.npu.qwen3_5.moe import (
     NpuQwen3_5SparseMoEBlock,
@@ -148,15 +145,10 @@ def _input_batch(
     return InputBatch(
         input_ids=torch.zeros(token_capacity, dtype=torch.long, device=device),
         positions=torch.zeros(token_capacity, dtype=torch.long, device=device),
-        num_reqs=len(scheduled),
         num_tokens=total,
-        num_tokens_after_padding=token_capacity,
-        num_scheduled_tokens=scheduled,
-        num_computed_tokens=(0,) * len(scheduled),
         query_start_loc=tuple(accumulate(scheduled, initial=0)),
         is_prefilling=(True,) * len(scheduled),
         is_padding=(torch.arange(token_capacity, device=device) >= total) if token_capacity != total else None,
-        is_dummy=not scheduled,
     )
 
 
@@ -667,11 +659,10 @@ def test_npu_decode_uses_mega_fusion_boundary(monkeypatch: pytest.MonkeyPatch) -
     metadata = SimpleNamespace(
         linear_state_indices=state_indices,
         has_initial_state=None,
-        q_cu_seq_lens=None,
-        q_seq_lens_host=None,
+        q_cu_seq_lens=torch.arange(batch_size + 1, dtype=torch.int32),
+        q_cu_seq_lens_host_values=list(range(batch_size + 1)),
         is_prefill=False,
         is_chunked_prefill=False,
-        is_dummy=False,
     )
     context = ForwardContext(
         attention_backend=None,
@@ -782,10 +773,9 @@ def test_npu_gdn_uses_npu_prefill_fusion_boundary(
         linear_state_write_indices=torch.tensor([2], dtype=torch.int32),
         has_initial_state=torch.tensor([True], dtype=torch.bool),
         q_cu_seq_lens=torch.tensor([0, num_tokens], dtype=torch.int32),
-        q_seq_lens_host=torch.tensor([num_tokens], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, num_tokens],
         is_prefill=True,
         is_chunked_prefill=False,
-        is_dummy=False,
     )
     context = ForwardContext(
         attention_backend=None,
@@ -847,7 +837,7 @@ def test_npu_mtp_gdn_keeps_logical_state_rows(draft_width: int, monkeypatch: pyt
     read = write
     metadata = SimpleNamespace(
         slot_mapping=torch.zeros(2 * width, dtype=torch.int32),
-        q_seq_lens_host=torch.ones(2 * width, dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, width, 2 * width],
         linear_state_read_indices=read,
         linear_state_write_indices=write,
         num_accepted_tokens=accepted,
@@ -855,7 +845,7 @@ def test_npu_mtp_gdn_keeps_logical_state_rows(draft_width: int, monkeypatch: pyt
         max_query_len=2,
         is_prefill=False,
         is_chunked_prefill=False,
-        num_requests=2,
+        q_cu_seq_lens=torch.tensor([0, width, 2 * width], dtype=torch.int32),
         is_mixed=False,
     )
 
@@ -894,7 +884,7 @@ def test_npu_mtp_gdn_accepts_padded_graph_rows() -> None:
     accepted = torch.tensor([2] * 22 + [1] * 10, dtype=torch.int32)
     metadata = SimpleNamespace(
         slot_mapping=torch.zeros(54, dtype=torch.int32),
-        q_seq_lens_host=torch.tensor([2] * 22 + [1] * 10),
+        q_cu_seq_lens_host_values=list(accumulate([2] * 22 + [1] * 10, initial=0)),
         linear_state_read_indices=state_indices,
         linear_state_write_indices=state_indices,
         num_accepted_tokens=accepted,
@@ -902,7 +892,7 @@ def test_npu_mtp_gdn_accepts_padded_graph_rows() -> None:
         max_query_len=2,
         is_prefill=False,
         is_chunked_prefill=False,
-        num_requests=32,
+        q_cu_seq_lens=torch.tensor(list(accumulate([2] * 22 + [1] * 10, initial=0)), dtype=torch.int32),
     )
 
     result = builder.build(_input_batch(54, (2,) * 22), metadata)
@@ -959,7 +949,6 @@ def test_npu_mtp_gdn_rejects_unsupported_checkpoint_width() -> None:
         slot_mapping=torch.zeros(width, dtype=torch.int32),
         linear_state_indices=torch.ones(1, dtype=torch.int32),
         num_accepted_tokens=torch.ones(1, dtype=torch.int32),
-        num_requests=1,
         is_prefill=False,
         is_chunked_prefill=False,
         is_mixed=False,
@@ -1112,7 +1101,6 @@ def test_npu_bounded_qwen38_gdn_prefill_maps_conv_rows_after_page_boundaries(mon
         linear_state_read_indices=read,
         linear_state_write_indices=write,
         has_initial_state=torch.tensor([True, False, True, True, False, False]),
-        q_seq_lens_host=torch.ones(6, dtype=torch.int32),
         q_cu_seq_lens=torch.arange(7, dtype=torch.int32),
         q_cu_seq_lens_host_values=list(range(7)),
         is_prefill=False,
@@ -1143,7 +1131,7 @@ def test_npu_bounded_qwen38_gdn_verify_refreshes_persistent_physical_indices(mon
         num_accepted_tokens=accepted,
         is_prefill=False,
         is_chunked_prefill=False,
-        num_requests=7,
+        q_cu_seq_lens=torch.arange(7 + 1, dtype=torch.int32),
     )
     batch = _input_batch(35, (5,) * 7)
     persistent = builder.allocate_persistent(batch, source)
@@ -1210,10 +1198,10 @@ def test_npu_shared_gdn_verify_updates_persistent_physical_indices(packed: bool)
         linear_state_indices=indices,
         is_prefill=False,
         is_chunked_prefill=False,
-        num_requests=2,
+        q_cu_seq_lens=torch.tensor(list(accumulate(lengths, initial=0)), dtype=torch.int32),
         num_accepted_tokens=accepted,
         num_accepted_tokens_host_values=(1, 3),
-        q_seq_lens_host=torch.tensor(lengths, dtype=torch.int32),
+        q_cu_seq_lens_host_values=list(accumulate(lengths, initial=0)),
     )
     batch = _input_batch(4 if packed else 6, (1, 3) if packed else (3, 3))
     persistent = builder.allocate_persistent(batch, source)
@@ -1290,7 +1278,7 @@ def test_npu_slab_gdn_verify_refreshes_each_layers_role_rows(monkeypatch: pytest
         linear_state_indices=torch.tensor([1, 2, 0, -1], dtype=torch.int32),
         is_prefill=False,
         is_chunked_prefill=False,
-        num_requests=4,
+        q_cu_seq_lens=torch.arange(0, 13, 3, dtype=torch.int32),
         num_accepted_tokens=torch.tensor([1, 3, 1, 1], dtype=torch.int32),
     )
     batch = _input_batch(12, (3, 3, 3, 3))
@@ -1321,6 +1309,8 @@ def test_npu_slab_gdn_verify_refreshes_each_layers_role_rows(monkeypatch: pytest
     previous = packed.clone()
     source.linear_state_indices = torch.tensor([1, 2, 0], dtype=torch.int32)
     source.num_accepted_tokens = torch.ones(3, dtype=torch.int32)
+    source.q_cu_seq_lens_host_values = [0, 3, 6, 9]
+    source.q_cu_seq_lens = torch.tensor(source.q_cu_seq_lens_host_values, dtype=torch.int32)
     with pytest.raises(ValueError, match="packed state indices changed shape"):
         builder.update_persistent(persistent, _input_batch(9, (3, 3, 3)), source)
     assert persistent.packed_state_indices.data_ptr() == packed_pointer
@@ -1415,11 +1405,11 @@ def test_npu_shared_gdn_eager_verify_maps_logical_pages(lengths: tuple[int, int]
         linear_state_write_indices=indices,
         num_accepted_tokens=accepted,
         num_accepted_tokens_host_values=(1, 2),
-        q_seq_lens_host=torch.tensor(lengths, dtype=torch.int32),
+        q_cu_seq_lens_host_values=list(accumulate(lengths, initial=0)),
         max_query_len=2,
         is_prefill=False,
         is_chunked_prefill=False,
-        num_requests=2,
+        q_cu_seq_lens=torch.tensor(list(accumulate(lengths, initial=0)), dtype=torch.int32),
     )
     result = builder.build(_input_batch(sum(lengths), lengths), source)
     assert isinstance(result, GdnVerifyMetadata)
@@ -1446,12 +1436,12 @@ def test_npu_shared_gdn_single_token_decode_preserves_checkpoints(width: int) ->
     builder.bind_layer_caches(_shared_gdn_caches(width))
     source = SimpleNamespace(
         linear_state_indices=torch.tensor([1, 3], dtype=torch.int32),
-        q_seq_lens_host=torch.ones(2, dtype=torch.int32),
+        q_cu_seq_lens_host_values=list(range(2 + 1)),
         num_accepted_tokens=torch.tensor([width, 1], dtype=torch.int32),
         num_accepted_tokens_host_values=(width, 1),
         is_prefill=False,
         is_chunked_prefill=False,
-        num_requests=2,
+        q_cu_seq_lens=torch.tensor(list(range(2 + 1)), dtype=torch.int32),
     )
     result = builder.build(_input_batch(2, (1, 1)), source)
     assert isinstance(result, GdnVerifyMetadata)
@@ -1528,11 +1518,11 @@ def test_npu_shared_gdn_matches_dense_state_across_reordered_pages(width: int, p
         linear_state_write_indices=indices,
         num_accepted_tokens=accepted if width != 1 else None,
         num_accepted_tokens_host_values=(1, 1) if width != 1 else (),
-        q_seq_lens_host=torch.tensor(lengths, dtype=torch.int32),
+        q_cu_seq_lens_host_values=list(accumulate(lengths, initial=0)),
         max_query_len=width,
         is_prefill=False,
         is_chunked_prefill=False,
-        num_requests=2,
+        q_cu_seq_lens=torch.tensor(list(accumulate(lengths, initial=0)), dtype=torch.int32),
     )
     builder = Qwen3_5GdnMetadataBuilder(cfg)
     builder.bind_layer_caches(shared)
@@ -1543,8 +1533,6 @@ def test_npu_shared_gdn_matches_dense_state_across_reordered_pages(width: int, p
     if width != 1:
         assert isinstance(metadata, GdnVerifyMetadata)
         assert isinstance(reference_metadata, GdnVerifyMetadata)
-        assert metadata.cu_seqlens is None
-        assert reference_metadata.cu_seqlens is None
         if packed:
             assert metadata.packed_to_dense is not None
             torch.testing.assert_close(
@@ -1704,7 +1692,6 @@ def test_npu_shared_gdn_prefill_matches_dense_state_across_chunks(
     builder.bind_layer_caches(shared)
     reference_builder = Qwen3_5GdnMetadataBuilder(cfg)
     reference_builder.bind_layer_caches([reference])
-    computed = {page: 0 for page in range(1, 5)}
     steps = (
         ((1, 3), (1, 3), (129, 3), (False, False)),
         ((3, 1), (2, 4), (5, 130), (True, True)),
@@ -1712,15 +1699,11 @@ def test_npu_shared_gdn_prefill_matches_dense_state_across_chunks(
     )
     for step, (read_pages, write_pages, lengths, has_initial_state) in enumerate(steps):
         num_tokens = sum(lengths)
-        batch = replace(
-            _input_batch(num_tokens, lengths, device),
-            num_computed_tokens=tuple(computed[page] for page in read_pages),
-        )
+        batch = _input_batch(num_tokens, lengths, device)
         source = SimpleNamespace(
             linear_state_read_indices=torch.tensor(read_pages, device=device, dtype=torch.int32),
             linear_state_write_indices=torch.tensor(write_pages, device=device, dtype=torch.int32),
             has_initial_state=torch.tensor(has_initial_state, device=device, dtype=torch.bool),
-            q_seq_lens_host=torch.tensor(lengths, dtype=torch.int32),
             q_cu_seq_lens=torch.tensor(batch.query_start_loc, device=device, dtype=torch.int32),
             q_cu_seq_lens_host_values=list(batch.query_start_loc),
             is_prefill=step == 0,
@@ -1747,8 +1730,6 @@ def test_npu_shared_gdn_prefill_matches_dense_state_across_chunks(
         )
         torch.testing.assert_close(shared[1].key.index_select(0, full_rows), full_key, rtol=0, atol=0)
         torch.testing.assert_close(shared[1].value.index_select(0, full_rows), full_value, rtol=0, atol=0)
-        for write, previous, length in zip(write_pages, batch.num_computed_tokens, lengths):
-            computed[write] = previous + length
 
 
 def test_npu_mega_prefill_metadata_is_shared_within_one_forward() -> None:
@@ -1773,13 +1754,11 @@ def test_npu_mega_prefill_metadata_is_shared_within_one_forward() -> None:
         linear_state_read_indices=torch.tensor([1, 3], dtype=torch.int32),
         linear_state_write_indices=torch.tensor([2, 4], dtype=torch.int32),
         has_initial_state=torch.tensor([False, True]),
-        q_seq_lens_host=torch.tensor([127, 129], dtype=torch.int32),
         q_cu_seq_lens=torch.tensor([0, 127, 256], dtype=torch.int32),
-        q_cu_seq_lens_host_values=[127, 256],
+        q_cu_seq_lens_host_values=[0, 127, 256],
         slot_mapping=torch.zeros(256, dtype=torch.int32),
         is_prefill=True,
         is_chunked_prefill=False,
-        is_dummy=False,
     )
     context = ForwardContext(
         None,
@@ -1794,25 +1773,9 @@ def test_npu_mega_prefill_metadata_is_shared_within_one_forward() -> None:
     assert first is second
     assert isinstance(first, GdnPrefillMetadata)
     assert first.num_matrices == 9
-    torch.testing.assert_close(first.cu_seqlens, torch.tensor([0, 127, 256], dtype=torch.int32))
     assert first.cu_seqlens is metadata.q_cu_seq_lens
     torch.testing.assert_close(first.ssm_read_indices[0], torch.tensor([-1, 6], dtype=torch.int32))
     assert first.state_caches[0] is cache
-
-
-@pytest.mark.parametrize(
-    ("query_lengths", "num_value_heads", "expected"),
-    (
-        ([1], 2, 2),
-        ([127, 128, 129], 3, 12),
-    ),
-)
-def test_npu_mega_prefill_num_matrices(
-    query_lengths: list[int],
-    num_value_heads: int,
-    expected: int,
-) -> None:
-    assert _compute_mega_prefill_num_matrices(query_lengths, num_value_heads) == expected
 
 
 def test_npu_moe_rejects_non_bf16_weights() -> None:

@@ -15,6 +15,10 @@
       "version>=": "1.84.0"
     },
     {
+      "name": "brpc",
+      "version>=": "1.16.0"
+    },
+    {
       "name": "protobuf",
       "version>=": "3.21.12",
       "features": ["zlib"]
@@ -42,17 +46,12 @@
       "default-features": false
     },
     {
-      "name": "leveldb",
-      "version>=": "1.23",
-      "default-features": false
-    },
-    {
       "name": "openssl",
       "version>=": "3.2.1"
     },
     {
-      "name": "snappy",
-      "version>=": "1.1.10"
+      "name": "sentencepiece",
+      "version>=": "0.2.0#1"
     },
     {
       "name": "eigen3",
@@ -84,6 +83,10 @@
           "name": "folly",
           "version>=": "2024.01.01.00",
           "default-features": false
+        },
+        {
+          "name": "spdlog",
+          "version>=": "1.13.0"
         },
         {
           "name": "ffmpeg",
@@ -128,38 +131,6 @@
       "dependencies": [
         {
           "name": "boost-asio",
-          "version>=": "1.84.0"
-        },
-        {
-          "name": "boost-algorithm",
-          "version>=": "1.84.0"
-        },
-        {
-          "name": "boost-thread",
-          "version>=": "1.84.0"
-        },
-        {
-          "name": "boost-filesystem",
-          "version>=": "1.84.0"
-        },
-        {
-          "name": "boost-chrono",
-          "version>=": "1.84.0"
-        },
-        {
-          "name": "boost-atomic",
-          "version>=": "1.84.0"
-        },
-        {
-          "name": "boost-random",
-          "version>=": "1.84.0"
-        },
-        {
-          "name": "boost-locale",
-          "version>=": "1.84.0"
-        },
-        {
-          "name": "boost-interprocess",
           "version>=": "1.84.0"
         },
         {

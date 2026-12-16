@@ -34,10 +34,7 @@ from xllm.python.model_executor.forward_context import (
     KVLoadSynchronizer,
     LayerSynchronizer,
 )
-from xllm.python.model_executor.input_batch import (
-    InputBatch,
-    InputBatchMetadata,
-)
+from xllm.python.model_executor.input_batch import InputBatch
 from xllm.python.model_executor.runners.base import ModelExecutionOutput
 from xllm.python.model_executor.runners.decode_cuda_graph import DecodeCudaGraphRunner
 from xllm.python.model_executor.runners.eager import EagerRunner
@@ -190,6 +187,7 @@ def _create_attention_backend(
             device=device,
             dtype=dtype,
             causal=first_attention.causal,
+            prepare_indexed_gqa=getattr(first_attention, "prepare_indexed_gqa", None),
         )
     if current_platform.is_cuda():
         cache_dtype = config.get("kv_cache_dtype", "auto")
@@ -425,7 +423,7 @@ class ModelExecutor:
         expert_load_data: torch.Tensor | None = None,
         eplb_decode_token_mask: torch.Tensor | None = None,
         is_graph_warmup: bool = False,
-        input_batch_metadata: InputBatchMetadata | None = None,
+        is_prefilling: Sequence[int] | None = None,
         *,
         kv_load_synchronizer: KVLoadSynchronizer | None = None,
         kv_load_layers_per_event: int = 1,
@@ -433,12 +431,10 @@ class ModelExecutor:
     ) -> ModelExecutionOutput:
         input_batch = None
         if self.requires_input_batch_metadata:
-            if input_batch_metadata is None:
-                raise RuntimeError("execution metadata builders require upstream InputBatch metadata")
+            if is_prefilling is None:
+                raise RuntimeError("execution metadata builders require upstream prefill flags")
             input_batch = InputBatch.from_runtime(
-                input_ids,
-                positions,
-                input_batch_metadata,
+                input_ids, positions, is_prefilling, metadata.q_cu_seq_lens_host_values
             )
         if not self._layer_caches:
             raise RuntimeError("KV caches are not bound")

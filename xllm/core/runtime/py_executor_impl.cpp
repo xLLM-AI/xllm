@@ -80,15 +80,6 @@ py::object mtp_topk_indices(const ModelParams& params) {
 
 void register_xllm_runtime_module(py::module_& m) {
   register_attention_metadata_views(m);
-  py::class_<ExecutionBatchMetadata>(m, "InputBatchMetadata")
-      .def_readonly("num_reqs", &ExecutionBatchMetadata::num_reqs)
-      .def_readonly("num_tokens", &ExecutionBatchMetadata::num_tokens)
-      .def_readonly("num_scheduled_tokens",
-                    &ExecutionBatchMetadata::num_scheduled_tokens)
-      .def_readonly("num_computed_tokens",
-                    &ExecutionBatchMetadata::num_computed_tokens)
-      .def_readonly("query_start_loc", &ExecutionBatchMetadata::query_start_loc)
-      .def_readonly("is_prefilling", &ExecutionBatchMetadata::is_prefilling);
 
   py::class_<LayerSynchronizer, std::shared_ptr<LayerSynchronizer>>(
       m, "HostKVLoadSynchronizer")
@@ -215,9 +206,9 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
       device_(device),
       enable_mla_(args.enable_mla()) {
   CHECK(py_causal_lm_ != nullptr) << "PyExecutorImpl requires PyCausalLM";
-  if (options.backend() == "vlm" && options.max_encoder_cache_size() > 0) {
-    encoder_cache_ = std::make_unique<EncoderCache>(
-        options.max_encoder_cache_size() * 1024 * 1024);
+  const int64_t encoder_cache_bytes = options.encoder_cache_size_bytes(args);
+  if (encoder_cache_bytes > 0) {
+    encoder_cache_ = std::make_unique<EncoderCache>(encoder_cache_bytes);
   }
   py::gil_scoped_acquire gil;
   const py::object& parallel_config = py_causal_lm_->parallel_config();
@@ -234,12 +225,14 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
       py::module_::import("xllm.python.model_executor.executor");
   py::dict executor_config =
       py_causal_lm_->model_config().attr(/*key=*/"copy")();
+  executor_config["backend"] = options.backend();
   executor_config["kv_cache_dtype"] = options.kv_cache_dtype();
   executor_config["enable_mega_moe"] = py_causal_lm_->has_mega_moe();
   executor_config["enable_graph"] = options.enable_graph();
   executor_config["enable_torch_compile"] = options.enable_torch_compile();
   executor_config["enable_disagg_pd"] = options.enable_disagg_pd();
-  executor_config["max_encoder_cache_size"] = options.max_encoder_cache_size();
+  executor_config["max_encoder_cache_size"] =
+      encoder_cache_bytes / (1024 * 1024);
   const auto& speculative_algorithm = options.speculative_algorithm();
   executor_config["max_seqs_per_batch"] = options.max_seqs_per_batch();
   executor_config["acl_graph_decode_batch_size_limit"] =
@@ -410,9 +403,9 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
 
   py::object py_metadata =
       py::cast(PyAttentionMetadataView(attn_metadata, params));
-  py::object py_input_batch_metadata =
-      requires_input_batch_metadata_
-          ? py::cast(ExecutionBatchMetadata(params.meta.execution_batch))
+  py::object py_is_prefilling =
+      requires_input_batch_metadata_ && params.meta.is_prefilling_
+          ? py::cast(*params.meta.is_prefilling_)
           : py::none();
   COUNTER_INC(num_model_execution_total_eager);
 
@@ -426,7 +419,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
 
   // Full encoder outputs belong to the MM items; the shared gather selects
   // this step's chunk rows and builds modality masks before Python merges them.
-  if (params.has_multimodal() && params.multimodal->mm_data.valid()) {
+  if (params.has_multimodal_input()) {
     auto& mm_data = params.multimodal->mm_data;
     if (encoder_cache_) {
       EncoderCacheLookupVisitor lookup(encoder_cache_.get());
@@ -506,7 +499,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     EncoderEmbeddingGatherVisitor gather(device_,
                                          mm_data.type(),
                                          params.attention.host.kv_seq_lens,
-                                         params.attention.host.q_seq_lens);
+                                         params.attention.host.q_cu_seq_lens);
     CHECK(mm_data.foreach (gather));
     CHECK(gather.finish(mm_data));
 
@@ -519,6 +512,13 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
     if (!image_embeds.is_none() || !video_embeds.is_none() ||
         !audio_embeds.is_none()) {
       py::kwargs embedding_kwargs;
+      if (py::getattr(top_model, "accepts_visual_masks", py::bool_(false))
+              .cast<bool>()) {
+        embedding_kwargs["image_mask"] =
+            optional_tensor(mm_data.get<torch::Tensor>("image|mask"));
+        embedding_kwargs["video_mask"] =
+            optional_tensor(mm_data.get<torch::Tensor>("video|mask"));
+      }
       if (!audio_embeds.is_none()) {
         const auto audio_mask = mm_data.get<torch::Tensor>("audio|mask");
         CHECK(audio_mask.has_value());
@@ -560,7 +560,7 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                                    expert_load_data,
                                    eplb_decode_token_mask,
                                    params.meta.is_graph_warmup,
-                                   py_input_batch_metadata,
+                                   py_is_prefilling,
                                    **graph_kwargs);
   if (py::isinstance<py::tuple>(hidden_obj)) {
     py::tuple output = hidden_obj.cast<py::tuple>();

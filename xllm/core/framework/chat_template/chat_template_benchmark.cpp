@@ -13,64 +13,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// Micro-benchmark for the chat-template render on the request path: the
-// ChatMessages -> JSON conversion plus the minja render of a real-world
-// template, exactly the call LLMRequestFactory::create(messages, ...) makes.
-//
-// The other hop benchmarks stub the chat template out (llm_request_factory
-// benchmark uses a FakeChatTemplate), so this is the only place the render
-// itself is measured. The conversation shape mirrors
-// api_service_benchmark's make_chat_json (system + alternating user/assistant
-// turns of 256 chars) so the two hops can be compared per request.
-//
-//   * BM_ChatTemplate_JinjaRender          - n messages, no tools
-//   * BM_ChatTemplate_JinjaRenderWithTools - a 4-turn tool-calling
-//                                            conversation plus n tools, which
-//                                            exercises the `tool | tojson`
-//                                            branch of the template
-//   * BM_ChatTemplate_MinjaApply           - the n-message conversation
-//                                            through
-//                                            minja::chat_template::apply
-//                                            directly (the pre-native path)
-//   * BM_ChatTemplate_MinjaBuiltins        - constructing minja's builtin
-//                                            globals, which apply does per
-//                                            render
-//   * BM_ChatTemplate_MessagesToJson       - the ChatMessages -> ordered_json
-//                                            conversion alone
-//   * BM_ChatTemplate_MinjaRenderCachedBuiltins - JSON -> minja::Value,
-//                                            context setup and render with
-//                                            cached builtins
-//   * BM_ChatTemplate_AllocatorControl     - eight small malloc/free pairs, the
-//                                            allocator floor under all of it
-//   * BM_ChatTemplate_DeepseekConversation - V3.2/V4 ordinary conversations
-//   * BM_ChatTemplate_DeepseekToolResults  - consecutive, ordered or reversed
-//                                            tool results after one assistant
-//   * BM_ChatTemplate_DeepseekToolSchemas  - fixed input with n schemas
-//   * BM_ChatTemplate_DeepseekPayload      - fixed three-message conversation
-//                                            with long content and reasoning
-//
-// Build in Release mode before comparing latency. JinjaRender and Deepseek
-// cases include per-request conversion, preprocessing, rendering,
-// classification and result destruction, but exclude template construction and
-// request setup. Run (example, using a Release build):
-//   python setup.py test --test-name chat_template_benchmark
-//   ./chat_template_benchmark --benchmark_min_time=0.2s
+// Benchmark full prompt rendering and generation-mode classification.
+// Template compilation and fixture construction are outside the timed loop.
 
 #include <benchmark/benchmark.h>
-#include <glog/logging.h>
 
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <ctime>
-#include <iomanip>
 #include <iterator>
-#include <memory>
-#include <minja/chat-template.hpp>
 #include <nlohmann/json.hpp>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <utility>
 #include <variant>
@@ -79,9 +32,8 @@ limitations under the License.
 #include "core/common/message.h"
 #include "core/common/types.h"
 #include "core/framework/chat_template/chat_template.h"
-#include "core/framework/chat_template/deepseek_v32_cpp_template.h"
-#include "core/framework/chat_template/deepseek_v4_cpp_template.h"
-#include "core/framework/chat_template/jinja_chat_template.h"
+#include "core/framework/chat_template/deepseek_v32_chat_template.h"
+#include "core/framework/chat_template/deepseek_v4_chat_template.h"
 #include "core/framework/chat_template/rust_chat_template.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 
@@ -95,23 +47,6 @@ namespace {
 template <typename T>
 inline BENCHMARK_ALWAYS_INLINE void do_not_optimize(T value) {
   benchmark::DoNotOptimize(value);
-}
-
-// Match the per-render callable and time capture in JinjaChatTemplate.
-minja::Value make_strftime_now() {
-  const auto now = std::chrono::system_clock::now();
-  return minja::Value::callable(
-      [now](const std::shared_ptr<minja::Context>& /*context*/,
-            minja::ArgumentsValue& args) -> minja::Value {
-        args.expectArgs("strftime_now", {1, 1}, {0, 0});
-        const std::string format = args.args[0].get<std::string>();
-        const std::time_t time = std::chrono::system_clock::to_time_t(now);
-        std::tm local_time{};
-        CHECK(localtime_r(&time, &local_time) != nullptr);
-        std::ostringstream out;
-        out << std::put_time(&local_time, format.c_str());
-        return minja::Value(out.str());
-      });
 }
 
 // Qwen2.5's published chat template: a system-prompt branch that serialises
@@ -317,8 +252,7 @@ void run_deepseek_benchmark(benchmark::State& state,
                             bool thinking,
                             std::optional<ChatTemplateGenerationMode>
                                 expected_generation_mode = std::nullopt) {
-  const TokenizerArgs tokenizer_args;
-  const Template chat_template(tokenizer_args);
+  const Template chat_template;
   const nlohmann::ordered_json kwargs = {{"thinking", thinking},
                                          {"reasoning_effort", "low"}};
   const std::optional<ChatTemplateRenderResult> expected =
@@ -404,153 +338,47 @@ void BM_ChatTemplate_DeepseekPayload(benchmark::State& state) {
   state.counters["payload_bytes"] = static_cast<double>(payload_bytes);
 }
 
-template <typename Template>
-void BM_ChatTemplate_JinjaRender(benchmark::State& state) {
-  const Template chat_template(make_tokenizer_args());
-  const ChatMessages messages =
-      make_messages(static_cast<size_t>(state.range(0)));
-  const std::vector<JsonTool> no_tools;
-  const nlohmann::ordered_json kwargs = nlohmann::ordered_json::object();
-
+void run_minijinja_benchmark(benchmark::State& state,
+                             const TokenizerArgs& args,
+                             const ChatMessages& messages,
+                             const std::vector<JsonTool>& tools) {
+  const RustChatTemplate chat_template(args);
+  const auto kwargs = nlohmann::ordered_json::object();
   for (auto _ : state) {
-    std::optional<ChatTemplateRenderResult> rendered =
-        chat_template.apply_with_generation_mode(messages, no_tools, kwargs);
-    if (!rendered.has_value()) {
-      state.SkipWithError("chat template render failed");
-      break;
-    }
-    do_not_optimize(rendered->prompt.text().data());
-  }
-  state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
-                          static_cast<int64_t>(content_bytes(messages)));
-}
-
-template <typename Template>
-void BM_ChatTemplate_JinjaRenderWithTools(benchmark::State& state) {
-  const Template chat_template(make_tokenizer_args());
-  const ChatMessages messages = make_tool_messages();
-  const std::vector<JsonTool> tools =
-      make_tools(static_cast<size_t>(state.range(0)));
-  const nlohmann::ordered_json kwargs = nlohmann::ordered_json::object();
-
-  for (auto _ : state) {
-    std::optional<ChatTemplateRenderResult> rendered =
+    auto rendered =
         chat_template.apply_with_generation_mode(messages, tools, kwargs);
-    if (!rendered.has_value()) {
+    if (!rendered) {
       state.SkipWithError("chat template render failed");
-      break;
+      return;
     }
     do_not_optimize(rendered->prompt.text().data());
   }
 }
 
-// The same conversation through minja::chat_template::apply directly -- the
-// path JinjaChatTemplate used before rendering natively -- for the A/B.
-void BM_ChatTemplate_MinjaApply(benchmark::State& state) {
-  const minja::chat_template chat_template(
-      kQwen25ChatTemplate, "", "<|im_end|>");
+void BM_ChatTemplate_MiniJinjaRender(benchmark::State& state) {
   const ChatMessages messages =
       make_messages(static_cast<size_t>(state.range(0)));
-  nlohmann::ordered_json messages_json = nlohmann::ordered_json::array();
-  messages_json.get_ref<nlohmann::ordered_json::array_t&>().reserve(
-      messages.size());
-  for (const auto& message : messages) {
-    messages_json.emplace_back(nlohmann::ordered_json{
-        {"role", message.role},
-        {"content", std::get<std::string>(message.content)}});
-  }
-
-  for (auto _ : state) {
-    minja::chat_template_inputs inputs;
-    inputs.messages = messages_json;
-    inputs.tools = nlohmann::ordered_json::array();
-    inputs.add_generation_prompt = true;
-    inputs.extra_context = nlohmann::ordered_json::object();
-    std::string prompt =
-        chat_template.apply(inputs, minja::chat_template_options());
-    do_not_optimize(prompt.data());
-  }
+  run_minijinja_benchmark(state, make_tokenizer_args(), messages, {});
   state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
                           static_cast<int64_t>(content_bytes(messages)));
 }
 
-// The builtin globals minja::chat_template::apply constructs on every render
-// and JinjaChatTemplate now builds once.
-void BM_ChatTemplate_MinjaBuiltins(benchmark::State& state) {
-  for (auto _ : state) {
-    std::shared_ptr<minja::Context> builtins = minja::Context::builtins();
-    do_not_optimize(builtins.get());
-  }
+void BM_ChatTemplate_MiniJinjaRenderWithTools(benchmark::State& state) {
+  run_minijinja_benchmark(state,
+                          make_tokenizer_args(),
+                          make_tool_messages(),
+                          make_tools(static_cast<size_t>(state.range(0))));
 }
 
-// --------------------------------------------------------------------------
-// Attribution of JinjaRender against MinjaApply
-//
-// JinjaRender = ChatMessages -> ordered_json conversion with polyfill flags
-//             + native context setup/render + generation-mode classification.
-// The two below measure message conversion and native context setup/rendering
-// separately; they do not isolate every term in the end-to-end comparison.
-// --------------------------------------------------------------------------
-
-// The text-only ChatMessages -> ordered_json conversion. This isolates JSON
-// construction and excludes conversion-time polyfill feature tracking.
-void BM_ChatTemplate_MessagesToJson(benchmark::State& state) {
-  const ChatMessages messages =
-      make_messages(static_cast<size_t>(state.range(0)));
-
-  for (auto _ : state) {
-    nlohmann::ordered_json messages_json = nlohmann::ordered_json::array();
-    messages_json.get_ref<nlohmann::ordered_json::array_t&>().reserve(
-        messages.size());
-    for (const auto& message : messages) {
-      nlohmann::ordered_json message_json;
-      message_json["role"] = message.role;
-      message_json["content"] = std::get<std::string>(message.content);
-      messages_json.emplace_back(std::move(message_json));
-    }
-    benchmark::DoNotOptimize(messages_json);
-  }
-  state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
-                          static_cast<int64_t>(content_bytes(messages)));
-}
-
-// Native rendering from pre-built JSON includes its recursive conversion to
-// minja::Value, context setup, rendering and destruction, using a parsed root
-// and cached builtins. MinjaApply additionally copies the JSON into its inputs
-// and performs minja's input adaptation/capability checks.
-void BM_ChatTemplate_MinjaRenderCachedBuiltins(benchmark::State& state) {
-  const std::shared_ptr<minja::TemplateNode> root =
-      minja::Parser::parse(kQwen25ChatTemplate,
-                           {/*trim_blocks=*/true,
-                            /*lstrip_blocks=*/true,
-                            /*keep_trailing_newline=*/false});
-  const std::shared_ptr<minja::Context> builtins = minja::Context::builtins();
-  const ChatMessages messages =
-      make_messages(static_cast<size_t>(state.range(0)));
-  nlohmann::ordered_json messages_json = nlohmann::ordered_json::array();
-  messages_json.get_ref<nlohmann::ordered_json::array_t&>().reserve(
-      messages.size());
-  for (const auto& message : messages) {
-    messages_json.emplace_back(nlohmann::ordered_json{
-        {"role", message.role},
-        {"content", std::get<std::string>(message.content)}});
-  }
-  const nlohmann::ordered_json tools = nlohmann::ordered_json::array();
-
-  for (auto _ : state) {
-    minja::Value values = minja::Value::object();
-    values.set("messages", minja::Value(messages_json));
-    values.set("add_generation_prompt", minja::Value(true));
-    auto context = minja::Context::make(std::move(values), builtins);
-    context->set("bos_token", minja::Value(""));
-    context->set("eos_token", minja::Value("<|im_end|>"));
-    context->set("strftime_now", make_strftime_now());
-    context->set("tools", minja::Value(tools));
-    std::string prompt = root->render(context);
-    do_not_optimize(prompt.data());
-  }
-  state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
-                          static_cast<int64_t>(content_bytes(messages)));
+void BM_ChatTemplate_MiniJinjaAdaptTools(benchmark::State& state) {
+  TokenizerArgs args;
+  args.chat_template(
+      "{% for m in messages if m.role in ['user', 'assistant'] %}"
+      "{{ m.role }}: {{ m.content }}\n{% endfor %}");
+  run_minijinja_benchmark(state,
+                          args,
+                          make_tool_messages(),
+                          make_tools(static_cast<size_t>(state.range(0))));
 }
 
 // Control: eight representative small allocations, freed in reverse. This
@@ -571,70 +399,54 @@ void BM_ChatTemplate_AllocatorControl(benchmark::State& state) {
 }
 
 // Conversation length in messages.
-BENCHMARK_TEMPLATE(BM_ChatTemplate_JinjaRender, JinjaChatTemplate)
-    ->RangeMultiplier(4)
-    ->Range(1, 64)
-    ->Unit(benchmark::kMicrosecond);
-BENCHMARK_TEMPLATE(BM_ChatTemplate_JinjaRender, RustChatTemplate)
+BENCHMARK(BM_ChatTemplate_MiniJinjaRender)
     ->RangeMultiplier(4)
     ->Range(1, 64)
     ->Unit(benchmark::kMicrosecond);
 // Number of tools, each with a parameter schema.
-BENCHMARK_TEMPLATE(BM_ChatTemplate_JinjaRenderWithTools, JinjaChatTemplate)
+BENCHMARK(BM_ChatTemplate_MiniJinjaRenderWithTools)
     ->RangeMultiplier(4)
     ->Range(1, 16)
     ->Unit(benchmark::kMicrosecond);
-BENCHMARK_TEMPLATE(BM_ChatTemplate_JinjaRenderWithTools, RustChatTemplate)
+BENCHMARK(BM_ChatTemplate_MiniJinjaAdaptTools)
     ->RangeMultiplier(4)
     ->Range(1, 16)
-    ->Unit(benchmark::kMicrosecond);
-BENCHMARK(BM_ChatTemplate_MinjaApply)
-    ->RangeMultiplier(4)
-    ->Range(1, 64)
-    ->Unit(benchmark::kMicrosecond);
-BENCHMARK(BM_ChatTemplate_MinjaBuiltins)->Unit(benchmark::kMicrosecond);
-BENCHMARK(BM_ChatTemplate_MessagesToJson)
-    ->RangeMultiplier(4)
-    ->Range(1, 64)
-    ->Unit(benchmark::kMicrosecond);
-BENCHMARK(BM_ChatTemplate_MinjaRenderCachedBuiltins)
-    ->RangeMultiplier(4)
-    ->Range(1, 64)
     ->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_ChatTemplate_AllocatorControl)->Unit(benchmark::kNanosecond);
 
 // DeepSeek ranges: exact input messages, consecutive tool results, or schemas;
 // thinking is explicit to avoid V3.2/V4's different default modes. All measured
 // calls include the full output and generation-mode classification.
-BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekConversation, DeepseekV32CppTemplate)
+BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekConversation,
+                   DeepseekV32ChatTemplate)
     ->ArgsProduct({{1, 4, 16, 64}, {0, 1}})
     ->ArgNames({"messages", "thinking"})
     ->Unit(benchmark::kMicrosecond);
-BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekConversation, DeepseekV4CppTemplate)
+BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekConversation, DeepseekV4ChatTemplate)
     ->ArgsProduct({{1, 4, 16, 64}, {0, 1}})
     ->ArgNames({"messages", "thinking"})
     ->Unit(benchmark::kMicrosecond);
-BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekToolResults, DeepseekV32CppTemplate)
+BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekToolResults, DeepseekV32ChatTemplate)
     ->ArgsProduct({{1, 4, 16, 64}, {0, 1}, {0, 1}})
     ->ArgNames({"results", "thinking", "reversed"})
     ->Unit(benchmark::kMicrosecond);
-BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekToolResults, DeepseekV4CppTemplate)
+BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekToolResults, DeepseekV4ChatTemplate)
     ->ArgsProduct({{1, 4, 16, 64}, {0, 1}, {0, 1}})
     ->ArgNames({"results", "thinking", "reversed"})
     ->Unit(benchmark::kMicrosecond);
-BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekToolSchemas, DeepseekV32CppTemplate)
+BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekToolSchemas, DeepseekV32ChatTemplate)
     ->ArgsProduct({{1, 4, 16, 64}, {0, 1}})
     ->ArgNames({"schemas", "thinking"})
     ->Unit(benchmark::kMicrosecond);
-BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekToolSchemas, DeepseekV4CppTemplate)
+BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekToolSchemas, DeepseekV4ChatTemplate)
     ->ArgsProduct({{1, 4, 16, 64}, {0, 1}})
     ->ArgNames({"schemas", "thinking"})
     ->Unit(benchmark::kMicrosecond);
-BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekPayload, DeepseekV32CppTemplate)
+BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekPayload, DeepseekV32ChatTemplate)
     ->ArgsProduct({{4096, 65536}, {0, 1}})
     ->ArgNames({"payload_bytes", "thinking"})
     ->Unit(benchmark::kMicrosecond);
-BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekPayload, DeepseekV4CppTemplate)
+BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekPayload, DeepseekV4ChatTemplate)
     ->ArgsProduct({{4096, 65536}, {0, 1}})
     ->ArgNames({"payload_bytes", "thinking"})
     ->Unit(benchmark::kMicrosecond);

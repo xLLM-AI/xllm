@@ -275,7 +275,7 @@ class ForwardInputFactoryTypedTest : public ::testing::Test {
     factory.create_inputs(batches, args, inputs);
     ASSERT_EQ(inputs.size(), batches.size());
     for (const auto& input : inputs) {
-      EXPECT_EQ(input.has_multimodal(), Mode::value);
+      EXPECT_EQ(input.uses_vlm_transport(), Mode::value);
       proto::PackedForwardInput packed;
       ASSERT_TRUE(input.to_packed_proto(&packed));
       Input lazy;
@@ -317,7 +317,7 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
       service_config.enable_json_object_output(!enable_json);
       eplb_config.enable_eplb(!enable_eplb);
       ForwardInputFactoryOptions options;
-      options.input_options.is_multimodal = TypeParam::value;
+      options.input_options.use_vlm_transport = TypeParam::value;
       options.dp_size = 2;
       options.input_options.enable_json_object_output = enable_json;
       options.input_options.build_eplb_decode_token_mask = enable_eplb;
@@ -389,12 +389,12 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
   ScopeGuard restore_model_impl(
       [&] { model_config.model_impl(previous_model_impl); });
   ForwardInputFactoryOptions python_options;
-  python_options.input_options.is_multimodal = TypeParam::value;
+  python_options.input_options.use_vlm_transport = TypeParam::value;
   python_options.dp_size = 2;
   python_options.input_options.build_execution_batch = true;
   Factory python_factory(python_options);
   ForwardInputFactoryOptions native_options;
-  native_options.input_options.is_multimodal = TypeParam::value;
+  native_options.input_options.use_vlm_transport = TypeParam::value;
   native_options.dp_size = 2;
   Factory native_factory(native_options);
 
@@ -417,21 +417,11 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
       std::vector<Input> inputs;
       factory.create_inputs(batches, ModelArgs(), inputs);
       ASSERT_EQ(inputs.size(), 2u);
-      const auto& batch = inputs[0].input_params.meta.execution_batch;
-      EXPECT_EQ(batch.query_start_loc,
-                (build_execution_batch ? std::vector<int32_t>{0, 1}
-                                       : std::vector<int32_t>{}));
-      EXPECT_EQ(batch.num_scheduled_tokens,
-                build_execution_batch ? std::vector<int32_t>{1}
-                                      : std::vector<int32_t>{});
-      EXPECT_EQ(batch.num_computed_tokens,
-                build_execution_batch ? std::vector<int32_t>{3}
-                                      : std::vector<int32_t>{});
-      EXPECT_EQ(batch.is_prefilling,
-                build_execution_batch ? std::vector<uint8_t>{0}
-                                      : std::vector<uint8_t>{});
-      EXPECT_EQ(batch.num_reqs, build_execution_batch ? 1 : 0);
-      EXPECT_EQ(batch.num_tokens, build_execution_batch ? 1 : 0);
+      const auto& batch = inputs[0].input_params.meta.is_prefilling_;
+      EXPECT_EQ(batch.has_value(), build_execution_batch);
+      if (batch) {
+        EXPECT_EQ(*batch, (std::vector<uint8_t>{0}));
+      }
     }
   }
 }
@@ -456,7 +446,7 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
         SCOPED_TRACE(rank_local_mapping);
         global_config.cp_size(4).kv_split_size(0);
         ForwardInputFactoryOptions factory_options;
-        factory_options.input_options.is_multimodal = TypeParam::value;
+        factory_options.input_options.use_vlm_transport = TypeParam::value;
         factory_options.cp_size = 2;
         factory_options.input_options.kv_split_size = kv_split_size;
         Factory factory(factory_options);
@@ -542,7 +532,7 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
                     "linear_attention",
                     "full_attention"});
   FactoryOptions factory_options;
-  factory_options.input_options.is_multimodal = TypeParam::value;
+  factory_options.input_options.use_vlm_transport = TypeParam::value;
   factory_options.enable_shared_kv_cache_deltas = true;
   Factory factory(factory_options);
   std::vector<Input> inputs;
@@ -615,7 +605,7 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
             linear_rows);
 
   FactoryOptions snapshot_options;
-  snapshot_options.input_options.is_multimodal = TypeParam::value;
+  snapshot_options.input_options.use_vlm_transport = TypeParam::value;
   Factory snapshot_factory(snapshot_options);
   prepare(snapshot_factory);
   EXPECT_EQ(inputs[0].input_params.embedding.full_block_slot_rows, full_rows);
@@ -657,7 +647,7 @@ TYPED_TEST(ForwardInputFactoryTypedTest,
                     "linear_attention",
                     "full_attention"});
   FactoryOptions factory_options;
-  factory_options.input_options.is_multimodal = TypeParam::value;
+  factory_options.input_options.use_vlm_transport = TypeParam::value;
   factory_options.dp_size = 2;
   if constexpr (!TypeParam::value) {
     factory_options.cp_size = 2;
@@ -926,7 +916,7 @@ TYPED_TEST(ForwardInputFactoryTypedTest, EnforcesDeepseekV4BatchTokenBudget) {
   using Factory = ForwardInputFactory;
   using Input = typename TestFixture::Input;
   ForwardInputFactoryOptions options;
-  options.input_options.is_multimodal = TypeParam::value;
+  options.input_options.use_vlm_transport = TypeParam::value;
   options.max_tokens_per_batch = 3;
   Factory factory(options);
   std::vector<Input> inputs;
