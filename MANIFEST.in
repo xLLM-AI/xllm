@@ -2,8 +2,7 @@ include MANIFEST.in
 include CMakeLists.txt
 include vcpkg.json vcpkg-configuration.json
 recursive-include cmake *.cmake *.in
-include LICENSE
-include licenses/COPYING.*
+include LICENSE THIRDPARTYNOTICES.md
 include .gitmodules
 recursive-include src *.*
 recursive-include xllm *.py
