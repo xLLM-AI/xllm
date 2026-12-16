@@ -11,6 +11,7 @@ cc_library(
     laser_attention.cpp
     top_k_top_p.cpp
     quant_matmul.cpp
+    row_col_int8_quant.cpp
     grouped_matmul.cpp
     moe_grouped_matmul_swiglu_quant.cpp
     moe_init_routing_v3.cpp

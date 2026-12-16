@@ -68,6 +68,11 @@ torch::Tensor laser_attention(const torch::Tensor& q_bnsd,
                               double scale_value,
                               int64_t head_num);
 
+// Quantize a finite, contiguous FP16 ND matrix independently along both axes.
+// Returns q_row, q_col in input order and the two FP32 absmax vectors.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+row_col_int8_quant(const torch::Tensor& x);
+
 at::Tensor quant_matmul(const at::Tensor& x1,
                         const at::Tensor& x2,
                         const bool transpose2,
