@@ -3,11 +3,11 @@ include(cc_test)
 cc_test (
   CPU_ONLY
   NAME
-    kimi_k3_cpp_template_test
+    kimi_k3_chat_template_test
   SRCS
-    kimi_k3_cpp_template_test.cpp
+    kimi_k3_chat_template_test.cpp
   DEPS
-    :kimi_k3_cpp_template
+    :kimi_k3_chat_template
     GTest::gtest_main
 )
 

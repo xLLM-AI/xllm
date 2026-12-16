@@ -44,9 +44,9 @@ cc_library(
 )
 
 cc_library(
-  NAME kimi_k3_cpp_template
-  HDRS kimi_k3_cpp_template.h
-  SRCS kimi_k3_cpp_template.cpp
+  NAME kimi_k3_chat_template
+  HDRS kimi_k3_chat_template.h
+  SRCS kimi_k3_chat_template.cpp
   DEPS :chat_template :tokenizer nlohmann_json::nlohmann_json glog::glog
 )
 
@@ -104,7 +104,7 @@ cc_library (
     :glm53_chat_template
     :rust_chat_template
     :deepseek_v32_chat_template
-    :kimi_k3_cpp_template
+    :kimi_k3_chat_template
     :deepseek_v4_chat_template
     nlohmann_json::nlohmann_json
     glog::glog

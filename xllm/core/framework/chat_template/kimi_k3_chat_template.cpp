@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "core/framework/chat_template/kimi_k3_cpp_template.h"
+#include "core/framework/chat_template/kimi_k3_chat_template.h"
 
 #include <glog/logging.h>
 
@@ -217,16 +217,16 @@ bool append_assistant_message(std::ostringstream& output,
 }  // namespace
 
 // XTML rendering uses checkpoint-defined delimiters rather than a Jinja source.
-KimiK3CppTemplate::KimiK3CppTemplate(const TokenizerArgs& /*args*/) {}
+KimiK3ChatTemplate::KimiK3ChatTemplate(const TokenizerArgs& /*args*/) {}
 
-std::optional<std::string> KimiK3CppTemplate::apply(
+std::optional<std::string> KimiK3ChatTemplate::apply(
     const ChatMessages& messages) const {
   const std::vector<xllm::JsonTool> empty_tools;
   const nlohmann::ordered_json kwargs = nlohmann::json::object();
   return apply(messages, empty_tools, kwargs);
 }
 
-std::optional<std::string> KimiK3CppTemplate::apply(
+std::optional<std::string> KimiK3ChatTemplate::apply(
     const ChatMessages& messages,
     const std::vector<xllm::JsonTool>& json_tools,
     const nlohmann::ordered_json& chat_template_kwargs) const {

@@ -66,7 +66,7 @@ bool is_attribute_key_char(char character) {
          character == '_' || character == '.' || character == '-';
 }
 
-// Match KimiK3CppTemplate::escape_attribute: only &quot; and &amp; are
+// As in the Kimi K3 chat template, only &quot; and &amp; are
 // decoded. Reject other entities instead of guessing an attribute codec.
 std::string decode_attribute(std::string_view value) {
   std::string decoded;
