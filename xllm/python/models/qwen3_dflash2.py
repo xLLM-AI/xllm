@@ -17,25 +17,25 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from xllm_kernel.ops.kv_cache import reshape_paged_cache
 
-from xllm.python.attention.backend import LayerCache
 from xllm.python.layers import DFlash2GroupedConv
-from xllm.python.layers.rotary_embedding import gather_half_rope_cos_sin
-from xllm.python.model_executor.forward_context import LayerSynchronizer
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
-from xllm.python.models.glm5_dspark import Glm5DSparkAttention, Glm5DSparkConfig
-from xllm.python.models.qwen3 import Qwen3Attention, Qwen3DecoderLayer
+from xllm.python.models.glm5_dspark import MLADraftConfig
+from xllm.python.models.qwen3 import Qwen3DecoderLayer
 from xllm.python.models.qwen3_dflash import (
     DFlashQwen3Config,
     DFlashQwen3ForCausalLM,
     DFlashQwen3Model,
 )
+
+if TYPE_CHECKING:
+    from typing_extensions import Self
 
 
 @dataclass
@@ -45,28 +45,19 @@ class DFlash2Qwen3Config(DFlashQwen3Config):
     conv_kernel_size: int = 0
     selector_rank: int = 0
     selector_top_k: int = 0
-    mla: Glm5DSparkConfig | None = None
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> DFlash2Qwen3Config:
+    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Self:
         cfg = super().from_dict(d, parallel_config)
-        nested = d.get("dflash_config")
-        dflash_config = nested if isinstance(nested, dict) else {}
+        dflash_config = d.get("dflash_config") or {}
 
         def pick(field_name: str) -> int:
             for source in (dflash_config.get(field_name), d.get(field_name), d.get(f"dflash2_{field_name}")):
                 if source is not None and source > 0:
                     return int(source)
-            message = f"DFlash2 {field_name} must be positive"
-            raise ValueError(message)
+            raise ValueError(f"DFlash2 {field_name} must be positive")
 
         cfg.num_speculative_tokens = int(d["num_speculative_tokens"])
-        if dflash_config.get("attention_mode") == "mla" or (d.get("enable_mla") and d.get("kv_lora_rank")):
-            cfg.mla = Glm5DSparkConfig.from_dict(d, parallel_config)
-            cfg.mla.causal = dflash_config.get("causal", True)
-            cfg.head_dim = cfg.mla.qk_rope_head_dim
-            if min(cfg.mla.q_lora_rank, cfg.mla.kv_lora_rank, cfg.mla.v_head_dim, cfg.head_dim) <= 0:
-                raise ValueError("Invalid DFlash2 MLA projection dimensions")
         cfg.conv_group_size = pick("conv_group_size")
         cfg.conv_kernel_size = pick("conv_kernel_size")
         cfg.selector_rank = pick("selector_rank")
@@ -82,26 +73,16 @@ class DFlash2Qwen3Config(DFlashQwen3Config):
 
 
 class DFlash2CandidateSelector(nn.Module):
-    def __init__(
-        self,
-        hidden_size: int,
-        vocab_size: int,
-        rank: int,
-        top_k: int,
-        dtype: torch.dtype,
-        device: torch.device,
-    ) -> None:
+    def __init__(self, cfg: DFlash2Qwen3Config, device: torch.device) -> None:
         super().__init__()
-        self.top_k = top_k
+        self.top_k = cfg.selector_top_k
         self.hidden_projection = nn.Linear(
-            hidden_size,
-            rank,
-            bias=False,
-            dtype=dtype,
-            device=device,
+            cfg.hidden_size, cfg.selector_rank, bias=False, dtype=cfg.dtype, device=device
         )
-        self.predecessor_codebook = nn.Parameter(torch.empty(vocab_size, rank, dtype=dtype, device=device))
-        self.successor_codebook = nn.Parameter(torch.empty(vocab_size, rank, dtype=dtype, device=device))
+        self.predecessor_codebook = nn.Parameter(
+            torch.empty(cfg.vocab_size, cfg.selector_rank, dtype=cfg.dtype, device=device)
+        )
+        self.successor_codebook = nn.Parameter(torch.empty_like(self.predecessor_codebook))
 
     def forward(
         self,
@@ -109,11 +90,6 @@ class DFlash2CandidateSelector(nn.Module):
         unary_logits: torch.Tensor,
         anchor_token_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if unary_logits.size(-1) != self.successor_codebook.size(0):
-            raise ValueError("DFlash2 selector vocabulary size mismatch")
-        if anchor_token_ids.shape != (hidden_states.size(0),):
-            raise ValueError("DFlash2 selector anchor-token shape mismatch")
-
         values, candidate_ids = torch.topk(unary_logits, self.top_k, dim=-1)
         values = values.to(torch.float32)
         hidden = self.hidden_projection(hidden_states)
@@ -130,71 +106,43 @@ class DFlash2CandidateSelector(nn.Module):
 
 
 class DFlash2Qwen3DecoderLayer(Qwen3DecoderLayer):
-    @staticmethod
-    def build_attention(
-        cfg: DFlash2Qwen3Config, layer_id: int, device: torch.device
-    ) -> Qwen3Attention | Glm5DSparkAttention:
-        if cfg.mla is None:
-            return Qwen3Attention(cfg, layer_id, device)
-        attention = Glm5DSparkAttention(cfg.mla, layer_id, device)
-        attention.sliding_window = cfg.sliding_window
-        return attention
-
     def __init__(
         self,
         cfg: DFlash2Qwen3Config,
         layer_id: int,
         device: torch.device,
     ) -> None:
-        dtype = cfg.dtype
         super().__init__(cfg, layer_id, device)
-        block_size = cfg.num_speculative_tokens + 1
-        self.attention_conv = DFlash2GroupedConv(
+        conv = partial(
+            DFlash2GroupedConv,
             cfg.hidden_size,
             cfg.conv_kernel_size,
             cfg.conv_group_size,
-            block_size,
-            dtype,
+            cfg.num_speculative_tokens + 1,
+            cfg.dtype,
             device,
         )
-        self.mlp_conv = DFlash2GroupedConv(
-            cfg.hidden_size,
-            cfg.conv_kernel_size,
-            cfg.conv_group_size,
-            block_size,
-            dtype,
-            device,
-        )
+        self.attention_conv = conv()
+        self.mlp_conv = conv()
 
     def forward(
         self,
         hidden: torch.Tensor,
         residual: torch.Tensor | None,
-        positions: torch.Tensor,
-        cos_sin_cache: torch.Tensor,
-        cos: torch.Tensor | None,
-        sin: torch.Tensor | None,
-        mrope_section: list[int] | None = None,
+        rope_input: torch.Tensor,
+        rope_cache: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
+            if hidden.size(0) % self.attention_conv.num_decode_tokens_per_req:
+                raise ValueError("DFlash2 convolution rows must contain complete sequence blocks")
             residual = hidden
             hidden = self.input_layernorm(hidden)
         else:
             hidden, residual = self.input_layernorm(hidden, residual)
 
-        hidden, attention_coefficients = self.attention_conv.prepare(hidden)
-        if isinstance(self.self_attn, Glm5DSparkAttention):
-            cos, sin = gather_half_rope_cos_sin(cos_sin_cache, positions)
-            hidden = self.self_attn(hidden, cos, sin)
-        else:
-            hidden = self.self_attn(positions, hidden, cos_sin_cache, cos, sin, mrope_section)
-        hidden = self.attention_conv.finish(hidden, attention_coefficients)
-
+        hidden = self.attention_conv(hidden, self.self_attn, rope_input, rope_cache)
         hidden, residual = self.post_attention_layernorm(hidden, residual)
-        hidden, mlp_coefficients = self.mlp_conv.prepare(hidden)
-        hidden = self.mlp(hidden)
-        hidden = self.mlp_conv.finish(hidden, mlp_coefficients)
-        return hidden, residual
+        return self.mlp_conv(hidden, self.mlp), residual
 
     def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
         super().load_weights(weights, context)
@@ -207,38 +155,7 @@ class DFlash2Qwen3DecoderLayer(Qwen3DecoderLayer):
 class DFlash2Qwen3Model(DFlashQwen3Model):
     def __init__(self, cfg: DFlash2Qwen3Config, device: torch.device) -> None:
         super().__init__(cfg, device, decoder_layer_type=DFlash2Qwen3DecoderLayer)
-        dtype = cfg.dtype
-        self.candidate_selector = DFlash2CandidateSelector(
-            cfg.hidden_size,
-            cfg.vocab_size,
-            cfg.selector_rank,
-            cfg.selector_top_k,
-            dtype,
-            device,
-        )
-
-    def _build_context_kv_buffers(self) -> None:
-        if self.cfg.mla is None:
-            super()._build_context_kv_buffers()
-
-    def write_context_kv(
-        self,
-        target_hidden: torch.Tensor,
-        positions: torch.Tensor,
-        cache_slots: torch.Tensor,
-        kv_caches: list[LayerCache],
-        layer_synchronizer: LayerSynchronizer | None,
-    ) -> torch.Tensor | None:
-        if self.cfg.mla is None:
-            return super().write_context_kv(target_hidden, positions, cache_slots, kv_caches, layer_synchronizer)
-        hidden = self.hidden_norm(self.fc(target_hidden))
-        cos, sin = gather_half_rope_cos_sin(self.rotary.cos_sin_cache, positions.long())
-        for layer, cache in zip(self.layers, kv_caches, strict=True):
-            latent, rope = layer.self_attn.project_context(hidden, cos, sin)
-            reshape_paged_cache(cache_slots, latent, rope, cache.key, cache.value)
-            if layer_synchronizer is not None and layer_synchronizer.record_event(layer.layer_id) is False:
-                return None
-        return hidden
+        self.candidate_selector = DFlash2CandidateSelector(cfg, device)
 
     def load_weights(self, weights: ScopedWeightLoader) -> None:
         super().load_weights(weights)
@@ -252,8 +169,13 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
 
 class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     model: DFlash2Qwen3Model
-    config_cls = DFlash2Qwen3Config
-    model_cls = DFlash2Qwen3Model
+    config_cls: type[DFlashQwen3Config] = DFlash2Qwen3Config
+    model_cls: type[DFlashQwen3Model] = DFlash2Qwen3Model
+
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
+        if config.get("enable_mla") or (config.get("dflash_config") or {}).get("attention_mode") == "mla":
+            self.config_cls = DFlash2MLAConfig
+        super().__init__(config, parallel_config, device)
 
     def dflash2_candidates(
         self,
@@ -262,3 +184,8 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         anchor_token_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return self.model.candidate_selector(hidden_states, unary_logits, anchor_token_ids)
+
+
+@dataclass
+class DFlash2MLAConfig(MLADraftConfig, DFlash2Qwen3Config):
+    pass

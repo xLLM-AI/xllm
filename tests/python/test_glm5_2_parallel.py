@@ -25,9 +25,14 @@ import pytest
 import torch
 import xllm_kernel
 
-from tests.python.model_config_test_utils import split_parallel_config
+from tests.python.model_config_test_utils import StateDict, split_parallel_config
+from xllm.python.attention.backend import MlaIndexContext
 from xllm.python.device_stream import get_device_stream
-from xllm.python.model_executor.forward_context import AclGraphExecutionState, ForwardContext, forward_context
+from xllm.python.model_executor.forward_context import (
+    AclGraphExecutionState,
+    ForwardContext,
+    forward_context,
+)
 from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
 from xllm.python.models import deepseek_v32, glm5_2
 from xllm.python.models.glm5_2 import Glm52Config, Glm52ForCausalLM, Glm52MoE
@@ -340,7 +345,7 @@ def test_glm_dsa_projections_precede_indexer(monkeypatch: pytest.MonkeyPatch, mo
     )
 
     rope = model.model.rotary(torch.arange(num_tokens))
-    query_cos_sin = deepseek_v32._select_indexer_query_cos_sin(attention.cfg.indexer_rope_interleave, *rope, cp_context)
+    query_cos_sin = rope[2:] if cp_context is not None else None
     with forward_context(context):
         attention(hidden, *rope, query_cos_sin)
 
@@ -375,9 +380,10 @@ def test_glm_indexer_projection_overlap_matches_serial(
             indexer.process_weights_after_loading()
     hidden = torch.randn(3, cfg.hidden_size, device=device, dtype=dtype)
     qr = torch.randn(3, cfg.q_lora_rank, device=device, dtype=dtype)
-    positions = torch.arange(3, device=device)
     angles = torch.randn(3, cfg.qk_rope_head_dim // 2, device=device, dtype=dtype)
-    cos_sin = torch.cat((angles.cos(), angles.sin()), dim=-1)
+    if interleave:
+        angles = torch.cat((angles, angles), dim=-1)[:, None, None, :]
+    rope = angles.cos(), angles.sin()
     cache = torch.zeros(1, 3, 1, cfg.index_head_dim, device=device, dtype=torch.int8 if quantized else dtype)
     scales = torch.ones(1, 3, 1, 1, device=device, dtype=torch.float16) if quantized else None
     order: list[str] = []
@@ -422,21 +428,10 @@ def test_glm_indexer_projection_overlap_matches_serial(
         if scales is not None:
             scales.copy_(scale.reshape_as(scales))
 
-    ctx = SimpleNamespace(
-        q_cu_seq_lens=[0, 3],
-        kv_seq_lens=[3],
-        cp_context=None,
-        index_cache=cache,
-        index_cache_scale=scales,
-        update_index_cache=_update,
-        materialize_index_cache=lambda: (cache, scales, None),
-        get_quant_indexer_metadata=lambda *_args: None,
-    )
-
-    def _select(q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor, *_args: object) -> torch.Tensor:
+    def _select(q: torch.Tensor, weights: torch.Tensor, *_args: object) -> torch.Tensor:
         order.append("select")
         # Consume every branch so stale side-stream outputs change the result.
-        checksum = q.float().sum(dim=(1, 2)) + weights.float().sum(dim=1) + k.float().sum()
+        checksum = q.float().sum(dim=(1, 2)) + weights.float().sum(dim=1) + cache.float().sum()
         return (checksum * 1024).round().to(torch.int32).view(-1, 1, 1).expand(-1, 1, indexer.topk)
 
     def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, start: int) -> torch.Tensor:
@@ -448,8 +443,8 @@ def test_glm_indexer_projection_overlap_matches_serial(
         return x
 
     monkeypatch.setattr(xllm_kernel, "npu_inplace_partial_rotary_mul", _rope, raising=False)
-    monkeypatch.setattr(xllm_kernel, "lightning_indexer", _select, raising=False)
-    monkeypatch.setattr(xllm_kernel, "quant_lightning_indexer", _select, raising=False)
+    block_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    ctx = MlaIndexContext(cache, scales, _select, _update, lambda: (cache, scales, block_table))
     monkeypatch.setattr(
         xllm_kernel,
         "dynamic_quant",
@@ -460,13 +455,7 @@ def test_glm_indexer_projection_overlap_matches_serial(
     def _run(execution_state: AclGraphExecutionState | None = None) -> torch.Tensor:
         context = ForwardContext(MagicMock(), device, MagicMock(), [], execution_state=execution_state)
         with forward_context(context):
-            from xllm.python.layers import gather_half_rope_cos_sin
-            from xllm.python.models.deepseek_v32 import _expand_interleave_rope_cos_sin
-
-            rope = gather_half_rope_cos_sin(cos_sin, positions)
-            if interleave:
-                rope = _expand_interleave_rope_cos_sin(*rope)
-            return indexer.select_qli(hidden, qr, ctx, rope, rope)
+            return indexer.select_qli(hidden, qr, ctx, rope)
 
     expected = _run()
     if device_type == "npu":
@@ -642,18 +631,7 @@ class _RecordingLoader(W8A8WeightLoader):
             self.shared_shards.append((prefix, world, rank))
 
 
-class _TensorStateDict:
-    def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
-        self._tensors = tensors
-
-    def has(self, name: str) -> bool:
-        return name in self._tensors
-
-    def get_tensor(self, name: str) -> torch.Tensor:
-        return self._tensors[name]
-
-
-class _KeyedStateDict(_TensorStateDict):
+class _KeyedStateDict(StateDict):
     def keys(self) -> list[str]:
         return list(self._tensors)
 
@@ -691,7 +669,7 @@ def test_compatible_attention_loader_allocates_only_selected_quantization(dynami
                 "proj.input_offset": torch.zeros(1, dtype=torch.bfloat16),
             }
         )
-    loader = W8A8WeightLoader(model, [_TensorStateDict(tensors)], tp_size=1, tp_rank=0)
+    loader = W8A8WeightLoader(model, [StateDict(tensors)], tp_size=1, tp_rank=0)
 
     selected_dynamic = loader.w8a8_projection_uses_dynamic_activation("", "proj")
     projection._set_dynamic_activation(selected_dynamic)
@@ -742,7 +720,7 @@ def test_dynamic_attention_prepares_one_fused_qkv_projection() -> None:
     attention.q_b_proj = dynamic_projection(torch.empty(2, 2, dtype=torch.int8), torch.ones(2, 1))
     attention.o_proj = SimpleNamespace(process_weights_after_loading=MagicMock())
     attention.kv_b_proj = SimpleNamespace(weight=SimpleNamespace(data=torch.ones(3, 1)))
-    attention.num_heads_local = 1
+    attention.num_heads = 1
     attention.qk_nope_head_dim = 1
     attention.v_head_dim = 2
     attention.kv_lora_rank = 1
@@ -935,7 +913,7 @@ def test_attn_dp_switch_preserves_backend_heads(enabled: bool, tp_size: int, dp_
         assert ranks == list(range(16))
     attention = glm5_2.Glm52MLAAttention(cfg, 0, torch.device("cpu"))
     owner_heads = cfg.n_heads // tp_size
-    assert attention.num_heads_local == attention.num_heads == owner_heads
+    assert attention.num_heads == owner_heads
     assert attention.q_b_proj.out_features == (4 if enabled else owner_heads) * 8
     assert attention.o_proj.in_features == (4 if enabled else owner_heads) * cfg.v_head_dim
 
@@ -1015,7 +993,7 @@ def test_attention_weight_loader_uses_dp_tp_shards(dynamic: bool, projection: st
         dims = {"weight": dim}
         if dim == 0:
             dims.update(deq_scale=0, quant_bias=0)
-    loader = W8A8WeightLoader(model, [_TensorStateDict(tensors)], model.cfg.tp_size, model.cfg.tp_rank)
+    loader = W8A8WeightLoader(model, [StateDict(tensors)], model.cfg.tp_size, model.cfg.tp_rank)
     glm5_2._load_w8a8_attention_projection(loader, module, prefix, projection, dims, world=world, rank=rank)
     for key, tensor in tensors.items():
         suffix = key.rsplit(".", 1)[1]
@@ -1123,8 +1101,8 @@ def test_load_experts_encodes_scales_without_cloning_nz_weights(monkeypatch) -> 
     moe = _make_mega_moe_layer()
     loader = _RecordingLoader(moe, [], tp_size=1, tp_rank=0)
     encode = MagicMock(side_effect=lambda scale, offset: torch.zeros(scale.shape, dtype=torch.int64))
-    monkeypatch.setattr(xllm_kernel, "encode_mega_moe_scale", encode, raising=False)
-    monkeypatch.setattr(xllm_kernel, "format_cast_nz", lambda tensor: tensor, raising=False)
+    monkeypatch.setattr(deepseek_v32.kernels, "encode_mega_moe_scale", encode, raising=False)
+    monkeypatch.setattr(deepseek_v32.kernels, "format_cast_nz", lambda tensor: tensor, raising=False)
     moe.load_experts(loader, "model.layers.0.mlp.experts.")
     assert moe.mega_moe_w13_scale.dtype == torch.int64
     assert moe.mega_moe_w2_scale.dtype == torch.int64

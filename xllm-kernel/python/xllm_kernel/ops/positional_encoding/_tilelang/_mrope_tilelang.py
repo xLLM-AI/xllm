@@ -63,18 +63,6 @@ KERNEL_PASS_CONFIGS = {
 }
 
 
-def _validate_head_spec(head_size: int, rope_dim: int) -> None:
-    if (head_size, rope_dim) not in SUPPORTED_HEAD_SPECS:
-        raise ValueError(
-            "split_qkv_rmsnorm_mrope only supports "
-            f"{SUPPORTED_HEAD_SPECS}, got head_size={head_size}, rope_dim={rope_dim}"
-        )
-    if rope_dim % 2 != 0:
-        raise ValueError(f"rope_dim({rope_dim}) must be even")
-    if rope_dim > head_size:
-        raise ValueError(f"rope_dim({rope_dim}) must be <= head_size({head_size})")
-
-
 def build_split_qkv_rmsnorm_mrope_kernel(
     *,
     head_size: int,
@@ -83,7 +71,11 @@ def build_split_qkv_rmsnorm_mrope_kernel(
     num_kv_heads: int,
     vec_core_num: int,
 ) -> tvm.tir.PrimFunc:
-    _validate_head_spec(head_size=head_size, rope_dim=rope_dim)
+    if (head_size, rope_dim) not in SUPPORTED_HEAD_SPECS:
+        raise ValueError(
+            "split_qkv_rmsnorm_mrope only supports "
+            f"{SUPPORTED_HEAD_SPECS}, got head_size={head_size}, rope_dim={rope_dim}"
+        )
     if vec_core_num <= 0:
         raise ValueError(f"vec_core_num({vec_core_num}) must be > 0")
     if vec_core_num % VEC_NUM != 0:
@@ -96,7 +88,6 @@ def build_split_qkv_rmsnorm_mrope_kernel(
     half_rope_dim = rope_dim // 2
     q_size = num_q_heads * head_size
     kv_size = num_kv_heads * head_size
-    qkv_stride = q_size * 2 + kv_size * 2
     qkv_head_slots = num_q_heads * 2 + num_kv_heads * 2
 
     acc_dtype = "float32"

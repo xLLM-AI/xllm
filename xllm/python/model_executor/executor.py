@@ -28,7 +28,7 @@ from xllm.python.attention.backend import (
     LayerCacheInput,
     normalize_layer_caches,
 )
-from xllm.python.layers.attention import Attention
+from xllm.python.layers.attention import AttentionLayer, KdaAttention
 from xllm.python.model_executor.forward_context import (
     EplbRuntimeState,
     KVLoadContext,
@@ -50,7 +50,7 @@ if TYPE_CHECKING:
 
 
 def _create_attention_backend(
-    first_attention: Attention,
+    first_attention: AttentionLayer,
     device: torch.device,
     dtype: torch.dtype,
     config: dict[str, Any],
@@ -184,7 +184,9 @@ def _create_attention_backend(
         cache_dtype = config.get("kv_cache_dtype", "auto")
         if cache_dtype == "fp8_e4m3":
             from xllm.python.attention.flashinfer_fp8_kv import FlashInferFp8KVBackend
-            from xllm.python.model_loader.quantized_weight_loader import load_kv_cache_scales
+            from xllm.python.model_loader.quantized_weight_loader import (
+                load_kv_cache_scales,
+            )
 
             return FlashInferFp8KVBackend(
                 layer=first_attention,
@@ -229,19 +231,17 @@ class ModelExecutor:
         dp_size = int(parallel_config.get("dp_size", 1))
         self._requires_kpool_tail_cache = bool(config.get("requires_kpool_tail_cache", False))
 
-        attention_layers = [module for module in model.modules() if isinstance(module, Attention)]
+        attention_layers = [module for module in model.modules() if isinstance(module, AttentionLayer)]
         if not attention_layers:
             raise ValueError("Python model does not contain an Attention layer")
 
-        # GLM-Next mixes DSA (MLA) and KDA (linear-attention) layers with
-        # different head dimensions. Only paged layers share the backend.
-        first_attention = next((layer for layer in attention_layers if layer.uses_kpool or getattr(layer, "attention_kind", None) == "mla"), None)
-        if first_attention is None:
-            first_attention = attention_layers[0]
-            config_key = attrgetter("num_heads", "num_kv_heads", "head_dim", "scale", "sliding_window", "causal")
-            expected = config_key(first_attention)
-            if any(config_key(layer) != expected for layer in attention_layers[1:]):
-                raise ValueError("Attention backend requires identical attention configuration across all layers")
+        self._required_cache_layers = max(layer.layer_id for layer in attention_layers) + 1
+        paged_layers = [layer for layer in attention_layers if not isinstance(layer, KdaAttention)] or attention_layers
+        first_attention = paged_layers[0]
+        config_key = attrgetter("num_heads", "num_kv_heads", "head_dim", "scale", "sliding_window", "causal")
+        expected = config_key(first_attention)
+        if any(config_key(layer) != expected for layer in paged_layers[1:]):
+            raise ValueError("Attention backend requires identical attention configuration across all layers")
 
         max_seqs_per_batch = int(config["max_seqs_per_batch"])
         first_parameter = next(model.parameters())
@@ -312,8 +312,7 @@ class ModelExecutor:
     def bind_kv_caches(self, kv_caches: Sequence[LayerCacheInput]) -> None:
         if self.eager_runner.layer_caches:
             return
-        cache_count = len(kv_caches)
-        if any(layer.layer_id >= cache_count for layer in self.model.modules() if isinstance(layer, Attention)):
+        if len(kv_caches) < self._required_cache_layers:
             raise ValueError("cache layer count does not match the model layer layout")
         layer_caches = normalize_layer_caches(kv_caches)
         if self._requires_kpool_tail_cache:

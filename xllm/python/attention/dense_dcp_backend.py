@@ -37,11 +37,18 @@ from xllm.python.attention.backend import (
 from xllm.python.attention.dense_dcp_execution import DenseDcpFia
 from xllm.python.attention.dense_dcp_metadata import DenseDcpMetadata
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
-from xllm.python.distributed import AllGatherContext, finish_all_gather, start_all_gather
-from xllm.python.model_executor.forward_context import get_execution_buffer, get_execution_context
+from xllm.python.distributed import (
+    AllGatherContext,
+    finish_all_gather,
+    start_all_gather,
+)
+from xllm.python.model_executor.forward_context import (
+    get_execution_buffer,
+    get_execution_context,
+)
 
 if TYPE_CHECKING:
-    from xllm.python.layers.attention import Attention
+    from xllm.python.layers.attention import AttentionLayer
 
 
 class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
@@ -49,7 +56,7 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
 
     def __init__(
         self,
-        layer: Attention,
+        layer: AttentionLayer,
         device: torch.device,
         dtype: torch.dtype,
         dcp_group: ProcessGroup,
@@ -87,7 +94,7 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        layer: Attention,
+        layer: AttentionLayer,
     ) -> torch.Tensor:
         dcp_metadata = get_execution_context(DenseDcpMetadata)
         if dcp_metadata is None:

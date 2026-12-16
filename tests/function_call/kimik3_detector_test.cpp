@@ -119,6 +119,18 @@ TEST(KimiK3DetectorTest, ReturnsTruncatedResponseButNotIncompleteCalls) {
   EXPECT_EQ(
       detector.detect_and_parse(/*text=*/"answer<|close|>res", {}).normal_text,
       "answer");
+  for (const std::string text :
+       {"<|open|>response<|sep|>", "answer<|close|>res", "  partial answer"}) {
+    for (size_t split = 0; split <= text.size(); ++split) {
+      KimiK3Detector stream;
+      auto first =
+          stream.parse_streaming_increment(text.substr(/*pos=*/0, split), {});
+      auto second = stream.parse_streaming_increment(text.substr(split), {});
+      EXPECT_EQ(first.normal_text + second.normal_text + stream.finish_text(),
+                detector.detect_and_parse(text, {}).normal_text)
+          << split;
+    }
+  }
   auto text = tool_message(/*arguments=*/"{}");
   text.resize(text.find(kToolsEnd));
   EXPECT_TRUE(

@@ -69,17 +69,6 @@ def make_config(**overrides: Any) -> Qwen3_5Config:
     return Qwen3_5Config.from_dict(*split_parallel_config(values))
 
 
-class StateDict:
-    def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
-        self._tensors = tensors
-
-    def has(self, name: str) -> bool:
-        return name in self._tensors
-
-    def get_tensor(self, name: str) -> torch.Tensor:
-        return self._tensors[name]
-
-
 class ConstantModule(torch.nn.Module):
     def __init__(self, value: torch.Tensor) -> None:
         super().__init__()

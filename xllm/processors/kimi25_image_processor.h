@@ -146,6 +146,7 @@ class KimiK25PromptProcessor final : public PromptProcessor {
   int32_t vision_token_id_ = 0;
   int32_t vision_end_token_id_ = 0;
   int32_t merge_size_ = 0;
+  bool pool_video_time_ = false;
 };
 
 }  // namespace xllm

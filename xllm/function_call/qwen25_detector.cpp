@@ -15,112 +15,50 @@ limitations under the License.
 
 #include "qwen25_detector.h"
 
-#include <algorithm>
-#include <iostream>
+#include <absl/strings/match.h>
+
+#include <iterator>
 #include <string_view>
+#include <utility>
+
+#include "core/util/partial_json_parser.h"
 
 namespace xllm {
 namespace function_call {
 
-Qwen25Detector::Qwen25Detector() : BaseFormatDetector() {
+Qwen25Detector::Qwen25Detector() {
   bot_token_ = "<tool_call>\n";
   eot_token_ = "\n</tool_call>";
-  tool_call_separator_ = "\n";
-
-  std::string pattern = bot_token_ + "([\\s\\S]*?)" + eot_token_;
-  tool_call_regex_ = std::regex(
-      pattern,
-      std::regex_constants::ECMAScript | std::regex_constants::optimize);
-}
-
-bool Qwen25Detector::has_tool_call(const std::string& text) {
-  return text.find(bot_token_) != std::string::npos;
-}
-
-std::string_view Qwen25Detector::trim_whitespace(std::string_view str) const {
-  const char* whitespace = " \t\n\r";
-
-  size_t start = str.find_first_not_of(whitespace);
-  if (start == std::string_view::npos) {
-    return std::string_view{};
-  }
-
-  size_t end = str.find_last_not_of(whitespace);
-
-  return str.substr(start, end - start + 1);
-}
-
-std::vector<std::pair<size_t, size_t>> Qwen25Detector::find_tool_call_ranges(
-    const std::string& text) const {
-  std::vector<std::pair<size_t, size_t>> ranges;
-  ranges.reserve(4);
-
-  size_t search_pos = 0;
-  const size_t bot_token_len = bot_token_.length();
-  const size_t eot_token_len = eot_token_.length();
-
-  while (search_pos < text.length()) {
-    size_t start_pos = text.find(bot_token_, search_pos);
-    if (start_pos == std::string::npos) {
-      break;
-    }
-
-    size_t content_start = start_pos + bot_token_len;
-    size_t end_pos = text.find(eot_token_, content_start);
-    if (end_pos == std::string::npos) {
-      break;
-    }
-
-    ranges.emplace_back(content_start, end_pos);
-    search_pos = end_pos + eot_token_len;
-  }
-
-  return ranges;
 }
 
 StreamingParseResult Qwen25Detector::detect_and_parse(
     const std::string& text,
     const std::vector<JsonTool>& tools) {
-  size_t bot_token_pos = text.find(bot_token_);
-
-  std::string normal_text;
-  if (bot_token_pos != std::string::npos) {
-    std::string_view normal_text_view(text.data(), bot_token_pos);
-    std::string_view trimmed = trim_whitespace(normal_text_view);
-    normal_text = std::string(trimmed);
-  } else {
-    std::string_view trimmed = trim_whitespace(text);
-    normal_text = std::string(trimmed);
-    return StreamingParseResult(normal_text);
-  }
-
-  auto tool_call_ranges = find_tool_call_ranges(text);
-
+  const auto start = text.find(bot_token_);
+  std::string normal_text(
+      trim_whitespace(std::string_view(text).substr(/*pos=*/0, start)));
   std::vector<ToolCallItem> calls;
-  calls.reserve(tool_call_ranges.size());
-
-  for (const auto& range : tool_call_ranges) {
-    std::string_view content_view(text.data() + range.first,
-                                  range.second - range.first);
-    std::string_view trimmed_content = trim_whitespace(content_view);
-
-    if (trimmed_content.empty()) {
-      continue;
+  for (size_t pos = start; pos != std::string::npos;) {
+    const auto begin = pos + bot_token_.size();
+    const auto end = text.find(eot_token_, begin);
+    if (end == std::string::npos) {
+      break;
     }
+    pos = text.find(bot_token_, end + eot_token_.size());
+    const auto content =
+        trim_whitespace(std::string_view(text.data() + begin, end - begin));
+    if (!content.empty()) {
+      try {
+        auto json_obj = nlohmann::json::parse(content);
+        auto parsed_calls = parse_base_json(json_obj, tools);
 
-    try {
-      std::string json_content(trimmed_content);
-      auto json_obj = nlohmann::json::parse(json_content);
-      auto parsed_calls = parse_base_json(json_obj, tools);
-
-      calls.insert(calls.end(),
-                   std::make_move_iterator(parsed_calls.begin()),
-                   std::make_move_iterator(parsed_calls.end()));
-    } catch (const std::exception& e) {
-      LOG(ERROR) << "Failed to parse JSON part: "
-                 << std::string(trimmed_content)
-                 << ", JSON parse error: " << e.what();
-      continue;
+        calls.insert(calls.end(),
+                     std::make_move_iterator(parsed_calls.begin()),
+                     std::make_move_iterator(parsed_calls.end()));
+      } catch (const std::exception& e) {
+        LOG(ERROR) << "Failed to parse JSON part: " << content
+                   << ", JSON parse error: " << e.what();
+      }
     }
   }
 
@@ -130,45 +68,119 @@ StreamingParseResult Qwen25Detector::detect_and_parse(
 StreamingParseResult Qwen25Detector::parse_streaming_increment(
     const std::string& new_text,
     const std::vector<JsonTool>& tools) {
-  // Streaming incremental parsing for Qwen 2.5/3 tool calls.
-  // Uses base class implementation with buffering to handle partial end tokens.
-  StreamingParseResult result =
-      BaseFormatDetector::parse_streaming_increment(new_text, tools);
-
-  // Handle partial end tokens that are streamed character by character
-  if (!result.normal_text.empty()) {
-    normal_text_buffer_ += result.normal_text;
-
-    // Check if buffer contains complete end token (without leading newline)
-    std::string end_token_without_newline =
-        eot_token_.substr(1);  // "</tool_call>"
-    size_t end_token_pos = normal_text_buffer_.find(end_token_without_newline);
-
-    if (end_token_pos != std::string::npos) {
-      std::string cleaned_text = normal_text_buffer_;
-      // Remove the end token
-      cleaned_text.erase(end_token_pos, end_token_without_newline.length());
-      normal_text_buffer_.clear();
-      result.normal_text = cleaned_text;
-    } else {
-      // Check if buffer might contain partial end token at the end
-      int32_t partial_match_len = ends_with_partial_token(
-          normal_text_buffer_, end_token_without_newline);
-
-      if (partial_match_len > 0) {
-        // Keep potential partial match in buffer, return the rest
-        result.normal_text = normal_text_buffer_.substr(
-            0, normal_text_buffer_.length() - partial_match_len);
-        normal_text_buffer_ = normal_text_buffer_.substr(
-            normal_text_buffer_.length() - partial_match_len);
-      } else {
-        // No partial match, return all buffered text
-        result.normal_text = normal_text_buffer_;
-        normal_text_buffer_.clear();
+  buffer_ += new_text;
+  constexpr std::string_view kBareCall = "\n{";
+  const auto end_token = std::string_view(eot_token_).substr(/*pos=*/1);
+  StreamingParseResult result;
+  try {
+    while (!buffer_.empty()) {
+      const bool subsequent = current_tool_id_ > 0;
+      if (!current_tool_name_sent_) {
+        result.normal_text += take_text_before_call(
+            subsequent ? kBareCall : std::string_view(bot_token_), end_token);
       }
-    }
-  }
+      const bool bare = subsequent && buffer_.starts_with(kBareCall);
+      if (!bare && !buffer_.starts_with(bot_token_)) {
+        break;
+      }
+      const auto start = bare ? 1 : bot_token_.size();
+      if (start == buffer_.size()) {
+        break;
+      }
+      const auto end = buffer_.find(eot_token_, start);
+      if (end != std::string::npos) {
+        const auto obj = nlohmann::json::parse(buffer_.begin() + start,
+                                               buffer_.begin() + end,
+                                               /*cb=*/nullptr,
+                                               /*allow_exceptions=*/false);
+        buffer_.erase(/*pos=*/0, end + eot_token_.size());
+        auto calls = parse_base_json(obj, tools);
+        if (current_tool_name_sent_ && !calls.empty()) {
+          calls.front().name.reset();
+          calls.front().parameters.erase(/*pos=*/0, streamed_bytes_);
+        }
+        for (auto& call : calls) {
+          call.tool_index = current_tool_id_++;
+          result.calls.emplace_back(std::move(call));
+        }
+        arguments_.clear();
+        streamed_bytes_ = 0;
+        current_tool_name_sent_ = false;
+        continue;
+      }
+      const auto flags =
+          current_tool_name_sent_
+              ? partial_json::Allow::ALL
+              : (partial_json::Allow::ALL & ~partial_json::Allow::STR);
+      std::string json_part = buffer_.substr(start);
+      auto [obj, end_idx] = partial_json::partial_json_loads(json_part, flags);
 
+      auto name = obj.end();
+      if (!current_tool_name_sent_) {
+        name = obj.find(/*key=*/"name");
+        if (name == obj.end() || !name->is_string()) {
+          return result;
+        }
+        if (tool_names_.empty()) {
+          tool_names_ = get_tool_names(tools);
+        }
+        if (!tool_names_.contains(name->get_ref<const std::string&>())) {
+          buffer_.clear();
+          return result;
+        }
+      }
+      auto args = obj.find(/*key=*/"arguments");
+      const auto params = obj.find(/*key=*/"parameters");
+      if (params != obj.end()) {
+        if (args != obj.end()) {
+          LOG(ERROR) << "Model generated both parameters and arguments";
+          return result;
+        }
+        args = params;
+      }
+
+      if (!current_tool_name_sent_) {
+        current_tool_name_sent_ = true;
+        result.calls.emplace_back(
+            current_tool_id_, name->get<std::string>(), /*params=*/"");
+        if (args != obj.end()) {
+          arguments_ = args->dump();
+        }
+        return result;
+      }
+      if (args == obj.end()) {
+        return result;
+      }
+
+      auto current = args->dump();
+      const auto index = current_tool_id_;
+      std::string delta;
+      json_part.resize(end_idx);
+      if (partial_json::is_complete_json(json_part)) {
+        if (current.size() > streamed_bytes_) {
+          delta = current.substr(streamed_bytes_);
+        }
+        buffer_.erase(/*pos=*/0, start + end_idx);
+        arguments_.clear();
+        streamed_bytes_ = 0;
+        current_tool_name_sent_ = false;
+        ++current_tool_id_;
+      } else if (current != arguments_) {
+        const auto prefix = absl::FindLongestCommonPrefix(arguments_, current);
+        if (prefix.size() > streamed_bytes_) {
+          delta = prefix.substr(streamed_bytes_);
+          streamed_bytes_ = prefix.size();
+        }
+        arguments_ = std::move(current);
+      }
+      if (!delta.empty()) {
+        result.calls.emplace_back(index, std::nullopt, std::move(delta));
+      }
+      break;
+    }
+  } catch (const std::exception&) {
+    return result;
+  }
   return result;
 }
 

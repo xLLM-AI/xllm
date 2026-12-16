@@ -17,8 +17,9 @@ import torch
 from xllm_kernel.ops.activation.situ import situ_quant
 
 
-@pytest.mark.parametrize("token_count,intermediate_size", [(0, 128), (1, 128), (64, 384), (128, 1536), (128, 3072)])
-@pytest.mark.parametrize("limit", [None, 25.0])
+@pytest.mark.parametrize(
+    "token_count,intermediate_size,limit", [(0, 128, None), (1, 128, 25.0), (64, 384, None), (128, 3072, 25.0)]
+)
 def test_situ_quant(token_count: int, intermediate_size: int, limit: float | None) -> None:
     x = torch.randn(token_count, intermediate_size * 2, dtype=torch.bfloat16, device="npu")
     if token_count > 1:

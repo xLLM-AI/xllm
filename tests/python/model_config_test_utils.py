@@ -14,6 +14,19 @@
 
 from typing import Any
 
+import torch
+
+
+class StateDict:
+    def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
+        self._tensors = tensors
+
+    def has(self, name: str) -> bool:
+        return name in self._tensors
+
+    def get_tensor(self, name: str) -> torch.Tensor:
+        return self._tensors[name]
+
 
 def split_parallel_config(config: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     model_config = config.copy()
@@ -24,3 +37,36 @@ def split_parallel_config(config: dict[str, Any]) -> tuple[dict[str, Any], dict[
         or key in {"world_size", "kv_split_size", "expert_parallel_degree"}
     }
     return model_config, parallel_config
+
+
+def qwen3_draft_config(**overrides: object) -> dict[str, Any]:
+    return {
+        "hidden_size": 4,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 1,
+        "intermediate_size": 8,
+        "rope_theta": 10000.0,
+        "max_position_embeddings": 16,
+        "vocab_size": 8,
+        "dtype": "float32",
+        **overrides,
+    }
+
+
+def qwen3_draft_weights() -> dict[str, torch.Tensor]:
+    return {
+        "fc.weight": torch.ones(4, 8),
+        "hidden_norm.weight": torch.ones(4),
+        "layers.0.input_layernorm.weight": torch.ones(4),
+        "layers.0.post_attention_layernorm.weight": torch.ones(4),
+        "layers.0.self_attn.q_norm.weight": torch.ones(4),
+        "layers.0.self_attn.k_norm.weight": torch.ones(4),
+        "layers.0.self_attn.q_proj.weight": torch.full((4, 4), 1.0),
+        "layers.0.self_attn.k_proj.weight": torch.full((4, 4), 2.0),
+        "layers.0.self_attn.v_proj.weight": torch.full((4, 4), 3.0),
+        "layers.0.self_attn.o_proj.weight": torch.full((4, 4), 4.0),
+        "layers.0.mlp.gate_proj.weight": torch.full((8, 4), 5.0),
+        "layers.0.mlp.up_proj.weight": torch.full((8, 4), 6.0),
+        "layers.0.mlp.down_proj.weight": torch.full((4, 8), 7.0),
+        "norm.weight": torch.ones(4),
+    }

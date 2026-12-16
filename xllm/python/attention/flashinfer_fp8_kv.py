@@ -20,8 +20,15 @@ import json
 from typing import TYPE_CHECKING
 
 import torch
-from xllm_kernel.ops.kv_cache import CONVERT_XQA_PAGES_OPERATION, WRITE_FP8_KV_OPERATION, write_fp8_kv
-from xllm_kernel.ops.quantization import QUANTIZE_QUERY_FP8_OPERATION, quantize_query_fp8
+from xllm_kernel.ops.kv_cache import (
+    CONVERT_XQA_PAGES_OPERATION,
+    WRITE_FP8_KV_OPERATION,
+    write_fp8_kv,
+)
+from xllm_kernel.ops.quantization import (
+    QUANTIZE_QUERY_FP8_OPERATION,
+    quantize_query_fp8,
+)
 
 from scripts.logger import logger
 from xllm.python.attention.flashinfer import FlashInferBackend
@@ -29,7 +36,7 @@ from xllm.python.attention.xqa_decode import XQA_PAGE_SIZES, XQADecodePlan
 
 if TYPE_CHECKING:
     from xllm.python.attention.backend import AttentionMetadata, LayerCache
-    from xllm.python.layers.attention import Attention
+    from xllm.python.layers.attention import AttentionLayer
 
 
 class FlashInferFp8KVBackend(FlashInferBackend):
@@ -38,7 +45,7 @@ class FlashInferFp8KVBackend(FlashInferBackend):
 
     def __init__(
         self,
-        layer: Attention,
+        layer: AttentionLayer,
         device: torch.device,
         dtype: torch.dtype,
         fixed_scales: tuple[float, float] = (1.0, 1.0),
@@ -114,7 +121,7 @@ class FlashInferFp8KVBackend(FlashInferBackend):
         plan.prepare(metadata, graph_mode=graph_mode)
         self._active_xqa_plan = plan
 
-    def execute(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer: Attention) -> torch.Tensor:
+    def execute(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer: AttentionLayer) -> torch.Tensor:
         metadata = self._metadata
         if metadata is None:
             raise RuntimeError("Native FP8 attention must be prepared before writing KV")

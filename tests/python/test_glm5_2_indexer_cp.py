@@ -27,7 +27,11 @@ import xllm_kernel
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
 from xllm.python.layers.attention import Attention
-from xllm.python.model_executor.cp_utils import build_cp_context, cp_shard_positions, cp_shard_rows
+from xllm.python.model_executor.cp_utils import (
+    build_cp_context,
+    cp_shard_positions,
+    cp_shard_rows,
+)
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.models import glm5_2
 
@@ -315,8 +319,6 @@ def test_indexer_consumes_explicit_distinct_query_and_key_cos_sin(multi_stream: 
         indexer._weights_stream = MagicMock()
     block_table = torch.zeros(1, 1, dtype=torch.int32)
     ctx = SimpleNamespace(
-        q_cu_seq_lens=torch.tensor([0, 1]),
-        kv_seq_lens=torch.tensor([1]),
         cp_context=None,
         index_cache=index_cache,
         index_cache_scale=None,
@@ -338,6 +340,7 @@ def test_indexer_consumes_explicit_distinct_query_and_key_cos_sin(multi_stream: 
         torch.testing.assert_close(query, torch.tensor([[[1.0, 8.0, 6.0, 7.0]]]))
         return torch.zeros(1, 1, 1, dtype=torch.int32)
 
+    ctx.select_topk = select
     with (
         patch.object(indexer.wk, "forward", return_value=projected_k),
         patch.object(indexer.k_norm, "forward", return_value=projected_k),

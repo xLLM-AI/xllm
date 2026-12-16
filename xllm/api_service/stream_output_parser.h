@@ -16,15 +16,15 @@ limitations under the License.
 
 #pragma once
 
-#include "function_call/function_call.h"
-#include "parser/reasoning_parser.h"
+#include "function_call/function_call_parser.h"
+#include "parser/detector_registry.h"
 
 namespace xllm {
 
 struct SequenceParser {
   std::unique_ptr<function_call::FunctionCallParser> tool_call_parser;
   bool has_tool_call = false;
-  std::unique_ptr<ReasoningParser> reasoning_parser_;
+  std::unique_ptr<ReasoningDetector> reasoning_parser_;
 };
 
 class StreamOutputParser {
@@ -44,7 +44,7 @@ class StreamOutputParser {
 
   function_call::FunctionCallParser* get_tool_call_parser(size_t index);
 
-  ReasoningParser* get_reasoning_parser(size_t index);
+  ReasoningDetector* get_reasoning_parser(size_t index);
 
   bool get_has_tool_call(size_t index) {
     check_resize_for_index(index);

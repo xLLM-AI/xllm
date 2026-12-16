@@ -41,7 +41,7 @@ bool is_glm53_template(std::string_view source) {
 std::unique_ptr<ChatTemplate> ChatTemplateFactory::create_native(
     const TokenizerArgs& tokenizer_args,
     const std::string& model_type) {
-  if (model_type == "kimi_k3") {
+  if (is_kimi_k3_family(model_type)) {
     return std::make_unique<KimiK3ChatTemplate>(tokenizer_args);
   }
   const bool flash = is_glm5_next_target_model_type(model_type);
