@@ -40,6 +40,7 @@ from xllm.python.attention.backend import (
     LayerCache,
     MlaIndexContext,
     MlaPreprocessContext,
+    MlaUnabsorbedPrefill,
     SharedKVCacheLayout,
     detect_shared_kv_cache_layout,
     has_rope_dim,
@@ -109,6 +110,65 @@ class _KvShardLayout:
     local_blocks: torch.Tensor
     block_table: torch.Tensor
     layout: _SfaPageLayout
+
+
+_DENSE_MLA_512_HEAD_COUNTS = (1, 2, 4, 8, 16, 32, 64, 128)
+
+
+def _pad_dense_mla_queries(
+    q_latent: torch.Tensor,
+    q_pe: torch.Tensor,
+    *,
+    layer_id: int = -1,
+    eager_buffers: dict[tuple[object, ...], tuple[torch.Tensor, torch.Tensor]] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pad unsupported dense-512 head counts into reusable zero-tail buffers.
+
+    Captured inputs belong to their graph entry and layer: task-update closures
+    retain these tensors, so a backend-global scratch buffer cannot be shared
+    across captured layers or graph shapes. Eager calls reuse one shape bucket
+    on the execution stream; replacing it bounds retention for variable prefill.
+    """
+    heads = q_latent.shape[1]
+    if q_latent.shape[-1] != 512 or heads in _DENSE_MLA_512_HEAD_COUNTS:
+        return q_latent, q_pe
+    padded_heads = next((count for count in _DENSE_MLA_512_HEAD_COUNTS if count > heads), None)
+    if padded_heads is None:
+        raise ValueError(f"Dense MLA FIA does not support {heads} query heads")
+    shapes = ((q_latent.shape[0], padded_heads, q_latent.shape[2]), (q_pe.shape[0], padded_heads, q_pe.shape[2]))
+    key = (tuple(q_latent.shape), tuple(q_pe.shape), q_latent.dtype, q_pe.dtype, q_latent.device, q_pe.device)
+    context = get_forward_context_or_none()
+    if context is not None and context.execution_state is not None:
+        padded = tuple(
+            get_execution_buffer(
+                ("MLA_DENSE_QUERY_PADDING", layer_id, part, *key),
+                lambda source=source, shape=shape: source.new_zeros(shape),
+            )
+            for part, (source, shape) in enumerate(zip((q_latent, q_pe), shapes))
+        )
+    else:
+        padded = eager_buffers.get(key) if eager_buffers is not None else None
+        if padded is None:
+            padded = (q_latent.new_zeros(shapes[0]), q_pe.new_zeros(shapes[1]))
+            if eager_buffers is not None:
+                eager_buffers.clear()
+                eager_buffers[key] = padded
+    # FIA only reads the queries. Padding is zeroed once on allocation; copy
+    # just the real heads on each forward, leaving the tail initialized.
+    padded[0][:, :heads].copy_(q_latent)
+    padded[1][:, :heads].copy_(q_pe)
+    return padded
+
+
+def _mla_graph_max_seqlen_k(
+    block_table: torch.Tensor,
+    page_size: int,
+) -> int:
+    """Return a replay-stable KV length bound for MLA graph metadata."""
+    max_seqlen_k = int(block_table.shape[1]) * int(page_size)
+    if max_seqlen_k <= 0:
+        raise RuntimeError("MLA graph block-table capacity must be positive")
+    return max_seqlen_k
 
 
 def _is_compact_kpool_cache_compatible(cache: LayerCache) -> bool:
@@ -233,6 +293,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         self._paged_prefill = False
         self._block_table_i32: torch.Tensor | None = None
         self._fia_visibility = FiaVisibility()
+        self._mla_eager_query_buffers = {}
         self._windowed_block_tables: dict[int | None, tuple[torch.Tensor, torch.Tensor]] = {}
         self._device_attention: _PreparedPagedAttention | None = None
         self._q_cu_seq_lens: list[int] = []
@@ -808,6 +869,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         layer: Attention,
         topk: torch.Tensor | None = None,
         cache_is_preprocessed: bool = False,
+        unabsorbed_prefill: MlaUnabsorbedPrefill | None = None,
     ) -> torch.Tensor:
         """Absorbed-MLA attention. Returns [T, H, kv_lora]; caller bmm's W_UV."""
         metadata = self._metadata
@@ -864,6 +926,21 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                             rope_cache,
                         )
                 if topk is None:
+                    if unabsorbed_prefill is not None:
+                        if not metadata.is_prefill or metadata.is_chunked_prefill:
+                            raise ValueError("Unabsorbed MLA requires full prefill")
+                        expanded = unabsorbed_prefill
+                        query = torch.cat((expanded.query_nope, q_pe), dim=-1)
+                        key = torch.cat((expanded.key_nope, k_pe_3d.expand(-1, layer.num_heads, -1)), dim=-1)
+                        output, _ = self._fused_attention(
+                            query=query,
+                            key=key,
+                            value=expanded.value.contiguous(),
+                            causal=True,
+                            q_cu_seq_lens=self._q_cu_seq_lens,
+                            scale=layer.scale,
+                        )
+                        return output.reshape(query.shape[0], layer.num_heads, -1)
                     return self._mla_dense_fia_v2(q_latent, q_pe, nope_cache, rope_cache, layer)
                 if c8_enabled:
                     output: torch.Tensor = kernels.kv_quant_sparse_flash_attention(
@@ -1106,6 +1183,13 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         fia = cast(FusedAttention, self._fia_with_rope)
         block_table = cast("torch.Tensor", self._block_table_i32)
         offsets = self._q_cu_seq_lens
+        original_heads = q_latent.shape[1]
+        # Preserve the mainline query layout unless the layer explicitly opts
+        # into head padding. Kimi's 96 heads need this for dense-512 FIA.
+        if getattr(layer, "requires_dense_mla_head_padding", False):
+            q_latent, q_pe = _pad_dense_mla_queries(
+                q_latent, q_pe, layer_id=layer.layer_id, eager_buffers=self._mla_eager_query_buffers
+            )
         common_kwargs: dict[str, Any] = {
             "query_rope": q_pe,
             "key_rope": rope_cache.flatten(2),
@@ -1126,7 +1210,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             if context is not None and context.acl_graph is not None:
                 raise RuntimeError("dense MLA graph attention requires an execution entry")
             output, _ = fia.run(q_latent, nope_cache, nope_cache, **common_kwargs)
-            return output
+            return output[:, :original_heads] if output.shape[1] != original_heads else output
 
         key = (layer.layer_id, q_latent.device, q_latent.dtype, *q_latent.shape)
         output = get_execution_buffer(("MLA_DENSE_OUTPUT", *key), lambda: torch.empty_like(q_latent), shared=True)
@@ -1141,7 +1225,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             fia.out(q_latent, nope_cache, nope_cache, **common_kwargs)
         else:
             context.acl_graph.capture_task(fia.out, q_latent, nope_cache, nope_cache, **common_kwargs)
-        return output
+        return output[:, :original_heads] if output.shape[1] != original_heads else output
 
     def _windowed_block_table(self, prepared: _PreparedPagedAttention) -> tuple[torch.Tensor, torch.Tensor]:
         layout = self._shared_kv_layout

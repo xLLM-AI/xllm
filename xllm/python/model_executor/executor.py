@@ -244,7 +244,14 @@ class ModelExecutor:
         # ``is_glm_next_mla`` class attribute so this dispatch does not have to
         # import glm5_next (that import pulls KDA kernel transitive deps and
         # fails on builds without them).
-        first_attention = next((layer for layer in attention_layers if getattr(layer, "is_glm_next_mla", False)), None)
+        first_attention = next(
+            (
+                layer
+                for layer in attention_layers
+                if getattr(layer, "is_glm_next_mla", False) or getattr(layer, "attention_kind", None) == "mla"
+            ),
+            None,
+        )
         if first_attention is None:
             first_attention = attention_layers[0]
             expected_config = self._attention_config(first_attention)

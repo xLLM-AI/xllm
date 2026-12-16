@@ -286,6 +286,13 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
       ModelConfig::get_instance().enable_engram_host_offload();
   constructor_config["enable_dsa_multi_stream"] =
       context.enable_dsa_multi_stream();
+  if (model_type == "kimi_k3") {
+    const auto& quant = context.get_quant_args();
+    constructor_config["quantize_type"] = quant.quantize_type();
+    constructor_config["quant_method"] = quant.quant_method();
+    constructor_config["quant_group_size"] = quant.group_size();
+    constructor_config["quant_version"] = quant.quant_version();
+  }
   constructor_config["enable_eplb"] = eplb_config.enabled;
   constructor_config["enable_attn_dp_weight_sharding"] =
       context.enable_attn_dp_weight_sharding();
