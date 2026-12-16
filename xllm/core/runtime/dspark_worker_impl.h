@@ -26,12 +26,21 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
   using DFlashWorkerImpl::DFlashWorkerImpl;
 
  protected:
+  std::optional<ForwardOutput> run_draft_and_verify(
+      const ForwardInput& input) override;
+
   torch::Tensor build_draft_logits_indices(int32_t num_requests) const override;
 
   std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
       const ForwardInput& input,
       ForwardInput& validate_input,
       ForwardInput& draft_forward_input) override;
+
+ private:
+  bool commit_verified_slots(const ForwardInput& input,
+                             const ForwardInput& verify_input,
+                             ForwardOutput& target_output,
+                             torch::Tensor& accepted_tokens);
 };
 
 }  // namespace xllm

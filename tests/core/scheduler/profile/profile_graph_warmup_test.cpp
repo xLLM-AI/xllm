@@ -574,7 +574,7 @@ TEST(DecodeGraphWarmupPlanTest, JointCoverageUsesLocalDpGeometryAndGraphLimit) {
                                  (width + 1),
                              false) == target_bucket;
                 }));
-            if (algorithm == "MTP") {
+            if (algorithm == "MTP" || Platform::is_npu()) {
               const int64_t expected = graph_rows(local);
               EXPECT_TRUE(std::any_of(
                   batches.begin(), batches.end(), [&](int32_t global) {

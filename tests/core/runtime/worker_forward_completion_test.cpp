@@ -663,7 +663,7 @@ class WorkerForwardCompletionTest
     }
     input.input_params.meta.num_sequences = 3;
     input.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
-    input.return_selected_hidden = true;
+    input.lm_head_output = LmHeadOutput::LOGITS_AND_HIDDEN;
     input.skip_sampling_for_logits_only = true;
     WorkerImpl& leaf = worker;
     auto output =
@@ -680,13 +680,23 @@ class WorkerForwardCompletionTest
     EXPECT_EQ(output->sample_output.embeddings.data_ptr(),
               output->selected_hidden.data_ptr());
 
+    input.lm_head_output = LmHeadOutput::HIDDEN_ONLY;
+    output =
+        leaf.execute_no_sync_on_stream(input, *stream, std::get<1>(GetParam()));
+    ASSERT_EQ(stream->synchronize(), 0);
+    ASSERT_TRUE(output.has_value());
+    EXPECT_FALSE(output->logits.defined());
+    EXPECT_FALSE(output->sample_output.next_tokens.defined());
+    EXPECT_TRUE(torch::equal(output->selected_hidden.to(torch::kCPU),
+                             torch::tensor({{9}, {7}, {12}}, torch::kInt32)));
+
     {
       auto guard = stream->set_stream_guard();
       observation->aux_hidden_states_ =
           torch::tensor({{11}, {12}, {13}}, input.token_ids.options());
     }
     input.input_params.meta.batch_forward_type = BatchForwardType::PREFILL;
-    input.return_selected_hidden = false;
+    input.lm_head_output = LmHeadOutput::LOGITS;
     output =
         leaf.execute_no_sync_on_stream(input, *stream, std::get<1>(GetParam()));
     ASSERT_EQ(stream->synchronize(), 0);

@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <limits>
 #include <utility>
@@ -26,10 +27,49 @@ limitations under the License.
 #include "core/framework/eplb/eplb_controller.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/util/threadpool.h"
 #include "core/util/utils.h"
 
 namespace xllm {
+namespace {
+
+// Compute the decoder tail sizes from the scheduled batch before forward.
+// All DP ranks can then skip the decoder together or join its MoE collectives
+// without gathering row counts from the device.
+template <typename Input>
+std::vector<int32_t> decoder_replay_dp_token_counts(
+    const std::vector<Input>& inputs,
+    const std::vector<int32_t>& dp_token_counts) {
+  if (inputs.size() == 1 ||
+      std::none_of(inputs.begin(), inputs.end(), [](const Input& input) {
+        return !input.input_params.meta.swa_replay.decoder_starts.empty();
+      })) {
+    return {};
+  }
+
+  std::vector<int32_t> counts = dp_token_counts;
+  for (size_t rank = 0; rank < inputs.size(); ++rank) {
+    const auto& params = inputs[rank].input_params;
+    const auto& starts = params.meta.swa_replay.decoder_starts;
+    if (starts.empty()) {
+      // Decode-only ranks retain all their query rows. Idle ranks retain none.
+      continue;
+    }
+    const auto& lengths = params.attention.host;
+    const auto queries = util::q_seq_lens_view(lengths.q_cu_seq_lens);
+    int32_t rows = 0;
+    for (size_t seq = 0; seq < starts.size(); ++seq) {
+      const int32_t query_len = queries[seq];
+      const int32_t end = lengths.kv_seq_lens[seq];
+      rows += std::clamp(end - std::max(0, starts[seq]), 0, query_len);
+    }
+    counts[rank] = rows;
+  }
+  return counts;
+}
+
+}  // namespace
 
 ForwardInputFactory::ForwardInputFactory(ForwardInputFactoryOptions options)
     : options_(options) {
@@ -170,10 +210,13 @@ void ForwardInputFactory::finalize_inputs(PreparationState& state) {
 
   annotate_eplb_inputs(state);
 
+  const auto replay_counts =
+      decoder_replay_dp_token_counts(state.inputs, state.dp_token_counts);
   for (auto& input : state.inputs) {
     input.input_params.meta.is_graph_warmup = state.is_graph_warmup;
     auto& parallel = input.input_params.parallel;
     parallel.dp_global_token_nums = state.dp_token_counts;
+    parallel.decoder_replay_dp_token_counts = replay_counts;
     if (input.input_params.meta.batch_forward_type.is_empty()) {
       input.input_params.meta.batch_forward_type = state.batch_forward_type;
     }

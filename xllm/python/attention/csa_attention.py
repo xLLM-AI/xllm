@@ -169,8 +169,9 @@ class DsaAttentionBackend(AttentionBackend):
             if group.cache_type == DSA_CACHE_TOKEN:
                 tokens_per_block = group.ratio * group.block_size
                 columns = max((max_model_len + tokens_per_block - 1) // tokens_per_block, 1)
-            # Raw tables feed the host metadata builder, which reads individual block IDs.
-            tables.append(torch.zeros((batch_size, columns), dtype=torch.int32, device="cpu"))
+            # Only native CSA2 consumes the grouped tables directly on device.
+            device = self.device if getattr(self, "uses_full_kv_graph_tables", False) else "cpu"
+            tables.append(torch.zeros((batch_size, columns), dtype=torch.int32, device=device))
         return tuple(tables)
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:

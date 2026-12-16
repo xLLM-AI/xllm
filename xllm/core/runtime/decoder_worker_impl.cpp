@@ -188,7 +188,7 @@ std::optional<ForwardOutput> DecoderWorkerImpl::step_internal(
   torch::Tensor logits = compute_logits(model_output,
                                         sampling_params,
                                         input.input_params.parallel,
-                                        input.return_selected_hidden,
+                                        input.lm_head_output,
                                         lm_head_input_indices,
                                         selected_hidden);
   ForwardOutput output;
@@ -203,7 +203,8 @@ std::optional<ForwardOutput> DecoderWorkerImpl::step_internal(
   const bool return_model_output = enable_schedule_overlap() || is_driver() ||
                                    options_.num_speculative_tokens() > 0;
   if (return_model_output) {
-    if (sampling_params.num_sample_seqs() > 0) {
+    if (sampling_params.num_sample_seqs() > 0 &&
+        input.lm_head_output != LmHeadOutput::HIDDEN_ONLY) {
       output.logprobs = sampling_params.logprobs();
       output.max_top_logprobs = sampling_params.max_top_logprobs();
       if (!input.skip_sampling_for_logits_only) {
@@ -223,7 +224,7 @@ std::optional<ForwardOutput> DecoderWorkerImpl::step_internal(
                                     selected_hidden,
                                     input.input_params.meta);
     }
-    if (input.return_selected_hidden) {
+    if (input.lm_head_output != LmHeadOutput::LOGITS) {
       output.selected_hidden = std::move(selected_hidden);
     }
   }

@@ -23,11 +23,14 @@ limitations under the License.
 
 namespace xllm {
 
-SlidingWindowBlockManager::SlidingWindowBlockManager(Options options)
+SlidingWindowBlockManager::SlidingWindowBlockManager(
+    Options options,
+    bool start_at_restored_prefix)
     : BlockManagerImpl(options.cache_retention(CacheRetention::WINDOW)),
       retention_(options.block_size(),
                  options.sliding_window_size(),
-                 options.num_speculative_tokens()) {
+                 options.num_speculative_tokens()),
+      start_at_restored_prefix_(start_at_restored_prefix) {
   CHECK_GT(options_.swa_blocks_per_seq(), 0u)
       << "swa_blocks_per_seq must be positive";
 }
@@ -38,6 +41,15 @@ size_t SlidingWindowBlockManager::growth_begin_block(
     size_t num_tokens) const {
   const size_t held = kv_state.num_blocks(partition_id());
   const size_t restore_tokens = sequence.kv_cache_tokens_num();
+  if (held == 0 && start_at_restored_prefix_ && restore_tokens > 0) {
+    CHECK_LE(restore_tokens, num_tokens);
+    return restore_tokens / options_.block_size();
+  }
+  if (held == 0 && kv_state.swa_replay_start().has_value()) {
+    const size_t replay_start = *kv_state.swa_replay_start();
+    CHECK_LE(replay_start, num_tokens);
+    return replay_start / options_.block_size();
+  }
   if (restore_tokens > kv_state.kv_cache_tokens_num()) {
     CHECK_LE(restore_tokens, num_tokens);
     return std::max(held, retention_.restore_begin_block(restore_tokens));

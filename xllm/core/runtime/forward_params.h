@@ -149,6 +149,10 @@ class WorkerType {
   Value value_;
 };
 
+// The selected hidden rows follow logits_indices even when projection is
+// deferred.
+enum class LmHeadOutput : uint8_t { LOGITS, LOGITS_AND_HIDDEN, HIDDEN_ONLY };
+
 // Inputs for forward execution
 class ForwardInput final {
  public:
@@ -205,10 +209,7 @@ class ForwardInput final {
   // If true, skip sampler forward and keep raw logits; the speculative
   // consumer applies the sampling transforms itself.
   bool skip_sampling_for_logits_only = false;
-  // If true, populate ForwardOutput.selected_hidden with hidden states matching
-  // the `logits` selection layout. Used by DSpark ConfidenceHead which needs
-  // pre-lm_head hidden states of the draft tokens.
-  bool return_selected_hidden = false;
+  LmHeadOutput lm_head_output = LmHeadOutput::LOGITS;
 
   // kv info for disaggregated prefill/decode
   std::vector<TransferKVInfo> transfer_kv_infos;

@@ -20,6 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
+_MAX_LAUNCH_BLOCKS = 65535
+
 
 @triton.jit(do_not_specialize=["tokens", "table_cols", "table_stride"])
 def _prepare_unit_query_hash_kernel(
@@ -245,12 +247,13 @@ def hash_rows(
     return output
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _lookup_kernel(
     Indices,
     Weight,
     Scale,
     Out,
+    rows,
     INDEX_STRIDE_TOKEN: tl.constexpr,
     INDEX_STRIDE_HEAD: tl.constexpr,
     HEAD_START: tl.constexpr,
@@ -263,13 +266,8 @@ def _lookup_kernel(
     QUANT_BLOCK: tl.constexpr,
     HOST: tl.constexpr,
     E8M0: tl.constexpr,
+    GRID_STRIDE: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
-    token = row // LOCAL_HEADS
-    head = HEAD_START + row % LOCAL_HEADS
-    index = tl.load(Indices + token * INDEX_STRIDE_TOKEN + head * INDEX_STRIDE_HEAD, head < HEADS, -1)
-    owned = (index >= START) & (index < END)
-    local = tl.where(owned, index.to(tl.int64) - START, 0)
     if HOST:
         weight = tl.load(Weight).to(tl.pointer_type(tl.int8))
         if E8M0:
@@ -281,14 +279,25 @@ def _lookup_kernel(
         scale = Scale
     col = tl.arange(0, COLUMN_TILE)
     valid_col = col < WIDTH
-    value = tl.load(weight + local * WIDTH + col, owned & valid_col, 0).to(tl.float32)
-    group = col // QUANT_BLOCK
-    scale_value = tl.load(scale + local * (WIDTH // QUANT_BLOCK) + group, owned & valid_col, 0)
-    if E8M0:
-        bits = scale_value.to(tl.int32) << 23
-        bits = tl.where(scale_value == 0, 0x00400000, bits)
-        scale_value = bits.to(tl.float32, bitcast=True)
-    tl.store(Out + row * WIDTH + col, (value * scale_value).to(tl.bfloat16), valid_col)
+    program = tl.program_id(0)
+    iterations = 1
+    if GRID_STRIDE:
+        iterations = tl.cdiv(rows - program, tl.num_programs(0))
+    for step in range(iterations):
+        row = program + step * tl.num_programs(0)
+        token = row // LOCAL_HEADS
+        head = HEAD_START + row % LOCAL_HEADS
+        index = tl.load(Indices + token * INDEX_STRIDE_TOKEN + head * INDEX_STRIDE_HEAD, head < HEADS, -1)
+        owned = (index >= START) & (index < END)
+        local = tl.where(owned, index.to(tl.int64) - START, 0)
+        value = tl.load(weight + local * WIDTH + col, owned & valid_col, 0).to(tl.float32)
+        group = col // QUANT_BLOCK
+        scale_value = tl.load(scale + local * (WIDTH // QUANT_BLOCK) + group, owned & valid_col, 0)
+        if E8M0:
+            bits = scale_value.to(tl.int32) << 23
+            bits = tl.where(scale_value == 0, 0x00400000, bits)
+            scale_value = bits.to(tl.float32, bitcast=True)
+        tl.store(Out + row.to(tl.int64) * WIDTH + col, (value * scale_value).to(tl.bfloat16), valid_col)
 
 
 def lookup_int8(
@@ -306,12 +315,19 @@ def lookup_int8(
     e8m0: bool,
 ) -> torch.Tensor:
     output = torch.empty((indices.size(0), local_heads, width), dtype=torch.bfloat16, device=indices.device)
-    if output.numel():
-        _lookup_kernel[(indices.size(0) * local_heads,)](
+    rows = indices.size(0) * local_heads
+    if rows:
+        programs = rows
+        if rows > _MAX_LAUNCH_BLOCKS:
+            from xllm_kernel.ops._tilelang import VECTOR_CORES
+
+            programs = VECTOR_CORES
+        _lookup_kernel[(programs,)](
             indices,
             weight,
             scale,
             output,
+            rows,
             indices.stride(0),
             indices.stride(1),
             head_start,
@@ -324,6 +340,7 @@ def lookup_int8(
             quant_block,
             mapped_host,
             e8m0,
+            programs < rows,
         )
     return output
 
