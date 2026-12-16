@@ -487,6 +487,7 @@ npu_op_kernel_options(ascendc_kernels XllmKernelQuantLightningIndexer
     -mllvm -cce-vf-remove-membar=false -mllvm -cce-aicore-hoist-movemask=false
     "-I${CMAKE_CURRENT_SOURCE_DIR}" "-I${qli}/op_kernel")
 if("ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
+    add_subdirectory(situ_quant)
     npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelQuantLightningIndexerV3Va
         KERNEL_DIR quant_lightning_indexer_v2_va/op_kernel KERNEL_FILE xllm_kernel_quant_lightning_indexer_v3_va.cpp)
     npu_op_kernel_options(ascendc_kernels XllmKernelQuantLightningIndexerV3Va

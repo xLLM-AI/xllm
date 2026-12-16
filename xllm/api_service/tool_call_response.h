@@ -28,7 +28,6 @@ limitations under the License.
 
 #include "chat.pb.h"
 #include "core/common/types.h"
-#include "function_call/function_call_parser.h"
 
 namespace xllm {
 
@@ -38,21 +37,9 @@ namespace api_service {
 
 inline bool should_run_tool_call_parser(
     const std::vector<xllm::JsonTool>& tools,
-    const function_call::FunctionCallParser& parser) {
-  return !tools.empty() || parser.parses_response_envelope();
-}
-
-inline bool should_run_tool_call_parser(
-    const std::vector<xllm::JsonTool>& tools,
     const std::string& parser_format) {
-  if (parser_format.empty()) {
-    return false;
-  }
-  if (!tools.empty()) {
-    return true;
-  }
-  return should_run_tool_call_parser(
-      tools, function_call::FunctionCallParser(tools, parser_format));
+  return !parser_format.empty() &&
+         (!tools.empty() || parser_format == "kimi_k3");
 }
 
 using SendFunc = std::function<bool(const std::string&, int32_t)>;

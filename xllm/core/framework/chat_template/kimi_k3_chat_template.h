@@ -23,7 +23,7 @@ limitations under the License.
 #include "core/common/message.h"
 #include "core/common/types.h"
 #include "core/framework/chat_template/chat_template.h"
-#include "framework/tokenizer/tokenizer_args.h"
+#include "core/framework/tokenizer/tokenizer_args.h"
 
 namespace xllm {
 

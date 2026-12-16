@@ -260,6 +260,7 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
     }
   }
   py::dict parallel_config;
+  parallel_config["rank"] = parallel_args.rank();
   parallel_config["world_size"] = parallel_args.world_size();
   parallel_config["tp_size"] = tp_size;
   parallel_config["tp_rank"] = tp_rank;
@@ -286,17 +287,15 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
       ModelConfig::get_instance().enable_engram_host_offload();
   constructor_config["enable_dsa_multi_stream"] =
       context.enable_dsa_multi_stream();
-  if (model_type == "kimi_k3") {
-    const auto& quant = context.get_quant_args();
-    constructor_config["quantize_type"] = quant.quantize_type();
-    constructor_config["quant_method"] = quant.quant_method();
-    constructor_config["quant_group_size"] = quant.group_size();
-    constructor_config["quant_version"] = quant.quant_version();
-  }
   constructor_config["enable_eplb"] = eplb_config.enabled;
   constructor_config["enable_attn_dp_weight_sharding"] =
       context.enable_attn_dp_weight_sharding();
 #if defined(USE_NPU)
+  const auto& quant = context.get_quant_args();
+  constructor_config["quantize_type"] = quant.quantize_type();
+  constructor_config["quant_method"] = quant_method;
+  constructor_config["quant_group_size"] = quant.group_size();
+  constructor_config["quant_version"] = quant.quant_version();
   const auto& flash_comm1_options = context.get_flash_comm1_options();
   constructor_config["enable_flashcomm1"] =
       flash_comm1_options.enable_flashcomm1;

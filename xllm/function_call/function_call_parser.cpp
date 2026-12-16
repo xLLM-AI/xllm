@@ -18,14 +18,15 @@ limitations under the License.
 #include <algorithm>
 #include <iostream>
 #include <unordered_map>
+#include <utility>
 
 #include "absl/strings/str_join.h"
 #include "core/util/uuid.h"
 #include "deepseekv32_detector.h"
 #include "deepseekv3_detector.h"
+#include "function_call/kimik3_detector.h"
 #include "glm45_detector.h"
 #include "glm47_detector.h"
-#include "kimi_k3_detector.h"
 #include "kimik2_detector.h"
 #include "qwen25_detector.h"
 #include "qwen3_coder_detector.h"
@@ -143,8 +144,9 @@ FunctionCallParser::parse_non_stream(const std::string& full_text) {
   StreamingParseResult parsed_result =
       detector_->detect_and_parse(full_text, tools_);
 
-  if (!parsed_result.calls.empty() || parses_response_envelope()) {
-    return std::make_tuple(parsed_result.normal_text, parsed_result.calls);
+  if (!parsed_result.calls.empty() || detector_->parses_response_envelope()) {
+    return {std::move(parsed_result.normal_text),
+            std::move(parsed_result.calls)};
   } else {
     return std::make_tuple(full_text, std::vector<ToolCallItem>());
   }

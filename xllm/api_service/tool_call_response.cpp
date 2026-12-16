@@ -74,14 +74,14 @@ ToolCallResult process_tool_calls(std::string text,
 
   function_call::FunctionCallParser parser(tools, parser_format);
 
-  if (!parser.has_tool_call(text)) {
+  if (!parser.get_detector()->parses_response_envelope() &&
+      !parser.has_tool_call(text)) {
     result.text = std::move(text);
     result.finish_reason = std::move(finish_reason);
     return result;
   }
 
-  result.text = text;
-  result.finish_reason = finish_reason;
+  result.finish_reason = std::move(finish_reason);
 
   try {
     auto [parsed_text, call_info_list] = parser.parse_non_stream(text);
@@ -91,7 +91,7 @@ ToolCallResult process_tool_calls(std::string text,
       return result;
     }
 
-    if (finish_reason == "stop") {
+    if (result.finish_reason == "stop") {
       result.finish_reason = "tool_calls";
     }
 
@@ -116,6 +116,7 @@ ToolCallResult process_tool_calls(std::string text,
 
     result.tool_calls = std::move(tool_calls);
   } catch (const std::exception& e) {
+    result.text = std::move(text);
     LOG(ERROR) << "Tool call parsing error: " << e.what();
   }
 
