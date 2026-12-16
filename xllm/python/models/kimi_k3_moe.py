@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
+from functools import cache
 from numbers import Integral
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -1163,6 +1164,27 @@ class RoutedExperts(nn.Module, ABC):
         raise NotImplementedError
 
 
+@cache
+def mxfp4_pairs(device: torch.device) -> torch.Tensor:
+    levels = torch.tensor(
+        [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], dtype=torch.float32, device=device
+    )
+    return torch.stack((levels.repeat(16), levels.repeat_interleave(16)), dim=1)
+
+
+def unpack_mxfp4(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    if (
+        packed.dtype != torch.uint8
+        or scales.dtype != torch.uint8
+        or scales.ndim != 2
+        or packed.shape != (scales.shape[0], scales.shape[1] * 16)
+    ):
+        raise ValueError("Kimi MXFP4 expects 16 packed bytes per E8M0 scale")
+    values = mxfp4_pairs(packed.device).index_select(0, packed.flatten().int()).view(*scales.shape, 32)
+    values.mul_(torch.exp2(scales.float() - 127).unsqueeze(-1))
+    return values.flatten(1).bfloat16()
+
+
 class UnquantizedRoutedExperts(RoutedExperts):
     """TP-sharded routed experts executed with standard linear operations."""
 
@@ -1322,12 +1344,17 @@ class UnquantizedRoutedExperts(RoutedExperts):
                 if not self.first_expert_id <= expert_id < (self.first_expert_id + self.num_experts):
                     continue
                 shard_dim = 0 if parts[1] in ("w1", "w3", "gate_proj", "up_proj") else 1
-                tensor = state_dict.get_sharded_tensor(
-                    name,
-                    shard_dim,
-                    self._config.tp_rank,
-                    self._config.tp_size,
-                )
+                if parts[2] == "weight_scale":
+                    continue
+                shard = (shard_dim, self._config.tp_rank, self._config.tp_size)
+                tensor = state_dict.get_sharded_tensor(name, *shard)
+                if parts[2] == "weight_packed":
+                    weight = name.removesuffix("_packed")
+                    scale = weight + "_scale"
+                    tensor = unpack_mxfp4(tensor, state_dict.get_sharded_tensor(scale, *shard))
+                    if self.load_weight(weight, tensor):
+                        loaded.update((name, scale))
+                    continue
             else:
                 tensor = state_dict.get_tensor(name)
             if self.load_weight(name, tensor):
