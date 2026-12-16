@@ -36,12 +36,12 @@ TokenizerArgs make_v4_args() {
 
 TEST(ChatTemplateFactory, DeepseekModelsIgnoreTheCheckpointTemplate) {
   TokenizerArgs args;
-  args.chat_template("{{ invalid Jinja");
+  args.chat_template("{{ invalid Jinja").bos_token("<custom-bos>");
   for (const char* type : {"deepseek_v32", "deepseek_v4", "deepseek_v41"}) {
     const auto tmpl = create_chat_template(args, type);
     EXPECT_FALSE(tmpl->encode_add_special_tokens());
     EXPECT_EQ(tmpl->apply({{"user", "Hello"}}, {}, {{"thinking", false}}),
-              "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜></think>");
+              "<custom-bos><｜User｜>Hello<｜Assistant｜></think>");
   }
 }
 
@@ -105,7 +105,7 @@ TEST(ChatTemplateFactory, Glm53FlashPreservesMediaOrder) {
       "A<|begin_of_image|><|image|><|end_of_image|>B<|assistant|><think>");
 }
 
-TEST(DeepseekV4CppChatTemplate, PlainTextMatchesUpstreamGolden) {
+TEST(DeepseekV4ChatTemplate, PlainTextMatchesUpstreamGolden) {
   const auto tmpl = create_chat_template(make_v4_args(), "deepseek_v4");
 
   ChatMessages messages;
@@ -120,7 +120,7 @@ TEST(DeepseekV4CppChatTemplate, PlainTextMatchesUpstreamGolden) {
             "<｜User｜>Hello<｜Assistant｜></think>");
 }
 
-TEST(DeepseekV4CppChatTemplate, MMContentVecIsFlattened) {
+TEST(DeepseekV4ChatTemplate, MMContentVecIsFlattened) {
   const auto tmpl = create_chat_template(make_v4_args(), "deepseek_v4");
 
   // Adjacent text blocks are flattened (joined by '\n') for the upstream
@@ -137,7 +137,7 @@ TEST(DeepseekV4CppChatTemplate, MMContentVecIsFlattened) {
             "<｜Assistant｜></think>");
 }
 
-TEST(DeepseekV4CppChatTemplate, ToolCallsBlockAndReasoningAreProjected) {
+TEST(DeepseekV4ChatTemplate, ToolCallsBlockAndReasoningAreProjected) {
   const auto tmpl = create_chat_template(make_v4_args(), "deepseek_v4");
 
   ChatMessages messages;
@@ -162,7 +162,7 @@ TEST(DeepseekV4CppChatTemplate, ToolCallsBlockAndReasoningAreProjected) {
   EXPECT_NE(prompt->find("Need weather data.</think>"), std::string::npos);
 }
 
-TEST(DeepseekV4CppChatTemplate, ToolResultMergesViaToolCallId) {
+TEST(DeepseekV4ChatTemplate, ToolResultMergesViaToolCallId) {
   const auto tmpl = create_chat_template(make_v4_args(), "deepseek_v4");
 
   ChatMessages messages;
@@ -191,7 +191,7 @@ TEST(DeepseekV4CppChatTemplate, ToolResultMergesViaToolCallId) {
             std::string::npos);
 }
 
-TEST(DeepseekV4CppChatTemplate, ToolsInjectionRendersV4Schema) {
+TEST(DeepseekV4ChatTemplate, ToolsInjectionRendersV4Schema) {
   const auto tmpl = create_chat_template(make_v4_args(), "deepseek_v4");
 
   ChatMessages messages;
@@ -213,7 +213,7 @@ TEST(DeepseekV4CppChatTemplate, ToolsInjectionRendersV4Schema) {
   EXPECT_NE(prompt->find("get_weather"), std::string::npos);
 }
 
-TEST(DeepseekV4CppChatTemplate, ThinkingKwargTogglesThinkBlock) {
+TEST(DeepseekV4ChatTemplate, ThinkingKwargTogglesThinkBlock) {
   const auto tmpl = create_chat_template(make_v4_args(), "deepseek_v4");
 
   ChatMessages messages{Message("user", "Hello")};
@@ -234,7 +234,7 @@ TEST(DeepseekV4CppChatTemplate, ThinkingKwargTogglesThinkBlock) {
             "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜></think>");
 }
 
-TEST(DeepseekV4CppChatTemplate, BareRequestDefaultsToHighThinking) {
+TEST(DeepseekV4ChatTemplate, BareRequestDefaultsToHighThinking) {
   const auto tmpl = create_chat_template(make_v4_args(), "deepseek_v4");
   ChatMessages messages{Message("user", "Hello")};
 
@@ -246,7 +246,7 @@ TEST(DeepseekV4CppChatTemplate, BareRequestDefaultsToHighThinking) {
   EXPECT_NE(prompt->find("<｜Assistant｜><think>"), std::string::npos);
 }
 
-TEST(DeepseekV4CppChatTemplate, MaxEffortWithThinkingAddsMaximumPrefix) {
+TEST(DeepseekV4ChatTemplate, MaxEffortWithThinkingAddsMaximumPrefix) {
   const auto tmpl = create_chat_template(make_v4_args(), "deepseek_v4");
   ChatMessages messages{Message("user", "Hello")};
 

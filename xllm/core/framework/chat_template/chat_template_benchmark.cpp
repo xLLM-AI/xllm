@@ -32,8 +32,8 @@ limitations under the License.
 #include "core/common/message.h"
 #include "core/common/types.h"
 #include "core/framework/chat_template/chat_template.h"
-#include "core/framework/chat_template/deepseek_v32_cpp_template.h"
-#include "core/framework/chat_template/deepseek_v4_cpp_template.h"
+#include "core/framework/chat_template/deepseek_v32_chat_template.h"
+#include "core/framework/chat_template/deepseek_v4_chat_template.h"
 #include "core/framework/chat_template/rust_chat_template.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 
@@ -252,8 +252,7 @@ void run_deepseek_benchmark(benchmark::State& state,
                             bool thinking,
                             std::optional<ChatTemplateGenerationMode>
                                 expected_generation_mode = std::nullopt) {
-  const TokenizerArgs tokenizer_args;
-  const Template chat_template(tokenizer_args);
+  const Template chat_template;
   const nlohmann::ordered_json kwargs = {{"thinking", thinking},
                                          {"reasoning_effort", "low"}};
   const std::optional<ChatTemplateRenderResult> expected =
@@ -418,35 +417,36 @@ BENCHMARK(BM_ChatTemplate_AllocatorControl)->Unit(benchmark::kNanosecond);
 // DeepSeek ranges: exact input messages, consecutive tool results, or schemas;
 // thinking is explicit to avoid V3.2/V4's different default modes. All measured
 // calls include the full output and generation-mode classification.
-BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekConversation, DeepseekV32CppTemplate)
+BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekConversation,
+                   DeepseekV32ChatTemplate)
     ->ArgsProduct({{1, 4, 16, 64}, {0, 1}})
     ->ArgNames({"messages", "thinking"})
     ->Unit(benchmark::kMicrosecond);
-BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekConversation, DeepseekV4CppTemplate)
+BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekConversation, DeepseekV4ChatTemplate)
     ->ArgsProduct({{1, 4, 16, 64}, {0, 1}})
     ->ArgNames({"messages", "thinking"})
     ->Unit(benchmark::kMicrosecond);
-BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekToolResults, DeepseekV32CppTemplate)
+BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekToolResults, DeepseekV32ChatTemplate)
     ->ArgsProduct({{1, 4, 16, 64}, {0, 1}, {0, 1}})
     ->ArgNames({"results", "thinking", "reversed"})
     ->Unit(benchmark::kMicrosecond);
-BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekToolResults, DeepseekV4CppTemplate)
+BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekToolResults, DeepseekV4ChatTemplate)
     ->ArgsProduct({{1, 4, 16, 64}, {0, 1}, {0, 1}})
     ->ArgNames({"results", "thinking", "reversed"})
     ->Unit(benchmark::kMicrosecond);
-BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekToolSchemas, DeepseekV32CppTemplate)
+BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekToolSchemas, DeepseekV32ChatTemplate)
     ->ArgsProduct({{1, 4, 16, 64}, {0, 1}})
     ->ArgNames({"schemas", "thinking"})
     ->Unit(benchmark::kMicrosecond);
-BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekToolSchemas, DeepseekV4CppTemplate)
+BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekToolSchemas, DeepseekV4ChatTemplate)
     ->ArgsProduct({{1, 4, 16, 64}, {0, 1}})
     ->ArgNames({"schemas", "thinking"})
     ->Unit(benchmark::kMicrosecond);
-BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekPayload, DeepseekV32CppTemplate)
+BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekPayload, DeepseekV32ChatTemplate)
     ->ArgsProduct({{4096, 65536}, {0, 1}})
     ->ArgNames({"payload_bytes", "thinking"})
     ->Unit(benchmark::kMicrosecond);
-BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekPayload, DeepseekV4CppTemplate)
+BENCHMARK_TEMPLATE(BM_ChatTemplate_DeepseekPayload, DeepseekV4ChatTemplate)
     ->ArgsProduct({{4096, 65536}, {0, 1}})
     ->ArgNames({"payload_bytes", "thinking"})
     ->Unit(benchmark::kMicrosecond);

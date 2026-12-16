@@ -21,11 +21,11 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "core/framework/chat_template/deepseek_v32_chat_template.h"
+#include "core/framework/chat_template/deepseek_v4_chat_template.h"
 #include "core/framework/chat_template/glm53_chat_template.h"
 #include "core/framework/chat_template/rust_chat_template.h"
 #include "framework/chat_template/chat_template_factory.h"
-#include "framework/chat_template/deepseek_v32_cpp_template.h"
-#include "framework/chat_template/deepseek_v4_cpp_template.h"
 #include "framework/tokenizer/tokenizer_args.h"
 
 namespace xllm {
@@ -35,10 +35,10 @@ TEST(ChatTemplateFactory, NativeDeepseekIgnoresTheCheckpointTemplate) {
   TokenizerArgs args;
   args.chat_template("{{ invalid Jinja");
   const auto v32 = ChatTemplateFactory::create(args, "deepseek_v32");
-  EXPECT_NE(dynamic_cast<DeepseekV32CppTemplate*>(v32.get()), nullptr);
+  EXPECT_NE(dynamic_cast<DeepseekV32ChatTemplate*>(v32.get()), nullptr);
   for (const char* type : {"deepseek_v4", "deepseek_v41"}) {
     const auto impl = ChatTemplateFactory::create(args, type);
-    EXPECT_NE(dynamic_cast<DeepseekV4CppTemplate*>(impl.get()), nullptr);
+    EXPECT_NE(dynamic_cast<DeepseekV4ChatTemplate*>(impl.get()), nullptr);
   }
 }
 

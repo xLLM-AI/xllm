@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "framework/chat_template/deepseek_v4_cpp_template.h"
+#include "core/framework/chat_template/deepseek_v4_chat_template.h"
 
 #include <absl/strings/str_join.h>
 #include <absl/strings/str_replace.h>
@@ -801,24 +801,22 @@ std::string render_message(const nlohmann::ordered_json& messages,
 // Public Interface
 // ============================================================
 
-DeepseekV4CppTemplate::DeepseekV4CppTemplate(const TokenizerArgs& args)
-    : bos_token_(args.bos_token().empty() ? kBosToken : args.bos_token()) {}
+DeepseekV4ChatTemplate::DeepseekV4ChatTemplate(std::string bos_token)
+    : bos_token_(bos_token.empty() ? kBosToken : std::move(bos_token)) {}
 
-std::optional<std::string> DeepseekV4CppTemplate::apply(
+std::optional<std::string> DeepseekV4ChatTemplate::apply(
     const ChatMessages& messages) const {
-  const std::vector<xllm::JsonTool> empty_tools;
-  const nlohmann::ordered_json kwargs = nlohmann::json::object();
-  return apply(messages, empty_tools, kwargs);
+  return apply(messages, {}, nlohmann::ordered_json::object());
 }
 
-std::optional<std::string> DeepseekV4CppTemplate::apply(
+std::optional<std::string> DeepseekV4ChatTemplate::apply(
     const ChatMessages& messages,
-    const std::vector<xllm::JsonTool>& json_tools,
+    const std::vector<JsonTool>& tools,
     const nlohmann::ordered_json& chat_template_kwargs) const {
   try {
     size_t prompt_capacity = 0;
     nlohmann::ordered_json normalized =
-        normalize_messages(messages, json_tools, prompt_capacity);
+        normalize_messages(messages, tools, prompt_capacity);
     std::string thinking_mode = get_thinking_mode(chat_template_kwargs);
     std::string reasoning_effort =
         resolve_reasoning_effort(get_reasoning_effort(chat_template_kwargs));

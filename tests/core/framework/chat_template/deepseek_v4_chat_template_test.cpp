@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "framework/chat_template/deepseek_v4_cpp_template.h"
+#include "core/framework/chat_template/deepseek_v4_chat_template.h"
 
 #include <gtest/gtest.h>
 
@@ -22,12 +22,6 @@ limitations under the License.
 
 namespace xllm {
 namespace {
-
-DeepseekV4CppTemplate make_encoder() {
-  TokenizerArgs args;
-  args.bos_token("<｜begin▁of▁sentence｜>");
-  return DeepseekV4CppTemplate(args);
-}
 
 Message make_assistant_tool_call(const std::string& content,
                                  const std::string& call_id,
@@ -61,9 +55,8 @@ Message make_multi_tool_call() {
   return assistant_msg;
 }
 
-TEST(DeepseekV4CppTemplate, PreservesLastUserThinkingAfterDroppingDeveloper) {
-  const TokenizerArgs args;
-  const DeepseekV4CppTemplate encoder(args);
+TEST(DeepseekV4ChatTemplate, PreservesLastUserThinkingAfterDroppingDeveloper) {
+  const DeepseekV4ChatTemplate encoder;
   ChatMessages messages;
   messages.emplace_back("developer", "old instruction");
   messages.emplace_back("user", "hello");
@@ -76,11 +69,10 @@ TEST(DeepseekV4CppTemplate, PreservesLastUserThinkingAfterDroppingDeveloper) {
             "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜><think>");
 }
 
-TEST(DeepseekV4CppTemplate, SnapshotsCustomBosToken) {
-  TokenizerArgs args;
-  args.bos_token("<custom-bos>");
-  const DeepseekV4CppTemplate encoder(args);
-  args.bos_token("<changed-bos>");
+TEST(DeepseekV4ChatTemplate, SnapshotsCustomBosToken) {
+  std::string bos_token = "<custom-bos>";
+  const DeepseekV4ChatTemplate encoder(bos_token);
+  bos_token = "<changed-bos>";
   ChatMessages messages;
   messages.emplace_back("user", "hello");
 
@@ -90,9 +82,8 @@ TEST(DeepseekV4CppTemplate, SnapshotsCustomBosToken) {
   EXPECT_EQ(*prompt, "<custom-bos><｜User｜>hello<｜Assistant｜></think>");
 }
 
-TEST(DeepseekV4CppTemplate, RendersHistoryWithoutUserMessages) {
-  const TokenizerArgs args;
-  const DeepseekV4CppTemplate encoder(args);
+TEST(DeepseekV4ChatTemplate, RendersHistoryWithoutUserMessages) {
+  const DeepseekV4ChatTemplate encoder;
   ChatMessages messages;
   constexpr int32_t kMessageCount = 64;
   messages.reserve(kMessageCount);
@@ -108,8 +99,8 @@ TEST(DeepseekV4CppTemplate, RendersHistoryWithoutUserMessages) {
   EXPECT_EQ(*prompt, expected);
 }
 
-TEST(DeepseekV4CppTemplate, PreservesLongPayloadBytesAndLiteralPlaceholders) {
-  const DeepseekV4CppTemplate encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, PreservesLongPayloadBytesAndLiteralPlaceholders) {
+  const DeepseekV4ChatTemplate encoder;
   const std::string literals =
       "中文🙂{content}{thinking_content}{reasoning}{tool_calls}{dsml_token}";
   const std::string system_content =
@@ -143,8 +134,8 @@ TEST(DeepseekV4CppTemplate, PreservesLongPayloadBytesAndLiteralPlaceholders) {
   }
 }
 
-TEST(DeepseekV4CppTemplate, BasicChatModeUserMessage) {
-  auto encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, BasicChatModeUserMessage) {
+  const DeepseekV4ChatTemplate encoder;
 
   ChatMessages messages;
   messages.emplace_back("system", "You are a helpful assistant.");
@@ -166,8 +157,8 @@ TEST(DeepseekV4CppTemplate, BasicChatModeUserMessage) {
 // "high" effort tier, matching vLLM's DeepSeek-V4 tokenizer wrapper
 // (thinking_enabled = True when neither "thinking" nor "enable_thinking" is
 // present, then reasoning_effort = "high").
-TEST(DeepseekV4CppTemplate, BareRequestDefaultsToThinkingWithHighEffort) {
-  auto encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, BareRequestDefaultsToThinkingWithHighEffort) {
+  const DeepseekV4ChatTemplate encoder;
 
   ChatMessages messages;
   messages.emplace_back("user", "Hello");
@@ -184,8 +175,8 @@ TEST(DeepseekV4CppTemplate, BareRequestDefaultsToThinkingWithHighEffort) {
             std::string::npos);
 }
 
-TEST(DeepseekV4CppTemplate, ThinkingModeAddsThinkAfterLastUser) {
-  auto encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, ThinkingModeAddsThinkAfterLastUser) {
+  const DeepseekV4ChatTemplate encoder;
 
   ChatMessages messages;
   messages.emplace_back("user", "Hello");
@@ -212,8 +203,8 @@ TEST(DeepseekV4CppTemplate, ThinkingModeAddsThinkAfterLastUser) {
                 "<｜User｜>Hello<｜Assistant｜><think>");
 }
 
-TEST(DeepseekV4CppTemplate, ReportsRenderedGenerationMode) {
-  auto encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, ReportsRenderedGenerationMode) {
+  const DeepseekV4ChatTemplate encoder;
   ChatMessages messages;
   messages.emplace_back("user", "Hello");
 
@@ -232,8 +223,8 @@ TEST(DeepseekV4CppTemplate, ReportsRenderedGenerationMode) {
   EXPECT_EQ(reasoning->generation_mode, ChatTemplateGenerationMode::REASONING);
 }
 
-TEST(DeepseekV4CppTemplate, UsesToolCallsBlockName) {
-  auto encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, UsesToolCallsBlockName) {
+  const DeepseekV4ChatTemplate encoder;
 
   ChatMessages messages;
   messages.emplace_back("user", "weather?");
@@ -253,8 +244,8 @@ TEST(DeepseekV4CppTemplate, UsesToolCallsBlockName) {
   EXPECT_NE(prompt->find("Need weather data.</think>"), std::string::npos);
 }
 
-TEST(DeepseekV4CppTemplate, ToolResultIsMergedAsUserToolResult) {
-  auto encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, ToolResultIsMergedAsUserToolResult) {
+  const DeepseekV4ChatTemplate encoder;
 
   ChatMessages messages;
   messages.emplace_back("user", "weather?");
@@ -277,8 +268,8 @@ TEST(DeepseekV4CppTemplate, ToolResultIsMergedAsUserToolResult) {
   EXPECT_EQ(prompt->find("<result>"), std::string::npos);
 }
 
-TEST(DeepseekV4CppTemplate, ToolsInjectionUsesV4SchemaText) {
-  auto encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, ToolsInjectionUsesV4SchemaText) {
+  const DeepseekV4ChatTemplate encoder;
 
   ChatMessages messages;
   messages.emplace_back("user", "weather in beijing");
@@ -304,8 +295,8 @@ TEST(DeepseekV4CppTemplate, ToolsInjectionUsesV4SchemaText) {
   EXPECT_EQ(prompt->find("<functions>"), std::string::npos);
 }
 
-TEST(DeepseekV4CppTemplate, ToolsKeepHistoricalReasoning) {
-  auto encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, ToolsKeepHistoricalReasoning) {
+  const DeepseekV4ChatTemplate encoder;
 
   ChatMessages messages;
   messages.emplace_back("user", "hello");
@@ -329,8 +320,8 @@ TEST(DeepseekV4CppTemplate, ToolsKeepHistoricalReasoning) {
   EXPECT_NE(prompt->find("historical reasoning</think>"), std::string::npos);
 }
 
-TEST(DeepseekV4CppTemplate, LatestReminderUsesDedicatedToken) {
-  auto encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, LatestReminderUsesDedicatedToken) {
+  const DeepseekV4ChatTemplate encoder;
 
   ChatMessages messages;
   messages.emplace_back("system", "该助手为DeepSeek。");
@@ -348,8 +339,8 @@ TEST(DeepseekV4CppTemplate, LatestReminderUsesDedicatedToken) {
             "<｜User｜>你好<｜Assistant｜></think>");
 }
 
-TEST(DeepseekV4CppTemplate, AdjacentUserMessagesAreMergedAsContentBlocks) {
-  auto encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, AdjacentUserMessagesAreMergedAsContentBlocks) {
+  const DeepseekV4ChatTemplate encoder;
 
   ChatMessages messages;
   messages.emplace_back("user", "first");
@@ -365,8 +356,8 @@ TEST(DeepseekV4CppTemplate, AdjacentUserMessagesAreMergedAsContentBlocks) {
             "<｜Assistant｜></think>");
 }
 
-TEST(DeepseekV4CppTemplate, PreservesSeparatorsAroundEmptyTextAndToolResults) {
-  const DeepseekV4CppTemplate encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, PreservesSeparatorsAroundEmptyTextAndToolResults) {
+  const DeepseekV4ChatTemplate encoder;
   const std::string tool_content =
       std::string("工具结果🙂") + '\0' +
       "{content}{thinking_content}{reasoning}{tool_calls}{dsml_token}";
@@ -403,8 +394,8 @@ TEST(DeepseekV4CppTemplate, PreservesSeparatorsAroundEmptyTextAndToolResults) {
   EXPECT_EQ(*prompt, expected);
 }
 
-TEST(DeepseekV4CppTemplate, ToolResultsAreSortedByToolCallId) {
-  auto encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, ToolResultsAreSortedByToolCallId) {
+  const DeepseekV4ChatTemplate encoder;
 
   ChatMessages messages;
   messages.emplace_back("user", "run tools");
@@ -429,8 +420,8 @@ TEST(DeepseekV4CppTemplate, ToolResultsAreSortedByToolCallId) {
   EXPECT_LT(first_pos, second_pos);
 }
 
-TEST(DeepseekV4CppTemplate, OrderedToolResultsKeepTheirOrder) {
-  const DeepseekV4CppTemplate encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, OrderedToolResultsKeepTheirOrder) {
+  const DeepseekV4ChatTemplate encoder;
   ChatMessages messages;
   messages.emplace_back("user", "run tools");
   messages.emplace_back(make_multi_tool_call());
@@ -450,8 +441,8 @@ TEST(DeepseekV4CppTemplate, OrderedToolResultsKeepTheirOrder) {
             std::string::npos);
 }
 
-TEST(DeepseekV4CppTemplate, SortingToolResultsPreservesTextBlockPositions) {
-  const DeepseekV4CppTemplate encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, SortingToolResultsPreservesTextBlockPositions) {
+  const DeepseekV4ChatTemplate encoder;
   ChatMessages messages;
   messages.emplace_back("user", "run tools");
   messages.emplace_back(make_multi_tool_call());
@@ -473,8 +464,8 @@ TEST(DeepseekV4CppTemplate, SortingToolResultsPreservesTextBlockPositions) {
             std::string::npos);
 }
 
-TEST(DeepseekV4CppTemplate, UnknownToolResultsPrecedeLastDuplicateCallId) {
-  const DeepseekV4CppTemplate encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, UnknownToolResultsPrecedeLastDuplicateCallId) {
+  const DeepseekV4ChatTemplate encoder;
   ChatMessages messages;
   messages.emplace_back("user", "run tools");
   Message assistant = make_multi_tool_call();
@@ -500,8 +491,8 @@ TEST(DeepseekV4CppTemplate, UnknownToolResultsPrecedeLastDuplicateCallId) {
             std::string::npos);
 }
 
-TEST(DeepseekV4CppTemplate, ThinkingHistoryDropsReasoningBeforeLastUser) {
-  const DeepseekV4CppTemplate encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, ThinkingHistoryDropsReasoningBeforeLastUser) {
+  const DeepseekV4ChatTemplate encoder;
   ChatMessages messages;
   messages.emplace_back("user", "first question");
   Message assistant("assistant", "first answer");
@@ -520,7 +511,7 @@ TEST(DeepseekV4CppTemplate, ThinkingHistoryDropsReasoningBeforeLastUser) {
 }
 
 std::optional<std::string> render_with_effort(const std::string& effort) {
-  auto encoder = make_encoder();
+  const DeepseekV4ChatTemplate encoder;
 
   ChatMessages messages;
   messages.emplace_back("user", "hard problem");
@@ -535,7 +526,7 @@ std::optional<std::string> render_with_effort(const std::string& effort) {
 
 // DeepSeek-V4-Flash-0731 introduced a third tier above "high". Only "max"
 // reaches it.
-TEST(DeepseekV4CppTemplate, ReasoningEffortMaxPrefixesThinkingPrompt) {
+TEST(DeepseekV4ChatTemplate, ReasoningEffortMaxPrefixesThinkingPrompt) {
   auto prompt = render_with_effort("max");
   ASSERT_TRUE(prompt.has_value());
 
@@ -549,7 +540,7 @@ TEST(DeepseekV4CppTemplate, ReasoningEffortMaxPrefixesThinkingPrompt) {
 
 // "high" and its alias "xhigh" carry the "Absolute maximum" prefix, as does an
 // absent or unrecognized value.
-TEST(DeepseekV4CppTemplate, ReasoningEffortHighPrefixesThinkingPrompt) {
+TEST(DeepseekV4ChatTemplate, ReasoningEffortHighPrefixesThinkingPrompt) {
   for (const std::string effort : {"high", "xhigh", "unexpected", ""}) {
     auto prompt = render_with_effort(effort);
     ASSERT_TRUE(prompt.has_value()) << "effort=" << effort;
@@ -567,7 +558,7 @@ TEST(DeepseekV4CppTemplate, ReasoningEffortHighPrefixesThinkingPrompt) {
 
 // "minimal", "low" and "medium" collapse to the "low" tier, which renders no
 // prefix at all.
-TEST(DeepseekV4CppTemplate, ReasoningEffortLowAddsNoPrefix) {
+TEST(DeepseekV4ChatTemplate, ReasoningEffortLowAddsNoPrefix) {
   for (const std::string effort : {"minimal", "low", "medium"}) {
     auto prompt = render_with_effort(effort);
     ASSERT_TRUE(prompt.has_value()) << "effort=" << effort;
@@ -580,7 +571,7 @@ TEST(DeepseekV4CppTemplate, ReasoningEffortLowAddsNoPrefix) {
 
 // "none" disables thinking outright even though thinking=true was passed, so
 // the prompt is rendered in chat mode (closing </think> instead of <think>).
-TEST(DeepseekV4CppTemplate, ReasoningEffortNoneDisablesThinking) {
+TEST(DeepseekV4ChatTemplate, ReasoningEffortNoneDisablesThinking) {
   auto prompt = render_with_effort("none");
   ASSERT_TRUE(prompt.has_value());
 
@@ -590,8 +581,8 @@ TEST(DeepseekV4CppTemplate, ReasoningEffortNoneDisablesThinking) {
 }
 
 // A reasoning_effort on its own enables thinking, without any thinking flag.
-TEST(DeepseekV4CppTemplate, ReasoningEffortAloneEnablesThinking) {
-  auto encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, ReasoningEffortAloneEnablesThinking) {
+  const DeepseekV4ChatTemplate encoder;
 
   ChatMessages messages;
   messages.emplace_back("user", "hard problem");
@@ -608,8 +599,8 @@ TEST(DeepseekV4CppTemplate, ReasoningEffortAloneEnablesThinking) {
 
 // An explicit thinking flag still wins over the effort, and chat mode never
 // carries a prefix.
-TEST(DeepseekV4CppTemplate, ExplicitThinkingFalseOverridesReasoningEffort) {
-  auto encoder = make_encoder();
+TEST(DeepseekV4ChatTemplate, ExplicitThinkingFalseOverridesReasoningEffort) {
+  const DeepseekV4ChatTemplate encoder;
 
   ChatMessages messages;
   messages.emplace_back("user", "hard problem");
