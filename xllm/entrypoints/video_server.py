@@ -321,7 +321,7 @@ def create_app(
     max_image_area: int = _DEFAULT_MAX_IMAGE_AREA,
     max_result_bytes: int = _DEFAULT_RESULT_CACHE_MIB << 20,
 ) -> web.Application:
-    backends = {"fl2va": fl2va_urls}
+    backends = {"fl2va": fl2va_urls} if fl2va_urls else {}
     if ref2va_urls:
         backends["ref2va"] = ref2va_urls
     service = _VideoService(encoder, model_id, backends, capacity, ttl, max_image_area, max_result_bytes)
@@ -358,7 +358,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     from xllm.python.dit.minimax_h3_conditioning import MiniMaxH3Conditioner
 
     encoder = MiniMaxH3Conditioner(args.model, args.encoder_device)
-    fl2va_urls = args.fl2va_url or ["http://127.0.0.1:8000/v1/video/generation"]
+    fl2va_urls = args.fl2va_url or []
     app = create_app(
         encoder,
         args.model_id,

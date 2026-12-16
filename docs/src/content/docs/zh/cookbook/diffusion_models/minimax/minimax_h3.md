@@ -44,16 +44,12 @@ hf download MiniMaxAI/MiniMax-H3 \
 
 ## 文本条件
 
-原始提示词可通过 `xllm video` 启动 Python 视频网关。它默认在 CPU 上加载配套的
+如需直接传入提示词，在下方 `xllm serve` 命令中添加 `--video-api-port=8010`。默认在 CPU 上加载配套的
 Qwen3-VL 编码器，也可用 `--encoder-device` 指定独立设备。在 H3 环境安装
 `aiohttp` 和 `pydantic>=2`。
 
 ```bash
-xllm video --model "$MODEL_PATH" --port 8001
-```
-
-```bash
-curl http://127.0.0.1:8001/v1/videos -H 'Content-Type: application/json' \
+curl http://127.0.0.1:8010/v1/videos -H 'Content-Type: application/json' \
   -d '{"prompt":"Three cats walk along a beach"}'
 ```
 

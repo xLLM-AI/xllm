@@ -46,16 +46,12 @@ hf download MiniMaxAI/MiniMax-H3 \
 
 ## Text conditioning
 
-For raw prompts, run the Python video gateway with `xllm video`. It loads the
+For raw prompts, add `--video-api-port=8010` to `xllm serve` below. It loads the
 matching Qwen3-VL encoder on CPU by default. Use `--encoder-device` to select a
 separate device. Install `aiohttp` and `pydantic>=2` in the H3 environment.
 
 ```bash
-xllm video --model "$MODEL_PATH" --port 8001
-```
-
-```bash
-curl http://127.0.0.1:8001/v1/videos -H 'Content-Type: application/json' \
+curl http://127.0.0.1:8010/v1/videos -H 'Content-Type: application/json' \
   -d '{"prompt":"Three cats walk along a beach"}'
 ```
 
