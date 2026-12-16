@@ -50,7 +50,6 @@ limitations under the License.
 #include "core/layers/common/dsa_topk_share_plan.h"
 #include "core/platform/platform.h"
 #include "core/util/tensor_helper.h"
-#include "runtime/llm_worker_impl.h"
 #include "util/slice.h"
 #include "util/timer.h"
 #include "util/utils.h"
@@ -141,14 +140,11 @@ std::pair<torch::Tensor, torch::Tensor> decode_cache_slots(
 }  // namespace
 
 runtime::Options MTPWorkerImpl::draft_options(const runtime::Options& options) {
-  runtime::Options draft_options = options;
+  runtime::Options draft_options = options.for_draft();
   if (KVCacheConfig::get_instance().enable_vmm_kvcache()) {
     draft_options.model_id(options.model_id() + "::mtp_draft");
   }
-  draft_options.backend("llm")
-      .enable_schedule_overlap(false)
-      .is_draft_engine(true)
-      .enable_graph_aux_hidden_states(true);
+  draft_options.enable_graph_aux_hidden_states(/*value=*/true);
   return draft_options;
 }
 
@@ -1669,25 +1665,23 @@ ForwardInput MTPWorkerImpl::prepare_decode_inputs(
 void MTPWorkerImpl::prepare_decode_graph_tasks_before_final_draft(
     const ForwardInput& input) {
 #if defined(USE_NPU)
-  if (auto* llm_target = dynamic_cast<LLMWorkerImpl*>(impl_.get())) {
-    const auto& params = input.input_params;
-    const auto& embedding = params.embedding;
-    const auto& kv_seq_lens = params.attention.host.kv_seq_lens;
-    if (params.meta.num_sequences != 1 ||
-        !params.attention.host.block_tables.defined() ||
-        embedding.linear_state_ids.size() != 1 || kv_seq_lens.size() != 1) {
-      return;
-    }
-    const auto accepted_prefix_lengths =
-        this->read_accepted_prefix_lengths(params);
-    const int64_t num_speculative_tokens = options_.num_speculative_tokens();
-    const DecodeGraphTaskSignal signal{
-        .linear_state_id = embedding.linear_state_ids.front(),
-        .num_accepted_tokens = accepted_prefix_lengths.front(),
-        .max_kv_seq_len = kv_seq_lens.front() + num_speculative_tokens,
-    };
-    llm_target->prepare_decode_graph_tasks(signal, *compute_stream_);
+  const auto& params = input.input_params;
+  const auto& embedding = params.embedding;
+  const auto& kv_seq_lens = params.attention.host.kv_seq_lens;
+  if (params.meta.num_sequences != 1 ||
+      !params.attention.host.block_tables.defined() ||
+      embedding.linear_state_ids.size() != 1 || kv_seq_lens.size() != 1) {
+    return;
   }
+  const auto accepted_prefix_lengths =
+      this->read_accepted_prefix_lengths(params);
+  const int64_t num_speculative_tokens = options_.num_speculative_tokens();
+  const DecodeGraphTaskSignal signal{
+      .linear_state_id = embedding.linear_state_ids.front(),
+      .num_accepted_tokens = accepted_prefix_lengths.front(),
+      .max_kv_seq_len = kv_seq_lens.front() + num_speculative_tokens,
+  };
+  impl_->prepare_decode_graph_tasks(signal, *compute_stream_);
 #else
   (void)input;
 #endif

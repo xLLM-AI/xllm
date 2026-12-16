@@ -43,7 +43,6 @@ limitations under the License.
 #include "core/framework/model/seq_lens.h"
 #include "core/util/tensor_helper.h"
 #include "runtime/forward_params.h"
-#include "runtime/llm_worker_impl.h"
 #include "util/timer.h"
 #include "util/utils.h"
 
@@ -152,11 +151,8 @@ DFlashWorkerImpl::DFlashWorkerImpl(const ParallelArgs& parallel_args,
           worker_type,
           configure_draft_parallel_args(parallel_args),
           [&options] {
-            runtime::Options draft_opts = options;
-            draft_opts.backend("llm")
-                .enable_schedule_overlap(/*enable_schedule_overlap=*/false)
-                .enable_torch_compile(/*value=*/false)
-                .is_draft_engine(/*is_draft_engine=*/true)
+            runtime::Options draft_opts = options.for_draft();
+            draft_opts.enable_torch_compile(/*value=*/false)
                 .enable_graph_aux_hidden_states(
                     /*enable_graph_aux_hidden_states=*/false);
             return draft_opts;

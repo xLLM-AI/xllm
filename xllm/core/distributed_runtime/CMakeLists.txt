@@ -32,6 +32,7 @@ cc_library(
     distributed_runtime
   HDRS
     engine.h
+    decoder_engine.h
     dit_engine.h
     llm_engine.h
     vlm_engine.h
@@ -49,6 +50,7 @@ cc_library(
     kv_capacity_planner.h
     worker_step_dispatch.h
   SRCS
+    decoder_engine.cpp
     dit_engine.cpp
     llm_engine.cpp
     vlm_engine.cpp

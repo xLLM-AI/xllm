@@ -27,7 +27,6 @@ limitations under the License.
 #include "core/framework/sampling/sampling_params.h"
 #include "core/util/tensor_helper.h"
 #include "runtime/forward_params.h"
-#include "runtime/llm_worker_impl.h"
 #include "util/timer.h"
 #include "util/utils.h"
 

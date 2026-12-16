@@ -83,22 +83,4 @@ bool LLMWorkerImpl::init_model(ModelContext& context) {
   return init_decoder(context, create_llm_model);
 }
 
-#if defined(USE_NPU)
-void LLMWorkerImpl::prepare_decode_graph_tasks(
-    const DecodeGraphTaskSignal& signal,
-    const Stream& signal_stream) {
-  if (model_executor_ != nullptr) {
-    model_executor_->prepare_decode_graph_tasks(signal, signal_stream);
-  }
-}
-#endif
-
-bool LLMWorkerImpl::write_context_kv(const torch::Tensor& target_hidden,
-                                     const torch::Tensor& positions,
-                                     const torch::Tensor& slots,
-                                     const ModelParams& params) {
-  return model_executor_->write_context_kv(
-      target_hidden, positions, slots, kv_caches_, params);
-}
-
 }  // namespace xllm
