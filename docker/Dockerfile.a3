@@ -148,6 +148,8 @@ FROM xllm-runtime AS xllm-development
 # Match the vcpkg tag in cmake/vcpkg.cmake.
 ARG VCPKG_VERSION="2026.10.16"
 ARG VCPKG_BUILD_JOBS="32"
+ARG MSGPACK_CXX_VERSION="6.1.0"
+ARG CLI11_VERSION="2.7.2"
 
 ENV CARGO_HOME=/root/.cargo
 ENV PATH=${CARGO_HOME}/bin:$PATH
@@ -164,6 +166,7 @@ ENV PATH=/usr/local/go/bin:${PATH} \
     GOPROXY=https://goproxy.cn,https://goproxy.io,direct
 
 COPY vcpkg.json /opt/xllm/vcpkg-manifest/vcpkg.json
+COPY cmake/vcpkg/ /opt/xllm/vcpkg-manifest/cmake/vcpkg/
 COPY docker/install_development.sh docker/install_mooncake_dependencies.sh \
     docker/install_etcd_cpp.sh docker/etcd-cpp-api-config.cmake /opt/xllm/docker/
 COPY third_party/Mooncake/dependencies.sh /opt/xllm/third_party/Mooncake/dependencies.sh
