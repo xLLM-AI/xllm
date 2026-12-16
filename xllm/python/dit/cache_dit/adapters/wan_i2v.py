@@ -15,7 +15,7 @@
 import torch
 from torch import nn
 
-from xllm.python.dit.models.transformers.wan_i2v import WanI2VBlock
+from xllm.python.dit.models.transformers.wan_i2v import WanI2VBlock, WanSparseAttention
 
 
 class WanI2VCacheBlock(nn.Module):
@@ -32,13 +32,14 @@ class WanI2VCacheBlock(nn.Module):
         timestep_proj: torch.Tensor,
         rotary: tuple[torch.Tensor, torch.Tensor],
         live_rows: int,
+        rainfusion: WanSparseAttention | None = None,
         shared_first_block: tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
-        self.block.attn1.processor.live_rows = live_rows
         if self._first and shared_first_block is not None:
             # CFG's first self-attention is shared and has already run once.
             states, modulation = shared_first_block
             return self.block.finish(states, encoder_hidden_states, modulation)
+        self.block.set_self_attention(live_rows, rainfusion)
         return self.block(hidden_states, encoder_hidden_states, timestep_proj, rotary)
 
 

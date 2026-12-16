@@ -13,6 +13,9 @@
 # limitations under the License.
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from functools import partial
+from math import prod
 from typing import Any
 
 import torch
@@ -33,9 +36,30 @@ from xllm.python.dit.parallel import (
 )
 
 _LaserAttention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
+WanSparseAttention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
 _NormModulation = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
 _GatedResidual = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
 _Rotary = Callable[[torch.Tensor, tuple[torch.Tensor, torch.Tensor]], torch.Tensor]
+_RAINFUSION_TYPES = {"rain_fusion": "rf_v2", "sparse_attention": "rf_v3"}
+
+
+@dataclass(frozen=True)
+class WanRainFusionConfig:
+    sparse_type: str
+    sparsity: float
+    start_step: int
+
+    @classmethod
+    def from_options(cls, *, version: str, sparsity: float, start_step: int) -> "WanRainFusionConfig | None":
+        if version not in _RAINFUSION_TYPES:
+            raise ValueError(f"Unsupported Wan sparse attention version: {version}")
+        if not 0 <= sparsity < 1:
+            raise ValueError("Wan RainFusion sparsity must be in [0, 1)")
+        if type(start_step) is not int or start_step < 0:
+            raise ValueError("Wan RainFusion start_step must be a nonnegative integer")
+        if sparsity == 0:
+            return None
+        return cls(_RAINFUSION_TYPES[version], sparsity, start_step)
 
 
 def _apply_rotary(states: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
@@ -51,6 +75,7 @@ def _attention(
     live_rows: int | None = None,
     *,
     laser: _LaserAttention | None = None,
+    rainfusion: WanSparseAttention | None = None,
 ) -> torch.Tensor:
     query_rows, heads, head_dim = query.shape[1:]
     padding = 0
@@ -58,7 +83,9 @@ def _attention(
         # Restore the padded rows after attention for the inverse SP exchange.
         padding = query_rows - live_rows
         query, key, value = (tensor[:, :live_rows] for tensor in (query, key, value))
-    if laser is not None and query.size(1) >= 2048:
+    if rainfusion is not None:
+        output = rainfusion(query, key, value)
+    elif laser is not None and query.size(1) >= 2048:
         output = laser(query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), head_dim**-0.5).transpose(
             1, 2
         )
@@ -84,6 +111,7 @@ class _WanAttentionProcessor:
         self._laser = laser
         self._rotary = rotary
         self.live_rows = 0
+        self.rainfusion: WanSparseAttention | None = None
 
     def __call__(
         self,
@@ -111,7 +139,7 @@ class _WanAttentionProcessor:
             query = self._sp.exchange(query.contiguous(), True)
             key = self._sp.exchange(key.contiguous(), True)
             value = self._sp.exchange(value.contiguous(), True)
-            output = _attention(query, key, value, self.live_rows, laser=self._laser)
+            output = _attention(query, key, value, self.live_rows, laser=self._laser, rainfusion=self.rainfusion)
             output = self._sp.exchange(output, False)
         else:
             output = _attention(query, key, value)
@@ -142,6 +170,10 @@ class WanI2VBlock(torch.nn.Module):
         self._norm_modulation = norm_modulation
         self._gated_residual = gated_residual
         self._cross_attn_norm = not isinstance(self.norm2, torch.nn.Identity)
+
+    def set_self_attention(self, live_rows: int, rainfusion: WanSparseAttention | None) -> None:
+        self.attn1.processor.live_rows = live_rows
+        self.attn1.processor.rainfusion = rainfusion
 
     def prepare_self_attention(
         self,
@@ -183,6 +215,8 @@ class WanI2VBlock(torch.nn.Module):
 
 class WanI2VTransformer(WanTransformer3DModel):
     _sp: SequenceParallel
+    _rainfusion: Callable[..., torch.Tensor] | None = None
+    _rainfusion_start_step: int = 0
     cache_stacks: dict[str, torch.nn.Module] | None = None
 
     def prepare_rotary(self, latents: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -207,16 +241,26 @@ class WanI2VTransformer(WanTransformer3DModel):
         return_dict: bool = True,
         attention_kwargs: dict[str, Any] | None = None,
         *,
+        step_idx: int = 0,
         rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
         negative_encoder_hidden_states: torch.Tensor | None = None,
         guidance_scale: float = 1.0,
     ) -> Transformer2DModelOutput | tuple[torch.Tensor]:
-        _, _, frames, height, width = hidden_states.shape
-        pt, ph, pw = self.config.patch_size
-        grid = (frames // pt, height // ph, width // pw)
         rotary = self.prepare_rotary(hidden_states) if rotary_emb is None else rotary_emb
-        states = self.patch_embedding(hidden_states).flatten(2).transpose(1, 2)
+        states = self.patch_embedding(hidden_states)
+        grid = tuple(states.shape[2:])
+        states = states.flatten(2).transpose(1, 2)
         live_rows = states.shape[1]
+        # Select once per scheduler step, even when Cache-DiT skips the middle blocks.
+        # MindIE-SD rearranges 8x8 tiles. Keep short sequences (<32 blocks) dense.
+        rainfusion = None
+        if (
+            self._rainfusion is not None
+            and step_idx >= self._rainfusion_start_step
+            and live_rows >= 32 * 128
+            and min(grid[1:]) >= 8
+        ):
+            rainfusion = partial(self._rainfusion, grid=grid)
         padding = (-live_rows) % self._sp.size
         if padding:
             states = F.pad(states, (0, 0, 0, padding))
@@ -228,13 +272,13 @@ class WanI2VTransformer(WanTransformer3DModel):
         timestep_proj = timestep_proj.unflatten(1, (6, -1))
 
         if negative_encoder_hidden_states is None:
-            output = self._run_blocks(states, context, temb, timestep_proj, rotary, live_rows, grid)
+            output = self._run_blocks(states, context, temb, timestep_proj, rotary, grid, rainfusion)
         else:
             negative_text = self.condition_embedder.text_embedder(negative_encoder_hidden_states)
             negative_context = torch.cat((image, negative_text), dim=1)
             block_inputs = states
             first = self.blocks[0]
-            first.attn1.processor.live_rows = live_rows
+            first.set_self_attention(live_rows, rainfusion)
             # The two CFG branches first diverge at the first block's cross-attention.
             shared_first_block = first.prepare_self_attention(states, timestep_proj, rotary)
             positive = self._run_blocks(
@@ -243,9 +287,8 @@ class WanI2VTransformer(WanTransformer3DModel):
                 temb,
                 timestep_proj,
                 rotary,
-                live_rows,
                 grid,
-                start=1,
+                rainfusion,
                 shared_first_block=shared_first_block,
             )
             unconditional = self._run_blocks(
@@ -254,9 +297,8 @@ class WanI2VTransformer(WanTransformer3DModel):
                 temb,
                 timestep_proj,
                 rotary,
-                live_rows,
                 grid,
-                start=1,
+                rainfusion,
                 branch="negative",
                 shared_first_block=shared_first_block,
             )
@@ -270,13 +312,13 @@ class WanI2VTransformer(WanTransformer3DModel):
         temb: torch.Tensor,
         timestep_proj: torch.Tensor,
         rotary: tuple[torch.Tensor, torch.Tensor],
-        live_rows: int,
         grid: tuple[int, int, int],
+        rainfusion: WanSparseAttention | None,
         *,
-        start: int = 0,
         branch: str = "positive",
         shared_first_block: tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
+        live_rows = prod(grid)
         if self.cache_stacks:
             states = self.cache_stacks[branch](
                 states,
@@ -284,15 +326,18 @@ class WanI2VTransformer(WanTransformer3DModel):
                 timestep_proj=timestep_proj,
                 rotary=rotary,
                 live_rows=live_rows,
+                rainfusion=rainfusion,
                 shared_first_block=shared_first_block,
             )
         else:
+            start = 0
             if shared_first_block is not None:
                 states, modulation = shared_first_block
                 states = self.blocks[0].finish(states, context, modulation)
+                start = 1
             for index in range(start, len(self.blocks)):
                 block = self.blocks[index]
-                block.attn1.processor.live_rows = live_rows
+                block.set_self_attention(live_rows, rainfusion)
                 states = block(states, context, timestep_proj, rotary)
 
         shift, scale = (self.scale_shift_table + temb.unsqueeze(1)).chunk(2, dim=1)
@@ -310,6 +355,7 @@ def load_transformer(
     sp: SequenceParallel,
     *,
     laser_attention_enabled: bool = False,
+    rainfusion: WanRainFusionConfig | None = None,
 ) -> WanI2VTransformer:
     config = WanI2VTransformer.load_config(path)
     if (
@@ -332,6 +378,8 @@ def load_transformer(
         operations += ("wan_rms_norm",)
     if laser_attention_enabled:
         operations += ("laser_attention",)
+    if rainfusion is not None:
+        operations += ("wan_rainfusion_attention",)
     prepared = _load_kernel_package().initialize(device="npu", execution_mode="eager", operations=operations)
     norm_modulation = prepared["wan_layer_norm_modulation"].function
     gated_residual = prepared["wan_gated_residual"].function
@@ -352,6 +400,11 @@ def load_transformer(
         model = WanI2VTransformer.from_config(config)
     model.blocks = torch.nn.ModuleList(WanI2VBlock(block, norm_modulation, gated_residual) for block in model.blocks)
     model._sp = sp
+    if rainfusion is not None:
+        kernel = prepared["wan_rainfusion_attention"]
+        model._rainfusion = partial(kernel.function, sparse_type=rainfusion.sparse_type, sparsity=rainfusion.sparsity)
+        model._rainfusion_start_step = rainfusion.start_step
+        logger.info("Wan sparse self-attention kernel: %s, config=%s", kernel.spec.name, rainfusion)
     for block in model.blocks:
         for attn in (block.attn1, block.attn2):
             for name in ("to_q", "to_k", "to_v"):

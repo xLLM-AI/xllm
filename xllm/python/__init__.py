@@ -45,11 +45,11 @@ def _load_kernel_package() -> ModuleType:
     return importlib.import_module("xllm_kernel")
 
 
-def configure_dit_laser_ops() -> None:
+def configure_dit_laser_ops(rainfusion: bool = False) -> None:
     _load_kernel_package()
     from xllm_kernel.ops.attention.laser import configure_npu_laser_ops
 
-    configure_npu_laser_ops()
+    configure_npu_laser_ops(rainfusion=rainfusion)
 
 
 def initialize_runtime() -> None:

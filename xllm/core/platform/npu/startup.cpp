@@ -732,12 +732,15 @@ std::vector<int32_t> default_npu_cpu_affinity(int32_t node_rank,
 bool initialize_npu_startup(std::optional<int32_t> device_index) {
   CHECK_GE(device_index.value_or(0), 0);
   const auto& model_config = ModelConfig::get_instance();
+  const auto& dit_config = DiTConfig::get_instance();
+  const bool rainfusion = dit_config.dit_sparse_attention_enabled() &&
+                          dit_config.dit_sparse_attention_sparsity() > 0.0;
   if (model_config.backend() == "dit" &&
       ModelConfig::is_python_model_impl(model_config.model_impl()) &&
-      DiTConfig::get_instance().dit_laser_attention_enabled()) {
+      (dit_config.dit_laser_attention_enabled() || rainfusion)) {
     try {
       py::module_::import(/*name=*/"xllm.python")
-          .attr(/*key=*/"configure_dit_laser_ops")();
+          .attr(/*key=*/"configure_dit_laser_ops")(rainfusion);
     } catch (const py::error_already_set& error) {
       LOG(ERROR) << error.what();
       return false;

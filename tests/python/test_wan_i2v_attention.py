@@ -3,6 +3,8 @@
 
 import os
 from collections.abc import Callable
+from functools import partial
+from importlib.util import find_spec
 from typing import Any
 
 import pytest
@@ -74,6 +76,57 @@ def test_laser_attention_excludes_sp_padding(
     torch.testing.assert_close(actual[:, :tokens].float(), expected, atol=0.003, rtol=0.02)
     assert actual[:, tokens:].count_nonzero() == 0
     assert len(calls) == int(tokens >= 4000)
+
+
+def _check_wan_rainfusion(_: int) -> None:
+    from xllm_kernel.ops.attention.rainfusion import WAN_RAINFUSION_OPERATION
+    from xllm_kernel.runtime import prepare_operation
+
+    from xllm.python import configure_dit_laser_ops
+
+    configure_dit_laser_ops(rainfusion=True)
+    kernel = prepare_operation(
+        WAN_RAINFUSION_OPERATION.contract.operation, "npu", "eager", WAN_RAINFUSION_OPERATION.implementations[0]
+    )
+
+    torch.manual_seed(31)
+    # Large matching Q/K vectors make each token select itself. Any misplaced
+    # boundary tokens are visible directly in the output's random V values.
+    for sparse_type, grid in (
+        ("rf_v3", (32, 30, 52)),
+        ("rf_v3", (32, 45, 80)),
+        ("rf_v3", (5, 29, 37)),
+        ("rf_v2", (5, 29, 37)),
+    ):
+        frames, height, width = grid
+        tokens = frames * height * width
+        padding = (-tokens) % 4
+        query = torch.randn(1, tokens, 2, 128, device="npu:0", dtype=torch.bfloat16) * 6
+        value = torch.randn_like(query)
+        padded = [F.pad(tensor, (0, 0, 0, 0, 0, padding), value=20) for tensor in (query, query, value)]
+        sparse = partial(kernel.function, grid=grid, sparse_type=sparse_type, sparsity=0.8)
+        actual = _attention(*padded, tokens, rainfusion=sparse)
+        torch.testing.assert_close(actual[:, :tokens], value, rtol=0, atol=0)
+        assert actual[:, tokens:].count_nonzero() == 0
+
+    # Only the protected first frame can attend to the low-scoring second half.
+    query = torch.zeros(1, 4096, 2, 128, device="npu:0", dtype=torch.bfloat16)
+    query[..., 0] = 1
+    key = query.clone()
+    key[:, 2048:] *= -1
+    value = torch.zeros_like(query)
+    value[:, 2048:] = 1
+    sparse = partial(kernel.function, grid=(8, 16, 32), sparse_type="rf_v3", sparsity=0.8)
+    actual = _attention(query, key, value, rainfusion=sparse)
+    assert (actual[:, :512] > 0).all()
+    assert actual[:, 512:].count_nonzero() == 0
+
+
+def test_wan_rainfusion_sp_padding_and_spatial_order() -> None:
+    if find_spec("mindiesd") is None:
+        pytest.skip("requires MindIE-SD")
+    # The shared test worker has already frozen its default kernel policy.
+    torch.multiprocessing.spawn(_check_wan_rainfusion, nprocs=1)
 
 
 def _identity(tensor: torch.Tensor) -> torch.Tensor:

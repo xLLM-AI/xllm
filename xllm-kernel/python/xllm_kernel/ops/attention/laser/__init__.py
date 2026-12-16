@@ -35,15 +35,15 @@ OPERATION = Operation(
 OPERATIONS = (OPERATION,)
 
 
-def configure_npu_laser_ops() -> None:
+def configure_npu_laser_ops(*, rainfusion: bool = False) -> None:
     selection = os.environ.get("XLLM_KERNEL_OVERRIDE_LASER_ATTENTION")
-    if selection and selection not in ("mindiesd", "npu.mindiesd.laser_attention"):
+    if not rainfusion and selection and selection not in ("mindiesd", "npu.mindiesd.laser_attention"):
         return
 
     mindiesd_import = find_spec("mindiesd")
     if mindiesd_import is None or mindiesd_import.origin is None:
-        if selection:
-            raise ModuleNotFoundError("The selected Laser Attention implementation requires mindiesd")
+        if selection or rainfusion:
+            raise ModuleNotFoundError("The selected DiT attention implementation requires mindiesd")
         return
 
     vendors = Path(mindiesd_import.origin).resolve().parent / "ops" / "vendors"

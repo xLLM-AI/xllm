@@ -773,10 +773,15 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
   }
   if (python_impl) {
     if (wan_i2v && python_npu) {
-      CHECK(!config.dit_sparse_attention_enabled() &&
-            !ExecutionConfig::get_instance().enable_graph() &&
+      CHECK(!ExecutionConfig::get_instance().enable_graph() &&
             !LoadConfig::get_instance().enable_rolling_load())
-          << "Python Wan2.1 I2V requires dense eager execution";
+          << "Python Wan2.1 I2V requires eager execution without rolling load";
+      if (config.dit_sparse_attention_enabled()) {
+        CHECK_EQ(config.dit_sparse_attention_pool_size(), 128)
+            << "Python Wan RainFusion requires 128-token blocks";
+        CHECK_EQ(config.dit_sparse_attention_mask_refresh_steps(), 1)
+            << "Python Wan RainFusion recomputes the mask on each call";
+      }
       CHECK(parallel.cfg_size() == 1 && parallel.dp_size() == 1 &&
             parallel.text_encoder_tp_size() == 1)
           << "Python Wan2.1 I2V requires CFG1, DP1 and text encoder TP1";
