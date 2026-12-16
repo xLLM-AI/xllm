@@ -104,6 +104,8 @@ An empty `--model_impl`, or `native`, uses the built-in C++ model. The Python im
 
 The commands above leave `acl_graph_decode_batch_size_limit` at 16, so decode batches larger than that run eager; raise it to the batch sizes the deployment reaches. See [CLI reference](/en/cli_reference/) for the full list.
 
+On more than one card, `XLLM_HCCL_TP_AIV=1` gives the tensor-parallel group HCCL's AIV expansion. Both the native and the Python path read this environment variable; a single card ignores it.
+
 ## 6. Checking the Service
 
 ```bash
