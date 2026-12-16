@@ -8,6 +8,17 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
 else()
   get_target_property(MOONCAKE_XXHASH_LIBRARY xxHash::xxhash IMPORTED_LOCATION_RELEASE)
 endif()
+# The first FetchContent declaration wins. Only reuse a development image's
+# sources when its Mooncake download recipe matches this checkout.
+if(DEFINED ENV{XLLM_YLT_CACHE})
+  file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/Mooncake/mooncake-common/FindYLT.cmake" ylt_recipe)
+  set(ylt_source "$ENV{XLLM_YLT_CACHE}/${ylt_recipe}")
+  if(EXISTS "${ylt_source}/CMakeLists.txt")
+    include(FetchContent)
+    FetchContent_Declare(yalantinglibs SOURCE_DIR "${ylt_source}")
+  endif()
+endif()
+
 set(BUILD_UNIT_TESTS OFF)
 add_subdirectory(Mooncake)
 

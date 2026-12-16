@@ -127,11 +127,21 @@ header releases when those headers are unavailable.
 Mooncake is pinned to the official `v0.3.14` release. Go satisfies both `GOVER`
 in `third_party/Mooncake/dependencies.sh` and the etcd module's `go.mod`
 (currently Go 1.26.10). Ascend development images upgrade `/usr/local/go` in place
-and put its `bin` directory first on PATH. Mooncake fetches
-its pinned yalantinglibs dependency during CMake configuration. BuildKit mounts
-the Mooncake sources only during installation.
-A fresh development container already satisfies the dependency checks used by
-`setup.py`.
+and put its `bin` directory first on PATH.
+
+The A2, A3 and CUDA development images run `docker/install_build_cache.sh`
+while the build has network access. It verifies the yalantinglibs archive
+against Mooncake's SHA-256, caches the Go modules for `etcd` and `k8s-lease`,
+and fetches the locked Rust dependencies for chat templates, safetensors and
+tokenizers for the image's target architecture.
+
+With the matching checkout and its build submodules initialized, you can run
+`python setup.py install` in a fresh development container with
+`--network=none`. Rebuild the image after changing dependency versions.
+CMake uses the cached yalantinglibs source only when Mooncake's
+`FindYLT.cmake` matches the copy used to build the image. On a cache miss,
+Mooncake falls back to its usual download. An explicit
+`-DFETCHCONTENT_SOURCE_DIR_YALANTINGLIBS=/path/to/source` takes precedence.
 
 ```bash
 docker build --network=host -f docker/Dockerfile.a2 \
