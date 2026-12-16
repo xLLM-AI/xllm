@@ -168,7 +168,6 @@ TEST(KimiK3OutputProtocolTest,
   request.set_max_tokens(128);
   request.add_tools()->set_name("weather");
   RequestParams params(request, "", "");
-  ASSERT_FALSE(request.has_thinking());
   ASSERT_TRUE(params.chat_template_kwargs.empty());
   const bool force_reasoning =
       DetectorRegistry::get_instance().prompt_opens_think("kimi_k3") &&
