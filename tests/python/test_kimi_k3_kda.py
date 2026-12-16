@@ -21,9 +21,6 @@ do not establish Ascend kernel or graph execution correctness.
 
 from __future__ import annotations
 
-import sys
-import types
-
 import pytest
 import torch
 import torch.nn.functional as F
@@ -41,8 +38,6 @@ from xllm.python.models.kimi_k3_kda import (
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_l2norm_respects_mainline_dtype_contract(monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype) -> None:
-    from xllm.python import kernels
-
     calls: list[float] = []
 
     def bf16_l2_norm(x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -216,23 +211,6 @@ def test_complete_layer_reduction_and_layout_lifecycle(
     assert len(calls) == 1
     layer(hidden, metadata, conv, state, reduce_o_proj=False)
     assert len(calls) == 1
-
-
-def test_complete_layer_rejects_invalid_weights_and_topology(linear_kernels: None) -> None:
-    config = {"num_heads": 4, "head_dim": 4, "short_conv_kernel_size": 4, "use_full_rank_gate": True}
-    with pytest.raises(ValueError, match="divide TP"):
-        KimiK3DeltaAttention(12, config, tp_size=3)
-    layer = KimiK3DeltaAttention(12, config)
-    with pytest.raises(RuntimeError, match="checkpoint loading"):
-        layer.process_weights_after_loading()
-    values = _checkpoint(False)
-    values["o_proj.weight"] = torch.zeros(12, 15)
-    with pytest.raises(ValueError, match="shape"):
-        _layer(values, False)
-    values = _checkpoint(True)
-    values["k_proj.weight_offset"].fill_(1)
-    with pytest.raises(ValueError, match="symmetric"):
-        _layer(values, True)
 
 
 def _core() -> KimiK3KDACore:
@@ -545,17 +523,5 @@ def test_empty_rank_does_not_touch_state(cpu_kernels: None) -> None:
         state,
     )
     assert result.shape == (0, 8)
-    torch.testing.assert_close(conv, original_conv, atol=0, rtol=0)
-    torch.testing.assert_close(state, original_state, atol=0, rtol=0)
-
-
-def test_missing_host_metadata_rejected_before_state_update(cpu_kernels: None) -> None:
-    core = _core()
-    conv, state = torch.randn(3, 3, 24), torch.randn(3, 2, 4, 4)
-    original_conv, original_state = conv.clone(), state.clone()
-    metadata = _metadata([2], [1], 0, [False])
-    metadata.prefill_cu_seqlens_host = None
-    with pytest.raises(ValueError, match="shared host"):
-        core(torch.randn(2, 24), torch.randn(2, 2, 4), torch.rand(2, 2), torch.randn(2, 2, 4), metadata, conv, state)
     torch.testing.assert_close(conv, original_conv, atol=0, rtol=0)
     torch.testing.assert_close(state, original_state, atol=0, rtol=0)

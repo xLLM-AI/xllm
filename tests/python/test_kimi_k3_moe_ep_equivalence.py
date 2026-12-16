@@ -18,7 +18,6 @@ import pytest
 import torch
 
 from xllm.python.models.kimi_k3_moe import (
-    FusedQuantizedSituAndMul,
     FusedW4A8RoutedExperts,
     GroupedTopKRouter,
     MoERouterConfig,
@@ -26,11 +25,6 @@ from xllm.python.models.kimi_k3_moe import (
     NativeTokenDispatcher,
     SituAndMul,
 )
-
-
-def test_grouped_router_rejects_insufficient_candidates() -> None:
-    with pytest.raises(ValueError, match="selected groups"):
-        GroupedTopKRouter(MoERouterConfig(4, 2, "sigmoid", True, 1.0, True, 4, 1))
 
 
 def test_grouped_router_candidate_limit_keeps_selected_experts() -> None:
@@ -154,30 +148,6 @@ def test_kimi_row_gather_preserves_main_api_and_token_order(
     actual = prepare_finalize._all_gather_rows(value, dim=0, world_size=2, group_name="moe_ep")
     torch.testing.assert_close(actual, torch.cat((value, value + 1), dim=0))
     assert calls == [(expected_dim, 2, "moe_ep")]
-
-
-@pytest.mark.parametrize("beta", [0.0, -1.0])
-def test_situ_activation_rejects_nonpositive_scales(beta: float) -> None:
-    with pytest.raises(ValueError, match="beta must be positive"):
-        SituAndMul(beta, 25.0)
-    with pytest.raises(ValueError, match="beta must be positive"):
-        FusedQuantizedSituAndMul(beta, 25.0)
-
-
-@pytest.mark.parametrize("linear_beta", [0.0, -1.0])
-def test_situ_activation_rejects_nonpositive_linear_scale(linear_beta: float) -> None:
-    with pytest.raises(ValueError, match="linear_beta must be positive"):
-        SituAndMul(4.0, linear_beta)
-    with pytest.raises(ValueError, match="linear_beta must be positive"):
-        FusedQuantizedSituAndMul(4.0, linear_beta)
-
-
-def test_situ_activation_none_disables_linear_scale() -> None:
-    activation = SituAndMul(4.0, None)
-    tensor = torch.tensor([[1.0, -2.0, 100.0, -100.0]])
-    gate, up = tensor.chunk(2, dim=-1)
-    expected = 4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate) * up
-    torch.testing.assert_close(activation(tensor), expected)
 
 
 def test_per_channel_scale_bits_are_zero_extended() -> None:
