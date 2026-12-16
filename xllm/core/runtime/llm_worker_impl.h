@@ -15,59 +15,24 @@ limitations under the License.
 
 #pragma once
 
-#include <torch/types.h>
-
-#include <functional>
-
-#include "forward_params.h"
-#include "framework/model/causal_lm.h"
-#include "options.h"
-#include "runtime/worker_impl.h"
+#include "core/runtime/decoder_worker_impl.h"
 
 namespace xllm {
 
-class LLMWorkerImpl : public WorkerImpl {
+class LLMWorkerImpl : public DecoderWorkerImpl {
  public:
-  enum class ForwardSyncPolicy : int8_t {
-    LEGACY = 0,
-    NO_SYNC,
-  };
-
   LLMWorkerImpl(const ParallelArgs& parallel_args,
                 const torch::Device& device,
                 const runtime::Options& options,
                 bool is_input_release_deferred = false);
 
-  ~LLMWorkerImpl() override = default;
-
-  // initialize model, cache manager. blocking call
   bool init_model(ModelContext& context) override;
-
-  std::optional<ForwardOutput> step(const ForwardInput& input) override;
-
-  std::optional<ForwardOutput> execute_no_sync_on_stream(
-      const ForwardInput& input,
-      Stream& compute_stream,
-      ForwardCompletion completion,
-      const std::function<void()>& prepare_sampling = {}) override;
-
-  std::optional<ForwardOutput> step_internal(
-      const ForwardInput& input,
-      ForwardSyncPolicy sync_policy = ForwardSyncPolicy::LEGACY,
-      ForwardCompletion completion = ForwardCompletion::CALLER_MANAGED,
-      const std::function<void()>& prepare_sampling = {});
 
   bool write_context_kv(const torch::Tensor& target_hidden,
                         const torch::Tensor& positions,
                         const torch::Tensor& slots,
                         const ModelParams& params);
 
- protected:
-  std::optional<ForwardOutput> step_for_schedule_overlap(
-      const ForwardInput& input,
-      const std::function<void()>& prepare_sampling = {}) override;
-
- public:
 #if defined(USE_NPU)
   void prepare_decode_graph_tasks(const DecodeGraphTaskSignal& signal,
                                   const Stream& signal_stream);

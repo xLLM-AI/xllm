@@ -57,6 +57,7 @@ cc_library(
     worker_cache_layout_creator.h
     worker_impl.h
     worker_residency_state.h
+    decoder_worker_impl.h
     llm_worker_impl.h
     vlm_worker_impl.h
     dit_worker_impl.h
@@ -97,6 +98,7 @@ cc_library(
     worker_cache_layout_creator.cpp
     worker_impl.cpp
     worker_rendezvous.cpp
+    decoder_worker_impl.cpp
     llm_worker_impl.cpp
     vlm_worker_impl.cpp
     dit_worker_impl.cpp
