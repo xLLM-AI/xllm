@@ -1779,26 +1779,6 @@ class UnquantizedRoutedExperts(RoutedExperts):
             raise KeyError("Routed expert weights are incomplete")
 
 
-def _dequant_situ_quant(
-    hidden_states: torch.Tensor,
-    beta: float,
-    linear_beta: float | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    return torch.ops.xllm_ops.dequant_situ_quant(
-        hidden_states,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        beta,
-        linear_beta if linear_beta is not None else 0.0,
-        True,
-        "dynamic",
-    )
-
-
 class QuantizedExpertsActivation(nn.Module, ABC):
     """Activation contract for dynamically quantized expert pipelines."""
 
@@ -1816,7 +1796,9 @@ class FusedQuantizedSituAndMul(QuantizedExpertsActivation):
     def __init__(self, beta: float, linear_beta: float | None) -> None:
         super().__init__()
         _validate_situ_activation(beta, linear_beta)
-        self.activation = None if hasattr(torch.ops.xllm_ops, "dequant_situ_quant") else SituAndMul(beta, linear_beta)
+        from xllm_kernel.ops.activation.situ import situ_quant
+
+        self.situ_quant = situ_quant
         self.beta = beta
         self.linear_beta = linear_beta
 
@@ -1824,13 +1806,7 @@ class FusedQuantizedSituAndMul(QuantizedExpertsActivation):
         self,
         hidden_states: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.activation is not None:
-            return torch_npu.npu_dynamic_quant(self.activation(hidden_states))
-        return _dequant_situ_quant(
-            hidden_states,
-            self.beta,
-            self.linear_beta,
-        )
+        return self.situ_quant(hidden_states, self.beta, self.linear_beta)
 
 
 class FusedW4A8RoutedExperts(RoutedExperts):
