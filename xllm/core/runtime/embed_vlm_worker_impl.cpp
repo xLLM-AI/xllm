@@ -86,20 +86,15 @@ std::optional<ForwardOutput> EmbedVLMWorkerImpl::step(
   SampleOutput sample_output;
   if (sampling_params.num_sample_seqs() > 0 &&
       input.sampling_params.is_embeddings()) {
-    // split full embeddings and add them to mm_embeddings
-    // so that the user could receive embeddings of images and texts
     if (::xllm::ModelConfig::get_instance()
             .enable_return_mm_full_embeddings()) {
-      const auto& q_seq_len_vec = input.input_params.attention.host.q_seq_lens;
-      torch::Tensor embeddings = hidden_states;
-      sample_output.mm_embeddings.reserve(q_seq_len_vec.size());
-      int32_t token_start_idx = 0;
-      for (int32_t seq_len : q_seq_len_vec) {
-        auto seq_embed =
-            embeddings.slice(0, token_start_idx, token_start_idx + seq_len);
-        sample_output.mm_embeddings.emplace_back(
-            std::vector<torch::Tensor>{seq_embed});
-        token_start_idx += seq_len;
+      const auto& q_cu_seq_lens =
+          input.input_params.attention.host.q_cu_seq_lens;
+      sample_output.mm_embeddings.reserve(
+          input.input_params.meta.num_sequences);
+      for (size_t i = 1; i < q_cu_seq_lens.size(); ++i) {
+        sample_output.mm_embeddings.push_back({hidden_states.slice(
+            /*dim=*/0, q_cu_seq_lens[i - 1], q_cu_seq_lens[i])});
       }
     } else {
       sample_output.embeddings =

@@ -76,11 +76,9 @@ void FlashAttentionImpl::paged_forward(const AttentionMetadata& attn_metadata,
                              /*value=*/-1);
   }
 
-  const auto& cu_seqlens_q = attn_metadata.qo_indptr.defined()
-                                 ? attn_metadata.qo_indptr
-                                 : attn_metadata.q_cu_seq_lens;
-  const int32_t max_query_len = static_cast<int32_t>(
-      std::max<int64_t>(/*a=*/1, attn_metadata.max_query_len()));
+  const auto& cu_seqlens_q = attn_metadata.q_cu_seq_lens;
+  const int32_t max_query_len = static_cast<int32_t>(std::max<int64_t>(
+      /*a=*/1, util::max_query_len(attn_metadata.q_cu_seq_lens_host_)));
   output.copy_(kernel::dcu::flash_attention_paged_forward(
       query,
       k_cache,
@@ -129,7 +127,7 @@ FlashAttentionImpl::forward(const AttentionMetadata& attn_metadata,
             .contiguous(),
         attn_metadata.kv_cu_seq_lens.to(query.device(), /*dtype=*/torch::kInt32)
             .contiguous(),
-        attn_metadata.max_query_len(),
+        util::max_query_len(attn_metadata.q_cu_seq_lens_host_),
         attn_metadata.max_seq_len,
         scale_,
         attn_metadata.is_causal));

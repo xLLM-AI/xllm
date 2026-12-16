@@ -126,8 +126,7 @@ bool SpeculativeEngineBase<TargetEngine>::init(
                                         draft_options,
                                         draft_dtype,
                                         engine_->dp_local_tp_size_,
-                                        engine_->worker_clients_,
-                                        /*is_multimodal=*/false);
+                                        engine_->worker_clients_);
   return allocate_kv_cache(
       draft_model_args, draft_planner, std::move(transfer_coordinator));
 }
@@ -169,7 +168,7 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache(
         engine_->dp_local_tp_size_,
         engine_->worker_clients_.size(),
         reserved_state_bytes,
-        /*is_multimodal=*/std::is_same_v<TargetEngine, VLMEngine>);
+        engine_->options_.encoder_cache_size_bytes(model_args_));
     const KVCacheConfig& config = KVCacheConfig::get_instance();
     const size_t total_pages = coordinator.get_num_total_phy_pages();
     const int64_t pool_bytes =

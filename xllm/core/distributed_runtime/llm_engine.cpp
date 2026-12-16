@@ -272,7 +272,6 @@ KVCacheCapacity LLMEngine::estimate_kv_cache_capacity(
                            dtype_,
                            dp_local_tp_size_,
                            worker_clients_,
-                           /*is_multimodal=*/false,
                            initial_weight_reservation_bytes_)
       .plan(initialize_virtual_memory);
 }

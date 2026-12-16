@@ -70,9 +70,18 @@ std::pair<torch::Tensor, torch::Tensor> npu_mega_chunk_gdn(
     const std::optional<float>& scale,
     const std::optional<torch::Tensor>& initial_state,
     bool output_final_state,
-    const std::optional<torch::Tensor>& cu_seqlens,
-    c10::ArrayRef<int32_t> q_seq_lens,
+    const torch::Tensor& cu_seqlens,
+    c10::ArrayRef<int64_t> q_cu_seq_lens_host,
     bool use_qk_l2norm_in_kernel) {
+  CHECK_EQ(std::ssize(q_cu_seq_lens_host), cu_seqlens.numel());
+  const int64_t num_sequences = cu_seqlens.numel() - 1;
+  int64_t num_chunks = 0;
+  for (int64_t request_idx = 0; request_idx < num_sequences; ++request_idx) {
+    const auto length =
+        q_cu_seq_lens_host[request_idx + 1] - q_cu_seq_lens_host[request_idx];
+    num_chunks += (length + kMegaGdnChunkSize - 1) / kMegaGdnChunkSize;
+  }
+  auto cu_seqlens_int32 = cu_seqlens.to(/*dtype=*/torch::kInt32);
   const torch::ScalarType input_dtype = q.scalar_type();
 
   torch::Tensor q_normalized = q;
@@ -96,38 +105,6 @@ std::pair<torch::Tensor, torch::Tensor> npu_mega_chunk_gdn(
   auto v_compute = v.to(compute_dtype);
   auto g_fp32 = g.to(torch::kFloat32);
   auto beta_compute = beta.to(compute_dtype);
-
-  torch::Tensor cu_seqlens_int32;
-  int64_t num_sequences = 0;
-  int64_t num_chunks = 0;
-  if (cu_seqlens.has_value() && cu_seqlens->defined()) {
-    cu_seqlens_int32 = cu_seqlens->to(torch::kInt32);
-    if (!q_seq_lens.empty()) {
-      num_sequences = static_cast<int64_t>(q_seq_lens.size());
-      CHECK_EQ(cu_seqlens_int32.numel(), num_sequences + 1)
-          << "cu_seqlens and q_seq_lens must describe the same sequences.";
-      for (const int32_t seq_len : q_seq_lens) {
-        CHECK_GE(seq_len, 0) << "q_seq_lens must be non-negative.";
-        num_chunks += (static_cast<int64_t>(seq_len) + kMegaGdnChunkSize - 1) /
-                      kMegaGdnChunkSize;
-      }
-    } else {
-      num_sequences = cu_seqlens_int32.numel() - 1;
-      auto cu_cpu = cu_seqlens_int32.to(torch::kCPU);
-      auto cu_data = cu_cpu.accessor<int32_t, 1>();
-      for (int64_t i = 0; i < num_sequences; ++i) {
-        const int64_t seq_len = cu_data[i + 1] - cu_data[i];
-        num_chunks += (seq_len + kMegaGdnChunkSize - 1) / kMegaGdnChunkSize;
-      }
-    }
-  } else {
-    const int64_t total_tokens = q.size(1);
-    cu_seqlens_int32 =
-        torch::tensor({0, static_cast<int32_t>(total_tokens)},
-                      torch::TensorOptions(q.device()).dtype(torch::kInt32));
-    num_sequences = 1;
-    num_chunks = (total_tokens + kMegaGdnChunkSize - 1) / kMegaGdnChunkSize;
-  }
 
   const int64_t num_value_heads = v.size(2);
   const int64_t num_matrices = num_chunks * num_value_heads;

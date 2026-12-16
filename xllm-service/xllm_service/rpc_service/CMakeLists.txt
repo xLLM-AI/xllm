@@ -30,12 +30,12 @@ cc_library(
     absl::random_random
     absl::strings
     glog::glog
+    unofficial::brpc::brpc
     proto::proto_rpc_service
     proto_xllm
     tokenizer
     chat_template
 )
-target_link_libraries(xllm_rpc_service PRIVATE brpc-static)
 
 cc_binary(
   NAME 
@@ -57,6 +57,6 @@ cc_library(
   DEPS
     :common
     glog::glog
+    unofficial::brpc::brpc
     proto::proto_rpc_service
 )
-target_link_libraries(xllm_rpc_client PRIVATE brpc-static)

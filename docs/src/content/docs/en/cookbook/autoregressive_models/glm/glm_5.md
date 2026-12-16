@@ -363,17 +363,6 @@ cmake -S . -B build
 cmake --build build --target xllm_master_serving --parallel 8
 ```
 
-:::caution[Possible Errors]
-You may encounter installation errors related to `boost-locale` and `boost-interprocess`: `vcpkg-src/packages/boost-locale_x64-linux/include: No such     file or directory`, `/vcpkg-src/packages/boost-interprocess_x64-linux/include: No such file or directory`.
-Reinstall these packages with `vcpkg`:
-```bash
-/path/to/vcpkg remove boost-locale boost-interprocess
-/path/to/vcpkg install boost-locale:x64-linux
-/path/to/vcpkg install boost-interprocess:x64-linux
-```
-
-:::
-
 ### Run PD Disaggregation
 
 Start etcd:

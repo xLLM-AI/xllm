@@ -24,6 +24,7 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
+#include "core/framework/model/seq_lens.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "framework/model/model_args.h"
 #include "framework/model/model_params.h"
@@ -150,7 +151,7 @@ ModelParams make_input_params(int32_t num_sequences,
   ModelParams params;
   params.meta.num_sequences = num_sequences;
 
-  params.attention.host.q_seq_lens = q_lens;
+  params.attention.host.q_cu_seq_lens = util::query_start_loc(q_lens);
 
   std::vector<int64_t> state_indices;
   state_indices.reserve(static_cast<size_t>(num_sequences));

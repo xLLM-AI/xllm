@@ -57,9 +57,8 @@ class DiTRequest : public RequestBase {
   // Whether the request has been cancelled.
   bool cancelled() const { return cancelled_.load(std::memory_order_relaxed); }
 
-  // Check if the client connection is still alive; if disconnected, mark
-  // the request as cancelled.  Mirrors Request::update_connection_status().
-  void update_connection_status();
+  // Returns true only when the response connection has closed.
+  bool cancel_if_disconnected();
 
   DiTRequestState& state() { return state_; }
 

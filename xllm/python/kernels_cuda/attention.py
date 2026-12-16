@@ -31,15 +31,9 @@ def vision_fusion_attention(
     k: torch.Tensor,
     v: torch.Tensor,
     *,
-    actual_seq_qlen: list[int],
-    actual_seq_kvlen: list[int],
-    num_heads: int,
-    scale: float,
-    input_layout: str = "TND",
+    actual_seq_lengths: list[int],
 ) -> torch.Tensor:
-    """Run fused self-attention for ViT blocks."""
-    del q, k, v, actual_seq_qlen, actual_seq_kvlen, num_heads, scale
-    del input_layout
+    del q, k, v, actual_seq_lengths
     raise NotImplementedError(
         "vision_fusion_attention has no CUDA kernel; CUDA models use FlashAttention for ViT blocks"
     )

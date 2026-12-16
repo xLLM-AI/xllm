@@ -34,19 +34,6 @@ std::string make_model_dir_with_config(const std::string& content) {
   return dir.string();
 }
 
-TEST(SelectChatTemplateKind, DeepseekV4SelectsCppTemplate) {
-  EXPECT_EQ(select_chat_template_kind("deepseek_v4"),
-            ChatTemplateKind::kDeepseekV4Cpp);
-}
-
-TEST(SelectChatTemplateKind, UnknownModelTypeFallsBackToJinja) {
-  EXPECT_EQ(select_chat_template_kind("qwen3"), ChatTemplateKind::kJinja);
-}
-
-TEST(SelectChatTemplateKind, MissingModelTypeFallsBackToJinja) {
-  EXPECT_EQ(select_chat_template_kind(std::nullopt), ChatTemplateKind::kJinja);
-}
-
 TEST(LoadModelType, ReadsModelTypeFromConfigJson) {
   const auto dir =
       make_model_dir_with_config(R"({"model_type": "deepseek_v4"})");

@@ -46,30 +46,6 @@ struct DeepseekV32CPRuntimeArtifacts {
   std::vector<int32_t> gathered_reorder_index_cpu;
 };
 
-inline std::vector<int32_t> extract_q_seq_lens(
-    const AttentionMetadata& attn_metadata) {
-  CHECK(attn_metadata.q_cu_seq_lens.defined())
-      << "deepseek_v32 context parallel requires q_cu_seq_lens.";
-  CHECK(attn_metadata.q_cu_seq_lens.dim() == 1)
-      << "deepseek_v32 context parallel expects 1D q_cu_seq_lens.";
-  CHECK(attn_metadata.q_cu_seq_lens.numel() >= 2)
-      << "deepseek_v32 context parallel expects at least one request.";
-
-  torch::Tensor q_cu_seq_lens = attn_metadata.q_cu_seq_lens.to(torch::kCPU)
-                                    .to(torch::kInt64)
-                                    .contiguous();
-  const auto* q_cu_seq_lens_ptr = q_cu_seq_lens.data_ptr<int64_t>();
-
-  std::vector<int32_t> q_seq_lens;
-  q_seq_lens.reserve(q_cu_seq_lens.numel() - 1);
-  for (int64_t i = 0; i < q_cu_seq_lens.numel() - 1; ++i) {
-    const int64_t q_seq_len = q_cu_seq_lens_ptr[i + 1] - q_cu_seq_lens_ptr[i];
-    CHECK_GE(q_seq_len, 0) << "q_cu_seq_lens must be non-decreasing.";
-    q_seq_lens.push_back(static_cast<int32_t>(q_seq_len));
-  }
-  return q_seq_lens;
-}
-
 inline std::vector<int32_t> extract_ctx_seq_lens(
     const AttentionMetadata& attn_metadata) {
   CHECK(attn_metadata.kv_seq_lens.defined())
@@ -88,22 +64,7 @@ inline std::vector<int32_t> extract_ctx_seq_lens(
     CHECK_GE(ctx_seq_len, 0) << "kv_seq_lens must be non-negative.";
     ctx_seq_lens.push_back(static_cast<int32_t>(ctx_seq_len));
   }
-  CHECK_EQ(ctx_seq_lens.size(), attn_metadata.q_cu_seq_lens.numel() - 1)
-      << "kv_seq_lens size must match request count.";
   return ctx_seq_lens;
-}
-
-inline std::vector<int32_t> split_tokens_evenly(int32_t token_num,
-                                                int32_t world_size) {
-  CHECK_GT(world_size, 0) << "world_size must be positive.";
-  const int32_t base = token_num / world_size;
-  const int32_t rem = token_num % world_size;
-
-  std::vector<int32_t> token_num_split(world_size, base);
-  for (int32_t i = 0; i < rem; ++i) {
-    token_num_split[i] += 1;
-  }
-  return token_num_split;
 }
 
 inline bool can_ffn_rs(const std::vector<int32_t>& tokens_per_rank) {
@@ -116,30 +77,29 @@ inline bool can_ffn_rs(const std::vector<int32_t>& tokens_per_rank) {
 
 inline std::vector<DeepseekV32CPSegment> build_all_cp_segments(
     int32_t world_size,
-    const std::vector<int32_t>& q_seq_lens,
+    const std::vector<int64_t>& q_cu_seq_lens,
     const std::vector<int32_t>& ctx_seq_lens) {
-  CHECK_EQ(q_seq_lens.size(), ctx_seq_lens.size())
-      << "q_seq_lens and ctx_seq_lens size mismatch.";
+  CHECK_GT(world_size, 0) << "world_size must be positive.";
+  CHECK_EQ(q_cu_seq_lens.size(), ctx_seq_lens.size() + 1)
+      << "q_cu_seq_lens must delimit every context.";
   std::vector<DeepseekV32CPSegment> segments;
-  segments.reserve(q_seq_lens.size() * world_size * 2);
+  segments.reserve(ctx_seq_lens.size() * world_size * 2);
 
-  int32_t global_offset = 0;
-  for (int32_t req_idx = 0; req_idx < q_seq_lens.size(); ++req_idx) {
-    const int32_t token_num = q_seq_lens[req_idx];
+  for (int32_t req_idx = 0; req_idx < ctx_seq_lens.size(); ++req_idx) {
+    const int32_t request_start = static_cast<int32_t>(q_cu_seq_lens[req_idx]);
+    const int32_t token_num =
+        static_cast<int32_t>(q_cu_seq_lens[req_idx + 1] - request_start);
     const int32_t ctx_seq_len = ctx_seq_lens[req_idx];
     CHECK_GE(ctx_seq_len, token_num)
         << "ctx_seq_len must be greater than or equal to q_seq_len.";
     const int32_t cached_prefix_len = ctx_seq_len - token_num;
-    const std::vector<int32_t> split =
-        split_tokens_evenly(token_num, world_size);
-
+    const int32_t tokens_per_rank = token_num / world_size;
+    const int32_t extra_tokens = token_num % world_size;
     int32_t batch_left = 0;
     int32_t batch_right = token_num;
-    int32_t world_left = global_offset;
-    int32_t world_right = global_offset + token_num;
 
     for (int32_t rank = 0; rank < world_size; ++rank) {
-      const int32_t rank_token_num = split[rank];
+      const int32_t rank_token_num = tokens_per_rank + (rank < extra_tokens);
       const int32_t left_token_num = rank_token_num / 2 + rank_token_num % 2;
       const int32_t right_token_num = rank_token_num / 2;
 
@@ -150,7 +110,7 @@ inline std::vector<DeepseekV32CPSegment> build_all_cp_segments(
       left_segment.suffix_k_len =
           left_token_num == 0 ? 0 : batch_left + left_token_num;
       left_segment.ctx_k_len = cached_prefix_len + left_segment.suffix_k_len;
-      left_segment.world_begin = world_left;
+      left_segment.world_begin = request_start + batch_left;
       segments.push_back(left_segment);
 
       DeepseekV32CPSegment right_segment;
@@ -159,19 +119,12 @@ inline std::vector<DeepseekV32CPSegment> build_all_cp_segments(
       right_segment.q_tokens = right_token_num;
       right_segment.suffix_k_len = right_token_num == 0 ? 0 : batch_right;
       right_segment.ctx_k_len = cached_prefix_len + right_segment.suffix_k_len;
-      right_segment.world_begin = world_right - right_token_num;
+      right_segment.world_begin = request_start + batch_right - right_token_num;
       segments.push_back(right_segment);
 
-      world_left += left_token_num;
-      world_right -= right_token_num;
       batch_left += left_token_num;
       batch_right -= right_token_num;
     }
-
-    CHECK_EQ(batch_left, batch_right)
-        << "zigzag split must fully consume request tokens.";
-    CHECK_EQ(world_left, world_right) << "zigzag split world cursor mismatch.";
-    global_offset += token_num;
   }
   return segments;
 }

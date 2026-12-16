@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+from itertools import accumulate
 from types import SimpleNamespace
 
 import pytest
@@ -135,8 +136,9 @@ def test_indexer_paged_selection_reuses_merged_weights_for_varlen_queries(
         kpool_tail=None,
     )
     backend = SimpleNamespace(gather_index_history=lambda *_args: history)
-    metadata = SimpleNamespace(q_seq_lens_host=torch.tensor(query_lengths))
-    monkeypatch.setattr(glm5_next, "get_forward_context", lambda: SimpleNamespace(metadata=metadata))
+    metadata = SimpleNamespace(q_cu_seq_lens_host_values=list(accumulate(query_lengths, initial=0)))
+    context_stub = SimpleNamespace(metadata=metadata, layer_shared_cache={})
+    monkeypatch.setattr(glm5_next, "get_forward_context", lambda: context_stub)
     indexer.process_weights_after_loading()
 
     def _unexpected_projection(*_args: object) -> None:

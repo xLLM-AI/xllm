@@ -145,8 +145,8 @@ def make_gdn_forward_context(*, is_prefill: bool) -> ForwardContext:
     metadata = SimpleNamespace(
         linear_state_indices=torch.tensor([2, 0] if is_prefill else [2, 1], dtype=torch.int32),
         has_initial_state=(torch.tensor([True, False]) if is_prefill else None),
-        q_cu_seq_lens=(torch.tensor([0, 1, 2], dtype=torch.int32) if is_prefill else None),
-        q_seq_lens_host=(torch.tensor([1, 1], dtype=torch.int32) if is_prefill else None),
+        q_cu_seq_lens=torch.arange(3, dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 1, 2],
         is_prefill=is_prefill,
         is_chunked_prefill=False,
     )

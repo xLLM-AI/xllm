@@ -152,7 +152,7 @@ VLMEngine::VLMEngine(
                                 options_.enable_json_object_output(),
                             .build_eplb_decode_token_mask =
                                 options_.eplb_worker_config().enabled,
-                            .is_multimodal = true},
+                            .use_vlm_transport = true},
           .max_tokens_per_batch =
               static_cast<int64_t>(options_.max_tokens_per_batch()),
           .enable_graph = options_.enable_graph(),
@@ -305,7 +305,6 @@ KVCacheCapacity VLMEngine::estimate_kv_cache_capacity(
                            dtype_,
                            dp_local_tp_size_,
                            worker_clients_,
-                           /*is_multimodal=*/true,
                            initial_weight_reservation_bytes_)
       .plan(initialize_virtual_memory);
 }

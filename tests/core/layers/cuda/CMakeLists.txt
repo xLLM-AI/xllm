@@ -19,5 +19,5 @@ cc_test(
 )
 target_link_libraries(rwkv7_decoder_layer_test
                       PRIVATE
-                      brpc
+                      unofficial::brpc::brpc
                       "$<LINK_GROUP:RESCAN,layers,common_layers>")

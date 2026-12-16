@@ -241,6 +241,7 @@ enum class WorkerKind : int8_t { LLM, VLM };
 class DFlashInputTestWorker final : public DFlashWorkerImpl {
  public:
   using DFlashWorkerImpl::DFlashWorkerImpl;
+  using DFlashWorkerImpl::make_draft_query_input;
   void prepare_dummy(ForwardInput& input) {
     ::xllm::prepare_dummy_input(input, *impl_);
   }
@@ -251,6 +252,33 @@ class DFlashInputTestWorker final : public DFlashWorkerImpl {
     this->target_is_hybrid_recurrent_ = true;
   }
 };
+
+TEST(DFlashInputTest, DraftPositionsFollowTargetAxesRegardlessOfTransport) {
+  const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+  ParallelArgs parallel_args(
+      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
+  runtime::Options options;
+  options.backend(/*value=*/"vlm")
+      .model_impl(/*value=*/"python")
+      .speculative_algorithm(/*value=*/"DFlash2")
+      .num_speculative_tokens(/*value=*/7)
+      .block_size(/*value=*/128);
+  DFlashInputTestWorker worker(parallel_args, device, options, WorkerType::VLM);
+
+  ForwardInput text(/*is_multimodal=*/true);
+  text.token_ids = torch::tensor({11, 12}, torch::kInt32);
+  text.positions = torch::tensor({3, 4}, torch::kInt32);
+  const auto text_draft = worker.make_draft_query_input(text);
+  EXPECT_TRUE(torch::equal(text_draft.host_positions(), text.positions));
+
+  ForwardInput rotary;
+  rotary.token_ids = text.token_ids;
+  rotary.positions = torch::tensor({{1, 1}, {0, 1}, {2, 3}}, torch::kInt32);
+  rotary.input_params.attention.host.q_cu_seq_lens = {0, 2};
+  rotary.input_params.attention.host.kv_seq_lens = {5};
+  const auto rotary_draft = worker.make_draft_query_input(rotary);
+  EXPECT_TRUE(torch::equal(rotary_draft.host_positions(), text.positions));
+}
 
 TEST(DFlashInputPaddingTest,
      IdleBlockTargetsRetainGraphCompatibleVerificationMetadata) {

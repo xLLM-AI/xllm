@@ -18,7 +18,7 @@ limitations under the License.
 #include <absl/strings/match.h>
 #include <glog/logging.h>
 
-#include <numeric>
+#include <iterator>
 #include <optional>
 #include <utility>
 
@@ -266,36 +266,20 @@ bool EncoderOutputScatterVisitor::finish() const {
 EncoderEmbeddingGatherVisitor::EncoderEmbeddingGatherVisitor(
     const torch::Device& device,
     uint32_t mm_type,
-    std::vector<int32_t> seq_lens,
-    std::vector<int32_t> scheduled_seq_lens)
-    : device_(device),
-      per_seq_context_lens_(std::move(seq_lens)),
-      per_seq_scheduled_lens_(std::move(scheduled_seq_lens)),
-      per_seq_scheduled_offsets_(per_seq_scheduled_lens_.size(), 0),
-      total_scheduled_tokens_(std::accumulate(per_seq_scheduled_lens_.begin(),
-                                              per_seq_scheduled_lens_.end(),
-                                              0)) {
-  CHECK_EQ(per_seq_context_lens_.size(), per_seq_scheduled_lens_.size());
-  for (size_t i = 0; i < per_seq_context_lens_.size(); ++i) {
-    CHECK_GE(per_seq_context_lens_[i], per_seq_scheduled_lens_[i])
-        << "kv length below q length for seq " << i;
-  }
-  if (per_seq_scheduled_lens_.size() > 1) {
-    std::partial_sum(per_seq_scheduled_lens_.begin(),
-                     per_seq_scheduled_lens_.end() - 1,
-                     per_seq_scheduled_offsets_.begin() + 1);
-  }
+    std::span<const int32_t> seq_lens,
+    std::span<const int32_t> q_cu_seq_lens)
+    : per_seq_context_lens_(seq_lens), q_cu_seq_lens_(q_cu_seq_lens) {
+  CHECK_EQ(q_cu_seq_lens.size(), seq_lens.size() + 1);
+  const int32_t total_scheduled_tokens = q_cu_seq_lens.back();
+  const auto options = torch::dtype(/*dtype=*/torch::kBool).device(device);
   if (mm_type & MMType::IMAGE) {
-    image_mask_ = torch::zeros({total_scheduled_tokens_},
-                               torch::dtype(torch::kBool).device(device_));
+    image_mask_ = torch::zeros({total_scheduled_tokens}, options);
   }
   if (mm_type & MMType::VIDEO) {
-    video_mask_ = torch::zeros({total_scheduled_tokens_},
-                               torch::dtype(torch::kBool).device(device_));
+    video_mask_ = torch::zeros({total_scheduled_tokens}, options);
   }
   if (mm_type & MMType::AUDIO) {
-    audio_mask_ = torch::zeros({total_scheduled_tokens_},
-                               torch::dtype(torch::kBool).device(device_));
+    audio_mask_ = torch::zeros({total_scheduled_tokens}, options);
   }
 }
 
@@ -304,32 +288,30 @@ bool EncoderEmbeddingGatherVisitor::visit(MMDataItem& item) {
 
   int32_t seq_index = state.seq_index();
   CHECK_GE(seq_index, 0);
-  CHECK_LT(static_cast<size_t>(seq_index), per_seq_scheduled_lens_.size());
+  CHECK_LT(seq_index, std::ssize(per_seq_context_lens_));
   CHECK(state.mm_token_mask().defined())
       << "multimodal item without an mm_token_mask";
 
-  auto token_pos = item.state().token_pos();
   int32_t start_pos = state.schedule_data().start_pos;
   int32_t end_pos = state.schedule_data().end_pos;
-  // start_pos / end_pos select the scheduled subrange inside this multimodal
-  // item's token span in the prompt. Not every token in that subrange is a real
-  // multimodal token, so mm_token_mask is used to filter out non-multimodal
-  // positions when slicing multimodal embeddings.
+  const int32_t req_end_idx = q_cu_seq_lens_[seq_index + 1];
+  const int32_t scatter_offset =
+      req_end_idx + state.token_pos().offset - per_seq_context_lens_[seq_index];
+  const int32_t req_start_pos = scatter_offset + start_pos;
+  const int32_t req_end_pos = scatter_offset + end_pos;
+  CHECK_GE(req_start_pos, q_cu_seq_lens_[seq_index])
+      << "multimodal scatter range starts before its sequence window";
+  CHECK_LE(req_end_pos, req_end_idx)
+      << "multimodal scatter range ends past its sequence window";
+
+  const std::string key = get_embedding_key(item.type());
+  auto emb = item.get<torch::Tensor>(key);
+  if (!emb.has_value()) {
+    LOG(ERROR) << "embedding not found for key: " << key;
+    return false;
+  }
   auto [emb_start, emb_end] =
       compute_emb_range(start_pos, end_pos, state.mm_token_mask());
-  int32_t schedule_tokens_num = per_seq_scheduled_lens_[seq_index];
-  int32_t context_tokens_num = per_seq_context_lens_[seq_index];
-
-  int32_t computed_tokens_num = context_tokens_num - schedule_tokens_num;
-  int32_t req_start_idx_ = per_seq_scheduled_offsets_[seq_index];
-  int32_t req_start_pos =
-      req_start_idx_ + token_pos.offset - computed_tokens_num + start_pos;
-  int32_t req_end_pos =
-      req_start_idx_ + token_pos.offset - computed_tokens_num + end_pos;
-  CHECK_GE(req_start_pos, req_start_idx_)
-      << "multimodal scatter range starts before its sequence window";
-  CHECK_LE(req_end_pos, req_start_idx_ + schedule_tokens_num)
-      << "multimodal scatter range ends past its sequence window";
 
   if (item.type() == MMType::IMAGE) {
     image_mask_.slice(/*dim*/ 0,
@@ -350,15 +332,7 @@ bool EncoderEmbeddingGatherVisitor::visit(MMDataItem& item) {
         state.mm_token_mask().slice(
             /*dim*/ 0, /*start*/ start_pos, /*end*/ end_pos);
   }
-  const std::string key = get_embedding_key(item.type());
-  auto emb = item.get<torch::Tensor>(key);
-  if (!emb.has_value()) {
-    LOG(ERROR) << "embedding not found for key: " << key;
-    return false;
-  }
-  torch::Tensor embedding = emb.value();
-  datas_[key].push_back(
-      embedding.slice(/*dim*/ 0, /*start*/ emb_start, /*end*/ emb_end));
+  datas_[key].push_back(emb->slice(/*dim=*/0, emb_start, emb_end));
   return true;
 }
 
@@ -373,7 +347,6 @@ bool EncoderEmbeddingGatherVisitor::finish(MMBatchData& mm_data) {
       return false;
     }
   }
-  // mask for merge multimodal embeddings into text.
   if (image_mask_.defined()) {
     data["image|mask"] = image_mask_;
   }

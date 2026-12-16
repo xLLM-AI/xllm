@@ -30,7 +30,7 @@ cc_library(
   DEPS
     :response_handler
     :chat_template
-    :deepseek_v4_cpp_chat_template
+    :chat_template_factory
     :model_type
     :common
     :etcd_client
@@ -38,8 +38,6 @@ cc_library(
     :kv_directory
     :managers
     :request
-    cpprest
-    etcd-cpp-api
     glog::glog
     nlohmann_json::nlohmann_json
 )

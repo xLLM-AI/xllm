@@ -13,7 +13,7 @@ cc_test(
     :request
     :processors
     :chat_template_factory
-    :jinja_chat_template
+    :rust_chat_template
     $<$<BOOL:${USE_MLU}>:torch_mlu>
     $<$<BOOL:${USE_NPU}>:torch_npu>
     GTest::gtest_main

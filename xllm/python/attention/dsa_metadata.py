@@ -31,6 +31,7 @@ backend builds it here from the same inputs.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import pairwise
 from typing import TYPE_CHECKING, Sequence
 
 import torch
@@ -89,6 +90,7 @@ class DsaMetadata:
     c128_cos: torch.Tensor | None = None
     c128_sin: torch.Tensor | None = None
     input_rope_by_ratio: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+    inverse_input_sin_by_ratio: dict[int, torch.Tensor] = field(default_factory=dict[int, torch.Tensor])
 
     # block_tables / slot_mappings: [n_layers][n_caches_per_layer]; caches in the
     # same group share the same underlying tensor (no copy).
@@ -113,10 +115,15 @@ class DsaMetadata:
     # Tensor fields above may be views into this buffer, matching C++
     # DSAMetadata::packed_metadata_buffer.
     packed_metadata_buffer: torch.Tensor | None = None
+    # Retains the pinned source for the replay metadata H2D copy.
+    packed_metadata_host_buffer: torch.Tensor | None = None
+    packed_metadata_layout: tuple[torch.Size, ...] = ()
 
     is_acl_graph: bool = False
 
     graph_token_capacity: int = 0
+
+    swa_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None
 
     # Per-forward DeepSeek-V4 context-parallel state. This is the Python
     # counterpart of DSAMetadata::v4_cp_context; it is populated only for
@@ -259,17 +266,18 @@ class DsaMetadataBuilder:
         self,
         multi_block_tables: Sequence[torch.Tensor],
         kv_seq_lens: Sequence[int],
-        q_seq_lens: Sequence[int] | None,
+        q_cu_seq_lens: Sequence[int],
         positions: torch.Tensor,
-        is_prefill: bool,
-        is_chunked_prefill: bool,
         new_cache_slots: Sequence[int] | None = None,
         enable_graph: bool = False,
         graph_block_table_capacity_cols: int = 0,
-        max_query_len: int = 0,
         max_seq_len: int = 0,
     ) -> DsaMetadata:
         batch_size = len(kv_seq_lens)
+        if len(q_cu_seq_lens) != batch_size + 1:
+            raise ValueError("DSA requires one query offset per KV row plus the leading zero")
+        q_lens = [end - start for start, end in pairwise(q_cu_seq_lens)]
+
         active = multi_block_tables if self.caches_info else ()
         manager_num = len(active)
         if manager_num > len(self.group_infos):
@@ -283,17 +291,6 @@ class DsaMetadataBuilder:
                     f"manager {manager_id} requires {block_table.size(1)} "
                     f"columns, capacity is {graph_block_table_capacity_cols}"
                 )
-        if q_seq_lens is None:
-            if (is_prefill and not is_chunked_prefill) or (is_chunked_prefill and not max_query_len):
-                q_lens = list(kv_seq_lens)
-            else:
-                q_lens = [max(max_query_len, 1)] * batch_size
-        else:
-            q_lens = list(q_seq_lens)
-            if len(q_lens) != batch_size:
-                message = "DSA requires one query length per KV row"
-                raise ValueError(message)
-
         if batch_size == 1 and len(active) == 1 and 1 < active[0].size(0) <= len(self.group_infos):
             active = torch.split(active[0].contiguous(), 1)
             manager_num = len(active)
@@ -321,9 +318,9 @@ class DsaMetadataBuilder:
             seq_lens=kv,
             seq_lens_q=q,
             actual_seq_lengths_kv=kv,
-            actual_seq_lengths_query=torch.cat((zero, q.cumsum(0, dtype=torch.int32))),
+            actual_seq_lengths_query=torch.tensor(q_cu_seq_lens, dtype=torch.int32, device="cpu"),
             kv_cu_seq_lens=torch.cat((zero, kv.cumsum(0, dtype=torch.int32))),
-            max_query_len=max(max_query_len, max(q_lens, default=0)),
+            max_query_len=max(q_lens, default=0),
             max_seq_len=max(max_seq_len, max(kv_seq_lens, default=0)),
             start_pos=kv - q,
             compressed_positions=compressed_positions,

@@ -83,7 +83,6 @@ class Options {
 
   // tokenizer options
   PROPERTY(std::string, tokenizer_path);
-  PROPERTY(bool, use_minijinja) = false;
 
   // trace options
   PROPERTY(bool, enable_request_trace) = false;

@@ -28,6 +28,9 @@ TokenizerHandle tokenizers_new_from_path_with_impl(const char* path,
 
 int32_t tokenizers_get_impl(TokenizerHandle handle);
 
+// Number of bytes before the first invalid or incomplete UTF-8 character.
+size_t tokenizers_valid_utf8_prefix(const char* data, size_t len);
+
 // Returns 1 on success or 0 on error, with an empty result.
 int32_t tokenizers_encode(TokenizerHandle handle,
                           const char* data,

@@ -117,7 +117,7 @@ def _backend_and_metadata(
         kv_seq_lens=torch.tensor([3]),
         kv_seq_lens_host_values=[3],
         q_cu_seq_lens=torch.tensor([0, 3]),
-        q_seq_lens=torch.tensor([3]),
+        q_cu_seq_lens_host_values=[0, 3],
         is_prefill=True,
         is_chunked_prefill=False,
         is_mixed=False,
@@ -181,7 +181,6 @@ def test_empty_query_rank_still_populates_index_cache(quantized: bool) -> None:
     metadata.kv_seq_lens = torch.tensor([1])
     metadata.kv_seq_lens_host_values = [1]
     metadata.q_cu_seq_lens = torch.tensor([0, 1])
-    metadata.q_seq_lens = torch.tensor([1])
 
     def all_gather(local: torch.Tensor, dim: int, world_size: int, group: str) -> torch.Tensor:
         assert (dim, world_size, group) == (0, 2, "cp")
@@ -261,7 +260,6 @@ def test_cp_indexer_preserves_query_segments_and_cache_order(packed: bool, rank:
         metadata.kv_seq_lens = torch.tensor([8, 3])
         metadata.kv_seq_lens_host_values = [8, 3]
         metadata.q_cu_seq_lens = torch.tensor([0, 5, 6])
-        metadata.q_seq_lens = torch.tensor([5, 1])
         metadata.is_prefill = False
         metadata.is_chunked_prefill = True
         global_hidden = torch.arange(1, 7).float().unsqueeze(1).expand(-1, 2)

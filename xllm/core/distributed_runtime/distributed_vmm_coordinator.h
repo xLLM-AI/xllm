@@ -68,7 +68,7 @@ class DistributedVmmCoordinator final : public KVCachePageBudget,
                              int64_t world_size,
                              size_t worker_count,
                              int64_t reserved_state_bytes,
-                             bool is_multimodal = false);
+                             int64_t encoder_cache_reserved_bytes);
 
   void init_page_budget(size_t total_pages,
                         int32_t dp_size,

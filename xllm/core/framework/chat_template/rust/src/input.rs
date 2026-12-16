@@ -51,6 +51,11 @@ enum RustChatValue {
     Arguments(RustChatString),
     Array(usize),
     Object(usize),
+    HistoryArguments(RustChatString),
+}
+
+extern "C" {
+    fn rust_chat_warn_invalid_arguments(len: usize);
 }
 
 #[repr(C)]
@@ -102,14 +107,22 @@ impl RustChatValue {
                     .collect()
             }
             Self::Object(_) => return context(children),
-            Self::Arguments(v) => {
+            Self::Arguments(v) | Self::HistoryArguments(v) => {
                 let text = v.as_str()?;
-                let args: Value = serde_json::from_str(if text.is_empty() { "{}" } else { text })
-                    .map_err(invalid)?;
-                if args.kind() != ValueKind::Map {
-                    return Err(invalid("tool arguments must be a JSON object"));
+                if text.is_empty() {
+                    return Ok(minijinja::context! {});
                 }
-                args
+                match serde_json::from_str::<Value>(text) {
+                    Ok(args) if args.kind() == ValueKind::Map => args,
+                    result if matches!(self, Self::HistoryArguments(_)) => {
+                        if !result.is_ok_and(|args| args.is_none()) {
+                            unsafe { rust_chat_warn_invalid_arguments(text.len()) };
+                        }
+                        minijinja::context! {}
+                    }
+                    Ok(_) => return Err(invalid("tool arguments must be a JSON object")),
+                    Err(e) => return Err(invalid(e)),
+                }
             }
         })
     }

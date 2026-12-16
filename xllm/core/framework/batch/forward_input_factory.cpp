@@ -110,7 +110,7 @@ void ForwardInputFactory::prepare_rank_inputs(BatchGroup& batches,
         options_.enable_shared_kv_cache_deltas
             ? dp_shared_kv_mapping_trackers_[dp_rank].get()
             : nullptr;
-    if (options_.input_options.is_multimodal && batches[dp_rank].empty()) {
+    if (options_.input_options.use_vlm_transport && batches[dp_rank].empty()) {
       ForwardInput empty_input(/*is_multimodal=*/true);
       empty_input.input_params.meta.batch_forward_type = BatchForwardType();
       empty_input.input_params.meta.batch_id = UNINITIALIZED_BATCH_ID;

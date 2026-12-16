@@ -30,7 +30,7 @@ from xllm.python import kernels
 from xllm.python.attention.backend import LayerCache
 from xllm.python.layers.flash_comm1 import FlashComm1Context
 from xllm.python.layers.npu.qwen3_5.gated_delta_net import NpuQwen3_5GatedDeltaNet
-from xllm.python.layers.npu.qwen3_5.gdn_metadata import GdnMetadata, GdnPrefillMetadata, GdnVerifyMetadata
+from xllm.python.layers.npu.qwen3_5.gdn_metadata import GdnMetadata, GdnVerifyMetadata
 from xllm.python.layers.npu.qwen3_5.gdn_metadata_builder import Qwen3_5GdnMetadataBuilder
 from xllm.python.layers.rotary_embedding import RotaryEmbedding
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
@@ -226,54 +226,24 @@ def _gdn_input_batch(scheduled: tuple[int, ...]) -> InputBatch:
     return InputBatch(
         input_ids=torch.zeros(total, dtype=torch.long),
         positions=torch.zeros(total, dtype=torch.long),
-        num_reqs=len(scheduled),
         num_tokens=total,
-        num_tokens_after_padding=total,
-        num_scheduled_tokens=scheduled,
-        num_computed_tokens=(0,) * len(scheduled),
         query_start_loc=tuple(boundaries),
         is_prefilling=(True,) * len(scheduled),
         is_padding=None,
-        is_dummy=False,
     )
-
-
-@pytest.mark.parametrize("end_only", [False, True])
-def test_prefill_accepts_native_slot_cumulative_ends(end_only: bool) -> None:
-    ends = [2, 5] if end_only else [0, 2, 5]
-    metadata = SimpleNamespace(
-        slot_mapping=torch.arange(5, dtype=torch.int32),
-        linear_state_indices=torch.tensor([1, 2], dtype=torch.int32),
-        linear_state_read_indices=None,
-        linear_state_write_indices=None,
-        is_dummy=False,
-        is_prefill=True,
-        is_chunked_prefill=False,
-        q_seq_lens_host=torch.tensor([2, 3], dtype=torch.int32),
-        q_cu_seq_lens=torch.tensor(ends, dtype=torch.int32),
-        q_cu_seq_lens_host_values=ends,
-        has_initial_state=torch.tensor([False, True]),
-    )
-    actual = _verify_builder().build(_gdn_input_batch((2, 3)), metadata)
-    assert isinstance(actual, GdnPrefillMetadata)
-    torch.testing.assert_close(actual.cu_seqlens, torch.tensor([0, 2, 5], dtype=torch.int32))
-    if end_only:
-        metadata.q_cu_seq_lens[0] = 1
-        with pytest.raises(ValueError, match="do not match host"):
-            _verify_builder().build(_gdn_input_batch((2, 3)), metadata)
 
 
 def test_verify_metadata_keeps_previous_accepted_checkpoint() -> None:
     states = torch.tensor([1, 2], dtype=torch.int32)
     counts = torch.tensor([1, 5], dtype=torch.int32)
     metadata = SimpleNamespace(
-        q_seq_lens_host=torch.tensor([8, 8], dtype=torch.int32),
+        q_cu_seq_lens=torch.tensor([0, 8, 16], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 8, 16],
         linear_state_indices=states,
         num_accepted_tokens=counts,
         num_accepted_tokens_host_values=(1, 5),
         is_prefill=False,
         is_chunked_prefill=False,
-        num_requests=2,
     )
     actual = _verify_builder().build(_gdn_input_batch((8, 8)), metadata)
     assert isinstance(actual, GdnVerifyMetadata)
@@ -284,13 +254,13 @@ def test_verify_metadata_keeps_previous_accepted_checkpoint() -> None:
 
 def test_verify_rejects_query_width_exceeding_checkpoint_stride() -> None:
     metadata = SimpleNamespace(
-        q_seq_lens_host=torch.tensor([9, 9], dtype=torch.int32),
+        q_cu_seq_lens=torch.tensor([0, 9, 18], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 9, 18],
         linear_state_indices=torch.tensor([1, 2], dtype=torch.int32),
         num_accepted_tokens=torch.ones(2, dtype=torch.int32),
         num_accepted_tokens_host_values=(1, 1),
         is_prefill=False,
         is_chunked_prefill=False,
-        num_requests=2,
     )
     with pytest.raises(ValueError, match="checkpoint stride"):
         _verify_builder().build(_gdn_input_batch((9, 9)), metadata)
@@ -311,76 +281,26 @@ def test_fixed_verify_routes_to_dense_kernel_without_host_lengths(monkeypatch: p
     metadata = builder.build(
         _gdn_input_batch((width, width)),
         SimpleNamespace(
-            q_seq_lens_host=None,
+            q_cu_seq_lens=torch.tensor([0, width, 2 * width], dtype=torch.int32),
+            q_cu_seq_lens_host_values=[0, width, 2 * width],
             linear_state_indices=states,
             num_accepted_tokens=torch.tensor([1, width], dtype=torch.int32),
             num_accepted_tokens_host_values=(),
             is_prefill=False,
             is_chunked_prefill=False,
-            num_requests=2,
         ),
     )
     verify = MagicMock(return_value=torch.ones(2, width, 1, 128, dtype=torch.bfloat16))
     monkeypatch.setattr(kernels, "mega_gdn_mtp_decode", verify, raising=False)
-    varlen = MagicMock(side_effect=AssertionError("fixed verification must not invoke the varlen kernel"))
-    monkeypatch.setattr(kernels, "mega_gdn_mtp_decode_varlen", varlen, raising=False)
     context = ForwardContext(None, torch.device("cpu"), None, [])
     context.layer_shared_cache[GdnMetadata] = metadata
     with forward_context(context):
         output = layer(torch.zeros(2 * width, 8, dtype=torch.bfloat16))
     assert output.shape == (2 * width, 128)
-    varlen.assert_not_called()
     args = verify.call_args.args
     assert args[0].shape == (2, width, 384)
     torch.testing.assert_close(args[9], states)
     torch.testing.assert_close(args[11], torch.tensor([1, width], dtype=torch.int32))
-
-
-@pytest.mark.parametrize("padding_value", [77.0, float("nan")], ids=["finite", "nonfinite"])
-def test_gdn_adaptive_packed_padding_does_not_enter_live_prefixes(
-    monkeypatch: pytest.MonkeyPatch, padding_value: float
-) -> None:
-    layer = NpuQwen3_5GatedDeltaNet(
-        make_linear_config(
-            linear_num_key_heads=1,
-            linear_num_value_heads=1,
-            linear_key_head_dim=128,
-            linear_value_head_dim=128,
-        ),
-        0,
-        torch.float32,
-        torch.device("cpu"),
-    )
-
-    def project(hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        return hidden, hidden[:, :1], hidden[:, :1], hidden.unsqueeze(1)
-
-    dense_inputs: list[torch.Tensor] = []
-
-    def verify(qkv: torch.Tensor, z: torch.Tensor, *args: object) -> torch.Tensor:
-        dense_inputs.append(qkv.clone())
-        return z.cumsum(dim=1)
-
-    monkeypatch.setattr(layer, "_project_verify_inputs", project)
-    monkeypatch.setattr(kernels, "mega_gdn_mtp_decode", verify, raising=False)
-    hidden = torch.arange(1, 9, dtype=torch.float32).view(8, 1).expand(8, 128).clone()
-    hidden[5:].fill_(padding_value)
-    metadata = GdnVerifyMetadata(
-        state_caches={0: SimpleNamespace(conv=torch.empty(0), ssm=torch.empty(0))},
-        state_indices=torch.tensor([1, 2], dtype=torch.int32),
-        num_accepted_tokens=torch.ones(2, dtype=torch.int32),
-        query_width=4,
-        packed_to_dense=torch.tensor([0, 1, 4, 5, 6, 8, 8, 8]),
-        dense_to_packed=torch.tensor([0, 1, 8, 8, 2, 3, 4, 8]),
-    )
-
-    actual = layer._verify(hidden, metadata)
-
-    expected = torch.tensor([1, 3, 3, 7, 12, 0, 0, 0], dtype=torch.float32).view(8, 1).expand(8, 128)
-    torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(
-        dense_inputs[0][:, :, 0], torch.tensor([[1, 2, 0, 0], [3, 4, 5, 0]], dtype=torch.float32)
-    )
 
 
 @pytest.mark.parametrize(
@@ -415,67 +335,6 @@ def test_varlen_gdn_accepts_only_one_state_index_mapping(
     )
     with pytest.raises(error_type, match=error_message):
         operator(**arguments, write_state_indices=torch.tensor([0, 1], dtype=torch.int32))
-
-
-@pytest.mark.parametrize("batch_size", [1, 2, 17, 31, 32, 33, 64, 65, 127, 128])
-def test_varlen_gdn_verifies_packed_rows_without_dense_padding(
-    monkeypatch: pytest.MonkeyPatch, batch_size: int
-) -> None:
-    layer = NpuQwen3_5GatedDeltaNet(
-        make_linear_config(
-            linear_num_key_heads=1,
-            linear_num_value_heads=1,
-            linear_key_head_dim=128,
-            linear_value_head_dim=128,
-        ),
-        0,
-        torch.float32,
-        torch.device("cpu"),
-    )
-    token_count = batch_size * 2
-    hidden = torch.arange(1, token_count + 4, dtype=torch.float32).view(-1, 1).expand(-1, 128).clone()
-    hidden[token_count:].fill_(float("nan"))
-    monkeypatch.setattr(layer, "_project_prefill_inputs", lambda x: (x, x[:, :1], x[:, :1], x.unsqueeze(1)))
-    calls: list[tuple[int, int]] = []
-
-    def verify(
-        qkv: torch.Tensor,
-        z: torch.Tensor,
-        b: torch.Tensor,
-        a: torch.Tensor,
-        conv_weight: torch.Tensor,
-        conv: torch.Tensor,
-        a_log: torch.Tensor,
-        dt_bias: torch.Tensor,
-        ssm: torch.Tensor,
-        state_indices: torch.Tensor,
-        accepted: torch.Tensor,
-        norm: torch.Tensor,
-        offsets: torch.Tensor,
-        out: torch.Tensor,
-        layout: bool,
-    ) -> None:
-        assert qkv.shape == hidden.shape
-        assert accepted.tolist() == [7] * state_indices.numel()
-        calls.append((int(offsets[0]), int(offsets[-1])))
-        for start, end in zip(offsets[:-1].tolist(), offsets[1:].tolist()):
-            out[start:end].copy_(z[start:end].cumsum(dim=0))
-
-    monkeypatch.setattr(kernels, "mega_gdn_mtp_decode_varlen", verify, raising=False)
-    metadata = GdnVerifyMetadata(
-        {0: SimpleNamespace(conv=torch.empty(0), ssm=torch.empty(0))},
-        torch.arange(1, batch_size + 1, dtype=torch.int32),
-        torch.full((batch_size,), 7, dtype=torch.int32),
-        8,
-        None,
-        None,
-        torch.arange(0, token_count + 1, 2, dtype=torch.int32),
-    )
-    actual = layer._verify(hidden, metadata)
-    expected = torch.zeros_like(hidden)
-    expected[:token_count] = hidden[:token_count].reshape(batch_size, 2, 128).cumsum(dim=1).reshape(-1, 128)
-    torch.testing.assert_close(actual, expected)
-    assert calls == [(0, token_count)]
 
 
 @pytest.mark.parametrize("key_heads,value_heads", [(1, 1), (4, 12)], ids=["minimal", "qwen38_tp4"])

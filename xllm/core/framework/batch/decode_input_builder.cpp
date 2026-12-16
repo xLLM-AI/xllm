@@ -31,9 +31,8 @@ namespace xllm {
 DecodeBatchContext make_decode_batch_context(const ForwardInput& input) {
   DecodeBatchContext ctx;
   ctx.num_requests = input.input_params.meta.num_sequences;
-  // A built execution batch keeps {0} even when it contains no requests.
   ctx.build_execution_batch =
-      !input.input_params.meta.execution_batch.query_start_loc.empty();
+      input.input_params.meta.is_prefilling_.has_value();
 
   if (input.token_ids_host.defined()) {
     ctx.token_ids = tensor_slice(input.token_ids_host);
@@ -110,7 +109,7 @@ void prepare_decode_buffers(DecodeBuildBuffers& buffers,
   const size_t num_requests = static_cast<size_t>(ctx.num_requests);
   if (emit_block_tables) {
     buffers.out_kv_seq_lens.reserve(num_requests);
-    buffers.out_q_seq_lens.reserve(num_requests);
+    buffers.out_q_cu_seq_lens_.reserve(num_requests + 1);
     if (!ctx.multi_block_tables.empty()) {
       buffers.out_multi_block_tables.resize(ctx.multi_block_tables.size());
       for (std::vector<std::vector<int32_t>>& manager_tables :
@@ -194,9 +193,7 @@ void append_decode_request(const DecodeBatchContext& ctx,
   if (!buf.emit_block_tables) {
     return;
   }
-  const size_t token_end = buf.out_positions.size();
-  buf.out_q_seq_lens.emplace_back(token_end - buf.request_token_start_);
-  buf.request_token_start_ = token_end;
+  buf.out_q_cu_seq_lens_.emplace_back(buf.out_positions.size());
   if (!ctx.multi_block_tables.empty()) {
     const size_t num_managers = ctx.multi_block_tables.size();
     for (size_t manager = 0; manager < num_managers; ++manager) {
@@ -292,7 +289,7 @@ DecodeBuildBuffers expand_decode_inputs(const ForwardInput& input,
       static_cast<size_t>(num_reqs) * num_decode_tokens_per_req,
       /*emit_block_tables=*/false);
   buf.out_kv_seq_lens.reserve(num_reqs);
-  buf.out_q_seq_lens.assign(num_reqs, num_decode_tokens_per_req);
+  buf.out_q_cu_seq_lens_.reserve(num_reqs + 1);
 
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_DCU)
   const bool build_paged_kv = !ctx.block_tables.empty();
@@ -308,6 +305,7 @@ DecodeBuildBuffers expand_decode_inputs(const ForwardInput& input,
       token_input.position_offset = query_idx;
       append_decode_token(ctx, token_input, block_size, buf);
     }
+    buf.out_q_cu_seq_lens_.emplace_back(buf.out_positions.size());
     const int32_t kv_len =
         ctx.kv_seq_lens[req_id] + num_decode_tokens_per_req - 1;
     buf.out_kv_seq_lens.emplace_back(kv_len);
@@ -331,13 +329,10 @@ DecodeBuildBuffers expand_decode_inputs(const ForwardInput& input,
 void build_decode_metadata(ModelParams& input_params, DecodeBuildBuffers& buf) {
   auto& meta = input_params.meta;
   meta.batch_forward_type = BatchForwardType::DECODE;
-  meta.num_sequences = static_cast<int32_t>(buf.out_q_seq_lens.size());
-  meta.q_max_seq_len = std::max(util::max_len(buf.out_q_seq_lens), /*b=*/1);
-  input_params.attention.host.q_cu_seq_lens =
-      meta.q_max_seq_len > 1 || !input_params.attention.host.is_causal
-          ? util::query_start_loc(buf.out_q_seq_lens)
-          : util::cu_num_tokens(buf.out_q_seq_lens);
-  input_params.attention.host.q_seq_lens = std::move(buf.out_q_seq_lens);
+  auto& q_cu_seq_lens = input_params.attention.host.q_cu_seq_lens;
+  q_cu_seq_lens = std::move(buf.out_q_cu_seq_lens_);
+  meta.num_sequences = static_cast<int32_t>(q_cu_seq_lens.size()) - 1;
+  meta.q_max_seq_len = util::max_query_len(q_cu_seq_lens);
   update_kv_lengths_and_slots(input_params, buf);
   if (!buf.out_multi_block_tables.empty()) {
     input_params.multi_block_tables =
@@ -369,15 +364,7 @@ void build_decode_metadata(ModelParams& input_params, DecodeBuildBuffers& buf) {
     input_params.attention.device.paged_kv_last_page_len = torch::Tensor();
   }
   if (buf.build_execution_batch) {
-    auto& execution_batch = input_params.meta.execution_batch;
-    execution_batch.num_tokens = static_cast<int64_t>(buf.out_positions.size());
-    execution_batch.num_scheduled_tokens =
-        input_params.attention.host.q_seq_lens;
-    execution_batch.num_reqs = meta.num_sequences;
-    fill_request_layout(execution_batch,
-                        std::span<const int32_t>(buf.out_positions));
-    execution_batch.is_prefilling.assign(execution_batch.num_reqs,
-                                         /*value=*/false);
+    meta.is_prefilling_.emplace(meta.num_sequences);
   }
 }
 

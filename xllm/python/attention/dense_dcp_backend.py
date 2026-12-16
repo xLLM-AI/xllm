@@ -67,7 +67,7 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
             dtype=dtype,
         )
         self._dcp_group = dcp_group
-        self._fia = DenseDcpFia(num_heads * dcp_group.size(), num_kv_heads, scale, dtype)
+        self._fia = DenseDcpFia(num_heads * dcp_group.size(), scale, dtype)
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         super().bind_kv_caches(kv_caches)
@@ -209,13 +209,8 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
             query,
             key,
             value,
-            pse_shift=None,
-            **self._fia_visibility.packed(causal=True),
-            actual_seq_lengths=metadata.query_seq_ends,
-            actual_seq_lengths_kv=metadata.query_seq_ends,
-            num_heads=query.shape[1],
+            causal=True,
+            q_cu_seq_lens=metadata.q_cu_seq_lens,
             scale=self.scale,
-            input_layout="TND",
-            num_key_value_heads=self.num_kv_heads,
             softmax_lse_flag=metadata.merge_current_chunk,
         )

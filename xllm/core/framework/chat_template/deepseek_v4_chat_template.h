@@ -15,27 +15,18 @@ limitations under the License.
 
 #pragma once
 
-#include <nlohmann/json.hpp>
-#include <optional>
-#include <string>
-#include <vector>
-
-#include "core/common/message.h"
-#include "core/common/types.h"
-#include "framework/chat_template/chat_template.h"
-#include "framework/tokenizer/tokenizer_args.h"
+#include "core/framework/chat_template/chat_template.h"
 
 namespace xllm {
 
-class DeepseekV4CppTemplate final : public ChatTemplate {
+class DeepseekV4ChatTemplate final : public ChatTemplate {
  public:
-  explicit DeepseekV4CppTemplate(const TokenizerArgs& args);
+  explicit DeepseekV4ChatTemplate(std::string bos_token = {});
 
   std::optional<std::string> apply(const ChatMessages& messages) const override;
-
   std::optional<std::string> apply(
       const ChatMessages& messages,
-      const std::vector<xllm::JsonTool>& json_tools,
+      const std::vector<JsonTool>& tools,
       const nlohmann::ordered_json& chat_template_kwargs) const override;
 
  private:

@@ -17,7 +17,6 @@ limitations under the License.
 #pragma once
 
 #include <filesystem>
-#include <optional>
 #include <string>
 #include <string_view>
 
@@ -25,17 +24,20 @@ namespace xllm {
 
 class JsonReader;
 
-// Resolves the model type of a checkpoint from an already parsed config.json.
-// The `backend` argument disambiguates checkpoints that inherit their model
-// type (see the qwen3_5 handling below).
+// A text checkpoint still loads its decoder when multimodal input is allowed.
+enum class ModelLoadMode { TEXT_ONLY, ALLOW_MULTIMODAL };
+
+ModelLoadMode model_load_mode(std::string_view backend);
+bool supports_multimodal(const std::string& model_type, ModelLoadMode mode);
+
 std::string get_model_type(const JsonReader& reader,
                            const std::filesystem::path& model_path,
-                           std::optional<std::string> backend = std::nullopt);
+                           ModelLoadMode mode = ModelLoadMode::TEXT_ONLY);
 
 // Resolves the model type of a checkpoint from its config.json, falling back to
 // model_index.json and the DiT layout discovery for non-HF checkpoints.
 std::string get_model_type(const std::filesystem::path& model_path,
-                           std::optional<std::string> backend = std::nullopt);
+                           std::string_view backend = {});
 
 // Resolves the backend name ("llm", "vlm", "dit", ...) of a checkpoint. DiT
 // checkpoints are recognized from their model_index.json / component layout,

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import accumulate
 from typing import Sequence
 
 import torch
@@ -95,9 +96,6 @@ def build_deepseek_v4_cp_context(
     restore = torch.empty_like(global_rows)
     restore[global_rows] = torch.arange(global_rows.numel(), dtype=torch.int64)
 
-    q_lens = torch.tensor(global_q_seq_lens, dtype=torch.int32)
-    kv_lens = torch.tensor(local_kv, dtype=torch.int32)
-    zero = torch.zeros(1, dtype=torch.int32)
     return DeepseekV4CpContext(
         cp_rank=cp_rank,
         local_row_indices=torch.tensor(rows_by_rank[cp_rank], dtype=torch.int64).to(device),
@@ -105,6 +103,6 @@ def build_deepseek_v4_cp_context(
         tokens_per_rank=tokens_per_rank,
         local_q_seq_lens=local_q,
         local_kv_seq_lens=local_kv,
-        local_kv_cu_seq_lens=torch.cat((zero, torch.cumsum(kv_lens, dim=0, dtype=torch.int32))).to(device),
-        global_q_cu_seq_lens=torch.cat((zero, torch.cumsum(q_lens, dim=0, dtype=torch.int32))).to(device),
+        local_kv_cu_seq_lens=torch.tensor(list(accumulate(local_kv, initial=0)), dtype=torch.int32).to(device),
+        global_q_cu_seq_lens=torch.tensor(list(accumulate(global_q_seq_lens, initial=0)), dtype=torch.int32).to(device),
     )

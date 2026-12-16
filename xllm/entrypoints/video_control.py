@@ -34,9 +34,12 @@ from xllm.python.dit.video_progress import video_progress
 
 
 def create_control_app(token: str) -> web.Application:
+    expected = f"Bearer {token}".encode()
+
     @web.middleware
     async def authenticate(request: web.Request, handler: Handler) -> web.StreamResponse:
-        if not secrets.compare_digest(request.headers.get("Authorization", ""), f"Bearer {token}"):
+        authorization = request.headers.get("Authorization", "").encode(errors="surrogateescape")
+        if not secrets.compare_digest(authorization, expected):
             raise web.HTTPUnauthorized()
         return await handler(request)
 

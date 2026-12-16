@@ -111,10 +111,6 @@ class DcuGraphPersistentParam final {
                               const ModelParams& params,
                               uint32_t padded_num_tokens);
 
-  torch::Tensor q_seq_lens_values(uint32_t size) const {
-    return size > 0 ? q_seq_lens_values_.slice(0, 0, size) : q_seq_lens_values_;
-  }
-
   torch::Tensor kv_seq_lens_values(uint32_t size) const {
     return size > 0 ? kv_seq_lens_values_.slice(0, 0, size)
                     : kv_seq_lens_values_;
@@ -152,7 +148,6 @@ class DcuGraphPersistentParam final {
   torch::Tensor block_table_;
   torch::Tensor q_seq_lens_;
   torch::Tensor kv_seq_lens_;
-  torch::Tensor q_seq_lens_values_;
   torch::Tensor kv_seq_lens_values_;
 
   // paged KV metadata

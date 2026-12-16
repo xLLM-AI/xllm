@@ -32,9 +32,9 @@ VlmExecutorImpl::VlmExecutorImpl(CausalLM* model,
       args_(args),
       device_(device),
       options_(options) {
-  if (options_.max_encoder_cache_size() > 0) {
-    encoder_cache_ = std::make_unique<EncoderCache>(
-        options_.max_encoder_cache_size() * 1024 * 1024);
+  const int64_t encoder_cache_bytes = options.encoder_cache_size_bytes(args);
+  if (encoder_cache_bytes > 0) {
+    encoder_cache_ = std::make_unique<EncoderCache>(encoder_cache_bytes);
   }
 
   if (options_.enable_graph() || options_.enable_prefill_piecewise_graph()) {
@@ -61,12 +61,12 @@ ModelOutput VlmExecutorImpl::run(const torch::Tensor& tokens,
                                  std::vector<KVCache>& kv_caches,
                                  ModelParams& params) {
   torch::NoGradGuard no_grad;
-  auto& mm_data = params.multimodal->mm_data;
-
-  // Decode uses identical mRoPE rows and lets the graph embed persistent
-  // tokens.
-  if (params.meta.batch_forward_type.is_decode() &&
-      params.meta.q_max_seq_len <= 1 && !mm_data.valid()) {
+  if (params.has_multimodal_input()) {
+    prepare_multimodal_embeddings(tokens, params);
+  } else if (params.meta.batch_forward_type.is_decode() &&
+             params.meta.q_max_seq_len <= 1) {
+    // Decode uses identical mRoPE rows and lets the graph embed persistent
+    // tokens.
     const torch::Tensor decode_positions =
         collapse_mrope_decode_positions(positions);
     if (llm_executor_ && options_.enable_graph()) {
@@ -75,6 +75,17 @@ ModelOutput VlmExecutorImpl::run(const torch::Tensor& tokens,
     return model_->forward(tokens, decode_positions, kv_caches, params);
   }
 
+  if (llm_executor_ && (options_.enable_graph() ||
+                        params.meta.batch_forward_type.is_prefill())) {
+    return llm_executor_->run(tokens, positions, kv_caches, params);
+  }
+
+  return model_->forward(tokens, positions, kv_caches, params);
+}
+
+void VlmExecutorImpl::prepare_multimodal_embeddings(const torch::Tensor& tokens,
+                                                    ModelParams& params) {
+  auto& mm_data = params.multimodal->mm_data;
   if (encoder_cache_) {
     EncoderCacheLookupVisitor lookup(encoder_cache_.get());
     mm_data.foreach (lookup);
@@ -97,19 +108,12 @@ ModelOutput VlmExecutorImpl::run(const torch::Tensor& tokens,
   EncoderEmbeddingGatherVisitor gather(device_,
                                        mm_data.type(),
                                        params.attention.host.kv_seq_lens,
-                                       params.attention.host.q_seq_lens);
+                                       params.attention.host.q_cu_seq_lens);
   mm_data.foreach (gather);
   CHECK(gather.finish(mm_data));
 
   params.embedding.input_embedding =
       model_->get_input_embeddings(tokens, params);
-
-  if (llm_executor_ && (options_.enable_graph() ||
-                        params.meta.batch_forward_type.is_prefill())) {
-    return llm_executor_->run(tokens, positions, kv_caches, params);
-  }
-
-  return model_->forward(tokens, positions, kv_caches, params);
 }
 
 void VlmExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,

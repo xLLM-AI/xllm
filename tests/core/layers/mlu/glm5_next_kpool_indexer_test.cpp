@@ -27,6 +27,7 @@ limitations under the License.
 #include <limits>
 
 #include "compiler/triton/include/jit_kernel.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/util/linalg.h"
 #include "framework/batch/decode_input_builder.h"
 #include "framework/config/kv_cache_config.h"
@@ -244,10 +245,10 @@ void check_forward_after_short_prefill(bool graph_decode,
   AttentionMetadata meta{};
   meta.block_table =
       torch::tensor({{2, 0, 1, 3}}, options.dtype(torch::kInt32));
-  meta.q_seq_lens = torch::tensor({41}, options.dtype(torch::kInt32));
-  meta.kv_seq_lens = meta.q_seq_lens.clone();
-  meta.set_query_lengths(/*lengths=*/{41});
   meta.kv_seq_lens_vec = {41};
+  meta.kv_seq_lens = torch::tensor(meta.kv_seq_lens_vec, positions.options());
+  meta.q_cu_seq_lens_host_ =
+      util::query_start_loc<int64_t>(meta.kv_seq_lens_vec);
   meta.linear_state_indices = torch::tensor({1}, options.dtype(torch::kInt32));
   meta.use_ragged_kv_ = true;
   if (prepare_metadata) {
@@ -260,9 +261,8 @@ void check_forward_after_short_prefill(bool graph_decode,
   const auto [full_slots, full_lens] = full_indexer->forward(
       hidden, q_norm, positions, full_cache, full_tail, meta);
   // Decode crosses pool boundaries using the short prefill's caches.
-  meta.set_query_lengths(/*lengths=*/{7});
+  meta.q_cu_seq_lens_host_ = {0, 7};
   meta.kv_seq_lens_vec = {7};
-  meta.q_seq_lens.fill_(7);
   meta.kv_seq_lens.fill_(7);
   if (prepare_metadata) {
     prepare_glm5_next_kpool_metadata(meta);
@@ -275,8 +275,9 @@ void check_forward_after_short_prefill(bool graph_decode,
                           meta);
   meta.use_ragged_kv_ = false;
   meta.use_paged_prefill_ = false;
-  meta.set_query_lengths(/*lengths=*/{1});
-  meta.q_seq_lens.fill_(1);
+  meta.q_cu_seq_lens_host_ = {0, 1};
+  meta.q_cu_seq_lens =
+      torch::tensor(meta.q_cu_seq_lens_host_, positions.options());
   meta.enable_cuda_graph = graph_decode;
   for (int64_t i = 7; i < 41; ++i) {
     meta.kv_seq_lens_vec = {static_cast<int32_t>(i + 1)};
@@ -313,19 +314,18 @@ TEST(Glm5NextKPoolIndexerTest,
      BatchMetadataRebuildsRaggedAndCumulativeLengths) {
   const torch::Device device(torch::kCPU);
   AttentionMetadata meta{};
-  meta.q_seq_lens = torch::tensor({2, 0, 3}, torch::kInt32);
+  meta.block_table = torch::zeros(/*size=*/{3, 1}, /*options=*/torch::kInt32);
   meta.kv_seq_lens = torch::tensor({5, 7, 9}, torch::kInt32);
-  meta.set_query_lengths(/*lengths=*/{2, 0, 3});
+  meta.q_cu_seq_lens_host_ = {0, 2, 2, 5};
   meta.kv_seq_lens_vec = {5, 7, 9};
   prepare_glm5_next_kpool_metadata(meta);
   const auto first = meta.kpool_batch_metadata;
-  EXPECT_EQ(first->q_seq_lens, (std::vector<int32_t>{2, 0, 3}));
   EXPECT_EQ(first->max_kv_len, 9);
   EXPECT_TRUE(torch::equal(first->row_batch,
                            torch::tensor({0, 0, 2, 2, 2}, torch::kInt64)));
   EXPECT_TRUE(torch::equal(first->query_starts,
                            torch::tensor({0, 2, 2, 5}, torch::kInt64)));
-  meta.set_query_lengths(/*lengths=*/{1, 1, 1});
+  meta.q_cu_seq_lens_host_ = {0, 1, 2, 3};
   meta.kv_seq_lens_vec = {6, 8, 10};
   prepare_glm5_next_kpool_metadata(meta);
   EXPECT_NE(first.get(), meta.kpool_batch_metadata.get());
@@ -420,7 +420,7 @@ TEST(Glm5NextKPoolIndexerTest,
         torch::cat({torch::zeros({33}, options.dtype(torch::kInt64)),
                     torch::ones({7}, options.dtype(torch::kInt64))});
     KPoolBatchMetadata batch;
-    batch.q_seq_lens = {33, 7};
+    batch.q_cu_seq_lens_host_ = {0, 33, 40};
     batch.kv_seq_lens = {2052, 12};
     const double scale = 1.0 / std::sqrt(static_cast<double>(heads * kDim));
     const torch::Tensor expected = reference_selection(
@@ -972,9 +972,8 @@ TEST(Glm5NextKPoolIndexerTest, VerifyGraphRejectsAndResumesFromRestoredTail) {
   AttentionMetadata meta{};
   meta.block_table = torch::tensor({{2, 0, 1, 3}}, ints);
   meta.linear_state_indices = torch::tensor({1}, ints);
-  meta.q_seq_lens = torch::tensor({6}, ints);
   meta.kv_seq_lens = torch::tensor({6}, ints);
-  meta.set_query_lengths(/*lengths=*/{6});
+  meta.q_cu_seq_lens_host_ = {0, 6};
   meta.kv_seq_lens_vec = {6};
   meta.use_ragged_kv_ = true;
   indexer->forward(history.narrow(0, 0, 6),
@@ -991,6 +990,7 @@ TEST(Glm5NextKPoolIndexerTest, VerifyGraphRejectsAndResumesFromRestoredTail) {
   meta.use_paged_prefill_ = false;
   meta.kv_seq_lens.fill_(12);
   meta.kv_seq_lens_vec = {12};
+  meta.q_cu_seq_lens = torch::tensor(meta.q_cu_seq_lens_host_, ints);
   prepare_glm5_next_kpool_metadata(meta);
   meta.enable_cuda_graph = true;
   const torch::Tensor saved_cache = cache.clone();
@@ -1027,10 +1027,9 @@ TEST(Glm5NextKPoolIndexerTest, VerifyGraphRejectsAndResumesFromRestoredTail) {
     AttentionMetadata reference{};
     reference.block_table = meta.block_table;
     reference.linear_state_indices = meta.linear_state_indices;
-    reference.q_seq_lens = torch::tensor({committed + 6}, ints);
-    reference.kv_seq_lens = reference.q_seq_lens.clone();
-    reference.set_query_lengths({static_cast<int32_t>(committed + 6)});
-    reference.kv_seq_lens_vec = reference.q_seq_lens_vec();
+    reference.kv_seq_lens = torch::tensor({committed + 6}, ints);
+    reference.q_cu_seq_lens_host_ = {0, static_cast<int32_t>(committed + 6)};
+    reference.kv_seq_lens_vec = {static_cast<int32_t>(committed + 6)};
     reference.use_ragged_kv_ = true;
     const auto expected =
         indexer->forward(history.narrow(0, 0, committed + 6),
@@ -1101,9 +1100,8 @@ TEST(Glm5NextKPoolIndexerTest, GraphReplaysRaggedRequestsAndMasksPaddingState) {
   AttentionMetadata meta{};
   meta.block_table = torch::tensor({{2, 0, 4, 6}, {1, 3, 5, 7}}, ints);
   meta.linear_state_indices = torch::tensor({1, 2}, ints);
-  meta.q_seq_lens = torch::tensor({3, 3}, ints);
   meta.kv_seq_lens = torch::tensor({3, 3}, ints);
-  meta.set_query_lengths(/*lengths=*/{3, 3});
+  meta.q_cu_seq_lens_host_ = {0, 3, 6};
   meta.kv_seq_lens_vec = {3, 3};
   meta.q_cu_seq_lens = torch::tensor({0, 3, 6}, ints);
   meta.enable_cuda_graph = true;
@@ -1142,7 +1140,7 @@ TEST(Glm5NextKPoolIndexerTest, GraphReplaysRaggedRequestsAndMasksPaddingState) {
     AttentionMetadata eager = meta;
     eager.enable_cuda_graph = false;
     eager.kpool_batch_metadata.reset();
-    eager.set_query_lengths(widths[step]);
+    eager.q_cu_seq_lens_host_ = util::query_start_loc<int64_t>(widths[step]);
     eager.kv_seq_lens_vec = lengths[step];
     const auto expected = indexer->forward(
         hidden, queries, positions, eager_cache, eager_tail, eager);

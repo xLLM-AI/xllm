@@ -1,4 +1,4 @@
-/* Copyright 2026 The xLLM Authors.
+/* Copyright 2025-2026 The xLLM Authors.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -15,31 +15,22 @@ limitations under the License.
 
 #pragma once
 
-#include <nlohmann/json.hpp>
-#include <string>
-#include <string_view>
-#include <vector>
-
-#include "core/common/message.h"
-#include "core/common/types.h"
+#include "core/framework/chat_template/chat_template.h"
 
 namespace xllm {
 
-struct MessageFeatures {
-  bool has_tool_calls = false;
-  bool has_tool_responses = false;
-  bool has_string_content = false;
+class DeepseekV32ChatTemplate final : public ChatTemplate {
+ public:
+  explicit DeepseekV32ChatTemplate(std::string bos_token = {});
+
+  std::optional<std::string> apply(const ChatMessages& messages) const override;
+  std::optional<std::string> apply(
+      const ChatMessages& messages,
+      const std::vector<JsonTool>& tools,
+      const nlohmann::ordered_json& chat_template_kwargs) const override;
+
+ private:
+  std::string bos_token_;
 };
-
-struct TemplateInputs {
-  nlohmann::ordered_json messages;
-  nlohmann::ordered_json tools;
-  MessageFeatures features;
-};
-
-std::string_view template_modality(const std::string& type);
-
-TemplateInputs make_template_inputs(const ChatMessages& messages,
-                                    const std::vector<JsonTool>& json_tools);
 
 }  // namespace xllm

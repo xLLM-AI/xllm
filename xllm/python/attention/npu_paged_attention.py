@@ -21,8 +21,8 @@ Prefill uses FIA TND with causal mask; decode uses FIA TND with block_table.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from itertools import accumulate
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -39,8 +39,11 @@ from xllm.python.attention.backend import (
     MlaPreprocessContext,
     SharedKVCacheLayout,
     detect_shared_kv_cache_layout,
+    execution_q_cu_seq_lens,
     has_rope_dim,
+    max_query_len,
     resolve_linear_state_io_indices,
+    uniform_q_len,
 )
 from xllm.python.attention.mla_index_context import is_compact_kpool_tail
 from xllm.python.kernels_npu.attention import FiaVisibility
@@ -80,8 +83,6 @@ class _PreparedMlaAttention:
     actual_seq_kv: torch.Tensor
     query_ends: list[int]
     kv_lengths: list[int]
-    max_query_len: int
-    max_seq_len: int
     is_prefill: bool
     is_chunked_prefill: bool
     has_kv_shard: bool = False
@@ -177,13 +178,10 @@ def _build_stable_sfa_page_layout(
 @dataclass(frozen=True, slots=True)
 class _PreparedPagedAttention:
     block_table: torch.Tensor | None
-    query_ends: list[int] | None
-    actual_seq_q: list[int]
     actual_seq_kv: list[int]
     device_kv_lengths: torch.Tensor | None = None
     kv_capacity: int = 0
     query_lengths: list[int] | None = None
-    workspace_query_capacity: int = 0
     shared_full_block_table: torch.Tensor | None = None
     shared_full_slot_mapping: torch.Tensor | None = None
 
@@ -246,6 +244,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         device: torch.device,
         dtype: torch.dtype,
         causal: bool = True,
+        prepare_indexed_gqa: Callable[[LayerCache, int, float], None] | None = None,
     ) -> None:
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
@@ -259,6 +258,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         self._fia_with_rope = self._fused_attention.with_separate_rope
         self._paged_fia = self._fia_with_rope or self._fused_attention
         self._is_mla = is_mla
+        self._prepare_indexed_gqa = prepare_indexed_gqa
         self._uses_sparse_mla = False
         self._kda_checkpoint_stride: int | None = None
         self._kda_query_start_locs: dict[tuple[int, int, torch.device], torch.Tensor] = {}
@@ -274,17 +274,16 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
 
         self._kv_caches: list[LayerCache] = []
         self._kpool_cache_triton_compatible: tuple[bool, ...] = ()
-        self._num_kv_blocks: int | None = None
         self._page_size: int | None = None
         self._metadata: AttentionMetadata | _PreparedMlaAttention | None = None
         self._paged_graph_state: PagedAttentionGraphState | None = None
         self._paged_prefill = False
         self._block_table_i32: torch.Tensor | None = None
-        self._fia_visibility = FiaVisibility(device)
+        self._fia_visibility = FiaVisibility()
         self._windowed_block_tables: dict[int | None, tuple[torch.Tensor, torch.Tensor]] = {}
         self._prepared_window_attention: _PreparedPagedAttention | _PreparedMlaAttention | None = None
-        self._actual_seq_lens: list[int] | None = None
         self._actual_seq_q: list[int] = []
+        self._actual_seq_lens: list[int] | None = None
         self._actual_seq_kv: list[int] = []
         self._mla_actual_seq_q: torch.Tensor | None = None
         self._mla_actual_seq_kv: torch.Tensor | None = None
@@ -311,12 +310,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         self._graph_index_history_max_kv: int | None = None
 
     @property
-    def num_kv_blocks(self) -> int:
-        if self._num_kv_blocks is None:
-            raise RuntimeError("full-attention KV caches are not bound")
-        return self._num_kv_blocks
-
-    @property
     def page_size(self) -> int:
         if self._page_size is None:
             raise RuntimeError("full-attention KV caches are not bound")
@@ -337,7 +330,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         return block_table
 
     @property
-    def graph_index_history_max_kv(self) -> int:
+    def graph_index_history_max_kv(self) -> int | None:
         """Static KV-length cap for the kPool graph gather.
 
         The graph branch of ``gather_index_history`` densifies each sequence
@@ -347,6 +340,9 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         the eager runner (see DecodeAclGraphRunner), which keeps the dynamic
         gather. Override with XLLM_GRAPH_INDEX_HISTORY_MAX_KV.
         """
+        # Indexed GQA scores pages in place and never materializes kPool history.
+        if self._prepare_indexed_gqa is not None:
+            return None
         if self._graph_index_history_max_kv is None:
             self._graph_index_history_max_kv = int(os.environ.get("XLLM_GRAPH_INDEX_HISTORY_MAX_KV", "32768"))
         return self._graph_index_history_max_kv
@@ -383,10 +379,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         self._shared_full_layer_ids = ()
         self._kpool_cache_triton_compatible = tuple(_is_compact_kpool_cache_compatible(cache) for cache in kv_caches)
         self._page_size = page_size
-        # FIA workspace sizing follows the physical cache view passed to the
-        # kernel. Shared block ids are translated to rows within that view;
-        # the logical arena-unit count is therefore not a valid key dimension.
-        self._num_kv_blocks = num_kv_blocks.pop()
         if self._shared_kv_layout is not None:
             if self._shared_kv_layout.page_size_tokens != self._page_size:
                 raise RuntimeError("shared KV layout page size does not match Full cache views")
@@ -402,7 +394,8 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             if len(checkpoint_strides) > 1:
                 raise RuntimeError("linear-attention layers use inconsistent checkpoint capacities")
             self._kda_checkpoint_stride = checkpoint_strides.pop() if checkpoint_strides else None
-        has_sparse_index = any(cache.index is not None for cache in kv_caches)
+        indexed = next((cache for cache in kv_caches if cache.index is not None), None)
+        has_sparse_index = indexed is not None
         # glm5_next DSA layers are NoPE: the latent lives in the key slot and
         # the value/rope slot is a 0-dim tensor normalized to None, while the
         # kPool indexer adds a paged index cache. Either signal marks this
@@ -411,51 +404,29 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         has_latent_only_cache = any(
             cache.key is not None and cache.value is None and cache.conv is None for cache in kv_caches
         )
-        if has_sparse_index or has_latent_only_cache:
+        if self._prepare_indexed_gqa is not None:
+            # Indexed GQA uses full K/V pools. Its index alone does not imply MLA.
+            if self._is_mla or has_latent_only_cache:
+                raise ValueError("indexed GQA requires separate K and V caches, not MLA")
+            if indexed is None:
+                raise ValueError("indexed GQA requires an index cache")
+            self._prepare_indexed_gqa(indexed, self.num_heads, self.scale)
+        elif has_latent_only_cache or has_sparse_index:
             self._is_mla = True
         self._uses_sparse_mla = self._is_mla and has_sparse_index
-
-    @staticmethod
-    def _query_sequence_ends(
-        q_cu_seq_lens: torch.Tensor | None,
-        batch_size: int,
-    ) -> torch.Tensor | None:
-        """Accept both NPU q-cumulative layouts used by the runtime."""
-        if q_cu_seq_lens is None:
-            return None
-        if q_cu_seq_lens.numel() == batch_size:
-            return q_cu_seq_lens.to(torch.int32)
-        if q_cu_seq_lens.numel() == batch_size + 1:
-            return q_cu_seq_lens[1:].to(torch.int32)
-        raise RuntimeError(
-            "q cumulative sequence lengths must contain either one value per "
-            "sequence or a leading zero plus one value per sequence"
-        )
 
     def prepare_metadata(
         self,
         metadata: AttentionMetadata,
         *,
         device_kv_lengths: bool = False,
-        workspace_query_capacity: int = 0,
     ) -> _PreparedPagedAttention | _PreparedMlaAttention:
         """Borrow final metadata views; dummy warmup may allocate padding views."""
         if getattr(metadata, "has_kv_shard", False):
             raise ValueError("prepared paged metadata requires unsharded attention")
         block_table = metadata.block_table
-        q_lens = metadata.q_seq_lens
-        if q_lens is None:
-            raise ValueError("prepared paged metadata requires query lengths")
-        batch_size = q_lens.numel()
-        host_query_ends = getattr(metadata, "q_cu_seq_lens_host_values", None)
-        if host_query_ends is None:
-            raise ValueError("prepared paged metadata requires host query ends")
-        if len(host_query_ends) == batch_size + 1 and host_query_ends[0] == 0:
-            query_ends = host_query_ends[1:]
-        elif len(host_query_ends) == batch_size:
-            query_ends = list(host_query_ends)
-        else:
-            raise ValueError("prepared host query ends must match the batch")
+        q_offsets = execution_q_cu_seq_lens(metadata)
+        batch_size = len(q_offsets) - 1
         kv_lengths = getattr(metadata, "kv_seq_lens_host_values", None)
         actual_seq_kv = []
         if block_table is not None:
@@ -470,87 +441,60 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             if block_table is None:
                 raise ValueError("prepared MLA requires a block table for every forward type")
             query_tensor = metadata.q_cu_seq_lens
-            if query_tensor is not None and query_tensor.numel() == batch_size + 1:
-                query_tensor = query_tensor[1:]
             kv_tensor = metadata.kv_seq_lens
             slot_mapping = metadata.slot_mapping
+            if kv_tensor is None:
+                raise ValueError("prepared MLA requires device KV lengths")
             for tensor in (query_tensor, kv_tensor, slot_mapping):
-                if (
-                    tensor is None
-                    or tensor.dtype != torch.int32
-                    or tensor.ndim != 1
-                    or not tensor.is_contiguous()
-                    or tensor.device != block_table.device
-                ):
+                if tensor.dtype != torch.int32 or not tensor.is_contiguous() or tensor.device != block_table.device:
                     raise ValueError("prepared MLA requires contiguous int32 final input views")
-            if query_tensor.numel() != batch_size or kv_tensor.numel() != batch_size:
-                raise ValueError("prepared MLA lengths must have one entry per sequence")
-            if not query_ends or query_ends[-1] != slot_mapping.numel():
+            if query_tensor.shape != (batch_size + 1,) or kv_tensor.shape != (batch_size,):
+                raise ValueError("prepared MLA requires B+1 query offsets and B KV lengths for B sequences")
+            if not batch_size or slot_mapping.shape != (q_offsets[-1],):
                 raise ValueError("prepared MLA query ends must describe all input tokens")
-            query_lengths = [end - start for start, end in zip([0, *query_ends[:-1]], query_ends)]
-            if (
-                not (metadata.is_prefill or metadata.is_chunked_prefill)
-                and getattr(metadata, "max_query_len", 1) > 1
-                and (query_lengths[0] <= 0 or any(width != query_lengths[0] for width in query_lengths))
-            ):
+            if not (metadata.is_prefill or metadata.is_chunked_prefill) and not uniform_q_len(q_offsets):
                 raise ValueError("MLA block attention requires fixed-width queries")
             return _PreparedMlaAttention(
                 block_table=block_table,
                 slot_mapping=slot_mapping,
-                actual_seq_q=query_tensor,
+                actual_seq_q=query_tensor[1:],
                 actual_seq_kv=kv_tensor,
-                query_ends=query_ends,
+                query_ends=list(q_offsets[1:]),
                 kv_lengths=actual_seq_kv,
-                max_query_len=max(query_lengths, default=0),
-                max_seq_len=max(actual_seq_kv, default=0),
                 is_prefill=metadata.is_prefill,
                 is_chunked_prefill=metadata.is_chunked_prefill,
             )
-        actual_seq_q = query_ends if block_table is not None else []
+        lengths = None
+        kv_capacity = 0
+        query_lengths = None
         if device_kv_lengths:
-            if workspace_query_capacity and workspace_query_capacity < batch_size:
-                raise ValueError("attention workspace query capacity must cover the prepared batch")
             lengths = metadata.kv_seq_lens
             if (
                 block_table is None
                 or lengths is None
-                or lengths.numel() != batch_size
-                or lengths.ndim != 1
+                or lengths.shape != (batch_size,)
                 or lengths.dtype != torch.int32
                 or lengths.device != block_table.device
                 or not lengths.is_contiguous()
             ):
                 raise ValueError("prepared block attention requires device KV lengths and a block table")
-            widths = [end - start for start, end in zip([0, *query_ends[:-1]], query_ends)]
-            if not widths or widths[0] <= 0 or any(width != widths[0] for width in widths):
+            query_width = uniform_q_len(q_offsets)
+            if not query_width:
                 raise ValueError("block draft queries must have a fixed positive width")
-            decode = not (metadata.is_prefill or metadata.is_chunked_prefill)
-            kv_capacity = (
-                block_table.shape[1] * self.page_size
-                if decode
-                else ((max(actual_seq_kv, default=0) + self.page_size - 1) // self.page_size) * self.page_size
-            )
-            if kv_capacity == 0 or kv_capacity > block_table.shape[1] * self.page_size:
+            query_lengths = [query_width] * batch_size
+            page_count = block_table.shape[1]
+            if metadata.is_prefill or metadata.is_chunked_prefill:
+                page_count = (max(actual_seq_kv) + self.page_size - 1) // self.page_size
+            if not 0 < page_count <= block_table.shape[1]:
                 raise ValueError("prepared block attention exceeds block-table capacity")
-            shared_full_table, shared_full_slots = self._direct_full_addresses(metadata, block_table)
-            return _PreparedPagedAttention(
-                block_table,
-                query_ends,
-                actual_seq_q,
-                actual_seq_kv,
-                lengths,
-                kv_capacity,
-                widths,
-                workspace_query_capacity,
-                shared_full_table,
-                shared_full_slots,
-            )
+            kv_capacity = page_count * self.page_size
         shared_full_table, shared_full_slots = self._direct_full_addresses(metadata, block_table)
         return _PreparedPagedAttention(
             block_table,
-            query_ends,
-            actual_seq_q,
             actual_seq_kv,
+            device_kv_lengths=lengths,
+            kv_capacity=kv_capacity,
+            query_lengths=query_lengths,
             shared_full_block_table=shared_full_table,
             shared_full_slot_mapping=shared_full_slots,
         )
@@ -607,29 +551,35 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         self._shared_full_slot_mappings = {}
         self._shared_full_slot_mapping_source = None
         self._direct_full_slot_mapping = None
+        q_offsets = execution_q_cu_seq_lens(metadata)
         if not self._is_mla:
-            grouped_queries = getattr(metadata, "max_query_len", 1) > 1
             self._paged_prefill = (
                 metadata.is_prefill
                 or metadata.is_chunked_prefill
                 or not (self.causal and getattr(metadata, "is_causal", True))
-                or (grouped_queries and not graph_mode and prepared is None)
-                or (grouped_queries and self.sliding_window > 0 and isinstance(prepared, _PreparedPagedAttention))
+                or (
+                    ((not graph_mode and prepared is None) or (self.sliding_window > 0 and prepared is not None))
+                    and max_query_len(q_offsets) > 1
+                )
             )
         if isinstance(prepared, _PreparedMlaAttention):
             if not self._is_mla or (graph_mode and (prepared.is_prefill or prepared.is_chunked_prefill)):
                 raise ValueError("prepared MLA graph state requires decode")
             self._metadata = prepared
             self._block_table_i32 = self._translate_full_block_table(prepared.block_table)
-            self._actual_seq_lens = None
             self._actual_seq_q = []
             self._actual_seq_kv = []
+            self._actual_seq_lens = None
             self._mla_actual_seq_q = prepared.actual_seq_q
             self._mla_actual_seq_kv = prepared.actual_seq_kv
             self._set_mla_host_lengths(prepared.query_ends, prepared.kv_lengths, graph_mode=graph_mode)
-            self._mla_max_seqlen_q = prepared.max_query_len
+            self._mla_max_seqlen_q = (
+                max_query_len(q_offsets) if prepared.is_prefill or prepared.is_chunked_prefill else q_offsets[1]
+            )
             self._mla_max_seqlen_k = (
-                _mla_graph_max_seqlen_k(prepared.block_table, self.page_size) if graph_mode else prepared.max_seq_len
+                _mla_graph_max_seqlen_k(prepared.block_table, self.page_size)
+                if graph_mode
+                else max(prepared.kv_lengths)
             )
             # Slot input storage is reused across batches. Segment tables
             # belong to one forward, even when their source view is unchanged.
@@ -640,6 +590,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             self._materialized_block_table = None
             self._sfa_page_layout = None
             return None
+        query_ends = list(q_offsets[1:])
         if prepared is not None:
             if self._is_mla or not isinstance(prepared, _PreparedPagedAttention):
                 raise ValueError("prepared paged state requires ordinary attention")
@@ -657,8 +608,8 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             if prepared.device_kv_lengths is not None and not graph_mode:
                 self._block_table_i32 = self._block_table_i32[:, : prepared.kv_capacity // self.page_size].contiguous()
             self._prepare_shared_full_tables(update=update_shared_full_tables)
-            self._actual_seq_lens = None if graph_mode else prepared.query_ends
-            self._actual_seq_q = prepared.actual_seq_q
+            self._actual_seq_q = query_ends if prepared.block_table is not None else []
+            self._actual_seq_lens = None if graph_mode else query_ends
             self._actual_seq_kv = prepared.actual_seq_kv
             context = get_forward_context_or_none() if graph_mode else None
             execution_state = None if context is None else context.execution_state
@@ -679,15 +630,28 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 # retaining that unused workspace for every tier wastes HBM.
                 self._paged_graph_state = None
             return None
-        self._metadata = metadata
         graph_prefill = graph_mode and (metadata.is_prefill or metadata.is_chunked_prefill)
         block_table = metadata.block_table
-        direct_table, self._direct_full_slot_mapping = self._direct_full_addresses(metadata, block_table)
+        direct_table, direct_slots = self._direct_full_addresses(metadata, block_table)
         if direct_table is not None:
             block_table = direct_table
         kv_seq_lens = metadata.kv_seq_lens
-        kv_seq_lens_host_values = getattr(metadata, "kv_seq_lens_host_values", None)
-
+        kv_seq_lens_host_values: list[int] | None = getattr(metadata, "kv_seq_lens_host_values", None)
+        paged_seq_q, paged_seq_kv = [], []
+        q_cu_seq_lens = metadata.q_cu_seq_lens
+        if self._is_mla:
+            if kv_seq_lens is not None and q_cu_seq_lens.numel() != kv_seq_lens.numel() + 1:
+                raise RuntimeError("query offsets must match the batch")
+        elif block_table is not None:
+            num_requests = block_table.shape[0]
+            paged_seq_q, paged_seq_kv = query_ends, (kv_seq_lens_host_values or [])[:num_requests]
+            if len(paged_seq_kv) != num_requests or (not graph_prefill and len(paged_seq_q) != num_requests):
+                raise RuntimeError("host query ends and KV lengths must match the block table")
+        self._metadata = metadata
+        self._direct_full_slot_mapping = direct_slots
+        self._actual_seq_lens = None if self._is_mla else query_ends
+        self._actual_seq_q = paged_seq_q
+        self._actual_seq_kv = paged_seq_kv
         if block_table is not None:
             self._block_table_i32 = (
                 block_table
@@ -698,62 +662,9 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 self._block_table_i32 = copy_into_execution_buffer(
                     ("PREFILL_GRAPH_BLOCK_TABLE", tuple(self._block_table_i32.shape)), self._block_table_i32
                 )
-            real_batch = block_table.shape[0]
         else:
             self._block_table_i32 = None
-            real_batch = 0
         self._prepare_shared_full_tables(update=update_shared_full_tables)
-        max_query_len = getattr(metadata, "max_query_len", None)
-        query_width = max_query_len or 1
-
-        if self._is_mla:
-            self._actual_seq_lens = None
-        elif metadata.q_cu_seq_lens is not None:
-            q_seq_lens = getattr(metadata, "q_seq_lens", None)
-            if q_seq_lens is not None:
-                batch_size = q_seq_lens.numel()
-            elif metadata.block_table is not None:
-                batch_size = metadata.block_table.shape[0]
-            else:
-                batch_size = max(metadata.q_cu_seq_lens.numel() - 1, 0)
-            host_query_ends = getattr(metadata, "q_cu_seq_lens_host_values", None)
-            if host_query_ends:
-                if len(host_query_ends) == batch_size + 1 and host_query_ends[0] == 0:
-                    host_query_ends = host_query_ends[1:]
-                if len(host_query_ends) != batch_size:
-                    raise RuntimeError("host query ends must have one entry per sequence")
-                self._actual_seq_lens = host_query_ends
-            elif graph_mode and not graph_prefill and block_table is not None:
-                self._actual_seq_lens = None
-            else:
-                q_seq_ends = self._query_sequence_ends(
-                    metadata.q_cu_seq_lens,
-                    batch_size,
-                )
-                self._actual_seq_lens = q_seq_ends.cpu().tolist()
-        else:
-            self._actual_seq_lens = None
-
-        if self._block_table_i32 is not None and not self._is_mla:
-            if kv_seq_lens_host_values is None:
-                raise RuntimeError("decode attention requires scheduler-provided host KV lengths")
-            if len(kv_seq_lens_host_values) != real_batch:
-                if len(kv_seq_lens_host_values) > real_batch:
-                    kv_seq_lens_host_values = kv_seq_lens_host_values[:real_batch]
-                else:
-                    raise RuntimeError("host KV lengths must have one entry per block-table row")
-            if self._actual_seq_lens is not None:
-                self._actual_seq_q = self._actual_seq_lens
-            elif (host_q := getattr(metadata, "q_seq_lens_host", None)) is not None:
-                self._actual_seq_q = list(accumulate(host_q.tolist()))
-            else:
-                self._actual_seq_q = list(range(query_width, (real_batch + 1) * query_width, query_width))
-            if len(self._actual_seq_q) != real_batch and not graph_prefill:
-                raise RuntimeError("host query ends must have one entry per block-table row")
-            self._actual_seq_kv: list[int] = list(kv_seq_lens_host_values)
-        else:
-            self._actual_seq_q = []
-            self._actual_seq_kv = []
 
         if graph_mode and self._block_table_i32 is not None and not self._is_mla:
             if graph_prefill:
@@ -771,19 +682,8 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         self._kpool_linear_state_io_indices = None
         if self._is_mla and kv_seq_lens is not None:
             mla_device = kv_seq_lens.device
-            actual_seq_kv = kv_seq_lens.to(torch.int32).to(mla_device)
-            if metadata.q_cu_seq_lens is not None:
-                actual_seq_q = self._query_sequence_ends(
-                    metadata.q_cu_seq_lens,
-                    int(actual_seq_kv.numel()),
-                ).to(mla_device)
-            elif metadata.q_seq_lens is not None:
-                actual_seq_q = metadata.q_seq_lens.to(mla_device).cumsum(0, dtype=torch.int32)
-            else:
-                batch = actual_seq_kv.numel()
-                actual_seq_q = torch.arange(
-                    query_width, (batch + 1) * query_width, query_width, dtype=torch.int32, device=mla_device
-                )
+            actual_seq_kv = kv_seq_lens.to(torch.int32)
+            actual_seq_q = q_cu_seq_lens[1:].to(device=mla_device, dtype=torch.int32)
             if graph_mode:
                 graph_batch = int(actual_seq_kv.numel())
                 self._mla_actual_seq_q = get_execution_buffer(
@@ -799,36 +699,17 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             else:
                 self._mla_actual_seq_q = actual_seq_q
                 self._mla_actual_seq_kv = actual_seq_kv
-            query_ends = getattr(metadata, "q_cu_seq_lens_host_values", None)
-            if query_ends and query_ends[0] == 0:
-                query_ends = query_ends[1:]
-            if not query_ends:
-                host_q = getattr(metadata, "q_seq_lens_host", None)
-                if host_q is not None:
-                    query_ends = list(accumulate(host_q.tolist()))
-                elif (
-                    metadata.is_prefill
-                    or metadata.is_chunked_prefill
-                    or (not graph_mode and (self.requires_host_kv_lengths or max_query_len is None))
-                ):
-                    query_ends = actual_seq_q.cpu().tolist()
             if self.requires_host_kv_lengths:
                 kv_lengths = (
                     list(kv_seq_lens_host_values)
                     if kv_seq_lens_host_values is not None
                     else actual_seq_kv.cpu().tolist()
                 )
-                self._set_mla_host_lengths(
-                    query_ends or list(range(query_width, (len(kv_lengths) + 1) * query_width, query_width)),
-                    kv_lengths,
-                    graph_mode=graph_mode,
-                )
+                self._set_mla_host_lengths(query_ends, kv_lengths, graph_mode=graph_mode)
             else:
                 self._mla_actual_seq_q_host = None
                 self._mla_actual_seq_kv_host = None
-            if max_query_len is None and query_ends:
-                max_query_len = max(end - start for start, end in zip([0, *query_ends[:-1]], query_ends))
-            self._mla_max_seqlen_q = max(max_query_len or 1, 1)
+            self._mla_max_seqlen_q = max(max_query_len(q_offsets), 1)
             if graph_mode and self._block_table_i32 is not None:
                 # Scalar tiling metadata must remain valid across graph replay.
                 self._mla_max_seqlen_k = _mla_graph_max_seqlen_k(
@@ -868,33 +749,46 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         if self._block_table_i32 is None:
             raise ValueError("paged graph attention requires a block table")
         graph_batch_size = self._block_table_i32.shape[0]
-        num_query_tokens = self._actual_seq_q[-1]
         graph_state = get_forward_context().execution_state
         if graph_state is None:
             raise RuntimeError("paged graph attention requires an execution entry")
         state = graph_state.paged_attention.get(graph_batch_size)
         if state is None:
             workspace_actual_seq_kv = self._actual_seq_kv
+            if workspace_kv_length is None and self._prepare_indexed_gqa is not None:
+                # A dummy first capture can grow to a full table on replay.
+                workspace_kv_length = self._block_table_i32.shape[1] * self.page_size
             if workspace_kv_length is not None:
                 workspace_actual_seq_kv = [workspace_kv_length] * graph_batch_size
+            num_query_tokens = self._actual_seq_q[-1]
+            shape = (num_query_tokens, self.num_heads, self.head_dim)
+            output = None
+            if graph_state.serial_buffers is None:
+                output = get_execution_buffer(
+                    ("FIA_OUTPUT", graph_batch_size),
+                    lambda: torch.empty(shape, dtype=self.dtype, device=self.device),
+                    shared=True,
+                )
+
+            def allocate_workspace() -> torch.Tensor:
+                cache = next(cache for cache in self._kv_caches if cache.key is not None and cache.value is not None)
+                query = output if output is not None else torch.empty(shape, dtype=self.dtype, device=self.device)
+                return self._paged_fia.workspace(
+                    query,
+                    cache.key,
+                    cache.value,
+                    block_table=self._block_table_i32,
+                    actual_seq_lengths=self._actual_seq_q,
+                    actual_seq_lengths_kv=workspace_actual_seq_kv,
+                    **self._attention_options(),
+                )
+
             state = PagedAttentionGraphState(
                 workspace=get_execution_workspace(
                     ("FIA_WORKSPACE", graph_batch_size, tuple(self._actual_seq_q), tuple(workspace_actual_seq_kv)),
-                    lambda: self._allocate_graph_workspace(
-                        graph_batch_size,
-                        self._block_table_i32,
-                        actual_seq_kv=workspace_actual_seq_kv,
-                    ),
+                    allocate_workspace,
                 ),
-                output=None
-                if graph_state.serial_buffers is not None
-                else get_execution_buffer(
-                    ("FIA_OUTPUT", graph_batch_size),
-                    lambda: torch.empty(
-                        num_query_tokens, self.num_heads, self.head_dim, dtype=self.dtype, device=self.device
-                    ),
-                    shared=True,
-                ),
+                output=output,
                 lse=get_execution_buffer(
                     ("FIA_LSE", graph_batch_size),
                     lambda: torch.empty(0, dtype=self.dtype, device=self.device),
@@ -918,57 +812,13 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         self._actual_seq_q = state.query
         self._actual_seq_kv = state.kv
 
-    def _allocate_graph_workspace(
-        self,
-        graph_batch_size: int,
-        block_table: torch.Tensor,
-        *,
-        actual_seq_kv: list[int] | torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        block_size = self.page_size
-        workspace_actual_seq_kv = self._actual_seq_kv if actual_seq_kv is None else actual_seq_kv
-        query_tokens = self._actual_seq_q[-1] if self._actual_seq_q else graph_batch_size
-        dummy_q = torch.empty(
-            query_tokens,
-            self.num_heads,
-            self.head_dim,
-            dtype=self.dtype,
-            device=self.device,
-        )
-        dummy_kv = torch.empty(
-            self.num_kv_blocks,
-            block_size,
-            self.num_kv_heads * self.head_dim,
-            dtype=self.dtype,
-            device=self.device,
-        )
-        return self._paged_fia.workspace(
-            query=dummy_q,
-            key=dummy_kv,
-            value=dummy_kv,
-            **self._paged_decode_visibility(),
-            block_table=block_table,
-            input_layout="TND",
-            block_size=block_size,
-            actual_seq_lengths=self._actual_seq_q,
-            actual_seq_lengths_kv=workspace_actual_seq_kv,
-            num_key_value_heads=self.num_kv_heads,
-            num_heads=self.num_heads,
-            scale=self.scale,
-            softmax_lse_flag=False,
-        )
-
-    def _paged_decode_visibility(self) -> dict[str, object]:
-        if not self._actual_seq_q or self._actual_seq_q[-1] == len(self._actual_seq_q):
-            return {}
-        options = self._fia_visibility.packed(causal=True, sliding_window=self.sliding_window)
-        options.pop("causal")
-        options.pop("sliding_window", None)
-        if self.sliding_window:
-            options.update(sparse_mode=4, pre_tokens=self.sliding_window - 1, next_tokens=0)
-        else:
-            options["sparse_mode"] = 3
-        return options
+    def _attention_options(self) -> dict[str, object]:
+        causal = bool(self._actual_seq_q) and self._actual_seq_q[-1] != len(self._actual_seq_q)
+        return {
+            "causal": causal,
+            "sliding_window": self.sliding_window if causal else 0,
+            "scale": self.scale,
+        }
 
     def _prepare_kv_shard_materialization(self, metadata: AttentionMetadata) -> None:
         self._kv_owner_representatives = None
@@ -1565,10 +1415,9 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             # mask: the valid channel alone cannot be trusted because a
             # recycled block still carries a previous owner's valid=1 rows,
             # and a padded block-table column points at block 0.
-            max_kv = min(
-                block_table.shape[1] * block_size,
-                self.graph_index_history_max_kv,
-            )
+            history_limit = self.graph_index_history_max_kv
+            assert history_limit is not None, "kPool requires a bounded graph history"
+            max_kv = min(block_table.shape[1] * block_size, history_limit)
             num_blocks = (max_kv + block_size - 1) // block_size
             out = torch.empty(num_seqs, max_kv, width, dtype=index_cache.dtype, device=device)
             flat = index_cache.view(-1, width)
@@ -1671,7 +1520,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             nope_cache.flatten(2),
             query_rope=q_pe,
             key_rope=rope_cache.flatten(2),
-            **self._fia_visibility.live(q_latent, lengths, capacity),
+            atten_mask=self._fia_visibility.live(q_latent, lengths, capacity),
             actual_seq_lengths=query_ends,
             actual_seq_lengths_kv=[capacity] * len(query_ends),
             block_table=block_table,
@@ -1710,7 +1559,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             "query_rope": q_pe,
             "key_rope": rope_flat,
             "pse_shift": None,
-            **self._fia_visibility.packed(causal=causal_span),
+            "causal": causal_span,
             "actual_seq_lengths": self._mla_actual_seq_q_host,
             "actual_seq_lengths_kv": self._mla_actual_seq_kv_host,
             "block_table": block_table,
@@ -1788,33 +1637,10 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         value: torch.Tensor,
         prepared: _PreparedPagedAttention,
     ) -> torch.Tensor:
-        block_size = key.size(1)
         context = get_forward_context()
         graph_context = context.acl_graph
         assert context.execution_state is not None
-        workspace_rows = prepared.workspace_query_capacity or query.shape[0]
         translated_table = self._translate_full_block_table(self._prepared_full_block_table(prepared))
-
-        def _allocate_workspace() -> torch.Tensor:
-            # Startup visits small G first. Reserve the final row capacity
-            # immediately so later graphs reuse one stable scratch address.
-            workspace_query = query.new_empty((workspace_rows, *query.shape[1:]))
-            workspace_table = translated_table.new_empty((workspace_rows, translated_table.shape[1]))
-            return self._fused_attention.workspace(
-                query=workspace_query,
-                key=key,
-                value=value,
-                **self._fia_visibility.workspace(workspace_query, prepared.kv_capacity),
-                block_table=workspace_table,
-                actual_seq_lengths=[prepared.query_lengths[0]] * workspace_rows,
-                actual_seq_lengths_kv=[prepared.kv_capacity] * workspace_rows,
-                num_heads=self.num_heads,
-                num_key_value_heads=self.num_kv_heads,
-                scale=self.scale,
-                input_layout="BNSD",
-                block_size=block_size,
-                softmax_lse_flag=False,
-            )
 
         state_key = (
             (query.shape[0], self._active_full_layer)
@@ -1826,14 +1652,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         state = context.execution_state.paged_attention.get(state_key)
         if state is None:
             state = PagedAttentionGraphState(
-                workspace=(
-                    get_execution_workspace(
-                        ("BOUNDED_FIA_WORKSPACE", workspace_rows, query.shape[2], prepared.kv_capacity),
-                        _allocate_workspace,
-                    )
-                    if prepared.workspace_query_capacity
-                    else None
-                ),
+                workspace=None,
                 output=None
                 if context.execution_state.serial_buffers is not None
                 else get_execution_buffer(("BOUNDED_FIA_OUTPUT", query.shape[0]), lambda: torch.empty_like(query)),
@@ -1862,7 +1681,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
 
         fia_out = self._fused_attention.out
         options = {
-            **self._fia_visibility.live(
+            "atten_mask": self._fia_visibility.live(
                 query,
                 cast("torch.Tensor", prepared.device_kv_lengths),
                 prepared.kv_capacity,
@@ -1873,11 +1692,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             "block_table": state.block_table,
             "actual_seq_lengths": state.query,
             "actual_seq_lengths_kv": state.kv,
-            "num_heads": self.num_heads,
-            "num_key_value_heads": self.num_kv_heads,
             "scale": self.scale,
-            "input_layout": "BNSD",
-            "block_size": block_size,
             "softmax_lse_flag": False,
             "workspace": state.workspace,
             "out": [captured_output, state.lse],
@@ -1901,9 +1716,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
     ) -> torch.Tensor:
         num_tokens = q_3d.size(0)
         if metadata.block_table is not None:
-            block_size = k_cache.size(1)
-            k_flat = k_cache.view(k_cache.size(0), block_size, -1)
-            v_flat = v_cache.view(v_cache.size(0), block_size, -1)
             prepared = getattr(metadata, "prepared_attention_state", None)
             if (
                 self.sliding_window > 0
@@ -1946,13 +1758,13 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 query = q_3d.view(len(widths), widths[0], self.num_heads, self.head_dim)
                 query = query.transpose(1, 2).contiguous()
                 if update_kv_bound:
-                    output = self._bounded_paged_graph_attention(query, k_flat, v_flat, prepared)
+                    output = self._bounded_paged_graph_attention(query, k_cache, v_cache, prepared)
                     return output.transpose(1, 2).reshape(num_tokens, self.num_heads * self.head_dim)
                 output, _ = self._fused_attention(
                     query,
-                    k_flat,
-                    v_flat,
-                    **self._fia_visibility.live(
+                    k_cache,
+                    v_cache,
+                    atten_mask=self._fia_visibility.live(
                         query,
                         prepared.device_kv_lengths,
                         key_positions,
@@ -1962,20 +1774,15 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                     block_table=block_table,
                     actual_seq_lengths=widths,
                     actual_seq_lengths_kv=kv_lengths,
-                    num_heads=self.num_heads,
-                    num_key_value_heads=self.num_kv_heads,
                     scale=self.scale,
-                    input_layout="BNSD",
-                    block_size=block_size,
                     softmax_lse_flag=False,
                 )
                 return output.transpose(1, 2).reshape(num_tokens, self.num_heads * self.head_dim)
-            k_3d, v_3d = k_flat, v_flat
+            k_3d, v_3d = k_cache, v_cache
             block_table = self._block_table_i32
             kv_lengths = self._actual_seq_kv
         else:
             block_table = None
-            block_size = 0
             kv_lengths = None
 
         actual_seq = self._actual_seq_lens if self._actual_seq_lens is not None else [num_tokens]
@@ -1984,15 +1791,12 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             q_3d,
             k_3d,
             v_3d,
-            **self._fia_visibility.packed(causal=causal, sliding_window=self.sliding_window),
+            causal=causal,
+            sliding_window=self.sliding_window,
             block_table=block_table,
             actual_seq_lengths=actual_seq,
             actual_seq_lengths_kv=actual_seq if kv_lengths is None else kv_lengths,
-            num_heads=self.num_heads,
             scale=self.scale,
-            input_layout="TND",
-            num_key_value_heads=self.num_kv_heads,
-            block_size=block_size,
             softmax_lse_flag=False,
         )
         return output.reshape(num_tokens, self.num_heads * self.head_dim)
@@ -2055,14 +1859,10 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             q_real,
             kv_prefix_k,
             kv_prefix_v,
-            pse_shift=None,
-            **self._fia_visibility.packed(causal=True),
+            causal=True,
             actual_seq_lengths=cp_context.q_cu_seqlens,
             actual_seq_lengths_kv=cp_context.kv_cu_seqlens,
-            num_heads=self.num_heads,
             scale=self.scale,
-            input_layout="TND",
-            num_key_value_heads=self.num_kv_heads,
             softmax_lse_flag=False,
         )
         output = output.reshape(-1, self.num_heads * self.head_dim)
@@ -2086,10 +1886,6 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         metadata: AttentionMetadata,
     ) -> torch.Tensor:
         num_tokens = q_3d.size(0)
-        block_size = k_cache.size(1)
-        k_flat = k_cache.view(k_cache.size(0), block_size, -1)
-        v_flat = v_cache.view(v_cache.size(0), block_size, -1)
-
         prepared = getattr(metadata, "prepared_attention_state", None)
         if isinstance(prepared, _PreparedPagedAttention) and prepared.device_kv_lengths is not None:
             query_lengths = cast("list[int]", prepared.query_lengths)
@@ -2103,13 +1899,13 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             if shared_workspace and not getattr(metadata, "fixed_graph_kv_bound", False):
                 # FIA reads every captured KV position even when the mask
                 # hides it, so replay must refresh the Host upper bounds.
-                output = self._bounded_paged_graph_attention(query, k_flat, v_flat, prepared)
+                output = self._bounded_paged_graph_attention(query, k_cache, v_cache, prepared)
                 return output.transpose(1, 2).reshape(num_tokens, self.num_heads * self.head_dim)
             output, _ = self._fused_attention(
                 query,
-                k_flat,
-                v_flat,
-                **self._fia_visibility.live(
+                k_cache,
+                v_cache,
+                atten_mask=self._fia_visibility.live(
                     query,
                     prepared.device_kv_lengths,
                     prepared.kv_capacity,
@@ -2119,11 +1915,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 block_table=self._block_table_i32,
                 actual_seq_lengths=query_lengths,
                 actual_seq_lengths_kv=[prepared.kv_capacity] * num_requests,
-                num_heads=self.num_heads,
-                num_key_value_heads=self.num_kv_heads,
                 scale=self.scale,
-                input_layout="BNSD",
-                block_size=block_size,
                 softmax_lse_flag=False,
             )
             return output.transpose(1, 2).reshape(num_tokens, self.num_heads * self.head_dim)
@@ -2131,15 +1923,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         context = get_forward_context()
         graph_context = context.acl_graph
         state = self._paged_graph_state
-        options = {
-            **self._paged_decode_visibility(),
-            "num_heads": self.num_heads,
-            "scale": self.scale,
-            "input_layout": "TND",
-            "num_key_value_heads": self.num_kv_heads,
-            "block_size": block_size,
-            "softmax_lse_flag": False,
-        }
+        options = self._attention_options()
         if graph_context is not None or (context.execution_state is not None and state is not None):
             if state is None:
                 raise RuntimeError("ACL graph output buffer is not prepared")
@@ -2158,15 +1942,15 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 "out": [captured_output, state.lse],
             }
             if graph_context is None:
-                self._paged_fia.out(q_3d, k_flat, v_flat, **graph_options)
+                self._paged_fia.out(q_3d, k_cache, v_cache, **graph_options)
             else:
-                graph_context.capture_task(self._paged_fia.out, captured_query, k_flat, v_flat, **graph_options)
+                graph_context.capture_task(self._paged_fia.out, captured_query, k_cache, v_cache, **graph_options)
             return output.reshape(num_tokens, self.num_heads * self.head_dim)
 
-        output, _ = self._paged_fia(
+        output, _ = self._paged_fia.run(
             q_3d,
-            k_flat,
-            v_flat,
+            k_cache,
+            v_cache,
             actual_seq_lengths=self._actual_seq_q,
             actual_seq_lengths_kv=self._actual_seq_kv,
             block_table=self._block_table_i32,
@@ -2186,7 +1970,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             return None, None
         table = getattr(metadata, "shared_full_block_table", None)
         slots = getattr(metadata, "shared_full_slot_mapping", None)
-        if table is None and slots is None and getattr(metadata, "is_dummy", False):
+        if table is None and slots is None and len(metadata.q_cu_seq_lens_host_values) == 1:
             if logical_table is None:
                 raise ValueError("mirrored shared Full warmup requires a paged table shape")
             table = torch.full_like(logical_table, layout.full_read_padding_row, dtype=torch.int32)

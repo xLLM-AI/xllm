@@ -73,5 +73,4 @@ cc_binary(
     xxHash::xxhash
 )
 
-target_link_libraries(prefix_cache_benchmark PRIVATE brpc OpenSSL::SSL OpenSSL::Crypto)
-add_dependencies(prefix_cache_benchmark brpc-static)
+target_link_libraries(prefix_cache_benchmark PRIVATE unofficial::brpc::brpc)

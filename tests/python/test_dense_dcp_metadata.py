@@ -38,14 +38,8 @@ def _batch(num_tokens: int, capacity: int | None = None) -> InputBatch:
     batch = InputBatch.from_runtime(
         torch.arange(num_tokens, dtype=torch.int32),
         torch.zeros(num_tokens, dtype=torch.int32),
-        SimpleNamespace(
-            num_reqs=num_tokens,
-            num_tokens=num_tokens,
-            num_scheduled_tokens=[1] * num_tokens,
-            num_computed_tokens=[0] * num_tokens,
-            query_start_loc=list(range(num_tokens + 1)),
-            is_prefilling=[0] * num_tokens,
-        ),
+        [0] * num_tokens,
+        list(range(num_tokens + 1)),
     )
     if capacity is None:
         return batch
@@ -78,7 +72,6 @@ def _metadata(slots: list[int]) -> SimpleNamespace:
         is_prefill=False,
         is_chunked_prefill=False,
         is_mixed=False,
-        max_query_len=1,
     )
 
 
@@ -111,6 +104,9 @@ def test_eager_runner_exposes_upstream_slots_without_copying() -> None:
         ("local_slot_mapping", torch.tensor([0.0, 1.0]), TypeError),
         ("kv_split_size", 4, RuntimeError),
         ("kv_split_rank", 0, RuntimeError),
+        ("kv_seq_lens_host_values", None, RuntimeError),
+        ("kv_seq_lens_host_values", [5], RuntimeError),
+        ("kv_seq_lens_host_values", [-1, 5], RuntimeError),
     ],
 )
 def test_builder_rejects_invalid_upstream_metadata_before_updating(
@@ -174,7 +170,7 @@ def test_graph_update_preserves_addresses_and_updates_host_lengths_and_padding()
         expected += [0] * (4 - len(expected))
         assert persistent.local_kv_lengths is lengths
         assert lengths == expected
-        assert persistent.query_seq_ends == [1, 2, 3, 4]
+        assert persistent.q_cu_seq_lens == [0, 1, 2, 3, 4]
         assert persistent.empty_kv_shards is mask
         assert mask.flatten().tolist() == [length == 0 for length in expected]
         assert persistent.local_slot_mapping is slots
@@ -187,14 +183,6 @@ def test_eager_builder_aliases_int32_table_and_uses_upstream_host_values() -> No
     result = _builder().build(_batch(2), source)
     assert result.block_table is source.block_table
     assert result.local_kv_lengths == [1, 4]
-
-
-@pytest.mark.parametrize("host_values", [None, [], [5], [-1, 5]])
-def test_builder_rejects_missing_or_invalid_host_lengths(host_values: list[int] | None) -> None:
-    source = _metadata([0, 1])
-    source.kv_seq_lens_host_values = host_values
-    with pytest.raises(RuntimeError, match="host KV lengths|non-negative KV length"):
-        _builder().build(_batch(2), source)
 
 
 @pytest.mark.parametrize("field", ["is_prefill", "is_chunked_prefill"])
@@ -215,17 +203,11 @@ def test_dummy_graph_keeps_request_width(query_width: int) -> None:
     batch = InputBatch.from_runtime(
         tokens,
         tokens,
-        SimpleNamespace(
-            num_reqs=0,
-            num_tokens=query_width,
-            num_scheduled_tokens=[],
-            num_computed_tokens=[],
-            query_start_loc=[0],
-            is_prefilling=[],
-        ),
+        [],
+        [0],
     )
     metadata = _metadata([-1] * query_width)
-    metadata.max_query_len = query_width
+    metadata.q_cu_seq_lens_host_values = [0, query_width]
     metadata.block_table = metadata.block_table[:1]
     builder = _builder()
     padded_tokens = torch.zeros(2 * query_width, dtype=torch.int32)
@@ -234,5 +216,5 @@ def test_dummy_graph_keeps_request_width(query_width: int) -> None:
     )
     persistent = builder.allocate_persistent(padded_batch, metadata)
     builder.update_persistent(persistent, padded_batch, metadata)
-    assert persistent.query_seq_ends == [query_width, 2 * query_width]
+    assert persistent.q_cu_seq_lens == [0, query_width, 2 * query_width]
     assert persistent.local_kv_lengths == [0, 0]

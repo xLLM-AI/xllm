@@ -43,20 +43,15 @@ class MiniMaxH3VisualProcessorImpl final : public torch::nn::Module {
     CHECK_GT(canvas_multiple_, 0);
     const ModelArgs& model_args = context.get_model_args();
     clip_length_ = model_args.clip_length();
-    token_drop_ = model_args.token_drop();
     const int64_t temporal_ratio =
         dit::product_checked(model_args.temporal_downsample_factors());
     CHECK_GT(clip_length_, 0);
     latents_per_clip_ = (clip_length_ - 1) / temporal_ratio + 1;
     CHECK_GT(latents_per_clip_, 0);
     CHECK_LT(latents_per_clip_, clip_length_);
-    CHECK_GE(token_drop_, 0);
-    CHECK_LT(token_drop_, latents_per_clip_);
+    CHECK_GE(model_args.token_drop(), 0);
+    CHECK_LT(model_args.token_drop(), latents_per_clip_);
   }
-
-  // Latent frames one whole clip contributes; the pipeline's frame-span
-  // arithmetic shares this value.
-  int64_t latents_per_clip() const { return latents_per_clip_; }
 
   std::pair<int64_t, int64_t> resolve_reference_canvas(
       int64_t source_height,
@@ -93,22 +88,6 @@ class MiniMaxH3VisualProcessorImpl final : public torch::nn::Module {
             round_to_multiple(source_width * scale, canvas_multiple_)};
   }
 
-  int64_t normalized_video_frame_count(int64_t source_frames,
-                                       double source_fps,
-                                       double target_fps,
-                                       int64_t target_frames) const {
-    CHECK_GT(source_frames, 0);
-    CHECK_GT(source_fps, 0.0);
-    CHECK_GT(target_fps, 0.0);
-    CHECK_GT(target_frames, 0);
-    int64_t frames = source_frames;
-    if (source_fps != target_fps) {
-      frames = round_half_up(static_cast<double>(source_frames) * target_fps /
-                             source_fps);
-    }
-    return std::min(frames, target_frames);
-  }
-
   int64_t reference_video_encode_frames(int64_t normalized_frames) const {
     CHECK_GT(normalized_frames, 0);
     const int64_t snapped =
@@ -117,36 +96,6 @@ class MiniMaxH3VisualProcessorImpl final : public torch::nn::Module {
             clip_length_ +
         latents_per_clip_;
     return std::min(normalized_frames, snapped);
-  }
-
-  // Smallest multiple of the canvas multiple (VAE spatial ratio * patch)
-  // that is >= num_pixels; requests smaller than one multiple keep one.
-  int64_t align_canvas_pixels(int64_t num_pixels) const {
-    CHECK_GT(num_pixels, 0);
-    const int64_t multiple = canvas_multiple_;
-    return ((num_pixels - 1) / multiple + 1) * multiple;
-  }
-
-  // Smallest frame count >= num_frames that the causal video encoder can
-  // encode in whole clips (num_frames % clip_length == latents_per_clip).
-  int64_t align_target_frames(int64_t num_frames) const {
-    CHECK_GT(num_frames, 0);
-    const int64_t remainder = num_frames % clip_length_;
-    const int64_t increment =
-        (latents_per_clip_ - remainder + clip_length_) % clip_length_;
-    return num_frames + increment;
-  }
-
-  // Latent frame count the encoder produces for an aligned frame count:
-  // whole clips contribute latents_per_clip_ frames, the first clip drops
-  // the token_drop_ warm-up latents, and a single-frame clip keeps one frame.
-  int64_t encode_latent_frames(int64_t num_frames) const {
-    CHECK_GT(num_frames, 0);
-    if (num_frames == 1) {
-      return 1;
-    }
-    return (num_frames - latents_per_clip_) / clip_length_ * latents_per_clip_ +
-           (latents_per_clip_ - token_drop_);
   }
 
   torch::Tensor prepare_reference_image(torch::Tensor image,
@@ -168,8 +117,7 @@ class MiniMaxH3VisualProcessorImpl final : public torch::nn::Module {
                                         double target_fps,
                                         int64_t target_frames,
                                         int64_t target_height,
-                                        int64_t target_width,
-                                        bool keep_last_frame_if_empty = false) {
+                                        int64_t target_width) {
     CHECK_EQ(video.dim(), 4) << "MiniMax-H3 reference video must be [T,C,H,W]";
     CHECK_EQ(video.size(1), 3);
     CHECK_GT(video.size(0), 0);
@@ -183,12 +131,11 @@ class MiniMaxH3VisualProcessorImpl final : public torch::nn::Module {
       const double scale = target_fps / source_fps;
       const int64_t source_frames = video.size(0);
       const double frame_limit = static_cast<double>(target_frames);
+      // Keep one frame when the reference is shorter than a target frame.
       const int64_t final_slot = std::max<int64_t>(
-          keep_last_frame_if_empty ? 1 : 0,
+          1,
           round_half_up(std::min(static_cast<double>(source_frames) * scale,
                                  frame_limit)));
-      CHECK_GT(final_slot, 0)
-          << "MiniMax-H3 reference video is empty after FPS resampling";
       std::vector<int64_t> indices;
       indices.reserve(static_cast<size_t>(final_slot));
       for (int64_t frame = 0, start = 0; start < final_slot; ++frame) {
@@ -312,7 +259,6 @@ class MiniMaxH3VisualProcessorImpl final : public torch::nn::Module {
   int64_t canvas_multiple_;
   int64_t clip_length_ = 0;
   int64_t latents_per_clip_ = 0;
-  int64_t token_drop_ = 0;
 };
 TORCH_MODULE(MiniMaxH3VisualProcessor);
 

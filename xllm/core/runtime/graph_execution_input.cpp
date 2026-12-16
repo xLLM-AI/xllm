@@ -96,8 +96,10 @@ void fill_persistent_graph_cu_seq_lens(const ModelParams& params,
                                        int64_t padded_batch_size,
                                        torch::Tensor& q_cu_seq_lens,
                                        torch::Tensor& kv_cu_seq_lens) {
-  util::fill_query_start_loc(
-      params.attention.device.q_seq_lens, actual_batch_size, q_cu_seq_lens);
+  q_cu_seq_lens.narrow(/*dim=*/0, /*start=*/0, actual_batch_size + 1)
+      .copy_(params.attention.device.q_cu_seq_lens.narrow(
+                 /*dim=*/0, /*start=*/0, actual_batch_size + 1),
+             /*non_blocking=*/true);
   util::fill_query_start_loc(
       params.attention.device.kv_seq_lens, actual_batch_size, kv_cu_seq_lens);
   util::pad_query_start_loc(

@@ -16,7 +16,7 @@ cc_library(
     absl::random_random
     absl::strings
     glog::glog
+    unofficial::brpc::brpc
     proto::proto_rpc_service
     proto_xllm
 )
-target_link_libraries(managers PRIVATE brpc-static)

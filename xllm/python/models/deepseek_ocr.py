@@ -712,7 +712,6 @@ class DeepseekOCRAttention(nn.Module):
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
             head_dim=self.head_dim,
-            scale=self.head_dim**-0.5,
             sliding_window=cfg.sliding_window,
             layer_id=layer_id,
         )
@@ -804,7 +803,6 @@ class DeepseekMoE(nn.Module):
             self.w2,
             self.num_experts,
             0,
-            self.num_experts,
         )
         return routed + self.shared_experts(hidden)
 

@@ -76,6 +76,7 @@ class Options {
 
   // maximum encoder cache size in MB (0 disables encoder cache)
   PROPERTY(int64_t, max_encoder_cache_size) = 0;
+  int64_t encoder_cache_size_bytes(const ModelArgs& args) const;
 
   // maximum processor cache item count (default 256; 0 disables)
   PROPERTY(int64_t, max_processor_cache_items) = 256;

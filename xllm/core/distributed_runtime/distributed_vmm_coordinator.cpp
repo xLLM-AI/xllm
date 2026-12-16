@@ -109,15 +109,13 @@ void DistributedVmmCoordinator::prepare_kv_cache_pool(
     int64_t world_size,
     size_t worker_count,
     int64_t reserved_state_bytes,
-    bool is_multimodal) {
+    int64_t encoder_cache_reserved_bytes) {
   CHECK(reserved_state_bytes == 0 ||
         !LoadConfig::get_instance().enable_vmm_weights())
       << "Virtual weight memory does not support hybrid linear-state caches.";
   const KVCacheConfig& config = KVCacheConfig::get_instance();
   const auto& phy_pool = PhysicalPagePool::get_instance();
   if (!phy_pool.is_initialized()) {
-    const int64_t encoder_cache_reserved_bytes =
-        is_multimodal ? options.max_encoder_cache_size() * 1024 * 1024 : 0;
     CHECK_GT(init_physical_page_pools(config.max_memory_utilization(),
                                       config.max_cache_size(),
                                       encoder_cache_reserved_bytes,

@@ -116,7 +116,7 @@ cc_test(
     :distributed_vmm_coordinator
     GTest::gtest_main
     glog::glog
-    brpc
+    unofficial::brpc::brpc
 )
 
 if(USE_NPU)
@@ -151,10 +151,6 @@ if(USE_NPU)
                         hccl
                         c_sec
                         nnopbase)
-  target_link_options(worker_service_test PRIVATE
-    "-Wl,--whole-archive"
-    "${CMAKE_BINARY_DIR}/third_party/spdlog/libspdlog.a"
-    "-Wl,--no-whole-archive")
 endif()
 
 cc_test(
@@ -188,7 +184,7 @@ cc_test(
   DEPS
     :distributed_runtime
     GTest::gtest_main
-    brpc
+    unofficial::brpc::brpc
     glog::glog
 )
 
@@ -201,6 +197,6 @@ cc_test(
   DEPS
     :worker_memory_rpc
     GTest::gtest_main
-    brpc
+    unofficial::brpc::brpc
     glog::glog
 )

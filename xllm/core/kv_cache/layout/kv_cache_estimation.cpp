@@ -723,8 +723,7 @@ int64_t KVCacheEstimator::estimate_memory_budget(
   CHECK(!context.worker_memory.empty())
       << "KV cache estimation requires worker memory snapshots";
   const int64_t encoder_cache_reserved_bytes =
-      context.is_multimodal ? options.max_encoder_cache_size() * 1024 * 1024
-                            : 0;
+      options.encoder_cache_size_bytes(model_args_);
   int64_t cache_size_in_bytes = std::numeric_limits<int64_t>::max();
   for (size_t i = 0; i < context.worker_memory.size(); ++i) {
     const KVCacheMemorySnapshot& memory = context.worker_memory[i];
@@ -772,7 +771,8 @@ KVCacheCapacity KVCacheEstimator::estimate(
   estimate_options.block_size = options.block_size();
   estimate_options.kv_split_size =
       options.kv_split_size() > 0 ? options.kv_split_size() : options.cp_size();
-  estimate_options.world_size = context.world_size;
+  estimate_options.world_size =
+      options.effective_kv_cache_tp_size(context.world_size);
   estimate_options.max_seqs_per_batch =
       static_cast<int64_t>(options.max_seqs_per_batch());
   estimate_options.max_concurrent_requests = options.max_concurrent_requests();
@@ -796,12 +796,8 @@ KVCacheCapacity KVCacheEstimator::estimate(
   estimate_options.dp_size = options.dp_size();
   estimate_options.enable_dp_fair_token_budget =
       options.enable_dp_fair_token_budget();
-  if (!context.is_multimodal) {
-    estimate_options.world_size =
-        options.effective_kv_cache_tp_size(estimate_options.world_size);
-    estimate_options.layerwise_split_size =
-        cache_namespace == CacheNamespace::MAIN ? options.layerwise_split_size()
-                                                : 1;
+  if (cache_namespace == CacheNamespace::MAIN) {
+    estimate_options.layerwise_split_size = options.layerwise_split_size();
   }
 
   return estimate(std::move(estimate_options));

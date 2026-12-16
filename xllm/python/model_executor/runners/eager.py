@@ -51,39 +51,30 @@ class EagerRunner(BaseRunner):
     ) -> ModelExecutionOutput:
         cp_context = None
         is_mla = self.attention_backend.is_mla
-        is_dummy = bool(getattr(metadata, "is_dummy", False))
         use_cp_context = (
-            not is_dummy and self.cp_size > 1 and (metadata.is_prefill or (is_mla and metadata.is_chunked_prefill))
+            self.cp_size > 1
+            and len(metadata.q_cu_seq_lens_host_values) > 1
+            and (metadata.is_prefill or (is_mla and metadata.is_chunked_prefill))
         )
         if use_cp_context and is_mla and metadata.is_mixed:
             raise NotImplementedError("Python Context-Parallel does not support mixed batches")
         if use_cp_context:
-            seq_lens = cp_host_seq_lens(
-                metadata,
-                include_prefix=is_mla,
-            )
-            if seq_lens is None:
-                if is_mla:
-                    raise RuntimeError("Python Context-Parallel requires host query and KV sequence lengths")
-            else:
-                q_seq_lens, kv_seq_lens = seq_lens
-                packed_rows = sum(q_seq_lens)
-                if input_ids.ndim != 1 or input_ids.numel() != packed_rows:
-                    raise ValueError("CP packed input_ids must contain one token per host query row")
-                if positions.ndim != 1 or positions.numel() != packed_rows:
-                    raise ValueError("CP packed positions must contain one position per host query row")
-                if input_embedding is not None and (
-                    input_embedding.ndim == 0 or input_embedding.shape[0] != packed_rows
-                ):
-                    raise ValueError("CP packed input_embedding must contain one embedding per host query row")
-                if self.attention_backend.uses_executor_cp_context:
-                    cp_context = build_cp_context(
-                        q_seq_lens,
-                        kv_seq_lens,
-                        self.cp_size,
-                        self.cp_rank,
-                        self.device,
-                    )
+            q_seq_lens, kv_seq_lens = cp_host_seq_lens(metadata, include_prefix=is_mla)
+            packed_rows = metadata.q_cu_seq_lens_host_values[-1]
+            if input_ids.ndim != 1 or input_ids.numel() != packed_rows:
+                raise ValueError("CP packed input_ids must contain one token per host query row")
+            if positions.ndim != 1 or positions.numel() != packed_rows:
+                raise ValueError("CP packed positions must contain one position per host query row")
+            if input_embedding is not None and (input_embedding.ndim == 0 or input_embedding.shape[0] != packed_rows):
+                raise ValueError("CP packed input_embedding must contain one embedding per host query row")
+            if self.attention_backend.uses_executor_cp_context:
+                cp_context = build_cp_context(
+                    q_seq_lens,
+                    kv_seq_lens,
+                    self.cp_size,
+                    self.cp_rank,
+                    self.device,
+                )
 
         # Admission and context construction must finish before prepare(). A
         # sharded MLA backend enters CP collectives during prepare, so rejecting

@@ -72,6 +72,7 @@ def initialize_runtime() -> None:
 
         from xllm_kernel.ops.attention.gdn.mega import has_mega_gdn_mtp_decode_varlen
         from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2
+        from xllm_kernel.ops.attention.msa import has_minimax_m3_sparse_attention
         from xllm_kernel.ops.collectives import HCCL_OPERATIONS, has_matmul_reduce_scatter
         from xllm_kernel.ops.gemm import has_grouped_matmul_out
         from xllm_kernel.ops.moe import (
@@ -165,6 +166,7 @@ def initialize_runtime() -> None:
                     if find_spec("tilelang") is not None
                     else ()
                 ),
+                *(("minimax_m3_sparse_attention",) if has_minimax_m3_sparse_attention() else ()),
                 "fused_attention",
             ),
         )

@@ -223,7 +223,7 @@ class Batch final {
     m.kv_seq_lens = lens.to(device);
     m.block_table = table.to(device);
     m.slot_mapping = slots.to(device);
-    m.set_query_lengths(/*lengths=*/{1});
+    m.q_cu_seq_lens_host_ = {0, 1};
     m.max_seq_len = history_ + width_;
     m.total_kv_len = lens.sum().item<int32_t>();
     m.compute_dtype = "bfloat16";

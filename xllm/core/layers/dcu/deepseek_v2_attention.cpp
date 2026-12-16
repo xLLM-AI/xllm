@@ -24,6 +24,7 @@ limitations under the License.
 #include <tuple>
 #include <vector>
 
+#include "core/framework/model/seq_lens.h"
 #include "kernels/dcu/dcu_ops_api.h"
 #include "kernels/dcu/flash_mla_adapter.h"
 #include "layers/common/rotary_embedding.h"
@@ -220,6 +221,8 @@ torch::Tensor DeepseekV2AttentionImpl::prefill_mha(
     const torch::Tensor& c_kv_normed,
     const torch::Tensor& k_pe,
     const AttentionMetadata& attn_metadata) {
+  const int64_t max_query_len =
+      util::max_query_len(attn_metadata.q_cu_seq_lens_host_);
   torch::Tensor kv =
       kv_b_proj_->forward(c_kv_normed)
           .view({-1, tp_heads_, qk_nope_head_dim_ + v_head_dim_});
@@ -242,8 +245,8 @@ torch::Tensor DeepseekV2AttentionImpl::prefill_mha(
       value,
       cu_seqlens,
       cu_seqlens,
-      /*max_seqlen_q=*/attn_metadata.max_query_len(),
-      /*max_seqlen_k=*/attn_metadata.max_query_len(),
+      /*max_seqlen_q=*/max_query_len,
+      /*max_seqlen_k=*/max_query_len,
       /*softmax_scale=*/softmax_scale_,
       attn_metadata.is_causal);
 
@@ -292,7 +295,7 @@ torch::Tensor DeepseekV2AttentionImpl::prefill_mha_with_full_context(
       value,
       q_cu_seqlens,
       kv_cu_seqlens,
-      /*max_seqlen_q=*/attn_metadata.max_query_len(),
+      /*max_seqlen_q=*/util::max_query_len(attn_metadata.q_cu_seq_lens_host_),
       /*max_seqlen_k=*/attn_metadata.max_seq_len,
       /*softmax_scale=*/softmax_scale_,
       attn_metadata.is_causal);
@@ -307,9 +310,11 @@ torch::Tensor DeepseekV2AttentionImpl::forward(
     const torch::Tensor& hidden_states,
     const AttentionMetadata& attn_metadata,
     KVCache& kv_cache) {
+  const int64_t max_query_len =
+      util::max_query_len(attn_metadata.q_cu_seq_lens_host_);
   const bool use_prefill_attention = attn_metadata.is_prefill() ||
                                      attn_metadata.is_chunked_prefill() ||
-                                     attn_metadata.max_query_len() > 1;
+                                     max_query_len > 1;
   CHECK_EQ(positions.numel(), hidden_states.size(0))
       << "DCU DeepSeek-V2 position/token mismatch, positions: "
       << positions.sizes() << ", hidden_states: " << hidden_states.sizes()
@@ -321,13 +326,12 @@ torch::Tensor DeepseekV2AttentionImpl::forward(
   const torch::Tensor k_cache = kv_cache.get_k_cache();
   bool has_context = false;
   if (use_prefill_attention) {
-    CHECK(attn_metadata.q_cu_seq_lens.defined())
-        << "DeepSeek MHA prefill requires q_cu_seq_lens.";
     CHECK(attn_metadata.kv_cu_seq_lens.defined())
         << "DeepSeek MHA prefill requires kv_cu_seq_lens.";
-    has_context =
-        attn_metadata.is_chunked_prefill() ||
-        attn_metadata.q_seq_lens_vec() != attn_metadata.kv_seq_lens_vec;
+    has_context = attn_metadata.is_chunked_prefill() ||
+                  !std::ranges::equal(
+                      util::q_seq_lens_view(attn_metadata.q_cu_seq_lens_host_),
+                      attn_metadata.kv_seq_lens_vec);
     if (has_context) {
       CHECK_GT(attn_metadata.total_kv_len, 0)
           << "DeepSeek context prefill requires total KV length.";
@@ -335,7 +339,7 @@ torch::Tensor DeepseekV2AttentionImpl::forward(
           << "DeepSeek context prefill requires block_table.";
       CHECK(attn_metadata.slot_mapping.defined())
           << "DeepSeek context prefill requires slot_mapping.";
-      CHECK_GE(attn_metadata.max_seq_len, attn_metadata.max_query_len())
+      CHECK_GE(attn_metadata.max_seq_len, max_query_len)
           << "context prefill expects max_seq_len >= max_query_len.";
       CHECK_GT(attn_metadata.block_table.size(/*dim=*/0), 0)
           << "DeepSeek context prefill batch size must be > 0.";
@@ -358,7 +362,7 @@ torch::Tensor DeepseekV2AttentionImpl::forward(
   rotary_emb_->forward(k_pe_3d,
                        positions,
                        attn_metadata.q_cu_seq_lens,
-                       attn_metadata.max_query_len(),
+                       max_query_len,
                        /*is_prompt=*/use_prefill_attention);
   k_pe = k_pe_3d.squeeze(1).contiguous();
   torch::Tensor latent_normed = torch::cat({c_kv_normed, k_pe}, /*dim=*/-1);
@@ -376,7 +380,7 @@ torch::Tensor DeepseekV2AttentionImpl::forward(
   rotary_emb_->forward(q_pe,
                        positions,
                        attn_metadata.q_cu_seq_lens,
-                       attn_metadata.max_query_len(),
+                       max_query_len,
                        /*is_prompt=*/use_prefill_attention);
 
   if (use_prefill_attention) {

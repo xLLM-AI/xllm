@@ -356,15 +356,6 @@ cmake -S . -B build
 cmake --build build --target xllm_master_serving --parallel 8
 ```
 
-!!! warning "可能的错误"
-    这里能会遇到关于`boost-locale`和`boost-interprocess`的安装错误：`vcpkg-src/packages/boost-locale_x64-linux/include: No such     file or directory`,`/vcpkg-src/packages/boost-interprocess_x64-linux/include: No such file or directory`
-    我们使用`vcpkg`重新安装这些包:
-    ```bash
-    /path/to/vcpkg remove boost-locale boost-interprocess
-    /path/to/vcpkg install boost-locale:x64-linux
-    /path/to/vcpkg install boost-interprocess:x64-linux
-    ```
-
 ### PD分离运行
 
 启动etcd:

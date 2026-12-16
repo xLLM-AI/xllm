@@ -135,8 +135,7 @@ template <typename Attention>
 bool add_attention_to_plan(const Attention& source,
                            Attention& target,
                            ForwardInputBufferPlan& plan) {
-  return plan.add(source.device.q_seq_lens, target.device.q_seq_lens) &&
-         plan.add(source.device.kv_seq_lens, target.device.kv_seq_lens) &&
+  return plan.add(source.device.kv_seq_lens, target.device.kv_seq_lens) &&
          plan.add(source.device.q_cu_seq_lens, target.device.q_cu_seq_lens) &&
          plan.add(source.device.new_cache_slots,
                   target.device.new_cache_slots) &&
@@ -202,11 +201,10 @@ bool materialize_contiguous_input(const ForwardInput& source,
                                   const torch::Device& device,
                                   ForwardInput& target) {
   const auto& source_params = source.input_params;
-  if (source.has_multimodal()) {
-    if (source_params.multimodal->mm_data.valid() ||
-        !source_params.multimodal->deep_stacks.empty()) {
-      return false;
-    }
+  if (source_params.has_multimodal_input() ||
+      (source_params.multimodal &&
+       !source_params.multimodal->deep_stacks.empty())) {
+    return false;
   }
   set_host_views(source, target);
   if ((source.token_ids.defined() && !target.token_ids_host.defined()) ||
@@ -265,12 +263,12 @@ bool materialize_contiguous_input(const ForwardInput& source,
 ForwardInput prepare_forward_input(const ForwardInput& source,
                                    const torch::Device& device,
                                    torch::ScalarType dtype) {
-  const bool is_vlm = source.has_multimodal();
+  const bool use_vlm_transport = source.uses_vlm_transport();
   if (source.runtime.input_host_buffer_has_layout) {
     ForwardInput target;
     if (detail::unpack_from_input_host_buffer(source, target, device, dtype)) {
       if (target.runtime.device_tensors_ready) {
-        if (is_vlm) {
+        if (use_vlm_transport) {
           target.runtime.input_host_buffer_has_layout = false;
         }
         return target;
@@ -298,7 +296,7 @@ ForwardInput prepare_forward_input(const ForwardInput& source,
   copy_forward_metadata(source, target);
   target.runtime.input_host_buffer = source.runtime.input_host_buffer;
   target.runtime.device_input_buffer = source.runtime.device_input_buffer;
-  if (!is_vlm) {
+  if (!use_vlm_transport) {
     target.runtime.input_host_buffer_has_layout =
         source.runtime.input_host_buffer_has_layout;
   }
@@ -341,7 +339,7 @@ ForwardInput ForwardInput::to(const torch::Device& device,
                               torch::ScalarType dtype) const {
   if (runtime.device_tensors_ready) {
     ForwardInput target = clone();
-    if (has_multimodal()) {
+    if (uses_vlm_transport()) {
       target.runtime.input_host_buffer_has_layout = false;
     }
     return target;
@@ -351,14 +349,14 @@ ForwardInput ForwardInput::to(const torch::Device& device,
 
 ForwardInput make_llm_draft_input(const ForwardInput& target,
                                   bool shared_full_cache) {
-  CHECK(!target.has_multimodal() ||
+  CHECK(!target.uses_vlm_transport() ||
         !target.runtime.input_host_buffer_has_layout ||
         target.runtime.device_tensors_ready)
       << "Cannot create an LLM draft input from an unmaterialized packed VLM "
          "input.";
   ForwardInput draft = target.clone();
   draft.input_params.multimodal.reset();
-  if (target.has_multimodal()) {
+  if (target.uses_vlm_transport()) {
     draft.input_params.embedding.linear_state_slot_rows.clear();
     draft.input_params.embedding.full_block_slot_rows.clear();
     draft.input_params.embedding.full_block_lease_epochs.clear();

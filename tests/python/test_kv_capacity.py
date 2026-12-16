@@ -23,33 +23,6 @@ import pytest
     ("max_pages", "expected"),
     [
         (1, (1,)),
-        (17, (17,)),
-        (32, (32,)),
-        (65, (65, 64, 32)),
-        (2048, (2048, 1024, 512, 256, 128, 64, 32)),
-    ],
-)
-def test_request_kv_warmup_covers_full_context_largest_first(max_pages: int, expected: tuple[int, ...]) -> None:
-    from xllm.python.model_executor.runners.kv_capacity import request_decode_kv_capacity_buckets
-
-    assert request_decode_kv_capacity_buckets(128, max_pages, 7, 1) == expected
-
-
-@pytest.mark.parametrize(
-    ("page_size", "max_pages", "width"),
-    [(0, 64, 7), (128, 0, 7), (128, 64, 0), (True, 64, 7)],
-)
-def test_request_kv_warmup_rejects_invalid_geometry(page_size: int, max_pages: int, width: int) -> None:
-    from xllm.python.model_executor.runners.kv_capacity import request_decode_kv_capacity_buckets
-
-    with pytest.raises(ValueError):
-        request_decode_kv_capacity_buckets(page_size, max_pages, width, 1)
-
-
-@pytest.mark.parametrize(
-    ("max_pages", "expected"),
-    [
-        (1, (1,)),
         (4, (4,)),
         (5, (5,)),
         (8, (4, 8)),

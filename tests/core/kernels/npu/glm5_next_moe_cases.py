@@ -184,7 +184,6 @@ def _run_shard(case: dict[str, torch.Tensor], start: int) -> torch.Tensor:
         case["s2"][start : start + 2],
         num_total_experts=4,
         start_expert_id=start,
-        num_experts_per_rank=2,
         swiglu_limit=_LIMIT,
     )
 
