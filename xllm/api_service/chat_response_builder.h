@@ -28,6 +28,7 @@ limitations under the License.
 #include "api_service/stream_output_parser.h"
 #include "api_service/tool_call_response.h"
 #include "chat.pb.h"
+#include "core/framework/chat_template/thinking_mode_resolver.h"
 #include "core/framework/request/request_output.h"
 #include "function_call/function_call_parser.h"
 
@@ -200,30 +201,7 @@ bool process_tool_call_stream(proto::ChatResponse& response,
 inline bool get_enable_thinking_from_request(
     const nlohmann::json& chat_template_kwargs,
     const std::string& reasoning_parser_format) {
-  // Default to true if reasoning_parser is configured
-  // This matches chat template defaults for models like glm47 that enable
-  // thinking by default
-  bool default_value = !reasoning_parser_format.empty();
-
-  if (chat_template_kwargs.empty()) {
-    return default_value;
-  }
-
-  // Check for explicit enable_thinking or thinking setting
-  // qwen3 and glm45/glm47 use enable_thinking and deepseek-v3 uses thinking
-  if (chat_template_kwargs.contains("enable_thinking") ||
-      chat_template_kwargs.contains("thinking")) {
-    auto get_bool_val = [&](const char* key) {
-      auto it = chat_template_kwargs.find(key);
-      if (it != chat_template_kwargs.end() && it->is_boolean()) {
-        return it->get<bool>();
-      }
-      return false;
-    };
-    return get_bool_val("enable_thinking") || get_bool_val("thinking");
-  }
-
-  return default_value;
+  return thinking_enabled(chat_template_kwargs, reasoning_parser_format);
 }
 
 // Emit each constructed protobuf frame without retaining a connection or a
@@ -442,7 +420,8 @@ inline void build_chat_result(proto::ChatResponse& response,
     }
 
     // handle tool call output
-    if (!tools.empty() && !tool_call_parser_format.empty() &&
+    if (api_service::should_run_tool_call_parser(tools,
+                                                 tool_call_parser_format) &&
         !cur_text.empty()) {
       auto* arena = response.GetArena();
       auto result =

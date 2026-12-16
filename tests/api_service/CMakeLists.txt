@@ -42,7 +42,9 @@ cc_test(
   CPU_ONLY
   SRCS
     chat_json_parser_test.cpp
+    kimi_k3_output_protocol_test.cpp
   DEPS
+    :kimi_k3_cpp_template
     api_service
     GTest::gtest_main
     nlohmann_json::nlohmann_json
