@@ -70,7 +70,7 @@ def vlm() -> KimiK3ForConditionalGeneration:
             "text_hidden_size": 8,
         },
     }
-    model = KimiK3ForConditionalGeneration(config, _TextModel(config))
+    model = KimiK3ForConditionalGeneration(config, {}, torch.device("cpu"), language_model=_TextModel(config))
     for parameter in model.parameters():
         nn.init.uniform_(parameter, -0.1, 0.1)
     return model
@@ -90,7 +90,7 @@ def test_vlm_exposes_text_model_to_executor(vlm: KimiK3ForConditionalGeneration)
 def test_vlm_text_only_keeps_token_embeddings(vlm: KimiK3ForConditionalGeneration) -> None:
     tokens = torch.tensor([1, 2, 3])
     torch.testing.assert_close(
-        vlm.get_input_embeddings(tokens),
+        vlm.get_input_embeddings(tokens).input_embedding,
         vlm.language_model.get_input_embeddings(tokens),
     )
 
@@ -103,7 +103,7 @@ def test_vlm_encode_and_merge_preserves_text_rows(vlm: KimiK3ForConditionalGener
     tokens = torch.tensor([1, 2, 3, 4])
     text = vlm.language_model.get_input_embeddings(tokens)
     mask = torch.tensor([False, True, False, False])
-    merged = vlm.get_input_embeddings(tokens, encoded, image_mask=mask)
+    merged = vlm._merge_embeddings(tokens, encoded, image_mask=mask)
     torch.testing.assert_close(merged[mask], encoded)
     torch.testing.assert_close(merged[~mask], text[~mask])
 
@@ -117,7 +117,7 @@ def test_chunk_mask_places_identical_media_pad_tokens_independently(
     image = torch.randn(1, 8)
     mask = torch.tensor([False, True, False])
     text = vlm.language_model.get_input_embeddings(tokens)
-    merged = vlm.get_input_embeddings(tokens, image, image_mask=mask)
+    merged = vlm._merge_embeddings(tokens, image, image_mask=mask)
     torch.testing.assert_close(merged[1], image[0])
     torch.testing.assert_close(merged[[0, 2]], text[[0, 2]])
 
@@ -140,21 +140,20 @@ def test_vlm_rejects_inconsistent_embeddings(
     message: str,
 ) -> None:
     with pytest.raises(ValueError, match=message):
-        vlm.get_input_embeddings(torch.tensor([1, 2]), embeds, image_mask=mask)
+        vlm._merge_embeddings(torch.tensor([1, 2]), embeds, image_mask=mask)
 
 
 def test_vlm_dispatches_weights_to_vision_and_text(vlm: KimiK3ForConditionalGeneration) -> None:
     state_dicts = [object()]
     vlm.vision_model.load_weights = MagicMock(return_value={"vision.weight"})
-    assert vlm.load_weights(state_dicts, 0, 1) == {"vision.weight", "text.weight"}
+    assert vlm.load_weights(state_dicts) == {"vision.weight", "text.weight"}
     vlm.vision_model.load_weights.assert_called_once_with(state_dicts, 0, 1)
     assert vlm.language_model.loaded == (state_dicts, 0, 1)
 
 
 @pytest.mark.parametrize("name", ["kimi_k3", "KimiK3ForConditionalGeneration"])
-def test_incomplete_vlm_is_not_registered_as_a_service(name: str) -> None:
-    with pytest.raises(KeyError, match="not registered"):
-        registry.get_model_class(name)
+def test_vlm_service_registry_resolves_config_only_factory(name: str) -> None:
+    assert registry.get_model_class(name) is KimiK3ForConditionalGeneration
 
 
 @pytest.mark.parametrize("include_image", [False, True])
@@ -167,7 +166,7 @@ def test_vlm_merges_video_and_image_by_independent_masks(
     image_mask = torch.tensor([False, True, False, False, False]) if include_image else None
     video = torch.randn(2, 8)
     video_mask = torch.tensor([False, False, True, True, False])
-    actual = vlm.get_input_embeddings(tokens, image, video, image_mask=image_mask, video_mask=video_mask)
+    actual = vlm._merge_embeddings(tokens, image, video, image_mask=image_mask, video_mask=video_mask)
     torch.testing.assert_close(actual[video_mask], video)
     if include_image:
         torch.testing.assert_close(actual[image_mask], image)
@@ -177,7 +176,7 @@ def test_vlm_merges_video_and_image_by_independent_masks(
 
 def test_vlm_requires_video_embedding_and_mask_together(vlm: KimiK3ForConditionalGeneration) -> None:
     with pytest.raises(ValueError, match="video embeddings require a scheduled mask"):
-        vlm.get_input_embeddings(torch.tensor([1, 2]), None, torch.ones(1, 8))
+        vlm._merge_embeddings(torch.tensor([1, 2]), None, torch.ones(1, 8))
 
 
 def test_vlm_rejects_overlapping_image_and_video_masks_without_writing(vlm: KimiK3ForConditionalGeneration) -> None:
@@ -186,7 +185,7 @@ def test_vlm_rejects_overlapping_image_and_video_masks_without_writing(vlm: Kimi
     vlm.language_model.get_input_embeddings = MagicMock(return_value=original)
     saved = original.clone()
     with pytest.raises(ValueError, match="must not overlap"):
-        vlm.get_input_embeddings(
+        vlm._merge_embeddings(
             tokens,
             torch.ones(1, 8),
             torch.zeros(1, 8),
@@ -214,7 +213,7 @@ def test_item_masks_preserve_video_before_image_order(vlm: KimiK3ForConditionalG
     image = torch.full((1, 8), 14.0)
     video = torch.full((1, 8), 27.0)
     text = vlm.language_model.get_input_embeddings(tokens)
-    merged = vlm.get_input_embeddings(
+    merged = vlm._merge_embeddings(
         tokens,
         image,
         video,
@@ -229,16 +228,18 @@ def test_item_masks_preserve_video_before_image_order(vlm: KimiK3ForConditionalG
 def test_empty_chunk_mask_needs_no_encoder_rows(vlm: KimiK3ForConditionalGeneration) -> None:
     tokens = torch.tensor([3, 3])
     expected = vlm.language_model.get_input_embeddings(tokens)
-    actual = vlm.get_input_embeddings(tokens, image_mask=torch.zeros(2, dtype=torch.bool))
+    actual = vlm._merge_embeddings(tokens, image_mask=torch.zeros(2, dtype=torch.bool))
     torch.testing.assert_close(actual, expected)
 
 
 def test_merge_returns_explicit_embeddings_without_retaining_them(vlm: KimiK3ForConditionalGeneration) -> None:
     tokens = torch.tensor([1, 2])
     image = torch.ones(1, 8)
-    merged = vlm.get_input_embeddings(tokens, image, image_mask=torch.tensor([False, True]))
+    merged = vlm._merge_embeddings(tokens, image, image_mask=torch.tensor([False, True]))
     assert isinstance(vlm, SupportsMultimodal)
     torch.testing.assert_close(merged[1], image[0])
     assert not hasattr(vlm.model, "_inputs_embeds")
     # A following text/decode step cannot reuse a previous media embedding.
-    torch.testing.assert_close(vlm.get_input_embeddings(tokens), vlm.language_model.get_input_embeddings(tokens))
+    torch.testing.assert_close(
+        vlm.get_input_embeddings(tokens).input_embedding, vlm.language_model.get_input_embeddings(tokens)
+    )

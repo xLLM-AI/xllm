@@ -23,6 +23,7 @@ limitations under the License.
 #include "core/framework/chat_template/glm53_chat_template.h"
 #include "core/framework/model/model_type.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
+#include "framework/chat_template/kimi_k3_cpp_template.h"
 
 namespace xllm {
 namespace {
@@ -40,6 +41,9 @@ bool is_glm53_template(std::string_view source) {
 std::unique_ptr<ChatTemplate> ChatTemplateFactory::create_native(
     const TokenizerArgs& tokenizer_args,
     const std::string& model_type) {
+  if (model_type == "kimi_k3") {
+    return std::make_unique<KimiK3CppTemplate>(tokenizer_args);
+  }
   const bool flash = is_glm5_next_target_model_type(model_type);
   if (flash || (model_type == "glm_moe_dsa" &&
                 is_glm53_template(tokenizer_args.chat_template()))) {

@@ -234,8 +234,8 @@ class ModelExecutor:
             raise ValueError("Python model does not contain an Attention layer")
 
         # GLM-Next mixes DSA (MLA) and KDA (linear-attention) layers with
-        # different head dimensions. Only DSA layers use the paged backend.
-        first_attention = next((layer for layer in attention_layers if layer.uses_kpool), None)
+        # different head dimensions. Only paged layers share the backend.
+        first_attention = next((layer for layer in attention_layers if layer.uses_kpool or getattr(layer, "attention_kind", None) == "mla"), None)
         if first_attention is None:
             first_attention = attention_layers[0]
             config_key = attrgetter("num_heads", "num_kv_heads", "head_dim", "scale", "sliding_window", "causal")

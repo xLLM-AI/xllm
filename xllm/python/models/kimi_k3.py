@@ -16,11 +16,13 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import torch
 
-from xllm.python.models.base import PyModelBase
+from xllm.python.models.base import MultimodalEmbeddings, PyModelBase
 from xllm.python.models.kimi_k3_vit import KimiK3VisionModel
 from xllm.python.models.multimodal import (
     EncoderOutputs,
@@ -38,14 +40,33 @@ class KimiK3ForConditionalGeneration(PyModelBase):
     the scheduler's item masks rather than token-ID matching. The mainline
     multimodal executor owns encoding, caching and chunk slicing, and passes
     MultimodalInputs to the text runner.
-    The following text integration supplies the config-only registry factory;
-    this component remains unregistered while the branches are split.
     """
 
+    accepts_visual_masks = True
     cache_multimodal_embeddings: bool = True
 
-    def __init__(self, config: dict[str, Any], language_model: PyModelBase) -> None:
+    def __init__(
+        self,
+        config: dict[str, Any],
+        parallel_config: dict[str, Any],
+        device: torch.device,
+        *,
+        language_model: PyModelBase | None = None,
+    ) -> None:
         super().__init__()
+        config = {**config, **parallel_config, "device": device}
+        self.tp_rank = parallel_config.get("tp_rank", 0)
+        self.tp_size = parallel_config.get("tp_size", 1)
+        if language_model is None:
+            from xllm.python.models.kimi_k3_text import KimiK3ForCausalLM
+
+            # C++ publishes flat runtime/topology fields. Keep checkpoint-only
+            # nested configuration within this model's config-only factory.
+            model_path = config.get("model_path")
+            if model_path is not None:
+                with (Path(model_path) / "config.json").open() as source:
+                    config = {**json.load(source), **config}
+            language_model = KimiK3ForCausalLM(config)
         self.vision_model = KimiK3VisionModel(config)
         self.language_model = language_model
 
@@ -94,7 +115,7 @@ class KimiK3ForConditionalGeneration(PyModelBase):
     def prepare_multimodal_inputs(self, input_ids: torch.Tensor, data: MultimodalData) -> MultimodalInputs:
         """Use the mainline executor's already sliced media embeddings/masks."""
         return MultimodalInputs(
-            self.get_input_embeddings(
+            self._merge_embeddings(
                 input_ids,
                 data.get("image|embedding"),
                 data.get("video|embedding"),
@@ -104,6 +125,24 @@ class KimiK3ForConditionalGeneration(PyModelBase):
         )
 
     def get_input_embeddings(
+        self,
+        input_ids: torch.Tensor,
+        image_embeds: torch.Tensor | None = None,
+        video_embeds: torch.Tensor | None = None,
+        *,
+        image_mask: torch.Tensor | None = None,
+        video_mask: torch.Tensor | None = None,
+    ) -> MultimodalEmbeddings:
+        return MultimodalEmbeddings(
+            self._merge_embeddings(input_ids, image_embeds, video_embeds, image_mask=image_mask, video_mask=video_mask)
+        )
+
+    def forward(
+        self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        return self.language_model(input_ids, positions, input_embedding)
+
+    def _merge_embeddings(
         self,
         input_ids: torch.Tensor,
         image_embeds: torch.Tensor | None = None,
@@ -135,7 +174,8 @@ class KimiK3ForConditionalGeneration(PyModelBase):
             raise ValueError("Kimi K3 image and video masks must not overlap")
         return merge_multimodal_embeddings(inputs_embeds, data)
 
-    def load_weights(self, state_dicts: list[Any], tp_rank: int, tp_size: int) -> set[str]:
+    def load_weights(self, state_dicts: list[Any]) -> set[str]:
+        tp_rank, tp_size = self.tp_rank, self.tp_size
         loaded = self.vision_model.load_weights(state_dicts, tp_rank, tp_size)
         loaded.update(self.language_model.load_weights(state_dicts, tp_rank, tp_size))
         return loaded

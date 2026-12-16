@@ -11,7 +11,6 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
-==============================================================================*/
 
 #pragma once
 
@@ -21,6 +20,7 @@ limitations under the License.
 #include "llm/deepseek_v4_mtp.h"        // IWYU pragma: keep
 #include "llm/glm5_dspark.h"            // IWYU pragma: keep
 #include "llm/glm5_next.h"              // IWYU pragma: keep
+#include "llm/kimi_k3.h"
 #include "llm/minimax_m3.h"             // IWYU pragma: keep
 #include "llm/minimax_m3_dspark.h"      // IWYU pragma: keep
 #include "llm/qwen3.h"                  // IWYU pragma: keep
@@ -32,6 +32,7 @@ limitations under the License.
 #include "vlm/deepseek_ocr.h"           // IWYU pragma: keep
 #include "vlm/glm5_next_vlm.h"          // IWYU pragma: keep
 #include "vlm/qwen2_5_vl.h"             // IWYU pragma: keep
+#include "vlm/kimi_k3_vlm.h"
 #include "vlm/qwen3_5.h"                // IWYU pragma: keep
 #include "vlm/qwen3_vl.h"               // IWYU pragma: keep
 
