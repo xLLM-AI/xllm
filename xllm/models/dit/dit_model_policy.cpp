@@ -42,6 +42,12 @@ namespace xllm {
 
 namespace {
 
+constexpr int64_t kFluxLatentChannels = 16;
+// An 8x VAE downsample times diffusers' 2x2 patch.
+constexpr int64_t kFluxLatentUnit = 16;
+constexpr int64_t kFluxTextWidth = 4096;
+constexpr int64_t kFluxPooledWidth = 768;
+
 // Every Python DiT pipeline runs one request at a time without graph capture.
 void require_eager_single_request(const char* pipeline) {
   CHECK(!ExecutionConfig::get_instance().enable_graph() &&
@@ -111,6 +117,19 @@ void validate_minimax_h3(const DiTModelContext& context) {
         (parallel.sp_size() == 1 || parallel.dit_sp_group_ != nullptr) &&
         parallel.dit_vae_group_ != nullptr)
       << "Python MiniMax-H3 requires the configured TP, SP and VAE groups";
+}
+
+void validate_flux(const DiTModelContext& context) {
+  const DiTConfig& config = DiTConfig::get_instance();
+  CHECK(!config.dit_laser_attention_enabled())
+      << "Python FLUX.1 requires dit_laser_attention_enabled=false";
+  CHECK(!config.dit_sparse_attention_enabled())
+      << "Python FLUX.1 requires dense attention";
+  require_eager_single_request("Python FLUX.1");
+  CHECK_EQ(context.get_parallel_args().world_size(), 1)
+      << "Python FLUX.1 runs on one rank until its transformer is sharded";
+  CHECK(context.get_quant_args("transformer").quant_method().empty())
+      << "Python FLUX.1 requires dense floating point weights";
 }
 
 const char* validate_wan_i2v_request(const DiTRequestParams& params) {
@@ -281,6 +300,58 @@ const char* validate_minimax_h3_request(const DiTRequestParams& params) {
              : validate_minimax_h3_fl2va_request(params);
 }
 
+const char* validate_flux_request(const DiTRequestParams& params) {
+  const auto& generation = params.generation_params;
+  if (params.request_kind != DiTRequestKind::kImage ||
+      generation.num_images_per_prompt != 1) {
+    return "Python FLUX.1 generates one image per request";
+  }
+  if (generation.height <= 0 || generation.width <= 0 ||
+      generation.height % kFluxLatentUnit != 0 ||
+      generation.width % kFluxLatentUnit != 0 ||
+      generation.num_inference_steps <= 0 ||
+      generation.max_sequence_length <= 0 ||
+      !std::isfinite(generation.guidance_scale)) {
+    return "Python FLUX.1 requires positive 16-aligned dimensions, positive "
+           "steps and max_sequence_length, and a finite guidance_scale";
+  }
+  const auto& sources = params.input_params.tensor_sources;
+  // encode_prompt only pools the prompt it embeds itself.
+  if (sources.contains("prompt_embed") !=
+      sources.contains("pooled_prompt_embed")) {
+    return "Python FLUX.1 takes prompt_embed and pooled_prompt_embed together";
+  }
+  // Each shape is the one request's own; the batch dimension is added when the
+  // forward input is built.
+  for (const NamedTensor& source : sources.entries()) {
+    const torch::Tensor& tensor = source.tensor;
+    if (source.name == "prompt_embed") {
+      if (tensor.dim() != 2 || tensor.size(0) == 0 ||
+          tensor.size(1) != kFluxTextWidth || !tensor.is_floating_point()) {
+        return "Python FLUX.1 prompt_embed must be floating point [L, 4096]";
+      }
+    } else if (source.name == "pooled_prompt_embed") {
+      if (tensor.dim() != 1 || tensor.size(0) != kFluxPooledWidth ||
+          !tensor.is_floating_point()) {
+        return "Python FLUX.1 pooled_prompt_embed must be floating point [768]";
+      }
+    } else if (source.name == "latent") {
+      // diffusers takes a given latent already packed.
+      if (tensor.dim() != 2 ||
+          tensor.size(0) != (generation.height / kFluxLatentUnit) *
+                                (generation.width / kFluxLatentUnit) ||
+          tensor.size(1) != 4 * kFluxLatentChannels ||
+          !tensor.is_floating_point()) {
+        return "Python FLUX.1 latent must be floating point [height/16 * "
+               "width/16, 64]";
+      }
+    } else {
+      return "Unsupported tensor source for Python FLUX.1";
+    }
+  }
+  return nullptr;
+}
+
 // Keyed the way resolve_dit_model_type reports a model: by the checkpoint
 // _class_name when the C++ registry knows it, by the model id otherwise.
 const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
@@ -293,6 +364,8 @@ const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
         .dual_transformer = true,
         .validate = validate_wan_i2v,
         .validate_request = validate_wan_i2v_request}},
+      {"flux",
+       {.validate = validate_flux, .validate_request = validate_flux_request}},
       {"MiniMaxH3ModularPipeline",
        {.cache_dit = true,
         .online_quantization = true,
