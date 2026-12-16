@@ -173,9 +173,13 @@ class Projection final {
     const uint32_t base = bank * kL1Bank;
     WaitFlag<HardEvent::MTE1_MTE2>(bank);
     if (use_vector(tile.rows)) {
-      // GEMV expects a flat vector. Do not read past an unaligned final row.
-      DataCopy(
-          l1_[base], x_[x_offset], Nd2NzParams(1, 1, size, 0, size, 1, 1, 0));
+      // GEMV consumes a flat vector. Only the tail needs padding in L1.
+      if (size % 16 == 0) {
+        DataCopy(l1_[base], x_[x_offset], DataCopyParams(1, size / 16, 0, 0));
+      } else {
+        DataCopy(
+            l1_[base], x_[x_offset], Nd2NzParams(1, 1, size, 0, size, 1, 1, 0));
+      }
     } else {
       load_matrix(l1_[base], x_[x_offset], tile.rows, size, pitch);
     }
