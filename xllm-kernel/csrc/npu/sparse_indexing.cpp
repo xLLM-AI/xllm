@@ -1,5 +1,6 @@
 // Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
 
+#include <c10/util/Logging.h>
 #include <torch/library.h>
 #include <torch/types.h>
 

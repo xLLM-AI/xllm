@@ -262,7 +262,13 @@ class MiniMaxM3Attention(nn.Module):
         self.q_norm = GemmaRMSNorm(_HEAD_DIM, cfg.rms_norm_eps, device=device)
         self.k_norm = GemmaRMSNorm(_HEAD_DIM, cfg.rms_norm_eps, device=device)
         if sparse_attention is None:
-            self.attn = _MiniMaxM3DenseAttention(self.num_heads, self.num_kv_heads, _HEAD_DIM, self.scale, 0, layer_id)
+            self.attn = _MiniMaxM3DenseAttention(
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=_HEAD_DIM,
+                sliding_window=0,
+                layer_id=layer_id,
+            )
         else:
             self.indexer_proj = nn.Linear(
                 cfg.hidden_size, self.kv_size + _HEAD_DIM, bias=False, dtype=cfg.dtype, device=device

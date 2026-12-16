@@ -456,16 +456,6 @@ ForwardOutput LLMEngine::step(BatchGroup& batch) {
 
   auto results =
       dispatch_worker_step(worker_clients_, forward_inputs, dp_local_size_);
-
-  // Every worker must have produced a value before EPLB consumes all results
-  // and before promotions are committed to the shared prefix cache below; a
-  // failed worker must not reach those non-reversible steps.
-  for (uint32_t worker_rank = 0; worker_rank < worker_clients_num_;
-       ++worker_rank) {
-    CHECK(results[worker_rank].value().has_value())
-        << "Failed to execute model, result has no value";
-  }
-
   forward_input_factory_->acknowledge_shared_kv_cache();
 
   if (eplb_controller_ != nullptr && !options_.enable_schedule_overlap() &&

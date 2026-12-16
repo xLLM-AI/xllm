@@ -1205,7 +1205,6 @@ ForwardInput MTPWorkerImpl::prepare_draft_prefix(
                            static_cast<size_t>(token_count),
                            /*emit_block_tables=*/false);
     buffers.out_q_cu_seq_lens_.reserve(batch_size + 1);
-    buffers.out_q_cu_seq_lens_.emplace_back(/*value=*/0);
     buffers.out_kv_seq_lens.reserve(batch_size);
     for (int32_t seq_id = 0; seq_id < batch_size; ++seq_id) {
       const int64_t raw_kv_seq_len = batch_context.kv_seq_lens[seq_id];
