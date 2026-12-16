@@ -208,6 +208,18 @@ def _engram_tokenizer(tmp_path_factory: pytest.TempPathFactory) -> None:
         config["model_path"] = str(model_path)
 
 
+@torch.inference_mode()
+def test_dspark_greedy_target_respects_min_tokens_through_bonus() -> None:
+    config = {**_DSV41_TINY_CONFIG, "dtype": "float32"}
+    lm = DeepseekV41ForCausalLM(*split_parallel_config(config), torch.device("cpu"))
+    lm.lm_head.weight.zero_()
+    lm.lm_head.weight[3, 0] = 2
+    lm.lm_head.weight[5, 0] = 1
+    hidden = torch.ones(12, lm.cfg.hidden_size)
+    tokens = lm.greedy_target_tokens(hidden, torch.tensor([[3], [3]]), torch.tensor([2, 6]), width=6)
+    assert tokens.view(2, 6).tolist() == [[5, 5, 3, 3, 3, 3], [5, 5, 5, 5, 5, 5]]
+
+
 @npu_only
 @torch.inference_mode()
 def test_dspark_markov_graph_refreshes_anchors_and_logits() -> None:
@@ -254,6 +266,7 @@ def test_dspark_swa_context_graph_preserves_padding_and_matches_eager(
         "dtype": "bfloat16",
     }
     model = DeepseekV41DSparkForCausalLM(*split_parallel_config(config), device)
+    assert isinstance(model.markov_sampler, DSparkMarkovSampler)
     assert len(model.model.layers) == 2
     assert model.model.main_proj.in_features == 2 * model.cfg.hidden_size
     target = PyModelBase()
@@ -985,7 +998,6 @@ def _make_csa2_backend(
 ) -> Csa2AttentionBackend:
     return Csa2AttentionBackend(
         num_heads=cfg.n_heads,
-        attn_head_dim=cfg.head_dim,
         sliding_window=cfg.sliding_window,
         device=device or torch.device("cpu"),
         dtype=torch.float32,
@@ -1023,8 +1035,8 @@ def test_csa2_prepares_private_and_committed_queries_of_the_same_width(width: in
     token_shape = committed.prepare_metadata(metadata)
     assert request_shape.device_block_tables[0] is request_table
     assert token_shape.device_block_tables[0] is token_table
-    assert private._graph_query(request_shape).offsets.tolist() == [0, width, 2 * width]
-    assert committed._graph_query(token_shape).offsets.tolist() == list(range(2 * width + 1))
+    assert request_shape.query_offsets.tolist() == [0, width, 2 * width]
+    assert token_shape.query_offsets.tolist() == list(range(2 * width + 1))
 
 
 def test_csa2_acl_graph_capacity_is_checked_at_construction(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2465,7 +2477,6 @@ def test_native_target_graph_refreshes_tables_across_kv_lengths() -> None:
         sliding_window=128,
         n_layers=3,
         num_heads=32,
-        attn_head_dim=512,
         index_topk=512,
         index_n_heads=32,
         index_head_dim=128,

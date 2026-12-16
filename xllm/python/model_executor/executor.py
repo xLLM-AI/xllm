@@ -87,7 +87,6 @@ def _create_attention_backend(
             kv_sources = list(config.get("kv_source_layer_ids", []))
             return Csa2AttentionBackend(
                 **dsa_kwargs,
-                attn_head_dim=first_attention.head_dim,
                 kv_source_layer_ids=kv_sources,
                 index_source_layer_ids=list(config.get("index_source_layer_ids", [])),
                 candidate_source_layer_id=int(config.get("candidate_source_layer_id", -1)),
