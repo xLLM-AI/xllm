@@ -39,8 +39,8 @@ or ``v``. For V views, use ``--projection v --input-layout v_narrow``.
 For DeepSeek, pass ``--model deepseek --heads 8``.
 
 With ``--graph --warmup 50 --iterations 50``, measure the last 50 calls of
-the second replay. Include any Slice before the matmul. The Ascend C
-implementation should launch a single PP kernel for each layout.
+the second replay, including any Slice. Use ``--implementation xllm_out``
+to reuse one output buffer.
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ import torch_npu
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, required=True)
-    parser.add_argument("--implementation", choices=("xllm", "tbmm"), required=True)
+    parser.add_argument("--implementation", choices=("xllm", "xllm_out", "tbmm"), required=True)
     parser.add_argument("--model", choices=("glm", "deepseek"), default="glm")
     parser.add_argument("--projection", choices=("q", "v"), default="v")
     parser.add_argument("--input-layout", choices=("contiguous", "q_split", "v_narrow"), default="contiguous")
@@ -72,33 +72,40 @@ def main() -> None:
         parser.error("v_narrow input layout requires --projection v")
 
     from xllm_kernel import initialize
-    from xllm_kernel.ops.gemm import matmul_ein_sum
+    from xllm_kernel.ops.gemm import matmul_ein_sum, matmul_ein_sum_out
 
     # Register the package OPP before set_device initializes CANN.
-    if args.implementation == "xllm":
-        initialize(device="npu", operations=("matmul_ein_sum",))
+    if args.implementation != "tbmm":
+        initialize(device="npu", operations=("matmul_ein_sum", "matmul_ein_sum_out"))
     torch.npu.set_device(args.device)
     q_dim, v_dim = (192, 256) if args.model == "glm" else (128, 128)
     dim, out_dim = (q_dim, 512) if args.projection == "q" else (512, v_dim)
     generator = torch.Generator().manual_seed(20261216 + 37 * args.tokens + 41 * args.heads + 3 * dim + out_dim)
     values = torch.randn((args.tokens, args.heads, dim), generator=generator, dtype=torch.bfloat16)
-    weight = (torch.randn((args.heads, dim, out_dim), generator=generator) / dim**0.5).bfloat16().npu()
+    weight = (torch.randn((args.heads, dim, out_dim), generator=generator) / dim**0.5).bfloat16()
     input_dim = dim + 64 if args.input_layout == "q_split" else dim
     heads = args.heads * 2 if args.input_layout == "v_narrow" else args.heads
     # Populate identical logical inputs for each layout before profiling.
     backing = torch.empty((args.tokens, heads, input_dim), device="npu", dtype=values.dtype)
     x = backing.narrow(1, heads - args.heads, args.heads)[..., :dim]
     x.copy_(values.npu())
-    kernel = matmul_ein_sum if args.implementation == "xllm" else torch_npu.npu_transpose_batchmatmul
-    kwargs = {} if args.implementation == "xllm" else {"perm_x1": (1, 0, 2), "perm_x2": (0, 1, 2), "perm_y": (1, 0, 2)}
+    weight = weight.npu()
+    kernel, kwargs = matmul_ein_sum, {}
+    if args.implementation == "xllm_out":
+        kernel = matmul_ein_sum_out
+        kwargs = {"out": x.new_empty((args.tokens, args.heads, out_dim))}
+    elif args.implementation == "tbmm":
+        kernel = torch_npu.npu_transpose_batchmatmul
+        kwargs = {"perm_x1": (1, 0, 2), "perm_x2": (0, 1, 2), "perm_y": (1, 0, 2)}
     with torch.inference_mode():
         if args.graph:
             kernel(x, weight, **kwargs)
             torch.npu.synchronize()
             graph = torch.npu.NPUGraph()
             with torch.npu.graph(graph):
+                # Keep the previous result live while allocating the next one.
                 for _ in range(args.warmup + args.iterations):
-                    kernel(x, weight, **kwargs)
+                    _result = kernel(x, weight, **kwargs)
             for _ in range(2):
                 graph.replay()
                 torch.npu.synchronize()

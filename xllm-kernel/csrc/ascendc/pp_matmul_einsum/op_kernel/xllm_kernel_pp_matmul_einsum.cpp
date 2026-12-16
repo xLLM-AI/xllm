@@ -89,7 +89,8 @@ class Projection final {
     const uint32_t first_k = core % d_.k_tiles;
     uint32_t bank = 0;
     Tile tile = get_tile(core);
-    prefetch(tile, first_k, bank);
+    bool reuse_weight = false;
+    prefetch(tile, first_k, bank, reuse_weight);
     for (uint64_t index = core; index < d_.total_tiles; index += step) {
       const bool has_next = index + step < d_.total_tiles;
       Tile next = tile;
@@ -97,10 +98,13 @@ class Projection final {
       for (uint32_t i = 0; i < d_.k_tiles; ++i) {
         const uint32_t next_k = k + 1 == d_.k_tiles ? 0 : k + 1;
         if (i + 1 < d_.k_tiles) {
-          prefetch(tile, next_k, bank ^ 1);
+          prefetch(tile, next_k, bank ^ 1, reuse_weight);
         } else if (has_next) {
           next = get_tile(index + step);
-          prefetch(next, first_k, bank ^ 1);
+          // Two K tiles leave the whole weight panel in the same L1 banks.
+          reuse_weight =
+              d_.k_tiles == 2 && next.head == tile.head && next.n == tile.n;
+          prefetch(next, first_k, bank ^ 1, reuse_weight);
         }
         multiply(tile, k_size(k), bank, i == 0);
         bank ^= 1;
@@ -154,7 +158,10 @@ class Projection final {
     return minimum(d_.k - k * d_.tile_k, d_.tile_k);
   }
 
-  __aicore__ inline void prefetch(const Tile& tile, uint32_t k, uint32_t bank) {
+  __aicore__ inline void prefetch(const Tile& tile,
+                                  uint32_t k,
+                                  uint32_t bank,
+                                  bool reuse_weight) {
     const uint32_t pitch = Strided ? d_.token_stride : d_.heads * d_.k;
     const uint32_t head_stride = Strided ? d_.head_stride : d_.k;
     const uint32_t start = k * d_.tile_k;
@@ -174,11 +181,13 @@ class Projection final {
     }
     SetFlag<HardEvent::MTE2_MTE1>(bank);
     WaitFlag<HardEvent::MTE1_MTE2>(bank + 2);
-    load_matrix(l1_[base + d_.tile_m * d_.tile_k],
-                weight_[w_offset],
-                size,
-                tile.cols,
-                d_.n);
+    if (!reuse_weight) {
+      load_matrix(l1_[base + d_.tile_m * d_.tile_k],
+                  weight_[w_offset],
+                  size,
+                  tile.cols,
+                  d_.n);
+    }
     SetFlag<HardEvent::MTE2_MTE1>(bank + 2);
   }
 

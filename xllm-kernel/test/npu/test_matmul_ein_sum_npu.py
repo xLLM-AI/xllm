@@ -138,7 +138,14 @@ def test_projection(
 
 @pytest.mark.parametrize(
     "tokens,heads,layout",
-    ((4, 1, "q_contiguous"), (4, 1, "q_split"), (2049, 1, "q_split"), (129, 32, "q_split"), (2, 128, "v_narrow")),
+    (
+        (4, 1, "q_contiguous"),
+        (4, 1, "q_split"),
+        (2049, 1, "q_split"),
+        (129, 32, "q_split"),
+        (257, 32, "v_narrow"),
+        (2, 128, "v_narrow"),
+    ),
 )
 def test_projection_dynamic_shapes(project: _Project, tokens: int, heads: int, layout: str) -> None:
     _, x, weight = _make_inputs(tokens, layout, heads, 128, 128)
