@@ -70,14 +70,11 @@ class DFlash2GroupedConv(nn.Module):
         side: int,
     ) -> torch.Tensor:
         num_tokens = hidden_states.size(0)
-        blocks = hidden_states.view(num_tokens, self.num_groups, self.group_size)
+        tokens_per_request = self.num_decode_tokens_per_req
+        shape = (num_tokens // tokens_per_request, tokens_per_request, self.num_groups, self.group_size)
+        blocks = hidden_states.view(shape)
         coefficients = self.base_kernel[side].view(1, self.taps, self.num_groups, self.group_size) + delta.unsqueeze(-1)
-        output = coefficients[:, 0] * blocks
-        positions = (
-            torch.arange(num_tokens, dtype=torch.long, device=hidden_states.device) % self.num_decode_tokens_per_req
-        )
-
-        for tap in range(1, min(self.taps, self.num_decode_tokens_per_req, num_tokens)):
-            valid = positions[tap:].ge(tap).view(num_tokens - tap, 1, 1).to(hidden_states.dtype)
-            output[tap:].add_(coefficients[tap:, tap] * blocks[:-tap] * valid)
-        return output.flatten(start_dim=1)
+        output = coefficients[:, 0].view(shape) * blocks
+        for tap in range(1, min(self.taps, tokens_per_request)):
+            output[:, tap:].addcmul_(coefficients[:, tap].view(shape)[:, tap:], blocks[:, :-tap])
+        return output.view_as(hidden_states)
