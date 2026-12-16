@@ -25,7 +25,6 @@ limitations under the License.
 
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/vlm_master.h"
-#include "core/framework/config/model_config.h"
 
 namespace xllm {
 
@@ -79,7 +78,7 @@ class GenerationMaster final {
   bool supports_text_embeddings() const {
     return options().task_type() == "embed" &&
            (!uses_multimodal_processor() ||
-            !ModelConfig::get_instance().enable_return_mm_full_embeddings());
+            !options().enable_return_mm_full_embeddings());
   }
 
   bool supports_image_input() const {

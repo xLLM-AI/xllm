@@ -191,6 +191,13 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
+  const auto enable_return_mm_full_embeddings = protocol::parse_bool(
+      argv[protocol::kEnableReturnMmFullEmbeddingsArgumentIndex]);
+  if (!enable_return_mm_full_embeddings) {
+    LOG(ERROR) << "Spawn worker expects 0 or 1 for full multimodal embeddings.";
+    return 1;
+  }
+
   std::string master_node_addr = std::string(argv[1]);
   int32_t local_rank = atoi(argv[2]);
   int32_t device_idx = atoi(argv[5]);
@@ -286,6 +293,7 @@ int main(int argc, char* argv[]) {
       .max_tokens_for_graph_mode(max_tokens_for_graph_mode)
       .enable_prefix_cache(kv_cache_config.enable_prefix_cache())
       .task_type(task_type)
+      .enable_return_mm_full_embeddings(*enable_return_mm_full_embeddings)
       .instance_role(instance_role)
       .max_encoder_cache_size(max_encoder_cache_size);
   xllm::load_native_libraries();

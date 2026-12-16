@@ -151,6 +151,10 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .audio_max_upload_file_mb(model_config.audio_max_upload_file_mb())
       .audio_max_decode_duration_s(model_config.audio_max_decode_duration_s())
       .max_encoder_cache_size(model_config.max_encoder_cache_size())
+      .enable_return_mm_full_embeddings(
+          model_config.enable_return_mm_full_embeddings())
+      .enable_return_embedding_modality_tags(
+          model_config.enable_return_embedding_modality_tags())
       .max_processor_cache_items(model_config.max_processor_cache_items())
       .block_size(kv_cache_config.block_size())
       .max_cache_size(kv_cache_config.max_cache_size())
