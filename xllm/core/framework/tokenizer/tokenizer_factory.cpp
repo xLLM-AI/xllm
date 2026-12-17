@@ -18,7 +18,6 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include "core/framework/tokenizer/fast_tokenizer.h"
-#include "core/framework/tokenizer/rwkv_tokenizer.h"
 #include "core/framework/tokenizer/sentencepiece_tokenizer.h"
 #include "core/framework/tokenizer/tiktoken_tokenizer.h"
 #include "core/framework/tokenizer/tokenizer.h"
@@ -32,24 +31,17 @@ std::unique_ptr<Tokenizer> TokenizerFactory::create_tokenizer(
     TokenizerArgs tokenizer_args,
     bool proxy) {
   std::unique_ptr<Tokenizer> tokenizer;
-  if (tokenizer_args.tokenizer_type() == "rwkv") {
-    LOG(INFO) << "Create RWKV trie tokenizer.";
-    tokenizer =
-        std::make_unique<RwkvTokenizer>(model_weights_path, tokenizer_args);
-  } else if (tokenizer_args.tokenizer_type() == "fast") {
-    // 1. fast tokenizer
+  if (tokenizer_args.tokenizer_type() == "fast") {
     auto fast = std::make_unique<FastTokenizer>(tokenizer_args);
     LOG(INFO) << "Fast tokenizer implementation: "
               << fast_tokenizer_impl_name(fast->impl());
     tokenizer = std::move(fast);
   } else if (tokenizer_args.tokenizer_type() == "tiktoken" ||
              tokenizer_args.tokenizer_class() == "TikTokenTokenizer") {
-    // 2. create tiktoken tokenizer
     LOG(INFO) << "Create Tiktoken tokenizer.";
     tokenizer =
         std::make_unique<TiktokenTokenizer>(model_weights_path, tokenizer_args);
   } else {
-    // 4. create sentencepiece tokenizer
     LOG(INFO) << "Create SentencePiece tokenizer.";
     tokenizer = std::make_unique<SentencePieceTokenizer>(model_weights_path,
                                                          tokenizer_args);
