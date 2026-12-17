@@ -52,6 +52,11 @@ DEFINE_uint64(
     dit_video_conditioning_cache_mib,
     256,
     "Host memory for video prompt conditioning in MiB (0 disables reuse)");
+DEFINE_int32(dit_video_max_jobs, 64, "Maximum video jobs retained per server");
+DEFINE_int32(dit_video_results_mib, 1024, "Per-server MP4 budget in MiB");
+DEFINE_int32(dit_video_ttl_s,
+             3600,
+             "Retention of finished video jobs in seconds");
 DEFINE_string(dit_video_encoder_device,
               "",
               "Video prompt encoder device (empty disables raw prompts)");
@@ -154,6 +159,9 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_debug_print);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_laser_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_h3_task_type);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_max_jobs);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_results_mib);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_ttl_s);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_encoder_device);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_conditioning_cache_mib);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_online_quantization);
@@ -181,6 +189,9 @@ void DiTConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_debug_print);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_laser_attention_enabled);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_h3_task_type);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_video_max_jobs);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_video_results_mib);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_video_ttl_s);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_video_encoder_device);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_video_conditioning_cache_mib);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_online_quantization);
@@ -216,6 +227,12 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
       config_json, default_config, dit_laser_attention_enabled);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_h3_task_type);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_video_max_jobs);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_video_results_mib);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_video_ttl_s);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_video_encoder_device);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -262,6 +279,9 @@ bool DiTConfig::w8a8_dynamic_enabled() const {
 }
 
 void DiTConfig::initialize() {
+  CHECK_GT(dit_video_max_jobs(), 0);
+  CHECK_GT(dit_video_results_mib(), 0);
+  CHECK_GT(dit_video_ttl_s(), 0);
   from_flags();
   if (const auto& json_config = config::get_parsed_json_config()) {
     from_json(*json_config);

@@ -179,13 +179,13 @@ class VideoPromptEncoder:
         embedding, roles, _ = entry
         return embedding, list(roles), True
 
-    def encode(self, spec: VideoRequest) -> tuple[torch.Tensor, list[int], bool]:
+    def encode(
+        self, spec: VideoRequest, decoded: list[tuple[str, torch.Tensor, dict[str, Any]]]
+    ) -> tuple[torch.Tensor, list[int], bool]:
         # Another request may have populated the cache while this one waited.
         if cached := self.lookup(spec):
             return cached
-        embedding, tags = self._encoder.encode(
-            spec.prompt, spec.task, spec.media_sources, *spec.dimensions, spec.frames
-        )
+        embedding, tags = self._encoder.encode(spec.prompt, spec.task, decoded, *spec.dimensions, spec.frames)
         if self._budget:
             key = spec.conditioning_key
             size = len(key) + embedding.untyped_storage().nbytes() + len(tags)

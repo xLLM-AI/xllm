@@ -22,6 +22,7 @@ limitations under the License.
 #include "core/framework/config/dit_config.h"
 #include "core/framework/request/dit_request_params.h"
 #include "core/util/pybind_helper.h"
+#include "models/dit/dit_model_policy.h"
 
 namespace xllm {
 
@@ -43,17 +44,20 @@ class __attribute__((visibility("hidden"))) VideoPrompt final {
 
 class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
  public:
-  VideoPromptProcessor(const std::string& path, const std::string& model) {
+  VideoPromptProcessor(const std::string& path,
+                       const std::string& model,
+                       const VideoPromptPolicy& policy)
+      : policy_(policy) {
     CHECK(Py_IsInitialized())
         << "Video prompt encoding requires the Python runtime";
     const auto& config = DiTConfig::get_instance();
     pybind11::gil_scoped_acquire gil;
-    encoder_ = pybind11::module_::import("xllm.python.dit.video_request")
+    encoder_ = pybind11::module_::import(policy.module)
                    .attr("VideoPromptEncoder")(
                        path,
                        model,
                        config.dit_video_encoder_device(),
-                       config.dit_h3_task_type(),
+                       policy.task,
                        config.dit_generation_image_area_max(),
                        config.dit_video_conditioning_cache_mib());
   }
@@ -80,7 +84,7 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
     params.set_num_inference_steps(
         spec.attr("num_inference_steps").cast<int32_t>());
     params.set_output_type("binary");
-    params.set_fps(24);
+    params.set_fps(policy_.fps);
     if (!spec.attr("enable_cache_dit").is_none()) {
       params.set_enable_cache_dit(spec.attr("enable_cache_dit").cast<bool>());
     }
@@ -124,7 +128,7 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
     } else {
       params.set_num_frames(prompt.frames);
     }
-    if (const char* reason = minimax_h3_generation_reject_reason(generation)) {
+    if (const char* reason = policy_.validate(generation)) {
       return reason;
     }
     prompt.cached = encoder_.attr("lookup")(spec);
@@ -132,15 +136,10 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
     return nullptr;
   }
 
-  bool prepare(VideoPrompt& prompt, DiTRequestParams& params) const {
+  Status prepare(VideoPrompt& prompt, DiTRequestParams& params) const {
     namespace py = pybind11;
     py::gil_scoped_acquire gil;
     try {
-      auto result = prompt.cache_hit ? std::move(prompt.cached)
-                                     : encoder_.attr("encode")(prompt.spec);
-      auto [embedding, tags, hit] =
-          result.cast<std::tuple<torch::Tensor, std::vector<int64_t>, bool>>();
-      prompt.cache_hit = hit;
       butil::IOBuf media;
       auto& input = *prompt.request.mutable_input();
       for (auto item : prompt.spec.attr("media_sources")) {
@@ -162,21 +161,41 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
           audio.set_name("prompt_audio_in_video");
         }
       }
-      py::gil_scoped_release release;
-      params = DiTRequestParams(
-          prompt.request, "", "", BinaryPayload(std::move(media)));
+      {
+        py::gil_scoped_release release;
+        params = DiTRequestParams(
+            prompt.request, "", "", BinaryPayload(std::move(media)));
+      }
+      if (!params.request_parse_status.ok()) {
+        return params.request_parse_status;
+      }
+      py::list decoded;
+      for (const auto& source : params.input_params.media_sources.entries()) {
+        decoded.append(
+            py::make_tuple(source.name, source.tensor, source.parameters));
+      }
+      auto result = prompt.cache_hit
+                        ? std::move(prompt.cached)
+                        : encoder_.attr("encode")(prompt.spec, decoded);
+      auto [embedding, tags, hit] =
+          result.cast<std::tuple<torch::Tensor, std::vector<int64_t>, bool>>();
+      prompt.cache_hit = hit;
       params.input_params.tensor_sources.add(
           "prompt_embed",
           std::move(embedding),
           {{"prompt_token_tags", std::move(tags)}});
-      return params.request_parse_status.ok();
-    } catch (const std::exception& e) {
-      LOG(ERROR) << "Video conditioning failed: " << e.what();
-      return false;
+      return Status();
+    } catch (const py::error_already_set& e) {
+      if (!e.matches(PyExc_ValueError)) {
+        throw;
+      }
+      return {StatusCode::INVALID_ARGUMENT,
+              "Invalid video conditioning inputs"};
     }
   }
 
  private:
+  VideoPromptPolicy policy_;
   pybind11::object encoder_;
 };
 }  // namespace xllm

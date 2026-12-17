@@ -271,6 +271,9 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `dit_debug_print` | `bool` | `false` | 是否打印 DiT 模型 debug 信息。 |
 | `dit_generation_image_area_max` | `int64` | `0` | 图像生成请求允许的最大图像面积（宽 * 高）；`0` 表示不限制。 |
 | `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 任务类型：`fl2va` 或 `ref2va`。 |
+| `dit_video_max_jobs` | `int32` | `64` | 每个服务实例中执行和保留的视频任务总数上限。 |
+| `dit_video_results_mib` | `int32` | `1024` | 每个实例保留 MP4 的内存预算（MiB）。 |
+| `dit_video_ttl_s` | `int32` | `3600` | 已结束视频任务的保留时间（秒）。 |
 | `dit_video_encoder_device` | `string` | `""` | 在服务端口启用 MiniMax-H3 原始提示词接口 `/v1/videos`。指定 `cpu` 或独立编码设备，留空关闭。 |
 | `dit_video_conditioning_cache_mib` | `uint64` | `256` | 每个视频编码器缓存提示词嵌入、角色标签和键的主机内存预算（MiB），设为 `0` 禁用复用。 |
 | `dit_online_quantization` | `string` | `"none"` | DiT 在线量化模式。`none` 关闭在线量化。`w8a8_dynamic` 加载原始浮点权重，对 DiT 主块中的注意力和 FFN 投影使用 W8A8，投影输出为 BF16。可用于昇腾 NPU 上的 Python MiniMax-H3 T2VA（`dit_h3_task_type=fl2va`，纯文本请求）和昇腾 A3 上的 Ref2VA（`dit_h3_task_type=ref2va`），需满足相应的并行配置要求。 |
