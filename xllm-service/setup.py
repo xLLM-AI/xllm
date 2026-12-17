@@ -32,7 +32,7 @@ def _build_native(build_temp: str, *, testing: bool) -> Path:
         [
             "cmake",
             "-S",
-            _SERVICE_DIR / "cmake",
+            _SERVICE_DIR,
             "-B",
             build_dir,
             "-DCMAKE_BUILD_TYPE=Release",

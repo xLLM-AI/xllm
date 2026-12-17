@@ -26,8 +26,7 @@ if (DEFINED ENV{DEPENDENCES_ROOT})
   message(STATUS "Using DEPENDENCES_ROOT: $ENV{DEPENDENCES_ROOT}")
 endif()
 
-get_filename_component(SERVICE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
-get_filename_component(XLLM_ROOT "${SERVICE_ROOT}/.." ABSOLUTE)
+get_filename_component(XLLM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 set(VCPKG_MANIFEST_DIR "${XLLM_ROOT}")
 set(VCPKG_MANIFEST_NO_DEFAULT_FEATURES ON)
 list(APPEND VCPKG_MANIFEST_FEATURES service)
@@ -36,7 +35,7 @@ include("${XLLM_ROOT}/cmake/vcpkg.cmake")
 
 project("xllm_service" LANGUAGES C CXX)
 
-list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}" "${XLLM_ROOT}/cmake")
+list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake ${XLLM_ROOT}/cmake)
 enable_language(Rust)
 find_package(Rust REQUIRED)
 
@@ -76,16 +75,15 @@ endif()
 message(STATUS "CMAKE_CXX_FLAGS: ${CMAKE_CXX_FLAGS}")
 message(STATUS "CMAKE_CXX_FLAGS_DEBUG: ${CMAKE_CXX_FLAGS_DEBUG}")
 
-list(APPEND COMMON_INCLUDE_DIRS
-  "${SERVICE_ROOT}"
-  "${SERVICE_ROOT}/xllm_service"
-  "${SERVICE_ROOT}/xllm_service/include"
-)
+list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR})
+list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/xllm_service)
+list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/xllm_service/include)
 
-add_subdirectory("${SERVICE_ROOT}/xllm_service" xllm_service)
+# add subdirectories
+add_subdirectory(xllm_service)
 if(BUILD_TESTING)
   enable_testing()
   find_package(GTest CONFIG REQUIRED)
   add_custom_target(service_tests)
-  add_subdirectory("${SERVICE_ROOT}/tests" tests)
+  add_subdirectory(tests)
 endif()
