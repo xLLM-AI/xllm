@@ -100,7 +100,7 @@ class MiniMaxH3Conditioner:
     @torch.inference_mode()
     def encode(
         self, prompt: str, task: str, media: list[Media], width: int, height: int, num_frames: int
-    ) -> tuple[bytes, list[int]]:
+    ) -> tuple[torch.Tensor, list[int]]:
         # The encoder thread has its own current device.
         if self._device.type == "npu":
             torch.npu.set_device(self._device)
@@ -119,4 +119,4 @@ class MiniMaxH3Conditioner:
         tags = state.get("text_token_tags").tolist()
         if embeds.dtype != torch.bfloat16 or embeds.shape != (len(tags), 5120):
             raise ValueError("Expected H3 BF16 conditioning with shape [number of tags, 5120]")
-        return embeds.view(torch.uint8).numpy().tobytes(), tags
+        return embeds, tags

@@ -17,8 +17,6 @@ limitations under the License.
 
 #include <brpc/closure_guard.h>
 #include <bthread/condition_variable.h>
-#include <json2pb/json_to_pb.h>
-#include <pybind11/stl.h>
 
 #include <algorithm>
 #include <chrono>
@@ -29,11 +27,9 @@ limitations under the License.
 #include <ranges>
 
 #include "api_service/multipart_form_data.h"
+#include "api_service/video_prompt_processor.h"
 #include "core/distributed_runtime/dit_master.h"
-#include "core/framework/config/dit_config.h"
-#include "core/util/pybind_helper.h"
 #include "core/util/uuid.h"
-#include "video_generation.pb.h"
 
 namespace xllm {
 namespace {
@@ -120,16 +116,14 @@ struct JobStore {
   }
 };
 
-struct PythonValue {
-  py::object value;
-  ~PythonValue() { clear_python_object(value); }
-};
 }  // namespace
 
-struct VideoJobs::Impl {
+struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
   DiTMaster* master;
   std::shared_ptr<JobStore> store = std::make_shared<JobStore>();
-  PythonValue encoder;
+  VideoPromptProcessor processor;
+  Impl(DiTMaster* owner, const std::string& model)
+      : master(owner), processor(owner->options().model_path(), model) {}
   ThreadPool encoding{1};
   ThreadPool parsing{1};
 
@@ -145,7 +139,7 @@ struct VideoJobs::Impl {
     } else if (!type.starts_with("application/json")) {
       return error(ctrl, 415, "Expected JSON or multipart/form-data");
     }
-    auto spec = std::make_shared<PythonValue>();
+    auto spec = std::make_shared<VideoPrompt>();
     auto job = std::make_shared<Job>();
     thread_local ShortUUID uuid;
     job->id = "video_" + uuid.random();
@@ -164,38 +158,27 @@ struct VideoJobs::Impl {
         py::object body = fields;
         if (!multipart)
           body = py::bytes(ctrl->request_attachment().to_string());
-        auto& request = spec->value;
-        request = encoder.value.attr("parse")(body, uploads);
-        DiTGenerationParams generation;
-        std::tie(generation.width, generation.height) =
-            request.attr("dimensions").cast<std::pair<int, int>>();
-        generation.video_fps = 24;
-        generation.num_frames = request.attr("frames").cast<int>();
-        generation.use_seconds = !request.attr("seconds").is_none();
-        if (generation.use_seconds)
-          generation.seconds = request.attr("seconds").cast<int>();
-        if (const char* reason =
-                minimax_h3_generation_reject_reason(generation)) {
+        if (const char* reason = processor.parse(body, uploads, *spec)) {
           return error(ctrl, 400, reason);
         }
-        job->pending = request.attr("num_outputs_per_prompt").cast<int>();
+        job->pending = spec->count;
         job->videos.resize(job->pending);
         job->metadata = {{"id", job->id},
                          {"object", "video"},
                          {"created_at", std::time(nullptr)},
-                         {"model", request.attr("model").cast<std::string>()},
-                         {"task", request.attr("task").cast<std::string>()},
-                         {"size", request.attr("size").cast<std::string>()},
-                         {"seed", request.attr("seed").cast<int64_t>()},
-                         {"requested_frames", generation.num_frames},
+                         {"model", spec->request.model()},
+                         {"task", spec->task},
+                         {"size", spec->size},
+                         {"seed", spec->request.parameters().seed()},
+                         {"requested_frames", spec->frames},
                          {"num_inference_steps",
-                          request.attr("num_inference_steps").cast<int>()},
+                          spec->request.parameters().num_inference_steps()},
                          {"num_outputs_per_prompt", job->pending},
                          {"status", "queued"},
                          {"progress", 0},
                          {"outputs", Json::array()},
                          {"error", nullptr}};
-      } catch (const py::error_already_set&) {
+      } catch (const std::exception&) {
         return error(ctrl, 400, "Invalid video request or incompatible task");
       }
     }
@@ -210,26 +193,13 @@ struct VideoJobs::Impl {
     encoding.schedule([this, job, spec] { submit(job, *spec); });
   }
 
-  void submit(const std::shared_ptr<Job>& job, const PythonValue& spec) {
+  void submit(const std::shared_ptr<Job>& job, VideoPrompt& spec) {
     {
       std::lock_guard lock(store->mutex);
       job->metadata["status"] = "in_progress";
     }
-    proto::VideoGenerationRequest request;
-    BinaryPayload payload;
-    std::string message;
-    {
-      py::gil_scoped_acquire gil;
-      try {
-        auto [header, data] = encoder.value.attr("encode")(spec.value)
-                                  .cast<std::pair<std::string, std::string>>();
-        if (json2pb::JsonToProtoMessage(header, &request, {}, &message))
-          payload = BinaryPayload(data);
-      } catch (const py::error_already_set& e) {
-        LOG(ERROR) << "Video encoding failed: " << e.what();
-      }
-    }
-    if (payload.empty()) {
+    DiTRequestParams prepared;
+    if (!processor.prepare(spec, prepared)) {
       for (size_t i = 0; i < job->videos.size(); ++i)
         master->get_rate_limiter()->decrease_one_request();
       std::lock_guard lock(store->mutex);
@@ -240,11 +210,11 @@ struct VideoJobs::Impl {
       store->changed.notify_all();
       return;
     }
-    const auto seed = request.parameters().seed();
+    // Candidates share immutable tensor storage, not request state.
     for (size_t i = 0; i < job->videos.size(); ++i) {
-      request.set_request_id(job->id + "-" + std::to_string(i));
-      request.mutable_parameters()->set_seed(seed + i);
-      DiTRequestParams params(request, "", "", payload);
+      DiTRequestParams params = prepared;
+      params.request_id = job->id + "-" + std::to_string(i);
+      params.generation_params.seed += static_cast<int64_t>(i);
       master->handle_request(std::move(params),
                              std::nullopt,
                              [store = store, job, i](DiTRequestOutput output) {
@@ -256,20 +226,7 @@ struct VideoJobs::Impl {
 };
 
 VideoJobs::VideoJobs(DiTMaster* master, const std::string& model)
-    : impl_(std::make_unique<Impl>()) {
-  impl_->master = master;
-  CHECK(Py_IsInitialized())
-      << "Video prompt encoding requires the Python runtime";
-  const auto& config = DiTConfig::get_instance();
-  py::gil_scoped_acquire gil;
-  impl_->encoder.value =
-      py::module_::import("xllm.python.dit.video_request")
-          .attr("VideoPromptEncoder")(master->options().model_path(),
-                                      model,
-                                      config.dit_video_encoder_device(),
-                                      config.dit_h3_task_type(),
-                                      config.dit_generation_image_area_max());
-}
+    : impl_(std::make_unique<Impl>(master, model)) {}
 
 VideoJobs::~VideoJobs() = default;
 
