@@ -441,6 +441,20 @@ class TestCreateAttentionBackend:
         assert isinstance(backend, StubAttentionBackend)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_flashinfer_rejects_mismatched_cache_heads() -> None:
+    pytest.importorskip("flashinfer")
+    from xllm.python.attention.flashinfer import FlashInferBackend
+
+    device = torch.device("cuda")
+    backend = FlashInferBackend(4, 4, 128, 128**-0.5, sliding_window=16, device=device, dtype=torch.bfloat16)
+    cache = torch.empty(2, 16, 4, 128, device=device, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="KV cache head shape"):
+        backend.bind_kv_caches([LayerCache(cache[:, :, :2], cache)])
+    with pytest.raises(ValueError, match="KV cache head shape"):
+        backend.bind_kv_caches([LayerCache(cache, cache[..., :64])])
+
+
 @pytest.mark.parametrize("window", [16, 2048])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.inference_mode()

@@ -87,6 +87,13 @@ class FlashInferBackend(AttentionBackend):
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         if not kv_caches:
             raise ValueError("FlashInferBackend requires at least one KV cache")
+        expected = (self.num_kv_heads, self.head_dim)
+        for layer_id, cache in enumerate(kv_caches):
+            for tensor in (cache.key, cache.value):
+                if tensor is not None and tensor.numel() and tensor.shape[-2:] != expected:
+                    raise ValueError(
+                        f"layer {layer_id}: expected KV cache head shape {expected}, got {tensor.shape[-2:]}"
+                    )
         self._kv_caches = kv_caches
 
     @property
