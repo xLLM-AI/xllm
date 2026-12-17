@@ -38,7 +38,6 @@ def _batch(num_tokens: int, capacity: int | None = None) -> InputBatch:
     batch = InputBatch.from_runtime(
         torch.arange(num_tokens, dtype=torch.int32),
         torch.zeros(num_tokens, dtype=torch.int32),
-        [0] * num_tokens,
         list(range(num_tokens + 1)),
     )
     if capacity is None:
@@ -57,27 +56,15 @@ def _metadata(slots: list[int]) -> SimpleNamespace:
         has_kv_shard=True,
         kv_split_size=2,
         kv_split_rank=1,
-        slot_mapping=torch.arange(num_tokens, dtype=torch.int32),
-        paged_kv_indptr=torch.arange(num_tokens + 1, dtype=torch.int32),
-        paged_kv_indices=torch.zeros(num_tokens, dtype=torch.int32),
-        paged_kv_last_page_len=torch.ones(num_tokens, dtype=torch.int32),
         block_table=torch.zeros(num_tokens, 1, dtype=torch.int32),
-        kv_seq_lens=torch.ones(num_tokens, dtype=torch.int32),
         kv_seq_lens_host_values=[1] * num_tokens,
-        kv_cu_seq_lens=torch.arange(num_tokens + 1, dtype=torch.int32),
-        q_cu_seq_lens=torch.arange(num_tokens + 1, dtype=torch.int32),
-        linear_state_indices=None,
-        multi_block_tables=(),
-        new_cache_slots_host_values=list(range(num_tokens)),
-        is_prefill=False,
-        is_chunked_prefill=False,
-        is_mixed=False,
     )
 
 
 def test_eager_runner_exposes_upstream_slots_without_copying() -> None:
     batch = _batch(2)
     metadata = _metadata([-1, 3])
+    metadata.slot_mapping = torch.arange(batch.num_tokens, dtype=torch.int32)
 
     def model(input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         dcp_metadata = get_execution_context(DenseDcpMetadata)
@@ -185,25 +172,12 @@ def test_eager_builder_aliases_int32_table_and_uses_upstream_host_values() -> No
     assert result.local_kv_lengths == [1, 4]
 
 
-@pytest.mark.parametrize("field", ["is_prefill", "is_chunked_prefill"])
-def test_graph_builder_rejects_prefill_before_mutating_buffers(field: str) -> None:
-    builder = _builder()
-    source = _metadata([0])
-    batch = _batch(1, 2)
-    persistent = builder.allocate_persistent(batch, source)
-    setattr(source, field, True)
-    with pytest.raises(NotImplementedError, match="only decode"):
-        builder.update_persistent(persistent, batch, source)
-    assert persistent.local_slot_mapping.tolist() == [-1, -1]
-
-
 @pytest.mark.parametrize("query_width", [1, 4])
 def test_dummy_graph_keeps_request_width(query_width: int) -> None:
     tokens = torch.zeros(query_width, dtype=torch.int32)
     batch = InputBatch.from_runtime(
         tokens,
         tokens,
-        [],
         [0],
     )
     metadata = _metadata([-1] * query_width)

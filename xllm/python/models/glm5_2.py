@@ -521,12 +521,7 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
     def _can_fuse_decode(self) -> bool:
         if not super()._can_fuse_decode():
             return False
-        ctx = get_forward_context()
-        return ctx.cp_context is None and (
-            cast("Glm52Config", self.cfg).layerwise_split_size <= 1
-            or ctx.metadata.is_prefill
-            or ctx.metadata.is_chunked_prefill
-        )
+        return get_forward_context().cp_context is None and cast("Glm52Config", self.cfg).layerwise_split_size <= 1
 
     def _select_topk(
         self,
@@ -545,9 +540,7 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
         key_cos_sin = (rope_cos, rope_sin) if self.cfg.indexer_rope_interleave else (half_rope_cos, half_rope_sin)
         ctx = get_forward_context()
         cp_context = ctx.cp_context
-        layerwise = self.cfg.layerwise_split_size > 1 and not (
-            ctx.metadata.is_prefill or ctx.metadata.is_chunked_prefill
-        )
+        layerwise = cast("Glm52Config", self.cfg).layerwise_split_size > 1
         layer_owner = self.layer_id % self.cfg.layerwise_split_size
         owns_layer_cache = self.cfg.layerwise_split_rank == layer_owner
         if reuse_topk:
@@ -603,10 +596,7 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
         k_pe_3d: torch.Tensor,
         topk: torch.Tensor | None,
     ) -> torch.Tensor:
-        ctx = get_forward_context()
-        layerwise = self.cfg.layerwise_split_size > 1 and not (
-            ctx.metadata.is_prefill or ctx.metadata.is_chunked_prefill
-        )
+        layerwise = cast("Glm52Config", self.cfg).layerwise_split_size > 1
         layer_owner = self.layer_id % self.cfg.layerwise_split_size
         owns_layer_cache = self.cfg.layerwise_split_rank == layer_owner
         if layerwise:

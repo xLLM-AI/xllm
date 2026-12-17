@@ -22,7 +22,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from xllm.python.attention.backend import LayerCache, execution_q_cu_seq_lens
+from xllm.python.attention.backend import LayerCache
 from xllm.python.model_executor.executor import ModelExecutor
 from xllm.python.model_executor.forward_context import AclGraphExecutionState, get_forward_context
 from xllm.python.model_executor.runners.acl_graph import AclGraphEntry, AclGraphRunner
@@ -31,8 +31,6 @@ from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphPr
 
 def _metadata() -> SimpleNamespace:
     return SimpleNamespace(
-        is_prefill=False,
-        is_chunked_prefill=False,
         block_table=torch.tensor([[11, 0], [21, 22]], dtype=torch.int64),
         kv_seq_lens=torch.tensor([2, 5], dtype=torch.int64),
         kv_seq_lens_host_values=[2, 5],
@@ -90,7 +88,6 @@ def executor(runner: DecodeAclGraphRunner) -> ModelExecutor:
     executor.inductor_runner = None
     executor.eager_runner = Mock()
     executor.requires_input_batch_metadata = False
-    executor._eager_multimodal_prefill = False
     return executor
 
 
@@ -194,18 +191,14 @@ def test_mirrored_graph_dummy_has_explicit_finite_addresses_and_real_batch_requi
     runner.attention_backend.shared_kv_layout = SimpleNamespace(bank_bytes=384, full_read_padding_row=6)
     metadata = _metadata()
     input_ids = torch.arange(2, dtype=torch.int32)
+    decode_metadata = runner._decode_metadata(metadata)
     entry = runner._allocate_entry(
-        input_ids,
-        DecodeAclGraphPreparation(
-            metadata, 4, padded_num_requests=4, decode_metadata=runner._decode_metadata(metadata)
-        ),
+        input_ids, DecodeAclGraphPreparation(metadata, 4, padded_num_requests=4, decode_metadata=decode_metadata)
     )
     with pytest.raises(ValueError, match="native final"):
-        runner._fill_entry(
-            entry, input_ids, input_ids, metadata, None, decode_metadata=runner._decode_metadata(metadata)
-        )
+        runner._fill_entry(entry, input_ids, input_ids, metadata, None, decode_metadata=decode_metadata)
     metadata.q_cu_seq_lens_host_values = [0]
-    runner._fill_entry(entry, input_ids, input_ids, metadata, None, decode_metadata=runner._decode_metadata(metadata))
+    runner._fill_entry(entry, input_ids, input_ids, metadata, None, decode_metadata=decode_metadata)
     assert entry.static_metadata.shared_full_block_table.eq(6).all()
     assert entry.static_metadata.shared_full_slot_mapping.eq(-1).all()
 
@@ -241,7 +234,6 @@ def test_capture_preserves_live_checkpoints_on_success_and_failure(
     runner.bind_layer_caches([LayerCache(None, None, conv=conv, ssm=ssm)])
     metadata = _metadata()
     metadata.linear_state_indices = indices
-    metadata.has_initial_state = torch.ones_like(indices, dtype=torch.bool)
 
     def capture(entry: AclGraphEntry) -> None:
         capture_indices = entry.static_metadata.linear_state_indices.long()
@@ -260,7 +252,6 @@ def test_capture_preserves_live_checkpoints_on_success_and_failure(
     torch.testing.assert_close(conv[1:], original_conv[1:])
     torch.testing.assert_close(ssm[5:], original_ssm[5:])
     torch.testing.assert_close(metadata.linear_state_indices, indices)
-    assert metadata.has_initial_state.all()
 
 
 @pytest.mark.parametrize("mode", ["global", "thread_local"])
@@ -453,9 +444,6 @@ def test_admission_keeps_unsupported_and_invalid_input_order(runner: DecodeAclGr
     metadata.block_table = None
     with patch.object(runner, "_decode_metadata", wraps=runner._decode_metadata) as decode:
         assert runner.prepare_execution(input_ids.view(1, 2), metadata) is None
-        metadata.is_prefill = True
-        assert runner.prepare_execution(input_ids, metadata) is None
-        metadata.is_prefill = False
         with pytest.raises(ValueError, match="one leading row per decode token"):
             runner.prepare_execution(input_ids, metadata, mtp_topk_indices=torch.zeros(1, 2))
         decode.assert_not_called()
@@ -471,16 +459,16 @@ def test_metadata_reuse_keeps_dp_admission_errors(runner: DecodeAclGraphRunner) 
         runner.prepare_execution(input_ids, metadata)
 
     metadata.dp_execution_token_counts = (2, 2)
-    metadata.dp_is_decode = (1, 0)
+    metadata.dp_sequence_counts = (2, 1)
     assert runner.prepare_execution(input_ids, metadata) is None
-    metadata.dp_is_decode = (1, 1)
+    metadata.dp_sequence_counts = (2, 2)
     metadata.dp_execution_token_counts = (3, 2)
     with pytest.raises(RuntimeError, match="does not match the local input"):
         runner.prepare_execution(input_ids, metadata)
 
     metadata.dp_execution_token_counts = (2, 2)
     metadata.kv_seq_lens_host_values = [2]
-    with pytest.raises(RuntimeError, match="one host KV length per request"):
+    with pytest.raises(RuntimeError, match="one positive host KV length per request"):
         runner.prepare_execution(input_ids, metadata)
 
 
@@ -491,7 +479,7 @@ def test_metadata_reuse_preserves_dp_capture_and_replay_coordination(
     input_ids = torch.tensor([10, 20], dtype=torch.int32)
     metadata = _metadata()
     metadata.dp_execution_token_counts = (2, 2)
-    metadata.dp_is_decode = (1, 1)
+    metadata.dp_sequence_counts = (2, 2)
     monkeypatch.setattr("xllm.python.model_executor.runners.decode_acl_graph.dist.is_initialized", lambda: True)
     gather = Mock(side_effect=lambda tensor, **_: torch.cat((tensor, tensor)))
     reduce = Mock(side_effect=lambda tensor, **_: tensor.mul_(2))
@@ -540,7 +528,7 @@ def test_executor_reuses_non_causal_graph_with_fresh_preparation_and_rejects_cha
         page_size=4,
         is_mla=False,
         prepare_metadata=lambda metadata, **_kwargs: SimpleNamespace(
-            actual_seq_q=list(execution_q_cu_seq_lens(metadata)[1:]), query_ends=None
+            actual_seq_q=list(metadata.q_cu_seq_lens_host_values[1:]), query_ends=None
         ),
     )
     block_runner = DecodeAclGraphRunner(
@@ -569,8 +557,8 @@ def test_executor_reuses_non_causal_graph_with_fresh_preparation_and_rejects_cha
     metadata.paged_kv_indptr = None
     metadata.paged_kv_indices = None
     metadata.paged_kv_last_page_len = None
-    metadata.dp_execution_token_counts = tuple(count * query_width for count in ((2, 3) if dp_rank == 0 else (3, 2)))
-    metadata.dp_is_decode = (1, 1)
+    metadata.dp_sequence_counts = (2, 3) if dp_rank == 0 else (3, 2)
+    metadata.dp_execution_token_counts = tuple(count * query_width for count in metadata.dp_sequence_counts)
     tokens = torch.arange(2 * query_width, dtype=torch.int32)
 
     with patch.object(block_runner, "prepare_execution", wraps=block_runner.prepare_execution) as prepare:
@@ -580,7 +568,7 @@ def test_executor_reuses_non_causal_graph_with_fresh_preparation_and_rejects_cha
             assert prepare.call_count == step + 1
             entry = next(iter(block_runner._graphs.values()))
             assert entry.batch_size == 4 * query_width
-            assert entry.static_metadata.graph_q_cu_seq_lens_host_values == range(0, 4 * query_width + 1, query_width)
+            assert entry.static_metadata.q_cu_seq_lens_host_values == range(0, 4 * query_width + 1, query_width)
             assert entry.static_metadata.slot_mapping.tolist() == list(range(2 * query_width)) + [-1] * (
                 2 * query_width
             )

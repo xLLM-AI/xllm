@@ -28,7 +28,6 @@ from xllm.python.attention.backend import (
     LayerCache,
     SharedKVCacheLayout,
     detect_shared_kv_cache_layout,
-    execution_q_cu_seq_lens,
     resolve_linear_state_io_indices,
 )
 from xllm.python.layers.npu.qwen3_5.gdn_metadata import (
@@ -423,7 +422,7 @@ class Qwen3_5GdnMetadataBuilder:
             ):
                 raise ValueError("Qwen3.5 MTP requires contiguous int32 accepted lengths per logical sequence")
             return GdnVerifyMetadata(self._state_caches, state_indices, accepted, width, None)
-        q_cu_seq_lens = execution_q_cu_seq_lens(metadata)
+        q_cu_seq_lens = metadata.q_cu_seq_lens_host_values
         if len(q_cu_seq_lens) != batch_size + 1 or q_cu_seq_lens[-1] != input_batch.num_tokens_after_padding:
             raise ValueError("Qwen3.5 MTP q_cu_seq_lens must describe every request and packed token")
         lengths = [end - start for start, end in pairwise(q_cu_seq_lens)]

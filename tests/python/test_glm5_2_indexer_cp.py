@@ -26,6 +26,7 @@ import torch
 
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
+from xllm.python.layers.attention import Attention
 from xllm.python.model_executor.cp_utils import CpContext, cp_shard_positions, cp_shard_rows
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.models import glm5_2
@@ -103,7 +104,12 @@ def _indexer() -> glm5_2.Glm52Indexer:
 def _backend_and_metadata(
     quantized: bool, num_blocks: int = 2
 ) -> tuple[NpuPagedAttentionBackend, SimpleNamespace, LayerCache]:
-    backend = NpuPagedAttentionBackend(1, 1, 2, 1.0, 0, True, torch.device("cpu"), torch.float32)
+    backend = NpuPagedAttentionBackend(
+        Attention(1, 1, 2, sliding_window=0, layer_id=0, scale=1.0),
+        is_mla=True,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
     cache = LayerCache(
         key=torch.zeros(num_blocks, 2, 1, 2),
         value=torch.zeros(num_blocks, 2, 1, 2),
@@ -118,9 +124,6 @@ def _backend_and_metadata(
         kv_seq_lens_host_values=[3],
         q_cu_seq_lens=torch.tensor([0, 3]),
         q_cu_seq_lens_host_values=[0, 3],
-        is_prefill=True,
-        is_chunked_prefill=False,
-        is_mixed=False,
         has_kv_shard=False,
         kv_split_size=1,
     )
@@ -260,8 +263,6 @@ def test_cp_indexer_preserves_query_segments_and_cache_order(packed: bool, rank:
         metadata.kv_seq_lens = torch.tensor([8, 3])
         metadata.kv_seq_lens_host_values = [8, 3]
         metadata.q_cu_seq_lens = torch.tensor([0, 5, 6])
-        metadata.is_prefill = False
-        metadata.is_chunked_prefill = True
         global_hidden = torch.arange(1, 7).float().unsqueeze(1).expand(-1, 2)
         global_positions = torch.tensor([3, 4, 5, 6, 7, 2])
         transport_positions = [3, 0, 2, 0, 4, 0, 0, 0, 5, 0, 0, 0, 6, 7, 0, 0]

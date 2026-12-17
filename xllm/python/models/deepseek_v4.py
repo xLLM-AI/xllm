@@ -37,6 +37,7 @@ import os
 import threading
 from dataclasses import dataclass, field
 from functools import partial
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any, Sequence, TypeVar, cast
 
 import torch
@@ -1239,17 +1240,16 @@ class DeepseekV4MoE(nn.Module):
             self.cfg.ep_size,
         )
 
-    def _is_fused_mc2_prefill(self) -> bool:
+    def _use_fused_mc2(self) -> bool:
+        if in_acl_graph():
+            return True
         if self.cfg.model_type != "deepseek_v41" or self.tid2eid is not None:
             return False
-        metadata = get_forward_context().metadata
+        context = get_forward_context()
         if self.dp_size == 1:
-            return metadata.is_prefill or metadata.is_chunked_prefill
-        # The EP group must make the same choice even if a local DP rank has no prefill rows.
-        return any(
-            rows > 0 and not decode
-            for rows, decode in zip(metadata.raw_dp_execution_token_counts, metadata.dp_is_decode, strict=True)
-        )
+            return cast("DsaMetadata", context.metadata.dsa_metadata).max_query_len > 1
+        metadata = context.metadata
+        return metadata.raw_dp_execution_token_counts != metadata.dp_sequence_counts
 
     def forward(
         self,
@@ -1258,7 +1258,7 @@ class DeepseekV4MoE(nn.Module):
         *,
         input_norm: nn.Module | None = None,
     ) -> torch.Tensor:
-        if self._dispatch_scales is not None and (in_acl_graph() or self._is_fused_mc2_prefill()):
+        if self._dispatch_scales is not None and self._use_fused_mc2():
             return self._forward_fused_mc2(hidden, self._dispatch_scales, input_norm)
         if input_norm is not None:
             hidden = input_norm(hidden)
@@ -1531,17 +1531,20 @@ class _DeepseekV4ForwardSetup:
         metadata = context.metadata
         backend = cast("DsaAttentionBackend", context.attention_backend)
         cp_ctx = None
-        if (
-            self.cfg.cp_size > 1
-            and len(metadata.q_cu_seq_lens_host_values) > 1
-            and (metadata.is_prefill or metadata.is_chunked_prefill)
-        ):
-            cp_ctx = build_deepseek_v4_cp_context(
-                self.cfg.cp_size,
-                self.cfg.cp_rank,
-                *cp_host_seq_lens(metadata, include_prefix=True),
-                positions.device,
+        if self.cfg.cp_size > 1:
+            offsets = metadata.q_cu_seq_lens_host_values
+            multi_token = (
+                len(offsets) > 1 and offsets.step > 1
+                if isinstance(offsets, range)
+                else any(end - start > 1 for start, end in pairwise(offsets))
             )
+            if multi_token:
+                cp_ctx = build_deepseek_v4_cp_context(
+                    self.cfg.cp_size,
+                    self.cfg.cp_rank,
+                    *cp_host_seq_lens(metadata, include_prefix=True),
+                    positions.device,
+                )
 
         graph_mode = metadata.dsa_graph_mode
         if not graph_mode or metadata.dsa_metadata is None:

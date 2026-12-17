@@ -19,7 +19,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-import torch.distributed as dist
 from torch.distributed import ProcessGroup
 from xllm_kernel.ops.kv_cache import reshape_paged_cache
 
@@ -28,15 +27,10 @@ from xllm.python.attention.backend import (
     LayerCache,
     normalize_attention_lse,
 )
-from xllm.python.attention.dense_dcp_execution import DenseDcpFia
+from xllm.python.attention.dense_dcp_execution import DenseDcpFia, merge_dcp_context
 from xllm.python.attention.dense_dcp_metadata import DenseDcpMetadata
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
 from xllm.python.distributed import AllGatherContext, finish_all_gather, start_all_gather
-from xllm.python.kernels_npu.triton.dcp_packed_a2a import (
-    fused_dcp_lse_combine,
-    pack_dcp_output_lse,
-    packed_send_shape,
-)
 from xllm.python.model_executor.forward_context import get_execution_buffer, get_execution_context, in_acl_graph
 
 if TYPE_CHECKING:
@@ -48,26 +42,14 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
 
     def __init__(
         self,
-        num_heads: int,
-        num_kv_heads: int,
-        head_dim: int,
-        scale: float,
+        layer: Attention,
         device: torch.device,
         dtype: torch.dtype,
         dcp_group: ProcessGroup,
     ) -> None:
-        super().__init__(
-            num_heads=num_heads,
-            num_kv_heads=num_kv_heads,
-            head_dim=head_dim,
-            scale=scale,
-            sliding_window=0,
-            is_mla=False,
-            device=device,
-            dtype=dtype,
-        )
+        super().__init__(layer, is_mla=False, device=device, dtype=dtype)
         self._dcp_group = dcp_group
-        self._fia = DenseDcpFia(num_heads * dcp_group.size(), scale, dtype)
+        self._fia = DenseDcpFia(self.num_heads * dcp_group.size(), self.scale, dtype)
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         super().bind_kv_caches(kv_caches)
@@ -108,7 +90,7 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
         value = v.view(num_tokens, self.num_kv_heads, self.head_dim).contiguous()
 
         query_gather: AllGatherContext | None = None
-        if dcp_metadata.merge_current_chunk or not dcp_metadata.is_prefill:
+        if dcp_metadata.local_kv_lengths:
             query_gather = start_all_gather(query, dim=1, group=self._dcp_group)
 
         reshape_paged_cache(
@@ -131,12 +113,8 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
             current_output, current_lse = self._run_current_chunk_attention(gathered_query, key, value, dcp_metadata)
             local_head_start = self._dcp_group.rank() * self.num_heads
             local_head_end = local_head_start + self.num_heads
+            current_lse = normalize_attention_lse(current_lse, current_output)[:, local_head_start:local_head_end]
             current_output = current_output[:, local_head_start:local_head_end]
-            current_lse = normalize_attention_lse(
-                current_lse,
-                num_tokens,
-                self.num_heads * self._dcp_group.size(),
-            )[:, local_head_start:local_head_end]
             if not dcp_metadata.has_context and not in_acl_graph():
                 return current_output.reshape(num_tokens, self.num_heads * self.head_dim)
 
@@ -161,40 +139,8 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
                     device=gathered_query.device,
                 ),
             )
-        num_heads = int(context_output.shape[1])
-        head_dim = self.head_dim
-        dcp_size = self._dcp_group.size()
-        lse = normalize_attention_lse(context_lse, num_tokens, num_heads)
-        lse.masked_fill_(dcp_metadata.empty_kv_shards[:num_tokens], -torch.inf)
-
-        send_shape = packed_send_shape(
-            num_tokens, num_heads, head_dim, dcp_size, scatter_dim=1, dtype=context_output.dtype
-        )
-        send = get_execution_buffer(
-            ("DCP_PACKED_A2A_SEND", *send_shape, str(context_output.dtype)),
-            lambda: torch.empty(send_shape, dtype=context_output.dtype, device=context_output.device),
-        )
-        recv = get_execution_buffer(
-            ("DCP_PACKED_A2A_RECV", *send_shape, str(context_output.dtype)),
-            lambda: torch.empty(send_shape, dtype=context_output.dtype, device=context_output.device),
-        )
-        merged = get_execution_buffer(
-            ("DCP_MERGE_OUT", num_tokens, num_heads // dcp_size, head_dim, str(context_output.dtype)),
-            lambda: torch.empty(
-                (num_tokens, num_heads // dcp_size, head_dim),
-                dtype=context_output.dtype,
-                device=context_output.device,
-            ),
-        )
-        pack_dcp_output_lse(context_output, lse, dcp_size, scatter_dim=1, send=send)
-        dist.all_to_all_single(recv, send, group=self._dcp_group)
-        output = fused_dcp_lse_combine(
-            recv,
-            head_dim,
-            scatter_dim=1,
-            output=merged,
-            local_output=current_output,
-            local_lse=current_lse,
+        output = merge_dcp_context(
+            context_output, context_lse, dcp_metadata, self._dcp_group, current_output, current_lse
         )
         return output.reshape(num_tokens, self.num_heads * self.head_dim)
 

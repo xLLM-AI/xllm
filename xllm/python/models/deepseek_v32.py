@@ -1710,11 +1710,13 @@ class DeepseekV3MoE(nn.Module):
         if not self._mega_moe_enabled:
             return False
         metadata = get_forward_context().metadata
+        if getattr(metadata, "mega_moe_token_mask", None) is not None:
+            return True
         if self.dp_size > 1:
-            dp_is_decode = getattr(metadata, "dp_is_decode", None)
-            if dp_is_decode is None or len(dp_is_decode) != self.dp_size or not all(dp_is_decode):
-                return False
-        return not (metadata.is_prefill or metadata.is_chunked_prefill)
+            counts = metadata.dp_execution_token_counts
+            return len(counts) == self.dp_size and counts == metadata.dp_sequence_counts
+        offsets = metadata.q_cu_seq_lens_host_values
+        return offsets[-1] == len(offsets) - 1
 
     def _mega_moe_token_mask(self, hidden: torch.Tensor) -> torch.Tensor | None:
         if hidden.shape[0] == 0:
@@ -1956,10 +1958,7 @@ class DeepseekV3MoE(nn.Module):
             execution_token_counts = list(ctx.metadata.dp_execution_token_counts)
             local_tokens = hidden.shape[0]
             is_graph = ctx.execution_state is not None
-            is_prefill = ctx.metadata.is_prefill or ctx.metadata.is_chunked_prefill
-            dp_is_decode = getattr(ctx.metadata, "dp_is_decode", None)
-            all_decode = dp_is_decode is not None and all(dp_is_decode)
-            if is_graph or is_prefill or not all_decode:
+            if is_graph or execution_token_counts != list(getattr(ctx.metadata, "dp_sequence_counts", ())):
                 padded_tokens = max(execution_token_counts)
                 pad_size = padded_tokens - local_tokens
                 if pad_size > 0:

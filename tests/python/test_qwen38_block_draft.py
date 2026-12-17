@@ -228,7 +228,6 @@ def _gdn_input_batch(scheduled: tuple[int, ...]) -> InputBatch:
         positions=torch.zeros(total, dtype=torch.long),
         num_tokens=total,
         query_start_loc=tuple(boundaries),
-        is_prefilling=(True,) * len(scheduled),
         is_padding=None,
     )
 

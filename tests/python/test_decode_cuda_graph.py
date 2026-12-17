@@ -53,10 +53,6 @@ def test_cuda_graph_output_snapshots_preserve_structure_and_ownership(kind: str)
         if reference is None:
             assert result is None
             continue
-        assert result is not None
-        assert result.shape == (3, *reference.shape[1:])
-        assert result.dtype == reference.dtype
-        assert result.device == reference.device
         expected = reference[:3].clone()
         reference.add_(1000)
         torch.testing.assert_close(result, expected, rtol=0, atol=0)
@@ -119,9 +115,9 @@ def test_qwen3_cuda_graph_preserves_outputs_across_replays(
     assert isinstance(graph_runner, DecodeCudaGraphRunner)
     lengths = [0, 0, 0]
     retained: list[tuple[torch.Tensor, torch.Tensor]] = []
+    offsets = torch.arange(query_width, dtype=torch.int32, device=device)
     for step, requests in enumerate(((0, 1, 2), (0,), (2, 0), (1, 2, 0), (2, 1, 0))):
         batch_size = len(requests)
-        offsets = torch.arange(query_width, dtype=torch.int32, device=device)
         tokens = (
             torch.tensor([11 + request + step for request in requests], dtype=torch.int32, device=device)[:, None]
             + offsets
@@ -139,20 +135,19 @@ def test_qwen3_cuda_graph_preserves_outputs_across_replays(
         # Give each request a separate reversed physical page; rows may reorder.
         pages = torch.tensor([3 - request for request in requests], dtype=torch.int32, device=device)
         metadata = SimpleNamespace(
-            is_prefill=False,
-            is_chunked_prefill=False,
             q_cu_seq_lens_host_values=list(range(0, (batch_size + 1) * query_width, query_width)),
             q_cu_seq_lens=torch.arange(0, query_width * batch_size + 1, query_width, dtype=torch.int32, device=device),
             slot_mapping=pages.repeat_interleave(query_width) * 128 + positions,
             kv_cu_seq_lens=torch.tensor(cumulative_lengths, dtype=torch.int32, device=device),
+            kv_seq_lens_host_values=per_seq_lengths,
             kv_seq_lens_host=torch.tensor(per_seq_lengths, dtype=torch.int32),
             paged_kv_indptr=torch.arange(batch_size + 1, dtype=torch.int32, device=device),
             paged_kv_indices=pages,
             paged_kv_last_page_len=torch.tensor(per_seq_lengths, dtype=torch.int32, device=device),
         )
-        assert graph_runner.can_execute(tokens, metadata)
         expected = executors[0].execute(tokens, positions, metadata)
-        actual = executors[1].execute(tokens, positions, metadata)
+        actual = graph_runner.execute(tokens, positions, metadata)
+        assert actual is not None
         if layers_to_capture:
             assert isinstance(expected, tuple) and isinstance(actual, tuple)
             assert len(actual) == 2

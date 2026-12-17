@@ -1167,14 +1167,8 @@ class _V41ForwardHarness:
         positions: torch.Tensor,
         kv_lens: list[int],
         q_lens: list[int],
-        *,
-        is_prefill: bool,
-        is_chunked_prefill: bool = False,
     ) -> torch.Tensor:
         metadata = SimpleNamespace(
-            is_prefill=is_prefill,
-            is_chunked_prefill=is_chunked_prefill,
-            is_mixed=False,
             multi_block_tables=[self.swa_bt, self.tok1_bt, self.tok2_bt],
             kv_seq_lens_host=torch.tensor(kv_lens, dtype=torch.int32, device=_HOST_DEVICE),
             kv_seq_lens_host_values=list(kv_lens),
@@ -1241,9 +1235,6 @@ def test_decoder_bounded_replay_keeps_full_source_rows_and_sample_addresses(enab
     if enabled:
         tables.append(swa_table.flip(0))
     metadata = SimpleNamespace(
-        is_prefill=True,
-        is_chunked_prefill=False,
-        is_mixed=False,
         is_target_verify=False,
         dp_execution_token_counts=[],
         multi_block_tables=tables,
@@ -1656,7 +1647,7 @@ def test_mhc_final_merge_is_learned_weighted_sum() -> None:
 
     input_ids = torch.randint(0, lm.cfg.vocab_size, (5,)).to(device)
     with torch.inference_mode():
-        hidden = harness.step(input_ids, torch.arange(5, device=device), [5], [5], is_prefill=True)
+        hidden = harness.step(input_ids, torch.arange(5, device=device), [5], [5])
 
     last = captured[5]
     earlier = captured[4]
@@ -1687,7 +1678,6 @@ def test_forward_smoke_and_prefill_decode_consistency() -> None:
             torch.arange(prompt_len, device=device).repeat(n_seqs),
             [prompt_len] * n_seqs,
             [prompt_len] * n_seqs,
-            is_prefill=True,
         )
     assert torch.isfinite(hidden.float()).all()
     prefill_logits = harness.logits(hidden)
@@ -1727,7 +1717,6 @@ def test_forward_smoke_and_prefill_decode_consistency() -> None:
                 torch.full((n_seqs,), position, device=device),
                 [position + 1] * n_seqs,
                 [1] * n_seqs,
-                is_prefill=False,
             )
         assert torch.isfinite(step_hidden.float()).all()
     second_block_rows = prompt_len - cfg.sliding_window + decode_steps
@@ -1749,7 +1738,6 @@ def test_forward_smoke_and_prefill_decode_consistency() -> None:
                 torch.full((n_seqs,), position, device=device),
                 [position + 1] * n_seqs,
                 [1] * n_seqs,
-                is_prefill=False,
             )
         replay_logits.append(replay.logits(step_hidden))
     for position in range(prompt_len):
@@ -2012,7 +2000,7 @@ def test_engram_prefill_populates_cache_and_stages_embeddings() -> None:
     harness = _V41ForwardHarness(lm, _DSV41_FORWARD_CONFIG, 1, torch.float32, device=device)
     input_ids = torch.randint(0, cfg.vocab_size, (prompt_len,), device=device)
     with torch.inference_mode():
-        harness.step(input_ids, torch.arange(prompt_len, device=device), [prompt_len], [prompt_len], is_prefill=True)
+        harness.step(input_ids, torch.arange(prompt_len, device=device), [prompt_len], [prompt_len])
     state = cast("EngramHashState", lm.model.engram_hash)
     expected = cast("torch.Tensor", state.token_map)[input_ids].to(torch.int32)
     cache = cast("torch.Tensor", state._cache)
@@ -2434,9 +2422,7 @@ def test_graph_tables_preserve_logical_swa_and_token_capacity(max_model_len: int
     assert tables[0].shape == (2, columns)
     storage = tables[0].data_ptr()
     backend.bind_kv_caches(_allocate_v41_layer_caches(cfg, n_seqs=2, dtype=torch.float32))
-    static = SimpleNamespace(
-        multi_block_tables=tables, dsa_graph_token_capacity=max_model_len, q_cu_seq_lens_host_values=[0, 1, 2]
-    )
+    static = SimpleNamespace(multi_block_tables=tables, num_actual_requests=2)
     runner = DecodeAclGraphRunner.__new__(DecodeAclGraphRunner)
     runner.attention_backend = backend
     for length in (window - 1, window, window + 1, 2 * window - 1, 2 * window, 2 * window + 1, max_model_len):
@@ -2521,8 +2507,6 @@ def test_native_target_graph_refreshes_tables_across_kv_lengths() -> None:
         # One logical request, six physical verify rows. No flat slots, host
         # lengths or token-row CSR are needed to prepare the native graph.
         metadata = SimpleNamespace(
-            is_prefill=False,
-            is_chunked_prefill=False,
             q_cu_seq_lens_host_values=[0, 6],
             dp_execution_token_counts=(6,) * 4,
             dp_global_kv_max_seq_lens=(anchor + 1,) * 4,
@@ -2768,8 +2752,6 @@ def test_empty_dp_attention_has_no_history_or_cache_writes(
         multi_block_tables=[],
         kv_seq_lens_host=torch.ones(rows, dtype=torch.int32),
         q_cu_seq_lens_host_values=[0],
-        is_prefill=False,
-        is_chunked_prefill=False,
         dsa_metadata=None,
         dsa_positions=torch.zeros(rows, dtype=torch.int64),
         dsa_cos_sin=None,

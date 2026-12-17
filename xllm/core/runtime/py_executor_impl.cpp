@@ -264,8 +264,6 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
           options.num_speculative_tokens(),
           options.speculative_algorithm(),
           options.is_draft_engine()));
-  requires_input_batch_metadata_ =
-      py_executor_.attr("requires_input_batch_metadata").cast<bool>();
   prepares_graph_input_ =
       py_executor_.attr("prepares_graph_input").cast<bool>();
   supports_layerwise_kv_load_ =
@@ -299,11 +297,7 @@ std::optional<bool> PyExecutorImpl::write_context_kv(
   PyCausalLM::set_active_instance(py_causal_lm_);
   bind_kv_caches(kv_caches);
   py::object output = py_executor_.attr(/*key=*/"write_context_kv")(
-      target_hidden,
-      positions,
-      slots,
-      py_layer_synchronizer(params),
-      params.meta.batch_forward_type.is_decode());
+      target_hidden, positions, slots, py_layer_synchronizer(params));
   return output.cast<bool>();
 }
 
@@ -376,10 +370,6 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
 
   py::object py_metadata =
       py::cast(PyAttentionMetadataView(attn_metadata, params));
-  py::object py_is_prefilling =
-      requires_input_batch_metadata_ && params.meta.is_prefilling_
-          ? py::cast(*params.meta.is_prefilling_)
-          : py::none();
   COUNTER_INC(num_model_execution_total_eager);
 
   py::object input_embedding =
@@ -533,7 +523,6 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
                                    expert_load_data,
                                    eplb_decode_token_mask,
                                    params.meta.is_graph_warmup,
-                                   py_is_prefilling,
                                    **graph_kwargs);
   if (py::isinstance<py::tuple>(hidden_obj)) {
     py::tuple output = hidden_obj.cast<py::tuple>();

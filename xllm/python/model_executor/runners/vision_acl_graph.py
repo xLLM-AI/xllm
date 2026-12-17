@@ -45,7 +45,7 @@ import torch.nn as nn
 
 from scripts.logger import logger
 from xllm.python.model_executor.runners.acl_graph import _get_graph_pool, device_capture_lock
-from xllm.python.model_executor.runners.decode_cuda_graph import _CAPTURE_WARMUP_STEPS
+from xllm.python.model_executor.runners.graph import CAPTURE_WARMUP_STEPS
 from xllm.python.platform import current_platform
 
 # The layout of one encode: every image's (t, h, w) in order, plus the
@@ -151,7 +151,7 @@ class VisionAclGraphRunner:
         stream.wait_stream(caller_stream)
         capture_lock = device_capture_lock(self.device)
         with torch.npu.stream(stream):
-            for _ in range(_CAPTURE_WARMUP_STEPS):
+            for _ in range(CAPTURE_WARMUP_STEPS):
                 self.vision_model(static_pixels, grid_rows)
             stream.synchronize()
             graph = torch.npu.NPUGraph()

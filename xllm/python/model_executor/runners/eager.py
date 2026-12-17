@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
+
 import torch
 
 from xllm.python.attention.backend import AttentionMetadata
@@ -50,16 +52,15 @@ class EagerRunner(BaseRunner):
         deepstack_input_embeds: tuple[torch.Tensor, ...] | None = None,
     ) -> ModelExecutionOutput:
         cp_context = None
-        is_mla = self.attention_backend.is_mla
-        use_cp_context = (
+        if (
             self.cp_size > 1
-            and len(metadata.q_cu_seq_lens_host_values) > 1
-            and (metadata.is_prefill or (is_mla and metadata.is_chunked_prefill))
-        )
-        if use_cp_context and is_mla and metadata.is_mixed:
-            raise NotImplementedError("Python Context-Parallel does not support mixed batches")
-        if use_cp_context:
-            q_seq_lens, kv_seq_lens = cp_host_seq_lens(metadata, include_prefix=is_mla)
+            and mtp_topk_indices is None
+            and any(end - start > 1 for start, end in pairwise(metadata.q_cu_seq_lens_host_values))
+        ):
+            is_mla = self.attention_backend.is_mla
+            q_seq_lens, kv_seq_lens = cp_host_seq_lens(
+                metadata, include_prefix=is_mla or metadata.kv_seq_lens_host is not None
+            )
             packed_rows = metadata.q_cu_seq_lens_host_values[-1]
             if input_ids.ndim != 1 or input_ids.numel() != packed_rows:
                 raise ValueError("CP packed input_ids must contain one token per host query row")
@@ -67,7 +68,7 @@ class EagerRunner(BaseRunner):
                 raise ValueError("CP packed positions must contain one position per host query row")
             if input_embedding is not None and (input_embedding.ndim == 0 or input_embedding.shape[0] != packed_rows):
                 raise ValueError("CP packed input_embedding must contain one embedding per host query row")
-            if self.attention_backend.uses_executor_cp_context:
+            if self.attention_backend.uses_executor_cp_context and (is_mla or q_seq_lens == kv_seq_lens):
                 cp_context = build_cp_context(
                     q_seq_lens,
                     kv_seq_lens,
@@ -80,7 +81,6 @@ class EagerRunner(BaseRunner):
         # sharded MLA backend enters CP collectives during prepare, so rejecting
         # unsupported batches afterwards could leave peer ranks deadlocked.
         execution_contexts = self._build_execution_contexts(metadata, input_batch)
-        self.attention_backend.prepare(metadata)
 
         with forward_context(
             ForwardContext(
@@ -95,6 +95,7 @@ class EagerRunner(BaseRunner):
                 kv_load=kv_load,
             )
         ):
+            self.attention_backend.prepare(metadata)
             if deepstack_input_embeds is not None:
                 output = self.model(
                     input_ids, positions, input_embedding, deepstack_input_embeds=deepstack_input_embeds
