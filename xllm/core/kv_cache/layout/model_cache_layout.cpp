@@ -403,8 +403,6 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
     CHECK(!args.enable_mla() && args.index_n_heads() == 0)
         << "Native CUDA KV formats require standard full attention.";
     CHECK(args.head_dim() == 128 || args.head_dim() == 256);
-    CHECK_EQ(get_kv_cache_storage_head_dim(args), args.head_dim())
-        << "Native quantized KV does not support padded head dimensions.";
 #endif
   }
   kpool_layout_ = options.kpool_layout.value_or(
@@ -558,8 +556,7 @@ void ModelCacheLayout::initialize_storage_geometry(const ModelArgs& args) {
       }
     }
   } else {
-    key_block_shape_ = {
-        block_size_, n_local_kv_heads_, get_kv_cache_storage_head_dim(args)};
+    key_block_shape_ = {block_size_, n_local_kv_heads_, args.head_dim()};
     value_block_shape_ = key_block_shape_;
   }
   if (enable_indexer_cache_) {
@@ -654,8 +651,7 @@ void ModelCacheLayout::initialize_costs(const ModelArgs& args,
       }
     }
   } else {
-    slot_size_ = 2 * cache_dtype_size * get_kv_cache_storage_head_dim(args) *
-                 n_local_kv_heads_;
+    slot_size_ = 2 * cache_dtype_size * args.head_dim() * n_local_kv_heads_;
   }
   if (enable_kv_cache_quant_ && !enable_mla_kv_cache_quant_) {
     scale_slot_size_ = args.enable_mla()

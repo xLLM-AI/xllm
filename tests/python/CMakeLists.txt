@@ -19,13 +19,12 @@ if(USE_NPU)
   file(GLOB test_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test_*.py")
   # These modules require a CUDA device and contain no NPU-testable cases.
   list(FILTER test_sources EXCLUDE REGEX
-    "/test_(kda_triton_ops|triton_ops|phi3_cuda)\\.py$")
+    "/test_(kda_triton_ops|triton_ops)\\.py$")
 elseif(USE_CUDA)
   # Register the CUDA model path and its shared loading/backend regressions.
   # The remaining Python suite includes NPU-specific imports and entrypoints.
   set(test_sources)
-  foreach(test_name IN ITEMS phi3 phi3_checkpoint phi3_cuda
-      native_fp8_cache native_xqa_decode
+  foreach(test_name IN ITEMS native_fp8_cache native_xqa_decode
       registry decode_cuda_graph model_executor pybind_native_extension_api)
     list(APPEND test_sources "${CMAKE_CURRENT_SOURCE_DIR}/test_${test_name}.py")
   endforeach()
@@ -50,10 +49,6 @@ foreach(test_source IN LISTS test_sources)
     # Preserve serial device use within the former single pytest process.
     RESOURCE_LOCK python_tests)
 endforeach()
-if(USE_CUDA)
-  # pytest returns 5 when this entire module skips for an optional dependency.
-  set_tests_properties(python_tests.phi3_cuda PROPERTIES SKIP_RETURN_CODE 5)
-endif()
 
 # Distributed NZ tests are standalone torchrun entrypoints; pytest skips them.
 if(USE_NPU)
