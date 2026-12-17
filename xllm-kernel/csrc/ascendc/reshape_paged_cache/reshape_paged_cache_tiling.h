@@ -4,7 +4,8 @@
 
 #include <cstdint>
 
-constexpr uint32_t kCacheTileBytes = 64 * 1024;
+// Two 88 KiB tiles and up to 2816 int32 slots occupy 187 KiB of UB.
+constexpr uint32_t kCacheTileBytes = 88 * 1024;
 
 struct ReshapePagedCacheTiling {
   uint32_t tokens;
