@@ -113,6 +113,9 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
   const bool minimax_h3 = context.model_type() == "MiniMaxH3ModularPipeline";
   const bool wan_i2v = context.model_type() == "WanImageToVideoPipeline";
   py::kwargs pipeline_args;
+  if (wan_i2v) {
+    pipeline_args["dual_transformer"] = context.has_component("transformer_2");
+  }
   pipeline_args["laser_attention_enabled"] =
       config.dit_laser_attention_enabled();
 #if defined(USE_NPU)
