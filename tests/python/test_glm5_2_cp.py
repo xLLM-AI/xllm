@@ -22,11 +22,14 @@ import pytest
 import torch
 import torch.nn as nn
 
+from tests.python.model_config_test_utils import make_model_config
 from xllm.python import kernels
 from xllm.python.attention.backend import MlaPreprocessContext
+from xllm.python.model_config import ModelRuntime, ParallelConfig
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.model_loader.sharding import moe_shard
 from xllm.python.models import deepseek_v32, glm5_2
+from xllm.python.models.glm5_2 import glm52_config
 
 
 class _Embedding(nn.Module):
@@ -112,7 +115,7 @@ def _make_model(events: list[str]) -> tuple[glm5_2.Glm52Model, list[_DecoderLaye
     model = glm5_2.Glm52Model.__new__(glm5_2.Glm52Model)
     nn.Module.__init__(model)
     layers = [_DecoderLayer(layer_id, events) for layer_id in range(2)]
-    model.cfg = glm5_2.Glm52Config()
+    model.cfg, model.runtime = make_model_config(glm52_config, {})
     model.embed_tokens = _Embedding(events)
     model.layers = nn.ModuleList(layers)
     model.norm = _Norm(events)
@@ -251,7 +254,7 @@ def test_cp_moe_materializes_global_rows_before_expert_reduction(ep_size: int) -
     moe = glm5_2.Glm52MoE.__new__(glm5_2.Glm52MoE)
     nn.Module.__init__(moe)
     moe.ep_size = ep_size
-    moe.cfg = SimpleNamespace(enable_attn_dp_weight_sharding=False)
+    moe.runtime = ModelRuntime(parallel=ParallelConfig(enable_attn_dp_weight_sharding=False))
     cp_context = object()
     local_hidden = torch.tensor([[30.0], [10.0]])
     global_hidden = torch.tensor([[10.0], [20.0], [30.0], [40.0]])
@@ -319,18 +322,20 @@ def test_glm_moe_finalize_orders_stream_dependencies(gate_overlap: bool) -> None
     nn.Module.__init__(moe)
     moe.ep_size = 1
     moe.moe_tp_size = 1
-    moe.cfg = SimpleNamespace(
-        ep_size=1,
-        tp_size=1,
-        tp_rank=0,
-        moe_tp_size=1,
-        moe_tp_rank=0,
-        dp_size=1,
-        cp_size=1,
-        enable_attn_dp_weight_sharding=False,
-        norm_topk_prob=True,
+    moe.runtime = ModelRuntime(
+        parallel=ParallelConfig(
+            ep_size=1,
+            tp_size=1,
+            tp_rank=0,
+            moe_tp_size=1,
+            moe_tp_rank=0,
+            dp_size=1,
+            cp_size=1,
+            enable_attn_dp_weight_sharding=False,
+        )
     )
-    moe.expert_shard = moe_shard(moe.cfg)
+    moe.cfg = SimpleNamespace(norm_topk_prob=True)
+    moe.expert_shard = moe_shard(moe.runtime.parallel)
     moe._gate_overlap_enabled = gate_overlap
     moe._fine_overlap_enabled = False
     moe._enable_moe_finalize_routing = True
@@ -433,17 +438,19 @@ def test_glm_ep1_moe_finalize_combines_permuted_routing_before_tp_reduce(
     cp_size = size if mode == "cp" else 1
     dp_size = size if mode == "dp" else 1
     moe.moe_tp_size = size if mode == "cp" else 2 * size
-    moe.cfg = SimpleNamespace(
-        ep_size=1,
-        tp_size=2,
-        tp_rank=0,
-        moe_tp_size=moe.moe_tp_size,
-        moe_tp_rank=0,
-        dp_size=dp_size,
-        cp_size=cp_size,
-        enable_attn_dp_weight_sharding=False,
+    moe.runtime = ModelRuntime(
+        parallel=ParallelConfig(
+            ep_size=1,
+            tp_size=2,
+            tp_rank=0,
+            moe_tp_size=moe.moe_tp_size,
+            moe_tp_rank=0,
+            dp_size=dp_size,
+            cp_size=cp_size,
+            enable_attn_dp_weight_sharding=False,
+        )
     )
-    moe.expert_shard = moe_shard(moe.cfg)
+    moe.expert_shard = moe_shard(moe.runtime.parallel)
     moe._enable_moe_finalize_routing = True
     permuted = torch.tensor([[1.0], [2.0], [3.0]])
     probs = torch.tensor([[0.25], [0.5], [0.75]])
@@ -584,12 +591,8 @@ def test_glm_attention_preserves_o_projection_dtype_for_tensor_parallel() -> Non
     attention.v_head_dim = 2
     attention.layer_id = 0
     attention._use_fused_mla_decode = False
-    attention.cfg = SimpleNamespace(
-        tp_size=2,
-        layerwise_split_size=1,
-        layerwise_split_rank=0,
-        indexer_rope_interleave=True,
-    )
+    attention.runtime = ModelRuntime(parallel=ParallelConfig(tp_size=2, layerwise_split_size=1, layerwise_split_rank=0))
+    attention.cfg = SimpleNamespace(indexer_rope_interleave=True)
     attention.W_UK = torch.ones(1, 1, 1)
     attention.W_UV = torch.ones(1, 1, 2)
 
@@ -663,12 +666,8 @@ def test_glm_attention_reuse_updates_index_cache() -> None:
     attention.kv_lora_rank = 1
     attention.v_head_dim = 2
     attention.layer_id = 0
-    attention.cfg = SimpleNamespace(
-        tp_size=1,
-        layerwise_split_size=1,
-        layerwise_split_rank=0,
-        indexer_rope_interleave=True,
-    )
+    attention.runtime = ModelRuntime(parallel=ParallelConfig(tp_size=1, layerwise_split_size=1, layerwise_split_rank=0))
+    attention.cfg = SimpleNamespace(indexer_rope_interleave=True)
     attention.W_UK = torch.ones(1, 1, 1)
     attention.W_UV = torch.ones(1, 1, 2)
     attention.indexer = MagicMock()
@@ -744,12 +743,8 @@ def test_glm_attention_fused_decode_preprocesses_and_writes_cache_once(
     attention.kv_lora_rank = 1
     attention.v_head_dim = 2
     attention.layer_id = 0
-    attention.cfg = SimpleNamespace(
-        tp_size=1,
-        layerwise_split_size=1,
-        layerwise_split_rank=0,
-        indexer_rope_interleave=True,
-    )
+    attention.runtime = ModelRuntime(parallel=ParallelConfig(tp_size=1, layerwise_split_size=1, layerwise_split_rank=0))
+    attention.cfg = SimpleNamespace(indexer_rope_interleave=True)
     attention._combined_qkv = SimpleNamespace(
         _dynamic_activation=False,
         input_scale=torch.ones(1),
@@ -880,12 +875,8 @@ def test_glm_attention_dynamic_fused_decode_reuses_topk_after_cache_write() -> N
     attention.kv_lora_rank = 1
     attention.v_head_dim = 2
     attention.layer_id = 0
-    attention.cfg = SimpleNamespace(
-        tp_size=1,
-        layerwise_split_size=1,
-        layerwise_split_rank=0,
-        indexer_rope_interleave=True,
-    )
+    attention.runtime = ModelRuntime(parallel=ParallelConfig(tp_size=1, layerwise_split_size=1, layerwise_split_rank=0))
+    attention.cfg = SimpleNamespace(indexer_rope_interleave=True)
     attention._combined_qkv = SimpleNamespace(
         _dynamic_activation=True, weight=torch.empty(0), weight_scale=torch.empty(0)
     )

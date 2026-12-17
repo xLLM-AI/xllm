@@ -19,8 +19,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol
 
 import torch
+from transformers import PretrainedConfig
 
-from xllm.python.layers.qwen3_5.common import Qwen3_5GatedDeltaNetConfig
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 
 if TYPE_CHECKING:
@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
 
 class _GdnWeightViews(Protocol):
-    cfg: Qwen3_5GatedDeltaNetConfig
+    cfg: PretrainedConfig
     conv1d_weight: torch.nn.Parameter
     norm_weight: torch.nn.Parameter
     out_proj: RowParallelLinear
@@ -38,7 +38,7 @@ def shard_qkv_rows(
     state: ScopedWeightLoader,
     tensor: torch.Tensor,
     local_name: str,
-    cfg: Qwen3_5GatedDeltaNetConfig,
+    cfg: PretrainedConfig,
     context: ParallelLoadContext,
 ) -> torch.Tensor:
     """Split checkpoint Q/K/V rows and pack this rank's local TP shard."""

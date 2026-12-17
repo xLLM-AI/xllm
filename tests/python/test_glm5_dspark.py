@@ -20,18 +20,19 @@ from typing import cast
 import pytest
 import torch
 
-from tests.python.model_config_test_utils import split_parallel_config
+from tests.python.model_config_test_utils import make_model_config, split_parallel_config
 from xllm.python import kernels
 from xllm.python.attention.backend import LayerCache
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.models import glm5_dspark
+from xllm.python.models.dspark import validate_dspark_config
 from xllm.python.models.glm5_dspark import (
     Glm5DSparkAttention,
-    Glm5DSparkConfig,
     Glm5DSparkForCausalLM,
     Glm5DSparkModel,
     _apply_rope,
+    glm5_dspark_config,
 )
 
 
@@ -88,7 +89,8 @@ class _StateDict:
 
 
 def test_speculators_config_uses_mla_dimensions_and_nested_rope() -> None:
-    config = Glm5DSparkConfig.from_dict(
+    config, runtime = make_model_config(
+        glm5_dspark_config,
         {
             "speculators_model_type": "dspark",
             "markov_rank": 256,
@@ -108,13 +110,13 @@ def test_speculators_config_uses_mla_dimensions_and_nested_rope() -> None:
                 ),
             ),
         },
-        {},
     )
-    config.validate()
-    assert config.head_dim == 256
-    assert config.n_kv_heads == 1
-    assert config.rope_theta == 8000000
-    assert config.n_layers == 5
+    validate_dspark_config(config, runtime)
+    assert config.qk_head_dim == 256
+    assert config.head_dim == config.qk_rope_head_dim == 64
+    assert config.num_key_value_heads == 1
+    assert config.rope_parameters["rope_theta"] == 8000000
+    assert config.num_hidden_layers == 5
     assert config.kv_lora_rank + config.qk_rope_head_dim == 576
 
 
@@ -196,9 +198,9 @@ def test_context_writes_compressed_latent_and_rotary_cache_only(
 
 def test_attention_tp_loads_head_shards_and_replicated_latents(model: Glm5DSparkForCausalLM) -> None:
     tensors = {key: value.detach().clone() for key, value in model.model.layers[0].self_attn.state_dict().items()}
-    cfg = Glm5DSparkConfig.from_dict(*split_parallel_config(_config(tp_size=2, tp_rank=1)))
-    cfg.validate()
-    attention = Glm5DSparkAttention(cfg, 0, torch.device("cpu"))
+    cfg, runtime = make_model_config(glm5_dspark_config, _config(tp_size=2, tp_rank=1))
+    validate_dspark_config(cfg, runtime)
+    attention = Glm5DSparkAttention(cfg, runtime, 0, torch.device("cpu"))
     attention.load_weights(ScopedWeightLoader([_StateDict(tensors)]), ParallelLoadContext(1, 2))
     torch.testing.assert_close(attention.q_a_proj.weight, tensors["q_a_proj.weight"])
     torch.testing.assert_close(attention.kv_a_proj_with_mqa.weight, tensors["kv_a_proj_with_mqa.weight"])
@@ -210,7 +212,7 @@ def test_attention_tp_loads_head_shards_and_replicated_latents(model: Glm5DSpark
 def test_checkpoint_loads_original_mla_and_context_weight_names(model: Glm5DSparkForCausalLM) -> None:
     tensors = {name: value.detach().clone() for name, value in model.state_dict().items()}
     tensors = {name.removeprefix("model."): value for name, value in tensors.items()}
-    for index in range(model.cfg.n_layers):
+    for index in range(model.cfg.num_hidden_layers):
         fused = tensors.pop(f"layers.{index}.mlp.gate_up_proj.weight")
         tensors[f"layers.{index}.mlp.gate_proj.weight"], tensors[f"layers.{index}.mlp.up_proj.weight"] = fused.chunk(2)
     tensors["embed_tokens.weight"] = torch.randn(16, 8)

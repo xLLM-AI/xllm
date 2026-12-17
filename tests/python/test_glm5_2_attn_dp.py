@@ -27,6 +27,8 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
+from tests.python.model_config_test_utils import make_model_config
+
 
 def _quantize(value: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     scale = value.abs().amax(dim=-1).clamp_min(1e-6) / 127
@@ -76,25 +78,28 @@ def _run_attention(global_rank: int, rendezvous: str, tp_size: int, dp_size: int
         owner_head_count = 4 // tp_size
         collectives._groups[("dp", "cpu")] = groups[tp_rank]
         collectives._groups[("attn_dp", "cpu")] = dist.group.WORLD
-        cfg = glm5_2.Glm52Config(
-            dtype=torch.float32,
-            hidden_size=4,
-            n_heads=4,
-            tp_size=tp_size,
-            tp_rank=tp_rank,
-            dp_size=dp_size,
-            dp_rank=dp_rank,
-            world_size=4,
-            enable_attn_dp_weight_sharding=True,
-            q_lora_rank=4,
-            kv_lora_rank=2,
-            qk_nope_head_dim=2,
-            qk_rope_head_dim=2,
-            v_head_dim=2,
-            index_head_dim=4,
-            index_n_heads=1,
-            index_topk=1,
-            n_layers=1,
+        cfg, runtime = make_model_config(
+            glm5_2.glm52_config,
+            dict(
+                dtype=torch.float32,
+                hidden_size=4,
+                n_heads=4,
+                tp_size=tp_size,
+                tp_rank=tp_rank,
+                dp_size=dp_size,
+                dp_rank=dp_rank,
+                world_size=4,
+                enable_attn_dp_weight_sharding=True,
+                q_lora_rank=4,
+                kv_lora_rank=2,
+                qk_nope_head_dim=2,
+                qk_rope_head_dim=2,
+                v_head_dim=2,
+                index_head_dim=4,
+                index_n_heads=1,
+                index_topk=1,
+                n_layers=1,
+            ),
         )
         counts, padded = (1, 3, 2, 1)[:dp_size], 3
         global_tokens = dp_size * padded
@@ -137,7 +142,7 @@ def _run_attention(global_rank: int, rendezvous: str, tp_size: int, dp_size: int
             return q_latent + k_latent
 
         for dynamic in (False, True):
-            attention = glm5_2.Glm52MLAAttention(cfg, 0, torch.device("cpu"))
+            attention = glm5_2.Glm52MLAAttention(cfg, runtime, 0, torch.device("cpu"))
             attention.q_a_proj = nn.Identity()
             attention.q_a_layernorm = nn.Identity()
             attention.q_b_proj = nn.Linear(4, 4, bias=False)

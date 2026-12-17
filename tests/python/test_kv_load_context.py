@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -22,6 +21,7 @@ import torch
 import torch.nn as nn
 
 from xllm.python.layers.qwen3_5.decoder_layer import Qwen3_5DecoderLayer
+from xllm.python.model_config import ModelRuntime
 from xllm.python.model_executor.forward_context import (
     AclGraphExecutionState,
     ForwardContext,
@@ -155,7 +155,7 @@ def test_glm52_waits_before_cache_reads_and_keeps_layer_export_events(layers: in
     trace: list[tuple[str, int]] = []
     model = Glm52Model.__new__(Glm52Model)
     nn.Module.__init__(model)
-    model.cfg = SimpleNamespace(enable_attn_dp_weight_sharding=False)
+    model.runtime = ModelRuntime()
     model.embed_tokens = nn.Embedding(16, 4)
     model.layers = nn.ModuleList([_make_cache_layer(index, cache, trace) for index in range(layers)])
     model.norm = _IdentityNorm()

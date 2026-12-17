@@ -17,30 +17,61 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
+from transformers import DeepseekV4Config, PretrainedConfig
 
 from xllm.python import distributed
 from xllm.python.attention.csa_attention import scatter_by_slot
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.qlinear import QLinear
 from xllm.python.layers.rotary_embedding import expand_half_rope_cos_sin
+from xllm.python.model_config import ModelRuntime, ParallelConfig, model_args
 from xllm.python.model_executor.forward_context import LayerSynchronizer
 from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
 from xllm.python.model_loader.module_loaders import load_w8a8_dynamic_projection
 from xllm.python.models.deepseek_v4 import (
-    DeepseekV4Config,
     DeepseekV4ForCausalLM,
     DeepseekV4Model,
     _require_checkpoint_key,
+    deepseek_v4_kwargs,
+    deepseek_v4_runtime,
 )
 from xllm.python.models.dspark import DSparkForCausalLMBase
 
 if TYPE_CHECKING:
     from xllm.python.attention.backend import LayerCache
     from xllm.python.models.deepseek_v4 import DeepseekV4DecoderLayer
+
+
+def deepseek_v4_dspark_config(config: dict[str, Any], parallel: ParallelConfig) -> PretrainedConfig:
+    target_layers = config.get("dspark_target_layer_ids")
+    if target_layers is not None:
+        depth = len(target_layers)
+    else:
+        draft_layers = config.get("n_layers", 0) if config.get("model_type") == "deepseek_v4_dspark" else 0
+        depth = int(config.get("dspark_num_layers", draft_layers))
+    if depth <= 0:
+        raise ValueError("DeepSeek-V4 DSpark requires at least one draft layer")
+    values = deepseek_v4_kwargs(config)
+    values.update(
+        model_type="deepseek_v4_dspark",
+        num_hidden_layers=depth,
+        num_hash_layers=0,
+        causal=False,
+        layer_types=["sliding_attention"] * depth,
+        mlp_layer_types=None,
+        markov_rank=int(config.get("markov_rank", config.get("dspark_markov_rank", 0))),
+        draft_vocab_size=int(config.get("draft_vocab_size", values.get("vocab_size", DeepseekV4Config.vocab_size))),
+    )
+    cfg = DeepseekV4Config(**values)
+    cfg.compress_ratios = [1] * depth
+    if cfg.markov_rank <= 0:
+        raise ValueError("DeepSeek-V4 DSpark requires dspark_markov_rank > 0")
+    if cfg.draft_vocab_size <= 0 or cfg.draft_vocab_size % parallel.tp_size:
+        raise ValueError("draft_vocab_size must be positive and divisible by tp_size")
+    return cfg
 
 
 class _DSparkQuantAwareLinear(QLinear):
@@ -52,49 +83,19 @@ class _DSparkQuantAwareLinear(QLinear):
             self.register_parameter("weight", None)
 
 
-@dataclass
-class DeepseekV4DSparkConfig(DeepseekV4Config):
-    """DeepSeek-V4 target configuration narrowed to its DSpark draft."""
-
-    causal: bool = False
-    draft_vocab_size: int = 0
-    markov_rank: int = 0
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> DeepseekV4DSparkConfig:
-        config = super().from_dict(d, parallel_config)
-        target_layer_ids = d.get("dspark_target_layer_ids")
-        if target_layer_ids is not None:
-            config.n_layers = len(target_layer_ids)
-        else:
-            draft_layers = d.get("n_layers", 0) if config.model_type == "deepseek_v4_dspark" else 0
-            config.n_layers = int(d.get("dspark_num_layers", draft_layers))
-        config.draft_vocab_size = int(d.get("draft_vocab_size", config.vocab_size))
-        config.markov_rank = int(d.get("markov_rank", d.get("dspark_markov_rank", 0)))
-        if config.n_layers <= 0:
-            raise ValueError("DeepSeek-V4 DSpark requires at least one draft layer")
-        if config.markov_rank <= 0:
-            raise ValueError("DeepSeek-V4 DSpark requires dspark_markov_rank > 0")
-        if config.draft_vocab_size <= 0 or config.draft_vocab_size % config.tp_size:
-            raise ValueError("draft_vocab_size must be positive and divisible by tp_size")
-        config.model_type = "deepseek_v4_dspark"
-        config.n_hash_layers = 0
-        config.compress_ratios = [1] * config.n_layers
-        return config
-
-
 class DeepseekV4DSparkModel(DeepseekV4Model):
     """DeepSeek-V4 decoder layers with shared target-context projection."""
 
     def __init__(
         self,
-        cfg: DeepseekV4DSparkConfig,
+        cfg: PretrainedConfig,
+        runtime: ModelRuntime,
         device: torch.device,
     ) -> None:
         dtype = cfg.dtype
-        super().__init__(cfg, device)
+        super().__init__(cfg, runtime, device)
         self.main_proj = _DSparkQuantAwareLinear(
-            cfg.hidden_size * cfg.n_layers,
+            cfg.hidden_size * cfg.num_hidden_layers,
             cfg.hidden_size,
             dtype=dtype,
             device=device,
@@ -152,8 +153,12 @@ class DeepseekV4DSparkForCausalLM(
 
     _fill_missing_attention_offsets = True
 
-    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
-        cfg = DeepseekV4DSparkConfig.from_dict(config, parallel_config)
+    def __init__(
+        self, config: dict[str, Any] | PretrainedConfig, parallel_config: dict[str, Any], device: torch.device
+    ) -> None:
+        config = model_args(config)
+        self.runtime = deepseek_v4_runtime(config, parallel_config)
+        cfg = deepseek_v4_dspark_config(config, self.runtime.parallel)
         dtype = cfg.dtype
         DSparkForCausalLMBase.__init__(
             self,
@@ -164,10 +169,10 @@ class DeepseekV4DSparkForCausalLM(
             device=device,
         )
         self.cfg = cfg
-        self.model = DeepseekV4DSparkModel(cfg, device)
+        self.model = DeepseekV4DSparkModel(cfg, self.runtime, device)
         self.lm_head = _DSparkQuantAwareLinear(
             cfg.hidden_size,
-            cfg.draft_vocab_size // cfg.tp_size,
+            cfg.draft_vocab_size // self.runtime.parallel.tp_size,
             dtype=dtype,
             device=device,
             kind="dynamic",
@@ -175,8 +180,8 @@ class DeepseekV4DSparkForCausalLM(
 
     def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
         logits = super().compute_logits(hidden, selected_idxes)
-        if self.cfg.tp_size > 1:
-            logits = distributed.tp_all_gather(logits, dim=-1, world_size=self.cfg.tp_size)
+        if self.runtime.parallel.tp_size > 1:
+            logits = distributed.tp_all_gather(logits, dim=-1, world_size=self.runtime.parallel.tp_size)
         return logits
 
     def _load_quant_aware_linear(
@@ -215,11 +220,11 @@ class DeepseekV4DSparkForCausalLM(
         loader = W8A8WeightLoader(
             self,
             state_dicts,
-            self.cfg.tp_size,
-            self.cfg.tp_rank,
+            self.runtime.parallel.tp_size,
+            self.runtime.parallel.tp_rank,
             src_prefixes=("", "model."),
         )
-        layer_prefixes = [f"mtp.{layer_id}." for layer_id in range(self.cfg.n_layers)]
+        layer_prefixes = [f"mtp.{layer_id}." for layer_id in range(self.cfg.num_hidden_layers)]
         for layer_id, prefix in enumerate(layer_prefixes):
             if not (loader.has(prefix + "attn.wq_a.weight") or loader.has(prefix + "self_attn.wq_a.weight")):
                 raise KeyError(f"DeepSeek-V4 DSpark layer {layer_id} weights not found")

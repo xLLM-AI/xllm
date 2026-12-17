@@ -20,28 +20,35 @@ from typing import Callable
 
 import pytest
 import torch
+from transformers import PretrainedConfig
 
+from tests.python.model_config_test_utils import make_model_config
 from xllm.python.layers.qlinear import QLinear
+from xllm.python.model_config import ModelRuntime, model_args
 from xllm.python.model_loader import QLinearWeightLoader
 from xllm.python.models import glm5_next
+from xllm.python.models.glm5_next import glm5_next_config, is_dsa
 
 
 def _make_attention(tp_size: int = 1, tp_rank: int = 0, bias: bool = False) -> glm5_next.Glm5NextMlaAttention:
-    config = glm5_next.Glm5NextConfig(
-        hidden_size=32,
-        dtype=torch.float32,
-        n_heads=8,
-        n_kv_heads=8,
-        q_lora_rank=16,
-        kv_lora_rank=8,
-        qk_nope_head_dim=8,
-        v_head_dim=8,
-        indexer_types=["shared"],
-        attention_bias=bias,
-        tp_size=tp_size,
-        tp_rank=tp_rank,
+    config, runtime = make_model_config(
+        glm5_next_config,
+        dict(
+            hidden_size=32,
+            dtype=torch.float32,
+            n_heads=8,
+            n_kv_heads=8,
+            q_lora_rank=16,
+            kv_lora_rank=8,
+            qk_nope_head_dim=8,
+            v_head_dim=8,
+            indexer_types=["shared"],
+            attention_bias=bias,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+        ),
     )
-    attention = glm5_next.Glm5NextMlaAttention(config, 0, torch.device("cpu"))
+    attention = glm5_next.Glm5NextMlaAttention(config, runtime, 0, torch.device("cpu"))
     generator = torch.Generator().manual_seed(42)
     with torch.no_grad():
         for parameter in attention.parameters():
@@ -170,6 +177,7 @@ def test_qkv_a_loader_keeps_replicated_weights(tp_size: int, tp_rank: int) -> No
     torch.nn.Module.__init__(model)
     attention = _make_attention(tp_size, tp_rank)
     model.cfg = attention.cfg
+    model.runtime = attention.runtime
     model.model = torch.nn.Module()
     layer = torch.nn.Module()
     layer.self_attn = attention
@@ -187,7 +195,7 @@ def test_qkv_a_loader_keeps_replicated_weights(tp_size: int, tp_rank: int) -> No
 @pytest.mark.parametrize("num_tokens", [1, 3, 4, 8, 17, 128])
 @torch.inference_mode()
 def test_qkv_a_npu_graph_replay(num_tokens: int) -> None:
-    runtime = pytest.importorskip("torch_npu")
+    npu_runtime = pytest.importorskip("torch_npu")
     device = torch.device(os.environ["XLLM_KDA_TEST_NPU_DEVICE"])
     torch.npu.set_device(device)
     attention = _make_attention().to(device=device, dtype=torch.bfloat16)
@@ -196,8 +204,8 @@ def test_qkv_a_npu_graph_replay(num_tokens: int) -> None:
     for _ in range(3):
         attention._project_qkv_a(inputs)
     torch.npu.synchronize()
-    graph = runtime.npu.NPUGraph()
-    with runtime.npu.graph(graph):
+    graph = npu_runtime.npu.NPUGraph()
+    with npu_runtime.npu.graph(graph):
         output = attention._project_qkv_a(inputs)
     for _ in range(3):
         inputs.copy_(torch.randn_like(inputs))
@@ -209,15 +217,15 @@ def test_qkv_a_npu_graph_replay(num_tokens: int) -> None:
 
 
 @pytest.fixture(scope="module")
-def real_dsa_weights() -> tuple[glm5_next.Glm5NextConfig, dict[str, torch.Tensor]]:
+def real_dsa_weights() -> tuple[PretrainedConfig, dict[str, torch.Tensor]]:
     model_path = os.getenv("XLLM_GLM_KDA_MODEL_PATH")
     if not model_path:
         pytest.skip("real GLM checkpoint not configured")
     from safetensors import safe_open
 
     checkpoint = Path(model_path)
-    config = glm5_next.Glm5NextConfig.from_dict(json.loads((checkpoint / "config.json").read_text()), {})
-    layer_id = next(index for index in range(config.n_layers) if config.is_dsa(index))
+    config = glm5_next_config(model_args(json.loads((checkpoint / "config.json").read_text())))
+    layer_id = next(index for index in range(config.num_hidden_layers) if is_dsa(config, index))
     prefix = f"model.layers.{layer_id}.self_attn."
     names = ("q_a_proj.weight", "kv_a_proj_with_mqa.weight", "q_a_layernorm.weight", "kv_a_layernorm.weight")
     aliases = {alias: name for name in names for alias in (prefix + name, *glm5_next._real_ckpt_aliases(prefix + name))}
@@ -235,7 +243,7 @@ def real_dsa_weights() -> tuple[glm5_next.Glm5NextConfig, dict[str, torch.Tensor
 @pytest.mark.parametrize("num_tokens", [1, 4, 17, 128])
 @torch.inference_mode()
 def test_real_qkv_a_projection_and_graph_replay(
-    real_dsa_weights: tuple[glm5_next.Glm5NextConfig, dict[str, torch.Tensor]],
+    real_dsa_weights: tuple[PretrainedConfig, dict[str, torch.Tensor]],
     device_kind: str,
     num_tokens: int,
     record_property: Callable[[str, object], None],
@@ -243,16 +251,18 @@ def test_real_qkv_a_projection_and_graph_replay(
     if device_kind == "npu":
         if not os.getenv("XLLM_KDA_TEST_NPU_DEVICE"):
             pytest.skip("NPU device not configured")
-        runtime = pytest.importorskip("torch_npu")
+        npu_runtime = pytest.importorskip("torch_npu")
         device = torch.device(os.environ["XLLM_KDA_TEST_NPU_DEVICE"])
         torch.npu.set_device(device)
     else:
         device = torch.device("cpu")
     config, tensors = real_dsa_weights
-    config.tp_size = 8
+    runtime = ModelRuntime.from_args({}, {"tp_size": 8})
     config.dtype = torch.bfloat16
-    layer_id = next(index for index in range(config.n_layers) if config.is_dsa(index))
-    attention = glm5_next.Glm5NextMlaAttention(config, layer_id, device).to(device=device, dtype=torch.bfloat16)
+    layer_id = next(index for index in range(config.num_hidden_layers) if is_dsa(config, index))
+    attention = glm5_next.Glm5NextMlaAttention(config, runtime, layer_id, device).to(
+        device=device, dtype=torch.bfloat16
+    )
     for name, tensor in tensors.items():
         attention.get_parameter(name).copy_(tensor)
     attention.q_a_proj.resolve_quant(False)
@@ -273,8 +283,8 @@ def test_real_qkv_a_projection_and_graph_replay(
         for _ in range(3):
             _project(True)
         torch.npu.synchronize()
-        graph = runtime.npu.NPUGraph()
-        with runtime.npu.graph(graph):
+        graph = npu_runtime.npu.NPUGraph()
+        with npu_runtime.npu.graph(graph):
             outputs = _project(True)
     for replay_index in range(3):
         inputs.copy_(torch.randn_like(inputs))

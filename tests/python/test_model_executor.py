@@ -30,6 +30,7 @@ from unittest.mock import MagicMock, create_autospec, patch
 import pytest
 import torch
 import torch.nn as nn
+from transformers import MiniMaxM3VLTextConfig
 
 from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python.attention.backend import (  # noqa: E402
@@ -57,7 +58,7 @@ from xllm.python.model_executor.runners.decode_acl_graph import (  # noqa: E402
 )
 from xllm.python.model_executor.runners.decode_cuda_graph import DecodeCudaGraphRunner  # noqa: E402
 from xllm.python.model_executor.runners.eager import EagerRunner  # noqa: E402
-from xllm.python.models.minimax_m3 import MiniMaxM3Attention, MiniMaxM3Config
+from xllm.python.models.minimax_m3 import MiniMaxM3Attention
 from xllm.python.platform import PlatformEnum  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -107,7 +108,7 @@ def test_minimax_m3_dense_attention_dispatches_to_its_layer_cache() -> None:
             return key
 
     device = torch.device("cpu")
-    cfg = cast("MiniMaxM3Config", SimpleNamespace(hidden_size=16, rms_norm_eps=1e-6))
+    cfg = cast("MiniMaxM3VLTextConfig", SimpleNamespace(hidden_size=16, rms_norm_eps=1e-6))
     attention = MiniMaxM3Attention(cfg, tp_size=1, layer_id=1, device=device, sparse_attention=None)
     caches = [LayerCache(key=torch.tensor([0.0]), value=None), LayerCache(key=torch.tensor([1.0]), value=None)]
     backend = _LayerCacheBackend()

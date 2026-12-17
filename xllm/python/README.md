@@ -19,6 +19,20 @@ Model architectures, configuration interpretation, weight loading, and model
 forward composition. Models describe the network in terms of layers and logical
 operators.
 
+Type model and layer arguments with `from transformers import PretrainedConfig`.
+Each model file constructs a concrete Transformers config. For example,
+`glm52_config` in `glm5_2.py` creates a `GlmMoeDsaConfig` and lets Transformers
+derive its indexer and MLP schedules from the effective layer count.
+
+### `model_config.py`
+
+The engine supplies effective model arguments, including draft overrides.
+Map `n_layers`, `n_heads` and `n_kv_heads` to their Transformers names once
+at the model boundary. Vision configs read `mm_*` fields or `vision_config`.
+Keep ranks and group sizes in `ParallelConfig` and pass execution options
+and communication buffers through `ModelRuntime`. These values belong to the
+running process and stay out of the serialized checkpoint configuration.
+
 ### `layers/`
 
 Reusable neural-network layers and parameter ownership. Simple layers call the

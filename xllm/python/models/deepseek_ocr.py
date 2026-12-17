@@ -46,13 +46,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass, fields
 from functools import partial
 from typing import Any, cast
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers import DeepseekV2Config, PretrainedConfig
 
 from xllm.python import kernels
 from xllm.python.layers import (
@@ -66,6 +66,7 @@ from xllm.python.layers import (
     apply_rotary_half,
     gather_half_rope_cos_sin,
 )
+from xllm.python.model_config import ModelRuntime, gqa_kwargs, model_args
 from xllm.python.model_executor.forward_context import record_layer_event
 from xllm.python.model_loader import (
     ParallelLoadContext,
@@ -78,79 +79,34 @@ from xllm.python.model_loader import (
 from xllm.python.models.base import MultimodalEmbeddings, PyModelBase
 
 
-@dataclass
-class DeepseekOCRConfig:
-    """Flat ModelArgs view of the DeepSeek-OCR config (see PyCausalLM)."""
-
-    hidden_size: int = 1280
-    n_layers: int = 12
-    n_heads: int = 10
-    n_kv_heads: int = 10
-    head_dim: int = 128
-    intermediate_size: int = 6848
-    rms_norm_eps: float = 1e-6
-    rope_theta: float = 10000.0
-    max_position_embeddings: int = 8192
-    vocab_size: int = 129280
-    tie_word_embeddings: bool = False
-    sliding_window: int = 0
-    attention_bias: bool = False
-    first_k_dense_replace: int = 1
-    n_routed_experts: int = 64
-    n_shared_experts: int = 2
-    num_experts_per_tok: int = 6
-    moe_intermediate_size: int = 896
-    shared_expert_intermediate_size: int = 1792
-    norm_topk_prob: bool = False
-    routed_scaling_factor: float = 1.0
-    scoring_func: str = "softmax"
-    topk_method: str = "greedy"
-    n_group: int = 1
-    topk_group: int = 1
-    image_token_id: int = 128815
-    dtype: torch.dtype = torch.bfloat16
-    tp_size: int = 1
-    tp_rank: int = 0
-    dp_size: int = 1
-    dp_rank: int = 0
-    moe_tp_size: int = 1
-    moe_tp_rank: int = 0
-    ep_size: int = 1
-    ep_rank: int = 0
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> DeepseekOCRConfig:
-        parallel_fields = (
-            "tp_size",
-            "tp_rank",
-            "dp_size",
-            "dp_rank",
-            "ep_size",
-            "ep_rank",
-            "moe_tp_size",
-            "moe_tp_rank",
-        )
-        kwargs: dict[str, Any] = {}
-        for f in fields(cls):
-            config = parallel_config if f.name in parallel_fields else d
-            if (value := config.get(f.name)) is not None:
-                kwargs[f.name] = value
-        for name, key in (
-            ("n_layers", "num_hidden_layers"),
-            ("n_heads", "num_attention_heads"),
-            ("n_kv_heads", "num_key_value_heads"),
-        ):
-            if name not in kwargs and d.get(key) is not None:
-                kwargs[name] = d[key]
-        kwargs["dtype"] = PyModelBase.resolve_dtype(d)
-        cfg = cls(**kwargs)
-        if "n_kv_heads" not in kwargs:
-            cfg.n_kv_heads = cfg.n_heads
-        if d.get("head_dim") is None:
-            cfg.head_dim = cfg.hidden_size // cfg.n_heads
-        if cfg.shared_expert_intermediate_size == 0:
-            cfg.shared_expert_intermediate_size = cfg.moe_intermediate_size * cfg.n_shared_experts
-        return cfg
+def deepseek_ocr_config(config: dict[str, Any]) -> PretrainedConfig:
+    """DeepSeek-OCR uses GQA with the DeepSeek-V2 decoder."""
+    values = gqa_kwargs(
+        DeepseekV2Config,
+        config,
+        hidden_size=1280,
+        num_hidden_layers=12,
+        num_attention_heads=10,
+        intermediate_size=6848,
+        max_position_embeddings=8192,
+        vocab_size=129280,
+        first_k_dense_replace=1,
+        num_experts_per_tok=6,
+        moe_intermediate_size=896,
+        shared_expert_intermediate_size=1792,
+        scoring_func="softmax",
+        n_group=1,
+        topk_group=1,
+        image_token_id=128815,
+    )
+    if not config.get("rope_parameters") and not config.get("rope_theta"):
+        values["rope_parameters"]["rope_theta"] = 10000.0
+    cfg = DeepseekV2Config(**values)
+    # The V2 config computes a rotary-only MLA head width.
+    cfg.head_dim = values["head_dim"]
+    if not cfg.shared_expert_intermediate_size:
+        cfg.shared_expert_intermediate_size = cfg.moe_intermediate_size * cfg.n_shared_experts
+    return cfg
 
 
 # ---------------------------------------------------------------------------
@@ -678,16 +634,18 @@ class DeepseekVisionModel(nn.Module):
 class DeepseekOCRAttention(nn.Module):
     """Plain MHA with standard 1-D RoPE (no q/k norm, no bias)."""
 
-    def __init__(self, cfg: DeepseekOCRConfig, layer_id: int, device: torch.device) -> None:
+    def __init__(self, cfg: PretrainedConfig, runtime: ModelRuntime, layer_id: int, device: torch.device) -> None:
         super().__init__()
         dtype = cfg.dtype
         self._use_fused_rope = kernels.has_fused_qk_rotary(cfg.head_dim, dtype, device)
-        num_heads, num_kv_heads = gqa_head_split(cfg.n_heads, cfg.n_kv_heads, cfg.tp_size)
-        tp = cfg.tp_size
+        num_heads, num_kv_heads = gqa_head_split(
+            cfg.num_attention_heads, cfg.num_key_value_heads, runtime.parallel.tp_size
+        )
+        tp = runtime.parallel.tp_size
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         # Unsharded kv head count (the fused loader derives the split from it).
-        self.n_kv_heads_full = cfg.n_kv_heads
+        self.n_kv_heads_full = cfg.num_key_value_heads
         self.head_dim = cfg.head_dim
         self.q_size = num_heads * self.head_dim
         self.kv_size = num_kv_heads * self.head_dim
@@ -712,7 +670,7 @@ class DeepseekOCRAttention(nn.Module):
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
             head_dim=self.head_dim,
-            sliding_window=cfg.sliding_window,
+            sliding_window=cfg.sliding_window or 0,
             layer_id=layer_id,
         )
 
@@ -755,10 +713,11 @@ class DeepseekMoE(nn.Module):
     attention and lm_head tensor parallelism are unaffected.
     """
 
-    def __init__(self, cfg: DeepseekOCRConfig, device: torch.device) -> None:
+    def __init__(self, cfg: PretrainedConfig, runtime: ModelRuntime, device: torch.device) -> None:
         super().__init__()
         dtype = cfg.dtype
-        if cfg.dp_size > 1 or cfg.moe_tp_size > 1 or cfg.ep_size > 1:
+        parallel = runtime.parallel
+        if parallel.dp_size > 1 or parallel.moe_tp_size > 1 or parallel.ep_size > 1:
             raise NotImplementedError("deepseek_ocr MoE currently supports dp=moe_tp=ep=1 only")
         if cfg.scoring_func != "softmax" or cfg.norm_topk_prob:
             raise NotImplementedError("deepseek_ocr MoE supports softmax scoring without renormalize only")
@@ -788,7 +747,7 @@ class DeepseekMoE(nn.Module):
         self.shared_experts = GatedMLP(
             cfg.hidden_size,
             cfg.shared_expert_intermediate_size,
-            cfg.tp_size,
+            parallel.tp_size,
             dtype,
             device,
         )
@@ -828,19 +787,20 @@ class DeepseekMoE(nn.Module):
 class DeepseekOCRDecoderLayer(nn.Module):
     def __init__(
         self,
-        cfg: DeepseekOCRConfig,
+        cfg: PretrainedConfig,
+        runtime: ModelRuntime,
         layer_id: int,
         device: torch.device,
     ) -> None:
         super().__init__()
         dtype = cfg.dtype
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.self_attn = DeepseekOCRAttention(cfg, layer_id, device)
+        self.self_attn = DeepseekOCRAttention(cfg, runtime, layer_id, device)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         if layer_id < cfg.first_k_dense_replace:
-            self.mlp: Any = GatedMLP(cfg.hidden_size, cfg.intermediate_size, cfg.tp_size, dtype, device)
+            self.mlp: Any = GatedMLP(cfg.hidden_size, cfg.intermediate_size, runtime.parallel.tp_size, dtype, device)
         else:
-            self.mlp = DeepseekMoE(cfg, device)
+            self.mlp = DeepseekMoE(cfg, runtime, device)
 
     def forward(
         self,
@@ -871,11 +831,11 @@ class DeepseekOCRDecoderLayer(nn.Module):
 
 
 class DeepseekOCRModel(nn.Module):
-    def __init__(self, cfg: DeepseekOCRConfig, device: torch.device) -> None:
+    def __init__(self, cfg: PretrainedConfig, runtime: ModelRuntime, device: torch.device) -> None:
         super().__init__()
         dtype = cfg.dtype
         self._use_fused_rope = kernels.has_fused_qk_rotary(cfg.head_dim, dtype, device)
-        tp = cfg.tp_size
+        tp = runtime.parallel.tp_size
         if tp <= 0 or cfg.hidden_size % tp != 0:
             raise ValueError("hidden_size must be divisible by a positive tp_size")
         self.embed_tokens = HiddenParallelEmbedding(
@@ -884,13 +844,13 @@ class DeepseekOCRModel(nn.Module):
         self.rotary = RotaryEmbedding(
             cfg.head_dim,
             cfg.max_position_embeddings,
-            cfg.rope_theta,
+            cfg.rope_parameters["rope_theta"],
             dtype=dtype,
             device=device,
         )
         self.layers = cast(
             "Sequence[DeepseekOCRDecoderLayer]",
-            nn.ModuleList(DeepseekOCRDecoderLayer(cfg, i, device) for i in range(cfg.n_layers)),
+            nn.ModuleList(DeepseekOCRDecoderLayer(cfg, runtime, i, device) for i in range(cfg.num_hidden_layers)),
         )
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
 
@@ -921,19 +881,23 @@ class DeepseekOCRForCausalLM(PyModelBase):
     """DeepSeek-OCR for the Python model executor (``--backend=vlm
     --model_impl=python``)."""
 
-    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
+    def __init__(
+        self, config: dict[str, Any] | PretrainedConfig, parallel_config: dict[str, Any], device: torch.device
+    ) -> None:
         super().__init__()
-        self.cfg = DeepseekOCRConfig.from_dict(config, parallel_config)
+        config = model_args(config)
+        self.runtime = ModelRuntime.from_args(config, parallel_config)
+        self.cfg = deepseek_ocr_config(config)
         cfg = self.cfg
         dtype = cfg.dtype
         self.image_token_id = cfg.image_token_id
 
         self.vision_model = DeepseekVisionModel(cfg.hidden_size, dtype, device)
-        self.model = DeepseekOCRModel(cfg, device)
+        self.model = DeepseekOCRModel(cfg, self.runtime, device)
         self.lm_head = ColumnParallelLinear(
             cfg.hidden_size,
-            cfg.vocab_size // cfg.tp_size,
-            cfg.tp_size,
+            cfg.vocab_size // self.runtime.parallel.tp_size,
+            self.runtime.parallel.tp_size,
             gather_output=True,
             dtype=dtype,
             device=device,
@@ -971,7 +935,7 @@ class DeepseekOCRForCausalLM(PyModelBase):
 
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         self.vision_model.load_weights(state_dicts)
-        context = ParallelLoadContext.from_config(self.cfg)
+        context = self.runtime.parallel
         all_weights = ScopedWeightLoader(state_dicts, src_prefixes=("model.", ""))
         load_causal_lm_weights(
             self.model,

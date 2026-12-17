@@ -22,12 +22,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from tests.python.model_config_test_utils import make_model_config
 from xllm.python import kernels
 from xllm.python.attention.backend import AttentionBackend
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.model_executor.runners.eager import EagerRunner
-from xllm.python.models.deepseek_ocr import DeepseekOCRConfig, DeepseekOCRForCausalLM, DeepseekOCRModel
-from xllm.python.models.glm5_next import Glm5NextConfig, Glm5NextForCausalLM, Glm5NextModel
+from xllm.python.models.deepseek_ocr import DeepseekOCRForCausalLM, DeepseekOCRModel, deepseek_ocr_config
+from xllm.python.models.glm5_next import Glm5NextForCausalLM, Glm5NextModel, glm5_next_config
 from xllm.python.models.glm5_next_vl import Glm5NextVLModel
 
 
@@ -82,14 +83,17 @@ def _make_vlm(kind: str, device: torch.device) -> DeepseekOCRForCausalLM | Glm5N
         model = DeepseekOCRForCausalLM.__new__(DeepseekOCRForCausalLM)
         nn.Module.__init__(model)
         model.model = DeepseekOCRModel(
-            DeepseekOCRConfig(
-                hidden_size=4,
-                n_layers=0,
-                n_heads=1,
-                head_dim=4,
-                vocab_size=16,
-                max_position_embeddings=16,
-                dtype=torch.float32,
+            *make_model_config(
+                deepseek_ocr_config,
+                dict(
+                    hidden_size=4,
+                    n_layers=0,
+                    n_heads=1,
+                    head_dim=4,
+                    vocab_size=16,
+                    max_position_embeddings=16,
+                    dtype=torch.float32,
+                ),
             ),
             device=device,
         )
@@ -99,7 +103,9 @@ def _make_vlm(kind: str, device: torch.device) -> DeepseekOCRForCausalLM | Glm5N
         model = Glm5NextVLModel.__new__(Glm5NextVLModel)
         nn.Module.__init__(model)
         model.model = Glm5NextModel(
-            Glm5NextConfig(hidden_size=4, n_layers=0, n_heads=1, vocab_size=16, dtype=torch.float32),
+            *make_model_config(
+                glm5_next_config, dict(hidden_size=4, n_layers=0, n_heads=1, vocab_size=16, dtype=torch.float32)
+            ),
             device=device,
         )
     model.image_token_id = 3

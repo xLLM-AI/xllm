@@ -18,13 +18,16 @@ import pytest
 import torch
 import torch.nn as nn
 
+from tests.python.model_config_test_utils import make_model_config, split_parallel_config
+from xllm.python.model_config import ModelRuntime, ParallelConfig
+from xllm.python.models.deepseek_v4 import deepseek_v4_config
+
 pytest.importorskip("torch_npu")
 
-from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.model_executor.runners.acl_graph import StaticGraphAttentionMetadata
 from xllm.python.models import deepseek_v4_mtp
-from xllm.python.models.deepseek_v4 import DeepseekV4Config, DeepseekV4DecoderLayer, _hc_head_merge
+from xllm.python.models.deepseek_v4 import DeepseekV4DecoderLayer, _hc_head_merge
 from xllm.python.models.deepseek_v4_mtp import DeepseekV4MtpForCausalLM, DeepseekV4MtpLayer, DeepseekV4MtpModel
 
 
@@ -81,7 +84,11 @@ def test_mtp_fuses_target_hidden_layouts(
     monkeypatch.setattr(DeepseekV4DecoderLayer, "__init__", lambda self, *_: nn.Module.__init__(self))
     monkeypatch.setattr(DeepseekV4DecoderLayer, "forward", lambda self, hidden, input_ids: hidden)
     monkeypatch.setattr(deepseek_v4_mtp, "_hc_head_merge", lambda hidden, *_: hidden[:, 0])
-    layer = DeepseekV4MtpLayer(DeepseekV4Config(hidden_size=2, hc_mult=2), 0, torch.device("cpu"))
+    layer = DeepseekV4MtpLayer(
+        *make_model_config(deepseek_v4_config, dict(hidden_size=2, hc_mult=2)),
+        0,
+        torch.device("cpu"),
+    )
     for name in ("enorm", "hnorm", "e_proj", "h_proj"):
         monkeypatch.setattr(layer, name, nn.Identity())
 
@@ -91,7 +98,7 @@ def test_mtp_fuses_target_hidden_layouts(
 
 
 def test_hc_head_merge_matches_independent_reference() -> None:
-    cfg = DeepseekV4Config(rms_norm_eps=1e-6, hc_eps=1e-6)
+    cfg = deepseek_v4_config(dict(rms_norm_eps=1e-6, hc_eps=1e-6))
     hidden = torch.arange(24, dtype=torch.bfloat16).reshape(2, 3, 4)
     head_fn = torch.arange(36, dtype=torch.float32).reshape(3, 12) / 32
     head_base = torch.tensor([-0.25, 0.0, 0.25], dtype=torch.float32)
@@ -138,12 +145,8 @@ def test_mtp_forward_uses_dummy_flag_from_graph_metadata() -> None:
 
     model = DeepseekV4MtpModel.__new__(DeepseekV4MtpModel)
     nn.Module.__init__(model)
-    model.cfg = SimpleNamespace(
-        compress_ratios=(1,),
-        cp_size=1,
-        hc_mult=2,
-        hidden_size=2,
-    )
+    model.runtime = ModelRuntime(parallel=ParallelConfig(cp_size=1))
+    model.cfg = SimpleNamespace(compress_ratios=(1,), hc_mult=2, hidden_size=2)
     model.embed_tokens = Embedding()
     model.layers = nn.ModuleList([Layer()])
     model.norm = Norm()

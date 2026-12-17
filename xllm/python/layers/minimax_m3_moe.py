@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
 from xllm.python.layers.linear import ColumnParallelLinear, RowParallelLinear
 from xllm.python.layers.moe_parallel import (
@@ -35,7 +36,6 @@ from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 if TYPE_CHECKING:
     from xllm.python.attention.backend import AttentionMetadata, ExecutionMetadataSource, LayerCache
     from xllm.python.model_executor.input_batch import InputBatch
-    from xllm.python.models.minimax_m3 import MiniMaxM3Config
 
 
 def read_symmetric_w8a8_projection(weights: ScopedWeightLoader, name: str) -> tuple[torch.Tensor, torch.Tensor]:
@@ -78,7 +78,7 @@ class _MiniMaxM3TokenMask:
 class MiniMaxM3Dispatch:
     metadata_type = _MiniMaxM3TokenMask
 
-    def __init__(self, cfg: MiniMaxM3Config, parallel: ParallelLoadContext, device: torch.device) -> None:
+    def __init__(self, cfg: PretrainedConfig, parallel: ParallelLoadContext, device: torch.device) -> None:
         from xllm_kernel.ops.moe import has_moe_distribute
 
         self._parallel = parallel
@@ -172,7 +172,7 @@ class MiniMaxM3MLP(nn.Module):
     up_proj: nn.Module
     down_proj: nn.Module
 
-    def __init__(self, cfg: MiniMaxM3Config, tp_size: int, device: torch.device, intermediate_size: int) -> None:
+    def __init__(self, cfg: PretrainedConfig, tp_size: int, device: torch.device, intermediate_size: int) -> None:
         super().__init__()
         if intermediate_size <= 0 or intermediate_size % tp_size:
             raise ValueError("MiniMax-M3 MLP width must be positive and divisible by attention TP")
@@ -304,7 +304,7 @@ class MiniMaxM3MLP(nn.Module):
 class MiniMaxM3MoE(nn.Module):
     """W8A8 routed experts with MC2 and eager All-to-AllV dispatch."""
 
-    def __init__(self, cfg: MiniMaxM3Config, parallel: ParallelLoadContext, device: torch.device) -> None:
+    def __init__(self, cfg: PretrainedConfig, parallel: ParallelLoadContext, device: torch.device) -> None:
         super().__init__()
         self._cfg = cfg
         self._parallel = parallel
@@ -317,7 +317,7 @@ class MiniMaxM3MoE(nn.Module):
         self.register_buffer("experts_w2", torch.empty(0, dtype=torch.int8, device=device))
         self.register_buffer(
             "experts_w13_scale",
-            torch.empty(self._local_experts, 2 * cfg.moe_intermediate_size, dtype=torch.float32, device=device),
+            torch.empty(self._local_experts, 2 * cfg.intermediate_size, dtype=torch.float32, device=device),
         )
         self.register_buffer(
             "experts_w2_scale", torch.empty(self._local_experts, cfg.hidden_size, dtype=cfg.dtype, device=device)
@@ -334,12 +334,12 @@ class MiniMaxM3MoE(nn.Module):
         first_expert = context.ep_rank * self._local_experts
         weights.load_tensor(self.gate.weight, "gate.weight")
         weights.load_tensor(self.e_score_correction_bias, "e_score_correction_bias")
-        w13 = self.experts_w13.new_empty((self._local_experts, cfg.hidden_size, 2 * cfg.moe_intermediate_size))
+        w13 = self.experts_w13.new_empty((self._local_experts, cfg.hidden_size, 2 * cfg.intermediate_size))
         for local_id in range(self._local_experts):
             expert = weights.with_prefix(f"experts.{first_expert + local_id}.")
             gate, gate_scale = read_symmetric_w8a8_projection(expert, "w1")
             up, up_scale = read_symmetric_w8a8_projection(expert, "w3")
-            width = cfg.moe_intermediate_size
+            width = cfg.intermediate_size
             expert.copy(w13[local_id, :, :width], gate.t(), "w1.weight")
             expert.copy(w13[local_id, :, width:], up.t(), "w3.weight")
             expert.copy(self.experts_w13_scale[local_id, :width], gate_scale, "w1.weight_scale")
@@ -347,7 +347,7 @@ class MiniMaxM3MoE(nn.Module):
         self.experts_w13 = kernels.format_cast_nz(w13)
         del w13
 
-        w2 = self.experts_w2.new_empty((self._local_experts, cfg.moe_intermediate_size, cfg.hidden_size))
+        w2 = self.experts_w2.new_empty((self._local_experts, cfg.intermediate_size, cfg.hidden_size))
         for local_id in range(self._local_experts):
             expert = weights.with_prefix(f"experts.{first_expert + local_id}.")
             down, down_scale = read_symmetric_w8a8_projection(expert, "w2")

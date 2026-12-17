@@ -22,17 +22,19 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig
 
 from xllm.python.layers.attention import Attention
 from xllm.python.layers.layernorm import GemmaRMSNorm
 from xllm.python.layers.linear import ColumnParallelLinear, RowParallelLinear
 from xllm.python.layers.qwen3_5.common import (
     PartialRotaryEmbedding,
-    Qwen3_5AttentionConfig,
 )
+from xllm.python.model_config import ModelRuntime
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
+    gqa_head_split,
     load_gqa_fused_attention,
 )
 
@@ -43,7 +45,8 @@ class Qwen3_5Attention(nn.Module):
 
     def __init__(
         self,
-        cfg: Qwen3_5AttentionConfig,
+        cfg: PretrainedConfig,
+        runtime: ModelRuntime,
         layer_id: int,
         dtype: torch.dtype,
         device: torch.device,
@@ -52,7 +55,10 @@ class Qwen3_5Attention(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.layer_id = layer_id
-        self.num_heads, self.num_kv_heads = cfg.head_split()
+        parallel = runtime.parallel
+        self.num_heads, self.num_kv_heads = gqa_head_split(
+            cfg.num_attention_heads, cfg.num_key_value_heads, parallel.tp_size
+        )
         self.head_dim = cfg.head_dim
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
@@ -61,7 +67,7 @@ class Qwen3_5Attention(nn.Module):
         self.qkv_proj = ColumnParallelLinear(
             cfg.hidden_size,
             q_multiplier * self.q_size + 2 * self.kv_size,
-            cfg.tp_size,
+            parallel.tp_size,
             bias=cfg.attention_bias,
             dtype=dtype,
             device=device,
@@ -69,7 +75,7 @@ class Qwen3_5Attention(nn.Module):
         self.o_proj = self.row_parallel_cls(
             self.q_size,
             cfg.hidden_size,
-            cfg.tp_size,
+            parallel.tp_size,
             bias=cfg.attention_bias,
             dtype=dtype,
             device=device,
@@ -104,7 +110,7 @@ class Qwen3_5Attention(nn.Module):
         state: ScopedWeightLoader,
         context: ParallelLoadContext,
     ) -> None:
-        load_gqa_fused_attention(self, state, context, self.cfg.n_kv_heads)
+        load_gqa_fused_attention(self, state, context, self.cfg.num_key_value_heads)
         self._finish_loading()
 
     def forward(

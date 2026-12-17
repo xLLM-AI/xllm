@@ -24,7 +24,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from tests.python.model_config_test_utils import split_parallel_config
+from tests.python.model_config_test_utils import make_model_config
 from tests.python.qwen3_5_test_utils import make_linear_config
 from xllm.python import kernels
 from xllm.python.attention.backend import LayerCache
@@ -37,10 +37,12 @@ from xllm.python.model_executor.forward_context import ForwardContext, forward_c
 from xllm.python.model_executor.input_batch import InputBatch
 from xllm.python.models import qwen3_5
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
-from xllm.python.models.qwen3 import Qwen3Config
+from xllm.python.models.dspark import validate_dspark_config
+from xllm.python.models.qwen3 import qwen3_config
 from xllm.python.models.qwen3_5 import Qwen3_5Model
-from xllm.python.models.qwen3_dflash2 import DFlash2Qwen3Config
-from xllm.python.models.qwen3_dspark import Qwen3DSparkConfig
+from xllm.python.models.qwen3_dflash import validate_draft_config
+from xllm.python.models.qwen3_dflash2 import dflash2_config
+from xllm.python.models.qwen3_dspark import qwen3_dspark_config
 
 
 def _require_mega_gdn_varlen_npu() -> None:
@@ -151,13 +153,13 @@ def test_incoai_qwen38_dflash2_geometry() -> None:
             "selector_top_k": 16,
         },
     )
-    cfg = DFlash2Qwen3Config.from_dict(*split_parallel_config(config))
-    cfg.validate()
-    assert cfg.rope_theta == 10000000
+    cfg, runtime = make_model_config(dflash2_config, config)
+    validate_draft_config(cfg, runtime)
+    assert cfg.rope_parameters["rope_theta"] == 10000000
 
 
 def test_reflected_legacy_rope_scaling_is_not_an_hf_dictionary() -> None:
-    assert Qwen3Config.from_dict({"rope_scaling": -1}, {}).rope_scaling == {}
+    assert qwen3_config({"rope_scaling": -1}).rope_parameters["rope_type"] == "default"
 
 
 def test_radixark_qwen38_dspark_preserves_yarn_and_null_window() -> None:
@@ -167,10 +169,10 @@ def test_radixark_qwen38_dspark_preserves_yarn_and_null_window() -> None:
         sliding_window=None,
         rope_scaling={"rope_type": "yarn", "factor": 32.0, "original_max_position_embeddings": 8192},
     )
-    cfg = Qwen3DSparkConfig.from_dict(*split_parallel_config(config))
-    cfg.validate()
-    assert cfg.sliding_window == 0
-    assert cfg.rope_scaling["factor"] == 32.0
+    cfg, runtime = make_model_config(qwen3_dspark_config, config)
+    validate_dspark_config(cfg, runtime)
+    assert not cfg.sliding_window
+    assert cfg.rope_parameters["factor"] == 32.0
 
 
 def test_reflected_dspark_rope_matches_hf_rope() -> None:
@@ -184,27 +186,27 @@ def test_reflected_dspark_rope_matches_hf_rope() -> None:
         rope_scaling_beta_slow=1,
         rope_scaling_attn_factor=0.0,
     )
-    cfg = Qwen3DSparkConfig.from_dict(*split_parallel_config(config))
-    cache = RotaryEmbedding(128, 32, cfg.rope_theta, rope_scaling=cfg.rope_scaling).cos_sin_cache
+    cfg = qwen3_dspark_config(config)
+    cache = RotaryEmbedding(128, 32, cfg.rope_parameters["rope_theta"], rope_scaling=cfg.rope_parameters).cos_sin_cache
     expected = RotaryEmbedding(
         128,
         32,
-        cfg.rope_theta,
+        cfg.rope_parameters["rope_theta"],
         rope_scaling={"rope_type": "yarn", "factor": 32.0, "original_max_position_embeddings": 8192},
     ).cos_sin_cache
     torch.testing.assert_close(cache, expected)
     torch.testing.assert_close(cache[0, :64], torch.full((64,), 1.0 + 0.1 * math.log(32.0)))
-    assert not torch.equal(cache[31], RotaryEmbedding(128, 32, cfg.rope_theta).cos_sin_cache[31])
+    assert not torch.equal(cache[31], RotaryEmbedding(128, 32, cfg.rope_parameters["rope_theta"]).cos_sin_cache[31])
 
 
 def _verify_builder(checkpoint_stride: int = 8) -> Qwen3_5GdnMetadataBuilder:
-    cfg = make_linear_config(
+    cfg, runtime = make_linear_config(
         linear_num_key_heads=1,
         linear_num_value_heads=1,
         linear_key_head_dim=128,
         linear_value_head_dim=128,
     )
-    builder = Qwen3_5GdnMetadataBuilder(cfg)
+    builder = Qwen3_5GdnMetadataBuilder(cfg, runtime)
     builder.bind_layer_caches(
         [
             LayerCache(
@@ -268,13 +270,13 @@ def test_verify_rejects_query_width_exceeding_checkpoint_stride() -> None:
 
 @pytest.mark.parametrize("width", [2, 4, 6, 7, 8, 17])
 def test_fixed_verify_routes_to_dense_kernel_without_host_lengths(monkeypatch: pytest.MonkeyPatch, width: int) -> None:
-    cfg = make_linear_config(
+    cfg, runtime = make_linear_config(
         linear_num_key_heads=1,
         linear_num_value_heads=1,
         linear_key_head_dim=128,
         linear_value_head_dim=128,
     )
-    layer = NpuQwen3_5GatedDeltaNet(cfg, 0, torch.bfloat16, torch.device("cpu"))
+    layer = NpuQwen3_5GatedDeltaNet(cfg, runtime, 0, torch.bfloat16, torch.device("cpu"))
     layer.out_proj = nn.Identity()
     builder = _verify_builder(width)
     states = torch.tensor([1, 2], dtype=torch.int32)

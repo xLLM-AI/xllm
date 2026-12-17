@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
 from typing import Any
+
+from transformers import PretrainedConfig
+
+from xllm.python.model_config import ModelRuntime, model_args
 
 
 def split_parallel_config(config: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -24,3 +29,14 @@ def split_parallel_config(config: dict[str, Any]) -> tuple[dict[str, Any], dict[
         or key in {"world_size", "kv_split_size", "expert_parallel_degree"}
     }
     return model_config, parallel_config
+
+
+def make_model_config(
+    factory: Callable[[dict[str, Any]], PretrainedConfig],
+    config: dict[str, Any],
+    parallel_config: dict[str, Any] | None = None,
+) -> tuple[PretrainedConfig, ModelRuntime]:
+    if parallel_config is None:
+        config, parallel_config = split_parallel_config(config)
+    args = model_args(config)
+    return factory(args), ModelRuntime.from_args(args, parallel_config)

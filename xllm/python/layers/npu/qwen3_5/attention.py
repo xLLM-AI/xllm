@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import torch
+from transformers import PretrainedConfig
 from xllm_kernel.ops.positional_encoding import prepare_split_qkv_rmsnorm_mrope
 
 from xllm.python import kernels
@@ -26,8 +27,8 @@ from xllm.python.layers.npu.layernorm import NpuGemmaRMSNorm
 from xllm.python.layers.qwen3_5.attention import Qwen3_5Attention
 from xllm.python.layers.qwen3_5.common import (
     PartialRotaryEmbedding,
-    Qwen3_5AttentionConfig,
 )
+from xllm.python.model_config import ModelRuntime
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 
 
@@ -39,20 +40,21 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
 
     def __init__(
         self,
-        cfg: Qwen3_5AttentionConfig,
+        cfg: PretrainedConfig,
+        runtime: ModelRuntime,
         layer_id: int,
         dtype: torch.dtype,
         device: torch.device,
         rotary: PartialRotaryEmbedding,
     ) -> None:
-        super().__init__(cfg, layer_id, dtype, device, rotary)
-        rotary_dim = int(self.head_dim * cfg.partial_rotary_factor)
+        super().__init__(cfg, runtime, layer_id, dtype, device, rotary)
+        rotary_dim = int(self.head_dim * cfg.rope_parameters["partial_rotary_factor"])
         is_npu = device.type in ("npu", "privateuseone")
         self.use_fused_qkv = (
             is_npu
             and dtype == torch.bfloat16
             and self.attn_output_gate
-            and len(cfg.rope_scaling_mrope_section) == 3
+            and len(cfg.rope_parameters.get("mrope_section", [])) == 3
             and rotary_dim == 64
             and kernels.has_split_qkv_rmsnorm_mrope_specialization(
                 self.num_heads,
@@ -65,8 +67,8 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
             prepare_split_qkv_rmsnorm_mrope(self.num_heads, self.num_kv_heads, self.head_dim)
             gather_pattern = kernels.build_split_qkv_rmsnorm_mrope_gather_pattern(
                 rotary_dim,
-                cfg.rope_scaling_mrope_section,
-                cfg.rope_scaling_mrope_interleaved,
+                cfg.rope_parameters.get("mrope_section", []),
+                cfg.rope_parameters.get("mrope_interleaved", False),
                 device,
             )
         else:

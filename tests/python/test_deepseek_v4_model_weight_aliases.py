@@ -18,6 +18,7 @@ from typing import cast
 import pytest
 import torch
 
+from xllm.python.model_config import ModelRuntime, ParallelConfig
 from xllm.python.models.deepseek_v4 import DeepseekV4ForCausalLM
 
 
@@ -42,7 +43,8 @@ def test_model_loader_accepts_native_endpoint_aliases(source_prefix: str, canoni
             return self.tensors[name]
 
     owner = torch.nn.Module()
-    owner.cfg = SimpleNamespace(tp_size=2, tp_rank=1, n_layers=0)
+    owner.runtime = ModelRuntime(parallel=ParallelConfig(tp_size=2, tp_rank=1))
+    owner.cfg = SimpleNamespace(num_hidden_layers=0)
     owner.model = torch.nn.Module()
     owner.model.embed_tokens = torch.nn.Embedding(4, 2)
     owner.model.norm = torch.nn.LayerNorm(2, elementwise_affine=True, bias=False)

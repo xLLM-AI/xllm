@@ -23,10 +23,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
-from tests.python.model_config_test_utils import split_parallel_config
+from tests.python.model_config_test_utils import make_model_config, split_parallel_config
+from xllm.python.model_config import ModelRuntime
 from xllm.python.model_loader import QLinearWeightLoader, W8A8WeightLoader
 from xllm.python.models import glm5_next
+from xllm.python.models.glm5_next import glm5_next_config, validate_glm5_next_config
 
 
 def test_native_test_oracle_uses_glm_clamp_not_the_operator_under_test() -> None:
@@ -42,7 +45,7 @@ def test_native_test_oracle_uses_glm_clamp_not_the_operator_under_test() -> None
     torch.testing.assert_close(scale, torch.tensor([1.0 / 127.0]))
 
 
-def _config(**overrides: object) -> glm5_next.Glm5NextConfig:
+def _config(**overrides: object) -> tuple[PretrainedConfig, ModelRuntime]:
     values = dict(
         hidden_size=8,
         dtype=torch.float32,
@@ -57,7 +60,7 @@ def _config(**overrides: object) -> glm5_next.Glm5NextConfig:
         first_k_dense_replace=0,
     )
     values.update(overrides)
-    return glm5_next.Glm5NextConfig.from_dict(*split_parallel_config(values))
+    return make_model_config(glm5_next_config, values)
 
 
 @pytest.mark.parametrize(
@@ -79,20 +82,21 @@ def _config(**overrides: object) -> glm5_next.Glm5NextConfig:
 )
 def test_invalid_parallel_config(overrides: dict[str, object], message: str) -> None:
     with pytest.raises(ValueError, match=message):
-        _config(**overrides)
+        validate_glm5_next_config(*_config(**overrides))
 
 
 def test_config_preserves_tp_defaults_and_nested_text_fields() -> None:
     text_config = {"num_attention_heads": 16}
-    config = glm5_next.Glm5NextConfig.from_dict(
+    config, runtime = make_model_config(
+        glm5_next_config,
         {"text_config": text_config},
         {"tp_size": 4, "tp_rank": 3, "ep_size": 2, "moe_tp_size": 2, "moe_tp_rank": 1},
     )
-    assert config.n_heads == text_config["num_attention_heads"]
-    assert (config.tp_size, config.tp_rank) == (4, 3)
-    assert (config.ep_size, config.moe_tp_size, config.moe_tp_rank) == (2, 2, 1)
-    config = _config(tp_size=2, tp_rank=1)
-    assert (config.moe_tp_size, config.moe_tp_rank) == (2, 1)
+    assert config.num_attention_heads == text_config["num_attention_heads"]
+    assert (runtime.parallel.tp_size, runtime.parallel.tp_rank) == (4, 3)
+    assert (runtime.parallel.ep_size, runtime.parallel.moe_tp_size, runtime.parallel.moe_tp_rank) == (2, 2, 1)
+    config, runtime = _config(tp_size=2, tp_rank=1)
+    assert (runtime.parallel.moe_tp_size, runtime.parallel.moe_tp_rank) == (2, 1)
 
 
 @pytest.mark.parametrize(
@@ -123,18 +127,17 @@ def test_vl_nested_entry_merges_runtime_axes_before_moe_defaults(axes: dict[str,
         **axes,
     }
     model = Glm5NextVLModel(*split_parallel_config(config), torch.device("meta"))
-    expected = glm5_next.Glm5NextConfig.from_dict(*split_parallel_config(config))
-    for name in ("tp_size", "tp_rank", "dp_size", "dp_rank", "ep_size", "ep_rank", "moe_tp_size", "moe_tp_rank"):
-        assert getattr(model.cfg, name) == getattr(expected, name)
-    assert model.cfg.short_conv_kernel_size == 3
+    for name, value in axes.items():
+        assert getattr(model.runtime.parallel, name) == value
+    assert model.cfg.linear_conv_kernel_dim == 3
 
 
 @pytest.mark.parametrize("graph_friendly", [False, True])
 @pytest.mark.parametrize("moe_tp_size", [1, 2])
 def test_bf16_expert_partition_matches_unsharded(graph_friendly: bool, moe_tp_size: int) -> None:
     torch.manual_seed(7)
-    config = _config()
-    full = glm5_next.Glm5NextExperts(config, torch.float32, torch.device("cpu"))
+    config, runtime = _config()
+    full = glm5_next.Glm5NextExperts(config, runtime, torch.float32, torch.device("cpu"))
     nn.init.normal_(full.gate_up_proj, std=0.1)
     nn.init.normal_(full.down_proj, std=0.1)
     hidden = torch.randn(5, config.hidden_size)
@@ -144,8 +147,13 @@ def test_bf16_expert_partition_matches_unsharded(graph_friendly: bool, moe_tp_si
     output = torch.zeros_like(expected)
     for ep_rank in range(2):
         for moe_tp_rank in range(moe_tp_size):
-            shard_config = replace(config, ep_size=2, ep_rank=ep_rank, moe_tp_size=moe_tp_size, moe_tp_rank=moe_tp_rank)
-            shard = glm5_next.Glm5NextExperts(shard_config, torch.float32, torch.device("cpu"))
+            shard_runtime = replace(
+                runtime,
+                parallel=replace(
+                    runtime.parallel, ep_size=2, ep_rank=ep_rank, moe_tp_size=moe_tp_size, moe_tp_rank=moe_tp_rank
+                ),
+            )
+            shard = glm5_next.Glm5NextExperts(config, shard_runtime, torch.float32, torch.device("cpu"))
             expert_slice = slice(ep_rank * 2, (ep_rank + 1) * 2)
             inter_slice = slice(moe_tp_rank * shard.intermediate_dim, (moe_tp_rank + 1) * shard.intermediate_dim)
             gate, up = full.gate_up_proj[expert_slice].chunk(2, dim=1)
@@ -168,7 +176,7 @@ class _SharedExperts(nn.Module):
 def test_grouped_moe_collectives_and_local_range(
     monkeypatch: pytest.MonkeyPatch, dp_size: int, ep_size: int, moe_tp_size: int
 ) -> None:
-    config = _config(
+    config, runtime = _config(
         tp_size=ep_size * moe_tp_size // dp_size,
         dp_size=dp_size,
         dp_rank=dp_size - 1,
@@ -176,7 +184,7 @@ def test_grouped_moe_collectives_and_local_range(
         ep_rank=ep_size - 1,
         moe_tp_size=moe_tp_size,
     )
-    layer = glm5_next.Glm5NextMoE(config, torch.device("cpu"))
+    layer = glm5_next.Glm5NextMoE(config, runtime, torch.device("cpu"))
     layer.use_w8a8 = True
     layer.shared_experts = _SharedExperts()
     for name in ("experts_w13", "experts_w2", "experts_w13_scale", "experts_w2_scale"):
@@ -239,8 +247,8 @@ def test_grouped_moe_collectives_and_local_range(
 
 @pytest.mark.parametrize("tp_size", [1, 2])
 def test_bf16_tp_only_preserves_one_combined_reduction(monkeypatch: pytest.MonkeyPatch, tp_size: int) -> None:
-    config = _config(tp_size=tp_size)
-    layer = glm5_next.Glm5NextMoE(config, torch.device("cpu"))
+    config, runtime = _config(tp_size=tp_size)
+    layer = glm5_next.Glm5NextMoE(config, runtime, torch.device("cpu"))
     layer.shared_experts = _SharedExperts()
     hidden = torch.randn(1, 3, config.hidden_size)
     calls = []
@@ -273,15 +281,15 @@ def test_bf16_tp_only_preserves_one_combined_reduction(monkeypatch: pytest.Monke
 
 @pytest.mark.parametrize("dp_size,ep_size,moe_tp_size", [(1, 2, 1), (1, 2, 2), (2, 1, 4), (2, 2, 2)])
 def test_shared_experts_keep_attention_tp_layout(dp_size: int, ep_size: int, moe_tp_size: int) -> None:
-    config = _config(
+    config, runtime = _config(
         tp_size=ep_size * moe_tp_size // dp_size, dp_size=dp_size, ep_size=ep_size, moe_tp_size=moe_tp_size
     )
-    layer = glm5_next.Glm5NextMoE(config, torch.device("cpu"))
+    layer = glm5_next.Glm5NextMoE(config, runtime, torch.device("cpu"))
     assert layer.shared_experts.gate_up_proj.weight.shape == (
-        2 * config.moe_intermediate_size // config.tp_size,
+        2 * config.moe_intermediate_size // runtime.parallel.tp_size,
         config.hidden_size,
     )
-    assert layer.inter_local == config.moe_intermediate_size // config.moe_tp_size
+    assert layer.inter_local == config.moe_intermediate_size // runtime.parallel.moe_tp_size
 
 
 @pytest.mark.parametrize(
@@ -340,7 +348,7 @@ def test_joint_reduction_injects_shared_once_in_its_dp_rows(
     for rank in range(world_size):
         dp_rank, local_rank = divmod(rank, cp_size * tp_size)
         cp_rank, tp_rank = divmod(local_rank, tp_size)
-        config = _config(
+        config, runtime = _config(
             tp_size=tp_size,
             tp_rank=tp_rank,
             dp_size=dp_size,
@@ -355,7 +363,7 @@ def test_joint_reduction_injects_shared_once_in_its_dp_rows(
             moe_intermediate_size=16,
             dtype=torch.float64,
         )
-        layer = glm5_next.Glm5NextMoE(config, torch.device("cpu"))
+        layer = glm5_next.Glm5NextMoE(config, runtime, torch.device("cpu"))
         layer.use_w8a8 = True
         local = hidden.narrow(0, offsets[dp_rank], counts[dp_rank])
         layer.shared_experts = SharedPartial(tp_rank, local)
@@ -417,8 +425,8 @@ def test_joint_reduction_injects_shared_once_in_its_dp_rows(
 
 @pytest.mark.parametrize("dp_size,ep_size", [(1, 2), (2, 1), (2, 2)])
 def test_bf16_ep_is_rejected_before_execution(monkeypatch: pytest.MonkeyPatch, dp_size: int, ep_size: int) -> None:
-    config = _config(tp_size=2, dp_size=dp_size, ep_size=ep_size, moe_tp_size=2 * dp_size // ep_size)
-    layer = glm5_next.Glm5NextMoE(config, torch.device("cpu"))
+    config, runtime = _config(tp_size=2, dp_size=dp_size, ep_size=ep_size, moe_tp_size=2 * dp_size // ep_size)
+    layer = glm5_next.Glm5NextMoE(config, runtime, torch.device("cpu"))
     monkeypatch.setattr(
         glm5_next, "dp_gather_tokens", lambda *args: pytest.fail("unsupported BF16 must fail before communication")
     )
@@ -441,14 +449,15 @@ class _StateDict:
 
 @pytest.mark.parametrize("quantized", [False, True])
 def test_expert_loader_only_reads_local_experts(quantized: bool) -> None:
-    config = _config(tp_size=4, tp_rank=3, ep_size=2, ep_rank=1, moe_tp_size=2, moe_tp_rank=1)
+    config, runtime = _config(tp_size=4, tp_rank=3, ep_size=2, ep_rank=1, moe_tp_size=2, moe_tp_rank=1)
     model = glm5_next.Glm5NextForCausalLM.__new__(glm5_next.Glm5NextForCausalLM)
     nn.Module.__init__(model)
     model.cfg = config
+    model.runtime = runtime
     config.dtype = torch.bfloat16 if quantized else torch.float32
     model.model = nn.Module()
     model.model.layers = nn.ModuleList([nn.Module()])
-    moe = glm5_next.Glm5NextMoE(config, torch.device("cpu"))
+    moe = glm5_next.Glm5NextMoE(config, runtime, torch.device("cpu"))
     model.model.layers[0].mlp = moe
     tensors = {}
     for expert in range(4):
@@ -485,13 +494,14 @@ def test_expert_loader_only_reads_local_experts(quantized: bool) -> None:
 
 
 def test_bf16_packed_loader_slices_ep_then_moe_tp() -> None:
-    config = _config(tp_size=4, tp_rank=3, ep_size=2, ep_rank=1, moe_tp_size=2, moe_tp_rank=1)
+    config, runtime = _config(tp_size=4, tp_rank=3, ep_size=2, ep_rank=1, moe_tp_size=2, moe_tp_rank=1)
     model = glm5_next.Glm5NextForCausalLM.__new__(glm5_next.Glm5NextForCausalLM)
     nn.Module.__init__(model)
     model.cfg = config
+    model.runtime = runtime
     model.model = nn.Module()
     model.model.layers = nn.ModuleList([nn.Module()])
-    model.model.layers[0].mlp = glm5_next.Glm5NextMoE(config, torch.device("cpu"))
+    model.model.layers[0].mlp = glm5_next.Glm5NextMoE(config, runtime, torch.device("cpu"))
     gate_up = torch.arange(4 * 16 * 8, dtype=torch.float32).reshape(4, 16, 8)
     down = torch.arange(4 * 8 * 8, dtype=torch.float32).reshape(4, 8, 8)
     state = _StateDict(
@@ -525,19 +535,23 @@ def test_native_numerical_fixture_is_away_from_input_quantization_ties(rows: int
 def test_quantized_expert_scales_are_loaded_in_kernel_dtypes(
     monkeypatch: pytest.MonkeyPatch, shape: tuple[int, ...]
 ) -> None:
-    config = glm5_next.Glm5NextConfig(
-        hidden_size=8,
-        n_routed_experts=4,
-        num_experts_per_tok=2,
-        moe_intermediate_size=16,
-        tp_size=1,
+    config, runtime = make_model_config(
+        glm5_next_config,
+        dict(
+            hidden_size=8,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            moe_intermediate_size=16,
+            tp_size=1,
+        ),
     )
-    module = glm5_next.Glm5NextMoE(config, torch.device("cpu"))
+    module = glm5_next.Glm5NextMoE(config, runtime, torch.device("cpu"))
     monkeypatch.setattr(module.shared_experts, "forward", lambda hidden: hidden)
     assert module.gate.weight.dtype == torch.float32
     module.use_w8a8 = True
     model = torch.nn.Module()
     model.cfg = config
+    model.runtime = runtime
     model.model = torch.nn.Module()
     layer = torch.nn.Module()
     layer.mlp = module
@@ -609,14 +623,17 @@ def test_quantized_expert_scales_are_loaded_in_kernel_dtypes(
 
 
 def test_nonquantized_experts_do_not_allocate_quantization_scales() -> None:
-    config = glm5_next.Glm5NextConfig(
-        hidden_size=8,
-        n_routed_experts=4,
-        num_experts_per_tok=2,
-        moe_intermediate_size=16,
-        tp_size=1,
+    config, runtime = make_model_config(
+        glm5_next_config,
+        dict(
+            hidden_size=8,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            moe_intermediate_size=16,
+            tp_size=1,
+        ),
     )
-    module = glm5_next.Glm5NextMoE(config, torch.device("cpu"))
+    module = glm5_next.Glm5NextMoE(config, runtime, torch.device("cpu"))
 
     module.process_weights_after_loading()
 
@@ -645,11 +662,12 @@ class _RouterStateDict:
 def test_router_loading_preserves_fp32_weights_and_bias_after_model_cast(
     monkeypatch: pytest.MonkeyPatch, quantized: bool
 ) -> None:
-    config = _config(dtype=torch.bfloat16)
-    module = glm5_next.Glm5NextMoE(config, torch.device("cpu")).bfloat16()
+    config, runtime = _config(dtype=torch.bfloat16)
+    module = glm5_next.Glm5NextMoE(config, runtime, torch.device("cpu")).bfloat16()
     model = glm5_next.Glm5NextForCausalLM.__new__(glm5_next.Glm5NextForCausalLM)
     nn.Module.__init__(model)
     model.cfg = config
+    model.runtime = runtime
     model.model = nn.Module()
     layer = nn.Module()
     layer.mlp = module

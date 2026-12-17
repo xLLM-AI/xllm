@@ -19,10 +19,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig
 
 import xllm.python.models.qwen3 as qwen3_module
+from tests.python.model_config_test_utils import make_model_config
+from xllm.python.model_config import ModelRuntime
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
-from xllm.python.models.qwen3 import Qwen3Config, Qwen3Model
+from xllm.python.models.qwen3 import Qwen3Model, qwen3_config
 
 
 class _Embedding(nn.Module):
@@ -60,18 +63,21 @@ class _FinalNorm(nn.Module):
         return (hidden if residual is None else hidden + residual), residual
 
 
-def _config(*, layers_to_capture: tuple[int, ...]) -> Qwen3Config:
-    return Qwen3Config(
-        hidden_size=2,
-        n_layers=3,
-        n_heads=1,
-        n_kv_heads=1,
-        head_dim=2,
-        intermediate_size=4,
-        max_position_embeddings=8,
-        vocab_size=4,
-        layers_to_capture=layers_to_capture,
-        dtype=torch.float32,
+def _config(*, layers_to_capture: tuple[int, ...]) -> tuple[PretrainedConfig, ModelRuntime]:
+    return make_model_config(
+        qwen3_config,
+        dict(
+            hidden_size=2,
+            n_layers=3,
+            n_heads=1,
+            n_kv_heads=1,
+            head_dim=2,
+            intermediate_size=4,
+            max_position_embeddings=8,
+            vocab_size=4,
+            layers_to_capture=layers_to_capture,
+            dtype=torch.float32,
+        ),
     )
 
 
@@ -81,7 +87,7 @@ def _model(monkeypatch: pytest.MonkeyPatch, layers_to_capture: tuple[int, ...]) 
         "get_forward_context",
         lambda: SimpleNamespace(cp_context=None),
     )
-    model = Qwen3Model(_config(layers_to_capture=layers_to_capture), torch.device("cpu"))
+    model = Qwen3Model(*_config(layers_to_capture=layers_to_capture), torch.device("cpu"))
     model.embed_tokens = _Embedding()
     model.layers = nn.ModuleList([_ResidualLayer(1.0), _ResidualLayer(2.0), _ResidualLayer(3.0)])
     model.norm = _FinalNorm()

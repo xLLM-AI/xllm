@@ -20,11 +20,9 @@ import pytest
 import torch
 
 from xllm.python.attention.backend import LayerCache
+from xllm.python.model_config import ModelRuntime
 from xllm.python.models import deepseek_v4
-from xllm.python.models.deepseek_v4_dspark import (
-    DeepseekV4DSparkConfig,
-    DeepseekV4DSparkModel,
-)
+from xllm.python.models.deepseek_v4_dspark import DeepseekV4DSparkModel, deepseek_v4_dspark_config
 
 
 @pytest.mark.parametrize("stop_after", [None, 1])
@@ -32,7 +30,8 @@ def test_dspark_context_kv_writes_real_decoder_layer_cache(
     monkeypatch: pytest.MonkeyPatch,
     stop_after: int | None,
 ) -> None:
-    config = DeepseekV4DSparkConfig.from_dict(
+    runtime = ModelRuntime()
+    config = deepseek_v4_dspark_config(
         {
             "hidden_size": 4,
             "num_attention_heads": 1,
@@ -50,9 +49,9 @@ def test_dspark_context_kv_writes_real_decoder_layer_cache(
             "dspark_markov_rank": 4,
             "dtype": torch.float32,
         },
-        {},
+        runtime.parallel,
     )
-    model = DeepseekV4DSparkModel(config, torch.device("cpu"))
+    model = DeepseekV4DSparkModel(config, runtime, torch.device("cpu"))
     main_proj = torch.nn.Linear(12, 4, bias=False)
     main_proj.weight.data.zero_()
     main_proj.weight.data[:, :4].copy_(torch.eye(4))

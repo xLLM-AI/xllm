@@ -28,11 +28,11 @@ Deepstack flow:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
 from typing import Any, cast
 
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig, Qwen3VLTextConfig, Qwen3VLVisionConfig
 
 from xllm.python import kernels
 from xllm.python.layers import (
@@ -42,6 +42,7 @@ from xllm.python.layers import (
     RotaryEmbedding,
     RowParallelLinear,
 )
+from xllm.python.model_config import ModelRuntime, gqa_kwargs, model_args, vision_kwargs
 from xllm.python.model_executor.runners.vision_acl_graph import (
     VisionAclGraphRunner,
     build_vision_graph_runner,
@@ -55,77 +56,27 @@ from xllm.python.model_loader import (
 from xllm.python.models.base import (
     MultimodalEmbeddings,
     PyModelBase,
-    pick_config_value,
     vision_grid_dimensions,
     vision_spatial_position_ids,
 )
-from xllm.python.models.qwen3 import (
-    Qwen3Config,
-    Qwen3DecoderLayer,
-)
-
-# ---------------------------------------------------------------------------
-# Vision config
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class Qwen3VLVisionConfig:
-    """Configuration for the Qwen3-VL vision tower."""
-
-    deepstack_visual_indexes: list[int] = field(default_factory=lambda: [8, 16, 24])
-    depth: int = 27
-    hidden_size: int = 1152
-    num_heads: int = 16
-    patch_size: int = 16
-    temporal_patch_size: int = 2
-    spatial_merge_size: int = 2
-    intermediate_size: int = 4304
-    out_hidden_size: int = 5120
-    in_channels: int = 3
-    hidden_act: str = "gelu_pytorch_tanh"
-    num_position_embeddings: int = 2304
-    dtype: torch.dtype = torch.bfloat16
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> Qwen3VLVisionConfig:
-        # PyCausalLM passes a flat ModelArgs dict (per REGISTER_MODEL_ARGS in
-        # models/vlm/qwen3_vl.h): vision fields carry the ``mm_`` prefix. Fall
-        # back to the nested HF ``vision_config.*`` layout for standalone tests.
-        return cls(
-            deepstack_visual_indexes=list(
-                pick_config_value(
-                    d,
-                    "mm_deepstack_visual_indexes",
-                    "deepstack_visual_indexes",
-                    default=[8, 16, 24],
-                )
-            ),
-            depth=int(pick_config_value(d, "mm_num_hidden_layers", "depth", default=27)),
-            hidden_size=int(pick_config_value(d, "mm_hidden_size", "hidden_size", default=1152)),
-            num_heads=int(pick_config_value(d, "mm_num_attention_heads", "num_heads", default=16)),
-            patch_size=int(pick_config_value(d, "mm_patch_size", "patch_size", default=16)),
-            temporal_patch_size=int(pick_config_value(d, "mm_temporal_patch_size", "temporal_patch_size", default=2)),
-            spatial_merge_size=int(pick_config_value(d, "mm_spatial_merge_size", "spatial_merge_size", default=2)),
-            intermediate_size=int(pick_config_value(d, "mm_intermediate_size", "intermediate_size", default=4304)),
-            out_hidden_size=int(pick_config_value(d, "mm_projection_dim", "out_hidden_size", default=5120)),
-            in_channels=int(pick_config_value(d, "mm_num_channels", "in_channels", default=3)),
-            hidden_act=str(pick_config_value(d, "mm_hidden_act", "hidden_act", default="gelu_pytorch_tanh")),
-            num_position_embeddings=int(
-                pick_config_value(
-                    d,
-                    "mm_num_position_embeddings",
-                    "num_position_embeddings",
-                    default=2304,
-                )
-            ),
-            dtype=PyModelBase.resolve_dtype(d),
-        )
-
+from xllm.python.models.qwen3 import Qwen3DecoderLayer
 
 # ---------------------------------------------------------------------------
 # Vision rotary position embedding helpers
 # ---------------------------------------------------------------------------
+
+
+def qwen3_vl_text_config(config: dict[str, Any]) -> PretrainedConfig:
+    values = gqa_kwargs(Qwen3VLTextConfig, config, causal=True, tie_word_embeddings=False)
+    if config.get("rope_scaling_mrope_section"):
+        values["rope_parameters"]["mrope_section"] = config["rope_scaling_mrope_section"]
+    return Qwen3VLTextConfig(**values)
+
+
+def qwen3_vl_vision_config(config: dict[str, Any]) -> PretrainedConfig:
+    values = vision_kwargs(Qwen3VLVisionConfig, config)
+    values.setdefault("out_hidden_size", 5120)
+    return Qwen3VLVisionConfig(**values)
 
 
 class Qwen3VLVisionRotaryEmbedding(nn.Module):
@@ -358,7 +309,12 @@ class Qwen3VLVisionTransformer(nn.Module):
     of shape ``(total_image_tokens, out_hidden_size * (1 + num_deepstacks))``.
     """
 
-    def __init__(self, vision_config: Qwen3VLVisionConfig, device: torch.device, parallel: ParallelLoadContext) -> None:
+    def __init__(
+        self,
+        vision_config: PretrainedConfig,
+        device: torch.device,
+        parallel: ParallelLoadContext,
+    ) -> None:
         super().__init__()
         dtype = vision_config.dtype
         self._parallel = parallel
@@ -369,7 +325,7 @@ class Qwen3VLVisionTransformer(nn.Module):
         self.patch_size = vision_config.patch_size
         self.spatial_merge_size = vision_config.spatial_merge_size
         self.temporal_patch_size = vision_config.temporal_patch_size
-        self.deepstack_visual_indexes = vision_config.deepstack_visual_indexes
+        self.deepstack_visual_indexes = getattr(vision_config, "deepstack_visual_indexes", ())
         self.num_grid_per_side = int(vision_config.num_position_embeddings**0.5)
 
         kernel_size = (
@@ -641,11 +597,11 @@ class Qwen3VLModel(nn.Module):
     corresponding deepstack embedding is added to the hidden states.
     """
 
-    def __init__(self, cfg: Qwen3Config, device: torch.device) -> None:
+    def __init__(self, cfg: PretrainedConfig, runtime: ModelRuntime, device: torch.device) -> None:
         super().__init__()
         dtype = cfg.dtype
         self.cfg = cfg
-        tp = cfg.tp_size
+        tp = runtime.parallel.tp_size
         assert cfg.hidden_size % tp == 0
         self.embed_tokens = HiddenParallelEmbedding(
             cfg.vocab_size,
@@ -657,7 +613,7 @@ class Qwen3VLModel(nn.Module):
         self.rotary = RotaryEmbedding(
             cfg.head_dim,
             cfg.max_position_embeddings,
-            cfg.rope_theta,
+            cfg.rope_parameters["rope_theta"],
             dtype=dtype,
             device=device,
         )
@@ -666,14 +622,14 @@ class Qwen3VLModel(nn.Module):
         # [max_pos, 2*head_dim] = [cos(freqs),cos(freqs) | sin(freqs),sin(freqs)],
         # matching C++ get_concat_rotary_embedding(head_dim, ...)
         # (rotary_embedding_util.cpp) so apply_sliced_mrope indexing is in-bounds.
-        self.mrope_section = list(getattr(cfg, "mrope_section", []) or [])
+        self.mrope_section = list(cfg.rope_parameters.get("mrope_section", []))
         if self.mrope_section:
             self.register_buffer(
                 "_mrope_cos_sin",
                 build_mrope_table(
                     cfg.head_dim,
                     cfg.max_position_embeddings,
-                    cfg.rope_theta,
+                    cfg.rope_parameters["rope_theta"],
                     dtype,
                     device,
                 ),
@@ -681,7 +637,7 @@ class Qwen3VLModel(nn.Module):
             )
         self.layers = cast(
             Sequence[Qwen3DecoderLayer],
-            nn.ModuleList([Qwen3DecoderLayer(cfg, i, device) for i in range(cfg.n_layers)]),
+            nn.ModuleList([Qwen3DecoderLayer(cfg, runtime, i, device) for i in range(cfg.num_hidden_layers)]),
         )
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
 
@@ -770,17 +726,15 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
     model: Qwen3VLModel
     lm_head: ColumnParallelLinear
 
-    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
+    def __init__(
+        self, config: dict[str, Any] | PretrainedConfig, parallel_config: dict[str, Any], device: torch.device
+    ) -> None:
         super().__init__()
 
-        vision_cfg = Qwen3VLVisionConfig.from_dict(config)
-        text_cfg = Qwen3Config.from_dict(config, parallel_config)
-        # Qwen3-VL uses multimodal RoPE (mRoPE): positions arrive as [3, N]
-        # (time/height/width). Propagate mrope_section so the LLM can build the
-        # mRoPE cos/sin table for prefill.
-        rope_scaling = config.get("text_config", {}).get("rope_scaling", {}) or {}
-        mrope_section = config.get("rope_scaling_mrope_section") or rope_scaling.get("mrope_section") or []
-        text_cfg.mrope_section = list(mrope_section)
+        config = model_args(config)
+        self.runtime = ModelRuntime.from_args(config, parallel_config)
+        vision_cfg = qwen3_vl_vision_config(config)
+        text_cfg = qwen3_vl_text_config(config)
 
         self.text_cfg = text_cfg
         self.image_token_id = int(config.get("image_token_id", 151655))
@@ -793,17 +747,15 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
         self.visual_dim = vision_cfg.out_hidden_size
 
         # Vision tower
-        self.vision_model = Qwen3VLVisionTransformer(
-            vision_cfg, device, ParallelLoadContext(text_cfg.tp_rank, text_cfg.tp_size)
-        )
+        self.vision_model = Qwen3VLVisionTransformer(vision_cfg, device, self.runtime.parallel)
         # Armed by configure_runtime when the worker runs graph execution.
         self._vision_graph_runner: VisionAclGraphRunner | None = None
 
         # LLM (self.model is required by PyModelBase / the executor runner)
-        self.model = Qwen3VLModel(text_cfg, device)  # pyright: ignore[reportIncompatibleVariableOverride]
+        self.model = Qwen3VLModel(text_cfg, self.runtime, device)  # pyright: ignore[reportIncompatibleVariableOverride]
 
         # LM head
-        tp = text_cfg.tp_size
+        tp = self.runtime.parallel.tp_size
         assert text_cfg.vocab_size % tp == 0
         self.lm_head = ColumnParallelLinear(  # pyright: ignore[reportIncompatibleVariableOverride]
             text_cfg.hidden_size,
@@ -918,6 +870,6 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
             self.model,
             self.lm_head.weight,
             all_weights,
-            ParallelLoadContext(self.text_cfg.tp_rank, self.text_cfg.tp_size),
+            self.runtime.parallel,
             tie_word_embeddings=self.text_cfg.tie_word_embeddings,
         )

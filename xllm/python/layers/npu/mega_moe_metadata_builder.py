@@ -19,12 +19,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+from transformers import PretrainedConfig
 
 from xllm.python.layers.npu.mega_moe_metadata import MEGA_MOE_MAX_TOKENS, MegaMoeMetadata
+from xllm.python.model_config import ModelRuntime
 
 if TYPE_CHECKING:
     from xllm.python.attention.backend import ExecutionMetadataSource, LayerCache
-    from xllm.python.layers.qwen3_5.common import Qwen3_5MoEConfig
     from xllm.python.model_executor.input_batch import InputBatch
 
 
@@ -33,13 +34,14 @@ class TokenOwnerMegaMoeMetadataBuilder:
 
     metadata_type: type[object] = MegaMoeMetadata
 
-    def __init__(self, cfg: Qwen3_5MoEConfig) -> None:
-        self._is_token_owner = cfg.tp_rank == 0
-        self._dp_size = cfg.dp_size
-        self._dp_rank = cfg.dp_rank
+    def __init__(self, cfg: PretrainedConfig, runtime: ModelRuntime) -> None:
+        parallel = runtime.parallel
+        self._is_token_owner = parallel.tp_rank == 0
+        self._dp_size = parallel.dp_size
+        self._dp_rank = parallel.dp_rank
         self._hidden_size = cfg.hidden_size
         self._top_k = cfg.num_experts_per_tok
-        self._token_limit = min(MEGA_MOE_MAX_TOKENS, cfg.mega_moe_num_max_tokens_per_rank)
+        self._token_limit = min(MEGA_MOE_MAX_TOKENS, runtime.mega_moe_num_max_tokens_per_rank)
 
     def bind_layer_caches(self, layer_caches: list[LayerCache]) -> None:
         del layer_caches

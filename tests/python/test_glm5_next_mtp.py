@@ -20,10 +20,14 @@ from typing import Any
 
 import pytest
 import torch
+from transformers import PretrainedConfig
+
+from tests.python.model_config_test_utils import make_model_config, split_parallel_config
+from xllm.python.model_config import ModelRuntime
+from xllm.python.models.glm5_next import glm5_next_config
 
 pytest.importorskip("torch_npu")
 
-from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python.models import glm5_next_mtp
 
 
@@ -189,7 +193,7 @@ def test_real_native_mtp_checkpoint_loads(tp_rank: int, monkeypatch: pytest.Monk
             torch.testing.assert_close(model.get_parameter(model_name), expected, rtol=0, atol=0)
 
 
-def _make_cfg(**overrides: Any) -> glm5_next_mtp.Glm5NextConfig:
+def _make_cfg(**overrides: Any) -> tuple[PretrainedConfig, ModelRuntime]:
     """Real one-layer MTP configuration for the fail-fast prelude."""
     defaults: dict[str, Any] = {
         "hidden_size": 16,
@@ -204,42 +208,47 @@ def _make_cfg(**overrides: Any) -> glm5_next_mtp.Glm5NextConfig:
         "indexer_types": ["full"],
     }
     defaults.update(overrides)
-    return glm5_next_mtp.Glm5NextConfig(**defaults)
+    return make_model_config(glm5_next_config, defaults)
 
 
-def _instantiate_model(cfg: glm5_next_mtp.Glm5NextConfig) -> None:
+def _instantiate_model(cfg: PretrainedConfig, runtime: ModelRuntime) -> None:
     """Trigger fail-fast checks before module construction."""
     cfg.dtype = torch.float32
-    glm5_next_mtp.Glm5NextMtpModel(cfg, torch.device("cpu"))
+    glm5_next_mtp.Glm5NextMtpModel(cfg, runtime, torch.device("cpu"))
 
 
 def test_rejects_non_divisible_hidden_size() -> None:
-    cfg = _make_cfg(hidden_size=17, tp_size=2)
+    cfg, runtime = _make_cfg(hidden_size=17, tp_size=2)
     with pytest.raises(ValueError, match="hidden_size"):
-        _instantiate_model(cfg)
+        _instantiate_model(cfg, runtime)
 
 
 def test_rejects_non_divisible_vocab_size() -> None:
-    cfg = _make_cfg(vocab_size=33, tp_size=2)
+    cfg, runtime = _make_cfg(vocab_size=33, tp_size=2)
     with pytest.raises(ValueError, match="vocab_size"):
-        _instantiate_model(cfg)
+        _instantiate_model(cfg, runtime)
 
 
 def test_rejects_multi_layer_config() -> None:
-    cfg = _make_cfg(n_layers=45)
+    cfg, runtime = _make_cfg(
+        n_layers=45,
+        layer_types=["indexed_attention"] * 45,
+        mlp_layer_types=["sparse"] * 45,
+        indexer_types=["full"] * 45,
+    )
     with pytest.raises(ValueError, match="1 layer"):
-        _instantiate_model(cfg)
+        _instantiate_model(cfg, runtime)
 
 
 def test_rejects_dense_layer_0() -> None:
-    cfg = _make_cfg()
+    cfg, runtime = _make_cfg()
     cfg.mlp_layer_types = ["dense"]
     with pytest.raises(ValueError, match="must be MoE"):
-        _instantiate_model(cfg)
+        _instantiate_model(cfg, runtime)
 
 
 def test_rejects_shared_indexer_layer_0() -> None:
-    cfg = _make_cfg()
+    cfg, runtime = _make_cfg()
     cfg.indexer_types = ["shared"]
     with pytest.raises(ValueError, match="full indexer"):
-        _instantiate_model(cfg)
+        _instantiate_model(cfg, runtime)

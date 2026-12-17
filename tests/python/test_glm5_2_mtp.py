@@ -21,12 +21,14 @@ import pytest
 import torch
 import torch.nn as nn
 
+from tests.python.model_config_test_utils import make_model_config, split_parallel_config
+from xllm.python.model_config import ModelRuntime, ParallelConfig
+from xllm.python.models.glm5_2 import attention_weight_shard, glm52_config
+
 pytest.importorskip("torch_npu")
 
-from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.models import deepseek_v32, glm5_2_mtp
-from xllm.python.models.glm5_2 import Glm52Config
 
 
 def _config(**overrides) -> dict:
@@ -93,7 +95,7 @@ def test_glm_mtp_dp_experts_use_cross_dp_moe_tp(rank: int) -> None:
     assert moe.inter_local == 2
     assert moe.shared_experts.tp == 4
     assert moe.shared_experts.down_proj.in_features == 2
-    assert draft.cfg.attention_weight_shard() == (2, rank % 2)
+    assert attention_weight_shard(draft.runtime.parallel) == (2, rank % 2)
 
 
 class _Embedding(nn.Module):
@@ -142,9 +144,8 @@ class _DecoderLayer(nn.Module):
 def _mtp_body() -> tuple[glm5_2_mtp.Glm52MtpModel, _DecoderLayer]:
     body = glm5_2_mtp.Glm52MtpModel.__new__(glm5_2_mtp.Glm52MtpModel)
     nn.Module.__init__(body)
-    body.cfg = SimpleNamespace(
-        index_share_for_mtp_iteration=True, indexer_rope_interleave=True, enable_attn_dp_weight_sharding=False
-    )
+    body.runtime = ModelRuntime(parallel=ParallelConfig(enable_attn_dp_weight_sharding=False))
+    body.cfg = SimpleNamespace(index_share_for_mtp_iteration=True, indexer_rope_interleave=True)
     body.embed_tokens = _Embedding()
     body.eh_proj = _SelectTokenEmbedding()
     body.rot = nn.Identity()
@@ -178,26 +179,22 @@ def test_mtp_builds_fallback_indexer_for_pattern_shared_layers() -> None:
 
 
 def test_glm53_reads_rope_theta_from_rope_parameters() -> None:
-    cfg = Glm52Config.from_dict(
-        *split_parallel_config(
-            _config(
-                rope_parameters={"rope_theta": 8_000_000, "rope_type": "default"},
-            )
+    cfg = glm52_config(
+        _config(
+            rope_parameters={"rope_theta": 8_000_000, "rope_type": "default"},
         )
     )
 
-    assert cfg.rope_theta == 8_000_000
+    assert cfg.rope_parameters["rope_theta"] == 8_000_000
 
 
 def test_mtp_ignores_target_layer_metadata_with_mismatched_depth() -> None:
-    cfg = Glm52Config.from_dict(
-        *split_parallel_config(
-            _config(
-                first_k_dense_replace=0,
-                indexer_types=["full", "shared"],
-                mlp_layer_types=["dense", "dense"],
-                index_topk_pattern="",
-            )
+    cfg = glm52_config(
+        _config(
+            first_k_dense_replace=0,
+            indexer_types=["full", "shared"],
+            mlp_layer_types=["dense", "dense"],
+            index_topk_pattern="",
         )
     )
 
@@ -244,8 +241,10 @@ def test_mtp_body_normalizes_recurrent_hidden_once_for_logits_and_recycle() -> N
     body.eh_proj = PreviousHidden()
     draft = glm5_2_mtp.Glm52MtpForCausalLM.__new__(glm5_2_mtp.Glm52MtpForCausalLM)
     nn.Module.__init__(draft)
-    draft.cfg = Glm52Config.from_dict(*split_parallel_config(_config()))
+    draft.cfg, draft.runtime = make_model_config(glm52_config, _config())
     body.cfg = draft.cfg
+    body.runtime = draft.runtime
+    body.runtime = draft.runtime
     draft.model = body
     draft.lm_head = nn.Identity()
     previous = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
@@ -278,7 +277,7 @@ def test_mtp_topk_reuse_plan(pattern, expected: tuple[bool, ...]) -> None:
         index_topk_pattern=pattern,
         index_topk_freq=4,
         index_skip_topk_offset=2,
-        n_layers=1,
+        num_hidden_layers=1,
     )
 
     assert glm5_2_mtp._resolve_mtp_topk_reuse(cfg) == expected
@@ -308,9 +307,7 @@ def test_mtp_prepares_fresh_coefficients_for_full_and_reuse_steps() -> None:
 
 def test_attn_dp_mtp_keeps_reused_topk_local_and_returns_owner_hidden() -> None:
     body, layer = _mtp_body()
-    body.cfg.enable_attn_dp_weight_sharding = True
-    body.cfg.dp_size = 2
-    body.cfg.dp_rank = 1
+    body.runtime = ModelRuntime.from_args({"enable_attn_dp_weight_sharding": True}, {"dp_size": 2, "dp_rank": 1})
     counts = (1, 2)
     external_topk = torch.ones(2, 1, 2, dtype=torch.int32)
     gathers = []

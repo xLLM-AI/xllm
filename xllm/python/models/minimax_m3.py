@@ -18,12 +18,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 import torch.nn as nn
+from transformers import MiniMaxM3VLTextConfig, PretrainedConfig
 from xllm_kernel.ops.attention.msa import MINIMAX_M3_SPARSE_ATTENTION, prepare_minimax_m3_sparse_attention
 from xllm_kernel.ops.kv_cache import reshape_paged_cache
 from xllm_kernel.ops.positional_encoding import partial_rotary_embedding
@@ -40,6 +40,7 @@ from xllm.python.layers.minimax_m3_moe import (
 )
 from xllm.python.layers.moe_parallel import TokenParallelLayout
 from xllm.python.layers.rotary_embedding import gather_half_rope_cos_sin
+from xllm.python.model_config import resolve_dtype
 from xllm.python.model_executor.forward_context import get_forward_context, in_acl_graph, record_layer_event
 from xllm.python.model_loader import (
     ParallelLoadContext,
@@ -59,102 +60,94 @@ if TYPE_CHECKING:
     from xllm.python.attention.backend import AttentionMetadata, LayerCache
     from xllm.python.model_executor.forward_context import ForwardContext
 
-# The query projection is wider than the residual stream.
-_NUM_HEADS = 64
-_NUM_KV_HEADS = 4
-_HEAD_DIM = 128
-_PAGE_SIZE = 128
+_NUM_HEADS = MiniMaxM3VLTextConfig.num_attention_heads
+_NUM_KV_HEADS = MiniMaxM3VLTextConfig.num_key_value_heads
+_HEAD_DIM = MiniMaxM3VLTextConfig.head_dim
+_PAGE_SIZE = MiniMaxM3VLTextConfig.index_block_size
 
 
-@dataclass(frozen=True)
-class MiniMaxM3Config:
-    hidden_size: int
-    moe_intermediate_size: int
-    dense_intermediate_size: int
-    shared_intermediate_size: int
-    n_shared_experts: int
-    num_experts: int
-    num_experts_per_tok: int
-    routed_scaling_factor: float
-    swiglu_alpha: float
-    swiglu_beta: float
-    swiglu_limit: float
-    vocab_size: int
-    tie_word_embeddings: bool
-    rotary_dim: int
-    rope_theta: float
-    max_position_embeddings: int
-    rms_norm_eps: float
-    moe_layers: tuple[bool, ...]
-    sparse_layers: tuple[bool, ...]
-    dtype: torch.dtype
-
-    @classmethod
-    def from_config(cls, config: dict[str, Any]) -> MiniMaxM3Config:
-        # ModelArgs owns the cache layout. Only M3-specific options and
-        # the MoE layer map need to be read from the checkpoint.
-        m3_path = Path(config["model_path"]) / "config.json"
-        text = json.loads(m3_path.read_text(encoding="utf-8"))["text_config"]
-        sparse = text["sparse_attention_config"]
-        moe_layers = tuple(bool(layer) for layer in text["moe_layer_freq"])
-        sparse_layers = tuple(bool(layer) for layer in config["indexer_enabled_layers"])
-        n_layers = int(config["n_layers"])
-        heads = (int(config["n_heads"]), int(config["n_kv_heads"]), int(config["head_dim"]))
-        if heads != (_NUM_HEADS, _NUM_KV_HEADS, _HEAD_DIM):
-            raise ValueError("MiniMax-M3 expects 64 query heads, 4 KV heads and head dimension 128")
-        if len(moe_layers) != n_layers or len(sparse_layers) != n_layers:
-            raise ValueError("MiniMax-M3 layer maps must contain one entry per decoder layer")
-        if not sparse["use_sparse_attention"] or (
-            config["index_n_heads"],
-            config["index_head_dim"],
-            sparse["sparse_block_size"],
-            config["index_topk"],
-            sparse["sparse_init_block"],
-            sparse["sparse_local_block"],
-            sparse["sparse_score_type"],
-        ) != (_NUM_KV_HEADS, _HEAD_DIM, _PAGE_SIZE, 16, 0, 1, "max"):
-            raise ValueError("Unsupported MiniMax-M3 sparse attention configuration")
-        if any(
-            on and not disabled
-            for on, disabled in zip(sparse_layers, sparse["sparse_disable_index_value"], strict=True)
-        ):
-            raise ValueError("MiniMax-M3 sparse attention requires index V to be disabled")
-        if (
-            not text["use_gemma_norm"]
-            or not config["use_qk_norm"]
-            or text["qk_norm_type"] != "per_head"
-            or config["attention_bias"]
-            or text.get("attention_output_gate", False)
-            or config["hidden_act"] != "swigluoai"
-            or config["scoring_func"] != "sigmoid"
-            or not text.get("use_routing_bias", False)
-        ):
-            raise ValueError("Unsupported MiniMax-M3 normalization, attention or MoE settings")
-        dtype = PyModelBase.resolve_dtype(config)
-        if dtype != torch.bfloat16:
-            raise ValueError("MiniMax-M3 requires BF16 activations")
-        return cls(
-            hidden_size=int(config["hidden_size"]),
-            moe_intermediate_size=int(config["moe_intermediate_size"]),
-            dense_intermediate_size=int(config["intermediate_size"]),
-            shared_intermediate_size=int(config["shared_expert_intermediate_size"]),
-            n_shared_experts=int(config["n_shared_experts"]),
-            num_experts=int(config["n_routed_experts"]),
-            num_experts_per_tok=int(config["num_experts_per_tok"]),
-            routed_scaling_factor=float(config["routed_scaling_factor"]),
-            swiglu_alpha=float(text["swiglu_alpha"]),
-            swiglu_beta=float(text.get("swiglu_beta", 1.0)),
-            swiglu_limit=float(config["swiglu_limit"]),
-            vocab_size=int(config["vocab_size"]),
-            tie_word_embeddings=bool(config["tie_word_embeddings"]),
-            rotary_dim=int(config["rotary_dim"]),
-            rope_theta=float(config["rope_theta"]),
-            max_position_embeddings=int(config["max_position_embeddings"]),
-            rms_norm_eps=float(config["rms_norm_eps"]),
-            moe_layers=moe_layers,
-            sparse_layers=sparse_layers,
-            dtype=dtype,
+def minimax_m3_config(config: dict[str, Any] | PretrainedConfig) -> PretrainedConfig:
+    if isinstance(config, PretrainedConfig):
+        text = config.get_text_config().to_dict()
+        return MiniMaxM3VLTextConfig(
+            **{"n_shared_experts": 1, "swiglu_beta": 1.0, **text, "dtype": resolve_dtype(text)}
         )
+    # The engine supplies the cache layout. Read the M3-specific layer maps
+    # and sparse-attention limits from the checkpoint.
+    m3_path = Path(config["model_path"]) / "config.json"
+    text = json.loads(m3_path.read_text(encoding="utf-8"))["text_config"]
+    sparse = text["sparse_attention_config"]
+    moe_layers = text["moe_layer_freq"]
+    sparse_layers = tuple(bool(layer) for layer in config["indexer_enabled_layers"])
+    n_layers = int(config["n_layers"])
+    heads = (int(config["n_heads"]), int(config["n_kv_heads"]), int(config["head_dim"]))
+    if heads != (
+        MiniMaxM3VLTextConfig.num_attention_heads,
+        MiniMaxM3VLTextConfig.num_key_value_heads,
+        MiniMaxM3VLTextConfig.head_dim,
+    ):
+        raise ValueError("MiniMax-M3 expects 64 query heads, 4 KV heads and head dimension 128")
+    if len(moe_layers) != n_layers or len(sparse_layers) != n_layers:
+        raise ValueError("MiniMax-M3 layer maps must contain one entry per decoder layer")
+    if not sparse["use_sparse_attention"] or (
+        config["index_n_heads"],
+        config["index_head_dim"],
+        sparse["sparse_block_size"],
+        config["index_topk"],
+        sparse["sparse_init_block"],
+        sparse["sparse_local_block"],
+        sparse["sparse_score_type"],
+    ) != (
+        MiniMaxM3VLTextConfig.num_key_value_heads,
+        MiniMaxM3VLTextConfig.index_head_dim,
+        MiniMaxM3VLTextConfig.index_block_size,
+        MiniMaxM3VLTextConfig.index_topk_blocks,
+        0,
+        MiniMaxM3VLTextConfig.index_local_blocks,
+        "max",
+    ):
+        raise ValueError("Unsupported MiniMax-M3 sparse attention configuration")
+    if any(
+        on and not disabled for on, disabled in zip(sparse_layers, sparse["sparse_disable_index_value"], strict=True)
+    ):
+        raise ValueError("MiniMax-M3 sparse attention requires index V to be disabled")
+    if (
+        not text["use_gemma_norm"]
+        or not config["use_qk_norm"]
+        or text["qk_norm_type"] != "per_head"
+        or config["attention_bias"]
+        or text.get("attention_output_gate", False)
+        or config["hidden_act"] != "swigluoai"
+        or config["scoring_func"] != "sigmoid"
+        or not text.get("use_routing_bias", False)
+    ):
+        raise ValueError("Unsupported MiniMax-M3 normalization, attention or MoE settings")
+    dtype = resolve_dtype(config)
+    if dtype != torch.bfloat16:
+        raise ValueError("MiniMax-M3 requires BF16 activations")
+    return MiniMaxM3VLTextConfig(
+        hidden_size=int(config["hidden_size"]),
+        num_hidden_layers=n_layers,
+        intermediate_size=int(config["moe_intermediate_size"]),
+        dense_intermediate_size=int(config["intermediate_size"]),
+        shared_intermediate_size=int(config["shared_expert_intermediate_size"]),
+        n_shared_experts=int(config["n_shared_experts"]),
+        num_local_experts=int(config["n_routed_experts"]),
+        num_experts_per_tok=int(config["num_experts_per_tok"]),
+        routed_scaling_factor=float(config["routed_scaling_factor"]),
+        swiglu_alpha=float(text["swiglu_alpha"]),
+        swiglu_beta=float(text.get("swiglu_beta", 1.0)),
+        swiglu_limit=float(config["swiglu_limit"]),
+        vocab_size=int(config["vocab_size"]),
+        tie_word_embeddings=bool(config["tie_word_embeddings"]),
+        rotary_dim=int(config["rotary_dim"]),
+        rope_parameters={"rope_theta": float(config["rope_theta"])},
+        max_position_embeddings=int(config["max_position_embeddings"]),
+        rms_norm_eps=float(config["rms_norm_eps"]),
+        moe_layer_freq=moe_layers,
+        sparse_attention_config={"sparse_attention_freq": sparse_layers},
+        dtype=dtype,
+    )
 
 
 def _parallel_context(parallel: dict[str, Any], num_experts: int) -> ParallelLoadContext:
@@ -240,7 +233,7 @@ class _MiniMaxM3DenseAttention(Attention):
 class MiniMaxM3Attention(nn.Module):
     def __init__(
         self,
-        cfg: MiniMaxM3Config,
+        cfg: PretrainedConfig,
         tp_size: int,
         layer_id: int,
         device: torch.device,
@@ -378,7 +371,7 @@ class MiniMaxM3Attention(nn.Module):
 class MiniMaxM3DecoderLayer(nn.Module):
     def __init__(
         self,
-        cfg: MiniMaxM3Config,
+        cfg: PretrainedConfig,
         parallel: ParallelLoadContext,
         layer_id: int,
         device: torch.device,
@@ -387,9 +380,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
         super().__init__()
         self.input_layernorm = GemmaRMSNorm(cfg.hidden_size, cfg.rms_norm_eps, device=device)
         self.post_attention_layernorm = GemmaRMSNorm(cfg.hidden_size, cfg.rms_norm_eps, device=device)
-        backend = sparse_attention if cfg.sparse_layers[layer_id] else None
+        backend = sparse_attention if cfg.layer_types[layer_id] == "minimax_m3_sparse" else None
         self.self_attn = MiniMaxM3Attention(cfg, parallel.tp_size, layer_id, device, backend)
-        self.is_moe = cfg.moe_layers[layer_id]
+        self.is_moe = cfg.mlp_layer_types[layer_id] == "sparse"
         if self.is_moe:
             self.block_sparse_moe = MiniMaxM3MoE(cfg, parallel, device)
         else:
@@ -429,12 +422,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
 
 
 class MiniMaxM3Model(nn.Module):
-    def __init__(self, cfg: MiniMaxM3Config, parallel: ParallelLoadContext, device: torch.device) -> None:
+    def __init__(self, cfg: PretrainedConfig, parallel: ParallelLoadContext, device: torch.device) -> None:
         super().__init__()
         sparse_attention = MINIMAX_M3_SPARSE_ATTENTION.prepared
         if sparse_attention is None:
             raise RuntimeError("MiniMax-M3 sparse attention requires Ascend A3 with TileLang enabled")
-        self._moe_dispatch = MiniMaxM3Dispatch(cfg, parallel, device) if any(cfg.moe_layers) else None
+        self._moe_dispatch = MiniMaxM3Dispatch(cfg, parallel, device) if "sparse" in cfg.mlp_layer_types else None
         if self._moe_dispatch is not None:
             self.execution_metadata_builders = (self._moe_dispatch,)
             self.graph_capture_token_limit = self._moe_dispatch.graph_capture_token_limit
@@ -442,10 +435,14 @@ class MiniMaxM3Model(nn.Module):
             cfg.vocab_size, cfg.hidden_size // parallel.tp_size, parallel.tp_size, dtype=cfg.dtype, device=device
         )
         self.rotary = RotaryEmbedding(
-            cfg.rotary_dim, cfg.max_position_embeddings, cfg.rope_theta, dtype=cfg.dtype, device=device
+            cfg.rotary_dim,
+            cfg.max_position_embeddings,
+            cfg.rope_parameters["rope_theta"],
+            dtype=cfg.dtype,
+            device=device,
         )
         self.layers = nn.ModuleList(
-            MiniMaxM3DecoderLayer(cfg, parallel, i, device, sparse_attention) for i in range(len(cfg.sparse_layers))
+            MiniMaxM3DecoderLayer(cfg, parallel, i, device, sparse_attention) for i in range(cfg.num_hidden_layers)
         )
         self.norm = GemmaRMSNorm(cfg.hidden_size, cfg.rms_norm_eps, device=device)
 
@@ -469,9 +466,11 @@ class MiniMaxM3Model(nn.Module):
 class MiniMaxM3ForCausalLM(PyModelBase):
     accepts_visual_masks = True
 
-    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
+    def __init__(
+        self, config: dict[str, Any] | PretrainedConfig, parallel_config: dict[str, Any], device: torch.device
+    ) -> None:
         super().__init__()
-        self.cfg = MiniMaxM3Config.from_config(config)
+        self.cfg = minimax_m3_config(config)
         self._parallel = _parallel_context(parallel_config, self.cfg.num_experts)
         self.model = MiniMaxM3Model(self.cfg, self._parallel, device)
         self.lm_head = ColumnParallelLinear(

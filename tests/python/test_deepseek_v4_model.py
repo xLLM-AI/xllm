@@ -26,18 +26,19 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from tests.python.model_config_test_utils import split_parallel_config
+from tests.python.model_config_test_utils import make_model_config
 from xllm.python import kernels
+from xllm.python.model_config import ModelRuntime, ParallelConfig
 from xllm.python.model_loader import W8A8WeightLoader
 from xllm.python.model_loader.sharding import shard_tensor
 from xllm.python.models import deepseek_v4, deepseek_v32
 from xllm.python.models.deepseek_v4 import (
-    DeepseekV4Config,
     DeepseekV4DecoderLayer,
     DeepseekV4ForCausalLM,
     DeepseekV4Model,
     DeepseekV4MoE,
     DeepseekV4RotaryEmbedding,
+    deepseek_v4_config,
 )
 from xllm.python.models.deepseek_v32 import DeepseekV3MLP, W8A8DynamicLinear, _swiglu_with_clamp
 
@@ -80,9 +81,9 @@ _DSV4_CONFIG = {
 
 
 def test_config_from_dict_reads_dsv4_fields() -> None:
-    cfg = DeepseekV4Config.from_dict(*split_parallel_config(_DSV4_CONFIG))
+    cfg, runtime = make_model_config(deepseek_v4_config, _DSV4_CONFIG)
     assert cfg.model_type == "deepseek_v4"
-    assert cfg.n_layers == 4
+    assert cfg.num_hidden_layers == 4
     assert cfg.compress_ratios == [1, 4, 128, 4]
     assert cfg.sliding_window == 128
     assert cfg.o_lora_rank == 1024
@@ -90,23 +91,21 @@ def test_config_from_dict_reads_dsv4_fields() -> None:
     assert cfg.hc_mult == 4
     assert cfg.index_topk == 512
     assert cfg.rope_scaling_factor == 16.0
-    assert cfg.layers_to_capture == ()
+    assert runtime.layers_to_capture == ()
 
 
 def test_config_prefers_dsv4_model_args_over_zero_legacy_rope_fields() -> None:
-    cfg = DeepseekV4Config.from_dict(
-        *split_parallel_config(
-            {
-                **_DSV4_CONFIG,
-                "rope_scaling": None,
-                "factor": 8.0,
-                "beta_fast": 24.0,
-                "beta_slow": 2.0,
-                "rope_scaling_factor": 0.0,
-                "rope_scaling_beta_fast": 0.0,
-                "rope_scaling_beta_slow": 0.0,
-            }
-        )
+    cfg = deepseek_v4_config(
+        {
+            **_DSV4_CONFIG,
+            "rope_scaling": None,
+            "factor": 8.0,
+            "beta_fast": 24.0,
+            "beta_slow": 2.0,
+            "rope_scaling_factor": 0.0,
+            "rope_scaling_beta_fast": 0.0,
+            "rope_scaling_beta_slow": 0.0,
+        }
     )
 
     assert cfg.rope_scaling_factor == 8.0
@@ -123,8 +122,8 @@ def test_config_prefers_dsv4_model_args_over_zero_legacy_rope_fields() -> None:
     ],
 )
 def test_config_accepts_native_and_legacy_hash_layer_fields(fields: dict, expected: int) -> None:
-    cfg = DeepseekV4Config.from_dict(*split_parallel_config({**_DSV4_CONFIG, **fields}))
-    assert cfg.n_hash_layers == expected
+    cfg = deepseek_v4_config({**_DSV4_CONFIG, **fields})
+    assert cfg.mlp_layer_types.count("hash_moe") == expected
 
 
 def test_rotary_cache_matches_cpp_cpu_float32_construction() -> None:
@@ -166,10 +165,10 @@ def test_rotary_cache_shares_identical_descriptors() -> None:
 
 
 def test_attention_builds_compression_modules_only_for_matching_ratios() -> None:
-    cfg = DeepseekV4Config.from_dict(*split_parallel_config({**_DSV4_CONFIG, "dtype": torch.float32}))
-    c1 = DeepseekV4DecoderLayer(cfg, layer_id=0, device=torch.device("cpu")).self_attn
-    c4 = DeepseekV4DecoderLayer(cfg, layer_id=1, device=torch.device("cpu")).self_attn
-    c128 = DeepseekV4DecoderLayer(cfg, layer_id=2, device=torch.device("cpu")).self_attn
+    cfg, runtime = make_model_config(deepseek_v4_config, {**_DSV4_CONFIG, "dtype": torch.float32})
+    c1 = DeepseekV4DecoderLayer(cfg, runtime, layer_id=0, device=torch.device("cpu")).self_attn
+    c4 = DeepseekV4DecoderLayer(cfg, runtime, layer_id=1, device=torch.device("cpu")).self_attn
+    c128 = DeepseekV4DecoderLayer(cfg, runtime, layer_id=2, device=torch.device("cpu")).self_attn
 
     assert c1.indexer is None
     assert not hasattr(c1, "cmp_wkv")
@@ -180,8 +179,8 @@ def test_attention_builds_compression_modules_only_for_matching_ratios() -> None
 
 
 def test_compressor_weights_are_cached_as_non_persistent_bf16(monkeypatch) -> None:
-    cfg = DeepseekV4Config.from_dict(*split_parallel_config({**_DSV4_CONFIG, "dtype": torch.float32}))
-    attention = DeepseekV4DecoderLayer(cfg, layer_id=1, device=torch.device("cpu")).self_attn
+    cfg, runtime = make_model_config(deepseek_v4_config, {**_DSV4_CONFIG, "dtype": torch.float32})
+    attention = DeepseekV4DecoderLayer(cfg, runtime, layer_id=1, device=torch.device("cpu")).self_attn
     for projection in (attention.q_a_proj, attention.kv_proj, attention.q_b_proj, attention.indexer.wq_b):
         projection.weight_offset.zero_()
     monkeypatch.setattr(deepseek_v32.kernels, "prepare_quant_weight", lambda weight: weight, raising=False)
@@ -198,12 +197,10 @@ def test_compressor_weights_are_cached_as_non_persistent_bf16(monkeypatch) -> No
 
 
 def test_moe_gate_state_matches_cpp_parameter_ownership() -> None:
-    cfg = DeepseekV4Config.from_dict(
-        *split_parallel_config({**_DSV4_CONFIG, "n_hash_layers": 3, "dtype": torch.float32})
-    )
+    cfg, runtime = make_model_config(deepseek_v4_config, {**_DSV4_CONFIG, "n_hash_layers": 3, "dtype": torch.float32})
 
-    hash_moe = DeepseekV4MoE(cfg, layer_id=2, device=torch.device("cpu"))
-    non_hash_moe = DeepseekV4MoE(cfg, layer_id=3, device=torch.device("cpu"))
+    hash_moe = DeepseekV4MoE(cfg, runtime, layer_id=2, device=torch.device("cpu"))
+    non_hash_moe = DeepseekV4MoE(cfg, runtime, layer_id=3, device=torch.device("cpu"))
 
     hash_params = dict(hash_moe.named_parameters())
     non_hash_params = dict(non_hash_moe.named_parameters())
@@ -260,8 +257,8 @@ def test_dynamic_linear_preserves_v3_and_v4_weight_layout_contracts(
 def test_dequant_swiglu_quant_can_write_into_caller_buffer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    cfg = DeepseekV4Config.from_dict(*split_parallel_config(_DSV4_CONFIG))
-    mlp = DeepseekV3MLP(cfg, torch.device("cpu"))
+    cfg, runtime = make_model_config(deepseek_v4_config, _DSV4_CONFIG)
+    mlp = DeepseekV3MLP(cfg, runtime, torch.device("cpu"))
     gate_up = torch.ones((1, 2 * mlp.down_proj.in_features), dtype=torch.int8)
     act_int8 = torch.ones((1, mlp.down_proj.in_features), dtype=torch.int8)
     output = torch.empty((1, cfg.hidden_size), dtype=torch.bfloat16)
@@ -293,8 +290,8 @@ def test_dequant_swiglu_quant_can_write_into_caller_buffer(
 
 
 def test_dense_mlp_uses_native_aware_tp_reduce(monkeypatch) -> None:
-    cfg = DeepseekV4Config.from_dict(*split_parallel_config({**_DSV4_CONFIG, "tp_size": 2}))
-    mlp = DeepseekV3MLP(cfg, torch.device("cpu"))
+    cfg, runtime = make_model_config(deepseek_v4_config, {**_DSV4_CONFIG, "tp_size": 2})
+    mlp = DeepseekV3MLP(cfg, runtime, torch.device("cpu"))
     mlp.gate_up_proj.forward = MagicMock(return_value=torch.ones(1, 2 * mlp.gate_up_proj.out_features))
     mlp.down_proj.forward = MagicMock(return_value=torch.ones(1, cfg.hidden_size))
     monkeypatch.setattr(
@@ -354,15 +351,10 @@ def _capture_test_model(
     )
     model = DeepseekV4Model.__new__(DeepseekV4Model)
     torch.nn.Module.__init__(model)
-    model.cfg = SimpleNamespace(
-        cp_size=cp_size,
-        cp_rank=cp_rank,
-        hc_mult=2,
-        rms_norm_eps=1e-6,
-        hc_eps=0.0,
-        compress_ratios=(1,),
-        layers_to_capture=layers_to_capture,
+    model.runtime = ModelRuntime(
+        parallel=ParallelConfig(cp_size=cp_size, cp_rank=cp_rank), layers_to_capture=layers_to_capture
     )
+    model.cfg = SimpleNamespace(hc_mult=2, rms_norm_eps=1e-6, hc_eps=0.0, compress_ratios=(1,))
     model.capture_pre_hc_head = capture_pre_hc_head
     model.embed_tokens = Embedding()
     model.layers = torch.nn.ModuleList([Layer()])
@@ -551,24 +543,23 @@ def test_moe_loader_prepares_down_scales_for_each_quantization(
     quantization: str,
     moe_tp_size: int,
 ) -> None:
-    cfg = DeepseekV4Config.from_dict(
-        *split_parallel_config(
-            {
-                **_DSV4_CONFIG,
-                "hidden_size": 8,
-                "moe_intermediate_size": 8,
-                "n_routed_experts": 4,
-                "n_activated_experts": 2,
-                "n_hash_layers": 0,
-                "ep_size": 2,
-                "ep_rank": 1,
-                "moe_tp_size": moe_tp_size,
-                "moe_tp_rank": moe_tp_size - 1,
-            }
-        )
+    cfg, runtime = make_model_config(
+        deepseek_v4_config,
+        {
+            **_DSV4_CONFIG,
+            "hidden_size": 8,
+            "moe_intermediate_size": 8,
+            "n_routed_experts": 4,
+            "n_activated_experts": 2,
+            "n_hash_layers": 0,
+            "ep_size": 2,
+            "ep_rank": 1,
+            "moe_tp_size": moe_tp_size,
+            "moe_tp_rank": moe_tp_size - 1,
+        },
     )
     cfg.dtype = torch.bfloat16
-    moe = DeepseekV4MoE(cfg, layer_id=0, device=torch.device("cpu"))
+    moe = DeepseekV4MoE(cfg, runtime, layer_id=0, device=torch.device("cpu"))
     assert moe.experts_w2_scale.dtype == torch.bfloat16
     assert moe.experts_w13_scale.dtype == torch.float32
     packed_divisor = 2 if quantization == "w4a8" else 1
@@ -633,12 +624,12 @@ def test_moe_uses_dedicated_group_sizes() -> None:
         cp_rank=0,
         dtype=torch.float32,
     )
-    cfg = DeepseekV4Config.from_dict(*split_parallel_config(cfg_dict))
-    moe = DeepseekV4MoE(cfg, layer_id=0, device=torch.device("cpu"))
+    cfg, runtime = make_model_config(deepseek_v4_config, cfg_dict)
+    moe = DeepseekV4MoE(cfg, runtime, layer_id=0, device=torch.device("cpu"))
 
     assert moe.moe_tp_size == 1
     assert moe.moe_tp_rank == 0
-    assert moe.start_expert_id == 3 * (cfg.n_routed_experts // cfg.ep_size)
+    assert moe.start_expert_id == 3 * (cfg.n_routed_experts // runtime.parallel.ep_size)
 
 
 @pytest.mark.parametrize(
@@ -672,15 +663,18 @@ def test_moe_reduction_collective_order(
         SimpleNamespace(moe_tp_all_reduce=moe_tp_all_reduce, moe_ep_all_reduce=moe_ep_all_reduce),
     )
     moe = DeepseekV4MoE(
-        DeepseekV4Config(
-            hidden_size=4,
-            moe_intermediate_size=4,
-            n_routed_experts=2,
-            n_activated_experts=1,
-            n_hash_layers=0,
-            ep_size=ep_size,
-            moe_tp_size=moe_tp_size,
-            dtype=torch.float32,
+        *make_model_config(
+            deepseek_v4_config,
+            dict(
+                hidden_size=4,
+                moe_intermediate_size=4,
+                n_routed_experts=2,
+                n_activated_experts=1,
+                n_hash_layers=0,
+                ep_size=ep_size,
+                moe_tp_size=moe_tp_size,
+                dtype=torch.float32,
+            ),
         ),
         layer_id=0,
         device=torch.device("cpu"),
@@ -700,8 +694,8 @@ def test_moe_reduction_collective_order(
 
 def test_v4_o_b_row_parallel_keeps_checkpoint_layout() -> None:
     """Native o_b consumes [N, K] through F.linear for BF16 parity."""
-    cfg = DeepseekV4Config.from_dict(*split_parallel_config({**_DSV4_CONFIG, "dtype": torch.float32}))
-    layer = DeepseekV4DecoderLayer(cfg, layer_id=0, device=torch.device("cpu"))
+    cfg, runtime = make_model_config(deepseek_v4_config, {**_DSV4_CONFIG, "dtype": torch.float32})
+    layer = DeepseekV4DecoderLayer(cfg, runtime, layer_id=0, device=torch.device("cpu"))
 
     assert layer.self_attn.o_b_proj._use_checkpoint_layout is True
     layer.self_attn.o_b_proj.process_weights_after_loading()

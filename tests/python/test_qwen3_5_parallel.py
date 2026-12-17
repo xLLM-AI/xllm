@@ -32,9 +32,9 @@ from xllm.python.layers.qwen3_5.decoder_layer import (
     get_qwen3_5_decoder_layer_class,
 )
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
-from xllm.python.model_loader import ScopedWeightLoader
+from xllm.python.model_loader import ScopedWeightLoader, gqa_head_split
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
-from xllm.python.models.qwen3_5 import Qwen3_5Model
+from xllm.python.models.qwen3_5 import Qwen3_5Model, validate_qwen3_5_config
 
 
 def _known_partial_rotary() -> tuple[PartialRotaryEmbedding, torch.Tensor]:
@@ -158,43 +158,43 @@ def test_scoped_loader_resolves_supported_model_roots() -> None:
 
 
 def test_partial_world_ep_and_moe_tp_form_a_valid_topology():
-    cfg = _config(world_size=4, dp_size=2, ep_size=2, moe_tp_size=2)
+    cfg, runtime = _config(world_size=4, dp_size=2, ep_size=2, moe_tp_size=2)
 
-    cfg.validate()
+    validate_qwen3_5_config(cfg, runtime)
 
-    assert cfg.tp_size == 2
-    assert cfg.dp_size == 2
-    assert cfg.moe_tp_size == 2
-    assert cfg.ep_size == 2
+    assert runtime.parallel.tp_size == 2
+    assert runtime.parallel.dp_size == 2
+    assert runtime.parallel.moe_tp_size == 2
+    assert runtime.parallel.ep_size == 2
 
 
 def test_dense_model_does_not_require_expert_parallelism():
-    cfg = _config(
+    cfg, runtime = _config(
         num_experts=0,
         num_experts_per_tok=0,
         moe_intermediate_size=0,
         shared_expert_intermediate_size=0,
     )
 
-    cfg.validate()
+    validate_qwen3_5_config(cfg, runtime)
 
 
 def test_moe_parallel_product_must_equal_world_size():
-    cfg = _config(world_size=4, dp_size=2, ep_size=4, moe_tp_size=2)
+    cfg, runtime = _config(world_size=4, dp_size=2, ep_size=4, moe_tp_size=2)
 
     with pytest.raises(ValueError, match=r"moe_tp_size \* ep_size"):
-        cfg.validate()
+        validate_qwen3_5_config(cfg, runtime)
 
 
 def test_attention_parallel_product_must_equal_world_size():
-    cfg = _config(world_size=4)
+    cfg, runtime = _config(world_size=4)
 
     with pytest.raises(ValueError, match=r"tp_size \* dp_size"):
-        cfg.validate()
+        validate_qwen3_5_config(cfg, runtime)
 
 
 def test_full_attention_kv_heads_support_replication() -> None:
-    cfg = _config(
+    cfg, runtime = _config(
         tp_size=4,
         world_size=4,
         moe_tp_size=4,
@@ -204,13 +204,13 @@ def test_full_attention_kv_heads_support_replication() -> None:
         linear_num_value_heads=4,
     )
 
-    cfg.validate()
+    validate_qwen3_5_config(cfg, runtime)
 
-    assert cfg.head_split() == (2, 1)
+    assert gqa_head_split(cfg.num_attention_heads, cfg.num_key_value_heads, runtime.parallel.tp_size) == (2, 1)
 
 
 def test_full_attention_rejects_invalid_kv_replication() -> None:
-    cfg = _config(
+    cfg, runtime = _config(
         tp_size=4,
         world_size=4,
         moe_tp_size=4,
@@ -221,7 +221,7 @@ def test_full_attention_rejects_invalid_kv_replication() -> None:
     )
 
     with pytest.raises(ValueError, match="tp_size must be divisible by KV heads"):
-        cfg.validate()
+        validate_qwen3_5_config(cfg, runtime)
 
 
 def test_gemma_rms_norm_delegates_to_backend_kernel(

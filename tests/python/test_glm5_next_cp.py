@@ -23,6 +23,7 @@ import torch.nn as nn
 
 from xllm.python.layers import moe_parallel
 from xllm.python.layers.moe_parallel import Eplv2CommPolicy, TokenParallelLayout
+from xllm.python.model_config import ModelRuntime, ParallelConfig
 from xllm.python.model_executor import cp_utils
 from xllm.python.models import glm5_next
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
@@ -81,6 +82,7 @@ class _HyperHead(nn.Module):
 def _make_model(events: list[str]) -> tuple[glm5_next.Glm5NextModel, list[_DecoderLayer]]:
     model = glm5_next.Glm5NextModel.__new__(glm5_next.Glm5NextModel)
     nn.Module.__init__(model)
+    model.runtime = ModelRuntime()
     model.cfg = SimpleNamespace(hidden_size=1, hc_mult=4)
     model.embed_tokens = _Embedding(events)
     layers = [_DecoderLayer(layer_id, events) for layer_id in range(2)]
@@ -173,18 +175,12 @@ class _SpDecoder(nn.Module):
 def test_pcp_sp_gathers_tp_rows_before_cp_merge(layers_to_capture: tuple[int, ...]) -> None:
     events: list[str] = []
     model, _ = _make_model(events)
-    model.cfg = SimpleNamespace(
-        hidden_size=1,
-        hc_mult=4,
-        dp_size=1,
-        cp_size=2,
-        cp_rank=0,
-        expert_parallel_degree=2,
+    model.runtime = ModelRuntime(
+        parallel=ParallelConfig(dp_size=1, cp_size=2, cp_rank=0, expert_parallel_degree=2, tp_size=4, tp_rank=0),
         eplv2_sequence_parallel=True,
-        tp_size=4,
-        tp_rank=0,
         layers_to_capture=layers_to_capture,
     )
+    model.cfg = SimpleNamespace(hidden_size=1, hc_mult=4)
     model.layers = nn.ModuleList([_SpDecoder()])
     model._comm_policy = Eplv2CommPolicy(512)
     if layers_to_capture:
@@ -386,6 +382,7 @@ def test_kda_cp_projects_only_local_rows_and_overwrites_padding(sequence_paralle
     attention = glm5_next.Glm5NextKdaAttention.__new__(glm5_next.Glm5NextKdaAttention)
     nn.Module.__init__(attention)
     attention.hidden_size = 3
+    attention.runtime = ModelRuntime()
     attention.cfg = SimpleNamespace(hidden_size=3)
     attention.head_dim = 2
     attention.qkv_dim = 4
@@ -463,7 +460,7 @@ def _make_mla_attention(indexer: object | None) -> glm5_next.Glm5NextMlaAttentio
     attention.kv_lora_rank = 1
     attention.num_heads_local = 1
     attention.v_head_dim = 1
-    attention.cfg = SimpleNamespace(tp_size=1)
+    attention.runtime = ModelRuntime(parallel=ParallelConfig(tp_size=1))
     attention.q_a_proj = nn.Identity()
     attention.q_a_layernorm = nn.Identity()
     attention.q_b_proj = nn.Identity()
@@ -518,7 +515,7 @@ def test_mla_cp_projects_only_local_rows_and_overwrites_padding(sequence_paralle
     attention.kv_lora_rank = 3
     attention.num_heads_local = 2
     attention.v_head_dim = 3
-    attention.cfg = SimpleNamespace(tp_size=2)
+    attention.runtime = ModelRuntime(parallel=ParallelConfig(tp_size=2))
     attention.q_b_proj = nn.Linear(3, 4, bias=False)
     attention.kv_a_proj_with_mqa = nn.Identity()
     attention.o_proj = _OutputProjection((2, 6))

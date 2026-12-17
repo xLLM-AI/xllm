@@ -20,26 +20,32 @@ from collections.abc import Sequence
 from typing import Any, cast
 
 import torch
+from transformers import PretrainedConfig, Qwen3_5MoeVisionConfig, Qwen3_5VisionConfig
 
-from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader, StateDictLike
+from xllm.python.model_config import model_args, vision_kwargs
+from xllm.python.model_loader import ScopedWeightLoader, StateDictLike
 from xllm.python.models.base import MultimodalEmbeddings
-from xllm.python.models.qwen3_5 import Qwen3_5ForCausalLM
-from xllm.python.models.qwen3_vl import Qwen3VLVisionConfig, Qwen3VLVisionTransformer
+from xllm.python.models.qwen3_5 import Qwen3_5ForCausalLM, is_qwen3_5_moe
+from xllm.python.models.qwen3_vl import Qwen3VLVisionTransformer
 
 
 class Qwen3_5ForConditionalGeneration(Qwen3_5ForCausalLM):
-    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
-        vision_config = dict(config)
-        vision_config.setdefault("mm_deepstack_visual_indexes", [])
-        vision_cfg = Qwen3VLVisionConfig.from_dict(vision_config)
-        if vision_cfg.deepstack_visual_indexes:
+    def __init__(
+        self, config: dict[str, Any] | PretrainedConfig, parallel_config: dict[str, Any], device: torch.device
+    ) -> None:
+        config = model_args(config)
+        vision_cls = Qwen3_5MoeVisionConfig if is_qwen3_5_moe(config) else Qwen3_5VisionConfig
+        vision_cfg = vision_cls(**vision_kwargs(vision_cls, config))
+        if (config.get("vision_config") or {}).get("deepstack_visual_indexes") or config.get(
+            "mm_deepstack_visual_indexes"
+        ):
             raise ValueError("Qwen3.5 VLM does not support DeepStack visual indexes")
         if vision_cfg.out_hidden_size != config["hidden_size"]:
             raise ValueError("vision output dimension must match the language model hidden size")
         super().__init__(config, parallel_config, device)
         self.image_token_id = int(config.get("image_token_id", 248056))
         self.video_token_id = int(config.get("video_token_id", 248057))
-        self.vision_model = Qwen3VLVisionTransformer(vision_cfg, device, ParallelLoadContext.from_config(self.cfg))
+        self.vision_model = Qwen3VLVisionTransformer(vision_cfg, device, self.runtime.parallel)
 
     def encode(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         """Encode image patches or video frames with the shared vision tower."""

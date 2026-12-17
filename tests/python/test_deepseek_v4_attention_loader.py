@@ -18,8 +18,9 @@ from unittest.mock import create_autospec
 import pytest
 import torch
 
+from tests.python.model_config_test_utils import make_model_config
 from xllm.python.model_loader import W8A8WeightLoader
-from xllm.python.models.deepseek_v4 import DeepseekV4Attention, DeepseekV4Config, DeepseekV4ForCausalLM
+from xllm.python.models.deepseek_v4 import DeepseekV4Attention, DeepseekV4ForCausalLM, deepseek_v4_config
 
 
 def _compressor_tensors(prefix: str) -> dict[str, torch.Tensor]:
@@ -95,7 +96,7 @@ def test_attention_loader_accepts_supported_prefixes_and_sink_alias(module_name:
     attention.compress_ratio = 4
     owner = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)
     torch.nn.Module.__init__(owner)
-    owner.cfg = DeepseekV4Config(n_heads=4, tp_size=2)
+    owner.cfg, owner.runtime = make_model_config(deepseek_v4_config, dict(n_heads=4, tp_size=2))
     loader = FakeLoader()
 
     owner._load_dsv4_attention(attention, loader, layer_prefix)

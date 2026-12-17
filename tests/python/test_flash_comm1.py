@@ -40,6 +40,7 @@ from xllm.python.layers.npu.qwen3_5.gdn_metadata import GdnMetadata
 from xllm.python.layers.npu.qwen3_5.gdn_metadata_builder import Qwen3_5GdnMetadataBuilder
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.model_executor.input_batch import InputBatch
+from xllm.python.models.qwen3_5 import validate_qwen3_5_config
 
 
 def _input_batch(num_tokens: int, scheduled: tuple[int, ...], device: torch.device) -> InputBatch:
@@ -148,19 +149,20 @@ def test_decode_stays_replicated_and_pure_chunked_prefill_can_shard() -> None:
 
 
 def test_configuration_defaults_and_negative_threshold() -> None:
-    assert not make_config().enable_flashcomm1
-    assert make_config().flashcomm1_min_prefill_tokens == 8192
-    assert not make_config().enable_mmrs_fusion
-    assert make_config().mmrs_comm_mode == "aiv"
-    cfg = make_config(enable_flashcomm1=True, flashcomm1_min_prefill_tokens=-1)
+    _, runtime = make_config()
+    assert not runtime.enable_flashcomm1
+    assert runtime.flashcomm1_min_prefill_tokens == 8192
+    assert not runtime.enable_mmrs_fusion
+    assert runtime.mmrs_comm_mode == "aiv"
+    cfg, runtime = make_config(enable_flashcomm1=True, flashcomm1_min_prefill_tokens=-1)
     with pytest.raises(ValueError, match="nonnegative"):
-        cfg.validate()
+        validate_qwen3_5_config(cfg, runtime)
 
 
 @pytest.mark.parametrize("mode", ["aiv", "ai_cpu", "none", ""])
 def test_mmrs_options_follow_prefill_admission(mode: str) -> None:
-    cfg = make_config(enable_flashcomm1=True, enable_mmrs_fusion=True, mmrs_comm_mode=mode)
-    cfg.validate()
+    cfg, runtime = make_config(enable_flashcomm1=True, enable_mmrs_fusion=True, mmrs_comm_mode=mode)
+    validate_qwen3_5_config(cfg, runtime)
     builder = FlashComm1MetadataBuilder(2, 0, 32, enable_mmrs_fusion=True, mmrs_comm_mode=mode)
     assert builder.build(*_flashcomm_inputs(31)) is None
     assert builder.build(*_flashcomm_inputs(32, is_prefill=False)) is None
@@ -170,14 +172,11 @@ def test_mmrs_options_follow_prefill_admission(mode: str) -> None:
 
 
 def test_invalid_mmrs_mode_is_rejected_only_when_enabled() -> None:
-    cfg = make_config(enable_flashcomm1=True, enable_mmrs_fusion=True, mmrs_comm_mode="invalid")
+    cfg, runtime = make_config(enable_flashcomm1=True, enable_mmrs_fusion=True, mmrs_comm_mode="invalid")
     with pytest.raises(ValueError, match="mmrs_comm_mode"):
-        cfg.validate()
-    cfg.enable_mmrs_fusion = False
-    cfg.validate()
-    cfg.enable_mmrs_fusion = True
-    cfg.enable_flashcomm1 = False
-    cfg.validate()
+        validate_qwen3_5_config(cfg, runtime)
+    validate_qwen3_5_config(cfg, replace(runtime, enable_mmrs_fusion=False))
+    validate_qwen3_5_config(cfg, replace(runtime, enable_flashcomm1=False))
 
 
 def _reject_unfused_matmul(x: torch.Tensor) -> torch.Tensor:
@@ -333,7 +332,7 @@ def test_distributed_gdn_preserves_prefill_and_decode_state(
     npu_tp: tuple[torch.device, int, int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     device, rank, world_size = npu_tp
-    cfg = make_config(
+    cfg, runtime = make_config(
         num_experts=0,
         tp_size=world_size,
         tp_rank=rank,
@@ -346,7 +345,7 @@ def test_distributed_gdn_preserves_prefill_and_decode_state(
         layer_types=["linear_attention"],
     )
     torch.manual_seed(5234 + rank)
-    layer = NpuQwen3_5GatedDeltaNet(cfg, 0, torch.bfloat16, device)
+    layer = NpuQwen3_5GatedDeltaNet(cfg, runtime, 0, torch.bfloat16, device)
     partials = _capture_partials(layer.out_proj, monkeypatch)
     with torch.no_grad():
         for parameter in layer.parameters():
@@ -370,7 +369,7 @@ def test_distributed_gdn_preserves_prefill_and_decode_state(
             conv=torch.zeros(3, 3, 384, dtype=torch.bfloat16, device=device),
             ssm=torch.zeros(3, 1, 128, 128, dtype=torch.float32, device=device),
         )
-        builder = Qwen3_5GdnMetadataBuilder(cfg)
+        builder = Qwen3_5GdnMetadataBuilder(cfg, runtime)
         builder.bind_layer_caches([cache])
         shared = {GdnMetadata: _gdn_build(builder, metadata), FlashComm1Context: plan if enabled else None}
         with (
@@ -476,7 +475,7 @@ def test_distributed_mmrs_gdn_preserves_state_and_decode(
     npu_tp: tuple[torch.device, int, int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     device, rank, world_size = npu_tp
-    cfg = make_config(
+    cfg, runtime = make_config(
         hidden_size=256,
         num_experts=0,
         tp_size=world_size,
@@ -490,7 +489,7 @@ def test_distributed_mmrs_gdn_preserves_state_and_decode(
         layer_types=["linear_attention"],
     )
     torch.manual_seed(1297 + rank)
-    layer = NpuQwen3_5GatedDeltaNet(cfg, 0, torch.bfloat16, device)
+    layer = NpuQwen3_5GatedDeltaNet(cfg, runtime, 0, torch.bfloat16, device)
     with torch.no_grad():
         for parameter in layer.parameters():
             parameter.normal_(std=0.02)
@@ -528,7 +527,7 @@ def test_distributed_mmrs_gdn_preserves_state_and_decode(
             conv=torch.zeros(3, 3, 768, dtype=torch.bfloat16, device=device),
             ssm=torch.zeros(3, 2, 128, 128, dtype=torch.float32, device=device),
         )
-        builder = Qwen3_5GdnMetadataBuilder(cfg)
+        builder = Qwen3_5GdnMetadataBuilder(cfg, runtime)
         builder.bind_layer_caches([cache])
         shared = {
             GdnMetadata: _gdn_build(builder, metadata),

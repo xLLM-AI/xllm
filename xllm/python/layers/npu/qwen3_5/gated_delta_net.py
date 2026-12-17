@@ -21,6 +21,7 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig
 
 from xllm.python import kernels
 from xllm.python.layers.flash_comm1 import get_flash_comm1_context
@@ -33,8 +34,8 @@ from xllm.python.layers.npu.qwen3_5.gdn_metadata import (
     GdnPrefillMetadata,
     GdnVerifyMetadata,
 )
-from xllm.python.layers.qwen3_5.common import Qwen3_5GatedDeltaNetConfig
 from xllm.python.layers.qwen3_5.gated_delta_net import load_gdn_weights
+from xllm.python.model_config import ModelRuntime
 from xllm.python.model_executor.forward_context import (
     get_execution_context,
 )
@@ -50,7 +51,8 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
 
     def __init__(
         self,
-        cfg: Qwen3_5GatedDeltaNetConfig,
+        cfg: PretrainedConfig,
+        runtime: ModelRuntime,
         layer_id: int,
         dtype: torch.dtype,
         device: torch.device,
@@ -68,8 +70,9 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
             )
         self.cfg = cfg
         self.layer_id = layer_id
-        self.num_k_heads = cfg.linear_num_key_heads // cfg.tp_size
-        self.num_v_heads = cfg.linear_num_value_heads // cfg.tp_size
+        parallel = runtime.parallel
+        self.num_k_heads = cfg.linear_num_key_heads // parallel.tp_size
+        self.num_v_heads = cfg.linear_num_value_heads // parallel.tp_size
         if self.num_v_heads not in _SUPPORTED_MEGA_PREFILL_HEAD_COUNTS:
             raise NotImplementedError(f"Qwen3.5 MegaGdnPrefill does not support {self.num_v_heads} local value heads")
         if self.num_k_heads <= 0 or self.num_k_heads > 16:
@@ -95,7 +98,7 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         self.out_proj = FlashComm1RowParallelLinear(
             self.value_dim,
             cfg.hidden_size,
-            cfg.tp_size,
+            parallel.tp_size,
             dtype=dtype,
             device=device,
             use_checkpoint_layout=True,
@@ -105,14 +108,14 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         self.in_proj_qkvz = ColumnParallelLinear(
             cfg.hidden_size,
             self.conv_dim + self.value_dim,
-            cfg.tp_size,
+            parallel.tp_size,
             dtype=dtype,
             device=device,
         )
         self.in_proj_ba = ColumnParallelLinear(
             cfg.hidden_size,
             2 * self.num_v_heads,
-            cfg.tp_size,
+            parallel.tp_size,
             dtype=dtype,
             device=device,
         )
