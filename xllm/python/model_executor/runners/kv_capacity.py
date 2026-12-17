@@ -23,10 +23,12 @@ REQUEST_DECODE_WARMUP_CONTEXT_PAGES = 16
 
 
 def kv_capacity_buckets(max_pages: int) -> tuple[int, ...]:
-    """Retain full context with four-page, eightfold-growing graph tiers.
+    """Retain full context with four-page, fourfold-growing graph tiers.
 
     A tier within a factor of two of the final capacity is folded into that
-    final tier, including the ordinary runner's extra lookahead page.
+    final tier, including the ordinary runner's extra lookahead page. A step
+    reads its whole tier, so the growth factor bounds how much KV a short
+    sequence pays for.
     """
     if type(max_pages) is not int or max_pages <= 0:
         raise ValueError("Graph block-table capacity must be positive")
@@ -34,7 +36,7 @@ def kv_capacity_buckets(max_pages: int) -> tuple[int, ...]:
     buckets = []
     while pages * 2 <= max_pages:
         buckets.append(pages)
-        pages *= 8
+        pages *= 4
     return (*buckets, max_pages)
 
 

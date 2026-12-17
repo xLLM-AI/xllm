@@ -218,6 +218,16 @@ class DecodeAclGraphRunner(AclGraphRunner):
     def bind_layer_caches(self, layer_caches: list[LayerCache]) -> None:
         super().bind_layer_caches(layer_caches)
         self._max_capture_tokens = getattr(self.model, "graph_capture_token_limit", None)
+        # The backend classifies itself as MLA from the caches it is given, so
+        # its device-length support is only settled once they are bound.
+        if self._device_kv_lengths and not self.attention_backend.supports_device_kv_lengths:
+            logger.info(
+                "Python decode KV capacity graphs off: backend=%s takes its KV lengths from host",
+                type(self.attention_backend).__name__,
+            )
+            self._kv_capacity_graphs = False
+            self._device_kv_lengths = False
+            self._fixed_graph_kv_bound = False
         self._has_index_cache = any(cache.index is not None for cache in layer_caches)
         self._has_linear_cache = any(cache.conv is not None or cache.ssm is not None for cache in layer_caches)
         self._checkpoint_stride = next(

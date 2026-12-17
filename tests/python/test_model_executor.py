@@ -1337,7 +1337,7 @@ def test_mtp_topk_routes_to_acl_graph(mock_create):
     executor.eager_runner.execute.assert_not_called()
 
 
-@pytest.mark.parametrize(("backend", "expected_tiers"), [("llm", (4, 32, 129)), ("vlm", (129,))])
+@pytest.mark.parametrize(("backend", "expected_tiers"), [("llm", (4, 16, 64, 129)), ("vlm", (129,))])
 @patch("xllm.python.model_executor.executor.current_platform.enum", return_value=PlatformEnum.NPU)
 def test_qwen_mtp_capacity_buckets_keep_vlm_on_host_lengths(
     _mock_platform: MagicMock, backend: str, expected_tiers: tuple[int, ...]
