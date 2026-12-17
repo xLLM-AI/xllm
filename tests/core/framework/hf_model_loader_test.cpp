@@ -107,6 +107,33 @@ TEST_F(HFModelLoaderBackendTest, LoadsIndexedDiffusionModelWithoutRootConfig) {
   EXPECT_EQ(loader.get_model_type(), "MiniMaxH3ModularPipeline");
 }
 
+TEST_F(HFModelLoaderBackendTest, LoadsImageSettingsFromTheDiTProcessor) {
+  std::ofstream(model_path_ / "model_index.json") << R"json({
+    "_class_name": "QwenImageEditPlusPipeline",
+    "text_encoder": ["transformers", "Qwen2_5_VLForConditionalGeneration"],
+    "processor": ["transformers", "Qwen2VLProcessor"]
+  })json";
+  const auto encoder = model_path_ / "text_encoder";
+  const auto processor = model_path_ / "processor";
+  std::filesystem::create_directory(encoder);
+  std::filesystem::create_directory(processor);
+  std::ofstream(encoder / "config.json")
+      << R"json({"model_type":"qwen2_5_vl"})json";
+  std::ofstream(encoder / "model.safetensors");
+  std::ofstream(encoder / "preprocessor_config.json")
+      << R"json({"min_pixels":512})json";
+  std::ofstream(processor / "tokenizer_config.json") << "{}";
+  std::ofstream(processor / "tokenizer.json") << "{}";
+  std::ofstream(processor / "preprocessor_config.json")
+      << R"json({"min_pixels":256})json";
+
+  DiTModelLoader loader(model_path_.string());
+  const auto args = loader.get_model_args();
+  EXPECT_EQ(args.at("processor").mm_image_min_pixels(), 256);
+  EXPECT_EQ(args.at("text_encoder").mm_image_min_pixels(),
+            ModelArgs().mm_image_min_pixels());
+}
+
 TEST_F(HFModelLoaderBackendTest, ReadsSpeculatorsCaptureLayerBoundaries) {
   const auto config_path = model_path_ / "config.json";
   std::ofstream(config_path)
@@ -287,6 +314,16 @@ TEST_F(HFModelLoaderBackendTest, VlmBackendKeepsTextOnlyCheckpointTextOnly) {
 }
 
 }  // namespace
+
+TEST(HFModelLoaderTest, DisplayNameDoesNotOverrideNestedModelType) {
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse_text(R"json({
+    "model_name": "draft-checkpoint",
+    "transformer_layer_config": {"model_type": "qwen3"}
+  })json"));
+
+  EXPECT_EQ(get_model_type(reader, "/tmp/draft-checkpoint"), "qwen3");
+}
 
 TEST(HFModelLoaderTest, Qwen35DenseBackendAwareModelTypeSelection) {
   JsonReader reader;

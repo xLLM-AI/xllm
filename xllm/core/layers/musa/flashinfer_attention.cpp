@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdlib>
-#include <limits>
 #include <string>
 #include <tuple>
 
@@ -42,66 +41,6 @@ bool is_fa3_shape_supported(int64_t head_size,
   }
   const int64_t gqa_ratio = num_heads / num_kv_heads;
   return head_size == 256 && (gqa_ratio == 6 || gqa_ratio == 8);
-}
-
-// Use eager attention for padded causal requests because FlashInfer's custom
-// mask path produces an incorrect result for the first token.
-std::tuple<torch::Tensor, std::optional<torch::Tensor>>
-run_eager_causal_padded_attention(const torch::Tensor& query,
-                                  const torch::Tensor& key,
-                                  const torch::Tensor& value,
-                                  const torch::Tensor& attn_mask_1d,
-                                  float scale,
-                                  int64_t num_heads,
-                                  int64_t num_kv_heads,
-                                  int64_t head_size) {
-  torch::Tensor m = attn_mask_1d;
-  if (m.device() != query.device()) {
-    m = m.to(query.device());
-  }
-  if (!m.is_floating_point()) {
-    m = m.to(torch::kFloat32);
-  }
-  int64_t T = query.size(0);
-  CHECK_EQ(m.size(0), T) << "[eager attention] mask length " << m.size(0)
-                         << " != query seq len " << T;
-  auto device = query.device();
-  auto causal = torch::tril(torch::ones(
-      {T, T}, torch::TensorOptions().dtype(torch::kFloat32).device(device)));
-  auto pad2d = m.unsqueeze(0).expand({T, T});
-  auto combined = (causal * pad2d).to(torch::kFloat32);
-  const float mask_val = -std::numeric_limits<float>::infinity();
-  auto add_mask = torch::where(combined > 0.5f,
-                               torch::zeros_like(combined),
-                               torch::full_like(combined, mask_val));
-  int64_t g = num_heads / num_kv_heads;
-  // [T,K,D] -> [T,K,D,1] -> [T,K,D,g] -> permute to [T,K,g,D] -> [T,K*g,D].
-  // Head h = kv_head k, replicate r: h = k*g + r; each head gets full D
-  // dims.
-  auto Kg = key.unsqueeze(3).expand({-1, -1, -1, g});
-  auto Vg = value.unsqueeze(3).expand({-1, -1, -1, g});
-  torch::Tensor Kr =
-      Kg.permute({0, 1, 3, 2}).reshape({-1, num_heads, head_size});
-  torch::Tensor Vr =
-      Vg.permute({0, 1, 3, 2}).reshape({-1, num_heads, head_size});
-  auto Qf = query.to(torch::kFloat32);
-  auto Kf = Kr.to(torch::kFloat32);
-  // Optimized: use bmm to compute Q @ K^T directly, avoiding O(T^2 * H * D)
-  // intermediate tensor. Memory: O(T^2 * H) instead of O(T^2 * H * D).
-  // Q: [T, H, D] -> [H, T, D], K: [T, H, D] -> [H, D, T]
-  // scores = Q @ K^T = [H, T, T] -> permute to [T, H, T]
-  auto Qf_HTD = Qf.permute({1, 0, 2});               // [H, T, D]
-  auto Kf_HDT = Kf.permute({1, 2, 0});               // [H, D, T]
-  auto scores = torch::bmm(Qf_HTD, Kf_HDT) * scale;  // [H, T, T]
-  scores = scores.permute({1, 0, 2});                // [T, H, T]
-  scores = scores + add_mask.unsqueeze(1);
-  // Match diffusers: softmax in float32, cast attn to query dtype; attn @ V
-  // in bf16.
-  auto attn =
-      torch::softmax(scores.to(torch::kFloat32), -1).to(query.scalar_type());
-  auto out = torch::einsum("thj,jhd->thd", {attn, Vr}).contiguous();
-  auto result = out.view({-1, num_heads * head_size});
-  return {result, std::nullopt};
 }
 
 }  // namespace
@@ -143,25 +82,22 @@ FlashInferAttentionImpl::forward(const AttentionMetadata& attn_metadata,
   torch::Tensor k_cache = kv_cache.get_k_cache();
   torch::Tensor v_cache = kv_cache.get_v_cache();
 
-  // Encoder prefill can run without a KV cache.
-  if (k_cache.defined() && k_cache.dim() >= 2) {
-    CHECK(attn_metadata.slot_mapping.defined())
-        << "FlashInferAttention requires slot_mapping when KV cache is defined";
-    CHECK_EQ(attn_metadata.slot_mapping.numel(), key.size(0))
-        << "slot_mapping token count mismatch: slot_mapping="
-        << attn_metadata.slot_mapping.sizes() << ", key=" << key.sizes()
-        << ", value=" << value.sizes() << ", k_cache=" << k_cache.sizes()
-        << ", v_cache=" << v_cache.sizes()
-        << ", is_prefill=" << attn_metadata.is_prefill()
-        << ", is_chunked_prefill=" << attn_metadata.is_chunked_prefill();
-    xllm::kernel::ReshapePagedCacheParams reshape_paged_cache_params;
-    reshape_paged_cache_params.key = key;
-    reshape_paged_cache_params.value = value;
-    reshape_paged_cache_params.k_cache = k_cache;
-    reshape_paged_cache_params.v_cache = v_cache;
-    reshape_paged_cache_params.slot_mapping = attn_metadata.slot_mapping;
-    xllm::kernel::reshape_paged_cache(reshape_paged_cache_params);
-  }
+  CHECK(attn_metadata.slot_mapping.defined())
+      << "FlashInferAttention requires slot_mapping when KV cache is defined";
+  CHECK_EQ(attn_metadata.slot_mapping.numel(), key.size(0))
+      << "slot_mapping token count mismatch: slot_mapping="
+      << attn_metadata.slot_mapping.sizes() << ", key=" << key.sizes()
+      << ", value=" << value.sizes() << ", k_cache=" << k_cache.sizes()
+      << ", v_cache=" << v_cache.sizes()
+      << ", is_prefill=" << attn_metadata.is_prefill()
+      << ", is_chunked_prefill=" << attn_metadata.is_chunked_prefill();
+  xllm::kernel::ReshapePagedCacheParams reshape_paged_cache_params;
+  reshape_paged_cache_params.key = key;
+  reshape_paged_cache_params.value = value;
+  reshape_paged_cache_params.k_cache = k_cache;
+  reshape_paged_cache_params.v_cache = v_cache;
+  reshape_paged_cache_params.slot_mapping = attn_metadata.slot_mapping;
+  xllm::kernel::reshape_paged_cache(reshape_paged_cache_params);
 
   if (attn_metadata.is_prefill()) {
     prefill_forward(
@@ -193,7 +129,6 @@ void FlashInferAttentionImpl::prefill_forward(
   const int64_t max_query_len =
       util::max_query_len(attn_metadata.q_cu_seq_lens_host_);
   const Fa3AttentionMetadata& fa3_metadata = attn_metadata.fa3_metadata;
-  bool use_custom_mask = attn_metadata.attn_mask.defined();
 
   static const int32_t fa3_setting = [] {
     const char* env = std::getenv("XLLM_USE_FA3");
@@ -211,8 +146,6 @@ void FlashInferAttentionImpl::prefill_forward(
 
   // Supported BF16 shapes use FA3 by default.
   if (use_fa3) {
-    CHECK(!use_custom_mask)
-        << "XLLM_USE_FA3=1 does not support custom attention masks";
     CHECK_EQ(head_size_, 256)
         << "XLLM_USE_FA3=1 requires head_dim=256, got " << head_size_;
     CHECK_GT(num_kv_heads_, 0)
@@ -393,20 +326,6 @@ void FlashInferAttentionImpl::prefill_forward(
     return;
   }
 
-  if (use_custom_mask) {
-    auto [result, _] =
-        run_eager_causal_padded_attention(query,
-                                          key,
-                                          value,
-                                          attn_metadata.attn_mask,
-                                          scale_,
-                                          num_heads_,
-                                          num_kv_heads_,
-                                          head_size_);
-    output = result;
-    return;
-  }
-
   if (attn_metadata.enable_cuda_graph) {
     CHECK(attn_metadata.plan_info->plan_info.defined())
         << "plan_info plan_info should not be null when enable_cuda_graph is "
@@ -447,10 +366,7 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
     const torch::Tensor& k_cache,
     const torch::Tensor& v_cache) {
   const Fa3AttentionMetadata& fa3_metadata = attn_metadata.fa3_metadata;
-  int64_t block_size = 1;
-  if (k_cache.defined() && k_cache.dim() >= 2) {
-    block_size = k_cache.size(1);
-  }
+  const int64_t block_size = k_cache.size(1);
 
   if (attn_metadata.enable_cuda_graph) {
     CHECK(attn_metadata.plan_info->plan_info.defined())
@@ -648,10 +564,7 @@ void FlashInferAttentionImpl::decoder_forward(
     return;
   }
 
-  int64_t block_size = 1;
-  if (k_cache.defined() && k_cache.dim() >= 2) {
-    block_size = k_cache.size(1);
-  }
+  const int64_t block_size = k_cache.size(1);
 
   if (attn_metadata.enable_cuda_graph) {
     CHECK(attn_metadata.plan_info->plan_info.defined())

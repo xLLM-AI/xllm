@@ -247,10 +247,7 @@ def extract_model_path(extra_args: Sequence[str]) -> str | None:
 
 
 def read_model_type(model_path: str) -> str:
-    """Read `model_type` (fallback `model_name`) from `<model_path>/config.json`.
-
-    Mirrors C++ `util::get_model_type`. Raises `AutoTuningError` on any problem.
-    """
+    """Read the model type used to select a tuning profile from config.json."""
     config_path = os.path.join(os.path.realpath(os.path.expanduser(model_path)), "config.json")
     try:
         with open(config_path, encoding="utf-8") as config_file:
@@ -265,9 +262,9 @@ def read_model_type(model_path: str) -> str:
     if not isinstance(model_config, dict):
         raise AutoTuningError(f"{config_path} must contain a JSON object")
 
-    model_type = model_config.get("model_type") or model_config.get("model_name")
+    model_type = model_config.get("model_type")
     if not isinstance(model_type, str) or not model_type:
-        raise AutoTuningError(f"{config_path} must contain a string `model_type` or `model_name`")
+        raise AutoTuningError(f"{config_path} must contain a string `model_type`")
     return model_type
 
 

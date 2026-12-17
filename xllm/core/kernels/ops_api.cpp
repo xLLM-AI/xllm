@@ -171,7 +171,9 @@ void apply_rotary(RotaryParams& params) {
       pos_ids = pos_ids.contiguous();
     }
 #endif
-  } else if (params.cu_query_lens.has_value()) {
+  } else {
+    CHECK(params.cu_query_lens.has_value())
+        << "apply_rotary requires position_ids or cu_query_lens";
     auto cu = params.cu_query_lens.value().to(torch::kInt64);
     CHECK(cu.numel() >= 2)
         << "apply_rotary: cu_query_lens must have at least 2 elements when "
@@ -179,16 +181,6 @@ void apply_rotary(RotaryParams& params) {
     int64_t seq_len = cu[1].item<int64_t>() - cu[0].item<int64_t>();
     CHECK(seq_len > 0) << "apply_rotary: invalid sequence length inferred from "
                           "cu_query_lens when position_ids is not provided.";
-    pos_ids = torch::arange(seq_len,
-                            torch::TensorOptions()
-                                .dtype(torch::kInt64)
-                                .device(params.q.device()))
-                  .contiguous();
-  } else {
-    // Without explicit positions or sequence offsets, use the token order.
-    int64_t seq_len = params.q.size(0);
-    CHECK(seq_len > 0) << "apply_rotary: cannot infer valid sequence "
-                          "length from q tensor.";
     pos_ids = torch::arange(seq_len,
                             torch::TensorOptions()
                                 .dtype(torch::kInt64)

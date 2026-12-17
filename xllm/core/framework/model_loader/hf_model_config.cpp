@@ -47,17 +47,13 @@ std::string get_model_type(const JsonReader& reader,
   std::optional<std::string> model_type =
       reader.value<std::string>("model_type");
   if (!model_type.has_value()) {
-    model_type = reader.value<std::string>("model_name");
-  }
-  if (!model_type.has_value()) {
     // Speculators-format draft configs nest model_type under
     // transformer_layer_config.
     model_type =
         reader.value<std::string>("transformer_layer_config.model_type");
   }
   if (!model_type.has_value()) {
-    LOG(FATAL) << "Please check config.json file in model path: " << model_path
-               << ", it should contain model_type or model_name key.";
+    LOG(FATAL) << "Missing model_type in " << model_path / "config.json";
   }
 
   const bool is_qwen35_native_model_type =
