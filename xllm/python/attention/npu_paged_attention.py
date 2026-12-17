@@ -1949,7 +1949,8 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 self._paged_fia.out(q_3d, k_cache, v_cache, **graph_options)
                 return output.reshape(num_tokens, self.num_heads * self.head_dim)
             rebind = None
-            if self._rebinds_graph_tasks:
+            # A rebound executor carries no mask, so it serves the plain decode call only.
+            if self._rebinds_graph_tasks and not options["causal"]:
                 # The binding flattens head-major pages itself; a rebind calls the operator directly.
                 flat_key, flat_value = flat_pages(k_cache, v_cache)
                 rebind = FIARebindInputs(
