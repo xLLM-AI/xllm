@@ -55,15 +55,18 @@ xllm-service/
 
 
 ## 4. 快速开始
-#### 安装
-请先安装 Rust 和 Cargo，用于构建分词器和 MiniJinja 渲染器。
+
+在已准备好构建依赖的 Linux 环境中，从完整的 xLLM 仓库构建独立 wheel。
 
 ```bash
 git clone https://github.com/xLLM-AI/xllm.git
 cd xllm/xllm-service
+python setup.py bdist_wheel
+python -m pip install dist/xllm_service-*.whl
 ```
-#### 编译
-编译执行
+
+安装后即可使用 `xllm-service` 命令，参数与 `xllm_master_serving` 一致。也可以直接用 CMake 编译。
+
 ```bash
 cmake -S . -B build
 cmake --build build --target xllm_master_serving --parallel 8

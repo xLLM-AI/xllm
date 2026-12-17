@@ -63,15 +63,18 @@ xllm-service/
 
 
 ## 4. Quick Start
-#### Installation
-Install Rust and Cargo to build the tokenizer and the MiniJinja renderer.
+
+Build a standalone wheel from the full xLLM checkout in a Linux development environment.
 
 ```bash
 git clone https://github.com/xLLM-AI/xllm.git
 cd xllm/xllm-service
+python setup.py bdist_wheel
+python -m pip install dist/xllm_service-*.whl
 ```
-#### Compilation
-compile xllm-service: 
+
+The installed `xllm-service` command takes the same arguments as `xllm_master_serving`. You can also build the executable directly with CMake.
+
 ```bash
 cmake -S . -B build
 cmake --build build --target xllm_master_serving --parallel 8

@@ -1,0 +1,23 @@
+# Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xllm-service"
+description = "HTTP and RPC gateway for xLLM inference clusters"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "THIRDPARTYNOTICES.md"]
+dynamic = ["version"]
+
+[project.scripts]
+xllm-service = "xllm_service.launch_server:main"
+
+[tool.setuptools]
+packages = ["xllm_service"]
+package-dir = {"" = "python"}
+
+[tool.setuptools.dynamic]
+version = {file = ["version.txt"]}
