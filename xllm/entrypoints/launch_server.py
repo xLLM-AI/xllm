@@ -481,12 +481,16 @@ def _wait_for_processes(processes: Sequence[ServerProcess], *, drain_timeout: in
         logger.warning("Interrupted; terminating xllm server processes.")
         # Keep workers alive until the HTTP leader finishes in-flight collectives.
         if drain_timeout:
+            previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM)}
             leader = processes[0].process
-            leader.terminate()
             try:
+                leader.terminate()
                 leader.wait(timeout=drain_timeout)
             except subprocess.TimeoutExpired:
                 logger.warning("Timed out waiting for rank 0 to drain.")
+            finally:
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler)
         _terminate_processes(processes)
         return 130
 

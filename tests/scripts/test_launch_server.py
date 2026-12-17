@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import sysconfig
@@ -69,12 +70,15 @@ class LaunchServerArgumentsTest(unittest.TestCase):
 
     def test_video_shutdown_drains_leader_before_workers(self) -> None:
         leader, worker = mock.Mock(), mock.Mock()
+        previous = signal.getsignal(signal.SIGINT)
+        leader.wait.side_effect = lambda timeout: signal.raise_signal(signal.SIGINT)
         leader.poll.side_effect = [KeyboardInterrupt, 0, 0]
         worker.poll.side_effect = [None, 0]
         worker.terminate.side_effect = lambda: leader.wait.assert_called_once_with(timeout=75)
         processes = [launch_server.ServerProcess(i, proc, None) for i, proc in enumerate((leader, worker))]
         self.assertEqual(launch_server._wait_for_processes(processes, drain_timeout=75), 130)
         worker.terminate.assert_called_once()
+        self.assertEqual(signal.getsignal(signal.SIGINT), previous)
 
     def test_video_timeout_is_launcher_only(self) -> None:
         result = self._run_serve("model", "--video-drain-timeout=75", "--dit_video_encoder_device=cpu")

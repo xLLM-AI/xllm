@@ -335,10 +335,24 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
     }
     const auto start = Clock::now();
     DiTRequestParams prepared;
-    const auto status = processor.prepare(*spec, prepared);
+    // Media decoders run concurrently while the original upload is still held.
+    bool exhausted = false;
+    const auto status = processor.prepare(*spec, prepared, [&](size_t bytes) {
+      std::lock_guard lock(store->mutex);
+      if (exhausted || !store->reserve_input(*job, job->input_bytes + bytes)) {
+        exhausted = true;
+        return false;
+      }
+      return true;
+    });
     {
       std::lock_guard lock(store->mutex);
       job->metadata["conditioning_ms"] = milliseconds(start);
+      if (exhausted) {
+        return finish_unsubmitted(
+            *job,
+            {StatusCode::RESOURCE_EXHAUSTED, "Video input budget exceeded"});
+      }
       if (!status.ok()) {
         return finish_unsubmitted(*job, status);
       }

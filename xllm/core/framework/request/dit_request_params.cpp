@@ -79,8 +79,9 @@ bool decode_tensor_input(std::string_view name,
 }
 
 DiTSourceDecoder::DecodeFn media_decode_fn(int32_t audio_channels,
-                                           int64_t audio_sampling_rate) {
-  return [audio_channels, audio_sampling_rate](
+                                           int64_t audio_sampling_rate,
+                                           ReserveMediaBytes reserve = {}) {
+  return [audio_channels, audio_sampling_rate, reserve = std::move(reserve)](
              std::string_view name,
              std::string_view modality,
              std::string_view raw_bytes,
@@ -93,7 +94,8 @@ DiTSourceDecoder::DecodeFn media_decode_fn(int32_t audio_channels,
                           tensor,
                           metadata,
                           audio_sampling_rate,
-                          audio_channels)) {
+                          audio_channels,
+                          reserve)) {
         return false;
       }
       if (tensor.dim() == 1) {
@@ -108,7 +110,7 @@ DiTSourceDecoder::DecodeFn media_decode_fn(int32_t audio_channels,
       torch::Tensor tensor;
       VideoMetadata metadata;
       FFmpegVideoDecoder decoder;
-      if (!decoder.decode(raw_bytes, tensor, metadata)) {
+      if (!decoder.decode(raw_bytes, tensor, metadata, reserve)) {
         return false;
       }
       TensorParameters parameters;
@@ -123,7 +125,7 @@ DiTSourceDecoder::DecodeFn media_decode_fn(int32_t audio_channels,
     if (modality == "image") {
       torch::Tensor tensor;
       OpenCVImageDecoder decoder;
-      if (!decoder.decode(raw_bytes, tensor)) {
+      if (!decoder.decode(raw_bytes, tensor, reserve)) {
         return false;
       }
       outputs.emplace_back(MediaNamedTensor{.name = std::string(name),
@@ -536,7 +538,8 @@ DiTRequestParams::DiTRequestParams(const proto::AudioGenerationRequest& request,
 DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
                                    const std::string& x_rid,
                                    const std::string& x_rtime,
-                                   const BinaryPayload& request_payload) {
+                                   const BinaryPayload& request_payload,
+                                   const ReserveMediaBytes& reserve_media) {
   request_kind = DiTRequestKind::kVideo;
   request_id = request.has_request_id() ? request.request_id()
                                         : generate_request_id("vidgen-");
@@ -594,7 +597,8 @@ DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
     std::vector<MediaNamedTensor> decoded_sources;
     if (!media_decoder.decode(
             media_decode_fn(/*audio_channels=*/2,
-                            generation_params.audio_sampling_rate),
+                            generation_params.audio_sampling_rate,
+                            reserve_media),
             decoded_sources,
             request_parse_status)) {
       return;

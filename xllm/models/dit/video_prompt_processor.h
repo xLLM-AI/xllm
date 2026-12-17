@@ -137,7 +137,9 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
     return policy_.validate(generation);
   }
 
-  Status prepare(VideoPrompt& prompt, DiTRequestParams& params) const {
+  Status prepare(VideoPrompt& prompt,
+                 DiTRequestParams& params,
+                 const std::function<bool(size_t)>& reserve_media) const {
     namespace py = pybind11;
     py::gil_scoped_acquire gil;
     try {
@@ -164,8 +166,11 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
       }
       {
         py::gil_scoped_release release;
-        params = DiTRequestParams(
-            prompt.request, "", "", BinaryPayload(std::move(media)));
+        params = DiTRequestParams(prompt.request,
+                                  "",
+                                  "",
+                                  BinaryPayload(std::move(media)),
+                                  reserve_media);
       }
       if (!params.request_parse_status.ok()) {
         return params.request_parse_status;
