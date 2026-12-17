@@ -44,11 +44,12 @@ from xllm.python.attention.dsa_metadata import (
     build_deepseek_v41_cache_config,
 )
 from xllm.python.layers import moe_parallel
+from xllm.python.layers.linear import ColumnParallelLinear
+from xllm.python.layers.sampling import greedy_sample
 from xllm.python.model_executor import executor as executor_module
 from xllm.python.model_executor.executor import ModelExecutor
 from xllm.python.model_executor.forward_context import AclGraphCaptureContext, ForwardContext, forward_context
 from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
-from xllm.python.model_executor.runners.dspark_markov import DSparkMarkovSampler
 from xllm.python.models import deepseek_v41 as dq
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v41 import (
@@ -202,14 +203,12 @@ def _engram_tokenizer(tmp_path_factory: pytest.TempPathFactory) -> None:
 
 
 @torch.inference_mode()
-def test_dspark_greedy_target_respects_min_tokens_through_bonus() -> None:
-    config = {**_DSV41_TINY_CONFIG, "dtype": "float32"}
-    lm = DeepseekV41ForCausalLM(*split_parallel_config(config), torch.device("cpu"))
-    lm.lm_head.weight.zero_()
-    lm.lm_head.weight[3, 0] = 2
-    lm.lm_head.weight[5, 0] = 1
-    hidden = torch.ones(12, lm.cfg.hidden_size)
-    tokens = lm.greedy_target_tokens(hidden, torch.tensor([[3], [3]]), torch.tensor([2, 6]), width=6)
+def test_greedy_sample_respects_min_tokens_through_bonus() -> None:
+    head = ColumnParallelLinear(1, 6, 1, dtype=torch.float32, device=torch.device("cpu"))
+    head.weight.zero_()
+    head.weight[3] = 2
+    head.weight[5] = 1
+    tokens = greedy_sample(head, 0, torch.ones(12, 1), (torch.tensor([[3], [3]]), torch.tensor([2, 6])))
     assert tokens.view(2, 6).tolist() == [[5, 5, 3, 3, 3, 3], [5, 5, 5, 5, 5, 5]]
 
 
@@ -217,24 +216,27 @@ def test_dspark_greedy_target_respects_min_tokens_through_bonus() -> None:
 @torch.inference_mode()
 def test_dspark_markov_graph_refreshes_anchors_and_logits() -> None:
     device = torch.device("npu:0")
-    head = DSparkMarkovHead(8192, 8192, 16, torch.bfloat16, device)
-    sampler = DSparkMarkovSampler.for_device(head, device)
-    if sampler is None:
+    if not torch.npu.get_device_name(device).startswith("Ascend910_93"):
         pytest.skip("requires Ascend A3")
 
-    # The two anchor embeddings have opposite signs and select the other token.
-    # Each winner reverses the sign for the next step.
+    head = DSparkMarkovHead(8192, 8192, 16, torch.bfloat16, device)
+    runner = DecodeAclGraphRunner(head, SimpleNamespace(page_size=128), device, max_batch=4, max_model_len=128)
+
     head.markov_w1.weight.zero_()
     head.markov_w1.weight[1, 0] = 1
     head.markov_w1.weight[4097, 0] = -1
     head.markov_w2.weight.zero_()
     head.markov_w2.weight[1, 0] = -1
     head.markov_w2.weight[4097, 0] = 1
+    previous_tokens = None
     for anchors in ([1, 4097, 1], [4097, 1, 4097, 1]):
         logits = torch.zeros(len(anchors), 5, 8192, dtype=torch.bfloat16, device=device)
         logits[:, -1, len(anchors)] = 2
-        tokens = sampler(logits, torch.tensor(anchors, device=device))
-        assert tokens is not None
+        tokens = runner.replay_sampling(logits, torch.tensor(anchors, dtype=torch.int32, device=device), head.bias)
+        if previous_tokens is not None:
+            assert torch.equal(previous_tokens, snapshot)
+        previous_tokens = tokens
+        snapshot = tokens.clone()
         assert tokens.tolist() == [[4098 - a, a, 4098 - a, a, len(anchors)] for a in anchors]
 
 
@@ -259,7 +261,7 @@ def test_dspark_swa_context_graph_preserves_padding_and_matches_eager(
         "dtype": "bfloat16",
     }
     model = DeepseekV41DSparkForCausalLM(*split_parallel_config(config), device)
-    assert isinstance(model.markov_sampler, DSparkMarkovSampler)
+    assert callable(model.markov_bias)
     assert len(model.model.layers) == 2
     assert model.model.main_proj.in_features == 2 * model.cfg.hidden_size
     target = PyModelBase()

@@ -167,6 +167,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self._index_history_limit: int | None = None
         self._has_linear_cache = False
         self._checkpoint_stride: int | None = None
+        self._sampling_graphs: dict[tuple, AclGraphEntry] = {}
+        self._sampling_available: bool | None = None
+        self._sampling_vocab = 0
         self._graphs: dict[_GraphKey | int, AclGraphEntry] = {}
         self._slots = [_GraphSlot(self._graphs, AclGraphBufferPool(self.max_batch), [])]
         # The worker's prepare thread fills a second slot during the current replay. Under DP that
@@ -181,6 +184,46 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self._enable_mega_moe_token_mask = enable_mega_moe_token_mask
         self._update_done_caller_stream: torch.npu.Stream | None = None
         self._taskless_replay_stream: torch.npu.Stream | None = None
+
+    def replay_sampling(
+        self, logits: torch.Tensor, previous: torch.Tensor, bias: Callable[[torch.Tensor], torch.Tensor]
+    ) -> torch.Tensor | None:
+        num_reqs, steps, vocab = logits.shape
+        if not 0 < num_reqs <= 64 or logits.dtype != torch.bfloat16:
+            return None
+        if self._sampling_available is None:
+            try:
+                from xllm_kernel.ops.sampling.add_argmax import prepare_add_argmax
+
+                self._sampling_available = prepare_add_argmax(logits)
+                self._sampling_vocab = vocab
+            except Exception:
+                logger.warning("Fused sampling unavailable, using eager sampling", exc_info=True)
+                self._sampling_available = False
+        if not self._sampling_available or vocab != self._sampling_vocab:
+            return None
+        bucket = 1 << (num_reqs - 1).bit_length()
+        key = (bias, bucket, steps, vocab)
+        entry = self._sampling_graphs.get(key)
+        if entry is None:
+            from xllm_kernel.ops.sampling.add_argmax import add_argmax
+
+            with device_capture_lock(self.device):
+                caller = torch.npu.current_stream(self.device)
+                self._stream.wait_stream(caller)
+                with torch.npu.stream(self._stream):
+                    entry = AclGraphEntry()
+                    entry.static_tensor_inputs = (logits.new_zeros((bucket, steps, vocab)), previous.new_zeros(bucket))
+                    self._capture(
+                        entry, lambda e: add_argmax(e.static_tensor_inputs[0], e.static_tensor_inputs[1], bias)
+                    )
+                caller.wait_stream(self._stream)
+            self._sampling_graphs[key] = entry
+        scores, anchors = entry.static_tensor_inputs
+        scores[:num_reqs].copy_(logits)
+        anchors[:num_reqs].copy_(previous)
+        entry.graph.replay()
+        return cast("torch.Tensor", entry.static_output)[:num_reqs].clone()
 
     def _add_prepare_slot(self) -> None:
         self._slots.append(_GraphSlot({}, AclGraphBufferPool(self.max_batch), []))

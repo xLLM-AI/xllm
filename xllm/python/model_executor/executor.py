@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -22,6 +23,10 @@ import torch.nn as nn
 
 from scripts.logger import logger
 from xllm.python import distributed
+from xllm.python.layers import sampling
+
+if TYPE_CHECKING:
+    from xllm.python.layers.linear import ColumnParallelLinear
 from xllm.python.attention.backend import (
     AttentionBackend,
     AttentionMetadata,
@@ -308,6 +313,16 @@ class ModelExecutor:
                 enable_double_buffer=bool(config.get("enable_graph_double_buffer", False)),
                 fixed_dp_graph_layout=dp_size > 1 and model_type == "deepseek_v41" and num_decode_tokens_per_req > 1,
             )
+
+        self.greedy_sample = None
+        self.greedy_sample_with_bias = None
+        if getattr(model, "supports_vocab_parallel_sampling", False):
+            head = cast("ColumnParallelLinear", model.lm_head)
+            bias = getattr(model, "markov_bias", None)
+            self.greedy_sample = partial(sampling.greedy_sample, head, int(parallel_config.get("tp_rank", 0)))
+            if bias is not None and self.decode_graph_runner is not None and platform == PlatformEnum.NPU:
+                runner = cast("DecodeAclGraphRunner", self.decode_graph_runner)
+                self.greedy_sample_with_bias = partial(runner.replay_sampling, bias=bias)
 
     def bind_kv_caches(self, kv_caches: Sequence[LayerCacheInput]) -> None:
         if self.eager_runner.layer_caches:

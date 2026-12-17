@@ -90,6 +90,8 @@ class TestExecutor:
     write_context_kv = unittest.mock.Mock(side_effect=[True, False])
     requires_input_batch_metadata = False
     prepares_graph_input = False
+    greedy_sample = None
+    greedy_sample_with_bias = None
     def __init__(self, model, config, parallel_config, num_decode_tokens_per_req):
         self.supports_layerwise_kv_load = layerwise
         executor_configs.append(config)
