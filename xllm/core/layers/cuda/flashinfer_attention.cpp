@@ -28,9 +28,8 @@ namespace layer {
 
 namespace {
 
-// Eager causal + padding attention fallback when custom mask is used (e.g.
-// LongCat text encoder). FlashInfer's custom mask path gives wrong token-0
-// output; this path matches diffusers.
+// Use eager attention for padded causal requests because FlashInfer's custom
+// mask path produces an incorrect result for the first token.
 std::tuple<torch::Tensor, std::optional<torch::Tensor>>
 run_eager_causal_padded_attention(const torch::Tensor& query,
                                   const torch::Tensor& key,
@@ -137,8 +136,7 @@ FlashInferAttentionImpl::forward(const AttentionMetadata& attn_metadata,
   torch::Tensor k_cache = kv_cache.get_k_cache();
   torch::Tensor v_cache = kv_cache.get_v_cache();
 
-  // Only reshape and store to cache if k_cache is properly initialized
-  // For prefill without KV cache (e.g., LongCat text encoding), skip this step
+  // Encoder prefill can run without a KV cache.
   if (k_cache.defined() && k_cache.dim() >= 2) {
     xllm::kernel::ReshapePagedCacheParams reshape_paged_cache_params;
     reshape_paged_cache_params.key = key;
@@ -229,8 +227,6 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
     std::optional<at::Tensor>& output_lse,
     const torch::Tensor& k_cache,
     const torch::Tensor& v_cache) {
-  // Get block_size from k_cache if defined and has proper dimensions,
-  // otherwise use a default value (for prefill without KV cache, e.g., LongCat)
   int64_t block_size = 1;
   if (k_cache.defined() && k_cache.dim() >= 2) {
     block_size = k_cache.size(1);
@@ -277,8 +273,6 @@ void FlashInferAttentionImpl::decoder_forward(
     std::optional<at::Tensor>& output_lse,
     const torch::Tensor& k_cache,
     const torch::Tensor& v_cache) {
-  // Get block_size from k_cache if defined and has proper dimensions,
-  // otherwise use a default value (for prefill without KV cache, e.g., LongCat)
   int64_t block_size = 1;
   if (k_cache.defined() && k_cache.dim() >= 2) {
     block_size = k_cache.size(1);

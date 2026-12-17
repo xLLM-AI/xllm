@@ -94,11 +94,7 @@ The parallel column concerns the diffusion transformer, not its text encoder.
 | [Wan I2V](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_wan_i2v.h) | Pipeline UMT5 / supplied embeddings | TP and SP connected in [transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_wan.h) | NPU Laser for equal-length Q/K; sparse path selected before dense/Laser | Width-parallel video VAE |
 | [MiniMax-H3](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/pipelines/minimax_h3.py) | Supplied H3 embeddings and token tags; no raw-text encoder execution | TP and SP connected in [transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/models/transformers/minimax_h3.py) | Dense by default, optional Laser for FL2VA or RainFusion for supported Ref2VA layouts | Spatially tiled video VAE and driver-side audio decoding |
 
-Other registered paths include [LongCat-Image](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_image.h),
-[LongCat-Image Edit](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_image_edit.h),
-and [LongCat AudioDiT](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_audiodit.h).
-Their transformers do not wire the generic DiT Cache mixin or the Laser flag.
-Registration alone does not imply the image/video capabilities in the table.
+[LongCat AudioDiT](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_audiodit.h) is also registered. Its transformer does not use the generic DiT Cache mixin or the Laser flag.
 
 ### Configuration scope and constraints
 

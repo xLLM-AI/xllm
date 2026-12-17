@@ -92,11 +92,8 @@ message Parameters {
   // Array of sigma values for noise scheduling
   // repeated float sigmas = 9;
 
-  // Enable CFG renormalization for improved stability
-  optional bool enable_cfg_renorm = 10;
-
-  // Minimum value for CFG renorm scale
-  optional float cfg_renorm_min = 11;
+  reserved 10, 11;
+  reserved "enable_cfg_renorm", "cfg_renorm_min";
 
   // Output type, either "base64" (default) or "binary".
   optional string output_type = 12;

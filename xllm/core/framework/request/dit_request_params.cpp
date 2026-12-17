@@ -385,13 +385,6 @@ DiTRequestParams::DiTRequestParams(const proto::ImageGenerationRequest& request,
       generation_params.num_images_per_prompt =
           static_cast<uint32_t>(params.num_images_per_prompt());
     }
-    // Image-only generation fields
-    if (params.has_enable_cfg_renorm()) {
-      generation_params.enable_cfg_renorm = params.enable_cfg_renorm();
-    }
-    if (params.has_cfg_renorm_min()) {
-      generation_params.cfg_renorm_min = params.cfg_renorm_min();
-    }
     apply_output_type(output_type, params, request_parse_status);
     if (!request_parse_status.ok()) {
       return;

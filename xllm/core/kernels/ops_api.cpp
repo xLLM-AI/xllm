@@ -185,10 +185,7 @@ void apply_rotary(RotaryParams& params) {
                                 .device(params.q.device()))
                   .contiguous();
   } else {
-    // When neither position_ids nor cu_query_lens is provided,
-    // infer sequence length from q tensor and create default position IDs.
-    // This handles cases like LongCat-Image-Edit where rotary embedding
-    // is applied uniformly across all sequence positions.
+    // Without explicit positions or sequence offsets, use the token order.
     int64_t seq_len = params.q.size(0);
     CHECK(seq_len > 0) << "apply_rotary: cannot infer valid sequence "
                           "length from q tensor.";

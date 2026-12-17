@@ -776,7 +776,7 @@ TEST(BatchPackedInputTest, NativeDomainsRejectUnsupportedPackedSchemas) {
 
   for (const auto& packed_input : packed_inputs) {
     ASSERT_GE(packed_input.payload().size(), 40u);
-    for (int32_t version : {0, 2, 4, 6, 16, 127}) {
+    for (int32_t version : {0, 2, 4, 6, 16, 22, 127}) {
       SCOPED_TRACE(version);
       std::string payload = packed_input.payload();
       payload[8] = static_cast<char>(version);
@@ -1310,8 +1310,6 @@ TEST(BatchPackedInputTest,
   params.seed_is_set = true;
   params.max_sequence_length = 768;
   params.strength = 0.75f;
-  params.enable_cfg_renorm = false;
-  params.cfg_renorm_min = 0.25f;
   params.audio_duration_frames = 321;
   params.audio_steps = 24;
   params.audio_guidance_method = "apg";

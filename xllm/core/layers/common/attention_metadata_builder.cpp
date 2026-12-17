@@ -230,9 +230,6 @@ AttentionMetadata build_common_attention_metadata(
 
 #if defined(USE_CUDA) || defined(USE_DCU) || defined(USE_NPU) || \
     defined(USE_MLU)
-  // Use explicit attn_mask if provided; otherwise fall back to
-  // graph_buffer.attn_mask (e.g. Qwen2_5_VL sets graph_buffer.attn_mask for
-  // LongCat text encoding)
   std::optional<torch::Tensor> mask_to_use = attn_mask;
   if (!mask_to_use.has_value() && params.graph.attn_mask.defined()) {
     mask_to_use = params.graph.attn_mask;

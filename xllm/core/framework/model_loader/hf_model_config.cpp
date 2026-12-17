@@ -44,9 +44,6 @@ bool supports_multimodal(const std::string& model_type, ModelLoadMode mode) {
 std::string get_model_type(const JsonReader& reader,
                            const std::filesystem::path& model_path,
                            ModelLoadMode mode) {
-  // Prefer model_type (e.g. LLM/VLM); fall back to model_name for configs
-  // that only have model_name (e.g. LongCat-Image: {"model_name":
-  // "LongCat-Image"}).
   std::optional<std::string> model_type =
       reader.value<std::string>("model_type");
   if (!model_type.has_value()) {
