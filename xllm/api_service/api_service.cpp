@@ -910,6 +910,19 @@ void APIService::VideoGeneration(::google::protobuf::RpcController* controller,
       "VideoGeneration");
 }
 
+void APIService::VideosHttp(::google::protobuf::RpcController* controller,
+                            const proto::HttpRequest*,
+                            proto::HttpResponse*,
+                            ::google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  auto* ctrl = static_cast<brpc::Controller*>(controller);
+  if (!video_generation_service_impl_) {
+    ctrl->http_response().set_status_code(404);
+    return;
+  }
+  video_generation_service_impl_->process_jobs(ctrl, guard.release());
+}
+
 void APIService::VideoGenerationHttp(
     ::google::protobuf::RpcController* controller,
     const proto::HttpRequest* request,

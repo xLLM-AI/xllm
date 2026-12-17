@@ -208,10 +208,12 @@ DiTRequestPolicy resolve_dit_request_policy(const Options& options,
   if (model_type == "MiniMaxH3ModularPipeline") {
     if (DiTConfig::get_instance().dit_h3_task_type() == "ref2va") {
       return {.validator = validate_minimax_h3_ref2va_request,
-              .required_batch_size = 1};
+              .required_batch_size = 1,
+              .supports_video_prompts = true};
     }
     return {.validator = validate_minimax_h3_fl2va_request,
-            .required_batch_size = 1};
+            .required_batch_size = 1,
+            .supports_video_prompts = true};
   }
   if (model_type == "WanImageToVideoPipeline") {
     return {.validator = validate_wan_i2v_request, .required_batch_size = 1};

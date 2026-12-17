@@ -60,6 +60,7 @@ cc_library(
     audio_generation_service_impl.h
     image_generation_service_impl.h
     video_generation_service_impl.h
+    video_jobs.h
     rerank_service_impl.h
     qwen3_rerank_service_impl.h
     non_stream_call.h
@@ -94,6 +95,7 @@ cc_library(
     audio_generation_service_impl.cpp
     image_generation_service_impl.cpp
     video_generation_service_impl.cpp
+    video_jobs.cpp
     models_service_impl.cpp
     rerank_service_impl.cpp
     multipart_form_data.cpp
@@ -115,6 +117,7 @@ cc_library(
     :function_call
     :reasoning
     torch
+    Python::Python
     $<$<BOOL:${USE_NPU}>:torch_npu>
 )
 

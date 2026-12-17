@@ -93,7 +93,7 @@ PackedInputDomain packed_input_domain(const ForwardInput& input) {
                                     : PackedInputDomain::LLM;
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
-constexpr uint16_t kPackedInputSchemaVersion = 22;
+constexpr uint16_t kPackedInputSchemaVersion = 23;
 constexpr uint32_t kPackedInputHeaderBytes = 40;
 
 struct RawInputLayoutHeader final {

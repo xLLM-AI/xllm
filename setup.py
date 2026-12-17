@@ -1095,7 +1095,6 @@ if __name__ == "__main__":
             "xllm/__main__",
             "xllm/entrypoints/__init__",
             "xllm/entrypoints/launch_server",
-            "xllm/entrypoints/video_server",
             "xllm/_npu_runtime",
             "xllm/__init__",
             "xllm/pybind/llm",

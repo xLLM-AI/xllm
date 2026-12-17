@@ -65,25 +65,22 @@ xllm serve \
 
 ## Asynchronous video jobs
 
-For raw prompts, add `--video-api-port=8010` to `xllm serve` above. It loads the
-matching Qwen3-VL encoder on CPU by default. Use `--encoder-device` to select a
-separate device. Install `aiohttp` and `pydantic>=2` in the H3 environment.
+Install `pydantic>=2` and add `--dit_video_encoder_device=cpu` to the command above
+to load Qwen3-VL on the leader. A dedicated device can replace `cpu`.
 
 ```bash
-curl http://127.0.0.1:8010/v1/videos -H 'Content-Type: application/json' \
+curl http://127.0.0.1:8000/v1/videos -H 'Content-Type: application/json' \
   -d '{"prompt":"Three cats walk along a beach"}'
 ```
 
 `POST /v1/videos` creates a job. `GET /v1/videos` lists jobs,
 `GET /v1/videos/{id}` returns its lifecycle and progress, and
 `GET /v1/videos/{id}/content?index=0&wait=true` waits for and downloads a result.
-`DELETE /v1/videos/{id}` cancels active work or removes a completed job.
-Results are retained in memory for one hour, with a default capacity of 64 jobs.
-Repeat `--fl2va-url` or `--ref2va-url` to configure each partition.
-
-The gateway defaults to 1,032,192 pixels per frame (`--max-image-area`) and
-1024 MiB for stored and incoming MP4s (`--result-cache-mib`). It evicts the oldest
-finished jobs first and fails a generation if active jobs need more than the budget.
+`DELETE /v1/videos/{id}` removes a finished job. Results expire after one hour
+or earlier under pressure (64 jobs, 1 GiB of MP4s). Use the matching
+`--dit_h3_task_type` for each deployment. The default raw prompt limit is
+1,032,192 pixels per frame (`--dit_generation_image_area_max`). For 15 seconds
+at 1344x768, allow `--output_shm_size=1100` MiB per worker or disable SHM.
 
 Set `task` to `fl2va` or `ref2va` and pass ordered `media_sources` with
 `modality` and Base64 data. FL2VA accepts one or two images. Set

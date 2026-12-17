@@ -59,23 +59,21 @@ xllm serve \
 
 ## 异步视频任务
 
-如需直接传入提示词，在上方 `xllm serve` 命令中添加 `--video-api-port=8010`。默认在 CPU 上加载配套的
-Qwen3-VL 编码器，也可用 `--encoder-device` 指定独立设备。在 H3 环境安装
-`aiohttp` 和 `pydantic>=2`。
+如需直接传入提示词，安装 `pydantic>=2`，在上方命令中添加 `--dit_video_encoder_device=cpu`，
+由主节点加载 Qwen3-VL 编码器。也可将 `cpu` 换为独立设备。
 
 ```bash
-curl http://127.0.0.1:8010/v1/videos -H 'Content-Type: application/json' \
+curl http://127.0.0.1:8000/v1/videos -H 'Content-Type: application/json' \
   -d '{"prompt":"Three cats walk along a beach"}'
 ```
 
 `POST /v1/videos` 创建任务。`GET /v1/videos` 列出任务，
 `GET /v1/videos/{id}` 查询生命周期和进度，
 `GET /v1/videos/{id}/content?index=0&wait=true` 等待并下载结果。
-`DELETE /v1/videos/{id}` 取消活动任务或删除已完成记录。结果在内存保留一小时，
-默认最多 64 个任务。可重复指定 `--fl2va-url`、`--ref2va-url` 配置各分区。
-
-网关默认每帧最多 1,032,192 像素（`--max-image-area`），已保存和接收中的 MP4
-共用 1024 MiB（`--result-cache-mib`）。优先淘汰最早提交的已结束任务，活动任务超出预算时生成失败。
+`DELETE /v1/videos/{id}` 删除已结束的任务。结果最多保留一小时，达到 64 个任务或 1 GiB MP4
+上限时提前淘汰。任务需匹配部署的 `--dit_h3_task_type`。原始提示词接口默认每帧最多
+1,032,192 像素（`--dit_generation_image_area_max`）。生成 1344x768 的 15 秒视频时，
+为每个 worker 设置 `--output_shm_size=1100` MiB 或关闭共享内存。
 
 设置 `task=fl2va` 或 `ref2va`，并按序传入包含模态和 Base64 数据的 `media_sources`。
 FL2VA 接受一张或两张图像。单尾帧设置 `name=last_image`。Ref2VA 要求视觉输入，
