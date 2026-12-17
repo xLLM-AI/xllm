@@ -210,8 +210,8 @@ def write_mla_paged_cache(
 ) -> None:
     """Scatter MLA KV into paged caches.
 
-    ATB ``ReshapeAndCache`` rejects a 0-width rope/value tensor. NoPE therefore
-    writes the latent into both key and value operands against ``nope_cache``.
+    NoPE has a single latent stream. Pass the same source and cache for both
+    operands of ``reshape_paged_cache`` when there is no RoPE dimension.
     """
     if has_rope_dim(k_pe_3d):
         if not has_rope_dim(rope_cache):

@@ -18,7 +18,6 @@ if (npu_spec := find_spec("torch_npu")) is not None:
 
     npu_root = Path(npu_spec.origin).parent
     ascend_root = Path(os.environ.get("NPU_HOME_PATH") or os.environ["ASCEND_HOME_PATH"])
-    atb_root = Path(os.environ["ATB_HOME_PATH"])
     ascendc_opp = Path("xllm_kernel/ascendc_opp")
     compiler_launcher = f"-DCMAKE_CXX_COMPILER_LAUNCHER={shutil.which('ccache') or ''}"
 
@@ -105,9 +104,8 @@ if (npu_spec := find_spec("torch_npu")) is not None:
 
     extensions.append(
         CppExtension(
-            "xllm_kernel._atb",
+            "xllm_kernel._npu",
             sources=[
-                "csrc/atb/reshape_paged_cache.cpp",
                 "csrc/npu/collectives.cpp",
                 "csrc/npu/cp_context.cpp",
                 "csrc/npu/decode_graph_metadata.cpp",
@@ -139,10 +137,9 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                 str(npu_root / "include"),
                 str(npu_root / "include" / "third_party" / "op-plugin"),
                 str(ascend_root / "include"),
-                str(atb_root / "include"),
             ],
-            library_dirs=[str(npu_root / "lib"), str(ascend_root / "lib64"), str(atb_root / "lib")],
-            libraries=["torch_npu", "atb", "hccl", "hcomm", "opapi_nn", "dl"],
+            library_dirs=[str(npu_root / "lib"), str(ascend_root / "lib64")],
+            libraries=["torch_npu", "hccl", "hcomm", "opapi_nn", "dl"],
             extra_compile_args=["-O2", "-fvisibility=hidden", "-fvisibility-inlines-hidden"],
         )
     )
