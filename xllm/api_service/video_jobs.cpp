@@ -178,26 +178,37 @@ struct VideoJobs::Impl {
           body = py::bytes(ctrl->request_attachment().to_string());
         auto& request = spec->value;
         request = encoder.value.attr("parse")(body, uploads);
+        DiTGenerationParams generation;
+        std::tie(generation.width, generation.height) =
+            request.attr("dimensions").cast<std::pair<int, int>>();
+        generation.video_fps = 24;
+        generation.num_frames = request.attr("frames").cast<int>();
+        generation.use_seconds = !request.attr("seconds").is_none();
+        if (generation.use_seconds)
+          generation.seconds = request.attr("seconds").cast<int>();
+        if (const char* reason =
+                minimax_h3_generation_reject_reason(generation)) {
+          return error(ctrl, 400, reason);
+        }
         job->pending = request.attr("num_outputs_per_prompt").cast<int>();
         job->videos.resize(job->pending);
         for (int i = 0; i < job->pending; ++i)
           job->controls.push_back(std::make_shared<DiTRequestControl>());
-        job->metadata = {
-            {"id", job->id},
-            {"object", "video"},
-            {"created_at", std::time(nullptr)},
-            {"model", request.attr("model").cast<std::string>()},
-            {"task", request.attr("task").cast<std::string>()},
-            {"size", request.attr("size").cast<std::string>()},
-            {"seed", request.attr("seed").cast<int64_t>()},
-            {"requested_frames", request.attr("frames").cast<int>()},
-            {"num_inference_steps",
-             request.attr("num_inference_steps").cast<int>()},
-            {"num_outputs_per_prompt", job->pending},
-            {"status", "queued"},
-            {"progress", 0},
-            {"outputs", Json::array()},
-            {"error", nullptr}};
+        job->metadata = {{"id", job->id},
+                         {"object", "video"},
+                         {"created_at", std::time(nullptr)},
+                         {"model", request.attr("model").cast<std::string>()},
+                         {"task", request.attr("task").cast<std::string>()},
+                         {"size", request.attr("size").cast<std::string>()},
+                         {"seed", request.attr("seed").cast<int64_t>()},
+                         {"requested_frames", generation.num_frames},
+                         {"num_inference_steps",
+                          request.attr("num_inference_steps").cast<int>()},
+                         {"num_outputs_per_prompt", job->pending},
+                         {"status", "queued"},
+                         {"progress", 0},
+                         {"outputs", Json::array()},
+                         {"error", nullptr}};
       } catch (const py::error_already_set&) {
         return error(ctrl, 400, "Invalid video request or incompatible task");
       }
