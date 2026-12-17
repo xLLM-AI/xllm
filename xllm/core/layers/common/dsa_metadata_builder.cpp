@@ -185,6 +185,41 @@ void process_swa_group(const torch::Tensor& raw_bt,
 
 }  // namespace
 
+void DSAMetadataBuilder::build_cache_info(
+    std::span<const int32_t> layer_ratios,
+    std::span<const int32_t> history_ratios,
+    int32_t block_size,
+    std::vector<std::vector<DSACacheInfo>>& caches_info,
+    std::vector<DSAGroupInfo>& group_infos) {
+  const DSACacheInfo swa{0, DSACacheType::SLIDING_WINDOW, 1, block_size};
+  group_infos = {{swa.type, swa.ratio, block_size}};
+  for (const int32_t ratio : history_ratios) {
+    group_infos.emplace_back(DSACacheType::TOKEN, ratio, block_size);
+  }
+
+  caches_info.resize(layer_ratios.size());
+  for (size_t layer = 0; layer < layer_ratios.size(); ++layer) {
+    const int32_t ratio = layer_ratios[layer];
+    if (ratio <= 1) {
+      caches_info[layer] = {swa};
+      continue;
+    }
+    const auto table =
+        std::find(history_ratios.begin(), history_ratios.end(), ratio);
+    CHECK(table != history_ratios.end())
+        << "Missing C" << ratio << " block table for layer " << layer;
+    const int32_t group =
+        1 + static_cast<int32_t>(table - history_ratios.begin());
+    const DSACacheInfo token{group, DSACacheType::TOKEN, ratio, block_size};
+    if (ratio == 4) {
+      // Compressed KV, index and scale use C4. Accumulators use SWA.
+      caches_info[layer] = {token, token, swa, swa, swa, swa, swa, token};
+    } else {
+      caches_info[layer] = {token, swa, swa, swa};
+    }
+  }
+}
+
 AttentionMetadata DSAMetadataBuilder::build(
     const ModelParams& params,
     torch::Tensor positions,

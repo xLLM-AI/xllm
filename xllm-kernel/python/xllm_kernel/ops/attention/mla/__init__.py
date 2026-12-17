@@ -48,7 +48,14 @@ CANN_OPERATIONS = tuple(
     for name, _, mutates in CANN_BINDINGS
 )
 _CANN_OPERATIONS = {operation.contract.operation: operation for operation in CANN_OPERATIONS}
+
 OPERATIONS = (MLA_PREPROCESS_V2_OPERATION, *CANN_OPERATIONS)
+
+
+def has_prepared_sparse_flash_mla() -> bool:
+    return all(
+        _CANN_OPERATIONS[name].prepared is not None for name in ("sparse_flash_mla", "sparse_flash_mla_metadata")
+    )
 
 
 @cache
@@ -254,6 +261,109 @@ def sparse_flash_mla_metadata(
             has_cmp_kv=has_cmp_kv,
         )
     )
+
+
+def _sparse_swa_mask(sliding_window: int, sparse_original: bool, cmp_ratio: int) -> tuple[int, int, int]:
+    # Explicit original KV indices already encode the sliding-window bounds.
+    return (0 if sparse_original else 4, 3 if cmp_ratio else 0, sliding_window - 1)
+
+
+def sparse_swa_mla_metadata(
+    cu_seqlens_q: torch.Tensor,
+    seqused_kv: torch.Tensor,
+    seqused_cmp_kv: torch.Tensor | None,
+    cmp_residual_kv: torch.Tensor | None,
+    num_heads_q: int,
+    head_dim: int,
+    max_seqlen_q: int,
+    max_seqlen_kv: int,
+    max_seqlen_cmp_kv: int,
+    cmp_topk: int,
+    cmp_ratio: int,
+    sliding_window: int,
+    ori_topk_length: torch.Tensor | None = None,
+    ori_topk: int = 0,
+) -> torch.Tensor:
+    ori_mask_mode, cmp_mask_mode, ori_win_left = _sparse_swa_mask(sliding_window, bool(ori_topk), cmp_ratio)
+    return sparse_flash_mla_metadata(
+        num_heads_q,
+        1,
+        head_dim,
+        cu_seqlens_q=cu_seqlens_q,
+        seqused_ori_kv=seqused_kv,
+        seqused_cmp_kv=seqused_cmp_kv,
+        cmp_residual_kv=cmp_residual_kv,
+        ori_topk_length=ori_topk_length,
+        batch_size=seqused_kv.numel(),
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_ori_kv=max_seqlen_kv,
+        max_seqlen_cmp_kv=max_seqlen_cmp_kv,
+        ori_topk=ori_topk,
+        cmp_topk=cmp_topk,
+        cmp_ratio=cmp_ratio,
+        ori_mask_mode=ori_mask_mode,
+        cmp_mask_mode=cmp_mask_mode,
+        ori_win_left=ori_win_left,
+        ori_win_right=0,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+        has_ori_kv=True,
+        has_cmp_kv=bool(cmp_ratio),
+    )
+
+
+def sparse_swa_mla(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    block_table: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    seqused_kv: torch.Tensor,
+    cmp_kv: torch.Tensor | None,
+    cmp_block_table: torch.Tensor | None,
+    cmp_indices: torch.Tensor | None,
+    seqused_cmp_kv: torch.Tensor | None,
+    cmp_residual_kv: torch.Tensor | None,
+    sinks: torch.Tensor | None,
+    metadata: torch.Tensor,
+    softmax_scale: float,
+    cmp_ratio: int,
+    sliding_window: int,
+    ori_sparse_indices: torch.Tensor | None = None,
+    ori_topk_length: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if sinks is None:
+        import torch
+
+        # CANN A3 requires a sink tensor. -inf contributes no softmax mass.
+        sinks = torch.full((q.size(1),), -float("inf"), dtype=torch.float32, device=q.device)
+    ori_mask_mode, cmp_mask_mode, ori_win_left = _sparse_swa_mask(
+        sliding_window, ori_sparse_indices is not None, cmp_ratio
+    )
+    output, _ = sparse_flash_mla(
+        q,
+        ori_kv=kv,
+        cmp_kv=cmp_kv,
+        ori_sparse_indices=ori_sparse_indices,
+        cmp_sparse_indices=cmp_indices,
+        ori_block_table=block_table,
+        cmp_block_table=cmp_block_table,
+        cu_seqlens_q=cu_seqlens_q,
+        seqused_ori_kv=seqused_kv,
+        seqused_cmp_kv=seqused_cmp_kv,
+        cmp_residual_kv=cmp_residual_kv,
+        ori_topk_length=ori_topk_length,
+        sinks=sinks,
+        metadata=metadata,
+        softmax_scale=softmax_scale,
+        cmp_ratio=cmp_ratio,
+        ori_mask_mode=ori_mask_mode,
+        cmp_mask_mode=cmp_mask_mode,
+        ori_win_left=ori_win_left,
+        ori_win_right=0,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+    )
+    return output
 
 
 def mla_prolog_v3(

@@ -39,7 +39,6 @@ constexpr int64_t kDcpIndexerCandidateMaxSingleRow = 160;
 constexpr int64_t kDcpIndexerCandidatePrefillRowsPerProgram = 2;
 
 constexpr int64_t kScoreSmallRowLimit = 128;
-constexpr int64_t kScoreDefaultBlockWidth = 512;
 constexpr int64_t kScoreStridedBlockWidth = 32;
 constexpr int64_t kScoreNarrowBlockWidth = 128;
 constexpr int64_t kScoreRowShardBlockWidth = 256;
@@ -47,7 +46,6 @@ constexpr int64_t kScorePreloadRowLimit = 16384;
 constexpr int64_t kScoreProgramProofWidthLimit = 4096;
 constexpr int32_t kScoreReducedStages = 3;
 constexpr int32_t kScoreShardStages = 5;
-constexpr int32_t kScoreDefaultStages = 99;
 constexpr int64_t kLocalizeSmallRowLimit = 128;
 constexpr int64_t kLocalizeSmallRowBlock = 1024;
 constexpr int64_t kLocalizeLargeRowBlock = 512;
@@ -146,21 +144,16 @@ std::tuple<torch::Tensor, torch::Tensor> dcp_score_candidates(
       properties->cluster_count * properties->core_num_per_cluster;
   const bool row_owned = rows >= cores;
   const bool small_rows = rows <= kScoreSmallRowLimit;
-  int64_t block_n = kScoreDefaultBlockWidth;
-  int32_t num_stages = kScoreDefaultStages;
+  // Row-owned programs keep multiple rows or their proof data in NRAM.
+  int64_t block_n = kScoreNarrowBlockWidth;
+  int32_t num_stages = kScoreReducedStages;
   if (query.stride(-1) != 1 || weights.stride(-1) != 1 ||
       cache.stride(-1) != 1 || slots.stride(-1) != 1 ||
       counts.stride(-1) != 1) {
     block_n = kScoreStridedBlockWidth;
-    num_stages = kScoreReducedStages;
-  } else if (width < kScoreRowShardBlockWidth) {
-    block_n = kScoreNarrowBlockWidth;
-    num_stages = kScoreReducedStages;
-  } else if (!row_owned || small_rows) {
+  } else if (!row_owned && width >= kScoreRowShardBlockWidth) {
     block_n = kScoreRowShardBlockWidth;
-    num_stages = !row_owned || width <= kScoreProgramProofWidthLimit
-                     ? kScoreShardStages
-                     : kScoreDefaultStages;
+    num_stages = kScoreShardStages;
   }
   const int64_t slot_cap =
       static_cast<int64_t>(std::bit_ceil(static_cast<uint64_t>(width)));

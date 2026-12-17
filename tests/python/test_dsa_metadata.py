@@ -35,13 +35,48 @@ from xllm.python.attention.dsa_metadata import (
 )
 
 
-def test_build_cache_specs_groups() -> None:
-    _, groups = build_cache_specs([0, 128, 4, 128], sliding_window=128, n_layers=4)
+@pytest.mark.parametrize("enable_graph", [False, True])
+@pytest.mark.parametrize("ratios", [[128, 128, 4], [4, 128, 128]])
+def test_v4_uses_exported_history_tables(enable_graph: bool, ratios: list[int]) -> None:
+    builder = DsaMetadataBuilder(*build_cache_specs(ratios, block_size=128, n_layers=3))
+    dsa = builder.build(
+        multi_block_tables=[torch.tensor([[block]], dtype=torch.int32) for block in (10, 41, 3)],
+        kv_seq_lens=[128],
+        q_cu_seq_lens=[0, 1],
+        positions=torch.tensor([127], dtype=torch.int64),
+        enable_graph=enable_graph,
+    )
+
+    for layer, ratio in enumerate(ratios):
+        if ratio == 128:
+            assert dsa.block_tables[layer][0].tolist() == [[3]]
+            assert dsa.slot_mappings[layer][0].tolist() == [3 * 128]
+    c4 = ratios.index(4)
+    for cache in (0, 1, 7):
+        assert dsa.block_tables[c4][cache].tolist() == [[41]]
+        assert dsa.slot_mappings[c4][cache].tolist() == [41 * 128 + 31]
+    assert dsa.slot_mappings[c4][2].tolist() == [10 * 128 + 127]
+
+
+@pytest.mark.parametrize("ratio", [4, 128])
+def test_single_history_table_follows_swa(ratio: int) -> None:
+    caches, groups = build_cache_specs([0, ratio, ratio], block_size=64, n_layers=3)
     assert [(group.cache_type, group.ratio, group.block_size) for group in groups] == [
-        (DSA_CACHE_SLIDING_WINDOW, 1, 128),
-        (DSA_CACHE_TOKEN, 128, 128),
-        (DSA_CACHE_TOKEN, 4, 128),
+        (DSA_CACHE_SLIDING_WINDOW, 1, 64),
+        (DSA_CACHE_TOKEN, ratio, 64),
     ]
+    assert caches[1][0].group_id == 1
+
+
+def test_unused_ratio_does_not_create_a_history_table() -> None:
+    caches, groups = build_cache_specs([128, 128, 4], block_size=128, n_layers=2)
+    assert [group.ratio for group in groups] == [1, 128]
+    assert caches[0][0].group_id == 1
+
+
+def test_reject_missing_history_table() -> None:
+    with pytest.raises(ValueError, match="C128"):
+        build_cache_specs([128], block_size=128, n_layers=1, history_ratios=[4])
 
 
 def test_build_cache_specs_does_not_silently_accept_unknown_ratio() -> None:

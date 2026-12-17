@@ -141,7 +141,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module,
       register_module("layer_" + std::to_string(i), mtp_layers_.back());
     }
 
-    build_dsa_cache_info(model_args_);
+    build_dsa_cache_info(context);
 
     for (int32_t layer_id = 0; layer_id < mtp_n_layers; ++layer_id) {
       mtp_layers_[static_cast<size_t>(layer_id)]->set_cache_mapping(

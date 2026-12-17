@@ -137,7 +137,7 @@ std::optional<GraphLayout> get_graph_layout(
     bool grouped,
     bool state_required) {
   const auto& host = params.attention.host;
-  const auto query_len = util::uniform_q_len(host.q_cu_seq_lens);
+  const auto query_len = xllm::util::uniform_q_len(host.q_cu_seq_lens);
   if (!query_len) {
     return std::nullopt;
   }

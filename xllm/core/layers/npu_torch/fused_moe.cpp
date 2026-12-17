@@ -2516,8 +2516,9 @@ torch::Tensor FusedMoEImpl::forward_with_dispatch_ffn_combine(
   params.probs = weights_2d;
   params.x_active_mask = active_token_mask;
   params.group = get_mc2_group_name();
+  params.world_size = parallel_args_.moe_ep_group_->world_size();
   params.max_output_size = dsv4_eplb::dispatch_ffn_max_output_size(
-      input_2d.size(0), topk_, parallel_args_.moe_ep_group_->world_size());
+      input_2d.size(0), topk_, params.world_size);
   CHECK_GT(params.max_output_size, 0)
       << "DispatchFFNCombine requires a valid token capacity.";
   params.swiglu_limit = swiglu_limit_;

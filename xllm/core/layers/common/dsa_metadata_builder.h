@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <torch/types.h>
 
+#include <cstdint>
+#include <span>
 #include <vector>
 
 namespace xllm {
@@ -30,6 +32,13 @@ class AttentionMetadata;
 
 class DSAMetadataBuilder {
  public:
+  static void build_cache_info(
+      std::span<const int32_t> layer_ratios,
+      std::span<const int32_t> history_ratios,
+      int32_t block_size,
+      std::vector<std::vector<DSACacheInfo>>& caches_info,
+      std::vector<DSAGroupInfo>& group_infos);
+
   static AttentionMetadata build(
       const ModelParams& params,
       torch::Tensor positions,

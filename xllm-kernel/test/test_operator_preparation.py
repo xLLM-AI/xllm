@@ -87,7 +87,7 @@ for operation in (*GDN_OPERATIONS, *KDA_OPERATIONS):
 for operation in (MATMUL_EIN_SUM_OPERATION, MATMUL_EIN_SUM_OUT_OPERATION):
     name = operation.contract.operation
     assert catalog[name] is operation
-    assert operation.implementations == ('npu.atb.' + name,)
+    assert operation.implementations == ('npu.ascendc.' + name,)
     assert operation.prepared is None
 assert callable(matmul_ein_sum) and callable(matmul_ein_sum_out)
 for name, mutates, aliases in (
@@ -155,10 +155,8 @@ assert not KernelRegistry.get().specs()
     subprocess.run([sys.executable, "-S", "-c", script], cwd=tmp_path, env=env, check=True)
 
 
-@pytest.mark.parametrize(("generation", "solution"), [("a2", "atb"), ("a3", "atb"), ("a5", "aclnn")])
-def test_cache_backend_follows_ascend_generation(
-    monkeypatch: pytest.MonkeyPatch, generation: str, solution: str
-) -> None:
+@pytest.mark.parametrize("generation", ["a2", "a3", "a5"])
+def test_cache_backend_follows_ascend_generation(monkeypatch: pytest.MonkeyPatch, generation: str) -> None:
     module_name = "xllm_kernel.ops.kv_cache.npu"
     monkeypatch.delitem(sys.modules, module_name, raising=False)
     monkeypatch.setattr(Platform, "is_npu", Mock(side_effect=AssertionError("unexpected platform check")))
@@ -166,14 +164,15 @@ def test_cache_backend_follows_ascend_generation(
     monkeypatch.setattr(KernelRegistry, "_instance", KernelRegistry())
     monkeypatch.setattr(xllm_kernel, "_npu_binding", object(), raising=False)
     monkeypatch.setattr(xllm_kernel, "_ascendc_opp", object(), raising=False)
-    atb, a5 = object(), object()
-    prepare_a5 = Mock()
+    cache, a5 = object(), object()
+    prepare, prepare_a5 = Mock(), Mock()
     monkeypatch.setattr(
         torch.ops,
         "xllm_kernel",
         SimpleNamespace(
             prepare_ascendc_reshape_paged_cache_a5=prepare_a5,
-            reshape_paged_cache_atb=SimpleNamespace(default=atb),
+            prepare_reshape_paged_cache=prepare,
+            reshape_paged_cache=SimpleNamespace(default=cache),
             reshape_paged_cache_a5=SimpleNamespace(default=a5),
         ),
     )
@@ -184,12 +183,11 @@ def test_cache_backend_follows_ascend_generation(
         registry = KernelRegistry.get()
         registry.freeze()
         plan = registry.prepare(RESHAPE_PAGED_CACHE_CONTRACT, device="npu", execution_mode="aclgraph")
-        assert plan.spec.solution == solution
-        assert plan.function is (a5 if generation == "a5" else atb)
-        if generation == "a5":
-            prepare_a5.assert_called_once_with()
-        else:
-            prepare_a5.assert_not_called()
+        assert plan.spec.solution == ("aclnn" if generation == "a5" else "ascendc")
+        assert plan.function is (a5 if generation == "a5" else cache)
+        selected, other = (prepare_a5, prepare) if generation == "a5" else (prepare, prepare_a5)
+        selected.assert_called_once_with()
+        other.assert_not_called()
     finally:
         sys.modules.pop(module_name, None)
 
@@ -332,7 +330,7 @@ def test_torch_modules_do_not_import_or_register_npu_on_other_platforms(
         "xllm_kernel.ops.normalization.triton",
         "xllm_kernel.ops.attention.gdn.triton",
         "xllm_kernel.ops.attention.kda.triton",
-        "xllm_kernel.ops.gemm.atb",
+        "xllm_kernel.ops.gemm.ascendc",
         "xllm_kernel.ops.attention.dsa.tilelang",
         "xllm_kernel.ops.kv_cache.decode_metadata",
         "xllm_kernel.ops.kv_cache.tilelang",

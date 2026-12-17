@@ -6,4 +6,4 @@ from pathlib import Path
 import torch
 import torch_npu  # noqa: F401
 
-torch.ops.load_library(str(Path(__file__).with_name("_atb.so")))
+torch.ops.load_library(str(Path(__file__).with_name("_npu.so")))

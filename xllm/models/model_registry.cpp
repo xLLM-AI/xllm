@@ -752,6 +752,10 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
         << "dit_online_quantization=w8a8_dynamic requires Python MiniMax-H3 "
            "on Ascend NPU";
   }
+  if (config.dit_minimax_h3_rainfusion_enabled()) {
+    CHECK(python_npu && minimax_h3)
+        << "RainFusion requires Python MiniMax-H3 on Ascend NPU";
+  }
   const bool ref2va = python_npu && minimax_h3 && task_type == "ref2va";
   MiniMaxH3Ref2VATarget ref2va_target = MiniMaxH3Ref2VATarget::DISABLED;
   if (ref2va) {

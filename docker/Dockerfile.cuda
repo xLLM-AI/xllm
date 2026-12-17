@@ -150,10 +150,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && uv pip install --system --break-system-packages "cmake==${CMAKE_VERSION}"
 
 COPY vcpkg.json /opt/xllm/vcpkg-manifest/vcpkg.json
+COPY cmake/vcpkg/ /opt/xllm/vcpkg-manifest/cmake/vcpkg/
 COPY docker/install_development.sh docker/install_mooncake_dependencies.sh \
     docker/install_etcd_cpp.sh docker/etcd-cpp-api-config.cmake /opt/xllm/docker/
-RUN --mount=type=bind,source=third_party/Mooncake,target=/opt/xllm/third_party/Mooncake,ro \
-    --mount=type=cache,id=xllm-vcpkg-downloads-x64-linux,target=/var/cache/vcpkg \
+COPY third_party/Mooncake/dependencies.sh /opt/xllm/third_party/Mooncake/
+COPY third_party/Mooncake/mooncake-common/etcd/go.mod /opt/xllm/third_party/Mooncake/mooncake-common/etcd/
+RUN --mount=type=cache,id=xllm-vcpkg-downloads-x64-linux,target=/var/cache/vcpkg \
     VCPKG_DOWNLOADS=/var/cache/vcpkg bash /opt/xllm/docker/install_development.sh
 
 FROM development-toolchain AS xllm-development
@@ -223,5 +225,12 @@ RUN --network=none VCPKG_BINARY_SOURCES="clear;files,/opt/xllm/vcpkg-cache,read"
         --x-manifest-root=/opt/xllm/vcpkg-manifest \
         --x-install-root=/tmp/xllm-vcpkg-check --only-binarycaching --no-downloads \
     && rm -rf /tmp/xllm-vcpkg-check "$VCPKG_ROOT/buildtrees" "$VCPKG_ROOT/packages"
+
+ENV XLLM_YLT_CACHE=/opt/xllm/yalantinglibs
+RUN --mount=type=bind,source=third_party/Mooncake/mooncake-common,target=/src/third_party/Mooncake/mooncake-common,ro \
+    --mount=type=bind,source=xllm/core/framework,target=/src/xllm/core/framework,ro \
+    --mount=type=bind,source=docker/install_build_cache.sh,target=/src/docker/install_build_cache.sh,ro \
+    bash /src/docker/install_build_cache.sh
+
 WORKDIR /workspace
 CMD ["/bin/bash"]

@@ -26,6 +26,10 @@ limitations under the License.
 #include "ATen/Tensor.h"
 #include "torch_mlu_ops.h"
 
+namespace xllm::kernel {
+struct MaskedIndexerSelectPagedKVParams;
+}
+
 namespace xllm::kernel::mlu {
 
 // Scale [B,H,V] in place using gathered [N,B,H] LSEs and int32 slots.
@@ -174,26 +178,7 @@ void update_out_and_lse(
     const std::optional<torch::Tensor>& block_cu_seqs = std::nullopt);
 
 void masked_indexer_select_paged_kv(
-    const torch::Tensor& query,
-    const torch::Tensor& k_cache,
-    const torch::Tensor& weights,
-    const torch::Tensor& kv_cache_block_table,
-    const std::optional<torch::Tensor>& cu_seq_q_lens,
-    const std::optional<torch::Tensor>& cu_seq_k_lens,
-    const std::optional<torch::Tensor>& k_context_lens,
-    const std::optional<torch::Tensor>& k_cache_block_table,
-    const bool is_prefill,
-    const int64_t index_topk,
-    const int64_t kv_cache_block_size,
-    const double softmax_scale,
-    const std::optional<torch::Tensor>& q_scale,
-    const std::optional<torch::Tensor>& k_scale_cache,
-    const torch::Tensor& sparse_block_table,
-    const torch::Tensor& sparse_context_lens,
-    bool is_score_float = false,
-    int64_t compress_ratio = 1,
-    const std::optional<torch::Tensor>& kv_cache_block_table_offset =
-        std::nullopt);
+    const MaskedIndexerSelectPagedKVParams& params);
 
 void fused_layernorm(const torch::Tensor& input,
                      torch::Tensor& output,

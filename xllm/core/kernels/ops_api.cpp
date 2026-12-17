@@ -950,27 +950,10 @@ void fused_logits_transform(FusedLogitsTransformParams& params) {
 #endif
 }
 
-void masked_indexer_select_paged_kv(MaskedIndexerSelectPagedKVParams& params) {
+void masked_indexer_select_paged_kv(
+    const MaskedIndexerSelectPagedKVParams& params) {
 #if defined(USE_MLU)
-  mlu::masked_indexer_select_paged_kv(params.query,
-                                      params.k_cache,
-                                      params.weights,
-                                      params.kv_cache_block_table,
-                                      params.cu_seq_q_lens,
-                                      params.cu_seq_k_lens,
-                                      params.k_context_lens,
-                                      params.k_cache_block_table,
-                                      params.is_prefill,
-                                      params.index_topk,
-                                      params.kv_cache_block_size,
-                                      params.softmax_scale,
-                                      params.q_scale,
-                                      params.k_scale_cache,
-                                      params.sparse_block_table,
-                                      params.sparse_context_lens,
-                                      params.is_score_float,
-                                      params.compress_ratio,
-                                      params.kv_cache_block_table_offset);
+  mlu::masked_indexer_select_paged_kv(params);
 #else
   NOT_IMPLEMENTED();
 #endif
@@ -1189,6 +1172,7 @@ std::tuple<torch::Tensor, torch::Tensor> dispatch_ffn_combine(
                                              params.group,
                                              params.max_output_size,
                                              params.swiglu_limit,
+                                             params.world_size,
                                              params.output,
                                              params.expert_token_nums);
 #else

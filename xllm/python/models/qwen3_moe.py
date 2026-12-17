@@ -22,13 +22,14 @@ forward, and adds the three things that differ -- the routing config, the
 sparse block, and the checkpoint layout, which stores one tensor per expert
 rather than one stacked tensor per layer.
 
-Experts are sharded by their intermediate dimension across the MoE
-tensor-parallel group, so every rank sees every expert and holds a slice of
-each. Each rank therefore computes a partial sum and the group reduces once
-per layer, which keeps the routing decision identical on every rank without
-exchanging tokens. That group spans the data-parallel ranks -- the runtime
-sizes it as ``world_size / ep_size`` -- so the block gathers the DP tokens
-before routing and scatters them back after the reduction.
+Experts are split two ways: the expert-parallel group takes a contiguous range
+of whole experts, and within that range the MoE tensor-parallel group takes a
+slice of each expert's intermediate dimension. Either way a rank computes a
+partial sum and the groups reduce once per layer, which keeps the routing
+decision identical on every rank without exchanging tokens. Either MoE group can
+span the data-parallel ranks, so the block gathers the DP tokens before routing
+and scatters them back after the reduction, which leaves every reduced partial
+covering the same rows.
 """
 
 from __future__ import annotations
@@ -95,8 +96,10 @@ class Qwen3MoeConfig(Qwen3Config):
             raise ValueError("moe_intermediate_size must be positive")
         if self.moe_intermediate_size % self.moe_tp_size:
             raise ValueError("moe_intermediate_size must be divisible by moe_tp_size")
-        if self.ep_size != 1:
-            raise NotImplementedError("the Python Qwen3-MoE does not implement expert parallelism")
+        if not 0 <= self.ep_rank < self.ep_size:
+            raise ValueError("ep_rank must be in [0, ep_size)")
+        if self.num_experts % self.ep_size:
+            raise ValueError("num_experts must be divisible by ep_size")
         # The block gathers the data-parallel tokens before routing and scatters
         # them after the reduction, so the MoE group may span the attention's
         # tensor- and data-parallel ranks -- which is how the runtime sizes it,
@@ -124,7 +127,7 @@ class Qwen3MoeConfig(Qwen3Config):
 class Qwen3MoeSparseBlock(nn.Module):
     """One layer's routed experts, in the NPU grouped-matmul layout.
 
-    The router is replicated and each rank holds its slice of every expert, so
+    The router is replicated and each rank holds its own range of experts, so
     the only collective is the reduction of the rank-local partial sums.
     """
 
@@ -142,8 +145,11 @@ class Qwen3MoeSparseBlock(nn.Module):
         self.top_k = cfg.num_experts_per_tok
         self.renormalize = cfg.norm_topk_prob
         self.moe_tp_size = cfg.moe_tp_size
+        self.ep_size = cfg.ep_size
         self.dp_size = cfg.dp_size
         self.dp_rank = cfg.dp_rank
+        self.local_experts = cfg.num_experts // cfg.ep_size
+        self.start_expert_id = cfg.ep_rank * self.local_experts
 
         self.gate = nn.Linear(
             cfg.hidden_size,
@@ -155,7 +161,7 @@ class Qwen3MoeSparseBlock(nn.Module):
         # The grouped matmul reads gate and up fused on the output dimension.
         self.w13 = nn.Parameter(
             torch.empty(
-                cfg.num_experts,
+                self.local_experts,
                 cfg.hidden_size,
                 2 * local_intermediate,
                 dtype=dtype,
@@ -164,7 +170,7 @@ class Qwen3MoeSparseBlock(nn.Module):
         )
         self.w2 = nn.Parameter(
             torch.empty(
-                cfg.num_experts,
+                self.local_experts,
                 local_intermediate,
                 cfg.hidden_size,
                 dtype=dtype,
@@ -180,8 +186,9 @@ class Qwen3MoeSparseBlock(nn.Module):
             self.renormalize,
             "softmax",
         )
-        # Every rank owns a slice of all experts, so the whole expert range is
-        # active here and the reduction below completes the sum.
+        # Routing runs over the whole expert range on every rank; the grouped
+        # matmul drops the routes outside this rank's expert range and the
+        # reduction below completes the sum.
         output = kernels.grouped_moe_bf16(
             hidden,
             topk_weights,
@@ -189,14 +196,14 @@ class Qwen3MoeSparseBlock(nn.Module):
             self.w13,
             self.w2,
             self.num_experts,
-            0,
+            self.start_expert_id,
         )
         return reduce_and_scatter(
             output,
             scatter_state,
             reduce_results=True,
             moe_tp_size=self.moe_tp_size,
-            ep_size=1,
+            ep_size=self.ep_size,
         )
 
     def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
@@ -206,11 +213,12 @@ class Qwen3MoeSparseBlock(nn.Module):
         one tensor per expert. Each is sharded on its intermediate dimension
         and written straight into its slice of the stacked parameter, so the
         48 layers never hold more than one expert's staging copy at a time.
+        Only this rank's expert range is read.
         """
         weights.load_tensor(self.gate.weight, "gate.weight")
         rank, world = context.moe_tp_rank, context.moe_tp_size
-        for expert in range(self.num_experts):
-            prefix = f"experts.{expert}."
+        for local in range(self.local_experts):
+            prefix = f"experts.{self.start_expert_id + local}."
             gate_name, up_name, down_name = (
                 prefix + "gate_proj.weight",
                 prefix + "up_proj.weight",
@@ -219,8 +227,8 @@ class Qwen3MoeSparseBlock(nn.Module):
             gate = weights.shard_value(weights.get_tensor(gate_name), gate_name, 0, rank, world)
             up = weights.shard_value(weights.get_tensor(up_name), up_name, 0, rank, world)
             down = weights.shard_value(weights.get_tensor(down_name), down_name, 1, rank, world)
-            weights.copy(self.w13[expert], torch.cat((gate, up), dim=0).t(), gate_name)
-            weights.copy(self.w2[expert], down.t(), down_name)
+            weights.copy(self.w13[local], torch.cat((gate, up), dim=0).t(), gate_name)
+            weights.copy(self.w2[local], down.t(), down_name)
 
     def process_weights_after_loading(self) -> None:
         """Re-lay the loaded experts in the grouped matmul's internal format.

@@ -21,6 +21,8 @@ limitations under the License.
 #include <dlfcn.h>
 #include <dlpack/dlpack.h>
 #include <glog/logging.h>
+#include <torch_musa/csrc/core/MUSAGraphsC10Utils.h>
+#include <torch_musa/csrc/core/MUSAGuard.h>
 #include <tvm/ffi/extra/c_env_api.h>
 #include <unistd.h>
 

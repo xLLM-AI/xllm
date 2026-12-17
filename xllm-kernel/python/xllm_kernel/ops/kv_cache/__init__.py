@@ -20,7 +20,7 @@ RESHAPE_PAGED_CACHE_OPERATION = Operation(
             module="xllm_kernel.ops.kv_cache.npu",
             platform=PlatformEnum.NPU,
             requires=("torch_npu",),
-            implementations=("npu.atb.reshape_paged_cache", "npu.aclnn.reshape_paged_cache"),
+            implementations=("npu.ascendc.reshape_paged_cache", "npu.aclnn.reshape_paged_cache"),
         ),
     ),
 )
@@ -106,12 +106,15 @@ def reshape_paged_cache(
     """Write token-major [T,H,D] rows at flattened paged slots and return key_cache.
 
     ND caches use [blocks, page_size, H, D]. Slot mapping
-    is a device int32 vector with one entry per source row. Negative slots are
-    padding. Nonnegative slots must be in range and unique within each write.
+    is a contiguous device int32 vector with one entry per source token.
+    Out-of-range slots are ignored. In-range slots must be unique within a write.
     The two caches may coincide for a single MLA stream written as both K and V.
-    ATB supports separate K and V widths, including MLA FRACTAL_NZ caches in
-    [blocks, ceil(D/16), page_size, 16] layout. Ascend950 uses contiguous ND
-    FP16/BF16 and matching K/V shapes. Sources are read only.
+    On A2/A3, FP16, BF16 and INT8 inputs can have different K/V widths and
+    gaps between tokens. Heads and features must be packed. FRACTAL_NZ
+    caches store each 32-byte feature group across the page, for example
+    [blocks, D/16, page_size, 16] for single-head BF16.
+    Ascend950 uses contiguous ND FP16/BF16 with matching K/V shapes.
+    Sources are read only.
     """
     return RESHAPE_PAGED_CACHE_OPERATION.get_prepared().function(slot_mapping, keys, values, key_cache, value_cache)
 

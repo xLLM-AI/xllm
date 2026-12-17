@@ -26,7 +26,13 @@ from xllm.python.attention.backend import LayerCache
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.models import glm5_dspark
-from xllm.python.models.glm5_dspark import Glm5DSparkConfig, Glm5DSparkForCausalLM, Glm5DSparkModel, _apply_rope
+from xllm.python.models.glm5_dspark import (
+    Glm5DSparkAttention,
+    Glm5DSparkConfig,
+    Glm5DSparkForCausalLM,
+    Glm5DSparkModel,
+    _apply_rope,
+)
 
 
 def _config(**overrides: object) -> dict:
@@ -133,7 +139,7 @@ def test_absorbed_mla_matches_expanded_dense_attention(model: Glm5DSparkForCausa
     expanded = attention.kv_b_proj(latent.squeeze(1)).view(3, 2, 6)
     k_nope, values = expanded.split((2, 4), -1)
     keys = torch.cat((k_nope, rope.expand(-1, 2, -1)), -1)
-    scores = torch.einsum("thd,shd->hts", q, keys) * attention.scale
+    scores = torch.einsum("thd,shd->hts", q, keys) * q.shape[-1] ** -0.5
     reference = attention.o_proj(torch.einsum("hts,shv->thv", scores.softmax(-1), values).reshape(3, 8))
 
     class _Backend:
@@ -143,13 +149,13 @@ def test_absorbed_mla_matches_expanded_dense_attention(model: Glm5DSparkForCausa
             query_rope: torch.Tensor,
             key: torch.Tensor,
             key_rope: torch.Tensor,
-            layer: object,
+            layer: Glm5DSparkAttention,
         ) -> torch.Tensor:
             assert query.is_contiguous()
             scores = (
                 torch.einsum("thr,shr->hts", query, key.expand(-1, 2, -1))
                 + torch.einsum("thd,shd->hts", query_rope, key_rope.expand(-1, 2, -1))
-            ) * attention.scale
+            ) * layer.scale
             return torch.einsum("hts,shr->thr", scores.softmax(-1), key.expand(-1, 2, -1))
 
     with forward_context(ForwardContext(_Backend(), torch.device("cpu"), SimpleNamespace(), [])):
@@ -192,8 +198,6 @@ def test_attention_tp_loads_head_shards_and_replicated_latents(model: Glm5DSpark
     tensors = {key: value.detach().clone() for key, value in model.model.layers[0].self_attn.state_dict().items()}
     cfg = Glm5DSparkConfig.from_dict(*split_parallel_config(_config(tp_size=2, tp_rank=1)))
     cfg.validate()
-    from xllm.python.models.glm5_dspark import Glm5DSparkAttention
-
     attention = Glm5DSparkAttention(cfg, 0, torch.device("cpu"))
     attention.load_weights(ScopedWeightLoader([_StateDict(tensors)]), ParallelLoadContext(1, 2))
     torch.testing.assert_close(attention.q_a_proj.weight, tensors["q_a_proj.weight"])

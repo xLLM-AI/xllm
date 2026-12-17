@@ -57,6 +57,7 @@ from xllm.python.model_executor.runners.decode_acl_graph import (  # noqa: E402
 )
 from xllm.python.model_executor.runners.decode_cuda_graph import DecodeCudaGraphRunner  # noqa: E402
 from xllm.python.model_executor.runners.eager import EagerRunner  # noqa: E402
+from xllm.python.models.minimax_m3 import MiniMaxM3Attention, MiniMaxM3Config
 from xllm.python.platform import PlatformEnum  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -96,6 +97,28 @@ class _MlaStubAttentionBackend(StubAttentionBackend):
     @property
     def is_mla(self) -> bool:
         return True
+
+
+def test_minimax_m3_dense_attention_dispatches_to_its_layer_cache() -> None:
+    class _LayerCacheBackend(StubAttentionBackend):
+        def execute(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer: Attention) -> torch.Tensor:
+            key = self._kv_caches[layer.layer_id].key
+            assert key is not None
+            return key
+
+    device = torch.device("cpu")
+    cfg = cast("MiniMaxM3Config", SimpleNamespace(hidden_size=16, rms_norm_eps=1e-6))
+    attention = MiniMaxM3Attention(cfg, tp_size=1, layer_id=1, device=device, sparse_attention=None)
+    caches = [LayerCache(key=torch.tensor([0.0]), value=None), LayerCache(key=torch.tensor([1.0]), value=None)]
+    backend = _LayerCacheBackend()
+    backend.bind_kv_caches(caches)
+    query = torch.empty((1, attention.q_size))
+    key_value = torch.empty((1, attention.kv_size))
+
+    with forward_context(ForwardContext(backend, device, MagicMock(), caches)):
+        result = attention.attn(query, key_value, key_value)
+
+    assert result is caches[1].key
 
 
 def _make_attention_layer(
@@ -157,19 +180,31 @@ def test_record_layer_event_propagates_record_failure() -> None:
 class TestCreateAttentionBackend:
     """Test platform dispatch without executing device-specific backends."""
 
+    @pytest.mark.parametrize(
+        ("model_type", "n_layers", "history_ratios"),
+        [
+            ("deepseek_v4", 2, [128]),
+            ("deepseek_v4_mtp", 1, [4, 128]),
+            ("deepseek_v4_mtp", 1, [128]),
+        ],
+    )
     @patch(
         "xllm.python.model_executor.executor.current_platform.is_npu",
         return_value=True,
     )
-    def test_deepseek_v4_creates_dsa_backend(self, _mock_is_npu: MagicMock) -> None:
+    def test_deepseek_v4_creates_dsa_backend(
+        self, _mock_is_npu: MagicMock, model_type: str, n_layers: int, history_ratios: list[int]
+    ) -> None:
         attn = _make_attention_layer(head_dim=512)
         device = torch.device("cpu")
         module = types.ModuleType("xllm.python.attention.dsa_attention")
         module.DsaAttentionBackend = StubAttentionBackend
         config = {
-            "model_type": "deepseek_v4",
-            "compress_ratios": [1, 4, 128],
-            "num_hidden_layers": 3,
+            "model_type": model_type,
+            "compress_ratios": [128, 128, 4],
+            "num_hidden_layers": n_layers,
+            "cache_history_ratios": history_ratios,
+            "block_size": 128,
             "sliding_window": 128,
             "index_topk": 512,
             "index_n_heads": 64,
@@ -181,8 +216,10 @@ class TestCreateAttentionBackend:
 
         assert isinstance(backend, StubAttentionBackend)
         assert backend.init_kwargs["device"] is device
-        assert backend.init_kwargs["n_layers"] == 3
-        assert backend.init_kwargs["compress_ratios"] == [1, 4, 128]
+        assert backend.init_kwargs["n_layers"] == n_layers
+        assert backend.init_kwargs["compress_ratios"] == [128] * n_layers
+        assert backend.init_kwargs["history_ratios"] == history_ratios
+        assert backend.init_kwargs["block_size"] == 128
 
     @patch(
         "xllm.python.model_executor.executor.current_platform.is_npu",
@@ -273,7 +310,7 @@ class TestCreateAttentionBackend:
         ):
             backend = _create_attention_backend(
                 attn,
-                torch.device("npu"),
+                torch.device("cpu"),
                 torch.bfloat16,
                 *split_parallel_config(
                     {
@@ -310,7 +347,7 @@ class TestCreateAttentionBackend:
         ):
             _create_attention_backend(
                 attn,
-                torch.device("npu"),
+                torch.device("cpu"),
                 torch.bfloat16,
                 *split_parallel_config(
                     {
@@ -341,7 +378,7 @@ class TestCreateAttentionBackend:
         ):
             _create_attention_backend(
                 attn,
-                torch.device("npu"),
+                torch.device("cpu"),
                 torch.bfloat16,
                 *split_parallel_config(
                     {

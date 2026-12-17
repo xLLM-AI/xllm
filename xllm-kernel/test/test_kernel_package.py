@@ -437,7 +437,7 @@ def test_npu_extension_uses_configured_toolkit(
         monkeypatch.setenv("NPU_HOME_PATH", str(host_root))
     if toolkit_env in {"vendor", "both"}:
         monkeypatch.setenv("ASCEND_HOME_PATH", str(vendor_root))
-    monkeypatch.setenv("ATB_HOME_PATH", str(tmp_path / "atb"))
+    monkeypatch.delenv("ATB_HOME_PATH", raising=False)
     original_find_spec = importlib.util.find_spec
 
     def _find_spec(name: str, package: str | None = None) -> Any:
@@ -452,7 +452,8 @@ def test_npu_extension_uses_configured_toolkit(
     (extension,) = captured["ext_modules"]
     expected_root = vendor_root if toolkit_env == "vendor" else host_root
     other_root = host_root if toolkit_env == "vendor" else vendor_root
-    assert extension.name == "xllm_kernel._atb"
+    assert extension.name == "xllm_kernel._npu"
+    assert "atb" not in extension.libraries
     assert str(expected_root / "include") in extension.include_dirs
     assert str(expected_root / "lib64") in extension.library_dirs
     assert str(other_root / "include") not in extension.include_dirs

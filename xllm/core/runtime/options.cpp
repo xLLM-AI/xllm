@@ -85,6 +85,10 @@ void Options::validate_startup() const {
 }
 
 void Options::validate(std::string_view model_type) const {
+  if (model_type == kDeepseekV41DSparkModelType) {
+    CHECK(ModelConfig::is_python_model_impl(model_impl()))
+        << "DeepSeek-V4.1 DSpark requires the Python model implementation.";
+  }
   CHECK(!ModelConfig::is_python_model_impl(model_impl()) ||
         !enable_attn_dp_weight_sharding() || is_glm5_2_family(model_type))
       << "--enable_attn_dp_weight_sharding only supports Python GLM MLA models";

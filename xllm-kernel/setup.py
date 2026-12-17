@@ -18,40 +18,10 @@ if (npu_spec := find_spec("torch_npu")) is not None:
 
     npu_root = Path(npu_spec.origin).parent
     ascend_root = Path(os.environ.get("NPU_HOME_PATH") or os.environ["ASCEND_HOME_PATH"])
-    atb_root = Path(os.environ["ATB_HOME_PATH"])
     ascendc_opp = Path("xllm_kernel/ascendc_opp")
     compiler_launcher = f"-DCMAKE_CXX_COMPILER_LAUNCHER={shutil.which('ccache') or ''}"
 
     class NpuBuildExtension(BuildExtension):
-        def build_extensions(self) -> None:
-            from torch import _C
-
-            build = Path(self.build_temp).resolve() / "glog"
-            prefix = build / "install"
-            subprocess.run(
-                [
-                    "cmake",
-                    "-S",
-                    str(Path(__file__).resolve().parent / "cmake" / "glog"),
-                    "-B",
-                    str(build),
-                    f"-DCMAKE_INSTALL_PREFIX={prefix}",
-                    compiler_launcher,
-                    f"-DCMAKE_CXX_FLAGS=-D_GLIBCXX_USE_CXX11_ABI={int(_C._GLIBCXX_USE_CXX11_ABI)}",
-                ],
-                check=True,
-            )
-            jobs = os.environ.get("MAX_JOBS") or os.environ.get("OPS_CPU_NUMBER") or "8"
-            subprocess.run(["cmake", "--build", str(build), "--target", "install", "--parallel", jobs], check=True)
-            for extension in self.extensions:
-                extension.include_dirs.insert(0, str(prefix / "include"))
-                # Keep Torch headers from replacing glog's LOG/CHECK macros.
-                extension.define_macros.extend([("GLOG_STATIC_DEFINE", "1"), ("C10_USE_GLOG", "1")])
-                extension.extra_objects.append(str(prefix / "lib" / "libglog.a"))
-                # Keep the binding's logging state separate from an embedding host.
-                extension.extra_link_args.append("-Wl,--exclude-libs,libglog.a")
-            super().build_extensions()
-
         def run(self) -> None:
             super().run()
 
@@ -134,10 +104,8 @@ if (npu_spec := find_spec("torch_npu")) is not None:
 
     extensions.append(
         CppExtension(
-            "xllm_kernel._atb",
+            "xllm_kernel._npu",
             sources=[
-                "csrc/atb/matmul_ein_sum.cpp",
-                "csrc/atb/reshape_paged_cache.cpp",
                 "csrc/npu/collectives.cpp",
                 "csrc/npu/cp_context.cpp",
                 "csrc/npu/decode_graph_metadata.cpp",
@@ -148,6 +116,7 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                 "csrc/npu/inplace_partial_rotary_mul.cpp",
                 "csrc/npu/laser_attention_binding.cpp",
                 "csrc/npu/lightning_indexer.cpp",
+                "csrc/npu/matmul_ein_sum.cpp",
                 "csrc/npu/mla_preprocess_v2.cpp",
                 "csrc/npu/mega_gdn.cpp",
                 "csrc/npu/mega_moe.cpp",
@@ -168,10 +137,9 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                 str(npu_root / "include"),
                 str(npu_root / "include" / "third_party" / "op-plugin"),
                 str(ascend_root / "include"),
-                str(atb_root / "include"),
             ],
-            library_dirs=[str(npu_root / "lib"), str(ascend_root / "lib64"), str(atb_root / "lib")],
-            libraries=["torch_npu", "atb", "hccl", "hcomm", "opapi_nn", "dl"],
+            library_dirs=[str(npu_root / "lib"), str(ascend_root / "lib64")],
+            libraries=["torch_npu", "hccl", "hcomm", "opapi_nn", "dl"],
             extra_compile_args=["-O2", "-fvisibility=hidden", "-fvisibility-inlines-hidden"],
         )
     )

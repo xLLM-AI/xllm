@@ -18,6 +18,7 @@ limitations under the License.
 #include <tuple>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/platform/model_stream_registry.h"
 #include "kernels/ops_api.h"
 
 namespace xllm {
@@ -522,8 +523,7 @@ torch::Tensor DeepseekV2AttentionImpl::forward_normal_tp(
                           index_cache,
                           attn_metadata,
                           is_prefill_or_chunked_prefill,
-                          kv_cache.get_indexer_cache_scale(),
-                          std::nullopt);
+                          kv_cache.get_indexer_cache_scale());
     }
     auto [block_tables, context_lens] = std::move(selected);
     topk_state.emplace(block_tables, context_lens);

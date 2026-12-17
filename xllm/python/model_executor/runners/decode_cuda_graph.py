@@ -131,7 +131,6 @@ class DecodeCudaGraphRunner(BaseRunner):
         device = self.device
         if self._stream is None:
             self._stream = torch.cuda.Stream(device=device)
-        self._stream.wait_stream(torch.cuda.current_stream())
         page_size = self.attention_backend.page_size
         for query_width in sorted({1, self.num_decode_tokens_per_req}, reverse=True):
             pages = (query_width + page_size - 1) // page_size
@@ -160,6 +159,7 @@ class DecodeCudaGraphRunner(BaseRunner):
                     is_padding=torch.zeros(batch_size, dtype=torch.bool, device=device),
                 )
                 entry = self._allocate_entry(input_ids, metadata)
+                self._stream.wait_stream(torch.cuda.current_stream(device))
                 with torch.cuda.stream(self._stream):
                     self._fill_entry(entry, input_ids, positions, metadata)
                     self.attention_backend.prepare(entry.static_metadata, graph_mode=True)

@@ -40,13 +40,13 @@ inline const char* minimax_h3_ref2va_topology_reject_reason(
     return "dit_minimax_h3_vae_decoder_partition requires Python MiniMax-H3 "
            "Ref2VA on 16 Ascend A3 ranks with TP2, SP8 and VAE16";
   }
+  if (target == MiniMaxH3Ref2VATarget::DISABLED) {
+    return nullptr;
+  }
   if (config.dit_minimax_h3_rainfusion_enabled() && !b2 &&
       (!a3 || ranks != 16)) {
     return "RainFusion requires Python MiniMax-H3 Ref2VA on 4 or 8 Ascend "
            "910B2 ranks or 16 Ascend A3 ranks";
-  }
-  if (target == MiniMaxH3Ref2VATarget::DISABLED) {
-    return nullptr;
   }
   const bool tp2 = parallel.tp_size() == 2 && parallel.sp_size() == ranks / 2;
   const bool valid_a3 = a3 && tp2 && (ranks == 4 || ranks == 8 || ranks == 16);

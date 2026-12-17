@@ -22,8 +22,10 @@ limitations under the License.
 #include <cstdint>
 #include <vector>
 
+#include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
 #include "framework/model/model_params.h"
 #include "layers/common/attention_metadata.h"
+#include "layers/common/dsa_metadata_builder.h"
 #include "layers/mlu/deepseek_v4/dsa_empty_dp_input.h"
 
 namespace xllm {
@@ -33,8 +35,7 @@ namespace {
 ModelParams make_params(BatchForwardType forward_type,
                         const std::vector<int32_t>& q_cu_lens,
                         const std::vector<int32_t>& kv_cu_lens) {
-  ModelParams params_owner;
-  ModelParams& params = params_owner;
+  ModelParams params;
   params.meta.batch_forward_type = forward_type;
   params.meta.num_sequences = static_cast<int32_t>(q_cu_lens.size()) - 1;
   params.meta.actual_num_sequences = params.meta.num_sequences;
@@ -56,7 +57,7 @@ ModelParams make_params(BatchForwardType forward_type,
       q_cu_lens.back(), torch::TensorOptions().dtype(torch::kInt32));
   params.attention.device.block_tables =
       torch::empty({0, 0}, torch::TensorOptions().dtype(torch::kInt32));
-  return params.clone();
+  return params;
 }
 
 std::vector<int64_t> tensor_vec(const torch::Tensor& tensor) {
@@ -69,7 +70,7 @@ std::vector<int64_t> tensor_vec(const torch::Tensor& tensor) {
   return values;
 }
 
-AttentionMetadata build_metadata(ModelParams params,
+AttentionMetadata build_metadata(const ModelParams& params,
                                  const torch::Tensor& positions,
                                  int64_t window_size = 0) {
   return DSAMetadataBuilderMlu::build(params, positions, {}, {}, window_size);
@@ -280,6 +281,25 @@ TEST(DSAMetadataBuilderMluTest, RejectsMissingSwaLiveBlock) {
                                             group_infos,
                                             /*window_size=*/4),
                "SWA live window has an invalid absolute block");
+}
+
+TEST(DSAMetadataBuilderMluTest, ProAttentionReadsC128AfterC4) {
+  const std::vector<int32_t> ratios = {128, 128, 4};
+  std::vector<std::vector<DSACacheInfo>> caches;
+  std::vector<DSAGroupInfo> groups;
+  DSAMetadataBuilder::build_cache_info(
+      ratios, deepseek_v4_history_ratios(ratios), 128, caches, groups);
+  ModelParams params = make_params(BatchForwardType::DECODE, {0, 1}, {0, 128});
+  params.multi_block_tables = {torch::full({1, 1}, 10, torch::kInt32),
+                               torch::full({1, 1}, 41, torch::kInt32),
+                               torch::full({1, 1}, 3, torch::kInt32)};
+
+  const auto metadata = DSAMetadataBuilderMlu::build(
+      params, torch::tensor({127}, torch::kInt32), caches, groups, 128);
+  const auto& dsa = *metadata.dsa_metadata;
+  EXPECT_EQ(dsa.c128_attn_metadata.block_table_for_attn.item<int32_t>(), 3);
+  EXPECT_EQ(dsa.slot_mappings[0][0].item<int32_t>(), 3 * 128);
+  EXPECT_EQ(dsa.slot_mappings[2][0].item<int32_t>(), 41 * 128 + 31);
 }
 
 TEST(DSAMetadataBuilderMluTest, BuildsC128AttentionMetadata) {

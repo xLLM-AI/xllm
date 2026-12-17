@@ -94,7 +94,7 @@ std::optional<ForwardOutput> DFlash2WorkerImpl::run_draft_and_verify(
       this->broadcast_spec_tokens(selector_noise);
     }
 
-    query_input.return_selected_hidden = true;
+    query_input.lm_head_output = LmHeadOutput::LOGITS_AND_HIDDEN;
     const ForwardOutput draft_output =
         run_draft_forward(
             query_input, draft_forward_input, prepare_stream_.get())

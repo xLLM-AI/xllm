@@ -57,6 +57,7 @@ struct DeepseekV4GraphMetadataState : ModelGraphMetadataState {
     // MLU-only canonical seq lengths
     torch::Tensor q_cu_seq_lens;
     torch::Tensor kv_cu_seq_lens;
+    torch::Tensor q_seq_lens_;
     torch::Tensor kv_seq_lens;
     torch::Tensor index_c4_seq_lens;
     // C128 attention
@@ -123,7 +124,7 @@ class DeepseekV4ModelImpl final
       layers_.emplace_back(layer::DeepseekV4DecoderLayer(context, layer_id));
     }
 
-    build_dsa_cache_info(model_args);
+    build_dsa_cache_info(context);
 
     for (int32_t layer_id = 0; layer_id < model_args.n_layers(); ++layer_id) {
       layers_[static_cast<size_t>(layer_id)]->set_cache_mapping(

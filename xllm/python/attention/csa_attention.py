@@ -133,8 +133,10 @@ class DsaAttentionBackend(AttentionBackend):
         device: torch.device,
         dtype: torch.dtype,
         max_swa_kv_len: int | None = None,
+        block_size: int = 128,
+        history_ratios: list[int] | None = None,
     ) -> None:
-        self.caches_info, self.group_infos = build_cache_specs(compress_ratios, sliding_window, n_layers)
+        self.caches_info, self.group_infos = build_cache_specs(compress_ratios, block_size, n_layers, history_ratios)
         self._cache_mappings: list[tuple[int, _CompressedAttentionCacheMapping]] = [
             _CompressedAttentionCacheMapping.from_layer_caches(caches) for caches in self.caches_info
         ]
@@ -169,8 +171,9 @@ class DsaAttentionBackend(AttentionBackend):
             if group.cache_type == DSA_CACHE_TOKEN:
                 tokens_per_block = group.ratio * group.block_size
                 columns = max((max_model_len + tokens_per_block - 1) // tokens_per_block, 1)
-            # Raw tables feed the host metadata builder, which reads individual block IDs.
-            tables.append(torch.zeros((batch_size, columns), dtype=torch.int32, device="cpu"))
+            # Only native CSA2 consumes the grouped tables directly on device.
+            device = self.device if getattr(self, "uses_full_kv_graph_tables", False) else "cpu"
+            tables.append(torch.zeros((batch_size, columns), dtype=torch.int32, device=device))
         return tuple(tables)
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
@@ -248,8 +251,10 @@ class DsaAttentionBackend(AttentionBackend):
         metadata: AttentionMetadata,
     ) -> DsaMetadata:
         q_cu_seq_lens = getattr(metadata, "graph_q_cu_seq_lens_host_values", None) or metadata.q_cu_seq_lens_host_values
-        # MTP draft layers consume only a prefix of the target cache managers.
-        multi_block_tables = metadata.multi_block_tables[: len(self.group_infos)]
+        multi_block_tables = metadata.multi_block_tables
+        if len(self.group_infos) == 1:
+            # SWA-only layers never consume compressed tables.
+            multi_block_tables = multi_block_tables[:1]
         max_seq_len = int(getattr(metadata, "max_seq_len", 0))
         kv_seq_lens_host = getattr(metadata, "kv_seq_lens_host", None)
         if kv_seq_lens_host is not None and kv_seq_lens_host.numel() > 0:
@@ -554,7 +559,7 @@ class DsaAttentionBackend(AttentionBackend):
             if compressed_metadata.swa_workspace is None:
                 src_lens = compressed_metadata.seq_lens_q_host
                 dst_lens = src_lens if cp_ctx is None else cp_ctx.local_kv_seq_lens
-                block_size = self.sliding_window
+                block_size = self.page_size
                 block_counts = [(length + block_size - 1) // block_size for length in dst_lens]
                 table_cols = max(
                     max(block_counts, default=0), ori_block_table.size(1) if ori_block_table is not None else 0
@@ -666,7 +671,7 @@ class DsaAttentionBackend(AttentionBackend):
     def page_size(self) -> int:
         if self._kv_caches and self._kv_caches[0].swa is not None and self._kv_caches[0].swa.dim() > 1:
             return self._kv_caches[0].swa.size(1)
-        return self.sliding_window
+        return self.group_infos[0].block_size
 
     # -- internals ----------------------------------------------------------
 

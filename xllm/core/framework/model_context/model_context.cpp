@@ -17,7 +17,11 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <algorithm>
+#include <span>
+
 #include "core/framework/config/speculative_config.h"
+#include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
 #include "core/platform/model_stream_registry.h"
 #include "platform/platform.h"
 namespace xllm {
@@ -44,6 +48,13 @@ ModelContext::ModelContext(const ParallelArgs& input_parallel_args,
       tensor_options_(tensor_options),
       stream_registry_(
           std::make_shared<ModelStreamRegistry>(tensor_options.device())) {
+  if (uses_deepseek_v4_cache_layout(model_args.model_type())) {
+    const auto& ratios = model_args.compress_ratios();
+    const size_t count =
+        std::min(ratios.size(), static_cast<size_t>(model_args.n_layers()));
+    cache_history_ratios_ =
+        deepseek_v4_history_ratios(std::span(ratios).first(count));
+  }
   derive_optimization_config();
 }
 

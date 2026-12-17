@@ -15,7 +15,7 @@ limitations under the License.
 
 #include <acl/acl.h>
 #include <aclnnop/aclnn_apply_top_k_top_p.h>
-#include <glog/logging.h>
+#include <c10/util/Logging.h>
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 
 #include <array>
@@ -27,6 +27,11 @@ limitations under the License.
 namespace xllm::kernel::npu {
 
 namespace {
+
+void check_acl_status(int32_t status, const char* operation) {
+  CHECK(status == ACL_SUCCESS)
+      << "top_k_top_p: " << operation << " failed with status " << status;
+}
 
 class AclWorkspaceCache final {
  public:
@@ -50,17 +55,15 @@ class AclWorkspaceCache final {
     }
 
     if (workspace.addr_ != nullptr) {
-      CHECK_EQ(aclrtSynchronizeStream(stream), ACL_SUCCESS)
-          << "top_k_top_p: failed to synchronize stream before "
-             "workspace resize";
-      CHECK_EQ(aclrtFree(workspace.addr_), ACL_SUCCESS)
-          << "top_k_top_p: failed to free resized workspace";
+      check_acl_status(aclrtSynchronizeStream(stream),
+                       "stream synchronization before workspace resize");
+      check_acl_status(aclrtFree(workspace.addr_), "workspace release");
     }
 
-    CHECK_EQ(aclrtMalloc(
-                 &workspace.addr_, workspace_size, ACL_MEM_MALLOC_HUGE_FIRST),
-             ACL_SUCCESS)
-        << "top_k_top_p: failed to allocate workspace";
+    check_acl_status(
+        aclrtMalloc(
+            &workspace.addr_, workspace_size, ACL_MEM_MALLOC_HUGE_FIRST),
+        "workspace allocation");
     workspace.size_ = workspace_size;
     return workspace.addr_;
   }
@@ -96,9 +99,9 @@ void top_k_top_p(torch::Tensor& logits,
   for (const torch::Tensor* input :
        std::array<const torch::Tensor*, 3>{&logits, &top_k, &top_p_threshold}) {
     CHECK(input->defined());
-    CHECK_GT(input->numel(), 0);
+    CHECK(input->numel() > 0);
     CHECK(input->device().is_privateuseone());
-    CHECK_EQ(input->device(), logits.device());
+    CHECK(input->device() == logits.device());
   }
   const torch::DeviceGuard guard(logits.device());
   int32_t device_id = logits.device().index();
@@ -114,18 +117,17 @@ void top_k_top_p(torch::Tensor& logits,
 
   uint64_t workspace_size = 0;
   aclOpExecutor* executor = nullptr;
-  CHECK_EQ(aclnnApplyTopKTopPGetWorkspaceSize(logits_ids,
-                                              top_p_threshold_ids,
-                                              top_k_ids,
-                                              logits_ids,
-                                              &workspace_size,
-                                              &executor),
-           ACL_SUCCESS)
-      << "top_k_top_p: failed to get workspace size";
+  check_acl_status(aclnnApplyTopKTopPGetWorkspaceSize(logits_ids,
+                                                      top_p_threshold_ids,
+                                                      top_k_ids,
+                                                      logits_ids,
+                                                      &workspace_size,
+                                                      &executor),
+                   "aclnnApplyTopKTopPGetWorkspaceSize");
   void* workspace_addr = workspace_cache().get(stream, workspace_size);
-  CHECK_EQ(aclnnApplyTopKTopP(workspace_addr, workspace_size, executor, stream),
-           ACL_SUCCESS)
-      << "top_k_top_p: failed to apply top k top p";
+  check_acl_status(
+      aclnnApplyTopKTopP(workspace_addr, workspace_size, executor, stream),
+      "aclnnApplyTopKTopP");
   aclDestroyTensor(logits_ids);
   aclDestroyTensor(top_k_ids);
   aclDestroyTensor(top_p_threshold_ids);

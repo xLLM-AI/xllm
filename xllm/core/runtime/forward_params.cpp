@@ -165,7 +165,7 @@ void copy_forward_request_metadata(const ForwardInput& source,
                                    ForwardInput& target) {
   target.transfer_kv_infos = source.transfer_kv_infos;
   target.skip_sampling_for_logits_only = source.skip_sampling_for_logits_only;
-  target.return_selected_hidden = source.return_selected_hidden;
+  target.lm_head_output = source.lm_head_output;
   target.sample_sequence_ids = source.sample_sequence_ids;
   target.sample_prior_output_rows = source.sample_prior_output_rows;
   target.json_object_states = source.json_object_states;
