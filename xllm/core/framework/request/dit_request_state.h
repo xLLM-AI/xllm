@@ -32,7 +32,7 @@ namespace proto {
 class DiTGenerationParams;
 }  // namespace proto
 
-using DiTOutputFunc = std::function<bool(const DiTRequestOutput& output)>;
+using DiTOutputFunc = DiTOutputCallback;
 
 class Call;
 
@@ -151,6 +151,7 @@ struct DiTInputParams {
 
 struct DiTRequestState {
  public:
+  double generation_ms = 0;
   DiTRequestState(DiTInputParams input_params,
                   DiTGenerationParams generation_params,
                   DiTOutputFunc output_func,

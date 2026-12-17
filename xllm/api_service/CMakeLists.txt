@@ -61,7 +61,6 @@ cc_library(
     image_generation_service_impl.h
     video_generation_service_impl.h
     video_jobs.h
-    video_prompt_processor.h
     rerank_service_impl.h
     qwen3_rerank_service_impl.h
     non_stream_call.h

@@ -271,6 +271,9 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `dit_debug_print` | `bool` | `false` | 是否打印 DiT 模型 debug 信息。 |
 | `dit_generation_image_area_max` | `int64` | `0` | 图像生成请求允许的最大图像面积（宽 * 高）；`0` 表示不限制。 |
 | `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 任务类型：`fl2va` 或 `ref2va`。 |
+| `dit_video_max_jobs` | `int32` | `64` | 每个服务实例中执行和保留的视频任务总数上限。 |
+| `dit_video_results_mib` | `int32` | `1024` | 每个实例保留 MP4 的内存预算（MiB）。 |
+| `dit_video_ttl_s` | `int32` | `3600` | 已结束视频任务的保留时间（秒）。 |
 | `dit_video_encoder_device` | `string` | `""` | 在服务端口启用 MiniMax-H3 原始提示词接口 `/v1/videos`。指定 `cpu` 或独立编码设备，留空关闭。 |
 | `dit_online_quantization` | `string` | `"none"` | DiT 在线量化模式。`none` 关闭在线量化。`w8a8_dynamic` 加载原始浮点权重，对 DiT 主块中的注意力和 FFN 投影使用 W8A8，投影输出为 BF16。可用于昇腾 NPU 上的 Python MiniMax-H3 T2VA（`dit_h3_task_type=fl2va`，纯文本请求）和昇腾 A3 上的 Ref2VA（`dit_h3_task_type=ref2va`），需满足相应的并行配置要求。 |
 | `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | 使用 TileLang 在 Python 组图路径启用 MiniMax-H3 RainFusion。T2VA（`fl2va` 不传首尾帧）沿用 Ascend A2 或 A3 上 FL2VA 的 4 卡或 8 卡并行配置。Ref2VA 支持 910B2 TP2/SP2/VAE4、TP2/SP4/VAE8、TP4/SP2/VAE8、TP8/SP1/VAE8 或 A3 TP2/SP8/VAE16。符合条件的 50 步请求在从 0 开始计数的 `[8, 36)` 步使用稀疏注意力。带首尾帧的 FL2VA 请求、其他步数或不支持的 token 布局使用稠密注意力。 |

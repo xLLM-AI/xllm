@@ -37,6 +37,9 @@ class DiTMaster : public Master {
  public:
   explicit DiTMaster(const Options& options);
   ~DiTMaster();
+  const VideoPromptPolicy& video_prompt_policy() const {
+    return video_prompt_.value();
+  }
 
   const ModelArgs* model_args() const override {
     return dit_engine_ != nullptr ? &dit_engine_->model_args() : nullptr;
@@ -59,6 +62,7 @@ class DiTMaster : public Master {
   void generate();
 
  private:
+  std::optional<VideoPromptPolicy> video_prompt_;
   DiTRequestValidator request_validator_ = nullptr;
   std::unique_ptr<DiTEngine> dit_engine_;
   // Scheduler must be destroyed before the engine it references.

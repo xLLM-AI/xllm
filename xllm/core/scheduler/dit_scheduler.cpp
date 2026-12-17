@@ -126,7 +126,11 @@ void DiTAsyncResponseProcessor::process_completed_request(
       request->log_statistic(end_2_end_latency_seconds);
     }
 
-    request->state().output_func()(request->generate_output());
+    Timer output_timer;
+    auto output = request->generate_output();
+    output.output_ms = output_timer.elapsed_seconds() * 1000;
+    output.generation_ms = request->state().generation_ms;
+    request->state().output_func()(std::move(output));
   });
 }
 
@@ -188,7 +192,12 @@ void DiTDynamicBatchScheduler::step(const absl::Duration& timeout) {
     return;
   }
 
+  Timer generation_timer;
   auto output = engine_->step(batches);
+  const double generation_ms = generation_timer.elapsed_seconds() * 1000;
+  for (const auto& request : running_requests_) {
+    request->state().generation_ms = generation_ms;
+  }
 
   // process request output in batch
   process_batch_output();
