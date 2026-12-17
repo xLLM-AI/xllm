@@ -23,6 +23,9 @@ from torch.nn import functional as F
 _WEIGHT_TRANSFER_BATCH_BYTES = 256 * 1024**2
 
 
+AsyncExchange = Callable[[torch.Tensor, bool], Callable[[], torch.Tensor]]
+
+
 class StateDictShard(Protocol):
     def get_tensor(self, name: str) -> torch.Tensor: ...
     def keys(self) -> list[str]: ...
@@ -43,6 +46,7 @@ class SequenceParallel:
     size: int
     gather: Callable[[torch.Tensor], torch.Tensor]
     exchange: Callable[[torch.Tensor, bool], torch.Tensor]
+    async_exchange: AsyncExchange | None = None
 
 
 class ParallelLinear(nn.Module):

@@ -226,7 +226,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       });
     }
   }
-  if (minimax_h3 && group_size(sp) > 1 &&
+  if ((minimax_h3 || wan_i2v) && group_size(sp) > 1 &&
       config.dit_sp_communication_overlap()) {
     pipeline_args["sp_exchange_async"] =
         py::cpp_function([sp](const torch::Tensor& input, bool scatter_heads) {

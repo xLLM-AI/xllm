@@ -101,7 +101,7 @@ loader；张量分布复用并行线性层和 collective。复用 mixin 前，�
 | --- | --- |
 | `tp_size`、`sp_size`、`cfg_size` | [`DiTMapping`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/parallel_state/dit_mapping.cpp) 检查 `TP × SP × CFG × DP = world_size`；CFG 为 1 或 2。当前 DiT 结果收集假设 DP = 1，且模型必须实际使用相应组。Wan 使用 `CFGParallelMixin`；Qwen-Image 有自己的 CFG 分支。 |
 | `vae_size`、`text_encoder_tp_size` | 在同一个 world 上建立子组，不额外乘入 world size；组大小须整除 world size。所选 VAE/编码器还必须实际使用该组。H3 不执行文本编码器。 |
-| `dit_sp_communication_overlap` | 作用于模型/attention 调用处，不是新的调度模式。H3 用它控制 SP 通信；启用 overlap 不会合并独立的 Q/K/V collective。 |
+| `dit_sp_communication_overlap` | 当 `--model_impl=python` 且 `sp_size > 1` 时，MiniMax-H3 和 [Wan2.1 I2V](/zh/cookbook/diffusion_models/wan/wan2_1/) 默认启用 SP 通信与计算重叠。对于 Wan，该优化仅适用于视频自注意力。启动服务时设置 `--dit_sp_communication_overlap=false` 可切换为同步 SP 通信。 |
 | `dit_laser_attention_enabled` | 由 Wan 和 H3 的 NPU attention 读取。Wan 在稀疏分支之后，对 Q/K 等长路径选择 Laser。H3 FL2VA 对有效长度至少为 2,048、head dimension 不超过 128 的输入选择 Laser，并先排除 SP padding。[Laser wrapper](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/kernels/npu/xllm_ops/laser_attention.cpp) 接受 BNSD 张量，保留 BF16/FP16 输入 dtype，并 padding 序列和 head 维度。 |
 | `dit_sparse_attention_*` | 接入 Wan 稀疏 attention 路径，不是 H3 或表中其他 transformer 的通用开关。 |
 | `dit_enable_vae_tiling` | 由 Qwen-Image Edit Plus pipeline 读取；不控制 H3 专用 tiling，且与 `vae_size` 含义不同。 |
