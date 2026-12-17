@@ -82,9 +82,9 @@ def _check_wan_rainfusion(_: int) -> None:
     from xllm_kernel.ops.attention.rainfusion import WAN_RAINFUSION_OPERATION
     from xllm_kernel.runtime import prepare_operation
 
-    from xllm.python import configure_dit_laser_ops
+    from xllm.python import configure_dit_rainfusion_ops
 
-    configure_dit_laser_ops(rainfusion=True)
+    configure_dit_rainfusion_ops()
     kernel = prepare_operation(
         WAN_RAINFUSION_OPERATION.contract.operation, "npu", "eager", WAN_RAINFUSION_OPERATION.implementations[0]
     )

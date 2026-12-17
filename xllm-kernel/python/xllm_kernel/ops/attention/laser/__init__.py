@@ -4,11 +4,10 @@
 from __future__ import annotations
 
 import os
-from importlib.util import find_spec
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from xllm_kernel.catalog import BackendModule, Operation
+from xllm_kernel.ops.attention import configure_mindiesd_ops
 from xllm_kernel.platform import PlatformEnum
 from xllm_kernel.registry import OpContract
 
@@ -35,21 +34,12 @@ OPERATION = Operation(
 OPERATIONS = (OPERATION,)
 
 
-def configure_npu_laser_ops(*, rainfusion: bool = False) -> None:
+def configure_npu_laser_ops() -> None:
     selection = os.environ.get("XLLM_KERNEL_OVERRIDE_LASER_ATTENTION")
-    if not rainfusion and selection and selection not in ("mindiesd", "npu.mindiesd.laser_attention"):
+    if selection and selection not in ("mindiesd", "npu.mindiesd.laser_attention"):
         return
 
-    mindiesd_import = find_spec("mindiesd")
-    if mindiesd_import is None or mindiesd_import.origin is None:
-        if selection or rainfusion:
-            raise ModuleNotFoundError("The selected DiT attention implementation requires mindiesd")
-        return
-
-    vendors = Path(mindiesd_import.origin).resolve().parent / "ops" / "vendors"
-    paths = [str(vendors / name) for name in ("customize_transformer", "aie_ascendc", "customize")]
-    paths.extend(filter(None, os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)))
-    os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(dict.fromkeys(paths))
+    configure_mindiesd_ops(required=bool(selection))
 
 
 def laser_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scale: float) -> torch.Tensor:

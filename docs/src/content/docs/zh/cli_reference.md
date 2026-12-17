@@ -275,8 +275,8 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE 用于计算维度的 image size。 |
 | `dit_sparse_attention_enabled` | `bool` | `false` | 是否为 WAN 启用 block-wise sparse attention / RainFusion。 |
 | `dit_minimax_h3_video_vae_fp16` | `bool` | `false` | 在 NPU 上为 Python MiniMax-H3 视频 VAE 启用 FP16 autocast。要求 `dit_minimax_h3_vae_decoder_partition=false`。权重和音频 VAE 精度沿用 FP32。 |
-| `dit_sparse_attention_sparsity` | `double` | `0.5` | sparse attention 稀疏度，取值 `[0.0, 1.0)`；`0.0` 表示 dense attention，`0.5` 表示丢弃 50% 的 block。 |
-| `dit_sparse_attention_pool_size` | `int64` | `128` | block-wise mask 生成时 sparse attention 的 pooling 窗口大小。 |
+| `dit_sparse_attention_sparsity` | `double` | `0.5` | 目标稀疏率表示要丢弃的块占总块数的比例，取值范围为 `[0.0, 1.0)`。`0.0` 表示使用稠密注意力。MindIE-SD 的首帧保护可能使实际稀疏率低于目标值。 |
+| `dit_sparse_attention_pool_size` | `int64` | `128` | 生成分块掩码时使用的池化窗口大小。Python Wan 要求设为 `128`。 |
 | `dit_sparse_attention_sparse_start_step` | `int64` | `0` | 开始使用 sparse attention 的 step 索引；此前的 step 使用 dense attention。 |
-| `dit_sparse_attention_version` | `string` | `"rain_fusion"` | sparse attention 版本：`rain_fusion`（frame-pairing + `aclnnRainFusionAttention`）或 `sparse_attention`（block-decompose + `aclnnBlockSparseAttention`）。 |
-| `dit_sparse_attention_mask_refresh_steps` | `int64` | `1` | 每 N 个 diffusion step 重新计算一次 block sparse mask；`1` 表示每步都算，值越大 mask 复用越久。 |
+| `dit_sparse_attention_version` | `string` | `"rain_fusion"` | 在 Python Wan 中，`rain_fusion` 对应 MindIE-SD 的 `rf_v2`，`sparse_attention` 对应 `rf_v3`。在原生 Wan 中，前者使用帧配对和 `aclnnRainFusionAttention`，后者使用分块分解和 `aclnnBlockSparseAttention`。 |
+| `dit_sparse_attention_mask_refresh_steps` | `int64` | `1` | 每 N 个扩散步重新计算一次分块稀疏掩码。Python Wan 要求设为 `1`。 |

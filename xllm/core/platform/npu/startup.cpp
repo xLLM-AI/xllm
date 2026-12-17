@@ -739,8 +739,10 @@ bool initialize_npu_startup(std::optional<int32_t> device_index) {
       ModelConfig::is_python_model_impl(model_config.model_impl()) &&
       (dit_config.dit_laser_attention_enabled() || rainfusion)) {
     try {
-      py::module_::import(/*name=*/"xllm.python")
-          .attr(/*key=*/"configure_dit_laser_ops")(rainfusion);
+      // RainFusion requires the same MindIE-SD paths even with Ascend-C Laser.
+      const char* configure_ops = rainfusion ? "configure_dit_rainfusion_ops"
+                                             : "configure_dit_laser_ops";
+      py::module_::import(/*name=*/"xllm.python").attr(configure_ops)();
     } catch (const py::error_already_set& error) {
       LOG(ERROR) << error.what();
       return false;
