@@ -28,9 +28,11 @@ limitations under the License.
 
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <msgpack.hpp>
 #include <thread>
+#include <utility>
 
 #include "core/framework/multimodal/content_hash.h"
 #include "core/kv_cache/transfer/lmcache/lmcache_client.h"
@@ -119,6 +121,17 @@ char* map_pool(const Service& service) {
 
 using Request = mooncake::TransferRequest;
 
+class DeregisterDigests final {
+ public:
+  mooncake::TransferEngine* engine = nullptr;
+
+  void operator()(XXH3Key* keys) const {
+    CHECK_EQ(engine->unregisterLocalMemory(keys, false), 0)
+        << "Cannot free registered LMCache key digests";
+    std::free(keys);
+  }
+};
+
 bool run_batch(mooncake::TransferEngine& engine,
                const std::vector<Request>& requests) {
   const auto batch = engine.allocateBatchID(requests.size());
@@ -197,6 +210,11 @@ bool Object::fits(uint64_t pool_size) const {
   }
   return bytes == static_cast<uint64_t>(size);
 }
+
+struct TransferChannel::DigestBuffer {
+  std::unique_ptr<XXH3Key[], DeregisterDigests> keys;
+  size_t capacity = 0;
+};
 
 TransferChannel::TransferChannel(const KVStoreConnectionConfig& options)
     : protocol_(options.protocol), devices_(options.rdma_devices) {}
@@ -295,6 +313,32 @@ bool TransferChannel::connect(const Service& service,
   return size_ > 0;
 }
 
+TransferChannel::DigestBuffer TransferChannel::acquire_digests(size_t count) {
+  DigestBuffer buffer;
+  {
+    std::lock_guard lock(digest_mutex_);
+    if (!free_digests_.empty()) {
+      buffer = std::move(free_digests_.back());
+      free_digests_.pop_back();
+    }
+  }
+  if (buffer.capacity >= count) {
+    return buffer;
+  }
+
+  // TE changes the fork policy of the registered pages. Keep the digests
+  // on whole pages, separate from other allocations in the process.
+  const size_t page = getpagesize();
+  const size_t bytes = (count * sizeof(XXH3Key) + page - 1) / page * page;
+  auto* keys = static_cast<XXH3Key*>(std::aligned_alloc(page, bytes));
+  if (!keys || engine_->registerLocalMemory(
+                   keys, bytes, mooncake::kWildcardLocation, false, false)) {
+    std::free(keys);
+    return {};
+  }
+  return {{keys, DeregisterDigests{engine_.get()}}, bytes / sizeof(XXH3Key)};
+}
+
 bool TransferChannel::transfer(std::span<const Object> objects, bool write) {
   if (objects.empty()) {
     return true;
@@ -303,7 +347,25 @@ bool TransferChannel::transfer(std::span<const Object> objects, bool write) {
   for (const auto& object : objects) {
     count += object.entries.size();
   }
-  std::vector<XXH3Key> digests(count);
+  // Each in-flight Get or Put owns its digests until DMA and validation end.
+  std::vector<XXH3Key> shm_digests;
+  DigestBuffer registered;
+  if (mapped_) {
+    shm_digests.resize(count);
+  } else {
+    registered = acquire_digests(count);
+    if (!registered.keys) {
+      LOG(ERROR) << "LMCache TE could not register the key digests";
+      return false;
+    }
+  }
+  ScopeGuard recycle([&] {
+    if (registered.keys) {
+      std::lock_guard lock(digest_mutex_);
+      free_digests_.push_back(std::move(registered));
+    }
+  });
+  auto* digests = mapped_ ? shm_digests.data() : registered.keys.get();
   size_t index = 0;
   std::vector<Request> requests;
   // One descriptor per discontiguous Host segment, plus the xLLM key
@@ -351,23 +413,8 @@ bool TransferChannel::transfer(std::span<const Object> objects, bool write) {
       }
     }
   }
-  if (!mapped_) {
-    if (engine_->registerLocalMemory(digests.data(),
-                                     digests.size() * sizeof(XXH3Key),
-                                     mooncake::kWildcardLocation,
-                                     false,
-                                     false)) {
-      LOG(ERROR) << "LMCache TE could not register the key digests";
-      return false;
-    }
-    const bool ok = run_batch(*engine_, requests);
-    if (engine_->unregisterLocalMemory(digests.data(), false)) {
-      LOG(ERROR) << "LMCache TE could not unregister the key digests";
-      return false;
-    }
-    if (!ok) {
-      return false;
-    }
+  if (!mapped_ && !run_batch(*engine_, requests)) {
+    return false;
   }
   if (!write) {
     index = 0;

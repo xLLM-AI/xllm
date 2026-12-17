@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -50,9 +51,14 @@ class TransferChannel final {
   const std::string& protocol() const { return protocol_; }
 
  private:
+  struct DigestBuffer;
+  DigestBuffer acquire_digests(size_t count);
+
   std::string protocol_;
   std::string devices_;
   std::unique_ptr<mooncake::TransferEngine> engine_;
+  std::mutex digest_mutex_;
+  std::vector<DigestBuffer> free_digests_;
   std::vector<void*> registered_;
   uint64_t segment_ = UINT64_MAX;
   uint64_t base_ = 0;
