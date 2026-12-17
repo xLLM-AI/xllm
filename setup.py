@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 from setuptools import Command, Extension, find_namespace_packages, find_packages, setup
@@ -50,7 +51,6 @@ from scripts.build_support.utils import (
     get_cmake_dir,
     get_cpu_arch,
     get_device_type,
-    get_python_version,
     get_torch_cmake_prefix_path,
     get_torch_version,
     get_version,
@@ -234,21 +234,22 @@ def _stage_mooncake_runtime_binaries(cmake_dir: str, extdir: str) -> None:
     must carry its soname for deployment on images without liburing installed.
     The binaries' ``$ORIGIN`` rpath resolves these copies beside them.
     """
-    uring_library = _get_cmake_library(cmake_dir, "URING_LIB")
+    uring_library = _get_cmake_library(cmake_dir, "MOONCAKE_LIBURING_LIBRARY")
     resolved_uring_library = os.path.realpath(uring_library)
     if not os.path.basename(resolved_uring_library).startswith("liburing.so.2"):
         raise RuntimeError(
             f"Mooncake requires liburing.so.2, but CMake resolved an incompatible library: {uring_library}"
         )
 
-    libraries = {
-        "libasio.so": os.path.join(cmake_dir, "mooncake-common", "libasio.so"),
-        "liburing.so.2": resolved_uring_library,
-    }
+    with open(os.path.join(cmake_dir, "mooncake_runtime_libraries.txt"), encoding="utf-8") as runtime_file:
+        libraries = dict(line.rstrip("\n").split("\t") for line in runtime_file if line.strip())
+    libraries["liburing.so.2"] = resolved_uring_library
     for soname, source in libraries.items():
         if not os.path.isfile(source):
             raise RuntimeError(f"Mooncake runtime library was not found: {source}")
-        shutil.copy2(source, os.path.join(extdir, soname))
+        destination = os.path.join(extdir, soname)
+        if os.path.realpath(source) != os.path.realpath(destination):
+            shutil.copy2(source, destination)
         logger.info(f"Staged Mooncake runtime library {soname} into extdir")
 
 
@@ -404,7 +405,6 @@ class ExtBuild(build_ext):
                 "-DUSE_MUSA=ON",
                 f"-DTORCH_CUDA_ARCH_LIST={torch_cuda_architectures}",
                 "-DCMAKE_CUDA_ARCHITECTURES=90",
-                "-DBUILD_TESTING=OFF",
             ]
             set_musa_envs()
         elif self.device == "cuda":
@@ -507,8 +507,6 @@ class ExtBuild(build_ext):
 
     def _configure_cmake(self, cmake_cmd: str, cmake_args: list[str], env: dict[str, str]) -> list[str]:
         cmake_dir = get_cmake_dir()
-        if self.build_test_targets and self.device == "musa":
-            raise ValueError("Unit-test targets are not supported for the musa backend.")
         testing_option = f"-DBUILD_TESTING={'ON' if self.build_test_targets else 'OFF'}"
         subprocess.check_call([cmake_cmd, self.base_dir] + cmake_args + [testing_option], cwd=cmake_dir, env=env)
         with open(os.path.join(cmake_dir, "mooncake_ha_runtime_libraries.txt"), encoding="utf-8") as runtime_file:
@@ -708,21 +706,14 @@ class BuildDistWheel(bdist_wheel):
         logger.info("🔨 build project...")
         self.run_command("build")
 
-        if self.arch == "arm":
-            ext_path = get_base_dir() + f"/build/lib.linux-aarch64-cpython-{get_python_version()}/"
-        else:
-            ext_path = get_base_dir() + f"/build/lib.linux-x86_64-cpython-{get_python_version()}/"
-        if len(ext_path) == 0:
-            logger.error("❌ Build wheel failed, not found path.")
-            exit(1)
-        tmp_path = os.path.join(ext_path, "xllm")
-        for root, dirs, files in os.walk(tmp_path):
-            if root == tmp_path and "opp" in dirs:
+        package_dir = Path(build_ext_cmd.build_lib) / "xllm"
+        for root, dirs, files in os.walk(package_dir):
+            if Path(root) == package_dir and "opp" in dirs:
                 dirs.remove("opp")
             for item in files:
-                path = os.path.join(root, item)
-                if "_test" in item and os.path.isfile(path):
-                    os.remove(path)
+                path = Path(root) / item
+                if ("_test" in item or path.match("libnative_library_*_fixture.so")) and path.is_file():
+                    path.unlink()
         self.skip_build = True
         InstallWheel._building_wheel = True
         try:

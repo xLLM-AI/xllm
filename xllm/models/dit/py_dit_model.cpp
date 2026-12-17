@@ -135,6 +135,9 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
   }
 #endif
   if (minimax_h3) {
+    pipeline_args["rainfusion_enabled"] =
+        config.dit_minimax_h3_rainfusion_enabled();
+    pipeline_args["rainfusion_wide"] = config.dit_minimax_h3_rainfusion_wide();
     pipeline_args["task_type"] = config.dit_h3_task_type();
     pipeline_args["tp_broadcast"] =
         py::cpp_function([tp](const torch::Tensor& input, int32_t root_rank) {
@@ -204,8 +207,6 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
 #endif
   }
   if (minimax_h3 && config.dit_h3_task_type() == "ref2va") {
-    pipeline_args["rainfusion_enabled"] =
-        config.dit_minimax_h3_rainfusion_enabled();
     if (config.dit_minimax_h3_vae_decoder_partition()) {
       CHECK_EQ(group_rank(tp), group_rank(vae) % 2)
           << "MiniMax-H3 video VAE decoder partition requires each TP2 pair to "

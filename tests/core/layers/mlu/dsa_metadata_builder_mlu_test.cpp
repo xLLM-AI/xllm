@@ -33,8 +33,7 @@ namespace {
 ModelParams make_params(BatchForwardType forward_type,
                         const std::vector<int32_t>& q_cu_lens,
                         const std::vector<int32_t>& kv_cu_lens) {
-  ModelParams params_owner;
-  ModelParams& params = params_owner;
+  ModelParams params;
   params.meta.batch_forward_type = forward_type;
   params.meta.num_sequences = static_cast<int32_t>(q_cu_lens.size()) - 1;
   params.meta.actual_num_sequences = params.meta.num_sequences;
@@ -56,7 +55,7 @@ ModelParams make_params(BatchForwardType forward_type,
       q_cu_lens.back(), torch::TensorOptions().dtype(torch::kInt32));
   params.attention.device.block_tables =
       torch::empty({0, 0}, torch::TensorOptions().dtype(torch::kInt32));
-  return params.clone();
+  return params;
 }
 
 std::vector<int64_t> tensor_vec(const torch::Tensor& tensor) {
@@ -69,7 +68,7 @@ std::vector<int64_t> tensor_vec(const torch::Tensor& tensor) {
   return values;
 }
 
-AttentionMetadata build_metadata(ModelParams params,
+AttentionMetadata build_metadata(const ModelParams& params,
                                  const torch::Tensor& positions,
                                  int64_t window_size = 0) {
   return DSAMetadataBuilderMlu::build(params, positions, {}, {}, window_size);

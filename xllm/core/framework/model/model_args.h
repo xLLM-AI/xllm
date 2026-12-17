@@ -337,6 +337,8 @@ class DeepseekV41Args final {
  public:
   REFLECT_PROPERTIES(DeepseekV41Args);
 
+  PROPERTY(bool, enable_swa_bounded_replay) = false;
+
   PROPERTY(std::vector<int32_t>, kv_source_layer_ids);
   PROPERTY(std::vector<int32_t>, index_source_layer_ids);
   PROPERTY(int32_t, candidate_source_layer_id) = -1;
@@ -790,6 +792,7 @@ struct ModelArgs {
   FORWARD_PROPERTY(std::string, scale_fmt, deepseek_v4_args);
 
   PROPERTY(DeepseekV41Args, deepseek_v41_args);
+  FORWARD_PROPERTY(bool, enable_swa_bounded_replay, deepseek_v41_args);
 
   FORWARD_PROPERTY(std::vector<int32_t>,
                    kv_source_layer_ids,

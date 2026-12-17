@@ -122,6 +122,8 @@ TEST_F(GlmCachePartitionTest, HybridPartitionsMatchStorageAndStateGrowth) {
       CacheLayoutOptions layout_options;
       layout_options.block_size = 8;
       layout_options.num_speculative_tokens = 2;
+      layout_options.linear_ssm_checkpoint_stride =
+          capacity.linear_ssm_checkpoint_stride();
       layout_options.kpool_layout = compressed_kpool
                                         ? KPoolCacheLayout::COMPRESSED_WITH_TAIL
                                         : KPoolCacheLayout::PACKED;

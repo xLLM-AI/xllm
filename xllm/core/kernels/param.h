@@ -983,9 +983,6 @@ struct MaskedIndexerSelectPagedKVParams {
   // Attention weights tensor. Dtype must be bfloat16 or float32. Must be
   // contiguous.
   torch::Tensor weights;
-  // Key cache block table. Shape: [batch_num, k_cache_max_blkn]. Type: int32.
-  // Must be contiguous.
-  std::optional<torch::Tensor> k_cache_block_table;
   // Cumulative sequence lengths for queries. Type: int32. Must be contiguous.
   // Required in prefill mode, not used in decode mode.
   std::optional<torch::Tensor> cu_seq_q_lens;
@@ -997,11 +994,6 @@ struct MaskedIndexerSelectPagedKVParams {
   // KV cache block table. Shape: [batch_num, kv_cache_max_blkn]. Type: int32.
   // Must be contiguous.
   torch::Tensor kv_cache_block_table;
-  // Whether this is prefill phase (true) or decode phase (false).
-  // Affects query shape and whether cu_seq_q_lens is used.
-  bool is_prefill;
-  // Number of top-k indices to select. Must be >= 0.
-  int64_t index_topk;
   // KV cache block size.
   int64_t kv_cache_block_size;
   // Softmax scaling factor for attention computation.
@@ -1027,9 +1019,7 @@ struct MaskedIndexerSelectPagedKVParams {
   // New sparse block table output tensor. Shape: [batch_num] (prefill) or
   // [batch_num] (decode). Type: int32. Must be contiguous.
   torch::Tensor sparse_context_lens;
-  bool is_score_float = false;
   int64_t compress_ratio = 1;
-  std::optional<torch::Tensor> kv_cache_block_table_offset = std::nullopt;
 };
 
 struct GatherSplitParams {
@@ -1431,6 +1421,7 @@ struct DispatchFFNCombineParams {
   std::string group;
   int64_t max_output_size = 0;
   double swiglu_limit = 0.0;
+  int64_t world_size = 0;
   // Optional preallocated outputs. If absent, wrapper allocates them.
   std::optional<torch::Tensor> output = std::nullopt;
   std::optional<torch::Tensor> expert_token_nums = std::nullopt;

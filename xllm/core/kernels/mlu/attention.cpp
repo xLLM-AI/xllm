@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "core/kernels/param.h"
 #include "mlu_ops_api.h"
 
 namespace xllm::kernel::mlu {
@@ -168,7 +169,7 @@ void batch_decode(const torch::Tensor& query,
       compute_dtype,
       max_seq_len,
       /*window_left=*/sliding_window - 1,
-      /*window_right=*/0,
+      /*window_right=*/-1,
       scale,
       return_lse,
       kv_cache_quant_bit_size,
@@ -189,46 +190,32 @@ void update_out_and_lse(torch::Tensor& out,
 }
 
 void masked_indexer_select_paged_kv(
-    const torch::Tensor& query,
-    const torch::Tensor& k_cache,
-    const torch::Tensor& weights,
-    const torch::Tensor& kv_cache_block_table,
-    const std::optional<torch::Tensor>& cu_seq_q_lens,
-    const std::optional<torch::Tensor>& cu_seq_k_lens,
-    const std::optional<torch::Tensor>& k_context_lens,
-    const std::optional<torch::Tensor>& k_cache_block_table,
-    const bool is_prefill,
-    const int64_t index_topk,
-    const int64_t kv_cache_block_size,
-    const double softmax_scale,
-    const std::optional<torch::Tensor>& q_scale,
-    const std::optional<torch::Tensor>& k_scale_cache,
-    const torch::Tensor& sparse_block_table,
-    const torch::Tensor& sparse_context_lens,
-    bool is_score_float,
-    int64_t compress_ratio,
-    const std::optional<torch::Tensor>& kv_cache_block_table_offset) {
-  // add one redundant dimension for future extension
-  torch::Tensor weights_extended = weights.unsqueeze(-1);
-  tmo::torch_api::masked_indexer_select_paged_kv(query,
-                                                 k_cache,
-                                                 weights_extended,
-                                                 kv_cache_block_table,
-                                                 cu_seq_q_lens,
-                                                 cu_seq_k_lens,
-                                                 k_context_lens,
-                                                 k_cache_block_table,
-                                                 is_prefill,
-                                                 index_topk,
-                                                 kv_cache_block_size,
-                                                 softmax_scale,
-                                                 q_scale,
-                                                 k_scale_cache,
-                                                 sparse_block_table,
-                                                 sparse_context_lens,
-                                                 is_score_float,
-                                                 compress_ratio,
-                                                 kv_cache_block_table_offset);
+    const MaskedIndexerSelectPagedKVParams& params) {
+  const bool is_prefill = params.query.dim() == 3;
+  auto weights = params.weights.unsqueeze(/*dim=*/-1);
+  if (weights.scalar_type() == torch::kFloat16) {
+    weights = weights.to(/*dtype=*/torch::kFloat32);
+  }
+  tmo::torch_api::masked_indexer_select_paged_kv(
+      params.query,
+      params.k_cache,
+      weights,
+      params.kv_cache_block_table,
+      params.cu_seq_q_lens,
+      params.cu_seq_k_lens,
+      params.k_context_lens,
+      is_prefill ? std::nullopt : std::optional(params.kv_cache_block_table),
+      is_prefill,
+      /*index_topk=*/params.sparse_block_table.size(/*dim=*/-1),
+      params.kv_cache_block_size,
+      params.softmax_scale,
+      params.q_scale,
+      params.k_scale_cache,
+      params.sparse_block_table,
+      params.sparse_context_lens,
+      /*is_score_float=*/false,
+      params.compress_ratio,
+      /*kv_cache_block_table_offset=*/std::nullopt);
 }
 
 }  // namespace xllm::kernel::mlu

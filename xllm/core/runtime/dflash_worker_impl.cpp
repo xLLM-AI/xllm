@@ -87,8 +87,8 @@ bool DFlashWorkerImpl::prepare_draft_metadata(ForwardInput& query_input) {
   auto& meta = params.meta;
   params.attn_metadata.reset();
   params.clear_linear_attention_state();
-  params.attention.host.is_causal =
-      draft_impl_->context_.get_model_args().attention_args().causal();
+  const auto& draft_args = draft_impl_->context_.get_model_args();
+  params.attention.host.is_causal = draft_args.attention_args().causal();
   const int32_t num_decode_tokens_per_req =
       draft_impl_->context_.num_decode_tokens_per_req();
   scale_decode_parallel_token_counts(params, num_decode_tokens_per_req);
@@ -96,11 +96,19 @@ bool DFlashWorkerImpl::prepare_draft_metadata(ForwardInput& query_input) {
       !params.multi_block_tables.empty() ||
       (meta.num_sequences == 0 && !draft_impl_->kv_caches().empty() &&
        draft_impl_->kv_caches().front().get_swa_cache().defined());
-  meta.q_max_seq_len = grouped_kv ? 1 : num_decode_tokens_per_req;
-  if (grouped_kv) {
+  // A window-only draft reads one committed SWA table per request.
+  // Compressed groups instead require one table per query token.
+  const auto& ratios = draft_args.compress_ratios();
+  if (grouped_kv &&
+      (ratios.empty() ||
+       std::any_of(ratios.begin(), ratios.end(), [](int32_t ratio) {
+         return ratio != 0;
+       }))) {
+    meta.q_max_seq_len = 1;
     meta.actual_num_sequences *= num_decode_tokens_per_req;
     return false;
   }
+  meta.q_max_seq_len = num_decode_tokens_per_req;
   if (!ModelConfig::is_python_model_impl(options_.model_impl())) {
     return false;
   }
@@ -240,6 +248,9 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
         << "DFlash prefill hidden/position count mismatch.";
     const auto& params = target_forward_input.input_params;
     torch::Tensor context_cache_slots = params.attention.device.new_cache_slots;
+    std::vector<int64_t> tail_indices;
+    const auto& replay_starts = params.meta.swa_replay.decoder_starts;
+    const bool write_tail = !replay_starts.empty();
     if (!params.multi_block_tables.empty()) {
       const auto& lengths = params.attention.host;
       const auto& swa_blocks = params.multi_block_tables.front();
@@ -255,6 +266,10 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
       const int32_t block_size = options_.block_size();
       std::vector<int32_t> grouped_swa_slots;
       grouped_swa_slots.reserve(positions.size());
+      int64_t offset = 0;
+      if (write_tail) {
+        CHECK_EQ(replay_starts.size(), static_cast<size_t>(num_reqs));
+      }
       for (int32_t req_id = 0; req_id < num_reqs; ++req_id) {
         const int32_t q_len = query_lengths[req_id];
         const int32_t kv_len = lengths.kv_seq_lens[req_id];
@@ -262,11 +277,19 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
             << "grouped prefill kv length must cover the query";
         const Slice<int32_t> block_table(block_ids + req_id * table_stride,
                                          table_stride);
-        for (int32_t pos = kv_len - q_len; pos < kv_len; ++pos) {
+        // Only the replay suffix has decoder states to project into draft KV.
+        const int32_t start = kv_len - q_len;
+        const int32_t first =
+            write_tail ? std::max(start, replay_starts[req_id]) : start;
+        for (int32_t pos = first; pos < kv_len; ++pos) {
+          if (write_tail) {
+            tail_indices.emplace_back(offset + pos - start);
+          }
           grouped_swa_slots.emplace_back(
               util::compute_slot_mapping</*Ring=*/true>(
                   block_table, pos, block_size));
         }
+        offset += q_len;
       }
       c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
       context_cache_slots =
@@ -274,7 +297,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
     }
     CHECK(context_cache_slots.defined())
         << "DFlash prefill requires context cache slots.";
-    CHECK_EQ(static_cast<size_t>(context_cache_slots.numel()), positions.size())
+    CHECK_EQ(static_cast<size_t>(context_cache_slots.numel()),
+             write_tail ? tail_indices.size() : positions.size())
         << "DFlash prefill hidden/cache slot count mismatch.";
 
     AUTO_COUNTER(speculative_execution_latency_seconds_draft);
@@ -285,10 +309,18 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
           positions_host.to(target_forward_input.positions.options(),
                             /*non_blocking=*/true);
     }
-    write_context_kv(target_forward_input,
-                     embeddings,
-                     positions_device,
-                     context_cache_slots);
+    if (!write_tail || tail_indices.size() == positions.size()) {
+      write_context_kv(target_forward_input,
+                       embeddings,
+                       positions_device,
+                       context_cache_slots);
+    } else if (!tail_indices.empty()) {
+      const auto indices = async_h2d_tensor(tail_indices, device_.unwrap());
+      write_context_kv(target_forward_input,
+                       embeddings.index_select(0, indices),
+                       positions_device.index_select(0, indices),
+                       context_cache_slots);
+    }
   }
 
   if (input.sampling_params.num_sample_seqs() > 0) {
@@ -370,35 +402,36 @@ std::pair<torch::Tensor, torch::Tensor> DFlashWorkerImpl::run_decode_draft(
 ForwardOutput DFlashWorkerImpl::run_target_forward(
     const torch::Tensor& draft_token_ids,
     ForwardInput& validate_input,
-    ForwardInput& target_forward_input) {
+    ForwardInput& target_forward_input,
+    bool prepare_on_compute_stream) {
   Timer target_timer;
   CHECK(
       compute_stream_->wait_event(validate_input.runtime.metadata_ready_event))
       << "failed to wait DFlash metadata ready event";
   prepare_verify_token_ids(validate_input, draft_token_ids);
-  validate_input.runtime.metadata_ready_event =
-      compute_stream_->record_event_or_sync();
+  // A resident verification batch can refresh graph inputs on the caller's
+  // stream.
+  Stream* target_prepare_stream = prepare_stream_.get();
+  if (prepare_on_compute_stream) {
+    validate_input.runtime.metadata_ready_event.reset();
+    target_prepare_stream = nullptr;
+  } else {
+    validate_input.runtime.metadata_ready_event =
+        compute_stream_->record_event_or_sync();
+  }
 
   auto target_output = DraftModelSpecWorkerImpl::run_target_forward(
-      validate_input, target_forward_input, prepare_stream_.get());
+      validate_input, target_forward_input, target_prepare_stream);
   COUNTER_ADD(speculative_execution_latency_seconds_target,
               target_timer.elapsed_seconds());
 
   return target_output;
 }
 
-std::optional<ForwardOutput> DFlashWorkerImpl::finalize_verify(
-    const ForwardInput& input,
-    ForwardOutput target_output,
-    SampleOutput val_output) {
-  maybe_broadcast_spec_tokens(val_output.next_tokens,
-                              input.sampling_params.sampling_mode());
-  val_output.next_tokens =
-      to_cpu_contiguous(val_output.next_tokens, /*dtype=*/torch::kInt64);
-  const auto& accepted_tokens = val_output.next_tokens;
-  const auto& embeddings = target_output.sample_output.embeddings;
-  const auto& embedding = input.input_params.embedding;
-
+void DFlashWorkerImpl::commit_accepted_tokens(const ForwardInput& input,
+                                              const torch::Tensor& embeddings,
+                                              torch::Tensor& accepted_tokens) {
+  accepted_tokens = to_cpu_contiguous(accepted_tokens, /*dtype=*/torch::kInt64);
   const DecodeBatchContext batch_ctx = make_decode_batch_context(input);
   const int32_t block_size = options_.block_size();
   const int32_t token_width = accepted_tokens.size(/*dim=*/1);
@@ -456,9 +489,28 @@ std::optional<ForwardOutput> DFlashWorkerImpl::finalize_verify(
     write_context_kv(
         input, context_hidden, positions_device, new_cache_slots_device);
   }
+}
+
+std::optional<ForwardOutput> DFlashWorkerImpl::finalize_verify(
+    const ForwardInput& input,
+    ForwardOutput target_output,
+    SampleOutput val_output) {
+  maybe_broadcast_spec_tokens(val_output.next_tokens,
+                              input.sampling_params.sampling_mode());
+  commit_accepted_tokens(
+      input, target_output.sample_output.embeddings, val_output.next_tokens);
+  return finish_verify(input, std::move(target_output), std::move(val_output));
+}
+
+std::optional<ForwardOutput> DFlashWorkerImpl::finish_verify(
+    const ForwardInput& input,
+    ForwardOutput target_output,
+    SampleOutput val_output) {
+  const auto& embeddings = target_output.sample_output.embeddings;
+  const auto& embedding = input.input_params.embedding;
   embedding_cache_->write_target_context(embedding.embedding_ids,
                                          embedding.request_ids,
-                                         accepted_tokens,
+                                         val_output.next_tokens,
                                          embeddings);
 
   return finalize_step_output(std::move(target_output),
@@ -560,7 +612,8 @@ void DFlashWorkerImpl::write_context_kv(
     const ForwardInput& input,
     const torch::Tensor& context_hidden,
     const torch::Tensor& positions_device,
-    const torch::Tensor& new_cache_slots_device) {
+    const torch::Tensor& new_cache_slots_device,
+    bool wait_for_write) {
   CHECK_EQ(context_hidden.dim(), 2) << "DFlash context hidden must be 2D.";
   CHECK_EQ(context_hidden.size(1), expected_context_hidden_size_)
       << "DFlash context hidden size must be hidden_size * "
@@ -612,7 +665,9 @@ void DFlashWorkerImpl::write_context_kv(
   // host prep as soon as this step's host call returns, while this scatter may
   // still be in flight. Sync so the next step's draft query reads a fully
   // written context-KV cache instead of a partially scattered one.
-  compute_stream_->synchronize();
+  if (wait_for_write) {
+    compute_stream_->synchronize();
+  }
 
 #if defined(USE_NPU)
   // Wait for the draft KV push (if any) so the source draft cache is not
