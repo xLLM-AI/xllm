@@ -8,6 +8,7 @@ cc_library(
     speech_model.h
     models.h
     dit/dit_model_policy.h
+    dit/video_prompt_processor.h
     dit/minimax_h3_ref2va_topology.h
     dit/utils/lanczos_resample.h
     dit/py_dit_model.h

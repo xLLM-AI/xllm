@@ -38,7 +38,9 @@ namespace xllm {
 namespace {
 thread_local ShortUUID short_uuid;
 
-constexpr int64_t kMaxH3FrameAlignment = 16;
+// H3's causal VAE decodes 5 initial frames plus whole 17-frame clips.
+constexpr int64_t kH3InitialFrames = 5;
+constexpr int64_t kH3ClipLength = 17;
 
 std::string generate_request_id(const std::string& prefix) {
   return prefix + InstanceName::name()->get_name_hash() + "-" +
@@ -223,12 +225,44 @@ const char* minimax_h3_generation_reject_reason(
       generation_params.video_fps <= 0.0) {
     return "MiniMax-H3 fps must be finite and positive";
   }
-  const double frames = static_cast<double>(generation_params.num_frames);
-  const double duration = frames / generation_params.video_fps;
-  const double max_aligned_duration =
-      (frames + kMaxH3FrameAlignment) / generation_params.video_fps;
-  if (duration < 5.0 || max_aligned_duration > 15.0) {
+  if (generation_params.use_seconds) {
+    if (generation_params.video_fps != 24.0 || generation_params.seconds < 4 ||
+        generation_params.seconds > 15) {
+      return "Python MiniMax-H3 seconds requires 4 to 15 seconds at 24 fps";
+    }
+  }
+  const int64_t frames = generation_params.num_frames;
+  const int64_t padding =
+      (kH3InitialFrames + kH3ClipLength - frames % kH3ClipLength) %
+      kH3ClipLength;
+  if (!generation_params.use_seconds &&
+      (frames / generation_params.video_fps < 5.0 ||
+       (frames + padding) / generation_params.video_fps > 15.0)) {
     return "MiniMax-H3 duration must be between 5 and 15 seconds";
+  }
+  // The driver publishes raw RGB24 and stereo audio before MP4 muxing.
+  const auto& execution = ExecutionConfig::get_instance();
+  if (execution.enable_shm()) {
+    const uint64_t delivered = generation_params.use_seconds
+                                   ? generation_params.seconds * 24
+                                   : frames + padding;
+    // The VAE and patch projection round the canvas up to 32-pixel tiles.
+    const auto aligned = [](uint64_t pixels) {
+      return (pixels + 31) / 32 * 32;
+    };
+    const uint64_t area =
+        aligned(generation_params.width) * aligned(generation_params.height);
+    const uint64_t capacity = execution.output_shm_size() << 20;
+    const uint64_t audio_and_header =
+        2 * sizeof(float) *
+            static_cast<uint64_t>(
+                std::ceil(delivered * 32000.0 / generation_params.video_fps)) +
+        4096;
+    if (capacity <= audio_and_header ||
+        area > (capacity - audio_and_header) / (3 * delivered)) {
+      return "MiniMax-H3 raw video exceeds output_shm_size; increase it or "
+             "disable SHM";
+    }
   }
   return nullptr;
 }
@@ -258,11 +292,15 @@ const char* minimax_h3_media_reject_reason(const DiTMediaSources& media_sources,
   size_t image_count = 0;
   size_t video_count = 0;
   size_t audio_count = 0;
-  size_t video_audio_count = 0;
   const auto& sources = media_sources.entries();
-  for (size_t index = 0; index < sources.size(); ++index) {
+  const size_t source_count = sources.size();
+  for (size_t index = 0; index < source_count; ++index) {
     const MediaNamedTensor& source = sources[index];
-    if (source.name == "image") {
+    if (source.name == "image" || source.name == "last_image") {
+      if (source.name == "last_image" &&
+          (is_ref2va || index + 1 != source_count)) {
+        return "MiniMax-H3 last_image must be the final FL2VA keyframe";
+      }
       if (source.modality != "image") {
         return "MiniMax-H3 image source must use image modality";
       }
@@ -282,21 +320,30 @@ const char* minimax_h3_media_reject_reason(const DiTMediaSources& media_sources,
           sources[index - 1].name != "prompt_video") {
         return "MiniMax-H3 embedded audio must follow a prompt_video";
       }
-      ++video_audio_count;
     } else {
       return "MiniMax-H3 unsupported media source name";
     }
   }
   if (is_ref2va) {
-    if (image_count > 9 || video_count > 1 || audio_count > 1 ||
-        video_audio_count > video_count) {
-      return "MiniMax-H3 Ref2VA accepts at most 9 images, 1 video, 1 audio";
-    }
-    return nullptr;
+    return minimax_h3_reference_reject_reason(
+        image_count, video_count, audio_count);
   }
-  if (image_count > 2 || video_count > 0 || audio_count > 0 ||
-      video_audio_count > 0) {
+  if (image_count > 2 || video_count > 0 || audio_count > 0) {
     return "MiniMax-H3 FL2VA accepts at most two images";
+  }
+  return nullptr;
+}
+
+const char* minimax_h3_reference_reject_reason(size_t images,
+                                               size_t videos,
+                                               size_t audio) {
+  if (images + videos == 0) {
+    return "MiniMax-H3 Ref2VA requires an image or video reference";
+  }
+  // A soundtrack belongs to its video, not to the standalone audio quota.
+  if (images > 9 || videos > 3 || audio > 3 || images + videos + audio > 12) {
+    return "MiniMax-H3 Ref2VA accepts up to 9 images, 3 videos, 3 audio "
+           "clips and 12 references total";
   }
   return nullptr;
 }
@@ -569,6 +616,11 @@ DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
     }
     if (params.has_seconds()) {
       generation_params.seconds = params.seconds();
+      // Preserve frame-based requests from clients that populate both fields.
+      generation_params.use_seconds =
+          !params.has_num_frames() &&
+          ModelConfig::is_python_model_impl(
+              ModelConfig::get_instance().model_impl());
     }
     if (params.has_boundary_ratio()) {
       generation_params.boundary_ratio = params.boundary_ratio();

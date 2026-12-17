@@ -22,6 +22,9 @@ const char* minimax_h3_generation_reject_reason(
     const DiTGenerationParams& generation_params);
 const char* minimax_h3_media_reject_reason(const DiTMediaSources& media_sources,
                                            bool is_ref2va);
+const char* minimax_h3_reference_reject_reason(size_t images,
+                                               size_t videos,
+                                               size_t audio);
 
 struct DiTRequestParams {
   DiTRequestParams() = default;

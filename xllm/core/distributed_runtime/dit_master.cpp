@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "api_service/call.h"
 #include "common/metrics.h"
+#include "core/framework/config/dit_config.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/service_config.h"
 #include "dit_engine.h"
@@ -52,6 +53,10 @@ DiTMaster::DiTMaster(const Options& options) : Master(options) {
              *request_policy.required_batch_size);
   }
   request_validator_ = request_policy.validator;
+  video_prompt_ = request_policy.video_prompt;
+  CHECK(video_prompt_.has_value() ||
+        DiTConfig::get_instance().dit_video_encoder_device().empty())
+      << "The loaded pipeline does not support raw video prompts";
 
   runtime::Options engine_options;
   engine_options.model_path(options_.model_path())
@@ -123,70 +128,81 @@ DiTMaster::~DiTMaster() {
 void DiTMaster::handle_request(DiTRequestParams params,
                                std::optional<Call*> call,
                                DiTOutputCallback callback) {
-  scheduler_->incr_pending_requests(1);
-  auto cb = [callback = std::move(callback)](const DiTRequestOutput& output) {
-    output.log_request_status();
-    return callback(output);
-  };
+  std::vector<DiTRequestParams> requests;
+  requests.emplace_back(std::move(params));
+  schedule_requests(
+      std::move(requests),
+      call,
+      [callback = std::move(callback)](size_t, DiTRequestOutput output) {
+        return callback(std::move(output));
+      });
+}
 
-  // add into the queue
+void DiTMaster::schedule_requests(std::vector<DiTRequestParams> inputs,
+                                  std::optional<Call*> call,
+                                  BatchDiTOutputCallback on_output) {
+  scheduler_->incr_pending_requests(inputs.size());
   threadpool_->schedule([this,
-                         params = std::move(params),
-                         callback = std::move(cb),
+                         inputs = std::move(inputs),
+                         on_output = std::move(on_output),
                          call]() mutable {
     AUTO_COUNTER(request_handling_latency_seconds_completion);
+    SCOPE_GUARD([this, count = inputs.size()] {
+      for (size_t i = 0; i < count; ++i) {
+        scheduler_->decr_pending_requests();
+      }
+    });
+    std::vector<std::shared_ptr<DiTRequest>> requests;
+    requests.reserve(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      auto& params = inputs[i];
+      DiTOutputCallback callback = [on_output, i](DiTRequestOutput output) {
+        output.log_request_status();
+        return on_output(i, std::move(output));
+      };
 
-    // remove the pending request after scheduling
-    SCOPE_GUARD([this] { scheduler_->decr_pending_requests(); });
+      // Guard the rate-limit slot acquired at the service entry. Dismissed
+      // right before DiTRequest takes ownership; any early return releases it.
+      xllm::ScopeGuard rate_limit_guard(
+          [this] { get_rate_limiter()->decrease_one_request(); });
 
-    // Guard the rate-limit slot acquired at the service entry. Dismissed
-    // right before DiTRequest takes ownership; any early return releases it.
-    xllm::ScopeGuard rate_limit_guard(
-        [this] { get_rate_limiter()->decrease_one_request(); });
-
-    Timer timer;
-    // verify the prompt
-    if (!params.verify_params(callback)) {
-      return;
+      if (!params.verify_params(callback)) {
+        continue;
+      }
+      if (const char* error =
+              request_validator_ ? request_validator_(params) : nullptr) {
+        CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT, error);
+        continue;
+      }
+      DiTRequestState dit_state =
+          DiTRequestState(std::move(params.input_params),
+                          std::move(params.generation_params),
+                          std::move(callback),
+                          params.request_kind,
+                          call);
+      requests.emplace_back(
+          std::make_shared<DiTRequest>(params.request_id,
+                                       params.x_request_id,
+                                       params.x_request_time,
+                                       std::move(dit_state),
+                                       /*service_request_id=*/"",
+                                       /*source_xservice_addr=*/"",
+                                       get_rate_limiter()));
+      rate_limit_guard.dismiss();
     }
-    if (const char* error =
-            request_validator_ ? request_validator_(params) : nullptr) {
-      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT, error);
-      return;
-    }
-    DiTRequestState dit_state =
-        DiTRequestState(std::move(params.input_params),
-                        std::move(params.generation_params),
-                        callback,
-                        params.request_kind,
-                        call);
-    rate_limit_guard.dismiss();
-    auto request = std::make_shared<DiTRequest>(params.request_id,
-                                                params.x_request_id,
-                                                params.x_request_time,
-                                                std::move(dit_state),
-                                                /*service_request_id=*/"",
-                                                /*source_xservice_addr=*/"",
-                                                get_rate_limiter());
-
-    if (!scheduler_->add_request(request)) {
-      CALLBACK_WITH_ERROR(StatusCode::RESOURCE_EXHAUSTED,
-                          "No available resources to schedule request");
+    if (!requests.empty() && !scheduler_->add_requests(requests)) {
+      for (auto& request : requests) {
+        request->state().output_func()(
+            Status{StatusCode::RESOURCE_EXHAUSTED,
+                   "No available resources to schedule request"});
+      }
     }
   });
 }
 
 void DiTMaster::handle_batch_request(std::vector<DiTRequestParams> params_vec,
                                      BatchDiTOutputCallback callback) {
-  const size_t num_requests = params_vec.size();
-  for (size_t i = 0; i < num_requests; ++i) {
-    handle_request(std::move(params_vec[i]),
-                   std::nullopt,
-                   [i, callback](const DiTRequestOutput& output) {
-                     output.log_request_status();
-                     return callback(i, output);
-                   });
-  }
+  schedule_requests(std::move(params_vec), std::nullopt, std::move(callback));
 }
 
 void DiTMaster::run() {

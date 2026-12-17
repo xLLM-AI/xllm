@@ -374,12 +374,13 @@ def _open_log_file(log_dir: str | None, rank: int) -> TextIO | None:
     return open(log_path, "w", encoding="utf-8")
 
 
-def _start_process(command: Sequence[str], rank: int, log_dir: str | None) -> ServerProcess:
+def _start_process(command: Sequence[str], rank: int, log_dir: str | None, *, isolate: bool = False) -> ServerProcess:
     configure_npu_runtime(command[0])
     log_file = _open_log_file(log_dir, rank)
     try:
         process = subprocess.Popen(
             list(command),
+            start_new_session=isolate,
             stdout=log_file if log_file is not None else None,
             stderr=subprocess.STDOUT if log_file is not None else None,
         )
@@ -454,7 +455,7 @@ def _start_readiness_probe(port: int) -> tuple[threading.Thread, threading.Event
     return thread, stop_event
 
 
-def _wait_for_processes(processes: Sequence[ServerProcess]) -> int:
+def _wait_for_processes(processes: Sequence[ServerProcess], *, drain_leader: bool = False) -> int:
     try:
         while True:
             for server_process in processes:
@@ -472,6 +473,14 @@ def _wait_for_processes(processes: Sequence[ServerProcess]) -> int:
             time.sleep(1)
     except KeyboardInterrupt:
         logger.warning("Interrupted; terminating xllm server processes.")
+        # Keep workers alive until the HTTP leader finishes in-flight collectives.
+        if drain_leader:
+            leader = processes[0].process
+            leader.terminate()
+            try:
+                leader.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                logger.warning("Timed out waiting for rank 0 to drain.")
         _terminate_processes(processes)
         return 130
 
@@ -550,10 +559,14 @@ def launch_server(argv: Sequence[str] | None = None) -> int:
 
     _install_signal_handlers()
     processes: list[ServerProcess] = []
+    video_jobs = bool((config_json or {}).get("dit_video_encoder_device")) or any(
+        flag.split("=", 1)[0] == "--dit_video_encoder_device" for flag in extra_args
+    )
+    drain_leader = args.machine_rank is None and len(targets) > 1 and video_jobs
     readiness_stop_event: threading.Event | None = None
     try:
         for (rank, _port), command in zip(targets, commands):
-            processes.append(_start_process(command, rank, args.log_dir))
+            processes.append(_start_process(command, rank, args.log_dir, isolate=drain_leader))
             if args.log_dir is not None:
                 logger.info(
                     "rank %s log: %s",
@@ -565,7 +578,7 @@ def launch_server(argv: Sequence[str] | None = None) -> int:
         rank_0_port = next((port for rank, port in targets if rank == 0), None)
         if rank_0_port is not None:
             _, readiness_stop_event = _start_readiness_probe(rank_0_port)
-        return _wait_for_processes(processes)
+        return _wait_for_processes(processes, drain_leader=drain_leader)
     except BaseException:
         _terminate_processes(processes)
         raise

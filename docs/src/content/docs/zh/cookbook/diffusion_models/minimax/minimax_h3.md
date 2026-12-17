@@ -57,6 +57,30 @@ xllm serve \
 - BF16 主干使用 MindIE-SD Laser Attention。设置 `--dit_minimax_h3_video_vae_fp16=false`
   可恢复默认的 FP32 视频解码。
 
+## 异步视频任务
+
+如需直接传入提示词，安装 `pydantic>=2`，在上方命令中添加 `--dit_video_encoder_device=cpu`，
+由主节点加载 Qwen3-VL 编码器。也可将 `cpu` 换为独立设备。
+
+```bash
+curl http://127.0.0.1:8000/v1/videos -H 'Content-Type: application/json' \
+  -d '{"prompt":"Three cats walk along a beach"}'
+```
+
+`POST /v1/videos` 创建任务。`GET /v1/videos` 列出任务，
+`GET /v1/videos/{id}` 查询生命周期和进度，
+`GET /v1/videos/{id}/content?index=0&wait=true` 等待并下载结果。
+`DELETE /v1/videos/{id}` 删除已结束的任务。结果最多保留一小时，达到 64 个任务或 1 GiB MP4
+上限时提前淘汰。任务需匹配部署的 `--dit_h3_task_type`。原始提示词接口默认每帧最多
+1,032,192 像素（`--dit_generation_image_area_max`）。生成 1344x768 的 15 秒视频时，
+为每个 worker 设置 `--output_shm_size=1100` MiB 或关闭共享内存。
+
+设置 `task=fl2va` 或 `ref2va`，并按序传入包含模态和 Base64 数据的 `media_sources`。
+FL2VA 接受一张或两张图像。单尾帧设置 `name=last_image`。Ref2VA 要求视觉输入，
+最多接受九张图、三个视频和三段独立音频，总数不超过十二项。视频参考可设置
+`use_audio=true` 复用同一文件的音轨。Ref2VA 也接受 multipart 文件上传，按序传入
+`media_sources` JSON 描述及对应的 `media=@file` 字段。
+
 ## 请求约定
 
 `POST /v1/video/generation` 不会仅根据 `input.prompt` 编码文本。
@@ -132,9 +156,10 @@ Path("output.mp4").write_bytes(base64.b64decode(video, validate=True))
 PY
 ```
 
-仅支持单请求生成一个视频，分辨率和帧数对齐后的时长须为 5 至 15 秒。
+同步接口单次生成一个视频。使用 `num_frames` 时，对齐后的时长须为 5 至 15 秒。
+如需指定准确时长，改传 `seconds`（24 FPS 下为 4 至 15 秒）。
 使用首尾帧时，在 `input.media_sources` 中依次传入首帧和可选的尾帧，每项的 `name` 和
-`modality` 均为 `image`。编码时须使用相同的图片和顺序。
+`modality` 均为 `image`。仅传尾帧时设 `name=last_image`。编码时须使用相同的图片和顺序。
 
 ## Cache-DiT
 
@@ -153,7 +178,7 @@ Python 组图开启 Cache-DiT 时保持 `--enable_graph=false --enable_rolling_l
 `--dit_minimax_h3_rainfusion_enabled=true`，关闭 Laser、通用稀疏注意力、FP16 视频 VAE 和 VAE 解码器分区。
 
 使用配套的 Ref2VA 编码器处理提示词和参考素材，按相同顺序在 `input.media_sources` 中发送，
-最多支持 9 张图片、1 个视频和 1 段独立音频。图片示例：
+须包含视觉输入，最多 9 张图片、3 个视频和 3 段独立音频，总数不超过 12 项。图片示例：
 
 ```json
 {"type": "base64", "modality": "image", "base64": "<base64-encoded image bytes>"}

@@ -91,6 +91,8 @@ def _build_layout(
     audio_latents: int,
     device: torch.device,
     keyframe_count: int = 0,
+    last_only: bool = False,
+    trim_frames: int = 0,
 ) -> PackedLayout:
     text_rows = len(tags)
     audio_rows = _AUDIO_CHANNELS * audio_latents
@@ -100,10 +102,10 @@ def _build_layout(
 
     time_positions, duration = video_rope_time_positions(geometry.latent_frames, float(text_rows), geometry)
     video_pos = torch.cartesian_prod(time_positions, height, width)
-    keyframe_times = [float(text_rows)] if keyframe_count else []
-    if keyframe_count == 2:
-        # The tail anchor excludes the first frame's contribution to the time span.
-        keyframe_times.append(text_rows + (duration - ROPE_FRAME_SCALE))
+    keyframe_times = [float(text_rows)] if keyframe_count and not last_only else []
+    if last_only or keyframe_count == 2:
+        # The last anchor belongs on the delivered tail, before any padded frames.
+        keyframe_times.append(text_rows + (duration - (1 + trim_frames) * ROPE_FRAME_SCALE))
     keyframe_pos = torch.cartesian_prod(torch.tensor(keyframe_times, dtype=torch.float64), height, width)
     condition_rows = keyframe_pos.shape[0]
 
@@ -396,7 +398,8 @@ class MiniMaxH3Pipeline:
             prompt_tags=parameters["prompt_token_tags"],
             height=generation["height"],
             width=generation["width"],
-            frames=generation["num_frames"],
+            frames=generation["seconds"] * 24 if generation.get("use_seconds") else generation["num_frames"],
+            exact_frames=generation.get("use_seconds", False),
             fps=generation["video_fps"],
             sampling_rate=generation["audio_sampling_rate"],
             steps=generation["num_inference_steps"],
@@ -500,12 +503,14 @@ class MiniMaxH3Pipeline:
         seed: int,
         cache_parameters: Mapping[str, Any] | None,
         *,
+        exact_frames: bool = False,
         media_sources: Sequence[tuple[str, str, torch.Tensor, Mapping[str, Any]]] = (),
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         geometry = self._video_geometry(height, width, frames)
         duration = geometry.output_frames / fps
-        if not 5 <= duration <= 15 or sampling_rate != self._audio_geometry.sampling_rate:
-            raise ValueError("MiniMax-H3 requires 5–15 seconds after alignment and the checkpoint sampling rate")
+        trim_frames = geometry.output_frames - frames if exact_frames else 0
+        if sampling_rate != self._audio_geometry.sampling_rate:
+            raise ValueError("MiniMax-H3 requires the checkpoint sampling rate")
         audio_latents = floor(duration * (sampling_rate // self._audio_geometry.hop_length) + 0.5)
         video_config = self._denoiser.model.config
 
@@ -540,7 +545,10 @@ class MiniMaxH3Pipeline:
                 audio = torch.cat([*references.audio_rows, audio], dim=1)
         else:
             keyframe_count = len(media_sources)
-            layout = self._packed_layout(tuple(prompt_tags), geometry, audio_latents, self._device, keyframe_count)
+            last_only = keyframe_count == 1 and media_sources[0][0] == "last_image"
+            layout = self._packed_layout(
+                tuple(prompt_tags), geometry, audio_latents, self._device, keyframe_count, last_only, trim_frames
+            )
             if keyframe_count:
                 keyframes = self._prepare_keyframes(
                     [tensor for _, _, tensor, _ in media_sources],
@@ -590,7 +598,7 @@ class MiniMaxH3Pipeline:
                     int(layout.video_start),
                     executed_steps,
                 )
-        video, audio = self._denoise(
+        denoised = self._denoise(
             video,
             audio,
             conditioning,
@@ -600,13 +608,20 @@ class MiniMaxH3Pipeline:
             cache_parameters,
             rainfusion_request,
         )
-        return self._decode_output(
+        if denoised is None:
+            return None
+        video, audio = denoised
+        output = self._decode_output(
             video[:, layout.num_condition_video_rows :],
             audio[:, layout.num_condition_audio_rows :],
             geometry,
             audio_latents,
-            floor(duration * sampling_rate + 0.5),
+            floor((geometry.output_frames - trim_frames) * sampling_rate / fps + 0.5),
         )
+        if output is None or not trim_frames:
+            return output
+        pixels, waveform = output
+        return pixels[:, :frames], waveform
 
     def _prepare_rainfusion(
         self, layout: PackedLayout, grid_t: int, grid_h: int, grid_w: int, steps: int
