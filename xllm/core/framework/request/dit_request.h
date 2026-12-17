@@ -55,7 +55,10 @@ class DiTRequest : public RequestBase {
   void set_cancel() { cancelled_.store(true, std::memory_order_relaxed); }
 
   // Whether the request has been cancelled.
-  bool cancelled() const { return cancelled_.load(std::memory_order_relaxed); }
+  bool cancelled() const {
+    return cancelled_.load(std::memory_order_relaxed) ||
+           (state_.control && state_.control->cancelled.load());
+  }
 
   // Returns true only when the response connection has closed.
   bool cancel_if_disconnected();

@@ -58,10 +58,17 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
 
   ForwardOutput run_target_forward(const torch::Tensor& draft_token_ids,
                                    ForwardInput& validate_input,
-                                   ForwardInput& target_forward_input);
+                                   ForwardInput& target_forward_input,
+                                   bool prepare_on_compute_stream = false);
   std::optional<ForwardOutput> finalize_verify(const ForwardInput& input,
                                                ForwardOutput target_output,
                                                SampleOutput val_output);
+  void commit_accepted_tokens(const ForwardInput& input,
+                              const torch::Tensor& embeddings,
+                              torch::Tensor& accepted_tokens);
+  std::optional<ForwardOutput> finish_verify(const ForwardInput& input,
+                                             ForwardOutput target_output,
+                                             SampleOutput val_output);
 
   virtual torch::Tensor build_draft_logits_indices(int32_t num_requests) const;
 
@@ -70,17 +77,12 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   void prepare_validate_inputs(const ForwardInput& input,
                                ForwardInput& validate_input);
 
- private:
-  torch::Tensor draft_positions_host(const ForwardInput& input) const;
-
-  bool prepare_draft_metadata(ForwardInput& query_input);
-
   void write_context_kv(const ForwardInput& input,
                         const torch::Tensor& context_hidden,
                         const torch::Tensor& positions_device,
-                        const torch::Tensor& new_cache_slots_device);
+                        const torch::Tensor& new_cache_slots_device,
+                        bool wait_for_write = true);
 
- protected:
   torch::Tensor anchor_token_ids(const ForwardInput& input) const;
 
   int64_t expected_context_hidden_size_ = 0;
@@ -88,6 +90,8 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   bool target_is_hybrid_recurrent_ = false;
 
  private:
+  torch::Tensor draft_positions_host(const ForwardInput& input) const;
+  bool prepare_draft_metadata(ForwardInput& query_input);
   CachedDeviceIndices draft_logits_indices_;
 };
 

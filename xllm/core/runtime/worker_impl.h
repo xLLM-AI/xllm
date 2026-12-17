@@ -282,7 +282,7 @@ class WorkerImpl {
   torch::Tensor compute_logits(const ModelOutput& model_output,
                                const SamplingParameters& sampling_params,
                                const ParallelInput& parallel,
-                               bool return_selected_hidden,
+                               LmHeadOutput lm_head_output,
                                torch::Tensor& indices,
                                torch::Tensor& selected_hidden);
 
@@ -293,7 +293,6 @@ class WorkerImpl {
                                      const BatchInputMeta& meta) const;
 
   void initialize_eplb(const ModelContext& context);
-  void prepare_expert_input(ExpertInput& input) const;
 
   virtual void prepare_model_input(ForwardInput& input) {
     prepare_dummy_input(input);

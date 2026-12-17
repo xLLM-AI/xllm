@@ -66,8 +66,11 @@ class ColumnParallelLinear(nn.Module):
         else:
             self.register_parameter("bias", None)
 
+    def project_shard(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.linear(x, self.weight, self.bias)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = torch.nn.functional.linear(x, self.weight, self.bias)
+        out = self.project_shard(x)
         if self.gather_output and self.tp_size > 1:
             out = distributed.tp_all_gather(out, dim=-1, world_size=self.tp_size)
         return out

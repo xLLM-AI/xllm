@@ -18,6 +18,7 @@ limitations under the License.
 #include <torch/types.h>
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,8 @@ class DiTModelParams final {
   std::string audio_prompt_text;
 
   DiTGenerationParams generation_params;
+  // Worker-local callback; all ranks must enter at the same denoising step.
+  std::function<bool(int32_t, int32_t)> checkpoint;
 };
 
 }  // namespace xllm

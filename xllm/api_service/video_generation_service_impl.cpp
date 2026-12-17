@@ -18,6 +18,8 @@ limitations under the License.
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "api_service/mm_service_utils.h"
+#include "api_service/video_jobs.h"
+#include "core/framework/config/dit_config.h"
 #include "core/framework/request/dit_request_params.h"
 #include "core/util/binary_payload.h"
 #include "distributed_runtime/dit_master.h"
@@ -76,6 +78,19 @@ VideoGenerationServiceImpl::VideoGenerationServiceImpl(
     const std::vector<std::string>& models)
     : APIServiceImpl(models), master_{master} {
   CHECK(master_ != nullptr);
+  if (!DiTConfig::get_instance().dit_video_encoder_device().empty()) {
+    jobs_ = std::make_shared<VideoJobs>(master_, models.at(0));
+  }
+}
+
+void VideoGenerationServiceImpl::process_jobs(brpc::Controller* ctrl,
+                                              google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  if (!jobs_) {
+    ctrl->http_response().set_status_code(404);
+    return;
+  }
+  jobs_->process(ctrl, guard.release());
 }
 
 void VideoGenerationServiceImpl::process_async_impl(

@@ -21,7 +21,6 @@ import tilelang.language as T
 from xllm_kernel.ops.positional_encoding._tilelang.deepseek_v41_partial_rope import MAX_TOKENS, ROPE_WIDTH
 from xllm_kernel.ops.positional_encoding._tilelang.deepseek_v41_partial_rope import PASS_CONFIGS as ROPE_PASS_CONFIGS
 
-MAX_CACHE_ROWS = 1 << 21
 PASS_CONFIGS = {
     **ROPE_PASS_CONFIGS,
     "tl.ascend_auto_cross_core_sync": False,
@@ -31,6 +30,7 @@ PASS_CONFIGS = {
 
 def build_v41_swa_rope_cache_kernel(head_dim: int, vec_cores: int) -> Any:
     width = ROPE_WIDTH
+    copy_row = f"tl::ascend::copy_ub_to_gm<bfloat16_t, {head_dim}, 1>"
 
     @T.prim_func
     def v41_swa_rope_cache(
@@ -39,10 +39,11 @@ def build_v41_swa_rope_cache_kernel(head_dim: int, vec_cores: int) -> Any:
         signed_sin: T.Tensor((MAX_TOKENS, width), "float32"),
         swap_offsets: T.Tensor((8, width), "uint32"),
         slots: T.Tensor((MAX_TOKENS,), "int32"),
-        cache: T.Tensor((MAX_CACHE_ROWS, head_dim), "bfloat16"),
+        cache_handle: T.handle,
         tokens: T.int32,
-        cache_rows: T.int32,
+        cache_rows: T.int64,
     ):
+        cache = T.match_buffer(cache_handle, (T.max(cache_rows, T.int64(1)), head_dim), "bfloat16")
         with T.Kernel(vec_cores // 2, is_npu=True) as (cid, vid), T.Scope("V"):
             kv = T.alloc_ub((1, head_dim), "bfloat16")
             tail = T.alloc_ub((1, width), "bfloat16")
@@ -65,9 +66,20 @@ def build_v41_swa_rope_cache_kernel(head_dim: int, vec_cores: int) -> Any:
                     T.tile.add(rotated, rotated, swapped)
                     T.tile.cast(tail, rotated, "CAST_RINT", width)
                     T.copy(tail[0, :], value[row, head_dim - width :])
-                    slot = slots[row]
+                    slot = T.Cast("int64", slots[row])
                     if slot >= 0 and slot < cache_rows:
                         T.copy(tail[0, :], kv[0, head_dim - width :])
-                        T.copy(kv[0, :], cache[slot, :])
+                        # Describe a single DMA row and keep the GM address in 64 bits.
+                        T.call_extern(
+                            "handle",
+                            copy_row,
+                            kv.access_ptr("r"),
+                            cache.access_ptr("w", offset=slot * T.int64(head_dim), extent=head_dim),
+                            head_dim,
+                            1,
+                            head_dim,
+                            1,
+                            head_dim,
+                        )
 
     return v41_swa_rope_cache

@@ -50,7 +50,9 @@ namespace xllm {
 
 Device::Device(const torch::Device& device) : device_(device) {
 #if defined(USE_CUDA) || defined(USE_MUSA)
-  Platform::init_capabilities(device.index());
+  if (device.type() == Platform::type_torch()) {
+    Platform::init_capabilities(device.index());
+  }
 #endif
 }
 

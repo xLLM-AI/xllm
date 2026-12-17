@@ -19,7 +19,31 @@ limitations under the License.
 
 #include <algorithm>
 
+#include "core/framework/request/dit_request_state.h"
+
 namespace xllm {
+
+// DiTEngine executes one forward at a time. Ignore delayed RPCs from prior
+// steps.
+uint64_t CollectiveService::track_forward(
+    const std::shared_ptr<DiTRequestControl>& control) {
+  std::lock_guard lock(mutex_);
+  active_ = control;
+  return ++forward_id_;
+}
+
+void CollectiveService::Checkpoint(google::protobuf::RpcController*,
+                                   const proto::DiTCheckpoint* request,
+                                   proto::DiTDecision* response,
+                                   google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  std::lock_guard lock(mutex_);
+  if (auto control = active_.lock();
+      control && request->control_id() == forward_id_) {
+    control->progress.store(std::clamp(request->progress(), 0, 99));
+    response->set_cancelled(control->cancelled.load());
+  }
+}
 
 // Communicators rendezvous through their own stores. Creating unused HCCL
 // root infos here leaves topology-server threads waiting during process exit.

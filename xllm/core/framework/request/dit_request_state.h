@@ -14,10 +14,13 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
+
 #include <torch/types.h>
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -40,6 +43,11 @@ enum class DiTRequestKind : int8_t {
   kImage = 0,
   kAudio = 1,
   kVideo = 2,
+};
+
+struct DiTRequestControl {
+  std::atomic<bool> cancelled{false};
+  std::atomic<int32_t> progress{0};
 };
 
 class DiTGenerationParams final {
@@ -125,6 +133,8 @@ class DiTGenerationParams final {
 
   int32_t seconds = 5;
   bool use_seconds = false;
+  // Assigned by the engine only for an active, controlled forward.
+  uint64_t control_id = 0;
 
   float boundary_ratio = 0.9f;
 
@@ -151,6 +161,7 @@ struct DiTInputParams {
 
 struct DiTRequestState {
  public:
+  std::shared_ptr<DiTRequestControl> control;
   DiTRequestState(DiTInputParams input_params,
                   DiTGenerationParams generation_params,
                   DiTOutputFunc output_func,

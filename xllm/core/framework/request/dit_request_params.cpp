@@ -230,15 +230,35 @@ const char* minimax_h3_generation_reject_reason(
         generation_params.seconds > 15) {
       return "Python MiniMax-H3 seconds requires 4 to 15 seconds at 24 fps";
     }
-    return nullptr;
   }
   const int64_t frames = generation_params.num_frames;
   const int64_t padding =
       (kH3InitialFrames + kH3ClipLength - frames % kH3ClipLength) %
       kH3ClipLength;
-  if (frames / generation_params.video_fps < 5.0 ||
-      (frames + padding) / generation_params.video_fps > 15.0) {
+  if (!generation_params.use_seconds &&
+      (frames / generation_params.video_fps < 5.0 ||
+       (frames + padding) / generation_params.video_fps > 15.0)) {
     return "MiniMax-H3 duration must be between 5 and 15 seconds";
+  }
+  // The driver publishes raw RGB24 and stereo audio before MP4 muxing.
+  const auto& execution = ExecutionConfig::get_instance();
+  if (execution.enable_shm()) {
+    const uint64_t delivered = generation_params.use_seconds
+                                   ? generation_params.seconds * 24
+                                   : frames + padding;
+    const uint64_t area = static_cast<uint64_t>(generation_params.width) *
+                          generation_params.height;
+    const uint64_t capacity = execution.output_shm_size() << 20;
+    const uint64_t audio_and_header =
+        2 * sizeof(float) *
+            static_cast<uint64_t>(
+                std::ceil(delivered * 32000.0 / generation_params.video_fps)) +
+        4096;
+    if (capacity <= audio_and_header ||
+        area > (capacity - audio_and_header) / (3 * delivered)) {
+      return "MiniMax-H3 raw video exceeds output_shm_size; increase it or "
+             "disable SHM";
+    }
   }
   return nullptr;
 }

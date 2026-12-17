@@ -22,6 +22,7 @@ cc_library(
   DEPS
     :common
     :config
+    :util
     glog::glog
     torch
 )

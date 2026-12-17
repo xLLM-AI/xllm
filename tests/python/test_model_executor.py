@@ -296,7 +296,7 @@ class TestCreateAttentionBackend:
         ):
             backend = _create_attention_backend(
                 attn,
-                torch.device("npu"),
+                torch.device("cpu"),
                 torch.bfloat16,
                 *split_parallel_config(
                     {
@@ -333,7 +333,7 @@ class TestCreateAttentionBackend:
         ):
             _create_attention_backend(
                 attn,
-                torch.device("npu"),
+                torch.device("cpu"),
                 torch.bfloat16,
                 *split_parallel_config(
                     {
@@ -364,7 +364,7 @@ class TestCreateAttentionBackend:
         ):
             _create_attention_backend(
                 attn,
-                torch.device("npu"),
+                torch.device("cpu"),
                 torch.bfloat16,
                 *split_parallel_config(
                     {

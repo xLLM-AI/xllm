@@ -39,7 +39,6 @@ limitations under the License.
 #include "core/kv_cache/storage/kv_cache_tensor_factory.h"
 #include "core/kv_cache/storage/kv_cache_tensors.h"
 #include "core/util/tensor_helper.h"
-#include "platform/platform.h"
 
 namespace xllm {
 namespace {
@@ -127,22 +126,24 @@ DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
       index_cache_(tensors.index_cache),
       indexer_cache_scale_(tensors.indexer_cache_scale),
       swa_cache_(tensors.swa_cache),
-      compressed_block_type_(tensors.compressed_block_type) {
 #if defined(USE_MLU)
-  compress_state_ =
-      DeepSeekV4StateCache::from_packed(tensors.compress_state,
-                                        tensors.compress_kv_state,
-                                        tensors.compress_score_state);
-  index_state_ =
-      DeepSeekV4StateCache::from_packed(tensors.compress_index_state,
-                                        tensors.compress_index_kv_state,
-                                        tensors.compress_index_score_state);
+      compress_state_(
+          DeepSeekV4StateCache::from_packed(tensors.compress_state,
+                                            tensors.compress_kv_state,
+                                            tensors.compress_score_state)),
+      index_state_(DeepSeekV4StateCache::from_packed(
+          tensors.compress_index_state,
+          tensors.compress_index_kv_state,
+          tensors.compress_index_score_state)),
 #else
-  compress_state_ = DeepSeekV4StateCache::from_split(
-      tensors.compress_kv_state, tensors.compress_score_state);
-  index_state_ = DeepSeekV4StateCache::from_split(
-      tensors.compress_index_kv_state, tensors.compress_index_score_state);
+      compress_state_(
+          DeepSeekV4StateCache::from_split(tensors.compress_kv_state,
+                                           tensors.compress_score_state)),
+      index_state_(
+          DeepSeekV4StateCache::from_split(tensors.compress_index_kv_state,
+                                           tensors.compress_index_score_state)),
 #endif
+      compressed_block_type_(tensors.compressed_block_type) {
 }
 
 DeepSeekV4KVCacheImpl::DeepSeekV4KVCacheImpl(
@@ -312,7 +313,7 @@ std::vector<KVCacheTensor> DeepSeekV4KVCacheImpl::get_cache_tensors() const {
   add_tensor(KVCacheTensorRole::INDEX_SCALE,
              indexer_cache_scale_,
              compressed_block_type_);
-  if (Platform::is_mlu()) {
+  if (compress_state_.packed().defined()) {
     add_tensor(KVCacheTensorRole::COMPRESS_STATE,
                compress_state_.packed(),
                BlockType::SWA);
@@ -459,11 +460,19 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
           KVCacheTensorRole::KEY,
           dsv4_block_shape(compressed_count, block_size, n_heads, head_dim),
           create_options.dtype());
+      const bool quantized_indexer =
+          create_options.enable_indexer_cache_quant();
       tensors.index_cache = allocate_tensor(
           KVCacheTensorRole::INDEX,
           dsv4_block_shape(
               compressed_count, block_size, index_n_heads, index_head_dim),
-          create_options.dtype());
+          quantized_indexer ? torch::kInt8 : create_options.dtype());
+      if (quantized_indexer) {
+        tensors.indexer_cache_scale =
+            allocate_tensor(KVCacheTensorRole::INDEX_SCALE,
+                            {compressed_count, block_size, index_n_heads},
+                            torch::kFloat16);
+      }
     }
     tensors.swa_cache = allocate_tensor(
         KVCacheTensorRole::WINDOW,

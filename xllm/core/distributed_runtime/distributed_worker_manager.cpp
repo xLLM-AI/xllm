@@ -523,16 +523,16 @@ void DistributedWorkerManager::connect_worker_clients(
   const int32_t each_node_ranks = static_cast<int32_t>(devices.size());
   const int32_t world_size = each_node_ranks * options.nnodes();
   const int32_t dp_local_tp_size = world_size / options.dp_size();
-  auto collective_service = std::make_shared<CollectiveService>(world_size);
+  collective_service_ = std::make_shared<CollectiveService>(world_size);
   XllmServer* collective_server =
       ServerRegistry::get_instance().register_server(collective_server_name_);
   CHECK(collective_server->start(
-      collective_service, master_node_addr, collective_server_name_))
+      collective_service_, master_node_addr, collective_server_name_))
       << "Failed to start collective server on address: " << master_node_addr;
 
-  const auto worker_addrs_map = collective_service->wait();
+  const auto worker_addrs_map = collective_service_->wait();
   shares_fabric_host_storage_ =
-      world_size > 1 && collective_service->workers_share_ipc_namespace();
+      world_size > 1 && collective_service_->workers_share_ipc_namespace();
   worker_clients_.reserve(world_size);
   for (int32_t rank = 0; rank < world_size; ++rank) {
     const auto it = worker_addrs_map.find(rank);

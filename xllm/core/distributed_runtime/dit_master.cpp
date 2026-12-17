@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "api_service/call.h"
 #include "common/metrics.h"
+#include "core/framework/config/dit_config.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/service_config.h"
 #include "dit_engine.h"
@@ -52,6 +53,9 @@ DiTMaster::DiTMaster(const Options& options) : Master(options) {
              *request_policy.required_batch_size);
   }
   request_validator_ = request_policy.validator;
+  CHECK(request_policy.supports_video_prompts ||
+        DiTConfig::get_instance().dit_video_encoder_device().empty())
+      << "The loaded pipeline does not support raw video prompts";
 
   runtime::Options engine_options;
   engine_options.model_path(options_.model_path())
@@ -160,6 +164,7 @@ void DiTMaster::handle_request(DiTRequestParams params,
                         callback,
                         params.request_kind,
                         call);
+    dit_state.control = std::move(params.control);
     rate_limit_guard.dismiss();
     auto request = std::make_shared<DiTRequest>(params.request_id,
                                                 params.x_request_id,

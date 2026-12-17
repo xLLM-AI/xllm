@@ -27,7 +27,6 @@ limitations under the License.
 
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
-#include "core/framework/config/kernel_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/model/aux_hidden_capture.h"
@@ -163,11 +162,8 @@ class EplbWorkerOptionsTest : public ::testing::Test {
     previous_eplb_.redundant_experts_num = eplb.redundant_experts_num();
     previous_eplb_.use_decode_only_load = eplb.eplb_use_decode_only_load();
     previous_model_impl_ = ModelConfig::get_instance().model_impl();
-    previous_kernel_backend_ =
-        KernelConfig::get_instance().npu_kernel_backend();
     previous_enable_graph_ = ExecutionConfig::get_instance().enable_graph();
     ModelConfig::get_instance().model_impl("native");
-    KernelConfig::get_instance().npu_kernel_backend("TORCH");
     ExecutionConfig::get_instance().enable_graph(false);
   }
 
@@ -177,14 +173,12 @@ class EplbWorkerOptionsTest : public ::testing::Test {
         .redundant_experts_num(previous_eplb_.redundant_experts_num)
         .eplb_use_decode_only_load(previous_eplb_.use_decode_only_load);
     ModelConfig::get_instance().model_impl(previous_model_impl_);
-    KernelConfig::get_instance().npu_kernel_backend(previous_kernel_backend_);
     ExecutionConfig::get_instance().enable_graph(previous_enable_graph_);
   }
 
  private:
   EplbWorkerConfig previous_eplb_;
   std::string previous_model_impl_;
-  std::string previous_kernel_backend_;
   bool previous_enable_graph_ = false;
 };
 

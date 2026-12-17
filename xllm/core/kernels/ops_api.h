@@ -110,7 +110,8 @@ bool supports_fused_logits_transform(const FusedLogitsTransformParams& params);
 // Requires supports_fused_logits_transform(params). Updates logits in place.
 void fused_logits_transform(FusedLogitsTransformParams& params);
 
-void masked_indexer_select_paged_kv(MaskedIndexerSelectPagedKVParams& params);
+void masked_indexer_select_paged_kv(
+    const MaskedIndexerSelectPagedKVParams& params);
 
 void gather_split(GatherSplitParams& params);
 
