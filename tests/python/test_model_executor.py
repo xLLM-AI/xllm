@@ -441,27 +441,6 @@ class TestCreateAttentionBackend:
         assert isinstance(backend, StubAttentionBackend)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@torch.inference_mode()
-def test_padding_geometry_is_checked_before_cache_execution() -> None:
-    pytest.importorskip("flashinfer")
-    from xllm.python.attention.flashinfer import FlashInferBackend
-
-    backend = FlashInferBackend(
-        4,
-        4,
-        96,
-        96**-0.5,
-        sliding_window=16,
-        device=torch.device("cuda"),
-        dtype=torch.bfloat16,
-        kv_cache_storage_head_dim=128,
-    )
-    malformed = torch.empty(2, 16, 4, 96, device="cuda", dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="physical head_dim=128"):
-        backend.bind_kv_caches([LayerCache(malformed, malformed)])
-
-
 @pytest.mark.parametrize("window", [16, 2048])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.inference_mode()
@@ -474,22 +453,23 @@ def test_window_boundary_excludes_an_attention_sink(window: int) -> None:
     max_length = window + 4
     block_size = 16
     num_blocks = (max_length + block_size - 1) // block_size
-    shape = (num_blocks, block_size, 4, 128)
+    head_dim = 128
+    shape = (num_blocks, block_size, 4, head_dim)
     cache = LayerCache(
         torch.zeros(shape, device=device, dtype=torch.bfloat16),
         torch.zeros(shape, device=device, dtype=torch.bfloat16),
     )
     backend = FlashInferBackend(
-        4, 4, 96, 96**-0.5, sliding_window=window, device=device, dtype=torch.bfloat16, kv_cache_storage_head_dim=128
+        4, 4, head_dim, head_dim**-0.5, sliding_window=window, device=device, dtype=torch.bfloat16
     )
     backend.bind_kv_caches([cache])
-    layer = SimpleNamespace(layer_id=0, num_heads=4, num_kv_heads=4, head_dim=96)
+    layer = SimpleNamespace(layer_id=0, num_heads=4, num_kv_heads=4, head_dim=head_dim)
 
     def _integer(values: list[int]) -> torch.Tensor:
         return torch.tensor(values, device=device, dtype=torch.int32)
 
     total = window - 1
-    q = torch.zeros(total, 4, 96, device=device, dtype=torch.bfloat16)
+    q = torch.zeros(total, 4, head_dim, device=device, dtype=torch.bfloat16)
     q[..., 0] = 1
     k, v = torch.zeros_like(q), torch.zeros_like(q)
     k[0, :, 0] = 1000
@@ -516,7 +496,7 @@ def test_window_boundary_excludes_an_attention_sink(window: int) -> None:
             paged_kv_indices=_integer(list(range(pages))),
             paged_kv_last_page_len=_integer([(total - 1) % block_size + 1]),
         )
-        q = torch.zeros(query_length, 4, 96, device=device, dtype=torch.bfloat16)
+        q = torch.zeros(query_length, 4, head_dim, device=device, dtype=torch.bfloat16)
         q[..., 0] = 1
         backend.prepare(metadata)
         actual = backend.execute(q.flatten(1), torch.zeros_like(q).flatten(1), torch.zeros_like(q).flatten(1), layer)

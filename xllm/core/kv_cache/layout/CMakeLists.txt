@@ -143,7 +143,6 @@ cc_library(
     kv_cache_shape.h
     kv_shard_layout.h
     vmm_kv_layout.h
-    flashinfer_cache_layout.h
   SRCS
     kv_cache_shape.cpp
     kv_shard_layout.cpp
