@@ -246,8 +246,12 @@ const char* minimax_h3_generation_reject_reason(
     const uint64_t delivered = generation_params.use_seconds
                                    ? generation_params.seconds * 24
                                    : frames + padding;
-    const uint64_t area = static_cast<uint64_t>(generation_params.width) *
-                          generation_params.height;
+    // The VAE and patch projection round the canvas up to 32-pixel tiles.
+    const auto aligned = [](uint64_t pixels) {
+      return (pixels + 31) / 32 * 32;
+    };
+    const uint64_t area =
+        aligned(generation_params.width) * aligned(generation_params.height);
     const uint64_t capacity = execution.output_shm_size() << 20;
     const uint64_t audio_and_header =
         2 * sizeof(float) *
