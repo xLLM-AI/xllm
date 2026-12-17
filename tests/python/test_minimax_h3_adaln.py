@@ -27,7 +27,6 @@ from scripts.logger import logger
 from xllm.python.dit.models.transformers import minimax_h3
 from xllm.python.dit.models.transformers.minimax_h3 import (
     MiniMaxH3Denoiser,
-    MiniMaxH3SequenceParallel,
     PackedLayout,
     _forward_block,
 )
@@ -129,7 +128,7 @@ def test_batched_adaln_preserves_modulation_blocks_and_predictions(
         return finish
 
     tp = TensorParallel(dist.get_rank(tp_group), 2, reduce, tp_gather)
-    sp = MiniMaxH3SequenceParallel(
+    sp = SequenceParallel(
         dist.get_rank(sp_group),
         dist.get_world_size(sp_group),
         sp_gather,

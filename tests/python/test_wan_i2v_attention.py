@@ -135,6 +135,50 @@ def test_processor_fused_rotary_matches_fp32_path() -> None:
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("with_rotary", [False, True])
+def test_sp_overlap_matches_synchronous_wan_attention(with_rotary: bool) -> None:
+    torch.manual_seed(42)
+    attn = WanAttention(dim=256, heads=2, dim_head=128, added_kv_proj_dim=256).to(device="npu:0", dtype=torch.bfloat16)
+    states = torch.randn(1, 20, 256, dtype=torch.bfloat16, device="npu:0")
+    context = torch.randn(1, 769, 256, dtype=torch.bfloat16, device="npu:0")
+    angles = torch.randn(1, 20, 1, 64, device="npu:0").repeat_interleave(2, dim=-1)
+    rotary = (angles.cos(), angles.sin()) if with_rotary else None
+    pending = False
+    completed = 0
+
+    def exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
+        # Exercise both SP layouts locally, including padding on the gathered sequence.
+        scatter, gather = (2, 1) if scatter_heads else (1, 2)
+        return torch.cat(tensor.chunk(2, dim=scatter), dim=gather)
+
+    def async_exchange(tensor: torch.Tensor, scatter_heads: bool) -> Callable[[], torch.Tensor]:
+        nonlocal pending
+        assert not pending, "Only one SP send buffer may be in flight"
+        pending = True
+        result = exchange(tensor, scatter_heads)
+
+        def wait() -> torch.Tensor:
+            nonlocal pending, completed
+            pending = False
+            completed += 1
+            return result
+
+        return wait
+
+    reference = _WanAttentionProcessor(SequenceParallel(0, 2, _identity, exchange))
+    overlap = _WanAttentionProcessor(SequenceParallel(0, 2, _identity, exchange, async_exchange))
+    reference.live_rows = overlap.live_rows = 39
+    with torch.no_grad():
+        attn.set_processor(reference)
+        expected = attn(states, rotary_emb=rotary)
+        expected_cross = attn(states, context)
+        attn.set_processor(overlap)
+        torch.testing.assert_close(attn(states, rotary_emb=rotary), expected, atol=0, rtol=0)
+        assert completed == 2 and not pending
+        torch.testing.assert_close(attn(states, context), expected_cross, atol=0, rtol=0)
+        assert completed == 2 and not pending
+
+
 def test_processor_uses_laser_only_for_self_attention(
     mindiesd_laser: tuple[Callable, list[tuple[int, ...]]],
 ) -> None:

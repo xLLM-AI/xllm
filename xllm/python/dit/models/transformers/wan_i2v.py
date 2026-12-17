@@ -93,28 +93,42 @@ class _WanAttentionProcessor:
         attention_mask: torch.Tensor | None = None,
         rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        image_states = None
-        if encoder_hidden_states is None:
-            context = hidden_states
-        else:
-            # Wan2.1 concatenates CLIP image tokens before 512 UMT5 tokens.
-            image_states = encoder_hidden_states[:, :-512]
-            context = encoder_hidden_states[:, -512:]
+        async_exchange = self._sp.async_exchange if encoder_hidden_states is None else None
+        context = hidden_states if encoder_hidden_states is None else encoder_hidden_states[:, -512:]
         query = attn.norm_q(attn.to_q(hidden_states)).unflatten(-1, (attn.heads, -1))
+        if async_exchange is not None:
+            # Wait after the next projection so only one exchange is in flight.
+            if rotary_emb is not None:
+                query = self._rotary(query, rotary_emb)
+            wait_query = async_exchange(query.contiguous(), True)
+            del query
         key = attn.norm_k(attn.to_k(context)).unflatten(-1, (attn.heads, -1))
+        if async_exchange is not None:
+            if rotary_emb is not None:
+                key = self._rotary(key, rotary_emb)
+            query = wait_query()
+            del wait_query
+            wait_key = async_exchange(key.contiguous(), True)
+            del key
         value = attn.to_v(context).unflatten(-1, (attn.heads, -1))
 
-        if rotary_emb is not None:
+        if async_exchange is not None:
+            key = wait_key()
+            del wait_key
+        elif rotary_emb is not None:
             query = self._rotary(query, rotary_emb)
             key = self._rotary(key, rotary_emb)
         if encoder_hidden_states is None:
-            query = self._sp.exchange(query.contiguous(), True)
-            key = self._sp.exchange(key.contiguous(), True)
+            if async_exchange is None:
+                query = self._sp.exchange(query.contiguous(), True)
+                key = self._sp.exchange(key.contiguous(), True)
             value = self._sp.exchange(value.contiguous(), True)
             output = _attention(query, key, value, self.live_rows, laser=self._laser)
             output = self._sp.exchange(output, False)
         else:
             output = _attention(query, key, value)
+            # Wan2.1 concatenates CLIP image tokens before 512 UMT5 tokens.
+            image_states = encoder_hidden_states[:, :-512]
             image_key = attn.norm_added_k(attn.add_k_proj(image_states)).unflatten(-1, (attn.heads, -1))
             image_value = attn.add_v_proj(image_states).unflatten(-1, (attn.heads, -1))
             output = output + _attention(query, image_key, image_value)

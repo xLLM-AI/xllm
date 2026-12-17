@@ -29,7 +29,13 @@ from transformers import (
 from xllm.python.dit import ComponentLoad
 from xllm.python.dit.models.transformers.wan_i2v import load_transformer
 from xllm.python.dit.models.vaes.wan_vae import WanVAEParallel, load_vae
-from xllm.python.dit.parallel import SequenceParallel, StateDictShard, TensorParallel, load_component_weights
+from xllm.python.dit.parallel import (
+    AsyncExchange,
+    SequenceParallel,
+    StateDictShard,
+    TensorParallel,
+    load_component_weights,
+)
 
 
 class WanI2VPipeline:
@@ -49,12 +55,13 @@ class WanI2VPipeline:
         sp_exchange: Callable[[torch.Tensor, bool], torch.Tensor],
         vae_gather: Callable[[torch.Tensor], torch.Tensor],
         *,
+        sp_exchange_async: AsyncExchange | None = None,
         laser_attention_enabled: bool = False,
     ) -> None:
         self._device = torch.device(device)
         self._is_driver = is_driver
         self._tp = TensorParallel(tp_rank, tp_size, tp_reduce, tp_gather)
-        self._sp = SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange)
+        self._sp = SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange, sp_exchange_async)
         # Only the contiguous VAE group containing the driver produces a video.
         self._participates_in_decode = sp_rank * tp_size + tp_rank < vae_size
         self._vae_parallel = WanVAEParallel(vae_rank, vae_size, vae_gather) if vae_size > 1 else None

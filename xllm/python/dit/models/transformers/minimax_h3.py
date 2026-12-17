@@ -122,11 +122,6 @@ def _fused_tp_matmul(
 
 
 @dataclass(frozen=True)
-class MiniMaxH3SequenceParallel(SequenceParallel):
-    async_exchange: Callable[[torch.Tensor, bool], Callable[[], torch.Tensor]] | None = None
-
-
-@dataclass(frozen=True)
 class PackedLayout:
     positions: torch.Tensor
     tags: torch.Tensor
@@ -383,7 +378,7 @@ def _dense_attention(
     query = _normalize(attn.to_q(states).unflatten(-1, (-1, attn.head_dim)), attn.norm_q)
     local_heads = query.size(2)
     head_padding = (-local_heads) % sp.size if sp is not None else 0
-    async_exchange = sp.async_exchange if isinstance(sp, MiniMaxH3SequenceParallel) else None
+    async_exchange = sp.async_exchange if sp is not None else None
 
     def _exchange(projected: torch.Tensor) -> Callable[[], torch.Tensor]:
         if head_padding:

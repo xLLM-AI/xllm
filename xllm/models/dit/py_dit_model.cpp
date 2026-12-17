@@ -111,6 +111,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
           .attr("get_pipeline_class")(context.model_type());
   const DiTConfig& config = DiTConfig::get_instance();
   const bool minimax_h3 = context.model_type() == "MiniMaxH3ModularPipeline";
+  const bool wan_i2v = context.model_type() == "WanImageToVideoPipeline";
   py::kwargs pipeline_args;
   pipeline_args["laser_attention_enabled"] =
       config.dit_laser_attention_enabled();
@@ -218,7 +219,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       });
     }
   }
-  if (minimax_h3 && group_size(sp) > 1 &&
+  if ((minimax_h3 || wan_i2v) && group_size(sp) > 1 &&
       config.dit_sp_communication_overlap()) {
     pipeline_args["sp_exchange_async"] =
         py::cpp_function([sp](const torch::Tensor& input, bool scatter_heads) {
@@ -286,7 +287,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
         }));
   }
 #endif
-  if (minimax_h3 || context.model_type() == "WanImageToVideoPipeline") {
+  if (minimax_h3 || wan_i2v) {
     CHECK_EQ(parallel.cfg_size(), 1);
     CHECK_EQ(parallel.dp_size(), 1);
     pipeline_.attr("set_cache_reduce_mean")(
