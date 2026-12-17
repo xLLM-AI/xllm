@@ -17,7 +17,8 @@ xllm-service = "xllm_service.launch_server:main"
 
 [tool.setuptools]
 packages = ["xllm_service"]
-package-dir = {"" = "python"}
+package-dir = {xllm_service = "."}
+include-package-data = false
 
 [tool.setuptools.dynamic]
 version = {file = ["version.txt"]}
