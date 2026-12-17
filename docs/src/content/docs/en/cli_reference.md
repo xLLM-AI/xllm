@@ -271,6 +271,9 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | `dit_debug_print` | `bool` | `false` | Whether to print debug information for DiT models. |
 | `dit_generation_image_area_max` | `int64` | `0` | Maximum allowed image area (`width * height`) for image generation requests. `0` means no limit. |
 | `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 task type: `fl2va` or `ref2va`. |
+| `dit_video_max_jobs` | `int32` | `64` | Maximum number of active and retained video jobs per server. |
+| `dit_video_results_mib` | `int32` | `1024` | Per-server memory budget for retained MP4s in MiB. |
+| `dit_video_ttl_s` | `int32` | `3600` | Retention of finished video jobs in seconds. |
 | `dit_video_encoder_device` | `string` | `""` | Enable raw MiniMax-H3 prompts at `/v1/videos` on the serving port. Set to `cpu` or a dedicated encoder device. Empty disables this endpoint. |
 | `dit_online_quantization` | `string` | `"none"` | Online DiT quantization mode. `none` disables online quantization. `w8a8_dynamic` loads the original floating-point checkpoint and applies W8A8 to the attention and FFN projections in the main DiT blocks, with BF16 projection outputs. Available for Python MiniMax-H3 T2VA (`dit_h3_task_type=fl2va`, text-only requests) on Ascend NPU and Ref2VA (`dit_h3_task_type=ref2va`) on Ascend A3 under the respective parallelism requirements. |
 | `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | Enable Python MiniMax-H3 RainFusion with TileLang. T2VA (`fl2va` without keyframes) uses the existing 4- or 8-rank FL2VA topologies on Ascend A2 or A3. Ref2VA supports TP2/SP2/VAE4, TP2/SP4/VAE8, TP4/SP2/VAE8 and TP8/SP1/VAE8 on 910B2, or TP2/SP8/VAE16 on A3. Eligible 50-step requests use sparse attention at zero-based steps `[8, 36)`. FL2VA keyframes, other step counts and unsupported token geometries use dense attention. |

@@ -53,7 +53,8 @@ DiTMaster::DiTMaster(const Options& options) : Master(options) {
              *request_policy.required_batch_size);
   }
   request_validator_ = request_policy.validator;
-  CHECK(request_policy.supports_video_prompts ||
+  video_prompt_ = request_policy.video_prompt;
+  CHECK(video_prompt_.has_value() ||
         DiTConfig::get_instance().dit_video_encoder_device().empty())
       << "The loaded pipeline does not support raw video prompts";
 
@@ -128,9 +129,9 @@ void DiTMaster::handle_request(DiTRequestParams params,
                                std::optional<Call*> call,
                                DiTOutputCallback callback) {
   scheduler_->incr_pending_requests(1);
-  auto cb = [callback = std::move(callback)](const DiTRequestOutput& output) {
+  auto cb = [callback = std::move(callback)](DiTRequestOutput output) {
     output.log_request_status();
-    return callback(output);
+    return callback(std::move(output));
   };
 
   // add into the queue

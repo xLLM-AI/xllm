@@ -17,9 +17,7 @@
 
 from __future__ import annotations
 
-from io import BytesIO
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Any
 
 import torch
@@ -38,7 +36,7 @@ from diffusers.modular_pipelines.modular_pipeline import SequentialPipelineBlock
 from PIL import Image
 from transformers import Qwen2TokenizerFast, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 
-from xllm.python.dit.video_request import Media
+DecodedMedia = list[tuple[str, torch.Tensor, dict[str, Any]]]
 
 
 class _ConditioningPipeline(MiniMaxH3ModularPipeline):
@@ -54,25 +52,29 @@ class _ConditioningBlocks(SequentialPipelineBlocks):
     block_names = ["before_encode", "text_encoder"]
 
 
-def _image(data: bytes) -> Image.Image:
-    with Image.open(BytesIO(data)) as image:
-        return image.convert("RGB")
-
-
-def _reference(item: Media) -> MiniMaxH3Reference:
-    if item.modality == "image":
-        return MiniMaxH3ImageReference(image=_image(item.data))
-    with NamedTemporaryFile() as source:
-        source.write(item.data)
-        source.flush()
-        if item.modality == "audio":
-            return MiniMaxH3AudioReference.from_file(source.name)
-        video = MiniMaxH3VideoReference.from_file(source.name)
-        if item.use_audio:
-            if not video.has_audio:
-                raise ValueError("Requested a soundtrack from a video without audio")
-            return video
-        return MiniMaxH3VideoReference(frames=video.frames, fps=video.fps)
+def _references(media: DecodedMedia) -> list[MiniMaxH3Reference]:
+    references: list[MiniMaxH3Reference] = []
+    for index, (name, tensor, params) in enumerate(media):
+        if name == "image":
+            references.append(MiniMaxH3ImageReference(image=tensor))
+        elif name == "prompt_audio":
+            references.append(MiniMaxH3AudioReference(audio=tensor, sample_rate=32000))
+        elif name == "prompt_video":
+            # Native decoding places the selected soundtrack immediately after its video.
+            audio = (
+                media[index + 1][1]
+                if index + 1 < len(media) and media[index + 1][0] == "prompt_audio_in_video"
+                else None
+            )
+            references.append(
+                MiniMaxH3VideoReference(
+                    frames=tensor,
+                    fps=params["prompt_video_fps"],
+                    audio=audio,
+                    sample_rate=32000 if audio is not None else None,
+                )
+            )
+    return references
 
 
 class MiniMaxH3Conditioner:
@@ -99,18 +101,18 @@ class MiniMaxH3Conditioner:
 
     @torch.inference_mode()
     def encode(
-        self, prompt: str, task: str, media: list[Media], width: int, height: int, num_frames: int
+        self, prompt: str, task: str, media: DecodedMedia, width: int, height: int, num_frames: int
     ) -> tuple[torch.Tensor, list[int]]:
         # The encoder thread has its own current device.
         if self._device.type == "npu":
             torch.npu.set_device(self._device)
         inputs: dict[str, Any] = {"prompt": prompt}
         if task == "ref2va":
-            inputs.update(references=[_reference(item) for item in media], num_frames=num_frames)
+            inputs.update(references=_references(media), num_frames=num_frames)
         elif media:
-            for index, item in enumerate(media):
-                anchor = "last_image" if index or item.name == "last_image" else "image"
-                inputs[anchor] = _image(item.data)
+            for index, (name, tensor, _) in enumerate(media):
+                anchor = "last_image" if index or name == "last_image" else "image"
+                inputs[anchor] = Image.fromarray(tensor.permute(1, 2, 0).numpy())
         if media:
             inputs.update(width=width, height=height)
         state = self._pipeline(**inputs)

@@ -147,5 +147,7 @@ class VideoPromptEncoder:
         spec.model = self._model
         return spec
 
-    def encode(self, spec: VideoRequest) -> tuple[torch.Tensor, list[int]]:
-        return self._encoder.encode(spec.prompt, spec.task, spec.media_sources, *spec.dimensions, spec.frames)
+    def encode(
+        self, spec: VideoRequest, decoded: list[tuple[str, torch.Tensor, dict[str, Any]]]
+    ) -> tuple[torch.Tensor, list[int]]:
+        return self._encoder.encode(spec.prompt, spec.task, decoded, *spec.dimensions, spec.frames)
