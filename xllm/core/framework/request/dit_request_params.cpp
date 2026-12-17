@@ -215,6 +215,10 @@ void fill_generation_params(DiTGenerationParams& generation_params,
 
 const char* minimax_h3_generation_reject_reason(
     const DiTGenerationParams& generation_params) {
+  // H3 materializes all step layouts before the first cancellation point.
+  if (generation_params.num_inference_steps > 1000) {
+    return "MiniMax-H3 supports at most 1000 inference steps";
+  }
   if (generation_params.num_videos_per_prompt != 1) {
     return "MiniMax-H3 currently supports num_videos_per_prompt=1";
   }

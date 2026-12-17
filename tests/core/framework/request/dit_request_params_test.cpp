@@ -557,6 +557,17 @@ TEST(DiTRequestParamsVerifyTest, MiniMaxH3ValidVideoRequestPasses) {
       [](DiTRequestOutput /*unused*/) -> bool { return true; }));
 }
 
+TEST(DiTRequestParamsVerifyTest, MiniMaxH3BoundsScheduleBeforeDispatch) {
+  proto::VideoGenerationRequest request = MakeVideoRequest();
+  request.set_model("MiniMax-H3");
+  request.mutable_parameters()->set_num_inference_steps(1000);
+  DiTRequestParams valid(request, "rid", "rtime");
+  EXPECT_TRUE(valid.verify_params([](DiTRequestOutput) { return true; }));
+  request.mutable_parameters()->set_num_inference_steps(1001);
+  DiTRequestParams excessive(request, "rid", "rtime");
+  EXPECT_TRUE(VerifyFailsWithInvalidArgument(excessive));
+}
+
 TEST(DiTRequestParamsVerifyTest, MiniMaxH3NumVideosPerPromptRejected) {
   proto::VideoGenerationRequest request = MakeVideoRequest();
   request.set_model("MiniMax-H3");

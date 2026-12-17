@@ -67,6 +67,21 @@ class LaunchServerArgumentsTest(unittest.TestCase):
             check=False,
         )
 
+    def test_video_shutdown_drains_leader_before_workers(self) -> None:
+        leader, worker = mock.Mock(), mock.Mock()
+        leader.poll.side_effect = [KeyboardInterrupt, 0, 0]
+        worker.poll.side_effect = [None, 0]
+        worker.terminate.side_effect = lambda: leader.wait.assert_called_once_with(timeout=75)
+        processes = [launch_server.ServerProcess(i, proc, None) for i, proc in enumerate((leader, worker))]
+        self.assertEqual(launch_server._wait_for_processes(processes, drain_timeout=75), 130)
+        worker.terminate.assert_called_once()
+
+    def test_video_timeout_is_launcher_only(self) -> None:
+        result = self._run_serve("model", "--video-drain-timeout=75", "--dit_video_encoder_device=cpu")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("--video-drain-timeout=75", json.loads(result.stdout))
+        self.assertNotEqual(self._run_serve("model", "--video-drain-timeout=-1").returncode, 0)
+
     def test_model_forms_preserve_server_flag_values(self) -> None:
         model_path = str(self.root / "model with spaces")
         for model_args, expected in (

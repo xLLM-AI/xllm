@@ -125,6 +125,7 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
     std::tie(generation.width, generation.height) =
         spec.attr("dimensions").cast<std::pair<int32_t, int32_t>>();
     generation.num_frames = prompt.frames;
+    generation.num_inference_steps = params.num_inference_steps();
     generation.video_fps = params.fps();
     generation.use_seconds = !spec.attr("seconds").is_none();
     if (generation.use_seconds) {
