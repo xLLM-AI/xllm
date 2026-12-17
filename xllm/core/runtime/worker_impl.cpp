@@ -244,13 +244,6 @@ void WorkerImpl::initialize_eplb(const ModelContext& context) {
   }
 }
 
-void WorkerImpl::prepare_expert_input(ExpertInput& input) const {
-  if (expert_load_data_.defined()) {
-    // Python/TORCH models also record loads without NPU mapping metadata.
-    input.expert_load_data = expert_load_data_;
-  }
-}
-
 void WorkerImpl::begin_shutdown() { schedule_overlap_.shutdown(); }
 
 void WorkerImpl::drain_pending_execution() {
@@ -344,7 +337,7 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
     }
     create_options.layer_cache_owned(std::move(layer_cache_owned));
   }
-  if (create_options.enable_indexer_cache()) {
+  if (create_options.enable_indexer_cache() && !cache_layout_->is_grouped()) {
     CHECK_EQ(kv_cache_shape.has_index_cache_scale_shape(),
              create_options.enable_indexer_cache_quant())
         << "Indexer cache shape and worker quantization config must agree.";
@@ -931,6 +924,9 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
   auto& params = processed_input.input_params;
   params.meta.num_speculative_tokens = options_.num_speculative_tokens();
   prepare_model_input(processed_input);
+  if (expert_load_data_.defined()) {
+    params.expert.expert_load_data = expert_load_data_;
+  }
   if (params.meta.num_sequences != 0 ||
       (processed_input.token_ids.defined() &&
        processed_input.token_ids.numel() != 0)) {
@@ -963,7 +959,6 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
     if (owns_npu_parallel_input_prepare() && uses_npu_dp_ep_padding()) {
       prepare_dp_ep_padding(params);
     }
-    prepare_expert_input(params.expert);
 #endif
 
     if (has_request_state_cache()) {
@@ -1438,7 +1433,7 @@ torch::Tensor WorkerImpl::compute_logits(
     const ModelOutput& model_output,
     const SamplingParameters& sampling_params,
     const ParallelInput& parallel,
-    bool return_selected_hidden,
+    LmHeadOutput lm_head_output,
     torch::Tensor& indices,
     torch::Tensor& selected_hidden) {
   if (sampling_params.num_sample_seqs() == 0) {
@@ -1453,7 +1448,13 @@ torch::Tensor WorkerImpl::compute_logits(
   }
   const bool reuse_lm_head_hidden = options_.num_speculative_tokens() > 0 &&
                                     !model_output.aux_hidden_states.defined();
-  if (return_selected_hidden || reuse_lm_head_hidden) {
+  if (lm_head_output == LmHeadOutput::HIDDEN_ONLY) {
+    selected_hidden =
+        hidden_states.index_select(/*dim=*/0, indices.to(torch::kLong));
+    return {};
+  }
+  if (lm_head_output == LmHeadOutput::LOGITS_AND_HIDDEN ||
+      reuse_lm_head_hidden) {
     torch::Tensor logits =
         model_->logits(hidden_states, indices, selected_hidden);
     if (!selected_hidden.defined()) {

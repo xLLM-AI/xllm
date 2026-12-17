@@ -1,11 +1,13 @@
 include(cc_library)
 
-# Mooncake uses find_path/find_library. Supply the same vcpkg target and
-# headers even when an older system xxHash is installed or cached.
-unset(XXHASH_INCLUDE_DIR CACHE)
-unset(XXHASH_LIBRARY CACHE)
-get_target_property(XXHASH_INCLUDE_DIR xxHash::xxhash INTERFACE_INCLUDE_DIRECTORIES)
-set(XXHASH_LIBRARY xxHash::xxhash)
+# Mooncake creates an imported target from a library path. Use the same
+# vcpkg headers and binary as xLLM, even with a cached system xxHash.
+get_target_property(MOONCAKE_XXHASH_INCLUDE_DIR xxHash::xxhash INTERFACE_INCLUDE_DIRECTORIES)
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+  get_target_property(MOONCAKE_XXHASH_LIBRARY xxHash::xxhash IMPORTED_LOCATION_DEBUG)
+else()
+  get_target_property(MOONCAKE_XXHASH_LIBRARY xxHash::xxhash IMPORTED_LOCATION_RELEASE)
+endif()
 set(BUILD_UNIT_TESTS OFF)
 add_subdirectory(Mooncake)
 
@@ -13,7 +15,6 @@ target_include_directories(mooncake_store PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/Mooncake/mooncake-transfer-engine/include
 )
 
-find_package(yalantinglibs CONFIG REQUIRED)
 if(TARGET ascend_transport)
   target_link_libraries(ascend_transport PUBLIC yalantinglibs::yalantinglibs)
 endif()
@@ -34,4 +35,17 @@ endif()
 ## -> In modern CMake, the best practice is to explicitly declare a target's dependencies, allowing CMake to automatically determine the correct linking order. 
 ## -> The following code is added to prevent symbol resolution errors when xllm links against mooncake-related static libraries.
 target_link_libraries(mooncake_store PUBLIC transfer_engine cachelib_memory_allocator)
-target_link_libraries(cachelib_memory_allocator PRIVATE Folly::folly glog::glog)
+# Keep the bundled static OpenSSL from interposing Python's system OpenSSL.
+target_link_options(mooncake_store PRIVATE
+  "LINKER:--exclude-libs,libssl.a:libcrypto.a")
+# Mooncake's standalone Folly/fmt shims must not shadow xLLM's full Folly.
+# Mixing their configuration headers turns weak allocator symbols into strong
+# references and breaks consumers of the vcpkg Folly library.
+foreach(include_property INCLUDE_DIRECTORIES INTERFACE_INCLUDE_DIRECTORIES)
+  get_target_property(cachelib_includes cachelib_memory_allocator ${include_property})
+  list(FILTER cachelib_includes EXCLUDE
+       REGEX "/cachelib_memory_allocator/(include|fake_include)$")
+  set_property(TARGET cachelib_memory_allocator PROPERTY ${include_property}
+               ${cachelib_includes})
+endforeach()
+target_link_libraries(cachelib_memory_allocator PUBLIC Folly::folly PRIVATE glog::glog)

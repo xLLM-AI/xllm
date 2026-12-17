@@ -149,84 +149,77 @@ IndexerImpl::IndexerImpl(int64_t dim,
                                                   /*normalize=*/true);
   hadamard_matrix_ =
       hadamard_matrix_.to(options.device(), options.dtype().toScalarType());
-
-  // indexer config
-  // TODO: this part should be obtained via model config instead
-  q_rope_at_front_ = true;
 }
 
-IndexerRuntimeContext IndexerImpl::prepare_runtime_context(
-    const torch::Tensor& k_current_dense,
+kernel::MaskedIndexerSelectPagedKVParams IndexerImpl::prepare_indexer_params(
+    torch::Tensor k_current_dense,
     torch::Tensor& k_cache_paged,
-    const torch::Tensor& q,
-    const torch::Tensor& weights,
+    torch::Tensor q,
+    torch::Tensor weights,
     const AttentionMetadata& attn_metadata,
     bool is_prefill,
-    int64_t num_tokens,
-    const std::optional<torch::Tensor>& q_scale,
+    std::optional<torch::Tensor> q_scale,
     const std::optional<torch::Tensor>& k_cache_scale) {
-  IndexerRuntimeContext ctx;
+  kernel::MaskedIndexerSelectPagedKVParams params;
+  const auto num_tokens = q.size(/*dim=*/0);
+  params.kv_cache_block_table = attn_metadata.block_table;
+  params.softmax_scale = softmax_scale_;
+  params.kv_cache_block_size =
+      ::xllm::KVCacheConfig::get_instance().block_size();
   auto device = attn_metadata.block_table.device();
-  ctx.q_scale = q_scale;
+  params.q_scale = std::move(q_scale);
   if (k_cache_scale.has_value()) {
     CHECK(k_cache_paged.dtype() == torch::kChar)
         << "Indexer cache INT8 requires int8 paged index cache.";
   }
 
-  // Allocate context_lens buffer
-  ctx.new_context_lens = torch::empty(
+  params.sparse_context_lens = torch::empty(
       {num_tokens}, torch::TensorOptions().dtype(torch::kInt32).device(device));
 
   if (is_prefill) {
-    // Prefill: flatten Q and weights
-    ctx.q = q;
-    ctx.weights = weights;
-    ctx.cu_seq_q_lens = attn_metadata.q_cu_seq_lens;
-    ctx.k_block_table = std::nullopt;
+    params.query = std::move(q);
+    params.weights = std::move(weights);
+    params.cu_seq_q_lens = attn_metadata.q_cu_seq_lens;
 
-    ctx.new_block_tables = torch::empty(
+    params.sparse_block_table = torch::empty(
         {num_tokens, index_topk_},
         torch::TensorOptions().dtype(torch::kInt32).device(device));
 
     if (attn_metadata.is_chunked_prefill()) {
       // NOTE: the kv_cu_seq_lens should already include the history tokens
-      ctx.cu_seq_k_lens = attn_metadata.kv_cu_seq_lens;
-      ctx.k_context_lens = torch::diff(ctx.cu_seq_k_lens);
-      std::tie(ctx._storage_k_full, ctx.k_scale_cache) =
+      params.cu_seq_k_lens = attn_metadata.kv_cu_seq_lens;
+      params.k_context_lens = torch::diff(attn_metadata.kv_cu_seq_lens);
+      std::tie(params.k_cache, params.k_scale_cache) =
           gather_dense_indexer_cache(
               k_cache_paged, attn_metadata, k_cache_scale);
-      ctx.k_cache_tensor = ctx._storage_k_full;
     } else {
-      // Standard prefill: k is dense
-      ctx.cu_seq_k_lens = attn_metadata.q_cu_seq_lens;
-      ctx.k_context_lens = attn_metadata.kv_seq_lens;
-      ctx.k_cache_tensor = k_current_dense;
+      params.cu_seq_k_lens = attn_metadata.q_cu_seq_lens;
+      params.k_context_lens = attn_metadata.kv_seq_lens;
+      params.k_cache = std::move(k_current_dense);
     }
   } else {
-    // Decode mode
     int64_t batch_size = attn_metadata.kv_seq_lens.size(0);
     const int64_t seq_len = batch_size == 0 ? 1 : num_tokens / batch_size;
 
-    // Reshape q and weights for decode
-    ctx.q = q.view({batch_size, seq_len, n_heads_, head_dim_});
-    if (ctx.q_scale.has_value()) {
-      ctx.q_scale = ctx.q_scale.value().view({batch_size, seq_len, n_heads_});
+    params.query = q.view({batch_size, seq_len, n_heads_, head_dim_});
+    if (params.q_scale.has_value()) {
+      params.q_scale =
+          params.q_scale.value().view({batch_size, seq_len, n_heads_});
     }
-    ctx.weights = weights.view({batch_size, seq_len, n_heads_});
+    params.weights = weights.view({batch_size, seq_len, n_heads_});
 
-    ctx.new_block_tables = torch::empty(
+    params.sparse_block_table = torch::empty(
         {batch_size, seq_len, index_topk_},
         torch::TensorOptions().dtype(torch::kInt32).device(device));
 
-    ctx.cu_seq_q_lens = std::nullopt;
-    ctx.cu_seq_k_lens = attn_metadata.q_cu_seq_lens;
-    ctx.k_block_table = attn_metadata.block_table;
-    ctx.k_cache_tensor = k_cache_paged;
-    ctx.k_scale_cache = append_scale_dim(k_cache_scale);
-    ctx.k_context_lens = attn_metadata.kv_seq_lens;
+    params.cu_seq_k_lens = attn_metadata.q_cu_seq_lens;
+    params.k_cache = k_cache_paged;
+    params.k_scale_cache = append_scale_dim(k_cache_scale);
+    params.k_context_lens = attn_metadata.kv_seq_lens;
   }
 
-  return ctx;
+  params.q_scale = append_scale_dim(params.q_scale);
+  return params;
 }
 
 torch::Tensor IndexerImpl::preprocess_indexer_q(
@@ -312,7 +305,7 @@ IndexerImpl::preprocess_indexer_q_fused(const torch::Tensor& q_norm,
   q_params.position_id = positions;
   q_params.quant_mode = quantize_output ? "dynamic_per_token" : "none";
   q_params.interleaved = rotary_emb_->get_interleaved();
-  q_params.rope_at_front = q_rope_at_front_;
+  q_params.rope_at_front = true;
   kernel::fused_indexer_q(q_params);
   return {output, output_scale};
 }
@@ -598,37 +591,11 @@ IndexerImpl::gather_dense_indexer_cache(
 }
 
 std::tuple<torch::Tensor, torch::Tensor> IndexerImpl::run_indexer_select_kernel(
-    const AttentionMetadata& attn_metadata,
-    bool is_prefill,
-    IndexerRuntimeContext& ctx) {
-  // Call masked indexer select paged kv
-  kernel::MaskedIndexerSelectPagedKVParams params;
-  params.query = ctx.q;
-  params.k_cache = ctx.k_cache_tensor;
-  params.weights = ctx.weights;
-  params.kv_cache_block_table = attn_metadata.block_table;
-  params.cu_seq_q_lens = ctx.cu_seq_q_lens;
-  params.cu_seq_k_lens = ctx.cu_seq_k_lens;
-  params.k_context_lens = ctx.k_context_lens;
-  params.k_cache_block_table = ctx.k_block_table;
-  params.is_prefill = is_prefill;
-  params.softmax_scale = softmax_scale_;
-  params.q_scale = append_scale_dim(ctx.q_scale);
-  params.k_scale_cache = ctx.k_scale_cache;
-  params.index_topk = index_topk_;
-  params.kv_cache_block_size =
-      ::xllm::KVCacheConfig::get_instance().block_size();
-  params.sparse_block_table = ctx.new_block_tables;
-  params.sparse_context_lens = ctx.new_context_lens;
-
-  xllm::kernel::masked_indexer_select_paged_kv(params);
-
-  if (!is_prefill) {
-    ctx.new_block_tables =
-        ctx.new_block_tables.view({-1, ctx.new_block_tables.size(-1)});
-  }
-
-  return {ctx.new_block_tables, ctx.new_context_lens};
+    const kernel::MaskedIndexerSelectPagedKVParams& params) {
+  kernel::masked_indexer_select_paged_kv(params);
+  const auto& table = params.sparse_block_table;
+  return {table.dim() == 3 ? table.view({-1, table.size(/*dim=*/-1)}) : table,
+          params.sparse_context_lens};
 }
 
 std::tuple<torch::Tensor, torch::Tensor>
@@ -717,12 +684,9 @@ IndexerImpl::run_indexer_select_kernel_cp_segmented(
     params.cu_seq_q_lens = cu_seq_q_lens_seg;
     params.cu_seq_k_lens = cu_seq_k_lens_seg;
     params.k_context_lens = k_context_lens_seg;
-    params.k_cache_block_table = std::nullopt;
-    params.is_prefill = true;
     params.softmax_scale = softmax_scale_;
     params.q_scale = append_scale_dim(q_scale_seg);
     params.k_scale_cache = k_scale_seg;
-    params.index_topk = index_topk_;
     params.kv_cache_block_size =
         ::xllm::KVCacheConfig::get_instance().block_size();
     params.sparse_block_table = out_block_seg;
@@ -740,9 +704,7 @@ std::tuple<torch::Tensor, torch::Tensor> IndexerImpl::forward(
     torch::Tensor& k_cache,
     const AttentionMetadata& attn_metadata,
     bool is_prefill,
-    const std::optional<torch::Tensor>& k_cache_scale,
-    const std::optional<torch::Tensor>& mask) {
-  (void)mask;
+    const std::optional<torch::Tensor>& k_cache_scale) {
   torch::Tensor q, k, weights;
   std::optional<torch::Tensor> q_scale = std::nullopt;
   std::optional<torch::Tensor> k_scale = std::nullopt;
@@ -755,21 +717,19 @@ std::tuple<torch::Tensor, torch::Tensor> IndexerImpl::forward(
                                 is_prefill,
                                 /*write_k_cache=*/true,
                                 k_cache_scale);
-  // Unified parameter setup for both prefill and decode modes
-  IndexerRuntimeContext ctx = prepare_runtime_context(k,
-                                                      k_cache,
-                                                      q,
-                                                      weights,
-                                                      attn_metadata,
-                                                      is_prefill,
-                                                      x.size(0),
-                                                      q_scale,
-                                                      k_cache_scale);
+  auto params = prepare_indexer_params(std::move(k),
+                                       k_cache,
+                                       std::move(q),
+                                       std::move(weights),
+                                       attn_metadata,
+                                       is_prefill,
+                                       std::move(q_scale),
+                                       k_cache_scale);
   if (is_prefill && !attn_metadata.is_chunked_prefill()) {
-    ctx.k_scale_cache = k_scale;
+    params.k_scale_cache = k_scale;
   }
 
-  return run_indexer_select_kernel(attn_metadata, is_prefill, ctx);
+  return run_indexer_select_kernel(params);
 }
 
 torch::Tensor IndexerImpl::score_dcp_local_candidates(
@@ -942,25 +902,21 @@ DcpIndexerLocalCandidates IndexerImpl::forward_dcp_local(
                                 /*is_prefill=*/false,
                                 /*write_k_cache=*/true,
                                 k_cache_scale);
-  IndexerRuntimeContext ctx = prepare_runtime_context(k,
-                                                      k_cache,
-                                                      q,
-                                                      weights,
-                                                      attn_metadata,
-                                                      /*is_prefill=*/false,
-                                                      x.size(0),
-                                                      q_scale,
-                                                      k_cache_scale);
-  torch::Tensor local_slots;
-  torch::Tensor context_lens;
-  std::tie(local_slots, context_lens) =
-      run_indexer_select_kernel(attn_metadata, /*is_prefill=*/false, ctx);
-  return finalize_local_candidates(ctx.q,
-                                   ctx.weights,
+  auto params = prepare_indexer_params(k,
+                                       k_cache,
+                                       q,
+                                       weights,
+                                       attn_metadata,
+                                       /*is_prefill=*/false,
+                                       q_scale,
+                                       k_cache_scale);
+  auto [local_slots, context_lens] = run_indexer_select_kernel(params);
+  return finalize_local_candidates(params.query,
+                                   params.weights,
                                    k_cache,
                                    local_slots,
                                    context_lens,
-                                   ctx.q_scale,
+                                   q_scale,
                                    k_cache_scale);
 }
 
@@ -984,20 +940,16 @@ DcpIndexerLocalCandidates IndexerImpl::forward_dcp_local_prefill(
                                 /*write_k_cache=*/true,
                                 k_cache_scale);
 
-  IndexerRuntimeContext ctx = prepare_runtime_context(k,
-                                                      k_cache,
-                                                      q,
-                                                      weights,
-                                                      selector_metadata,
-                                                      /*is_prefill=*/false,
-                                                      x.size(0),
-                                                      q_scale,
-                                                      k_cache_scale);
+  auto params = prepare_indexer_params(k,
+                                       k_cache,
+                                       q,
+                                       weights,
+                                       selector_metadata,
+                                       /*is_prefill=*/false,
+                                       q_scale,
+                                       k_cache_scale);
 
-  torch::Tensor local_slots;
-  torch::Tensor context_lens;
-  std::tie(local_slots, context_lens) =
-      run_indexer_select_kernel(selector_metadata, /*is_prefill=*/false, ctx);
+  auto [local_slots, context_lens] = run_indexer_select_kernel(params);
   return finalize_local_candidates(
       q, weights, k_cache, local_slots, context_lens, q_scale, k_cache_scale);
 }
@@ -1016,20 +968,16 @@ DcpIndexerLocalCandidates IndexerImpl::forward_dcp_local_prefill_from_cp(
   write_prefill_k_cache(
       pre_out.k_local, k_cache, prefill_metadata.slot_mapping, k_cache_scale);
 
-  IndexerRuntimeContext ctx = prepare_runtime_context(pre_out.k_local,
-                                                      k_cache,
-                                                      q,
-                                                      pre_out.weights,
-                                                      selector_metadata,
-                                                      /*is_prefill=*/false,
-                                                      q.size(0),
-                                                      q_scale,
-                                                      k_cache_scale);
+  auto params = prepare_indexer_params(pre_out.k_local,
+                                       k_cache,
+                                       q,
+                                       pre_out.weights,
+                                       selector_metadata,
+                                       /*is_prefill=*/false,
+                                       q_scale,
+                                       k_cache_scale);
 
-  torch::Tensor local_slots;
-  torch::Tensor context_lens;
-  std::tie(local_slots, context_lens) =
-      run_indexer_select_kernel(selector_metadata, /*is_prefill=*/false, ctx);
+  auto [local_slots, context_lens] = run_indexer_select_kernel(params);
   return finalize_local_candidates(q,
                                    pre_out.weights,
                                    k_cache,

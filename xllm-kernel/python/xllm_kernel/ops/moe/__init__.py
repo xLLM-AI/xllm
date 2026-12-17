@@ -97,10 +97,22 @@ def dispatch_ffn_combine(
     group: str,
     max_output_size: int,
     swiglu_limit: float,
+    world_size: int,
 ) -> torch.Tensor:
     """Run fused EP dispatch, W8A8 expert projections, and combine with packed NZ expert weights."""
     return _DISPATCH_FFN_COMBINE.get_prepared().function(
-        x, weight1, weight2, expert_ids, scale1, scale2, probs, active_mask, group, max_output_size, swiglu_limit
+        x,
+        weight1,
+        weight2,
+        expert_ids,
+        scale1,
+        scale2,
+        probs,
+        active_mask,
+        group,
+        max_output_size,
+        swiglu_limit,
+        world_size,
     )
 
 

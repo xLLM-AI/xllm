@@ -50,6 +50,8 @@ class DiTConfig final {
          "dit_debug_print",
          "dit_laser_attention_enabled",
          "dit_h3_task_type",
+         "dit_video_encoder_device",
+         "dit_video_conditioning_cache_mib",
          "dit_online_quantization",
          "dit_minimax_h3_video_vae_fp16",
          "dit_minimax_h3_rainfusion_enabled",
@@ -81,6 +83,8 @@ class DiTConfig final {
   PROPERTY(bool, dit_laser_attention_enabled) = false;
 
   PROPERTY(std::string, dit_h3_task_type) = "fl2va";
+  PROPERTY(std::string, dit_video_encoder_device) = "";
+  PROPERTY(uint64_t, dit_video_conditioning_cache_mib) = 256;
 
   PROPERTY(std::string, dit_online_quantization) = "none";
 

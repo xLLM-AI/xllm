@@ -273,6 +273,23 @@ TEST(OptionsTest, ValidatesNativeFP8BeforeEngineCreation) {
   options.validate(kModelType);
 }
 
+TEST(OptionsTest, RejectsNativeV41BoundedReplayAtStartup) {
+  EXPECT_DEATH(
+      {
+        KVCacheConfig::get_instance().enable_swa_bounded_replay(true);
+        Options options;
+        options.model_impl("native").validate("deepseek_v41");
+      },
+      "SWA bounded replay requires the Python model");
+}
+
+TEST(OptionsTest, V41DSparkDraftRequiresPython) {
+  Options options;
+  options.model_impl("python").validate("deepseek_v41_dspark");
+  EXPECT_DEATH(options.model_impl("native").validate("deepseek_v41_dspark"),
+               "DeepSeek-V4.1 DSpark requires the Python model implementation");
+}
+
 TEST(OptionsTest, ResolvePrefillAutoAndExplicitChunks) {
   Options default_options;
   default_options.resolve_prefill_options();

@@ -59,42 +59,31 @@ xllm serve \
 
 ## 异步视频任务
 
-如需直接传入提示词，在上方 `xllm serve` 命令中添加 `--video-api-port=8010`。默认在 CPU 上加载配套的
-Qwen3-VL 编码器，也可用 `--encoder-device` 指定独立设备。在 H3 环境安装
-`aiohttp` 和 `pydantic>=2`。
+如需直接传入提示词，安装 `pydantic>=2`，在上方命令中添加 `--dit_video_encoder_device=cpu`，
+由主节点加载 Qwen3-VL 编码器。也可将 `cpu` 换为独立设备。
 
 ```bash
-curl http://127.0.0.1:8010/v1/videos -H 'Content-Type: application/json' \
+curl http://127.0.0.1:8000/v1/videos -H 'Content-Type: application/json' \
   -d '{"prompt":"Three cats walk along a beach"}'
 ```
 
 `POST /v1/videos` 创建任务。`GET /v1/videos` 列出任务，
 `GET /v1/videos/{id}` 查询生命周期和进度，
 `GET /v1/videos/{id}/content?index=0&wait=true` 等待并下载结果。
-`DELETE /v1/videos/{id}` 取消活动任务或删除已完成记录。结果在内存保留一小时，
-默认最多 64 个任务。可重复指定 `--fl2va-url`、`--ref2va-url` 配置各分区。
-
-网关默认每帧最多 1,032,192 像素（`--max-image-area`），已保存和接收中的 MP4
-共用 1024 MiB（`--result-cache-mib`）。优先淘汰最早提交的已结束任务，活动任务超出预算时生成失败。
-
-`xllm serve` 自动管理本机进度和取消，受控任务每步增加一次跨卡同步。
-跨主机时在远端 `xllm serve` 指定可访问的 `--host`，并添加
-`--video-control-port 8011 --video-control-cert "$CERT" --video-control-key "$KEY"`。
-网关指定 `--control-port 8011`，双方配置相同的 `XLLM_VIDEO_CONTROL_TOKEN`（至少 32 字符）。
-WSS 校验后端主机名和证书链，私有 CA 可在网关启动前设置 `SSL_CERT_FILE`。
-
-可用 `--encoder-device npu:0` 指定独立昇腾卡。相同条件复用 BF16 特征，默认预算
-256 MiB，`--conditioning-cache-mib 0` 可关闭。多副本并行生成候选，按编号下载。
-`quality` 可选 `full`（关闭 Cache-DiT）、`dynamic`（减层动态）或 `balanced`（仅 50 步）。
-与显式缓存参数互斥，省略时沿用后端配置。
-
-`GET /v1/videos/capabilities` 返回任务、副本、资源限制和请求结构。
+`DELETE /v1/videos/{id}` 请求取消或删除已结束的任务。运行中的任务每 4 个去噪步及解码前检查取消状态。
+结果最多保留一小时，达到 64 个任务或 1 GiB MP4
+上限时提前淘汰。任务需匹配部署的 `--dit_h3_task_type`。原始提示词接口默认每帧最多
+1,032,192 像素（`--dit_generation_image_area_max`）。生成 1344x768 的 15 秒视频时，
+为每个 worker 设置 `--output_shm_size=1100` MiB 或关闭共享内存。
 
 设置 `task=fl2va` 或 `ref2va`，并按序传入包含模态和 Base64 数据的 `media_sources`。
 FL2VA 接受一张或两张图像。单尾帧设置 `name=last_image`。Ref2VA 要求视觉输入，
 最多接受九张图、三个视频和三段独立音频，总数不超过十二项。视频参考可设置
 `use_audio=true` 复用同一文件的音轨。Ref2VA 也接受 multipart 文件上传，按序传入
 `media_sources` JSON 描述及对应的 `media=@file` 字段。
+
+编码器默认使用 256 MiB 的 LRU 缓存跨任务复用条件。通过 `conditioning_cache_hit` 查看命中情况，
+设置 `--dit_video_conditioning_cache_mib=0` 关闭复用。该选项不改变 Cache-DiT 或去噪参数。
 
 ## 请求约定
 

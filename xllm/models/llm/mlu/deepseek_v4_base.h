@@ -452,7 +452,7 @@ class DeepseekV4Base {
     dsa.kv_cu_seq_lens = copy_to_persistent_tensor(dsa.kv_cu_seq_lens,
                                                    persistent.kv_cu_seq_lens);
     dsa.q_seq_lens =
-        copy_to_persistent_tensor(dsa.q_seq_lens, persistent.q_seq_lens);
+        copy_to_persistent_tensor(dsa.q_seq_lens, persistent.q_seq_lens_);
     dsa.kv_seq_lens =
         copy_to_persistent_tensor(dsa.kv_seq_lens, persistent.kv_seq_lens);
     dsa.index_c4_seq_lens = copy_to_persistent_tensor(
@@ -547,7 +547,7 @@ class DeepseekV4Base {
     persistent.c4_pad_positions = torch::zeros({num_tokens}, int_options);
     persistent.c128_pad_positions = torch::zeros({num_tokens}, int_options);
     persistent.index_c4_seq_lens = torch::zeros({num_tokens}, int_options);
-    persistent.q_seq_lens = torch::zeros({num_tokens}, int_options);
+    persistent.q_seq_lens_ = torch::zeros({num_tokens}, int_options);
     persistent.kv_seq_lens = torch::zeros({num_tokens}, int_options);
     persistent.q_cu_seq_lens = torch::zeros({num_tokens + 1}, int_options);
     persistent.kv_cu_seq_lens = torch::zeros({num_tokens + 1}, int_options);

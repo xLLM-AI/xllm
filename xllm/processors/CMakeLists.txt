@@ -26,8 +26,8 @@ cc_library(
     :util
     glog::glog
     torch
-  LINKOPTS
     torch_python
+    Python::Python
 )
 
 # Define the library

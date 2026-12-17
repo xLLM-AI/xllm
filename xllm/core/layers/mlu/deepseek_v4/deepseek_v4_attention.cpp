@@ -569,9 +569,6 @@ DeepseekV4AttentionImpl::forward(
                             index_state,
                             indexer_metadata,
                             refs,
-                            is_prefill || is_chunked_prefill,
-                            dsa.compressed_sin_table,
-                            dsa.compressed_cos_table,
                             /*projected_weights=*/global_projection_parts[3],
                             /*projected_kv=*/global_projection_parts[4],
                             /*projected_score=*/global_projection_parts[5]);

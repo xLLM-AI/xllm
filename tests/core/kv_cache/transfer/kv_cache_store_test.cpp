@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "core/kv_cache/transfer/kv_cache_store.h"
 
+#include <Mooncake/mooncake-store/include/types.h>
 #include <gtest/gtest.h>
 
 #include <array>

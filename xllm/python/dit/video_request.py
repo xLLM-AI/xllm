@@ -13,13 +13,15 @@
 # limitations under the License.
 # ==============================================================================
 
-"""MiniMax-H3 video requests and the xLLM binary generation protocol."""
+"""Raw MiniMax-H3 prompts for the native DiT request path."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
+from collections import OrderedDict
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -62,7 +64,6 @@ class VideoRequest(BaseModel):
     seed: int = Field(default=42, ge=0, le=2**63 - 1)
     num_inference_steps: int = Field(default=50, ge=1, le=2**31 - 1)
     num_outputs_per_prompt: int = Field(default=1, ge=1, le=10)
-    quality: Literal["full", "dynamic", "balanced"] | None = None
     enable_cache_dit: bool | None = None
     cache_dit_params: CacheDiTParams | None = None
     media_sources: list[Media] = Field(default_factory=list)
@@ -86,25 +87,6 @@ class VideoRequest(BaseModel):
             raise ValueError("Output seeds must fit in int64")
         if any(length % 32 for length in self.dimensions):
             raise ValueError("H3 dimensions must be multiples of 32")
-        if self.quality:
-            if self.enable_cache_dit is not None or self.cache_dit_params is not None:
-                raise ValueError("Use either quality or explicit Cache-DiT settings")
-            self.enable_cache_dit = self.quality != "full"
-            if self.enable_cache_dit:
-                if self.quality == "balanced" and self.num_inference_steps != 50:
-                    raise ValueError("Balanced quality requires 50 steps")
-                self.cache_dit_params = CacheDiTParams(
-                    Fn_compute_blocks=1,
-                    Bn_compute_blocks=0,
-                    max_warmup_steps=4,
-                    residual_diff_threshold=0.4,
-                    max_continuous_cached_steps=4,
-                    enable_taylorseer=True,
-                    taylorseer_order=2,
-                    static_step_mask="11110000100001000001000001000000100000010000010000"
-                    if self.quality == "balanced"
-                    else "",
-                )
         if self.cache_dit_params:
             mask = self.cache_dit_params.static_step_mask
             if mask and len(mask) != self.num_inference_steps:
@@ -127,18 +109,17 @@ class VideoRequest(BaseModel):
         return self
 
     def conditioning_key(self) -> bytes:
-        # Text-only encoding never consumes the target canvas or duration.
-        inputs: list[Any] = [self.prompt, self.task]
+        inputs: list[Any] = [self.task, self.prompt]
+        if self.task == "ref2va":
+            inputs.append(self.frames)
         if self.media_sources:
-            inputs.extend((self.size, self.frames))
-            for item in self.media_sources:
-                inputs.append((item.modality, item.name, item.use_audio, hashlib.sha256(item.data).hexdigest()))
+            inputs.append(self.size)
+            for index, item in enumerate(self.media_sources):
+                tail = self.task == "fl2va" and (index == 1 or item.name == "last_image")
+                inputs.append((item.modality, tail, item.use_audio, hashlib.sha256(item.data).hexdigest()))
         return hashlib.sha256(json.dumps(inputs, ensure_ascii=False).encode()).digest()
 
-    def generation_payload(
-        self, model_id: str, job_id: str, index: int, embedding: bytes, tags: list[int], control_id: str | None = None
-    ) -> tuple[bytes, dict[str, str]]:
-        # Infer-Content-Length counts JSON bytes. Every tensor/media offset is relative to the attachment.
+    def generation_payload(self, embedding: bytes, tags: list[int]) -> tuple[str, bytes]:
         tensor: dict[str, Any] = {
             "name": "prompt_embed",
             "datatype": "BF16",
@@ -150,8 +131,6 @@ class VideoRequest(BaseModel):
                 "prompt_token_tags": {"int64_tensor_param": tags},
             },
         }
-        if control_id:
-            tensor["parameters"]["video_job_id"] = {"string_param": control_id}
         offset = len(embedding)
         sources = []
         for item in self.media_sources:
@@ -171,7 +150,7 @@ class VideoRequest(BaseModel):
             "fps": 24,
             "sampling_rate": 32000,
             "num_inference_steps": self.num_inference_steps,
-            "seed": self.seed + index,
+            "seed": self.seed,
             "output_type": "binary",
         }
         if self.seconds is not None:
@@ -183,21 +162,69 @@ class VideoRequest(BaseModel):
         if self.cache_dit_params:
             parameters["cache_dit_params"] = self.cache_dit_params.model_dump(exclude_none=True, by_alias=True)
         request = {
-            "request_id": f"{job_id}-{index}",
-            "model": model_id,
+            "model": self.model,
             "input": {"prompt": self.prompt, "prompt_embed": tensor, "media_sources": sources},
             "parameters": parameters,
         }
-        header = json.dumps(request, ensure_ascii=False).encode()
-        body = b"".join([header, embedding, *(item.data for item in self.media_sources)])
-        return body, {"Content-Type": "application/octet-stream", "Infer-Content-Length": str(len(header))}
+        return json.dumps(request, ensure_ascii=False), b"".join([embedding, *(m.data for m in self.media_sources)])
 
 
-def parse_video_header(header: bytes) -> tuple[dict[str, Any], int]:
-    result = json.loads(header)["output"]["results"][0]
-    video = result.pop("video")
-    binary = video["binary"]
-    size = int(binary["length"])
-    if video["type"] != "binary" or int(binary.get("offset", 0)) != 0 or size <= 0:
-        raise ValueError("Expected a single xLLM video attachment")
-    return result, size
+class VideoPromptEncoder:
+    def __init__(self, path: str, model: str, device: str, task: str, max_area: int, cache_mib: int) -> None:
+        from .minimax_h3_conditioning import MiniMaxH3Conditioner
+
+        self._encoder = MiniMaxH3Conditioner(Path(path), device)
+        self._model = model
+        self._task = task
+        self._max_area = max_area or 1344 * 768
+        self._budget = cache_mib << 20
+        self._used = 0
+        self._cache: OrderedDict[bytes, tuple[bytes, bytes]] = OrderedDict()
+
+    def parse(self, body: bytes | dict[str, Any], uploads: list[bytes]) -> VideoRequest:
+        if isinstance(body, bytes):
+            spec = VideoRequest.model_validate_json(body)
+        else:
+            if uploads:
+                descriptors = body.pop("media_sources", None)
+                if descriptors is None:
+                    body.setdefault("task", "fl2va")
+                    items = [{"modality": "image"} for _ in uploads]
+                else:
+                    items = json.loads(descriptors)
+                if not isinstance(items, list) or len(items) != len(uploads):
+                    raise ValueError("Expected one descriptor per uploaded file")
+                body["media_sources"] = [dict(item, base64=data) for item, data in zip(items, uploads, strict=True)]
+            for name in ("cache_dit_params", "media_sources"):
+                if isinstance(body.get(name), str):
+                    body[name] = json.loads(body[name])
+            spec = VideoRequest.model_validate(body)
+        if spec.model is not None and spec.model != self._model:
+            raise ValueError("Unknown model")
+        if (spec.task == "ref2va") != (self._task == "ref2va"):
+            raise ValueError("Task does not match the loaded pipeline")
+        width, height = spec.dimensions
+        if width * height > self._max_area:
+            raise ValueError("Video exceeds the configured image area")
+        spec.model = self._model
+        return spec
+
+    def encode(self, spec: VideoRequest) -> tuple[str, bytes, bool]:
+        # A single encoder thread owns this cache, including lookup and insertion.
+        key = spec.conditioning_key() if self._budget else None
+        if key is not None and key in self._cache:
+            self._cache.move_to_end(key)
+            embedding, roles = self._cache[key]
+            return (*spec.generation_payload(embedding, list(roles)), True)
+        embedding, tags = self._encoder.encode(
+            spec.prompt, spec.task, spec.media_sources, *spec.dimensions, spec.frames
+        )
+        if key is not None:
+            size = len(key) + len(embedding) + len(tags)
+            if size <= self._budget:
+                while self._used + size > self._budget:
+                    old_key, (old_embedding, old_tags) = self._cache.popitem(last=False)
+                    self._used -= len(old_key) + len(old_embedding) + len(old_tags)
+                self._cache[key] = (embedding, bytes(tags))
+                self._used += size
+        return (*spec.generation_payload(embedding, tags), False)

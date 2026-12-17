@@ -65,41 +65,24 @@ xllm serve \
 
 ## Asynchronous video jobs
 
-For raw prompts, add `--video-api-port=8010` to `xllm serve` above. It loads the
-matching Qwen3-VL encoder on CPU by default. Use `--encoder-device` to select a
-separate device. Install `aiohttp` and `pydantic>=2` in the H3 environment.
+Install `pydantic>=2` and add `--dit_video_encoder_device=cpu` to the command above
+to load Qwen3-VL on the leader. A dedicated device can replace `cpu`.
 
 ```bash
-curl http://127.0.0.1:8010/v1/videos -H 'Content-Type: application/json' \
+curl http://127.0.0.1:8000/v1/videos -H 'Content-Type: application/json' \
   -d '{"prompt":"Three cats walk along a beach"}'
 ```
 
 `POST /v1/videos` creates a job. `GET /v1/videos` lists jobs,
 `GET /v1/videos/{id}` returns its lifecycle and progress, and
 `GET /v1/videos/{id}/content?index=0&wait=true` waits for and downloads a result.
-`DELETE /v1/videos/{id}` cancels active work or removes a completed job.
-Results are retained in memory for one hour, with a default capacity of 64 jobs.
-Repeat `--fl2va-url` or `--ref2va-url` to configure each partition.
-
-The gateway defaults to 1,032,192 pixels per frame (`--max-image-area`) and
-1024 MiB for stored and incoming MP4s (`--result-cache-mib`). It evicts the oldest
-finished jobs first and fails a generation if active jobs need more than the budget.
-
-`xllm serve` manages local progress and cancellation automatically. Controlled jobs
-add one collective per step. For remote replicas, add `--video-control-port 8011`
-and `--video-control-cert "$CERT" --video-control-key "$KEY"` to the remote
-`xllm serve` command with a reachable `--host`. Add `--control-port 8011` on
-the gateway host. Both services need the same
-`XLLM_VIDEO_CONTROL_TOKEN` (at least 32 characters). WSS verifies the backend hostname
-and certificate chain. For a private CA set `SSL_CERT_FILE` before starting the gateway.
-
-Use `--encoder-device npu:0` for a dedicated Ascend device. The gateway reuses up to
-256 MiB of BF16 features. Set `--conditioning-cache-mib 0` to disable reuse.
-Replicas generate candidates concurrently. Download by index. Set `quality` to
-`full` (Cache-DiT off), `dynamic` (reduced blocks) or `balanced` (50 steps only),
-or supply explicit cache settings. Omit both to inherit backend settings.
-
-`GET /v1/videos/capabilities` returns tasks, replicas, limits and the request schema.
+`DELETE /v1/videos/{id}` requests cancellation or removes a finished job.
+Running jobs check cancellation every four denoising steps and before decoding.
+Results expire after one hour
+or earlier under pressure (64 jobs, 1 GiB of MP4s). Use the matching
+`--dit_h3_task_type` for each deployment. The default raw prompt limit is
+1,032,192 pixels per frame (`--dit_generation_image_area_max`). For 15 seconds
+at 1344x768, allow `--output_shm_size=1100` MiB per worker or disable SHM.
 
 Set `task` to `fl2va` or `ref2va` and pass ordered `media_sources` with
 `modality` and Base64 data. FL2VA accepts one or two images. Set
@@ -108,6 +91,10 @@ accepts up to nine images, three videos, and three standalone audio clips,
 with twelve references total. Set `use_audio=true` on a video reference to
 reuse its soundtrack. Ref2VA also accepts multipart uploads. Send an ordered
 `media_sources` JSON descriptor and one `media=@file` field per item.
+
+The encoder reuses identical conditioning across jobs (256 MiB LRU). Check
+`conditioning_cache_hit` or set `--dit_video_conditioning_cache_mib=0` to disable reuse.
+This does not change Cache-DiT or denoising settings.
 
 ## Request format
 

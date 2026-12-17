@@ -68,6 +68,7 @@ cc_library(
   DEPS
     :config
     :model_loader
+    :runtime_options
     glog::glog
 )
 

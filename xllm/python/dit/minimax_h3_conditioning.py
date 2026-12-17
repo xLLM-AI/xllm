@@ -101,7 +101,7 @@ class MiniMaxH3Conditioner:
     def encode(
         self, prompt: str, task: str, media: list[Media], width: int, height: int, num_frames: int
     ) -> tuple[bytes, list[int]]:
-        # aiohttp runs encoding on a dedicated thread with its own current device.
+        # The encoder thread has its own current device.
         if self._device.type == "npu":
             torch.npu.set_device(self._device)
         inputs: dict[str, Any] = {"prompt": prompt}

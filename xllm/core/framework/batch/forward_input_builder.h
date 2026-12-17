@@ -73,6 +73,7 @@ class ForwardInputBuilder final {
     // Tracking token counts in KV cache for linear-attention state setup.
     std::vector<int32_t> kv_cache_tokens_nums;
     std::vector<uint8_t> is_prefilling;
+    SwaReplayInput swa_replay;
     std::vector<int32_t> seq_lens;
     std::vector<int32_t> q_cu_seq_lens_{0};
 
@@ -131,6 +132,7 @@ class ForwardInputBuilder final {
   // Configuration
   const bool use_mrope_;
   bool use_multithread_ = false;
+  bool build_swa_replay_ = false;
   ForwardInputOptions options_;
 
   // thread pool for multithreaded processing, not owned

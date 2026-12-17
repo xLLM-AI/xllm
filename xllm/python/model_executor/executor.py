@@ -62,7 +62,8 @@ def _create_attention_backend(
 ) -> AttentionBackend:
     model_type = config.get("model_type", "")
     is_npu = current_platform.is_npu()
-    if model_type == "deepseek_v41" and not is_npu:
+    is_v41 = model_type in ("deepseek_v41", "deepseek_v41_dspark")
+    if is_v41 and not is_npu:
         raise NotImplementedError(
             f"DeepSeek-V4.1 runs on NPU only; no attention backend available for device type '{device.type}'"
         )
@@ -73,19 +74,20 @@ def _create_attention_backend(
             n_layers=int(config.get("n_layers", config.get("num_hidden_layers", 0))),
             num_heads=first_attention.num_heads,
             index_topk=int(config.get("index_topk", 512)),
-            index_n_heads=int(config.get("index_n_heads", 32 if model_type == "deepseek_v41" else 64)),
+            index_n_heads=int(config.get("index_n_heads", 32 if is_v41 else 64)),
             index_head_dim=int(config.get("index_head_dim", 128)),
             rope_head_dim=int(config.get("qk_rope_head_dim", 64)),
             device=device,
             dtype=dtype,
         )
-        if model_type == "deepseek_v41":
+        if is_v41:
             from xllm.python.attention.csa2_attention import Csa2AttentionBackend
 
             serving_len = int(config.get("max_position_embeddings", 0) or 0)
+            kv_sources = list(config.get("kv_source_layer_ids", []))
             return Csa2AttentionBackend(
                 **dsa_kwargs,
-                kv_source_layer_ids=list(config.get("kv_source_layer_ids", [])),
+                kv_source_layer_ids=kv_sources,
                 index_source_layer_ids=list(config.get("index_source_layer_ids", [])),
                 candidate_source_layer_id=int(config.get("candidate_source_layer_id", -1)),
                 candidate_topk_blocks=int(config.get("candidate_topk_blocks", 2048)),
@@ -93,6 +95,9 @@ def _create_attention_backend(
                 max_model_len=serving_len,
                 quant_mode=cast("DeepseekV41Attention", first_attention).quant_mode,
                 enable_graph=bool(config.get("enable_graph", False)),
+                private_swa_window=(model_type == "deepseek_v41_dspark" and _decode_batch_width(config) > 1),
+                dp_rank=int(parallel_config.get("dp_rank", 0)),
+                decoder_swa_start_layer=max(kv_sources) if config.get("enable_swa_bounded_replay") else None,
             )
         from xllm.python.attention.dsa_attention import DsaAttentionBackend
 
@@ -274,6 +279,8 @@ class ModelExecutor:
         max_seqs_per_batch = int(config["max_seqs_per_batch"])
         first_parameter = next(model.parameters())
         device = first_parameter.device
+        model_type = config.get("model_type")
+        decode_batch_width = _decode_batch_width(config)
         self.attention_backend = _create_attention_backend(
             first_attention,
             device,
@@ -307,7 +314,7 @@ class ModelExecutor:
                 int(config["max_position_embeddings"]),
                 dp_size,
                 dp_rank,
-                num_decode_tokens_per_req=_decode_batch_width(config),
+                num_decode_tokens_per_req=decode_batch_width,
             )
         elif enable_graph and platform == PlatformEnum.NPU:
             from xllm.python.model_executor.runners.decode_acl_graph import (
@@ -322,7 +329,7 @@ class ModelExecutor:
                 execution_model,
                 self.attention_backend,
                 device,
-                max_local_seqs * _decode_batch_width(config) * dp_size,
+                max_local_seqs * decode_batch_width * dp_size,
                 int(config["max_position_embeddings"]),
                 dp_size,
                 dp_rank,
@@ -331,6 +338,7 @@ class ModelExecutor:
                 enable_graph_mode_decode_no_padding=bool(config.get("enable_graph_mode_decode_no_padding", False)),
                 kv_capacity_mode=config.get("kv_capacity_mode"),
                 enable_double_buffer=bool(config.get("enable_graph_double_buffer", False)),
+                fixed_dp_graph_layout=dp_size > 1 and model_type == "deepseek_v41" and decode_batch_width > 1,
             )
         self.requires_input_batch_metadata = any(
             runner is not None and runner.execution_metadata_builders
@@ -390,7 +398,10 @@ class ModelExecutor:
             if runner is not None and not isinstance(runner, DecodeCudaGraphRunner) and runner.captures_kv_writes:
                 if runner.replay_context_kv(target_hidden, positions, slots):
                     return True
-        write_context_kv = cast("Callable[..., torch.Tensor | None]", self.execution_model.write_context_kv)
+        eager_writer = self.execution_model.write_context_kv
+        if is_decode:
+            eager_writer = getattr(self.execution_model, "write_decode_context_kv", eager_writer)
+        write_context_kv = cast("Callable[..., torch.Tensor | None]", eager_writer)
         return write_context_kv(target_hidden, positions, slots, self._layer_caches, layer_synchronizer) is not None
 
     @property

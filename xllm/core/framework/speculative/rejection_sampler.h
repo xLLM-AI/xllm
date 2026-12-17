@@ -29,6 +29,10 @@ SampleOutput rejection_sample(const SamplingParameters& params,
                               const torch::Tensor& draft_logits,
                               torch::Tensor target_logits);
 
+// Target IDs include the bonus token in the last column.
+torch::Tensor greedy_rejection_sample(const torch::Tensor& draft_token_ids,
+                                      const torch::Tensor& target_token_ids);
+
 std::pair<torch::Tensor, torch::Tensor> prepare_target_logits(
     const SamplingParameters& params,
     const torch::Tensor& draft_token_ids,

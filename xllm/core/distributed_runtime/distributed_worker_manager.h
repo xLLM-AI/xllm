@@ -31,6 +31,7 @@ namespace xllm {
 
 class KVCacheManager;
 class WorkerServer;
+class CollectiveService;
 class ThreadPool;
 class DistributedWorkerManagerTest;
 class ModelResidencyCoordinatorTest;
@@ -45,6 +46,7 @@ class DistributedWorkerManager final {
   ~DistributedWorkerManager();
 
   // Only the leader node creates clients for all global ranks.
+  CollectiveService& collective_service() const { return *collective_service_; }
   const std::vector<std::shared_ptr<WorkerClient>>& get_worker_clients() const {
     return worker_clients_;
   }
@@ -102,6 +104,7 @@ class DistributedWorkerManager final {
   void start_health_checks();
 
   std::string collective_server_name_;
+  std::shared_ptr<CollectiveService> collective_service_;
   std::vector<std::shared_ptr<WorkerClient>> worker_clients_;
   // Shared engines must not interleave cluster and weight-transfer operations.
   std::mutex link_mutex_;

@@ -915,7 +915,8 @@ void HostKVConnector::prepare_prefill_writeback(int32_t dp_rank, Batch& batch) {
       }
       const size_t width = entry.leaf->block_size();
       const auto claim =
-          [&](size_t index, const Block& source, const uint8_t* hash) {
+          [&, &type = type, &entry = entry](
+              size_t index, const Block& source, const uint8_t* hash) {
             Block& slot = slots[index];
             if (auto reservation = reserve_slot(source, slot, type, hash)) {
               capture_prefix_event_data(

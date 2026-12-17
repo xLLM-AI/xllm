@@ -46,7 +46,6 @@ from xllm.python.dit.models.vaes.minimax_h3_vae import (
     load_video_decoder,
 )
 from xllm.python.dit.parallel import StateDictShard, TensorParallel
-from xllm.python.dit.video_progress import VideoProgress, video_progress
 
 if TYPE_CHECKING:
     from xllm_kernel.ops.attention.rainfusion.backend import MinimaxH3RainfusionRequest
@@ -396,24 +395,21 @@ class MiniMaxH3Pipeline:
         _, embedding, parameters = next(source for source in batch["tensor_sources"] if source[0] == "prompt_embed")
         generation = batch["generation_params"]
         cache_parameters = generation["cache_dit_params"] if generation["enable_cache_dit"] else None
-        job_id = parameters.get("video_job_id")
-        with video_progress(job_id if self._is_driver else None) as progress:
-            output = self._generate(
-                prompt_embed=embedding,
-                progress=progress,
-                controlled=job_id is not None,
-                prompt_tags=parameters["prompt_token_tags"],
-                height=generation["height"],
-                width=generation["width"],
-                frames=generation["seconds"] * 24 if generation.get("use_seconds") else generation["num_frames"],
-                exact_frames=generation.get("use_seconds", False),
-                fps=generation["video_fps"],
-                sampling_rate=generation["audio_sampling_rate"],
-                steps=generation["num_inference_steps"],
-                seed=generation["seed"] if generation["seed_is_set"] else 42,
-                cache_parameters=cache_parameters,
-                media_sources=batch["media_sources"],
-            )
+        output = self._generate(
+            prompt_embed=embedding,
+            prompt_tags=parameters["prompt_token_tags"],
+            height=generation["height"],
+            width=generation["width"],
+            frames=generation["seconds"] * 24 if generation.get("use_seconds") else generation["num_frames"],
+            exact_frames=generation.get("use_seconds", False),
+            fps=generation["video_fps"],
+            sampling_rate=generation["audio_sampling_rate"],
+            steps=generation["num_inference_steps"],
+            seed=generation["seed"] if generation["seed_is_set"] else 42,
+            cache_parameters=cache_parameters,
+            checkpoint=batch.get("checkpoint"),
+            media_sources=batch["media_sources"],
+        )
         if output is None:
             return [], []
         video, audio = output
@@ -511,8 +507,7 @@ class MiniMaxH3Pipeline:
         cache_parameters: Mapping[str, Any] | None,
         *,
         exact_frames: bool = False,
-        progress: VideoProgress | None = None,
-        controlled: bool = False,
+        checkpoint: Callable[[int, int], bool] | None = None,
         media_sources: Sequence[tuple[str, str, torch.Tensor, Mapping[str, Any]]] = (),
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         geometry = self._video_geometry(height, width, frames)
@@ -616,8 +611,7 @@ class MiniMaxH3Pipeline:
             step_layouts,
             cache_parameters,
             rainfusion_request,
-            progress,
-            controlled,
+            checkpoint,
         )
         if denoised is None:
             return None
@@ -693,15 +687,14 @@ class MiniMaxH3Pipeline:
         step_layouts: tuple[tuple[torch.Tensor, int], ...],
         cache_parameters: Mapping[str, Any] | None,
         rainfusion: "MinimaxH3RainfusionRequest | None",
-        progress: VideoProgress | None = None,
-        controlled: bool = False,
+        checkpoint: Callable[[int, int], bool] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         layout = conditioning.layout
         time_inputs = build_step_layouts(layout, video_scheduler.timesteps, step_layouts, _KEYFRAME_NOISE_AUG)
         ref2va = self._task_type == "ref2va"
         with self._cache_request(cache_parameters, len(time_inputs)):
             for step, (times, timestep_indices) in enumerate(time_inputs):
-                if controlled and self._step_cancelled(progress, step, len(time_inputs)):
+                if checkpoint is not None and checkpoint(step, len(time_inputs)):
                     return None
                 video_t = video_scheduler.timesteps[step]
                 audio_t = audio_scheduler.timesteps[step]
@@ -717,17 +710,6 @@ class MiniMaxH3Pipeline:
                 audio = _step_generated_rows(
                     audio_scheduler, audio_t, audio, audio_pred, layout.num_condition_audio_rows, ref2va
                 )
-        if controlled and self._step_cancelled(progress, len(time_inputs), len(time_inputs)):
+        if checkpoint is not None and checkpoint(len(time_inputs), len(time_inputs)):
             return None
         return video, audio
-
-    def _step_cancelled(self, progress: VideoProgress | None, step: int, total: int) -> bool:
-        # Only the driver sees the gateway. All ranks must take the same
-        # branch before the next collective, including the first VAE call.
-        cancelled = progress is not None and progress.cancelled
-        flag = torch.tensor([float(cancelled)], device=self._device)
-        if self._cache_reduce_mean(flag).item() > 0:
-            return True
-        if progress is not None:
-            progress.mark(step, total)
-        return False

@@ -405,10 +405,10 @@ std::shared_ptr<Request> DisaggPDConnector::take_locked(
     const std::string& reservation) {
   auto it = waiting_.find(id);
   if (it == waiting_.end() ||
-      it->second.request->state().pd_reservation_id != reservation) {
+      it->second.request_->state().pd_reservation_id != reservation) {
     return nullptr;
   }
-  auto request = std::move(it->second.request);
+  auto request = std::move(it->second.request_);
   waiting_.erase(it);
   return request;
 }
@@ -436,8 +436,8 @@ std::vector<std::shared_ptr<Request>> DisaggPDConnector::detach(
   std::lock_guard lock(reservations_mutex_);
   std::vector<std::shared_ptr<Request>> requests;
   for (auto it = waiting_.begin(); it != waiting_.end();) {
-    if (it->second.peer == peer) {
-      requests.push_back(std::move(it->second.request));
+    if (it->second.peer_ == peer) {
+      requests.push_back(std::move(it->second.request_));
       it = waiting_.erase(it);
     } else {
       ++it;

@@ -69,7 +69,8 @@ bool is_compatible_dit_batch_request(
     const std::shared_ptr<DiTRequest>& candidate_request) {
   const auto& batch_state = batch_request->state();
   const auto& candidate_state = candidate_request->state();
-  if (candidate_state.generation_params() != batch_state.generation_params()) {
+  if (candidate_state.control || batch_state.control ||
+      candidate_state.generation_params() != batch_state.generation_params()) {
     return false;
   }
   if (true_cfg_condition_type(candidate_request) !=
@@ -112,11 +113,9 @@ void DiTAsyncResponseProcessor::process_completed_request(
   if (request->cancel_if_disconnected()) {
     return;
   }
-  // Closing the control socket can cancel a job while its POST is still open.
   if (request->cancelled()) {
-    process_failed_request(
-        std::move(request),
-        {StatusCode::CANCELLED, "Video generation cancelled"});
+    process_failed_request(std::move(request),
+                           {StatusCode::CANCELLED, "DiT request cancelled"});
     return;
   }
   const bool disable_log_stats = disable_log_stats_;
@@ -220,13 +219,16 @@ std::vector<DiTBatch> DiTDynamicBatchScheduler::prepare_batch() {
   };
 
   auto read_next_active_request =
-      [&read_next_request](std::shared_ptr<DiTRequest>& next_request) {
+      [this, &read_next_request](std::shared_ptr<DiTRequest>& next_request) {
         while (read_next_request(next_request)) {
-          next_request->cancel_if_disconnected();
+          if (next_request->cancel_if_disconnected()) {
+            next_request.reset();
+            continue;
+          }
           if (!next_request->cancelled()) {
             return true;
           }
-          next_request.reset();
+          response_handler_->process_completed_request(std::move(next_request));
         }
         return false;
       };

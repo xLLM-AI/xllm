@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <utility>
 
+#include "collective_service.h"
 #include "common/types.h"
 #include "core/common/global_flags.h"
 #include "core/common/metrics.h"
@@ -108,6 +109,11 @@ DiTForwardOutput DiTEngine::step(std::vector<DiTBatch>& batches) {
 
   Timer timer;
   auto forward_input = forward_input_factory_->create_input(batches[0]);
+  if (auto control = batches[0].control()) {
+    forward_input.model_params.generation_params.control_id =
+        distributed_worker_manager_->collective_service().track_forward(
+            control);
+  }
   COUNTER_ADD(prepare_input_latency_seconds, timer.elapsed_seconds());
 
   std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;

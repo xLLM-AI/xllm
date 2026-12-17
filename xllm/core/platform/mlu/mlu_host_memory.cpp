@@ -16,6 +16,7 @@ limitations under the License.
 #include "platform/mlu/mlu_host_memory.h"
 
 #include <cn_api.h>
+#include <cnrt.h>
 #include <glog/logging.h>
 #include <unistd.h>
 
@@ -50,6 +51,8 @@ size_t page_aligned_bytes(size_t bytes) {
 class MLUHostMemoryRegion::Impl final {
  public:
   explicit Impl(size_t bytes) : size_(page_aligned_bytes(bytes)) {
+    // cnrtSetDevice alone leaves the driver context uninitialized on first use.
+    CHECK_EQ(cnrtFree(/*ptr=*/nullptr), cnrtSuccess);
     CNresult result = cnCtxGetCurrent(&owner_context_);
     CHECK_EQ(result, CN_SUCCESS)
         << "cnCtxGetCurrent before cnHostMemAlloc failed: result="

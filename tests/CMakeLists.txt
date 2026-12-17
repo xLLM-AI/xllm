@@ -27,6 +27,11 @@ if(USE_NPU)
   )
 endif()
 
+if(USE_MUSA)
+  add_library(xllm_musa_test_runtime OBJECT musa_test_environment.cpp)
+  target_link_libraries(xllm_musa_test_runtime PUBLIC GTest::gtest torch musa_python Python::Python)
+endif()
+
 add_subdirectory(api_service)
 add_subdirectory(core)
 add_subdirectory(function_call)

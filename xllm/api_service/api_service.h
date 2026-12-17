@@ -134,6 +134,11 @@ class APIService : public proto::XllmAPIService {
                        proto::VideoGenerationResponse* response,
                        ::google::protobuf::Closure* done) override;
 
+  void VideosHttp(::google::protobuf::RpcController* controller,
+                  const proto::HttpRequest* request,
+                  proto::HttpResponse* response,
+                  ::google::protobuf::Closure* done) override;
+
   void VideoGenerationHttp(::google::protobuf::RpcController* controller,
                            const proto::HttpRequest* request,
                            proto::HttpResponse* response,

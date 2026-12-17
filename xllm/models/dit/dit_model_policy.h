@@ -29,6 +29,7 @@ using DiTRequestValidator = const char* (*)(const DiTRequestParams&);
 struct DiTRequestPolicy {
   DiTRequestValidator validator = nullptr;
   std::optional<int32_t> required_batch_size;
+  bool supports_video_prompts = false;
 };
 
 std::string resolve_dit_model_type(const std::string& checkpoint_model_type,
