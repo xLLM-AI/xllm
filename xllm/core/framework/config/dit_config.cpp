@@ -48,6 +48,10 @@ DEFINE_bool(dit_laser_attention_enabled,
             "whether to use the laser attention kernel (MindIE-SD, tuned for "
             "Wan2.2) in place of npu_fusion_attention for DiT attention.");
 
+DEFINE_uint64(dit_video_conditioning_cache_mib,
+              256,
+              "Video conditioning cache in MiB per shared worker or host "
+              "encoder (0 disables reuse)");
 DEFINE_int32(dit_video_max_jobs, 64, "Maximum video jobs retained per server");
 DEFINE_int32(dit_video_inputs_mib,
              1024,
@@ -58,7 +62,14 @@ DEFINE_int32(dit_video_ttl_s,
              "Retention of finished video jobs in seconds");
 DEFINE_string(dit_video_encoder_device,
               "",
-              "Video prompt encoder device (empty disables raw prompts)");
+              "Video prompt encoder device: cpu, npu:N or shared (empty "
+              "disables raw prompts)");
+DEFINE_string(dit_video_encoder_parallel,
+              "auto",
+              "Shared encoder strategy: auto, fold, tp, replicate or dp");
+DEFINE_string(dit_video_encoder_offload,
+              "auto",
+              "Shared encoder CPU offload: auto, always or never");
 DEFINE_string(dit_h3_task_type,
               "fl2va",
               "MiniMax-H3 task type: fl2va or ref2va.");
@@ -163,6 +174,9 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_results_mib);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_ttl_s);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_encoder_device);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_encoder_parallel);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_encoder_offload);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_conditioning_cache_mib);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_online_quantization);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_video_vae_fp16);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_rainfusion_enabled);
@@ -193,6 +207,9 @@ void DiTConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_video_results_mib);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_video_ttl_s);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_video_encoder_device);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_video_encoder_parallel);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_video_encoder_offload);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_video_conditioning_cache_mib);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_online_quantization);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_video_vae_fp16);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_rainfusion_enabled);
@@ -237,6 +254,12 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_video_encoder_device);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_video_encoder_parallel);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_video_encoder_offload);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_video_conditioning_cache_mib);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_online_quantization);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_minimax_h3_rainfusion_enabled);
@@ -273,6 +296,14 @@ DiTConfig& DiTConfig::get_instance() {
   return config;
 }
 
+int32_t DiTConfig::encoder_group_size(int32_t world, int32_t text_tp) const {
+  const auto& mode = dit_video_encoder_parallel();
+  if (mode == "fold") {
+    return world;
+  }
+  return text_tp;
+}
+
 bool DiTConfig::w8a8_dynamic_enabled() const {
   return dit_online_quantization() == "w8a8_dynamic";
 }
@@ -286,6 +317,15 @@ void DiTConfig::initialize() {
   CHECK_GT(dit_video_inputs_mib(), 0);
   CHECK_GT(dit_video_results_mib(), 0);
   CHECK_GT(dit_video_ttl_s(), 0);
+  const auto& offload = dit_video_encoder_offload();
+  CHECK(offload == "auto" || (dit_video_encoder_device() == "shared" &&
+                              (offload == "always" || offload == "never")))
+      << "Expected auto or a shared encoder offload policy (always, never)";
+  const auto& mode = dit_video_encoder_parallel();
+  CHECK(mode == "auto" || (dit_video_encoder_device() == "shared" &&
+                           (mode == "fold" || mode == "tp" ||
+                            mode == "replicate" || mode == "dp")))
+      << "Expected auto or a shared encoder strategy (fold, tp, replicate, dp)";
   CHECK(dit_online_quantization() == "none" || w8a8_dynamic_enabled())
       << "Invalid dit_online_quantization: " << dit_online_quantization()
       << ". Expected none or w8a8_dynamic.";

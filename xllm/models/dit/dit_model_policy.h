@@ -24,6 +24,8 @@ namespace xllm {
 class Options;
 struct DiTRequestParams;
 class DiTGenerationParams;
+struct DiTInputParams;
+class DiTTensorSources;
 
 struct VideoPromptPolicy {
   const char* module;
@@ -36,10 +38,16 @@ struct VideoPromptPolicy {
 using DiTRequestValidator = const char* (*)(const DiTRequestParams&);
 
 struct DiTRequestPolicy {
+  std::optional<int32_t> encoder_tp;
   DiTRequestValidator validator = nullptr;
   std::optional<int32_t> required_batch_size;
   std::optional<VideoPromptPolicy> video_prompt;
 };
+
+DiTTensorSources prepare_dit_encoder_input(DiTInputParams& inputs,
+                                           const std::string& request_id,
+                                           int32_t root,
+                                           bool broadcast);
 
 std::string resolve_dit_model_type(const std::string& checkpoint_model_type,
                                    const std::string& model_id);

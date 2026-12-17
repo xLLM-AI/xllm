@@ -144,6 +144,35 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
   }
 #endif
   if (minimax_h3) {
+    if (config.dit_video_encoder_device() == "shared") {
+      const int32_t size = config.encoder_group_size(
+          parallel.world_size(), parallel.text_encoder_tp_size());
+      pipeline_args["conditioning_cache_mib"] =
+          config.dit_video_conditioning_cache_mib();
+      pipeline_args["encoder_rank"] = parallel.rank();
+      pipeline_args["encoder_offload"] = config.dit_video_encoder_offload();
+      pipeline_args["encoder_broadcast"] =
+          py::cpp_function([world = parallel.process_group_](
+                               torch::Tensor tensor, int32_t root) {
+            py::gil_scoped_release release;
+            world->broadcast(tensor, root);
+          });
+      if ((config.dit_video_encoder_parallel() != "tp" &&
+           config.dit_video_encoder_parallel() != "auto") ||
+          parallel.rank() < size) {
+        ProcessGroup* group = size == parallel.world_size()
+                                  ? parallel.process_group_
+                                  : parallel.dit_text_encoder_tp_group_;
+        CHECK_EQ(group_size(group), size);
+        pipeline_args["encoder_tp"] =
+            py::make_tuple(group_rank(group),
+                           size,
+                           py::cpp_function([group](torch::Tensor input) {
+                             py::gil_scoped_release release;
+                             return parallel_state::reduce(input, group);
+                           }));
+      }
+    }
     pipeline_args["rainfusion_enabled"] =
         config.dit_minimax_h3_rainfusion_enabled();
     pipeline_args["rainfusion_wide"] = config.dit_minimax_h3_rainfusion_wide();
@@ -346,6 +375,39 @@ void PyDiTModel::load_model(std::unique_ptr<DiTModelLoader> loader) {
 
 DiTForwardOutput PyDiTModel::forward(const DiTModelParams& params) {
   py::gil_scoped_acquire gil;
+  py::object checkpoint = py::none();
+  if (params.checkpoint) {
+    checkpoint = py::cpp_function(
+        [callback = params.checkpoint](int32_t step, int32_t total) {
+          py::gil_scoped_release release;
+          return callback(step, total);
+        });
+  }
+  if (params.stage == DiTModelParams::Stage::RELEASE) {
+    for (const auto& id : params.conditioning_ids) {
+      pipeline_.attr("release_conditioning")(id);
+    }
+    return {};
+  }
+  if (params.stage == DiTModelParams::Stage::ENCODE) {
+    py::dict inputs;
+    for (const auto& source : params.tensor_sources.entries()) {
+      inputs[py::str(source.name)] = source.tensor;
+    }
+    const auto& metadata =
+        params.tensor_sources.get_named_tensor("input_ids")->get().parameters;
+    const bool hit =
+        pipeline_
+            .attr("prepare_encode")(
+                inputs,
+                std::get<std::string>(metadata.at("conditioning_key")),
+                params.conditioning_ids,
+                metadata.contains("probe_cache"),
+                checkpoint)
+            .cast<bool>();
+    return DiTForwardOutput{
+        .tensors = {torch::tensor({static_cast<int64_t>(hit)}, torch::kLong)}};
+  }
   py::dict batch;
   batch["batch_size"] = params.batch_size;
   batch["prompts"] = py::cast(params.prompts);
@@ -354,11 +416,7 @@ DiTForwardOutput PyDiTModel::forward(const DiTModelParams& params) {
   batch["negative_prompts_2"] = py::cast(params.negative_prompts_2);
   batch["audio_prompt_text"] = params.audio_prompt_text;
   if (params.checkpoint) {
-    batch["checkpoint"] = py::cpp_function(
-        [callback = params.checkpoint](int32_t step, int32_t total) {
-          py::gil_scoped_release release;
-          return callback(step, total);
-        });
+    batch["checkpoint"] = checkpoint;
   }
   batch["generation_params"] =
       build_generation_params(params.generation_params);

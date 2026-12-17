@@ -12,14 +12,13 @@
 # See the License for the specific language governing permissions and
 
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
 from torch import nn
 
 from xllm.python.dit.parallel import SequenceParallel
-
-pytestmark = pytest.mark.skipif(os.environ.get("XLLM_TEST_NPU") != "1", reason="requires an idle NPU")
 
 
 def _identity(tensor: torch.Tensor) -> torch.Tensor:
@@ -30,6 +29,49 @@ def _exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
     return tensor
 
 
+def test_shared_conditioning_retains_only_live_candidates() -> None:
+    pytest.importorskip("diffusers", minversion="0.43.0")
+    from xllm.python.dit.pipelines.minimax_h3 import MiniMaxH3Pipeline
+
+    pipeline = MiniMaxH3Pipeline(
+        device="cpu",
+        is_driver=True,
+        tp_rank=0,
+        tp_size=1,
+        sp_rank=0,
+        sp_size=1,
+        vae_rank=0,
+        vae_size=1,
+        tp_reduce=_identity,
+        tp_gather=_identity,
+        sp_gather=_identity,
+        sp_exchange=_exchange,
+        vae_gather=_identity,
+        encoder_tp=(0, 1, _identity),
+        conditioning_cache_mib=1,
+        encoder_offload="always",
+        prepare_keyframe_image=lambda image, *_: image,
+    )
+
+    class Encoder(nn.Module):
+        def forward(self, input_ids: torch.Tensor, use_cache: bool) -> SimpleNamespace:
+            return SimpleNamespace(last_hidden_state=torch.ones(1, input_ids.size(1), 5120, dtype=torch.bfloat16))
+
+    pipeline._encoder = Encoder()
+    inputs = {"input_ids": torch.ones(1, 64, dtype=torch.long)}
+    decisions = iter((False, True))
+    assert not pipeline.prepare_encode(inputs, "a", ["early"], checkpoint=lambda *_: next(decisions))
+    assert not pipeline._prepared
+    assert not pipeline.prepare_encode(inputs, "a", ["cancel", "live"])
+    pipeline.release_conditioning("cancel")
+    assert pipeline.prepare_encode({}, "a", ["reuse"], probe=True)
+    assert not pipeline.prepare_encode(inputs, "b", ["other"])
+    assert not pipeline.prepare_encode({}, "a", ["missing"], probe=True)
+    assert set(pipeline._prepared) == {"live", "reuse", "other"}
+    assert pipeline._prepared["live"] is pipeline._prepared["reuse"]
+
+
+@pytest.mark.skipif(os.environ.get("XLLM_TEST_NPU") != "1", reason="requires an idle NPU")
 @pytest.mark.parametrize("dual_timestep", [False, True])
 def test_real_h3_blocks_preserve_uncached_output_and_input(dual_timestep: bool) -> None:
     pytest.importorskip("cache_dit")

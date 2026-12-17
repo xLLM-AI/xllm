@@ -13,14 +13,16 @@
 # limitations under the License.
 # ==============================================================================
 
-"""Prepare MiniMax-H3 text and visual conditioning outside the DiT workers."""
+"""MiniMax-H3 conditioning with local or worker-side Qwen3-VL execution."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import torch
+from diffusers.modular_pipelines.minimax_h3.encoders import MiniMaxH3Ref2VATextEncoderStep
 from diffusers.modular_pipelines.minimax_h3.modular_blocks_minimax_h3 import (
     MiniMaxH3AutoBeforeEncodeStep,
     MiniMaxH3AutoTextEncoderStep,
@@ -34,9 +36,46 @@ from diffusers.modular_pipelines.minimax_h3.references import (
 )
 from diffusers.modular_pipelines.modular_pipeline import SequentialPipelineBlocks
 from PIL import Image
-from transformers import Qwen2TokenizerFast, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
+from transformers import (
+    Qwen2TokenizerFast,
+    Qwen3VLConfig,
+    Qwen3VLForConditionalGeneration,
+    Qwen3VLProcessor,
+)
+
+from .parallel import ParallelLinear, StateDictShard, TensorParallel, load_component_weights
 
 DecodedMedia = list[tuple[str, torch.Tensor, dict[str, Any]]]
+
+
+def load_parallel_encoder(
+    path: str, shards: Sequence[StateDictShard], device: torch.device, group: TensorParallel
+) -> torch.nn.Module:
+    from accelerate import init_empty_weights
+
+    config = Qwen3VLConfig.from_pretrained(path, local_files_only=True)
+    text = config.text_config
+    if text.num_key_value_heads % group.size or text.num_attention_heads % group.size:
+        raise ValueError(f"Qwen3-VL attention heads cannot be partitioned over {group.size} ranks")
+    # Return the pre-norm state directly, without materializing every earlier hidden state.
+    text.num_hidden_layers = 50
+    with init_empty_weights(include_buffers=False):
+        encoder = Qwen3VLForConditionalGeneration(config)
+    encoder.lm_head = torch.nn.Identity()
+    language = encoder.model.language_model
+    language.norm = torch.nn.Identity()
+    for layer in language.layers:
+        for module, names in (
+            (layer.self_attn, ("q_proj", "k_proj", "v_proj", "o_proj")),
+            (layer.mlp, ("gate_proj", "up_proj", "down_proj")),
+        ):
+            for name in names:
+                linear = ParallelLinear(getattr(module, name), group, row=name in ("o_proj", "down_proj"))
+                setattr(module, name, linear)
+    load_component_weights(
+        encoder, shards, device, lambda _: torch.bfloat16, cpu_weight_prefixes=("",) if device.type == "cpu" else ()
+    )
+    return encoder.model.to(device)
 
 
 class _ConditioningPipeline(MiniMaxH3ModularPipeline):
@@ -92,8 +131,18 @@ class MiniMaxH3Conditioner:
             import torch_npu
 
             torch_npu.npu.set_device(device)
-        self._device = torch.device(device)
-        self._pipeline = _ConditioningPipeline(blocks=_ConditioningBlocks())
+        self._device = torch.device("cpu" if device == "shared" else device)
+        self._shared = device == "shared"
+        self._pipeline = _ConditioningPipeline(
+            blocks=MiniMaxH3AutoBeforeEncodeStep() if self._shared else _ConditioningBlocks()
+        )
+        self._tokenizer = Qwen2TokenizerFast.from_pretrained(model / "tokenizer", local_files_only=True)
+        self._processor = Qwen3VLProcessor.from_pretrained(model / "processor", local_files_only=True)
+        if self._shared:
+            config = Qwen3VLConfig.from_pretrained(model / "text_encoder", local_files_only=True)
+            self._max_tokens = config.text_config.max_position_embeddings
+            self._presentation = MiniMaxH3Ref2VATextEncoderStep()
+            return
         encoder = Qwen3VLForConditionalGeneration.from_pretrained(
             model / "text_encoder", dtype=torch.bfloat16, local_files_only=True
         )
@@ -102,15 +151,48 @@ class MiniMaxH3Conditioner:
         del encoder.model.language_model.layers[self._pipeline.text_encoder_layer + 1 :]
         encoder.lm_head = torch.nn.Identity()
         self._pipeline.update_components(
-            text_encoder=encoder.eval().to(device),
-            tokenizer=Qwen2TokenizerFast.from_pretrained(model / "tokenizer", local_files_only=True),
-            processor=Qwen3VLProcessor.from_pretrained(model / "processor", local_files_only=True),
+            text_encoder=encoder.eval().to(self._device),
+            tokenizer=self._tokenizer,
+            processor=self._processor,
         )
+
+    def _worker_inputs(self, inputs: dict[str, Any]) -> tuple[dict[str, torch.Tensor], list[int]]:
+        # The same presentation covers text alone, ordered keyframes and mixed references.
+        references: list[MiniMaxH3Reference] = []
+        if "width" in inputs:
+            state = self._pipeline(**{k: v for k, v in inputs.items() if k != "prompt"})
+            if "references" in inputs:
+                references = state.get("normalized_references")
+            else:
+                references = [MiniMaxH3ImageReference(image=image) for image in state.get("keyframes")]
+        vision, images, videos, timestamps = self._presentation._gather_vision_features(
+            self._processor, references, self._pipeline.fps
+        )
+        ids, tags = self._presentation._build_presentation(
+            self._tokenizer,
+            inputs["prompt"],
+            references,
+            images,
+            videos,
+            timestamps,
+            text_tag=self._pipeline.text_tag,
+            video_tag=self._pipeline.video_tag,
+        )
+        if not ids or len(ids) > self._max_tokens:
+            raise ValueError("H3 conditioning exceeds the encoder context")
+        tokens = torch.tensor([ids], dtype=torch.long)
+        tensors = {name: value.bfloat16() if name.startswith("pixel_") else value for name, value in vision.items()}
+        tensors.update(
+            input_ids=tokens,
+            attention_mask=torch.ones_like(tokens),
+            mm_token_type_ids=torch.tensor(self._processor.create_mm_token_type_ids([ids]), dtype=torch.long),
+        )
+        return tensors, tags
 
     @torch.inference_mode()
     def encode(
         self, prompt: str, task: str, media: DecodedMedia, width: int, height: int, num_frames: int
-    ) -> tuple[torch.Tensor, list[int]]:
+    ) -> tuple[torch.Tensor | dict[str, torch.Tensor], list[int]]:
         # The encoder thread has its own current device.
         if self._device.type == "npu":
             torch.npu.set_device(self._device)
@@ -123,10 +205,13 @@ class MiniMaxH3Conditioner:
                 inputs[anchor] = Image.fromarray(tensor.permute(1, 2, 0).numpy())
         if media:
             inputs.update(width=width, height=height)
+        if self._shared:
+            return self._worker_inputs(inputs)
         state = self._pipeline(**inputs)
         # H3 reads hidden_states[50] before final normalization, with one role per row.
-        embeds = state.get("prompt_embeds").squeeze(0).cpu().contiguous()
+        embeds = state.get("prompt_embeds")
         tags = state.get("text_token_tags").tolist()
+        embeds = embeds.squeeze(0).cpu().contiguous()
         if embeds.dtype != torch.bfloat16 or embeds.shape != (len(tags), 5120):
             raise ValueError("Expected H3 BF16 conditioning with shape [number of tags, 5120]")
         return embeds, tags

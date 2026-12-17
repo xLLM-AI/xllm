@@ -30,6 +30,7 @@ limitations under the License.
 #include "common/metrics.h"
 #include "common/types.h"
 #include "core/common/types.h"
+#include "core/framework/config/dit_config.h"
 #include "core/framework/model_loader/dit_model_loader.h"
 #include "core/framework/parallel_state/parallel_state.h"
 #include "core/platform/device.h"
@@ -122,10 +123,28 @@ std::optional<ForwardOutput> DiTWorkerImpl::step(
     const DiTForwardInput& inputs) {
   torch::DeviceGuard device_guard(device_);
   Timer timer;
-  DiTForwardInput input_on_device = inputs.to(device_);
+  // Shared encoders transfer their inputs only on a group-wide cache miss.
+  DiTForwardInput input_on_device =
+      inputs.model_params.stage == DiTModelParams::Stage::ENCODE
+          ? inputs
+          : inputs.to(device_);
   const uint64_t id = input_on_device.model_params.generation_params.control_id;
   if (id) {
-    if (is_driver() && !checkpoint_channel_) {
+    const bool encoding =
+        inputs.model_params.stage == DiTModelParams::Stage::ENCODE;
+    ProcessGroup* group = nullptr;
+    if (encoding) {
+      const auto& config = DiTConfig::get_instance();
+      const bool world =
+          config.dit_video_encoder_parallel() == "replicate" ||
+          config.encoder_group_size(parallel_args_.world_size(),
+                                    parallel_args_.text_encoder_tp_size()) ==
+              parallel_args_.world_size();
+      group = world ? parallel_args_.process_group_
+                    : parallel_args_.dit_text_encoder_tp_group_;
+    }
+    const bool leader = encoding ? (!group || group->rank() == 0) : is_driver();
+    if (leader && !checkpoint_channel_) {
       auto channel = std::make_shared<brpc::Channel>();
       brpc::ChannelOptions options;
       options.timeout_ms = 500;
@@ -139,12 +158,13 @@ std::optional<ForwardOutput> DiTWorkerImpl::step(
       }
     }
     torch::Tensor flag;
-    if (parallel_args_.world_size() > 1) {
+    if (encoding ? (group && group->world_size() > 1)
+                 : parallel_args_.world_size() > 1) {
       flag = torch::empty(
           {1}, torch::TensorOptions().device(device()).dtype(torch::kFloat));
     }
     input_on_device.model_params.checkpoint =
-        [this, id, flag](int32_t step, int32_t total) mutable {
+        [this, id, flag, leader, group](int32_t step, int32_t total) mutable {
           // Limit extra device barriers on longer schedules, but keep
           // cancellation latency bounded and always check before decode.
           const int32_t interval =
@@ -154,7 +174,7 @@ std::optional<ForwardOutput> DiTWorkerImpl::step(
             return false;
           }
           bool cancelled = false;
-          if (checkpoint_channel_) {
+          if (leader && checkpoint_channel_) {
             proto::DiTCheckpoint request;
             request.set_control_id(id);
             request.set_progress(total > 0 ? 100LL * step / total : 0);
@@ -173,9 +193,11 @@ std::optional<ForwardOutput> DiTWorkerImpl::step(
           if (!flag.defined()) {
             return cancelled;
           }
-          // Only rank zero polls. Even a failed RPC must take the same
-          // collectives.
+          // All participants follow the group leader, even on RPC failure.
           flag.fill_(cancelled ? 1.0f : 0.0f);
+          if (group) {
+            return parallel_state::reduce(flag, group).item<float>() != 0;
+          }
           auto decision =
               parallel_state::reduce(flag, parallel_args_.dit_tp_group_);
           decision =
@@ -190,8 +212,9 @@ std::optional<ForwardOutput> DiTWorkerImpl::step(
   CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
   COUNTER_ADD(execution_latency_seconds_model, timer.elapsed_seconds());
 
-  // DiT currently does not support DP, so is_driver() identifies global rank 0.
-  if (!is_driver()) {
+  // The prepare stage returns a small cache status from each encoder group.
+  if (!is_driver() &&
+      inputs.model_params.stage == DiTModelParams::Stage::GENERATE) {
     return std::nullopt;
   }
 

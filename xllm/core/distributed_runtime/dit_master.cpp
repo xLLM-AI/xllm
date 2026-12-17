@@ -92,7 +92,8 @@ DiTMaster::DiTMaster(const Options& options) : Master(options) {
       .sp_size(options_.sp_size())
       .cfg_size(options_.cfg_size())
       .vae_size(options_.vae_size())
-      .text_encoder_tp_size(options_.text_encoder_tp_size());
+      .text_encoder_tp_size(
+          request_policy.encoder_tp.value_or(options_.text_encoder_tp_size()));
   dit_engine_ = std::make_unique<DiTEngine>(engine_options);
   if (!is_leader()) {
     return;

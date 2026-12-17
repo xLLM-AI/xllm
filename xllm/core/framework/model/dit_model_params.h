@@ -38,6 +38,9 @@ class DiTModelParams final {
   }
 
   int32_t batch_size = 0;
+  enum class Stage : uint8_t { GENERATE, ENCODE, RELEASE };
+  Stage stage = Stage::GENERATE;
+  std::vector<std::string> conditioning_ids;
 
   // Primary input text description for image generation.
   std::vector<std::string> prompts;

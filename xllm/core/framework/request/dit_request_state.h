@@ -70,6 +70,8 @@ class DiTRequestControl final {
   }
   std::atomic<bool> cancelled{false};
   std::atomic<int32_t> progress{0};
+  double conditioning_ms = 0;
+  bool conditioning_cache_hit = false;
 };
 
 class DiTGenerationParams final {
@@ -176,6 +178,9 @@ struct DiTInputParams {
   DiTMediaSources media_sources;
 
   DiTTensorSources tensor_sources;
+  // Internal, unbatched model inputs consumed by the prepare stage.
+  DiTTensorSources encoder_inputs;
+  std::string encoder_key;
 
   // Transcript of the prompt audio (for duration estimation).
   std::string audio_prompt_text;
@@ -183,6 +188,7 @@ struct DiTInputParams {
 
 struct DiTRequestState {
  public:
+  std::optional<int32_t> encoder_root;
   std::shared_ptr<DiTRequestControl> control;
   double generation_ms = 0;
   DiTRequestState(DiTInputParams input_params,

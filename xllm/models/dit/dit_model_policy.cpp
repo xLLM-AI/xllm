@@ -19,6 +19,7 @@ limitations under the License.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <vector>
 
 #include "core/common/options.h"
@@ -26,11 +27,29 @@ limitations under the License.
 #include "core/framework/config/model_config.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/request/dit_request_params.h"
+#include "core/util/json_reader.h"
 #include "core/util/tensor_helper.h"
 #include "models/model_registry.h"
 
 namespace xllm {
 namespace {
+std::optional<int32_t> minimax_h3_encoder_tp(const Options& options) {
+  const auto& config = DiTConfig::get_instance();
+  if (config.dit_video_encoder_device() != "shared" ||
+      config.dit_video_encoder_parallel() != "auto") {
+    return std::nullopt;
+  }
+  JsonReader reader;
+  CHECK(reader.parse(options.model_path() + "/text_encoder/config.json"));
+  const int32_t heads =
+      reader.value_or<int32_t>("text_config.num_attention_heads", 0);
+  const int32_t kv =
+      reader.value_or<int32_t>("text_config.num_key_value_heads", heads);
+  CHECK_GT(heads, 0);
+  CHECK_GT(kv, 0);
+  // Prefer one wide group: extra replicas compete with video latents for HBM.
+  return std::gcd(options.nnodes(), std::gcd(heads, kv));
+}
 
 const char* validate_wan_i2v_request(const DiTRequestParams& params) {
   const auto& generation = params.generation_params;
@@ -93,20 +112,28 @@ const char* validate_python_minimax_h3_generation(
 
 const char* validate_minimax_h3_prompt_embed(const DiTRequestParams& params,
                                              bool ref2va) {
+  const bool shared = params.input_params.encoder_inputs.size() > 0;
   const auto source =
-      params.input_params.tensor_sources.get_named_tensor("prompt_embed");
+      shared
+          ? params.input_params.encoder_inputs.get_named_tensor("input_ids")
+          : params.input_params.tensor_sources.get_named_tensor("prompt_embed");
   if (!source.has_value()) {
     return "Python MiniMax-H3 requires prompt_embed from the H3 encoder";
   }
   const auto& embedding = source->get().tensor;
-  if (embedding.dim() != 2 || embedding.size(0) == 0 ||
-      embedding.size(1) != 5120 || !embedding.is_floating_point()) {
+  if (shared) {
+    if (!params.control || embedding.dim() != 2 || embedding.size(0) != 1 ||
+        embedding.size(1) == 0 || embedding.scalar_type() != torch::kLong) {
+      return "Expected H3 encoder input_ids with shape [1, L]";
+    }
+  } else if (embedding.dim() != 2 || embedding.size(0) == 0 ||
+             embedding.size(1) != 5120 || !embedding.is_floating_point()) {
     return "Python MiniMax-H3 requires a floating point [L, 5120] prompt_embed";
   }
   const auto* tags = get_tensor_parameter<std::vector<int64_t>>(
       source->get().parameters, "prompt_token_tags");
   if (tags == nullptr ||
-      tags->size() != static_cast<size_t>(embedding.size(0)) ||
+      tags->size() != static_cast<size_t>(embedding.size(shared ? 1 : 0)) ||
       !std::all_of(tags->begin(), tags->end(), [](int64_t tag) {
         return tag == 0 || tag == 1;
       })) {
@@ -190,6 +217,27 @@ const char* validate_minimax_h3_ref2va_request(const DiTRequestParams& params) {
 
 }  // namespace
 
+DiTTensorSources prepare_dit_encoder_input(DiTInputParams& inputs,
+                                           const std::string& request_id,
+                                           int32_t root,
+                                           bool broadcast) {
+  DiTTensorSources encoder = std::exchange(inputs.encoder_inputs, {});
+  for (auto& source : encoder.entries()) {
+    if (source.name != "input_ids") {
+      continue;
+    }
+    source.parameters["request_id"] = request_id;
+    auto metadata = source.parameters;
+    metadata["encoder_root"] = static_cast<int64_t>(root);
+    metadata["broadcast"] = broadcast;
+    inputs.tensor_sources.add("conditioning",
+                              torch::tensor({root}, torch::kLong),
+                              std::move(metadata));
+    break;
+  }
+  return encoder;
+}
+
 std::string resolve_dit_model_type(const std::string& checkpoint_model_type,
                                    const std::string& model_id) {
   return ModelRegistry::get_model_backend(checkpoint_model_type) == "dit"
@@ -208,6 +256,7 @@ DiTRequestPolicy resolve_dit_request_policy(const Options& options,
   if (model_type == "MiniMaxH3ModularPipeline") {
     const std::string& task = DiTConfig::get_instance().dit_h3_task_type();
     return {
+        .encoder_tp = minimax_h3_encoder_tp(options),
         .validator = task == "ref2va" ? validate_minimax_h3_ref2va_request
                                       : validate_minimax_h3_fl2va_request,
         .required_batch_size = 1,

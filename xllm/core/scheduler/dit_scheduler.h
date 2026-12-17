@@ -24,6 +24,8 @@ limitations under the License.
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "core/common/macros.h"
@@ -131,6 +133,9 @@ class DiTDynamicBatchScheduler : public DiTScheduler {
 
   // a batch of requests in running state
   std::vector<std::shared_ptr<DiTRequest>> running_requests_;
+
+  // Only the scheduler thread may issue worker commands.
+  std::unordered_map<int32_t, std::vector<std::string>> releases_;
 
   // response handler
   std::unique_ptr<DiTAsyncResponseProcessor> response_handler_;

@@ -19,6 +19,8 @@ limitations under the License.
 #include <gflags/gflags.h>
 
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "common/macros.h"
 #include "core/distributed_runtime/distributed_worker_manager.h"
@@ -37,6 +39,10 @@ class DiTEngine : public Engine {
   ~DiTEngine() = default;
 
   DiTForwardOutput step(std::vector<DiTBatch>& batch);
+  using EncodingGroup = std::vector<std::shared_ptr<DiTRequest>>;
+  void prepare_conditioning(const std::vector<EncodingGroup>& groups);
+  int32_t encoder_replicas() const { return encoder_replicas_; }
+  void release_conditioning(int32_t root, std::vector<std::string> ids);
 
   const runtime::Options& options() const { return options_; }
 
@@ -50,6 +56,12 @@ class DiTEngine : public Engine {
   }
 
  protected:
+  folly::SemiFuture<DiTForwardOutput> execute(const DiTForwardInput& input,
+                                              int32_t first,
+                                              int32_t count);
+  int32_t encoder_replicas_ = 1;
+  int32_t encoder_workers_ = 0;
+
   // worker client which is used for call worker
   // The reason for adding a worker client is to unify the
   // access code for both local and remote workers, thereby

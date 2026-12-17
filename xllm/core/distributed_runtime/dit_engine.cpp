@@ -25,9 +25,11 @@ limitations under the License.
 #include "common/types.h"
 #include "core/common/global_flags.h"
 #include "core/common/metrics.h"
+#include "core/framework/config/dit_config.h"
 #include "core/platform/device.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/parallel_state/parallel_state.h"
+#include "models/dit/dit_model_policy.h"
 #include "runtime/worker.h"
 #include "util/env_var.h"
 #include "util/timer.h"
@@ -55,6 +57,22 @@ DiTEngine::DiTEngine(
   // setup all workers and create worker clients in nnode_rank=0 engine side.
   setup_workers(options);
   worker_clients_num_ = worker_clients_.size();
+  const auto& config = DiTConfig::get_instance();
+  if (config.dit_video_encoder_device() == "shared" &&
+      worker_clients_num_ > 0) {
+    const auto& mode = config.dit_video_encoder_parallel();
+    encoder_workers_ =
+        mode == "replicate"
+            ? worker_clients_num_
+            : config.encoder_group_size(worker_clients_num_,
+                                        options.text_encoder_tp_size());
+    if (mode == "dp") {
+      encoder_replicas_ = worker_clients_num_ / encoder_workers_;
+    }
+    LOG(INFO) << "Shared encoder: " << mode
+              << ", workers per request=" << encoder_workers_
+              << ", replicas=" << encoder_replicas_;
+  }
 
   forward_input_factory_ = std::make_unique<DiTForwardInputFactory>();
 }
@@ -119,28 +137,133 @@ DiTForwardOutput DiTEngine::step(std::vector<DiTBatch>& batches) {
   }
   COUNTER_ADD(prepare_input_latency_seconds, timer.elapsed_seconds());
 
-  std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
-  futures.reserve(worker_clients_num_);
-
-  for (auto worker_rank = 0; worker_rank < worker_clients_num_; ++worker_rank) {
-    futures.emplace_back(
-        worker_clients_[worker_rank]->step_remote_async(forward_input));
-  }
-
-  // wait for the all future to complete
-  auto results = folly::collectAll(futures).get();
+  auto output = execute(forward_input, /*first=*/0, worker_clients_num_).get();
   if (const uint64_t id =
           forward_input.model_params.generation_params.control_id) {
     distributed_worker_manager_->collective_service().finish_forward(id);
   }
-
-  // return the result from the driver
-  CHECK(results.front().hasValue()) << "DiT driver execution failed";
-  auto forward_output = std::move(results.front().value());
-  CHECK(forward_output.has_value()) << "DiT driver returned no output";
-  DiTForwardOutput output = std::move(forward_output->dit_forward_output);
   batches[0].process_forward_output(output);
   return output;
+}
+
+void DiTEngine::prepare_conditioning(const std::vector<EncodingGroup>& groups) {
+  CHECK_LE(groups.size(), encoder_replicas_);
+  std::vector<folly::Future<folly::Unit>> results;
+  results.reserve(groups.size());
+  std::vector<bool> occupied(encoder_replicas_);
+  auto& service = distributed_worker_manager_->collective_service();
+  for (const auto& group : groups) {
+    if (std::ranges::all_of(group, &DiTRequest::cancelled)) {
+      continue;
+    }
+    const auto& key = group.front()->state().input_params().encoder_key;
+    size_t replica = std::hash<std::string>{}(key) % encoder_replicas_;
+    while (occupied[replica]) {
+      replica = (replica + 1) % encoder_replicas_;
+    }
+    occupied[replica] = true;
+    const int32_t root = static_cast<int32_t>(replica) * encoder_workers_;
+    DiTForwardInput input;
+    input.model_params.batch_size = 1;
+    input.model_params.stage = DiTModelParams::Stage::ENCODE;
+    input.model_params.conditioning_ids.reserve(group.size());
+    for (const auto& request : group) {
+      auto& state = request->state();
+      state.encoder_root = root;
+      state.control->stage.store(DiTRequestControl::Stage::ENCODING);
+      input.model_params.conditioning_ids.push_back(request->request_id());
+      auto sources =
+          prepare_dit_encoder_input(state.input_params(),
+                                    request->request_id(),
+                                    root,
+                                    encoder_workers_ != worker_clients_num_);
+      if (request == group.front()) {
+        input.model_params.tensor_sources = std::move(sources);
+      }
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const uint64_t id = service.track_forward([group](int32_t) {
+      return std::ranges::all_of(group, &DiTRequest::cancelled);
+    });
+    input.model_params.generation_params.control_id = id;
+    // A host preprocessing hit is only a hint. Probe the selected replica
+    // without visual tensors and resend the full input on independent eviction.
+    auto encode = [&]() -> folly::Future<DiTForwardOutput> {
+      auto& sources = input.model_params.tensor_sources;
+      for (auto& source : sources.entries()) {
+        if (!source.parameters.erase("probe_cache")) {
+          continue;
+        }
+        DiTForwardInput probe;
+        probe.model_params.batch_size = 1;
+        probe.model_params.stage = DiTModelParams::Stage::ENCODE;
+        probe.model_params.conditioning_ids =
+            input.model_params.conditioning_ids;
+        auto metadata = source.parameters;
+        metadata["probe_cache"] = true;
+        probe.model_params.tensor_sources.add(
+            source.name, source.tensor, std::move(metadata));
+        return execute(probe, root, encoder_workers_)
+            .toUnsafeFuture()
+            .thenValue([this, root, input = std::move(input)](
+                           DiTForwardOutput result) {
+              if (result.tensors.at(0).item<bool>()) {
+                return folly::makeFuture(std::move(result));
+              }
+              return execute(input, root, encoder_workers_).toUnsafeFuture();
+            });
+      }
+      return execute(input, root, encoder_workers_).toUnsafeFuture();
+    };
+    results.push_back(encode().thenValue([group, start, &service, id](
+                                             DiTForwardOutput output) {
+      service.finish_forward(id);
+      for (const auto& request : group) {
+        const auto& control = request->state().control;
+        control->conditioning_cache_hit = output.tensors.at(0).item<bool>();
+        control->conditioning_ms = std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() - start)
+                                       .count();
+        control->stage.store(DiTRequestControl::Stage::QUEUED);
+      }
+    }));
+  }
+  for (auto& result : results) {
+    std::move(result).get();
+  }
+}
+
+void DiTEngine::release_conditioning(int32_t root,
+                                     std::vector<std::string> ids) {
+  DiTForwardInput input;
+  input.model_params.batch_size = 1;
+  input.model_params.stage = DiTModelParams::Stage::RELEASE;
+  input.model_params.conditioning_ids = std::move(ids);
+  execute(input, root, encoder_workers_).get();
+}
+
+folly::SemiFuture<DiTForwardOutput> DiTEngine::execute(
+    const DiTForwardInput& forward_input,
+    int32_t first,
+    int32_t count) {
+  std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
+  futures.reserve(count);
+  for (int32_t worker_rank = first; worker_rank < first + count;
+       ++worker_rank) {
+    futures.emplace_back(
+        worker_clients_[worker_rank]->step_remote_async(forward_input));
+  }
+
+  return folly::collectAll(futures).deferValue([first](auto results) {
+    // Even ranks without output tensors acknowledge a successful transport.
+    for (size_t i = 0; i < results.size(); ++i) {
+      const auto& result = results[i];
+      CHECK(result.hasValue() && result.value().has_value())
+          << "DiT worker execution failed on rank " << first + i;
+    }
+    auto forward_output = std::move(results.front().value());
+    return std::move(forward_output->dit_forward_output);
+  });
 }
 
 }  // namespace xllm

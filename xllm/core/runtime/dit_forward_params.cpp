@@ -71,6 +71,11 @@ bool DiTForwardInput::to_proto(proto::DiTForwardInput* proto_input) const {
 
   proto::DiTForwardInput encoded_input;
   encoded_input.set_batch_size(model_params.batch_size);
+  encoded_input.mutable_conditioning_ids()->Add(
+      model_params.conditioning_ids.begin(),
+      model_params.conditioning_ids.end());
+  encoded_input.set_stage(
+      static_cast<proto::DiTForwardInput::Stage>(model_params.stage));
   encoded_input.mutable_prompts()->Add(model_params.prompts.begin(),
                                        model_params.prompts.end());
   encoded_input.mutable_prompts_2()->Add(model_params.prompts_2.begin(),
@@ -111,8 +116,16 @@ bool DiTForwardInput::to_proto(proto::DiTForwardInput* proto_input) const {
 }
 
 bool DiTForwardInput::from_proto(const proto::DiTForwardInput& proto_input) {
+  if (!proto::DiTForwardInput::Stage_IsValid(proto_input.stage())) {
+    return false;
+  }
   DiTForwardInput decoded_input;
   decoded_input.model_params.batch_size = proto_input.batch_size();
+  decoded_input.model_params.conditioning_ids.assign(
+      proto_input.conditioning_ids().begin(),
+      proto_input.conditioning_ids().end());
+  decoded_input.model_params.stage =
+      static_cast<DiTModelParams::Stage>(proto_input.stage());
   decoded_input.model_params.prompts.assign(proto_input.prompts().begin(),
                                             proto_input.prompts().end());
   decoded_input.model_params.prompts_2.assign(proto_input.prompts_2().begin(),

@@ -159,6 +159,12 @@ class JobStore final {
               DiTRequestOutput output) {
     std::lock_guard lock(mutex);
     auto& meta = job->metadata;
+    const auto& control = *job->controls[index];
+    if (index == 0 && control.conditioning_ms > 0) {
+      meta["conditioning_ms"] =
+          meta["preprocessing_ms"].get<double>() + control.conditioning_ms;
+      meta["conditioning_cache_hit"] = control.conditioning_cache_hit;
+    }
     auto& candidate = meta["outputs"][index];
     candidate = {{"index", index}, {"elapsed_ms", milliseconds(job->received)}};
     std::string failure;
@@ -176,18 +182,19 @@ class JobStore final {
       bytes += result.video.size();
       job->videos[index] = std::move(result.video);
       job->controls[index]->progress.store(100);
-      candidate.update({{"status", "completed"},
-                        {"generation_ms", output.generation_ms},
-                        {"output_ms", output.output_ms},
-                        {"dispatch_and_wait_ms",
-                         std::max(0.0,
-                                  milliseconds(job->submitted) -
-                                      output.generation_ms - output.output_ms)},
-                        {"seed", result.seed},
-                        {"num_frames", result.num_frames},
-                        {"fps", result.video_fps},
-                        {"width", result.width},
-                        {"height", result.height}});
+      candidate.update(
+          {{"status", "completed"},
+           {"generation_ms", output.generation_ms},
+           {"output_ms", output.output_ms},
+           {"dispatch_and_wait_ms",
+            std::max(0.0,
+                     milliseconds(job->submitted) - control.conditioning_ms -
+                         output.generation_ms - output.output_ms)},
+           {"seed", result.seed},
+           {"num_frames", result.num_frames},
+           {"fps", result.video_fps},
+           {"width", result.width},
+           {"height", result.height}});
     }
     if (!failure.empty()) {
       candidate["status"] = "failed";
@@ -225,6 +232,10 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
                   model,
                   owner->video_prompt_policy()) {}
   ThreadPool encoding{1};
+  std::unique_ptr<ThreadPool> cached_inputs =
+      DiTConfig::get_instance().dit_video_encoder_device() == "shared"
+          ? nullptr
+          : std::make_unique<ThreadPool>(1);
   ThreadPool parsing{1};
 
   void create(brpc::Controller* ctrl,
@@ -321,6 +332,9 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
       }
       reserved = job->pending;
     }
+    // A cache hit still needs native media decoding. Keep that work off the
+    // parser and reserve the mutable Python encoder for cache misses.
+    auto& pool = spec->cache_hit && cached_inputs ? *cached_inputs : encoding;
     job->prompt = std::move(spec);
     job->queued = Clock::now();
     job->metadata["admission_ms"] = milliseconds(received);
@@ -337,7 +351,7 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
       rollback.dismiss();
       reply(ctrl, job->metadata);
     }
-    encoding.schedule([this, weak = std::weak_ptr(job)] {
+    pool.schedule([this, weak = std::weak_ptr(job)] {
       if (auto pending = weak.lock()) {
         submit(pending);
       }
@@ -394,11 +408,16 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
         });
     {
       std::lock_guard lock(store->mutex);
-      job->metadata["conditioning_ms"] = milliseconds(start);
       if (exhausted) {
         return finish_unsubmitted(
             *job,
             {StatusCode::RESOURCE_EXHAUSTED, "Video input budget exceeded"});
+      }
+      if (prepared.input_params.encoder_inputs.size()) {
+        job->metadata["preprocessing_ms"] = milliseconds(start);
+      } else {
+        job->metadata["conditioning_ms"] = milliseconds(start);
+        job->metadata["conditioning_cache_hit"] = spec->cache_hit;
       }
       if (!status.ok() || job->cancelled()) {
         return finish_unsubmitted(*job, status);
@@ -413,6 +432,9 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
         size += source.tensor.nbytes();
       }
       for (const auto& source : inputs.tensor_sources.entries()) {
+        size += source.tensor.nbytes();
+      }
+      for (const auto& source : inputs.encoder_inputs.entries()) {
         size += source.tensor.nbytes();
       }
       if (!store->reserve_input(*job, size)) {

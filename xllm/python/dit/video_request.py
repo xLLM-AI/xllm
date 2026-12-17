@@ -18,8 +18,12 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+from collections import OrderedDict
+from functools import cached_property
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -104,15 +108,32 @@ class VideoRequest(BaseModel):
             raise ValueError("FL2VA requires one or two keyframes")
         return self
 
+    @cached_property
+    def conditioning_key(self) -> bytes:
+        inputs: list[Any] = [self.task, self.prompt]
+        if self.task == "ref2va":
+            inputs.append(self.frames)
+        if self.media_sources:
+            inputs.append(self.size)
+            for index, item in enumerate(self.media_sources):
+                tail = self.task == "fl2va" and (index == 1 or item.name == "last_image")
+                inputs.append((item.modality, tail, item.use_audio, hashlib.sha256(item.data).hexdigest()))
+        return hashlib.sha256(json.dumps(inputs, ensure_ascii=False).encode()).digest()
+
 
 class VideoPromptEncoder:
-    def __init__(self, path: str, model: str, device: str, task: str, max_area: int) -> None:
+    def __init__(self, path: str, model: str, device: str, task: str, max_area: int, cache_mib: int) -> None:
         from .minimax_h3_conditioning import MiniMaxH3Conditioner
 
         self._encoder = MiniMaxH3Conditioner(Path(path), device)
         self._model = model
         self._task = task
         self._max_area = max_area or 1344 * 768
+        self._budget = cache_mib << 20
+        self._shared = device == "shared"
+        self._used = 0
+        self._lock = Lock()
+        self._cache: OrderedDict[bytes, tuple[torch.Tensor | dict[str, torch.Tensor], bytes, int]] = OrderedDict()
 
     def parse(self, body: bytes | dict[str, Any], uploads: list[bytes]) -> VideoRequest:
         if isinstance(body, bytes):
@@ -142,7 +163,35 @@ class VideoPromptEncoder:
         spec.model = self._model
         return spec
 
+    def lookup(self, spec: VideoRequest) -> tuple[torch.Tensor | dict[str, torch.Tensor], list[int], bool] | None:
+        if not self._budget or (self._shared and not spec.media_sources):
+            return None
+        key = spec.conditioning_key
+        with self._lock:
+            entry = self._cache.get(key)
+            if entry is None:
+                return None
+            self._cache.move_to_end(key)
+        embedding, roles, _ = entry
+        return embedding, list(roles), True
+
     def encode(
         self, spec: VideoRequest, decoded: list[tuple[str, torch.Tensor, dict[str, Any]]]
-    ) -> tuple[torch.Tensor, list[int]]:
-        return self._encoder.encode(spec.prompt, spec.task, decoded, *spec.dimensions, spec.frames)
+    ) -> tuple[torch.Tensor | dict[str, torch.Tensor], list[int], bool]:
+        # Another request may have populated the cache while this one waited.
+        if cached := self.lookup(spec):
+            return cached
+        embedding, tags = self._encoder.encode(spec.prompt, spec.task, decoded, *spec.dimensions, spec.frames)
+        if self._budget and (not self._shared or spec.media_sources):
+            key = spec.conditioning_key
+            tensors = embedding.values() if isinstance(embedding, dict) else (embedding,)
+            size = len(key) + sum(t.untyped_storage().nbytes() for t in tensors) + len(tags)
+            if size <= self._budget:
+                roles = bytes(tags)
+                with self._lock:
+                    while self._used + size > self._budget:
+                        _, (_, _, evicted) = self._cache.popitem(last=False)
+                        self._used -= evicted
+                    self._cache[key] = (embedding, roles, size)
+                    self._used += size
+        return embedding, tags, False

@@ -94,7 +94,7 @@ PackedInputDomain packed_input_domain(const ForwardInput& input) {
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
 constexpr uint16_t packed_input_schema_version(PackedInputDomain domain) {
-  return domain == PackedInputDomain::DIT ? 24 : 22;
+  return domain == PackedInputDomain::DIT ? 25 : 22;
 }
 constexpr uint32_t kPackedInputHeaderBytes = 40;
 
@@ -851,6 +851,8 @@ inline void write_dit_generation_params(RawInputSerializeContext& context,
 inline void write_dit_forward_input(RawInputSerializeContext& context,
                                     const DiTForwardInput& input) {
   write_data(context.descriptor, input.model_params.batch_size);
+  write_data(context.descriptor, input.model_params.stage);
+  write_string_vector(context.descriptor, input.model_params.conditioning_ids);
 
   write_string_vector(context.descriptor, input.model_params.prompts);
   write_string_vector(context.descriptor, input.model_params.prompts_2);
@@ -1799,6 +1801,8 @@ inline void read_dit_forward_input(ReadContext& context,
                                    DiTForwardInput& input,
                                    bool stabilize_host_tensors = false) {
   read_data(context, input.model_params.batch_size);
+  read_data(context, input.model_params.stage);
+  read_string_vector(context, input.model_params.conditioning_ids);
 
   read_string_vector(context, input.model_params.prompts);
   read_string_vector(context, input.model_params.prompts_2);
@@ -1866,10 +1870,12 @@ class DiTDescriptorValidator final {
 
   bool validate() {
     int32_t batch_size = 0;
-    if (!read(batch_size) || batch_size < 0) {
+    uint8_t stage = 0;
+    if (!read(batch_size) || batch_size < 0 || !read(stage) ||
+        stage > static_cast<uint8_t>(DiTModelParams::Stage::RELEASE)) {
       return false;
     }
-    for (uint32_t index = 0; index < 4; ++index) {
+    for (uint32_t index = 0; index < 5; ++index) {
       if (!skip_strings()) {
         return false;
       }

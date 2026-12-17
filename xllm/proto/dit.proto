@@ -58,6 +58,13 @@ message DiTForwardInput {
 
   repeated MediaNamedTensor media_sources = 21;
   repeated NamedTensor tensor_sources = 22;
+  enum Stage {
+    GENERATE = 0;
+    ENCODE = 1;
+    RELEASE = 2;
+  }
+  Stage stage = 23;
+  repeated string conditioning_ids = 24;
 }
 
 message DiTForwardOutput {

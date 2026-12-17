@@ -93,6 +93,10 @@ with twelve references total. Set `use_audio=true` on a video reference to
 reuse its soundtrack. Ref2VA also accepts multipart uploads. Send an ordered
 `media_sources` JSON descriptor and one `media=@file` field per item.
 
+The encoder reuses identical conditioning across jobs (256 MiB LRU). Check
+`conditioning_cache_hit` or set `--dit_video_conditioning_cache_mib=0` to disable reuse.
+This does not change Cache-DiT or denoising settings.
+
 ## Request format
 
 `POST /v1/video/generation` does not encode `input.prompt` on its own. Run the

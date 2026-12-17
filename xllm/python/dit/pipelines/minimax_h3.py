@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
@@ -254,6 +255,11 @@ class MiniMaxH3Pipeline:
         tp_broadcast: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
         *,
         laser_attention_enabled: bool = False,
+        encoder_tp: tuple[int, int, Callable[[torch.Tensor], torch.Tensor]] | None = None,
+        encoder_rank: int = 0,
+        encoder_offload: str = "auto",
+        encoder_broadcast: Callable[[torch.Tensor, int], None] | None = None,
+        conditioning_cache_mib: int = 0,
         rainfusion_enabled: bool = False,
         rainfusion_wide: bool = False,
         w8a8_enabled: bool = False,
@@ -281,6 +287,13 @@ class MiniMaxH3Pipeline:
         self._cache_reduce_mean = None
         self._tp_collectives: tuple[Callable[[], str], Callable[[torch.Tensor], torch.Tensor]] | None = None
         self._device = torch.device(device)
+        self._encoder_tp = encoder_tp
+        self._encoder_rank = encoder_rank
+        self._encoder_broadcast = encoder_broadcast
+        self._conditioning_budget = conditioning_cache_mib << 20
+        self._conditioning_bytes = 0
+        self._conditioning: OrderedDict[str, torch.Tensor] = OrderedDict()
+        self._prepared: dict[str, torch.Tensor] = {}
         self._laser_attention_enabled = laser_attention_enabled
         self._video_vae_fp16 = video_vae_fp16
         self._is_driver = is_driver
@@ -288,6 +301,17 @@ class MiniMaxH3Pipeline:
         self._transformer_component = "transformer_ref" if task_type == "ref2va" else "transformer"
         quant_method, descriptions = (component_quantization or {}).get(self._transformer_component, ("", {}))
         self._serialized_w8a8_tensors = w8a8_tensor_names(quant_method, descriptions, "MiniMax-H3")
+        self._offload_encoder = encoder_offload == "always"
+        if encoder_tp and encoder_offload == "auto" and self._device.type == "npu":
+            # BF16 Ref2VA with DiT TP2 and Qwen TP4 exhausted 64 GiB. Smaller
+            # shards of either model reduce the per-rank weight footprint.
+            self._offload_encoder = (
+                task_type == "ref2va"
+                and not (w8a8_enabled or self._serialized_w8a8_tensors)
+                and tp_size <= 2
+                and encoder_tp[1] <= 4
+                and torch.npu.get_device_properties(self._device).total_memory <= 64 << 30
+            )
         if w8a8_enabled and self._serialized_w8a8_tensors:
             raise ValueError("Disable dit_online_quantization when loading a serialized MiniMax-H3 W8A8 checkpoint")
         self._prepare_keyframe_image = prepare_keyframe_image
@@ -329,7 +353,8 @@ class MiniMaxH3Pipeline:
 
     def checkpoint_components(self) -> tuple[ComponentLoad, ...]:
         audio_weights = self._tp.rank == 0 if self._task_type == "ref2va" else self._is_driver
-        return (
+        encoder = (ComponentLoad("text_encoder"),) if self._encoder_tp else ()
+        return encoder + (
             ComponentLoad(self._transformer_component),
             ComponentLoad("vae"),
             ComponentLoad("audio_vae", load_weights=audio_weights),
@@ -337,8 +362,80 @@ class MiniMaxH3Pipeline:
             ComponentLoad("audio_scheduler", required=False, load_weights=False),
         )
 
+    @torch.no_grad()
+    def prepare_encode(
+        self,
+        inputs: dict[str, torch.Tensor],
+        key: str,
+        request_ids: Sequence[str],
+        probe: bool = False,
+        checkpoint: Callable[[int, int], bool] | None = None,
+    ) -> bool:
+        hidden = self._conditioning.pop(key, None)
+        hit = hidden is not None
+        if self._conditioning_budget and self._encoder_tp[1] > 1:
+            # All encoder ranks must enter the same Qwen collectives.
+            _, size, reduce = self._encoder_tp
+            votes = torch.tensor([float(hit)], device=self._device)
+            hit = reduce(votes).item() == size
+        if hit:
+            self._conditioning[key] = hidden
+            self._prepared.update(dict.fromkeys(request_ids, hidden))
+            return True
+        if hidden is not None:
+            self._conditioning_bytes -= hidden.untyped_storage().nbytes()
+        if probe or (checkpoint and checkpoint(0, 0)):
+            return False
+        inputs = {name: value.to(self._device) for name, value in inputs.items()}
+        if self._offload_encoder:
+            self._encoder.to(self._device)
+            if checkpoint and checkpoint(0, 0):
+                self._encoder.cpu()
+                return False
+        hidden = self._encoder(**inputs, use_cache=False).last_hidden_state.contiguous()
+        if self._offload_encoder:
+            self._encoder.cpu()
+        if checkpoint and checkpoint(0, 0):
+            return False
+        if hidden.dtype != torch.bfloat16 or hidden.shape != (1, inputs["input_ids"].shape[1], 5120):
+            raise ValueError("Expected H3 BF16 conditioning with shape [1, L, 5120]")
+        self._prepared.update(dict.fromkeys(request_ids, hidden))
+        size = hidden.untyped_storage().nbytes()
+        if size <= self._conditioning_budget:
+            while self._conditioning_bytes + size > self._conditioning_budget:
+                _, evicted = self._conditioning.popitem(last=False)
+                self._conditioning_bytes -= evicted.untyped_storage().nbytes()
+            self._conditioning[key] = hidden
+            self._conditioning_bytes += size
+        return False
+
+    def release_conditioning(self, request_id: str) -> None:
+        # A group cancelled before Qwen completed has no prepared slots.
+        self._prepared.pop(request_id, None)
+
+    def _take_conditioning(self, parameters: Mapping[str, Any]) -> torch.Tensor:
+        root = parameters["encoder_root"]
+        broadcast = parameters["broadcast"]
+        owns_slot = self._encoder_tp is not None and root <= self._encoder_rank < root + self._encoder_tp[1]
+        if not broadcast or owns_slot:
+            hidden = self._prepared.pop(parameters["request_id"])
+        else:
+            hidden = torch.empty(
+                (1, len(parameters["prompt_token_tags"]), 5120), device=self._device, dtype=torch.bfloat16
+            )
+        if broadcast:
+            self._encoder_broadcast(hidden, root)
+        return hidden
+
     def load_component(self, name: str, path: str, shards: Sequence[StateDictShard]) -> None:
-        if name == self._transformer_component:
+        if name == "text_encoder" and self._encoder_tp:
+            from xllm.python.dit.minimax_h3_conditioning import load_parallel_encoder
+
+            rank, size, reduce = self._encoder_tp
+            group = TensorParallel(rank, size, reduce, self._tp.gather)
+            device = torch.device("cpu") if self._offload_encoder else self._device
+            self._encoder = load_parallel_encoder(path, shards, device, group)
+        elif name == self._transformer_component:
             self._denoiser = MiniMaxH3Denoiser(
                 path,
                 shards,
@@ -390,7 +487,11 @@ class MiniMaxH3Pipeline:
     def forward(self, batch: Mapping[str, Any]) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         if batch["batch_size"] != 1:
             raise ValueError("MiniMax-H3 requires one prompt")
-        _, embedding, parameters = next(source for source in batch["tensor_sources"] if source[0] == "prompt_embed")
+        name, embedding, parameters = next(
+            source for source in batch["tensor_sources"] if source[0] in ("prompt_embed", "conditioning")
+        )
+        if name == "conditioning":
+            embedding = self._take_conditioning(parameters)
         generation = batch["generation_params"]
         cache_parameters = generation["cache_dit_params"] if generation["enable_cache_dit"] else None
         output = self._generate(
