@@ -27,6 +27,7 @@ limitations under the License.
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <span>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -328,102 +329,24 @@ struct DeepseekV4GraphMetadataState : ModelGraphMetadataState {
   DSAMetadataPersistent dsa_metadata_persistent;
 };
 
-// Group key: (ratio, type, block_size) -> group_id
-class DSAGroupKey {
- public:
-  int32_t ratio;
-  DSACacheType type;
-  int32_t block_size;
-
-  bool operator==(const DSAGroupKey& o) const {
-    return ratio == o.ratio && type == o.type && block_size == o.block_size;
-  }
-};
-
-class DSAGroupKeyHash {
- public:
-  size_t operator()(const DSAGroupKey& k) const {
-    size_t h = std::hash<int32_t>()(k.ratio);
-    h ^= std::hash<int32_t>()(static_cast<int32_t>(k.type)) << 16;
-    h ^= std::hash<int32_t>()(k.block_size) << 8;
-    return h;
-  }
-};
-
 inline int32_t deepseek_v4_normalize_compress_ratio(int32_t ratio) {
   return ratio <= 1 ? 1 : ratio;
 }
 
 inline void build_deepseek_v4_cache_config(
-    const ModelArgs& model_args,
+    const ModelContext& context,
     std::vector<std::vector<DSACacheInfo>>& caches_info,
     std::vector<DSAGroupInfo>& group_infos) {
-  const auto& compress_ratios = model_args.compress_ratios();
-  const int32_t sliding_window = model_args.sliding_window();
-  const int32_t base_block_size = 128;
-  CHECK_EQ(KVCacheConfig::get_instance().block_size(), base_block_size)
+  constexpr int32_t kBlockSize = 128;
+  CHECK_EQ(KVCacheConfig::get_instance().block_size(), kBlockSize)
       << "DeepSeek V4 currently only supports block_size=128.";
-
-  std::unordered_map<DSAGroupKey, int32_t, DSAGroupKeyHash> group_key_map;
-  auto register_group =
-      [&](DSACacheType type, int32_t ratio, int32_t block_size) -> int32_t {
-    DSAGroupKey key{ratio, type, block_size};
-    auto it = group_key_map.find(key);
-    if (it != group_key_map.end()) {
-      return it->second;
-    }
-    const int32_t gid = static_cast<int32_t>(group_infos.size());
-    group_key_map.emplace(key, gid);
-    group_infos.push_back({type, ratio, block_size});
-    return gid;
-  };
-
-  register_group(
-      /*type=*/DSACacheType::SLIDING_WINDOW, /*ratio=*/1, sliding_window);
-  for (const int32_t ratio : compress_ratios) {
-    const int32_t cr = deepseek_v4_normalize_compress_ratio(ratio);
-    if (cr == 4 || cr == 128) {
-      register_group(DSACacheType::TOKEN, cr, base_block_size);
-    }
-  }
-
-  caches_info.resize(model_args.n_layers());
-  for (int32_t layer_id = 0; layer_id < model_args.n_layers(); ++layer_id) {
-    int32_t cr = (layer_id < static_cast<int32_t>(compress_ratios.size()))
-                     ? compress_ratios[layer_id]
-                     : 1;
-    cr = deepseek_v4_normalize_compress_ratio(cr);
-
-    struct CacheEntry {
-      DSACacheType type;
-      int32_t ratio;
-      int32_t block_size;
-    };
-    std::vector<CacheEntry> layer_caches;
-
-    if (cr == 1) {
-      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, sliding_window});
-    } else if (cr == 4) {
-      layer_caches.push_back({DSACacheType::TOKEN, 4, base_block_size});
-      layer_caches.push_back({DSACacheType::TOKEN, 4, base_block_size});
-      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, sliding_window});
-      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, sliding_window});
-      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, sliding_window});
-      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, sliding_window});
-      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, sliding_window});
-      layer_caches.push_back({DSACacheType::TOKEN, 4, base_block_size});
-    } else if (cr == 128) {
-      layer_caches.push_back({DSACacheType::TOKEN, 128, base_block_size});
-      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, sliding_window});
-      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, sliding_window});
-      layer_caches.push_back({DSACacheType::SLIDING_WINDOW, 1, sliding_window});
-    }
-
-    for (const auto& ce : layer_caches) {
-      const int32_t gid = register_group(ce.type, ce.ratio, ce.block_size);
-      caches_info[layer_id].push_back({gid, ce.type, ce.ratio, ce.block_size});
-    }
-  }
+  const auto& args = context.get_model_args();
+  layer::DSAMetadataBuilder::build_cache_info(
+      std::span(args.compress_ratios()).first(args.n_layers()),
+      context.cache_history_ratios(),
+      kBlockSize,
+      caches_info,
+      group_infos);
 }
 
 inline void build_dcp_local_seq_lens(
@@ -633,7 +556,7 @@ class DeepseekV4ModelImpl
       layers_.push_back(layer);
     }
 
-    build_deepseek_v4_cache_config(model_args, caches_info_, group_infos_);
+    build_deepseek_v4_cache_config(context, caches_info_, group_infos_);
   }
 
   void load_state_dict(const StateDict& state_dict) override {

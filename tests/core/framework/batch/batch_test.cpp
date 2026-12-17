@@ -621,6 +621,32 @@ TYPED_TEST(ForwardCacheLeaseTest, TransferAndForwardCanCompleteInEitherOrder) {
   }
 }
 
+TEST(BatchTest, DeepseekV4ExportsTablesInCacheOrder) {
+  BlockManager::Options options;
+  options.num_blocks(42).block_size(128).enable_prefix_cache(false);
+  BlockManagerImpl manager(options);
+  const auto blocks = manager.allocate(41);
+  ASSERT_EQ(blocks.size(), 41);
+  for (const bool include_c4 : {true, false}) {
+    SCOPED_TRACE(include_c4);
+    Sequence sequence = make_basic_sequence(std::vector<int32_t>(128, 1));
+    sequence.add_blocks(BlockType::C128, {blocks[2]});
+    sequence.add_blocks(BlockType::SWA, {blocks[9]});
+    if (include_c4) {
+      sequence.add_blocks(BlockType::C4, {blocks[40]});
+    }
+    Batch batch(&sequence);
+    const auto input = batch.prepare_forward_input(ModelArgs());
+    const auto& tables = input.input_params.multi_block_tables;
+    ASSERT_EQ(tables.size(), include_c4 ? 3u : 2u);
+    EXPECT_EQ(tables.front().item<int32_t>(), blocks[9].id());
+    if (include_c4) {
+      EXPECT_EQ(tables[1].item<int32_t>(), blocks[40].id());
+    }
+    EXPECT_EQ(tables.back().item<int32_t>(), blocks[2].id());
+  }
+}
+
 TEST(BatchTest, PDPlanPinsEveryPartitionAfterSequenceReset) {
   for (const bool grouped : {false, true}) {
     SCOPED_TRACE(grouped);

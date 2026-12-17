@@ -180,19 +180,31 @@ def test_record_layer_event_propagates_record_failure() -> None:
 class TestCreateAttentionBackend:
     """Test platform dispatch without executing device-specific backends."""
 
+    @pytest.mark.parametrize(
+        ("model_type", "n_layers", "history_ratios"),
+        [
+            ("deepseek_v4", 2, [128]),
+            ("deepseek_v4_mtp", 1, [4, 128]),
+            ("deepseek_v4_mtp", 1, [128]),
+        ],
+    )
     @patch(
         "xllm.python.model_executor.executor.current_platform.is_npu",
         return_value=True,
     )
-    def test_deepseek_v4_creates_dsa_backend(self, _mock_is_npu: MagicMock) -> None:
+    def test_deepseek_v4_creates_dsa_backend(
+        self, _mock_is_npu: MagicMock, model_type: str, n_layers: int, history_ratios: list[int]
+    ) -> None:
         attn = _make_attention_layer(head_dim=512)
         device = torch.device("cpu")
         module = types.ModuleType("xllm.python.attention.dsa_attention")
         module.DsaAttentionBackend = StubAttentionBackend
         config = {
-            "model_type": "deepseek_v4",
-            "compress_ratios": [1, 4, 128],
-            "num_hidden_layers": 3,
+            "model_type": model_type,
+            "compress_ratios": [128, 128, 4],
+            "num_hidden_layers": n_layers,
+            "cache_history_ratios": history_ratios,
+            "block_size": 128,
             "sliding_window": 128,
             "index_topk": 512,
             "index_n_heads": 64,
@@ -204,8 +216,10 @@ class TestCreateAttentionBackend:
 
         assert isinstance(backend, StubAttentionBackend)
         assert backend.init_kwargs["device"] is device
-        assert backend.init_kwargs["n_layers"] == 3
-        assert backend.init_kwargs["compress_ratios"] == [1, 4, 128]
+        assert backend.init_kwargs["n_layers"] == n_layers
+        assert backend.init_kwargs["compress_ratios"] == [128] * n_layers
+        assert backend.init_kwargs["history_ratios"] == history_ratios
+        assert backend.init_kwargs["block_size"] == 128
 
     @patch(
         "xllm.python.model_executor.executor.current_platform.is_npu",

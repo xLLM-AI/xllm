@@ -32,9 +32,15 @@ inline bool is_deepseek_v41_family(std::string_view model_type) {
          model_type == kDeepseekV41DSparkModelType;
 }
 
+// V4.1 uses source-layer C1/C2 tables instead of the V4 C4/C128 layout.
+inline bool uses_deepseek_v4_cache_layout(std::string_view model_type) {
+  return model_type == "deepseek_v4" || model_type == "deepseek_v4_dspark" ||
+         model_type == "deepseek_v4_mtp";
+}
+
 inline bool is_deepseek_v4_family(std::string_view model_type) {
-  return model_type == "deepseek_v4" || is_deepseek_v41_family(model_type) ||
-         model_type == "deepseek_v4_dspark" || model_type == "deepseek_v4_mtp";
+  return uses_deepseek_v4_cache_layout(model_type) ||
+         is_deepseek_v41_family(model_type);
 }
 
 inline bool is_glm5_2_family(std::string_view model_type) {
