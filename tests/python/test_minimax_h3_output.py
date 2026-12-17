@@ -202,12 +202,14 @@ def test_tp4_ffn_token_order(distributed_world: None, monkeypatch: pytest.Monkey
     torch.manual_seed(1203 + rank)
     with torch.inference_mode():
         x = torch.randn((1, 8192, 1792), device=device, dtype=torch.bfloat16)
-        weight = torch.randn((5376, 1792), device=device, dtype=x.dtype) / 32
-        full = torch_npu.npu_mm_all_reduce_base(x.squeeze(0), weight.t(), hcom)
-        shard = token_ffn.project_shard(x, weight)
+        projection = torch.nn.Linear(1792, 5376, bias=False, device=device, dtype=x.dtype)
+        projection.weight.normal_(std=1 / 32)
+        full = torch_npu.npu_mm_all_reduce_base(x.squeeze(0), projection.weight.t(), hcom)
+        shard = token_ffn.project_shard(x, projection)
         assert torch.equal(shard.squeeze(0), full.chunk(4)[rank])
-        expansion = torch.randn((7168, 5376), device=device, dtype=x.dtype) / 32
-        assert torch.equal(token_ffn.gather_and_project(shard, expansion).squeeze(0), F.linear(full, expansion))
+        expansion = torch.nn.Linear(5376, 7168, bias=False, device=device, dtype=x.dtype)
+        expansion.weight.normal_(std=1 / 32)
+        assert torch.equal(token_ffn.gather_and_project(shard, expansion).squeeze(0), expansion(full))
 
 
 def test_h3_long_row_mean_square_matches_eager(distributed_world: None) -> None:

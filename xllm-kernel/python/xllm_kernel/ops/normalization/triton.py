@@ -305,7 +305,7 @@ if current_platform.is_npu():
             raise ValueError("Shift, scale and weight must match the hidden width, dtype and device")
         if (
             width == 5376
-            and tokens in (35072, 37760)
+            and tokens in (9440, 35072, 37760)
             and torch.npu.get_device_name(hidden.device).startswith("Ascend910B")
         ):
             residual, means = minimax_h3_residual_mean_square(hidden, indices, gate, branch)

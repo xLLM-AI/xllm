@@ -92,3 +92,42 @@ def all_gather_matmul(input: torch.Tensor, weight: torch.Tensor, hcom: str, worl
     """Gather equal token shards in rank order and project without returning the gathered input."""
     output, _ = _ALL_GATHER_MATMUL.get_prepared().function(input, weight, hcom, world_size, gather_output=False)
     return output
+
+
+def has_w8a8_matmul_collectives() -> bool:
+    """Older TorchNPU builds expose the BF16 ops without scale arguments."""
+    import torch
+
+    required = {"x1_scale", "x2_scale", "output_dtype", "comm_mode"}
+    for name in ("npu_all_gather_base_mm", "npu_mm_reduce_scatter_base"):
+        op = getattr(torch.ops.npu, name, None)
+        if op is None or not required.issubset(arg.name for arg in op.default._schema.arguments):
+            return False
+    return True
+
+
+def w8a8_matmul_collective(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    input_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    hcom: str,
+    world_size: int,
+    *,
+    gather: bool,
+) -> torch.Tensor:
+    """Gather tokens before projection or sum and scatter projected rows using AIV."""
+    import torch
+
+    options = dict(
+        x1_scale=input_scale.view(-1, 1),
+        x2_scale=weight_scale.view(1, -1),
+        comm_mode="aiv",
+        output_dtype=torch.bfloat16,
+    )
+    if gather:
+        output, _ = _ALL_GATHER_MATMUL.get_prepared().function(
+            input, weight, hcom, world_size, gather_output=True, **options
+        )
+        return output
+    return _MATMUL_REDUCE_SCATTER.get_prepared().function(input, weight, hcom, world_size, **options)

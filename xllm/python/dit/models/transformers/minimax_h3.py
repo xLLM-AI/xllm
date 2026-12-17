@@ -73,18 +73,31 @@ class _TokenShardedFFN:
     sp_local_rows: frozenset[int] | None = None
     reduce_scatter_mode: str | None = None
 
-    def project_shard(self, states: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    def _quantized_projection(self, states: torch.Tensor, layer: W8A8ParallelLinear, *, gather: bool) -> torch.Tensor:
+        from xllm_kernel.ops.collectives import w8a8_matmul_collective
+        from xllm_kernel.ops.quantization import dynamic_quant
+
+        tokens, scale = dynamic_quant(states.squeeze(0).contiguous())
+        return w8a8_matmul_collective(
+            tokens, layer.weight, scale, layer.weight_scale, self.comm_name(), self.size, gather=gather
+        ).unsqueeze(0)
+
+    def project_shard(self, states: torch.Tensor, layer: ParallelLinear) -> torch.Tensor:
         from xllm_kernel.ops.collectives import matmul_reduce_scatter
 
+        if isinstance(layer, W8A8ParallelLinear):
+            return self._quantized_projection(states, layer, gather=False)
         result = matmul_reduce_scatter(
-            states.flatten(0, 1), weight.t(), self.comm_name(), self.size, comm_mode=self.reduce_scatter_mode
+            states.flatten(0, 1), layer.weight.t(), self.comm_name(), self.size, comm_mode=self.reduce_scatter_mode
         )
         return result.unsqueeze(0)
 
-    def gather_and_project(self, states: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    def gather_and_project(self, states: torch.Tensor, layer: ParallelLinear) -> torch.Tensor:
         from xllm_kernel.ops.collectives import all_gather_matmul
 
-        result = all_gather_matmul(states.squeeze(0), weight.t(), self.comm_name(), self.size)
+        if isinstance(layer, W8A8ParallelLinear):
+            return self._quantized_projection(states, layer, gather=True)
+        result = all_gather_matmul(states.squeeze(0), layer.weight.t(), self.comm_name(), self.size)
         return result.unsqueeze(0)
 
 
@@ -363,6 +376,7 @@ def _dense_attention(
     *,
     fuse_qk: bool = False,
     token_ffn: _TokenShardedFFN | None = None,
+    local_input: bool = False,
     rainfusion: "MinimaxH3RainfusionRequest | None" = None,
 ) -> torch.Tensor:
     fuse_rotary = fuse_qk and rotary is not None and attn.head_dim == 128 and rotary[0].size(-1) == 96
@@ -375,7 +389,24 @@ def _dense_attention(
         projected = norm(projected)
         return _apply_rotary(projected, rotary) if rotary is not None else projected
 
-    query = _normalize(attn.to_q(states).unflatten(-1, (-1, attn.head_dim)), attn.norm_q)
+    if all(isinstance(layer, W8A8ParallelLinear) for layer in (attn.to_q, attn.to_k, attn.to_v)):
+        from xllm_kernel.ops.quantization import dynamic_quant
+
+        tokens, scale = dynamic_quant(states.flatten(0, 1).contiguous())
+        if local_input and token_ffn is not None:
+            tokens = token_ffn.gather_tokens(tokens)
+            scale = token_ffn.gather_tokens(scale.view(-1, 1)).flatten()
+
+        def project(layer: W8A8ParallelLinear) -> torch.Tensor:
+            return layer.project_quantized(tokens, scale, states.dtype, layer.bias).unflatten(0, (states.size(0), -1))
+    else:
+        if local_input and token_ffn is not None:
+            states = token_ffn.gather_tokens(states.squeeze(0)).unsqueeze(0)
+
+        def project(layer: nn.Module) -> torch.Tensor:
+            return layer(states)
+
+    query = _normalize(project(attn.to_q).unflatten(-1, (-1, attn.head_dim)), attn.norm_q)
     local_heads = query.size(2)
     head_padding = (-local_heads) % sp.size if sp is not None else 0
     async_exchange = sp.async_exchange if sp is not None else None
@@ -392,8 +423,8 @@ def _dense_attention(
     # Post each ready projection before computing the next one, so Ulysses
     # communication can overlap the remaining Q/K/V projection kernels.
     query_work = _exchange(query)
-    key_work = _exchange(_normalize(attn.to_k(states).unflatten(-1, (-1, attn.head_dim)), attn.norm_k))
-    value_work = _exchange(attn.to_v(states).unflatten(-1, (-1, attn.head_dim)))
+    key_work = _exchange(_normalize(project(attn.to_k).unflatten(-1, (-1, attn.head_dim)), attn.norm_k))
+    value_work = _exchange(project(attn.to_v).unflatten(-1, (-1, attn.head_dim)))
     query, key, value = query_work(), key_work(), value_work()
     attended = _apply_attention(query, key, value, live_rows, sp.size if sp is not None else 1, laser, rainfusion)
     if sp is not None:
@@ -402,7 +433,7 @@ def _dense_attention(
             attended = attended.narrow(2, 0, local_heads).contiguous()
     attended = attended.flatten(-2)
     if token_ffn is not None:
-        return token_ffn.project_shard(attended, attn.to_out[0].weight)
+        return token_ffn.project_shard(attended, attn.to_out[0])
     return attn.to_out[0](attended)
 
 
@@ -506,6 +537,7 @@ def _forward_block(
     adaln_params: tuple[torch.Tensor, ...] | None = None,
     rainfusion: "MinimaxH3RainfusionRequest | None" = None,
     layer_index: int = 0,
+    local_outputs: range = range(0),
 ) -> torch.Tensor:
     if adaln_params is None:
         adaln_params = block.adaln_proj(temb)
@@ -524,17 +556,22 @@ def _forward_block(
         from xllm_kernel.ops.activation import swiglu
         from xllm_kernel.ops.normalization import indexed_adaln, indexed_gated_residual
 
-        hidden, attn_input = indexed_adaln(
-            hidden, modulation_indices, shift_attn, scale_attn, block.norm1.weight, block.norm1.eps
-        )
         token_ffn = getattr(block, "_token_sharded_ffn", None)
-        tokens = hidden.size(1)
+        # Modulation indices still describe the entire SP slice when hidden is TP-sharded.
+        tokens = modulation_indices.numel()
         if token_ffn is not None and (
             not 8192 <= tokens <= 65536
             or tokens % token_ffn.size
             or (token_ffn.sp_local_rows is not None and tokens not in token_ffn.sp_local_rows)
         ):
             token_ffn = None
+        local_input = token_ffn is not None and layer_index - 1 in local_outputs
+        if local_input:
+            rows = hidden.size(1)
+            modulation_indices = modulation_indices.narrow(0, token_ffn.rank * rows, rows)
+        hidden, attn_input = indexed_adaln(
+            hidden, modulation_indices, shift_attn, scale_attn, block.norm1.weight, block.norm1.eps
+        )
         attended = _dense_attention(
             block.attn,
             attn_input,
@@ -545,8 +582,9 @@ def _forward_block(
             fuse_qk=True,
             rainfusion=rainfusion,
             token_ffn=token_ffn,
+            local_input=local_input,
         )
-        if token_ffn is not None:
+        if token_ffn is not None and not local_input:
             # Reduce-scatter writes consecutive token ranges in TP rank order.
             shard_rows = attended.size(1)
             start = token_ffn.rank * shard_rows
@@ -564,9 +602,11 @@ def _forward_block(
         )
         activation, dropout, projection = block.ff.net
         if token_ffn is not None:
-            activated = swiglu(token_ffn.gather_and_project(ff_input, activation.proj.weight))
-            ff_output = token_ffn.project_shard(dropout(activated), projection.weight)
+            activated = swiglu(token_ffn.gather_and_project(ff_input, activation.proj))
+            ff_output = token_ffn.project_shard(dropout(activated), projection)
             local = indexed_gated_residual(hidden, modulation_indices, gate_ff, ff_output)
+            if layer_index in local_outputs:
+                return local
             # Cache-DiT reads the replicated block output at its normal boundaries.
             return token_ffn.gather_tokens(local.squeeze(0)).unsqueeze(0)
         activated = swiglu(activation.proj(ff_input))
@@ -628,15 +668,18 @@ class MiniMaxH3Denoiser(nn.Module):
             if unsupported:
                 raise ValueError(f"Unsupported MiniMax-H3 W8A8 projection: {min(unsupported)}")
         operations = []
+        deterministic = os.getenv("HCCL_DETERMINISTIC") in {"true", "strict"}
         if w8a8_enabled or serialized:
-            # The fused TP collectives take floating-point projection weights.
-            tp_collectives = None
+            _load_kernel_package()
+            from xllm_kernel.ops.collectives import has_w8a8_matmul_collectives
+
+            if deterministic or not self._fuse_block or not has_w8a8_matmul_collectives():
+                tp_collectives = None
             operations.extend(("dynamic_quant", "quant_matmul", "pack_fractal_nz"))
         if laser_attention_enabled:
             operations.append("laser_attention")
         if rainfusion_enabled:
             operations.extend(("minimax_h3_rainfusion_selector", "minimax_h3_rainfusion_attention"))
-        deterministic = os.getenv("HCCL_DETERMINISTIC") in {"true", "strict"}
         deterministic_tp4 = tp_collectives is not None and tp.size == 4 and sp.size == 1 and deterministic
         # T2VA RainFusion preserves the TP4/SP1 dense path's token layout.
         sharded_ffn = not deterministic and (not rainfusion_enabled or (tp.size, sp.size) == (4, 1))
@@ -705,22 +748,26 @@ class MiniMaxH3Denoiser(nn.Module):
         for index, block in enumerate([*model.transformer_blocks, *model.token_refiner.refiner_blocks]):
             is_transformer_block = index < len(model.transformer_blocks)
             attn = block.attn
-            if (
+            shard_tokens = (
                 is_transformer_block
                 and token_ffn is not None
                 and (cfg.hidden_size, cfg.ffn_dim, attn.head_dim) == (5376, 14336, 128)
                 and all(layer.bias is None for layer in (attn.to_out[0], block.ff.net[0].proj, block.ff.net[2]))
-            ):
+            )
+            if shard_tokens:
                 block._token_sharded_ffn = token_ffn
             for projection in MINIMAX_H3_BLOCK_PROJECTIONS:
                 base = block.get_submodule(projection.path)
                 weight_name = f"transformer_blocks.{index}.{projection.path}.weight"
-                if is_transformer_block and (w8a8_enabled or weight_name in serialized):
+                # Keep attention output in BF16 for its fused matmul/reduce-scatter.
+                quantize = w8a8_enabled and not (shard_tokens and projection.path == "attn.to_out.0")
+                if is_transformer_block and (quantize or weight_name in serialized):
                     linear = W8A8ParallelLinear(
                         base,
                         tp,
                         row=projection.row,
                         packed=projection.packed,
+                        use_transposed_weight=shard_tokens and (projection.row or projection.packed),
                         serialized=weight_name in serialized,
                         requires_weight_offset=f"{weight_name}_offset" in serialized_w8a8_tensors,
                     )
