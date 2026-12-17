@@ -93,7 +93,6 @@ message Parameters {
   // repeated float sigmas = 9;
 
   reserved 10, 11;
-  reserved "enable_cfg_renorm", "cfg_renorm_min";
 
   // Output type, either "base64" (default) or "binary".
   optional string output_type = 12;

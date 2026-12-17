@@ -79,7 +79,6 @@ message DiTGenerationParams {
   int32 max_sequence_length = 8;
   float strength = 9;
   reserved 10, 11;
-  reserved "enable_cfg_renorm", "cfg_renorm_min";
   int32 num_frames = 12;
   reserved 13;
   double video_fps = 14;
