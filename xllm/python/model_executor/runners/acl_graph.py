@@ -314,6 +314,12 @@ class AclGraphRunner(BaseRunner):
             self._update_stream.wait_event(self._replay_done_event)
             self._update_graph_tasks(self._update_stream, entry.graph_tasks)
             self._update_done_event.record(self._update_stream)
+        self._record_replay_done(stream)
+
+    def _record_replay_done(self, stream: torch.npu.Stream) -> None:
+        """Mark the latest replay, which the next task update must not overtake."""
+        if self._replay_done_event is None:
+            self._replay_done_event = torch.npu.Event()
         self._replay_done_event.record(stream)
 
     @cached_property
@@ -428,9 +434,21 @@ class AclGraphRunner(BaseRunner):
     def _update_graph_tasks(
         stream: torch.npu.Stream,
         graph_tasks: list[AclGraphTask],
+        *,
+        ahead: bool = False,
     ) -> None:
+        """Write new parameters into captured tasks; written ahead, their replay waits for `_release_graph_tasks`."""
         for task in graph_tasks:
             torch.npu.graph_task_update_begin(stream, task.handle)
             task.update()
             torch.npu.graph_task_update_end(stream)
+            if not ahead:
+                task.event.record(stream)
+
+    @staticmethod
+    def _release_graph_tasks(
+        stream: torch.npu.Stream,
+        graph_tasks: list[AclGraphTask],
+    ) -> None:
+        for task in graph_tasks:
             task.event.record(stream)
