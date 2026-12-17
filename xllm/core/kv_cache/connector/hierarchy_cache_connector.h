@@ -80,7 +80,7 @@ class HierarchyCacheConnector final {
   // Global transfers retire before the Host pages backing their reservations.
   std::unique_ptr<HostKVConnector> host_;
   std::unique_ptr<GlobalKVConnector> global_;
-  KVTransferTracker lookups_;
+  size_t pending_lookups_ = 0;
   bool stopping_ = false;
 };
 

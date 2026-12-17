@@ -53,6 +53,8 @@ struct PrefetchUnit final {
   // bit separate from the flat range lets the worker report an optional miss
   // instead of treating an empty range as "not applicable".
   bool has_non_gated = false;
+  // No Worker Get is needed for a unit whose gates are all pinned on Host.
+  bool gates_cached = false;
 };
 
 class StoragePrefetchRequest final {
@@ -64,12 +66,13 @@ class StoragePrefetchRequest final {
   std::vector<PrefetchUnit> units;
 
   bool valid() const {
-    if (units.empty()) {
+    if (units.empty() || transfer_infos.empty()) {
       return false;
     }
     size_t begin = 0;
     for (const PrefetchUnit& unit : units) {
-      if (unit.gated_end <= begin || unit.gated_end > unit.end ||
+      if (unit.gated_end < begin || unit.gated_end > unit.end ||
+          (unit.gated_end == begin) != unit.gates_cached ||
           unit.end > transfer_infos.size()) {
         return false;
       }
@@ -91,7 +94,10 @@ class StoragePrefetchRequest final {
     size_t consecutive = required_tail;
     size_t last = 0;
     for (size_t i = 0; i < count; ++i) {
-      consecutive = units[i].end > units[i].gated_end ? consecutive + 1 : 0;
+      const auto& unit = units[i];
+      consecutive = !unit.has_non_gated || unit.end > unit.gated_end
+                        ? consecutive + 1
+                        : 0;
       if (consecutive >= required_tail) {
         last = i + 1;
       }
@@ -107,7 +113,9 @@ class StoragePrefetchRequest final {
     size_t begin = 0;
     for (const auto& unit : units) {
       const auto gate = present.begin() + unit.gated_end;
-      if (std::find(present.begin() + begin, gate, 0) != gate) break;
+      if (std::find(present.begin() + begin, gate, 0) != gate) {
+        break;
+      }
       auto& output = selected.transfer_infos;
       output.insert(output.end(),
                     transfer_infos.begin() + begin,
@@ -120,7 +128,8 @@ class StoragePrefetchRequest final {
                       transfer_infos.begin() + unit.end);
       }
       // Retain the optional miss even if none of its destinations are sent.
-      selected.units.push_back({gated_end, output.size(), unit.has_non_gated});
+      selected.units.push_back(
+          {gated_end, output.size(), unit.has_non_gated, unit.gates_cached});
       begin = unit.end;
     }
     selected.units.resize(

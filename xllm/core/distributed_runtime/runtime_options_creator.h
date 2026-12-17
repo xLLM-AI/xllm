@@ -107,6 +107,7 @@ inline runtime::Options create_runtime_options(
       .store_backend(options.store_backend())
       .store_protocol(options.store_protocol())
       .store_rdma_devices(options.store_rdma_devices())
+      .max_inflight_lookups(options.max_inflight_lookups())
       .store_master_server_address(options.store_master_server_address())
       .store_metadata_server(options.store_metadata_server())
       .store_local_hostname(options.store_local_hostname())

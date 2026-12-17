@@ -283,6 +283,19 @@ size_t PrefixCache::insert(Slice<Block> blocks,
   return blocks.size() * block_size_;
 }
 
+Block PrefixCache::find_published(const XXH3Key& hash) {
+  const auto it = cached_blocks_.find(hash);
+  if (it == cached_blocks_.end() ||
+      (it->second->producer && !it->second->producer->can_reuse(nullptr))) {
+    return {};
+  }
+  DNodeList hit;
+  it->second->last_access_time = absl::ToUnixMicros(absl::Now());
+  hit.splice_front(it->second);
+  lru_lst_.splice_to_back(hit);
+  return it->second->block;
+}
+
 bool PrefixCache::contains(
     const XXH3Key& hash,
     const std::shared_ptr<PrefixCacheProducer>& consumer) const {

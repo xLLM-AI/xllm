@@ -232,18 +232,7 @@ DECLARE_double(host_blocks_factor);
 DECLARE_bool(enable_fabric_host_kv);
 DECLARE_bool(enable_fabric_prefill_offload);
 
-DECLARE_bool(enable_kvcache_store);
-
-DECLARE_string(store_backend);
-DECLARE_string(store_protocol);
-
-DECLARE_string(store_rdma_devices);
-
-DECLARE_string(store_master_server_address);
-
-DECLARE_string(store_metadata_server);
-
-DECLARE_string(store_local_hostname);
+DECLARE_string(kv_store_config);
 
 DECLARE_bool(enable_control_h2d_block_num);
 

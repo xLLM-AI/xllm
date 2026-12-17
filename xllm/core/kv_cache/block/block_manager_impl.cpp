@@ -205,6 +205,17 @@ void BlockManagerImpl::set_prefix_dependency(const XXH3Key& hash,
   }
 }
 
+Block BlockManagerImpl::acquire_cached(const XXH3Key& hash) {
+  if (!prefix_cache_) {
+    return {};
+  }
+  Block block = prefix_cache_->find_published(hash);
+  if (block.is_valid()) {
+    activate_cached_blocks(Slice<Block>(&block, 1));
+  }
+  return block;
+}
+
 std::vector<Block> BlockManagerImpl::allocate_shared(
     const Slice<int32_t>& token_ids,
     const Slice<Block>& existed_shared_blocks,

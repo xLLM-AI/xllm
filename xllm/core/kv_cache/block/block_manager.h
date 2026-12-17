@@ -131,6 +131,9 @@ class BlockManager {
 
   virtual std::vector<Block> allocate(size_t num_blocks) = 0;
 
+  // Pin a published page beyond the contiguous Host restore point.
+  virtual Block acquire_cached(const XXH3Key&) { return {}; }
+
   // Returns the shared-prefix vector for the caller's Sequence. The vector's
   // shape is leaf-defined:
   //   - KV / C4 / C128 return a solid prefix `[valid, valid, ..., valid]`;

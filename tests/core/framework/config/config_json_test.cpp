@@ -505,25 +505,133 @@ TEST(ConfigJsonTest, ParallelConfigHandlesKvSplitSize) {
   EXPECT_EQ(parallel_config.kv_split_size_effective(), 2);
 }
 
-TEST(KVCacheStoreConfigTest, ReadsAndExportsRdmaDevices) {
-  KVCacheStoreConfig default_config;
-  EXPECT_TRUE(default_config.store_rdma_devices().empty());
-  const std::vector<std::string>& option_names =
-      KVCacheStoreConfig::option_category().option_names;
-  EXPECT_NE(
-      std::find(option_names.begin(), option_names.end(), "store_rdma_devices"),
-      option_names.end());
+TEST(KVCacheStoreConfigTest, CommandLineStoreOverridesFileAsOneObject) {
+  google::FlagSaver flag_saver;
+  ASSERT_FALSE(
+      google::SetCommandLineOption(
+          "kv_store_config", R"({"backend":"lmcache","endpoint":"cache:5555"})")
+          .empty());
+  KVCacheStoreConfig store;
+  store.from_flags();
+  store.from_json(config::parse_json_string(R"({
+    "host_blocks_factor":4,
+    "kv_store_config":{"endpoint":"master:50051","protocol":"rdma"}
+  })"));
+  EXPECT_TRUE(store.enable_kvcache_store());
+  EXPECT_EQ(store.store_backend(), "lmcache");
+  EXPECT_EQ(store.store_master_server_address(), "cache:5555");
+  EXPECT_EQ(store.store_protocol(), "tcp");
+  EXPECT_EQ(store.max_inflight_lookups(), 128u);
+  EXPECT_EQ(store.host_blocks_factor(), 4.0);
+  nlohmann::ordered_json dump;
+  store.append_config_json(dump);
+  EXPECT_EQ(dump.at("kv_store_config").size(), 2u);
+  EXPECT_FALSE(dump.contains("store_backend"));
+}
 
-  JsonReader json_config = config::parse_json_string(
-      R"json({"store_rdma_devices":"mlx5_0,mlx5_1"})json");
-  KVCacheStoreConfig config;
-  config.from_json(json_config);
-  EXPECT_EQ(config.store_rdma_devices(), "mlx5_0,mlx5_1");
+TEST(KVCacheStoreConfigTest, LMCacheOptionsRoundTrip) {
+  google::FlagSaver flag_saver;
+  KVCacheStoreConfig store;
+  store.from_json(config::parse_json_string(R"({
+    "kv_store_config":{"backend":"lmcache","endpoint":"cache:8080",
+                       "max_inflight_lookups":16,
+                       "protocol":"rdma","rdma_devices":"mlx5_0,mlx5_1"}
+  })"));
+  nlohmann::ordered_json dump;
+  store.append_config_json(dump);
+  KVCacheStoreConfig loaded;
+  loaded.from_json(config::parse_json_string(dump.dump()));
+  EXPECT_EQ(loaded.store_backend(), "lmcache");
+  EXPECT_EQ(loaded.max_inflight_lookups(), 16u);
+  EXPECT_EQ(loaded.store_protocol(), "rdma");
+  EXPECT_EQ(loaded.store_rdma_devices(), "mlx5_0,mlx5_1");
+}
 
-  nlohmann::ordered_json exported;
-  config.append_config_json(exported);
-  EXPECT_EQ(exported.at("store_rdma_devices").get<std::string>(),
-            "mlx5_0,mlx5_1");
+TEST(KVCacheStoreConfigTest, RejectsInvalidLMCacheLookupLimits) {
+  google::FlagSaver flag_saver;
+  for (const char* limit : {"0", "-1", "1.5", "4294967296", R"("8")"}) {
+    SCOPED_TRACE(limit);
+    const std::string input =
+        std::string(
+            R"({"backend":"lmcache","endpoint":"cache:8080","max_inflight_lookups":)") +
+        limit + "}";
+    ASSERT_FALSE(
+        google::SetCommandLineOption("kv_store_config", input.c_str()).empty());
+    EXPECT_DEATH(KVCacheStoreConfig().from_flags(), "max_inflight_lookups");
+  }
+}
+
+TEST(KVCacheStoreConfigTest, MooncakeStoreObjectRoundTrips) {
+  google::FlagSaver flag_saver;
+  KVCacheStoreConfig store;
+  store.from_json(config::parse_json_string(R"({
+    "kv_store_config":{
+      "endpoint":"etcd://master1:2379;master2:2379",
+      "protocol":"rdma","rdma_devices":"mlx5_0,mlx5_1",
+      "metadata_server":"P2PHANDSHAKE","local_hostname":"worker:12345"
+    }
+  })"));
+  nlohmann::ordered_json dump;
+  store.append_config_json(dump);
+  KVCacheStoreConfig loaded;
+  loaded.from_json(config::parse_json_string(dump.dump()));
+  EXPECT_TRUE(loaded.enable_kvcache_store());
+  EXPECT_EQ(loaded.store_backend(), "mooncake");
+  EXPECT_EQ(loaded.store_master_server_address(),
+            "etcd://master1:2379;master2:2379");
+  EXPECT_EQ(loaded.store_protocol(), "rdma");
+  EXPECT_EQ(loaded.store_rdma_devices(), "mlx5_0,mlx5_1");
+  EXPECT_EQ(loaded.store_metadata_server(), "P2PHANDSHAKE");
+  EXPECT_EQ(loaded.store_local_hostname(), "worker:12345");
+}
+
+TEST(KVCacheStoreConfigTest, RejectsInvalidStoreObjectsAtStartup) {
+  google::FlagSaver flag_saver;
+  for (
+      const char* input :
+      {"[]",
+       "{",
+       R"({"backend":"lmcache"})",
+       R"({"backend":"other","endpoint":"cache:5555"})",
+       R"({"endpoint":123})",
+       R"({"endpoint":"master:50051","max_inflight_lookups":8})",
+       R"({"endpoint":"cache:5555","extra":"bad"})",
+       R"({"endpoint":"cache:5555","backend":"lmcache","metadata_server":"x"})",
+       R"({"endpoint":"cache:5555","backend":"lmcache","rdma_devices":"hca"})"}) {
+    SCOPED_TRACE(input);
+    ASSERT_FALSE(
+        google::SetCommandLineOption("kv_store_config", input).empty());
+    EXPECT_DEATH(KVCacheStoreConfig().from_flags(), "kv_store_config");
+  }
+}
+
+TEST(KVCacheStoreConfigTest, StoreIsOffWithoutConfig) {
+  google::FlagSaver flag_saver;
+  KVCacheStoreConfig store;
+  store.from_flags();
+  store.from_json(config::parse_json_string(R"({"host_blocks_factor":4})"));
+  EXPECT_FALSE(store.enable_kvcache_store());
+  EXPECT_EQ(store.store_backend(), "mooncake");
+  nlohmann::ordered_json dump;
+  store.append_config_json(dump);
+  EXPECT_FALSE(dump.contains("kv_store_config"));
+  EXPECT_EQ(dump.at("host_blocks_factor"), 4.0);
+}
+
+TEST(KVCacheStoreConfigTest, RejectsObsoleteConnectionFlagsAndFileKeys) {
+  google::CommandLineFlagInfo info;
+  for (const char* name : {"enable_kvcache_store",
+                           "store_backend",
+                           "store_protocol",
+                           "store_rdma_devices",
+                           "store_master_server_address",
+                           "store_metadata_server",
+                           "store_local_hostname"}) {
+    EXPECT_FALSE(google::GetCommandLineFlagInfo(name, &info)) << name;
+  }
+  const auto file = config::parse_json_string(
+      R"({"enable_kvcache_store":true,"store_backend":"lmcache"})");
+  EXPECT_DEATH(KVCacheStoreConfig().from_json(file), "kv_store_config");
 }
 
 TEST(ConfigJsonTest, RegistersContextParallelCommandLineOptions) {

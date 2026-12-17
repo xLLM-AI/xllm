@@ -1,4 +1,5 @@
 include(cc_library)
+add_subdirectory(lmcache/proto)
 
 cc_library(
   NAME
@@ -86,6 +87,9 @@ cc_library(
     vmm_kv_transfer_provider.h
     kv_store_backend.h
     kv_cache_store.h
+    lmcache/lmcache_client.h
+    lmcache/lmcache_store_backend.h
+    lmcache/lmcache_transfer.h
     mooncake_store_backend.h
     host_transfer/layout.h
     host_transfer/transfer.h
@@ -101,6 +105,10 @@ cc_library(
     kv_transport_codec.cpp
     kv_store_backend.cpp
     kv_cache_store.cpp
+    lmcache/lmcache_client.cpp
+    lmcache/lmcache_lookup.cpp
+    lmcache/lmcache_store_backend.cpp
+    lmcache/lmcache_transfer.cpp
     mooncake_store_backend.cpp
     host_transfer/layout.cpp
     host_transfer/transfer.cpp
@@ -130,11 +138,24 @@ cc_library(
     torch
     $<$<BOOL:${USE_NPU}>:torch_npu>
     mooncake_store
+    lmcache_rpc
     proto::xllm_proto
     $<$<BOOL:${USE_NPU}>:platform_npu>
     $<$<BOOL:${USE_DCU}>:hip::host>
     $<$<BOOL:${USE_MLU}>:mlu_kernels>
 )
+target_link_libraries(kv_transfer PRIVATE msgpack-cxx BLAKE3::blake3 CURL::libcurl)
+if(ZMQ_INCLUDE_DIR AND ZMQ_LIBRARY)
+  target_include_directories(kv_transfer SYSTEM PRIVATE ${ZMQ_INCLUDE_DIR})
+  target_link_libraries(kv_transfer PRIVATE ${ZMQ_LIBRARY})
+else()
+  find_package(ZeroMQ CONFIG REQUIRED)
+  if(TARGET libzmq-static)
+    target_link_libraries(kv_transfer PRIVATE libzmq-static)
+  else()
+    target_link_libraries(kv_transfer PRIVATE libzmq)
+  endif()
+endif()
 
 cc_library(
   NAME

@@ -3884,6 +3884,60 @@ TEST_F(CacheTierManagerTest, StoreLocalHitQueuesCompletionWithoutTransfer) {
   pool.deallocate(sequence);
 }
 
+TEST_F(CacheTierManagerTest, StoreOnlyFillsMissingHostPagesAndCheckpoint) {
+  for (bool missing_checkpoint : {true, false}) {
+    SCOPED_TRACE(missing_checkpoint);
+    auto options = make_flat_kv_linear_options();
+    options.enable_kvcache_store(true);
+    auto workers = std::make_shared<FakePrefetchCoordinator>(2);
+    KVCacheManager manager(
+        options, 1, nullptr, std::nullopt, std::nullopt, workers);
+    auto& metadata =
+        test::StoreMetadata::attach(manager, /*dp_size=*/1, /*shards=*/2);
+    // Only one logical page should reach metadata, across its two shards.
+    metadata.hits = {1, 1};
+    const std::vector<int32_t> tokens(257, 83);
+    auto request = make_test_request(tokens);
+    auto* sequence = request->sequences().front().get();
+    const auto& host = CacheTierTestPeer::host_leaves(manager);
+    auto* dense = host.at(BlockType::KV).leaf;
+    auto* linear = host.at(BlockType::LINEAR).leaf;
+    seed_host_prefix(dense, tokens);
+    seed_host_prefix(
+        linear,
+        std::vector<int32_t>(
+            tokens.begin(), tokens.begin() + (missing_checkpoint ? 128 : 256)));
+    if (!missing_checkpoint) {
+      ASSERT_TRUE(dense->evict_cached_block(sequence->block_hashes(16)[10]));
+    }
+    const auto free_dense = dense->num_free_blocks();
+    const auto free_linear = linear->num_free_blocks();
+    size_t admissions = 0;
+    manager.prefetch_from_storage(request, [&](auto) { ++admissions; });
+    manager.scheduler_tasks()->run_ready();
+    ASSERT_NE(workers->result(), nullptr);
+    const auto& plan = workers->request();
+    ASSERT_EQ(plan.transfer_infos.size(), 1u);
+    const auto& page = plan.transfer_infos.front();
+    EXPECT_EQ(page.block_type,
+              missing_checkpoint ? BlockType::LINEAR : BlockType::KV);
+    EXPECT_EQ(page.store_page, missing_checkpoint ? 1u : 10u);
+    EXPECT_EQ(dense->num_free_blocks(), free_dense - !missing_checkpoint);
+    EXPECT_EQ(linear->num_free_blocks(), free_linear - missing_checkpoint);
+    workers->finish_worker(0, 1);
+    EXPECT_EQ(admissions, 0u);
+    workers->finish_worker(1, 1);
+    manager.scheduler_tasks()->run_ready();
+    EXPECT_EQ(admissions, 1u);
+    EXPECT_EQ(sequence->kv_cache_tokens_num(), 256u);
+    EXPECT_EQ(sequence->host_kv_state().num_cached_blocks(BlockType::KV), 16u);
+    EXPECT_EQ(
+        count_valid_blocks(sequence->host_kv_state().blocks(BlockType::LINEAR)),
+        1u);
+    manager.deallocate(request.get());
+  }
+}
+
 TEST_F(CacheTierManagerTest, StoreLookupReservesOnlyTheSelectedHostRange) {
   auto options = make_flat_kv_options();
   options.enable_kvcache_store(true);

@@ -16,6 +16,7 @@ limitations under the License.
 #include "core/kv_cache/transfer/kv_cache_store.h"
 
 #include <Mooncake/mooncake-store/include/types.h>
+#include <folly/executors/ManualExecutor.h>
 #include <gtest/gtest.h>
 
 #include <array>
@@ -27,7 +28,10 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/kv_cache/transfer/lmcache/lmcache_client.h"
+#include "core/kv_cache/transfer/lmcache/lmcache_transfer.h"
 #include "core/kv_cache/transfer/mooncake_store_backend.h"
+#include "core/util/uuid.h"
 #include "kv_cache.pb.h"
 
 namespace xllm {
@@ -119,11 +123,6 @@ class KVCacheStoreTestPeer final {
 
 class MooncakeStoreBackendTestPeer final {
  public:
-  static std::optional<std::vector<StoreBufferRange>> unique_ranges(
-      const std::vector<StoreBufferRange>& ranges) {
-    return MooncakeStoreBackend::unique_ranges(ranges);
-  }
-
   static StoreKeyHits get_statuses(const std::vector<size_t>& expected,
                                    const std::vector<int>& results) {
     return MooncakeStoreBackend::get_statuses(expected, results);
@@ -201,6 +200,286 @@ KVCacheStoreInitConfig make_store_config(
   config.dp_local_rank = tp_rank;
   config.kv_replica_rank = tp_rank;
   return config;
+}
+
+TEST(LMCacheStoreTest, NativeKeySkipsHostPagesAndPreservesDraftDependency) {
+  proto::StorePrefixLayout layout;
+  layout.set_model_name("test");
+  layout.set_world_size(4);
+  layout.set_chunk_size(2);
+  proto::StorePrefix prefix;
+  prefix.set_lookahead(true);
+  for (int32_t token : {10, 11, 12, 13, 14}) {
+    prefix.add_token_ids(token);
+  }
+  const auto key_for = [&](BlockType type) {
+    return lmcache_client::make_key(layout, prefix, type, 1, 2);
+  };
+  const auto kv = key_for(BlockType::KV);
+  const auto state = key_for(BlockType::LINEAR);
+  ASSERT_TRUE(kv && state);
+  EXPECT_EQ(kv->start(), 2);
+  EXPECT_EQ(kv->end(), 4);
+  EXPECT_EQ(kv->token_bytes().size(), 4 * sizeof(uint32_t));
+  EXPECT_FALSE(kv->has_worker_id());
+  prefix.set_token_ids(4, 42);
+  EXPECT_NE(key_for(BlockType::KV)->token_bytes(), kv->token_bytes());
+  EXPECT_EQ(key_for(BlockType::LINEAR)->token_bytes(), state->token_bytes());
+  prefix.set_token_ids(0, 21);
+  EXPECT_NE(key_for(BlockType::KV)->cache_salt(), kv->cache_salt());
+  prefix.mutable_token_ids()->RemoveLast();
+  EXPECT_FALSE(key_for(BlockType::KV));
+  EXPECT_TRUE(key_for(BlockType::LINEAR));
+}
+
+TEST(LMCacheStoreTest, RejectsShortOrOutOfPoolPeerDescriptors) {
+  auto block = make_block_info(8);
+  const std::string target = "target";
+  const std::string draft = "draft";
+  std::array<uint8_t, 3> k{1, 2, 3};
+  std::array<uint8_t, 2> v{4, 5};
+  std::array<uint8_t, 1> d{6};
+  const StoreTransfer entries[] = {
+      {block, target, {{k.data(), v.data()}, {k.size(), v.size()}}, 1, {}},
+      {block, draft, {{d.data()}, {d.size()}}, 1, {}}};
+  constexpr int64_t size = 2 * XXH3_128BITS_HASH_VALUE_LEN + 6;
+  lmcache_client::Object object{entries, 7, size};
+  EXPECT_TRUE(object.fits(size + 7));
+  EXPECT_FALSE(object.fits(size + 6));
+  object.size--;
+  EXPECT_FALSE(object.fits(size + 7));
+  object.size = size;
+  object.offset = -1;
+  EXPECT_FALSE(object.fits(UINT64_MAX));
+}
+
+KVCacheStoreInitConfig lmcache_config(const char* address,
+                                      uint32_t rank,
+                                      uint32_t size) {
+  auto config = make_store_config("test", rank, size);
+  config.backend = "lmcache";
+  config.master_server_address = address;
+  if (const char* protocol = std::getenv("XLLM_TEST_LMCACHE_PROTOCOL")) {
+    config.protocol = protocol;
+  }
+  if (const char* devices = std::getenv("XLLM_TEST_LMCACHE_RDMA_DEVICES")) {
+    config.rdma_devices = devices;
+  }
+  return config;
+}
+
+StoreKeyPrefixes store_prefixes(const KVCacheStore& store) {
+  proto::StoreKeyLayout desc;
+  store.get_store_key_layout(&desc);
+  StoreKeyPrefixes layout;
+  for (const auto& entry : desc.entries()) {
+    layout[static_cast<BlockType>(entry.block_type())].insert(
+        entry.key_prefix());
+  }
+  return layout;
+}
+
+TEST(LMCacheStoreTest, FreshReaderRequiresEveryShardOfTheTerminalCheckpoint) {
+  const char* address = std::getenv("XLLM_TEST_LMCACHE_ADDRESS");
+  if (!address) {
+    GTEST_SKIP() << "Requires an independent LMCache server";
+  }
+  // The writer is a fresh process. Share a unique namespace across re-exec.
+  constexpr char kNamespace[] = "XLLM_TEST_LMCACHE_NAMESPACE";
+  ScopedEnvVar scope(kNamespace);
+  if (!std::getenv(kNamespace)) {
+    ASSERT_TRUE(scope.set(ShortUUID().random()));
+  }
+  constexpr size_t kStride = 2048;
+  constexpr size_t kPages = kStride / 128;
+  auto prefix = std::make_shared<proto::StorePrefix>();
+  prefix->set_cache_salt(std::getenv(kNamespace));
+  prefix->set_lookahead(true);
+  for (int32_t i = 0; i <= 32768; ++i) {
+    prefix->add_token_ids(i);
+  }
+
+  struct Shard {
+    KVCache target = make_attention_cache(4, 19);
+    KVCache draft = make_attention_cache(4, 11);
+    KVCache state{
+        LinearAttentionKVCacheTensors{torch::zeros({4, 17}, torch::kUInt8),
+                                      torch::zeros({4, 53}, torch::kUInt8)}};
+    KVCacheStore store;
+  };
+  const auto init = [&](Shard& shard, uint32_t rank) {
+    auto config = lmcache_config(address, rank, 4);
+    config.linear_stride = kStride;
+    ASSERT_TRUE(shard.store.init(
+        config,
+        {{BlockType::KV,
+          {{0, "target", &shard.target},
+           {1, "draft", &shard.draft, false, false}}},
+         {BlockType::LINEAR, {{0, "target", &shard.state, true}}}}));
+    uint8_t base = 1 + 48 * rank;
+    for (auto* cache : {&shard.target, &shard.draft, &shard.state}) {
+      const auto type =
+          cache == &shard.state ? BlockType::LINEAR : BlockType::KV;
+      const auto tensors = cache->get_block_type_tensors(type);
+      ASSERT_EQ(tensors.size(), 2u);
+      for (const auto& [_, tensor] : tensors) {
+        tensor[0].copy_(torch::arange(tensor[0].numel(), tensor.options())
+                            .reshape_as(tensor[0]) +
+                        base);
+        tensor[1].copy_(tensor[0] + 5);
+        base += 7;
+      }
+    }
+  };
+  // Host already holds the first 28,672 tokens. Only the two missing
+  // intervals and their candidate checkpoints are present in this probe.
+  StoragePrefetchRequest candidates;
+  std::vector<BlockTransferInfo> writes;
+  for (uint32_t i = 0; i < 2; ++i) {
+    const auto add_page = [&](BlockType type, uint32_t index) {
+      auto read = make_block_info(1 + writes.size(), type, 2 + i);
+      read.src_block_id = -1;
+      read.store_page = index;
+      read.store_prefix = prefix;
+      candidates.transfer_infos.push_back(read);
+      auto& put = writes.emplace_back(read);
+      put.src_block_id = i;
+      put.dst_block_id = -1;
+      put.transfer_type = TransferType::H2G;
+    };
+    for (size_t page = 0; page < kPages; ++page) {
+      add_page(BlockType::KV, (14 + i) * kPages + page);
+    }
+    add_page(BlockType::LINEAR, 14 + i);
+    candidates.units.push_back({writes.size() - 1, writes.size(), true});
+  }
+  auto writer = [&] {
+    for (uint32_t rank = 0; rank < 4; ++rank) {
+      Shard shard;
+      init(shard, rank);
+      const size_t count = writes.size() - (rank == 3);
+      const std::vector<BlockTransferInfo> batch(writes.begin(),
+                                                 writes.begin() + count);
+      ASSERT_EQ(shard.store.batch_put(batch), count);
+    }
+  };
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  ASSERT_EXIT(
+      {
+        writer();
+        std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+
+  std::array<Shard, 4> shards;
+  for (uint32_t rank = 0; rank < 4; ++rank) {
+    init(shards[rank], rank);
+  }
+  auto metadata = KVStoreBackend::create_metadata(
+      lmcache_config(address, 0, 4), {store_prefixes(shards[0].store)});
+  ASSERT_NE(metadata, nullptr);
+  const auto lookup = [&] {
+    prefix->set_lookup_id(ShortUUID().random());
+    return metadata->lookup_prefix(0, candidates, 1).get();
+  };
+  const auto restore = [&](size_t expected_tokens) {
+    auto match = lookup();
+    ASSERT_TRUE(match.hasValue());
+    ASSERT_NE(match->lease, nullptr);
+    const size_t count = match->selected.unit_count();
+    ASSERT_EQ((14 + count) * kStride, expected_tokens);
+    auto& reads = match->selected.transfer_infos;
+    ASSERT_EQ(reads.size(), count * kPages + 1);
+    EXPECT_EQ(reads.back().block_type, BlockType::LINEAR);
+    EXPECT_EQ(reads.back().store_page, 13 + count);
+    for (uint32_t rank = 0; rank < 4; ++rank) {
+      SCOPED_TRACE(rank);
+      auto& shard = shards[rank];
+      EXPECT_EQ(shard.store.batch_get(reads), reads.size());
+      for (auto* cache : {&shard.target, &shard.draft, &shard.state}) {
+        const bool linear = cache == &shard.state;
+        const auto type = linear ? BlockType::LINEAR : BlockType::KV;
+        for (const auto& [role, tensor] : cache->get_block_type_tensors(type)) {
+          for (size_t i = linear ? count - 1 : 0; i < count; ++i) {
+            EXPECT_TRUE(torch::equal(tensor[2 + i], tensor[i]))
+                << static_cast<int32_t>(role);
+            tensor[2 + i].zero_();
+          }
+        }
+      }
+    }
+    // An explicit Get error invalidates the batch, unlike a normal miss.
+    reads.front().hash_key[0] ^= 1;
+    Slice<BlockTransferInfo> invalid(reads);
+    EXPECT_FALSE(shards[0].store.batch_get_with_status(invalid).hasValue());
+    EXPECT_TRUE(match->lease->finish().get());
+  };
+  restore(30720);
+  ASSERT_EQ(shards[3].store.batch_put(std::vector{writes.back()}), 1u);
+  restore(32768);
+  prefix->set_token_ids(0, 1234);
+  auto miss = lookup();
+  ASSERT_TRUE(miss.hasValue());
+  EXPECT_TRUE(miss->selected.units.empty());
+  EXPECT_FALSE(miss->lease);
+}
+
+TEST(LMCacheStoreTest, PendingLookupDoesNotBlockReleasingEarlierLocks) {
+  const char* address = std::getenv("XLLM_TEST_LMCACHE_ADDRESS");
+  if (!address) {
+    GTEST_SKIP() << "Requires an independent LMCache server";
+  }
+  auto config = lmcache_config(address, 0, 1);
+  config.model_id = ShortUUID().random();
+  KVCache cache = make_attention_cache(2, 8);
+  KVCacheStore store;
+  ASSERT_TRUE(store.init(config, {{BlockType::KV, {{0, "target", &cache}}}}));
+  auto prefix = std::make_shared<proto::StorePrefix>();
+  for (uint32_t i = 0; i < config.block_size; ++i) {
+    prefix->add_token_ids(i);
+  }
+  auto page = make_block_info(9, BlockType::KV, 1);
+  page.store_prefix = prefix;
+  page.transfer_type = TransferType::H2G;
+  ASSERT_EQ(store.batch_put(std::vector{page}), 1u);
+  page.transfer_type = TransferType::G2H;
+  StoragePrefetchRequest candidate;
+  candidate.transfer_infos.push_back(page);
+  candidate.units.push_back({1, 1, false});
+
+  for (const uint32_t slots : {1u, 128u}) {
+    SCOPED_TRACE(slots);
+    config.max_inflight_lookups = slots;
+    auto layout = store_prefixes(store);
+    auto large = layout;
+    if (slots > 1) {
+      // Charge the queued prefix the whole L1 budget without allocating it.
+      auto& entries = large.at(BlockType::KV);
+      proto::StorePrefixLayout desc;
+      ASSERT_TRUE(desc.ParseFromString(*entries.begin()));
+      desc.set_l1_bytes_per_page(
+          lmcache_client::Client(config).service().prefetch_budget_bytes);
+      entries = {desc.SerializeAsString()};
+    }
+    auto metadata = KVStoreBackend::create_metadata(config, {layout, large});
+    ASSERT_NE(metadata, nullptr);
+    prefix->set_lookup_id(ShortUUID().random());
+    auto first = metadata->lookup_prefix(0, candidate, 0).get();
+    ASSERT_TRUE(first.hasValue() && first->lease);
+    folly::ManualExecutor io;
+    auto next = std::make_shared<proto::StorePrefix>(*prefix);
+    next->set_lookup_id(ShortUUID().random());
+    auto queued = candidate;
+    queued.transfer_infos[0].store_prefix = next;
+    auto waiting = metadata->lookup_prefix(1, queued, 0).via(&io);
+    io.drain();
+    EXPECT_FALSE(waiting.isReady());
+    EXPECT_TRUE(first->lease->finish().via(&io).getVia(&io));
+    auto second = std::move(waiting).getVia(&io);
+    ASSERT_TRUE(second.hasValue() && second->lease);
+    EXPECT_TRUE(second->lease->finish().get());
+  }
 }
 
 TEST(KVCacheStoreTest, TargetKeyDoesNotDependOnDraftRegistration) {
@@ -658,26 +937,24 @@ TEST(MooncakeStoreBackendTest, TreatsObjectAlreadyExistsAsPutSuccess) {
 }
 
 TEST(MooncakeStoreBackendTest, ValidatesRegistrationRangesBeforeSetup) {
-  const auto valid_ranges = MooncakeStoreBackendTestPeer::unique_ranges(
-      {{reinterpret_cast<void*>(0x1000), 64},
-       {reinterpret_cast<void*>(0x1000), 64},
-       {reinterpret_cast<void*>(0x2000), 32}});
+  const auto valid_ranges =
+      unique_host_ranges({{reinterpret_cast<void*>(0x1000), 64},
+                          {reinterpret_cast<void*>(0x1000), 64},
+                          {reinterpret_cast<void*>(0x2000), 32}});
   ASSERT_TRUE(valid_ranges.has_value());
   ASSERT_EQ(valid_ranges->size(), 2U);
   EXPECT_EQ((*valid_ranges)[0].address, reinterpret_cast<void*>(0x1000));
   EXPECT_EQ((*valid_ranges)[1].address, reinterpret_cast<void*>(0x2000));
 
-  EXPECT_FALSE(MooncakeStoreBackendTestPeer::unique_ranges(
-                   {{reinterpret_cast<void*>(0x1000), 64},
-                    {reinterpret_cast<void*>(0x1000), 32}})
+  EXPECT_FALSE(unique_host_ranges({{reinterpret_cast<void*>(0x1000), 64},
+                                   {reinterpret_cast<void*>(0x1000), 32}})
                    .has_value());
-  EXPECT_FALSE(MooncakeStoreBackendTestPeer::unique_ranges(
-                   {{reinterpret_cast<void*>(0x1000), 64},
-                    {reinterpret_cast<void*>(0x1020), 64}})
+  EXPECT_FALSE(unique_host_ranges({{reinterpret_cast<void*>(0x1000), 64},
+                                   {reinterpret_cast<void*>(0x1020), 64}})
                    .has_value());
-  EXPECT_FALSE(MooncakeStoreBackendTestPeer::unique_ranges(
-                   {{reinterpret_cast<void*>(UINTPTR_MAX - 7), 8}})
-                   .has_value());
+  EXPECT_FALSE(
+      unique_host_ranges({{reinterpret_cast<void*>(UINTPTR_MAX - 7), 8}})
+          .has_value());
 }
 
 }  // namespace

@@ -21,6 +21,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/kv_cache/connector/host_kv_connector.h"
+#include "core/kv_cache/connector/kv_cache_lookup_executor.h"
 #include "core/kv_cache/transfer/kv_store_backend.h"
 
 namespace xllm {
@@ -38,29 +39,40 @@ class GlobalKVConnector final : public KVConnector {
    public:
     ReadOption(int32_t rank,
                std::shared_ptr<Request> request,
-               std::unique_ptr<HostKVConnector::StoreReservation> dest)
-        : rank(rank), request(std::move(request)), dest(std::move(dest)) {}
+               std::unique_ptr<HostKVConnector::StoreReservation> dest,
+               std::unique_ptr<StoreReadLease> lease,
+               KVCacheLookupExecutor executor)
+        : rank(rank),
+          request(std::move(request)),
+          dest(std::move(dest)),
+          lease(std::move(lease)),
+          executor(std::move(executor)) {}
     int32_t rank;
     std::shared_ptr<Request> request;
     std::unique_ptr<HostKVConnector::StoreReservation> dest;
+    std::unique_ptr<StoreReadLease> lease;
+    KVCacheLookupExecutor executor;
   };
 
-  struct SnapshotOption final : TransferOption {
+  class SnapshotOption final : public TransferOption {
+   public:
     SnapshotOption(int32_t rank,
                    std::vector<Block> pages,
-                   std::vector<BlockType> types)
-        : dp_rank(rank), blocks(std::move(pages)), types(std::move(types)) {}
+                   std::vector<BlockTransferInfo> mappings)
+        : dp_rank(rank),
+          blocks(std::move(pages)),
+          mappings(std::move(mappings)) {}
     ~SnapshotOption() override { Block::release(std::move(blocks)); }
     int32_t dp_rank;
     std::vector<Block> blocks;
-    std::vector<BlockType> types;
+    std::vector<BlockTransferInfo> mappings;
   };
 
   void configure_lookup(KVStoreLookupConfig config);
-  using LookupResult = StorePrefixMatch;
-  LookupResult match_store_prefix(uint32_t dp_rank,
-                                  const HostKVConnector::StoreProbe& probe,
-                                  const Timer& timer) const;
+  KVStoreMetadata::LookupFuture match_store_prefix(
+      uint32_t dp_rank,
+      const HostKVConnector::StoreProbe& probe,
+      const Timer& timer) const;
   BuildResult build_transfer_plan(TransferOption&& option) override;
   void wait_for_io();
 

@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "core/kv_cache/connector/host_kv_connector.h"
 
+#include <absl/strings/escaping.h>
 #include <folly/executors/InlineExecutor.h>
 
 #include <algorithm>
@@ -23,6 +24,8 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/batch/batch_group.h"
+#include "core/framework/config/kv_cache_config.h"
+#include "core/framework/multimodal/content_hash.h"
 #include "core/framework/request/sequence.h"
 #include "core/kv_cache/block/block_manager_impl.h"
 #include "core/kv_cache/block/concurrent_block_manager_impl.h"
@@ -30,6 +33,8 @@ limitations under the License.
 #include "core/kv_cache/block/sliding_window_block_manager.h"
 #include "core/kv_cache/connector/prefill_restore_batch.h"
 #include "core/kv_cache/manager/kv_cache_manager_options.h"
+#include "core/util/uuid.h"
+#include "kv_cache.pb.h"
 
 namespace xllm {
 
@@ -47,10 +52,14 @@ void trim_blocks_from_back(std::vector<Block>& blocks, size_t keep) {
   Block::release(std::move(dropped));
 }
 
-void capture_prefix_event_data(HostPrefixWrite& write,
-                               Sequence& sequence,
-                               const BlockManager& leaf,
-                               size_t block_index) {
+void capture_prefix_data(
+    HostPrefixWrite& write,
+    Sequence& sequence,
+    const BlockManager& leaf,
+    size_t block_index,
+    const std::shared_ptr<const proto::StorePrefix>& prefix) {
+  write.store_page = block_index;
+  write.store_prefix = prefix;
   const auto& journal = leaf.options().event_journal();
   if (!journal || !journal->enabled()) {
     return;
@@ -398,6 +407,44 @@ void HostKVConnector::prepare_load(
   sequence->clear_host_cache_match();
 }
 
+// Snapshot tokens before the sequence can advance or be released. A Worker
+// can then name a suffix using the exact prefix that produced its Host pages.
+std::shared_ptr<const proto::StorePrefix> HostKVConnector::store_prefix(
+    const Sequence& sequence,
+    const CompositeBlockManager& host,
+    size_t end) const {
+  if (!store_prefix_required_) {
+    return nullptr;
+  }
+  auto prefix = std::make_shared<proto::StorePrefix>();
+  const auto& leaves = host.leaf_entries();
+  const auto& attention = leaves.at(
+      leaves.contains(BlockType::KV) ? BlockType::KV : BlockType::C128);
+  const size_t lookahead = attention.leaf->options().num_lookahead_tokens();
+  prefix->set_lookahead(lookahead != 0);
+  const auto tokens = sequence.tokens();
+  const size_t size = std::min(tokens.size(), end + lookahead);
+  prefix->mutable_token_ids()->Add(tokens.begin(), tokens.begin() + size);
+  prefix->set_lookup_id(ShortUUID().random());
+  std::string salt =
+      std::to_string(KVCacheConfig::get_instance().xxh3_128bits_seed());
+  // A token-only prefix does not distinguish images at the same positions.
+  const auto& mm = sequence.mm_data();
+  if (mm.hold<MMItemVec>()) {
+    for (const auto& item : mm.items<MMItemVec>()) {
+      const auto& position = item.state().token_pos();
+      salt += ":" + std::to_string(position.offset) + ":" +
+              std::to_string(position.length) + ":";
+      const auto& key = item.state().schedule_data().key;
+      salt.append(reinterpret_cast<const char*>(key.data), sizeof(key.data));
+    }
+  }
+  const XXH3Key hash = hash_string(salt);
+  prefix->set_cache_salt(absl::BytesToHexString(absl::string_view(
+      reinterpret_cast<const char*>(hash.data), sizeof(hash.data))));
+  return prefix;
+}
+
 KVConnector::PrefixMatch HostKVConnector::lookup_prefix(Sequence& sequence,
                                                         size_t hbm_tokens) {
   auto* host = host_manager(sequence.dp_rank());
@@ -538,8 +585,8 @@ bool HostKVConnector::needs_match(Sequence* sequence) const {
     return false;
   }
   // Decode only has a device cache.  Prefill may enter with Host already
-  // matched by Mooncake, so the tier completion flags, rather than block
-  // presence, define whether another probe is needed.
+  // matched by a Store prefetch. Use the tier completion flags to decide
+  // whether another probe is needed.
   KVCacheState& hbm_state = sequence->kv_state();
   if (sequence->stage() == SequenceStage::DECODE) {
     return !hbm_state.prefix_cache_matched();
@@ -627,11 +674,22 @@ class HostKVConnector::WriteReservation final {
   std::vector<Block> host_blocks;
   std::vector<BlockType> block_types;
   std::vector<PrefixCacheEventData> event_data;
+  std::vector<BlockTransferInfo> snapshots;
   ~WriteReservation() {
     Block::release(std::move(sources));
     Block::release(std::move(host_blocks));
   }
   void append(HostPrefixWrite page) {
+    if (page.store_prefix) {
+      auto& mapping =
+          snapshots.emplace_back(page.dst.id(),
+                                 -1,
+                                 page.dst.get_immutable_hash_value(),
+                                 TransferType::H2G,
+                                 page.block_type);
+      mapping.store_page = page.store_page;
+      mapping.store_prefix = std::move(page.store_prefix);
+    }
     sources.emplace_back(std::move(page.src));
     host_blocks.emplace_back(std::move(page.dst));
     block_types.emplace_back(page.block_type);
@@ -837,8 +895,40 @@ void HostKVConnector::complete_write(int32_t dp_rank,
                        write.block_types,
                        std::move(write.event_data),
                        *host_manager(dp_rank));
-  if (!snapshot.empty()) {
-    snapshot_callback_(dp_rank, std::move(snapshot), write.block_types);
+  if (snapshot.empty()) {
+    return;
+  }
+  auto& mappings = write.snapshots;
+  if (mappings.empty()) {
+    mappings.reserve(snapshot.size());
+    for (size_t i = 0; i < snapshot.size(); ++i) {
+      mappings.emplace_back(snapshot[i].id(),
+                            -1,
+                            snapshot[i].get_immutable_hash_value(),
+                            TransferType::H2G,
+                            write.block_types[i]);
+    }
+  }
+  CHECK_EQ(snapshot.size(), mappings.size());
+  // A layerwise D2H batch can contain several sequences. Each Store RPC
+  // carries exactly one immutable history, shared by its page mappings.
+  size_t begin = 0;
+  while (begin < mappings.size()) {
+    size_t end = begin + 1;
+    while (end < mappings.size() &&
+           mappings[end].store_prefix == mappings[begin].store_prefix) {
+      ++end;
+    }
+    if (begin == 0 && end == mappings.size()) {
+      snapshot_callback_(dp_rank, std::move(snapshot), std::move(mappings));
+      return;
+    }
+    snapshot_callback_(dp_rank,
+                       {std::make_move_iterator(snapshot.begin() + begin),
+                        std::make_move_iterator(snapshot.begin() + end)},
+                       {std::make_move_iterator(mappings.begin() + begin),
+                        std::make_move_iterator(mappings.begin() + end)});
+    begin = end;
   }
 }
 
@@ -907,6 +997,7 @@ void HostKVConnector::prepare_prefill_writeback(int32_t dp_rank, Batch& batch) {
     const size_t ready = device.kv_cache_tokens_num();
     const size_t end =
         std::min<size_t>(seq->num_prompt_tokens(), ready + budget);
+    const auto prefix = store_prefix(*seq, *host, end);
     for (const auto& [type, entry] : host->leaf_entries()) {
       const auto pages = device.blocks(type);
       auto& slots = *staging.mutable_blocks(type);
@@ -919,8 +1010,8 @@ void HostKVConnector::prepare_prefill_writeback(int32_t dp_rank, Batch& batch) {
               size_t index, const Block& source, const uint8_t* hash) {
             Block& slot = slots[index];
             if (auto reservation = reserve_slot(source, slot, type, hash)) {
-              capture_prefix_event_data(
-                  reservation->write, *seq, *entry.leaf, index);
+              capture_prefix_data(
+                  reservation->write, *seq, *entry.leaf, index, prefix);
               write->append(std::move(reservation->write));
             }
           };
@@ -972,6 +1063,7 @@ void HostKVConnector::save(Sequence* sequence, bool defer_checkpoint) {
 
   KVCacheState& hbm_state = sequence->kv_state();
   const size_t completed_tokens = hbm_state.kv_cache_tokens_num();
+  const auto prefix = store_prefix(*sequence, *host, completed_tokens);
   KVCacheState& host_state = sequence->host_kv_state();
   for (const auto& [type, entry] : host->leaf_entries()) {
     std::vector<Block>* hbm_blocks = hbm_state.mutable_blocks(type);
@@ -997,8 +1089,11 @@ void HostKVConnector::save(Sequence* sequence, bool defer_checkpoint) {
                                        host_destination,
                                        type,
                                        hbm_block.get_immutable_hash_value())) {
-        capture_prefix_event_data(
-            reserved->write, *sequence, *entry.leaf, checkpoint_count - 1);
+        capture_prefix_data(reserved->write,
+                            *sequence,
+                            *entry.leaf,
+                            checkpoint_count - 1,
+                            prefix);
         pending_writes_[dp_rank].enqueue(
             std::make_shared<HostPrefixWrite>(std::move(reserved->write)));
       }
@@ -1039,7 +1134,7 @@ void HostKVConnector::save(Sequence* sequence, bool defer_checkpoint) {
                              ? hashes[i].data
                              : hbm_block.get_immutable_hash_value();
       if (auto reserved = reserve_slot(hbm_block, host_block, type, hash)) {
-        capture_prefix_event_data(reserved->write, *sequence, *entry.leaf, i);
+        capture_prefix_data(reserved->write, *sequence, *entry.leaf, i, prefix);
         pending_writes_[dp_rank].enqueue(
             std::make_shared<HostPrefixWrite>(std::move(reserved->write)));
       }

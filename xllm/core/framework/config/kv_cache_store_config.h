@@ -19,6 +19,7 @@ limitations under the License.
 #include <nlohmann/json_fwd.hpp>
 #include <string>
 
+#include "core/common/constants.h"
 #include "core/common/macros.h"
 #include "core/framework/config/option_category.h"
 
@@ -47,15 +48,13 @@ class KVCacheStoreConfig final {
          "host_blocks_factor",
          "enable_fabric_host_kv",
          "enable_fabric_prefill_offload",
-         "enable_kvcache_store",
-         "store_backend",
-         "store_protocol",
-         "store_rdma_devices",
-         "store_master_server_address",
-         "store_metadata_server",
-         "store_local_hostname",
+         "kv_store_config",
          "enable_control_h2d_block_num"}};
     return kOptionCategory;
+  }
+
+  [[nodiscard]] bool enable_kvcache_store() const {
+    return !store_master_server_address().empty();
   }
 
   PROPERTY(uint32_t, prefetch_timeout) = 120000;
@@ -65,16 +64,18 @@ class KVCacheStoreConfig final {
   PROPERTY(uint32_t, layers_wise_copy_batchs) = 4;
 
   PROPERTY(double, host_blocks_factor) = 0.0;
+
   PROPERTY(bool, enable_fabric_host_kv) = false;
   PROPERTY(bool, enable_fabric_prefill_offload) = true;
 
-  PROPERTY(bool, enable_kvcache_store) = false;
-
   PROPERTY(std::string, store_backend) = "mooncake";
+
   PROPERTY(std::string, store_protocol) = "tcp";
 
   // Comma-separated HCAs for the embedded Store client.
   PROPERTY(std::string, store_rdma_devices) = "";
+
+  PROPERTY(uint32_t, max_inflight_lookups) = kDefaultMaxInflightLookups;
 
   PROPERTY(std::string, store_master_server_address);
 
@@ -83,6 +84,9 @@ class KVCacheStoreConfig final {
   PROPERTY(std::string, store_local_hostname);
 
   PROPERTY(bool, enable_control_h2d_block_num) = false;
+
+ private:
+  void apply_store_config(const nlohmann::json& settings);
 };
 
 }  // namespace xllm

@@ -1,0 +1,34 @@
+# Copyright 2026 The xLLM Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+# Build against release source archives as described in
+# xllm/core/kv_cache/transfer/lmcache/README.md.
+FROM quay.io/ascend/vllm-ascend:v0.30.0-a3
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ENV SOC_VERSION=Ascend910_9392 DO_NOT_TRACK=1 TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
+    LD_LIBRARY_PATH=${LD_LIBRARY_PATH}:/usr/local/Ascend/ascend-toolkit/latest/aarch64-linux/devlib
+WORKDIR /opt
+RUN python -m venv --system-site-packages /opt/lmcache-venv
+ENV PATH=/opt/lmcache-venv/bin:${PATH}
+COPY LMCache /opt/LMCache
+RUN python -m pip install --no-cache-dir -r LMCache/requirements/build.txt
+RUN SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE=0.5.9 NO_GPU_EXT=1 \
+    python -m pip install --no-cache-dir --no-build-isolation ./LMCache \
+    fastapi==0.141.1 grpcio-status==1.78.0 opentelemetry-sdk==1.40.0 \
+    opentelemetry-exporter-otlp==1.40.0 opentelemetry-exporter-prometheus==0.61b0
+COPY LMCache-Ascend /opt/LMCache-Ascend
+RUN SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE_ASCEND=0.5.9 \
+    python -m pip install --no-cache-dir --no-build-isolation ./LMCache-Ascend
+# The Ascend TE wheel in the base image auto-selects Ascend Direct.
+# Use the upstream CPU wheel for a Host RDMA endpoint without NPU access.
+ARG HOST_RDMA=0
+RUN if [ "$HOST_RDMA" = 1 ]; then \
+        python -m pip install --no-cache-dir --no-deps mooncake-transfer-engine-non-cuda==0.3.13; \
+    fi
+ARG NIXL_POSIX=0
+RUN if [ "$NIXL_POSIX" = 1 ]; then \
+        python -m pip install --no-cache-dir lmcache-nixl==0.5.9 nixl==1.6.0; \
+    fi
+RUN python -c 'import importlib.metadata as m, mooncake.engine, lmcache, lmcache_ascend, lmcache_ascend._build_info as b; print(m.version("lmcache"),m.version("lmcache-ascend"),b.__cann_version__,b.__soc_version__)' \
+    && lmcache server --help >/dev/null
+ENTRYPOINT ["lmcache", "server"]

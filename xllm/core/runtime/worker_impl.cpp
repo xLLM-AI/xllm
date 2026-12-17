@@ -49,6 +49,7 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/common/constants.h"
 #include "core/common/flash_comm1_context.h"
+#include "core/common/prefill_policy.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config_validation.h"
 #include "core/framework/config/load_config.h"
@@ -1710,6 +1711,11 @@ std::shared_ptr<HierarchyKVTransfer> WorkerImpl::create_hierarchy_kv_transfer(
   const uint32_t kv_replica_rank =
       options_.cp_size() == 1 ? dp_local_rank / kv_split_size
                               : dp_local_rank % (dp_local_size / kv_split_size);
+  const PrefillPolicy prefill_policy(
+      options_.max_tokens_per_batch(),
+      options_.max_tokens_per_chunk_for_prefill(),
+      options_.enable_chunked_prefill(),
+      options_.enable_dp_fair_token_budget());
   HierarchyKVTransfer::Options transfer_options;
   transfer_options.world_group = parallel_args.process_group_;
   transfer_options.workers_per_dp(dp_local_size)
@@ -1717,6 +1723,10 @@ std::shared_ptr<HierarchyKVTransfer> WorkerImpl::create_hierarchy_kv_transfer(
       .tp_size(tp_size)
       .kv_split_size(kv_split_size)
       .kv_split_rank(parallel_args.kv_split_rank())
+      .kv_split_within_tp(options_.cp_size() == 1 || mlu_overlap)
+      .block_size(options_.block_size())
+      .linear_stride(prefill_policy.chunk_tokens())
+      .prefetch_timeout(options_.prefetch_timeout())
       .dp_local_rank(dp_local_rank)
       .kv_replica_rank(kv_replica_rank)
       .host_blocks_factor(options_.host_blocks_factor())

@@ -214,6 +214,9 @@ class WorkerService : public proto::DistributeWorker {
   ThreadPool copy_threadpool_{/*num_threads=*/5,
                               /*cpu_binding=*/false,
                               /*pool_name=*/"WorkerService.copy"};
+  ThreadPool writeback_threadpool_{/*num_threads=*/1,
+                                   /*cpu_binding=*/false,
+                                   /*pool_name=*/"WorkerService.writeback"};
   ThreadPool store_threadpool_{/*num_threads=*/5,
                                /*cpu_binding=*/false,
                                /*pool_name=*/"WorkerService.store"};

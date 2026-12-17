@@ -97,23 +97,43 @@ enum BlockType {
   LINEAR = 5;
 }
 
+// Internal scheduler-to-Worker context, sent once for a whole Store transfer.
+message StorePrefix {
+  repeated int32 token_ids = 1;
+  string cache_salt = 2;
+  bool lookahead = 3;
+  string lookup_id = 4;
+}
+
+// Opaque StoreKeyPrefixes entry shared by replicas of a prefix layout.
+message StorePrefixLayout {
+  string model_name = 1;
+  uint32 world_size = 2;
+  uint32 chunk_size = 3;
+  // Aligned size of all distinct shards, including component digests.
+  uint64 l1_bytes_per_page = 4;
+}
+
 message BlockTransferInfo {
   int32 src_block_id = 1;
   int32 dst_block_id = 2;
   bytes hash_key = 3;
   BlockType block_type = 4;
+  uint32 store_page = 5;
 }
 
 message BlockTransferInfos {
   uint64 batch_id = 1;
   TransferType transfer_type = 2;
   repeated BlockTransferInfo transfer_infos = 3;
+  StorePrefix store_prefix = 4;
 }
 
 message PrefetchUnit {
   repeated BlockTransferInfo gated_blocks = 1;
   repeated BlockTransferInfo non_gated_blocks = 2;
   bool has_non_gated = 3;
+  bool gates_cached = 4;
 }
 
 message PrefetchRequest {
@@ -124,6 +144,7 @@ message PrefetchRequest {
   repeated uint32 batch_end_unit_offsets = 3;
   repeated PrefetchUnit units = 4;
   uint32 batch_size = 5;
+  StorePrefix store_prefix = 6;
 }
 
 message TransferStatus {

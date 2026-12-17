@@ -15,6 +15,8 @@ limitations under the License.
 
 #pragma once
 
+#include <folly/executors/CPUThreadPoolExecutor.h>
+
 #include <atomic>
 #include <cstddef>
 #include <deque>
@@ -27,7 +29,6 @@ namespace xllm {
 class KVCacheManager;
 class Request;
 class SchedulerNotifier;
-class ThreadPool;
 
 // Prefetches KV cache from storage before requests enter the ready queue,
 // reserving their queue slots until the scheduler publishes or cancels them.
@@ -56,7 +57,7 @@ class KVCachePrefetcher final {
 
  private:
   KVCacheManager& manager_;
-  std::unique_ptr<ThreadPool> lookup_pool_;
+  folly::CPUThreadPoolExecutor lookup_pool_;
   std::mutex& admission_mutex_;
   std::shared_ptr<SchedulerNotifier> notifier_;
   std::function<bool(std::shared_ptr<Request>)> enqueue_ready_request_;

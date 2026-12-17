@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <folly/Executor.h>
 #include <folly/Function.h>
 
 #include <condition_variable>
@@ -26,8 +27,10 @@ limitations under the License.
 namespace xllm {
 
 // Producers post tasks from Worker and RPC threads. The scheduler runs them.
-class SchedulerTaskQueue final {
+class SchedulerTaskQueue final : public folly::Executor {
  public:
+  void add(folly::Func task) override { post(std::move(task)); }
+
   void set_wakeup(std::function<void()> wakeup) {
     std::function<void()> notify;
     {

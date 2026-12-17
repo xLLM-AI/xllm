@@ -222,6 +222,7 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .store_backend(kv_cache_store_config.store_backend())
       .store_protocol(kv_cache_store_config.store_protocol())
       .store_rdma_devices(kv_cache_store_config.store_rdma_devices())
+      .max_inflight_lookups(kv_cache_store_config.max_inflight_lookups())
       .store_master_server_address(
           kv_cache_store_config.store_master_server_address())
       .store_metadata_server(kv_cache_store_config.store_metadata_server())

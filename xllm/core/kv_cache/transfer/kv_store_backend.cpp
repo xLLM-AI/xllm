@@ -18,14 +18,18 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 #include "core/framework/model/model_input_types.h"
+#include "core/kv_cache/transfer/kv_cache_store.h"
+#include "core/kv_cache/transfer/lmcache/lmcache_store_backend.h"
 #include "core/kv_cache/transfer/mooncake_store_backend.h"
 
 namespace xllm {
 
-std::unique_ptr<KVStoreBackend> KVStoreBackend::create(
+namespace {
+std::unique_ptr<MooncakeStoreBackend> make_mooncake_backend(
     const KVStoreConnectionConfig& config,
     const std::vector<StoreBufferRange>& ranges) {
   if (config.backend != "mooncake") {
@@ -38,15 +42,69 @@ std::unique_ptr<KVStoreBackend> KVStoreBackend::create(
   }
   return backend;
 }
+}  // namespace
+
+std::unique_ptr<KVStoreBackend> KVStoreBackend::create(
+    const KVCacheStoreInitConfig& config,
+    const StoreLayout& layout,
+    StoreKeyPrefixes& prefixes) {
+  if (config.backend == "lmcache") {
+    return make_lmcache_store_backend(config, layout, prefixes);
+  }
+  return make_mooncake_backend(config, layout.memory);
+}
 
 std::unique_ptr<KVStoreMetadata> KVStoreBackend::create_metadata(
     const KVStoreConnectionConfig& config,
     std::vector<StoreKeyPrefixes> layouts) {
-  auto backend = create(config, {});
+  if (config.backend == "lmcache") {
+    return make_lmcache_store_metadata(config, std::move(layouts));
+  }
+  auto backend = make_mooncake_backend(config, {});
   if (backend) {
     backend->set_prefix_layouts(std::move(layouts));
   }
   return backend;
+}
+
+std::optional<std::vector<StoreBufferRange>> unique_host_ranges(
+    const std::vector<StoreBufferRange>& ranges) {
+  std::vector<StoreBufferRange> unique;
+  unique.reserve(ranges.size());
+  for (const StoreBufferRange& range : ranges) {
+    const uintptr_t address = reinterpret_cast<uintptr_t>(range.address);
+    if (range.address == nullptr || range.bytes == 0 ||
+        range.bytes > std::numeric_limits<uintptr_t>::max() - address) {
+      return std::nullopt;
+    }
+    const auto same_address = std::find_if(
+        unique.begin(), unique.end(), [address](const StoreBufferRange& item) {
+          return reinterpret_cast<uintptr_t>(item.address) == address;
+        });
+    if (same_address == unique.end()) {
+      unique.emplace_back(range);
+    } else if (same_address->bytes != range.bytes) {
+      return std::nullopt;
+    }
+  }
+
+  std::vector<StoreBufferRange> ordered = unique;
+  std::sort(ordered.begin(),
+            ordered.end(),
+            [](const StoreBufferRange& lhs, const StoreBufferRange& rhs) {
+              return reinterpret_cast<uintptr_t>(lhs.address) <
+                     reinterpret_cast<uintptr_t>(rhs.address);
+            });
+  for (size_t range_index = 1; range_index < ordered.size(); ++range_index) {
+    const StoreBufferRange& previous = ordered[range_index - 1];
+    const uintptr_t previous_end =
+        reinterpret_cast<uintptr_t>(previous.address) + previous.bytes;
+    if (reinterpret_cast<uintptr_t>(ordered[range_index].address) <
+        previous_end) {
+      return std::nullopt;
+    }
+  }
+  return unique;
 }
 
 void ObjectStoreMetadata::set_prefix_layouts(
@@ -54,7 +112,7 @@ void ObjectStoreMetadata::set_prefix_layouts(
   layouts_ = std::move(layouts);
 }
 
-StorePrefixMatch ObjectStoreMetadata::lookup_prefix(
+KVStoreMetadata::LookupFuture ObjectStoreMetadata::lookup_prefix(
     uint32_t dp_rank,
     const StoragePrefetchRequest& candidates,
     size_t required_tail_units) {
@@ -74,11 +132,12 @@ StorePrefixMatch ObjectStoreMetadata::lookup_prefix(
   }
   std::vector<uint8_t> present(blocks.size(), 0);
   if (keys.empty()) {
-    return StoragePrefetchRequest{};
+    return folly::makeSemiFuture(StorePrefixMatch(StoreLookup{}));
   }
   auto hits = exists(keys);
   if (!hits.hasValue()) {
-    return folly::makeUnexpected(std::move(hits).error());
+    return folly::makeSemiFuture(
+        StorePrefixMatch(folly::makeUnexpected(std::move(hits).error())));
   }
   for (size_t i = 0; i < blocks.size(); ++i) {
     const auto first = hits->begin() + offsets[i];
@@ -87,7 +146,9 @@ StorePrefixMatch ObjectStoreMetadata::lookup_prefix(
                    return status == 1;
                  });
   }
-  return candidates.select_present_prefix(present, required_tail_units);
+  return folly::makeSemiFuture(StorePrefixMatch(StoreLookup{
+      candidates.select_present_prefix(present, required_tail_units),
+      nullptr}));
 }
 
 std::string make_store_object_key(std::string prefix,

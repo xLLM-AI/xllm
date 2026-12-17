@@ -44,6 +44,8 @@ struct HostPrefixWrite {
   Block dst;
   BlockType block_type = BlockType::KV;
   std::optional<PrefixCacheEventData> event_data = std::nullopt;
+  uint32_t store_page = 0;
+  std::shared_ptr<const proto::StorePrefix> store_prefix = nullptr;
 };
 
 // Owns the Host prefix cache and its pending reads and writes. Loads reuse
@@ -59,7 +61,10 @@ class HostKVConnector final : public KVConnector {
   ~HostKVConnector() override;
 
   using SnapshotCallback = std::function<
-      void(int32_t, std::vector<Block>, const std::vector<BlockType>&)>;
+      void(int32_t, std::vector<Block>, std::vector<BlockTransferInfo>)>;
+  void require_store_prefix(bool required) {
+    store_prefix_required_ = required;
+  }
   void set_snapshot_callback(SnapshotCallback callback) {
     snapshot_callback_ = std::move(callback);
   }
@@ -70,9 +75,13 @@ class HostKVConnector final : public KVConnector {
 
   // Query metadata without allocating destinations. Logical positions remain
   // on the scheduler and are bound to slots only for the selected prefix.
-  struct StoreProbe {
+  class StoreProbe final {
+   public:
+    StoreProbe() = default;
+    StoreProbe(StoreProbe&&) = default;
+    ~StoreProbe();
+    std::map<BlockType, std::vector<Block>> cached;
     StoragePrefetchRequest keys;
-    std::vector<size_t> positions;
     size_t base_tokens = 0;
     size_t unit_tokens = 0;
     size_t required_tail_units = 0;
@@ -186,6 +195,11 @@ class HostKVConnector final : public KVConnector {
   friend class CacheTierTestPeer;
   Allocation reserve_store_read(StoreReadOption& option);
   SnapshotCallback snapshot_callback_;
+  bool store_prefix_required_ = false;
+  std::shared_ptr<const proto::StorePrefix> store_prefix(
+      const Sequence& sequence,
+      const CompositeBlockManager& host,
+      size_t end) const;
   void complete_write(int32_t dp_rank,
                       WriteReservation& reservation,
                       const Result& result);

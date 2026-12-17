@@ -14,13 +14,13 @@ xLLM extends the device prefix cache into a three-level hierarchy:
 |---|---|---|
 | Device HBM | Lowest-latency KV used by the current forward pass | Device-local |
 | Host cache | Pinned CPU-memory staging and reusable host prefix cache | xLLM process |
-| Mooncake Store | Distributed KV objects shared across xLLM processes and restarts | Store cluster |
+| Global KV Store | KV shared across xLLM processes and restarts | Mooncake or an independent LMCache server |
 
-A request first checks the Host prefix cache. Missing full blocks can be fetched from Mooncake Store into preallocated Host blocks, restored to HBM layer by layer, and reused without recomputing the matched prefix. Completed HBM blocks are asynchronously copied back to Host memory and then written to Mooncake Store.
+A request first checks the Host prefix cache. Missing full blocks can be fetched from Global KV Store into preallocated Host blocks, restored to HBM layer by layer, and reused without recomputing the matched prefix. Completed HBM blocks are asynchronously copied back to Host memory and then written to Global KV Store.
 
-The scheduler looks up the missing prefix in the shared Mooncake Store. The workers of the selected DP group register their local Host memory with that Store and perform the Get and Put operations. Ordinary Host replicas each receive their own copy. For shared Fabric storage, only the worker that owns a component writes its physical Host shard during a Get.
+The scheduler looks up the missing prefix in the shared Global KV Store. The workers of the selected DP group register their local Host memory with that Store and perform the Get and Put operations. Ordinary Host replicas each receive their own copy. For shared Fabric storage, only the worker that owns a component writes its physical Host shard during a Get.
 
-NPU Python LLMs can use Host Cache and Mooncake Store with eager execution and ACL graphs. During eager prefill, GLM and the Qwen3.5-family Python decoder wait for each Host KV copy group at the layer that reads it. Qwen waits before both full attention and linear attention, so later layers can reload while earlier layers compute. Other Python models and graph replay retain whole-batch target/draft reload dependencies.
+NPU Python LLMs can use Host Cache and Global KV Store with eager execution and ACL graphs. During eager prefill, GLM and the Qwen3.5-family Python decoder wait for each Host KV copy group at the layer that reads it. Qwen waits before both full attention and linear attention, so later layers can reload while earlier layers compute. Other Python models and graph replay retain whole-batch target/draft reload dependencies.
 
 ## Architecture
 
@@ -30,9 +30,9 @@ The deployment can contain the following components:
 - **xLLM Service**: Routes requests and manages fused or disaggregated Prefill/Decode instances.
 - **KVCacheManager** manages device partitions. HostKVConnector handles Host restores, write-back and publication. GlobalKVConnector holds Store read destinations and write snapshots.
 - **HierarchyKVTransfer**: Registers target and draft cache domains, creates Host caches, and performs Host-to-Device and Device-to-Host copies.
-- **KVCacheStore** maps each logical block to Mooncake objects by cache domain and parallel shard.
+- **KVCacheStore** maps each logical block to Store objects by cache domain and parallel shard.
 - **xLLM Worker** executes inference, Host-to-device and device-to-Host copies, and Store Get/Put on local Host memory.
-- **Mooncake Store**: Provides the distributed, process-independent KV object tier.
+- **Global KV Store** provides shared storage through Mooncake or LMCache.
 
 The service-level architecture is shown below:
 
@@ -48,7 +48,7 @@ The service-level architecture is shown below:
 | Embedded draft | `DRAFT` | `spec_draft::<algorithm>::embedded` |
 | Separate draft model | `DRAFT` | `spec_draft::<algorithm>::<directory-name>::<normalized-path-digest>` |
 
-During initialization, the Store builds an index by `BlockType`. Every cache domain that supports that `BlockType` produces a separate physical object. For example, when both the target and draft models contain `BlockType::KV`, one logical KV block maps to two Store objects. If a `BlockType` exists only in the target model, only the target object is generated.
+Each cache domain has its own xLLM key. Mooncake stores each component in a separate object. LMCache packs components with the same shard ownership into one object per page and checks each component against its xLLM key digest. A Qwen MTP attention page holds both target and draft KV. A Linear checkpoint contains the target state on each TP rank.
 
 The current object-key namespace is `xllm-kv-v3`. Conceptually, a key contains the following fields:
 
@@ -74,7 +74,7 @@ A logical block requires successful reads of all required domains and shards for
 
 ### KV split and Store
 
-KV split and Mooncake Store can be enabled at the same time. The Store maps each logical block to an independent object key by `kv_split_size` and `kv_split_rank`, so different KV shards never overwrite each other and a hit on a single shard is never mistaken for a complete KV. When Prefill restores from the Store, a block is mounted into the Host Prefix Cache only when the worker group required by this request and all registered cache domains hit.
+KV split and Global KV Store can be enabled at the same time. The Store maps each logical block to an independent object key by `kv_split_size` and `kv_split_rank`, so different KV shards never overwrite each other and a hit on a single shard is never mistaken for a complete KV. When Prefill restores from the Store, a block is mounted into the Host Prefix Cache only when the worker group required by this request and all registered cache domains hit.
 
 For MLA caches, the shared object is still written by TP rank 0 when unsharded; once sharded, each KV shard is written by one replica that owns it. For speculative decoding, the target and draft models still use separate `key_component` values, and each cache domain is further split by KV split, so a missing draft shard makes the corresponding logical block a miss.
 
@@ -82,24 +82,32 @@ The allowed `kv_split_size` values are validated by the backend, model, and para
 
 ## Block Lifecycle
 
-Fused instances and the Prefill side of disaggregated PD use the complete Mooncake admission, Host restore, and write-back path. Decode keeps Store enabled for its Host/Mooncake write-back path, while its request-admission path remains Device-prefix-only. With speculative decoding enabled, each logical block operation in the following diagram covers every target or draft cache domain that supports its `BlockType`.
+Fused instances and the Prefill side of disaggregated PD use the complete Store admission, Host restore, and write-back path. Decode keeps Store enabled for its Host/Store write-back path, while its request-admission path remains Device-prefix-only. With speculative decoding enabled, each logical block operation in the following diagram covers every target or draft cache domain that supports its `BlockType`.
 
 ```mermaid
 sequenceDiagram
     participant S as Scheduler
+    participant A as HierarchyCacheConnector
     participant G as GlobalKVConnector
     participant H as HostKVConnector
     participant W as TP Workers
-    participant M as Mooncake Store
-    S->>G: read_missing
-    G->>H: Match Host prefix and reserve missing pages
+    participant M as Global KV Store
+    S->>A: prefetch
+    A->>H: Pin reusable pages and identify gaps
     opt Missing Host pages
-        G->>M: BatchIsExist
+        A->>G: Look up missing ranges
+        alt Mooncake
+            G->>M: BatchIsExist
+        else LMCache
+            G->>M: Lookup
+            G->>M: QueryPrefetchStatus until ready
+        end
+        A->>H: Reserve only the selected missing pages
         G->>W: Get confirmed prefix
-        W->>M: Get local shards
-        M-->>W: Fill registered Host pages
+        W->>M: Get required shards
+        M-->>W: Fill reserved Host pages
         W-->>G: Report completed reads
-        G-->>S: Publish complete prefix on scheduler thread
+        G->>H: Publish after all Workers finish and locks are released
     end
     S->>H: Submit restore for admitted batch
     H->>W: H2D
@@ -124,16 +132,16 @@ When speculative decoding and the Host cache are enabled, `SpeculativeWorkerImpl
 
 The unified cache domains have the following behavior:
 
-- G2H prefetch reads both target and draft objects. If any object is missing, the logical block is treated as a miss so xLLM never restores an incomplete draft state.
+- G2H prefetch restores both target and draft components. If a required component is missing, the logical block is treated as a miss so xLLM never restores an incomplete draft state.
 - H2D and D2H requests create separate `target_mappings` and `draft_mappings`, but advance under the same `batch_id` and layer synchronizer.
-- D2H and H2G write-back first copies both cache domains into their Host caches, then writes each domain through the same `KVCacheStore` into its own key space.
+- D2H copies both cache domains to Host. H2G writes a snapshot through `KVCacheStore` using the selected backend’s object layout.
 - Draft keys automatically include the speculative algorithm and draft source. Changing the draft path selects new keys. If weights are replaced in place at the same path, change `model_id` as well.
 
 Normal non-speculative inference still registers only the `main` cache domain and retains the previous single-domain behavior.
 
 ## Disaggregated PD
 
-In disaggregated PD, Mooncake Store admission and Host-to-HBM restore run on the **Prefill** instance. The Decode instance allocates destination Device blocks before Prefill starts and only probes its Device Prefix Cache during admission; it does not mount Host aliases, fetch a prefix from Mooncake, or schedule Host-to-Device restoration. Decode still enables Store and Host cache capacity for its write-back path.
+In disaggregated PD, Global KV Store admission and Host-to-HBM restore run on the **Prefill** instance. The Decode instance allocates destination Device blocks before Prefill starts and only probes its Device Prefix Cache during admission; it does not mount Host aliases, fetch a prefix from Store, or schedule Host-to-Device restoration. Decode still enables Store and Host cache capacity for its write-back path.
 
 ```mermaid
 sequenceDiagram
@@ -143,7 +151,7 @@ sequenceDiagram
     participant PSched as PREFILL Scheduler
     participant PBlock as PREFILL BlockManager
     participant PWorker as PREFILL Workers
-    participant Store as Mooncake Store
+    participant Store as Global KV Store
     participant Host as PREFILL Host Cache
     participant PHBM as PREFILL HBM
     participant DService as DECODE Service / Scheduler
@@ -152,11 +160,11 @@ sequenceDiagram
     participant DHBM as DECODE HBM
 
     rect rgb(235, 245, 255)
-        Note over Client,PHBM: Phase 1: PREFILL admission and Mooncake restore
+        Note over Client,PHBM: Phase 1: PREFILL admission and Store restore
 
         Client->>PSched: add_request(request, decode_address)
         PSched->>PBlock: prefetch_from_storage(request)
-        PBlock->>Store: BatchIsExist
+        PBlock->>Store: Look up missing Host ranges
         PBlock->>PWorker: Read available prefix
         PWorker->>Store: Get required shards
         Store-->>Host: Fill required shards
@@ -172,7 +180,7 @@ sequenceDiagram
         DService->>DBlock: reserve_pd_receive(DECODE sequence)
         DBlock->>DHBM: Probe Device Prefix Cache only
         DBlock->>DHBM: Allocate blocks for the missing suffix
-        Note over Store,DBlock: DECODE admission does not fetch Host/Mooncake prefix or schedule H2D restore<br/>Store remains enabled for DECODE write-back
+        Note over Store,DBlock: DECODE admission does not fetch Host/Store prefix or schedule H2D restore<br/>Store remains enabled for DECODE write-back
         DBlock-->>DService: Allocation success
         DService->>DService: Collect D block IDs and remote_shared_num
         DService-->>PSched: Allocation response
@@ -219,7 +227,7 @@ sequenceDiagram
 
         PSched->>PBlock: cache_prefill_blocks after FirstGeneration succeeds
         PSched->>PBlock: Deallocate PREFILL sequence
-        Note over PBlock,Store: PREFILL then uses the common asynchronous D2H-to-Host-to-Mooncake write-back path
+        Note over PBlock,Store: PREFILL then uses the common asynchronous D2H-to-Host-to-Store write-back path
     end
 
     rect rgb(255, 245, 235)
@@ -230,11 +238,36 @@ sequenceDiagram
     end
 ```
 
-The scheduler supports both `PUSH` and `PULL` through `kv_cache_transfer_mode`. The current code no longer provides a `kv_transfer_type` option. Enable the global Mooncake Store tier on both Prefill and Decode, using disjoint `store_local_hostname` base-port ranges.
+The scheduler supports `PUSH` and `PULL` through `kv_cache_transfer_mode`. Use the same Store backend on Prefill and Decode. For Mooncake, set disjoint `kv_store_config.local_hostname` base-port ranges. For LMCache, point both roles at the same discovery endpoint.
 
 ## Deployment
 
-### Prerequisites
+### kv_store_config
+
+Omit this option to disable Global KV Store. To enable it, set `--enable_prefix_cache=true`, choose `--host_blocks_factor` greater than 1 and pass one JSON object. This replaces `--enable_kvcache_store` and the individual `--store_*` flags. In a configuration file use a nested object. A command-line object overrides the entire file object.
+
+| Field | Meaning |
+|---|---|
+| `backend` | `mooncake` (default) or `lmcache` |
+| `endpoint` | Required. Mooncake master or etcd HA entry, or LMCache HTTP discovery address in `host:port` form |
+| `protocol`, `rdma_devices` | `tcp` (default) or `rdma`, with an optional comma-separated list of Host HCAs for RDMA |
+| `local_hostname`, `metadata_server` | Mooncake client address and metadata service |
+| `max_inflight_lookups` | LMCache only. Positive per-scheduler limit on outstanding prefixes, default 128 |
+
+### LMCache
+
+Use the [standalone deployment guide](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/kv_cache/transfer/lmcache/README.md) to start the official v0.5.9 MP server and coordinator. Add these flags to xLLM.
+
+```bash
+--enable_prefix_cache=true --host_blocks_factor=4 \
+--kv_store_config='{"backend":"lmcache","endpoint":"cache:8080"}'
+```
+
+The HTTP endpoint exposes `/config`. Workers use gRPC for control, Mooncake Transfer Engine for data and the advertised shared L1 pool when local. Only the server needs access to disk. A full Host hit skips lookup. Otherwise `Lookup` prefetches the missing ranges into the server's L1 and `QueryPrefetchStatus` reports the usable length. xLLM reads the latest complete Linear checkpoint within that length. A shorter lookup result bounds reuse. A failed RPC, incomplete transfer or key mismatch after a hit prevents publication of all newly read pages.
+
+For example, Host may hold 32,768 tokens of attention KV and a Linear checkpoint at 30,720. If LMCache has all the Linear shards at 32,768, xLLM retrieves just that checkpoint. If any required shard is missing, the Host checkpoint at 30,720 remains usable.
+
+### Mooncake prerequisites
 
 - Build and install [xLLM](/en/getting_started/quick_start/).
 - Install [xLLM Service](/en/xllm_service/getting_started/) when service routing or disaggregated PD is required.
@@ -313,14 +346,10 @@ mooncake_client \
 /path/to/xllm \
   --enable_prefix_cache=true \
   --host_blocks_factor=4 \
-  --enable_kvcache_store=true \
-  --store_protocol=tcp \
-  --store_master_server_address="${MOONCAKE_HA_ENTRY}" \
-  --store_metadata_server=P2PHANDSHAKE \
-  --store_local_hostname=127.0.0.1:12345
+  --kv_store_config='{"backend":"mooncake","endpoint":"'"${MOONCAKE_HA_ENTRY}"'","metadata_server":"P2PHANDSHAKE","local_hostname":"127.0.0.1:12345"}'
 ```
 
-The `etcd://` prefix in `store_master_server_address` selects the HA leader-discovery backend. Do not add `http://` to the endpoint list after that prefix. When using a custom `cluster_id`, every Mooncake master, Store client, and xLLM process must use the same `MC_STORE_CLUSTER_ID`.
+The `etcd://` prefix in `kv_store_config.endpoint` selects the HA leader-discovery backend. Do not add `http://` to the endpoint list after that prefix. When using a custom `cluster_id`, every Mooncake master, Store client, and xLLM process must use the same `MC_STORE_CLUSTER_ID`.
 
 ### Start etcd and xLLM Service
 
@@ -348,24 +377,20 @@ xllm-service \
   --model_id=my-model-revision-v1 \
   --enable_prefix_cache=true \
   --host_blocks_factor=4 \
-  --enable_kvcache_store=true \
-  --store_protocol=tcp \
-  --store_master_server_address=127.0.0.1:50051 \
-  --store_metadata_server=P2PHANDSHAKE \
-  --store_local_hostname=127.0.0.1:12345 \
+  --kv_store_config='{"backend":"mooncake","endpoint":"127.0.0.1:50051","metadata_server":"P2PHANDSHAKE","local_hostname":"127.0.0.1:12345"}' \
   --prefetch_batch_size=8 \
   --prefetch_timeout=30000
 ```
 
-The Worker Store endpoints use the port in `store_local_hostname` plus the Worker rank. The scheduler lookup client uses the next port after those Worker ports.
+The Worker Store endpoints use the port in `kv_store_config.local_hostname` plus the Worker rank. The scheduler lookup client uses the next port after those Worker ports.
 
-For RDMA, set `--store_protocol=rdma`. Use `--store_rdma_devices=mlx5_0,mlx5_1` to select HCAs for the xLLM Store client, or leave it empty for Mooncake auto-discovery. Initialization failures remain RDMA failures and never fall back to TCP. xLLM does not read `DEVICE_NAMES`; the standalone `mooncake_client` uses its own `--device_names` option.
+For RDMA, set `"protocol":"rdma"`. Use `"rdma_devices":"mlx5_0,mlx5_1"` to select HCAs for the xLLM Store client, or leave it empty for Mooncake auto-discovery. Initialization failures remain RDMA failures and never fall back to TCP. xLLM does not read `DEVICE_NAMES`; the standalone `mooncake_client` uses its own `--device_names` option.
 
 Speculative decoding does not require a separate draft Store namespace. xLLM automatically generates a distinct `key_component` for the draft cache. If `--model_id` is omitted, xLLM uses the final component of the model path; production deployments should still provide a stable `--model_id` that identifies the model version.
 
 ### Disaggregated PD Example
 
-Use the normal [Disaggregated PD](/en/features/disagg_pd/) flags and enable Store on both roles. Use different `store_local_hostname` base ports for Prefill and Decode:
+Use the normal [Disaggregated PD](/en/features/disagg_pd/) flags and enable Store on both roles. Use different `kv_store_config.local_hostname` base ports for Prefill and Decode:
 
 ```bash
 /path/to/xllm \
@@ -374,11 +399,7 @@ Use the normal [Disaggregated PD](/en/features/disagg_pd/) flags and enable Stor
   --kv_cache_transfer_mode=PUSH \
   --enable_prefix_cache=true \
   --host_blocks_factor=4 \
-  --enable_kvcache_store=true \
-  --store_protocol=tcp \
-  --store_master_server_address=127.0.0.1:50051 \
-  --store_metadata_server=P2PHANDSHAKE \
-  --store_local_hostname=127.0.0.1:12345
+  --kv_store_config='{"backend":"mooncake","endpoint":"127.0.0.1:50051","metadata_server":"P2PHANDSHAKE","local_hostname":"127.0.0.1:12345"}'
 ```
 
 If the backend and model used by Prefill support KV split, the same command can include a parallel configuration such as:
@@ -399,11 +420,7 @@ Enable Store on Decode with a different local endpoint range:
   --kv_cache_transfer_mode=PUSH \
   --enable_prefix_cache=true \
   --host_blocks_factor=4 \
-  --enable_kvcache_store=true \
-  --store_protocol=tcp \
-  --store_master_server_address=127.0.0.1:50051 \
-  --store_metadata_server=P2PHANDSHAKE \
-  --store_local_hostname=127.0.0.1:13345
+  --kv_store_config='{"backend":"mooncake","endpoint":"127.0.0.1:50051","metadata_server":"P2PHANDSHAKE","local_hostname":"127.0.0.1:13345"}'
 ```
 
 See the [CLI Reference](/en/cli_reference/) for all `KVCacheStoreConfig` parameters.

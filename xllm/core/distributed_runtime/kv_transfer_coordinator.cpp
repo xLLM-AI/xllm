@@ -153,9 +153,14 @@ void KVTransferCoordinator::prefetch_from_storage(
       options_.prefetch_timeout_ms == 0
           ? -1
           : static_cast<int64_t>(options_.prefetch_timeout_ms);
+  // A leased prefix has already been fetched into the service's L1.
+  // Retrieve the selected pages and terminal state in one Worker batch.
+  const size_t batch_size = request->transfer_infos.front().store_prefix
+                                ? request->unit_count()
+                                : options_.prefetch_batch_size;
   auto result = std::make_shared<PrefetchResult>(workers->count,
                                                  *request,
-                                                 options_.prefetch_batch_size,
+                                                 batch_size,
                                                  timeout_ms,
                                                  std::move(stop_requested),
                                                  std::move(done));

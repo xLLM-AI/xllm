@@ -41,6 +41,9 @@ cc_library(
   DEPS
     :kv_connector
     :kv_cache_manager_options
+    :content_hash
+    :util
+    proto::xllm_proto
     :multi_dp_group_block_manager
     :kv_cache_block
     :cache_restore
