@@ -31,27 +31,17 @@ Build from a full xLLM checkout with `setuptools>=77.0.3` and `wheel` installed.
 git clone https://github.com/xLLM-AI/xllm.git
 cd xllm/xllm-service
 python setup.py bdist_wheel
+python -m pip install dist/xllm_service-*.whl
 ```
 
-To build and install directly into the current Python environment, run `python setup.py install`.
-
-### Build the executable directly
-
-For a local binary, run these commands from `xllm-service/`.
-
-```bash
-cmake -S . -B build
-cmake --build build --target xllm_master_serving --parallel 8
-```
+Alternatively, run `python setup.py install` from `xllm-service/` to build and install in one step.
 
 ## Run the service tests
 
-From `xllm-service/`, configure a Ninja build with tests enabled. The `tests/all` target builds the service's test binaries.
+From `xllm-service/`, run the following command to build and run the service unit tests. Use `-R` to filter test names by regular expression.
 
 ```bash
-cmake -S . -B build-tests -G Ninja -DBUILD_TESTING=ON
-cmake --build build-tests --target tests/all --parallel 8
-ctest --test-dir build-tests/tests --output-on-failure
+python setup.py test
 ```
 
 ## Start etcd
@@ -69,7 +59,7 @@ Run the following in a separate terminal. The loopback addresses below describe 
 
 ## Start service
 
-The gateway hostname must resolve to a non-loopback IPv4 address reachable from the engine. After installing the wheel, run `xllm-service` to start both HTTP and RPC. For a direct CMake build, run the same command from `xllm-service/` with `./build/xllm_service/xllm_master_serving` in place of `xllm-service`.
+The gateway hostname must resolve to a non-loopback IPv4 address reachable from the engine. After installing the wheel, run `xllm-service` to start both HTTP and RPC.
 
 ```bash
 xllm-service \

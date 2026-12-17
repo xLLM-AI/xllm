@@ -7,7 +7,7 @@ if(ENABLE_CPPCHECK)
 
   if(CPPCHECK)
     set(CMAKE_CXX_CPPCHECK ${CPPCHECK} 
-      --suppressions-list=${CMAKE_CURRENT_SOURCE_DIR}/.cppcheck-suppress 
+      --suppressions-list=${SERVICE_ROOT}/.cppcheck-suppress
       --enable=all 
       --inconclusive 
       --inline-suppr)

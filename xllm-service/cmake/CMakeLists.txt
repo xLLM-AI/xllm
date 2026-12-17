@@ -1,68 +1,21 @@
+# Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
 cmake_minimum_required(VERSION 3.27)
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
-
-enable_testing()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(USE_CXX11_ABI "Use the new C++-11 ABI, which is not backwards compatible." ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_COLOR_DIAGNOSTICS ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_MESSAGE_LOG_LEVEL STATUS)
 set(CMAKE_VERBOSE_MAKEFILE ON)
 
-set(CHECK_TORCH_ABI_SCRIPT
-"
-import torch
-print(0 if not torch.compiled_with_cxx11_abi() else 1)
-"
-)
-
-execute_process(
-    COMMAND python -c "${CHECK_TORCH_ABI_SCRIPT}"
-    OUTPUT_VARIABLE TORCH_CXX11_ABI_VALUE
-    OUTPUT_STRIP_TRAILING_WHITESPACE 
-    RESULT_VARIABLE TORCH_ABI_CHECK_RESULT
-)
-
-if(NOT TORCH_ABI_CHECK_RESULT EQUAL 0)
-    message(WARNING "Failed to detect PyTorch CXX11 ABI! "
-            "Reason: ${TORCH_ABI_CHECK_RESULT}\n"
-            "Fallback to _GLIBCXX_USE_CXX11_ABI=1 (default)")
-    set(TORCH_CXX11_ABI_VALUE 1)
-else()
-    message(STATUS "Detected PyTorch CXX11 ABI: ${TORCH_CXX11_ABI_VALUE} "
-            "(0=OFF, 1=ON)")
+if(NOT DEFINED USE_CXX11_ABI OR NOT TORCH_HEADER_INCLUDE_DIRS)
+  message(FATAL_ERROR "Run python setup.py bdist_wheel or python setup.py test from xllm-service/.")
 endif()
-
-if(TORCH_CXX11_ABI_VALUE EQUAL 0)
-    set(USE_CXX11_ABI OFF)
-    add_compile_definitions(_GLIBCXX_USE_CXX11_ABI=0)
-else()
-    set(USE_CXX11_ABI ON)
-    add_compile_definitions(_GLIBCXX_USE_CXX11_ABI=1)
-endif()
-
-# Set default build type
-if(NOT CMAKE_BUILD_TYPE)
-  message(STATUS "Build type not set - defaulting to Release")
-  set(CMAKE_BUILD_TYPE "Release" 
-      CACHE STRING "Choose the type of build from: Debug Release RelWithDebInfo MinSizeRel Coverage." 
-      FORCE
-  )
-endif()
-
-# Convert the bool variable to integer.
-if(USE_CXX11_ABI)
-  set(USE_CXX11_ABI 1)
-  message(STATUS "Using the C++-11 ABI.")
-else()
-  set(USE_CXX11_ABI 0)
-  message(STATUS "Using the pre C++-11 ABI.")
-endif()
+add_compile_definitions(_GLIBCXX_USE_CXX11_ABI=${USE_CXX11_ABI})
 
 if (DEFINED ENV{VCPKG_DEFAULT_BINARY_CACHE})
   file(MAKE_DIRECTORY $ENV{VCPKG_DEFAULT_BINARY_CACHE})
@@ -73,7 +26,8 @@ if (DEFINED ENV{DEPENDENCES_ROOT})
   message(STATUS "Using DEPENDENCES_ROOT: $ENV{DEPENDENCES_ROOT}")
 endif()
 
-get_filename_component(XLLM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+get_filename_component(SERVICE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+get_filename_component(XLLM_ROOT "${SERVICE_ROOT}/.." ABSOLUTE)
 set(VCPKG_MANIFEST_DIR "${XLLM_ROOT}")
 set(VCPKG_MANIFEST_NO_DEFAULT_FEATURES ON)
 list(APPEND VCPKG_MANIFEST_FEATURES service)
@@ -82,7 +36,7 @@ include("${XLLM_ROOT}/cmake/vcpkg.cmake")
 
 project("xllm_service" LANGUAGES C CXX)
 
-list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake ${XLLM_ROOT}/cmake)
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}" "${XLLM_ROOT}/cmake")
 enable_language(Rust)
 find_package(Rust REQUIRED)
 
@@ -107,7 +61,6 @@ find_package(unofficial-brpc CONFIG REQUIRED)
 find_package(SentencePiece REQUIRED)
 find_package(gRPC CONFIG REQUIRED)
 find_package(etcd-cpp-api CONFIG REQUIRED HINTS "/opt/xllm/etcd")
-find_package(GTest CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(xxHash 0.8.3 EXACT CONFIG REQUIRED)
 find_package(ZeroMQ CONFIG REQUIRED)
@@ -123,10 +76,16 @@ endif()
 message(STATUS "CMAKE_CXX_FLAGS: ${CMAKE_CXX_FLAGS}")
 message(STATUS "CMAKE_CXX_FLAGS_DEBUG: ${CMAKE_CXX_FLAGS_DEBUG}")
 
-list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR})
-list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/xllm_service)
-list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/xllm_service/include)
+list(APPEND COMMON_INCLUDE_DIRS
+  "${SERVICE_ROOT}"
+  "${SERVICE_ROOT}/xllm_service"
+  "${SERVICE_ROOT}/xllm_service/include"
+)
 
-# add subdirectories
-add_subdirectory(xllm_service)
-add_subdirectory(tests)
+add_subdirectory("${SERVICE_ROOT}/xllm_service" xllm_service)
+if(BUILD_TESTING)
+  enable_testing()
+  find_package(GTest CONFIG REQUIRED)
+  add_custom_target(service_tests)
+  add_subdirectory("${SERVICE_ROOT}/tests" tests)
+endif()

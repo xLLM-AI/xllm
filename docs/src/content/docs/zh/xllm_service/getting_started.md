@@ -31,27 +31,17 @@ python -m pip install /path/to/xllm_service-*.whl
 git clone https://github.com/xLLM-AI/xllm.git
 cd xllm/xllm-service
 python setup.py bdist_wheel
+python -m pip install dist/xllm_service-*.whl
 ```
 
-要直接构建并安装到当前 Python 环境，运行 `python setup.py install`。
-
-### 直接编译可执行文件
-
-如果只需要本地二进制文件，可以在 `xllm-service/` 下运行以下命令。
-
-```bash
-cmake -S . -B build
-cmake --build build --target xllm_master_serving --parallel 8
-```
+也可以在 `xllm-service/` 下运行 `python setup.py install`，一步完成构建和安装。
 
 ## 运行 service 测试
 
-在 `xllm-service/` 下使用 Ninja 配置独立的测试构建目录。`tests/all` 目标构建 service 自身的测试程序。
+在 `xllm-service/` 下运行以下命令，编译并执行 service 单元测试。使用 `-R` 按测试名称的正则表达式筛选用例。
 
 ```bash
-cmake -S . -B build-tests -G Ninja -DBUILD_TESTING=ON
-cmake --build build-tests --target tests/all --parallel 8
-ctest --test-dir build-tests/tests --output-on-failure
+python setup.py test
 ```
 
 ## 启动 etcd
@@ -69,7 +59,7 @@ ctest --test-dir build-tests/tests --output-on-failure
 
 ## 启动 service
 
-确保网关主机名可解析到引擎能够访问的非回环 IPv4 地址。安装 wheel 后，使用 `xllm-service` 启动 HTTP 和 RPC 服务。直接用 CMake 编译时，在 `xllm-service/` 目录将下方命令中的 `xllm-service` 替换为 `./build/xllm_service/xllm_master_serving`。
+确保网关主机名可解析到引擎能够访问的非回环 IPv4 地址。安装 wheel 后，使用 `xllm-service` 启动 HTTP 和 RPC 服务。
 
 ```bash
 xllm-service \

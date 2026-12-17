@@ -73,14 +73,7 @@ python setup.py bdist_wheel
 python -m pip install dist/xllm_service-*.whl
 ```
 
-The installed `xllm-service` command takes the same arguments as `xllm_master_serving`. You can also build the executable directly with CMake.
-
-```bash
-cmake -S . -B build
-cmake --build build --target xllm_master_serving --parallel 8
-```
-
-For deployment and configuration, see the [xLLM Service guide](https://docs.xllm-ai.com/en/xllm_service/getting_started/).
+Run `xllm-service` to start the installed gateway. For deployment and configuration, see the [xLLM Service guide](https://docs.xllm-ai.com/en/xllm_service/getting_started/).
 
 ---
 

@@ -68,19 +68,6 @@ cc_library (
 
 # Torch is header-only here: xllm::Message pulls in <torch/torch.h>, but the native
 # templates use no torch symbols, so we add include paths without linking libtorch.
-set(TORCH_HEADER_INCLUDE_DIRS "" CACHE STRING "Torch header include dirs")
-if(NOT TORCH_HEADER_INCLUDE_DIRS)
-  execute_process(
-    COMMAND python -c "import torch,os;p=os.path.dirname(torch.__file__);print(os.path.join(p,'include'));print(os.path.join(p,'include','torch','csrc','api','include'))"
-    OUTPUT_VARIABLE _torch_include_out
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    RESULT_VARIABLE _torch_include_res)
-  if(NOT _torch_include_res EQUAL 0)
-    message(FATAL_ERROR "Failed to locate torch include dirs for native chat templates")
-  endif()
-  string(REPLACE "\n" ";" TORCH_HEADER_INCLUDE_DIRS "${_torch_include_out}")
-endif()
-
 cc_library (
   NAME
     chat_template_factory

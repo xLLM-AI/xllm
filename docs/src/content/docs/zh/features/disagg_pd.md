@@ -20,7 +20,7 @@ xLLM PD分离功能主要通过以下三个模块实现：
 
 ### 启动 etcd 和网关
 
-按[快速开始](/zh/getting_started/quick_start/)编译 Ascend 引擎，并将宿主机的 `/etc/hccn.conf` 映射到引擎容器，供设备通信使用。按 [service 编译与运行](/zh/xllm_service/getting_started/)编译网关，先启动 etcd，再启动网关，将网关的 `tokenizer_path` 指向 Qwen3.8-27B 权重目录。保持这两个进程运行。
+按[快速开始](/zh/getting_started/quick_start/)编译 Ascend 引擎，并将宿主机的 `/etc/hccn.conf` 映射到引擎容器，供设备通信使用。按 [service 编译与运行](/zh/xllm_service/getting_started/)安装网关 wheel，先启动 etcd，再启动网关，将网关的 `tokenizer_path` 指向 Qwen3.8-27B 权重目录。保持这两个进程运行。
 
 本例的 etcd 地址为 `127.0.0.1:2379`，namespace 为 `demo`，网关 HTTP 和 RPC 端口分别为 `8888`、`8889`。所有进程共享同一主机网络。多机部署时请使用彼此可达的地址。网关使用主机名解析出的非回环 IPv4 地址和 RPC 端口注册，Decode 需要能访问这个地址。
 

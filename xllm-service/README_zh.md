@@ -65,14 +65,7 @@ python setup.py bdist_wheel
 python -m pip install dist/xllm_service-*.whl
 ```
 
-安装后即可使用 `xllm-service` 命令，参数与 `xllm_master_serving` 一致。也可以直接用 CMake 编译。
-
-```bash
-cmake -S . -B build
-cmake --build build --target xllm_master_serving --parallel 8
-```
-
-部署和配置请参阅 [xLLM Service 中文指南](https://docs.xllm-ai.com/zh/xllm_service/getting_started/)。
+安装后使用 `xllm-service` 启动网关。部署和配置请参阅 [xLLM Service 中文指南](https://docs.xllm-ai.com/zh/xllm_service/getting_started/)。
 
 ---
 
