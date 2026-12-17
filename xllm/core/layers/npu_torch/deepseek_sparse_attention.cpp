@@ -26,6 +26,7 @@ limitations under the License.
 #include <vector>
 
 #include "common/flash_comm1_context.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "kernels/ops_api.h"
 #include "layers/npu_torch/deepseek_v4_cp_context.h"
 #include "util/utils.h"
@@ -452,7 +453,7 @@ void build_deepseek_v4_sparse_metadata(DSAMetadata& dsa,
             dsa.block_tables.front().front(),
             dsa.max_seq_len,
             tp_num_heads,
-            /*page_size=*/args.sliding_window(),
+            /*page_size=*/KVCacheConfig::get_instance().block_size(),
             *max_swa_kv_len);
     return;
   }

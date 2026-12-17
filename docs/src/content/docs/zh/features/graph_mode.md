@@ -19,6 +19,13 @@ xLLM 支持 Graph Mode，通过预捕获计算图并在后续执行中重放，�
 ### Piecewise Graph
   - 当部分算子不支持 graph 导致整图无法捕获（break graph）时，对 break 之后的各段（piece）分别捕获 graph。这样在无法整图捕获的情况下，仍能尽可能获得 graph mode 的收益，常用于 prefill、chunked_prefill 等场景。
 
+### Decode 双缓冲
+  - `enable_graph_double_buffer` 原本只作用于 libtorch 路径，现在 Python decode 路径也持有两套图实例和静态输入。
+    worker 的准备线程在当前步 replay 期间，把下一步的输入写进另一套，并提前更新下一步要用的每层注意力 Host 参数，
+    下一步直接 replay。准备线程来自 `enable_schedule_overlap`，Python 路径要同时开启这个开关。只覆盖 DP 1、
+    未开 KV capacity 图的普通 decode 步，其余步骤仍在执行时现场准备，draft worker 只用一套。代价是图实例和
+    静态输入翻倍，decode 上限 32 时约 450 MB。
+
 ### 多模态编码器图
   - `enable_graph` 捕获的是 decode 阶段，视觉编码器仍然逐算子由 Host 下发。开启
     `enable_graph_mm_encoder` 后，Python Qwen3-VL 按 **一次 encode 调用的 shape**
@@ -46,6 +53,7 @@ xLLM 支持 Graph Mode，通过预捕获计算图并在后续执行中重放，�
 - `enable_prefill_piecewise_graph`：开启 prefill 阶段的 Piecewise Graph
 - `enable_graph_mode_decode_no_padding`：decode 阶段按实际 `num_tokens` 建图，而不是按 padding 后的 shape 建图
 - `max_tokens_for_graph_mode`：限制 Graph Mode 覆盖的最大 token 数；`0` 表示不限制
+- `enable_graph_double_buffer`：提前准备下一个 decode 步的图实例，默认开启
 
 如果希望同时开启 decode Graph 和 prefill Piecewise Graph，示例如下：
 

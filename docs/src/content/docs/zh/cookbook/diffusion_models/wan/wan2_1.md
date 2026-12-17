@@ -37,17 +37,31 @@ xllm serve \
   --max_body_size=2147483648 --logtostderr=true
 ```
 
-设置 `--model_impl=libtorch` 可使用 libtorch 组图。Python 组图使用 dense eager
-执行。TP 切分注意力和 FFN 权重，SP 切分
-视频 token；`TP * SP` 必须整除 40 个注意力头，TP 必须整除 FFN 宽度。
+设置 `--model_impl=libtorch` 可使用 libtorch 组图。Python 组图使用 eager
+执行模式。TP 切分注意力和 FFN 权重，SP 切分视频 token。`TP * SP` 必须整除
+40 个注意力头，TP 必须整除 FFN 宽度。
 CFG、DP 和文本编码器 TP 均设为 1。
 
-### VAE 空间并行解码
+### VAE 空间并行编解码
 
-默认使用 `--vae_size=1`，由主卡解码。将上例中的参数改成 `--vae_size=4`
-即可让四张卡共同解码。VAE 组复用现有设备，组大小须整除总卡数。
-VAE 编码仍在各卡上以 FP32 处理完整图像。解码器完成全图注意力后按高度分片，
-卷积前交换相邻边界行，最后由主卡输出视频。latent 高度无需被组大小整除。
+Python 组图默认使用 `--vae_size=1`，各卡分别编码完整的输入图像，由主卡解码视频。
+将上方四卡示例中的参数改为 `--vae_size=4`，即可沿高度方向分片，在四张卡上
+并行执行 FP32 编码和解码。请按[请求约定](#请求约定)在 `input.media_sources`
+中传入一张完整图像，服务端会完成预处理和分片。
+
+VAE 组大小必须整除总卡数，且不能超过潜空间高度（`height / 8`）。各卡分到的
+行数可以不同。启用空间并行时，`vae/config.json` 中的 `attn_scales` 必须为
+空列表 `[]`，且不能同时启用 Diffusers 的 VAE tiling。
+
+在 Ascend 上生成 720P 视频时，可使用 `--tp_size=1 --sp_size=4 --cfg_size=1 --vae_size=4`。
+为减少 HCCL 缓冲区占用和多次请求产生的显存碎片，可在启动服务前将上例中的
+`export HCCL_BUFFSIZE=256` 替换为以下两行。实际显存需求还取决于视频帧数、
+注意力后端和 Cache-DiT 配置。
+
+```bash
+export HCCL_BUFFSIZE=64
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+```
 
 ## Laser Attention
 
@@ -62,24 +76,49 @@ Laser 用于有效长度至少为 2,048 的视频 self-attention，MindIE-SD 会
 `npu_fusion_attention`。SP padding 在 attention 前移除，计算后恢复；后端负责
 算子内部的维度对齐及数值范围处理，无需手动 padding 或缩放。
 
-该选项仍使用 dense、非因果注意力，可与下文的 Cache-DiT 组合使用。
-保持 `--dit_sparse_attention_enabled=false`、`--enable_graph=false` 和
-`--enable_rolling_load=false`。使用标准 Python launcher 或离线 API 启动时，
-SDK 会在 NPU 初始化前导入；自行初始化 NPU 的应用需要先 `import mindiesd`。
+Laser 可与下文的 Cache-DiT 组合使用。保持 `--enable_graph=false` 和
+`--enable_rolling_load=false`。xLLM 会在 NPU 初始化前配置 MindIE-SD
+算子路径。自行初始化 NPU 的应用需要先执行 `import mindiesd`。
+
+## MindIE-SD RainFusion
+
+在 Ascend 910B2 上使用 Python Wan2.1 I2V 时，请安装提供
+`mindiesd.sparse_attention` 且支持 `rf_v3` 的 MindIE-SD 版本。
+将上方 `xllm serve` 命令中包含两个注意力开关的那一行替换为以下三行，
+保留最后一行末尾的 `\`，以便接续 `--master_node_addr`。
+
+```bash
+  --dit_laser_attention_enabled=true --dit_sparse_attention_enabled=true \
+  --dit_sparse_attention_version=sparse_attention \
+  --dit_sparse_attention_sparse_start_step=12 --dit_sparse_attention_sparsity=0.8 \
+```
+
+此配置在前 12 个去噪步骤使用 Laser，从第 13 步起对符合条件的 BF16 视频
+自注意力使用 RainFusion v3。起始步索引从 0 开始，Cache-DiT 命中的步骤也计入。
+`sparse_attention` 对应 `rf_v3`，默认值 `rain_fusion` 对应 `rf_v2`。
+保持 `--dit_sparse_attention_pool_size=128` 和
+`--dit_sparse_attention_mask_refresh_steps=1`。
+
+目标稀疏率的取值范围为 `[0, 1)`。当稀疏率为 0、有效视频 token 少于 4,096 个，
+或空间 patch 网格的高度或宽度小于 8 时，视频自注意力使用稠密注意力。
+文本和图像交叉注意力始终使用稠密注意力。请求格式见下文，服务端负责图像预处理和
+视频 token 排序。
 
 ## 请求约定
 
-`POST /v1/video/generation` 使用现有视频生成协议：
+`POST /v1/video/generation` 使用现有视频生成协议。
 
-- `input.prompt`、可选的 `input.negative_prompt`：在服务内编码文本。
-- `input.media_sources`：恰好一个 `name="image"`、`modality="image"` 的
-  Base64 或 binary 图像来源。
-- 可选的 `input.prompt_embed` 和 `input.negative_prompt_embed`：UMT5
-  浮点 `[512, 4096]` 特征，包含补零后的 512 个 token；服务端添加 batch 维度。
-- 推荐设置 `num_frames=81`、`fps=16`、`num_inference_steps=50`、
-  `guidance_scale=5.0`、`max_sequence_length=512`、`num_videos_per_prompt=1`、
-  `seed=42`。720P 使用 `size="1280*720"`、`flow_shift=5.0`，480P 使用
-  `size="832*480"`、`flow_shift=3.0`。
+- 将 `model` 设为服务端的 `--model_id`（上例为 `wan21-i2v`）。服务端编码
+  `input.prompt` 和可选的 `input.negative_prompt`。
+- `input.media_sources` 必须包含且仅包含一个 Base64 或 binary 图像来源，
+  设置 `name="image"` 和 `modality="image"`。
+- 可选的 `input.prompt_embed` 和 `input.negative_prompt_embed` 接受形状为
+  `[512, 4096]` 的 UMT5 浮点特征，文本 token 补零至 512 个。服务端添加 batch 维度。
+- 设置 `parameters.max_sequence_length=512` 和 `parameters.num_videos_per_prompt=1`。
+  `num_frames`、`num_inference_steps` 和 `flow_shift` 必须为正数，`guidance_scale`
+  必须为有限值。建议使用 `num_frames=81`、`fps=16`、`num_inference_steps=50`、
+  `guidance_scale=5.0` 和 `seed=42`。720P 使用 `size="1280*720"`、`flow_shift=5.0`，
+  480P 使用 `size="832*480"`、`flow_shift=3.0`。
 
 宽高必须为正的 16 的倍数，帧数按 `floor(num_frames / 4) * 4 + 1`
 对齐。`flow_shift` 使用请求值，未指定时遵循 xLLM 的默认值 1.0。

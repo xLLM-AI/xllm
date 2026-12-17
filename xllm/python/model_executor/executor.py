@@ -68,10 +68,11 @@ def _create_attention_backend(
             f"DeepSeek-V4.1 runs on NPU only; no attention backend available for device type '{device.type}'"
         )
     if is_npu and is_deepseek_v4_model(model_type):
+        n_layers = int(config.get("n_layers", config.get("num_hidden_layers", 0)))
+        ratios = list(config.get("compress_ratios", []))
         dsa_kwargs: dict[str, Any] = dict(
-            compress_ratios=list(config.get("compress_ratios", [])),
             sliding_window=first_attention.sliding_window,
-            n_layers=int(config.get("n_layers", config.get("num_hidden_layers", 0))),
+            n_layers=n_layers,
             num_heads=first_attention.num_heads,
             index_topk=int(config.get("index_topk", 512)),
             index_n_heads=int(config.get("index_n_heads", 32 if is_v41 else 64)),
@@ -87,6 +88,7 @@ def _create_attention_backend(
             kv_sources = list(config.get("kv_source_layer_ids", []))
             return Csa2AttentionBackend(
                 **dsa_kwargs,
+                compress_ratios=ratios,
                 kv_source_layer_ids=kv_sources,
                 index_source_layer_ids=list(config.get("index_source_layer_ids", [])),
                 candidate_source_layer_id=int(config.get("candidate_source_layer_id", -1)),
@@ -103,6 +105,9 @@ def _create_attention_backend(
 
         return DsaAttentionBackend(
             **dsa_kwargs,
+            compress_ratios=ratios[:n_layers],
+            block_size=int(config.get("block_size", 128)),
+            history_ratios=config.get("cache_history_ratios"),
             max_swa_kv_len=config.get("max_swa_kv_len"),
         )
     if is_npu:
@@ -224,7 +229,6 @@ def _create_attention_backend(
             device=device,
             dtype=dtype,
             causal=first_attention.causal,
-            kv_cache_storage_head_dim=int(config.get("kv_cache_storage_head_dim", 0)),
         )
     raise NotImplementedError(f"No attention backend available for device type '{device.type}'")
 

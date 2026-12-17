@@ -104,6 +104,8 @@ xllm serve "$MODEL_PATH" \
 
 上面的命令没动 `acl_graph_decode_batch_size_limit`，所以 decode batch 超过 16 的部分走 eager，按实际会到的批量调大它。完整参数见 [CLI 参数说明](/zh/cli_reference/)。
 
+多卡时 `XLLM_HCCL_TP_AIV=1` 让张量并行组的通信走 HCCL 的 AIV 展开，native 和 Python 两条路径都读这个环境变量，单卡不生效。
+
 ## 6.验证
 
 ```bash

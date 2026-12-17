@@ -27,9 +27,10 @@ from transformers import (
 )
 
 from xllm.python.dit import ComponentLoad
-from xllm.python.dit.models.transformers.wan_i2v import load_transformer
+from xllm.python.dit.models.transformers.wan_i2v import WanRainFusionConfig, load_transformer
 from xllm.python.dit.models.vaes.wan_vae import WanVAEParallel, load_vae
 from xllm.python.dit.parallel import (
+    AsyncExchange,
     SequenceParallel,
     StateDictShard,
     TensorParallel,
@@ -55,10 +56,11 @@ class WanI2VPipeline:
         sp_exchange: Callable[[torch.Tensor, bool], torch.Tensor],
         vae_gather: Callable[[torch.Tensor], torch.Tensor],
         *,
+        sp_exchange_async: AsyncExchange | None = None,
         laser_attention_enabled: bool = False,
+        rainfusion: Mapping[str, Any] | None = None,
         w8a8_enabled: bool = False,
         component_quantization: Mapping[str, tuple[str, Mapping[str, str]]] | None = None,
-        sp_exchange_async: Callable[[torch.Tensor, bool], Callable[[], torch.Tensor]] | None = None,
     ) -> None:
         quant_method, descriptions = (component_quantization or {}).get("transformer", ("", {}))
         self._serialized_w8a8_tensors = w8a8_tensor_names(quant_method, descriptions, "Wan2.1 I2V")
@@ -73,6 +75,7 @@ class WanI2VPipeline:
         self._participates_in_decode = sp_rank * tp_size + tp_rank < vae_size
         self._vae_parallel = WanVAEParallel(vae_rank, vae_size, vae_gather) if vae_size > 1 else None
         self._laser_attention_enabled = laser_attention_enabled
+        self._rainfusion = WanRainFusionConfig.from_options(**rainfusion) if rainfusion is not None else None
         self._components: dict[str, Any] = {}
         self._cache_reduce_mean: Callable[[torch.Tensor], torch.Tensor] | None = None
         self._cache_runtimes: dict[str, Any] = {}
@@ -101,6 +104,7 @@ class WanI2VPipeline:
                 self._tp,
                 self._sp,
                 laser_attention_enabled=self._laser_attention_enabled,
+                rainfusion=self._rainfusion,
                 w8a8_enabled=self._w8a8_enabled,
                 serialized_w8a8_tensors=self._serialized_w8a8_tensors,
             )
@@ -190,11 +194,12 @@ class WanI2VPipeline:
         transformer_dtype = pipeline.transformer.dtype
         condition = condition.to(transformer_dtype)
         self._begin_cache_request(generation, len(scheduler.timesteps), do_cfg)
-        for timestep in scheduler.timesteps:
+        for step_idx, timestep in enumerate(scheduler.timesteps):
             model_input = torch.cat((latents.to(transformer_dtype), condition), dim=1)
             noise = pipeline.transformer(
                 hidden_states=model_input,
                 timestep=timestep.expand(1),
+                step_idx=step_idx,
                 encoder_hidden_states=prompt_embed,
                 encoder_hidden_states_image=image_embed,
                 return_dict=False,

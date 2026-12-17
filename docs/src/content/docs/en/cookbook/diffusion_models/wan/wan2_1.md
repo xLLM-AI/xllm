@@ -40,20 +40,34 @@ xllm serve \
 ```
 
 Set `--model_impl=libtorch` to use the libtorch pipeline. The Python pipeline
-uses dense eager execution. TP shards attention
+uses eager execution. TP shards attention
 and FFN weights; SP shards video tokens. `TP * SP` must divide the 40
 attention heads, and TP must divide the FFN width. Set CFG, DP, and text
 encoder TP to 1.
 
-### Spatially parallel VAE decoding
+### Spatially parallel VAE encoding and decoding
 
-By default, the driver decodes the video with `--vae_size=1`. Set
-`--vae_size=4` in the example above to decode on all four devices. The VAE
-group reuses the existing devices and its size must divide the world size.
-Each rank still encodes the full image in FP32. After global attention, the
-decoder splits the image along the height axis and exchanges neighboring rows
-before spatial convolutions. The driver returns the assembled video. The
-latent height does not need to be divisible by the group size.
+In the Python pipeline, `--vae_size=1` (default) encodes the full input on
+each rank and decodes on the driver. Set `--vae_size=4` in the four-device
+example above to split FP32 encoding and decoding along the height axis.
+Send one complete image in `input.media_sources` as described under
+[Request contract](#request-contract). The server preprocesses and splits it.
+
+The VAE group size must divide the world size and cannot exceed the latent
+height (`height / 8`). The latent height may be unevenly divided across
+ranks. Spatial parallelism requires `attn_scales=[]` in `vae/config.json`
+and is incompatible with Diffusers VAE tiling.
+
+For 720P on Ascend, you can use `--tp_size=1 --sp_size=4 --cfg_size=1 --vae_size=4`.
+To reduce HCCL buffer usage and allocator fragmentation across requests,
+replace the `HCCL_BUFFSIZE` export above with these two lines before starting
+the server. Memory requirements also depend on the frame count, attention
+backend, and Cache-DiT settings.
+
+```bash
+export HCCL_BUFFSIZE=64
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+```
 
 ## Laser Attention
 
@@ -71,25 +85,51 @@ and CLIP image cross-attention, and short sequences, continue to use
 and restored afterward. The backend handles internal alignment and input-range
 scaling, so no manual padding or scaling is required.
 
-This remains dense, non-causal attention and can be combined with Cache-DiT
-below. Keep `--dit_sparse_attention_enabled=false`, `--enable_graph=false`,
-and `--enable_rolling_load=false`. The standard Python launcher and offline
-API import the SDK before NPU initialization. Applications that initialize
-the NPU themselves must `import mindiesd` first.
+Laser can be combined with Cache-DiT below. Keep `--enable_graph=false`
+and `--enable_rolling_load=false`. xLLM configures the MindIE-SD operator
+paths before NPU initialization. Applications that initialize the NPU
+themselves must `import mindiesd` first.
+
+## MindIE-SD RainFusion
+
+For Python Wan2.1 I2V on Ascend 910B2, install a MindIE-SD package that
+provides `mindiesd.sparse_attention` with `rf_v3` support. In the `xllm serve`
+command above, replace the line containing both attention flags with the
+following lines. Keep the trailing `\` before `--master_node_addr`.
+
+```bash
+  --dit_laser_attention_enabled=true --dit_sparse_attention_enabled=true \
+  --dit_sparse_attention_version=sparse_attention \
+  --dit_sparse_attention_sparse_start_step=12 --dit_sparse_attention_sparsity=0.8 \
+```
+
+This configuration uses Laser for the first 12 denoising steps and RainFusion
+v3 for eligible BF16 video self-attention from step 13. The start index is
+zero-based and counts Cache-DiT hits. `sparse_attention` selects `rf_v3` and
+`rain_fusion` (the default) selects `rf_v2`. Keep `--dit_sparse_attention_pool_size=128`
+and `--dit_sparse_attention_mask_refresh_steps=1`.
+
+The target sparsity must be in `[0, 1)`. Video self-attention stays dense at
+zero sparsity, below 4,096 live tokens, or when either spatial patch grid
+dimension is below 8. Text and image cross-attention stay dense. Use the
+same request format below. The server handles image preprocessing and token ordering.
 
 ## Request contract
 
 `POST /v1/video/generation` uses the existing video generation protocol:
 
-- `input.prompt` and optional `input.negative_prompt` are encoded in the server.
+- Set `model` to the server's `--model_id` (`wan21-i2v` above). The server
+  encodes `input.prompt` and optional `input.negative_prompt`.
 - `input.media_sources` contains exactly one Base64 or binary image source
   with `name="image"` and `modality="image"`.
 - Optional `input.prompt_embed` and `input.negative_prompt_embed` accept
   floating point UMT5 features of shape `[512, 4096]`, including zero-padded
   text tokens. The server adds the batch dimension.
-- Suggested parameters are `num_frames=81`, `fps=16`, `num_inference_steps=50`,
-  `guidance_scale=5.0`, `max_sequence_length=512`, `num_videos_per_prompt=1`,
-  and `seed=42`. For 720P, use `size="1280*720"` and `flow_shift=5.0`. For
+- Set `parameters.max_sequence_length=512` and `parameters.num_videos_per_prompt=1`.
+  Use positive values for `num_frames`, `num_inference_steps` and `flow_shift`,
+  and a finite `guidance_scale`. Suggested values are `num_frames=81`, `fps=16`,
+  `num_inference_steps=50`, `guidance_scale=5.0` and `seed=42`.
+  For 720P, use `size="1280*720"` and `flow_shift=5.0`. For
   480P, use `size="832*480"` and `flow_shift=3.0`.
 
 Height and width must be positive multiples of 16. Frames are aligned to

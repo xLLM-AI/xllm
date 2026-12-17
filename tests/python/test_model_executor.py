@@ -180,19 +180,31 @@ def test_record_layer_event_propagates_record_failure() -> None:
 class TestCreateAttentionBackend:
     """Test platform dispatch without executing device-specific backends."""
 
+    @pytest.mark.parametrize(
+        ("model_type", "n_layers", "history_ratios"),
+        [
+            ("deepseek_v4", 2, [128]),
+            ("deepseek_v4_mtp", 1, [4, 128]),
+            ("deepseek_v4_mtp", 1, [128]),
+        ],
+    )
     @patch(
         "xllm.python.model_executor.executor.current_platform.is_npu",
         return_value=True,
     )
-    def test_deepseek_v4_creates_dsa_backend(self, _mock_is_npu: MagicMock) -> None:
+    def test_deepseek_v4_creates_dsa_backend(
+        self, _mock_is_npu: MagicMock, model_type: str, n_layers: int, history_ratios: list[int]
+    ) -> None:
         attn = _make_attention_layer(head_dim=512)
         device = torch.device("cpu")
         module = types.ModuleType("xllm.python.attention.dsa_attention")
         module.DsaAttentionBackend = StubAttentionBackend
         config = {
-            "model_type": "deepseek_v4",
-            "compress_ratios": [1, 4, 128],
-            "num_hidden_layers": 3,
+            "model_type": model_type,
+            "compress_ratios": [128, 128, 4],
+            "num_hidden_layers": n_layers,
+            "cache_history_ratios": history_ratios,
+            "block_size": 128,
             "sliding_window": 128,
             "index_topk": 512,
             "index_n_heads": 64,
@@ -204,8 +216,10 @@ class TestCreateAttentionBackend:
 
         assert isinstance(backend, StubAttentionBackend)
         assert backend.init_kwargs["device"] is device
-        assert backend.init_kwargs["n_layers"] == 3
-        assert backend.init_kwargs["compress_ratios"] == [1, 4, 128]
+        assert backend.init_kwargs["n_layers"] == n_layers
+        assert backend.init_kwargs["compress_ratios"] == [128] * n_layers
+        assert backend.init_kwargs["history_ratios"] == history_ratios
+        assert backend.init_kwargs["block_size"] == 128
 
     @patch(
         "xllm.python.model_executor.executor.current_platform.is_npu",
@@ -425,6 +439,83 @@ class TestCreateAttentionBackend:
         with patch.dict(sys.modules, {module.__name__: module}):
             backend = _create_attention_backend(attn, torch.device("cuda"), torch.float16, {}, {})
         assert isinstance(backend, StubAttentionBackend)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_flashinfer_rejects_mismatched_cache_heads() -> None:
+    pytest.importorskip("flashinfer")
+    from xllm.python.attention.flashinfer import FlashInferBackend
+
+    device = torch.device("cuda")
+    backend = FlashInferBackend(4, 4, 128, 128**-0.5, sliding_window=16, device=device, dtype=torch.bfloat16)
+    cache = torch.empty(2, 16, 4, 128, device=device, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="KV cache head shape"):
+        backend.bind_kv_caches([LayerCache(cache[:, :, :2], cache)])
+    with pytest.raises(ValueError, match="KV cache head shape"):
+        backend.bind_kv_caches([LayerCache(cache, cache[..., :64])])
+
+
+@pytest.mark.parametrize("window", [16, 2048])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_window_boundary_excludes_an_attention_sink(window: int) -> None:
+    """A dominant first key makes an off-by-one window observable exactly."""
+    pytest.importorskip("flashinfer")
+    from xllm.python.attention.flashinfer import FlashInferBackend
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    max_length = window + 4
+    block_size = 16
+    num_blocks = (max_length + block_size - 1) // block_size
+    head_dim = 128
+    shape = (num_blocks, block_size, 4, head_dim)
+    cache = LayerCache(
+        torch.zeros(shape, device=device, dtype=torch.bfloat16),
+        torch.zeros(shape, device=device, dtype=torch.bfloat16),
+    )
+    backend = FlashInferBackend(
+        4, 4, head_dim, head_dim**-0.5, sliding_window=window, device=device, dtype=torch.bfloat16
+    )
+    backend.bind_kv_caches([cache])
+    layer = SimpleNamespace(layer_id=0, num_heads=4, num_kv_heads=4, head_dim=head_dim)
+
+    def _integer(values: list[int]) -> torch.Tensor:
+        return torch.tensor(values, device=device, dtype=torch.int32)
+
+    total = window - 1
+    q = torch.zeros(total, 4, head_dim, device=device, dtype=torch.bfloat16)
+    q[..., 0] = 1
+    k, v = torch.zeros_like(q), torch.zeros_like(q)
+    k[0, :, 0] = 1000
+    v[0] = 1
+    metadata = SimpleNamespace(
+        is_prefill=True,
+        is_chunked_prefill=False,
+        slot_mapping=_integer(list(range(total))),
+        q_cu_seq_lens=_integer([0, total]),
+        kv_cu_seq_lens=_integer([0, total]),
+    )
+    backend.prepare(metadata)
+    backend.execute(q.flatten(1), k.flatten(1), v.flatten(1), layer)
+    for query_length in (1, 1, 2, 1):
+        previous, total = total, total + query_length
+        pages = (total + block_size - 1) // block_size
+        metadata = SimpleNamespace(
+            is_prefill=False,
+            is_chunked_prefill=query_length > 1,
+            slot_mapping=_integer(list(range(previous, total))),
+            q_cu_seq_lens=_integer([0, query_length]),
+            q_cu_seq_lens_host_values=[0, query_length],
+            paged_kv_indptr=_integer([0, pages]),
+            paged_kv_indices=_integer(list(range(pages))),
+            paged_kv_last_page_len=_integer([(total - 1) % block_size + 1]),
+        )
+        q = torch.zeros(query_length, 4, head_dim, device=device, dtype=torch.bfloat16)
+        q[..., 0] = 1
+        backend.prepare(metadata)
+        actual = backend.execute(q.flatten(1), torch.zeros_like(q).flatten(1), torch.zeros_like(q).flatten(1), layer)
+        expected = actual.new_tensor([float(position < window) for position in range(previous, total)])
+        torch.testing.assert_close(actual, expected[:, None].expand_as(actual), rtol=0, atol=0)
 
 
 # ---------------------------------------------------------------------------

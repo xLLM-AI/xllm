@@ -29,7 +29,6 @@ from xllm.python.dit.models.transformers.minimax_h3 import AUDIO_CHANNELS as _AU
 from xllm.python.dit.models.transformers.minimax_h3 import (
     ROPE_FRAME_SCALE,
     MiniMaxH3Denoiser,
-    MiniMaxH3SequenceParallel,
     PackedConditioning,
     PackedLayout,
     build_reference_layout,
@@ -44,7 +43,7 @@ from xllm.python.dit.models.vaes.minimax_h3_vae import (
     load_audio_geometry,
     load_video_decoder,
 )
-from xllm.python.dit.parallel import StateDictShard, TensorParallel, w8a8_tensor_names
+from xllm.python.dit.parallel import AsyncExchange, SequenceParallel, StateDictShard, TensorParallel, w8a8_tensor_names
 
 if TYPE_CHECKING:
     from xllm_kernel.ops.attention.rainfusion.backend import MinimaxH3RainfusionRequest
@@ -260,7 +259,7 @@ class MiniMaxH3Pipeline:
         vae_decoder_partition: bool = False,
         video_vae_fp16: bool = False,
         vae_barrier: Callable[[], None] | None = None,
-        sp_exchange_async: Callable[[torch.Tensor, bool], Callable[[], torch.Tensor]] | None = None,
+        sp_exchange_async: AsyncExchange | None = None,
         prepare_keyframe_image: Callable[[torch.Tensor, int, int, bool], torch.Tensor] | None = None,
         prepare_reference_media: Callable[[torch.Tensor, float | None, float, int], torch.Tensor] | None = None,
         prepare_reference_audio: Callable[[torch.Tensor, int, float], tuple[torch.Tensor, int]] | None = None,
@@ -296,7 +295,7 @@ class MiniMaxH3Pipeline:
         self._rainfusion_wide = rainfusion_wide
         self._w8a8_enabled = w8a8_enabled
         self._tp = TensorParallel(tp_rank, tp_size, tp_reduce, tp_gather, tp_broadcast)
-        self._sp = MiniMaxH3SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange, sp_exchange_async)
+        self._sp = SequenceParallel(sp_rank, sp_size, sp_gather, sp_exchange, sp_exchange_async)
         self._tiles = TileParallel(vae_rank, vae_size, vae_gather, vae_barrier, is_driver=is_driver)
         self._vae_decoder_partition = vae_decoder_partition
         self._scheduler_shifts = {"scheduler": 12.0, "audio_scheduler": 3.0}

@@ -83,6 +83,10 @@ _STRIDED_COHORT_GROUPS = frozenset(("cp", "dcp"))
 _DEFAULT_HCCL_BUFFER_NAME = "xllm_shared"
 _HCCL_BUFFER_NAME_MAX_LENGTH = 127
 _HCCL_AIV_ONLY_EXPANSION_MODE = 4
+# The native path scopes plain AIV expansion to a multi-rank tensor-parallel
+# communicator behind the same switch, in configure_hccl_aiv_expansion.
+_HCCL_AIV_EXPANSION_MODE = 3
+_HCCL_TP_AIV_VALUES = ("1", "true", "aiv")
 
 _groups = {}
 _group_ranks = {}
@@ -114,7 +118,7 @@ def _backend_for(device: torch.device) -> str:
     return "hccl"
 
 
-def _hccl_pg_options(device: torch.device, group_name: str) -> object | None:
+def _hccl_pg_options(device: torch.device, group_name: str, group_size: int = 1) -> object | None:
     """Return per-process-group HCCL options when running on an NPU.
 
     ``HCCL_BUFFSIZE`` is process-global in the HCCL runtime, but c10d also
@@ -156,6 +160,8 @@ def _hccl_pg_options(device: torch.device, group_name: str) -> object | None:
     # dedicated decode and Engram communicators still require AIV-only.
     if group_name != "tp" and os.environ.get("HCCL_OP_EXPANSION_MODE") == "AIV":
         config["hccl_op_expansion_mode"] = _HCCL_AIV_ONLY_EXPANSION_MODE
+    elif group_name == "tp" and group_size > 1 and os.environ.get("XLLM_HCCL_TP_AIV") in _HCCL_TP_AIV_VALUES:
+        config["hccl_op_expansion_mode"] = _HCCL_AIV_EXPANSION_MODE
     options = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
     options.hccl_config = config
     return options
@@ -308,7 +314,7 @@ def init_process_group(
     own = None
     own_ranks: list[int] = []
     for index, ranks in enumerate(memberships):
-        pg_options = _hccl_pg_options(device_obj, group_name)
+        pg_options = _hccl_pg_options(device_obj, group_name, len(ranks))
         if group_name == _ENGRAM_TP_GROUP and pg_options is not None:
             # Engram gathers run on the prefetch stream and need their own CCL buffer.
             pg_options.hccl_config = {

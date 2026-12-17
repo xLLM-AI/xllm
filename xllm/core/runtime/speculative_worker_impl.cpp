@@ -143,6 +143,7 @@ SpeculativeWorkerImpl::SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
     return std::make_unique<
         SpeculativeModelWorkerImpl<BaseWorker, decltype(prepare_input)>>(
         std::move(prepare_input),
+        /*target_context=*/nullptr,
         parallel_args,
         device,
         target_options,

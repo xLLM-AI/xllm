@@ -53,12 +53,11 @@ function(cargo_library)
   endif()
 
   if(CARGO_SHARED)
-    set(CARGO_ARGS rustc --lib --crate-type cdylib --target ${LIB_TARGET})
+    set(CARGO_ARGS rustc --locked --lib --crate-type cdylib --target ${LIB_TARGET})
   elseif(IOS)
     set(CARGO_ARGS "lipo")
   else()
-    set(CARGO_ARGS "build")
-    list(APPEND CARGO_ARGS "--target" ${LIB_TARGET})
+    set(CARGO_ARGS build --locked --target ${LIB_TARGET})
   endif()
 
   if(${LIB_BUILD_TYPE} STREQUAL "release")
@@ -84,7 +83,7 @@ function(cargo_library)
       OUTPUT ${LIB_FILE}
       COMMAND ${CARGO_ENV_COMMAND} ${CARGO_EXECUTABLE} ARGS ${CARGO_ARGS}
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-      DEPENDS ${LIB_SOURCES} Cargo.toml
+      DEPENDS ${LIB_SOURCES} Cargo.toml Cargo.lock
       COMMENT "Building cargo library ${LIB_FILE}"
   )
   add_custom_target(${CARGO_NAME}_target ALL DEPENDS ${LIB_FILE})

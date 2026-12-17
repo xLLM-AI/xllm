@@ -18,8 +18,8 @@
 This is the Python-path counterpart of the C++ ``build_dsa_fields`` step: it
 turns the framework-allocated ``multi_block_tables`` (per-manager block tables,
 exposed through ``AttentionMetadataView``) plus the per-layer
-``caches_info`` / ``group_infos`` (rebuilt from ``compress_ratios`` +
-``window_size``) into the per-layer ``block_tables`` / ``slot_mappings`` the
+``caches_info`` / ``group_infos`` (built from layer ratios, exported tables and the physical
+block size) into the per-layer ``block_tables`` / ``slot_mappings`` the
 DSA attention kernel consumes, along with the c4/c128 compressed positions,
 sequence-length metadata.
 
@@ -141,18 +141,17 @@ class DsaMetadata:
 
 def build_cache_specs(
     compress_ratios: Sequence[int],
-    sliding_window: int,
+    block_size: int,
     n_layers: int,
+    history_ratios: Sequence[int] | None = None,
 ) -> tuple[list[list[DSACacheInfo]], list[DSAGroupInfo]]:
-    """Register SWA first, followed by token groups in first-use order."""
-    if sliding_window <= 0:
-        raise ValueError("sliding_window must be positive")
-    base_block_size = 128
-    swa = (DSA_CACHE_SLIDING_WINDOW, 1, sliding_window)
+    """Map local layers to the SWA and compressed tables exported by the batch."""
+    swa = (DSA_CACHE_SLIDING_WINDOW, 1, block_size)
     groups: dict[tuple[int, int, int], int] = {swa: 0}
-    for ratio in compress_ratios:
-        if ratio in (4, 128):
-            groups.setdefault((DSA_CACHE_TOKEN, ratio, base_block_size), len(groups))
+    if history_ratios is None:
+        history_ratios = [ratio for ratio in (4, 128) if ratio in compress_ratios[:n_layers]]
+    for ratio in history_ratios:
+        groups[(DSA_CACHE_TOKEN, ratio, block_size)] = len(groups)
 
     caches_info: list[list[DSACacheInfo]] = []
     for layer_id in range(n_layers):
@@ -160,13 +159,12 @@ def build_cache_specs(
 
         if cr == 1:
             entries = [swa]
-        elif cr == 4:
-            # cmp_kv, cmp_index, swa, kv_state, score_state, idx_kv,
-            # idx_score, indexer_scale.
-            token = (DSA_CACHE_TOKEN, 4, base_block_size)
-            entries = [token, token, *([swa] * 5), token]
-        elif cr == 128:
-            entries = [(DSA_CACHE_TOKEN, 128, base_block_size), swa, swa, swa]
+        elif cr in (4, 128):
+            token = (DSA_CACHE_TOKEN, cr, block_size)
+            if token not in groups:
+                raise ValueError(f"missing C{cr} block table for layer {layer_id}")
+            # C4 also stores the index and indexer scale in its history table.
+            entries = [token, token, *([swa] * 5), token] if cr == 4 else [token, swa, swa, swa]
         else:
             message = f"unsupported DeepSeek-V4 compression ratio for layer {layer_id}: {cr}"
             raise ValueError(message)

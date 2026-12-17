@@ -1252,7 +1252,6 @@ TEST(PropertyReflectTest,
   EXPECT_EQ(args.model_type(), "");
   EXPECT_EQ(args.dtype(), "");
   EXPECT_EQ(args.hidden_size(), 0);
-  EXPECT_EQ(args.kv_cache_storage_head_dim(), 0);
   EXPECT_EQ(args.max_batch_size(), 0);
   EXPECT_EQ(args.max_seq_len(), 0);
   EXPECT_FALSE(args.use_qk_norm());
@@ -1294,8 +1293,8 @@ TEST(PropertyReflectTest,
                                                          "num_attention_heads",
                                                          "n_kv_heads",
                                                          "decoder_n_kv_heads"};
-  const std::vector<std::string> kv_cache_names = {
-      "kv_cache_storage_head_dim", "max_batch_size", "max_seq_len"};
+  const std::vector<std::string> kv_cache_names = {"max_batch_size",
+                                                   "max_seq_len"};
   const std::vector<std::string> attention_config_names = {"use_qk_norm",
                                                            "attn_scalar",
                                                            "no_bias",

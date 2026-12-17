@@ -228,6 +228,7 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
   executor_config["backend"] = options.backend();
   executor_config["kv_cache_dtype"] = options.kv_cache_dtype();
   executor_config["indexer_cache_dtype"] = options.indexer_cache_dtype();
+  executor_config["block_size"] = options.block_size();
   executor_config["enable_mega_moe"] = py_causal_lm_->has_mega_moe();
   executor_config["enable_graph"] = options.enable_graph();
   executor_config["enable_torch_compile"] = options.enable_torch_compile();
