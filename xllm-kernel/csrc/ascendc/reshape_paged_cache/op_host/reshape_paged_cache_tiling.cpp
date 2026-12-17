@@ -3,6 +3,7 @@
 #include "reshape_paged_cache/reshape_paged_cache_tiling.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
@@ -56,9 +57,17 @@ ge::graphStatus tile(gert::TilingContext* ctx) {
   data.value_stride = value_stride;
   const int64_t pitch = (std::max(key_bytes, value_bytes) + 31) / 32 * 32;
   data.tile_rows = std::max<int64_t>(1, kCacheTileBytes / pitch);
-  const bool single = tokens <= cores && pitch <= kCacheTileBytes;
+
+  // Balance per-core startup against bytes per core. NZ scatters one
+  // 32-byte group at a time, so it benefits from more parallel writers.
+  const double bytes = static_cast<double>(tokens) * (key_bytes + value_bytes);
+  const double bytes_per_unit = nz ? 1024.0 : 4096.0;
+  const uint32_t writers =
+      static_cast<uint32_t>(std::ceil(std::sqrt(bytes / bytes_per_unit)));
+  const uint32_t blocks = std::min({cores, data.tokens, writers});
+  const bool single = blocks == data.tokens && pitch <= kCacheTileBytes;
   ctx->SetTilingKey((nz ? 2 : 0) + (single ? 0 : 1));
-  ctx->SetBlockDim(std::min(cores, data.tokens));
+  ctx->SetBlockDim(blocks);
   ctx->GetWorkspaceSizes(1)[0] = 0;
   return ctx->SetScheduleMode(0);
 }
