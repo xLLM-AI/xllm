@@ -106,12 +106,13 @@ def reshape_paged_cache(
     """Write token-major [T,H,D] rows at flattened paged slots and return key_cache.
 
     ND caches use [blocks, page_size, H, D]. Slot mapping
-    is a device int32 vector with one entry per source row. Negative slots are
-    padding. Nonnegative slots must be in range and unique within each write.
+    is a contiguous device int32 vector with one entry per source token.
+    Out-of-range slots are ignored. In-range slots must be unique within a write.
     The two caches may coincide for a single MLA stream written as both K and V.
-    A2/A3 support separate K/V widths and gaps between tokens with packed
-    heads and features. FRACTAL_NZ caches store each 32-byte feature group
-    across the page, e.g. [blocks, D/16, page_size, 16] for single-head BF16.
+    On A2/A3, FP16, BF16 and INT8 inputs can have different K/V widths and
+    gaps between tokens. Heads and features must be packed. FRACTAL_NZ
+    caches store each 32-byte feature group across the page, for example
+    [blocks, D/16, page_size, 16] for single-head BF16.
     Ascend950 uses contiguous ND FP16/BF16 with matching K/V shapes.
     Sources are read only.
     """

@@ -108,7 +108,7 @@ def test_paged_cache_token_strides(layout: str, request: pytest.FixtureRequest) 
 
 
 @torch.inference_mode()
-def test_paged_cache_rejects_gapped_features_before_writing() -> None:
+def test_paged_cache_rejects_invalid_layouts_before_writing() -> None:
     if current_platform.get_ascend_soc_generation() == "a5":
         pytest.skip("requires the A2/A3 cache provider")
     key = torch.ones((2, 1, 128), dtype=torch.bfloat16, device="npu")
@@ -117,6 +117,8 @@ def test_paged_cache_rejects_gapped_features_before_writing() -> None:
     caches = torch.zeros((2, 1, 128, 1, 128), dtype=key.dtype, device="npu")
     with pytest.raises(RuntimeError, match="packed heads and features"):
         reshape_paged_cache(slots, key, value, caches[0], caches[1])
+    with pytest.raises(RuntimeError, match="shared cache"):
+        reshape_paged_cache(slots, key, torch.zeros_like(key), caches[0], caches[0])
     assert not caches.cpu().count_nonzero()
 
 

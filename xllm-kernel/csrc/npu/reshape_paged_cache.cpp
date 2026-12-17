@@ -190,6 +190,14 @@ torch::Tensor reshape_paged_cache(const torch::Tensor& slots,
   TORCH_CHECK(key_cache.size(0) == value_cache.size(0) &&
                   key_cache.size(page_axis) == value_cache.size(page_axis),
               "K and V must use the same block count and page size");
+  // NoPE binds the same cache twice. Other views can share an arena at
+  // different offsets, so comparing the storage alone is too restrictive.
+  if (key_cache.data_ptr() == value_cache.data_ptr()) {
+    TORCH_CHECK(key.data_ptr() == value.data_ptr() &&
+                    key.sizes() == value.sizes() &&
+                    (key.size(0) == 1 || key.stride(0) == value.stride(0)),
+                "A shared cache requires identical key and value views");
+  }
 
   const torch::DeviceGuard guard(key.device());
   EXEC_NPU_CMD_EXT(aclnnXllmKernelReshapePagedCache,
