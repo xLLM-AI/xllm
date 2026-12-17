@@ -31,10 +31,9 @@ Build from a full xLLM checkout with `setuptools>=77.0.3` and `wheel` installed.
 git clone https://github.com/xLLM-AI/xllm.git
 cd xllm/xllm-service
 python setup.py bdist_wheel
-bash tests/test_wheel.sh dist/xllm_service-*.whl
 ```
 
-The test script installs the wheel offline in a temporary virtual environment and runs the CLI. To build and install directly into the current Python environment, run `python setup.py install`.
+To build and install directly into the current Python environment, run `python setup.py install`.
 
 ### Build the executable directly
 

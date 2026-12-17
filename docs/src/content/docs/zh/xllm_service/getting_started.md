@@ -31,10 +31,9 @@ python -m pip install /path/to/xllm_service-*.whl
 git clone https://github.com/xLLM-AI/xllm.git
 cd xllm/xllm-service
 python setup.py bdist_wheel
-bash tests/test_wheel.sh dist/xllm_service-*.whl
 ```
 
-测试脚本在临时虚拟环境中离线安装 wheel 并运行入口。要直接构建并安装到当前 Python 环境，运行 `python setup.py install`。
+要直接构建并安装到当前 Python 环境，运行 `python setup.py install`。
 
 ### 直接编译可执行文件
 
