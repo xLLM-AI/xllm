@@ -31,7 +31,8 @@ namespace xllm {
 //     tail-continuity check lives on the composite. TEXT hasher only.
 class SlidingWindowBlockManager : public BlockManagerImpl {
  public:
-  explicit SlidingWindowBlockManager(Options options);
+  explicit SlidingWindowBlockManager(Options options,
+                                     bool start_at_restored_prefix = false);
   ~SlidingWindowBlockManager() override = default;
 
   CacheBlockGrowthRequirements cache_growth_requirements(
@@ -73,6 +74,9 @@ class SlidingWindowBlockManager : public BlockManagerImpl {
   void release_out_of_window(KVCacheState& kv_state, size_t cached_tokens);
 
   SlidingWindowRetention retention_;
+  // Decoder windows have no shared history to restore before the first suffix
+  // block.
+  const bool start_at_restored_prefix_;
 };
 
 }  // namespace xllm

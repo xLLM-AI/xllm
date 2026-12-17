@@ -210,8 +210,13 @@ struct RawToken {
 };
 
 // Weight segment info for P2P transfer (supports non-contiguous allocation)
-// Forward declaration needed by InstanceInfo
 struct WeightSegment {
+#ifndef __cpp_aggregate_paren_init
+  WeightSegment() = default;
+  constexpr WeightSegment(uint64_t offset, uint64_t size)
+      : offset(offset), size(size) {}
+#endif
+
   uint64_t offset;  // Offset from GlobalVirtualMemoryRegion base address
   uint64_t size;    // Segment size in bytes
 };

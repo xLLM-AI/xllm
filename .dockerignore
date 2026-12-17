@@ -15,6 +15,9 @@
 # Keep the build context limited to image recipes, shared installers and vcpkg.
 **
 !vcpkg.json
+!cmake/
+!cmake/vcpkg/
+!cmake/vcpkg/**
 !docker/
 !docker/Dockerfile.*
 !docker/requirements*.txt

@@ -15,6 +15,11 @@
 #
 # ==============================================================================
 
+# The logging ports use the same libstdc++ ABI as Torch.
+if(NOT USE_CXX11_ABI)
+  set(ENV{XLLM_VCPKG_CXX11_ABI} 0)
+endif()
+
 # Both the engine and the standalone service need the toolchain before project().
 if(DEFINED ENV{VCPKG_ROOT})
   set(vcpkg_SOURCE_DIR "$ENV{VCPKG_ROOT}")

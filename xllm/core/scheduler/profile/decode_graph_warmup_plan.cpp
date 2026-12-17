@@ -150,8 +150,11 @@ std::vector<int32_t> build_decode_graph_warmup_plan(
     target_batches.emplace_back(max_global_batch_size);
   }
 
-  if (no_padding || !SpeculativeConfig::is_mtp_algorithm(
-                        warmup_config.speculative_algorithm)) {
+  // DSpark on NPU also captures draft graphs by request count.
+  const auto& algorithm = warmup_config.speculative_algorithm;
+  if (no_padding || (!SpeculativeConfig::is_mtp_algorithm(algorithm) &&
+                     !(Platform::is_npu() &&
+                       SpeculativeConfig::is_dspark_algorithm(algorithm)))) {
     return target_batches;
   }
 

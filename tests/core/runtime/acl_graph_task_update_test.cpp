@@ -958,6 +958,9 @@ TEST_F(AclGraphTaskUpdateTest, FiaPaddingReplaysAcrossBucketThirtyTwo) {
 TEST_F(AclGraphTaskUpdateTest, CaptureReplayVsEagerSpecVerifyBranch) {
   constexpr int32_t kNumSequences = 2;
   constexpr int32_t kNumSpecTokens = 4;
+  model_args_.model_type(/*value=*/"qwen3_5_text");
+  options_.num_speculative_tokens(kNumSpecTokens - 1)
+      .enable_fia_decode(/*value=*/true);
 
   auto batch = create_decode_batch(/*batch_size=*/kNumSequences);
   ASSERT_FALSE(batch->empty());

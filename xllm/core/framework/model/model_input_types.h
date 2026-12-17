@@ -221,6 +221,18 @@ class BlockTransferInfo final {
   }
 };
 
+struct SwaReplayInput {
+  // Per-request [start, end) in the shared prefix to rebuild encoder SWA.
+  // A start of -1 means the request uses its regular attention history.
+  std::vector<int32_t> encoder_starts;
+  std::vector<int32_t> encoder_ends;
+  // Right-aligned tokens immediately before each query, with -1 padding.
+  std::vector<int32_t> engram_history;
+  // First position in each prompt's decoder tail, including cold prefill.
+  // A negative entry denotes a decode request in a mixed batch.
+  std::vector<int32_t> decoder_starts;
+};
+
 struct HostWritebackBlock {
   int32_t device_block;
   int32_t host_block;
@@ -236,6 +248,7 @@ class BatchInputMeta {
   int32_t kv_max_seq_len = 0;
   int32_t num_speculative_tokens = 0;
   std::optional<std::vector<uint8_t>> is_prefilling_;
+  SwaReplayInput swa_replay;
   uint64_t batch_id = 0;
   bool requires_host_restore = false;
   std::vector<HostWritebackBlock> host_writeback;
@@ -329,6 +342,8 @@ class ParallelInput final {
   // Attention/FFN paths may need the padded counts, while lm_head output
   // compaction must skip true empty DP ranks.
   std::vector<int32_t> raw_dp_global_token_nums;
+  // Real decoder replay rows per DP rank, including zero rows on idle ranks.
+  std::vector<int32_t> decoder_replay_dp_token_counts;
   // max kv seq len of all dp shards. Graph key generation uses this so empty
   // DP decode ranks pick the same graph as ranks with real decode tokens.
   std::vector<int32_t> dp_global_kv_max_seq_lens;
@@ -362,6 +377,7 @@ class ParallelInput final {
     out.dp_global_token_nums = dp_global_token_nums;
     out.dp_global_sequence_nums = dp_global_sequence_nums;
     out.raw_dp_global_token_nums = raw_dp_global_token_nums;
+    out.decoder_replay_dp_token_counts = decoder_replay_dp_token_counts;
     out.dp_global_kv_max_seq_lens = dp_global_kv_max_seq_lens;
     out.dp_is_decode = dp_is_decode;
     out.mega_active_mask = mega_active_mask;

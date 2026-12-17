@@ -93,7 +93,7 @@ PackedInputDomain packed_input_domain(const ForwardInput& input) {
                                     : PackedInputDomain::LLM;
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
-constexpr uint16_t kPackedInputSchemaVersion = 21;
+constexpr uint16_t kPackedInputSchemaVersion = 22;
 constexpr uint32_t kPackedInputHeaderBytes = 40;
 
 struct RawInputLayoutHeader final {
@@ -2199,6 +2199,11 @@ inline void deserialize_forward_input_payload(
   if (has_execution_batch) {
     read_vector(context, input_params.meta.is_prefilling_.emplace());
   }
+  auto& swa_replay = input_params.meta.swa_replay;
+  read_vector(context, swa_replay.encoder_starts);
+  read_vector(context, swa_replay.encoder_ends);
+  read_vector(context, swa_replay.engram_history);
+  read_vector(context, swa_replay.decoder_starts);
   read_tensor_and_vector(context,
                          input_params.attention.device.q_cu_seq_lens,
                          input_params.attention.host.q_cu_seq_lens,
@@ -2243,6 +2248,7 @@ inline void deserialize_forward_input_payload(
   read_vector(context, input_params.parallel.dp_global_token_nums);
   read_vector(context, input_params.parallel.dp_global_sequence_nums);
   read_vector(context, input_params.parallel.raw_dp_global_token_nums);
+  read_vector(context, input_params.parallel.decoder_replay_dp_token_counts);
   read_vector(context, input_params.parallel.dp_global_kv_max_seq_lens);
   read_vector(context, input_params.parallel.dp_is_decode);
   read_vector(context, input_params.embedding.embedding_ids);
@@ -2356,10 +2362,16 @@ inline void deserialize_forward_input_payload(
                 manager_table,
                 /*stream=*/nullptr,
                 /*force_host_materialize=*/true);
-    // Clone to decouple from shared memory buffer. With schedule_overlap the
-    // buffer may be overwritten by the next step while the worker is still
-    // reading multi_block_tables (which stay on CPU for DSA metadata).
-    input_params.multi_block_tables.emplace_back(manager_table.clone());
+    // Keep the table independent of the shared buffer across overlapping steps.
+    // Graph replay uploads request tables directly. A pageable clone makes
+    // even a non-blocking H2D copy wait for the preceding draft graph on NPU.
+    const bool pin_table = device.is_privateuseone() &&
+                           input_params.meta.is_prefilling_.has_value() &&
+                           input_params.meta.num_sequences > 0;
+    auto& table =
+        input_params.multi_block_tables.emplace_back(torch::empty_like(
+            manager_table, manager_table.options().pinned_memory(pin_table)));
+    table.copy_(manager_table);
   }
   CHECK_EQ(context.descriptor_cursor, descriptor_base + layout.descriptor_bytes)
       << "forward input descriptor was not consumed exactly";
@@ -2533,6 +2545,11 @@ inline void serialize_forward_input_sections(
   if (is_prefilling) {
     write_vector(context.descriptor, *is_prefilling);
   }
+  const auto& swa_replay = input_params.meta.swa_replay;
+  write_vector(context.descriptor, swa_replay.encoder_starts);
+  write_vector(context.descriptor, swa_replay.encoder_ends);
+  write_vector(context.descriptor, swa_replay.engram_history);
+  write_vector(context.descriptor, swa_replay.decoder_starts);
 
   write_vector_to_tensor(context, input_params.attention.host.q_cu_seq_lens);
   write_host_vector_or_tensor(context,
@@ -2575,6 +2592,8 @@ inline void serialize_forward_input_sections(
                input_params.parallel.dp_global_sequence_nums);
   write_vector(context.descriptor,
                input_params.parallel.raw_dp_global_token_nums);
+  write_vector(context.descriptor,
+               input_params.parallel.decoder_replay_dp_token_counts);
   write_vector(context.descriptor,
                input_params.parallel.dp_global_kv_max_seq_lens);
   write_vector(context.descriptor, input_params.parallel.dp_is_decode);
