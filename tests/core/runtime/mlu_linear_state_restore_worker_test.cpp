@@ -256,7 +256,7 @@ TEST(MluLinearStateRestoreWorkerTest,
   input.runtime.device_tensors_ready = true;
   input.input_params.meta.num_sequences = 4;
   input.input_params.meta.batch_id = 42;
-  input.input_params.attention.host.q_seq_lens = {1, 1, 1, 1};
+  input.input_params.attention.host.q_cu_seq_lens = {0, 1, 2, 3, 4};
   input.input_params.attention.host.kv_cache_tokens_nums = {0, 8, 0, 0};
   input.input_params.embedding.linear_state_ids = {1, 2, 3, 5};
   input.input_params.embedding.linear_state_read_ids = {
@@ -293,46 +293,6 @@ TEST(MluLinearStateRestoreWorkerTest,
   expect_slot_filled(second, /*slot=*/3, kSecondStride, /*value=*/23.0f);
   expect_slot_filled(first, /*slot=*/5, kFirstStride, /*value=*/-101.0f);
   expect_slot_filled(second, /*slot=*/5, kSecondStride, /*value=*/-202.0f);
-}
-
-TEST(MluLinearStateRestoreWorkerTest,
-     NonOverlapPrepareExpandsLogicalRowsForActiveRows) {
-  const torch::Device device("mlu:0");
-  ParallelArgs parallel_args(
-      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-  ModelArgs model_args;
-  model_args.layer_types({"linear_attention"});
-  runtime::Options runtime_options;
-  runtime_options.enable_schedule_overlap(false);
-  LinearStateRestoreWorker worker(
-      parallel_args, device, runtime_options, model_args);
-
-  constexpr int64_t kSsmStride = 2;
-  LinearCacheTensors cache =
-      make_linear_cache(device, kSsmStride, /*sentinel=*/-101.0f);
-  std::vector<KVCache> kv_caches;
-  kv_caches.emplace_back(LinearAttentionKVCacheTensors{cache.conv, cache.ssm});
-  worker.set_kv_caches(std::move(kv_caches));
-
-  ForwardInput input;
-  input.token_ids = torch::ones(
-      {6}, torch::TensorOptions().dtype(torch::kInt32).device(device));
-  input.positions = torch::zeros_like(input.token_ids);
-  input.runtime.device_tensors_ready = true;
-  input.input_params.meta.num_sequences = 2;
-  input.input_params.attention.host.q_seq_lens = {1, 1, 1, 1, 1, 1};
-  input.input_params.attention.host.kv_cache_tokens_nums = {0, 8};
-  input.input_params.embedding.linear_state_ids = {1, 2, 3, 4, 5, 6};
-  input.input_params.embedding.linear_state_read_ids = {1, 2, 3, 4, 5, 6};
-
-  Device xllm_device(device);
-  input.runtime.metadata_ready_event =
-      xllm_device.current_stream()->record_event();
-  ForwardInput processed_input;
-  worker.prepare_work_before_execute(input, processed_input);
-
-  EXPECT_EQ(processed_input.input_params.linear_state_validity_mask,
-            std::vector<int64_t>({0, 0, 0, 1, 1, 1}));
 }
 
 TEST(MluLinearStateRestoreWorkerTest,

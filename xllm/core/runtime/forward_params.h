@@ -149,6 +149,10 @@ class WorkerType {
   Value value_;
 };
 
+// The selected hidden rows follow logits_indices even when projection is
+// deferred.
+enum class LmHeadOutput : uint8_t { LOGITS, LOGITS_AND_HIDDEN, HIDDEN_ONLY };
+
 // Inputs for forward execution
 class ForwardInput final {
  public:
@@ -168,7 +172,13 @@ class ForwardInput final {
   bool from_packed_attachment(const proto::PackedForwardInput& metadata,
                               const butil::IOBuf& attachment);
 
-  bool has_multimodal() const { return input_params.multimodal.has_value(); }
+  bool uses_vlm_transport() const {
+    return input_params.multimodal.has_value();
+  }
+
+  bool uses_mrope() const {
+    return host_positions().defined() && host_positions().dim() == 2;
+  }
 
   ForwardInput clone() const;
   ForwardInput to(const torch::Device& device, torch::ScalarType dtype) const;
@@ -199,10 +209,7 @@ class ForwardInput final {
   // If true, skip sampler forward and keep raw logits; the speculative
   // consumer applies the sampling transforms itself.
   bool skip_sampling_for_logits_only = false;
-  // If true, populate ForwardOutput.selected_hidden with hidden states matching
-  // the `logits` selection layout. Used by DSpark ConfidenceHead which needs
-  // pre-lm_head hidden states of the draft tokens.
-  bool return_selected_hidden = false;
+  LmHeadOutput lm_head_output = LmHeadOutput::LOGITS;
 
   // kv info for disaggregated prefill/decode
   std::vector<TransferKVInfo> transfer_kv_infos;

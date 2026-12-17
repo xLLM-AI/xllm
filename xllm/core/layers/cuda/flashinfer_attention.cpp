@@ -266,7 +266,7 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
       scale_,
       output,
       output_lse,
-      attn_metadata.qo_indptr);
+      attn_metadata.q_cu_seq_lens);
 }
 
 void FlashInferAttentionImpl::decoder_forward(
@@ -315,7 +315,7 @@ void FlashInferAttentionImpl::decoder_forward(
                                    output,
                                    output_lse,
                                    decode_use_tensor_core_,
-                                   attn_metadata.qo_indptr,
+                                   attn_metadata.q_cu_seq_lens,
                                    attn_metadata.is_causal);
 }
 

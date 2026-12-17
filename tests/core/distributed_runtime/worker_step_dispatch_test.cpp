@@ -64,7 +64,7 @@ class RecordingStepWorker final : public WorkerClient {
   folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
       const ForwardInput& input,
       std::shared_ptr<ForwardInputEncoding> encoding) override {
-    if (input.has_multimodal()) {
+    if (input.uses_vlm_transport()) {
       ++vlm_step_calls_;
     } else {
       ++llm_step_calls_;
@@ -93,6 +93,7 @@ class RecordingStepWorker final : public WorkerClient {
   std::shared_ptr<ForwardInputEncoding> encoding_;
   bool rpc_failure_ = false;
   bool absent_output_ = false;
+  bool empty_output_ = false;
   std::shared_ptr<folly::Promise<std::optional<RawForwardOutput>>> pending_;
   std::function<void()> after_dispatch_;
 
@@ -121,6 +122,8 @@ class RecordingStepWorker final : public WorkerClient {
       promise.setException(std::runtime_error("worker RPC error"));
     } else if (absent_output_) {
       promise.setValue(std::nullopt);
+    } else if (empty_output_) {
+      promise.setValue(RawForwardOutput{});
     } else {
       promise.setValue(output_for_worker(worker_id_));
     }
@@ -209,12 +212,12 @@ TEST_P(WorkerStepDispatchTest, AvoidsEncodingCacheForSingleWorkerGroups) {
   EXPECT_EQ(this->recordings_[1]->encoding_, nullptr);
 }
 
-TEST_P(WorkerStepDispatchTest, DispatchesEmptyRanksAndPreservesAbsentOutputs) {
+TEST_P(WorkerStepDispatchTest, AcceptsCompletedEmptyShards) {
   this->make_workers(/*count=*/4);
   auto inputs = make_inputs(2);
   inputs[0].token_ids = torch::tensor({11, 12}, torch::kInt32);
-  this->recordings_[2]->absent_output_ = true;
-  this->recordings_[3]->absent_output_ = true;
+  this->recordings_[2]->empty_output_ = true;
+  this->recordings_[3]->empty_output_ = true;
   auto results =
       dispatch_worker_step(this->workers_, inputs, /*workers_per_dp_rank=*/2);
   ASSERT_EQ(results.size(), 4u);
@@ -222,8 +225,8 @@ TEST_P(WorkerStepDispatchTest, DispatchesEmptyRanksAndPreservesAbsentOutputs) {
     this->expect_calls(rank, /*steps=*/1, /*results=*/0);
     EXPECT_EQ(this->recordings_[rank]->seen_input_, &inputs[1]);
     EXPECT_EQ(this->recordings_[rank]->seen_tokens_, 0);
-    EXPECT_TRUE(results[rank].hasValue());
-    EXPECT_FALSE(results[rank].value().has_value());
+    ASSERT_TRUE(results[rank].value().has_value());
+    EXPECT_TRUE(results[rank].value()->outputs.empty());
   }
 }
 
@@ -267,6 +270,34 @@ TEST_P(WorkerStepDispatchTest, RejectsRpcFailureOnNonDriverWorker) {
                                     inputs,
                                     /*workers_per_dp_rank=*/2),
                "Failed to execute model, worker RPC failed");
+}
+
+TEST_P(WorkerStepDispatchTest, RejectsMissingNonDriverResultBeforeReturning) {
+  make_workers(/*count=*/4);
+  auto inputs = make_inputs(2);
+  inputs[0].token_ids = torch::tensor({11, 12}, torch::kInt32);
+  recordings_[1]->absent_output_ = true;
+  EXPECT_DEATH(
+      dispatch_worker_step(workers_, inputs, /*workers_per_dp_rank=*/2),
+      "missing result from worker rank 1");
+}
+
+TEST_P(WorkerStepDispatchTest, RejectsTransportFailureEvenOnEmptyShard) {
+  make_workers(/*count=*/4);
+  auto inputs = make_inputs(2);
+  inputs[0].token_ids = torch::tensor({11, 12}, torch::kInt32);
+  recordings_[2]->absent_output_ = true;
+  EXPECT_DEATH(
+      dispatch_worker_step(workers_, inputs, /*workers_per_dp_rank=*/2),
+      "missing result from worker rank 2");
+}
+
+TEST_P(WorkerStepDispatchTest, RejectsMissingOverlapResultFromEplbNonDriver) {
+  make_workers(/*count=*/4);
+  recordings_[3]->absent_output_ = true;
+  EXPECT_DEATH(
+      collect_worker_step_results(workers_, /*stride=*/1, result_getter()),
+      "result has no value at rank 3");
 }
 
 TEST_P(WorkerStepDispatchTest, CollectsDriversWithTheFullTpCpStride) {

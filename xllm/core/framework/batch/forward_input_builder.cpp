@@ -79,6 +79,9 @@ ForwardInputBuilder::ForwardInputBuilder(
       thread_pool_(thread_pool),
       batch_id_(data.batch_id),
       shared_kv_mapping_tracker_(mapping_tracker) {
+  build_swa_replay_ = options_.build_execution_batch && args_ != nullptr &&
+                      !data.forward_type.is_decode() &&
+                      args_->enable_swa_bounded_replay();
   const size_t reserve_size = 1024;
   size_t token_reserve = 0;
   size_t block_reserve = 0;
@@ -107,8 +110,6 @@ ForwardInputBuilder::ForwardInputBuilder(
   state_.new_token_slot_ids.reserve(token_reserve);
   state_.kv_cache_tokens_nums.reserve(data.sequences.size());
   if (options_.build_execution_batch) {
-    state_.num_scheduled_tokens.reserve(data.sequences.size());
-    state_.num_computed_tokens.reserve(data.sequences.size());
     state_.is_prefilling.reserve(data.sequences.size());
   }
   state_.paged_kv_indices.reserve(block_reserve);
@@ -118,7 +119,7 @@ ForwardInputBuilder::ForwardInputBuilder(
     state_.eplb_decode_token_mask.reserve(token_reserve);
   }
   state_.seq_lens.reserve(data.sequences.size());
-  state_.q_seq_lens.reserve(data.sequences.size());
+  state_.q_cu_seq_lens_.reserve(data.sequences.size() + 1);
   state_.mtp_bootstrap_embeddings.reserve(data.sequences.size());
   state_.mtp_bootstrap_row_idxes.reserve(data.sequences.size());
   state_.batch_forward_type = data.forward_type;
@@ -170,15 +171,13 @@ void ForwardInputBuilder::process_sequences_multithreaded() {
     thread_state.new_token_slot_ids.reserve(thread_token_reserve);
     thread_state.kv_cache_tokens_nums.reserve(sequences_per_thread);
     if (options_.build_execution_batch) {
-      thread_state.num_scheduled_tokens.reserve(sequences_per_thread);
-      thread_state.num_computed_tokens.reserve(sequences_per_thread);
       thread_state.is_prefilling.reserve(sequences_per_thread);
     }
     thread_state.paged_kv_indices.reserve(thread_block_reserve);
     thread_state.paged_kv_indptr.reserve(sequences_per_thread + 1);
     thread_state.paged_kv_last_page_len.reserve(sequences_per_thread);
     thread_state.seq_lens.reserve(sequences_per_thread);
-    thread_state.q_seq_lens.reserve(sequences_per_thread);
+    thread_state.q_cu_seq_lens_.reserve(sequences_per_thread + 1);
     thread_state.embedding_ids.reserve(sequences_per_thread);
     thread_state.linear_state_ids.reserve(sequences_per_thread);
     thread_state.request_ids.reserve(sequences_per_thread);
@@ -254,13 +253,19 @@ void ForwardInputBuilder::process_sequences_multithreaded() {
     state_.max_seq_len = std::max(state_.max_seq_len, state.max_seq_len);
     state_.q_max_seq_len = std::max(state_.q_max_seq_len, state.q_max_seq_len);
     append(state_.seq_lens, state.seq_lens);
-    append(state_.q_seq_lens, state.q_seq_lens);
+    for (size_t i = 1; i < state.q_cu_seq_lens_.size(); ++i) {
+      state_.q_cu_seq_lens_.emplace_back(token_offset +
+                                         state.q_cu_seq_lens_[i]);
+    }
 
     append(state_.kv_cache_tokens_nums, state.kv_cache_tokens_nums);
     if (options_.build_execution_batch) {
-      append(state_.num_scheduled_tokens, state.num_scheduled_tokens);
-      append(state_.num_computed_tokens, state.num_computed_tokens);
       append(state_.is_prefilling, state.is_prefilling);
+      auto& replay = state_.swa_replay;
+      append(replay.encoder_starts, state.swa_replay.encoder_starts);
+      append(replay.encoder_ends, state.swa_replay.encoder_ends);
+      append(replay.engram_history, state.swa_replay.engram_history);
+      append(replay.decoder_starts, state.swa_replay.decoder_starts);
     }
     append(state_.new_token_slot_ids, state.new_token_slot_ids);
     const int32_t row_offset =
@@ -333,14 +338,34 @@ void ForwardInputBuilder::process_single_sequence(int32_t seq_index,
   state.q_max_seq_len = std::max(state.q_max_seq_len, q_seq_len);
   state.kv_cache_tokens_nums.emplace_back(n_kv_cache_tokens);
   if (options_.build_execution_batch) {
-    state.num_scheduled_tokens.emplace_back(static_cast<int32_t>(q_seq_len));
-    state.num_computed_tokens.emplace_back(
-        static_cast<int32_t>(n_kv_cache_tokens));
     state.is_prefilling.emplace_back(
         static_cast<uint8_t>(sequence->is_prefill_stage()));
   }
   state.seq_lens.emplace_back(seq_len);
-  state.q_seq_lens.emplace_back(q_seq_len);
+  util::append_indptr(state.q_cu_seq_lens_, q_seq_len);
+  if (build_swa_replay_) {
+    const auto start = kv_state.swa_replay_start();
+    const bool replay =
+        start.has_value() && n_kv_cache_tokens < kv_state.shared_tokens_num();
+    auto& input = state.swa_replay;
+    const size_t window = static_cast<size_t>(args_->sliding_window());
+    input.decoder_starts.push_back(
+        sequence->is_prefill_stage()
+            ? static_cast<int32_t>(n_tokens - std::min(n_tokens, window))
+            : -1);
+    input.encoder_starts.push_back(replay ? static_cast<int32_t>(*start) : -1);
+    input.encoder_ends.push_back(
+        replay ? static_cast<int32_t>(kv_state.shared_tokens_num()) : 0);
+    if (!args_->engram_layer_ids().empty()) {
+      const auto token_ids = sequence->tokens();
+      const int32_t width = args_->engram_max_ngram_size() - 1;
+      for (int32_t shift = width; shift > 0; --shift) {
+        const int64_t pos = static_cast<int64_t>(n_kv_cache_tokens) - shift;
+        input.engram_history.push_back(replay && pos >= 0 ? token_ids[pos]
+                                                          : -1);
+      }
+    }
+  }
   MMData& mm_data = sequence->mutable_mm_data();
   if (sequence->stage() != SequenceStage::DECODE && mm_data.valid()) {
     UpdateMMItemScheduleStateVisitor visitor(
@@ -578,12 +603,18 @@ void ForwardInputBuilder::setup_kv_cache_info(Sequence* sequence,
       }
     }
   }
-  std::array<Slice<Block>, kMultiBlockExportOrder.size()> grouped_blocks;
+  std::array<Slice<Block>, kMultiBlockExportOrder.size() + 1> grouped_blocks;
   size_t group_count = 0;
   for (const BlockType type : kMultiBlockExportOrder) {
     const auto group = kv_state.blocks(type);
     if (!group.empty()) {
       grouped_blocks[group_count++] = group;
+    }
+  }
+  if (args_ != nullptr && args_->enable_swa_bounded_replay()) {
+    const auto window = kv_state.secondary_window_blocks();
+    if (!window.empty()) {
+      grouped_blocks[group_count++] = window;
     }
   }
   if (group_count != 0) {
@@ -674,7 +705,7 @@ ForwardInput ForwardInputBuilder::build_forward_input() {
         << "EPLB decode mask must align with flattened tokens.";
   }
 
-  ForwardInput forward_input(options_.is_multimodal);
+  ForwardInput forward_input(options_.use_vlm_transport);
 
   forward_input.token_ids = make_cpu_tensor(state_.flatten_tokens_vec);
   forward_input.token_ids_host = forward_input.token_ids;
@@ -696,27 +727,26 @@ ForwardInput ForwardInputBuilder::build_forward_input() {
         return sequence->is_graph_warmup();
       });
   if (options_.build_execution_batch) {
-    auto& execution_batch = input_params.meta.execution_batch;
-    execution_batch.num_reqs = input_params.meta.num_sequences;
-    execution_batch.num_scheduled_tokens =
-        std::move(state_.num_scheduled_tokens);
-    fill_request_layout(execution_batch);
-    execution_batch.num_tokens =
-        static_cast<int64_t>(state_.flatten_tokens_vec.size());
-    execution_batch.num_computed_tokens = std::move(state_.num_computed_tokens);
-    execution_batch.is_prefilling = std::move(state_.is_prefilling);
+    input_params.meta.is_prefilling_.emplace(std::move(state_.is_prefilling));
+    auto& replay = state_.swa_replay;
+    if (std::none_of(replay.encoder_starts.begin(),
+                     replay.encoder_starts.end(),
+                     [](int32_t start) { return start >= 0; })) {
+      replay.encoder_starts.clear();
+      replay.encoder_ends.clear();
+      replay.engram_history.clear();
+    }
+    input_params.meta.swa_replay = std::move(replay);
   }
   input_params.attention.device.kv_seq_lens = make_cpu_tensor(state_.seq_lens);
   input_params.attention.device.kv_cache_tokens_nums =
       make_cpu_tensor(state_.kv_cache_tokens_nums);
-  input_params.attention.device.q_seq_lens = make_cpu_tensor(state_.q_seq_lens);
-  std::vector<int32_t> q_cu_seq_lens = util::cu_num_tokens(state_.q_seq_lens);
-  input_params.attention.device.q_cu_seq_lens = make_cpu_tensor(q_cu_seq_lens);
+  input_params.attention.host.q_cu_seq_lens = std::move(state_.q_cu_seq_lens_);
+  input_params.attention.device.q_cu_seq_lens =
+      make_cpu_tensor(input_params.attention.host.q_cu_seq_lens);
   input_params.attention.host.kv_cache_tokens_nums =
       std::move(state_.kv_cache_tokens_nums);
   input_params.attention.host.kv_seq_lens = std::move(state_.seq_lens);
-  input_params.attention.host.q_cu_seq_lens = std::move(q_cu_seq_lens);
-  input_params.attention.host.q_seq_lens = std::move(state_.q_seq_lens);
   input_params.attention.device.new_cache_slots =
       make_cpu_tensor(state_.new_token_slot_ids);
 
@@ -746,12 +776,13 @@ ForwardInput ForwardInputBuilder::build_forward_input() {
       make_cpu_tensor(state_.paged_kv_last_page_len);
 #endif
 
-  if (options_.is_multimodal) {
+  if (options_.use_vlm_transport &&
+      (!mm_data_vec_.empty() || !state_.scheduled_mm_data_vec.empty())) {
     std::vector<MMData> batch_mm_data_vec = mm_data_vec_;
     batch_mm_data_vec.insert(batch_mm_data_vec.end(),
                              state_.scheduled_mm_data_vec.begin(),
                              state_.scheduled_mm_data_vec.end());
-    input_params.multimodal->mm_data.batch(batch_mm_data_vec);
+    input_params.multimodal->mm_data.batch(std::move(batch_mm_data_vec));
   }
 
   util::pad_2d_vector(state_.block_tables_vec, /*pad_value=*/0);

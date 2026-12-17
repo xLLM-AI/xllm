@@ -67,6 +67,22 @@ ModelCacheLayout transfer_model_layout(const ModelArgs& args,
   return ModelCacheLayout::for_storage(args, options);
 }
 
+KVCacheShape split_mla_transfer_shape(const KVCacheCapacity& capacity,
+                                      const ModelArgs& args) {
+  const KVCacheShape shape(capacity, args, /*world_size=*/2);
+  if (shape.has_value_cache_shape()) {
+    return shape;
+  }
+  // The simulated transfer peers publish separate latent and RoPE tensors.
+  proto::KVCacheShape split_shape;
+  shape.to_proto(&split_shape);
+  const int last_axis = split_shape.key_cache_shape_size() - 1;
+  split_shape.set_key_cache_shape(last_axis, args.kv_lora_rank());
+  *split_shape.mutable_value_cache_shape() = split_shape.key_cache_shape();
+  split_shape.set_value_cache_shape(last_axis, args.qk_rope_head_dim());
+  return KVCacheShape::from_proto(split_shape);
+}
+
 TransferKVInfo make_info(int32_t dst_dp_size,
                          int32_t dst_tp_size,
                          int32_t dst_dp_rank) {
@@ -507,7 +523,7 @@ TEST(MooncakeVmmKVTransferTest,
       .index_head_dim(128);
   KVCacheCapacity capacity;
   capacity.n_blocks(kBlockCount).block_size(kBlockTokens);
-  const KVCacheShape shape(capacity, model_args, /*world_size=*/2);
+  const KVCacheShape shape = split_mla_transfer_shape(capacity, model_args);
   std::vector<KVCache> caches;
   caches.reserve(index_layers.size());
   for (bool owns_index : index_layers) {
@@ -643,7 +659,7 @@ class MooncakeVirtualKVCachePullTest : public testing::Test {
         .index_head_dim(128);
     KVCacheCapacity capacity;
     capacity.n_blocks(4).block_size(kBlockTokens);
-    const KVCacheShape shape(capacity, model_args, /*world_size=*/2);
+    const KVCacheShape shape = split_mla_transfer_shape(capacity, model_args);
     std::vector<KVCache> caches;
     caches.reserve(3);
     for (int64_t layer_id = 0; layer_id < 3; ++layer_id) {

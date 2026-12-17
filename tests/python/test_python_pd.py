@@ -107,14 +107,14 @@ def test_pd_kpool_decode_uses_transferred_history(prompt_length: int, graph_mode
         cfg.index_kpool,
     )
     target = _IndexHistory(source.cache.clone(), source.kpool_tail.clone(), source.block_table)
-    layer = Attention(2, 1, 4, 0.5, 0, 0)
+    layer = Attention(2, 1, 4, 0, 0)
 
     def _select(history: _IndexHistory, step: int) -> torch.Tensor:
         position = torch.tensor([prompt_length + step])
         context = ForwardContext(
             attention_backend=history,
             device=torch.device("cpu"),
-            metadata=MagicMock(spec=AttentionMetadata, q_seq_lens_host=torch.tensor([1])),
+            metadata=MagicMock(spec=AttentionMetadata, q_cu_seq_lens_host_values=[0, 1]),
             layer_caches=[],
             execution_state=AclGraphExecutionState({}) if graph_mode else None,
         )

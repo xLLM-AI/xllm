@@ -12,13 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Keep the build context limited to image recipes, shared installers and vcpkg.
+# Include only the image recipes, dependency inputs and release wheels.
 **
 !vcpkg.json
+!cmake/
+!cmake/vcpkg/
+!cmake/vcpkg/**
 !docker/
 !docker/Dockerfile.*
 !docker/requirements*.txt
 !docker/install_*.sh
+!docker/etcd-cpp-api-config.cmake
 !docker/ascend/
 !docker/ascend/**
 !docker/cuda/
@@ -28,7 +32,14 @@
 !third_party/
 !third_party/Mooncake/
 !third_party/Mooncake/dependencies.sh
-!third_party/Mooncake/extern/
-!third_party/Mooncake/extern/yalantinglibs/
-!third_party/Mooncake/extern/yalantinglibs/**
+!third_party/Mooncake/mooncake-common/
+!third_party/Mooncake/mooncake-common/FindYLT.cmake
+!third_party/Mooncake/mooncake-common/etcd/*.go
+!third_party/Mooncake/mooncake-common/etcd/go.mod
+!third_party/Mooncake/mooncake-common/etcd/go.sum
+!third_party/Mooncake/mooncake-common/k8s-lease/**/*.go
+!third_party/Mooncake/mooncake-common/k8s-lease/go.mod
+!xllm/core/framework/**/Cargo.toml
+!xllm/core/framework/**/Cargo.lock
+!xllm/core/framework/**/src/lib.rs
 **/.git

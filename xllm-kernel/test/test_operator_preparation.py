@@ -87,7 +87,7 @@ for operation in (*GDN_OPERATIONS, *KDA_OPERATIONS):
 for operation in (MATMUL_EIN_SUM_OPERATION, MATMUL_EIN_SUM_OUT_OPERATION):
     name = operation.contract.operation
     assert catalog[name] is operation
-    assert operation.implementations == ('npu.atb.' + name,)
+    assert operation.implementations == ('npu.ascendc.' + name,)
     assert operation.prepared is None
 assert callable(matmul_ein_sum) and callable(matmul_ein_sum_out)
 for name, mutates, aliases in (
@@ -220,7 +220,16 @@ def test_fused_attention_prepares_optional_split_rope_and_preserves_graph_buffer
         plan = registry.prepare(FUSED_ATTENTION_OPERATION.contract, device="npu", execution_mode="aclgraph")
         monkeypatch.setattr(FUSED_ATTENTION_OPERATION, "prepared", plan)
         fia = get_fused_attention()
-        assert fia.run is v1.default and fia.out is v1.out and fia.workspace is workspace_v1
+        query = torch.empty(2, 2, 8)
+        key = torch.empty(4, 16, 1, 8)
+        table = torch.zeros((2, 1), dtype=torch.int32)
+        q_cu_seq_lens = [0, 1, 2]
+        fia(query, key, key, q_cu_seq_lens=q_cu_seq_lens, block_table=table, causal=True)
+        fia.workspace(query, key, key, q_cu_seq_lens=q_cu_seq_lens, block_table=table, causal=True)
+        kwargs = v1.default.call_args.kwargs
+        assert kwargs["actual_seq_lengths"] == [1, 2]
+        assert v1.default.call_args.args[1].shape == (4, 16, 8)
+        assert workspace_v1.call_args.kwargs["atten_mask"] is kwargs["atten_mask"]
         if not has_split_rope:
             assert fia.with_separate_rope is None
             return
@@ -323,7 +332,7 @@ def test_torch_modules_do_not_import_or_register_npu_on_other_platforms(
         "xllm_kernel.ops.normalization.triton",
         "xllm_kernel.ops.attention.gdn.triton",
         "xllm_kernel.ops.attention.kda.triton",
-        "xllm_kernel.ops.gemm.atb",
+        "xllm_kernel.ops.gemm.ascendc",
         "xllm_kernel.ops.attention.dsa.tilelang",
         "xllm_kernel.ops.kv_cache.decode_metadata",
         "xllm_kernel.ops.kv_cache.tilelang",

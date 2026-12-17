@@ -15,7 +15,7 @@ limitations under the License.
 
 #include <atb/atb_infer.h>
 #include <atb/utils.h>
-#include <glog/logging.h>
+#include <c10/util/Logging.h>
 #include <torch/library.h>
 #include <torch/types.h>
 #include <torch_npu/csrc/core/npu/NPUFormat.h>
@@ -23,7 +23,7 @@ limitations under the License.
 #include <cstdint>
 
 #include "csrc/atb/atb_operation.h"
-#include "csrc/atb/utils.h"
+#include "csrc/npu/base_format.h"
 
 namespace xllm_kernel {
 namespace {
@@ -46,6 +46,7 @@ aclDataType cache_dtype(torch::ScalarType dtype) {
       return ACL_INT64;
     default:
       LOG(FATAL) << "Unsupported ATB cache dtype: " << dtype;
+      return ACL_DT_UNDEFINED;
   }
 }
 

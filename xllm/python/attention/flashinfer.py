@@ -27,6 +27,8 @@ from xllm.python.attention.backend import (
     AttentionBackend,
     AttentionMetadata,
     LayerCache,
+    execution_q_cu_seq_lens,
+    max_query_len,
 )
 
 if TYPE_CHECKING:
@@ -82,7 +84,7 @@ class FlashInferBackend(AttentionBackend):
         self._kv_caches: list[LayerCache] = []
         self._metadata: AttentionMetadata | None = None
         self._active_decode_wrapper = self._decode_wrapper
-        self._active_paged_wrapper = self._prefill_paged_wrapper
+        self._active_paged_wrapper: flashinfer.BatchPrefillWithPagedKVCacheWrapper | None = None
         self._graph_paged_wrappers: dict[int, tuple[flashinfer.BatchPrefillWithPagedKVCacheWrapper, torch.Tensor]] = {}
         self._graph_decode_wrappers: dict[
             int, tuple[flashinfer.BatchDecodeWithPagedKVCacheWrapper, tuple[int, int, int]]
@@ -102,18 +104,6 @@ class FlashInferBackend(AttentionBackend):
         self._kv_caches = kv_caches
 
     @property
-    def num_kv_blocks(self) -> int:
-        if not self._kv_caches:
-            raise RuntimeError("KV caches are not bound")
-        cache = next(
-            (cache for cache in self._kv_caches if cache.key is not None and cache.key.numel()),
-            None,
-        )
-        if cache is None:
-            raise RuntimeError("no full-attention KV cache is bound")
-        return cache.key.size(0)
-
-    @property
     def page_size(self) -> int:
         if not self._kv_caches:
             raise RuntimeError("KV caches are not bound")
@@ -129,9 +119,7 @@ class FlashInferBackend(AttentionBackend):
     def _paged_query_plan_inputs(
         self, metadata: AttentionMetadata, graph_mode: bool
     ) -> tuple[flashinfer.BatchPrefillWithPagedKVCacheWrapper, torch.Tensor, torch.Tensor, torch.Tensor]:
-        query_indptr = metadata.qo_indptr if metadata.qo_indptr is not None else metadata.q_cu_seq_lens
-        if query_indptr is None:
-            raise RuntimeError("paged attention requires query offsets")
+        query_indptr = metadata.q_cu_seq_lens
         if not graph_mode:
             return self._prefill_paged_wrapper, query_indptr, metadata.paged_kv_indptr, metadata.paged_kv_last_page_len
 
@@ -153,11 +141,8 @@ class FlashInferBackend(AttentionBackend):
                 paged_kv_last_page_len_buf=metadata.paged_kv_last_page_len,
                 backend=self._paged_query_backend,
             )
-            query_width = metadata.max_query_len
-            host_query_indptr = torch.arange(
-                0,
-                query_indptr.numel() * query_width,
-                query_width,
+            host_query_indptr = torch.tensor(
+                execution_q_cu_seq_lens(metadata),
                 dtype=query_indptr.dtype,
                 device="cpu",
                 pin_memory=True,
@@ -177,7 +162,7 @@ class FlashInferBackend(AttentionBackend):
             raise RuntimeError("KV caches are not bound")
 
         self._metadata = metadata
-        self._active_paged_wrapper = self._prefill_paged_wrapper
+        self._active_paged_wrapper = None
         if metadata.is_prefill:
             self._prefill_ragged_wrapper.plan(
                 metadata.q_cu_seq_lens,
@@ -191,7 +176,7 @@ class FlashInferBackend(AttentionBackend):
                 q_data_type=self.dtype,
             )
             return
-        if metadata.is_chunked_prefill or getattr(metadata, "max_query_len", 1) > 1:
+        if metadata.is_chunked_prefill or max_query_len(execution_q_cu_seq_lens(metadata)) > 1:
             wrapper, query_indptr, kv_indptr, last_page = self._paged_query_plan_inputs(metadata, graph_mode)
             wrapper.plan(
                 query_indptr,
@@ -315,7 +300,7 @@ class FlashInferBackend(AttentionBackend):
 
         if metadata.is_prefill:
             output = self._prefill_ragged_wrapper.run(q_3d, k_3d, v_3d)
-        elif metadata.is_chunked_prefill or getattr(metadata, "max_query_len", 1) > 1:
+        elif self._active_paged_wrapper is not None:
             output = self._active_paged_wrapper.run(q_3d, (k_cache, v_cache))
         else:
             output = self._active_decode_wrapper.run(q_3d, (k_cache, v_cache))

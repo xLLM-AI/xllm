@@ -393,8 +393,6 @@ DeepseekV4AttentionImpl::forward(
     const mlu_v4_cp::DeepseekV4CpContext* cp_context) {
   CHECK(attn_metadata.dsa_metadata)
       << "DeepseekV4Attention requires DSAMetadata.";
-  CHECK(attn_metadata.q_seq_lens.defined())
-      << "DeepseekV4Attention requires AttentionMetadata.q_seq_lens.";
   CHECK(attn_metadata.kv_seq_lens.defined())
       << "DeepseekV4Attention requires AttentionMetadata.kv_seq_lens.";
   const DSAMetadata& dsa = *attn_metadata.dsa_metadata;
@@ -402,7 +400,7 @@ DeepseekV4AttentionImpl::forward(
   const bool is_chunked_prefill = attn_metadata.is_chunked_prefill();
   torch::Tensor output = torch::empty({hidden_states.size(0), hidden_dim_},
                                       hidden_states.options());
-  if (attn_metadata.is_dummy) {
+  if (attn_metadata.q_cu_seq_lens_host_.size() == 1) {
     return {output, std::nullopt};
   }
 
@@ -482,12 +480,14 @@ DeepseekV4AttentionImpl::forward(
   write_cache(kv, swa_cache, ori_slot);
   const bool is_prefill_attention = is_prefill || is_chunked_prefill;
   const int64_t query_width =
-      is_prefill_attention ? 1 : attn_metadata.max_query_len();
+      is_prefill_attention
+          ? 1
+          : util::max_query_len(attn_metadata.q_cu_seq_lens_host_);
   auto ori_context_lens = attn_metadata.kv_seq_lens;
   if (is_prefill_attention) {
     ori_context_lens = query_positions + 1;
     ori_block_table =
-        torch::repeat_interleave(ori_block_table, attn_metadata.q_seq_lens, 0);
+        torch::repeat_interleave(ori_block_table, dsa.q_seq_lens, /*dim=*/0);
     if (cp_context != nullptr) {
       ori_block_table = mlu_v4_cp::shard_rows(ori_block_table, *cp_context);
     }
@@ -569,9 +569,6 @@ DeepseekV4AttentionImpl::forward(
                             index_state,
                             indexer_metadata,
                             refs,
-                            is_prefill || is_chunked_prefill,
-                            dsa.compressed_sin_table,
-                            dsa.compressed_cos_table,
                             /*projected_weights=*/global_projection_parts[3],
                             /*projected_kv=*/global_projection_parts[4],
                             /*projected_score=*/global_projection_parts[5]);

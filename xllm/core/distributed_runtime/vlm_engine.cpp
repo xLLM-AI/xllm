@@ -152,7 +152,7 @@ VLMEngine::VLMEngine(
                                 options_.enable_json_object_output(),
                             .build_eplb_decode_token_mask =
                                 options_.eplb_worker_config().enabled,
-                            .is_multimodal = true},
+                            .use_vlm_transport = true},
           .max_tokens_per_batch =
               static_cast<int64_t>(options_.max_tokens_per_batch()),
           .enable_graph = options_.enable_graph(),
@@ -305,7 +305,6 @@ KVCacheCapacity VLMEngine::estimate_kv_cache_capacity(
                            dtype_,
                            dp_local_tp_size_,
                            worker_clients_,
-                           /*is_multimodal=*/true,
                            initial_weight_reservation_bytes_)
       .plan(initialize_virtual_memory);
 }
@@ -468,6 +467,7 @@ ForwardOutput VLMEngine::step(BatchGroup& batch) {
 
   auto results =
       dispatch_worker_step(worker_clients_, forward_inputs, dp_local_size_);
+  forward_input_factory_->acknowledge_shared_kv_cache();
 
   if (eplb_controller_ != nullptr && !options_.enable_schedule_overlap() &&
       !is_graph_warmup) {
@@ -476,28 +476,12 @@ ForwardOutput VLMEngine::step(BatchGroup& batch) {
 
   std::vector<RawForwardOutput> outputs;
   outputs.reserve(dp_size_);
-  size_t dp_rank = 0;
-  for (int32_t worker_rank = 0; worker_rank < worker_clients_num_;
-       worker_rank += dp_local_size_) {
-    const bool empty_shard = batch[dp_rank].size() == 0 &&
-                             (!forward_inputs[dp_rank].token_ids.defined() ||
-                              forward_inputs[dp_rank].token_ids.numel() == 0);
-    if (empty_shard) {
-      outputs.emplace_back();
-      ++dp_rank;
-      continue;
-    }
-    CHECK(results[worker_rank].value().has_value())
-        << "Failed to execute model, result has no value";
-    auto& result = results[worker_rank].value();
-
+  for (size_t dp_rank = 0; dp_rank < batch.size(); ++dp_rank) {
+    auto& output = results[dp_rank * dp_local_size_].value().value();
     attach_embedding_output_metadata(
-        args_, batch[dp_rank].get_sequences(), result.value());
-
-    outputs.emplace_back(std::move(result.value()));
-    ++dp_rank;
+        args_, batch[dp_rank].get_sequences(), output);
+    outputs.emplace_back(std::move(output));
   }
-  forward_input_factory_->acknowledge_shared_kv_cache();
   batch.apply_outputs(outputs,
                       options_.enable_schedule_overlap()
                           ? BatchOutputAction::RESERVE_PENDING

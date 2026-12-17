@@ -26,8 +26,8 @@ import torch.nn as nn
 
 from xllm.python.attention.backend import AttentionBackend, LayerCache, detect_shared_kv_cache_layout
 from xllm.python.attention.csa_attention import DsaAttentionBackend
-from xllm.python.attention.dsa_metadata import DsaMetadataBuilder, build_cache_specs
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
+from xllm.python.model_executor.forward_context import AclGraphExecutionState
 from xllm.python.model_executor.runners.acl_graph import AclGraphEntry, AclGraphRunner, StaticGraphAttentionMetadata
 from xllm.python.model_executor.runners.decode_acl_graph import (
     DecodeAclGraphPreparation,
@@ -46,6 +46,7 @@ def _runner(
     enable_mega_moe_token_mask: bool = False,
     kv_capacity_mode: Literal["host", "device"] | None = None,
     max_capture_tokens: int | None = None,
+    fixed_dp_graph_layout: bool = False,
 ) -> DecodeAclGraphRunner:
     attention_backend = SimpleNamespace(
         page_size=4,
@@ -65,6 +66,7 @@ def _runner(
         enable_graph_mode_decode_no_padding=enable_graph_mode_decode_no_padding,
         enable_mega_moe_token_mask=enable_mega_moe_token_mask,
         kv_capacity_mode=kv_capacity_mode,
+        fixed_dp_graph_layout=fixed_dp_graph_layout,
     )
 
 
@@ -81,7 +83,8 @@ def _metadata(linear_state_indices: torch.Tensor, rows: int | None = None) -> Si
         kv_seq_lens=lengths,
         kv_seq_lens_host_values=lengths.tolist(),
         kv_cu_seq_lens=torch.cat((torch.zeros(1, dtype=torch.int32), lengths.cumsum(0, dtype=torch.int32))),
-        q_cu_seq_lens=None,
+        q_cu_seq_lens=torch.arange(rows + 1, dtype=torch.int32),
+        q_cu_seq_lens_host_values=list(range(rows + 1)),
         linear_state_indices=linear_state_indices,
         is_prefill=False,
         is_chunked_prefill=False,
@@ -91,8 +94,7 @@ def _metadata(linear_state_indices: torch.Tensor, rows: int | None = None) -> Si
 def _capacity_metadata(rows: int, kv_length: int = 1, query_width: int = 1, page_size: int = 4) -> SimpleNamespace:
     requests = rows // query_width
     metadata = _metadata(torch.arange(requests, dtype=torch.int32), rows=rows)
-    metadata.num_requests = requests
-    metadata.q_seq_lens_host = torch.full((requests,), query_width, dtype=torch.int32)
+    metadata.q_cu_seq_lens_host_values = list(range(0, requests * query_width + 1, query_width))
     metadata.q_cu_seq_lens = torch.arange(0, rows + 1, query_width, dtype=torch.int32)
     kv_length = max(query_width, kv_length)
     metadata.kv_seq_lens = torch.full((requests,), kv_length, dtype=torch.int32)
@@ -100,6 +102,72 @@ def _capacity_metadata(rows: int, kv_length: int = 1, query_width: int = 1, page
     table_width = (kv_length + page_size - 1) // page_size
     metadata.block_table = torch.ones(requests, table_width, dtype=torch.int32)
     return metadata
+
+
+def test_fixed_dp_verify_reuses_capture_when_a_rank_becomes_empty() -> None:
+    runner = _runner(max_batch=32, dp_size=2, num_decode_tokens_per_req=6, fixed_dp_graph_layout=True)
+    runner.attention_backend.uses_full_kv_graph_tables = True
+    entry = AclGraphEntry()
+    entry.graph = Mock()
+    entry.graph_tasks = []
+    entry.execution_state = AclGraphExecutionState(persistent_buffers={})
+    entry.batch_size = 12
+    entry.static_output = torch.arange(12)
+
+    def capture(*_args: object, graph_key: tuple[object, ...], **_kwargs: object) -> None:
+        runner._graphs[graph_key] = entry
+
+    keys = []
+    with (
+        patch("xllm.python.model_executor.runners.decode_acl_graph.dist.is_initialized", return_value=True),
+        patch("xllm.python.distributed.all_gather") as gather,
+        patch("xllm.python.distributed.all_reduce_") as reduce,
+        patch.object(runner, "_prepare_graph_entry", side_effect=capture) as prepare,
+    ):
+        for rows, is_dummy in ((12, False), (6, True), (12, False)):
+            metadata = _capacity_metadata(rows, kv_length=1 if is_dummy else 8, query_width=6)
+            if is_dummy:
+                metadata.q_cu_seq_lens_host_values = [0]
+                metadata.q_cu_seq_lens = torch.tensor([0, 1], dtype=torch.int32)
+                metadata.slot_mapping = torch.tensor([-1], dtype=torch.int32)
+            metadata.dp_execution_token_counts = (rows, 12)
+            metadata.dp_is_decode = (1, 1)
+            tokens = torch.arange(rows, dtype=torch.int32)
+            prepared = runner.prepare_execution(tokens, metadata)
+            assert prepared is not None
+            key = runner.warmup(tokens, tokens, metadata, preparation=prepared)
+            keys.append(key)
+            npu = SimpleNamespace(current_stream=Mock(), stream=lambda _: nullcontext())
+            with (
+                patch.object(torch, "npu", npu, create=True),
+                patch.object(runner, "_prepare_graph_entry", return_value=runner._graphs[key]),
+            ):
+                output = runner.execute(tokens, tokens, metadata, graph_key=key, preparation=prepared)
+            torch.testing.assert_close(output, entry.static_output[:rows])
+        assert prepare.call_count == 1
+        gather.assert_not_called()
+        reduce.assert_not_called()
+    assert entry.graph.replay.call_count == 3
+    assert keys[0] == keys[1] == keys[2]
+
+
+def test_target_graph_key_is_independent_of_kv_length_with_device_lengths() -> None:
+    runner = _runner(max_batch=32, max_model_len=32, dp_size=2, fixed_dp_graph_layout=True)
+    backend = cast("SimpleNamespace", runner.attention_backend)
+    backend.uses_full_kv_graph_tables = True
+    backend.graph_token_capacity_granularity = 8
+    tokens = torch.arange(6, dtype=torch.int32)
+    keys = []
+    for kv_length in (8, 24):
+        metadata = _capacity_metadata(6, kv_length=kv_length)
+        metadata.dp_execution_token_counts = (6, 6)
+        metadata.dp_is_decode = (1, 1)
+        metadata.dp_global_kv_max_seq_lens = (kv_length, 1)
+        prepared = runner.prepare_execution(tokens, metadata)
+        assert prepared is not None
+        keys.append(runner._resolve_graph_key(tokens, prepared, None, None))
+
+    assert keys[0] == keys[1]
 
 
 def test_shared_gdn_verify_admission_uses_bound_model_capability() -> None:
@@ -297,12 +365,13 @@ class _FakeNonCausalAttentionBackend:
     is_mla = False
 
     @staticmethod
-    def prepare_metadata(metadata: SimpleNamespace, *, device_kv_lengths: bool) -> SimpleNamespace:
-        assert device_kv_lengths
+    def prepare_metadata(metadata: SimpleNamespace, *, device_kv_lengths: bool = False) -> SimpleNamespace:
+        del device_kv_lengths
+        offsets = getattr(metadata, "graph_q_cu_seq_lens_host_values", None) or metadata.q_cu_seq_lens_host_values
         return SimpleNamespace(
-            actual_seq_q=list(metadata.q_cu_seq_lens_host_values),
+            actual_seq_q=list(offsets[1:]),
             actual_seq_kv=list(metadata.kv_seq_lens_host_values),
-            query_ends=list(metadata.q_cu_seq_lens_host_values),
+            query_ends=list(offsets[1:]),
         )
 
 
@@ -329,10 +398,8 @@ def _non_causal_metadata(block_table: torch.Tensor, query_width: int = 2) -> Sim
         is_chunked_prefill=False,
         max_query_len=query_width,
         is_causal=False,
-        q_seq_lens=torch.full((sequence_count,), query_width, dtype=torch.int32),
         q_cu_seq_lens=torch.tensor([0, *query_ends], dtype=torch.int32),
-        q_cu_seq_lens_host_values=query_ends,
-        q_seq_lens_host=None,
+        q_cu_seq_lens_host_values=[0, *query_ends],
         block_table=block_table,
         slot_mapping=torch.arange(token_count, dtype=torch.int32),
         kv_seq_lens=torch.full((sequence_count,), block_cols * 4, dtype=torch.int32),
@@ -352,6 +419,65 @@ def _request_key(
     return runner._request_graph_key(input_ids, preparation)
 
 
+@pytest.mark.parametrize("phase", ["is_prefill", "is_chunked_prefill"])
+def test_non_causal_graph_rejects_prefill(phase: str) -> None:
+    runner = _non_causal_runner()
+    metadata = _non_causal_metadata(torch.zeros(1, 2, dtype=torch.int32))
+    tokens = torch.arange(2, dtype=torch.int32)
+    assert runner.prepare_execution(tokens, metadata) is not None
+    setattr(metadata, phase, True)
+    assert runner.prepare_execution(tokens, metadata) is None
+    assert not runner._graphs
+
+
+@pytest.mark.parametrize("width", [3, 5])
+def test_fixed_draft_graph_uses_host_offsets_without_reading_device_lengths(width: int) -> None:
+    backend = _FakeNonCausalAttentionBackend()
+    backend.private_swa_window = True
+    backend.group_infos = (SimpleNamespace(),)
+    runner = DecodeAclGraphRunner(
+        nn.Identity(),
+        backend,
+        torch.device("cpu"),
+        max_batch=2 * width,
+        max_model_len=16,
+        num_decode_tokens_per_req=width + 1,
+    )
+    table = torch.tensor([[2, 3], [5, 7]], dtype=torch.int32)
+    metadata = _non_causal_metadata(table, width)
+    metadata.block_table = None
+    metadata.slot_mapping = None
+    metadata.multi_block_tables = (table,)
+    # A meta tensor has a shape but cannot service item() or tolist().
+    metadata.q_cu_seq_lens = torch.empty(3, dtype=torch.int32, device="meta")
+    tokens = torch.arange(2 * width, dtype=torch.int32)
+
+    metadata.q_cu_seq_lens_host_values = [0, width - 1, 2 * width]
+    assert runner.prepare_execution(tokens, metadata) is None
+    metadata.q_cu_seq_lens_host_values = [0, width, 2 * width]
+    preparation = runner.prepare_execution(tokens, metadata)
+    assert preparation is not None
+    assert preparation.metadata.block_table is table
+    assert preparation.padded_batch_size == tokens.numel()
+    assert runner.prepare_execution(tokens[:-1], metadata) is None
+    entry = runner._allocate_entry(tokens, preparation)
+    runner._fill_entry(entry, tokens, tokens, preparation.metadata, None, decode_metadata=None)
+    assert entry.static_metadata.block_table.tolist() == [[2, 3, 2, 3], [5, 7, 5, 7]]
+    assert entry.static_input_ids.numel() == 2 * width
+    assert entry.static_metadata.q_cu_seq_lens.tolist() == [0, width, 2 * width]
+
+    idle = _non_causal_metadata(torch.zeros(1, 1, dtype=torch.int32), query_width=1)
+    idle.q_cu_seq_lens_host_values = [0]
+    idle.kv_seq_lens_host_values = [1]
+    idle.kv_seq_lens.fill_(1)
+    block = tokens[:width]
+    preparation = runner.prepare_execution(block, idle)
+    assert preparation is not None and preparation.query_width == width
+    idle_entry = runner._allocate_entry(block, preparation)
+    runner._fill_entry(idle_entry, block, block, preparation.metadata, None, decode_metadata=None)
+    assert idle_entry.kv_seq_lens_delta.tolist() == [0]
+
+
 @pytest.mark.parametrize("dp_rank,sequence_count", [(0, 1), (1, 3)])
 def test_dspark_dp_graph_uses_group_wide_complete_blocks(dp_rank: int, sequence_count: int) -> None:
     runner = _non_causal_runner(max_sequences=8, dp_size=2, dp_rank=dp_rank)
@@ -367,7 +493,6 @@ def test_dspark_dp_graph_uses_group_wide_complete_blocks(dp_rank: int, sequence_
     static = entry.static_metadata
     assert entry.static_input_ids.numel() == 8
     assert static.q_cu_seq_lens.tolist() == [0, 2, 4, 6, 8]
-    assert static.q_seq_lens.tolist() == [2] * 4
     assert static.dp_execution_token_counts == (8, 8)
     assert static.dp_is_decode == (1, 1)
     assert not static.is_prefill
@@ -603,7 +728,6 @@ def test_dspark_graph_capacity_does_not_use_model_maximum() -> None:
     runner.max_model_len = 1_048_576
     runner.attention_backend.logical_page_size = 128
     input_ids = torch.arange(2, dtype=torch.int32)
-    positions = input_ids.clone()
     metadata = _non_causal_metadata(torch.zeros(1, 128, dtype=torch.int32))
     metadata.kv_seq_lens.fill_(15 * 128)
     metadata.kv_seq_lens_host_values = [15 * 128]
@@ -793,7 +917,6 @@ def test_dspark_graph_replay_preserves_host_capacity_and_updates_device_lengths(
     for block_cols in (1, 4, 2):
         metadata = _non_causal_metadata(torch.full((1, block_cols), 20, dtype=torch.int32))
         runner._fill_entry(entry, input_ids, positions, metadata, None, decode_metadata=None)
-        assert prepared.actual_seq_q == [2]
         assert prepared.actual_seq_kv is host_bounds
         assert host_bounds == [16]
         assert entry.static_metadata.kv_seq_lens is device_lengths
@@ -1066,9 +1189,8 @@ def test_accepted_counts_refresh_in_stable_graph_buffer() -> None:
     input_ids = torch.arange(4, dtype=torch.int32)
     metadata = _capacity_metadata(4, query_width=2)
     metadata.linear_state_indices = torch.tensor([1, 2], dtype=torch.int32)
-    metadata.q_seq_lens_host = torch.tensor([2, 2], dtype=torch.int32)
+    metadata.q_cu_seq_lens_host_values = [0, 2, 4]
     metadata.q_cu_seq_lens = torch.tensor([0, 2, 4], dtype=torch.int32)
-    metadata.num_requests = metadata.q_seq_lens_host.numel()
     metadata.dp_execution_token_counts = (4, 8)
     metadata.num_accepted_tokens = torch.tensor([1, 2], dtype=torch.int32)
     metadata.num_accepted_tokens_host_values = (1, 2)
@@ -1247,8 +1369,7 @@ def test_capture_preserves_live_state_until_first_replay(
     metadata.num_accepted_tokens = torch.tensor([width, 1], dtype=torch.int32) if width > 1 else None
     metadata.num_accepted_tokens_host_values = (width, 1) if width > 1 else ()
     if width > 1:
-        metadata.num_requests = slots.numel()
-        metadata.q_seq_lens_host = torch.full((slots.numel(),), width, dtype=torch.int32)
+        metadata.q_cu_seq_lens_host_values = list(range(0, slots.numel() * width + 1, width))
         metadata.q_cu_seq_lens = torch.arange(slots.numel() + 1, dtype=torch.int32) * width
     for name, value in vars(metadata).items():
         if isinstance(value, torch.Tensor) and not name.endswith("_host"):
@@ -1320,9 +1441,14 @@ def test_capture_preserves_live_state_until_first_replay(
         assert metadata.num_accepted_tokens.tolist() == [width, 1]
 
 
-@pytest.mark.parametrize("dp_size", [1, 2])
-def test_fill_entry_refreshes_mega_moe_mask_in_place(dp_size: int) -> None:
-    runner = _runner(max_batch=8 * dp_size, dp_size=dp_size, enable_mega_moe_token_mask=True)
+@pytest.mark.parametrize(("dp_size", "fixed_layout"), [(1, False), (2, False), (2, True)])
+def test_fill_entry_refreshes_mega_moe_mask_in_place(dp_size: int, fixed_layout: bool) -> None:
+    runner = _runner(
+        max_batch=8 * dp_size,
+        dp_size=dp_size,
+        enable_mega_moe_token_mask=True,
+        fixed_dp_graph_layout=fixed_layout,
+    )
     input_ids = torch.arange(4, dtype=torch.int32)
     positions = torch.arange(4, dtype=torch.int32)
     metadata = _metadata(torch.arange(4, dtype=torch.int32))
@@ -1338,8 +1464,9 @@ def test_fill_entry_refreshes_mega_moe_mask_in_place(dp_size: int) -> None:
         "xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata",
         create=True,
     ):
-        for remote_count in (3, 1):
-            metadata.dp_execution_token_counts = (4, remote_count)[:dp_size]
+        for remote_count in (3, 0):
+            metadata.dp_execution_token_counts = (4, max(1, remote_count))[:dp_size]
+            metadata.raw_dp_execution_token_counts = (4, remote_count)[:dp_size]
             runner._fill_entry(
                 entry,
                 input_ids,
@@ -1380,7 +1507,6 @@ def test_dsa_graph_tables_use_compressed_block_counts() -> None:
     assert [tuple(table.shape) for table in tables] == [(4, 256), (4, 64), (4, 2)]
     assert all(torch.all(table == 0) for table in tables)
 
-    block_table = torch.tensor([[10, 11], [20, 21]], dtype=torch.int32)
     metadata = _metadata(torch.arange(4, dtype=torch.int32))
     metadata.kv_seq_lens_host_values = None
     metadata.paged_kv_indptr = torch.tensor([0, 1], dtype=torch.int32)
@@ -1565,7 +1691,7 @@ def test_dp_real_and_dummy_decode_share_graph_admission() -> None:
         metadata.new_cache_slots_host_values = [] if is_dummy else [301]
         metadata.dp_execution_token_counts = (1, 1)
         metadata.dp_is_decode = (1, 1)
-        metadata.is_dummy = is_dummy
+        metadata.q_cu_seq_lens_host_values = [0] if is_dummy else metadata.q_cu_seq_lens_host_values
         return metadata
 
     real_runner = DecodeAclGraphRunner(
@@ -1597,6 +1723,19 @@ def test_capture_token_limit_bounds_graph_admission() -> None:
     for rows, expected in ((8, True), (16, True), (24, False)):
         metadata = _metadata(torch.arange(rows, dtype=torch.int32))
         assert (runner.prepare_execution(torch.arange(rows), metadata) is not None) is expected
+
+
+def test_loaded_mc2_window_bounds_request_graph_on_all_dp_ranks() -> None:
+    # At width five the larger DP group's five requests round up to eight (40 token rows).
+    runner = _non_causal_runner(max_sequences=64, dp_size=2)
+    small_rank = _non_causal_metadata(torch.ones(1, 2, dtype=torch.int32), query_width=5)
+    small_rank.dp_is_decode = [True, True]
+    small_rank.dp_execution_token_counts = [5, 25]
+    tokens = torch.arange(5)
+    for limit, admitted in ((40, True), (39, False)):
+        runner.model.graph_capture_token_limit = limit
+        runner.bind_layer_caches([])
+        assert (runner.prepare_execution(tokens, small_rank) is not None) is admitted
 
 
 @pytest.mark.parametrize("field", ["has_initial_state", "linear_state_indices"])
@@ -1698,7 +1837,6 @@ def test_non_causal_graph_variants_preserve_request_rows_at_equal_token_counts()
         assert entry.static_input_ids.numel() == 6
         assert static.block_table.shape[0] == sequences
         assert static.kv_seq_lens.shape == (sequences,)
-        assert static.q_seq_lens.tolist() == [width] * sequences
         assert static.q_cu_seq_lens.tolist() == list(range(0, 7, width))
         torch.testing.assert_close(entry.static_input_ids, tokens)
     assert len(entries) == 3
@@ -1725,15 +1863,12 @@ def test_non_causal_admission_uses_token_capacity_and_preserves_complete_request
 
 
 @pytest.mark.parametrize("width", [1, 3])
-@pytest.mark.parametrize("leading_zero", [False, True])
-def test_request_admission_reads_only_host_query_values(width: int, leading_zero: bool) -> None:
+def test_request_admission_reads_only_host_query_values(width: int) -> None:
     runner = DecodeAclGraphRunner(
         nn.Identity(), _FakeNonCausalAttentionBackend(), torch.device("cpu"), max_batch=6, max_model_len=8
     )
     metadata = _non_causal_metadata(torch.zeros(2, 2, dtype=torch.int32), query_width=width)
-    if leading_zero:
-        metadata.q_cu_seq_lens_host_values.insert(0, 0)
-    metadata.q_seq_lens = object()
+    metadata.q_cu_seq_lens = object()
 
     preparation = runner.prepare_execution(torch.arange(2 * width, dtype=torch.int32), metadata)
 
@@ -1742,7 +1877,7 @@ def test_request_admission_reads_only_host_query_values(width: int, leading_zero
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("q_cu_seq_lens_host_values", [1, 4]), ("q_cu_seq_lens_host_values", None), ("kv_seq_lens_host_values", None)],
+    [("q_cu_seq_lens_host_values", [1, 4]), ("kv_seq_lens_host_values", None)],
 )
 def test_request_admission_rejects_invalid_host_lengths(field: str, value: list[int] | None) -> None:
     runner = _non_causal_runner(max_sequences=2)

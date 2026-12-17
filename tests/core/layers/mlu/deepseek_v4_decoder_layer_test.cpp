@@ -23,6 +23,7 @@ limitations under the License.
 #include <unordered_map>
 #include <vector>
 
+#include "core/framework/model/seq_lens.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "framework/model/model_args.h"
 #include "framework/model_context/model_context.h"
@@ -302,13 +303,10 @@ class DeepseekV4DecoderLayerTest : public ::testing::Test {
     dsa->kv_cu_seq_lens = torch::tensor(kv_cu, int_options);
     dsa->q_seq_lens = torch::tensor(q_seq, int_options);
     dsa->kv_seq_lens = torch::tensor(kv_seq, int_options);
-    dsa->seq_lens_q = dsa->q_seq_lens;
     dsa->seq_lens = dsa->kv_seq_lens;
     dsa->input_positions = torch::tensor(input_positions, int_options);
     dsa->actual_seq_lengths_query = dsa->q_cu_seq_lens;
     dsa->actual_seq_lengths_kv = dsa->kv_seq_lens;
-    dsa->max_seqlen_q = dsa->q_seq_lens.max();
-    dsa->max_seqlen_kv = dsa->kv_seq_lens.max();
     dsa->swa_history_lens = torch::zeros({batch_size}, int_options);
     dsa->swa_context_lens = torch::arange(1, total_tokens + 1, int_options);
     dsa->swa_max_history_len = 0;
@@ -333,9 +331,8 @@ class DeepseekV4DecoderLayerTest : public ::testing::Test {
     metadata.use_ragged_kv_ = true;
     metadata.q_cu_seq_lens = dsa->q_cu_seq_lens;
     metadata.kv_cu_seq_lens = dsa->kv_cu_seq_lens;
-    metadata.q_seq_lens = dsa->q_seq_lens;
     metadata.kv_seq_lens = dsa->kv_seq_lens;
-    metadata.set_query_lengths(std::move(q_seq));
+    metadata.q_cu_seq_lens_host_ = util::query_start_loc<int64_t>(q_seq);
     metadata.max_seq_len = dsa->kv_seq_lens.max().item<int64_t>();
     metadata.total_kv_len = dsa->kv_seq_lens.sum().item<int64_t>();
     metadata.compute_dtype = "float";

@@ -47,7 +47,7 @@ if command -v apt-get >/dev/null 2>&1; then
         gdb ccache numactl libnuma-dev zstd libzstd-dev \
         libboost-all-dev cmake libssl-dev patchelf pkg-config libmsgpack-cxx-dev \
         python3-dev python3-pip zlib1g-dev rustc cargo \
-        libgoogle-glog-dev libgtest-dev libjsoncpp-dev libjemalloc-dev \
+        libgtest-dev libjsoncpp-dev libjemalloc-dev \
         liburing-dev libnl-3-dev libnl-route-3-dev
     locale-gen zh_CN.UTF-8
     apt-get clean
@@ -62,7 +62,7 @@ elif command -v yum >/dev/null 2>&1; then
         gdb ccache numactl numactl-libs numactl-devel zstd zstd-devel \
         boost-devel cmake make openssl-devel \
         patchelf pkgconf-pkg-config python3-devel zlib-devel rust cargo \
-        glog-devel gtest-devel jsoncpp-devel jemalloc-devel liburing-devel \
+        gtest-devel jsoncpp-devel jemalloc-devel liburing-devel \
         libnl3
     yum clean all
     rm -rf /var/cache/yum
@@ -142,4 +142,5 @@ VCPKG_BINARY_SOURCES="clear;files,/opt/xllm/vcpkg-cache,readwrite" \
 "$VCPKG_ROOT/vcpkg" list --x-install-root=/tmp/xllm-vcpkg-installed \
     > /opt/xllm/vcpkg-manifest/packages.txt
 git -C "$VCPKG_ROOT" rev-parse HEAD > /opt/xllm/vcpkg-manifest/vcpkg.commit
+bash "$SCRIPT_DIR/install_etcd_cpp.sh" /tmp/xllm-vcpkg-installed
 rm -rf /tmp/xllm-vcpkg-installed "$VCPKG_ROOT/buildtrees" "$VCPKG_ROOT/packages"

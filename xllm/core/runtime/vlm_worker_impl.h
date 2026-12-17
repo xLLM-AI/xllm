@@ -15,53 +15,18 @@ limitations under the License.
 
 #pragma once
 
-#include <cstdint>
-#include <functional>
-#include <optional>
-
-#include "core/runtime/forward_params.h"
-#include "runtime/worker_impl.h"
+#include "core/runtime/decoder_worker_impl.h"
 
 namespace xllm {
 
-class VLMWorkerImpl : public WorkerImpl {
+class VLMWorkerImpl : public DecoderWorkerImpl {
  public:
-  enum class ForwardSyncPolicy : int8_t {
-    LEGACY = 0,
-    NO_SYNC,
-  };
+  using DecoderWorkerImpl::DecoderWorkerImpl;
 
-  VLMWorkerImpl(const ParallelArgs& parallel_args,
-                const torch::Device& device,
-                const runtime::Options& options,
-                bool is_input_release_deferred = false);
-
-  ~VLMWorkerImpl() override = default;
-
-  // initialize model, cache manager. blocking call
   bool init_model(ModelContext& context) override;
-
-  std::optional<ForwardOutput> step(const ForwardInput& input) override;
 
  protected:
   bool virtual_memory_sleep(MasterStatus master_status) override;
-
-  std::optional<ForwardOutput> step_for_schedule_overlap(
-      const ForwardInput& input,
-      const std::function<void()>& prepare_sampling = {}) override;
-
- private:
-  std::optional<ForwardOutput> execute_no_sync_on_stream(
-      const ForwardInput& input,
-      Stream& compute_stream,
-      ForwardCompletion completion,
-      const std::function<void()>& prepare_sampling = {}) override;
-
-  std::optional<ForwardOutput> step_internal(
-      const ForwardInput& input,
-      ForwardSyncPolicy sync_policy = ForwardSyncPolicy::LEGACY,
-      ForwardCompletion completion = ForwardCompletion::CALLER_MANAGED,
-      const std::function<void()>& prepare_sampling = {});
 };
 
 }  // namespace xllm

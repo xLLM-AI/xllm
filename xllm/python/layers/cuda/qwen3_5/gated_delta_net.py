@@ -231,12 +231,6 @@ class CudaQwen3_5GatedDeltaNet(nn.Module):
             if has_initial_state is None:
                 raise RuntimeError("has_initial_state is required by Qwen3.5 prefill")
             cu_seqlens = metadata.q_cu_seq_lens
-            if cu_seqlens is None:
-                cu_seqlens = torch.arange(
-                    state_indices.numel() + 1,
-                    dtype=torch.int32,
-                    device=hidden.device,
-                )
             output = self._prefill(
                 mixed_qkv,
                 a,

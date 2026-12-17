@@ -643,9 +643,9 @@ class MiniMaxH3Denoiser(nn.Module):
             operations.extend(("minimax_h3_rainfusion_selector", "minimax_h3_rainfusion_attention"))
         deterministic = os.getenv("HCCL_DETERMINISTIC") in {"true", "strict"}
         deterministic_tp4 = tp_collectives is not None and tp.size == 4 and sp.size == 1 and deterministic
-        packed_rows = (
-            () if deterministic or rainfusion_enabled else _TOKEN_SHARDED_FFN_PACKED_ROWS.get((tp.size, sp.size), ())
-        )
+        # T2VA RainFusion preserves the TP4/SP1 dense path's token layout.
+        sharded_ffn = not deterministic and (not rainfusion_enabled or (tp.size, sp.size) == (4, 1))
+        packed_rows = _TOKEN_SHARDED_FFN_PACKED_ROWS.get((tp.size, sp.size), ()) if sharded_ffn else ()
         if tp_collectives is not None:
             operations.extend(("matmul_all_reduce", "matmul_reduce_scatter"))
             if deterministic_tp4 or packed_rows:
@@ -791,7 +791,11 @@ class MiniMaxH3Denoiser(nn.Module):
         grid_h: int,
         grid_w: int,
         steps: int,
+        *,
+        wide: bool = False,
     ) -> tuple["MinimaxH3RainfusionRequest | None", str]:
+        from dataclasses import replace
+
         from xllm_kernel.ops.attention.rainfusion.backend import (
             SPARSE_MIDDLE_STEPS,
             MinimaxH3RainfusionBackend,
@@ -803,13 +807,16 @@ class MiniMaxH3Denoiser(nn.Module):
             return None, "unsupported_native_step_count"
         if video_start + grid_t * grid_h * grid_w != valid_rows:
             return None, "unsupported_native_geometry"
+        policy = SPARSE_MIDDLE_STEPS
+        if wide:
+            policy = replace(policy, name="sparse-wide-steps", step_begin=4, step_end=46)
         return MinimaxH3RainfusionBackend().prepare(
             valid_rows,
             video_start,
             grid_t,
             grid_h,
             grid_w,
-            SPARSE_MIDDLE_STEPS,
+            policy,
             self.model.proj_in.weight.device,
         )
 

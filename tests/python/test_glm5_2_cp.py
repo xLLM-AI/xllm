@@ -703,13 +703,8 @@ def test_glm_attention_reuse_updates_index_cache() -> None:
             reuse_topk_indices=True,
         )
 
-    attention.indexer._project_key.assert_called_once_with(hidden)
-    attention.indexer._update_index_cache.assert_called_once()
-    cache_args = attention.indexer._update_index_cache.call_args.args
-    assert cache_args[0] is attention.indexer._project_key.return_value
-    assert cache_args[1] is backend.mla_index_context.return_value
-    assert cache_args[2][0] is rope[2]
-    assert cache_args[2][1] is rope[3]
+    attention.indexer.refresh_key_cache.assert_called_once_with(hidden, backend.mla_index_context.return_value, rope[4])
+    attention.indexer.select_qli.assert_not_called()
     assert topk is previous_topk
 
 
@@ -863,12 +858,7 @@ def test_glm_attention_fused_decode_preprocesses_and_writes_cache_once(
         cache_is_preprocessed=True,
     )
     if reuse_topk_indices:
-        indexer._project_key.assert_called_once_with(hidden)
-        indexer._update_index_cache.assert_called_once_with(
-            indexer._project_key.return_value,
-            backend.mla_index_context.return_value,
-            rope[4],
-        )
+        indexer.refresh_key_cache.assert_called_once_with(hidden, backend.mla_index_context.return_value, rope[4])
         indexer.select_qli.assert_not_called()
     torch.testing.assert_close(output, projected.reshape(num_tokens, 2))
     assert topk is previous_topk
@@ -961,12 +951,7 @@ def test_glm_attention_dynamic_fused_decode_reuses_topk_after_cache_write() -> N
     assert dynamic_preprocess.call_args.args[9] is rope[3]
     static_preprocess.assert_not_called()
     torch.testing.assert_close(dynamic_preprocess.call_args.args[10], torch.arange(2))
-    attention.indexer._project_key.assert_called_once_with(hidden)
-    attention.indexer._update_index_cache.assert_called_once_with(
-        attention.indexer._project_key.return_value,
-        backend.mla_index_context.return_value,
-        rope[4],
-    )
+    attention.indexer.refresh_key_cache.assert_called_once_with(hidden, backend.mla_index_context.return_value, rope[4])
     attention.indexer.select_qli.assert_not_called()
     backend.execute_mla.assert_called_once_with(
         q_latent,

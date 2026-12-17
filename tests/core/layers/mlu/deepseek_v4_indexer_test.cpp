@@ -28,6 +28,7 @@ limitations under the License.
 #include <vector>
 
 #include "common/global_flags.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/util/linalg.h"
 #include "framework/model/model_params.h"
 #include "framework/state_dict/state_dict.h"
@@ -178,14 +179,10 @@ ModelParams make_c128_params(BatchForwardType batch_forward_type,
   params.meta.batch_forward_type = batch_forward_type;
   params.meta.num_sequences = num_sequences;
   params.meta.actual_num_sequences = num_sequences;
-  params.meta.q_max_seq_len = max_seq_len(q_cu_lens);
   params.meta.kv_max_seq_len = max_seq_len(kv_cu_lens);
-  params.attention.host.q_seq_lens = per_seq_lens(q_cu_lens);
   params.attention.host.kv_seq_lens = per_seq_lens(kv_cu_lens);
-  params.attention.host.q_cu_seq_lens.assign(q_cu_lens.begin() + 1,
+  params.attention.host.q_cu_seq_lens.assign(q_cu_lens.begin(),
                                              q_cu_lens.end());
-  params.attention.device.q_seq_lens =
-      torch::tensor(params.attention.host.q_seq_lens, torch::kInt32);
   params.attention.device.kv_seq_lens =
       torch::tensor(params.attention.host.kv_seq_lens, torch::kInt32);
   params.attention.device.q_cu_seq_lens =
@@ -336,11 +333,7 @@ TEST(DeepseekV4DSAMetadataBuilderTest, SyncsPrefillSeqLensToAttentionMetadata) {
   EXPECT_TRUE(torch::equal(metadata.kv_cu_seq_lens,
                            torch::tensor({0, 9, 17}, torch::kInt32)));
   EXPECT_TRUE(
-      torch::equal(metadata.q_seq_lens, torch::tensor({9, 8}, torch::kInt32)));
-  EXPECT_TRUE(
       torch::equal(metadata.kv_seq_lens, torch::tensor({9, 8}, torch::kInt32)));
-  EXPECT_TRUE(
-      torch::equal(metadata.dsa_metadata->q_seq_lens, metadata.q_seq_lens));
   EXPECT_TRUE(
       torch::equal(metadata.dsa_metadata->kv_seq_lens, metadata.kv_seq_lens));
 }
@@ -514,22 +507,23 @@ class DeepseekV4IndexerTest : public ::testing::Test {
     dsa->index_c4_seq_lens = torch::tensor(c4_lens, int_options);
     dsa->actual_seq_lengths_query = dsa->q_cu_seq_lens;
     dsa->actual_seq_lengths_kv = dsa->kv_seq_lens;
-    dsa->seq_lens_q = dsa->q_seq_lens;
     dsa->seq_lens = dsa->kv_seq_lens;
 
     torch::Tensor c4_bt = make_block_table(c4_blocks).to(device_);
     torch::Tensor c4_slot_mapping =
         torch::tensor(c4_slots, torch::TensorOptions().dtype(torch::kInt32))
             .to(device_);
+    std::tie(dsa->compressed_sin_table, dsa->compressed_cos_table) =
+        make_compressed_tables(*dsa, device_);
     metadata.dsa_metadata = dsa;
-    metadata.use_ragged_kv_ = !(chunked);
+    metadata.use_ragged_kv_ = !chunked;
     metadata.use_paged_prefill_ = chunked;
-    metadata.set_query_lengths({q_lens.begin(), q_lens.end()});
+    metadata.q_cu_seq_lens_host_ = util::query_start_loc<int64_t>(
+        std::vector<int32_t>{q_lens.begin(), q_lens.end()});
     metadata.max_seq_len = static_cast<int64_t>(total_c4_rows);
     metadata.total_kv_len = total_c4_rows;
     metadata.q_cu_seq_lens = dsa->q_cu_seq_lens;
     metadata.kv_cu_seq_lens = dsa->kv_cu_seq_lens;
-    metadata.q_seq_lens = dsa->q_seq_lens;
     metadata.kv_seq_lens = dsa->kv_seq_lens;
     metadata.block_table = c4_bt;
     metadata.slot_mapping = c4_slot_mapping;
@@ -720,8 +714,6 @@ TEST_F(DeepseekV4IndexerTest, PrefillReturnsKernelSparseSlots) {
 
   auto [index_cache, compress_index_state] = make_states(2);
   DeepseekV4IndexerCacheRefs cache_refs = make_cache_refs(metadata, 2);
-  auto [compressed_sin, compressed_cos] =
-      make_compressed_tables(*metadata.dsa_metadata, device_);
   DeepseekV4Indexer indexer =
       DeepseekV4Indexer(DeepseekV4IndexerImpl(config_.dim,
                                               config_.index_n_heads,
@@ -737,10 +729,7 @@ TEST_F(DeepseekV4IndexerTest, PrefillReturnsKernelSparseSlots) {
                                                       index_cache,
                                                       compress_index_state,
                                                       metadata,
-                                                      cache_refs,
-                                                      true,
-                                                      compressed_sin,
-                                                      compressed_cos);
+                                                      cache_refs);
 
   test::verify_tensor_close(
       index_cache.cpu().slice(0, 1, 5).squeeze(1).squeeze(1).to(
@@ -797,8 +786,6 @@ TEST_F(DeepseekV4IndexerTest, UsesExplicitC4RefsWithDuplicateTokenCaches) {
       reference(x, qr, weights, ref_kv_state, ref_score_state, metadata);
 
   auto [index_cache, compress_index_state] = make_states(1);
-  auto [compressed_sin, compressed_cos] =
-      make_compressed_tables(*metadata.dsa_metadata, device_);
   DeepseekV4Indexer indexer =
       DeepseekV4Indexer(DeepseekV4IndexerImpl(config_.dim,
                                               config_.index_n_heads,
@@ -814,10 +801,7 @@ TEST_F(DeepseekV4IndexerTest, UsesExplicitC4RefsWithDuplicateTokenCaches) {
                                                       index_cache,
                                                       compress_index_state,
                                                       metadata,
-                                                      cache_refs,
-                                                      true,
-                                                      compressed_sin,
-                                                      compressed_cos);
+                                                      cache_refs);
 
   torch::Tensor expected_sparse = sparse_slot_ref(
       expected.topk, expected.context_lens, metadata, selected_block_table);
@@ -856,8 +840,6 @@ TEST_F(DeepseekV4IndexerTest, DecodeReturnsKernelSparseSlots) {
   indexer->load_state_dict(make_state_dict(weights));
 
   AttentionMetadata warmup_metadata = make_metadata({3}, {0}, {{1}}, {}, false);
-  auto [warmup_sin, warmup_cos] =
-      make_compressed_tables(*warmup_metadata.dsa_metadata, device_);
   torch::Tensor warmup_x =
       seeded("dsv4.indexer.decode.warm.x", {3, config_.dim}, torch::kBFloat16);
   torch::Tensor warmup_qr = seeded("dsv4.indexer.decode.warm.qr",
@@ -868,16 +850,11 @@ TEST_F(DeepseekV4IndexerTest, DecodeReturnsKernelSparseSlots) {
                    index_cache,
                    compress_index_state,
                    warmup_metadata,
-                   warmup_refs,
-                   true,
-                   warmup_sin,
-                   warmup_cos);
+                   warmup_refs);
 
   AttentionMetadata metadata = make_metadata({1}, {3}, {{1}}, {1}, false);
   const int64_t batch_size = 1;
   DeepseekV4IndexerCacheRefs cache_refs = make_cache_refs(metadata, batch_size);
-  auto [compressed_sin, compressed_cos] =
-      make_compressed_tables(*metadata.dsa_metadata, device_);
   metadata.use_ragged_kv_ = false;
   metadata.use_paged_prefill_ = false;
   torch::Tensor x =
@@ -901,10 +878,7 @@ TEST_F(DeepseekV4IndexerTest, DecodeReturnsKernelSparseSlots) {
                                                       index_cache,
                                                       compress_index_state,
                                                       metadata,
-                                                      cache_refs,
-                                                      false,
-                                                      compressed_sin,
-                                                      compressed_cos);
+                                                      cache_refs);
   test::verify_tensor_close(index_cache.cpu()[1][0][0].to(torch::kFloat32),
                             expected.kv[0].to(torch::kFloat32),
                             /*rtol=*/2e-2,
@@ -942,8 +916,6 @@ TEST_F(DeepseekV4IndexerTest, ChunkedPrefillReturnsKernelSparseSlots) {
 
   AttentionMetadata history_metadata =
       make_metadata({5}, {0}, {{1, 2}}, {1}, false);
-  auto [history_sin, history_cos] =
-      make_compressed_tables(*history_metadata.dsa_metadata, device_);
   torch::Tensor history_x = seeded(
       "dsv4.indexer.chunk.history.x", {5, config_.dim}, torch::kBFloat16);
   torch::Tensor history_qr = seeded("dsv4.indexer.chunk.history.qr",
@@ -966,15 +938,10 @@ TEST_F(DeepseekV4IndexerTest, ChunkedPrefillReturnsKernelSparseSlots) {
                    index_cache,
                    compress_index_state,
                    history_metadata,
-                   history_refs,
-                   true,
-                   history_sin,
-                   history_cos);
+                   history_refs);
 
   AttentionMetadata metadata = make_metadata({3}, {5}, {{1, 2}}, {2}, true);
   DeepseekV4IndexerCacheRefs cache_refs = make_cache_refs(metadata, 1);
-  auto [compressed_sin, compressed_cos] =
-      make_compressed_tables(*metadata.dsa_metadata, device_);
   torch::Tensor x =
       seeded("dsv4.indexer.chunk.x", {3, config_.dim}, torch::kBFloat16);
   torch::Tensor qr = seeded(
@@ -991,10 +958,7 @@ TEST_F(DeepseekV4IndexerTest, ChunkedPrefillReturnsKernelSparseSlots) {
                                                       index_cache,
                                                       compress_index_state,
                                                       metadata,
-                                                      cache_refs,
-                                                      true,
-                                                      compressed_sin,
-                                                      compressed_cos);
+                                                      cache_refs);
 
   test::verify_tensor_close(index_cache.cpu()[2][0][0].to(torch::kFloat32),
                             expected.kv[0].to(torch::kFloat32),

@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "tiktoken_tokenizer.h"
+#include "core/framework/tokenizer/tiktoken_tokenizer.h"
 
 #include <absl/strings/escaping.h>
 #include <absl/strings/numbers.h>
@@ -30,7 +30,7 @@ limitations under the License.
 #include <string>
 #include <string_view>
 
-#include "sentencepiece/util.h"
+#include "core/framework/tokenizer/tokenizers/tokenizers.h"
 
 namespace xllm {
 
@@ -336,24 +336,12 @@ std::string TiktokenTokenizer::decode(const Slice<int32_t>& ids,
   }
 
   std::string data = ss.str();
-  absl::string_view bytes(data);
-
-  // replace unfinished UTF-8 bytes with U+FFFD.
-  std::stringstream utf8_ss;
-  size_t offset = 0;
-  while (offset < bytes.size()) {
-    size_t consumed = 0;
-    const bool is_valid = sentencepiece::string_util::IsValidDecodeUTF8(
-        bytes.substr(offset), &consumed);
-    if (is_valid) {
-      utf8_ss << bytes.substr(offset, consumed);
-    } else {
-      utf8_ss << "\xEF\xBF\xBD";
-      break;
-    }
-    offset += consumed;
+  const size_t valid = tokenizers_valid_utf8_prefix(data.data(), data.size());
+  if (valid < data.size()) {
+    // A partial character can span multiple tokens during streaming.
+    data.replace(valid, std::string::npos, "\xEF\xBF\xBD");
   }
-  return utf8_ss.str();
+  return data;
 }
 
 std::string TiktokenTokenizer::decode_token(int32_t id) const {

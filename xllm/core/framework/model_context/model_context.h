@@ -19,6 +19,7 @@ limitations under the License.
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "core/common/flash_comm1_context.h"
 #include "core/framework/model/model_args.h"
@@ -70,6 +71,14 @@ class ModelContext {
                std::string speculative_algorithm = {});
 
   const ModelArgs& get_model_args() const { return model_args_; }
+
+  const std::vector<int32_t>& cache_history_ratios() const {
+    return cache_history_ratios_;
+  }
+
+  void set_cache_history_ratios(const std::vector<int32_t>& ratios) {
+    cache_history_ratios_ = ratios;
+  }
 
   const QuantArgs& get_quant_args() const { return quant_args_; }
 
@@ -162,6 +171,7 @@ class ModelContext {
   std::string model_impl_;
   std::string extension_impl_;
   ModelArgs model_args_;
+  std::vector<int32_t> cache_history_ratios_;
   int32_t num_speculative_tokens_ = 0;
   std::string speculative_algorithm_;
   bool is_draft_engine_ = false;

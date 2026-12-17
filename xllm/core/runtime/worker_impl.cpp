@@ -129,32 +129,27 @@ void prepare_linear_state_mask(ModelParams& input_params) {
   auto& mask = input_params.linear_state_validity_mask;
   mask.clear();
   const auto& cached_tokens = input_params.attention.host.kv_cache_tokens_nums;
-  const auto& query_lengths = input_params.attention.host.q_seq_lens;
+  const auto& q_cu_seq_lens = input_params.attention.host.q_cu_seq_lens;
+  const size_t num_requests = q_cu_seq_lens.size() - 1;
 #if defined(USE_MLU)
   auto& state_ids = input_params.embedding.linear_state_ids;
-  if (cached_tokens.empty() && query_lengths.empty() && state_ids.empty()) {
+  if (cached_tokens.empty() && num_requests == 0 && state_ids.empty()) {
     state_ids = {kPaddingLinearStateId};
     return;
   }
-  CHECK_EQ(query_lengths.size(), state_ids.size());
+  CHECK_EQ(num_requests, state_ids.size());
 #else
-  if (input_params.meta.q_max_seq_len == 0 ||
-      input_params.meta.num_sequences == 0) {
+  if (q_cu_seq_lens.back() == 0 || input_params.meta.num_sequences == 0) {
     return;
   }
 #endif
-  CHECK(!cached_tokens.empty())
-      << "linear-state input requires host KV cache token counts";
 #if defined(USE_MUSA)
   const bool padded_decode = input_params.meta.batch_forward_type.is_decode();
+  CHECK(padded_decode
+            ? !cached_tokens.empty() && cached_tokens.size() <= num_requests
+            : cached_tokens.size() == num_requests);
 #else
-  constexpr bool padded_decode = false;
-#endif
-  CHECK(padded_decode ? cached_tokens.size() <= query_lengths.size()
-                      : cached_tokens.size() == query_lengths.size());
-#if defined(USE_NPU) || defined(USE_MUSA)
-  util::fill_query_start_loc(input_params.parallel.query_start_loc,
-                             Slice<int32_t>(query_lengths));
+  CHECK_EQ(cached_tokens.size(), num_requests);
 #endif
   mask.reserve(cached_tokens.size());
   for (int32_t count : cached_tokens) {
@@ -246,13 +241,6 @@ void WorkerImpl::initialize_eplb(const ModelContext& context) {
     if (!options_.is_draft_engine()) {
       eplb_executor_ = std::make_unique<EplbExecutor>(*model_, device_);
     }
-  }
-}
-
-void WorkerImpl::prepare_expert_input(ExpertInput& input) const {
-  if (expert_load_data_.defined()) {
-    // Python/TORCH models also record loads without NPU mapping metadata.
-    input.expert_load_data = expert_load_data_;
   }
 }
 
@@ -349,7 +337,7 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
     }
     create_options.layer_cache_owned(std::move(layer_cache_owned));
   }
-  if (create_options.enable_indexer_cache()) {
+  if (create_options.enable_indexer_cache() && !cache_layout_->is_grouped()) {
     CHECK_EQ(kv_cache_shape.has_index_cache_scale_shape(),
              create_options.enable_indexer_cache_quant())
         << "Indexer cache shape and worker quantization config must agree.";
@@ -827,13 +815,7 @@ void build_dummy_forward_input(ForwardInput& input,
   input.input_params.embedding.linear_state_indices = torch::zeros(
       {query_width}, token_options.dtype(torch::kInt32).device(device));
   if (ModelConfig::is_python_model_impl(context.get_model_impl())) {
-    auto& execution_batch = input.input_params.meta.execution_batch;
-    execution_batch.num_reqs = 0;
-    execution_batch.num_tokens = query_width;
-    execution_batch.num_scheduled_tokens.clear();
-    execution_batch.num_computed_tokens.clear();
-    execution_batch.is_prefilling.clear();
-    execution_batch.query_start_loc = {0};
+    input.input_params.meta.is_prefilling_.emplace();
   }
 }
 
@@ -942,6 +924,9 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
   auto& params = processed_input.input_params;
   params.meta.num_speculative_tokens = options_.num_speculative_tokens();
   prepare_model_input(processed_input);
+  if (expert_load_data_.defined()) {
+    params.expert.expert_load_data = expert_load_data_;
+  }
   if (params.meta.num_sequences != 0 ||
       (processed_input.token_ids.defined() &&
        processed_input.token_ids.numel() != 0)) {
@@ -974,7 +959,6 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
     if (owns_npu_parallel_input_prepare() && uses_npu_dp_ep_padding()) {
       prepare_dp_ep_padding(params);
     }
-    prepare_expert_input(params.expert);
 #endif
 
     if (has_request_state_cache()) {
@@ -1449,7 +1433,7 @@ torch::Tensor WorkerImpl::compute_logits(
     const ModelOutput& model_output,
     const SamplingParameters& sampling_params,
     const ParallelInput& parallel,
-    bool return_selected_hidden,
+    LmHeadOutput lm_head_output,
     torch::Tensor& indices,
     torch::Tensor& selected_hidden) {
   if (sampling_params.num_sample_seqs() == 0) {
@@ -1464,7 +1448,13 @@ torch::Tensor WorkerImpl::compute_logits(
   }
   const bool reuse_lm_head_hidden = options_.num_speculative_tokens() > 0 &&
                                     !model_output.aux_hidden_states.defined();
-  if (return_selected_hidden || reuse_lm_head_hidden) {
+  if (lm_head_output == LmHeadOutput::HIDDEN_ONLY) {
+    selected_hidden =
+        hidden_states.index_select(/*dim=*/0, indices.to(torch::kLong));
+    return {};
+  }
+  if (lm_head_output == LmHeadOutput::LOGITS_AND_HIDDEN ||
+      reuse_lm_head_hidden) {
     torch::Tensor logits =
         model_->logits(hidden_states, indices, selected_hidden);
     if (!selected_hidden.defined()) {
@@ -1840,12 +1830,12 @@ void WorkerImpl::prepare_mla_prefixcache_inputs(ModelParams& input_params) {
       input_params.meta.num_sequences > 0 &&
       input_params.attention.device.kv_cache_tokens_nums.defined() &&
       input_params.attention.device.kv_cache_tokens_nums.numel() > 0 &&
-      input_params.attention.device.q_seq_lens.defined() &&
-      input_params.attention.device.q_seq_lens.numel() > 0;
+      input_params.attention.host.q_cu_seq_lens.size() > 1;
   if (!has_prefixcache_metadata) {
     return;
   }
-  const auto& q_seq_lens = input_params.attention.host.q_seq_lens;
+  const auto q_seq_lens_host =
+      util::make_q_seq_lens(input_params.attention.host.q_cu_seq_lens);
   const auto& cached_tokens = input_params.attention.host.kv_cache_tokens_nums;
   const int32_t sum_prefix =
       std::accumulate(cached_tokens.begin(), cached_tokens.end(), int32_t{0});
@@ -1857,23 +1847,22 @@ void WorkerImpl::prepare_mla_prefixcache_inputs(ModelParams& input_params) {
       torch::empty({sum_prefix, context_.get_model_args().qk_rope_head_dim()},
                    torch::TensorOptions().dtype(dtype_).device(device_));
 
+  const auto q_seq_lens = input_params.attention.device.q_cu_seq_lens.diff();
   input_params.attention.device.ring_cur_seqlen =
-      torch::stack({input_params.attention.device.q_seq_lens,
-                    input_params.attention.device.q_seq_lens})
-          .to(device_);
+      torch::stack({q_seq_lens, q_seq_lens}).to(device_);
 
   input_params.attention.device.ring_cache_seqlen =
       torch::stack(
-          {input_params.attention.device.q_seq_lens,
+          {q_seq_lens,
            input_params.attention.device.kv_cache_tokens_nums.to(device_)})
           .to(device_);
 
-  input_params.attention.host.ring_cur_seqlen = q_seq_lens;
+  input_params.attention.host.ring_cur_seqlen = q_seq_lens_host;
   input_params.attention.host.ring_cur_seqlen.insert(
       input_params.attention.host.ring_cur_seqlen.end(),
-      q_seq_lens.begin(),
-      q_seq_lens.end());
-  input_params.attention.host.ring_cache_seqlen = q_seq_lens;
+      q_seq_lens_host.begin(),
+      q_seq_lens_host.end());
+  input_params.attention.host.ring_cache_seqlen = q_seq_lens_host;
   input_params.attention.host.ring_cache_seqlen.insert(
       input_params.attention.host.ring_cache_seqlen.end(),
       cached_tokens.begin(),

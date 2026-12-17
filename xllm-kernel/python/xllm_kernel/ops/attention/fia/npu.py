@@ -3,14 +3,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import TypeVar
+from functools import cache
+from typing import TYPE_CHECKING, TypeVar
 
 import torch
 
 from xllm_kernel.ops.attention.fia import FUSED_ATTENTION_CONTRACT, FusedAttention
 from xllm_kernel.platform import PlatformEnum, current_platform
 from xllm_kernel.registry import register_kernel
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 _Result = TypeVar("_Result")
 _SPLIT_ROPE_ARGUMENTS = {
@@ -22,15 +25,49 @@ _SPLIT_ROPE_ARGUMENTS = {
 }
 
 
-def _split_rope_adapter(operator: Callable[..., _Result]) -> Callable[..., _Result]:
+@cache
+def _compressed_mask(device: torch.device) -> torch.Tensor:
+    return torch.ones((2048, 2048), dtype=torch.int8).triu_(1).to(device)
+
+
+def _fia_adapter(operator: Callable[..., _Result], *, split_rope: bool = False) -> Callable[..., _Result]:
     def call(
-        query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, causal: bool = False, **options: object
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        q_cu_seq_lens: Sequence[int] | torch.Tensor | None = None,
+        causal: bool = False,
+        sliding_window: int = 0,
+        **options: object,
     ) -> _Result:
-        if causal:
+        if query.ndim in (3, 4):
+            options.setdefault("input_layout", "TND" if query.ndim == 3 else "BNSD")
+        layout = options.get("input_layout")
+        paged = options.get("block_table") is not None
+        if q_cu_seq_lens is not None:
+            query_ends = options.setdefault("actual_seq_lengths", q_cu_seq_lens[1:])
+            if layout == "TND" and not paged:
+                options.setdefault("actual_seq_lengths_kv", query_ends)
+        if paged:
+            if key.ndim == 4:
+                options.setdefault("num_key_value_heads", key.shape[2])
+                key = key.view(*key.shape[:2], -1)
+                value = value.view(*value.shape[:2], -1)
+            options.setdefault("block_size", key.shape[1])
+        if layout in ("TND", "BNSD"):
+            options.setdefault("num_heads", query.shape[1])
+            if not paged:
+                options.setdefault("num_key_value_heads", key.shape[1])
+        if sliding_window > 0:
+            options.update(sparse_mode=4, pre_tokens=sliding_window - 1, next_tokens=0 if causal else 2_147_483_647)
+        elif causal:
             options["sparse_mode"] = 3
-        return operator(
-            query, key, value, **{_SPLIT_ROPE_ARGUMENTS.get(name, name): value for name, value in options.items()}
-        )
+        if (causal or sliding_window > 0) and "atten_mask" not in options:
+            options["atten_mask"] = _compressed_mask(query.device)
+        if split_rope:
+            options = {_SPLIT_ROPE_ARGUMENTS.get(name, name): value for name, value in options.items()}
+        return operator(query, key, value, **options)
 
     return call
 
@@ -45,9 +82,9 @@ if current_platform.is_npu():
     ):
         _fia_v2 = torch.ops.npu.npu_fused_infer_attention_score_v2
         _split_rope = FusedAttention(
-            run=_split_rope_adapter(_fia_v2.default),
-            out=_split_rope_adapter(_fia_v2.out),
-            workspace=_split_rope_adapter(torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace),
+            run=_fia_adapter(_fia_v2.default, split_rope=True),
+            out=_fia_adapter(_fia_v2.out, split_rope=True),
+            workspace=_fia_adapter(torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace, split_rope=True),
         )
 
     register_kernel(
@@ -60,9 +97,9 @@ if current_platform.is_npu():
         contract=FUSED_ATTENTION_CONTRACT,
     )(
         FusedAttention(
-            run=_fia.default,
-            out=_fia.out,
-            workspace=torch_npu._npu_fused_infer_attention_score_get_max_workspace,
+            run=_fia_adapter(_fia.default),
+            out=_fia_adapter(_fia.out),
+            workspace=_fia_adapter(torch_npu._npu_fused_infer_attention_score_get_max_workspace),
             with_separate_rope=_split_rope,
         )
     )

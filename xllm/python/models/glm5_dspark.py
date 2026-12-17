@@ -100,7 +100,13 @@ class Glm5DSparkAttention(Attention):
         dtype = cfg.dtype
         heads, _ = mla_head_split(cfg.n_heads, cfg.tp_size)
         super().__init__(
-            heads, 1, cfg.kv_lora_rank + cfg.qk_rope_head_dim, cfg.head_dim**-0.5, 0, layer_id, causal=cfg.causal
+            num_heads=heads,
+            num_kv_heads=1,
+            head_dim=cfg.kv_lora_rank + cfg.qk_rope_head_dim,
+            sliding_window=0,
+            layer_id=layer_id,
+            causal=cfg.causal,
+            scale=cfg.head_dim**-0.5,
         )
         self.cfg = cfg
         self.qk_rope_head_dim = cfg.qk_rope_head_dim

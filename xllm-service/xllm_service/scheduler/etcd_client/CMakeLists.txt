@@ -10,8 +10,7 @@ cc_library(
     etcd_client.cpp
   DEPS
     :common
-    cpprest
-    etcd-cpp-api
+    etcd-cpp-api-core
     glog::glog
     nlohmann_json::nlohmann_json
 )

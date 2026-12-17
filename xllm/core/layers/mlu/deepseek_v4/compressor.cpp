@@ -166,7 +166,7 @@ torch::Tensor CompressorImpl::forward_prefill(
       /*cu_seqlens=*/attn_metadata.q_cu_seq_lens,
       /*positions=*/dsa.input_positions.to(torch::kInt32).contiguous(),
       /*ape=*/ape_,
-      /*max_seqlen=*/attn_metadata.max_query_len(),
+      /*max_seqlen=*/util::max_query_len(attn_metadata.q_cu_seq_lens_host_),
       /*overlap=*/overlap_,
       /*compressed_kv=*/compressed_kv);
 
@@ -263,7 +263,7 @@ torch::Tensor CompressorImpl::forward(
     std::optional<torch::Tensor> projected_kv,
     std::optional<torch::Tensor> projected_score) {
   if (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
-      attn_metadata.max_query_len() > 1) {
+      util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1) {
     return forward_prefill(attn_metadata,
                            hidden_states,
                            kv_cache,

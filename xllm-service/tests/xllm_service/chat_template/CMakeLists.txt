@@ -32,10 +32,10 @@ cc_test(
 
 cc_test(
   NAME
-    deepseek_v4_cpp_chat_template_test
+    chat_template_factory_test
   SRCS
-    deepseek_v4_cpp_chat_template_test.cpp
+    chat_template_factory_test.cpp
   DEPS
-    :deepseek_v4_cpp_chat_template
+    :chat_template_factory
     GTest::gtest_main
 )

@@ -15,14 +15,14 @@
 
 from __future__ import annotations
 
-from itertools import accumulate
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
 import torch
 from xllm_kernel.ops.attention.kda import causal_conv1d, causal_conv1d_update_v2, chunk_kda_fwd, recurrent_kda
 from xllm_kernel.ops.normalization import l2_norm
 
-from xllm.python.attention.backend import resolve_linear_state_io_indices
+from xllm.python.attention.backend import execution_q_cu_seq_lens, resolve_linear_state_io_indices
 from xllm.python.model_executor.forward_context import (
     get_execution_buffer,
     in_acl_graph,
@@ -121,7 +121,7 @@ class KdaLinearAttentionMixin:
             not is_prefill
             and checkpoint_stride is not None
             and checkpoint_stride > 1
-            and batch_size * seq_len > metadata.num_requests
+            and batch_size * seq_len > metadata.q_cu_seq_lens.numel() - 1
         ):
             if idx is None:
                 raise RuntimeError("KDA checkpoint decode requires linear-state slots")
@@ -204,32 +204,9 @@ class KdaLinearAttentionMixin:
         if num_seqs == batch_size:
             mixed_qkv = self._causal_conv1d(mixed_qkv, conv_state, conv_weight, activation, is_prefill=is_prefill)
         else:
-            q_cu = metadata.q_cu_seq_lens
-            assert q_cu is not None, "multi-sequence linear attention needs q_cu_seq_lens"
-            host_values = getattr(metadata, "q_cu_seq_lens_host_values", None)
-            if host_values is not None and len(host_values) == num_seqs + 1:
-                q_cu_list = host_values
-            elif host_values is not None and len(host_values) == num_seqs:
-                q_cu_list = [0, *map(int, host_values)]
-            else:
-                q_seq_lens_host = getattr(metadata, "q_seq_lens_host", None)
-                if (
-                    q_seq_lens_host is not None
-                    and q_seq_lens_host.device.type == "cpu"
-                    and q_seq_lens_host.numel() == num_seqs
-                ):
-                    q_cu_list = list(accumulate(map(int, q_seq_lens_host.tolist()), initial=0))
-                else:
-                    if q_cu is None:
-                        raise RuntimeError("multi-sequence linear attention needs q_cu_seq_lens")
-                    if q_cu.numel() != num_seqs + 1:
-                        raise RuntimeError(
-                            f"KDA query/state metadata length mismatch: q_cu={q_cu.numel()}, state={num_seqs}"
-                        )
-                    if q_cu.device.type != "cpu":
-                        raise RuntimeError("NPU KDA multi-sequence prefill requires host q_cu_seq_lens metadata")
-                    q_cu_list = [int(value) for value in q_cu.to(torch.int64).tolist()]
-            del host_values
+            q_cu_list = list(execution_q_cu_seq_lens(metadata))
+            if len(q_cu_list) != num_seqs + 1:
+                raise RuntimeError("KDA query offsets must match the state rows")
             mixed_qkv = self._causal_conv1d(
                 mixed_qkv, conv_state, conv_weight, activation, query_start_loc=q_cu_list, is_prefill=is_prefill
             )
@@ -273,7 +250,7 @@ class KdaLinearAttentionMixin:
             g_tnd = g.reshape(-1, num_heads_local, head_dim).contiguous()
             b_tnd = b.reshape(-1, num_heads_local).contiguous()
             if num_seqs != batch_size:
-                cu_seqlens = q_cu.to(torch.int32)
+                cu_seqlens = metadata.q_cu_seq_lens.to(torch.int32)
             elif seq_len == 1:
                 # B independent single-token sequences.
                 if in_graph:
@@ -407,21 +384,20 @@ class KdaLinearAttentionMixin:
         layer_id: int,
     ) -> torch.Tensor:
         device = mixed_qkv.device
-        num_seqs = metadata.num_requests
+        num_seqs = metadata.q_cu_seq_lens.numel() - 1
         if num_seqs == 0 or mixed_qkv.shape[0] != 1 or mixed_qkv.shape[2] % num_seqs:
             raise ValueError("KDA checkpoint decode requires uniform rows per sequence")
         rows_per_seq = mixed_qkv.shape[2] // num_seqs
         if idx.numel() != num_seqs:
             raise ValueError("KDA checkpoint decode requires one state index per request")
         in_graph = in_acl_graph()
-        q_seq_lens_host = getattr(metadata, "q_seq_lens_host", None)
+        q_cu_seq_lens = execution_q_cu_seq_lens(metadata)
         if (
             not in_graph
-            and q_seq_lens_host is not None
-            and q_seq_lens_host.numel() == num_seqs
+            and len(q_cu_seq_lens) == num_seqs + 1
             and self._kda_validated_query_shape != (num_seqs, rows_per_seq)
         ):
-            if any(length != rows_per_seq for length in q_seq_lens_host.tolist()):
+            if any(end - start != rows_per_seq for start, end in pairwise(q_cu_seq_lens)):
                 raise ValueError("KDA checkpoint decode requires uniform query lengths")
             self._kda_validated_query_shape = (num_seqs, rows_per_seq)
         head_dim = gate.shape[-1]

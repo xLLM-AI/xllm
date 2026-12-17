@@ -272,7 +272,6 @@ KVCacheCapacity LLMEngine::estimate_kv_cache_capacity(
                            dtype_,
                            dp_local_tp_size_,
                            worker_clients_,
-                           /*is_multimodal=*/false,
                            initial_weight_reservation_bytes_)
       .plan(initialize_virtual_memory);
 }
@@ -368,6 +367,11 @@ bool LLMEngine::allocate_kv_cache(
     options.linear_state_num_slots(
         static_cast<int32_t>(kv_cache_cap.num_linear_state_blocks()));
   }
+  if (!is_draft_engine && args_.enable_swa_bounded_replay()) {
+    CHECK_GT(kv_cache_cap.c1_count(), 0);
+    CHECK_GT(kv_cache_cap.c2_count(), 0);
+    options.enable_swa_bounded_replay(true);
+  }
 
   if (is_draft_engine &&
       SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm())) {
@@ -457,16 +461,6 @@ ForwardOutput LLMEngine::step(BatchGroup& batch) {
 
   auto results =
       dispatch_worker_step(worker_clients_, forward_inputs, dp_local_size_);
-
-  // Every worker must have produced a value before EPLB consumes all results
-  // and before promotions are committed to the shared prefix cache below; a
-  // failed worker must not reach those non-reversible steps.
-  for (uint32_t worker_rank = 0; worker_rank < worker_clients_num_;
-       ++worker_rank) {
-    CHECK(results[worker_rank].value().has_value())
-        << "Failed to execute model, result has no value";
-  }
-
   forward_input_factory_->acknowledge_shared_kv_cache();
 
   if (eplb_controller_ != nullptr && !options_.enable_schedule_overlap() &&

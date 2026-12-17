@@ -2,13 +2,7 @@
 """Launch the prepared TileLang kernels on the caller's current NPU stream."""
 
 import ctypes
-import os
-import subprocess
-import sys
-import sysconfig
-import tempfile
 from functools import cache
-from pathlib import Path
 from typing import Any
 
 import torch
@@ -20,37 +14,18 @@ from xllm_kernel.registry import register_kernel
 
 @cache
 def prepare_v41_kernels() -> dict[str, Any]:
-    from xllm_kernel.ops._tilelang import VECTOR_CORES
+    from xllm_kernel.ops._tilelang import load_isolated_kernels
 
-    # The binary embeds Python. sys.executable can point at the server itself.
-    python = Path(sysconfig.get_path("scripts")) / f"python{sys.version_info.major}.{sys.version_info.minor}"
-    package = Path(__file__).resolve().parents[4]
-    env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(package), env.get("PYTHONPATH"))))
-    # TileLang and the CANN operator compiler used to load W8A8 weights
-    # can load incompatible TVM libraries. Only load the JIT launchers here.
-    with tempfile.TemporaryDirectory(prefix="xllm-dsv41-") as directory:
-        subprocess.run(
-            [str(python), "-m", "xllm_kernel.ops.attention.dsv41._compile", directory, str(VECTOR_CORES)],
-            env=env,
-            check=True,
-        )
-        ptr, integer, real = ctypes.c_void_p, ctypes.c_int32, ctypes.c_float
-        signatures = {
-            **{f"rope_{dim}_{heads}": [ptr] * 4 + [integer] * 3 for dim in (128, 512) for heads in (1, 8)},
-            "swa": [ptr] * 6 + [integer, integer],
-            "key": [ptr] * 4 + [integer, real],
-            "query": [ptr] * 3 + [integer],
-            "c2": [ptr] * 4 + [integer, real],
-            "c2_decode": [ptr] * 7 + [integer, real],
-        }
-        functions = {}
-        for name, arguments in signatures.items():
-            call = ctypes.CDLL(str(Path(directory) / f"{name}.so")).call
-            call.argtypes = [*arguments, ptr]
-            call.restype = None
-            functions[name] = call
-        return functions
+    ptr, integer, real = ctypes.c_void_p, ctypes.c_int32, ctypes.c_float
+    signatures = {
+        **{f"rope_{dim}_{heads}": [ptr] * 4 + [integer] * 3 for dim in (128, 512) for heads in (1, 8)},
+        "swa": [ptr] * 6 + [integer, ctypes.c_int64],
+        "key": [ptr] * 4 + [integer, real],
+        "query": [ptr] * 3 + [integer],
+        "c2": [ptr] * 4 + [integer, real],
+        "c2_decode": [ptr] * 7 + [integer, real],
+    }
+    return load_isolated_kernels("xllm_kernel.ops.attention.dsv41._compile", signatures, "xllm-dsv41-")
 
 
 def _require_tensors(device: torch.device, dtype: torch.dtype, *values: torch.Tensor) -> None:
@@ -95,7 +70,7 @@ def _swa_rope_cache(
 ) -> None:
     if value.ndim != 2 or value.size(1) != 512 or cache.ndim != 2 or cache.size(1) != 512:
         raise ValueError("SWA RoPE needs 512-wide KV rows")
-    if not 0 < cache.size(0) <= 2**21 or slots.numel() != value.size(0) or offsets.numel() < 64:
+    if cache.size(0) == 0 or slots.numel() != value.size(0) or offsets.numel() < 64:
         raise ValueError("invalid SWA cache capacity, slots or swap offsets")
     _check_rope(value, cos, sin, offsets)
     _require_tensors(value.device, torch.bfloat16, cache)

@@ -24,21 +24,6 @@ limitations under the License.
 
 #include <string_view>
 
-#include "sentencepiece.pb.h"
-#include "sentencepiece/sentencepiece_processor.h"
-
-#define RETURN_FALSE_IF_ERROR(expr)  \
-  do {                               \
-    const auto _status = expr;       \
-    if (!_status.ok()) return false; \
-  } while (0)
-
-#define RETURN_IF_ERROR(expr)  \
-  do {                         \
-    const auto _status = expr; \
-    if (!_status.ok()) return; \
-  } while (0)
-
 namespace xllm_service {
 
 SentencePieceTokenizer::SentencePieceTokenizer(const std::string_view& dir_path,
@@ -55,7 +40,6 @@ SentencePieceTokenizer::SentencePieceTokenizer(const std::string_view& dir_path,
 
   // add special tokens and construct special token regex
   if (!args.special_tokens().empty()) {
-    const auto vocab_size = sp_processor_.GetPieceSize();
     load_special_tokens(args.special_tokens());
   }
 
@@ -119,11 +103,15 @@ bool SentencePieceTokenizer::encode_internal(const std::string_view& text,
     return true;
   }
 
-  sentencepiece::SentencePieceText spt;
-  RETURN_FALSE_IF_ERROR(sp_processor_.Encode({text.data(), text.size()}, &spt));
-  for (const auto& sp : spt.pieces()) {
-    ids->emplace_back(sp.id());
+  // Encode clears its output, so preserve prefix IDs and earlier segments.
+  if (ids->empty()) {
+    return sp_processor_.Encode(text, ids).ok();
   }
+  std::vector<int32_t> segment;
+  if (!sp_processor_.Encode(text, &segment).ok()) {
+    return false;
+  }
+  ids->insert(ids->end(), segment.begin(), segment.end());
   return true;
 }
 
@@ -186,9 +174,8 @@ void SentencePieceTokenizer::decode_internal(const Slice<int32_t>& ids,
     return;
   }
 
-  sentencepiece::SentencePieceText spt;
-  std::vector<std::string> pieces;
-  const int num_pieces = sp_processor_.GetPieceSize();
+  std::vector<absl::string_view> pieces;
+  const int32_t num_pieces = sp_processor_.GetPieceSize();
   pieces.reserve(end - start);
   for (size_t i = start; i < end; ++i) {
     const auto id = ids[i];
@@ -198,8 +185,10 @@ void SentencePieceTokenizer::decode_internal(const Slice<int32_t>& ids,
     }
     pieces.emplace_back(sp_processor_.IdToPiece(id));
   }
-  RETURN_IF_ERROR(sp_processor_.Decode(pieces, &spt));
-  (*ss) << spt.text();
+  std::string text;
+  if (sp_processor_.Decode(pieces, &text).ok()) {
+    (*ss) << text;
+  }
 }
 
 std::string SentencePieceTokenizer::decode(const Slice<int32_t>& ids,

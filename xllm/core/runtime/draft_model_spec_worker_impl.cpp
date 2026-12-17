@@ -199,6 +199,7 @@ DraftModelSpecWorkerImpl::DraftModelSpecWorkerImpl(
         return std::make_unique<
             SpeculativeModelWorkerImpl<LLMWorkerImpl, decltype(prepare_input)>>(
             std::move(prepare_input),
+            &impl_->context_,
             draft_parallel_args,
             device,
             draft_opts,

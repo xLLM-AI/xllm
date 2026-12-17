@@ -155,18 +155,12 @@ GraphPersistentParam::GraphPersistentParam(const ModelArgs& args,
   persistent_num_accepted_tokens_ = torch::ones(
       {metadata_capacity}, torch::dtype(torch::kInt).device(device));
 
-  q_seq_lens_ = torch::zeros({metadata_capacity},
-                             torch::dtype(torch::kInt).device(device));
   kv_seq_lens_ = torch::zeros({metadata_capacity},
                               torch::dtype(torch::kInt).device(device));
-  seq_lens_default_ = torch::ones({metadata_capacity}, q_seq_lens_.options());
+  seq_lens_default_ = torch::ones({metadata_capacity}, kv_seq_lens_.options());
   if (supports_mla_graph_kv_bucketing_) {
-    persistent_host_q_seq_lens_.assign(static_cast<size_t>(metadata_capacity),
-                                       1);
     persistent_host_kv_seq_lens_.assign(static_cast<size_t>(metadata_capacity),
                                         1);
-    capture_host_q_seq_lens_.assign(static_cast<size_t>(metadata_capacity), 1);
-    capture_host_kv_seq_lens_.assign(static_cast<size_t>(metadata_capacity), 1);
   }
 
   // Block table tensors with maximum possible size
@@ -209,8 +203,6 @@ GraphPersistentParam::GraphPersistentParam(const ModelArgs& args,
                     torch::dtype(dtype).device(device));
   }
 
-  q_cu_seq_lens_default_ = torch::zeros(
-      {metadata_capacity + 1}, torch::dtype(torch::kInt).device(device));
   q_cu_seq_lens_ = torch::zeros({metadata_capacity + 1},
                                 torch::dtype(torch::kInt).device(device));
 
@@ -540,7 +532,6 @@ void GraphPersistentParam::update_bound_decode_inputs(
   CHECK_EQ(positions.numel(), total_tokens);
   const int64_t batch_size = params.meta.num_sequences;
   const auto& attention = params.attention.device;
-  CHECK_GE(attention.q_seq_lens.numel(), batch_size);
   CHECK_GE(attention.kv_seq_lens.numel(), batch_size);
   CHECK_GE(attention.new_cache_slots.numel(), total_tokens);
   CHECK_GE(attention.block_tables.size(0), batch_size);
@@ -551,7 +542,6 @@ void GraphPersistentParam::update_bound_decode_inputs(
   CHECK_LE(block_table_len, persistent_block_tables_.size(1));
 
   copy_graph_prefix(persistent_positions_, positions, total_tokens);
-  copy_graph_prefix(q_seq_lens_, attention.q_seq_lens, batch_size);
   copy_graph_prefix(kv_seq_lens_, attention.kv_seq_lens, batch_size);
   copy_graph_prefix(
       persistent_new_cache_slots_, attention.new_cache_slots, total_tokens);
@@ -594,18 +584,14 @@ std::optional<ModelParams> GraphPersistentParam::update(
   const uint32_t actual_num_tokens = tokens.size(0);
   const int32_t q_max_seq_len = std::max(params.meta.q_max_seq_len, /*b=*/1);
   const bool use_fia_decode = uses_fia_decode(q_max_seq_len);
-  const int64_t actual_seq_len_rows =
-      std::ssize(params.attention.host.q_seq_lens);
+  const auto& q_cu_seq_lens_host = params.attention.host.q_cu_seq_lens;
+  const int64_t actual_seq_len_rows = std::ssize(q_cu_seq_lens_host) - 1;
   const int64_t actual_batch_size = params.meta.num_sequences > 0
                                         ? params.meta.num_sequences
                                         : params.meta.actual_num_sequences;
   const int64_t padded_batch_size = padded_num_tokens / q_max_seq_len;
   const auto& q_cu_seq_lens = params.attention.device.q_cu_seq_lens;
-  const bool input_has_query_start_loc =
-      q_cu_seq_lens.defined() &&
-      q_cu_seq_lens.numel() == actual_seq_len_rows + 1;
-  const bool graph_has_query_start_loc =
-      input_has_query_start_loc || is_hybrid_linear_attention_;
+  CHECK_EQ(q_cu_seq_lens.numel(), actual_seq_len_rows + 1);
   const bool has_accepted_tokens = params.num_accepted_tokens.defined();
   CHECK_EQ(std::ssize(params.attention.host.kv_seq_lens), actual_seq_len_rows);
   CHECK_LE(actual_seq_len_rows, padded_batch_size);
@@ -632,23 +618,16 @@ std::optional<ModelParams> GraphPersistentParam::update(
   }
   const int64_t decode_mask_tokens =
       update_eplb_decode_token_mask(params, padded_num_tokens);
-  for (const auto [destination, source] :
-       {std::pair{&q_seq_lens_, &params.attention.device.q_seq_lens},
-        std::pair{&kv_seq_lens_, &params.attention.device.kv_seq_lens}}) {
-    destination->copy_(seq_lens_default_, /*non_blocking=*/true);
-    if (actual_seq_len_rows > 0 && source->defined() && source->dim() >= 1 &&
-        source->numel() > 0) {
-      const int64_t copy_len =
-          std::min(actual_seq_len_rows, source->size(/*dim=*/0));
-      copy_graph_prefix(*destination, *source, copy_len);
-    }
+  const auto& kv_seq_lens = params.attention.device.kv_seq_lens;
+  kv_seq_lens_.copy_(seq_lens_default_, /*non_blocking=*/true);
+  if (actual_seq_len_rows > 0 && kv_seq_lens.defined() &&
+      kv_seq_lens.dim() > 0) {
+    copy_graph_prefix(
+        kv_seq_lens_,
+        kv_seq_lens,
+        std::min(actual_seq_len_rows, kv_seq_lens.size(/*dim=*/0)));
   }
   if (q_max_seq_len > 1 && padded_batch_size > actual_seq_len_rows) {
-    q_seq_lens_
-        .slice(/*dim=*/0,
-               /*start=*/actual_seq_len_rows,
-               /*end=*/padded_batch_size)
-        .fill_(q_max_seq_len);
     kv_seq_lens_.slice(/*dim=*/0, actual_seq_len_rows, padded_batch_size)
         .fill_(q_max_seq_len);
   }
@@ -774,25 +753,16 @@ std::optional<ModelParams> GraphPersistentParam::update(
         .slice(/*dim=*/0, /*start=*/0, /*end=*/embedding_tokens)
         .copy_(embedding, /*non_blocking=*/true);
   }
-  q_cu_seq_lens_.copy_(q_cu_seq_lens_default_, /*non_blocking=*/true);
-  if (q_cu_seq_lens.defined() && q_cu_seq_lens.numel() > 0) {
-    const int64_t query_offset_count =
-        actual_seq_len_rows + input_has_query_start_loc;
-    const int64_t start =
-        graph_has_query_start_loc && !input_has_query_start_loc;
-    q_cu_seq_lens_.narrow(/*dim=*/0, start, query_offset_count)
-        .copy_(q_cu_seq_lens.narrow(/*dim=*/0, /*start=*/0, query_offset_count),
-               /*non_blocking=*/true);
-    if (padded_batch_size > actual_seq_len_rows) {
-      auto padded_offsets = q_cu_seq_lens_.narrow(
-          /*dim=*/0,
-          actual_seq_len_rows + graph_has_query_start_loc,
-          padded_batch_size - actual_seq_len_rows);
-      torch::arange_out(padded_offsets,
-                        (actual_seq_len_rows + 1) * q_max_seq_len,
-                        (padded_batch_size + 1) * q_max_seq_len,
-                        q_max_seq_len);
-    }
+  copy_graph_prefix(q_cu_seq_lens_, q_cu_seq_lens, actual_seq_len_rows + 1);
+  if (padded_batch_size > actual_seq_len_rows) {
+    const auto num_padded_requests = padded_batch_size - actual_seq_len_rows;
+    auto padded_offsets = q_cu_seq_lens_.narrow(
+        /*dim=*/0, actual_seq_len_rows + 1, num_padded_requests);
+    const auto last_offset = q_cu_seq_lens_host.back();
+    torch::arange_out(padded_offsets,
+                      last_offset + q_max_seq_len,
+                      last_offset + (num_padded_requests + 1) * q_max_seq_len,
+                      q_max_seq_len);
   }
 
   if (is_hybrid_linear_attention_ && q_max_seq_len == 1 && !use_fia_decode) {
@@ -830,14 +800,12 @@ std::optional<ModelParams> GraphPersistentParam::update(
 
   const auto& host_lengths = params.attention.host;
   if (supports_mla_graph_kv_bucketing_) {
-    const auto update_host_lengths = [&](const std::vector<int32_t>& source,
-                                         std::vector<int32_t>& destination) {
-      const auto end =
-          std::copy(source.begin(), source.end(), destination.begin());
-      std::fill(end, destination.begin() + padded_batch_size, q_max_seq_len);
-    };
-    update_host_lengths(host_lengths.kv_seq_lens, persistent_host_kv_seq_lens_);
-    update_host_lengths(host_lengths.q_seq_lens, persistent_host_q_seq_lens_);
+    const auto end = std::copy(host_lengths.kv_seq_lens.begin(),
+                               host_lengths.kv_seq_lens.end(),
+                               persistent_host_kv_seq_lens_.begin());
+    std::fill(end,
+              persistent_host_kv_seq_lens_.begin() + padded_batch_size,
+              q_max_seq_len);
   }
 
   if (tiling_data_.defined() && update_paged_attention_plan &&
@@ -901,60 +869,21 @@ std::optional<ModelParams> GraphPersistentParam::update(
     // Set persistent buffers in graph_params.
     graph_params->attention.device.kv_seq_lens =
         kv_seq_lens_.slice(/*dim=*/0, /*start=*/0, /*end=*/padded_batch_size);
-    graph_params->attention.device.q_seq_lens =
-        q_seq_lens_.slice(/*dim=*/0, /*start=*/0, /*end=*/padded_batch_size);
     graph_params->meta.actual_num_sequences =
         static_cast<int32_t>(actual_seq_len_rows);
     if (supports_mla_graph_kv_bucketing_) {
-      std::vector<int32_t> capture_host_kv_seq_lens_vec =
-          persistent_host_kv_seq_lens_;
-      std::vector<int32_t> capture_host_q_seq_lens_vec =
-          persistent_host_q_seq_lens_;
-      const bool use_mla_capture_host_lens = for_capture && q_max_seq_len == 1;
-      if (use_mla_capture_host_lens) {
-        const int32_t capture_kv_seq_len =
-            get_mla_capture_kv_seq_len_bucket(params, options_);
-        std::fill(capture_host_kv_seq_lens_vec.begin(),
-                  capture_host_kv_seq_lens_vec.begin() + padded_batch_size,
-                  capture_kv_seq_len);
-        std::fill(capture_host_q_seq_lens_vec.begin(),
-                  capture_host_q_seq_lens_vec.begin() + padded_batch_size,
-                  1);
+      auto& kv_lens = graph_params->attention.host.kv_seq_lens;
+      if (for_capture && q_max_seq_len == 1) {
+        kv_lens.assign(padded_batch_size,
+                       get_mla_capture_kv_seq_len_bucket(params, options_));
+      } else {
+        kv_lens.assign(
+            persistent_host_kv_seq_lens_.begin(),
+            persistent_host_kv_seq_lens_.begin() + padded_batch_size);
       }
-      CHECK_LE(static_cast<size_t>(padded_batch_size),
-               capture_host_kv_seq_lens_.size())
-          << "padded_batch_size exceeds capture host seq lens capacity";
-      std::copy(capture_host_kv_seq_lens_vec.begin(),
-                capture_host_kv_seq_lens_vec.begin() + padded_batch_size,
-                capture_host_kv_seq_lens_.begin());
-      std::copy(capture_host_q_seq_lens_vec.begin(),
-                capture_host_q_seq_lens_vec.begin() + padded_batch_size,
-                capture_host_q_seq_lens_.begin());
-      const std::vector<int32_t>& graph_host_kv_seq_lens_vec =
-          use_mla_capture_host_lens ? capture_host_kv_seq_lens_vec
-                                    : persistent_host_kv_seq_lens_;
-      const std::vector<int32_t>& graph_host_q_seq_lens_vec =
-          use_mla_capture_host_lens ? capture_host_q_seq_lens_vec
-                                    : persistent_host_q_seq_lens_;
-      graph_params->attention.host.kv_seq_lens.assign(
-          graph_host_kv_seq_lens_vec.begin(),
-          graph_host_kv_seq_lens_vec.begin() + padded_batch_size);
-      graph_params->attention.host.q_seq_lens.assign(
-          graph_host_q_seq_lens_vec.begin(),
-          graph_host_q_seq_lens_vec.begin() + padded_batch_size);
-      graph_params->attention.host.graph_kv_seq_lens_data =
-          (use_mla_capture_host_lens ? capture_host_kv_seq_lens_
-                                     : persistent_host_kv_seq_lens_)
-              .data();
-      graph_params->attention.host.graph_q_seq_lens_data =
-          (use_mla_capture_host_lens ? capture_host_q_seq_lens_
-                                     : persistent_host_q_seq_lens_)
-              .data();
     } else {
       graph_params->attention.host.kv_seq_lens.resize(padded_batch_size,
                                                       q_max_seq_len);
-      graph_params->attention.host.q_seq_lens.resize(padded_batch_size,
-                                                     q_max_seq_len);
     }
     graph_params->meta.num_sequences = static_cast<int32_t>(padded_batch_size);
     graph_params->enable_graph = true;
@@ -1014,12 +943,8 @@ std::optional<ModelParams> GraphPersistentParam::update(
       graph_params->num_accepted_tokens = persistent_num_accepted_tokens_.slice(
           /*dim=*/0, /*start=*/0, /*end=*/padded_batch_size);
     }
-    if (q_cu_seq_lens.defined()) {
-      graph_params->attention.device.q_cu_seq_lens = q_cu_seq_lens_.slice(
-          /*dim=*/0,
-          /*start=*/0,
-          /*end=*/padded_batch_size + graph_has_query_start_loc);
-    }
+    graph_params->attention.device.q_cu_seq_lens = q_cu_seq_lens_.slice(
+        /*dim=*/0, /*start=*/0, /*end=*/padded_batch_size + 1);
 
     // Replace dp/cp ep padding with slices of persistent buffers so that
     // the graph records stable device addresses.  Each slice has the same
@@ -1039,16 +964,10 @@ std::optional<ModelParams> GraphPersistentParam::update(
               /*dim=*/0, /*start=*/0, /*end=*/padded_num_tokens);
     }
 
-    auto& qsl = graph_params->parallel.query_start_loc;
-    qsl.reserve(padded_batch_size + 1);
-    util::fill_query_start_loc(qsl, Slice<int32_t>(host_lengths.q_seq_lens));
-    for (int64_t i = actual_seq_len_rows; i < padded_batch_size; ++i) {
-      qsl.emplace_back(qsl.back() + q_max_seq_len);
-    }
+    util::append_indptr(graph_params->attention.host.q_cu_seq_lens,
+                        q_max_seq_len,
+                        padded_batch_size - actual_seq_len_rows);
 
-    if (graph_has_query_start_loc) {
-      graph_params->attention.host.q_cu_seq_lens.assign(qsl.begin(), qsl.end());
-    }
     if (has_accepted_tokens) {
       if (!params.num_accepted_tokens_host.empty()) {
         const int64_t copy_size = std::min<int64_t>(

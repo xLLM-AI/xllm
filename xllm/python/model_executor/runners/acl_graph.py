@@ -72,13 +72,13 @@ def device_capture_lock(device: torch.device) -> object:
 @dataclass(slots=True)
 class StaticGraphAttentionMetadata:
     slot_mapping: torch.Tensor
-    q_cu_seq_lens: torch.Tensor | None = None
-    q_cu_seq_lens_host_values: list[int] | None = None
+    q_cu_seq_lens: torch.Tensor
+    q_cu_seq_lens_host_values: Sequence[int]
+    graph_q_cu_seq_lens_host_values: Sequence[int] | None = None
     kv_seq_lens_host: torch.Tensor | None = None
     kv_seq_lens_host_values: list[int] | None = None
     fia_workspace_kv_length: int | None = None
     fixed_graph_kv_bound: bool = False
-    q_seq_lens_host: torch.Tensor | None = None
     new_cache_slots_host_values: list[int] | None = None
     block_table: torch.Tensor | None = None
     shared_full_block_table: torch.Tensor | None = None
@@ -93,15 +93,11 @@ class StaticGraphAttentionMetadata:
     has_initial_state: torch.Tensor | None = None
     dp_execution_token_counts: Sequence[int] = ()
     dp_is_decode: tuple[int, ...] = ()
-    q_seq_lens: torch.Tensor | None = None
     is_prefill: bool = False
     is_chunked_prefill: bool = False
     mega_moe_token_mask: torch.Tensor | None = None
     is_mixed: bool = False
-    is_dummy: bool = False
-    max_query_len: int = 1
     is_causal: bool = True
-    num_requests: int = 0
     local_slot_mapping: torch.Tensor | None = None
     kv_split_size: int = 1
     kv_split_rank: int = 0
@@ -188,7 +184,7 @@ class AclGraphRunner(BaseRunner):
                 )
             entry.is_padding = is_padding
         is_padding.fill_(True)
-        is_padding[: input_batch.query_start_loc[input_batch.num_reqs]].fill_(False)
+        is_padding[: input_batch.query_start_loc[-1]].fill_(False)
         graph_input_batch = input_batch.bind_graph_inputs(
             entry.static_input_ids,
             entry.static_positions,
@@ -318,6 +314,12 @@ class AclGraphRunner(BaseRunner):
             self._update_stream.wait_event(self._replay_done_event)
             self._update_graph_tasks(self._update_stream, entry.graph_tasks)
             self._update_done_event.record(self._update_stream)
+        self._record_replay_done(stream)
+
+    def _record_replay_done(self, stream: torch.npu.Stream) -> None:
+        """Mark the latest replay, which the next task update must not overtake."""
+        if self._replay_done_event is None:
+            self._replay_done_event = torch.npu.Event()
         self._replay_done_event.record(stream)
 
     @cached_property
@@ -351,28 +353,33 @@ class AclGraphRunner(BaseRunner):
                 # Rebuild warmup-derived tensors inside capture.
                 layer_shared_cache=entry.layer_shared_cache.copy(),
             )
-        with nullcontext() if context is None else forward_context(context), torch.npu.stream(stream):
+        capture_scope = getattr(self.model, "acl_graph_capture_context", None) if context is not None else None
+        with (
+            torch.npu.stream(stream),
+            nullcontext() if context is None else forward_context(context),
+            capture_scope(entry.static_input_ids) if capture_scope is not None else nullcontext(),
+        ):
             for _ in range(_CAPTURE_WARMUP_STEPS):
                 forward(entry)
 
-        if context is None:
-            stream.synchronize()
-        else:
-            torch.npu.synchronize()
-            capture_context = AclGraphCaptureContext(stream, [])
-            context = replace(context, acl_graph=capture_context, layer_shared_cache=entry.layer_shared_cache)
-            entry.graph_tasks = capture_context.tasks
-        entry.graph = torch.npu.NPUGraph()
-        with (
-            nullcontext() if context is None else forward_context(context),
-            torch.npu.graph(
-                entry.graph,
-                pool=_get_graph_pool(),
-                stream=stream,
-                capture_error_mode="global" if context is None else self._capture_error_mode,
-            ),
-        ):
-            output = forward(entry)
+            if context is None:
+                stream.synchronize()
+            else:
+                torch.npu.synchronize()
+                capture_context = AclGraphCaptureContext(stream, [])
+                context = replace(context, acl_graph=capture_context, layer_shared_cache=entry.layer_shared_cache)
+                entry.graph_tasks = capture_context.tasks
+            entry.graph = torch.npu.NPUGraph()
+            with (
+                nullcontext() if context is None else forward_context(context),
+                torch.npu.graph(
+                    entry.graph,
+                    pool=_get_graph_pool(),
+                    stream=stream,
+                    capture_error_mode="global" if context is None else self._capture_error_mode,
+                ),
+            ):
+                output = forward(entry)
 
         if context is not None:
             if entry.execution_state.serial_buffers is not None:
@@ -427,9 +434,21 @@ class AclGraphRunner(BaseRunner):
     def _update_graph_tasks(
         stream: torch.npu.Stream,
         graph_tasks: list[AclGraphTask],
+        *,
+        ahead: bool = False,
     ) -> None:
+        """Write new parameters into captured tasks; written ahead, their replay waits for `_release_graph_tasks`."""
         for task in graph_tasks:
             torch.npu.graph_task_update_begin(stream, task.handle)
             task.update()
             torch.npu.graph_task_update_end(stream)
+            if not ahead:
+                task.event.record(stream)
+
+    @staticmethod
+    def _release_graph_tasks(
+        stream: torch.npu.Stream,
+        graph_tasks: list[AclGraphTask],
+    ) -> None:
+        for task in graph_tasks:
             task.event.record(stream)

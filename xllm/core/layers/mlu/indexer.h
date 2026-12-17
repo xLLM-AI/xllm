@@ -22,6 +22,7 @@ limitations under the License.
 #include <tuple>
 
 #include "core/framework/quantization/quant_args.h"
+#include "core/kernels/param.h"
 #include "core/kv_cache/layout/kv_shard_layout.h"
 #include "framework/parallel_state/parallel_args.h"
 #include "framework/parallel_state/process_group.h"
@@ -35,27 +36,6 @@ limitations under the License.
 
 namespace xllm {
 namespace layer {
-
-// Context structure for passing runtime arguments to kernel
-struct IndexerRuntimeContext {
-  // kernel input tensors
-  torch::Tensor q;
-  torch::Tensor weights;
-  torch::Tensor k_cache_tensor;  // points to k (dense), k_full (gathered), or
-                                 // k_cache (paged)
-  std::optional<torch::Tensor> q_scale;
-  std::optional<torch::Tensor> k_scale_cache;
-  std::optional<torch::Tensor> k_block_table;
-  // length information
-  std::optional<torch::Tensor> cu_seq_q_lens;
-  torch::Tensor cu_seq_k_lens;
-  torch::Tensor k_context_lens;
-  // output buffers
-  torch::Tensor new_block_tables;
-  torch::Tensor new_context_lens;
-  // temporary tensors ownership
-  torch::Tensor _storage_k_full;
-};
 
 struct IndexerCPPreOut {
   torch::Tensor q;
@@ -92,8 +72,7 @@ class IndexerImpl : public torch::nn::Module {
       torch::Tensor& k_cache,
       const AttentionMetadata& attn_metadata,
       bool is_prefill,
-      const std::optional<torch::Tensor>& k_cache_scale = std::nullopt,
-      const std::optional<torch::Tensor>& mask = std::nullopt);
+      const std::optional<torch::Tensor>& k_cache_scale = std::nullopt);
 
   DcpIndexerLocalCandidates forward_dcp_local(
       const torch::Tensor& x,
@@ -129,7 +108,6 @@ class IndexerImpl : public torch::nn::Module {
       const torch::Tensor& k_gathered,
       torch::Tensor& k_cache,
       const AttentionMetadata& attn_metadata,
-      const torch::Tensor& gathered_slot_mapping,
       const v32_cp::DeepseekV32CPContext& cp_ctx,
       const std::optional<torch::Tensor>& k_cache_scale = std::nullopt);
 
@@ -145,7 +123,6 @@ class IndexerImpl : public torch::nn::Module {
   int64_t index_topk_;
   float softmax_scale_;
   bool enable_fused_qk_;
-  bool q_rope_at_front_;
   // Linear layers using ReplicatedLinear
   ReplicatedLinear wq_b_{nullptr};
   ReplicatedLinear wk_{nullptr};
@@ -159,16 +136,14 @@ class IndexerImpl : public torch::nn::Module {
   torch::Tensor hadamard_matrix_;
   std::optional<KVShardLayout> dcp_indexer_layout_;
 
-  // Prepare runtime context for kernel
-  IndexerRuntimeContext prepare_runtime_context(
-      const torch::Tensor& k_current_dense,
+  kernel::MaskedIndexerSelectPagedKVParams prepare_indexer_params(
+      torch::Tensor k_current_dense,
       torch::Tensor& k_cache_paged,
-      const torch::Tensor& q,
-      const torch::Tensor& weights,
+      torch::Tensor q,
+      torch::Tensor weights,
       const AttentionMetadata& attn_metadata,
       bool is_prefill,
-      int64_t num_tokens,
-      const std::optional<torch::Tensor>& q_scale,
+      std::optional<torch::Tensor> q_scale,
       const std::optional<torch::Tensor>& k_cache_scale);
 
   torch::Tensor preprocess_indexer_q(const torch::Tensor& q_norm,
@@ -221,9 +196,7 @@ class IndexerImpl : public torch::nn::Module {
                              const std::optional<torch::Tensor>& k_cache_scale);
 
   std::tuple<torch::Tensor, torch::Tensor> run_indexer_select_kernel(
-      const AttentionMetadata& attn_metadata,
-      bool is_prefill,
-      IndexerRuntimeContext& ctx);
+      const kernel::MaskedIndexerSelectPagedKVParams& params);
 
   std::tuple<torch::Tensor, torch::Tensor>
   run_indexer_select_kernel_cp_segmented(

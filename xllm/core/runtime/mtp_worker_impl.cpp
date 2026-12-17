@@ -436,16 +436,12 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
     const ForwardInput& input) {
   const auto& input_params = input.input_params;
   const size_t num_sequences = input_params.meta.num_sequences;
-  const Slice<int32_t> query_lengths(input_params.attention.host.q_seq_lens,
-                                     num_sequences);
+  const auto& q_cu_seq_lens = input_params.attention.host.q_cu_seq_lens;
+  CHECK_LT(num_sequences, q_cu_seq_lens.size());
   const Slice<int32_t> extra_token_ids(input_params.embedding.extra_token_ids,
                                        num_sequences);
   const Slice<int32_t> token_ids = tensor_slice(input.token_ids_host);
-  int64_t num_tokens = 0;
-  for (const int32_t query_length : query_lengths) {
-    CHECK_GT(query_length, 0) << "MTP prefill requires nonempty query rows";
-    num_tokens += query_length;
-  }
+  const auto num_tokens = q_cu_seq_lens[num_sequences];
   CHECK_LE(static_cast<size_t>(num_tokens), token_ids.size())
       << "MTP prefill query lengths exceed the input token count";
 
@@ -493,7 +489,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
     int32_t* shifted_ids = prefill_input.token_ids_host.data_ptr<int32_t>();
     int64_t offset = 0;
     for (size_t row = 0; row < num_sequences; ++row) {
-      const int32_t query_length = query_lengths[row];
+      const int32_t query_length = q_cu_seq_lens[row + 1] - q_cu_seq_lens[row];
       std::copy_n(token_ids.data() + offset + 1,
                   query_length - 1,
                   shifted_ids + offset);
@@ -911,15 +907,16 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
       supports_combined_first_draft_ || use_verified_draft_prefix_;
   const bool has_min_token_positions =
       input.sampling_params.min_token_positions().defined();
-  const bool is_vlm = input.has_multimodal();
+  const bool use_mrope = target_decode_input.uses_mrope();
   torch::Tensor first_positions;
-  if (retain_device_context || (has_min_token_positions && !is_vlm)) {
-    first_positions =
-        target_decode_input.positions.view({batch_size, num_val_tokens})
-            .select(/*dim=*/1, /*index=*/0);
+  if (retain_device_context || (has_min_token_positions && !use_mrope)) {
+    const auto& positions = target_decode_input.positions;
+    first_positions = (use_mrope ? positions[0] : positions)
+                          .view({batch_size, num_val_tokens})
+                          .select(/*dim=*/1, /*index=*/0);
   }
   torch::Tensor request_kv_seq_lens;
-  if (retain_device_context || (has_min_token_positions && is_vlm)) {
+  if (retain_device_context || (has_min_token_positions && use_mrope)) {
     request_kv_seq_lens =
         target_decode_input.input_params.attention.device.kv_seq_lens;
   }
@@ -933,7 +930,7 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
       // Overlap can leave the scheduler's generated count behind accepted
       // tokens. Use the corrected target positions; rejection sampling applies
       // the candidate and bonus offsets within each verify row.
-      if (is_vlm) {
+      if (use_mrope) {
         // mRoPE coordinates cannot count committed text and visual tokens.
         verify_params.min_tokens_remaining() =
             verify_params.min_token_positions() -
@@ -1215,7 +1212,7 @@ ForwardInput MTPWorkerImpl::prepare_draft_prefix(
                            batch_context,
                            static_cast<size_t>(token_count),
                            /*emit_block_tables=*/false);
-    buffers.out_q_seq_lens.assign(batch_size, width);
+    buffers.out_q_cu_seq_lens_.reserve(batch_size + 1);
     buffers.out_kv_seq_lens.reserve(batch_size);
     for (int32_t seq_id = 0; seq_id < batch_size; ++seq_id) {
       const int64_t raw_kv_seq_len = batch_context.kv_seq_lens[seq_id];
@@ -1250,6 +1247,7 @@ ForwardInput MTPWorkerImpl::prepare_draft_prefix(
         token_input.position_offset = row;
         append_decode_token(batch_context, token_input, block_size, buffers);
       }
+      buffers.out_q_cu_seq_lens_.emplace_back(buffers.out_positions.size());
     }
     build_decode_input(draft_input, buffers);
     CHECK(params.attention.device.block_tables.defined());

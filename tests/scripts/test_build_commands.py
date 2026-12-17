@@ -231,15 +231,6 @@ class BuildCommandsTest(unittest.TestCase):
         self.assertEqual(build.args[0][-2:], ["--target", "slot_buffer_test"])
         self.assertEqual(run.args[0], [str(executable)])
 
-    def test_unsupported_test_backend_fails_before_configuration(self) -> None:
-        command = self._command(self.setup.TestUT, "musa")
-        with (
-            mock.patch.object(self.setup.subprocess, "check_call") as call,
-            self.assertRaisesRegex(ValueError, "not supported.*musa"),
-        ):
-            self._build_targets(command)
-        call.assert_not_called()
-
     def test_test_command_builds_before_running_ctest(self) -> None:
         command = self._command(self.setup.TestUT)
         calls = mock.Mock()

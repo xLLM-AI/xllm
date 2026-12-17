@@ -101,9 +101,7 @@ FROM runtime-torch AS xllm-runtime
 
 COPY --from=atb-plugin-builder /opt/xllm/atb-customize/ ${ATB_HOME_PATH}/
 
-# The Python extension needs tcmalloc loaded at startup on AArch64.
-# Keep libc first in symbol lookup, including for its allocation functions.
-ENV LD_PRELOAD="libc.so.6:libtcmalloc.so.4"
+ENV LD_PRELOAD="libtcmalloc.so.4"
 
 # runtime envs
 ENV PYTHONPATH="${ASCEND_HOME_PATH}/python/site-packages:${ASCEND_HOME_PATH}/opp/built-in/op_impl/ai_core/tbe:${ASCEND_TOOLKIT_LATEST_HOME}/python/site-packages:${ASCEND_TOOLKIT_LATEST_HOME}/opp/built-in/op_impl/ai_core/tbe" \
@@ -150,6 +148,8 @@ FROM xllm-runtime AS xllm-development
 # Match the vcpkg tag in cmake/vcpkg.cmake.
 ARG VCPKG_VERSION="2026.10.16"
 ARG VCPKG_BUILD_JOBS="32"
+ARG MSGPACK_CXX_VERSION="6.1.0"
+ARG CLI11_VERSION="2.7.2"
 
 ENV CARGO_HOME=/root/.cargo
 ENV PATH=${CARGO_HOME}/bin:$PATH
@@ -166,10 +166,12 @@ ENV PATH=/usr/local/go/bin:${PATH} \
     GOPROXY=https://goproxy.cn,https://goproxy.io,direct
 
 COPY vcpkg.json /opt/xllm/vcpkg-manifest/vcpkg.json
-COPY docker/install_development.sh docker/install_mooncake_dependencies.sh /opt/xllm/docker/
+COPY cmake/vcpkg/ /opt/xllm/vcpkg-manifest/cmake/vcpkg/
+COPY docker/install_development.sh docker/install_mooncake_dependencies.sh \
+    docker/install_etcd_cpp.sh docker/etcd-cpp-api-config.cmake /opt/xllm/docker/
 COPY third_party/Mooncake/dependencies.sh /opt/xllm/third_party/Mooncake/dependencies.sh
-RUN --mount=type=bind,source=third_party/Mooncake,target=/opt/xllm/third_party/Mooncake,ro \
-    bash /opt/xllm/docker/install_development.sh
+COPY third_party/Mooncake/mooncake-common/etcd/go.mod /opt/xllm/third_party/Mooncake/mooncake-common/etcd/
+RUN bash /opt/xllm/docker/install_development.sh
 
 ARG LIBBOUNDSCHECK_VERSION="v1.1.16"
 COPY docker/ascend/install_development.sh /opt/xllm/docker/ascend/
@@ -201,3 +203,9 @@ RUN HANDLERS_PATH=$(python3 -c "import mindstudio_insight_jupyterlab as m; print
 ENV XLLM_USE_INSTALLED_TORCH_NPU=1
 RUN cp /root/.bashrc /etc/xllm-bashrc
 ENV CCACHE_NOHASHDIR=1
+
+ENV XLLM_YLT_CACHE=/opt/xllm/yalantinglibs
+RUN --mount=type=bind,source=third_party/Mooncake/mooncake-common,target=/src/third_party/Mooncake/mooncake-common,ro \
+    --mount=type=bind,source=xllm/core/framework,target=/src/xllm/core/framework,ro \
+    --mount=type=bind,source=docker/install_build_cache.sh,target=/src/docker/install_build_cache.sh,ro \
+    bash /src/docker/install_build_cache.sh

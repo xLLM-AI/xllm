@@ -110,7 +110,6 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
         << "[DeepseekV4Mtp] n_heads must be divisible by local tp "
            "size. n_heads="
         << num_heads << ", local_tp_size=" << dp_local_tp_size_;
-    sliding_window_ = model_args_.sliding_window();
 
     const int64_t rope_head_dim = model_args_.rope_head_dim();
     const int64_t max_pos = model_args_.max_position_embeddings();
@@ -147,8 +146,7 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
                                        /*normalize=*/false);
     }
 
-    build_deepseek_v4_cache_config(model_args_, caches_info_, group_infos_);
-    align_cache_specs_to_dsv4_managers();
+    build_deepseek_v4_cache_config(context, caches_info_, group_infos_);
 
     mtp_layers_.reserve(mtp_n_layers);
     for (int32_t i = 0; i < mtp_n_layers; ++i) {
@@ -295,7 +293,8 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
           static_cast<int32_t>(cp_size_),
           cp_group_->rank(),
           cp_group_,
-          modified_input_params.attention.host.q_seq_lens,
+          util::make_q_seq_lens(
+              modified_input_params.attention.host.q_cu_seq_lens),
           modified_input_params.attention.host.kv_seq_lens,
           dsa.input_positions);
       if (cp_ctx.enabled()) {
@@ -419,47 +418,6 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
   }
 
  private:
-  void align_cache_specs_to_dsv4_managers() {
-    // TODO: Remove this hardcoded DSV4 group_infos once the draft can
-    // share editable model args with the target through a standard path.
-    constexpr int32_t kBaseBlockSize = 128;
-    const int32_t sliding_window = static_cast<int32_t>(sliding_window_);
-    if (group_infos_.size() >= 3) {
-      return;
-    }
-
-    group_infos_ = {{DSACacheType::SLIDING_WINDOW, 1, sliding_window},
-                    {DSACacheType::TOKEN, 4, kBaseBlockSize},
-                    {DSACacheType::TOKEN, 128, kBaseBlockSize}};
-    caches_info_.assign(static_cast<size_t>(model_args_.n_layers()), {});
-    for (int32_t layer_id = 0; layer_id < model_args_.n_layers(); ++layer_id) {
-      const int32_t cr = deepseek_v4_normalize_compress_ratio(
-          layer_id < static_cast<int32_t>(model_args_.compress_ratios().size())
-              ? model_args_.compress_ratios()[static_cast<size_t>(layer_id)]
-              : 1);
-      if (cr == 4) {
-        caches_info_[static_cast<size_t>(layer_id)] = {
-            {1, DSACacheType::TOKEN, 4, kBaseBlockSize},
-            {1, DSACacheType::TOKEN, 4, kBaseBlockSize},
-            {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window},
-            {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window},
-            {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window},
-            {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window},
-            {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window},
-            {1, DSACacheType::TOKEN, 4, kBaseBlockSize}};
-      } else if (cr == 128) {
-        caches_info_[static_cast<size_t>(layer_id)] = {
-            {2, DSACacheType::TOKEN, 128, kBaseBlockSize},
-            {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window},
-            {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window},
-            {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window}};
-      } else {
-        caches_info_[static_cast<size_t>(layer_id)] = {
-            {0, DSACacheType::SLIDING_WINDOW, 1, sliding_window}};
-      }
-    }
-  }
-
   void fill_empty_dp_rank_input_params(ModelParams& params) const {
     auto cpu_int_options = torch::TensorOptions()
                                .dtype(torch::kInt32)
@@ -472,13 +430,11 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
     params.meta.q_max_seq_len = 1;
     params.meta.batch_forward_type = BatchForwardType::DECODE;
     params.attention.host.kv_seq_lens = {1};
-    params.attention.host.q_seq_lens = {1};
-    params.attention.host.q_cu_seq_lens = {1};
+    params.attention.host.q_cu_seq_lens = {0, 1};
     params.attention.device.kv_seq_lens =
         torch::tensor(params.attention.host.kv_seq_lens, cpu_int_options);
-    params.attention.device.q_seq_lens =
-        torch::tensor(params.attention.host.q_seq_lens, cpu_int_options);
-    params.attention.device.q_cu_seq_lens = torch::tensor({1}, cpu_int_options);
+    params.attention.device.q_cu_seq_lens =
+        torch::tensor(params.attention.host.q_cu_seq_lens, cpu_int_options);
     params.attention.device.kv_cache_tokens_nums =
         torch::tensor({1}, cpu_int_options);
     params.attention.host.kv_cache_tokens_nums = {1};
@@ -537,9 +493,9 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
       build_dsa_rope_metadata(dsa);
     }
 
-    if (dsa.actual_seq_lengths_kv.defined() && dsa.seq_lens_q.defined()) {
-      dsa.start_pos =
-          (dsa.actual_seq_lengths_kv - dsa.seq_lens_q).to(torch::kInt32);
+    if (dsa.actual_seq_lengths_kv.defined() && dsa.q_seq_lens.defined()) {
+      dsa.start_pos = (dsa.actual_seq_lengths_kv - dsa.q_seq_lens)
+                          .to(/*dtype=*/torch::kInt32);
     }
 
     build_precomputed_metadata(dsa, input_params);
@@ -582,7 +538,8 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
 
   void build_precomputed_metadata(layer::DSAMetadata& dsa,
                                   const ModelParams& params) const {
-    const bool is_prefill = params.meta.q_max_seq_len > 1;
+    const bool is_prefill =
+        util::max_query_len(params.attention.host.q_cu_seq_lens) > 1;
     layer::build_deepseek_v4_sparse_metadata(
         dsa, model_args_, dp_local_tp_size_, is_prefill);
   }
@@ -646,7 +603,6 @@ class DeepseekV4MtpModelImpl final : public torch::nn::Module {
   // Prefill CP geometry. cp_size_ == 1 means CP is off everywhere below.
   int64_t cp_size_ = 1;
   ProcessGroup* cp_group_ = nullptr;
-  int64_t sliding_window_ = 128;
 
   ModelArgs model_args_;
   torch::Device device_{torch::kCPU};

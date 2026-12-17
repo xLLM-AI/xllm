@@ -183,9 +183,6 @@ endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/vcpkg.cmake")
 
-set(CPPREST_EXCLUDE_WEBSOCKETS ON CACHE BOOL "Exclude websockets functionality." FORCE)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-format-truncation")
-
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_LIST_DIR}/cmake)
 set(_XLLM_MUSIFY_COPTS "")
 
@@ -307,7 +304,9 @@ if(Protobuf_INCLUDE_DIRS)
   include_directories(BEFORE SYSTEM ${Protobuf_INCLUDE_DIRS})
 endif()
 find_package(unofficial-brpc CONFIG REQUIRED)
+find_package(SentencePiece REQUIRED)
 find_package(gRPC CONFIG REQUIRED)
+find_package(etcd-cpp-api CONFIG REQUIRED HINTS "/opt/xllm/etcd")
 find_package(GTest CONFIG REQUIRED)
 find_package(benchmark CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
@@ -320,7 +319,8 @@ if(Python_EXECUTABLE AND NOT Python3_EXECUTABLE)
     set(Python3_EXECUTABLE "${Python_EXECUTABLE}")
 endif()
 find_package(Python3 COMPONENTS Interpreter Development.Module REQUIRED)
-find_package(pybind11 CONFIG REQUIRED)
+# Mooncake defines the shared pybind11 targets from its pinned dependency.
+set(PYBIND11_FINDPYTHON ON)
 
 if (USE_CXX11_ABI)
   # only use jemalloc if using the new C++-11 ABI
@@ -714,7 +714,6 @@ list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR})
 list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/xllm/core)
 # Note: third_party is not added to COMMON_INCLUDE_DIRS to avoid warnings
 # Individual third_party directories are added as SYSTEM headers below
-list(APPEND COMMON_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/etcd_cpp_apiv3)
 
 # Mooncake - mark as system headers to suppress warnings from third-party code
 # Add third_party as SYSTEM to support #include <Mooncake/...> style includes
@@ -736,11 +735,6 @@ if(USE_CUDA)
   include_directories(SYSTEM "${CUTLASS_DIR}/include" "${CUTLASS_DIR}/tools/util/include")
 endif()
 
-# sentencepiece - mark as system headers to suppress warnings from third-party code
-# This must be added before add_subdirectory(third_party) to ensure it takes precedence
-include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sentencepiece)
-# Also add other commonly used third_party directories as system headers
-include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/third_party/minja)
 if(USE_MUSA)
   set(CMAKE_MUSA_FLAGS_DEBUG "-g -std=gnu++20 -fPIC --offload-arch=mp_31")
   set(CMAKE_MUSA_FLAGS_RELEASE "-O2 -DNDEBUG -std=gnu++20 -fPIC --offload-arch=mp_31")
@@ -752,6 +746,21 @@ endif()
 # Configure third_party first so xllm can link against real CMake targets.
 
 add_subdirectory(third_party)
+# Record the configured runtime libraries, including SONAMEs for versioned
+# shared dependencies. Python packaging consumes the actual CMake targets.
+set(MOONCAKE_RUNTIME_LIBRARIES "")
+foreach(runtime_target asio_shared mooncake_common transfer_engine mooncake_store
+                       ascend_transport ascend_allocator glog::glog gflags::gflags)
+  if(TARGET ${runtime_target})
+    get_target_property(runtime_type ${runtime_target} TYPE)
+    if(runtime_type STREQUAL "SHARED_LIBRARY")
+      string(APPEND MOONCAKE_RUNTIME_LIBRARIES
+        "$<TARGET_SONAME_FILE_NAME:${runtime_target}>\t$<TARGET_FILE:${runtime_target}>\n")
+    endif()
+  endif()
+endforeach()
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/mooncake_runtime_libraries.txt"
+     CONTENT "${MOONCAKE_RUNTIME_LIBRARIES}")
 # Record the configured HA backends for packaging; Python must not reinterpret
 # CMake command-line options or stale build outputs.
 if(CMAKE_RUNTIME_OUTPUT_DIRECTORY)

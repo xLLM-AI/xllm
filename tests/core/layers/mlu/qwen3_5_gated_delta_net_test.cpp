@@ -26,6 +26,7 @@ limitations under the License.
 #include <vector>
 
 #include "common/constants.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/layout/model_cache_layout.h"
@@ -327,7 +328,8 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
     metadata.has_initial_states = torch::zeros(
         {batch_size},
         torch::TensorOptions().dtype(torch::kBool).device(device_));
-    metadata.set_query_lengths(std::vector<int32_t>(batch_size, seq_len));
+    metadata.q_cu_seq_lens_host_ = util::query_start_loc<int64_t>(
+        std::vector<int32_t>(batch_size, seq_len));
     metadata.max_seq_len = seq_len;
     metadata.total_kv_len = batch_size * seq_len;
     metadata.compute_dtype = "half";
@@ -341,7 +343,8 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
     auto opts_int = torch::dtype(torch::kInt32).device(device_);
     AttentionMetadata metadata;
     metadata.q_cu_seq_lens = torch::arange(0, batch_size + 1, 1, opts_int);
-    metadata.set_query_lengths(std::vector<int32_t>(batch_size, /*value=*/1));
+    metadata.q_cu_seq_lens_host_ = util::query_start_loc<int64_t>(
+        std::vector<int32_t>(batch_size, /*value=*/1));
     metadata.max_seq_len = 1;
     metadata.total_kv_len = batch_size;
     metadata.compute_dtype = "half";
@@ -354,8 +357,8 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
     AttentionMetadata metadata;
     metadata.q_cu_seq_lens = torch::arange(
         0, (batch_size + 1) * q_max_seq_len, q_max_seq_len, opts_int);
-    metadata.q_seq_lens = torch::full({batch_size}, q_max_seq_len, opts_int);
-    metadata.set_query_lengths(std::vector<int32_t>(batch_size, q_max_seq_len));
+    metadata.q_cu_seq_lens_host_ = util::query_start_loc<int64_t>(
+        std::vector<int32_t>(batch_size, q_max_seq_len));
     metadata.max_seq_len = q_max_seq_len;
     metadata.total_kv_len = batch_size * q_max_seq_len;
     metadata.compute_dtype = "half";
@@ -380,7 +383,9 @@ class Qwen3_5GatedDeltaNetTest : public ::testing::Test {
     ModelParams input_params_owner;
     ModelParams& input_params = input_params_owner;
     input_params.meta.batch_forward_type = BatchForwardType::DECODE;
-    input_params.meta.q_max_seq_len = q_max_seq_len;
+    util::fill_query_start_loc(
+        input_params.attention.host.q_cu_seq_lens,
+        std::vector<int32_t>(accepted_lengths.size(), q_max_seq_len));
     input_params.num_accepted_tokens =
         torch::tensor(accepted_lengths, opts_int);
     input_params.embedding.linear_state_ids.reserve(accepted_lengths.size());

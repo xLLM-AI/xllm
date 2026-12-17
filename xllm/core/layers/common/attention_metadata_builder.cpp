@@ -47,16 +47,6 @@ torch::TensorOptions int32_options_like(const torch::Tensor& preferred,
   return torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU);
 }
 
-#if defined(USE_MUSA) || defined(USE_NPU)
-torch::Tensor prepend_leading_zero(const torch::Tensor& tensor) {
-  if (!tensor.defined()) {
-    return {};
-  }
-  torch::Tensor zero = torch::zeros({1}, tensor.options());
-  return torch::cat({zero, tensor}, 0).contiguous();
-}
-#endif
-
 #if defined(USE_MUSA)
 torch::Tensor to_host_int32_contiguous(const torch::Tensor& tensor) {
   if (!tensor.defined()) {
@@ -87,36 +77,10 @@ void populate_fa3_attention_metadata(
     const std::optional<torch::Tensor>& attn_mask,
     bool skip_cu_seq_lens) {
   if (!skip_cu_seq_lens) {
-    const int64_t q_sequence_count =
-        params.attention.host.q_seq_lens.empty()
-            ? params.meta.num_sequences
-            : static_cast<int64_t>(params.attention.host.q_seq_lens.size());
-    const int64_t kv_sequence_count =
-        params.attention.host.kv_seq_lens.empty()
-            ? params.meta.num_sequences
-            : static_cast<int64_t>(params.attention.host.kv_seq_lens.size());
-    if (attn_metadata.q_cu_seq_lens.defined()) {
-      if (attn_metadata.q_cu_seq_lens.numel() == q_sequence_count) {
-        attn_metadata.q_cu_seq_lens =
-            util::make_query_start_loc(attn_metadata.q_cu_seq_lens);
-      }
-    } else if (params.attention.device.q_cu_seq_lens.defined()) {
-      const torch::Tensor& q_cu = params.attention.device.q_cu_seq_lens;
-      attn_metadata.q_cu_seq_lens =
-          q_cu.numel() == q_sequence_count ? prepend_leading_zero(q_cu) : q_cu;
-    } else {
-      attn_metadata.q_cu_seq_lens = util::make_query_start_loc(
-          params.attention.device.q_seq_lens, q_sequence_count);
-    }
     attn_metadata.q_cu_seq_lens =
         to_int32_contiguous(attn_metadata.q_cu_seq_lens);
-
-    torch::Tensor kv_cu_seq_lens = attn_metadata.kv_cu_seq_lens;
-    if (!kv_cu_seq_lens.defined()) {
-      kv_cu_seq_lens = util::make_query_start_loc(
-          params.attention.device.kv_seq_lens, kv_sequence_count);
-    }
-    attn_metadata.kv_cu_seq_lens = to_int32_contiguous(kv_cu_seq_lens);
+    attn_metadata.kv_cu_seq_lens =
+        to_int32_contiguous(attn_metadata.kv_cu_seq_lens);
   }
 
   if (!attn_metadata.fa3_metadata.paged_kv_indptr_host.defined()) {
@@ -141,10 +105,6 @@ void populate_fa3_attention_metadata(
     attn_metadata.block_table =
         to_int32_contiguous(params.attention.device.block_tables);
   }
-  if (params.attention.device.q_seq_lens.defined()) {
-    attn_metadata.q_seq_lens =
-        to_int32_contiguous(params.attention.device.q_seq_lens);
-  }
   if (params.attention.device.kv_seq_lens.defined()) {
     attn_metadata.kv_seq_lens =
         to_int32_contiguous(params.attention.device.kv_seq_lens);
@@ -154,7 +114,6 @@ void populate_fa3_attention_metadata(
 
 void materialize_linear_state_validity(
     const ModelParams& params,
-    const std::optional<torch::Device>& device,
     const AttentionMetadataBuildOptions& build_options,
     AttentionMetadata& attn_metadata) {
   const auto forward_type = params.meta.batch_forward_type;
@@ -164,7 +123,7 @@ void materialize_linear_state_validity(
 
   const int64_t mask_rows =
       static_cast<int64_t>(params.linear_state_validity_mask.size());
-  if (mask_rows == 0 && !attn_metadata.is_dummy) {
+  if (mask_rows == 0 && attn_metadata.q_cu_seq_lens_host_.size() > 1) {
     // Dense batches use -1 for rows without linear state.
     CHECK(std::none_of(
         params.embedding.linear_state_ids.begin(),
@@ -191,17 +150,11 @@ void materialize_linear_state_validity(
     return;
   }
 
-  torch::TensorOptions options;
-  if (params.embedding.linear_state_indices.defined()) {
-    options = params.embedding.linear_state_indices.options();
-  } else if (params.attention.device.q_seq_lens.defined()) {
-    options = params.attention.device.q_seq_lens.options();
-  } else {
-    CHECK(device.has_value())
-        << "linear state metadata requires a target device";
-    options = torch::TensorOptions().device(device.value());
-  }
-  options = options.dtype(torch::kBool);
+  const auto& indices = params.embedding.linear_state_indices;
+  const auto options =
+      (indices.defined() ? indices : attn_metadata.q_cu_seq_lens)
+          .options()
+          .dtype(/*dtype=*/torch::kBool);
   attn_metadata.has_initial_states =
       mask_rows == 0
           ? torch::zeros({1}, options)
@@ -215,33 +168,43 @@ AttentionMetadata build_common_attention_metadata(
     const std::optional<torch::Device>& device,
     const std::optional<torch::Tensor>& attn_mask,
     const AttentionMetadataBuildOptions& build_options) {
-  AttentionMetadata attn_metadata;
+  const auto& q_cu_seq_lens_host = params.attention.host.q_cu_seq_lens;
+  bool is_dummy = q_cu_seq_lens_host.back() == 0;
+#if defined(USE_NPU)
+  if (params.enable_graph) {
+    is_dummy = params.multi_block_tables.empty() &&
+               (is_dummy || params.meta.actual_num_sequences == 0);
+  }
+#endif
+  AttentionMetadata attn_metadata(
+      is_dummy ? std::vector<int64_t>{0}
+               : std::vector<int64_t>(q_cu_seq_lens_host.begin(),
+                                      q_cu_seq_lens_host.end()));
   const auto forward_type = params.meta.batch_forward_type;
   attn_metadata.use_ragged_kv_ = forward_type.is_prefill();
   attn_metadata.is_causal = params.attention.host.is_causal;
-  attn_metadata.is_dummy = params.meta.q_max_seq_len == 0;
 #if defined(USE_MUSA)
   if (params.attn_metadata != nullptr) {
     attn_metadata.fa3_metadata = params.attn_metadata->fa3_metadata;
   }
 #endif
-  if (!build_options.skip_cu_seq_lens) {
-#if !defined(USE_NPU)
+  attn_metadata.q_cu_seq_lens = params.attention.device.q_cu_seq_lens;
+#if defined(USE_NPU)
+  if (!is_dummy) {
     attn_metadata.q_cu_seq_lens =
-        util::make_query_start_loc(params.attention.device.q_seq_lens);
+        attn_metadata.q_cu_seq_lens.to(/*dtype=*/torch::kInt32);
+  }
 #endif
+  if (!build_options.skip_cu_seq_lens) {
     attn_metadata.kv_cu_seq_lens =
         util::make_query_start_loc(params.attention.device.kv_seq_lens);
   }
   attn_metadata.max_seq_len = params.meta.kv_max_seq_len;
-  if (!params.attention.host.kv_seq_lens.empty()) {
-    attn_metadata.total_kv_len =
-        std::accumulate(params.attention.host.kv_seq_lens.begin(),
-                        params.attention.host.kv_seq_lens.end(),
-                        int64_t{0});
-  }
+  attn_metadata.total_kv_len =
+      std::accumulate(params.attention.host.kv_seq_lens.begin(),
+                      params.attention.host.kv_seq_lens.end(),
+                      int64_t{0});
   attn_metadata.kv_seq_lens_vec = params.attention.host.kv_seq_lens;
-  attn_metadata.set_query_lengths(params.attention.host.q_seq_lens);
   attn_metadata.use_paged_prefill_ =
       forward_type.is_chunked_prefill() || forward_type.is_mixed();
   attn_metadata.slot_mapping = params.attention.device.new_cache_slots;
@@ -290,32 +253,25 @@ AttentionMetadata build_common_attention_metadata(
     attn_metadata.paged_attention_tiling_data = params.graph.tiling_data;
     attn_metadata.paged_attention_mask = params.graph.paged_attention_mask;
   }
-  if (!params.attention.host.kv_seq_lens.empty()) {
+  const auto& kv_seq_lens_host = params.attention.host.kv_seq_lens;
+  if (!kv_seq_lens_host.empty()) {
     attn_metadata.kv_seq_lens_host =
-        torch::tensor(params.attention.host.kv_seq_lens, torch::kInt);
-  }
-  if (!params.attention.host.q_cu_seq_lens.empty()) {
-    attn_metadata.q_cu_seq_lens_host_vec.reserve(
-        params.attention.host.q_cu_seq_lens.size());
-    for (int32_t len : params.attention.host.q_cu_seq_lens) {
-      attn_metadata.q_cu_seq_lens_host_vec.emplace_back(len);
-    }
-  }
-  if (!params.attention.host.kv_seq_lens.empty()) {
-    attn_metadata.kv_seq_lens_host_vec.assign(
-        params.attention.host.kv_seq_lens.begin(),
-        params.attention.host.kv_seq_lens.end());
-    attn_metadata.kv_cu_seq_lens_host_vec =
-        util::cu_num_tokens<int64_t>(params.attention.host.kv_seq_lens);
+        torch::tensor(kv_seq_lens_host, /*options=*/torch::kInt);
+    auto& lengths = attn_metadata.kv_seq_lens_host_vec;
+    lengths.assign(kv_seq_lens_host.begin(), kv_seq_lens_host.end());
+    attn_metadata.kv_cu_seq_lens_host_vec.resize(lengths.size());
+    std::partial_sum(lengths.begin(),
+                     lengths.end(),
+                     attn_metadata.kv_cu_seq_lens_host_vec.begin());
   }
   if (build_options.materialize_fia_attn_mask_ &&
       (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
-       (attn_metadata.max_query_len() > 1 &&
+       (util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1 &&
         !attn_metadata.paged_attention_mask.defined()))) {
     constexpr int64_t kFiaSplitFuseMaskSize = 2048;
     torch::Device mask_device = torch::kCPU;
-    if (params.attention.device.q_seq_lens.defined()) {
-      mask_device = params.attention.device.q_seq_lens.device();
+    if (params.attention.device.q_cu_seq_lens.defined()) {
+      mask_device = params.attention.device.q_cu_seq_lens.device();
     } else if (params.embedding.input_embedding.defined()) {
       mask_device = params.embedding.input_embedding.device();
     }
@@ -336,39 +292,18 @@ AttentionMetadata build_common_attention_metadata(
     attn_metadata.block_table = params.attention.device.block_tables;
 #if !defined(USE_NPU) && !defined(USE_CUDA) && !defined(USE_MUSA)
     attn_metadata.kv_seq_lens = params.attention.device.kv_seq_lens;
-    attn_metadata.q_seq_lens = params.attention.device.q_seq_lens;
 #endif
   }
 #if defined(USE_NPU)
-  // NPU path uses per-sequence lengths (not cumulative), so no diff.
-  // Ensure per-sequence lengths are available for NPU kernels in all phases.
-  if (params.attention.device.kv_seq_lens.defined()) {
-    attn_metadata.kv_seq_lens = params.attention.device.kv_seq_lens;
-  }
-  if (params.attention.device.q_seq_lens.defined()) {
-    attn_metadata.q_seq_lens = params.attention.device.q_seq_lens;
-    torch::Tensor q_cu_seq_lens = params.attention.device.q_cu_seq_lens;
-    if (!q_cu_seq_lens.defined()) {
-      q_cu_seq_lens = torch::cumsum(attn_metadata.q_seq_lens, 0);
-    }
-    q_cu_seq_lens = q_cu_seq_lens.to(torch::kInt32);
-    const bool q_cu_has_leading_zero =
-        !params.attention.host.q_cu_seq_lens.empty() &&
-        params.attention.host.q_cu_seq_lens.front() == 0;
-    if (params.graph.tiling_data.defined() || q_cu_has_leading_zero) {
-      attn_metadata.q_cu_seq_lens = q_cu_seq_lens;
-    } else {
-      attn_metadata.q_cu_seq_lens = prepend_leading_zero(q_cu_seq_lens);
-    }
-  }
+  attn_metadata.kv_seq_lens = params.attention.device.kv_seq_lens;
 #endif
 
-  if (attn_metadata.is_dummy) {
+  if (is_dummy) {
     torch::TensorOptions options =
         int32_options_like(params.attention.device.new_cache_slots,
-                           params.attention.device.q_seq_lens);
+                           params.attention.device.q_cu_seq_lens);
     if (!params.attention.device.new_cache_slots.defined() &&
-        !params.attention.device.q_seq_lens.defined()) {
+        !params.attention.device.q_cu_seq_lens.defined()) {
       CHECK(device.has_value())
           << "dummy attention requires device when new_cache_slots is "
              "undefined";
@@ -376,11 +311,8 @@ AttentionMetadata build_common_attention_metadata(
     }
     attn_metadata.q_cu_seq_lens = torch::arange(2, options);
     attn_metadata.kv_cu_seq_lens = torch::arange(2, options);
-    attn_metadata.q_seq_lens = torch::ones({1}, options);
-    attn_metadata.slot_mapping =
-        torch::full_like(attn_metadata.q_seq_lens, kPadSlotId);
+    attn_metadata.slot_mapping = torch::full(/*size=*/{1}, kPadSlotId, options);
     attn_metadata.kv_seq_lens = torch::ones({1}, options);
-    attn_metadata.set_query_lengths(/*lengths=*/{1});
     attn_metadata.kv_seq_lens_vec = {1};
     attn_metadata.paged_kv_indptr = torch::arange(2, options);
     attn_metadata.paged_kv_indices = torch::zeros({1}, options);
@@ -389,8 +321,7 @@ AttentionMetadata build_common_attention_metadata(
     attn_metadata.max_seq_len = std::max<int64_t>(attn_metadata.max_seq_len, 1);
     attn_metadata.total_kv_len = 1;
   }
-  materialize_linear_state_validity(
-      params, device, build_options, attn_metadata);
+  materialize_linear_state_validity(params, build_options, attn_metadata);
 
   // Copy graph mode flag from params. AttentionMetadata keeps the historical
   // CUDA-oriented name for CUDA/MUSA attention plan handling.
@@ -399,22 +330,6 @@ AttentionMetadata build_common_attention_metadata(
 #if defined(USE_MUSA)
   populate_fa3_attention_metadata(
       attn_metadata, params, attn_mask, build_options.skip_cu_seq_lens);
-#endif
-
-#if defined(USE_CUDA) || defined(USE_MUSA)
-  if (!attn_metadata.enable_cuda_graph &&
-      (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
-       attn_metadata.max_query_len() > 1)) {
-#if defined(USE_CUDA)
-    attn_metadata.qo_indptr =
-        attn_metadata.q_cu_seq_lens.to(/*device=*/torch::kCUDA);
-#else
-    if (attn_metadata.q_cu_seq_lens.defined()) {
-      attn_metadata.qo_indptr =
-          attn_metadata.q_cu_seq_lens.to(/*device=*/torch::kPrivateUse1);
-    }
-#endif
-  }
 #endif
 
 #if defined(USE_ILU)
@@ -431,37 +346,6 @@ AttentionMetadata build_common_attention_metadata(
 }
 
 }  // namespace
-
-AttentionMetadata::HostQueryLengths::HostQueryLengths(
-    std::vector<int32_t> lengths)
-    : values_(std::move(lengths)), maximum_(util::max_len(values_)) {}
-
-void AttentionMetadata::set_query_lengths(std::vector<int32_t> lengths) {
-  if (lengths.empty()) {
-    host_query_lengths_.reset();
-    return;
-  }
-  host_query_lengths_ = std::make_shared<HostQueryLengths>(std::move(lengths));
-}
-
-torch::Tensor AttentionMetadata::query_lengths_host_tensor() const {
-  if (!host_query_lengths_) {
-    return {};
-  }
-  auto& lengths = host_query_lengths_->values_;
-  return torch::from_blob(
-      lengths.data(),
-      {static_cast<int64_t>(lengths.size())},
-      [owner = host_query_lengths_](void*) mutable { owner.reset(); },
-      torch::TensorOptions()
-          .dtype(/*dtype=*/torch::kInt32)
-          .device(/*device=*/torch::kCPU));
-}
-
-void AttentionMetadata::use_query_layout(const AttentionMetadata& source) {
-  q_cu_seq_lens = source.q_cu_seq_lens;
-  host_query_lengths_ = source.host_query_lengths_;
-}
 
 AttentionMetadata AttentionMetadataBuilder::build(
     const ModelParams& params,

@@ -30,7 +30,7 @@ limitations under the License.
 #include <string>
 #include <string_view>
 
-#include "sentencepiece/util.h"
+#include "core/framework/tokenizer/tokenizers/tokenizers.h"
 
 namespace xllm_service {
 
@@ -326,25 +326,12 @@ std::string TiktokenTokenizer::decode(const Slice<int32_t>& ids,
   }
 
   std::string data = ss.str();
-  absl::string_view bytes(data);
-
-  // replace unfinished utf8 bytes with � (U+FFFD)
-  std::stringstream utf8_ss;
-  size_t offset = 0;
-  while (offset < bytes.size()) {
-    size_t consumed = 0;
-    const bool is_valid = sentencepiece::string_util::IsValidDecodeUTF8(
-        bytes.substr(offset), &consumed);
-    if (is_valid) {
-      utf8_ss << bytes.substr(offset, consumed);
-    } else {
-      // add replacement character � (U+FFFD) in UTF-8
-      utf8_ss << "�";
-      break;
-    }
-    offset += consumed;
+  const size_t valid = tokenizers_valid_utf8_prefix(data.data(), data.size());
+  if (valid < data.size()) {
+    // A partial character can span multiple tokens during streaming.
+    data.replace(valid, std::string::npos, "\xEF\xBF\xBD");
   }
-  return utf8_ss.str();
+  return data;
 }
 
 size_t TiktokenTokenizer::vocab_size() const {

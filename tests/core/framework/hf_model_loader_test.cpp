@@ -174,9 +174,15 @@ TEST_F(HFModelLoaderBackendTest, BlockTargetCaptureRequiresCheckpointLayers) {
 }
 
 TEST_F(HFModelLoaderBackendTest, ExplicitVlmAndTextLoadersCanCoexist) {
+  if (!ModelRegistry::get_causalvlm_factory(/*name=*/"qwen3_5",
+                                            /*implementation=*/"native")) {
+    GTEST_SKIP() << "Requires Qwen3.5 vision model registration";
+  }
   auto visual = ModelLoader::create(model_path_.string(), /*backend=*/"vlm");
   auto text = ModelLoader::create(model_path_.string(), /*backend=*/"llm");
 
+  EXPECT_TRUE(visual->model_args().supports_multimodal());
+  EXPECT_FALSE(text->model_args().supports_multimodal());
   EXPECT_EQ(visual->model_args().model_type(), "qwen3_5");
   EXPECT_EQ(visual->model_args().mm_hidden_size(), 16);
   EXPECT_EQ(visual->model_args().mm_num_hidden_layers(), 2);
@@ -275,6 +281,7 @@ TEST_F(HFModelLoaderBackendTest, VlmBackendKeepsTextOnlyCheckpointTextOnly) {
   })json";
   auto loader = ModelLoader::create(model_path_.string(), /*backend=*/"vlm");
 
+  EXPECT_FALSE(loader->model_args().supports_multimodal());
   EXPECT_EQ(loader->model_args().model_type(), "qwen3_5_text");
   EXPECT_EQ(loader->model_args().mm_hidden_size(), 0);
 }
@@ -300,8 +307,11 @@ TEST(HFModelLoaderTest, Qwen35DenseBackendAwareModelTypeSelection) {
 
   const std::filesystem::path fake_model_path("/tmp/Qwen3.5-9B");
   EXPECT_EQ(get_model_type(reader, fake_model_path), "qwen3_5_text");
-  EXPECT_EQ(get_model_type(reader, fake_model_path, "llm"), "qwen3_5_text");
-  EXPECT_EQ(get_model_type(reader, fake_model_path, "vlm"), "qwen3_5");
+  EXPECT_EQ(get_model_type(reader, fake_model_path, ModelLoadMode::TEXT_ONLY),
+            "qwen3_5_text");
+  EXPECT_EQ(
+      get_model_type(reader, fake_model_path, ModelLoadMode::ALLOW_MULTIMODAL),
+      "qwen3_5");
   EXPECT_EQ(ModelRegistry::get_model_backend("qwen3_5_text"), "llm");
 }
 
@@ -326,8 +336,11 @@ TEST(HFModelLoaderTest, Qwen35MoeBackendAwareModelTypeSelection) {
 
   const std::filesystem::path fake_model_path("/tmp/Qwen3.5-MoE");
   EXPECT_EQ(get_model_type(reader, fake_model_path), "qwen3_5_moe_text");
-  EXPECT_EQ(get_model_type(reader, fake_model_path, "llm"), "qwen3_5_moe_text");
-  EXPECT_EQ(get_model_type(reader, fake_model_path, "vlm"), "qwen3_5_moe");
+  EXPECT_EQ(get_model_type(reader, fake_model_path, ModelLoadMode::TEXT_ONLY),
+            "qwen3_5_moe_text");
+  EXPECT_EQ(
+      get_model_type(reader, fake_model_path, ModelLoadMode::ALLOW_MULTIMODAL),
+      "qwen3_5_moe");
   EXPECT_EQ(ModelRegistry::get_model_backend("qwen3_5_moe_text"), "llm");
 }
 
@@ -767,6 +780,7 @@ TEST(HFModelLoaderTest, DeepseekV41ModelArgsFromConfig) {
       "model_type": "deepseek_v41",
       "text_config": {
         "num_hidden_layers": 6,
+        "num_nextn_predict_layers": 2,
         "sliding_window": 128,
         "compress_ratios": [0, 0, 2, 2, 1, 1, 0, 0],
         "kv_source_layer_ids": [4, 2, 4]
@@ -780,6 +794,16 @@ TEST(HFModelLoaderTest, DeepseekV41ModelArgsFromConfig) {
   EXPECT_EQ(args.compress_ratios(),
             std::vector<int32_t>({0, 0, 2, 2, 1, 1, 0, 0}));
   EXPECT_EQ(args.kv_source_layer_ids(), std::vector<int32_t>({2, 4}));
+  EXPECT_EQ(args.n_layers(), 6);
+  EXPECT_EQ(args.num_nextn_predict_layers(), 2);
+#if defined(USE_NPU)
+  EXPECT_TRUE(args.enable_swa_bounded_replay());
+  const auto adapt = build_draft_model_args_adapter(/*algorithm=*/"dspark",
+                                                    /*model_impl=*/"python");
+  adapt(args, reader);
+  EXPECT_EQ(args.model_type(), kDeepseekV41DSparkModelType);
+  EXPECT_FALSE(args.enable_swa_bounded_replay());
+#endif
 }
 
 TEST(HFModelLoaderDeathTest, DeepseekV41RejectsMismatchedSwaWindow) {

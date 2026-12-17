@@ -7,19 +7,18 @@ title: "编译与运行"
 
 使用 Linux 开发环境，准备 CMake 3.27 或更新版本、支持 C++20 的编译器、Rust/Cargo、安装了 PyTorch 的 Python、Git 及依赖所需的原生构建工具。Ascend 引擎环境参考[快速开始](/zh/getting_started/quick_start/)准备兼容的 xLLM/CANN 环境。etcd 服务端需从[官方发行版](https://github.com/etcd-io/etcd/releases)单独安装。
 
+开发镜像将同步 etcd C++ 客户端安装在 `/opt/xllm/etcd`。使用旧镜像或自建 Linux 环境时，将 `VCPKG_ROOT` 指向已完成引导的 vcpkg 目录，在 xLLM 仓库根目录执行 `bash docker/install_etcd_cpp.sh` 后再配置 Service。
+
+如需安装到用户目录，请在执行脚本前设置 `ETCD_CPP_INSTALL_PREFIX`，并在配置 Service 时将该目录加入 `CMAKE_PREFIX_PATH`。
+
 ## 编译 service
 
 ```bash
 git clone https://github.com/xLLM-AI/xllm.git
-cd xllm
-git submodule update --init third_party/cpprestsdk third_party/etcd_cpp_apiv3 \
-    third_party/minja third_party/sentencepiece
-cd xllm-service
+cd xllm/xllm-service
 cmake -S . -B build
 cmake --build build --target xllm_master_serving --parallel 8
 ```
-
-复用 vcpkg 时若缺少 Boost locale/interprocess 头文件，使用与架构对应的 triplet（`arm64-linux` 或 `x64-linux`）修复相关包，再执行 CMake。不要复用不同架构或 ABI 的 vcpkg 构建产物。
 
 ## 运行 service 测试
 

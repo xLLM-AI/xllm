@@ -24,7 +24,6 @@ limitations under the License.
 #include <limits>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string>
 #include <vector>
 
@@ -82,8 +81,7 @@ class AttentionMetadata;
 }  // namespace layer
 
 struct AttentionHostInput final {
-  std::vector<int32_t> q_seq_lens;
-  std::vector<int32_t> q_cu_seq_lens;
+  std::vector<int32_t> q_cu_seq_lens{0};
   std::vector<int32_t> kv_seq_lens;
   std::vector<int32_t> kv_cu_seq_lens;
   std::vector<int32_t> new_cache_slots;
@@ -96,21 +94,14 @@ struct AttentionHostInput final {
   int32_t shared_full_read_padding_page = 0;
 
   bool is_causal = true;
-  const int32_t* graph_q_seq_lens_data = nullptr;
-  const int32_t* graph_kv_seq_lens_data = nullptr;
 };
 
 namespace detail {
 template <typename Input>
 Input attention_device_to(const Input& source, const torch::Device& device) {
   Input out;
-  out.q_seq_lens = safe_to(source.q_seq_lens, device, true);
   out.kv_seq_lens = safe_to(source.kv_seq_lens, device, true);
-#if !defined(USE_CUDA) && !defined(USE_MUSA)
   out.q_cu_seq_lens = safe_to(source.q_cu_seq_lens, device, true);
-#else
-  out.q_cu_seq_lens = source.q_cu_seq_lens;
-#endif
   out.new_cache_slots = safe_to(source.new_cache_slots, device, true);
   out.block_tables = safe_to(source.block_tables, device, true);
   out.shared_full_block_table =
@@ -131,7 +122,6 @@ Input attention_device_to(const Input& source, const torch::Device& device) {
 
 class AttentionDeviceInput final {
  public:
-  torch::Tensor q_seq_lens;
   torch::Tensor kv_seq_lens;
   torch::Tensor q_cu_seq_lens;
   torch::Tensor new_cache_slots;
@@ -231,33 +221,17 @@ class BlockTransferInfo final {
   }
 };
 
-struct ExecutionBatchMetadata {
-  int32_t num_reqs = 0;
-  int64_t num_tokens = 0;
-  std::vector<int32_t> num_scheduled_tokens;
-  std::vector<int32_t> num_computed_tokens;
-  std::vector<int32_t> query_start_loc;
-  std::vector<uint8_t> is_prefilling;
+struct SwaReplayInput {
+  // Per-request [start, end) in the shared prefix to rebuild encoder SWA.
+  // A start of -1 means the request uses its regular attention history.
+  std::vector<int32_t> encoder_starts;
+  std::vector<int32_t> encoder_ends;
+  // Right-aligned tokens immediately before each query, with -1 padding.
+  std::vector<int32_t> engram_history;
+  // First position in each prompt's decoder tail, including cold prefill.
+  // A negative entry denotes a decode request in a mixed batch.
+  std::vector<int32_t> decoder_starts;
 };
-
-inline void fill_request_layout(
-    ExecutionBatchMetadata& batch,
-    std::optional<std::span<const int32_t>> token_positions = std::nullopt) {
-  auto& starts = batch.query_start_loc;
-  const size_t num_reqs = batch.num_scheduled_tokens.size();
-  if (token_positions) {
-    batch.num_computed_tokens.resize(num_reqs);
-    starts.resize(num_reqs + 1);
-    starts[0] = 0;
-    for (size_t row = 0; row < num_reqs; ++row) {
-      const int32_t begin = starts[row];
-      batch.num_computed_tokens[row] = (*token_positions)[begin];
-      starts[row + 1] = begin + batch.num_scheduled_tokens[row];
-    }
-    return;
-  }
-  util::fill_query_start_loc(starts, batch.num_scheduled_tokens);
-}
 
 struct HostWritebackBlock {
   int32_t device_block;
@@ -270,10 +244,11 @@ class BatchInputMeta {
   BatchForwardType batch_forward_type;
   int32_t num_sequences = 0;
   int32_t actual_num_sequences = 0;
-  int32_t kv_max_seq_len = 0;
   int32_t q_max_seq_len = 0;
+  int32_t kv_max_seq_len = 0;
   int32_t num_speculative_tokens = 0;
-  ExecutionBatchMetadata execution_batch;
+  std::optional<std::vector<uint8_t>> is_prefilling_;
+  SwaReplayInput swa_replay;
   uint64_t batch_id = 0;
   bool requires_host_restore = false;
   std::vector<HostWritebackBlock> host_writeback;
@@ -367,6 +342,8 @@ class ParallelInput final {
   // Attention/FFN paths may need the padded counts, while lm_head output
   // compaction must skip true empty DP ranks.
   std::vector<int32_t> raw_dp_global_token_nums;
+  // Real decoder replay rows per DP rank, including zero rows on idle ranks.
+  std::vector<int32_t> decoder_replay_dp_token_counts;
   // max kv seq len of all dp shards. Graph key generation uses this so empty
   // DP decode ranks pick the same graph as ranks with real decode tokens.
   std::vector<int32_t> dp_global_kv_max_seq_lens;
@@ -385,9 +362,6 @@ class ParallelInput final {
 #endif
   uint32_t layers_per_event = std::numeric_limits<uint32_t>::max();
   std::shared_ptr<LayerSynchronizer> layer_wise_load_synchronizer = nullptr;
-#if defined(USE_NPU) || defined(USE_MUSA)
-  std::vector<int64_t> query_start_loc;
-#endif
 
   bool synchronize_layer(uint32_t layer_idx) const {
     if (layer_wise_load_synchronizer == nullptr) {
@@ -403,6 +377,7 @@ class ParallelInput final {
     out.dp_global_token_nums = dp_global_token_nums;
     out.dp_global_sequence_nums = dp_global_sequence_nums;
     out.raw_dp_global_token_nums = raw_dp_global_token_nums;
+    out.decoder_replay_dp_token_counts = decoder_replay_dp_token_counts;
     out.dp_global_kv_max_seq_lens = dp_global_kv_max_seq_lens;
     out.dp_is_decode = dp_is_decode;
     out.mega_active_mask = mega_active_mask;
@@ -412,9 +387,6 @@ class ParallelInput final {
 #endif
     out.layers_per_event = layers_per_event;
     out.layer_wise_load_synchronizer = layer_wise_load_synchronizer;
-#if defined(USE_NPU) || defined(USE_MUSA)
-    out.query_start_loc = query_start_loc;
-#endif
     return out;
   }
 };

@@ -39,8 +39,7 @@ class AttentionHostInputView final {
  public:
   template <typename Owner>
   explicit AttentionHostInputView(Owner& owner)
-      : q_seq_lens(owner.q_seq_lens),
-        q_cu_seq_lens(owner.q_cu_seq_lens),
+      : q_cu_seq_lens(owner.q_cu_seq_lens),
         kv_seq_lens(owner.kv_seq_lens),
         kv_cu_seq_lens(owner.kv_cu_seq_lens),
         new_cache_slots(owner.new_cache_slots),
@@ -51,11 +50,8 @@ class AttentionHostInputView final {
         shared_full_block_table(owner.shared_full_block_table),
         shared_full_slot_mapping(owner.shared_full_slot_mapping),
         shared_full_read_padding_page(owner.shared_full_read_padding_page),
-        is_causal_(owner.is_causal),
-        graph_q_seq_lens_data(owner.graph_q_seq_lens_data),
-        graph_kv_seq_lens_data(owner.graph_kv_seq_lens_data) {}
+        is_causal_(owner.is_causal) {}
 
-  std::vector<int32_t>& q_seq_lens;
   std::vector<int32_t>& q_cu_seq_lens;
   std::vector<int32_t>& kv_seq_lens;
   std::vector<int32_t>& kv_cu_seq_lens;
@@ -68,16 +64,13 @@ class AttentionHostInputView final {
   torch::Tensor& shared_full_slot_mapping;
   int32_t& shared_full_read_padding_page;
   const bool& is_causal_;
-  const int32_t*& graph_q_seq_lens_data;
-  const int32_t*& graph_kv_seq_lens_data;
 };
 
 class AttentionDeviceInputView final {
  public:
   template <typename Owner>
   explicit AttentionDeviceInputView(Owner& owner)
-      : q_seq_lens(owner.q_seq_lens),
-        kv_seq_lens(owner.kv_seq_lens),
+      : kv_seq_lens(owner.kv_seq_lens),
         q_cu_seq_lens(owner.q_cu_seq_lens),
         new_cache_slots(owner.new_cache_slots),
         block_tables(owner.block_tables),
@@ -92,7 +85,6 @@ class AttentionDeviceInputView final {
         ring_cur_seqlen(owner.ring_cur_seqlen),
         ring_cache_seqlen(owner.ring_cache_seqlen) {}
 
-  torch::Tensor& q_seq_lens;
   torch::Tensor& kv_seq_lens;
   torch::Tensor& q_cu_seq_lens;
   torch::Tensor& new_cache_slots;
@@ -143,8 +135,6 @@ class AttentionInputView final {
     auto align_up = [](uint64_t value, uint64_t alignment) {
       return ((value + alignment - 1) / alignment) * alignment;
     };
-    CHECK_EQ(host.q_seq_lens.empty(), host.q_cu_seq_lens.empty())
-        << "q_seq_lens and q_cu_seq_lens must be provided together";
 
     std::vector<Entry> entries;
     entries.reserve(extra_int_inputs.size() + 16);
@@ -207,7 +197,6 @@ class AttentionInputView final {
       CHECK(extra.values != nullptr);
       add_int_vector(*extra.values, extra.host_view, extra.device_view);
     }
-    add_int_vector(host.q_seq_lens, nullptr, &device.q_seq_lens);
     add_int_vector(host.kv_seq_lens, nullptr, &device.kv_seq_lens);
     add_int_vector(host.q_cu_seq_lens, nullptr, &device.q_cu_seq_lens);
     add_int_vector(host.new_cache_slots, nullptr, &device.new_cache_slots);

@@ -129,7 +129,7 @@ RemoteWorker::step_remote_async(
                         input = input.clone(),
                         encoding = std::move(encoding),
                         promise = std::move(promise)]() mutable {
-    if (input.has_multimodal()) {
+    if (input.uses_vlm_transport()) {
       transport_->execute_vlm_model_async(input, promise, encoding.get());
     } else {
       transport_->execute_llm_model_async(input, promise, encoding.get());

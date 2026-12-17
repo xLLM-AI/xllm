@@ -225,22 +225,6 @@ class ArgumentParser:
             help='KV cache data type. "auto" (default) aligns with model dtype, "int8" enables INT8 quantization (MLU only).',
         )
         self.parser.add_argument(
-            "--use_cpp_chat_template",
-            nargs="?",
-            const=True,
-            default=True,
-            type=_str_to_bool,
-            help="Whether to use native C++ chat template for supported models.",
-        )
-        self.parser.add_argument(
-            "--use_minijinja",
-            nargs="?",
-            const=True,
-            default=False,
-            type=_str_to_bool,
-            help="Render Jinja templates with Rust MiniJinja. Native C++ templates take precedence.",
-        )
-        self.parser.add_argument(
             "--disable_log_stats",
             nargs="?",
             const=True,

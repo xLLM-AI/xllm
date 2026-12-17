@@ -48,9 +48,20 @@ class SpeculativeModelWorkerImpl final : public BaseWorker {
  public:
   template <typename... Args>
   explicit SpeculativeModelWorkerImpl(PrepareInput prepare_input,
+                                      const ModelContext* target_context,
                                       Args&&... args)
       : BaseWorker(std::forward<Args>(args)...),
-        prepare_input_(std::move(prepare_input)) {}
+        prepare_input_(std::move(prepare_input)),
+        target_context_(target_context) {}
+
+  bool init_model(ModelContext& context) override {
+    // Draft inputs carry the target's block tables even when the draft only
+    // executes a subset of its compression ratios.
+    if (target_context_ != nullptr) {
+      context.set_cache_history_ratios(target_context_->cache_history_ratios());
+    }
+    return BaseWorker::init_model(context);
+  }
 
  protected:
   using BaseWorker::prepare_model_input;
@@ -66,6 +77,7 @@ class SpeculativeModelWorkerImpl final : public BaseWorker {
 
  private:
   PrepareInput prepare_input_;
+  const ModelContext* target_context_;
 };
 
 // Base class for all speculative decoding workers.

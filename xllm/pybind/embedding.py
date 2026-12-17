@@ -58,12 +58,10 @@ class Embedding:
         is_local: bool = True,
         input_shm_size: int = 1024,
         output_shm_size: int = 128,
-        use_cpp_chat_template: bool = True,
         extension_impl: str = "",
         enable_graph_double_buffer: bool = True,
         acl_graph_decode_batch_size_limit: int = 16,
         disable_graph_warmup: bool = False,
-        use_minijinja: bool = False,
         **kwargs: Any,
     ) -> None:
         signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
@@ -75,8 +73,6 @@ class Embedding:
 
         if not os.path.exists(model):
             raise ValueError(f"model {model} not exists")
-
-        model_type = utils._infer_model_type(model)
 
         options = Options()
         options.model_path = model
@@ -120,7 +116,6 @@ class Embedding:
         options.is_local = is_local
         options.input_shm_size = input_shm_size
         options.output_shm_size = output_shm_size
-        utils._configure_cpp_chat_template(use_cpp_chat_template, model_type, use_minijinja)
         self.master = LLMMaster(options)
 
     def finish(self) -> None:

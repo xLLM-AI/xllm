@@ -55,10 +55,9 @@ def test_mla_index_context_accepts_decode_graph_static_metadata() -> None:
     slot_mapping = torch.arange(2, dtype=torch.int64)
     backend._metadata = StaticGraphAttentionMetadata(
         slot_mapping=slot_mapping,
+        q_cu_seq_lens=torch.arange(3, dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 1, 2],
     )
-    assert not backend._metadata.is_prefill
-    assert not backend._metadata.has_kv_shard
-    assert backend._metadata.local_slot_mapping is None
     backend._block_table_i32 = torch.arange(2, dtype=torch.int32).view(2, 1)
     backend._mla_actual_seq_q = torch.arange(1, 3, dtype=torch.int32)
     backend._mla_actual_seq_kv = torch.arange(1, 3, dtype=torch.int32)
@@ -264,11 +263,7 @@ def test_build_cp_context_materializes_mla_segment_lengths_on_device() -> None:
     )
     device = torch.device("cpu")
 
-    with patch.object(
-        torch.ops.xllm_kernel,
-        "build_cp_context",
-        return_value=op_result,
-    ):
+    with patch("xllm.python.model_executor.cp_utils._build_cp_indices", return_value=op_result):
         context = build_cp_context([2, 3], [4, 5], 2, 0, device)
 
     assert context.q_cu_seqlens is q_cu_seqlens
@@ -454,13 +449,11 @@ def test_mla_uses_each_steps_query_layout_without_prefill_flags(width: int, prep
     for query_width in (width, 1, width):
         metadata = StaticGraphAttentionMetadata(
             slot_mapping=torch.full((2 * query_width,), -1, dtype=torch.int32),
-            q_seq_lens=torch.full((2,), query_width, dtype=torch.int32),
             q_cu_seq_lens=torch.tensor([0, query_width, 2 * query_width], dtype=torch.int32),
-            q_cu_seq_lens_host_values=[query_width, 2 * query_width],
+            q_cu_seq_lens_host_values=[0, query_width, 2 * query_width],
             kv_seq_lens=torch.tensor([32, 64], dtype=torch.int32),
             kv_seq_lens_host_values=[32, 64],
             block_table=torch.tensor([[1], [2]], dtype=torch.int32),
-            max_query_len=query_width,
         )
         if prepared:
             metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)

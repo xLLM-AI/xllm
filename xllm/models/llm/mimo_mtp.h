@@ -68,7 +68,7 @@ class MiMoMtpDecoderLayerImpl final : public torch::nn::Module {
     auto token_out = std::get<0>(token_layernorm_(embed));
 
     torch::Tensor embedding_data = input_params.embedding.input_embedding;
-    if (attn_metadata.is_dummy) {
+    if (attn_metadata.q_cu_seq_lens_host_.size() == 1) {
       embedding_data = torch::zeros(embed.sizes(), embed.options());
     }
     CHECK(embedding_data.defined())

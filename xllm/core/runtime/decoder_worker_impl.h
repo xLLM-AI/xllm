@@ -1,0 +1,54 @@
+/* Copyright 2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+
+#include <functional>
+#include <memory>
+#include <optional>
+
+#include "core/runtime/worker_impl.h"
+
+namespace xllm {
+
+class DecoderWorkerImpl : public WorkerImpl {
+ public:
+  using WorkerImpl::WorkerImpl;
+
+  std::optional<ForwardOutput> step(const ForwardInput& input) override;
+
+  std::optional<ForwardOutput> execute_no_sync_on_stream(
+      const ForwardInput& input,
+      Stream& compute_stream,
+      ForwardCompletion completion,
+      const std::function<void()>& prepare_sampling = {}) override;
+
+ protected:
+  bool init_decoder(
+      ModelContext& context,
+      std::unique_ptr<CausalLM> (*create_model)(const ModelContext&));
+
+  std::optional<ForwardOutput> step_for_schedule_overlap(
+      const ForwardInput& input,
+      const std::function<void()>& prepare_sampling = {}) override;
+
+ private:
+  std::optional<ForwardOutput> step_internal(
+      const ForwardInput& input,
+      std::optional<ForwardCompletion> completion,
+      const std::function<void()>& prepare_sampling);
+};
+
+}  // namespace xllm

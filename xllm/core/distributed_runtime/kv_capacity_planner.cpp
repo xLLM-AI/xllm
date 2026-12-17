@@ -39,21 +39,18 @@ KVCapacityPlanner::KVCapacityPlanner(
     torch::ScalarType dtype,
     int64_t world_size,
     const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
-    bool is_multimodal,
     int64_t reserved_memory_bytes)
     : model_args_(model_args),
       options_(options),
       worker_clients_(worker_clients),
       dtype_(dtype),
       world_size_(world_size),
-      is_multimodal_(is_multimodal),
       reserved_memory_bytes_(reserved_memory_bytes) {}
 
 KVCacheEstimateContext KVCapacityPlanner::observe_memory() const {
   KVCacheEstimateContext context;
   context.dtype = dtype_;
   context.world_size = world_size_;
-  context.is_multimodal = is_multimodal_;
   context.reserved_memory_bytes = reserved_memory_bytes_;
   context.linear_state_cache_block_limit =
       get_npu_linear_state_cache_block_limit(model_args_.model_type());
@@ -81,7 +78,7 @@ KVCacheEstimateContext KVCapacityPlanner::observe_memory() const {
     }
     if (config.enable_vmm_kvcache()) {
       const int64_t encoder_bytes =
-          is_multimodal_ ? options_.max_encoder_cache_size() * 1024 * 1024 : 0;
+          options_.encoder_cache_size_bytes(model_args_);
       int64_t initial_bytes = std::numeric_limits<int64_t>::max();
       for (const KVCacheMemorySnapshot& memory : context.worker_memory) {
         const VmmArenaCapacity arena = calculate_vmm_arena_capacity(
@@ -104,11 +101,12 @@ KVCacheEstimateContext KVCapacityPlanner::observe_memory() const {
 void KVCapacityPlanner::prepare_virtual_memory(
     KVCacheCapacity& capacity) const {
   auto& coordinator = DistributedVmmCoordinator::get_instance();
-  coordinator.prepare_kv_cache_pool(options_,
-                                    world_size_,
-                                    worker_clients_.size(),
-                                    capacity.linear_cache_size_in_bytes(),
-                                    is_multimodal_);
+  coordinator.prepare_kv_cache_pool(
+      options_,
+      world_size_,
+      worker_clients_.size(),
+      capacity.linear_cache_size_in_bytes(),
+      options_.encoder_cache_size_bytes(model_args_));
   const VmmKVLayout layout(capacity);
   const size_t total_pages = coordinator.get_num_total_phy_pages();
   const size_t page_size =

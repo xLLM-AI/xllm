@@ -300,12 +300,11 @@ void MusaGraphPersistentParam::update_llm_decode_metadata_fast_path(
     const ModelParams& params,
     uint32_t padded_num_tokens) {
   const int64_t actual_num_tokens = tokens.size(/*dim=*/0);
-  const int64_t actual_batch_size =
-      params.meta.actual_num_sequences > 0
-          ? params.meta.actual_num_sequences
-          : actual_num_tokens / std::max(params.meta.q_max_seq_len, /*b=*/1);
-  const int64_t padded_requests =
-      padded_num_tokens / std::max(params.meta.q_max_seq_len, /*b=*/1);
+  const int32_t query_width = std::max(params.meta.q_max_seq_len, /*b=*/1);
+  const int64_t actual_batch_size = params.meta.actual_num_sequences > 0
+                                        ? params.meta.actual_num_sequences
+                                        : actual_num_tokens / query_width;
+  const int64_t padded_requests = padded_num_tokens / query_width;
 
   auto to_int32 = [](const torch::Tensor& t) -> torch::Tensor {
     if (t.scalar_type() == torch::kInt32) {
@@ -671,7 +670,6 @@ std::shared_ptr<layer::AttentionMetadata> MusaGraphPersistentParam::update(
                                    padded_num_tokens,
                                    metadata_batch);
     attn_metadata->q_cu_seq_lens = query_offsets;
-    attn_metadata->qo_indptr = query_offsets;
   }
   if (use_llm_decode_fast_path) {
     attn_metadata->kv_cu_seq_lens = kv_seq_lens_.slice(
@@ -756,10 +754,6 @@ std::shared_ptr<layer::AttentionMetadata> MusaGraphPersistentParam::update(
     attn_metadata->paged_kv_indices = persistent_paged_kv_indices_;
     attn_metadata->paged_kv_last_page_len =
         persistent_paged_kv_last_page_len(metadata_batch);
-    if (attn_metadata->is_chunked_prefill()) {
-      attn_metadata->qo_indptr = q_seq_lens_.slice(
-          /*dim=*/0, /*start=*/0, /*end=*/actual_batch_size + 1);
-    }
   }
   {
     attn_metadata->plan_info->layer_id = 0;
@@ -807,11 +801,7 @@ std::shared_ptr<layer::AttentionMetadata> MusaGraphPersistentParam::update(
       attn_metadata->block_table.defined()) {
     const int64_t batch_size = attn_metadata->block_table.size(0);
     if (batch_size > 0 && (gqa_ratio == 6 || gqa_ratio == 8)) {
-      const torch::Tensor cu_seqlens_q =
-          attn_metadata->qo_indptr.has_value() &&
-                  attn_metadata->qo_indptr->defined()
-              ? *attn_metadata->qo_indptr
-              : attn_metadata->q_cu_seq_lens;
+      const torch::Tensor cu_seqlens_q = attn_metadata->q_cu_seq_lens;
       CHECK(attn_metadata->kv_seq_lens.defined())
           << "FA3 graph decode requires per-sequence KV lengths";
       attn_metadata->fa3_metadata.share_fa3_scheduler_metadata = true;
@@ -823,7 +813,9 @@ std::shared_ptr<layer::AttentionMetadata> MusaGraphPersistentParam::update(
               static_cast<int32_t>(n_kv_heads),
               head_dim,
               head_dim,
-              std::max<int32_t>(attn_metadata->max_query_len(), /*b=*/1),
+              std::max<int32_t>(
+                  util::max_query_len(attn_metadata->q_cu_seq_lens_host_),
+                  /*b=*/1),
               std::max<int32_t>(attn_metadata->max_seq_len, 1),
               sliding_window,
               cu_seqlens_q,
@@ -1367,11 +1359,10 @@ ModelOutput MusaGraphExecutorImpl::run(const torch::Tensor& tokens,
     return model_->forward(tokens, positions, kv_caches, params);
   }
   if (is_decode && query_width > 1) {
-    const auto& lengths = params.attention.host.q_seq_lens;
-    CHECK(!lengths.empty() && n_tokens == lengths.size() * query_width &&
-          std::ranges::all_of(
-              lengths,
-              [query_width](int32_t length) { return length == query_width; }))
+    const auto& q_cu_seq_lens = params.attention.host.q_cu_seq_lens;
+    CHECK(
+        util::uniform_q_len(params.attention.host.q_cu_seq_lens).has_value() &&
+        n_tokens == (q_cu_seq_lens.size() - 1) * query_width)
         << "MUSA decode requires uniform query widths";
   }
   const uint32_t bucket_num_tokens =

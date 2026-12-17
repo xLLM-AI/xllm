@@ -15,12 +15,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import json
 from dataclasses import replace
+from itertools import accumulate
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -28,7 +29,6 @@ import torch
 from tests.python._engram_reference import _tiny_engram_hash_state
 from tests.python.model_config_test_utils import split_parallel_config
 from xllm.python import distributed
-from xllm.python.attention import csa2_attention as csa2_attention_module
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.csa2_attention import (
     Csa2AttentionBackend,
@@ -49,7 +49,11 @@ from xllm.python.attention.dsa_metadata import (
 from xllm.python.layers import moe_parallel
 from xllm.python.model_executor import executor as executor_module
 from xllm.python.model_executor.executor import ModelExecutor
+from xllm.python.model_executor.forward_context import AclGraphCaptureContext, ForwardContext, forward_context
+from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
+from xllm.python.model_executor.runners.dspark_markov import DSparkMarkovSampler
 from xllm.python.models import deepseek_v41 as dq
+from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v41 import (
     CSA2_MODE_FULL,
     CSA2_MODE_REINDEX,
@@ -58,14 +62,14 @@ from xllm.python.models.deepseek_v41 import (
     V41_QUANT_ASCEND,
     V41_QUANT_FP8,
     V41_QUANT_NONE,
-    CSA2LayerMode,
+    CSA2LayerPlan,
     DeepseekV41Config,
     DeepseekV41ForCausalLM,
     DeepseekV41Model,
     DeepseekV41MoE,
-    _build_csa2_layer_modes,
     fp4_act_qdq_e8m0,
 )
+from xllm.python.models.deepseek_v41_dspark import DeepseekV41DSparkConfig, DeepseekV41DSparkForCausalLM
 from xllm.python.models.deepseek_v41_engram import (
     ENGRAM_IMAGE_SENTINEL_BASE_ID,
     ENGRAM_STORAGE_INT8,
@@ -76,6 +80,7 @@ from xllm.python.models.deepseek_v41_engram import (
     load_quarot_gate_unrotate,
     normalize_token_text,
 )
+from xllm.python.models.dspark import DSparkMarkovHead
 from xllm.python.platform import current_platform
 
 if TYPE_CHECKING:
@@ -192,25 +197,124 @@ _DSV41_FORWARD_CONFIG = {
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _engram_sidecar(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+def _engram_tokenizer(tmp_path_factory: pytest.TempPathFactory) -> None:
+    from tokenizers import Tokenizer, models
+
     model_path = tmp_path_factory.mktemp("engram")
-    state = _tiny_engram_hash_state()
-    torch.save(
-        {"token_map": state.token_map, "multipliers": state.multipliers},
-        model_path / "engram_hash_state.bin",
+    tokens = [f"{prefix}{i}" for prefix in ("word", "Word", "WORD", "wOrd") for i in range(16)]
+    vocab = {token: i for i, token in enumerate(tokens)}
+    Tokenizer(models.WordLevel(vocab)).save(str(model_path / "tokenizer.json"))
+    for config in (_DSV41_TINY_CONFIG, _DSV41_FORWARD_CONFIG):
+        config["model_path"] = str(model_path)
+
+
+@torch.inference_mode()
+def test_dspark_greedy_target_respects_min_tokens_through_bonus() -> None:
+    config = {**_DSV41_TINY_CONFIG, "dtype": "float32"}
+    lm = DeepseekV41ForCausalLM(*split_parallel_config(config), torch.device("cpu"))
+    lm.lm_head.weight.zero_()
+    lm.lm_head.weight[3, 0] = 2
+    lm.lm_head.weight[5, 0] = 1
+    hidden = torch.ones(12, lm.cfg.hidden_size)
+    tokens = lm.greedy_target_tokens(hidden, torch.tensor([[3], [3]]), torch.tensor([2, 6]), width=6)
+    assert tokens.view(2, 6).tolist() == [[5, 5, 3, 3, 3, 3], [5, 5, 5, 5, 5, 5]]
+
+
+@npu_only
+@torch.inference_mode()
+def test_dspark_markov_graph_refreshes_anchors_and_logits() -> None:
+    device = torch.device("npu:0")
+    head = DSparkMarkovHead(8192, 8192, 16, torch.bfloat16, device)
+    sampler = DSparkMarkovSampler.for_device(head, device)
+    if sampler is None:
+        pytest.skip("requires Ascend A3")
+
+    # The two anchor embeddings have opposite signs and select the other token.
+    # Each winner reverses the sign for the next step.
+    head.markov_w1.weight.zero_()
+    head.markov_w1.weight[1, 0] = 1
+    head.markov_w1.weight[4097, 0] = -1
+    head.markov_w2.weight.zero_()
+    head.markov_w2.weight[1, 0] = -1
+    head.markov_w2.weight[4097, 0] = 1
+    for anchors in ([1, 4097, 1], [4097, 1, 4097, 1]):
+        logits = torch.zeros(len(anchors), 5, 8192, dtype=torch.bfloat16, device=device)
+        logits[:, -1, len(anchors)] = 2
+        tokens = sampler(logits, torch.tensor(anchors, device=device))
+        assert tokens is not None
+        assert tokens.tolist() == [[4098 - a, a, 4098 - a, a, len(anchors)] for a in anchors]
+
+
+@npu_only
+@torch.inference_mode()
+def test_dspark_swa_context_graph_preserves_padding_and_matches_eager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    device = torch.device("npu:0")
+    if not torch.npu.get_device_name(device).startswith("Ascend910_93"):
+        pytest.skip("requires the Ascend A3 SWA scatter")
+    monkeypatch.setattr("xllm.python.model_executor.runners.acl_graph._GRAPH_POOL", None)
+    quant_description = {
+        f"mtp.{layer}.attn.{projection}.weight": "FLOAT" for layer in range(2) for projection in ("wq_a", "wkv")
+    }
+    (tmp_path / "quant_model_description.json").write_text(json.dumps(quant_description), encoding="utf-8")
+    torch.manual_seed(41)
+    config = {
+        **_DSV41_FORWARD_CONFIG,
+        "model_path": str(tmp_path),
+        "num_nextn_predict_layers": 2,
+        "dtype": "bfloat16",
+    }
+    model = DeepseekV41DSparkForCausalLM(*split_parallel_config(config), device)
+    assert isinstance(model.markov_sampler, DSparkMarkovSampler)
+    assert len(model.model.layers) == 2
+    assert model.model.main_proj.in_features == 2 * model.cfg.hidden_size
+    target = PyModelBase()
+    target.hidden_rotation = -torch.eye(model.cfg.hidden_size, device=device)
+    projection = model.model.main_proj.weight.detach().clone()
+    model.rotate_context_projection(target)
+    assert torch.equal(model.model.main_proj.weight, projection)
+    model.model.pack_context_wkv()
+    shape = (1, 128, model.cfg.head_dim)
+    caches = [
+        LayerCache(None, None, swa=torch.full(shape, 3.0, dtype=torch.bfloat16, device=device))
+        for _ in model.model.layers
+    ]
+    reference_caches = [LayerCache(None, None, swa=cache.swa.clone()) for cache in caches]
+    backend = SimpleNamespace(page_size=128)
+    runner = DecodeAclGraphRunner(
+        model.model,
+        backend,
+        device,
+        max_batch=4,
+        max_model_len=128,
+        num_decode_tokens_per_req=4,
     )
-    with (
-        patch.dict(_DSV41_TINY_CONFIG, model_path=str(model_path)),
-        patch.dict(_DSV41_FORWARD_CONFIG, model_path=str(model_path)),
-    ):
-        yield
+    runner.bind_layer_caches(caches)
+    assert runner.captures_kv_writes
+    runner._capture_kv_write_variants(SimpleNamespace(q_cu_seq_lens=torch.tensor([0, 5], dtype=torch.int32)))
+    for actual, expected in zip(caches, reference_caches, strict=True):
+        torch.testing.assert_close(actual.swa, expected.swa, rtol=0, atol=0)
+
+    hidden_width = model.model.context_projection_weight.shape[1]
+    for slots in ([2, 3, 4, 5], [6, -1, 8], [-1, -1, -1], [9]):
+        rows = len(slots)
+        hidden = torch.randn(rows, hidden_width, dtype=torch.bfloat16, device=device)
+        positions = torch.arange(1, rows + 1, dtype=torch.int32, device=device)
+        cache_slots = torch.tensor(slots, dtype=torch.int32, device=device)
+        model.write_context_kv(hidden, positions, cache_slots, reference_caches, None)
+        assert runner.replay_context_kv(hidden, positions, cache_slots)
+        for actual, reference in zip(caches, reference_caches, strict=True):
+            torch.testing.assert_close(actual.swa, reference.swa)
 
 
 def test_csa2_plan_matches_reference_layer_assignment() -> None:
     cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_CONFIG))
+    plan = CSA2LayerPlan.build(cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids)
     full_layers = {2, 8, 14, 20}
     reindex_layers = {24, 28, 32, 36}
-    for layer_id, mode in enumerate(_build_csa2_layer_modes(cfg)):
+    for layer_id in range(cfg.n_layers):
+        mode = plan.mode(layer_id)
         if layer_id in (0, 1):
             assert mode.mode == CSA2_MODE_SWA
             assert mode.compress_ratio == 0
@@ -225,40 +329,27 @@ def test_csa2_plan_matches_reference_layer_assignment() -> None:
 
 
 @pytest.mark.parametrize(
-    ("ratios", "kv_sources", "index_sources"),
+    ("n_layers", "ratios", "kv_sources", "index_sources"),
     [
-        ([1] * 40, [45], [45, 2]),
-        ([1] * 40, [2], [8]),
-        ([1] * 40, [8], [2, 8]),
-        ([0] * 40, [2], [2, 8]),
+        (40, [1] * 40, [45], [45, 2]),
+        (40, [1] * 40, [2], [8]),
+        (40, [1] * 40, [8], [2, 8]),
+        (40, [0] * 40, [2], [2, 8]),
     ],
 )
 def test_csa2_plan_rejects_invalid_source_layouts(
+    n_layers: int,
     ratios: list[int],
     kv_sources: list[int],
     index_sources: list[int],
 ) -> None:
-    cfg = replace(
-        DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_CONFIG)),
-        compress_ratios=ratios,
-        kv_source_layer_ids=kv_sources,
-        index_source_layer_ids=index_sources,
-    )
     with pytest.raises(ValueError):
-        _build_csa2_layer_modes(cfg)
-
-
-def _tiny_model() -> DeepseekV41Model:
-    return DeepseekV41Model(
-        DeepseekV41Config.from_dict(*split_parallel_config({**_DSV41_TINY_CONFIG, "dtype": torch.float32})),
-        torch.device("cpu"),
-    )
+        CSA2LayerPlan.build(n_layers, ratios, kv_sources, index_sources)
 
 
 def test_moe_bias_vl_shifts_only_visual_tokens() -> None:
-    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_TINY_CONFIG))
-    model = _tiny_model()
-    moe = model.layers[2].mlp
+    cfg = DeepseekV41Config.from_dict(*split_parallel_config({**_DSV41_TINY_CONFIG, "dtype": torch.float32}))
+    moe = dq.DeepseekV41MoE(cfg, torch.device("cpu"))
 
     moe.gate_bias_vl_loaded = True
     with torch.no_grad():
@@ -295,7 +386,7 @@ def test_moe_delegates_to_one_grouped_kernel_and_matches_all_expert_reference(
     selected: int,
     dtype: torch.dtype,
 ) -> None:
-    from xllm.python import distributed, kernels
+    from xllm.python import kernels
 
     torch.manual_seed(41)
     cfg = DeepseekV41Config.from_dict(
@@ -353,6 +444,14 @@ def test_moe_delegates_to_one_grouped_kernel_and_matches_all_expert_reference(
         partial.mul_(2)
 
     monkeypatch.setattr(distributed, "moe_ep_all_reduce", fake_all_reduce)
+    dispatched_kernel = kernels.grouped_moe_bf16
+    kernel_calls: list[tuple[tuple, dict]] = []
+
+    def recording_grouped_moe(*args: object, **kwargs: object) -> torch.Tensor:
+        kernel_calls.append((args, kwargs))
+        return dispatched_kernel(*args, **kwargs)
+
+    monkeypatch.setattr(kernels, "grouped_moe_bf16", recording_grouped_moe)
     with monkeypatch.context() as sync_guard:
         sync_guard.setattr(
             torch.Tensor,
@@ -360,6 +459,26 @@ def test_moe_delegates_to_one_grouped_kernel_and_matches_all_expert_reference(
             MagicMock(side_effect=AssertionError("routed MoE must not copy routing metadata to the host")),
         )
         actual = moe(hidden, input_ids)
+    assert len(kernel_calls) == 1
+    kernel_args, kernel_kwargs = kernel_calls[0]
+    assert kernel_kwargs == {"swiglu_limit": limit, "router_weight_before_down": True}
+    (
+        _,
+        _,
+        kernel_ids,
+        kernel_w13,
+        kernel_w2,
+        kernel_total,
+        kernel_start,
+    ) = kernel_args
+    assert kernel_ids.dtype is torch.int32
+    assert kernel_w13.data_ptr() == moe.experts_w13.data_ptr()
+    assert kernel_w2.data_ptr() == moe.experts_w2.data_ptr()
+    assert (kernel_total, kernel_start, kernel_w13.size(0)) == (
+        cfg.n_routed_experts,
+        moe.start_expert_id,
+        moe.num_experts_per_rank,
+    )
     if ep_size > 1:
         assert len(reduced) == 1
         torch.testing.assert_close(reduced[0], expected)
@@ -536,6 +655,24 @@ def _make_ascend_lm(
     return lm
 
 
+def test_ascend_projection_labels_and_checkpoint_method(tmp_path: Path) -> None:
+    config = {**_DSV41_ASCEND_CONFIG, "dtype": "float32", "model_path": str(tmp_path)}
+    model_config, parallel_config = split_parallel_config(config)
+    device = torch.device("cpu")
+    (tmp_path / "config.json").write_text(json.dumps({"quantization_config": {"quant_method": "ascend"}}))
+    assert DeepseekV41ForCausalLM(model_config, parallel_config, device).quant_mode == V41_QUANT_ASCEND
+    labels = {"layers.0.attn.wq_a.weight": "w8a8_dynamic", "layers.0.attn.wkv.weight": "float"}
+    sidecar = tmp_path / "quant_model_description.json"
+    sidecar.write_text(json.dumps(labels))
+    attention = DeepseekV41ForCausalLM(model_config, parallel_config, device).model.layers[0].self_attn
+    assert isinstance(attention.q_a_proj, dq.W8A8DynamicLinear)
+    assert isinstance(attention.kv_proj, torch.nn.Linear)
+    labels["layers.0.attn.wkv.weight"] = "unknown"
+    sidecar.write_text(json.dumps(labels))
+    with pytest.raises(ValueError, match="layers.0.attn.wkv.weight"):
+        DeepseekV41ForCausalLM(model_config, parallel_config, device)
+
+
 def _ascend_tensors(omit_attn_offsets: bool = False, *, config: dict | None = None) -> dict[str, torch.Tensor]:
     cfg = _DSV41_ASCEND_CONFIG if config is None else config
     hidden = cfg["hidden_size"]
@@ -666,9 +803,9 @@ def _round_e2m1_slow(value: float) -> float:
     return -nearest if value < 0 else nearest
 
 
-def _expected_fp8_act_qdq(x: torch.Tensor) -> torch.Tensor:
+def _expected_fp8_act_qdq(x: torch.Tensor, group: int) -> torch.Tensor:
     shape = x.shape
-    grouped = x.float().reshape(-1, 32)
+    grouped = x.float().reshape(-1, group)
     amax = grouped.abs().amax(dim=-1).clamp_min(1e-4)
     t = amax * torch.tensor(1.0 / 448.0, dtype=torch.float32)
     scale = torch.exp2(torch.ceil(torch.log2(t.double()))).float()
@@ -676,9 +813,9 @@ def _expected_fp8_act_qdq(x: torch.Tensor) -> torch.Tensor:
     return (normalized.to(torch.float8_e4m3fn).float() * scale.unsqueeze(-1)).reshape(shape)
 
 
-def _expected_fp4_e8m0(x: torch.Tensor) -> torch.Tensor:
+def _expected_fp4_e8m0(x: torch.Tensor, group: int) -> torch.Tensor:
     shape = x.shape
-    grouped = x.float().reshape(-1, 32)
+    grouped = x.float().reshape(-1, group)
     amax = grouped.abs().amax(dim=-1).clamp_min(6.0 * 2.0**-126)
     t = amax * torch.tensor(1.0 / 6.0, dtype=torch.float32)
     scale = torch.exp2(torch.ceil(torch.log2(t.double()))).float()
@@ -690,9 +827,9 @@ def _expected_fp4_e8m0(x: torch.Tensor) -> torch.Tensor:
     return (rounded * scale.unsqueeze(-1)).reshape(shape)
 
 
-def _expected_fp4_e4m3(x: torch.Tensor) -> torch.Tensor:
+def _expected_fp4_e4m3(x: torch.Tensor, group: int) -> torch.Tensor:
     shape = x.shape
-    grouped = x.float().reshape(-1, 16)
+    grouped = x.float().reshape(-1, group)
     amax = grouped.abs().amax(dim=-1).clamp_min(6.0 * 2.0**-9)
     scale = (amax / 6.0).to(torch.float8_e4m3fn).float()
     normalized = (grouped / scale.unsqueeze(-1)).clamp(-6.0, 6.0)
@@ -745,44 +882,53 @@ def test_dequant_fp8_block_roundtrip_exact() -> None:
         dq.dequant_fp8_block(quantized, scale_bytes[:-1])
 
 
+def test_unpack_fp4_preserves_nibble_order() -> None:
+    packed = torch.tensor([[0x12, 0x21, 0x98, 0x9A, 0x00, 0x77, 0xF0]], dtype=torch.uint8)
+    out = dq.unpack_fp4(packed)
+    expected_row = [1.0, 0.5, 0.5, 1.0, -0.0, -0.5, -1.0, -0.5, 0.0, 0.0, 6.0, 6.0, 0.0, -6.0]
+    assert torch.equal(out.float(), torch.tensor([expected_row]))
+
+
 def test_dequant_fp4_group_known_scales() -> None:
-    packed = torch.tensor([[0x12] * 16 + [0x98] * 16 + [0xF0] * 16], dtype=torch.uint8).view(torch.int8)
-    scale_bytes = torch.tensor([[0x7F, 0x80, 0x7D]], dtype=torch.uint8)
-    expected = torch.tensor([[1.0, 0.5] * 16 + [0.0, -1.0] * 16 + [0.0, -1.5] * 16], dtype=torch.bfloat16)
-    assert torch.equal(dq.dequant_fp4_group(packed, scale_bytes), expected)
-    assert torch.equal(
-        dq.dequant_fp4_group(packed[:, :16], torch.zeros(1, 1, dtype=torch.uint8)),
-        (expected[:, :32].float() * 2.0**-127).to(torch.bfloat16),
-    )
+    torch.manual_seed(3)
+    n, k = 8, 96
+    packed = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8).view(torch.int8)
+    scale_bytes = torch.tensor([[0x7F, 0x80, 0x7D]] * n, dtype=torch.uint8)
+    out = dq.dequant_fp4_group(packed, scale_bytes)
+    unpacked = dq.unpack_fp4(packed, dtype=torch.float32)
+    scales = torch.tensor([1.0, 2.0, 0.25]).repeat_interleave(32)
+    assert torch.equal(out, (unpacked * scales).to(torch.bfloat16))
+    zero_out = dq.dequant_fp4_group(packed[:, :16], torch.zeros(n, 1, dtype=torch.uint8))
+    assert torch.equal(zero_out, (unpacked[:, :32] * 2.0**-127).to(torch.bfloat16))
 
 
 def test_fp8_act_qdq_known_and_reference() -> None:
-    x = torch.tensor([[448.0, 224.0, 1.0, 0.0, -448.0, 100.0, 0.5, 300.0] * 4])
-    expected = torch.tensor([[448.0, 224.0, 1.0, 0.0, -448.0, 96.0, 0.5, 288.0] * 4])
-    assert torch.equal(dq.fp8_act_qdq(x), expected)
-    assert torch.all(dq.fp8_act_qdq(torch.full((1, 32), 449.0)) == 448.0)
+    x = torch.tensor([[448.0, 224.0, 1.0, 0.0, -448.0, 100.0, 0.5, 300.0]])
+    expected = torch.tensor([[448.0, 224.0, 1.0, 0.0, -448.0, 96.0, 0.5, 288.0]])
+    assert torch.equal(dq.fp8_act_qdq(x, group=8), expected)
+    assert torch.all(dq.fp8_act_qdq(torch.full((1, 32), 449.0), group=32) == 448.0)
     torch.manual_seed(6)
     xr = (torch.randn(4, 128) * 7).to(torch.bfloat16)
     xr[:, :5] = 0
-    out = dq.fp8_act_qdq(xr)
+    out = dq.fp8_act_qdq(xr, group=32)
     assert out.dtype == torch.bfloat16
-    assert torch.equal(out.float(), _expected_fp8_act_qdq(xr))
+    assert torch.equal(out.float(), _expected_fp8_act_qdq(xr, 32))
     assert torch.all(out[:, :5] == 0)
 
 
 def test_fp4_act_qdq_e8m0_known_and_reference() -> None:
     x = torch.tensor(
-        [[6.0, 3.0, 1.5, 0.75, 0.25, 0.0, -6.0, -0.75, 12.0, 5.0, 2.5, 3.5, 0.5, 1.0, 4.0, 0.26] * 2],
+        [[6.0, 3.0, 1.5, 0.75, 0.25, 0.0, -6.0, -0.75, 12.0, 5.0, 2.5, 3.5, 0.5, 1.0, 4.0, 0.26]],
         dtype=torch.bfloat16,
     )
-    expected = torch.tensor([[6, 3, 2, 1, 0, 0, -6, -1, 12, 4, 2, 4, 0, 1, 4, 0] * 2], dtype=torch.bfloat16)
-    assert torch.equal(dq.fp4_act_qdq_e8m0(x), expected)
+    expected = torch.tensor([[6, 3, 2, 1, 0, 0, -6, -1, 12, 4, 2, 4, 0, 1, 4, 0]], dtype=torch.bfloat16)
+    assert torch.equal(dq.fp4_act_qdq_e8m0(x, group=16), expected)
     torch.manual_seed(8)
     xr = (torch.randn(4, 128) * 3).to(torch.bfloat16)
     xr[:, :5] = 0
-    out = dq.fp4_act_qdq_e8m0(xr)
-    assert torch.equal(out.float(), _expected_fp4_e8m0(xr))
-    assert torch.all(dq.fp4_act_qdq_e8m0(torch.zeros(2, 32, dtype=torch.bfloat16)) == 0)
+    out = dq.fp4_act_qdq_e8m0(xr, group=32)
+    assert torch.equal(out.float(), _expected_fp4_e8m0(xr, 32))
+    assert torch.all(dq.fp4_act_qdq_e8m0(torch.zeros(2, 32, dtype=torch.bfloat16), group=32) == 0)
 
 
 def test_fp4_act_qdq_e4m3_scale_known_and_reference() -> None:
@@ -793,15 +939,15 @@ def test_fp4_act_qdq_e4m3_scale_known_and_reference() -> None:
         (5.0, 4.875),  # s = e4m3(5/6) = 0.8125; 5/0.8125 rounds to 6
         (0.0, 0.0),  # all-zero group: amax floor 6 * 2**-9
     ]
-    values, expected = torch.tensor(cases).T
-    out = dq.fp4_act_qdq_e4m3_scale(values[:, None].expand(-1, 16))
-    assert torch.equal(out, expected[:, None].expand_as(out))
+    for value, expected in cases:
+        out = dq.fp4_act_qdq_e4m3_scale(torch.tensor([value]), group=1)
+        assert out.item() == expected, (value, out.item(), expected)
     torch.manual_seed(9)
     xr = (torch.randn(4, 128) * 2).to(torch.bfloat16)
     xr[:, :3] = 0
-    out = dq.fp4_act_qdq_e4m3_scale(xr)
+    out = dq.fp4_act_qdq_e4m3_scale(xr, group=16)
     assert out.dtype == torch.bfloat16
-    assert torch.equal(out.float(), _expected_fp4_e4m3(xr))
+    assert torch.equal(out.float(), _expected_fp4_e4m3(xr, 16))
 
 
 def test_build_deepseek_v41_cache_config() -> None:
@@ -847,6 +993,8 @@ def _make_csa2_backend(
     quant_mode: str = V41_QUANT_NONE,
     enable_graph: bool = False,
     max_model_len: int = 0,
+    decoder_swa_start_layer: int | None = None,
+    private_swa_window: bool = False,
 ) -> Csa2AttentionBackend:
     return Csa2AttentionBackend(
         num_heads=cfg.n_heads,
@@ -867,7 +1015,28 @@ def _make_csa2_backend(
         max_model_len=max_model_len,
         quant_mode=quant_mode,
         enable_graph=enable_graph,
+        decoder_swa_start_layer=decoder_swa_start_layer,
+        private_swa_window=private_swa_window,
     )
+
+
+@pytest.mark.parametrize("width", [1, 3, 5])
+def test_csa2_prepares_private_and_committed_queries_of_the_same_width(width: int) -> None:
+    cfg = DeepseekV41DSparkConfig.from_dict(*split_parallel_config(_DSV41_FORWARD_CONFIG))
+    private = _make_csa2_backend(cfg, private_swa_window=True)
+    committed = _make_csa2_backend(cfg)
+    # Private rows are per request. Target verification already expanded its page tables per query.
+    request_table = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    token_table = request_table.repeat_interleave(width, dim=0)
+    metadata = SimpleNamespace(
+        block_table=request_table, multi_block_tables=(token_table,), q_cu_seq_lens_host_values=[0, width, 2 * width]
+    )
+    request_shape = private.prepare_metadata(metadata)
+    token_shape = committed.prepare_metadata(metadata)
+    assert request_shape.device_block_tables[0] is request_table
+    assert token_shape.device_block_tables[0] is token_table
+    assert request_shape.query_offsets.tolist() == [0, width, 2 * width]
+    assert token_shape.query_offsets.tolist() == list(range(2 * width + 1))
 
 
 def test_csa2_acl_graph_capacity_is_checked_at_construction(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1006,11 +1175,11 @@ class _V41ForwardHarness:
             is_prefill=is_prefill,
             is_chunked_prefill=is_chunked_prefill,
             is_mixed=False,
-            is_dummy=False,
             multi_block_tables=[self.swa_bt, self.tok1_bt, self.tok2_bt],
             kv_seq_lens_host=torch.tensor(kv_lens, dtype=torch.int32, device=_HOST_DEVICE),
             kv_seq_lens_host_values=list(kv_lens),
-            q_seq_lens_host=torch.tensor(q_lens, dtype=torch.int32, device=_HOST_DEVICE),
+            q_cu_seq_lens_host_values=list(accumulate(q_lens, initial=0)),
+            q_cu_seq_lens=torch.tensor(list(accumulate(q_lens, initial=0)), dtype=torch.int32),
         )
         return self.executor.execute(input_ids, positions, metadata)
 
@@ -1032,6 +1201,181 @@ def _make_forward_lm(
     return lm
 
 
+@pytest.mark.parametrize(("enabled", "extra_rows"), [(False, 3), (True, 0), (True, 3)])
+def test_decoder_bounded_replay_keeps_full_source_rows_and_sample_addresses(enabled: bool, extra_rows: int) -> None:
+    config = {
+        **_DSV41_FORWARD_CONFIG,
+        "device": "cpu",
+        "dtype": "float32",
+        "engram_layer_ids": [],
+        "first_k_dense_replace": 6,
+        "intermediate_size": 32,
+        "hc_mult": 2,
+        "layers_to_capture": [5, 2],
+        "enable_swa_bounded_replay": enabled,
+    }
+    device = torch.device("cpu")
+    lm = DeepseekV41ForCausalLM(*split_parallel_config(config), device)
+    _random_init_v41(lm)
+    backend = _make_csa2_backend(lm.cfg, device, decoder_swa_start_layer=4 if enabled else None)
+    caches = _allocate_v41_layer_caches(lm.cfg, 2, torch.float32, device, reserve_token_sink=True)
+    backend.bind_kv_caches(caches)
+    full = lm.cfg.sliding_window + extra_rows
+    lengths = [full, 2]
+    layer_rows: list[int] = []
+    source_kv_rows: list[int] = []
+    handles = [
+        layer.register_forward_pre_hook(lambda _layer, args: layer_rows.append(args[0].size(0)))
+        for layer in lm.model.layers
+    ]
+    handles.append(
+        lm.model.layers[4].self_attn.cmp_wkv.register_forward_pre_hook(
+            lambda _projection, args: source_kv_rows.append(args[0].size(0))
+        )
+    )
+    tokens = torch.arange(1, full + 3, device=device)
+    positions = torch.cat([torch.arange(length, device=device) for length in lengths])
+    swa_table = torch.arange(4, dtype=torch.int32).view(2, 2)
+    token_table = torch.tensor([[1], [2]], dtype=torch.int32)
+    tables = [swa_table, token_table, token_table]
+    if enabled:
+        tables.append(swa_table.flip(0))
+    metadata = SimpleNamespace(
+        is_prefill=True,
+        is_chunked_prefill=False,
+        is_mixed=False,
+        is_target_verify=False,
+        dp_execution_token_counts=[],
+        multi_block_tables=tables,
+        q_cu_seq_lens_host_values=list(accumulate(lengths, initial=0)),
+        kv_seq_lens_host=torch.tensor(lengths, dtype=torch.int32),
+    )
+    with torch.inference_mode(), forward_context(ForwardContext(backend, device, metadata, caches)):
+        hidden, aux = lm.model(tokens, positions)
+    for handle in handles:
+        handle.remove()
+    dropped_rows = extra_rows if enabled else 0
+    assert source_kv_rows == lengths
+    assert layer_rows == [full + 2] * 4 + [full + 2 - dropped_rows] * 2
+    assert hidden.size(0) == aux.size(0) == full + 2
+    if dropped_rows:
+        assert torch.count_nonzero(hidden[:dropped_rows]) == torch.count_nonzero(aux[:dropped_rows]) == 0
+    assert hidden[full - 1].abs().sum() > 0
+    assert hidden[-1].abs().sum() > 0
+    assert torch.isfinite(aux).all()
+
+
+@pytest.mark.parametrize("layer_id", [2, 4])
+def test_decoder_replay_cut_preserves_global_kv_and_writes_only_tail_swa(layer_id: int) -> None:
+    device = torch.device("cpu")
+    lm = _make_forward_lm(torch.float32, seed=41, device=device)
+    cut = lm.model.layers[layer_id].self_attn
+    cos_sin = lm.model.compress_rotary.cos_sin_cache
+    past_lengths = [8, 5]
+    lengths = [11, 2]
+    tail_lengths = [8, 2]
+    rows = torch.arange(3, sum(lengths), device=device)
+    tables = [
+        torch.arange(4, dtype=torch.int32).view(2, 2),
+        torch.tensor([[1], [2]], dtype=torch.int32),
+        torch.tensor([[1], [2]], dtype=torch.int32),
+    ]
+    past = torch.randn(sum(past_lengths), lm.cfg.hidden_size, device=device)
+    fresh = torch.randn(sum(lengths), lm.cfg.hidden_size, device=device)
+
+    def run(replay: bool) -> tuple[torch.Tensor, LayerCache, torch.Tensor, torch.Tensor]:
+        backend = _make_csa2_backend(lm.cfg, device)
+        caches = _allocate_v41_layer_caches(lm.cfg, 2, torch.float32, device, reserve_token_sink=True)
+        backend.bind_kv_caches(caches)
+        cache = caches[layer_id]
+        for x, starts, q_lens in ((past, [0, 0], past_lengths), (fresh, past_lengths, lengths)):
+            positions = torch.cat(
+                [
+                    torch.arange(start, start + length, device=device)
+                    for start, length in zip(starts, q_lens, strict=True)
+                ]
+            )
+            total_lengths = [start + length for start, length in zip(starts, q_lens, strict=True)]
+            metadata = SimpleNamespace(
+                dsa_metadata=backend._builder.build(
+                    multi_block_tables=tables,
+                    kv_seq_lens=total_lengths,
+                    q_cu_seq_lens=list(accumulate(q_lens, initial=0)),
+                    positions=positions,
+                )
+            )
+            backend._move_metadata_to_device(metadata.dsa_metadata, captured=None)
+            backend.reset_forward(metadata, preserve_dsa_metadata=True)
+            context = ForwardContext(backend, device, metadata, caches)
+            if x is fresh:
+                prior_swa = cache.swa.clone()
+                mapping = backend._resolve_cache_mapping(layer_id, cut.mode.compress_ratio)
+                slots = metadata.dsa_metadata.slot_mappings[layer_id][mapping.ori_cache_idx][rows]
+            with forward_context(context):
+                if replay and x is fresh:
+                    cut.prepare_decoder_replay_kv(x, positions, cos_sin)
+                    replay = backend.prepare_decoder_swa_replay(metadata.dsa_metadata, tail_lengths, rows, [11, 5])
+                    with backend.decoder_swa_replay(replay) as tail:
+                        tail_context = replace(context, metadata=SimpleNamespace(dsa_metadata=tail))
+                        with forward_context(tail_context):
+                            output = cut(x.index_select(0, rows), positions.index_select(0, rows), cos_sin)
+                else:
+                    output = cut(x, positions, cos_sin)
+        return output, cache, prior_swa, slots
+
+    with torch.inference_mode():
+        _, full_cache, _, _ = run(replay=False)
+        replay_output, replay_cache, prior_swa, slots = run(replay=True)
+    assert torch.isfinite(replay_output).all()
+    expected_swa = prior_swa.clone().view(-1, lm.cfg.head_dim)
+    expected_swa[slots.long()] = full_cache.swa.view_as(expected_swa)[slots.long()]
+    torch.testing.assert_close(replay_cache.swa, expected_swa.view_as(replay_cache.swa))
+    for actual, expected in (
+        (replay_cache.key, full_cache.key),
+        (replay_cache.index, full_cache.index),
+        (replay_cache.compress_kv_state, full_cache.compress_kv_state),
+        (replay_cache.compress_score_state, full_cache.compress_score_state),
+    ):
+        torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("layer_id", [2, 4])
+def test_encoder_swa_replay_preserves_shared_compressed_keys_and_index(layer_id: int) -> None:
+    lm = _make_forward_lm(torch.float32, seed=11)
+    cfg = lm.cfg
+    backend = _make_csa2_backend(cfg)
+    caches = _allocate_v41_layer_caches(cfg, n_seqs=1, dtype=torch.float32)
+    backend.bind_kv_caches(caches)
+    layer = lm.model.layers[layer_id].self_attn
+    ratio = layer.mode.compress_ratio
+    mapping = backend._resolve_cache_mapping(layer_id, ratio)
+    dsa = backend._builder.build(
+        multi_block_tables=[torch.tensor([[0, 1]], dtype=torch.int32)] * 3,
+        kv_seq_lens=[8],
+        q_cu_seq_lens=[0, 6],
+        positions=torch.arange(2, 8),
+    )
+    dsa.compressed_write_floors = (6,)
+    cache = caches[layer_id]
+    projected_rows = []
+    hook = layer.cmp_wkv.register_forward_pre_hook(lambda _project, args: projected_rows.append(args[0].size(0)))
+    cache.key[0, : 6 // ratio].fill_(55)
+    cache.index[0, : 6 // ratio].fill_(56)
+    context = Csa2LayerContext(
+        x=torch.randn(6, cfg.hidden_size),
+        qr=torch.randn(6, cfg.q_lora_rank),
+        positions=torch.arange(2, 8),
+        cos_sin_cache=lm.model.compress_rotary.cos_sin_cache,
+    )
+    backend._run_compressor(layer, context, dsa, cache, mapping, [6], torch.tensor([8]), CSA2SharedRuntime())
+    hook.remove()
+    assert projected_rows == [2]
+    assert (cache.key[0, : 6 // ratio] == 55).all()
+    assert (cache.index[0, : 6 // ratio] == 56).all()
+    assert torch.count_nonzero(cache.key[0, 6 // ratio : 8 // ratio]) > 0
+    assert torch.count_nonzero(cache.index[0, 6 // ratio : 8 // ratio]) > 0
+
+
 def test_compressor_math() -> None:
     lm = _make_forward_lm(torch.float32, seed=11)
     cfg = lm.cfg
@@ -1040,7 +1384,7 @@ def test_compressor_math() -> None:
     layer_caches = _allocate_v41_layer_caches(cfg, n_seqs=1, dtype=torch.float32)
     backend.bind_kv_caches(layer_caches)
     layer = model.layers[2].self_attn
-    _, mapping = backend._cache_mappings[2]
+    mapping = backend._resolve_cache_mapping(2, layer.mode.compress_ratio)
     cos_sin = model.compress_rotary.cos_sin_cache
 
     def build_dsa(kv_len: int, q_len: int, start: int) -> DsaMetadata:
@@ -1051,19 +1395,17 @@ def test_compressor_math() -> None:
                 torch.tensor([[0]], dtype=torch.int32),
             ],
             kv_seq_lens=[kv_len],
-            q_seq_lens=[q_len],
+            q_cu_seq_lens=[0, q_len],
             positions=torch.arange(start, start + q_len, dtype=torch.int64),
-            is_prefill=False,
-            is_chunked_prefill=True,
         )
 
     def expected_key_row(latent: torch.Tensor, position: int) -> torch.Tensor:
         rotated = apply_interleaved_rope(latent.unsqueeze(0), torch.tensor([position]), cos_sin)
-        return _expected_fp4_e4m3(rotated)[0]
+        return _expected_fp4_e4m3(rotated, 16)[0]
 
     def expected_index_rows(latent: torch.Tensor, starts: list[int]) -> torch.Tensor:
         index_k = layer.indexer_key(latent)
-        return fp4_act_qdq_e8m0(apply_interleaved_rope(index_k, torch.tensor(starts), cos_sin))
+        return fp4_act_qdq_e8m0(apply_interleaved_rope(index_k, torch.tensor(starts), cos_sin), 32)
 
     x1 = torch.randn(3, cfg.hidden_size)
     ctx1 = Csa2LayerContext(
@@ -1118,7 +1460,7 @@ def test_compressor_math() -> None:
     assert (key_cache[0, 6 // 2 :] == 0).all()
 
     layer4 = model.layers[4].self_attn
-    _, mapping4 = backend._cache_mappings[4]
+    mapping4 = backend._resolve_cache_mapping(4, layer4.mode.compress_ratio)
     x = torch.randn(5, cfg.hidden_size)
     ctx = Csa2LayerContext(
         x=x,
@@ -1132,7 +1474,7 @@ def test_compressor_math() -> None:
     )
     kv, _ = layer4.compress_kv_score(x)
     latent = layer4.compress_rmsnorm(kv)
-    expected = _expected_fp4_e4m3(apply_interleaved_rope(latent, torch.arange(5), cos_sin))
+    expected = _expected_fp4_e4m3(apply_interleaved_rope(latent, torch.arange(5), cos_sin), 16)
     assert torch.allclose(layer_caches[4].key[0, :5], expected, atol=1e-6)
     assert (layer_caches[4].key[0, 5:] == 0).all()
     assert layer_caches[4].compress_kv_state is None
@@ -1251,8 +1593,8 @@ def test_swa_window_lower_bound_is_per_query() -> None:
 
 @npu_only
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("num_tokens", [0, 1, 7])
-def test_hc_post_preserves_v41_matrix_orientation(dtype: torch.dtype, num_tokens: int) -> None:
+@pytest.mark.parametrize(("num_tokens", "hidden_size"), [(0, 128), (1, 128), (7, 128), (7, 127)])
+def test_hc_post_preserves_v41_matrix_orientation(dtype: torch.dtype, num_tokens: int, hidden_size: int) -> None:
     torch.manual_seed(4109)
     cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_TINY_CONFIG))
     hc = dq.DeepseekV41HyperConnection(cfg, _active_device())
@@ -1262,7 +1604,8 @@ def test_hc_post_preserves_v41_matrix_orientation(dtype: torch.dtype, num_tokens
     comb = torch.arange(num_tokens * cfg.hc_mult**2, dtype=torch.float32).reshape(
         num_tokens, cfg.hc_mult, cfg.hc_mult
     ) / (cfg.hc_mult**2)
-    expected = post.unsqueeze(-1) * x.float().unsqueeze(-2) + torch.bmm(comb, residual.float())
+    expected = post.unsqueeze(-1) * x.float().unsqueeze(-2)
+    expected += (comb.unsqueeze(-1) * residual.float().unsqueeze(-2)).sum(dim=-3)
     actual = hc.hc_post(
         x.to(_active_device()),
         residual.to(_active_device()),
@@ -1297,8 +1640,8 @@ def test_mhc_final_merge_is_learned_weighted_sum() -> None:
                 hidden: torch.Tensor,
                 positions: torch.Tensor,
                 cos_sin_cache: torch.Tensor,
-                input_ids: torch.Tensor,
-                pre_mix: torch.Tensor,
+                input_ids: torch.Tensor | None = None,
+                pre_mix: torch.Tensor | None = None,
                 engram_hashes: torch.Tensor | None = None,
                 engram_mask: torch.Tensor | None = None,
             ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1444,6 +1787,25 @@ def test_engram_token_map_normalization_chain() -> None:
     assert normalize_token_text(" ") == " "
 
 
+def test_engram_initializes_from_checkpoint_tokenizer(tmp_path: Path) -> None:
+    from tokenizers import Tokenizer, models
+
+    vocab = {f"word{i}": i for i in range(16)}
+    vocab["WORD0"] = 16
+    Tokenizer(models.WordLevel(vocab)).save(str(tmp_path / "tokenizer.json"))
+    legacy_file = tmp_path / "engram_hash_state.bin"
+    legacy_file.write_bytes(b"obsolete")
+    config = {**_DSV41_TINY_CONFIG, "vocab_size": len(vocab), "model_path": str(tmp_path)}
+
+    model = DeepseekV41Model(
+        DeepseekV41Config.from_dict(*split_parallel_config(config)), torch.device("cpu"), config=config
+    )
+    state = model.engram_hash
+    assert state is not None
+    assert state.token_map.tolist() == [*range(16), 0]
+    assert legacy_file.read_bytes() == b"obsolete"
+
+
 def test_engram_embedding_tp_sharding_nondivisible() -> None:
     head_sizes = [7, 11, 13, 5, 3]
     dim = 32
@@ -1499,7 +1861,8 @@ def _quarot_gate_reference(
     return (h + gate.unsqueeze(-1) * value.unsqueeze(1)).to(hidden.dtype)
 
 
-def test_engram_gate_quarot_unrotation() -> None:
+@pytest.mark.parametrize("repeat_block", [False, True])
+def test_engram_gate_quarot_unrotation(repeat_block: bool) -> None:
     layout = EngramLayout(
         layer_ids=[1],
         num_embeddings=[290],
@@ -1510,9 +1873,11 @@ def test_engram_gate_quarot_unrotation() -> None:
         compressed_vocab_size=16,
         pad_token_id=0,
     )
-    dim, hc_mult = 48, 2
+    dim, hc_mult = (64 if repeat_block else 48), 2
     g = torch.Generator().manual_seed(99)
-    q_orth = torch.linalg.qr(torch.randn(dim, dim, generator=g))[0]
+    width = 32 if repeat_block else dim
+    rotation = torch.linalg.qr(torch.randn(width, width, generator=g))[0]
+    q_orth = torch.block_diag(rotation, rotation) if repeat_block else rotation
 
     def make(gate_unrotate: torch.Tensor | None) -> Engram:
         eng = Engram(
@@ -1543,7 +1908,7 @@ def test_engram_gate_quarot_unrotation() -> None:
     out_plain = plain(hidden, torch.zeros(t, n_hash_cols, dtype=torch.int64))
     assert torch.equal(out_plain, _quarot_gate_reference(plain, hidden, staged, None))
 
-    rotated = make(q_orth.t().contiguous())
+    rotated = make(rotation.t().contiguous())
     rotated.wkv.load_state_dict(plain.wkv.state_dict())
     with torch.no_grad():
         rotated.q_weight.copy_(plain.q_weight)
@@ -1587,12 +1952,21 @@ def test_load_quarot_gate_unrotate(tmp_path: Path) -> None:
     assert loaded_bf.dtype == torch.float32
     assert torch.equal(loaded_bf, q_bf.t().contiguous().to(torch.float32))
 
+    block = q[:32, :32]
+    repeated = torch.block_diag(block, block)
+    rotation_path = str(model_path / "optional" / "quarot.safetensors")
+    _st.save_file({"global_rotation": repeated}, rotation_path)
+    assert torch.equal(load_quarot_gate_unrotate(str(model_path), torch.device("cpu")), block.t())
+    repeated[0, 32] = 1
+    _st.save_file({"global_rotation": repeated}, rotation_path)
+    assert torch.equal(load_quarot_gate_unrotate(str(model_path), torch.device("cpu")), repeated.t())
+
     (model_path / "optional" / "quarot.safetensors").write_bytes(b"garbage-bytes")
     with pytest.raises(SafetensorError):
         load_quarot_gate_unrotate(str(model_path), torch.device("cpu"))
 
 
-def test_engram_gate_math_and_mask_passthrough() -> None:
+def test_engram_gate_math_and_mask_passthrough(monkeypatch: pytest.MonkeyPatch) -> None:
     lm = _make_forward_lm(torch.float32, seed=43)
     cfg = lm.cfg
     eng = lm.model.layers[1].engram
@@ -1619,6 +1993,12 @@ def test_engram_gate_math_and_mask_passthrough() -> None:
     out_masked = eng(hidden_states, hash_ids, mask)
     assert torch.allclose(out_masked[0], out[0], atol=1e-6)
     assert torch.allclose(out_masked[1], hidden_states[1], atol=1e-6)
+
+    complete_rows = eng.embed_tokens.lookup(hash_ids)
+    gather_heads = MagicMock(side_effect=AssertionError("Engram rows are already gathered"))
+    monkeypatch.setattr(eng.embed_tokens, "gather_heads", gather_heads)
+    prefetched_output = eng(hidden_states, hash_ids, mask, prefetched=complete_rows)
+    torch.testing.assert_close(prefetched_output, out_masked)
 
     assert cfg.image_token_id == ENGRAM_IMAGE_SENTINEL_BASE_ID
 
@@ -1697,19 +2077,15 @@ def test_swa_cached_long_chunk_preserves_history(monkeypatch: pytest.MonkeyPatch
             torch.tensor([[0]], dtype=torch.int32),
         ],
         kv_seq_lens=[prefix_len + chunk_len],
-        q_seq_lens=[chunk_len],
+        q_cu_seq_lens=[0, chunk_len],
         positions=positions,
-        is_prefill=False,
-        is_chunked_prefill=True,
     )
-    monkeypatch.setattr(
-        csa2_attention_module,
-        "get_forward_context",
-        lambda: SimpleNamespace(metadata=SimpleNamespace(dsa_metadata=dsa)),
-    )
+    monkeypatch.setattr(backend, "_current_forward_metadata", lambda: SimpleNamespace(dsa_metadata=dsa))
     layer = SimpleNamespace(
         layer_id=0,
-        mode=CSA2LayerMode(CSA2_MODE_SWA, 0),
+        mode=CSA2LayerPlan.build(
+            cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
+        ).mode(0),
         attn_sink=torch.zeros(cfg.n_heads),
         attn_sink_loaded=True,
         _csa2_ctx=SimpleNamespace(x=torch.zeros(chunk_len, cfg.hidden_size)),
@@ -1742,20 +2118,16 @@ def test_csa2_sink_normalizer_follows_loaded_flag(monkeypatch: pytest.MonkeyPatc
             torch.tensor([[0]], dtype=torch.int32),
         ],
         kv_seq_lens=[prefix_len + chunk_len],
-        q_seq_lens=[chunk_len],
+        q_cu_seq_lens=[0, chunk_len],
         positions=torch.arange(prefix_len, prefix_len + chunk_len),
-        is_prefill=False,
-        is_chunked_prefill=True,
     )
-    monkeypatch.setattr(
-        csa2_attention_module,
-        "get_forward_context",
-        lambda: SimpleNamespace(metadata=SimpleNamespace(dsa_metadata=dsa)),
-    )
+    monkeypatch.setattr(backend, "_current_forward_metadata", lambda: SimpleNamespace(dsa_metadata=dsa))
     sink = torch.linspace(-1.0, 1.0, cfg.n_heads)
     layer = SimpleNamespace(
         layer_id=0,
-        mode=CSA2LayerMode(CSA2_MODE_SWA, 0),
+        mode=CSA2LayerPlan.build(
+            cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
+        ).mode(0),
         attn_sink=sink,
         attn_sink_loaded=False,
         _csa2_ctx=SimpleNamespace(x=torch.zeros(chunk_len, cfg.hidden_size)),
@@ -1773,12 +2145,13 @@ def test_csa2_sink_normalizer_follows_loaded_flag(monkeypatch: pytest.MonkeyPatc
     torch.testing.assert_close(loaded, expected_loaded[None, :, None].expand_as(loaded))
 
 
-def test_compressor_cached_long_chunk_preserves_partial_group() -> None:
+@pytest.mark.parametrize("prefix_len", [3, 4])
+def test_compressor_cached_long_chunk_preserves_partial_group(prefix_len: int) -> None:
     lm = _make_forward_lm(torch.float32, seed=113)
     cfg, model = lm.cfg, lm.model
     backend, caches = _make_bound_csa2_backend(cfg)
     layer = model.layers[2].self_attn
-    _, mapping = backend._cache_mappings[2]
+    mapping = backend._resolve_cache_mapping(2, layer.mode.compress_ratio)
     cos_sin = model.compress_rotary.cos_sin_cache
     shared = CSA2SharedRuntime()
 
@@ -1789,10 +2162,8 @@ def test_compressor_cached_long_chunk_preserves_partial_group() -> None:
             multi_block_tables=[torch.tensor([[0, 1]], dtype=torch.int32)]
             + [torch.tensor([[0]], dtype=torch.int32)] * 2,
             kv_seq_lens=[end],
-            q_seq_lens=[x.shape[0]],
+            q_cu_seq_lens=[0, x.shape[0]],
             positions=positions,
-            is_prefill=False,
-            is_chunked_prefill=True,
         )
         ctx = Csa2LayerContext(
             x=x, qr=torch.zeros(x.shape[0], cfg.q_lora_rank), positions=positions, cos_sin_cache=cos_sin
@@ -1801,18 +2172,68 @@ def test_compressor_cached_long_chunk_preserves_partial_group() -> None:
             layer, ctx, dsa, caches[2], mapping, [x.shape[0]], torch.tensor([end], dtype=torch.int64), shared
         )
 
-    prefix = torch.randn(3, cfg.hidden_size)
-    chunk = torch.randn(2 * cfg.sliding_window + 3, cfg.hidden_size)
+    prefix = torch.randn(prefix_len, cfg.hidden_size)
+    chunk = torch.randn(2 * cfg.sliding_window + prefix_len, cfg.hidden_size)
     old_kv, old_score = layer.compress_kv_score(prefix)
     new_kv, new_score = layer.compress_kv_score(chunk)
-    members = torch.stack((old_kv[2], new_kv[0]))
-    gates = torch.stack((old_score[2], new_score[0])).softmax(dim=0)
+    first_pair = prefix_len // 2
+    pair_rows = slice(2 * first_pair, 2 * first_pair + 2)
+    members = torch.cat((old_kv, new_kv))[pair_rows]
+    gates = torch.cat((old_score, new_score))[pair_rows].softmax(dim=0)
     latent = layer.compress_rmsnorm((members * gates).sum(dim=0, keepdim=True))
-    expected = _expected_fp4_e4m3(apply_interleaved_rope(latent, torch.tensor([2]), cos_sin))[0]
+    expected = _expected_fp4_e4m3(apply_interleaved_rope(latent, torch.tensor([2 * first_pair]), cos_sin), 16)[0]
     run(prefix, 0)
-    run(chunk, 3)
+    run(chunk, prefix_len)
     assert caches[2].key is not None
-    torch.testing.assert_close(caches[2].key[0, 1], expected)
+    torch.testing.assert_close(caches[2].key[0, first_pair], expected)
+
+
+def test_aligned_prefill_matches_split_pairs_across_ring_wrap() -> None:
+    lm = _make_forward_lm(torch.float32, seed=117)
+    cfg = lm.cfg
+    ring = _SWA_RING_BLOCKS * cfg.sliding_window
+    inputs = [torch.randn(ring + extra, cfg.hidden_size) for extra in (4, 2)]
+    swa = torch.tensor([[1, 0], [3, 2]], dtype=torch.int32)
+    pages = torch.tensor([[1], [0]], dtype=torch.int32)
+
+    def run(boundaries: list[int]) -> list[LayerCache]:
+        backend = _make_csa2_backend(cfg)
+        caches = _allocate_v41_layer_caches(cfg, 2, torch.float32)
+        backend.bind_kv_caches(caches)
+        start = 0
+        for stop in boundaries:
+            chunks = [x[start:stop] for x in inputs]
+            lengths = [len(x) for x in chunks]
+            ends = [start + length for length in lengths]
+            positions = torch.cat([torch.arange(start, end) for end in ends])
+            dsa = backend._builder.build([swa, pages, pages], ends, list(accumulate(lengths, initial=0)), positions)
+            ctx = Csa2LayerContext(
+                x=torch.cat(chunks), qr=None, positions=positions, cos_sin_cache=lm.model.compress_rotary.cos_sin_cache
+            )
+            shared = CSA2SharedRuntime()
+            for i in cfg.kv_source_layer_ids:
+                layer = lm.model.layers[i].self_attn
+                mapping = backend._resolve_cache_mapping(i, layer.mode.compress_ratio)
+                backend._run_compressor(layer, ctx, dsa, caches[i], mapping, lengths, dsa.seq_lens, shared)
+            start = stop
+        return caches
+
+    # Splitting inside a pair forces the second chunk to read the first chunk's parked member.
+    aligned = run([ring + 4])
+    split = run([3, ring + 4])
+    for i in cfg.kv_source_layer_ids:
+        for field in ("key", "index", "compress_kv_state", "compress_score_state"):
+            torch.testing.assert_close(getattr(aligned[i], field), getattr(split[i], field))
+
+
+def test_shared_swa_writes_select_each_layers_latest_values() -> None:
+    shared = CSA2SharedRuntime()
+    slots = torch.tensor([1, -1, 0, 1])
+    for layer in (0, 1):
+        kv = torch.arange(8).reshape(4, 2) + 10 * layer
+        destinations, rows = shared.last_swa_writes(slots, kv, 2)
+        torch.testing.assert_close(destinations, torch.tensor([0, 1]))
+        torch.testing.assert_close(rows, kv[[2, 3]])
 
 
 @pytest.mark.parametrize("counts", [(1, 3), (3, 1), (1, 1)])
@@ -1932,7 +2353,7 @@ def test_compressor_mixed_padding_preserves_live_rows(ctx_lens: list[int]) -> No
     caches = _allocate_v41_layer_caches(cfg, n_seqs=2, dtype=torch.float32)
     backend.bind_kv_caches(caches)
     layer = lm.model.layers[2].self_attn
-    _, mapping = backend._cache_mappings[2]
+    mapping = backend._resolve_cache_mapping(2, layer.mode.compress_ratio)
     positions = torch.tensor([max(length - 1, 0) for length in ctx_lens])
     dsa = backend._builder.build(
         multi_block_tables=[
@@ -1941,10 +2362,8 @@ def test_compressor_mixed_padding_preserves_live_rows(ctx_lens: list[int]) -> No
             torch.tensor([[0], [1]], dtype=torch.int32),
         ],
         kv_seq_lens=ctx_lens,
-        q_seq_lens=[1, 1],
+        q_cu_seq_lens=[0, 1, 2],
         positions=positions,
-        is_prefill=False,
-        is_chunked_prefill=True,
     )
     ctx = Csa2LayerContext(
         x=torch.randn(2, cfg.hidden_size),
@@ -2005,39 +2424,179 @@ def test_engram_lookup_does_not_read_device_values_in_python(monkeypatch: pytest
 
 @pytest.mark.parametrize("max_model_len", [512, 513, 4096, 4097])
 def test_graph_tables_preserve_logical_swa_and_token_capacity(max_model_len: int) -> None:
+    from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
+
     cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_FORWARD_CONFIG))
     window = cfg.sliding_window
     backend = _make_csa2_backend(cfg)
     columns = (max_model_len + window - 1) // window + 1
     tables = backend.create_graph_block_tables(2, max_model_len, columns)
-    swa_table = tables[0]
-    assert swa_table.shape == (2, columns)
+    assert tables[0].shape == (2, columns)
+    storage = tables[0].data_ptr()
     backend.bind_kv_caches(_allocate_v41_layer_caches(cfg, n_seqs=2, dtype=torch.float32))
+    static = SimpleNamespace(
+        multi_block_tables=tables, dsa_graph_token_capacity=max_model_len, q_cu_seq_lens_host_values=[0, 1, 2]
+    )
+    runner = DecodeAclGraphRunner.__new__(DecodeAclGraphRunner)
+    runner.attention_backend = backend
     for length in (window - 1, window, window + 1, 2 * window - 1, 2 * window, 2 * window + 1, max_model_len):
         live_begin = max(0, length - window) // window
         page_count = (length + window - 1) // window
-        swa_table[:, :live_begin].fill_(-1)
+        source = torch.full((2, page_count), -1, dtype=torch.int32)
         for seq in range(2):
             for column in range(live_begin, page_count):
-                swa_table[seq, column] = 1 + 2 * seq + column % 2
+                source[seq, column] = 1 + 2 * seq + column % 2
+        compressed = [
+            table[:, : (length + group.ratio * group.block_size - 1) // (group.ratio * group.block_size)].clone()
+            for table, group in zip(tables[1:], backend.group_infos[1:], strict=True)
+        ]
+        runner._fill_verify_tables(static, SimpleNamespace(multi_block_tables=(source, *compressed)), 2)
+        assert tables[0].data_ptr() == storage
         dsa = backend._builder.build(
             multi_block_tables=tables,
             kv_seq_lens=[length, length],
-            q_seq_lens=[1, 1],
+            q_cu_seq_lens=[0, 1, 2],
             positions=torch.tensor([length - 1, length - 1]),
             enable_graph=True,
             graph_block_table_capacity_cols=columns,
-            is_prefill=False,
-            is_chunked_prefill=False,
         )
         positions = torch.arange(max(0, length - window), length)
         for seq in range(2):
             slots = _cache_slots(dsa.block_tables[0][0], seq, positions, window)
-            expected_blocks = 1 + 2 * seq + (positions // window) % 2
+            expected_blocks = source[seq, positions // window].long()
             assert torch.equal(slots, expected_blocks * window + positions % window)
     for table, group in zip(tables[1:], backend.group_infos[1:], strict=True):
         tokens_per_block = group.ratio * group.block_size
         assert table.shape == (2, (max_model_len + tokens_per_block - 1) // tokens_per_block)
+
+
+def test_native_target_graph_refreshes_tables_across_kv_lengths() -> None:
+    # Use the production A3 cache layout with CPU metadata so this also runs in CI.
+    backend = Csa2AttentionBackend(
+        compress_ratios=[1, 2, 0],
+        sliding_window=128,
+        n_layers=3,
+        num_heads=32,
+        index_topk=512,
+        index_n_heads=32,
+        index_head_dim=128,
+        rope_head_dim=64,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        kv_source_layer_ids=[0, 1],
+        index_source_layer_ids=[0, 1],
+        candidate_source_layer_id=-1,
+        candidate_topk_blocks=0,
+        candidate_block_size=8,
+        decoder_swa_start_layer=2,
+        max_model_len=32767,
+        quant_mode=V41_QUANT_ASCEND,
+        enable_graph=True,
+    )
+    backend.uses_a3_cache_precision = True
+    swa = torch.empty((1, 128, 512), dtype=torch.bfloat16)
+    index = torch.empty((1, 128, 128), dtype=torch.int8)
+    scale = torch.empty(index.shape[:-1], dtype=torch.float16)
+    backend.bind_kv_caches(
+        [LayerCache(swa, None, index=index, indexer_scale=scale, swa=swa)] * 2 + [LayerCache(None, None, swa=swa)]
+    )
+    assert backend.uses_full_kv_graph_tables
+    runner = DecodeAclGraphRunner(
+        torch.nn.Identity(),
+        backend,
+        torch.device("cpu"),
+        max_batch=32,
+        max_model_len=32767,
+        dp_size=4,
+        num_decode_tokens_per_req=6,
+        fixed_dp_graph_layout=True,
+    )
+    inputs = torch.arange(6)
+    entry = None
+    for anchor, ring_width in ((2047, 3), (30161, 236), (127, 3)):
+        positions = inputs + anchor
+        pages = (anchor + 6 + 127) // 128
+        ring = torch.arange(11, 11 + ring_width, dtype=torch.int32).unsqueeze(0)
+        c1 = torch.arange(40, 40 + pages, dtype=torch.int32).unsqueeze(0)
+        # One logical request, six physical verify rows. No flat slots, host
+        # lengths or token-row CSR are needed to prepare the native graph.
+        metadata = SimpleNamespace(
+            is_prefill=False,
+            is_chunked_prefill=False,
+            q_cu_seq_lens_host_values=[0, 6],
+            dp_execution_token_counts=(6,) * 4,
+            dp_global_kv_max_seq_lens=(anchor + 1,) * 4,
+            kv_seq_lens=torch.tensor([anchor + 6], dtype=torch.int32),
+            block_table=None,
+            multi_block_tables=(ring, c1, c1[:, : (pages + 1) // 2], ring + 10),
+        )
+        preparation = runner.prepare_execution(inputs, metadata)
+        assert preparation is not None
+        if entry is None:
+            entry = runner._allocate_entry(inputs, preparation, slot=0)
+            static = entry.static_metadata
+            static.dsa_graph_token_capacity = runner.max_model_len
+            tables = static.multi_block_tables
+            prepared = static.prepared_attention_state
+        runner._fill_entry(
+            entry, inputs, positions, preparation.metadata, None, decode_metadata=preparation.decode_metadata
+        )
+        assert entry.static_positions.tolist() == [*positions.tolist(), 0, 0]
+        assert entry.static_input_ids.tolist() == [*inputs.tolist(), 0, 0]
+        dsa = backend._build_prepared_graph_metadata(static, prepared)
+        assert dsa.seq_lens.tolist() == [*(positions + 1).tolist(), 0, 0]
+        for layer, first_page in ((0, 11), (2, 21)):
+            slots = dsa.slot_mappings[layer][backend._resolve_cache_mapping(layer, 0).ori_cache_idx]
+            expected = (first_page + positions // 128 % ring_width) * 128 + positions % 128
+            assert slots.tolist() == [*expected.tolist(), -1, -1]
+        assert dsa.block_tables[0][0].data_ptr() == tables[1].data_ptr()
+    metadata.raw_dp_execution_token_counts = (0, 6, 6, 6)
+    metadata.multi_block_tables = ()
+    metadata.block_table = torch.zeros(1, 1, dtype=torch.int32)
+    # The common builder supplies one padding row even for a six-token verify step.
+    metadata.q_cu_seq_lens_host_values = [0]
+    metadata.q_cu_seq_lens = torch.tensor([0, 1], dtype=torch.int32)
+    metadata.kv_seq_lens = torch.ones(1, dtype=torch.int32)
+    metadata.slot_mapping = torch.tensor([-1], dtype=torch.int32)
+    preparation = runner.prepare_execution(inputs, metadata)
+    assert preparation is not None
+    runner._fill_entry(entry, inputs, inputs, preparation.metadata, None, decode_metadata=preparation.decode_metadata)
+    assert backend._build_prepared_graph_metadata(static, prepared).seq_lens.tolist() == [0] * 8
+    assert all(table[:, 0].count_nonzero() == 0 for table in tables)
+
+
+@pytest.mark.parametrize("decoder_swa_start_layer", [None, 4])
+def test_csa2_graph_metadata_reuses_tables_with_live_positions_and_lengths(decoder_swa_start_layer: int | None) -> None:
+    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_FORWARD_CONFIG))
+    backend = _make_csa2_backend(cfg, decoder_swa_start_layer=decoder_swa_start_layer)
+    page = cfg.sliding_window
+    tables = backend.create_graph_block_tables(2, 2 * page, 2)
+    tables[0][0] = torch.tensor([3, 4], dtype=torch.int32)
+    for table in tables[1:]:
+        table[0].fill_(2)
+    if decoder_swa_start_layer is not None:
+        tables[-1][0] = torch.tensor([5, 6], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        multi_block_tables=tables,
+        dsa_graph_token_capacity=2 * page,
+        kv_seq_lens=torch.tensor([page, 1], dtype=torch.int32),
+        dsa_positions=torch.tensor([page - 1, 0], dtype=torch.int64),
+    )
+    prepared = backend.prepare_metadata(metadata)
+    first = backend._build_prepared_graph_metadata(metadata, prepared)
+    assert first.seq_lens.tolist() == [page, 0]
+    mapping = backend._resolve_cache_mapping(0, cfg.compress_ratios[0])
+    assert first.slot_mappings[0][mapping.ori_cache_idx].tolist() == [4 * page - 1, -1]
+
+    metadata.kv_seq_lens[0] += 1
+    metadata.dsa_positions[0] += 1
+    next_step = backend._build_prepared_graph_metadata(metadata, prepared)
+    assert next_step.seq_lens.tolist() == [page + 1, 0]
+    assert next_step.slot_mappings[0][mapping.ori_cache_idx].tolist() == [4 * page, -1]
+    if decoder_swa_start_layer is not None:
+        mapping = backend._resolve_cache_mapping(decoder_swa_start_layer, cfg.compress_ratios[decoder_swa_start_layer])
+        assert first.slot_mappings[decoder_swa_start_layer][mapping.ori_cache_idx].tolist() == [6 * page - 1, -1]
+        assert next_step.slot_mappings[decoder_swa_start_layer][mapping.ori_cache_idx].tolist() == [6 * page, -1]
 
 
 @pytest.mark.parametrize("quant_mode", ["none", "ascend"])
@@ -2081,11 +2640,42 @@ def test_attention_extras_preserve_sink_tp_layout(
     def no_indexer_projection(source: str, target: str) -> None:
         pytest.fail(f"SWA-only layer unexpectedly loaded indexer projection {source} into {target}")
 
-    lm._load_attention_extras(loader, 0, no_indexer_projection)
+    lm._load_attention_extras(loader, "layers.0.", "model.layers.0.", attn, no_indexer_projection)
     assert attn.attn_sink_loaded == (sink_layout != "absent")
     torch.testing.assert_close(
         attn.attn_sink, global_sink[tp_rank : tp_rank + 1] if attn.attn_sink_loaded else torch.zeros(1)
     )
+
+
+@npu_only
+def test_prefill_swa_pack_reuses_page_layout_across_distinct_layer_caches() -> None:
+    cfg = DeepseekV41Config.from_dict(
+        *split_parallel_config({**_DSV41_FORWARD_CONFIG, "head_dim": 512, "window_size": 128})
+    )
+    backend = _make_csa2_backend(cfg)
+    lengths = [21, 129, 3, 1]
+    metadata = SimpleNamespace(
+        seq_lens_q_host=lengths,
+        seq_lens_kv_host=[297, 129, 132, 0],
+        swa_history_floors=(0, 0, 128, 0),
+    )
+    kv = torch.randn(sum(lengths), 1024).to(torch.bfloat16)[:, ::2]
+    cache = torch.randn(10, 128, 1, 512).to(torch.bfloat16)
+    pages = torch.tensor([[2, 4, 1], [7, 5, 3], [6, 8, 9], [2, 4, 1]], dtype=torch.int32)
+    device_kv = torch.empty_strided(kv.shape, kv.stride(), dtype=kv.dtype, device="npu")
+    device_kv.copy_(kv)
+    for layer in range(2):
+        layer_cache = cache + layer
+        layer_pages = pages.roll(layer, dims=1)
+        reference = backend._pack_swa_prefill(kv, layer_cache, layer_pages, metadata)
+        packed = backend._pack_swa_prefill(device_kv, layer_cache.npu(), layer_pages.npu(), metadata)
+        for actual, expected in zip(packed[:3], reference[:3]):
+            torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+        assert packed[3] == reference[3]
+        if layer == 0:
+            first_table = packed[1]
+        else:
+            assert packed[1] is first_table
 
 
 @pytest.mark.parametrize("poison", [float("nan"), float("inf")])
@@ -2099,19 +2689,15 @@ def test_swa_first_prefill_ignores_unwritten_cache_rows(monkeypatch: pytest.Monk
     dsa = backend._builder.build(
         multi_block_tables=[torch.tensor([[0, 1]], dtype=torch.int32)] * 3,
         kv_seq_lens=[length],
-        q_seq_lens=[length],
+        q_cu_seq_lens=[0, length],
         positions=torch.arange(length),
-        is_prefill=True,
-        is_chunked_prefill=False,
     )
-    monkeypatch.setattr(
-        csa2_attention_module,
-        "get_forward_context",
-        lambda: SimpleNamespace(metadata=SimpleNamespace(dsa_metadata=dsa)),
-    )
+    monkeypatch.setattr(backend, "_current_forward_metadata", lambda: SimpleNamespace(dsa_metadata=dsa))
     layer = SimpleNamespace(
         layer_id=0,
-        mode=CSA2LayerMode(CSA2_MODE_SWA, 0),
+        mode=CSA2LayerPlan.build(
+            cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
+        ).mode(0),
         attn_sink=torch.zeros(cfg.n_heads),
         attn_sink_loaded=False,
         _csa2_ctx=SimpleNamespace(x=torch.zeros(length, cfg.hidden_size)),
@@ -2136,16 +2722,16 @@ def test_compressed_attention_ignores_uncommitted_capacity(poison: float) -> Non
     dsa = backend._builder.build(
         multi_block_tables=[torch.tensor([[0, 1]], dtype=torch.int32), table, table],
         kv_seq_lens=[length],
-        q_seq_lens=[length],
+        q_cu_seq_lens=[0, length],
         positions=torch.arange(length),
-        is_prefill=True,
-        is_chunked_prefill=False,
     )
     dsa.is_acl_graph = True
     dsa.graph_token_capacity = 8
     layer = SimpleNamespace(
         layer_id=layer_id,
-        mode=_build_csa2_layer_modes(cfg)[layer_id],
+        mode=CSA2LayerPlan.build(
+            cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
+        ).mode(layer_id),
         attn_sink=torch.zeros(cfg.n_heads),
         attn_sink_loaded=False,
     )
@@ -2157,6 +2743,8 @@ def test_compressed_attention_ignores_uncommitted_capacity(poison: float) -> Non
         torch.ones(length, cfg.head_dim),
         layer,
         dsa,
+        [length],
+        torch.tensor([length], dtype=torch.int32),
         topk,
         shared,
     )
@@ -2179,10 +2767,9 @@ def test_empty_dp_attention_has_no_history_or_cache_writes(
     metadata = SimpleNamespace(
         multi_block_tables=[],
         kv_seq_lens_host=torch.ones(rows, dtype=torch.int32),
-        q_seq_lens_host=torch.ones(rows, dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0],
         is_prefill=False,
         is_chunked_prefill=False,
-        is_dummy=True,
         dsa_metadata=None,
         dsa_positions=torch.zeros(rows, dtype=torch.int64),
         dsa_cos_sin=None,
@@ -2199,14 +2786,12 @@ def test_empty_dp_attention_has_no_history_or_cache_writes(
     for layer_slots in dsa.slot_mappings:
         for slots in layer_slots:
             assert torch.all(slots == -1)
-    monkeypatch.setattr(
-        csa2_attention_module,
-        "get_forward_context",
-        lambda: SimpleNamespace(metadata=SimpleNamespace(dsa_metadata=dsa)),
-    )
+    monkeypatch.setattr(backend, "_current_forward_metadata", lambda: SimpleNamespace(dsa_metadata=dsa))
     layer = SimpleNamespace(
         layer_id=0,
-        mode=CSA2LayerMode(CSA2_MODE_SWA, 0),
+        mode=CSA2LayerPlan.build(
+            cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
+        ).mode(0),
         attn_sink=torch.zeros(cfg.n_heads),
         attn_sink_loaded=False,
         _csa2_ctx=SimpleNamespace(x=torch.zeros(rows, cfg.hidden_size)),
@@ -2215,6 +2800,196 @@ def test_empty_dp_attention_has_no_history_or_cache_writes(
     actual = backend.execute_csa2_layer(query, torch.full((rows, cfg.head_dim), poison), layer)
     torch.testing.assert_close(actual, torch.zeros_like(actual))
     torch.testing.assert_close(caches[0].swa, before, equal_nan=True)
+
+
+@pytest.mark.parametrize("query_lengths", [(6, 6), (6, 3)])
+@pytest.mark.parametrize("prepared_rows", [False, True])
+def test_engram_flat_verify_rows_match_sequence_hashes(query_lengths: tuple[int, int], prepared_rows: bool) -> None:
+    state = _tiny_engram_hash_state()
+    block_size = 8
+    state._cache = torch.zeros(5 * block_size, dtype=torch.int32)
+    generator = torch.Generator().manual_seed(319)
+    inputs, positions, tables, slots, expected = [], [], [], [], []
+    for seq, query_len in enumerate(query_lengths):
+        # Adjacent positions across requests must remain separate histories.
+        prefix_len = 19 + seq * query_lengths[0]
+        ids = torch.randint(1, 64, (prefix_len + query_len,), generator=generator)
+        pos = torch.arange(ids.numel())
+        table = torch.tensor([[1 + seq * 2, 2 + seq * 2]], dtype=torch.int32)
+        physical = table[0, pos // block_size % 2] * block_size + pos % block_size
+        state(
+            ids[:prefix_len],
+            pos[:prefix_len],
+            torch.tensor([0, prefix_len]),
+            torch.zeros(prefix_len, dtype=torch.bool),
+            physical[:prefix_len],
+            table,
+            block_size,
+        )
+        reference = _tiny_engram_hash_state()
+        hashes = reference(
+            ids, pos, torch.tensor([0, ids.numel()]), torch.zeros_like(ids, dtype=torch.bool), None, None, 0
+        )
+        inputs.append(ids[prefix_len:])
+        positions.append(pos[prefix_len:])
+        tables.append(table.expand(query_len, -1))
+        slots.append(physical[prefix_len:])
+        expected.append(hashes[prefix_len:])
+    tokens = torch.cat(inputs)
+    offsets = torch.arange(tokens.numel() + 1, dtype=torch.int32)
+    actual = state(
+        tokens,
+        torch.cat(positions),
+        offsets,
+        torch.zeros_like(tokens, dtype=torch.bool),
+        torch.cat(slots),
+        torch.cat(tables),
+        block_size,
+        unit_query_rows=offsets[:-1] if prepared_rows else None,
+    )
+    torch.testing.assert_close(actual, torch.cat(expected))
+    torch.testing.assert_close(state._cache[torch.cat(slots).long()], state.token_map[tokens].int())
+
+
+@npu_only
+@pytest.mark.parametrize("rows", (17, 48))
+@torch.inference_mode()
+def test_engram_prepared_verify_hash_replays_ring_boundaries(rows: int) -> None:
+    reference = _tiny_engram_hash_state()
+    fused = _tiny_engram_hash_state().to("npu")
+    initial = torch.arange(64, dtype=torch.int32) % 16
+    reference._cache = initial.clone()
+    fused._cache = initial.npu()
+    offsets = torch.arange(rows + 1, dtype=torch.int32)
+    ids = torch.arange(rows)
+    padding = rows - 15
+    positions = torch.tensor([*range(13, 28)] + [0] * padding, dtype=torch.int32)
+    blocks = torch.tensor([[0, 1]] * 8 + [[2, 3]] * 7 + [[0, 0]] * padding, dtype=torch.int32)
+    slots = blocks[torch.arange(rows), (positions // 8) % 2] * 8 + positions % 8
+    slots[-padding:] = -1
+    args = [ids, positions, offsets, ids == 4, slots, blocks]
+    device_args = [a.npu() for a in args]
+
+    def run() -> torch.Tensor:
+        return fused(*device_args, 8, unit_query_rows=device_args[2][:-1])
+
+    capture = AclGraphCaptureContext(torch.npu.current_stream(), [])
+    with forward_context(ForwardContext(None, torch.device("npu"), None, [], acl_graph=capture)):
+        run()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            output = run()
+    for delta in (0, 8):
+        args[0] = ids + delta
+        args[1] = positions + delta
+        args[3] = args[0] == 8
+        args[4] = blocks[torch.arange(rows), (args[1] // 8) % 2] * 8 + args[1] % 8
+        args[4][-padding:] = -1
+        for target, source in zip(device_args, args, strict=True):
+            target.copy_(source)
+        reference._cache.copy_(initial)
+        fused._cache.copy_(initial)
+        expected = reference(*args, 8, unit_query_rows=offsets[:-1])
+        graph.replay()
+        torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+        torch.testing.assert_close(fused._cache.cpu(), reference._cache, rtol=0, atol=0)
+
+
+@npu_only
+@torch.inference_mode()
+def test_engram_fused_hash_matches_torch_with_ring_and_replay() -> None:
+    device = torch.device("npu:0")
+    reference = _tiny_engram_hash_state()
+    fused = _tiny_engram_hash_state().to(device)
+    initial = torch.arange(32, dtype=torch.int32) % 16
+    reference._cache = initial.clone()
+    fused._cache = initial.to(device)
+    ids = torch.tensor([1, 2, 32, 9, 6, 11, 7])
+    positions = torch.tensor([15, 16, 17, 18, 23, 24, 25])
+    starts = torch.tensor([0, 4, 7])
+    slots = torch.tensor([15, 0, 1, 2, 31, 16, 17])
+    tables = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+    history = torch.tensor([[9, 1, 12], [4, -1, 6]])
+    dead = ids == 32
+    args = (ids, positions, starts, dead, slots, tables)
+    expected = reference(*args, 8, replay_history=history, replay_requests=(16, 0))
+    device_args = tuple(arg.to(device) for arg in args)
+    actual = fused(*device_args, 8, replay_history=history.to(device), replay_requests=(16, 0))
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(fused._cache.cpu(), reference._cache, rtol=0, atol=0)
+
+
+@npu_only
+@torch.inference_mode()
+def test_engram_host_lookup_replays_changed_device_hashes() -> None:
+    from xllm.python.models.deepseek_v41_engram_host import EngramHostTable
+
+    device = torch.device("npu:0")
+    codes = (torch.arange(256 * 8).reshape(8, 256) % 61 - 30).to(torch.int8)
+    scales = (torch.arange(8 * 8).reshape(8, 8) % 11 + 120).to(torch.uint8)
+    rows = (codes.float() * dq.ue8m0_to_scale(scales).repeat_interleave(32, dim=-1)).to(torch.bfloat16)
+    table = EngramHostTable(codes, scales, device, dp_size=1, layer=0)
+    hbm = EngramEmbedding(8, 256, (4, 4), tp_size=1, tp_rank=0, storage=ENGRAM_STORAGE_INT8, device=device)
+    hbm.weight.copy_(codes)
+    hbm.weight_scale = torch.nn.Parameter(scales.to(device), requires_grad=False)
+    ids = torch.tensor([[0, 3], [2, -1]], dtype=torch.int32, device=device)
+
+    def lookup() -> torch.Tensor:
+        return table.lookup(ids, 0, 2, 0, 8, 256, 32)
+
+    torch.testing.assert_close(lookup().cpu(), hbm.lookup(ids).cpu(), rtol=0, atol=0)
+    stream = torch.npu.Stream(device=device)
+    ready = torch.npu.Event()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        main = torch.npu.current_stream(device)
+        stream.wait_stream(main)
+        with torch.npu.stream(stream):
+            staged = lookup()
+            ready.record(stream)
+        main.wait_event(ready)
+        staged.record_stream(main)
+        output = staged.clone()
+
+    for value in (torch.tensor([[4, 7], [1, -1]]), torch.tensor([[6, 0], [3, 9]])):
+        ids.copy_(value)
+        graph.replay()
+        valid = (value >= 0) & (value < 8)
+        expected = torch.where(valid.unsqueeze(-1), rows[value.clamp(0, 7)], 0)
+        torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
+def test_engram_encoder_replay_uses_prompt_history_without_swa_pages() -> None:
+    state = _tiny_engram_hash_state()
+    state._cache = torch.full((32,), 63, dtype=torch.int32)
+    ids = torch.arange(1, 21).reshape(2, 10)
+    start = 6
+    history = state.layout.max_ngram_size - 1
+    expected = (
+        state(
+            ids.flatten(),
+            torch.arange(10).repeat(2),
+            torch.tensor([0, 10, 20]),
+            torch.zeros(20, dtype=torch.bool),
+            None,
+            None,
+            0,
+        )
+        .unflatten(0, (2, 10))[:, start:]
+        .flatten(0, 1)
+    )
+    actual = state(
+        ids[:, start:].flatten(),
+        torch.arange(start, 10).repeat(2),
+        torch.tensor([0, 4, 8]),
+        torch.zeros(8, dtype=torch.bool),
+        None,
+        torch.tensor([[0, 1], [2, 3]]),
+        8,
+        replay_history=ids[:, start - history : start],
+        replay_requests=(8, 8),
+    )
+    torch.testing.assert_close(actual, expected)
 
 
 def test_engram_cache_reuses_resolved_token_ids() -> None:

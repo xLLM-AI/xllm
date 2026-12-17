@@ -67,7 +67,6 @@ cc_library(
     :batch
     :worker_model_codec
     :chat_template_factory
-    :jinja_chat_template
     :models
     :model_loader
     :speculative
@@ -158,7 +157,6 @@ cc_library(
     :parallel_config_validation
     $<$<BOOL:${USE_NPU}>:npu_layers>
     :chat_template_factory
-    :jinja_chat_template
     glog::glog
     $<$<BOOL:${USE_MLU}>:torch_mlu>
 )

@@ -31,7 +31,7 @@ attention kernel.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import accumulate
+from itertools import accumulate, pairwise
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -72,7 +72,7 @@ _ATTENTION_TYPE_BY_COMPRESS_RATIO = {
 
 
 def _uses_prefill_attention(metadata: AttentionMetadata) -> bool:
-    return metadata.is_chunked_prefill or (metadata.is_prefill and not metadata.is_dummy)
+    return metadata.is_chunked_prefill or (metadata.is_prefill and len(metadata.q_cu_seq_lens_host_values) > 1)
 
 
 @dataclass
@@ -133,8 +133,10 @@ class DsaAttentionBackend(AttentionBackend):
         device: torch.device,
         dtype: torch.dtype,
         max_swa_kv_len: int | None = None,
+        block_size: int = 128,
+        history_ratios: list[int] | None = None,
     ) -> None:
-        self.caches_info, self.group_infos = build_cache_specs(compress_ratios, sliding_window, n_layers)
+        self.caches_info, self.group_infos = build_cache_specs(compress_ratios, block_size, n_layers, history_ratios)
         self._cache_mappings: list[tuple[int, _CompressedAttentionCacheMapping]] = [
             _CompressedAttentionCacheMapping.from_layer_caches(caches) for caches in self.caches_info
         ]
@@ -169,8 +171,9 @@ class DsaAttentionBackend(AttentionBackend):
             if group.cache_type == DSA_CACHE_TOKEN:
                 tokens_per_block = group.ratio * group.block_size
                 columns = max((max_model_len + tokens_per_block - 1) // tokens_per_block, 1)
-            # Raw tables feed the host metadata builder, which reads individual block IDs.
-            tables.append(torch.zeros((batch_size, columns), dtype=torch.int32, device="cpu"))
+            # Only native CSA2 consumes the grouped tables directly on device.
+            device = self.device if getattr(self, "uses_full_kv_graph_tables", False) else "cpu"
+            tables.append(torch.zeros((batch_size, columns), dtype=torch.int32, device=device))
         return tuple(tables)
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
@@ -247,25 +250,17 @@ class DsaAttentionBackend(AttentionBackend):
         self,
         metadata: AttentionMetadata,
     ) -> DsaMetadata:
-        # MTP draft layers consume only a prefix of the target cache managers.
-        multi_block_tables = metadata.multi_block_tables[: len(self.group_infos)]
-        max_query_len = int(getattr(metadata, "max_query_len", 0))
+        q_cu_seq_lens = getattr(metadata, "graph_q_cu_seq_lens_host_values", None) or metadata.q_cu_seq_lens_host_values
+        multi_block_tables = metadata.multi_block_tables
+        if len(self.group_infos) == 1:
+            # SWA-only layers never consume compressed tables.
+            multi_block_tables = multi_block_tables[:1]
         max_seq_len = int(getattr(metadata, "max_seq_len", 0))
         kv_seq_lens_host = getattr(metadata, "kv_seq_lens_host", None)
         if kv_seq_lens_host is not None and kv_seq_lens_host.numel() > 0:
             kv_seq_lens = kv_seq_lens_host.cpu().tolist()
         else:
             kv_seq_lens = list(getattr(metadata, "kv_seq_lens_host_values", None) or [])
-        q_seq_lens_host = getattr(metadata, "q_seq_lens_host", None)
-        if q_seq_lens_host is not None and q_seq_lens_host.numel() > 0:
-            q_seq_lens = q_seq_lens_host.cpu().tolist()
-        else:
-            q_seq_lens_tensor = getattr(metadata, "q_seq_lens", None)
-            q_seq_lens = (
-                q_seq_lens_tensor.cpu().tolist()
-                if q_seq_lens_tensor is not None and q_seq_lens_tensor.numel() > 0
-                else None
-            )
         new_cache_slots = getattr(metadata, "new_cache_slots_host_values", None)
         # The dsa_* fields are legacy C++/pybind contract names. Their tensors
         # are model-owned and scoped to the current forward.
@@ -274,18 +269,15 @@ class DsaAttentionBackend(AttentionBackend):
             positions = torch.empty(0, dtype=torch.int64)
         enable_graph = bool(getattr(metadata, "dsa_graph_mode", False))
         graph_capacity_cols = int(getattr(metadata, "dsa_graph_block_table_cols", 0))
-        is_dummy = bool(getattr(metadata, "is_dummy", False))
-        if is_dummy:
+        if len(metadata.q_cu_seq_lens_host_values) == 1:
             if kv_seq_lens_host is not None and kv_seq_lens_host.numel():
                 max_seq_len = max(max_seq_len, *kv_seq_lens)
-            row_count = max(
-                len(kv_seq_lens),
-                len(q_seq_lens or ()),
-                1,
+            row_count = max(len(kv_seq_lens), len(q_cu_seq_lens) - 1, 1)
+            if len(q_cu_seq_lens) == 1:
+                q_cu_seq_lens = range(row_count + 1)
+            dummy_kv_len = max(
+                self.index_topk, self.sliding_window, *(end - start for start, end in pairwise(q_cu_seq_lens))
             )
-            if not q_seq_lens:
-                q_seq_lens = [max(max_query_len, 1)] * row_count
-            dummy_kv_len = max(self.index_topk, self.sliding_window, max(q_seq_lens))
             kv_seq_lens = [dummy_kv_len] * row_count
             host_device = kv_seq_lens_host.device if kv_seq_lens_host is not None else torch.device("cpu")
             multi_block_tables = self._build_empty_dp_block_tables(
@@ -299,14 +291,11 @@ class DsaAttentionBackend(AttentionBackend):
         compressed_metadata = self._builder.build(
             multi_block_tables=multi_block_tables,
             kv_seq_lens=kv_seq_lens,
-            q_seq_lens=q_seq_lens,
+            q_cu_seq_lens=q_cu_seq_lens,
             positions=positions,
-            is_prefill=_uses_prefill_attention(metadata),
-            is_chunked_prefill=metadata.is_chunked_prefill,
             new_cache_slots=new_cache_slots,
             enable_graph=enable_graph,
             graph_block_table_capacity_cols=graph_capacity_cols,
-            max_query_len=max_query_len,
             max_seq_len=max_seq_len,
         )
         compressed_metadata.graph_token_capacity = int(getattr(metadata, "dsa_graph_token_capacity", 0) or 0)
@@ -570,7 +559,7 @@ class DsaAttentionBackend(AttentionBackend):
             if compressed_metadata.swa_workspace is None:
                 src_lens = compressed_metadata.seq_lens_q_host
                 dst_lens = src_lens if cp_ctx is None else cp_ctx.local_kv_seq_lens
-                block_size = self.sliding_window
+                block_size = self.page_size
                 block_counts = [(length + block_size - 1) // block_size for length in dst_lens]
                 table_cols = max(
                     max(block_counts, default=0), ori_block_table.size(1) if ori_block_table is not None else 0
@@ -679,16 +668,10 @@ class DsaAttentionBackend(AttentionBackend):
         return out
 
     @property
-    def num_kv_blocks(self) -> int:
-        if self._kv_caches and self._kv_caches[0].swa is not None:
-            return self._kv_caches[0].swa.size(0)
-        return 0
-
-    @property
     def page_size(self) -> int:
         if self._kv_caches and self._kv_caches[0].swa is not None and self._kv_caches[0].swa.dim() > 1:
             return self._kv_caches[0].swa.size(1)
-        return self.sliding_window
+        return self.group_infos[0].block_size
 
     # -- internals ----------------------------------------------------------
 

@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <utility>
 
+#include "core/platform/model_stream_registry.h"
 #include "layers/common/dsa_topk_share_plan.h"
 
 namespace xllm {
@@ -345,7 +346,7 @@ torch::Tensor DeepseekV2DecoderLayerImpl::forward_impl(
   x = std::get<0>(input_norm_->forward(x));
 
   std::optional<DsaTopkTransfer> cross_layer_transfer;
-  if (topk_relay != nullptr && !attn_metadata.is_dummy) {
+  if (topk_relay != nullptr && attn_metadata.q_cu_seq_lens_host_.size() > 1) {
     cross_layer_transfer = topk_relay->prepare_layer(topk_share_decision_);
   }
 
@@ -359,7 +360,7 @@ torch::Tensor DeepseekV2DecoderLayerImpl::forward_impl(
   const bool use_mtp_topk_bridge =
       mtp_topk_reuse_ && effective_transfer == nullptr &&
       mtp_topk_input != nullptr && mtp_topk_output != nullptr &&
-      !attn_metadata.is_dummy;
+      attn_metadata.q_cu_seq_lens_host_.size() > 1;
   if (use_mtp_topk_bridge) {
     mtp_transfer =
         DsaTopkTransfer::prepare_mtp_step(*mtp_topk_input, x.device());

@@ -91,7 +91,6 @@ class Qwen3_5Attention(nn.Module):
             self.num_heads,
             self.num_kv_heads,
             self.head_dim,
-            self.head_dim**-0.5,
             0,
             layer_id,
         )

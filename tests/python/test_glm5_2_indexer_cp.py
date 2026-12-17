@@ -117,7 +117,7 @@ def _backend_and_metadata(
         kv_seq_lens=torch.tensor([3]),
         kv_seq_lens_host_values=[3],
         q_cu_seq_lens=torch.tensor([0, 3]),
-        q_seq_lens=torch.tensor([3]),
+        q_cu_seq_lens_host_values=[0, 3],
         is_prefill=True,
         is_chunked_prefill=False,
         is_mixed=False,
@@ -181,7 +181,6 @@ def test_empty_query_rank_still_populates_index_cache(quantized: bool) -> None:
     metadata.kv_seq_lens = torch.tensor([1])
     metadata.kv_seq_lens_host_values = [1]
     metadata.q_cu_seq_lens = torch.tensor([0, 1])
-    metadata.q_seq_lens = torch.tensor([1])
 
     def all_gather(local: torch.Tensor, dim: int, world_size: int, group: str) -> torch.Tensor:
         assert (dim, world_size, group) == (0, 2, "cp")
@@ -261,7 +260,6 @@ def test_cp_indexer_preserves_query_segments_and_cache_order(packed: bool, rank:
         metadata.kv_seq_lens = torch.tensor([8, 3])
         metadata.kv_seq_lens_host_values = [8, 3]
         metadata.q_cu_seq_lens = torch.tensor([0, 5, 6])
-        metadata.q_seq_lens = torch.tensor([5, 1])
         metadata.is_prefill = False
         metadata.is_chunked_prefill = True
         global_hidden = torch.arange(1, 7).float().unsqueeze(1).expand(-1, 2)
@@ -426,23 +424,21 @@ def test_interleaved_indexer_rope_uses_inplace_partial_kernel() -> None:
     value = torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]])
     cos = torch.tensor([[[[2.0, 2.0]]], [[[3.0, 3.0]]]])
     sin = torch.tensor([[[[1.0, 1.0]]], [[[1.0, 1.0]]]])
-    calls: list[tuple[torch.Size, torch.Size, torch.Size, int, int]] = []
+    calls: list[tuple[torch.Size, torch.Size, torch.Size, int]] = []
 
     def inplace_rope(
         tensor: torch.Tensor,
         cosine: torch.Tensor,
         sine: torch.Tensor,
         start: int,
-        dim: int,
-    ) -> torch.Tensor:
-        calls.append((tensor.shape, cosine.shape, sine.shape, start, dim))
+    ) -> None:
+        calls.append((tensor.shape, cosine.shape, sine.shape, start))
         first = tensor[..., 0].clone()
         second = tensor[..., 1].clone()
         cosine = cosine[:, 0].unsqueeze(1)
         sine = sine[:, 0].unsqueeze(1)
         tensor[..., 0] = first * cosine - second * sine
         tensor[..., 1] = second * cosine + first * sine
-        return tensor
 
     with (
         patch.object(
@@ -455,7 +451,7 @@ def test_interleaved_indexer_rope_uses_inplace_partial_kernel() -> None:
         output = indexer._apply_interleaved_rope(value, (cos, sin))
 
     assert output.data_ptr() == value.data_ptr()
-    assert calls == [((2, 1, 4), (2, 2), (2, 2), 0, 2)]
+    assert calls == [((2, 1, 4), (2, 2), (2, 2), 0)]
     torch.testing.assert_close(output[:, :2], torch.tensor([[0.0, 5.0], [9.0, 23.0]]))
 
 
@@ -490,7 +486,8 @@ def test_indexer_consumes_explicit_distinct_query_and_key_cos_sin(multi_stream: 
     query_cos_sin = (torch.full((1, 1, 1, 2), 2.0), torch.full((1, 1, 1, 2), 3.0))
     key_cos_sin = (torch.full((1, 1, 1, 2), 4.0), torch.full((1, 1, 1, 2), 5.0))
 
-    def partial_rope(value: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, start: int, dim: int) -> None:
+    def partial_rope(value: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, start: int) -> None:
+        assert start == 0
         first, second = value[..., 0].clone(), value[..., 1].clone()
         value[..., 0] = first * cos[:, :1] - second * sin[:, :1]
         value[..., 1] = second * cos[:, :1] + first * sin[:, :1]

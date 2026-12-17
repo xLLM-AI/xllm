@@ -63,9 +63,6 @@ class DeepseekV4IndexerImpl : public torch::nn::Module {
       torch::Tensor& compress_index_state,
       const AttentionMetadata& attn_metadata,
       const DeepseekV4IndexerCacheRefs& cache_refs,
-      bool is_prefill,
-      const torch::Tensor& compressed_sin_table,
-      const torch::Tensor& compressed_cos_table,
       std::optional<torch::Tensor> projected_weights = std::nullopt,
       std::optional<torch::Tensor> projected_kv = std::nullopt,
       std::optional<torch::Tensor> projected_score = std::nullopt);
@@ -75,33 +72,15 @@ class DeepseekV4IndexerImpl : public torch::nn::Module {
 
  private:
   torch::Tensor preprocess_q(const torch::Tensor& qr,
-                             const AttentionMetadata& attn_metadata,
-                             const torch::Tensor& compressed_sin_table,
-                             const torch::Tensor& compressed_cos_table);
-
-  torch::Tensor preprocess_weights(
-      const torch::Tensor& x,
-      std::optional<torch::Tensor> projected_weights = std::nullopt);
-
-  torch::Tensor compress_kv(
-      torch::Tensor& hidden_states,
-      torch::Tensor& compress_index_state,
-      const AttentionMetadata& attn_metadata,
-      torch::Tensor& index_cache,
-      const DeepseekV4IndexerCacheRefs& cache_refs,
-      const torch::Tensor& compressed_sin_table,
-      const torch::Tensor& compressed_cos_table,
-      std::optional<torch::Tensor> projected_kv = std::nullopt,
-      std::optional<torch::Tensor> projected_score = std::nullopt);
+                             const AttentionMetadata& attn_metadata);
 
   std::tuple<torch::Tensor, torch::Tensor> select_topk(
-      const torch::Tensor& q,
-      const torch::Tensor& weights,
+      torch::Tensor q,
+      torch::Tensor weights,
       const torch::Tensor& current_kv,
       torch::Tensor& index_cache,
       const AttentionMetadata& attn_metadata,
-      const DeepseekV4IndexerCacheRefs& cache_refs,
-      bool is_prefill);
+      const DeepseekV4IndexerCacheRefs& cache_refs);
 
   int64_t dim_ = 0;
   int64_t n_heads_ = 0;

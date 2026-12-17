@@ -18,7 +18,8 @@ set(MLU_KERNEL_DEPS
   torch_mlu_ops
   ${MLU_CNRT_LIBRARY}
   -Wl,--as-needed
-  Python::Python
+  # torch_mlu_ops uses Python symbols even in native executables.
+  "-Wl,--push-state,--no-as-needed,$<TARGET_FILE:Python::Python>,--pop-state"
 )
 
 cc_library(

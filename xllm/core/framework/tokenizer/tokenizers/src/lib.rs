@@ -152,6 +152,12 @@ extern "C" fn tokenizers_get_impl(handle: *const TokenizerWrapper) -> i32 {
 }
 
 #[no_mangle]
+extern "C" fn tokenizers_valid_utf8_prefix(data: *const u8, len: usize) -> usize {
+    let input = unsafe { input_slice(data, len) };
+    simdutf8::compat::from_utf8(input).map_or_else(|err| err.valid_up_to(), |_| len)
+}
+
+#[no_mangle]
 extern "C" fn tokenizers_encode(
     handle: *mut TokenizerWrapper,
     input_cstr: *const u8,

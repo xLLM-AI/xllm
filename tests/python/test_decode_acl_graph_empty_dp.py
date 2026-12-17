@@ -36,12 +36,12 @@ def _dsa_metadata(tables: tuple = (), *, dummy: bool = True) -> SimpleNamespace:
         kv_seq_lens_host_values=[1],
         kv_cu_seq_lens=torch.tensor([0, 1], dtype=torch.int32),
         q_cu_seq_lens=torch.tensor([0, 1], dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0] if dummy else [0, 1],
         linear_state_indices=None,
         multi_block_tables=tables,
         new_cache_slots_host_values=[] if dummy else [301],
         is_prefill=False,
         is_chunked_prefill=False,
-        is_dummy=dummy,
         dp_execution_token_counts=(1, 1),
         dp_is_decode=(1, 1),
         dp_global_kv_max_seq_lens=(1, 1),
@@ -122,7 +122,7 @@ def test_busy_dsa_rank_fills_graph_without_flat_scheduler_slots() -> None:
     manager_table = torch.tensor([[3]], dtype=torch.int32)
     metadata = _dsa_metadata((manager_table,) * 3, dummy=False)
     metadata.new_cache_slots_host_values = []
-    metadata.q_seq_lens_host = torch.tensor([4], dtype=torch.int32)
+    metadata.q_cu_seq_lens_host_values = [0, 4]
     metadata.dp_execution_token_counts = (4, 4)
 
     preparation = runner.prepare_execution(input_ids, metadata)

@@ -169,6 +169,36 @@ TEST(TransportCodecTest, PackedBufferMatchesRpcPayloadWithoutShmControl) {
   EXPECT_FALSE(undersized.input_write(input));
 }
 
+TEST(TransportCodecTest, RoundTripsReplayMetadataAndRejectsPreviousSchema) {
+  ForwardInput source;
+  auto& replay = source.input_params.meta.swa_replay;
+  replay.encoder_starts = {128, -1};
+  replay.encoder_ends = {256, 0};
+  replay.engram_history = {10, 11, -1, 12};
+  replay.decoder_starts = {257, 384};
+  source.input_params.parallel.decoder_replay_dp_token_counts = {128, 0};
+  std::vector<char> bytes(65536);
+  PackedForwardCodec codec(bytes.data(), bytes.size());
+  ASSERT_TRUE(codec.input_write(source));
+  ForwardInput decoded;
+  const auto policy = InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE;
+  ASSERT_TRUE(codec.input_read(decoded, torch::kCPU, policy));
+  const auto& actual = decoded.input_params.meta.swa_replay;
+  EXPECT_EQ(actual.encoder_starts, replay.encoder_starts);
+  EXPECT_EQ(actual.encoder_ends, replay.encoder_ends);
+  EXPECT_EQ(actual.engram_history, replay.engram_history);
+  EXPECT_EQ(actual.decoder_starts, replay.decoder_starts);
+  EXPECT_EQ(decoded.input_params.parallel.decoder_replay_dp_token_counts,
+            source.input_params.parallel.decoder_replay_dp_token_counts);
+
+  // The SHM size prefix and the packed magic precede the wire version.
+  constexpr uint16_t kPreviousVersion = 21;
+  std::memcpy(bytes.data() + 2 * sizeof(uint64_t),
+              &kPreviousVersion,
+              sizeof(kPreviousVersion));
+  EXPECT_FALSE(codec.input_read(decoded, torch::kCPU, policy));
+}
+
 TEST(TransportCodecTest, PackedOutputRoundTripWithoutSharedMemory) {
   std::vector<char> bytes(4096);
   PackedForwardCodec codec(bytes.data(), static_cast<int64_t>(bytes.size()));
@@ -1047,6 +1077,7 @@ TEST(TransportCodecTest, GenerationParamsAcceptLegacyAndExplicitZeroSeed) {
 
 TEST(TransportCodecTest, CacheDiTResolvedParametersSurviveProtoRoundTrip) {
   DiTGenerationParams source;
+  source.num_inference_steps = 4;
   source.enable_cache_dit = true;
   source.cache_dit_params.fn_compute_blocks = 2;
   source.cache_dit_params.bn_compute_blocks = 1;
@@ -1055,6 +1086,7 @@ TEST(TransportCodecTest, CacheDiTResolvedParametersSurviveProtoRoundTrip) {
   source.cache_dit_params.max_continuous_cached_steps = -1;
   source.cache_dit_params.enable_taylorseer = false;
   source.cache_dit_params.taylorseer_order = 2;
+  source.cache_dit_params.static_step_mask = "1010";
   proto::DiTGenerationParams encoded;
   ASSERT_TRUE(source.to_proto(&encoded));
   DiTGenerationParams decoded;

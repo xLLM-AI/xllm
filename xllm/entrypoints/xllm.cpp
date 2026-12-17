@@ -375,8 +375,6 @@ void validate_config(const std::string& model_type) {
     LOG(FATAL) << "enable_rolling_load is only supported on NPU.";
   }
 #endif
-
-  model_config.normalize_cpp_chat_template(model_type);
 }
 
 int run() {

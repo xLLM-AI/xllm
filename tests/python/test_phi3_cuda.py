@@ -35,6 +35,7 @@ from xllm.python.attention.flashinfer import FlashInferBackend
 from xllm.python.model_executor.executor import ModelExecutor
 from xllm.python.models.phi3 import Phi3ForCausalLM
 
+_SLIDING_WINDOW = 15
 _CONFIG = {
     "model_type": "phi3",
     "hidden_size": 384,
@@ -44,7 +45,7 @@ _CONFIG = {
     "num_hidden_layers": 2,
     "vocab_size": 256,
     "max_position_embeddings": 128,
-    "sliding_window": 15,
+    "sliding_window": _SLIDING_WINDOW,
     "dtype": "bfloat16",
 }
 _BLOCK_SIZE = 16
@@ -60,7 +61,7 @@ def _reference(tokens: torch.Tensor, weights: dict[str, torch.Tensor]) -> torch.
     cos = torch.cat((angles.cos(), angles.cos()), dim=-1).to(hidden.dtype)[:, None]
     sin = torch.cat((angles.sin(), angles.sin()), dim=-1).to(hidden.dtype)[:, None]
     distance = positions[:, None] - positions[None, :]
-    allowed = (distance >= 0) & (distance <= 15)
+    allowed = (distance >= 0) & (distance < _SLIDING_WINDOW)
 
     def _norm(value: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         normalized = value.float() * torch.rsqrt(value.float().square().mean(-1, keepdim=True) + 1e-5)
@@ -183,9 +184,9 @@ class _PagedRunner:
             is_chunked_prefill=not prefill and max(query_lengths) > 1,
             slot_mapping=self._integer(slots),
             q_cu_seq_lens=self._integer(cumulative_queries),
+            q_cu_seq_lens_host_values=cumulative_queries,
             kv_cu_seq_lens=self._integer(cumulative_kv),
-            kv_seq_lens_host=torch.tensor(cumulative_kv, dtype=torch.int32),
-            qo_indptr=self._integer(cumulative_queries),
+            kv_seq_lens_host=torch.tensor(totals, dtype=torch.int32),
             paged_kv_indptr=self._integer(cumulative_blocks),
             paged_kv_indices=self._integer([page for pages in blocks for page in pages]),
             paged_kv_last_page_len=self._integer([(total - 1) % _BLOCK_SIZE + 1 for total in totals]),
@@ -208,7 +209,12 @@ def test_executor_captures_cuda_graphs_before_serving_decode() -> None:
     config = {**_CONFIG, "kv_cache_storage_head_dim": 128, "enable_graph": True}
     executor = ModelExecutor(runner.model, *split_parallel_config({**config, "max_seqs_per_batch": 2}))
     executor.bind_kv_caches(runner.caches)
-    metadata = SimpleNamespace(is_prefill=False, is_chunked_prefill=False)
+    metadata = SimpleNamespace(
+        is_prefill=False,
+        is_chunked_prefill=False,
+        q_cu_seq_lens_host_values=[0, 1, 2],
+        paged_kv_last_page_len=torch.ones(2, dtype=torch.int32, device=runner.device),
+    )
     tokens = torch.tensor([7, 11], dtype=torch.int32, device=runner.device)
     assert executor.decode_graph_runner.can_execute(tokens, metadata)
 
@@ -269,9 +275,9 @@ def test_cuda_graph_replay_tracks_request_changes_and_preserves_outputs() -> Non
 
         batch_size = len(request_ids)
         bucket = 4 if batch_size == 3 else batch_size
-        entry = graphs[(bucket, (bucket,))]
+        entry = graphs[bucket, bucket]
         metadata = entry.static_metadata
-        assert pointers[(bucket, (bucket,))] == (
+        assert pointers[bucket, bucket] == (
             entry.static_input_ids.data_ptr(),
             entry.static_positions.data_ptr(),
             metadata.slot_mapping.data_ptr(),
@@ -384,7 +390,8 @@ def test_window_boundary_excludes_an_attention_sink(window: int) -> None:
             is_prefill=False,
             is_chunked_prefill=query_length > 1,
             slot_mapping=_integer(list(range(previous, total))),
-            qo_indptr=_integer([0, query_length]),
+            q_cu_seq_lens=_integer([0, query_length]),
+            q_cu_seq_lens_host_values=[0, query_length],
             paged_kv_indptr=_integer([0, (total + 15) // 16]),
             paged_kv_indices=_integer(list(range((total + 15) // 16))),
             paged_kv_last_page_len=_integer([(total - 1) % 16 + 1]),

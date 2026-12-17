@@ -103,9 +103,22 @@ TRITON_OPERATIONS = tuple(
         ("v41_pack_private_swa", ("cache",)),
         ("v41_split_packed_projection", ()),
         ("v41_pack_prefill_swa", ()),
+        ("v41_target_slots", ()),
+        ("v41_c2_metadata", ()),
+        ("v41_store_cache_pair", ("first_cache", "second_cache")),
+        ("v41_rope_coefficients", ()),
     )
 )
-(_PRIVATE_SWA_METADATA, _PACK_PRIVATE_SWA, _SPLIT_PACKED_PROJECTION, _PACK_PREFILL_SWA) = TRITON_OPERATIONS
+(
+    _PRIVATE_SWA_METADATA,
+    _PACK_PRIVATE_SWA,
+    _SPLIT_PACKED_PROJECTION,
+    _PACK_PREFILL_SWA,
+    _TARGET_SLOTS,
+    _C2_METADATA,
+    _STORE_CACHE_PAIR,
+    _ROPE_COEFFICIENTS,
+) = TRITON_OPERATIONS
 ASCENDC_OPERATIONS = tuple(
     Operation(
         OpContract(name, 1, (), False, name),
@@ -147,3 +160,33 @@ def pack_prefill_swa(
     kv: torch.Tensor, ring: torch.Tensor, table: torch.Tensor, descriptors: torch.Tensor
 ) -> torch.Tensor:
     return _PACK_PREFILL_SWA.get_prepared().function(kv, ring, table, descriptors)
+
+
+def target_slots(
+    positions: torch.Tensor,
+    kv_lengths: torch.Tensor,
+    tables: list[torch.Tensor],
+    blocks: tuple[int, ...],
+    ratios: tuple[int, ...],
+) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+    return _TARGET_SLOTS.get_prepared().function(positions, kv_lengths, tables, blocks, ratios)
+
+
+def c2_metadata(
+    lengths: torch.Tensor, slots: torch.Tensor, table: torch.Tensor, block_size: int, rope_rows: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _C2_METADATA.get_prepared().function(lengths, slots, table, block_size, rope_rows)
+
+
+def store_cache_pair(
+    slots: torch.Tensor,
+    first: torch.Tensor,
+    second: torch.Tensor,
+    first_cache: torch.Tensor,
+    second_cache: torch.Tensor,
+) -> None:
+    _STORE_CACHE_PAIR.get_prepared().function(slots, first, second, first_cache, second_cache)
+
+
+def rope_coefficients(positions: torch.Tensor, table: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    return _ROPE_COEFFICIENTS.get_prepared().function(positions, table)

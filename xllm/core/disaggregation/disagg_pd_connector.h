@@ -22,6 +22,7 @@ limitations under the License.
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "core/common/types.h"
@@ -81,9 +82,13 @@ class DisaggPDConnector final : public PDConnector, private KVConnector {
   BuildResult build_transfer_plan(TransferOption&& option) override;
   class DecodeReservation;
   class PushPlan;
-  struct Waiting {
-    std::shared_ptr<Request> request;
-    std::string peer;
+  class Waiting final {
+   public:
+    Waiting(std::shared_ptr<Request>&& request, const std::string& peer)
+        : request_(std::move(request)), peer_(peer) {}
+
+    std::shared_ptr<Request> request_;
+    std::string peer_;
   };
   proto::DisaggPDService_Stub* channel_for(const std::string& address);
   std::shared_ptr<Request> take_locked(const std::string& id,

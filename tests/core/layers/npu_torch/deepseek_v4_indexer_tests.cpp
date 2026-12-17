@@ -16,6 +16,9 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
+#include <span>
+
+#include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
 #include "core/layers/common/attention_metadata.h"
 #include "framework/model/model_params.h"
 #include "layers/common/dsa_metadata_builder.h"
@@ -23,13 +26,78 @@ limitations under the License.
 namespace xllm {
 namespace layer {
 
+TEST(DeepseekV4IndexerTest, ProLayersUseExportedBlockTables) {
+  const std::vector<int32_t> ratios = {128, 128, 4};
+  std::vector<std::vector<DSACacheInfo>> caches;
+  std::vector<DSAGroupInfo> groups;
+  DSAMetadataBuilder::build_cache_info(
+      ratios, deepseek_v4_history_ratios(ratios), 128, caches, groups);
+
+  ModelParams params;
+  params.meta.batch_forward_type = BatchForwardType::DECODE;
+  params.meta.num_sequences = 1;
+  params.attention.host.kv_seq_lens = {128};
+  params.attention.host.q_cu_seq_lens = {0, 1};
+  params.attention.device.q_cu_seq_lens = torch::tensor({0, 1}, torch::kInt32);
+  // The batch exports SWA, C4 and C128 even when layer 0 uses C128.
+  params.multi_block_tables = {torch::full({1, 1}, 10, torch::kInt32),
+                               torch::full({1, 1}, 41, torch::kInt32),
+                               torch::full({1, 1}, 3, torch::kInt32)};
+  const auto metadata = DSAMetadataBuilder::build(
+      params, torch::tensor({127}, torch::kInt64), caches, groups);
+  const auto& dsa = *metadata.dsa_metadata;
+  ASSERT_EQ(dsa.block_tables.size(), 3);
+  EXPECT_EQ(dsa.block_tables[0][0].item<int32_t>(), 3);
+  EXPECT_EQ(dsa.slot_mappings[0][0].item<int32_t>(), 3 * 128);
+  for (const int index : {0, 1, 7}) {
+    EXPECT_EQ(dsa.block_tables[2][index].item<int32_t>(), 41);
+    EXPECT_EQ(dsa.slot_mappings[2][index].item<int32_t>(), 41 * 128 + 31);
+  }
+  EXPECT_EQ(dsa.slot_mappings[2][2].item<int32_t>(), 10 * 128 + 127);
+}
+
+TEST(DeepseekV4IndexerTest, C128LayerUsesTheExportedHistoryTable) {
+  const std::vector<int32_t> ratios = {128, 128, 4};
+  const std::vector<int32_t> local = {128};
+  for (const size_t count : {2, 3}) {
+    const auto history =
+        deepseek_v4_history_ratios(std::span(ratios).first(count));
+    std::vector<std::vector<DSACacheInfo>> caches;
+    std::vector<DSAGroupInfo> groups;
+    DSAMetadataBuilder::build_cache_info(local, history, 128, caches, groups);
+    ModelParams params;
+    params.meta.batch_forward_type = BatchForwardType::DECODE;
+    params.meta.num_sequences = 1;
+    params.attention.host.kv_seq_lens = {128};
+    params.attention.host.q_cu_seq_lens = {0, 1};
+    params.attention.device.q_cu_seq_lens =
+        torch::tensor({0, 1}, torch::kInt32);
+    params.multi_block_tables = {torch::full({1, 1}, 10, torch::kInt32)};
+    if (count == 3) {
+      params.multi_block_tables.push_back(
+          torch::full({1, 1}, 41, torch::kInt32));
+    }
+    params.multi_block_tables.push_back(torch::full({1, 1}, 3, torch::kInt32));
+    ASSERT_EQ(groups.size(), params.multi_block_tables.size());
+    const auto metadata = DSAMetadataBuilder::build(
+        params, torch::tensor({127}, torch::kInt64), caches, groups);
+    const auto& dsa = *metadata.dsa_metadata;
+    ASSERT_EQ(dsa.block_tables.size(), 1);
+    EXPECT_EQ(dsa.block_tables[0][0].item<int32_t>(), 3);
+    EXPECT_EQ(dsa.slot_mappings[0][0].item<int32_t>(), 3 * 128);
+    EXPECT_EQ(dsa.slot_mappings[0][1].item<int32_t>(), 10 * 128 + 127);
+  }
+}
+
 TEST(DeepseekV4IndexerTest, DsaTokenSlotsTrackCurrentDecodeStep) {
   ModelParams params_owner;
   ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 2;
   params.attention.host.kv_seq_lens = {5, 8};
-  params.attention.host.q_seq_lens = {1, 1};
+  params.attention.host.q_cu_seq_lens = {0, 1, 2};
+  params.attention.device.q_cu_seq_lens = torch::tensor(
+      params.attention.host.q_cu_seq_lens, /*options=*/torch::kInt32);
   params.attention.device.new_cache_slots =
       torch::tensor({10, 20}, torch::kInt32);
   params.multi_block_tables = {
@@ -68,8 +136,9 @@ TEST(DeepseekV4IndexerTest, DsaSwaBlockTableUsesLogicalColumnsWithoutWrap) {
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 1;
   params.attention.host.kv_seq_lens = {1537};
-  params.attention.host.q_seq_lens = {1};
-  params.meta.q_max_seq_len = 1;
+  params.attention.host.q_cu_seq_lens = {0, 1};
+  params.attention.device.q_cu_seq_lens = torch::tensor(
+      params.attention.host.q_cu_seq_lens, /*options=*/torch::kInt32);
   params.meta.kv_max_seq_len = 1537;
   params.attention.device.new_cache_slots =
       torch::tensor({10 * 128}, torch::kInt32);
@@ -109,10 +178,11 @@ TEST(DeepseekV4IndexerTest, DsaSwaUsesExplicitBlockParallelSlots) {
   ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
   params.meta.num_sequences = 3;
-  params.meta.q_max_seq_len = 1;
   params.meta.kv_max_seq_len = 8;
   params.attention.host.kv_seq_lens = {8, 8, 8};
-  params.attention.host.q_seq_lens = {1, 1, 1};
+  params.attention.host.q_cu_seq_lens = {0, 1, 2, 3};
+  params.attention.device.q_cu_seq_lens = torch::tensor(
+      params.attention.host.q_cu_seq_lens, /*options=*/torch::kInt32);
   params.attention.host.new_cache_slots = {5, 6, 7};
   params.multi_block_tables = {
       torch::tensor({{0, 1, 2}, {0, 1, 2}, {0, 1, 2}}, torch::kInt32)};
@@ -139,10 +209,9 @@ TEST(DeepseekV4IndexerTest, DsaDummyAttentionUsesPositionDevice) {
   ModelParams& params = params_owner;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
   params.meta.num_sequences = 1;
-  params.meta.q_max_seq_len = 0;
   params.meta.kv_max_seq_len = 0;
   params.attention.host.kv_seq_lens = {0};
-  params.attention.host.q_seq_lens = {0};
+  params.attention.host.q_cu_seq_lens = {0, 0};
 
   const auto positions = torch::empty({0}, torch::kInt64);
   const std::vector<DSAGroupInfo> group_infos;
@@ -151,11 +220,9 @@ TEST(DeepseekV4IndexerTest, DsaDummyAttentionUsesPositionDevice) {
   auto metadata =
       DSAMetadataBuilder::build(params, positions, caches_info, group_infos);
 
-  EXPECT_TRUE(metadata.is_dummy);
+  EXPECT_EQ(metadata.q_cu_seq_lens_host_.size(), 1);
   EXPECT_TRUE(metadata.slot_mapping.defined());
   EXPECT_EQ(metadata.slot_mapping.device(), positions.device());
-  EXPECT_TRUE(torch::equal(metadata.q_seq_lens.cpu(),
-                           torch::tensor({1}, torch::kInt32)));
 }
 
 }  // namespace layer

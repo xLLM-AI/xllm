@@ -21,17 +21,19 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/model/causal_lm.h"
+#include "core/framework/model_context/model_context.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/deepseek_v4_rotary_embedding.h"
 #include "core/layers/common/dsa_metadata.h"
+#include "core/layers/common/dsa_metadata_builder.h"
 #include "core/layers/common/rms_norm.h"
 #include "core/layers/common/word_embedding.h"
 #include "core/layers/mlu/deepseek_v4/dsa_metadata_builder_mlu.h"
@@ -84,33 +86,6 @@ inline torch::Tensor create_hadamard_matrix(int64_t size,
   }
   return matrix;
 }
-
-// ============================================================================
-// DSA cache group key — used by build_dsa_cache_info to deduplicate cache
-// groups across layers.
-// ============================================================================
-
-class DSAGroupKey final {
- public:
-  int32_t ratio_ = 1;
-  DSACacheType type_ = DSACacheType::SLIDING_WINDOW;
-  int32_t block_size_ = 0;
-
-  bool operator==(const DSAGroupKey& other) const {
-    return ratio_ == other.ratio_ && type_ == other.type_ &&
-           block_size_ == other.block_size_;
-  }
-};
-
-class DSAGroupKeyHash final {
- public:
-  size_t operator()(const DSAGroupKey& key) const {
-    size_t hash = std::hash<int32_t>()(key.ratio_);
-    hash ^= std::hash<int32_t>()(static_cast<int32_t>(key.type_)) << 16;
-    hash ^= std::hash<int32_t>()(key.block_size_) << 8;
-    return hash;
-  }
-};
 
 // ============================================================================
 // Weight loading utilities — shared by DeepseekV4ForCausalLMImpl and
@@ -268,54 +243,18 @@ class DeepseekV4Base {
         hadamard_dim, options.dtype().toScalarType(), options.device());
   }
 
-  void build_dsa_cache_info(const ModelArgs& model_args) {
-    const std::vector<int32_t>& compress_ratios = model_args.compress_ratios();
-    const int32_t base_block_size = KVCacheConfig::get_instance().block_size();
-
-    std::unordered_map<DSAGroupKey, int32_t, DSAGroupKeyHash> group_key_map;
-    auto register_group =
-        [&](DSACacheType type, int32_t ratio, int32_t block_size) -> int32_t {
-      DSAGroupKey key;
-      key.ratio_ = ratio;
-      key.type_ = type;
-      key.block_size_ = block_size;
-      auto it = group_key_map.find(key);
-      if (it != group_key_map.end()) {
-        return it->second;
-      }
-      const int32_t group_id = static_cast<int32_t>(group_infos_.size());
-      group_key_map.emplace(key, group_id);
-      group_infos_.emplace_back(type, ratio, block_size);
-      return group_id;
-    };
-
-    register_group(DSACacheType::SLIDING_WINDOW, 1, base_block_size);
-    for (const int32_t raw_ratio : compress_ratios) {
-      const int32_t ratio = normalize_compress_ratio(raw_ratio);
-      if (ratio == 4 || ratio == 128) {
-        register_group(DSACacheType::TOKEN, ratio, base_block_size);
-      }
-    }
-
-    caches_info_.resize(static_cast<size_t>(model_args.n_layers()));
-    cache_mappings_.resize(static_cast<size_t>(model_args.n_layers()));
-    for (int32_t layer_id = 0; layer_id < model_args.n_layers(); ++layer_id) {
-      const int32_t raw_ratio =
-          layer_id < static_cast<int32_t>(compress_ratios.size())
-              ? compress_ratios[static_cast<size_t>(layer_id)]
-              : 1;
-      const int32_t ratio = normalize_compress_ratio(raw_ratio);
-      const std::vector<CacheEntry> layer_caches =
-          cache_entries_for_ratio(ratio, base_block_size);
-      cache_mappings_[static_cast<size_t>(layer_id)] =
-          cache_mapping_for_ratio(ratio);
-      caches_info_[static_cast<size_t>(layer_id)].reserve(layer_caches.size());
-      for (const CacheEntry& entry : layer_caches) {
-        const int32_t group_id =
-            register_group(entry.type, entry.ratio, entry.block_size);
-        caches_info_[static_cast<size_t>(layer_id)].push_back(
-            {group_id, entry.type, entry.ratio, entry.block_size});
-      }
+  void build_dsa_cache_info(const ModelContext& context) {
+    const auto& args = context.get_model_args();
+    layer::DSAMetadataBuilder::build_cache_info(
+        std::span(args.compress_ratios()).first(args.n_layers()),
+        context.cache_history_ratios(),
+        KVCacheConfig::get_instance().block_size(),
+        caches_info_,
+        group_infos_);
+    cache_mappings_.resize(caches_info_.size());
+    for (size_t layer = 0; layer < caches_info_.size(); ++layer) {
+      cache_mappings_[layer] =
+          cache_mapping_for_ratio(caches_info_[layer].front().ratio);
     }
   }
 
@@ -381,7 +320,6 @@ class DeepseekV4Base {
                              const layer::DSAMetadata& dsa) const {
     attn_metadata.q_cu_seq_lens = dsa.q_cu_seq_lens;
     attn_metadata.kv_cu_seq_lens = dsa.kv_cu_seq_lens;
-    attn_metadata.q_seq_lens = dsa.q_seq_lens;
     attn_metadata.kv_seq_lens = dsa.kv_seq_lens;
   }
 
@@ -453,7 +391,7 @@ class DeepseekV4Base {
     dsa.kv_cu_seq_lens = copy_to_persistent_tensor(dsa.kv_cu_seq_lens,
                                                    persistent.kv_cu_seq_lens);
     dsa.q_seq_lens =
-        copy_to_persistent_tensor(dsa.q_seq_lens, persistent.q_seq_lens);
+        copy_to_persistent_tensor(dsa.q_seq_lens, persistent.q_seq_lens_);
     dsa.kv_seq_lens =
         copy_to_persistent_tensor(dsa.kv_seq_lens, persistent.kv_seq_lens);
     dsa.index_c4_seq_lens = copy_to_persistent_tensor(
@@ -548,7 +486,7 @@ class DeepseekV4Base {
     persistent.c4_pad_positions = torch::zeros({num_tokens}, int_options);
     persistent.c128_pad_positions = torch::zeros({num_tokens}, int_options);
     persistent.index_c4_seq_lens = torch::zeros({num_tokens}, int_options);
-    persistent.q_seq_lens = torch::zeros({num_tokens}, int_options);
+    persistent.q_seq_lens_ = torch::zeros({num_tokens}, int_options);
     persistent.kv_seq_lens = torch::zeros({num_tokens}, int_options);
     persistent.q_cu_seq_lens = torch::zeros({num_tokens + 1}, int_options);
     persistent.kv_cu_seq_lens = torch::zeros({num_tokens + 1}, int_options);
@@ -619,38 +557,6 @@ class DeepseekV4Base {
   // ==========================================================================
   // Cache entry helpers
   // ==========================================================================
-
-  struct CacheEntry {
-    DSACacheType type = DSACacheType::SLIDING_WINDOW;
-    int32_t ratio = 1;
-    int32_t block_size = 0;
-  };
-
-  std::vector<CacheEntry> cache_entries_for_ratio(
-      int32_t ratio,
-      int32_t base_block_size) const {
-    if (ratio == 1) {
-      return {{DSACacheType::SLIDING_WINDOW, 1, base_block_size}};
-    }
-    if (ratio == 4) {
-      return {{DSACacheType::TOKEN, 4, base_block_size},
-              {DSACacheType::TOKEN, 4, base_block_size},
-              {DSACacheType::SLIDING_WINDOW, 1, base_block_size},
-              {DSACacheType::SLIDING_WINDOW, 1, base_block_size},
-              {DSACacheType::SLIDING_WINDOW, 1, base_block_size},
-              {DSACacheType::SLIDING_WINDOW, 1, base_block_size},
-              {DSACacheType::SLIDING_WINDOW, 1, base_block_size},
-              {DSACacheType::TOKEN, 4, base_block_size}};
-    }
-    if (ratio == 128) {
-      return {{DSACacheType::TOKEN, 128, base_block_size},
-              {DSACacheType::SLIDING_WINDOW, 1, base_block_size},
-              {DSACacheType::SLIDING_WINDOW, 1, base_block_size},
-              {DSACacheType::SLIDING_WINDOW, 1, base_block_size}};
-    }
-    LOG(FATAL) << "Unsupported DeepSeek V4 effective compress ratio " << ratio;
-    return {};
-  }
 
   DSACacheMapping cache_mapping_for_ratio(int32_t ratio) const {
     DSACacheMapping mapping;

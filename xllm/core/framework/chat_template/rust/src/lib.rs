@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+mod adaptation;
 mod generation;
 mod input;
 
@@ -73,7 +74,12 @@ fn tojson(
         .map_err(invalid)
 }
 
-fn compile(source: &str) -> Result<Environment<'static>, Error> {
+pub struct RustChatRenderer {
+    env: Environment<'static>,
+    adaptation: adaptation::Adaptation,
+}
+
+fn compile(source: &str) -> Result<RustChatRenderer, Error> {
     let mut env = Environment::new();
     env.set_trim_blocks(true);
     env.set_lstrip_blocks(true);
@@ -103,7 +109,8 @@ fn compile(source: &str) -> Result<Environment<'static>, Error> {
         "chat",
         generation::rewrite_generation_blocks(source.to_owned())?,
     )?;
-    Ok(env)
+    let adaptation = adaptation::Adaptation::detect(&env.get_template("chat")?)?;
+    Ok(RustChatRenderer { env, adaptation })
 }
 
 #[repr(C)]
@@ -127,7 +134,7 @@ pub unsafe extern "C" fn rust_chat_compile(
     source: *const u8,
     len: usize,
     error: &mut RustChatBuffer,
-) -> *mut Environment<'static> {
+) -> *mut RustChatRenderer {
     let result = catch_unwind(|| {
         let source = str::from_utf8(slice::from_raw_parts(source, len)).map_err(invalid)?;
         compile(source)
@@ -163,7 +170,7 @@ impl Write for RustChatWriter {
 
 #[no_mangle]
 pub unsafe extern "C" fn rust_chat_render_to(
-    renderer: &Environment<'static>,
+    renderer: &RustChatRenderer,
     fields: *const RustChatField,
     len: usize,
     writer: RustChatWriter,
@@ -171,7 +178,9 @@ pub unsafe extern "C" fn rust_chat_render_to(
 ) -> bool {
     let rendered = catch_unwind(AssertUnwindSafe(|| {
         let context = input::context(slice::from_raw_parts(fields, len))?;
+        let context = renderer.adaptation.prepare(context)?;
         renderer
+            .env
             .get_template("chat")?
             .render_captured_to(context, writer)
             .map(|_| ())
@@ -193,6 +202,6 @@ pub unsafe extern "C" fn rust_chat_buffer_free(buffer: RustChatBuffer) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rust_chat_renderer_free(renderer: *mut Environment<'static>) {
+pub unsafe extern "C" fn rust_chat_renderer_free(renderer: *mut RustChatRenderer) {
     drop(Box::from_raw(renderer));
 }

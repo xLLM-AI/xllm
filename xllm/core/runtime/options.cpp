@@ -40,6 +40,12 @@ Options& Options::cache_namespace(CacheNamespace cache_namespace) {
   return is_draft_engine(cache_namespace == CacheNamespace::SPEC_DRAFT);
 }
 
+int64_t Options::encoder_cache_size_bytes(const ModelArgs& args) const {
+  return args.supports_multimodal() && cache_namespace() == CacheNamespace::MAIN
+             ? max_encoder_cache_size() * 1024 * 1024
+             : 0;
+}
+
 int64_t Options::effective_kv_cache_tp_size(int64_t tp_size) const {
   return is_draft_engine() && enable_mtp_draft_body_tp1() ? 1 : tp_size;
 }
@@ -79,6 +85,10 @@ void Options::validate_startup() const {
 }
 
 void Options::validate(std::string_view model_type) const {
+  if (model_type == kDeepseekV41DSparkModelType) {
+    CHECK(ModelConfig::is_python_model_impl(model_impl()))
+        << "DeepSeek-V4.1 DSpark requires the Python model implementation.";
+  }
   if (model_type == "glm_loop" && num_speculative_tokens() > 0) {
     CHECK(SpeculativeConfig::is_mtp_algorithm(speculative_algorithm()) &&
           (num_speculative_tokens() == 1 || num_speculative_tokens() == 3))

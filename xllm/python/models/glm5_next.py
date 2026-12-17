@@ -35,7 +35,7 @@ import os
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from itertools import accumulate
+from itertools import accumulate, pairwise
 from typing import TYPE_CHECKING, Any, ClassVar, Optional, cast
 
 import torch
@@ -48,7 +48,7 @@ except ImportError:
     torch_npu = None  # type: ignore[assignment]
 
 from xllm.python import distributed, kernels
-from xllm.python.attention.backend import MlaIndexContext
+from xllm.python.attention.backend import MlaIndexContext, execution_q_cu_seq_lens
 from xllm.python.attention.mla_index_context import (
     KPoolMlaIndexContext,
     KPoolMlaIndexContextBuilder,
@@ -469,7 +469,6 @@ class Glm5NextKdaAttention(Attention):
             num_heads=cfg.kda_num_heads,
             num_kv_heads=cfg.kda_num_heads,
             head_dim=cfg.kda_head_dim,
-            scale=cfg.kda_head_dim**-0.5,
             sliding_window=0,
             layer_id=layer_id,
         )
@@ -995,21 +994,12 @@ class Glm5NextIndexer(nn.Module):
         q_lens = cache.get(_KPOOL_LAYOUT_CACHE_KEY)
         if q_lens is None:
             metadata = forward_context.metadata
-            lengths = metadata.q_seq_lens_host
-            if lengths is not None:
-                q_lens = lengths.tolist()
-            else:
-                ends = getattr(metadata, "q_cu_seq_lens_host_values", None)
-                if not ends:
-                    q_cu_seq_lens = metadata.q_cu_seq_lens
-                    if q_cu_seq_lens is None or in_acl_graph():
-                        raise RuntimeError("KPool requires host query lengths during graph replay")
-                    ends = q_cu_seq_lens.cpu().tolist()
-                if ends and ends[0] == 0:
-                    ends = ends[1:]
-                q_lens = [end - start for start, end in zip([0, *ends[:-1]], ends)]
-            if len(q_lens) != num_seqs or sum(q_lens) != num_tokens or any(length <= 0 for length in q_lens):
-                raise RuntimeError("KPool query lengths must describe every token and one row per request")
+            q_cu_seq_lens_host_values = execution_q_cu_seq_lens(metadata)
+            if len(q_cu_seq_lens_host_values) != num_seqs + 1 or q_cu_seq_lens_host_values[-1] != num_tokens:
+                raise RuntimeError("KPool requires host query offsets for every request and token")
+            q_lens = [end - start for start, end in pairwise(q_cu_seq_lens_host_values)]
+            if any(length <= 0 for length in q_lens):
+                raise RuntimeError("KPool query lengths must be positive")
             cache[_KPOOL_LAYOUT_CACHE_KEY] = q_lens
         kpool_block_table = ctx.block_table
         kpool_kv_lens = ctx.actual_seq_kv.reshape(-1)
@@ -1664,7 +1654,7 @@ class Glm5NextEplv2MetadataBuilder:
                     f"rows={valid_rows}, tokens={input_batch.num_tokens}"
                 )
         else:
-            valid_rows = 0 if input_batch.is_dummy else input_batch.num_tokens
+            valid_rows = input_batch.num_tokens if len(input_batch.query_start_loc) > 1 else 0
         mask[valid_rows:].zero_()
         mask[:valid_rows].fill_(True)
 
@@ -1688,7 +1678,7 @@ def _eplv2_token_layout(
         and is_pcp_prefill
         and cfg.cp_size > 1
         and cfg.dp_size > 1
-        and bool(getattr(metadata, "is_dummy", False))
+        and len(metadata.q_cu_seq_lens_host_values) == 1
     )
     # InputBatch counts describe global (pre-PCP) rows while zigzag padding can
     # make one local shard twice that size, so every DP rank must dispatch with

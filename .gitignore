@@ -26,6 +26,7 @@
 
 # rust
 Cargo.lock
+!/xllm/core/framework/**/Cargo.lock
 
 
 # distribution / packaging

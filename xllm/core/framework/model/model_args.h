@@ -337,6 +337,8 @@ class DeepseekV41Args final {
  public:
   REFLECT_PROPERTIES(DeepseekV41Args);
 
+  PROPERTY(bool, enable_swa_bounded_replay) = false;
+
   PROPERTY(std::vector<int32_t>, kv_source_layer_ids);
   PROPERTY(std::vector<int32_t>, index_source_layer_ids);
   PROPERTY(int32_t, candidate_source_layer_id) = -1;
@@ -496,7 +498,6 @@ class VaeArgs final {
   PROPERTY(float, batch_norm_eps) = 1e-4f;
   PROPERTY(float, batch_norm_momentum) = 0.1f;
   PROPERTY(std::vector<int64_t>, ae_patch_size) = {};
-  PROPERTY(int64_t, decoder_num_blocks) = 0;
   PROPERTY(int64_t, base_dim) = 0;
   PROPERTY(int64_t, z_dim) = 0;
   PROPERTY(std::vector<int64_t>, dim_mult) = {};
@@ -508,18 +509,7 @@ class VaeArgs final {
   PROPERTY(std::vector<double>, latents_std) = {};
   PROPERTY(std::vector<int64_t>, spatial_downsample_factors) = {};
   PROPERTY(std::vector<int64_t>, temporal_downsample_factors) = {};
-  PROPERTY(std::string, spatial_padding_mode) = "reflect";
-  PROPERTY(int64_t, decoder_num_register_tokens) = 0;
-  PROPERTY(int64_t, decoder_ffn_mult) = 0;
-  PROPERTY(float, decoder_rope_theta) = 0.0f;
-  PROPERTY(float, decoder_rope_dim_ratio) = 0.0f;
-  PROPERTY(float, decoder_norm_eps) = 1e-5f;
-  PROPERTY(int64_t, encoder_dim) = 0;
   PROPERTY(std::vector<int64_t>, encoder_rates) = {};
-  PROPERTY(int64_t, decoder_dim) = 0;
-  PROPERTY(std::vector<int64_t>, decoder_rates) = {};
-  PROPERTY(std::vector<int64_t>, decoder_kernel_sizes) = {};
-  PROPERTY(std::vector<int64_t>, resblock_kernel_sizes) = {};
   PROPERTY(int64_t, sampling_rate) = 32000;
   PROPERTY(int64_t, clip_length) = 0;
   PROPERTY(int64_t, token_drop) = 0;
@@ -551,14 +541,6 @@ class DitArgs final {
   PROPERTY(int64_t, image_embed_dim) = -1;
   PROPERTY(int64_t, added_kv_proj_dim) = -1;
   PROPERTY(int64_t, pos_embed_seq_len) = -1;
-  PROPERTY(int64_t, num_refiner_layers) = 0;
-  PROPERTY(int64_t, audio_in_channels) = 0;
-  PROPERTY(int64_t, time_embed_hidden_dim) = 0;
-  PROPERTY(int64_t, time_embed_dim) = 0;
-  PROPERTY(int64_t, rope_freq_dim) = 0;
-  PROPERTY(float, qk_norm_eps) = 1e-5f;
-  PROPERTY(float, final_norm_eps) = 1e-5f;
-  PROPERTY(int64_t, latent_dim) = 0;
   PROPERTY(float, norm_eps) = 1e-5f;
   PROPERTY(bool, zero_cond_t) = false;
   PROPERTY(bool, use_additional_t_cond) = false;
@@ -810,6 +792,7 @@ struct ModelArgs {
   FORWARD_PROPERTY(std::string, scale_fmt, deepseek_v4_args);
 
   PROPERTY(DeepseekV41Args, deepseek_v41_args);
+  FORWARD_PROPERTY(bool, enable_swa_bounded_replay, deepseek_v41_args);
 
   FORWARD_PROPERTY(std::vector<int32_t>,
                    kv_source_layer_ids,
@@ -853,6 +836,7 @@ struct ModelArgs {
   FORWARD_PROPERTY(int32_t, video_start_token_id, multimodal_token_args);
   FORWARD_PROPERTY(int32_t, video_end_token_id, multimodal_token_args);
 
+  PROPERTY(bool, supports_multimodal) = false;
   PROPERTY(VisionArgs, vision_args);
 
   FORWARD_PROPERTY(int32_t, query_num, vision_args);
@@ -1024,7 +1008,6 @@ struct ModelArgs {
   FORWARD_PROPERTY(float, batch_norm_eps, vae_args);
   FORWARD_PROPERTY(float, batch_norm_momentum, vae_args);
   FORWARD_PROPERTY(std::vector<int64_t>, ae_patch_size, vae_args);
-  FORWARD_PROPERTY(int64_t, decoder_num_blocks, vae_args);
   FORWARD_PROPERTY(int64_t, base_dim, vae_args);
   FORWARD_PROPERTY(int64_t, z_dim, vae_args);
   FORWARD_PROPERTY(std::vector<int64_t>, dim_mult, vae_args);
@@ -1036,18 +1019,7 @@ struct ModelArgs {
   FORWARD_PROPERTY(std::vector<double>, latents_std, vae_args);
   FORWARD_PROPERTY(std::vector<int64_t>, spatial_downsample_factors, vae_args);
   FORWARD_PROPERTY(std::vector<int64_t>, temporal_downsample_factors, vae_args);
-  FORWARD_PROPERTY(std::string, spatial_padding_mode, vae_args);
-  FORWARD_PROPERTY(int64_t, decoder_num_register_tokens, vae_args);
-  FORWARD_PROPERTY(int64_t, decoder_ffn_mult, vae_args);
-  FORWARD_PROPERTY(float, decoder_rope_theta, vae_args);
-  FORWARD_PROPERTY(float, decoder_rope_dim_ratio, vae_args);
-  FORWARD_PROPERTY(float, decoder_norm_eps, vae_args);
-  FORWARD_PROPERTY(int64_t, encoder_dim, vae_args);
   FORWARD_PROPERTY(std::vector<int64_t>, encoder_rates, vae_args);
-  FORWARD_PROPERTY(int64_t, decoder_dim, vae_args);
-  FORWARD_PROPERTY(std::vector<int64_t>, decoder_rates, vae_args);
-  FORWARD_PROPERTY(std::vector<int64_t>, decoder_kernel_sizes, vae_args);
-  FORWARD_PROPERTY(std::vector<int64_t>, resblock_kernel_sizes, vae_args);
   FORWARD_PROPERTY(int64_t, sampling_rate, vae_args);
   FORWARD_PROPERTY(int64_t, clip_length, vae_args);
   FORWARD_PROPERTY(int64_t, token_drop, vae_args);
@@ -1075,14 +1047,6 @@ struct ModelArgs {
   FORWARD_PROPERTY(int64_t, image_embed_dim, dit_args);
   FORWARD_PROPERTY(int64_t, added_kv_proj_dim, dit_args);
   FORWARD_PROPERTY(int64_t, pos_embed_seq_len, dit_args);
-  FORWARD_PROPERTY(int64_t, num_refiner_layers, dit_args);
-  FORWARD_PROPERTY(int64_t, audio_in_channels, dit_args);
-  FORWARD_PROPERTY(int64_t, time_embed_hidden_dim, dit_args);
-  FORWARD_PROPERTY(int64_t, time_embed_dim, dit_args);
-  FORWARD_PROPERTY(int64_t, rope_freq_dim, dit_args);
-  FORWARD_PROPERTY(float, qk_norm_eps, dit_args);
-  FORWARD_PROPERTY(float, final_norm_eps, dit_args);
-  FORWARD_PROPERTY(int64_t, latent_dim, dit_args);
   FORWARD_PROPERTY(float, norm_eps, dit_args);
   FORWARD_PROPERTY(bool, zero_cond_t, dit_args);
   FORWARD_PROPERTY(bool, use_additional_t_cond, dit_args);

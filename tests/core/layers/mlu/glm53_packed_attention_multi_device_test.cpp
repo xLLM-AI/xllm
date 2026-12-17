@@ -16,13 +16,13 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 
-#include <numeric>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 #include "core/framework/config/parallel_config.h"
+#include "core/framework/model/seq_lens.h"
 #include "core/layers/mlu/multi_device_test_utils.h"
 #include "framework/parallel_state/collective_communicator.h"
 #include "layers/mlu/attention.h"
@@ -146,11 +146,13 @@ void run_packed_chain(int32_t rank, int32_t port) {
   for (const std::vector<int32_t>& lengths : {std::vector<int32_t>{64},
                                               std::vector<int32_t>{33, 34},
                                               std::vector<int32_t>{8192}}) {
-    const int32_t rows =
-        std::accumulate(lengths.begin(), lengths.end(), int32_t{0});
+    std::vector<int64_t> q_cu_seq_lens;
+    util::fill_query_start_loc(q_cu_seq_lens, lengths);
+    const int32_t rows = q_cu_seq_lens.back();
     SCOPED_TRACE("rank=" + std::to_string(rank) +
                  " rows=" + std::to_string(rows));
-    const auto segments = v32_cp::build_all_cp_segments(4, lengths, lengths);
+    const auto segments =
+        v32_cp::build_all_cp_segments(/*world_size=*/4, q_cu_seq_lens, lengths);
     const auto artifacts =
         v32_cp::build_cp_runtime_artifacts(shard_rank, 4, segments, rows);
     v32_cp::DeepseekV32CPContext cp;

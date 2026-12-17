@@ -164,8 +164,8 @@ void MRotaryEmbeddingImpl::forward(torch::Tensor& q,
     rotary_params.cu_query_lens = attn_metadata.q_cu_seq_lens;
     rotary_params.interleaved = interleaved_;
     rotary_params.discrete = false;
-    rotary_params.max_query_len =
-        std::max<int64_t>(attn_metadata.max_query_len(), /*b=*/1);
+    rotary_params.max_query_len = std::max<int64_t>(
+        util::max_query_len(attn_metadata.q_cu_seq_lens_host_), /*b=*/1);
     xllm::kernel::apply_rotary(rotary_params);
 
     q = (q.dim() == 2) ? rotary_params.q.squeeze(1) : rotary_params.q;
@@ -176,18 +176,20 @@ void MRotaryEmbeddingImpl::forward(torch::Tensor& q,
   const bool apply_mrope =
       !mrope_section_.empty() &&
       (attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
-       (positions.dim() == 2 && attn_metadata.max_query_len() > 1));
+       (positions.dim() == 2 &&
+        util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1));
   if (!apply_mrope) {
     torch::Tensor position_ids = positions;
     if (positions.dim() == 2) {
       position_ids = positions[0];
     }
-    return RotaryEmbeddingImpl::forward(q,
-                                        k,
-                                        position_ids,
-                                        attn_metadata.q_cu_seq_lens,
-                                        attn_metadata.max_query_len(),
-                                        attn_metadata.is_prefill());
+    return RotaryEmbeddingImpl::forward(
+        q,
+        k,
+        position_ids,
+        attn_metadata.q_cu_seq_lens,
+        util::max_query_len(attn_metadata.q_cu_seq_lens_host_),
+        attn_metadata.is_prefill());
   }
 
   CHECK(attn_metadata.mrope_cos.defined() && attn_metadata.mrope_sin.defined());

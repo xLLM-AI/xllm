@@ -57,16 +57,15 @@ std::vector<int32_t> resolve_seq_lens(const std::vector<int32_t>& host_lens,
   return tensor_to_vector<int32_t>(device_lens);
 }
 
-torch::Tensor make_row_batch(const std::vector<int32_t>& q_seq_lens,
+torch::Tensor make_row_batch(c10::ArrayRef<int64_t> q_cu_seq_lens,
                              const torch::Device& device) {
   std::vector<int64_t> rows;
-  const int64_t row_count = std::accumulate(
-      q_seq_lens.begin(), q_seq_lens.end(), static_cast<int64_t>(0));
-  rows.reserve(static_cast<size_t>(row_count));
-  for (size_t batch_id = 0; batch_id < q_seq_lens.size(); ++batch_id) {
+  rows.reserve(q_cu_seq_lens.back());
+  for (size_t request_idx = 0; request_idx + 1 < q_cu_seq_lens.size();
+       ++request_idx) {
     rows.insert(rows.end(),
-                static_cast<size_t>(q_seq_lens[batch_id]),
-                static_cast<int64_t>(batch_id));
+                q_cu_seq_lens[request_idx + 1] - q_cu_seq_lens[request_idx],
+                request_idx);
   }
   return make_cpu_tensor(rows).to(device);
 }
@@ -173,19 +172,10 @@ std::shared_ptr<KPoolBatchMetadata> make_kpool_batch_metadata(
     const AttentionMetadata& metadata) {
   auto batch = std::make_shared<KPoolBatchMetadata>();
   const auto device = metadata.block_table.device();
-  const auto options =
-      torch::TensorOptions().dtype(torch::kInt64).device(device);
   const bool graph = metadata.enable_cuda_graph;
-  if (graph) {
-    batch->q_seq_lens = metadata.q_seq_lens_vec();
-    CHECK(!batch->q_seq_lens.empty())
-        << "KPool graph requires host query lengths";
-  } else {
-    batch->q_seq_lens = resolve_seq_lens(metadata.q_seq_lens_vec(),
-                                         metadata.q_seq_lens,
-                                         /*what=*/"KPool q lengths");
-  }
-  const int64_t requests = static_cast<int64_t>(batch->q_seq_lens.size());
+  const auto& q_cu_seq_lens = metadata.q_cu_seq_lens_host_;
+  const int64_t requests = std::ssize(q_cu_seq_lens) - 1;
+  batch->q_cu_seq_lens_host_ = q_cu_seq_lens;
   batch->block_table = metadata.block_table;
   batch->tail_indices = metadata.linear_state_indices;
   CHECK_EQ(batch->block_table.size(/*dim=*/0), requests);
@@ -199,25 +189,14 @@ std::shared_ptr<KPoolBatchMetadata> make_kpool_batch_metadata(
     CHECK_EQ(std::ssize(batch->kv_seq_lens), requests);
     batch->max_kv_len = util::max_len(batch->kv_seq_lens);
   }
-  std::vector<int64_t> offsets;
-  util::fill_query_start_loc(offsets, batch->q_seq_lens);
-  const int64_t tokens = offsets.back();
+  const int64_t tokens = q_cu_seq_lens.back();
   if (graph) {
-    if (metadata.q_cu_seq_lens.defined()) {
-      CHECK_EQ(metadata.q_cu_seq_lens.numel(), requests + 1);
-      batch->query_starts = metadata.q_cu_seq_lens.to(torch::kInt64);
-    } else {
-      const int32_t width = batch->q_seq_lens.front();
-      CHECK(std::all_of(batch->q_seq_lens.begin(),
-                        batch->q_seq_lens.end(),
-                        [width](int32_t len) { return len == width; }))
-          << "Prepare ragged KPool metadata before graph capture.";
-      batch->query_starts = torch::arange(requests + 1, options) * width;
-    }
+    CHECK_EQ(metadata.q_cu_seq_lens.numel(), requests + 1);
+    batch->query_starts = metadata.q_cu_seq_lens.to(/*dtype=*/torch::kInt64);
     batch->row_batch = make_kpool_rows(batch->query_starts, tokens);
   } else {
-    batch->query_starts = make_cpu_tensor(offsets).to(device);
-    batch->row_batch = make_row_batch(batch->q_seq_lens, device);
+    batch->query_starts = make_cpu_tensor(q_cu_seq_lens).to(device);
+    batch->row_batch = make_row_batch(q_cu_seq_lens, device);
   }
   return batch;
 }
@@ -225,8 +204,9 @@ std::shared_ptr<KPoolBatchMetadata> make_kpool_batch_metadata(
 }  // namespace
 
 void prepare_glm5_next_kpool_metadata(AttentionMetadata& metadata) {
-  metadata.kpool_batch_metadata =
-      metadata.is_dummy ? nullptr : make_kpool_batch_metadata(metadata);
+  metadata.kpool_batch_metadata = metadata.q_cu_seq_lens_host_.size() == 1
+                                      ? nullptr
+                                      : make_kpool_batch_metadata(metadata);
 }
 
 torch::Tensor glm5_next_kpool_select(const torch::Tensor& query,
@@ -252,7 +232,8 @@ torch::Tensor glm5_next_kpool_select(const torch::Tensor& query,
   }
   CHECK_GE(workspace_bytes, max_pools * static_cast<int64_t>(sizeof(float)));
   const int64_t max_query_rows =
-      batch ? util::max_len(batch->q_seq_lens) : query.size(0);
+      batch ? util::max_query_len(batch->q_cu_seq_lens_host_)
+            : query.size(/*dim=*/0);
   const bool dense = batch && max_query_rows > 32;
   const int64_t chunk_size =
       std::min<int64_t>(dense ? max_query_rows : query.size(0),
@@ -266,16 +247,18 @@ torch::Tensor glm5_next_kpool_select(const torch::Tensor& query,
   const torch::Tensor table = block_table.contiguous();
   const int64_t pool_block_size = block_size / index_kpool;
   // Long prefill amortizes one dense gather over many queries of each request.
-  const int64_t requests = dense ? batch->q_seq_lens.size() : 1;
+  const int64_t requests =
+      dense ? std::ssize(batch->q_cu_seq_lens_host_) - 1 : 1;
   cnrtQueue_t queue = torch_mlu::getCurMLUStream();
-  int64_t query_offset = 0;
   for (int64_t request = 0; request < requests; ++request) {
-    const int64_t num_rows = dense ? batch->q_seq_lens[request] : query.size(0);
+    const int64_t request_start =
+        dense ? batch->q_cu_seq_lens_host_[request] : 0;
+    const int64_t num_rows =
+        dense ? batch->q_cu_seq_lens_host_[request + 1] - request_start
+              : query.size(/*dim=*/0);
     const int64_t num_pools =
         dense ? (batch->kv_seq_lens[request] + index_kpool - 1) / index_kpool
               : max_pools;
-    const int64_t request_start = query_offset;
-    query_offset += num_rows;
     if (num_rows == 0 || num_pools == 0) {
       continue;
     }
@@ -591,7 +574,7 @@ torch::Tensor Glm5NextKPoolIndexerImpl::project_query(
     rotary_emb_->forward(q_pe,
                          torch::clamp_min(positions, 0),
                          attn_metadata.q_cu_seq_lens,
-                         attn_metadata.max_query_len(),
+                         util::max_query_len(attn_metadata.q_cu_seq_lens_host_),
                          attn_metadata.is_prefill());
   }
   q = q.to(torch::kBFloat16).to(torch::kFloat32);
@@ -610,7 +593,7 @@ torch::Tensor Glm5NextKPoolIndexerImpl::project_raw_k(
     rotary_emb_->forward(k_pe,
                          positions,
                          attn_metadata.q_cu_seq_lens,
-                         attn_metadata.max_query_len(),
+                         util::max_query_len(attn_metadata.q_cu_seq_lens_host_),
                          attn_metadata.is_prefill());
   }
   return k.to(torch::kBFloat16);
@@ -634,13 +617,11 @@ Glm5NextKPoolIndexerImpl::Execution Glm5NextKPoolIndexerImpl::prepare_execution(
   if (execution.graph_decode && metadata.kpool_batch_metadata) {
     auto batch = std::make_shared<KPoolBatchMetadata>(*execution.batch);
     const int64_t tokens = positions.numel();
-    const int64_t requests = static_cast<int64_t>(batch->q_seq_lens.size());
+    const int64_t requests = std::ssize(batch->q_cu_seq_lens_host_) - 1;
     batch->block_table = metadata.block_table;
     CHECK_EQ(batch->block_table.size(/*dim=*/0), requests);
-    if (metadata.q_cu_seq_lens.defined()) {
-      CHECK_EQ(metadata.q_cu_seq_lens.numel(), requests + 1);
-      batch->query_starts = metadata.q_cu_seq_lens.to(/*dtype=*/torch::kInt64);
-    }
+    CHECK_EQ(metadata.q_cu_seq_lens.numel(), requests + 1);
+    batch->query_starts = metadata.q_cu_seq_lens.to(/*dtype=*/torch::kInt64);
     batch->row_batch = make_kpool_rows(batch->query_starts, tokens);
     execution.batch = std::move(batch);
   }
@@ -658,11 +639,8 @@ void Glm5NextKPoolIndexerImpl::update_cache(const torch::Tensor& raw_k,
                                             torch::Tensor& tail_cache,
                                             const Execution& execution) {
   const auto& batch = *execution.batch;
-  const bool single_token =
-      !execution.graph_decode &&
-      std::all_of(batch.q_seq_lens.begin(),
-                  batch.q_seq_lens.end(),
-                  [](int32_t length) { return length == 1; });
+  const bool single_token = !execution.graph_decode &&
+                            util::uniform_q_len(batch.q_cu_seq_lens_host_) == 1;
   launch_kpool_update(raw_k,
                       gate_bf16,
                       index_kpool_compress_ape_,
@@ -718,19 +696,19 @@ std::tuple<torch::Tensor, torch::Tensor> Glm5NextKPoolIndexerImpl::forward(
     return {torch::empty({0, output_width()}, options),
             torch::empty({0}, options)};
   }
-  torch::Tensor raw_k = project_raw_k(hidden_states, positions, attn_metadata);
-  torch::Tensor gate_score =
-      torch::nn::functional::linear(hidden_states, index_kpool_compress_gate_);
-  const torch::Tensor gate_bf16 = gate_score.to(torch::kBFloat16);
   const Execution execution = prepare_execution(attn_metadata, positions);
   CHECK_EQ(execution.batch->row_batch.numel(), positions.numel());
   CHECK(execution.batch->tail_indices.defined());
   if (!attn_metadata.is_prefill() && !attn_metadata.is_chunked_prefill() &&
-      attn_metadata.max_query_len() > 1) {
-    CHECK_LE(util::max_len(execution.batch->q_seq_lens),
-             tail_cache.size(2) - index_kpool_)
+      util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1) {
+    CHECK_LE(util::max_query_len(execution.batch->q_cu_seq_lens_host_),
+             tail_cache.size(/*dim=*/2) - index_kpool_)
         << "KPool tail capacity does not cover the speculative write window.";
   }
+  torch::Tensor raw_k = project_raw_k(hidden_states, positions, attn_metadata);
+  torch::Tensor gate_score =
+      torch::nn::functional::linear(hidden_states, index_kpool_compress_gate_);
+  const torch::Tensor gate_bf16 = gate_score.to(/*dtype=*/torch::kBFloat16);
   torch::Tensor active =
       execution.batch->tail_indices.index_select(
           0, execution.batch->row_batch) > kPaddingLinearStateId;

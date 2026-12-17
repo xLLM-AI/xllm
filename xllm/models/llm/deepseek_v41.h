@@ -32,6 +32,8 @@ namespace xllm {
 
 inline void process_deepseek_v41_args(ModelArgs* args) {
   SET_ARG(n_activated_experts, args->num_experts_per_tok());
+  SET_ARG(enable_swa_bounded_replay,
+          KVCacheConfig::get_instance().enable_swa_bounded_replay());
 
   auto& kv_sources = args->kv_source_layer_ids();
   std::sort(kv_sources.begin(), kv_sources.end());
@@ -239,6 +241,10 @@ inline bool load_deepseek_v41_model_args(const JsonReader& json,
   LOAD_ARG_OR(pad_token_id, "pad_token_id", 2);
   LOAD_ARG_OR(pad_token_id, "text_config.pad_token_id", args->pad_token_id());
   LOAD_ARG_OR(image_token_id, "image_token_id", -1);
+
+  LOAD_ARG_OR(markov_rank, "text_config.dspark_markov_rank", 0);
+  LOAD_ARG_OR(
+      num_nextn_predict_layers, "text_config.num_nextn_predict_layers", 0);
 
   process_deepseek_v41_args(args);
   validate_deepseek_v41_args(*args);

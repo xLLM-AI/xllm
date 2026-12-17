@@ -63,7 +63,6 @@ TEST(MtpAsyncInputBuilderTest, PybindViewOwnsGlobalDpKvMaxSequenceLengths) {
   auto metadata = std::make_shared<layer::AttentionMetadata>();
   metadata->kv_seq_lens_vec = {1};
   metadata->max_seq_len = 1;
-  metadata->is_dummy = true;
 
   const std::vector<std::vector<int32_t>> histories = {{32769, 0}, {0, 32769}};
   for (const std::vector<int32_t>& expected : histories) {
@@ -119,7 +118,6 @@ TEST(MtpAsyncInputBuilderTest, PybindViewExposesLinearStateReadAndWriteSlots) {
 
   auto metadata = std::make_shared<layer::AttentionMetadata>();
   metadata->use_ragged_kv_ = true;
-  metadata->is_dummy = true;
 
   ModelParams params_owner;
   ModelParams& params = params_owner;
@@ -135,7 +133,6 @@ TEST(MtpAsyncInputBuilderTest, PybindViewExposesLinearStateReadAndWriteSlots) {
   EXPECT_TRUE(torch::equal(
       py_metadata.attr("linear_state_read_indices").cast<torch::Tensor>(),
       torch::tensor({2, 6}, torch::kInt)));
-  EXPECT_TRUE(py_metadata.attr("is_dummy").cast<bool>());
 }
 
 TEST(MtpAsyncInputBuilderTest, PybindViewsPreserveGraphMetadataStorage) {

@@ -59,7 +59,6 @@ Input make_input(const LayerOffsets& offsets) {
   input.token_ids = torch::tensor({11, 23}, torch::kInt32);
   input.positions = torch::tensor({0, 1}, torch::kInt32);
   input.input_params.meta.num_sequences = 1;
-  input.input_params.attention.host.q_seq_lens = {2};
   input.input_params.attention.host.q_cu_seq_lens = {0, 2};
   input.input_params.attention.host.kv_seq_lens = {2};
   TransferKVInfo transfer;
@@ -220,20 +219,16 @@ TYPED_TEST(SharedMemoryInputTest, RejectsPreviousPackedInputSchema) {
 
 TYPED_TEST(SharedMemoryInputTest, PackedInputPreservesExecutionMetadata) {
   TypeParam source = make_input<TypeParam>(make_sparse_role_offsets());
-  source.input_params.meta.execution_batch = {1, 2, {2}, {17}, {0, 2}, {1}};
+  source.input_params.meta.is_prefilling_.emplace(std::vector<uint8_t>{1});
   proto::PackedForwardInput packed;
   ASSERT_TRUE(source.to_packed_proto(&packed));
   TypeParam lazy;
   ASSERT_TRUE(lazy.from_packed_proto(packed));
   const TypeParam decoded =
       lazy.to(torch::Device(torch::kCPU), torch::kFloat32);
-  const auto& batch = decoded.input_params.meta.execution_batch;
-  EXPECT_EQ(batch.num_reqs, 1);
-  EXPECT_EQ(batch.num_tokens, 2);
-  EXPECT_EQ(batch.num_scheduled_tokens, (std::vector<int32_t>{2}));
-  EXPECT_EQ(batch.num_computed_tokens, (std::vector<int32_t>{17}));
-  EXPECT_EQ(batch.query_start_loc, (std::vector<int32_t>{0, 2}));
-  EXPECT_EQ(batch.is_prefilling, (std::vector<uint8_t>{1}));
+  const auto& batch = decoded.input_params.meta.is_prefilling_;
+  ASSERT_TRUE(batch);
+  EXPECT_EQ(*batch, (std::vector<uint8_t>{1}));
 }
 
 TYPED_TEST(SharedMemoryInputTest,

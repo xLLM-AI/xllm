@@ -60,7 +60,7 @@ def _check(actual: torch.Tensor, expected: torch.Tensor) -> None:
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("hidden,tokens", [(64, 1), (128, 3), (5120, 1), (7168, 3)])
+@pytest.mark.parametrize("hidden,tokens", [(64, 1), (128, 3), (5120, 1), (5120, 96), (7168, 3)])
 @torch.inference_mode()
 def test_hc_post_aligned_columns(native_hc_post: HcPost, dtype: torch.dtype, hidden: int, tokens: int) -> None:
     args = _inputs(dtype, hidden, tokens)

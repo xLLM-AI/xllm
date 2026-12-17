@@ -57,7 +57,7 @@ struct DeepseekV4GraphMetadataState : ModelGraphMetadataState {
     // MLU-only canonical seq lengths
     torch::Tensor q_cu_seq_lens;
     torch::Tensor kv_cu_seq_lens;
-    torch::Tensor q_seq_lens;
+    torch::Tensor q_seq_lens_;
     torch::Tensor kv_seq_lens;
     torch::Tensor index_c4_seq_lens;
     // C128 attention
@@ -124,7 +124,7 @@ class DeepseekV4ModelImpl final
       layers_.emplace_back(layer::DeepseekV4DecoderLayer(context, layer_id));
     }
 
-    build_dsa_cache_info(model_args);
+    build_dsa_cache_info(context);
 
     for (int32_t layer_id = 0; layer_id < model_args.n_layers(); ++layer_id) {
       layers_[static_cast<size_t>(layer_id)]->set_cache_mapping(
@@ -148,9 +148,9 @@ class DeepseekV4ModelImpl final
                       std::vector<KVCache>& kv_caches,
                       const ModelParams& input_params) override {
     torch::NoGradGuard no_grad;
-    const bool is_empty_dp_rank = input_params.meta.q_max_seq_len == 0 ||
-                                  input_params.meta.num_sequences == 0 ||
-                                  tokens.numel() == 0;
+    const bool is_empty_dp_rank =
+        util::max_query_len(input_params.attention.host.q_cu_seq_lens) == 0 ||
+        input_params.meta.num_sequences == 0 || tokens.numel() == 0;
     if (tokens.numel() == 0) {
       tokens = torch::tensor(
           {1},
@@ -199,7 +199,7 @@ class DeepseekV4ModelImpl final
     if (is_empty_dp_rank && !mlu_graph_forward) {
       // Empty-DP inputs only preserve local shape and collective participation.
       // They must not write dummy KV rows into real cache slots.
-      attn_metadata.is_dummy = true;
+      attn_metadata.q_cu_seq_lens_host_ = {0};
     }
 
     if (!mlu_graph_forward) {
@@ -213,8 +213,8 @@ class DeepseekV4ModelImpl final
         modified_input_params.meta.batch_forward_type.no_decode() &&
         attn_metadata.dsa_metadata != nullptr;
     if (cp_candidate) {
-      const std::vector<int32_t>& query_lengths =
-          modified_input_params.attention.host.q_seq_lens;
+      const std::vector<int32_t>& query_lengths = util::make_q_seq_lens(
+          modified_input_params.attention.host.q_cu_seq_lens);
       cp_context = layer::mlu_v4_cp::build_cp_context(
           cp_size_, cp_rank_, cp_group_, query_lengths, positions);
       if (cp_context.has_value()) {

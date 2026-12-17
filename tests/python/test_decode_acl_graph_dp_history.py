@@ -56,7 +56,7 @@ def _metadata(
     return SimpleNamespace(
         is_prefill=False,
         is_chunked_prefill=False,
-        is_dummy=is_dummy,
+        q_cu_seq_lens_host_values=[0] if is_dummy else [0, 1],
         dp_execution_token_counts=(1, 1),
         dp_is_decode=(1, 1),
         dp_global_kv_max_seq_lens=global_lengths,

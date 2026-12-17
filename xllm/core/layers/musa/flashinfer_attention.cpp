@@ -21,6 +21,7 @@ limitations under the License.
 #include <string>
 #include <tuple>
 
+#include "core/framework/model/seq_lens.h"
 #include "core/kv_cache/storage/kv_cache.h"
 #include "kernels/musa/musa_ops_api.h"
 #include "kernels/ops_api.h"
@@ -191,6 +192,8 @@ void FlashInferAttentionImpl::prefill_forward(
     std::optional<torch::Tensor>& output_lse,
     const torch::Tensor& k_cache,
     const torch::Tensor& v_cache) {
+  const int64_t max_query_len =
+      util::max_query_len(attn_metadata.q_cu_seq_lens_host_);
   const Fa3AttentionMetadata& fa3_metadata = attn_metadata.fa3_metadata;
   bool use_custom_mask = attn_metadata.attn_mask.defined();
 
@@ -221,12 +224,9 @@ void FlashInferAttentionImpl::prefill_forward(
         << ", nkv=" << num_kv_heads_ << ", ratio=" << gqa_ratio << ")";
     CHECK_EQ(query.scalar_type(), torch::kBFloat16)
         << "XLLM_USE_FA3=1 requires bf16 query";
-    CHECK(attn_metadata.q_cu_seq_lens.defined())
-        << "XLLM_USE_FA3=1 requires q_cu_seq_lens";
     CHECK(attn_metadata.kv_cu_seq_lens.defined())
         << "XLLM_USE_FA3=1 requires kv_cu_seq_lens";
-    CHECK_GT(attn_metadata.max_query_len(), 0)
-        << "XLLM_USE_FA3=1 requires max_query_len > 0";
+    CHECK_GT(max_query_len, 0) << "XLLM_USE_FA3=1 requires max_query_len > 0";
     CHECK_GT(attn_metadata.max_seq_len, 0)
         << "XLLM_USE_FA3=1 requires max_seq_len > 0";
 
@@ -245,7 +245,8 @@ void FlashInferAttentionImpl::prefill_forward(
     // flash_attn_with_kvcache is reserved for an actual cached prefix (or a
     // later chunk). Merely having a block table is not evidence of a prefix --
     // xLLM allocates one for every request before the first forward.
-    const auto& query_lengths = attn_metadata.q_seq_lens_vec();
+    const auto& query_lengths =
+        util::q_seq_lens_view(attn_metadata.q_cu_seq_lens_host_);
     bool has_cached_prefix = true;
     if (!query_lengths.empty() &&
         query_lengths.size() == attn_metadata.kv_seq_lens_vec.size()) {
@@ -302,7 +303,7 @@ void FlashInferAttentionImpl::prefill_forward(
             static_cast<int32_t>(num_kv_heads_),
             static_cast<int32_t>(head_size_),
             static_cast<int32_t>(head_size_),
-            static_cast<int32_t>(attn_metadata.max_query_len()),
+            static_cast<int32_t>(max_query_len),
             static_cast<int32_t>(attn_metadata.max_seq_len),
             static_cast<int32_t>(sliding_window_),
             cu_seqlens_q,
@@ -334,20 +335,19 @@ void FlashInferAttentionImpl::prefill_forward(
       }
 
       torch::Tensor query_contiguous = query.contiguous();
-      xllm::kernel::musa::fa3_prefill_paged(
-          query_contiguous,
-          k_cache,
-          v_cache,
-          cu_seqlens_q,
-          cu_seqlens_k_new,
-          seqused_k,
-          attn_metadata.block_table,
-          scheduler_metadata,
-          /*max_seqlen_q=*/attn_metadata.max_query_len(),
-          /*sliding_window=*/sliding_window_,
-          scale_,
-          output,
-          lse_tensor);
+      xllm::kernel::musa::fa3_prefill_paged(query_contiguous,
+                                            k_cache,
+                                            v_cache,
+                                            cu_seqlens_q,
+                                            cu_seqlens_k_new,
+                                            seqused_k,
+                                            attn_metadata.block_table,
+                                            scheduler_metadata,
+                                            /*max_seqlen_q=*/max_query_len,
+                                            /*sliding_window=*/sliding_window_,
+                                            scale_,
+                                            output,
+                                            lse_tensor);
       if (output_lse.has_value()) {
         *output_lse = lse_tensor;
       }
@@ -379,17 +379,16 @@ void FlashInferAttentionImpl::prefill_forward(
     torch::Tensor value_contiguous = value.contiguous();
     torch::Tensor q_cu_seq_lens = attn_metadata.q_cu_seq_lens.contiguous();
     torch::Tensor kv_cu_seq_lens = attn_metadata.kv_cu_seq_lens.contiguous();
-    xllm::kernel::musa::fa3_prefill(
-        query_contiguous,
-        key_contiguous,
-        value_contiguous,
-        q_cu_seq_lens,
-        kv_cu_seq_lens,
-        /*max_seqlen_q=*/attn_metadata.max_query_len(),
-        /*max_seqlen_k=*/attn_metadata.max_seq_len,
-        scale_,
-        output,
-        lse_tensor);
+    xllm::kernel::musa::fa3_prefill(query_contiguous,
+                                    key_contiguous,
+                                    value_contiguous,
+                                    q_cu_seq_lens,
+                                    kv_cu_seq_lens,
+                                    /*max_seqlen_q=*/max_query_len,
+                                    /*max_seqlen_k=*/attn_metadata.max_seq_len,
+                                    scale_,
+                                    output,
+                                    lse_tensor);
     if (output_lse.has_value()) {
       *output_lse = lse_tensor;
     }
@@ -490,7 +489,7 @@ void FlashInferAttentionImpl::chunked_prefill_forward(
       scale_,
       output,
       output_lse,
-      attn_metadata.qo_indptr,
+      attn_metadata.q_cu_seq_lens,
       fa3_metadata.paged_kv_indptr_host,
       fa3_metadata.paged_kv_indices_host,
       fa3_metadata.paged_kv_last_page_len_host,
@@ -505,6 +504,8 @@ void FlashInferAttentionImpl::decoder_forward(
     std::optional<torch::Tensor>& output_lse,
     const torch::Tensor& k_cache,
     const torch::Tensor& v_cache) {
+  const int64_t max_query_len =
+      util::max_query_len(attn_metadata.q_cu_seq_lens_host_);
   const Fa3AttentionMetadata& fa3_metadata = attn_metadata.fa3_metadata;
   // Match the graph executor default while allowing an explicit FA3 override.
   {
@@ -527,9 +528,8 @@ void FlashInferAttentionImpl::decoder_forward(
     const bool default_to_fa3 = fa3_shape_supported && gqa_ratio == 8;
     const bool use_fa3 = fa3_setting < 0 ? default_to_fa3 : fa3_setting == 1;
     if (use_fa3 && fa3_shape_supported &&
-        (attn_metadata.is_causal || attn_metadata.max_query_len() == 1) &&
-        (!attn_metadata.enable_cuda_graph ||
-         attn_metadata.max_query_len() == 1 ||
+        (attn_metadata.is_causal || max_query_len == 1) &&
+        (!attn_metadata.enable_cuda_graph || max_query_len == 1 ||
          fa3_metadata.share_fa3_scheduler_metadata)) {
       CHECK(attn_metadata.block_table.defined())
           << "FA3 decode requires block_table (rectangular page_table)";
@@ -557,8 +557,7 @@ void FlashInferAttentionImpl::decoder_forward(
       // Use the exact host-side KV length for scheduler partitioning.
       const int32_t max_seqlen_k =
           static_cast<int32_t>(attn_metadata.max_seq_len);
-      const int32_t max_seqlen_q =
-          std::max<int64_t>(attn_metadata.max_query_len(), /*b=*/1);
+      const int32_t max_seqlen_q = std::max<int64_t>(max_query_len, /*b=*/1);
       CHECK_GT(max_seqlen_k, 0)
           << "FA3 decode requires attn_metadata.max_seq_len > 0";
 
@@ -572,11 +571,7 @@ void FlashInferAttentionImpl::decoder_forward(
             << "FA3 scheduler metadata shape changed within one forward";
         scheduler_metadata = fa3_metadata.fa3_scheduler_metadata;
       }
-      const torch::Tensor cu_seqlens_q =
-          attn_metadata.qo_indptr.has_value() &&
-                  attn_metadata.qo_indptr->defined()
-              ? *attn_metadata.qo_indptr
-              : attn_metadata.q_cu_seq_lens;
+      const torch::Tensor cu_seqlens_q = attn_metadata.q_cu_seq_lens;
       if (!scheduler_metadata.defined()) {
         scheduler_metadata = xllm::kernel::musa::fa3_decode_scheduler_metadata(
             query.device(),
@@ -639,7 +634,7 @@ void FlashInferAttentionImpl::decoder_forward(
     }
   }
 
-  if (attn_metadata.max_query_len() > 1) {
+  if (max_query_len > 1) {
     if (attn_metadata.enable_cuda_graph) {
       xllm::kernel::musa::uniform_paged_attention(query,
                                                   k_cache,

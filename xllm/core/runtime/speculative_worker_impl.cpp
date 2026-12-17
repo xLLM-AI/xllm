@@ -64,7 +64,7 @@ void prepare_dummy_input(ForwardInput& input, const WorkerImpl& worker) {
   if (params.meta.batch_forward_type.is_decode()) {
     DecodeBuildBuffers buffers;
     buffers.out_block_table_stride = 1;
-    buffers.out_q_seq_lens = {query_width};
+    buffers.out_q_cu_seq_lens_ = {0, query_width};
     buffers.out_kv_seq_lens = {query_width};
     buffers.out_new_cache_slots.assign(query_width, kPadSlotId);
     buffers.out_block_tables = {kPaddingBlockId};
@@ -77,7 +77,6 @@ void prepare_dummy_input(ForwardInput& input, const WorkerImpl& worker) {
     params.meta.batch_forward_type = BatchForwardType::CHUNKED_PREFILL;
     params.meta.q_max_seq_len = query_width;
     params.meta.kv_max_seq_len = query_width;
-    params.attention.host.q_seq_lens = {query_width};
     params.attention.host.q_cu_seq_lens = {0, query_width};
     params.attention.host.kv_seq_lens = {query_width};
     params.attention.host.kv_cache_tokens_nums = {0};
@@ -144,6 +143,7 @@ SpeculativeWorkerImpl::SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
     return std::make_unique<
         SpeculativeModelWorkerImpl<BaseWorker, decltype(prepare_input)>>(
         std::move(prepare_input),
+        /*target_context=*/nullptr,
         parallel_args,
         device,
         target_options,

@@ -17,9 +17,31 @@ limitations under the License.
 
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <span>
+#include <vector>
+
+#include "core/kv_cache/block/block.h"
 
 namespace xllm {
+
+// SWA is always first. ForwardInputBuilder omits unused history tables.
+inline std::vector<int32_t> deepseek_v4_history_ratios(
+    std::span<const int32_t> layer_ratios) {
+  std::vector<int32_t> history;
+  for (const BlockType type : kMultiBlockExportOrder) {
+    if (type != BlockType::C4 && type != BlockType::C128) {
+      continue;
+    }
+    const int32_t ratio = type == BlockType::C4 ? 4 : 128;
+    if (std::find(layer_ratios.begin(), layer_ratios.end(), ratio) !=
+        layer_ratios.end()) {
+      history.push_back(ratio);
+    }
+  }
+  return history;
+}
 
 struct DeepSeekV4CachePolicy {
   torch::ScalarType index_dtype = torch::kInt8;

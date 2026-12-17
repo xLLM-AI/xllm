@@ -18,6 +18,7 @@ limitations under the License.
 #include <tuple>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/platform/model_stream_registry.h"
 #include "kernels/ops_api.h"
 
 namespace xllm {
@@ -275,7 +276,7 @@ void DeepseekV2AttentionImpl::fill_q_input(
     rotary_emb_->forward(q_pe,
                          positions,
                          attn_metadata.q_cu_seq_lens,
-                         attn_metadata.max_query_len(),
+                         util::max_query_len(attn_metadata.q_cu_seq_lens_host_),
                          use_prompt_rope);
     q_input.slice(dim, kv_lora_rank_) = q_pe;
   }
@@ -297,7 +298,7 @@ void DeepseekV2AttentionImpl::decode_kv_pre_base(
     rotary_emb_->forward(k_pe,
                          positions,
                          attn_metadata.q_cu_seq_lens,
-                         attn_metadata.max_query_len(),
+                         util::max_query_len(attn_metadata.q_cu_seq_lens_host_),
                          use_prompt_rope);
   }
 }
@@ -311,7 +312,7 @@ void DeepseekV2AttentionImpl::update_mla_k_cache(
     const std::optional<torch::Tensor>& slot_mapping) const {
   // Cache updates can be skipped for a data-parallel dummy run because they
   // do not involve communication.
-  if (attn_metadata.is_dummy || !is_prefill_phase) {
+  if (attn_metadata.q_cu_seq_lens_host_.size() == 1 || !is_prefill_phase) {
     return;
   }
 
@@ -333,7 +334,7 @@ AttentionMetadata DeepseekV2AttentionImpl::build_mla_attention_metadata(
     const AttentionMetadata& attn_metadata,
     const std::optional<DsaTopkState>& topk_state) const {
   AttentionMetadata kernel_metadata = attn_metadata;
-  if (attn_metadata.is_dummy) {
+  if (attn_metadata.q_cu_seq_lens_host_.size() == 1) {
     return kernel_metadata;
   }
 
@@ -368,9 +369,9 @@ DeepseekV2AttentionImpl::ForwardResult DeepseekV2AttentionImpl::forward(
     KVCache& kv_cache,
     const v32_cp::DeepseekV32CPContext* cp_ctx,
     DsaTopkTransfer* topk_transfer) {
-  bool is_prefill_or_chunked_prefill = attn_metadata.is_prefill() ||
-                                       attn_metadata.is_chunked_prefill() ||
-                                       attn_metadata.max_query_len() > 1;
+  bool is_prefill_or_chunked_prefill =
+      attn_metadata.is_prefill() || attn_metadata.is_chunked_prefill() ||
+      util::max_query_len(attn_metadata.q_cu_seq_lens_host_) > 1;
   if (cp_ctx != nullptr && !use_kpool_indexer_ &&
       (has_indexer_ ||
        (topk_transfer != nullptr && topk_transfer->input() != nullptr))) {
@@ -405,7 +406,8 @@ torch::Tensor DeepseekV2AttentionImpl::forward_normal_tp(
     KVCache& kv_cache,
     bool is_prefill_or_chunked_prefill,
     DsaTopkTransfer* topk_transfer) {
-  if (enable_mla_cache_sharding_ && !attn_metadata.is_dummy) {
+  if (enable_mla_cache_sharding_ &&
+      attn_metadata.q_cu_seq_lens_host_.size() > 1) {
     return forward_dcp(positions,
                        hidden_states,
                        attn_metadata,
@@ -499,7 +501,7 @@ torch::Tensor DeepseekV2AttentionImpl::forward_normal_tp(
                      is_prefill_or_chunked_prefill);
 
   std::optional<DsaTopkState> topk_state;
-  if (attn_metadata.is_dummy) {
+  if (attn_metadata.q_cu_seq_lens_host_.size() == 1) {
     topk_state = std::nullopt;
   } else if (topk_transfer != nullptr && topk_transfer->input() != nullptr) {
     topk_state = *topk_transfer->input();
@@ -521,8 +523,7 @@ torch::Tensor DeepseekV2AttentionImpl::forward_normal_tp(
                           index_cache,
                           attn_metadata,
                           is_prefill_or_chunked_prefill,
-                          kv_cache.get_indexer_cache_scale(),
-                          std::nullopt);
+                          kv_cache.get_indexer_cache_scale());
     }
     auto [block_tables, context_lens] = std::move(selected);
     topk_state.emplace(block_tables, context_lens);

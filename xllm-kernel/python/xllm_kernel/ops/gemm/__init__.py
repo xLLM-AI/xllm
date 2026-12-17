@@ -21,10 +21,10 @@ def _operation(contract: OpContract) -> Operation:
         contract,
         (
             BackendModule(
-                module="xllm_kernel.ops.gemm.atb",
+                module="xllm_kernel.ops.gemm.ascendc",
                 platform=PlatformEnum.NPU,
                 requires=("torch_npu",),
-                implementations=("npu.atb." + contract.operation,),
+                implementations=("npu.ascendc." + contract.operation,),
             ),
         ),
     )
@@ -33,17 +33,7 @@ def _operation(contract: OpContract) -> Operation:
 MATMUL_EIN_SUM_OPERATION = _operation(MATMUL_EIN_SUM_CONTRACT)
 MATMUL_EIN_SUM_OUT_OPERATION = _operation(MATMUL_EIN_SUM_OUT_CONTRACT)
 QUANT_MATMUL_OUT_CONTRACT = OpContract("quant_matmul_out", 1, ("out",), True, "quant_matmul")
-QUANT_MATMUL_OUT_OPERATION = Operation(
-    QUANT_MATMUL_OUT_CONTRACT,
-    (
-        BackendModule(
-            module="xllm_kernel.ops.gemm.ascendc",
-            platform=PlatformEnum.NPU,
-            requires=("torch_npu",),
-            implementations=("npu.ascendc.quant_matmul_out",),
-        ),
-    ),
-)
+QUANT_MATMUL_OUT_OPERATION = _operation(QUANT_MATMUL_OUT_CONTRACT)
 QUANT_MATMUL_CONTRACT = OpContract("quant_matmul", 1, (), False, "quant_matmul")
 QUANT_MATMUL_OPERATION = Operation(
     QUANT_MATMUL_CONTRACT,
@@ -100,10 +90,9 @@ def matmul_ein_sum(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Contract BF16 NPU [T,H,D] and [H,D,O] into fresh contiguous [T,H,O].
 
     Dimensions must be nonempty, operands must share a device, and weight must
-    be contiguous. Both operands use ND/base format. Strided input (including
-    storage-offset views) is packed without modifying it. This is the fixed
-    MLA projection, not a general einsum parser. The ATB implementation retains
-    the existing BF16 math and supports eager and Python ACLGraph execution.
+    be contiguous. Both operands use ND/base format. The kernel reads split
+    and narrow views directly when features are contiguous and the head and
+    token strides keep rows in order without overlap.
     """
     return MATMUL_EIN_SUM_OPERATION.get_prepared().function(x, weight)
 

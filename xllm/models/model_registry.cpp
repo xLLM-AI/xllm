@@ -496,7 +496,10 @@ DiTModelFactory ModelRegistry::get_dit_model_factory(const std::string& name) {
 MultimodalProcessorFactory ModelRegistry::get_multimodal_processor_factory(
     const std::string& name) {
   ModelRegistry* instance = get_instance();
-  return instance->model_registry_[name].multimodal_processor_factory;
+  const auto it = instance->model_registry_.find(name);
+  return it == instance->model_registry_.end()
+             ? nullptr
+             : it->second.multimodal_processor_factory;
 }
 
 void ModelRegistry::register_speech_model_factory(const std::string& name,
@@ -581,10 +584,7 @@ std::unique_ptr<MultimodalProcessorBase> create_multimodal_processor(
       model_type, &resolved_name, &error_message))
       << error_message;
 
-  MultimodalProcessorFactory multimodal_processor_factory =
-      ModelRegistry::get_multimodal_processor_factory(resolved_name);
-  if (multimodal_processor_factory == nullptr &&
-      ModelRegistry::get_model_backend(resolved_name) == "llm") {
+  if (!model_args.supports_multimodal()) {
     return std::make_unique<MultimodalProcessor<TextPromptProcessor>>(
         model_args,
         std::move(tokenizer),
@@ -592,6 +592,8 @@ std::unique_ptr<MultimodalProcessorBase> create_multimodal_processor(
         max_sequence_length,
         model_path);
   }
+  MultimodalProcessorFactory multimodal_processor_factory =
+      ModelRegistry::get_multimodal_processor_factory(resolved_name);
   CHECK(multimodal_processor_factory != nullptr)
       << "Missing multimodal processor for model type: " << model_type;
   std::unique_ptr<MultimodalProcessorBase> processor =
@@ -668,16 +670,10 @@ std::unique_ptr<CausalLM> create_llm_model(const ModelContext& context) {
 }
 
 std::unique_ptr<CausalLM> create_decoder_model(const ModelContext& context) {
-  const std::string& model_type = context.get_model_args().model_type();
-  const std::string& implementation = context.get_extension_impl().empty()
-                                          ? context.get_model_impl()
-                                          : context.get_extension_impl();
-  // A model type may register both a text decoder and a vision wrapper.
-  const bool text_model = ModelRegistry::get_causalvlm_factory(
-                              canonical_model_registration_name(model_type),
-                              implementation) == nullptr &&
-                          ModelRegistry::get_model_backend(model_type) == "llm";
-  return text_model ? create_llm_model(context) : create_vlm_model(context);
+  // Both factories can be registered for the same checkpoint.
+  return context.get_model_args().supports_multimodal()
+             ? create_vlm_model(context)
+             : create_llm_model(context);
 }
 
 std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context) {
@@ -755,6 +751,10 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
     CHECK(python_npu && minimax_h3)
         << "dit_online_quantization=w8a8_dynamic requires Python MiniMax-H3 "
            "on Ascend NPU";
+  }
+  if (config.dit_minimax_h3_rainfusion_enabled()) {
+    CHECK(python_npu && minimax_h3)
+        << "RainFusion requires Python MiniMax-H3 on Ascend NPU";
   }
   const bool ref2va = python_npu && minimax_h3 && task_type == "ref2va";
   MiniMaxH3Ref2VATarget ref2va_target = MiniMaxH3Ref2VATarget::DISABLED;
