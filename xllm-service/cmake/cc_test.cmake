@@ -54,6 +54,7 @@ function(cc_test)
   endif()
 
   add_executable(${CC_TEST_NAME})
+  add_dependencies(service_tests ${CC_TEST_NAME})
   target_sources(${CC_TEST_NAME} PRIVATE ${CC_TEST_SRCS})
   target_include_directories(${CC_TEST_NAME}
     PUBLIC 

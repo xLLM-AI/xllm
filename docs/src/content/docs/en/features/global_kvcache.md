@@ -333,7 +333,7 @@ This step is required for service routing and disaggregated PD, but not for a st
 ```
 
 ```bash
-./xllm_master_serving \
+xllm-service \
   --etcd_addr=127.0.0.1:10998 \
   --http_server_port=28888 \
   --rpc_server_port=28889 \
