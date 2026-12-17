@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Reusable MiniMax-H3 Ref2VA RainFusion rf_v2 planning and kernel sources.
+"""Wan MindIE-SD attention and MiniMax-H3 Ref2VA RainFusion kernels.
 
 The ``_tilelang`` modules are the frozen A3 DSL kernels compiled by the isolated
 Python TileLang subprocess and loaded from the package cache. ``plan`` and
@@ -48,4 +48,16 @@ RAINFUSION_ATTENTION_OPERATION = Operation(
     ),
     include_by_default=False,
 )
-OPERATIONS = (RAINFUSION_SELECTOR_OPERATION, RAINFUSION_ATTENTION_OPERATION)
+WAN_RAINFUSION_OPERATION = Operation(
+    OpContract("wan_rainfusion_attention", 1, (), False, "wan_video_self_attention"),
+    (
+        BackendModule(
+            module="xllm_kernel.ops.attention.rainfusion.mindiesd",
+            platform=PlatformEnum.NPU,
+            requires=("torch_npu", "mindiesd"),
+            implementations=("npu.mindiesd.wan_rainfusion_attention",),
+        ),
+    ),
+    include_by_default=False,
+)
+OPERATIONS = (RAINFUSION_SELECTOR_OPERATION, RAINFUSION_ATTENTION_OPERATION, WAN_RAINFUSION_OPERATION)
