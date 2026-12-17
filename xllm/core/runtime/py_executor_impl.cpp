@@ -35,6 +35,7 @@ limitations under the License.
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/framework/multimodal/multimodal_utils.h"
+#include "core/framework/speculative/rejection_sampler.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/platform/platform.h"
@@ -80,6 +81,10 @@ py::object mtp_topk_indices(const ModelParams& params) {
 
 void register_xllm_runtime_module(py::module_& m) {
   register_attention_metadata_views(m);
+
+  m.def(/*name=*/"greedy_rejection_sample",
+        &greedy_rejection_sample,
+        py::call_guard<py::gil_scoped_release>());
 
   py::class_<LayerSynchronizer, std::shared_ptr<LayerSynchronizer>>(
       m, "HostKVLoadSynchronizer")
@@ -264,10 +269,11 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
           options.num_speculative_tokens(),
           options.speculative_algorithm(),
           options.is_draft_engine()));
+  py_causal_lm_->bind_sampling(py_executor_);
   requires_input_batch_metadata_ =
       py_executor_.attr("requires_input_batch_metadata").cast<bool>();
   prepares_graph_input_ =
-      py_executor_.attr("prepares_graph_input").cast<bool>();
+      !py_executor_.attr(/*key=*/"prepare_graph_input").is_none();
   supports_layerwise_kv_load_ =
       py_executor_.attr("supports_layerwise_kv_load").cast<bool>();
 }
