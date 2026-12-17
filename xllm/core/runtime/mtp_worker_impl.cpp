@@ -1378,10 +1378,11 @@ void MTPWorkerImpl::prepare_draft_from_pending_target(
       << "failed to wait speculative metadata ready event";
   draft_input.runtime.metadata_ready_event.reset();
 
+  const bool is_glm_loop = context_.get_model_args().model_type() == "glm_loop";
   const auto set_combined_draft = [&](DecodeDeviceTensors tensors) {
     // Both producers emit repair/current lengths. Loop's Python graph runner
     // takes one final length per request and expands causal lanes on device.
-    if (context_.get_model_args().model_type() == "glm_loop") {
+    if (is_glm_loop) {
       tensors.kv_seq_lens_ =
           tensors.kv_seq_lens_.view({batch_size, 2}).select(1, 1).contiguous();
     }
@@ -1389,7 +1390,9 @@ void MTPWorkerImpl::prepare_draft_from_pending_target(
   };
 
 #if defined(USE_NPU)
-  if (use_block_tables) {
+  // Use the Torch path below for Loop. Fused first-draft preparation has
+  // produced invalid KV lengths before LightningIndexer graph replay.
+  if (use_block_tables && !is_glm_loop) {
     auto output = kernel::npu::try_mtp_prepare_next_draft(
         verifier.tokens_,
         verifier.hidden_,
