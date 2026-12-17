@@ -30,7 +30,7 @@ _MIN_LOCAL_NORM_ELEMENTS = 64 * 1024
 
 
 class WanVAEParallel:
-    """Split the decoder along height after its last global attention."""
+    """Shard spatial convolutions along height around Wan's global attention."""
 
     def __init__(self, rank: int, size: int, gather: Callable[[torch.Tensor], torch.Tensor]) -> None:
         self.rank = rank
@@ -45,8 +45,10 @@ class WanVAEParallel:
         self._start = self.rank * rows + min(self.rank, self._remainder)
         self._rows = rows + int(self.rank < self._remainder)
 
-    def split(self, _module: torch.nn.Module, _inputs: tuple[torch.Tensor, ...], x: torch.Tensor) -> torch.Tensor:
-        return x.narrow(-2, self._start, self._rows).contiguous()
+    def split(self, x: torch.Tensor) -> torch.Tensor:
+        # Align input stripes with latent rows through every stride-2 downsample.
+        scale = x.size(-2) // self._height
+        return x.narrow(-2, self._start * scale, self._rows * scale)
 
     def pad_to_full_height(self, x: torch.Tensor) -> tuple[torch.Tensor, slice]:
         # Norm and 1x1x1 projection do not mix rows. Restore their original
@@ -63,6 +65,15 @@ class WanVAEParallel:
         top = rows[self.rank - 1, 1] if self.rank else torch.zeros_like(rows[0, 0])
         bottom = rows[self.rank + 1, 0] if self.rank + 1 < self.size else torch.zeros_like(rows[0, 0])
         return torch.cat((top, x, bottom), dim=-2)
+
+    def fill_downsample_halo(
+        self, _module: torch.nn.Module, _inputs: tuple[torch.Tensor, ...], x: torch.Tensor
+    ) -> None:
+        # Wan pads only the right and bottom edges before stride-2 convolutions.
+        # Replace the bottom padding at interior boundaries with the next stripe's first row.
+        rows = self._gather(x[..., :1, :].contiguous())
+        if self.rank + 1 < self.size:
+            x[..., -1:, :].copy_(rows[self.rank + 1])
 
     def merge(self, x: torch.Tensor) -> torch.Tensor:
         # Ranks without an extra latent row need padding for the final
@@ -158,7 +169,19 @@ class WanVAE(AutoencoderKLWan):
         if self.config.patch_size is not None:
             x = patchify(x, patch_size=self.config.patch_size)
         if self.use_tiling and (width > self.tile_sample_min_width or height > self.tile_sample_min_height):
+            if self.parallel is not None:
+                raise ValueError("Wan spatial encoding cannot be combined with Diffusers VAE tiling")
             return self.tiled_encode(x)
+
+        if self.parallel is not None:
+            latent_height, remainder = divmod(height, self.spatial_compression_ratio)
+            if remainder:
+                raise ValueError(
+                    f"Wan spatial encoding requires input height {height} to be divisible by "
+                    f"the spatial compression ratio {self.spatial_compression_ratio}"
+                )
+            self.parallel.set_height(latent_height)
+            x = self.parallel.split(x)
 
         chunks = []
         for index in range(1 + (frames - 1) // 4):
@@ -212,14 +235,19 @@ def load_vae(
         model = WanVAE.from_config(config)
         model.parallel = parallel
         if parallel is not None:
-            model.decoder.mid_block.register_forward_hook(parallel.split)
+            if model.config.attn_scales:
+                raise ValueError("Wan spatial parallelism requires global attention only in the middle blocks")
+            model.encoder.mid_block.register_forward_pre_hook(lambda _, args: (parallel.merge(args[0]), *args[1:]))
+            model.decoder.mid_block.register_forward_hook(lambda _module, _inputs, x: parallel.split(x).contiguous())
         for name, layer in model.named_modules():
-            spatial = (
-                parallel if name.startswith(("decoder.up_blocks.", "decoder.norm_out", "decoder.conv_out")) else None
-            )
+            encoder = name.startswith(("encoder.conv_in", "encoder.down_blocks."))
+            decoder = name.startswith(("decoder.up_blocks.", "decoder.norm_out", "decoder.conv_out"))
+            spatial = parallel if encoder or decoder else None
             if isinstance(layer, WanCausalConv3d):
                 model.set_submodule(name, _WanCausalConv3d(layer, spatial))
-            elif spatial and isinstance(layer, torch.nn.Conv2d):
+            elif parallel and encoder and isinstance(layer, torch.nn.ZeroPad2d):
+                layer.register_forward_hook(parallel.fill_downsample_halo)
+            elif parallel and decoder and isinstance(layer, torch.nn.Conv2d):
                 model.set_submodule(name, _WanUpsampleConv2d(layer, spatial))
             elif isinstance(layer, WanRMS_norm):
                 model.set_submodule(name, _WanRMSNorm(layer, spatial))

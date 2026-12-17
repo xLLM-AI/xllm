@@ -45,15 +45,29 @@ and FFN weights; SP shards video tokens. `TP * SP` must divide the 40
 attention heads, and TP must divide the FFN width. Set CFG, DP, and text
 encoder TP to 1.
 
-### Spatially parallel VAE decoding
+### Spatially parallel VAE encoding and decoding
 
-By default, the driver decodes the video with `--vae_size=1`. Set
-`--vae_size=4` in the example above to decode on all four devices. The VAE
-group reuses the existing devices and its size must divide the world size.
-Each rank still encodes the full image in FP32. After global attention, the
-decoder splits the image along the height axis and exchanges neighboring rows
-before spatial convolutions. The driver returns the assembled video. The
-latent height does not need to be divisible by the group size.
+In the Python pipeline, `--vae_size=1` (default) encodes the full input on
+each rank and decodes on the driver. Set `--vae_size=4` in the four-device
+example above to split FP32 encoding and decoding along the height axis.
+Send one complete image in `input.media_sources` as described under
+[Request contract](#request-contract). The server preprocesses and splits it.
+
+The VAE group size must divide the world size and cannot exceed the latent
+height (`height / 8`). The latent height may be unevenly divided across
+ranks. Spatial parallelism requires `attn_scales=[]` in `vae/config.json`
+and is incompatible with Diffusers VAE tiling.
+
+For 720P on Ascend, you can use `--tp_size=1 --sp_size=4 --cfg_size=1 --vae_size=4`.
+To reduce HCCL buffer usage and allocator fragmentation across requests,
+replace the `HCCL_BUFFSIZE` export above with these two lines before starting
+the server. Memory requirements also depend on the frame count, attention
+backend, and Cache-DiT settings.
+
+```bash
+export HCCL_BUFFSIZE=64
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+```
 
 ## Laser Attention
 

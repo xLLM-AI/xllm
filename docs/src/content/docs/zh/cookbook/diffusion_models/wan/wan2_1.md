@@ -42,12 +42,26 @@ xllm serve \
 40 个注意力头，TP 必须整除 FFN 宽度。
 CFG、DP 和文本编码器 TP 均设为 1。
 
-### VAE 空间并行解码
+### VAE 空间并行编解码
 
-默认使用 `--vae_size=1`，由主卡解码。将上例中的参数改成 `--vae_size=4`
-即可让四张卡共同解码。VAE 组复用现有设备，组大小须整除总卡数。
-VAE 编码仍在各卡上以 FP32 处理完整图像。解码器完成全图注意力后按高度分片，
-卷积前交换相邻边界行，最后由主卡输出视频。latent 高度无需被组大小整除。
+Python 组图默认使用 `--vae_size=1`，各卡分别编码完整的输入图像，由主卡解码视频。
+将上方四卡示例中的参数改为 `--vae_size=4`，即可沿高度方向分片，在四张卡上
+并行执行 FP32 编码和解码。请按[请求约定](#请求约定)在 `input.media_sources`
+中传入一张完整图像，服务端会完成预处理和分片。
+
+VAE 组大小必须整除总卡数，且不能超过潜空间高度（`height / 8`）。各卡分到的
+行数可以不同。启用空间并行时，`vae/config.json` 中的 `attn_scales` 必须为
+空列表 `[]`，且不能同时启用 Diffusers 的 VAE tiling。
+
+在 Ascend 上生成 720P 视频时，可使用 `--tp_size=1 --sp_size=4 --cfg_size=1 --vae_size=4`。
+为减少 HCCL 缓冲区占用和多次请求产生的显存碎片，可在启动服务前将上例中的
+`export HCCL_BUFFSIZE=256` 替换为以下两行。实际显存需求还取决于视频帧数、
+注意力后端和 Cache-DiT 配置。
+
+```bash
+export HCCL_BUFFSIZE=64
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+```
 
 ## Laser Attention
 
