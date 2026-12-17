@@ -18,7 +18,7 @@ limitations under the License.
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <memory>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -28,14 +28,14 @@ limitations under the License.
 #include "worker.pb.h"
 
 namespace xllm {
-struct DiTRequestControl;
 
 class CollectiveService final : public proto::Collective {
  public:
   explicit CollectiveService(int32_t total_num);
   ~CollectiveService() override = default;
 
-  uint64_t track_forward(const std::shared_ptr<DiTRequestControl>& control);
+  using CheckpointHandler = std::function<bool(int32_t)>;
+  uint64_t track_forward(CheckpointHandler handler);
   void Checkpoint(google::protobuf::RpcController*,
                   const proto::DiTCheckpoint* request,
                   proto::DiTDecision* response,
@@ -59,7 +59,7 @@ class CollectiveService final : public proto::Collective {
   int32_t total_num_ = 0;
   std::mutex mutex_;
   uint64_t forward_id_ = 0;
-  std::weak_ptr<DiTRequestControl> active_;
+  CheckpointHandler checkpoint_;
   std::condition_variable registration_cv_;
   std::unordered_map<int32_t, std::string> addrs_map_;
   std::unordered_map<int32_t, std::string> ipc_namespaces_;

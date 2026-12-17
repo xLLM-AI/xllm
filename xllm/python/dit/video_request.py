@@ -20,9 +20,12 @@ from __future__ import annotations
 import base64
 import json
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+if TYPE_CHECKING:
+    import torch
 
 
 class Media(BaseModel):
@@ -106,55 +109,6 @@ class VideoRequest(BaseModel):
                 raise ValueError("Ref2VA accepts up to 9 images, 3 videos, 3 audio clips and 12 references total")
         return self
 
-    def generation_payload(self, embedding: bytes, tags: list[int]) -> tuple[str, bytes]:
-        tensor: dict[str, Any] = {
-            "name": "prompt_embed",
-            "datatype": "BF16",
-            "shape": [len(tags), 5120],
-            "parameters": {
-                "is_binary": {"bool_param": True},
-                "offset": {"int64_param": 0},
-                "len": {"int64_param": len(embedding)},
-                "prompt_token_tags": {"int64_tensor_param": tags},
-            },
-        }
-        offset = len(embedding)
-        sources = []
-        for item in self.media_sources:
-            binary = {"offset": offset, "length": len(item.data)}
-            source = {"type": "binary", "modality": item.modality, "binary": binary}
-            if item.name:
-                source["name"] = item.name
-            sources.append(source)
-            if item.use_audio:
-                # FFmpeg demuxes the same attachment once per selected stream.
-                sources.append(
-                    {"type": "binary", "name": "prompt_audio_in_video", "modality": "audio", "binary": binary}
-                )
-            offset += len(item.data)
-        parameters: dict[str, Any] = {
-            "size": self.size.replace("x", "*"),
-            "fps": 24,
-            "sampling_rate": 32000,
-            "num_inference_steps": self.num_inference_steps,
-            "seed": self.seed,
-            "output_type": "binary",
-        }
-        if self.seconds is not None:
-            parameters["seconds"] = self.seconds
-        else:
-            parameters["num_frames"] = self.frames
-        if self.enable_cache_dit is not None:
-            parameters["enable_cache_dit"] = self.enable_cache_dit
-        if self.cache_dit_params:
-            parameters["cache_dit_params"] = self.cache_dit_params.model_dump(exclude_none=True, by_alias=True)
-        request = {
-            "model": self.model,
-            "input": {"prompt": self.prompt, "prompt_embed": tensor, "media_sources": sources},
-            "parameters": parameters,
-        }
-        return json.dumps(request, ensure_ascii=False), b"".join([embedding, *(m.data for m in self.media_sources)])
-
 
 class VideoPromptEncoder:
     def __init__(self, path: str, model: str, device: str, task: str, max_area: int) -> None:
@@ -193,6 +147,5 @@ class VideoPromptEncoder:
         spec.model = self._model
         return spec
 
-    def encode(self, spec: VideoRequest) -> tuple[str, bytes]:
-        embedding, tags = self._encoder.encode(spec.prompt, spec.task, spec.media_sources, *spec.dimensions, spec.frames)
-        return spec.generation_payload(embedding, tags)
+    def encode(self, spec: VideoRequest) -> tuple[torch.Tensor, list[int]]:
+        return self._encoder.encode(spec.prompt, spec.task, spec.media_sources, *spec.dimensions, spec.frames)

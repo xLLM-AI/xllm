@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <torch/types.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -45,7 +46,16 @@ enum class DiTRequestKind : int8_t {
   kVideo = 2,
 };
 
-struct DiTRequestControl {
+class DiTRequestControl final {
+ public:
+  bool checkpoint(int32_t percent) {
+    // Late checkpoints must not undo progress or successful MP4 delivery.
+    int32_t previous = progress.load();
+    const int32_t next = std::min(percent, 99);
+    while (previous < next && !progress.compare_exchange_weak(previous, next)) {
+    }
+    return cancelled.load();
+  }
   std::atomic<bool> cancelled{false};
   std::atomic<int32_t> progress{0};
 };
