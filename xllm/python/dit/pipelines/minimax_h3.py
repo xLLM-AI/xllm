@@ -36,7 +36,6 @@ from xllm.python.dit.models.transformers.minimax_h3 import (
     fill_audio_rope_positions,
     video_rope_time_positions,
 )
-from xllm.python.dit.models.transformers.minimax_h3_weights import minimax_h3_w8a8_tensor_names
 from xllm.python.dit.models.vaes.minimax_h3_vae import (
     TileParallel,
     encode_reference_media,
@@ -44,7 +43,7 @@ from xllm.python.dit.models.vaes.minimax_h3_vae import (
     load_audio_geometry,
     load_video_decoder,
 )
-from xllm.python.dit.parallel import AsyncExchange, SequenceParallel, StateDictShard, TensorParallel
+from xllm.python.dit.parallel import AsyncExchange, SequenceParallel, StateDictShard, TensorParallel, w8a8_tensor_names
 
 if TYPE_CHECKING:
     from xllm_kernel.ops.attention.rainfusion.backend import MinimaxH3RainfusionRequest
@@ -286,7 +285,7 @@ class MiniMaxH3Pipeline:
         self._task_type = task_type
         self._transformer_component = "transformer_ref" if task_type == "ref2va" else "transformer"
         quant_method, descriptions = (component_quantization or {}).get(self._transformer_component, ("", {}))
-        self._serialized_w8a8_tensors = minimax_h3_w8a8_tensor_names(quant_method, descriptions)
+        self._serialized_w8a8_tensors = w8a8_tensor_names(quant_method, descriptions, "MiniMax-H3")
         if w8a8_enabled and self._serialized_w8a8_tensors:
             raise ValueError("Disable dit_online_quantization when loading a serialized MiniMax-H3 W8A8 checkpoint")
         self._prepare_keyframe_image = prepare_keyframe_image

@@ -38,12 +38,18 @@ WAN_LAYER_NORM_MODULATION_OPERATION, WAN_GATED_RESIDUAL_OPERATION = (
                 module="xllm_kernel.ops.normalization.triton",
                 platform=PlatformEnum.NPU,
                 requires=("torch_npu", "triton"),
-                implementations=(f"npu.triton.{contract.operation}",),
+                implementations=implementations,
             ),
         ),
         include_by_default=False,
     )
-    for contract in (WAN_LAYER_NORM_MODULATION_CONTRACT, WAN_GATED_RESIDUAL_CONTRACT)
+    for contract, implementations in (
+        (
+            WAN_LAYER_NORM_MODULATION_CONTRACT,
+            ("npu.triton.wan_layer_norm_modulation", "npu.triton.wan_fused_layer_norm"),
+        ),
+        (WAN_GATED_RESIDUAL_CONTRACT, ("npu.triton.wan_gated_residual",)),
+    )
 )
 
 L2_NORM_OPERATION = Operation(

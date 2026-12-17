@@ -123,7 +123,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
     rainfusion["start_step"] = config.dit_sparse_attention_sparse_start_step();
     pipeline_args["rainfusion"] = std::move(rainfusion);
   }
-  if (minimax_h3) {
+  if (minimax_h3 || wan_i2v) {
     py::dict quantization;
     for (const char* component : {"transformer", "transformer_ref"}) {
       if (!context.has_component(component)) {
@@ -137,6 +137,8 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
     }
     pipeline_args["component_quantization"] = std::move(quantization);
     pipeline_args["w8a8_enabled"] = config.w8a8_dynamic_enabled();
+  }
+  if (minimax_h3) {
     pipeline_args["video_vae_fp16"] = config.dit_minimax_h3_video_vae_fp16();
   }
 #endif

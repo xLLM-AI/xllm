@@ -6,6 +6,7 @@ from collections.abc import Callable
 from functools import partial
 from importlib.util import find_spec
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -13,7 +14,7 @@ from diffusers.models.transformers.transformer_wan import WanAttention
 from torch.nn import functional as F
 
 from xllm.python.dit.models.transformers.wan_i2v import _attention, _WanAttentionProcessor
-from xllm.python.dit.parallel import ParallelRMSNorm, SequenceParallel, TensorParallel
+from xllm.python.dit.parallel import ParallelRMSNorm, SequenceParallel, TensorParallel, W8A8ParallelLinear
 
 pytestmark = pytest.mark.skipif(os.environ.get("XLLM_TEST_NPU") != "1", reason="requires an idle NPU")
 
@@ -189,26 +190,39 @@ def test_processor_fused_rotary_matches_fp32_path() -> None:
 
 
 @pytest.mark.parametrize("with_rotary", [False, True])
-def test_sp_overlap_matches_synchronous_wan_attention(with_rotary: bool) -> None:
+@pytest.mark.parametrize("projections", [(), ("to_q", "to_k"), ("to_q", "to_k", "to_v")])
+def test_sp_overlap_matches_synchronous_wan_attention(with_rotary: bool, projections: tuple[str, ...]) -> None:
+    from xllm.python.kernels_npu import quantization
+
     torch.manual_seed(42)
     attn = WanAttention(dim=256, heads=2, dim_head=128, added_kv_proj_dim=256).to(device="npu:0", dtype=torch.bfloat16)
+    tp = TensorParallel(0, 1, _identity, _identity)
+    for name in projections:
+        base = getattr(attn, name)
+        layer = W8A8ParallelLinear(base, tp, use_transposed_weight=True)
+        layer.weight = torch.nn.Parameter(layer.prepare_weight(base.weight.detach()), requires_grad=False)
+        layer.bias = base.bias
+        setattr(attn, name, layer)
+    shared = len(projections) == 3
     states = torch.randn(1, 20, 256, dtype=torch.bfloat16, device="npu:0")
     context = torch.randn(1, 769, 256, dtype=torch.bfloat16, device="npu:0")
     angles = torch.randn(1, 20, 1, 64, device="npu:0").repeat_interleave(2, dim=-1)
     rotary = (angles.cos(), angles.sin()) if with_rotary else None
     pending = False
     completed = 0
+    exchanges: list[bool] = []
 
     def exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
+        assert not pending, "Only one SP send buffer may be in flight"
+        exchanges.append(scatter_heads)
         # Exercise both SP layouts locally, including padding on the gathered sequence.
         scatter, gather = (2, 1) if scatter_heads else (1, 2)
         return torch.cat(tensor.chunk(2, dim=scatter), dim=gather)
 
     def async_exchange(tensor: torch.Tensor, scatter_heads: bool) -> Callable[[], torch.Tensor]:
         nonlocal pending
-        assert not pending, "Only one SP send buffer may be in flight"
-        pending = True
         result = exchange(tensor, scatter_heads)
+        pending = True
 
         def wait() -> torch.Tensor:
             nonlocal pending, completed
@@ -218,18 +232,27 @@ def test_sp_overlap_matches_synchronous_wan_attention(with_rotary: bool) -> None
 
         return wait
 
-    reference = _WanAttentionProcessor(SequenceParallel(0, 2, _identity, exchange))
-    overlap = _WanAttentionProcessor(SequenceParallel(0, 2, _identity, exchange, async_exchange))
+    reference = _WanAttentionProcessor(SequenceParallel(0, 2, _identity, exchange), quantized_qkv=shared)
+    overlap = _WanAttentionProcessor(SequenceParallel(0, 2, _identity, exchange, async_exchange), quantized_qkv=shared)
     reference.live_rows = overlap.live_rows = 39
+
+    def run(processor: _WanAttentionProcessor) -> tuple[torch.Tensor, torch.Tensor]:
+        attn.set_processor(processor)
+        with patch.object(quantization, "dynamic_quant", wraps=quantization.dynamic_quant) as quant:
+            output = attn(states, rotary_emb=rotary)
+            assert quant.call_count == (1 if shared else len(projections))
+            assert exchanges == [True, True, True, False] and not pending
+            exchanges.clear()
+            quant.reset_mock()
+            cross = attn(states, context)
+            assert quant.call_count == len(projections)
+            assert not exchanges
+        return output, cross
+
     with torch.no_grad():
-        attn.set_processor(reference)
-        expected = attn(states, rotary_emb=rotary)
-        expected_cross = attn(states, context)
-        attn.set_processor(overlap)
-        torch.testing.assert_close(attn(states, rotary_emb=rotary), expected, atol=0, rtol=0)
-        assert completed == 2 and not pending
-        torch.testing.assert_close(attn(states, context), expected_cross, atol=0, rtol=0)
-        assert completed == 2 and not pending
+        expected = run(reference)
+        torch.testing.assert_close(run(overlap), expected, atol=0, rtol=0)
+        assert completed == 2
 
 
 def test_processor_uses_laser_only_for_self_attention(

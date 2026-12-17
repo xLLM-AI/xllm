@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -102,6 +102,34 @@ class ParallelLinear(nn.Module):
         return self._group.gather(result) if self._gather else result
 
 
+def w8a8_tensor_names(quant_method: str, descriptions: Mapping[str, str], model: str) -> frozenset[str]:
+    if quant_method and quant_method != "ascend_int8":
+        raise ValueError(f"Unsupported {model} checkpoint quantization: {quant_method}")
+    weights: set[str] = set()
+    companions: set[str] = set()
+    for name, description in descriptions.items():
+        method = description.lower()
+        if method == "float":
+            continue
+        if method != "w8a8_dynamic":
+            raise ValueError(f"Unsupported {model} quantization for {name}: {description}")
+        if name.endswith(".weight"):
+            weights.add(name)
+        elif name.endswith((".weight_scale", ".weight_offset")):
+            companions.add(name)
+        else:
+            raise ValueError(f"Unsupported {model} W8A8 tensor: {name}")
+    if quant_method and not weights:
+        raise ValueError(f"No W8A8_DYNAMIC weights declared for {model} transformer")
+    for name in sorted(companions):
+        weight, _, _ = name.rpartition("_")
+        if weight not in weights:
+            raise ValueError(f"{model} W8A8 tensor {name} requires a W8A8_DYNAMIC declaration for {weight}")
+    # A declared offset is required on disk even if its tensor dtype is floating point.
+    offsets = {f"{name}_offset" for name in weights if f"{name}_offset" in descriptions}
+    return frozenset(weights | offsets)
+
+
 class W8A8ParallelLinear(ParallelLinear):
     """Ascend linear with per-channel weights and dynamic per-token activations."""
 
@@ -117,9 +145,11 @@ class W8A8ParallelLinear(ParallelLinear):
         packed: bool = False,
         serialized: bool = False,
         requires_weight_offset: bool = False,
+        use_transposed_weight: bool = False,
     ) -> None:
         super().__init__(base, group, row=row, gather=gather, packed=packed)
         self.serialized = serialized
+        self._use_transposed_weight = use_transposed_weight
         self.requires_weight_offset = requires_weight_offset
         self._checkpoint_shape = base.weight.shape
         if serialized:
@@ -155,13 +185,21 @@ class W8A8ParallelLinear(ParallelLinear):
 
             weight, scale = dynamic_quant(weight)
             self.register_buffer("weight_scale", scale, persistent=False)
-        return prepare_quant_weight(weight)
+        # Keep the contiguous [out, in] shard for kernels that consume a transposed ND view.
+        return weight.t() if self._use_transposed_weight else prepare_quant_weight(weight)
 
     def _project_local(self, hidden_states: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
-        from xllm.python.kernels_npu.quantization import dynamic_quant, quant_matmul
+        from xllm.python.kernels_npu.quantization import dynamic_quant
 
         shape = hidden_states.shape
         quantized, scale = dynamic_quant(hidden_states.reshape(-1, shape[-1]).contiguous())
+        return self.project_quantized(quantized, scale, hidden_states.dtype, bias).reshape(*shape[:-1], -1)
+
+    def project_quantized(
+        self, quantized: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype, bias: torch.Tensor | None
+    ) -> torch.Tensor:
+        from xllm.python.kernels_npu.quantization import quant_matmul
+
         result = quant_matmul(
             quantized,
             self.weight,
@@ -170,8 +208,8 @@ class W8A8ParallelLinear(ParallelLinear):
             offset=None,
             pertoken_scale=scale,
             bias=None,
-            output_dtype=hidden_states.dtype,
-        ).reshape(*shape[:-1], -1)
+            output_dtype=dtype,
+        )
         return result if bias is None else result + bias
 
 

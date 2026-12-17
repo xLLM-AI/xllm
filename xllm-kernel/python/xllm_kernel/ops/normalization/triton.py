@@ -31,11 +31,16 @@ if current_platform.is_npu():
     )
     from xllm_kernel.ops.normalization._triton.indexed_adaln import minimax_h3_residual_mean_square, round_to_bf16
     from xllm_kernel.ops.normalization._triton.wan_gated_residual import wan_gated_residual
-    from xllm_kernel.ops.normalization._triton.wan_layer_norm_modulation import wan_layer_norm_modulation
+    from xllm_kernel.ops.normalization._triton.wan_layer_norm_modulation import (
+        wan_fused_layer_norm,
+        wan_layer_norm_modulation,
+    )
     from xllm_kernel.ops.normalization._triton.wan_rms_norm import supports_wan_rms_norm_5120, wan_rms_norm_5120
 
     register_kernel(
         name="npu.triton.wan_layer_norm_modulation",
+        # Keep CANN reduction rounding unless the fused variant is explicitly selected.
+        priority=1,
         platform=PlatformEnum.NPU,
         execution_modes=("eager",),
         input_domain="BF16 NPU BSH, CANN FP32 non-affine LayerNorm, FP32 B1H scale/shift; unit last strides.",
@@ -44,6 +49,17 @@ if current_platform.is_npu():
         binding="python",
         contract=WAN_LAYER_NORM_MODULATION_CONTRACT,
     )(wan_layer_norm_modulation)
+
+    register_kernel(
+        name="npu.triton.wan_fused_layer_norm",
+        platform=PlatformEnum.NPU,
+        execution_modes=("eager",),
+        input_domain="Wan BF16 NPU BSH, FP32 B1H modulation or FP32 H affine parameters.",
+        solution="triton",
+        variant="fused",
+        binding="python",
+        contract=WAN_LAYER_NORM_MODULATION_CONTRACT,
+    )(wan_fused_layer_norm)
 
     register_kernel(
         name="npu.triton.wan_gated_residual",

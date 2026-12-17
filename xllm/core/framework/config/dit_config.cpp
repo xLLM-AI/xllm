@@ -56,7 +56,7 @@ DEFINE_string(dit_online_quantization,
               "none",
               "Online quantization for DiT weights: none or w8a8_dynamic. "
               "w8a8_dynamic loads a floating-point checkpoint for Python "
-              "MiniMax-H3 on Ascend NPU.");
+              "MiniMax-H3 or Wan2.1 I2V on Ascend NPU.");
 
 DEFINE_bool(dit_minimax_h3_rainfusion_enabled,
             false,
