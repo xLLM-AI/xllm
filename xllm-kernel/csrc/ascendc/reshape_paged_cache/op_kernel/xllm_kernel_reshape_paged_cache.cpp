@@ -41,8 +41,27 @@ __aicore__ inline void store(Bytes dst,
     const uint32_t page_pitch = (page_size + 15) / 16 * 16;
     const uint64_t offset =
         (uint64_t{page} * width + column) * page_pitch + row * 32;
-    DataCopyExtParams params{
-        static_cast<uint16_t>(bytes / 32), 32, 0, (page_pitch - 1) * 32, 0};
+    const uint16_t planes = static_cast<uint16_t>(bytes / 32);
+    if (rows > 1) {
+      // Transpose 32-byte feature groups only for consecutive slots.
+      auto input = src.ReinterpretCast<uint16_t>();
+      auto output = src[kCacheTileBytes / 2].ReinterpretCast<uint16_t>();
+      const CopyRepeatParams transpose{
+          static_cast<uint16_t>(rows), 1, 1, planes};
+      SetFlag<HardEvent::MTE2_V>(0);
+      WaitFlag<HardEvent::MTE2_V>(0);
+      for (uint32_t i = 0; i < planes; i += 8) {
+        Copy(output[i * rows * 16],
+             input[i * 16],
+             min(8u, planes - i) * 16,
+             static_cast<uint8_t>(rows),
+             transpose);
+      }
+      SetFlag<HardEvent::V_MTE3>(0);
+      WaitFlag<HardEvent::V_MTE3>(0);
+      src = src[kCacheTileBytes / 2];
+    }
+    DataCopyExtParams params{planes, rows * 32, 0, (page_pitch - rows) * 32, 0};
     DataCopyPad(dst[offset], src, params);
   } else {
     const uint64_t offset = uint64_t{slot} * width + column;
@@ -169,15 +188,15 @@ class CacheWriter final {
         ++i;
         continue;
       }
+      uint32_t limit = min(rows - i, d_.capacity - static_cast<uint32_t>(slot));
+      if constexpr (Nz) {
+        // A run cannot span two physical pages in NZ layout.
+        limit = min(limit, d_.page_size - slot % d_.page_size);
+      }
       uint32_t count = 1;
-      if constexpr (!Nz) {
-        // Prefill usually writes consecutive slots within a page.
-        while (i + count < rows &&
-               static_cast<uint32_t>(slot) + count < d_.capacity &&
-               static_cast<uint32_t>(map_.GetValue(i + count)) ==
-                   static_cast<uint32_t>(slot) + count) {
-          ++count;
-        }
+      while (count < limit && static_cast<uint32_t>(map_.GetValue(i + count)) ==
+                                  static_cast<uint32_t>(slot) + count) {
+        ++count;
       }
       if (k) {
         store<Nz>(key_cache_,

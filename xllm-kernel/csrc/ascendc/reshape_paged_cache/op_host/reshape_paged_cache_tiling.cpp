@@ -56,7 +56,12 @@ ge::graphStatus tile(gert::TilingContext* ctx) {
   data.key_stride = key_stride;
   data.value_stride = value_stride;
   const int64_t pitch = (std::max(key_bytes, value_bytes) + 31) / 32 * 32;
-  data.tile_rows = std::max<int64_t>(1, kCacheTileBytes / pitch);
+  // Each NZ bank reserves half its space for the transposed tile.
+  const int64_t tile_bytes = nz ? kCacheTileBytes / 2 : kCacheTileBytes;
+  data.tile_rows = std::max<int64_t>(1, tile_bytes / pitch);
+  if (nz) {
+    data.tile_rows = std::min<uint32_t>(data.tile_rows, UINT8_MAX);
+  }
 
   // Balance per-core startup against bytes per core. NZ scatters one
   // 32-byte group at a time, so it benefits from more parallel writers.
