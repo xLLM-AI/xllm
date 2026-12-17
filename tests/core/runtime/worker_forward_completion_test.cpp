@@ -307,7 +307,8 @@ TEST(DFlashInputPaddingTest,
         ModelContext(parallel_args,
                      args,
                      QuantArgs{},
-                     torch::TensorOptions().device(device)));
+                     torch::TensorOptions().device(device),
+                     options.num_speculative_tokens()));
     for (const bool is_decode : {false, true}) {
       SCOPED_TRACE(is_decode ? "decode" : "prefill");
       ForwardInput input(is_multimodal);

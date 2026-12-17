@@ -196,13 +196,6 @@ bool DSparkWorkerImpl::commit_verified_slots(const ForwardInput& input,
   return true;
 }
 
-torch::Tensor DSparkWorkerImpl::build_draft_logits_indices(
-    int32_t num_reqs) const {
-  const int64_t num_logits =
-      static_cast<int64_t>(num_reqs) * options_.num_speculative_tokens();
-  return arange_indices(num_logits, device_);
-}
-
 std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::run_decode_draft(
     const ForwardInput& input,
     ForwardInput& validate_input,

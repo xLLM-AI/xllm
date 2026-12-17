@@ -142,7 +142,7 @@ def _draft_config() -> dict:
 def test_incoai_qwen38_dflash2_geometry() -> None:
     config = _draft_config()
     config.update(
-        num_decode_tokens_per_req=8,
+        num_speculative_tokens=7,
         sliding_window=2048,
         dflash_config={
             "conv_group_size": 16,

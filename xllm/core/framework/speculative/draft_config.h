@@ -24,8 +24,10 @@ limitations under the License.
 
 namespace xllm {
 
-ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
-                                                std::string_view model_impl);
+ModelArgsAdapter build_draft_model_args_adapter(
+    std::string_view algorithm,
+    std::string_view model_impl,
+    const ModelArgs* target_args = nullptr);
 
 void apply_block_diffusion_target_config(ModelArgs& args,
                                          const std::string& draft_model_path);
