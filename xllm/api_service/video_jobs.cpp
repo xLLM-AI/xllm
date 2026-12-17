@@ -56,6 +56,35 @@ double milliseconds(Clock::time_point start) {
 
 class Job final {
  public:
+  std::vector<std::shared_ptr<DiTRequestControl>> controls;
+  bool cancelled() const { return controls.front()->cancelled.load(); }
+  Json snapshot() const {
+    Json result = metadata;
+    int32_t total = 0;
+    for (const auto& control : controls) {
+      total += control->progress.load();
+    }
+    result["progress"] = total / controls.size();
+    if (pending && !cancelled() && !prompt) {
+      using Stage = DiTRequestControl::Stage;
+      Stage stage = Stage::PREPROCESSING;
+      for (size_t i = 0; i < controls.size(); ++i) {
+        const auto& outputs = metadata.at("outputs");
+        if (i >= outputs.size() || outputs[i].is_null()) {
+          stage = std::max(stage, controls[i]->stage.load());
+        }
+      }
+      static constexpr const char* names[] = {"preprocessing",
+                                              "queued",
+                                              "encoding",
+                                              "generating",
+                                              "decoding",
+                                              "output"};
+      result["stage"] = names[static_cast<size_t>(stage)];
+      result["status"] = stage == Stage::QUEUED ? "queued" : "in_progress";
+    }
+    return result;
+  }
   Clock::time_point received = Clock::now();
   Clock::time_point queued;
   Clock::time_point submitted;
@@ -133,7 +162,9 @@ class JobStore final {
     auto& candidate = meta["outputs"][index];
     candidate = {{"index", index}, {"elapsed_ms", milliseconds(job->received)}};
     std::string failure;
-    if (output.status && !output.status->ok()) {
+    if (job->cancelled()) {
+      candidate["status"] = "cancelled";
+    } else if (output.status && !output.status->ok()) {
       failure = output.status->message();
     } else if (output.outputs.size() != 1 ||
                output.outputs.front().video.empty()) {
@@ -144,6 +175,7 @@ class JobStore final {
       auto& result = output.outputs.front();
       bytes += result.video.size();
       job->videos[index] = std::move(result.video);
+      job->controls[index]->progress.store(100);
       candidate.update({{"status", "completed"},
                         {"generation_ms", output.generation_ms},
                         {"output_ms", output.output_ms},
@@ -166,13 +198,10 @@ class JobStore final {
       reserve_input(*job, 0);
       job->finished = Clock::now();
       meta["end_to_end_ms"] = milliseconds(job->received);
-      meta["status"] = meta["error"].is_null() ? "completed" : "failed";
+      meta["status"] = job->cancelled()          ? "cancelled"
+                       : meta["error"].is_null() ? "completed"
+                                                 : "failed";
     }
-    meta["progress"] =
-        100 *
-        std::ranges::count_if(
-            job->videos, [](const auto& video) { return !video.empty(); }) /
-        job->videos.size();
     changed.notify_all();
   }
 
@@ -257,6 +286,10 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
         }
         job->pending = spec->count;
         job->videos.resize(job->pending);
+        job->controls.reserve(job->pending);
+        for (int32_t i = 0; i < job->pending; ++i) {
+          job->controls.emplace_back(std::make_shared<DiTRequestControl>());
+        }
         job->metadata = {{"id", job->id},
                          {"object", "video"},
                          {"created_at", std::time(nullptr)},
@@ -304,7 +337,11 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
       rollback.dismiss();
       reply(ctrl, job->metadata);
     }
-    encoding.schedule([this, job] { submit(job); });
+    encoding.schedule([this, weak = std::weak_ptr(job)] {
+      if (auto pending = weak.lock()) {
+        submit(pending);
+      }
+    });
   }
 
   // Called with the store locked, before ownership passes to DiTMaster.
@@ -312,8 +349,10 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
     for (int32_t i = 0; i < job.pending; ++i) {
       master->get_rate_limiter()->decrease_one_request();
     }
-    job.metadata["error"] = {{"message", status.message()}};
-    job.metadata["status"] = "failed";
+    if (!job.cancelled()) {
+      job.metadata["error"] = {{"message", status.message()}};
+    }
+    job.metadata["status"] = job.cancelled() ? "cancelled" : "failed";
     store->reserve_input(job, 0);
     job.pending = 0;
     job.finished = Clock::now();
@@ -326,6 +365,9 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
     {
       std::lock_guard lock(store->mutex);
       spec = std::move(job->prompt);
+      if (!spec) {
+        return;
+      }
       if (store->stopping) {
         return finish_unsubmitted(
             *job, {StatusCode::CANCELLED, "Video service stopping"});
@@ -337,14 +379,19 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
     DiTRequestParams prepared;
     // Media decoders run concurrently while the original upload is still held.
     bool exhausted = false;
-    const auto status = processor.prepare(*spec, prepared, [&](size_t bytes) {
-      std::lock_guard lock(store->mutex);
-      if (exhausted || !store->reserve_input(*job, job->input_bytes + bytes)) {
-        exhausted = true;
-        return false;
-      }
-      return true;
-    });
+    const auto status = processor.prepare(
+        *spec, prepared, *job->controls.front(), [&](size_t bytes) {
+          std::lock_guard lock(store->mutex);
+          if (job->cancelled()) {
+            return false;
+          }
+          if (exhausted ||
+              !store->reserve_input(*job, job->input_bytes + bytes)) {
+            exhausted = true;
+            return false;
+          }
+          return true;
+        });
     {
       std::lock_guard lock(store->mutex);
       job->metadata["conditioning_ms"] = milliseconds(start);
@@ -353,7 +400,7 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
             *job,
             {StatusCode::RESOURCE_EXHAUSTED, "Video input budget exceeded"});
       }
-      if (!status.ok()) {
+      if (!status.ok() || job->cancelled()) {
         return finish_unsubmitted(*job, status);
       }
       if (store->stopping) {
@@ -374,12 +421,16 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
             {StatusCode::RESOURCE_EXHAUSTED, "Video input budget exceeded"});
       }
       job->submitted = Clock::now();
+      for (const auto& control : job->controls) {
+        control->stage.store(DiTRequestControl::Stage::QUEUED);
+      }
     }
     // Candidates share immutable tensor storage, not request state.
     std::vector<DiTRequestParams> candidates;
     candidates.reserve(job->videos.size());
     for (size_t i = 0; i < job->videos.size(); ++i) {
       auto& params = candidates.emplace_back(prepared);
+      params.control = job->controls[i];
       params.request_id = job->id + "-" + std::to_string(i);
       params.generation_params.seed += static_cast<int64_t>(i);
     }
@@ -401,6 +452,13 @@ void VideoJobs::begin_shutdown() {
   auto& store = *impl_->store;
   std::lock_guard lock(store.mutex);
   store.stopping = true;
+  for (const auto& job : store.jobs) {
+    if (job->pending) {
+      for (const auto& control : job->controls) {
+        control->cancelled.store(true);
+      }
+    }
+  }
   store.changed.notify_all();
 }
 
@@ -440,7 +498,7 @@ void VideoJobs::process(brpc::Controller* ctrl,
   if (root && http.method() == brpc::HTTP_METHOD_GET) {
     Json items = Json::array();
     for (const auto& job : std::views::reverse(store.jobs)) {
-      items.push_back(job->metadata);
+      items.push_back(job->snapshot());
     }
     lock.unlock();
     return reply(ctrl, {{"object", "list"}, {"data", std::move(items)}});
@@ -460,7 +518,23 @@ void VideoJobs::process(brpc::Controller* ctrl,
   auto job = *it;
   if (!content && http.method() == brpc::HTTP_METHOD_DELETE) {
     if (job->pending) {
-      return error(ctrl, 409, "Video still active");
+      for (const auto& control : job->controls) {
+        control->cancelled.store(true);
+      }
+      auto queued = std::move(job->prompt);
+      if (queued) {
+        impl_->finish_unsubmitted(*job, Status());
+      } else {
+        job->metadata["status"] = "cancelling";
+        store.changed.notify_all();
+      }
+      Json result = job->snapshot();
+      // Destroy the Python prompt outside the store lock.
+      lock.unlock();
+      if (!queued) {
+        impl_->master->cancel_queued();
+      }
+      return reply(ctrl, result, 202);
     }
     store.remove(job);
     return reply(ctrl,
@@ -470,7 +544,7 @@ void VideoJobs::process(brpc::Controller* ctrl,
     return error(ctrl, 405, "Method not allowed");
   }
   if (!content) {
-    return reply(ctrl, job->metadata);
+    return reply(ctrl, job->snapshot());
   }
   const auto* arg = uri.GetQuery("index");
   if (arg && (arg->size() != 1 || arg->front() < '0' || arg->front() > '9')) {
@@ -482,8 +556,8 @@ void VideoJobs::process(brpc::Controller* ctrl,
   }
   const auto* wait = uri.GetQuery("wait");
   const auto deadline = Clock::now() + std::chrono::hours(1);
-  while (wait && *wait == "true" && job->pending && !store.stopping &&
-         job->videos[index].empty()) {
+  while (wait && *wait == "true" && job->pending && !job->cancelled() &&
+         !store.stopping && job->videos[index].empty()) {
     const auto& outputs = job->metadata.at("outputs");
     if (index < outputs.size() && !outputs[index].is_null()) {
       break;

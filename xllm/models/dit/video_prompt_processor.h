@@ -139,6 +139,7 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
 
   Status prepare(VideoPrompt& prompt,
                  DiTRequestParams& params,
+                 DiTRequestControl& control,
                  const std::function<bool(size_t)>& reserve_media) const {
     namespace py = pybind11;
     py::gil_scoped_acquire gil;
@@ -175,6 +176,10 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
       if (!params.request_parse_status.ok()) {
         return params.request_parse_status;
       }
+      if (control.cancelled.load()) {
+        return {StatusCode::CANCELLED, "Cancelled before prompt encoding"};
+      }
+      control.stage.store(DiTRequestControl::Stage::ENCODING);
       py::list decoded;
       for (const auto& source : params.input_params.media_sources.entries()) {
         decoded.append(

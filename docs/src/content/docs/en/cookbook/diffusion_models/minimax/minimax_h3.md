@@ -76,7 +76,10 @@ curl http://127.0.0.1:8000/v1/videos -H 'Content-Type: application/json' \
 `POST /v1/videos` creates a job. `GET /v1/videos` lists jobs,
 `GET /v1/videos/{id}` returns its lifecycle and progress, and
 `GET /v1/videos/{id}/content?index=0&wait=true` waits for and downloads a result.
-`DELETE /v1/videos/{id}` removes a finished job. Results expire after one hour
+`DELETE /v1/videos/{id}` requests cancellation or removes a finished job.
+Running jobs check cancellation at steps 0, 1 and 3, at intervals of 4 to 8
+steps depending on the schedule and device count, and before decoding.
+Results expire after one hour
 or earlier under pressure (64 jobs, 1 GiB of MP4s). Use the matching
 `--dit_h3_task_type` for each deployment. The default raw prompt limit is
 1,032,192 pixels per frame (`--dit_generation_image_area_max`). For 15 seconds

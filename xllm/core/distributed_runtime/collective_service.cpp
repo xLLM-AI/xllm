@@ -17,9 +17,33 @@ limitations under the License.
 
 #include <brpc/closure_guard.h>
 
-#include <algorithm>
+#include <utility>
 
 namespace xllm {
+
+// Disjoint encoder groups can have concurrent forwards.
+uint64_t CollectiveService::track_forward(CheckpointHandler handler) {
+  std::lock_guard lock(mutex_);
+  checkpoints_.emplace(++forward_id_, std::move(handler));
+  return forward_id_;
+}
+
+void CollectiveService::finish_forward(uint64_t id) {
+  std::lock_guard lock(mutex_);
+  checkpoints_.erase(id);
+}
+
+void CollectiveService::Checkpoint(google::protobuf::RpcController*,
+                                   const proto::DiTCheckpoint* request,
+                                   proto::DiTDecision* response,
+                                   google::protobuf::Closure* done) {
+  brpc::ClosureGuard guard(done);
+  std::lock_guard lock(mutex_);
+  auto it = checkpoints_.find(request->control_id());
+  if (it != checkpoints_.end()) {
+    response->set_cancelled(it->second(request->progress()));
+  }
+}
 
 // Communicators rendezvous through their own stores. Creating unused HCCL
 // root infos here leaves topology-server threads waiting during process exit.

@@ -68,7 +68,8 @@ bool is_compatible_dit_batch_request(
     const std::shared_ptr<DiTRequest>& candidate_request) {
   const auto& batch_state = batch_request->state();
   const auto& candidate_state = candidate_request->state();
-  if (candidate_state.generation_params() != batch_state.generation_params()) {
+  if (candidate_state.control || batch_state.control ||
+      candidate_state.generation_params() != batch_state.generation_params()) {
     return false;
   }
   if (true_cfg_condition_type(candidate_request) !=
@@ -112,8 +113,17 @@ void DiTAsyncResponseProcessor::process_completed_request(
   response_threadpool_.schedule([disable_log_stats,
                                  request = std::move(request)]() {
     // Skip expensive generate_output() if the client has already disconnected.
-    request->update_connection_status();
+    if (request->cancel_if_disconnected()) {
+      return;
+    }
     if (request->cancelled()) {
+      DiTRequestOutput output;
+      output.request_id = request->request_id();
+      output.service_request_id = request->service_request_id();
+      output.status = Status{StatusCode::CANCELLED, "DiT request cancelled"};
+      output.finished = request->finished();
+      output.cancelled = true;
+      request->state().output_func()(std::move(output));
       return;
     }
 
@@ -167,6 +177,7 @@ DiTDynamicBatchScheduler::~DiTDynamicBatchScheduler() {
 
 bool DiTDynamicBatchScheduler::add_requests(
     std::span<const std::shared_ptr<DiTRequest>> requests) {
+  bool cancelled = false;
   {
     std::lock_guard lock(queue_mutex_);
     if (request_queue_.size() + reserved_slots_ + requests.size() >
@@ -176,9 +187,33 @@ bool DiTDynamicBatchScheduler::add_requests(
     // Publish all candidates together so the first cannot start encoding alone.
     request_queue_.insert(
         request_queue_.end(), requests.begin(), requests.end());
+    cancelled = std::ranges::any_of(requests, &DiTRequest::cancelled);
+  }
+  if (cancelled) {
+    cancel_queued();
   }
   notifier_->notify();
   return true;
+}
+
+void DiTDynamicBatchScheduler::cancel_queued() {
+  std::vector<std::shared_ptr<DiTRequest>> cancelled;
+  {
+    std::lock_guard lock(queue_mutex_);
+    std::erase_if(request_queue_, [&](const auto& request) {
+      if (!request->cancelled()) {
+        return false;
+      }
+      cancelled.push_back(request);
+      return true;
+    });
+  }
+  for (auto& request : cancelled) {
+    response_handler_->process_completed_request(std::move(request));
+  }
+  if (!cancelled.empty()) {
+    notifier_->notify();
+  }
 }
 
 void DiTDynamicBatchScheduler::step(const absl::Duration& timeout) {
@@ -193,11 +228,19 @@ void DiTDynamicBatchScheduler::step(const absl::Duration& timeout) {
     return;
   }
 
+  for (const auto& request : running_requests_) {
+    if (auto control = request->state().control) {
+      control->stage.store(DiTRequestControl::Stage::GENERATING);
+    }
+  }
   Timer generation_timer;
   auto output = engine_->step(batches);
   const double generation_ms = generation_timer.elapsed_seconds() * 1000;
   for (const auto& request : running_requests_) {
     request->state().generation_ms = generation_ms;
+    if (auto control = request->state().control) {
+      control->stage.store(DiTRequestControl::Stage::OUTPUT);
+    }
   }
 
   // process request output in batch
@@ -207,9 +250,7 @@ void DiTDynamicBatchScheduler::step(const absl::Duration& timeout) {
 void DiTDynamicBatchScheduler::generate() {}
 
 std::vector<DiTBatch> DiTDynamicBatchScheduler::prepare_batch() {
-  Timer timer;
-
-  int count = 0;
+  int32_t count = 0;
   std::shared_ptr<DiTRequest> request;
   auto read_next_request = [this](std::shared_ptr<DiTRequest>& next_request) {
     std::lock_guard lock(queue_mutex_);
@@ -224,13 +265,16 @@ std::vector<DiTBatch> DiTDynamicBatchScheduler::prepare_batch() {
   };
 
   auto read_next_active_request =
-      [&read_next_request](std::shared_ptr<DiTRequest>& next_request) {
+      [this, &read_next_request](std::shared_ptr<DiTRequest>& next_request) {
         while (read_next_request(next_request)) {
-          next_request->update_connection_status();
-          if (!next_request->cancelled()) {
+          const bool disconnected = next_request->cancel_if_disconnected();
+          if (!disconnected && !next_request->cancelled()) {
             return true;
           }
-          next_request.reset();
+          if (!disconnected) {
+            response_handler_->process_completed_request(
+                std::move(next_request));
+          }
         }
         return false;
       };
@@ -306,18 +350,8 @@ std::vector<DiTBatch> DiTDynamicBatchScheduler::schedule_request(
 }
 
 void DiTDynamicBatchScheduler::process_batch_output() {
-  // Remove requests whose clients have already disconnected before
-  // scheduling them into the (potentially multi-threaded) response pool.
   for (auto& request : running_requests_) {
-    request->update_connection_status();
-  }
-  auto it = std::remove_if(running_requests_.begin(),
-                           running_requests_.end(),
-                           [](const auto& req) { return req->cancelled(); });
-  running_requests_.erase(it, running_requests_.end());
-
-  for (auto& request : running_requests_) {
-    response_handler_->process_completed_request(request);
+    response_handler_->process_completed_request(std::move(request));
   }
 
   running_requests_.clear();

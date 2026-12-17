@@ -125,6 +125,8 @@ DEFINE_HISTOGRAM(mooncake_transfer_latency_microseconds_write,
                  "MoonCake WRITE transfer latency in microseconds");
 
 // worker metrics
+DEFINE_COUNTER(dit_checkpoint_failures_total,
+               "Failed DiT progress and cancellation checkpoint RPCs");
 DEFINE_COUNTER(execution_latency_seconds_model,
                "Latency of model execution in seconds");
 DEFINE_COUNTER(execution_latency_seconds_logits_processing,

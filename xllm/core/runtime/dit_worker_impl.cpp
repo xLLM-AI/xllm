@@ -15,12 +15,14 @@ limitations under the License.
 
 #include "dit_worker_impl.h"
 
+#include <brpc/channel.h>
 #include <c10/core/DeviceGuard.h>
 #include <folly/Unit.h>
 #include <folly/futures/Future.h>
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -29,6 +31,7 @@ limitations under the License.
 #include "common/types.h"
 #include "core/common/types.h"
 #include "core/framework/model_loader/dit_model_loader.h"
+#include "core/framework/parallel_state/parallel_state.h"
 #include "core/platform/device.h"
 #include "core/util/tensor_options.h"
 #include "framework/state_dict/state_dict.h"
@@ -37,6 +40,7 @@ limitations under the License.
 #include "util/threadpool.h"
 #include "util/timer.h"
 #include "util/utils.h"
+#include "worker.pb.h"
 
 namespace xllm {
 
@@ -119,6 +123,66 @@ std::optional<ForwardOutput> DiTWorkerImpl::step(
   torch::DeviceGuard device_guard(device_);
   Timer timer;
   DiTForwardInput input_on_device = inputs.to(device_);
+  const uint64_t id = input_on_device.model_params.generation_params.control_id;
+  if (id) {
+    if (is_driver() && !checkpoint_channel_) {
+      auto channel = std::make_shared<brpc::Channel>();
+      brpc::ChannelOptions options;
+      options.timeout_ms = 500;
+      options.max_retry = 0;
+      if (channel->Init(
+              options_.master_node_addr().value().c_str(), "", &options) != 0) {
+        COUNTER_ADD(dit_checkpoint_failures_total, 1);
+        LOG_EVERY_N(WARNING, 100) << "DiT step reporting unavailable";
+      } else {
+        checkpoint_channel_ = std::move(channel);
+      }
+    }
+    torch::Tensor flag;
+    if (parallel_args_.world_size() > 1) {
+      flag = torch::empty(
+          {1}, torch::TensorOptions().device(device()).dtype(torch::kFloat));
+    }
+    input_on_device.model_params.checkpoint =
+        [this, id, flag](int32_t step, int32_t total) mutable {
+          // Limit extra device barriers on longer schedules, but keep
+          // cancellation latency bounded and always check before decode.
+          const int32_t interval =
+              flag.defined() ? std::clamp(1 + (total - 1) / 7, 4, 8) : 4;
+          // Full-compute warmup steps can dominate the first interval.
+          if (step != 1 && step != 3 && step != total && step % interval != 0) {
+            return false;
+          }
+          bool cancelled = false;
+          if (checkpoint_channel_) {
+            proto::DiTCheckpoint request;
+            request.set_control_id(id);
+            request.set_progress(total > 0 ? 100LL * step / total : 0);
+            proto::DiTDecision result;
+            brpc::Controller ctrl;
+            proto::Collective_Stub(checkpoint_channel_.get())
+                .Checkpoint(&ctrl, &request, &result, nullptr);
+            if (ctrl.Failed()) {
+              COUNTER_ADD(dit_checkpoint_failures_total, 1);
+              LOG_EVERY_N(WARNING, 100) << "DiT checkpoint failed at step "
+                                        << step << ": " << ctrl.ErrorText();
+            } else {
+              cancelled = result.cancelled();
+            }
+          }
+          if (!flag.defined()) {
+            return cancelled;
+          }
+          // Only rank zero polls. Even a failed RPC must take the same
+          // collectives.
+          flag.fill_(cancelled ? 1.0f : 0.0f);
+          auto decision =
+              parallel_state::reduce(flag, parallel_args_.dit_tp_group_);
+          decision =
+              parallel_state::reduce(decision, parallel_args_.dit_sp_group_);
+          return decision.item<float>() != 0;
+        };
+  }
   DiTForwardOutput output =
       dit_model_executor_->forward(input_on_device.model_params);
 

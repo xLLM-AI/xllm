@@ -29,6 +29,10 @@ limitations under the License.
 #include "util/threadpool.h"
 #include "worker_impl.h"
 
+namespace brpc {
+class Channel;
+}
+
 namespace xllm {
 
 class DiTWorkerImpl : public WorkerImpl {
@@ -63,6 +67,7 @@ class DiTWorkerImpl : public WorkerImpl {
   folly::SemiFuture<folly::Unit> process_group_test_async() override;
 
  private:
+  std::shared_ptr<brpc::Channel> checkpoint_channel_;
   std::unique_ptr<DiTModel> dit_model_;
 
   std::unique_ptr<DiTExecutor> dit_model_executor_;

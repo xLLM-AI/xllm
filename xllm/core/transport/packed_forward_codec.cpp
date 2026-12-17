@@ -94,7 +94,7 @@ PackedInputDomain packed_input_domain(const ForwardInput& input) {
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
 constexpr uint16_t packed_input_schema_version(PackedInputDomain domain) {
-  return domain == PackedInputDomain::DIT ? 23 : 22;
+  return domain == PackedInputDomain::DIT ? 24 : 22;
 }
 constexpr uint32_t kPackedInputHeaderBytes = 40;
 
@@ -845,6 +845,7 @@ inline void write_dit_generation_params(RawInputSerializeContext& context,
   write_data(context.descriptor, params.cache_dit_params.taylorseer_order);
   write_string(context.descriptor, params.cache_dit_params.static_step_mask);
   write_data(context.descriptor, params.use_seconds);
+  write_data(context.descriptor, params.control_id);
 }
 
 inline void write_dit_forward_input(RawInputSerializeContext& context,
@@ -1775,6 +1776,7 @@ inline void read_dit_generation_params(ReadContext& context,
   read_data(context, params.cache_dit_params.taylorseer_order);
   read_string(context, params.cache_dit_params.static_step_mask);
   read_data(context, params.use_seconds);
+  read_data(context, params.control_id);
 }
 
 inline void clone_tensor_if_defined(torch::Tensor& tensor) {
@@ -1941,7 +1943,8 @@ class DiTDescriptorValidator final {
            skip(2 * sizeof(int32_t)) && skip_string() &&
            skip(sizeof(int32_t)) && skip_bool() &&
            skip(3 * sizeof(int32_t) + sizeof(double) + sizeof(int32_t)) &&
-           skip_bool() && skip(sizeof(int32_t)) && skip_string() && skip_bool();
+           skip_bool() && skip(sizeof(int32_t)) && skip_string() &&
+           skip_bool() && skip(sizeof(uint64_t));
   }
 
   bool skip_named_tensors(bool has_modality) {

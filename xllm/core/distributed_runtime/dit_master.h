@@ -37,6 +37,7 @@ class DiTMaster : public Master {
  public:
   explicit DiTMaster(const Options& options);
   ~DiTMaster();
+  void cancel_queued() { scheduler_->cancel_queued(); }
   const VideoPromptPolicy& video_prompt_policy() const {
     return video_prompt_.value();
   }

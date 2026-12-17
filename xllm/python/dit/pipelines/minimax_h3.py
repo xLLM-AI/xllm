@@ -405,6 +405,7 @@ class MiniMaxH3Pipeline:
             steps=generation["num_inference_steps"],
             seed=generation["seed"] if generation["seed_is_set"] else 42,
             cache_parameters=cache_parameters,
+            checkpoint=batch.get("checkpoint"),
             media_sources=batch["media_sources"],
         )
         if output is None:
@@ -504,6 +505,7 @@ class MiniMaxH3Pipeline:
         cache_parameters: Mapping[str, Any] | None,
         *,
         exact_frames: bool = False,
+        checkpoint: Callable[[int, int], bool] | None = None,
         media_sources: Sequence[tuple[str, str, torch.Tensor, Mapping[str, Any]]] = (),
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         geometry = self._video_geometry(height, width, frames)
@@ -607,6 +609,7 @@ class MiniMaxH3Pipeline:
             step_layouts,
             cache_parameters,
             rainfusion_request,
+            checkpoint,
         )
         if denoised is None:
             return None
@@ -682,12 +685,15 @@ class MiniMaxH3Pipeline:
         step_layouts: tuple[tuple[torch.Tensor, int], ...],
         cache_parameters: Mapping[str, Any] | None,
         rainfusion: "MinimaxH3RainfusionRequest | None",
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        checkpoint: Callable[[int, int], bool] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
         layout = conditioning.layout
         time_inputs = build_step_layouts(layout, video_scheduler.timesteps, step_layouts, _KEYFRAME_NOISE_AUG)
         ref2va = self._task_type == "ref2va"
         with self._cache_request(cache_parameters, len(time_inputs)):
             for step, (times, timestep_indices) in enumerate(time_inputs):
+                if checkpoint is not None and checkpoint(step, len(time_inputs)):
+                    return None
                 video_t = video_scheduler.timesteps[step]
                 audio_t = audio_scheduler.timesteps[step]
                 step_rainfusion = (
@@ -702,4 +708,6 @@ class MiniMaxH3Pipeline:
                 audio = _step_generated_rows(
                     audio_scheduler, audio_t, audio, audio_pred, layout.num_condition_audio_rows, ref2va
                 )
+        if checkpoint is not None and checkpoint(len(time_inputs), len(time_inputs)):
+            return None
         return video, audio

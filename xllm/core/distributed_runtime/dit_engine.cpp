@@ -21,6 +21,7 @@ limitations under the License.
 
 #include <utility>
 
+#include "collective_service.h"
 #include "common/types.h"
 #include "core/common/global_flags.h"
 #include "core/common/metrics.h"
@@ -108,6 +109,14 @@ DiTForwardOutput DiTEngine::step(std::vector<DiTBatch>& batches) {
 
   Timer timer;
   auto forward_input = forward_input_factory_->create_input(batches[0]);
+  if (auto control = batches[0].control()) {
+    forward_input.model_params.generation_params.control_id =
+        distributed_worker_manager_->collective_service().track_forward(
+            [weak = std::weak_ptr(control)](int32_t progress) {
+              auto active = weak.lock();
+              return active && active->checkpoint(progress);
+            });
+  }
   COUNTER_ADD(prepare_input_latency_seconds, timer.elapsed_seconds());
 
   std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
@@ -120,6 +129,10 @@ DiTForwardOutput DiTEngine::step(std::vector<DiTBatch>& batches) {
 
   // wait for the all future to complete
   auto results = folly::collectAll(futures).get();
+  if (const uint64_t id =
+          forward_input.model_params.generation_params.control_id) {
+    distributed_worker_manager_->collective_service().finish_forward(id);
+  }
 
   // return the result from the driver
   CHECK(results.front().hasValue()) << "DiT driver execution failed";

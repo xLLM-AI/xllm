@@ -101,4 +101,5 @@ message DiTGenerationParams {
   bool enable_cache_dit = 31;
   CacheDiTParams cache_dit_params = 32;
   bool use_seconds = 33;
+  uint64 control_id = 34;
 }

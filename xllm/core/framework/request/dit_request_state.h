@@ -14,10 +14,14 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
+
 #include <torch/types.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -40,6 +44,32 @@ enum class DiTRequestKind : int8_t {
   kImage = 0,
   kAudio = 1,
   kVideo = 2,
+};
+
+class DiTRequestControl final {
+ public:
+  enum class Stage {
+    PREPROCESSING,
+    QUEUED,
+    ENCODING,
+    GENERATING,
+    DECODING,
+    OUTPUT
+  };
+  std::atomic<Stage> stage{Stage::PREPROCESSING};
+  bool checkpoint(int32_t percent) {
+    if (percent == 100) {
+      stage.store(Stage::DECODING);
+    }
+    // Late checkpoints must not undo progress or successful MP4 delivery.
+    int32_t previous = progress.load();
+    const int32_t next = std::min(percent, 99);
+    while (previous < next && !progress.compare_exchange_weak(previous, next)) {
+    }
+    return cancelled.load();
+  }
+  std::atomic<bool> cancelled{false};
+  std::atomic<int32_t> progress{0};
 };
 
 class DiTGenerationParams final {
@@ -125,6 +155,8 @@ class DiTGenerationParams final {
 
   int32_t seconds = 5;
   bool use_seconds = false;
+  // Assigned by the engine only for an active, controlled forward.
+  uint64_t control_id = 0;
 
   float boundary_ratio = 0.9f;
 
@@ -151,6 +183,7 @@ struct DiTInputParams {
 
 struct DiTRequestState {
  public:
+  std::shared_ptr<DiTRequestControl> control;
   double generation_ms = 0;
   DiTRequestState(DiTInputParams input_params,
                   DiTGenerationParams generation_params,

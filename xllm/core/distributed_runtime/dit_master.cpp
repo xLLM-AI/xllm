@@ -180,6 +180,7 @@ void DiTMaster::schedule_requests(std::vector<DiTRequestParams> inputs,
                           std::move(callback),
                           params.request_kind,
                           call);
+      dit_state.control = std::move(params.control);
       requests.emplace_back(
           std::make_shared<DiTRequest>(params.request_id,
                                        params.x_request_id,
