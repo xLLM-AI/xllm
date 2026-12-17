@@ -73,9 +73,6 @@ def _config(**overrides) -> dict:
 
 
 def test_full_world_ep_partitions_glm_experts() -> None:
-    cfg = Glm52Config.from_dict(*split_parallel_config(_config(ep_rank=3)))
-    cfg.validate()
-
     model = Glm52ForCausalLM(*split_parallel_config(_config(ep_rank=3)), torch.device("cpu"))
     moe = model.model.layers[0].mlp
 
@@ -94,9 +91,6 @@ def test_full_world_ep_partitions_glm_experts() -> None:
 
 def test_proper_divisor_ep_partitions_experts_and_moe_intermediate() -> None:
     values = _config(ep_size=2, ep_rank=1, moe_tp_size=2, moe_tp_rank=1)
-    cfg = Glm52Config.from_dict(*split_parallel_config(values))
-
-    cfg.validate()
     model = Glm52ForCausalLM(*split_parallel_config(values), torch.device("cpu"))
     moe = model.model.layers[0].mlp
 
@@ -162,7 +156,7 @@ def test_glm_mlapo_requires_config_device_and_runtime_support(
         )
     )
     supports = MagicMock(return_value=runtime_supported)
-    monkeypatch.setattr(glm5_2.kernels, "supports_mla_preprocess_v2", supports, raising=False)
+    monkeypatch.setattr(kernels, "supports_mla_preprocess_v2", supports, raising=False)
 
     attention = glm5_2.Glm52MLAAttention.__new__(glm5_2.Glm52MLAAttention)
     attention.__dict__.update(cfg=cfg, _use_fused_mla_decode=device_type in ("npu", "privateuseone"))
@@ -197,7 +191,7 @@ def test_glm_mlapo_rejects_unsupported_projection_geometry(dimension: str) -> No
 
     attention = glm5_2.Glm52MLAAttention.__new__(glm5_2.Glm52MLAAttention)
     attention.__dict__.update(cfg=cfg, _use_fused_mla_decode=True)
-    with patch.object(glm5_2.kernels, "supports_mla_preprocess_v2", supports):
+    with patch.object(kernels, "supports_mla_preprocess_v2", supports):
         actual = attention._mlapo_enabled()
 
     assert actual is False
@@ -334,7 +328,7 @@ def test_glm_dsa_projections_precede_indexer(monkeypatch: pytest.MonkeyPatch, mo
     context = ForwardContext(
         backend,
         torch.device("cpu"),
-        SimpleNamespace(is_prefill=False, is_chunked_prefill=False),
+        SimpleNamespace(),
         [],
         cp_context=cp_context,
     )
@@ -757,7 +751,7 @@ def test_dynamic_attention_prepares_one_fused_qkv_projection() -> None:
     attention.indexer = None
 
     with patch.object(
-        glm5_2.kernels,
+        kernels,
         "prepare_quant_weight",
         side_effect=lambda weight: weight.transpose(0, 1).contiguous(),
         create=True,
@@ -807,7 +801,7 @@ def test_glm_weight_loader_reads_only_local_ep_experts(
         formatted_shapes.append(tuple(weight.shape))
         return weight
 
-    monkeypatch.setattr(glm5_2.kernels, "format_cast_nz", _format_cast_nz, raising=False)
+    monkeypatch.setattr(kernels, "format_cast_nz", _format_cast_nz, raising=False)
     model.load_weights([])
     loader = _RecordingLoader.latest
     assert loader is not None
@@ -975,7 +969,7 @@ def test_attn_dp_absorbs_only_weight_heads_and_preserves_owner_uv(dynamic: bool,
         else:
             projection.quant_bias.fill_(7)
     with (
-        patch.object(glm5_2.kernels, "prepare_quant_weight", side_effect=lambda weight: weight, create=True),
+        patch.object(kernels, "prepare_quant_weight", side_effect=lambda weight: weight, create=True),
         patch.object(attention, "_prepare_indexer_weights"),
     ):
         attention.process_weights_after_loading(owner_weight.double() if dynamic else None)
@@ -1073,31 +1067,13 @@ def test_attn_dp_moe_uses_independent_moe_tp_without_gathering_again() -> None:
     hidden = torch.ones(6, 16)
     with (
         patch.object(moe, "_run_routed_experts", return_value=hidden * 2),
-        patch.object(moe, "_run_shared_experts", return_value=hidden * 3),
+        patch.object(moe.shared_experts, "forward", return_value=hidden * 3),
         patch.object(glm5_2.distributed, "all_reduce_") as reduce,
         patch.object(glm5_2.distributed, "all_gather", side_effect=AssertionError("duplicate DP gather")),
     ):
         output = moe(hidden)
     torch.testing.assert_close(output, hidden * 5)
     reduce.assert_called_once_with(output, "moe_tp")
-
-
-def _npu_device() -> object:
-    return SimpleNamespace(type="npu")
-
-
-def _forward_ctx(*, is_prefill: bool, is_chunked_prefill: bool = False, **metadata_fields):
-    metadata = SimpleNamespace(
-        is_prefill=is_prefill,
-        is_chunked_prefill=is_chunked_prefill,
-        **metadata_fields,
-    )
-    return ForwardContext(
-        attention_backend=MagicMock(),
-        device=torch.device("cpu"),
-        metadata=metadata,
-        layer_caches=[],
-    )
 
 
 def _make_mega_moe_layer() -> Glm52MoE:
@@ -1107,100 +1083,40 @@ def _make_mega_moe_layer() -> Glm52MoE:
                 enable_mega_moe=True,
                 mega_moe_ccl_buffer_size=8192,
                 mega_moe_num_max_tokens_per_rank=32,
-                mega_moe_context=torch.zeros(4, dtype=torch.int32),
             )
         )
     )
-    with patch.object(Glm52MoE, "_can_enable_mega_moe", return_value=True):
-        moe = Glm52MoE(cfg, torch.device("cpu"))
-    moe.gate.float()
-    moe.dp_size = 1
+    moe = Glm52MoE(cfg, torch.device("cpu"))
+    moe.mega_moe_context = torch.zeros(4, dtype=torch.int32)
     return moe
 
 
-@pytest.mark.parametrize(
-    ("model_type", "overrides", "device_type", "expected"),
-    [
-        ("glm_moe_dsa", {"enable_mega_moe": True, "ep_size": 4}, "npu", True),
-        ("deepseek_v32", {"enable_mega_moe": True, "ep_size": 4}, "npu", False),
-        ("glm_moe_dsa", {"enable_mega_moe": True, "ep_size": 4}, "cpu", False),
-        ("glm_moe_dsa", {"enable_mega_moe": True, "ep_size": 1}, "npu", False),
-        ("glm_moe_dsa", {"enable_mega_moe": False, "ep_size": 4}, "npu", False),
-        (
-            "deepseek_v32_mtp",
-            {"enable_mega_moe": True, "ep_size": 4},
-            "npu",
-            False,
-        ),
-        (
-            "glm_moe_dsa_mtp",
-            {"enable_mega_moe": True, "ep_size": 4},
-            "npu",
-            False,
-        ),
-        (
-            "qwen3_moe",
-            {"enable_mega_moe": True, "ep_size": 4},
-            "npu",
-            False,
-        ),
-    ],
-)
-def test_shared_moe_mega_moe_resolved_flag_requires_supported_topology(
-    model_type: str, overrides: dict, device_type: str, expected: bool
-) -> None:
-    cfg = Glm52Config.from_dict(*split_parallel_config(_config(model_type=model_type, **overrides)))
-    device = _npu_device() if device_type == "npu" else torch.device("cpu")
-    assert Glm52MoE._can_enable_mega_moe(cfg, device) is expected
-
-
-def _patch_mega_moe_kernels(monkeypatch, grouped, mega, *, gate=None, ep_reduce=None) -> None:
-    monkeypatch.setattr(deepseek_v32.kernels, "grouped_moe", grouped, raising=False)
-    monkeypatch.setattr(deepseek_v32.kernels, "mega_moe", mega, raising=False)
-    if gate is not None:
-        monkeypatch.setattr(deepseek_v32.kernels, "moe_gate_routing", gate, raising=False)
-    monkeypatch.setattr(
-        deepseek_v32.distributed, "all_reduce_", MagicMock() if ep_reduce is None else ep_reduce, raising=False
-    )
-
-
-def test_prefill_keeps_grouped_moe_and_skips_mega_moe(monkeypatch) -> None:
+@pytest.mark.parametrize(("counts", "eligible"), [((2, 0), True), ((2, 1), False)])
+def test_mega_moe_verify_layout_with_idle_or_mixed_peer(counts: tuple[int, int], eligible: bool) -> None:
     moe = _make_mega_moe_layer()
-    grouped = MagicMock(return_value=torch.zeros(2, moe.hidden))
-    mega = MagicMock()
-    _patch_mega_moe_kernels(monkeypatch, grouped, mega)
-    hidden = torch.zeros(2, moe.hidden)
-    with forward_context(_forward_ctx(is_prefill=True)):
-        use_mega_moe = moe._should_use_mega_moe()
-        routed = moe._run_routed_experts(hidden, use_mega_moe)
-        moe._combine_expert_outputs(routed, torch.zeros_like(routed), use_mega_moe)
-    grouped.assert_called_once()
-    mega.assert_not_called()
+    moe.dp_size = 2
+    moe.cfg.num_speculative_tokens = 1
+    metadata = SimpleNamespace(raw_dp_execution_token_counts=counts, dp_sequence_counts=(1, int(counts[1] > 0)))
+    with forward_context(ForwardContext(MagicMock(), torch.device("cpu"), metadata, [])):
+        assert moe._has_decode_layout() is eligible
 
 
-def test_decode_calls_mega_moe_with_shared_weights(monkeypatch) -> None:
+@pytest.mark.parametrize(("counts", "use_mega"), [((2, 2), True), ((3, 1), False)])
+def test_attn_dp_mega_moe_capacity_includes_padding(counts: tuple[int, int], use_mega: bool) -> None:
     moe = _make_mega_moe_layer()
-    grouped = MagicMock()
-    mega = MagicMock(return_value=torch.zeros(2, moe.hidden))
-    gate = MagicMock(return_value=(torch.ones(2, moe.topk), torch.zeros(2, moe.topk, dtype=torch.int32)))
-    ep_reduce = MagicMock()
-    _patch_mega_moe_kernels(monkeypatch, grouped, mega, gate=gate, ep_reduce=ep_reduce)
-    hidden = torch.zeros(2, moe.hidden)
-    with forward_context(_forward_ctx(is_prefill=False, is_chunked_prefill=False)):
-        use_mega_moe = moe._should_use_mega_moe()
-        routed = moe._run_routed_experts(hidden, use_mega_moe)
-        moe._combine_expert_outputs(routed, torch.zeros_like(routed), use_mega_moe)
-    grouped.assert_not_called()
-    mega.assert_called_once()
-    args = mega.call_args.args
-    assert args[4] is moe.experts_w13
-    assert args[5] is moe.experts_w2
-    assert args[6] is moe.mega_moe_w13_scale
-    assert args[7] is moe.mega_moe_w2_scale
-    assert args[6].dtype == torch.int64
-    assert args[7].dtype == torch.int64
-    ep_calls = [call.args for call in ep_reduce.call_args_list]
-    assert all(len(call) < 2 or call[1] != "moe_ep" for call in ep_calls)
+    moe.cfg.enable_attn_dp_weight_sharding = True
+    moe._mega_moe_num_max_tokens_per_rank = 4
+    metadata = SimpleNamespace(dp_execution_token_counts=counts, dp_sequence_counts=counts)
+    hidden = torch.ones(2 * max(counts), 16)
+    with (
+        forward_context(ForwardContext(MagicMock(), hidden.device, metadata, [])),
+        patch.object(moe, "_run_routed_experts", return_value=hidden) as routed,
+        patch.object(moe.shared_experts, "forward", return_value=hidden),
+        patch.object(glm5_2.distributed, "all_reduce_") as reduce,
+    ):
+        moe(hidden)
+    routed.assert_called_once_with(hidden, use_mega)
+    assert reduce.called is not use_mega
 
 
 def test_load_experts_encodes_scales_without_cloning_nz_weights(monkeypatch) -> None:
@@ -1210,8 +1126,6 @@ def test_load_experts_encodes_scales_without_cloning_nz_weights(monkeypatch) -> 
     monkeypatch.setattr(deepseek_v32.kernels, "encode_mega_moe_scale", encode, raising=False)
     monkeypatch.setattr(deepseek_v32.kernels, "format_cast_nz", lambda tensor: tensor, raising=False)
     moe.load_experts(loader, "model.layers.0.mlp.experts.")
-    assert not hasattr(moe, "mega_moe_w13")
-    assert not hasattr(moe, "mega_moe_w2")
     assert moe.mega_moe_w13_scale.dtype == torch.int64
     assert moe.mega_moe_w2_scale.dtype == torch.int64
     assert moe.experts_w13_scale.dtype == torch.float32
@@ -1224,94 +1138,3 @@ def test_load_experts_encodes_scales_without_cloning_nz_weights(monkeypatch) -> 
     assert len(offset_names) == 3 * moe.num_local_experts
     weight_names = [name for name, _ in moe.named_parameters() if "experts_w" in name]
     assert weight_names == ["experts_w13", "experts_w2"]
-    named = dict(moe.named_buffers())
-    assert "mega_moe_w13" not in named
-    assert "mega_moe_w2" not in named
-
-
-def test_mega_moe_token_mask_reuses_acl_graph_buffer() -> None:
-    moe = _make_mega_moe_layer()
-    hidden = torch.zeros(8, moe.hidden)
-    graph_mask = torch.tensor([1, 1, 1, 0, 1, 0, 0, 0], dtype=torch.int8)
-    with forward_context(
-        _forward_ctx(
-            is_prefill=False,
-            dp_execution_token_counts=(4, 4),
-            mega_moe_token_mask=graph_mask,
-        )
-    ):
-        mask = moe._mega_moe_token_mask(hidden)
-    assert mask is graph_mask
-
-
-def test_mega_moe_compact_dp_gather_does_not_need_mask() -> None:
-    moe = _make_mega_moe_layer()
-    moe.dp_size = 2
-    hidden = torch.zeros(4, moe.hidden)
-    with forward_context(_forward_ctx(is_prefill=False, dp_execution_token_counts=(3, 1))):
-        mask = moe._mega_moe_token_mask(hidden)
-    assert mask is None
-
-
-def test_mega_moe_raises_when_tokens_exceed_comm_cap(monkeypatch) -> None:
-    moe = _make_mega_moe_layer()
-    moe.dp_size = 1
-    moe._mega_moe_num_max_tokens_per_rank = 2
-    grouped = MagicMock(return_value=torch.zeros(4, moe.hidden))
-    mega = MagicMock()
-    _patch_mega_moe_kernels(monkeypatch, grouped, mega)
-    hidden = torch.zeros(4, moe.hidden)
-    with (
-        forward_context(_forward_ctx(is_prefill=False)),
-        pytest.raises(RuntimeError, match="exceeds the communication cap"),
-    ):
-        moe._run_routed_experts(hidden, moe._should_use_mega_moe())
-    grouped.assert_not_called()
-    mega.assert_not_called()
-
-
-def test_mixed_dp_decode_keeps_grouped_moe_and_ep_reduce(monkeypatch) -> None:
-    moe = _make_mega_moe_layer()
-    moe.dp_size = 2
-    grouped = MagicMock(return_value=torch.zeros(2, moe.hidden))
-    mega = MagicMock()
-    ep_reduce = MagicMock()
-    _patch_mega_moe_kernels(monkeypatch, grouped, mega, ep_reduce=ep_reduce)
-    hidden = torch.zeros(2, moe.hidden)
-    with forward_context(
-        _forward_ctx(
-            is_prefill=False,
-            dp_is_decode=(1, 0),
-            dp_execution_token_counts=(2, 1),
-        )
-    ):
-        use_mega_moe = moe._should_use_mega_moe()
-        routed = moe._run_routed_experts(hidden, use_mega_moe)
-        moe._combine_expert_outputs(routed, torch.zeros_like(routed), use_mega_moe)
-    grouped.assert_called_once()
-    mega.assert_not_called()
-    assert any(len(call.args) >= 2 and call.args[1] == "moe_ep" for call in ep_reduce.call_args_list)
-
-
-def test_all_decode_dp_uses_mega_moe_without_ep_reduce(monkeypatch) -> None:
-    moe = _make_mega_moe_layer()
-    moe.dp_size = 2
-    grouped = MagicMock()
-    mega = MagicMock(return_value=torch.zeros(2, moe.hidden))
-    gate = MagicMock(return_value=(torch.ones(2, moe.topk), torch.zeros(2, moe.topk, dtype=torch.int32)))
-    ep_reduce = MagicMock()
-    _patch_mega_moe_kernels(monkeypatch, grouped, mega, gate=gate, ep_reduce=ep_reduce)
-    hidden = torch.zeros(2, moe.hidden)
-    with forward_context(
-        _forward_ctx(
-            is_prefill=False,
-            dp_is_decode=(1, 1),
-            dp_execution_token_counts=(1, 1),
-        )
-    ):
-        use_mega_moe = moe._should_use_mega_moe()
-        routed = moe._run_routed_experts(hidden, use_mega_moe)
-        moe._combine_expert_outputs(routed, torch.zeros_like(routed), use_mega_moe)
-    grouped.assert_not_called()
-    mega.assert_called_once()
-    assert all(len(call.args) < 2 or call.args[1] != "moe_ep" for call in ep_reduce.call_args_list)

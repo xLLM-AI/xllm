@@ -48,19 +48,17 @@ class DeepseekV41DSparkConfig(DeepseekV41Config):
 
     @classmethod
     def from_dict(cls, config: dict[str, Any], parallel_config: dict[str, Any]) -> DeepseekV41DSparkConfig:
-        cfg = super().from_dict(config, parallel_config)
         count = int(config.get("num_nextn_predict_layers", config.get("dspark_num_layers", 3)))
         if count <= 0:
             raise ValueError("DeepSeek-V4.1 DSpark requires at least one draft layer")
         return replace(
-            cfg,
+            super().from_dict(config, parallel_config),
             model_type="deepseek_v41_dspark",
             n_layers=count,
             markov_rank=int(config.get("markov_rank", config.get("dspark_markov_rank", 256))),
             compress_ratios=[0] * count,
             kv_source_layer_ids=[],
             index_source_layer_ids=[],
-            candidate_source_layer_id=-1,
             engram_layer_ids=[],
             engram_num_embeddings=[],
             layers_to_capture=(),
@@ -107,7 +105,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         target_hidden: torch.Tensor,
         positions: torch.Tensor,
         cache_slots: torch.Tensor,
-        kv_caches: list[LayerCacheInput],
+        kv_caches: Sequence[LayerCacheInput],
         layer_synchronizer: LayerSynchronizer | None,
         *,
         graph_mode: bool = False,
@@ -182,20 +180,6 @@ class DeepseekV41DSparkForCausalLM(DeepseekV41ForCausalLM, DSparkForCausalLMBase
 
     def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
         return super().compute_logits(self.model.norm(hidden), selected_idxes)
-
-    def write_context_kv(
-        self,
-        target_hidden: torch.Tensor,
-        positions: torch.Tensor,
-        cache_slots: torch.Tensor,
-        kv_caches: list[LayerCacheInput],
-        layer_synchronizer: LayerSynchronizer | None,
-        *,
-        graph_mode: bool = False,
-    ) -> torch.Tensor | None:
-        return self.model.write_context_kv(
-            target_hidden, positions, cache_slots, kv_caches, layer_synchronizer, graph_mode=graph_mode
-        )
 
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         last = f"mtp.{self.cfg.n_layers - 1}."

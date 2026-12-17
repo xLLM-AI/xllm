@@ -226,10 +226,8 @@ class CudaQwen3_5GatedDeltaNet(nn.Module):
         )
         a = self.in_proj_a(hidden)
         b = self.in_proj_b(hidden)
-        if metadata.is_prefill or metadata.is_chunked_prefill:
-            has_initial_state = metadata.has_initial_state
-            if has_initial_state is None:
-                raise RuntimeError("has_initial_state is required by Qwen3.5 prefill")
+        has_initial_state = metadata.has_initial_state
+        if has_initial_state is not None:
             cu_seqlens = metadata.q_cu_seq_lens
             output = self._prefill(
                 mixed_qkv,

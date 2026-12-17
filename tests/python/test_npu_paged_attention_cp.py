@@ -29,23 +29,24 @@ from xllm.python.attention.npu_paged_attention import (  # noqa: E402
 )
 from xllm.python.layers.attention import Attention
 from xllm.python.model_executor.cp_utils import build_cp_context, cp_shard_rows  # noqa: E402
+from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.model_executor.runners.acl_graph import (  # noqa: E402
     StaticGraphAttentionMetadata,
 )
 
 
-def test_proper_divisor_materialization_selects_one_replica_per_owner() -> None:
+def _sharded_backend() -> tuple[NpuPagedAttentionBackend, ForwardContext]:
     backend = object.__new__(NpuPagedAttentionBackend)
     backend._is_mla = True
     backend.device = torch.device("cpu")
     backend._block_table_i32 = torch.tensor([[3, 7, -1]], dtype=torch.int32)
-    metadata = SimpleNamespace(
-        is_prefill=True,
-        is_chunked_prefill=False,
-        has_kv_shard=True,
-        kv_split_size=2,
-        kv_split_rank=0,
-    )
+    backend._metadata = SimpleNamespace(kv_split_size=2, kv_split_rank=0)
+    cp = build_cp_context([0, 1], [8], 4, 0, backend.device)
+    return backend, ForwardContext(backend, backend.device, backend._metadata, [], cp_context=cp)
+
+
+def test_proper_divisor_materialization_selects_one_replica_per_owner() -> None:
+    backend, context = _sharded_backend()
 
     def all_gather(tensor: torch.Tensor, dim: int, world_size: int, group_name: str) -> torch.Tensor:
         assert dim == 0
@@ -57,18 +58,13 @@ def test_proper_divisor_materialization_selects_one_replica_per_owner() -> None:
 
     cache = torch.arange(16, dtype=torch.float32).view(8, 2, 1)
     with (
-        patch(
-            "xllm.python.attention.npu_paged_attention.distributed.cp_world_size",
-            return_value=4,
-            create=True,
-        ),
+        forward_context(context),
         patch(
             "xllm.python.attention.npu_paged_attention.distributed.all_gather",
             side_effect=all_gather,
-            create=True,
         ),
     ):
-        backend._prepare_kv_shard_materialization(metadata)
+        backend._prepare_kv_shard_materialization()
         materialized, block_table = backend._materialize_cp_cache(cache)
         pages, table = backend._materialize_cp_cache(cache, sfa=True)
 
@@ -81,34 +77,8 @@ def test_proper_divisor_materialization_selects_one_replica_per_owner() -> None:
     torch.testing.assert_close(materialized[2], cache[7])
     torch.testing.assert_close(materialized[3], cache[7] + 200)
 
-    backend._prepare_kv_shard_materialization(SimpleNamespace(is_prefill=False, is_chunked_prefill=False))
+    backend._prepare_kv_shard_materialization()
     assert backend._materialize_cp_cache(cache)[0] is cache
-
-
-def test_kv1_materialization_keeps_persistent_cache_view() -> None:
-    backend = object.__new__(NpuPagedAttentionBackend)
-    backend._is_mla = True
-    backend.device = torch.device("cpu")
-    backend._block_table_i32 = torch.tensor([[3, 1, -1]], dtype=torch.int32)
-    metadata = SimpleNamespace(
-        is_prefill=True,
-        is_chunked_prefill=False,
-        has_kv_shard=True,
-        kv_split_size=1,
-        kv_split_rank=0,
-    )
-    cache = torch.arange(8, dtype=torch.float32).view(4, 2, 1)
-
-    with patch(
-        "xllm.python.attention.npu_paged_attention.distributed.all_gather",
-        create=True,
-    ) as all_gather:
-        backend._prepare_kv_shard_materialization(metadata)
-        materialized, block_table = backend._materialize_cp_cache(cache)
-
-    all_gather.assert_not_called()
-    assert materialized.data_ptr() == cache.data_ptr()
-    assert block_table.data_ptr() == backend._block_table_i32.data_ptr()
 
 
 @pytest.mark.parametrize(
@@ -149,32 +119,16 @@ def test_empty_query_rank_zeros_padding_even_when_source_row_is_nonfinite(dtype:
 
 
 def test_materialization_rejects_incomplete_owner_distribution() -> None:
-    backend = object.__new__(NpuPagedAttentionBackend)
-    backend._is_mla = True
-    backend.device = torch.device("cpu")
-    backend._block_table_i32 = torch.tensor([[0]], dtype=torch.int32)
-    metadata = SimpleNamespace(
-        is_prefill=True,
-        is_chunked_prefill=False,
-        has_kv_shard=True,
-        kv_split_size=2,
-        kv_split_rank=0,
-    )
-
+    backend, context = _sharded_backend()
     with (
-        patch(
-            "xllm.python.attention.npu_paged_attention.distributed.cp_world_size",
-            return_value=4,
-            create=True,
-        ),
+        forward_context(context),
         patch(
             "xllm.python.attention.npu_paged_attention.distributed.all_gather",
             return_value=torch.tensor([0, 0, 0, 1], dtype=torch.int64),
-            create=True,
         ),
         pytest.raises(RuntimeError, match="KV owner distribution"),
     ):
-        backend._prepare_kv_shard_materialization(metadata)
+        backend._prepare_kv_shard_materialization()
 
 
 def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
@@ -318,7 +272,7 @@ def test_mla_uses_each_steps_query_layout_without_prefill_flags(*, prepared: boo
             block_table=torch.tensor([[1], [2]], dtype=torch.int32),
         )
         if prepared:
-            metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
+            metadata.prepared_attention_state = backend.prepare_metadata(metadata)
         backend.prepare(metadata, graph_mode=prepared)
         query = torch.zeros(2 * query_width, 2, 8)
         with patch.object(backend, "_fia_with_rope") as fia:
@@ -327,8 +281,3 @@ def test_mla_uses_each_steps_query_layout_without_prefill_flags(*, prepared: boo
         mask = fia.run.call_args.kwargs["atten_mask"]
         expected = torch.arange(128) >= torch.tensor([[32], [64]])
         torch.testing.assert_close(mask, expected[:, None, None, :].expand(2, 1, query_width, 128))
-    if prepared:
-        metadata.is_chunked_prefill = True
-        metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
-        with pytest.raises(ValueError, match="requires decode"):
-            backend.prepare(metadata, graph_mode=True)

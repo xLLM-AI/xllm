@@ -84,9 +84,6 @@ def _backend_and_metadata(
         kv_seq_lens_host_values=[3],
         q_cu_seq_lens=torch.tensor([0, 3]),
         q_cu_seq_lens_host_values=[0, 3],
-        is_prefill=True,
-        is_chunked_prefill=False,
-        is_mixed=False,
         has_kv_shard=False,
         kv_split_size=1,
     )
@@ -188,8 +185,6 @@ def test_cp_indexer_preserves_query_segments_and_cache_order(
         metadata.kv_seq_lens_host_values = [8, 3]
         metadata.q_cu_seq_lens = torch.tensor([0, 5, 6])
         metadata.q_cu_seq_lens_host_values = [0, 5, 6]
-        metadata.is_prefill = False
-        metadata.is_chunked_prefill = True
         global_hidden = torch.arange(1, 7).float().unsqueeze(1).expand(-1, 2)
         global_positions = torch.tensor([3, 4, 5, 6, 7, 2])
         transport_positions = [3, 0, 2, 0, 4, 0, 0, 0, 5, 0, 0, 0, 6, 7, 0, 0]

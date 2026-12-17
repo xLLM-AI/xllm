@@ -113,8 +113,8 @@ def test_serial_fia_buffers_match_dense_reference(no_padding: bool, monkeypatch:
             )
         # Start the shared TND graph at a short length. Its workspace must
         # handle a longer request without capturing another capacity tier.
-        runner.warmup(
-            tokens, tokens, cast(AttentionMetadata, metadata_by_shape[rows, 7]), inputs[rows][1], is_graph_warmup=True
+        runner.execute(
+            tokens, tokens, cast("AttentionMetadata", metadata_by_shape[rows, 7]), inputs[rows][1], is_graph_warmup=True
         )
 
     entries = list(runner._graphs.values())
@@ -443,10 +443,8 @@ def test_prepared_slab_replay_reads_current_maps_into_each_graph_entry() -> None
             q_cu_seq_lens_host_values=[0, 1, 2],
             kv_seq_lens=torch.tensor([6, 4], dtype=torch.int32, device=device),
             kv_seq_lens_host_values=[6, 4],
-            is_prefill=False,
-            is_chunked_prefill=False,
         )
-        metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
+        metadata.prepared_attention_state = backend.prepare_metadata(metadata)
         contexts.append(ForwardContext(backend, device, metadata, caches, execution_state=AclGraphExecutionState({})))
 
     captures, outputs, pointers = [], [], []
@@ -522,8 +520,6 @@ def test_ordinary_slab_replay_refreshes_host_tables_per_graph_entry() -> None:
             q_cu_seq_lens_host_values=[0, 1, 2],
             kv_seq_lens=torch.tensor([6, 4], dtype=torch.int32, device=device),
             kv_seq_lens_host_values=[6, 4],
-            is_prefill=False,
-            is_chunked_prefill=False,
         )
         context = ForwardContext(
             backend, device, metadata, backend._kv_caches, execution_state=AclGraphExecutionState({})
@@ -654,8 +650,6 @@ def test_shared_full_attention_matches_dense_after_chunked_prefill(layer_id: int
         lengths: list[int],
         slots: list[int],
         *,
-        prefill: bool = False,
-        chunked: bool = False,
         device_lengths: bool = False,
     ) -> SimpleNamespace:
         ends = list(accumulate(counts, initial=0))
@@ -666,13 +660,11 @@ def test_shared_full_attention_matches_dense_after_chunked_prefill(layer_id: int
             q_cu_seq_lens_host_values=ends,
             kv_seq_lens=torch.tensor(lengths, device=device, dtype=torch.int32),
             kv_seq_lens_host_values=[2 * page_size] * len(lengths) if device_lengths else lengths,
-            is_prefill=prefill,
-            is_chunked_prefill=chunked,
             num_requests=len(lengths),
-            is_mixed=False,
             has_kv_shard=False,
         )
-        metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=device_lengths)
+        if device_lengths:
+            metadata.prepared_attention_state = backend.prepare_metadata(metadata)
         return metadata
 
     def reference(query: torch.Tensor, keys: torch.Tensor, values: torch.Tensor, start: int) -> torch.Tensor:
@@ -720,8 +712,6 @@ def test_shared_full_attention_matches_dense_after_chunked_prefill(layer_id: int
                 counts,
                 [start + count for start, count in zip(starts, counts)],
                 logical_slots(table, starts, counts),
-                prefill=phase == 0,
-                chunked=phase == 1,
             )
             with forward_context(ForwardContext(backend, device, metadata, caches)):
                 backend.prepare(metadata)
@@ -921,13 +911,10 @@ def test_slab_full_device_lengths_ignore_poisoned_writable_scratch(layer_id: int
             q_cu_seq_lens_host_values=list(range(width + 1)),
             kv_seq_lens=torch.tensor(live_lengths, dtype=torch.int32, device=device),
             kv_seq_lens_host_values=[num_slots * page_size] * width,
-            is_prefill=False,
-            is_chunked_prefill=False,
             num_requests=1,
-            is_mixed=False,
             has_kv_shard=False,
         )
-        metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
+        metadata.prepared_attention_state = backend.prepare_metadata(metadata)
         metadata_sets.append(metadata)
     states = [AclGraphExecutionState({}) for _ in backends]
 
@@ -1020,11 +1007,12 @@ def test_slab_full_device_lengths_ignore_poisoned_writable_scratch(layer_id: int
     torch.npu.synchronize()
 
 
-@pytest.mark.parametrize("rows", [1, 5], ids=["draft-step", "draft-prefix"])
-@pytest.mark.parametrize("shared_draft", [False, True], ids=["dense", "shared-companion"])
+@pytest.mark.parametrize(
+    ("rows", "width", "shared_draft"), [(1, 1, False), (5, 1, False), (4, 4, False), (1, 1, True), (5, 1, True)]
+)
 @torch.inference_mode()
 def test_ordinary_draft_graph_reads_growing_kv_prefix(
-    rows: int, shared_draft: bool, monkeypatch: pytest.MonkeyPatch
+    rows: int, width: int, monkeypatch: pytest.MonkeyPatch, *, shared_draft: bool
 ) -> None:
     from xllm.python.attention.backend import LayerCache
     from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
@@ -1085,54 +1073,40 @@ def test_ordinary_draft_graph_reads_growing_kv_prefix(
         device,
         rows,
         capacity,
+        num_speculative_tokens=width - 1,
         enable_graph_mode_decode_no_padding=True,
         kv_capacity_mode="fixed_device",
     )
     runner.bind_layer_caches(caches)
     tokens = torch.zeros(rows, dtype=torch.int32, device=device)
-    table = torch.arange(1, 33, dtype=torch.int32, device=device).expand(rows, -1).contiguous()
+    table = torch.arange(1, 33, dtype=torch.int32, device=device).expand(rows // width, -1).contiguous()
 
-    def _metadata_for(length: int, *, dummy: bool = False) -> SimpleNamespace:
-        lengths = list(range(length, length + rows))
+    def _metadata_for(length: int) -> SimpleNamespace:
+        lengths = list(range(length, length + rows // width))
+        offsets = range(0, rows + 1, width)
         metadata = SimpleNamespace(
-            is_prefill=False,
-            is_chunked_prefill=False,
             block_table=table,
             kv_seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
             kv_seq_lens_host_values=lengths,
-            q_cu_seq_lens=torch.arange(rows + 1, dtype=torch.int32, device=device),
-            q_cu_seq_lens_host_values=list(range(rows + 1)),
-            slot_mapping=torch.full((rows,), -1, dtype=torch.int32, device=device),
+            q_cu_seq_lens=torch.tensor(offsets, dtype=torch.int32, device=device),
+            q_cu_seq_lens_host_values=list(offsets),
+            slot_mapping=torch.full_like(tokens, -1),
             linear_state_indices=None,
         )
         if shared_draft:
-            if dummy:
-                metadata.graph_q_cu_seq_lens_host_values = metadata.q_cu_seq_lens_host_values
-                metadata.q_cu_seq_lens_host_values = [0]
-            else:
-                metadata.shared_full_block_table = (12 + 2 * table).contiguous()
-                metadata.shared_full_slot_mapping = metadata.slot_mapping
-                metadata.shared_full_read_padding_page = 6
+            metadata.shared_full_block_table = 12 + 2 * table
+            metadata.shared_full_slot_mapping = metadata.slot_mapping
+            metadata.shared_full_read_padding_page = 6
         return metadata
 
-    runner.warmup(tokens, tokens, _metadata_for(8, dummy=shared_draft), is_graph_warmup=True)
-    assert runner._graphs
+    runner.execute(tokens, tokens, _metadata_for(8), is_graph_warmup=True)
     assert all(not entry.graph_tasks for entry in runner._graphs.values())
-    # With zero queries and keys, attention must average the entire live
-    # prefix. This distinguishes a frozen short capture bound from the mask.
     for length in (129, 1875, 7, 1987):
         metadata = _metadata_for(length)
-        preparation = runner.prepare_execution(tokens, metadata)
-        assert preparation is not None
-        graph_key = runner.warmup(tokens, tokens, metadata, preparation=preparation)
-        actual = runner.execute(tokens, tokens, metadata, graph_key=graph_key, preparation=preparation)
-        expected = (
-            torch.tensor(
-                [(page_size + (live_length - 1) / 2) / 2048 for live_length in metadata.kv_seq_lens_host_values]
-            )
-            .view(rows, 1)
-            .expand(rows, heads * dimension)
-        )
+        actual = runner.execute(tokens, tokens, metadata)
+        assert actual is not None
+        ends = torch.tensor(metadata.kv_seq_lens_host_values)[:, None] - width + torch.arange(width)
+        expected = ((page_size + ends / 2) / 2048).reshape(-1, 1).expand(-1, heads * dimension)
         torch.testing.assert_close(actual.cpu().float(), expected, rtol=1e-2, atol=2e-3)
 
 
@@ -1169,8 +1143,6 @@ def test_prepared_decode_slot_reads_its_own_kv_lengths(monkeypatch: pytest.Monke
         lengths = list(range(length, length + rows))
         return SimpleNamespace(
             batch_id=batch_id,
-            is_prefill=False,
-            is_chunked_prefill=False,
             expanded_decode_metadata=None,
             block_table=table,
             kv_seq_lens=torch.tensor(lengths, dtype=torch.int32, device=device),
@@ -1181,21 +1153,16 @@ def test_prepared_decode_slot_reads_its_own_kv_lengths(monkeypatch: pytest.Monke
             linear_state_indices=None,
         )
 
-    runner.warmup(tokens, tokens, _metadata_for(8, 0), is_graph_warmup=True)
+    runner.execute(tokens, tokens, _metadata_for(8, 0), is_graph_warmup=True)
     refill = Mock(wraps=runner._prepare_graph_entry)
     monkeypatch.setattr(runner, "_prepare_graph_entry", refill)
-    # The second slot is captured on its first step; batch 4 finds a fill made for another batch and length.
     for batch_id, length in enumerate((129, 1875, 7, 1987, 600), 1):
         fill = _metadata_for(length + 500, 99) if batch_id == 4 else _metadata_for(length, batch_id)
         runner.prepare_next_slot(tokens, tokens, fill)
         metadata = _metadata_for(length, batch_id)
-        preparation = runner.prepare_execution(tokens, metadata)
-        assert preparation is not None
-        graph_key = runner.warmup(tokens, tokens, metadata, preparation=preparation)
-        calls = refill.call_count
-        actual = runner.execute(tokens, tokens, metadata, graph_key=graph_key, preparation=preparation)
-        # Batch 1 captures this shape into the second slot; batch 4 finds a fill made for another batch.
-        assert (refill.call_count > calls) == (batch_id in (1, 4))
+        actual = runner.execute(tokens, tokens, metadata)
+        assert actual is not None
+        assert refill.call_count == int(batch_id >= 4)
         expected = (
             torch.tensor([(page_size + (live - 1) / 2) / 2048 for live in metadata.kv_seq_lens_host_values])
             .view(rows, 1)
@@ -1250,11 +1217,9 @@ def test_windowed_draft_attention_matches_global_reference_across_long_contexts(
             block_table=table_host.to(device),
             kv_seq_lens=torch.full((batch,), width, dtype=torch.int32, device=device),
             kv_seq_lens_host_values=[source_pages * page_size] * batch,
-            is_prefill=False,
-            is_chunked_prefill=False,
             has_kv_shard=False,
         )
-        metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
+        metadata.prepared_attention_state = backend.prepare_metadata(metadata)
         captured = None
         output = None
         if graph:
@@ -1321,11 +1286,9 @@ def test_live_device_attention_excludes_rejected_kv_tail(graph: bool) -> None:
         block_table=torch.tensor([[0], [1]], device=device, dtype=torch.int32),
         kv_seq_lens=lengths,
         kv_seq_lens_host_values=[100, 100],
-        is_prefill=False,
-        is_chunked_prefill=False,
         has_kv_shard=False,
     )
-    metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
+    metadata.prepared_attention_state = backend.prepare_metadata(metadata)
     backend.prepare(metadata)
 
     def decode() -> torch.Tensor:
@@ -1414,11 +1377,9 @@ def test_refreshed_attention_hidden_matches_reexecuted_first_body(draft_width: i
             block_table=torch.tensor(table, device=device, dtype=torch.int32).view(count, 1),
             kv_seq_lens=lengths,
             kv_seq_lens_host_values=[100] * count,
-            is_prefill=False,
-            is_chunked_prefill=False,
             has_kv_shard=False,
         )
-        metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
+        metadata.prepared_attention_state = backend.prepare_metadata(metadata)
         backend.prepare(metadata)
         return backend
 
@@ -1522,7 +1483,7 @@ def test_refreshed_attention_hidden_matches_reexecuted_first_body(draft_width: i
 @pytest.mark.parametrize("graph", [False, True])
 @torch.inference_mode()
 def test_non_causal_decode_matches_live_prefix_without_prefill_flags(width: int, graph: bool) -> None:
-    from xllm.python.attention.backend import LayerCache
+    from xllm.python.attention.backend import AttentionMetadata, LayerCache
     from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
     from xllm.python.model_executor.forward_context import ForwardContext, forward_context
     from xllm.python.model_executor.runners.acl_graph import StaticGraphAttentionMetadata
@@ -1561,10 +1522,8 @@ def test_non_causal_decode_matches_live_prefix_without_prefill_flags(width: int,
             is_causal=False,
         )
         if graph:
-            preparation = runner.prepare_execution(tokens, metadata)
-            assert preparation is not None
-            graph_key = runner.warmup(tokens, tokens, metadata, preparation=preparation)
-            actual = runner.execute(tokens, tokens, metadata, graph_key=graph_key, preparation=preparation)
+            actual = runner.execute(tokens, tokens, cast("AttentionMetadata", metadata))
+            assert actual is not None
         else:
             with forward_context(ForwardContext(backend, device, metadata, caches)):
                 backend.prepare(metadata)

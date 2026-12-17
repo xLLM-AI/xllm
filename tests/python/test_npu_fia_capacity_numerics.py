@@ -134,15 +134,10 @@ def _assert_fia_capacity_graphs(
         q_cu_seq_lens_host_values=list(range(rows + 1)),
         kv_seq_lens=lengths,
         kv_seq_lens_host_values=[512] * rows,
-        paged_kv_indptr=torch.arange(0, (rows + 1) * pages, pages, device=device, dtype=torch.int32),
-        paged_kv_indices=table.reshape(-1).clone(),
-        paged_kv_last_page_len=torch.full((rows,), 127, device=device, dtype=torch.int32),
         linear_state_indices=None,
-        is_prefill=False,
-        is_chunked_prefill=False,
         has_kv_shard=False,
     )
-    metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
+    metadata.prepared_attention_state = backend.prepare_metadata(metadata)
     runner = DecodeAclGraphRunner(
         AttentionProbe(),
         backend,
@@ -154,7 +149,9 @@ def _assert_fia_capacity_graphs(
     )
     runner.bind_layer_caches([cache])
     graph_owners.append(runner)
-    runner.warmup(tokens, positions, metadata, is_graph_warmup=True)
+    preparation = runner.prepare_execution(tokens, metadata, is_graph_warmup=True)
+    assert preparation is not None
+    runner._warmup(tokens, positions, preparation, is_graph_warmup=True)
     entries = runner._graphs
     torch.npu.synchronize()
 
@@ -189,13 +186,11 @@ def _assert_fia_capacity_graphs(
     ):
         current_table = table_host.roll(1, dims=0) if rotate_table else table_host
         table.copy_(current_table)
-        metadata.paged_kv_indices.copy_(current_table.to(device).reshape(-1))
         # Conservative Host bounds select a tier; exact live lengths remain
         # device tensors consumed by the captured mask without CPU readback.
         metadata.kv_seq_lens_host_values[:] = [host_bound] * rows
         lengths.fill_(live)
-        metadata.paged_kv_last_page_len.fill_((live - 1) % page_size + 1)
-        metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
+        metadata.prepared_attention_state = backend.prepare_metadata(metadata)
         output = runner.execute(tokens, positions, metadata)
         torch.npu.synchronize()
         assert output is not None

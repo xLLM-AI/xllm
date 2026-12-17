@@ -29,7 +29,6 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from xllm.python import distributed
 from xllm.python.distributed import collectives
 from xllm.python.distributed import cuda as cuda_collectives
 from xllm.python.models import glm5_2
@@ -63,33 +62,15 @@ def _clear_collective_state():
     reset()
 
 
-class _FakeStore:
-    def __init__(self, topology: list[dict[str, object]] | None = None) -> None:
-        self.values: dict[str, bytes] = {}
-        if topology is not None:
-            for rank, entry in enumerate(topology):
-                self.values[f"xllm/python_collectives/topology/v1/{rank}"] = json.dumps(entry).encode("utf-8")
-
-    def set(self, key: str, value: str) -> None:
-        self.values[key] = value.encode("utf-8")
-
-    def get(self, key: str) -> bytes:
-        return self.values[key]
-
-
 def _mock_process_groups(
     monkeypatch: pytest.MonkeyPatch,
     global_rank: int,
-    topology: list[dict[str, object]] | None = None,
 ):
-    """Stand in for c10d so the rendezvous can be inspected without a world.
-
-    ``new_group`` reports this rank's position inside the membership it is
-    handed, which is what the module checks its caller's rank against.
-    """
-    if topology is None:
-        topology = [{"hostname": "node-0", "device_index": rank} for rank in range(16)]
-    base_store = _FakeStore(topology)
+    base_store = dist.HashStore()
+    for rank in range(16):
+        base_store.set(
+            f"xllm/python_collectives/topology/v1/{rank}", json.dumps({"hostname": "node-0", "device_index": rank})
+        )
     tcp_store = MagicMock(return_value=base_store)
     init_world = MagicMock()
     new_group = MagicMock(
@@ -164,7 +145,7 @@ def _run_glm_ep1_tp_collective(global_rank: int, rendezvous_path: str) -> None:
                 create=True,
             ),
         ):
-            output = moe._combine_expert_outputs(routed, shared)
+            output = moe._combine_expert_outputs(routed, shared, use_mega_moe=False)
 
         expected = torch.tensor([[286.0]])
         torch.testing.assert_close(output, expected)
@@ -528,12 +509,12 @@ def test_symmetric_memory_rejects_incomplete_peer_domain(monkeypatch: pytest.Mon
     assert not cuda_collectives._supports_symmetric_memory(torch.device("cuda:0"), [0, 1], topology)
 
 
-def _symmetric_tensor(dtype: torch.dtype = torch.float32, numel: int = 8) -> MagicMock:
+def _symmetric_tensor(dtype: torch.dtype = torch.float32) -> MagicMock:
     tensor = MagicMock()
     tensor.device = torch.device("cuda:0")
     tensor.dtype = dtype
     tensor.is_contiguous.return_value = True
-    tensor.numel.return_value = numel
+    tensor.numel.return_value = 8
     tensor.element_size.return_value = torch.empty((), dtype=dtype).element_size()
     return tensor
 

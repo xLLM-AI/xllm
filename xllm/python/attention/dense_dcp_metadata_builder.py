@@ -47,8 +47,8 @@ class DenseDcpMetadataBuilder:
 
     def build(self, input_batch: InputBatch, metadata: AttentionMetadata) -> DenseDcpMetadata:
         slots = self._local_slots(input_batch, metadata)
-        q_cu_seq_lens, local_lengths, empty_rows, has_context = self._attention_inputs(input_batch, metadata)
-        block_table = metadata.block_table
+        q_cu_seq_lens, local_lengths, empty_rows, merge, exchange = self._attention_inputs(input_batch, metadata)
+        block_table = metadata.block_table if local_lengths and (not merge or any(local_lengths)) else None
         if block_table is not None:
             block_table = block_table.to(torch.int32)
         return DenseDcpMetadata(
@@ -57,39 +57,21 @@ class DenseDcpMetadataBuilder:
             local_kv_lengths=local_lengths,
             empty_kv_shards=torch.tensor(empty_rows, dtype=torch.bool, device=slots.device).view(-1, 1),
             block_table=block_table,
-            is_prefill=metadata.is_prefill,
-            merge_current_chunk=metadata.is_chunked_prefill
-            or (not metadata.is_prefill and input_batch.num_tokens > len(q_cu_seq_lens) - 1),
-            has_context=has_context,
-            has_local_context=any(local_lengths),
+            merge_current_chunk=merge,
+            exchange_context=exchange,
         )
 
     def allocate_persistent(self, input_batch: InputBatch, metadata: AttentionMetadata) -> DenseDcpMetadata:
-        if metadata.is_prefill or metadata.is_chunked_prefill:
-            raise NotImplementedError("Dense DCP graph metadata supports only decode")
-        q_cu_seq_lens, _, _, _ = self._attention_inputs(input_batch, metadata)
-        query_width = q_cu_seq_lens[1] if len(q_cu_seq_lens) > 1 else 0
-        capacity = input_batch.num_tokens_after_padding
-        if (
-            query_width <= 0
-            or capacity % query_width
-            or q_cu_seq_lens[-1] != input_batch.num_tokens
-            or any(offset != i * query_width for i, offset in enumerate(q_cu_seq_lens))
-        ):
-            raise ValueError("Dense DCP graph requires complete uniform query groups")
         source = self._local_slots(input_batch, metadata)
-        q_cu_seq_lens = list(range(0, capacity + 1, query_width))
+        q_cu_seq_lens = list(metadata.q_cu_seq_lens_host_values)
+        capacity = input_batch.num_tokens_after_padding
         return DenseDcpMetadata(
             local_slot_mapping=torch.full((capacity,), -1, dtype=source.dtype, device=source.device),
             q_cu_seq_lens=q_cu_seq_lens,
             local_kv_lengths=[0] * (len(q_cu_seq_lens) - 1),
             empty_kv_shards=torch.ones((capacity, 1), dtype=torch.bool, device=source.device),
-            # Reuse the runner-owned table; the execution adapter binds it in prepare().
-            block_table=None,
-            is_prefill=False,
-            merge_current_chunk=query_width > 1,
-            has_context=False,
-            has_local_context=False,
+            block_table=metadata.block_table,
+            merge_current_chunk=q_cu_seq_lens[1] > 1,
         )
 
     def update_persistent(
@@ -100,72 +82,54 @@ class DenseDcpMetadataBuilder:
     ) -> None:
         if not isinstance(persistent_metadata, DenseDcpMetadata):
             raise TypeError("Dense DCP received invalid persistent metadata")
-        if metadata.is_prefill or metadata.is_chunked_prefill:
-            raise NotImplementedError("Dense DCP graph metadata supports only decode")
         target = persistent_metadata.local_slot_mapping
         if target.shape != (input_batch.num_tokens_after_padding,):
             raise RuntimeError("Dense DCP metadata capacity does not match the execution batch")
         source = self._local_slots(input_batch, metadata)
         if target.dtype != source.dtype or target.device != source.device:
             raise RuntimeError("Dense DCP local slot dtype or device changed after graph allocation")
-        offsets, local_lengths, empty_rows, has_context = self._attention_inputs(input_batch, metadata)
-        if offsets[-1] != input_batch.num_tokens or offsets != persistent_metadata.q_cu_seq_lens[: len(offsets)]:
-            raise ValueError("Dense DCP query groups must match the captured layout")
+        _, local_lengths, empty_rows, _, _ = self._attention_inputs(input_batch, metadata)
         target[: input_batch.num_tokens].copy_(source)
         target[input_batch.num_tokens :].fill_(-1)
-        padding = target.numel() - input_batch.num_tokens
-        persistent_metadata.local_kv_lengths[:] = local_lengths + [0] * (
-            len(persistent_metadata.q_cu_seq_lens) - 1 - len(local_lengths)
-        )
-        persistent_metadata.empty_kv_shards.copy_(
-            torch.tensor(empty_rows + [True] * padding, dtype=torch.bool, device="cpu").view(-1, 1)
-        )
-        persistent_metadata.has_context = has_context
-        persistent_metadata.has_local_context = any(local_lengths)
+        padding = target.numel() - len(empty_rows)
+        if padding:
+            local_lengths.extend([0] * (len(persistent_metadata.local_kv_lengths) - len(local_lengths)))
+            empty_rows.extend([True] * padding)
+        persistent_metadata.local_kv_lengths[:] = local_lengths
+        persistent_metadata.empty_kv_shards.copy_(torch.tensor(empty_rows, dtype=torch.bool, device="cpu").view(-1, 1))
 
     def _attention_inputs(
         self, input_batch: InputBatch, metadata: AttentionMetadata
-    ) -> tuple[list[int], list[int], list[bool], bool]:
+    ) -> tuple[list[int], list[int], list[bool], bool, bool]:
         if self._kv_layout is None:
             raise RuntimeError("Dense DCP metadata requires bound layer caches")
-        is_prefill = metadata.is_prefill or metadata.is_chunked_prefill
-        is_pure_prefill = metadata.is_prefill and not metadata.is_chunked_prefill
         num_reqs = len(input_batch.query_start_loc) - 1
         if not num_reqs:
             num_tokens = input_batch.num_tokens
-            if is_prefill:
-                q_cu_seq_lens = [0, num_tokens]
-            else:
-                offsets = (
-                    getattr(metadata, "graph_q_cu_seq_lens_host_values", None) or metadata.q_cu_seq_lens_host_values
-                )
-                query_width = offsets[1] if len(offsets) > 1 else 1
-                if (
-                    query_width <= 0
-                    or num_tokens % query_width
-                    or any(offset != i * query_width for i, offset in enumerate(offsets))
-                ):
-                    raise ValueError("Dense DCP dummy tokens must cover complete query groups")
-                q_cu_seq_lens = list(range(0, num_tokens + 1, query_width))
+            offsets = metadata.q_cu_seq_lens_host_values
+            query_width = offsets[1] if len(offsets) > 1 else 1
+            q_cu_seq_lens = list(range(0, num_tokens + 1, query_width))
             global_lengths = [0] * (len(q_cu_seq_lens) - 1)
+            merge = query_width > 1
         else:
             q_cu_seq_lens = list(input_batch.query_start_loc)
             values = metadata.kv_seq_lens_host_values
             if values is None or len(values) < num_reqs:
                 raise RuntimeError("Dense DCP requires one host KV length per execution sequence")
-            global_lengths = values[:num_reqs]
-            if is_pure_prefill:
-                if any(kv != end - start for kv, (start, end) in zip(global_lengths, pairwise(q_cu_seq_lens))):
-                    raise RuntimeError("Dense DCP prefill with cached context requires chunked-prefill metadata")
-                return q_cu_seq_lens, [], [False] * input_batch.num_tokens, False
-            if metadata.is_chunked_prefill or any(end - start > 1 for start, end in pairwise(q_cu_seq_lens)):
+            merge = metadata.block_table is None or any(b - a > 1 for a, b in pairwise(q_cu_seq_lens))
+            if merge:
                 global_lengths = [
-                    kv - (end - start) for kv, (start, end) in zip(global_lengths, pairwise(q_cu_seq_lens), strict=True)
+                    kv - (end - start) for kv, (start, end) in zip(values, pairwise(q_cu_seq_lens), strict=False)
                 ]
-            if any(length < 0 for length in global_lengths):
+            else:
+                global_lengths = values if len(values) == num_reqs else values[:num_reqs]
+            if min(global_lengths) < 0:
                 raise RuntimeError("Dense DCP query length exceeds its KV length")
 
-        if not is_pure_prefill:
+        exchange = not merge or any(global_lengths)
+        if not exchange and num_reqs:
+            return q_cu_seq_lens, [], [], False, False
+        if input_batch.is_padding is None:
             table = metadata.block_table
             if table is None or table.ndim != 2 or table.shape[0] < len(q_cu_seq_lens) - 1:
                 raise RuntimeError("Dense DCP cached attention requires a block-table row per execution sequence")
@@ -177,12 +141,10 @@ class DenseDcpMetadataBuilder:
             for length, (start, end) in zip(local_lengths, pairwise(q_cu_seq_lens), strict=True)
             for _ in range(start, end)
         ]
-        return q_cu_seq_lens, local_lengths, empty_rows, any(global_lengths)
+        return q_cu_seq_lens, local_lengths, empty_rows, merge, exchange
 
     def _local_slots(self, input_batch: InputBatch, metadata: AttentionMetadata) -> torch.Tensor:
-        if not metadata.has_kv_shard:
-            raise RuntimeError("Dense DCP requires upstream KV-shard metadata")
-        if int(metadata.kv_split_size) != self._dcp_size or int(metadata.kv_split_rank) != self._dcp_rank:
+        if metadata.kv_split_size != self._dcp_size or metadata.kv_split_rank != self._dcp_rank:
             raise RuntimeError("Dense DCP metadata topology does not match the active process group")
         slots = metadata.local_slot_mapping
         if slots is None:

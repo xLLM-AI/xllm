@@ -20,7 +20,6 @@ from xllm.python.attention.backend import AttentionBackend, AttentionMetadata
 from xllm.python.model_executor.forward_context import (
     EplbRuntimeState,
     ForwardContext,
-    LayerSynchronizer,
     forward_context,
 )
 from xllm.python.model_executor.input_batch import InputBatch
@@ -38,7 +37,7 @@ class InductorRunner(BaseRunner):
         positions: torch.Tensor,
         metadata: AttentionMetadata,
         input_embedding: torch.Tensor | None = None,
-        layer_synchronizer: LayerSynchronizer | None = None,
+        *,
         eplb: EplbRuntimeState | None = None,
         input_batch: InputBatch | None = None,
     ) -> ModelExecutionOutput:
@@ -50,7 +49,6 @@ class InductorRunner(BaseRunner):
                 self.device,
                 metadata,
                 self.layer_caches,
-                layer_synchronizer=layer_synchronizer,
                 layer_shared_cache=execution_contexts,
                 eplb=eplb,
             )

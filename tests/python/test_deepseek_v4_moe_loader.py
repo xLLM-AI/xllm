@@ -34,15 +34,6 @@ _MOE_QUANT_BUFFER_NAMES = [
 ]
 
 
-@pytest.mark.parametrize(("window", "rows"), [("32", 250), ("64", 614), ("200", 2161), ("512", 5711), (None, 2161)])
-def test_fused_mc2_dispatch_window(window: str | None, rows: int, monkeypatch: pytest.MonkeyPatch) -> None:
-    if window is None:
-        monkeypatch.delenv("HCCL_BUFFSIZE", raising=False)
-    else:
-        monkeypatch.setenv("HCCL_BUFFSIZE", window)
-    assert deepseek_v4_module._dispatch_ffn_combine_row_limit(hidden_size=5120, topk=6) == rows
-
-
 class _StubDeepseekV4MoE(DeepseekV4MoE):
     def __init__(
         self,
@@ -61,7 +52,7 @@ class _StubDeepseekV4MoE(DeepseekV4MoE):
         self.start_expert_id = start_expert_id
         self.num_experts_per_rank = num_experts_per_rank
         self.w4a8_dynamic = False
-        self.pretranspose_w8a8_weights = False
+        self.layer_id = 0
         self.process_calls = 0
         for name in ("experts_w13", "experts_w2"):
             self.register_parameter(
@@ -111,7 +102,7 @@ def test_moe_loader_uses_native_projection_names_and_local_expert_range() -> Non
         num_experts_per_rank=1,
     )
 
-    DeepseekV4ForCausalLM._load_dsv4_moe(mlp, cast("W8A8WeightLoader", loader), "layers.0.", 0)
+    DeepseekV4ForCausalLM._load_dsv4_moe(mlp, cast("W8A8WeightLoader", loader), "layers.0.")
 
     torch.testing.assert_close(copied["model.layers.0.mlp.tid2eid"], tensors[prefix + "gate.tid2eid.weight"])
     torch.testing.assert_close(
@@ -245,7 +236,7 @@ def test_moe_loader_rejects_invalid_quantized_weight_layout(
     mlp, loader = _minimal_moe_loader_state(tensors)
 
     with pytest.raises(ValueError, match=error):
-        DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, "layers.0.", 0)
+        DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, "layers.0.")
 
 
 def test_moe_loader_rejects_missing_quantization_scale() -> None:
@@ -263,7 +254,7 @@ def test_moe_loader_rejects_missing_quantization_scale() -> None:
     mlp, loader = _minimal_moe_loader_state(tensors)
 
     with pytest.raises(KeyError, match=r"experts\.0\.down_proj\.weight_scale"):
-        DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, "layers.0.", 0)
+        DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, "layers.0.")
 
 
 def test_moe_loader_loads_packed_w4a8_expert_tensors() -> None:
@@ -287,7 +278,7 @@ def test_moe_loader_loads_packed_w4a8_expert_tensors() -> None:
     }
     mlp, loader = _minimal_moe_loader_state(tensors)
 
-    DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, "layers.0.", 0)
+    DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, "layers.0.")
 
     assert mlp.w4a8_dynamic
     assert mlp.get_parameter("experts_w13").shape == (1, 4, 4)
@@ -317,7 +308,7 @@ def test_moe_loader_rejects_packed_w4a8_with_odd_hidden_size() -> None:
     mlp.cfg.hidden_size = 5
 
     with pytest.raises(ValueError, match="requires an even hidden size"):
-        DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, "layers.0.", 0)
+        DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, "layers.0.")
 
 
 def test_moe_loader_preserves_legacy_shared_up_projection_scale() -> None:
@@ -334,7 +325,7 @@ def test_moe_loader_preserves_legacy_shared_up_projection_scale() -> None:
     }
     mlp, loader = _minimal_moe_loader_state(tensors)
 
-    DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, "layers.0.", 0)
+    DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, "layers.0.")
 
     torch.testing.assert_close(
         mlp.get_buffer("experts_w13_scale")[0],

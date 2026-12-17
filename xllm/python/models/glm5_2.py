@@ -126,7 +126,6 @@ class Glm52Config:
     kv_lora_rank: int = 512
     qk_nope_head_dim: int = 192
     qk_rope_head_dim: int = 64
-    qk_head_dim: int = 256
     v_head_dim: int = 256
     index_n_heads: int = 32
     index_head_dim: int = 128
@@ -139,13 +138,13 @@ class Glm52Config:
     n_group: int = 1
     topk_group: int = 1
     routed_scaling_factor: float = 2.5
-    topk_method: str = "noaux_tc"
     norm_topk_prob: bool = True
     moe_intermediate_size: int = 2048
     tp_size: int = 1
     tp_rank: int = 0
     ep_size: int = 1
     ep_rank: int = 0
+    num_speculative_tokens: int = 0
     dp_size: int = 1
     dp_rank: int = 0
     cp_size: int = 1
@@ -162,7 +161,6 @@ class Glm52Config:
     index_topk_pattern: str | list[str] | None = None
     indexer_rope_interleave: bool = True
     enable_dsa_multi_stream: bool = False
-    num_nextn_predict_layers: int = 0
     index_share_for_mtp_iteration: bool = False
     enable_mlapo: bool = True
     enable_attn_dp_weight_sharding: bool = False
@@ -235,7 +233,6 @@ class Glm52Config:
             index_topk=int(pick_config_value(d, "index_topk", default=2048)),
             qk_nope_head_dim=int(pick_config_value(d, "qk_nope_head_dim", default=192)),
             qk_rope_head_dim=int(pick_config_value(d, "qk_rope_head_dim", default=64)),
-            qk_head_dim=int(pick_config_value(d, "qk_head_dim", default=256)),
             v_head_dim=int(pick_config_value(d, "v_head_dim", default=256)),
             first_k_dense_replace=int(pick_config_value(d, "first_k_dense_replace", default=3)),
             moe_layer_freq=int(pick_config_value(d, "moe_layer_freq", default=1)),
@@ -247,13 +244,13 @@ class Glm52Config:
             n_group=int(pick_config_value(d, "n_group", default=1)),
             topk_group=int(pick_config_value(d, "topk_group", default=1)),
             routed_scaling_factor=float(pick_config_value(d, "routed_scaling_factor", default=2.5)),
-            topk_method=str(pick_config_value(d, "topk_method", default="noaux_tc")),
             norm_topk_prob=bool(pick_config_value(d, "norm_topk_prob", default=True)),
             moe_intermediate_size=int(pick_config_value(d, "moe_intermediate_size", default=2048)),
             tp_size=tp_size,
             tp_rank=int(pick_config_value(parallel_config, "tp_rank", default=0)),
             ep_size=int(pick_config_value(parallel_config, "ep_size", default=1)),
             ep_rank=int(pick_config_value(parallel_config, "ep_rank", default=0)),
+            num_speculative_tokens=int(pick_config_value(d, "num_speculative_tokens", default=0)),
             dp_size=dp_size,
             dp_rank=int(pick_config_value(parallel_config, "dp_rank", default=0)),
             cp_size=cp_size,
@@ -270,7 +267,6 @@ class Glm52Config:
             index_topk_pattern=d.get("index_topk_pattern"),
             indexer_rope_interleave=bool(pick_config_value(d, "indexer_rope_interleave", default=True)),
             enable_dsa_multi_stream=bool(d.get("enable_dsa_multi_stream", False)),
-            num_nextn_predict_layers=int(pick_config_value(d, "num_nextn_predict_layers", default=0)),
             index_share_for_mtp_iteration=bool(pick_config_value(d, "index_share_for_mtp_iteration", default=False)),
             enable_mlapo=bool(pick_config_value(d, "enable_mlapo", default=True)),
             enable_attn_dp_weight_sharding=bool(pick_config_value(d, "enable_attn_dp_weight_sharding", default=False)),
@@ -521,12 +517,7 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
     def _can_fuse_decode(self) -> bool:
         if not super()._can_fuse_decode():
             return False
-        ctx = get_forward_context()
-        return ctx.cp_context is None and (
-            cast("Glm52Config", self.cfg).layerwise_split_size <= 1
-            or ctx.metadata.is_prefill
-            or ctx.metadata.is_chunked_prefill
-        )
+        return get_forward_context().cp_context is None and cast("Glm52Config", self.cfg).layerwise_split_size <= 1
 
     def _select_topk(
         self,
@@ -545,9 +536,7 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
         key_cos_sin = (rope_cos, rope_sin) if self.cfg.indexer_rope_interleave else (half_rope_cos, half_rope_sin)
         ctx = get_forward_context()
         cp_context = ctx.cp_context
-        layerwise = self.cfg.layerwise_split_size > 1 and not (
-            ctx.metadata.is_prefill or ctx.metadata.is_chunked_prefill
-        )
+        layerwise = cast("Glm52Config", self.cfg).layerwise_split_size > 1
         layer_owner = self.layer_id % self.cfg.layerwise_split_size
         owns_layer_cache = self.cfg.layerwise_split_rank == layer_owner
         if reuse_topk:
@@ -603,10 +592,7 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
         k_pe_3d: torch.Tensor,
         topk: torch.Tensor | None,
     ) -> torch.Tensor:
-        ctx = get_forward_context()
-        layerwise = self.cfg.layerwise_split_size > 1 and not (
-            ctx.metadata.is_prefill or ctx.metadata.is_chunked_prefill
-        )
+        layerwise = cast("Glm52Config", self.cfg).layerwise_split_size > 1
         layer_owner = self.layer_id % self.cfg.layerwise_split_size
         owns_layer_cache = self.cfg.layerwise_split_rank == layer_owner
         if layerwise:
@@ -835,38 +821,20 @@ class Glm52MoE(DeepseekV3MoE):
         device: torch.device,
     ) -> None:
         super().__init__(cfg, device)
-        # EP1 NPU models keep the ordinary reduction and overlap policy.
-        self._enable_moe_finalize_routing = False
         if self.ep_size == 1 and self._expert_parallel_enabled:
             self._gate_overlap_enabled = False
             self._fine_overlap_enabled = False
 
-    def _use_moe_finalize_routing(self, hidden: torch.Tensor) -> bool:
-        if not super()._use_moe_finalize_routing(hidden):
-            return False
-        if hidden.device.type not in ("npu", "privateuseone"):
-            return False
-        return kernels.supports_fused_moe_gmm1(hidden.device)
-
     def _combine_expert_outputs(
         self,
-        routed: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        routed: torch.Tensor,
         shared: torch.Tensor,
-        use_mega_moe: bool = False,
+        use_mega_moe: bool,
     ) -> torch.Tensor:
         if self.ep_size > 1:
             return super()._combine_expert_outputs(routed, shared, use_mega_moe)
 
-        if isinstance(routed, tuple):
-            permuted_output, probs, sorted_indices = routed
-            final = kernels.moe_finalize_routing(
-                permuted_output,
-                shared,
-                probs,
-                sorted_indices,
-            )
-        else:
-            final = routed + shared
+        final = routed + shared
         world, _ = self.expert_shard
         if world > 1:
             # Reduction must cover the same shards used by both expert loaders.
@@ -877,15 +845,7 @@ class Glm52MoE(DeepseekV3MoE):
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
         if self.cfg.enable_attn_dp_weight_sharding:
-            use_mega_moe = self._should_use_mega_moe()
-            # The model already materialized padded DP rows for all layers.
-            if self._fine_overlap_enabled:
-                return self._forward_fine_grained_parallel(hidden)
-            if self._expert_parallel_enabled:
-                return self._forward_parallel(hidden, use_mega_moe)
-            return self._combine_expert_outputs(
-                self._run_routed_experts(hidden, use_mega_moe), self._run_shared_experts(hidden), use_mega_moe
-            )
+            return self._forward_experts(hidden)
         cp_context = get_forward_context().cp_context
         if cp_context is None:
             return super().forward(hidden)

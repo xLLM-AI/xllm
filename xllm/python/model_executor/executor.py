@@ -236,15 +236,8 @@ class ModelExecutor:
             raise ValueError("Python model does not contain an Attention layer")
 
         # GLM-Next mixes DSA (MLA) and KDA (linear-attention) layers with
-        # different head/dim configs; the paged backend only serves the DSA
-        # layers, so it is built from the first DSA layer and the "identical
-        # config across all layers" check is skipped. Non-GLM-Next models keep
-        # the upstream behavior: backend from the first layer plus the
-        # identical-config check. DSA layers are tagged with the
-        # ``is_glm_next_mla`` class attribute so this dispatch does not have to
-        # import glm5_next (that import pulls KDA kernel transitive deps and
-        # fails on builds without them).
-        first_attention = next((layer for layer in attention_layers if getattr(layer, "is_glm_next_mla", False)), None)
+        # different head dimensions. Only DSA layers use the paged backend.
+        first_attention = next((layer for layer in attention_layers if layer.uses_kpool), None)
         if first_attention is None:
             first_attention = attention_layers[0]
             expected_config = self._attention_config(first_attention)
@@ -266,11 +259,8 @@ class ModelExecutor:
         )
 
         self.eager_runner = EagerRunner(execution_model, self.attention_backend, device)
-        # Context-Parallel: shard prefill sequences across the CP group. Decode
-        # stays on the non-CP path (CP is prefill-only, eager-only in v1).
         self.eager_runner.cp_size = cp_size
         self.eager_runner.cp_rank = cp_rank
-        self.layerwise_split_size = int(parallel_config.get("layerwise_split_size", 1))
         self.decode_graph_runner: DecodeCudaGraphRunner | DecodeAclGraphRunner | None = None
         self._serving_acl_graph_logged = False
         self.inductor_runner = None
@@ -309,7 +299,7 @@ class ModelExecutor:
                 execution_model,
                 self.attention_backend,
                 device,
-                max_local_seqs * max_query_width * dp_size,
+                max_local_seqs * max_query_width,
                 int(config["max_position_embeddings"]),
                 dp_size,
                 dp_rank,
@@ -320,14 +310,6 @@ class ModelExecutor:
                 enable_double_buffer=bool(config.get("enable_graph_double_buffer", False)),
                 fixed_dp_graph_layout=dp_size > 1 and model_type == "deepseek_v41" and num_decode_tokens_per_req > 1,
             )
-        self.requires_input_batch_metadata = any(
-            runner is not None and runner.execution_metadata_builders
-            for runner in (
-                self.eager_runner,
-                self.inductor_runner,
-                self.decode_graph_runner,
-            )
-        )
 
     @staticmethod
     def _attention_config(
@@ -373,11 +355,15 @@ class ModelExecutor:
         layer_synchronizer: LayerSynchronizer | None,
         is_decode: bool,
     ) -> bool:
-        if is_decode and layer_synchronizer is None:
-            runner = self.decode_graph_runner
-            if runner is not None and not isinstance(runner, DecodeCudaGraphRunner) and runner.captures_kv_writes:
-                if runner.replay_context_kv(target_hidden, positions, slots):
-                    return True
+        runner = self.decode_graph_runner
+        if (
+            is_decode
+            and layer_synchronizer is None
+            and runner is not None
+            and not isinstance(runner, DecodeCudaGraphRunner)
+            and runner.replay_context_kv(target_hidden, positions, slots)
+        ):
+            return True
         eager_writer = self.execution_model.write_context_kv
         if is_decode:
             eager_writer = getattr(self.execution_model, "write_decode_context_kv", eager_writer)
@@ -386,11 +372,7 @@ class ModelExecutor:
 
     @property
     def prepares_graph_input(self) -> bool:
-        """Whether the worker should call `prepare_graph_input` one step ahead."""
-        from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
-
-        runner = self.decode_graph_runner
-        return isinstance(runner, DecodeAclGraphRunner) and runner.has_prepared_slots
+        return getattr(self.decode_graph_runner, "has_prepared_slots", False)
 
     @torch.inference_mode()
     def prepare_graph_input(
@@ -414,81 +396,51 @@ class ModelExecutor:
         expert_load_data: torch.Tensor | None = None,
         eplb_decode_token_mask: torch.Tensor | None = None,
         is_graph_warmup: bool = False,
-        is_prefilling: Sequence[int] | None = None,
         *,
+        use_cp: bool = False,
+        mixed_dp: bool = False,
         kv_load_synchronizer: KVLoadSynchronizer | None = None,
         kv_load_layers_per_event: int = 1,
         deepstack_input_embeds: tuple[torch.Tensor, ...] | None = None,
     ) -> ModelExecutionOutput:
-        input_batch = None
-        if self.requires_input_batch_metadata:
-            if is_prefilling is None:
-                raise RuntimeError("execution metadata builders require upstream prefill flags")
-            input_batch = InputBatch.from_runtime(
-                input_ids, positions, is_prefilling, metadata.q_cu_seq_lens_host_values
-            )
         if not self._layer_caches:
             raise RuntimeError("KV caches are not bound")
-        if self.layerwise_split_size > 1 and (metadata.is_prefill or metadata.is_chunked_prefill):
-            raise NotImplementedError("Python GLM5.2 layerwise split is decode-only")
-
+        if kv_load_synchronizer is not None and not self.supports_layerwise_kv_load:
+            raise ValueError("Layerwise Host KV load requires a supported eager model")
+        input_batch = None
+        if self.eager_runner.execution_metadata_builders:
+            input_batch = InputBatch.from_runtime(input_ids, positions, metadata.q_cu_seq_lens_host_values)
         eplb = None
         if expert_load_data is not None:
             eplb = EplbRuntimeState(expert_load_data, eplb_decode_token_mask, is_graph_warmup)
-        visual_inputs = {} if deepstack_input_embeds is None else {"deepstack_input_embeds": deepstack_input_embeds}
-        if kv_load_synchronizer is not None:
-            if not self.supports_layerwise_kv_load or not (metadata.is_prefill or metadata.is_chunked_prefill):
-                raise ValueError("Layerwise Host KV load requires a supported eager prefill model")
-            layers = cast("nn.ModuleList", self.execution_model.layers)
-            kv_load = KVLoadContext(kv_load_synchronizer, kv_load_layers_per_event, len(layers))
-            return self.eager_runner.execute(
-                input_ids,
-                positions,
-                metadata,
-                input_embedding,
-                layer_synchronizer,
-                mtp_topk_indices,
-                eplb=eplb,
-                kv_load=kv_load,
-                input_batch=input_batch,
-                **visual_inputs,
-            )
         # Transfer completion events belong to this step. Graph replay cannot
         # record them through Python, and compilation must not retain a prior
         # step's synchronizer. Decode steps without a transfer can use graphs.
-        graph_runner = (
-            self.decode_graph_runner if layer_synchronizer is None and deepstack_input_embeds is None else None
+        can_compile = (
+            not use_cp
+            and layer_synchronizer is None
+            and kv_load_synchronizer is None
+            and deepstack_input_embeds is None
         )
-        if graph_runner is not None and (eplb is None or current_platform.is_npu()):
-            from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
-
-            if isinstance(graph_runner, DecodeAclGraphRunner):
-                preparation = graph_runner.prepare_execution(
-                    input_ids, metadata, input_embedding, mtp_topk_indices, is_graph_warmup=is_graph_warmup
+        graph_runner = self.decode_graph_runner
+        if can_compile and graph_runner is not None and not mixed_dp:
+            if isinstance(graph_runner, DecodeCudaGraphRunner):
+                if input_embedding is None and eplb is None and mtp_topk_indices is None:
+                    output = graph_runner.execute(input_ids, positions, metadata)
+                    if output is not None:
+                        return output
+            else:
+                output = graph_runner.execute(
+                    input_ids,
+                    positions,
+                    metadata,
+                    input_embedding,
+                    mtp_topk_indices,
+                    eplb=eplb,
+                    is_graph_warmup=is_graph_warmup,
+                    input_batch=input_batch,
                 )
-                if preparation is not None:
-                    graph_key = graph_runner.warmup(
-                        input_ids,
-                        positions,
-                        metadata,
-                        input_embedding,
-                        mtp_topk_indices,
-                        eplb=eplb,
-                        preparation=preparation,
-                        is_graph_warmup=is_graph_warmup,
-                        input_batch=input_batch,
-                    )
-                    output = graph_runner.execute(
-                        input_ids,
-                        positions,
-                        metadata,
-                        input_embedding,
-                        mtp_topk_indices,
-                        graph_key=graph_key,
-                        eplb=eplb,
-                        preparation=preparation,
-                        input_batch=input_batch,
-                    )
+                if output is not None:
                     if not is_graph_warmup and not self._serving_acl_graph_logged:
                         logger.info(
                             "Python serving ACL graph replay: model=%s runner=%s rows=%d",
@@ -498,32 +450,19 @@ class ModelExecutor:
                         )
                         self._serving_acl_graph_logged = True
                     return output
-            elif mtp_topk_indices is None and graph_runner.can_execute(input_ids, metadata, input_embedding):
-                # CUDA can_execute only admits previously captured buckets. ACL
-                # captures lazily with scheduler metadata and MTP inputs.
-                return graph_runner.execute(
-                    input_ids,
-                    positions,
-                    metadata,
-                    input_embedding,
-                    eplb=eplb,
-                    input_batch=input_batch,
-                )
-        if (
-            mtp_topk_indices is None
-            and self.inductor_runner is not None
-            and layer_synchronizer is None
-            and deepstack_input_embeds is None
-        ):
+        if can_compile and mtp_topk_indices is None and self.inductor_runner is not None:
             return self.inductor_runner.execute(
                 input_ids,
                 positions,
                 metadata,
                 input_embedding,
-                layer_synchronizer,
                 eplb=eplb,
                 input_batch=input_batch,
             )
+        kv_load = None
+        if kv_load_synchronizer is not None:
+            layers = cast("nn.ModuleList", self.execution_model.layers)
+            kv_load = KVLoadContext(kv_load_synchronizer, kv_load_layers_per_event, len(layers))
         return self.eager_runner.execute(
             input_ids,
             positions,
@@ -533,5 +472,7 @@ class ModelExecutor:
             mtp_topk_indices,
             eplb=eplb,
             input_batch=input_batch,
-            **visual_inputs,
+            use_cp=use_cp,
+            kv_load=kv_load,
+            deepstack_input_embeds=deepstack_input_embeds,
         )

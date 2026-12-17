@@ -147,7 +147,7 @@ class FlashInferBackend(AttentionBackend):
         if not self._kv_caches:
             raise RuntimeError("KV caches are not bound")
         self._metadata = None
-        if metadata.is_prefill and not self._use_xqa:
+        if not graph_mode and not self._use_xqa and metadata.block_table is None:
             self._prefill_ragged_wrapper.plan(
                 metadata.q_cu_seq_lens,
                 metadata.q_cu_seq_lens,
@@ -161,9 +161,9 @@ class FlashInferBackend(AttentionBackend):
             )
             self._active_paged_wrapper = None
         elif (
-            metadata.is_prefill
-            or metadata.is_chunked_prefill
-            or any(end - start > 1 for start, end in pairwise(metadata.q_cu_seq_lens_host_values))
+            len(offsets) > 1 and offsets.step > 1
+            if isinstance(offsets := metadata.q_cu_seq_lens_host_values, range)
+            else any(b - a > 1 for a, b in pairwise(offsets))
         ):
             pages = self._page_inputs(metadata, graph_mode)
             paged, query_indptr = self._paged_query_plan_inputs(metadata, graph_mode)

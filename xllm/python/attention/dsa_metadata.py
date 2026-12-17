@@ -74,10 +74,8 @@ class DsaMetadata:
 
     q_cu_seq_lens: torch.Tensor
     kv_seq_lens: torch.Tensor
-    max_seq_len: int
     q_cu_seq_lens_host_values: Sequence[int]
     kv_seq_lens_host_values: Sequence[int] = ()
-    uses_packed_queries: bool = False
     compressed_positions: dict[int, torch.Tensor] = field(default_factory=dict[int, torch.Tensor])
 
     c4_cos: torch.Tensor | None = None
@@ -303,7 +301,6 @@ class DsaMetadataBuilder:
         new_cache_slots: Sequence[int] | None = None,
         enable_graph: bool = False,
         graph_block_table_capacity_cols: int = 0,
-        max_seq_len: int = 0,
     ) -> DsaMetadata:
         batch_size = len(kv_seq_lens)
         if len(q_cu_seq_lens) != batch_size + 1:
@@ -343,14 +340,18 @@ class DsaMetadataBuilder:
                 compressed.extend([0] * (target - len(compressed)))
                 compressed_positions[ratio] = torch.tensor(compressed, dtype=positions.dtype)
 
-        if batch_size and not isinstance(q_cu_seq_lens, range) and all(i == x for i, x in enumerate(q_cu_seq_lens)):
-            q_cu_seq_lens = range(batch_size + 1)
+        if (
+            batch_size
+            and not isinstance(q_cu_seq_lens, range)
+            and (width := q_cu_seq_lens[1]) > 0
+            and all(offset == i * width for i, offset in enumerate(q_cu_seq_lens))
+        ):
+            q_cu_seq_lens = range(0, q_cu_seq_lens[-1] + 1, width)
         dsa = DsaMetadata(
             q_cu_seq_lens=torch.tensor(q_cu_seq_lens, dtype=torch.int32, device="cpu"),
             kv_seq_lens=torch.tensor(kv_seq_lens, dtype=torch.int32, device="cpu"),
             q_cu_seq_lens_host_values=q_cu_seq_lens,
             kv_seq_lens_host_values=kv_seq_lens,
-            max_seq_len=max(max_seq_len, max(kv_seq_lens, default=0)),
             compressed_positions=compressed_positions,
             is_acl_graph=enable_graph,
         )

@@ -48,7 +48,7 @@ from xllm.python.layers import (
     apply_rotary_half,
     gather_half_rope_cos_sin,
 )
-from xllm.python.layers.moe_parallel import shared_expert_stream
+from xllm.python.layers.moe_parallel import dp_gather_tokens, shared_expert_stream
 from xllm.python.model_executor.cp_utils import (
     CpContext,
     cp_gather_kv,
@@ -116,36 +116,6 @@ def _yarn_get_mscale(scale: float, mscale: float) -> float:
     if scale <= 1:
         return 1.0
     return 0.1 * mscale * math.log(scale) + 1.0
-
-
-def _yarn_find_correction_dim(
-    num_rotations: int,
-    dim: int,
-    base: float,
-    max_position_embeddings: int,
-) -> float:
-    return (dim * math.log(max_position_embeddings / (num_rotations * 2 * math.pi))) / (2 * math.log(base))
-
-
-def _yarn_find_correction_range(
-    low_rot: int,
-    high_rot: int,
-    dim: int,
-    base: float,
-    max_position_embeddings: int,
-) -> tuple[int, int]:
-    low = _yarn_find_correction_dim(low_rot, dim, base, max_position_embeddings)
-    high = _yarn_find_correction_dim(high_rot, dim, base, max_position_embeddings)
-    low = math.floor(low)
-    high = math.ceil(high)
-    return max(low, 0), min(high, dim - 1)
-
-
-def _yarn_linear_ramp_mask(low: float, high: float, dim: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    if low == high:
-        high += 0.001  # Prevent singularity.
-    linear = (torch.arange(dim, dtype=dtype, device=device) - low) / (high - low)
-    return torch.clamp(linear, 0, 1)
 
 
 def _expand_interleave_rope_cos_sin(
@@ -249,14 +219,14 @@ class DeepseekYarnRotaryEmbedding(RotaryEmbedding):
         pos_freqs = base ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32, device=device) / rotary_dim)
         inv_freq_extrapolation = 1.0 / pos_freqs
         inv_freq_interpolation = 1.0 / (scaling_factor * pos_freqs)
-        low, high = _yarn_find_correction_range(
-            beta_fast,
-            beta_slow,
-            rotary_dim,
-            base,
-            max_position_embeddings,
-        )
-        inv_freq_mask = 1 - _yarn_linear_ramp_mask(low, high, rotary_dim // 2, torch.float32, device)
+
+        def correction_dim(rotations: int) -> float:
+            return rotary_dim * math.log(max_position_embeddings / (rotations * 2 * math.pi)) / (2 * math.log(base))
+
+        low = max(math.floor(correction_dim(beta_fast)), 0)
+        high = min(math.ceil(correction_dim(beta_slow)), rotary_dim - 1)
+        ramp = (torch.arange(rotary_dim // 2, dtype=torch.float32, device=device) - low) / (high - low or 0.001)
+        inv_freq_mask = 1 - ramp.clamp(0, 1)
         return inv_freq_interpolation * (1 - inv_freq_mask) + inv_freq_extrapolation * inv_freq_mask
 
 
@@ -296,13 +266,13 @@ class DeepseekV3Config:
     n_group: int = 8
     topk_group: int = 4
     routed_scaling_factor: float = 2.5
-    topk_method: str = "noaux_tc"
     norm_topk_prob: bool = True
     moe_intermediate_size: int = 2048
     tp_size: int = 1  # TP for dense layers (attn, embed, shared expert, lm_head)
     tp_rank: int = 0
     ep_size: int = 1
     ep_rank: int = 0
+    num_speculative_tokens: int = 0
     dp_size: int = 1
     dp_rank: int = 0
     moe_tp_size: int = 1  # TP for routed MoE experts (equals tp_size when ep_size == 1)
@@ -363,13 +333,13 @@ class DeepseekV3Config:
             n_group=int(pick_config_value(d, "n_group", default=8)),
             topk_group=int(pick_config_value(d, "topk_group", default=4)),
             routed_scaling_factor=float(pick_config_value(d, "routed_scaling_factor", default=2.5)),
-            topk_method=str(pick_config_value(d, "topk_method", default="noaux_tc")),
             norm_topk_prob=bool(pick_config_value(d, "norm_topk_prob", default=True)),
             moe_intermediate_size=int(pick_config_value(d, "moe_intermediate_size", default=2048)),
             tp_size=tp_size,
             tp_rank=int(pick_config_value(parallel_config, "tp_rank", default=0)),
             ep_size=int(pick_config_value(parallel_config, "ep_size", default=1)),
             ep_rank=int(pick_config_value(parallel_config, "ep_rank", default=0)),
+            num_speculative_tokens=int(pick_config_value(d, "num_speculative_tokens", default=0)),
             dp_size=int(pick_config_value(parallel_config, "dp_size", default=1)),
             dp_rank=int(pick_config_value(parallel_config, "dp_rank", default=0)),
             moe_tp_size=int(pick_config_value(parallel_config, "moe_tp_size", default=1)),
@@ -720,8 +690,7 @@ class DeepseekV3MLP(nn.Module):
         *,
         swiglu_limit: float = 0.0,
     ) -> torch.Tensor:
-        x_int8, pertoken = kernels.dynamic_quant(x)
-        gate_up = self.gate_up_proj.forward_accumulated(x_int8)
+        gate_up, pertoken = self.quantize_and_project_gate_up(x)
         swiglu_options = {"swiglu_mode": 1, "clamp_limit": swiglu_limit} if 0.0 < swiglu_limit < 1_000_000.0 else {}
         act_int8, act_scale = kernels.dequant_swiglu_quant(
             gate_up,
@@ -738,12 +707,6 @@ class DeepseekV3MLP(nn.Module):
     def quantize_and_project_gate_up(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x_int8, pertoken = kernels.dynamic_quant(x)
         return self.gate_up_proj.forward_accumulated(x_int8), pertoken
-
-    def activate_and_quantize(self, gate_up: torch.Tensor, pertoken: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return kernels.dequant_swiglu_quant(gate_up, self.gate_up_proj.weight_scale, pertoken)
-
-    def project_down(self, act_int8: torch.Tensor, act_scale: torch.Tensor) -> torch.Tensor:
-        return self.down_proj.forward_quantized(act_int8, act_scale)
 
     def _forward_gate_up(
         self,
@@ -1444,6 +1407,8 @@ class DeepseekV3Indexer(nn.Module):
 class DeepseekV3MoE(nn.Module):
     """EP-aware MoE: experts split across EP ranks, intermediate TP-sharded."""
 
+    mega_moe_context: torch.Tensor | None
+
     def __init__(
         self,
         cfg: DeepseekV3Config | Glm52Config,
@@ -1523,16 +1488,16 @@ class DeepseekV3MoE(nn.Module):
         self._expert_parallel_enabled = hasattr(torch, "npu") and device.type in ("npu", "privateuseone")
         self._gate_overlap_enabled = self._expert_parallel_enabled and os.environ.get("XLLM_MOE_GATE_OVERLAP") == "1"
         self._fine_overlap_enabled = self._gate_overlap_enabled and os.environ.get("XLLM_MOE_FINE_OVERLAP") == "1"
-        self._fuse_shared_expert = self._expert_parallel_enabled
         self._shared_expert_start_event: torch.npu.Event | None = None
-        self._gate_done_event: torch.npu.Event | None = None
-        self._shared_expert_done_event: torch.npu.Event | None = None
         self._before_dispatch_event: torch.npu.Event | None = None
-        self._before_gmm2_event: torch.npu.Event | None = None
-        self._mega_moe_enabled = self._can_enable_mega_moe(cfg, device)
         self._mega_moe_ccl_buffer_size = int(getattr(cfg, "mega_moe_ccl_buffer_size", 0))
         self._mega_moe_num_max_tokens_per_rank = int(getattr(cfg, "mega_moe_num_max_tokens_per_rank", 0))
-        if self._mega_moe_enabled:
+        if (
+            self._expert_parallel_enabled
+            and cfg.ep_size > 1
+            and getattr(cfg, "model_type", None) == "glm_moe_dsa"
+            and getattr(cfg, "enable_mega_moe", False)
+        ):
             context = getattr(cfg, "mega_moe_context", None)
             if context is None:
                 raise ValueError("Python MegaMoe requires mega_moe_context.")
@@ -1544,21 +1509,7 @@ class DeepseekV3MoE(nn.Module):
             self._gate_overlap_enabled = False
             self._fine_overlap_enabled = False
         else:
-            self.register_buffer(
-                "mega_moe_context",
-                torch.empty(0, dtype=torch.int32, device=device),
-                persistent=False,
-            )
-
-    @staticmethod
-    def _can_enable_mega_moe(cfg: object, device: torch.device) -> bool:
-        model_type = str(getattr(cfg, "model_type", ""))
-        return (
-            bool(getattr(cfg, "enable_mega_moe", False))
-            and model_type == "glm_moe_dsa"
-            and cfg.ep_size > 1
-            and device.type in ("npu", "privateuseone")
-        )
+            self.mega_moe_context = None
 
     def allocate_experts_w13_for_loading(self) -> None:
         assert self.experts_w13.numel() == 0, "experts_w13 is already loaded"
@@ -1611,7 +1562,7 @@ class DeepseekV3MoE(nn.Module):
                 scales.append(loader.pack_gate_up(src, "weight_scale", world=world, rank=rank).reshape(-1))
             self.experts_w13.data[begin : begin + len(batch)].copy_(torch.stack(weights, dim=0))
             self.experts_w13_scale.data[begin : begin + len(batch)].copy_(torch.stack(scales, dim=0))
-        if self._mega_moe_enabled:
+        if self.mega_moe_context is not None:
             self.mega_moe_w13_scale = kernels.encode_mega_moe_scale(
                 self.experts_w13_scale,
                 torch.zeros_like(self.experts_w13_scale),
@@ -1626,7 +1577,7 @@ class DeepseekV3MoE(nn.Module):
                 dtype=torch.float32,
                 device=self.experts_w2_scale_compute.device,
             )
-            if self._mega_moe_enabled
+            if self.mega_moe_context is not None
             else None
         )
         for begin in range(0, len(local_experts), _EXPERT_LOAD_BATCH_SIZE):
@@ -1661,41 +1612,33 @@ class DeepseekV3MoE(nn.Module):
         )
         self.shared_experts.load_from_checkpoint(loader, mlp_prefix + "shared_experts.")
 
-    def _should_use_mega_moe(self) -> bool:
-        if not self._mega_moe_enabled:
-            return False
-        metadata = get_forward_context().metadata
-        if self.dp_size > 1:
-            dp_is_decode = getattr(metadata, "dp_is_decode", None)
-            if dp_is_decode is None or len(dp_is_decode) != self.dp_size or not all(dp_is_decode):
-                return False
-        return not (metadata.is_prefill or metadata.is_chunked_prefill)
-
-    def _mega_moe_token_mask(self, hidden: torch.Tensor) -> torch.Tensor | None:
-        if hidden.shape[0] == 0:
-            return None
+    def _has_decode_layout(self) -> bool:
         ctx = get_forward_context()
-        graph_mask = getattr(ctx.metadata, "mega_moe_token_mask", None)
-        if graph_mask is not None and (graph_mask.dim() != 1 or graph_mask.numel() != hidden.shape[0]):
-            raise RuntimeError("MegaMoe graph token mask must contain one value per token")
-        return graph_mask
+        cache = ctx.layer_shared_cache
+        if DeepseekV3MoE in cache:
+            return bool(cache[DeepseekV3MoE])
+        metadata = ctx.metadata
+        verify_width = self.cfg.num_speculative_tokens + 1
+        if self.dp_size > 1:
+            counts = getattr(metadata, "raw_dp_execution_token_counts", None) or metadata.dp_execution_token_counts
+            requests = metadata.dp_sequence_counts
+            eligible = len(counts) == len(requests) == self.dp_size and (
+                counts == requests or all(n == verify_width * r for n, r in zip(counts, requests, strict=True))
+            )
+        else:
+            offsets = metadata.q_cu_seq_lens_host_values
+            query_width = offsets[1] if len(offsets) > 1 else 0
+            eligible = query_width in (1, verify_width) and not offsets[0]
+            if eligible and not isinstance(offsets, range):
+                eligible = all(offsets[i] == i * query_width for i in range(2, len(offsets)))
+        cache[DeepseekV3MoE] = eligible
+        return eligible
 
-    def _run_routed_experts(
-        self, hidden: torch.Tensor, use_mega_moe: bool = False
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if use_mega_moe and hidden.shape[0] > self._mega_moe_num_max_tokens_per_rank:
-            raise RuntimeError(
-                "MegaMoe token count exceeds the communication cap: "
-                f"{hidden.shape[0]} > {self._mega_moe_num_max_tokens_per_rank}"
-            )
-        logits = self.gate(hidden)
+    def _run_routed_experts(self, hidden: torch.Tensor, use_mega_moe: bool) -> torch.Tensor:
         if not use_mega_moe:
-            expert_compute = (
-                kernels.grouped_moe_with_routing if self._use_moe_finalize_routing(hidden) else kernels.grouped_moe
-            )
-            return expert_compute(
+            return kernels.grouped_moe(
                 hidden,
-                logits,
+                self.gate(hidden),
                 self.experts_w13,
                 self.experts_w2,
                 self.experts_w13_scale,
@@ -1708,15 +1651,7 @@ class DeepseekV3MoE(nn.Module):
                 self.routed_scaling,
                 [self.local_expert_start, self.local_expert_end],
             )
-        topk_weights, topk_ids = kernels.moe_gate_routing(
-            logits,
-            self.e_score_correction_bias,
-            self.topk,
-            self.topk_group,
-            self.n_group,
-            self.cfg.norm_topk_prob,
-            self.routed_scaling,
-        )
+        topk_weights, topk_ids = self._route_tokens(hidden)
         return kernels.mega_moe(
             self.mega_moe_context,
             hidden.contiguous(),
@@ -1730,22 +1665,8 @@ class DeepseekV3MoE(nn.Module):
             self.ep_size,
             self._mega_moe_ccl_buffer_size,
             self._mega_moe_num_max_tokens_per_rank,
-            self._mega_moe_token_mask(hidden),
+            getattr(get_forward_context().metadata, "mega_moe_token_mask", None) if hidden.shape[0] else None,
         )
-
-    def _use_moe_finalize_routing(self, hidden: torch.Tensor) -> bool:
-        """Return whether this forward may use fused MoE finalization."""
-        return bool(getattr(self, "_enable_moe_finalize_routing", False)) and hidden.shape[0] > 0
-
-    def _run_shared_experts(self, hidden: torch.Tensor) -> torch.Tensor:
-        if self._fuse_shared_expert:
-            output = None
-            context = get_forward_context()
-            if context.execution_state is not None:
-                output_shape = (hidden.shape[0], self.hidden)
-                output = torch.empty(output_shape, dtype=torch.bfloat16, device=hidden.device)
-            return self.shared_experts.forward_dequant_swiglu_quant(hidden, output=output)
-        return self.shared_experts(hidden)
 
     def _combine_expert_outputs(
         self,
@@ -1763,27 +1684,30 @@ class DeepseekV3MoE(nn.Module):
             distributed.all_reduce_(final)
         return final
 
-    def _ensure_expert_parallel_resources(self) -> None:
+    def _forward_experts(self, hidden: torch.Tensor) -> torch.Tensor:
+        if self._fine_overlap_enabled:
+            return self._forward_fine_grained_parallel(hidden)
+        use_mega_moe = False
+        if self.mega_moe_context is not None:
+            mask = getattr(get_forward_context().metadata, "mega_moe_token_mask", None)
+            limit = self._mega_moe_num_max_tokens_per_rank
+            if mask is not None and hidden.shape[0] > limit:
+                raise RuntimeError(f"MegaMoe token count exceeds the communication cap: {hidden.shape[0]} > {limit}")
+            if mask is not None and hidden.shape[0] and mask.shape != (hidden.shape[0],):
+                raise RuntimeError("MegaMoe graph token mask must contain one value per token")
+            use_mega_moe = mask is not None or (hidden.shape[0] <= limit and self._has_decode_layout())
+        if not self._expert_parallel_enabled:
+            routed = self._run_routed_experts(hidden, use_mega_moe)
+            return self._combine_expert_outputs(routed, self.shared_experts(hidden), use_mega_moe)
+
         if self._shared_expert_start_event is None:
             self._shared_expert_start_event = torch.npu.Event()
-        if self._shared_expert_done_event is None:
             self._shared_expert_done_event = torch.npu.Event()
-        if self._gate_overlap_enabled:
-            if self._gate_done_event is None:
+            if self._gate_overlap_enabled:
                 self._gate_done_event = torch.npu.Event()
-        if self._fine_overlap_enabled:
-            if self._before_dispatch_event is None:
-                self._before_dispatch_event = torch.npu.Event()
-            if self._before_gmm2_event is None:
-                self._before_gmm2_event = torch.npu.Event()
-
-    def _forward_parallel(self, hidden: torch.Tensor, use_mega_moe: bool) -> torch.Tensor:
-        self._ensure_expert_parallel_resources()
         shared_stream = shared_expert_stream(hidden.device)
         start_event = self._shared_expert_start_event
         shared_done_event = self._shared_expert_done_event
-        assert start_event is not None
-        assert shared_done_event is not None
 
         current_stream = torch.npu.current_stream()
         start_event.record(current_stream)
@@ -1791,34 +1715,23 @@ class DeepseekV3MoE(nn.Module):
         if self._gate_overlap_enabled:
             gate_stream = _gate_stream(hidden.device)
             gate_done_event = self._gate_done_event
-            assert gate_done_event is not None
 
             gate_stream.wait_event(start_event)
             with torch.npu.stream(gate_stream):
-                logits = self.gate(hidden)
-                topk_weights, topk_ids = kernels.moe_gate_routing(
-                    logits,
-                    self.e_score_correction_bias,
-                    self.topk,
-                    self.topk_group,
-                    self.n_group,
-                    self.cfg.norm_topk_prob,
-                    self.routed_scaling,
-                )
+                topk_weights, topk_ids = self._route_tokens(hidden)
                 gate_done_event.record(gate_stream)
 
-            shared_stream.wait_event(start_event)
-            with torch.npu.stream(shared_stream):
-                shared = self._run_shared_experts(hidden)
-                shared_done_event.record(shared_stream)
+        shared_stream.wait_event(start_event)
+        with torch.npu.stream(shared_stream):
+            output = None
+            if get_forward_context().execution_state is not None:
+                output = torch.empty((hidden.shape[0], self.hidden), dtype=torch.bfloat16, device=hidden.device)
+            shared = self.shared_experts.forward_dequant_swiglu_quant(hidden, output=output)
+            shared_done_event.record(shared_stream)
 
+        if self._gate_overlap_enabled:
             current_stream.wait_event(gate_done_event)
-            expert_compute = (
-                kernels.moe_expert_compute_with_routing
-                if self._use_moe_finalize_routing(hidden)
-                else kernels.moe_expert_compute
-            )
-            routed = expert_compute(
+            routed = kernels.moe_expert_compute(
                 hidden,
                 topk_weights,
                 topk_ids,
@@ -1827,43 +1740,39 @@ class DeepseekV3MoE(nn.Module):
                 self.experts_w13_scale,
                 self.experts_w2_scale_compute,
             )
-            current_stream.wait_event(shared_done_event)
         else:
-            shared_stream.wait_event(start_event)
-            with torch.npu.stream(shared_stream):
-                shared = self._run_shared_experts(hidden)
-                shared_done_event.record(shared_stream)
             routed = self._run_routed_experts(hidden, use_mega_moe)
-            current_stream.wait_event(shared_done_event)
-
+        current_stream.wait_event(shared_done_event)
         return self._combine_expert_outputs(routed, shared, use_mega_moe)
 
+    def _route_tokens(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return kernels.moe_gate_routing(
+            self.gate(hidden),
+            self.e_score_correction_bias,
+            self.topk,
+            self.topk_group,
+            self.n_group,
+            self.cfg.norm_topk_prob,
+            self.routed_scaling,
+        )
+
     def _forward_fine_grained_parallel(self, hidden: torch.Tensor) -> torch.Tensor:
-        self._ensure_expert_parallel_resources()
+        if self._before_dispatch_event is None:
+            self._before_dispatch_event = torch.npu.Event()
+            self._before_gmm2_event = torch.npu.Event()
         shared_stream = shared_expert_stream(hidden.device)
         gate_stream = _gate_stream(hidden.device)
         current_stream = torch.npu.current_stream()
 
         before_dispatch_event = self._before_dispatch_event
         before_gmm2_event = self._before_gmm2_event
-        assert before_dispatch_event is not None
-        assert before_gmm2_event is not None
 
         # Auxiliary streams must fork from and rejoin the ACL Graph capture stream.
         gate_stream.wait_stream(current_stream)
         shared_stream.wait_stream(current_stream)
 
         with torch.npu.stream(gate_stream):
-            logits = self.gate(hidden)
-            topk_weights, topk_ids = kernels.moe_gate_routing(
-                logits,
-                self.e_score_correction_bias,
-                self.topk,
-                self.topk_group,
-                self.n_group,
-                self.cfg.norm_topk_prob,
-                self.routed_scaling,
-            )
+            topk_weights, topk_ids = self._route_tokens(hidden)
 
         with torch.npu.stream(shared_stream):
             gate_up, pertoken = self.shared_experts.quantize_and_project_gate_up(hidden)
@@ -1894,57 +1803,28 @@ class DeepseekV3MoE(nn.Module):
         # Record events before the auxiliary stream waits on them.
         with torch.npu.stream(shared_stream):
             shared_stream.wait_event(before_dispatch_event)
-            act_int8, act_scale = self.shared_experts.activate_and_quantize(gate_up, pertoken)
+            act_int8, act_scale = kernels.dequant_swiglu_quant(
+                gate_up, self.shared_experts.gate_up_proj.weight_scale, pertoken
+            )
             shared_stream.wait_event(before_gmm2_event)
-            shared = self.shared_experts.project_down(act_int8, act_scale)
+            shared = self.shared_experts.down_proj.forward_quantized(act_int8, act_scale)
 
         current_stream.wait_stream(shared_stream)
         return self._combine_expert_outputs(routed, shared, False)
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
-        local_tokens: int = 0
-        padded_tokens: int = 0
-        use_compact_gather: bool = False
-        use_mega_moe = self._should_use_mega_moe()
-        if self.dp_size > 1:
-            ctx = get_forward_context()
-            execution_token_counts = list(ctx.metadata.dp_execution_token_counts)
-            local_tokens = hidden.shape[0]
-            is_graph = ctx.execution_state is not None
-            is_prefill = ctx.metadata.is_prefill or ctx.metadata.is_chunked_prefill
-            dp_is_decode = getattr(ctx.metadata, "dp_is_decode", None)
-            all_decode = dp_is_decode is not None and all(dp_is_decode)
-            if is_graph or is_prefill or not all_decode:
-                padded_tokens = max(execution_token_counts)
-                pad_size = padded_tokens - local_tokens
-                if pad_size > 0:
-                    hidden = torch.nn.functional.pad(hidden, (0, 0, 0, pad_size))
-                hidden = distributed.all_gather(hidden, dim=0, world_size=self.dp_size, group_name="dp")
-            else:
-                use_compact_gather = True
-                hidden = distributed.all_gather_variable(
-                    hidden,
-                    execution_token_counts,
-                    self.dp_rank,
-                    "dp",
-                )
-
-        if self._fine_overlap_enabled:
-            final = self._forward_fine_grained_parallel(hidden)
-        elif self._expert_parallel_enabled:
-            final = self._forward_parallel(hidden, use_mega_moe)
-        else:
-            routed = self._run_routed_experts(hidden, use_mega_moe)
-            shared = self._run_shared_experts(hidden)
-            final = self._combine_expert_outputs(routed, shared, use_mega_moe)
-
-        if use_compact_gather:
-            offset = sum(execution_token_counts[: self.dp_rank])
-            final = final.narrow(0, offset, local_tokens)
-        elif padded_tokens > 0:
-            start = self.dp_rank * padded_tokens
-            final = final.narrow(0, start, local_tokens)
-        return final
+        if self.dp_size == 1:
+            return self._forward_experts(hidden)
+        ctx = get_forward_context()
+        if ctx.execution_state is None and self._has_decode_layout():
+            hidden, state = dp_gather_tokens(hidden, self.dp_size, self.dp_rank)
+            return state.scatter(self._forward_experts(hidden))
+        local_tokens = hidden.shape[0]
+        padded_tokens = max(ctx.metadata.dp_execution_token_counts)
+        if padded_tokens > local_tokens:
+            hidden = torch.nn.functional.pad(hidden, (0, 0, 0, padded_tokens - local_tokens))
+        hidden = distributed.all_gather(hidden, dim=0, world_size=self.dp_size, group_name="dp")
+        return self._forward_experts(hidden).narrow(0, self.dp_rank * padded_tokens, local_tokens)
 
 
 class DeepseekV3DecoderLayer(nn.Module):

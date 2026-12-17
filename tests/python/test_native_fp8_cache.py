@@ -301,8 +301,6 @@ def test_native_attention_matches_dense_reference(
     tails = torch.tensor([1, 3], dtype=torch.int32)
     offsets = [0, 17 - prefix, q.size(0)]
     metadata = SimpleNamespace(
-        is_prefill=prefill,
-        is_chunked_prefill=mixed,
         q_cu_seq_lens_host_values=offsets,
         q_cu_seq_lens=torch.tensor(offsets, device=device, dtype=torch.int32),
         kv_seq_lens_host=torch.tensor([17, 3], dtype=torch.int32),

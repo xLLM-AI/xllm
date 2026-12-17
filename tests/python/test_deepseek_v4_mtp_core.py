@@ -152,7 +152,8 @@ def test_mtp_forward_uses_dummy_flag_from_graph_metadata() -> None:
     metadata = StaticGraphAttentionMetadata(
         slot_mapping=torch.zeros(1, dtype=torch.int32),
         q_cu_seq_lens=torch.arange(2, dtype=torch.int32),
-        q_cu_seq_lens_host_values=[0],
+        q_cu_seq_lens_host_values=range(2),
+        num_actual_requests=0,
         dsa_graph_mode=True,
         dsa_metadata=SimpleNamespace(input_rope_by_ratio={}),
     )

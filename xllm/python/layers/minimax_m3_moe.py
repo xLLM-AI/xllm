@@ -147,10 +147,9 @@ class MiniMaxM3Dispatch:
             parallel.dp_rank,
             metadata.dp_execution_token_counts,
         )
-        graph = in_acl_graph()
         mask = layout.shard(execution.active)
         group = None
-        if self._policy.select(layout.dispatch_tokens, graph=graph) == "mc2":
+        if self._policy.select(layout.dispatch_tokens) == "mc2":
             if self._mc2_group is None:
                 name, rank, size = distributed.moe_ep_hccl_info(hidden.device)
                 if (rank, size) != (parallel.ep_rank, parallel.ep_size):
@@ -160,7 +159,7 @@ class MiniMaxM3Dispatch:
             mask = layout.pad_dispatch(mask)
         # Speculative prefill gives idle DP ranks a full dummy query without
         # KV pages. Graph replay can reuse an idle bucket for live requests.
-        is_dummy = not graph and (
+        is_dummy = not in_acl_graph() and (
             len(metadata.q_cu_seq_lens_host_values) == 1
             or (parallel.dp_size > 1 and metadata.raw_dp_execution_token_counts[parallel.dp_rank] == 0)
         )

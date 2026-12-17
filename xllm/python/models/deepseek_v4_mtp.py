@@ -110,7 +110,11 @@ class DeepseekV4MtpModel(_DeepseekV4ForwardSetup, nn.Module):
         hidden_size = self.cfg.hidden_size
         aux_width = self.cfg.hc_mult * hidden_size
         if input_embedding is None:
-            if len(get_forward_context().metadata.q_cu_seq_lens_host_values) > 1:
+            metadata = get_forward_context().metadata
+            requests = getattr(metadata, "num_actual_requests", None)
+            if requests is None:
+                requests = len(metadata.q_cu_seq_lens_host_values) - 1
+            if requests > 0:
                 message = "DeepSeek-V4 MTP requires input_embedding from the target or previous draft step"
                 raise ValueError(message)
             input_embedding = self.norm.weight.new_zeros((input_ids.shape[0], aux_width), device=input_ids.device)

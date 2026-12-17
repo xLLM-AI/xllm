@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -108,12 +109,12 @@ class FlashComm1MetadataBuilder:
 
     def build(self, input_batch: InputBatch, metadata: ExecutionMetadataSource) -> FlashComm1Context | None:
         num_tokens = input_batch.num_tokens
+        offsets = input_batch.query_start_loc
         if (
-            not (metadata.is_prefill or metadata.is_chunked_prefill)
-            or metadata.is_mixed
-            or len(metadata.q_cu_seq_lens_host_values) == 1
-            or num_tokens == 0
+            input_batch.is_padding is not None
             or num_tokens < self._min_prefill_tokens
+            or len(offsets) < 2
+            or any(end - start <= 1 for start, end in pairwise(offsets))
         ):
             return None
         # Match native FC1's 16-token alignment on each TP rank.

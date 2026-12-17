@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock
 
@@ -76,7 +77,11 @@ def test_real_context_graph_matches_eager_and_preserves_masked_slots(
     with torch.npu.stream(stream):
         metadata = cast(
             "AttentionMetadata",
-            Mock(is_prefill=True, q_cu_seq_lens=torch.tensor([0, 2], dtype=torch.int32)),
+            SimpleNamespace(
+                q_cu_seq_lens=torch.tensor([0, 2], dtype=torch.int32),
+                q_cu_seq_lens_host_values=[0, 2],
+                slot_mapping=None,
+            ),
         )
         graph_runner.prepare_execution(torch.empty(2, dtype=torch.int32), metadata, is_graph_warmup=True)
         assert torch.npu.current_stream() == stream

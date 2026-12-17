@@ -51,16 +51,16 @@ class FiaVisibility:
         *,
         causal: bool = False,
         sliding_window: int = 0,
-        decode_workspace: bool = False,
         borrow: bool = False,
     ) -> dict[str, torch.Tensor]:
         query_width = query.shape[2] if query.ndim == 4 else query.shape[0] // kv_lengths.numel()
+        decode_workspace = causal and not sliding_window
         shared_workspace = decode_workspace and shares_execution_workspace()
         if isinstance(key_positions_or_capacity, int):
             key_positions, kv_capacity = None, key_positions_or_capacity
         else:
             key_positions, kv_capacity = key_positions_or_capacity, key_positions_or_capacity.shape[-1]
-        cache_key = (query_width, kv_capacity, causal, sliding_window, key_positions is not None, decode_workspace)
+        cache_key = (query_width, kv_capacity, causal, sliding_window, key_positions is not None)
         mask = self._live.get(cache_key) if not decode_workspace or shared_workspace else None
         if mask is None:
             lengths = kv_lengths.view(-1, 1, 1, 1)
@@ -75,7 +75,7 @@ class FiaVisibility:
                         lengths.numel() * query_width * kv_capacity, dtype=torch.bool, device=lengths.device
                     ),
                 ).view(shape)
-                if causal and query_width > 1:
+                if query_width > 1:
                     offsets = torch.arange(query_width, dtype=lengths.dtype, device=lengths.device)
                     query_positions = lengths - query_width + offsets.view(1, 1, -1, 1)
                     torch.gt(key_positions, query_positions, out=mask)

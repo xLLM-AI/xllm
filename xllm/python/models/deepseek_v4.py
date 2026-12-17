@@ -33,7 +33,6 @@ linear / MLP / MoE / YaRN-RoPE / weight-loader primitives from
 
 from __future__ import annotations
 
-import os
 import threading
 from dataclasses import dataclass, field
 from functools import partial
@@ -44,11 +43,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch_npu
 from xllm_kernel.ops.gemm import grouped_matmul, pack_fractal_nz
-from xllm_kernel.ops.moe import dispatch_ffn_combine, has_dispatch_ffn_combine, moe_init_routing_v2, moe_token_unpermute
-from xllm_kernel.ops.normalization import has_rms_norm_cast, rms_norm_cast
+from xllm_kernel.ops.moe import moe_init_routing_v2, moe_token_unpermute
 
 if TYPE_CHECKING:
     from xllm.python.attention.csa_attention import DsaAttentionBackend
+    from xllm.python.model_executor.v4_cp_context import DeepseekV4CpContext
 
 from xllm.python import distributed, kernels
 from xllm.python.attention.backend import LayerCache
@@ -62,14 +61,12 @@ from xllm.python.layers.attention import Attention
 from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.linear import ColumnParallelLinear, RowParallelLinear
-from xllm.python.layers.moe_parallel import TokenParallelLayout, dp_gather_tokens, shared_expert_stream
-from xllm.python.model_executor.cp_utils import cp_host_seq_lens
+from xllm.python.layers.moe_parallel import dp_gather_tokens
 from xllm.python.model_executor.forward_context import (
     get_forward_context,
     in_acl_graph,
     record_layer_event,
 )
-from xllm.python.model_executor.v4_cp_context import DeepseekV4CpContext, build_deepseek_v4_cp_context
 from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
 from xllm.python.model_loader.module_loaders import load_w8a8_dynamic_projection
 from xllm.python.model_loader.sharding import mla_head_split
@@ -277,8 +274,6 @@ class DeepseekV4Config:
     moe_tp_rank: int = 0
     ep_size: int = 1
     ep_rank: int = 0
-    cp_size: int = 1
-    cp_rank: int = 0
     dp_size: int = 1
     dp_rank: int = 0
     layers_to_capture: tuple[int, ...] = ()
@@ -286,41 +281,34 @@ class DeepseekV4Config:
 
     @classmethod
     def from_dict(cls: type[_ConfigT], d: dict[str, Any], parallel_config: dict[str, Any]) -> _ConfigT:
-        cp_size = int(parallel_config.get("cp_size", 1))
-        cp_rank = int(parallel_config.get("cp_rank", 0))
-        if cp_size > 1 and not 0 <= cp_rank < cp_size:
-            raise ValueError(f"DeepSeek-V4 CP rank {cp_rank} is outside [0, {cp_size})")
-        rs_raw = d.get("rope_scaling")
-        rs = rs_raw if isinstance(rs_raw, dict) else {}
+        fields = cls._common_fields(d, parallel_config)
+        ratios = [max(1, int(ratio)) for ratio in d.get("compress_ratios", [])]
+        ratios.extend([1] * (fields["n_layers"] - len(ratios)))
+        return cls(
+            **fields,
+            compress_ratios=ratios,
+            n_hash_layers=int(_pick(d, "n_hash_layers", "num_hash_layers", default=3)),
+        )
 
-        def rope_value(
-            model_arg: str,
-            nested_key: str,
-            default: float | int,
-            *legacy_keys: str,
-        ) -> float | int:
-            # PyCausalLM reflects ModelArgs into this dict. DSV4 uses factor,
-            # beta_fast/beta_slow and rope_scaling_attn_factor directly; older
-            # generic aliases may also be present with their zero defaults.
-            for key in (model_arg, *legacy_keys):
-                value = d.get(key)
-                if value not in (None, 0, 0.0):
-                    return value
-            value = rs.get(nested_key)
-            return default if value in (None, 0, 0.0) else value
+    @classmethod
+    def _common_fields(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> dict[str, Any]:
+        rope_scaling: dict[str, Any] | None = d.get("rope_scaling")
 
-        n_layers = int(_pick(d, "num_hidden_layers", "n_layers", default=cls.n_layers))
-        compress_ratios = [1 if int(ratio) <= 1 else int(ratio) for ratio in d.get("compress_ratios", [])]
-        if len(compress_ratios) < n_layers:
-            compress_ratios.extend([1] * (n_layers - len(compress_ratios)))
+        def rope_value(key: str, default: float) -> float:
+            value = None if key == "original_max_position_embeddings" else d.get(key)
+            if value in (None, 0):
+                value = d.get(f"rope_scaling_{key}")
+            if value in (None, 0) and isinstance(rope_scaling, dict):
+                value = rope_scaling.get(key)
+            return default if value in (None, 0) else value
 
         tp_size = int(parallel_config.get("tp_size", 1))
         tp_rank = int(parallel_config.get("tp_rank", 0))
-        return cls(
+        return dict(
             dtype=PyModelBase.resolve_dtype(d),
             model_type=_pick(d, "model_type", default=cls.model_type),
             hidden_size=int(_pick(d, "hidden_size", default=cls.hidden_size)),
-            n_layers=n_layers,
+            n_layers=int(_pick(d, "num_hidden_layers", "n_layers", default=cls.n_layers)),
             n_heads=int(_pick(d, "n_heads", "num_attention_heads", default=64)),
             head_dim=int(_pick(d, "head_dim", default=512)),
             vocab_size=int(_pick(d, "vocab_size", default=129280)),
@@ -328,27 +316,19 @@ class DeepseekV4Config:
             rope_theta=float(_pick(d, "rope_theta", default=10000.0)),
             max_position_embeddings=int(_pick(d, "max_position_embeddings", default=1048576)),
             original_max_position_embeddings=int(
-                rope_value(
-                    "rope_scaling_original_max_position_embeddings",
-                    "original_max_position_embeddings",
-                    65536,
-                )
+                rope_value("original_max_position_embeddings", cls.original_max_position_embeddings)
             ),
-            rope_scaling_factor=float(rope_value("factor", "factor", 16.0, "rope_scaling_factor")),
-            rope_beta_fast=int(rope_value("beta_fast", "beta_fast", 32, "rope_scaling_beta_fast")),
-            rope_beta_slow=int(rope_value("beta_slow", "beta_slow", 1, "rope_scaling_beta_slow")),
+            rope_scaling_factor=float(rope_value("factor", cls.rope_scaling_factor)),
+            rope_beta_fast=int(rope_value("beta_fast", cls.rope_beta_fast)),
+            rope_beta_slow=int(rope_value("beta_slow", cls.rope_beta_slow)),
             q_lora_rank=int(_pick(d, "q_lora_rank", default=cls.q_lora_rank)),
             qk_rope_head_dim=int(_pick(d, "qk_rope_head_dim", default=64)),
             o_lora_rank=int(_pick(d, "o_lora_rank", default=1024)),
             o_groups=int(_pick(d, "o_groups", default=8)),
-            compress_ratios=compress_ratios,
             compress_rope_theta=float(_pick(d, "compress_rope_theta", default=160000.0)),
             sliding_window=d.get("sliding_window", cls.sliding_window),
             causal=_pick(d, "causal", default=cls.causal),
             n_activated_experts=int(_pick(d, "n_activated_experts", "num_experts_per_tok", default=6)),
-            # PyCausalLM reflects the native ModelArgs field as n_hash_layers;
-            # direct Hugging Face config dictionaries use num_hash_layers.
-            n_hash_layers=int(_pick(d, "n_hash_layers", "num_hash_layers", default=3)),
             hc_mult=int(_pick(d, "hc_mult", default=4)),
             hc_sinkhorn_iters=int(_pick(d, "hc_sinkhorn_iters", default=20)),
             hc_eps=float(_pick(d, "hc_eps", default=1e-6)),
@@ -370,8 +350,6 @@ class DeepseekV4Config:
             moe_tp_rank=int(parallel_config.get("moe_tp_rank", 0)),
             ep_size=int(parallel_config.get("ep_size", tp_size)),
             ep_rank=int(parallel_config.get("ep_rank", tp_rank)),
-            cp_size=cp_size,
-            cp_rank=cp_rank,
             dp_size=int(parallel_config.get("dp_size", 1)),
             dp_rank=int(parallel_config.get("dp_rank", 0)),
             layers_to_capture=tuple(int(layer_id) for layer_id in _pick(d, "layers_to_capture", default=[])),
@@ -890,28 +868,6 @@ class DeepseekV4Indexer(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def _dispatch_ffn_combine_row_limit(hidden_size: int, topk: int) -> int:
-    """Maximum W8A8 rows per EP source admitted by the A3 tiler and its HCCL window."""
-    configured = os.environ.get("HCCL_BUFFSIZE")
-    mib = 1024 * 1024
-    # xLLM creates a 512 MiB communicator by default. The kernel's host
-    # tiler independently defaults to 200 MiB and reads a uint16 MiB value.
-    comm_mib = int(configured) if configured else 512
-    tiling_mib = comm_mib if configured and comm_mib <= 65535 else 200
-    row_bytes = topk * hidden_size
-    window = comm_mib * mib
-    dispatch_bytes = ((window // 3 + 511) // 512) * 512
-    limit = min(
-        (tiling_mib - 10) * mib // (3 * row_bytes),
-        dispatch_bytes // row_bytes,
-        (window - dispatch_bytes - 3 * mib) // (2 * row_bytes),
-        mib // (topk * 4),
-    )
-    if limit <= 0:
-        raise ValueError("The HCCL window cannot fit one DispatchFFNCombine input row")
-    return limit
-
-
 class DeepseekV4MoE(nn.Module):
     """DeepSeek-V4 MoE with hash routing.
 
@@ -921,29 +877,19 @@ class DeepseekV4MoE(nn.Module):
     FusedMoEImpl::forward_with_selected_experts.
     """
 
+    pretranspose_w8a8_weights = False
+    fuse_shared_expert_activation = False
+
     def __init__(
         self,
         cfg: DeepseekV4Config,
         layer_id: int,
         device: torch.device,
-        *,
-        fuse_shared_expert_activation: bool = False,
-        fused_mc2_group: str = "",
-        pretranspose_w8a8_weights: bool = False,
     ) -> None:
         super().__init__()
         self.cfg = cfg
         self.layer_id = layer_id
-        self.fuse_shared_expert_activation = fuse_shared_expert_activation
-        self.pretranspose_w8a8_weights = pretranspose_w8a8_weights
         dtype = cfg.dtype
-        self._use_router_norm_cast = (
-            cfg.model_type == "deepseek_v41"
-            and device.type in ("npu", "privateuseone")
-            and dtype == torch.bfloat16
-            and torch.npu.get_device_name(device).startswith("Ascend910_93")
-            and has_rms_norm_cast()
-        )
         self.topk = cfg.n_activated_experts
         self.num_total_experts = cfg.n_routed_experts
         self.routed_scaling = cfg.routed_scaling_factor
@@ -991,26 +937,6 @@ class DeepseekV4MoE(nn.Module):
                 requires_grad=False,
             )
 
-        self._fused_mc2_group = (
-            fused_mc2_group
-            if fused_mc2_group
-            and device.type == "npu"
-            and dtype == torch.bfloat16
-            and self.moe_tp_size == 1
-            and self.ep_size > 1
-            and self.ep_size == cfg.dp_size * cfg.tp_size
-            and self.tid2eid is None
-            and torch.npu.get_device_name(device).startswith("Ascend910_93")
-            else ""
-        )
-        self.mc2_dispatch_row_limit: int | None = None
-        self._dispatch_scales: tuple[torch.Tensor, torch.Tensor] | None = None
-
-        self.gate_bias_vl = None
-        if getattr(cfg, "enable_vision", False) and self.e_score_correction_bias is not None:
-            self.image_token_id = cfg.image_token_id
-            self.gate_bias_vl = nn.Parameter(torch.empty_like(self.e_score_correction_bias), requires_grad=False)
-
         # Expert weights — EP sharded: each rank holds num_experts_per_rank experts
         # (not all n_routed_experts). Mirrors C++ FusedMoEImpl (fused_moe.cpp:605-624).
         self.experts_w13 = nn.Parameter(torch.empty(0, dtype=torch.int8, device=device), requires_grad=False)
@@ -1034,8 +960,6 @@ class DeepseekV4MoE(nn.Module):
         self.shared_expert_gate_is_loaded = False
 
     def process_weights_after_loading(self) -> None:
-        self._dispatch_scales = None
-        self.mc2_dispatch_row_limit = None
         if self.w4a8_dynamic:
             # Match FusedMoEImpl::preprocess_w4a8_dynamic_weights.  Ascend
             # stores each W4 output pair in one int8 row; after transpose the
@@ -1064,8 +988,6 @@ class DeepseekV4MoE(nn.Module):
             self.experts_w13_scale.data = self.experts_w13_scale.data.squeeze(-1).contiguous()
             scale_dtype = torch.bfloat16 if self.shared_expert_gate.weight.dtype == torch.bfloat16 else torch.float32
             self.experts_w2_scale.data = self.experts_w2_scale.data.squeeze(-1).to(scale_dtype).contiguous()
-            if self._fused_mc2_group:
-                self._prepare_fused_mc2()
         self.shared_experts.process_weights_after_loading()
 
     @staticmethod
@@ -1087,158 +1009,24 @@ class DeepseekV4MoE(nn.Module):
             scale.data = self._pack_dequant_scale(transposed)
             bias.data = bias.transpose(1, 2).contiguous().sum(1)
 
-    def _prepare_fused_mc2(self) -> None:
-        if not has_dispatch_ffn_combine():
-            raise RuntimeError("Fused MC2 requires the DispatchFFNCombine NPU operator")
-        self.mc2_dispatch_row_limit = _dispatch_ffn_combine_row_limit(self.cfg.hidden_size, self.topk)
-        # GroupedMatmul and DispatchFFNCombine consume the same logical weight
-        # layout in NZ format. Keep only one expert bank for prefill and decode.
-        torch.npu.config.allow_internal_format = True
-        self.experts_w13.data = torch_npu.npu_format_cast(self.experts_w13, torch_npu.Format.FRACTAL_NZ)
-        self.experts_w2.data = torch_npu.npu_format_cast(self.experts_w2, torch_npu.Format.FRACTAL_NZ)
-        self._dispatch_scales = (
-            self.experts_w13_scale.float().cpu().view(torch.int32).to(torch.int64).to(self.experts_w13.device),
-            self.experts_w2_scale.float().cpu().view(torch.int32).to(torch.int64).to(self.experts_w2.device),
-        )
-
-    def _forward_fused_mc2(
-        self,
-        hidden: torch.Tensor,
-        scales: tuple[torch.Tensor, torch.Tensor],
-        input_norm: nn.Module | None = None,
-        input_ids: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        ctx = get_forward_context()
-        graph = in_acl_graph()
-        key = ("v41_mc2", hidden.shape[0])
-        if key not in ctx.layer_shared_cache:
-            layout = TokenParallelLayout.from_dp(
-                hidden.shape[0],
-                self.cfg.tp_size,
-                self.cfg.tp_rank,
-                self.dp_size,
-                self.dp_rank,
-                ctx.metadata.dp_execution_token_counts,
-            )
-            valid = layout.valid_tokens
-            if not graph and self.dp_size > 1:
-                raw = ctx.metadata.raw_dp_execution_token_counts[self.dp_rank]
-                valid = max(0, min(valid, raw - self.cfg.tp_rank * layout.shard_tokens))
-            active_mask = torch.arange(layout.dispatch_tokens, device=hidden.device) < valid
-            ctx.layer_shared_cache[key] = (layout, active_mask)
-        else:
-            layout, active_mask = ctx.layer_shared_cache[key]
-        local = layout.shard(hidden)
-        if input_norm is not None and self._use_router_norm_cast:
-            local, router_input = rms_norm_cast(local, input_norm.weight, input_norm.eps)
-        else:
-            local = input_norm(local) if input_norm is not None else local
-            router_input = local
-        auxiliary = None
-        if local.device.type in ("npu", "privateuseone"):
-            current = torch.npu.current_stream(local.device)
-            auxiliary = shared_expert_stream(local.device)
-            auxiliary.wait_stream(current)
-            local.record_stream(auxiliary)
-            with torch.npu.stream(auxiliary):
-                shared = self._shared_output(local)
-        gate_ids = None
-        if self.gate_bias_vl is not None and input_ids is not None and not graph:
-            gate_ids = layout.shard(input_ids.reshape(-1))
-        topk_weights, topk_idx = self._route_tokens(router_input, gate_ids)
-        # Every source uses the same EP dispatch capacity. Drop dispatch padding
-        # before gathering the local attention-TP result.
-        dispatch_input = layout.pad_dispatch(local)
-        expert_ids = layout.pad_dispatch(topk_idx.to(torch.int32))
-        expert_weights = layout.pad_dispatch(topk_weights.float())
-        tile_rows = layout.dispatch_tokens
-        input_rows = layout.dispatch_tokens * self.cfg.ep_size
-        if not graph:
-            assert self.mc2_dispatch_row_limit is not None
-            tile_rows = min(tile_rows, self.mc2_dispatch_row_limit)
-            input_rows = sum(ctx.metadata.dp_execution_token_counts) if self.dp_size > 1 else hidden.size(0)
-        if tile_rows == layout.dispatch_tokens:
-            routed = self._dispatch_experts(dispatch_input, expert_ids, expert_weights, active_mask, scales, input_rows)
-        else:
-            # Padding gives every EP rank the same dispatch tiles, including empty DP ranks.
-            routed = torch.cat(
-                [
-                    self._dispatch_experts(x, ids, weights, mask, scales, input_rows)
-                    for x, ids, weights, mask in zip(
-                        dispatch_input.split(tile_rows),
-                        expert_ids.split(tile_rows),
-                        expert_weights.split(tile_rows),
-                        active_mask.split(tile_rows),
-                        strict=True,
-                    )
-                ]
-            )
-        if auxiliary is None:
-            shared = self._shared_output(local)
-        else:
-            current.wait_stream(auxiliary)
-            shared.record_stream(current)
-        return layout.gather(routed[: layout.shard_tokens] + shared, use_decode_tp=True)
-
-    def _dispatch_experts(
-        self,
-        dispatch_input: torch.Tensor,
-        expert_ids: torch.Tensor,
-        expert_weights: torch.Tensor,
-        active_mask: torch.Tensor,
-        scales: tuple[torch.Tensor, torch.Tensor],
-        input_rows: int,
-    ) -> torch.Tensor:
-        return dispatch_ffn_combine(
-            dispatch_input,
-            self.experts_w13,
-            self.experts_w2,
-            expert_ids,
-            scales[0],
-            scales[1],
-            expert_weights,
-            active_mask,
-            self._fused_mc2_group,
-            min(input_rows, dispatch_input.size(0) * self.cfg.ep_size) * self.topk,
-            self.cfg.swiglu_limit,
-            self.cfg.ep_size,
-        )
-
-    def _is_fused_mc2_prefill(self) -> bool:
-        if self.cfg.model_type != "deepseek_v41" or self.tid2eid is not None:
-            return False
-        metadata = get_forward_context().metadata
-        if self.dp_size == 1:
-            return metadata.is_prefill or metadata.is_chunked_prefill
-        # The EP group must make the same choice even if a local DP rank has no prefill rows.
-        return any(
-            rows > 0 and not decode
-            for rows, decode in zip(metadata.raw_dp_execution_token_counts, metadata.dp_is_decode, strict=True)
-        )
-
     def forward(
         self,
         hidden: torch.Tensor,
         input_ids: torch.Tensor | None = None,
-        *,
-        input_norm: nn.Module | None = None,
     ) -> torch.Tensor:
-        if self._dispatch_scales is not None and (in_acl_graph() or self._is_fused_mc2_prefill()):
-            return self._forward_fused_mc2(hidden, self._dispatch_scales, input_norm, input_ids)
-        if input_norm is not None:
-            hidden = input_norm(hidden)
         local_tokens = hidden.shape[0]
-        if self.tid2eid is None and (self.gate_bias_vl is None or in_acl_graph()):
-            input_ids = None
-        elif input_ids is None or input_ids.numel() == 0 or local_tokens % input_ids.numel() != 0:
+        if input_ids is None and self.tid2eid is not None:
             raise RuntimeError("DeepSeek-V4 hash gate requires input_ids for routing")
 
-        hidden, scatter_state = dp_gather_tokens(hidden, self.dp_size, self.dp_rank)
         if input_ids is not None:
+            if not input_ids.numel() or local_tokens % input_ids.numel():
+                raise ValueError("Routing input_ids must evenly cover the token rows")
             input_ids = input_ids.reshape(-1).to(hidden.device)
             repeats = local_tokens // input_ids.numel()
             if repeats != 1:
                 input_ids = input_ids.repeat_interleave(repeats)
+        hidden, scatter_state = dp_gather_tokens(hidden, self.dp_size, self.dp_rank)
+        if input_ids is not None:
             input_ids, _ = dp_gather_tokens(input_ids, self.dp_size, self.dp_rank)
 
         topk_weights, topk_idx = self._route_tokens(hidden, input_ids)
@@ -1321,17 +1109,7 @@ class DeepseekV4MoE(nn.Module):
         return scatter_state.scatter(output)
 
     def _route_tokens(self, hidden: torch.Tensor, input_ids: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
-        logits = self.gate(hidden.to(torch.float32))
-        weights, indices = self._route_with_bias(
-            logits, self.e_score_correction_bias, input_ids if self.tid2eid is not None else None
-        )
-        if self.gate_bias_vl is None or input_ids is None:
-            return weights, indices
-        # The fused gate takes one expert bias per call. Keep the unbiased
-        # weights and expert IDs together when selecting image rows.
-        image_weights, image_indices = self._route_with_bias(logits, self.gate_bias_vl, None)
-        image = (input_ids == self.image_token_id).view(-1, 1)
-        return torch.where(image, image_weights, weights), torch.where(image, image_indices, indices)
+        return self._route_with_bias(self.gate(hidden.float()), self.e_score_correction_bias, input_ids)
 
     def _route_with_bias(
         self, logits: torch.Tensor, bias: torch.Tensor | None, input_ids: torch.Tensor | None
@@ -1373,7 +1151,7 @@ class DeepseekV4MoE(nn.Module):
         also keeps every rank in both process groups in the same collective
         sequence.
         """
-        ep_size = self.cfg.ep_size if self.cfg.ep_size > 0 else self.cfg.tp_size
+        ep_size = self.ep_size
         if distributed is None and (ep_size > 1 or self.moe_tp_size > 1):
             raise RuntimeError("Python distributed collectives are unavailable")
 
@@ -1466,7 +1244,10 @@ class DeepseekV4DecoderLayer(nn.Module):
         if cp_ctx is not None:
             # Gather CP query rows before MoE so every expert collective sees the same token set.
             ffn_input = cp_ctx.gather_restore(ffn_input)
-        ffn_output = self.mlp(ffn_input, input_ids) if isinstance(self.mlp, DeepseekV4MoE) else self.mlp(ffn_input)
+        if isinstance(self.mlp, DeepseekV4MoE) and self.mlp.tid2eid is not None:
+            ffn_output = self.mlp(ffn_input, input_ids)
+        else:
+            ffn_output = self.mlp(ffn_input)
         if cp_ctx is not None:
             # Restore CP-local rows before combining with the local residual and gates.
             ffn_output = cp_ctx.shard_rows(ffn_output)
@@ -1507,19 +1288,7 @@ class _DeepseekV4ForwardSetup:
         context = get_forward_context()
         metadata = context.metadata
         backend = cast("DsaAttentionBackend", context.attention_backend)
-        cp_ctx = None
-        if (
-            self.cfg.cp_size > 1
-            and len(metadata.q_cu_seq_lens_host_values) > 1
-            and (metadata.is_prefill or metadata.is_chunked_prefill)
-        ):
-            cp_ctx = build_deepseek_v4_cp_context(
-                self.cfg.cp_size,
-                self.cfg.cp_rank,
-                *cp_host_seq_lens(metadata, include_prefix=True),
-                positions.device,
-            )
-
+        cp_ctx = context.v4_cp_context
         graph_mode = metadata.dsa_graph_mode
         if not graph_mode or metadata.dsa_metadata is None:
             backend.reset_forward(metadata)
@@ -1725,7 +1494,7 @@ class DeepseekV4ForCausalLM(PyModelBase):
         self._load_dsv4_attention(layer.self_attn, loader, checkpoint_prefix)
         mlp = layer.mlp
         if isinstance(mlp, DeepseekV4MoE):
-            self._load_dsv4_moe(mlp, loader, checkpoint_prefix, layer_id)
+            self._load_dsv4_moe(mlp, loader, checkpoint_prefix)
         else:
             self._load_dsv4_dense_mlp(loader, checkpoint_prefix, layer_id)
         mlp.process_weights_after_loading()
@@ -1834,7 +1603,6 @@ class DeepseekV4ForCausalLM(PyModelBase):
         mlp: DeepseekV4MoE,
         loader: W8A8WeightLoader,
         checkpoint_prefix: str,
-        layer_id: int,
     ) -> None:
         source_prefix = _find_checkpoint_prefix(
             loader,
@@ -1845,6 +1613,7 @@ class DeepseekV4ForCausalLM(PyModelBase):
             message = f"DeepSeek-V4 MoE weights not found under {checkpoint_prefix}"
             raise KeyError(message)
         cfg = mlp.cfg
+        layer_id = mlp.layer_id
         parameter_prefix = f"model.layers.{layer_id}.mlp."
         gate_weight_key = _require_checkpoint_key(
             loader,

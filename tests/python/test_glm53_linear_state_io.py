@@ -90,8 +90,6 @@ def test_merged_spec_verify_uses_remapped_state_indices(
     ssm_cache = torch.arange(16 * 1 * 2 * 2, dtype=torch.float32).reshape(16, 1, 2, 2)
     backend = _backend_for_linear_cache(conv_cache, ssm_cache)
     backend._metadata = SimpleNamespace(
-        is_prefill=False,
-        is_chunked_prefill=False,
         has_initial_state=None,
         linear_state_indices=torch.tensor([1, 3], dtype=torch.int32),
         q_cu_seq_lens=torch.tensor([0, 2, 4], dtype=torch.int32),
@@ -130,8 +128,6 @@ def test_execute_linear_prefill_reads_source_and_writes_live() -> None:
     original_ssm = ssm_cache.clone()
     backend = _backend_for_linear_cache(conv_cache, ssm_cache)
     backend._metadata = SimpleNamespace(
-        is_prefill=True,
-        is_chunked_prefill=False,
         linear_state_indices=torch.tensor([3], dtype=torch.int32),
         linear_state_read_indices=torch.tensor([1], dtype=torch.int32),
         has_initial_state=torch.tensor([1], dtype=torch.int64),
@@ -158,8 +154,6 @@ def test_prefill_gate_fusion_boundary(
 ) -> None:
     backend = _backend_for_linear_cache(torch.zeros(4, 2, 6, dtype=torch.bfloat16), torch.zeros(4, 1, 2, 2))
     backend._metadata = SimpleNamespace(
-        is_prefill=True,
-        is_chunked_prefill=False,
         linear_state_indices=torch.tensor([0], dtype=torch.int32),
         has_initial_state=torch.tensor([False]),
     )
@@ -187,8 +181,6 @@ def test_verify_rejects_invalid_layout_before_mutation(
     ssm_cache = torch.ones(20, 1, 2, 2)
     backend = _backend_for_linear_cache(conv_cache, ssm_cache)
     backend._metadata = SimpleNamespace(
-        is_prefill=False,
-        is_chunked_prefill=False,
         has_initial_state=None,
         linear_state_indices=torch.tensor([1, 3], dtype=torch.int32),
         q_cu_seq_lens=torch.tensor(offsets, dtype=torch.int32),
@@ -211,9 +203,7 @@ def test_verify_rejects_invalid_layout_before_mutation(
 def test_plain_decode_keeps_fused_gate_without_verify_state(kda_test_environment: list[dict[str, Any]]) -> None:
     backend = _backend_for_linear_cache(torch.zeros(4, 2, 6, dtype=torch.bfloat16), torch.zeros(4, 1, 2, 2))
     backend._metadata = SimpleNamespace(
-        is_prefill=False,
-        is_chunked_prefill=False,
-        has_initial_state=torch.ones(2, dtype=torch.bool),
+        has_initial_state=None,
         linear_state_indices=torch.tensor([1, 3], dtype=torch.int32),
         q_cu_seq_lens=torch.arange(3, dtype=torch.int32),
         q_cu_seq_lens_host_values=[0, 1, 2],
@@ -238,8 +228,6 @@ def test_varlen_prefill_uses_one_native_convolution(
 ) -> None:
     backend = _backend_for_linear_cache(torch.zeros(4, 2, 6, dtype=torch.bfloat16), torch.zeros(4, 1, 2, 2))
     backend._metadata = SimpleNamespace(
-        is_prefill=True,
-        is_chunked_prefill=False,
         linear_state_indices=torch.tensor([0, 1, 3], dtype=torch.int32),
         has_initial_state=torch.zeros(3, dtype=torch.bool),
         q_cu_seq_lens=torch.tensor([0, 1, 3, 6], dtype=torch.int32),
@@ -294,8 +282,6 @@ def test_consecutive_verify_widths_preserve_accepted_state(
     for width, count in ((2, 1), (4, 2), (4, 4)):
         offsets = [0, width, 2 * width]
         backend._metadata = SimpleNamespace(
-            is_prefill=False,
-            is_chunked_prefill=False,
             has_initial_state=None,
             linear_state_indices=slots,
             q_cu_seq_lens=torch.tensor(offsets, dtype=torch.int32),

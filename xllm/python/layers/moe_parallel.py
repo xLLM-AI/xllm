@@ -21,7 +21,7 @@ import torch
 
 from xllm.python import distributed
 from xllm.python.distributed.collectives import decode_tp_all_gather
-from xllm.python.model_executor.forward_context import get_forward_context
+from xllm.python.model_executor.forward_context import get_forward_context, in_acl_graph
 
 _SHARED_EXPERT_STREAMS: dict[tuple[str, int | None], torch.npu.Stream] = {}
 
@@ -128,29 +128,28 @@ class Eplv2CommPolicy:
             raise ValueError("EPLv2 communication mode must be auto, mc2 or alltoall")
         if buffer_mb <= 0 or not 0 < token_limit <= 512:
             raise ValueError("EPLv2 requires positive HCCL buffer MB and a MC2 token limit in [1, 512]")
-        if ep_size <= 1 or num_experts <= 0 or num_experts % ep_size or not 0 < topk <= num_experts:
+        if ep_size <= 1 or num_experts % ep_size or not 0 < topk <= num_experts:
             raise ValueError("Invalid EPLv2 expert geometry")
         # A3 fullmesh/default EP window bound, including the default shared
         # slot. CANN specifies the window layout using two-byte activations
         # even when dispatch quantization is enabled; traffic compression does
         # not halve this allocation requirement.
-        local_experts = num_experts // ep_size
         dispatch_row = ((2 * hidden_size + 64 + 511) // 512) * 512
         combine_row = ((2 * hidden_size + 511) // 512) * 512
-        row_bytes = 2 * (local_experts * ep_size * dispatch_row + (topk + 1) * combine_row)
+        row_bytes = 2 * (num_experts * dispatch_row + (topk + 1) * combine_row)
         capacity = min(token_limit, buffer_mb * 1024 * 1024 // row_bytes)
         if not 1024 <= hidden_size <= 8192 or topk > 16:
             capacity = 0
         return cls(capacity, mode)
 
-    def select(self, source_rows: int, *, graph: bool = False) -> str:
+    def select(self, source_rows: int) -> str:
         if source_rows <= 0:
             raise ValueError("EPLv2 source rows must include at least one padded row")
         eligible = source_rows <= self.mc2_capacity
         if self.mode == "mc2" and not eligible:
             raise ValueError(f"EPLv2 MC2 source rows {source_rows} exceed capacity {self.mc2_capacity}")
         backend = "mc2" if self.mode != "alltoall" and eligible else "alltoall"
-        if graph and backend != "mc2":
+        if backend != "mc2" and in_acl_graph():
             raise ValueError("EPLv2 All-to-AllV requires eager execution; Graph rows must fit MC2 capacity")
         return backend
 
@@ -164,7 +163,7 @@ class TokenParallelLayout:
     dispatch_rows: int | None = None
 
     def __post_init__(self) -> None:
-        if self.num_tokens < 0 or self.tp_size <= 0 or not 0 <= self.tp_rank < self.tp_size:
+        if self.num_tokens < 0 or not 0 <= self.tp_rank < self.tp_size:
             raise ValueError("Invalid token-parallel layout")
         if self.dispatch_rows is not None and self.dispatch_rows < self.shard_tokens:
             raise ValueError("EP dispatch capacity must cover the local SP rows")
@@ -180,8 +179,8 @@ class TokenParallelLayout:
         execution_counts: Sequence[int] | None,
     ) -> TokenParallelLayout:
         """Separate TP-local ownership from the EP-wide dispatch capacity."""
-        if dp_size <= 0 or not 0 <= dp_rank < dp_size:
-            raise ValueError("Invalid data-parallel layout")
+        if not 0 <= dp_rank < dp_size or tp_size <= 0:
+            raise ValueError("Invalid parallel layout")
         if dp_size == 1:
             return cls(num_tokens, tp_size, tp_rank)
         if isinstance(execution_counts, torch.Tensor):
@@ -193,10 +192,7 @@ class TokenParallelLayout:
             raise ValueError("DP execution counts must include positive materialized dummy rows")
         if counts[dp_rank] != num_tokens:
             raise ValueError("DP execution count does not match local token rows")
-        local = cls(num_tokens, tp_size, tp_rank)
-        return cls(
-            num_tokens, tp_size, tp_rank, dispatch_rows=max(local.shard_tokens, (max(counts) + tp_size - 1) // tp_size)
-        )
+        return cls(num_tokens, tp_size, tp_rank, dispatch_rows=(max(counts) + tp_size - 1) // tp_size)
 
     @property
     def shard_tokens(self) -> int:

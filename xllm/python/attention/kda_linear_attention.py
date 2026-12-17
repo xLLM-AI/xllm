@@ -79,10 +79,10 @@ class KdaLinearAttentionMixin:
 
         gate_lb = forget_gate.safe_gate_lower_bound
         read_idx, idx = resolve_linear_state_io_indices(metadata)
-        is_prefill = metadata.is_prefill or metadata.is_chunked_prefill
-        initial_state = metadata.has_initial_state
+        has_initial_state = metadata.has_initial_state
+        is_decode = has_initial_state is None
         if (
-            not is_prefill
+            is_decode
             and self._kda_checkpoint_stride is not None
             and self._kda_checkpoint_stride > 1
             and batch_size * seq_len > metadata.q_cu_seq_lens.numel() - 1
@@ -98,9 +98,7 @@ class KdaLinearAttentionMixin:
                 layer_id,
             )
         num_seqs = idx.shape[0] if idx is not None else batch_size
-        flatten_graph_decode = (
-            in_acl_graph() and not is_prefill and batch_size == 1 and num_seqs > 1 and seq_len == num_seqs
-        )
+        flatten_graph_decode = in_acl_graph() and is_decode and batch_size == 1 and num_seqs > 1 and seq_len == num_seqs
         q_cu_list: list[int] = []
         if flatten_graph_decode:
             mixed_qkv = mixed_qkv.transpose(0, 2)
@@ -108,8 +106,7 @@ class KdaLinearAttentionMixin:
             beta = beta.transpose(0, 1)
             raw_gate_proj = raw_gate_proj.transpose(0, 1)
         elif num_seqs != batch_size:
-            offsets = getattr(metadata, "graph_q_cu_seq_lens_host_values", None) or metadata.q_cu_seq_lens_host_values
-            q_cu_list = list(offsets)
+            q_cu_list = list(metadata.q_cu_seq_lens_host_values)
             if len(q_cu_list) != num_seqs + 1:
                 raise RuntimeError("KDA query offsets must match the state rows")
         hidden_shape = (batch_size, seq_len, -1, head_dim)
@@ -141,8 +138,8 @@ class KdaLinearAttentionMixin:
                 conv_write_idx, ssm_write_idx = self._conv_ssm_indices(idx.to(torch.int64), layer_id)
             conv_state = conv_cache_base.index_select(0, conv_read_idx)
             ssm_state = ssm_cache.index_select(0, ssm_read_idx)
-            if initial_state is not None:
-                cold = ~initial_state.bool()
+            if has_initial_state is not None:
+                cold = ~has_initial_state.bool()
                 conv_state.masked_fill_(cold.view(num_seqs, 1, 1), 0)
                 ssm_state.masked_fill_(cold.view(num_seqs, 1, 1, 1), 0)
         scale = 1.0 / (head_dim**0.5)
@@ -153,7 +150,7 @@ class KdaLinearAttentionMixin:
             conv_state,
             q_cu_list,
             int(activation == "silu"),
-            int(not is_prefill),
+            int(is_decode),
         )
         query, key, value = convolved.split(qkv_dim, dim=-1)
         query = query.view(hidden_shape)
@@ -174,7 +171,7 @@ class KdaLinearAttentionMixin:
             if fuse_gate
             else {"use_gate_in_kernel": False}
         )
-        if not is_prefill:
+        if is_decode:
             # decode (incl. multi-token speculative varlen): recurrent_kda on
             # packed TND [T, nh, hd] with cu_seqlens.
             q_tnd = query.reshape(-1, num_heads_local, head_dim).to(torch.bfloat16).contiguous()
@@ -270,7 +267,7 @@ class KdaLinearAttentionMixin:
         device = mixed_qkv.device
         q_cu_seq_lens = metadata.q_cu_seq_lens
         num_seqs = q_cu_seq_lens.numel() - 1
-        offsets = getattr(metadata, "graph_q_cu_seq_lens_host_values", None) or metadata.q_cu_seq_lens_host_values
+        offsets = metadata.q_cu_seq_lens_host_values
         if not num_seqs or len(offsets) != num_seqs + 1 or mixed_qkv.shape[0] != 1 or offsets[-1] != mixed_qkv.shape[2]:
             raise ValueError("KDA checkpoint decode requires one query group per sequence")
         rows_per_seq = offsets[1]

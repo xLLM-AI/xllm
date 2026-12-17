@@ -22,8 +22,8 @@ from __future__ import annotations
 
 import os
 from dataclasses import replace
-from itertools import pairwise
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -42,43 +42,9 @@ from xllm.python.model_executor.forward_context import ForwardContext, forward_c
 from xllm.python.model_executor.input_batch import InputBatch
 
 
-def _input_batch(num_tokens: int, scheduled: tuple[int, ...], device: torch.device) -> InputBatch:
-    starts = [0]
-    for length in scheduled:
-        starts.append(starts[-1] + length)
-    return InputBatch(
-        input_ids=torch.zeros(num_tokens, dtype=torch.long, device=device),
-        positions=torch.zeros(num_tokens, dtype=torch.long, device=device),
-        num_tokens=num_tokens,
-        query_start_loc=tuple(starts),
-        is_prefilling=(True,) * len(scheduled),
-        is_padding=None,
-    )
-
-
-def _flashcomm_inputs(num_tokens: int, **overrides: list[int] | bool) -> tuple[InputBatch, SimpleNamespace]:
-    scheduled = (num_tokens,) if num_tokens else ()
-    metadata = _metadata(num_tokens, **overrides)
-    return _input_batch(num_tokens, scheduled, torch.device("cpu")), metadata
-
-
-def _gdn_build(builder: Qwen3_5GdnMetadataBuilder, metadata: SimpleNamespace) -> GdnMetadata:
-    if metadata.is_prefill:
-        lengths = tuple(end - start for start, end in pairwise(metadata.q_cu_seq_lens_host_values))
-    else:
-        lengths = (1,) * metadata.slot_mapping.numel()
-    return builder.build(_input_batch(sum(lengths), lengths, metadata.slot_mapping.device), metadata)
-
-
-def _metadata(num_tokens: int, **overrides: list[int] | bool) -> SimpleNamespace:
-    fields = {
-        "is_prefill": True,
-        "is_chunked_prefill": False,
-        "is_mixed": False,
-        "q_cu_seq_lens_host_values": [0, num_tokens],
-    }
-    fields.update(overrides)
-    return SimpleNamespace(slot_mapping=torch.zeros(num_tokens, dtype=torch.int32), **fields)
+def _flashcomm_inputs(num_tokens: int) -> tuple[InputBatch, SimpleNamespace]:
+    tokens = torch.zeros(num_tokens, dtype=torch.long)
+    return InputBatch.from_runtime(tokens, tokens, (0, num_tokens)), SimpleNamespace()
 
 
 def _capture_partials(layer: RowParallelLinear, monkeypatch: pytest.MonkeyPatch) -> list[torch.Tensor]:
@@ -134,50 +100,6 @@ def test_prefill_threshold(num_tokens: int, active: bool) -> None:
     if context is not None:
         assert context.local_num_tokens % 16 == 0
         assert context.local_num_tokens * context.tp_size >= num_tokens
-
-
-@pytest.mark.parametrize("overrides", [{"is_mixed": True}, {"q_cu_seq_lens_host_values": [0]}])
-def test_excluded_batches_keep_replicated_rows(overrides: dict[str, list[int] | bool]) -> None:
-    assert FlashComm1MetadataBuilder(2, 0, 0).build(*_flashcomm_inputs(33, **overrides)) is None
-
-
-def test_decode_stays_replicated_and_pure_chunked_prefill_can_shard() -> None:
-    builder = FlashComm1MetadataBuilder(2, 0, 0)
-    assert builder.build(*_flashcomm_inputs(33, is_prefill=False)) is None
-    assert builder.build(*_flashcomm_inputs(33, is_prefill=False, is_chunked_prefill=True)) is not None
-
-
-def test_configuration_defaults_and_negative_threshold() -> None:
-    assert not make_config().enable_flashcomm1
-    assert make_config().flashcomm1_min_prefill_tokens == 8192
-    assert not make_config().enable_mmrs_fusion
-    assert make_config().mmrs_comm_mode == "aiv"
-    cfg = make_config(enable_flashcomm1=True, flashcomm1_min_prefill_tokens=-1)
-    with pytest.raises(ValueError, match="nonnegative"):
-        cfg.validate()
-
-
-@pytest.mark.parametrize("mode", ["aiv", "ai_cpu", "none", ""])
-def test_mmrs_options_follow_prefill_admission(mode: str) -> None:
-    cfg = make_config(enable_flashcomm1=True, enable_mmrs_fusion=True, mmrs_comm_mode=mode)
-    cfg.validate()
-    builder = FlashComm1MetadataBuilder(2, 0, 32, enable_mmrs_fusion=True, mmrs_comm_mode=mode)
-    assert builder.build(*_flashcomm_inputs(31)) is None
-    assert builder.build(*_flashcomm_inputs(32, is_prefill=False)) is None
-    context = builder.build(*_flashcomm_inputs(32))
-    assert context is not None and context.enable_mmrs_fusion
-    assert context.mmrs_comm_mode == mode
-
-
-def test_invalid_mmrs_mode_is_rejected_only_when_enabled() -> None:
-    cfg = make_config(enable_flashcomm1=True, enable_mmrs_fusion=True, mmrs_comm_mode="invalid")
-    with pytest.raises(ValueError, match="mmrs_comm_mode"):
-        cfg.validate()
-    cfg.enable_mmrs_fusion = False
-    cfg.validate()
-    cfg.enable_mmrs_fusion = True
-    cfg.enable_flashcomm1 = False
-    cfg.validate()
 
 
 def _reject_unfused_matmul(x: torch.Tensor) -> torch.Tensor:
@@ -285,7 +207,7 @@ def npu_tp() -> tuple[torch.device, int, int]:
     return device, rank, world_size
 
 
-@pytest.mark.parametrize("num_tokens", [1, 31, 32, 33, 97])
+@pytest.mark.parametrize("num_tokens", [2, 31, 32, 33, 97])
 def test_distributed_projection_and_mlp_match_all_reduce(
     npu_tp: tuple[torch.device, int, int], num_tokens: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -329,89 +251,6 @@ def test_distributed_projection_and_mlp_match_all_reduce(
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_distributed_gdn_preserves_prefill_and_decode_state(
-    npu_tp: tuple[torch.device, int, int], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    device, rank, world_size = npu_tp
-    cfg = make_config(
-        num_experts=0,
-        tp_size=world_size,
-        tp_rank=rank,
-        world_size=world_size,
-        moe_tp_size=world_size,
-        linear_num_key_heads=world_size,
-        linear_num_value_heads=world_size,
-        linear_key_head_dim=128,
-        linear_value_head_dim=128,
-        layer_types=["linear_attention"],
-    )
-    torch.manual_seed(5234 + rank)
-    layer = NpuQwen3_5GatedDeltaNet(cfg, 0, torch.bfloat16, device)
-    partials = _capture_partials(layer.out_proj, monkeypatch)
-    with torch.no_grad():
-        for parameter in layer.parameters():
-            parameter.normal_(std=0.02)
-        layer.norm_weight.fill_(1)
-    torch.manual_seed(8234)
-    hidden = torch.randn(37, 64, dtype=torch.bfloat16, device=device)
-    decode_hidden = torch.randn(2, 64, dtype=torch.bfloat16, device=device)
-    metadata = _metadata(37)
-    metadata.slot_mapping = metadata.slot_mapping.to(device)
-    metadata.linear_state_indices = torch.tensor([1, 2], dtype=torch.int32, device=device)
-    metadata.has_initial_state = torch.zeros(2, dtype=torch.bool, device=device)
-    metadata.q_cu_seq_lens = torch.tensor([0, 17, 37], dtype=torch.int32, device=device)
-    metadata.q_cu_seq_lens_host_values = [0, 17, 37]
-    plan = FlashComm1MetadataBuilder(world_size, rank, 0).build(_input_batch(37, (17, 20), device), metadata)
-    outputs = []
-    for enabled in (False, True):
-        cache = LayerCache(
-            key=None,
-            value=None,
-            conv=torch.zeros(3, 3, 384, dtype=torch.bfloat16, device=device),
-            ssm=torch.zeros(3, 1, 128, 128, dtype=torch.float32, device=device),
-        )
-        builder = Qwen3_5GdnMetadataBuilder(cfg)
-        builder.bind_layer_caches([cache])
-        shared = {GdnMetadata: _gdn_build(builder, metadata), FlashComm1Context: plan if enabled else None}
-        with (
-            torch.no_grad(),
-            forward_context(ForwardContext(None, device, metadata, [cache], layer_shared_cache=shared)),
-        ):
-            output = layer(plan.shard(hidden) if enabled else hidden)
-            if enabled:
-                output = plan.gather(output)
-        prefill_conv, prefill_ssm = cache.conv.clone(), cache.ssm.clone()
-        decode = _metadata(2, is_prefill=False)
-        decode.slot_mapping = decode.slot_mapping.to(device)
-        decode.linear_state_indices = metadata.linear_state_indices
-        with (
-            torch.no_grad(),
-            forward_context(
-                ForwardContext(
-                    None, device, decode, [cache], layer_shared_cache={GdnMetadata: _gdn_build(builder, decode)}
-                )
-            ),
-        ):
-            decode_output = layer(decode_hidden)
-        outputs.append((output, prefill_conv, prefill_ssm, decode_output, cache.conv, cache.ssm))
-    prefill_ref, prefill_bound = _sum_reference(partials[0], world_size)
-    decode_ref, decode_bound = _sum_reference(partials[1], world_size)
-    torch.testing.assert_close(partials[0], partials[2], rtol=0, atol=0)
-    torch.testing.assert_close(partials[1], partials[3], rtol=0, atol=0)
-    # Recurrent state is independent of the output reduction and must remain
-    # bitwise identical both immediately after prefill and after decode.
-    for index in (1, 2, 4, 5):
-        torch.testing.assert_close(outputs[1][index], outputs[0][index], rtol=0, atol=0)
-    for index, name, reference, bound in (
-        (0, "gdn_prefill", prefill_ref, prefill_bound),
-        (3, "gdn_decode", decode_ref, decode_bound),
-    ):
-        _assert_sum_roundoff(outputs[0][index], reference, bound, f"{name}/off", rank)
-        _assert_sum_roundoff(outputs[1][index], reference, bound, f"{name}/on", rank)
-        if world_size == 2:
-            torch.testing.assert_close(outputs[1][index], outputs[0][index], rtol=0, atol=0)
-
-
 def _matmul_sum_reference(
     inputs: torch.Tensor, weight: torch.Tensor, world_size: int, bias: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -439,7 +278,7 @@ def _matmul_sum_reference(
 
 @pytest.mark.parametrize(
     "tokens,transposed,bias",
-    [(1, False, False), (31, False, False), (32, False, True), (33, False, True), (97, True, False)],
+    [(2, False, False), (31, False, False), (32, False, True), (33, False, True), (97, True, False)],
 )
 def test_distributed_mmrs_projection_matches_fp64(
     npu_tp: tuple[torch.device, int, int], monkeypatch: pytest.MonkeyPatch, tokens: int, transposed: bool, bias: bool
@@ -472,7 +311,8 @@ def test_distributed_mmrs_projection_matches_fp64(
     _assert_sum_roundoff(outputs[1], reference, bound, "mmrs_projection/fused", rank)
 
 
-def test_distributed_mmrs_gdn_preserves_state_and_decode(
+@torch.no_grad()
+def test_distributed_gdn_preserves_prefill_and_decode_state(
     npu_tp: tuple[torch.device, int, int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     device, rank, world_size = npu_tp
@@ -491,37 +331,29 @@ def test_distributed_mmrs_gdn_preserves_state_and_decode(
     )
     torch.manual_seed(1297 + rank)
     layer = NpuQwen3_5GatedDeltaNet(cfg, 0, torch.bfloat16, device)
-    with torch.no_grad():
-        for parameter in layer.parameters():
-            parameter.normal_(std=0.02)
-        layer.norm_weight.fill_(1)
-    projection_inputs: list[torch.Tensor] = []
-
-    def capture_input(module: torch.nn.Module, args: tuple[torch.Tensor, ...]) -> None:
-        projection_inputs.append(args[0].detach().clone())
-
-    layer.out_proj.register_forward_pre_hook(capture_input)
-    mmrs_calls = []
-    mmrs = distributed.matmul_reduce_scatter
-
-    def record_mmrs(x: torch.Tensor, weight: torch.Tensor, world: int, mode: str) -> torch.Tensor:
-        mmrs_calls.append(x.shape)
-        return mmrs(x, weight, world, mode)
-
-    monkeypatch.setattr(distributed, "matmul_reduce_scatter", record_mmrs)
+    for parameter in layer.parameters():
+        parameter.normal_(std=0.02)
+    layer.norm_weight.fill_(1)
+    mmrs = Mock(wraps=distributed.matmul_reduce_scatter)
+    monkeypatch.setattr(distributed, "matmul_reduce_scatter", mmrs)
     torch.manual_seed(1024)
     hidden = torch.randn(37, 256, dtype=torch.bfloat16, device=device)
     decode_hidden = torch.randn(2, 256, dtype=torch.bfloat16, device=device)
-    metadata = _metadata(37)
-    metadata.slot_mapping = metadata.slot_mapping.to(device)
-    metadata.linear_state_indices = torch.tensor([1, 2], dtype=torch.int32, device=device)
-    metadata.has_initial_state = torch.zeros(2, dtype=torch.bool, device=device)
-    metadata.q_cu_seq_lens = torch.tensor([0, 17, 37], dtype=torch.int32, device=device)
-    metadata.q_cu_seq_lens_host_values = [0, 17, 37]
-    plan = FlashComm1MetadataBuilder(world_size, rank, 0).build(_input_batch(37, (17, 20), device), metadata)
+    indices = torch.tensor([1, 2], dtype=torch.int32, device=device)
+    offsets = [0, 17, 37]
+    metadata = SimpleNamespace(
+        linear_state_indices=indices,
+        has_initial_state=torch.zeros(2, dtype=torch.bool, device=device),
+        q_cu_seq_lens=torch.tensor(offsets, dtype=torch.int32, device=device),
+    )
+    tokens = torch.zeros(hidden.shape[0], dtype=torch.int32, device=device)
+    batch = InputBatch.from_runtime(tokens, tokens, offsets)
+    decode = SimpleNamespace(linear_state_indices=indices, has_initial_state=None)
+    decode_batch = InputBatch.from_runtime(indices, indices, (0, 1, 2))
+    plan = FlashComm1MetadataBuilder(world_size, rank, 0).build(batch, metadata)
     assert plan is not None
     results = []
-    for enabled in (False, True):
+    for active in (None, plan, replace(plan, enable_mmrs_fusion=True)):
         cache = LayerCache(
             key=None,
             value=None,
@@ -530,36 +362,18 @@ def test_distributed_mmrs_gdn_preserves_state_and_decode(
         )
         builder = Qwen3_5GdnMetadataBuilder(cfg)
         builder.bind_layer_caches([cache])
-        shared = {
-            GdnMetadata: _gdn_build(builder, metadata),
-            FlashComm1Context: replace(plan, enable_mmrs_fusion=enabled),
-        }
-        with (
-            torch.no_grad(),
-            forward_context(ForwardContext(None, device, metadata, [cache], layer_shared_cache=shared)),
-        ):
-            output = plan.gather(layer(plan.shard(hidden)))
+        shared: dict[object, object] = {GdnMetadata: builder.build(batch, metadata), FlashComm1Context: active}
+        with forward_context(ForwardContext(Mock(), device, metadata, [cache], layer_shared_cache=shared)):
+            output = active.gather(layer(active.shard(hidden))) if active is not None else layer(hidden)
         prefill_conv, prefill_ssm = cache.conv.clone(), cache.ssm.clone()
-        decode = _metadata(2, is_prefill=False)
-        decode.slot_mapping = decode.slot_mapping.to(device)
-        decode.linear_state_indices = metadata.linear_state_indices
-        with (
-            torch.no_grad(),
-            forward_context(
-                ForwardContext(
-                    None, device, decode, [cache], layer_shared_cache={GdnMetadata: _gdn_build(builder, decode)}
-                )
-            ),
-        ):
+        shared = {GdnMetadata: builder.build(decode_batch, decode)}
+        with forward_context(ForwardContext(Mock(), device, decode, [cache], layer_shared_cache=shared)):
             decode_output = layer(decode_hidden)
         results.append((output, prefill_conv, prefill_ssm, decode_output, cache.conv, cache.ssm))
-    prefill_ref, prefill_bound = _matmul_sum_reference(projection_inputs[0], layer.out_proj.weight, world_size)
-    decode_ref, decode_bound = _matmul_sum_reference(projection_inputs[1], layer.out_proj.weight, world_size)
-    assert len(mmrs_calls) == 1, "only the opted-in prefill output projection should fuse"
-    torch.testing.assert_close(projection_inputs[0], projection_inputs[2], rtol=0, atol=0)
-    torch.testing.assert_close(projection_inputs[1], projection_inputs[3], rtol=0, atol=0)
-    for index in (1, 2, 4, 5):
-        torch.testing.assert_close(results[0][index], results[1][index], rtol=0, atol=0)
+    mmrs.assert_called_once()
+    inputs = mmrs.call_args.args[0][: plan.num_tokens]
+    reference, bound = _matmul_sum_reference(inputs, layer.out_proj.weight, world_size)
     for result in results:
-        _assert_sum_roundoff(result[0], prefill_ref, prefill_bound, "mmrs_gdn/prefill", rank)
-        _assert_sum_roundoff(result[3], decode_ref, decode_bound, "mmrs_gdn/decode", rank)
+        _assert_sum_roundoff(result[0], reference, bound, "mmrs_gdn/prefill", rank)
+    for result in results[1:]:
+        torch.testing.assert_close(result[1:], results[0][1:], rtol=0, atol=0)

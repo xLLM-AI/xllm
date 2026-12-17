@@ -78,10 +78,11 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
   PyCausalLM* py_causal_lm_;
   torch::Device device_;
   bool enable_mla_ = false;
+  bool layerwise_split_;
+  bool context_parallel_;
   std::optional<KVShardLayout> kv_shard_layout_;
 
   pybind11::object py_executor_;
-  bool requires_input_batch_metadata_ = false;
   std::atomic<bool> prepares_graph_input_{false};
   // The prepare thread writes this for the batch the compute thread then runs.
   std::mutex prepared_metadata_mutex_;

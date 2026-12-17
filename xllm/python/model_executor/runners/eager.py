@@ -14,10 +14,12 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
+
 import torch
 
 from xllm.python.attention.backend import AttentionMetadata
-from xllm.python.model_executor.cp_utils import build_cp_context, cp_host_seq_lens
+from xllm.python.model_executor.cp_utils import build_cp_context
 from xllm.python.model_executor.forward_context import (
     EplbRuntimeState,
     ForwardContext,
@@ -27,11 +29,10 @@ from xllm.python.model_executor.forward_context import (
 )
 from xllm.python.model_executor.input_batch import InputBatch
 from xllm.python.model_executor.runners.base import BaseRunner, ModelExecutionOutput
+from xllm.python.model_executor.v4_cp_context import build_deepseek_v4_cp_context
 
 
 class EagerRunner(BaseRunner):
-    # Context-Parallel config, set by ModelExecutor when cp_size > 1. CP shards
-    # the prefill sequence across these ranks; decode is left on the non-CP path.
     cp_size: int = 1
     cp_rank: int = 0
 
@@ -44,43 +45,41 @@ class EagerRunner(BaseRunner):
         layer_synchronizer: LayerSynchronizer | None = None,
         mtp_topk_indices: torch.Tensor | None = None,
         *,
+        use_cp: bool = False,
         eplb: EplbRuntimeState | None = None,
         kv_load: KVLoadContext | None = None,
         input_batch: InputBatch | None = None,
         deepstack_input_embeds: tuple[torch.Tensor, ...] | None = None,
     ) -> ModelExecutionOutput:
-        cp_context = None
-        is_mla = self.attention_backend.is_mla
-        use_cp_context = (
-            self.cp_size > 1
-            and len(metadata.q_cu_seq_lens_host_values) > 1
-            and (metadata.is_prefill or (is_mla and metadata.is_chunked_prefill))
-        )
-        if use_cp_context and is_mla and metadata.is_mixed:
-            raise NotImplementedError("Python Context-Parallel does not support mixed batches")
-        if use_cp_context:
-            q_cu_seq_lens, kv_seq_lens = cp_host_seq_lens(metadata, include_prefix=is_mla)
-            packed_rows = metadata.q_cu_seq_lens_host_values[-1]
-            if input_ids.ndim != 1 or input_ids.numel() != packed_rows:
-                raise ValueError("CP packed input_ids must contain one token per host query row")
-            if positions.ndim != 1 or positions.numel() != packed_rows:
-                raise ValueError("CP packed positions must contain one position per host query row")
+        cp_context = v4_cp_context = None
+        idle_cp_rank = use_cp and len(metadata.q_cu_seq_lens_host_values) == 1
+        if use_cp and not idle_cp_rank:
+            offsets = metadata.q_cu_seq_lens_host_values
+            from xllm.python.attention.dsa_attention import DsaAttentionBackend
+
+            packed_rows = offsets[-1]
+            if input_ids.shape != (packed_rows,) or positions.shape != input_ids.shape:
+                raise ValueError("CP requires one token and position per host query row")
             if input_embedding is not None and (input_embedding.ndim == 0 or input_embedding.shape[0] != packed_rows):
                 raise ValueError("CP packed input_embedding must contain one embedding per host query row")
-            if self.attention_backend.uses_executor_cp_context:
-                cp_context = build_cp_context(
-                    q_cu_seq_lens,
-                    kv_seq_lens,
-                    self.cp_size,
-                    self.cp_rank,
-                    self.device,
-                )
+            kv_lens = metadata.kv_seq_lens_host_values or ()
+            backend = self.attention_backend
+            dsa = isinstance(backend, DsaAttentionBackend)
+            if not kv_lens and (dsa or backend.is_mla):
+                raise RuntimeError("Python Context-Parallel requires host KV sequence lengths")
+            if dsa:
+                v4_cp_context = build_deepseek_v4_cp_context(self.cp_size, self.cp_rank, offsets, kv_lens, self.device)
+            elif (
+                backend.is_mla
+                or not kv_lens
+                or all(end - start == kv for (start, end), kv in zip(pairwise(offsets), kv_lens, strict=True))
+            ):
+                cp_context = build_cp_context(offsets, kv_lens or None, self.cp_size, self.cp_rank, self.device)
 
         # Admission and context construction must finish before prepare(). A
         # sharded MLA backend enters CP collectives during prepare, so rejecting
         # unsupported batches afterwards could leave peer ranks deadlocked.
         execution_contexts = self._build_execution_contexts(metadata, input_batch)
-        self.attention_backend.prepare(metadata)
 
         with forward_context(
             ForwardContext(
@@ -91,10 +90,13 @@ class EagerRunner(BaseRunner):
                 layer_synchronizer=layer_synchronizer,
                 layer_shared_cache=execution_contexts,
                 cp_context=cp_context,
+                idle_cp_rank=idle_cp_rank,
+                v4_cp_context=v4_cp_context,
                 eplb=eplb,
                 kv_load=kv_load,
             )
         ):
+            self.attention_backend.prepare(metadata)
             if deepstack_input_embeds is not None:
                 output = self.model(
                     input_ids, positions, input_embedding, deepstack_input_embeds=deepstack_input_embeds

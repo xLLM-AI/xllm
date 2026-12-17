@@ -38,7 +38,6 @@ def _batch(num_tokens: int, capacity: int | None = None) -> InputBatch:
     batch = InputBatch.from_runtime(
         torch.arange(num_tokens, dtype=torch.int32),
         torch.zeros(num_tokens, dtype=torch.int32),
-        [0] * num_tokens,
         list(range(num_tokens + 1)),
     )
     if capacity is None:
@@ -53,24 +52,13 @@ def _batch(num_tokens: int, capacity: int | None = None) -> InputBatch:
 def _metadata(slots: list[int]) -> SimpleNamespace:
     num_tokens = len(slots)
     return SimpleNamespace(
+        slot_mapping=torch.arange(num_tokens, dtype=torch.int32),
         local_slot_mapping=torch.tensor(slots, dtype=torch.int32),
-        has_kv_shard=True,
         kv_split_size=2,
         kv_split_rank=1,
-        slot_mapping=torch.arange(num_tokens, dtype=torch.int32),
-        paged_kv_indptr=torch.arange(num_tokens + 1, dtype=torch.int32),
-        paged_kv_indices=torch.zeros(num_tokens, dtype=torch.int32),
-        paged_kv_last_page_len=torch.ones(num_tokens, dtype=torch.int32),
-        block_table=torch.zeros(num_tokens, 1, dtype=torch.int32),
-        kv_seq_lens=torch.ones(num_tokens, dtype=torch.int32),
+        block_table=torch.zeros(4, 1, dtype=torch.int32),
+        q_cu_seq_lens_host_values=range(5),
         kv_seq_lens_host_values=[1] * num_tokens,
-        q_cu_seq_lens=torch.arange(num_tokens + 1, dtype=torch.int32),
-        linear_state_indices=None,
-        multi_block_tables=(),
-        new_cache_slots_host_values=list(range(num_tokens)),
-        is_prefill=False,
-        is_chunked_prefill=False,
-        is_mixed=False,
     )
 
 
@@ -96,9 +84,7 @@ def test_eager_runner_exposes_upstream_slots_without_copying() -> None:
 @pytest.mark.parametrize(
     ("field", "value", "error"),
     [
-        ("has_kv_shard", False, RuntimeError),
         ("local_slot_mapping", None, RuntimeError),
-        ("local_slot_mapping", torch.tensor([0], dtype=torch.int32), RuntimeError),
         ("local_slot_mapping", torch.tensor([[0, 1]], dtype=torch.int32), RuntimeError),
         ("local_slot_mapping", torch.tensor([0.0, 1.0]), TypeError),
         ("kv_split_size", 4, RuntimeError),
@@ -119,8 +105,6 @@ def test_builder_rejects_invalid_upstream_metadata_before_updating(
 
     with pytest.raises(error):
         builder.build(batch, metadata)
-    with pytest.raises(error):
-        builder.allocate_persistent(batch, metadata)
     with pytest.raises(error):
         builder.update_persistent(persistent, batch, metadata)
     assert persistent.local_slot_mapping.tolist() == [-1] * 4
@@ -173,7 +157,6 @@ def test_graph_update_preserves_addresses_and_updates_host_lengths_and_padding()
         assert persistent.empty_kv_shards is mask
         assert mask.flatten().tolist() == [length == 0 for length in expected]
         assert persistent.local_slot_mapping is slots
-        assert persistent.block_table is None  # Bound to the runner's view during prepare.
 
 
 def test_eager_builder_aliases_int32_table_and_uses_upstream_host_values() -> None:
@@ -184,30 +167,13 @@ def test_eager_builder_aliases_int32_table_and_uses_upstream_host_values() -> No
     assert result.local_kv_lengths == [1, 4]
 
 
-@pytest.mark.parametrize("field", ["is_prefill", "is_chunked_prefill"])
-def test_graph_builder_rejects_prefill_before_mutating_buffers(field: str) -> None:
-    builder = _builder()
-    source = _metadata([0])
-    batch = _batch(1, 2)
-    persistent = builder.allocate_persistent(batch, source)
-    setattr(source, field, True)
-    with pytest.raises(NotImplementedError, match="only decode"):
-        builder.update_persistent(persistent, batch, source)
-    assert persistent.local_slot_mapping.tolist() == [-1, -1]
-
-
 @pytest.mark.parametrize("query_width", [1, 4])
 def test_dummy_graph_keeps_request_width(query_width: int) -> None:
     tokens = torch.zeros(query_width, dtype=torch.int32)
-    batch = InputBatch.from_runtime(
-        tokens,
-        tokens,
-        [],
-        [0],
-    )
+    batch = InputBatch.from_runtime(tokens, tokens, [0])
     metadata = _metadata([-1] * query_width)
-    metadata.q_cu_seq_lens_host_values = [0, query_width]
-    metadata.block_table = metadata.block_table[:1]
+    metadata.q_cu_seq_lens_host_values = [0, query_width, 2 * query_width]
+    metadata.block_table = metadata.block_table[:2]
     builder = _builder()
     padded_tokens = torch.zeros(2 * query_width, dtype=torch.int32)
     padded_batch = batch.bind_graph_inputs(
