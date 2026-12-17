@@ -16,7 +16,7 @@ dynamic = ["version"]
 xllm-service = "xllm_service.launch_server:main"
 
 [tool.setuptools]
-packages = ["xllm_service"]
+py-modules = ["xllm_service.launch_server"]
 package-dir = {xllm_service = "."}
 include-package-data = false
 
