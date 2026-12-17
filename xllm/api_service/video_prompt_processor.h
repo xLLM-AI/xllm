@@ -1,0 +1,182 @@
+/* Copyright 2026 The xLLM Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#pragma once
+
+#include <pybind11/stl.h>
+
+#include <tuple>
+
+#include "core/framework/config/dit_config.h"
+#include "core/framework/request/dit_request_params.h"
+#include "core/util/pybind_helper.h"
+
+namespace xllm {
+
+class __attribute__((visibility("hidden"))) VideoPrompt final {
+ public:
+  ~VideoPrompt() {
+    clear_python_object(cached);
+    clear_python_object(spec);
+  }
+  pybind11::object cached;
+  bool cache_hit = false;
+  pybind11::object spec;
+  proto::VideoGenerationRequest request;
+  int32_t frames = 0;
+  int32_t count = 0;
+  std::string task;
+  std::string size;
+};
+
+class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
+ public:
+  VideoPromptProcessor(const std::string& path, const std::string& model) {
+    CHECK(Py_IsInitialized())
+        << "Video prompt encoding requires the Python runtime";
+    const auto& config = DiTConfig::get_instance();
+    pybind11::gil_scoped_acquire gil;
+    encoder_ = pybind11::module_::import("xllm.python.dit.video_request")
+                   .attr("VideoPromptEncoder")(
+                       path,
+                       model,
+                       config.dit_video_encoder_device(),
+                       config.dit_h3_task_type(),
+                       config.dit_generation_image_area_max(),
+                       config.dit_video_conditioning_cache_mib());
+  }
+  ~VideoPromptProcessor() { clear_python_object(encoder_); }
+
+  const char* parse(pybind11::handle body,
+                    pybind11::handle uploads,
+                    VideoPrompt& prompt) const {
+    auto& spec = prompt.spec;
+    spec = encoder_.attr("parse")(body, uploads);
+    prompt.count = spec.attr("num_outputs_per_prompt").cast<int32_t>();
+    prompt.task = spec.attr("task").cast<std::string>();
+    prompt.size = spec.attr("size").cast<std::string>();
+    prompt.frames = spec.attr("frames").cast<int32_t>();
+    auto& request = prompt.request;
+    request.set_model(spec.attr("model").cast<std::string>());
+    request.mutable_input()->set_prompt(
+        spec.attr("prompt").cast<std::string>());
+    auto& params = *request.mutable_parameters();
+    std::string size = prompt.size;
+    std::ranges::replace(size, 'x', '*');
+    params.set_size(std::move(size));
+    params.set_seed(spec.attr("seed").cast<int64_t>());
+    params.set_num_inference_steps(
+        spec.attr("num_inference_steps").cast<int32_t>());
+    params.set_output_type("binary");
+    params.set_fps(24);
+    if (!spec.attr("enable_cache_dit").is_none()) {
+      params.set_enable_cache_dit(spec.attr("enable_cache_dit").cast<bool>());
+    }
+    auto cache = spec.attr("cache_dit_params");
+    if (!cache.is_none()) {
+      auto& overrides = *params.mutable_cache_dit_params();
+      if (auto v = cache.attr("fn_compute_blocks"); !v.is_none()) {
+        overrides.set_fn_compute_blocks(v.cast<int32_t>());
+      }
+      if (auto v = cache.attr("bn_compute_blocks"); !v.is_none()) {
+        overrides.set_bn_compute_blocks(v.cast<int32_t>());
+      }
+      if (auto v = cache.attr("max_warmup_steps"); !v.is_none()) {
+        overrides.set_max_warmup_steps(v.cast<int32_t>());
+      }
+      if (auto v = cache.attr("residual_diff_threshold"); !v.is_none()) {
+        overrides.set_residual_diff_threshold(v.cast<double>());
+      }
+      if (auto v = cache.attr("max_continuous_cached_steps"); !v.is_none()) {
+        overrides.set_max_continuous_cached_steps(v.cast<int32_t>());
+      }
+      if (auto v = cache.attr("enable_taylorseer"); !v.is_none()) {
+        overrides.set_enable_taylorseer(v.cast<bool>());
+      }
+      if (auto v = cache.attr("taylorseer_order"); !v.is_none()) {
+        overrides.set_taylorseer_order(v.cast<int32_t>());
+      }
+      if (auto v = cache.attr("static_step_mask"); !v.is_none()) {
+        overrides.set_static_step_mask(v.cast<std::string>());
+      }
+    }
+    DiTGenerationParams generation;
+    std::tie(generation.width, generation.height) =
+        spec.attr("dimensions").cast<std::pair<int32_t, int32_t>>();
+    generation.num_frames = prompt.frames;
+    generation.video_fps = params.fps();
+    generation.use_seconds = !spec.attr("seconds").is_none();
+    if (generation.use_seconds) {
+      generation.seconds = spec.attr("seconds").cast<int32_t>();
+      params.set_seconds(generation.seconds);
+    } else {
+      params.set_num_frames(prompt.frames);
+    }
+    if (const char* reason = minimax_h3_generation_reject_reason(generation)) {
+      return reason;
+    }
+    prompt.cached = encoder_.attr("lookup")(spec);
+    prompt.cache_hit = !prompt.cached.is_none();
+    return nullptr;
+  }
+
+  bool prepare(VideoPrompt& prompt, DiTRequestParams& params) const {
+    namespace py = pybind11;
+    py::gil_scoped_acquire gil;
+    try {
+      auto result = prompt.cache_hit ? std::move(prompt.cached)
+                                     : encoder_.attr("encode")(prompt.spec);
+      auto [embedding, tags, hit] =
+          result.cast<std::tuple<torch::Tensor, std::vector<int64_t>, bool>>();
+      prompt.cache_hit = hit;
+      butil::IOBuf media;
+      auto& input = *prompt.request.mutable_input();
+      for (auto item : prompt.spec.attr("media_sources")) {
+        auto& source = *input.add_media_sources();
+        source.set_type("binary");
+        source.set_modality(item.attr("modality").cast<std::string>());
+        if (!item.attr("name").is_none()) {
+          source.set_name(item.attr("name").cast<std::string>());
+        }
+        const std::string_view data =
+            item.attr("data").cast<std::string_view>();
+        source.mutable_binary()->set_offset(media.size());
+        source.mutable_binary()->set_length(data.size());
+        media.append(data.data(), data.size());
+        if (item.attr("use_audio").cast<bool>()) {
+          auto& audio = *input.add_media_sources();
+          audio = source;
+          audio.set_modality("audio");
+          audio.set_name("prompt_audio_in_video");
+        }
+      }
+      py::gil_scoped_release release;
+      params = DiTRequestParams(
+          prompt.request, "", "", BinaryPayload(std::move(media)));
+      params.input_params.tensor_sources.add(
+          "prompt_embed",
+          std::move(embedding),
+          {{"prompt_token_tags", std::move(tags)}});
+      return params.request_parse_status.ok();
+    } catch (const std::exception& e) {
+      LOG(ERROR) << "Video conditioning failed: " << e.what();
+      return false;
+    }
+  }
+
+ private:
+  pybind11::object encoder_;
+};
+}  // namespace xllm

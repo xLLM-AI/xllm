@@ -22,6 +22,7 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -122,37 +123,47 @@ std::optional<ForwardOutput> DiTWorkerImpl::step(
   torch::DeviceGuard device_guard(device_);
   Timer timer;
   DiTForwardInput input_on_device = inputs.to(device_);
-  const auto id = input_on_device.model_params.generation_params.control_id;
+  const uint64_t id = input_on_device.model_params.generation_params.control_id;
   if (id) {
-    std::shared_ptr<brpc::Channel> channel;
-    if (is_driver()) {
-      channel = std::make_shared<brpc::Channel>();
+    if (is_driver() && !checkpoint_channel_) {
+      auto channel = std::make_shared<brpc::Channel>();
       brpc::ChannelOptions options;
       options.timeout_ms = 500;
       options.max_retry = 0;
       if (channel->Init(
               options_.master_node_addr().value().c_str(), "", &options) != 0) {
         LOG(WARNING) << "DiT step reporting unavailable";
-        channel.reset();
+      } else {
+        checkpoint_channel_ = std::move(channel);
       }
     }
-    auto flag = torch::zeros(
-        {1}, torch::TensorOptions().device(device()).dtype(torch::kFloat));
+    torch::Tensor flag;
+    if (parallel_args_.world_size() > 1) {
+      flag = torch::empty(
+          {1}, torch::TensorOptions().device(device()).dtype(torch::kFloat));
+    }
     input_on_device.model_params.checkpoint =
-        [this, channel, id, flag](int32_t step, int32_t total) mutable {
-          // Avoid synchronizing the device on every iteration. Always check
-          // before decode.
-          if (step != total && step % 4 != 0) return false;
+        [this, id, flag](int32_t step, int32_t total) mutable {
+          // Limit extra device barriers on longer schedules, but keep
+          // cancellation latency bounded and always check before decode.
+          const int32_t interval =
+              flag.defined() ? std::clamp(1 + (total - 1) / 7, 4, 8) : 4;
+          if (step != total && step % interval != 0) {
+            return false;
+          }
           bool cancelled = false;
-          if (channel) {
+          if (checkpoint_channel_) {
             proto::DiTCheckpoint request;
             request.set_control_id(id);
             request.set_progress(total > 0 ? 100LL * step / total : 0);
             proto::DiTDecision result;
             brpc::Controller ctrl;
-            proto::Collective_Stub(channel.get())
+            proto::Collective_Stub(checkpoint_channel_.get())
                 .Checkpoint(&ctrl, &request, &result, nullptr);
             cancelled = !ctrl.Failed() && result.cancelled();
+          }
+          if (!flag.defined()) {
+            return cancelled;
           }
           // Only rank zero polls. Even a failed RPC must take the same
           // collectives.

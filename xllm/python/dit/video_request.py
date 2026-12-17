@@ -21,10 +21,15 @@ import base64
 import hashlib
 import json
 from collections import OrderedDict
+from functools import cached_property
 from pathlib import Path
-from typing import Any, Literal
+from threading import Lock
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+if TYPE_CHECKING:
+    import torch
 
 
 class Media(BaseModel):
@@ -108,6 +113,7 @@ class VideoRequest(BaseModel):
                 raise ValueError("Ref2VA accepts up to 9 images, 3 videos, 3 audio clips and 12 references total")
         return self
 
+    @cached_property
     def conditioning_key(self) -> bytes:
         inputs: list[Any] = [self.task, self.prompt]
         if self.task == "ref2va":
@@ -118,55 +124,6 @@ class VideoRequest(BaseModel):
                 tail = self.task == "fl2va" and (index == 1 or item.name == "last_image")
                 inputs.append((item.modality, tail, item.use_audio, hashlib.sha256(item.data).hexdigest()))
         return hashlib.sha256(json.dumps(inputs, ensure_ascii=False).encode()).digest()
-
-    def generation_payload(self, embedding: bytes, tags: list[int]) -> tuple[str, bytes]:
-        tensor: dict[str, Any] = {
-            "name": "prompt_embed",
-            "datatype": "BF16",
-            "shape": [len(tags), 5120],
-            "parameters": {
-                "is_binary": {"bool_param": True},
-                "offset": {"int64_param": 0},
-                "len": {"int64_param": len(embedding)},
-                "prompt_token_tags": {"int64_tensor_param": tags},
-            },
-        }
-        offset = len(embedding)
-        sources = []
-        for item in self.media_sources:
-            binary = {"offset": offset, "length": len(item.data)}
-            source = {"type": "binary", "modality": item.modality, "binary": binary}
-            if item.name:
-                source["name"] = item.name
-            sources.append(source)
-            if item.use_audio:
-                # FFmpeg demuxes the same attachment once per selected stream.
-                sources.append(
-                    {"type": "binary", "name": "prompt_audio_in_video", "modality": "audio", "binary": binary}
-                )
-            offset += len(item.data)
-        parameters: dict[str, Any] = {
-            "size": self.size.replace("x", "*"),
-            "fps": 24,
-            "sampling_rate": 32000,
-            "num_inference_steps": self.num_inference_steps,
-            "seed": self.seed,
-            "output_type": "binary",
-        }
-        if self.seconds is not None:
-            parameters["seconds"] = self.seconds
-        else:
-            parameters["num_frames"] = self.frames
-        if self.enable_cache_dit is not None:
-            parameters["enable_cache_dit"] = self.enable_cache_dit
-        if self.cache_dit_params:
-            parameters["cache_dit_params"] = self.cache_dit_params.model_dump(exclude_none=True, by_alias=True)
-        request = {
-            "model": self.model,
-            "input": {"prompt": self.prompt, "prompt_embed": tensor, "media_sources": sources},
-            "parameters": parameters,
-        }
-        return json.dumps(request, ensure_ascii=False), b"".join([embedding, *(m.data for m in self.media_sources)])
 
 
 class VideoPromptEncoder:
@@ -179,7 +136,8 @@ class VideoPromptEncoder:
         self._max_area = max_area or 1344 * 768
         self._budget = cache_mib << 20
         self._used = 0
-        self._cache: OrderedDict[bytes, tuple[bytes, bytes]] = OrderedDict()
+        self._lock = Lock()
+        self._cache: OrderedDict[bytes, tuple[torch.Tensor, bytes, int]] = OrderedDict()
 
     def parse(self, body: bytes | dict[str, Any], uploads: list[bytes]) -> VideoRequest:
         if isinstance(body, bytes):
@@ -209,22 +167,34 @@ class VideoPromptEncoder:
         spec.model = self._model
         return spec
 
-    def encode(self, spec: VideoRequest) -> tuple[str, bytes, bool]:
-        # A single encoder thread owns this cache, including lookup and insertion.
-        key = spec.conditioning_key() if self._budget else None
-        if key is not None and key in self._cache:
+    def lookup(self, spec: VideoRequest) -> tuple[torch.Tensor, list[int], bool] | None:
+        if not self._budget:
+            return None
+        key = spec.conditioning_key
+        with self._lock:
+            entry = self._cache.get(key)
+            if entry is None:
+                return None
             self._cache.move_to_end(key)
-            embedding, roles = self._cache[key]
-            return (*spec.generation_payload(embedding, list(roles)), True)
+        embedding, roles, _ = entry
+        return embedding, list(roles), True
+
+    def encode(self, spec: VideoRequest) -> tuple[torch.Tensor, list[int], bool]:
+        # Another request may have populated the cache while this one waited.
+        if cached := self.lookup(spec):
+            return cached
         embedding, tags = self._encoder.encode(
             spec.prompt, spec.task, spec.media_sources, *spec.dimensions, spec.frames
         )
-        if key is not None:
-            size = len(key) + len(embedding) + len(tags)
+        if self._budget:
+            key = spec.conditioning_key
+            size = len(key) + embedding.untyped_storage().nbytes() + len(tags)
             if size <= self._budget:
-                while self._used + size > self._budget:
-                    old_key, (old_embedding, old_tags) = self._cache.popitem(last=False)
-                    self._used -= len(old_key) + len(old_embedding) + len(old_tags)
-                self._cache[key] = (embedding, bytes(tags))
-                self._used += size
-        return (*spec.generation_payload(embedding, tags), False)
+                roles = bytes(tags)
+                with self._lock:
+                    while self._used + size > self._budget:
+                        _, (_, _, evicted) = self._cache.popitem(last=False)
+                        self._used -= evicted
+                    self._cache[key] = (embedding, roles, size)
+                    self._used += size
+        return embedding, tags, False

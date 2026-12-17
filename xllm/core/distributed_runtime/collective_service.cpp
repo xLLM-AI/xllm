@@ -17,18 +17,15 @@ limitations under the License.
 
 #include <brpc/closure_guard.h>
 
-#include <algorithm>
-
-#include "core/framework/request/dit_request_state.h"
+#include <utility>
 
 namespace xllm {
 
 // DiTEngine executes one forward at a time. Ignore delayed RPCs from prior
 // steps.
-uint64_t CollectiveService::track_forward(
-    const std::shared_ptr<DiTRequestControl>& control) {
+uint64_t CollectiveService::track_forward(CheckpointHandler handler) {
   std::lock_guard lock(mutex_);
-  active_ = control;
+  checkpoint_ = std::move(handler);
   return ++forward_id_;
 }
 
@@ -38,10 +35,8 @@ void CollectiveService::Checkpoint(google::protobuf::RpcController*,
                                    google::protobuf::Closure* done) {
   brpc::ClosureGuard guard(done);
   std::lock_guard lock(mutex_);
-  if (auto control = active_.lock();
-      control && request->control_id() == forward_id_) {
-    control->progress.store(std::clamp(request->progress(), 0, 99));
-    response->set_cancelled(control->cancelled.load());
+  if (checkpoint_ && request->control_id() == forward_id_) {
+    response->set_cancelled(checkpoint_(request->progress()));
   }
 }
 
