@@ -152,6 +152,7 @@ if("ascend910b" IN_LIST ASCEND_COMPUTE_UNIT OR "ascend910_93" IN_LIST ASCEND_COM
 endif()
 # The two quantized projections have device implementations on the A2/A3 targets.
 if("ascend910b" IN_LIST ASCEND_COMPUTE_UNIT OR "ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT)
+    set(cache_host "${CMAKE_CURRENT_SOURCE_DIR}/reshape_paged_cache/op_host")
     set(router_norm_host "${CMAKE_CURRENT_SOURCE_DIR}/rms_norm_cast_va/op_host")
     set(quant_gemm_host "${CMAKE_CURRENT_SOURCE_DIR}/quant_matmul_nz_decode/op_host")
     set(mla_host "${CMAKE_CURRENT_SOURCE_DIR}/mla_preprocess_v2/op_host")
@@ -161,16 +162,19 @@ if("ascend910b" IN_LIST ASCEND_COMPUTE_UNIT OR "ascend910_93" IN_LIST ASCEND_COM
             "In a Git checkout run git submodule update --init xllm-kernel/third_party/catlass.")
     endif()
     list(APPEND op_definitions
+        "${cache_host}/reshape_paged_cache_def.cpp"
         "${router_norm_host}/rms_norm_cast_va_def.cpp"
         "${quant_gemm_host}/quant_matmul_nz_decode_def.cpp"
         "${mla_host}/mla_preprocess_v2_def.cpp"
     )
     set(a2_aclnn_sources
+        "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_reshape_paged_cache.cpp"
         "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_rms_norm_cast_va.cpp"
         "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_quant_matmul_nz_decode.cpp"
         "${ASCEND_AUTOGEN_PATH}/aclnn_xllm_kernel_mla_preprocess_v2.cpp"
     )
     set(a2_tiling_sources
+        "${cache_host}/reshape_paged_cache_tiling.cpp"
         "${router_norm_host}/rms_norm_cast_va_infershape.cpp"
         "${router_norm_host}/rms_norm_cast_va_tiling.cpp"
         "${quant_gemm_host}/quant_matmul_nz_decode_proto.cpp"
@@ -460,6 +464,10 @@ if("ascend950" IN_LIST ASCEND_COMPUTE_UNIT)
 
 endif()
 if(a2_aclnn_sources)
+    npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelReshapePagedCache
+        KERNEL_DIR reshape_paged_cache/op_kernel KERNEL_FILE xllm_kernel_reshape_paged_cache.cpp)
+    npu_op_kernel_options(ascendc_kernels XllmKernelReshapePagedCache
+        OPTIONS --cce-auto-sync=off "-I${CMAKE_CURRENT_SOURCE_DIR}")
     npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelRmsNormCastVa
         KERNEL_DIR rms_norm_cast_va/op_kernel KERNEL_FILE xllm_kernel_rms_norm_cast_va.cpp)
     npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelQuantMatmulNzDecode

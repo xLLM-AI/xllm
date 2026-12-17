@@ -35,7 +35,7 @@ Run the following from the **xLLM repository root**:
 python -m pip install --no-build-isolation --no-deps -e ./xllm-kernel
 ```
 
-For NPU builds and execution, activate the matching Torch/torch_npu, CANN and ATB
+For NPU builds and execution, activate the matching Torch, torch_npu and CANN
 environment first. Disabling build isolation lets the native extension use those
 installed headers and libraries.
 
