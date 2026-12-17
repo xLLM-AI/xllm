@@ -23,7 +23,7 @@ limitations under the License.
 #include <cstdint>
 
 #include "csrc/atb/atb_operation.h"
-#include "csrc/atb/utils.h"
+#include "csrc/npu/base_format.h"
 
 namespace xllm_kernel {
 namespace {

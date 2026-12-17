@@ -107,7 +107,6 @@ if (npu_spec := find_spec("torch_npu")) is not None:
         CppExtension(
             "xllm_kernel._atb",
             sources=[
-                "csrc/atb/matmul_ein_sum.cpp",
                 "csrc/atb/reshape_paged_cache.cpp",
                 "csrc/npu/collectives.cpp",
                 "csrc/npu/cp_context.cpp",
@@ -119,6 +118,7 @@ if (npu_spec := find_spec("torch_npu")) is not None:
                 "csrc/npu/inplace_partial_rotary_mul.cpp",
                 "csrc/npu/laser_attention_binding.cpp",
                 "csrc/npu/lightning_indexer.cpp",
+                "csrc/npu/matmul_ein_sum.cpp",
                 "csrc/npu/mla_preprocess_v2.cpp",
                 "csrc/npu/mega_gdn.cpp",
                 "csrc/npu/mega_moe.cpp",
