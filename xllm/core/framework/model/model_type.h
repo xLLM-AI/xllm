@@ -59,7 +59,7 @@ inline bool is_glm5_next_target_model_type(std::string_view model_type) {
 
 inline bool is_npu_python_cp_model_type(std::string_view model_type) {
   return model_type == "qwen3" || model_type == "glm_moe_dsa" ||
-         model_type == "deepseek_v4" ||
+         model_type == "deepseek_v4" || model_type == "glm_loop" ||
          is_glm5_next_target_model_type(model_type);
 }
 
@@ -94,6 +94,8 @@ inline bool is_mla_model_type(std::string_view model_type) {
       "glm4_moe_lite",
       "glm_moe_dsa",  // glm5 model type
       "glm_moe_dsa_mtp",
+      "glm_loop",
+      "glm_loop_mtp",
       "glm5_dspark",    // Dense MLA DSpark draft; no sparse indexer.
       "glm5_next",      // GLM-5.3-Flash (absorbed MLA, NoPE, kv_lora=512)
       "glm5_3_flash",   // GLM-5.3-Flash public alias

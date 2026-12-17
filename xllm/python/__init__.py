@@ -106,6 +106,13 @@ def initialize_runtime() -> None:
                 cann_mla_ops = ("sparse_flash_mla", "sparse_flash_mla_metadata")
             if mega_moe_available and all(callable(getattr(cann, name, None)) for _, name, _ in MEGA_MOE_CANN_BINDINGS):
                 cann_mega_moe_ops = ("transformer_mega_moe",)
+        # A5 images with CANN 9.1 can lack pooled DSA and the KDA wheel.
+        has_pooling = has_kda = True
+        if current_platform.get_ascend_soc_generation() == "a5":
+            import cann_ops_transformer
+
+            has_pooling = all(hasattr(cann_ops_transformer, name) for name in ("key_pool", "pool_key_indexer"))
+            has_kda = find_spec("fla_npu") is not None
         prepared = xllm_kernel.initialize(
             device="npu",
             operations=(
@@ -136,7 +143,7 @@ def initialize_runtime() -> None:
                 "quant_lightning_indexer",
                 "quant_lightning_indexer_metadata",
                 "scatter_nd_update",
-                "pool_key_indexer",
+                *(("pool_key_indexer",) if has_pooling else ()),
                 "quant_matmul",
                 "quant_matmul_out",
                 "quantize_per_tensor",
@@ -172,8 +179,7 @@ def initialize_runtime() -> None:
                 "causal_conv1d_qkv_prefill",
                 "chunk_gated_delta_rule",
                 "causal_conv1d_update_v2",
-                "chunk_kda_fwd",
-                "recurrent_kda",
+                *(("chunk_kda_fwd", "recurrent_kda") if has_kda else ()),
                 "partial_rotary_embedding",
                 "inplace_partial_rotary_mul",
                 "apply_rotary_embedding",

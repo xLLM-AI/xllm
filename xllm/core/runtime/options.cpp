@@ -89,6 +89,11 @@ void Options::validate(std::string_view model_type) const {
     CHECK(ModelConfig::is_python_model_impl(model_impl()))
         << "DeepSeek-V4.1 DSpark requires the Python model implementation.";
   }
+  if (model_type == "glm_loop" && num_speculative_tokens() > 0) {
+    CHECK(SpeculativeConfig::is_mtp_algorithm(speculative_algorithm()) &&
+          (num_speculative_tokens() == 1 || num_speculative_tokens() == 3))
+        << "GLM-5.x Loop supports only MTP1 or MTP3";
+  }
   CHECK(!ModelConfig::is_python_model_impl(model_impl()) ||
         !enable_attn_dp_weight_sharding() || is_glm5_2_family(model_type))
       << "--enable_attn_dp_weight_sharding only supports Python GLM MLA models";
@@ -130,7 +135,7 @@ void Options::validate(std::string_view model_type,
 #if defined(USE_NPU)
   if (parallel_args.cp_size() > 1) {
     CHECK(is_npu_python_cp_model_type(model_type) ||
-          (model_type == "glm_moe_dsa_mtp" &&
+          ((model_type == "glm_moe_dsa_mtp" || model_type == "glm_loop_mtp") &&
            SpeculativeConfig::is_mtp_algorithm(speculative_algorithm())))
         << "Python model-side CP does not support draft model_type="
         << model_type;

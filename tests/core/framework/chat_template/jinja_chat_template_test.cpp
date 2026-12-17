@@ -464,6 +464,18 @@ TEST(RustChatTemplate, PreservesGlmToolResponses) {
   ASSERT_TRUE(list_result.has_value());
   EXPECT_EQ(*list_result, *string_result);
 
+  std::string bracket_template = template_str;
+  bracket_template.replace(bracket_template.find(".0."), 3, "[0].");
+  args.chat_template(bracket_template);
+  RustChatTemplate bracket(args);
+  EXPECT_EQ(bracket.apply(string_messages), string_result);
+  MiniJinjaRenderer bracket_renderer(bracket_template, "", "", "");
+  MiniJinjaInputs bracket_inputs;
+  bracket_inputs.json_messages(list_messages);
+  bracket_inputs.json("tools", tools);
+  EXPECT_EQ(bracket_renderer.render(std::move(bracket_inputs), {}),
+            list_result);
+
   args.chat_template(
       "m.content.0.output is defined|"
       "{{ 'm.content.0.output is defined' }}");

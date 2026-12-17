@@ -245,6 +245,58 @@ TEST(NpuCpCapabilityTest, PythonCpPreservesQwenAndRestrictsGlm) {
             std::string::npos);
 }
 
+TEST(NpuCpCapabilityTest, PythonGlmLoopCpRequiresGlobalEpAndReplicatedKv) {
+  Options options;
+  options.model_impl("python")
+      .nnodes(16)
+      .task_type("generate")
+      .cp_size(2)
+      .kv_split_size(1)
+      .dp_size(1)
+      .ep_size(16)
+      .instance_role(InstanceRole::DEFAULT)
+      .enable_graph(false)
+      .enable_chunked_prefill(true)
+      .enable_prefix_cache(false)
+      .enable_schedule_overlap(false)
+      .enable_disagg_pd(false)
+      .num_speculative_tokens(0);
+  const auto invalid = [&] {
+    return validate_context_parallel_config(options, kLlmEngine, "glm_loop")
+        .has_value();
+  };
+  EXPECT_FALSE(invalid());
+  options.enable_graph(true);
+  EXPECT_FALSE(invalid());
+  options.num_speculative_tokens(3);
+  EXPECT_TRUE(invalid());
+  const auto invalid_spec = [&] {
+    return validate_context_parallel_config(options, kSsmEngine, "glm_loop")
+        .has_value();
+  };
+  options.speculative_algorithm("MTP");
+  EXPECT_FALSE(invalid_spec());
+  options.num_speculative_tokens(1);
+  EXPECT_FALSE(invalid_spec());
+  options.num_speculative_tokens(2);
+  EXPECT_TRUE(invalid_spec());
+  options.num_speculative_tokens(3).speculative_algorithm("Eagle3");
+  EXPECT_TRUE(invalid_spec());
+  options.num_speculative_tokens(0).speculative_algorithm("MTP");
+  EXPECT_TRUE(validate_context_parallel_config(options, kLlmEngine, kGlm5Next)
+                  .has_value());
+  EXPECT_TRUE(validate_context_parallel_config(options, kSsmEngine, "glm_loop")
+                  .has_value());
+  options.ep_size(8);
+  EXPECT_TRUE(invalid());
+  options.ep_size(16).kv_split_size(2);
+  EXPECT_TRUE(invalid());
+  options.kv_split_size(1).instance_role(InstanceRole::PREFILL);
+  EXPECT_TRUE(invalid());
+  options.instance_role(InstanceRole::DEFAULT).cp_size(4);
+  EXPECT_TRUE(invalid());
+}
+
 TEST(NpuCpCapabilityTest, PythonGlm5NextCapabilityGate) {
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
   SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();

@@ -515,7 +515,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
         )
 
     def _has_compatible_index_history(self, metadata: AttentionMetadata, block_table: torch.Tensor) -> bool:
-        if not self._has_index_cache:
+        # Only dense index-history gathers need the backend's static KV cap.
+        if not self._has_index_cache or getattr(self.model, "uses_paged_indexer", False):
             return True
         max_kv_cap = getattr(self.attention_backend, "graph_index_history_max_kv", None)
         if max_kv_cap is None:

@@ -217,9 +217,17 @@ bool MTPWorkerImpl::init_model(const std::string& model_weights_path,
     const bool qwen3_5_torch_draft =
         is_qwen3_5_mtp_model_type(draft_model_type) &&
         options_.npu_kernel_backend() == "TORCH";
+    const bool loop_torch_draft =
+        draft_model_type == "glm_loop_mtp" &&
+        context_.get_model_args().model_type() == "glm_loop" &&
+        ModelConfig::is_python_model_impl(context_.get_model_impl()) &&
+        ModelConfig::is_python_model_impl(
+            draft_impl_->context_.get_model_impl()) &&
+        options_.npu_kernel_backend() == "TORCH" && options_.enable_graph();
     supports_combined_first_draft_ =
-        qwen3_5_torch_draft && enable_schedule_overlap() &&
-        device_.unwrap().is_privateuseone() && parallel_args_.dp_size() == 1;
+        (qwen3_5_torch_draft || loop_torch_draft) &&
+        enable_schedule_overlap() && device_.unwrap().is_privateuseone() &&
+        parallel_args_.dp_size() == 1;
     use_verified_draft_prefix_ =
         qwen3_5_torch_draft &&
         ModelConfig::is_python_model_impl(context_.get_model_impl()) &&
@@ -1368,8 +1376,21 @@ void MTPWorkerImpl::prepare_draft_from_pending_target(
       << "failed to wait speculative metadata ready event";
   draft_input.runtime.metadata_ready_event.reset();
 
+  const bool is_glm_loop = context_.get_model_args().model_type() == "glm_loop";
+  const auto set_combined_draft = [&](DecodeDeviceTensors tensors) {
+    // Both producers emit repair/current lengths. Loop's Python graph runner
+    // takes one final length per request and expands causal lanes on device.
+    if (is_glm_loop) {
+      tensors.kv_seq_lens_ =
+          tensors.kv_seq_lens_.view({batch_size, 2}).select(1, 1).contiguous();
+    }
+    set_draft_device_tensors(draft_input, std::move(tensors));
+  };
+
 #if defined(USE_NPU)
-  if (use_block_tables) {
+  // Use the Torch path below for Loop. Fused first-draft preparation has
+  // produced invalid KV lengths before LightningIndexer graph replay.
+  if (use_block_tables && !is_glm_loop) {
     auto output = kernel::npu::try_mtp_prepare_next_draft(
         verifier.tokens_,
         verifier.hidden_,
@@ -1380,8 +1401,7 @@ void MTPWorkerImpl::prepare_draft_from_pending_target(
         block_size,
         source_attention.shared_full_block_table);
     if (output.has_value()) {
-      set_draft_device_tensors(
-          draft_input,
+      set_combined_draft(
           {.token_ids_ = std::move(output->token_ids),
            .positions_ = std::move(output->positions),
            .kv_seq_lens_ = std::move(output->kv_seq_lens),
@@ -1435,8 +1455,7 @@ void MTPWorkerImpl::prepare_draft_from_pending_target(
       source_attention.shared_full_block_table,
       cache_positions,
       block_size);
-  set_draft_device_tensors(
-      draft_input,
+  set_combined_draft(
       {.token_ids_ = verifier.tokens_.gather(/*dim=*/1, draft_indices)
                          .flatten()
                          .to(draft_input.token_ids.options()),

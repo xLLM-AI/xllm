@@ -1796,6 +1796,22 @@ def test_mla_admission_retains_index_history_capacity_check() -> None:
     assert runner.prepare_execution(torch.arange(4, dtype=torch.int32), metadata) is None
 
 
+@pytest.mark.parametrize("width", [1, 2, 4])
+def test_paged_indexer_keeps_decode_graph_beyond_dense_history_cap(width: int) -> None:
+    runner = _runner(max_model_len=131072, num_decode_tokens_per_req=width)
+    runner.attention_backend.is_mla = True
+    runner.attention_backend.graph_index_history_max_kv = 32768
+    runner.bind_layer_caches([LayerCache(torch.zeros(1), torch.zeros(1), index=torch.zeros(1))])
+    ids = torch.arange(width, dtype=torch.int32)
+    boundary = _capacity_metadata(width, kv_length=32768, query_width=width)
+    assert runner.prepare_execution(ids, boundary) is not None
+    metadata = _capacity_metadata(width, kv_length=32769, query_width=width)
+    assert runner.prepare_execution(ids, metadata) is None
+
+    runner.model.uses_paged_indexer = True
+    assert runner.prepare_execution(ids, metadata) is not None
+
+
 def test_non_causal_graph_variants_preserve_request_rows_at_equal_token_counts() -> None:
     runner = DecodeAclGraphRunner(
         nn.Identity(),
