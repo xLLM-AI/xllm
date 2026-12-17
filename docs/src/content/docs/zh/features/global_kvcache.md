@@ -254,6 +254,8 @@ sequenceDiagram
 | `local_hostname`、`metadata_server` | Mooncake 客户端地址和元数据服务地址 |
 | `max_inflight_lookups` | 仅 LMCache 使用。每个调度器可同时查询并持有读锁的前缀数上限，取正整数，默认 128 |
 
+在 Fabric Host KV 使用 HugeTLB 大页且传输协议为 Host RDMA 时，启动 xLLM 前在推理端设置 `RDMAV_HUGEPAGES_SAFE=1`。这样 [libibverbs](https://man7.org/linux/man-pages/man3/ibv_fork_init.3.html) 注册 Host 内存时会识别实际页大小。
+
 ### LMCache
 
 按[独立服务部署说明](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/kv_cache/transfer/lmcache/README.md)启动官方 v0.5.9 MP 服务与协调器。给 xLLM 添加以下参数。
@@ -267,7 +269,7 @@ xLLM 从 HTTP 入口的 `/config` 发现服务。Worker 通过 gRPC 发送控制
 
 Host 满命中跳过远端查询。部分命中时，`Lookup` 把缺失区间预取到服务端 L1，`QueryPrefetchStatus` 给出可用长度。xLLM 在该范围内选取最后一个分片齐全的 Linear checkpoint。查询得到更短前缀时按可用长度恢复。RPC 失败、命中后读取不完整或键摘要校验失败时，本批新页全部不发布。
 
-例如，Host 已有 32,768 个 token 的普通 KV 和 30,720 处的 Linear 状态。若 LMCache 保存了 32,768 处的全部 Linear 分片，xLLM 只取这一份 checkpoint。缺少任意必需分片时，仍可从 Host 的 30,720 处恢复。
+以 32,800 个输入 token 为例。Host 已有前 32,768 个 token 的普通 KV，最近的 Linear checkpoint 在 30,720。单靠 Host 可恢复 30,720 个 token，还要计算 2,080 个。若 LMCache 保存了 32,768 处的全部 Linear 分片，xLLM 只取这一份 checkpoint，复用 Host 上的普通 KV，只计算最后 32 个 token。若查询时缺少任意必需分片，恢复点仍为 30,720。
 
 ### Mooncake 前置条件
 

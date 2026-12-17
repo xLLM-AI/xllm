@@ -195,9 +195,8 @@ void HierarchyKVTransfer::finalize_registration() {
       }
     }
     KVCacheStoreInitConfig store_config;
-    const std::string store_local_hostname = make_store_local_hostname(
+    store_config.localhost_name = make_store_local_hostname(
         options_.store_local_hostname(), options_.store_worker_id());
-    store_config.localhost_name = store_local_hostname;
     store_config.backend = options_.store_backend();
     store_config.protocol = options_.store_protocol();
     store_config.rdma_devices = options_.store_rdma_devices();
@@ -214,8 +213,10 @@ void HierarchyKVTransfer::finalize_registration() {
     store_config.timeout_ms = options_.prefetch_timeout();
     store_config.dp_local_rank = options_.dp_local_rank();
     store_config.kv_replica_rank = options_.kv_replica_rank();
-    LOG(INFO) << "[GlobalKV][StoreEngine] initialize, endpoint="
-              << store_local_hostname << ", protocol=" << store_config.protocol
+    LOG(INFO) << "[GlobalKV][StoreEngine] initialize, backend="
+              << store_config.backend
+              << ", endpoint=" << store_config.master_server_address
+              << ", configured_protocol=" << store_config.protocol
               << ", worker_rank=" << options_.store_worker_id()
               << ", tp_rank=" << store_config.tp_rank
               << ", tp_size=" << store_config.tp_size
@@ -224,13 +225,10 @@ void HierarchyKVTransfer::finalize_registration() {
     kv_cache_store_ = std::make_unique<KVCacheStore>();
     CHECK(kv_cache_store_->init(store_config, std::move(store_index)))
         << "Failed to initialize Global KV Store.";
-    LOG(INFO) << "[GlobalKV][StoreEngine] ready, endpoint="
-              << store_local_hostname << ", protocol=" << store_config.protocol
-              << ", worker_rank=" << options_.store_worker_id()
-              << ", tp_rank=" << store_config.tp_rank
-              << ", tp_size=" << store_config.tp_size
-              << ", kv_split_size=" << store_config.kv_split_size
-              << ", kv_split_rank=" << store_config.kv_split_rank;
+    LOG(INFO) << "[GlobalKV][StoreEngine] ready, backend="
+              << store_config.backend
+              << ", endpoint=" << store_config.master_server_address
+              << ", worker_rank=" << options_.store_worker_id();
   }
   registration_finalized_ = true;
 }

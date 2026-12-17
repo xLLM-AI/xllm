@@ -68,6 +68,12 @@ docker run --rm --runtime=runc --network=host --name lmcache-store \
 
 ## Configure xLLM
 
+For Host RDMA with the Fabric HugeTLB allocator, export
+[`RDMAV_HUGEPAGES_SAFE=1`](https://man7.org/linux/man-pages/man3/ibv_fork_init.3.html)
+in the xLLM environment before starting the Workers. This lets libibverbs
+use the mapping's actual page size for fork protection. Otherwise registration
+can fail with `EINVAL` when a tensor ends partway through a huge page.
+
 ```bash
 --enable_prefix_cache=true --host_blocks_factor=4 --enable_fabric_host_kv=true \
 --kv_store_config='{"backend":"lmcache","endpoint":"cache:8080","protocol":"rdma","rdma_devices":"mlx5_0"}' \
@@ -115,8 +121,9 @@ instances. Leave space for other readers and writes on a shared server.
   Provision enough shared memory for L1. When the local and peer addresses
   match and registration advertises a pool, the Worker maps it and performs
   one CPU copy per Host segment. Mapping failure fails initialization.
-  Remote Workers still use TE against that server. Check the Worker's
-  `[LMCache] transport=` line for `shm`, `tcp` or `rdma`.
+  Remote Workers still use TE against that server. The Worker's
+  `[GlobalKV][StoreEngine]` log shows the configured discovery endpoint.
+  Check `[LMCache] transport=` for the actual transport (`shm`, `tcp` or `rdma`).
 - **Without Host RDMA**, omit the verbs devices and memlock option, and
   replace the server's TE protocol, HCA and GID options with
   `-e MC_TE_PROTOCOL=tcp -e MC_FORCE_TCP=1`. Set

@@ -254,6 +254,8 @@ Omit this option to disable Global KV Store. To enable it, set `--enable_prefix_
 | `local_hostname`, `metadata_server` | Mooncake client address and metadata service |
 | `max_inflight_lookups` | LMCache only. Positive per-scheduler limit on outstanding prefixes, default 128 |
 
+When using Host RDMA with Fabric Host KV on HugeTLB pages, set `RDMAV_HUGEPAGES_SAFE=1` in the xLLM environment before launch. This lets [libibverbs](https://man7.org/linux/man-pages/man3/ibv_fork_init.3.html) account for the actual page size when registering Host memory.
+
 ### LMCache
 
 Use the [standalone deployment guide](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/kv_cache/transfer/lmcache/README.md) to start the official v0.5.9 MP server and coordinator. Add these flags to xLLM.
@@ -265,7 +267,7 @@ Use the [standalone deployment guide](https://github.com/xLLM-AI/xllm/blob/main/
 
 The HTTP endpoint exposes `/config`. Workers use gRPC for control, Mooncake Transfer Engine for data and the advertised shared L1 pool when local. Only the server needs access to disk. A full Host hit skips lookup. Otherwise `Lookup` prefetches the missing ranges into the server's L1 and `QueryPrefetchStatus` reports the usable length. xLLM reads the latest complete Linear checkpoint within that length. A shorter lookup result bounds reuse. A failed RPC, incomplete transfer or key mismatch after a hit prevents publication of all newly read pages.
 
-For example, Host may hold 32,768 tokens of attention KV and a Linear checkpoint at 30,720. If LMCache has all the Linear shards at 32,768, xLLM retrieves just that checkpoint. If any required shard is missing, the Host checkpoint at 30,720 remains usable.
+Consider a 32,800-token prompt with attention KV on Host through token 32,768 and the latest Host Linear checkpoint at 30,720. Host alone can restore 30,720 tokens, leaving 2,080 to compute. If LMCache has all Linear shards at 32,768, xLLM fetches only that checkpoint, reuses the resident attention pages and computes the last 32 tokens. If any required shard is missing at lookup, the restore point stays at 30,720.
 
 ### Mooncake prerequisites
 
