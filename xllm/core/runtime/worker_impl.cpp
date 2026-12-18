@@ -319,21 +319,8 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
   create_options.device(device_).model_id(options_.model_id());
 
   const bool enable_vmm = KVCacheConfig::get_instance().enable_vmm_kvcache();
-  const int32_t layerwise_split_size = parallel_args_.layerwise_split_size();
-  if (layerwise_split_size > 1) {
-    const int32_t split_rank = parallel_args_.rank() % layerwise_split_size;
-    std::vector<bool> layer_cache_owned;
-    layer_cache_owned.reserve(static_cast<size_t>(num_layers));
-    for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
-      const bool full_layer =
-          std::binary_search(cache_layout_->full_layers().begin(),
-                             cache_layout_->full_layers().end(),
-                             layer_id);
-      layer_cache_owned.emplace_back(
-          !full_layer || layer_id % layerwise_split_size == split_rank);
-    }
-    create_options.layer_cache_owned(std::move(layer_cache_owned));
-  }
+  create_options.layer_cache_owned(
+      cache_layout_->layer_mask_for_rank(parallel_args_.rank()));
   if (create_options.enable_indexer_cache() && !cache_layout_->is_grouped()) {
     CHECK_EQ(kv_cache_shape.has_index_cache_scale_shape(),
              create_options.enable_indexer_cache_quant())
@@ -352,19 +339,12 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
         << "Grouped KV cache layout does not support VirtualMemory cache.";
     CHECK(tensor_allocator == nullptr)
         << "Virtual memory KV cache cannot use another tensor allocator.";
-    std::vector<bool> kv_layer_owned;
-    if (create_options.enable_linear_attention()) {
-      kv_layer_owned.resize(static_cast<size_t>(num_layers), false);
-      for (const int32_t layer_id : cache_layout_->full_layers()) {
-        kv_layer_owned[static_cast<size_t>(layer_id)] = true;
-      }
-    }
     tensor_allocator = create_vmm_kv_tensor_allocator(
         WorkerMemoryResources::get_instance().kv_cache_memory(),
         options_.model_id(),
         num_layers,
         create_options.indexer_cache_enabled_layers(),
-        std::move(kv_layer_owned));
+        cache_layout_->full_layer_mask());
   }
   create_options.enable_vmm_kvcache(enable_vmm)
       .tensor_allocator(std::move(tensor_allocator));

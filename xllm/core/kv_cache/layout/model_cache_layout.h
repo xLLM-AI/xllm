@@ -60,6 +60,8 @@ struct CacheLayoutOptions {
   std::optional<KPoolCacheLayout> kpool_layout;
   int64_t block_size = 0;
   int32_t kv_split_size = 1;
+  CacheNamespace cache_namespace = CacheNamespace::MAIN;
+  int32_t layerwise_split_size = 1;
   int64_t world_size = 1;
   std::optional<int64_t> n_local_kv_heads;
   std::optional<int64_t> n_local_linear_k_heads;
@@ -73,6 +75,19 @@ struct CacheLayoutOptions {
   std::optional<int64_t> linear_conv_state_len;
   std::optional<int64_t> linear_ssm_checkpoint_stride;
   std::optional<int64_t> kpool_tail_len;
+};
+
+// Layer IDs are local to the adapted model. A top-k producer need not own
+// index storage: V4.1 reindex layers read the preceding KV producer's keys.
+struct LayerCacheLayout {
+  std::optional<int32_t> kv_source;
+  std::optional<int32_t> topk_source;
+  bool owns_index = false;
+  bool reindex = false;
+  // Only a grouped history owner has a nonzero ratio here.
+  int32_t history_ratio = 0;
+  // Recurrent states are replicated across layerwise split ranks.
+  std::optional<int32_t> owner_rank;
 };
 
 // Validated model cache contents and physical costs per logical unit. Capacity
@@ -93,9 +108,11 @@ class ModelCacheLayout final {
   const std::string& fingerprint() const { return fingerprint_; }
 
   int64_t grouped_block_bytes(const PagedCachePartition& partition) const;
-  int32_t prefix_checkpoint_ratio() const { return prefix_checkpoint_ratio_; }
+  int32_t prefix_checkpoint_ratio() const {
+    return layer_table_.prefix_checkpoint_ratio();
+  }
   int64_t budget_sliding_window() const { return budget_sliding_window_; }
-  int64_t num_layers() const { return num_layers_; }
+  int64_t num_layers() const { return layer_table_.size(); }
   torch::ScalarType dtype() const { return dtype_; }
   torch::ScalarType kv_dtype() const { return kv_dtype_; }
   torch::ScalarType index_dtype() const { return index_dtype_; }
@@ -106,9 +123,26 @@ class ModelCacheLayout final {
   int64_t linear_value_head_dim() const { return linear_value_head_dim_; }
   int64_t block_size() const { return block_size_; }
   int32_t kv_split_size() const { return kv_split_size_; }
-  const std::vector<int32_t>& full_layers() const { return full_layers_; }
-  const std::vector<int32_t>& linear_layers() const { return linear_layers_; }
-  const std::vector<int32_t>& indexer_layers() const { return indexer_layers_; }
+  int32_t layerwise_split_size() const { return layer_table_.split_size(); }
+  const LayerCacheLayout& layer(int32_t id) const {
+    return layer_table_.layer(id);
+  }
+  const std::vector<int32_t>& full_layers() const {
+    return layer_table_.full_layers();
+  }
+  const std::vector<int32_t>& linear_layers() const {
+    return layer_table_.linear_layers();
+  }
+  const std::vector<int32_t>& indexer_layers() const {
+    return layer_table_.indexer_layers();
+  }
+
+  // Empty masks preserve the allocator's unsplit or all-layers convention.
+  std::vector<bool> layer_mask_for_rank(int32_t rank) const;
+  std::vector<bool> full_layer_mask() const;
+  std::vector<bool> indexer_layer_mask() const;
+  std::vector<int32_t> history_ratios() const;
+
   const std::optional<PagedCachePartition>& paged_partition() const {
     return paged_partition_;
   }
@@ -130,15 +164,6 @@ class ModelCacheLayout final {
   }
   int64_t head_dim() const { return head_dim_; }
   int64_t index_head_dim() const { return index_head_dim_; }
-  const std::vector<int32_t>& compress_ratios() const {
-    return compress_ratios_;
-  }
-  const std::vector<int32_t>& kv_source_layer_ids() const {
-    return kv_source_layer_ids_;
-  }
-  const std::vector<bool>& indexer_cache_enabled_layers() const {
-    return indexer_cache_enabled_layers_;
-  }
   const std::vector<CacheAllocationRow>& allocation_rows() const {
     return allocation_rows_;
   }
@@ -168,6 +193,34 @@ class ModelCacheLayout final {
   bool enable_mla_kv_cache_quant() const { return enable_mla_kv_cache_quant_; }
 
  private:
+  class LayerCacheTable final {
+   public:
+    LayerCacheTable(const ModelArgs& args,
+                    CacheNamespace cache_namespace,
+                    int32_t layerwise_split_size);
+
+    int64_t size() const { return static_cast<int64_t>(layers_.size()); }
+    const LayerCacheLayout& layer(int32_t id) const { return layers_[id]; }
+    const std::vector<int32_t>& full_layers() const { return full_layers_; }
+    const std::vector<int32_t>& linear_layers() const { return linear_layers_; }
+    const std::vector<int32_t>& indexer_layers() const {
+      return indexer_layers_;
+    }
+    int32_t split_size() const { return split_size_; }
+    int32_t prefix_checkpoint_ratio() const { return prefix_checkpoint_ratio_; }
+
+   private:
+    void assign_indexers(const ModelArgs& args);
+    void assign_history(const ModelArgs& args);
+
+    int32_t split_size_;
+    int32_t prefix_checkpoint_ratio_ = 0;
+    std::vector<LayerCacheLayout> layers_;
+    std::vector<int32_t> full_layers_;
+    std::vector<int32_t> linear_layers_;
+    std::vector<int32_t> indexer_layers_;
+  };
+
   ModelCacheLayout(const ModelArgs& model_args,
                    const CacheLayoutOptions& options,
                    bool geometry_only);
@@ -176,7 +229,8 @@ class ModelCacheLayout final {
   void initialize_state_lengths(const ModelArgs& model_args,
                                 const CacheLayoutOptions& options);
   void initialize_costs();
-  int64_t num_layers_ = 0;
+
+  LayerCacheTable layer_table_;
   torch::ScalarType dtype_;
   torch::ScalarType kv_dtype_;
   torch::ScalarType index_dtype_;
@@ -199,17 +253,10 @@ class ModelCacheLayout final {
   bool enable_indexer_cache_ = false;
   bool enable_kv_cache_quant_ = false;
   bool enable_kpool_cache_ = false;
-  std::vector<int32_t> compress_ratios_;
-  std::vector<int32_t> kv_source_layer_ids_;
-  std::vector<bool> indexer_cache_enabled_layers_;
   std::vector<CacheAllocationRow> allocation_rows_;
   CacheTensorLayoutContext tensor_layout_context_;
   std::string fingerprint_;
   int64_t budget_sliding_window_ = 0;
-  int32_t prefix_checkpoint_ratio_ = 0;
-  std::vector<int32_t> full_layers_;
-  std::vector<int32_t> linear_layers_;
-  std::vector<int32_t> indexer_layers_;
   std::optional<PagedCachePartition> paged_partition_;
   std::vector<PagedCachePartition> grouped_partitions_;
   std::optional<RecurrentCachePartition> recurrent_partition_;
@@ -229,8 +276,5 @@ class ModelCacheLayout final {
   bool enable_mla_kv_cache_quant_ = false;
   std::optional<CacheScalarType> full_kv_dtype_;
 };
-
-std::vector<bool> resolve_indexer_cache_enabled_layers(
-    const ModelArgs& model_args);
 
 }  // namespace xllm

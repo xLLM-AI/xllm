@@ -59,7 +59,6 @@ void adapt_mtp_args(ModelArgs& args,
       args.layer_types(/*value=*/{"deepseek_sparse_attention"});
       args.full_attn_layers(/*value=*/{0});
       args.mlp_layer_types(/*value=*/{"sparse"});
-      args.indexer_types(/*value=*/{"full"});
       if (args.index_share_for_mtp_iteration()) {
         args.index_topk_freq(std::max(args.index_topk_freq(), /*b=*/2));
         args.index_skip_topk_offset(/*value=*/0);
@@ -128,6 +127,11 @@ void adapt_mtp_args(ModelArgs& args,
     args.layer_types(
         std::vector<std::string>(num_draft_layers, /*value=*/"full_attention"));
     args.full_attention_interval(/*value=*/1);
+  }
+  // An appended prediction layer owns its index even when it reuses top-k
+  // from a previous step. Keep that step pattern for the decoder.
+  if (has_dsa_indexer(args)) {
+    args.indexer_types(std::vector<std::string>(num_draft_layers, "full"));
   }
   const auto& index_topk_pattern = args.index_topk_pattern();
   if (num_draft_layers < num_layers &&

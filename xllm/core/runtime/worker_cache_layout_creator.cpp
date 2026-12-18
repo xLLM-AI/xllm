@@ -29,6 +29,8 @@ ModelCacheLayout create_worker_cache_layout(const ModelArgs& model_args,
                                             torch::ScalarType dtype) {
   CacheLayoutOptions layout_options;
   layout_options.dtype = dtype;
+  layout_options.cache_namespace = options.cache_namespace();
+  layout_options.layerwise_split_size = parallel_args.layerwise_split_size();
   layout_options.kv_cache_dtype = options.kv_cache_dtype();
   layout_options.indexer_cache_dtype = options.indexer_cache_dtype();
   layout_options.block_size = options.block_size();

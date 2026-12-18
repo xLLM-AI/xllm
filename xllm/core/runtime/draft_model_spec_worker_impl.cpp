@@ -126,6 +126,7 @@ KVCacheEstimateOptions make_kv_cache_estimate_options(
   const int64_t n_kv_heads = model_args.n_kv_heads().value_or(n_heads);
 
   KVCacheEstimateOptions estimate_options;
+  estimate_options.cache_namespace = options.cache_namespace();
   estimate_options.dtype = context.get_tensor_options().dtype().toScalarType();
   estimate_options.kv_cache_dtype = options.kv_cache_dtype();
   estimate_options.indexer_cache_dtype = options.indexer_cache_dtype();

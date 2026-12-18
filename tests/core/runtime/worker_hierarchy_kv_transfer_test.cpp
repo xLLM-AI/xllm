@@ -107,6 +107,39 @@ TEST(WorkerCacheLayoutTest, UsesExplicitPrefixOptionForNzFormat) {
 }
 #endif
 
+TEST(WorkerCacheLayoutTest, LayerwiseSplitOnlyAppliesToTheTarget) {
+  ModelArgs args = make_model_args();
+  args.n_layers(4)
+      .linear_num_key_heads(1)
+      .linear_num_value_heads(1)
+      .linear_key_head_dim(8)
+      .linear_value_head_dim(8)
+      .linear_conv_kernel_dim(3)
+      .layer_types({"linear_attention",
+                    "full_attention",
+                    "full_attention",
+                    "linear_attention"});
+  ParallelArgs parallel_args(
+      /*rank=*/3, /*world_size=*/4, /*process_group=*/nullptr);
+  parallel_args.layerwise_split_size(2);
+  auto options = make_runtime_options(/*host_blocks_factor=*/0.0);
+  KVCacheCapacity capacity;
+  capacity.n_blocks(kBlockCount)
+      .block_size(kBlockSize)
+      .num_linear_state_blocks(3);
+  const KVCacheShape shape(capacity, args, parallel_args.world_size());
+  const auto target = create_worker_cache_layout(
+      args, options, parallel_args, shape, torch::kBFloat16);
+  EXPECT_EQ(target.layer_mask_for_rank(parallel_args.rank()),
+            (std::vector<bool>{true, true, false, true}));
+  EXPECT_EQ(target.full_layer_mask(),
+            (std::vector<bool>{false, true, true, false}));
+  options.cache_namespace(CacheNamespace::SPEC_DRAFT);
+  const auto draft = create_worker_cache_layout(
+      args, options, parallel_args, shape, torch::kBFloat16);
+  EXPECT_TRUE(draft.layer_mask_for_rank(parallel_args.rank()).empty());
+}
+
 class TestHierarchyWorker final : public LLMWorkerImpl {
  public:
   TestHierarchyWorker(const ParallelArgs& parallel_args,

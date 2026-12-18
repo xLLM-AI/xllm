@@ -1093,6 +1093,65 @@ TEST(KVCacheTest, DeepSeekV4RowsMatchTensorAllocationsAcrossPools) {
                 capacity.c128_count() * layout.bytes_per_unit(BlockType::C128));
 }
 
+TEST(KVCacheTest, DeepSeekV41ReindexReadsHistoryWithoutAllocatingIt) {
+  ModelArgs args;
+  std::vector<int32_t> ratios(40, 1);
+  ratios[0] = ratios[1] = 0;
+  std::fill(ratios.begin() + 2, ratios.begin() + 20, 2);
+  ratios.insert(ratios.end(), {4, 0, 0});
+  args.model_type("deepseek_v41")
+      .n_layers(40)
+      .head_dim(16)
+      .index_head_dim(8)
+      .sliding_window(128)
+      .compress_ratios(std::move(ratios))
+      .kv_source_layer_ids({20, 2, 14, 2, 8})
+      .index_source_layer_ids({36, 24, 8, 2, 14, 20, 24, 32, 28});
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  const ModelCacheLayout layout(args, options);
+  EXPECT_EQ(layout.prefix_checkpoint_ratio(), 2);
+  EXPECT_EQ(layout.indexer_layers(), (std::vector<int32_t>{2, 8, 14, 20}));
+  EXPECT_FALSE(layout.layer(1).kv_source.has_value());
+  EXPECT_EQ(layout.layer(13).kv_source, 8);
+  EXPECT_EQ(layout.layer(25).kv_source, 20);
+  EXPECT_EQ(layout.layer(25).topk_source, 24);
+  EXPECT_FALSE(layout.layer(25).reindex);
+  EXPECT_EQ(layout.layer(39).topk_source, 36);
+  ASSERT_EQ(layout.grouped_partitions().size(), 3u);
+  EXPECT_EQ(layout.grouped_partitions()[1]
+                .find_component(CacheComponentRole::KEY)
+                ->layers,
+            (std::vector<int32_t>{20}));
+  EXPECT_EQ(layout.grouped_partitions()[2]
+                .find_component(CacheComponentRole::KEY)
+                ->layers,
+            (std::vector<int32_t>{2, 8, 14}));
+
+  KVCacheCapacity capacity;
+  capacity.swa_count(2).c1_count(5).c2_count(3);
+  const KVCacheShape shape(capacity, layout);
+  const auto worker_layout = ModelCacheLayout::for_storage(args, options);
+  const KVCacheCreateOptions storage(worker_layout);
+  int32_t allocated = 0;
+  for (int32_t id = 0; id < args.n_layers(); ++id) {
+    const auto tensors = create_dsv4_cache_tensors(shape, storage, id);
+    EXPECT_TRUE(tensors.swa_cache.defined());
+    EXPECT_EQ(tensors.key_cache.defined(), tensors.index_cache.defined());
+    if (tensors.key_cache.defined()) {
+      ++allocated;
+      EXPECT_EQ(tensors.key_cache.size(0), id == 20 ? 5 : 3);
+    }
+    if (id == 24 || id == 28 || id == 32 || id == 36) {
+      EXPECT_TRUE(layout.layer(id).reindex);
+      EXPECT_EQ(layout.layer(id).kv_source, 20);
+      EXPECT_FALSE(tensors.key_cache.defined());
+    }
+  }
+  EXPECT_EQ(allocated, 4);
+  EXPECT_EQ(args.compress_ratios().size(), 43u);
+}
+
 TEST(KVCacheTest, DeepSeekV41IndexScaleMatchesHistoryBudget) {
   ModelArgs args;
   args.model_type("deepseek_v41")

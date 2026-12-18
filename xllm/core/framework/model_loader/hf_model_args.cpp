@@ -20,6 +20,7 @@ limitations under the License.
 #include <boost/algorithm/string.hpp>
 #include <cmath>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <regex>
 #include <utility>
@@ -43,12 +44,16 @@ constexpr int64_t kCompressedBits8 = 8;
 bool resolve_attention_layer_types(ModelArgs& args) {
   auto& layer_types = args.layer_types();
   const int64_t num_layers = args.n_layers();
+  if (num_layers <= 0 || num_layers > std::numeric_limits<int32_t>::max()) {
+    LOG(ERROR) << "Invalid model layer count " << num_layers;
+    return false;
+  }
   const std::string& model_type = args.model_type();
   const bool qwen = is_qwen3_5_target_model_type(model_type) ||
                     is_qwen3_5_mtp_model_type(model_type) ||
                     model_type == "qwen3_next";
   if (layer_types.empty()) {
-    if (num_layers > 0 && (qwen || args.full_attention_interval() > 1)) {
+    if (qwen || args.full_attention_interval() > 1) {
       std::vector<std::string> resolved;
       resolved.reserve(static_cast<size_t>(num_layers));
       for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
@@ -84,6 +89,50 @@ bool resolve_attention_layer_types(ModelArgs& args) {
       } else if (qwen) {
         label = "full_attention";
       }
+    }
+  }
+  return true;
+}
+
+bool validate_indexer_layers(const ModelArgs& args) {
+  if (!has_dsa_indexer(args) || !args.indexer_enabled_layers().empty() ||
+      is_deepseek_v4_family(args.model_type())) {
+    return true;
+  }
+  const auto count = static_cast<size_t>(args.n_layers());
+  if (uses_explicit_indexer_types(args)) {
+    const auto& types = args.indexer_types();
+    if (types.size() < count) {
+      LOG(ERROR) << "indexer_types must cover every active layer";
+      return false;
+    }
+    for (size_t id = 0; id < count; ++id) {
+      if (types[id] != "full" && types[id] != "shared") {
+        LOG(ERROR) << "Unknown indexer type at layer " << id << ": "
+                   << types[id];
+        return false;
+      }
+    }
+  } else if (const auto& pattern = args.index_topk_pattern();
+             !pattern.empty()) {
+    if (pattern.size() != count ||
+        pattern.find_first_not_of("FfSs") != std::string::npos) {
+      LOG(ERROR) << "index_topk_pattern requires one F or S per layer";
+      return false;
+    }
+  } else if (args.index_topk_freq() > 1 && args.index_skip_topk_offset() < 0) {
+    LOG(ERROR) << "index_skip_topk_offset must be non-negative";
+    return false;
+  }
+
+  // A linear layer cannot supply top-k to the first sparse attention layer.
+  for (int32_t id = 0; id < args.n_layers(); ++id) {
+    if (is_full_attention_layer(args, id)) {
+      if (is_shared_indexer_layer(args, id)) {
+        LOG(ERROR) << "Shared indexer has no preceding full layer at " << id;
+        return false;
+      }
+      break;
     }
   }
   return true;
@@ -498,6 +547,17 @@ bool load_hf_model_args(const std::filesystem::path& model_weights_path,
     return false;
   }
   if (!resolve_attention_layer_types(*args)) {
+    return false;
+  }
+  if (args->index_n_heads() < 0) {
+    LOG(ERROR) << "index_n_heads must be non-negative, got "
+               << args->index_n_heads();
+    return false;
+  }
+  if (args->model_type().ends_with("_mtp") && has_dsa_indexer(*args)) {
+    // Exported MTP checkpoints can use S to signal reuse between steps.
+    args->indexer_types(std::vector<std::string>(args->n_layers(), "full"));
+  } else if (!validate_indexer_layers(*args)) {
     return false;
   }
   if (has_linear_attention_layers(*args) &&

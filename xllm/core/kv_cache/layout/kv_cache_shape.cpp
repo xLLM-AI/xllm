@@ -373,6 +373,7 @@ KVCacheShape build_speculative_draft_kv_cache_shape(
   }
   CacheLayoutOptions options = storage_layout_options(
       draft_capacity, draft_model_args, draft_world_size);
+  options.cache_namespace = CacheNamespace::SPEC_DRAFT;
   options.use_npu_nz_layout = use_npu_nz_layout;
   options.kv_cache_dtype = kv_cache_dtype;
   options.mla_packed_c8.reset();

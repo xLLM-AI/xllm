@@ -31,18 +31,21 @@ KVCacheCreateOptions::KVCacheCreateOptions(const ModelCacheLayout& layout)
       use_npu_nz_layout_(layout.use_npu_nz_layout()),
       grouped_cache_(layout.is_grouped()),
       grouped_kv_reuse_(layout.grouped_kv_reuse()),
-      indexer_cache_enabled_layers_(layout.indexer_cache_enabled_layers()),
       enable_kv_cache_quant_(layout.enable_kv_cache_quant()),
       mla_packed_c8_(layout.enable_mla_kv_cache_quant()),
       enable_indexer_cache_quant_(layout.enable_indexer_cache_quant()),
       block_size_(layout.block_size()),
       head_dim_(layout.head_dim()),
       index_head_dim_(layout.index_head_dim()),
-      compress_ratios_(layout.compress_ratios()),
-      kv_source_layer_ids_(layout.kv_source_layer_ids()),
       resolved_kv_dtype_(layout.kv_dtype()),
       resolved_index_dtype_(layout.index_dtype()),
-      resolved_index_scale_dtype_(layout.index_scale_dtype()) {}
+      resolved_index_scale_dtype_(layout.index_scale_dtype()) {
+  if (grouped_cache_) {
+    compress_ratios_ = layout.history_ratios();
+  } else if (enable_indexer_cache_) {
+    indexer_cache_enabled_layers_ = layout.indexer_layer_mask();
+  }
+}
 
 torch::ScalarType KVCacheCreateOptions::kv_dtype() const {
   return resolved_kv_dtype_.value_or(
