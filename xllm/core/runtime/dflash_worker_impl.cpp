@@ -158,7 +158,7 @@ DFlashWorkerImpl::DFlashWorkerImpl(const ParallelArgs& parallel_args,
           device,
           options,
           worker_type,
-          configure_draft_parallel_args(parallel_args),
+          parallel_args,
           [&options] {
             runtime::Options draft_opts = options;
             draft_opts.backend("llm")
@@ -193,8 +193,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
     const ForwardInput& input) {
   if (!input.input_params.meta.batch_forward_type.is_decode()) {
     ForwardInput target_forward_input;
-    std::optional<ForwardOutput> output = step_no_sync(
-        *impl_, input, target_forward_input, prepare_stream_.get());
+    std::optional<ForwardOutput> output =
+        step_target_async(input, target_forward_input, prepare_stream_.get());
     // Active prefill ranks write the draft context KV without a draft forward.
     // Keep idle ranks symmetric: a draft MoE forward here would enter EP
     // collectives that active ranks never join and deadlock the whole group.
@@ -215,10 +215,9 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
   scale_decode_parallel_token_counts(validate_input.input_params,
                                      options_.num_speculative_tokens() + 1);
   ForwardInput target_forward_input;
-  auto output =
-      step_no_sync(
-          *impl_, validate_input, target_forward_input, prepare_stream_.get())
-          .value();
+  auto output = step_target_async(
+                    validate_input, target_forward_input, prepare_stream_.get())
+                    .value();
   compute_stream_->synchronize();
   output.sample_output.clear_embeddings();
   return output;
@@ -227,17 +226,10 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
 std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
     const ForwardInput& input) {
   ForwardInput target_forward_input;
-  ForwardOutput output;
-  {
-    AUTO_COUNTER(speculative_execution_latency_seconds_target);
-    output = step_no_sync(
-                 *impl_,
-                 input,
-                 target_forward_input,
-                 prepare_stream_.get(),
-                 /*completion=*/WorkerImpl::ForwardCompletion::CALLER_MANAGED)
-                 .value();
-  }
+  auto output =
+      run_target_prefill(input,
+                         target_forward_input,
+                         /*completion=*/ForwardCompletion::CALLER_MANAGED);
 
   const torch::Tensor& embeddings = output.sample_output.embeddings;
   if (embeddings.defined()) {
@@ -324,7 +316,11 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
   }
 
   if (input.sampling_params.num_sample_seqs() > 0) {
-    this->write_target_prefill_context(input, output);
+    c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+    const auto next_tokens = prepare_target_prefill_output(output);
+    const auto& embedding = input.input_params.embedding;
+    embedding_cache_->write_prefill_target_context(
+        embedding.embedding_ids, embedding.request_ids, next_tokens);
   } else {
     output.sample_output.clear_embeddings();
   }
@@ -334,12 +330,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
 
 std::optional<ForwardOutput> DFlashWorkerImpl::step_decode(
     const ForwardInput& raw_input) {
-  CHECK(embedding_cache_ != nullptr)
-      << "DFlash embedding cache is not allocated";
+  validate_decode_input(raw_input);
   const auto& params = raw_input.input_params;
-  CHECK_EQ(params.embedding.embedding_ids.size(),
-           static_cast<size_t>(params.meta.num_sequences))
-      << "DFlash decode embedding ids must match sequence count";
   const auto last_states = embedding_cache_->read_decode_states(
       params.embedding.embedding_ids, params.embedding.request_ids);
   ForwardInput input = raw_input.clone();
@@ -506,12 +498,9 @@ std::optional<ForwardOutput> DFlashWorkerImpl::finish_verify(
     const ForwardInput& input,
     ForwardOutput target_output,
     SampleOutput val_output) {
-  const auto& embeddings = target_output.sample_output.embeddings;
   const auto& embedding = input.input_params.embedding;
-  embedding_cache_->write_target_context(embedding.embedding_ids,
-                                         embedding.request_ids,
-                                         val_output.next_tokens,
-                                         embeddings);
+  embedding_cache_->write_target_context(
+      embedding.embedding_ids, embedding.request_ids, val_output.next_tokens);
 
   return finalize_step_output(std::move(target_output),
                               std::move(val_output),
@@ -521,10 +510,6 @@ std::optional<ForwardOutput> DFlashWorkerImpl::finish_verify(
 torch::Tensor DFlashWorkerImpl::anchor_token_ids(
     const ForwardInput& input) const {
   const int32_t batch_size = input.input_params.meta.num_sequences;
-  CHECK(input.token_ids_host.defined())
-      << "block drafts require host token ids for the anchor.";
-  CHECK_GE(input.token_ids_host.numel(), batch_size)
-      << "anchor token count must cover the decode batch.";
   return input.token_ids_host.slice(/*dim=*/0, /*start=*/0, /*end=*/batch_size)
       .to(draft_impl_->device(), torch::kLong);
 }
@@ -536,8 +521,10 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
   validate_input.input_params.embedding.input_embedding = torch::Tensor();
   if (target_is_hybrid_recurrent_) {
     auto& input_params = validate_input.input_params;
+    const auto& embedding = input.input_params.embedding;
     const auto accepted_prefix_lengths =
-        read_accepted_prefix_lengths(input.input_params);
+        embedding_cache_->read_accepted_prefix_lengths(embedding.embedding_ids,
+                                                       embedding.request_ids);
     input_params.num_accepted_tokens_host.assign(
         accepted_prefix_lengths.begin(), accepted_prefix_lengths.end());
     input_params.num_accepted_tokens =
@@ -546,16 +533,6 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
   }
   validate_input.runtime.metadata_ready_event =
       prepare_stream_->record_event_or_sync();
-}
-
-torch::Tensor DFlashWorkerImpl::build_draft_logits_indices(
-    int32_t num_reqs) const {
-  const int32_t query_width = draft_impl_->context_.num_decode_tokens_per_req();
-  const int32_t num_candidates = options_.num_speculative_tokens();
-  return arange_indices(static_cast<int64_t>(num_reqs) * query_width, device_)
-      .view({num_reqs, query_width})
-      .narrow(/*dim=*/1, query_width - num_candidates, num_candidates)
-      .reshape(/*shape=*/{-1});
 }
 
 void DFlashWorkerImpl::prepare_query_inputs(ForwardInput& query_input) {
@@ -569,21 +546,26 @@ void DFlashWorkerImpl::prepare_query_inputs(ForwardInput& query_input) {
   if (prepare_draft_metadata(query_input)) {
     sampling.logits_indices() = torch::Tensor();
   } else {
-    const int32_t num_requests = input_params.meta.num_sequences;
-    const int32_t num_decode_tokens_per_req =
+    const int64_t num_requests = input_params.meta.num_sequences;
+    const int32_t query_width =
         draft_impl_->context_.num_decode_tokens_per_req();
-    DecodeBuildBuffers buf =
-        expand_decode_inputs(query_input,
-                             num_decode_tokens_per_req,
-                             draft_impl_->options().block_size(),
-                             context_.get_model_args()
-                                 .speculative_args()
-                                 .block_diffusion_mask_token_id());
-    const int32_t num_logits = num_requests * num_speculative_tokens;
-    const auto& draft_query_indices = draft_logits_indices_.get(
-        num_logits, [&]() { return build_draft_logits_indices(num_requests); });
+    auto buf = expand_decode_inputs(query_input,
+                                    query_width,
+                                    draft_impl_->options().block_size(),
+                                    context_.get_model_args()
+                                        .speculative_args()
+                                        .block_diffusion_mask_token_id());
+    const int64_t num_logits = num_requests * num_speculative_tokens;
+    sampling.logits_indices() = draft_logits_indices_.get(num_logits, [&] {
+      auto indices = arange_indices(buf.out_token_ids.size(), device_);
+      if (indices.numel() == num_logits) {
+        return indices;
+      }
+      return indices.view({num_requests, query_width})
+          .slice(/*dim=*/1, -num_speculative_tokens)
+          .flatten();
+    });
     build_decode_input(query_input, buf);
-    sampling.logits_indices() = draft_query_indices;
   }
   if (query_input.skip_sampling_for_logits_only) {
     SamplingParameters logits_only;

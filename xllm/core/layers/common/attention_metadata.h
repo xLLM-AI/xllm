@@ -175,8 +175,9 @@ class AttentionMetadata {
   torch::Tensor has_initial_states;
   int32_t tot = 0;
 
-  // custom attention mask
+#if defined(USE_NPU) || defined(USE_MLU)
   torch::Tensor attn_mask;
+#endif
 
   // DeepSeek V4 sparse attention metadata (optional).
   // Built by DSAMetadataBuilder and shared across all layers.

@@ -49,16 +49,14 @@ if TYPE_CHECKING:
     from xllm.python.models.deepseek_v41 import DeepseekV41Attention
 
 
-def _decode_batch_width(config: dict[str, Any]) -> int:
-    return int(config.get("decode_batch_width", config.get("num_decode_tokens_per_req", 1)))
-
-
 def _create_attention_backend(
     first_attention: Attention,
     device: torch.device,
     dtype: torch.dtype,
     config: dict[str, Any],
     parallel_config: dict[str, Any],
+    *,
+    num_decode_tokens_per_req: int = 1,
 ) -> AttentionBackend:
     model_type = config.get("model_type", "")
     is_npu = current_platform.is_npu()
@@ -70,6 +68,7 @@ def _create_attention_backend(
     if is_npu and is_deepseek_v4_model(model_type):
         n_layers = int(config.get("n_layers", config.get("num_hidden_layers", 0)))
         ratios = list(config.get("compress_ratios", []))
+        private_swa_window = config.get("private_swa_window", False)
         dsa_kwargs: dict[str, Any] = dict(
             sliding_window=first_attention.sliding_window,
             n_layers=n_layers,
@@ -97,7 +96,7 @@ def _create_attention_backend(
                 max_model_len=serving_len,
                 quant_mode=cast("DeepseekV41Attention", first_attention).quant_mode,
                 enable_graph=bool(config.get("enable_graph", False)),
-                private_swa_window=(model_type == "deepseek_v41_dspark" and _decode_batch_width(config) > 1),
+                private_swa_window=private_swa_window and num_decode_tokens_per_req > 1,
                 dp_rank=int(parallel_config.get("dp_rank", 0)),
                 decoder_swa_start_layer=max(kv_sources) if config.get("enable_swa_bounded_replay") else None,
             )
@@ -108,7 +107,7 @@ def _create_attention_backend(
             compress_ratios=ratios[:n_layers],
             block_size=int(config.get("block_size", 128)),
             history_ratios=config.get("cache_history_ratios"),
-            max_swa_kv_len=config.get("max_swa_kv_len"),
+            max_swa_kv_len=first_attention.sliding_window + num_decode_tokens_per_req if private_swa_window else None,
         )
     if is_npu:
         dcp_group = distributed.dcp_group(device)
@@ -181,7 +180,7 @@ def _create_attention_backend(
                 dtype=dtype,
                 dcp_group=dcp_group,
                 index_topk=index_topk,
-                max_num_reqs=max(int(config.get("max_seqs_per_batch", 1)), 1) * _decode_batch_width(config),
+                max_num_reqs=max(int(config.get("max_seqs_per_batch", 1)), 1) * num_decode_tokens_per_req,
             )
         from xllm.python.attention.npu_paged_attention import (
             NpuPagedAttentionBackend,
@@ -239,6 +238,7 @@ class ModelExecutor:
         model: nn.Module,
         config: dict[str, Any],
         parallel_config: dict[str, Any],
+        num_decode_tokens_per_req: int = 1,
     ) -> None:
         enable_graph = bool(config.get("enable_graph", False))
         enable_torch_compile = bool(config.get("enable_torch_compile", False))
@@ -284,13 +284,13 @@ class ModelExecutor:
         first_parameter = next(model.parameters())
         device = first_parameter.device
         model_type = config.get("model_type")
-        decode_batch_width = _decode_batch_width(config)
         self.attention_backend = _create_attention_backend(
             first_attention,
             device,
             first_parameter.dtype,
             config,
             parallel_config,
+            num_decode_tokens_per_req=num_decode_tokens_per_req,
         )
 
         self.eager_runner = EagerRunner(execution_model, self.attention_backend, device)
@@ -318,7 +318,7 @@ class ModelExecutor:
                 int(config["max_position_embeddings"]),
                 dp_size,
                 dp_rank,
-                num_decode_tokens_per_req=decode_batch_width,
+                num_decode_tokens_per_req=num_decode_tokens_per_req,
             )
         elif enable_graph and platform == PlatformEnum.NPU:
             from xllm.python.model_executor.runners.decode_acl_graph import (
@@ -329,20 +329,24 @@ class ModelExecutor:
             batch_size_limit = config.get("acl_graph_decode_batch_size_limit")
             if batch_size_limit is not None:
                 max_local_seqs = min(max_local_seqs, max(1, int(batch_size_limit)))
+            num_speculative_tokens = int(config.get("num_speculative_tokens", 0))
+            max_query_width = (
+                num_speculative_tokens + 1 if num_decode_tokens_per_req == 1 else num_decode_tokens_per_req
+            )
             self.decode_graph_runner = DecodeAclGraphRunner(
                 execution_model,
                 self.attention_backend,
                 device,
-                max_local_seqs * decode_batch_width * dp_size,
+                max_local_seqs * max_query_width * dp_size,
                 int(config["max_position_embeddings"]),
                 dp_size,
                 dp_rank,
-                num_decode_tokens_per_req=int(config.get("num_decode_tokens_per_req", 1)),
+                num_speculative_tokens=num_speculative_tokens,
                 enable_mega_moe_token_mask=bool(config.get("enable_mega_moe", False)),
                 enable_graph_mode_decode_no_padding=bool(config.get("enable_graph_mode_decode_no_padding", False)),
                 kv_capacity_mode=config.get("kv_capacity_mode"),
                 enable_double_buffer=bool(config.get("enable_graph_double_buffer", False)),
-                fixed_dp_graph_layout=dp_size > 1 and model_type == "deepseek_v41" and decode_batch_width > 1,
+                fixed_dp_graph_layout=dp_size > 1 and model_type == "deepseek_v41" and num_decode_tokens_per_req > 1,
             )
         self.requires_input_batch_metadata = any(
             runner is not None and runner.execution_metadata_builders

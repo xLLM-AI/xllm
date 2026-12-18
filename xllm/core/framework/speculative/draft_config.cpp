@@ -32,11 +32,17 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-void adapt_mtp_args(ModelArgs& args, [[maybe_unused]] bool is_python_model) {
+void adapt_mtp_args(ModelArgs& args,
+                    bool is_python_model,
+                    [[maybe_unused]] const ModelArgs* target) {
   const int64_t num_layers = args.n_layers();
   const std::string& model_type = args.model_type();
 #if defined(USE_NPU) || defined(USE_MLU)
   if (is_glm5_next_family(model_type)) {
+    CHECK(!target || (!is_python_model &&
+                      is_glm5_next_target_model_type(target->model_type())))
+        << "Incompatible GLM MTP target: " << target->model_type();
+
 #if defined(USE_MLU)
     if (!is_python_model) {
       args.index_share_for_mtp_iteration(/*value=*/false);
@@ -73,6 +79,8 @@ void adapt_mtp_args(ModelArgs& args, [[maybe_unused]] bool is_python_model) {
   if (normalize_qwen_draft) {
     int32_t mtp_layers = args.num_nextn_predict_layers();
 #if defined(USE_MLU)
+    CHECK(!target || is_qwen3_5_target_model_type(target->model_type()))
+        << "Incompatible Qwen MTP target: " << target->model_type();
     mtp_layers = std::max(mtp_layers, /*b=*/1);
     args.num_nextn_predict_layers(mtp_layers);
 #endif
@@ -206,16 +214,10 @@ std::vector<int32_t> capture_layers_from_config(const JsonReader& reader) {
 }  // namespace
 
 ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
-                                                std::string_view model_impl) {
+                                                std::string_view model_impl,
+                                                const ModelArgs* target_args) {
   if (algorithm.empty()) {
     return {};
-  }
-
-  const char* dflash_model_type = nullptr;
-  if (SpeculativeConfig::is_dflash2_algorithm(algorithm)) {
-    dflash_model_type = "DFlash2DraftModel";
-  } else if (SpeculativeConfig::is_dflash_algorithm(algorithm)) {
-    dflash_model_type = "DFlashDraftModel";
   }
 
   return [is_mtp = SpeculativeConfig::is_mtp_algorithm(algorithm),
@@ -224,7 +226,8 @@ ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
           is_block_diffusion =
               SpeculativeConfig::is_block_diffusion_algorithm(algorithm),
           is_python_model = ModelConfig::is_python_model_impl(model_impl),
-          dflash_model_type](ModelArgs& args, const JsonReader& config) {
+          is_dflash2 = SpeculativeConfig::is_dflash2_algorithm(algorithm),
+          target_args](ModelArgs& args, const JsonReader& config) {
     if (is_eagle3) {
       args.layers_to_capture(config.value_or<std::vector<int32_t>>(
           std::vector<std::string>{"eagle_aux_hidden_state_layer_ids",
@@ -240,11 +243,19 @@ ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
           /*key=*/"causal", /*default_value=*/false));
     }
     if (is_mtp) {
-      adapt_mtp_args(args, is_python_model);
+      adapt_mtp_args(args, is_python_model, target_args);
     } else if (is_dspark) {
       adapt_dspark_args(args, config);
-    } else if (dflash_model_type) {
-      args.model_type(dflash_model_type);
+    } else if (is_dflash2) {
+      CHECK_GT(args.dflash2_conv_group_size(), 0);
+      CHECK_EQ(args.hidden_size() % args.dflash2_conv_group_size(), 0);
+      CHECK_GT(args.dflash2_conv_kernel_size(), 0);
+      CHECK_GT(args.dflash2_selector_rank(), 0);
+      CHECK_GT(args.dflash2_selector_top_k(), 0);
+      CHECK_LE(args.dflash2_selector_top_k(), args.vocab_size());
+      args.model_type(/*value=*/"DFlash2DraftModel");
+    } else if (is_block_diffusion) {
+      args.model_type(/*value=*/"DFlashDraftModel");
     }
   };
 }

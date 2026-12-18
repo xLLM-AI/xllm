@@ -85,8 +85,7 @@ message DiTGenerationParams {
   optional int64 seed = 7;
   int32 max_sequence_length = 8;
   float strength = 9;
-  bool enable_cfg_renorm = 10;
-  float cfg_renorm_min = 11;
+  reserved 10, 11;
   int32 num_frames = 12;
   reserved 13;
   double video_fps = 14;

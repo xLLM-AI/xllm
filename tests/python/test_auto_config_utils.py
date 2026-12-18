@@ -40,27 +40,17 @@ def test_extract_model_path_accepts_both_forwarding_forms(
     assert utils.extract_model_path(extra_args) == expected
 
 
-@pytest.mark.parametrize(
-    ("config", "expected"),
-    [
-        ({"model_type": "qwen3", "model_name": "fallback"}, "qwen3"),
-        ({"model_name": "fallback"}, "fallback"),
-    ],
-)
-def test_read_model_type_prefers_model_type_and_falls_back(
-    tmp_path: Path,
-    config: dict[str, str],
-    expected: str,
-) -> None:
-    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+def test_read_model_type_from_config(tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text('{"model_type": "qwen3"}', encoding="utf-8")
 
-    assert utils.read_model_type(str(tmp_path)) == expected
+    assert utils.read_model_type(str(tmp_path)) == "qwen3"
 
 
 @pytest.mark.parametrize(
     ("contents", "message"),
     [
         ("[]", "must contain a JSON object"),
+        ('{"model_name": "qwen3"}', "must contain a string `model_type`"),
         ('{"model_type": ""}', "must contain a string"),
         ('{"model_type": 7}', "must contain a string"),
         ("{", "failed to parse"),

@@ -28,7 +28,7 @@ def _runner(
     dp_size: int = 2,
     cap: int = 32768,
     page_size: int = 128,
-    num_decode_tokens_per_req: int = 1,
+    num_speculative_tokens: int = 0,
 ) -> DecodeAclGraphRunner:
     runner = DecodeAclGraphRunner(
         nn.Identity(),
@@ -38,7 +38,7 @@ def _runner(
         max_model_len=65536,
         dp_size=dp_size,
         dp_rank=dp_rank,
-        num_decode_tokens_per_req=num_decode_tokens_per_req,
+        num_speculative_tokens=num_speculative_tokens,
     )
     runner.bind_layer_caches([LayerCache(torch.empty(1), torch.empty(1), index=torch.empty(1))])
     return runner
@@ -150,7 +150,7 @@ def test_history_uses_full_global_length_with_short_local_tables() -> None:
 @pytest.mark.parametrize("global_length,expected", [(253, True), (254, False)])
 def test_verify_rows_count_against_the_shared_cap(global_length: int, expected: bool) -> None:
     input_ids = torch.tensor([1], dtype=torch.int32)
-    runner = _runner(0, cap=256, num_decode_tokens_per_req=4)
+    runner = _runner(0, cap=256, num_speculative_tokens=3)
     assert (runner.prepare_execution(input_ids, _metadata(1, (global_length, 0))) is not None) is expected
 
 
@@ -202,19 +202,19 @@ def test_tp_only_preserves_local_table_rule(table_columns: int, expected: bool) 
 
 def test_mtp_target_without_global_history_uses_eager() -> None:
     for rank in range(2):
-        runner = _runner(rank, num_decode_tokens_per_req=4)
+        runner = _runner(rank, num_speculative_tokens=3)
         metadata = _metadata(1, ())
         del metadata.dp_global_kv_max_seq_lens
         assert runner.prepare_execution(torch.tensor([1], dtype=torch.int32), metadata) is None
 
 
 def test_tp_only_index_draft_remains_graphable() -> None:
-    runner = _runner(0, dp_size=1, num_decode_tokens_per_req=4)
+    runner = _runner(0, dp_size=1, num_speculative_tokens=3)
     assert runner.prepare_execution(torch.tensor([1], dtype=torch.int32), _metadata(1, ())) is not None
 
 
 def test_dp_non_index_draft_remains_graphable() -> None:
     for rank in range(2):
-        runner = _runner(rank, num_decode_tokens_per_req=4)
+        runner = _runner(rank, num_speculative_tokens=3)
         runner.bind_layer_caches([])
         assert runner.prepare_execution(torch.tensor([1], dtype=torch.int32), _metadata(1, ())) is not None

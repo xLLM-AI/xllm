@@ -57,13 +57,13 @@ const char* validate_wan_i2v_request(const DiTRequestParams& params) {
   if (params.request_kind != DiTRequestKind::kVideo ||
       generation.num_videos_per_prompt != 1 || media.size() != 1 ||
       media.at(0).name != "image" || media.at(0).modality != "image") {
-    return "Python Wan2.1 I2V requires one image and one output video per "
+    return "Python Wan I2V requires one image and one output video per "
            "request";
   }
   const auto& image = media.at(0).tensor;
   if (image.dim() != 3 || image.size(0) != 3 ||
       image.scalar_type() != torch::kUInt8) {
-    return "Python Wan2.1 I2V requires an RGB8 image in CHW layout";
+    return "Python Wan I2V requires an RGB8 image in CHW layout";
   }
   if (generation.height <= 0 || generation.width <= 0 ||
       generation.height % 16 != 0 || generation.width % 16 != 0 ||
@@ -71,9 +71,15 @@ const char* validate_wan_i2v_request(const DiTRequestParams& params) {
       generation.max_sequence_length != 512 ||
       !std::isfinite(generation.guidance_scale) ||
       !std::isfinite(generation.flow_shift) || generation.flow_shift <= 0.0f) {
-    return "Python Wan2.1 I2V requires positive 16-aligned dimensions, frames, "
+    return "Python Wan I2V requires positive 16-aligned dimensions, frames, "
            "steps and flow_shift, finite guidance_scale, and "
            "max_sequence_length=512";
+  }
+  if (!std::isfinite(generation.guidance_scale_2) ||
+      !(generation.boundary_ratio >= 0.0f &&
+        generation.boundary_ratio <= 1.0f)) {
+    return "Python Wan I2V requires finite guidance_scale_2 and boundary_ratio "
+           "in [0, 1]";
   }
   for (const NamedTensor& source :
        params.input_params.tensor_sources.entries()) {
@@ -82,7 +88,7 @@ const char* validate_wan_i2v_request(const DiTRequestParams& params) {
         source.name == "negative_prompt_embed") {
       if (tensor.dim() != 2 || tensor.size(0) != 512 ||
           tensor.size(1) != 4096 || !tensor.is_floating_point()) {
-        return "Python Wan2.1 I2V text embeddings must be floating point [512, "
+        return "Python Wan I2V text embeddings must be floating point [512, "
                "4096]";
       }
     } else if (source.name == "latent") {
@@ -91,11 +97,11 @@ const char* validate_wan_i2v_request(const DiTRequestParams& params) {
           tensor.size(2) != generation.height / 8 ||
           tensor.size(3) != generation.width / 8 ||
           !tensor.is_floating_point()) {
-        return "Python Wan2.1 I2V latent must match [16, frames/4+1, height/8, "
+        return "Python Wan I2V latent must match [16, frames/4+1, height/8, "
                "width/8]";
       }
     } else {
-      return "Unsupported tensor source for Python Wan2.1 I2V";
+      return "Unsupported tensor source for Python Wan I2V";
     }
   }
   return nullptr;

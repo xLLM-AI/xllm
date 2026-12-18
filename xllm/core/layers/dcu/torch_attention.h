@@ -53,8 +53,7 @@ class TorchAttentionImpl final : public BaseAttentionImpl {
       const torch::Tensor& query,  // [seq_len, num_heads, head_size]
       const torch::Tensor& key,    // [seq_len, num_kv_heads, head_size]
       const torch::Tensor& value,  // [seq_len, num_kv_heads, head_size]
-      bool is_causal,
-      const std::optional<torch::Tensor>& attn_mask = std::nullopt);
+      bool is_causal);
 
   // Helper function to expand kv heads to match query heads.
   std::pair<torch::Tensor, torch::Tensor> expand_kv_for_mqa(

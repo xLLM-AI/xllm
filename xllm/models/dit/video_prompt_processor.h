@@ -184,8 +184,8 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
       {
         py::gil_scoped_release release;
         params = DiTRequestParams(prompt.request,
-                                  "",
-                                  "",
+                                  /*x_rid=*/"",
+                                  /*x_rtime=*/"",
                                   BinaryPayload(std::move(media)),
                                   reserve_media);
       }
