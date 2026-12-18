@@ -20,6 +20,7 @@ cc_library(
   DEPS
     :util
     :common
+    :config
     :model
     :model_context
     :models

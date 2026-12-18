@@ -17,7 +17,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-本开发者指南说明C++ 扩散推理运行时及其原生和 Python 组图路径。部署与请求示例见
+本指南介绍 C++ 扩散推理运行时，以及原生组图和 Python 组图的执行流程。部署与请求示例见
 [模型使用文档](/zh/cookbook/diffusion_models/)，参数定义与默认值见
 [CLI 参考](/zh/cli_reference/)。下列矩阵描述源码接入情况，不代表所有权重、
 设备、batch size 和并行组合均已完成验证。

@@ -28,6 +28,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/framework/config/model_config.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 #include "core/framework/tokenizer/tokenizer_factory.h"
 #include "core/util/json_reader.h"
@@ -132,10 +133,12 @@ bool DiTFolderLoader::load_model_args(const std::string& model_weights_path) {
       return false;
     }
 
+    // Python components can own their entire configuration.
     auto model_args_loader = ModelRegistry::get_model_args_loader(model_type_);
     if (model_args_loader != nullptr) {
       model_args_loader(reader, &args_);
-    } else {
+    } else if (!ModelConfig::is_python_model_impl(
+                   ModelConfig::get_instance().model_impl())) {
       LOG(WARNING) << "No args loader for model type: " << model_type_;
     }
 
