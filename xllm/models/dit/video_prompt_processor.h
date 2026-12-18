@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <glog/logging.h>
 #include <pybind11/stl.h>
 
 #include "core/framework/config/dit_config.h"
@@ -28,6 +29,7 @@ class __attribute__((visibility("hidden"))) VideoPrompt final {
  public:
   ~VideoPrompt() { clear_python_object(spec); }
   pybind11::object spec;
+  std::string x_request_id;
   proto::VideoGenerationRequest request;
   int32_t frames = 0;
   int32_t count = 0;
@@ -168,7 +170,7 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
       {
         py::gil_scoped_release release;
         params = DiTRequestParams(prompt.request,
-                                  /*x_rid=*/"",
+                                  prompt.x_request_id,
                                   /*x_rtime=*/"",
                                   BinaryPayload(std::move(media)),
                                   reserve_media);
@@ -194,11 +196,16 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
           {{"prompt_token_tags", std::move(tags)}});
       return Status();
     } catch (const py::error_already_set& e) {
-      if (!e.matches(PyExc_ValueError)) {
-        throw;
+      if (e.matches(PyExc_ValueError) || e.matches(PyExc_OverflowError)) {
+        return {StatusCode::INVALID_ARGUMENT,
+                "Invalid video conditioning inputs"};
       }
-      return {StatusCode::INVALID_ARGUMENT,
-              "Invalid video conditioning inputs"};
+      LOG(ERROR) << "Video conditioning failed for " << prompt.x_request_id
+                 << ": " << Py_TYPE(e.value().ptr())->tp_name;
+      return {StatusCode::UNKNOWN, "Video conditioning failed"};
+    } catch (const py::cast_error&) {
+      LOG(ERROR) << "Invalid video encoder output for " << prompt.x_request_id;
+      return {StatusCode::UNKNOWN, "Invalid video encoder output"};
     }
   }
 

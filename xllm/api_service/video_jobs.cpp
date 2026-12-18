@@ -28,6 +28,7 @@ limitations under the License.
 #include <ranges>
 
 #include "api_service/multipart_form_data.h"
+#include "api_service/request_id.h"
 #include "core/distributed_runtime/dit_master.h"
 #include "core/util/scope_guard.h"
 #include "core/util/uuid.h"
@@ -130,7 +131,7 @@ class JobStore final {
     jobs.remove(job);
   }
 
-  bool make_room(size_t slots, size_t size) {
+  bool make_room(size_t additional_jobs, size_t additional_bytes) {
     // An oversized result must not evict everything and still fail.
     size_t pinned = 0;
     for (const auto& job : jobs) {
@@ -140,19 +141,20 @@ class JobStore final {
         }
       }
     }
-    if (size > max_results_ - pinned) {
+    if (additional_bytes > max_results_ - pinned) {
       return false;
     }
     const auto cutoff = Clock::now() - ttl_;
     for (auto it = jobs.begin(); it != jobs.end();) {
       auto job = *it++;
-      if (!job->pending &&
-          (job->finished <= cutoff || jobs.size() + slots > max_jobs_ ||
-           bytes + size > max_results_)) {
+      if (!job->pending && (job->finished <= cutoff ||
+                            jobs.size() + additional_jobs > max_jobs_ ||
+                            bytes + additional_bytes > max_results_)) {
         remove(job);
       }
     }
-    return jobs.size() + slots <= max_jobs_ && bytes + size <= max_results_;
+    return jobs.size() + additional_jobs <= max_jobs_ &&
+           bytes + additional_bytes <= max_results_;
   }
 
   void finish(const std::shared_ptr<Job>& job,
@@ -170,7 +172,8 @@ class JobStore final {
     } else if (output.outputs.size() != 1 ||
                output.outputs.front().video.empty()) {
       failure = "No video returned";
-    } else if (!make_room(0, output.outputs.front().video.size())) {
+    } else if (!make_room(/*additional_jobs=*/0,
+                          output.outputs.front().video.size())) {
       failure = "Result storage full";
     } else {
       auto& result = output.outputs.front();
@@ -196,7 +199,7 @@ class JobStore final {
       meta["error"] = candidate["error"];
     }
     if (--job->pending == 0) {
-      reserve_input(*job, 0);
+      reserve_input(*job, /*size=*/0);
       job->finished = Clock::now();
       meta["end_to_end_ms"] = milliseconds(job->received);
       meta["status"] = job->cancelled()          ? "cancelled"
@@ -225,8 +228,8 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
         processor(owner->options().model_path(),
                   model,
                   owner->video_prompt_policy()) {}
-  ThreadPool encoding{1};
-  ThreadPool parsing{1};
+  ThreadPool encoding{/*num_threads=*/1};
+  ThreadPool parsing{/*num_threads=*/1};
 
   void create(brpc::Controller* ctrl,
               google::protobuf::Closure* done,
@@ -242,7 +245,7 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
     });
     ScopeGuard release_input([&] {
       std::lock_guard lock(store->mutex);
-      store->reserve_input(*job, 0);
+      store->reserve_input(*job, /*size=*/0);
     });
     {
       std::lock_guard lock(store->mutex);
@@ -263,6 +266,7 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
       return error(ctrl, 415, "Expected JSON or multipart/form-data");
     }
     auto spec = std::make_unique<VideoPrompt>();
+    spec->x_request_id = api_service::resolve_x_request_id(ctrl);
 
     thread_local ShortUUID uuid;
     job->id = "video_" + uuid.random();
@@ -333,7 +337,7 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
       if (store->stopping) {
         return error(ctrl, 503, "Video service stopping");
       }
-      if (!store->make_room(1, 0)) {
+      if (!store->make_room(/*additional_jobs=*/1, /*additional_bytes=*/0)) {
         return error(ctrl, 429, "Video jobs full");
       }
       store->jobs.push_back(job);
@@ -357,7 +361,7 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
       job.metadata["error"] = {{"message", status.message()}};
     }
     job.metadata["status"] = job.cancelled() ? "cancelled" : "failed";
-    store->reserve_input(job, 0);
+    store->reserve_input(job, /*size=*/0);
     job.pending = 0;
     job.finished = Clock::now();
     job.metadata["end_to_end_ms"] = milliseconds(job.received);
@@ -488,7 +492,7 @@ void VideoJobs::process(brpc::Controller* ctrl,
     }
     const auto status = impl_->master->get_rate_limiter()->acquire();
     if (!status.ok()) {
-      store.reserve_input(*job, 0);
+      store.reserve_input(*job, /*size=*/0);
       return error(ctrl, 429, status.message());
     }
     impl_->parsing.schedule([this, ctrl, done = guard.release(), job] {
@@ -498,7 +502,7 @@ void VideoJobs::process(brpc::Controller* ctrl,
   }
   auto& store = *impl_->store;
   std::unique_lock lock(store.mutex);
-  store.make_room(0, 0);
+  store.make_room(/*additional_jobs=*/0, /*additional_bytes=*/0);
   if (root && http.method() == brpc::HTTP_METHOD_GET) {
     Json items = Json::array();
     for (const auto& job : std::views::reverse(store.jobs)) {

@@ -130,8 +130,9 @@ std::optional<ForwardOutput> DiTWorkerImpl::step(
       brpc::ChannelOptions options;
       options.timeout_ms = 500;
       options.max_retry = 0;
-      if (channel->Init(
-              options_.master_node_addr().value().c_str(), "", &options) != 0) {
+      if (channel->Init(options_.master_node_addr().value().c_str(),
+                        /*load_balancer_name=*/"",
+                        &options) != 0) {
         COUNTER_ADD(dit_checkpoint_failures_total, 1);
         LOG_EVERY_N(WARNING, 100) << "DiT step reporting unavailable";
       } else {
@@ -161,7 +162,7 @@ std::optional<ForwardOutput> DiTWorkerImpl::step(
             proto::DiTDecision result;
             brpc::Controller ctrl;
             proto::Collective_Stub(checkpoint_channel_.get())
-                .Checkpoint(&ctrl, &request, &result, nullptr);
+                .Checkpoint(&ctrl, &request, &result, /*done=*/nullptr);
             if (ctrl.Failed()) {
               COUNTER_ADD(dit_checkpoint_failures_total, 1);
               LOG_EVERY_N(WARNING, 100) << "DiT checkpoint failed at step "
