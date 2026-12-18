@@ -208,10 +208,6 @@ AttentionMetadata build_common_attention_metadata(
       params.attention.device.shared_full_slot_mapping;
   attn_metadata.linear_state_indices = params.embedding.linear_state_indices;
   attn_metadata.compute_dtype = compute_dtype;
-#if defined(USE_DCU)
-  attn_metadata.use_dense_flash_attention =
-      params.graph.use_dense_flash_attention;
-#endif
 
   // for flashinfer
   attn_metadata.paged_kv_indptr = params.attention.device.paged_kv_indptr;

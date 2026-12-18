@@ -21,7 +21,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <optional>
-#include <utility>
+#include <tuple>
 
 #include "core/kv_cache/storage/kv_cache.h"
 #include "kernels/dcu/attention_runner.h"
@@ -108,32 +108,11 @@ FlashAttentionImpl::forward(const AttentionMetadata& attn_metadata,
     return std::make_tuple(output, output_lse);
   }
 
-  const bool use_dense = attn_metadata.use_dense_flash_attention;
-  CHECK(!use_dense || attn_metadata.is_prefill())
-      << "dense flash-attn C API is only supported for prefill";
-
   // Reshape inputs
   query = query.view({-1, num_heads_, head_size_});
   key = key.view({-1, num_kv_heads_, head_size_});
   value = value.view({-1, num_kv_heads_, head_size_});
   output = output.view({-1, num_heads_, head_size_});
-
-  if (use_dense) {
-    output.copy_(kernel::dcu::flash_attention_varlen_forward(
-        query.contiguous(),
-        key.contiguous(),
-        value.contiguous(),
-        attn_metadata.q_cu_seq_lens.to(query.device(), /*dtype=*/torch::kInt32)
-            .contiguous(),
-        attn_metadata.kv_cu_seq_lens.to(query.device(), /*dtype=*/torch::kInt32)
-            .contiguous(),
-        util::max_query_len(attn_metadata.q_cu_seq_lens_host_),
-        attn_metadata.max_seq_len,
-        scale_,
-        attn_metadata.is_causal));
-    output = output.view({-1, num_heads_ * head_size_});
-    return {output, output_lse};
-  }
 
   torch::Tensor k_cache = kv_cache.get_k_cache();
   torch::Tensor v_cache = kv_cache.get_v_cache();

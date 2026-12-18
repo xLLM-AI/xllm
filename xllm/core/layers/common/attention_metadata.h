@@ -134,9 +134,6 @@ class AttentionMetadata {
   bool prefill_without_cache = false;
   // Whether to apply causal mask. Default: true.
   bool is_causal = true;
-#if defined(USE_DCU)
-  bool use_dense_flash_attention = false;
-#endif
 
   // for mrope
   torch::Tensor mrope_cos;

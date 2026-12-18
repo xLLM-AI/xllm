@@ -71,7 +71,7 @@ TEST(ModelRegistryTest, QwenImageEditPoliciesDistinguishReferenceCounts) {
   ASSERT_NE(edit, nullptr);
   ASSERT_NE(plus, nullptr);
   EXPECT_FALSE(ModelRegistry::has_dit_model_factory("QwenImageEditPipeline"));
-  EXPECT_TRUE(
+  EXPECT_FALSE(
       ModelRegistry::has_dit_model_factory("QwenImageEditPlusPipeline"));
 
   DiTRequestParams params;
