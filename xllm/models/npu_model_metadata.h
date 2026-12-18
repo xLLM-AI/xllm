@@ -43,6 +43,8 @@ REGISTER_MODEL_BACKEND(DFlashDraftModel, "llm");
 REGISTER_MODEL_BACKEND(DFlash2DraftModel, /*Backend=*/"llm");
 REGISTER_MODEL_BACKEND(DSparkDraftModel, "llm");
 REGISTER_MODEL_BACKEND(MiniMaxH3ModularPipeline, "dit");
+REGISTER_MODEL_BACKEND(QwenImageEditPipeline, "dit");
+REGISTER_MODEL_BACKEND(WanImageToVideoPipeline, "dit");
 REGISTER_MODEL_BACKEND(deepseek_v2, "llm");
 REGISTER_MODEL_BACKEND(deepseek_v3, "llm");
 REGISTER_MODEL_BACKEND(deepseek_v32, "llm");
@@ -67,11 +69,15 @@ REGISTER_MODEL_BACKEND(qwen2_vl, "vlm");
 REGISTER_MODEL_BACKEND(qwen3_eagle3, "llm");
 REGISTER_MODEL_BACKEND(qwen3_vl_moe, "vlm");
 
+// The DiT worker selects the transformer dtype before Python loads Wan.
+REGISTER_MODEL_ARGS(WanTransformer3DModel,
+                    [&] { LOAD_ARG_OR(dtype, "dtype", "bfloat16"); });
+
 // Python loads the H3 weights. The worker still needs the transformer dtype
 // and the checkpoint geometry used by the C++ media processors.
 REGISTER_MODEL_ARGS(MiniMaxH3Transformer3DModel, [&] {
   LOAD_ARG_OR(dtype, "dtype", "bfloat16");
-  LOAD_ARG_OR(wan_patch_size, "patch_size", (std::vector<int64_t>{1, 2, 2}));
+  LOAD_ARG_OR(video_patch_size, "patch_size", (std::vector<int64_t>{1, 2, 2}));
 });
 
 REGISTER_MODEL_ARGS(AutoencoderKLMiniMaxH3, [&] {

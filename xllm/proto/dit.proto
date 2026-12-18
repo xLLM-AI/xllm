@@ -51,10 +51,7 @@ message DiTForwardInput {
   // generation params
   DiTGenerationParams generation_params = 16;
 
-  reserved 17;
-
-  reserved 18, 19;
-  optional string audio_prompt_text = 20;
+  reserved 17 to 20;
 
   repeated MediaNamedTensor media_sources = 21;
   repeated NamedTensor tensor_sources = 22;
@@ -99,10 +96,7 @@ message DiTGenerationParams {
       "repetition_penalty";
   // Explicit flag: true when the client set seed (including seed=0).
   bool seed_is_set = 26;
-  // Audio generation parameters (LongCat-AudioDiT).
-  optional int32 audio_duration_frames = 27;
-  optional int32 audio_steps = 28;
-  optional string audio_guidance_method = 29;
+  reserved 27 to 29;
   optional int32 audio_sampling_rate = 30;
   bool enable_cache_dit = 31;
   CacheDiTParams cache_dit_params = 32;

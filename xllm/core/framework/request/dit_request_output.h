@@ -37,9 +37,6 @@ struct DiTGenerationOutput {
   // the generated video as encoded video bytes.
   std::string video;
 
-  // the generated audio as raw WAV bytes (audio models only).
-  std::string audio;
-
   // the height of the generated image/video.
   int32_t height;
 

@@ -352,17 +352,6 @@ void validate_config(const std::string& model_type) {
       load_config.rolling_load_num_cached_layers() < 1) {
     LOG(FATAL) << "rolling_load_num_cached_layers must be >= 1.";
   }
-  if (load_config.enable_rolling_load() &&
-      load_config.rolling_load_num_rolling_slots() < -1) {
-    LOG(FATAL) << "rolling_load_num_rolling_slots must be >= -1.";
-  }
-  if (load_config.enable_rolling_load() &&
-      load_config.rolling_load_num_rolling_slots() >= 0 &&
-      load_config.rolling_load_num_rolling_slots() >
-          load_config.rolling_load_num_cached_layers()) {
-    LOG(FATAL) << "rolling_load_num_rolling_slots must be <= "
-               << "rolling_load_num_cached_layers.";
-  }
 #else
   if (kv_cache_config.enable_vmm_kvcache()) {
     LOG(FATAL) << "enable_vmm_kvcache is only supported on NPU.";

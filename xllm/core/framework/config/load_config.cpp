@@ -25,22 +25,13 @@ DEFINE_bool(enable_vmm_weights,
 
 DEFINE_bool(enable_rolling_load,
             false,
-            "Enable rolling DiT weight load: keep only N layer weight "
-            "slots in HBM and stream-load each layer just-in-time. "
-            "NPU only.");
+            "Budget NPU weight memory for a limited number of decoder layers. "
+            "Python DiT requires this option to be disabled.");
 
 DEFINE_int32(rolling_load_num_cached_layers,
              2,
              "Number of decoder layer weight slots to keep in HBM when "
              "enable_rolling_load=true.");
-
-DEFINE_int32(rolling_load_num_rolling_slots,
-             -1,
-             "Number of rolling slots used by decoder rolling load. "
-             "Fixed slots are computed as "
-             "rolling_load_num_cached_layers - rolling_load_num_rolling_slots."
-             " -1 means auto (min(2, preload_count)). "
-             "Must be in [-1, rolling_load_num_cached_layers].");
 
 namespace xllm {
 
@@ -48,14 +39,12 @@ void LoadConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_vmm_weights);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(enable_rolling_load);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(rolling_load_num_cached_layers);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(rolling_load_num_rolling_slots);
 }
 
 void LoadConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_vmm_weights);
   XLLM_CONFIG_ASSIGN_FROM_JSON(enable_rolling_load);
   XLLM_CONFIG_ASSIGN_FROM_JSON(rolling_load_num_cached_layers);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(rolling_load_num_rolling_slots);
 }
 
 void LoadConfig::append_config_json(nlohmann::ordered_json& config_json) const {
@@ -66,8 +55,6 @@ void LoadConfig::append_config_json(nlohmann::ordered_json& config_json) const {
       config_json, default_config, enable_rolling_load);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, rolling_load_num_cached_layers);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, rolling_load_num_rolling_slots);
 }
 
 LoadConfig& LoadConfig::get_instance() {

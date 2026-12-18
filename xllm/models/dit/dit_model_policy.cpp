@@ -94,6 +94,23 @@ void validate_wan_i2v(const DiTModelContext& context) {
       << "Python Wan I2V requires a VAE group when vae_size > 1";
 }
 
+void validate_qwen_image_edit(const DiTModelContext& context) {
+  require_eager_single_request("Python Qwen Image Edit");
+  const DiTConfig& config = DiTConfig::get_instance();
+  const ParallelArgs& parallel = context.get_parallel_args();
+  CHECK(!config.dit_sparse_attention_enabled() &&
+        !config.dit_laser_attention_enabled())
+      << "Python Qwen Image Edit requires dense attention";
+  CHECK(context.get_quant_args("transformer").quant_method().empty())
+      << "Python Qwen Image Edit requires floating point weights";
+  CHECK(parallel.cfg_size() == 1 && parallel.dp_size() == 1 &&
+        parallel.text_encoder_tp_size() == 1 && parallel.vae_size() == 1)
+      << "Python Qwen Image Edit requires CFG1, DP1, text encoder TP1 and VAE1";
+  CHECK((parallel.tp_size() == 1 || parallel.dit_tp_group_ != nullptr) &&
+        (parallel.sp_size() == 1 || parallel.dit_sp_group_ != nullptr))
+      << "Python Qwen Image Edit requires the configured TP and SP groups";
+}
+
 void validate_minimax_h3(const DiTModelContext& context) {
   const DiTConfig& config = DiTConfig::get_instance();
   const ParallelArgs& parallel = context.get_parallel_args();
@@ -183,6 +200,54 @@ const char* validate_wan_i2v_request(const DiTRequestParams& params) {
       }
     } else {
       return "Unsupported tensor source for Python Wan I2V";
+    }
+  }
+  return nullptr;
+}
+
+template <bool AllowMultipleImages>
+const char* validate_qwen_image_edit_request(const DiTRequestParams& params) {
+  const auto& media = params.input_params.media_sources;
+  if (params.request_kind != DiTRequestKind::kImage ||
+      (AllowMultipleImages ? media.size() == 0 : media.size() != 1)) {
+    return AllowMultipleImages
+               ? "Python Qwen Image Edit Plus requires one or more input images"
+               : "Python Qwen Image Edit requires exactly one input image";
+  }
+  for (const auto& source : media.entries()) {
+    const auto& image = source.tensor;
+    if (source.modality != "image" || image.dim() != 3 || image.size(0) != 3 ||
+        image.scalar_type() != torch::kUInt8) {
+      return "Python Qwen Image Edit requires RGB8 images in CHW layout";
+    }
+  }
+  const auto& generation = params.generation_params;
+  if (generation.height % 16 != 0 || generation.width % 16 != 0 ||
+      !std::isfinite(generation.true_cfg_scale)) {
+    return "Python Qwen Image Edit requires 16-aligned dimensions and a "
+           "finite true_cfg_scale";
+  }
+  for (const NamedTensor& source :
+       params.input_params.tensor_sources.entries()) {
+    const auto& tensor = source.tensor;
+    if (source.name == "prompt_embed" ||
+        source.name == "negative_prompt_embed") {
+      if (tensor.dim() != 2 || tensor.size(0) == 0 || tensor.size(1) != 3584 ||
+          !tensor.is_floating_point()) {
+        return "Python Qwen Image Edit requires floating point [L, 3584] "
+               "prompt embeddings";
+      }
+    } else if (source.name == "latent") {
+      const int64_t tokens = static_cast<int64_t>(generation.height / 16) *
+                             (generation.width / 16);
+      if (generation.num_images_per_prompt != 1 || tensor.dim() != 2 ||
+          tensor.size(0) != tokens || tensor.size(1) != 64 ||
+          !tensor.is_floating_point()) {
+        return "Python Qwen Image Edit requires a single floating point "
+               "packed latent [height/16 * width/16, 64]";
+      }
+    } else {
+      return "Unsupported tensor source for Python Qwen Image Edit";
     }
   }
   return nullptr;
@@ -320,6 +385,16 @@ const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
         .dual_transformer = true,
         .validate = validate_wan_i2v,
         .validate_request = validate_wan_i2v_request}},
+      {"QwenImageEditPipeline",
+       {.image_vae_options = true,
+        .validate = validate_qwen_image_edit,
+        .validate_request =
+            validate_qwen_image_edit_request</*AllowMultipleImages=*/false>}},
+      {"QwenImageEditPlusPipeline",
+       {.image_vae_options = true,
+        .validate = validate_qwen_image_edit,
+        .validate_request =
+            validate_qwen_image_edit_request</*AllowMultipleImages=*/true>}},
       {"MiniMaxH3ModularPipeline",
        {.cache_dit = true,
         .online_quantization = true,

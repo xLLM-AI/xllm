@@ -20,6 +20,8 @@ from typing import Any
 # _class_name when the C++ registry knows it, by the model id otherwise.
 _PIPELINES: dict[str, tuple[str, str]] = {
     "MiniMaxH3ModularPipeline": ("xllm.python.dit.pipelines.minimax_h3", "MiniMaxH3Pipeline"),
+    "QwenImageEditPipeline": ("xllm.python.dit.pipelines.qwen_image_edit", "QwenImageEditPipeline"),
+    "QwenImageEditPlusPipeline": ("xllm.python.dit.pipelines.qwen_image_edit", "QwenImageEditPlusPipeline"),
     "WanImageToVideoPipeline": ("xllm.python.dit.pipelines.wan_i2v", "WanI2VPipeline"),
 }
 

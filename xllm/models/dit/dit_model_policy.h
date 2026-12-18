@@ -59,6 +59,7 @@ struct DiTModelPolicy {
   bool sp_communication_overlap = false;
   bool dual_transformer = false;
   bool minimax_h3 = false;
+  bool image_vae_options = false;
   DiTModelValidator validate = nullptr;
   DiTRequestValidator validate_request = nullptr;
 };

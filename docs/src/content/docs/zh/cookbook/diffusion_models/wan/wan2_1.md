@@ -1,6 +1,6 @@
 ---
 title: "Wan2.1"
-description: "Wan2.1-I2V-14B 的 Python 和 libtorch 组图"
+description: "Wan2.1-I2V-14B 的 Python 组图"
 ---
 
 ## 模型和依赖
@@ -37,8 +37,8 @@ xllm serve \
   --max_body_size=2147483648 --logtostderr=true
 ```
 
-设置 `--model_impl=libtorch` 可使用 libtorch 组图。Python 组图使用 eager
-执行模式。TP 切分注意力和 FFN 权重，SP 切分视频 token。`TP * SP` 必须整除
+Wan2.1 I2V 需设置 `--model_impl=python` 并使用 eager 执行模式。
+TP 切分注意力和 FFN 权重，SP 切分视频 token。`TP * SP` 必须整除
 40 个注意力头，TP 必须整除 FFN 宽度。
 CFG、DP 和文本编码器 TP 均设为 1。
 

@@ -116,6 +116,7 @@ cc_library(
     model_cache_layout
   HDRS
     model_cache_layout.h
+    cache_allocation_row.h
     kv_cache_capacity.h
     cache_layout_types.h
     kv_cache_layout_policy.h

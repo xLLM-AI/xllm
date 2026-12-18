@@ -28,6 +28,9 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/model/model_args.h"
+#include "core/framework/request/dit_request_params.h"
+#include "core/util/json_reader.h"
 #include "core/util/scope_guard.h"
 #include "models/dit/dit_model_policy.h"
 
@@ -58,6 +61,70 @@ TEST(ModelRegistryTest, ResolvesPythonOnlyDiTWithCustomModelId) {
   EXPECT_FALSE(ModelRegistry::has_dit_model_factory(kModelType));
   EXPECT_EQ(resolve_dit_model_type(kModelType, "minimax-h3"), kModelType);
   EXPECT_EQ(resolve_dit_model_type("UnknownPipeline", "custom"), "custom");
+}
+
+TEST(ModelRegistryTest, QwenImageEditPoliciesDistinguishReferenceCounts) {
+  const auto* edit = find_dit_model_policy(
+      resolve_dit_model_type("QwenImageEditPipeline", "edit"));
+  const auto* plus = find_dit_model_policy(
+      resolve_dit_model_type("QwenImageEditPlusPipeline", "edit-plus"));
+  ASSERT_NE(edit, nullptr);
+  ASSERT_NE(plus, nullptr);
+  EXPECT_FALSE(ModelRegistry::has_dit_model_factory("QwenImageEditPipeline"));
+  EXPECT_TRUE(
+      ModelRegistry::has_dit_model_factory("QwenImageEditPlusPipeline"));
+
+  DiTRequestParams params;
+  params.input_params.prompt = "Change the background";
+  auto& media = params.input_params.media_sources;
+  EXPECT_NE(edit->validate_request(params), nullptr);
+  EXPECT_NE(plus->validate_request(params), nullptr);
+  media.add("unknown", "image", torch::zeros({3, 32, 48}, torch::kUInt8));
+  EXPECT_EQ(edit->validate_request(params), nullptr);
+  EXPECT_EQ(plus->validate_request(params), nullptr);
+  media.add("second", "image", torch::zeros({3, 64, 80}, torch::kUInt8));
+  EXPECT_NE(edit->validate_request(params), nullptr);
+  EXPECT_EQ(plus->validate_request(params), nullptr);
+  media.add("clip", "video", torch::zeros({1, 3, 32, 32}, torch::kUInt8));
+  EXPECT_NE(plus->validate_request(params), nullptr);
+}
+
+TEST(ModelRegistryTest, QwenImageEditValidatesPackedLatentsBeforeBatching) {
+  const auto* policy = find_dit_model_policy("QwenImageEditPlusPipeline");
+  ASSERT_NE(policy, nullptr);
+  DiTRequestParams params;
+  params.input_params.media_sources.add(
+      "image", "image", torch::zeros({3, 64, 64}, torch::kUInt8));
+  auto& tensors = params.input_params.tensor_sources;
+  tensors.add("prompt_embed", torch::zeros({5, 3584}));
+  tensors.add("latent", torch::zeros({24, 64}));
+  params.generation_params.width = 96;
+  params.generation_params.height = 64;
+  EXPECT_EQ(policy->validate_request(params), nullptr);
+  params.generation_params.height = 65;
+  EXPECT_NE(policy->validate_request(params), nullptr);
+  params.generation_params.height = 80;
+  EXPECT_NE(policy->validate_request(params), nullptr);
+  params.generation_params.height = 64;
+  tensors.add("negative_prompt_embed", torch::zeros({6, 512}));
+  EXPECT_NE(policy->validate_request(params), nullptr);
+}
+
+TEST(ModelRegistryTest, PythonWanResolvesAliasAndTransformerDtype) {
+  constexpr char kModelType[] = "WanImageToVideoPipeline";
+  EXPECT_FALSE(ModelRegistry::has_dit_model_factory(kModelType));
+  EXPECT_EQ(resolve_dit_model_type(kModelType, "wan-i2v"), kModelType);
+
+  auto loader = ModelRegistry::get_model_args_loader("WanTransformer3DModel");
+  ASSERT_NE(loader, nullptr);
+  JsonReader config;
+  ModelArgs args;
+  ASSERT_TRUE(config.parse_text("{}"));
+  ASSERT_TRUE(loader(config, &args));
+  EXPECT_EQ(args.dtype(), "bfloat16");
+  ASSERT_TRUE(config.parse_text(R"({"dtype":"float16"})"));
+  ASSERT_TRUE(loader(config, &args));
+  EXPECT_EQ(args.dtype(), "float16");
 }
 
 TEST(ModelRegistryTest, DeepseekV4DSparkUsesTorchBackend) {

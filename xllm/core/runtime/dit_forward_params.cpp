@@ -103,9 +103,6 @@ bool DiTForwardInput::to_proto(proto::DiTForwardInput* proto_input) const {
       return false;
     }
   }
-  if (!model_params.audio_prompt_text.empty()) {
-    encoded_input.set_audio_prompt_text(model_params.audio_prompt_text);
-  }
   if (!model_params.generation_params.to_proto(
           encoded_input.mutable_generation_params())) {
     LOG(ERROR) << "Failed to serialize generation params";
@@ -171,10 +168,6 @@ bool DiTForwardInput::from_proto(const proto::DiTForwardInput& proto_input) {
           proto_input.generation_params())) {
     LOG(ERROR) << "Failed to deserialize generation params";
     return false;
-  }
-  if (proto_input.has_audio_prompt_text()) {
-    decoded_input.model_params.audio_prompt_text =
-        proto_input.audio_prompt_text();
   }
   *this = std::move(decoded_input);
   return true;

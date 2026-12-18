@@ -94,7 +94,7 @@ PackedInputDomain packed_input_domain(const ForwardInput& input) {
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
 constexpr uint16_t packed_input_schema_version(PackedInputDomain domain) {
-  return domain == PackedInputDomain::DIT ? 28 : 23;
+  return domain == PackedInputDomain::DIT ? 31 : 24;
 }
 constexpr uint32_t kPackedInputHeaderBytes = 40;
 
@@ -827,9 +827,6 @@ inline void write_dit_generation_params(RawInputSerializeContext& context,
   write_data(context.descriptor, params.flow_shift);
   write_data(context.descriptor, params.num_videos_per_prompt);
   write_data(context.descriptor, params.seed_is_set);
-  write_data(context.descriptor, params.audio_duration_frames);
-  write_data(context.descriptor, params.audio_steps);
-  write_string(context.descriptor, params.audio_guidance_method);
   write_data(context.descriptor, params.audio_sampling_rate);
   write_data(context.descriptor, params.enable_cache_dit);
   write_data(context.descriptor, params.cache_dit_params.fn_compute_blocks);
@@ -886,7 +883,6 @@ inline void write_dit_forward_input(RawInputSerializeContext& context,
           write_string(context.descriptor, value);
         });
   }
-  write_string(context.descriptor, input.model_params.audio_prompt_text);
 
   write_dit_generation_params(context, input.model_params.generation_params);
 }
@@ -1761,9 +1757,6 @@ inline void read_dit_generation_params(ReadContext& context,
   read_data(context, params.flow_shift);
   read_data(context, params.num_videos_per_prompt);
   read_data(context, params.seed_is_set);
-  read_data(context, params.audio_duration_frames);
-  read_data(context, params.audio_steps);
-  read_string(context, params.audio_guidance_method);
   read_data(context, params.audio_sampling_rate);
   read_data(context, params.enable_cache_dit);
   read_data(context, params.cache_dit_params.fn_compute_blocks);
@@ -1846,7 +1839,6 @@ inline void read_dit_forward_input(ReadContext& context,
     input.model_params.tensor_sources.add(
         std::move(name), std::move(tensor), std::move(parameters));
   }
-  read_string(context, input.model_params.audio_prompt_text);
 
   read_dit_generation_params(context, input.model_params.generation_params);
   if (stabilize_host_tensors) {
@@ -1878,7 +1870,7 @@ class DiTDescriptorValidator final {
       }
     }
     if (!skip_named_tensors(/*has_modality=*/true) ||
-        !skip_named_tensors(/*has_modality=*/false) || !skip_string()) {
+        !skip_named_tensors(/*has_modality=*/false)) {
       return false;
     }
     return skip_generation_params() && remaining_ == 0 && arena_remaining_ == 0;
@@ -1939,7 +1931,6 @@ class DiTDescriptorValidator final {
         6 * sizeof(int32_t) + 6 * sizeof(float) + 2 * sizeof(uint32_t) +
         sizeof(int64_t) + sizeof(double);
     return skip(before_seed_is_set_bytes) && skip_bool() &&
-           skip(2 * sizeof(int32_t)) && skip_string() &&
            skip(sizeof(int32_t)) && skip_bool() &&
            skip(3 * sizeof(int32_t) + sizeof(double) + sizeof(int32_t)) &&
            skip_bool() && skip(sizeof(int32_t)) && skip_string() &&
