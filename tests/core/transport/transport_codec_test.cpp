@@ -1032,23 +1032,17 @@ TEST(TransportCodecTest, GenerationParamsDecodeReuseRestoresOptionalDefaults) {
   proto::DiTGenerationParams source;
   source.set_seed(42);
   source.set_seed_is_set(true);
-  source.set_audio_duration_frames(8);
-  source.set_audio_steps(6);
-  source.set_audio_guidance_method("test");
   source.set_audio_sampling_rate(1234);
   DiTGenerationParams decoded;
   ASSERT_TRUE(decoded.from_proto(source));
   ASSERT_EQ(decoded.seed, 42);
-  ASSERT_EQ(decoded.audio_steps, 6);
+  ASSERT_EQ(decoded.audio_sampling_rate, 1234);
 
   source.Clear();
   ASSERT_TRUE(decoded.from_proto(source));
   const DiTGenerationParams defaults;
   EXPECT_FALSE(decoded.seed_is_set);
   EXPECT_EQ(decoded.seed, defaults.seed);
-  EXPECT_EQ(decoded.audio_duration_frames, defaults.audio_duration_frames);
-  EXPECT_EQ(decoded.audio_steps, defaults.audio_steps);
-  EXPECT_EQ(decoded.audio_guidance_method, defaults.audio_guidance_method);
   EXPECT_EQ(decoded.audio_sampling_rate, defaults.audio_sampling_rate);
 }
 

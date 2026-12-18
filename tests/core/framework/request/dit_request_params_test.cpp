@@ -23,7 +23,6 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "audio_generation.pb.h"
 #include "butil/base64.h"
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/execution_config.h"
@@ -47,56 +46,6 @@ const std::string& TinyPngBytes() {
     return result;
   }();
   return bytes;
-}
-
-void AppendUint16Le(uint16_t value, std::string& bytes) {
-  bytes.push_back(static_cast<char>(value & 0xff));
-  bytes.push_back(static_cast<char>((value >> 8) & 0xff));
-}
-
-void AppendUint32Le(uint32_t value, std::string& bytes) {
-  bytes.push_back(static_cast<char>(value & 0xff));
-  bytes.push_back(static_cast<char>((value >> 8) & 0xff));
-  bytes.push_back(static_cast<char>((value >> 16) & 0xff));
-  bytes.push_back(static_cast<char>((value >> 24) & 0xff));
-}
-
-const std::string& TinyWavBytes() {
-  static const std::string bytes = [] {
-    constexpr uint32_t kSampleRate = 24000;
-    constexpr uint16_t kChannelCount = 1;
-    constexpr uint16_t kBitsPerSample = 16;
-    constexpr int16_t kSamples[] = {0, 1024, -1024, 0};
-    constexpr uint32_t kDataSize = sizeof(kSamples);
-
-    std::string result;
-    result.reserve(44 + kDataSize);
-    result.append("RIFF", 4);
-    AppendUint32Le(36 + kDataSize, result);
-    result.append("WAVEfmt ", 8);
-    AppendUint32Le(16, result);
-    AppendUint16Le(/*value=*/1, result);
-    AppendUint16Le(kChannelCount, result);
-    AppendUint32Le(kSampleRate, result);
-    AppendUint32Le(kSampleRate * kChannelCount * kBitsPerSample / 8, result);
-    AppendUint16Le(kChannelCount * kBitsPerSample / 8, result);
-    AppendUint16Le(kBitsPerSample, result);
-    result.append("data", 4);
-    AppendUint32Le(kDataSize, result);
-    for (const int16_t sample : kSamples) {
-      AppendUint16Le(static_cast<uint16_t>(sample), result);
-    }
-    return result;
-  }();
-  return bytes;
-}
-
-proto::AudioGenerationRequest MakeAudioRequest() {
-  proto::AudioGenerationRequest request;
-  request.set_model("LongCat-AudioDiT");
-  request.mutable_input()->set_prompt("generate speech");
-  request.mutable_parameters()->set_sampling_rate(24000);
-  return request;
 }
 
 proto::ImageGenerationRequest MakeImageRequest() {
@@ -432,70 +381,56 @@ TEST(DiTRequestParamsTest, VideoOutputTypeDefaultsAndValidates) {
   EXPECT_TRUE(VerifyFailsWithInvalidArgument(invalid_params));
 }
 
-TEST(DiTRequestParamsTest, PromptAudioSupportsBase64AndBinary) {
-  std::string wav_base64;
-  butil::Base64Encode(TinyWavBytes(), &wav_base64);
+TEST(DiTRequestParamsTest, VideoReferenceAudioSupportsBase64AndBinary) {
+  // Four mono PCM samples at 32 kHz.
+  constexpr char kWavBase64[] =
+      "UklGRiwAAABXQVZFZm10IBAAAAABAAEAAH0A"
+      "AAD6AAACABAAZGF0YQgAAAAAAAAEAPwAAA==";
+  std::string wav;
+  ASSERT_TRUE(butil::Base64Decode(kWavBase64, &wav));
 
-  proto::AudioGenerationRequest base64_request = MakeAudioRequest();
-  proto::MediaSource* base64_source =
-      base64_request.mutable_input()->mutable_prompt_audio();
-  base64_source->set_type("base64");
-  base64_source->set_name("prompt_audio");
-  base64_source->set_base64(wav_base64);
-  DiTRequestParams base64_params(base64_request, "rid", "rtime");
+  proto::VideoGenerationRequest request = MakeVideoRequest();
+  request.set_model("MiniMax-H3");
+  proto::MediaSource* source = request.mutable_input()->add_media_sources();
+  source->set_name("prompt_audio");
+  source->set_modality("audio");
+  source->set_type("base64");
+  source->set_base64(kWavBase64);
+  DiTRequestParams base64_params(request, "rid", "rtime");
 
-  proto::AudioGenerationRequest binary_request = MakeAudioRequest();
-  proto::MediaSource* binary_source =
-      binary_request.mutable_input()->mutable_prompt_audio();
-  binary_source->set_type("binary");
-  binary_source->set_name("prompt_audio");
-  binary_source->set_modality("audio");
-  binary_source->mutable_binary()->set_offset(2);
-  binary_source->mutable_binary()->set_length(TinyWavBytes().size());
+  source->clear_base64();
+  source->set_type("binary");
+  source->mutable_binary()->set_offset(2);
+  source->mutable_binary()->set_length(wav.size());
   DiTRequestParams binary_params(
-      binary_request, "rid", "rtime", BinaryPayload("xx" + TinyWavBytes()));
+      request, "rid", "rtime", BinaryPayload("xx" + wav));
 
   ASSERT_TRUE(base64_params.request_parse_status.ok());
   ASSERT_TRUE(binary_params.request_parse_status.ok());
-  EXPECT_EQ(base64_params.input_params.media_sources.at(0).modality, "audio");
-  EXPECT_EQ(binary_params.input_params.media_sources.at(0).modality, "audio");
-  const torch::Tensor base64_audio =
-      base64_params.input_params.media_sources.at(0).tensor;
-  EXPECT_EQ(base64_audio.scalar_type(), torch::kFloat32);
+  ASSERT_EQ(base64_params.input_params.media_sources.size(), 1u);
+  ASSERT_EQ(binary_params.input_params.media_sources.size(), 1u);
+  const auto& audio = base64_params.input_params.media_sources.at(0);
+  EXPECT_EQ(audio.name, "prompt_audio");
+  EXPECT_EQ(audio.modality, "audio");
+  EXPECT_EQ(audio.tensor.scalar_type(), torch::kFloat32);
+  EXPECT_EQ(audio.tensor.sizes().vec(), std::vector<int64_t>({2, 4}));
   EXPECT_TRUE(torch::equal(
-      base64_audio, binary_params.input_params.media_sources.at(0).tensor));
+      audio.tensor, binary_params.input_params.media_sources.at(0).tensor));
 }
 
-TEST(DiTRequestParamsTest, RejectsOutOfBoundsBinaryPromptAudio) {
-  proto::AudioGenerationRequest request = MakeAudioRequest();
-  proto::MediaSource* source = request.mutable_input()->mutable_prompt_audio();
+TEST(DiTRequestParamsTest, RejectsOutOfBoundsBinaryVideoReferenceAudio) {
+  proto::VideoGenerationRequest request = MakeVideoRequest();
+  request.set_model("MiniMax-H3");
+  proto::MediaSource* source = request.mutable_input()->add_media_sources();
   source->set_type("binary");
   source->set_name("prompt_audio");
   source->set_modality("audio");
   source->mutable_binary()->set_offset(1);
   source->mutable_binary()->set_length(std::numeric_limits<uint64_t>::max());
 
-  DiTRequestParams params(
-      request, "rid", "rtime", BinaryPayload(TinyWavBytes()));
+  DiTRequestParams params(request, "rid", "rtime", BinaryPayload("xx"));
 
-  EXPECT_TRUE(VerifyFailsWithInvalidArgument(params));
-}
-
-TEST(DiTRequestParamsTest, AudioOutputTypeDefaultsAndValidates) {
-  proto::AudioGenerationRequest default_request = MakeAudioRequest();
-  DiTRequestParams default_params(default_request, "rid", "rtime");
-  EXPECT_EQ(default_params.output_type, "base64");
-
-  proto::AudioGenerationRequest binary_request = MakeAudioRequest();
-  binary_request.mutable_parameters()->set_output_type("binary");
-  DiTRequestParams binary_params(binary_request, "rid", "rtime");
-  EXPECT_EQ(binary_params.output_type, "binary");
-  EXPECT_TRUE(binary_params.request_parse_status.ok());
-
-  proto::AudioGenerationRequest invalid_request = MakeAudioRequest();
-  invalid_request.mutable_parameters()->set_output_type("url");
-  DiTRequestParams invalid_params(invalid_request, "rid", "rtime");
-  EXPECT_TRUE(VerifyFailsWithInvalidArgument(invalid_params));
+  EXPECT_EQ(params.request_parse_status.code(), StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(DiTRequestParamsTest, RejectsBinaryTensorLengthMismatch) {

@@ -76,13 +76,11 @@ bool decode_tensor_input(std::string_view name,
   return true;
 }
 
-DiTSourceDecoder::DecodeFn media_decode_fn(int32_t audio_channels,
-                                           int64_t audio_sampling_rate) {
-  return [audio_channels, audio_sampling_rate](
-             std::string_view name,
-             std::string_view modality,
-             std::string_view raw_bytes,
-             std::vector<MediaNamedTensor>& outputs) {
+DiTSourceDecoder::DecodeFn media_decode_fn(int64_t audio_sampling_rate) {
+  return [audio_sampling_rate](std::string_view name,
+                               std::string_view modality,
+                               std::string_view raw_bytes,
+                               std::vector<MediaNamedTensor>& outputs) {
     if (modality == "audio") {
       torch::Tensor tensor;
       AudioMetadata metadata;
@@ -91,11 +89,8 @@ DiTSourceDecoder::DecodeFn media_decode_fn(int32_t audio_channels,
                           tensor,
                           metadata,
                           audio_sampling_rate,
-                          audio_channels)) {
+                          /*target_channels=*/2)) {
         return false;
-      }
-      if (tensor.dim() == 1) {
-        tensor = tensor.unsqueeze(0);
       }
       outputs.emplace_back(MediaNamedTensor{.name = std::string(name),
                                             .modality = "audio",
@@ -161,8 +156,6 @@ bool fill_input_params(DiTInputParams& input_params,
   return true;
 }
 
-// Applies output_type and rejects values the response encoder cannot emit;
-// shared by the image/audio/video constructors.
 template <typename ParamsProto>
 void apply_output_type(std::string& output_type,
                        const ParamsProto& params,
@@ -174,15 +167,6 @@ void apply_output_type(std::string& output_type,
     request_parse_status =
         Status(StatusCode::INVALID_ARGUMENT,
                "output_type must be either base64 or binary");
-  }
-}
-
-template <typename ParamsProto>
-void apply_seed(DiTGenerationParams& generation_params,
-                const ParamsProto& params) {
-  if (params.has_seed()) {
-    generation_params.seed = params.seed();
-    generation_params.seed_is_set = true;
   }
 }
 
@@ -203,7 +187,10 @@ void fill_generation_params(DiTGenerationParams& generation_params,
   if (params.has_guidance_scale()) {
     generation_params.guidance_scale = params.guidance_scale();
   }
-  apply_seed(generation_params, params);
+  if (params.has_seed()) {
+    generation_params.seed = params.seed();
+    generation_params.seed_is_set = true;
+  }
   if (params.has_max_sequence_length()) {
     generation_params.max_sequence_length = params.max_sequence_length();
   }
@@ -368,8 +355,7 @@ DiTRequestParams::DiTRequestParams(const proto::ImageGenerationRequest& request,
                               /*default_name=*/"unknown");
     std::vector<MediaNamedTensor> decoded_images;
     if (!image_decoder.decode(
-            media_decode_fn(/*audio_channels=*/2,
-                            generation_params.audio_sampling_rate),
+            media_decode_fn(generation_params.audio_sampling_rate),
             decoded_images,
             request_parse_status)) {
       return;
@@ -395,86 +381,6 @@ DiTRequestParams::DiTRequestParams(const proto::ImageGenerationRequest& request,
 }
 
 // ---------------------------------------------------------------------------
-// Audio generation constructor
-// ---------------------------------------------------------------------------
-DiTRequestParams::DiTRequestParams(const proto::AudioGenerationRequest& request,
-                                   const std::string& x_rid,
-                                   const std::string& x_rtime,
-                                   const BinaryPayload& request_payload) {
-  request_kind = DiTRequestKind::kAudio;
-  if (request.has_request_id()) {
-    request_id = request.request_id();
-  } else {
-    request_id = generate_request_id("audiogen-");
-  }
-  x_request_id = x_rid;
-  x_request_time = x_rtime;
-  model = request.model();
-
-  // Generation params first: audio_sampling_rate is needed below when decoding
-  // prompt audio.
-  const auto& params = request.parameters();
-  apply_seed(generation_params, params);
-  if (params.has_max_sequence_length()) {
-    generation_params.max_sequence_length = params.max_sequence_length();
-  }
-  if (params.has_guidance_scale()) {
-    generation_params.guidance_scale = params.guidance_scale();
-  }
-  if (params.has_audio_duration_frames()) {
-    generation_params.audio_duration_frames = params.audio_duration_frames();
-  }
-  if (params.has_audio_steps()) {
-    generation_params.audio_steps = params.audio_steps();
-  }
-  if (params.has_audio_guidance_method()) {
-    generation_params.audio_guidance_method = params.audio_guidance_method();
-  }
-  if (params.has_sampling_rate()) {
-    generation_params.audio_sampling_rate = params.sampling_rate();
-  }
-  apply_output_type(output_type, params, request_parse_status);
-  if (!request_parse_status.ok()) {
-    return;
-  }
-
-  // input params — decode prompt audio using the model's sampling rate.
-  const auto& input = request.input();
-  input_params.prompt = input.prompt();
-
-  if (input.has_prompt_audio()) {
-    DiTSourceDecoder audio_decoder(request_payload);
-    proto::MediaSource prompt_audio = input.prompt_audio();
-    if (prompt_audio.modality().empty()) {
-      prompt_audio.set_modality("audio");
-    } else if (prompt_audio.modality() != "audio") {
-      request_parse_status = Status(StatusCode::INVALID_ARGUMENT,
-                                    "prompt_audio modality must be audio");
-      return;
-    }
-    if (!audio_decoder.add_source(prompt_audio, request_parse_status)) {
-      return;
-    }
-    std::vector<MediaNamedTensor> decoded_audio;
-    if (!audio_decoder.decode(
-            media_decode_fn(/*audio_channels=*/1,
-                            generation_params.audio_sampling_rate),
-            decoded_audio,
-            request_parse_status)) {
-      return;
-    }
-    MediaNamedTensor& audio = decoded_audio.front();
-    input_params.media_sources.add("prompt_audio",
-                                   std::move(audio.modality),
-                                   std::move(audio.tensor),
-                                   std::move(audio.parameters));
-  }
-  if (input.has_prompt_text()) {
-    input_params.audio_prompt_text = input.prompt_text();
-  }
-}
-
-// ---------------------------------------------------------------------------
 // Video generation constructor
 // ---------------------------------------------------------------------------
 DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
@@ -487,7 +393,6 @@ DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
   x_request_id = x_rid;
   x_request_time = x_rtime;
   model = request.model();
-  generation_params.audio_sampling_rate = 32000;
   const auto& cache_config = DiTConfig::get_instance();
   const auto& cache_overrides = request.parameters();
   generation_params.enable_cache_dit = cache_overrides.has_enable_cache_dit()
@@ -537,8 +442,7 @@ DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
     }
     std::vector<MediaNamedTensor> decoded_sources;
     if (!media_decoder.decode(
-            media_decode_fn(/*audio_channels=*/2,
-                            generation_params.audio_sampling_rate),
+            media_decode_fn(generation_params.audio_sampling_rate),
             decoded_sources,
             request_parse_status)) {
       return;
@@ -590,10 +494,6 @@ bool DiTRequestParams::verify_params(
       !input_params.tensor_sources.contains("prompt_embed")) {
     CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT, "prompt is empty");
     return false;
-  }
-
-  if (request_kind == DiTRequestKind::kAudio) {
-    return true;
   }
 
   if (generation_params.width <= 0 || generation_params.height <= 0) {

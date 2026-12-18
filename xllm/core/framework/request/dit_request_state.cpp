@@ -48,9 +48,6 @@ bool DiTGenerationParams::to_proto(
   proto_params->set_boundary_ratio(boundary_ratio);
   proto_params->set_flow_shift(flow_shift);
   proto_params->set_num_videos_per_prompt(num_videos_per_prompt);
-  proto_params->set_audio_duration_frames(audio_duration_frames);
-  proto_params->set_audio_steps(audio_steps);
-  proto_params->set_audio_guidance_method(audio_guidance_method);
   proto_params->set_audio_sampling_rate(audio_sampling_rate);
   return true;
 }
@@ -86,15 +83,6 @@ bool DiTGenerationParams::from_proto(
   decoded_params.boundary_ratio = proto_params.boundary_ratio();
   decoded_params.flow_shift = proto_params.flow_shift();
   decoded_params.num_videos_per_prompt = proto_params.num_videos_per_prompt();
-  if (proto_params.has_audio_duration_frames()) {
-    decoded_params.audio_duration_frames = proto_params.audio_duration_frames();
-  }
-  if (proto_params.has_audio_steps()) {
-    decoded_params.audio_steps = proto_params.audio_steps();
-  }
-  if (proto_params.has_audio_guidance_method()) {
-    decoded_params.audio_guidance_method = proto_params.audio_guidance_method();
-  }
   if (proto_params.has_audio_sampling_rate()) {
     decoded_params.audio_sampling_rate = proto_params.audio_sampling_rate();
   }

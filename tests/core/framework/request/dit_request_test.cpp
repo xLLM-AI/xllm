@@ -17,8 +17,6 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
-#include <string>
-
 namespace xllm {
 namespace {
 
@@ -40,7 +38,6 @@ TEST(DiTRequestTest, GeneratesImageOutputByRequestKind) {
   ASSERT_EQ(output.outputs.size(), 1u);
   EXPECT_FALSE(output.outputs[0].image.empty());
   EXPECT_TRUE(output.outputs[0].video.empty());
-  EXPECT_TRUE(output.outputs[0].audio.empty());
 }
 
 TEST(DiTRequestTest, GeneratesVideoOutputByRequestKind) {
@@ -55,25 +52,8 @@ TEST(DiTRequestTest, GeneratesVideoOutputByRequestKind) {
   ASSERT_EQ(output.outputs.size(), 1u);
   EXPECT_FALSE(output.outputs[0].video.empty());
   EXPECT_TRUE(output.outputs[0].image.empty());
-  EXPECT_TRUE(output.outputs[0].audio.empty());
   EXPECT_EQ(output.outputs[0].num_frames, 1);
   EXPECT_DOUBLE_EQ(output.outputs[0].video_fps, 8.0);
-}
-
-TEST(DiTRequestTest, GeneratesAudioOutputByRequestKind) {
-  DiTGenerationParams params;
-  params.audio_sampling_rate = 24000;
-  DiTRequest request = create_request(DiTRequestKind::kAudio, params);
-  request.handle_forward_output(torch::zeros({1, 32}));
-
-  DiTRequestOutput output = request.generate_output();
-
-  ASSERT_EQ(output.outputs.size(), 1u);
-  ASSERT_GE(output.outputs[0].audio.size(), 12u);
-  EXPECT_EQ(output.outputs[0].audio.substr(0, 4), "RIFF");
-  EXPECT_EQ(output.outputs[0].audio.substr(8, 4), "WAVE");
-  EXPECT_TRUE(output.outputs[0].image.empty());
-  EXPECT_TRUE(output.outputs[0].video.empty());
 }
 
 }  // namespace

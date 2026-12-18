@@ -44,8 +44,7 @@ constexpr absl::Duration kSchedulerWakeupInterval = absl::Milliseconds(10);
 bool prompt_audio_allows_batching(const DiTInputParams& lhs,
                                   const DiTInputParams& rhs) {
   return !lhs.media_sources.contains("prompt_audio") &&
-         !rhs.media_sources.contains("prompt_audio") &&
-         lhs.audio_prompt_text.empty() && rhs.audio_prompt_text.empty();
+         !rhs.media_sources.contains("prompt_audio");
 }
 
 int32_t true_cfg_condition_type(const std::shared_ptr<DiTRequest>& request) {
