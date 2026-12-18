@@ -17,7 +17,13 @@ from math import prod
 
 import torch
 from diffusers import AutoencoderKLWan
-from diffusers.models.autoencoders.autoencoder_kl_wan import WanCausalConv3d, WanRMS_norm, patchify, unpatchify
+from diffusers.models.autoencoders.autoencoder_kl_wan import (
+    WanCausalConv3d,
+    WanRMS_norm,
+    WanUpsample,
+    patchify,
+    unpatchify,
+)
 from diffusers.models.autoencoders.vae import DecoderOutput
 from torch.nn import functional as F
 
@@ -146,15 +152,16 @@ class _WanRMSNorm(WanRMS_norm):
         self._parallel = parallel
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # The Wan loader keeps VAE weights and activations in FP32. Retain the
-        # two separate multiplications and their original rounding boundaries.
+        # Match Diffusers' FP32 normalization and round back before scaling.
+        dtype = x.dtype
+        x = x.float()
         if self._parallel is not None and prod(x.shape[2:]) < _MIN_LOCAL_NORM_ELEMENTS:
             full, rows = self._parallel.pad_to_full_height(x)
             norm = full.norm(2, dim=1, keepdim=True)[..., rows, :].clamp_min_(1e-12)
             normalized = x / norm
         else:
             normalized = F.normalize(x, dim=1 if self.channel_first else -1)
-        output = normalized.mul_(self.scale).mul_(self.gamma)
+        output = normalized.to(dtype).mul_(self.scale).mul_(self.gamma)
         return output + self.bias if isinstance(self.bias, torch.Tensor) else output
 
 
@@ -194,6 +201,7 @@ class WanVAE(AutoencoderKLWan):
         return encoded
 
     def _decode(self, z: torch.Tensor, return_dict: bool = True) -> DecoderOutput | tuple[torch.Tensor]:
+        z = z.to(self.post_quant_conv.weight.dtype)
         _, _, frames, height, width = z.shape
         tile_height = self.tile_sample_min_height // self.spatial_compression_ratio
         tile_width = self.tile_sample_min_width // self.spatial_compression_ratio
@@ -228,7 +236,12 @@ class WanVAE(AutoencoderKLWan):
 
 
 def load_vae(
-    path: str, shards: Sequence[StateDictShard], device: torch.device, parallel: WanVAEParallel | None = None
+    path: str,
+    shards: Sequence[StateDictShard],
+    device: torch.device,
+    parallel: WanVAEParallel | None = None,
+    *,
+    decode_dtype: torch.dtype = torch.float32,
 ) -> WanVAE:
     config = WanVAE.load_config(path)
     with torch.device("meta"):
@@ -245,11 +258,25 @@ def load_vae(
             spatial = parallel if encoder or decoder else None
             if isinstance(layer, WanCausalConv3d):
                 model.set_submodule(name, _WanCausalConv3d(layer, spatial))
+            elif (
+                decoder
+                and device.type == "npu"
+                and decode_dtype == torch.bfloat16
+                and isinstance(layer, WanUpsample)
+                and layer.scale_factor == (2.0, 2.0)
+                and layer.mode == "nearest-exact"
+            ):
+                # At exactly 2x both nearest modes select index i // 2. Avoid WanUpsample's FP32 round trip.
+                model.set_submodule(name, torch.nn.Upsample(scale_factor=2.0, mode="nearest"))
             elif parallel and encoder and isinstance(layer, torch.nn.ZeroPad2d):
                 layer.register_forward_hook(parallel.fill_downsample_halo)
             elif parallel and decoder and isinstance(layer, torch.nn.Conv2d):
                 model.set_submodule(name, _WanUpsampleConv2d(layer, spatial))
             elif isinstance(layer, WanRMS_norm):
                 model.set_submodule(name, _WanRMSNorm(layer, spatial))
-    load_component_weights(model, shards, device, lambda _: torch.float32)
+
+    def _weight_dtype(name: str) -> torch.dtype:
+        return decode_dtype if name.startswith(("post_quant_conv.", "decoder.")) else torch.float32
+
+    load_component_weights(model, shards, device, _weight_dtype)
     return model

@@ -52,6 +52,7 @@ struct DiTModelPolicy {
   bool dual_transformer = false;
   bool minimax_h3 = false;
   bool image_vae_options = false;
+  bool wan_vae = false;
   DiTModelValidator validate = nullptr;
   DiTRequestValidator validate_request = nullptr;
 };
