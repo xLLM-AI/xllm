@@ -27,7 +27,7 @@ class VideoJobs final {
  public:
   VideoJobs(DiTMaster* master, const std::string& model);
   ~VideoJobs();
-  void begin_shutdown();
+  void prepare_for_shutdown();
   void process(brpc::Controller* ctrl, google::protobuf::Closure* done);
 
  private:

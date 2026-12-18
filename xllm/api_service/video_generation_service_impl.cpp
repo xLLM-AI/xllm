@@ -83,9 +83,9 @@ VideoGenerationServiceImpl::VideoGenerationServiceImpl(
   }
 }
 
-void VideoGenerationServiceImpl::begin_shutdown() {
+void VideoGenerationServiceImpl::prepare_for_shutdown() {
   if (jobs_) {
-    jobs_->begin_shutdown();
+    jobs_->prepare_for_shutdown();
   }
 }
 

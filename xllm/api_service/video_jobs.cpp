@@ -403,9 +403,9 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
 VideoJobs::VideoJobs(DiTMaster* master, const std::string& model)
     : impl_(std::make_unique<Impl>(master, model)) {}
 
-VideoJobs::~VideoJobs() { begin_shutdown(); }
+VideoJobs::~VideoJobs() { prepare_for_shutdown(); }
 
-void VideoJobs::begin_shutdown() {
+void VideoJobs::prepare_for_shutdown() {
   auto& store = *impl_->store;
   std::lock_guard lock(store.mutex);
   store.stopping = true;
