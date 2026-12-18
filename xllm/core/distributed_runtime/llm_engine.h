@@ -23,7 +23,6 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -37,7 +36,6 @@ limitations under the License.
 #include "framework/tokenizer/tokenizer.h"
 #include "framework/tokenizer/tokenizer_args.h"
 #include "runtime/worker.h"
-#include "runtime/worker_client.h"
 
 namespace xllm {
 
@@ -54,10 +52,7 @@ class LLMEngine : public Engine {
   using ModelInitCallback = std::function<
       bool(const ModelLoader&, int64_t, int32_t, int32_t, MasterStatus)>;
 
-  // create an engine with the given devices
-  LLMEngine(const runtime::Options& options,
-            std::shared_ptr<DistributedWorkerManager>
-                distributed_worker_manager = nullptr);
+  explicit LLMEngine(const runtime::Options& options);
 
   ~LLMEngine() override;
 
@@ -86,21 +81,16 @@ class LLMEngine : public Engine {
   bool stop_profile() override;
 
  private:
-  bool profile_workers(bool is_start);
-  std::mutex profile_mutex_;
   int64_t initial_weight_reservation_bytes_ = 0;
 
   template <typename TargetEngine>
   friend class SpeculativeEngineBase;
-  // setup workers internal
-  void setup_workers(const runtime::Options& options);
   bool init_model(MasterStatus master_status,
                   const ModelInitCallback& prepare_model);
   KVCachePlan plan_kv_cache(const KVCacheCapacity* draft = nullptr);
   bool allocate_kv_cache(
       const KVCachePlan& plan,
       std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator);
-  void process_group_test();
 
  protected:
   // options
@@ -109,26 +99,12 @@ class LLMEngine : public Engine {
   // dtype
   torch::ScalarType dtype_;
 
-  // worker client which is used for call worker
-  // The reason for adding a worker client is to unify the
-  // access code for both local and remote workers, thereby
-  // introducing an additional worker_client abstraction.
-  std::vector<std::shared_ptr<WorkerClient>> worker_clients_;
-
   // common frequently used args
   uint32_t dp_size_ = 1;
-  uint32_t worker_clients_num_;
-  // Effective TP width (MLU=dp_local; NPU=dp_local/cp).
   uint32_t dp_local_tp_size_;
   uint32_t dp_local_size_;
   std::unique_ptr<ForwardInputFactory> forward_input_factory_;
 
-  // For multi-node serving
-  // engine brpc server, all workers connect to engine_server_,
-  // engine_server_ will send a UniqueId for workers to
-  // create process group. And workers send worker brpc server
-  // address to engine, engine will create WorkerClient for each worker.
-  // Engine call workers to step via these WorkerClients.
   std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_ =
       nullptr;
 

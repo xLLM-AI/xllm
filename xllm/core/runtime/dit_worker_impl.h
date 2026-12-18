@@ -62,9 +62,7 @@ class DiTWorkerImpl : public WorkerImpl {
   folly::SemiFuture<std::optional<ForwardOutput>> step_async(
       const DiTForwardInput& inputs) override;
 
-  void process_group_test() override;
-
-  folly::SemiFuture<folly::Unit> process_group_test_async() override;
+  folly::SemiFuture<folly::Unit> warmup_process_group_async() override;
 
  private:
   std::shared_ptr<brpc::Channel> checkpoint_channel_;

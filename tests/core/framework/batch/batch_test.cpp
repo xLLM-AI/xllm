@@ -2371,22 +2371,17 @@ TEST(BatchTest, ForwardInputPackedRoundTripPreservesTransportFields) {
   input.sampling_params.filter_bitmask() =
       torch::tensor({{static_cast<int32_t>(-1)}},
                     torch::TensorOptions().dtype(torch::kInt32));
-  bool is_creator = false;
-  auto shm_name =
-      SharedMemoryTransport::create_unique_name("batch_test_forward_input",
-                                                /*dp_group=*/0,
-                                                ForwardType::RAW_INPUT,
-                                                /*rank=*/0);
-  SharedMemoryTransport writer_manager(
-      shm_name, 1 << 20, is_creator, ForwardType::RAW_INPUT);
-  bool is_reader_creator = false;
-  SharedMemoryTransport reader_manager(
-      shm_name, 1 << 20, is_reader_creator, ForwardType::RAW_INPUT);
+  auto shm_name = "batch_test_forward_input";
+  SharedMemoryTransport writer_manager(shm_name, 1 << 20);
+  SharedMemoryTransport reader_manager(shm_name, 1 << 20);
 
-  ASSERT_TRUE(writer_manager.input_write(input));
+  ASSERT_TRUE(writer_manager.write_token_input(input));
 
   ForwardInput round_trip;
-  reader_manager.input_read(round_trip, torch::Device(torch::kCPU));
+  reader_manager.read_token_input(
+      round_trip,
+      /*device=*/torch::kCPU,
+      /*policy=*/InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE);
 
   EXPECT_EQ(round_trip.input_params.meta.batch_id, batch.batch_id());
   EXPECT_TRUE(round_trip.input_params.meta.is_graph_warmup);
@@ -2436,21 +2431,11 @@ TEST(BatchTest, NativeDiTShmRoundTripOwnsTensorSourcesAcrossSegmentOverwrite) {
 
   DiTForwardInput round_trip;
   {
-    const std::string shm_name =
-        SharedMemoryTransport::create_unique_name("batch_test_native_dit",
-                                                  /*dp_group=*/0,
-                                                  ForwardType::RAW_INPUT,
-                                                  /*rank=*/0);
-    bool is_creator = false;
+    const std::string shm_name = "batch_test_native_dit";
     SharedMemoryTransport writer_manager(shm_name,
-                                         /*size=*/1 << 20,
-                                         is_creator,
-                                         ForwardType::RAW_INPUT);
-    bool is_reader_creator = false;
+                                         /*size=*/1 << 20);
     SharedMemoryTransport reader_manager(shm_name,
-                                         /*size=*/1 << 20,
-                                         is_reader_creator,
-                                         ForwardType::RAW_INPUT);
+                                         /*size=*/1 << 20);
     ASSERT_TRUE(writer_manager.input_write(input));
     reader_manager.input_read(round_trip);
 
@@ -2556,17 +2541,10 @@ TEST(BatchTest, ForwardOutputProtoRoundTripPreservesJsonObjectErrors) {
 }
 
 TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
-  bool is_creator = false;
-  const std::string shm_name =
-      SharedMemoryTransport::create_unique_name("batch_test_forward_output",
-                                                /*dp_group=*/0,
-                                                ForwardType::RAW_OUTPUT,
-                                                /*rank=*/0);
-  SharedMemoryTransport writer_manager(
-      shm_name, 1 << 20, is_creator, ForwardType::RAW_OUTPUT);
-  bool is_reader_creator = false;
-  SharedMemoryTransport reader_manager(
-      shm_name, 1 << 20, is_reader_creator, ForwardType::RAW_OUTPUT);
+  const std::string shm_name = SharedMemoryTransport::output_name(
+      /*prefix=*/"batch_test_forward_output", /*rank=*/0);
+  SharedMemoryTransport writer_manager(shm_name, 1 << 20);
+  SharedMemoryTransport reader_manager(shm_name, 1 << 20);
   const torch::Tensor next_tokens =
       torch::tensor({{30, 31, -1}, {40, 41, 42}}, torch::kInt64);
   const std::vector<SpeculativeTokenStats> speculative_token_stats = {{1, 3},
@@ -2578,10 +2556,10 @@ TEST(BatchTest, ForwardOutputShmRoundTripPreservesJsonObjectErrors) {
   forward_output.sample_output.next_tokens = next_tokens;
   forward_output.json_object_errors = errors;
   ASSERT_TRUE(
-      writer_manager.llm_output_write(forward_output, speculative_token_stats));
+      writer_manager.output_write(forward_output, speculative_token_stats));
 
   RawForwardOutput round_trip;
-  ASSERT_TRUE(reader_manager.llm_output_read(round_trip));
+  ASSERT_TRUE(reader_manager.output_read(round_trip));
 
   ASSERT_EQ(round_trip.outputs.size(), 2u);
   EXPECT_EQ(
@@ -3790,21 +3768,16 @@ TEST(BatchTest, SharedMemoryRoundTripPreservesLinearStateIds) {
   transfer_info.mappings.emplace_back(std::move(transfer_mapping));
   forward_input.transfer_kv_infos.emplace_back(std::move(transfer_info));
 
-  bool is_creator = false;
-  auto shm_name =
-      SharedMemoryTransport::create_unique_name("batch_test_linear_state",
-                                                /*dp_group=*/0,
-                                                ForwardType::RAW_INPUT,
-                                                /*rank=*/0);
-  SharedMemoryTransport writer_manager(
-      shm_name, 1 << 20, is_creator, ForwardType::RAW_INPUT);
-  bool is_reader_creator = false;
-  SharedMemoryTransport reader_manager(
-      shm_name, 1 << 20, is_reader_creator, ForwardType::RAW_INPUT);
-  ASSERT_TRUE(writer_manager.input_write(forward_input));
+  auto shm_name = "batch_test_linear_state";
+  SharedMemoryTransport writer_manager(shm_name, 1 << 20);
+  SharedMemoryTransport reader_manager(shm_name, 1 << 20);
+  ASSERT_TRUE(writer_manager.write_token_input(forward_input));
 
   ForwardInput from_shm;
-  reader_manager.input_read(from_shm, torch::Device(torch::kCPU));
+  reader_manager.read_token_input(
+      from_shm,
+      /*device=*/torch::kCPU,
+      /*policy=*/InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE);
   EXPECT_EQ(from_shm.input_params.embedding.linear_state_ids,
             std::vector<int32_t>({4, 6}));
   EXPECT_EQ(from_shm.input_params.embedding.linear_state_slot_rows,
@@ -3826,10 +3799,13 @@ TEST(BatchTest, SharedMemoryRoundTripPreservesLinearStateIds) {
   EXPECT_EQ(from_shm_mapping.remote_ids, (std::vector<uint64_t>{101, 102}));
 
   forward_input.input_params.embedding.linear_state_ids.clear();
-  ASSERT_TRUE(writer_manager.input_write(forward_input));
+  ASSERT_TRUE(writer_manager.write_token_input(forward_input));
 
   ForwardInput legacy_from_shm;
-  reader_manager.input_read(legacy_from_shm, torch::Device(torch::kCPU));
+  reader_manager.read_token_input(
+      legacy_from_shm,
+      /*device=*/torch::kCPU,
+      /*policy=*/InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE);
   EXPECT_EQ(legacy_from_shm.input_params.embedding.linear_state_ids,
             std::vector<int32_t>({-1, -1}));
 }
@@ -3851,21 +3827,16 @@ TEST(BatchTest, SharedMemoryRoundTripPreservesEmptyRankTensors) {
   forward_input.input_params.attention.device.kv_seq_lens =
       torch::empty({0}, int_options);
 
-  bool is_creator = false;
-  auto shm_name =
-      SharedMemoryTransport::create_unique_name("batch_test_empty_rank",
-                                                /*dp_group=*/0,
-                                                ForwardType::RAW_INPUT,
-                                                /*rank=*/0);
-  SharedMemoryTransport writer_manager(
-      shm_name, 1 << 20, is_creator, ForwardType::RAW_INPUT);
-  bool is_reader_creator = false;
-  SharedMemoryTransport reader_manager(
-      shm_name, 1 << 20, is_reader_creator, ForwardType::RAW_INPUT);
-  ASSERT_TRUE(writer_manager.input_write(forward_input));
+  auto shm_name = "batch_test_empty_rank";
+  SharedMemoryTransport writer_manager(shm_name, 1 << 20);
+  SharedMemoryTransport reader_manager(shm_name, 1 << 20);
+  ASSERT_TRUE(writer_manager.write_token_input(forward_input));
 
   ForwardInput from_shm;
-  reader_manager.input_read(from_shm, torch::Device(torch::kCPU));
+  reader_manager.read_token_input(
+      from_shm,
+      /*device=*/torch::kCPU,
+      /*policy=*/InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE);
 
   EXPECT_TRUE(from_shm.token_ids.defined());
   EXPECT_EQ(from_shm.token_ids.numel(), 0);

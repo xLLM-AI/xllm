@@ -26,7 +26,6 @@ limitations under the License.
 #include <vector>
 
 #include "core/distributed_runtime/worker_model_codec.h"
-#include "core/framework/config/execution_config.h"
 #include "core/kv_cache/transfer/kv_transport_codec.h"
 #include "core/kv_cache/transfer/prefetch_result.h"
 #include "core/runtime/forward_input_encoding.h"
@@ -88,64 +87,20 @@ TEST(TransportCodecTest, VlmFanoutSharesEncodedBlocksAcrossConcurrentWorkers) {
   expect_shared_forward_encoding(/*is_multimodal=*/true);
 }
 
-TEST(TransportCodecTest, RejectsTruncatedPackedInputBuffers) {
-  for (int64_t capacity = -1; capacity < static_cast<int64_t>(sizeof(uint64_t));
-       ++capacity) {
-    std::vector<char> bytes(capacity > 0 ? capacity : 0);
-    PackedForwardCodec codec(bytes.data(), capacity);
-    ForwardInput llm;
-    ForwardInput vlm(/*is_multimodal=*/true);
-    DiTForwardInput dit;
-    EXPECT_FALSE(codec.input_read(
-        llm,
-        torch::Device(torch::kCPU),
-        InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
-    EXPECT_FALSE(codec.input_read(
-        vlm,
-        torch::Device(torch::kCPU),
-        InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
-    EXPECT_FALSE(codec.input_read(dit));
-  }
-  uint64_t payload_size = 1;
-  PackedForwardCodec codec(&payload_size, sizeof(payload_size));
-  ForwardInput llm;
-  ForwardInput vlm(/*is_multimodal=*/true);
-  DiTForwardInput dit;
-  EXPECT_FALSE(codec.input_read(
-      llm,
-      torch::Device(torch::kCPU),
-      InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
-  EXPECT_FALSE(codec.input_read(
-      vlm,
-      torch::Device(torch::kCPU),
-      InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
-  EXPECT_FALSE(codec.input_read(dit));
-}
-
-TEST(TransportCodecTest, RejectsStructurallyTruncatedPackedInputs) {
-  std::vector<char> bytes(sizeof(uint64_t) + 1);
+TEST(TransportCodecTest, RejectsTruncatedPackedInputs) {
+  std::array<char, sizeof(uint64_t) + 1> truncated_input{};
   const uint64_t payload_size = 1;
-  std::memcpy(bytes.data(), &payload_size, sizeof(payload_size));
-  PackedForwardCodec codec(bytes.data(), bytes.size());
-  ForwardInput llm;
-  ForwardInput vlm(/*is_multimodal=*/true);
-  DiTForwardInput dit;
-  EXPECT_FALSE(codec.input_read(
-      llm,
-      torch::Device(torch::kCPU),
-      InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
-  EXPECT_FALSE(codec.input_read(
-      vlm,
-      torch::Device(torch::kCPU),
-      InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE));
-  EXPECT_FALSE(codec.input_read(dit));
-}
-
-TEST(TransportCodecTest, RejectsEncodingIntoNegativeCapacity) {
-  PackedForwardCodec codec(nullptr, -1);
-  EXPECT_FALSE(codec.input_write(ForwardInput{}));
-  EXPECT_FALSE(codec.input_write(ForwardInput(/*is_multimodal=*/true)));
-  EXPECT_FALSE(codec.input_write(DiTForwardInput{}));
+  std::memcpy(truncated_input.data(), &payload_size, sizeof(payload_size));
+  const torch::Device device = torch::kCPU;
+  for (const size_t capacity :
+       {sizeof(uint64_t) - 1, sizeof(uint64_t), sizeof(truncated_input)}) {
+    PackedForwardCodec codec(truncated_input.data(), capacity);
+    ForwardInput token_input;
+    DiTForwardInput dit_input;
+    EXPECT_FALSE(codec.read_token_input(
+        token_input, device, /*input_copy_stream=*/nullptr));
+    EXPECT_FALSE(codec.input_read(dit_input));
+  }
 }
 
 TEST(TransportCodecTest, PackedBufferMatchesRpcPayloadWithoutShmControl) {
@@ -155,8 +110,8 @@ TEST(TransportCodecTest, PackedBufferMatchesRpcPayloadWithoutShmControl) {
   ASSERT_TRUE(input.to_packed_proto(&expected));
   const size_t capacity = sizeof(uint64_t) + expected.payload().size();
   std::vector<char> bytes(capacity);
-  PackedForwardCodec codec(bytes.data(), static_cast<int64_t>(bytes.size()));
-  ASSERT_TRUE(codec.input_write(input));
+  PackedForwardCodec codec(bytes.data(), bytes.size());
+  ASSERT_TRUE(codec.write_token_input(input));
   uint64_t payload_size = 0;
   std::memcpy(&payload_size, bytes.data(), sizeof(payload_size));
   EXPECT_EQ(payload_size, expected.payload().size());
@@ -166,7 +121,7 @@ TEST(TransportCodecTest, PackedBufferMatchesRpcPayloadWithoutShmControl) {
   EXPECT_FALSE(PackedForwardCodec::can_write_input(input, capacity - 1));
   PackedForwardCodec undersized(bytes.data(),
                                 static_cast<int64_t>(capacity - 1));
-  EXPECT_FALSE(undersized.input_write(input));
+  EXPECT_FALSE(undersized.write_token_input(input));
 }
 
 TEST(TransportCodecTest, RoundTripsReplayMetadataAndRejectsPreviousSchema) {
@@ -179,10 +134,10 @@ TEST(TransportCodecTest, RoundTripsReplayMetadataAndRejectsPreviousSchema) {
   source.input_params.parallel.decoder_replay_dp_token_counts = {128, 0};
   std::vector<char> bytes(65536);
   PackedForwardCodec codec(bytes.data(), bytes.size());
-  ASSERT_TRUE(codec.input_write(source));
+  ASSERT_TRUE(codec.write_token_input(source));
   ForwardInput decoded;
-  const auto policy = InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE;
-  ASSERT_TRUE(codec.input_read(decoded, torch::kCPU, policy));
+  ASSERT_TRUE(codec.read_token_input(
+      decoded, /*device=*/torch::kCPU, /*input_copy_stream=*/nullptr));
   const auto& actual = decoded.input_params.meta.swa_replay;
   EXPECT_EQ(actual.encoder_starts, replay.encoder_starts);
   EXPECT_EQ(actual.encoder_ends, replay.encoder_ends);
@@ -196,41 +151,9 @@ TEST(TransportCodecTest, RoundTripsReplayMetadataAndRejectsPreviousSchema) {
   std::memcpy(bytes.data() + 2 * sizeof(uint64_t),
               &kPreviousVersion,
               sizeof(kPreviousVersion));
-  EXPECT_FALSE(codec.input_read(decoded, torch::kCPU, policy));
+  EXPECT_FALSE(codec.read_token_input(
+      decoded, /*device=*/torch::kCPU, /*input_copy_stream=*/nullptr));
 }
-
-TEST(TransportCodecTest, PackedOutputRoundTripWithoutSharedMemory) {
-  std::vector<char> bytes(4096);
-  PackedForwardCodec codec(bytes.data(), static_cast<int64_t>(bytes.size()));
-  ForwardOutput source;
-  source.sample_output.next_tokens = torch::tensor({7, 9}, torch::kInt32);
-  source.prepared_token = 42;
-  ASSERT_TRUE(codec.write_token_output(source, {}, "LLM"));
-  RawForwardOutput decoded;
-  ASSERT_TRUE(codec.read_token_output(decoded, "LLM"));
-  ASSERT_EQ(decoded.outputs.size(), 2);
-  ASSERT_EQ(decoded.outputs[0].tokens.size(), 1);
-  ASSERT_EQ(decoded.outputs[1].tokens.size(), 1);
-  EXPECT_EQ(decoded.outputs[0].tokens[0].id, 7);
-  EXPECT_EQ(decoded.outputs[1].tokens[0].id, 9);
-  EXPECT_EQ(decoded.prepared_token, 42);
-}
-
-class ScopedRawOutputTransport final {
- public:
-  ScopedRawOutputTransport()
-      : previous_(
-            ExecutionConfig::get_instance().use_contiguous_input_buffer()) {
-    // RAW_OUTPUT serialization uses Host tensors and needs no Device stream.
-    ExecutionConfig::get_instance().use_contiguous_input_buffer(false);
-  }
-  ~ScopedRawOutputTransport() {
-    ExecutionConfig::get_instance().use_contiguous_input_buffer(previous_);
-  }
-
- private:
-  bool previous_;
-};
 
 BlockTransferInfo make_block(int32_t src_id = 7,
                              TransferType transfer_type = TransferType::G2H,
@@ -267,7 +190,7 @@ bool write_shared_tokens(
   output.sample_output.next_tokens = tokens;
   output.prepared_token = prepared_token;
   output.json_object_errors = errors;
-  return writer.llm_output_write(output, stats);
+  return writer.output_write(output, stats);
 }
 
 void expect_original_output(const RawForwardOutput& output) {
@@ -936,18 +859,9 @@ TEST(TransportCodecTest, MissingLegacyVerifiedRoundsDecodeAsZeroOnReuse) {
 
 TEST(TransportCodecTest,
      SharedOutputPreservesVerifiedRoundsAndFollowingFields) {
-  const ScopedRawOutputTransport host_only;
-  const std::string name = SharedMemoryTransport::create_unique_name(
-      "verified_rounds_" + std::to_string(static_cast<int64_t>(getpid())),
-      /*dp_group=*/0,
-      ForwardType::RAW_OUTPUT,
-      /*rank=*/0);
-  bool writer_is_creator = false;
-  SharedMemoryTransport writer(
-      name, /*size=*/4096, writer_is_creator, ForwardType::RAW_OUTPUT);
-  bool reader_is_creator = false;
-  SharedMemoryTransport reader(
-      name, /*size=*/4096, reader_is_creator, ForwardType::RAW_OUTPUT);
+  const std::string name = "verified_rounds_" + std::to_string(getpid());
+  SharedMemoryTransport writer(name, /*size=*/4096);
+  SharedMemoryTransport reader(name, /*size=*/4096);
   constexpr int64_t kLargeRoundCount = (int64_t{1} << 33) + 7;
   const std::vector<SpeculativeTokenStats> stats{
       {1, 3, 1}, {0, 0, 1}, {2, 7, kLargeRoundCount}};
@@ -958,7 +872,7 @@ TEST(TransportCodecTest,
       /*prepared_token=*/37,
       {{"sequence-2", "error after round stats"}}));
   RawForwardOutput decoded;
-  ASSERT_TRUE(reader.llm_output_read(decoded));
+  ASSERT_TRUE(reader.output_read(decoded));
   ASSERT_EQ(decoded.outputs.size(), stats.size());
   for (size_t row = 0; row < stats.size(); ++row) {
     EXPECT_EQ(

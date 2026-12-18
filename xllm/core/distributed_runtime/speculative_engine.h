@@ -60,7 +60,7 @@ class SpeculativeEngineBase : public Engine {
 
   std::shared_ptr<DistributedWorkerManager> get_distributed_worker_manager()
       const {
-    return distributed_worker_manager_;
+    return engine_->get_distributed_worker_manager();
   }
 
   const TokenizerArgs& tokenizer_args() const override {
@@ -83,7 +83,6 @@ class SpeculativeEngineBase : public Engine {
   int64_t calculate_kv_cache(const KVCacheCapacity& target_kv_cache_cap,
                              const KVCacheCapacity& draft_kv_cache_cap) const;
 
-  std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
   std::unique_ptr<TargetEngine> engine_;
   ModelArgs model_args_;
 };

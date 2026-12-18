@@ -24,7 +24,6 @@ target_sources(runtime PRIVATE
 target_sources(distributed_runtime PRIVATE
   worker_transport.h
   worker_transport.cpp
-  comm_channel.h
   rpc_channel.h
   rpc_channel.cpp
   shm_channel.h

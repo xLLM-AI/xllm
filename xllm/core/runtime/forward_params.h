@@ -224,6 +224,8 @@ ForwardInput make_llm_draft_input(const ForwardInput& target,
 // output after forward execution
 class ForwardOutput final {
  public:
+  std::optional<int64_t> host_sequence_count() const;
+
   // Local runtime handle, not in proto/shm; metrics recording skips warmup.
   bool is_graph_warmup = false;
   // whether to return logprobs

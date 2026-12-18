@@ -24,6 +24,11 @@ limitations under the License.
 namespace xllm {
 namespace {
 
+bool valid_host_tensor(const torch::Tensor& tensor, torch::ScalarType dtype) {
+  return tensor.device().is_cpu() && tensor.is_contiguous() &&
+         tensor.scalar_type() == dtype;
+}
+
 constexpr uint64_t kForwardInputBufferAlignment = 16;
 
 struct ForwardInputBufferEntry {
@@ -367,6 +372,64 @@ ForwardInput make_llm_draft_input(const ForwardInput& target,
   clear_independent_draft_mapping(draft.input_params.attention,
                                   shared_full_cache);
   return draft;
+}
+
+std::optional<int64_t> ForwardOutput::host_sequence_count() const {
+  if (expert_load_data.defined() &&
+      !valid_host_tensor(expert_load_data, /*dtype=*/torch::kInt64)) {
+    return std::nullopt;
+  }
+  const auto& next_tokens = sample_output.next_tokens;
+  const auto& logprobs = sample_output.logprobs;
+  const auto& top_tokens = sample_output.top_tokens;
+  const auto& top_logprobs = sample_output.top_logprobs;
+  const auto& embeddings = sample_output.embeddings;
+  const auto& mm_embeddings = sample_output.mm_embeddings;
+  const bool has_tokens = next_tokens.defined();
+  const auto token_shape =
+      has_tokens ? next_tokens.sizes() : c10::IntArrayRef{};
+  const int64_t token_rank = token_shape.size();
+  if (has_tokens &&
+      ((token_rank != 1 && token_rank != 2) || !next_tokens.device().is_cpu() ||
+       !next_tokens.is_contiguous() ||
+       (next_tokens.scalar_type() != torch::kInt32 &&
+        next_tokens.scalar_type() != torch::kInt64))) {
+    return std::nullopt;
+  }
+  const bool has_logprobs = logprobs.defined();
+  if (has_logprobs &&
+      (!has_tokens || logprobs.sizes() != token_shape ||
+       !valid_host_tensor(logprobs, /*dtype=*/torch::kFloat32))) {
+    return std::nullopt;
+  }
+  const bool has_top_k = top_tokens.defined();
+  if (has_top_k != top_logprobs.defined() ||
+      (has_top_k &&
+       (!has_logprobs ||
+        !valid_host_tensor(top_tokens, /*dtype=*/torch::kInt64) ||
+        !valid_host_tensor(top_logprobs, /*dtype=*/torch::kFloat32) ||
+        top_tokens.dim() != token_rank + 1 ||
+        top_tokens.sizes() != top_logprobs.sizes() ||
+        top_tokens.sizes().slice(/*N=*/0, token_rank) != token_shape))) {
+    return std::nullopt;
+  }
+
+  int64_t num_sequences = has_tokens ? token_shape[0] : 0;
+  if (embeddings.defined()) {
+    if (!valid_host_tensor(embeddings, /*dtype=*/torch::kFloat32) ||
+        embeddings.dim() != (token_rank == 2 ? 3 : 2) ||
+        embeddings.numel() == 0 ||
+        embeddings.sizes().slice(/*N=*/0, token_rank) != token_shape) {
+      return std::nullopt;
+    }
+    num_sequences = embeddings.size(/*dim=*/0);
+  } else if (token_rank != 2 && num_sequences == 0) {
+    return static_cast<int64_t>(mm_embeddings.size());
+  }
+  if (mm_embeddings.size() > static_cast<size_t>(num_sequences)) {
+    return std::nullopt;
+  }
+  return num_sequences;
 }
 
 }  // namespace xllm

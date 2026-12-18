@@ -87,8 +87,8 @@ WorkerClient::step_remote_async(const DiTForwardInput& /*input*/) {
   return folly::makeSemiFuture(std::optional<RawForwardOutput>{});
 }
 
-folly::SemiFuture<folly::Unit> WorkerClient::process_group_test_async() {
-  return worker_->process_group_test_async();
+folly::SemiFuture<folly::Unit> WorkerClient::warmup_process_group_async() {
+  return worker_->warmup_process_group_async();
 }
 
 // initialize model, cache manager. async call
@@ -155,8 +155,6 @@ folly::SemiFuture<bool> WorkerClient::start_profile_async() {
 folly::SemiFuture<bool> WorkerClient::stop_profile_async() {
   return worker_->stop_profile_async();
 }
-
-const torch::Device& WorkerClient::device() const { return worker_->device(); }
 
 folly::SemiFuture<std::optional<RawForwardOutput>>
 WorkerClient::get_last_llm_step_result_async() {

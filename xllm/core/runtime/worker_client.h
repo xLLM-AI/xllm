@@ -18,6 +18,9 @@ limitations under the License.
 #include <folly/futures/Future.h>
 #include <torch/types.h>
 
+#include <memory>
+#include <vector>
+
 #include "common/types.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/transfer/prefetch_result.h"
@@ -119,9 +122,7 @@ class WorkerClient {
   virtual folly::SemiFuture<std::optional<RawForwardOutput>> step_remote_async(
       const DiTForwardInput& inputs);
 
-  virtual folly::SemiFuture<folly::Unit> process_group_test_async();
-
-  virtual const torch::Device& device() const;
+  virtual folly::SemiFuture<folly::Unit> warmup_process_group_async();
 
   virtual folly::SemiFuture<std::optional<RawForwardOutput>>
   get_last_llm_step_result_async();
@@ -132,5 +133,7 @@ class WorkerClient {
  private:
   Worker* worker_ = nullptr;  // not owned
 };
+
+using WorkerClientList = std::vector<std::shared_ptr<WorkerClient>>;
 
 }  // namespace xllm

@@ -15,7 +15,9 @@ limitations under the License.
 
 #pragma once
 
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/transport/shared_memory_transport.h"
@@ -27,9 +29,6 @@ namespace xllm {
 class WorkerService : public proto::DistributeWorker {
  public:
   WorkerService(runtime::Options options, const torch::Device& device);
-  WorkerService(runtime::Options options,
-                const torch::Device& device,
-                std::unique_ptr<Worker> worker);
 
   virtual ~WorkerService();
 
@@ -169,27 +168,20 @@ class WorkerService : public proto::DistributeWorker {
                    ::google::protobuf::Closure* done) override;
 
  private:
-  friend class WorkerServiceOutputTest;
+  template <typename Request, typename Response>
+  void handle_token_rpc(google::protobuf::RpcController* controller,
+                        const Request* request,
+                        Response* response,
+                        google::protobuf::Closure* done);
 
-  void step_llm_model(
-      ForwardInput& input,
-      ForwardOutput& cpu_output,
-      std::vector<SpeculativeTokenStats>& speculative_token_stats);
-  void step_vlm_model(
-      ForwardInput& input,
-      ForwardOutput& cpu_output,
-      std::vector<SpeculativeTokenStats>& speculative_token_stats);
+  std::vector<SpeculativeTokenStats> step_model(const ForwardInput& input,
+                                                ForwardOutput& cpu_output);
   void step_dit_model(const DiTForwardInput& input, ForwardOutput& cpu_output);
 
-  void collect_llm_output(const ForwardOutput& output,
-                          ForwardOutput& cpu_output,
-                          std::vector<SpeculativeTokenStats>& stats);
-  void collect_vlm_output(const ForwardOutput& output,
-                          ForwardOutput& cpu_output,
-                          std::vector<SpeculativeTokenStats>& stats);
+  std::vector<SpeculativeTokenStats> collect_output(const ForwardOutput& output,
+                                                    ForwardOutput& cpu_output);
 
-  void poll_llm_shm(std::unique_ptr<SharedMemoryTransport> output_shm_manager);
-  void poll_vlm_shm(std::unique_ptr<SharedMemoryTransport> output_shm_manager);
+  void poll_shm(std::unique_ptr<SharedMemoryTransport> output_shm_manager);
   void poll_dit_shm(std::unique_ptr<SharedMemoryTransport> output_shm_manager);
 
   DISALLOW_COPY_AND_ASSIGN(WorkerService);
@@ -198,7 +190,7 @@ class WorkerService : public proto::DistributeWorker {
   // runtime options
   runtime::Options options_;
 
-  bool initialized_;
+  std::atomic<bool> initialized_{false};
 
   Device device_;
 
@@ -207,7 +199,7 @@ class WorkerService : public proto::DistributeWorker {
   std::unique_ptr<Worker> worker_;
 
   std::unique_ptr<SharedMemoryTransport> input_shm_manager_;
-  std::unique_ptr<std::thread> polling_thread_;
+  std::thread polling_thread_;
 
   std::unique_ptr<ThreadPool> threadpool_;
 

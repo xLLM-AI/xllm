@@ -42,10 +42,7 @@ SpeculativeEngineBase<TargetEngine>::~SpeculativeEngineBase() = default;
 template <typename TargetEngine>
 SpeculativeEngineBase<TargetEngine>::SpeculativeEngineBase(
     const runtime::Options& options)
-    : distributed_worker_manager_(
-          std::make_shared<DistributedWorkerManager>(options)),
-      engine_(std::make_unique<TargetEngine>(options,
-                                             distributed_worker_manager_)) {}
+    : engine_(std::make_unique<TargetEngine>(options)) {}
 
 template <typename TargetEngine>
 bool SpeculativeEngineBase<TargetEngine>::init(MasterStatus master_status) {
@@ -90,10 +87,10 @@ bool SpeculativeEngineBase<TargetEngine>::init(
                                       /*master_status=*/MasterStatus::WAKEUP)) {
     return false;
   }
-  if (!distributed_worker_manager_->init_model(
-          draft_options.model_path(),
-          draft_options.random_seed(),
-          /*master_status=*/MasterStatus::WAKEUP)) {
+  const auto manager = get_distributed_worker_manager();
+  if (!manager->init_model(draft_options.model_path(),
+                           draft_options.random_seed(),
+                           /*master_status=*/MasterStatus::WAKEUP)) {
     return false;
   }
 
@@ -112,18 +109,19 @@ bool SpeculativeEngineBase<TargetEngine>::init(
                  draft_model_args.max_position_embeddings());
   }
 
+  const auto& workers = manager->get_worker_clients();
   engine_->eplb_controller_ =
       EplbController::create(engine_->model_args(),
-                             static_cast<int32_t>(engine_->worker_clients_num_),
-                             engine_->options_.ep_size(),
-                             engine_->options_.eplb_controller_config());
+                             static_cast<int32_t>(workers.size()),
+                             options().ep_size(),
+                             options().eplb_controller_config());
   engine_->forward_input_factory_->set_eplb_controller(
       engine_->eplb_controller_.get());
   const KVCapacityPlanner draft_planner(draft_model_args,
                                         draft_options,
                                         draft_dtype,
                                         engine_->dp_local_tp_size_,
-                                        engine_->worker_clients_);
+                                        workers);
   return allocate_kv_cache(
       draft_model_args, draft_planner, std::move(transfer_coordinator));
 }

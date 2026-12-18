@@ -15,7 +15,6 @@ limitations under the License.
 
 #pragma once
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -33,8 +32,7 @@ class Options;
 
 class SpawnWorkerServer final {
  public:
-  SpawnWorkerServer(int32_t local_rank,
-                    int32_t global_rank,
+  SpawnWorkerServer(int32_t global_rank,
                     int32_t device_idx,
                     WorkerType worker_type,
                     const runtime::Options& options,
@@ -48,7 +46,6 @@ class SpawnWorkerServer final {
   static void handle_signal(int signum);
 
  private:
-  std::atomic<bool> done_{false};
   std::unique_ptr<WorkerServer> worker_server_;
 };
 
