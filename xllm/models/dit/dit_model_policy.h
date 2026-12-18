@@ -42,6 +42,7 @@ struct DiTModelPolicy {
   bool dual_transformer = false;
   bool minimax_h3 = false;
   DiTModelValidator validate = nullptr;
+  DiTRequestValidator validate_request = nullptr;
 };
 
 // Null when no Python pipeline serves this model type.
