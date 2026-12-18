@@ -50,15 +50,6 @@ CacheLayoutOptions storage_layout_options(const KVCacheCapacity& capacity,
   return options;
 }
 
-std::vector<int64_t> bind_shape(int64_t count,
-                                const std::vector<int64_t>& unit_shape) {
-  std::vector<int64_t> shape;
-  shape.reserve(unit_shape.size() + 1);
-  shape.emplace_back(count);
-  shape.insert(shape.end(), unit_shape.begin(), unit_shape.end());
-  return shape;
-}
-
 std::vector<int64_t> repeated_field_to_vector(
     const google::protobuf::RepeatedField<int64_t>& field) {
   return std::vector<int64_t>(field.begin(), field.end());
@@ -100,31 +91,44 @@ KVCacheShape::KVCacheShape(const KVCacheCapacity& capacity,
     return;
   }
   kpool_layout_ = layout.storage_kpool_layout();
-  key_cache_shape_ = bind_shape(capacity.n_blocks(), layout.key_block_shape());
-  if (layout.value_block_shape()) {
-    value_cache_shape_ =
-        bind_shape(capacity.n_blocks(), *layout.value_block_shape());
-  }
-  const int64_t index_blocks =
-      capacity.n_blocks() * layout.index_block_multiplier();
-  if (layout.index_block_shape()) {
-    index_cache_shape_ = bind_shape(index_blocks, *layout.index_block_shape());
-  }
-  if (layout.index_scale_block_shape()) {
-    index_cache_scale_shape_ =
-        bind_shape(index_blocks, *layout.index_scale_block_shape());
-  }
-  if (layout.kpool_tail_state_shape()) {
-    CHECK_GT(capacity.num_linear_state_blocks(), 0);
-    kpool_tail_shape_ = bind_shape(capacity.num_linear_state_blocks(),
-                                   *layout.kpool_tail_state_shape());
-  }
-  if (layout.conv_state_shape()) {
-    conv_cache_shape_ = bind_shape(capacity.num_linear_state_blocks(),
-                                   *layout.conv_state_shape());
-    ssm_cache_shape_ = bind_shape(capacity.num_linear_state_blocks() *
-                                      layout.linear_ssm_checkpoint_stride(),
-                                  *layout.ssm_state_shape());
+  using Role = KVCacheTensorRole;
+  for (const auto& row : layout.allocation_rows()) {
+    const int64_t units = row.pool() == BlockType::LINEAR
+                              ? capacity.num_linear_state_blocks()
+                              : capacity.n_blocks();
+    switch (row.role()) {
+      case Role::KEY:
+        key_cache_shape_ = row.bind(units);
+        for (const auto& view : row.views()) {
+          if (view.role == Role::VALUE) {
+            value_cache_shape_ = key_cache_shape_;
+            value_cache_shape_->back() = view.width;
+          }
+        }
+        break;
+      case Role::VALUE:
+        value_cache_shape_ = row.bind(units);
+        break;
+      case Role::INDEX:
+        index_cache_shape_ = row.bind(units);
+        break;
+      case Role::INDEX_SCALE:
+        index_cache_scale_shape_ = row.bind(units);
+        break;
+      case Role::KPOOL_TAIL:
+        CHECK_GT(units, 0);
+        kpool_tail_shape_ = row.bind(units);
+        break;
+      case Role::CONV:
+        conv_cache_shape_ = row.bind(units);
+        break;
+      case Role::SSM:
+        ssm_cache_shape_ = row.bind(units);
+        break;
+      default:
+        // Separate K/V scales are implicit in the existing shape protocol.
+        break;
+    }
   }
 }
 

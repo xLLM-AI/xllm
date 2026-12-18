@@ -204,43 +204,18 @@ int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
       << cache_size_in_bytes
       << ", linear_cache_size: " << linear_cache_size_in_bytes;
 
-  CHECK_GT(target_kv_cache_cap.slot_size() +
-               target_kv_cache_cap.index_slot_size() +
-               target_kv_cache_cap.scale_slot_size(),
-           0)
-      << "target full-attention kv cache slot size must be greater than 0";
-  CHECK_GT(draft_kv_cache_cap.slot_size() +
-               draft_kv_cache_cap.index_slot_size() +
-               draft_kv_cache_cap.scale_slot_size(),
-           0)
-      << "draft full-attention kv cache slot size must be greater than 0";
-
-  const int64_t target_full_attention_layers =
-      std::max<int64_t>(target_kv_cache_cap.num_full_attention_layers(), 1);
-  // Draft model has no linear-attention layers in the current MTP/Eagle path.
-  const int64_t draft_full_attention_layers = draft_kv_cache_cap.n_layers();
   const int64_t target_full_attention_block_size_in_bytes =
-      block_size * (target_full_attention_layers *
-                    (target_kv_cache_cap.slot_size() +
-                     target_kv_cache_cap.scale_slot_size())) +
-      target_kv_cache_cap.num_indexer_layers() *
-          target_kv_cache_cap.index_block_bytes();
-  // The draft KV cache is allocated from the draft's own KVCacheShape, so its
-  // per-block cost uses the draft's own slot size, which may exceed the
-  // target's (e.g. a full-attention draft against an MLA target).
+      standard_block_bytes(target_kv_cache_cap);
   const int64_t draft_full_attention_block_size_in_bytes =
-      block_size * (draft_full_attention_layers *
-                    (draft_kv_cache_cap.slot_size() +
-                     draft_kv_cache_cap.scale_slot_size())) +
-      draft_kv_cache_cap.num_indexer_layers() *
-          draft_kv_cache_cap.index_block_bytes();
+      standard_block_bytes(draft_kv_cache_cap);
+  CHECK_GT(target_full_attention_block_size_in_bytes, 0);
+  CHECK_GT(draft_full_attention_block_size_in_bytes, 0);
   const int32_t layerwise_split_size =
       engine_->options().layerwise_split_size();
   if (layerwise_split_size > 1) {
     return estimate_layerwise_split_block_count(
         *target_kv_cache_cap.model_layout(),
         layerwise_split_size,
-        target_kv_cache_cap,
         cache_size_in_bytes - linear_cache_size_in_bytes,
         draft_full_attention_block_size_in_bytes);
   }
