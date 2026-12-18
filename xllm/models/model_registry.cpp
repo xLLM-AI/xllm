@@ -28,9 +28,7 @@ limitations under the License.
 #include "core/common/extension_registry.h"
 #include "core/common/options.h"
 #include "core/framework/config/dit_config.h"
-#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
-#include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
@@ -38,7 +36,7 @@ limitations under the License.
 #include "core/platform/platform.h"
 #include "llm/py_causal_lm.h"
 #include "models.h"
-#include "models/dit/minimax_h3_ref2va_topology.h"
+#include "models/dit/dit_model_policy.h"
 #include "models/dit/py_dit_model.h"
 #include "processors/cacheable_multimodal_processor.h"
 #include "processors/multimodal_processor_pipeline.h"
@@ -738,96 +736,38 @@ std::unique_ptr<CausalVLM> create_vlm_model(const ModelContext& context) {
 
 std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
   const auto& config = DiTConfig::get_instance();
-  const auto& parallel = context.get_parallel_args();
   const bool python_impl =
       ModelConfig::is_python_model_impl(context.model_impl());
-  const bool minimax_h3 = context.model_type() == "MiniMaxH3ModularPipeline";
-  const bool wan_i2v = context.model_type() == "WanImageToVideoPipeline";
+  const DiTModelPolicy* policy =
+      python_impl ? find_dit_model_policy(context.model_type()) : nullptr;
   const bool python_npu =
       python_impl && Platform::is_npu() &&
       context.get_tensor_options().device().type() == Platform::type_torch();
-  const std::string& task_type = config.dit_h3_task_type();
   if (config.w8a8_dynamic_enabled()) {
-    CHECK(python_npu && (minimax_h3 || wan_i2v))
-        << "dit_online_quantization=w8a8_dynamic requires Python MiniMax-H3 "
-           "or Wan2.1 I2V on Ascend NPU";
+    CHECK(python_npu && policy != nullptr && policy->online_quantization)
+        << "dit_online_quantization=w8a8_dynamic requires a Python pipeline "
+           "that implements it on Ascend NPU";
   }
   if (config.dit_minimax_h3_rainfusion_enabled()) {
-    CHECK(python_npu && minimax_h3)
+    CHECK(python_npu && policy != nullptr && policy->minimax_h3)
         << "RainFusion requires Python MiniMax-H3 on Ascend NPU";
   }
-  const bool ref2va = python_npu && minimax_h3 && task_type == "ref2va";
-  MiniMaxH3Ref2VATarget ref2va_target = MiniMaxH3Ref2VATarget::DISABLED;
-  if (ref2va) {
-    if (Platform::is_ascend_a3()) {
-      ref2va_target = MiniMaxH3Ref2VATarget::ASCEND_A3;
-    } else if (Platform::is_ascend_a2()) {
-      ref2va_target = MiniMaxH3Ref2VATarget::ASCEND_910B2;
-    } else {
-      ref2va_target = MiniMaxH3Ref2VATarget::UNSUPPORTED;
-    }
-  }
-  if (const char* error = minimax_h3_ref2va_topology_reject_reason(
-          ref2va_target, parallel, config)) {
-    LOG(FATAL) << error;
-  }
   if (config.enable_cache_dit()) {
-    CHECK(python_impl && (minimax_h3 || wan_i2v))
-        << "Cache-DiT supports Python MiniMax-H3 T2VA/Ref2VA and Wan I2V";
+    CHECK(policy != nullptr && policy->cache_dit)
+        << "Cache-DiT requires a Python pipeline that implements it";
+  }
+  if (config.dit_minimax_h3_vae_decoder_partition()) {
+    CHECK(policy != nullptr && policy->minimax_h3)
+        << "dit_minimax_h3_vae_decoder_partition requires Python MiniMax-H3";
   }
   if (python_impl) {
-    if (wan_i2v && python_npu) {
-      CHECK(!ExecutionConfig::get_instance().enable_graph() &&
-            !LoadConfig::get_instance().enable_rolling_load())
-          << "Python Wan I2V requires eager execution without rolling load";
-      if (context.has_component("transformer_2")) {
-        CHECK(!config.dit_sparse_attention_enabled())
-            << "Python Wan2.2 I2V requires dense attention";
-        CHECK(!config.w8a8_dynamic_enabled() &&
-              context.get_quant_args("transformer").quant_method().empty() &&
-              context.get_quant_args("transformer_2").quant_method().empty())
-            << "Python Wan2.2 I2V requires floating point weights for both "
-               "experts";
-      } else if (config.dit_sparse_attention_enabled()) {
-        CHECK_EQ(config.dit_sparse_attention_pool_size(), 128)
-            << "Python Wan RainFusion requires 128-token blocks";
-        CHECK_EQ(config.dit_sparse_attention_mask_refresh_steps(), 1)
-            << "Python Wan RainFusion recomputes the mask on each call";
-      }
-      CHECK(parallel.cfg_size() == 1 && parallel.dp_size() == 1 &&
-            parallel.text_encoder_tp_size() == 1)
-          << "Python Wan I2V requires CFG1, DP1 and text encoder TP1";
-      CHECK(parallel.vae_size() == 1 || parallel.dit_vae_group_ != nullptr)
-          << "Python Wan I2V requires a VAE group when vae_size > 1";
-      CHECK_EQ(config.max_requests_per_batch(), 1);
-      return std::make_unique<PyDiTModel>(context);
+    if (policy == nullptr || !python_npu) {
+      LOG(ERROR) << "Python DiT is unavailable for " << context.model_type()
+                 << " on " << context.get_tensor_options().device();
+      return nullptr;
     }
-    if (minimax_h3 && python_npu) {
-      CHECK(task_type != "ref2va" || !config.dit_laser_attention_enabled())
-          << "Python MiniMax-H3 Ref2VA requires "
-             "dit_laser_attention_enabled=false";
-      CHECK(!config.dit_sparse_attention_enabled() &&
-            !ExecutionConfig::get_instance().enable_graph() &&
-            !LoadConfig::get_instance().enable_rolling_load())
-          << "Python MiniMax-H3 requires dense eager execution";
-      if (!ref2va) {
-        const int32_t world_size = parallel.world_size();
-        CHECK(task_type == "fl2va" && (world_size == 4 || world_size == 8) &&
-              parallel.vae_size() == world_size && parallel.cfg_size() == 1 &&
-              parallel.dp_size() == 1)
-            << "Python MiniMax-H3 FL2VA requires 4 or 8 ranks, with "
-               "TP*SP=world, VAE=world, CFG1 and DP1";
-      }
-      CHECK((parallel.tp_size() == 1 || parallel.dit_tp_group_ != nullptr) &&
-            (parallel.sp_size() == 1 || parallel.dit_sp_group_ != nullptr) &&
-            parallel.dit_vae_group_ != nullptr)
-          << "Python MiniMax-H3 requires the configured TP, SP and VAE groups";
-      CHECK_EQ(config.max_requests_per_batch(), 1);
-      return std::make_unique<PyDiTModel>(context);
-    }
-    LOG(ERROR) << "Python DiT is unavailable for " << context.model_type()
-               << " on " << context.get_tensor_options().device();
-    return nullptr;
+    policy->validate(context);
+    return std::make_unique<PyDiTModel>(context);
   }
   auto factory = ModelRegistry::get_dit_model_factory(context.model_type());
   if (factory) {
