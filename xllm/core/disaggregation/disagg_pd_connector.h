@@ -57,7 +57,7 @@ class DisaggPDConnector final : public PDConnector, private KVConnector {
   Status send_first_generation(Request& request,
                                const InstanceInfo& prefill,
                                bool include_linear,
-                               bool requires_bootstrap_hidden) override;
+                               bool requires_eagle_draft_input) override;
   bool complete_receive(Request& request,
                         std::optional<PDPullSource>&& pull_source) override;
   void release_remote(Request& request) override;

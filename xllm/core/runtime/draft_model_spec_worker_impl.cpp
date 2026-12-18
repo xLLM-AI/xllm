@@ -642,6 +642,9 @@ void DraftModelSpecWorkerImpl::validate_decode_input(
            static_cast<size_t>(params.meta.num_sequences));
   CHECK_EQ(embedding.request_ids.size(), embedding.embedding_ids.size());
   CHECK_GE(input.token_ids_host.numel(), params.meta.num_sequences);
+  CHECK_GE(input.positions_host.size(/*dim=*/-1), params.meta.num_sequences);
+  CHECK_GE(params.attention.host.kv_seq_lens.size(),
+           embedding.embedding_ids.size());
 }
 
 void DraftModelSpecWorkerImpl::update_decode_step_input(
@@ -651,27 +654,36 @@ void DraftModelSpecWorkerImpl::update_decode_step_input(
   const int32_t num_sequences = input.input_params.meta.num_sequences;
   const Slice<int32_t> input_token_ids = tensor_slice(input.token_ids_host);
   const Slice<int32_t> input_positions = tensor_slice(input.positions_host);
+  const auto position_stride = input.positions_host.size(/*dim=*/-1);
+  const int64_t axes = input.positions_host.dim() == 2
+                           ? input.positions_host.size(/*dim=*/0)
+                           : 1;
   const auto host_options = torch::TensorOptions()
                                 .dtype(/*dtype=*/torch::kInt32)
                                 .device(/*device=*/torch::kCPU)
                                 .pinned_memory(/*pinned_memory=*/true);
   auto tokens = torch::empty({num_sequences}, host_options);
-  auto positions = torch::empty({num_sequences}, host_options);
+  auto positions = torch::empty({axes * num_sequences}, host_options);
+  if (axes > 1) {
+    positions = positions.view({axes, num_sequences});
+  }
   auto* token_data = tokens.mutable_data_ptr<int32_t>();
   auto* position_data = positions.mutable_data_ptr<int32_t>();
   auto& kv_seq_lens = input.input_params.attention.host.kv_seq_lens;
 
   for (int32_t seq_id = 0; seq_id < num_sequences; ++seq_id) {
-    int32_t token = input_token_ids[seq_id];
-    int32_t position = input_positions[seq_id];
-    if (enable_overlap && token < 0) {
-      const auto& state = last_states[seq_id];
-      token = std::max(state.token_id, /*b=*/0);
-      position += state.position_offset;
-      kv_seq_lens[seq_id] += state.position_offset;
+    const auto& state = last_states[seq_id];
+    const int32_t token = input_token_ids[seq_id];
+    const bool replace_placeholder = enable_overlap && token < 0;
+    const int32_t offset = replace_placeholder ? state.position_offset : 0;
+    token_data[seq_id] =
+        replace_placeholder ? std::max(state.token_id, /*b=*/0) : token;
+    for (int64_t axis = 0; axis < axes; ++axis) {
+      const int64_t index = axis * num_sequences + seq_id;
+      position_data[index] =
+          input_positions[axis * position_stride + seq_id] + offset;
     }
-    token_data[seq_id] = token;
-    position_data[seq_id] = position;
+    kv_seq_lens[seq_id] += offset;
   }
 
   kv_seq_lens.resize(num_sequences);

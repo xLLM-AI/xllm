@@ -21,6 +21,7 @@ cc_library(
     :common
     :config
     :sampler
+    :speculative
     :util
     glog::glog
     proto::xllm_proto

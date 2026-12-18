@@ -283,6 +283,7 @@ message DisaggGenerationsRequest {
   string reservation_id = 22;
   // Relative to the token index, computed from the image grid during Prefill.
   int32 mrope_position_delta = 23;
+  EagleDraftInput eagle_draft_input = 24;
 }
 
 message DisaggGenerationsRequests {

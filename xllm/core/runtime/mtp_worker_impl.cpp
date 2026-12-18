@@ -61,6 +61,21 @@ namespace xllm {
 namespace {
 constexpr int64_t kMaxBoundDecodeBlockTableWidth = (1 << 15) - 1;
 
+MtpTopkStatePtr select_sampled_topk(const MtpTopkStatePtr& state,
+                                    const torch::Tensor& indices) {
+  if (!state || !indices.defined() || indices.numel() == 0 ||
+      state->num_rows() == indices.numel()) {
+    return state;
+  }
+  if (indices.device().is_cpu()) {
+    CHECK_GT(state->num_rows(), indices.max().item<int64_t>())
+        << "MTP selected top-k index exceeds top-k rows.";
+  }
+  return state->index_select_rows(
+      indices.to(torch::dtype(/*dtype=*/torch::kLong).device(state->device()))
+          .contiguous());
+}
+
 // The pageable memcpy avoids launching an ATen copy team on every TP rank.
 void snapshot_host_tensor(torch::Tensor& tensor) {
   if (!tensor.defined()) {
@@ -316,7 +331,6 @@ void MTPWorkerImpl::finalize_forward(ForwardOutput& output,
 
 std::optional<ForwardOutput> MTPWorkerImpl::step_empty(
     const ForwardInput& input) {
-  drain_and_discard_first_draft();
   flush_pending_target_context();
 
   if (!input.input_params.meta.batch_forward_type.is_decode()) {
@@ -339,16 +353,21 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_empty(
   const int32_t num_speculative_tokens = options_.num_speculative_tokens();
   ForwardInputs forward_inputs;
   forward_inputs.draft_forward_inputs.resize(num_speculative_tokens);
-  {
+  const auto run_extend = [&] {
     auto draft_input =
         make_llm_draft_input(input, draft_impl_->uses_shared_static_kv_cache());
-    auto token_count_gather =
-        launch_draft_query_token_count_gather(/*num_tokens=*/0);
-    prepare_draft_extend_batch(draft_input, {}, std::move(token_count_gather));
-    this->run_draft_forward(draft_input,
-                            forward_inputs.draft_forward_inputs.front(),
-                            prepare_stream_.get())
+    prepare_draft_extend_batch(
+        draft_input,
+        {},
+        launch_draft_query_token_count_gather(/*num_tokens=*/0));
+    run_draft_forward(draft_input,
+                      forward_inputs.draft_forward_inputs.front(),
+                      prepare_stream_.get())
         .value();
+  };
+  const bool warmup = input.input_params.meta.is_graph_warmup;
+  if (warmup) {
+    run_extend();
   }
   if (num_speculative_tokens > 1) {
     auto draft_input =
@@ -370,6 +389,9 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_empty(
                                         forward_inputs.target_forward_input,
                                         prepare_stream_.get())
                     .value();
+  if (!warmup) {
+    run_extend();
+  }
   output.sample_output.clear_embeddings();
   finalize_forward(output, std::move(forward_inputs));
   return output;
@@ -397,12 +419,6 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
         << "MTP prefill requires one replacement per sampled row";
   }
   flush_pending_target_context();
-  if (!draft_prefix_contexts_.empty()) {
-    for (const int32_t embedding_id : embedding.embedding_ids) {
-      draft_prefix_contexts_.erase(embedding_id);
-    }
-  }
-
   ForwardInputs forward_inputs;
   forward_inputs.draft_forward_inputs.resize(/*count=*/1);
   auto output = run_target_prefill(input, forward_inputs.target_forward_input);
@@ -476,40 +492,51 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_prefill(
   }
 
   Timer draft_timer;
-  this->run_draft_forward(prefill_input,
-                          forward_inputs.draft_forward_inputs.front(),
-                          prepare_stream_.get())
-      .value();
+  auto& prepared = forward_inputs.draft_forward_inputs.front();
+  auto draft_output =
+      run_draft_forward(prefill_input, prepared, prepare_stream_.get()).value();
   COUNTER_ADD(speculative_execution_latency_seconds_draft,
               draft_timer.elapsed_seconds());
 
-  if (has_sampled_requests) {
+  if (has_sampled_requests && !input_params.meta.is_graph_warmup) {
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
-    torch::Tensor mrope_positions;
-    if (input.uses_mrope()) {
-      mrope_positions = input.host_positions().index_select(
-          /*dim=*/1,
-          to_cpu_contiguous(input.sampling_params.logits_indices(),
-                            /*dtype=*/torch::kInt64));
+    const auto role = options_.instance_role();
+    auto& sample = draft_output.sample_output;
+    CHECK_EQ(sample.next_tokens.numel(), embedding.embedding_ids.size());
+    maybe_broadcast_spec_tokens(sample.next_tokens,
+                                prepared.sampling_params.sampling_mode());
+    if (options_.enable_disagg_pd() && role.can_serve_prefill()) {
+      output.sample_output.eagle_draft_input_ = {
+          sample.next_tokens.to(/*dtype=*/torch::kInt), sample.embeddings};
     }
-    embedding_cache_->write_prefill_target_context(
-        embedding.embedding_ids,
-        embedding.request_ids,
-        sampled_token_ids,
-        output.sample_output.embeddings,
-        mrope_positions);
-  } else {
-    output.sample_output.clear_embeddings();
+    if (!options_.enable_disagg_pd() || role != InstanceRole::PREFILL) {
+      embedding_cache_->write_prefill_target_context(
+          embedding.embedding_ids, embedding.request_ids, sampled_token_ids);
+      cache_first_draft(prepared, std::move(draft_output));
+    }
   }
-
-  if (pending_draft_context_) {
-    output.retained_inputs.emplace_back(std::make_shared<PendingDraftContext>(
-        std::move(*pending_draft_context_)));
-    pending_draft_context_.reset();
-  }
+  output.sample_output.clear_embeddings();
   finalize_forward(output, std::move(forward_inputs));
-
   return finalize_step_output(std::move(output));
+}
+
+void MTPWorkerImpl::cache_first_draft(
+    const ForwardInput& prepared_input,
+    ForwardOutput&& output,
+    std::span<const size_t> failed_sequence_indices) {
+  const auto& embedding = prepared_input.input_params.embedding;
+  auto& sample = output.sample_output;
+  first_draft_cache_.write(
+      embedding,
+      {{std::move(sample.next_tokens), std::move(sample.embeddings)},
+       options_.num_speculative_tokens() > 1
+           ? select_sampled_topk(
+                 output.mtp_topk_state,
+                 prepared_input.sampling_params.logits_indices())
+           : nullptr,
+       options_.enable_probabilistic_draft() ? std::move(output.logits)
+                                             : torch::Tensor()},
+      failed_sequence_indices);
 }
 
 std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
@@ -525,41 +552,47 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
     CHECK_EQ(embedding.embedding_ids.size(), json_states.size())
         << "MTP JSON embedding ids must match grammar state rows";
   }
-  const auto& bootstrap_request_indices = embedding.mtp_bootstrap_row_idxes;
-  const bool has_bootstrap = embedding.mtp_bootstrap_embeddings.defined();
-  if (has_bootstrap) {
-    CHECK_EQ(embedding.mtp_bootstrap_embeddings.size(/*dim=*/0),
-             static_cast<int64_t>(bootstrap_request_indices.size()));
-    for (const int32_t request_index : bootstrap_request_indices) {
-      CHECK_LT(static_cast<size_t>(request_index),
-               embedding.embedding_ids.size())
-          << "invalid MTP bootstrap row index";
-    }
-  }
+  const bool warmup = raw_params.meta.is_graph_warmup;
   const int32_t num_speculative_tokens = options_.num_speculative_tokens();
   const auto graph_block_table_capacity =
       decode_graph_block_table_capacity(raw_input);
-  bool matching_device_target_context = false;
-  bool batch_context_ready = false;
-  const auto extend_mode = draft_extend_mode(raw_input);
-  if (extend_mode == DraftExtendMode::DEVICE) {
-    const auto& target_context = pending_target_context_;
-    matching_device_target_context =
-        target_context && target_context->positions_.defined() &&
-        target_context->failed_sequence_indices_.empty() &&
-        target_context->embedding_ids_ == embedding.embedding_ids &&
-        target_context->request_ids_ == embedding.request_ids;
-    batch_context_ready = device_target_context_ready_for_batch(raw_input);
+  flush_pending_target_context();
+  const auto states = embedding_cache_->read_decode_states(
+      embedding.embedding_ids, embedding.request_ids);
+  if (!warmup) {
+    const auto token_ids = tensor_slice(raw_input.token_ids_host);
+    const bool overlap = enable_schedule_overlap();
+    for (size_t i = 0; i < states.size(); ++i) {
+      const int32_t token = token_ids[i];
+      const int32_t cached = states[i].token_id;
+      CHECK(token < 0 ? overlap && cached >= 0 : cached < 0 || token == cached)
+          << "MTP decode target state mismatch, request_id="
+          << embedding.request_ids[i];
+    }
   }
-  const bool defer_host_decode_update =
-      matching_device_target_context && batch_context_ready;
+  const auto& target_sampling = raw_input.sampling_params;
+  const bool keep_draft_logits =
+      options_.enable_probabilistic_draft() &&
+      target_sampling.sampling_mode() != SamplingMode::GREEDY &&
+      !target_sampling.seeds().defined();
+  Timer draft_timer;
+  std::vector<ForwardOutput> draft_outputs;
+  draft_outputs.reserve(num_speculative_tokens);
+  MtpTopkStatePtr mtp_topk_state;
+  if (!warmup) {
+    c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+    auto proposal = first_draft_cache_.take(embedding, keep_draft_logits);
+    auto& draft = draft_outputs.emplace_back();
+    draft.sample_output.next_tokens = std::move(proposal.input_.token_ids_);
+    draft.sample_output.embeddings = std::move(proposal.input_.hidden_states_);
+    draft.logits = std::move(proposal.logits_);
+    mtp_topk_state = std::move(proposal.topk_);
+  }
   ForwardInput input = raw_input.clone();
-  if (defer_host_decode_update || !embedding.linear_state_ids.empty() ||
+  if (!embedding.linear_state_ids.empty() ||
       impl_->get_causal_lm()->is_hybrid_linear_attention() ||
       (context_.get_model_args().index_n_heads() > 0 &&
        ModelConfig::is_python_model_impl(context_.get_model_impl()))) {
-    snapshot_host_tensor(input.token_ids_host);
-    snapshot_host_tensor(input.positions_host);
     auto& host = input.input_params.attention.host;
     snapshot_host_tensor(host.shared_full_block_table);
     snapshot_host_tensor(host.shared_full_slot_mapping);
@@ -568,112 +601,32 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
       snapshot_host_tensor(table);
     }
   }
-  if (!defer_host_decode_update) {
-    drain_and_discard_first_draft();
-    flush_pending_target_context();
-    if (matching_device_target_context) {
-      device_context_ready_embedding_ids_ =
-          input.input_params.embedding.embedding_ids;
-      device_context_ready_request_ids_ =
-          input.input_params.embedding.request_ids;
-    } else if (!batch_context_ready) {
-      device_context_ready_embedding_ids_.clear();
-      device_context_ready_request_ids_.clear();
-    }
-  }
-  std::vector<ForwardOutput> draft_outputs;
+  input.input_params.embedding.eagle_draft_input_ = {};
+  input.input_params.embedding.eagle_draft_input_indices_.clear();
   ForwardInput current_draft_input;
   ForwardInput target_decode_input;
   ForwardInputs forward_inputs;
   forward_inputs.draft_forward_inputs.resize(num_speculative_tokens);
-  Timer draft_timer;
-
-  if (has_bootstrap) {
-    const Slice<int32_t> token_ids = tensor_slice(input.token_ids_host);
-    const auto& positions = input.host_positions();
-    const bool use_mrope = input.uses_mrope();
-    const torch::Tensor bootstrap_embeddings =
-        safe_to(embedding.mtp_bootstrap_embeddings,
-                torch::dtype(dtype_).device(device_));
-    for (size_t i = 0; i < bootstrap_request_indices.size(); ++i) {
-      const int32_t request_index = bootstrap_request_indices[i];
-      embedding_cache_->write_mtp_bootstrap_context(
-          embedding.embedding_ids[request_index],
-          embedding.request_ids[request_index],
-          token_ids[request_index],
-          bootstrap_embeddings.select(/*dim=*/0, i),
-          use_mrope ? positions.select(/*dim=*/1, request_index)
-                    : torch::Tensor());
-    }
+  update_decode_step_input(input, states);
+  correct_target_decode_positions(input);
+  if (warmup) {
+    prepare_stream_->wait_stream(*compute_stream_);
+    current_draft_input = prepare_draft_extend_inputs(input);
   }
 
-  const auto resolve_host_decode_input = [&]() {
-    if (defer_host_decode_update) {
-      flush_pending_target_context();
-      input.token_ids_host.fill_(/*value=*/-1);
-    }
-    auto states = embedding_cache_->read_decode_states(embedding.embedding_ids,
-                                                       embedding.request_ids);
-    if (defer_host_decode_update || !raw_params.meta.is_graph_warmup) {
-      const auto token_ids = defer_host_decode_update
-                                 ? Slice<int32_t>()
-                                 : tensor_slice(input.token_ids_host);
-      const bool allow_placeholder = enable_schedule_overlap();
-      for (size_t i = 0; i < states.size(); ++i) {
-        const auto& state = states[i];
-        CHECK(!state.accepted_token_ids_.empty())
-            << "MTP decode missing target state, request_id="
-            << embedding.request_ids[i];
-        if (!defer_host_decode_update) {
-          const int32_t token_id = token_ids[i];
-          CHECK(token_id == state.token_id ||
-                (token_id < 0 && allow_placeholder))
-              << "MTP decode target state token mismatch, request_id="
-              << embedding.request_ids[i] << ", input=" << token_id
-              << ", target=" << state.token_id;
-        }
-      }
-    }
-    update_decode_step_input(input, states);
-    correct_target_decode_positions(input);
-    return states;
-  };
-
-  if (!pending_draft_context_) {
-    const auto last_states = defer_host_decode_update
-                                 ? std::vector<EmbeddingCache::DecodeState>{}
-                                 : resolve_host_decode_input();
-    if (extend_mode == DraftExtendMode::VERIFIER_PREFIX) {
-      current_draft_input = prepare_draft_prefix(input, last_states);
-    } else {
-      prepare_stream_->wait_stream(*compute_stream_);
-      current_draft_input = prepare_draft_extend_inputs(input, last_states);
-      if (defer_host_decode_update) {
-        c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
-        prepare_draft_from_pending_target(current_draft_input);
-      }
-    }
-  }
-
-  draft_outputs.reserve(num_speculative_tokens);
   const bool reuse_mtp_topk_state = layer::is_mtp_dsa_topk_reuse_enabled(
       draft_impl_->context_.get_model_args());
-  MtpTopkStatePtr mtp_topk_state;
   for (int32_t draft_idx = 0; draft_idx < num_speculative_tokens; ++draft_idx) {
     const bool is_final_draft = draft_idx == num_speculative_tokens - 1;
 #if defined(USE_NPU)
     const auto& host_attention = input.input_params.attention.host;
     if (is_final_draft && graph_block_table_capacity && num_sequences == 1 &&
         host_attention.block_tables.defined() &&
-        embedding.linear_state_ids.size() == 1 &&
-        host_attention.kv_seq_lens.size() == 1) {
+        embedding.linear_state_ids.size() == 1) {
       if (auto* llm_target = dynamic_cast<LLMWorkerImpl*>(impl_.get())) {
-        const auto accepted_prefix_lengths =
-            embedding_cache_->read_accepted_prefix_lengths(
-                embedding.embedding_ids, embedding.request_ids);
         const DecodeGraphTaskSignal signal{
             .linear_state_id = embedding.linear_state_ids.front(),
-            .num_accepted_tokens = accepted_prefix_lengths.front(),
+            .num_accepted_tokens = states.front().position_offset + 1,
             .max_kv_seq_len = int64_t{host_attention.kv_seq_lens.front()} +
                               num_speculative_tokens,
         };
@@ -681,68 +634,42 @@ std::optional<ForwardOutput> MTPWorkerImpl::step_decode(
       }
     }
 #endif
-    if (reuse_mtp_topk_state) {
-      current_draft_input.input_params.mtp_topk_state = mtp_topk_state;
-    }
-    if (pending_draft_context_) {
-      auto& pending = *pending_draft_context_;
-      forward_inputs.draft_forward_inputs.front() =
-          std::move(pending.prepared_input);
-      draft_outputs.emplace_back(std::move(pending.output));
-      pending_draft_context_.reset();
-    } else {
+    const bool cached = draft_idx == 0 && !warmup;
+    if (!cached) {
+      if (reuse_mtp_topk_state) {
+        current_draft_input.input_params.mtp_topk_state = mtp_topk_state;
+      }
       draft_outputs.emplace_back(
           run_draft_forward(current_draft_input,
                             forward_inputs.draft_forward_inputs[draft_idx])
               .value());
     }
-
-    ForwardOutput& draft_output = draft_outputs.back();
-    SampleOutput& draft_sample = draft_output.sample_output;
+    auto& draft_output = draft_outputs.back();
+    auto& draft_sample = draft_output.sample_output;
     CHECK_EQ(draft_sample.next_tokens.numel(), num_sequences)
         << "draft token count must match num_sequences";
 
-    if (defer_host_decode_update && draft_idx == 0) {
-      // Wait for host state after draft 0 is queued to keep the wait off the
-      // NPU critical path.
-      resolve_host_decode_input();
-    }
-
     if (is_final_draft) {
       target_decode_input =
-          prepare_decode_inputs(input, graph_block_table_capacity);
+          prepare_decode_inputs(input, states, graph_block_table_capacity);
     } else {
       current_draft_input = prepare_draft_inputs(input, draft_idx);
     }
 
-    const SamplingParameters& draft_sampling_params =
-        forward_inputs.draft_forward_inputs[draft_idx].sampling_params;
     c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
-    if (reuse_mtp_topk_state && !is_final_draft) {
-      const auto& state = draft_output.mtp_topk_state;
-      const int64_t num_seqs =
-          state == nullptr ? 0 : draft_sampling_params.num_sample_seqs();
-      if (num_seqs != 0 && state->num_rows() != num_seqs) {
-        const auto& selected_indices = draft_sampling_params.logits_indices();
-        if (selected_indices.device().is_cpu()) {
-          CHECK_GT(state->num_rows(), selected_indices.max().item<int64_t>())
-              << "MTP selected top-k index exceeds top-k rows.";
-        }
-        const auto index = selected_indices
-                               .to(torch::dtype(/*dtype=*/torch::kLong)
-                                       .device(state->device()))
-                               .contiguous();
-        mtp_topk_state = state->index_select_rows(index);
-      } else {
-        mtp_topk_state = state;
+    if (!cached) {
+      const auto& sampling =
+          forward_inputs.draft_forward_inputs[draft_idx].sampling_params;
+      if (reuse_mtp_topk_state && !is_final_draft) {
+        mtp_topk_state = select_sampled_topk(draft_output.mtp_topk_state,
+                                             sampling.logits_indices());
       }
+      if (!keep_draft_logits) {
+        draft_output.logits.reset();
+      }
+      maybe_broadcast_spec_tokens(draft_sample.next_tokens,
+                                  sampling.sampling_mode());
     }
-    if (draft_sampling_params.sampling_mode() == SamplingMode::GREEDY ||
-        input.sampling_params.seeds().defined()) {
-      draft_output.logits.reset();
-    }
-    maybe_broadcast_spec_tokens(draft_sample.next_tokens,
-                                draft_sampling_params.sampling_mode());
     this->draft_vocab_.draft_id_to_target_id(draft_sample.next_tokens,
                                              &draft_output.logits);
     draft_sample.next_tokens = draft_sample.next_tokens.flatten();
@@ -834,20 +761,15 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
 
   const auto& params = input.input_params;
   const int32_t batch_size = params.meta.num_sequences;
-  const auto extend_mode = draft_extend_mode(input);
+  const bool extend = !params.meta.is_graph_warmup;
+  const auto extend_mode =
+      extend ? draft_extend_mode(input) : DraftExtendMode::HOST;
   const bool use_verifier_prefix =
       extend_mode == DraftExtendMode::VERIFIER_PREFIX;
   const bool retain_device_context = extend_mode != DraftExtendMode::HOST;
   std::optional<ForwardInput> next_first_draft_input;
-  if (extend_mode == DraftExtendMode::DEVICE && !has_json &&
-      device_target_context_ready_for_batch(input)) {
-    const Slice<int32_t> kv_lengths(params.attention.host.kv_seq_lens,
-                                    batch_size);
-    const auto max_position =
-        draft_impl_->context_.get_model_args().max_position_embeddings();
-    if (std::ranges::max(kv_lengths) <= max_position - num_val_tokens) {
-      next_first_draft_input.emplace(prepare_draft_extend_inputs(input, {}));
-    }
+  if (extend_mode == DraftExtendMode::DEVICE) {
+    next_first_draft_input.emplace(prepare_draft_extend_inputs(input));
   }
 
   const bool has_min_token_positions =
@@ -922,30 +844,6 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
           (use_verifier_prefix ? num_val_tokens - 1 : num_val_tokens);
     }
 
-    if (use_verifier_prefix) {
-      const auto& embedding = target_decode_input.input_params.embedding;
-
-      // The verifier output pool can reuse token and hidden-state storage.
-      const auto& verified_tokens = val_output.next_tokens;
-      const auto tokens = verified_tokens.scalar_type() == torch::kInt
-                              ? verified_tokens.clone()
-                              : verified_tokens.to(/*dtype=*/torch::kInt,
-                                                   /*non_blocking=*/true);
-      const auto hidden = target_hidden_states.clone();
-      for (int64_t row = 0; row < batch_size; ++row) {
-        draft_prefix_contexts_.insert_or_assign(
-            embedding.embedding_ids[row],
-            DraftPrefixContext{
-                .request_id = embedding.request_ids[row],
-                .tokens = tokens.select(/*dim=*/0, row),
-                .hidden = hidden.select(/*dim=*/0, row),
-                .base_position = base_positions.select(/*dim=*/0, row),
-                .base_kv_seq_len = base_kv_seq_lens.select(/*dim=*/0, row),
-                .host_kv_upper_bound = params.attention.host.kv_seq_lens[row],
-            });
-      }
-    }
-
     accepted_tokens_host.copy_(val_output.next_tokens,
                                /*non_blocking=*/true);
     target_context_ready_event = compute_stream_->record_event_or_sync();
@@ -997,52 +895,77 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
           << "MTP JSON errors must reference sampled rows in the current batch";
     }
   }
-  auto& embedding = target_decode_input.input_params.embedding;
-  if (use_verifier_prefix) {
-    for (const size_t row : failed_sequence_indices) {
-      draft_prefix_contexts_.erase(embedding.embedding_ids[row]);
-    }
-  } else if (!draft_prefix_contexts_.empty()) {
-    for (int32_t id : embedding.embedding_ids) {
-      draft_prefix_contexts_.erase(id);
-    }
+  const auto& embedding = params.embedding;
+  const bool overlap = enable_schedule_overlap();
+  if (overlap) {
+    target_output.next_tokens_host = accepted_tokens_host;
   }
-  if (enable_schedule_overlap()) {
-    const auto& pending = pending_target_context_.emplace(PendingTargetContext{
-        .embedding_ids_ = std::move(embedding.embedding_ids),
-        .request_ids_ = std::move(embedding.request_ids),
-        .tokens_ = val_output.next_tokens,
-        .hidden_ = target_hidden_states,
-        .positions_ = std::move(base_positions),
-        .kv_seq_lens_ = std::move(base_kv_seq_lens),
-        .accepted_tokens_host_ = std::move(accepted_tokens_host),
-        .failed_sequence_indices_ = std::move(failed_sequence_indices),
+  torch::Tensor host_prefix;
+  if (overlap && retain_device_context) {
+    auto& ids = target_decode_input.input_params.embedding;
+    pending_target_context_.emplace(PendingTargetContext{
+        .embedding_ids_ = std::move(ids.embedding_ids),
+        .request_ids_ = std::move(ids.request_ids),
+        .accepted_tokens_host_ = accepted_tokens_host,
+        .failed_sequence_indices_ = failed_sequence_indices,
         .ready_event_ = target_context_ready_event,
     });
-    target_output.next_tokens_host = pending.accepted_tokens_host_;
-    if (next_first_draft_input) {
+  } else {
+    CHECK(!target_context_ready_event ||
+          target_context_ready_event->synchronize())
+        << "failed to wait for pending MTP target context";
+    target_context_ready_event.reset();
+    host_prefix =
+        to_cpu_contiguous(accepted_tokens_host, /*dtype=*/torch::kInt64);
+    embedding_cache_->write_target_context(embedding.embedding_ids,
+                                           embedding.request_ids,
+                                           host_prefix,
+                                           failed_sequence_indices);
+  }
+
+  if (extend) {
+    Timer draft_timer;
+    ForwardInput extend_input;
+    if (use_verifier_prefix) {
+      extend_input = prepare_draft_prefix(input,
+                                          val_output.next_tokens,
+                                          target_hidden_states,
+                                          base_positions,
+                                          base_kv_seq_lens);
+    } else if (next_first_draft_input) {
       c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
-      prepare_draft_from_pending_target(*next_first_draft_input);
-      auto& pending_draft = pending_draft_context_.emplace();
-      pending_draft.output = run_draft_forward(*next_first_draft_input,
-                                               pending_draft.prepared_input)
-                                 .value();
+      extend_input = std::move(*next_first_draft_input);
+      prepare_draft_from_verifier(extend_input,
+                                  val_output.next_tokens,
+                                  target_hidden_states,
+                                  base_positions,
+                                  base_kv_seq_lens);
+    } else {
+      prepare_stream_->wait_stream(*compute_stream_);
+      extend_input =
+          prepare_draft_extend_inputs(input, host_prefix, target_hidden_states);
     }
+    auto& prepared = forward_inputs.draft_forward_inputs.front();
+    auto draft = run_draft_forward(extend_input, prepared).value();
+    c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+    CHECK_EQ(draft.sample_output.next_tokens.numel(), batch_size);
+    maybe_broadcast_spec_tokens(draft.sample_output.next_tokens,
+                                prepared.sampling_params.sampling_mode());
+    cache_first_draft(prepared, std::move(draft), failed_sequence_indices);
+    COUNTER_ADD(speculative_execution_latency_seconds_draft,
+                draft_timer.elapsed_seconds());
+  }
+
+  if (overlap) {
+    target_output.inputs_consumed_event_ =
+        compute_stream_->record_event_or_sync();
     target_output.ready_event = std::move(target_context_ready_event);
     target_output.retained_inputs.emplace_back(
         std::make_shared<ForwardInputs>(std::move(forward_inputs)));
   } else {
-    CHECK(target_context_ready_event == nullptr ||
-          target_context_ready_event->synchronize())
-        << "failed to wait for pending MTP target context";
-    embedding_cache_->write_target_context(embedding.embedding_ids,
-                                           embedding.request_ids,
-                                           accepted_tokens_host,
-                                           target_hidden_states,
-                                           failed_sequence_indices);
+    finalize_forward(target_output, std::move(forward_inputs));
     val_output.next_tokens = std::move(accepted_tokens_host);
   }
-
   return finalize_step_output(std::move(target_output),
                               std::move(val_output),
                               input.json_object_states);
@@ -1102,21 +1025,12 @@ torch::Tensor MTPWorkerImpl::acquire_accepted_tokens_host_buffer(
 MTPWorkerImpl::DraftExtendMode MTPWorkerImpl::draft_extend_mode(
     const ForwardInput& input) const {
   const auto& params = input.input_params;
-  if (!params.multi_block_tables.empty() ||
+  if (!params.multi_block_tables.empty() || input.host_positions().dim() != 1 ||
       (draft_extend_mode_ == DraftExtendMode::DEVICE &&
-       (input.host_positions().dim() != 1 ||
-        !params.attention.device.block_tables.defined()))) {
+       !params.attention.device.block_tables.defined())) {
     return DraftExtendMode::HOST;
   }
   return draft_extend_mode_;
-}
-
-bool MTPWorkerImpl::device_target_context_ready_for_batch(
-    const ForwardInput& input) const {
-  return device_context_ready_embedding_ids_ ==
-             input.input_params.embedding.embedding_ids &&
-         device_context_ready_request_ids_ ==
-             input.input_params.embedding.request_ids;
 }
 
 void MTPWorkerImpl::flush_pending_target_context() {
@@ -1130,119 +1044,32 @@ void MTPWorkerImpl::flush_pending_target_context() {
   embedding_cache_->write_target_context(pending.embedding_ids_,
                                          pending.request_ids_,
                                          pending.accepted_tokens_host_,
-                                         pending.hidden_,
                                          pending.failed_sequence_indices_);
 }
 
 ForwardInput MTPWorkerImpl::prepare_draft_prefix(
     const ForwardInput& input,
-    const std::vector<EmbeddingCache::DecodeState>& bootstrap_states) {
+    const torch::Tensor& tokens,
+    const torch::Tensor& hidden,
+    const torch::Tensor& verifier_positions,
+    const torch::Tensor& verifier_kv_seq_lens) {
   c10::StreamGuard prepare_guard = prepare_stream_->set_stream_guard();
-  const DecodeBatchContext batch_context = make_decode_batch_context(input);
-  const auto& embedding = input.input_params.embedding;
-  const int32_t batch_size = batch_context.num_requests;
+  const int32_t batch_size = input.input_params.meta.num_sequences;
   const int32_t width = options_.num_speculative_tokens() + 1;
   const int32_t block_size = logical_block_size();
-  std::vector<torch::Tensor> tokens(batch_size), hidden(batch_size),
-      positions(batch_size), kv_lengths(batch_size);
   ForwardInput draft_input =
       make_llm_draft_input(input, draft_impl_->uses_shared_static_kv_cache());
   prepare_draft_sampling(options_.enable_probabilistic_draft(),
                          draft_input.sampling_params);
-  draft_input.runtime.metadata_ready_event.reset();
-  {
-    auto& params = draft_input.input_params;
-    params.mtp_topk_state.reset();
-    const int64_t kv_capacity = std::min<int64_t>(
-        static_cast<int64_t>(batch_context.block_table_stride) * block_size,
-        std::numeric_limits<int32_t>::max());
-    DecodeBuildBuffers buffers;
-    const int32_t token_count = batch_size * width;
-    prepare_decode_buffers(buffers,
-                           batch_context,
-                           static_cast<size_t>(token_count),
-                           /*emit_block_tables=*/false);
-    buffers.out_q_cu_seq_lens_.reserve(batch_size + 1);
-    buffers.out_kv_seq_lens.reserve(batch_size);
-    for (int32_t seq_id = 0; seq_id < batch_size; ++seq_id) {
-      const int64_t raw_kv_seq_len = batch_context.kv_seq_lens[seq_id];
-      CHECK_GT(raw_kv_seq_len, 0);
-      int64_t cached_upper = 0;
-      const auto found =
-          draft_prefix_contexts_.find(embedding.embedding_ids[seq_id]);
-      if (found != draft_prefix_contexts_.end() &&
-          found->second.request_id == embedding.request_ids[seq_id]) {
-        const auto& prefix = found->second;
-        cached_upper = prefix.host_kv_upper_bound;
-        tokens[seq_id] = prefix.tokens;
-        hidden[seq_id] = prefix.hidden;
-        positions[seq_id] = prefix.base_position;
-        kv_lengths[seq_id] = prefix.base_kv_seq_len;
-      } else {
-        CHECK(input.input_params.meta.is_graph_warmup ||
-              batch_context.positions[seq_id] > 0)
-            << "Draft prefix bootstrap requires the preceding target position";
-      }
-      const int64_t host_upper =
-          std::max(raw_kv_seq_len + width - 1, cached_upper);
-      CHECK_LE(host_upper, kv_capacity)
-          << "Verifier-conditioned draft prefix exceeds the reserved KV "
-             "capacity";
-      buffers.out_kv_seq_lens.emplace_back(host_upper);
-      for (int32_t row = 0; row < width; ++row) {
-        DecodeTokenInput token_input;
-        token_input.req_id = seq_id;
-        token_input.position_offset = row;
-        append_decode_token(batch_context, token_input, block_size, buffers);
-      }
-      buffers.out_q_cu_seq_lens_.emplace_back(buffers.out_positions.size());
-    }
-    build_decode_input(draft_input, buffers);
-    scale_parallel_token_counts(params.parallel, width);
-    draft_input.runtime.metadata_ready_event =
-        prepare_stream_->record_event_or_sync();
-  }
-
+  auto& params = draft_input.input_params;
+  params.mtp_topk_state.reset();
+  params.attn_metadata.reset();
+  auto buffers = expand_decode_inputs(input, width, block_size);
+  build_decode_input(draft_input, buffers);
+  scale_parallel_token_counts(params.parallel, width);
+  compute_stream_->wait_stream(*prepare_stream_);
   c10::StreamGuard compute_guard = compute_stream_->set_stream_guard();
-  CHECK(compute_stream_->wait_event(draft_input.runtime.metadata_ready_event))
-      << "failed to wait speculative metadata ready event";
-  draft_input.runtime.metadata_ready_event.reset();
-  const auto token_options =
-      input.token_ids.options().dtype(/*dtype=*/torch::kInt);
-  for (int32_t row = 0; row < batch_size; ++row) {
-    if (tokens[row].defined()) {
-      continue;
-    }
-    const auto& state = bootstrap_states[row];
-    const int32_t accepted_len = state.accepted_token_ids_.size();
-    const int32_t prefix_len = std::max(accepted_len, /*b=*/1);
-    auto row_tokens = torch::full({width}, -1, token_options);
-    auto row_hidden = torch::zeros({width, embedding_placeholder_.numel()},
-                                   embedding_placeholder_.options());
-    if (accepted_len > 0) {
-      row_tokens.narrow(/*dim=*/0, /*start=*/0, accepted_len)
-          .copy_(make_pinned_cpu_tensor(state.accepted_token_ids_),
-                 /*non_blocking=*/true);
-      row_hidden.narrow(/*dim=*/0, /*start=*/0, accepted_len)
-          .copy_(state.accepted_embeddings_, /*non_blocking=*/true);
-    } else {
-      row_tokens.select(/*dim=*/0, /*index=*/0)
-          .fill_(std::max(batch_context.token_ids[row], /*b=*/0));
-    }
-    tokens[row] = std::move(row_tokens);
-    hidden[row] = std::move(row_hidden);
-    positions[row] = torch::full(
-        {},
-        std::max(batch_context.positions[row] - prefix_len, /*b=*/0),
-        input.positions.options());
-    kv_lengths[row] = torch::full(
-        {},
-        std::max(batch_context.kv_seq_lens[row] - prefix_len, /*b=*/1),
-        input.positions.options());
-  }
-  const torch::Tensor verifier_tokens = torch::stack(tokens);
-  const torch::Tensor verifier_positions = torch::stack(positions);
-  const torch::Tensor verifier_kv_seq_lens = torch::stack(kv_lengths);
+  const auto verifier_tokens = tokens.to(/*dtype=*/torch::kInt);
   auto& attention = draft_input.input_params.attention.device;
   auto& extend_mask = draft_input.input_params.expert.eplb_decode_token_mask;
   torch::Tensor valid;
@@ -1252,19 +1079,8 @@ ForwardInput MTPWorkerImpl::prepare_draft_prefix(
         (extend_mask.reshape({batch_size, 1}) * valid.to(extend_mask.options()))
             .flatten();
   }
-  const auto& first = hidden.front();
-  bool contiguous = first.is_contiguous();
-  for (int32_t request_idx = 1; contiguous && request_idx < batch_size;
-       ++request_idx) {
-    contiguous = hidden[request_idx].is_alias_of(first) &&
-                 hidden[request_idx].storage_offset() ==
-                     first.storage_offset() + request_idx * first.numel();
-  }
-  draft_input.input_params.embedding.input_embedding =
-      contiguous ? first.as_strided({batch_size * first.size(/*dim=*/0),
-                                     first.size(/*dim=*/1)},
-                                    first.strides())
-                 : torch::stack(hidden).flatten(/*start_dim=*/0, /*end_dim=*/1);
+  params.embedding.input_embedding =
+      hidden.flatten(/*start_dim=*/0, /*end_dim=*/1);
 
 #if defined(USE_NPU)
   auto prepared = kernel::npu::try_mtp_prepare_draft_prefix(
@@ -1314,10 +1130,13 @@ ForwardInput MTPWorkerImpl::prepare_draft_prefix(
   return draft_input;
 }
 
-void MTPWorkerImpl::prepare_draft_from_pending_target(
-    ForwardInput& draft_input) {
-  const auto& verifier = *pending_target_context_;
-  const int64_t width = verifier.tokens_.size(/*dim=*/1);
+void MTPWorkerImpl::prepare_draft_from_verifier(
+    ForwardInput& draft_input,
+    const torch::Tensor& tokens,
+    const torch::Tensor& hidden_states,
+    const torch::Tensor& positions_base,
+    const torch::Tensor& kv_base) {
+  const int64_t width = tokens.size(/*dim=*/1);
   const int32_t block_size = logical_block_size();
   auto& attention = draft_input.input_params.attention.device;
   CHECK(compute_stream_->wait_event(draft_input.runtime.metadata_ready_event))
@@ -1327,18 +1146,18 @@ void MTPWorkerImpl::prepare_draft_from_pending_target(
 #if defined(USE_NPU)
   {
     auto output = kernel::npu::try_mtp_prepare_next_draft(
-        verifier.tokens_,
-        verifier.hidden_,
+        tokens,
+        hidden_states,
         embedding_placeholder_,
-        verifier.positions_,
-        verifier.kv_seq_lens_,
+        positions_base,
+        kv_base,
         attention.block_tables,
         block_size,
         attention.shared_full_block_table);
     if (output.has_value()) {
       auto& mask = draft_input.input_params.expert.eplb_decode_token_mask;
       if (mask.defined()) {
-        mask *= verifier.tokens_.ge(/*other=*/0)
+        mask *= tokens.ge(/*other=*/0)
                     .flip(/*dims=*/{1})
                     .flatten()
                     .to(mask.options());
@@ -1351,30 +1170,30 @@ void MTPWorkerImpl::prepare_draft_from_pending_target(
   }
 #endif
 
-  const auto accepted_lengths = verifier.tokens_.ge(/*other=*/0).sum(/*dim=*/1);
+  const auto accepted_lengths = tokens.ge(/*other=*/0).sum(/*dim=*/1);
   const auto query_offsets = torch::arange(width, accepted_lengths.options());
   const auto indices =
       query_offsets - (width - accepted_lengths.unsqueeze(/*dim=*/1));
   const auto padding = indices.lt(/*other=*/0);
   const auto draft_indices = indices.clamp_min(/*min=*/0);
-  const auto position_bases = verifier.positions_.unsqueeze(/*dim=*/1);
-  const auto kv_bases = verifier.kv_seq_lens_.unsqueeze(/*dim=*/1);
+  const auto position_bases = positions_base.unsqueeze(/*dim=*/1);
+  const auto kv_bases = kv_base.unsqueeze(/*dim=*/1);
   const auto positions = position_bases + draft_indices + 1;
   const auto cache_positions =
       (kv_bases + draft_indices).masked_fill_(padding, /*value=*/-1);
   set_decode_cache_slots(attention, cache_positions, block_size);
-  draft_input.token_ids = verifier.tokens_.gather(/*dim=*/1, draft_indices)
+  draft_input.token_ids = tokens.gather(/*dim=*/1, draft_indices)
                               .masked_fill_(padding, /*value=*/0)
                               .flatten()
                               .to(draft_input.token_ids.options());
   draft_input.positions =
       positions.flatten().to(draft_input.positions.options());
-  attention.kv_seq_lens = (verifier.kv_seq_lens_ + accepted_lengths)
-                              .to(attention.kv_seq_lens.options());
-  const auto hidden = verifier.hidden_.gather(
+  attention.kv_seq_lens =
+      (kv_base + accepted_lengths).to(attention.kv_seq_lens.options());
+  const auto hidden = hidden_states.gather(
       /*dim=*/1,
       draft_indices.unsqueeze(/*dim=*/2).expand(
-          {-1, -1, verifier.hidden_.size(/*dim=*/2)}));
+          {-1, -1, hidden_states.size(/*dim=*/2)}));
   draft_input.input_params.embedding.input_embedding =
       torch::where(padding.unsqueeze(/*dim=*/2), embedding_placeholder_, hidden)
           .flatten(/*start_dim=*/0, /*end_dim=*/1);
@@ -1384,19 +1203,9 @@ void MTPWorkerImpl::prepare_draft_from_pending_target(
   }
 }
 
-void MTPWorkerImpl::drain_and_discard_first_draft() {
-  if (!pending_draft_context_) {
-    return;
-  }
-
-  // A stale draft still owns buffers referenced by the queued forward.
-  const int32_t ret = compute_stream_->synchronize();
-  CHECK_EQ(ret, 0) << "failed to drain stale MTP draft prelaunch";
-  pending_draft_context_.reset();
-}
-
 ForwardInput MTPWorkerImpl::prepare_decode_inputs(
     const ForwardInput& input,
+    std::span<const EmbeddingCache::DecodeState> states,
     std::optional<int64_t> graph_block_table_capacity) {
   c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
   ForwardInput target_decode_input = input.clone();
@@ -1444,8 +1253,10 @@ ForwardInput MTPWorkerImpl::prepare_decode_inputs(
       impl_->get_causal_lm()->is_hybrid_linear_attention() ||
       impl_->has_request_state_cache();
   if (uses_recurrent_state) {
-    accepted_prefix_lengths = embedding_cache_->read_accepted_prefix_lengths(
-        embedding.embedding_ids, embedding.request_ids);
+    accepted_prefix_lengths.reserve(states.size());
+    for (const auto& state : states) {
+      accepted_prefix_lengths.emplace_back(state.position_offset + 1);
+    }
     input_params.num_accepted_tokens_host.assign(
         accepted_prefix_lengths.begin(), accepted_prefix_lengths.end());
     if (!graph_block_table_capacity) {
@@ -1507,7 +1318,8 @@ ForwardInput MTPWorkerImpl::prepare_decode_inputs(
         {&buf.out_token_ids,
          &target_decode_input.token_ids_host,
          &target_decode_input.token_ids},
-        {&buf.out_positions,
+        {buf.out_mrope_positions_.empty() ? &buf.out_positions
+                                          : &buf.out_mrope_positions_,
          &target_decode_input.positions_host,
          &target_decode_input.positions},
         {&accepted_prefix_lengths, nullptr, &input_params.num_accepted_tokens}};
@@ -1528,6 +1340,12 @@ ForwardInput MTPWorkerImpl::prepare_decode_inputs(
             packed_inputs,
             /*reuse_policy=*/AttentionBufferReusePolicy::FIXED_CAPACITY);
       }
+    }
+    if (!buf.out_mrope_positions_.empty()) {
+      target_decode_input.positions_host =
+          target_decode_input.positions_host.view({3, total_num_val_tokens});
+      target_decode_input.positions =
+          target_decode_input.positions.view({3, total_num_val_tokens});
     }
     decode_graph_attention_host_buffer_ = attention.attention_host_buffer;
     decode_graph_attention_device_buffer_ = attention.attention_device_buffer;
@@ -1649,20 +1467,26 @@ void MTPWorkerImpl::prepare_draft_extend_batch(
 
 ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
     const ForwardInput& base_input,
-    const std::vector<EmbeddingCache::DecodeState>& last_states) {
+    const torch::Tensor& accepted_tokens,
+    const torch::Tensor& target_hidden) {
   const bool enable_graph = draft_impl_->options().enable_graph();
   const int32_t verify_len = options_.num_speculative_tokens() + 1;
-  const bool use_placeholder = last_states.empty();
-  const int32_t placeholder_offset =
-      use_placeholder && !pending_target_context_ ? verify_len : 0;
   const auto batch_ctx = make_decode_batch_context(base_input);
-  int32_t num_tokens = 0;
-  if (enable_graph) {
-    num_tokens = batch_ctx.num_requests * verify_len;
-  } else {
-    for (const auto& state : last_states) {
-      num_tokens +=
-          std::max<int32_t>(state.accepted_token_ids_.size(), /*b=*/1);
+  const auto& params = base_input.input_params;
+  const bool use_placeholder =
+      !accepted_tokens.defined() && !params.meta.is_graph_warmup;
+  const int32_t placeholder_offset = use_placeholder ? verify_len - 1 : 0;
+  std::vector<EmbeddingCache::DecodeState> states;
+  const int64_t* tokens = nullptr;
+  if (accepted_tokens.defined()) {
+    tokens = accepted_tokens.const_data_ptr<int64_t>();
+    states = embedding_cache_->read_decode_states(
+        params.embedding.embedding_ids, params.embedding.request_ids);
+  }
+  int32_t num_tokens = batch_ctx.num_requests * (enable_graph ? verify_len : 1);
+  if (!enable_graph) {
+    for (const auto& state : states) {
+      num_tokens += state.position_offset;
     }
   }
   c10::StreamGuard stream_guard = prepare_stream_->set_stream_guard();
@@ -1678,13 +1502,6 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
                          batch_ctx,
                          num_tokens,
                          /*emit_block_tables=*/true);
-  auto& rotary = buffers.out_mrope_positions_;
-  if (batch_ctx.num_rope_axes == 3 ||
-      std::ranges::any_of(last_states, [](const auto& state) {
-        return state.prefill_mrope_position_.defined();
-      })) {
-    rotary.resize(3 * static_cast<size_t>(num_tokens));
-  }
   std::vector<torch::Tensor> expanded_embeddings;
   auto& mask = input_params.expert.eplb_decode_token_mask;
   const bool mask_padding = enable_graph && mask.defined();
@@ -1697,18 +1514,20 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
   }
   const int32_t placeholder_slot = Platform::is_mlu() ? kPadSlotId : 0;
   for (int32_t seq_id = 0; seq_id < batch_ctx.num_requests; ++seq_id) {
-    const auto* state = use_placeholder ? nullptr : &last_states[seq_id];
-    const int32_t accepted_len = state ? state->accepted_token_ids_.size() : 0;
+    const int32_t accepted_len = tokens && states[seq_id].token_id >= 0
+                                     ? states[seq_id].position_offset + 1
+                                     : 0;
     const int32_t query_len =
         enable_graph ? verify_len : std::max(accepted_len, /*b=*/1);
     const int32_t leading_padding = query_len - accepted_len;
-    if (state != nullptr) {
+    if (!use_placeholder) {
       if (leading_padding != 0) {
         expanded_embeddings.emplace_back(
             embedding_placeholder_.expand({leading_padding, -1}));
       }
       if (accepted_len != 0) {
-        expanded_embeddings.emplace_back(state->accepted_embeddings_);
+        expanded_embeddings.emplace_back(
+            target_hidden[seq_id].narrow(/*dim=*/0, /*start=*/0, accepted_len));
       }
       if (mask_padding) {
         mask_valid_tokens.insert(
@@ -1717,32 +1536,18 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
             mask_valid_tokens.end(), accepted_len, /*value=*/1);
       }
     }
-    const int32_t* mrope_position =
-        state && state->prefill_mrope_position_.defined()
-            ? state->prefill_mrope_position_.const_data_ptr<int32_t>()
-            : nullptr;
     for (int32_t query_idx = 0; query_idx < query_len; ++query_idx) {
       const int32_t accepted_idx = query_idx - leading_padding;
       const bool valid = accepted_idx >= 0;
       DecodeTokenInput token_input;
       token_input.req_id = seq_id;
       token_input.token_id =
-          valid ? state->accepted_token_ids_[accepted_idx] : 0;
-      token_input.position_offset =
-          valid ? accepted_idx - accepted_len : placeholder_offset;
+          valid
+              ? static_cast<int32_t>(tokens[seq_id * verify_len + accepted_idx])
+              : 0;
+      token_input.position_offset = valid ? accepted_idx : placeholder_offset;
       if (!valid) {
         token_input.cache_slot_override = placeholder_slot;
-      } else if (!rotary.empty()) {
-        const auto token_index = buffers.out_positions.size();
-        for (int32_t axis = 0; axis < 3; ++axis) {
-          const int32_t source_axis = axis % batch_ctx.num_rope_axes;
-          rotary[axis * num_tokens + token_index] =
-              mrope_position
-                  ? mrope_position[axis]
-                  : batch_ctx.positions[source_axis * batch_ctx.num_requests +
-                                        seq_id] +
-                        token_input.position_offset;
-        }
       }
       append_decode_token(batch_ctx, token_input, block_size, buffers);
     }

@@ -205,9 +205,9 @@ TEST(TransportCodecTest, PackedOutputRoundTripWithoutSharedMemory) {
   ForwardOutput source;
   source.sample_output.next_tokens = torch::tensor({7, 9}, torch::kInt32);
   source.prepared_token = 42;
-  ASSERT_TRUE(codec.write_token_output(source, {}, "LLM"));
+  ASSERT_TRUE(codec.write_token_output(source, {}));
   RawForwardOutput decoded;
-  ASSERT_TRUE(codec.read_token_output(decoded, "LLM"));
+  ASSERT_TRUE(codec.read_token_output(decoded));
   ASSERT_EQ(decoded.outputs.size(), 2);
   ASSERT_EQ(decoded.outputs[0].tokens.size(), 1);
   ASSERT_EQ(decoded.outputs[1].tokens.size(), 1);
@@ -267,7 +267,7 @@ bool write_shared_tokens(
   output.sample_output.next_tokens = tokens;
   output.prepared_token = prepared_token;
   output.json_object_errors = errors;
-  return writer.llm_output_write(output, stats);
+  return writer.token_output_write(output, stats);
 }
 
 void expect_original_output(const RawForwardOutput& output) {
@@ -937,17 +937,11 @@ TEST(TransportCodecTest, MissingLegacyVerifiedRoundsDecodeAsZeroOnReuse) {
 TEST(TransportCodecTest,
      SharedOutputPreservesVerifiedRoundsAndFollowingFields) {
   const ScopedRawOutputTransport host_only;
-  const std::string name = SharedMemoryTransport::create_unique_name(
+  const std::string name = SharedMemoryTransport::output_name(
       "verified_rounds_" + std::to_string(static_cast<int64_t>(getpid())),
-      /*dp_group=*/0,
-      ForwardType::RAW_OUTPUT,
       /*rank=*/0);
-  bool writer_is_creator = false;
-  SharedMemoryTransport writer(
-      name, /*size=*/4096, writer_is_creator, ForwardType::RAW_OUTPUT);
-  bool reader_is_creator = false;
-  SharedMemoryTransport reader(
-      name, /*size=*/4096, reader_is_creator, ForwardType::RAW_OUTPUT);
+  SharedMemoryTransport writer(name, /*size=*/4096);
+  SharedMemoryTransport reader(name, /*size=*/4096);
   constexpr int64_t kLargeRoundCount = (int64_t{1} << 33) + 7;
   const std::vector<SpeculativeTokenStats> stats{
       {1, 3, 1}, {0, 0, 1}, {2, 7, kLargeRoundCount}};
@@ -958,7 +952,7 @@ TEST(TransportCodecTest,
       /*prepared_token=*/37,
       {{"sequence-2", "error after round stats"}}));
   RawForwardOutput decoded;
-  ASSERT_TRUE(reader.llm_output_read(decoded));
+  ASSERT_TRUE(reader.token_output_read(decoded));
   ASSERT_EQ(decoded.outputs.size(), stats.size());
   for (size_t row = 0; row < stats.size(); ++row) {
     EXPECT_EQ(

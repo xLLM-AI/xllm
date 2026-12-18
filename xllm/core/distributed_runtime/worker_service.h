@@ -169,27 +169,26 @@ class WorkerService : public proto::DistributeWorker {
                    ::google::protobuf::Closure* done) override;
 
  private:
-  friend class WorkerServiceOutputTest;
-
-  void step_llm_model(
+  template <typename Request, typename Response>
+  void execute_token_model(::google::protobuf::RpcController* controller,
+                           const Request* request,
+                           Response* response,
+                           ::google::protobuf::Closure* done);
+  template <typename Response>
+  void get_last_token_step(::google::protobuf::RpcController* controller,
+                           Response* response,
+                           ::google::protobuf::Closure* done);
+  std::vector<SpeculativeTokenStats> step_token_model(
       ForwardInput& input,
-      ForwardOutput& cpu_output,
-      std::vector<SpeculativeTokenStats>& speculative_token_stats);
-  void step_vlm_model(
-      ForwardInput& input,
-      ForwardOutput& cpu_output,
-      std::vector<SpeculativeTokenStats>& speculative_token_stats);
+      ForwardOutput& cpu_output);
   void step_dit_model(const DiTForwardInput& input, ForwardOutput& cpu_output);
 
-  void collect_llm_output(const ForwardOutput& output,
-                          ForwardOutput& cpu_output,
-                          std::vector<SpeculativeTokenStats>& stats);
-  void collect_vlm_output(const ForwardOutput& output,
-                          ForwardOutput& cpu_output,
-                          std::vector<SpeculativeTokenStats>& stats);
+  std::vector<SpeculativeTokenStats> collect_token_output(
+      const ForwardOutput& output,
+      ForwardOutput& cpu_output);
 
-  void poll_llm_shm(std::unique_ptr<SharedMemoryTransport> output_shm_manager);
-  void poll_vlm_shm(std::unique_ptr<SharedMemoryTransport> output_shm_manager);
+  void poll_token_shm(
+      std::unique_ptr<SharedMemoryTransport> output_shm_manager);
   void poll_dit_shm(std::unique_ptr<SharedMemoryTransport> output_shm_manager);
 
   DISALLOW_COPY_AND_ASSIGN(WorkerService);
