@@ -56,6 +56,7 @@ class DiTConfig final {
          "dit_video_ttl_s",
          "dit_video_encoder_device",
          "dit_online_quantization",
+         "dit_wan_vae_decode_dtype",
          "dit_minimax_h3_video_vae_fp16",
          "dit_minimax_h3_rainfusion_enabled",
          "dit_minimax_h3_rainfusion_wide",
@@ -93,6 +94,7 @@ class DiTConfig final {
   PROPERTY(std::string, dit_video_encoder_device) = "";
 
   PROPERTY(std::string, dit_online_quantization) = "none";
+  PROPERTY(std::string, dit_wan_vae_decode_dtype) = "fp32";
 
   PROPERTY(bool, dit_minimax_h3_rainfusion_enabled) = false;
   PROPERTY(bool, dit_minimax_h3_rainfusion_wide) = false;

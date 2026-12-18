@@ -14,6 +14,7 @@
 
 """Compare spatial Wan encoding and decoding against the same weights on one CPU rank."""
 
+import os
 from datetime import timedelta
 from pathlib import Path
 
@@ -27,7 +28,7 @@ from xllm.python.dit.models.vaes.wan_vae import WanVAEParallel, load_vae
 
 
 @torch.no_grad()
-def _compare_vae(rank: int, path: Path) -> None:
+def _compare_vae(rank: int, path: Path, decode_dtype: torch.dtype) -> None:
     torch.set_num_threads(1)
     dist.init_process_group(
         "gloo", init_method=(path / "gloo").as_uri(), rank=rank, world_size=3, timeout=timedelta(seconds=45)
@@ -41,8 +42,12 @@ def _compare_vae(rank: int, path: Path) -> None:
 
         group = WanVAEParallel(rank, dist.get_world_size(), gather)
         with safe_open(path / "diffusion_pytorch_model.safetensors", framework="pt") as weights:
-            serial = load_vae(str(path), [weights], torch.device("cpu"))
-            spatial = load_vae(str(path), [weights], torch.device("cpu"), group)
+            serial = load_vae(str(path), [weights], torch.device("cpu"), decode_dtype=decode_dtype)
+            spatial = load_vae(str(path), [weights], torch.device("cpu"), group, decode_dtype=decode_dtype)
+
+        # Diffusers uses vae.dtype for the conditioning video.
+        assert spatial.dtype == torch.float32
+        assert spatial.post_quant_conv.weight.dtype == decode_dtype
 
         heights: set[int] = set()
 
@@ -63,6 +68,7 @@ def _compare_vae(rank: int, path: Path) -> None:
             expected = serial.encode(video).latent_dist.parameters
             actual = spatial.encode(video).latent_dist.parameters
             assert heights == {local_height * ratio}
+            assert actual.dtype == torch.float32
             torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
 
             heights.clear()
@@ -70,6 +76,7 @@ def _compare_vae(rank: int, path: Path) -> None:
             expected = serial.decode(latent).sample
             actual = spatial.decode(latent, return_dict=False)[0]
             assert heights == {local_height}
+            assert actual.dtype == decode_dtype
             torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
 
         for height in (49, 54):
@@ -88,11 +95,32 @@ def _compare_vae(rank: int, path: Path) -> None:
         dist.destroy_process_group()
 
 
-def test_spatial_vae_matches_serial(tmp_path: Path) -> None:
+@pytest.mark.parametrize("decode_dtype", [torch.float32, torch.bfloat16])
+def test_spatial_vae_matches_serial(tmp_path: Path, decode_dtype: torch.dtype) -> None:
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(42)
         model = AutoencoderKLWan(base_dim=4, z_dim=2, num_res_blocks=1)
         model.save_pretrained(tmp_path)
         model.register_to_config(attn_scales=[1.0])
         model.save_config(tmp_path / "attention")
-    torch.multiprocessing.spawn(_compare_vae, args=(tmp_path,), nprocs=3)
+    torch.multiprocessing.spawn(_compare_vae, args=(tmp_path, decode_dtype), nprocs=3)
+
+
+@pytest.mark.skipif(os.environ.get("XLLM_TEST_NPU") != "1", reason="requires an idle NPU")
+def test_bf16_decoder_upsampling_matches_diffusers(tmp_path: Path) -> None:
+    with torch.random.fork_rng(devices=[]):
+        model = AutoencoderKLWan(base_dim=4, z_dim=2, num_res_blocks=1)
+        model.save_pretrained(tmp_path)
+    device = torch.device("npu:0")
+    with safe_open(tmp_path / "diffusion_pytorch_model.safetensors", framework="pt") as weights:
+        vae = load_vae(str(tmp_path), [weights], device, decode_dtype=torch.bfloat16)
+
+    # Exercise odd and even stripe heights, including the first temporal chunk.
+    upsamplers = [(name, layer) for name, layer in vae.decoder.named_modules() if isinstance(layer, torch.nn.Upsample)]
+    assert len(upsamplers) == 3
+    for name, layer in upsamplers:
+        assert layer.mode == "nearest"
+        reference = model.decoder.get_submodule(name)
+        for frames, height in ((1, 23), (4, 22)):
+            pixels = torch.arange(frames * height * 160, device=device).reshape(frames, 1, height, 160).bfloat16()
+            torch.testing.assert_close(layer(pixels), reference(pixels), rtol=0, atol=0)
