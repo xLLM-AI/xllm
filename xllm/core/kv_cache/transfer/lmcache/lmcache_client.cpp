@@ -32,6 +32,10 @@ limitations under the License.
 
 namespace xllm::lmcache_client {
 namespace {
+size_t token_shift(const proto::StorePrefix& prefix, BlockType type) {
+  return type != BlockType::LINEAR && prefix.lookahead() ? 1 : 0;
+}
+
 size_t append_config(char* src, size_t size, size_t count, void* data) {
   static_cast<std::string*>(data)->append(src, size * count);
   return size * count;
@@ -358,14 +362,39 @@ bool Client::finish_write(const mp::P2pFinishWriteRequest& request,
                 peer_->P2PFinishWrite(&context, request, &response));
 }
 
+size_t salt_index(const proto::StorePrefix& prefix,
+                  BlockType type,
+                  size_t end) {
+  const auto& salts = prefix.multimodal_salts();
+  const auto next = std::lower_bound(
+      salts.begin(),
+      salts.end(),
+      end + token_shift(prefix, type),
+      [](const auto& item, size_t limit) { return item.offset() < limit; });
+  return next - salts.begin();
+}
+
+std::string page_salt(const proto::StorePrefix& prefix,
+                      BlockType type,
+                      size_t end) {
+  const size_t count = salt_index(prefix, type, end);
+  std::string salt = count ? prefix.multimodal_salts(count - 1).cache_salt()
+                           : prefix.cache_salt();
+  // The draft consumes [1, N+1), the target [0, N). Bind token 0 in the
+  // salt so one native N-token range identifies both. Linear has no draft.
+  if (token_shift(prefix, type)) {
+    salt += "-mtp-" + std::to_string(prefix.token_ids(0));
+  }
+  return salt;
+}
+
 std::optional<mp::IpcCacheServerKey> make_key(
     const proto::StorePrefixLayout& layout,
     const proto::StorePrefix& prefix,
     BlockType type,
     size_t begin_page,
     size_t end_page) {
-  const bool linear = type == BlockType::LINEAR;
-  const size_t shift = !linear && prefix.lookahead() ? 1 : 0;
+  const size_t shift = token_shift(prefix, type);
   const size_t tokens = prefix.token_ids_size();
   if (begin_page >= end_page || !layout.chunk_size() || tokens <= shift ||
       end_page > (tokens - shift) / layout.chunk_size()) {
@@ -379,14 +408,7 @@ std::optional<mp::IpcCacheServerKey> make_key(
   key.set_end(end_page * layout.chunk_size());
   key.set_request_id(prefix.lookup_id() + "-" + layout.model_name() + "-" +
                      std::to_string(begin_page));
-  key.set_cache_salt(prefix.cache_salt());
-  // An MTP page restores target and draft together. The draft consumes
-  // tokens [1, N+1), the target [0, N). Bind token 0 in the salt so one
-  // native N-token range identifies both. Target Linear has no draft page.
-  if (shift) {
-    key.mutable_cache_salt()->append("-mtp-" +
-                                     std::to_string(prefix.token_ids(0)));
-  }
+  key.set_cache_salt(page_salt(prefix, type, key.end()));
   auto& bytes = *key.mutable_token_bytes();
   bytes.resize(key.end() * sizeof(uint32_t));
   for (size_t i = 0; i < static_cast<size_t>(key.end()); ++i) {

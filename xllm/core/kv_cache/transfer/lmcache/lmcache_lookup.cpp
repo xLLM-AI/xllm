@@ -167,12 +167,18 @@ folly::coro::Task<bool> lookup_attention(
     const std::vector<proto::StorePrefixLayout>& layouts,
     std::span<const MissingPage> missing,
     size_t& limit) {
+  const size_t chunk = layouts.front().chunk_size();
+  const auto salt_for = [&prefix, type, missing, chunk](size_t index) {
+    return salt_index(prefix, type, (missing[index].page + 1) * chunk);
+  };
   size_t begin = 0;
   while (begin < missing.size() && missing[begin].unit < limit) {
+    const size_t salt = salt_for(begin);
     size_t end = begin + 1;
-    while (layouts.front().chunk_size() == lease.stride() &&
-           end < missing.size() && missing[end].unit < limit &&
-           missing[end].page == missing[end - 1].page + 1) {
+    while (chunk == lease.stride() && end < missing.size() &&
+           missing[end].unit < limit &&
+           missing[end].page == missing[end - 1].page + 1 &&
+           (prefix.multimodal_salts().empty() || salt_for(end) == salt)) {
       ++end;
     }
     const size_t first = missing[begin].page;

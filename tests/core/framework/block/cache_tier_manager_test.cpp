@@ -56,6 +56,7 @@ limitations under the License.
 #include "framework/request/sequence.h"
 #include "framework/request/stopping_checker.h"
 #include "framework/sampling/sampling_params.h"
+#include "kv_cache.pb.h"
 #include "tests/core/kv_cache/prefix_copy_recorder.h"
 #include "tests/core/kv_cache/store_metadata_test_peer.h"
 
@@ -69,7 +70,7 @@ class CacheTierTestPeer final {
   static HierarchyCacheConnector& hierarchy(KVCacheManager& pool) {
     return *pool.hierarchy_connector_;
   }
-  static KVConnector& host_connector(KVCacheManager& pool) {
+  static HostKVConnector& host_connector(KVCacheManager& pool) {
     return *pool.hierarchy_connector_->host_;
   }
   static const std::vector<std::unique_ptr<CompositeBlockManager>>&
@@ -3885,6 +3886,45 @@ TEST_F(CacheTierManagerTest, StoreLocalHitQueuesCompletionWithoutTransfer) {
   pool.deallocate(sequence);
 }
 
+TEST_F(CacheTierManagerTest, StorePrefixIncludesOnlyImagesSeenSoFar) {
+  auto options = make_flat_kv_options();
+  options.enable_kvcache_store(true);
+  KVCacheManager manager(options);
+  auto& host = CacheTierTestPeer::host_connector(manager);
+  host.require_store_prefix(true);
+  const auto snapshot = [this, &host](uint8_t first, uint8_t second) {
+    Sequence sequence =
+        make_test_sequence(/*index=*/0, std::vector<int32_t>(513, 7));
+    sequence.set_dp_rank(0);
+    const auto add_image = [&sequence](int32_t offset, uint8_t key) {
+      auto& image = sequence.mutable_mm_data().add(MMType::IMAGE);
+      image.mutable_state().mutable_token_pos() = {offset, 1};
+      image.mutable_state().mutable_schedule_data().key.data[0] = key;
+    };
+    if (first) {
+      add_image(/*offset=*/128, first);
+      add_image(/*offset=*/260, second);
+      add_image(/*offset=*/512, /*key=*/3);  // Outside the snapshot.
+    }
+    auto probe = host.store_prefix_keys(sequence, /*base_tokens=*/0);
+    return probe.keys.transfer_infos.at(0).store_prefix;
+  };
+  const auto text = snapshot(/*first=*/0, /*second=*/0);
+  const auto original = snapshot(/*first=*/1, /*second=*/2);
+  const auto new_first = snapshot(/*first=*/4, /*second=*/2);
+  const auto new_second = snapshot(/*first=*/1, /*second=*/5);
+  ASSERT_EQ(original->multimodal_salts_size(), 2);
+  EXPECT_EQ(original->cache_salt(), text->cache_salt());
+  EXPECT_EQ(original->multimodal_salts(0).offset(), 128u);
+  EXPECT_EQ(original->multimodal_salts(1).offset(), 260u);
+  EXPECT_EQ(original->multimodal_salts(0).cache_salt(),
+            new_second->multimodal_salts(0).cache_salt());
+  EXPECT_NE(original->multimodal_salts(1).cache_salt(),
+            new_second->multimodal_salts(1).cache_salt());
+  EXPECT_NE(original->multimodal_salts(1).cache_salt(),
+            new_first->multimodal_salts(1).cache_salt());
+}
+
 TEST_F(CacheTierManagerTest, LookupDeadlineIncludesExecutorQueue) {
   auto options = make_flat_kv_options();
   options.enable_kvcache_store(true);
@@ -3903,7 +3943,11 @@ TEST_F(CacheTierManagerTest, LookupDeadlineIncludesExecutorQueue) {
   folly::ManualExecutor io;
   std::optional<Status> status;
   CacheTierTestPeer::hierarchy(manager).prefetch(
-      request, [&](auto, Status result) { status = std::move(result); }, &io);
+      request,
+      [&status](std::shared_ptr<Request> /*unused*/, Status result) {
+        status = std::move(result);
+      },
+      &io);
   std::this_thread::sleep_for(std::chrono::milliseconds(2));
   io.drain();
   manager.scheduler_tasks()->run_ready();

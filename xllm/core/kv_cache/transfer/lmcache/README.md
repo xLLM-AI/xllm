@@ -227,14 +227,21 @@ avoid a descriptor collision. The wire fields and RPC names are unchanged.
    restores the admitted prefix from Host.
 
 The server computes a BLAKE3 chain over big-endian token IDs. Workers use
-the same chain for P2P object keys. The cache salt binds xLLM's hash seed
-and multimodal identity. Qwen MTP restores target and draft attention
-together. The draft consumes `[1, N+1)`, so the client sends this range and
-salts it with token 0. Target Linear uses `[0, N)`. Each LMCache object is
-a `uint8` tensor of shape `[1, 1, page_bytes]`. Its components follow xLLM
-registration order. Each starts with its own 16-byte xLLM key digest and
-contains its Host segments in tensor-role order. TE or the shared mapping
-addresses the segments directly, without a staging copy.
+the same chain for P2P object keys. The cache salt starts with xLLM's hash
+seed. Each image changes the salt from the first page that sees it onward.
+Lookup splits at salt changes and Host hits. Workers can transfer pages
+with different salts in one batch. Text-only keys are unchanged. Pages
+stored with the previous request-wide image salt need to be repopulated.
+
+Qwen MTP restores target and draft attention together. The draft consumes
+`[1, N+1)`, so the client sends this range and salts it with token 0.
+Target Linear uses `[0, N)`.
+
+Each LMCache object is a `uint8` tensor of shape `[1, 1, page_bytes]`.
+Its components follow xLLM registration order. Each starts with its own
+16-byte xLLM key digest and contains its Host segments in tensor-role order.
+TE or the shared mapping addresses the segments directly, without a staging
+copy.
 
 A disk prefetch failure can appear as a shorter usable prefix in v0.5.9.
 xLLM honors that boundary. An explicit RPC failure, a missing object after

@@ -182,9 +182,9 @@ std::vector<mp::ObjectKey> object_keys(const Registration& reg,
   size_t pos = 0;
   const size_t step = stride * sizeof(uint32_t);
   for (const auto& page : pages) {
-    const size_t end = (page.block().store_page + 1ULL) *
-                       reg.layout.chunk_size() * sizeof(uint32_t);
-    while (pos < end) {
+    const auto& block = page.block();
+    const size_t end = (block.store_page + 1ULL) * reg.layout.chunk_size();
+    while (pos < end * sizeof(uint32_t)) {
       blake3_hasher_init(&state);
       blake3_hasher_update(&state, hash.data(), hash.size());
       blake3_hasher_update(&state, range.token_bytes().data() + pos, step);
@@ -195,7 +195,12 @@ std::vector<mp::ObjectKey> object_keys(const Registration& reg,
     key.set_encoded_extra_attributes("\x80", 1);  // empty MessagePack map
     auto* identity = key.mutable_identity();
     identity->set_model_name(range.model_name());
-    identity->set_cache_salt(range.cache_salt());
+    if (block.store_prefix->multimodal_salts().empty()) {
+      identity->set_cache_salt(range.cache_salt());
+    } else {
+      identity->set_cache_salt(
+          page_salt(*block.store_prefix, block.block_type, end));
+    }
     identity->set_kv_rank(rank);
     identity->set_object_group_id(0);
     identity->set_chunk_hash(hash.data(), hash.size());

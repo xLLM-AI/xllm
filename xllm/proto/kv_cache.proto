@@ -99,10 +99,16 @@ enum BlockType {
 
 // Internal scheduler-to-Worker context, sent once for a whole Store transfer.
 message StorePrefix {
+  message MultimodalSalt {
+    uint32 offset = 1;
+    // Includes all items through the one starting at this token.
+    string cache_salt = 2;
+  }
   repeated int32 token_ids = 1;
   string cache_salt = 2;
   bool lookahead = 3;
   string lookup_id = 4;
+  repeated MultimodalSalt multimodal_salts = 5;
 }
 
 // Opaque StoreKeyPrefixes entry shared by replicas of a prefix layout.

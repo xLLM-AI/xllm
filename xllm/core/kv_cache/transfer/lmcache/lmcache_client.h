@@ -84,6 +84,12 @@ class Client final {
   std::unique_ptr<mp::ManagementService::Stub> management_;
 };
 
+// A native Lookup has one salt. A Worker batch can span several.
+size_t salt_index(const proto::StorePrefix& prefix, BlockType type, size_t end);
+std::string page_salt(const proto::StorePrefix& prefix,
+                      BlockType type,
+                      size_t end);
+
 // One session per missing attention range or candidate checkpoint.
 std::optional<mp::IpcCacheServerKey> make_key(
     const proto::StorePrefixLayout& layout,

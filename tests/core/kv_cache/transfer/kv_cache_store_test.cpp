@@ -226,6 +226,15 @@ TEST(LMCacheStoreTest, NativeKeySkipsHostPagesAndPreservesDraftDependency) {
   prefix.set_token_ids(4, 42);
   EXPECT_NE(key_for(BlockType::KV)->token_bytes(), kv->token_bytes());
   EXPECT_EQ(key_for(BlockType::LINEAR)->token_bytes(), state->token_bytes());
+  // A placeholder in the draft's lookahead belongs to attention only.
+  auto* image = prefix.add_multimodal_salts();
+  image->set_offset(4);
+  image->set_cache_salt("image");
+  EXPECT_NE(key_for(BlockType::KV)->cache_salt(), kv->cache_salt());
+  EXPECT_EQ(key_for(BlockType::LINEAR)->cache_salt(), state->cache_salt());
+  image->set_offset(3);
+  EXPECT_NE(key_for(BlockType::LINEAR)->cache_salt(), state->cache_salt());
+  prefix.clear_multimodal_salts();
   prefix.set_token_ids(0, 21);
   EXPECT_NE(key_for(BlockType::KV)->cache_salt(), kv->cache_salt());
   prefix.mutable_token_ids()->RemoveLast();
@@ -426,6 +435,82 @@ TEST(LMCacheStoreTest, FreshReaderRequiresEveryShardOfTheTerminalCheckpoint) {
   EXPECT_FALSE(miss->lease);
 }
 
+TEST(LMCacheStoreTest, ChangingAnImageKeepsOnlyTheUnaffectedPrefix) {
+  const char* address = std::getenv("XLLM_TEST_LMCACHE_ADDRESS");
+  if (!address) {
+    GTEST_SKIP() << "Requires an independent LMCache server";
+  }
+  constexpr uint32_t kPages = 5;
+  auto config = lmcache_config(address, /*rank=*/0, /*size=*/1);
+  config.model_id = ShortUUID().random();
+  KVCache cache = make_attention_cache(2 * kPages, /*width=*/8);
+  KVCacheStore store;
+  ASSERT_TRUE(store.init(config, {{BlockType::KV, {{0, "target", &cache}}}}));
+  const auto tensors = cache.get_block_type_tensors(BlockType::KV);
+  auto prefix = std::make_shared<proto::StorePrefix>();
+  prefix->set_cache_salt("text");
+  for (uint32_t i = 0; i < kPages * config.block_size; ++i) {
+    prefix->add_token_ids(i);
+  }
+  auto* first = prefix->add_multimodal_salts();
+  first->set_offset(2 * config.block_size);
+  first->set_cache_salt("first");
+  auto* second = prefix->add_multimodal_salts();
+  second->set_offset(3 * config.block_size + 5);
+  second->set_cache_salt("both");
+  StoragePrefetchRequest candidate;
+  std::vector<BlockTransferInfo> writes;
+  candidate.transfer_infos.reserve(kPages);
+  candidate.units.reserve(kPages);
+  writes.reserve(kPages);
+  for (uint32_t i = 0; i < kPages; ++i) {
+    for (const auto& [_, tensor] : tensors) {
+      tensor[i].fill_(i + 1);
+    }
+    auto read = make_block_info(static_cast<uint8_t>(i + 1),
+                                BlockType::KV,
+                                static_cast<int32_t>(i + kPages));
+    read.store_prefix = prefix;
+    read.store_page = i;
+    candidate.transfer_infos.push_back(read);
+    candidate.units.push_back({i + 1, i + 1, false});
+    auto& put = writes.emplace_back(read);
+    put.transfer_type = TransferType::H2G;
+    put.src_block_id = i;
+    put.dst_block_id = -1;
+  }
+  ASSERT_EQ(store.batch_put(writes), kPages);
+  auto metadata =
+      KVStoreBackend::create_metadata(config, {store_prefixes(store)});
+  ASSERT_NE(metadata, nullptr);
+  const auto restore = [&prefix, &metadata, &candidate, &store, &tensors](
+                           size_t pages) {
+    SCOPED_TRACE(pages);
+    prefix->set_lookup_id(ShortUUID().random());
+    auto match = metadata
+                     ->lookup_prefix(
+                         /*dp_rank=*/0, candidate, /*required_tail_units=*/0)
+                     .get();
+    ASSERT_TRUE(match.hasValue() && match->lease);
+    EXPECT_EQ(match->selected.unit_count(), pages);
+    EXPECT_EQ(store.batch_get(match->selected.transfer_infos), pages);
+    EXPECT_TRUE(match->lease->finish().get());
+    for (const auto& [_, tensor] : tensors) {
+      for (size_t i = 0; i < kPages; ++i) {
+        EXPECT_EQ(tensor[kPages + i].equal(tensor[i]), i < pages);
+        tensor[kPages + i].zero_();
+      }
+    }
+  };
+  restore(kPages);
+  second->set_cache_salt("changed-second");
+  restore(/*pages=*/3);
+  first->set_cache_salt("changed-first");
+  restore(/*pages=*/2);
+  prefix->clear_multimodal_salts();
+  restore(/*pages=*/2);
+}
+
 TEST(LMCacheStoreTest, PendingLookupDoesNotBlockReleasingEarlierLocks) {
   const char* address = std::getenv("XLLM_TEST_LMCACHE_ADDRESS");
   if (!address) {
@@ -486,7 +571,7 @@ TEST(LMCacheStoreTest, PendingLookupDoesNotBlockReleasingEarlierLocks) {
 
     bool cancelled = false;
     StoreLookupContext pending;
-    pending.stop_requested = [&] { return cancelled; };
+    pending.stop_requested = [&cancelled] { return cancelled; };
     auto abandoned = metadata->lookup_prefix(1, queued, 0, pending).via(&io);
     io.drain();
     EXPECT_FALSE(abandoned.isReady());

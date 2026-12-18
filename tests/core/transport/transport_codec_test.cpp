@@ -403,6 +403,9 @@ TEST(TransportCodecTest, StoreTransfersShareOneHistoryAndKeepLogicalPages) {
   prefix->add_token_ids(1234);
   prefix->set_lookahead(true);
   prefix->set_cache_salt("model");
+  auto* image = prefix->add_multimodal_salts();
+  image->set_offset(0);
+  image->set_cache_salt("image");
   auto request = make_prefetch_request();
   for (auto& block : request.transfer_infos) {
     block.store_prefix = prefix;
@@ -431,6 +434,8 @@ TEST(TransportCodecTest, StoreTransfersShareOneHistoryAndKeepLogicalPages) {
   ASSERT_EQ(decoded.size(), blocks.size());
   EXPECT_EQ(decoded[0].store_prefix, decoded[1].store_prefix);
   EXPECT_EQ(decoded[1].store_prefix->cache_salt(), "model");
+  ASSERT_EQ(decoded[1].store_prefix->multimodal_salts_size(), 1);
+  EXPECT_EQ(decoded[1].store_prefix->multimodal_salts(0).cache_salt(), "image");
   EXPECT_TRUE(decoded[0].store_prefix->lookahead());
   EXPECT_EQ(decoded[1].store_page, 15u);
   blocks[1].store_prefix = std::make_shared<proto::StorePrefix>();

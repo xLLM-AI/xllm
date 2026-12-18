@@ -426,22 +426,33 @@ std::shared_ptr<const proto::StorePrefix> HostKVConnector::store_prefix(
   const size_t size = std::min(tokens.size(), end + lookahead);
   prefix->mutable_token_ids()->Add(tokens.begin(), tokens.begin() + size);
   prefix->set_lookup_id(ShortUUID().random());
+  const auto digest = [](const std::string& value) {
+    const XXH3Key hash = hash_string(value);
+    return absl::BytesToHexString(absl::string_view(
+        reinterpret_cast<const char*>(hash.data), sizeof(hash.data)));
+  };
   std::string salt =
-      std::to_string(KVCacheConfig::get_instance().xxh3_128bits_seed());
-  // A token-only prefix does not distinguish images at the same positions.
+      digest(std::to_string(KVCacheConfig::get_instance().xxh3_128bits_seed()));
+  prefix->set_cache_salt(salt);
+  // As in BlockHasher, an item affects the first page that sees its
+  // placeholder and all subsequent pages, never the preceding text.
   const auto& mm = sequence.mm_data();
   if (mm.hold<MMItemVec>()) {
     for (const auto& item : mm.items<MMItemVec>()) {
       const auto& position = item.state().token_pos();
+      if (static_cast<size_t>(position.offset) >= size) {
+        break;
+      }
       salt += ":" + std::to_string(position.offset) + ":" +
               std::to_string(position.length) + ":";
       const auto& key = item.state().schedule_data().key;
       salt.append(reinterpret_cast<const char*>(key.data), sizeof(key.data));
+      salt = digest(salt);
+      auto* entry = prefix->add_multimodal_salts();
+      entry->set_offset(position.offset);
+      entry->set_cache_salt(salt);
     }
   }
-  const XXH3Key hash = hash_string(salt);
-  prefix->set_cache_salt(absl::BytesToHexString(absl::string_view(
-      reinterpret_cast<const char*>(hash.data), sizeof(hash.data))));
   return prefix;
 }
 
