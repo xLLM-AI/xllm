@@ -173,8 +173,7 @@ std::optional<ForwardOutput> DecoderWorkerImpl::step_internal(
     eplb_executor_->start_eplb_step(input.input_params.expert.eplb_info);
   }
 
-  auto model_output =
-      forward_model(input.token_ids, input.positions, input.input_params);
+  auto model_output = forward_model(input);
   if (eplb_executor_ != nullptr) {
     eplb_executor_->finish_eplb_step();
   }
@@ -231,8 +230,7 @@ std::optional<ForwardOutput> DecoderWorkerImpl::step_internal(
 
   MULTI_MODEL_STEP_UNLOCK();
   if (!completion.has_value() &&
-      (!return_model_output ||
-       !can_skip_npu_graph_decode_sync(input.input_params.meta))) {
+      (!return_model_output || !can_skip_npu_graph_decode_sync(input))) {
     const int32_t ret = device_.synchronize_default_stream();
     CHECK_EQ(ret, 0) << "synchronize_default_stream failed";
   }

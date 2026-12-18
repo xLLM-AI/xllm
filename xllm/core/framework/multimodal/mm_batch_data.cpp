@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "core/framework/multimodal/mm_batch_data.h"
 
+#include <glog/logging.h>
+
 #include <mutex>
 
 #include "core/framework/multimodal/mm_visitor.h"
@@ -22,29 +24,40 @@ limitations under the License.
 #include "core/util/utils.h"
 
 namespace xllm {
+namespace {
+
+const torch::Tensor* find_tensor(const MMDict& data, const MMKey& key) {
+  const auto it = data.find(key);
+  return it == data.end() ? nullptr : &std::get<torch::Tensor>(it->second);
+}
+
+void aggregate_tensors(MMBatchData::TensorGroups& groups, MMDict& data) {
+  for (auto& [key, tensors] : groups) {
+    if (tensors.size() == 1 && tensors.front().defined() &&
+        tensors.front().dim() > 0) {
+      data[key] = tensors.front().contiguous();
+      continue;
+    }
+    torch::Tensor gathered;
+    if (safe_concat(tensors, gathered)) {
+      data[key] = std::move(gathered);
+    } else {
+      data[key] = std::move(tensors);
+    }
+  }
+}
+
+}  // namespace
 
 class MMBatchData::TensorAggregation final {
  public:
-  explicit TensorAggregation(
-      std::unordered_map<MMKey, std::vector<torch::Tensor>> tensors)
+  explicit TensorAggregation(TensorGroups tensors)
       : tensors_(std::move(tensors)) {}
 
   const MMDict& data() {
     // Batch copies can be read by independent worker dispatches.
     std::call_once(materialized_, [this] {
-      for (auto& [key, tensors] : tensors_) {
-        if (tensors.size() == 1 && tensors.front().defined() &&
-            tensors.front().dim() > 0) {
-          data_[key] = tensors.front().contiguous();
-          continue;
-        }
-        torch::Tensor gathered;
-        if (safe_concat(tensors, gathered)) {
-          data_[key] = std::move(gathered);
-        } else {
-          data_[key] = std::move(tensors);
-        }
-      }
+      aggregate_tensors(tensors_, data_);
       tensors_.clear();
     });
     return data_;
@@ -52,7 +65,7 @@ class MMBatchData::TensorAggregation final {
 
  private:
   std::once_flag materialized_;
-  std::unordered_map<MMKey, std::vector<torch::Tensor>> tensors_;
+  TensorGroups tensors_;
   MMDict data_;
 };
 
@@ -60,40 +73,91 @@ MMBatchData::MMBatchData(std::vector<MMData> data) {
   this->batch(std::move(data));
 }
 
-MMBatchData::MMBatchData(uint32_t type, MMDict items)
-    : type_(type), data_(std::move(items)) {}
+MMDict MMBatchData::encode_visual_inputs(VisualEncoder encode,
+                                         bool include_video) const {
+  if (!valid()) {
+    return {};
+  }
+  const auto& inputs = data();
+  const auto grid_for = [&inputs](const torch::Tensor* pixels,
+                                  const MMKey& key) -> const torch::Tensor* {
+    if (!pixels || !pixels->defined()) {
+      return nullptr;
+    }
+    const auto* grid = find_tensor(inputs, key);
+    CHECK(grid && grid->defined()) << "Missing encoder grid: " << key;
+    return grid;
+  };
+  const auto* image = find_tensor(inputs, /*key=*/"pixel_values");
+  const auto* image_grid = grid_for(image, /*key=*/"image_grid_thw");
+  const auto* video = include_video
+                          ? find_tensor(inputs, /*key=*/"pixel_values_videos")
+                          : nullptr;
+  const auto* video_grid = grid_for(video, /*key=*/"video_grid_thw");
 
-bool MMBatchData::has(const MMKey& key) const {
-  if (!valid()) return false;
-
-  const auto& dict = data();
-  const auto& itor = dict.find(key);
-  return itor != dict.end();
+  MMDict encoded;
+  if (image_grid) {
+    encoded.emplace(get_embedding_key(/*type=*/MMType::IMAGE),
+                    encode(/*type=*/MMType::IMAGE, *image, *image_grid));
+  }
+  if (video_grid) {
+    encoded.emplace(get_embedding_key(/*type=*/MMType::VIDEO),
+                    encode(/*type=*/MMType::VIDEO, *video, *video_grid));
+  }
+  return encoded;
 }
 
-void MMBatchData::get(const MMKey& key, std::vector<torch::Tensor>& vec) const {
-  if (!valid()) return;
-
-  const auto& dict = data();
-  const auto& itor = dict.find(key);
-  if (itor == dict.end()) return;
-
-  if (std::holds_alternative<torch::Tensor>(itor->second)) {
-    vec.push_back(std::get<torch::Tensor>(itor->second));
-  } else if (std::holds_alternative<std::vector<torch::Tensor>>(itor->second)) {
-    const auto& data = std::get<std::vector<torch::Tensor>>(itor->second);
-    vec.insert(vec.end(), data.begin(), data.end());
+MultimodalEmbeddings MMBatchData::merge_visual_embeddings(
+    torch::Tensor inputs_embeds,
+    size_t num_deep_stacks) const {
+  if (!valid()) {
+    return {std::move(inputs_embeds), {}};
   }
+
+  std::vector<torch::Tensor> deep_stacks;
+  deep_stacks.reserve(num_deep_stacks);
+  for (size_t layer = 0; layer < num_deep_stacks; ++layer) {
+    deep_stacks.emplace_back(torch::zeros_like(inputs_embeds));
+  }
+  std::vector<int64_t> embedding_split_sizes;
+  if (num_deep_stacks != 0) {
+    embedding_split_sizes.assign(num_deep_stacks + 1,
+                                 inputs_embeds.size(/*dim=*/-1));
+  }
+  const auto& inputs = data();
+  const auto merge = [&](const MMKey& embedding_key, const MMKey& mask_key) {
+    const auto* embedding = find_tensor(inputs, embedding_key);
+    if (!embedding) {
+      return;
+    }
+    const auto* mask = find_tensor(inputs, mask_key);
+    if (!mask) {
+      return;
+    }
+    if (num_deep_stacks == 0) {
+      inputs_embeds.index_put_({*mask}, *embedding);
+      return;
+    }
+    const auto slices =
+        embedding->split_with_sizes(embedding_split_sizes, /*dim=*/-1);
+    inputs_embeds.index_put_({*mask}, slices.front());
+    for (size_t layer = 0; layer < num_deep_stacks; ++layer) {
+      deep_stacks[layer].index_put_({*mask}, slices[layer + 1]);
+    }
+  };
+  merge(/*embedding_key=*/"image|embedding", /*mask_key=*/"image|mask");
+  merge(/*embedding_key=*/"video|embedding", /*mask_key=*/"video|mask");
+  return {std::move(inputs_embeds), std::move(deep_stacks)};
 }
 
 namespace {
 void move_dict_to_device(MMDict& dict, const torch::Device& device) {
   for (auto& [key, value] : dict) {
-    if (std::holds_alternative<torch::Tensor>(value)) {
-      value = safe_to(std::get<torch::Tensor>(value), device, true);
-    } else if (std::holds_alternative<std::vector<torch::Tensor>>(value)) {
+    if (auto* tensor = std::get_if<torch::Tensor>(&value)) {
+      *tensor = safe_to(*tensor, device, /*non_blocking=*/true);
+    } else {
       for (auto& tensor : std::get<std::vector<torch::Tensor>>(value)) {
-        tensor = safe_to(tensor, device, true);
+        tensor = safe_to(tensor, device, /*non_blocking=*/true);
       }
     }
   }
@@ -111,7 +175,7 @@ void MMBatchData::to(const torch::Device& device) {
       for (auto& item : mm_data.items<MMItemVec>()) {
         move_dict_to_device(item.mutable_data(), device);
       }
-    } else if (mm_data.hold<MMDict>()) {
+    } else {
       move_dict_to_device(mm_data.items<MMDict>(), device);
     }
   }
@@ -120,25 +184,38 @@ void MMBatchData::to(const torch::Device& device) {
   }
 }
 
-MMBatchData MMBatchData::to(const MMBatchData& mm_data,
-                            const torch::Device& device) {
-  MMBatchData new_mm_data = mm_data;
+MMBatchData MMBatchData::copy_to(const torch::Device& device) const {
+  MMBatchData new_mm_data = *this;
   new_mm_data.to(device);
   return new_mm_data;
 }
 
 void MMBatchData::batch(std::vector<MMData> mm_datas) {
   mm_datas_ = std::move(mm_datas);
-  CollectMMDataTensorVisitor visitor;
-  this->foreach (static_cast<MMData::IVisitor&>(visitor));
+  TensorGroups tensors;
+  CollectItemTensorVisitor visitor(tensors);
+  type_ = MMType::NONE;
+  for (auto& data : mm_datas_) {
+    type_ |= data.type();
+    data.foreach (visitor);
+  }
 
-  type_ = visitor.type_;
   data_.clear();
-  aggregation_ = std::make_shared<TensorAggregation>(std::move(visitor.datas_));
+  aggregation_ = std::make_shared<TensorAggregation>(std::move(tensors));
 }
 
 const MMDict& MMBatchData::data() const {
   return aggregation_ ? aggregation_->data() : data_;
+}
+
+std::optional<torch::Tensor> MMBatchData::get(const MMKey& key) const {
+  if (!valid()) {
+    return std::nullopt;
+  }
+  if (const auto* tensor = find_tensor(data(), key)) {
+    return *tensor;
+  }
+  return std::nullopt;
 }
 
 void MMBatchData::replace(MMDict data) {
@@ -146,31 +223,10 @@ void MMBatchData::replace(MMDict data) {
   data_ = std::move(data);
 }
 
-void MMBatchData::debug_print() const {
-  LOG(INFO) << "mm batch data debug print, type:" << type_;
-  LOG(INFO) << "=============== mm batch vec data ================";
-  LOG(INFO) << "mm batch data vec count:" << mm_datas_.size();
-  for (const auto& mm_data : mm_datas_) {
-    mm_data.debug_print();
-  }
-  LOG(INFO) << "=============== mm batch data dict data ================";
-  for (const auto& pair : data()) {
-    if (std::holds_alternative<torch::Tensor>(pair.second)) {
-      torch::Tensor item = std::get<torch::Tensor>(pair.second);
-      LOG(INFO) << " single tensor, key:" << pair.first
-                << " device:" << item.device() << " dtype:" << item.dtype()
-                << " shape:" << item.sizes();
-    } else if (std::holds_alternative<std::vector<torch::Tensor>>(
-                   pair.second)) {
-      const auto& lst = std::get<std::vector<torch::Tensor>>(pair.second);
-
-      for (const auto& item : lst) {
-        LOG(INFO) << " vector tensor, key:" << pair.first
-                  << " device:" << item.device() << " dtype:" << item.dtype()
-                  << " shape:" << item.sizes();
-      }
-    }
-  }
+void MMBatchData::replace_tensors(TensorGroups tensors) {
+  MMDict data;
+  aggregate_tensors(tensors, data);
+  replace(std::move(data));
 }
 
 }  // namespace xllm
