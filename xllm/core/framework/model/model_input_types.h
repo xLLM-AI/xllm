@@ -427,11 +427,6 @@ class GraphInput final {
   torch::Tensor tiling_data;
 #if defined(USE_NPU)
   torch::Tensor paged_attention_mask;
-#endif
-#if defined(USE_DCU)
-  bool use_dense_flash_attention = false;
-#endif
-#if defined(USE_NPU)
   std::shared_ptr<npu::AclGraphTaskUpdateContext> acl_graph_task_update_context;
 #endif
   torch::Tensor input_tokens_override;
@@ -443,11 +438,6 @@ class GraphInput final {
 #if defined(USE_NPU)
     out.paged_attention_mask =
         safe_to(paged_attention_mask, device, /*non_blocking=*/true);
-#endif
-#if defined(USE_DCU)
-    out.use_dense_flash_attention = use_dense_flash_attention;
-#endif
-#if defined(USE_NPU)
     out.acl_graph_task_update_context = acl_graph_task_update_context;
 #endif
     out.input_tokens_override =

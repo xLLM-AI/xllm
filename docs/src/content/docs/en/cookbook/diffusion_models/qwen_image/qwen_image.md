@@ -17,6 +17,7 @@ to select the pipeline. The service ID can be any name.
 
 ## Start the service
 
+Both checkpoints require `--model_impl=python` on Ascend.
 This example uses one 64 GB Ascend 910B2, BF16 weights, Diffusers 0.43.0
 and Transformers 5.23.0. Set `MODEL_PATH` to the checkpoint directory.
 
