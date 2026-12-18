@@ -96,10 +96,8 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
 
   torch::Tensor acquire_accepted_tokens_host_buffer(
       const torch::Tensor& accepted_tokens);
-  bool uses_target_mrope_positions(const torch::Tensor& positions) const;
-  bool uses_device_verifier_prefix(const ModelParams& params) const;
-  bool supports_device_extend() const;
-  bool can_prepare_draft_extend_on_device(const ForwardInput& input) const;
+  enum class DraftExtendMode : uint8_t { HOST, DEVICE, VERIFIER_PREFIX };
+  DraftExtendMode draft_extend_mode(const ForwardInput& input) const;
   bool device_target_context_ready_for_batch(const ForwardInput& input) const;
 
   std::vector<torch::Tensor> accepted_tokens_host_pool_;
@@ -125,8 +123,7 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   // reorder/retire transitions. A reused embedding slot must match request_id.
   std::unordered_map<int32_t, DraftPrefixContext> draft_prefix_contexts_;
 
-  int32_t draft_position_offset_ = 0;
-  bool use_verified_draft_prefix_ = false;
+  DraftExtendMode draft_extend_mode_ = DraftExtendMode::HOST;
 
   CachedDeviceIndices logits_indices_;
 
