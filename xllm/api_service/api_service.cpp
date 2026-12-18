@@ -807,45 +807,6 @@ void APIService::ImageGenerationHttp(
       image_generation_service_impl_, done_guard, ctrl, request, response);
 }
 
-void APIService::AudioGeneration(::google::protobuf::RpcController* controller,
-                                 const proto::AudioGenerationRequest* request,
-                                 proto::AudioGenerationResponse* response,
-                                 ::google::protobuf::Closure* done) {
-  process_typed_brpc_request<AudioGenerationCall, AudioGenerationServiceImpl>(
-      audio_generation_service_impl_,
-      controller,
-      request,
-      response,
-      done,
-      "AudioGeneration");
-}
-
-void APIService::AudioGenerationHttp(
-    ::google::protobuf::RpcController* controller,
-    const proto::HttpRequest* request,
-    proto::HttpResponse* response,
-    ::google::protobuf::Closure* done) {
-  xllm::ClosureGuard done_guard(
-      done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
-      [controller](void* /*unused*/) {
-        request_out_metric(static_cast<void*>(controller));
-      });
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
-
-  auto* ctrl = static_cast<brpc::Controller*>(controller);
-  api_service::ensure_http_x_request_id(ctrl);
-  if (!audio_generation_service_impl_) {
-    ctrl->SetFailed("AudioGeneration service is not available on this server");
-    return;
-  }
-  media_generation_http_impl<AudioGenerationCall>(
-      audio_generation_service_impl_, done_guard, ctrl, request, response);
-}
-
 void APIService::AudioTranscription(
     ::google::protobuf::RpcController* controller,
     const proto::SpeechToTextRequest* request,

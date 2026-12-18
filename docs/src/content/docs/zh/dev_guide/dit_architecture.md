@@ -89,8 +89,6 @@ loader；张量分布复用并行线性层和 collective。复用 mixin 前，�
 | [Wan I2V](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/pipelines/wan_i2v.py) | UMT5 或外部 embedding，Wan2.1 还使用 CLIP 图像特征 | Python [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/models/transformers/wan_i2v.py) 支持 TP、SP | 两个版本均可选 Laser，Wan2.1 还支持 RainFusion | 沿高度并行的视频 VAE |
 | [MiniMax-H3](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/pipelines/minimax_h3.py) | 外部 H3 embedding 和 token tags；不执行原始文本编码 | [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/models/transformers/minimax_h3.py) 已接入 TP、SP | 默认使用稠密注意力，FL2VA 可启用 Laser，指定 Ref2VA 配置可启用 RainFusion | 视频 VAE 支持空间切片并行，主进程解码音频 |
 
-已注册的 [LongCat AudioDiT](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_audiodit.h) 采用独立的音频生成路径，其 Transformer 未接入通用 DiT Cache mixin 或 Laser 开关。
-
 ### 配置作用范围与约束
 
 | 配置 | 真实作用范围与约束 |

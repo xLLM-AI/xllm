@@ -94,8 +94,6 @@ The parallel column concerns the diffusion transformer, not its text encoder.
 | [Wan I2V](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/pipelines/wan_i2v.py) | UMT5 or supplied embeddings, plus CLIP image features for Wan2.1 | TP and SP in the Python [transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/models/transformers/wan_i2v.py) | Optional Laser for both versions and RainFusion for Wan2.1 | Height-parallel video VAE |
 | [MiniMax-H3](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/pipelines/minimax_h3.py) | Supplied H3 embeddings and token tags; no raw-text encoder execution | TP and SP connected in [transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/models/transformers/minimax_h3.py) | Dense by default, optional Laser for FL2VA or RainFusion for supported Ref2VA layouts | Spatially tiled video VAE and driver-side audio decoding |
 
-[LongCat AudioDiT](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_audiodit.h) is also registered. Its transformer does not use the generic DiT Cache mixin or the Laser flag.
-
 ### Configuration scope and constraints
 
 | Configuration | Actual scope and constraints |

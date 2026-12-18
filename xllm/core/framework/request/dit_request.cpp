@@ -16,12 +16,9 @@ limitations under the License.
 
 #include "dit_request.h"
 
-#include <absl/time/clock.h>
-#include <absl/time/time.h>
 #include <glog/logging.h>
 
 #include <cstdint>
-#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -53,64 +50,6 @@ void fill_output_identity(DiTGenerationOutput& output,
   output.index = index;
   output.seed = params.seed;
   output.seed_is_set = params.seed_is_set;
-}
-
-// Write a minimal PCM WAV file into `out`.
-// samples: float32 mono, range [-1, 1], shape (N,) on CPU.
-void encode_wav(const torch::Tensor& samples,
-                int32_t sample_rate,
-                std::string& out) {
-  CHECK(samples.device().is_cpu()) << "encode_wav: tensor must be on CPU";
-  CHECK(samples.is_contiguous()) << "encode_wav: tensor must be contiguous";
-  CHECK_EQ(samples.scalar_type(), torch::kFloat32)
-      << "encode_wav: tensor must be float32";
-  CHECK_GT(samples.numel(), 0) << "encode_wav: tensor must not be empty";
-  const int32_t num_samples = static_cast<int32_t>(samples.numel());
-  const int32_t num_channels = 1;
-  const int32_t bits_per_sample = 16;
-  const int32_t byte_rate = sample_rate * num_channels * bits_per_sample / 8;
-  const int16_t block_align =
-      static_cast<int16_t>(num_channels * bits_per_sample / 8);
-  const int32_t data_size = num_samples * num_channels * bits_per_sample / 8;
-  const int32_t chunk_size = 36 + data_size;
-
-  out.resize(44 + data_size);
-  char* p = out.data();
-
-  auto write4 = [&](const char* s) {
-    std::memcpy(p, s, 4);
-    p += 4;
-  };
-  auto writeI32 = [&](int32_t v) {
-    std::memcpy(p, &v, 4);
-    p += 4;
-  };
-  auto writeI16 = [&](int16_t v) {
-    std::memcpy(p, &v, 2);
-    p += 2;
-  };
-
-  write4("RIFF");
-  writeI32(chunk_size);
-  write4("WAVE");
-  write4("fmt ");
-  writeI32(16);  // PCM subchunk size
-  writeI16(1);   // AudioFormat = PCM
-  writeI16(static_cast<int16_t>(num_channels));
-  writeI32(sample_rate);
-  writeI32(byte_rate);
-  writeI16(block_align);
-  writeI16(static_cast<int16_t>(bits_per_sample));
-  write4("data");
-  writeI32(data_size);
-
-  const float* src = samples.data_ptr<float>();
-  // Convert float32 -> int16 and write samples
-  int16_t* dst = reinterpret_cast<int16_t*>(p);
-  for (int32_t i = 0; i < num_samples; ++i) {
-    float v = std::max(-1.0f, std::min(1.0f, src[i]));
-    dst[i] = static_cast<int16_t>(v * 32767.0f);
-  }
 }
 
 }  // namespace
@@ -152,17 +91,10 @@ void DiTRequest::update_connection_status() {
 
 void DiTRequest::handle_forward_output(torch::Tensor output,
                                        torch::Tensor audio_output) {
-  uint32_t output_count = 1;
-  switch (state_.request_kind()) {
-    case DiTRequestKind::kImage:
-      output_count = state_.generation_params().num_images_per_prompt;
-      break;
-    case DiTRequestKind::kVideo:
-      output_count = state_.generation_params().num_videos_per_prompt;
-      break;
-    case DiTRequestKind::kAudio:
-      break;
-  }
+  const auto& params = state_.generation_params();
+  const uint32_t output_count = state_.request_kind() == DiTRequestKind::kVideo
+                                    ? params.num_videos_per_prompt
+                                    : params.num_images_per_prompt;
   output_.tensors = torch::chunk(output, static_cast<int32_t>(output_count));
   if (audio_output.defined()) {
     output_.audio_tensors = torch::chunk(
@@ -234,21 +166,6 @@ std::vector<DiTGenerationOutput> DiTRequest::generate_video_outputs() const {
   return outputs;
 }
 
-std::vector<DiTGenerationOutput> DiTRequest::generate_audio_outputs() const {
-  CHECK_EQ(output_.tensors.size(), 1u);
-  const DiTGenerationParams& params = state_.generation_params();
-  torch::Tensor samples = output_.tensors[0]
-                              .squeeze(0)
-                              .cpu()
-                              .to(torch::kFloat32)
-                              .contiguous()
-                              .flatten();
-  DiTGenerationOutput output;
-  fill_output_identity(output, 0, params);
-  encode_wav(samples, params.audio_sampling_rate, output.audio);
-  return {std::move(output)};
-}
-
 const DiTRequestOutput DiTRequest::generate_output() {
   DiTRequestOutput output;
   output.request_id = request_id_;
@@ -263,9 +180,6 @@ const DiTRequestOutput DiTRequest::generate_output() {
       break;
     case DiTRequestKind::kVideo:
       output.outputs = generate_video_outputs();
-      break;
-    case DiTRequestKind::kAudio:
-      output.outputs = generate_audio_outputs();
       break;
   }
   return output;

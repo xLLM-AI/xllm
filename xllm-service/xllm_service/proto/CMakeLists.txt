@@ -36,7 +36,6 @@ proto_library(
     ${XLLM_PROTO_DIR}/tensor.proto
     ${XLLM_PROTO_DIR}/multimodal.proto
     ${XLLM_PROTO_DIR}/image_generation.proto
-    ${XLLM_PROTO_DIR}/audio_generation.proto
     ${XLLM_PROTO_DIR}/audio_transcription.proto
     ${XLLM_PROTO_DIR}/cache_dit.proto
     ${XLLM_PROTO_DIR}/video_generation.proto

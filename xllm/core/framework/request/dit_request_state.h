@@ -38,7 +38,6 @@ class Call;
 
 enum class DiTRequestKind : int8_t {
   kImage = 0,
-  kAudio = 1,
   kVideo = 2,
 };
 
@@ -56,9 +55,6 @@ class DiTGenerationParams final {
            seed == other.seed && seed_is_set == other.seed_is_set &&
            max_sequence_length == other.max_sequence_length &&
            strength == other.strength &&
-           audio_duration_frames == other.audio_duration_frames &&
-           audio_steps == other.audio_steps &&
-           audio_guidance_method == other.audio_guidance_method &&
            audio_sampling_rate == other.audio_sampling_rate &&
            num_videos_per_prompt == other.num_videos_per_prompt &&
            num_frames == other.num_frames && video_fps == other.video_fps &&
@@ -100,15 +96,8 @@ class DiTGenerationParams final {
 
   float strength = 1.0;
 
-  // Audio generation params (for LongCat-AudioDiT)
-  // Target duration in latent frames (prompt + gen). 0 means use max_duration.
-  int32_t audio_duration_frames = 0;
-  // Number of ODE Euler steps for audio generation
-  int32_t audio_steps = 16;
-  // Guidance method: "cfg" or "apg"
-  std::string audio_guidance_method = "cfg";
-  // Audio sample rate in Hz, read from model config.json (sampling_rate).
-  int32_t audio_sampling_rate = 24000;
+  // Sample rate for reference audio and generated video soundtracks.
+  int32_t audio_sampling_rate = 32000;
 
   int32_t num_frames = 81;
 
@@ -136,9 +125,6 @@ struct DiTInputParams {
   DiTMediaSources media_sources;
 
   DiTTensorSources tensor_sources;
-
-  // Transcript of the prompt audio (for duration estimation).
-  std::string audio_prompt_text;
 };
 
 struct DiTRequestState {

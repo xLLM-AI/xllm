@@ -2423,7 +2423,6 @@ TEST(BatchTest, NativeDiTShmRoundTripOwnsTensorSourcesAcrossSegmentOverwrite) {
   input.model_params.negative_prompts = {"first exclusion", "second exclusion"};
   input.model_params.negative_prompts_2 = {"first negative detail",
                                            "second negative detail"};
-  input.model_params.audio_prompt_text = "spoken prompt transcript";
   input.model_params.generation_params.width = 640;
   input.model_params.generation_params.height = 480;
   input.model_params.generation_params.seed = 1234567;
@@ -2483,8 +2482,6 @@ TEST(BatchTest, NativeDiTShmRoundTripOwnsTensorSourcesAcrossSegmentOverwrite) {
             input.model_params.negative_prompts);
   EXPECT_EQ(round_trip.model_params.negative_prompts_2,
             input.model_params.negative_prompts_2);
-  EXPECT_EQ(round_trip.model_params.audio_prompt_text,
-            input.model_params.audio_prompt_text);
   EXPECT_EQ(round_trip.model_params.generation_params,
             input.model_params.generation_params);
 
