@@ -48,7 +48,7 @@ class APIService : public proto::XllmAPIService {
              const std::vector<std::string>& model_repository_names,
              const std::vector<std::string>& model_versions);
   ~APIService() = default;
-  virtual void begin_shutdown();
+  void begin_shutdown();
 
   void Completions(::google::protobuf::RpcController* controller,
                    const proto::CompletionRequest* request,

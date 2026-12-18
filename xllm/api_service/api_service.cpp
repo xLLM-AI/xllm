@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "api_service.h"
 
+#include <brpc/callback.h>
 #include <brpc/closure_guard.h>
 #include <brpc/controller.h>
 #include <butil/iobuf.h>
@@ -920,8 +921,25 @@ void APIService::VideosHttp(::google::protobuf::RpcController* controller,
                             const proto::HttpRequest*,
                             proto::HttpResponse*,
                             ::google::protobuf::Closure* done) {
-  brpc::ClosureGuard guard(done);
   auto* ctrl = static_cast<brpc::Controller*>(controller);
+  api_service::ensure_http_x_request_id(ctrl);
+  request_in_metric(nullptr);
+  // POST parsing can finish after this handler returns.
+  brpc::ClosureGuard guard(brpc::NewCallback(
+      +[](brpc::Controller* ctrl, google::protobuf::Closure* done) {
+        const int status = ctrl->http_response().status_code();
+        if (!ctrl->Failed() && status >= 400) {
+          COUNTER_INC(server_request_total_fail);
+          if (status == 429) {
+            COUNTER_INC(server_request_total_limit);
+          }
+        } else {
+          request_out_metric(ctrl);
+        }
+        done->Run();
+      },
+      ctrl,
+      done));
   if (!video_generation_service_impl_) {
     ctrl->http_response().set_status_code(404);
     return;
