@@ -34,7 +34,7 @@ limitations under the License.
 #include "core/framework/state_dict/state_dict.h"
 #include "core/layers/common/add_matmul.h"
 #include "framework/model_context/model_context.h"
-#include "models/dit/autoencoders/autoencoder_kl.h"
+#include "models/dit/autoencoders/autoencoder_outputs.h"
 #include "models/dit/utils/diagonal_gaussian_distribution.h"
 #include "models/dit/utils/dit_parallel_mixin.h"
 #include "models/dit/utils/util.h"
@@ -1635,7 +1635,7 @@ class AutoencoderKLQwenImageImpl : public torch::nn::Module,
       h = _encode(x);
     }
 
-    auto posterior = DiagonalGaussianDistribution(h);
+    auto posterior = dit::DiagonalGaussianDistribution(h);
 
     if (!return_dict) {
       return {posterior};

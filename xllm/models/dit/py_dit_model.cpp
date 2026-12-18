@@ -349,9 +349,7 @@ DiTForwardOutput PyDiTModel::forward(const DiTModelParams& params) {
   py::dict batch;
   batch["batch_size"] = params.batch_size;
   batch["prompts"] = py::cast(params.prompts);
-  batch["prompts_2"] = py::cast(params.prompts_2);
   batch["negative_prompts"] = py::cast(params.negative_prompts);
-  batch["negative_prompts_2"] = py::cast(params.negative_prompts_2);
   batch["audio_prompt_text"] = params.audio_prompt_text;
   batch["generation_params"] =
       build_generation_params(params.generation_params);

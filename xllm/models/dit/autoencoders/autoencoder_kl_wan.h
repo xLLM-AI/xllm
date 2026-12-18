@@ -19,6 +19,9 @@ limitations under the License.
 #include <torch/nn/modules/linear.h>
 #include <torch/nn/modules/normalization.h>
 #include <torch/torch.h>
+#if defined(USE_NPU)
+#include <torch_npu/csrc/aten/CustomFunctions.h>
+#endif
 
 #include <algorithm>
 #include <iostream>
@@ -31,7 +34,8 @@ limitations under the License.
 #include "core/framework/model_loader/dit_model_loader.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "framework/model_context/model_context.h"
-#include "models/dit/autoencoders/autoencoder_kl.h"
+#include "models/dit/autoencoders/autoencoder_outputs.h"
+#include "models/dit/utils/diagonal_gaussian_distribution.h"
 #include "models/dit/utils/dit_parallel_mixin.h"
 #include "models/model_registry.h"
 
@@ -1702,7 +1706,7 @@ class AutoencoderKLWanImpl : public torch::nn::Module,
 
   AutoencoderKLOutput encode(const torch::Tensor& videos) {
     auto hidden_states = encode_(videos);
-    auto posterior = DiagonalGaussianDistribution(hidden_states);
+    auto posterior = dit::DiagonalGaussianDistribution(hidden_states);
     return AutoencoderKLOutput(posterior);
   }
 
@@ -1742,7 +1746,7 @@ class AutoencoderKLWanImpl : public torch::nn::Module,
 
   DecoderOutput forward_(torch::Tensor sample, bool sample_posterior = false) {
     torch::Tensor x = sample;
-    DiagonalGaussianDistribution posterior = encode(x).latent_dist;
+    dit::DiagonalGaussianDistribution posterior = encode(x).latent_dist;
 
     if (sample_posterior) {
       x = posterior.sample(42);

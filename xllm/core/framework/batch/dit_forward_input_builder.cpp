@@ -77,9 +77,7 @@ DiTForwardInput DiTForwardInputBuilder::build_forward_input() const {
 
   const size_t batch_size = requests_.size();
   model_params.prompts.reserve(batch_size);
-  model_params.prompts_2.reserve(batch_size);
   model_params.negative_prompts.reserve(batch_size);
-  model_params.negative_prompts_2.reserve(batch_size);
   for (const auto& request : requests_) {
     const auto& generation_params = request->state().generation_params();
     CHECK(model_params.generation_params == generation_params)
@@ -90,17 +88,8 @@ DiTForwardInput DiTForwardInputBuilder::build_forward_input() const {
       model_params.prompts.emplace_back(input_params.prompt);
     }
 
-    if (!input_params.prompt_2.empty()) {
-      model_params.prompts_2.emplace_back(input_params.prompt_2);
-    }
-
     if (!input_params.negative_prompt.empty()) {
       model_params.negative_prompts.emplace_back(input_params.negative_prompt);
-    }
-
-    if (!input_params.negative_prompt_2.empty()) {
-      model_params.negative_prompts_2.emplace_back(
-          input_params.negative_prompt_2);
     }
 
     if (!input_params.audio_prompt_text.empty() &&
@@ -113,16 +102,8 @@ DiTForwardInput DiTForwardInputBuilder::build_forward_input() const {
     model_params.prompts.clear();
   }
 
-  if (model_params.prompts_2.size() != requests_.size()) {
-    model_params.prompts_2.clear();
-  }
-
   if (model_params.negative_prompts.size() != requests_.size()) {
     model_params.negative_prompts.clear();
-  }
-
-  if (model_params.negative_prompts_2.size() != requests_.size()) {
-    model_params.negative_prompts_2.clear();
   }
 
   const DiTMediaSources& first_media_sources =

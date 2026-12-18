@@ -126,12 +126,8 @@ class DiTGenerationParams final {
 struct DiTInputParams {
   // Primary input text description for image generation
   std::string prompt;
-  // Secondary prompt for additional details (e.g., color, lighting)
-  std::string prompt_2;
   // Negative prompt to exclude low-quality features
   std::string negative_prompt;
-  // Secondary negative prompt to exclude additional unwanted features
-  std::string negative_prompt_2;
 
   DiTMediaSources media_sources;
 

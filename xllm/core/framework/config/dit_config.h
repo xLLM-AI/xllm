@@ -63,8 +63,7 @@ class DiTConfig final {
          "dit_sparse_attention_pool_size",
          "dit_sparse_attention_sparse_start_step",
          "dit_sparse_attention_version",
-         "dit_sparse_attention_mask_refresh_steps",
-         "max_sequence_length"}};
+         "dit_sparse_attention_mask_refresh_steps"}};
     return kOptionCategory;
   }
 
@@ -106,8 +105,6 @@ class DiTConfig final {
   PROPERTY(std::string, dit_sparse_attention_version) = "rain_fusion";
 
   PROPERTY(int64_t, dit_sparse_attention_mask_refresh_steps) = 1;
-
-  PROPERTY(int32_t, max_sequence_length) = 0;
 
   PROPERTY(bool, dit_minimax_h3_video_vae_fp16) = false;
 };

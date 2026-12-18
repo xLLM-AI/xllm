@@ -41,14 +41,8 @@ class DiTModelParams final {
   // Primary input text description for image generation.
   std::vector<std::string> prompts;
 
-  // Secondary prompt for additional details (e.g., color, lighting).
-  std::vector<std::string> prompts_2;
-
   // Negative prompt to exclude low-quality features.
   std::vector<std::string> negative_prompts;
-
-  // Secondary negative prompt to exclude additional unwanted features.
-  std::vector<std::string> negative_prompts_2;
 
   DiTMediaSources media_sources;
   DiTTensorSources tensor_sources;

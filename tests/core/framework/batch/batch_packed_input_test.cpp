@@ -131,11 +131,8 @@ void expect_dit_forward_input_eq(const DiTForwardInput& actual,
                                  const DiTForwardInput& expected) {
   EXPECT_EQ(actual.model_params.batch_size, expected.model_params.batch_size);
   EXPECT_EQ(actual.model_params.prompts, expected.model_params.prompts);
-  EXPECT_EQ(actual.model_params.prompts_2, expected.model_params.prompts_2);
   EXPECT_EQ(actual.model_params.negative_prompts,
             expected.model_params.negative_prompts);
-  EXPECT_EQ(actual.model_params.negative_prompts_2,
-            expected.model_params.negative_prompts_2);
   EXPECT_EQ(actual.model_params.audio_prompt_text,
             expected.model_params.audio_prompt_text);
   EXPECT_EQ(actual.model_params.generation_params,
@@ -776,7 +773,7 @@ TEST(BatchPackedInputTest, NativeDomainsRejectUnsupportedPackedSchemas) {
 
   for (const auto& packed_input : packed_inputs) {
     ASSERT_GE(packed_input.payload().size(), 40u);
-    for (int32_t version : {0, 2, 4, 6, 16, 22, 127}) {
+    for (int32_t version : {0, 2, 4, 6, 16, 22, 23, 127}) {
       SCOPED_TRACE(version);
       std::string payload = packed_input.payload();
       payload[8] = static_cast<char>(version);
@@ -1278,11 +1275,8 @@ TEST(BatchPackedInputTest,
   DiTForwardInput dit_input;
   dit_input.model_params.batch_size = 2;
   dit_input.model_params.prompts = {"first prompt", "second prompt"};
-  dit_input.model_params.prompts_2 = {"first detail", "second detail"};
   dit_input.model_params.negative_prompts = {"first exclusion",
                                              "second exclusion"};
-  dit_input.model_params.negative_prompts_2 = {"first negative detail",
-                                               "second negative detail"};
   dit_input.model_params.audio_prompt_text = "spoken prompt transcript";
   dit_input.model_params.media_sources.add(
       "unknown", "image", torch::tensor({1, 2}, torch::dtype(torch::kUInt8)));
@@ -1408,9 +1402,7 @@ TEST(BatchPackedInputTest,
     DiTModelParams source;
     source.batch_size = 1;
     source.prompts = {"prompt"};
-    source.prompts_2 = {"detail"};
     source.negative_prompts = {"exclusion"};
-    source.negative_prompts_2 = {"negative detail"};
     source.audio_prompt_text = "spoken transcript";
     source.generation_params.width = 640;
     source.generation_params.seed = 0;
@@ -1439,10 +1431,7 @@ TEST(BatchPackedInputTest,
 
   EXPECT_EQ(prepared.batch_size, 1);
   EXPECT_EQ(prepared.prompts, std::vector<std::string>{"prompt"});
-  EXPECT_EQ(prepared.prompts_2, std::vector<std::string>{"detail"});
   EXPECT_EQ(prepared.negative_prompts, std::vector<std::string>{"exclusion"});
-  EXPECT_EQ(prepared.negative_prompts_2,
-            std::vector<std::string>{"negative detail"});
   EXPECT_EQ(prepared.audio_prompt_text, "spoken transcript");
   EXPECT_EQ(prepared.generation_params.width, 640);
   EXPECT_EQ(prepared.generation_params.seed, 0);

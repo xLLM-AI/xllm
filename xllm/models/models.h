@@ -16,10 +16,6 @@ limitations under the License.
 #pragma once
 
 #if defined(USE_NPU)
-#include "dit/pipelines/pipeline_flux.h"                 // IWYU pragma: keep
-#include "dit/pipelines/pipeline_flux2.h"                // IWYU pragma: keep
-#include "dit/pipelines/pipeline_flux_control.h"         // IWYU pragma: keep
-#include "dit/pipelines/pipeline_flux_fill.h"            // IWYU pragma: keep
 #include "dit/pipelines/pipeline_qwenimage_edit_plus.h"  // IWYU pragma: keep
 #include "dit/pipelines/pipeline_wan_i2v.h"              // IWYU pragma: keep
 #include "llm/deepseek_v4.h"                             // IWYU pragma: keep
@@ -41,31 +37,28 @@ limitations under the License.
 #include "vlm/qwen3_vl.h"                                // IWYU pragma: keep
 
 #elif defined(USE_MLU)
-#include "dit/pipelines/pipeline_flux.h"          // IWYU pragma: keep
-#include "dit/pipelines/pipeline_flux_control.h"  // IWYU pragma: keep
-#include "dit/pipelines/pipeline_flux_fill.h"     // IWYU pragma: keep
-#include "llm/deepseek_v2.h"                      // IWYU pragma: keep
-#include "llm/deepseek_v3.h"                      // IWYU pragma: keep
-#include "llm/deepseek_v32.h"                     // IWYU pragma: keep
-#include "llm/glm5.h"                             // IWYU pragma: keep
-#include "llm/glm52.h"                            // IWYU pragma: keep
-#include "llm/glm5_next.h"                        // IWYU pragma: keep
-#include "llm/mlu/deepseek_mtp.h"                 // IWYU pragma: keep
-#include "llm/mlu/deepseek_v4.h"                  // IWYU pragma: keep
-#include "llm/mlu/deepseek_v4_mtp.h"              // IWYU pragma: keep
-#include "llm/mlu/glm5_mtp.h"                     // IWYU pragma: keep
-#include "llm/mlu/glm5_next.h"                    // IWYU pragma: keep
-#include "llm/mlu/glm5_next_mtp.h"                // IWYU pragma: keep
-#include "llm/mlu/qwen3_5_mtp.h"                  // IWYU pragma: keep
-#include "llm/mtp_model_base.h"                   // IWYU pragma: keep
-#include "llm/qwen2.h"                            // IWYU pragma: keep
-#include "llm/qwen3.h"                            // IWYU pragma: keep
-#include "llm/qwen3_moe.h"                        // IWYU pragma: keep
-#include "vlm/qwen2_5_vl.h"                       // IWYU pragma: keep
-#include "vlm/qwen2_vl.h"                         // IWYU pragma: keep
-#include "vlm/qwen3_5.h"                          // IWYU pragma: keep
-#include "vlm/qwen3_vl.h"                         // IWYU pragma: keep
-#include "vlm/qwen3_vl_moe.h"                     // IWYU pragma: keep
+#include "llm/deepseek_v2.h"          // IWYU pragma: keep
+#include "llm/deepseek_v3.h"          // IWYU pragma: keep
+#include "llm/deepseek_v32.h"         // IWYU pragma: keep
+#include "llm/glm5.h"                 // IWYU pragma: keep
+#include "llm/glm52.h"                // IWYU pragma: keep
+#include "llm/glm5_next.h"            // IWYU pragma: keep
+#include "llm/mlu/deepseek_mtp.h"     // IWYU pragma: keep
+#include "llm/mlu/deepseek_v4.h"      // IWYU pragma: keep
+#include "llm/mlu/deepseek_v4_mtp.h"  // IWYU pragma: keep
+#include "llm/mlu/glm5_mtp.h"         // IWYU pragma: keep
+#include "llm/mlu/glm5_next.h"        // IWYU pragma: keep
+#include "llm/mlu/glm5_next_mtp.h"    // IWYU pragma: keep
+#include "llm/mlu/qwen3_5_mtp.h"      // IWYU pragma: keep
+#include "llm/mtp_model_base.h"       // IWYU pragma: keep
+#include "llm/qwen2.h"                // IWYU pragma: keep
+#include "llm/qwen3.h"                // IWYU pragma: keep
+#include "llm/qwen3_moe.h"            // IWYU pragma: keep
+#include "vlm/qwen2_5_vl.h"           // IWYU pragma: keep
+#include "vlm/qwen2_vl.h"             // IWYU pragma: keep
+#include "vlm/qwen3_5.h"              // IWYU pragma: keep
+#include "vlm/qwen3_vl.h"             // IWYU pragma: keep
+#include "vlm/qwen3_vl_moe.h"         // IWYU pragma: keep
 #elif defined(USE_ILU)
 #include "llm/qwen2.h"      // IWYU pragma: keep
 #include "llm/qwen3.h"      // IWYU pragma: keep
@@ -87,7 +80,6 @@ limitations under the License.
 #include "vlm/qwen3_vl.h"                             // IWYU pragma: keep
 #include "vlm/qwen3_vl_moe.h"                         // IWYU pragma: keep
 #elif defined(USE_DCU)
-#include "dit/pipelines/pipeline_flux.h"                 // IWYU pragma: keep
 #include "dit/pipelines/pipeline_qwenimage_edit_plus.h"  // IWYU pragma: keep
 #include "dit/pipelines/pipeline_wan_i2v.h"              // IWYU pragma: keep
 #include "llm/deepseek_v2.h"                             // IWYU pragma: keep

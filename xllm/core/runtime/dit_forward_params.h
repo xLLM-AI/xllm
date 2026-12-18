@@ -52,28 +52,10 @@ class DiTForwardInput final {
     }
     os << "]" << std::endl;
 
-    os << "prompts_2: [";
-    for (size_t i = 0; i < model_params.prompts_2.size(); ++i) {
-      os << "\"" << model_params.prompts_2[i] << "\"";
-      if (i < model_params.prompts_2.size() - 1) {
-        os << ", ";
-      }
-    }
-    os << "]" << std::endl;
-
     os << "negative_prompts: [";
     for (size_t i = 0; i < model_params.negative_prompts.size(); ++i) {
       os << "\"" << model_params.negative_prompts[i] << "\"";
       if (i < model_params.negative_prompts.size() - 1) {
-        os << ", ";
-      }
-    }
-    os << "]" << std::endl;
-
-    os << "negative_prompts_2: [";
-    for (size_t i = 0; i < model_params.negative_prompts_2.size(); ++i) {
-      os << "\"" << model_params.negative_prompts_2[i] << "\"";
-      if (i < model_params.negative_prompts_2.size() - 1) {
         os << ", ";
       }
     }

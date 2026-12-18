@@ -20,16 +20,19 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/parallel_config.h"
+#include "core/framework/model_context/model_context.h"
 #include "core/framework/model_loader/dit_model_loader.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/framework/state_dict/utils.h"
@@ -43,12 +46,8 @@ limitations under the License.
 #include "models/dit/utils/util.h"
 
 #if defined(USE_NPU)
-#include "core/layers/npu/loader/rolling_weight_buffer.h"
-#endif
-#include "framework/model_context/model_context.h"
-#include "models/dit/transformers/transformer_flux.h"
-#if defined(USE_NPU)
 #include "core/kernels/npu/xllm_ops/xllm_ops_api.h"
+#include "core/layers/npu/loader/rolling_weight_buffer.h"
 #include "models/dit/utils/dit_block_weight_manager.h"
 #include "torch_npu/csrc/aten/CustomFunctions.h"
 #endif
@@ -1181,20 +1180,25 @@ class WanRotaryPosEmbedImpl : public torch::nn::Module {
   void compute_freqs() {
     std::vector<torch::Tensor> freqs_cos_list;
     std::vector<torch::Tensor> freqs_sin_list;
+    freqs_cos_list.reserve(3);
+    freqs_sin_list.reserve(3);
 
+    const auto positions = torch::arange(
+        max_seq_len_, torch::dtype(torch::kFloat32).device(options_.device()));
     for (int64_t dim : {t_dim_, h_dim_, w_dim_}) {
-      torch::Tensor pos = torch::arange(
-          0,
-          max_seq_len_,
-          torch::dtype(torch::kFloat32).device(options_.device()));
-      torch::Tensor rotary_embed = get_1d_rotary_pos_embed(
-          dim, pos, theta_, true, 1.0, 1.0, true, torch::kFloat64);
-
-      torch::Tensor cos_vals = rotary_embed[0];
-      torch::Tensor sin_vals = rotary_embed[1];
-
-      freqs_cos_list.push_back(cos_vals);
-      freqs_sin_list.push_back(sin_vals);
+      CHECK_EQ(dim % 2, 0) << "Rotary dimension must be even";
+      auto indices = torch::arange(
+          0, dim, 2, torch::dtype(torch::kFloat64).device(options_.device()));
+      auto freqs = 1.0 / torch::pow(theta_, indices / dim);
+      auto angles = torch::einsum("s,d->sd", {positions, freqs});
+#if defined(USE_NPU)
+      angles = angles.to(torch::kFloat32);
+#endif
+      // Wan interleaves the two coordinates of each rotary pair.
+      freqs_cos_list.emplace_back(
+          torch::cos(angles).repeat_interleave(2, -1).to(torch::kFloat32));
+      freqs_sin_list.emplace_back(
+          torch::sin(angles).repeat_interleave(2, -1).to(torch::kFloat32));
     }
 
     freqs_cos_ = torch::cat(freqs_cos_list, -1);

@@ -23,7 +23,6 @@ support across families.
 
 | Family | Recipes |
 | --- | --- |
-| Flux | [Flux](/en/cookbook/diffusion_models/flux/flux/), [Flux2](/en/cookbook/diffusion_models/flux/flux2/) |
 | Wan | [Wan2.1](/en/cookbook/diffusion_models/wan/wan2_1/), [Wan2.2](/en/cookbook/diffusion_models/wan/wan2_2/) |
 | Qwen-Image | [Qwen-Image](/en/cookbook/diffusion_models/qwen_image/qwen_image/) |
 | MiniMax | [MiniMax-H3](/en/cookbook/diffusion_models/minimax/minimax_h3/) |
