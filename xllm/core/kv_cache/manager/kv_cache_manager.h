@@ -165,8 +165,8 @@ class KVCacheManager {
   virtual size_t block_resource_units(BlockType type, size_t count) const;
   virtual size_t admission_capacity(int32_t dp_rank) const;
   virtual int32_t block_size() const;
-  // Run on the scheduler thread after admission has been stopped, before
-  // releasing device mappings. Live aliases prevent eviction.
+  // Run on the scheduler after stopping admission. Live device blocks
+  // prevent suspension, including those not yet published to the prefix cache.
   bool evict_device_prefix_cache();
 
   virtual std::vector<size_t> num_blocks_in_prefix_cache() const;

@@ -30,6 +30,7 @@ limitations under the License.
 namespace xllm {
 
 class DistributedWorkerManager;
+class KVCacheManager;
 class ModelLoader;
 
 // Coordinates one model's preparation, suspension and restoration across
@@ -62,7 +63,8 @@ class ModelResidencyCoordinator final {
       std::unordered_map<std::string, std::vector<WeightSegment>>&
           model_weight_segments) const;
 
-  bool sleep(MasterStatus master_status);
+  // Admission must be closed before draining device cache users.
+  bool sleep(MasterStatus master_status, KVCacheManager& cache);
   bool wakeup(const WakeupOptions& options);
   // Admission remains closed until every worker confirms a prepared wakeup.
   // This query does not wait for an in-progress allocator transition.
