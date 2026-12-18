@@ -96,33 +96,18 @@ bool support_pdl();
 
 std::string path_to_uri_so_lib(const std::string& uri);
 
-std::string determine_attention_backend(int64_t pos_encoding_mode,
-                                        bool use_fp16_qk_reduction,
-                                        bool use_custom_mask);
-
-std::string get_batch_prefill_uri(const std::string& backend,
-                                  torch::ScalarType dtype_q,
+std::string get_batch_prefill_uri(torch::ScalarType dtype_q,
                                   torch::ScalarType dtype_kv,
                                   torch::ScalarType dtype_o,
                                   torch::ScalarType dtype_idx,
-                                  int64_t head_dim_qk,
-                                  int64_t head_dim_vo,
-                                  int64_t pos_encoding_mode,
-                                  bool use_sliding_window,
-                                  bool use_logits_soft_cap,
-                                  bool use_fp16_qk_reduction);
+                                  int64_t head_dim,
+                                  bool paged);
 
 std::string get_batch_decode_uri(torch::ScalarType dtype_q,
                                  torch::ScalarType dtype_kv,
                                  torch::ScalarType dtype_o,
                                  torch::ScalarType dtype_idx,
-                                 int64_t head_dim_qk,
-                                 int64_t head_dim_vo,
-                                 int64_t pos_encoding_mode,
-                                 bool use_sliding_window,
-                                 bool use_logits_soft_cap);
-
-std::tuple<torch::Tensor, double> split_scale_param(const torch::Tensor& scale);
+                                 int64_t head_dim);
 
 #if !defined(USE_DCU)
 DLDataType to_dl_data_type(torch::ScalarType scalar_type);

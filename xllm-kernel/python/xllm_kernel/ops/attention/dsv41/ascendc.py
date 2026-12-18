@@ -14,7 +14,6 @@ for operation, domain in zip(
     ASCENDC_OPERATIONS,
     (
         "Device query offsets, committed compressed lengths and optional residual lengths on Ascend A3.",
-        "Paged INT8 index keys with FP16 scales and optional sparse candidate blocks on Ascend A3.",
         "Device-side candidate counts and committed lengths for sparse QLI on Ascend A3.",
         "Paged INT8 index keys with candidate block IDs and per-row valid block counts on Ascend A3.",
     ),

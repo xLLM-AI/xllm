@@ -1,104 +1,55 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
-"""Paged INT8 QLI with candidate-block selection and reuse on Ascend A3."""
+"""Shared length and tiling inputs for the V4.1 QLI and sparse MLA kernels."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
-from xllm_kernel.ops.attention.dsv41 import _INDEXER, _INDEXER_METADATA, _INDEXER_V3, _SPARSE_INDEXER_METADATA
+import torch
+
+from xllm_kernel.ops.attention import max_query_length
+from xllm_kernel.ops.attention.dsv41 import _INDEXER_METADATA, _INDEXER_V3, _SPARSE_INDEXER_METADATA
 
 if TYPE_CHECKING:
-    import torch
+    from collections.abc import Sequence
+
+# quant_lightning_indexer_v2_va_tiling.h caps 64-block multiples at this value.
+CANDIDATE_TOPK_BLOCKS_FIX = 2048
 
 
-def quant_lightning_indexer_v2_metadata_va(
-    query_offsets: torch.Tensor,
-    committed_lengths: torch.Tensor,
-    residual_lengths: torch.Tensor | None,
-    query_heads: int,
-    head_dim: int,
-    topk: int,
-    max_query_len: int,
-    max_committed_len: int,
-    compression_ratio: int,
-) -> torch.Tensor:
-    return _INDEXER_METADATA.get_prepared().function(
-        query_offsets,
-        committed_lengths,
-        residual_lengths,
-        query_heads,
-        head_dim,
-        topk,
-        max_query_len,
-        max_committed_len,
-        compression_ratio,
-    )
+class CompressedAttentionMetadata:
+    def __init__(
+        self, offsets: torch.Tensor, lengths: torch.Tensor, host_offsets: Sequence[int], ratio: int, topk: int
+    ) -> None:
+        self.offsets = offsets
+        self.ratio = ratio
+        self.topk = topk
+        self.host_offsets = host_offsets
+        self.committed = lengths if ratio == 1 else torch.div(lengths, ratio, rounding_mode="floor")
+        self.residual = None if ratio == 1 else lengths.remainder(ratio)
+        self._tiling: dict[bool, torch.Tensor] = {}
+        self.mla_tiling: torch.Tensor | None = None
 
+    def record_stream(self, stream: torch.Stream) -> None:
+        for tensor in (self.committed, self.residual, self.mla_tiling, *self._tiling.values()):
+            if tensor is not None:
+                tensor.record_stream(stream)
 
-def quant_lightning_indexer_v2_va(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    weights: torch.Tensor,
-    query_scale: torch.Tensor,
-    key_scale: torch.Tensor,
-    query_offsets: torch.Tensor,
-    committed_lengths: torch.Tensor,
-    residual_lengths: torch.Tensor | None,
-    block_table: torch.Tensor,
-    metadata: torch.Tensor,
-    candidate_blocks: torch.Tensor | None,
-    topk: int,
-    max_query_len: int,
-    compression_ratio: int,
-    candidate_mode: int,
-    candidate_count: int,
-    candidate_block_size: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    return _INDEXER.get_prepared().function(
-        query,
-        key,
-        weights,
-        query_scale,
-        key_scale,
-        query_offsets,
-        committed_lengths,
-        residual_lengths,
-        block_table,
-        metadata,
-        candidate_blocks,
-        topk,
-        max_query_len,
-        compression_ratio,
-        candidate_mode,
-        candidate_count,
-        candidate_block_size,
-    )
-
-
-def quant_sparse_lightning_indexer_metadata(
-    query_offsets: torch.Tensor,
-    committed_lengths: torch.Tensor,
-    residual_lengths: torch.Tensor | None,
-    candidate_lengths: torch.Tensor,
-    query_heads: int,
-    head_dim: int,
-    topk: int,
-    max_query_len: int,
-    max_committed_len: int,
-    compression_ratio: int,
-) -> torch.Tensor:
-    return _SPARSE_INDEXER_METADATA.get_prepared().function(
-        query_offsets,
-        committed_lengths,
-        residual_lengths,
-        candidate_lengths,
-        query_heads,
-        head_dim,
-        topk,
-        max_query_len,
-        max_committed_len,
-        compression_ratio,
-    )
+    def indexer_tiling(
+        self, heads: int, key: torch.Tensor, table: torch.Tensor, counts: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        sparse = counts is not None
+        if sparse not in self._tiling:
+            op = _SPARSE_INDEXER_METADATA if sparse else _INDEXER_METADATA
+            args: tuple[torch.Tensor | None, ...] = (self.offsets, self.committed, self.residual)
+            if counts is not None:
+                args = (*args, counts)
+            max_q = max_query_length(self.host_offsets)
+            capacity = table.size(1) * key.size(1)
+            self._tiling[sparse] = op.get_prepared().function(
+                *args, heads, key.size(-1), self.topk, max_q, capacity, self.ratio
+            )
+        return self._tiling[sparse]
 
 
 def quant_lightning_indexer_v3(
@@ -107,38 +58,37 @@ def quant_lightning_indexer_v3(
     weights: torch.Tensor,
     query_scale: torch.Tensor,
     key_scale: torch.Tensor,
-    query_offsets: torch.Tensor,
-    committed_lengths: torch.Tensor,
-    residual_lengths: torch.Tensor | None,
     block_table: torch.Tensor,
-    metadata: torch.Tensor,
-    candidate_blocks: torch.Tensor | None,
-    candidate_lengths: torch.Tensor | None,
-    topk: int,
-    max_query_len: int,
-    compression_ratio: int,
-    candidate_mode: int,
-    candidate_count: int,
+    metadata: CompressedAttentionMetadata,
+    candidates: tuple[torch.Tensor, torch.Tensor] | None,
     candidate_block_size: int,
+    source_count: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return selected tokens, source candidate blocks and their device-resident counts."""
-    return _INDEXER_V3.get_prepared().function(
+    candidate_blocks, candidate_lengths = candidates if candidates is not None else (None, None)
+    tiling = metadata.indexer_tiling(query.size(1), key, block_table, candidate_lengths)
+    candidate_mode = 2 if candidate_blocks is not None else 1 if source_count is not None else 3
+    candidate_count = CANDIDATE_TOPK_BLOCKS_FIX if source_count is None else source_count
+    if candidate_blocks is not None:
+        candidate_count = candidate_blocks.size(-1)
+    result = _INDEXER_V3.get_prepared().function(
         query,
         key,
         weights,
         query_scale,
         key_scale,
-        query_offsets,
-        committed_lengths,
-        residual_lengths,
+        metadata.offsets,
+        metadata.committed,
+        metadata.residual,
         block_table,
-        metadata,
+        tiling,
         candidate_blocks,
         candidate_lengths,
-        topk,
-        max_query_len,
-        compression_ratio,
+        metadata.topk,
+        max_query_length(metadata.host_offsets),
+        metadata.ratio,
         candidate_mode,
         candidate_count,
         candidate_block_size,
     )
+    return cast("tuple[torch.Tensor, torch.Tensor, torch.Tensor]", result)

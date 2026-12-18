@@ -105,14 +105,14 @@ class VisionAttention(nn.Module):
         self.wqkv = nn.Linear(cfg.hidden, 3 * cfg.hidden, dtype=dtype)
         self.wo = nn.Linear(cfg.hidden, cfg.hidden, dtype=dtype)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, seq_ends: list[int]) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, q_cu_seq_lens: list[int]) -> torch.Tensor:
         n = x.size(0)
         qkv = self.wqkv(x).reshape(n, 3, self.heads, self.head_dim)
         qk = qkv[:, :2].flatten(1, 2).float()
         v = qkv[:, 2]
         if x.device.type == "npu":
             q, k = kernels.vision_rotary_mul(qk, cos, sin).to(x.dtype).chunk(2, dim=1)
-            out = kernels.vision_fusion_attention(q, k, v, actual_seq_lengths=seq_ends)
+            out = kernels.vision_fusion_attention(q, k, v, q_cu_seq_lens=q_cu_seq_lens)
         else:
             left, right = qk.chunk(2, dim=-1)
             q, k = torch.cat((left * cos - right * sin, right * cos + left * sin), dim=-1).to(x.dtype).chunk(2, dim=1)
@@ -143,8 +143,8 @@ class VisionBlock(nn.Module):
         self.norm2 = _VisionRMSNorm(cfg.hidden)
         self.mlp = VisionMLP(cfg, dtype)
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, seq_ends: list[int]) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), cos, sin, seq_ends)
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, q_cu_seq_lens: list[int]) -> torch.Tensor:
+        x = x + self.attn(self.norm1(x), cos, sin, q_cu_seq_lens)
         return x + self.mlp(self.norm2(x))
 
 
@@ -161,9 +161,9 @@ class VisionTower(nn.Module):
         x = self.patch_embed.proj(patches.flatten(1).to(self.patch_embed.proj.weight.dtype))
         cos, sin = _rotary_table(self.cfg, shapes, x.device)
         sizes = [h * w for h, w in shapes]
-        seq_ends = list(accumulate(sizes))
+        q_cu_seq_lens = list(accumulate(sizes, initial=0))
         for block in self.blocks:
-            x = block(x, cos, sin, seq_ends)
+            x = block(x, cos, sin, q_cu_seq_lens)
         return self.norm(x).split(sizes)
 
 

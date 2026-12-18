@@ -429,8 +429,8 @@ def test_glm_indexer_projection_overlap_matches_serial(
             scales.copy_(scale.reshape_as(scales))
 
     ctx = SimpleNamespace(
-        actual_seq_q=[3],
-        actual_seq_kv=[3],
+        q_cu_seq_lens=[0, 3],
+        kv_seq_lens=[3],
         cp_context=None,
         index_cache=cache,
         index_cache_scale=scales,
@@ -445,15 +445,6 @@ def test_glm_indexer_projection_overlap_matches_serial(
         checksum = q.float().sum(dim=(1, 2)) + weights.float().sum(dim=1) + k.float().sum()
         return (checksum * 1024).round().to(torch.int32).view(-1, 1, 1).expand(-1, 1, indexer.topk)
 
-    def _select_out(*args: object) -> torch.Tensor:
-        indices, values = args[-2:]
-        assert indices.dtype == torch.int32
-        assert values.dtype == torch.bfloat16
-        assert values.shape == indices.shape
-        indices.copy_(_select(*args[:-2]))
-        values.zero_()
-        return indices
-
     def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, start: int) -> torch.Tensor:
         value = x[..., start : start + cos.size(-1)]
         c, s = cos[:, None, 0::2], sin[:, None, 0::2]
@@ -462,11 +453,11 @@ def test_glm_indexer_projection_overlap_matches_serial(
         value[..., 1::2] = odd * c + even * s
         return x
 
-    monkeypatch.setattr(glm5_2.kernels, "npu_inplace_partial_rotary_mul", _rope, raising=False)
-    monkeypatch.setattr(glm5_2.kernels, "lightning_indexer_out", _select_out, raising=False)
-    monkeypatch.setattr(glm5_2.kernels, "quant_lightning_indexer", _select, raising=False)
+    monkeypatch.setattr(kernels, "npu_inplace_partial_rotary_mul", _rope, raising=False)
+    monkeypatch.setattr(kernels, "lightning_indexer", _select, raising=False)
+    monkeypatch.setattr(kernels, "quant_lightning_indexer", _select, raising=False)
     monkeypatch.setattr(
-        glm5_2.kernels,
+        kernels,
         "dynamic_quant",
         lambda x: (x.round().to(torch.int8), torch.ones(x.shape[:-1], device=device)),
         raising=False,

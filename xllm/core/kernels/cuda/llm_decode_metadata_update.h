@@ -35,15 +35,14 @@ struct LlmDecodeMetadataUpdateParams {
   const int32_t* src_tokens;
   const int32_t* src_positions;
   const int32_t* src_new_cache_slots;
-  const int32_t* src_kv_seq_lens;
+  const int32_t* src_kv_seq_lens = nullptr;
   const int32_t* src_paged_kv_indptr;
   const int32_t* src_paged_kv_indices;
   const int32_t* src_paged_kv_last_page_len;
   int32_t* dst_tokens;
   int32_t* dst_positions;
   int32_t* dst_new_cache_slots;
-  int32_t* dst_kv_seq_lens;
-  int32_t* dst_kv_seq_lens_delta;
+  int32_t* dst_kv_seq_lens = nullptr;
   int32_t* dst_paged_kv_indptr;
   int32_t* dst_paged_kv_indices;
   int32_t* dst_paged_kv_last_page_len;

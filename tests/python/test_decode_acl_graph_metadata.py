@@ -36,7 +36,6 @@ def _metadata() -> SimpleNamespace:
         block_table=torch.tensor([[11, 0], [21, 22]], dtype=torch.int64),
         kv_seq_lens=torch.tensor([2, 5], dtype=torch.int64),
         kv_seq_lens_host_values=[2, 5],
-        kv_cu_seq_lens=None,
         q_cu_seq_lens=torch.arange(3, dtype=torch.int32),
         q_cu_seq_lens_host_values=[0, 1, 2],
         paged_kv_indptr=torch.tensor([0, 3], dtype=torch.int32),
@@ -231,8 +230,6 @@ def test_draft_graph_ignores_target_final_addresses_without_shared_layout(runner
 def test_capture_preserves_live_checkpoints_on_success_and_failure(
     runner: DecodeAclGraphRunner, no_padding: bool, capture_fails: bool
 ) -> None:
-    from xllm.python.attention.backend import LayerCache
-
     runner._enable_decode_no_padding = no_padding
     indices = torch.tensor([1, 3], dtype=torch.int64)
     conv = torch.arange(24, dtype=torch.float32).reshape(4, 3, 2)
@@ -539,9 +536,7 @@ def test_executor_reuses_non_causal_graph_and_falls_back_on_changed_layout(
     backend = SimpleNamespace(
         page_size=4,
         is_mla=False,
-        prepare_metadata=lambda metadata, **_kwargs: SimpleNamespace(
-            actual_seq_q=list(metadata.graph_q_cu_seq_lens_host_values[1:]), query_ends=None
-        ),
+        prepare_metadata=Mock(),
     )
     block_runner = DecodeAclGraphRunner(
         nn.Identity(),
@@ -627,9 +622,8 @@ def test_causal_and_non_causal_graph_buffer_ownership(
 ) -> None:
     runner.num_speculative_tokens = 3
     runner.attention_backend.prepare_metadata = lambda metadata, **_kwargs: SimpleNamespace(
-        actual_seq_q=metadata.q_cu_seq_lens_host_values[1:],
-        actual_seq_kv=list(metadata.kv_seq_lens_host_values),
-        query_ends=metadata.q_cu_seq_lens_host_values[1:],
+        q_cu_seq_lens=metadata.q_cu_seq_lens_host_values,
+        kv_seq_lens=list(metadata.kv_seq_lens_host_values),
     )
     tokens = torch.arange(2, dtype=torch.int32)
     token_metadata = _metadata()

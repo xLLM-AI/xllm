@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "core/platform/platform.h"
 #include "cuda_ops_api.h"
 
 namespace xllm::kernel::cuda {
@@ -25,17 +26,12 @@ void batch_prefill(const std::string& uri,
                    torch::Tensor key,
                    torch::Tensor value,
                    torch::Tensor q_cu_seq_lens,
-                   torch::Tensor kv_cu_seq_lens,
                    int64_t sliding_window,
                    double sm_scale,
                    torch::Tensor output,
                    std::optional<torch::Tensor>& output_lse) {
-  std::string backend =
-      determine_attention_backend(/*pos_encoding_mode=*/0,
-                                  /*use_fp16_qk_reduction=*/false,
-                                  /*use_custom_mask=*/false);
-
-  if (backend == "fa2") {
+  const auto indptr = to_ffi_tensor(q_cu_seq_lens);
+  if (!Platform::is_support_sm90a()) {
     get_function(uri, "ragged_run")(
         to_ffi_tensor(float_workspace_buffer),
         to_ffi_tensor(int_workspace_buffer),
@@ -43,8 +39,8 @@ void batch_prefill(const std::string& uri,
         to_ffi_tensor(query),
         to_ffi_tensor(key),
         to_ffi_tensor(value),
-        to_ffi_tensor(q_cu_seq_lens),
-        to_ffi_tensor(kv_cu_seq_lens),
+        indptr,
+        indptr,
         to_ffi_tensor(output),
         output_lse.has_value() ? to_ffi_tensor(output_lse.value())
                                : ffi::Optional<ffi::Tensor>(),
@@ -63,9 +59,7 @@ void batch_prefill(const std::string& uri,
         /*rope_rcp_scale=*/1.0,
         /*rope_rcp_theta=*/1.0 / 10000.0,
         /*token_pos_in_items_len=*/0);
-  } else if (backend == "fa3") {
-    auto [scale_v_tensor, scale_v_scalar] = split_scale_param(torch::Tensor());
-
+  } else {
     get_function(uri, "ragged_run")(
         to_ffi_tensor(float_workspace_buffer),
         to_ffi_tensor(int_workspace_buffer),
@@ -73,8 +67,8 @@ void batch_prefill(const std::string& uri,
         to_ffi_tensor(query),
         to_ffi_tensor(key),
         to_ffi_tensor(value),
-        to_ffi_tensor(q_cu_seq_lens),
-        to_ffi_tensor(kv_cu_seq_lens),
+        indptr,
+        indptr,
         to_ffi_tensor(output),
         output_lse.has_value() ? to_ffi_tensor(output_lse.value())
                                : ffi::Optional<ffi::Tensor>(),
@@ -85,11 +79,10 @@ void batch_prefill(const std::string& uri,
         /*maybe_prefix_len_ptr=*/ffi::Optional<ffi::Tensor>(),
         /*maybe_token_pos_in_items_ptr=*/ffi::Optional<ffi::Tensor>(),
         /*maybe_max_item_len_ptr=*/ffi::Optional<ffi::Tensor>(),
-        scale_v_tensor.defined() ? to_ffi_tensor(scale_v_tensor)
-                                 : ffi::Optional<ffi::Tensor>(),
+        /*scale_v=*/ffi::Optional<ffi::Tensor>(),
         /*logits_soft_cap=*/0.0,
         sm_scale,
-        scale_v_scalar,
+        /*scale_v_scalar=*/1.0,
         /*token_pos_in_items_len=*/0);
   }
 }

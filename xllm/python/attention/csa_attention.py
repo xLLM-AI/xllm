@@ -31,15 +31,14 @@ attention kernel.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import accumulate, pairwise
+from itertools import pairwise
 from typing import TYPE_CHECKING, cast
 
 import torch
+from xllm_kernel.ops.attention import dsv4, max_query_length
+from xllm_kernel.ops.attention.dsa import indexer as dsa_indexer
 
-from xllm.python.attention.backend import (
-    AttentionBackend,
-    LayerCache,
-)
+from xllm.python.attention.backend import AttentionBackend, LayerCache
 from xllm.python.attention.dsa_metadata import (
     DSA_CACHE_SLIDING_WINDOW,
     DSA_CACHE_TOKEN,
@@ -58,55 +57,21 @@ if TYPE_CHECKING:
     from xllm.python.layers.attention import Attention
     from xllm.python.model_executor.v4_cp_context import DeepseekV4CpContext
 
-# Official DeepSeek-V4 layer type names. Compression ratios are the runtime
-# representation used by the C++ cache metadata contract.
-SLIDING_ATTENTION = "sliding_attention"
-COMPRESSED_SPARSE_ATTENTION = "compressed_sparse_attention"
-HEAVILY_COMPRESSED_ATTENTION = "heavily_compressed_attention"
-
-_ATTENTION_TYPE_BY_COMPRESS_RATIO = {
-    1: SLIDING_ATTENTION,
-    4: COMPRESSED_SPARSE_ATTENTION,
-    128: HEAVILY_COMPRESSED_ATTENTION,
-}
+_PACKED_FIELDS = ("kv_seq_lens", "q_cu_seq_lens", "c4_cos", "c4_sin", "c128_cos", "c128_sin")
+_GRAPH_FIELDS = (*_PACKED_FIELDS, "c1_metadata", "c4_metadata", "c128_metadata", "qli_metadata")
 
 
 @dataclass
 class _CompressedAttentionCacheMapping:
     """Per-layer resolved cache indices (mirrors C++ ``DsaCacheMapping``)."""
 
-    cmp_cache_idx: int = -1
-    index_cache_idx: int = -1
-    indexer_scale_cache_idx: int = -1
-    ori_cache_idx: int = -1
-    kv_state_cache_idx: int = -1
-    score_state_cache_idx: int = -1
-    index_kv_state_cache_idx: int = -1
-    index_score_state_cache_idx: int = -1
+    cmp_cache_idx: int
+    ori_cache_idx: int
 
     @classmethod
     def from_layer_caches(cls, caches: list[DSACacheInfo]) -> tuple[int, _CompressedAttentionCacheMapping]:
-        ratio = 1
-        token: list[int] = []
-        swa: list[int] = []
-        for index, info in enumerate(caches):
-            if info.cache_type == DSA_CACHE_TOKEN:
-                ratio = info.ratio
-                token.append(index)
-            elif info.cache_type == DSA_CACHE_SLIDING_WINDOW:
-                swa.append(index)
-        token.extend([-1] * 3)
-        swa.extend([-1] * 5)
-        return ratio, cls(
-            cmp_cache_idx=token[0],
-            index_cache_idx=token[1],
-            indexer_scale_cache_idx=token[2],
-            ori_cache_idx=swa[0],
-            kv_state_cache_idx=swa[1],
-            score_state_cache_idx=swa[2],
-            index_kv_state_cache_idx=swa[3],
-            index_score_state_cache_idx=swa[4],
-        )
+        swa = next(i for i, cache in enumerate(caches) if cache.cache_type == DSA_CACHE_SLIDING_WINDOW)
+        return caches[0].ratio, cls(0 if swa else -1, swa)
 
 
 class DsaAttentionBackend(AttentionBackend):
@@ -124,16 +89,14 @@ class DsaAttentionBackend(AttentionBackend):
         num_heads: int,
         index_topk: int,
         index_n_heads: int,
-        index_head_dim: int,
         rope_head_dim: int,
         device: torch.device,
-        dtype: torch.dtype,
         max_swa_kv_len: int | None = None,
         block_size: int = 128,
         history_ratios: list[int] | None = None,
     ) -> None:
         self.caches_info, self.group_infos = build_cache_specs(compress_ratios, block_size, n_layers, history_ratios)
-        self._cache_mappings: list[tuple[int, _CompressedAttentionCacheMapping]] = [
+        self._cache_mappings = [
             _CompressedAttentionCacheMapping.from_layer_caches(caches) for caches in self.caches_info
         ]
         self._layer_ratios = tuple(dict.fromkeys(ratio for ratio, _ in self._cache_mappings))
@@ -141,11 +104,9 @@ class DsaAttentionBackend(AttentionBackend):
         self.sliding_window = sliding_window
         self.index_topk = index_topk
         self.index_n_heads = index_n_heads
-        self.index_head_dim = index_head_dim
         self.rope_head_dim = rope_head_dim
         self.num_heads = num_heads
         self.device = device
-        self.dtype = dtype
         self._kv_caches: list[LayerCache] = []
         self._max_swa_kv_len = max_swa_kv_len
 
@@ -173,13 +134,16 @@ class DsaAttentionBackend(AttentionBackend):
         return tuple(tables)
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
+        index_cache = None
         if self.index_topk > 0:
-            for layer_id, ((_, mapping), cache) in enumerate(zip(self._cache_mappings, kv_caches, strict=False)):
-                if mapping.indexer_scale_cache_idx >= 0 and cache.index is not None:
+            for layer_id, ((ratio, _), cache) in enumerate(zip(self._cache_mappings, kv_caches, strict=False)):
+                if ratio == 4 and cache.index is not None:
+                    index_cache = cache.index
                     scale = cache.indexer_scale
                     if scale is None or scale.numel() == 0:
                         message = f"DeepSeek-V4 C4 layer {layer_id} requires an indexer scale cache"
                         raise ValueError(message)
+        self._index_cache = index_cache
         self._kv_caches = kv_caches
 
     def prepare(
@@ -198,7 +162,7 @@ class DsaAttentionBackend(AttentionBackend):
         self.prepare(metadata, graph_mode=True)
         refreshed = self._build_dsa_metadata_for_forward(metadata)
         self._build_inverse_input_sin(refreshed)
-        self._build_precomputed_metadata(refreshed, metadata)
+        self._build_precomputed_metadata(refreshed)
         self._copy_graph_dsa_metadata(persistent, refreshed)
 
     def reset_forward(self, metadata: AttentionMetadata) -> None:
@@ -221,6 +185,7 @@ class DsaAttentionBackend(AttentionBackend):
         dsa = self._build_dsa_metadata_for_forward(metadata)
         if cp_context is not None:
             dsa.v4_cp_context = cp_context
+            cp_context.global_lengths = dsa.q_cu_seq_lens, dsa.kv_seq_lens
             cp_context.global_rope_by_ratio = dsa.input_rope_by_ratio
             local_rope = {
                 pair: (cp_context.shard_rows(pair[0]), cp_context.shard_rows(pair[1]))
@@ -228,17 +193,12 @@ class DsaAttentionBackend(AttentionBackend):
             }
             dsa.input_rope_by_ratio = {ratio: local_rope[pair] for ratio, pair in dsa.input_rope_by_ratio.items()}
 
-            local_q = cp_context.local_q_seq_lens
             local_kv = cp_context.local_kv_seq_lens
-            dsa.seq_lens_q = torch.tensor(local_q, dtype=torch.int32, device=self.device)
-            dsa.actual_seq_lengths_query = torch.tensor(
-                list(accumulate(local_q, initial=0)), dtype=torch.int32, device=self.device
-            )
-            dsa.seq_lens = dsa.actual_seq_lengths_kv = torch.tensor(local_kv, dtype=torch.int32, device=self.device)
-            dsa.kv_cu_seq_lens = cp_context.local_kv_cu_seq_lens.to(self.device)
+            dsa.q_cu_seq_lens = torch.tensor(cp_context.local_q_cu_seq_lens, dtype=torch.int32, device=self.device)
+            dsa.kv_seq_lens = torch.tensor(local_kv, dtype=torch.int32, device=self.device)
             dsa.max_seq_len = max(local_kv, default=0)
         self._build_inverse_input_sin(dsa)
-        self._build_precomputed_metadata(dsa, metadata)
+        self._build_precomputed_metadata(dsa)
         metadata.dsa_metadata = dsa
 
     def _build_dsa_metadata_for_forward(
@@ -270,9 +230,7 @@ class DsaAttentionBackend(AttentionBackend):
             row_count = max(len(kv_seq_lens), len(q_cu_seq_lens) - 1, 1)
             if len(q_cu_seq_lens) == 1:
                 q_cu_seq_lens = range(row_count + 1)
-            dummy_kv_len = max(
-                self.index_topk, self.sliding_window, *(end - start for start, end in pairwise(q_cu_seq_lens))
-            )
+            dummy_kv_len = max(self.index_topk, self.sliding_window, max_query_length(q_cu_seq_lens))
             kv_seq_lens = [dummy_kv_len] * row_count
             host_device = kv_seq_lens_host.device if kv_seq_lens_host is not None else torch.device("cpu")
             multi_block_tables = self._build_empty_dp_block_tables(
@@ -292,6 +250,9 @@ class DsaAttentionBackend(AttentionBackend):
             enable_graph=enable_graph,
             graph_block_table_capacity_cols=graph_capacity_cols,
             max_seq_len=max_seq_len,
+        )
+        compressed_metadata.uses_packed_queries = getattr(metadata, "is_chunked_prefill", False) or (
+            getattr(metadata, "is_prefill", False) and len(metadata.q_cu_seq_lens_host_values) > 1
         )
         compressed_metadata.graph_token_capacity = int(getattr(metadata, "dsa_graph_token_capacity", 0) or 0)
         if getattr(metadata, "dsa_cos_sin", None) is not None:
@@ -367,24 +328,8 @@ class DsaAttentionBackend(AttentionBackend):
         if persistent.input_rope_by_ratio.keys() != refreshed.input_rope_by_ratio.keys():
             raise RuntimeError("ACL graph DSA RoPE ratio set changed")
 
-        tensor_fields = (
-            "seq_lens",
-            "seq_lens_q",
-            "actual_seq_lengths_kv",
-            "actual_seq_lengths_query",
-            "kv_cu_seq_lens",
-            "start_pos",
-            "c4_cos",
-            "c4_sin",
-            "c128_cos",
-            "c128_sin",
-            "c1_metadata",
-            "c4_metadata",
-            "c128_metadata",
-            "qli_metadata",
-        )
         copied_fields: dict[int, int] = {}
-        for field_name in tensor_fields:
+        for field_name in _GRAPH_FIELDS:
             target, source = getattr(persistent, field_name, None), getattr(refreshed, field_name, None)
             target_id, source_id = id(target), id(source)
             if copied_fields.get(target_id) != source_id:
@@ -427,7 +372,8 @@ class DsaAttentionBackend(AttentionBackend):
                     cls._copy_graph_tensor(target, source, f"input_rope[{ratio}].{name}")
                     copied_fields[target_id] = source_id
 
-        persistent.seq_lens_q_host = refreshed.seq_lens_q_host
+        persistent.q_cu_seq_lens_host_values = refreshed.q_cu_seq_lens_host_values
+        persistent.kv_seq_lens_host_values = refreshed.kv_seq_lens_host_values
         persistent.max_seq_len = refreshed.max_seq_len
         persistent.is_acl_graph = refreshed.is_acl_graph
         persistent.graph_token_capacity = refreshed.graph_token_capacity
@@ -510,9 +456,11 @@ class DsaAttentionBackend(AttentionBackend):
         v: torch.Tensor,
         layer: Attention,
         *,
-        compressor: Callable[[LayerCache, DsaMetadata, _CompressedAttentionCacheMapping], torch.Tensor | None]
+        compressor: Callable[[LayerCache, DsaMetadata, torch.Tensor | None], torch.Tensor | None] | None = None,
+        indexer: Callable[
+            [LayerCache, DsaMetadata, torch.Tensor | None, torch.Tensor, torch.Tensor | None], torch.Tensor
+        ]
         | None = None,
-        indexer: Callable[[LayerCache, DsaMetadata, _CompressedAttentionCacheMapping], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Run one sliding-attention, CSA, or HCA layer.
 
@@ -525,27 +473,26 @@ class DsaAttentionBackend(AttentionBackend):
         assert compressed_metadata is not None
         layer_id = layer.layer_id
         compress_ratio, mapping = self._cache_mappings[layer_id]
-        attention_type = _ATTENTION_TYPE_BY_COMPRESS_RATIO[compress_ratio]
         sparse_meta = getattr(compressed_metadata, f"c{compress_ratio}_metadata")
         if sparse_meta is None:
-            message = f"sparse metadata is missing for {attention_type}"
+            message = f"sparse metadata is missing for C{compress_ratio}"
             raise RuntimeError(message)
         layer_cache = self._kv_caches[layer_id]
-        cmp_kv = layer_cache.key
+        cmp_kv = layer_cache.key if compress_ratio > 1 else None
         cmp_slot = _get_layer_cache_tensor(compressed_metadata.slot_mappings, layer_id, mapping.cmp_cache_idx)
         cmp_block_table = _get_layer_cache_tensor(compressed_metadata.block_tables, layer_id, mapping.cmp_cache_idx)
-        if compress_ratio > 1 and cmp_kv is not None and cmp_slot is not None and compressor is None:
-            message = f"{attention_type} compressor is required"
-            raise RuntimeError(message)
-        if attention_type != COMPRESSED_SPARSE_ATTENTION or cmp_kv is None:
+        if cmp_kv is None or cmp_slot is None:
+            compressor = None
+        elif compressor is None:
+            raise RuntimeError(f"C{compress_ratio} compressor is required")
+        if compress_ratio != 4 or cmp_kv is None:
             indexer = None
         elif indexer is None:
             message = "CSA indexer is required for compressed_sparse_attention"
             raise RuntimeError(message)
-        is_prefill = metadata.is_chunked_prefill or (
-            metadata.is_prefill and len(metadata.q_cu_seq_lens_host_values) > 1
-        )
-        use_workspace = is_prefill and not metadata.is_chunked_prefill
+        elif cmp_block_table is None:
+            raise RuntimeError("missing index block table")
+        use_workspace = compressed_metadata.uses_packed_queries and not metadata.is_chunked_prefill
         ori_kv = layer_cache.swa
         ori_slot = _get_layer_cache_tensor(compressed_metadata.slot_mappings, layer_id, mapping.ori_cache_idx)
         ori_block_table = _get_layer_cache_tensor(compressed_metadata.block_tables, layer_id, mapping.ori_cache_idx)
@@ -553,8 +500,7 @@ class DsaAttentionBackend(AttentionBackend):
         if use_workspace:
             # A full prompt can overwrite its earlier tokens in the persistent SWA ring.
             if compressed_metadata.swa_workspace is None:
-                src_lens = compressed_metadata.seq_lens_q_host
-                dst_lens = src_lens if cp_ctx is None else cp_ctx.local_kv_seq_lens
+                dst_lens = compressed_metadata.kv_seq_lens_host_values if cp_ctx is None else cp_ctx.local_kv_seq_lens
                 block_size = self.page_size
                 block_counts = [(length + block_size - 1) // block_size for length in dst_lens]
                 table_cols = max(
@@ -562,21 +508,19 @@ class DsaAttentionBackend(AttentionBackend):
                 )
                 block_table: list[list[int]] = []
                 slots: list[int] = []
-                source_token_indices: list[int] | None = (
-                    []
-                    if cp_ctx is not None and any(src > dst for src, dst in zip(src_lens, dst_lens, strict=True))
-                    else None
-                )
+                source_token_indices = None
                 next_block = 1
-                source_offset = 0
-                for src_len, dst_len, blocks in zip(src_lens, dst_lens, block_counts, strict=True):
+                for (source_offset, end), dst_len, blocks in zip(
+                    pairwise(compressed_metadata.q_cu_seq_lens_host_values), dst_lens, block_counts, strict=True
+                ):
                     block_table.append(list(range(next_block, next_block + blocks)) + [0] * (table_cols - blocks))
-                    copy_len = min(src_len, dst_len)
+                    copy_len = min(end - source_offset, dst_len)
                     dst_end = next_block * block_size + dst_len
                     slots.extend(range(dst_end - copy_len, dst_end))
+                    if source_token_indices is None and cp_ctx is not None and source_offset + copy_len < end:
+                        source_token_indices = list(range(source_offset))
                     if source_token_indices is not None:
                         source_token_indices.extend(range(source_offset, source_offset + copy_len))
-                    source_offset += src_len
                     next_block += blocks
                 compressed_metadata.swa_workspace = (
                     k.new_zeros((next_block, block_size, *k.shape[1:])),
@@ -597,30 +541,23 @@ class DsaAttentionBackend(AttentionBackend):
             ori_kv_for_attn = ori_kv
             ori_block_table_for_attn = ori_block_table
 
-        if compressor is not None and cmp_kv is not None and cmp_slot is not None:
-            compressed = compressor(layer_cache, compressed_metadata, mapping)
+        if compressor is not None:
+            compressed = compressor(layer_cache, compressed_metadata, ori_block_table)
             scatter_by_slot(cmp_kv, cmp_slot, compressed)
 
-        compress_topk_idxs = indexer(layer_cache, compressed_metadata, mapping) if indexer is not None else None
+        compress_topk_idxs = (
+            indexer(layer_cache, compressed_metadata, ori_block_table, cast("torch.Tensor", cmp_block_table), cmp_slot)
+            if indexer is not None
+            else None
+        )
 
-        seq_q = compressed_metadata.actual_seq_lengths_query
-        seq_kv = compressed_metadata.actual_seq_lengths_kv
-        # Match C++ DSAttention's optional contract exactly: prefill and
-        # chunked prefill pass query cu-seqlens, while decode leaves
-        # cu_seqlens_ori_kv as std::nullopt. A defined empty tensor selects a
-        # different ACL optional-input path and causes small decode drift.
-        if is_prefill:
-            # C++ uses the local KV window cumsum under prefill CP, and the
-            # query cumsum otherwise. This must match the value baked into the
-            # precomputed sparse metadata by build_precomputed_metadata.
-            cu_seqlens_ori_kv_for_attn = cp_ctx.local_kv_cu_seq_lens if cp_ctx is not None else seq_q
-        else:
-            cu_seqlens_ori_kv_for_attn = None
         sinks = getattr(layer, "attn_sink", None) if getattr(layer, "attn_sink_loaded", False) else None
         if sinks is not None:
             sinks = sinks.to(q.device, dtype=torch.float32).contiguous()
         from xllm.python import kernels
 
+        seq_q = compressed_metadata.q_cu_seq_lens
+        seq_kv = compressed_metadata.kv_seq_lens
         if compress_ratio == 1 and compressed_metadata.ori_topk_length is not None:
             return kernels.sparse_flash_mla_swa(
                 q,
@@ -633,31 +570,20 @@ class DsaAttentionBackend(AttentionBackend):
                 sinks,
                 sparse_meta,
             )
-        out, _lse = kernels.sparse_attn_sharedkv(
+        out = dsv4.sparse_attn_sharedkv(
             q=q,
             ori_kv=ori_kv_for_attn,
-            cmp_kv=cmp_kv if compress_ratio > 1 else None,
-            ori_sparse_indices=None,
+            cmp_kv=cmp_kv,
             cmp_sparse_indices=compress_topk_idxs,
             ori_block_table=ori_block_table_for_attn,
-            cmp_block_table=cmp_block_table if compress_ratio > 1 else None,
+            cmp_block_table=cmp_block_table,
             cu_seqlens_q=seq_q,
-            cu_seqlens_ori_kv=cu_seqlens_ori_kv_for_attn,
-            # C++ passes nullopt for compressed KV cu-seqlens; cmp_kv is PA_ND
-            # and addressed through cmp_block_table/topk.
-            cu_seqlens_cmp_kv=None,
-            seqused_q=None,
+            cu_seqlens_ori_kv=compressed_metadata.precomputed_metadata_inputs[2],
             seqused_kv=seq_kv,
-            # sinks: the attention sink parameter (attn_sink) is required by the
-            # sparse_attn_sharedkv kernel (C++ :949 passes attn_sink_ when loaded).
             sinks=sinks,
             metadata=sparse_meta,
-            softmax_scale=q.size(-1) ** -0.5,
             cmp_ratio=compress_ratio,
             sliding_window=self.sliding_window,
-            layout_q="TND",
-            layout_kv="PA_ND",
-            return_softmax_lse=False,
         )
         if use_workspace and ori_kv is not None and ori_slot is not None:
             scatter_by_slot(ori_kv, ori_slot, k)
@@ -671,31 +597,23 @@ class DsaAttentionBackend(AttentionBackend):
 
     # -- internals ----------------------------------------------------------
 
-    def _build_precomputed_metadata(
-        self,
-        compressed_metadata: DsaMetadata,
-        metadata: AttentionMetadata,
-    ) -> None:
+    def _build_precomputed_metadata(self, compressed_metadata: DsaMetadata) -> None:
         from xllm.python import kernels
 
-        seq_q = compressed_metadata.actual_seq_lengths_query
-        seq_kv = compressed_metadata.actual_seq_lengths_kv
+        seq_q = compressed_metadata.q_cu_seq_lens
+        seq_kv = compressed_metadata.kv_seq_lens
         cp = compressed_metadata.v4_cp_context
-        max_q = max(cp.local_q_seq_lens if cp is not None else compressed_metadata.seq_lens_q_host, default=0)
+        query_offsets = cp.local_q_cu_seq_lens if cp is not None else compressed_metadata.q_cu_seq_lens_host_values
+        max_q = max_query_length(query_offsets)
         max_kv = compressed_metadata.max_seq_len
-        head_dim = cast("torch.Tensor", self._kv_caches[0].swa).size(-1)
-        is_prefill = metadata.is_chunked_prefill or (
-            metadata.is_prefill and len(metadata.q_cu_seq_lens_host_values) > 1
-        )
-        compressed_metadata.ori_sparse_indices = None
-        compressed_metadata.ori_topk_length = None
+        swa_cache = cast("torch.Tensor", self._kv_caches[0].swa)
         if (
             self._max_swa_kv_len is not None
             and self._layer_ratios == (1,)
-            and not is_prefill
-            and self.device.type == "npu"
+            and not compressed_metadata.uses_packed_queries
+            and seq_q.device.type == "npu"
             and max_q == 1
-            and head_dim == 512
+            and swa_cache.size(-1) == 512
             and kernels.supports_sparse_flash_mla_swa()
         ):
             (
@@ -708,57 +626,42 @@ class DsaAttentionBackend(AttentionBackend):
                 compressed_metadata.block_tables[0][0],
                 max_kv,
                 self.num_heads,
-                page_size=self.group_infos[0].block_size,
+                page_size=swa_cache.size(1),
                 max_swa_kv_len=self._max_swa_kv_len,
             )
             return
-        empty_int32 = torch.empty(0, dtype=torch.int32, device=self.device)
-        cu_seqlens_ori_kv = empty_int32
-        if is_prefill:
-            cu_seqlens_ori_kv = compressed_metadata.kv_cu_seq_lens if cp is not None else seq_q
-        # Metadata kernels enqueue asynchronously. Retain their tensor inputs
-        # on the current forward's DsaMetadata, as C++ DSAMetadata does.
+        empty_int32 = seq_kv.new_empty(0)
+        cu_seqlens_ori_kv = seq_q if compressed_metadata.uses_packed_queries else None
+        if cp is not None:
+            cu_seqlens_ori_kv = dsv4.cp_kv_offsets(seq_kv, cp.local_kv_seq_lens)
         compressed_metadata.precomputed_metadata_inputs = (
             seq_q,
             seq_kv,
             cu_seqlens_ori_kv,
             empty_int32,
         )
-        batch_size = max(seq_kv.numel(), 1)
         for ratio in self._layer_ratios:
-            sparse_metadata = kernels.sparse_attn_sharedkv_metadata(
+            sparse_metadata = dsv4.sparse_attn_sharedkv_metadata(
                 num_heads_q=self.num_heads,
-                num_heads_kv=1,
-                head_dim=head_dim,
+                cache=swa_cache,
+                empty=empty_int32,
                 cu_seqlens_q=seq_q,
                 cu_seqlens_ori_kv=cu_seqlens_ori_kv,
-                cu_seqlens_cmp_kv=empty_int32,
-                seqused_q=empty_int32,
                 seqused_kv=seq_kv,
-                batch_size=batch_size,
                 max_seqlen_q=max_q,
                 max_seqlen_kv=max_kv,
-                ori_topk=0,
                 cmp_topk=self.index_topk if ratio == 4 else 0,
                 cmp_ratio=ratio,
                 sliding_window=self.sliding_window,
-                layout_q="TND",
-                layout_kv="PA_ND",
-                has_ori_kv=True,
-                has_cmp_kv=ratio > 1,
             )
             setattr(compressed_metadata, f"c{ratio}_metadata", sparse_metadata)
-        if 4 not in self._layer_ratios:
+        if self._index_cache is None:
             return
-        query_lens = seq_q[1:] if seq_q.numel() > 1 else compressed_metadata.seq_lens_q
-        key_lens = compressed_metadata.seq_lens if compressed_metadata.seq_lens.numel() else seq_kv
-        compressed_metadata.precomputed_metadata_inputs += (query_lens, key_lens)
-        compressed_metadata.qli_metadata = kernels.quant_lightning_indexer_metadata(
+        compressed_metadata.qli_metadata = dsa_indexer.quant_lightning_indexer_metadata(
             num_heads_q=max(self.index_n_heads, 1),
-            num_heads_k=1,
-            head_dim=max(self.index_head_dim, 1),
-            actual_seq_lengths_query=query_lens,
-            actual_seq_lengths_key=key_lens,
+            key=self._index_cache,
+            q_cu_seq_lens=seq_q,
+            kv_seq_lens=seq_kv,
             max_seqlen_q=max(max_q, 1),
             max_seqlen_k=max(max_kv, 1),
             sparse_count=self.index_topk,
@@ -766,22 +669,7 @@ class DsaAttentionBackend(AttentionBackend):
         )
 
     def _move_metadata_to_device(self, compressed_metadata: DsaMetadata, captured: DsaMetadata | None) -> None:
-        fields = {
-            name: tensor
-            for name in (
-                "seq_lens",
-                "seq_lens_q",
-                "actual_seq_lengths_query",
-                "actual_seq_lengths_kv",
-                "kv_cu_seq_lens",
-                "start_pos",
-                "c4_cos",
-                "c4_sin",
-                "c128_cos",
-                "c128_sin",
-            )
-            if (tensor := getattr(compressed_metadata, name)) is not None
-        }
+        fields = {name: tensor for name in _PACKED_FIELDS if (tensor := getattr(compressed_metadata, name)) is not None}
         layers = compressed_metadata.block_tables + compressed_metadata.slot_mappings
         tensors = dict.fromkeys(fields.values())
         tensors.update(dict.fromkeys(tensor for layer in layers for tensor in layer))

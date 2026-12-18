@@ -7,11 +7,14 @@ from functools import cache
 from typing import TYPE_CHECKING, Optional
 
 from xllm_kernel.catalog import BackendModule, Operation
+from xllm_kernel.ops.attention import max_query_length
 from xllm_kernel.platform import PlatformEnum
 from xllm_kernel.registry import OpContract
 
 if TYPE_CHECKING:
     import torch
+
+    from xllm_kernel.ops.attention.dsv41.indexer import CompressedAttentionMetadata
 
 MLA_PREPROCESS_V2_CONTRACT = OpContract(
     "mla_preprocess_v2", 1, ("kv_cache", "rope_cache"), False, "fused_quantized_mla"
@@ -269,26 +272,31 @@ def _sparse_swa_mask(sliding_window: int, sparse_original: bool, cmp_ratio: int)
 
 
 def sparse_swa_mla_metadata(
-    cu_seqlens_q: torch.Tensor,
+    query: tuple[torch.Tensor, int] | CompressedAttentionMetadata,
     seqused_kv: torch.Tensor,
-    seqused_cmp_kv: torch.Tensor | None,
-    cmp_residual_kv: torch.Tensor | None,
+    cache: torch.Tensor,
     num_heads_q: int,
-    head_dim: int,
-    max_seqlen_q: int,
     max_seqlen_kv: int,
-    max_seqlen_cmp_kv: int,
-    cmp_topk: int,
-    cmp_ratio: int,
     sliding_window: int,
+    *,
+    max_seqlen_cmp_kv: int = 0,
     ori_topk_length: torch.Tensor | None = None,
-    ori_topk: int = 0,
+    ori_sparse_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if isinstance(query, tuple):
+        cu_seqlens_q, max_seqlen_q = query
+        cmp_ratio = cmp_topk = 0
+        seqused_cmp_kv = cmp_residual_kv = None
+    else:
+        cu_seqlens_q, max_seqlen_q = query.offsets, max_query_length(query.host_offsets)
+        cmp_ratio, cmp_topk = query.ratio, query.topk
+        seqused_cmp_kv, cmp_residual_kv = query.committed, query.residual
+    ori_topk = ori_sparse_indices.size(-1) if ori_sparse_indices is not None else 0
     ori_mask_mode, cmp_mask_mode, ori_win_left = _sparse_swa_mask(sliding_window, bool(ori_topk), cmp_ratio)
     return sparse_flash_mla_metadata(
         num_heads_q,
         1,
-        head_dim,
+        cache.size(-1),
         cu_seqlens_q=cu_seqlens_q,
         seqused_ori_kv=seqused_kv,
         seqused_cmp_kv=seqused_cmp_kv,
@@ -316,18 +324,14 @@ def sparse_swa_mla(
     q: torch.Tensor,
     kv: torch.Tensor,
     block_table: torch.Tensor,
-    cu_seqlens_q: torch.Tensor,
     seqused_kv: torch.Tensor,
-    cmp_kv: torch.Tensor | None,
-    cmp_block_table: torch.Tensor | None,
-    cmp_indices: torch.Tensor | None,
-    seqused_cmp_kv: torch.Tensor | None,
-    cmp_residual_kv: torch.Tensor | None,
     sinks: torch.Tensor | None,
-    metadata: torch.Tensor,
-    softmax_scale: float,
-    cmp_ratio: int,
+    metadata: tuple[torch.Tensor, torch.Tensor] | CompressedAttentionMetadata,
     sliding_window: int,
+    *,
+    cmp_kv: torch.Tensor | None = None,
+    cmp_block_table: torch.Tensor | None = None,
+    cmp_indices: torch.Tensor | None = None,
     ori_sparse_indices: torch.Tensor | None = None,
     ori_topk_length: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -336,6 +340,13 @@ def sparse_swa_mla(
 
         # CANN A3 requires a sink tensor. -inf contributes no softmax mass.
         sinks = torch.full((q.size(1),), -float("inf"), dtype=torch.float32, device=q.device)
+    tiling: torch.Tensor | None
+    if isinstance(metadata, tuple):
+        cu_seqlens_q, tiling = metadata
+        cmp_ratio, committed, residual = 0, None, None
+    else:
+        cu_seqlens_q, tiling = metadata.offsets, metadata.mla_tiling
+        cmp_ratio, committed, residual = metadata.ratio, metadata.committed, metadata.residual
     ori_mask_mode, cmp_mask_mode, ori_win_left = _sparse_swa_mask(
         sliding_window, ori_sparse_indices is not None, cmp_ratio
     )
@@ -349,12 +360,12 @@ def sparse_swa_mla(
         cmp_block_table=cmp_block_table,
         cu_seqlens_q=cu_seqlens_q,
         seqused_ori_kv=seqused_kv,
-        seqused_cmp_kv=seqused_cmp_kv,
-        cmp_residual_kv=cmp_residual_kv,
+        seqused_cmp_kv=committed,
+        cmp_residual_kv=residual,
         ori_topk_length=ori_topk_length,
         sinks=sinks,
-        metadata=metadata,
-        softmax_scale=softmax_scale,
+        metadata=tiling,
+        softmax_scale=q.size(-1) ** -0.5,
         cmp_ratio=cmp_ratio,
         ori_mask_mode=ori_mask_mode,
         cmp_mask_mode=cmp_mask_mode,

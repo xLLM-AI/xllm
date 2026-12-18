@@ -150,17 +150,21 @@ int64_t fused_infer_attention_decode_rebind_prepare(
     const torch::Tensor& key,
     const torch::Tensor& value,
     const torch::Tensor& block_table,
-    torch::IntArrayRef actual_seq_lengths,
-    torch::IntArrayRef actual_seq_lengths_kv,
+    torch::IntArrayRef q_cu_seq_lens,
+    torch::IntArrayRef kv_seq_lens,
     double scale,
-    int64_t num_heads,
-    int64_t num_key_value_heads,
     const torch::Tensor& workspace,
     const torch::Tensor& attention_out,
     const torch::Tensor& softmax_lse) {
   if (reuse_refused) {
     return 0;
   }
+  const auto head_dim = query.size(/*dim=*/-1);
+  const auto kv_width = key.size(/*dim=*/-1);
+  CHECK(head_dim > 0 && kv_width % head_dim == 0)
+      << "FIA rebind requires whole KV heads";
+  CHECK(!q_cu_seq_lens.empty() && q_cu_seq_lens.front() == 0)
+      << "FIA query offsets must start at zero";
   const FiaApi& api = fia_api();
   CHECK(api.launch != nullptr && api.workspace != nullptr)
       << "aclnnFusedInferAttentionScoreV4 is not available in libopapi.";
@@ -169,9 +173,8 @@ int64_t fused_infer_attention_decode_rebind_prepare(
   CHECK(set_repeatable != nullptr)
       << "aclSetAclOpExecutorRepeatable is not available in libopapi.";
   release_prepared();
-  prepared.lengths.assign(actual_seq_lengths.begin(), actual_seq_lengths.end());
-  prepared.lengths_kv.assign(actual_seq_lengths_kv.begin(),
-                             actual_seq_lengths_kv.end());
+  prepared.lengths.assign(q_cu_seq_lens.begin() + 1, q_cu_seq_lens.end());
+  prepared.lengths_kv.assign(kv_seq_lens.begin(), kv_seq_lens.end());
   prepared.layout = "TND";
   prepared.query_sizes.assign(query.sizes().begin(), query.sizes().end());
   prepared.query_dtype = query.scalar_type();
@@ -191,6 +194,8 @@ int64_t fused_infer_attention_decode_rebind_prepare(
   auto* workspace_size_ptr = &prepared.workspace_size;
   auto** executor_ptr = &prepared.executor;
   char* input_layout = prepared.layout.data();
+  int64_t num_heads = query.size(/*dim=*/1);
+  int64_t num_key_value_heads = kv_width / head_dim;
   int64_t block_size = key.size(1);
   int64_t pre_tokens = INT32_MAX;
   int64_t next_tokens = INT32_MAX;
@@ -366,10 +371,10 @@ TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
   m.def("fused_infer_attention_decode_rebind_available() -> bool",
         TORCH_FN(fused_infer_attention_decode_rebind_available));
   m.def(
+      /*schema=*/
       "fused_infer_attention_decode_rebind_prepare(Tensor query, Tensor key, "
-      "Tensor value, Tensor block_table, int[] actual_seq_lengths, "
-      "int[] actual_seq_lengths_kv, float scale, int num_heads, "
-      "int num_key_value_heads, Tensor workspace, "
+      "Tensor value, Tensor block_table, int[] q_cu_seq_lens, "
+      "int[] kv_seq_lens, float scale, Tensor workspace, "
       "Tensor attention_out, Tensor softmax_lse) -> int");
   m.def(
       "fused_infer_attention_decode_rebind_launch(int token, Tensor query, "

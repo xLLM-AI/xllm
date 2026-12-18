@@ -48,26 +48,14 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
 
     def __init__(
         self,
-        num_heads: int,
-        num_kv_heads: int,
-        head_dim: int,
-        scale: float,
+        layer: Attention,
         device: torch.device,
         dtype: torch.dtype,
         dcp_group: ProcessGroup,
     ) -> None:
-        super().__init__(
-            num_heads=num_heads,
-            num_kv_heads=num_kv_heads,
-            head_dim=head_dim,
-            scale=scale,
-            sliding_window=0,
-            is_mla=False,
-            device=device,
-            dtype=dtype,
-        )
+        super().__init__(layer, device, dtype)
         self._dcp_group = dcp_group
-        self._fia = DenseDcpFia(num_heads * dcp_group.size(), scale, dtype)
+        self._fia = DenseDcpFia(layer.num_heads * dcp_group.size(), layer.scale, dtype)
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         super().bind_kv_caches(kv_caches)
@@ -167,9 +155,7 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
         lse = normalize_attention_lse(context_lse, num_tokens, num_heads)
         lse.masked_fill_(dcp_metadata.empty_kv_shards[:num_tokens], -torch.inf)
 
-        send_shape = packed_send_shape(
-            num_tokens, num_heads, head_dim, dcp_size, scatter_dim=1, dtype=context_output.dtype
-        )
+        send_shape = packed_send_shape(context_output, dcp_size)
         send = get_execution_buffer(
             ("DCP_PACKED_A2A_SEND", *send_shape, str(context_output.dtype)),
             lambda: torch.empty(send_shape, dtype=context_output.dtype, device=context_output.device),
@@ -186,12 +172,10 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
                 device=context_output.device,
             ),
         )
-        pack_dcp_output_lse(context_output, lse, dcp_size, scatter_dim=1, send=send)
+        pack_dcp_output_lse(context_output, lse, dcp_size, send=send)
         dist.all_to_all_single(recv, send, group=self._dcp_group)
         output = fused_dcp_lse_combine(
             recv,
-            head_dim,
-            scatter_dim=1,
             output=merged,
             local_output=current_output,
             local_lse=current_lse,

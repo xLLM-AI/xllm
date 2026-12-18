@@ -154,13 +154,6 @@ class CudaGraphPersistentParam {
     }
     return persistent_paged_kv_last_page_len_;
   }
-  torch::Tensor persistent_kv_seq_lens_delta(uint32_t actual_batch_size) const {
-    if (actual_batch_size > 0) {
-      return persistent_kv_seq_lens_delta_.slice(
-          /*dim=*/0, /*start=*/0, /*end=*/actual_batch_size);
-    }
-    return persistent_kv_seq_lens_delta_;
-  }
 
  private:
   bool can_use_llm_decode_fast_path(const torch::Tensor& tokens,
@@ -182,7 +175,6 @@ class CudaGraphPersistentParam {
   torch::Tensor persistent_block_tables_;
   torch::Tensor hidden_states_;
   torch::Tensor q_seq_lens_;
-  torch::Tensor kv_seq_lens_;
   torch::Tensor persistent_embedding_;
   torch::Tensor persistent_linear_state_indices_;
   torch::Tensor aux_hidden_states_;
@@ -193,10 +185,7 @@ class CudaGraphPersistentParam {
   torch::Tensor persistent_paged_kv_last_page_len_;
   torch::Tensor persistent_decode_qo_indptr_;
   absl::flat_hash_map<int32_t, torch::Tensor> grouped_decode_qo_indptr_;
-  torch::Tensor persistent_kv_seq_lens_delta_;
-
-  // TODO maybe not used. or use q_cu_seq_lens instead.
-  torch::Tensor persistent_chunked_prefill_qo_indptr_;
+  torch::Tensor kv_seq_lens_;
 };
 
 // CUDA graph executor using libtorch CUDAGraph for memory management

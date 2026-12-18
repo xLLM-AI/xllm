@@ -186,13 +186,13 @@ class _PageBatch(NamedTuple):
     lengths: torch.Tensor
 
 
-def _prefill_block_table(metadata: AttentionMetadata, num_requests: int) -> torch.Tensor:
+def _prefill_block_table(metadata: AttentionMetadata) -> torch.Tensor:
     """Dense prefill exposes KV pages in CSR form. Only the sparse layers need a padded table."""
     indptr = metadata.paged_kv_indptr
     pages = metadata.paged_kv_indices
-    if indptr is None or pages is None or indptr.numel() != num_requests + 1 or not pages.numel():
+    if indptr is None or pages is None or indptr.numel() != metadata.q_cu_seq_lens.numel() or not pages.numel():
         raise ValueError("MiniMax-M3 requires paged KV metadata for prefill")
-    if num_requests == 1:
+    if indptr.numel() == 2:
         return pages.view(1, -1)
 
     width = (metadata.max_seq_len + _PAGE_SIZE - 1) // _PAGE_SIZE
@@ -203,7 +203,7 @@ def _prefill_block_table(metadata: AttentionMetadata, num_requests: int) -> torc
     return table.masked_fill_(padding, 0)
 
 
-def _page_batch(context: ForwardContext, device: torch.device) -> _PageBatch:
+def _page_batch(context: ForwardContext) -> _PageBatch:
     cached = context.layer_shared_cache.get(_PageBatch)
     if isinstance(cached, _PageBatch):
         return cached
@@ -211,13 +211,14 @@ def _page_batch(context: ForwardContext, device: torch.device) -> _PageBatch:
     metadata = context.metadata
     lengths = metadata.kv_seq_lens
     table = metadata.block_table
-    if lengths is None or (table is None and not metadata.is_prefill):
+    if lengths is None:
         raise ValueError("MiniMax-M3 requires paged block tables and KV lengths")
     q_cu_seq_lens = metadata.q_cu_seq_lens
     if q_cu_seq_lens.numel() != lengths.numel() + 1:
         raise ValueError("MiniMax-M3 query offsets must cover all live requests")
     if table is None:
-        table = _prefill_block_table(metadata, lengths.numel())
+        table = _prefill_block_table(metadata)
+    device = context.device
     batch = _PageBatch(
         table.to(device=device, dtype=torch.int32).contiguous(),
         q_cu_seq_lens.to(device=device, dtype=torch.int32).contiguous(),
@@ -230,11 +231,10 @@ def _page_batch(context: ForwardContext, device: torch.device) -> _PageBatch:
 class _MiniMaxM3DenseAttention(Attention):
     """The dense layers share a paged GQA backend with the indexed layers."""
 
-    @staticmethod
-    def prepare_indexed_gqa(cache: LayerCache, num_q_heads: int, scale: float) -> None:
+    def prepare_indexed_gqa(self, cache: LayerCache) -> None:
         if cache.key is None or cache.value is None or cache.index is None:
             raise ValueError("MiniMax-M3 requires bound K/V and Index K pages")
-        prepare_minimax_m3_sparse_attention(cache.key, cache.value, cache.index, num_q_heads, scale)
+        prepare_minimax_m3_sparse_attention(cache.key, cache.value, cache.index, self.num_heads, self.scale)
 
 
 class MiniMaxM3Attention(nn.Module):
@@ -331,13 +331,13 @@ class MiniMaxM3Attention(nn.Module):
             for pool in (cache.key, cache.value, cache.index)
         ):
             raise ValueError("MiniMax-M3 requires BF16 K/V and index caches with 128-token pages")
+        batch = _page_batch(context)
         index_q, index_k = self.indexer_proj(hidden).split((self.kv_size, _HEAD_DIM), dim=-1)
         index_q = self._normalize_and_rotate(index_q, self.index_q_norm, cos, sin)
         index_k = self._normalize_and_rotate(index_k, self.index_k_norm, cos, sin)
         reshape_paged_cache(slots, k, v, cache.key, cache.value)
         reshape_paged_cache(slots, index_k, index_k, cache.index, cache.index)
         assert self.sparse_attention is not None
-        batch = _page_batch(context, q.device)
         return self.sparse_attention.function(
             q, index_q, cache.key, cache.value, cache.index, batch.table, batch.offsets, batch.lengths, self.scale
         )

@@ -278,7 +278,6 @@ metadata = _StaticAttentionMetadata(
     slot_mapping=torch.zeros(2, dtype=torch.int32, device=device),
     q_cu_seq_lens=torch.arange(3, dtype=torch.int32, device=device),
     q_cu_seq_lens_host_values=[0, 1, 2],
-    kv_cu_seq_lens=torch.tensor([0, 24, 48], dtype=torch.int32, device=device),
     kv_seq_lens_host=torch.tensor([24, 24], dtype=torch.int32),
     paged_kv_indptr=torch.tensor([0, 6, 12], dtype=torch.int32, device=device),
     paged_kv_indices=torch.tensor(
@@ -417,7 +416,6 @@ for actual_batch, padded_batch in shapes:
         "slots": torch.arange(
             101, 101 + actual_batch, dtype=torch.int32, device=device
         ),
-        "kv_lens": indptr_cpu.to(device),
         "indptr": indptr_cpu.to(device),
         "indices": torch.arange(
             10000, 10000 + num_indices, dtype=torch.int32, device=device
@@ -432,12 +430,6 @@ for actual_batch, padded_batch in shapes:
             padded_batch, dtype=torch.int32, device=device
         ),
         "slots": torch.empty(padded_batch, dtype=torch.int32, device=device),
-        "kv_lens": torch.empty(
-            padded_batch + 1, dtype=torch.int32, device=device
-        ),
-        "kv_lens_delta": torch.empty(
-            padded_batch, dtype=torch.int32, device=device
-        ),
         "indptr": torch.empty(
             padded_batch + 1, dtype=torch.int32, device=device
         ),
@@ -450,10 +442,10 @@ for actual_batch, padded_batch in shapes:
     }
 
     out = torch.ops.xllm_ops.update_decode_graph_metadata(
-        src["tokens"], src["positions"], src["slots"], src["kv_lens"],
+        src["tokens"], src["positions"], src["slots"],
         src["indptr"], src["indices"], src["last_page"], dst["tokens"],
-        dst["positions"], dst["slots"], dst["kv_lens"],
-        dst["kv_lens_delta"], dst["indptr"], dst["indices"],
+        dst["positions"], dst["slots"],
+        dst["indptr"], dst["indices"],
         dst["last_page"],
     )
 
@@ -471,8 +463,6 @@ for actual_batch, padded_batch in shapes:
         "slots": torch.cat([
             src["slots"].cpu(), -torch.ones(padding, dtype=torch.int32)
         ]),
-        "kv_lens": repeated_cu,
-        "kv_lens_delta": torch.diff(repeated_cu),
         "indptr": repeated_cu,
         "indices": src["indices"].cpu(),
         "last_page": torch.ones(padded_batch, dtype=torch.int32),

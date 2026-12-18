@@ -120,7 +120,6 @@ class AclGraphEntry:
     static_input_embedding: torch.Tensor | None
     static_metadata: StaticGraphAttentionMetadata
     static_mtp_topk_indices: torch.Tensor | None
-    kv_seq_lens_delta: torch.Tensor
     static_output: ModelExecutionOutput
     execution_state: AclGraphExecutionState
     graph_tasks: list[AclGraphTask]
@@ -140,7 +139,6 @@ class AclGraphEntry:
         "static_input_embedding",
         "static_mtp_topk_indices",
         "static_metadata",
-        "kv_seq_lens_delta",
         "graph_tasks",
         "execution_state",
         "eplb",

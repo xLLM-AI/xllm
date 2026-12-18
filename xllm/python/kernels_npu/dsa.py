@@ -22,12 +22,6 @@ import torch
 from xllm_kernel.ops.attention.dsv4 import (
     compressor as compressor,
 )
-from xllm_kernel.ops.attention.dsv4 import (
-    sparse_attn_sharedkv as sparse_attn_sharedkv,
-)
-from xllm_kernel.ops.attention.dsv4 import (
-    sparse_attn_sharedkv_metadata as sparse_attn_sharedkv_metadata,
-)
 
 if TYPE_CHECKING:
     from collections.abc import Callable

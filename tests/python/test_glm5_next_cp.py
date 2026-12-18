@@ -239,7 +239,6 @@ def _cp2_context(rank: int) -> SimpleNamespace:
         cp_size=2,
         cp_rank=rank,
         total_local=2,
-        shard_index=shard_index,
         shard_gather_index=shard_index,
         shard_valid_mask=torch.ones(2, dtype=torch.bool),
         restore_index=torch.tensor([0, 2, 3, 1], dtype=torch.int64),
@@ -352,7 +351,6 @@ def _cp2_padded_context() -> SimpleNamespace:
         cp_size=2,
         cp_rank=0,
         total_local=2,
-        shard_index=torch.tensor([0, -1], dtype=torch.int64),
         shard_gather_index=torch.tensor([0, 0], dtype=torch.int64),
         shard_valid_mask=torch.tensor([True, False]),
         restore_index=torch.tensor([0, 2, 3], dtype=torch.int64),
@@ -459,7 +457,7 @@ def _make_mla_attention(indexer: object | None) -> glm5_next.Glm5NextMlaAttentio
     attention.hidden_size = 1
     attention.qk_nope_head_dim = 1
     attention.qk_rope_head_dim = 0
-    attention.qk_head_dim = 1
+    attention.head_dim = 1
     attention.kv_lora_rank = 1
     attention.num_heads_local = 1
     attention.v_head_dim = 1
@@ -514,7 +512,7 @@ def test_mla_cp_projects_only_local_rows_and_overwrites_padding(sequence_paralle
     attention = _make_mla_attention(indexer)
     attention.hidden_size = 3
     attention.qk_nope_head_dim = 2
-    attention.qk_head_dim = 2
+    attention.head_dim = 2
     attention.kv_lora_rank = 3
     attention.num_heads_local = 2
     attention.v_head_dim = 3

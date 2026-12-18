@@ -141,11 +141,9 @@ def test_qwen3_cuda_graph_preserves_outputs_across_replays(
             torch.tensor([lengths[request] for request in requests], dtype=torch.int32, device=device)[:, None]
             + offsets
         ).flatten()
-        cumulative_lengths = [0]
         per_seq_lengths = []
         for request in requests:
             lengths[request] += query_width
-            cumulative_lengths.append(cumulative_lengths[-1] + lengths[request])
             per_seq_lengths.append(lengths[request])
         # Give each request a separate reversed physical page; rows may reorder.
         pages = torch.tensor([3 - request for request in requests], dtype=torch.int32, device=device)
@@ -155,7 +153,6 @@ def test_qwen3_cuda_graph_preserves_outputs_across_replays(
             q_cu_seq_lens_host_values=list(range(0, (batch_size + 1) * query_width, query_width)),
             q_cu_seq_lens=torch.arange(0, query_width * batch_size + 1, query_width, dtype=torch.int32, device=device),
             slot_mapping=pages.repeat_interleave(query_width) * 128 + positions,
-            kv_cu_seq_lens=torch.tensor(cumulative_lengths, dtype=torch.int32, device=device),
             kv_seq_lens_host=torch.tensor(per_seq_lengths, dtype=torch.int32),
             paged_kv_indptr=torch.arange(batch_size + 1, dtype=torch.int32, device=device),
             paged_kv_indices=pages,

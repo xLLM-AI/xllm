@@ -72,17 +72,12 @@ class DSAGroupInfo:
 class DsaMetadata:
     """Per-forward DSA metadata, shared across all layers of one model."""
 
-    # Sequence lengths (host, int32).
-    seq_lens: torch.Tensor
-    seq_lens_q: torch.Tensor
-    seq_lens_kv_host: list[int] = field(default_factory=list[int], init=False)
-    seq_lens_q_host: list[int] = field(default_factory=list[int], init=False)
-    actual_seq_lengths_kv: torch.Tensor
-    actual_seq_lengths_query: torch.Tensor
-    kv_cu_seq_lens: torch.Tensor
+    q_cu_seq_lens: torch.Tensor
+    kv_seq_lens: torch.Tensor
     max_seq_len: int
-
-    start_pos: torch.Tensor
+    q_cu_seq_lens_host_values: Sequence[int]
+    kv_seq_lens_host_values: Sequence[int] = ()
+    uses_packed_queries: bool = False
     compressed_positions: dict[int, torch.Tensor] = field(default_factory=dict[int, torch.Tensor])
 
     c4_cos: torch.Tensor | None = None
@@ -109,7 +104,7 @@ class DsaMetadata:
     # enqueued kernels (and, for ACL graph, the captured graph entry) are done.
     # C++ gets this lifetime from the owning DSAMetadata fields; Python creates
     # additional empty optional tensors and device copies while precomputing.
-    precomputed_metadata_inputs: tuple[torch.Tensor, ...] = ()
+    precomputed_metadata_inputs: tuple[torch.Tensor | None, ...] = ()
 
     # Owns the NPU storage for request-shaped metadata packed in prepare().
     # Tensor fields above may be views into this buffer, matching C++
@@ -227,11 +222,9 @@ def build_deepseek_v41_cache_config(
             raise ValueError(f"unsupported DeepSeek-V4.1 compression ratio for kv source layer {source}: {ratio}")
         source_ratios[source] = ratio
     expected_ratios = sorted(set(source_ratios.values()))
-    if history_ratios is None:
-        history_ratios = expected_ratios
-    elif list(history_ratios) != expected_ratios:
+    if history_ratios is not None and list(history_ratios) != expected_ratios:
         raise ValueError(f"expected DeepSeek-V4.1 history tables {expected_ratios}, got {history_ratios}")
-    for ratio in history_ratios:
+    for ratio in expected_ratios:
         groups[(DSA_CACHE_TOKEN, ratio, base_block_size)] = len(groups)
 
     group_infos = [DSAGroupInfo(*key) for key in groups]
@@ -315,7 +308,6 @@ class DsaMetadataBuilder:
         batch_size = len(kv_seq_lens)
         if len(q_cu_seq_lens) != batch_size + 1:
             raise ValueError("DSA requires one query offset per KV row plus the leading zero")
-        q_lens = [end - start for start, end in pairwise(q_cu_seq_lens)]
 
         active = multi_block_tables if self.caches_info else ()
         manager_num = len(active)
@@ -340,7 +332,8 @@ class DsaMetadataBuilder:
             for ratio in self._rope_ratios:
                 target = min(position_count, position_count // ratio + batch_size)
                 compressed: list[int] = []
-                for kv_len, q_len in zip(kv_seq_lens, q_lens, strict=False):
+                for kv_len, (begin, end) in zip(kv_seq_lens, pairwise(q_cu_seq_lens), strict=True):
+                    q_len = end - begin
                     start = (max(kv_len - q_len, 0) // ratio) * ratio
                     compressed.extend(range(start, kv_len - ratio + 1, ratio))
                 if enable_graph and len(compressed) > target:
@@ -350,22 +343,17 @@ class DsaMetadataBuilder:
                 compressed.extend([0] * (target - len(compressed)))
                 compressed_positions[ratio] = torch.tensor(compressed, dtype=positions.dtype)
 
-        kv = torch.tensor(kv_seq_lens, dtype=torch.int32, device="cpu")
-        q = torch.tensor(q_lens, dtype=torch.int32, device="cpu")
-        zero = q.new_zeros(1)
+        if batch_size and not isinstance(q_cu_seq_lens, range) and all(i == x for i, x in enumerate(q_cu_seq_lens)):
+            q_cu_seq_lens = range(batch_size + 1)
         dsa = DsaMetadata(
-            seq_lens=kv,
-            seq_lens_q=q,
-            actual_seq_lengths_kv=kv,
-            actual_seq_lengths_query=torch.tensor(q_cu_seq_lens, dtype=torch.int32, device="cpu"),
-            kv_cu_seq_lens=torch.cat((zero, kv.cumsum(0, dtype=torch.int32))),
+            q_cu_seq_lens=torch.tensor(q_cu_seq_lens, dtype=torch.int32, device="cpu"),
+            kv_seq_lens=torch.tensor(kv_seq_lens, dtype=torch.int32, device="cpu"),
+            q_cu_seq_lens_host_values=q_cu_seq_lens,
+            kv_seq_lens_host_values=kv_seq_lens,
             max_seq_len=max(max_seq_len, max(kv_seq_lens, default=0)),
-            start_pos=kv - q,
             compressed_positions=compressed_positions,
             is_acl_graph=enable_graph,
         )
-        dsa.seq_lens_q_host = q_lens
-        dsa.seq_lens_kv_host = list(kv_seq_lens)
 
         if not active:
             return dsa
@@ -379,7 +367,7 @@ class DsaMetadataBuilder:
                     group.ratio,
                     group.block_size,
                     kv_seq_lens,
-                    q_lens,
+                    q_cu_seq_lens,
                     graph_slot_capacity,
                     graph_block_table_capacity_cols,
                 )
@@ -388,7 +376,7 @@ class DsaMetadataBuilder:
                     block_table,
                     group.block_size,
                     kv_seq_lens,
-                    q_lens,
+                    q_cu_seq_lens,
                     graph_slot_capacity,
                     graph_block_table_capacity_cols,
                     new_cache_slots if not groups else None,
@@ -449,13 +437,14 @@ class DsaMetadataBuilder:
         ratio: int,
         block_size: int,
         ctx_lens: Sequence[int],
-        q_lens: Sequence[int],
+        q_offsets: Sequence[int],
         graph_slot_capacity: int,
         graph_block_table_capacity_cols: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         rows, cols = raw_bt.shape
         slots: list[int] = []
-        for seq, (ctx_len, q_len) in enumerate(zip(ctx_lens, q_lens, strict=False)):
+        for seq, ctx_len in enumerate(ctx_lens):
+            q_len = q_offsets[seq + 1] - q_offsets[seq]
             prev_ctx_len = ctx_len - max(0, min(q_len, ctx_len))
             self._append_page_slots(slots, raw_bt, seq, prev_ctx_len // ratio, ctx_len // ratio, block_size, ring=False)
         slots.extend([-1] * (graph_slot_capacity - len(slots)))
@@ -479,39 +468,33 @@ class DsaMetadataBuilder:
         raw_bt: torch.Tensor,
         block_size: int,
         ctx_lens: Sequence[int],
-        q_lens: Sequence[int],
+        q_offsets: Sequence[int],
         graph_slot_capacity: int,
         graph_block_table_capacity_cols: int,
         new_cache_slots: Sequence[int] | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch_size = len(ctx_lens)
-        query_total_tokens = 0
-        valid_total_tokens = 0
-        for seq in range(batch_size):
-            q_len = max(0, int(q_lens[seq]))
-            valid_q_len = min(q_len, max(0, int(ctx_lens[seq])))
-            query_total_tokens += q_len if self.preserve_query_padding else valid_q_len
-            valid_total_tokens += valid_q_len
-
-        out_slot_rows = max(graph_slot_capacity, query_total_tokens)
         input_batch_size, semantic_cols = raw_bt.shape
-
         if (
             new_cache_slots is not None
-            and len(new_cache_slots) == query_total_tokens
-            and valid_total_tokens == query_total_tokens
+            and (not self.preserve_query_padding or len(new_cache_slots) == q_offsets[-1])
+            and len(new_cache_slots)
+            == sum(
+                max(0, min(end - start, length))
+                for length, (start, end) in zip(ctx_lens, pairwise(q_offsets), strict=True)
+            )
         ):
             slots_list = list(new_cache_slots)
         else:
             slots_list = []
             for seq in range(batch_size):
                 ctx_len = int(ctx_lens[seq])
-                q_len = max(0, int(q_lens[seq]))
+                q_len = max(0, q_offsets[seq + 1] - q_offsets[seq])
                 valid_q_len = min(q_len, max(0, ctx_len))
                 self._append_page_slots(slots_list, raw_bt, seq, ctx_len - valid_q_len, ctx_len, block_size, ring=True)
                 if self.preserve_query_padding:
                     slots_list.extend([-1] * (q_len - valid_q_len))
-        slots_list.extend([-1] * (out_slot_rows - len(slots_list)))
+        slots_list.extend([-1] * (graph_slot_capacity - len(slots_list)))
         out_slots = torch.tensor(slots_list, dtype=torch.int32, device=raw_bt.device)
 
         # V4.1 indexes absolute ring columns; V4 retains right-aligned history.

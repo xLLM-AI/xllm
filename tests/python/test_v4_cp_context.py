@@ -29,13 +29,11 @@ def test_multi_sequence_cp_context_builds_rank_major_plan() -> None:
     ctx = build_deepseek_v4_cp_context(
         3,
         1,
-        [5, 2, 6],
+        [0, 5, 7, 13],
         [8, 4, 9],
     )
     assert ctx is not None
-    assert ctx.global_q_cu_seq_lens.dtype == torch.int32
-    assert ctx.local_kv_cu_seq_lens.dtype == torch.int32
-    assert ctx.local_q_seq_lens == [2, 1, 2]
+    assert ctx.local_q_cu_seq_lens == [0, 2, 3, 5]
     assert ctx.local_kv_seq_lens == [7, 4, 7]
     assert ctx.tokens_per_rank == [5, 5, 3]
     assert ctx.local_row_indices.tolist() == [2, 3, 6, 9, 10]
@@ -47,7 +45,7 @@ def test_multi_sequence_cp_context_builds_rank_major_plan() -> None:
 
 def test_gather_restore_uses_uneven_cp_ranks(monkeypatch) -> None:
     """Pin CP restore to the uneven ``tokens_per_rank`` collective path."""
-    ctx = build_deepseek_v4_cp_context(2, 1, [5], [5])
+    ctx = build_deepseek_v4_cp_context(2, 1, [0, 5], [5])
     assert ctx is not None
     assert ctx.tokens_per_rank == [3, 2]
 

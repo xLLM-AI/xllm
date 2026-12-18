@@ -43,7 +43,7 @@ class FiaVisibility:
     def reset(self) -> None:
         self._live.clear()
 
-    def live(
+    def options(
         self,
         query: torch.Tensor,
         kv_lengths: torch.Tensor,
@@ -53,7 +53,7 @@ class FiaVisibility:
         sliding_window: int = 0,
         decode_workspace: bool = False,
         borrow: bool = False,
-    ) -> torch.Tensor:
+    ) -> dict[str, torch.Tensor]:
         query_width = query.shape[2] if query.ndim == 4 else query.shape[0] // kv_lengths.numel()
         shared_workspace = decode_workspace and shares_execution_workspace()
         if isinstance(key_positions_or_capacity, int):
@@ -93,7 +93,7 @@ class FiaVisibility:
                 mask = mask.expand(-1, 1, query_width, -1).contiguous()
             if not decode_workspace or shared_workspace:
                 self._live[cache_key] = mask
-        return borrow_acl_graph_tensor(mask) if borrow else mask
+        return {"atten_mask": borrow_acl_graph_tensor(mask) if borrow else mask}
 
 
 def vision_fusion_attention(
@@ -101,7 +101,7 @@ def vision_fusion_attention(
     k: torch.Tensor,
     v: torch.Tensor,
     *,
-    actual_seq_lengths: list[int],
+    q_cu_seq_lens: list[int],
 ) -> torch.Tensor:
     head_dim = q.shape[-1]
     if _MIN_PAD_HEAD_DIM < head_dim < _MAX_PAD_HEAD_DIM:
@@ -111,8 +111,7 @@ def vision_fusion_attention(
         key=k.contiguous(),
         value=v.contiguous(),
         block_size=_FIA_BLOCK_SIZE,
-        actual_seq_lengths=actual_seq_lengths,
-        actual_seq_lengths_kv=actual_seq_lengths,
+        q_cu_seq_lens=q_cu_seq_lens,
         scale=head_dim**-0.5,
     )
     return output[..., :head_dim]

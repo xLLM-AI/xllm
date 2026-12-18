@@ -59,7 +59,7 @@ class EagerRunner(BaseRunner):
         if use_cp_context and is_mla and metadata.is_mixed:
             raise NotImplementedError("Python Context-Parallel does not support mixed batches")
         if use_cp_context:
-            q_seq_lens, kv_seq_lens = cp_host_seq_lens(metadata, include_prefix=is_mla)
+            q_cu_seq_lens, kv_seq_lens = cp_host_seq_lens(metadata, include_prefix=is_mla)
             packed_rows = metadata.q_cu_seq_lens_host_values[-1]
             if input_ids.ndim != 1 or input_ids.numel() != packed_rows:
                 raise ValueError("CP packed input_ids must contain one token per host query row")
@@ -69,7 +69,7 @@ class EagerRunner(BaseRunner):
                 raise ValueError("CP packed input_embedding must contain one embedding per host query row")
             if self.attention_backend.uses_executor_cp_context:
                 cp_context = build_cp_context(
-                    q_seq_lens,
+                    q_cu_seq_lens,
                     kv_seq_lens,
                     self.cp_size,
                     self.cp_rank,

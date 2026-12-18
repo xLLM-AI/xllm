@@ -50,7 +50,6 @@ class PyAttentionMetadataView final {
   const torch::Tensor& paged_kv_last_page_len() const;
   const torch::Tensor& q_cu_seq_lens() const;
   const pybind11::object& q_cu_seq_lens_host_values() const;
-  pybind11::object kv_cu_seq_lens() const;
   pybind11::object kv_seq_lens_host() const;
   const std::vector<int32_t>& kv_seq_lens_host_values() const;
   const std::vector<int32_t>& new_cache_slots_host_values() const;

@@ -277,125 +277,6 @@ def _update_compact_kpool_kernel(
         )
 
 
-def update_compact_kpool(
-    raw_k: torch.Tensor,
-    gate_scores: torch.Tensor,
-    valid_rows: torch.Tensor,
-    positions: torch.Tensor,
-    compressed_cache: torch.Tensor,
-    tail_cache: torch.Tensor,
-    tail_ids: torch.Tensor,
-    block_table: torch.Tensor,
-    query_len: int,
-    ape: torch.Tensor,
-    rate: int,
-) -> None:
-    """Update uniform decode/MTP compact KPool state in one Triton launch.
-
-    The current rows are sequence-major with one equal-width span per request.
-    Read and write tail ids must already resolve to the same request-owned
-    state; prefix restore with distinct ids remains on the torch path. The
-    tail capacity bounds the query span, which may complete multiple pools.
-    """
-    if rate <= 0:
-        raise ValueError("compact KPool compression rate must be positive")
-    if raw_k.ndim == 0 or gate_scores.ndim == 0:
-        raise ValueError("compact KPool raw K and gate tensors must have a feature dimension")
-    tensors = (
-        raw_k,
-        gate_scores,
-        valid_rows,
-        positions,
-        compressed_cache,
-        tail_cache,
-        tail_ids,
-        block_table,
-        ape,
-    )
-    if not all(tensor.is_contiguous() for tensor in tensors):
-        raise ValueError("compact KPool Triton inputs must be contiguous")
-
-    head_dim = raw_k.shape[-1]
-    flat_k = raw_k.view(-1, head_dim)
-    flat_gate = gate_scores.view(-1, gate_scores.shape[-1])
-    flat_valid = valid_rows.view(-1)
-    flat_positions = positions.view(-1)
-    flat_tail_ids = tail_ids.view(-1)
-    num_tokens = flat_k.shape[0]
-
-    if head_dim <= 0:
-        raise ValueError("compact KPool head dimension must be positive")
-    if head_dim > 128:
-        raise ValueError("compact KPool Triton update supports head dimensions up to 128")
-    if num_tokens == 0:
-        return
-    if query_len <= 0 or num_tokens % query_len != 0:
-        raise ValueError("compact KPool Triton update requires uniform request spans")
-    num_requests = num_tokens // query_len
-    if flat_gate.shape != flat_k.shape:
-        raise ValueError("raw K and gate rows must have identical shapes")
-    if flat_valid.numel() != num_tokens or flat_positions.numel() != num_tokens:
-        raise ValueError("compact KPool update requires one validity and position per token")
-    if compressed_cache.ndim != 4 or compressed_cache.shape[2:] != (1, head_dim):
-        raise ValueError("compressed KPool cache must have shape [blocks, pools_per_block, 1, dim]")
-    if compressed_cache.shape[0] == 0 or compressed_cache.shape[1] == 0:
-        raise ValueError("compressed KPool cache must be non-empty")
-    if tail_cache.ndim != 4 or tail_cache.shape[1] != 2 or tail_cache.shape[3] != head_dim:
-        raise ValueError("compact KPool tail must have shape [slots, 2, capacity, dim]")
-    if tail_cache.shape[0] <= 1:
-        raise ValueError("compact KPool tail must contain a padding slot and at least one request slot")
-    if tail_cache.shape[2] < rate + query_len - 1:
-        raise ValueError("compact KPool tail capacity must cover the pool and current query window")
-    if block_table.ndim != 2 or block_table.shape[1] == 0:
-        raise ValueError("compact KPool update requires a non-empty rank-2 block table")
-    if flat_tail_ids.numel() < num_requests or block_table.shape[0] != num_requests:
-        raise ValueError("compact KPool metadata must contain one row per request")
-    if ape.shape != (rate, head_dim):
-        raise ValueError("KPool APE must have shape [rate, dim]")
-    if flat_k.dtype != torch.bfloat16 or flat_gate.dtype != torch.bfloat16:
-        raise TypeError("compact KPool Triton update requires BF16 raw K and gate rows")
-    if compressed_cache.dtype != torch.bfloat16 or tail_cache.dtype != torch.bfloat16:
-        raise TypeError("compact KPool Triton update requires BF16 cache tensors")
-    if ape.dtype != torch.bfloat16:
-        raise TypeError("compact KPool Triton update requires BF16 APE")
-    if flat_valid.dtype != torch.bool:
-        raise TypeError("compact KPool Triton update validity rows must use bool")
-    if flat_positions.dtype not in (torch.int32, torch.int64):
-        raise TypeError("compact KPool Triton update positions must use int32 or int64")
-    if flat_tail_ids.dtype not in (torch.int32, torch.int64):
-        raise TypeError("compact KPool Triton update tail ids must use int32 or int64")
-    if block_table.dtype not in (torch.int32, torch.int64):
-        raise TypeError("compact KPool Triton update block table must use int32 or int64")
-    colocated_tensors = (
-        flat_gate,
-        flat_valid,
-        flat_positions,
-        compressed_cache,
-        tail_cache,
-        flat_tail_ids,
-        block_table,
-        ape,
-    )
-    if flat_k.device.type not in ("npu", "privateuseone"):
-        raise ValueError("compact KPool Triton update requires NPU tensors")
-    if any(tensor.device != flat_k.device for tensor in colocated_tensors):
-        raise ValueError("compact KPool Triton inputs must be colocated")
-
-    update_compact_kpool_fast(
-        raw_k,
-        gate_scores,
-        valid_rows,
-        positions,
-        compressed_cache,
-        tail_cache,
-        tail_ids,
-        block_table,
-        query_len,
-        ape,
-        rate,
-    )
-
-
 def update_compact_kpool_fast(
     raw_k: torch.Tensor,
     gate_scores: torch.Tensor,
@@ -405,25 +286,16 @@ def update_compact_kpool_fast(
     tail_cache: torch.Tensor,
     tail_ids: torch.Tensor,
     block_table: torch.Tensor,
-    query_len: int,
     ape: torch.Tensor,
-    rate: int,
 ) -> None:
-    """Launch after the caller has validated all invariant inputs.
-
-    This fast path intentionally skips shape and dtype checks so validated
-    model hot paths can avoid repeating them. General callers should use
-    :func:`update_compact_kpool` instead.
-    """
-    head_dim = raw_k.shape[-1]
+    rate, head_dim = ape.shape
     flat_k = raw_k.view(-1, head_dim)
     flat_gate = gate_scores.view(-1, head_dim)
     flat_valid = valid_rows.view(-1)
     flat_positions = positions.view(-1)
     flat_tail_ids = tail_ids.view(-1)
-    # The model-side selector only calls this unchecked launcher after
-    # _compact_kpool_triton_query_len verifies uniform, exactly covered spans.
-    num_requests = flat_k.shape[0] // query_len
+    num_requests = block_table.size(0)
+    query_len = flat_k.size(0) // num_requests
 
     block_d = min(128, triton.next_power_of_2(head_dim))
     grid = (num_requests, triton.cdiv(head_dim, block_d))
@@ -468,4 +340,4 @@ def update_compact_kpool_fast(
     )
 
 
-__all__ = ["update_compact_kpool", "update_compact_kpool_fast"]
+__all__ = ["update_compact_kpool_fast"]

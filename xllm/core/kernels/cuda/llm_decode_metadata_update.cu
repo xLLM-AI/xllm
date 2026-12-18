@@ -43,26 +43,18 @@ __global__ void llm_decode_metadata_update_kernel(
       params.dst_positions[idx] = 0;
       params.dst_new_cache_slots[idx] = -1;
     }
-    if (idx < params.actual_batch_size + 1) {
-      params.dst_kv_seq_lens[idx] = params.src_kv_seq_lens[idx];
-      params.dst_paged_kv_indptr[idx] = params.src_paged_kv_indptr[idx];
+    if (idx <= params.padded_num_requests_) {
+      const auto src =
+          idx < params.actual_batch_size ? idx : params.actual_batch_size;
+      params.dst_paged_kv_indptr[idx] = params.src_paged_kv_indptr[src];
     }
-    if (idx >= params.actual_batch_size + 1 &&
-        idx < params.padded_num_requests_ + 1) {
-      params.dst_kv_seq_lens[idx] =
-          params.src_kv_seq_lens[params.actual_batch_size];
-      params.dst_paged_kv_indptr[idx] =
-          params.src_paged_kv_indptr[params.actual_batch_size];
-    }
-    if (idx < params.actual_batch_size) {
-      params.dst_kv_seq_lens_delta[idx] =
-          params.src_kv_seq_lens[idx + 1] - params.src_kv_seq_lens[idx];
+    if (idx < params.padded_num_requests_) {
+      const bool live = idx < params.actual_batch_size;
       params.dst_paged_kv_last_page_len[idx] =
-          params.src_paged_kv_last_page_len[idx];
-    }
-    if (idx >= params.actual_batch_size && idx < params.padded_num_requests_) {
-      params.dst_kv_seq_lens_delta[idx] = 0;
-      params.dst_paged_kv_last_page_len[idx] = 1;
+          live ? params.src_paged_kv_last_page_len[idx] : 1;
+      if (params.dst_kv_seq_lens) {
+        params.dst_kv_seq_lens[idx] = live ? params.src_kv_seq_lens[idx] : 0;
+      }
     }
     if (idx < params.actual_indices_size) {
       params.dst_paged_kv_indices[idx] = params.src_paged_kv_indices[idx];
@@ -74,22 +66,9 @@ __global__ void llm_decode_metadata_update_kernel(
 
 void update_llm_decode_metadata(const LlmDecodeMetadataUpdateParams& params,
                                 LlmDecodeMetadataUpdateStream stream) {
-  int64_t max_work_size = params.actual_num_tokens;
-  if (params.padded_num_tokens + 1 > max_work_size) {
-    max_work_size = params.padded_num_tokens + 1;
-  }
-  if (params.actual_batch_size + 1 > max_work_size) {
-    max_work_size = params.actual_batch_size + 1;
-  }
-  if (params.actual_indices_size > max_work_size) {
-    max_work_size = params.actual_indices_size;
-  }
-  if (max_work_size <= 0) {
-    return;
-  }
-  // Cap the grid size because the kernel already uses a strided loop.
-  // This keeps launch overhead bounded for large inputs without reducing
-  // coverage.
+  const int64_t max_work_size = std::max({params.padded_num_tokens,
+                                          params.padded_num_requests_ + 1,
+                                          params.actual_indices_size});
   const int64_t num_blocks = std::min<int64_t>(
       (max_work_size + kThreadsPerBlock - 1) / kThreadsPerBlock,
       kMaxBlocksPerLaunch);

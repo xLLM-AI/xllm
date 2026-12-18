@@ -70,7 +70,6 @@ def _metadata(
         kv_seq_lens_host_values=[local_length],
         max_seq_len=local_length,
         q_cu_seq_lens=torch.tensor([0, 1], dtype=torch.int32),
-        kv_cu_seq_lens=torch.tensor([0, local_length], dtype=torch.int32),
         linear_state_indices=torch.tensor([0], dtype=torch.int32),
         has_initial_state=torch.tensor([True]),
         multi_block_tables=(),

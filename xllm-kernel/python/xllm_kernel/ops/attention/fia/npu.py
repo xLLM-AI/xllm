@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from functools import cache
+from itertools import accumulate
 from typing import TYPE_CHECKING, TypeVar
 
 import torch
@@ -37,6 +38,8 @@ def _fia_adapter(operator: Callable[..., _Result], *, split_rope: bool = False) 
         value: torch.Tensor,
         *,
         q_cu_seq_lens: Sequence[int] | torch.Tensor | None = None,
+        kv_seq_lens: Sequence[int] | None = None,
+        layer_shared_cache: dict[object, object] | None = None,
         causal: bool = False,
         sliding_window: int = 0,
         **options: object,
@@ -45,10 +48,21 @@ def _fia_adapter(operator: Callable[..., _Result], *, split_rope: bool = False) 
             options.setdefault("input_layout", "TND" if query.ndim == 3 else "BNSD")
         layout = options.get("input_layout")
         paged = options.get("block_table") is not None
-        if q_cu_seq_lens is not None:
-            query_ends = options.setdefault("actual_seq_lengths", q_cu_seq_lens[1:])
+        if layout == "BNSD" and paged and kv_seq_lens is not None:
+            options["actual_seq_lengths"] = [query.shape[2]] * query.shape[0]
+        elif q_cu_seq_lens is not None:
+            options["actual_seq_lengths"] = q_cu_seq_lens[1:]
             if layout == "TND" and not paged:
-                options.setdefault("actual_seq_lengths_kv", query_ends)
+                if kv_seq_lens is None:
+                    options["actual_seq_lengths_kv"] = options["actual_seq_lengths"]
+                else:
+                    cache = layer_shared_cache if layer_shared_cache is not None else {}
+                    key_id = (call, id(kv_seq_lens))
+                    if key_id not in cache:
+                        cache[key_id] = list(accumulate(kv_seq_lens))
+                    options["actual_seq_lengths_kv"] = cache[key_id]
+        if kv_seq_lens is not None and paged:
+            options["actual_seq_lengths_kv"] = kv_seq_lens
         if paged:
             if key.ndim == 4:
                 options.setdefault("num_key_value_heads", key.shape[2])
@@ -64,6 +78,7 @@ def _fia_adapter(operator: Callable[..., _Result], *, split_rope: bool = False) 
             options["sparse_mode"] = 3
         if (causal or sliding_window > 0) and "atten_mask" not in options:
             options["atten_mask"] = _compressed_mask(query.device)
+        options.setdefault("softmax_lse_flag", False)
         if split_rope:
             options = {_SPLIT_ROPE_ARGUMENTS.get(name, name): value for name, value in options.items()}
         return operator(query, key, value, **options)

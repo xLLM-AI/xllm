@@ -101,17 +101,11 @@ void FlashInferAttentionImpl::prefill_forward(
     torch::Tensor& value,
     torch::Tensor& output,
     std::optional<at::Tensor>& output_lse) {
-  std::string backend = xllm::kernel::cuda::determine_attention_backend(
-      /*pos_encoding_mode=*/0,
-      /*use_fp16_qk_reduction=*/false,
-      /*use_custom_mask=*/false);
-
   if (attn_metadata.enable_cuda_graph) {
     VLOG(kGraphExecutorLogVerboseLevel)
         << "no need to update plan_info for CUDA graph";
   } else {
     flashinfer::update_prefill_plan_info(attn_metadata,
-                                         backend,
                                          query.scalar_type(),
                                          key.scalar_type(),
                                          output.scalar_type(),
@@ -129,7 +123,6 @@ void FlashInferAttentionImpl::prefill_forward(
       key,
       value,
       attn_metadata.q_cu_seq_lens,
-      attn_metadata.kv_cu_seq_lens,
       sliding_window_,
       scale_,
       output,
