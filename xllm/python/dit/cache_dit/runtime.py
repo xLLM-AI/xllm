@@ -13,7 +13,7 @@
 
 import importlib.util
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from types import ModuleType
 from typing import Any
 
@@ -35,12 +35,18 @@ class CacheDiTRuntime:
         *,
         forward_pattern: str = "Pattern_3",
         branch: str = "transformer",
+        blocks_name: str = "blocks",
+        dummy_blocks_names: Sequence[str] = (),
+        patch_functor: str = "",
     ) -> None:
         self._reduce_mean = reduce_mean
         self._rank = rank
         self._parallel_size = parallel_size
         self._forward_pattern = forward_pattern
         self._branch = branch
+        self._blocks_name = blocks_name
+        self._dummy_blocks_names = list(dummy_blocks_names)
+        self._patch_functor = patch_functor
         self._library: ModuleType | None = None
         self._stack: nn.Module | None = None
         self._adapter: Any = None
@@ -67,7 +73,12 @@ class CacheDiTRuntime:
             config["steps_computation_mask"] = [int(bit) for bit in mask]
             config["steps_computation_policy"] = "static"
         fn, bn = config["Fn_compute_blocks"], config["Bn_compute_blocks"]
-        blocks = len(stack.blocks)
+        # A dummy list is cached as part of the first one, so Fn and Bn count
+        # the blocks of both and the library hooks them in this order.
+        cached = getattr(stack, self._blocks_name)
+        for name in self._dummy_blocks_names:
+            cached = cached + getattr(stack, name)
+        blocks = len(cached)
         if fn < 1 or bn < 0 or fn + bn > blocks:
             raise ValueError(f"Cache-DiT 1.5.1 requires Fn>=1, Bn>=0 and Fn+Bn <= {blocks}")
         if self._signature != config:
@@ -79,11 +90,18 @@ class CacheDiTRuntime:
             class _CachePipeline(FakeDiffusionPipeline):
                 _is_cached = False
 
+            functor = None
+            if self._patch_functor:
+                from cache_dit.caching import patch_functors
+
+                functor = getattr(patch_functors, self._patch_functor)()
             adapter = library.BlockAdapter(
                 pipe=_CachePipeline(stack),
                 transformer=stack,
-                blocks=stack.blocks,
-                blocks_name="blocks",
+                blocks=cached,
+                blocks_name=self._blocks_name,
+                dummy_blocks_names=self._dummy_blocks_names,
+                patch_functor=functor,
                 forward_pattern=library.ForwardPattern[self._forward_pattern],
                 has_separate_cfg=False,
             )
@@ -142,7 +160,7 @@ class CacheDiTRuntime:
 
         self._hooks.append(stack.register_forward_hook(record_stack))
         self._block_counts = [0] * blocks
-        for index, block in enumerate(stack.blocks):
+        for index, block in enumerate(cached):
 
             def count_call(module: nn.Module, args: tuple[Any, ...], index: int = index) -> None:
                 self._block_counts[index] += 1

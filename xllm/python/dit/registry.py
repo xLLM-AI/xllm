@@ -21,6 +21,9 @@ from typing import Any
 _PIPELINES: dict[str, tuple[str, str]] = {
     "MiniMaxH3ModularPipeline": ("xllm.python.dit.pipelines.minimax_h3", "MiniMaxH3Pipeline"),
     "WanImageToVideoPipeline": ("xllm.python.dit.pipelines.wan_i2v", "WanI2VPipeline"),
+    "flux": ("xllm.python.dit.pipelines.flux", "FluxT2IPipeline"),
+    "fluxfill": ("xllm.python.dit.pipelines.flux_fill", "FluxFillInpaintPipeline"),
+    "flux_control": ("xllm.python.dit.pipelines.flux_control", "FluxControlT2IPipeline"),
 }
 
 

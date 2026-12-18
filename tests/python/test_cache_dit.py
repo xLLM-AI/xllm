@@ -35,6 +35,32 @@ class _Stack(nn.Module):
         return hidden_states
 
 
+class _TwoStreamBlock(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.image = nn.Sequential(nn.Linear(8, 8), nn.Tanh())
+        self.text = nn.Sequential(nn.Linear(8, 8), nn.Tanh())
+
+    def forward(
+        self, hidden_states: torch.Tensor, encoder_hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.text(encoder_hidden_states), self.image(hidden_states)
+
+
+class _TwoStreamStack(nn.Module):
+    """FLUX's shape: a second block list the library walks as part of the first."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.transformer_blocks = nn.ModuleList(_TwoStreamBlock() for _ in range(4))
+        self.single_transformer_blocks = nn.ModuleList(_TwoStreamBlock() for _ in range(3))
+
+    def forward(self, hidden_states: torch.Tensor, encoder_hidden_states: torch.Tensor) -> torch.Tensor:
+        for block in (*self.transformer_blocks, *self.single_transformer_blocks):
+            encoder_hidden_states, hidden_states = block(hidden_states, encoder_hidden_states)
+        return hidden_states
+
+
 def _parameters(**overrides: Any) -> dict[str, Any]:
     return (
         dict(
@@ -121,6 +147,50 @@ def test_runtime_matches_independent_library_call(overrides: dict[str, Any], req
     assert not model._context_manager.current_context.buffers
     for handle in handles:
         handle.remove()
+
+
+def test_dummy_blocks_join_the_cached_list(request: pytest.FixtureRequest) -> None:
+    cache_dit = pytest.importorskip("cache_dit")
+    torch.manual_seed(31)
+    model = _TwoStreamStack().eval()
+    reference = deepcopy(model)
+    parameters = _parameters()
+    fields = {key: value for key, value in parameters.items() if key not in ("enable_taylorseer", "taylorseer_order")}
+    steps = 12
+    reference_adapter = cache_dit.enable_cache(
+        cache_dit.BlockAdapter(
+            transformer=reference,
+            blocks=reference.transformer_blocks + reference.single_transformer_blocks,
+            blocks_name="transformer_blocks",
+            dummy_blocks_names=["single_transformer_blocks"],
+            forward_pattern=cache_dit.ForwardPattern.Pattern_1,
+            has_separate_cfg=False,
+        ),
+        cache_config=cache_dit.DBCacheConfig(num_inference_steps=steps, **fields),
+        calibrator_config=None,
+        parallelism_config=None,
+    )
+    request.addfinalizer(lambda: cache_dit.disable_cache(reference_adapter))
+    runtime = CacheDiTRuntime(
+        _identity,
+        0,
+        1,
+        forward_pattern="Pattern_1",
+        blocks_name="transformer_blocks",
+        dummy_blocks_names=("single_transformer_blocks",),
+    )
+    runtime.begin_request(model, parameters, steps)
+    hidden = torch.randn(1, 4, 8)
+    encoder = torch.randn(1, 4, 8)
+    with torch.no_grad():
+        for step in range(steps):
+            current = hidden + step * 0.0001
+            torch.testing.assert_close(model(current, encoder), reference(current, encoder), rtol=0, atol=0)
+    expected_context = reference._context_manager.get_context(reference._context_names[0])
+    stats = runtime.end_request()
+    assert len(stats["block_calls"]) == 7
+    assert stats["cached_steps"] == expected_context.get_cached_steps()
+    assert stats["residual_diffs"] == dict(expected_context.get_residual_diffs())
 
 
 def test_new_requests_and_disable_restore_uncached_path() -> None:

@@ -209,6 +209,43 @@ void fill_generation_params(DiTGenerationParams& generation_params,
   }
 }
 
+// The server config supplies the settings; a request may override them.
+template <typename ParamsProto>
+void apply_cache_dit(DiTGenerationParams& generation_params,
+                     const ParamsProto& params,
+                     Status& request_parse_status) {
+  const DiTConfig& config = DiTConfig::get_instance();
+  generation_params.enable_cache_dit = params.has_enable_cache_dit()
+                                           ? params.enable_cache_dit()
+                                           : config.enable_cache_dit();
+  generation_params.cache_dit_params = config.cache_dit_params();
+  generation_params.cache_dit_params.merge_from_proto(
+      params.cache_dit_params());
+  const std::string error =
+      generation_params.cache_dit_params.validation_error();
+  if (!error.empty()) {
+    request_parse_status = Status(StatusCode::INVALID_ARGUMENT, error);
+    return;
+  }
+  if (!generation_params.enable_cache_dit) {
+    return;
+  }
+  if (generation_params.cache_dit_params.fn_compute_blocks == 0) {
+    request_parse_status =
+        Status(StatusCode::INVALID_ARGUMENT,
+               "Cache-DiT 1.5.1 requires Fn_compute_blocks >= 1");
+    return;
+  }
+  if (!ModelConfig::is_python_model_impl(
+          ModelConfig::get_instance().model_impl()) ||
+      ExecutionConfig::get_instance().enable_graph() ||
+      LoadConfig::get_instance().enable_rolling_load()) {
+    request_parse_status =
+        Status(StatusCode::INVALID_ARGUMENT,
+               "Cache-DiT requires Python DiT, eager resident execution");
+  }
+}
+
 }  // namespace
 
 const char* minimax_h3_generation_reject_reason(
@@ -314,6 +351,11 @@ DiTRequestParams::DiTRequestParams(const proto::ImageGenerationRequest& request,
   x_request_id = x_rid;
   x_request_time = x_rtime;
   model = request.model();
+  apply_cache_dit(
+      generation_params, request.parameters(), request_parse_status);
+  if (!request_parse_status.ok()) {
+    return;
+  }
 
   if (request.has_input()) {
     const auto& input = request.input();
@@ -486,35 +528,9 @@ DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
   x_request_time = x_rtime;
   model = request.model();
   generation_params.audio_sampling_rate = 32000;
-  const auto& cache_config = DiTConfig::get_instance();
-  const auto& cache_overrides = request.parameters();
-  generation_params.enable_cache_dit = cache_overrides.has_enable_cache_dit()
-                                           ? cache_overrides.enable_cache_dit()
-                                           : cache_config.enable_cache_dit();
-  generation_params.cache_dit_params = cache_config.cache_dit_params();
-  generation_params.cache_dit_params.merge_from_proto(
-      cache_overrides.cache_dit_params());
-  const std::string cache_error =
-      generation_params.cache_dit_params.validation_error();
-  if (!cache_error.empty()) {
-    request_parse_status = Status(StatusCode::INVALID_ARGUMENT, cache_error);
-    return;
-  }
-  if (generation_params.enable_cache_dit &&
-      generation_params.cache_dit_params.fn_compute_blocks == 0) {
-    request_parse_status =
-        Status(StatusCode::INVALID_ARGUMENT,
-               "Cache-DiT 1.5.1 requires Fn_compute_blocks >= 1");
-    return;
-  }
-  if (generation_params.enable_cache_dit &&
-      (!ModelConfig::is_python_model_impl(
-           ModelConfig::get_instance().model_impl()) ||
-       ExecutionConfig::get_instance().enable_graph() ||
-       LoadConfig::get_instance().enable_rolling_load())) {
-    request_parse_status =
-        Status(StatusCode::INVALID_ARGUMENT,
-               "Cache-DiT requires Python DiT, eager resident execution");
+  apply_cache_dit(
+      generation_params, request.parameters(), request_parse_status);
+  if (!request_parse_status.ok()) {
     return;
   }
   if (request.has_parameters() && request.parameters().has_sampling_rate()) {
