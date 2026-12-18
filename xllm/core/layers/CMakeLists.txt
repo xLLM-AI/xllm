@@ -1,7 +1,6 @@
 include(cc_library)
 
 if(USE_NPU)
-  add_subdirectory(npu)
   add_subdirectory(npu_torch)
 elseif(USE_MLU)
   add_subdirectory(mlu)
@@ -54,7 +53,6 @@ cc_library(
     qwen3_vision_layer.cpp
     qwen3_moe_decoder_layer.cpp
   DEPS
-    $<$<BOOL:${USE_NPU}>:npu_layers>
     $<$<BOOL:${USE_NPU}>:npu_torch_layers>
     $<$<BOOL:${USE_MLU}>:mlu_layers>
     $<$<BOOL:${USE_ILU}>:ilu_layers>  

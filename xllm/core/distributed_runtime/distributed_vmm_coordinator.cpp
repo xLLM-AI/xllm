@@ -33,7 +33,6 @@ limitations under the License.
 #include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/framework/allocator/vmm_arena_capacity.h"
 #include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/load_config.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator_impl.h"
 #include "core/platform/device.h"
 #include "core/runtime/options.h"
@@ -110,9 +109,6 @@ void DistributedVmmCoordinator::prepare_kv_cache_pool(
     size_t worker_count,
     int64_t reserved_state_bytes,
     int64_t encoder_cache_reserved_bytes) {
-  CHECK(reserved_state_bytes == 0 ||
-        !LoadConfig::get_instance().enable_vmm_weights())
-      << "Virtual weight memory does not support hybrid linear-state caches.";
   const KVCacheConfig& config = KVCacheConfig::get_instance();
   const auto& phy_pool = PhysicalPagePool::get_instance();
   if (!phy_pool.is_initialized()) {

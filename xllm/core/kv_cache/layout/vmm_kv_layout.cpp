@@ -26,21 +26,25 @@ namespace xllm {
 VmmKVLayout::VmmKVLayout(const KVCacheCapacity& capacity) {
   const ModelCacheLayout& model_layout = *capacity.model_layout();
   const torch::ScalarType dtype = model_layout.dtype();
-  const KVCacheShape shape(capacity, model_layout);
-  CHECK(shape.has_value_cache_shape());
-  CHECK_EQ(capacity.scale_slot_size(), 0)
+  CHECK(!model_layout.is_grouped())
+      << "Virtual memory does not support grouped KV cache";
+  CHECK(!model_layout.enable_kpool_cache())
+      << "Virtual memory does not support KPool cache";
+  CHECK(!model_layout.use_npu_nz_layout())
+      << "Virtual memory does not support the NPU NZ KV cache layout.";
+  CHECK_EQ(capacity.shared_slot_bytes(), 0)
+      << "Virtual memory cannot use static shared KV cache slabs";
+  CHECK(model_layout.full_kv_dtype() != CacheScalarType::FLOAT8_E4M3FN)
+      << "Virtual memory does not support FP8 KV cache";
+  CHECK(capacity.scale_slot_size() == 0 &&
+        !capacity.enable_mla_kv_cache_quant())
       << "Virtual memory does not support quantized KV cache";
-  CHECK(!capacity.enable_mla_kv_cache_quant());
-  CHECK(!shape.has_grouped_cache_layout());
+  const KVCacheShape shape(capacity, model_layout);
+  CHECK(shape.has_value_cache_shape())
+      << "Virtual memory requires separate key and value tensors";
   CHECK(!capacity.enable_indexer_cache_quant() &&
         !shape.has_index_cache_scale_shape())
       << "Virtual memory does not support quantized indexer cache";
-  CHECK(!model_layout.enable_kpool_cache())
-      << "Virtual memory does not support KPool cache";
-#if defined(USE_NPU)
-  CHECK(!model_layout.use_npu_nz_layout())
-      << "Virtual memory does not support the NPU NZ KV cache layout.";
-#endif
   const size_t full_attention_layers = model_layout.full_layers().size();
   const size_t indexer_count = model_layout.indexer_layers().size();
   CHECK_GT(full_attention_layers, 0)

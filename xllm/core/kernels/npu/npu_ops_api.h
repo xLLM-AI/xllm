@@ -168,58 +168,11 @@ void npu_gemma_rms_norm(const torch::Tensor& x,
                         torch::Tensor& rstd_out,
                         torch::Tensor& y_out);
 
-std::tuple<torch::Tensor, torch::Tensor> npu_block_sparse_attention(
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& value,
-    const torch::Tensor& block_sparse_mask,
-    torch::IntArrayRef block_shape,
-    const std::string& q_input_layout,
-    const std::string& kv_input_layout,
-    int64_t num_key_value_heads,
-    double scale_value,
-    int64_t inner_precise,
-    int64_t softmax_lse_flag = 0,
-    std::optional<torch::IntArrayRef> actual_seq_lengths = std::nullopt,
-    std::optional<torch::IntArrayRef> actual_seq_lengths_kv = std::nullopt);
-
-std::tuple<torch::Tensor, torch::Tensor> npu_rain_fusion_attention(
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& value,
-    const torch::Tensor& select_idx,
-    const torch::Tensor& select_num_idx,
-    torch::IntArrayRef blockshape,
-    const std::string& q_input_layout,
-    const std::string& kv_input_layout,
-    int64_t head_num,
-    double scale,
-    int64_t inner_precise,
-    std::optional<torch::IntArrayRef> actual_seq_lengths = std::nullopt,
-    std::optional<torch::IntArrayRef> actual_seq_lengths_kv = std::nullopt);
-
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> add_rms_norm(
     const torch::Tensor& x1,
     const torch::Tensor& x2,
     const torch::Tensor& gamma,
     double epsilon);
-
-/// @brief Fused adaptive LayerNorm: LayerNorm(x, weight, bias) * (1 + scale) +
-///        shift. Calls aclnnAdaLayerNorm under the hood.
-///        The (1 + scale) is applied inside the kernel, so pass the raw scale.
-/// @param input  Input tensor [B, L, C]
-/// @param scale  Raw scale modulation factor [B, C] (kernel applies +1)
-/// @param shift  Shift modulation factor [B, C]
-/// @param weight Optional affine weight [C]
-/// @param bias   Optional affine bias [C]
-/// @param eps    Epsilon for numerical stability
-/// @return Normalized and modulated output [B, L, C]
-torch::Tensor fused_adalayer_norm(const torch::Tensor& input,
-                                  const torch::Tensor& scale,
-                                  const torch::Tensor& shift,
-                                  std::optional<torch::Tensor> weight,
-                                  std::optional<torch::Tensor> bias,
-                                  double eps);
 
 void apply_rotary(torch::Tensor& q,
                   torch::Tensor& k,

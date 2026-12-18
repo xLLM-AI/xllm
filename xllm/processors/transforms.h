@@ -18,7 +18,6 @@ limitations under the License.
 #include <torch/types.h>
 
 #include <cstdint>
-#include <utility>
 #include <vector>
 
 namespace xllm::transforms {
@@ -27,9 +26,6 @@ torch::Tensor resize(const torch::Tensor& image,
                      const std::vector<int64_t>& size,
                      int32_t resample,
                      bool antialias = true);
-
-torch::Tensor center_crop(const torch::Tensor& image,
-                          const std::pair<int32_t, int32_t>& crop_size);
 
 torch::Tensor rescale(const torch::Tensor& image, double scale);
 

@@ -24,14 +24,11 @@ cc_library(
     active.cpp
     attention.cpp
     fused_layernorm.cpp
-    npu_adalayernorm.cpp
     matmul.cpp
     matmul_reduce_scatter.cpp
     npu_causal_conv1d.cpp
     npu_fused_infer_attention.cpp
     npu_gemma_rms_norm.cpp
-    npu_block_sparse_attention.cpp
-    npu_rain_fusion_attention.cpp
     npu_grouped_matmul.cpp
     npu_moe_gating_topk_softmax.cpp
     "${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/mega_moe.cpp"

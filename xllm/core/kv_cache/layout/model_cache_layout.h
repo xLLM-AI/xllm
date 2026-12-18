@@ -21,9 +21,9 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
+#include "core/kv_cache/layout/cache_allocation_row.h"
 #include "core/kv_cache/layout/cache_layout_types.h"
 #include "core/kv_cache/layout/paged_cache_partition.h"
 #include "core/kv_cache/layout/recurrent_cache_partition.h"
@@ -33,8 +33,7 @@ namespace xllm {
 
 // SFA C8 packed-row constants. One physical row per token holds
 // [int8 nope | bf16 rope | fp32 per-tile scale]; kernel fixes tile=128 and
-// dequant scale as fp32. Shared by kv_cache_shape.cpp, kv_cache_estimation.cpp,
-// and the Python write path so the layout stays byte-identical everywhere.
+// dequant scale as fp32. The physical row must match the Python write path.
 struct MlaPackedC8Layout {
   static constexpr int64_t kTileSize = 128;         // fixed by kernel
   static constexpr int64_t kRopeElementBytes = 2;   // bf16
@@ -67,6 +66,8 @@ struct CacheLayoutOptions {
   std::optional<int64_t> n_local_linear_v_heads;
   int64_t num_speculative_tokens = 0;
   bool enable_prefix_cache = false;
+  // Physical format is independent of draft prefix-reuse eligibility.
+  bool use_npu_nz_layout = false;
   // Explicit storage metadata used by shape-only boundary callers.
   std::optional<bool> mla_packed_c8;
   std::optional<int64_t> linear_conv_state_len;
@@ -96,6 +97,9 @@ class ModelCacheLayout final {
   int64_t budget_sliding_window() const { return budget_sliding_window_; }
   int64_t num_layers() const { return num_layers_; }
   torch::ScalarType dtype() const { return dtype_; }
+  torch::ScalarType kv_dtype() const { return kv_dtype_; }
+  torch::ScalarType index_dtype() const { return index_dtype_; }
+  torch::ScalarType index_scale_dtype() const { return index_scale_dtype_; }
   torch::ScalarType ssm_dtype() const { return ssm_dtype_; }
   bool enable_mla() const { return enable_mla_; }
   int64_t linear_key_head_dim() const { return linear_key_head_dim_; }
@@ -135,28 +139,12 @@ class ModelCacheLayout final {
   const std::vector<bool>& indexer_cache_enabled_layers() const {
     return indexer_cache_enabled_layers_;
   }
-  const std::vector<int64_t>& key_block_shape() const {
-    return key_block_shape_;
+  const std::vector<CacheAllocationRow>& allocation_rows() const {
+    return allocation_rows_;
   }
-  const std::optional<std::vector<int64_t>>& value_block_shape() const {
-    return value_block_shape_;
-  }
-  const std::optional<std::vector<int64_t>>& index_block_shape() const {
-    return index_block_shape_;
-  }
-  const std::optional<std::vector<int64_t>>& index_scale_block_shape() const {
-    return index_scale_block_shape_;
-  }
-  const std::optional<std::vector<int64_t>>& conv_state_shape() const {
-    return conv_state_shape_;
-  }
-  const std::optional<std::vector<int64_t>>& ssm_state_shape() const {
-    return ssm_state_shape_;
-  }
-  const std::optional<std::vector<int64_t>>& kpool_tail_state_shape() const {
-    return kpool_tail_state_shape_;
-  }
-  int64_t index_block_multiplier() const { return index_block_multiplier_; }
+  int64_t bytes_per_unit(BlockType pool) const;
+  // Standard layouts have at most one physical tensor for each role.
+  const CacheAllocationRow* find_standard_row(KVCacheTensorRole role) const;
   std::optional<CacheScalarType> full_kv_dtype() const {
     return full_kv_dtype_;
   }
@@ -183,11 +171,16 @@ class ModelCacheLayout final {
   ModelCacheLayout(const ModelArgs& model_args,
                    const CacheLayoutOptions& options,
                    bool geometry_only);
-  void initialize_storage_geometry(const ModelArgs& model_args);
-  void initialize_costs(const ModelArgs& model_args,
-                        const CacheLayoutOptions& options);
+  void initialize_allocation_rows(const ModelArgs& model_args);
+  void initialize_grouped_rows();
+  void initialize_state_lengths(const ModelArgs& model_args,
+                                const CacheLayoutOptions& options);
+  void initialize_costs();
   int64_t num_layers_ = 0;
   torch::ScalarType dtype_;
+  torch::ScalarType kv_dtype_;
+  torch::ScalarType index_dtype_;
+  torch::ScalarType index_scale_dtype_;
   torch::ScalarType ssm_dtype_;
   bool enable_mla_;
   int64_t linear_key_head_dim_;
@@ -209,19 +202,11 @@ class ModelCacheLayout final {
   std::vector<int32_t> compress_ratios_;
   std::vector<int32_t> kv_source_layer_ids_;
   std::vector<bool> indexer_cache_enabled_layers_;
-  std::vector<int64_t> key_block_shape_;
-  std::optional<std::vector<int64_t>> value_block_shape_;
-  std::optional<std::vector<int64_t>> index_block_shape_;
-  std::optional<std::vector<int64_t>> index_scale_block_shape_;
-  std::optional<std::vector<int64_t>> conv_state_shape_;
-  std::optional<std::vector<int64_t>> ssm_state_shape_;
-  std::optional<std::vector<int64_t>> kpool_tail_state_shape_;
-  int64_t index_block_multiplier_ = 1;
+  std::vector<CacheAllocationRow> allocation_rows_;
   CacheTensorLayoutContext tensor_layout_context_;
   std::string fingerprint_;
   int64_t budget_sliding_window_ = 0;
   int32_t prefix_checkpoint_ratio_ = 0;
-  std::unordered_map<int32_t, int64_t> grouped_block_bytes_;
   std::vector<int32_t> full_layers_;
   std::vector<int32_t> linear_layers_;
   std::vector<int32_t> indexer_layers_;

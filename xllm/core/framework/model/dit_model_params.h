@@ -54,9 +54,6 @@ class DiTModelParams final {
   DiTMediaSources media_sources;
   DiTTensorSources tensor_sources;
 
-  // Transcript of the prompt audio, used for duration estimation only.
-  std::string audio_prompt_text;
-
   DiTGenerationParams generation_params;
   // All ranks call at the same step. True requests cancellation.
   std::function<bool(int32_t, int32_t)> progress_callback;

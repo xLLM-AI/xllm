@@ -33,47 +33,6 @@ limitations under the License.
 namespace xllm {
 namespace dit {
 
-// Mixin providing classifier-free guidance (CFG) parallelism.
-//
-// Usage:
-//   class MyPipeline : public torch::nn::Module,
-//                      public dit::CFGParallelMixin { ... };
-class CFGParallelMixin {
- public:
-  explicit CFGParallelMixin(const DiTModelContext& context)
-      : cfg_group_(context.get_parallel_args().dit_cfg_group_) {}
-
-  // forward_fn(is_positive) -> Tensor  —  caller captures embeddings in lambda.
-  // Returns {positive_noise_pred, negative_noise_pred}.
-  template <typename ForwardFn>
-  std::pair<torch::Tensor, torch::Tensor> exec_with_cfg(
-      const ForwardFn& forward_fn) const {
-    int32_t cfg_size = 1;
-    if (cfg_group_ != nullptr) {
-      cfg_size = cfg_group_->world_size();
-    }
-
-    CHECK(cfg_size == 1 || cfg_size == 2);
-
-    // Serial execution: evaluate positive and negative conditionals one by one.
-    if (cfg_size == 1) {
-      return {forward_fn(true), forward_fn(false)};
-    }
-
-    // CFG parallel (cfg_size == 2): rank 0 → positive, rank 1 → negative,
-    // gather + chunk.
-    int32_t rank = cfg_group_->rank();
-    torch::Tensor noise_pred = forward_fn(rank == 0);
-    torch::Tensor gathered =
-        parallel_state::gather(noise_pred, cfg_group_, /*dim=*/0);
-    auto chunks = torch::chunk(gathered, 2, 0);
-    return {chunks[0], chunks[1]};
-  }
-
- private:
-  ProcessGroup* cfg_group_ = nullptr;
-};
-
 using SequenceParallelTensor = std::pair<torch::Tensor, int64_t>;
 using SequenceParallelTensorMap =
     std::unordered_map<std::string, SequenceParallelTensor>;

@@ -109,6 +109,17 @@ cc_test(
 cc_test(
   NO_NPU_RUNTIME
   NAME
+    kv_capacity_planner_test
+  SRCS
+    kv_capacity_planner_test.cpp
+  DEPS
+    :distributed_runtime
+    GTest::gtest_main
+)
+
+cc_test(
+  NO_NPU_RUNTIME
+  NAME
     distributed_vmm_coordinator_test
   SRCS
     distributed_vmm_coordinator_test.cpp

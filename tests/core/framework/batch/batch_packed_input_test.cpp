@@ -136,8 +136,6 @@ void expect_dit_forward_input_eq(const DiTForwardInput& actual,
             expected.model_params.negative_prompts);
   EXPECT_EQ(actual.model_params.negative_prompts_2,
             expected.model_params.negative_prompts_2);
-  EXPECT_EQ(actual.model_params.audio_prompt_text,
-            expected.model_params.audio_prompt_text);
   EXPECT_EQ(actual.model_params.generation_params,
             expected.model_params.generation_params);
 
@@ -776,7 +774,7 @@ TEST(BatchPackedInputTest, NativeDomainsRejectUnsupportedPackedSchemas) {
 
   for (const auto& packed_input : packed_inputs) {
     ASSERT_GE(packed_input.payload().size(), 40u);
-    for (int32_t version : {0, 2, 4, 6, 16, 22, 127}) {
+    for (int32_t version : {0, 2, 4, 6, 16, 22, 23, 127}) {
       SCOPED_TRACE(version);
       std::string payload = packed_input.payload();
       payload[8] = static_cast<char>(version);
@@ -1283,7 +1281,6 @@ TEST(BatchPackedInputTest,
                                              "second exclusion"};
   dit_input.model_params.negative_prompts_2 = {"first negative detail",
                                                "second negative detail"};
-  dit_input.model_params.audio_prompt_text = "spoken prompt transcript";
   dit_input.model_params.media_sources.add(
       "unknown", "image", torch::tensor({1, 2}, torch::dtype(torch::kUInt8)));
   dit_input.model_params.media_sources.add(
@@ -1310,9 +1307,6 @@ TEST(BatchPackedInputTest,
   params.seed_is_set = true;
   params.max_sequence_length = 768;
   params.strength = 0.75f;
-  params.audio_duration_frames = 321;
-  params.audio_steps = 24;
-  params.audio_guidance_method = "apg";
   params.audio_sampling_rate = 48000;
   params.num_frames = 49;
   params.video_fps = 12.5;
@@ -1411,7 +1405,6 @@ TEST(BatchPackedInputTest,
     source.prompts_2 = {"detail"};
     source.negative_prompts = {"exclusion"};
     source.negative_prompts_2 = {"negative detail"};
-    source.audio_prompt_text = "spoken transcript";
     source.generation_params.width = 640;
     source.generation_params.seed = 0;
     source.generation_params.seed_is_set = true;
@@ -1443,7 +1436,6 @@ TEST(BatchPackedInputTest,
   EXPECT_EQ(prepared.negative_prompts, std::vector<std::string>{"exclusion"});
   EXPECT_EQ(prepared.negative_prompts_2,
             std::vector<std::string>{"negative detail"});
-  EXPECT_EQ(prepared.audio_prompt_text, "spoken transcript");
   EXPECT_EQ(prepared.generation_params.width, 640);
   EXPECT_EQ(prepared.generation_params.seed, 0);
   EXPECT_TRUE(prepared.generation_params.seed_is_set);
