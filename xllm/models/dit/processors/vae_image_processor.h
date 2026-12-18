@@ -18,31 +18,31 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <optional>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
-#include "framework/model_context/model_context.h"
-#include "models/dit/utils/util.h"
+#include "core/framework/model_context/model_context.h"
+#include "models/dit/utils/lanczos_resample.h"
 
 namespace xllm {
 
 class VAEImageProcessorImpl : public torch::nn::Module {
  public:
-  explicit VAEImageProcessorImpl(
-      const ModelContext& context,
-      bool do_resize = true,
-      bool do_normalize = true,
-      bool do_binarize = false,
-      bool do_convert_rgb = false,
-      bool do_convert_grayscale = false,
-      int64_t latent_channels = 4,
-      std::optional<int64_t> scale_factor = std::nullopt) {
+  explicit VAEImageProcessorImpl(const ModelContext& context,
+                                 bool do_resize = true,
+                                 bool do_normalize = true,
+                                 bool do_binarize = false,
+                                 bool do_convert_rgb = false,
+                                 bool do_convert_grayscale = false,
+                                 int64_t latent_channels = 4) {
     const auto& model_args = context.get_model_args();
     options_ = context.get_tensor_options();
-    scale_factor_ = scale_factor.has_value()
-                        ? scale_factor.value()
-                        : 1 << model_args.block_out_channels().size();
+    scale_factor_ = 1 << model_args.block_out_channels().size();
     latent_channels_ = latent_channels;
     do_resize_ = do_resize;
     do_normalize_ = do_normalize;

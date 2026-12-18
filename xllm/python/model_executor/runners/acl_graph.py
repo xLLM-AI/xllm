@@ -161,6 +161,27 @@ class AclGraphEntry:
         self.layer_shared_cache: dict[object, object] = {}
 
 
+def _prepared_rebind(graph_tasks: list[AclGraphTask]) -> int | None:
+    """Prepare one executor for this step, or None when a task cannot rebind.
+
+    Refreshing a captured task runs the operator's host-side preparation, and
+    every layer of a step passes the same lengths, workspace and block table, so
+    one preparation serves all of them.
+    """
+    shared = graph_tasks[0].rebind if graph_tasks else None
+    if shared is None or any(task.rebind is None for task in graph_tasks):
+        return None
+    # Zero means the operator refused a reusable executor for this step.
+    return shared.prepare() or None
+
+
+def _refresh_task(token: int | None, task: AclGraphTask) -> None:
+    if token is None:
+        task.update()
+        return
+    task.rebind.launch(token)
+
+
 class AclGraphRunner(BaseRunner):
     """Shared device operations; subclasses own input storage and cache policy."""
 
@@ -438,9 +459,10 @@ class AclGraphRunner(BaseRunner):
         ahead: bool = False,
     ) -> None:
         """Write new parameters into captured tasks; written ahead, their replay waits for `_release_graph_tasks`."""
+        token = _prepared_rebind(graph_tasks) if ahead else None
         for task in graph_tasks:
             torch.npu.graph_task_update_begin(stream, task.handle)
-            task.update()
+            _refresh_task(token, task)
             torch.npu.graph_task_update_end(stream)
             if not ahead:
                 task.event.record(stream)

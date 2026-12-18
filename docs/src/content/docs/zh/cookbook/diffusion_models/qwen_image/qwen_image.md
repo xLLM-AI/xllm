@@ -16,6 +16,7 @@ xLLM 根据 `model_index.json` 中的 `_class_name` 选择流水线，服务的 
 
 ## 启动服务
 
+在昇腾上部署这两个模型都需要指定 `--model_impl=python`。
 示例使用一张 64 GB 的昇腾 910B2，加载 BF16 权重，依赖 Diffusers 0.43.0 和 Transformers 5.23.0。
 将 `MODEL_PATH` 改为本地模型目录。
 

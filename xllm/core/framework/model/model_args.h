@@ -494,15 +494,6 @@ class VaeArgs final {
   PROPERTY(float, batch_norm_eps) = 1e-4f;
   PROPERTY(float, batch_norm_momentum) = 0.1f;
   PROPERTY(std::vector<int64_t>, ae_patch_size) = {};
-  PROPERTY(int64_t, base_dim) = 0;
-  PROPERTY(int64_t, z_dim) = 0;
-  PROPERTY(std::vector<int64_t>, dim_mult) = {};
-  PROPERTY(std::vector<double>, attn_scales) = {};
-  PROPERTY(std::vector<bool>, temperal_downsample) = {};
-  PROPERTY(int64_t, num_res_blocks) = 0;
-  PROPERTY(double, dropout) = 0.0;
-  PROPERTY(std::vector<double>, latents_mean) = {};
-  PROPERTY(std::vector<double>, latents_std) = {};
   PROPERTY(std::vector<int64_t>, spatial_downsample_factors) = {};
   PROPERTY(std::vector<int64_t>, temporal_downsample_factors) = {};
   PROPERTY(std::vector<int64_t>, encoder_rates) = {};
@@ -527,9 +518,6 @@ class DitArgs final {
   PROPERTY(std::vector<int64_t>, video_patch_size) = { 1, 2, 2 };
   PROPERTY(double, eps) = 1e-6;
   PROPERTY(float, norm_eps) = 1e-5f;
-  PROPERTY(bool, zero_cond_t) = false;
-  PROPERTY(bool, use_additional_t_cond) = false;
-  PROPERTY(bool, use_layer3d_rope) = false;
   PROPERTY(int64_t, text_dim) = 4096;
 };
 
@@ -963,15 +951,6 @@ struct ModelArgs {
   FORWARD_PROPERTY(float, batch_norm_eps, vae_args);
   FORWARD_PROPERTY(float, batch_norm_momentum, vae_args);
   FORWARD_PROPERTY(std::vector<int64_t>, ae_patch_size, vae_args);
-  FORWARD_PROPERTY(int64_t, base_dim, vae_args);
-  FORWARD_PROPERTY(int64_t, z_dim, vae_args);
-  FORWARD_PROPERTY(std::vector<int64_t>, dim_mult, vae_args);
-  FORWARD_PROPERTY(std::vector<double>, attn_scales, vae_args);
-  FORWARD_PROPERTY(std::vector<bool>, temperal_downsample, vae_args);
-  FORWARD_PROPERTY(int64_t, num_res_blocks, vae_args);
-  FORWARD_PROPERTY(double, dropout, vae_args);
-  FORWARD_PROPERTY(std::vector<double>, latents_mean, vae_args);
-  FORWARD_PROPERTY(std::vector<double>, latents_std, vae_args);
   FORWARD_PROPERTY(std::vector<int64_t>, spatial_downsample_factors, vae_args);
   FORWARD_PROPERTY(std::vector<int64_t>, temporal_downsample_factors, vae_args);
   FORWARD_PROPERTY(std::vector<int64_t>, encoder_rates, vae_args);
@@ -992,9 +971,6 @@ struct ModelArgs {
   FORWARD_PROPERTY(std::vector<int64_t>, video_patch_size, dit_args);
   FORWARD_PROPERTY(double, eps, dit_args);
   FORWARD_PROPERTY(float, norm_eps, dit_args);
-  FORWARD_PROPERTY(bool, zero_cond_t, dit_args);
-  FORWARD_PROPERTY(bool, use_additional_t_cond, dit_args);
-  FORWARD_PROPERTY(bool, use_layer3d_rope, dit_args);
   FORWARD_PROPERTY(int64_t, text_dim, dit_args);
 
   PROPERTY(T5Args, t5_args);
