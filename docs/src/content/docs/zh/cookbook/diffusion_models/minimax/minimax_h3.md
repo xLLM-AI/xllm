@@ -70,7 +70,8 @@ curl http://127.0.0.1:8000/v1/videos -H 'Content-Type: application/json' \
 `POST /v1/videos` 创建任务。`GET /v1/videos` 列出任务，
 `GET /v1/videos/{id}` 查询生命周期和进度，
 `GET /v1/videos/{id}/content?index=0&wait=true` 等待并下载结果。
-`DELETE /v1/videos/{id}` 删除已结束的任务。结果最多保留一小时，达到 64 个任务或 1 GiB MP4
+`DELETE /v1/videos/{id}` 请求取消或删除已结束的任务。运行中的任务在去噪第 0、1、3 步、每隔 4 至 8 步（取决于总步数和卡数）以及解码前检查取消状态。
+结果最多保留一小时，达到 64 个任务或 1 GiB MP4
 上限时提前淘汰。任务需匹配部署的 `--dit_h3_task_type`。原始提示词接口默认每帧最多
 1,032,192 像素（`--dit_generation_image_area_max`）。生成 1344x768 的 15 秒视频时，
 为每个 worker 设置 `--output_shm_size=1100` MiB 或关闭共享内存。

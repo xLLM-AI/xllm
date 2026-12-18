@@ -18,6 +18,7 @@ limitations under the License.
 #include <torch/types.h>
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -54,6 +55,8 @@ class DiTModelParams final {
   DiTTensorSources tensor_sources;
 
   DiTGenerationParams generation_params;
+  // All ranks call at the same step. True requests cancellation.
+  std::function<bool(int32_t, int32_t)> progress_callback;
 };
 
 }  // namespace xllm

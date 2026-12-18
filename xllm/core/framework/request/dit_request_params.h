@@ -52,6 +52,7 @@ struct DiTRequestParams {
   // Mandatory: Generation control parameters (encapsulates all fields related
   // to "image generation process")
   DiTGenerationParams generation_params;
+  std::shared_ptr<DiTRequestControl> control;
 
   Status request_parse_status;
   std::string output_type = "base64";

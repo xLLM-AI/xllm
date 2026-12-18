@@ -23,9 +23,8 @@ limitations under the License.
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <queue>
 #include <span>
-#include <unordered_map>
+#include <vector>
 
 #include "core/common/macros.h"
 #include "core/common/types.h"
@@ -78,6 +77,7 @@ class DiTScheduler : public SchedulerBase {
 
   virtual bool add_requests(
       std::span<const std::shared_ptr<DiTRequest>> requests) = 0;
+  virtual void remove_cancelled_requests() = 0;
 };
 
 class DiTDynamicBatchScheduler : public DiTScheduler {
@@ -87,6 +87,7 @@ class DiTDynamicBatchScheduler : public DiTScheduler {
 
   bool add_requests(
       std::span<const std::shared_ptr<DiTRequest>> requests) override;
+  void remove_cancelled_requests() override;
 
   void step(const absl::Duration& timeout) override;
 
@@ -134,7 +135,7 @@ class DiTDynamicBatchScheduler : public DiTScheduler {
   // the number of requests that are waiting to be scheduled
   std::atomic<size_t> pending_requests_{0};
 
-  // build a batch of requests from the priority queue
+  // Build a batch in FIFO order.
   virtual std::vector<DiTBatch> prepare_batch();
 
  private:

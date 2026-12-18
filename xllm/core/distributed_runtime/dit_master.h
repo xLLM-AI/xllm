@@ -37,6 +37,7 @@ class DiTMaster : public Master {
  public:
   explicit DiTMaster(const Options& options);
   ~DiTMaster();
+  void remove_cancelled_requests() { scheduler_->remove_cancelled_requests(); }
   const VideoRequestPolicy& video_request_policy() const {
     return video_request_policy_.value();
   }

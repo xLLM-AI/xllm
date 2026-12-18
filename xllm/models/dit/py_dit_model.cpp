@@ -353,6 +353,13 @@ DiTForwardOutput PyDiTModel::forward(const DiTModelParams& params) {
   batch["prompts_2"] = py::cast(params.prompts_2);
   batch["negative_prompts"] = py::cast(params.negative_prompts);
   batch["negative_prompts_2"] = py::cast(params.negative_prompts_2);
+  if (params.progress_callback) {
+    batch["progress_callback"] = py::cpp_function(
+        [callback = params.progress_callback](int32_t step, int32_t total) {
+          py::gil_scoped_release release;
+          return callback(step, total);
+        });
+  }
   batch["generation_params"] =
       build_generation_params(params.generation_params);
 

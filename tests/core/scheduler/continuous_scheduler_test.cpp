@@ -857,6 +857,71 @@ TEST(ContinuousSchedulerTest, ResponseWorkersUseInstanceThreadCount) {
   }
 }
 
+TEST(DiTAsyncResponseProcessorTest, CancelledVideoReturnsErrorToWaitingCaller) {
+  int responses = 0;
+  DiTRequestState state(
+      DiTInputParams{},
+      DiTGenerationParams{},
+      [&responses](const DiTRequestOutput& output) {
+        ++responses;
+        EXPECT_TRUE(output.cancelled);
+        EXPECT_TRUE(output.outputs.empty());
+        EXPECT_TRUE(output.status.has_value());
+        if (output.status) {
+          EXPECT_EQ(output.status->code(), StatusCode::CANCELLED);
+        }
+        return true;
+      },
+      DiTRequestKind::kVideo);
+  auto request =
+      std::make_shared<DiTRequest>("video", "", "", std::move(state));
+  DiTAsyncResponseProcessor processor(/*num_response_handling_threads=*/1,
+                                      /*disable_log_stats=*/true);
+  ResponseGate gate;
+  DiTRequestState blocker(
+      DiTInputParams{},
+      DiTGenerationParams{},
+      [&gate](const DiTRequestOutput&) {
+        gate.wait_until_released();
+        return true;
+      },
+      DiTRequestKind::kImage);
+  processor.process_failed_request(
+      std::make_shared<DiTRequest>("blocker", "", "", std::move(blocker)),
+      Status(StatusCode::INVALID_ARGUMENT, "invalid request"));
+  EXPECT_TRUE(gate.wait_for_entries());
+  processor.process_completed_request(request);
+  request->set_cancel();
+  gate.release();
+  processor.wait_completion();
+  EXPECT_EQ(responses, 1);
+}
+
+TEST(DiTAsyncResponseProcessorTest, CancelledCandidatesEachCompleteOnce) {
+  DiTAsyncResponseProcessor processor(/*num_response_handling_threads=*/1,
+                                      /*disable_log_stats=*/true);
+  std::vector<int32_t> responses(2);
+  for (size_t i = 0; i < responses.size(); ++i) {
+    DiTRequestState state(
+        DiTInputParams{},
+        DiTGenerationParams{},
+        [&responses, i](const DiTRequestOutput& output) {
+          EXPECT_TRUE(output.cancelled);
+          EXPECT_EQ(output.request_id, std::to_string(i));
+          EXPECT_TRUE(output.outputs.empty());
+          ++responses[i];
+          return true;
+        },
+        DiTRequestKind::kVideo);
+    state.control = std::make_shared<DiTRequestControl>();
+    state.control->cancelled.store(true);
+    processor.process_completed_request(std::make_shared<DiTRequest>(
+        std::to_string(i), "", "", std::move(state)));
+  }
+  processor.wait_completion();
+  EXPECT_EQ(responses, (std::vector<int32_t>{1, 1}));
+}
+
 TEST(DiTAsyncResponseProcessorTest, ResponseWorkersUseExplicitThreadCount) {
   ScopedConfigValue<int32_t> global_response_threads(
       ServiceConfig::get_instance().num_response_handling_threads(), 1);
