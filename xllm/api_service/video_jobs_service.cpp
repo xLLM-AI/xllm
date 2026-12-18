@@ -168,6 +168,12 @@ class VideoJobStore final {
                      DiTRequestOutput output) {
     std::lock_guard lock(mutex);
     auto& meta = job->metadata;
+    const auto& control = *job->controls[index];
+    if (index == 0 && control.worker_conditioning_ms > 0) {
+      meta["conditioning_ms"] = meta["preprocessing_ms"].get<double>() +
+                                control.worker_conditioning_ms;
+      meta["conditioning_cache_hit"] = control.conditioning_cache_hit;
+    }
     auto& candidate = meta["outputs"][index];
     candidate = {{"index", index},
                  {"elapsed_ms", milliseconds(job->received_at)}};
@@ -194,6 +200,7 @@ class VideoJobStore final {
            {"dispatch_and_wait_ms",
             std::max(0.0,
                      milliseconds(job->submitted_at) -
+                         control.worker_conditioning_ms -
                          output.engine_step_latency_ms - output.output_ms)},
            {"seed", result.seed},
            {"num_frames", result.num_frames},
@@ -238,6 +245,10 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
                   model,
                   owner->video_request_policy()) {}
   ThreadPool encoding_pool{/*num_threads=*/1};
+  std::unique_ptr<ThreadPool> cache_hit_pool =
+      DiTConfig::get_instance().dit_video_encoder_device() == "shared"
+          ? nullptr
+          : std::make_unique<ThreadPool>(/*num_threads=*/1);
   ThreadPool parsing_pool{/*num_threads=*/1};
 
   void create(brpc::Controller* ctrl,
@@ -340,6 +351,10 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
       }
       num_reserved_requests = job->pending_outputs;
     }
+    // A cache hit still needs native media decoding. Keep that work off the
+    // parser and reserve the mutable Python encoder for cache misses.
+    auto& pool = parsed_request->cache_hit && cache_hit_pool ? *cache_hit_pool
+                                                             : encoding_pool;
     job->parsed_request = std::move(parsed_request);
     job->encoding_queued_at = Clock::now();
     job->metadata["admission_ms"] = milliseconds(received_at);
@@ -357,7 +372,7 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
       rollback.dismiss();
       reply(ctrl, job->metadata);
     }
-    encoding_pool.schedule([this, weak = std::weak_ptr(job)] {
+    pool.schedule([this, weak = std::weak_ptr(job)] {
       if (auto pending = weak.lock()) {
         submit(pending);
       }
@@ -414,11 +429,16 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
         });
     {
       std::lock_guard lock(store->mutex);
-      job->metadata["conditioning_ms"] = milliseconds(start);
       if (input_budget_exceeded) {
         return finish_unsubmitted(
             *job,
             {StatusCode::RESOURCE_EXHAUSTED, "Video input budget exceeded"});
+      }
+      if (prepared.input_params.encoder_inputs.size()) {
+        job->metadata["preprocessing_ms"] = milliseconds(start);
+      } else {
+        job->metadata["conditioning_ms"] = milliseconds(start);
+        job->metadata["conditioning_cache_hit"] = parsed_request->cache_hit;
       }
       if (!status.ok() || is_job_cancelled(*job)) {
         return finish_unsubmitted(*job, status);
@@ -433,6 +453,9 @@ class __attribute__((visibility("hidden"))) VideoJobService::Impl {
         size += source.tensor.nbytes();
       }
       for (const auto& source : inputs.tensor_sources.entries()) {
+        size += source.tensor.nbytes();
+      }
+      for (const auto& source : inputs.encoder_inputs.entries()) {
         size += source.tensor.nbytes();
       }
       if (!store->try_reserve_input_bytes(*job, size)) {

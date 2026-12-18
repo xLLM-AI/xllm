@@ -18,6 +18,8 @@ limitations under the License.
 #include <glog/logging.h>
 #include <pybind11/stl.h>
 
+#include <tuple>
+
 #include "core/framework/config/dit_config.h"
 #include "core/framework/request/dit_request_params.h"
 #include "core/util/pybind_helper.h"
@@ -27,7 +29,12 @@ namespace xllm {
 
 class __attribute__((visibility("hidden"))) ParsedVideoRequest final {
  public:
-  ~ParsedVideoRequest() { clear_python_object(spec); }
+  ~ParsedVideoRequest() {
+    clear_python_object(cached);
+    clear_python_object(spec);
+  }
+  pybind11::object cached;
+  bool cache_hit = false;
   pybind11::object spec;
   std::string x_request_id;
   proto::VideoGenerationRequest request;
@@ -53,7 +60,8 @@ class __attribute__((visibility("hidden"))) VideoRequestProcessor final {
                                 model,
                                 config.dit_video_encoder_device(),
                                 policy.task,
-                                config.dit_generation_image_area_max());
+                                config.dit_generation_image_area_max(),
+                                config.dit_video_conditioning_cache_mib());
   }
   ~VideoRequestProcessor() { clear_python_object(python_processor_); }
 
@@ -137,7 +145,15 @@ class __attribute__((visibility("hidden"))) VideoRequestProcessor final {
     } else {
       params.set_num_frames(parsed_request.num_frames);
     }
-    return policy_.validate(generation);
+    if (const char* reason = policy_.validate(generation)) {
+      return reason;
+    }
+    // Do not pin large cached visual inputs while waiting in the host queue.
+    if (DiTConfig::get_instance().dit_video_encoder_device() != "shared") {
+      parsed_request.cached = python_processor_.attr("lookup")(spec);
+      parsed_request.cache_hit = !parsed_request.cached.is_none();
+    }
+    return nullptr;
   }
 
   Status prepare(ParsedVideoRequest& parsed_request,
@@ -188,9 +204,37 @@ class __attribute__((visibility("hidden"))) VideoRequestProcessor final {
         decoded.append(
             py::make_tuple(source.name, source.tensor, source.parameters));
       }
-      auto [embedding, tags] =
-          python_processor_.attr("encode")(parsed_request.spec, decoded)
-              .cast<std::pair<torch::Tensor, std::vector<int64_t>>>();
+      auto result =
+          parsed_request.cache_hit
+              ? std::move(parsed_request.cached)
+              : python_processor_.attr("encode")(parsed_request.spec, decoded);
+      const auto values = result.cast<py::tuple>();
+      if (py::isinstance<py::dict>(values[0])) {
+        auto& inputs = params.input_params.encoder_inputs;
+        for (auto item : values[0].cast<py::dict>()) {
+          auto name = item.first.cast<std::string>();
+          TensorParameters metadata;
+          if (name == "input_ids") {
+            metadata["prompt_token_tags"] =
+                values[1].cast<std::vector<int64_t>>();
+            params.input_params.conditioning_key =
+                parsed_request.spec.attr("conditioning_key")
+                    .attr("hex")()
+                    .cast<std::string>();
+            metadata["conditioning_key"] = params.input_params.conditioning_key;
+            if (values[2].cast<bool>()) {
+              metadata["probe_cache"] = true;
+            }
+          }
+          inputs.add(std::move(name),
+                     item.second.cast<torch::Tensor>().contiguous(),
+                     std::move(metadata));
+        }
+        return Status();
+      }
+      auto [embedding, tags, hit] =
+          result.cast<std::tuple<torch::Tensor, std::vector<int64_t>, bool>>();
+      parsed_request.cache_hit = hit;
       params.input_params.tensor_sources.add(
           "prompt_embed",
           std::move(embedding),

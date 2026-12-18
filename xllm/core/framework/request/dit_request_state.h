@@ -70,6 +70,8 @@ class DiTRequestControl final {
   }
   std::atomic<bool> cancelled{false};
   std::atomic<int32_t> progress{0};
+  double worker_conditioning_ms = 0;
+  bool conditioning_cache_hit = false;
 };
 
 class DiTGenerationParams final {
@@ -161,10 +163,14 @@ struct DiTInputParams {
   DiTMediaSources media_sources;
 
   DiTTensorSources tensor_sources;
+  // Internal, unbatched model inputs consumed by the prepare stage.
+  DiTTensorSources encoder_inputs;
+  std::string conditioning_key;
 };
 
 struct DiTRequestState {
  public:
+  std::optional<int32_t> encoder_root_rank;
   std::shared_ptr<DiTRequestControl> control;
   DiTRequestState(DiTInputParams input_params,
                   DiTGenerationParams generation_params,

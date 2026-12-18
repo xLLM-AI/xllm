@@ -25,6 +25,8 @@ class Options;
 struct DiTRequestParams;
 class DiTModelContext;
 class DiTGenerationParams;
+struct DiTInputParams;
+class DiTTensorSources;
 
 struct VideoRequestPolicy {
   const char* module;
@@ -37,10 +39,16 @@ struct VideoRequestPolicy {
 using DiTRequestValidator = const char* (*)(const DiTRequestParams&);
 
 struct DiTRequestPolicy {
+  std::optional<int32_t> encoder_tp;
   DiTRequestValidator validator = nullptr;
   std::optional<int32_t> required_batch_size;
   std::optional<VideoRequestPolicy> video_request_policy;
 };
+
+DiTTensorSources prepare_encoder_input(DiTInputParams& inputs,
+                                       const std::string& request_id,
+                                       int32_t encoder_root_rank,
+                                       bool broadcast);
 
 using DiTModelValidator = void (*)(const DiTModelContext&);
 

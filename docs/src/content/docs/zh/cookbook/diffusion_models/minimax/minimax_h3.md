@@ -82,6 +82,9 @@ FL2VA 接受一张或两张图像。单尾帧设置 `name=last_image`。Ref2VA �
 `use_audio=true` 复用同一文件的音轨。Ref2VA 也接受 multipart 文件上传，按序传入
 `media_sources` JSON 描述及对应的 `media=@file` 字段。
 
+编码器默认使用 256 MiB 的 LRU 缓存跨任务复用条件。通过 `conditioning_cache_hit` 查看命中情况，
+设置 `--dit_video_conditioning_cache_mib=0` 关闭复用。该选项不改变 Cache-DiT 或去噪参数。
+
 ## 请求约定
 
 `POST /v1/video/generation` 不会仅根据 `input.prompt` 编码文本。

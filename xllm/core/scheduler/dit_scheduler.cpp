@@ -205,6 +205,10 @@ void DiTDynamicBatchScheduler::remove_cancelled_requests() {
       if (!request->cancelled()) {
         return false;
       }
+      auto& state = request->state();
+      if (state.encoder_root_rank) {
+        releases_[*state.encoder_root_rank].push_back(request->request_id());
+      }
       cancelled.push_back(request);
       return true;
     });
@@ -243,6 +247,18 @@ void DiTDynamicBatchScheduler::step(const absl::Duration& timeout) {
 void DiTDynamicBatchScheduler::generate() {}
 
 std::vector<DiTBatch> DiTDynamicBatchScheduler::prepare_batch() {
+  // Only the scheduler thread issues worker commands between forwards.
+  auto drain_releases = [this] {
+    decltype(releases_) releases;
+    {
+      std::lock_guard lock(queue_mutex_);
+      releases.swap(releases_);
+    }
+    for (auto& [encoder_root_rank, request_ids] : releases) {
+      engine_->release_conditioning(encoder_root_rank, std::move(request_ids));
+    }
+  };
+  drain_releases();
   int32_t count = 0;
   std::shared_ptr<DiTRequest> request;
   auto read_next_request = [this](std::shared_ptr<DiTRequest>& next_request) {
@@ -264,6 +280,11 @@ std::vector<DiTBatch> DiTDynamicBatchScheduler::prepare_batch() {
           if (!disconnected && !next_request->cancelled()) {
             return true;
           }
+          auto& state = next_request->state();
+          if (state.encoder_root_rank) {
+            engine_->release_conditioning(*state.encoder_root_rank,
+                                          {next_request->request_id()});
+          }
           if (!disconnected) {
             response_handler_->process_completed_request(
                 std::move(next_request), /*engine_step_latency_ms=*/0);
@@ -273,6 +294,44 @@ std::vector<DiTBatch> DiTDynamicBatchScheduler::prepare_batch() {
       };
 
   if (read_next_active_request(request)) {
+    // Prepare adjacent requests on disjoint encoder groups. They retain
+    // their FIFO positions and go through the usual cancellation checks.
+    while (request->state().input_params().encoder_inputs.size() > 0) {
+      std::vector<DiTEngine::EncodingGroup> groups{{request}};
+      {
+        std::lock_guard lock(queue_mutex_);
+        while (!request_queue_.empty()) {
+          const auto& next = request_queue_.front();
+          const auto& inputs = next->state().input_params();
+          if (next->cancelled() || inputs.encoder_inputs.size() == 0) {
+            break;
+          }
+          if (groups.back().front()->state().input_params().conditioning_key !=
+              inputs.conditioning_key) {
+            if (groups.size() >= engine_->encoder_replicas()) {
+              break;
+            }
+            groups.emplace_back();
+          }
+          groups.back().push_back(next);
+          request_queue_.pop_front();
+          ++reserved_slots_;
+        }
+      }
+      engine_->prepare_conditioning(groups);
+      {
+        std::lock_guard lock(queue_mutex_);
+        for (auto it = groups.rbegin(); it != groups.rend(); ++it) {
+          request_queue_.insert(request_queue_.begin(), it->begin(), it->end());
+        }
+        reserved_slots_ = 0;
+      }
+      remove_cancelled_requests();
+      drain_releases();
+      if (!read_next_active_request(request)) {
+        return {};
+      }
+    }
     std::shared_ptr<DiTRequest> batch_request = request;
     running_requests_.emplace_back(request);
     count = 1;
