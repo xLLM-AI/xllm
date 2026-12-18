@@ -387,7 +387,14 @@ bool DiTFolderLoader::load_tokenizer_args(
   // Check tokenizer.json; but prefer SentencePiece when tokenizer_class is
   // T5Tokenizer (e.g. UMT5), because the fast tokenizer produces different
   // token IDs from the SentencePiece tokenizer used during training.
-  const std::string tokenizer_json_path = path + "/tokenizer.json";
+  std::string tokenizer_json_path = path + "/tokenizer.json";
+  // Qwen Image Edit ships its fast tokenizer with the multimodal processor.
+  if (model_type_ == "Qwen2Tokenizer" &&
+      !std::filesystem::exists(tokenizer_json_path)) {
+    tokenizer_json_path = (std::filesystem::path(path).parent_path() /
+                           "processor" / "tokenizer.json")
+                              .string();
+  }
   if (std::filesystem::exists(tokenizer_json_path) && !prefer_sentencepiece) {
     tokenizer_args_.tokenizer_type() = "fast";
     tokenizer_args_.vocab_file() = tokenizer_json_path;

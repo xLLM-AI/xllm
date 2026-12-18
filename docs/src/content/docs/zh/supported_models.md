@@ -100,6 +100,7 @@ sidebar:
 | :--- | :---: | :---: | :---: | :--- |
 | Flux | ✅ | ❌ | ❌ | 指南待补充 |
 | Flux2 | ✅ | — | — | [部署指南 ↗](/zh/cookbook/diffusion_models/flux/flux2/) |
+| Qwen-Image-Edit / Qwen-Image-Edit-2511 | ✅ | — | — | [部署指南 ↗](/zh/cookbook/diffusion_models/qwen_image/qwen_image/) |
 | Wan2.1 I2V (Python) | ✅ | — | ❌ | [部署指南 ↗](/zh/cookbook/diffusion_models/wan/wan2_1/) |
 | Wan2.2 I2V (Python) | ✅ | — | ❌ | [部署指南 ↗](/zh/cookbook/diffusion_models/wan/wan2_2/) |
 

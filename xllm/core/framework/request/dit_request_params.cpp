@@ -382,8 +382,10 @@ DiTRequestParams::DiTRequestParams(const proto::ImageGenerationRequest& request,
     const auto& params = request.parameters();
     fill_generation_params(generation_params, params);
     if (params.has_num_images_per_prompt()) {
+      // Keep nonpositive counts invalid for verify_params() without wrapping.
+      const int32_t count = params.num_images_per_prompt();
       generation_params.num_images_per_prompt =
-          static_cast<uint32_t>(params.num_images_per_prompt());
+          count > 0 ? static_cast<uint32_t>(count) : 0;
     }
     apply_output_type(output_type, params, request_parse_status);
     if (!request_parse_status.ok()) {

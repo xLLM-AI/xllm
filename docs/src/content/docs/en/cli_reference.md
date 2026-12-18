@@ -274,8 +274,8 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | Enable Python MiniMax-H3 RainFusion with TileLang. T2VA (`fl2va` without keyframes) uses the existing 4- or 8-rank FL2VA topologies on Ascend A2 or A3. Ref2VA supports TP2/SP2/VAE4, TP2/SP4/VAE8, TP4/SP2/VAE8 and TP8/SP1/VAE8 on 910B2, or TP2/SP8/VAE16 on A3. Eligible 50-step requests use sparse attention at zero-based steps `[8, 36)`. FL2VA keyframes, other step counts and unsupported token geometries use dense attention. |
 | `dit_minimax_h3_rainfusion_wide` | `bool` | `false` | Requires `dit_minimax_h3_rainfusion_enabled=true` and `fl2va`. Extend the T2VA sparse window to `[4, 46)`. Both windows approximate dense attention; the wider window may further reduce quality. |
 | `dit_minimax_h3_vae_decoder_partition` | `bool` | `false` | Partition the MiniMax-H3 video VAE decoder blocks between TP2 peers on the PyTorch Ref2VA path. Requires A3, TP2/SP8/VAE16, and adjacent VAE ranks within each TP2 pair. |
-| `dit_enable_vae_tiling` | `bool` | `false` | Whether to enable VAE tiling. Currently only supported for `qwen-image-edit-plus`. |
-| `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE image size used to calculate dimensions. |
+| `dit_enable_vae_tiling` | `bool` | `false` | Enable VAE tiling for Qwen-Image-Edit and Edit Plus. |
+| `dit_vae_image_size` | `int64` | `1048576` | Target pixel area per reference image for the Qwen-Image-Edit and Edit Plus VAE. |
 | `dit_sparse_attention_enabled` | `bool` | `false` | Enable MindIE-SD RainFusion for Wan2.1 I2V. Wan2.2 requires dense attention. |
 | `dit_minimax_h3_video_vae_fp16` | `bool` | `false` | Use FP16 autocast for the Python MiniMax-H3 video VAE on NPU. Requires `dit_minimax_h3_vae_decoder_partition=false`. Checkpoint weights and audio VAE precision stay FP32. |
 | `dit_sparse_attention_sparsity` | `double` | `0.5` | Target fraction of blocks to drop in `[0.0, 1.0)`. `0.0` selects dense attention. First-frame protection can reduce the actual sparsity in MindIE-SD. |

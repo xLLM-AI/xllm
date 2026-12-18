@@ -274,8 +274,8 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | 使用 TileLang 在 Python 组图路径启用 MiniMax-H3 RainFusion。T2VA（`fl2va` 不传首尾帧）沿用 Ascend A2 或 A3 上 FL2VA 的 4 卡或 8 卡并行配置。Ref2VA 支持 910B2 TP2/SP2/VAE4、TP2/SP4/VAE8、TP4/SP2/VAE8、TP8/SP1/VAE8 或 A3 TP2/SP8/VAE16。符合条件的 50 步请求在从 0 开始计数的 `[8, 36)` 步使用稀疏注意力。带首尾帧的 FL2VA 请求、其他步数或不支持的 token 布局使用稠密注意力。 |
 | `dit_minimax_h3_rainfusion_wide` | `bool` | `false` | 要求 `dit_minimax_h3_rainfusion_enabled=true` 且任务类型为 `fl2va`。将 T2VA 稀疏窗口扩展到 `[4, 46)`。两种窗口均为近似计算，扩窗可能进一步降低生成质量。 |
 | `dit_minimax_h3_vae_decoder_partition` | `bool` | `false` | 在 PyTorch Ref2VA 路径上将 MiniMax-H3 video VAE decoder block 划分到 TP2 对等节点。需要 A3、TP2/SP8/VAE16，且每个 TP2 对内使用相邻的 VAE rank。 |
-| `dit_enable_vae_tiling` | `bool` | `false` | 是否启用 VAE tiling，目前仅支持 `qwen-image-edit-plus`。 |
-| `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE 用于计算维度的 image size。 |
+| `dit_enable_vae_tiling` | `bool` | `false` | 为 Qwen-Image-Edit 和 Edit Plus 启用 VAE 分块。 |
+| `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit 和 Edit Plus 的 VAE 编码每张参考图时使用的目标像素面积。 |
 | `dit_sparse_attention_enabled` | `bool` | `false` | 为 Wan2.1 I2V 启用 MindIE-SD RainFusion。Wan2.2 要求使用稠密注意力。 |
 | `dit_minimax_h3_video_vae_fp16` | `bool` | `false` | 在 NPU 上为 Python MiniMax-H3 视频 VAE 启用 FP16 autocast。要求 `dit_minimax_h3_vae_decoder_partition=false`。权重和音频 VAE 精度沿用 FP32。 |
 | `dit_sparse_attention_sparsity` | `double` | `0.5` | 目标稀疏率表示要丢弃的块占总块数的比例，取值范围为 `[0.0, 1.0)`。`0.0` 表示使用稠密注意力。MindIE-SD 的首帧保护可能使实际稀疏率低于目标值。 |

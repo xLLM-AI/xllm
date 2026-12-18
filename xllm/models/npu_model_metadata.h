@@ -43,6 +43,7 @@ REGISTER_MODEL_BACKEND(DFlashDraftModel, "llm");
 REGISTER_MODEL_BACKEND(DFlash2DraftModel, /*Backend=*/"llm");
 REGISTER_MODEL_BACKEND(DSparkDraftModel, "llm");
 REGISTER_MODEL_BACKEND(MiniMaxH3ModularPipeline, "dit");
+REGISTER_MODEL_BACKEND(QwenImageEditPipeline, "dit");
 REGISTER_MODEL_BACKEND(WanImageToVideoPipeline, "dit");
 REGISTER_MODEL_BACKEND(deepseek_v2, "llm");
 REGISTER_MODEL_BACKEND(deepseek_v3, "llm");
