@@ -15,23 +15,33 @@ limitations under the License.
 
 #include "models/dit/dit_model_policy.h"
 
+#include <glog/logging.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <numeric>
+#include <unordered_map>
 #include <vector>
 
 #include "core/common/options.h"
 #include "core/framework/config/dit_config.h"
+#include "core/framework/config/execution_config.h"
+#include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/model_context/dit_model_context.h"
 #include "core/framework/model_loader/hf_model_config.h"
+#include "core/framework/parallel_state/parallel_args.h"
 #include "core/framework/request/dit_request_params.h"
+#include "core/platform/platform.h"
 #include "core/util/json_reader.h"
 #include "core/util/tensor_helper.h"
+#include "models/dit/minimax_h3_ref2va_topology.h"
 #include "models/model_registry.h"
 
 namespace xllm {
+
 namespace {
 std::optional<int32_t> minimax_h3_encoder_tp(const Options& options) {
   const auto& config = DiTConfig::get_instance();
@@ -49,6 +59,77 @@ std::optional<int32_t> minimax_h3_encoder_tp(const Options& options) {
   CHECK_GT(kv, 0);
   // Prefer one wide group: extra replicas compete with video latents for HBM.
   return std::gcd(options.nnodes(), std::gcd(heads, kv));
+}
+
+// Every Python DiT pipeline runs one request at a time without graph capture.
+void require_eager_single_request(const char* pipeline) {
+  CHECK(!ExecutionConfig::get_instance().enable_graph() &&
+        !LoadConfig::get_instance().enable_rolling_load())
+      << pipeline << " requires eager execution without rolling load";
+  CHECK_EQ(DiTConfig::get_instance().max_requests_per_batch(), 1);
+}
+
+void validate_wan_i2v(const DiTModelContext& context) {
+  const DiTConfig& config = DiTConfig::get_instance();
+  const ParallelArgs& parallel = context.get_parallel_args();
+  require_eager_single_request("Python Wan I2V");
+  // A second transformer component is what tells Wan2.2 from Wan2.1.
+  if (context.has_component("transformer_2")) {
+    CHECK(!config.dit_sparse_attention_enabled())
+        << "Python Wan2.2 I2V requires dense attention";
+    CHECK(!config.w8a8_dynamic_enabled() &&
+          context.get_quant_args("transformer").quant_method().empty() &&
+          context.get_quant_args("transformer_2").quant_method().empty())
+        << "Python Wan2.2 I2V requires floating point weights for both experts";
+  } else if (config.dit_sparse_attention_enabled()) {
+    CHECK_EQ(config.dit_sparse_attention_pool_size(), 128)
+        << "Python Wan RainFusion requires 128-token blocks";
+    CHECK_EQ(config.dit_sparse_attention_mask_refresh_steps(), 1)
+        << "Python Wan RainFusion recomputes the mask on each call";
+  }
+  CHECK(parallel.cfg_size() == 1 && parallel.dp_size() == 1 &&
+        parallel.text_encoder_tp_size() == 1)
+      << "Python Wan I2V requires CFG1, DP1 and text encoder TP1";
+  CHECK(parallel.vae_size() == 1 || parallel.dit_vae_group_ != nullptr)
+      << "Python Wan I2V requires a VAE group when vae_size > 1";
+}
+
+void validate_minimax_h3(const DiTModelContext& context) {
+  const DiTConfig& config = DiTConfig::get_instance();
+  const ParallelArgs& parallel = context.get_parallel_args();
+  const std::string& task_type = config.dit_h3_task_type();
+  const bool ref2va = task_type == "ref2va";
+  CHECK(!ref2va || !config.dit_laser_attention_enabled())
+      << "Python MiniMax-H3 Ref2VA requires dit_laser_attention_enabled=false";
+  CHECK(!config.dit_sparse_attention_enabled())
+      << "Python MiniMax-H3 requires dense attention";
+  require_eager_single_request("Python MiniMax-H3");
+  MiniMaxH3Ref2VATarget ref2va_target = MiniMaxH3Ref2VATarget::DISABLED;
+  if (ref2va) {
+    if (Platform::is_ascend_a3()) {
+      ref2va_target = MiniMaxH3Ref2VATarget::ASCEND_A3;
+    } else if (Platform::is_ascend_a2()) {
+      ref2va_target = MiniMaxH3Ref2VATarget::ASCEND_910B2;
+    } else {
+      ref2va_target = MiniMaxH3Ref2VATarget::UNSUPPORTED;
+    }
+  }
+  if (const char* error = minimax_h3_ref2va_topology_reject_reason(
+          ref2va_target, parallel, config)) {
+    LOG(FATAL) << error;
+  }
+  if (!ref2va) {
+    const int32_t world_size = parallel.world_size();
+    CHECK(task_type == "fl2va" && (world_size == 4 || world_size == 8) &&
+          parallel.vae_size() == world_size && parallel.cfg_size() == 1 &&
+          parallel.dp_size() == 1)
+        << "Python MiniMax-H3 FL2VA requires 4 or 8 ranks, with TP*SP=world, "
+           "VAE=world, CFG1 and DP1";
+  }
+  CHECK((parallel.tp_size() == 1 || parallel.dit_tp_group_ != nullptr) &&
+        (parallel.sp_size() == 1 || parallel.dit_sp_group_ != nullptr) &&
+        parallel.dit_vae_group_ != nullptr)
+      << "Python MiniMax-H3 requires the configured TP, SP and VAE groups";
 }
 
 const char* validate_wan_i2v_request(const DiTRequestParams& params) {
@@ -221,6 +302,35 @@ const char* validate_minimax_h3_ref2va_request(const DiTRequestParams& params) {
   return validate_minimax_h3_prompt_embed(params, /*ref2va=*/true);
 }
 
+const char* validate_minimax_h3_request(const DiTRequestParams& params) {
+  return DiTConfig::get_instance().dit_h3_task_type() == "ref2va"
+             ? validate_minimax_h3_ref2va_request(params)
+             : validate_minimax_h3_fl2va_request(params);
+}
+
+// Keyed the way resolve_dit_model_type reports a model: by the checkpoint
+// _class_name when the C++ registry knows it, by the model id otherwise.
+const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
+  static const std::unordered_map<std::string, DiTModelPolicy> table = {
+      {"WanImageToVideoPipeline",
+       {.cache_dit = true,
+        .online_quantization = true,
+        .sparse_attention = true,
+        .sp_communication_overlap = true,
+        .dual_transformer = true,
+        .validate = validate_wan_i2v,
+        .validate_request = validate_wan_i2v_request}},
+      {"MiniMaxH3ModularPipeline",
+       {.cache_dit = true,
+        .online_quantization = true,
+        .sp_communication_overlap = true,
+        .minimax_h3 = true,
+        .validate = validate_minimax_h3,
+        .validate_request = validate_minimax_h3_request}},
+  };
+  return table;
+}
+
 }  // namespace
 
 DiTTensorSources prepare_dit_encoder_input(DiTInputParams& inputs,
@@ -244,6 +354,12 @@ DiTTensorSources prepare_dit_encoder_input(DiTInputParams& inputs,
   return encoder;
 }
 
+const DiTModelPolicy* find_dit_model_policy(const std::string& model_type) {
+  const auto& table = policy_table();
+  const auto it = table.find(model_type);
+  return it == table.end() ? nullptr : &it->second;
+}
+
 std::string resolve_dit_model_type(const std::string& checkpoint_model_type,
                                    const std::string& model_id) {
   return ModelRegistry::get_model_backend(checkpoint_model_type) == "dit"
@@ -256,27 +372,27 @@ DiTRequestPolicy resolve_dit_request_policy(const Options& options,
   if (!ModelConfig::is_python_model_impl(model_impl)) {
     return {};
   }
-  const std::string model_type = resolve_dit_model_type(
+  const DiTModelPolicy* policy = find_dit_model_policy(resolve_dit_model_type(
       get_model_type(options.model_path(), options.backend()),
-      options.model_id());
-  if (model_type == "MiniMaxH3ModularPipeline") {
+      options.model_id()));
+  if (policy == nullptr) {
+    return {};
+  }
+  // Every Python DiT pipeline serves one request at a time.
+  DiTRequestPolicy request{.validator = policy->validate_request,
+                           .required_batch_size = 1};
+  if (policy->minimax_h3) {
     const std::string& task = DiTConfig::get_instance().dit_h3_task_type();
-    return {
-        .encoder_tp = minimax_h3_encoder_tp(options),
-        .validator = task == "ref2va" ? validate_minimax_h3_ref2va_request
-                                      : validate_minimax_h3_fl2va_request,
-        .required_batch_size = 1,
-        .video_prompt = VideoPromptPolicy{
-            "xllm.python.dit.video_request",
-            task,
-            24,
-            minimax_h3_generation_reject_reason,
-            task == "ref2va" ? minimax_h3_reference_reject_reason : nullptr}};
+    request.encoder_tp = minimax_h3_encoder_tp(options);
+    request.video_prompt = VideoPromptPolicy{
+        .module = "xllm.python.dit.video_request",
+        .task = task,
+        .fps = 24,
+        .validate = minimax_h3_generation_reject_reason,
+        .validate_references =
+            task == "ref2va" ? minimax_h3_reference_reject_reason : nullptr};
   }
-  if (model_type == "WanImageToVideoPipeline") {
-    return {.validator = validate_wan_i2v_request, .required_batch_size = 1};
-  }
-  return {};
+  return request;
 }
 
 }  // namespace xllm

@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/parallel_state/parallel_state.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/util/pybind_helper.h"
+#include "models/dit/dit_model_policy.h"
 #include "models/py_model_helper.h"
 
 #if defined(USE_NPU)
@@ -109,23 +110,24 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       py::module_::import("xllm.python.dit.registry")
           .attr("get_pipeline_class")(context.model_type());
   const DiTConfig& config = DiTConfig::get_instance();
-  const bool minimax_h3 = context.model_type() == "MiniMaxH3ModularPipeline";
-  const bool wan_i2v = context.model_type() == "WanImageToVideoPipeline";
+  // create_dit_model rejects an unsupported pipeline before constructing this.
+  const DiTModelPolicy& policy = *find_dit_model_policy(context.model_type());
+  const bool minimax_h3 = policy.minimax_h3;
   py::kwargs pipeline_args;
-  if (wan_i2v) {
+  if (policy.dual_transformer) {
     pipeline_args["dual_transformer"] = context.has_component("transformer_2");
   }
   pipeline_args["laser_attention_enabled"] =
       config.dit_laser_attention_enabled();
 #if defined(USE_NPU)
-  if (wan_i2v && config.dit_sparse_attention_enabled()) {
+  if (policy.sparse_attention && config.dit_sparse_attention_enabled()) {
     py::dict rainfusion;
     rainfusion["version"] = config.dit_sparse_attention_version();
     rainfusion["sparsity"] = config.dit_sparse_attention_sparsity();
     rainfusion["start_step"] = config.dit_sparse_attention_sparse_start_step();
     pipeline_args["rainfusion"] = std::move(rainfusion);
   }
-  if (minimax_h3 || wan_i2v) {
+  if (policy.online_quantization) {
     py::dict quantization;
     for (const char* component : {"transformer", "transformer_ref"}) {
       if (!context.has_component(component)) {
@@ -259,7 +261,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       });
     }
   }
-  if ((minimax_h3 || wan_i2v) && group_size(sp) > 1 &&
+  if (policy.sp_communication_overlap && group_size(sp) > 1 &&
       config.dit_sp_communication_overlap()) {
     pipeline_args["sp_exchange_async"] =
         py::cpp_function([sp](const torch::Tensor& input, bool scatter_heads) {
@@ -314,8 +316,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       }),
       **pipeline_args);
 #if defined(USE_NPU)
-  if (minimax_h3 && group_size(tp) > 1 &&
-      py::hasattr(pipeline_, "set_tp_collectives")) {
+  if (minimax_h3 && group_size(tp) > 1) {
     pipeline_.attr("set_tp_collectives")(
         py::cpp_function([tp]() {
           py::gil_scoped_release release;
@@ -327,9 +328,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
         }));
   }
 #endif
-  if (minimax_h3 || wan_i2v) {
-    CHECK_EQ(parallel.cfg_size(), 1);
-    CHECK_EQ(parallel.dp_size(), 1);
+  if (policy.cache_dit) {
     pipeline_.attr("set_cache_reduce_mean")(
         py::cpp_function([tp, sp](torch::Tensor stats) {
           py::gil_scoped_release release;
