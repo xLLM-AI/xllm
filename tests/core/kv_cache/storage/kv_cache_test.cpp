@@ -658,6 +658,14 @@ TEST_F(NpuKVCacheTest, PlannedPackedMlaPreservesAliasesAndIndexerStorage) {
       caches[0].get_indexer_cache_scale()->count_nonzero().item<int64_t>(), 0);
   EXPECT_FALSE(caches[1].get_index_cache().defined());
   EXPECT_FALSE(caches[1].get_indexer_cache_scale().has_value());
+  const int64_t allocated_bytes = caches[0].get_k_cache().nbytes() +
+                                  caches[1].get_k_cache().nbytes() +
+                                  caches[0].get_index_cache().nbytes() +
+                                  caches[0].get_indexer_cache_scale()->nbytes();
+  EXPECT_EQ(allocated_bytes,
+            capacity.n_blocks() *
+                (args.n_layers() * layout.block_size() * layout.slot_size() +
+                 layout.index_block_bytes()));
 }
 
 TEST_F(NpuKVCacheTest, PlannedLayoutPreservesNpuTensorDescriptors) {
@@ -689,10 +697,11 @@ TEST_F(NpuKVCacheTest, PlannedLayoutPreservesNpuTensorDescriptors) {
   capacity.n_blocks(2).block_size(16);
   for (const bool enable_prefix_cache : {false, true}) {
     SCOPED_TRACE(enable_prefix_cache);
-    PrefixCacheConfigGuard guard(enable_prefix_cache);
+    PrefixCacheConfigGuard guard(!enable_prefix_cache);
     CacheLayoutOptions layout_options;
     layout_options.block_size = capacity.block_size();
     layout_options.enable_prefix_cache = enable_prefix_cache;
+    layout_options.use_npu_nz_layout = enable_prefix_cache;
     const ModelCacheLayout layout(args, layout_options);
     const KVCacheShape shape(capacity, layout);
     KVCacheCreateOptions options(layout);
@@ -1022,6 +1031,45 @@ TEST(KVCacheTest, DeepSeekV41TokenGroupsUseAutoIndexCacheDtype) {
   ExpectTensorGroup(caches[4], KVCacheTensorRole::INDEX, BlockType::C1);
 }
 
+TEST(KVCacheTest, DeepSeekV41IndexScaleMatchesHistoryBudget) {
+  ModelArgs args;
+  args.model_type("deepseek_v41")
+      .n_layers(2)
+      .head_dim(16)
+      .index_head_dim(8)
+      .sliding_window(128)
+      .compress_ratios({1, 2})
+      .kv_source_layer_ids({0, 1});
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  options.indexer_cache_dtype = "int8";
+  const ModelCacheLayout layout(args, options);
+  KVCacheCapacity capacity;
+  capacity.block_size(128).swa_count(2).c1_count(4).c2_count(2);
+  const KVCacheShape shape(capacity, layout);
+  const KVCacheCreateOptions storage(layout);
+  ASSERT_EQ(layout.grouped_partitions().size(), 3u);
+  for (const auto& partition : layout.grouped_partitions()) {
+    if (partition.is_sliding_window()) {
+      continue;
+    }
+    const auto& owners =
+        partition.find_component(CacheComponentRole::KEY)->layers;
+    ASSERT_EQ(owners.size(), 1u);
+    const auto tensors =
+        create_dsv4_cache_tensors(shape, storage, owners.front());
+    EXPECT_EQ(tensors.index_cache.scalar_type(), torch::kInt8);
+    ASSERT_TRUE(tensors.indexer_cache_scale.defined());
+    EXPECT_EQ(tensors.indexer_cache_scale.scalar_type(), torch::kFloat16);
+    const int64_t bytes = tensors.key_cache.nbytes() +
+                          tensors.index_cache.nbytes() +
+                          tensors.indexer_cache_scale.nbytes();
+    EXPECT_EQ(
+        bytes,
+        layout.grouped_block_bytes(partition) * tensors.key_cache.size(0));
+  }
+}
+
 TEST(KVCacheTest, DeepSeekV4MtpKeepsGroupedCacheClassification) {
   KVCacheCapacity capacity;
   capacity.block_size(128).swa_count(10).c4_count(32).c128_count(1);
@@ -1139,7 +1187,8 @@ TEST(KVCacheTest, DraftShapeBorrowsSharedArenaCapabilityAndLogicalCapacity) {
                                              draft_args,
                                              /*block_size=*/16,
                                              /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"auto");
+                                             /*kv_cache_dtype=*/"auto",
+                                             /*use_npu_nz_layout=*/false);
 
   EXPECT_EQ(draft.shared_draft_layers(), 1);
   EXPECT_EQ(draft.shared_slab_count(), 0);
@@ -2026,6 +2075,29 @@ TEST_F(HostKVCacheConfigTest, AcceptsLinearAttentionKVCacheStore) {
   EXPECT_FALSE(validate_host_cache_options(options).has_value());
 }
 
+#if defined(USE_NPU)
+TEST_F(HostKVCacheConfigTest, SplitIndexerUsesSelectedNzFormat) {
+  HostCacheValidationOptions options;
+  options.host_blocks_factor = 2.0;
+  options.device_block_count = 128;
+  options.supports_host_kv_offload = true;
+  options.requires_indexer_row_folding = true;
+  options.model_type = "deepseek_v3";
+  for (const bool use_nz : {false, true}) {
+    SCOPED_TRACE(use_nz);
+    PrefixCacheConfigGuard guard(!use_nz);
+    options.use_npu_nz_layout = use_nz;
+    const std::optional<std::string> error =
+        validate_host_cache_options(options);
+    EXPECT_EQ(error.has_value(), use_nz);
+    if (error.has_value()) {
+      EXPECT_NE(error->find("split indexer host offload requires ND"),
+                std::string::npos);
+    }
+  }
+}
+#endif
+
 TEST_F(HostKVCacheConfigTest, RejectsPartialLinearAttentionCache) {
   HostCacheValidationOptions options;
   options.host_blocks_factor = 2.0;
@@ -2143,13 +2215,14 @@ TEST(KVCacheTest, SharedKPoolBudgetCoversBothModelsWithoutDoubleCounting) {
       const auto measure = [&](const KVCacheCapacity& target_capacity) {
         const KVCacheShape target_shape(
             target_capacity, target_args, /*world_size=*/1);
-        const KVCacheShape draft_shape = build_speculative_draft_kv_cache_shape(
-            target_shape,
-            draft_cap,
-            draft_args,
-            options.block_size,
-            /*draft_world_size=*/1,
-            draft_options.kv_cache_dtype);
+        const KVCacheShape draft_shape =
+            build_speculative_draft_kv_cache_shape(target_shape,
+                                                   draft_cap,
+                                                   draft_args,
+                                                   options.block_size,
+                                                   /*draft_world_size=*/1,
+                                                   draft_options.kv_cache_dtype,
+                                                   /*use_npu_nz_layout=*/false);
         int64_t total_bytes = 0;
         KVCacheCreateOptions create_options;
         create_options.enable_indexer_cache(true).dtype(torch::kBFloat16);
@@ -2254,7 +2327,8 @@ TEST_P(DcpIndexerShapeTest, DraftUsesItsOwnSplitWithTargetBlockCount) {
                                              model_args,
                                              /*block_size=*/16,
                                              /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"auto");
+                                             /*kv_cache_dtype=*/"auto",
+                                             /*use_npu_nz_layout=*/false);
 
   EXPECT_EQ(draft_shape.key_cache_shape(), target_shape.key_cache_shape());
   ASSERT_TRUE(draft_shape.has_index_cache_shape());

@@ -123,7 +123,7 @@ TEST_F(KVCapacityPlannerTest, RejectsUnsupportedStorageFormatsBeforePool) {
   estimate_.kv_cache_dtype = "fp8_e4m3";
   expect_rejection(capacity(), "FP8");
   estimate_.kv_cache_dtype = "auto";
-  config_.enable_prefix_cache(true);
+  estimate_.use_npu_nz_layout = true;
   args_.model_type("deepseek_v3")
       .enable_mla(true)
       .kv_lora_rank(512)

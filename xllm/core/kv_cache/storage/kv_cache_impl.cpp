@@ -78,7 +78,7 @@ KVCacheImpl::KVCacheImpl(const KVCacheShape& kv_cache_shape,
         build_host_group_tensor_shape(kv_cache_shape.key_cache_shape(),
                                       create_options.host_blocks_factor(),
                                       layer_count),
-        create_options.dtype(),
+        create_options.kv_dtype(),
         &key_cache_,
         &key_cache_shape_);
   }
@@ -89,7 +89,7 @@ KVCacheImpl::KVCacheImpl(const KVCacheShape& kv_cache_shape,
         build_host_group_tensor_shape(kv_cache_shape.value_cache_shape(),
                                       create_options.host_blocks_factor(),
                                       layer_count),
-        create_options.dtype(),
+        create_options.kv_dtype(),
         &value_cache_,
         &value_cache_shape_);
   }

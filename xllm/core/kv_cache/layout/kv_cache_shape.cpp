@@ -21,7 +21,6 @@ limitations under the License.
 #include <cstddef>
 #include <utility>
 
-#include "core/framework/config/kv_cache_config.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "worker.pb.h"
 
@@ -45,8 +44,9 @@ CacheLayoutOptions storage_layout_options(const KVCacheCapacity& capacity,
   options.linear_ssm_checkpoint_stride =
       std::max<int64_t>(capacity.linear_ssm_checkpoint_stride(), 1);
   options.kpool_tail_len = capacity.kpool_tail_len();
-  options.enable_prefix_cache =
-      KVCacheConfig::get_instance().enable_prefix_cache();
+  if (capacity.model_layout()) {
+    options.use_npu_nz_layout = capacity.model_layout()->use_npu_nz_layout();
+  }
   return options;
 }
 
@@ -348,7 +348,8 @@ KVCacheShape build_speculative_draft_kv_cache_shape(
     const ModelArgs& draft_model_args,
     int64_t block_size,
     int64_t draft_world_size,
-    const std::string& kv_cache_dtype) {
+    const std::string& kv_cache_dtype,
+    bool use_npu_nz_layout) {
   CHECK(!target_kv_cache_shape.key_cache_shape().empty())
       << "target KV cache shape must contain key cache shape";
   if (target_kv_cache_shape.has_grouped_cache_layout()) {
@@ -368,6 +369,7 @@ KVCacheShape build_speculative_draft_kv_cache_shape(
   }
   CacheLayoutOptions options = storage_layout_options(
       draft_capacity, draft_model_args, draft_world_size);
+  options.use_npu_nz_layout = use_npu_nz_layout;
   options.kv_cache_dtype = kv_cache_dtype;
   options.mla_packed_c8.reset();
   const ModelCacheLayout layout =
