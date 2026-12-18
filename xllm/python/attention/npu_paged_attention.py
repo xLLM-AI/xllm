@@ -26,7 +26,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 
 import torch
-from xllm_kernel.ops.attention.fia import get_fused_attention
+from xllm_kernel.ops.attention.fia import flat_pages, get_fused_attention, has_decode_task_rebind
 from xllm_kernel.ops.kv_cache import has_shared_full_indices_out, reshape_paged_cache, shared_full_indices_out
 
 from xllm.python import distributed, kernels
@@ -49,6 +49,7 @@ from xllm.python.attention.mla_index_context import is_compact_kpool_tail
 from xllm.python.kernels_npu.attention import FiaVisibility
 from xllm.python.model_executor.cp_utils import cp_gather_kv
 from xllm.python.model_executor.forward_context import (
+    FIARebindInputs,
     borrow_acl_graph_tensor,
     copy_into_execution_buffer,
     get_execution_buffer,
@@ -257,6 +258,9 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         self._fused_attention = get_fused_attention()
         self._fia_with_rope = self._fused_attention.with_separate_rope
         self._paged_fia = self._fia_with_rope or self._fused_attention
+        # Refreshing by address rebinding drives the operator the split-RoPE
+        # binding uses, so the other binding keeps preparing every layer.
+        self._rebinds_graph_tasks = self._paged_fia is self._fia_with_rope and has_decode_task_rebind()
         self._is_mla = is_mla
         self._prepare_indexed_gqa = prepare_indexed_gqa
         self._uses_sparse_mla = False
@@ -1943,8 +1947,34 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             }
             if graph_context is None:
                 self._paged_fia.out(q_3d, k_cache, v_cache, **graph_options)
-            else:
-                graph_context.capture_task(self._paged_fia.out, captured_query, k_cache, v_cache, **graph_options)
+                return output.reshape(num_tokens, self.num_heads * self.head_dim)
+            rebind = None
+            # A rebound executor carries no mask, so it serves the plain decode call only.
+            if self._rebinds_graph_tasks and not options["causal"]:
+                # The binding flattens head-major pages itself; a rebind calls the operator directly.
+                flat_key, flat_value = flat_pages(k_cache, v_cache)
+                rebind = FIARebindInputs(
+                    query=captured_query,
+                    key=flat_key,
+                    value=flat_value,
+                    attention_out=captured_output,
+                    softmax_lse=state.lse,
+                    block_table=state.block_table,
+                    actual_seq_lengths=state.query,
+                    actual_seq_lengths_kv=state.kv,
+                    scale=self.scale,
+                    num_heads=self.num_heads,
+                    num_key_value_heads=self.num_kv_heads,
+                    workspace=state.workspace,
+                )
+            graph_context.capture_task(
+                self._paged_fia.out,
+                captured_query,
+                k_cache,
+                v_cache,
+                rebind=rebind,
+                **graph_options,
+            )
             return output.reshape(num_tokens, self.num_heads * self.head_dim)
 
         output, _ = self._paged_fia.run(
