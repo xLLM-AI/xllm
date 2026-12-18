@@ -258,9 +258,7 @@ sequenceDiagram
 
 ### LMCache
 
-仅存储端需要 LMCache 镜像。本次验证使用的 LMCache 和 LMCache-Ascend 均为 v0.5.9。镜像需提供 `lmcache coordinator` 和 `lmcache server`，支持 gRPC、`engine_driven` 和 `mooncake_te`。端口、Host 内存、磁盘挂载与传输条件见[镜像启动要求](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/kv_cache/transfer/lmcache/README.md#service-image-requirements)。
-
-已有 LMCache 服务时，直接在 xLLM 中配置 HTTP 发现端点。
+按[启动示例](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/kv_cache/transfer/lmcache/README.md#start-the-official-services)部署独立的 LMCache 服务，或直接配置已有服务的 HTTP 端点。
 
 ```bash
 --enable_prefix_cache=true --host_blocks_factor=4 \

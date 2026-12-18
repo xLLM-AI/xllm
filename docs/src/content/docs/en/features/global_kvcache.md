@@ -258,9 +258,7 @@ When using Host RDMA with Fabric Host KV on HugeTLB pages, set `RDMAV_HUGEPAGES_
 
 ### LMCache
 
-Only the storage host needs an LMCache image. We tested LMCache v0.5.9 and LMCache-Ascend v0.5.9. The image must provide `lmcache coordinator` and `lmcache server` with gRPC, `engine_driven` and `mooncake_te` support. See [service image requirements](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/kv_cache/transfer/lmcache/README.md#service-image-requirements) for ports, Host memory, storage mounts and transport options.
-
-For an existing LMCache service, point xLLM at its HTTP discovery endpoint.
+[Start a standalone LMCache service](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/kv_cache/transfer/lmcache/README.md#start-the-official-services) or use the HTTP endpoint of an existing one.
 
 ```bash
 --enable_prefix_cache=true --host_blocks_factor=4 \
