@@ -231,7 +231,7 @@ const char* minimax_h3_generation_reject_reason(
       generation_params.video_fps <= 0.0) {
     return "MiniMax-H3 fps must be finite and positive";
   }
-  if (generation_params.use_seconds) {
+  if (generation_params.use_exact_duration) {
     if (generation_params.video_fps != 24.0 || generation_params.seconds < 4 ||
         generation_params.seconds > 15) {
       return "Python MiniMax-H3 seconds requires 4 to 15 seconds at 24 fps";
@@ -241,7 +241,7 @@ const char* minimax_h3_generation_reject_reason(
   const int64_t padding =
       (kH3InitialFrames + kH3ClipLength - frames % kH3ClipLength) %
       kH3ClipLength;
-  if (!generation_params.use_seconds &&
+  if (!generation_params.use_exact_duration &&
       (frames / generation_params.video_fps < 5.0 ||
        (frames + padding) / generation_params.video_fps > 15.0)) {
     return "MiniMax-H3 duration must be between 5 and 15 seconds";
@@ -249,7 +249,7 @@ const char* minimax_h3_generation_reject_reason(
   // The driver publishes raw RGB24 and stereo audio before MP4 muxing.
   const auto& execution = ExecutionConfig::get_instance();
   if (execution.enable_shm()) {
-    const uint64_t delivered = generation_params.use_seconds
+    const uint64_t delivered = generation_params.use_exact_duration
                                    ? generation_params.seconds * 24
                                    : frames + padding;
     // The VAE and patch projection round the canvas up to 32-pixel tiles.
@@ -618,7 +618,7 @@ DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
     if (params.has_seconds()) {
       generation_params.seconds = params.seconds();
       // Preserve frame-based requests from clients that populate both fields.
-      generation_params.use_seconds =
+      generation_params.use_exact_duration =
           !params.has_num_frames() &&
           ModelConfig::is_python_model_impl(
               ModelConfig::get_instance().model_impl());

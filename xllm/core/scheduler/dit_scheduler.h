@@ -46,7 +46,8 @@ class DiTAsyncResponseProcessor final {
                             bool disable_log_stats);
   ~DiTAsyncResponseProcessor();
 
-  void process_completed_request(std::shared_ptr<DiTRequest> request);
+  void process_completed_request(std::shared_ptr<DiTRequest> request,
+                                 double engine_step_latency_ms);
   void process_failed_request(std::shared_ptr<DiTRequest> request,
                               Status status);
 
@@ -140,7 +141,7 @@ class DiTDynamicBatchScheduler : public DiTScheduler {
   std::vector<DiTBatch> schedule_request(const absl::Duration& timeout);
 
   // process the batch output
-  void process_batch_output();
+  void process_batch_output(double engine_step_latency_ms);
 
   // Cancel queued and running requests and notify their callbacks.
   void abort_all_requests();

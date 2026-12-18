@@ -107,9 +107,11 @@ void DiTAsyncResponseProcessor::wait_completion() {
 }
 
 void DiTAsyncResponseProcessor::process_completed_request(
-    std::shared_ptr<DiTRequest> request) {
+    std::shared_ptr<DiTRequest> request,
+    double engine_step_latency_ms) {
   const bool disable_log_stats = disable_log_stats_;
   response_threadpool_.schedule([disable_log_stats,
+                                 engine_step_latency_ms,
                                  request = std::move(request)]() {
     // Skip expensive generate_output() if the client has already disconnected.
     request->update_connection_status();
@@ -127,8 +129,8 @@ void DiTAsyncResponseProcessor::process_completed_request(
 
     Timer output_timer;
     auto output = request->generate_output();
-    output.output_ms = output_timer.elapsed_seconds() * 1000;
-    output.generation_ms = request->state().generation_ms;
+    output.output_ms = output_timer.elapsed_milliseconds();
+    output.engine_step_latency_ms = engine_step_latency_ms;
     request->state().output_func()(std::move(output));
   });
 }
@@ -193,15 +195,9 @@ void DiTDynamicBatchScheduler::step(const absl::Duration& timeout) {
     return;
   }
 
-  Timer generation_timer;
-  auto output = engine_->step(batches);
-  const double generation_ms = generation_timer.elapsed_seconds() * 1000;
-  for (const auto& request : running_requests_) {
-    request->state().generation_ms = generation_ms;
-  }
-
-  // process request output in batch
-  process_batch_output();
+  Timer timer;
+  engine_->step(batches);
+  process_batch_output(timer.elapsed_milliseconds());
 }
 
 void DiTDynamicBatchScheduler::generate() {}
@@ -305,7 +301,8 @@ std::vector<DiTBatch> DiTDynamicBatchScheduler::schedule_request(
   return batches;
 }
 
-void DiTDynamicBatchScheduler::process_batch_output() {
+void DiTDynamicBatchScheduler::process_batch_output(
+    double engine_step_latency_ms) {
   // Remove requests whose clients have already disconnected before
   // scheduling them into the (potentially multi-threaded) response pool.
   for (auto& request : running_requests_) {
@@ -317,7 +314,8 @@ void DiTDynamicBatchScheduler::process_batch_output() {
   running_requests_.erase(it, running_requests_.end());
 
   for (auto& request : running_requests_) {
-    response_handler_->process_completed_request(request);
+    response_handler_->process_completed_request(request,
+                                                 engine_step_latency_ms);
   }
 
   running_requests_.clear();

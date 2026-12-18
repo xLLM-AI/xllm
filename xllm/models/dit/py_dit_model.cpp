@@ -89,7 +89,7 @@ py::dict build_generation_params(const DiTGenerationParams& params) {
   result["video_fps"] = params.video_fps;
   result["guidance_scale_2"] = params.guidance_scale_2;
   result["seconds"] = params.seconds;
-  result["use_seconds"] = params.use_seconds;
+  result["use_exact_duration"] = params.use_exact_duration;
   result["boundary_ratio"] = params.boundary_ratio;
   result["flow_shift"] = params.flow_shift;
   return result;
