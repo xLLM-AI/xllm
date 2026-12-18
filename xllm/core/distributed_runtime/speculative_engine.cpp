@@ -19,20 +19,16 @@ limitations under the License.
 
 #include <algorithm>
 #include <memory>
-#include <optional>
 #include <type_traits>
 #include <utility>
 
 #include "common/metrics.h"
 #include "core/common/types.h"
-#include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/distributed_runtime/kv_capacity_planner.h"
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/eplb/eplb_controller.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/speculative/draft_config.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
-#include "core/kv_cache/layout/vmm_kv_layout.h"
 #include "core/util/tensor_options.h"
 #include "llm_engine.h"
 #include "util/utils.h"
@@ -137,50 +133,20 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache(
     const ModelArgs& draft_model_args,
     const KVCapacityPlanner& draft_planner,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
-  const bool shared_vmm = KVCacheConfig::get_instance().enable_vmm_kvcache();
-  KVCacheCapacity target_kv_cache_cap =
-      engine_->estimate_kv_cache_capacity(!shared_vmm);
-  std::optional<VmmKVLayout> shared_vmm_layout;
+  const KVCacheCapacity draft_kv_cache_cap = draft_planner.estimate();
+  KVCachePlan plan = engine_->plan_kv_cache(&draft_kv_cache_cap);
   const auto allocate_target_cache = [&] {
-    const VmmKVLayout* layout =
-        shared_vmm_layout ? &*shared_vmm_layout : nullptr;
-    return engine_->allocate_kv_cache(
-        target_kv_cache_cap, std::move(transfer_coordinator), layout);
+    return engine_->allocate_kv_cache(plan, std::move(transfer_coordinator));
   };
+  if (plan.vmm_layout) {
+    return allocate_target_cache();
+  }
 
-  KVCacheCapacity draft_kv_cache_cap = draft_planner.plan(!shared_vmm);
+  auto& target_kv_cache_cap = plan.capacity;
   if (target_kv_cache_cap.shared_slot_bytes() > 0) {
     target_kv_cache_cap = plan_shared_static_kv_cache(
         std::move(target_kv_cache_cap), draft_kv_cache_cap);
     return allocate_target_cache();
-  }
-
-  int64_t shared_vmm_blocks = 0;
-  if (shared_vmm) {
-    shared_vmm_layout.emplace(target_kv_cache_cap);
-    VmmKVLayout draft_layout(draft_kv_cache_cap);
-    shared_vmm_layout->append(std::move(draft_layout));
-    const int64_t reserved_state_bytes =
-        target_kv_cache_cap.linear_cache_size_in_bytes() +
-        draft_kv_cache_cap.linear_cache_size_in_bytes();
-    auto& coordinator = DistributedVmmCoordinator::get_instance();
-    coordinator.prepare_kv_cache_pool(
-        engine_->options_,
-        engine_->dp_local_tp_size_,
-        engine_->worker_clients_.size(),
-        reserved_state_bytes,
-        engine_->options_.encoder_cache_size_bytes(model_args_));
-    const KVCacheConfig& config = KVCacheConfig::get_instance();
-    const size_t total_pages = coordinator.get_num_total_phy_pages();
-    const int64_t pool_bytes =
-        static_cast<int64_t>(total_pages) * config.phy_page_granularity_size();
-    const size_t n_blocks = shared_vmm_layout->block_capacity(
-        total_pages, config.phy_page_granularity_size());
-    shared_vmm_blocks = static_cast<int64_t>(n_blocks);
-    // Report the combined budget, while paged K/V block capacity depends only
-    // on the pool. Persistent states have already been reserved outside it.
-    target_kv_cache_cap.cache_size_in_bytes(pool_bytes + reserved_state_bytes);
-    draft_kv_cache_cap.cache_size_in_bytes(pool_bytes + reserved_state_bytes);
   }
 
   // Keep the grouped KV page counts and the block managers in sync.
@@ -205,8 +171,7 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache(
   // Target and draft run on the same device list, so they share a common KV
   // cache budget.
   const int64_t n_blocks =
-      shared_vmm ? shared_vmm_blocks
-                 : calculate_kv_cache(target_kv_cache_cap, draft_kv_cache_cap);
+      calculate_kv_cache(target_kv_cache_cap, draft_kv_cache_cap);
   CHECK_GT(n_blocks, 0) << "no memory for kv cache";
 
   target_kv_cache_cap.n_blocks(n_blocks).cache_size_in_bytes(kv_cache_size);

@@ -213,9 +213,7 @@ bool VLMEngine::init(
                              options_.eplb_controller_config());
   forward_input_factory_->set_eplb_controller(eplb_controller_.get());
 
-  auto kv_cache_cap = estimate_kv_cache_capacity();
-
-  if (!allocate_kv_cache(kv_cache_cap, std::move(transfer_coordinator))) {
+  if (!allocate_kv_cache(plan_kv_cache(), std::move(transfer_coordinator))) {
     LOG(ERROR) << "Failed to allocate kv cache";
     return false;
   }
@@ -298,21 +296,20 @@ bool VLMEngine::init_model(MasterStatus master_status,
       model_path, options_.random_seed(), master_status);
 }
 
-KVCacheCapacity VLMEngine::estimate_kv_cache_capacity(
-    bool initialize_virtual_memory) {
+KVCachePlan VLMEngine::plan_kv_cache(const KVCacheCapacity* draft) {
   return KVCapacityPlanner(args_,
                            options_,
                            dtype_,
                            dp_local_tp_size_,
                            worker_clients_,
                            initial_weight_reservation_bytes_)
-      .plan(initialize_virtual_memory);
+      .plan(draft);
 }
 
 bool VLMEngine::allocate_kv_cache(
-    const KVCacheCapacity& kv_cache_cap,
-    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator,
-    const VmmKVLayout* shared_vmm_layout) {
+    const KVCachePlan& plan,
+    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
+  const auto& kv_cache_cap = plan.capacity;
   const bool enable_state_cache = has_linear_attention_layers(args_) ||
                                   kv_cache_cap.kpool_tail_slot_size() > 0;
 
@@ -408,17 +405,17 @@ bool VLMEngine::allocate_kv_cache(
       options_.max_tokens_per_chunk_for_prefill(),
       options_.enable_chunked_prefill(),
       options_.enable_dp_fair_token_budget());
-  auto factory_result =
-      KVCacheManagerFactory::create(kv_cache_cap,
-                                    args_,
-                                    dp_local_tp_size_,
-                                    dtype_,
-                                    std::move(options),
-                                    prefill_policy,
-                                    std::move(transfer_coordinator),
-                                    dp_size_,
-                                    std::move(host_cache_validation_options),
-                                    shared_vmm_layout);
+  auto factory_result = KVCacheManagerFactory::create(
+      kv_cache_cap,
+      args_,
+      dp_local_tp_size_,
+      dtype_,
+      std::move(options),
+      prefill_policy,
+      std::move(transfer_coordinator),
+      dp_size_,
+      std::move(host_cache_validation_options),
+      plan.vmm_layout ? &*plan.vmm_layout : nullptr);
   factory_result.shape.print_shapes();
   KVCacheShape kv_cache_shape = std::move(factory_result.shape);
   kv_cache_manager_ = std::move(factory_result.manager);
