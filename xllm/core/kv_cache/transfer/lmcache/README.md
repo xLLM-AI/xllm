@@ -8,33 +8,15 @@ allocation, locking, eviction and persistence. gRPC carries control messages.
 Workers transfer KV data through Mooncake Transfer Engine (TE) or a local
 mapping of the server's L1 pool.
 
-## Build the standalone Ascend image
-
-The example uses two Host RDMA interfaces, one on each machine. Build
-the service with the CPU-only TE wheel to avoid initializing Ascend Direct.
-From the xLLM repository root, prepare release archives and hcomm headers
-for the CANN version of the A3 image.
-
-```bash
-set -euo pipefail
-build_dir=$(mktemp -d)
-git clone --depth 1 --branch v0.5.9 https://github.com/LMCache/LMCache.git "$build_dir/core"
-git clone --depth 1 --branch v0.5.9 https://github.com/LMCache/LMCache-Ascend.git "$build_dir/ascend"
-git clone --depth 1 --branch v9.2.1 https://gitcode.com/cann/hcomm.git "$build_dir/hcomm"
-context="$build_dir/context"
-mkdir -p "$context/LMCache" "$context/LMCache-Ascend/third_party/hcomm"
-git -C "$build_dir/core" archive HEAD | tar -x -C "$context/LMCache"
-git -C "$build_dir/ascend" archive HEAD | tar -x -C "$context/LMCache-Ascend"
-git -C "$build_dir/hcomm" archive HEAD | tar -x -C "$context/LMCache-Ascend/third_party/hcomm"
-docker build --build-arg HOST_RDMA=1 -t local/global-kv-lmcache:0.5.9-a3 -f docker/Dockerfile.lmcache-ascend "$context"
-```
-
-The base image supplies PyTorch and torch_npu. Run both storage processes
-without exposing any NPU. LMCache uses CPU tensors and Host network interfaces.
-xLLM owns device memory and Fabric H2D/D2H. The server option
-`--max-gpu-workers` sizes the [gRPC affinity thread pool](https://github.com/LMCache/LMCache/blob/v0.5.9/lmcache/v1/multiprocess/transport/grpc_impl/server_base.py#L54-L57).
+If the MP server and its coordinator are already running, skip to
+[Configure xLLM](#configure-xllm).
 
 ## Start the official services
+
+Set `LMCACHE_IMAGE` to an existing service image with the `lmcache` CLI
+and Mooncake TE. The example uses Host RDMA. Both storage processes run
+without NPU access. The server option `--max-gpu-workers` sizes the
+[gRPC affinity thread pool](https://github.com/LMCache/LMCache/blob/v0.5.9/lmcache/v1/multiprocess/transport/grpc_impl/server_base.py#L54-L57).
 
 Set `LMCACHE_BIND_HOST` to the storage node's reachable IP and `STORE_VOLUME`
 to a persistent directory. This example uses a trusted network. The
@@ -44,17 +26,17 @@ example `mlx5_0` and `/dev/infiniband/uverbs0`. Set `MC_GID_INDEX` in each
 container if required by that host's RoCE network.
 
 ```bash
-image=local/global-kv-lmcache:0.5.9-a3
 mkdir -p "$STORE_VOLUME"
 docker run -d --rm --runtime=runc --network=host --name lmcache-coordinator \
-  --entrypoint lmcache "$image" coordinator \
+  --entrypoint lmcache "$LMCACHE_IMAGE" coordinator \
   --host 127.0.0.1 --port 8090 --chunk-size 128
 
 docker run --rm --runtime=runc --network=host --name lmcache-store \
   --mount "type=bind,src=$STORE_VOLUME,dst=/data" \
   --device="$STORE_VERBS_DEVICE" --device=/dev/infiniband/rdma_cm --ulimit memlock=-1:-1 \
   -e OMP_NUM_THREADS=1 -e MC_TE_PROTOCOL=rdma -e MC_TE_DEVICE="$STORE_HCA" -e MC_GID_INDEX \
-  -e MC_TCP_BIND_ADDRESS="$LMCACHE_BIND_HOST" "$image" \
+  -e MC_TCP_BIND_ADDRESS="$LMCACHE_BIND_HOST" \
+  --entrypoint lmcache "$LMCACHE_IMAGE" server \
   --host "$LMCACHE_BIND_HOST" --port 5555 \
   --http-host "$LMCACHE_BIND_HOST" --http-port 8080 \
   --coordinator-url http://127.0.0.1:8090 --coordinator-advertise-ip "$LMCACHE_BIND_HOST" \
@@ -109,7 +91,7 @@ instances. Leave space for other readers and writes on a shared server.
 ### Data transport
 
 - **Host RDMA** uses the command above and requires a verbs-capable Host
-  interface at each end. `HOST_RDMA=1` installs
+  interface at each end. The tested storage image uses
   `mooncake-transfer-engine-non-cuda==0.3.13`. Give the xLLM container
   access to its local verbs device and `rdma_cm`, and allow memory registration.
   Set `rdma_devices` to the Worker's HCA list. An empty list enables discovery.
@@ -128,8 +110,7 @@ instances. Leave space for other readers and writes on a shared server.
   replace the server's TE protocol, HCA and GID options with
   `-e MC_TE_PROTOCOL=tcp -e MC_FORCE_TCP=1`. Set
   `--kv_store_config='{"backend":"lmcache","endpoint":"cache:8080"}'`.
-  A local shared pool still takes precedence. The default server image
-  (`HOST_RDMA=0`) needs `MC_FORCE_TCP=1` to avoid device initialization.
+  A local shared pool still takes precedence.
 
 ### Storage
 
@@ -148,9 +129,9 @@ adapters. Adding complete replicas therefore does not stripe a prefix.
 ### Distribute objects across volumes
 
 The optional [NIXL POSIX adapter](https://github.com/LMCache/LMCache/blob/v0.5.9/docs/source/mp/l2_storage/nixl_native.rst)
-supports two hash-prefix directories per object. Build the server image
-with `--build-arg NIXL_POSIX=1`. Before the first write, assign the 256
-top-level directories to the volumes. For example, set `CACHE_INDEX` to
+uses two levels of hash directories. The tested storage image includes
+`lmcache-nixl==0.5.9` and `nixl==1.6.0`. Before the first write, assign the
+256 top-level directories to the volumes. For example, set `CACHE_INDEX` to
 an empty index directory and `VOL0` through `VOL3` to existing, writable
 directories on four filesystems.
 
