@@ -269,7 +269,7 @@ The key point is how attention is handled:
 
 - during piecewise capture, attention temporarily ends the current graph capture
 - attention itself is not executed during capture; instead, the tensors, workspace, and parameters required for attention are recorded
-- at replay time, attention runs with the latest `plan_info`, `q_cu_seq_lens`, and `kv_cu_seq_lens`
+- at replay time, attention runs with the latest `plan_info`, `q_cu_seq_lens`, and `kv_seq_lens`
 
 The direct reason is that, in chunked prefill, attention has dynamic dimensions beyond `num_tokens`, while current graph bucketing is mainly organized by `num_tokens`. Keeping attention outside the graph avoids replay errors where the graph hits by `num_tokens`, but `batch_size` and `seq_lens` have already changed.
 

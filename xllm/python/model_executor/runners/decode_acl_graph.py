@@ -1240,8 +1240,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 else None
             ),
         )
-        entry.kv_seq_lens_delta = allocate("kv_seq_lens_delta", (padded_num_kv_sequences,), dtype=torch.int32)
-        entry.static_metadata.kv_seq_lens = entry.kv_seq_lens_delta
+        entry.static_metadata.kv_seq_lens = allocate("kv_seq_lens", (padded_num_kv_sequences,), dtype=torch.int32)
         if self._private_swa_window:
             entry.static_metadata.dsa_graph_mode = True
             entry.static_metadata.prepared_attention_state = self.attention_backend.prepare_metadata(
@@ -1298,7 +1297,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
             entry.static_positions[:batch_size].copy_(positions)
             entry.static_input_ids[batch_size:].zero_()
             entry.static_positions[batch_size:].zero_()
-            lengths = entry.kv_seq_lens_delta
+            lengths = cast("torch.Tensor", entry.static_metadata.kv_seq_lens)
             if self._private_swa_window:
                 # Expand the draft's physical SWA ring into its fixed logical page table.
                 table = static_metadata.block_table
@@ -1347,7 +1346,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 static_table[:sequence_count, :pages].masked_fill_(columns * page_size >= kv_lens[:, None], 0)
             static_table[:sequence_count, pages:].zero_()
             static_table[sequence_count:].zero_()
-            lengths = entry.kv_seq_lens_delta
+            lengths = cast("torch.Tensor", entry.static_metadata.kv_seq_lens)
             lengths[:sequence_count].copy_(kv_lens)
             lengths[sequence_count:].fill_(query_width)
             cast("list[int]", static_metadata.kv_seq_lens_host_values)[:] = kv_host + [query_width] * (
@@ -1480,7 +1479,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
             target.zero_()
             if source is not None:
                 target[:num_requests, : source.shape[1]].copy_(source)
-        padded_num_requests = entry.kv_seq_lens_delta.numel()
+        padded_num_requests = cast("torch.Tensor", entry.static_metadata.kv_seq_lens).numel()
         if full_table is not None:
             padding_page = static_metadata.shared_full_read_padding_page
             if source_table is None:
@@ -1508,7 +1507,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
             entry.static_input_ids,
             entry.static_positions,
             static_metadata.slot_mapping,
-            entry.kv_seq_lens_delta,
+            cast("torch.Tensor", entry.static_metadata.kv_seq_lens),
         )
         if kv_seq_lens_host_values is not None:
             static_kv_seq_lens = cast("list[int]", static_metadata.kv_seq_lens_host_values)

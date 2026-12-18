@@ -28,7 +28,7 @@ def test_quantized_indexer_resolves_paged_keys(graph_mode: bool) -> None:
     weights[:, 0] = 1
     scales = (torch.arange(pages * page_size, dtype=torch.float32).view(pages, page_size, 1) + 1) / page_size
     key_scale = scales.to(device=device, dtype=scale_dtype)
-    query_lens = torch.tensor([1], dtype=torch.int32, device=device)
+    query_lens = torch.tensor([0, 1], dtype=torch.int32, device=device)
     key_lens = torch.tensor([key_count], dtype=torch.int32, device=device)
     table = torch.tensor([[2, 0]], dtype=torch.int32, device=device)
 
@@ -37,7 +37,7 @@ def test_quantized_indexer_resolves_paged_keys(graph_mode: bool) -> None:
             num_heads_q=num_heads,
             num_heads_k=1,
             head_dim=head_dim,
-            actual_seq_lengths_query=query_lens,
+            q_cu_seq_lens=query_lens,
             actual_seq_lengths_key=key_lens,
             max_seqlen_q=1,
             max_seqlen_k=key_count,

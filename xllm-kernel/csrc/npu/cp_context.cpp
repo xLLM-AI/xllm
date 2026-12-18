@@ -35,7 +35,6 @@ std::tuple<torch::Tensor,
            torch::Tensor,
            torch::Tensor,
            std::vector<int64_t>,
-           std::vector<int64_t>,
            torch::Tensor,
            std::vector<int64_t>,
            int64_t>
@@ -56,9 +55,8 @@ build_cp_context(const std::vector<int64_t>& q_seq_lens,
 
   std::vector<int64_t> shard_index;
   std::vector<int64_t> query_index;
-  std::vector<int64_t> q_cu_seqlens;
+  std::vector<int64_t> q_cu_seqlens{0};
   std::vector<int64_t> kv_gather_index;
-  std::vector<int64_t> kv_cu_seqlens;
   std::vector<int64_t> segment_seq_indices;
   std::vector<int64_t> segment_kv_seq_lens;
   // restore_index needs the per-seq local segment offset (same on every rank)
@@ -72,8 +70,6 @@ build_cp_context(const std::vector<int64_t>& q_seq_lens,
 
   int64_t global_offset = 0;
   int64_t local_offset = 0;
-  int64_t q_run = 0;
-  int64_t kv_run = 0;
   for (size_t seq_id = 0; seq_id < q_seq_lens.size(); ++seq_id) {
     const int64_t length = q_seq_lens[seq_id];
     const int64_t kv_length = kv_seq_lens[seq_id];
@@ -112,13 +108,10 @@ build_cp_context(const std::vector<int64_t>& q_seq_lens,
         // = seg_start + real_count (segment is a contiguous real range).
         const int64_t prefix_len = seg_start + real_count;
         segment_kv_seq_lens.push_back(prefix_cache_length + prefix_len);
-        q_run += real_count;
-        q_cu_seqlens.push_back(q_run);
+        q_cu_seqlens.push_back(query_index.size());
         for (int64_t p = 0; p < prefix_len; ++p) {
           kv_gather_index.push_back(global_offset + p);
         }
-        kv_run += prefix_len;
-        kv_cu_seqlens.push_back(kv_run);
       }
     }
 
@@ -166,7 +159,6 @@ build_cp_context(const std::vector<int64_t>& q_seq_lens,
                          copy_indices(query_index, device),
                          copy_indices(kv_gather_index, device),
                          q_cu_seqlens,
-                         kv_cu_seqlens,
                          copy_indices(segment_seq_indices, device),
                          segment_kv_seq_lens,
                          total_local);
@@ -174,11 +166,12 @@ build_cp_context(const std::vector<int64_t>& q_seq_lens,
 
 TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
   m.def(
+      /*schema=*/
       "build_cp_context(int[] q_seq_lens, int[] kv_seq_lens, int cp_size, "
       "int cp_rank, Device device) -> (Tensor shard_index, Tensor "
       "shard_gather_index, Tensor "
       "shard_valid_mask, Tensor restore_index, Tensor query_index, Tensor "
-      "kv_gather_index, int[] q_cu_seqlens, int[] kv_cu_seqlens, Tensor "
+      "kv_gather_index, int[] q_cu_seqlens, Tensor "
       "segment_seq_indices, int[] segment_kv_seq_lens, int total_local)",
       TORCH_FN(build_cp_context));
 }

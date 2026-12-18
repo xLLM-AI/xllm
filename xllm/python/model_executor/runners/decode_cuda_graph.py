@@ -53,7 +53,6 @@ class _StaticAttentionMetadata:
     paged_kv_last_page_len: torch.Tensor
     q_cu_seq_lens: torch.Tensor
     q_cu_seq_lens_host_values: list[int]
-    kv_cu_seq_lens: torch.Tensor | None = None
     kv_seq_lens_host: torch.Tensor | None = None
     paged_kv_indptr_host: torch.Tensor | None = None
     paged_kv_last_page_len_host: torch.Tensor | None = None
@@ -70,7 +69,6 @@ class _DecodeGraphEntry:
     static_input_ids: torch.Tensor
     static_positions: torch.Tensor
     static_metadata: _StaticAttentionMetadata
-    kv_seq_lens_delta: torch.Tensor
     host_seq_lens: torch.Tensor
     host_block_counts: torch.Tensor
     graph: torch.cuda.CUDAGraph = field(init=False)
@@ -146,7 +144,6 @@ class DecodeCudaGraphRunner(BaseRunner):
                     paged_kv_indices=torch.zeros(num_requests * pages, dtype=torch.int32, device=device),
                     paged_kv_last_page_len=torch.full((num_requests,), last_page, dtype=torch.int32, device=device),
                     kv_seq_lens_host=torch.full((num_requests,), query_width, dtype=torch.int32, device="cpu"),
-                    kv_cu_seq_lens=q_cu_seq_lens,
                 )
                 input_ids = torch.zeros(batch_size, dtype=torch.int32, device=device)
                 positions = torch.zeros(batch_size, dtype=torch.int32, device=device)
@@ -286,11 +283,6 @@ class DecodeCudaGraphRunner(BaseRunner):
                 dtype=metadata.paged_kv_last_page_len.dtype,
                 device=device,
             ),
-            kv_cu_seq_lens=torch.zeros(
-                padded_requests + 1,
-                dtype=torch.int32,
-                device=device,
-            ),
             q_cu_seq_lens=torch.arange(0, padded_batch_size + 1, query_width, dtype=torch.int32, device=device),
             q_cu_seq_lens_host_values=list(range(0, padded_batch_size + 1, query_width)),
             linear_state_indices=torch.zeros(padded_requests, dtype=torch.int32, device=device),
@@ -303,7 +295,6 @@ class DecodeCudaGraphRunner(BaseRunner):
             static_input_ids=torch.zeros_like(input_ids),
             static_positions=torch.zeros(padded_batch_size, dtype=torch.int32, device=device),
             static_metadata=static_metadata,
-            kv_seq_lens_delta=torch.empty(padded_requests, dtype=torch.int32, device=device),
             host_seq_lens=torch.empty(padded_requests, dtype=torch.int32, device="cpu"),
             host_block_counts=torch.empty(padded_requests, dtype=torch.int32, device="cpu"),
         )
@@ -316,8 +307,6 @@ class DecodeCudaGraphRunner(BaseRunner):
         metadata: AttentionMetadata | _StaticAttentionMetadata,
     ) -> None:
         static_metadata = entry.static_metadata
-        if metadata.kv_cu_seq_lens is None:
-            raise RuntimeError("decode CUDA graph requires device cumulative KV lengths")
         self._fill_host_metadata(entry, metadata)
         num_requests = metadata.paged_kv_last_page_len.numel()
         graph_positions = positions.to(torch.int32).contiguous()
@@ -325,15 +314,12 @@ class DecodeCudaGraphRunner(BaseRunner):
             input_ids,
             graph_positions,
             metadata.slot_mapping,
-            metadata.kv_cu_seq_lens,
             metadata.paged_kv_indptr,
             metadata.paged_kv_indices,
             metadata.paged_kv_last_page_len,
             entry.static_input_ids,
             entry.static_positions,
             static_metadata.slot_mapping,
-            static_metadata.kv_cu_seq_lens,
-            entry.kv_seq_lens_delta,
             static_metadata.paged_kv_indptr,
             static_metadata.paged_kv_indices,
             static_metadata.paged_kv_last_page_len,

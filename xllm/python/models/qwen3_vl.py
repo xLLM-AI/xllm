@@ -265,7 +265,7 @@ class Qwen3VLVisionAttention(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        actual_seq: list[int],
+        q_cu_seq_lens: list[int],
         rotary_cos_full: torch.Tensor,
         rotary_sin_full: torch.Tensor,
     ) -> torch.Tensor:
@@ -275,7 +275,7 @@ class Qwen3VLVisionAttention(nn.Module):
 
         q, k = _apply_vision_rotary(q, k, rotary_cos_full, rotary_sin_full)
 
-        attn_output = kernels.vision_fusion_attention(q, k, v, actual_seq_lengths=actual_seq)
+        attn_output = kernels.vision_fusion_attention(q, k, v, q_cu_seq_lens=q_cu_seq_lens)
         attn_output = attn_output.reshape(seq_length, -1).contiguous()
         return self.proj(attn_output)
 
@@ -335,11 +335,11 @@ class Qwen3VLVisionBlock(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        actual_seq: list[int],
+        q_cu_seq_lens: list[int],
         rotary_cos_full: torch.Tensor,
         rotary_sin_full: torch.Tensor,
     ) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), actual_seq, rotary_cos_full, rotary_sin_full)
+        x = x + self.attn(self.norm1(x), q_cu_seq_lens, rotary_cos_full, rotary_sin_full)
         x = x + self.mlp(self.norm2(x))
         return x
 
@@ -518,18 +518,16 @@ class Qwen3VLVisionTransformer(nn.Module):
         rotary_sin_full = torch.cat((rotary_sin, rotary_sin), dim=-1).reshape(1, -1, 1, self.head_dim)
 
         # Keep frame boundaries on the host during ACL capture.
-        actual_seq: list[int] = []
-        patch_end = 0
+        q_cu_seq_lens = [0]
         for frames, patch_height, patch_width in grid_thw_list:
             patches_per_frame = patch_height * patch_width
             for _ in range(frames):
-                patch_end += patches_per_frame
-                actual_seq.append(patch_end)
+                q_cu_seq_lens.append(q_cu_seq_lens[-1] + patches_per_frame)
 
         # Transformer blocks with deepstack feature collection
         deepstack_features: list[torch.Tensor] = []
         for layer_num, blk in enumerate(self.blocks):
-            hidden_states = blk(hidden_states, actual_seq, rotary_cos_full, rotary_sin_full)
+            hidden_states = blk(hidden_states, q_cu_seq_lens, rotary_cos_full, rotary_sin_full)
             if layer_num in self.deepstack_visual_indexes:
                 idx = self.deepstack_visual_indexes.index(layer_num)
                 ds_feat = self.deepstack_merger_list[idx](hidden_states)

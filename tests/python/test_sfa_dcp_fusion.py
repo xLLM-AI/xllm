@@ -22,7 +22,6 @@ from xllm_kernel.ops.attention.dsa import has_sfa_dcp_remap_out, sfa_dcp_remap_o
 
 from xllm.python.attention.kv_shard_layout import KVShardLayout
 from xllm.python.layers.sfa_dcp import _fill_wide_remap
-from xllm.python.layers.sfa_dcp_ref import remap_sparse_indices
 
 TOPK = 2048
 # GLM-5.3: index_kpool=4 with always-select-tail, so the tail is index_kpool - 1.
@@ -74,21 +73,8 @@ def test_remap_sparse_indices_packs_owned_slots(
     layout = KVShardLayout(physical_block_size=4, dcp_size=2, dcp_rank=dcp_rank)
     slots = torch.tensor(logical_slots, dtype=torch.int32)
 
-    remapped = remap_sparse_indices(slots, layout, index_topk=4)
-    assert remapped.shape == slots.shape
+    remapped = layout.pack_owned_slots(slots)
     torch.testing.assert_close(remapped, torch.tensor(expected, dtype=torch.int32))
-
-
-def test_remap_sparse_indices_accepts_kpool_tail_wider_than_index_topk() -> None:
-    layout = KVShardLayout(physical_block_size=4, dcp_size=2, dcp_rank=0)
-    slots = torch.tensor([[0, 5, -1, 8, 12, 1, 4]], dtype=torch.int32)
-
-    remapped = remap_sparse_indices(slots, layout, index_topk=4)
-
-    assert remapped.shape == slots.shape
-    # Owned prefix slots stay first, owned tail slots continue the same run.
-    assert remapped[remapped >= 0].tolist() == [0, 4, 1]
-    _assert_valid_slots_form_one_run(remapped)
 
 
 def test_fill_wide_remap_matches_the_whole_row_reference() -> None:
@@ -108,8 +94,7 @@ def test_fill_wide_remap_matches_the_whole_row_reference() -> None:
         layout=layout,
     )
 
-    assert torch.equal(out, remap_sparse_indices(slots, layout, index_topk=TOPK))
-    assert int((out >= 0).sum()) == int((layout.localize_slots(slots) >= 0).sum())
+    assert torch.equal(out, layout.pack_owned_slots(slots))
     _assert_valid_slots_form_one_run(out)
 
 
@@ -182,7 +167,7 @@ def test_fused_remap_matches_naive() -> None:
                     layout=layout,
                 )
                 fused = wide
-            naive = remap_sparse_indices(slots, layout, index_topk=TOPK)
+            naive = layout.pack_owned_slots(slots)
             _assert_valid_slots_form_one_run(fused)
             assert torch.equal(fused, naive), (
                 f"remap mismatch pb={physical_block_size} dcp={dcp_size} T={num_tokens} width={width}"
@@ -210,5 +195,5 @@ def test_fused_remap_replays_live_indices_into_original_buffers() -> None:
     for shift in (1, 5):
         slots.copy_(slots.roll(shift, dims=-1))
         graph.replay()
-        expected = remap_sparse_indices(slots, layout, index_topk=TOPK)
+        expected = layout.pack_owned_slots(slots)
         torch.testing.assert_close(out, expected, rtol=0, atol=0)

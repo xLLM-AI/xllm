@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from itertools import accumulate
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -111,7 +112,10 @@ def _forward(
 def test_mtp_cp_restores_hidden_and_topk_across_draft_steps(cp_size: int, query_lengths: list[int]) -> None:
     device = torch.device("cpu")
     kv_lengths = [length + 2 for length in query_lengths]
-    plans = [build_cp_context(query_lengths, kv_lengths, cp_size, rank, device) for rank in range(cp_size)]
+    plans = [
+        build_cp_context(list(accumulate(query_lengths, initial=0)), kv_lengths, cp_size, rank, device)
+        for rank in range(cp_size)
+    ]
     rows = sum(query_lengths)
     tokens = torch.arange(1, rows + 1, dtype=torch.int32)
     positions = torch.cat([torch.arange(2, length + 2, dtype=torch.int32) for length in query_lengths])
@@ -192,7 +196,7 @@ def test_mtp_cp_restores_hidden_and_topk_across_draft_steps(cp_size: int, query_
 
 @pytest.mark.parametrize("topk_shape", [(6,), (5, 1, 2), (7, 1, 2)])
 def test_mtp_cp_rejects_non_global_topk_rows_before_layers(topk_shape: tuple[int, ...]) -> None:
-    plan = build_cp_context([5, 1], [7, 3], 2, 1, torch.device("cpu"))
+    plan = build_cp_context([0, 5, 6], [7, 3], 2, 1, torch.device("cpu"))
     body = _mtp_body()
     with (
         patch("xllm.python.model_executor.cp_utils.distributed.all_gather") as gather,

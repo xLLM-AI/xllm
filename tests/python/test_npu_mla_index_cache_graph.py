@@ -34,6 +34,7 @@ pytest.importorskip("torch_npu", reason="MLA index-cache graph tests require tor
 from xllm.python import kernels
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
+from xllm.python.layers.attention import Attention
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 
 
@@ -101,7 +102,9 @@ def test_mla_index_cache_update_replays_dynamic_valid_rows(
             index=cache,
             indexer_scale=scale_cache,
         )
-        backend = NpuPagedAttentionBackend(1, 1, 128, 1.0, 0, True, npu_device, torch.bfloat16)
+        backend = NpuPagedAttentionBackend(
+            Attention(1, 1, 128, 0, 0, scale=1.0), npu_device, torch.bfloat16, is_mla=True
+        )
         backend.bind_kv_caches([layer_cache])
         metadata = SimpleNamespace(
             slot_mapping=slots,

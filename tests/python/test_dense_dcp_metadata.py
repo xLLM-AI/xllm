@@ -64,7 +64,6 @@ def _metadata(slots: list[int]) -> SimpleNamespace:
         block_table=torch.zeros(num_tokens, 1, dtype=torch.int32),
         kv_seq_lens=torch.ones(num_tokens, dtype=torch.int32),
         kv_seq_lens_host_values=[1] * num_tokens,
-        kv_cu_seq_lens=torch.arange(num_tokens + 1, dtype=torch.int32),
         q_cu_seq_lens=torch.arange(num_tokens + 1, dtype=torch.int32),
         linear_state_indices=None,
         multi_block_tables=(),

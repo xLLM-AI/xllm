@@ -21,7 +21,7 @@ from xllm_kernel.ops.kv_cache import convert_xqa_pages
 
 from xllm.python.attention.backend import AttentionMetadata
 
-_XQA_PAGE_SIZES = (16, 32, 64, 128)
+XQA_PAGE_SIZES = (16, 32, 64, 128)
 
 
 class XQADecodePlan:
@@ -30,21 +30,16 @@ class XQADecodePlan:
     def __init__(self, batch_size: int, page_size: int, maximum: int, device: torch.device) -> None:
         if batch_size <= 0:
             raise ValueError("XQA requires a positive batch size")
-        if page_size not in _XQA_PAGE_SIZES or maximum <= 0:
-            raise ValueError("XQA requires a supported page size and a positive maximum context")
-        if device.type != "cuda" or torch.cuda.get_device_capability(device) != (9, 0):
-            raise ValueError("This explicit production XQA profile is validated only for SM90")
         self._page_size, self._maximum = page_size, maximum
-        self._batch_size = batch_size
         self._table = torch.empty(
             (batch_size, (maximum + page_size - 1) // page_size), dtype=torch.int32, device=device
         )
         self._lengths = torch.empty(batch_size, dtype=torch.uint32, device=device)
-        self._metadata_addresses: tuple[int, int, int] | None = None
+        self._metadata_addresses: tuple[int, ...] | None = None
 
     @property
     def batch_size(self) -> int:
-        return self._batch_size
+        return self._lengths.numel()
 
     def prepare(self, metadata: AttentionMetadata, *, graph_mode: bool) -> None:
         lengths = metadata.kv_seq_lens_host
@@ -52,7 +47,7 @@ class XQADecodePlan:
             lengths is None
             or lengths.device.type != "cpu"
             or lengths.dtype != torch.int32
-            or lengths.shape != (self._batch_size,)
+            or lengths.shape != (self.batch_size,)
         ):
             raise ValueError("XQA requires one int32 host KV length per sequence")
         if lengths.max().item() > self._maximum:
@@ -67,12 +62,13 @@ class XQADecodePlan:
             for tensor in inputs
         ):
             raise ValueError("XQA paged input must be a contiguous 1D int32 vector on the planned CUDA device")
-        if inputs[0].numel() != self._batch_size + 1 or inputs[2].numel() != self._batch_size:
+        if inputs[0].numel() != self.batch_size + 1 or inputs[2].numel() != self.batch_size:
             raise ValueError("XQA paging shapes differ from the planned batch")
-        addresses = tuple(tensor.data_ptr() for tensor in inputs)
-        if graph_mode and self._metadata_addresses is not None and addresses != self._metadata_addresses:
-            raise RuntimeError("XQA graph paging input addresses changed")
-        self._metadata_addresses = addresses
+        if graph_mode:
+            addresses = tuple(tensor.data_ptr() for tensor in inputs)
+            if self._metadata_addresses is not None and addresses != self._metadata_addresses:
+                raise RuntimeError("XQA graph paging input addresses changed")
+            self._metadata_addresses = addresses
         convert_xqa_pages(*inputs, self._table, self._lengths, self._page_size)
 
     def run(
@@ -86,10 +82,6 @@ class XQADecodePlan:
     ) -> torch.Tensor:
         from flashinfer.decode import xqa_batch_decode_with_kv_cache
 
-        if self._metadata_addresses is None:
-            raise RuntimeError("XQA decode must be prepared before execution")
-        # Immutable cache geometry/device/dtype are validated once by the
-        # native backend's constructor/bind boundary, rather than every layer.
         # The SM90 wrapper forwards Q as a raw packed pointer without Q strides.
         # Fused QKV projections can leave token-stride gaps; materialize inside
         # capture rather than allowing reads into the adjacent K/V projections.

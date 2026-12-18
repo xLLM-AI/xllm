@@ -24,8 +24,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from xllm.python import kernels
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
+from xllm.python.layers.attention import Attention
 from xllm.python.model_executor.cp_utils import CpContext, cp_shard_positions, cp_shard_rows
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.models import glm5_2
@@ -35,24 +37,9 @@ if TYPE_CHECKING:
     from xllm.python.models.deepseek_v32 import W8A8AttentionLinear
 
 
-def _indexer_out(select):
-    """Preserve the caller-owned indices and BF16 values kernel contract."""
-
-    def write(*args):
-        indices, values = args[-2:]
-        assert indices.dtype == torch.int32
-        assert values.dtype == torch.bfloat16
-        assert values.shape == indices.shape
-        indices.copy_(select(*args[:-2]))
-        values.zero_()
-        return indices
-
-    return write
-
-
 def _three_token_plan(rank: int) -> CpContext:
     shard = [0, -1] if rank == 0 else [1, 2]
-    q_ends = [1] if rank == 0 else [1, 2]
+    q_ends = [0, 1] if rank == 0 else [0, 1, 2]
     kv_lengths = [1] if rank == 0 else [2, 3]
     return CpContext(
         cp_size=2,
@@ -66,7 +53,6 @@ def _three_token_plan(rank: int) -> CpContext:
         q_cu_seqlens=q_ends,
         q_cu_seqlens_tensor=torch.tensor(q_ends, dtype=torch.int32),
         kv_gather_index=torch.tensor([0] if rank == 0 else [0, 1, 0, 1, 2]),
-        kv_cu_seqlens=[1] if rank == 0 else [2, 5],
         segment_seq_indices=torch.tensor([0] if rank == 0 else [0, 0]),
         segment_kv_seq_lens=kv_lengths,
         segment_kv_seq_lens_tensor=torch.tensor(kv_lengths, dtype=torch.int32),
@@ -74,7 +60,7 @@ def _three_token_plan(rank: int) -> CpContext:
     )
 
 
-def _indexer() -> glm5_2.Glm52Indexer:
+def _indexer(monkeypatch: pytest.MonkeyPatch) -> glm5_2.Glm52Indexer:
     cfg = glm5_2.Glm52Config(
         dtype=torch.float32,
         hidden_size=2,
@@ -97,13 +83,19 @@ def _indexer() -> glm5_2.Glm52Indexer:
         indexer.k_norm.weight.zero_()
         indexer.k_norm.bias.copy_(torch.tensor([5.0, 7.0]))
         indexer.weights_proj.weight.fill_(1)
+    monkeypatch.setattr(kernels, "quantize_per_tensor", _quantize, raising=False)
+    monkeypatch.setattr(kernels, "quant_matmul", _quant_matmul, raising=False)
+    monkeypatch.setattr(kernels, "dynamic_quant", _dynamic_quant, raising=False)
+    monkeypatch.setattr(kernels, "scatter_nd_update", _scatter, raising=False)
     return indexer
 
 
 def _backend_and_metadata(
     quantized: bool, num_blocks: int = 2
 ) -> tuple[NpuPagedAttentionBackend, SimpleNamespace, LayerCache]:
-    backend = NpuPagedAttentionBackend(1, 1, 2, 1.0, 0, True, torch.device("cpu"), torch.float32)
+    backend = NpuPagedAttentionBackend(
+        Attention(1, 1, 2, 0, 0, scale=1.0), torch.device("cpu"), torch.float32, is_mla=True
+    )
     cache = LayerCache(
         key=torch.zeros(num_blocks, 2, 1, 2),
         value=torch.zeros(num_blocks, 2, 1, 2),
@@ -154,7 +146,7 @@ def _scatter(cache: torch.Tensor, indices: torch.Tensor, values: torch.Tensor) -
 
 
 @pytest.mark.parametrize("quantized", [False, True])
-def test_empty_query_rank_still_populates_index_cache(quantized: bool) -> None:
+def test_empty_query_rank_still_populates_index_cache(monkeypatch: pytest.MonkeyPatch, quantized: bool) -> None:
     empty = torch.empty(0, dtype=torch.int64)
     plan = replace(
         _three_token_plan(1),
@@ -163,15 +155,14 @@ def test_empty_query_rank_still_populates_index_cache(quantized: bool) -> None:
         shard_valid_mask=torch.tensor([False, False]),
         restore_index=torch.tensor([0]),
         query_index=empty,
-        q_cu_seqlens=[],
-        q_cu_seqlens_tensor=empty.to(torch.int32),
+        q_cu_seqlens=[0],
+        q_cu_seqlens_tensor=torch.zeros(1, dtype=torch.int32),
         kv_gather_index=empty,
-        kv_cu_seqlens=[],
         segment_seq_indices=empty,
         segment_kv_seq_lens=[],
         segment_kv_seq_lens_tensor=empty.to(torch.int32),
     )
-    indexer = _indexer()
+    indexer = _indexer(monkeypatch)
     indexer._q_stream = MagicMock()
     indexer._weights_stream = MagicMock()
     indexer._q_stream.wait_for_current.side_effect = AssertionError("empty Q must not fork")
@@ -193,12 +184,8 @@ def test_empty_query_rank_still_populates_index_cache(quantized: bool) -> None:
     context = ForwardContext(backend, torch.device("cpu"), metadata, [cache], cp_context=plan)
     with (
         forward_context(context),
-        patch.object(glm5_2.kernels, "quantize_per_tensor", side_effect=_quantize, create=True),
-        patch.object(glm5_2.kernels, "quant_matmul", side_effect=_quant_matmul, create=True),
-        patch.object(glm5_2.kernels, "dynamic_quant", side_effect=_dynamic_quant, create=True),
-        patch.object(glm5_2.kernels, "scatter_nd_update", side_effect=_scatter, create=True),
-        patch.object(glm5_2.kernels, "quant_lightning_indexer", side_effect=select, create=True),
-        patch.object(glm5_2.kernels, "lightning_indexer_out", side_effect=_indexer_out(select), create=True),
+        patch.object(kernels, "quant_lightning_indexer", side_effect=select, create=True),
+        patch.object(kernels, "lightning_indexer", side_effect=select, create=True),
         patch("xllm.python.model_executor.cp_utils.distributed.all_gather", side_effect=all_gather, create=True),
     ):
         backend.prepare(metadata)
@@ -225,8 +212,10 @@ def test_empty_query_rank_still_populates_index_cache(quantized: bool) -> None:
     ids=["short-rank0", "short-rank1", "packed-rank0", "packed-rank3"],
 )
 @pytest.mark.parametrize("quantized", [False, True])
-def test_cp_indexer_preserves_query_segments_and_cache_order(packed: bool, rank: int, quantized: bool) -> None:
-    indexer = _indexer()
+def test_cp_indexer_preserves_query_segments_and_cache_order(
+    monkeypatch: pytest.MonkeyPatch, packed: bool, rank: int, quantized: bool
+) -> None:
+    indexer = _indexer(monkeypatch)
     backend, metadata, cache = _backend_and_metadata(quantized, num_blocks=8 if packed else 2)
     if packed:
         # Prefixes 3/2 extend by 5/1 tokens; PCP4 ranks 0/3 own tokens 0,5/3,4.
@@ -244,10 +233,9 @@ def test_cp_indexer_preserves_query_segments_and_cache_order(packed: bool, rank:
             shard_valid_mask=torch.tensor(shard) >= 0,
             restore_index=torch.tensor([0, 4, 8, 12, 13, 2]),
             query_index=torch.tensor(query_rows),
-            q_cu_seqlens=[1, 2],
-            q_cu_seqlens_tensor=torch.tensor([1, 2], dtype=torch.int32),
+            q_cu_seqlens=[0, 1, 2],
+            q_cu_seqlens_tensor=torch.tensor([0, 1, 2], dtype=torch.int32),
             kv_gather_index=torch.tensor([0, 5] if rank == 0 else [0, 1, 2, 3, 0, 1, 2, 3, 4]),
-            kv_cu_seqlens=[1, 2] if rank == 0 else [4, 9],
             segment_seq_indices=torch.tensor(sequences),
             segment_kv_seq_lens=lengths,
             segment_kv_seq_lens_tensor=torch.tensor(lengths, dtype=torch.int32),
@@ -291,6 +279,8 @@ def test_cp_indexer_preserves_query_segments_and_cache_order(packed: bool, rank:
         keys, expected_query = _reference_quant(keys), _reference_quant(expected_query)
     expected_cache = torch.full((cache.index.numel() // 2, 2), -9, dtype=keys.dtype)
     expected_cache[slots] = keys
+    expected_scale = torch.full((expected_cache.shape[0],), -9.0, dtype=torch.float16)
+    expected_scale[slots] = 1.0
     transport_keys = (torch.tensor(transport_positions) + 1).unsqueeze(1) * torch.tensor([5.0, 7.0])
 
     def all_gather(local: torch.Tensor, dim: int, world_size: int, group: str) -> torch.Tensor:
@@ -299,36 +289,24 @@ def test_cp_indexer_preserves_query_segments_and_cache_order(packed: bool, rank:
         torch.testing.assert_close(local, transport_keys[start : start + plan.total_local])
         return transport_keys
 
-    def indexer_metadata(*args: object) -> torch.Tensor:
-        assert args[:3] == (64, 1, 2)
-        assert args[3].tolist() == list(range(1, len(owned_tokens) + 1))
-        assert args[4].tolist() == lengths
-        assert args[5:] == (1, max(lengths), 1, 1)
-        return torch.empty(0, dtype=torch.int32)
-
-    def select(query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, *args: object) -> torch.Tensor:
+    def select(query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, *args: torch.Tensor) -> torch.Tensor:
         q_ends, kv_lengths, blocks = args[3:6] if quantized else args[:3]
         assert weights.shape[0] == len(owned_tokens)
-        assert q_ends.tolist() == list(range(1, len(owned_tokens) + 1))
+        assert q_ends.tolist() == list(range(len(owned_tokens) + 1))
         assert kv_lengths.tolist() == lengths
         assert blocks.tolist() == [pages[sequence] for sequence in sequences]
         torch.testing.assert_close(query[:, 0], expected_query)
         torch.testing.assert_close(key.view_as(expected_cache), expected_cache)
+        if quantized:
+            torch.testing.assert_close(args[1].view(-1), expected_scale)
         return torch.tensor(topk_rows, dtype=torch.int32).view(-1, 1, 1)
 
     with (
         forward_context(ForwardContext(backend, torch.device("cpu"), metadata, [cache], cp_context=plan)),
-        patch.object(glm5_2.kernels, "quantize_per_tensor", side_effect=_quantize, create=True),
-        patch.object(glm5_2.kernels, "quant_matmul", side_effect=_quant_matmul, create=True),
-        patch.object(glm5_2.kernels, "dynamic_quant", side_effect=_dynamic_quant, create=True),
-        patch.object(glm5_2.kernels, "scatter_nd_update", side_effect=_scatter, create=True),
-        patch.object(glm5_2.kernels, "quant_lightning_indexer_metadata", side_effect=indexer_metadata, create=True),
         patch.object(
-            glm5_2.kernels,
-            "quant_lightning_indexer" if quantized else "lightning_indexer_out",
-            side_effect=select if quantized else _indexer_out(select),
-            create=True,
+            kernels, "quant_lightning_indexer_metadata", return_value=torch.empty(0, dtype=torch.int32), create=True
         ),
+        patch.object(kernels, "quant_lightning_indexer" if quantized else "lightning_indexer", select, create=True),
         patch("xllm.python.model_executor.cp_utils.distributed.all_gather", side_effect=all_gather, create=True),
     ):
         backend.prepare(metadata)
@@ -344,13 +322,10 @@ def test_cp_indexer_preserves_query_segments_and_cache_order(packed: bool, rank:
 
     assert output.view(-1).tolist() == expected_topk
     if quantized:
-        expected_scale = torch.full((expected_cache.shape[0],), -9.0, dtype=torch.float16)
-        expected_scale[slots] = 1.0
         torch.testing.assert_close(cast("torch.Tensor", cache.indexer_scale).view(-1), expected_scale)
 
 
-@pytest.fixture
-def indexer() -> glm5_2.Glm52Indexer:
+def test_indexer_fused_projection_is_invalidated_on_reload() -> None:
     cfg = glm5_2.Glm52Config(
         dtype=torch.float32,
         hidden_size=3,
@@ -365,38 +340,16 @@ def indexer() -> glm5_2.Glm52Indexer:
     with torch.no_grad():
         indexer.wk.weight.copy_(torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]))
         indexer.weights_proj.weight.copy_(torch.tensor([[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]))
-    return indexer
-
-
-def test_indexer_fuses_k_and_weight_projections_after_loading(indexer: glm5_2.Glm52Indexer) -> None:
     cast("W8A8AttentionLinear", indexer.wq_b)._set_dynamic_activation(False)
-
-    hidden = torch.tensor([[1.0, 2.0, 3.0], [3.0, 2.0, 1.0]])
-    with patch.object(
-        glm5_2.kernels,
-        "prepare_quant_weight",
-        side_effect=lambda weight: weight,
-        create=True,
-    ):
+    with patch.object(kernels, "prepare_quant_weight", lambda weight: weight, create=True):
         indexer.process_weights_after_loading()
 
+    hidden = torch.tensor([[1.0, 2.0, 3.0], [3.0, 2.0, 1.0]])
     key, weights = indexer._project_k_and_weights(hidden)
     expected = hidden @ torch.cat((indexer.wk.weight, indexer.weights_proj.weight), dim=0).T
     assert indexer._wk_weights_proj_ready
     assert weights.is_contiguous()
     torch.testing.assert_close(torch.cat((key, weights), dim=-1), expected)
-
-
-def test_indexer_invalidates_fused_projection_after_state_dict_load(indexer: glm5_2.Glm52Indexer) -> None:
-    cast("W8A8AttentionLinear", indexer.wq_b)._set_dynamic_activation(False)
-    with patch.object(
-        glm5_2.kernels,
-        "prepare_quant_weight",
-        side_effect=lambda weight: weight,
-        create=True,
-    ):
-        indexer.process_weights_after_loading()
-    assert indexer._wk_weights_proj_ready
 
     state_dict = {name: value.clone() for name, value in indexer.state_dict().items()}
     state_dict["wk.weight"] = torch.full_like(indexer.wk.weight, 2.0)
@@ -442,7 +395,7 @@ def test_interleaved_indexer_rope_uses_inplace_partial_kernel() -> None:
 
     with (
         patch.object(
-            glm5_2.kernels,
+            kernels,
             "npu_inplace_partial_rotary_mul",
             side_effect=inplace_rope,
             create=True,
@@ -473,8 +426,8 @@ def test_indexer_consumes_explicit_distinct_query_and_key_cos_sin(multi_stream: 
         indexer._weights_stream = MagicMock()
     block_table = torch.zeros(1, 1, dtype=torch.int32)
     ctx = SimpleNamespace(
-        actual_seq_q=torch.tensor([1]),
-        actual_seq_kv=torch.tensor([1]),
+        q_cu_seq_lens=torch.tensor([0, 1]),
+        kv_seq_lens=torch.tensor([1]),
         cp_context=None,
         index_cache=index_cache,
         index_cache_scale=None,
@@ -502,16 +455,16 @@ def test_indexer_consumes_explicit_distinct_query_and_key_cos_sin(multi_stream: 
         patch.object(indexer.k_norm, "forward", return_value=projected_k.clone()),
         patch.object(indexer.wq_b, "forward", return_value=torch.tensor([[2.0, 1.0, 6.0, 7.0]])),
         patch.object(
-            glm5_2.kernels,
+            kernels,
             "npu_inplace_partial_rotary_mul",
             side_effect=partial_rope,
             create=True,
         ),
         forward_context(ForwardContext(None, torch.device("cpu"), None, [], execution_state=None)),
         patch.object(
-            glm5_2.kernels,
-            "lightning_indexer_out",
-            side_effect=_indexer_out(select),
+            kernels,
+            "lightning_indexer",
+            side_effect=select,
             create=True,
         ),
     ):

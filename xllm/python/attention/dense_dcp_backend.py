@@ -48,26 +48,14 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
 
     def __init__(
         self,
-        num_heads: int,
-        num_kv_heads: int,
-        head_dim: int,
-        scale: float,
+        layer: Attention,
         device: torch.device,
         dtype: torch.dtype,
         dcp_group: ProcessGroup,
     ) -> None:
-        super().__init__(
-            num_heads=num_heads,
-            num_kv_heads=num_kv_heads,
-            head_dim=head_dim,
-            scale=scale,
-            sliding_window=0,
-            is_mla=False,
-            device=device,
-            dtype=dtype,
-        )
+        super().__init__(layer, device, dtype)
         self._dcp_group = dcp_group
-        self._fia = DenseDcpFia(num_heads * dcp_group.size(), scale, dtype)
+        self._fia = DenseDcpFia(layer.num_heads * dcp_group.size(), layer.scale, dtype)
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         super().bind_kv_caches(kv_caches)
@@ -122,13 +110,13 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
         if query_gather is None:
             # All current K/V are available locally. A table, if supplied, only
             # addresses a DCP shard and must not select the parent's paged path.
-            output, _ = self._run_current_chunk_attention(query, key, value, dcp_metadata)
+            output, _ = self._fia.current_chunk(query, key, value, dcp_metadata)
             return output.reshape(num_tokens, self.num_heads * self.head_dim)
 
         gathered_query = finish_all_gather(query_gather)
         current_output = current_lse = None
         if dcp_metadata.merge_current_chunk:
-            current_output, current_lse = self._run_current_chunk_attention(gathered_query, key, value, dcp_metadata)
+            current_output, current_lse = self._fia.current_chunk(gathered_query, key, value, dcp_metadata)
             local_head_start = self._dcp_group.rank() * self.num_heads
             local_head_end = local_head_start + self.num_heads
             current_output = current_output[:, local_head_start:local_head_end]
@@ -197,20 +185,3 @@ class DenseDcpAttentionBackend(NpuPagedAttentionBackend):
             local_lse=current_lse,
         )
         return output.reshape(num_tokens, self.num_heads * self.head_dim)
-
-    def _run_current_chunk_attention(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        metadata: DenseDcpMetadata,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self._fused_attention(
-            query,
-            key,
-            value,
-            causal=True,
-            q_cu_seq_lens=metadata.q_cu_seq_lens,
-            scale=self.scale,
-            softmax_lse_flag=metadata.merge_current_chunk,
-        )

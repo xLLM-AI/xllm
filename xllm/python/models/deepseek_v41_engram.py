@@ -313,13 +313,13 @@ class EngramHashState(nn.Module):
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
-        query_start_loc: torch.Tensor,
+        q_cu_seq_lens: torch.Tensor,
         dead_mask: torch.Tensor,
         slot_mapping: torch.Tensor | None,
         block_table: torch.Tensor | None,
         swa_block_size: int,
         *,
-        unit_query_rows: torch.Tensor | None = None,
+        query_aligned: bool = False,
         replay_history: torch.Tensor | None = None,
         replay_requests: tuple[int, ...] = (),
     ) -> torch.Tensor:
@@ -333,17 +333,14 @@ class EngramHashState(nn.Module):
         pos = positions.reshape(-1)
         ids = input_ids.reshape(-1)
         on_npu = device.type in ("npu", "privateuseone")
+        unit_queries = query_aligned and q_cu_seq_lens.numel() == num_tokens + 1
         prepared_decode = (
-            on_npu
-            and unit_query_rows is not None
-            and block_table is not None
-            and slot_mapping is not None
-            and replay_history is None
+            on_npu and unit_queries and block_table is not None and slot_mapping is not None and replay_history is None
         )
         if prepared_decode:
             from xllm_kernel.ops.engram import prepare_unit_query_hash
 
-            req = unit_query_rows.contiguous()
+            req = q_cu_seq_lens[:-1].contiguous()
             pos = pos.contiguous()
             comp, chunk_start = prepare_unit_query_hash(
                 ids, pos, dead_mask, slot_mapping, block_table, swa_block_size, self.token_map, max_ngram
@@ -351,15 +348,15 @@ class EngramHashState(nn.Module):
         else:
             pos = pos.to(torch.int64)
             ids = ids.to(torch.int64)
-            if unit_query_rows is None:
+            if not unit_queries:
                 rows = torch.arange(num_tokens, device=device)
-                ends = query_start_loc[1:].to(torch.int64).contiguous()
+                ends = q_cu_seq_lens[1:].to(torch.int64).contiguous()
                 req = torch.searchsorted(ends, rows, right=True).clamp(0, max(ends.numel() - 1, 0))
             else:
                 # Prepared unit-width offsets give each physical row its own table, including padding.
-                rows = unit_query_rows.to(torch.int64)
+                rows = q_cu_seq_lens[:-1].to(torch.int64)
                 req = rows
-            if query_start_loc.numel() == num_tokens + 1 and slot_mapping is not None and block_table is not None:
+            if q_cu_seq_lens.numel() == num_tokens + 1 and slot_mapping is not None and block_table is not None:
                 # Speculative verification flattens a request into single-token
                 # rows. Consecutive positions backed by the same physical history
                 # still read earlier tokens from this invocation, before cache writeback.
@@ -373,7 +370,7 @@ class EngramHashState(nn.Module):
                 starts = torch.where(continues, 0, rows).cummax(0).values
                 chunk_start = pos[starts]
             else:
-                chunk_start = pos[query_start_loc.to(torch.int64)[req].clamp(0, num_tokens - 1)]
+                chunk_start = pos[q_cu_seq_lens.to(torch.int64)[req].clamp(0, num_tokens - 1)]
 
             comp = self.token_map[ids.clamp(0, self.token_map.numel() - 1)]
             comp = torch.where(dead_mask.reshape(-1), ENGRAM_DEAD_ID, comp).to(torch.int64)

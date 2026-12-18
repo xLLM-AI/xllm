@@ -24,6 +24,7 @@ import pytest
 import torch
 
 from xllm.python.attention.backend import LayerCache
+from xllm.python.layers.attention import Attention
 from xllm.python.model_loader.quantized_weight_loader import load_kv_cache_scales
 
 if TYPE_CHECKING:
@@ -48,12 +49,13 @@ from xllm.python import initialize_runtime
 initialize_runtime()
 from xllm_kernel.ops.positional_encoding import PARTIAL_ROTARY_EMBEDDING_OPERATION
 from xllm.python.attention.flashinfer_fp8_kv import FlashInferFp8KVBackend
+from xllm.python.layers.attention import Attention
 
 assert PARTIAL_ROTARY_EMBEDDING_OPERATION.prepared is not None
 assert "xllm_kernel.ops.kv_cache._triton.write_fp8_kv" not in sys.modules
 assert "xllm_kernel.ops.quantization._triton.query_quantization" not in sys.modules
 with pytest.raises(RuntimeError, match="Native FP8 KV.*prepared at startup with Triton"):
-    FlashInferFp8KVBackend(8, 1, 128, 0.125, 0, torch.device("cuda"), torch.bfloat16, "fp8_e4m3")
+    FlashInferFp8KVBackend(Attention(8, 1, 128, 0, 0), torch.device("cuda"), torch.bfloat16)
 """
     subprocess.run([sys.executable, "-c", script], check=True)
 
@@ -108,7 +110,7 @@ def storage_backend(backend_type: type[FlashInferFp8KVBackend]) -> FlashInferFp8
     backend = backend_type.__new__(backend_type)
     backend.head_dim = 256
     backend.num_kv_heads = 4
-    backend._decode_workspace = torch.empty(0)
+    backend.device = torch.device("cpu")
     backend._fixed_scales = (0.125, 0.5)
     backend._max_context_tokens = 32768
     backend.dtype = torch.bfloat16
@@ -121,8 +123,8 @@ def storage_backend(backend_type: type[FlashInferFp8KVBackend]) -> FlashInferFp8
 def test_fp8_binding_preserves_storage_and_whole_page_copy(
     storage_backend: FlashInferFp8KVBackend, device: str
 ) -> None:
-    storage_backend._decode_workspace = torch.empty(0, device=device)
     owner_k = torch.zeros((3, 128, 4, 256), dtype=torch.float8_e4m3fn, device=device)
+    storage_backend.device = owner_k.device
     owner_v = torch.zeros_like(owner_k)
     caches = [LayerCache(None, None), LayerCache(owner_k, owner_v)]
     storage_backend.bind_kv_caches(caches)
@@ -180,12 +182,6 @@ def test_fp8_rejects_invalid_pages(
         storage_backend.bind_kv_caches([LayerCache(key, key.clone())])
 
 
-@pytest.mark.parametrize("cache_dtype", ["nvfp4", "mxfp4", "fp8_e5m2"])
-def test_backend_rejects_other_formats(backend_type: type[FlashInferFp8KVBackend], cache_dtype: str) -> None:
-    with pytest.raises(ValueError, match="fp8_e4m3"):
-        backend_type(24, 4, 256, 0.0625, 0, torch.device("cuda"), torch.bfloat16, cache_dtype)
-
-
 @pytest.mark.parametrize(
     ("capability", "heads", "kv_heads", "dim", "window", "causal", "error"),
     [
@@ -211,15 +207,9 @@ def test_rejects_unsupported_attention_before_allocation(
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
     with pytest.raises(ValueError, match=error):
         backend_type(
-            heads,
-            kv_heads,
-            dim,
-            dim**-0.5,
-            window,
-            torch.device("cuda"),
-            torch.bfloat16,
-            "fp8_e4m3",
-            causal=causal,
+            Attention(heads, kv_heads, dim, sliding_window=window, layer_id=0, causal=causal),
+            device=torch.device("cuda"),
+            dtype=torch.bfloat16,
         )
 
 
@@ -287,15 +277,11 @@ def test_native_attention_matches_dense_reference(
     (tmp_path / "config.json").write_text(
         json.dumps({"quantization_config": {"kv_cache_scales": {"k": k_scale, "v": v_scale}}})
     )
+    layer = Attention(heads, 1, dim, 0, 0)
     backend = FlashInferFp8KVBackend(
-        heads,
-        1,
-        dim,
-        dim**-0.5,
-        0,
-        device,
-        dtype,
-        "fp8_e4m3",
+        layer,
+        device=device,
+        dtype=dtype,
         fixed_scales=load_kv_cache_scales(tmp_path),
         max_context_tokens=17,
     )
@@ -324,11 +310,12 @@ def test_native_attention_matches_dense_reference(
     backend.bind_kv_caches([LayerCache(key=caches[0], value=caches[1])])
     indptr = torch.tensor([0, 2, 3], dtype=torch.int32)
     tails = torch.tensor([1, 3], dtype=torch.int32)
-    qo_indptr = torch.tensor([0, 17 - prefix, q.size(0)], device=device, dtype=torch.int32)
+    offsets = [0, 17 - prefix, q.size(0)]
     metadata = SimpleNamespace(
         is_prefill=prefill,
         is_chunked_prefill=mixed,
-        q_cu_seq_lens=qo_indptr,
+        q_cu_seq_lens_host_values=offsets,
+        q_cu_seq_lens=torch.tensor(offsets, device=device, dtype=torch.int32),
         kv_seq_lens_host=torch.tensor([17, 3], dtype=torch.int32),
         paged_kv_indptr=indptr.cuda(),
         paged_kv_last_page_len=tails.cuda(),
@@ -337,7 +324,6 @@ def test_native_attention_matches_dense_reference(
     )
     graph_mode = phase == "decode_graph"
     k, v = keys[new_indices], values[new_indices]
-    layer = SimpleNamespace(layer_id=0)
     if phase == "decode":
         # A failed plan must leave the original pages intact even if execute is called.
         backend.prepare(metadata)
@@ -355,10 +341,6 @@ def test_native_attention_matches_dense_reference(
             assert not owner.view(torch.uint8).view(-1, 1, dim)[cache_slots[new_indices]].any()
         metadata.kv_seq_lens_host = torch.tensor([17, 3], dtype=torch.int32)
     backend.prepare(metadata, graph_mode=graph_mode)
-    if phase in ("decode", "decode_graph"):
-        plan = backend._active_xqa_plan
-        backend.prepare(metadata, graph_mode=graph_mode)
-        assert backend._active_xqa_plan is plan
     output = backend.execute(q, k, v, layer)
     if graph_mode:
         graph = torch.cuda.CUDAGraph()

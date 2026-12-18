@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import cast
 
 import torch
 import torch.distributed as dist
@@ -25,7 +26,6 @@ from xllm_kernel.ops.attention.dsa import (
     SFA_DCP_REMAP_TOPK,
     has_sfa_dcp_remap_out,
     sfa_dcp_remap_out,
-    sparse_flash_attention_lse,
 )
 
 from xllm.python.attention.backend import has_rope_dim, normalize_attention_lse
@@ -35,29 +35,7 @@ from xllm.python.distributed import (
     finish_all_gather,
     start_all_gather,
 )
-from xllm.python.layers.sfa_dcp_ref import remap_sparse_indices
-
-
-def _can_use_fused_remap(
-    topk_indices: torch.Tensor,
-    *,
-    index_topk: int,
-    physical_block_size: int,
-    dcp_size: int,
-) -> bool:
-    last_dim = int(topk_indices.shape[-1]) if topk_indices.ndim > 0 else 0
-    num_tokens = int(topk_indices.numel() // last_dim) if last_dim > 0 else 0
-    return (
-        index_topk == SFA_DCP_REMAP_TOPK
-        and last_dim == SFA_DCP_REMAP_TOPK
-        and 0 < num_tokens <= SFA_DCP_REMAP_MAX_TOKENS
-        and (physical_block_size > 0 and (physical_block_size & (physical_block_size - 1)) == 0)
-        and (dcp_size > 0 and (dcp_size & (dcp_size - 1)) == 0)
-        and topk_indices.dtype == torch.int32
-        and topk_indices.is_contiguous()
-        and topk_indices.device.type == "npu"
-        and has_sfa_dcp_remap_out()
-    )
+from xllm.python.kernels_npu.sparse_attention import sparse_flash_attention
 
 
 def _fill_wide_remap(
@@ -89,49 +67,40 @@ def _fill_wide_remap(
 class DCPContext:
     slot_mapping: torch.Tensor
     block_table: torch.Tensor
-    seq_lens: torch.Tensor
+    kv_seq_lens: torch.Tensor
     kv_gather_block_ids: torch.Tensor | None = None
-    kv_gather_block_table: torch.Tensor | None = None
-    gather_context: AllGatherContext | None = None
 
 
-@dataclass
-class AscendSFADCPMetadata:
-    num_prefills: int
-    dcp_context: DCPContext
-
-
-class AscendSFADCPMetadataBuilder:
+class AscendSFADCPImpl:
     def __init__(
         self,
+        dcp_group: ProcessGroup | None,
         *,
+        scale: float,
+        index_topk: int,
         layout: KVShardLayout,
         device: torch.device,
-        max_num_reqs: int,
     ) -> None:
+        self.dcp_group = dcp_group
         self.layout = layout
-        self.dcp_size = layout.dcp_size
-        self.device = device
-        self.dcp_local_seq_lens_buf = torch.empty(
-            max_num_reqs,
-            dtype=torch.int32,
-            device=device,
+        self.scale = float(scale)
+        self._dcp_index_topk = index_topk
+        self._fused_remap = (
+            index_topk == SFA_DCP_REMAP_TOPK
+            and layout.physical_block_size.bit_count() == 1
+            and layout.dcp_size.bit_count() == 1
         )
-        self.dcp_rank_arange = torch.arange(
-            self.dcp_size,
-            dtype=torch.int32,
-            device=device,
-        )
+        self.dcp_rank_arange = torch.arange(layout.dcp_size, dtype=torch.int32, device=device)
 
-    def _build_compact_kv_gather_metadata(
+    def compact_kv_gather_metadata(
         self,
         dcp_block_table: torch.Tensor,
-        seq_lens: torch.Tensor,
+        kv_seq_lens: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Request rows can contain padded -1 or stale page IDs. Gather only
         # pages visible to a request, then retain its original table shape.
         page_counts = torch.div(
-            seq_lens.to(device=dcp_block_table.device, dtype=torch.int64) + self.layout.logical_block_size - 1,
+            kv_seq_lens.to(device=dcp_block_table.device, dtype=torch.int64) + self.layout.logical_block_size - 1,
             self.layout.logical_block_size,
             rounding_mode="floor",
         )
@@ -146,124 +115,40 @@ class AscendSFADCPMetadataBuilder:
         ).reshape(dcp_block_table.shape[0], -1)
         return valid_block_ids, remapped_block_table.to(torch.int32)
 
-    def build(
-        self,
-        slot_mapping: torch.Tensor,
-        block_table: torch.Tensor,
-        seq_lens: torch.Tensor,
-        num_reqs: int,
-        num_input_tokens: int,
-        *,
-        dcp_local_seq_lens: torch.Tensor | None = None,
-        num_prefills: int = 0,
-    ) -> AscendSFADCPMetadata:
-        dcp_block_table = block_table[:num_reqs]
-        use_precomputed = dcp_local_seq_lens is not None
-        if dcp_local_seq_lens is None:
-            dcp_local_seq_lens = self.layout.local_seq_lens(seq_lens[:num_reqs])
-        local_seq_lens = dcp_local_seq_lens[:num_reqs].to(
-            device=self.device,
-            dtype=torch.int32,
-            non_blocking=True,
-        )
-        if num_reqs > self.dcp_local_seq_lens_buf.shape[0]:
-            raise RuntimeError(
-                f"dcp_local_seq_lens_buf is too small: "
-                f"shape={tuple(self.dcp_local_seq_lens_buf.shape)}, num_reqs={num_reqs}"
-            )
-        if not use_precomputed:
-            self.dcp_local_seq_lens_buf[:num_reqs].copy_(local_seq_lens, non_blocking=True)
-            local_seq_lens = self.dcp_local_seq_lens_buf[:num_reqs]
-
-        kv_gather_block_ids = None
-        kv_gather_block_table = None
-        if num_prefills > 0:
-            kv_gather_block_ids, kv_gather_block_table = self._build_compact_kv_gather_metadata(
-                dcp_block_table, seq_lens[:num_reqs]
-            )
-        return AscendSFADCPMetadata(
-            num_prefills=num_prefills,
-            dcp_context=DCPContext(
-                slot_mapping=slot_mapping[:num_input_tokens],
-                block_table=dcp_block_table,
-                seq_lens=local_seq_lens,
-                kv_gather_block_ids=kv_gather_block_ids,
-                kv_gather_block_table=kv_gather_block_table,
-            ),
-        )
-
-
-class AscendSFADCPImpl:
-    def __init__(
-        self,
-        dcp_group: ProcessGroup | None,
-        *,
-        scale: float,
-        index_topk: int,
-        layout: KVShardLayout,
-    ) -> None:
-        self.dcp_group = dcp_group
-        self.layout = layout
-        self.dcp_size = layout.dcp_size
-        self.scale = float(scale)
-        self._dcp_index_topk = index_topk
-
-    def _record_dcp_kv_gather_context(
-        self,
-        kv_cache: tuple[torch.Tensor, torch.Tensor | None] | tuple[torch.Tensor],
-        attn_metadata: AscendSFADCPMetadata,
-    ) -> None:
-        if attn_metadata.num_prefills <= 0:
-            return
-
-        valid_block_ids = attn_metadata.dcp_context.kv_gather_block_ids
-        block_table = attn_metadata.dcp_context.kv_gather_block_table
-        assert valid_block_ids is not None and block_table is not None
-        kv_nope = kv_cache[0]
-        kv = torch.index_select(kv_nope, 0, valid_block_ids)
-        key_rope = kv_cache[1] if len(kv_cache) >= 2 else None
-        if not has_rope_dim(key_rope):
-            attn_metadata.dcp_context.gather_context = start_all_gather(kv, dim=0, group=self.dcp_group)
-            return
-        key_rope_blocks = torch.index_select(key_rope, 0, valid_block_ids)
-        if kv.shape[:-1] != key_rope_blocks.shape[:-1] or kv.dtype != key_rope_blocks.dtype:
-            raise RuntimeError(
-                "Cannot fuse DCP KV gather for KV/nope and KV/rope caches with "
-                f"shapes {tuple(kv.shape)} / {tuple(key_rope_blocks.shape)} "
-                f"and dtypes {kv.dtype} / {key_rope_blocks.dtype}."
-            )
-        attn_metadata.dcp_context.gather_context = start_all_gather(
-            torch.cat([kv, key_rope_blocks], dim=-1), dim=0, group=self.dcp_group
-        )
+    def start_gather(
+        self, latent: torch.Tensor, rope: torch.Tensor | None, block_ids: torch.Tensor | None = None
+    ) -> AllGatherContext:
+        if block_ids is not None:
+            latent = latent.index_select(0, block_ids)
+        if has_rope_dim(rope):
+            if block_ids is not None:
+                rope = rope.index_select(0, block_ids)
+            if latent.shape[:-1] != rope.shape[:-1] or latent.dtype != rope.dtype:
+                raise RuntimeError("DCP gather requires matching latent and RoPE shapes and dtypes")
+            latent = torch.cat((latent, rope), dim=-1)
+        return start_all_gather(latent, dim=1 if block_ids is None else 0, group=self.dcp_group)
 
     def _remap_sparse_indices(self, topk_indices: torch.Tensor) -> torch.Tensor:
-        index_topk = int(self._dcp_index_topk)
-        last_dim = int(topk_indices.shape[-1])
-        prefix = topk_indices[..., :index_topk] if last_dim > index_topk else topk_indices
-        prefix = prefix.contiguous()
-        if not _can_use_fused_remap(
-            prefix,
-            index_topk=index_topk,
-            physical_block_size=int(self.layout.physical_block_size),
-            dcp_size=int(self.layout.dcp_size),
+        layout = self.layout
+        index_topk = self._dcp_index_topk
+        last_dim = topk_indices.size(-1)
+        if not (
+            self._fused_remap
+            and topk_indices.device.type == "npu"
+            and topk_indices.dtype == torch.int32
+            and 0 < topk_indices.numel() <= SFA_DCP_REMAP_MAX_TOKENS * last_dim
+            and has_sfa_dcp_remap_out()
         ):
-            return remap_sparse_indices(
-                topk_indices,
-                self.layout,
-                index_topk=index_topk,
-            )
+            return layout.pack_owned_slots(topk_indices)
 
-        prefix_out = torch.empty_like(prefix)
-        num_tokens = int(prefix.numel() // index_topk)
-        scratch_n = num_tokens * index_topk
-        idx_scratch = torch.empty(scratch_n, dtype=torch.int32, device=topk_indices.device)
+        prefix = topk_indices[..., :index_topk].contiguous() if last_dim > index_topk else topk_indices.contiguous()
         fused = sfa_dcp_remap_out(
             prefix,
-            int(self.layout.physical_block_size),
-            int(self.layout.dcp_size),
-            int(self.layout.dcp_rank),
-            prefix_out,
-            idx_scratch,
+            layout.physical_block_size,
+            layout.dcp_size,
+            layout.dcp_rank,
+            torch.empty_like(prefix),
+            prefix.new_empty((prefix.numel(),)),
         )
         if last_dim == index_topk:
             return fused
@@ -276,132 +161,50 @@ class AscendSFADCPImpl:
         )
         return out
 
-    def _start_dcp_query_gather(
+    def execute(
         self,
         ql_nope: torch.Tensor,
         q_pe: torch.Tensor | None,
-    ) -> AllGatherContext:
-        if not has_rope_dim(q_pe):
-            return start_all_gather(ql_nope, dim=1, group=self.dcp_group)
-        if ql_nope.shape[:-1] != q_pe.shape[:-1] or ql_nope.dtype != q_pe.dtype:
-            raise RuntimeError(
-                "Cannot fuse DCP query gather for ql_nope/q_pe with "
-                f"shapes {tuple(ql_nope.shape)} / {tuple(q_pe.shape)} "
-                f"and dtypes {ql_nope.dtype} / {q_pe.dtype}."
-            )
-
-        fused_q = torch.cat([ql_nope, q_pe], dim=-1)
-        return start_all_gather(fused_q, dim=1, group=self.dcp_group)
-
-    def _record_query_gather_context(
-        self,
-        ql_nope: torch.Tensor,
-        q_pe: torch.Tensor | None,
-        attn_metadata: AscendSFADCPMetadata,
-    ) -> None:
-        if attn_metadata.num_prefills > 0:
-            return
-        attn_metadata.dcp_context.gather_context = self._start_dcp_query_gather(ql_nope, q_pe)
-
-    def _npu_sparse_flash_attention(
-        self,
-        ql_nope: torch.Tensor,
-        q_pe: torch.Tensor | None,
-        kv_cache: tuple[torch.Tensor, torch.Tensor | None] | tuple[torch.Tensor],
+        kv_cache: tuple[torch.Tensor, torch.Tensor | None],
         topk_indices: torch.Tensor,
-        actual_seq_lengths_query: torch.Tensor,
-        actual_seq_lengths_key: torch.Tensor,
         block_table: torch.Tensor,
-        *,
-        sparse_mode: int,
-        return_lse: bool,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        kv = kv_cache[0]
-        key_rope = kv_cache[1] if len(kv_cache) > 1 else None
-        attention_out, softmax_max, softmax_sum = sparse_flash_attention_lse(
-            query=ql_nope,
-            key=kv,
-            value=kv,
-            sparse_indices=topk_indices,
-            block_table=block_table,
-            actual_seq_lengths_query=actual_seq_lengths_query,
-            actual_seq_lengths_kv=actual_seq_lengths_key,
-            query_rope=q_pe if has_rope_dim(q_pe) else None,
-            key_rope=key_rope if has_rope_dim(key_rope) else None,
-            scale_value=self.scale,
-            sparse_block_size=1,
-            layout_query="TND",
-            layout_kv="PA_BSND",
-            sparse_mode=sparse_mode,
-            attention_mode=2,
-            return_softmax_lse=return_lse,
-        )
-        if return_lse:
-            return attention_out, softmax_max, softmax_sum
-        return attention_out
-
-    def _execute_sparse_flash_attention_process(
-        self,
-        ql_nope: torch.Tensor,
-        q_pe: torch.Tensor | None,
-        kv_cache: tuple[torch.Tensor, torch.Tensor | None] | tuple[torch.Tensor],
-        topk_indices: torch.Tensor,
-        attn_metadata: AscendSFADCPMetadata,
-        actual_seq_lengths_query: torch.Tensor,
-        actual_seq_lengths_key: torch.Tensor,
-        *,
-        block_table: torch.Tensor | None = None,
+        q_cu_seq_lens: torch.Tensor,
+        kv_seq_lens: torch.Tensor,
+        kv_gather: AllGatherContext | None = None,
     ) -> torch.Tensor:
-        dcp_context = attn_metadata.dcp_context
-        is_prefill = attn_metadata.num_prefills > 0
-        gather_context = dcp_context.gather_context
-        dcp_context.gather_context = None
-        assert gather_context is not None
-        if is_prefill:
-            gathered = finish_all_gather(gather_context)
-            key_rope = kv_cache[1] if len(kv_cache) > 1 else None
-            gathered_kv_cache = (
-                torch.split(gathered, (kv_cache[0].shape[-1], key_rope.shape[-1]), dim=-1)
+        key, key_rope = kv_cache
+        if kv_gather is None:
+            query_gather = self.start_gather(ql_nope, q_pe)
+            topk_indices = self._remap_sparse_indices(topk_indices)
+            gathered = finish_all_gather(query_gather)
+            ql_nope, q_pe = (
+                torch.split(gathered, [ql_nope.size(-1), q_pe.size(-1)], dim=-1)
+                if has_rope_dim(q_pe)
+                else (gathered, None)
+            )
+        else:
+            gathered = finish_all_gather(kv_gather)
+            if ql_nope.size(0) == 0:
+                return torch.zeros_like(ql_nope)
+            key, key_rope = (
+                torch.split(gathered, [key.size(-1), key_rope.size(-1)], dim=-1)
                 if has_rope_dim(key_rope)
                 else (gathered, None)
             )
-            if block_table is None:
-                block_table = dcp_context.kv_gather_block_table
-            assert block_table is not None
-            # Empty CP shards still finish the collective before skipping SFA.
-            if ql_nope.shape[0] == 0:
-                return torch.zeros_like(ql_nope)
-            return self._npu_sparse_flash_attention(
-                ql_nope,
-                q_pe,
-                gathered_kv_cache,
-                topk_indices,
-                actual_seq_lengths_query,
-                actual_seq_lengths_key,
-                block_table,
-                sparse_mode=3,
-                return_lse=False,
-            )
-
-        topk_indices = self._remap_sparse_indices(topk_indices)
-        gathered = finish_all_gather(gather_context)
-        ql_nope, q_pe = (
-            torch.split(gathered, (ql_nope.shape[-1], q_pe.shape[-1]), dim=-1)
-            if has_rope_dim(q_pe)
-            else (gathered, None)
-        )
-        sfa_output, softmax_max, softmax_sum = self._npu_sparse_flash_attention(
+        sfa_output, softmax_lse = sparse_flash_attention(
             ql_nope,
-            q_pe,
-            kv_cache,
+            key,
             topk_indices,
-            actual_seq_lengths_query,
-            dcp_context.seq_lens,
-            dcp_context.block_table,
-            sparse_mode=0,
-            return_lse=True,
+            block_table,
+            q_cu_seq_lens,
+            kv_seq_lens,
+            q_pe if has_rope_dim(q_pe) else None,
+            key_rope if has_rope_dim(key_rope) else None,
+            self.scale,
+            return_softmax_lse=kv_gather is None,
         )
-        softmax_lse = softmax_max + torch.log(softmax_sum)
+        if kv_gather is not None:
+            return sfa_output
         from xllm.python.kernels_npu.triton.dcp_packed_a2a import (
             fused_dcp_lse_combine,
             pack_dcp_output_lse,
@@ -409,8 +212,8 @@ class AscendSFADCPImpl:
         )
 
         num_tokens, num_heads, head_dim = (int(x) for x in sfa_output.shape)
-        softmax_lse = normalize_attention_lse(softmax_lse, num_tokens, num_heads)
-        dcp_size = int(self.dcp_size)
+        softmax_lse = normalize_attention_lse(cast("torch.Tensor", softmax_lse), num_tokens, num_heads)
+        dcp_size = self.layout.dcp_size
         send_shape = packed_send_shape(num_tokens, num_heads, head_dim, dcp_size, scatter_dim=1, dtype=sfa_output.dtype)
         send = torch.empty(send_shape, dtype=sfa_output.dtype, device=sfa_output.device)
         recv = torch.empty(send_shape, dtype=sfa_output.dtype, device=sfa_output.device)

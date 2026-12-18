@@ -15,6 +15,7 @@
 import os
 from itertools import accumulate
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -33,24 +34,7 @@ def _indexer(device: torch.device) -> glm5_next.Glm5NextIndexer:
         index_topk=8,
         index_kpool_compress=True,
     )
-    return glm5_next.Glm5NextIndexer(config, 1, device).to(device=device, dtype=torch.bfloat16)
-
-
-@pytest.mark.parametrize(
-    ("query_lens", "rate", "expected"),
-    [
-        ([], 4, None),
-        ([1, 1], 4, 1),
-        ([4, 4], 4, 4),
-        ([8, 8], 4, 8),
-        ([9, 9], 4, 9),
-        ([4, 8], 4, None),
-        ([0], 4, None),
-        ([1], 0, None),
-    ],
-)
-def test_compact_kpool_query_width_spans_multiple_pools(query_lens: list[int], rate: int, expected: int | None) -> None:
-    assert glm5_next._compact_kpool_triton_query_len(query_lens, rate) == expected
+    return glm5_next.Glm5NextIndexer(config, device).to(device=device, dtype=torch.bfloat16)
 
 
 @pytest.mark.parametrize("num_tokens", [1, 4, 17])
@@ -119,23 +103,21 @@ def test_indexer_paged_selection_reuses_merged_weights_for_varlen_queries(
         valid[sequence, :length] = True
         padded_positions[sequence, :length] = torch.arange(offset, offset + length)
         offset += length
+    context = Mock(
+        index_cache=history.unsqueeze(2),
+        block_table=torch.arange(3, dtype=torch.int32)[:, None],
+        index_history_limit=8,
+        kv_seq_lens=torch.tensor([8, 8, 8]),
+        q_cu_seq_lens=torch.tensor(list(accumulate(query_lengths, initial=0))),
+    )
     expected = indexer.select_topk(
         padded_query,
-        padded_hidden,
+        indexer.weights_proj(padded_hidden),
         valid,
-        8,
-        8,
-        packed_states=history,
-        query_positions=padded_positions,
+        padded_positions,
+        context,
+        history,
     )[valid]
-    context = SimpleNamespace(
-        index_cache=None,
-        slot_mapping=None,
-        block_table=torch.zeros(3, 1, dtype=torch.int32),
-        actual_seq_kv=torch.tensor([8, 8, 8]),
-        kpool_tail=None,
-    )
-    backend = SimpleNamespace(gather_index_history=lambda *_args: history)
     metadata = SimpleNamespace(q_cu_seq_lens_host_values=list(accumulate(query_lengths, initial=0)))
     context_stub = SimpleNamespace(metadata=metadata, layer_shared_cache={})
     monkeypatch.setattr(glm5_next, "get_forward_context", lambda: context_stub)
@@ -152,8 +134,6 @@ def test_indexer_paged_selection_reuses_merged_weights_for_varlen_queries(
         torch.arange(sum(query_lengths)),
         torch.ones(hidden.shape[:2], dtype=torch.bool),
         context,
-        None,
-        backend,
     )
     torch.testing.assert_close(actual[:, 0], expected.to(torch.int32), rtol=0, atol=0)
 
@@ -168,75 +148,6 @@ def test_indexer_mixed_projection_dtypes_keep_independent_calls() -> None:
     indexer.process_weights_after_loading()
     assert indexer._wk_weights_weight is None
     torch.testing.assert_close(indexer._project_key_weights(hidden), expected, rtol=0, atol=0)
-
-
-@torch.inference_mode()
-def test_pool_selection_length_input_matches_dense_fallback() -> None:
-    torch.manual_seed(42)
-    device = torch.device("cpu")
-    indexer = _indexer(device)
-    lengths = torch.tensor([3, 8, 17], dtype=torch.int32)
-    key_valid = torch.arange(32)[None] < lengths[:, None]
-    cache = torch.randn(8, 4, 1, 128, dtype=torch.bfloat16)
-    tables = torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=torch.int32)
-    hidden = torch.randn(3, 1, 16, dtype=torch.bfloat16)
-    mask = torch.ones(3, 1, dtype=torch.bool)
-    expected = indexer.select_topk(
-        hidden, hidden, mask, 32, 32, key_valid=key_valid, pool_cache=cache, pool_block_table=tables
-    )
-    actual = indexer.select_topk(
-        hidden, hidden, mask, 32, 32, kv_seq_lens=lengths, pool_cache=cache, pool_block_table=tables
-    )
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-    prefill_indexer = SimpleNamespace(
-        wq_b=torch.nn.Linear(2, 2, bias=False),
-        weights_proj=torch.nn.Linear(2, 1, bias=False),
-        n_heads=1,
-        head_dim=2,
-        index_kpool=4,
-        index_kpool_compress=True,
-        index_kpool_always_select_tail=True,
-        topk=4,
-        softmax_scale=1.0,
-    )
-    pool_data = (
-        torch.zeros(2, 1, 2),
-        torch.tensor([[[0, 1, 2, 3]], [[0, 1, 2, 3]]], dtype=torch.int64),
-        torch.ones(2, 1, dtype=torch.bool),
-    )
-    selected = glm5_next.Glm5NextIndexer.select_topk(
-        prefill_indexer,
-        q_resid=torch.zeros(2, 4, 2),
-        hidden_states=torch.zeros(2, 4, 2),
-        attention_mask=torch.tensor([[True, True, True, True], [True, True, False, False]]),
-        kv_len=4,
-        current_length=4,
-        pool_data=pool_data,
-        key_valid=torch.ones(2, 4, dtype=torch.bool),
-        query_positions=torch.tensor([[0, 1, 2, 3], [0, 1, -1, -1]], dtype=torch.int64),
-        append_unscored_tail=True,
-    )
-    torch.testing.assert_close(
-        selected,
-        torch.tensor(
-            [
-                [
-                    [0, -1, -1, -1, -1, -1, -1],
-                    [0, 1, -1, -1, -1, -1, -1],
-                    [0, 1, 2, -1, -1, -1, -1],
-                    [0, 1, 2, 3, -1, -1, -1],
-                ],
-                [
-                    [0, -1, -1, -1, -1, -1, -1],
-                    [0, 1, -1, -1, -1, -1, -1],
-                    [-1, -1, -1, -1, -1, -1, -1],
-                    [-1, -1, -1, -1, -1, -1, -1],
-                ],
-            ],
-            dtype=torch.int64,
-        ),
-    )
 
 
 @pytest.mark.skipif(not os.getenv("XLLM_KDA_TEST_NPU_DEVICE"), reason="NPU device not configured")
@@ -282,7 +193,6 @@ def test_fused_pool_selection_does_not_materialize_history_mask(
                 tail,
                 kwargs["actual_seq_k"],
                 kwargs["block_table"].shape,
-                kwargs["mask_mode"],
             )
         )
         return output, None
@@ -291,14 +201,17 @@ def test_fused_pool_selection_does_not_materialize_history_mask(
     monkeypatch.setattr(glm5_next, "in_acl_graph", lambda: True)
     actual = indexer.select_topk(
         hidden,
-        hidden,
+        indexer.weights_proj(hidden),
         mask,
-        32768,
-        32768,
-        kv_seq_lens=lengths,
-        pool_cache=cache,
-        pool_block_table=tables,
-        query_positions=positions,
+        positions,
+        Mock(
+            kv_seq_lens=lengths,
+            index_cache=cache,
+            block_table=tables,
+            slot_mapping=positions,
+            index_history_limit=32768,
+        ),
+        None,
     )
     assert len(calls) == 1
     assert calls[0][0] == torch.Size([3, query_len, indexer.n_heads, indexer.head_dim])
@@ -307,7 +220,6 @@ def test_fused_pool_selection_does_not_materialize_history_mask(
     torch.testing.assert_close(calls[0][1].cpu(), expected_tail)
     torch.testing.assert_close(calls[0][2].cpu(), expected_pools)
     assert calls[0][3] == torch.Size([3, 2048])
-    assert calls[0][4] == 3
     if always_select_tail:
         for query_indices, visible_ends in zip(actual.cpu().tolist(), positions.cpu().tolist(), strict=True):
             for pool_token_ids, query_position in zip(query_indices, visible_ends, strict=True):
@@ -380,9 +292,8 @@ def test_compressed_kpool_completes_pool_across_forward_boundary() -> None:
         tail_read_ids=tail_ids,
         tail_write_ids=tail_ids,
         block_table=block_table,
-        query_lens=[3],
+        q_cu_seq_lens=[0, 3],
         ape=ape,
-        rate=4,
     )
     update_compressed_kpool(
         raw_k=torch.tensor([[7, 70]], dtype=torch.bfloat16),
@@ -394,9 +305,8 @@ def test_compressed_kpool_completes_pool_across_forward_boundary() -> None:
         tail_read_ids=tail_ids,
         tail_write_ids=torch.tensor([2], dtype=torch.int32),
         block_table=block_table,
-        query_lens=[1],
+        q_cu_seq_lens=[0, 1],
         ape=ape,
-        rate=4,
         graph_mode=True,
     )
 
@@ -423,9 +333,8 @@ def test_compressed_kpool_completes_pool_across_forward_boundary() -> None:
         restored_tail_ids,
         restored_tail_ids,
         block_table,
-        [1],
+        [0, 1],
         ape,
-        4,
     )
     update_compressed_kpool(
         torch.tensor([[11, 110], [13, 130], [15, 150]], dtype=torch.bfloat16),
@@ -437,9 +346,8 @@ def test_compressed_kpool_completes_pool_across_forward_boundary() -> None:
         restored_tail_ids,
         restored_tail_ids,
         block_table,
-        [3],
+        [0, 3],
         ape,
-        4,
     )
     torch.testing.assert_close(
         compressed_cache[0, 1, 0],
@@ -461,9 +369,8 @@ def test_compressed_kpool_completes_pool_across_forward_boundary() -> None:
         tail_read_ids=placeholder_tail_ids,
         tail_write_ids=placeholder_tail_ids,
         block_table=torch.tensor([[0]], dtype=torch.int32),
-        query_lens=[2],
+        q_cu_seq_lens=[0, 2],
         ape=torch.zeros(4, 2, dtype=torch.bfloat16),
-        rate=4,
     )
 
     torch.testing.assert_close(
@@ -487,7 +394,7 @@ def test_compact_kpool_triton_matches_torch_reference(query_len: int, position_o
     runtime = pytest.importorskip("torch_npu")
     pytest.importorskip("triton")
     from xllm.python.kernels_npu.triton.kpool_compress import (
-        update_compact_kpool,
+        update_compact_kpool_fast,
     )
 
     torch.manual_seed(42)
@@ -533,16 +440,15 @@ def test_compact_kpool_triton_matches_torch_reference(query_len: int, position_o
         device_tail_ids,
         device_tail_ids,
         device_block_table,
-        [query_len] * num_requests,
+        range(0, (num_requests + 1) * query_len, query_len),
         device_ape,
-        rate,
         graph_mode=True,
     )
     actual_cache = initial_cache.clone()
     actual_tail = initial_tail.clone()
 
     def _update() -> None:
-        update_compact_kpool(
+        update_compact_kpool_fast(
             device_raw_k,
             device_gate_scores,
             device_valid_rows,
@@ -551,9 +457,7 @@ def test_compact_kpool_triton_matches_torch_reference(query_len: int, position_o
             actual_tail,
             device_tail_ids,
             device_block_table,
-            query_len,
             device_ape,
-            rate,
         )
 
     for _ in range(3):
@@ -592,9 +496,8 @@ def test_compact_kpool_triton_matches_torch_reference(query_len: int, position_o
             device_tail_ids,
             device_tail_ids,
             device_block_table,
-            [query_len] * num_requests,
+            range(0, (num_requests + 1) * query_len, query_len),
             device_ape,
-            rate,
             graph_mode=True,
         )
         graph.replay()
