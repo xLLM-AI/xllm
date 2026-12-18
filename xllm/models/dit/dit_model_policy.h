@@ -23,6 +23,7 @@ namespace xllm {
 
 class Options;
 struct DiTRequestParams;
+class DiTModelContext;
 
 using DiTRequestValidator = const char* (*)(const DiTRequestParams&);
 
@@ -30,6 +31,22 @@ struct DiTRequestPolicy {
   DiTRequestValidator validator = nullptr;
   std::optional<int32_t> required_batch_size;
 };
+
+using DiTModelValidator = void (*)(const DiTModelContext&);
+
+struct DiTModelPolicy {
+  bool cache_dit = false;
+  bool online_quantization = false;
+  bool sparse_attention = false;
+  bool sp_communication_overlap = false;
+  bool dual_transformer = false;
+  bool minimax_h3 = false;
+  DiTModelValidator validate = nullptr;
+  DiTRequestValidator validate_request = nullptr;
+};
+
+// Null when no Python pipeline serves this model type.
+const DiTModelPolicy* find_dit_model_policy(const std::string& model_type);
 
 std::string resolve_dit_model_type(const std::string& checkpoint_model_type,
                                    const std::string& model_id);
