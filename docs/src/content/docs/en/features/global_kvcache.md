@@ -258,16 +258,39 @@ When using Host RDMA with Fabric Host KV on HugeTLB pages, set `RDMAV_HUGEPAGES_
 
 ### LMCache
 
-[Start a standalone LMCache service](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/kv_cache/transfer/lmcache/README.md#start-the-official-services) or use the HTTP endpoint of an existing one.
+Point all instances at the same HTTP `host:port` without `http://`.
 
 ```bash
 --enable_prefix_cache=true --host_blocks_factor=4 \
 --kv_store_config='{"backend":"lmcache","endpoint":"cache:8080"}'
 ```
 
-The HTTP endpoint exposes `/config`. Workers use gRPC for control, Mooncake Transfer Engine for data and the advertised shared L1 pool when local. Only the server needs access to disk. A full Host hit skips lookup. Otherwise `Lookup` prefetches the missing ranges into the server's L1 and `QueryPrefetchStatus` reports the usable length. xLLM reads the latest complete Linear checkpoint within that length. A shorter lookup result bounds reuse. A failed RPC, incomplete transfer or key mismatch after a hit prevents publication of all newly read pages.
+#### Start the LMCache service
 
-Consider a 32,800-token prompt with attention KV on Host through token 32,768 and the latest Host Linear checkpoint at 30,720. Host alone can restore 30,720 tokens, leaving 2,080 to compute. If LMCache has all Linear shards at 32,768, xLLM fetches only that checkpoint, reuses the resident attention pages and computes the last 32 tokens. If any required shard is missing at lookup, the restore point stays at 30,720.
+Use an Ascend image with LMCache and LMCache-Ascend v0.5.9 and Mooncake TE. Run both processes on the storage host. Set `CACHE_HOST` to its reachable IP and mount a writable direct-I/O volume at `/data`.
+
+```bash
+lmcache coordinator --host 127.0.0.1 --port 8090 --chunk-size 128 &
+
+MC_TE_PROTOCOL=tcp MC_FORCE_TCP=1 MC_TCP_BIND_ADDRESS="$CACHE_HOST" \
+lmcache server --host "$CACHE_HOST" --port 5555 --http-host "$CACHE_HOST" --http-port 8080 \
+  --coordinator-url http://127.0.0.1:8090 --coordinator-advertise-ip "$CACHE_HOST" \
+  --p2p-rpc-port 5556 --p2p-advertise-url "$CACHE_HOST:5557" --p2p-transfer-engine mooncake_te \
+  --transport grpc --grpc-server-mode sync --supported-transfer-mode engine_driven \
+  --chunk-size 128 --hash-algorithm blake3 --l1-size-gb 12 --no-l1-use-lazy --eviction-policy LRU \
+  --l2-adapter '{"type":"fs_native","base_path":"/data","use_odirect":true}'
+```
+
+- For local Workers, add `--shm-name global_kv`, share the IPC namespace and size `/dev/shm` for L1.
+- For Host RDMA, expose verbs devices on both sides. Replace the TCP settings with `MC_TE_PROTOCOL=rdma`, `MC_TE_DEVICE` and `MC_GID_INDEX`. Set `"protocol":"rdma"` in xLLM.
+
+#### Multiple volumes
+
+Multiple `fs_native` adapters replicate writes by default. To distribute objects, use one [NIXL POSIX](https://github.com/LMCache/LMCache/blob/v0.5.9/docs/source/mp/l2_storage/nixl_native.rst) adapter. Before writing, symlink the 256 directories `/data/index/00` through `ff` round-robin to subdirectories on the volumes. Preserve the mapping across restarts. Use this option in place of `fs_native`.
+
+```bash
+--l2-adapter '{"type":"nixl_native","backend":"POSIX","num_workers":8,"backend_params":{"file_path":"/data/index","use_direct_io":"true","shard_dirs":"true"}}'
+```
 
 ### Mooncake prerequisites
 

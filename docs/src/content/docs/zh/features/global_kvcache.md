@@ -258,18 +258,39 @@ sequenceDiagram
 
 ### LMCache
 
-按[启动示例](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/kv_cache/transfer/lmcache/README.md#start-the-official-services)部署独立的 LMCache 服务，或直接配置已有服务的 HTTP 端点。
+所有实例填同一个 HTTP 地址 `host:port`，省略 `http://`。
 
 ```bash
 --enable_prefix_cache=true --host_blocks_factor=4 \
 --kv_store_config='{"backend":"lmcache","endpoint":"cache:8080"}'
 ```
 
-xLLM 从 HTTP 入口的 `/config` 发现服务。Worker 通过 gRPC 发送控制消息，通过 Mooncake Transfer Engine 传输数据。同机且服务端提供共享 L1 时，Worker 直接映射该内存池。只有存储服务需要访问磁盘。
+#### 启动 LMCache 服务
 
-Host 满命中跳过远端查询。部分命中时，`Lookup` 把缺失区间预取到服务端 L1，`QueryPrefetchStatus` 给出可用长度。xLLM 在该范围内选取最后一个分片齐全的 Linear checkpoint。查询得到更短前缀时按可用长度恢复。RPC 失败、命中后读取不完整或键摘要校验失败时，本批新页全部不发布。
+昇腾镜像需包含 LMCache 和 LMCache-Ascend v0.5.9、Mooncake TE。在存储端分别启动两个进程，`CACHE_HOST` 填 Worker 可达的存储 IP，`/data` 挂载支持直接 I/O 的可写卷。
 
-以 32,800 个输入 token 为例。Host 已有前 32,768 个 token 的普通 KV，最近的 Linear checkpoint 在 30,720。单靠 Host 可恢复 30,720 个 token，还要计算 2,080 个。若 LMCache 保存了 32,768 处的全部 Linear 分片，xLLM 只取这一份 checkpoint，复用 Host 上的普通 KV，只计算最后 32 个 token。若查询时缺少任意必需分片，恢复点仍为 30,720。
+```bash
+lmcache coordinator --host 127.0.0.1 --port 8090 --chunk-size 128 &
+
+MC_TE_PROTOCOL=tcp MC_FORCE_TCP=1 MC_TCP_BIND_ADDRESS="$CACHE_HOST" \
+lmcache server --host "$CACHE_HOST" --port 5555 --http-host "$CACHE_HOST" --http-port 8080 \
+  --coordinator-url http://127.0.0.1:8090 --coordinator-advertise-ip "$CACHE_HOST" \
+  --p2p-rpc-port 5556 --p2p-advertise-url "$CACHE_HOST:5557" --p2p-transfer-engine mooncake_te \
+  --transport grpc --grpc-server-mode sync --supported-transfer-mode engine_driven \
+  --chunk-size 128 --hash-algorithm blake3 --l1-size-gb 12 --no-l1-use-lazy --eviction-policy LRU \
+  --l2-adapter '{"type":"fs_native","base_path":"/data","use_odirect":true}'
+```
+
+- 同机可加 `--shm-name global_kv`，与 Worker 共享 IPC 命名空间，`/dev/shm` 须容纳 L1。
+- 使用 Host RDMA 时，两端开放 verbs 设备，服务端将 TCP 环境变量换为 `MC_TE_PROTOCOL=rdma`、`MC_TE_DEVICE` 和 `MC_GID_INDEX`，xLLM 配置 `"protocol":"rdma"`。
+
+#### 多盘部署
+
+多个 `fs_native` 默认写副本。分盘用单个 [NIXL POSIX](https://github.com/LMCache/LMCache/blob/v0.5.9/docs/source/mp/l2_storage/nixl_native.rst) 适配器。首次写入前将 `/data/index/00` 至 `ff` 的 256 个目录用软链接轮流指向各卷的子目录，重启时保持映射。用下列参数替换 `fs_native`。
+
+```bash
+--l2-adapter '{"type":"nixl_native","backend":"POSIX","num_workers":8,"backend_params":{"file_path":"/data/index","use_direct_io":"true","shard_dirs":"true"}}'
+```
 
 ### Mooncake 前置条件
 
