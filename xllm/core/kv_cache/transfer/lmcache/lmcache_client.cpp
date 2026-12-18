@@ -313,7 +313,7 @@ bool Client::lock(const mp::P2pLookupAndLockRequest& request,
   timer.reset();
   mp::P2pQueryLookupResultsRequest poll;
   poll.set_task_id(job.task_id());
-  for (int polls = 1;; ++polls) {
+  for (int32_t polls = 1;; ++polls) {
     grpc::ClientContext query;
     configure(query);
     query.set_deadline(context.deadline());

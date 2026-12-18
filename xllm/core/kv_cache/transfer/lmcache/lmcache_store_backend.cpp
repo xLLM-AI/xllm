@@ -343,7 +343,7 @@ class Backend final : public KVStoreBackend {
     }
     const auto& addresses = result.addresses();
     mp::P2pUnlockObjectsRequest unlock;
-    for (int i = 0;
+    for (int32_t i = 0;
          i < std::min(request.keys_size(), addresses.addresses_size());
          ++i) {
       const auto& addr = addresses.addresses(i);
@@ -380,7 +380,8 @@ class Backend final : public KVStoreBackend {
     std::vector<std::span<uint8_t>> reserved;
     mp::P2pLookupAndLockRequest existing;
     std::vector<std::span<uint8_t>> skipped;
-    for (int i = 0; i < std::min(request.keys_size(), result.addresses_size());
+    for (int32_t i = 0;
+         i < std::min(request.keys_size(), result.addresses_size());
          ++i) {
       const auto& addr = result.addresses(i);
       if (addr.offset() < 0 || addr.size() <= 0) {
@@ -402,7 +403,7 @@ class Backend final : public KVStoreBackend {
         response.committed_size() != finish.keys_size()) {
       return;
     }
-    for (int i = 0; i < response.committed_size(); ++i) {
+    for (int32_t i = 0; i < response.committed_size(); ++i) {
       std::ranges::fill(reserved[i], response.committed(i));
     }
     if (existing.keys_size()) {
@@ -429,7 +430,7 @@ class Backend final : public KVStoreBackend {
     std::vector<Object> objects;
     mp::P2pUnlockObjectsRequest unlock;
     size_t bytes = 0;
-    for (int i = 0;
+    for (int32_t i = 0;
          i < std::min(request.keys_size(), addresses.addresses_size());
          ++i) {
       const auto& addr = addresses.addresses(i);
