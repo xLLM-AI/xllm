@@ -39,9 +39,10 @@ bool MMEmbedVLMWorkerImpl::init_model(ModelContext& context) {
   CHECK(model_ == nullptr) << "Model is already initialized.";
 
   context.set_encoder_embedding_mode(true);
-  model_ = create_vlm_model(context);
-  CHECK(model_ != nullptr) << "Failed to create model.";
-  model_executor_ = std::make_unique<Executor>(model_.get(), context, options_);
+  auto model = create_vlm_model(context);
+  CHECK(model != nullptr) << "Failed to create model.";
+  model_executor_ = std::make_unique<Executor>(model.get(), context, options_);
+  model_ = std::move(model);
 
   return true;
 }

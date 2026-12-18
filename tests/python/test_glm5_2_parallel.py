@@ -476,11 +476,10 @@ def test_glm_indexer_projection_overlap_matches_serial(
         context = ForwardContext(MagicMock(), device, MagicMock(), [], execution_state=execution_state)
         with forward_context(context):
             from xllm.python.layers import gather_half_rope_cos_sin
-            from xllm.python.models.deepseek_v32 import _expand_interleave_rope_cos_sin
 
             rope = gather_half_rope_cos_sin(cos_sin, positions)
             if interleave:
-                rope = _expand_interleave_rope_cos_sin(*rope)
+                rope = deepseek_v32.expand_interleave_rope_cos_sin(*rope)
             return indexer.select_qli(hidden, qr, ctx, rope, rope)
 
     expected = _run()

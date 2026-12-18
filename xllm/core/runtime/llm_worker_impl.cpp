@@ -80,7 +80,7 @@ bool LLMWorkerImpl::init_model(ModelContext& context) {
   }
 #endif
 
-  return init_decoder(context, create_llm_model);
+  return init_decoder(context, create_llm_model(context));
 }
 
 #if defined(USE_NPU)
