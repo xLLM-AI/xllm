@@ -43,8 +43,6 @@ class DiTSourceDecoder final {
   // alive until this decoder and its synchronous decode calls are finished.
   explicit DiTSourceDecoder(const BinaryPayload& request_payload);
 
-  bool add_source(const proto::MediaSource& source, Status& status);
-
   bool add_sources(
       const google::protobuf::RepeatedPtrField<proto::MediaSource>& sources,
       Status& status);
@@ -72,6 +70,7 @@ class DiTSourceDecoder final {
     Encoding encoding = Encoding::BASE64;
   };
 
+  bool add_source(const proto::MediaSource& source, Status& status);
   static ThreadPool& thread_pool();
 
   const BinaryPayload& request_payload_;

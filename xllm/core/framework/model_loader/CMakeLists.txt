@@ -20,11 +20,11 @@ cc_library(
   DEPS
     :util
     :common
+    :config
     :model
     :model_context
     :models
     :quantization
-    $<$<BOOL:${USE_NPU}>:npu_layers>
     :tokenizer
     torch
 )

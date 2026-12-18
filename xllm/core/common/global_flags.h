@@ -283,7 +283,6 @@ DECLARE_bool(enable_vmm_weights);
 DECLARE_bool(enable_rolling_load);
 
 DECLARE_int32(rolling_load_num_cached_layers);
-DECLARE_int32(rolling_load_num_rolling_slots);
 
 // --- qwen3 reranker config ---
 DECLARE_bool(enable_qwen3_reranker);

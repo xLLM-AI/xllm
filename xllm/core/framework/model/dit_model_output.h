@@ -30,7 +30,7 @@ class DiTForwardOutput final {
   bool to_proto(proto::DiTForwardOutput* proto_output) const;
   bool from_proto(const proto::DiTForwardOutput& proto_output);
 
-  // Generated tensors for image/audio models.
+  // Generated images or video frames.
   std::vector<torch::Tensor> tensors;
   // Optional generated audio tensors for video+audio models.
   std::vector<torch::Tensor> audio_tensors;

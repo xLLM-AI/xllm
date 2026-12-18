@@ -39,6 +39,7 @@ limitations under the License.
 #include "core/framework/speculative/embedding_cache.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
+#include "core/kv_cache/layout/kv_cache_layout_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/storage/static_kv_tensor_allocator.h"
 #include "core/kv_cache/transfer/hierarchy_kv_transfer.h"
@@ -128,6 +129,8 @@ KVCacheEstimateOptions make_kv_cache_estimate_options(
   estimate_options.dtype = context.get_tensor_options().dtype().toScalarType();
   estimate_options.kv_cache_dtype = options.kv_cache_dtype();
   estimate_options.indexer_cache_dtype = options.indexer_cache_dtype();
+  estimate_options.use_npu_nz_layout = use_npu_nz_kv_cache_layout(
+      model_args.model_type(), options.enable_prefix_cache());
   estimate_options.cache_size_in_bytes = cache_size_in_bytes;
   estimate_options.block_size = options.block_size();
   estimate_options.kv_split_size =
@@ -274,13 +277,16 @@ KVCacheShape DraftModelSpecWorkerImpl::draft_kv_cache_shape(
   draft_capacity.kv_split_size(draft_parallel_args.kv_split_size_effective())
       .enable_indexer_cache_quant(
           draft_impl_->options().indexer_cache_dtype() == "int8");
+  const ModelArgs& draft_model_args = draft_impl_->context_.get_model_args();
   return build_speculative_draft_kv_cache_shape(
       target_kv_cache_shape,
       draft_capacity,
-      draft_impl_->context_.get_model_args(),
+      draft_model_args,
       options_.block_size(),
       draft_world_size,
-      options_.kv_cache_dtype());
+      options_.kv_cache_dtype(),
+      use_npu_nz_kv_cache_layout(draft_model_args.model_type(),
+                                 draft_impl_->options().enable_prefix_cache()));
 }
 
 std::tuple<int64_t, int64_t>

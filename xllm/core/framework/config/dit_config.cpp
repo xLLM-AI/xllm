@@ -102,46 +102,41 @@ DEFINE_int64(dit_generation_image_area_max,
              "requests. If set to 0, there is no limit.");
 // --- dit vae tiling ---
 
-DEFINE_bool(
-    dit_enable_vae_tiling,
-    false,
-    "whether enable vae tiling, currently only support qwen-image-edit-plus");
+DEFINE_bool(dit_enable_vae_tiling,
+            false,
+            "Enable VAE tiling for Qwen Image Edit and Edit Plus.");
 
-DEFINE_int64(
-    dit_vae_image_size,
-    1048576,
-    "Qwen Image Edit Plus VAE image size used to calculate dimensions.");
+DEFINE_int64(dit_vae_image_size,
+             1048576,
+             "Target pixel area per VAE reference image for Qwen Image Edit "
+             "and Edit Plus.");
 
 DEFINE_bool(dit_sparse_attention_enabled,
             false,
-            "Enable block-wise sparse attention / RainFusion for WAN.");
+            "Enable MindIE-SD RainFusion for Python Wan2.1 I2V.");
 
 DEFINE_double(dit_sparse_attention_sparsity,
               0.5,
               "Sparse attention sparsity ratio in [0.0, 1.0). 0.0 = dense "
               "attention, 0.5 = drop 50 percent blocks.");
 
-DEFINE_int64(
-    dit_sparse_attention_pool_size,
-    128,
-    "Sparse attention pooling window size for block-wise mask generation.");
+DEFINE_int64(dit_sparse_attention_pool_size,
+             128,
+             "Wan2.1 RainFusion requires 128-token blocks.");
 
 DEFINE_int64(dit_sparse_attention_sparse_start_step,
              0,
              "Sparse attention step index to start sparse attention. "
              "Steps before this use dense attention.");
 
-DEFINE_string(
-    dit_sparse_attention_version,
-    "rain_fusion",
-    "Sparse attention version: 'rain_fusion' (frame-pairing + "
-    "aclnnRainFusionAttention) or 'sparse_attention' (block-decompose + "
-    "aclnnBlockSparseAttention).");
+DEFINE_string(dit_sparse_attention_version,
+              "rain_fusion",
+              "Wan2.1 MindIE-SD backend. 'rain_fusion' selects rf_v2 and "
+              "'sparse_attention' selects rf_v3.");
 
 DEFINE_int64(dit_sparse_attention_mask_refresh_steps,
              1,
-             "Sparse attention: recompute block sparse mask every N diffusion "
-             "steps. 1 = every step (default), higher = reuse mask longer.");
+             "Wan2.1 RainFusion recomputes the mask on every call. Must be 1.");
 
 DEFINE_int32(
     max_sequence_length,

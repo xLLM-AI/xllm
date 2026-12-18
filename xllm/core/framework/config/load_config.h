@@ -42,8 +42,7 @@ class LoadConfig final {
         "LOAD OPTIONS",
         {"enable_vmm_weights",
          "enable_rolling_load",
-         "rolling_load_num_cached_layers",
-         "rolling_load_num_rolling_slots"}};
+         "rolling_load_num_cached_layers"}};
     return kOptionCategory;
   }
 
@@ -52,8 +51,6 @@ class LoadConfig final {
   PROPERTY(bool, enable_rolling_load) = false;
 
   PROPERTY(int32_t, rolling_load_num_cached_layers) = 2;
-
-  PROPERTY(int32_t, rolling_load_num_rolling_slots) = -1;
 };
 
 }  // namespace xllm

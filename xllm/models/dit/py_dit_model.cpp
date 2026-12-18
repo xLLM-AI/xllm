@@ -81,9 +81,6 @@ py::dict build_generation_params(const DiTGenerationParams& params) {
   result["seed_is_set"] = params.seed_is_set;
   result["max_sequence_length"] = params.max_sequence_length;
   result["strength"] = params.strength;
-  result["audio_duration_frames"] = params.audio_duration_frames;
-  result["audio_steps"] = params.audio_steps;
-  result["audio_guidance_method"] = params.audio_guidance_method;
   result["audio_sampling_rate"] = params.audio_sampling_rate;
   result["num_frames"] = params.num_frames;
   result["video_fps"] = params.video_fps;
@@ -114,6 +111,10 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
   const DiTModelPolicy& policy = *find_dit_model_policy(context.model_type());
   const bool minimax_h3 = policy.minimax_h3;
   py::kwargs pipeline_args;
+  if (policy.image_vae_options) {
+    pipeline_args["vae_image_size"] = config.dit_vae_image_size();
+    pipeline_args["vae_tiling"] = config.dit_enable_vae_tiling();
+  }
   if (policy.dual_transformer) {
     pipeline_args["dual_transformer"] = context.has_component("transformer_2");
   }
@@ -165,7 +166,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
     const ModelContext vae_context = context.get_model_context("vae");
     const auto& patch_size =
         context.get_model_args(ref2va ? "transformer_ref" : "transformer")
-            .wan_patch_size();
+            .video_patch_size();
     CHECK_EQ(patch_size.size(), 3);
     const int64_t spatial_ratio = dit::product_checked(
         vae_context.get_model_args().spatial_downsample_factors());
@@ -352,7 +353,6 @@ DiTForwardOutput PyDiTModel::forward(const DiTModelParams& params) {
   batch["prompts_2"] = py::cast(params.prompts_2);
   batch["negative_prompts"] = py::cast(params.negative_prompts);
   batch["negative_prompts_2"] = py::cast(params.negative_prompts_2);
-  batch["audio_prompt_text"] = params.audio_prompt_text;
   batch["generation_params"] =
       build_generation_params(params.generation_params);
 

@@ -18,8 +18,6 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
-#include <algorithm>
-
 namespace xllm::transforms {
 
 torch::Tensor resize(const torch::Tensor& image,
@@ -51,53 +49,6 @@ torch::Tensor resize(const torch::Tensor& image,
   auto resized =
       torch::nn::functional::interpolate(input, options).clamp(0, 255);
   return image.dim() == 3 ? resized.squeeze(0) : resized;
-}
-
-torch::Tensor center_crop(const torch::Tensor& image,
-                          const std::pair<int32_t, int32_t>& crop_size) {
-  if (image.dim() != 3) {
-    LOG(FATAL)
-        << "Input image must be a 3-dimensional tensor in (C, H, W) format.";
-  }
-
-  int32_t crop_height = crop_size.first;
-  int32_t crop_width = crop_size.second;
-  int32_t orig_height = image.size(1);
-  int32_t orig_width = image.size(2);
-
-  int32_t top = (orig_height - crop_height) / 2;
-  int32_t bottom = top + crop_height;
-  int32_t left = (orig_width - crop_width) / 2;
-  int32_t right = left + crop_width;
-
-  if (top >= 0 && bottom <= orig_height && left >= 0 && right <= orig_width) {
-    return image.index({torch::indexing::Slice(),
-                        torch::indexing::Slice(top, bottom),
-                        torch::indexing::Slice(left, right)});
-  }
-
-  int32_t new_height = std::max(crop_height, orig_height);
-  int32_t new_width = std::max(crop_width, orig_width);
-  auto padded_image =
-      torch::zeros({image.size(0), new_height, new_width}, image.options());
-
-  int32_t top_pad = (new_height - orig_height + 1) / 2;
-  int32_t left_pad = (new_width - orig_width + 1) / 2;
-
-  padded_image.index_put_(
-      {torch::indexing::Slice(),
-       torch::indexing::Slice(top_pad, top_pad + orig_height),
-       torch::indexing::Slice(left_pad, left_pad + orig_width)},
-      image);
-
-  top = (new_height - crop_height) / 2;
-  bottom = top + crop_height;
-  left = (new_width - crop_width) / 2;
-  right = left + crop_width;
-
-  return padded_image.index({torch::indexing::Slice(),
-                             torch::indexing::Slice(top, bottom),
-                             torch::indexing::Slice(left, right)});
 }
 
 torch::Tensor rescale(const torch::Tensor& image, double scale) {

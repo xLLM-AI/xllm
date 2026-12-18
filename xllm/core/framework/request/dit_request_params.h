@@ -8,7 +8,6 @@
 #include <string>
 #include <vector>
 
-#include "audio_generation.pb.h"
 #include "core/util/binary_payload.h"
 #include "dit_request_output.h"
 #include "dit_request_state.h"
@@ -29,10 +28,6 @@ const char* minimax_h3_reference_reject_reason(size_t images,
 struct DiTRequestParams {
   DiTRequestParams() = default;
   DiTRequestParams(const proto::ImageGenerationRequest& request,
-                   const std::string& x_rid,
-                   const std::string& x_rtime,
-                   const BinaryPayload& request_payload = {});
-  DiTRequestParams(const proto::AudioGenerationRequest& request,
                    const std::string& x_rid,
                    const std::string& x_rtime,
                    const BinaryPayload& request_payload = {});
