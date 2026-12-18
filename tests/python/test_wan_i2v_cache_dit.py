@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 import torch
+from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanImageToVideoPipeline, WanTransformer3DModel
 
 from xllm.python.dit.models.transformers.wan_i2v import (
     WanI2VBlock,
@@ -26,7 +27,7 @@ from xllm.python.dit.models.transformers.wan_i2v import (
     _WanAttentionProcessor,
 )
 from xllm.python.dit.parallel import SequenceParallel
-from xllm.python.dit.pipelines.wan_i2v import WanI2VPipeline
+from xllm.python.dit.pipelines.wan_i2v import WanI2VPipeline, _DenoisingStage
 
 
 def _identity(tensor: torch.Tensor) -> torch.Tensor:
@@ -95,6 +96,7 @@ def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str) -
     device = torch.device(device_name)
     pipeline, model = _make_pipeline(device)
     dtype = model.dtype
+    stage = _DenoisingStage(model, slice(0, 6), 5.0 if do_cfg else 1.0)
     hidden = torch.randn(1, 36, 1, 4, 4, device=device, dtype=dtype)
     saved = hidden.clone()
     kwargs = dict(
@@ -103,7 +105,7 @@ def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str) -
         encoder_hidden_states=torch.randn(1, 512, 32, device=device, dtype=dtype),
         encoder_hidden_states_image=torch.randn(1, 257, 8, device=device, dtype=dtype),
         negative_encoder_hidden_states=torch.randn(1, 512, 32, device=device, dtype=dtype) if do_cfg else None,
-        guidance_scale=5.0 if do_cfg else 1.0,
+        guidance_scale=stage.guidance_scale,
         return_dict=False,
     )
     parameters: dict[str, Any] = dict(
@@ -138,7 +140,7 @@ def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str) -
             generation = dict(
                 enable_cache_dit=enabled, cache_dit_params=parameters | {"residual_diff_threshold": threshold}
             )
-            pipeline._begin_cache_request(generation, 6, do_cfg)
+            pipeline._begin_cache_request(generation, stage, do_cfg)
             checks = [stack.register_forward_pre_hook(check_cache_input) for stack in model.cache_stacks.values()]
             outputs = [model(**kwargs)[0] for _ in range(6)]
             for check in checks:
@@ -163,7 +165,7 @@ def test_wan_cache_lifecycle_and_cfg_isolation(do_cfg: bool, device_name: str) -
                     assert positive._context_manager is not negative._context_manager
                     assert positive.blocks[0].block is negative.blocks[0].block
             torch.testing.assert_close(hidden, saved, rtol=0, atol=0)
-        pipeline._begin_cache_request(dict(enable_cache_dit=False), 6, do_cfg)
+        pipeline._begin_cache_request(dict(enable_cache_dit=False), stage, do_cfg)
     handle.remove()
     assert self_attention_calls == 25
     assert cached_results[0][1] == cached_results[1][1]
@@ -216,7 +218,8 @@ def test_rainfusion_switch_on_cached_step_and_reset() -> None:
         enable_taylorseer=True,
         taylorseer_order=2,
     )
-    pipeline._begin_cache_request(dict(enable_cache_dit=True, cache_dit_params=parameters), 3, True)
+    stage = _DenoisingStage(model, slice(0, 3), 5.0)
+    pipeline._begin_cache_request(dict(enable_cache_dit=True, cache_dit_params=parameters), stage, True)
     # One shared first block, then either one or three blocks per CFG branch.
     for step_idx, expected in enumerate((0, 3, 7)):
         model(**inputs, step_idx=step_idx)
@@ -224,7 +227,7 @@ def test_rainfusion_switch_on_cached_step_and_reset() -> None:
         calls.clear()
     for runtime in pipeline._cache_runtimes.values():
         assert runtime.end_request()["cached_steps"] == [1]
-    pipeline._begin_cache_request(dict(enable_cache_dit=False), 2, True)
+    pipeline._begin_cache_request(dict(enable_cache_dit=False), _DenoisingStage(model, slice(0, 2), 5.0), True)
     model(**inputs, step_idx=0)
     assert not calls
     model(**inputs, step_idx=1)
@@ -238,3 +241,87 @@ def test_rainfusion_switch_on_cached_step_and_reset() -> None:
     inputs["hidden_states"] = torch.randn(1, 36, 8, 64, 32, device=device, dtype=model.dtype)
     model(**inputs, step_idx=1)
     assert calls == [(8, 32, 16)] * 7
+
+
+@pytest.mark.parametrize("cache", [False, True])
+def test_wan22_matches_diffusers_across_expert_switch(cache: bool) -> None:
+    if cache:
+        pytest.importorskip("cache_dit")
+    torch.manual_seed(31)
+    config = dict(
+        in_channels=36,
+        out_channels=16,
+        num_attention_heads=1,
+        attention_head_dim=128,
+        text_dim=32,
+        freq_dim=16,
+        ffn_dim=256,
+        num_layers=2,
+    )
+    scheduler = UniPCMultistepScheduler(use_flow_sigmas=True, flow_shift=3.0, prediction_type="flow_prediction")
+    scheduler.set_timesteps(5)
+    # The third timestep is exactly on the boundary and must use the first expert.
+    ratio = scheduler.timesteps[2].item() / scheduler.config.num_train_timesteps
+    reference = WanImageToVideoPipeline(
+        tokenizer=None,
+        text_encoder=None,
+        vae=AutoencoderKLWan(base_dim=4, num_res_blocks=1).eval(),
+        scheduler=scheduler,
+        transformer=WanTransformer3DModel(**config).eval(),
+        transformer_2=WanTransformer3DModel(**config).eval(),
+        boundary_ratio=ratio,
+    )
+    reference.set_progress_bar_config(disable=True)
+    image = torch.randint(256, (1, 3, 32, 32), dtype=torch.uint8)
+    prompt, negative = torch.randn(2, 1, 512, 32)
+    generation = dict(
+        height=32, width=32, num_frames=5, num_inference_steps=5, guidance_scale=3.5, guidance_scale_2=2.0
+    )
+    expected = reference(
+        image=image.float() / 255,
+        prompt_embeds=prompt,
+        negative_prompt_embeds=negative,
+        generator=torch.Generator().manual_seed(42),
+        output_type="pt",
+        **generation,
+    ).frames
+
+    pipeline = WanI2VPipeline(
+        "cpu", True, 0, 1, 0, 1, 0, 1, _identity, _identity, _identity, _exchange, _identity, dual_transformer=True
+    )
+    pipeline.set_cache_reduce_mean(_identity)
+    for name in ("transformer", "transformer_2"):
+        model = WanI2VTransformer(**config).eval()
+        model.load_state_dict(getattr(reference, name).state_dict())
+        model._sp = SequenceParallel(0, 1, _identity, _exchange)
+        model.blocks = torch.nn.ModuleList(
+            WanI2VBlock(block, _reference_modulation, _reference_gated_residual) for block in model.blocks
+        )
+        setattr(reference, name, model)
+    pipeline._pipeline = reference
+    pipeline._components["scheduler"] = scheduler
+    generation.update(seed=42, flow_shift=3.0, boundary_ratio=ratio, enable_cache_dit=cache)
+    if cache:
+        # A zero at the switch must not reuse a high-noise residual.
+        generation["cache_dit_params"] = dict(
+            Fn_compute_blocks=1,
+            Bn_compute_blocks=0,
+            max_warmup_steps=0,
+            residual_diff_threshold=0.2,
+            max_continuous_cached_steps=3,
+            enable_taylorseer=False,
+            taylorseer_order=1,
+            static_step_mask="11101",
+        )
+    videos, _ = pipeline.forward(
+        dict(
+            generation_params=generation,
+            tensor_sources=[("prompt_embed", prompt, {}), ("negative_prompt_embed", negative, {})],
+            media_sources=[("image", "image", image, {})],
+        )
+    )
+    torch.testing.assert_close(videos[0], (expected * 255).to(torch.uint8), rtol=0, atol=1)
+    if cache:
+        for expert in (reference.transformer, reference.transformer_2):
+            for branch in ("positive", "negative"):
+                assert expert.cache_stacks[branch].blocks[0].block is expert.blocks[0]

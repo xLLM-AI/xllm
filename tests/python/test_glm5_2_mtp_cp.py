@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -100,10 +100,7 @@ def _forward(
     hidden: torch.Tensor,
     topk: torch.Tensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    with (
-        forward_context(ForwardContext(None, torch.device("cpu"), None, [], cp_context=plan)),
-        patch.object(glm5_2_mtp, "record_layer_event"),
-    ):
+    with forward_context(ForwardContext(MagicMock(), torch.device("cpu"), MagicMock(), [], cp_context=plan)):
         output, auxiliary, indices = body(tokens, positions, hidden, topk)
     assert auxiliary is None
     assert indices is not None

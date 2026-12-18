@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <brpc/closure_guard.h>
 #include <bthread/condition_variable.h>
+#include <glog/logging.h>
 
 #include <algorithm>
 #include <chrono>
@@ -306,10 +307,13 @@ struct __attribute__((visibility("hidden"))) VideoJobs::Impl {
                          {"outputs", Json::array()},
                          {"error", nullptr}};
       } catch (const py::error_already_set& e) {
-        if (!e.matches(PyExc_ValueError) && !e.matches(PyExc_TypeError)) {
-          throw;
+        if (e.matches(PyExc_ValueError) || e.matches(PyExc_TypeError) ||
+            e.matches(PyExc_OverflowError) || e.matches(PyExc_RecursionError)) {
+          return error(ctrl, 400, "Invalid video request or incompatible task");
         }
-        return error(ctrl, 400, "Invalid video request or incompatible task");
+        LOG(ERROR) << "Video request parsing failed: "
+                   << Py_TYPE(e.value().ptr())->tp_name;
+        return error(ctrl, 500, "Failed to parse video request");
       } catch (const py::cast_error&) {
         return error(ctrl, 400, "Video parameter out of range");
       }

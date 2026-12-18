@@ -25,44 +25,29 @@ namespace xllm {
 namespace layer {
 
 DeepseekV2AttentionImpl::DeepseekV2AttentionImpl(const ModelContext& context,
-                                                 bool enable_indexer)
-    : DeepseekV2AttentionImpl(context.get_model_args(),
-                              context.get_quant_args(),
-                              context.get_parallel_args(),
-                              context.get_tensor_options(),
-                              context.get_optimization_config(),
-                              enable_indexer) {
-  cp_comm_stream_ =
-      context.stream_registry()->get(ExecutionStreamRole::COMMUNICATION);
-}
-
-DeepseekV2AttentionImpl::DeepseekV2AttentionImpl(
-    const ModelArgs& args,
-    const QuantArgs& quant_args,
-    const ParallelArgs& parallel_args,
-    const torch::TensorOptions& options,
-    const OptimizationConfig& optimization_config,
-    bool enable_indexer)
-    : q_lora_rank_(args.q_lora_rank()),
-      kv_lora_rank_(args.kv_lora_rank()),
-      qk_nope_head_dim_(args.qk_nope_head_dim()),
-      qk_rope_head_dim_(args.qk_rope_head_dim()),
-      enable_lighting_indexer_(args.index_n_heads() > 0),
-      index_topk_(args.index_topk()),
-      v_head_dim_(args.v_head_dim()),
-      eps_(args.rms_norm_eps()),
-      interleaved_(true) {
+                                                 bool enable_indexer) {
+  const auto& args = context.get_model_args();
+  const auto& quant_args = context.get_quant_args();
+  const auto& parallel_args = context.get_parallel_args();
+  const auto& options = context.get_tensor_options();
+  q_lora_rank_ = args.q_lora_rank();
+  kv_lora_rank_ = args.kv_lora_rank();
+  qk_nope_head_dim_ = args.qk_nope_head_dim();
+  qk_rope_head_dim_ = args.qk_rope_head_dim();
+  enable_lighting_indexer_ = args.index_n_heads() > 0;
+  index_topk_ = args.index_topk();
+  v_head_dim_ = args.v_head_dim();
+  eps_ = args.rms_norm_eps();
   has_indexer_ = enable_lighting_indexer_ && enable_indexer;
   use_kpool_indexer_ = has_indexer_ && args.index_kpool_compress();
   if (use_kpool_indexer_) {
     index_topk_ += args.index_kpool() - 1;
   }
   kv_split_size_ = parallel_args.kv_split_size_effective();
-  const KVCacheConfig& cache_config = KVCacheConfig::get_instance();
   kv_split_rank_ = parallel_args.kv_split_rank();
   tp_group_ = parallel_args.tp_group_;
   tp_rank_ = tp_group_->rank();
-  block_size_ = cache_config.block_size();
+  block_size_ = KVCacheConfig::get_instance().block_size();
   enable_mla_cache_sharding_ = kv_split_size_ > 1;
   if (enable_mla_cache_sharding_) {
     CHECK(parallel_args.dcp_group_ != nullptr)
@@ -178,34 +163,22 @@ DeepseekV2AttentionImpl::DeepseekV2AttentionImpl(
     } else {
       CHECK(indexer_rotary_emb_ != nullptr)
           << "Token-level DSA indexer requires qk_rope_head_dim > 0.";
-      indexer_ =
-          register_module("indexer",
-                          Indexer(hidden_size,
-                                  args.index_n_heads(),
-                                  args.index_head_dim(),
-                                  qk_rope_head_dim_,
-                                  args.index_topk(),
-                                  q_lora_rank_,
-                                  optimization_config.enable_fused_indexer_qk,
-                                  indexer_rotary_emb_,
-                                  quant_args,
-                                  parallel_args,
-                                  options));
+      indexer_ = register_module(/*name=*/"indexer",
+                                 Indexer(hidden_size,
+                                         args.index_n_heads(),
+                                         args.index_head_dim(),
+                                         qk_rope_head_dim_,
+                                         args.index_topk(),
+                                         q_lora_rank_,
+                                         indexer_rotary_emb_,
+                                         quant_args,
+                                         parallel_args,
+                                         options));
     }
   }
 
-  // GLM5-Next MLA is NoPE (qk_rope_head_dim == 0). The fused MLA kernels
-  // unconditionally consume RoPE caches, so keep the explicit NoPE path on the
-  // unfused projection/cache implementation.
-  use_fused_mla_qkv_ = optimization_config.enable_fused_mla_kernel &&
-                       qk_rope_head_dim_ > 0 &&
+  use_fused_mla_qkv_ = qk_rope_head_dim_ > 0 &&
                        quant_args.quant_method() == kQuantMethodSmoothquant;
-  if (has_indexer_ && !use_kpool_indexer_ &&
-      cache_config.indexer_cache_dtype() == "int8") {
-    CHECK(optimization_config.enable_fused_indexer_qk)
-        << "Indexer cache INT8 requires fused indexer Q/K.";
-  }
-
   attn_ = register_module("attn",
                           Attention(tp_heads_.attn,
                                     kv_lora_rank_ + qk_rope_head_dim_,
@@ -242,6 +215,8 @@ DeepseekV2AttentionImpl::DeepseekV2AttentionImpl(
                                               tp_group_,
                                               options,
                                               o_proj_linear_extra_args));
+  cp_comm_stream_ = context.stream_registry()->get(
+      /*role=*/ExecutionStreamRole::COMMUNICATION);
 }
 
 DeepseekV2AttentionImpl::QueryPrep DeepseekV2AttentionImpl::prep_query(

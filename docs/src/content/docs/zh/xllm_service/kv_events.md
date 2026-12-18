@@ -19,14 +19,10 @@ CAR 结合目录中的 Device/Host 连续前缀命中和实例负载选点，内
 ## 构建和回归
 
 仓库根目录的 vcpkg 清单为 service 构建声明 ZeroMQ 依赖。
-在已准备好项目依赖的开发环境执行：
+在准备好构建依赖的 `xllm-service/` 目录下运行回归测试。
 
 ```bash
-mkdir -p build
-cd build
-cmake .. -DBUILD_TESTING=ON
-make -j 8
-ctest --output-on-failure -R '^(KV(Index|EventDecoder|Directory|CacheQuery)|CacheAwareRouting)'
+python setup.py test -R '^(KV(Index|EventDecoder|Directory|CacheQuery)|CacheAwareRouting)'
 ```
 
 回归使用真实 TCP XPUB/ROUTER 模拟 xLLM 发布端，不需要模型、NPU 或 etcd。
@@ -52,7 +48,7 @@ PD 模式先订阅 P；当前引擎的 D 侧预留块尚不能直接视为可用
 引擎按现有方式开启 service routing 并注册到同一 etcd namespace；可以由脚本、
 Docker 或 K8s 启动。自动订阅与 service 是否负责拉起引擎相互独立。
 
-将下方「自动发现配置」中的 JSON 保存为 `/path/to/kv_events_discovery_config.json`，并在 `xllm_master_serving` 的启动命令中增加以下参数。
+将下方「自动发现配置」中的 JSON 保存为 `/path/to/kv_events_discovery_config.json`，并在 `xllm-service` 的启动命令中增加以下参数。
 
 ```bash
 --kv_events_config_file=/path/to/kv_events_discovery_config.json

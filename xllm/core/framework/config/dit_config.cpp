@@ -29,7 +29,7 @@ DEFINE_int32(max_requests_per_batch, 1, "Max number of request per batch.");
 
 DEFINE_bool(enable_cache_dit,
             false,
-            "Enable optional Cache-DiT for Python MiniMax-H3 and Wan2.1 eager "
+            "Enable optional Cache-DiT for Python MiniMax-H3 and Wan I2V eager "
             "execution.");
 DEFINE_string(cache_dit_config,
               "",

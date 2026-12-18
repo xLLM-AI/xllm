@@ -274,49 +274,25 @@ void AttentionImpl::decoder_forward(
   }
 
   int64_t head_size_v = enable_mla_ ? v_head_dim_ : head_size_;
-  const int64_t query_width =
-      query.size(/*dim=*/0) / attn_metadata.block_table.size(/*dim=*/0);
-  query = query.view({-1, query_width, num_heads_, head_size_});
-  output = output.view({-1, query_width, num_heads_, head_size_v});
+  query = query.view({-1, num_heads_, head_size_});
+  output = output.view({-1, num_heads_, head_size_v});
 
-  if (return_lse) {
-    output_lse = torch::empty({query.size(/*dim=*/0), num_heads_, query_width},
-                              query.options().dtype(torch::kFloat32));
-  }
-
-  // Set quantization parameters if KV cache is quantized
-  std::optional<torch::Tensor> v_cache_quant_scale;
-  int64_t kv_cache_quant_bit_size = -1;
-  if (decoder_k_cache_scale.has_value()) {
-    if (v_cache_scale.has_value()) {
-      v_cache_quant_scale = v_cache_scale;
-    }
-    kv_cache_quant_bit_size = 8;  // INT8 quantization
-  }
-
-  xllm::kernel::mlu::batch_decode(query,
-                                  decoder_k_cache,
-                                  output,
-                                  attn_metadata.block_table,
-                                  attn_metadata.kv_seq_lens,
-                                  v_cache,
-                                  output_lse,
-                                  /*q_quant_scale=*/std::nullopt,
-                                  decoder_k_cache_scale,
-                                  v_cache_quant_scale,
-                                  /*out_quant_scale=*/std::nullopt,
-                                  /*alibi_slope=*/std::nullopt,
-                                  /*mask=*/std::nullopt,
-                                  attn_metadata.compute_dtype,
-                                  attn_metadata.max_seq_len,
-                                  sliding_window_,
-                                  scale_,
-                                  return_lse,
-                                  kv_cache_quant_bit_size);
-  if (return_lse && query_width > 1) {
-    output_lse = output_lse->transpose(/*dim0=*/1, /*dim1=*/2)
-                     .reshape({-1, num_heads_, 1});
-  }
+  output_lse = kernel::mlu::batch_decode(query,
+                                         decoder_k_cache,
+                                         v_cache,
+                                         output,
+                                         attn_metadata.block_table,
+                                         attn_metadata.kv_seq_lens,
+                                         attn_metadata.max_seq_len,
+                                         sliding_window_,
+                                         scale_,
+                                         return_lse,
+                                         attn_metadata.compute_dtype,
+                                         attn_metadata.q_cu_seq_lens,
+                                         attn_metadata.q_cu_seq_lens_host_,
+                                         /*sink=*/std::nullopt,
+                                         decoder_k_cache_scale,
+                                         v_cache_scale);
 }
 
 }  // namespace layer

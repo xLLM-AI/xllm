@@ -86,8 +86,6 @@ class DiTGenerationParams final {
            seed == other.seed && seed_is_set == other.seed_is_set &&
            max_sequence_length == other.max_sequence_length &&
            strength == other.strength &&
-           enable_cfg_renorm == other.enable_cfg_renorm &&
-           cfg_renorm_min == other.cfg_renorm_min &&
            audio_duration_frames == other.audio_duration_frames &&
            audio_steps == other.audio_steps &&
            audio_guidance_method == other.audio_guidance_method &&
@@ -132,10 +130,6 @@ class DiTGenerationParams final {
   int32_t max_sequence_length = 512;
 
   float strength = 1.0;
-
-  bool enable_cfg_renorm = true;
-
-  float cfg_renorm_min = 0.0f;
 
   // Audio generation params (for LongCat-AudioDiT)
   // Target duration in latent frames (prompt + gen). 0 means use max_duration.

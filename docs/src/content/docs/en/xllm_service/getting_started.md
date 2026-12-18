@@ -3,7 +3,19 @@ title: "Build and run"
 ---
 <!-- Copyright 2026 The xLLM Authors. Licensed under the Apache License, Version 2.0. -->
 
-## Prepare dependencies
+## Install a prebuilt wheel
+
+On the Linux gateway host, use Python 3.10 or later and a wheel compatible with the CPU architecture, glibc and libstdc++. Use the same xLLM release as the engine. The gateway runs without the xLLM engine package, PyTorch or a device SDK.
+
+```bash
+python -m pip install /path/to/xllm_service-*.whl
+```
+
+Install the etcd server separately from the [official releases](https://github.com/etcd-io/etcd/releases), then skip to [Start etcd](#start-etcd). The gateway also needs a directory containing the model's tokenizer configuration.
+
+## Build from source
+
+### Prepare dependencies
 
 Build service in a Linux development environment with CMake 3.27 or later, a compiler supporting C++20, Rust/Cargo, Python with PyTorch, Git and the native build tools required by its dependencies. For Ascend engines, prepare the compatible xLLM/CANN environment using [Quick start](/en/getting_started/quick_start/). Install the etcd server separately using the [official releases](https://github.com/etcd-io/etcd/releases).
 
@@ -11,23 +23,25 @@ The development image includes the synchronous etcd C++ client under `/opt/xllm/
 
 For a user-local installation, set `ETCD_CPP_INSTALL_PREFIX` to a writable directory before running the script. Add that directory to `CMAKE_PREFIX_PATH` when configuring Service.
 
-## Build service
+### Build the standalone wheel
+
+Build from a full xLLM checkout with `setuptools>=77.0.3` and `wheel` installed. Set `MAX_JOBS` to change the default of eight parallel build jobs.
 
 ```bash
 git clone https://github.com/xLLM-AI/xllm.git
 cd xllm/xllm-service
-cmake -S . -B build
-cmake --build build --target xllm_master_serving --parallel 8
+python setup.py bdist_wheel
+python -m pip install dist/xllm_service-*.whl
 ```
+
+Alternatively, run `python setup.py install` from `xllm-service/` to build and install in one step.
 
 ## Run the service tests
 
-From `xllm-service/`, configure a Ninja build with tests enabled. The `tests/all` target builds the service's test binaries.
+From `xllm-service/`, run the following command to build and run the service unit tests. Use `-R` to filter test names by regular expression.
 
 ```bash
-cmake -S . -B build-tests -G Ninja -DBUILD_TESTING=ON
-cmake --build build-tests --target tests/all --parallel 8
-ctest --test-dir build-tests/tests --output-on-failure
+python setup.py test
 ```
 
 ## Start etcd
@@ -45,10 +59,10 @@ Run the following in a separate terminal. The loopback addresses below describe 
 
 ## Start service
 
-From the `xllm-service/` directory, start the combined HTTP/RPC entry point:
+The gateway hostname must resolve to a non-loopback IPv4 address reachable from the engine. After installing the wheel, run `xllm-service` to start both HTTP and RPC.
 
 ```bash
-./build/xllm_service/xllm_master_serving \
+xllm-service \
   --etcd_addr=127.0.0.1:2379 \
   --etcd_namespace=demo \
   --http_server_port=8888 \

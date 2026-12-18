@@ -19,10 +19,10 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <unordered_map>
 #include <vector>
 
+#include "core/framework/parallel_state/parallel_state.h"
 #include "core/framework/speculative/embedding_cache.h"
 #include "core/util/tensor_helper.h"
 #include "runtime/draft_model_spec_worker_impl.h"
@@ -67,31 +67,39 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
 
   void finalize_forward(ForwardOutput& output, ForwardInputs&& forward_inputs);
 
-  virtual void check_draft_input_embedding(const torch::Tensor& embedding,
-                                           std::string_view phase) const;
-
   virtual int64_t get_embedding_placeholder_size() const;
   KVCacheShape draft_kv_cache_shape(
       const KVCacheShape& target_kv_cache_shape) const override;
 
   std::optional<int64_t> decode_graph_block_table_capacity(
       const ForwardInput& input) const;
-  EmbeddingCache::Retention embedding_retention() const override;
   ForwardInput prepare_decode_inputs(
       const ForwardInput& input,
       std::optional<int64_t> graph_block_table_capacity);
-  void prepare_decode_graph_tasks_before_final_draft(const ForwardInput& input);
 
   ForwardInput prepare_draft_inputs(const ForwardInput& input,
                                     int32_t draft_idx);
 
+  void pad_idle_dp_token_counts(ParallelInput& parallel,
+                                int32_t query_width) const;
+
+  parallel_state::GatherAsyncCtx launch_draft_query_token_count_gather(
+      int32_t num_tokens);
+  void prepare_draft_extend_batch(
+      ForwardInput& input,
+      const std::vector<int32_t>& valid_tokens,
+      parallel_state::GatherAsyncCtx token_count_gather);
+
   ForwardInput prepare_draft_extend_inputs(
       const ForwardInput& base_input,
-      const std::vector<EmbeddingCache::DecodeState>& last_states,
-      bool advance_step = false);
+      const std::vector<EmbeddingCache::DecodeState>& last_states);
 
   torch::Tensor acquire_accepted_tokens_host_buffer(
       const torch::Tensor& accepted_tokens);
+  bool uses_target_mrope_positions(const torch::Tensor& positions) const;
+  bool uses_device_verifier_prefix(const ModelParams& params) const;
+  bool supports_device_extend() const;
+  bool can_prepare_draft_extend_on_device(const ForwardInput& input) const;
   bool device_target_context_ready_for_batch(const ForwardInput& input) const;
 
   std::vector<torch::Tensor> accepted_tokens_host_pool_;
@@ -117,9 +125,8 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   // reorder/retire transitions. A reused embedding slot must match request_id.
   std::unordered_map<int32_t, DraftPrefixContext> draft_prefix_contexts_;
 
-  bool supports_combined_first_draft_ = false;
+  int32_t draft_position_offset_ = 0;
   bool use_verified_draft_prefix_ = false;
-  bool full_target_replay_ = false;
 
   CachedDeviceIndices logits_indices_;
 
@@ -151,28 +158,22 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
     StreamEventPtr ready_event_;
   };
 
-  void prepare_draft_from_pending_target(ForwardInput& draft_input,
-                                         const ModelParams& input_params);
+  void prepare_draft_from_pending_target(ForwardInput& draft_input);
   ForwardInput prepare_draft_prefix(
       const ForwardInput& input,
       const std::vector<EmbeddingCache::DecodeState>& bootstrap_states);
 
   struct PendingDraftContext {
-    std::vector<int32_t> dp_global_token_nums;
-    std::vector<int32_t> raw_dp_global_token_nums;
     ForwardOutput output;
     ForwardInput prepared_input;
   };
 
-  bool can_prelaunch_next_first_draft(const ForwardInput& input) const;
-  void submit_pending_first_draft(const ParallelInput& target_parallel,
-                                  const ForwardInput& draft_input);
-  bool reuse_prelaunched_first_draft(const ForwardInput& input);
+  void drain_and_discard_first_draft();
 
   std::optional<ForwardOutput> run_validate(
       const ForwardInput& input,
       const std::vector<ForwardOutput>& draft_outputs,
-      ForwardInput&& target_decode_input,
+      ForwardInput& target_decode_input,
       ForwardInputs&& forward_inputs);
   void flush_pending_target_context();
 

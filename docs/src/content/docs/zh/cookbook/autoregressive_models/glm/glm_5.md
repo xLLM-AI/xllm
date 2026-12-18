@@ -333,12 +333,12 @@ msmodelslim quant \
 
 `xllm`支持PD分离部署，由 [xLLM Service](/zh/xllm_service/overview/) 路由请求。
 
-##### xLLM Service依赖
+##### 安装 xLLM Service
 
-从上面准备好的 xLLM 仓库根目录进入服务目录。
+按[网关安装指南](/zh/xllm_service/getting_started/)准备构建依赖，在 xLLM 仓库根目录运行以下命令。
 
 ```bash
-cd xllm-service
+(cd xllm-service && python setup.py install)
 ```
 
 ##### etcd安装
@@ -347,13 +347,6 @@ cd xllm-service
 
 ```bash
 mv /tmp/etcd-download-test/etcd /path/to/your/etcd
-```
-
-##### xLLM Service编译
-
-```bash
-cmake -S . -B build
-cmake --build build --target xllm_master_serving --parallel 8
 ```
 
 ### PD分离运行
@@ -373,13 +366,13 @@ cmake --build build --target xllm_master_serving --parallel 8
 启动xllm service:
 
 ```bash
-./build/xllm_service/xllm_master_serving --etcd_addr="127.0.0.1:12389" --http_server_port 28888 --rpc_server_port 28889 --tokenizer_path=/export/home/models/GLM-5-W8A8/
+xllm-service --etcd_addr="127.0.0.1:12389" --http_server_port 28888 --rpc_server_port 28889 --tokenizer_path=/export/home/models/GLM-5-W8A8/
 ```
 
 跨机配置时，启动xllm service:
 
 ```bash
-./build/xllm_service/xllm_master_serving --etcd_addr="11.87.191.82:3389" --http_server_port 38888 --rpc_server_port 38889 --tokenizer_path=/export/home/models/GLM-5-W8A8/
+xllm-service --etcd_addr="11.87.191.82:3389" --http_server_port 38888 --rpc_server_port 38889 --tokenizer_path=/export/home/models/GLM-5-W8A8/
 ```
 - 启动Prefill实例
 ```bash

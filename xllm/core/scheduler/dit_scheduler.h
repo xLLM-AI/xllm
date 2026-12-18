@@ -74,10 +74,6 @@ class DiTScheduler : public SchedulerBase {
 
   ~DiTScheduler() override = default;
 
-  // add a new request to scheduler.
-  bool add_request(std::shared_ptr<DiTRequest>& request) {
-    return add_requests({&request, 1});
-  }
   virtual bool add_requests(
       std::span<const std::shared_ptr<DiTRequest>> requests) = 0;
   virtual void cancel_queued() = 0;

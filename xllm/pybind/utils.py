@@ -60,9 +60,9 @@ def _infer_model_type(model_path: str) -> str:
     if not os.path.exists(config_path):
         raise ValueError("config.json or model_index.json is required for backend detection")
     data = _read_json(config_path)
-    model_type = data.get("model_type") or data.get("model_name")
+    model_type = data.get("model_type")
     if not model_type:
-        raise ValueError("config.json must contain model_type or model_name")
+        raise ValueError("config.json must contain model_type")
     return str(model_type)
 
 

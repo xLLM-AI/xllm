@@ -268,6 +268,7 @@ void DSAMetadataBuilderMlu::build_dsa_fields(
         CHECK_GE(raw_bt.size(/*dim=*/0), batch_size)
             << "SWA block table rows must cover the batch.";
         process_swa_group(raw_bt,
+                          params.attention.host.new_cache_slots,
                           group.block_size,
                           ctx_lens,
                           q_lens_vec,
@@ -385,6 +386,7 @@ void DSAMetadataBuilderMlu::process_token_group(
 
 void DSAMetadataBuilderMlu::process_swa_group(
     const torch::Tensor& raw_bt,
+    const std::vector<int32_t>& cache_slots,
     int32_t block_size,
     const std::vector<int32_t>& ctx_lens,
     const std::vector<int32_t>& q_lens,
@@ -408,8 +410,12 @@ void DSAMetadataBuilderMlu::process_swa_group(
     const int64_t ctx_len = static_cast<int64_t>(ctx_lens[seq]);
     const int64_t q_len = q_lens[seq];
     const int64_t q_start = ctx_len - q_len;
-    for (int64_t i = 0; i < q_len; ++i) {
-      out_slots_acc[write_idx++] = util::slot_for_position</*Ring=*/false>(
+    for (int64_t i = 0; i < q_len; ++i, ++write_idx) {
+      if (write_idx < std::ssize(cache_slots) &&
+          cache_slots[write_idx] == kPadSlotId) {
+        continue;
+      }
+      out_slots_acc[write_idx] = util::slot_for_position</*Ring=*/false>(
           raw_bt_acc[seq], q_start + i, block_size, current_cols);
     }
   }

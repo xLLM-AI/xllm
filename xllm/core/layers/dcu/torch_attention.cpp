@@ -64,12 +64,10 @@ std::pair<torch::Tensor, torch::Tensor> TorchAttentionImpl::expand_kv_for_mqa(
   return {key_expanded, value_expanded};
 }
 
-torch::Tensor TorchAttentionImpl::compute_attention(
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& value,
-    bool is_causal,
-    const std::optional<torch::Tensor>& attn_mask) {
+torch::Tensor TorchAttentionImpl::compute_attention(const torch::Tensor& query,
+                                                    const torch::Tensor& key,
+                                                    const torch::Tensor& value,
+                                                    bool is_causal) {
   const int64_t query_len = query.size(/*dim=*/0);
   const int64_t kv_len = key.size(/*dim=*/0);
   const bool needs_causal_bias = is_causal && query_len > 1;
@@ -78,18 +76,11 @@ torch::Tensor TorchAttentionImpl::compute_attention(
   }
 
   std::optional<torch::Tensor> mask;
-  if (attn_mask && attn_mask->defined()) {
-    mask = attn_mask->to(query.device(), /*dtype=*/torch::kBool)
-               .view({1, 1, 1, kv_len})
-               .expand({1, 1, query_len, kv_len});
-  }
-  if (needs_causal_bias && (mask || query_len != kv_len)) {
-    torch::Tensor causal_mask =
-        torch::ones({query_len, kv_len},
-                    query.options().dtype(/*dtype=*/torch::kBool))
-            .tril(kv_len - query_len)
-            .view({1, 1, query_len, kv_len});
-    mask = mask ? mask->logical_and(causal_mask) : std::move(causal_mask);
+  if (needs_causal_bias && query_len != kv_len) {
+    mask = torch::ones({query_len, kv_len},
+                       query.options().dtype(/*dtype=*/torch::kBool))
+               .tril(kv_len - query_len)
+               .view({1, 1, query_len, kv_len});
   }
 
   torch::Tensor query_4d =
@@ -198,16 +189,8 @@ TorchAttentionImpl::forward(const AttentionMetadata& attn_metadata,
             torch::Tensor q_seq = query.slice(0, q_start, q_end);
             torch::Tensor k_seq = key_expanded.slice(0, kv_start, kv_end);
             torch::Tensor v_seq = value_expanded.slice(0, kv_start, kv_end);
-            std::optional<torch::Tensor> attn_mask_seq = std::nullopt;
-            if (replay_metadata.attn_mask.defined()) {
-              CHECK_GE(replay_metadata.attn_mask.numel(), kv_end)
-                  << "attention mask is shorter than kv sequence";
-              attn_mask_seq =
-                  replay_metadata.attn_mask.slice(0, kv_start, kv_end);
-            }
-
             torch::Tensor attn_out = compute_attention(
-                q_seq, k_seq, v_seq, replay_metadata.is_causal, attn_mask_seq);
+                q_seq, k_seq, v_seq, replay_metadata.is_causal);
 
             output.slice(0, q_start, q_end).copy_(attn_out);
           }

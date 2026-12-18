@@ -107,6 +107,33 @@ TEST_F(HFModelLoaderBackendTest, LoadsIndexedDiffusionModelWithoutRootConfig) {
   EXPECT_EQ(loader.get_model_type(), "MiniMaxH3ModularPipeline");
 }
 
+TEST_F(HFModelLoaderBackendTest, LoadsImageSettingsFromTheDiTProcessor) {
+  std::ofstream(model_path_ / "model_index.json") << R"json({
+    "_class_name": "QwenImageEditPlusPipeline",
+    "text_encoder": ["transformers", "Qwen2_5_VLForConditionalGeneration"],
+    "processor": ["transformers", "Qwen2VLProcessor"]
+  })json";
+  const auto encoder = model_path_ / "text_encoder";
+  const auto processor = model_path_ / "processor";
+  std::filesystem::create_directory(encoder);
+  std::filesystem::create_directory(processor);
+  std::ofstream(encoder / "config.json")
+      << R"json({"model_type":"qwen2_5_vl"})json";
+  std::ofstream(encoder / "model.safetensors");
+  std::ofstream(encoder / "preprocessor_config.json")
+      << R"json({"min_pixels":512})json";
+  std::ofstream(processor / "tokenizer_config.json") << "{}";
+  std::ofstream(processor / "tokenizer.json") << "{}";
+  std::ofstream(processor / "preprocessor_config.json")
+      << R"json({"min_pixels":256})json";
+
+  DiTModelLoader loader(model_path_.string());
+  const auto args = loader.get_model_args();
+  EXPECT_EQ(args.at("processor").mm_image_min_pixels(), 256);
+  EXPECT_EQ(args.at("text_encoder").mm_image_min_pixels(),
+            ModelArgs().mm_image_min_pixels());
+}
+
 TEST_F(HFModelLoaderBackendTest, ReadsSpeculatorsCaptureLayerBoundaries) {
   const auto config_path = model_path_ / "config.json";
   std::ofstream(config_path)
@@ -287,6 +314,16 @@ TEST_F(HFModelLoaderBackendTest, VlmBackendKeepsTextOnlyCheckpointTextOnly) {
 }
 
 }  // namespace
+
+TEST(HFModelLoaderTest, DisplayNameDoesNotOverrideNestedModelType) {
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse_text(R"json({
+    "model_name": "draft-checkpoint",
+    "transformer_layer_config": {"model_type": "qwen3"}
+  })json"));
+
+  EXPECT_EQ(get_model_type(reader, "/tmp/draft-checkpoint"), "qwen3");
+}
 
 TEST(HFModelLoaderTest, Qwen35DenseBackendAwareModelTypeSelection) {
   JsonReader reader;
@@ -911,47 +948,6 @@ TEST_F(HFModelLoaderBackendTest, MiMoMtpModelArgsFromExportedConfig) {
   EXPECT_EQ(args.head_dim(), 128);
   EXPECT_EQ(args.stop_token_ids(),
             std::unordered_set<int32_t>({args.eos_token_id()}));
-}
-
-TEST(HFModelLoaderTest, Rwkv7ModelArgsFromConvertedConfig) {
-  auto loader = ModelRegistry::get_model_args_loader("rwkv7");
-  ASSERT_NE(loader, nullptr);
-
-  JsonReader reader;
-  ASSERT_TRUE(reader.parse_text(R"json(
-    {
-      "model_type": "rwkv7",
-      "torch_dtype": "float16",
-      "vocab_size": 65536,
-      "hidden_size": 768,
-      "num_hidden_layers": 12,
-      "head_size": 64,
-      "intermediate_size": 3072,
-      "num_attention_heads": 12,
-      "layer_norm_eps": 1e-5,
-      "max_position_embeddings": 4096,
-      "bos_token_id": 0,
-      "eos_token_id": 0
-    }
-  )json"));
-
-  ModelArgs args;
-  ASSERT_TRUE(loader(reader, &args));
-  EXPECT_EQ(args.model_type(), "rwkv7");
-  EXPECT_EQ(args.vocab_size(), 65536);
-  EXPECT_EQ(args.hidden_size(), 768);
-  EXPECT_EQ(args.n_layers(), 12);
-  EXPECT_EQ(args.head_dim(), 64);
-  EXPECT_EQ(args.intermediate_size(), 3072);
-  EXPECT_EQ(args.n_heads(), 12);
-  EXPECT_EQ(args.max_position_embeddings(), 4096);
-  EXPECT_FLOAT_EQ(args.layer_norm_eps(), 1e-5f);
-  EXPECT_EQ(args.linear_conv_kernel_dim(), 2);
-  EXPECT_EQ(args.full_attention_interval(), 13);
-  EXPECT_TRUE(has_linear_attention_layers(args));
-  ASSERT_EQ(args.layer_types().size(), 12U);
-  EXPECT_EQ(args.layer_types().front(), "rwkv7");
-  EXPECT_EQ(args.stop_token_ids(), std::unordered_set<int32_t>({0}));
 }
 #endif  // USE_CUDA
 

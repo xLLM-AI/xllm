@@ -3,7 +3,19 @@ title: "编译与运行"
 ---
 <!-- Copyright 2026 The xLLM Authors. Licensed under the Apache License, Version 2.0. -->
 
-## 准备依赖
+## 使用预编译 wheel
+
+在 Linux 网关节点上用 Python 3.10 或更新版本安装与 CPU 架构、glibc 和 libstdc++ 兼容的 wheel。建议使用与引擎相同的 xLLM 版本。网关无需安装 xLLM 引擎、PyTorch 或设备 SDK。
+
+```bash
+python -m pip install /path/to/xllm_service-*.whl
+```
+
+从[官方发行版](https://github.com/etcd-io/etcd/releases)单独安装 etcd 服务端，然后跳到[启动 etcd](#启动-etcd)。准备一个包含模型 tokenizer 配置的目录供网关使用。
+
+## 从源码构建
+
+### 准备依赖
 
 使用 Linux 开发环境，准备 CMake 3.27 或更新版本、支持 C++20 的编译器、Rust/Cargo、安装了 PyTorch 的 Python、Git 及依赖所需的原生构建工具。Ascend 引擎环境参考[快速开始](/zh/getting_started/quick_start/)准备兼容的 xLLM/CANN 环境。etcd 服务端需从[官方发行版](https://github.com/etcd-io/etcd/releases)单独安装。
 
@@ -11,23 +23,25 @@ title: "编译与运行"
 
 如需安装到用户目录，请在执行脚本前设置 `ETCD_CPP_INSTALL_PREFIX`，并在配置 Service 时将该目录加入 `CMAKE_PREFIX_PATH`。
 
-## 编译 service
+### 构建独立 wheel
+
+在已安装 `setuptools>=77.0.3` 和 `wheel` 的环境中，从完整的 xLLM 仓库构建。使用 `MAX_JOBS` 设置构建并发数，默认为 8。
 
 ```bash
 git clone https://github.com/xLLM-AI/xllm.git
 cd xllm/xllm-service
-cmake -S . -B build
-cmake --build build --target xllm_master_serving --parallel 8
+python setup.py bdist_wheel
+python -m pip install dist/xllm_service-*.whl
 ```
+
+也可以在 `xllm-service/` 下运行 `python setup.py install`，一步完成构建和安装。
 
 ## 运行 service 测试
 
-在 `xllm-service/` 下使用 Ninja 配置独立的测试构建目录。`tests/all` 目标构建 service 自身的测试程序。
+在 `xllm-service/` 下运行以下命令，编译并执行 service 单元测试。使用 `-R` 按测试名称的正则表达式筛选用例。
 
 ```bash
-cmake -S . -B build-tests -G Ninja -DBUILD_TESTING=ON
-cmake --build build-tests --target tests/all --parallel 8
-ctest --test-dir build-tests/tests --output-on-failure
+python setup.py test
 ```
 
 ## 启动 etcd
@@ -45,10 +59,10 @@ ctest --test-dir build-tests/tests --output-on-failure
 
 ## 启动 service
 
-在 `xllm-service/` 目录运行 HTTP/RPC 合一入口：
+确保网关主机名可解析到引擎能够访问的非回环 IPv4 地址。安装 wheel 后，使用 `xllm-service` 启动 HTTP 和 RPC 服务。
 
 ```bash
-./build/xllm_service/xllm_master_serving \
+xllm-service \
   --etcd_addr=127.0.0.1:2379 \
   --etcd_namespace=demo \
   --http_server_port=8888 \

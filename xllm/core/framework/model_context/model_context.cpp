@@ -23,7 +23,7 @@ limitations under the License.
 #include "core/framework/config/speculative_config.h"
 #include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
 #include "core/platform/model_stream_registry.h"
-#include "platform/platform.h"
+
 namespace xllm {
 
 ModelContext::ModelContext(const ParallelArgs& input_parallel_args,
@@ -55,50 +55,11 @@ ModelContext::ModelContext(const ParallelArgs& input_parallel_args,
     cache_history_ratios_ =
         deepseek_v4_history_ratios(std::span(ratios).first(count));
   }
-  derive_optimization_config();
 }
 
 int32_t ModelContext::num_decode_tokens_per_req() const {
   return SpeculativeConfig::num_decode_tokens_per_req(
       num_speculative_tokens_, speculative_algorithm_, is_draft_engine_);
-}
-
-ModelContext ModelContext::with_parallel_args(
-    const ParallelArgs& parallel_args) const {
-  ModelContext derived = *this;
-  derived.parallel_args_ = parallel_args;
-  return derived;
-}
-
-ModelContext ModelContext::with_quant_args(const QuantArgs& quant_args) const {
-  ModelContext derived = *this;
-  derived.quant_args_ = quant_args;
-  derived.derive_optimization_config();
-  return derived;
-}
-
-void ModelContext::derive_optimization_config() {
-  // default disable fused kernel
-  optimization_config_.enable_fused_mla_kernel = false;
-  optimization_config_.enable_fused_indexer_qk = false;
-  optimization_config_.enable_spec_token_broadcast = false;
-
-  // determine whether to enable fused kernel based on backend
-  if (Platform::is_npu()) {
-    // Unify speculative sampling results across TP ranks to guard against
-    // per-rank RNG divergence under enable_schedule_overlap.
-    optimization_config_.enable_spec_token_broadcast = true;
-  } else if (Platform::is_mlu()) {
-    // fused mla only support smoothquant mode
-    optimization_config_.enable_fused_mla_kernel =
-        quant_args_.quant_method() == kQuantMethodSmoothquant;
-    // The current implementation of fused indexer qk is missing the
-    //  weights and bias loading.
-    optimization_config_.enable_fused_indexer_qk = true;
-    // Unify speculative sampling results across TP ranks to guard against
-    // per-rank RNG divergence.
-    optimization_config_.enable_spec_token_broadcast = true;
-  }
 }
 
 }  // namespace xllm
