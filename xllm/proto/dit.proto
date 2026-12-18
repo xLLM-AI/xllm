@@ -38,16 +38,13 @@ message DiTForwardInput {
   // Primary input text description for image generation
   repeated string prompts = 2;
 
-  // Secondary prompt for additional details (e.g., color, lighting)
-  repeated string prompts_2 = 3;
+  reserved 3;
 
   // Negative prompt to exclude low-quality features
   repeated string negative_prompts = 4;
 
-  // Secondary negative prompt to exclude additional unwanted features
-  repeated string negative_prompts_2 = 5;
+  reserved 5 to 15;
 
-  reserved 6, 7, 8, 9, 10, 11, 12, 13, 14, 15;
   // generation params
   DiTGenerationParams generation_params = 16;
 

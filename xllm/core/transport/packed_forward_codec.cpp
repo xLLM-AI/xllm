@@ -93,7 +93,7 @@ PackedInputDomain packed_input_domain(const ForwardInput& input) {
                                     : PackedInputDomain::LLM;
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
-constexpr uint16_t kPackedInputSchemaVersion = 23;
+constexpr uint16_t kPackedInputSchemaVersion = 24;
 constexpr uint32_t kPackedInputHeaderBytes = 40;
 
 struct RawInputLayoutHeader final {
@@ -847,10 +847,7 @@ inline void write_dit_forward_input(RawInputSerializeContext& context,
   write_data(context.descriptor, input.model_params.batch_size);
 
   write_string_vector(context.descriptor, input.model_params.prompts);
-  write_string_vector(context.descriptor, input.model_params.prompts_2);
   write_string_vector(context.descriptor, input.model_params.negative_prompts);
-  write_string_vector(context.descriptor,
-                      input.model_params.negative_prompts_2);
 
   write_data(context.descriptor,
              static_cast<uint64_t>(input.model_params.media_sources.size()));
@@ -1791,9 +1788,7 @@ inline void read_dit_forward_input(ReadContext& context,
   read_data(context, input.model_params.batch_size);
 
   read_string_vector(context, input.model_params.prompts);
-  read_string_vector(context, input.model_params.prompts_2);
   read_string_vector(context, input.model_params.negative_prompts);
-  read_string_vector(context, input.model_params.negative_prompts_2);
 
   uint64_t media_source_count = 0;
   read_data(context, media_source_count);
@@ -1859,10 +1854,9 @@ class DiTDescriptorValidator final {
     if (!read(batch_size) || batch_size < 0) {
       return false;
     }
-    for (uint32_t index = 0; index < 4; ++index) {
-      if (!skip_strings()) {
-        return false;
-      }
+    // The descriptor stores prompts followed by negative prompts.
+    if (!skip_strings() || !skip_strings()) {
+      return false;
     }
     if (!skip_named_tensors(/*has_modality=*/true) ||
         !skip_named_tensors(/*has_modality=*/false) || !skip_string()) {

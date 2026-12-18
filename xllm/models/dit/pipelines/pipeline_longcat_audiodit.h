@@ -42,6 +42,7 @@ limitations under the License.
 #include "core/framework/model/dit_model_params.h"
 #include "core/util/json_reader.h"
 #include "models/dit/transformers/transformer_longcat_audiodit.h"
+#include "models/dit/utils/util.h"
 #include "models/model_registry.h"
 
 namespace xllm {

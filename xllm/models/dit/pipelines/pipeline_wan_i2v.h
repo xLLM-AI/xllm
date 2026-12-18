@@ -118,12 +118,9 @@ class WanImageToVideoPipelineImpl : public torch::nn::Module,
       scheduler_ = std::make_shared<UniPCMultistepSchedulerImpl>(scheduler_ctx);
     }
     video_processor_ = VAEVideoProcessor(vae_context,
-                                         true,
-                                         true,
-                                         false,
-                                         false,
-                                         false,
-                                         4,
+                                         /*do_resize=*/true,
+                                         /*do_normalize=*/true,
+                                         /*latent_channels=*/4,
                                          vae_scale_factor_spatial_);
     register_module("vae", vae_);
     register_module("transformer", transformer_);

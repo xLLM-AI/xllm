@@ -27,47 +27,34 @@ limitations under the License.
 #pragma once
 #include <torch/torch.h>
 
+#include <cstdint>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "core/framework/model_context/model_context.h"
 #include "core/framework/model_loader/dit_model_loader.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/framework/state_dict/utils.h"
-#include "framework/model_context/model_context.h"
-#include "models/dit/encoders/t5_encoder.h"  // reuse T5LayerNorm, T5DenseInterface, T5LayerFFN
+#include "models/dit/encoders/t5_layers.h"
 #include "models/model_registry.h"
 
 namespace xllm {
 
-// ---------------------------------------------------------------------------
-// UMT5LayerSelfAttention
-// ---------------------------------------------------------------------------
-// Unlike T5LayerSelfAttention:
-//   - has_relative_attention_bias is always true (every block owns a bias).
-//   - forward() does not accept a position_bias argument.
-//   - forward() does not return position_bias in its outputs.
-// ---------------------------------------------------------------------------
 class UMT5LayerSelfAttentionImpl : public torch::nn::Module {
  public:
   explicit UMT5LayerSelfAttentionImpl(const ModelContext& context) {
-    // UMT5: every self-attention layer has its own relative_attention_bias.
-    self_attention_ = register_module(
-        "SelfAttention",
-        T5Attention(context, /*has_relative_attention_bias=*/true));
+    self_attention_ = register_module("SelfAttention", T5Attention(context));
     layer_norm_ = register_module("layer_norm", T5LayerNorm(context));
   }
 
-  // Returns {hidden_states} — no position_bias in output, matching UMT5.
   torch::Tensor forward(
       const torch::Tensor& hidden_states,
       const std::optional<torch::Tensor>& attention_mask = std::nullopt) {
     torch::Tensor normed = layer_norm_->forward(hidden_states);
-    // Pass empty position_bias so T5Attention recomputes it from its own bias.
-    auto attn_outputs = self_attention_->forward(
-        normed, attention_mask, /*position_bias=*/std::nullopt);
-    // attn_outputs[0] = attn_output, attn_outputs[1] = position_bias (unused)
-    return hidden_states + attn_outputs[0];
+    return hidden_states + self_attention_->forward(normed, attention_mask);
   }
 
   void load_state_dict(const StateDict& state_dict) {
@@ -88,14 +75,6 @@ class UMT5LayerSelfAttentionImpl : public torch::nn::Module {
 };
 TORCH_MODULE(UMT5LayerSelfAttention);
 
-// ---------------------------------------------------------------------------
-// UMT5Block
-// ---------------------------------------------------------------------------
-// Unlike T5Block:
-//   - forward() does not accept or return position_bias.
-//   - Internally calls UMT5LayerSelfAttention which handles bias
-//   independently.
-// ---------------------------------------------------------------------------
 class UMT5BlockImpl : public torch::nn::Module {
  public:
   explicit UMT5BlockImpl(const ModelContext& context) {

@@ -98,8 +98,6 @@ Diffusion models for image and video generation.
 
 | Model / family | Ascend NPU | Cambricon MLU | Hygon DCU | Deployment guide |
 | :--- | :---: | :---: | :---: | :--- |
-| Flux | ✅ | ❌ | ❌ | Not yet available |
-| Flux2 | ✅ | — | — | [Guide ↗](/en/cookbook/diffusion_models/flux/flux2/) |
 | Wan2.2 | ✅ | — | — | [Guide ↗](/en/cookbook/diffusion_models/wan/wan2_2/) |
 
 </div>

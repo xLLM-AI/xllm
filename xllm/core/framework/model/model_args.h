@@ -478,25 +478,10 @@ class VaeArgs final {
  public:
   REFLECT_PROPERTIES(VaeArgs);
 
-  PROPERTY(std::vector<std::string>, down_block_types) = {};
-  PROPERTY(std::vector<std::string>, up_block_types) = {};
   PROPERTY(std::vector<int64_t>, block_out_channels) = {};
-  PROPERTY(int64_t, layers_per_block) = 1;
-  PROPERTY(int64_t, latent_channels) = -1;
-  PROPERTY(int64_t, norm_num_groups) = -1;
-  PROPERTY(int64_t, sample_size) = -1;
-  PROPERTY(float, scale_factor) = 0.0f;
-  PROPERTY(float, shift_factor) = 0.0f;
-  PROPERTY(bool, mid_block_add_attention) = true;
-  PROPERTY(bool, force_upcast) = true;
-  PROPERTY(bool, use_quant_conv) = false;
-  PROPERTY(bool, use_post_quant_conv) = false;
   PROPERTY(int64_t, vae_scale_factor_temporal) = 0;
   PROPERTY(int64_t, vae_scale_factor_spatial) = 0;
   PROPERTY(bool, vae_is_residual) = false;
-  PROPERTY(float, batch_norm_eps) = 1e-4f;
-  PROPERTY(float, batch_norm_momentum) = 0.1f;
-  PROPERTY(std::vector<int64_t>, ae_patch_size) = {};
   PROPERTY(int64_t, base_dim) = 0;
   PROPERTY(int64_t, z_dim) = 0;
   PROPERTY(std::vector<int64_t>, dim_mult) = {};
@@ -520,16 +505,11 @@ class DitArgs final {
   REFLECT_PROPERTIES(DitArgs);
 
   PROPERTY(int64_t, joint_attention_dim) = 0;
-  PROPERTY(int64_t, pooled_projection_dim) = 0;
   PROPERTY(bool, guidance_embeds) = true;
   PROPERTY(std::vector<int64_t>, axes_dims_rope) = {};
   PROPERTY(int64_t, num_single_layers) = 0;
-  PROPERTY(float, mlp_ratio) = 3.0f;
-  PROPERTY(int, timestep_guidance_channels) = 256;
-  PROPERTY(int64_t, patch_size) = 1;
   PROPERTY(std::vector<int64_t>, wan_patch_size) = { 1, 2, 2 };
   PROPERTY(bool, cross_attn_norm) = true;
-  PROPERTY(double, eps) = 1e-6;
   PROPERTY(int64_t, ffn_dim) = 13824;
   PROPERTY(int64_t, time_freq_dim) = 256;
   PROPERTY(int64_t, dit_in_channels) = 36;
@@ -984,25 +964,10 @@ struct ModelArgs {
 
   PROPERTY(VaeArgs, vae_args);
 
-  FORWARD_PROPERTY(std::vector<std::string>, down_block_types, vae_args);
-  FORWARD_PROPERTY(std::vector<std::string>, up_block_types, vae_args);
   FORWARD_PROPERTY(std::vector<int64_t>, block_out_channels, vae_args);
-  FORWARD_PROPERTY(int64_t, layers_per_block, vae_args);
-  FORWARD_PROPERTY(int64_t, latent_channels, vae_args);
-  FORWARD_PROPERTY(int64_t, norm_num_groups, vae_args);
-  FORWARD_PROPERTY(int64_t, sample_size, vae_args);
-  FORWARD_PROPERTY(float, scale_factor, vae_args);
-  FORWARD_PROPERTY(float, shift_factor, vae_args);
-  FORWARD_PROPERTY(bool, mid_block_add_attention, vae_args);
-  FORWARD_PROPERTY(bool, force_upcast, vae_args);
-  FORWARD_PROPERTY(bool, use_quant_conv, vae_args);
-  FORWARD_PROPERTY(bool, use_post_quant_conv, vae_args);
   FORWARD_PROPERTY(int64_t, vae_scale_factor_temporal, vae_args);
   FORWARD_PROPERTY(int64_t, vae_scale_factor_spatial, vae_args);
   FORWARD_PROPERTY(bool, vae_is_residual, vae_args);
-  FORWARD_PROPERTY(float, batch_norm_eps, vae_args);
-  FORWARD_PROPERTY(float, batch_norm_momentum, vae_args);
-  FORWARD_PROPERTY(std::vector<int64_t>, ae_patch_size, vae_args);
   FORWARD_PROPERTY(int64_t, base_dim, vae_args);
   FORWARD_PROPERTY(int64_t, z_dim, vae_args);
   FORWARD_PROPERTY(std::vector<int64_t>, dim_mult, vae_args);
@@ -1022,16 +987,11 @@ struct ModelArgs {
   PROPERTY(DitArgs, dit_args);
 
   FORWARD_PROPERTY(int64_t, joint_attention_dim, dit_args);
-  FORWARD_PROPERTY(int64_t, pooled_projection_dim, dit_args);
   FORWARD_PROPERTY(bool, guidance_embeds, dit_args);
   FORWARD_PROPERTY(std::vector<int64_t>, axes_dims_rope, dit_args);
   FORWARD_PROPERTY(int64_t, num_single_layers, dit_args);
-  FORWARD_PROPERTY(float, mlp_ratio, dit_args);
-  FORWARD_PROPERTY(int, timestep_guidance_channels, dit_args);
-  FORWARD_PROPERTY(int64_t, patch_size, dit_args);
   FORWARD_PROPERTY(std::vector<int64_t>, wan_patch_size, dit_args);
   FORWARD_PROPERTY(bool, cross_attn_norm, dit_args);
-  FORWARD_PROPERTY(double, eps, dit_args);
   FORWARD_PROPERTY(int64_t, ffn_dim, dit_args);
   FORWARD_PROPERTY(int64_t, time_freq_dim, dit_args);
   FORWARD_PROPERTY(int64_t, dit_in_channels, dit_args);
@@ -1309,33 +1269,12 @@ inline std::ostream& operator<<(std::ostream& os, const ModelArgs& args) {
   os << ", query_num: " << args.query_num();
   os << ", in_channels: " << args.in_channels();
   os << ", out_channels: " << args.out_channels();
-  os << ", down_block_types: [";
-  for (const auto& type : args.down_block_types()) {
-    os << type << ", ";
-  }
-  os << "]";
-  os << ", up_block_types: [";
-  for (const auto& type : args.up_block_types()) {
-    os << type << ", ";
-  }
-  os << "]";
   os << ", block_out_channels: [";
   for (const auto& channel : args.block_out_channels()) {
     os << channel << ", ";
   }
   os << "]";
-  os << ", layers_per_block: " << args.layers_per_block();
-  os << ", latent_channels: " << args.latent_channels();
-  os << ", norm_num_groups: " << args.norm_num_groups();
-  os << ", sample_size: " << args.sample_size();
-  os << ", scale_factor: " << args.scale_factor();
-  os << ", shift_factor: " << args.shift_factor();
-  os << ", mid_block_add_attention: " << args.mid_block_add_attention();
-  os << ", force_upcast: " << args.force_upcast();
-  os << ", use_quant_conv: " << args.use_quant_conv();
-  os << ", use_post_quant_conv: " << args.use_post_quant_conv();
   os << ", joint_attention_dim: " << args.joint_attention_dim();
-  os << ", pooled_projection_dim: " << args.pooled_projection_dim();
   os << ", guidance_embeds: " << args.guidance_embeds();
   os << ", axes_dims_rope: [";
   for (const auto& dim : args.axes_dims_rope()) {

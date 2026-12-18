@@ -24,7 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "framework/model_context/model_context.h"
-#include "models/dit/autoencoders/autoencoder_kl.h"
+#include "models/dit/processors/vae_image_processor.h"
 
 namespace xllm {
 

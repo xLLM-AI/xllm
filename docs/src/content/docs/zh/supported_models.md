@@ -98,8 +98,6 @@ sidebar:
 
 | 模型 / 系列 | Ascend NPU | Cambricon MLU | Hygon DCU | 部署指南 |
 | :--- | :---: | :---: | :---: | :--- |
-| Flux | ✅ | ❌ | ❌ | 指南待补充 |
-| Flux2 | ✅ | — | — | [部署指南 ↗](/zh/cookbook/diffusion_models/flux/flux2/) |
 | Wan2.2 | ✅ | — | — | [部署指南 ↗](/zh/cookbook/diffusion_models/wan/wan2_2/) |
 
 </div>

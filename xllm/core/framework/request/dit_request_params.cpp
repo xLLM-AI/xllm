@@ -321,42 +321,11 @@ DiTRequestParams::DiTRequestParams(const proto::ImageGenerationRequest& request,
             input_params, input, request_payload, request_parse_status)) {
       return;
     }
-    // Image-only input fields
-    if (input.has_prompt_2()) {
-      input_params.prompt_2 = input.prompt_2();
-    }
-    if (input.has_negative_prompt_2()) {
-      input_params.negative_prompt_2 = input.negative_prompt_2();
-    }
-    if (input.has_pooled_prompt_embed() &&
-        !decode_tensor_input("pooled_prompt_embed",
-                             input.pooled_prompt_embed(),
-                             request_payload,
-                             input_params.tensor_sources,
-                             request_parse_status)) {
-      return;
-    }
-    if (input.has_negative_pooled_prompt_embed() &&
-        !decode_tensor_input("negative_pooled_prompt_embed",
-                             input.negative_pooled_prompt_embed(),
-                             request_payload,
-                             input_params.tensor_sources,
-                             request_parse_status)) {
-      return;
-    }
     if (input.has_latent() && !decode_tensor_input("latent",
                                                    input.latent(),
                                                    request_payload,
                                                    input_params.tensor_sources,
                                                    request_parse_status)) {
-      return;
-    }
-    if (input.has_masked_image_latent() &&
-        !decode_tensor_input("masked_image_latent",
-                             input.masked_image_latent(),
-                             request_payload,
-                             input_params.tensor_sources,
-                             request_parse_status)) {
       return;
     }
     DiTSourceDecoder image_decoder(request_payload);

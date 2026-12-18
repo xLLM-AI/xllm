@@ -73,14 +73,9 @@ bool DiTForwardInput::to_proto(proto::DiTForwardInput* proto_input) const {
   encoded_input.set_batch_size(model_params.batch_size);
   encoded_input.mutable_prompts()->Add(model_params.prompts.begin(),
                                        model_params.prompts.end());
-  encoded_input.mutable_prompts_2()->Add(model_params.prompts_2.begin(),
-                                         model_params.prompts_2.end());
   encoded_input.mutable_negative_prompts()->Add(
       model_params.negative_prompts.begin(),
       model_params.negative_prompts.end());
-  encoded_input.mutable_negative_prompts_2()->Add(
-      model_params.negative_prompts_2.begin(),
-      model_params.negative_prompts_2.end());
   encoded_input.mutable_media_sources()->Reserve(
       static_cast<int32_t>(model_params.media_sources.size()));
   for (const MediaNamedTensor& source : model_params.media_sources.entries()) {
@@ -115,14 +110,9 @@ bool DiTForwardInput::from_proto(const proto::DiTForwardInput& proto_input) {
   decoded_input.model_params.batch_size = proto_input.batch_size();
   decoded_input.model_params.prompts.assign(proto_input.prompts().begin(),
                                             proto_input.prompts().end());
-  decoded_input.model_params.prompts_2.assign(proto_input.prompts_2().begin(),
-                                              proto_input.prompts_2().end());
   decoded_input.model_params.negative_prompts.assign(
       proto_input.negative_prompts().begin(),
       proto_input.negative_prompts().end());
-  decoded_input.model_params.negative_prompts_2.assign(
-      proto_input.negative_prompts_2().begin(),
-      proto_input.negative_prompts_2().end());
   const auto append_media_source = [&decoded_input](const auto& proto_source,
                                                     std::string modality) {
     std::optional<std::pair<torch::Tensor, TensorParameters>> source =

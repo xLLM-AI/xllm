@@ -311,23 +311,6 @@ export default defineConfig({
 							collapsed: false,
 							items: [
 								{
-									label: 'Flux',
-									translations: { 'zh-CN': 'Flux' },
-									collapsed: true,
-									items: [
-										{
-											label: 'Flux',
-											translations: { 'zh-CN': 'Flux' },
-											slug: 'cookbook/diffusion_models/flux/flux',
-										},
-										{
-											label: 'Flux2',
-											translations: { 'zh-CN': 'Flux2' },
-											slug: 'cookbook/diffusion_models/flux/flux2',
-										},
-									],
-								},
-								{
 									label: 'Wan',
 									translations: { 'zh-CN': 'Wan' },
 									collapsed: true,

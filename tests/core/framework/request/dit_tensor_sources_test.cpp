@@ -27,7 +27,7 @@ TEST(DiTTensorSourcesTest, GetsTensorStrictlyByName) {
 
   ASSERT_TRUE(inputs.get("prompt_embed").has_value());
   EXPECT_EQ(inputs.get("prompt_embed")->item<int64_t>(), 2);
-  EXPECT_FALSE(inputs.get("pooled_prompt_embed").has_value());
+  EXPECT_FALSE(inputs.get("negative_prompt_embed").has_value());
 }
 
 TEST(DiTTensorSourcesTest, MediaAudioStaysFloat32OnTransfer) {

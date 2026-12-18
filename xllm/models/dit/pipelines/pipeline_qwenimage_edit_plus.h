@@ -37,8 +37,8 @@ limitations under the License.
 #include "core/framework/state_dict/state_dict.h"
 #include "core/framework/state_dict/utils.h"
 #include "framework/parallel_state/parallel_state.h"
-#include "models/dit/autoencoders/autoencoder_kl.h"
 #include "models/dit/autoencoders/autoencoder_kl_qwenimage.h"
+#include "models/dit/processors/vae_image_processor.h"
 #include "models/dit/schedulers/flowmatch_euler_discrete_scheduler.h"
 #include "models/dit/transformers/transformer_qwen_image.h"
 #include "models/dit/utils/util.h"
@@ -153,9 +153,6 @@ class QwenImageEditPlusPipelineImpl : public torch::nn::Module {
         xllm::VAEImageProcessor(context.get_model_context("vae"),
                                 /*do_resize=*/true,
                                 /*do_normalize=*/true,
-                                /*do_binarize=*/false,
-                                /*do_convert_rgb=*/false,
-                                /*do_convert_grayscale=*/false,
                                 latent_channels_,
                                 /*scale_factor=*/vae_scale_factor_ * 2);
 

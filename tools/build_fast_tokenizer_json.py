@@ -22,7 +22,7 @@ preparation instead of building the tokenizer inside the C++ server process.
 
 Usage:
     python tools/build_fast_tokenizer_json.py \
-        --tokenizer-dir /models/FLUX.1-dev/tokenizer
+        --tokenizer-dir /models/my-model/tokenizer
 """
 
 from __future__ import annotations
