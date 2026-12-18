@@ -11,6 +11,7 @@ cc_library(
     "${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/laser_attention.cpp"
     "${PROJECT_SOURCE_DIR}/xllm-kernel/csrc/npu/top_k_top_p.cpp"
     quant_matmul.cpp
+    row_col_int8_quant.cpp
     grouped_matmul.cpp
     moe_grouped_matmul_swiglu_quant.cpp
     moe_init_routing_v3.cpp
