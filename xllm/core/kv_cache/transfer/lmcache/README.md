@@ -1,35 +1,50 @@
 # Global KV Store with LMCache
 
-Use an independent [LMCache v0.5.9 MP server](https://github.com/LMCache/LMCache/tree/v0.5.9/lmcache/v1/multiprocess)
-with [LMCache-Ascend v0.5.9](https://github.com/LMCache/LMCache-Ascend/releases/tag/v0.5.9).
-All xLLM instances use a single discovery endpoint. Only the storage host
-needs the LMCache packages, coordinator and data mounts. The server owns
-allocation, locking, eviction and persistence. gRPC carries control messages.
-Workers transfer KV data through Mooncake Transfer Engine (TE) or a local
-mapping of the server's L1 pool.
+All xLLM instances connect to an independent LMCache MP server through
+one HTTP discovery endpoint. Only the storage host needs the LMCache
+packages, coordinator and data mounts. Workers use gRPC for control and
+Mooncake Transfer Engine (TE) or a local mapping of L1 for KV data.
 
 If the MP server and its coordinator are already running, skip to
 [Configure xLLM](#configure-xllm).
 
+## Service image requirements
+
+Set `LMCACHE_IMAGE` to an existing image that provides `lmcache coordinator`
+and `lmcache server` on `PATH`. The tested Ascend image uses
+[LMCache v0.5.9](https://github.com/LMCache/LMCache/tree/v0.5.9/lmcache/v1/multiprocess)
+and [LMCache-Ascend v0.5.9](https://github.com/LMCache/LMCache-Ascend/releases/tag/v0.5.9).
+
+- Enable gRPC, `engine_driven` transfers and the `mooncake_te` P2P backend.
+  Use BLAKE3 and the same chunk size on both processes. The chunk size
+  must divide every xLLM page stride.
+- Make the HTTP endpoint, fixed MP and P2P gRPC ports, advertised TE
+  handshake address and negotiated TE ports reachable from xLLM. They
+  must all lead to the same server and L1 pool.
+- Size L1 for concurrent prefetches and writes across all ranks. Reserve
+  that much Host RAM. For disk persistence, mount a writable directory
+  in the server container. The `fs_native` example uses direct I/O.
+- Choose a [data transport](#data-transport). Host RDMA needs a CPU-capable
+  TE build and access to the Host verbs devices. Local shared L1 needs a
+  common `/dev/shm` large enough for the pool.
+
 ## Start the official services
 
-Set `LMCACHE_IMAGE` to an existing service image with the `lmcache` CLI
-and Mooncake TE. The example uses Host RDMA. Both storage processes run
-without NPU access. The server option `--max-gpu-workers` sizes the
+The example uses Host RDMA on a trusted network. Both storage processes
+run without NPU access. The server option `--max-gpu-workers` sizes the
 [gRPC affinity thread pool](https://github.com/LMCache/LMCache/blob/v0.5.9/lmcache/v1/multiprocess/transport/grpc_impl/server_base.py#L54-L57).
 
 Set `LMCACHE_BIND_HOST` to the storage node's reachable IP and `STORE_VOLUME`
-to a persistent directory. This example uses a trusted network. The
-coordinator required by P2P is local to the storage node. Set `STORE_HCA` and
-`STORE_VERBS_DEVICE` to the storage Host NIC and its verbs device, for
-example `mlx5_0` and `/dev/infiniband/uverbs0`. Set `MC_GID_INDEX` in each
-container if required by that host's RoCE network.
+to a persistent directory. The coordinator runs on the storage node.
+Set `STORE_HCA` and `STORE_VERBS_DEVICE` to the storage Host NIC and its
+verbs device, for example `mlx5_0` and `/dev/infiniband/uverbs0`. Set
+`MC_GID_INDEX` in each container if required by that host's RoCE network.
 
 ```bash
 mkdir -p "$STORE_VOLUME"
 docker run -d --rm --runtime=runc --network=host --name lmcache-coordinator \
   --entrypoint lmcache "$LMCACHE_IMAGE" coordinator \
-  --host 127.0.0.1 --port 8090 --chunk-size 128
+  --host 127.0.0.1 --port 8090 --chunk-size 128 --hash-algorithm blake3
 
 docker run --rm --runtime=runc --network=host --name lmcache-store \
   --mount "type=bind,src=$STORE_VOLUME,dst=/data" \
@@ -43,7 +58,7 @@ docker run --rm --runtime=runc --network=host --name lmcache-store \
   --p2p-rpc-port 5556 --p2p-advertise-url "$LMCACHE_BIND_HOST:5557" \
   --p2p-transfer-engine mooncake_te \
   --transport grpc --grpc-server-mode sync --max-cpu-workers 8 --max-gpu-workers 8 \
-  --supported-transfer-mode engine_driven --chunk-size 128 \
+  --supported-transfer-mode engine_driven --chunk-size 128 --hash-algorithm blake3 \
   --l1-size-gb 12 --no-l1-use-lazy --eviction-policy LRU \
   --l2-adapter '{"type":"fs_native","base_path":"/data","use_odirect":true}'
 ```
@@ -64,11 +79,8 @@ can fail with `EINVAL` when a tensor ends partway through a huge page.
 ```
 
 Replace `cache:8080` with the HTTP `host:port`, without a URL scheme.
-xLLM reads `/config` at initialization. The discovery service, MP gRPC
-(5555), P2P gRPC (5556), the TE handshake (5557) and TE's negotiated
-ports must be reachable and refer to the same server and L1 pool. Use
-fixed nonzero MP and P2P RPC ports. Restart clients after restarting this
-server so that they register against the new pool. Omit `kv_store_config`
+xLLM reads `/config` at initialization. Restart clients after restarting
+the server so they register against the new pool. Omit `kv_store_config`
 to disable Store. If the object omits `backend`, xLLM selects Mooncake.
 
 The optional `max_inflight_lookups` field in `kv_store_config` is a positive
@@ -114,9 +126,7 @@ instances. Leave space for other readers and writes on a shared server.
 
 ### Storage
 
-Set the same native chunk size on the server and coordinator. It must divide
-every registered xLLM page stride. Size L1 for simultaneous prefetches and
-writes across all ranks. [fs_native](https://github.com/LMCache/LMCache/blob/v0.5.9/docs/source/mp/l2_storage/fs_native.rst)
+[fs_native](https://github.com/LMCache/LMCache/blob/v0.5.9/docs/source/mp/l2_storage/fs_native.rst)
 uses padded buffers for direct I/O. Keep alignment (default 4,096 bytes)
 and `use_odirect` consistent across restarts.
 
