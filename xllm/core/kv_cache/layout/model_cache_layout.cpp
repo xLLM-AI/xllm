@@ -16,9 +16,7 @@ limitations under the License.
 #include "core/kv_cache/layout/model_cache_layout.h"
 
 #include <algorithm>
-#include <functional>
 #include <limits>
-#include <numeric>
 #include <utility>
 
 #include "core/framework/config/kv_cache_config.h"
@@ -56,12 +54,23 @@ CacheScalarType cache_scalar_type(torch::ScalarType dtype) {
   return CacheScalarType::FLOAT16;
 }
 
-int64_t cache_tensor_bytes(const std::vector<int64_t>& shape,
-                           torch::ScalarType dtype) {
-  return std::accumulate(shape.begin(),
-                         shape.end(),
-                         static_cast<int64_t>(torch::elementSize(dtype)),
-                         std::multiplies<int64_t>{});
+BlockType grouped_pool(const PagedCachePartition& partition) {
+  if (partition.is_sliding_window()) {
+    return BlockType::SWA;
+  }
+  switch (partition.compression_ratio()) {
+    case 1:
+      return BlockType::C1;
+    case 2:
+      return BlockType::C2;
+    case 4:
+      return BlockType::C4;
+    case 128:
+      return BlockType::C128;
+    default:
+      LOG(FATAL) << "Unsupported compressed cache ratio";
+  }
+  return BlockType::SWA;
 }
 
 std::optional<PagedCachePartition> make_paged_partition(
@@ -107,7 +116,7 @@ std::optional<PagedCachePartition> make_paged_partition(
   if (separate_kv_scales) {
     components.emplace_back(CacheComponent{
         CacheComponentRole::KEY_SCALE, CacheScalarType::FLOAT32, layers});
-    if (layout.value_block_shape()) {
+    if (layout.find_standard_row(KVCacheTensorRole::VALUE_SCALE)) {
       components.emplace_back(CacheComponent{
           CacheComponentRole::VALUE_SCALE, CacheScalarType::FLOAT32, layers});
     }
@@ -121,7 +130,7 @@ std::optional<PagedCachePartition> make_paged_partition(
           CacheComponent{CacheComponentRole::INDEX, index_dtype, index_layers});
       // Packed KPool rows retain gate scores and validity with the keys.
       // Compressed history keeps only pooled keys; its unfinished pool lives
-      // in the recurrent tail. Physical row geometry stays in KVCacheShape.
+      // in the recurrent tail.
       if (model_args.index_kpool_compress() &&
           layout.kpool_layout() == KPoolCacheLayout::PACKED) {
         components.emplace_back(CacheComponent{
@@ -453,67 +462,27 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
         std::max<int64_t>(1, args.linear_num_key_heads() / options.world_size);
     n_local_linear_v_heads_ = std::max<int64_t>(
         1, args.linear_num_value_heads() / options.world_size);
-    initialize_storage_geometry(args);
-    return;
+  } else {
+    initialize_state_lengths(args, options);
   }
-  initialize_state_lengths(args, options);
-  initialize_storage_geometry(args);
+  tensor_layout_context_.linear_ssm_checkpoint_stride =
+      linear_ssm_checkpoint_stride_;
   if (grouped_cache_) {
+    // The legacy shape adapter can receive only a model type and pool counts.
+    if (geometry_only && (full_layers_.empty() || block_size_ == 0)) {
+      return;
+    }
     for (const int32_t ratio : args.compress_ratios()) {
       if (ratio > 1) {
         prefix_checkpoint_ratio_ = std::max(prefix_checkpoint_ratio_, ratio);
       }
     }
     grouped_partitions_ = make_grouped_partitions(args, options, *this);
-    const int64_t dtype_size =
-        static_cast<int64_t>(torch::elementSize(options.dtype));
-    const int64_t head_dim = args.head_dim();
-    const int64_t index_dim = std::max<int64_t>(args.index_head_dim(), 1);
-    const auto cache_policy = get_dsv4_cache_policy(options.dtype);
-    int64_t c2_layers = 0;
-    int64_t c4_layers = 0;
-    int64_t c128_layers = 0;
-    for (const auto& partition : grouped_partitions_) {
-      if (partition.is_sliding_window()) {
-        continue;
-      }
-      const int64_t layers = static_cast<int64_t>(
-          partition.find_component(CacheComponentRole::KEY)->layers.size());
-      const int32_t ratio = partition.compression_ratio();
-      if (ratio == 2) {
-        c2_layers = layers;
-      }
-      if (ratio == 4) {
-        c4_layers = layers;
-      }
-      if (ratio == 128) {
-        c128_layers = layers;
-      }
-      int64_t bytes = block_size_ * head_dim * dtype_size;
-      if (grouped_kv_reuse_) {
-        const int64_t scale_bytes = enable_indexer_cache_quant_
-                                        ? torch::elementSize(index_scale_dtype_)
-                                        : 0;
-        bytes += block_size_ *
-                 (index_dim * torch::elementSize(index_dtype_) + scale_bytes);
-      } else if (ratio == 4) {
-        bytes += block_size_ * (index_dim * cache_policy.index_dtype_size +
-                                (cache_policy.has_indexer_cache_scale
-                                     ? cache_policy.scale_dtype_size
-                                     : 0));
-      }
-      grouped_block_bytes_.emplace(ratio, layers * bytes);
-    }
-    const int64_t plain = block_size_ * head_dim * dtype_size;
-    const int64_t window_bytes =
-        grouped_kv_reuse_
-            ? num_layers_ * plain +
-                  c2_layers * 2 * block_size_ * head_dim * sizeof(float)
-            : num_layers_ * plain +
-                  c4_layers * block_size_ * (4 * head_dim + 4 * index_dim) *
-                      sizeof(float) +
-                  c128_layers * block_size_ * head_dim * sizeof(float) * 2;
-    grouped_block_bytes_.emplace(-1, window_bytes);
+    initialize_grouped_rows();
+    return;
+  }
+  initialize_allocation_rows(args);
+  if (geometry_only) {
     return;
   }
   initialize_costs();
@@ -552,98 +521,208 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
   }
 }
 
-void ModelCacheLayout::initialize_storage_geometry(const ModelArgs& args) {
-  tensor_layout_context_.linear_ssm_checkpoint_stride =
-      linear_ssm_checkpoint_stride_;
-  if (grouped_cache_) {
-    return;
-  }
-  if (enable_mla_kv_cache_quant_) {
-    const int64_t packed_width =
+void ModelCacheLayout::initialize_allocation_rows(const ModelArgs& args) {
+  using Role = KVCacheTensorRole;
+  using Shape = std::vector<int64_t>;
+  auto block_shape = [&](int64_t tokens, int64_t heads, int64_t width) {
+    return tensor_layout_context_.head_major_layout
+               ? Shape{heads, tokens, width}
+               : Shape{tokens, heads, width};
+  };
+  auto add_kv =
+      [&](Role role, Shape shape, CachePacking packing = CachePacking::PLAIN) {
+        allocation_rows_.emplace_back(BlockType::KV,
+                                      role,
+                                      full_layers_,
+                                      shape,
+                                      kv_dtype_,
+                                      /*rows_per_unit=*/1,
+                                      packing);
+        if (enable_kv_cache_quant_) {
+          shape.pop_back();
+          const Role scale =
+              role == Role::KEY ? Role::KEY_SCALE : Role::VALUE_SCALE;
+          allocation_rows_.emplace_back(BlockType::KV,
+                                        scale,
+                                        full_layers_,
+                                        std::move(shape),
+                                        torch::kFloat32);
+        }
+      };
+
+  if (!enable_mla_) {
+    add_kv(Role::KEY, block_shape(block_size_, n_local_kv_heads_, head_dim_));
+    add_kv(Role::VALUE, block_shape(block_size_, n_local_kv_heads_, head_dim_));
+  } else if (enable_mla_kv_cache_quant_) {
+    const int64_t width =
         mla_packed_c8_row_bytes(args.kv_lora_rank(), args.qk_rope_head_dim());
-    key_block_shape_ = {block_size_, 1, packed_width};
-    value_block_shape_ = key_block_shape_;
-  } else if (enable_mla_) {
-    if (use_npu_nz_layout_) {
-      constexpr int64_t kNzAlignment = 16;
-      key_block_shape_ = {
-          util::ceil_div<int64_t>(args.kv_lora_rank(),
-                                  static_cast<int64_t>(kNzAlignment)),
-          block_size_,
-          kNzAlignment};
-      if (args.qk_rope_head_dim() > 0) {
-        value_block_shape_ = std::vector<int64_t>{
-            util::ceil_div<int64_t>(args.qk_rope_head_dim(),
-                                    static_cast<int64_t>(kNzAlignment)),
-            block_size_,
-            kNzAlignment};
-      }
-    } else {
-      key_block_shape_ = {block_size_, 1, args.kv_lora_rank()};
-      if (args.qk_rope_head_dim() > 0) {
-        value_block_shape_ =
-            std::vector<int64_t>{block_size_, 1, args.qk_rope_head_dim()};
-      }
-    }
+    allocation_rows_.emplace_back(
+        BlockType::KV,
+        Role::KEY,
+        full_layers_,
+        block_shape(block_size_, 1, width),
+        kv_dtype_,
+        /*rows_per_unit=*/1,
+        CachePacking::MLA_C8,
+        std::vector<CacheTensorView>{{Role::VALUE, 0, width}});
   } else {
-    key_block_shape_ = {block_size_, n_local_kv_heads_, args.head_dim()};
-    value_block_shape_ = key_block_shape_;
+#if defined(USE_MLU) || defined(USE_DCU)
+    add_kv(Role::KEY,
+           block_shape(
+               block_size_, 1, args.kv_lora_rank() + args.qk_rope_head_dim()),
+           CachePacking::MLA_CONCAT);
+#else
+    auto add_mla = [&](Role role, int64_t width) {
+      if (use_npu_nz_layout_) {
+        constexpr int64_t kNzAlignment = 16;
+        add_kv(role,
+               {util::ceil_div<int64_t>(width, kNzAlignment),
+                block_size_,
+                kNzAlignment},
+               CachePacking::NZ);
+      } else {
+        add_kv(role, block_shape(block_size_, 1, width));
+      }
+    };
+    add_mla(Role::KEY, args.kv_lora_rank());
+    if (args.qk_rope_head_dim() > 0) {
+      add_mla(Role::VALUE, args.qk_rope_head_dim());
+    }
+#endif
   }
   if (enable_indexer_cache_) {
-    index_block_multiplier_ =
+    const int64_t multiplier =
         Platform::supports_dsa_indexer_cache_sharding() ? kv_split_size_ : 1;
     const bool compressed =
-        args.index_kpool_compress() &&
+        enable_kpool_cache_ &&
         kpool_layout_ == KPoolCacheLayout::COMPRESSED_WITH_TAIL;
+    const bool packed = enable_kpool_cache_ && !compressed;
     const int64_t tokens =
         compressed ? block_size_ / args.index_kpool() : block_size_;
-    const int64_t width = args.index_kpool_compress() && !compressed
-                              ? 2 * index_head_dim_ + 1
-                              : index_head_dim_;
-    if (compressed) {
-      kpool_tail_state_shape_ =
-          std::vector<int64_t>{2, kpool_tail_len_, index_head_dim_};
-    }
-    index_block_shape_ = std::vector<int64_t>{tokens, 1, width};
     tensor_layout_context_.index_block_capacity = tokens;
+    Shape shape = block_shape(
+        tokens, 1, packed ? 2 * index_head_dim_ + 1 : index_head_dim_);
+    allocation_rows_.emplace_back(
+        BlockType::KV,
+        Role::INDEX,
+        indexer_layers_,
+        shape,
+        index_dtype_,
+        multiplier,
+        packed ? CachePacking::KPOOL : CachePacking::PLAIN);
+    if (enable_indexer_cache_quant_) {
+      shape.pop_back();
+      allocation_rows_.emplace_back(BlockType::KV,
+                                    Role::INDEX_SCALE,
+                                    indexer_layers_,
+                                    std::move(shape),
+                                    index_scale_dtype_,
+                                    multiplier);
+    }
+    if (compressed) {
+      allocation_rows_.emplace_back(BlockType::LINEAR,
+                                    Role::KPOOL_TAIL,
+                                    indexer_layers_,
+                                    Shape{2, kpool_tail_len_, index_head_dim_},
+                                    torch::kBFloat16);
+    }
   }
   if (enable_linear_attention_) {
     const int64_t conv_width =
         linear_key_head_dim_ * n_local_linear_k_heads_ * 2 +
         linear_value_head_dim_ * n_local_linear_v_heads_;
+    Shape conv{linear_conv_state_len_, conv_width};
+    Shape ssm{
+        n_local_linear_v_heads_, linear_key_head_dim_, linear_value_head_dim_};
 #if defined(USE_MUSA)
-    conv_state_shape_ =
-        std::vector<int64_t>{conv_width, linear_conv_state_len_};
-#else
-    conv_state_shape_ =
-        std::vector<int64_t>{linear_conv_state_len_, conv_width};
+    std::swap(conv[0], conv[1]);
 #endif
 #if defined(USE_MUSA) || defined(USE_MLU)
-    ssm_state_shape_ = std::vector<int64_t>{
-        n_local_linear_v_heads_, linear_value_head_dim_, linear_key_head_dim_};
+    std::swap(ssm[1], ssm[2]);
+#endif
+    allocation_rows_.emplace_back(
+        BlockType::LINEAR, Role::CONV, linear_layers_, std::move(conv), dtype_);
+    allocation_rows_.emplace_back(BlockType::LINEAR,
+                                  Role::SSM,
+                                  linear_layers_,
+                                  std::move(ssm),
+                                  ssm_dtype_,
+                                  linear_ssm_checkpoint_stride_);
+  }
+}
+
+void ModelCacheLayout::initialize_grouped_rows() {
+  using Role = KVCacheTensorRole;
+  using Shape = std::vector<int64_t>;
+  const auto policy = get_dsv4_cache_policy(dtype_);
+  const int64_t index_dim = std::max<int64_t>(index_head_dim_, 1);
+  auto block_shape = [&](int64_t width) {
+#if defined(USE_MLU)
+    return Shape{1, block_size_, width};
 #else
-    ssm_state_shape_ = std::vector<int64_t>{
-        n_local_linear_v_heads_, linear_key_head_dim_, linear_value_head_dim_};
+    return Shape{block_size_, 1, width};
 #endif
-  }
-#if defined(USE_MLU) || defined(USE_ILU)
-  std::swap(key_block_shape_[0], key_block_shape_[1]);
-  if (value_block_shape_) {
-    std::swap((*value_block_shape_)[0], (*value_block_shape_)[1]);
-  }
-  if (index_block_shape_) {
-    std::swap((*index_block_shape_)[0], (*index_block_shape_)[1]);
-  }
+  };
+  for (const auto& partition : grouped_partitions_) {
+    const auto& layers =
+        partition.find_component(CacheComponentRole::KEY)->layers;
+    const BlockType pool = grouped_pool(partition);
+    allocation_rows_.emplace_back(
+        pool,
+        pool == BlockType::SWA ? Role::WINDOW : Role::KEY,
+        layers,
+        block_shape(head_dim_),
+        dtype_);
+    if (partition.find_component(CacheComponentRole::INDEX)) {
+      allocation_rows_.emplace_back(
+          pool,
+          Role::INDEX,
+          layers,
+          block_shape(index_dim),
+          grouped_kv_reuse_ ? index_dtype_ : policy.index_dtype);
+    }
+    if (partition.find_component(CacheComponentRole::INDEX_SCALE)) {
+      allocation_rows_.emplace_back(
+          pool,
+          Role::INDEX_SCALE,
+          layers,
+          Shape{block_size_, 1},
+          grouped_kv_reuse_ ? index_scale_dtype_ : policy.scale_dtype);
+    }
+    // The history partition identifies owners and widths. Accumulators
+    // themselves grow with the window, even for C128 history.
+    auto add_states = [&](Role kv, Role score, int64_t width) {
+#if defined(USE_MLU)
+      if (!grouped_kv_reuse_) {
+        const Role merged = kv == Role::KV_STATE ? Role::COMPRESS_STATE
+                                                 : Role::COMPRESS_INDEX_STATE;
+        allocation_rows_.emplace_back(
+            BlockType::SWA,
+            merged,
+            layers,
+            Shape{block_size_, 2 * width},
+            torch::kFloat32,
+            /*rows_per_unit=*/1,
+            CachePacking::MERGED_STATE,
+            std::vector<CacheTensorView>{{kv, 0, width},
+                                         {score, width, width}});
+        return;
+      }
 #endif
-#if defined(USE_MLU) || defined(USE_DCU)
-  if (enable_mla_) {
-    key_block_shape_.back() = args.kv_lora_rank() + args.qk_rope_head_dim();
-    value_block_shape_.reset();
-  }
-#endif
-  if (index_block_shape_ && enable_indexer_cache_quant_) {
-    index_scale_block_shape_ = *index_block_shape_;
-    index_scale_block_shape_->pop_back();
+      for (const Role role : {kv, score}) {
+        allocation_rows_.emplace_back(BlockType::SWA,
+                                      role,
+                                      layers,
+                                      Shape{block_size_, width},
+                                      torch::kFloat32);
+      }
+    };
+    if (pool == BlockType::C4) {
+      add_states(Role::KV_STATE, Role::SCORE_STATE, 2 * head_dim_);
+      add_states(Role::INDEX_KV_STATE, Role::INDEX_SCORE_STATE, 2 * index_dim);
+    } else if (pool == BlockType::C2 || pool == BlockType::C128) {
+      add_states(Role::KV_STATE, Role::SCORE_STATE, head_dim_);
+    }
   }
 }
 
@@ -663,46 +742,66 @@ void ModelCacheLayout::initialize_state_lengths(
   }
 }
 
+// Preserve per-layer metrics for capacity consumers. Budgeting uses the
+// exact unit bytes, including any fractional per-token cost of pooled keys.
 void ModelCacheLayout::initialize_costs() {
+  using Role = KVCacheTensorRole;
+  for (const auto& row : allocation_rows_) {
+    const int64_t bytes = row.bytes_per_unit();
+    switch (row.role()) {
+      case Role::KEY:
+      case Role::VALUE:
+        slot_size_ += bytes;
+        break;
+      case Role::KEY_SCALE:
+      case Role::VALUE_SCALE:
+        scale_slot_size_ += bytes;
+        break;
+      case Role::INDEX:
+      case Role::INDEX_SCALE:
+        index_block_bytes_ += bytes;
+        break;
+      case Role::CONV:
+        conv_row_bytes_ = row.row_stride_bytes();
+        linear_slot_size_ += bytes;
+        break;
+      case Role::SSM:
+        ssm_row_bytes_ = row.row_stride_bytes();
+        linear_slot_size_ += bytes;
+        break;
+      case Role::KPOOL_TAIL:
+        kpool_tail_slot_size_ = bytes;
+        break;
+      default:
+        break;
+    }
+  }
   if (block_size_ > 0) {
-    const bool separate_scales =
-        enable_kv_cache_quant_ && !enable_mla_kv_cache_quant_;
-    const auto charge_kv = [&](const std::vector<int64_t>& shape) {
-      slot_size_ += cache_tensor_bytes(shape, kv_dtype_) / block_size_;
-      if (separate_scales) {
-        scale_slot_size_ += std::accumulate(shape.begin(),
-                                            shape.end() - 1,
-                                            static_cast<int64_t>(sizeof(float)),
-                                            std::multiplies<int64_t>{}) /
-                            block_size_;
-      }
-    };
-    charge_kv(key_block_shape_);
-    if (value_block_shape_ && !enable_mla_kv_cache_quant_) {
-      charge_kv(*value_block_shape_);
-    }
-    if (index_block_shape_) {
-      index_block_bytes_ =
-          cache_tensor_bytes(*index_block_shape_, index_dtype_);
-      if (index_scale_block_shape_) {
-        index_block_bytes_ +=
-            cache_tensor_bytes(*index_scale_block_shape_, index_scale_dtype_);
-      }
-      index_block_bytes_ *= index_block_multiplier_;
-      index_slot_size_ =
-          util::ceil_div<int64_t>(index_block_bytes_, block_size_);
+    slot_size_ /= block_size_;
+    scale_slot_size_ /= block_size_;
+    index_slot_size_ = util::ceil_div<int64_t>(index_block_bytes_, block_size_);
+  }
+}
+
+const CacheAllocationRow* ModelCacheLayout::find_standard_row(
+    KVCacheTensorRole role) const {
+  for (const auto& row : allocation_rows_) {
+    if (row.role() == role &&
+        (row.pool() == BlockType::KV || row.pool() == BlockType::LINEAR)) {
+      return &row;
     }
   }
-  if (conv_state_shape_ && ssm_state_shape_) {
-    conv_row_bytes_ = cache_tensor_bytes(*conv_state_shape_, dtype_);
-    ssm_row_bytes_ = cache_tensor_bytes(*ssm_state_shape_, ssm_dtype_);
-    linear_slot_size_ =
-        conv_row_bytes_ + ssm_row_bytes_ * linear_ssm_checkpoint_stride_;
+  return nullptr;
+}
+
+int64_t ModelCacheLayout::bytes_per_unit(BlockType pool) const {
+  int64_t bytes = 0;
+  for (const auto& row : allocation_rows_) {
+    if (row.pool() == pool) {
+      bytes += row.bytes_per_unit() * static_cast<int64_t>(row.layers().size());
+    }
   }
-  if (kpool_tail_state_shape_) {
-    kpool_tail_slot_size_ =
-        cache_tensor_bytes(*kpool_tail_state_shape_, torch::kBFloat16);
-  }
+  return bytes;
 }
 
 CacheTensorLayoutContext ModelCacheLayout::tensor_layout_context(
@@ -716,11 +815,7 @@ CacheTensorLayoutContext ModelCacheLayout::tensor_layout_context(
 
 int64_t ModelCacheLayout::grouped_block_bytes(
     const PagedCachePartition& partition) const {
-  const int32_t key =
-      partition.is_sliding_window() ? -1 : partition.compression_ratio();
-  const auto it = grouped_block_bytes_.find(key);
-  CHECK(it != grouped_block_bytes_.end());
-  return it->second;
+  return bytes_per_unit(grouped_pool(partition));
 }
 
 }  // namespace xllm

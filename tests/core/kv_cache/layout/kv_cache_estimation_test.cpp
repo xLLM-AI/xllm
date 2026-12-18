@@ -211,6 +211,50 @@ TEST(KVCacheEstimationTest, FullKVComponentsMatchResidentBudget) {
 #endif
 }
 
+#if defined(USE_NPU)
+TEST(KVCacheEstimationTest, PackedMlaSharesOneRowAndChargesOnlyOwnedIndices) {
+  ModelArgs args;
+  args.model_type("glm_moe_dsa")
+      .n_layers(2)
+      .enable_mla(true)
+      .n_heads(8)
+      .n_kv_heads(2)
+      .head_dim(576)
+      .kv_lora_rank(512)
+      .qk_rope_head_dim(64)
+      .index_n_heads(1)
+      .index_head_dim(128)
+      .index_topk(4)
+      .indexer_types({"full", "shared"});
+  auto options = make_estimate_options();
+  options.kv_cache_dtype = "int8";
+  options.indexer_cache_dtype = "int8";
+  options.kv_split_size = 2;
+  const auto capacity = estimate_kv_cache_capacity(args, options);
+  const auto& layout = *capacity.model_layout();
+  const KVCacheShape shape(capacity, layout);
+  const auto* key = layout.find_standard_row(KVCacheTensorRole::KEY);
+  ASSERT_NE(key, nullptr);
+  ASSERT_EQ(key->packing(), CachePacking::MLA_C8);
+  ASSERT_EQ(key->views().size(), 1u);
+  EXPECT_EQ(key->views().front().role, KVCacheTensorRole::VALUE);
+  EXPECT_EQ(layout.find_standard_row(KVCacheTensorRole::VALUE), nullptr);
+  EXPECT_EQ(shape.key_cache_shape(), shape.value_cache_shape());
+  EXPECT_EQ(shape.key_cache_shape().back(), 656);
+  EXPECT_EQ(shape.index_cache_shape().front(), 2 * capacity.n_blocks());
+  EXPECT_EQ(shape.index_cache_scale_shape().front(), 2 * capacity.n_blocks());
+  const auto keys = torch::empty(shape.key_cache_shape(), torch::kInt8);
+  const auto index = torch::empty(shape.index_cache_shape(), torch::kInt8);
+  const auto scale =
+      torch::empty(shape.index_cache_scale_shape(), torch::kFloat16);
+  const int64_t bytes = 2 * keys.nbytes() + index.nbytes() + scale.nbytes();
+  EXPECT_EQ(bytes, capacity.n_blocks() * standard_block_bytes(capacity));
+  EXPECT_LE(bytes, options.cache_size_in_bytes);
+  EXPECT_GT(bytes + standard_block_bytes(capacity),
+            options.cache_size_in_bytes);
+}
+#endif
+
 TEST(KVCacheEstimationTest, RuntimeBudgetUsesMinimumAcrossWorkers) {
   ModelArgs model_args = make_standard_args();
   runtime::Options runtime_options;
@@ -689,17 +733,19 @@ TEST(ModelCacheLayoutTest, StorageBoundaryPreservesUnequalStateDimensions) {
   options.linear_conv_state_len = 5;
   options.linear_ssm_checkpoint_stride = 3;
   const ModelCacheLayout layout = ModelCacheLayout::for_storage(args, options);
-  ASSERT_TRUE(layout.conv_state_shape().has_value());
-  ASSERT_TRUE(layout.ssm_state_shape().has_value());
+  const auto* conv = layout.find_standard_row(KVCacheTensorRole::CONV);
+  const auto* ssm = layout.find_standard_row(KVCacheTensorRole::SSM);
+  ASSERT_NE(conv, nullptr);
+  ASSERT_NE(ssm, nullptr);
 #if defined(USE_MUSA)
-  EXPECT_EQ(*layout.conv_state_shape(), (std::vector<int64_t>{768, 5}));
+  EXPECT_EQ(conv->shape(), (std::vector<int64_t>{768, 5}));
 #else
-  EXPECT_EQ(*layout.conv_state_shape(), (std::vector<int64_t>{5, 768}));
+  EXPECT_EQ(conv->shape(), (std::vector<int64_t>{5, 768}));
 #endif
 #if defined(USE_MUSA) || defined(USE_MLU)
-  EXPECT_EQ(*layout.ssm_state_shape(), (std::vector<int64_t>{4, 128, 64}));
+  EXPECT_EQ(ssm->shape(), (std::vector<int64_t>{4, 128, 64}));
 #else
-  EXPECT_EQ(*layout.ssm_state_shape(), (std::vector<int64_t>{4, 64, 128}));
+  EXPECT_EQ(ssm->shape(), (std::vector<int64_t>{4, 64, 128}));
 #endif
   EXPECT_EQ(layout.linear_ssm_checkpoint_stride(), 3);
 }
@@ -711,14 +757,16 @@ TEST(ModelCacheLayoutTest, EqualStateDimensionsKeepExistingGeometry) {
   CacheLayoutOptions options;
   options.block_size = 16;
   const ModelCacheLayout layout(args, options);
-  ASSERT_TRUE(layout.conv_state_shape().has_value());
-  ASSERT_TRUE(layout.ssm_state_shape().has_value());
+  const auto* conv = layout.find_standard_row(KVCacheTensorRole::CONV);
+  const auto* ssm = layout.find_standard_row(KVCacheTensorRole::SSM);
+  ASSERT_NE(conv, nullptr);
+  ASSERT_NE(ssm, nullptr);
 #if defined(USE_MUSA)
-  EXPECT_EQ(*layout.conv_state_shape(), (std::vector<int64_t>{1024, 2}));
+  EXPECT_EQ(conv->shape(), (std::vector<int64_t>{1024, 2}));
 #else
-  EXPECT_EQ(*layout.conv_state_shape(), (std::vector<int64_t>{2, 1024}));
+  EXPECT_EQ(conv->shape(), (std::vector<int64_t>{2, 1024}));
 #endif
-  EXPECT_EQ(*layout.ssm_state_shape(), (std::vector<int64_t>{4, 128, 128}));
+  EXPECT_EQ(ssm->shape(), (std::vector<int64_t>{4, 128, 128}));
 }
 
 TEST(KVCacheEstimationTest, ReservesLinearAttentionState) {
@@ -2826,6 +2874,9 @@ TEST(KVCacheEstimationTest, ExplicitNzChoiceIgnoresPrefixConfigForMtpDraft) {
     EXPECT_EQ(storage_shape.key_cache_shape(), expected_key);
     EXPECT_EQ(storage_shape.value_cache_shape(), expected_value);
     EXPECT_EQ(retained.slot_size(), use_nz ? 352 : 296);
+    const auto* key = retained.find_standard_row(KVCacheTensorRole::KEY);
+    ASSERT_NE(key, nullptr);
+    EXPECT_EQ(key->alignment_elements(), use_nz ? 16 : 1);
   }
 }
 
@@ -2873,8 +2924,10 @@ TEST(KVCacheEstimationTest, RuntimeNzSelectionPreservesMtpPhysicalFormat) {
     const KVCacheCapacity direct =
         estimate_kv_cache_capacity(args, explicit_options);
     EXPECT_EQ(direct.model_layout()->use_npu_nz_layout(), enable_prefix_cache);
-    EXPECT_EQ(direct.model_layout()->key_block_shape(),
-              retained.key_block_shape());
+    EXPECT_EQ(direct.model_layout()
+                  ->find_standard_row(KVCacheTensorRole::KEY)
+                  ->shape(),
+              retained.find_standard_row(KVCacheTensorRole::KEY)->shape());
   }
 }
 #endif
