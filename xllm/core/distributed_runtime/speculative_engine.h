@@ -16,6 +16,7 @@ limitations under the License.
 #pragma once
 
 #include "common/macros.h"
+#include "core/framework/speculative/eagle_draft_input.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "engine.h"
 #include "framework/batch/batch_group.h"
@@ -55,6 +56,11 @@ class SpeculativeEngineBase : public Engine {
 
   const ModelArgs& model_args() const override { return model_args_; }
 
+  bool accepts_eagle_draft(const EagleDraftInput& input) const override {
+    return input.valid_handoff(
+        draft_vocab_size_, draft_hidden_size_, draft_dtype_);
+  }
+
   // Return the options used by the target engine.
   const runtime::Options& options() const { return engine_->options(); }
 
@@ -86,6 +92,9 @@ class SpeculativeEngineBase : public Engine {
   std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
   std::unique_ptr<TargetEngine> engine_;
   ModelArgs model_args_;
+  int64_t draft_vocab_size_ = 0;
+  int64_t draft_hidden_size_ = 0;
+  torch::ScalarType draft_dtype_ = torch::ScalarType::Undefined;
 };
 
 }  // namespace xllm

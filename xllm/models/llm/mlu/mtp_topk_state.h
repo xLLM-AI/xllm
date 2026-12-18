@@ -82,6 +82,35 @@ class MluMtpTopkState final : public ::xllm::MtpTopkState {
     return std::make_shared<MluMtpTopkState>(std::move(moved_states));
   }
 
+  MtpTopkStatePtr gather_topk(
+      std::span<const TopkSource> sources) const override {
+    LayerStates result(layer_states_.size());
+    for (size_t i = 0; i < layer_states_.size(); ++i) {
+      if (!layer_states_[i]) {
+        continue;
+      }
+      std::vector<torch::Tensor> tables, lengths;
+      for (const auto& [state, row] : sources) {
+        const auto* source = dynamic_cast<const MluMtpTopkState*>(state);
+        if (!source || source->layer_states_.size() != layer_states_.size() ||
+            !source->layer_states_[i]) {
+          return nullptr;
+        }
+        const auto& layer = *source->layer_states_[i];
+        if (layer.block_tables().size(/*dim=*/1) !=
+            layer_states_[i]->block_tables().size(/*dim=*/1)) {
+          return nullptr;
+        }
+        tables.push_back(
+            layer.block_tables().narrow(/*dim=*/0, row, /*length=*/1));
+        lengths.push_back(
+            layer.context_lens().narrow(/*dim=*/0, row, /*length=*/1));
+      }
+      result[i].emplace(torch::cat(tables), torch::cat(lengths));
+    }
+    return std::make_shared<MluMtpTopkState>(std::move(result));
+  }
+
   MtpTopkStatePtr index_select_rows(const torch::Tensor& index) const override {
     LayerStates selected_states;
     selected_states.reserve(layer_states_.size());

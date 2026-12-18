@@ -122,7 +122,8 @@ void VlmExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
                                           ModelParams& params) {
   // Decode-only double-buffer graph prewarm. A prefill-only graph executor
   // must not prewarm decode slots. The worker gates this on decode-phase input.
-  if (llm_executor_ && options_.enable_graph()) {
+  if (llm_executor_ && options_.enable_graph() &&
+      (positions.dim() == 1 || params.meta.q_max_seq_len <= 1)) {
     llm_executor_->prepare_graph_input(
         tokens, collapse_mrope_decode_positions(positions), kv_caches, params);
   }

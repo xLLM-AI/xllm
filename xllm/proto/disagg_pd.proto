@@ -274,7 +274,8 @@ message DisaggGenerationsRequest {
   string x_request_id = 11;
   string x_request_time = 12;
   // MTP bootstrap state for the first decode draft extend.
-  Tensor mtp_bootstrap_embedding = 14;
+  reserved 14;
+  reserved "mtp_bootstrap_embedding";
   // Number of prompt tokens served from the prefill prefix cache.
   int32 num_cached_tokens = 15;
   repeated KVTransferGroup source_groups = 20;
@@ -283,6 +284,7 @@ message DisaggGenerationsRequest {
   string reservation_id = 22;
   // Relative to the token index, computed from the image grid during Prefill.
   int32 mrope_position_delta = 23;
+  EagleDraftInput eagle_draft_input = 24;
 }
 
 message DisaggGenerationsRequests {

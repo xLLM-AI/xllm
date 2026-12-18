@@ -35,36 +35,20 @@ class EmbeddingCache final {
     // current real position from this offset.
     int32_t token_id = -1;
     int32_t position_offset = 0;
-    std::vector<int32_t> accepted_token_ids_;
-    torch::Tensor accepted_embeddings_;
-    torch::Tensor prefill_mrope_position_;
   };
 
   explicit EmbeddingCache(int32_t total_nums);
 
   DISALLOW_COPY_AND_ASSIGN(EmbeddingCache);
 
-  void write_prefill_target_context(
-      const std::vector<int32_t>& embedding_ids,
-      const std::vector<std::string>& request_ids,
-      Slice<int64_t> next_tokens,
-      const torch::Tensor& target_hidden_states = {},
-      const torch::Tensor& mrope_positions = {});
+  void write_prefill_target_context(const std::vector<int32_t>& embedding_ids,
+                                    const std::vector<std::string>& request_ids,
+                                    Slice<int64_t> next_tokens);
 
-  void write_mtp_bootstrap_context(int32_t embedding_id,
-                                   const std::string& request_id,
-                                   int32_t token_id,
-                                   const torch::Tensor& embedding,
-                                   const torch::Tensor& mrope_position);
-
-  // Writes target validate output after rejection sampling. accepted_tokens is
-  // a contiguous accepted prefix padded by -1; target_hidden_states keeps the
-  // corresponding target hidden states for the next draft extend input.
   void write_target_context(
       const std::vector<int32_t>& embedding_ids,
       const std::vector<std::string>& request_ids,
       const torch::Tensor& accepted_tokens,
-      const torch::Tensor& target_hidden_states = {},
       std::span<const size_t> failed_sequence_indices = {});
 
   std::vector<DecodeState> read_decode_states(

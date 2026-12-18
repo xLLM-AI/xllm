@@ -18,6 +18,7 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <limits>
 
 #include "core/common/constants.h"
@@ -45,15 +46,13 @@ DecodeBatchContext make_decode_batch_context(const ForwardInput& input) {
   if (input.token_ids_host.defined()) {
     ctx.token_ids = tensor_slice(input.token_ids_host);
   }
-  ctx.num_rope_axes =
-      input.positions_host.dim() == 2 ? input.positions_host.size(0) : 1;
-  CHECK(ctx.num_rope_axes == 1 || ctx.num_rope_axes == 3)
-      << "positions must be one- or three-axis, axes=" << ctx.num_rope_axes;
-  ctx.positions = tensor_slice(input.positions_host);
-  CHECK_GE(static_cast<int32_t>(ctx.positions.size()), ctx.num_requests)
-      << "positions size is smaller than num_requests, positions_size="
-      << ctx.positions.size() << ", num_requests=" << ctx.num_requests;
-
+  const auto& positions = input.positions_host;
+  const auto stride = positions.size(/*dim=*/-1);
+  CHECK_GE(stride, ctx.num_requests);
+  const auto axes = positions.dim() == 2 ? positions.size(/*dim=*/0) : 1;
+  CHECK(axes == 1 || axes == 3) << "Expected one or three position axes";
+  ctx.mrope_stride_ = axes == 3 ? stride : 0;
+  ctx.positions = tensor_slice(positions);
   ctx.kv_seq_lens = input.input_params.attention.host.kv_seq_lens;
   CHECK_GE(ctx.kv_seq_lens.size(), static_cast<size_t>(ctx.num_requests));
   const auto& multi_block_tables = input.input_params.multi_block_tables;
@@ -97,6 +96,9 @@ void prepare_decode_buffers(DecodeBuildBuffers& buffers,
   buffers.build_execution_batch = ctx.build_execution_batch;
   buffers.out_token_ids.reserve(emit_token ? num_tokens : 0);
   buffers.out_positions.reserve(num_tokens);
+  if (ctx.mrope_stride_ != 0) {
+    buffers.out_mrope_positions_.resize(3 * num_tokens);
+  }
   buffers.out_new_cache_slots.reserve(num_tokens);
   if (!ctx.shared_full_block_tables.empty()) {
     buffers.out_shared_full_slot_mapping.reserve(num_tokens);
@@ -163,6 +165,16 @@ int32_t append_decode_token(const DecodeBatchContext& ctx,
 
   if (buf.emit_token_) {
     buf.out_token_ids.emplace_back(token_input.token_id);
+  }
+  if (!buf.out_mrope_positions_.empty()) {
+    const size_t stride = buf.out_mrope_positions_.size() / 3;
+    const size_t offset = buf.out_positions.size();
+    buf.out_mrope_positions_[offset] = model_position;
+    for (size_t axis = 1; axis < 3; ++axis) {
+      buf.out_mrope_positions_[axis * stride + offset] =
+          ctx.positions[axis * ctx.mrope_stride_ + request_id] +
+          token_input.position_offset;
+    }
   }
   buf.out_positions.emplace_back(model_position);
   buf.out_new_cache_slots.emplace_back(cache_slot);
@@ -253,7 +265,12 @@ std::pair<int32_t, int32_t> resolve_token_with_position_offset(
 void set_token_position_tensors(ForwardInput& input,
                                 const DecodeBuildBuffers& buf) {
   const auto& mrope_positions = buf.out_mrope_positions_;
-  if (mrope_positions.empty()) {
+  // Compare on the host before transfer so graph replay never needs a device
+  // sync.
+  if (mrope_positions.empty() ||
+      std::equal(mrope_positions.begin() + buf.out_positions.size(),
+                 mrope_positions.end(),
+                 mrope_positions.begin())) {
     input.positions_host = make_pinned_cpu_tensor(buf.out_positions);
   } else {
     input.positions_host =

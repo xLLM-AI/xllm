@@ -51,3 +51,8 @@ message Tensor {
 message TensorList {
   repeated Tensor tensors = 1;
 }
+
+message EagleDraftInput {
+  Tensor token_ids = 1;
+  Tensor hidden_states = 2;
+}
