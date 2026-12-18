@@ -91,15 +91,14 @@ DEFINE_int64(dit_generation_image_area_max,
              "requests. If set to 0, there is no limit.");
 // --- dit vae tiling ---
 
-DEFINE_bool(
-    dit_enable_vae_tiling,
-    false,
-    "whether enable vae tiling, currently only support qwen-image-edit-plus");
+DEFINE_bool(dit_enable_vae_tiling,
+            false,
+            "Enable VAE tiling for Qwen Image Edit and Edit Plus.");
 
-DEFINE_int64(
-    dit_vae_image_size,
-    1048576,
-    "Qwen Image Edit Plus VAE image size used to calculate dimensions.");
+DEFINE_int64(dit_vae_image_size,
+             1048576,
+             "Target pixel area per VAE reference image for Qwen Image Edit "
+             "and Edit Plus.");
 
 DEFINE_bool(dit_sparse_attention_enabled,
             false,

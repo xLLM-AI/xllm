@@ -113,6 +113,10 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
   const DiTModelPolicy& policy = *find_dit_model_policy(context.model_type());
   const bool minimax_h3 = policy.minimax_h3;
   py::kwargs pipeline_args;
+  if (policy.image_vae_options) {
+    pipeline_args["vae_image_size"] = config.dit_vae_image_size();
+    pipeline_args["vae_tiling"] = config.dit_enable_vae_tiling();
+  }
   if (policy.dual_transformer) {
     pipeline_args["dual_transformer"] = context.has_component("transformer_2");
   }

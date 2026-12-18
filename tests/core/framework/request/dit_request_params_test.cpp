@@ -124,6 +124,13 @@ bool VerifyFailsWithInvalidArgument(const DiTRequestParams& params) {
   return !valid && error_code == StatusCode::INVALID_ARGUMENT;
 }
 
+TEST(DiTRequestParamsTest, RejectsNegativeImageCountBeforeBatching) {
+  proto::ImageGenerationRequest request = MakeImageRequest();
+  request.mutable_parameters()->set_num_images_per_prompt(-1);
+  const DiTRequestParams params(request, /*x_rid=*/"rid", /*x_rtime=*/"rtime");
+  EXPECT_TRUE(VerifyFailsWithInvalidArgument(params));
+}
+
 TEST(DiTRequestParamsTest, LegacyImagesMapToOrderedUnknownSources) {
   proto::ImageGenerationRequest request = MakeImageRequest();
   request.mutable_input()->add_images(kTinyPngBase64);
