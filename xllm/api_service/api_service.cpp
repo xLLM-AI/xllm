@@ -898,9 +898,9 @@ void APIService::AudioTranslationHttp(
       "AudioTranslation");
 }
 
-void APIService::begin_shutdown() {
+void APIService::prepare_for_shutdown() {
   if (video_generation_service_impl_) {
-    video_generation_service_impl_->begin_shutdown();
+    video_generation_service_impl_->prepare_for_shutdown();
   }
 }
 
@@ -917,10 +917,11 @@ void APIService::VideoGeneration(::google::protobuf::RpcController* controller,
       "VideoGeneration");
 }
 
-void APIService::VideosHttp(::google::protobuf::RpcController* controller,
-                            const proto::HttpRequest*,
-                            proto::HttpResponse*,
-                            ::google::protobuf::Closure* done) {
+void APIService::AsyncVideoGenerationHttp(
+    ::google::protobuf::RpcController* controller,
+    const proto::HttpRequest*,
+    proto::HttpResponse*,
+    ::google::protobuf::Closure* done) {
   auto* ctrl = static_cast<brpc::Controller*>(controller);
   api_service::ensure_http_x_request_id(ctrl);
   request_in_metric(nullptr);

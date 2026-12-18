@@ -33,7 +33,7 @@ class VideoGenerationServiceImpl final
   VideoGenerationServiceImpl(DiTMaster* master,
                              const std::vector<std::string>& models);
 
-  void begin_shutdown();
+  void prepare_for_shutdown();
   void process_async_impl(std::shared_ptr<VideoGenerationCall> call);
   void process_jobs(brpc::Controller* ctrl, google::protobuf::Closure* done);
 
