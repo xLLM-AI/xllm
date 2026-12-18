@@ -80,7 +80,6 @@ class DsaMetadata:
     actual_seq_lengths_kv: torch.Tensor
     actual_seq_lengths_query: torch.Tensor
     kv_cu_seq_lens: torch.Tensor
-    max_query_len: int
     max_seq_len: int
 
     start_pos: torch.Tensor
@@ -337,7 +336,6 @@ class DsaMetadataBuilder:
             actual_seq_lengths_kv=kv,
             actual_seq_lengths_query=torch.tensor(q_cu_seq_lens, dtype=torch.int32, device="cpu"),
             kv_cu_seq_lens=torch.cat((zero, kv.cumsum(0, dtype=torch.int32))),
-            max_query_len=max(q_lens, default=0),
             max_seq_len=max(max_seq_len, max(kv_seq_lens, default=0)),
             start_pos=kv - q,
             compressed_positions=compressed_positions,

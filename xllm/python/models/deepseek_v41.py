@@ -1298,35 +1298,6 @@ class DeepseekV41Model(nn.Module):
             )
         return self._decode_tp_collectives.capture_context()
 
-    @staticmethod
-    def _compute_engram_hashes(
-        hash_state: EngramHashState,
-        backend: Any,
-        metadata: Any,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        replay_history: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        dsa = getattr(metadata, "dsa_metadata", None)
-        swa_group = backend.swa_group_metadata(dsa)
-        if swa_group is None or not hash_state.ensure_cache(swa_group.cache):
-            return None, None
-        q_cu = dsa.actual_seq_lengths_query
-        dead = image_sentinel_mask(input_ids)
-        hashes = hash_state(
-            input_ids,
-            positions,
-            q_cu,
-            dead,
-            swa_group.slot_mapping,
-            swa_group.block_table,
-            swa_group.block_size,
-            unit_query_rows=q_cu[:-1] if dsa.query_aligned_token_slots and dsa.max_query_len == 1 else None,
-            replay_history=replay_history,
-            replay_requests=dsa.compressed_write_floors,
-        )
-        return hashes, ~dead
-
     def _decoder_replay_lengths(self, metadata: Any) -> tuple[list[int], list[int], list[int]]:
         dsa = metadata.dsa_metadata
         starts = getattr(metadata, "decoder_replay_starts", ())
@@ -1367,9 +1338,28 @@ class DeepseekV41Model(nn.Module):
             return None, None, {}
         prefetched_engram: dict[int, tuple[torch.Tensor, torch.npu.Event]] = {}
         prefetch_stream = self._engram_prefetch_stream
-        engram_hashes, engram_mask = self._compute_engram_hashes(
-            self.engram_hash, backend, metadata, input_ids, positions, replay_history
-        )
+        dsa = getattr(metadata, "dsa_metadata", None)
+        engram_hashes = engram_mask = None
+        if (
+            dsa is not None
+            and (swa_group := backend.swa_group_metadata(dsa)) is not None
+            and self.engram_hash.ensure_cache(swa_group.cache)
+        ):
+            q_cu = dsa.actual_seq_lengths_query
+            dead = image_sentinel_mask(input_ids)
+            engram_hashes = self.engram_hash(
+                input_ids,
+                positions,
+                q_cu,
+                dead,
+                swa_group.slot_mapping,
+                swa_group.block_table,
+                swa_group.block_size,
+                unit_query_rows=q_cu[:-1] if dsa.query_aligned_token_slots else None,
+                replay_history=replay_history,
+                replay_requests=dsa.compressed_write_floors,
+            )
+            engram_mask = ~dead
         lookup_hashes = engram_hashes
         dp_scatter = None
         if self.engram_storage == ENGRAM_STORAGE_INT8 and self.cfg.dp_size > 1 and not self.engram_host_offload:
