@@ -80,8 +80,6 @@ py::dict build_generation_params(const DiTGenerationParams& params) {
   result["seed_is_set"] = params.seed_is_set;
   result["max_sequence_length"] = params.max_sequence_length;
   result["strength"] = params.strength;
-  result["enable_cfg_renorm"] = params.enable_cfg_renorm;
-  result["cfg_renorm_min"] = params.cfg_renorm_min;
   result["audio_duration_frames"] = params.audio_duration_frames;
   result["audio_steps"] = params.audio_steps;
   result["audio_guidance_method"] = params.audio_guidance_method;

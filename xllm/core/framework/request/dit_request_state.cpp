@@ -41,8 +41,6 @@ bool DiTGenerationParams::to_proto(
   }
   proto_params->set_max_sequence_length(max_sequence_length);
   proto_params->set_strength(strength);
-  proto_params->set_enable_cfg_renorm(enable_cfg_renorm);
-  proto_params->set_cfg_renorm_min(cfg_renorm_min);
   proto_params->set_num_frames(num_frames);
   proto_params->set_video_fps(video_fps);
   proto_params->set_guidance_scale_2(guidance_scale_2);
@@ -81,8 +79,6 @@ bool DiTGenerationParams::from_proto(
   }
   decoded_params.max_sequence_length = proto_params.max_sequence_length();
   decoded_params.strength = proto_params.strength();
-  decoded_params.enable_cfg_renorm = proto_params.enable_cfg_renorm();
-  decoded_params.cfg_renorm_min = proto_params.cfg_renorm_min();
   decoded_params.num_frames = proto_params.num_frames();
   decoded_params.video_fps = proto_params.video_fps();
   decoded_params.guidance_scale_2 = proto_params.guidance_scale_2();
