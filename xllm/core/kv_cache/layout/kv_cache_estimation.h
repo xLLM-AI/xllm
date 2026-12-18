@@ -50,6 +50,8 @@ struct KVCacheEstimateContext {
   int64_t reserved_memory_bytes = 0;
 };
 
+// Both estimation APIs taking these options use backend-neutral geometry.
+// Use the runtime::Options overload when FlashInfer padding may be required.
 struct KVCacheEstimateOptions {
   KPoolCacheLayout kpool_layout = default_kpool_layout();
   torch::ScalarType dtype = torch::kBFloat16;

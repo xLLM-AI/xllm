@@ -119,7 +119,7 @@ class FlashInferFp8KVBackend(FlashInferBackend):
                 )
         if geometry is None:
             raise ValueError("Native KV requires full-attention resident pages")
-        self._kv_caches = kv_caches
+        super().bind_kv_caches(kv_caches)
         logger.info("Native KV backend bound: %s", json.dumps(self.native_kv_runtime_info(), sort_keys=True))
 
     def prepare(self, metadata: AttentionMetadata, *, graph_mode: bool = False) -> None:

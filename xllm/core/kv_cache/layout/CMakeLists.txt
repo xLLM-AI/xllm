@@ -151,6 +151,8 @@ cc_library(
     :model_cache_layout
     :vmm_kv_page_layout
     :common
+    :config
+    :platform
     glog::glog
     proto::xllm_proto
     torch
@@ -165,6 +167,7 @@ cc_library(
     kv_cache_estimation.cpp
   DEPS
     :runtime_options
+    :kv_cache_shape
     :util
     :common
     :config

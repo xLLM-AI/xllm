@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include "core/runtime/options.h"
+
 #if defined(USE_NPU)
 #include <pybind11/embed.h>
 
@@ -1133,13 +1135,12 @@ TEST(KVCacheTest, DraftShapeBorrowsSharedArenaCapabilityAndLogicalCapacity) {
   ModelArgs draft_args;
   draft_args.n_layers(1).n_heads(4).n_kv_heads(2).head_dim(16);
 
-  const KVCacheShape draft =
-      build_speculative_draft_kv_cache_shape(target,
-                                             KVCacheCapacity{},
-                                             draft_args,
-                                             /*block_size=*/16,
-                                             /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"auto");
+  const KVCacheShape draft = build_speculative_draft_kv_cache_shape(
+      target,
+      KVCacheCapacity{},
+      draft_args,
+      runtime::Options().block_size(/*value=*/16),
+      /*draft_world_size=*/1);
 
   EXPECT_EQ(draft.shared_draft_layers(), 1);
   EXPECT_EQ(draft.shared_slab_count(), 0);
@@ -2248,13 +2249,12 @@ TEST_P(DcpIndexerShapeTest, DraftUsesItsOwnSplitWithTargetBlockCount) {
   draft_capacity.kv_split_size(effective_kv_split_size())
       .enable_indexer_cache_quant(true);
 
-  const KVCacheShape draft_shape =
-      build_speculative_draft_kv_cache_shape(target_shape,
-                                             draft_capacity,
-                                             model_args,
-                                             /*block_size=*/16,
-                                             /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"auto");
+  const KVCacheShape draft_shape = build_speculative_draft_kv_cache_shape(
+      target_shape,
+      draft_capacity,
+      model_args,
+      runtime::Options().block_size(/*value=*/16),
+      /*draft_world_size=*/1);
 
   EXPECT_EQ(draft_shape.key_cache_shape(), target_shape.key_cache_shape());
   ASSERT_TRUE(draft_shape.has_index_cache_shape());

@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/model/model_type.h"
+#include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 #include "core/platform/platform.h"
 #include "core/runtime/options.h"
@@ -755,6 +756,63 @@ int64_t KVCacheEstimator::estimate_memory_budget(
   return cache_size_in_bytes;
 }
 
+namespace {
+
+KVCacheCapacity estimate_layout_capacity(
+    std::shared_ptr<const ModelCacheLayout> model_layout,
+    const KVCacheEstimateOptions& options) {
+  CHECK_GT(options.cache_size_in_bytes, 0)
+      << "Available kv cache size must be greater than 0";
+  KVCacheCapacity kv_cache_cap;
+  kv_cache_cap.cache_size_in_bytes(options.cache_size_in_bytes);
+  const ModelCacheLayout& layout = *model_layout;
+  const bool enable_dsv4_estimation = layout.is_grouped();
+  if (options.draft_model_args != nullptr) {
+    CHECK(enable_dsv4_estimation) << "DSV4 speculative kv cache estimation "
+                                     "only supports DeepSeek V4 target";
+  }
+  kv_cache_cap.model_layout(std::move(model_layout))
+      .slot_size(layout.slot_size())
+      .scale_slot_size(layout.scale_slot_size())
+      .full_kv_dtype(layout.full_kv_dtype())
+      .index_slot_size(layout.index_slot_size())
+      .index_block_bytes(layout.index_block_bytes())
+      .kpool_layout(layout.kpool_layout())
+      .enable_indexer_cache_quant(layout.enable_indexer_cache_quant())
+      .enable_mla_kv_cache_quant(layout.enable_mla_kv_cache_quant())
+      .linear_slot_size(layout.linear_slot_size())
+      .linear_conv_state_len(layout.linear_conv_state_len())
+      .linear_ssm_checkpoint_stride(layout.linear_ssm_checkpoint_stride())
+      .kpool_tail_len(layout.kpool_tail_len())
+      .kpool_tail_slot_size(layout.kpool_tail_slot_size())
+      .n_layers(layout.num_layers())
+      .block_size(layout.block_size())
+      .kv_split_size(layout.kv_split_size());
+  if (layout.kpool_tail_slot_size() > 0) {
+    CHECK_EQ(options.layerwise_split_size, 1)
+        << "Compressed KPool requires owned layer caches.";
+  }
+
+  if (enable_dsv4_estimation) {
+    init_dsv4_counts(layout, options, kv_cache_cap);
+  } else {
+    init_standard_counts(layout, options, &kv_cache_cap);
+  }
+  return kv_cache_cap;
+}
+
+std::shared_ptr<ModelCacheLayout> make_runtime_cache_layout(
+    const ModelArgs& model_args,
+    const KVCacheEstimateOptions& options) {
+  CacheLayoutOptions layout = cache_layout_options(model_args, options);
+  layout.n_local_kv_heads.reset();
+  layout.n_local_linear_k_heads.reset();
+  layout.n_local_linear_v_heads.reset();
+  return std::make_shared<ModelCacheLayout>(model_args, layout);
+}
+
+}  // namespace
+
 KVCacheCapacity KVCacheEstimator::estimate(
     const runtime::Options& options,
     const KVCacheEstimateContext& context) const {
@@ -800,67 +858,15 @@ KVCacheCapacity KVCacheEstimator::estimate(
     estimate_options.layerwise_split_size = options.layerwise_split_size();
   }
 
-  return estimate(std::move(estimate_options));
+  auto layout = make_runtime_cache_layout(model_args_, estimate_options);
+  pad_kv_cache_for_flashinfer(options, *layout);
+  return estimate_layout_capacity(std::move(layout), estimate_options);
 }
-
-namespace {
-
-KVCacheCapacity estimate_layout_capacity(
-    std::shared_ptr<const ModelCacheLayout> model_layout,
-    const KVCacheEstimateOptions& options) {
-  KVCacheCapacity kv_cache_cap;
-  kv_cache_cap.cache_size_in_bytes(
-      std::max<int64_t>(options.cache_size_in_bytes, 0));
-  CHECK_GT(kv_cache_cap.cache_size_in_bytes(), 0)
-      << "Available kv cache size must be greater than 0";
-  const ModelCacheLayout& layout = *model_layout;
-  const bool enable_dsv4_estimation = layout.is_grouped();
-  if (options.draft_model_args != nullptr) {
-    CHECK(enable_dsv4_estimation) << "DSV4 speculative kv cache estimation "
-                                     "only supports DeepSeek V4 target";
-  }
-  kv_cache_cap.model_layout(std::move(model_layout))
-      .slot_size(layout.slot_size())
-      .scale_slot_size(layout.scale_slot_size())
-      .full_kv_dtype(layout.full_kv_dtype())
-      .index_slot_size(layout.index_slot_size())
-      .index_block_bytes(layout.index_block_bytes())
-      .kpool_layout(layout.kpool_layout())
-      .enable_indexer_cache_quant(layout.enable_indexer_cache_quant())
-      .enable_mla_kv_cache_quant(layout.enable_mla_kv_cache_quant())
-      .linear_slot_size(layout.linear_slot_size())
-      .linear_conv_state_len(layout.linear_conv_state_len())
-      .linear_ssm_checkpoint_stride(layout.linear_ssm_checkpoint_stride())
-      .kpool_tail_len(layout.kpool_tail_len())
-      .kpool_tail_slot_size(layout.kpool_tail_slot_size())
-      .n_layers(layout.num_layers())
-      .block_size(layout.block_size())
-      .kv_split_size(layout.kv_split_size());
-  if (layout.kpool_tail_slot_size() > 0) {
-    CHECK_EQ(options.layerwise_split_size, 1)
-        << "Compressed KPool requires owned layer caches.";
-  }
-
-  if (enable_dsv4_estimation) {
-    init_dsv4_counts(layout, options, kv_cache_cap);
-  } else {
-    init_standard_counts(layout, options, &kv_cache_cap);
-  }
-  return kv_cache_cap;
-}
-
-}  // namespace
 
 KVCacheCapacity KVCacheEstimator::estimate(
     KVCacheEstimateOptions options) const {
-  CacheLayoutOptions layout_options =
-      cache_layout_options(model_args_, options);
-  // Runtime consumers provide topology; the model adapter alone resolves heads.
-  layout_options.n_local_kv_heads.reset();
-  layout_options.n_local_linear_k_heads.reset();
-  layout_options.n_local_linear_v_heads.reset();
   return estimate_layout_capacity(
-      std::make_shared<ModelCacheLayout>(model_args_, layout_options), options);
+      make_runtime_cache_layout(model_args_, options), options);
 }
 
 KVCacheCapacity estimate_kv_cache_capacity(

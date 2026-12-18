@@ -76,6 +76,7 @@ class FlashInferBackend(AttentionBackend):
         )
 
         self._kv_caches: list[LayerCache] = []
+        self._first_key_cache: torch.Tensor | None = None
         self._metadata: AttentionMetadata | None = None
         self._active_decode_wrapper = self._decode_wrapper
         self._active_paged_wrapper: flashinfer.BatchPrefillWithPagedKVCacheWrapper | None = None
@@ -87,27 +88,28 @@ class FlashInferBackend(AttentionBackend):
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         if not kv_caches:
             raise ValueError("FlashInferBackend requires at least one KV cache")
-        expected = (self.num_kv_heads, self.head_dim)
+        physical_dim = None
+        first_key_cache = None
         for layer_id, cache in enumerate(kv_caches):
             for tensor in (cache.key, cache.value):
-                if tensor is not None and tensor.numel() and tensor.shape[-2:] != expected:
-                    raise ValueError(
-                        f"layer {layer_id}: expected KV cache head shape {expected}, got {tensor.shape[-2:]}"
-                    )
+                if tensor is None or not tensor.numel():
+                    continue
+                if first_key_cache is None and tensor is cache.key:
+                    first_key_cache = tensor
+                if physical_dim is None:
+                    physical_dim = tensor.size(-1)
+                    if physical_dim < self.head_dim:
+                        raise ValueError("KV cache head width is smaller than the logical head dimension")
+                if tuple(tensor.shape[-2:]) != (self.num_kv_heads, physical_dim):
+                    raise ValueError(f"layer {layer_id}: KV cache must use physical head_dim={physical_dim}")
+        self._first_key_cache = first_key_cache
         self._kv_caches = kv_caches
 
     @property
     def page_size(self) -> int:
-        if not self._kv_caches:
-            raise RuntimeError("KV caches are not bound")
-        cache = next(
-            (cache for cache in self._kv_caches if cache.key is not None and cache.key.numel()),
-            None,
-        )
-        if cache is None:
+        if self._first_key_cache is None:
             raise RuntimeError("no full-attention KV cache is bound")
-        k_cache = cache.key
-        return k_cache.size(1) if k_cache.dim() >= 2 else 1
+        return self._first_key_cache.size(1)
 
     def _paged_query_plan_inputs(
         self, metadata: AttentionMetadata, graph_mode: bool
@@ -154,6 +156,8 @@ class FlashInferBackend(AttentionBackend):
         if not self._kv_caches:
             raise RuntimeError("KV caches are not bound")
 
+        key_cache = self._first_key_cache
+        head_dim = self.head_dim if key_cache is None else key_cache.size(-1)
         self._metadata = metadata
         self._active_paged_wrapper = None
         if metadata.is_prefill:
@@ -162,7 +166,7 @@ class FlashInferBackend(AttentionBackend):
                 metadata.kv_cu_seq_lens,
                 self.num_heads,
                 self.num_kv_heads,
-                self.head_dim,
+                head_dim,
                 causal=self.causal,
                 sm_scale=self.scale,
                 window_left=self.sliding_window - 1,
@@ -178,7 +182,7 @@ class FlashInferBackend(AttentionBackend):
                 last_page,
                 self.num_heads,
                 self.num_kv_heads,
-                self.head_dim,
+                head_dim,
                 self.page_size,
                 causal=self.causal,
                 sm_scale=self.scale,
@@ -196,7 +200,7 @@ class FlashInferBackend(AttentionBackend):
                 metadata.paged_kv_last_page_len,
                 self.num_heads,
                 self.num_kv_heads,
-                self.head_dim,
+                head_dim,
                 self.page_size,
                 sm_scale=self.scale,
                 window_left=self.sliding_window - 1,
@@ -232,7 +236,7 @@ class FlashInferBackend(AttentionBackend):
                 last_page_len_host,
                 self.num_heads,
                 self.num_kv_heads,
-                self.head_dim,
+                head_dim,
                 self.page_size,
                 sm_scale=self.scale,
                 window_left=self.sliding_window - 1,
@@ -252,7 +256,7 @@ class FlashInferBackend(AttentionBackend):
             last_page_len_host,
             self.num_heads,
             self.num_kv_heads,
-            self.head_dim,
+            head_dim,
             self.page_size,
             sm_scale=self.scale,
             window_left=self.sliding_window - 1,
@@ -276,10 +280,21 @@ class FlashInferBackend(AttentionBackend):
         k_cache, v_cache = layer_cache.key, layer_cache.value
         if k_cache is None or v_cache is None:
             raise RuntimeError(f"full-attention KV cache is missing for layer {layer.layer_id}")
-        q_3d = q.view(-1, layer.num_heads, layer.head_dim)
-        # The cache writer requires packed head axes after Dynamo layout selection.
-        k_3d = k.view(-1, layer.num_kv_heads, layer.head_dim).contiguous()
-        v_3d = v.view(-1, layer.num_kv_heads, layer.head_dim).contiguous()
+        head_dim = layer.head_dim
+        q_3d = q.view(-1, layer.num_heads, head_dim)
+        k_3d = k.view(-1, layer.num_kv_heads, head_dim)
+        v_3d = v.view(-1, layer.num_kv_heads, head_dim)
+
+        padding = k_cache.size(-1) - head_dim
+        if padding:
+            # Zero padding preserves Q.K and V; scale remains based on logical D.
+            q_3d = torch.nn.functional.pad(q_3d, (0, padding))
+            k_3d = torch.nn.functional.pad(k_3d, (0, padding))
+            v_3d = torch.nn.functional.pad(v_3d, (0, padding))
+        else:
+            # The cache writer requires packed head axes after Dynamo layout selection.
+            k_3d = k_3d.contiguous()
+            v_3d = v_3d.contiguous()
         kernels.reshape_paged_cache(metadata.slot_mapping, k_3d, v_3d, k_cache, v_cache)
 
         if metadata.is_prefill:
@@ -289,4 +304,6 @@ class FlashInferBackend(AttentionBackend):
         else:
             output = self._active_decode_wrapper.run(q_3d, (k_cache, v_cache))
 
-        return output.view(-1, layer.num_heads * layer.head_dim)
+        if padding:
+            output = output[..., :head_dim].contiguous()
+        return output.view(-1, layer.num_heads * head_dim)

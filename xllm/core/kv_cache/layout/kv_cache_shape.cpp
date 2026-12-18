@@ -22,7 +22,10 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/model_config.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
+#include "core/platform/platform.h"
+#include "core/runtime/options.h"
 #include "worker.pb.h"
 
 namespace xllm {
@@ -74,6 +77,14 @@ void add_shape_to_proto(const std::vector<int64_t>& shape,
 }
 
 }  // namespace
+
+void pad_kv_cache_for_flashinfer(const runtime::Options& options,
+                                 ModelCacheLayout& layout) {
+  if (Platform::is_cuda() &&
+      ModelConfig::is_python_model_impl(options.model_impl())) {
+    layout.pad_full_kv_heads_for_flashinfer();
+  }
+}
 
 KVCacheShape::KVCacheShape(const KVCacheCapacity& capacity,
                            const ModelArgs& model_args,
@@ -346,9 +357,8 @@ KVCacheShape build_speculative_draft_kv_cache_shape(
     const KVCacheShape& target_kv_cache_shape,
     KVCacheCapacity draft_capacity,
     const ModelArgs& draft_model_args,
-    int64_t block_size,
-    int64_t draft_world_size,
-    const std::string& kv_cache_dtype) {
+    const runtime::Options& draft_options,
+    int64_t draft_world_size) {
   CHECK(!target_kv_cache_shape.key_cache_shape().empty())
       << "target KV cache shape must contain key cache shape";
   if (target_kv_cache_shape.has_grouped_cache_layout()) {
@@ -359,7 +369,7 @@ KVCacheShape build_speculative_draft_kv_cache_shape(
   draft_capacity
       .shared_draft_layers(target_kv_cache_shape.shared_draft_layers())
       .n_blocks(target_kv_cache_shape.key_cache_shape()[0])
-      .block_size(block_size)
+      .block_size(draft_options.block_size())
       .kpool_layout(target_kv_cache_shape.kpool_layout());
   if (target_kv_cache_shape.has_kpool_tail_shape()) {
     draft_capacity
@@ -368,10 +378,10 @@ KVCacheShape build_speculative_draft_kv_cache_shape(
   }
   CacheLayoutOptions options = storage_layout_options(
       draft_capacity, draft_model_args, draft_world_size);
-  options.kv_cache_dtype = kv_cache_dtype;
+  options.kv_cache_dtype = draft_options.kv_cache_dtype();
   options.mla_packed_c8.reset();
-  const ModelCacheLayout layout =
-      ModelCacheLayout::for_storage(draft_model_args, options);
+  auto layout = ModelCacheLayout::for_storage(draft_model_args, options);
+  pad_kv_cache_for_flashinfer(draft_options, layout);
   CHECK(!layout.enable_linear_attention() || has_linear_capacity)
       << "Linear drafts require an explicit linear-state capacity.";
   CHECK(!layout.enable_kpool_cache() ||

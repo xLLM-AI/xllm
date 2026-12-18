@@ -82,6 +82,8 @@ class ModelCacheLayout final {
   ModelCacheLayout(const ModelArgs& model_args,
                    const CacheLayoutOptions& options);
 
+  void pad_full_kv_heads_for_flashinfer();
+
   // Shape-only callers supply already selected state lengths and packing.
   // They share the geometry rules without requesting a capacity estimate.
   static ModelCacheLayout for_storage(const ModelArgs& model_args,
