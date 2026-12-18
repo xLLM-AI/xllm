@@ -21,7 +21,7 @@ python tools/build_fast_tokenizer_json.py --tokenizer-dir "$MODEL_PATH/tokenizer
 ## Start the service
 
 The example uses one 64 GB Ascend 910B2, BF16 weights, Diffusers 0.43.0
-and Transformers 5.23.0. For FLUX.1-dev, set `--model_impl=native` to use libtorch.
+and Transformers 5.23.0.
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0

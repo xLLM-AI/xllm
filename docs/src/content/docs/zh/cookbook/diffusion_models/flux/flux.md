@@ -21,7 +21,7 @@ python tools/build_fast_tokenizer_json.py --tokenizer-dir "$MODEL_PATH/tokenizer
 ## 启动服务
 
 以下示例使用一张 64 GB 昇腾 910B2、BF16 权重、Diffusers 0.43.0 和
-Transformers 5.23.0。FLUX.1-dev 可将 `--model_impl` 改为 `native` 使用 libtorch 实现。
+Transformers 5.23.0。
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0
