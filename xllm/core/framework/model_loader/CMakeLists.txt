@@ -24,7 +24,6 @@ cc_library(
     :model_context
     :models
     :quantization
-    $<$<BOOL:${USE_NPU}>:npu_layers>
     :tokenizer
     torch
 )

@@ -59,9 +59,8 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `enable_vmm_weights` | `bool` | `false` | Enable VMM for model weights. Independent of `enable_vmm_kvcache`. NPU only. |
-| `enable_rolling_load` | `bool` | `false` | Stream DiT layer weights through a fixed number of HBM slots. NPU only. |
+| `enable_rolling_load` | `bool` | `false` | Budget NPU weight memory for a limited number of decoder layers. Python DiT requires `false`. |
 | `rolling_load_num_cached_layers` | `int32` | `2` | Number of decoder layer weight slots to keep in HBM when `enable_rolling_load=true`. |
-| `rolling_load_num_rolling_slots` | `int32` | `-1` | Number of rolling slots used by decoder rolling load. Fixed slots are `rolling_load_num_cached_layers - rolling_load_num_rolling_slots`. `-1` means auto, `min(2, preload_count)`. Must be in `[-1, rolling_load_num_cached_layers]`. |
 
 ## KVCacheConfig
 
@@ -277,10 +276,10 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | `dit_minimax_h3_vae_decoder_partition` | `bool` | `false` | Partition the MiniMax-H3 video VAE decoder blocks between TP2 peers on the PyTorch Ref2VA path. Requires A3, TP2/SP8/VAE16, and adjacent VAE ranks within each TP2 pair. |
 | `dit_enable_vae_tiling` | `bool` | `false` | Whether to enable VAE tiling. Currently only supported for `qwen-image-edit-plus`. |
 | `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE image size used to calculate dimensions. |
-| `dit_sparse_attention_enabled` | `bool` | `false` | Whether to enable block-wise sparse attention / RainFusion for WAN. |
+| `dit_sparse_attention_enabled` | `bool` | `false` | Enable MindIE-SD RainFusion for Wan2.1 I2V. Wan2.2 requires dense attention. |
 | `dit_minimax_h3_video_vae_fp16` | `bool` | `false` | Use FP16 autocast for the Python MiniMax-H3 video VAE on NPU. Requires `dit_minimax_h3_vae_decoder_partition=false`. Checkpoint weights and audio VAE precision stay FP32. |
 | `dit_sparse_attention_sparsity` | `double` | `0.5` | Target fraction of blocks to drop in `[0.0, 1.0)`. `0.0` selects dense attention. First-frame protection can reduce the actual sparsity in MindIE-SD. |
-| `dit_sparse_attention_pool_size` | `int64` | `128` | Pooling window for block-wise masks. Python Wan requires `128`. |
+| `dit_sparse_attention_pool_size` | `int64` | `128` | Wan2.1 RainFusion requires blocks of `128` tokens. |
 | `dit_sparse_attention_sparse_start_step` | `int64` | `0` | Sparse attention step index to start sparse attention. Steps before this use dense attention. |
-| `dit_sparse_attention_version` | `string` | `"rain_fusion"` | Python Wan maps `rain_fusion` to MindIE-SD `rf_v2` and `sparse_attention` to `rf_v3`. Native Wan uses frame pairing with `aclnnRainFusionAttention` and block decomposition with `aclnnBlockSparseAttention`, respectively. |
-| `dit_sparse_attention_mask_refresh_steps` | `int64` | `1` | Recompute the block sparse mask every N diffusion steps. Python Wan requires `1`. |
+| `dit_sparse_attention_version` | `string` | `"rain_fusion"` | Wan2.1 maps `rain_fusion` to MindIE-SD `rf_v2` and `sparse_attention` to `rf_v3`. |
+| `dit_sparse_attention_mask_refresh_steps` | `int64` | `1` | Wan2.1 RainFusion recomputes the mask on each call. Set this to `1`. |

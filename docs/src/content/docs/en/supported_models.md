@@ -100,7 +100,8 @@ Diffusion models for image and video generation.
 | :--- | :---: | :---: | :---: | :--- |
 | Flux | ✅ | ❌ | ❌ | Not yet available |
 | Flux2 | ✅ | — | — | [Guide ↗](/en/cookbook/diffusion_models/flux/flux2/) |
-| Wan2.2 | ✅ | — | — | [Guide ↗](/en/cookbook/diffusion_models/wan/wan2_2/) |
+| Wan2.1 I2V (Python) | ✅ | — | ❌ | [Guide ↗](/en/cookbook/diffusion_models/wan/wan2_1/) |
+| Wan2.2 I2V (Python) | ✅ | — | ❌ | [Guide ↗](/en/cookbook/diffusion_models/wan/wan2_2/) |
 
 </div>
 

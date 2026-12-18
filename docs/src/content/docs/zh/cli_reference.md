@@ -59,9 +59,8 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | 参数名称 | 类型 | 默认值 | 参数含义 |
 |:---------|:-----|:-------|:---------|
 | `enable_vmm_weights` | `bool` | `false` | 为模型权重启用 VMM。与 `enable_vmm_kvcache` 独立，仅 NPU 支持。 |
-| `enable_rolling_load` | `bool` | `false` | 使用固定数量的 HBM 槽位按层加载 DiT 权重，仅 NPU 支持。 |
+| `enable_rolling_load` | `bool` | `false` | 按指定的解码器层数估算 NPU 权重显存预算。Python DiT 需设为 `false`。 |
 | `rolling_load_num_cached_layers` | `int32` | `2` | `enable_rolling_load=true` 时 HBM 中保留的 decoder layer 权重槽位数量。 |
-| `rolling_load_num_rolling_slots` | `int32` | `-1` | decoder rolling load 使用的 rolling 槽位数量；固定槽位数为 `rolling_load_num_cached_layers - rolling_load_num_rolling_slots`。`-1` 表示自动设置为 `min(2, preload_count)`，取值需在 `[-1, rolling_load_num_cached_layers]` 范围内。 |
 
 ## KVCacheConfig
 
@@ -277,10 +276,10 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `dit_minimax_h3_vae_decoder_partition` | `bool` | `false` | 在 PyTorch Ref2VA 路径上将 MiniMax-H3 video VAE decoder block 划分到 TP2 对等节点。需要 A3、TP2/SP8/VAE16，且每个 TP2 对内使用相邻的 VAE rank。 |
 | `dit_enable_vae_tiling` | `bool` | `false` | 是否启用 VAE tiling，目前仅支持 `qwen-image-edit-plus`。 |
 | `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE 用于计算维度的 image size。 |
-| `dit_sparse_attention_enabled` | `bool` | `false` | 是否为 WAN 启用 block-wise sparse attention / RainFusion。 |
+| `dit_sparse_attention_enabled` | `bool` | `false` | 为 Wan2.1 I2V 启用 MindIE-SD RainFusion。Wan2.2 要求使用稠密注意力。 |
 | `dit_minimax_h3_video_vae_fp16` | `bool` | `false` | 在 NPU 上为 Python MiniMax-H3 视频 VAE 启用 FP16 autocast。要求 `dit_minimax_h3_vae_decoder_partition=false`。权重和音频 VAE 精度沿用 FP32。 |
 | `dit_sparse_attention_sparsity` | `double` | `0.5` | 目标稀疏率表示要丢弃的块占总块数的比例，取值范围为 `[0.0, 1.0)`。`0.0` 表示使用稠密注意力。MindIE-SD 的首帧保护可能使实际稀疏率低于目标值。 |
-| `dit_sparse_attention_pool_size` | `int64` | `128` | 生成分块掩码时使用的池化窗口大小。Python Wan 要求设为 `128`。 |
+| `dit_sparse_attention_pool_size` | `int64` | `128` | Wan2.1 RainFusion 要求每个分块包含 `128` 个 token。 |
 | `dit_sparse_attention_sparse_start_step` | `int64` | `0` | 开始使用 sparse attention 的 step 索引；此前的 step 使用 dense attention。 |
-| `dit_sparse_attention_version` | `string` | `"rain_fusion"` | 在 Python Wan 中，`rain_fusion` 对应 MindIE-SD 的 `rf_v2`，`sparse_attention` 对应 `rf_v3`。在原生 Wan 中，前者使用帧配对和 `aclnnRainFusionAttention`，后者使用分块分解和 `aclnnBlockSparseAttention`。 |
-| `dit_sparse_attention_mask_refresh_steps` | `int64` | `1` | 每 N 个扩散步重新计算一次分块稀疏掩码。Python Wan 要求设为 `1`。 |
+| `dit_sparse_attention_version` | `string` | `"rain_fusion"` | Wan2.1 中，`rain_fusion` 对应 MindIE-SD 的 `rf_v2`，`sparse_attention` 对应 `rf_v3`。 |
+| `dit_sparse_attention_mask_refresh_steps` | `int64` | `1` | Wan2.1 RainFusion 每次调用都重新计算掩码，该参数必须设为 `1`。 |

@@ -16,30 +16,19 @@ limitations under the License.
 #pragma once
 #include <torch/torch.h>
 
-#include <algorithm>
 #include <cmath>
-#include <iostream>
-#include <memory>
 #include <optional>
-#include <stdexcept>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
-#include "core/framework/state_dict/state_dict.h"
-#include "models/dit/schedulers/scheduler.h"
+#include "core/framework/model_context/model_context.h"
 #include "models/model_registry.h"
 
 namespace xllm {
-class FlowMatchEulerDiscreteSchedulerImpl : public xllm::dit::Scheduler {
+class FlowMatchEulerDiscreteSchedulerImpl final : public torch::nn::Module {
  public:
-  // raw_sigmas ends the sigma ramp at 1/N rather than sigma_min_, the schedule
-  // distilled Wan2.2 weights need. It defaults to false so every existing
-  // caller keeps the standard schedule; only the Wan2.2 I2V distill path
-  // passes true.
-  explicit FlowMatchEulerDiscreteSchedulerImpl(const ModelContext& context,
-                                               bool raw_sigmas = false)
-      : args_(context.get_model_args()), raw_sigmas_(raw_sigmas) {
+  explicit FlowMatchEulerDiscreteSchedulerImpl(const ModelContext& context)
+      : args_(context.get_model_args()) {
     num_train_timesteps_ = args_.num_train_timesteps();
     shift_ = args_.shift();
     use_dynamic_shifting_ = args_.use_dynamic_shifting();
@@ -136,8 +125,7 @@ class FlowMatchEulerDiscreteSchedulerImpl : public xllm::dit::Scheduler {
       const torch::Device& device = torch::kCPU,
       const std::optional<std::vector<float>>& sigmas = std::nullopt,
       const std::optional<float>& mu = std::nullopt,
-      const std::optional<std::vector<float>>& timesteps =
-          std::nullopt) override {
+      const std::optional<std::vector<float>>& timesteps = std::nullopt) {
     if (use_dynamic_shifting_ && !mu.has_value()) {
       LOG(FATAL) << "mu must be provided when use_dynamic_shifting is true";
     }
@@ -163,16 +151,9 @@ class FlowMatchEulerDiscreteSchedulerImpl : public xllm::dit::Scheduler {
 
     if (!sigmas.has_value()) {
       if (!timesteps.has_value()) {
-        // The ramp runs from sigma_max_ down to a lower bound. The standard
-        // schedule ends at sigma_min_, the smallest sigma of the training
-        // grid; distilled Wan2.2 weights need it at 1/N instead. Only the
-        // endpoint differs -- the interpolation below and the shift applied
-        // afterwards are the same for both.
-        const float sigma_end =
-            raw_sigmas_ ? 1.0f / static_cast<float>(num_steps) : sigma_min_;
         std::vector<float> ts_vec(num_steps);
         float start = sigma_max_ * num_train_timesteps_;
-        float end = sigma_end * num_train_timesteps_;
+        float end = sigma_min_ * num_train_timesteps_;
         for (int64_t i = 0; i < num_steps; ++i) {
           ts_vec[i] = start + (end - start) * i / (num_steps - 1);
         }
@@ -227,11 +208,11 @@ class FlowMatchEulerDiscreteSchedulerImpl : public xllm::dit::Scheduler {
     begin_index_ = std::nullopt;
   }
 
-  torch::Tensor step(const torch::Tensor& model_output,
-                     const torch::Tensor& timestep,
-                     const torch::Tensor& sample,
-                     const std::optional<torch::Tensor>& per_token_timesteps =
-                         std::nullopt) override {
+  torch::Tensor step(
+      const torch::Tensor& model_output,
+      const torch::Tensor& timestep,
+      const torch::Tensor& sample,
+      const std::optional<torch::Tensor>& per_token_timesteps = std::nullopt) {
     if (!step_index_.has_value()) {
       init_step_index(timestep);
     }
@@ -284,7 +265,7 @@ class FlowMatchEulerDiscreteSchedulerImpl : public xllm::dit::Scheduler {
 
   std::optional<int> step_index() const { return step_index_; }
   std::optional<int> begin_index() const { return begin_index_; }
-  const torch::Tensor& timesteps() const override { return timesteps_; }
+  const torch::Tensor& timesteps() const { return timesteps_; }
   const torch::Tensor& sigmas() const { return sigmas_; }
   int size() const { return num_train_timesteps_; }
 
@@ -379,9 +360,6 @@ class FlowMatchEulerDiscreteSchedulerImpl : public xllm::dit::Scheduler {
   bool use_karras_sigmas_ = false;
   bool use_exponential_sigmas_ = false;
   bool stochastic_sampling_ = false;
-  // Set only by the Wan2.2 I2V distill path; makes set_timesteps end the sigma
-  // ramp at 1/N instead of sigma_min_.
-  bool raw_sigmas_ = false;
   std::string time_shift_type_;
 
   // State variables
@@ -399,7 +377,6 @@ class FlowMatchEulerDiscreteSchedulerImpl : public xllm::dit::Scheduler {
 TORCH_MODULE(FlowMatchEulerDiscreteScheduler);
 
 REGISTER_MODEL_ARGS(FlowMatchEulerDiscreteScheduler, [&] {
-  LOAD_ARG_OR(model_type, "_class_name", "FlowMatchEulerDiscreteScheduler");
   LOAD_ARG_OR(num_train_timesteps, "num_train_timesteps", 1000);
   LOAD_ARG_OR(shift, "shift", 1);
   LOAD_ARG_OR(shift_terminal, "shift_terminal", -1);

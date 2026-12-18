@@ -100,7 +100,8 @@ sidebar:
 | :--- | :---: | :---: | :---: | :--- |
 | Flux | ✅ | ❌ | ❌ | 指南待补充 |
 | Flux2 | ✅ | — | — | [部署指南 ↗](/zh/cookbook/diffusion_models/flux/flux2/) |
-| Wan2.2 | ✅ | — | — | [部署指南 ↗](/zh/cookbook/diffusion_models/wan/wan2_2/) |
+| Wan2.1 I2V (Python) | ✅ | — | ❌ | [部署指南 ↗](/zh/cookbook/diffusion_models/wan/wan2_1/) |
+| Wan2.2 I2V (Python) | ✅ | — | ❌ | [部署指南 ↗](/zh/cookbook/diffusion_models/wan/wan2_2/) |
 
 </div>
 

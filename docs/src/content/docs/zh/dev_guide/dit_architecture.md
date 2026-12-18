@@ -17,7 +17,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-本开发者指南说明当前 C++ 扩散推理的实际调用链和能力边界。部署与请求示例见
+本开发者指南说明C++ 扩散推理运行时及其原生和 Python 组图路径。部署与请求示例见
 [模型使用文档](/zh/cookbook/diffusion_models/)，参数定义与默认值见
 [CLI 参考](/zh/cli_reference/)。下列矩阵描述源码接入情况，不代表所有权重、
 设备、batch size 和并行组合均已完成验证。
@@ -53,7 +53,7 @@ HTTP service → DiTRequestParams → DiTMaster → DiTDynamicBatchScheduler
 | 接收请求 | [`xllm_server.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/server/xllm_server.cpp) 注册路由。以视频为例，[`VideoGenerationServiceImpl::process_async_impl()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/api_service/video_generation_service_impl.cpp) 构造 [`DiTRequestParams`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/request/dit_request_params.cpp) 并绑定回调。请求层负责输入解码和请求校验；pipeline 内部还存在模型专用检查。 |
 | 入队与组批 | `DiTMaster::handle_request()` 构造 `DiTRequestState` 并入队。[`DiTDynamicBatchScheduler::prepare_batch()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/scheduler/dit_scheduler.cpp) 按生成参数及媒体/张量签名选择兼容请求。调度器允许组批，不代表具体 pipeline 支持该 batch size。 |
 | 构造输入与分发 | [`DiTForwardInputBuilder`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/batch/dit_forward_input_builder.cpp) 组装 `DiTModelParams`，保留命名张量及其参数。`DiTEngine::step()` 向 worker 分发原生 [`DiTForwardInput`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/dit_forward_params.h)。输入 RPC 转换由 [`dit_forward_params.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/dit_forward_params.cpp) 中的 `DiTForwardInput::to_proto()` / `from_proto()` 完成；[`worker_model_codec_dit.cpp`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/distributed_runtime/worker_model_codec_dit.cpp) 负责 worker 输出转换。 |
-| 执行 | `DiTWorkerImpl::step()` 将输入移到设备，调用 [`DiTExecutor::forward()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/dit_executor.cpp)。[`DiTModelImpl`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/model/dit_model.h) 委托给已注册 pipeline。Worker 同步设备执行，仅由 driver 返回结果；当前结果通路假设 DP = 1。 |
+| 执行 | `DiTWorkerImpl::step()` 将输入移到设备，调用 [`DiTExecutor::forward()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/runtime/dit_executor.cpp)。[`DiTModelImpl`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/model/dit_model.h) 执行原生 pipeline。Wan I2V 和 MiniMax-H3 通过 [`PyDiTModel`](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/py_dit_model.cpp) 调用 Python pipeline。Worker 同步设备执行，仅由 driver 返回结果；当前结果通路假设 DP = 1。 |
 | 完成请求 | [`DiTBatch::process_forward_output()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/batch/dit_batch.cpp) 将结果分配给请求。调度器的异步响应处理器调用 [`DiTRequest::generate_output()`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/request/dit_request.cpp) 编码媒体，再触发 service 回调。 |
 
 对图像/视频 pipeline，一次 worker forward 通常执行完整去噪循环和解码。
@@ -86,7 +86,7 @@ loader；张量分布复用并行线性层和 collective。复用 mixin 前，�
 | [Flux](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_flux.h)、[Fill](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_flux_fill.h)、[Control](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_flux_control.h) | Pipeline 内文本编码器 | [Flux transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_flux.h) 未显式接入 DiT TP/SP | 未接入 | Pipeline 内图像 VAE |
 | [Flux2](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_flux2.h) | Pipeline 内文本编码器 | [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_flux2.h) 已接入 TP，未接入 SP | 未接入 | Pipeline 内图像 VAE |
 | [Qwen-Image Edit Plus](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_qwenimage_edit_plus.h) | Pipeline 内 Qwen2.5-VL / 外部 embedding | [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_qwen_image.h) 已接入 SP，未显式接入 DiT TP | 未接入 | 按宽度并行的 VAE；pipeline 读取 `dit_enable_vae_tiling` |
-| [Wan I2V](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_wan_i2v.h) | Pipeline 内 UMT5 / 外部 embedding | [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/transformers/transformer_wan.h) 已接入 TP、SP | NPU Laser 用于 Q/K 等长路径；稀疏分支优先于 dense/Laser | 按宽度并行的视频 VAE |
+| [Wan I2V](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/pipelines/wan_i2v.py) | UMT5 或外部 embedding，Wan2.1 还使用 CLIP 图像特征 | Python [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/models/transformers/wan_i2v.py) 支持 TP、SP | 两个版本均可选 Laser，Wan2.1 还支持 RainFusion | 沿高度并行的视频 VAE |
 | [MiniMax-H3](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/pipelines/minimax_h3.py) | 外部 H3 embedding 和 token tags；不执行原始文本编码 | [Transformer](https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/models/transformers/minimax_h3.py) 已接入 TP、SP | 默认使用稠密注意力，FL2VA 可启用 Laser，指定 Ref2VA 配置可启用 RainFusion | 视频 VAE 支持空间切片并行，主进程解码音频 |
 
 已注册的 [LongCat AudioDiT](https://github.com/xLLM-AI/xllm/blob/main/xllm/models/dit/pipelines/pipeline_longcat_audiodit.h) 采用独立的音频生成路径，其 Transformer 未接入通用 DiT Cache mixin 或 Laser 开关。
@@ -95,11 +95,11 @@ loader；张量分布复用并行线性层和 collective。复用 mixin 前，�
 
 | 配置 | 真实作用范围与约束 |
 | --- | --- |
-| `tp_size`、`sp_size`、`cfg_size` | [`DiTMapping`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/parallel_state/dit_mapping.cpp) 检查 `TP × SP × CFG × DP = world_size`；CFG 为 1 或 2。当前 DiT 结果收集假设 DP = 1，且模型必须实际使用相应组。Wan 使用 `CFGParallelMixin`；Qwen-Image 有自己的 CFG 分支。 |
+| `tp_size`、`sp_size`、`cfg_size` | [`DiTMapping`](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/framework/parallel_state/dit_mapping.cpp) 检查 `TP × SP × CFG × DP = world_size`；CFG 为 1 或 2。当前 DiT 结果收集假设 DP = 1，且模型必须实际使用相应组。Wan I2V 要求 `cfg_size=1` 和 `text_encoder_tp_size=1`。Qwen-Image 有自己的 CFG 分支。 |
 | `vae_size`、`text_encoder_tp_size` | 在同一个 world 上建立子组，不额外乘入 world size；组大小须整除 world size。所选 VAE/编码器还必须实际使用该组。H3 不执行文本编码器。 |
-| `dit_sp_communication_overlap` | 当 `--model_impl=python` 且 `sp_size > 1` 时，MiniMax-H3 和 [Wan2.1 I2V](/zh/cookbook/diffusion_models/wan/wan2_1/) 默认启用 SP 通信与计算重叠。对于 Wan，该优化仅适用于视频自注意力。启动服务时设置 `--dit_sp_communication_overlap=false` 可切换为同步 SP 通信。 |
-| `dit_laser_attention_enabled` | 由 Wan 和 H3 的 NPU attention 读取。Wan 在稀疏分支之后，对 Q/K 等长路径选择 Laser。H3 FL2VA 对有效长度至少为 2,048、head dimension 不超过 128 的输入选择 Laser，并先排除 SP padding。[Laser wrapper](https://github.com/xLLM-AI/xllm/blob/main/xllm/core/kernels/npu/xllm_ops/laser_attention.cpp) 接受 BNSD 张量，保留 BF16/FP16 输入 dtype，并 padding 序列和 head 维度。 |
-| `dit_sparse_attention_*` | 接入 Wan 稀疏 attention 路径，不是 H3 或表中其他 transformer 的通用开关。 |
+| `dit_sp_communication_overlap` | 当 `--model_impl=python` 且 `sp_size > 1` 时，MiniMax-H3 和 Wan I2V 默认启用 SP 通信与计算重叠。对于 Wan，该优化仅适用于视频自注意力。启动服务时设置 `--dit_sp_communication_overlap=false` 可切换为同步 SP 通信。 |
+| `dit_laser_attention_enabled` | Wan 视频自注意力和 H3 FL2VA 在去除 SP padding 后，有效 token 数达到 2,048 时可使用 [Laser](https://github.com/xLLM-AI/xllm/blob/main/xllm-kernel/python/xllm_kernel/ops/attention/laser/__init__.py)。H3 的 head dimension 上限为 128。Wan2.1 在满足稀疏注意力条件的步骤优先使用 RainFusion。 |
+| `dit_sparse_attention_*` | 控制 [Wan2.1 I2V](/zh/cookbook/diffusion_models/wan/wan2_1/) 的 RainFusion。[Wan2.2 I2V](/zh/cookbook/diffusion_models/wan/wan2_2/) 要求使用稠密注意力。 |
 | `dit_enable_vae_tiling` | 由 Qwen-Image Edit Plus pipeline 读取；不控制 H3 专用 tiling，且与 `vae_size` 含义不同。 |
 
 ### MiniMax-H3 的具体边界
