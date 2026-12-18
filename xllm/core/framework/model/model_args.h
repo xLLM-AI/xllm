@@ -1026,6 +1026,36 @@ inline bool is_full_attention_layer(const ModelArgs& args, int64_t layer_id) {
   return !is_linear_attention_layer(args, layer_id);
 }
 
+inline bool has_dsa_indexer(const ModelArgs& args) {
+  return args.index_n_heads() > 0 && args.index_head_dim() > 0 &&
+         args.index_topk() > 0;
+}
+
+// GLM-5.2 falls back to its pattern or frequency for a mismatched table.
+// GLM-5.3 can carry draft entries after the active backbone.
+inline bool uses_explicit_indexer_types(const ModelArgs& args) {
+  return !args.indexer_types().empty() &&
+         (!is_glm5_2_family(args.model_type()) ||
+          static_cast<int64_t>(args.indexer_types().size()) == args.n_layers());
+}
+
+inline bool is_shared_indexer_layer(const ModelArgs& args, int32_t id) {
+  if (!has_dsa_indexer(args) || !args.indexer_enabled_layers().empty()) {
+    return false;
+  }
+  if (uses_explicit_indexer_types(args)) {
+    return args.indexer_types()[id] == "shared";
+  }
+  const auto& pattern = args.index_topk_pattern();
+  if (!pattern.empty()) {
+    return pattern[id] == 'S' || pattern[id] == 's';
+  }
+  const int32_t freq = args.index_topk_freq();
+  const int32_t offset = args.index_skip_topk_offset();
+  const int32_t first = offset > 0 ? offset - 1 : 1;
+  return freq > 1 && id > first && (id - first) % freq != 0;
+}
+
 inline bool has_linear_attention_layers(const ModelArgs& args) {
   const auto& layer_types = args.layer_types();
   if (layer_types.empty()) {

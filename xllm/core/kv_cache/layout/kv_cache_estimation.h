@@ -77,6 +77,7 @@ struct KVCacheEstimateOptions {
   bool enable_prefix_cache = false;
   bool use_npu_nz_layout = false;
   bool enable_shared_kv_cache = false;
+  CacheNamespace cache_namespace = CacheNamespace::MAIN;
   int32_t layerwise_split_size = 1;
   bool enable_chunked_prefill = true;
   bool enable_schedule_overlap = true;
@@ -129,7 +130,6 @@ int64_t standard_block_bytes(const KVCacheCapacity& capacity);
 // layers it owns plus one shared scratch layer of the same per-block cost, so
 // the group settles on the smallest count any rank can afford.
 int64_t estimate_layerwise_split_block_count(const ModelCacheLayout& layout,
-                                             int32_t layerwise_split_size,
                                              int64_t available_bytes,
                                              int64_t additional_block_bytes);
 

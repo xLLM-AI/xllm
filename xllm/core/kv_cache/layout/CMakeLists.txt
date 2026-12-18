@@ -123,6 +123,7 @@ cc_library(
     cache_partition_builder.h
   SRCS
     model_cache_layout.cpp
+    layer_cache_table.cpp
     kv_cache_layout_policy.cpp
     cache_partition_builder.cpp
   DEPS

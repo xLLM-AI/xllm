@@ -642,6 +642,56 @@ TEST(KVCacheEstimationTest, GlmSharedIndexerFreqAllocatesOnlyFullLayers) {
 
   EXPECT_EQ(capacity.num_full_attention_layers(), 78);
   EXPECT_EQ(capacity.num_indexer_layers(), 21);
+  const auto& layout = *capacity.model_layout();
+  EXPECT_EQ(layout.indexer_layers(),
+            (std::vector<int32_t>{0,  1,  2,  6,  10, 14, 18, 22, 26, 30, 34,
+                                  38, 42, 46, 50, 54, 58, 62, 66, 70, 74}));
+  const KVCacheCreateOptions storage(layout);
+  int32_t shared = 0;
+  for (int32_t id = 0; id < model_args.n_layers(); ++id) {
+    const auto& layer = layout.layer(id);
+    EXPECT_EQ(layer.kv_source, id);
+    EXPECT_EQ(layer.owns_index, storage.indexer_cache_enabled_layers()[id]);
+    if (!layer.owns_index) {
+      ++shared;
+      ASSERT_TRUE(layer.topk_source.has_value());
+      EXPECT_LT(*layer.topk_source, id);
+      EXPECT_TRUE(layout.layer(*layer.topk_source).owns_index);
+    }
+  }
+  EXPECT_EQ(shared, 57);
+  EXPECT_EQ(layout.layer(5).topk_source, 2);
+  EXPECT_EQ(layout.layer(77).topk_source, 74);
+}
+
+TEST(KVCacheEstimationTest, SplitChargesTheRankOwningBothIndexersAndScratch) {
+  ModelArgs args = make_standard_args();
+  args.index_n_heads(1).index_head_dim(16).index_topk(8).indexer_types(
+      {"full", "shared", "full", "shared"});
+  auto options = make_estimate_options();
+  options.layerwise_split_size = 2;
+  const auto capacity = estimate_kv_cache_capacity(args, options);
+  // Rank 0 owns two indexed layers and one indexed scratch layer.
+  EXPECT_EQ(capacity.n_blocks(), options.cache_size_in_bytes / (3 * 16 * 160));
+  EXPECT_EQ(capacity.model_layout()->layer_mask_for_rank(/*rank=*/3),
+            (std::vector<bool>{false, true, false, true}));
+  options.cache_namespace = CacheNamespace::SPEC_DRAFT;
+  const auto draft = estimate_kv_cache_capacity(args, options);
+  EXPECT_EQ(draft.n_blocks(),
+            options.cache_size_in_bytes / (16 * (4 * 128 + 2 * 32)));
+  EXPECT_TRUE(draft.model_layout()->layer_mask_for_rank(/*rank=*/3).empty());
+}
+
+TEST(ModelCacheLayoutTest, IndexerPresenceDoesNotImplyTopkSharing) {
+  ModelArgs args = make_standard_args();
+  args.index_n_heads(1).index_head_dim(16).index_topk(8).indexer_enabled_layers(
+      {1, 0, 0, 1});
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  const ModelCacheLayout layout(args, options);
+  EXPECT_EQ(layout.indexer_layers(), (std::vector<int32_t>{0, 3}));
+  EXPECT_FALSE(layout.layer(1).topk_source.has_value());
+  EXPECT_EQ(layout.layer(3).topk_source, 3);
 }
 
 #endif
@@ -2818,6 +2868,101 @@ TEST(KVCacheEstimationTest, SharesExplicitAttentionLayerOwnershipWithStorage) {
             (std::vector<int32_t>{1, 2, 3}));
   EXPECT_EQ(storage.full_layers(), (std::vector<int32_t>{1, 2, 3}));
   EXPECT_EQ(create_options.linear_layer_ids(), (std::vector<int32_t>{0}));
+}
+
+TEST(ModelCacheLayoutTest, QwenBackboneAndDraftHaveIndependentOwners) {
+  ModelArgs args = make_linear_attention_args();
+  args.model_type("qwen3_5").n_layers(64).full_attention_interval(1);
+  std::vector<std::string> types;
+  types.reserve(64);
+  for (int32_t group = 0; group < 16; ++group) {
+    types.insert(types.end(),
+                 {"linear_attention",
+                  "linear_attention",
+                  "linear_attention",
+                  "full_attention"});
+  }
+  args.layer_types(std::move(types));
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  options.layerwise_split_size = 2;
+  const ModelCacheLayout target(args, options);
+  EXPECT_EQ(target.full_layers().size(), 16u);
+  EXPECT_EQ(target.linear_layers().size(), 48u);
+  EXPECT_EQ(target.layer(63).kv_source, 63);
+  EXPECT_EQ(target.layer(63).owner_rank, 1);
+  EXPECT_FALSE(target.layer(62).owner_rank.has_value());
+  EXPECT_TRUE(target.layer_mask_for_rank(/*rank=*/0)[62]);
+  EXPECT_FALSE(target.layer_mask_for_rank(/*rank=*/0)[63]);
+  EXPECT_FALSE(target.full_layer_mask()[62]);
+  EXPECT_TRUE(target.full_layer_mask()[63]);
+
+  args.model_type("qwen3_5_mtp")
+      .n_layers(1)
+      .mtp_start_layer_idx(64)
+      .layer_types({"full_attention"});
+  options.cache_namespace = CacheNamespace::SPEC_DRAFT;
+  const auto draft = ModelCacheLayout::for_storage(args, options);
+  EXPECT_EQ(draft.full_layers(), (std::vector<int32_t>{0}));
+  EXPECT_TRUE(draft.linear_layers().empty());
+  EXPECT_TRUE(draft.layer_mask_for_rank(/*rank=*/0).empty());
+  EXPECT_EQ(draft.layer(0).kv_source, 0);
+}
+
+TEST(ModelCacheLayoutTest, SharedTopkSkipsRecurrentLayers) {
+  ModelArgs args = make_linear_attention_args();
+  args.model_type("glm5_next")
+      .index_n_heads(1)
+      .index_head_dim(16)
+      .index_topk(8)
+      .layer_types({"linear_attention",
+                    "deepseek_sparse_attention",
+                    "linear_attention",
+                    "deepseek_sparse_attention"})
+      .indexer_types({"full", "full", "full", "shared", "full"});
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  const ModelCacheLayout target(args, options);
+  EXPECT_EQ(target.layer(3).topk_source, 1);
+  EXPECT_FALSE(target.layer(2).topk_source.has_value());
+  EXPECT_FALSE(target.layer(2).owns_index);
+  EXPECT_EQ(target.layer(3).owns_index,
+            !Platform::supports_dsa_indexer_cache_elision());
+}
+
+TEST(ModelCacheLayoutTest, Glm52UsesPatternWhenIndexerTableIncludesDraft) {
+  ModelArgs args = make_standard_args();
+  args.model_type("glm_moe_dsa")
+      .index_n_heads(1)
+      .index_head_dim(16)
+      .index_topk(8)
+      .indexer_types({"full", "shared", "shared", "shared", "full"})
+      .index_topk_pattern("FSFS");
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  const ModelCacheLayout layout(args, options);
+  EXPECT_EQ(layout.layer(1).topk_source, 0);
+  EXPECT_EQ(layout.layer(2).topk_source, 2);
+  EXPECT_EQ(layout.layer(3).topk_source, 2);
+}
+
+TEST(ModelCacheLayoutTest, WindowOnlyLayerPreservesPreviousTopkSource) {
+  ModelArgs args;
+  args.model_type("deepseek_v41")
+      .n_layers(3)
+      .head_dim(16)
+      .compress_ratios({2, 0, 2})
+      .kv_source_layer_ids({0})
+      .index_source_layer_ids({0, 1});
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  const ModelCacheLayout layout(args, options);
+  EXPECT_FALSE(layout.layer(1).kv_source.has_value());
+  EXPECT_FALSE(layout.layer(1).topk_source.has_value());
+  EXPECT_FALSE(layout.layer(1).reindex);
+  EXPECT_EQ(layout.layer(2).kv_source, 0);
+  EXPECT_EQ(layout.layer(2).topk_source, 0);
+  EXPECT_EQ(layout.indexer_layers(), (std::vector<int32_t>{0}));
 }
 
 TEST(ModelCacheLayoutTest, ExplicitLinearLayersOverrideFullAttentionInterval) {

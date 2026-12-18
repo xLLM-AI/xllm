@@ -412,7 +412,7 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
   const int32_t compress_ratio =
       layer_idx < static_cast<int64_t>(compress_ratios.size())
           ? compress_ratios[static_cast<size_t>(layer_idx)]
-          : 1;
+          : 0;
 
   const DeepSeekV4CachePolicy cache_policy =
       get_dsv4_cache_policy(create_options.dtype());
@@ -442,16 +442,9 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
   if (create_options.grouped_kv_reuse()) {
     const int64_t c1_count = pool_counts[1];
     const int64_t c2_count = pool_counts[2];
-    const std::vector<int32_t>& kv_source_layer_ids =
-        create_options.kv_source_layer_ids();
-    const bool is_kv_source_layer =
-        std::find(kv_source_layer_ids.begin(),
-                  kv_source_layer_ids.end(),
-                  static_cast<int32_t>(layer_idx)) != kv_source_layer_ids.end();
-
     DeepSeekV4KVCacheTensors tensors;
-    const bool is_c1_source = is_kv_source_layer && compress_ratio == 1;
-    const bool is_c2_source = is_kv_source_layer && compress_ratio == 2;
+    const bool is_c1_source = compress_ratio == 1;
+    const bool is_c2_source = compress_ratio == 2;
     if (is_c1_source || is_c2_source) {
       const int64_t compressed_count = is_c1_source ? c1_count : c2_count;
       tensors.compressed_block_type =

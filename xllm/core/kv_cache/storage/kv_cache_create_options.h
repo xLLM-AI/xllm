@@ -84,8 +84,8 @@ class KVCacheCreateOptions final {
   PROPERTY(int64_t, block_size) = 0;
   PROPERTY(int64_t, head_dim) = 0;
   PROPERTY(int64_t, index_head_dim) = 0;
+  // Non-owners have no history allocation, even when they compute new top-k.
   PROPERTY(std::vector<int32_t>, compress_ratios);
-  PROPERTY(std::vector<int32_t>, kv_source_layer_ids);
 
  private:
   // Standalone callers still derive storage types from dtype and legacy flags.

@@ -210,12 +210,10 @@ int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
       standard_block_bytes(draft_kv_cache_cap);
   CHECK_GT(target_full_attention_block_size_in_bytes, 0);
   CHECK_GT(draft_full_attention_block_size_in_bytes, 0);
-  const int32_t layerwise_split_size =
-      engine_->options().layerwise_split_size();
-  if (layerwise_split_size > 1) {
+  const auto& target_layout = target_kv_cache_cap.model_layout();
+  if (target_layout && target_layout->layerwise_split_size() > 1) {
     return estimate_layerwise_split_block_count(
-        *target_kv_cache_cap.model_layout(),
-        layerwise_split_size,
+        *target_layout,
         cache_size_in_bytes - linear_cache_size_in_bytes,
         draft_full_attention_block_size_in_bytes);
   }
