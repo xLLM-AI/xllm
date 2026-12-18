@@ -47,6 +47,7 @@ class APIService : public proto::XllmAPIService {
              const std::vector<std::string>& model_repository_names,
              const std::vector<std::string>& model_versions);
   ~APIService() = default;
+  void prepare_for_shutdown();
 
   void Completions(::google::protobuf::RpcController* controller,
                    const proto::CompletionRequest* request,
@@ -122,6 +123,11 @@ class APIService : public proto::XllmAPIService {
                        const proto::VideoGenerationRequest* request,
                        proto::VideoGenerationResponse* response,
                        ::google::protobuf::Closure* done) override;
+
+  void AsyncVideoGenerationHttp(::google::protobuf::RpcController* controller,
+                                const proto::HttpRequest* request,
+                                proto::HttpResponse* response,
+                                ::google::protobuf::Closure* done) override;
 
   void VideoGenerationHttp(::google::protobuf::RpcController* controller,
                            const proto::HttpRequest* request,

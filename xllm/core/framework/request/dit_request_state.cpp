@@ -45,6 +45,7 @@ bool DiTGenerationParams::to_proto(
   proto_params->set_video_fps(video_fps);
   proto_params->set_guidance_scale_2(guidance_scale_2);
   proto_params->set_seconds(seconds);
+  proto_params->set_use_exact_duration(use_exact_duration);
   proto_params->set_boundary_ratio(boundary_ratio);
   proto_params->set_flow_shift(flow_shift);
   proto_params->set_num_videos_per_prompt(num_videos_per_prompt);
@@ -80,6 +81,7 @@ bool DiTGenerationParams::from_proto(
   decoded_params.video_fps = proto_params.video_fps();
   decoded_params.guidance_scale_2 = proto_params.guidance_scale_2();
   decoded_params.seconds = proto_params.seconds();
+  decoded_params.use_exact_duration = proto_params.use_exact_duration();
   decoded_params.boundary_ratio = proto_params.boundary_ratio();
   decoded_params.flow_shift = proto_params.flow_shift();
   decoded_params.num_videos_per_prompt = proto_params.num_videos_per_prompt();

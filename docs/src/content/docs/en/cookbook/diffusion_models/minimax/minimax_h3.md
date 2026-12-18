@@ -63,6 +63,33 @@ xllm serve \
 - The BF16 backbone uses MindIE-SD Laser Attention. Set
   `--dit_minimax_h3_video_vae_fp16=false` to restore the default FP32 video decoding.
 
+## Asynchronous video jobs
+
+Install `pydantic>=2` and add `--dit_video_encoder_device=cpu` to the command above
+to load Qwen3-VL on the leader. A dedicated device can replace `cpu`.
+
+```bash
+curl http://127.0.0.1:8000/v1/videos -H 'Content-Type: application/json' \
+  -d '{"prompt":"Three cats walk along a beach"}'
+```
+
+`POST /v1/videos` creates a job. `GET /v1/videos` lists jobs,
+`GET /v1/videos/{id}` returns its lifecycle and progress, and
+`GET /v1/videos/{id}/content?index=0&wait=true` waits for and downloads a result.
+`DELETE /v1/videos/{id}` removes a finished job. Results expire after one hour
+or earlier under pressure (64 jobs, 1 GiB of MP4s). Use the matching
+`--dit_h3_task_type` for each deployment. The default raw prompt limit is
+1,032,192 pixels per frame (`--dit_generation_image_area_max`). For 15 seconds
+at 1344x768, allow `--output_shm_size=1100` MiB per worker or disable SHM.
+
+Set `task` to `fl2va` or `ref2va` and pass ordered `media_sources` with
+`modality` and Base64 data. FL2VA accepts one or two images. Set
+`name=last_image` for a tail-only keyframe. Ref2VA requires visual input and
+accepts up to nine images, three videos, and three standalone audio clips,
+with twelve references total. Set `use_audio=true` on a video reference to
+reuse its soundtrack. Ref2VA also accepts multipart uploads. Send an ordered
+`media_sources` JSON descriptor and one `media=@file` field per item.
+
 ## Request format
 
 `POST /v1/video/generation` does not encode `input.prompt` on its own. Run the
@@ -141,9 +168,11 @@ Path("output.mp4").write_bytes(base64.b64decode(video, validate=True))
 PY
 ```
 
-Send one prompt and request one video at a time. The duration after alignment
-must be 5 to 15 seconds. For keyframes, send the first and optional last frame
+Send one prompt and request one video at a time. With `num_frames`, the aligned
+duration must be 5 to 15 seconds. For an exact duration, send `seconds` instead
+(4 to 15 at 24 FPS). For keyframes, send the first and optional last frame
 in order in `input.media_sources`. Set both `name` and `modality` to `image`.
+For a last frame alone, set `name=last_image`.
 Encode the prompt with the same images in the same order.
 
 ## Cache-DiT
@@ -168,8 +197,8 @@ use TP2/SP2 on four devices or any eight-device layout above. Set
 Disable Laser, generic sparse attention, FP16 video VAE and VAE decoder partitioning.
 
 Use the matching Ref2VA encoder for the prompt and references, then send the
-same inputs in order in `input.media_sources`. Supply up to nine images, one
-video and one standalone audio input. For example:
+same inputs in order in `input.media_sources`. Include visual input and at most
+12 references: up to nine images, three videos and three audio clips. For example:
 
 ```json
 {"type": "base64", "modality": "image", "base64": "<base64-encoded image bytes>"}

@@ -16,14 +16,15 @@ limitations under the License.
 #pragma once
 
 #include <absl/time/time.h>
-#include <folly/MPMCQueue.h>
 #include <folly/futures/Future.h>
 
 #include <cstdint>
 #include <deque>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <queue>
+#include <span>
 #include <unordered_map>
 
 #include "core/common/macros.h"
@@ -45,7 +46,8 @@ class DiTAsyncResponseProcessor final {
                             bool disable_log_stats);
   ~DiTAsyncResponseProcessor();
 
-  void process_completed_request(std::shared_ptr<DiTRequest> request);
+  void process_completed_request(std::shared_ptr<DiTRequest> request,
+                                 double engine_step_latency_ms);
   void process_failed_request(std::shared_ptr<DiTRequest> request,
                               Status status);
 
@@ -74,8 +76,8 @@ class DiTScheduler : public SchedulerBase {
 
   ~DiTScheduler() override = default;
 
-  // add a new request to scheduler.
-  virtual bool add_request(std::shared_ptr<DiTRequest>& request) = 0;
+  virtual bool add_requests(
+      std::span<const std::shared_ptr<DiTRequest>> requests) = 0;
 };
 
 class DiTDynamicBatchScheduler : public DiTScheduler {
@@ -83,7 +85,8 @@ class DiTDynamicBatchScheduler : public DiTScheduler {
   DiTDynamicBatchScheduler(DiTEngine* engine, const Options& options);
   ~DiTDynamicBatchScheduler() override;
 
-  bool add_request(std::shared_ptr<DiTRequest>& request) override;
+  bool add_requests(
+      std::span<const std::shared_ptr<DiTRequest>> requests) override;
 
   void step(const absl::Duration& timeout) override;
 
@@ -117,15 +120,13 @@ class DiTDynamicBatchScheduler : public DiTScheduler {
 
   // a thread safe queue of requests, bounded by kRequestQueueSize
   // the schedule owns the requests and manages their lifetimes.
-  folly::MPMCQueue<std::shared_ptr<DiTRequest>> request_queue_;
+  std::mutex queue_mutex_;
+  std::deque<std::shared_ptr<DiTRequest>> request_queue_;
+  size_t reserved_slots_ = 0;
   std::shared_ptr<SchedulerNotifier> notifier_;
 
   // a batch of requests in running state
   std::vector<std::shared_ptr<DiTRequest>> running_requests_;
-
-  // requests popped from request_queue_ but deferred because they are not
-  // compatible with the current DiT batch.
-  std::deque<std::shared_ptr<DiTRequest>> deferred_requests_;
 
   // response handler
   std::unique_ptr<DiTAsyncResponseProcessor> response_handler_;
@@ -140,9 +141,9 @@ class DiTDynamicBatchScheduler : public DiTScheduler {
   std::vector<DiTBatch> schedule_request(const absl::Duration& timeout);
 
   // process the batch output
-  void process_batch_output();
+  void process_batch_output(double engine_step_latency_ms);
 
-  // Cancel queued/deferred/running requests and notify their callbacks.
+  // Cancel queued and running requests and notify their callbacks.
   void abort_all_requests();
 };
 

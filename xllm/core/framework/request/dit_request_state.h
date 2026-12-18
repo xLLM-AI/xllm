@@ -32,7 +32,7 @@ namespace proto {
 class DiTGenerationParams;
 }  // namespace proto
 
-using DiTOutputFunc = std::function<bool(const DiTRequestOutput& output)>;
+using DiTOutputFunc = DiTOutputCallback;
 
 class Call;
 
@@ -59,7 +59,9 @@ class DiTGenerationParams final {
            num_videos_per_prompt == other.num_videos_per_prompt &&
            num_frames == other.num_frames && video_fps == other.video_fps &&
            guidance_scale_2 == other.guidance_scale_2 &&
-           seconds == other.seconds && boundary_ratio == other.boundary_ratio &&
+           seconds == other.seconds &&
+           use_exact_duration == other.use_exact_duration &&
+           boundary_ratio == other.boundary_ratio &&
            flow_shift == other.flow_shift &&
            enable_cache_dit == other.enable_cache_dit &&
            cache_dit_params == other.cache_dit_params;
@@ -106,6 +108,7 @@ class DiTGenerationParams final {
   float guidance_scale_2 = 1.0;
 
   int32_t seconds = 5;
+  bool use_exact_duration = false;
 
   float boundary_ratio = 0.9f;
 

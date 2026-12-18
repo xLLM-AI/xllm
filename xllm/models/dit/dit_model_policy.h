@@ -24,12 +24,22 @@ namespace xllm {
 class Options;
 struct DiTRequestParams;
 class DiTModelContext;
+class DiTGenerationParams;
+
+struct VideoRequestPolicy {
+  const char* module;
+  std::string task;
+  int32_t fps;
+  const char* (*validate)(const DiTGenerationParams&);
+  const char* (*validate_references)(size_t, size_t, size_t) = nullptr;
+};
 
 using DiTRequestValidator = const char* (*)(const DiTRequestParams&);
 
 struct DiTRequestPolicy {
   DiTRequestValidator validator = nullptr;
   std::optional<int32_t> required_batch_size;
+  std::optional<VideoRequestPolicy> video_request_policy;
 };
 
 using DiTModelValidator = void (*)(const DiTModelContext&);

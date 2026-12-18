@@ -80,6 +80,7 @@ service XllmAPIService {
   
   rpc VideoGeneration(VideoGenerationRequest) returns (VideoGenerationResponse);
   rpc VideoGenerationHttp(HttpRequest) returns (HttpResponse);
+  rpc AsyncVideoGenerationHttp(HttpRequest) returns (HttpResponse);
 
   rpc Rerank (RerankRequest) returns (RerankResponse);
   rpc RerankHttp (HttpRequest) returns (HttpResponse);

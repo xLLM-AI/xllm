@@ -52,6 +52,8 @@ constexpr const char* kApiServiceRoutes =
     "v1/audio/transcriptions => AudioTranscriptionHttp,"
     "v1/audio/translations => AudioTranslationHttp,"
     "v1/video/generation => VideoGenerationHttp,"
+    "v1/videos => AsyncVideoGenerationHttp,"
+    "v1/videos/* => AsyncVideoGenerationHttp,"
     "v1/rerank => RerankHttp,"
     "v1/messages => AnthropicMessagesHttp,"
     "v1/messages/count_tokens => AnthropicCountTokensHttp,"
@@ -182,6 +184,7 @@ bool XllmServer::start(std::unique_ptr<APIService> service) {
   LOG(INFO) << "     Shutting down";
   LOG(INFO) << "     Waiting for application shutdown.";
 
+  service->prepare_for_shutdown();
   stop();
 
   LOG(INFO) << "     Application shutdown complete.";
@@ -306,7 +309,7 @@ void XllmServer::stop() {
   // Join waits for result RPC closures, which may need a shutdown wakeup.
   // Retain the externally owned service while issuing that notification.
   if (auto service = worker_service_.lock(); service != nullptr) {
-    service->begin_shutdown();
+    service->prepare_for_shutdown();
   }
   server_->Join();
 }

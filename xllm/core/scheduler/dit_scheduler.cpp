@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
-#include <folly/MPMCQueue.h>
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -107,9 +106,11 @@ void DiTAsyncResponseProcessor::wait_completion() {
 }
 
 void DiTAsyncResponseProcessor::process_completed_request(
-    std::shared_ptr<DiTRequest> request) {
+    std::shared_ptr<DiTRequest> request,
+    double engine_step_latency_ms) {
   const bool disable_log_stats = disable_log_stats_;
   response_threadpool_.schedule([disable_log_stats,
+                                 engine_step_latency_ms,
                                  request = std::move(request)]() {
     // Skip expensive generate_output() if the client has already disconnected.
     request->update_connection_status();
@@ -125,7 +126,11 @@ void DiTAsyncResponseProcessor::process_completed_request(
       request->log_statistic(end_2_end_latency_seconds);
     }
 
-    request->state().output_func()(request->generate_output());
+    Timer output_timer;
+    auto output = request->generate_output();
+    output.output_ms = output_timer.elapsed_milliseconds();
+    output.engine_step_latency_ms = engine_step_latency_ms;
+    request->state().output_func()(std::move(output));
   });
 }
 
@@ -148,7 +153,6 @@ DiTDynamicBatchScheduler::DiTDynamicBatchScheduler(DiTEngine* engine,
                                                    const Options& options)
     : options_(options),
       engine_(engine),
-      request_queue_(kRequestQueueSize),
       notifier_(std::make_shared<SchedulerNotifier>()) {
   CHECK(engine_ != nullptr);
 
@@ -162,17 +166,20 @@ DiTDynamicBatchScheduler::~DiTDynamicBatchScheduler() {
   response_handler_->wait_completion();
 }
 
-bool DiTDynamicBatchScheduler::add_request(
-    std::shared_ptr<DiTRequest>& request) {
-  CHECK(request != nullptr);
-
-  if (request_queue_.write(request)) {
-    notifier_->notify();
-    return true;
+bool DiTDynamicBatchScheduler::add_requests(
+    std::span<const std::shared_ptr<DiTRequest>> requests) {
+  {
+    std::lock_guard lock(queue_mutex_);
+    if (request_queue_.size() + reserved_slots_ + requests.size() >
+        kRequestQueueSize) {
+      return false;
+    }
+    // Publish all candidates together so the first cannot start encoding alone.
+    request_queue_.insert(
+        request_queue_.end(), requests.begin(), requests.end());
   }
-
-  LOG(WARNING) << " request queue is full, size is " << request_queue_.size();
-  return false;
+  notifier_->notify();
+  return true;
 }
 
 void DiTDynamicBatchScheduler::step(const absl::Duration& timeout) {
@@ -187,10 +194,9 @@ void DiTDynamicBatchScheduler::step(const absl::Duration& timeout) {
     return;
   }
 
-  auto output = engine_->step(batches);
-
-  // process request output in batch
-  process_batch_output();
+  Timer timer;
+  engine_->step(batches);
+  process_batch_output(timer.elapsed_milliseconds());
 }
 
 void DiTDynamicBatchScheduler::generate() {}
@@ -201,12 +207,15 @@ std::vector<DiTBatch> DiTDynamicBatchScheduler::prepare_batch() {
   int count = 0;
   std::shared_ptr<DiTRequest> request;
   auto read_next_request = [this](std::shared_ptr<DiTRequest>& next_request) {
-    if (!deferred_requests_.empty()) {
-      next_request = std::move(deferred_requests_.front());
-      deferred_requests_.pop_front();
-      return true;
+    std::lock_guard lock(queue_mutex_);
+    if (request_queue_.empty()) {
+      reserved_slots_ = 0;
+      return false;
     }
-    return request_queue_.read(next_request);
+    next_request = std::move(request_queue_.front());
+    request_queue_.pop_front();
+    reserved_slots_ = 1;
+    return true;
   };
 
   auto read_next_active_request =
@@ -229,7 +238,9 @@ std::vector<DiTBatch> DiTDynamicBatchScheduler::prepare_batch() {
     while (count < options_.max_request_per_batch() &&
            read_next_active_request(request)) {
       if (!is_compatible_dit_batch_request(batch_request, request)) {
-        deferred_requests_.emplace_back(std::move(request));
+        std::lock_guard lock(queue_mutex_);
+        request_queue_.push_front(std::move(request));
+        reserved_slots_ = 0;
         break;
       }
 
@@ -241,8 +252,11 @@ std::vector<DiTBatch> DiTDynamicBatchScheduler::prepare_batch() {
   GAUGE_SET(num_pending_requests,
             pending_requests_.load(std::memory_order_relaxed));
   GAUGE_SET(num_running_requests, running_requests_.size());
-  GAUGE_SET(num_waiting_requests,
-            request_queue_.size() + deferred_requests_.size());
+  {
+    std::lock_guard lock(queue_mutex_);
+    reserved_slots_ = 0;
+    GAUGE_SET(num_waiting_requests, request_queue_.size());
+  }
 
   return batch_factory_.create_batches(running_requests_);
 }
@@ -286,7 +300,8 @@ std::vector<DiTBatch> DiTDynamicBatchScheduler::schedule_request(
   return batches;
 }
 
-void DiTDynamicBatchScheduler::process_batch_output() {
+void DiTDynamicBatchScheduler::process_batch_output(
+    double engine_step_latency_ms) {
   // Remove requests whose clients have already disconnected before
   // scheduling them into the (potentially multi-threaded) response pool.
   for (auto& request : running_requests_) {
@@ -298,7 +313,8 @@ void DiTDynamicBatchScheduler::process_batch_output() {
   running_requests_.erase(it, running_requests_.end());
 
   for (auto& request : running_requests_) {
-    response_handler_->process_completed_request(request);
+    response_handler_->process_completed_request(request,
+                                                 engine_step_latency_ms);
   }
 
   running_requests_.clear();
@@ -320,15 +336,10 @@ void DiTDynamicBatchScheduler::abort_all_requests() {
   }
   running_requests_.clear();
 
-  for (auto& request : deferred_requests_) {
+  for (auto& request : request_queue_) {
     abort_request(std::move(request));
   }
-  deferred_requests_.clear();
-
-  std::shared_ptr<DiTRequest> request;
-  while (request_queue_.read(request)) {
-    abort_request(std::move(request));
-  }
+  request_queue_.clear();
 }
 
 }  // namespace xllm

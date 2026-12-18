@@ -58,6 +58,8 @@ struct DiTGenerationOutput {
 };
 
 struct DiTRequestOutput {
+  double engine_step_latency_ms = 0;
+  double output_ms = 0;
   DiTRequestOutput() = default;
 
   DiTRequestOutput(Status&& _status, std::string service_request_id = "")

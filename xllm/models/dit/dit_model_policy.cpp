@@ -406,7 +406,19 @@ DiTRequestPolicy resolve_dit_request_policy(const Options& options,
     return {};
   }
   // Every Python DiT pipeline serves one request at a time.
-  return {.validator = policy->validate_request, .required_batch_size = 1};
+  DiTRequestPolicy request{.validator = policy->validate_request,
+                           .required_batch_size = 1};
+  if (policy->minimax_h3) {
+    const std::string& task = DiTConfig::get_instance().dit_h3_task_type();
+    request.video_request_policy = VideoRequestPolicy{
+        .module = "xllm.python.dit.video_request",
+        .task = task,
+        .fps = 24,
+        .validate = minimax_h3_generation_reject_reason,
+        .validate_references =
+            task == "ref2va" ? minimax_h3_reference_reject_reason : nullptr};
+  }
+  return request;
 }
 
 }  // namespace xllm
