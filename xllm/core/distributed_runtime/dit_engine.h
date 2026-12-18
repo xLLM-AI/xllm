@@ -42,7 +42,8 @@ class DiTEngine : public Engine {
   using EncodingGroup = std::vector<std::shared_ptr<DiTRequest>>;
   void prepare_conditioning(const std::vector<EncodingGroup>& groups);
   int32_t encoder_replicas() const { return encoder_replicas_; }
-  void release_conditioning(int32_t root, std::vector<std::string> ids);
+  void release_conditioning(int32_t encoder_root_rank,
+                            std::vector<std::string> request_ids);
 
   const runtime::Options& options() const { return options_; }
 
@@ -57,10 +58,10 @@ class DiTEngine : public Engine {
 
  protected:
   folly::SemiFuture<DiTForwardOutput> execute(const DiTForwardInput& input,
-                                              int32_t first,
-                                              int32_t count);
+                                              int32_t first_rank,
+                                              int32_t worker_count);
   int32_t encoder_replicas_ = 1;
-  int32_t encoder_workers_ = 0;
+  int32_t workers_per_encoder_group_ = 0;
 
   // worker client which is used for call worker
   // The reason for adding a worker client is to unify the

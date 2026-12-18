@@ -89,7 +89,7 @@ py::dict build_generation_params(const DiTGenerationParams& params) {
   result["video_fps"] = params.video_fps;
   result["guidance_scale_2"] = params.guidance_scale_2;
   result["seconds"] = params.seconds;
-  result["use_seconds"] = params.use_seconds;
+  result["use_exact_duration"] = params.use_exact_duration;
   result["boundary_ratio"] = params.boundary_ratio;
   result["flow_shift"] = params.flow_shift;
   return result;
@@ -375,16 +375,16 @@ void PyDiTModel::load_model(std::unique_ptr<DiTModelLoader> loader) {
 
 DiTForwardOutput PyDiTModel::forward(const DiTModelParams& params) {
   py::gil_scoped_acquire gil;
-  py::object checkpoint = py::none();
-  if (params.checkpoint) {
-    checkpoint = py::cpp_function(
-        [callback = params.checkpoint](int32_t step, int32_t total) {
+  py::object progress_callback = py::none();
+  if (params.progress_callback) {
+    progress_callback = py::cpp_function(
+        [callback = params.progress_callback](int32_t step, int32_t total) {
           py::gil_scoped_release release;
           return callback(step, total);
         });
   }
   if (params.stage == DiTModelParams::Stage::RELEASE) {
-    for (const auto& id : params.conditioning_ids) {
+    for (const auto& id : params.conditioning_request_ids) {
       pipeline_.attr("release_conditioning")(id);
     }
     return {};
@@ -398,12 +398,12 @@ DiTForwardOutput PyDiTModel::forward(const DiTModelParams& params) {
         params.tensor_sources.get_named_tensor("input_ids")->get().parameters;
     const bool hit =
         pipeline_
-            .attr("prepare_encode")(
+            .attr("prepare_conditioning")(
                 inputs,
                 std::get<std::string>(metadata.at("conditioning_key")),
-                params.conditioning_ids,
+                params.conditioning_request_ids,
                 metadata.contains("probe_cache"),
-                checkpoint)
+                progress_callback)
             .cast<bool>();
     return DiTForwardOutput{
         .tensors = {torch::tensor({static_cast<int64_t>(hit)}, torch::kLong)}};
@@ -415,8 +415,8 @@ DiTForwardOutput PyDiTModel::forward(const DiTModelParams& params) {
   batch["negative_prompts"] = py::cast(params.negative_prompts);
   batch["negative_prompts_2"] = py::cast(params.negative_prompts_2);
   batch["audio_prompt_text"] = params.audio_prompt_text;
-  if (params.checkpoint) {
-    batch["checkpoint"] = checkpoint;
+  if (params.progress_callback) {
+    batch["progress_callback"] = progress_callback;
   }
   batch["generation_params"] =
       build_generation_params(params.generation_params);

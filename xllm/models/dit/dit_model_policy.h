@@ -28,7 +28,7 @@ class DiTGenerationParams;
 struct DiTInputParams;
 class DiTTensorSources;
 
-struct VideoPromptPolicy {
+struct VideoRequestPolicy {
   const char* module;
   std::string task;
   int32_t fps;
@@ -42,12 +42,12 @@ struct DiTRequestPolicy {
   std::optional<int32_t> encoder_tp;
   DiTRequestValidator validator = nullptr;
   std::optional<int32_t> required_batch_size;
-  std::optional<VideoPromptPolicy> video_prompt;
+  std::optional<VideoRequestPolicy> video_request_policy;
 };
 
 DiTTensorSources prepare_dit_encoder_input(DiTInputParams& inputs,
                                            const std::string& request_id,
-                                           int32_t root,
+                                           int32_t encoder_root_rank,
                                            bool broadcast);
 
 using DiTModelValidator = void (*)(const DiTModelContext&);

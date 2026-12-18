@@ -335,7 +335,7 @@ const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
 
 DiTTensorSources prepare_dit_encoder_input(DiTInputParams& inputs,
                                            const std::string& request_id,
-                                           int32_t root,
+                                           int32_t encoder_root_rank,
                                            bool broadcast) {
   DiTTensorSources encoder = std::exchange(inputs.encoder_inputs, {});
   for (auto& source : encoder.entries()) {
@@ -344,10 +344,10 @@ DiTTensorSources prepare_dit_encoder_input(DiTInputParams& inputs,
     }
     source.parameters["request_id"] = request_id;
     auto metadata = source.parameters;
-    metadata["encoder_root"] = static_cast<int64_t>(root);
+    metadata["encoder_root_rank"] = static_cast<int64_t>(encoder_root_rank);
     metadata["broadcast"] = broadcast;
     inputs.tensor_sources.add("conditioning",
-                              torch::tensor({root}, torch::kLong),
+                              torch::tensor({encoder_root_rank}, torch::kLong),
                               std::move(metadata));
     break;
   }
@@ -384,7 +384,7 @@ DiTRequestPolicy resolve_dit_request_policy(const Options& options,
   if (policy->minimax_h3) {
     const std::string& task = DiTConfig::get_instance().dit_h3_task_type();
     request.encoder_tp = minimax_h3_encoder_tp(options);
-    request.video_prompt = VideoPromptPolicy{
+    request.video_request_policy = VideoRequestPolicy{
         .module = "xllm.python.dit.video_request",
         .task = task,
         .fps = 24,

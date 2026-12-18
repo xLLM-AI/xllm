@@ -60,15 +60,15 @@ def test_shared_conditioning_retains_only_live_candidates() -> None:
     pipeline._encoder = Encoder()
     inputs = {"input_ids": torch.ones(1, 64, dtype=torch.long)}
     decisions = iter((False, True))
-    assert not pipeline.prepare_encode(inputs, "a", ["early"], checkpoint=lambda *_: next(decisions))
-    assert not pipeline._prepared
-    assert not pipeline.prepare_encode(inputs, "a", ["cancel", "live"])
+    assert not pipeline.prepare_conditioning(inputs, "a", ["early"], progress_callback=lambda *_: next(decisions))
+    assert not pipeline._conditioning_by_request_id
+    assert not pipeline.prepare_conditioning(inputs, "a", ["cancel", "live"])
     pipeline.release_conditioning("cancel")
-    assert pipeline.prepare_encode({}, "a", ["reuse"], probe=True)
-    assert not pipeline.prepare_encode(inputs, "b", ["other"])
-    assert not pipeline.prepare_encode({}, "a", ["missing"], probe=True)
-    assert set(pipeline._prepared) == {"live", "reuse", "other"}
-    assert pipeline._prepared["live"] is pipeline._prepared["reuse"]
+    assert pipeline.prepare_conditioning({}, "a", ["reuse"], probe=True)
+    assert not pipeline.prepare_conditioning(inputs, "b", ["other"])
+    assert not pipeline.prepare_conditioning({}, "a", ["missing"], probe=True)
+    assert set(pipeline._conditioning_by_request_id) == {"live", "reuse", "other"}
+    assert pipeline._conditioning_by_request_id["live"] is pipeline._conditioning_by_request_id["reuse"]
 
 
 @pytest.mark.skipif(os.environ.get("XLLM_TEST_NPU") != "1", reason="requires an idle NPU")

@@ -47,7 +47,8 @@ class DiTAsyncResponseProcessor final {
                             bool disable_log_stats);
   ~DiTAsyncResponseProcessor();
 
-  void process_completed_request(std::shared_ptr<DiTRequest> request);
+  void process_completed_request(std::shared_ptr<DiTRequest> request,
+                                 double engine_step_latency_ms);
   void process_failed_request(std::shared_ptr<DiTRequest> request,
                               Status status);
 
@@ -78,7 +79,7 @@ class DiTScheduler : public SchedulerBase {
 
   virtual bool add_requests(
       std::span<const std::shared_ptr<DiTRequest>> requests) = 0;
-  virtual void cancel_queued() = 0;
+  virtual void remove_cancelled_requests() = 0;
 };
 
 class DiTDynamicBatchScheduler : public DiTScheduler {
@@ -88,7 +89,7 @@ class DiTDynamicBatchScheduler : public DiTScheduler {
 
   bool add_requests(
       std::span<const std::shared_ptr<DiTRequest>> requests) override;
-  void cancel_queued() override;
+  void remove_cancelled_requests() override;
 
   void step(const absl::Duration& timeout) override;
 
@@ -146,7 +147,7 @@ class DiTDynamicBatchScheduler : public DiTScheduler {
   std::vector<DiTBatch> schedule_request(const absl::Duration& timeout);
 
   // process the batch output
-  void process_batch_output();
+  void process_batch_output(double engine_step_latency_ms);
 
   // Cancel queued and running requests and notify their callbacks.
   void abort_all_requests();

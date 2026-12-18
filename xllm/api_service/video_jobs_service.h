@@ -23,15 +23,15 @@ limitations under the License.
 namespace xllm {
 class DiTMaster;
 
-class VideoJobs final {
+class VideoJobService final {
  public:
-  VideoJobs(DiTMaster* master, const std::string& model);
-  ~VideoJobs();
+  VideoJobService(DiTMaster* master, const std::string& model);
+  ~VideoJobService();
   void prepare_for_shutdown();
   void process(brpc::Controller* ctrl, google::protobuf::Closure* done);
 
  private:
-  struct Impl;
+  class Impl;
   std::unique_ptr<Impl> impl_;
 };
 }  // namespace xllm

@@ -27,9 +27,9 @@ limitations under the License.
 
 namespace xllm {
 
-class __attribute__((visibility("hidden"))) VideoPrompt final {
+class __attribute__((visibility("hidden"))) ParsedVideoRequest final {
  public:
-  ~VideoPrompt() {
+  ~ParsedVideoRequest() {
     clear_python_object(cached);
     clear_python_object(spec);
   }
@@ -38,40 +38,41 @@ class __attribute__((visibility("hidden"))) VideoPrompt final {
   pybind11::object spec;
   std::string x_request_id;
   proto::VideoGenerationRequest request;
-  int32_t frames = 0;
-  int32_t count = 0;
+  int32_t num_frames = 0;
+  int32_t num_outputs_per_prompt = 0;
   std::string task;
   std::string size;
 };
 
-class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
+class __attribute__((visibility("hidden"))) VideoRequestProcessor final {
  public:
-  VideoPromptProcessor(const std::string& path,
-                       const std::string& model,
-                       const VideoPromptPolicy& policy)
+  VideoRequestProcessor(const std::string& path,
+                        const std::string& model,
+                        const VideoRequestPolicy& policy)
       : policy_(policy) {
     CHECK(Py_IsInitialized())
         << "Video prompt encoding requires the Python runtime";
     const auto& config = DiTConfig::get_instance();
     pybind11::gil_scoped_acquire gil;
-    encoder_ = pybind11::module_::import(policy.module)
-                   .attr("VideoPromptEncoder")(
-                       path,
-                       model,
-                       config.dit_video_encoder_device(),
-                       policy.task,
-                       config.dit_generation_image_area_max(),
-                       config.dit_video_conditioning_cache_mib());
+    python_processor_ = pybind11::module_::import(policy.module)
+                            .attr("VideoRequestProcessor")(
+                                path,
+                                model,
+                                config.dit_video_encoder_device(),
+                                policy.task,
+                                config.dit_generation_image_area_max(),
+                                config.dit_video_conditioning_cache_mib());
   }
-  ~VideoPromptProcessor() { clear_python_object(encoder_); }
+  ~VideoRequestProcessor() { clear_python_object(python_processor_); }
 
   const char* parse(pybind11::handle body,
                     pybind11::handle uploads,
-                    VideoPrompt& prompt) const {
-    auto& spec = prompt.spec;
-    spec = encoder_.attr("parse")(body, uploads);
-    prompt.count = spec.attr("num_outputs_per_prompt").cast<int32_t>();
-    prompt.task = spec.attr("task").cast<std::string>();
+                    ParsedVideoRequest& parsed_request) const {
+    auto& spec = parsed_request.spec;
+    spec = python_processor_.attr("parse")(body, uploads);
+    parsed_request.num_outputs_per_prompt =
+        spec.attr("num_outputs_per_prompt").cast<int32_t>();
+    parsed_request.task = spec.attr("task").cast<std::string>();
     if (policy_.validate_references) {
       size_t images = 0, videos = 0, audio = 0;
       for (auto item : spec.attr("media_sources")) {
@@ -85,14 +86,14 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
         return reason;
       }
     }
-    prompt.size = spec.attr("size").cast<std::string>();
-    prompt.frames = spec.attr("frames").cast<int32_t>();
-    auto& request = prompt.request;
+    parsed_request.size = spec.attr("size").cast<std::string>();
+    parsed_request.num_frames = spec.attr("frames").cast<int32_t>();
+    auto& request = parsed_request.request;
     request.set_model(spec.attr("model").cast<std::string>());
     request.mutable_input()->set_prompt(
         spec.attr("prompt").cast<std::string>());
     auto& params = *request.mutable_parameters();
-    std::string size = prompt.size;
+    std::string size = parsed_request.size;
     std::ranges::replace(size, 'x', '*');
     params.set_size(std::move(size));
     params.set_seed(spec.attr("seed").cast<int64_t>());
@@ -134,28 +135,28 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
     DiTGenerationParams generation;
     std::tie(generation.width, generation.height) =
         spec.attr("dimensions").cast<std::pair<int32_t, int32_t>>();
-    generation.num_frames = prompt.frames;
+    generation.num_frames = parsed_request.num_frames;
     generation.num_inference_steps = params.num_inference_steps();
     generation.video_fps = params.fps();
-    generation.use_seconds = !spec.attr("seconds").is_none();
-    if (generation.use_seconds) {
+    generation.use_exact_duration = !spec.attr("seconds").is_none();
+    if (generation.use_exact_duration) {
       generation.seconds = spec.attr("seconds").cast<int32_t>();
       params.set_seconds(generation.seconds);
     } else {
-      params.set_num_frames(prompt.frames);
+      params.set_num_frames(parsed_request.num_frames);
     }
     if (const char* reason = policy_.validate(generation)) {
       return reason;
     }
     // Do not pin large cached visual inputs while waiting in the host queue.
     if (DiTConfig::get_instance().dit_video_encoder_device() != "shared") {
-      prompt.cached = encoder_.attr("lookup")(spec);
-      prompt.cache_hit = !prompt.cached.is_none();
+      parsed_request.cached = python_processor_.attr("lookup")(spec);
+      parsed_request.cache_hit = !parsed_request.cached.is_none();
     }
     return nullptr;
   }
 
-  Status prepare(VideoPrompt& prompt,
+  Status prepare(ParsedVideoRequest& parsed_request,
                  DiTRequestParams& params,
                  DiTRequestControl& control,
                  const std::function<bool(size_t)>& reserve_media) const {
@@ -163,8 +164,8 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
     py::gil_scoped_acquire gil;
     try {
       butil::IOBuf media;
-      auto& input = *prompt.request.mutable_input();
-      for (auto item : prompt.spec.attr("media_sources")) {
+      auto& input = *parsed_request.request.mutable_input();
+      for (auto item : parsed_request.spec.attr("media_sources")) {
         auto& source = *input.add_media_sources();
         source.set_type("binary");
         source.set_modality(item.attr("modality").cast<std::string>());
@@ -185,8 +186,8 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
       }
       {
         py::gil_scoped_release release;
-        params = DiTRequestParams(prompt.request,
-                                  prompt.x_request_id,
+        params = DiTRequestParams(parsed_request.request,
+                                  parsed_request.x_request_id,
                                   /*x_rtime=*/"",
                                   BinaryPayload(std::move(media)),
                                   reserve_media);
@@ -203,9 +204,10 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
         decoded.append(
             py::make_tuple(source.name, source.tensor, source.parameters));
       }
-      auto result = prompt.cache_hit
-                        ? std::move(prompt.cached)
-                        : encoder_.attr("encode")(prompt.spec, decoded);
+      auto result =
+          parsed_request.cache_hit
+              ? std::move(parsed_request.cached)
+              : python_processor_.attr("encode")(parsed_request.spec, decoded);
       const auto values = result.cast<py::tuple>();
       if (py::isinstance<py::dict>(values[0])) {
         auto& inputs = params.input_params.encoder_inputs;
@@ -215,11 +217,11 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
           if (name == "input_ids") {
             metadata["prompt_token_tags"] =
                 values[1].cast<std::vector<int64_t>>();
-            params.input_params.encoder_key =
-                prompt.spec.attr("conditioning_key")
+            params.input_params.conditioning_key =
+                parsed_request.spec.attr("conditioning_key")
                     .attr("hex")()
                     .cast<std::string>();
-            metadata["conditioning_key"] = params.input_params.encoder_key;
+            metadata["conditioning_key"] = params.input_params.conditioning_key;
             if (values[2].cast<bool>()) {
               metadata["probe_cache"] = true;
             }
@@ -232,7 +234,7 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
       }
       auto [embedding, tags, hit] =
           result.cast<std::tuple<torch::Tensor, std::vector<int64_t>, bool>>();
-      prompt.cache_hit = hit;
+      parsed_request.cache_hit = hit;
       params.input_params.tensor_sources.add(
           "prompt_embed",
           std::move(embedding),
@@ -243,17 +245,19 @@ class __attribute__((visibility("hidden"))) VideoPromptProcessor final {
         return {StatusCode::INVALID_ARGUMENT,
                 "Invalid video conditioning inputs"};
       }
-      LOG(ERROR) << "Video conditioning failed for " << prompt.x_request_id
-                 << ": " << Py_TYPE(e.value().ptr())->tp_name;
+      LOG(ERROR) << "Video conditioning failed for "
+                 << parsed_request.x_request_id << ": "
+                 << Py_TYPE(e.value().ptr())->tp_name;
       return {StatusCode::UNKNOWN, "Video conditioning failed"};
     } catch (const py::cast_error&) {
-      LOG(ERROR) << "Invalid video encoder output for " << prompt.x_request_id;
+      LOG(ERROR) << "Invalid video encoder output for "
+                 << parsed_request.x_request_id;
       return {StatusCode::UNKNOWN, "Invalid video encoder output"};
     }
   }
 
  private:
-  VideoPromptPolicy policy_;
-  pybind11::object encoder_;
+  VideoRequestPolicy policy_;
+  pybind11::object python_processor_;
 };
 }  // namespace xllm

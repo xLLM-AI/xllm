@@ -132,13 +132,13 @@ class MiniMaxH3Conditioner:
 
             torch_npu.npu.set_device(device)
         self._device = torch.device("cpu" if device == "shared" else device)
-        self._shared = device == "shared"
+        self._use_shared_encoder = device == "shared"
         self._pipeline = _ConditioningPipeline(
-            blocks=MiniMaxH3AutoBeforeEncodeStep() if self._shared else _ConditioningBlocks()
+            blocks=MiniMaxH3AutoBeforeEncodeStep() if self._use_shared_encoder else _ConditioningBlocks()
         )
         self._tokenizer = Qwen2TokenizerFast.from_pretrained(model / "tokenizer", local_files_only=True)
         self._processor = Qwen3VLProcessor.from_pretrained(model / "processor", local_files_only=True)
-        if self._shared:
+        if self._use_shared_encoder:
             config = Qwen3VLConfig.from_pretrained(model / "text_encoder", local_files_only=True)
             self._max_tokens = config.text_config.max_position_embeddings
             self._presentation = MiniMaxH3Ref2VATextEncoderStep()
@@ -205,7 +205,7 @@ class MiniMaxH3Conditioner:
                 inputs[anchor] = Image.fromarray(tensor.permute(1, 2, 0).numpy())
         if media:
             inputs.update(width=width, height=height)
-        if self._shared:
+        if self._use_shared_encoder:
             return self._worker_inputs(inputs)
         state = self._pipeline(**inputs)
         # H3 reads hidden_states[50] before final normalization, with one role per row.

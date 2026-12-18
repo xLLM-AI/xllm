@@ -121,7 +121,7 @@ class VideoRequest(BaseModel):
         return hashlib.sha256(json.dumps(inputs, ensure_ascii=False).encode()).digest()
 
 
-class VideoPromptEncoder:
+class VideoRequestProcessor:
     def __init__(self, path: str, model: str, device: str, task: str, max_area: int, cache_mib: int) -> None:
         from .minimax_h3_conditioning import MiniMaxH3Conditioner
 
@@ -129,9 +129,9 @@ class VideoPromptEncoder:
         self._model = model
         self._task = task
         self._max_area = max_area or 1344 * 768
-        self._budget = cache_mib << 20
-        self._shared = device == "shared"
-        self._used = 0
+        self._cache_budget_bytes = cache_mib << 20
+        self._use_shared_encoder = device == "shared"
+        self._cache_used_bytes = 0
         self._lock = Lock()
         self._cache: OrderedDict[bytes, tuple[torch.Tensor | dict[str, torch.Tensor], bytes, int]] = OrderedDict()
 
@@ -164,7 +164,7 @@ class VideoPromptEncoder:
         return spec
 
     def lookup(self, spec: VideoRequest) -> tuple[torch.Tensor | dict[str, torch.Tensor], list[int], bool] | None:
-        if not self._budget or (self._shared and not spec.media_sources):
+        if not self._cache_budget_bytes or (self._use_shared_encoder and not spec.media_sources):
             return None
         key = spec.conditioning_key
         with self._lock:
@@ -182,16 +182,16 @@ class VideoPromptEncoder:
         if cached := self.lookup(spec):
             return cached
         embedding, tags = self._encoder.encode(spec.prompt, spec.task, decoded, *spec.dimensions, spec.frames)
-        if self._budget and (not self._shared or spec.media_sources):
+        if self._cache_budget_bytes and (not self._use_shared_encoder or spec.media_sources):
             key = spec.conditioning_key
             tensors = embedding.values() if isinstance(embedding, dict) else (embedding,)
             size = len(key) + sum(t.untyped_storage().nbytes() for t in tensors) + len(tags)
-            if size <= self._budget:
+            if size <= self._cache_budget_bytes:
                 roles = bytes(tags)
                 with self._lock:
-                    while self._used + size > self._budget:
+                    while self._cache_used_bytes + size > self._cache_budget_bytes:
                         _, (_, _, evicted) = self._cache.popitem(last=False)
-                        self._used -= evicted
+                        self._cache_used_bytes -= evicted
                     self._cache[key] = (embedding, roles, size)
-                    self._used += size
+                    self._cache_used_bytes += size
         return embedding, tags, False

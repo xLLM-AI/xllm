@@ -842,7 +842,7 @@ inline void write_dit_generation_params(RawInputSerializeContext& context,
   write_data(context.descriptor, params.cache_dit_params.enable_taylorseer);
   write_data(context.descriptor, params.cache_dit_params.taylorseer_order);
   write_string(context.descriptor, params.cache_dit_params.static_step_mask);
-  write_data(context.descriptor, params.use_seconds);
+  write_data(context.descriptor, params.use_exact_duration);
   write_data(context.descriptor, params.control_id);
 }
 
@@ -850,7 +850,8 @@ inline void write_dit_forward_input(RawInputSerializeContext& context,
                                     const DiTForwardInput& input) {
   write_data(context.descriptor, input.model_params.batch_size);
   write_data(context.descriptor, input.model_params.stage);
-  write_string_vector(context.descriptor, input.model_params.conditioning_ids);
+  write_string_vector(context.descriptor,
+                      input.model_params.conditioning_request_ids);
 
   write_string_vector(context.descriptor, input.model_params.prompts);
   write_string_vector(context.descriptor, input.model_params.prompts_2);
@@ -1773,7 +1774,7 @@ inline void read_dit_generation_params(ReadContext& context,
   read_data(context, params.cache_dit_params.enable_taylorseer);
   read_data(context, params.cache_dit_params.taylorseer_order);
   read_string(context, params.cache_dit_params.static_step_mask);
-  read_data(context, params.use_seconds);
+  read_data(context, params.use_exact_duration);
   read_data(context, params.control_id);
 }
 
@@ -1798,7 +1799,7 @@ inline void read_dit_forward_input(ReadContext& context,
                                    bool stabilize_host_tensors = false) {
   read_data(context, input.model_params.batch_size);
   read_data(context, input.model_params.stage);
-  read_string_vector(context, input.model_params.conditioning_ids);
+  read_string_vector(context, input.model_params.conditioning_request_ids);
 
   read_string_vector(context, input.model_params.prompts);
   read_string_vector(context, input.model_params.prompts_2);

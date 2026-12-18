@@ -61,7 +61,7 @@ struct DiTGenerationOutput {
 };
 
 struct DiTRequestOutput {
-  double generation_ms = 0;
+  double engine_step_latency_ms = 0;
   double output_ms = 0;
   DiTRequestOutput() = default;
 

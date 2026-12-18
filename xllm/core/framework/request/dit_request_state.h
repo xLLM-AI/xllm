@@ -57,7 +57,8 @@ class DiTRequestControl final {
     OUTPUT
   };
   std::atomic<Stage> stage{Stage::PREPROCESSING};
-  bool checkpoint(int32_t percent) {
+  // Returns whether cancellation was requested.
+  bool update_progress(int32_t percent) {
     if (percent == 100) {
       stage.store(Stage::DECODING);
     }
@@ -70,7 +71,7 @@ class DiTRequestControl final {
   }
   std::atomic<bool> cancelled{false};
   std::atomic<int32_t> progress{0};
-  double conditioning_ms = 0;
+  double worker_conditioning_ms = 0;
   bool conditioning_cache_hit = false;
 };
 
@@ -95,7 +96,8 @@ class DiTGenerationParams final {
            num_videos_per_prompt == other.num_videos_per_prompt &&
            num_frames == other.num_frames && video_fps == other.video_fps &&
            guidance_scale_2 == other.guidance_scale_2 &&
-           seconds == other.seconds && use_seconds == other.use_seconds &&
+           seconds == other.seconds &&
+           use_exact_duration == other.use_exact_duration &&
            boundary_ratio == other.boundary_ratio &&
            flow_shift == other.flow_shift &&
            enable_cache_dit == other.enable_cache_dit &&
@@ -150,7 +152,7 @@ class DiTGenerationParams final {
   float guidance_scale_2 = 1.0;
 
   int32_t seconds = 5;
-  bool use_seconds = false;
+  bool use_exact_duration = false;
   // Assigned by the engine only for an active, controlled forward.
   uint64_t control_id = 0;
 
@@ -174,7 +176,7 @@ struct DiTInputParams {
   DiTTensorSources tensor_sources;
   // Internal, unbatched model inputs consumed by the prepare stage.
   DiTTensorSources encoder_inputs;
-  std::string encoder_key;
+  std::string conditioning_key;
 
   // Transcript of the prompt audio (for duration estimation).
   std::string audio_prompt_text;
@@ -182,9 +184,8 @@ struct DiTInputParams {
 
 struct DiTRequestState {
  public:
-  std::optional<int32_t> encoder_root;
+  std::optional<int32_t> encoder_root_rank;
   std::shared_ptr<DiTRequestControl> control;
-  double generation_ms = 0;
   DiTRequestState(DiTInputParams input_params,
                   DiTGenerationParams generation_params,
                   DiTOutputFunc output_func,

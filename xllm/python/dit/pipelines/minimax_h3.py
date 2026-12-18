@@ -290,10 +290,10 @@ class MiniMaxH3Pipeline:
         self._encoder_tp = encoder_tp
         self._encoder_rank = encoder_rank
         self._encoder_broadcast = encoder_broadcast
-        self._conditioning_budget = conditioning_cache_mib << 20
-        self._conditioning_bytes = 0
-        self._conditioning: OrderedDict[str, torch.Tensor] = OrderedDict()
-        self._prepared: dict[str, torch.Tensor] = {}
+        self._conditioning_cache_budget_bytes = conditioning_cache_mib << 20
+        self._conditioning_cache_used_bytes = 0
+        self._conditioning_cache: OrderedDict[str, torch.Tensor] = OrderedDict()
+        self._conditioning_by_request_id: dict[str, torch.Tensor] = {}
         self._laser_attention_enabled = laser_attention_enabled
         self._video_vae_fp16 = video_vae_fp16
         self._is_driver = is_driver
@@ -363,68 +363,71 @@ class MiniMaxH3Pipeline:
         )
 
     @torch.no_grad()
-    def prepare_encode(
+    def prepare_conditioning(
         self,
         inputs: dict[str, torch.Tensor],
         key: str,
         request_ids: Sequence[str],
         probe: bool = False,
-        checkpoint: Callable[[int, int], bool] | None = None,
+        progress_callback: Callable[[int, int], bool] | None = None,
     ) -> bool:
-        hidden = self._conditioning.pop(key, None)
+        hidden = self._conditioning_cache.pop(key, None)
         hit = hidden is not None
-        if self._conditioning_budget and self._encoder_tp[1] > 1:
+        if self._conditioning_cache_budget_bytes and self._encoder_tp[1] > 1:
             # All encoder ranks must enter the same Qwen collectives.
             _, size, reduce = self._encoder_tp
             votes = torch.tensor([float(hit)], device=self._device)
             hit = reduce(votes).item() == size
         if hit:
-            self._conditioning[key] = hidden
-            self._prepared.update(dict.fromkeys(request_ids, hidden))
+            self._conditioning_cache[key] = hidden
+            self._conditioning_by_request_id.update(dict.fromkeys(request_ids, hidden))
             return True
         if hidden is not None:
-            self._conditioning_bytes -= hidden.untyped_storage().nbytes()
-        if probe or (checkpoint and checkpoint(0, 0)):
+            self._conditioning_cache_used_bytes -= hidden.untyped_storage().nbytes()
+        if probe or (progress_callback and progress_callback(0, 0)):
             return False
         inputs = {name: value.to(self._device) for name, value in inputs.items()}
         if self._offload_encoder:
             self._encoder.to(self._device)
-            if checkpoint and checkpoint(0, 0):
+            if progress_callback and progress_callback(0, 0):
                 self._encoder.cpu()
                 return False
         hidden = self._encoder(**inputs, use_cache=False).last_hidden_state.contiguous()
         if self._offload_encoder:
             self._encoder.cpu()
-        if checkpoint and checkpoint(0, 0):
+        if progress_callback and progress_callback(0, 0):
             return False
         if hidden.dtype != torch.bfloat16 or hidden.shape != (1, inputs["input_ids"].shape[1], 5120):
             raise ValueError("Expected H3 BF16 conditioning with shape [1, L, 5120]")
-        self._prepared.update(dict.fromkeys(request_ids, hidden))
+        self._conditioning_by_request_id.update(dict.fromkeys(request_ids, hidden))
         size = hidden.untyped_storage().nbytes()
-        if size <= self._conditioning_budget:
-            while self._conditioning_bytes + size > self._conditioning_budget:
-                _, evicted = self._conditioning.popitem(last=False)
-                self._conditioning_bytes -= evicted.untyped_storage().nbytes()
-            self._conditioning[key] = hidden
-            self._conditioning_bytes += size
+        if size <= self._conditioning_cache_budget_bytes:
+            while self._conditioning_cache_used_bytes + size > self._conditioning_cache_budget_bytes:
+                _, evicted = self._conditioning_cache.popitem(last=False)
+                self._conditioning_cache_used_bytes -= evicted.untyped_storage().nbytes()
+            self._conditioning_cache[key] = hidden
+            self._conditioning_cache_used_bytes += size
         return False
 
     def release_conditioning(self, request_id: str) -> None:
         # A group cancelled before Qwen completed has no prepared slots.
-        self._prepared.pop(request_id, None)
+        self._conditioning_by_request_id.pop(request_id, None)
 
     def _take_conditioning(self, parameters: Mapping[str, Any]) -> torch.Tensor:
-        root = parameters["encoder_root"]
+        encoder_root_rank = parameters["encoder_root_rank"]
         broadcast = parameters["broadcast"]
-        owns_slot = self._encoder_tp is not None and root <= self._encoder_rank < root + self._encoder_tp[1]
+        owns_slot = (
+            self._encoder_tp is not None
+            and encoder_root_rank <= self._encoder_rank < encoder_root_rank + self._encoder_tp[1]
+        )
         if not broadcast or owns_slot:
-            hidden = self._prepared.pop(parameters["request_id"])
+            hidden = self._conditioning_by_request_id.pop(parameters["request_id"])
         else:
             hidden = torch.empty(
                 (1, len(parameters["prompt_token_tags"]), 5120), device=self._device, dtype=torch.bfloat16
             )
         if broadcast:
-            self._encoder_broadcast(hidden, root)
+            self._encoder_broadcast(hidden, encoder_root_rank)
         return hidden
 
     def load_component(self, name: str, path: str, shards: Sequence[StateDictShard]) -> None:
@@ -499,14 +502,14 @@ class MiniMaxH3Pipeline:
             prompt_tags=parameters["prompt_token_tags"],
             height=generation["height"],
             width=generation["width"],
-            frames=generation["seconds"] * 24 if generation.get("use_seconds") else generation["num_frames"],
-            exact_frames=generation.get("use_seconds", False),
+            frames=generation["seconds"] * 24 if generation.get("use_exact_duration") else generation["num_frames"],
+            exact_frames=generation.get("use_exact_duration", False),
             fps=generation["video_fps"],
             sampling_rate=generation["audio_sampling_rate"],
             steps=generation["num_inference_steps"],
             seed=generation["seed"] if generation["seed_is_set"] else 42,
             cache_parameters=cache_parameters,
-            checkpoint=batch.get("checkpoint"),
+            progress_callback=batch.get("progress_callback"),
             media_sources=batch["media_sources"],
         )
         if output is None:
@@ -606,7 +609,7 @@ class MiniMaxH3Pipeline:
         cache_parameters: Mapping[str, Any] | None,
         *,
         exact_frames: bool = False,
-        checkpoint: Callable[[int, int], bool] | None = None,
+        progress_callback: Callable[[int, int], bool] | None = None,
         media_sources: Sequence[tuple[str, str, torch.Tensor, Mapping[str, Any]]] = (),
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         geometry = self._video_geometry(height, width, frames)
@@ -710,7 +713,7 @@ class MiniMaxH3Pipeline:
             step_layouts,
             cache_parameters,
             rainfusion_request,
-            checkpoint,
+            progress_callback,
         )
         if denoised is None:
             return None
@@ -786,14 +789,14 @@ class MiniMaxH3Pipeline:
         step_layouts: tuple[tuple[torch.Tensor, int], ...],
         cache_parameters: Mapping[str, Any] | None,
         rainfusion: "MinimaxH3RainfusionRequest | None",
-        checkpoint: Callable[[int, int], bool] | None = None,
+        progress_callback: Callable[[int, int], bool] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         layout = conditioning.layout
         time_inputs = build_step_layouts(layout, video_scheduler.timesteps, step_layouts, _KEYFRAME_NOISE_AUG)
         ref2va = self._task_type == "ref2va"
         with self._cache_request(cache_parameters, len(time_inputs)):
             for step, (times, timestep_indices) in enumerate(time_inputs):
-                if checkpoint is not None and checkpoint(step, len(time_inputs)):
+                if progress_callback is not None and progress_callback(step, len(time_inputs)):
                     return None
                 video_t = video_scheduler.timesteps[step]
                 audio_t = audio_scheduler.timesteps[step]
@@ -809,6 +812,6 @@ class MiniMaxH3Pipeline:
                 audio = _step_generated_rows(
                     audio_scheduler, audio_t, audio, audio_pred, layout.num_condition_audio_rows, ref2va
                 )
-        if checkpoint is not None and checkpoint(len(time_inputs), len(time_inputs)):
+        if progress_callback is not None and progress_callback(len(time_inputs), len(time_inputs)):
             return None
         return video, audio

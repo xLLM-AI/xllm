@@ -64,7 +64,7 @@ message DiTForwardInput {
     RELEASE = 2;
   }
   Stage stage = 23;
-  repeated string conditioning_ids = 24;
+  repeated string conditioning_request_ids = 24;
 }
 
 message DiTForwardOutput {
@@ -106,6 +106,6 @@ message DiTGenerationParams {
   optional int32 audio_sampling_rate = 30;
   bool enable_cache_dit = 31;
   CacheDiTParams cache_dit_params = 32;
-  bool use_seconds = 33;
+  bool use_exact_duration = 33;
   uint64 control_id = 34;
 }
