@@ -176,6 +176,20 @@ def test_target_graph_key_is_independent_of_kv_length_with_device_lengths() -> N
     assert keys[0] == keys[1]
 
 
+def test_mrope_mixed_batch_leaves_the_prepared_slot_alone() -> None:
+    runner = _runner()
+    runner.attention_backend.prepares_graph_step = True
+    tokens = torch.arange(4, dtype=torch.int32)
+    metadata = _capacity_metadata(4)
+    metadata.batch_id = 1
+    metadata.is_chunked_prefill = True
+
+    # A mixed batch keeps mRoPE positions as [3, N]; the worker still prepares it one step ahead.
+    runner.prepare_next_slot(tokens, tokens.expand(3, 4), metadata)
+
+    assert all(slot.prepared is None for slot in runner._slots)
+
+
 def test_shared_gdn_verify_admission_uses_bound_model_capability() -> None:
     runner = _runner(num_speculative_tokens=1)
     builder = SimpleNamespace(decode_graph_checkpoint_stride=None)
