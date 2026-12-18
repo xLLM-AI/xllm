@@ -190,9 +190,6 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
     auto& allocator =
         DistributedVmmCoordinator::get_instance().vmm_kv_page_allocator();
     const size_t page_size = allocator.page_size();
-    if (options.enable_disagg_pd()) {
-      tensors.validate_pd_page_size(page_size);
-    }
     const VmmKVPageLayout layout = tensors.page_layout(page_size);
     const size_t physical_pages = tensors.physical_pages(page_size);
     const size_t blocks_per_page = layout.blocks_per_page();
