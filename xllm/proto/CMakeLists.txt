@@ -29,3 +29,5 @@ proto_library(
     anthropic.proto
     model_memory_dist.proto
 )
+
+add_subdirectory(lmcache)

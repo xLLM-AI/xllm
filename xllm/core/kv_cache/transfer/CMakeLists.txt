@@ -1,5 +1,4 @@
 include(cc_library)
-add_subdirectory(lmcache/proto)
 
 cc_library(
   NAME
