@@ -19,15 +19,18 @@ limitations under the License.
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <future>
 #include <utility>
 #include <vector>
 
+#include "core/common/scheduler_task_queue.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/distributed_runtime/distributed_worker_manager.h"
 #include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/model_loader/model_loader.h"
+#include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator_impl.h"
 #include "core/runtime/worker_memory_resources.h"
 
@@ -244,7 +247,8 @@ void ModelResidencyCoordinator::get_virtual_memory_info(
       WorkerMemoryResources::get_instance().get_all_model_weight_segments();
 }
 
-bool ModelResidencyCoordinator::sleep(MasterStatus master_status) {
+bool ModelResidencyCoordinator::sleep(MasterStatus master_status,
+                                      KVCacheManager& cache) {
   std::lock_guard<std::mutex> lock(lifecycle_mutex_);
   if (!options_.enabled || !LoadConfig::get_instance().enable_vmm_weights()) {
     LOG(WARNING) << "sleep requires --enable_vmm_weights=true";
@@ -277,6 +281,22 @@ bool ModelResidencyCoordinator::sleep(MasterStatus master_status) {
       distributed_worker_manager_->get_worker_clients();
   LOG(INFO) << "Starting to sleep model " << options_.model_id
             << ". Worker clients count: " << worker_clients.size();
+
+  // Eviction can free the last block on a page. Run it on the scheduler
+  // before begin_suspend() freezes the allocator and snapshots the mappings.
+  if (cache.uses_virtual_memory()) {
+    std::promise<bool> completion;
+    auto cleared = completion.get_future();
+    cache.scheduler_tasks()->post(
+        [&cache, completion = std::move(completion)]() mutable {
+          completion.set_value(cache.evict_device_prefix_cache());
+        });
+    if (!cleared.get()) {
+      LOG(ERROR) << "Cannot suspend model " << options_.model_id
+                 << " while device cache blocks are still in use";
+      return false;
+    }
+  }
 
   // Release weight and KV cache pages before changing worker model state.
   if (!suspend_memory(/*skip_weight_release=*/false)) {
