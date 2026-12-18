@@ -80,6 +80,11 @@ DEFINE_string(dit_online_quantization,
               "w8a8_dynamic loads a floating-point checkpoint for Python "
               "MiniMax-H3 or Wan2.1 I2V on Ascend NPU.");
 
+DEFINE_string(dit_wan_vae_decode_dtype,
+              "fp32",
+              "Python Wan I2V VAE decoder precision: fp32 or bf16. "
+              "The encoder uses fp32.");
+
 DEFINE_bool(dit_minimax_h3_rainfusion_enabled,
             false,
             "Enable Python MiniMax-H3 RainFusion with TileLang. T2VA uses "
@@ -173,6 +178,7 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_encoder_offload);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_conditioning_cache_mib);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_online_quantization);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_wan_vae_decode_dtype);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_video_vae_fp16);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_rainfusion_enabled);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_rainfusion_wide);
@@ -206,6 +212,7 @@ void DiTConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_video_encoder_offload);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_video_conditioning_cache_mib);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_online_quantization);
+  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_wan_vae_decode_dtype);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_video_vae_fp16);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_rainfusion_enabled);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_rainfusion_wide);
@@ -256,6 +263,8 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
       config_json, default_config, dit_video_conditioning_cache_mib);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_online_quantization);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_wan_vae_decode_dtype);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_minimax_h3_rainfusion_enabled);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -324,6 +333,10 @@ void DiTConfig::initialize() {
   CHECK(dit_online_quantization() == "none" || w8a8_dynamic_enabled())
       << "Invalid dit_online_quantization: " << dit_online_quantization()
       << ". Expected none or w8a8_dynamic.";
+  CHECK(dit_wan_vae_decode_dtype() == "fp32" ||
+        dit_wan_vae_decode_dtype() == "bf16")
+      << "Invalid dit_wan_vae_decode_dtype: " << dit_wan_vae_decode_dtype()
+      << ". Expected fp32 or bf16.";
   if (dit_minimax_h3_rainfusion_wide()) {
     CHECK(dit_minimax_h3_rainfusion_enabled() && dit_h3_task_type() == "fl2va")
         << "dit_minimax_h3_rainfusion_wide requires enabled T2VA RainFusion";

@@ -383,6 +383,7 @@ const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
         .sparse_attention = true,
         .sp_communication_overlap = true,
         .dual_transformer = true,
+        .wan_vae = true,
         .validate = validate_wan_i2v,
         .validate_request = validate_wan_i2v_request}},
       {"QwenImageEditPipeline",

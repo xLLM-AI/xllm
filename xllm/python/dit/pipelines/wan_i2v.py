@@ -70,6 +70,7 @@ class WanI2VPipeline:
         laser_attention_enabled: bool = False,
         rainfusion: Mapping[str, Any] | None = None,
         w8a8_enabled: bool = False,
+        vae_decode_dtype: str = "fp32",
         component_quantization: Mapping[str, tuple[str, Mapping[str, str]]] | None = None,
     ) -> None:
         quant_method, descriptions = (component_quantization or {}).get("transformer", ("", {}))
@@ -77,6 +78,10 @@ class WanI2VPipeline:
         if w8a8_enabled and self._serialized_w8a8_tensors:
             raise ValueError("Disable dit_online_quantization when loading a serialized Wan2.1 I2V W8A8 checkpoint")
         self._w8a8_enabled = w8a8_enabled
+        decode_dtypes = {"fp32": torch.float32, "bf16": torch.bfloat16}
+        if vae_decode_dtype not in decode_dtypes:
+            raise ValueError(f"Invalid vae_decode_dtype: {vae_decode_dtype!r}. Expected fp32 or bf16.")
+        self._vae_decode_dtype = decode_dtypes[vae_decode_dtype]
         self._device = torch.device(device)
         self._is_driver = is_driver
         self._tp = TensorParallel(tp_rank, tp_size, tp_reduce, tp_gather)
@@ -145,7 +150,7 @@ class WanI2VPipeline:
         elif name == "image_processor":
             component = CLIPImageProcessor.from_pretrained(path, local_files_only=True)
         elif name == "vae":
-            component = load_vae(path, shards, self._device, self._vae_parallel)
+            component = load_vae(path, shards, self._device, self._vae_parallel, decode_dtype=self._vae_decode_dtype)
         elif name == "scheduler":
             config = UniPCMultistepScheduler.load_config(path)
             if config.get("_class_name") != "UniPCMultistepScheduler" or not config.get("use_flow_sigmas"):
