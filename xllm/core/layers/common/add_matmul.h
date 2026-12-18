@@ -17,10 +17,9 @@ limitations under the License.
 
 #include <torch/torch.h>
 
-#include <optional>
 #include <string>
+#include <vector>
 
-#include "core/framework/quantization/quant_args.h"
 #include "core/framework/state_dict/state_dict.h"
 
 namespace xllm {
@@ -33,9 +32,9 @@ class AddMatmulImpl : public torch::nn::Module {
                 bool with_bias,
                 const torch::TensorOptions& options);
 
-  virtual torch::Tensor forward(const torch::Tensor& x);
+  torch::Tensor forward(const torch::Tensor& x);
 
-  virtual void load_state_dict(const xllm::StateDict& state_dict);
+  void load_state_dict(const xllm::StateDict& state_dict);
 
   void verify_loaded_weights(const std::string& prefix) const;
 
@@ -62,30 +61,6 @@ class FusedAddMatmulImpl : public AddMatmulImpl {
                        const std::vector<std::string>& names);
 };
 TORCH_MODULE(FusedAddMatmul);
-
-class AddMatmulWeightTransposedImpl : public AddMatmulImpl {
- public:
-  AddMatmulWeightTransposedImpl(int64_t in,
-                                int64_t out,
-                                bool with_bias,
-                                const torch::TensorOptions& options,
-                                const QuantArgs& quant_args = QuantArgs());
-
-  torch::Tensor forward(const torch::Tensor& x) override;
-
-  void load_state_dict(const xllm::StateDict& state_dict) override;
-
- protected:
-  QuantArgs quant_args_;
-  std::optional<std::string> resolved_weight_quant_method_;
-  torch::Tensor weight_scale_;
-  torch::Tensor weight_offset_;
-  bool weight_scale_is_loaded_ = false;
-  bool weight_offset_is_loaded_ = false;
-  at::ScalarType output_dtype_;
-};
-
-TORCH_MODULE(AddMatmulWeightTransposed);
 
 }  // namespace layer
 }  // namespace xllm

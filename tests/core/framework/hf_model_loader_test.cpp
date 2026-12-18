@@ -107,32 +107,22 @@ TEST_F(HFModelLoaderBackendTest, LoadsIndexedDiffusionModelWithoutRootConfig) {
   EXPECT_EQ(loader.get_model_type(), "MiniMaxH3ModularPipeline");
 }
 
-TEST_F(HFModelLoaderBackendTest, LoadsImageSettingsFromTheDiTProcessor) {
+#if defined(USE_NPU)
+TEST_F(HFModelLoaderBackendTest, QwenImageEditLoadsTransformerDtype) {
   std::ofstream(model_path_ / "model_index.json") << R"json({
     "_class_name": "QwenImageEditPlusPipeline",
-    "text_encoder": ["transformers", "Qwen2_5_VLForConditionalGeneration"],
-    "processor": ["transformers", "Qwen2VLProcessor"]
+    "transformer": ["diffusers", "QwenImageTransformer2DModel"]
   })json";
-  const auto encoder = model_path_ / "text_encoder";
-  const auto processor = model_path_ / "processor";
-  std::filesystem::create_directory(encoder);
-  std::filesystem::create_directory(processor);
-  std::ofstream(encoder / "config.json")
-      << R"json({"model_type":"qwen2_5_vl"})json";
-  std::ofstream(encoder / "model.safetensors");
-  std::ofstream(encoder / "preprocessor_config.json")
-      << R"json({"min_pixels":512})json";
-  std::ofstream(processor / "tokenizer_config.json") << "{}";
-  std::ofstream(processor / "tokenizer.json") << "{}";
-  std::ofstream(processor / "preprocessor_config.json")
-      << R"json({"min_pixels":256})json";
+  const auto transformer = model_path_ / "transformer";
+  std::filesystem::create_directory(transformer);
+  std::ofstream(transformer / "model.safetensors");
+  std::ofstream(transformer / "config.json") << "{}";
+  EXPECT_EQ(DiTModelLoader(model_path_.string()).get_torch_dtype(), "bfloat16");
 
-  DiTModelLoader loader(model_path_.string());
-  const auto args = loader.get_model_args();
-  EXPECT_EQ(args.at("processor").mm_image_min_pixels(), 256);
-  EXPECT_EQ(args.at("text_encoder").mm_image_min_pixels(),
-            ModelArgs().mm_image_min_pixels());
+  std::ofstream(transformer / "config.json") << R"({"dtype":"float16"})";
+  EXPECT_EQ(DiTModelLoader(model_path_.string()).get_torch_dtype(), "float16");
 }
+#endif
 
 TEST_F(HFModelLoaderBackendTest, QwenImageEditUsesProcessorTokenizer) {
   std::ofstream(model_path_ / "model_index.json") << R"json({

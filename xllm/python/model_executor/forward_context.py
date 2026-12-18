@@ -108,10 +108,61 @@ class KVLoadContext:
 
 
 @dataclass(frozen=True, slots=True)
+class FIARebindInputs:
+    """One captured attention task's addresses, plus the parameters its step shares.
+
+    Every layer of a decode step passes the same lengths, workspace and block
+    table, so one prepared executor serves all of them and a layer only has to
+    rebind these addresses. The caches are the flat pages the operator reads.
+    """
+
+    query: torch.Tensor
+    key: torch.Tensor
+    value: torch.Tensor
+    attention_out: torch.Tensor
+    softmax_lse: torch.Tensor
+    block_table: torch.Tensor
+    actual_seq_lengths: list[int]
+    actual_seq_lengths_kv: list[int]
+    scale: float
+    num_heads: int
+    num_key_value_heads: int
+    workspace: torch.Tensor
+
+    def prepare(self) -> int:
+        """Build one executor for the step; zero when the operator refuses a reusable one."""
+        return torch.ops.xllm_kernel.fused_infer_attention_decode_rebind_prepare(
+            self.query,
+            self.key,
+            self.value,
+            self.block_table,
+            self.actual_seq_lengths,
+            self.actual_seq_lengths_kv,
+            self.scale,
+            self.num_heads,
+            self.num_key_value_heads,
+            self.workspace,
+            self.attention_out,
+            self.softmax_lse,
+        )
+
+    def launch(self, token: int) -> None:
+        torch.ops.xllm_kernel.fused_infer_attention_decode_rebind_launch(
+            token,
+            self.query,
+            self.key,
+            self.value,
+            self.attention_out,
+            self.softmax_lse,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class AclGraphTask:
     event: object
     handle: object
     update: Callable[[], object]
+    rebind: FIARebindInputs | None = None
 
 
 @dataclass(slots=True)
@@ -168,7 +219,13 @@ class AclGraphCaptureContext:
     stream: object
     tasks: list[AclGraphTask]
 
-    def capture_task(self, update: Callable[..., object], *args: object, **kwargs: object) -> None:
+    def capture_task(
+        self,
+        update: Callable[..., object],
+        *args: object,
+        rebind: FIARebindInputs | None = None,
+        **kwargs: object,
+    ) -> None:
         update = partial(update, *args, **kwargs)
         event = torch.npu.ExternalEvent()
         event.wait(self.stream)
@@ -178,7 +235,7 @@ class AclGraphCaptureContext:
             update()
         finally:
             handle = torch.npu.graph_task_group_end(self.stream)
-        self.tasks.append(AclGraphTask(event, handle, update))
+        self.tasks.append(AclGraphTask(event, handle, update, rebind))
 
 
 @dataclass(slots=True)
