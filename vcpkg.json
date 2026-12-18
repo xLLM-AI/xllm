@@ -81,7 +81,7 @@
         },
         {
           "name": "blake3",
-          "version>=": "1.5.0#1"
+          "version>=": "1.5.0"
         },
         {
           "name": "folly",
