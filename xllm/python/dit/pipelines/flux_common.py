@@ -15,7 +15,7 @@
 """Weight loading and schedule shared by the FLUX.1 pipelines."""
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from diffusers import AutoencoderKL, FlowMatchEulerDiscreteScheduler, FluxTransformer2DModel
@@ -24,6 +24,9 @@ from transformers import CLIPTextConfig, CLIPTextModel, CLIPTokenizer, T5Config,
 
 from xllm.python.dit import ComponentLoad
 from xllm.python.dit.parallel import StateDictShard, load_component_weights
+
+if TYPE_CHECKING:
+    from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime
 
 
 def pack_latents(latents: torch.Tensor) -> torch.Tensor:
@@ -75,6 +78,11 @@ class FluxFamilyPipeline:
         self._device = torch.device(device)
         self._is_driver = is_driver
         self._components: dict[str, Any] = {}
+        self._cache_reduce_mean: Callable[[torch.Tensor], torch.Tensor] | None = None
+        self._cache_runtime: CacheDiTRuntime | None = None
+
+    def set_cache_reduce_mean(self, callback: Callable[[torch.Tensor], torch.Tensor]) -> None:
+        self._cache_reduce_mean = callback
 
     def checkpoint_components(self) -> tuple[ComponentLoad, ...]:
         return (
@@ -175,6 +183,34 @@ class FluxFamilyPipeline:
         if not self._pipeline.transformer.config.guidance_embeds:
             return None
         return torch.full([1], generation["guidance_scale"], device=self._device, dtype=torch.float32)
+
+    def _begin_cache_request(self, generation: Mapping[str, Any], steps: int) -> "CacheDiTRuntime | None":
+        """Attach Cache-DiT to the transformer for this request, when it asks for it."""
+        if not generation["enable_cache_dit"]:
+            if self._cache_runtime is not None:
+                self._cache_runtime.disable()
+                self._cache_runtime = None
+            return None
+
+        from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime
+
+        if self._cache_runtime is None:
+            # The layout cache-dit 1.5.1 registers for FluxTransformer2DModel in
+            # caching/block_adapters/adapters.py: both streams cached as one
+            # list, and a patch functor that routes the single stream through
+            # the double stream's forward pattern.
+            self._cache_runtime = CacheDiTRuntime(
+                self._cache_reduce_mean,
+                # validate_flux requires one rank, so nothing is reduced.
+                rank=0,
+                parallel_size=1,
+                forward_pattern="Pattern_1",
+                blocks_name="transformer_blocks",
+                dummy_blocks_names=("single_transformer_blocks",),
+                patch_functor="FluxPatchFunctor",
+            )
+        self._cache_runtime.begin_request(self._pipeline.transformer, generation["cache_dit_params"], steps)
+        return self._cache_runtime
 
     def _output(self, latents: torch.Tensor, height: int, width: int) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         """Only the driver decodes and returns the image."""

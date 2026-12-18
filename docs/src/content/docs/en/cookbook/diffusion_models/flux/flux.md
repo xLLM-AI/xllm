@@ -116,10 +116,49 @@ FLUX.1-Canny takes one edge map, named `image`, and the output follows it. Take
 `guidance_scale` for both models from their own model cards; it differs from
 FLUX.1-dev.
 
+## Cache-DiT
+
+All three pipelines take Cache-DiT. A source install needs the optional
+dependency `cache-dit==1.5.1`; the NPU Docker image already carries it, and
+`python setup.py install` installs no dependencies. Cache-DiT is off by default.
+
+Turn it on with `--enable_cache_dit=true`. `--cache_dit_config=/path/to/cache.json`
+sets the server defaults, for example:
+
+```json
+{
+  "Fn_compute_blocks": 8,
+  "Bn_compute_blocks": 0,
+  "max_warmup_steps": 8,
+  "residual_diff_threshold": 0.12,
+  "max_continuous_cached_steps": 2,
+  "enable_taylorseer": false,
+  "taylorseer_order": 1
+}
+```
+
+A request overrides either field through `parameters.enable_cache_dit` and
+`parameters.cache_dit_params`; an explicit `false` and an explicit zero are both
+kept. `Fn_compute_blocks` is at least 1, and Fn plus Bn cannot exceed 57, the 19
+double stream blocks plus the 38 single stream ones. `max_continuous_cached_steps=0`
+forces every step to compute, `-1` leaves the run of cache hits unbounded.
+
+The adapter takes the layout cache-dit 1.5.1 registers for
+`FluxTransformer2DModel`: both streams cached as one list under Pattern_1, and
+`FluxPatchFunctor` giving the single stream the double stream's forward pattern.
+Each request resets the history. The `Cache-DiT end` log line carries the cached
+steps and the per-block call counts.
+
+The cache approximates the denoiser, so the residual threshold and the
+TaylorSeer parameters have to be chosen against generated quality on
+representative prompts. To check the wiring alone, turn the cache on with
+`max_continuous_cached_steps=0` and compare against a cache-off run at the same
+seed.
+
 ## Limits
 
 The Python graph runs on one card with TP, SP, CFG and DP all set to 1, needs
-dense eager execution, and needs floating point transformer weights. Cache-DiT
-and `dit_online_quantization` serve other Python pipelines and have no effect on
-any of the three. The `strength` field is not wired to the request parameters,
-so FLUX.1-Fill always repaints over the full schedule.
+dense eager execution, and needs floating point transformer weights.
+`dit_online_quantization` serves other Python pipelines and has no effect on any
+of the three. The `strength` field is not wired to the request parameters, so
+FLUX.1-Fill always repaints over the full schedule.

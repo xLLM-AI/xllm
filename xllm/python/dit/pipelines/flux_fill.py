@@ -78,6 +78,7 @@ class FluxFillInpaintPipeline(FluxFamilyPipeline):
 
         guidance = self._guidance(generation)
 
+        runtime = self._begin_cache_request(generation, len(timesteps))
         for timestep in timesteps:
             noise = pipeline.transformer(
                 hidden_states=torch.cat((latents, conditioning), dim=2),
@@ -90,5 +91,7 @@ class FluxFillInpaintPipeline(FluxFamilyPipeline):
                 return_dict=False,
             )[0]
             latents = scheduler.step(noise, timestep, latents, return_dict=False)[0]
+        if runtime is not None:
+            runtime.end_request()
 
         return self._output(latents, height, width)

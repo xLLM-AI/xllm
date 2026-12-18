@@ -730,4 +730,38 @@ TEST(CacheDiTRequestTest, EnabledCacheRequiresPythonEagerResidentExecution) {
   EXPECT_FALSE(rolling_request.request_parse_status.ok());
 }
 
+TEST(CacheDiTRequestTest, ImageRequestsResolveCacheLikeVideoRequests) {
+  auto& config = DiTConfig::get_instance();
+  auto& model_config = ModelConfig::get_instance();
+  auto& execution_config = ExecutionConfig::get_instance();
+  auto& load_config = LoadConfig::get_instance();
+  const DiTConfig saved_config = config;
+  const ModelConfig saved_model_config = model_config;
+  const ExecutionConfig saved_execution_config = execution_config;
+  const LoadConfig saved_load_config = load_config;
+  config.enable_cache_dit(true);
+  CacheDiTConfig defaults;
+  defaults.fn_compute_blocks = 8;
+  config.cache_dit_params(defaults);
+  model_config.model_impl("python");
+  execution_config.enable_graph(false);
+  load_config.enable_rolling_load(false);
+
+  proto::ImageGenerationRequest request;
+  const DiTRequestParams service_request(request, /*x_rid=*/"", /*x_rtime=*/"");
+  request.mutable_parameters()->set_enable_cache_dit(false);
+  const DiTRequestParams opted_out(request, /*x_rid=*/"", /*x_rtime=*/"");
+
+  config = saved_config;
+  model_config = saved_model_config;
+  execution_config = saved_execution_config;
+  load_config = saved_load_config;
+
+  EXPECT_TRUE(service_request.request_parse_status.ok());
+  EXPECT_TRUE(service_request.generation_params.enable_cache_dit);
+  EXPECT_EQ(
+      service_request.generation_params.cache_dit_params.fn_compute_blocks, 8);
+  EXPECT_FALSE(opted_out.generation_params.enable_cache_dit);
+}
+
 }  // namespace xllm
