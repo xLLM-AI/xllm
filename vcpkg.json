@@ -80,11 +80,8 @@
           "version>=": "1.8.0"
         },
         {
-          "name": "blake3"
-        },
-        {
-          "name": "msgpack",
-          "version>=": "6.0.0"
+          "name": "blake3",
+          "version>=": "1.5.0#1"
         },
         {
           "name": "folly",

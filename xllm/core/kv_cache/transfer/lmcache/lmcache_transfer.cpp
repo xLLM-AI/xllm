@@ -30,7 +30,7 @@ limitations under the License.
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
-#include <msgpack.hpp>
+#include <nlohmann/json.hpp>
 #include <thread>
 #include <utility>
 
@@ -42,25 +42,21 @@ limitations under the License.
 namespace xllm::lmcache_client {
 namespace {
 
-// lmcache.v1.distributed.transfer_channel.impl.mooncake_te_impl exchanges
-// this tagged msgspec map once. Only descriptors cross the control channel.
-class Handshake final {
- public:
-  std::string type;
-  std::string advertise_url;
+struct Handshake {
   std::string session_id;
-  uint64_t buffer_base_ptr = 0;
-  MSGPACK_DEFINE_MAP(type, advertise_url, session_id, buffer_base_ptr);
+  uint64_t buffer_base_ptr;
 };
 
 std::optional<Handshake> handshake(const Service& service,
                                    int port,
                                    void* base) {
   const std::string session = service.local_ip + ":" + std::to_string(port);
-  const Handshake request{
-      "InitReq", session, session, reinterpret_cast<uint64_t>(base)};
-  msgpack::sbuffer encoded;
-  msgpack::pack(encoded, request);
+  // Keep the msgspec tag first, as in LMCache's mooncake_te handshake.
+  const auto encoded = nlohmann::ordered_json::to_msgpack(
+      {{"type", "InitReq"},
+       {"advertise_url", session},
+       {"session_id", session},
+       {"buffer_base_ptr", reinterpret_cast<uint64_t>(base)}});
   std::unique_ptr<void, decltype(&zmq_ctx_term)> context(zmq_ctx_new(),
                                                          zmq_ctx_term);
   if (!context) {
@@ -86,19 +82,19 @@ std::optional<Handshake> handshake(const Service& service,
   if (n <= 0 || static_cast<size_t>(n) > buffer.size()) {
     return std::nullopt;
   }
-  Handshake reply;
   try {
-    msgpack::unpack(buffer.data(), n).get().convert(reply);
-  } catch (const msgpack::unpack_error&) {
-    return std::nullopt;
-  } catch (const msgpack::type_error&) {
+    const auto reply =
+        nlohmann::json::from_msgpack(buffer.begin(), buffer.begin() + n);
+    const auto& id = reply.at("session_id").get_ref<const std::string&>();
+    const auto& address = reply.at("buffer_base_ptr");
+    if (reply.at("type") != "InitResp" || id.empty() ||
+        !address.is_number_unsigned() || address == 0) {
+      return std::nullopt;
+    }
+    return Handshake{id, address.get<uint64_t>()};
+  } catch (const nlohmann::json::exception&) {
     return std::nullopt;
   }
-  if (reply.type != "InitResp" || reply.session_id.empty() ||
-      !reply.buffer_base_ptr) {
-    return std::nullopt;
-  }
-  return reply;
 }
 
 char* map_pool(const Service& service) {

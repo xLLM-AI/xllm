@@ -143,7 +143,11 @@ cc_library(
     $<$<BOOL:${USE_DCU}>:hip::host>
     $<$<BOOL:${USE_MLU}>:mlu_kernels>
 )
-target_link_libraries(kv_transfer PRIVATE msgpack-cxx BLAKE3::blake3 CURL::libcurl)
+target_link_libraries(kv_transfer PRIVATE
+  nlohmann_json::nlohmann_json
+  BLAKE3::blake3
+  CURL::libcurl
+)
 if(ZMQ_INCLUDE_DIR AND ZMQ_LIBRARY)
   target_include_directories(kv_transfer SYSTEM PRIVATE ${ZMQ_INCLUDE_DIR})
   target_link_libraries(kv_transfer PRIVATE ${ZMQ_LIBRARY})
