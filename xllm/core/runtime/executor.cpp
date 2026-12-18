@@ -23,20 +23,22 @@ limitations under the License.
 
 namespace xllm {
 
-Executor::Executor(CausalLM* model,
+Executor::Executor(ExecutorImplFactory::ModelRef model,
                    const ModelContext& context,
                    const runtime::Options& options)
-    : model_(*model) {
-  std::string executor_type = model->executor_type();
+    : model_(std::holds_alternative<CausalVLM*>(model)
+                 ? std::get<CausalVLM*>(model)->language_model()
+                 : *std::get<CausalLM*>(model)) {
+  std::string executor_type = std::visit(
+      [](auto* typed_model) { return typed_model->executor_type(); }, model);
+  const bool is_vlm = std::holds_alternative<CausalVLM*>(model);
   if (executor_type.empty()) {
     if (ModelConfig::is_python_model_impl(context.get_model_impl())) {
       executor_type = "python";
-    } else if (dynamic_cast<CausalVLM*>(model) == nullptr &&
-               options.enable_graph()) {
+    } else if (!is_vlm && options.enable_graph()) {
       executor_type = Platform::type_str();
     } else {
-      executor_type =
-          dynamic_cast<CausalVLM*>(model) != nullptr ? "vlm" : "llm";
+      executor_type = is_vlm ? "vlm" : "llm";
     }
   }
   impl_ = ExecutorImplFactory::get_instance().create_executor_impl(
@@ -78,7 +80,7 @@ bool Executor::write_context_kv(const torch::Tensor& target_hidden,
           target_hidden, positions, slots, kv_caches, params)) {
     return *written;
   }
-  return model_
+  return model_.model()
       .write_context_kv(target_hidden, positions, slots, kv_caches, params)
       .hidden_states.defined();
 }

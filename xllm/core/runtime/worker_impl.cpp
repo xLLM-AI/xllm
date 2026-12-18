@@ -24,6 +24,8 @@ limitations under the License.
 
 #include <algorithm>
 
+#include "core/framework/model/causal_vlm.h"
+
 #if defined(USE_NPU)
 #include "acl/acl.h"
 #include "torch_npu/csrc/core/NPUStorageImpl.h"
@@ -89,6 +91,7 @@ limitations under the License.
 #include "core/util/tensor_helper.h"
 #include "core/util/tensor_options.h"
 #include "framework/model/model_params.h"
+#include "models/model_registry.h"
 #include "runtime/forward_params.h"
 #include "util/threadpool.h"
 #include "util/timer.h"
@@ -236,7 +239,8 @@ void WorkerImpl::initialize_eplb(const ModelContext& context) {
     // MTP draft MoE layers still write to their own load buffer, but only
     // the target reports loads and consumes EPLB prepare/update commands.
     if (!options_.is_draft_engine()) {
-      eplb_executor_ = std::make_unique<EplbExecutor>(*model_, device_);
+      eplb_executor_ =
+          std::make_unique<EplbExecutor>(language_model_->model(), device_);
     }
   }
 }
@@ -261,6 +265,8 @@ void WorkerImpl::drain_pending_execution() {
   CHECK_EQ(prepare_stream_->synchronize(), 0);
   worker_execution_drained_ = true;
 }
+
+CausalLM* WorkerImpl::get_causal_lm() const { return language_model_; }
 
 bool WorkerImpl::has_request_state_cache() const {
   return std::any_of(
@@ -525,7 +531,7 @@ void WorkerImpl::process_group_test() {
 
 bool WorkerImpl::can_prepare_npu_graph_decode_input(
     const BatchInputMeta& meta) const {
-  return can_prepare_without_compute_stream_wait() &&
+  return model_executor_ && can_prepare_without_compute_stream_wait() &&
          (meta.batch_forward_type.is_mixed() ||
           (meta.batch_forward_type.is_decode() && meta.q_max_seq_len <= 1));
 }
@@ -1285,6 +1291,29 @@ bool WorkerImpl::wakeup_from_remote_weights(const WakeupOptions& options) {
 }
 #endif
 
+bool WorkerImpl::init_model(ModelContext& context) {
+  CHECK(model_ == nullptr) << "Model is already initialized.";
+  std::visit(
+      [this, &context](auto model) {
+        CHECK(model != nullptr) << "Failed to create model.";
+        std::unique_ptr<Executor> executor;
+        if (!context.get_model_args().encoder_embedding_mode()) {
+          executor = std::make_unique<Executor>(model.get(), context, options_);
+        }
+        using ModelType = typename decltype(model)::element_type;
+        if constexpr (std::is_same_v<ModelType, CausalVLM>) {
+          language_model_ = &model->language_model();
+          vlm_model_ = model.get();
+        } else {
+          language_model_ = model.get();
+        }
+        model_ = std::move(model);
+        model_executor_ = std::move(executor);
+      },
+      create_causal_model(context));
+  return true;
+}
+
 // initialize model, cache manager. async call
 bool WorkerImpl::init_model(const std::string& model_weights_path,
                             int32_t random_seed,
@@ -1354,6 +1383,7 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
       options_.enable_fia_decode(),
       is_draft,
       options_.speculative_algorithm());
+  context.set_backend(options_.backend());
   context.set_model_impl(options_.model_impl());
   context.set_enable_dsa_multi_stream(options_.enable_dsa_multi_stream());
   context.set_enable_attn_dp_weight_sharding(
@@ -1453,7 +1483,7 @@ torch::Tensor WorkerImpl::compute_logits(
   if (lm_head_output == LmHeadOutput::LOGITS_AND_HIDDEN ||
       reuse_lm_head_hidden) {
     torch::Tensor logits =
-        model_->logits(hidden_states, indices, selected_hidden);
+        language_model_->logits(hidden_states, indices, selected_hidden);
     if (!selected_hidden.defined()) {
       // The model may implement only the two-argument logits overload.
       // Gather in selection order, including permutations with equal counts.
@@ -1462,7 +1492,7 @@ torch::Tensor WorkerImpl::compute_logits(
     }
     return logits;
   }
-  return model_->logits(hidden_states, indices);
+  return language_model_->logits(hidden_states, indices);
 }
 
 void WorkerImpl::set_hidden_states_for_drafter(
