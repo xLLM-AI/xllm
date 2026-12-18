@@ -8,13 +8,17 @@ cc_library(
     draft_vocab_mapping.h
     rejection_sampler.h
     mtp_json_object_state.h
+    eagle_draft_input_codec.h
     embedding_cache.h
+    first_draft_cache.h
     metrics.h
   SRCS
     draft_config.cpp
     draft_vocab_mapping.cpp
     rejection_sampler.cpp
+    eagle_draft_input_codec.cpp
     embedding_cache.cpp
+    first_draft_cache.cpp
     metrics.cpp
   DEPS
     Threads::Threads

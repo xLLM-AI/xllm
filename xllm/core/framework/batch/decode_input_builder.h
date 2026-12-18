@@ -65,7 +65,7 @@ struct DecodeBatchContext {
   Slice<int32_t> shared_full_block_tables;
   std::vector<std::vector<Slice<int32_t>>> multi_block_tables;
   int32_t num_requests = 0;
-  int32_t num_rope_axes = 1;
+  size_t mrope_stride_ = 0;
   int32_t block_table_stride = 0;
   bool build_execution_batch = false;
 };

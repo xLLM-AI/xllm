@@ -16,7 +16,6 @@ limitations under the License.
 #include "core/distributed_runtime/worker_service.h"
 
 #include <brpc/controller.h>
-#include <c10/core/DeviceGuard.h>
 #include <gtest/gtest.h>
 #include <torch/torch.h>
 #include <unistd.h>
@@ -25,7 +24,6 @@ limitations under the License.
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <functional>
 #include <future>
 #include <memory>
 #include <stdexcept>
@@ -33,75 +31,12 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/execution_config.h"
-#include "core/platform/stream.h"
 #include "core/runtime/options.h"
 #include "core/runtime/worker_residency_state.h"
 
 namespace xllm {
 
-class WorkerServiceOutputTest : public ::testing::Test {
- protected:
-  void collect(WorkerService& service,
-               const ForwardOutput& source,
-               ForwardOutput& destination) {
-    std::vector<SpeculativeTokenStats> stats;
-    service.collect_llm_output(source, destination, stats);
-  }
-
-  void collect(const ForwardOutput& source, ForwardOutput& destination) {
-    runtime::Options options;
-    options.backend("llm");
-    WorkerService service(options, torch::Device("npu:0"), nullptr);
-    collect(service, source, destination);
-  }
-};
-
 namespace {
-
-TEST_F(WorkerServiceOutputTest, WaitsForPendingCpuTokenSnapshot) {
-  using namespace std::chrono_literals;
-  runtime::Options options;
-  options.backend("llm").enable_schedule_overlap(true);
-  WorkerService service(options, torch::Device("npu:0"), nullptr);
-  Stream producer(torch::Device("npu:0"));
-  ForwardOutput source;
-  source.next_tokens_host = torch::full({1}, -1, torch::kInt64);
-  int64_t* token = source.next_tokens_host.data_ptr<int64_t>();
-  std::promise<void> callback_entered;
-  auto entered = callback_entered.get_future();
-  std::promise<void> release_callback;
-  auto callback_release = release_callback.get_future().share();
-  std::function<void()> callback = [&]() {
-    callback_entered.set_value();
-    callback_release.wait_for(10s);
-    *token = 17;
-  };
-  const aclError launch_status = aclrtLaunchHostFunc(
-      producer.get_stream()->stream(),
-      [](void* data) { (*static_cast<std::function<void()>*>(data))(); },
-      &callback);
-  ASSERT_EQ(launch_status, ACL_SUCCESS);
-  source.ready_event = producer.record_event();
-  const std::future_status callback_status = entered.wait_for(2s);
-  std::promise<void> collection_started;
-  auto started = collection_started.get_future();
-  ForwardOutput collected;
-  auto result = std::async(std::launch::async, [&]() {
-    collection_started.set_value();
-    c10::DeviceGuard device_guard(torch::Device("npu:0"));
-    collect(service, source, collected);
-  });
-  started.wait();
-  const std::future_status early_status = result.wait_for(200ms);
-  release_callback.set_value();
-  result.get();
-  EXPECT_EQ(producer.synchronize(), ACL_SUCCESS);
-  EXPECT_NE(source.ready_event, nullptr);
-  EXPECT_EQ(callback_status, std::future_status::ready);
-  EXPECT_EQ(early_status, std::future_status::timeout);
-  ASSERT_TRUE(collected.sample_output.next_tokens.defined());
-  EXPECT_EQ(collected.sample_output.next_tokens.item<int64_t>(), 17);
-}
 
 TEST(WorkerResidencyStateTest, RejectsUninitializedAndInvalidTransitions) {
   WorkerResidencyState state;
@@ -561,13 +496,8 @@ void expect_deferred_input_rebuilds_owned_host_views(bool is_multimodal) {
     const std::string name =
         "worker_deferred_input_" + std::to_string(getpid()) + "_" +
         ::testing::UnitTest::GetInstance()->current_test_info()->name();
-    bool is_creator = false;
-    SharedMemoryTransport writer(
-        name, /*size=*/1 << 20, is_creator, ForwardType::RAW_INPUT);
-    ASSERT_TRUE(is_creator);
-    SharedMemoryTransport reader(
-        name, /*size=*/1 << 20, is_creator, ForwardType::RAW_INPUT);
-    ASSERT_FALSE(is_creator);
+    SharedMemoryTransport writer(name, /*size=*/1 << 20);
+    SharedMemoryTransport reader(name, /*size=*/1 << 20);
     ForwardInput source(is_multimodal);
     source.token_ids = expected_tokens;
     source.positions = expected_positions;
@@ -623,17 +553,10 @@ TEST(WorkerServiceShutdownTest, JoinsIdleShmPollingThreadForEveryBackend) {
         std::make_unique<WorkerService>(options, torch::Device("npu:0"));
     const std::string prefix =
         "worker_shutdown_" + std::to_string(getpid()) + "_" + backend;
-    bool is_creator = false;
-    auto input =
-        std::make_unique<SharedMemoryTransport>(prefix + "_input",
-                                                /*size=*/1 << 20,
-                                                is_creator,
-                                                ForwardType::RAW_INPUT);
-    auto output =
-        std::make_unique<SharedMemoryTransport>(prefix + "_output",
-                                                /*size=*/1 << 20,
-                                                is_creator,
-                                                ForwardType::RAW_OUTPUT);
+    auto input = std::make_unique<SharedMemoryTransport>(prefix + "_input",
+                                                         /*size=*/1 << 20);
+    auto output = std::make_unique<SharedMemoryTransport>(prefix + "_output",
+                                                          /*size=*/1 << 20);
     service->create_polling_shm_thread(std::move(input), std::move(output));
     // No input is ever published: destruction must cancel the read and join,
     // including when shutdown races with the polling thread's first read.

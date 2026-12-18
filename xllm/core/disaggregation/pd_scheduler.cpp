@@ -483,12 +483,12 @@ void PDScheduler::prefill_send_first_generation() {
                                 requests = std::move(requests)]() mutable {
     const bool include_linear =
         has_linear_attention_layers(engine_->model_args());
-    const bool requires_bootstrap_hidden =
+    const bool requires_eagle_draft_input =
         options_.num_speculative_tokens() > 0 &&
         SpeculativeConfig::is_eagle_family(options_.speculative_algorithm());
     for (auto& request : requests) {
       const Status status = pd_connector_->send_first_generation(
-          *request, instance_info_, include_linear, requires_bootstrap_hidden);
+          *request, instance_info_, include_linear, requires_eagle_draft_input);
       if (!status.ok()) {
         release_failed_request(request);
         output_dispatcher_->process_failed_request(request, status);
@@ -527,7 +527,7 @@ bool PDScheduler::decode_recv_first_generation(
     double time_to_first_token_latency_seconds,
     double upstream_elapsed_seconds,
     std::optional<PDPullSource>&& pull_source,
-    torch::Tensor mtp_bootstrap_embedding,
+    EagleDraftInput eagle_draft_input,
     int32_t num_cached_tokens,
     int32_t mrope_position_delta) {
   Timer receive_timer;
@@ -549,15 +549,17 @@ bool PDScheduler::decode_recv_first_generation(
     return false;
   }
   Sequence* sequence = request->sequences().front().get();
-  const bool requires_bootstrap_hidden =
+  const bool requires_eagle_draft_input =
       options_.num_speculative_tokens() > 0 &&
       SpeculativeConfig::is_eagle_family(options_.speculative_algorithm());
-  if (requires_bootstrap_hidden) {
-    const int64_t embedding_rank =
-        mtp_bootstrap_embedding.defined() ? mtp_bootstrap_embedding.dim() : 0;
-    if (embedding_rank != 1 &&
-        (embedding_rank != 2 || mtp_bootstrap_embedding.size(/*dim=*/0) != 1)) {
-      LOG(ERROR) << "Expected one MTP bootstrap embedding row, request_id: "
+  if (requires_eagle_draft_input) {
+    if (sequence->get_embedding_block_id() < 0) {
+      LOG(ERROR) << "Invalid Eagle draft slot, request_id: " << req_id;
+      return false;
+    }
+    if (!eagle_draft_input.has_sequences(/*num_sequences=*/1) ||
+        eagle_draft_input.token_ids_.item<int32_t>() < 0) {
+      LOG(ERROR) << "Missing or invalid Eagle draft input, request_id: "
                  << req_id;
       return false;
     }
@@ -572,7 +574,6 @@ bool PDScheduler::decode_recv_first_generation(
   }
   request->record_num_prefix_cache_tokens(
       static_cast<size_t>(num_cached_tokens));
-
   sequence->set_mrope_position_delta(mrope_position_delta);
   if (time_to_first_token_latency_seconds > 0 &&
       sequence->time_to_first_token_latency_seconds() <= 0) {
@@ -597,8 +598,8 @@ bool PDScheduler::decode_recv_first_generation(
     return false;
   }
   kv_restored = true;
-  if (requires_bootstrap_hidden) {
-    sequence->update_mtp_bootstrap_embedding(mtp_bootstrap_embedding);
+  if (requires_eagle_draft_input) {
+    sequence->set_eagle_draft_input(std::move(eagle_draft_input));
   }
   // Heterogeneous TP now restores the Prefill KV/linear state before Decode,
   // so its first token follows the same overlap protocol as every other PD

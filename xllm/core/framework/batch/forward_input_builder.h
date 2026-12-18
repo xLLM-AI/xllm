@@ -97,8 +97,7 @@ class ForwardInputBuilder final {
     std::vector<std::string> request_ids;
     std::vector<int32_t> extra_token_ids;
     std::vector<int32_t> eplb_decode_token_mask;
-    std::vector<int32_t> mtp_bootstrap_row_idxes;
-    std::vector<torch::Tensor> mtp_bootstrap_embeddings;
+    std::vector<std::pair<int32_t, Sequence*>> scheduled_eagle_draft_inputs_;
     std::vector<MMData> scheduled_mm_data_vec;
 
     // for flashinfer
