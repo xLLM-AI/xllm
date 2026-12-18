@@ -155,7 +155,6 @@ cc_library(
     :model_loader
     :models
     :parallel_config_validation
-    $<$<BOOL:${USE_NPU}>:npu_layers>
     :chat_template_factory
     glog::glog
     $<$<BOOL:${USE_MLU}>:torch_mlu>

@@ -28,6 +28,8 @@ limitations under the License.
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/model/model_args.h"
+#include "core/util/json_reader.h"
 #include "core/util/scope_guard.h"
 #include "models/dit/dit_model_policy.h"
 
@@ -58,6 +60,23 @@ TEST(ModelRegistryTest, ResolvesPythonOnlyDiTWithCustomModelId) {
   EXPECT_FALSE(ModelRegistry::has_dit_model_factory(kModelType));
   EXPECT_EQ(resolve_dit_model_type(kModelType, "minimax-h3"), kModelType);
   EXPECT_EQ(resolve_dit_model_type("UnknownPipeline", "custom"), "custom");
+}
+
+TEST(ModelRegistryTest, PythonWanResolvesAliasAndTransformerDtype) {
+  constexpr char kModelType[] = "WanImageToVideoPipeline";
+  EXPECT_FALSE(ModelRegistry::has_dit_model_factory(kModelType));
+  EXPECT_EQ(resolve_dit_model_type(kModelType, "wan-i2v"), kModelType);
+
+  auto loader = ModelRegistry::get_model_args_loader("WanTransformer3DModel");
+  ASSERT_NE(loader, nullptr);
+  JsonReader config;
+  ModelArgs args;
+  ASSERT_TRUE(config.parse_text("{}"));
+  ASSERT_TRUE(loader(config, &args));
+  EXPECT_EQ(args.dtype(), "bfloat16");
+  ASSERT_TRUE(config.parse_text(R"({"dtype":"float16"})"));
+  ASSERT_TRUE(loader(config, &args));
+  EXPECT_EQ(args.dtype(), "float16");
 }
 
 TEST(ModelRegistryTest, DeepseekV4DSparkUsesTorchBackend) {

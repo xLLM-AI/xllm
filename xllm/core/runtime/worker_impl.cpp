@@ -71,8 +71,10 @@ limitations under the License.
 #if defined(USE_CUDA)
 #include "platform/cuda_profiler.h"
 #endif
+#include "core/common/types.h"
 #include "core/framework/allocator/global_virtual_memory_region.h"
 #include "core/framework/allocator/virtual_memory/physical_page_pool.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/kv_cache/layout/kv_cache_layout_policy.h"
 #include "core/kv_cache/storage/kv_cache.h"
@@ -84,15 +86,10 @@ limitations under the License.
 #include "core/runtime/worker_cache_layout_creator.h"
 #include "core/runtime/worker_memory_resources.h"
 #include "core/runtime/worker_rendezvous.h"
-#include "framework/model/model_params.h"
-#include "runtime/forward_params.h"
-#if defined(USE_NPU)
-#include "layers/npu/loader/rolling_weight_buffer.h"
-#endif
-#include "core/common/types.h"
-#include "core/framework/model/model_type.h"
 #include "core/util/tensor_helper.h"
 #include "core/util/tensor_options.h"
+#include "framework/model/model_params.h"
+#include "runtime/forward_params.h"
 #include "util/threadpool.h"
 #include "util/timer.h"
 #include "util/utils.h"

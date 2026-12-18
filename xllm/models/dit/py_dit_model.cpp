@@ -164,7 +164,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
     const ModelContext vae_context = context.get_model_context("vae");
     const auto& patch_size =
         context.get_model_args(ref2va ? "transformer_ref" : "transformer")
-            .wan_patch_size();
+            .video_patch_size();
     CHECK_EQ(patch_size.size(), 3);
     const int64_t spatial_ratio = dit::product_checked(
         vae_context.get_model_args().spatial_downsample_factors());
