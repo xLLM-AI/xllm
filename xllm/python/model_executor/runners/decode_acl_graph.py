@@ -924,10 +924,14 @@ class DecodeAclGraphRunner(AclGraphRunner):
         `execute` fills any other step itself.
         """
         # Scheduler batch ids start at one; zero is the uninitialized value and tells no two steps apart.
-        if metadata.batch_id <= 0 or self.execution_metadata_builders or not self.attention_backend.prepares_graph_step:
+        # mRoPE keeps its [3, N] positions on a mixed batch, which is not a plain decode step either.
+        if (
+            metadata.batch_id <= 0
+            or positions.shape != input_ids.shape
+            or self.execution_metadata_builders
+            or not self.attention_backend.prepares_graph_step
+        ):
             return
-        if positions.shape != input_ids.shape:
-            raise ValueError("Decode ACL graph positions must match input_ids")
         preparation = self.prepare_execution(input_ids, metadata)
         if preparation is None or preparation.decode_metadata is None or preparation.query_width != 1:
             return
