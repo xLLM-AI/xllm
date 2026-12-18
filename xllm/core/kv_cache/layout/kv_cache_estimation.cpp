@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/model/model_type.h"
+#include "core/kv_cache/layout/kv_cache_layout_policy.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 #include "core/platform/platform.h"
 #include "core/runtime/options.h"
@@ -65,6 +66,7 @@ CacheLayoutOptions cache_layout_options(const ModelArgs& model_args,
   layout.num_speculative_tokens = options.num_speculative_tokens;
   layout.linear_ssm_checkpoint_stride = options.linear_ssm_checkpoint_stride_;
   layout.enable_prefix_cache = options.enable_prefix_cache;
+  layout.use_npu_nz_layout = options.use_npu_nz_layout;
   if (!layout.linear_ssm_checkpoint_stride &&
       options.num_speculative_tokens > 0) {
     const auto& model_type = model_args.model_type();
@@ -790,6 +792,8 @@ KVCacheCapacity KVCacheEstimator::estimate(
   estimate_options.enable_chunked_prefill = options.enable_chunked_prefill();
   estimate_options.enable_schedule_overlap = options.enable_schedule_overlap();
   estimate_options.enable_prefix_cache = options.enable_prefix_cache();
+  estimate_options.use_npu_nz_layout = use_npu_nz_kv_cache_layout(
+      model_args_.model_type(), options.enable_prefix_cache());
   estimate_options.enable_disagg_pd = options.enable_disagg_pd();
   estimate_options.instance_role = options.instance_role();
   estimate_options.num_speculative_tokens = options.num_speculative_tokens();

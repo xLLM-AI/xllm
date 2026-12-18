@@ -466,12 +466,12 @@ DeepSeekV4KVCacheTensors create_dsv4_cache_tensors(
           KVCacheTensorRole::INDEX,
           dsv4_block_shape(
               compressed_count, block_size, index_n_heads, index_head_dim),
-          quantized_indexer ? torch::kInt8 : create_options.dtype());
+          create_options.index_dtype());
       if (quantized_indexer) {
         tensors.indexer_cache_scale =
             allocate_tensor(KVCacheTensorRole::INDEX_SCALE,
                             {compressed_count, block_size, index_n_heads},
-                            torch::kFloat16);
+                            create_options.index_scale_dtype());
       }
     }
     tensors.swa_cache = allocate_tensor(
