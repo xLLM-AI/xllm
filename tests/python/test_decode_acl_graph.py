@@ -416,7 +416,6 @@ def _non_causal_metadata(block_table: torch.Tensor, query_width: int = 2) -> Sim
     return SimpleNamespace(
         is_prefill=False,
         is_chunked_prefill=False,
-        max_query_len=query_width,
         is_causal=False,
         q_cu_seq_lens=torch.tensor([0, *query_ends], dtype=torch.int32),
         q_cu_seq_lens_host_values=[0, *query_ends],
@@ -473,7 +472,8 @@ def test_fixed_draft_graph_uses_host_offsets_without_reading_device_lengths(widt
     tokens = torch.arange(2 * width, dtype=torch.int32)
 
     metadata.q_cu_seq_lens_host_values = [0, width - 1, 2 * width]
-    assert runner.prepare_execution(tokens, metadata) is None
+    with pytest.raises(ValueError, match="fixed-width"):
+        runner.prepare_execution(tokens, metadata)
     metadata.q_cu_seq_lens_host_values = [0, width, 2 * width]
     preparation = runner.prepare_execution(tokens, metadata)
     assert preparation is not None
@@ -1008,7 +1008,7 @@ def test_non_causal_execute_uses_shared_replay_and_preserves_output_ownership() 
     graph_key = _request_key(runner, input_ids, metadata)
     entry = SimpleNamespace(
         execution_state=SimpleNamespace(serial_buffers=None),
-        static_metadata=SimpleNamespace(max_query_len=2),
+        static_metadata=SimpleNamespace(),
         graph_tasks=[],
         graph=Mock(),
         static_output=torch.arange(8, dtype=torch.float32).view(4, 2),
@@ -1881,7 +1881,7 @@ def test_request_admission_reads_only_host_query_values(width: int) -> None:
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("q_cu_seq_lens_host_values", [1, 4]), ("kv_seq_lens_host_values", None)],
+    [("q_cu_seq_lens_host_values", [0, 4]), ("kv_seq_lens_host_values", None)],
 )
 def test_request_admission_rejects_invalid_host_lengths(field: str, value: list[int] | None) -> None:
     runner = _non_causal_runner(max_sequences=2)

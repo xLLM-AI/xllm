@@ -242,8 +242,6 @@ def test_verify_metadata_keeps_previous_accepted_checkpoint() -> None:
         linear_state_indices=states,
         num_accepted_tokens=counts,
         num_accepted_tokens_host_values=(1, 5),
-        is_prefill=False,
-        is_chunked_prefill=False,
     )
     actual = _verify_builder().build(_gdn_input_batch((8, 8)), metadata)
     assert isinstance(actual, GdnVerifyMetadata)
@@ -259,8 +257,6 @@ def test_verify_rejects_query_width_exceeding_checkpoint_stride() -> None:
         linear_state_indices=torch.tensor([1, 2], dtype=torch.int32),
         num_accepted_tokens=torch.ones(2, dtype=torch.int32),
         num_accepted_tokens_host_values=(1, 1),
-        is_prefill=False,
-        is_chunked_prefill=False,
     )
     with pytest.raises(ValueError, match="checkpoint stride"):
         _verify_builder().build(_gdn_input_batch((9, 9)), metadata)
@@ -286,8 +282,6 @@ def test_fixed_verify_routes_to_dense_kernel_without_host_lengths(monkeypatch: p
             linear_state_indices=states,
             num_accepted_tokens=torch.tensor([1, width], dtype=torch.int32),
             num_accepted_tokens_host_values=(),
-            is_prefill=False,
-            is_chunked_prefill=False,
         ),
     )
     verify = MagicMock(return_value=torch.ones(2, width, 1, 128, dtype=torch.bfloat16))

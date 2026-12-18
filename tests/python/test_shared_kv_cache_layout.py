@@ -116,9 +116,6 @@ def test_mirrored_layout_exposes_fixed_bank_lanes_and_dense_linear_views(slice_b
     assert layout.bank_bytes == 4 * slice_bytes
     assert layout.slot_bytes == slice_bytes
     assert layout.full_read_padding_row == 6
-    assert layout.scratch_conv_offset == layout.scratch_ssm_offset == 0
-    assert layout.scratch_conv_rows == 1
-    assert layout.scratch_ssm_rows == 3
     common_rows = layout.bank_bytes // 8 - 3
     for index, cache in enumerate(caches[:4]):
         bank, lane = divmod(index, 2)
@@ -267,18 +264,13 @@ def test_manual_slab_conv_stride_keeps_read_padding_outside_poisoned_scratch() -
     layout = SharedKVCacheLayout(
         page_size_tokens=128,
         full_row_stride=8,
-        conv_row_stride=1,
+        conv_row_bytes=262144,
         ssm_row_stride=8,
         checkpoint_stride=2,
         num_slots=32,
         slot_bytes=262144,
-        scratch_full_rows=1,
-        scratch_conv_rows=1,
-        scratch_ssm_rows=2,
         num_slabs=4,
     )
-    # The optional Conv byte count is omitted, but one Conv row spans an
-    # entire 256 KiB slab. The immutable Full pair must use the next slab.
     arena = torch.zeros(layout.num_slabs * layout.slot_bytes, dtype=torch.uint8)
     full_row_bytes = layout.slot_bytes // layout.full_row_stride
     rows = torch.zeros(layout.num_slots, dtype=torch.int32)
@@ -327,23 +319,9 @@ def test_slab_linear_mapping_uses_independent_role_and_layer_rows() -> None:
         torch.tensor([25, 24, 0, -1], dtype=torch.int32),
     )
     torch.testing.assert_close(
-        layout.linear_state_indices(
-            indices, role="ssm", slots=caches[3].linear_state_slots, checkpoint_offsets=torch.tensor([2, 1, 0, 2])
-        ),
-        torch.tensor([56, 52, 0, -1], dtype=torch.int32),
+        layout.linear_state_indices(indices, role="ssm", slots=caches[3].linear_state_slots),
+        torch.tensor([54, 51, 0, -1], dtype=torch.int32),
     )
-
-
-def test_slab_map_reuse_keeps_logical_ids_and_storage_addresses() -> None:
-    caches = _make_slab_caches()
-    layout = detect_shared_kv_cache_layout(caches)
-    assert layout is not None
-    rows = caches[0].full_block_rows
-    assert rows is not None
-    address = rows.data_ptr()
-    rows[1] = 72
-    torch.testing.assert_close(layout.full_block_table(torch.tensor([1]), rows), torch.tensor([72]))
-    assert rows.data_ptr() == address
 
 
 def test_batched_native_cache_rows_keep_live_storage_including_layer_subsets() -> None:
@@ -479,9 +457,6 @@ def test_detect_shared_layout_and_translate_full_indices() -> None:
     assert layout.conv_row_stride == 4
     assert layout.ssm_row_stride == 8
     assert layout.checkpoint_stride == 2
-    assert layout.scratch_full_rows == 1
-    assert layout.scratch_conv_rows == 1
-    assert layout.scratch_ssm_rows == 2
 
     block_table = torch.tensor([[3, -1]], dtype=torch.int32)
     torch.testing.assert_close(layout.full_block_table(block_table), torch.tensor([[24, -1]], dtype=torch.int32))
@@ -503,10 +478,6 @@ def test_multigroup_layout_maps_last_full_and_linear_extents() -> None:
         torch.tensor([[48]], dtype=torch.int32),
     )
     torch.testing.assert_close(layout.linear_state_indices(torch.tensor([3]), role="conv"), torch.tensor([24]))
-    torch.testing.assert_close(
-        layout.linear_state_indices(torch.tensor([3]), role="ssm", checkpoint_offsets=torch.tensor([1])),
-        torch.tensor([49]),
-    )
     last_full = caches[-2]
     last_linear = caches[-1]
     assert last_full.key is not None and last_full.value is not None
@@ -539,8 +510,6 @@ def test_ceiling_conv_mapping_preserves_sentinels_and_int64_intermediates() -> N
         layout.linear_state_indices(logical, role="conv"),
         torch.tensor([0, 132, 264, 4477, 4608, 65828572, -1, -2], dtype=torch.int32),
     )
-    with pytest.raises(ValueError, match="only for SSM"):
-        layout.linear_state_indices(logical, role="conv", checkpoint_offsets=torch.zeros_like(logical))
 
 
 def test_ceiling_conv_view_reuses_only_its_page_and_fits_final_extent() -> None:
@@ -558,7 +527,6 @@ def test_ceiling_conv_view_reuses_only_its_page_and_fits_final_extent() -> None:
     torch.testing.assert_close(full.key[144], torch.full_like(full.key[144], 53))
     logical = torch.tensor([39])
     assert layout.linear_state_indices(logical, role="conv").item() == 5135
-    assert layout.linear_state_indices(logical, role="ssm", checkpoint_offsets=torch.tensor([4])).item() == 238
     linear.conv[5135].fill_(31)
     linear.ssm[238].fill_(37)
     torch.testing.assert_close(linear.conv[5135], torch.full_like(linear.conv[5135], 31))
@@ -582,11 +550,9 @@ def test_ceiling_conv_groups_resolve_one_state_to_separate_slots() -> None:
     rows = []
     for cache in (first, second):
         conv_row = layout.linear_state_indices(state, role="conv", slots=cache.linear_state_slots).item()
-        ssm_row = layout.linear_state_indices(
-            state, role="ssm", slots=cache.linear_state_slots, checkpoint_offsets=torch.tensor([4])
-        ).item()
+        ssm_row = layout.linear_state_indices(state, role="ssm", slots=cache.linear_state_slots).item()
         rows.append((conv_row, ssm_row))
-    assert rows == [(5003, 232), (5135, 238)]
+    assert rows == [(5003, 228), (5135, 234)]
     first.conv[5003].fill_(31)
     first.ssm[232].fill_(37)
     second.conv[5135].fill_(43)
@@ -741,11 +707,11 @@ def test_layout_preserves_token_offset_and_negative_state_sentinel() -> None:
     layout = SharedKVCacheLayout(
         page_size_tokens=128,
         full_row_stride=4,
-        conv_row_stride=3,
+        conv_row_bytes=384,
         ssm_row_stride=9,
         checkpoint_stride=2,
         num_slots=8,
-        slot_bytes=1024,
+        slot_bytes=1152,
     )
     slots = torch.tensor([0, 127, 128, 255, -1, -2], dtype=torch.int32)
     torch.testing.assert_close(
@@ -757,6 +723,5 @@ def test_layout_preserves_token_offset_and_negative_state_sentinel() -> None:
         layout.linear_state_indices(state, role="conv"), torch.tensor([6, 0, -1, -2], dtype=torch.int32)
     )
     torch.testing.assert_close(
-        layout.linear_state_indices(state, role="ssm", checkpoint_offsets=torch.tensor([1, 0, 1, 1])),
-        torch.tensor([19, 0, -1, -2]),
+        layout.linear_state_indices(state, role="ssm"), torch.tensor([18, 0, -1, -2], dtype=torch.int32)
     )

@@ -16,20 +16,17 @@
 from __future__ import annotations
 
 from itertools import pairwise
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 from xllm_kernel.ops.attention.kda import causal_conv1d, causal_conv1d_update_v2, chunk_kda_fwd, recurrent_kda
 from xllm_kernel.ops.normalization import l2_norm
 
-from xllm.python.attention.backend import execution_q_cu_seq_lens, resolve_linear_state_io_indices
-from xllm.python.model_executor.forward_context import (
-    get_execution_buffer,
-    in_acl_graph,
-)
+from xllm.python.attention.backend import query_offsets, require_fixed_query_width, resolve_linear_state_io_indices
+from xllm.python.model_executor.forward_context import in_acl_graph
 
 if TYPE_CHECKING:
-    from xllm.python.attention.backend import AttentionMetadata, LayerCache
+    from xllm.python.attention.backend import AttentionMetadata, LayerCache, SharedKVCacheLayout
     from xllm.python.layers.kda import KdaForgetGate
 
 
@@ -38,42 +35,22 @@ class KdaLinearAttentionMixin:
 
     _kda_validated_query_shape: tuple[int, int] | None = None
 
+    _shared_kv_layout: SharedKVCacheLayout | None
     _metadata: AttentionMetadata | None
     _kv_caches: list[LayerCache]
     _kda_checkpoint_stride: int | None
-    _kda_query_start_locs: dict[tuple[int, int, torch.device], torch.Tensor]
     _kda_checkpoint_offsets: dict[tuple[int, torch.device], torch.Tensor]
 
-    def _shared_linear_state_rows(self, indices: torch.Tensor, role: str, layer_id: int) -> torch.Tensor | None:
-        """Translate recurrent state ids when Conv/SSM share a physical arena."""
-        layout = getattr(self, "_shared_kv_layout", None)
+    def _conv_ssm_indices(self, indices: torch.Tensor, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+        layout = self._shared_kv_layout
         if layout is None:
-            return None
-        return layout.linear_state_indices(indices, role=role, slots=self._kv_caches[layer_id].linear_state_slots)
-
-    def _causal_conv1d(
-        self,
-        value: torch.Tensor,
-        state: torch.Tensor,
-        weight: torch.Tensor,
-        activation: str,
-        *,
-        query_start_loc: list[int] | None = None,
-        is_prefill: bool = False,
-    ) -> torch.Tensor:
-        """Convolve staged channel-last states with fused activation."""
-        inputs = value.transpose(1, 2).contiguous()
-        if query_start_loc is not None:
-            inputs = inputs.reshape(-1, inputs.shape[-1])
-        output = causal_conv1d(
-            inputs,
-            weight,
-            state,
-            query_start_loc if query_start_loc is not None else [],
-            1 if activation == "silu" else 0,
-            0 if is_prefill else 1,
+            stride = cast("int", self._kda_checkpoint_stride)
+            return indices, indices if stride == 1 else indices * stride
+        slots = self._kv_caches[layer_id].linear_state_slots
+        return (
+            layout.linear_state_indices(indices, role="conv", slots=slots),
+            layout.linear_state_indices(indices, role="ssm", slots=slots),
         )
-        return output.reshape(value.shape[0], value.shape[2], value.shape[1]).transpose(1, 2)
 
     def execute_linear(
         self,
@@ -85,18 +62,6 @@ class KdaLinearAttentionMixin:
         activation: str,
         raw_gate_proj: torch.Tensor,
     ) -> torch.Tensor:
-        """Run KDA and update the framework's convolution/recurrent state slots.
-
-        Returns ``[B, S, num_heads_local, head_dim]``. The conv1d + delta-rule
-        math is identical to the model-layer self-contained path (validated
-        against the transformers reference); only the state I/O moved here so
-        both attention layer types dispatch through the backend.
-
-        ``raw_gate_proj`` is the pre-gate projection ``f_b(f_a(x))``. Plain
-        decode/prefill kernels fuse the safe-gate calculation in-kernel. Speculative
-        verify uses framework checkpoints with a materialized safe-gate from
-        ``KdaForgetGate.gate_from_raw``.
-        """
         metadata = self._metadata
         assert metadata is not None, "execute_linear called before prepare()"
         layer_cache = self._kv_caches[layer_id]
@@ -111,16 +76,14 @@ class KdaLinearAttentionMixin:
         head_dim = forget_gate.head_dim
         num_heads_local = forget_gate.num_heads
         qkv_dim = forget_gate.qkv_dim
-        hidden_shape = (batch_size, seq_len, -1, head_dim)
 
         gate_lb = forget_gate.safe_gate_lower_bound
         read_idx, idx = resolve_linear_state_io_indices(metadata)
-        is_prefill = metadata.is_prefill or metadata.is_chunked_prefill
-        checkpoint_stride = self._kda_checkpoint_stride
+        initial_state = getattr(metadata, "has_initial_state", None)
         if (
-            not is_prefill
-            and checkpoint_stride is not None
-            and checkpoint_stride > 1
+            initial_state is None
+            and self._kda_checkpoint_stride is not None
+            and self._kda_checkpoint_stride > 1
             and batch_size * seq_len > metadata.q_cu_seq_lens.numel() - 1
         ):
             if idx is None:
@@ -131,31 +94,21 @@ class KdaLinearAttentionMixin:
                 beta,
                 conv_weight,
                 activation,
-                idx,
-                metadata,
-                conv_cache,
-                ssm_cache,
                 layer_id,
             )
         num_seqs = idx.shape[0] if idx is not None else batch_size
-        # ACL-graph decode with a flattened batch: the model forward unsqueezes
-        # the 1-D ``[num_seqs]`` decode input into ``[1, num_seqs]``, so
-        # mixed_qkv arrives as ``[1, conv_dim, num_seqs]`` with idx
-        # ``[num_seqs]``. The eager multi-sequence branch (a Python loop over
-        # q_cu_seq_lens with host syncs) is not graph-capturable; decode is
-        # exactly one token per sequence, so reshape to ``[num_seqs, conv_dim,
-        # 1]`` and take the simple per-sequence path with static shapes. gate
-        # ``[1, T, nh, hd]`` / beta ``[1, T, nh]`` follow the same transpose.
-        in_graph = in_acl_graph()
-        flatten_graph_decode = (
-            in_graph and not is_prefill and idx is not None and batch_size == 1 and num_seqs > 1 and seq_len == num_seqs
-        )
+        flatten_graph_decode = in_acl_graph() and batch_size == 1 and num_seqs > 1 and seq_len == num_seqs
+        q_cu_list: list[int] = []
         if flatten_graph_decode:
-            mixed_qkv = mixed_qkv.transpose(0, 2)  # [1, C, T] -> [T, C, 1]
+            mixed_qkv = mixed_qkv.transpose(0, 2)
             batch_size, _, seq_len = mixed_qkv.shape
-            hidden_shape = (batch_size, seq_len, -1, head_dim)
-            beta = beta.transpose(0, 1)  # [1, T, nh] -> [T, 1, nh]
-            raw_gate_proj = raw_gate_proj.transpose(0, 1)  # [1, T, nh, hd] -> [T, 1, nh, hd]
+            beta = beta.transpose(0, 1)
+            raw_gate_proj = raw_gate_proj.transpose(0, 1)
+        elif num_seqs != batch_size:
+            q_cu_list = list(query_offsets(metadata))
+            if len(q_cu_list) != num_seqs + 1:
+                raise RuntimeError("KDA query offsets must match the state rows")
+        hidden_shape = (batch_size, seq_len, -1, head_dim)
         if idx is None:
             device = mixed_qkv.device
             conv_state = torch.zeros(
@@ -174,59 +127,35 @@ class KdaLinearAttentionMixin:
                 device=device,
             )
         else:
-            if idx.dtype != torch.int64:
-                idx = idx.to(torch.int64)
-            ssm_checkpoint_stride = self._kda_checkpoint_stride
-            if ssm_checkpoint_stride is None:
-                raise RuntimeError("KDA requires a bound linear-state checkpoint stride")
             conv_cache_base = conv_cache[:, :conv_state_len]
-            state_read_idx = read_idx if is_prefill else idx
-            conv_read_idx = self._shared_linear_state_rows(state_read_idx, "conv", layer_id)
-            ssm_read_idx = self._shared_linear_state_rows(state_read_idx, "ssm", layer_id)
-            if conv_read_idx is None or ssm_read_idx is None:
-                conv_read_idx = state_read_idx
-                ssm_read_idx = state_read_idx * ssm_checkpoint_stride
-            conv_i = conv_cache_base.index_select(0, conv_read_idx)
-            ssm_i = ssm_cache.index_select(0, ssm_read_idx)
-            his = metadata.has_initial_state
-            if his is not None and len(his) == num_seqs:
-                if not isinstance(his, torch.Tensor):
-                    his = torch.tensor(his, dtype=torch.int64, device=conv_i.device)
-                cold = ~his.to(torch.bool)
-                conv_i.masked_fill_(cold.view(num_seqs, 1, 1), 0)
-                ssm_i.masked_fill_(cold.view(num_seqs, 1, 1, 1), 0)
-            conv_state, ssm_state = conv_i, ssm_i.contiguous()
-        scale = 1.0 / (head_dim**0.5)
-        # Route on metadata, not seq_len: speculative decode can carry multiple
-        # tokens per sequence (seq_len > 1) but is still a decode step; the
-        # seq_len heuristic would wrongly send it to the chunked prefill path.
-        device = mixed_qkv.device
-        if num_seqs == batch_size:
-            mixed_qkv = self._causal_conv1d(mixed_qkv, conv_state, conv_weight, activation, is_prefill=is_prefill)
-        else:
-            q_cu_list = list(execution_q_cu_seq_lens(metadata))
-            if len(q_cu_list) != num_seqs + 1:
-                raise RuntimeError("KDA query offsets must match the state rows")
-            mixed_qkv = self._causal_conv1d(
-                mixed_qkv, conv_state, conv_weight, activation, query_start_loc=q_cu_list, is_prefill=is_prefill
+            conv_read_idx, ssm_read_idx = self._conv_ssm_indices(
+                cast("torch.Tensor", read_idx).to(torch.int64), layer_id
             )
-            seq_len = int(q_cu_list[-1])
-            hidden_shape = (1, seq_len, -1, head_dim)
-
-        query, key, value = torch.split(mixed_qkv.transpose(1, 2), [qkv_dim] * 3, dim=-1)
+            if read_idx is idx:
+                conv_write_idx, ssm_write_idx = conv_read_idx, ssm_read_idx
+            else:
+                conv_write_idx, ssm_write_idx = self._conv_ssm_indices(idx.to(torch.int64), layer_id)
+            conv_state = conv_cache_base.index_select(0, conv_read_idx)
+            ssm_state = ssm_cache.index_select(0, ssm_read_idx)
+            if initial_state is not None:
+                cold = ~initial_state.bool()
+                conv_state.masked_fill_(cold.view(num_seqs, 1, 1), 0)
+                ssm_state.masked_fill_(cold.view(num_seqs, 1, 1, 1), 0)
+        scale = 1.0 / (head_dim**0.5)
+        inputs = mixed_qkv.transpose(1, 2).contiguous()
+        convolved: torch.Tensor = causal_conv1d(
+            inputs.flatten(0, 1) if q_cu_list else inputs,
+            conv_weight,
+            conv_state,
+            q_cu_list,
+            int(activation == "silu"),
+            int(initial_state is None),
+        )
+        query, key, value = convolved.split(qkv_dim, dim=-1)
         query = query.view(hidden_shape)
         key = key.view(hidden_shape)
         value = value.view(hidden_shape)
 
-        # ``beta`` arrives as [B, S, nh] and is already correct for both
-        # layouts: per-sequence [num_seqs, per_seq_len, nh] when the batch rows
-        # map 1:1 to sequences, and flattened [1, T, nh] (T = sum of q_cu) for
-        # the varlen multi-sequence path. Re-viewing it as
-        # (num_seqs, seq_len, nh) assumes a uniform per-seq length == the
-        # flattened total and crashes on multi-sequence decode batches
-        # (e.g. 2 concurrent requests: view [2, 2, 4] on 8 elements).
-        # KDA ops require fp32 gate/beta (the pure-torch reference also
-        # upcasts them); the model hands them in bf16.
         b = beta.to(torch.float32)
         fuse_gate = gate_lb is not None and -5.0 <= gate_lb < 0.0
         g = (raw_gate_proj if fuse_gate else forget_gate.gate_from_raw(raw_gate_proj)).view(hidden_shape).float()
@@ -241,7 +170,7 @@ class KdaLinearAttentionMixin:
             if fuse_gate
             else {"use_gate_in_kernel": False}
         )
-        if not is_prefill:
+        if initial_state is None:
             # decode (incl. multi-token speculative varlen): recurrent_kda on
             # packed TND [T, nh, hd] with cu_seqlens.
             q_tnd = query.reshape(-1, num_heads_local, head_dim).to(torch.bfloat16).contiguous()
@@ -249,25 +178,6 @@ class KdaLinearAttentionMixin:
             v_tnd = value.reshape(-1, num_heads_local, head_dim).to(torch.bfloat16).contiguous()
             g_tnd = g.reshape(-1, num_heads_local, head_dim).contiguous()
             b_tnd = b.reshape(-1, num_heads_local).contiguous()
-            if num_seqs != batch_size:
-                cu_seqlens = metadata.q_cu_seq_lens.to(torch.int32)
-            elif seq_len == 1:
-                # B independent single-token sequences.
-                if in_graph:
-                    # Constant content; allocate once into the persistent
-                    # execution buffer so capture records no per-step H2D
-                    # arange.
-                    cu_seqlens = get_execution_buffer(
-                        ("KDA_DECODE_CU_SEQLENS", num_seqs),
-                        lambda: torch.arange(num_seqs + 1, dtype=torch.int32, device=device),
-                    )
-                else:
-                    cu_seqlens = torch.arange(num_seqs + 1, dtype=torch.int32, device=device)
-            else:
-                cu_seqlens = torch.arange(0, (num_seqs + 1) * seq_len, seq_len, dtype=torch.int32, device=device)
-            # Plain decode hot path: fuse the safe-gate into the
-            # kernel when the model handed a raw projection (``_gate_kwargs``
-            # / ``g_raw_tnd``); else keep the python-materialized gate.
             core_attn_out, final_state = recurrent_kda(
                 q_tnd,
                 k_tnd,
@@ -275,7 +185,7 @@ class KdaLinearAttentionMixin:
                 g_tnd,
                 b_tnd,
                 initial_state=ssm_state,
-                cu_seqlens=cu_seqlens,
+                cu_seqlens=metadata.q_cu_seq_lens,
                 scale=scale,
                 inplace_final_state=False,
                 use_qk_l2norm_in_kernel=True,
@@ -283,32 +193,15 @@ class KdaLinearAttentionMixin:
                 state_v_first=True,
                 **_gate_kwargs,
             )
-            # recurrent_kda returns the packed TND [T, nh, hd] layout of its
-            # inputs; restore the [B, S, nh, hd] grouping the model layer
-            # expects (o_norm gates per head). For T == 1 the flat layout
-            # happens to broadcast identically, which masked this for
-            # single-stream decode; a multi-sequence decode batch (2
-            # concurrent requests flattened to [1, 2, ...]) surfaced it.
             core_attn_out = core_attn_out.to(query.dtype).reshape(hidden_shape)
         else:
             q_in = l2_norm(query)
             k_in = l2_norm(key)
             v_in = value.to(torch.bfloat16).contiguous()
-            if num_seqs != batch_size and num_seqs > 1:
-                # Seq-wise prefill: one single-sequence chunk_kda_fwd per
-                # sequence. A merged multi-sequence prefill (engine batches the
-                # concurrent requests' prefills) leaves per-seq conv/ssm state
-                # that differs from a single-request prefill (state-fingerprint
-                # verified: L0 state matches, L1+ diverges on seq1/seq2), and
-                # that state drift propagates through every later verify step.
-                # state_v_first=True pins the [HV,V,K] state layout so the
-                # ssm state handed to decode matches the recurrent path
-                # (default False is [HV,K,V] — K/V-transposed; K=V=128 hides
-                # the shape mismatch while corrupting decode precision).
+            if q_cu_list:
                 _pout, _pstates = [], []
-                for s in range(num_seqs):
-                    t0, t1 = q_cu_list[s], q_cu_list[s + 1]
-                    sel = slice(int(t0), int(t1))
+                for sequence, (start, end) in enumerate(pairwise(q_cu_list)):
+                    sel = slice(start, end)
                     _r = chunk_kda_fwd(
                         q_in[:, sel].contiguous(),
                         k_in[:, sel].contiguous(),
@@ -316,8 +209,8 @@ class KdaLinearAttentionMixin:
                         g[:, sel].contiguous(),
                         b[:, sel].contiguous(),
                         scale,
-                        initial_state=ssm_state[s : s + 1],
-                        cu_seqlens=[0, int(t1 - t0)],
+                        initial_state=ssm_state[sequence : sequence + 1],
+                        cu_seqlens=[0, end - start],
                         state_v_first=True,
                         **_gate_kwargs,
                     )
@@ -342,7 +235,7 @@ class KdaLinearAttentionMixin:
                     b,
                     scale,
                     initial_state=ssm_state,
-                    cu_seqlens=q_cu_list if num_seqs != batch_size else [0, seq_len],
+                    cu_seqlens=[0, seq_len],
                     state_v_first=True,
                     **_gate_kwargs,
                 )
@@ -350,23 +243,9 @@ class KdaLinearAttentionMixin:
                 final_state = result[1]
 
         if idx is not None:
-            conv_write_idx = self._shared_linear_state_rows(idx, "conv", layer_id)
-            ssm_write_idx = self._shared_linear_state_rows(idx, "ssm", layer_id)
-            if conv_write_idx is None or ssm_write_idx is None:
-                conv_write_idx = idx
-                ssm_write_idx = idx * ssm_checkpoint_stride
             conv_cache_base.index_copy_(0, conv_write_idx, conv_state)
             ssm_cache.index_copy_(0, ssm_write_idx, final_state.float().contiguous())
-        # multi-seq path reshaped mixed_qkv to [num_seqs, ...]; flatten the
-        # output back to [1, T, ...] so the KDA forward's hidden_shape [1, T]
-        # aligns for o_norm / o_proj.
-        if num_seqs != batch_size:
-            core_attn_out = core_attn_out.reshape(1, -1, *core_attn_out.shape[2:])
-        elif flatten_graph_decode:
-            # The flatten-decode graph branch ran the simple path on
-            # [num_seqs, 1, nh, hd]; restore the model's flattened [1, T, ...]
-            # layout so o_norm's gate ([1, T, nh, hd]) aligns without
-            # broadcasting.
+        if flatten_graph_decode:
             core_attn_out = core_attn_out.transpose(0, 1)
         return core_attn_out
 
@@ -377,29 +256,28 @@ class KdaLinearAttentionMixin:
         beta: torch.Tensor,
         conv_weight: torch.Tensor,
         activation: str,
-        idx: torch.Tensor,
-        metadata: AttentionMetadata,
-        conv_cache: torch.Tensor,
-        ssm_cache: torch.Tensor,
         layer_id: int,
     ) -> torch.Tensor:
+        metadata = cast("AttentionMetadata", self._metadata)
+        idx = cast("torch.Tensor", metadata.linear_state_indices)
+        cache = self._kv_caches[layer_id]
+        conv_cache = cast("torch.Tensor", cache.conv)
+        ssm_cache = cast("torch.Tensor", cache.ssm)
         device = mixed_qkv.device
-        num_seqs = metadata.q_cu_seq_lens.numel() - 1
-        if num_seqs == 0 or mixed_qkv.shape[0] != 1 or mixed_qkv.shape[2] % num_seqs:
-            raise ValueError("KDA checkpoint decode requires uniform rows per sequence")
-        rows_per_seq = mixed_qkv.shape[2] // num_seqs
+        q_cu_seq_lens = metadata.q_cu_seq_lens
+        num_seqs = q_cu_seq_lens.numel() - 1
+        offsets = query_offsets(metadata)
+        if not num_seqs or len(offsets) != num_seqs + 1 or mixed_qkv.shape[0] != 1 or offsets[-1] != mixed_qkv.shape[2]:
+            raise ValueError("KDA checkpoint decode requires one query group per sequence")
+        rows_per_seq = offsets[1] - offsets[0]
+        if self._kda_validated_query_shape != (num_seqs, rows_per_seq):
+            require_fixed_query_width(offsets)
+            self._kda_validated_query_shape = (num_seqs, rows_per_seq)
         if idx.numel() != num_seqs:
             raise ValueError("KDA checkpoint decode requires one state index per request")
-        in_graph = in_acl_graph()
-        q_cu_seq_lens = execution_q_cu_seq_lens(metadata)
-        if (
-            not in_graph
-            and len(q_cu_seq_lens) == num_seqs + 1
-            and self._kda_validated_query_shape != (num_seqs, rows_per_seq)
-        ):
-            if any(end - start != rows_per_seq for start, end in pairwise(q_cu_seq_lens)):
-                raise ValueError("KDA checkpoint decode requires uniform query lengths")
-            self._kda_validated_query_shape = (num_seqs, rows_per_seq)
+        checkpoint_stride = cast("int", self._kda_checkpoint_stride)
+        if checkpoint_stride < rows_per_seq:
+            raise RuntimeError("KDA SSM checkpoint capacity is smaller than the query width")
         head_dim = gate.shape[-1]
         nh = gate.shape[-2]
         qkv_dim = nh * head_dim
@@ -410,6 +288,12 @@ class KdaLinearAttentionMixin:
         if conv_cache.shape[1] < required_conv_state_len:
             raise RuntimeError("KDA conv checkpoint capacity is smaller than the query width")
 
+        accepted_host = getattr(metadata, "num_accepted_tokens_host_values", ())
+        if accepted_host and (
+            len(accepted_host) != num_seqs or any(count < 1 or count > rows_per_seq for count in accepted_host)
+        ):
+            raise ValueError("KDA accepted-token counts must be in [1, verify width]")
+
         num_accepted_tokens = getattr(metadata, "num_accepted_tokens", None)
         if num_accepted_tokens is None:
             num_accepted_tokens = torch.ones_like(idx, dtype=torch.int32)
@@ -418,26 +302,8 @@ class KdaLinearAttentionMixin:
         else:
             num_accepted_tokens = num_accepted_tokens.to(torch.int32).contiguous()
 
-        checkpoint_stride = self._kda_checkpoint_stride
-        if checkpoint_stride is None:
-            raise RuntimeError("KDA requires a bound linear-state checkpoint stride")
-        if checkpoint_stride < rows_per_seq:
-            raise RuntimeError("KDA SSM checkpoint capacity is smaller than the query width")
-        accepted_host = getattr(metadata, "num_accepted_tokens_host_values", ())
-        if accepted_host and (
-            len(accepted_host) != num_seqs or any(count < 1 or count > rows_per_seq for count in accepted_host)
-        ):
-            raise ValueError("KDA accepted-token counts must be in [1, verify width]")
-
         idx32 = idx.to(torch.int32).contiguous()
-        conv_idx32 = self._shared_linear_state_rows(idx32, "conv", layer_id)
-        ssm_base_idx32 = self._shared_linear_state_rows(idx32, "ssm", layer_id)
-        if conv_idx32 is None or ssm_base_idx32 is None:
-            conv_idx32 = idx32
-            ssm_base_idx32 = idx32 * checkpoint_stride
-        else:
-            conv_idx32 = conv_idx32.to(torch.int32).contiguous()
-            ssm_base_idx32 = ssm_base_idx32.to(torch.int32).contiguous()
+        conv_idx32, ssm_base_idx32 = self._conv_ssm_indices(idx32, layer_id)
         # The kernel reads column accepted - 1 and writes each token's
         # checkpoint; the offsets are stride-shaped constants, only the
         # per-step slot ids vary.
@@ -448,19 +314,13 @@ class KdaLinearAttentionMixin:
             self._kda_checkpoint_offsets[offsets_key] = offsets
         ssm_state_indices = ssm_base_idx32.reshape(-1, 1) + offsets
 
-        qsl_key = (num_seqs, rows_per_seq, device)
-        qsl_buf = self._kda_query_start_locs.get(qsl_key)
-        if qsl_buf is None:
-            qsl_buf = torch.arange(num_seqs + 1, dtype=torch.int32, device=device) * rows_per_seq
-            self._kda_query_start_locs[qsl_key] = qsl_buf
-
         conv_input = mixed_qkv.transpose(1, 2).reshape(-1, conv_dim).contiguous()
         conv_out = causal_conv1d_update_v2(
             conv_input,
             conv_weight.t(),
             conv_cache,
             conv_idx32,
-            qsl_buf,
+            q_cu_seq_lens,
             rows_per_seq,
             num_accepted_tokens,
             bias=None,
@@ -480,7 +340,7 @@ class KdaLinearAttentionMixin:
             gate_arg,
             beta_flat,
             initial_state=ssm_cache,
-            cu_seqlens=qsl_buf,
+            cu_seqlens=q_cu_seq_lens,
             ssm_state_indices=ssm_state_indices,
             num_accepted_tokens=num_accepted_tokens,
             scale=scale,

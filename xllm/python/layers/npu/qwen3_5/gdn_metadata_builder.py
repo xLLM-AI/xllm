@@ -14,9 +14,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from itertools import pairwise
-from math import gcd
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -28,7 +26,7 @@ from xllm.python.attention.backend import (
     LayerCache,
     SharedKVCacheLayout,
     detect_shared_kv_cache_layout,
-    execution_q_cu_seq_lens,
+    query_offsets,
     resolve_linear_state_io_indices,
 )
 from xllm.python.layers.npu.qwen3_5.gdn_metadata import (
@@ -45,40 +43,6 @@ if TYPE_CHECKING:
     from xllm.python.models.qwen3_5 import Qwen3_5Config
 
 _MEGA_GDN_CHUNK_SIZE = 128
-
-
-def _build_mega_prefill_indices(
-    read_state_indices: torch.Tensor,
-    write_state_indices: torch.Tensor,
-    has_initial_state: torch.Tensor,
-    checkpoint_stride: int,
-    shared_layout: SharedKVCacheLayout | None = None,
-    group_slots: tuple[torch.Tensor, ...] = (),
-) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...], tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
-    if checkpoint_stride <= 0:
-        raise ValueError("Qwen3.5 SSM checkpoint stride must be positive")
-    if has_initial_state.shape != read_state_indices.shape:
-        raise ValueError("Qwen3.5 state validity must be sequence-scoped")
-    valid_read = has_initial_state & (read_state_indices > 0)
-    conv_read = torch.where(valid_read, read_state_indices, -1)
-    if shared_layout is None:
-        if checkpoint_stride == 1:
-            return (conv_read,), (write_state_indices,), (conv_read,), (write_state_indices,)
-        return (
-            (conv_read,),
-            (write_state_indices,),
-            (torch.where(valid_read, read_state_indices * checkpoint_stride, -1),),
-            (write_state_indices * checkpoint_stride,),
-        )
-    return tuple(
-        tuple(shared_layout.linear_state_indices(indices, role=role, slots=slots) for slots in group_slots)
-        for indices, role in (
-            (conv_read, "conv"),
-            (write_state_indices, "conv"),
-            (conv_read, "ssm"),
-            (write_state_indices, "ssm"),
-        )
-    )
 
 
 class Qwen3_5GdnMetadataBuilder:
@@ -103,11 +67,9 @@ class Qwen3_5GdnMetadataBuilder:
 
     def bind_layer_caches(self, layer_caches: list[LayerCache]) -> None:
         state_caches: dict[int, GdnStateCache] = {}
-        stride: int | None = None
         device: torch.device | None = None
         shared_layout = detect_shared_kv_cache_layout(layer_caches)
-        if shared_layout is not None:
-            stride = shared_layout.checkpoint_stride
+        stride = shared_layout.checkpoint_stride if shared_layout is not None else None
         for layer_id in self._layer_ids:
             if layer_id >= len(layer_caches):
                 raise ValueError(f"GDN cache is missing for layer {layer_id}")
@@ -122,17 +84,13 @@ class Qwen3_5GdnMetadataBuilder:
                 raise ValueError(f"GDN state cache has invalid dtype for layer {layer_id}")
             if conv.device != ssm.device or (device is not None and device != conv.device):
                 raise ValueError("Qwen3.5 GDN state caches must use one device")
-            if shared_layout is None:
-                if ssm.shape[0] % conv.shape[0]:
-                    raise ValueError(f"GDN SSM cache has invalid checkpoint rows for layer {layer_id}")
-                layer_stride = ssm.shape[0] // conv.shape[0]
-                if conv.shape[1] != layer_stride + 2 or (stride is not None and stride != layer_stride):
-                    raise ValueError("Qwen3.5 GDN caches must use one valid checkpoint stride")
-            else:
-                layer_stride = stride
-                if conv.shape[1] != layer_stride + 2:
-                    raise ValueError(f"GDN shared Conv cache checkpoint geometry is invalid for layer {layer_id}")
-            stride, device = layer_stride, conv.device
+            layer_stride = conv.shape[1] - 2
+            if stride is not None and layer_stride != stride:
+                raise ValueError("Qwen3.5 GDN caches must use one checkpoint stride")
+            if shared_layout is None and ssm.shape[0] != layer_stride * conv.shape[0]:
+                raise ValueError(f"GDN SSM cache has invalid checkpoint rows for layer {layer_id}")
+            stride = layer_stride
+            device = conv.device
             state_caches[layer_id] = cast(GdnStateCache, layer_caches[layer_id])
         self._state_caches = state_caches
         self._checkpoint_stride = stride
@@ -182,15 +140,8 @@ class Qwen3_5GdnMetadataBuilder:
         updated = self.build(input_batch, metadata, persistent_metadata=persistent_metadata)
         if type(updated) is not type(persistent_metadata):
             raise ValueError("Qwen3.5 GDN graph metadata changed execution mode during replay")
-        packed_fields = (
-            "packed_state_indices",
-            "packed_read_state_indices",
-            "packed_write_state_indices",
-        )
         for field_name in (
-            *packed_fields,
-            "read_state_indices",
-            "write_state_indices",
+            "packed_state_indices",
             "state_indices",
             "num_accepted_tokens",
             "packed_to_dense",
@@ -202,7 +153,7 @@ class Qwen3_5GdnMetadataBuilder:
         ):
             current = getattr(persistent_metadata, field_name, None)
             replacement = getattr(updated, field_name, None)
-            if current is None or replacement is None:
+            if current is replacement or current is None or replacement is None:
                 continue
             if isinstance(current, tuple):
                 if len(current) != len(replacement):
@@ -232,70 +183,100 @@ class Qwen3_5GdnMetadataBuilder:
         device = input_batch.input_ids.device
         if device != self._device:
             raise ValueError("Qwen3.5 GDN input and state caches must use one device")
+        has_initial_state = getattr(metadata, "has_initial_state", None)
+        width = self._checkpoint_stride
+        if has_initial_state is None and width > 17:
+            raise ValueError("Qwen3.5 MegaGdnMtpDecode requires 2 to 17 checkpoints per state slot")
         read_indices, write_indices = resolve_linear_state_io_indices(metadata)
-        if read_indices is None or write_indices is None:
-            raise RuntimeError("Qwen3.5 GDN requires read/write state indices")
-        if read_indices.dim() != 1:
-            raise ValueError("Qwen3.5 GDN state indices must be one-dimensional")
-        read_indices = read_indices.to(device=device, dtype=torch.int32).contiguous()
-        write_indices = write_indices.to(device=device, dtype=torch.int32).contiguous()
-        is_prefill = metadata.is_prefill or metadata.is_chunked_prefill
-        if not is_prefill and self._checkpoint_stride > 1:
-            return self._with_shared_verify_indices(
-                self._build_verify(input_batch, metadata, write_indices),
-                persistent_metadata if isinstance(persistent_metadata, GdnVerifyMetadata) else None,
-            )
-        if not is_prefill:
-            # Captured decode graphs index their whole padded bucket.
-            if read_indices.numel() != input_batch.num_tokens_after_padding or read_indices.numel() == 0:
-                raise ValueError("Qwen3.5 GDN decode requires one state slot per token")
-            if self._shared_layout is None:
-                return GdnDecodeMetadata(self._state_caches, read_indices, write_indices)
-            persistent_decode = persistent_metadata if isinstance(persistent_metadata, GdnDecodeMetadata) else None
-            packed_read = self._shared_state_indices(
-                read_indices,
-                out=persistent_decode.packed_read_state_indices if persistent_decode is not None else None,
-            )
-            packed_write_out = persistent_decode.packed_write_state_indices if persistent_decode is not None else None
-            if read_indices is write_indices:
-                packed_write = (
-                    packed_write_out.copy_(packed_read) if packed_write_out is not None else packed_read.clone()
-                )
-            else:
-                packed_write = self._shared_state_indices(
-                    write_indices,
-                    out=packed_write_out,
-                )
-            return GdnDecodeMetadata(
-                self._state_caches,
-                read_indices,
-                write_indices,
-                layer_groups=self._layer_groups,
-                packed_read_state_indices=packed_read,
-                packed_write_state_indices=packed_write,
-            )
-        has_initial_state = metadata.has_initial_state
+        if write_indices is None:
+            raise RuntimeError("Qwen3.5 GDN requires state indices")
         if has_initial_state is None:
-            raise RuntimeError("has_initial_state is required by Qwen3.5 prefill")
-        if num_reqs != write_indices.numel() or q_cu_seq_lens[-1] != input_batch.num_tokens:
+            tokens = input_batch.num_tokens_after_padding
+            if width > 1:
+                batch_size = metadata.q_cu_seq_lens.numel() - 1
+                if write_indices.shape != (batch_size,):
+                    raise ValueError("Qwen3.5 MTP requires one state slot per request")
+                accepted = metadata.num_accepted_tokens
+                if accepted is not None and accepted.shape != (batch_size,):
+                    raise ValueError("Qwen3.5 MTP accepted counts must be sequence-scoped")
+                counts = getattr(metadata, "num_accepted_tokens_host_values", ())
+                packed_to_dense = None
+                ragged = batch_size * width != tokens
+                if counts or ragged:
+                    if (
+                        accepted is not None
+                        and counts
+                        and (len(counts) != batch_size or any(count < 1 or count > width for count in counts))
+                    ):
+                        raise ValueError("Qwen3.5 MTP accepted counts must be in [1, checkpoint stride]")
+                    offsets = query_offsets(metadata)
+                    if len(offsets) != batch_size + 1 or offsets[0] != 0 or offsets[-1] != tokens:
+                        raise ValueError("Qwen3.5 MTP offsets must describe every request and packed token")
+                    lengths = [end - start for start, end in pairwise(offsets)]
+                    if any(length <= 0 or length > width for length in lengths):
+                        raise ValueError("Qwen3.5 MTP query lengths must be in [1, checkpoint stride]")
+                    if ragged:
+                        packed_to_dense = torch.tensor(
+                            [row * width + offset for row, length in enumerate(lengths) for offset in range(length)],
+                            dtype=torch.int64,
+                            device=device,
+                        )
+                    if accepted is not None:
+                        accepted = accepted.to(device=device, dtype=torch.int32).contiguous()
+                elif accepted is not None and (
+                    accepted.dtype != torch.int32 or accepted.device != device or not accepted.is_contiguous()
+                ):
+                    raise ValueError("Qwen3.5 MTP requires contiguous int32 accepted lengths per logical sequence")
+                indices = write_indices.to(device=device, dtype=torch.int32).contiguous()
+                if accepted is None:
+                    accepted = torch.ones_like(indices)
+                packed_indices = None
+                if self._shared_layout is not None:
+                    packed_indices = self._shared_state_indices(
+                        indices,
+                        out=persistent_metadata.packed_state_indices
+                        if isinstance(persistent_metadata, GdnVerifyMetadata)
+                        else None,
+                    )
+                return GdnVerifyMetadata(
+                    self._state_caches,
+                    indices,
+                    accepted,
+                    width,
+                    packed_to_dense,
+                    layer_groups=self._layer_groups,
+                    packed_state_indices=packed_indices,
+                )
+            if write_indices.shape != (tokens,):
+                raise ValueError("Qwen3.5 GDN decode requires one state slot per token")
+            indices = write_indices.to(device=device, dtype=torch.int32).contiguous()
+            if self._shared_layout is None:
+                return GdnDecodeMetadata(self._state_caches, indices)
+            packed = (
+                persistent_metadata.packed_state_indices if isinstance(persistent_metadata, GdnDecodeMetadata) else None
+            )
+            if packed is None:
+                packed_read = self._shared_state_indices(indices)
+                packed = packed_read, packed_read.clone()
+            else:
+                self._shared_state_indices(indices, out=packed[0])
+                packed[1].copy_(packed[0])
+            return GdnDecodeMetadata(self._state_caches, indices, self._layer_groups, packed)
+        if write_indices.shape != (num_reqs,) or q_cu_seq_lens[-1] != input_batch.num_tokens:
             raise ValueError("Qwen3.5 packed tokens and state rows must match the execution batch")
         cu_seqlens = metadata.q_cu_seq_lens
         if cu_seqlens.shape != (len(q_cu_seq_lens),):
             raise ValueError("Qwen3.5 cu_seqlens must match the execution batch")
-        has_initial_state = has_initial_state.to(device=device, dtype=torch.bool)
-        if self._shared_layout is not None and self._shared_layout.num_slabs:
-            conv_read, conv_write, ssm_read, ssm_write = self._shared_prefill_indices(
-                read_indices, write_indices, has_initial_state
-            )
-        else:
-            conv_read, conv_write, ssm_read, ssm_write = _build_mega_prefill_indices(
-                read_indices,
-                write_indices,
-                has_initial_state,
-                self._checkpoint_stride,
-                self._shared_layout,
-                self._group_slots,
-            )
+        if has_initial_state.shape != write_indices.shape:
+            raise ValueError("Qwen3.5 state validity must be sequence-scoped")
+        indices = write_indices.to(device=device, dtype=torch.int32).contiguous()
+        conv_read, conv_write, ssm_read, ssm_write = self._prefill_indices(
+            indices
+            if read_indices is write_indices
+            else cast("torch.Tensor", read_indices).to(device=device, dtype=torch.int32).contiguous(),
+            indices,
+            has_initial_state.to(device=device, dtype=torch.bool),
+        )
         return GdnPrefillMetadata(
             self._state_caches,
             conv_read,
@@ -305,21 +286,38 @@ class Qwen3_5GdnMetadataBuilder:
             cu_seqlens.to(device=device, dtype=torch.int32).contiguous(),
             sum(
                 (end - start + _MEGA_GDN_CHUNK_SIZE - 1) // _MEGA_GDN_CHUNK_SIZE
-                for start, end in pairwise(input_batch.query_start_loc)
+                for start, end in pairwise(q_cu_seq_lens)
             )
             * self._num_value_heads,
             layer_groups=self._layer_groups,
-            shared_checkpoint_stride=self._checkpoint_stride if self._shared_layout is not None else None,
         )
 
-    def _shared_prefill_indices(
+    def _prefill_indices(
         self,
         read_indices: torch.Tensor,
         write_indices: torch.Tensor,
         has_initial_state: torch.Tensor,
     ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...], tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
-        if has_initial_state.shape != read_indices.shape:
-            raise ValueError("Qwen3.5 state validity must be sequence-scoped")
+        layout = self._shared_layout
+        if layout is None or not layout.num_slabs:
+            valid = has_initial_state & (read_indices > 0)
+            conv_read = torch.where(valid, read_indices, -1)
+            if layout is not None:
+                conv_reads, conv_writes, ssm_reads, ssm_writes = (
+                    tuple(layout.linear_state_indices(indices, role=role, slots=slots) for slots in self._group_slots)
+                    for role in ("conv", "ssm")
+                    for indices in (conv_read, write_indices)
+                )
+                return conv_reads, conv_writes, ssm_reads, ssm_writes
+            stride = cast("int", self._checkpoint_stride)
+            if stride == 1:
+                return (conv_read,), (write_indices,), (conv_read,), (write_indices,)
+            return (
+                (conv_read,),
+                (write_indices,),
+                (torch.where(valid, read_indices * stride, -1),),
+                (write_indices * stride,),
+            )
         packed = self._shared_state_indices(torch.cat((read_indices, write_indices)))
         batch_size = read_indices.numel()
         packed_read = torch.where(has_initial_state[None, :, None], packed[:, :batch_size], -1)
@@ -366,89 +364,8 @@ class Qwen3_5GdnMetadataBuilder:
         if layout.num_slabs:
             packed = rows.view(groups, 2, -1).transpose(1, 2).contiguous()
         else:
-            if layout.conv_row_stride is None:
-                divisor = gcd(layout.slot_bytes, layout.conv_row_bytes)
-                offsets = rows.to(torch.int64) * (layout.slot_bytes // divisor)
-                denominator = layout.conv_row_bytes // divisor
-                conv = torch.div(offsets, denominator, rounding_mode="floor") + torch.remainder(
-                    offsets, denominator
-                ).ne(0)
-                conv = conv.to(indices.dtype)
-            else:
-                conv = rows * layout.conv_row_stride
+            conv = layout.conv_state_indices(rows).to(indices.dtype)
             packed = torch.stack((conv, rows * layout.ssm_row_stride), dim=-1)
         # Zero is the shared warmup/padding slot, never a live request. Kernels
         # skip its state access so padded lanes cannot race or touch scratch.
         return torch.where(indices[None, :, None] > 0, packed.to(indices.dtype), self._padding_state_index, out=out)
-
-    def _with_shared_verify_indices(
-        self, metadata: GdnVerifyMetadata, persistent_metadata: GdnVerifyMetadata | None = None
-    ) -> GdnVerifyMetadata:
-        if self._shared_layout is None:
-            return metadata
-        packed = self._shared_state_indices(
-            metadata.state_indices,
-            out=persistent_metadata.packed_state_indices if persistent_metadata is not None else None,
-        )
-        return replace(
-            metadata,
-            layer_groups=self._layer_groups,
-            packed_state_indices=packed,
-        )
-
-    def _build_verify(
-        self,
-        input_batch: InputBatch,
-        metadata: ExecutionMetadataSource,
-        state_indices: torch.Tensor,
-    ) -> GdnVerifyMetadata:
-        assert self._state_caches is not None and self._checkpoint_stride is not None
-        width = self._checkpoint_stride
-        if not 2 <= width <= 17:
-            raise ValueError("Qwen3.5 MegaGdnMtpDecode requires 2 to 17 checkpoints per state slot")
-        batch_size = metadata.q_cu_seq_lens.numel() - 1
-        if state_indices.numel() != batch_size:
-            raise ValueError("Qwen3.5 MTP requires one state slot per request")
-        accepted = metadata.num_accepted_tokens
-        accepted_host = tuple(getattr(metadata, "num_accepted_tokens_host_values", ()))
-        if not accepted_host and batch_size * width == input_batch.num_tokens_after_padding:
-            if accepted is None:
-                accepted = torch.ones_like(state_indices)
-            if (
-                accepted.ndim != 1
-                or accepted.numel() != batch_size
-                or accepted.dtype != torch.int32
-                or accepted.device != state_indices.device
-                or not accepted.is_contiguous()
-            ):
-                raise ValueError("Qwen3.5 MTP requires contiguous int32 accepted lengths per logical sequence")
-            return GdnVerifyMetadata(self._state_caches, state_indices, accepted, width, None)
-        q_cu_seq_lens = execution_q_cu_seq_lens(metadata)
-        if len(q_cu_seq_lens) != batch_size + 1 or q_cu_seq_lens[-1] != input_batch.num_tokens_after_padding:
-            raise ValueError("Qwen3.5 MTP q_cu_seq_lens must describe every request and packed token")
-        lengths = [end - start for start, end in pairwise(q_cu_seq_lens)]
-        if any(length <= 0 or length > width for length in lengths):
-            raise ValueError("Qwen3.5 MTP query lengths must be in [1, checkpoint stride]")
-        if accepted is None:
-            accepted = torch.ones_like(state_indices)
-            accepted_host = (1,) * batch_size
-        if accepted.ndim != 1 or accepted.numel() != batch_size:
-            raise ValueError("Qwen3.5 MTP accepted counts must be sequence-scoped")
-        if accepted_host and (
-            len(accepted_host) != batch_size or any(count < 1 or count > width for count in accepted_host)
-        ):
-            raise ValueError("Qwen3.5 MTP accepted counts must be in [1, checkpoint stride]")
-        packed_to_dense = None
-        if any(length != width for length in lengths):
-            packed_to_dense = torch.tensor(
-                [row * width + offset for row, length in enumerate(lengths) for offset in range(length)],
-                dtype=torch.int64,
-                device=state_indices.device,
-            )
-        return GdnVerifyMetadata(
-            self._state_caches,
-            state_indices,
-            accepted.to(device=state_indices.device, dtype=torch.int32).contiguous(),
-            width,
-            packed_to_dense,
-        )

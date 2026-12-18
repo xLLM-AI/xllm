@@ -216,7 +216,6 @@ def test_empty_dp_metadata_uses_safe_lengths_and_cache_tables(
     assert dsa.seq_lens.tolist() == [index_topk]
     assert dsa.seq_lens_q.tolist() == [1]
     assert dsa.max_seq_len == index_topk
-    assert dsa.max_query_len == 1
     assert tuple(dsa.block_tables[1][0].shape) == (1, expected_c4_columns)
     assert dsa.slot_mappings[0][0].tolist() == [127]
     assert dsa.slot_mappings[1][0].tolist() == [127]
@@ -450,7 +449,6 @@ def test_graph_dsa_refresh_preserves_tensor_addresses() -> None:
             c4_cos=torch.full((seq_rows, 2), value, dtype=torch.float32),
             ori_sparse_indices=torch.full((seq_rows, 1, 128), value, dtype=torch.int32),
             ori_topk_length=torch.full((seq_rows, 1), value, dtype=torch.int32),
-            max_query_len=value,
             max_seq_len=value,
             is_acl_graph=True,
             graph_token_capacity=seq_rows,
@@ -482,7 +480,6 @@ def test_graph_dsa_refresh_preserves_tensor_addresses() -> None:
     assert persistent.ori_sparse_indices[:, 0, 0].tolist() == [7, 7, -1, -1]
     assert persistent.ori_topk_length.data_ptr() == topk_length_ptr
     assert persistent.ori_topk_length.flatten().tolist() == [7, 7, 0, 0]
-    assert persistent.max_query_len == 7
     assert persistent.max_seq_len == 7
 
 

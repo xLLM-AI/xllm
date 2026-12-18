@@ -74,7 +74,7 @@ class StaticGraphAttentionMetadata:
     slot_mapping: torch.Tensor
     q_cu_seq_lens: torch.Tensor
     q_cu_seq_lens_host_values: Sequence[int]
-    graph_q_cu_seq_lens_host_values: Sequence[int] | None = None
+    graph_q_cu_seq_lens_host_values: Sequence[int] = ()
     kv_seq_lens_host: torch.Tensor | None = None
     kv_seq_lens_host_values: list[int] | None = None
     fia_workspace_kv_length: int | None = None
@@ -88,8 +88,6 @@ class StaticGraphAttentionMetadata:
     linear_state_indices: torch.Tensor | None = None
     num_accepted_tokens: torch.Tensor | None = None
     num_accepted_tokens_host_values: Sequence[int] = ()
-    linear_state_read_indices: torch.Tensor | None = None
-    linear_state_write_indices: torch.Tensor | None = None
     has_initial_state: torch.Tensor | None = None
     dp_execution_token_counts: Sequence[int] = ()
     dp_is_decode: tuple[int, ...] = ()

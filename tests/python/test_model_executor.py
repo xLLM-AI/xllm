@@ -746,7 +746,7 @@ class TestDecodeAclGraphSpeculativeMetadata:
             batch_size=padded_batch_size,
             graph=graph,
             static_output=static_output,
-            static_metadata=SimpleNamespace(max_query_len=1),
+            static_metadata=SimpleNamespace(),
             eplb=None,
             graph_tasks=[object()] if task_updates else [],
             execution_state=SimpleNamespace(persistent_buffers={}, serial_buffers=runner._serial_buffers),
@@ -1595,7 +1595,6 @@ def test_block_diffusion_draft_replays_acl_graph(query_width: int) -> None:
     metadata = SimpleNamespace(
         is_prefill=False,
         is_chunked_prefill=False,
-        max_query_len=query_width,
         is_causal=False,
         q_cu_seq_lens_host_values=[0, query_width, 2 * query_width],
         kv_seq_lens=torch.full((2,), query_width + 1, dtype=torch.int32),

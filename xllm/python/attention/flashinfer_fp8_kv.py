@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+from itertools import pairwise
 from typing import TYPE_CHECKING, cast
 
 import flashinfer
@@ -25,11 +26,11 @@ from xllm_kernel.ops.kv_cache import CONVERT_XQA_PAGES_OPERATION, WRITE_FP8_KV_O
 from xllm_kernel.ops.quantization import QUANTIZE_QUERY_FP8_OPERATION, quantize_query_fp8
 
 from scripts.logger import logger
-from xllm.python.attention.backend import AttentionMetadata, LayerCache, execution_q_cu_seq_lens, max_query_len
 from xllm.python.attention.flashinfer import FlashInferBackend
 from xllm.python.attention.xqa_decode import _XQA_PAGE_SIZES, XQADecodePlan
 
 if TYPE_CHECKING:
+    from xllm.python.attention.backend import AttentionMetadata, LayerCache
     from xllm.python.layers.attention import Attention
 
 
@@ -126,7 +127,11 @@ class FlashInferFp8KVBackend(FlashInferBackend):
         self._metadata = metadata
         self._active_xqa_plan = None
         self._active_paged_wrapper = None
-        if metadata.is_prefill or metadata.is_chunked_prefill or max_query_len(execution_q_cu_seq_lens(metadata)) > 1:
+        if (
+            metadata.is_prefill
+            or metadata.is_chunked_prefill
+            or any(end - start > 1 for start, end in pairwise(metadata.q_cu_seq_lens_host_values))
+        ):
             wrapper, query_indptr, kv_indptr, last_page = self._paged_query_plan_inputs(metadata, graph_mode)
             wrapper.plan(
                 query_indptr,
