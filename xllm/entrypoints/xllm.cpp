@@ -55,6 +55,7 @@ namespace py = pybind11;
 #include "core/framework/config/kv_cache_store_config_validation.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/profile_config.h"
 #include "core/framework/config/scheduler_config.h"
@@ -106,6 +107,7 @@ void initialize_configs() {
   KVCacheStoreConfig::get_instance().initialize();
   LoadConfig::get_instance().initialize();
   ModelConfig::get_instance().initialize();
+  MultimodalConfig::get_instance().initialize();
   ProfileConfig::get_instance().initialize();
   SchedulerConfig::get_instance().initialize(scheduler_input);
   ServiceConfig::get_instance().initialize();

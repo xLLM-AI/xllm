@@ -5,6 +5,7 @@ cc_library(
     multimodal
   HDRS
     download_headers.h
+    image_decode_limits.h
     mm_batch_data.h
     mm_codec.h
     mm_data.h
@@ -31,6 +32,7 @@ cc_library(
     multimodal_utils.cpp
   DEPS
     :content_hash
+    :config
     common
     util
     encoder_cache
@@ -72,3 +74,17 @@ cc_library(
     :util
     torch
 )
+
+add_executable(xllm_image_decode_worker image_decode_worker.cpp)
+# Keep the CPU worker independent of directory-wide accelerator libraries.
+set_property(TARGET xllm_image_decode_worker PROPERTY LINK_LIBRARIES "")
+target_include_directories(xllm_image_decode_worker PRIVATE ${PROJECT_SOURCE_DIR}/xllm)
+target_link_libraries(xllm_image_decode_worker PRIVATE opencv_imgcodecs opencv_imgproc)
+if(NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+  set_target_properties(xllm_image_decode_worker PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/xllm")
+endif()
+add_dependencies(multimodal xllm_image_decode_worker)
+target_compile_definitions(multimodal PRIVATE
+  XLLM_IMAGE_DECODE_WORKER_BUILD_PATH="$<TARGET_FILE:xllm_image_decode_worker>")
+install(TARGETS xllm_image_decode_worker RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

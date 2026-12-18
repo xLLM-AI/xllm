@@ -17,6 +17,7 @@ limitations under the License.
 #pragma once
 #include <torch/types.h>
 
+#include <atomic>
 #include <opencv2/opencv.hpp>
 #include <string>
 #include <string_view>
@@ -25,12 +26,27 @@ limitations under the License.
 
 namespace xllm {
 
+class ImageDecodeBudget final {
+ public:
+  ImageDecodeBudget();
+  explicit ImageDecodeBudget(uint64_t max_bytes) : max_bytes_(max_bytes) {}
+
+  bool reserve(uint64_t bytes);
+
+ private:
+  const uint64_t max_bytes_;
+  std::atomic<uint64_t> used_bytes_{0};
+};
+
 class OpenCVImageDecoder {
  public:
   OpenCVImageDecoder() = default;
   ~OpenCVImageDecoder() = default;
 
-  bool decode(std::string_view raw_data, torch::Tensor& t);
+  bool decode(std::string_view raw_data,
+              torch::Tensor& t,
+              bool preserve_alpha = false,
+              ImageDecodeBudget* budget = nullptr);
 };
 
 class OpenCVImageEncoder {

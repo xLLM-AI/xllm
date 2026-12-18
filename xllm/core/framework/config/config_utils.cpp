@@ -38,6 +38,7 @@ limitations under the License.
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/multimodal_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/profile_config.h"
 #include "core/framework/config/scheduler_config.h"
@@ -130,6 +131,7 @@ nlohmann::ordered_json build_startup_config_json() {
   ProfileConfig::get_instance().append_config_json(config_json);
   ExecutionConfig::get_instance().append_config_json(config_json);
   KernelConfig::get_instance().append_config_json(config_json);
+  MultimodalConfig::get_instance().append_config_json(config_json);
   DiTConfig::get_instance().append_config_json(config_json);
 
   return config_json;
