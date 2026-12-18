@@ -114,7 +114,7 @@ DiTForwardOutput DiTEngine::step(std::vector<DiTBatch>& batches) {
         distributed_worker_manager_->collective_service().track_forward(
             [weak = std::weak_ptr(control)](int32_t progress) {
               auto active = weak.lock();
-              return active && active->checkpoint(progress);
+              return active && active->update_progress(progress);
             });
   }
   COUNTER_ADD(prepare_input_latency_seconds, timer.elapsed_seconds());

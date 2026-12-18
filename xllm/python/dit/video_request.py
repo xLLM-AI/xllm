@@ -105,7 +105,7 @@ class VideoRequest(BaseModel):
         return self
 
 
-class VideoPromptEncoder:
+class VideoRequestProcessor:
     def __init__(self, path: str, model: str, device: str, task: str, max_area: int) -> None:
         from .minimax_h3_conditioning import MiniMaxH3Conditioner
 

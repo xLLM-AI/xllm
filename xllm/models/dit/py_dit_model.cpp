@@ -89,7 +89,7 @@ py::dict build_generation_params(const DiTGenerationParams& params) {
   result["video_fps"] = params.video_fps;
   result["guidance_scale_2"] = params.guidance_scale_2;
   result["seconds"] = params.seconds;
-  result["use_seconds"] = params.use_seconds;
+  result["use_exact_duration"] = params.use_exact_duration;
   result["boundary_ratio"] = params.boundary_ratio;
   result["flow_shift"] = params.flow_shift;
   return result;
@@ -353,9 +353,9 @@ DiTForwardOutput PyDiTModel::forward(const DiTModelParams& params) {
   batch["negative_prompts"] = py::cast(params.negative_prompts);
   batch["negative_prompts_2"] = py::cast(params.negative_prompts_2);
   batch["audio_prompt_text"] = params.audio_prompt_text;
-  if (params.checkpoint) {
-    batch["checkpoint"] = py::cpp_function(
-        [callback = params.checkpoint](int32_t step, int32_t total) {
+  if (params.progress_callback) {
+    batch["progress_callback"] = py::cpp_function(
+        [callback = params.progress_callback](int32_t step, int32_t total) {
           py::gil_scoped_release release;
           return callback(step, total);
         });

@@ -335,7 +335,7 @@ DiTRequestPolicy resolve_dit_request_policy(const Options& options,
                            .required_batch_size = 1};
   if (policy->minimax_h3) {
     const std::string& task = DiTConfig::get_instance().dit_h3_task_type();
-    request.video_prompt = VideoPromptPolicy{
+    request.video_request_policy = VideoRequestPolicy{
         .module = "xllm.python.dit.video_request",
         .task = task,
         .fps = 24,

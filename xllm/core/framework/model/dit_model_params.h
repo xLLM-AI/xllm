@@ -58,8 +58,8 @@ class DiTModelParams final {
   std::string audio_prompt_text;
 
   DiTGenerationParams generation_params;
-  // Worker-local callback; all ranks must enter at the same denoising step.
-  std::function<bool(int32_t, int32_t)> checkpoint;
+  // All ranks call at the same step. True requests cancellation.
+  std::function<bool(int32_t, int32_t)> progress_callback;
 };
 
 }  // namespace xllm
