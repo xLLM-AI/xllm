@@ -408,10 +408,10 @@ const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
 
 }  // namespace
 
-DiTTensorSources prepare_dit_encoder_input(DiTInputParams& inputs,
-                                           const std::string& request_id,
-                                           int32_t encoder_root_rank,
-                                           bool broadcast) {
+DiTTensorSources prepare_encoder_input(DiTInputParams& inputs,
+                                       const std::string& request_id,
+                                       int32_t encoder_root_rank,
+                                       bool broadcast) {
   DiTTensorSources encoder = std::exchange(inputs.encoder_inputs, {});
   for (auto& source : encoder.entries()) {
     if (source.name != "input_ids") {

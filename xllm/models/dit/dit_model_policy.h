@@ -45,10 +45,10 @@ struct DiTRequestPolicy {
   std::optional<VideoRequestPolicy> video_request_policy;
 };
 
-DiTTensorSources prepare_dit_encoder_input(DiTInputParams& inputs,
-                                           const std::string& request_id,
-                                           int32_t encoder_root_rank,
-                                           bool broadcast);
+DiTTensorSources prepare_encoder_input(DiTInputParams& inputs,
+                                       const std::string& request_id,
+                                       int32_t encoder_root_rank,
+                                       bool broadcast);
 
 using DiTModelValidator = void (*)(const DiTModelContext&);
 

@@ -175,7 +175,7 @@ void DiTEngine::prepare_conditioning(const std::vector<EncodingGroup>& groups) {
       state.control->stage.store(DiTRequestControl::Stage::ENCODING);
       input.model_params.conditioning_request_ids.push_back(
           request->request_id());
-      auto sources = prepare_dit_encoder_input(
+      auto sources = prepare_encoder_input(
           state.input_params(),
           request->request_id(),
           encoder_root_rank,
