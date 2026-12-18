@@ -31,6 +31,7 @@ class MiniMaxH3CacheBlock(nn.Module):
         self._sp = sp
         self._laser = laser
         self._layer_index = layer_index
+        self.local_outputs = range(0)
 
     def forward(
         self,
@@ -57,6 +58,7 @@ class MiniMaxH3CacheBlock(nn.Module):
             adaln_params=get_adaln(self._layer_index) if get_adaln is not None else None,
             rainfusion=rainfusion,
             layer_index=self._layer_index,
+            local_outputs=self.local_outputs,
         )
 
 
@@ -72,6 +74,12 @@ class MiniMaxH3CacheStack(nn.Module):
         # Cache-DiT always runs both ends and either runs or skips the entire middle.
         self._tp = tp
         end = len(self._layers) - bn
+        # Only edges internal to the skipped region are invisible to Cache-DiT.
+        local_outputs = range(0)
+        if all(hasattr(layer, "_token_sharded_ffn") for layer in self._layers[fn:end]):
+            local_outputs = range(fn, end - 1)
+        for block in self.blocks:
+            block.local_outputs = local_outputs
         outer = (*range(fn), *range(end, len(self._layers)))
         self._groups = {0: (outer, self._layers[:fn] + self._layers[end:])}
         if fn < end:

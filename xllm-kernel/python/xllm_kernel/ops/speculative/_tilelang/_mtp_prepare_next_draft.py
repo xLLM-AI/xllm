@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Prepare repair/current MTP rows without an ACLNN workspace or tiling call."""
+"""Prepare MTP draft extend without an ACLNN workspace or tiling call."""
 
 import tilelang.language as T
 from tilelang import tvm
@@ -34,7 +34,7 @@ def prepare_vector_only_source(source: str) -> str:
 
 
 def build_mtp_prepare_next_draft_kernel(preparation_mode: int) -> tvm.tir.PrimFunc:
-    """Prepare full hidden (0) or the verifier prefix (3)."""
+    """Prepare right-aligned draft extend (0) or the verifier prefix (3)."""
     if preparation_mode not in (0, 3):
         message = f"Unsupported MTP preparation mode: {preparation_mode}"
         raise ValueError(message)
@@ -61,7 +61,6 @@ def build_mtp_prepare_next_draft_kernel(preparation_mode: int) -> tvm.tir.PrimFu
         hidden_size: T.int32,
         table_columns: T.int32,
         block_size: T.int32,
-        copy_cores: T.int32,
         use_shared_table: T.int32,
     ):
         tokens = T.match_buffer(
@@ -81,127 +80,121 @@ def build_mtp_prepare_next_draft_kernel(preparation_mode: int) -> tvm.tir.PrimFu
             (batch_size * table_columns,),
             "int32",
         )
-        output_tokens = T.match_buffer(
-            output_tokens_handle, (batch_size * (speculative_width if is_verifier_prefix else 2),), "int32"
-        )
-        output_hidden = T.match_buffer(output_hidden_handle, (batch_size * 2 * hidden_size,), "uint16")
-        output_positions = T.match_buffer(
-            output_positions_handle, (batch_size * (speculative_width if is_verifier_prefix else 2),), "int32"
-        )
-        output_lengths = T.match_buffer(
-            output_lengths_handle, (T.max(batch_size * (1 if is_verifier_prefix else 2), 1),), "int32"
-        )
-        output_slots = T.match_buffer(
-            output_slots_handle, (batch_size * (speculative_width if is_verifier_prefix else 2),), "int32"
-        )
-        output_shared_slots = T.match_buffer(
-            output_shared_slots_handle, (batch_size * (speculative_width if is_verifier_prefix else 2),), "int32"
-        )
+        output_tokens = T.match_buffer(output_tokens_handle, (batch_size * speculative_width,), "int32")
+        output_hidden = T.match_buffer(output_hidden_handle, (batch_size * speculative_width * hidden_size,), "uint16")
+        output_positions = T.match_buffer(output_positions_handle, (batch_size * speculative_width,), "int32")
+        output_lengths = T.match_buffer(output_lengths_handle, (T.max(batch_size, 1),), "int32")
+        output_slots = T.match_buffer(output_slots_handle, (batch_size * speculative_width,), "int32")
+        output_shared_slots = T.match_buffer(output_shared_slots_handle, (batch_size * speculative_width,), "int32")
         output_logits_indices = T.match_buffer(output_logits_indices_handle, (T.max(batch_size, 1),), "int32")
-        with T.Kernel(copy_cores, threads=1, is_npu=True) as core:
+        num_tokens = batch_size * speculative_width
+        metadata_cores = T.min(T.ceildiv(num_tokens, 16), 16)
+        num_cores = 1 if is_verifier_prefix else metadata_cores + T.min(batch_size, 32)
+        with T.Kernel(num_cores, threads=1, is_npu=True) as core:
             accepted = T.alloc_var("int32")
             cache_position = T.alloc_var("int32")
             if is_verifier_prefix:
-                # Prefix rows retain the target hidden tensor as a view. Only
-                # metadata is written, including both logical and final slots.
-                if core == 0:
-                    for row in T.serial(batch_size):
-                        accepted = 0
-                        for step in T.serial(speculative_width):
-                            token = tokens[row * speculative_width + step]
-                            if token >= 0:
-                                accepted += 1
-                            output_row = row * speculative_width + step
-                            output_tokens[output_row] = T.max(token, 0)
-                            output_positions[output_row] = base_positions[row] + step
-                            cache_position = base_lengths[row] + step - 1
-                            column = T.max(cache_position, 0) // block_size
-                            output_slots[output_row] = 0
-                            if use_shared_table != 0:
-                                output_shared_slots[output_row] = -1
-                            if cache_position >= 0 and column < table_columns:
-                                table_index = row * table_columns + column
-                                block_id = table[table_index]
-                                if block_id >= 0:
-                                    output_slots[output_row] = block_id * block_size + cache_position % block_size
-                                if use_shared_table != 0 and block_id > 0:
-                                    page = shared_table[table_index]
-                                    if page >= 0:
-                                        output_shared_slots[output_row] = (
-                                            page * block_size + cache_position % block_size
-                                        )
-                        output_lengths[row] = base_lengths[row] + speculative_width - 1
-                        output_logits_indices[row] = row * speculative_width + accepted - 1
+                for row in T.serial(batch_size):
+                    accepted = 0
+                    for step in T.serial(speculative_width):
+                        token = tokens[row * speculative_width + step]
+                        if token >= 0:
+                            accepted += 1
+                        output_row = row * speculative_width + step
+                        output_tokens[output_row] = T.max(token, 0)
+                        output_positions[output_row] = base_positions[row] + step
+                        cache_position = base_lengths[row] + step - 1
+                        column = T.max(cache_position, 0) // block_size
+                        output_slots[output_row] = 0
+                        if use_shared_table != 0:
+                            output_shared_slots[output_row] = -1
+                        if token >= 0 and cache_position >= 0 and column < table_columns:
+                            table_index = row * table_columns + column
+                            block_id = table[table_index]
+                            if block_id >= 0:
+                                output_slots[output_row] = block_id * block_size + cache_position % block_size
+                            if use_shared_table != 0 and block_id > 0:
+                                page = shared_table[table_index]
+                                if page >= 0:
+                                    output_shared_slots[output_row] = page * block_size + cache_position % block_size
+                    output_lengths[row] = base_lengths[row] + speculative_width - 1
+                    output_logits_indices[row] = row * speculative_width + accepted - 1
             else:
+                request_idx = T.alloc_var("int32")
                 hidden_tile = T.alloc_ub((32768,), "uint16")
-                source_row = T.alloc_var("int32")
-                selected_index = T.alloc_var("int32")
-                if core == 0:
-                    for row in T.serial(batch_size):
-                        accepted = 0
-                        for step in T.serial(speculative_width):
-                            if tokens[row * speculative_width + step] >= 0:
-                                accepted += 1
-                        last_index = T.max(accepted - 1, 0)
-                        previous_index = T.max(accepted - 2, 0)
-                        output_tokens[row * 2] = T.Cast("int32", tokens[row * speculative_width + previous_index])
-                        output_tokens[row * 2 + 1] = T.Cast("int32", tokens[row * speculative_width + last_index])
-                        current_position = base_positions[row] + accepted
-                        current_length = base_lengths[row] + accepted
-                        output_positions[row * 2] = current_position - 1
-                        output_positions[row * 2 + 1] = current_position
-                        output_lengths[row * 2] = current_length - 1
-                        output_lengths[row * 2 + 1] = current_length
-                        for pair in T.serial(2):
-                            cache_position = current_position
-                            if pair == 0:
-                                cache_position = current_position + 1
-                                if accepted == speculative_width:
-                                    cache_position = current_position - 1
-                            column = T.max(cache_position, 0) // block_size
-                            output_slots[row * 2 + pair] = 0
+                token = T.alloc_var("int32")
+                slot = T.alloc_var("int32")
+                shared_slot = T.alloc_var("int32")
+                if core < metadata_cores:
+                    # Keep each 64-byte metadata cache line on one writer.
+                    for group in T.serial(T.ceildiv(num_tokens, 16 * metadata_cores)):
+                        first = (group * metadata_cores + core) * 16
+                        for row in T.serial(first, T.min(first + 16, batch_size)):
+                            accepted = 0
+                            for step in T.serial(speculative_width):
+                                if tokens[row * speculative_width + step] >= 0:
+                                    accepted += 1
+                            output_lengths[row] = base_lengths[row] + accepted
+                        for output_token_idx in T.serial(first, T.min(first + 16, num_tokens)):
+                            row = output_token_idx // speculative_width
+                            step = output_token_idx % speculative_width
+                            if output_token_idx == first or step == 0:
+                                accepted = 0
+                                for index in T.serial(speculative_width):
+                                    if tokens[row * speculative_width + index] >= 0:
+                                        accepted += 1
+                            token_index = step - (speculative_width - accepted)
+                            token = 0
+                            slot = 0
+                            shared_slot = -1
+                            if token_index >= 0:
+                                token = T.Cast("int32", tokens[row * speculative_width + token_index])
+                                cache_position = base_lengths[row] + token_index
+                                column = cache_position // block_size
+                                if column < table_columns:
+                                    table_index = row * table_columns + column
+                                    block_id = table[table_index]
+                                    if block_id >= 0:
+                                        slot = block_id * block_size + cache_position % block_size
+                                    if use_shared_table != 0 and block_id > 0:
+                                        page = shared_table[table_index]
+                                        if page >= 0:
+                                            shared_slot = page * block_size + cache_position % block_size
+                            output_tokens[output_token_idx] = token
+                            output_positions[output_token_idx] = base_positions[row] + T.max(token_index, 0) + 1
+                            output_slots[output_token_idx] = slot
                             if use_shared_table != 0:
-                                output_shared_slots[row * 2 + pair] = -1
-                            if cache_position >= 0 and column < table_columns:
-                                block_id = table[row * table_columns + column]
-                                if block_id >= 0:
-                                    output_slots[row * 2 + pair] = block_id * block_size + cache_position % block_size
-                                if use_shared_table != 0 and block_id > 0:
-                                    # Read-padding pages must never receive writes.
-                                    # Native tables already contain the final FIA page.
-                                    page = shared_table[row * table_columns + column]
-                                    if page >= 0:
-                                        output_shared_slots[row * 2 + pair] = (
-                                            page * block_size + cache_position % block_size
-                                        )
-                # Metadata has one writer; hidden rows are disjoint, 32-byte
-                # aligned DMA ranges and can be copied on independent vector cores.
-                for group in T.serial(T.ceildiv(batch_size * 2, 32)):
-                    output_row = group * 32 + core
-                    if output_row < batch_size * 2:
-                        row = T.Cast("int32", output_row // 2)
-                        pair = T.Cast("int32", output_row % 2)
-                        accepted = 0
-                        for step in T.serial(speculative_width):
-                            if tokens[row * speculative_width + step] >= 0:
-                                accepted += 1
-                        selected_index = accepted - 2
-                        if pair == 1:
-                            selected_index += 1
-                        selected_index = T.max(selected_index, 0)
-                        source_row = row * speculative_width + selected_index
-                        for chunk in T.serial(T.ceildiv(hidden_size, 32768)):
-                            width = T.min(32768, hidden_size - chunk * 32768)
-                            if pair == 0 and accepted <= 1:
-                                T.copy(placeholder[chunk * 32768 : chunk * 32768 + width], hidden_tile)
-                            else:
-                                source = source_row * hidden_size + chunk * 32768
-                                T.copy(hidden[source : source + width], hidden_tile)
-                            T.set_flag("mte2", "mte3", 0)
-                            T.wait_flag("mte2", "mte3", 0)
-                            destination = output_row * hidden_size + chunk * 32768
-                            T.copy(hidden_tile, output_hidden[destination : destination + width])
-                            T.set_flag("mte3", "mte2", 0)
-                            T.wait_flag("mte3", "mte2", 0)
+                                output_shared_slots[output_token_idx] = shared_slot
+                else:
+                    for group in T.serial(T.ceildiv(batch_size, 32)):
+                        request_idx = group * 32 + core - metadata_cores
+                        if request_idx < batch_size:
+                            first = request_idx * speculative_width
+                            accepted = 0
+                            for step in T.serial(speculative_width):
+                                if tokens[first + step] >= 0:
+                                    accepted += 1
+                            padding = speculative_width - accepted
+                            for part in T.unroll(2):
+                                size = T.if_then_else(part == 0, T.min(padding, 1), accepted) * hidden_size
+                                for chunk in T.serial(T.ceildiv(size, 32768)):
+                                    offset = chunk * 32768
+                                    width = T.min(32768, size - offset)
+                                    if part == 0:
+                                        T.copy(placeholder[offset : offset + width], hidden_tile)
+                                    else:
+                                        source = first * hidden_size + offset
+                                        T.copy(hidden[source : source + width], hidden_tile)
+                                    T.set_flag("mte2", "mte3", 0)
+                                    T.wait_flag("mte2", "mte3", 0)
+                                    if part == 0:
+                                        for pad in T.serial(padding):
+                                            destination = (first + pad) * hidden_size + offset
+                                            T.copy(hidden_tile, output_hidden[destination : destination + width])
+                                    else:
+                                        destination = (first + padding) * hidden_size + offset
+                                        T.copy(hidden_tile, output_hidden[destination : destination + width])
+                                    T.set_flag("mte3", "mte2", 0)
+                                    T.wait_flag("mte3", "mte2", 0)
 
     return mtp_prepare_next_draft

@@ -773,14 +773,22 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
   }
   if (config.enable_cache_dit()) {
     CHECK(python_impl && (minimax_h3 || wan_i2v))
-        << "Cache-DiT supports Python MiniMax-H3 T2VA/Ref2VA and Wan2.1 I2V";
+        << "Cache-DiT supports Python MiniMax-H3 T2VA/Ref2VA and Wan I2V";
   }
   if (python_impl) {
     if (wan_i2v && python_npu) {
       CHECK(!ExecutionConfig::get_instance().enable_graph() &&
             !LoadConfig::get_instance().enable_rolling_load())
-          << "Python Wan2.1 I2V requires eager execution without rolling load";
-      if (config.dit_sparse_attention_enabled()) {
+          << "Python Wan I2V requires eager execution without rolling load";
+      if (context.has_component("transformer_2")) {
+        CHECK(!config.dit_sparse_attention_enabled())
+            << "Python Wan2.2 I2V requires dense attention";
+        CHECK(!config.w8a8_dynamic_enabled() &&
+              context.get_quant_args("transformer").quant_method().empty() &&
+              context.get_quant_args("transformer_2").quant_method().empty())
+            << "Python Wan2.2 I2V requires floating point weights for both "
+               "experts";
+      } else if (config.dit_sparse_attention_enabled()) {
         CHECK_EQ(config.dit_sparse_attention_pool_size(), 128)
             << "Python Wan RainFusion requires 128-token blocks";
         CHECK_EQ(config.dit_sparse_attention_mask_refresh_steps(), 1)
@@ -788,9 +796,9 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
       }
       CHECK(parallel.cfg_size() == 1 && parallel.dp_size() == 1 &&
             parallel.text_encoder_tp_size() == 1)
-          << "Python Wan2.1 I2V requires CFG1, DP1 and text encoder TP1";
+          << "Python Wan I2V requires CFG1, DP1 and text encoder TP1";
       CHECK(parallel.vae_size() == 1 || parallel.dit_vae_group_ != nullptr)
-          << "Python Wan2.1 I2V requires a VAE group when vae_size > 1";
+          << "Python Wan I2V requires a VAE group when vae_size > 1";
       CHECK_EQ(config.max_requests_per_batch(), 1);
       return std::make_unique<PyDiTModel>(context);
     }

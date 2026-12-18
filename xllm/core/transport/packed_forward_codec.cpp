@@ -94,7 +94,7 @@ PackedInputDomain packed_input_domain(const ForwardInput& input) {
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
 constexpr uint16_t packed_input_schema_version(PackedInputDomain domain) {
-  return domain == PackedInputDomain::DIT ? 23 : 22;
+  return domain == PackedInputDomain::DIT ? 26 : 23;
 }
 constexpr uint32_t kPackedInputHeaderBytes = 40;
 
@@ -819,8 +819,6 @@ inline void write_dit_generation_params(RawInputSerializeContext& context,
   write_data(context.descriptor, params.seed);
   write_data(context.descriptor, params.max_sequence_length);
   write_data(context.descriptor, params.strength);
-  write_data(context.descriptor, params.enable_cfg_renorm);
-  write_data(context.descriptor, params.cfg_renorm_min);
   write_data(context.descriptor, params.num_frames);
   write_data(context.descriptor, params.video_fps);
   write_data(context.descriptor, params.guidance_scale_2);
@@ -1751,8 +1749,6 @@ inline void read_dit_generation_params(ReadContext& context,
   read_data(context, params.seed);
   read_data(context, params.max_sequence_length);
   read_data(context, params.strength);
-  read_data(context, params.enable_cfg_renorm);
-  read_data(context, params.cfg_renorm_min);
   read_data(context, params.num_frames);
   read_data(context, params.video_fps);
   read_data(context, params.guidance_scale_2);
@@ -1930,14 +1926,10 @@ class DiTDescriptorValidator final {
   }
 
   bool skip_generation_params() {
-    const uint64_t before_cfg_renorm_bytes = 4 * sizeof(int32_t) +
-                                             3 * sizeof(float) +
-                                             sizeof(uint32_t) + sizeof(int64_t);
-    const uint64_t before_seed_is_set_bytes = 2 * sizeof(int32_t) +
-                                              4 * sizeof(float) +
-                                              sizeof(uint32_t) + sizeof(double);
-    return skip(before_cfg_renorm_bytes) && skip_bool() &&
-           skip(before_seed_is_set_bytes) && skip_bool() &&
+    constexpr uint64_t before_seed_is_set_bytes =
+        6 * sizeof(int32_t) + 6 * sizeof(float) + 2 * sizeof(uint32_t) +
+        sizeof(int64_t) + sizeof(double);
+    return skip(before_seed_is_set_bytes) && skip_bool() &&
            skip(2 * sizeof(int32_t)) && skip_string() &&
            skip(sizeof(int32_t)) && skip_bool() &&
            skip(3 * sizeof(int32_t) + sizeof(double) + sizeof(int32_t)) &&

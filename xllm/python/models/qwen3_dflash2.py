@@ -35,7 +35,7 @@ from xllm.python.models.qwen3_dflash import (
 
 @dataclass
 class DFlash2Qwen3Config(DFlashQwen3Config):
-    num_decode_tokens_per_req: int = 1
+    num_speculative_tokens: int = 0
     conv_group_size: int = 0
     conv_kernel_size: int = 0
     selector_rank: int = 0
@@ -51,9 +51,10 @@ class DFlash2Qwen3Config(DFlashQwen3Config):
             for source in (dflash_config.get(field_name), d.get(field_name), d.get(f"dflash2_{field_name}")):
                 if source is not None and source > 0:
                     return int(source)
-            return 0
+            message = f"DFlash2 {field_name} must be positive"
+            raise ValueError(message)
 
-        cfg.num_decode_tokens_per_req = int(d.get("num_decode_tokens_per_req", 1))
+        cfg.num_speculative_tokens = int(d["num_speculative_tokens"])
         cfg.conv_group_size = pick("conv_group_size")
         cfg.conv_kernel_size = pick("conv_kernel_size")
         cfg.selector_rank = pick("selector_rank")
@@ -62,17 +63,6 @@ class DFlash2Qwen3Config(DFlashQwen3Config):
 
     def validate(self) -> None:
         super().validate()
-        if (
-            self.num_decode_tokens_per_req <= 1
-            or min(
-                self.conv_group_size,
-                self.conv_kernel_size,
-                self.selector_rank,
-                self.selector_top_k,
-            )
-            <= 0
-        ):
-            raise ValueError("DFlash2 geometry values must be positive")
         if self.hidden_size % self.conv_group_size:
             raise ValueError("DFlash2 conv_group_size must divide hidden_size")
         if self.selector_top_k > self.vocab_size:
@@ -90,7 +80,6 @@ class DFlash2CandidateSelector(nn.Module):
         device: torch.device,
     ) -> None:
         super().__init__()
-        self.vocab_size = vocab_size
         self.top_k = top_k
         self.hidden_projection = nn.Linear(
             hidden_size,
@@ -108,18 +97,13 @@ class DFlash2CandidateSelector(nn.Module):
         unary_logits: torch.Tensor,
         anchor_token_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if hidden_states.dim() != 3 or unary_logits.dim() != 3:
-            raise ValueError("DFlash2 selector hidden states and logits must be three-dimensional")
-        if hidden_states.shape[:2] != unary_logits.shape[:2]:
-            raise ValueError("DFlash2 selector hidden/logit geometry mismatch")
-        if unary_logits.size(2) != self.vocab_size:
+        if unary_logits.size(-1) != self.successor_codebook.size(0):
             raise ValueError("DFlash2 selector vocabulary size mismatch")
         if anchor_token_ids.shape != (hidden_states.size(0),):
             raise ValueError("DFlash2 selector anchor-token shape mismatch")
 
         values, candidate_ids = torch.topk(unary_logits, self.top_k, dim=-1)
         values = values.to(torch.float32)
-        candidate_ids = candidate_ids.to(torch.long)
         hidden = self.hidden_projection(hidden_states)
         successors = F.embedding(candidate_ids, self.successor_codebook)
         anchor = anchor_token_ids.view(-1, 1, 1).expand(-1, 1, self.top_k)
@@ -142,11 +126,12 @@ class DFlash2Qwen3DecoderLayer(Qwen3DecoderLayer):
     ) -> None:
         dtype = cfg.dtype
         super().__init__(cfg, layer_id, device)
+        block_size = cfg.num_speculative_tokens + 1
         self.attention_conv = DFlash2GroupedConv(
             cfg.hidden_size,
             cfg.conv_kernel_size,
             cfg.conv_group_size,
-            cfg.num_decode_tokens_per_req,
+            block_size,
             dtype,
             device,
         )
@@ -154,7 +139,7 @@ class DFlash2Qwen3DecoderLayer(Qwen3DecoderLayer):
             cfg.hidden_size,
             cfg.conv_kernel_size,
             cfg.conv_group_size,
-            cfg.num_decode_tokens_per_req,
+            block_size,
             dtype,
             device,
         )

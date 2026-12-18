@@ -33,74 +33,46 @@ limitations under the License.
 namespace xllm {
 namespace layer {
 
-namespace {
-
-KVCache create_indexed_kv_cache(torch::Tensor key_cache,
-                                torch::Tensor index_cache) {
-  return KVCache(IndexedKVCacheTensors{
-      KVCacheTensors{key_cache, torch::Tensor()}, index_cache});
-}
-
-}  // namespace
-
 class DeepseekMLATest : public ::testing::Test {
  protected:
   void SetUp() override {
-    torch::Device torch_device(Platform::type_torch(), 0);
+    torch::Device torch_device(Platform::type_torch(), /*index=*/0);
     Device device(torch_device);
     device.set_seed();
 
-    KVCacheConfig::get_instance().block_size(1);
-    // Initialize default model arguments for testing
-    model_args_ = create_mla_model_args();
+    KVCacheConfig::get_instance().block_size(/*value=*/1);
+    model_args_.q_lora_rank() = 1536;
+    model_args_.kv_lora_rank() = 512;
+    model_args_.qk_nope_head_dim() = 128;
+    model_args_.qk_rope_head_dim() = 64;
+    model_args_.v_head_dim() = 128;
+    model_args_.hidden_size() = 7168;
+    model_args_.n_heads() = 128;
+    model_args_.max_position_embeddings() = 163840;
+    model_args_.rope_theta() = 10000;
+    model_args_.rms_norm_eps() = 1e-06;
 
-    // Initialize w8a8 quantization arguments
+    model_args_.rope_scaling_original_max_position_embeddings() = 4096;
+    model_args_.rope_scaling_factor() = 40;
+    model_args_.rope_extrapolation_factor() = 1.;
+    model_args_.rope_scaling_attn_factor() = 1.;
+    model_args_.rope_scaling_beta_fast() = 32;
+    model_args_.rope_scaling_beta_slow() = 1;
+    model_args_.rope_scaling_mscale() = 1.;
+    model_args_.rope_scaling_mscale_all_dim() = 1.;
+    model_args_.rope_scaling_rope_type() = "deepseek_yarn";
+
+    model_args_.index_head_dim() = 128;
+    model_args_.index_n_heads() = 64;
+    model_args_.index_topk() = 2048;
+    model_args_.enable_mla() = true;
+
     quant_args_ = test::create_default_quant_args();
-
-    // Initialize tensor options
     options_ = torch::TensorOptions()
-                   .dtype(torch::kBFloat16)
-                   .device(torch_device)
-                   .requires_grad(false);
-
-    // Create mock ProcessGroup and initialize ParallelArgs
+                   .dtype(/*dtype=*/torch::kBFloat16)
+                   .device(torch_device);
     parallel_args_ = test::create_default_parallel_args(mock_process_group_);
-
     init_test_weights();
-  }
-
-  ModelArgs create_mla_model_args(
-      const std::string& rope_type = "deepseek_yarn") {
-    ModelArgs model_args;
-    model_args.q_lora_rank() = 1536;
-    model_args.kv_lora_rank() = 512;
-    model_args.qk_nope_head_dim() = 128;
-    model_args.qk_rope_head_dim() = 64;
-    model_args.v_head_dim() = 128;
-    model_args.hidden_size() = 7168;
-    model_args.n_heads() = 128;
-    model_args.max_position_embeddings() = 163840;
-    model_args.rope_theta() = 10000;
-    model_args.rms_norm_eps() = 1e-06;
-
-    // rope_scaling config
-    model_args.rope_scaling_original_max_position_embeddings() = 4096;
-    model_args.rope_scaling_factor() = 40;
-    model_args.rope_extrapolation_factor() = 1.;
-    model_args.rope_scaling_attn_factor() = 1.;
-    model_args.rope_scaling_beta_fast() = 32;
-    model_args.rope_scaling_beta_slow() = 1;
-    model_args.rope_scaling_mscale() = 1.;
-    model_args.rope_scaling_mscale_all_dim() = 1.;
-    model_args.rope_scaling_rope_type() = rope_type;
-
-    // indexer
-    model_args.index_head_dim() = 128;
-    model_args.index_n_heads() = 64;
-    model_args.index_topk() = 2048;
-    model_args.enable_mla() = true;
-
-    return model_args;
   }
 
   void init_test_weights() {
@@ -108,13 +80,11 @@ class DeepseekMLATest : public ::testing::Test {
     int64_t kv_lora_rank = model_args_.kv_lora_rank();
     int64_t qk_nope_head_dim = model_args_.qk_nope_head_dim();
     int64_t qk_rope_head_dim = model_args_.qk_rope_head_dim();
-    int64_t index_topk = model_args_.index_topk();
     int64_t index_n_heads = model_args_.index_n_heads();
     int64_t index_head_dim = model_args_.index_head_dim();
     int64_t v_head_dim = model_args_.v_head_dim();
     int64_t hidden_size = model_args_.hidden_size();
     int64_t num_heads = model_args_.n_heads();
-    int64_t max_position_embeddings = model_args_.max_position_embeddings();
     int64_t qk_head_dim = qk_nope_head_dim + qk_rope_head_dim;
     std::unordered_map<std::string, std::vector<int64_t>> qweight_map = {
         {"model.layers.0.self_attn.o_proj.qweight",
@@ -170,103 +140,54 @@ class DeepseekMLATest : public ::testing::Test {
     }
   }
 
-  torch::Tensor create_seeded_hidden_states(const std::string& key,
-                                            int64_t num_tokens,
-                                            int64_t hidden_size) {
-    return test::seeded_tensor(key,
-                               {num_tokens, hidden_size},
-                               torch::kBFloat16,
-                               options_.device()) *
-           0.02f;
-  }
+  torch::Tensor run_attention(const std::string& key,
+                              int64_t batch_size,
+                              int64_t query_len,
+                              bool is_prefill) {
+    const int64_t num_tokens = batch_size * query_len;
+    const auto device = options_.device();
+    auto hidden = test::seeded_tensor(key + ".hidden_states",
+                                      {num_tokens, model_args_.hidden_size()},
+                                      /*dtype=*/torch::kBFloat16,
+                                      device) *
+                  0.02f;
+    const auto indices = options_.dtype(/*dtype=*/torch::kInt32);
+    auto positions = torch::arange(query_len, indices).repeat({batch_size});
+    auto cache = [&](const std::string& name, int64_t head_dim) {
+      return test::seeded_tensor(key + name,
+                                 {100, 1, 1, head_dim},
+                                 /*dtype=*/torch::kBFloat16,
+                                 device) *
+             0.01f;
+    };
+    KVCache kv_cache(IndexedKVCacheTensors{
+        KVCacheTensors{
+            cache(/*name=*/".k_cache",
+                  model_args_.qk_rope_head_dim() + model_args_.kv_lora_rank()),
+            torch::Tensor()},
+        cache(/*name=*/".index_cache", model_args_.index_head_dim())});
 
-  torch::Tensor create_seeded_cache(const std::string& key,
-                                    torch::IntArrayRef shape) {
-    return test::seeded_tensor(
-               key, shape, torch::kBFloat16, options_.device()) *
-           0.01f;
-  }
+    DeepseekV2Attention attention(
+        ModelContext(parallel_args_, model_args_, quant_args_, options_));
+    const std::string prefix = "model.layers.0.self_attn.";
+    StateDict state_dict(weight_dict_, prefix);
+    attention->load_state_dict(state_dict.get_dict_with_prefix(prefix));
 
-  void populate_attention_metadata(AttentionMetadata& metadata,
-                                   int64_t batch_size,
-                                   int64_t max_query_len,
-                                   int64_t max_seq_len,
-                                   bool is_prefill,
-                                   int64_t max_num_batched_tokens) {
-    // Create q_cu_seq_lens tensor (cu_seq_q_lens)
-    // shape = [batch_size + 1], typically [0, 4, 8, 12, ...] if max_query_len=4
-    auto option_int = options_.dtype(torch::kInt32);
-    metadata.q_cu_seq_lens = torch::arange(
-        0, (batch_size + 1) * max_query_len, max_query_len, option_int);
-
-    // Create kv_cu_seq_lens tensor
-    metadata.kv_cu_seq_lens = torch::zeros({batch_size + 1}, option_int);
-
-    // Create seq_lens tensor
-    // Shape: [batch_size]
-    metadata.kv_seq_lens = torch::full({batch_size}, max_query_len, option_int);
-
-    // Create block_table tensor directly assigned to metadata
-    metadata.block_table =
-        torch::zeros({batch_size, max_num_batched_tokens}, option_int);
-
-    // Fill each batch with consecutive numbers
-    for (int64_t b = 0; b < batch_size; ++b) {
-      int64_t start_val = b * max_query_len + 1;
-      int64_t end_val = start_val + max_query_len;
-      // Generate sequence [start_val, ..., end_val-1]
-      auto seq = torch::arange(start_val, end_val, option_int);
-      metadata.block_table[b].index_put_(
-          {torch::indexing::Slice(0, max_query_len)}, seq);
-    }
-
-    // Create slot_mapping tensor directly assigned to metadata
-    metadata.slot_mapping =
-        torch::arange(1, batch_size * max_query_len + 1, option_int);
-
+    AttentionMetadata metadata;
+    metadata.q_cu_seq_lens =
+        torch::arange(/*start=*/0, num_tokens + 1, query_len, indices);
+    metadata.kv_cu_seq_lens = metadata.q_cu_seq_lens;
+    metadata.kv_seq_lens = torch::full({batch_size}, query_len, indices);
+    metadata.slot_mapping = torch::arange(/*start=*/1, num_tokens + 1, indices);
+    metadata.block_table = metadata.slot_mapping.view({batch_size, query_len});
     metadata.q_cu_seq_lens_host_ = util::query_start_loc<int64_t>(
-        std::vector<int32_t>(batch_size, max_query_len));
-    metadata.max_seq_len = max_seq_len;
-    metadata.total_kv_len = batch_size * max_query_len;
+        std::vector<int32_t>(batch_size, query_len));
+    metadata.max_seq_len = model_args_.max_position_embeddings();
+    metadata.total_kv_len = num_tokens;
     metadata.compute_dtype = "half";
     metadata.use_ragged_kv_ = is_prefill;
-  }
-
-  torch::Tensor run_single_test(bool use_fused_mla_qkv,
-                                int64_t batch_size,
-                                int64_t max_query_len,
-                                bool is_prefill,
-                                const torch::Tensor& hidden_states,
-                                const torch::Tensor& positions,
-                                KVCache& kv_cache) {
-    OptimizationConfig optimization_config;
-    optimization_config.enable_fused_mla_kernel = use_fused_mla_qkv;
-    optimization_config.enable_fused_indexer_qk = false;
-    auto deepseek_mla = DeepseekV2Attention(model_args_,
-                                            quant_args_,
-                                            parallel_args_,
-                                            options_,
-                                            optimization_config);
-
-    std::string prefix = "model.layers.0.self_attn.";
-    StateDict state_dict(weight_dict_, prefix);
-    deepseek_mla->load_state_dict(state_dict.get_dict_with_prefix(prefix));
-
-    // Create metadata object and populate it
-    AttentionMetadata metadata;
-    int64_t num_tokens = batch_size * max_query_len;
-    populate_attention_metadata(metadata,
-                                batch_size,
-                                max_query_len,
-                                model_args_.max_position_embeddings(),
-                                is_prefill,
-                                num_tokens);
-
-    auto output =
-        deepseek_mla(positions, hidden_states, metadata, kv_cache).output;
-    xllm::Device device(options_.device());
-    device.synchronize_default_stream();
-
+    auto output = attention(positions, hidden, metadata, kv_cache).output;
+    xllm::Device(device).synchronize_default_stream();
     return output;
   }
 
@@ -282,37 +203,11 @@ class DeepseekMLATest : public ::testing::Test {
 };
 
 TEST_F(DeepseekMLATest, PrefillTestRandomInput) {
-  int64_t batch_size = 2;
-  int64_t max_query_len = 5;
-  int64_t num_tokens = batch_size * max_query_len;
-  int64_t hidden_size = model_args_.hidden_size();
-
-  auto hidden_states = create_seeded_hidden_states(
-      "mla.prefill.hidden_states", num_tokens, hidden_size);
-  auto positions = torch::arange(max_query_len, options_.dtype(torch::kInt32))
-                       .repeat({batch_size});
-
-  int64_t block_num = 100;
-  auto k_cache = create_seeded_cache(
-      "mla.prefill.k_cache",
-      {block_num,
-       1,
-       1,
-       model_args_.qk_rope_head_dim() + model_args_.kv_lora_rank()});
-  auto index_cache =
-      create_seeded_cache("mla.prefill.index_cache",
-                          {block_num, 1, 1, model_args_.index_head_dim()});
-  KVCache kv_cache =
-      create_indexed_kv_cache(std::move(k_cache), std::move(index_cache));
-
-  auto output = run_single_test(false,
-                                batch_size,
-                                max_query_len,
-                                true,
-                                hidden_states,
-                                positions,
-                                kv_cache);
-
+  auto output = run_attention(
+      /*key=*/"mla.prefill",
+      /*batch_size=*/2,
+      /*query_len=*/5,
+      /*is_prefill=*/true);
   std::vector<float> results = {-7.25,
                                 -8.1875,
                                 2.5625,
@@ -332,131 +227,24 @@ TEST_F(DeepseekMLATest, PrefillTestRandomInput) {
       << ", expected=" << expected;
 }
 
-TEST_F(DeepseekMLATest, DecoderTestRandomInput) {
-  int64_t batch_size = 1;
-  int64_t max_query_len = 1;
-  int64_t num_tokens = batch_size * max_query_len;
-  int64_t hidden_size = model_args_.hidden_size();
-
-  auto hidden_states = create_seeded_hidden_states(
-      "mla.decoder.hidden_states", num_tokens, hidden_size);
-  auto positions = torch::arange(max_query_len, options_.dtype(torch::kInt32))
-                       .repeat({batch_size});
-
-  int64_t block_num = 100;
-  auto k_cache = create_seeded_cache(
-      "mla.decoder.k_cache",
-      {block_num,
-       1,
-       1,
-       model_args_.qk_rope_head_dim() + model_args_.kv_lora_rank()});
-  auto index_cache =
-      create_seeded_cache("mla.decoder.index_cache",
-                          {block_num, 1, 1, model_args_.index_head_dim()});
-  KVCache kv_cache =
-      create_indexed_kv_cache(std::move(k_cache), std::move(index_cache));
-
-  auto output_non_fused = run_single_test(false,
-                                          batch_size,
-                                          max_query_len,
-                                          false,
-                                          hidden_states,
-                                          positions,
-                                          kv_cache);
-  auto output_fused = run_single_test(true,
-                                      batch_size,
-                                      max_query_len,
-                                      false,
-                                      hidden_states,
-                                      positions,
-                                      kv_cache);
-  test::verify_tensor_close(output_fused, output_non_fused);
-}
-
-TEST_F(DeepseekMLATest, VariousBatchSizesTest) {
-  std::vector<int64_t> test_cases = {1, 2, 4, 8};
-  int32_t seq_len = 1;
-  for (const auto& batch_size : test_cases) {
-    LOG(INFO) << "Testing batch_size=" << batch_size << ", seq_len=" << seq_len;
-    int64_t num_tokens = batch_size * seq_len;
-    int64_t hidden_size = model_args_.hidden_size();
-    auto hidden_states = create_seeded_hidden_states(
-        "mla.batch.hidden_states." + std::to_string(batch_size),
-        num_tokens,
-        hidden_size);
-    auto positions = torch::arange(seq_len, options_.dtype(torch::kInt32))
-                         .repeat({batch_size});
-
-    int64_t block_num = 100;
-    auto k_cache = create_seeded_cache(
-        "mla.batch.k_cache." + std::to_string(batch_size),
-        {block_num,
-         1,
-         1,
-         model_args_.qk_rope_head_dim() + model_args_.kv_lora_rank()});
-    auto index_cache = create_seeded_cache(
-        "mla.batch.index_cache." + std::to_string(batch_size),
-        {block_num, 1, 1, model_args_.index_head_dim()});
-    KVCache kv_cache =
-        create_indexed_kv_cache(std::move(k_cache), std::move(index_cache));
-
-    bool is_prefill = false;
-    auto output_fused = run_single_test(true,
-                                        batch_size,
-                                        seq_len,
-                                        is_prefill,
-                                        hidden_states,
-                                        positions,
-                                        kv_cache);
-    auto output_non_fused = run_single_test(false,
-                                            batch_size,
-                                            seq_len,
-                                            is_prefill,
-                                            hidden_states,
-                                            positions,
-                                            kv_cache);
-    test::verify_tensor_close(output_fused, output_non_fused);
+TEST_F(DeepseekMLATest, SingleTokenDecodeMatchesPrefill) {
+  for (int64_t batch_size : {1, 2, 4, 8}) {
+    auto key = "mla.batch." + std::to_string(batch_size);
+    auto prefill =
+        run_attention(key, batch_size, /*query_len=*/1, /*is_prefill=*/true);
+    auto decode =
+        run_attention(key, batch_size, /*query_len=*/1, /*is_prefill=*/false);
+    test::verify_tensor_close(decode, prefill);
   }
 }
 
 TEST_F(DeepseekMLATest, DefaultRopePrefillTest) {
-  model_args_ = create_mla_model_args("default");
-  init_test_weights();
-
-  int64_t batch_size = 2;
-  int64_t max_query_len = 3;
-  int64_t num_tokens = batch_size * max_query_len;
-  int64_t hidden_size = model_args_.hidden_size();
-
-  auto hidden_states = create_seeded_hidden_states(
-      "mla.default_rope.hidden_states", num_tokens, hidden_size);
-  auto positions = torch::arange(max_query_len, options_.dtype(torch::kInt32))
-                       .repeat({batch_size});
-
-  int64_t block_num = 32;
-  auto k_cache = create_seeded_cache(
-      "mla.default_rope.k_cache",
-      {block_num,
-       1,
-       1,
-       model_args_.qk_rope_head_dim() + model_args_.kv_lora_rank()});
-  auto index_cache =
-      create_seeded_cache("mla.default_rope.index_cache",
-                          {block_num, 1, 1, model_args_.index_head_dim()});
-  KVCache kv_cache =
-      create_indexed_kv_cache(std::move(k_cache), std::move(index_cache));
-
-  auto output = run_single_test(false,
-                                batch_size,
-                                max_query_len,
-                                true,
-                                hidden_states,
-                                positions,
-                                kv_cache);
-
-  EXPECT_EQ(output.dim(), 2);
-  EXPECT_EQ(output.size(0), num_tokens);
-  EXPECT_EQ(output.size(1), hidden_size);
+  model_args_.rope_scaling_rope_type() = "default";
+  auto output = run_attention(/*key=*/"mla.default_rope",
+                              /*batch_size=*/2,
+                              /*query_len=*/3,
+                              /*is_prefill=*/true);
+  EXPECT_TRUE(output.sizes().equals({6, model_args_.hidden_size()}));
 }
 
 }  // namespace layer

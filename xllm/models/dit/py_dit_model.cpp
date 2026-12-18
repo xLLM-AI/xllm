@@ -80,8 +80,6 @@ py::dict build_generation_params(const DiTGenerationParams& params) {
   result["seed_is_set"] = params.seed_is_set;
   result["max_sequence_length"] = params.max_sequence_length;
   result["strength"] = params.strength;
-  result["enable_cfg_renorm"] = params.enable_cfg_renorm;
-  result["cfg_renorm_min"] = params.cfg_renorm_min;
   result["audio_duration_frames"] = params.audio_duration_frames;
   result["audio_steps"] = params.audio_steps;
   result["audio_guidance_method"] = params.audio_guidance_method;
@@ -114,6 +112,9 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
   const bool minimax_h3 = context.model_type() == "MiniMaxH3ModularPipeline";
   const bool wan_i2v = context.model_type() == "WanImageToVideoPipeline";
   py::kwargs pipeline_args;
+  if (wan_i2v) {
+    pipeline_args["dual_transformer"] = context.has_component("transformer_2");
+  }
   pipeline_args["laser_attention_enabled"] =
       config.dit_laser_attention_enabled();
 #if defined(USE_NPU)

@@ -71,11 +71,9 @@ torch::Tensor to_int32_contiguous(const torch::Tensor& tensor) {
   return result.contiguous();
 }
 
-void populate_fa3_attention_metadata(
-    AttentionMetadata& attn_metadata,
-    const ModelParams& params,
-    const std::optional<torch::Tensor>& attn_mask,
-    bool skip_cu_seq_lens) {
+void populate_fa3_attention_metadata(AttentionMetadata& attn_metadata,
+                                     const ModelParams& params,
+                                     bool skip_cu_seq_lens) {
   if (!skip_cu_seq_lens) {
     attn_metadata.q_cu_seq_lens =
         to_int32_contiguous(attn_metadata.q_cu_seq_lens);
@@ -95,10 +93,6 @@ void populate_fa3_attention_metadata(
     attn_metadata.fa3_metadata.paged_kv_last_page_len_host =
         to_host_int32_contiguous(
             params.attention.device.paged_kv_last_page_len);
-  }
-
-  if (attn_mask.has_value() && attn_mask->dim() == 1) {
-    attn_metadata.attn_mask = attn_mask.value();
   }
 
   if (params.attention.device.block_tables.defined()) {
@@ -228,18 +222,8 @@ AttentionMetadata build_common_attention_metadata(
   attn_metadata.plan_info = std::make_shared<PlanInfo>();
 #endif
 
-#if defined(USE_CUDA) || defined(USE_DCU) || defined(USE_NPU) || \
-    defined(USE_MLU)
-  // Use explicit attn_mask if provided; otherwise fall back to
-  // graph_buffer.attn_mask (e.g. Qwen2_5_VL sets graph_buffer.attn_mask for
-  // LongCat text encoding)
-  std::optional<torch::Tensor> mask_to_use = attn_mask;
-  if (!mask_to_use.has_value() && params.graph.attn_mask.defined()) {
-    mask_to_use = params.graph.attn_mask;
-  }
-  if (mask_to_use.has_value()) {
-    attn_metadata.attn_mask = mask_to_use.value();
-  }
+#if defined(USE_NPU) || defined(USE_MLU)
+  attn_metadata.attn_mask = attn_mask.value_or(params.graph.attn_mask);
 #endif
 
 #if defined(USE_NPU)
@@ -329,7 +313,7 @@ AttentionMetadata build_common_attention_metadata(
 
 #if defined(USE_MUSA)
   populate_fa3_attention_metadata(
-      attn_metadata, params, attn_mask, build_options.skip_cu_seq_lens);
+      attn_metadata, params, build_options.skip_cu_seq_lens);
 #endif
 
 #if defined(USE_ILU)

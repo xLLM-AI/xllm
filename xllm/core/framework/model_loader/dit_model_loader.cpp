@@ -155,7 +155,6 @@ bool DiTFolderLoader::load_model_args(const std::string& model_weights_path) {
         text_encoder_model_ = v.value();
       }
     }
-    load_image_preprocessor_args(model_weights_path);
   } else {
     std::filesystem::path tokenizer_config_path =
         model_dir / "tokenizer_config.json";
