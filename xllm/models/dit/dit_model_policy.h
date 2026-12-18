@@ -23,6 +23,7 @@ namespace xllm {
 
 class Options;
 struct DiTRequestParams;
+class DiTModelContext;
 class DiTGenerationParams;
 
 struct VideoPromptPolicy {
@@ -40,6 +41,22 @@ struct DiTRequestPolicy {
   std::optional<int32_t> required_batch_size;
   std::optional<VideoPromptPolicy> video_prompt;
 };
+
+using DiTModelValidator = void (*)(const DiTModelContext&);
+
+struct DiTModelPolicy {
+  bool cache_dit = false;
+  bool online_quantization = false;
+  bool sparse_attention = false;
+  bool sp_communication_overlap = false;
+  bool dual_transformer = false;
+  bool minimax_h3 = false;
+  DiTModelValidator validate = nullptr;
+  DiTRequestValidator validate_request = nullptr;
+};
+
+// Null when no Python pipeline serves this model type.
+const DiTModelPolicy* find_dit_model_policy(const std::string& model_type);
 
 std::string resolve_dit_model_type(const std::string& checkpoint_model_type,
                                    const std::string& model_id);
