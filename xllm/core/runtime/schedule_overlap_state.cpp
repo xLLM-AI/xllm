@@ -36,12 +36,8 @@ ScheduleOverlapState::~ScheduleOverlapState() {
   if (!retire_unconsumed_inputs_) {
     return;
   }
+  retire_prior_inputs();
   retire_deferred_inputs(/*wait=*/true);
-  if (prior_output_.ready_event != nullptr &&
-      !prior_output_.retained_inputs.empty()) {
-    CHECK(prior_output_.ready_event->synchronize())
-        << "failed to retire final asynchronous overlap input";
-  }
 }
 
 bool ScheduleOverlapState::has_output() const {
@@ -140,11 +136,13 @@ void ScheduleOverlapState::retire_prior_inputs() {
   retire_deferred_inputs(/*wait=*/false);
   // Cache-only and filtered tokenless results have no host copy to retain
   // their device inputs. Defer owners before replacing or clearing the cache.
-  if (prior_output_.retained_inputs.empty() ||
-      prior_output_.ready_event == nullptr) {
+  const auto& event = prior_output_.inputs_consumed_event_
+                          ? prior_output_.inputs_consumed_event_
+                          : prior_output_.ready_event;
+  if (prior_output_.retained_inputs.empty() || event == nullptr) {
     return;
   }
-  if (prior_output_.ready_event->query()) {
+  if (event->query()) {
     prior_output_.retained_inputs.clear();
     return;
   }
@@ -152,8 +150,7 @@ void ScheduleOverlapState::retire_prior_inputs() {
   // work before being replaced.
   retire_deferred_inputs(/*wait=*/true);
   deferred_release_ =
-      DeferredRelease{prior_output_.ready_event,
-                      std::exchange(prior_output_.retained_inputs, {})};
+      DeferredRelease{event, std::exchange(prior_output_.retained_inputs, {})};
 }
 
 void ScheduleOverlapState::retire_deferred_inputs(bool wait) {

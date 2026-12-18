@@ -19,6 +19,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/distributed_runtime/llm_engine.h"
+#include "core/framework/speculative/eagle_draft_input.h"
 
 namespace xllm {
 
@@ -46,6 +47,11 @@ class SpeculativeEngine final : public Engine {
   }
 
   const ModelArgs& model_args() const override { return model_args_; }
+
+  bool accepts_eagle_draft(const EagleDraftInput& input) const override {
+    return input.valid_handoff(
+        draft_vocab_size_, draft_hidden_size_, draft_dtype_);
+  }
 
   // Return the options used by the target engine.
   const runtime::Options& options() const { return engine_->options(); }
@@ -77,6 +83,9 @@ class SpeculativeEngine final : public Engine {
 
   std::unique_ptr<LLMEngine> engine_;
   ModelArgs model_args_;
+  int64_t draft_vocab_size_ = 0;
+  int64_t draft_hidden_size_ = 0;
+  torch::ScalarType draft_dtype_ = torch::ScalarType::Undefined;
 };
 
 }  // namespace xllm

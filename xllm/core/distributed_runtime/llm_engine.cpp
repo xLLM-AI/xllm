@@ -409,6 +409,12 @@ ForwardOutput LLMEngine::step(BatchGroup& batch) {
   std::vector<ForwardInput> forward_inputs;
   const bool is_graph_warmup =
       forward_input_factory_->create_inputs(batch, args_, forward_inputs);
+  if (options_.num_speculative_tokens() > 0) {
+    for (size_t rank = 0; rank < forward_inputs.size(); ++rank) {
+      forward_inputs[rank].input_params.embedding.released_embedding_ids_ =
+          kv_cache_manager_->take_released_embedding_ids(rank);
+    }
+  }
   if (eplb_controller_ != nullptr) {
     eplb_controller_->on_step_dispatched(forward_inputs, is_graph_warmup);
   }

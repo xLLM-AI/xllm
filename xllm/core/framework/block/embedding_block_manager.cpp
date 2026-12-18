@@ -28,4 +28,19 @@ EmbeddingBlockManager::EmbeddingBlockManager(uint32_t num_blocks)
         return options;
       }()) {}
 
+void EmbeddingBlockManager::free(int32_t block_id) {
+  {
+    std::lock_guard lock(mutex_);
+    released_ids_.push_back(block_id);
+  }
+  BlockManagerImpl::free(block_id);
+}
+
+std::vector<int32_t> EmbeddingBlockManager::take_released_ids() {
+  std::lock_guard lock(mutex_);
+  std::vector<int32_t> ids;
+  ids.swap(released_ids_);
+  return ids;
+}
+
 }  // namespace xllm

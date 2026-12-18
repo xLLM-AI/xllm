@@ -53,7 +53,6 @@ void update_sequence_embedding(Sequence& seq, const torch::Tensor& embedding) {
   }
   torch::Tensor cur_seq_embed = embedding.to(/*dtype=*/torch::kFloat32);
   seq.update_embeddings(cur_seq_embed);
-  seq.update_mtp_bootstrap_embedding(cur_seq_embed);
 }
 
 void fail_requests(const std::vector<Sequence*>& sequences,
@@ -155,14 +154,13 @@ void BatchOutputHandler::process_sample_output(
       continue;
     }
 
-    Slice<RawToken> tokens;
-    if (output_idx < num_outputs) {
-      const auto& raw_sample = outputs[output_idx];
-      tokens = raw_sample.tokens;
-      seq->record_speculative_token_stats(raw_sample.speculative_token_stats);
-      if (!raw_sample.mm_embeddings.empty()) {
-        seq->update_mm_embeddings(raw_sample.mm_embeddings,
-                                  raw_sample.mm_embeddings_metadata);
+    const auto* raw_sample =
+        output_idx < outputs.size() ? &outputs[output_idx] : nullptr;
+    if (raw_sample != nullptr) {
+      seq->record_speculative_token_stats(raw_sample->speculative_token_stats);
+      if (!raw_sample->mm_embeddings.empty()) {
+        seq->update_mm_embeddings(raw_sample->mm_embeddings,
+                                  raw_sample->mm_embeddings_metadata);
       }
     }
 
@@ -170,7 +168,7 @@ void BatchOutputHandler::process_sample_output(
       continue;
     }
 
-    if (tokens.empty()) {
+    if (raw_sample == nullptr || raw_sample->tokens.empty()) {
       if (target.from_sample_slot) {
         append_token_for_sequence(
             seq, make_empty_logprob_placeholder(*seq), 0, replace_fake_token);
@@ -178,9 +176,9 @@ void BatchOutputHandler::process_sample_output(
       continue;
     }
 
-    const size_t num_tokens = tokens.size();
-    for (size_t token_idx = 0; token_idx < num_tokens; ++token_idx) {
-      const auto& raw_token = tokens[token_idx];
+    for (size_t token_idx = 0; token_idx < raw_sample->tokens.size();
+         ++token_idx) {
+      const auto& raw_token = raw_sample->tokens[token_idx];
       append_token_for_sequence(
           seq, make_token(raw_token), token_idx, replace_fake_token);
       if (seq->error_status().has_value()) {
@@ -190,13 +188,16 @@ void BatchOutputHandler::process_sample_output(
       if (!raw_token.embeddings.empty()) {
         torch::Tensor embeddings = torch::tensor(raw_token.embeddings);
         seq->update_embeddings(embeddings);
-        seq->update_mtp_bootstrap_embedding(embeddings);
       }
       // Speculative decoding may append an EOS token at the beginning,
       // followed by bonus tokens, causing the sequence stopping check to fail.
       if (!target.from_sample_slot && seq->finished()) {
         break;
       }
+    }
+    if (raw_sample->eagle_draft_input_.defined() &&
+        !seq->error_status().has_value()) {
+      seq->set_eagle_draft_input(raw_sample->eagle_draft_input_);
     }
   }
   finish_sample_output(action);
@@ -295,6 +296,11 @@ void BatchOutputHandler::process_sample_output(
         sample_output.token_at(static_cast<int64_t>(output_idx));
 
     append_token_for_sequence(seq, token, 0, replace_fake_token);
+    if (sample_output.eagle_draft_input_.defined() &&
+        !seq->error_status().has_value()) {
+      seq->set_eagle_draft_input(
+          sample_output.eagle_draft_input_.select(output_idx));
+    }
   }
   finish_sample_output(action);
 }

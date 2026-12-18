@@ -26,6 +26,7 @@ cc_library(
     :pd_cache_transfer
     :kv_connector
     :scheduler
+    :speculative
     :kv_cache_manager
     :distributed_runtime
 )

@@ -106,6 +106,7 @@ void write_tensor(RawInputSerializeContext& context,
                   const torch::Tensor& tensor);
 void write_tensor(char*& buffer, const torch::Tensor& tensor);
 bool valid_dense_output_tensor(const torch::Tensor& tensor);
+size_t get_tensor_size(const torch::Tensor& tensor);
 size_t get_vector_tensor_size(const std::vector<torch::Tensor>& tensors);
 void write_vector_tensor(char*& buffer,
                          const std::vector<torch::Tensor>& tensors);

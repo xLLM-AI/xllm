@@ -331,6 +331,10 @@ int32_t KVCacheManager::select_dp_rank() const {
   return device_blocks_->select_rank();
 }
 
+std::vector<int32_t> KVCacheManager::take_released_embedding_ids(size_t rank) {
+  return device_blocks_->take_released_embedding_ids(rank);
+}
+
 void KVCacheManager::deallocate(Request* request) {
   DCHECK(request != nullptr);
   for (auto& sequence : request->sequences()) {

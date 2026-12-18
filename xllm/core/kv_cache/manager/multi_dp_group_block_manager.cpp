@@ -37,8 +37,10 @@ MultiDPGroupBlockManager::MultiDPGroupBlockManager(
     if (block_options.num_speculative_tokens() > 0) {
       // PD admission, cache-store prefill and offload callbacks can run
       // outside the scheduler thread.
-      std::unique_ptr<BlockManager> embedding_leaf =
+      auto embedding =
           std::make_unique<EmbeddingBlockManager>(num_embedding_blocks);
+      embedding_managers_.push_back(embedding.get());
+      std::unique_ptr<BlockManager> embedding_leaf = std::move(embedding);
       if (block_options.enable_disagg_pd() ||
           block_options.enable_kvcache_store() ||
           block_options.enable_host_offload()) {
@@ -55,6 +57,14 @@ MultiDPGroupBlockManager::MultiDPGroupBlockManager(
     block_managers_.emplace_back(std::make_unique<CompositeBlockManager>(
         std::move(leaves), block_options));
   }
+}
+
+std::vector<int32_t> MultiDPGroupBlockManager::take_released_embedding_ids(
+    size_t rank) {
+  if (embedding_managers_.empty()) {
+    return {};
+  }
+  return embedding_managers_.at(rank)->take_released_ids();
 }
 
 int32_t MultiDPGroupBlockManager::select_rank() const {

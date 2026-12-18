@@ -48,6 +48,17 @@ bool torch_to_proto(const torch::Tensor& torch_tensor,
                     proto::Tensor* proto_tensor,
                     butil::IOBuf& binary_payload);
 
+inline constexpr size_t kMinAttachmentBytes = 64 * 1024;
+
+inline bool torch_to_proto(const torch::Tensor& tensor,
+                           proto::Tensor* output,
+                           butil::IOBuf* attachment) {
+  return attachment && tensor.defined() &&
+                 tensor.nbytes() >= kMinAttachmentBytes
+             ? torch_to_proto(tensor, output, *attachment)
+             : torch_to_proto(tensor, output);
+}
+
 torch::ScalarType datatype_proto_to_torch(const std::string& proto_datatype);
 
 std::string torch_datatype_to_proto(torch::ScalarType torch_dtype);

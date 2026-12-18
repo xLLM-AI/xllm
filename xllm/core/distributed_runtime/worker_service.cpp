@@ -457,6 +457,8 @@ void WorkerService::collect_output(const ForwardOutput& output,
   const auto& sample = output.sample_output;
   auto copy_output_to_host = [&]() {
     // Every D2H, including expert data, runs under the selected output stream.
+    cpu_output.sample_output.eagle_draft_input_ =
+        sample.eagle_draft_input_.to(/*device=*/torch::kCPU);
     cpu_output.expert_load_data =
         safe_to(output.expert_load_data, torch::kCPU, /*non_blocking=*/true);
     cpu_output.sample_output.embeddings =

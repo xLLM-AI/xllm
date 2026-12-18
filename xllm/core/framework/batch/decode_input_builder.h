@@ -59,6 +59,8 @@ struct DecodeBuildBuffers {
   bool build_execution_batch = false;
 };
 
+bool has_distinct_mrope_axes(const DecodeBuildBuffers& buf);
+
 struct DecodeBatchContext {
   torch::Tensor block_tables_owner;
   torch::Tensor shared_full_block_tables_owner;
@@ -69,7 +71,7 @@ struct DecodeBatchContext {
   Slice<int32_t> block_tables;
   Slice<int32_t> shared_full_block_tables;
   int32_t num_requests = 0;
-  int32_t num_rope_axes = 1;
+  size_t mrope_stride_ = 0;
   int32_t block_table_stride = 0;
   bool build_execution_batch = false;
 };
