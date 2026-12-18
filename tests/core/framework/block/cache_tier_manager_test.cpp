@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <folly/executors/ManualExecutor.h>
 #include <folly/futures/Future.h>
 #include <gtest/gtest.h>
 
@@ -3882,6 +3883,35 @@ TEST_F(CacheTierManagerTest, StoreLocalHitQueuesCompletionWithoutTransfer) {
   EXPECT_TRUE(sequence->host_kv_state().prefix_cache_matched());
   EXPECT_EQ(sequence->kv_cache_tokens_num(), 256u);
   pool.deallocate(sequence);
+}
+
+TEST_F(CacheTierManagerTest, LookupDeadlineIncludesExecutorQueue) {
+  auto options = make_flat_kv_options();
+  options.enable_kvcache_store(true);
+  KVCacheManager manager(options);
+  auto metadata = std::make_unique<test::StoreMetadata>();
+  metadata->set_prefix_layouts({{{BlockType::KV, {"kv"}}}});
+  // If a queued lookup reaches the backend, the completion reports an error.
+  metadata->error = true;
+  manager.configure_store({std::move(metadata), /*timeout_ms=*/1});
+  const std::vector<int32_t> tokens(257, 73);
+  auto* host = CacheTierTestPeer::host_leaves(manager).at(BlockType::KV).leaf;
+  seed_host_prefix(host, std::vector<int32_t>(128, 73));
+  auto request = make_test_request(tokens);
+  auto& sequence = *request->sequences().front();
+  sequence.set_dp_rank(0);
+  folly::ManualExecutor io;
+  std::optional<Status> status;
+  CacheTierTestPeer::hierarchy(manager).prefetch(
+      request, [&](auto, Status result) { status = std::move(result); }, &io);
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  io.drain();
+  manager.scheduler_tasks()->run_ready();
+  ASSERT_TRUE(status.has_value());
+  EXPECT_TRUE(status->ok());
+  EXPECT_EQ(sequence.host_kv_state().kv_cache_tokens_num(), 128u);
+  EXPECT_EQ(host->num_blocks_in_prefix_cache(), 1u);
+  manager.deallocate(request.get());
 }
 
 TEST_F(CacheTierManagerTest, StoreOnlyFillsMissingHostPagesAndCheckpoint) {

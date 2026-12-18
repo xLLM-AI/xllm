@@ -205,9 +205,11 @@ avoid a descriptor collision. The wire fields and RPC names are unchanged.
    Prefetcher calls `QueryPrefetchStatus` immediately. A missing count means
    pending. The next check runs after 1 ms, doubling up to 16 ms, with one
    status RPC in flight per range. A present count is final, including zero.
-   The lookup and its polls share the `prefetch_timeout` deadline. Other
-   requests can progress or release locks during the wait. Local pages split
-   intervals. The first missing dependency bounds the search.
+   One `prefetch_timeout` covers the executor queue, admission slots, L1
+   capacity, all missing ranges, status polls and checkpoint probes. Zero
+   disables the deadline. On timeout or cancellation, xLLM stops probing
+   and releases any locks and sessions before returning. Cleanup RPCs
+   have their own timeout. The first missing dependency bounds the search.
 4. A Linear group uses `recurrent=true` and `window_chunks=1`. The Prefetcher checks
    the last native chunk at the attention limit across all TP shards.
    A miss moves the check back by one checkpoint interval. For a 2,048-token

@@ -25,7 +25,6 @@ limitations under the License.
 #include "core/framework/request/request.h"
 #include "core/kv_cache/connector/global_kv_connector.h"
 #include "core/kv_cache/connector/host_kv_connector.h"
-#include "core/util/timer.h"
 
 namespace xllm {
 
@@ -183,11 +182,10 @@ void HierarchyCacheConnector::prefetch(
     const int32_t rank = sequence.dp_rank();
     folly::via(
         executor,
-        [this, request, rank, probe, timer = Timer()] {
-          if (request->finished() || request->cancelled()) {
-            return folly::makeSemiFuture(StorePrefixMatch(StoreLookup{}));
-          }
-          return global_->match_store_prefix(rank, *probe, timer);
+        [this, request, rank, probe, start = StoreLookupContext::Clock::now()] {
+          return global_->match_store_prefix(rank, *probe, start, [request] {
+            return request->cancelled() || request->finished();
+          });
         })
         .via(&scheduler_tasks_)
         .thenTry([this,

@@ -20,6 +20,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <map>
@@ -472,10 +473,32 @@ TEST(LMCacheStoreTest, PendingLookupDoesNotBlockReleasingEarlierLocks) {
     next->set_lookup_id(ShortUUID().random());
     auto queued = candidate;
     queued.transfer_infos[0].store_prefix = next;
+    // Hold the first lease past the deadline. Neither the slot nor the
+    // byte limit may require that lease to finish before timing out.
+    StoreLookupContext context;
+    context.deadline =
+        StoreLookupContext::Clock::now() + std::chrono::milliseconds(20);
+    auto expired = metadata->lookup_prefix(1, queued, 0, context)
+                       .get(std::chrono::seconds(5));
+    ASSERT_TRUE(expired.hasValue());
+    EXPECT_TRUE(expired->selected.units.empty());
+    EXPECT_FALSE(expired->lease);
+
+    bool cancelled = false;
+    StoreLookupContext pending;
+    pending.stop_requested = [&] { return cancelled; };
+    auto abandoned = metadata->lookup_prefix(1, queued, 0, pending).via(&io);
+    io.drain();
+    EXPECT_FALSE(abandoned.isReady());
+    cancelled = true;
     auto waiting = metadata->lookup_prefix(1, queued, 0).via(&io);
     io.drain();
     EXPECT_FALSE(waiting.isReady());
     EXPECT_TRUE(first->lease->finish().via(&io).getVia(&io));
+    auto skipped = std::move(abandoned).getVia(&io);
+    ASSERT_TRUE(skipped.hasValue());
+    EXPECT_TRUE(skipped->selected.units.empty());
+    EXPECT_FALSE(skipped->lease);
     auto second = std::move(waiting).getVia(&io);
     ASSERT_TRUE(second.hasValue() && second->lease);
     EXPECT_TRUE(second->lease->finish().get());

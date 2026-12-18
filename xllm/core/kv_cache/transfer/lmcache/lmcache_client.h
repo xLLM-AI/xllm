@@ -58,11 +58,13 @@ class Client final {
   bool ping(int64_t instance_id);
   void unregister_layout(int64_t instance_id);
   folly::coro::Task<std::optional<int64_t>> lookup(
-      const mp::IpcCacheServerKey& key);
+      const mp::IpcCacheServerKey& key,
+      const StoreLookupContext& control);
   folly::coro::Task<bool> free_locks(const mp::IpcCacheServerKey& key);
   folly::coro::Task<bool> end_session(const std::string& id);
 
   const Service& service() const { return service_; }
+  std::chrono::milliseconds timeout() const { return timeout_; }
   bool lock(const mp::P2pLookupAndLockRequest& request,
             mp::P2pQueryLookupResultsResponse& response);
   bool unlock(const mp::P2pUnlockObjectsRequest& request);

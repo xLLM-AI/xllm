@@ -115,7 +115,8 @@ void ObjectStoreMetadata::set_prefix_layouts(
 KVStoreMetadata::LookupFuture ObjectStoreMetadata::lookup_prefix(
     uint32_t dp_rank,
     const StoragePrefetchRequest& candidates,
-    size_t required_tail_units) {
+    size_t required_tail_units,
+    StoreLookupContext context) {
   const auto& blocks = candidates.transfer_infos;
   const auto& prefixes = layouts_.at(dp_rank);
   std::vector<std::string> keys;
@@ -131,7 +132,7 @@ KVStoreMetadata::LookupFuture ObjectStoreMetadata::lookup_prefix(
     offsets.push_back(keys.size());
   }
   std::vector<uint8_t> present(blocks.size(), 0);
-  if (keys.empty()) {
+  if (keys.empty() || context.stopped()) {
     return folly::makeSemiFuture(StorePrefixMatch(StoreLookup{}));
   }
   auto hits = exists(keys);

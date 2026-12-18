@@ -13,11 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <folly/experimental/coro/Timeout.h>
 #include <folly/fibers/BatchSemaphore.h>
-#include <folly/fibers/Semaphore.h>
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <chrono>
 #include <map>
 #include <utility>
 #include <vector>
@@ -30,22 +31,56 @@ namespace lmcache_client {
 namespace {
 
 struct LookupLimits {
-  folly::fibers::Semaphore slots;
+  folly::fibers::BatchSemaphore slots;
   folly::fibers::BatchSemaphore bytes;
 };
 
+folly::coro::Task<bool> acquire(folly::fibers::BatchSemaphore& capacity,
+                                size_t amount,
+                                const StoreLookupContext& context) {
+  using Clock = StoreLookupContext::Clock;
+  if (context.stopped()) {
+    co_return false;
+  }
+  if (!amount || capacity.try_wait(amount)) {
+    co_return true;
+  }
+  if (context.deadline == Clock::time_point::max()) {
+    co_await capacity.co_wait(amount);
+    co_return true;
+  }
+  const auto remaining = std::chrono::ceil<std::chrono::microseconds>(
+      context.deadline - Clock::now());
+  if (remaining.count() <= 0) {
+    co_return false;
+  }
+  // If a signal wins the race with the timer, the lease owns the permit
+  // and must return it even when the deadline has just passed.
+  auto result = co_await folly::coro::co_awaitTry(
+      folly::coro::timeoutNoDiscard(capacity.co_wait(amount), remaining));
+  if (result.hasException<folly::OperationCancelled>()) {
+    co_return false;
+  }
+  result.value();
+  co_return true;
+}
+
 class PrefixLease final : public StoreReadLease {
  public:
-  PrefixLease(Client& client, LookupLimits& limits)
-      : client_(client), limits_(limits) {}
+  PrefixLease(Client& client, LookupLimits& limits, StoreLookupContext context)
+      : client_(client), limits_(limits), context_(std::move(context)) {}
 
-  folly::coro::Task<void> reserve_bytes(size_t bytes) {
+  bool stopped() const { return context_.stopped(); }
+
+  folly::coro::Task<bool> reserve_bytes(size_t bytes) {
     // An idle server can admit a single oversized Lookup. Give that prefix
     // exclusive access and let the server determine its actual hit length.
-    reserved_bytes_ = std::min(bytes, limits_.bytes.getCapacity());
-    if (reserved_bytes_) {
-      co_await limits_.bytes.co_wait(reserved_bytes_);
+    bytes = std::min(bytes, limits_.bytes.getCapacity());
+    if (!(co_await acquire(limits_.bytes, bytes, context_))) {
+      co_return false;
     }
+    reserved_bytes_ = bytes;
+    co_return !stopped();
   }
 
   // Lookup expands a key with no worker_id across every TP shard and group.
@@ -69,7 +104,10 @@ class PrefixLease final : public StoreReadLease {
     if (chunk > stride) {
       key.set_start(key.end() - stride);
     }
-    const auto hit = co_await client_.lookup(key);
+    if (stopped()) {
+      co_return begin;
+    }
+    const auto hit = co_await client_.lookup(key, context_);
     if (!hit || *hit < 0 || *hit > key.end() ||
         (*hit > key.start() && *hit % chunk) ||
         (*hit != 0 && *hit < key.start())) {
@@ -104,12 +142,13 @@ class PrefixLease final : public StoreReadLease {
     if (reserved_bytes_) {
       limits_.bytes.signal(reserved_bytes_);
     }
-    limits_.slots.signal();
+    limits_.slots.signal(1);
     co_return ok;
   }
 
   Client& client_;
   LookupLimits& limits_;
+  const StoreLookupContext context_;
   size_t reserved_bytes_ = 0;
   std::vector<mp::IpcCacheServerKey> ranges_;
 };
@@ -165,7 +204,7 @@ class Metadata final : public KVStoreMetadata {
   Metadata(const KVStoreConnectionConfig& options, std::vector<Layouts> layouts)
       : client_(options),
         layouts_(std::move(layouts)),
-        limits_{folly::fibers::Semaphore(options.max_inflight_lookups),
+        limits_{folly::fibers::BatchSemaphore(options.max_inflight_lookups),
                 folly::fibers::BatchSemaphore(
                     client_.service().prefetch_budget_bytes)} {}
 
@@ -174,22 +213,37 @@ class Metadata final : public KVStoreMetadata {
 
   LookupFuture lookup_prefix(uint32_t dp_rank,
                              const StoragePrefetchRequest& candidates,
-                             size_t required_tail_units) override {
-    return lookup(layouts_.at(dp_rank), candidates, required_tail_units).semi();
+                             size_t required_tail_units,
+                             StoreLookupContext context) override {
+    // Direct metadata callers can omit the scheduler's earlier deadline.
+    if (client_.timeout().count()) {
+      context.deadline =
+          std::min(context.deadline,
+                   StoreLookupContext::Clock::now() + client_.timeout());
+    }
+    return lookup(layouts_.at(dp_rank),
+                  candidates,
+                  required_tail_units,
+                  std::move(context))
+        .semi();
   }
 
  private:
   folly::coro::Task<StorePrefixMatch> lookup(
       const Layouts& layouts,
       const StoragePrefetchRequest& candidates,
-      size_t required_tail_units) {
+      size_t required_tail_units,
+      StoreLookupContext context) {
     // One slot covers every range and TP shard of a logical prefix. A hit
     // pins L1 until the Workers finish and the lookup locks are released.
-    co_await limits_.slots.co_wait();
-    auto lease = std::make_unique<PrefixLease>(client_, limits_);
+    if (!(co_await acquire(limits_.slots, /*amount=*/1, context))) {
+      co_return StoreLookup{};
+    }
+    auto lease =
+        std::make_unique<PrefixLease>(client_, limits_, std::move(context));
     auto selected =
         co_await find_prefix(layouts, candidates, required_tail_units, *lease);
-    if (selected && !selected->units.empty()) {
+    if (selected && !selected->units.empty() && !lease->stopped()) {
       co_return StoreLookup{std::move(*selected), std::move(lease)};
     }
     const bool released = co_await lease->finish();
@@ -244,7 +298,9 @@ class Metadata final : public KVStoreMetadata {
       }
       begin = unit.end;
     }
-    co_await lease.reserve_bytes(bytes);
+    if (!(co_await lease.reserve_bytes(bytes))) {
+      co_return StoragePrefetchRequest{};
+    }
     for (const auto& [type, pages] : attention) {
       if (!(co_await lookup_attention(
               lease, prefix, type, layouts.at(type), pages, limit))) {
@@ -263,6 +319,9 @@ class Metadata final : public KVStoreMetadata {
     // checkpoint across all TP shards. A sliding window can span more units.
     size_t consecutive = 0;
     for (size_t i = limit; i > 0 && consecutive < required_tail_units; --i) {
+      if (lease.stopped()) {
+        co_return StoragePrefetchRequest{};
+      }
       const auto& unit = candidates.units[i - 1];
       bool complete = true;
       for (size_t j = unit.gated_end; j < unit.end && complete; ++j) {

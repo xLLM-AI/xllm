@@ -27,7 +27,6 @@ limitations under the License.
 namespace xllm {
 
 class Request;
-class Timer;
 
 class GlobalKVConnector final : public KVConnector {
  public:
@@ -72,7 +71,8 @@ class GlobalKVConnector final : public KVConnector {
   KVStoreMetadata::LookupFuture match_store_prefix(
       uint32_t dp_rank,
       const HostKVConnector::StoreProbe& probe,
-      const Timer& timer) const;
+      StoreLookupContext::Clock::time_point start,
+      PrefetchResult::StopPredicate stop_requested) const;
   BuildResult build_transfer_plan(TransferOption&& option) override;
   void wait_for_io();
 

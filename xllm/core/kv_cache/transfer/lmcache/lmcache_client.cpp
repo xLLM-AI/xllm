@@ -213,13 +213,19 @@ bool Client::ping(int64_t instance_id) {
 }
 
 folly::coro::Task<std::optional<int64_t>> Client::lookup(
-    const mp::IpcCacheServerKey& key) {
+    const mp::IpcCacheServerKey& key,
+    const StoreLookupContext& control) {
+  using Clock = StoreLookupContext::Clock;
   mp::LookupRequest request;
   *request.mutable_key() = key;
   request.set_tp_size(key.world_size());
   mp::LookupResponse response;
   grpc::ClientContext context;
   configure(context);
+  if (control.deadline != Clock::time_point::max()) {
+    context.set_deadline(std::chrono::system_clock::now() +
+                         (control.deadline - Clock::now()));
+  }
   Timer timer;
   RpcCompletion submit;
   lookup_->async()->Lookup(&context, &request, &response, submit.callback());
@@ -230,6 +236,10 @@ folly::coro::Task<std::optional<int64_t>> Client::lookup(
   query.set_request_id(key.request_id());
   auto delay = std::chrono::milliseconds(1);
   for (uint64_t polls = 1;; ++polls) {
+    if (control.stopped()) {
+      // EndSession abandons an unconsumed prefetch and its locks.
+      co_return key.start();
+    }
     grpc::ClientContext poll_context;
     configure(poll_context);
     poll_context.set_deadline(context.deadline());
@@ -242,7 +252,12 @@ folly::coro::Task<std::optional<int64_t>> Client::lookup(
     }
     // The first present count consumes the result, including a zero hit.
     if (!result.has_chunk_count()) {
-      co_await folly::futures::sleep(delay);
+      const auto remaining = control.deadline - Clock::now();
+      if (remaining > Clock::duration::zero()) {
+        co_await folly::futures::sleep(
+            std::min(std::chrono::microseconds(delay),
+                     std::chrono::ceil<std::chrono::microseconds>(remaining)));
+      }
       delay = std::min(delay * 2, std::chrono::milliseconds(16));
       continue;
     }

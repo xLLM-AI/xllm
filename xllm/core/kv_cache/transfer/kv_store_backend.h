@@ -18,6 +18,7 @@ limitations under the License.
 #include <folly/Expected.h>
 #include <folly/futures/Future.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -109,6 +110,19 @@ struct StoreLookup {
 };
 using StorePrefixMatch = folly::Expected<StoreLookup, std::string>;
 
+// Admission and every range of one prefix share a deadline. Releasing an
+// acquired lease remains mandatory after the request stops.
+class StoreLookupContext final {
+ public:
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point deadline = Clock::time_point::max();
+  PrefetchResult::StopPredicate stop_requested;
+
+  bool stopped() const {
+    return Clock::now() >= deadline || (stop_requested && stop_requested());
+  }
+};
+
 class KVStoreMetadata {
  public:
   using LookupFuture = folly::SemiFuture<StorePrefixMatch>;
@@ -117,7 +131,8 @@ class KVStoreMetadata {
   // The caller owns the candidates through asynchronous completion.
   virtual LookupFuture lookup_prefix(uint32_t dp_rank,
                                      const StoragePrefetchRequest& candidates,
-                                     size_t required_tail_units) = 0;
+                                     size_t required_tail_units,
+                                     StoreLookupContext context = {}) = 0;
 };
 
 struct KVStoreLookupConfig {
@@ -130,7 +145,8 @@ class ObjectStoreMetadata : public KVStoreMetadata {
   void set_prefix_layouts(std::vector<StoreKeyPrefixes> layouts);
   LookupFuture lookup_prefix(uint32_t dp_rank,
                              const StoragePrefetchRequest& candidates,
-                             size_t required_tail_units) final;
+                             size_t required_tail_units,
+                             StoreLookupContext context) final;
 
  protected:
   virtual StoreKeyHits exists(const std::vector<std::string>& keys) = 0;

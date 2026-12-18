@@ -18,9 +18,9 @@ limitations under the License.
 #include <folly/executors/InlineExecutor.h>
 
 #include <algorithm>
+#include <chrono>
 
 #include "core/framework/request/request.h"
-#include "core/util/timer.h"
 
 namespace xllm {
 
@@ -165,21 +165,32 @@ void GlobalKVConnector::configure_lookup(KVStoreLookupConfig config) {
 KVStoreMetadata::LookupFuture GlobalKVConnector::match_store_prefix(
     uint32_t dp_rank,
     const HostKVConnector::StoreProbe& probe,
-    const Timer& timer) const {
+    StoreLookupContext::Clock::time_point start,
+    PrefetchResult::StopPredicate stop_requested) const {
   CHECK(metadata_);
+  StoreLookupContext context;
+  context.stop_requested = std::move(stop_requested);
+  if (lookup_timeout_ms_) {
+    context.deadline = start + std::chrono::milliseconds(lookup_timeout_ms_);
+  }
+  if (context.stopped()) {
+    return folly::makeSemiFuture(StorePrefixMatch(StoreLookup{}));
+  }
+  const auto deadline = context.deadline;
   return metadata_
-      ->lookup_prefix(dp_rank, probe.keys, probe.required_tail_units)
-      .deferValue(
-          [timer, timeout = lookup_timeout_ms_](StorePrefixMatch result) {
-            VLOG(1) << "[GlobalKV][Lookup] elapsed_us="
-                    << static_cast<int64_t>(timer.elapsed_microseconds());
-            if (result.hasValue() && timeout &&
-                timer.elapsed_milliseconds() >= timeout) {
-              // The lease still has to be released even if admission timed out.
-              result->selected = {};
-            }
-            return result;
-          });
+      ->lookup_prefix(
+          dp_rank, probe.keys, probe.required_tail_units, std::move(context))
+      .deferValue([start, deadline](StorePrefixMatch result) {
+        const auto now = StoreLookupContext::Clock::now();
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::microseconds>(now - start);
+        VLOG(1) << "[GlobalKV][Lookup] elapsed_us=" << elapsed.count();
+        if (result.hasValue() && now >= deadline) {
+          // The lease still has to be released even if admission timed out.
+          result->selected = {};
+        }
+        return result;
+      });
 }
 
 void GlobalKVConnector::wait_for_io() {
