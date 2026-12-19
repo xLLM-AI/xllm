@@ -103,6 +103,14 @@ bool XllmServer::start(std::shared_ptr<google::protobuf::Service> service,
                        server_name);
 }
 
+brpc::ServerOptions XllmServer::make_server_options() {
+  const auto& config = ServiceConfig::get_instance();
+  brpc::ServerOptions options;
+  options.idle_timeout_sec = config.rpc_idle_timeout_s();
+  options.num_threads = config.num_threads();
+  return options;
+}
+
 bool XllmServer::create_server(google::protobuf::Service* service,
                                const std::string& addr,
                                int port,
@@ -112,10 +120,7 @@ bool XllmServer::create_server(google::protobuf::Service* service,
     return false;
   }
 
-  brpc::ServerOptions options;
-  options.idle_timeout_sec =
-      ::xllm::ServiceConfig::get_instance().rpc_idle_timeout_s();
-  options.num_threads = ::xllm::ServiceConfig::get_instance().num_threads();
+  const auto options = make_server_options();
   butil::EndPoint endpoint;
   if (!addr.empty()) {
     listen_address_ = addr;
@@ -139,10 +144,9 @@ bool XllmServer::create_server(google::protobuf::Service* service,
   listen_port_ = server_->listen_address().port;
 
   LOG(INFO) << server_name << " server started on address "
-            << server_->listen_address() << ", idle_timeout_sec: "
-            << ::xllm::ServiceConfig::get_instance().rpc_idle_timeout_s()
-            << ", num_threads: "
-            << ::xllm::ServiceConfig::get_instance().num_threads();
+            << server_->listen_address()
+            << ", idle_timeout_sec: " << options.idle_timeout_sec
+            << ", num_threads: " << options.num_threads;
 
   return true;
 }

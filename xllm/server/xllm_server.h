@@ -25,7 +25,8 @@ limitations under the License.
 
 namespace brpc {
 class Server;
-}
+struct ServerOptions;
+}  // namespace brpc
 
 namespace xllm {
 
@@ -60,6 +61,7 @@ class XllmServer final {
 
  private:
   DISALLOW_COPY_AND_ASSIGN(XllmServer);
+  static brpc::ServerOptions make_server_options();
   bool create_server(google::protobuf::Service* service,
                      const std::string& addr,
                      int port,

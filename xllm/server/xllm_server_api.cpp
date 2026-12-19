@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <array>
 #include <csignal>
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -121,31 +122,20 @@ bool XllmServer::start(std::unique_ptr<APIService> api_service) {
     LOG(INFO) << "No API routes enabled on current node mode.";
   }
 
-  brpc::ServerOptions options;
-  // TODO: enable arean message factory later.
-  // options.rpc_pb_message_factory =
-  //    brpc::GetArenaRpcPBMessageFactory<1024 * 1024, 1024 * 1024 * 128>();
-  options.idle_timeout_sec =
-      ::xllm::ServiceConfig::get_instance().rpc_idle_timeout_s();
-  options.num_threads = ::xllm::ServiceConfig::get_instance().num_threads();
-  // Use custom health reporter for /health endpoint
+  auto options = make_server_options();
   options.health_reporter = &HealthReporter::instance();
-  if (server_->Start(::xllm::ServiceConfig::get_instance().port(), &options) !=
-      0) {
-    LOG(ERROR) << "Failed to start server on port "
-               << ::xllm::ServiceConfig::get_instance().port();
+  const int32_t port = ServiceConfig::get_instance().port();
+  if (server_->Start(port, &options) != 0) {
+    LOG(ERROR) << "Failed to start server on port " << port;
     return false;
   }
-  LOG(INFO) << "Brpc Server started on port "
-            << ::xllm::ServiceConfig::get_instance().port()
-            << ", idle_timeout_s: "
-            << ::xllm::ServiceConfig::get_instance().rpc_idle_timeout_s()
-            << ", num_threads: "
-            << ::xllm::ServiceConfig::get_instance().num_threads();
+  LOG(INFO) << "Brpc Server started on port " << port
+            << ", idle_timeout_s: " << options.idle_timeout_sec
+            << ", num_threads: " << options.num_threads;
 
   listen_address_ =
       std::string(butil::endpoint2str(server_->listen_address()).c_str());
-  listen_port_ = ::xllm::ServiceConfig::get_instance().port();
+  listen_port_ = port;
   has_initialized_ = true;
 
   const pid_t pid = getpid();
