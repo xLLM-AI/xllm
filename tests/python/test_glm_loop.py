@@ -20,7 +20,8 @@ import torch
 pytest.importorskip("torch_npu")
 
 from xllm.python.kernels_npu.mxfp import dynamic_mx_quant, format_cast_mxfp8_nz, quant_matmul_mx
-from xllm.python.models import glm_loop as loop
+from xllm.python.models import glm5_4 as loop
+from xllm.python.models import glm5_4_mtp as draft
 from xllm.python.platform import current_platform
 from xllm.python.registry import get_model_class
 
@@ -35,7 +36,7 @@ def test_loop_rejects_a3_before_reading_weights(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_attention_projection_keeps_bf16_activation_and_group_scales() -> None:
-    layer = loop._MxLinear(torch.device("cpu"))
+    layer = loop.Glm54MXFP8Linear(torch.device("cpu"))
     layer.weight = torch.ones(64, 2).to(torch.float8_e4m3fn)
     layer.scale = torch.tensor([[[127, 128], [128, 126]]], dtype=torch.uint8)
     x = torch.ones(1, 64, dtype=torch.bfloat16)
@@ -68,7 +69,7 @@ def test_two_cycle_prefill_preserves_causality_across_pages() -> None:
 
 
 def test_router_uses_bias_only_for_selection() -> None:
-    moe = loop._MoE(
+    moe = loop.Glm54MoE(
         dict(n_routed_experts=4, ep_comm_name="", num_experts_per_tok=2, routed_scaling_factor=2),
         torch.device("cpu"),
         1,
@@ -137,7 +138,7 @@ def test_cp_global_expert_ownership() -> None:
             num_experts_per_tok=8,
             routed_scaling_factor=2,
         )
-        moe = loop._MoE(cfg, torch.device("cpu"), rank % 8, 8)
+        moe = loop.Glm54MoE(cfg, torch.device("cpu"), rank % 8, 8)
         assert moe.primary == (rank < 8)
         assert moe.owner_count == 8
         owned.extend(range(moe.start, moe.start + moe.local))
@@ -184,7 +185,7 @@ def test_graph_indexer_selects_only_long_rows(monkeypatch: pytest.MonkeyPatch) -
         kv_seq_lens=torch.tensor([1, 4], dtype=torch.int32),
     )
     rows = loop._graph_rows(metadata, 2, 2)
-    indexer = loop._Indexer(
+    indexer = loop.Glm54Indexer(
         dict(index_n_heads=1, index_head_dim=2, index_topk=2, hidden_size=2), torch.device("cpu"), 2
     )
     indexer.key = indexer.query = torch.nn.Identity()
@@ -255,7 +256,18 @@ def test_loop_verify_lanes_have_per_token_causal_lengths(width: int) -> None:
 
 def test_mtp_seed_extends_short_rows_without_changing_long_selections() -> None:
     short = torch.arange(2046, dtype=torch.int32).expand(2, -1)
-    result = loop._complete_topk_seed(short, 2048)
+    result = draft._complete_topk_seed(short, 2048)
     torch.testing.assert_close(result, torch.arange(2048, dtype=torch.int32).expand(2, -1))
-    assert loop._complete_topk_seed(result, 2048) is result
-    assert get_model_class("glm_loop_mtp") is loop.GlmLoopMtpForCausalLM
+    assert draft._complete_topk_seed(result, 2048) is result
+    assert get_model_class("glm_loop_mtp") is draft.Glm54MtpForCausalLM
+
+
+def test_glm54_registry_aliases_share_implementations() -> None:
+    from xllm.python.models import glm_loop
+
+    assert glm_loop.GlmLoopForCausalLM is loop.Glm54ForCausalLM
+    assert glm_loop.GlmLoopMtpForCausalLM is draft.Glm54MtpForCausalLM
+    for key in ("glm_loop", "glm_loop_text", "GlmLoopForCausalLM", "glm5_4", "Glm54ForCausalLM"):
+        assert get_model_class(key) is loop.Glm54ForCausalLM
+    for key in ("glm_loop_mtp", "GlmLoopMtpForCausalLM", "glm5_4_mtp", "Glm54MtpForCausalLM"):
+        assert get_model_class(key) is draft.Glm54MtpForCausalLM
