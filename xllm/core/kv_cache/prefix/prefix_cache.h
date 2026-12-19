@@ -94,6 +94,7 @@ class PrefixCache {
                 const std::shared_ptr<PrefixCacheProducer>& producer = {},
                 std::vector<PrefixCacheEventData> event_data = {});
 
+  Block find_published(const XXH3Key& hash);
   bool contains(
       const XXH3Key& hash,
       const std::shared_ptr<PrefixCacheProducer>& consumer = {}) const;

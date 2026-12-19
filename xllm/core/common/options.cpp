@@ -295,6 +295,7 @@ std::string Options::to_string() const {
      << ", store_backend: " << store_backend()
      << ", store_protocol: " << store_protocol()
      << ", store_rdma_devices: " << store_rdma_devices()
+     << ", max_inflight_lookups: " << max_inflight_lookups()
      << ", store_master_server_address: " << store_master_server_address()
      << ", store_metadata_server: " << store_metadata_server()
      << ", store_local_hostname: " << store_local_hostname()

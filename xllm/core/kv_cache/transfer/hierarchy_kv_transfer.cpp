@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/platform/layer_synchronizer.h"
 #include "core/platform/stream_event.h"
 #include "core/util/tensor_helper.h"
+#include "core/util/timer.h"
 
 #if defined(USE_NPU)
 #include <torch_npu/csrc/core/npu/NPUFormat.h>
@@ -194,9 +195,8 @@ void HierarchyKVTransfer::finalize_registration() {
       }
     }
     KVCacheStoreInitConfig store_config;
-    const std::string store_local_hostname = make_store_local_hostname(
+    store_config.localhost_name = make_store_local_hostname(
         options_.store_local_hostname(), options_.store_worker_id());
-    store_config.localhost_name = store_local_hostname;
     store_config.backend = options_.store_backend();
     store_config.protocol = options_.store_protocol();
     store_config.rdma_devices = options_.store_rdma_devices();
@@ -207,10 +207,16 @@ void HierarchyKVTransfer::finalize_registration() {
     store_config.tp_size = options_.tp_size();
     store_config.kv_split_size = options_.kv_split_size();
     store_config.kv_split_rank = options_.kv_split_rank();
+    store_config.kv_split_within_tp = options_.kv_split_within_tp();
+    store_config.block_size = options_.block_size();
+    store_config.linear_stride = options_.linear_stride();
+    store_config.timeout_ms = options_.prefetch_timeout();
     store_config.dp_local_rank = options_.dp_local_rank();
     store_config.kv_replica_rank = options_.kv_replica_rank();
-    LOG(INFO) << "[Mooncake][StoreEngine] initialize, endpoint="
-              << store_local_hostname << ", protocol=" << store_config.protocol
+    LOG(INFO) << "[GlobalKV][StoreEngine] initialize, backend="
+              << store_config.backend
+              << ", endpoint=" << store_config.master_server_address
+              << ", configured_protocol=" << store_config.protocol
               << ", worker_rank=" << options_.store_worker_id()
               << ", tp_rank=" << store_config.tp_rank
               << ", tp_size=" << store_config.tp_size
@@ -218,14 +224,11 @@ void HierarchyKVTransfer::finalize_registration() {
               << ", kv_split_rank=" << store_config.kv_split_rank;
     kv_cache_store_ = std::make_unique<KVCacheStore>();
     CHECK(kv_cache_store_->init(store_config, std::move(store_index)))
-        << "Failed to initialize Mooncake Store.";
-    LOG(INFO) << "[Mooncake][StoreEngine] ready, endpoint="
-              << store_local_hostname << ", protocol=" << store_config.protocol
-              << ", worker_rank=" << options_.store_worker_id()
-              << ", tp_rank=" << store_config.tp_rank
-              << ", tp_size=" << store_config.tp_size
-              << ", kv_split_size=" << store_config.kv_split_size
-              << ", kv_split_rank=" << store_config.kv_split_rank;
+        << "Failed to initialize Global KV Store.";
+    LOG(INFO) << "[GlobalKV][StoreEngine] ready, backend="
+              << store_config.backend
+              << ", endpoint=" << store_config.master_server_address
+              << ", worker_rank=" << options_.store_worker_id();
   }
   registration_finalized_ = true;
 }
@@ -456,11 +459,13 @@ uint32_t HierarchyKVTransfer::transfer_kv_blocks(
   switch (block_transfer_info.front().transfer_type) {
     case TransferType::H2G: {
       CHECK(kv_cache_store_ != nullptr);
+      Timer timer;
       const uint32_t count = kv_cache_store_->batch_put(block_transfer_info);
-      VLOG(1) << "[Mooncake][OffloadPut] worker_rank="
+      VLOG(1) << "[GlobalKV][OffloadPut] worker_rank="
               << options_.store_worker_id()
               << ", blocks=" << block_transfer_info.size()
-              << ", success=" << count;
+              << ", success=" << count << ", elapsed_us="
+              << static_cast<int64_t>(timer.elapsed_microseconds());
       return count;
     }
     case TransferType::D2H:
@@ -470,6 +475,7 @@ uint32_t HierarchyKVTransfer::transfer_kv_blocks(
         LOG(ERROR) << "Host KV load requested without Host cache.";
         return 0;
       }
+      Timer timer;
       HostKVRequest request = make_request(block_transfer_info);
       device_.set_device();
       HostKVLoadHandle handle = host_kv_transfer_->prepare_load(request);
@@ -498,10 +504,14 @@ uint32_t HierarchyKVTransfer::transfer_kv_blocks(
       }
       load_threadpool_->schedule([this,
                                   batch_id,
+                                  timer,
                                   request = std::move(request),
                                   handle = std::move(handle)] {
         const bool submitted = host_kv_transfer_->load(request, handle);
         VLOG(1) << "[HostKV][ReloadSubmit] batch_id=" << batch_id
+                << ", worker_rank=" << options_.store_worker_id()
+                << ", elapsed_us="
+                << static_cast<int64_t>(timer.elapsed_microseconds())
                 << ", target_mappings=" << request.target_mappings.size()
                 << ", draft_mappings=" << request.draft_mappings.size()
                 << ", events=" << handle.synchronizer->size()
@@ -533,6 +543,8 @@ bool HierarchyKVTransfer::wait_for_load(uint64_t batch_id) {
   CHECK(synchronizer->synchronize_all())
       << "Host KV restore completion failed for batch_id=" << batch_id
       << "; in-flight copy blocks cannot be released.";
+  VLOG(1) << "[HostKV][ReloadComplete] batch_id=" << batch_id
+          << ", worker_rank=" << options_.store_worker_id();
   return true;
 }
 
@@ -565,18 +577,27 @@ StoreKeyHits HierarchyKVTransfer::prefetch_kv_blocks(
     return folly::makeUnexpected(
         std::string("Unsupported Store prefetch transfer"));
   }
+  Timer timer;
   auto hits = kv_cache_store_->batch_get_with_status(block_transfer_info);
   if (!hits.hasValue()) {
     return hits;
   }
   const size_t hit_count =
       std::count(hits->begin(), hits->end(), static_cast<uint8_t>(1));
-  VLOG(1) << "[Mooncake][PrefetchGet] worker_rank="
+  VLOG(1) << "[GlobalKV][PrefetchGet] worker_rank="
           << options_.store_worker_id()
           << ", kv_split_size=" << options_.kv_split_size()
           << ", kv_split_rank=" << options_.kv_split_rank() << ", type="
           << static_cast<int32_t>(block_transfer_info[0].block_type)
-          << ", blocks=" << hits->size() << ", hits=" << hit_count;
+          << ", blocks=" << hits->size() << ", hits=" << hit_count
+          << ", linear="
+          << std::count_if(block_transfer_info.begin(),
+                           block_transfer_info.end(),
+                           [](const auto& block) {
+                             return block.block_type == BlockType::LINEAR;
+                           })
+          << ", elapsed_us="
+          << static_cast<int64_t>(timer.elapsed_microseconds());
   return hits;
 }
 

@@ -83,8 +83,11 @@ void DistributedWorkerManager::connect_global_kv_store(
   config.metadata_server = options.store_metadata_server();
   config.backend = options.store_backend();
   config.protocol = options.store_protocol();
-  if (config.protocol == "rdma")
+  if (config.protocol == "rdma") {
     config.rdma_devices = options.store_rdma_devices();
+  }
+  config.timeout_ms = options.prefetch_timeout();
+  config.max_inflight_lookups = options.max_inflight_lookups();
   config.master_server_address = options.store_master_server_address();
   manager.configure_store(
       {KVStoreBackend::create_metadata(config, std::move(layouts)),

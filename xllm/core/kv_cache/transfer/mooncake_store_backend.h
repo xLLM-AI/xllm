@@ -30,29 +30,24 @@ class RealClient;
 
 namespace xllm {
 
-class MooncakeStoreBackend final : public KVStoreBackend {
+class MooncakeStoreBackend final : public KVStoreBackend,
+                                   public ObjectStoreMetadata {
  public:
   MooncakeStoreBackend() = default;
   ~MooncakeStoreBackend() override;
 
   bool init(const KVStoreConnectionConfig& config,
             const std::vector<StoreBufferRange>& ranges);
-  std::vector<uint8_t> batch_put(
-      const std::vector<std::string>& keys,
-      const std::vector<StoreBuffer>& buffers) override;
+  std::vector<uint8_t> batch_put(std::span<StoreTransfer> writes) override;
   StoreKeyHits exists(const std::vector<std::string>& keys) override;
-  StoreKeyHits batch_get(const std::vector<std::string>& keys,
-                         std::vector<StoreBuffer> buffers) override;
-  folly::Expected<bool, std::string> get_components(
-      const std::string& key,
-      const StoreBuffer& buffer,
-      const std::vector<size_t>& indices) override;
+  StoreKeyHits batch_get(std::span<StoreTransfer> reads) override;
 
  private:
   friend class MooncakeStoreBackendTestPeer;
-
-  static std::optional<std::vector<StoreBufferRange>> unique_ranges(
-      const std::vector<StoreBufferRange>& ranges);
+  folly::Expected<bool, std::string> get_components(
+      const std::string& key,
+      const StoreBuffer& buffer,
+      std::span<const size_t> indices);
   static StoreKeyHits get_statuses(const std::vector<size_t>& expected,
                                    const std::vector<int>& results);
   static bool put_succeeded(int result);

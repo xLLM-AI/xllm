@@ -42,6 +42,7 @@ class ConcurrentBlockManagerImpl : public BlockManager {
   void release(std::span<Block> blocks) override;
   void free(int32_t block_id) override;
 
+  Block acquire_cached(const XXH3Key& hash) override;
   std::vector<Block> allocate_shared(
       const Slice<int32_t>& token_ids,
       const Slice<Block>& existed_shared_blocks = {},

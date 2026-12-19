@@ -398,6 +398,66 @@ TEST(TransportCodecTest, PutAddressesItsDestinationByHash) {
       0);
 }
 
+TEST(TransportCodecTest, StoreTransfersShareOneHistoryAndKeepLogicalPages) {
+  auto prefix = std::make_shared<proto::StorePrefix>();
+  prefix->add_token_ids(1234);
+  prefix->set_lookahead(true);
+  prefix->set_cache_salt("model");
+  auto* image = prefix->add_multimodal_salts();
+  image->set_offset(0);
+  image->set_cache_salt("image");
+  auto request = make_prefetch_request();
+  for (auto& block : request.transfer_infos) {
+    block.store_prefix = prefix;
+    block.store_page = block.block_type == BlockType::KV ? 255 : 15;
+  }
+  proto::PrefetchRequest wire;
+  ASSERT_TRUE(request.to_proto(&wire));
+  StoragePrefetchRequest read;
+  ASSERT_TRUE(read.from_proto(wire));
+  ASSERT_EQ(read.transfer_infos.size(), 2u);
+  auto& blocks = read.transfer_infos;
+  ASSERT_NE(blocks[0].store_prefix, nullptr);
+  EXPECT_EQ(blocks[0].store_prefix, blocks[1].store_prefix);
+  EXPECT_EQ(blocks[0].store_prefix->token_ids(0), 1234);
+  EXPECT_EQ(blocks[0].store_page, 255u);
+  EXPECT_EQ(blocks[1].store_page, 15u);
+  for (auto& block : blocks) {
+    block.transfer_type = TransferType::H2G;
+    block.dst_block_id = -1;
+  }
+  proto::BlockTransferInfos put;
+  ASSERT_TRUE(block_transfer_info_to_proto(blocks, &put));
+  std::vector<BlockTransferInfo> decoded;
+  uint64_t batch_id = 0;
+  ASSERT_TRUE(proto_to_block_transfer_info(put, decoded, &batch_id));
+  ASSERT_EQ(decoded.size(), blocks.size());
+  EXPECT_EQ(decoded[0].store_prefix, decoded[1].store_prefix);
+  EXPECT_EQ(decoded[1].store_prefix->cache_salt(), "model");
+  ASSERT_EQ(decoded[1].store_prefix->multimodal_salts_size(), 1);
+  EXPECT_EQ(decoded[1].store_prefix->multimodal_salts(0).cache_salt(), "image");
+  EXPECT_TRUE(decoded[0].store_prefix->lookahead());
+  EXPECT_EQ(decoded[1].store_page, 15u);
+  blocks[1].store_prefix = std::make_shared<proto::StorePrefix>();
+  EXPECT_FALSE(block_transfer_info_to_proto(blocks, &put));
+  put.set_transfer_type(proto::H2D);
+  EXPECT_FALSE(proto_to_block_transfer_info(put, decoded, &batch_id));
+}
+
+TEST(TransportCodecTest, PrefetchCanCarryOnlyATerminalCheckpoint) {
+  auto request = make_prefetch_request();
+  request.transfer_infos.erase(request.transfer_infos.begin());
+  request.units = {{0, 0, true, true}, {0, 1, true, true}};
+  proto::PrefetchRequest encoded;
+  ASSERT_TRUE(request.to_proto(&encoded));
+  StoragePrefetchRequest decoded;
+  ASSERT_TRUE(decoded.from_proto(encoded));
+  ASSERT_EQ(decoded.units.size(), 2u);
+  EXPECT_TRUE(decoded.units.back().gates_cached);
+  ASSERT_EQ(decoded.transfer_infos.size(), 1u);
+  EXPECT_EQ(decoded.transfer_infos.front().block_type, BlockType::LINEAR);
+}
+
 TEST(TransportCodecTest, PrefetchRoundTripAcceptsUnusedSourceBlock) {
   for (int32_t source_id : {-1, 7}) {
     StoragePrefetchRequest request = make_prefetch_request();

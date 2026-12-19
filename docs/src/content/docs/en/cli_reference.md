@@ -112,19 +112,13 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `prefetch_timeout` | `uint32` | `0` | Stops issuing new KV Cache Store prefetch batches after the timeout and waits for in-flight batches; `0` waits indefinitely. |
-| `prefetch_batch_size` | `uint32` | `2` | Copy batch size for prefetching from KV Cache Store. |
+| `prefetch_timeout` | `uint32` | `120000` | Stops issuing new KV Cache Store prefetch batches after the timeout and waits for in-flight batches; `0` waits indefinitely. |
+| `prefetch_batch_size` | `uint32` | `2` | Units per Mooncake Get batch. LMCache reads the selected prefix in one batch per Worker. |
 | `layers_wise_copy_batchs` | `uint32` | `4` | Number of batches for layer-wise H2D copy. |
 | `host_blocks_factor` | `double` | `0.0` | Host block factor, for example `host block num = host_blocks_factor * hbm block num`. |
 | `enable_fabric_host_kv` | `bool` | `false` | Use Ascend Fabric H2D/D2H for Host KV. Requires an Ascend910_9382, Ascend910_9392 or Ascend910B2, the matching `xllm-kernel` package, reserved 2 MiB HugeTLB pages for payloads and controls, ND device storage with contiguous block rows and 32-byte-aligned copy units (one history row for Conv checkpoints), and `host_blocks_factor > 1`. With Store disabled, Workers on one host in the same IPC namespace share one Host block allocator and one payload per distinct KV shard. Control slots and device mappings remain per Worker. |
 | `enable_fabric_prefill_offload` | `bool` | `true` | Write Fabric Host KV during prefill as model layers finish. Disable to copy completed blocks in bulk. |
-| `enable_kvcache_store` | `bool` | `false` | Whether to enable KV Cache Store. |
-| `store_backend` | `string` | `"mooncake"` | Global KV storage backend. Currently supports `mooncake`. |
-| `store_protocol` | `string` | `"tcp"` | KV Cache Store protocol, for example `tcp` or `rdma`. |
-| `store_rdma_devices` | `string` | `""` | Comma-separated RDMA HCAs for the embedded xLLM Store client. Empty means Mooncake auto-discovery. |
-| `store_master_server_address` | `string` | `""` | Store master address. Use `IP:Port` in standalone mode or `etcd://IP:Port;IP:Port;...` in etcd-backed HA mode. |
-| `store_metadata_server` | `string` | `""` | Address of the KV Cache Store metadata service. |
-| `store_local_hostname` | `string` | `""` | Local host name of the KV Cache Store client. |
+| `kv_store_config` | JSON | unset | Enable Global KV Store with an `endpoint` and optional `backend` (`mooncake` by default or `lmcache`). See [Store configuration](/en/features/global_kvcache/#kv_store_config). |
 | `enable_control_h2d_block_num` | `bool` | `false` | Whether to control the number of H2D copy blocks. |
 
 ## SchedulerConfig

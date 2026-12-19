@@ -48,6 +48,15 @@ bool proto_to_block_transfer_info(
     return false;
   }
 
+  std::shared_ptr<const proto::StorePrefix> prefix;
+  if (pb_block_transfer_info.has_store_prefix()) {
+    if (static_cast<TransferType>(pb_block_transfer_info.transfer_type()) !=
+        TransferType::H2G) {
+      return false;
+    }
+    prefix = std::make_shared<proto::StorePrefix>(
+        pb_block_transfer_info.store_prefix());
+  }
   std::vector<BlockTransferInfo> decoded_infos;
   decoded_infos.reserve(pb_block_transfer_info.transfer_infos_size());
 
@@ -67,6 +76,8 @@ bool proto_to_block_transfer_info(
         reinterpret_cast<const uint8_t*>(pb_info.hash_key().data()),
         static_cast<TransferType>(pb_block_transfer_info.transfer_type()),
         static_cast<BlockType>(pb_info.block_type()));
+    decoded_infos.back().store_prefix = prefix;
+    decoded_infos.back().store_page = pb_info.store_page();
   }
 
   *batch_id = pb_block_transfer_info.batch_id();
@@ -82,6 +93,13 @@ bool block_transfer_info_to_proto(
   }
   const TransferType transfer_type = block_transfer_info[0].transfer_type;
   proto::BlockTransferInfos encoded_info;
+  const auto& prefix = block_transfer_info.front().store_prefix;
+  if (prefix) {
+    if (transfer_type != TransferType::H2G) {
+      return false;
+    }
+    *encoded_info.mutable_store_prefix() = *prefix;
+  }
   encoded_info.mutable_transfer_infos()->Reserve(block_transfer_info.size());
   for (const BlockTransferInfo& info : block_transfer_info) {
     if (transfer_type != info.transfer_type) {
@@ -93,7 +111,7 @@ bool block_transfer_info_to_proto(
     }
 
     if (!valid_transfer_type(static_cast<int32_t>(info.transfer_type)) ||
-        !valid_block_id(info.src_block_id) ||
+        info.store_prefix != prefix || !valid_block_id(info.src_block_id) ||
         !valid_destination(info.transfer_type, info.dst_block_id) ||
         !valid_block_type(static_cast<int32_t>(info.block_type))) {
       return false;
@@ -101,6 +119,7 @@ bool block_transfer_info_to_proto(
     proto::BlockTransferInfo* pb_cache = encoded_info.add_transfer_infos();
     pb_cache->set_src_block_id(info.src_block_id);
     pb_cache->set_dst_block_id(info.dst_block_id);
+    pb_cache->set_store_page(info.store_page);
     pb_cache->set_hash_key(info.hash_key, XXH3_128BITS_HASH_VALUE_LEN);
     pb_cache->set_block_type(
         static_cast<proto::BlockType>(static_cast<int8_t>(info.block_type)));
@@ -131,14 +150,20 @@ bool StoragePrefetchRequest::to_proto(
   }
 
   proto::PrefetchRequest encoded_request;
+  const auto& prefix = transfer_infos.front().store_prefix;
+  if (prefix) {
+    *encoded_request.mutable_store_prefix() = *prefix;
+  }
   encoded_request.mutable_units()->Reserve(units.size());
   size_t begin = 0;
   for (const PrefetchUnit& unit : units) {
     proto::PrefetchUnit* proto_unit = encoded_request.add_units();
     proto_unit->set_has_non_gated(unit.has_non_gated);
+    proto_unit->set_gates_cached(unit.gates_cached);
     for (size_t offset = begin; offset < unit.end; ++offset) {
       const BlockTransferInfo& info = transfer_infos[offset];
       if (!valid_transfer_type(static_cast<int32_t>(info.transfer_type)) ||
+          info.store_prefix != prefix ||
           !valid_prefetch_source_id(info.src_block_id) ||
           !valid_block_id(info.dst_block_id) ||
           !valid_block_type(static_cast<int32_t>(info.block_type))) {
@@ -149,6 +174,7 @@ bool StoragePrefetchRequest::to_proto(
                              : proto_unit->add_non_gated_blocks();
       proto_info->set_src_block_id(info.src_block_id);
       proto_info->set_dst_block_id(info.dst_block_id);
+      proto_info->set_store_page(info.store_page);
       proto_info->set_hash_key(info.hash_key, XXH3_128BITS_HASH_VALUE_LEN);
       proto_info->set_block_type(
           static_cast<proto::BlockType>(static_cast<int8_t>(info.block_type)));
@@ -162,22 +188,29 @@ bool StoragePrefetchRequest::to_proto(
 bool StoragePrefetchRequest::from_proto(
     const proto::PrefetchRequest& proto_request) {
   StoragePrefetchRequest decoded_request;
-  auto append_transfer =
-      [&decoded_request](const proto::BlockTransferInfo& proto_info) {
-        if (!valid_prefetch_source_id(proto_info.src_block_id()) ||
-            !valid_block_id(proto_info.dst_block_id()) ||
-            proto_info.hash_key().size() != XXH3_128BITS_HASH_VALUE_LEN ||
-            !valid_block_type(proto_info.block_type())) {
-          return false;
-        }
-        decoded_request.transfer_infos.emplace_back(
-            proto_info.src_block_id(),
-            proto_info.dst_block_id(),
-            reinterpret_cast<const uint8_t*>(proto_info.hash_key().data()),
-            TransferType::G2H,
-            static_cast<BlockType>(proto_info.block_type()));
-        return true;
-      };
+  std::shared_ptr<const proto::StorePrefix> prefix;
+  if (proto_request.has_store_prefix()) {
+    prefix = std::make_shared<proto::StorePrefix>(proto_request.store_prefix());
+  }
+  auto append_transfer = [&decoded_request,
+                          &prefix](const proto::BlockTransferInfo& proto_info) {
+    if (!valid_prefetch_source_id(proto_info.src_block_id()) ||
+        !valid_block_id(proto_info.dst_block_id()) ||
+        proto_info.hash_key().size() != XXH3_128BITS_HASH_VALUE_LEN ||
+        !valid_block_type(proto_info.block_type())) {
+      return false;
+    }
+    decoded_request.transfer_infos.emplace_back(
+        proto_info.src_block_id(),
+        proto_info.dst_block_id(),
+        reinterpret_cast<const uint8_t*>(proto_info.hash_key().data()),
+        TransferType::G2H,
+        static_cast<BlockType>(proto_info.block_type()));
+    auto& block = decoded_request.transfer_infos.back();
+    block.store_prefix = prefix;
+    block.store_page = proto_info.store_page();
+    return true;
+  };
   size_t transfer_count = 0;
   for (const proto::PrefetchUnit& proto_unit : proto_request.units()) {
     transfer_count += static_cast<size_t>(proto_unit.gated_blocks_size()) +
@@ -188,6 +221,7 @@ bool StoragePrefetchRequest::from_proto(
   for (const proto::PrefetchUnit& proto_unit : proto_request.units()) {
     PrefetchUnit unit;
     unit.has_non_gated = proto_unit.has_non_gated();
+    unit.gates_cached = proto_unit.gates_cached();
     for (const proto::BlockTransferInfo& proto_info :
          proto_unit.gated_blocks()) {
       if (!append_transfer(proto_info)) {

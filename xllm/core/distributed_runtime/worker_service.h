@@ -214,7 +214,14 @@ class WorkerService : public proto::DistributeWorker {
   ThreadPool copy_threadpool_{/*num_threads=*/5,
                               /*cpu_binding=*/false,
                               /*pool_name=*/"WorkerService.copy"};
-  ThreadPool store_threadpool_{/*num_threads=*/5,
+
+  // A Put waits for the backend and the data transfer. Run independent
+  // snapshots concurrently without taking threads from foreground Gets.
+  static constexpr size_t kStoreThreadsPerDirection = 5;
+  ThreadPool writeback_threadpool_{kStoreThreadsPerDirection,
+                                   /*cpu_binding=*/false,
+                                   /*pool_name=*/"WorkerService.writeback"};
+  ThreadPool store_threadpool_{kStoreThreadsPerDirection,
                                /*cpu_binding=*/false,
                                /*pool_name=*/"WorkerService.store"};
 };
