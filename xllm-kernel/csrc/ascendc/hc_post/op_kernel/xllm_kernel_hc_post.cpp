@@ -56,6 +56,12 @@ extern "C" __global__ __aicore__ void xllm_kernel_hc_post(GM_ADDR x,
 #else
   GET_TILING_DATA_WITH_STRUCT(HcPostTilingData, tilingData, tiling);
   const HcPostTilingData* __restrict hcPostTilingData = &tilingData;
+  if (tilingData.hcParam == 4) {
+    HcPostKernelDSplit<DTYPE_X, DTYPE_POST, 4> op;
+    op.Init(x, residual, post, comb, y, workspace, hcPostTilingData, &pipe);
+    op.Process();
+    return;
+  }
   HcPostKernelDSplit<DTYPE_X, DTYPE_POST> op;
   op.Init(x, residual, post, comb, y, workspace, hcPostTilingData, &pipe);
   op.Process();
