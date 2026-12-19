@@ -105,6 +105,25 @@ def test_a5_mxfp8_matmul_and_tp_norm() -> None:
     torch.testing.assert_close(norm, torch.nn.functional.rms_norm(expected.float(), (6144,), eps=1e-6).bfloat16())
 
 
+@pytest.mark.skipif(current_platform.get_ascend_soc_generation() != "a5", reason="requires A5")
+def test_tp_norm_prefill_matches_16_token_batches() -> None:
+    from xllm.python.kernels_npu.triton.rms_norm import tp_add_rms_norm
+
+    # Large prefill batches used to change the FP32 sum and flip BF16 rounding.
+    generator = torch.Generator().manual_seed(3163)
+    residual = torch.randn(513, 6144, generator=generator).bfloat16().npu()
+    gamma = torch.randn(6144, generator=generator).bfloat16().npu()
+    partials = torch.zeros(8, 513, 6144, dtype=residual.dtype, device=residual.device)
+    actual, updated = tp_add_rms_norm(partials.flatten(0, 1), residual, gamma, 1e-5)
+    torch.testing.assert_close(updated, residual, atol=0, rtol=0)
+    for start in range(0, 512, 16):
+        batch = slice(start, start + 16)
+        expected, _ = tp_add_rms_norm(partials[:, batch].flatten(0, 1), residual[batch], gamma, 1e-5)
+        torch.testing.assert_close(actual[batch], expected, atol=0, rtol=0)
+    tail = torch.nn.functional.rms_norm(residual[-1].float(), (6144,), gamma.float(), 1e-5)
+    torch.testing.assert_close(actual[-1], tail.bfloat16())
+
+
 @pytest.mark.parametrize("rank", [0, 1])
 def test_cp_segments_follow_packed_queries_and_absolute_prefixes(rank: int) -> None:
     from xllm.python.model_executor.cp_utils import build_cp_context

@@ -129,11 +129,16 @@ def tp_add_rms_norm(
         return torch.empty_like(residual), torch.empty_like(residual)
     total = partials.reshape(-1, rows, width).sum(dim=0, dtype=torch.float32)
     updated = residual + total.to(residual.dtype)
-    # Match the 8192-wide reduction for GLM-5.4. The order affects BF16 rounding.
-    padded_width = max(64, 1 << (width - 1).bit_length())
     values = updated.float()
-    padded = torch.nn.functional.pad(values, (0, padded_width - width))
-    squares = (padded * padded).view(rows, -1, 64).sum(1)
+    if width == 6144 and rows >= 16:
+        # Reproduce the 16-row A5 reduction in one batch. Each group
+        # covers 18 vectors of 64 floats. Six groups cover 6144 columns.
+        padded = torch.nn.functional.pad(values.square(), (0, 768))
+        squares = padded.view(rows, 6, 18, 64).sum(2).sum(1)
+    else:
+        padded_width = max(64, 1 << (width - 1).bit_length())
+        padded = torch.nn.functional.pad(values, (0, padded_width - width))
+        squares = (padded * padded).view(rows, -1, 64).sum(1)
     square_sum = squares.sum(-1, keepdim=True)
     inv = torch.rsqrt(square_sum * (1.0 / width) + eps)
     return (values * inv * weight.float()).to(updated.dtype), updated
