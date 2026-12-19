@@ -87,6 +87,9 @@ class KVCacheState {
   std::vector<Block>* mutable_blocks(BlockType type);
   // Number of blocks held under `type`.
   size_t num_blocks(BlockType type) const;
+  size_t num_composite_blocks(std::optional<BlockType> excluded_type) const;
+  void append_pinned_blocks(std::vector<Block>& pinned,
+                            std::optional<BlockType> excluded_type) const;
   // True if the sequence holds any cache-bearing blocks (KV / SWA / C4 / C128).
   // Excludes EMBEDDING, which is a per-sequence resource, not token cache. Used
   // to decide whether an allocation that started from an empty sequence should

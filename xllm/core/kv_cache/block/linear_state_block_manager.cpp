@@ -41,8 +41,9 @@ RecurrentStateGrowthPlan LinearStateBlockManager::plan_state_growth(
   CHECK(blocks.empty() || blocks.back().is_valid());
   RecurrentLiveSlot live_slot = RecurrentLiveSlot::ABSENT;
   if (!blocks.empty()) {
-    live_slot = blocks.back().is_shared() ? RecurrentLiveSlot::SHARED
-                                          : RecurrentLiveSlot::PRIVATE;
+    live_slot = blocks.back().unpinned_ref_count() > 1
+                    ? RecurrentLiveSlot::SHARED
+                    : RecurrentLiveSlot::PRIVATE;
   }
   return RecurrentStateGrowthPlan(
       block_size(),

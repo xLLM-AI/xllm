@@ -504,6 +504,36 @@ std::vector<Block>* KVCacheState::mutable_blocks(BlockType type) {
 size_t KVCacheState::num_blocks(BlockType type) const {
   return num_blocks(partition_id(type));
 }
+size_t KVCacheState::num_composite_blocks(
+    std::optional<BlockType> excluded_type) const {
+  const CachePartitionId* excluded_partition =
+      excluded_type ? &partition_id(*excluded_type) : nullptr;
+  size_t count = 0;
+  for (const auto& [id, blocks] : composite_blocks_) {
+    if (excluded_partition == nullptr || id != *excluded_partition) {
+      count += blocks.size();
+    }
+  }
+  return count;
+}
+
+void KVCacheState::append_pinned_blocks(
+    std::vector<Block>& pinned,
+    std::optional<BlockType> excluded_type) const {
+  const CachePartitionId* excluded_partition =
+      excluded_type ? &partition_id(*excluded_type) : nullptr;
+  for (const auto& [id, blocks] : composite_blocks_) {
+    if (excluded_partition != nullptr && id == *excluded_partition) {
+      continue;
+    }
+    for (const auto& block : blocks) {
+      if (block.is_valid()) {
+        pinned.emplace_back(block, /*pin_block=*/true);
+      }
+    }
+  }
+}
+
 void KVCacheState::add_blocks(BlockType type,
                               const std::vector<Block>& blocks) {
   add_blocks(writable_partition_id(type), blocks);
