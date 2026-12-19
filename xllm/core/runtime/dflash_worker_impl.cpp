@@ -331,6 +331,12 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
 std::optional<ForwardOutput> DFlashWorkerImpl::step_decode(
     const ForwardInput& raw_input) {
   validate_decode_input(raw_input);
+  c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+  return run_draft_and_verify(prepare_decode_input(raw_input));
+}
+
+ForwardInput DFlashWorkerImpl::prepare_decode_input(
+    const ForwardInput& raw_input) const {
   const auto& params = raw_input.input_params;
   const auto last_states = embedding_cache_->read_decode_states(
       params.embedding.embedding_ids, params.embedding.request_ids);
@@ -340,7 +346,6 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_decode(
       impl_->get_causal_lm()->is_hybrid_linear_attention()) {
     correct_target_decode_positions(input);
   }
-  c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
   if (input.sampling_params.min_token_positions().defined()) {
     const torch::Tensor logical_positions = draft_positions_host(input).to(
         input.sampling_params.min_token_positions().options(),
@@ -348,7 +353,7 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_decode(
     input.sampling_params.min_tokens_remaining() =
         input.sampling_params.min_token_positions() - logical_positions;
   }
-  return run_draft_and_verify(input);
+  return input;
 }
 
 std::optional<ForwardOutput> DFlashWorkerImpl::run_draft_and_verify(
