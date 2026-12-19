@@ -91,6 +91,10 @@ class MtpArgs final {
   PROPERTY(int32_t, num_nextn_predict_layers) = 0;
   PROPERTY(int64_t, mtp_start_layer_idx) = -1;
   PROPERTY(std::string, mtp_mlp_type) = "moe";
+  PROPERTY(bool, force_torch_first_draft) = false;
+  PROPERTY(bool, request_level_draft_kv_lengths) = false;
+  // Empty disables paired draft inputs for Python graph execution.
+  PROPERTY(std::string, combined_draft_target_type) = "";
 };
 
 // Attention head geometry, excluding backend-specific cache storage padding.
@@ -759,6 +763,9 @@ struct ModelArgs {
   FORWARD_PROPERTY(int32_t, num_nextn_predict_layers, mtp_args);
   FORWARD_PROPERTY(int64_t, mtp_start_layer_idx, mtp_args);
   FORWARD_PROPERTY(std::string, mtp_mlp_type, mtp_args);
+  FORWARD_PROPERTY(bool, force_torch_first_draft, mtp_args);
+  FORWARD_PROPERTY(bool, request_level_draft_kv_lengths, mtp_args);
+  FORWARD_PROPERTY(std::string, combined_draft_target_type, mtp_args);
 
   PROPERTY(IndexerArgs, indexer_args);
 

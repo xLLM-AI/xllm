@@ -44,6 +44,9 @@ REGISTER_MODEL_ARGS(glm_loop, [&] {
   SET_ARG(layer_types,
           std::vector<std::string>(args->n_layers(), "full_attention"));
   SET_ARG(num_nextn_predict_layers, 0);
+  SET_ARG(request_level_draft_kv_lengths, true);
+  // Fused preparation can produce invalid lengths before indexer replay.
+  SET_ARG(force_torch_first_draft, true);
 });
 
 REGISTER_MODEL_ARGS(glm_loop_mtp, [&] {
@@ -53,6 +56,7 @@ REGISTER_MODEL_ARGS(glm_loop_mtp, [&] {
   // The exported draft config disables generic DSA sharing. Loop keeps the
   // first draft's selection across iterations, including short contexts.
   SET_ARG(index_share_for_mtp_iteration, true);
+  SET_ARG(combined_draft_target_type, "glm_loop");
 });
 
 REGISTER_MODEL_BACKEND(glm_loop, "llm");

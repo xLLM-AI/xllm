@@ -217,15 +217,17 @@ bool MTPWorkerImpl::init_model(const std::string& model_weights_path,
     const bool qwen3_5_torch_draft =
         is_qwen3_5_mtp_model_type(draft_model_type) &&
         options_.npu_kernel_backend() == "TORCH";
-    const bool loop_torch_draft =
-        draft_model_type == "glm_loop_mtp" &&
-        context_.get_model_args().model_type() == "glm_loop" &&
+    const auto& paired_target =
+        draft_impl_->context_.get_model_args().combined_draft_target_type();
+    const bool python_graph_draft =
+        !paired_target.empty() &&
+        context_.get_model_args().model_type() == paired_target &&
         ModelConfig::is_python_model_impl(context_.get_model_impl()) &&
         ModelConfig::is_python_model_impl(
             draft_impl_->context_.get_model_impl()) &&
         options_.npu_kernel_backend() == "TORCH" && options_.enable_graph();
     supports_combined_first_draft_ =
-        (qwen3_5_torch_draft || loop_torch_draft) &&
+        (qwen3_5_torch_draft || python_graph_draft) &&
         enable_schedule_overlap() && device_.unwrap().is_privateuseone() &&
         parallel_args_.dp_size() == 1;
     use_verified_draft_prefix_ =
@@ -1376,11 +1378,10 @@ void MTPWorkerImpl::prepare_draft_from_pending_target(
       << "failed to wait speculative metadata ready event";
   draft_input.runtime.metadata_ready_event.reset();
 
-  const bool is_glm_loop = context_.get_model_args().model_type() == "glm_loop";
+  const auto& target_args = context_.get_model_args();
   const auto set_combined_draft = [&](DecodeDeviceTensors tensors) {
-    // Both producers emit repair/current lengths. Loop's Python graph runner
-    // takes one final length per request and expands causal lanes on device.
-    if (is_glm_loop) {
+    // Request-level runners expand the final length into causal lanes.
+    if (target_args.request_level_draft_kv_lengths()) {
       tensors.kv_seq_lens_ =
           tensors.kv_seq_lens_.view({batch_size, 2}).select(1, 1).contiguous();
     }
@@ -1388,9 +1389,7 @@ void MTPWorkerImpl::prepare_draft_from_pending_target(
   };
 
 #if defined(USE_NPU)
-  // Use the Torch path below for Loop. Fused first-draft preparation has
-  // produced invalid KV lengths before LightningIndexer graph replay.
-  if (use_block_tables && !is_glm_loop) {
+  if (use_block_tables && !target_args.force_torch_first_draft()) {
     auto output = kernel::npu::try_mtp_prepare_next_draft(
         verifier.tokens_,
         verifier.hidden_,
