@@ -460,7 +460,6 @@ def test_mla_uses_each_steps_query_layout_without_prefill_flags(width: int, prep
         backend.prepare(metadata, graph_mode=prepared)
         assert backend._mla_actual_seq_q.tolist() == [query_width, 2 * query_width]
         assert backend._mla_actual_seq_q_host == [query_width, 2 * query_width]
-        assert backend._mla_max_seqlen_q == query_width
     if prepared:
         metadata.is_chunked_prefill = True
         metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)

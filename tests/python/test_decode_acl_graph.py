@@ -110,6 +110,20 @@ def _capacity_metadata(rows: int, kv_length: int = 1, query_width: int = 1, page
     return metadata
 
 
+@pytest.mark.parametrize("dp_size", [1, 2])
+def test_ragged_decode_graph_admission(dp_size: int) -> None:
+    runner = _runner(dp_size=dp_size)
+    metadata = _capacity_metadata(3)
+    metadata.q_cu_seq_lens_host_values = [0, 1, 3]
+    metadata.q_cu_seq_lens = torch.tensor([0, 1, 3], dtype=torch.int32)
+    input_ids = torch.arange(3)
+    if dp_size > 1:
+        with pytest.raises(RuntimeError, match="requires uniform request widths"):
+            runner.prepare_execution(input_ids, metadata)
+    else:
+        assert runner.prepare_execution(input_ids, metadata) is None
+
+
 def test_fixed_dp_verify_reuses_capture_when_a_rank_becomes_empty() -> None:
     runner = _runner(max_batch=32, dp_size=2, num_speculative_tokens=5, fixed_dp_graph_layout=True)
     runner.attention_backend.uses_full_kv_graph_tables = True
@@ -416,7 +430,6 @@ def _non_causal_metadata(block_table: torch.Tensor, query_width: int = 2) -> Sim
     return SimpleNamespace(
         is_prefill=False,
         is_chunked_prefill=False,
-        max_query_len=query_width,
         is_causal=False,
         q_cu_seq_lens=torch.tensor([0, *query_ends], dtype=torch.int32),
         q_cu_seq_lens_host_values=[0, *query_ends],
@@ -1008,7 +1021,7 @@ def test_non_causal_execute_uses_shared_replay_and_preserves_output_ownership() 
     graph_key = _request_key(runner, input_ids, metadata)
     entry = SimpleNamespace(
         execution_state=SimpleNamespace(serial_buffers=None),
-        static_metadata=SimpleNamespace(max_query_len=2),
+        static_metadata=SimpleNamespace(),
         graph_tasks=[],
         graph=Mock(),
         static_output=torch.arange(8, dtype=torch.float32).view(4, 2),
@@ -1881,7 +1894,7 @@ def test_request_admission_reads_only_host_query_values(width: int) -> None:
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("q_cu_seq_lens_host_values", [1, 4]), ("kv_seq_lens_host_values", None)],
+    [("q_cu_seq_lens_host_values", [0, 4]), ("kv_seq_lens_host_values", None)],
 )
 def test_request_admission_rejects_invalid_host_lengths(field: str, value: list[int] | None) -> None:
     runner = _non_causal_runner(max_sequences=2)

@@ -22,7 +22,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from xllm.python.attention.backend import LayerCache, execution_q_cu_seq_lens
+from xllm.python.attention.backend import LayerCache
 from xllm.python.model_executor.executor import ModelExecutor
 from xllm.python.model_executor.forward_context import AclGraphExecutionState, get_forward_context
 from xllm.python.model_executor.runners.acl_graph import AclGraphEntry, AclGraphRunner
@@ -533,14 +533,14 @@ def test_uniform_decode_replays_with_request_aligned_kv_pages(runner: DecodeAclG
 
 @pytest.mark.parametrize("dp_rank", [0, 1])
 @pytest.mark.parametrize("query_width", [1, 2, 3, 5])
-def test_executor_reuses_non_causal_graph_with_fresh_preparation_and_rejects_changed_layout(
+def test_executor_reuses_non_causal_graph_and_falls_back_on_changed_layout(
     runner: DecodeAclGraphRunner, executor: ModelExecutor, dp_rank: int, query_width: int
 ) -> None:
     backend = SimpleNamespace(
         page_size=4,
         is_mla=False,
         prepare_metadata=lambda metadata, **_kwargs: SimpleNamespace(
-            actual_seq_q=list(execution_q_cu_seq_lens(metadata)[1:]), query_ends=None
+            actual_seq_q=list(metadata.graph_q_cu_seq_lens_host_values[1:]), query_ends=None
         ),
     )
     block_runner = DecodeAclGraphRunner(
@@ -600,12 +600,13 @@ def test_executor_reuses_non_causal_graph_with_fresh_preparation_and_rejects_cha
             metadata.kv_seq_lens_host_values[:] = metadata.kv_seq_lens.tolist()
 
         metadata.q_cu_seq_lens_host_values[-1] += 1
-        assert executor.execute(tokens, tokens, metadata) is executor.eager_runner.execute.return_value
+        output = executor.execute(tokens, tokens, metadata)
+        executor.eager_runner.execute.assert_called_once()
+        assert output is executor.eager_runner.execute.return_value
         assert prepare.call_count == 3
 
     block_runner._capture.assert_called_once()
     assert entry.graph.replay.call_count == 2
-    executor.eager_runner.execute.assert_called_once()
 
 
 @pytest.mark.parametrize("failure_stage", ["_fill_entry", "_prepare_attention", "_capture"])

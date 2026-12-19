@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
 import flashinfer
@@ -23,15 +24,10 @@ import torch
 from flashinfer.decode import fast_decode_plan
 
 from xllm.python import kernels
-from xllm.python.attention.backend import (
-    AttentionBackend,
-    AttentionMetadata,
-    LayerCache,
-    execution_q_cu_seq_lens,
-    max_query_len,
-)
+from xllm.python.attention.backend import AttentionBackend
 
 if TYPE_CHECKING:
+    from xllm.python.attention.backend import AttentionMetadata, LayerCache
     from xllm.python.layers.attention import Attention
 
 _WORKSPACE_SIZE = 128 * 1024 * 1024
@@ -135,7 +131,7 @@ class FlashInferBackend(AttentionBackend):
                 backend=self._paged_query_backend,
             )
             host_query_indptr = torch.tensor(
-                execution_q_cu_seq_lens(metadata),
+                metadata.q_cu_seq_lens_host_values,
                 dtype=query_indptr.dtype,
                 device="cpu",
                 pin_memory=True,
@@ -169,7 +165,9 @@ class FlashInferBackend(AttentionBackend):
                 q_data_type=self.dtype,
             )
             return
-        if metadata.is_chunked_prefill or max_query_len(execution_q_cu_seq_lens(metadata)) > 1:
+        if metadata.is_chunked_prefill or any(
+            end - start > 1 for start, end in pairwise(metadata.q_cu_seq_lens_host_values)
+        ):
             wrapper, query_indptr, kv_indptr, last_page = self._paged_query_plan_inputs(metadata, graph_mode)
             wrapper.plan(
                 query_indptr,

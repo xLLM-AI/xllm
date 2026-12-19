@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from xllm.python.attention.backend import execution_q_cu_seq_lens, max_query_len, uniform_q_len
 from xllm.python.attention.dense_dcp_metadata import DenseDcpMetadata
 from xllm.python.attention.kv_shard_layout import KVShardLayout
 
@@ -69,9 +68,14 @@ class DenseDcpMetadataBuilder:
         if metadata.is_prefill or metadata.is_chunked_prefill:
             raise NotImplementedError("Dense DCP graph metadata supports only decode")
         q_cu_seq_lens, _, _, _ = self._attention_inputs(input_batch, metadata)
-        query_width = uniform_q_len(q_cu_seq_lens)
+        query_width = q_cu_seq_lens[1] if len(q_cu_seq_lens) > 1 else 0
         capacity = input_batch.num_tokens_after_padding
-        if not query_width or capacity % query_width or q_cu_seq_lens[-1] != input_batch.num_tokens:
+        if (
+            query_width <= 0
+            or capacity % query_width
+            or q_cu_seq_lens[-1] != input_batch.num_tokens
+            or any(offset != i * query_width for i, offset in enumerate(q_cu_seq_lens))
+        ):
             raise ValueError("Dense DCP graph requires complete uniform query groups")
         source = self._local_slots(input_batch, metadata)
         q_cu_seq_lens = list(range(0, capacity + 1, query_width))
@@ -104,7 +108,9 @@ class DenseDcpMetadataBuilder:
         source = self._local_slots(input_batch, metadata)
         if target.dtype != source.dtype or target.device != source.device:
             raise RuntimeError("Dense DCP local slot dtype or device changed after graph allocation")
-        _, local_lengths, empty_rows, has_context = self._attention_inputs(input_batch, metadata)
+        offsets, local_lengths, empty_rows, has_context = self._attention_inputs(input_batch, metadata)
+        if offsets[-1] != input_batch.num_tokens or offsets != persistent_metadata.q_cu_seq_lens[: len(offsets)]:
+            raise ValueError("Dense DCP query groups must match the captured layout")
         target[: input_batch.num_tokens].copy_(source)
         target[input_batch.num_tokens :].fill_(-1)
         padding = target.numel() - input_batch.num_tokens
@@ -130,8 +136,15 @@ class DenseDcpMetadataBuilder:
             if is_prefill:
                 q_cu_seq_lens = [0, num_tokens]
             else:
-                query_width = max_query_len(execution_q_cu_seq_lens(metadata))
-                if query_width <= 0 or num_tokens % query_width:
+                offsets = (
+                    getattr(metadata, "graph_q_cu_seq_lens_host_values", None) or metadata.q_cu_seq_lens_host_values
+                )
+                query_width = offsets[1] if len(offsets) > 1 else 1
+                if (
+                    query_width <= 0
+                    or num_tokens % query_width
+                    or any(offset != i * query_width for i, offset in enumerate(offsets))
+                ):
                     raise ValueError("Dense DCP dummy tokens must cover complete query groups")
                 q_cu_seq_lens = list(range(0, num_tokens + 1, query_width))
             global_lengths = [0] * (len(q_cu_seq_lens) - 1)
@@ -145,7 +158,7 @@ class DenseDcpMetadataBuilder:
                 if any(kv != end - start for kv, (start, end) in zip(global_lengths, pairwise(q_cu_seq_lens))):
                     raise RuntimeError("Dense DCP prefill with cached context requires chunked-prefill metadata")
                 return q_cu_seq_lens, [], [False] * input_batch.num_tokens, False
-            if metadata.is_chunked_prefill or max_query_len(q_cu_seq_lens) > 1:
+            if metadata.is_chunked_prefill or any(end - start > 1 for start, end in pairwise(q_cu_seq_lens)):
                 global_lengths = [
                     kv - (end - start) for kv, (start, end) in zip(global_lengths, pairwise(q_cu_seq_lens), strict=True)
                 ]
