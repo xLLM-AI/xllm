@@ -48,7 +48,6 @@ limitations under the License.
 #include "core/platform/platform.h"
 #include "core/runtime/forward_params.h"
 #include "core/util/tensor_helper.h"
-#include "models/model_registry.h"
 #include "runtime/llm_worker_impl.h"
 #include "runtime/worker_memory_resources.h"
 #include "util/hash_util.h"
@@ -115,58 +114,19 @@ int64_t get_dp_local_tp_size(const ParallelArgs& parallel_args) {
   return std::max<int64_t>(parallel_args.world_size() / dp_size / cp_size, 1);
 }
 
-KVCacheEstimateOptions make_kv_cache_estimate_options(
-    const ModelContext& context,
-    const runtime::Options& options,
-    int64_t cache_size_in_bytes) {
-  const ModelArgs& model_args = context.get_model_args();
-  const int64_t dp_local_tp_size =
-      get_dp_local_tp_size(context.get_parallel_args());
-  const int64_t n_heads = model_args.n_heads();
-  const int64_t n_kv_heads = model_args.n_kv_heads().value_or(n_heads);
-
-  KVCacheEstimateOptions estimate_options;
-  estimate_options.cache_namespace = options.cache_namespace();
+KVCacheEstimateOptions create_kv_cache_estimate_options(
+    const WorkerImpl& worker) {
+  const auto& context = worker.context_;
+  const auto& parallel_args = context.get_parallel_args();
+  auto estimate_options = ::xllm::create_kv_cache_estimate_options(
+      context.get_model_args(), worker.options());
   estimate_options.dtype = context.get_tensor_options().dtype().toScalarType();
-  estimate_options.kv_cache_dtype = options.kv_cache_dtype();
-  estimate_options.indexer_cache_dtype = options.indexer_cache_dtype();
-  estimate_options.use_npu_nz_layout = use_npu_nz_kv_cache_layout(
-      model_args.model_type(), options.enable_prefix_cache());
-  estimate_options.cache_size_in_bytes = cache_size_in_bytes;
-  estimate_options.block_size = options.block_size();
-  estimate_options.kv_split_size =
-      context.get_parallel_args().kv_split_size_effective();
-  estimate_options.world_size = dp_local_tp_size;
-  estimate_options.n_local_kv_heads =
-      std::max<int64_t>(n_kv_heads / dp_local_tp_size, 1);
-  if (has_linear_attention_layers(model_args)) {
-    estimate_options.n_local_linear_k_heads = std::max<int64_t>(
-        model_args.linear_num_key_heads() / dp_local_tp_size, 1);
-    estimate_options.n_local_linear_v_heads = std::max<int64_t>(
-        model_args.linear_num_value_heads() / dp_local_tp_size, 1);
-  }
-  estimate_options.max_seqs_per_batch =
-      static_cast<int64_t>(options.max_seqs_per_batch());
-  estimate_options.num_speculative_tokens = options.num_speculative_tokens();
-  estimate_options.max_tokens_per_batch =
-      static_cast<int64_t>(options.max_tokens_per_batch());
-  estimate_options.max_tokens_per_chunk_for_prefill =
-      static_cast<int64_t>(options.max_tokens_per_chunk_for_prefill());
-  estimate_options.max_linear_state_cache_slots =
-      options.max_linear_state_cache_slots();
-  estimate_options.linear_state_cache_block_limit =
-      get_npu_linear_state_cache_block_limit(model_args.model_type());
-  estimate_options.enable_chunked_prefill = options.enable_chunked_prefill();
-  estimate_options.enable_schedule_overlap = options.enable_schedule_overlap();
+  estimate_options.kv_split_size = parallel_args.kv_split_size_effective();
+  estimate_options.world_size = get_dp_local_tp_size(parallel_args);
   const KVCacheConfig& kv_cache_config = KVCacheConfig::get_instance();
   estimate_options.enable_prefix_cache =
       kv_cache_config.enable_prefix_cache() &&
       !kv_cache_config.enable_vmm_kvcache();
-  estimate_options.enable_disagg_pd = options.enable_disagg_pd();
-  estimate_options.instance_role = options.instance_role();
-  estimate_options.dp_size = options.dp_size();
-  estimate_options.enable_dp_fair_token_budget =
-      options.enable_dp_fair_token_budget();
   return estimate_options;
 }
 
@@ -306,12 +266,10 @@ DraftModelSpecWorkerImpl::estimate_kv_cache_capacity() {
   }
 
   const ModelArgs& draft_model_args = draft_impl_->context_.get_model_args();
-  KVCacheEstimateOptions target_estimate_options =
-      make_kv_cache_estimate_options(
-          impl_->context_, impl_->options(), cache_size_in_bytes);
-  const KVCacheEstimateOptions draft_estimate_options =
-      make_kv_cache_estimate_options(
-          draft_impl_->context_, draft_impl_->options(), cache_size_in_bytes);
+  auto target_estimate_options = create_kv_cache_estimate_options(*impl_);
+  const auto draft_estimate_options =
+      create_kv_cache_estimate_options(*draft_impl_);
+  target_estimate_options.cache_size_in_bytes = cache_size_in_bytes;
   target_estimate_options.draft_model_args = &draft_model_args;
   target_estimate_options.draft_options = &draft_estimate_options;
 

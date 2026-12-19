@@ -29,8 +29,8 @@ limitations under the License.
 
 namespace xllm {
 
-std::unique_ptr<Master> create_master(const std::string& backend,
-                                      const Options& options) {
+std::unique_ptr<Master> create_master(const Options& options) {
+  const std::string& backend = options.backend();
   if (backend == "llm") {
     return std::make_unique<LLMMaster>(options);
   }
@@ -57,12 +57,8 @@ std::unique_ptr<Master> fork_generation_master(const Master& master,
   static std::atomic<int64_t> server_idx{1};
   Options new_options = master.options();
 
-  if (!options.model_id().empty()) {
-    new_options.model_id() = options.model_id();
-  }
-  if (!options.model_path().empty()) {
-    new_options.model_path() = options.model_path();
-  }
+  new_options.model_id() = options.model_id();
+  new_options.model_path() = options.model_path();
   new_options.master_node_addr() = options.master_node_addr();
   new_options.server_idx() = server_idx.fetch_add(1, std::memory_order_relaxed);
   new_options.master_status() = options.master_status();
@@ -73,7 +69,8 @@ std::unique_ptr<Master> fork_generation_master(const Master& master,
   if (options.dp_size() > 0 && new_options.dp_size() >= options.dp_size()) {
     new_options.dp_size() = options.dp_size();
   }
-  auto new_master = create_master(new_options.backend(), new_options);
+  new_options.validate();
+  auto new_master = create_master(new_options);
   new_master->run();
   return new_master;
 }

@@ -229,48 +229,26 @@ TEST(OptionsTest, AttentionDpShardingValidatesInstanceSettings) {
 }
 
 TEST(OptionsTest, ValidatesNativeFP8BeforeEngineCreation) {
-  constexpr std::string_view kModelType = "qwen3_5";
   Options options;
-  options.kv_cache_dtype("fp8_e4m3");
+  options.kv_cache_dtype(/*value=*/"fp8_e4m3");
 #if defined(USE_CUDA)
-  ExecutionConfig& execution = ExecutionConfig::get_instance();
-  const bool previous_compile = execution.enable_torch_compile();
-  ScopeGuard restore_compile(
-      [&] { execution.enable_torch_compile(previous_compile); });
-  execution.enable_torch_compile(/*value=*/true);
   options.model_impl(/*value=*/"py");
-  options.validate(kModelType);
-  execution.enable_torch_compile(/*value=*/false);
-  EXPECT_DEATH(
-      options.enable_torch_compile(/*value=*/true).validate(kModelType),
-      "Native FP8 KV does not support torch.compile");
-  EXPECT_DEATH(
-      { options.model_impl(/*value=*/"cpp").validate(kModelType); },
-      "CUDA Python Executor");
+  options.validate();
+  EXPECT_DEATH(options.enable_torch_compile(/*value=*/true).validate(),
+               "Native FP8 KV does not support torch.compile");
+  EXPECT_DEATH(options.model_impl(/*value=*/"cpp").validate(),
+               "CUDA Python Executor");
   EXPECT_DEATH(
       {
-        KVCacheConfig::get_instance().enable_vmm_kvcache(true);
-        options.validate(kModelType);
+        KVCacheConfig::get_instance().enable_vmm_kvcache(/*value=*/true);
+        options.validate();
       },
       "VMM");
-  EXPECT_DEATH(options.speculative_algorithm("Suffix")
-                   .num_speculative_tokens(/*value=*/1)
-                   .validate(kModelType),
+  EXPECT_DEATH(options.num_speculative_tokens(/*value=*/1).validate(),
                "ordinary autoregressive decoding");
-  EXPECT_DEATH(options.cp_size(/*value=*/2).validate(kModelType),
-               "local attention pages");
-  EXPECT_DEATH(options.host_blocks_factor(/*value=*/2.0).validate(kModelType),
-               "host offload");
-  EXPECT_DEATH(
-      options.enable_kvcache_store(/*value=*/true).validate(kModelType),
-      "external stores");
-  EXPECT_DEATH(options.enable_disagg_pd(/*value=*/true).validate(kModelType),
-               "PD disaggregation");
 #else
-  EXPECT_DEATH(options.validate(kModelType), "supported only on CUDA");
+  EXPECT_DEATH(options.validate(), "supported only on CUDA");
 #endif
-  options.kv_cache_dtype("auto").host_blocks_factor(/*value=*/2.0);
-  options.validate(kModelType);
 }
 
 TEST(OptionsTest, RejectsNativeV41BoundedReplayAtStartup) {

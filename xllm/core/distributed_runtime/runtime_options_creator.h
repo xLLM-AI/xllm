@@ -122,6 +122,17 @@ inline runtime::Options create_runtime_options(
       .redundant_experts_num = controller_config.policy.redundant_experts_num,
       .use_decode_only_load = options.eplb_use_decode_only_load()});
   engine_options.eplb_controller_config(controller_config);
+  if (options.use_speculative_engine()) {
+    engine_options.draft_model_path(options.draft_model_path())
+        .num_speculative_tokens(options.num_speculative_tokens())
+        .speculative_algorithm(options.speculative_algorithm())
+        .enable_probabilistic_draft(options.enable_probabilistic_draft())
+        .enable_mtp_draft_body_tp1(options.enable_mtp_draft_body_tp1())
+        .speculative_suffix_cache_max_depth(
+            options.speculative_suffix_cache_max_depth())
+        .speculative_suffix_max_cached_requests(
+            options.speculative_suffix_max_cached_requests());
+  }
   return engine_options;
 }
 

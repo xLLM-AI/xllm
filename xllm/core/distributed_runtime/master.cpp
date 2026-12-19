@@ -31,15 +31,18 @@ limitations under the License.
 
 #include "common/types.h"
 #include "core/common/xllm_build_info.h"
+#include "core/distributed_runtime/xservice_client.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/model_config.h"
+#include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/scheduler_config.h"
+#include "core/framework/config/service_config.h"
 #if defined(USE_NPU)
 #include "framework/parallel_state/npu_rank_table_env.h"
 #endif
 #include "core/platform/device_name_utils.h"
+#include "core/scheduler/scheduler.h"
 #include "platform/platform.h"
 
 namespace brpc {
@@ -49,19 +52,6 @@ DECLARE_bool(graceful_quit_on_sighup);
 
 namespace xllm {
 namespace {
-
-void configure_disaggregated_pd_options(Options* options) {
-  if (!options->enable_disagg_pd()) {
-    return;
-  }
-
-  options->enable_service_routing(true);
-  if (options->instance_role() == InstanceRole::PREFILL) {
-    options->enable_schedule_overlap(false);
-    LOG(WARNING) << "Force to disable schedule overlap for prefill instance "
-                    "in disagg pd mode.";
-  }
-}
 
 void print_startup_banner(const std::filesystem::path& model_path,
                           const std::string& backend,
@@ -99,25 +89,10 @@ void print_startup_banner(const std::filesystem::path& model_path,
   LOG(INFO) << "";
 }
 
-#if defined(USE_NPU)
-void validate_rank_tablefile_backend() {
-  const EPLBConfig& eplb_config = EPLBConfig::get_instance();
-  const ParallelConfig& parallel_config = ParallelConfig::get_instance();
-  if (!eplb_config.rank_tablefile().empty() &&
-      parallel_config.communication_backend() != "hccl") {
-    LOG(FATAL) << "--rank_tablefile requires --communication_backend=hccl, "
-               << "but got --communication_backend="
-               << parallel_config.communication_backend();
-  }
-}
-#endif
-
 }  // namespace
 
 Master::Master(const Options& options)
     : options_(options), rate_limiter_(options.max_concurrent_requests()) {
-  options_.model_impl(ModelConfig::get_instance().model_impl());
-  options_.validate();
   options_.resolve_prefill_options();
   options_.initialize_eplb_options(EPLBConfig::get_instance());
   // Multi-process serving runs one worker per process. Select one runtime
@@ -132,7 +107,12 @@ Master::Master(const Options& options)
       std::filesystem::path(options_.model_path()).lexically_normal(),
       options_.backend(),
       options_.node_rank());
-  configure_disaggregated_pd_options(&options_);
+  if (options_.enable_disagg_pd()) {
+    options_.enable_service_routing() = true;
+    if (options_.instance_role() == InstanceRole::PREFILL) {
+      options_.enable_schedule_overlap() = false;
+    }
+  }
   LOG(INFO) << "Master init options: " << options_.to_string();
   ParallelConfig::get_instance().cp_size(options_.cp_size());
   // cp_size <= 1 -> "disabled", otherwise "model" (model-side CP).
@@ -159,7 +139,6 @@ Master::Master(const Options& options)
     parallel_config.communication_backend(
         options.communication_backend().value());
   }
-  validate_rank_tablefile_backend();
   parallel_state::sync_torch_npu_rank_table_file_env(
       eplb_config.rank_tablefile());
   if (options.expert_parallel_degree().has_value()) {
@@ -168,12 +147,6 @@ Master::Master(const Options& options)
   }
 #endif
 
-  ParallelConfig::get_instance().enable_multi_stream_parallel(
-      options.enable_multi_stream_parallel() && (options.nnodes() > 1));
-  if (ParallelConfig::get_instance().enable_multi_stream_parallel()) {
-    LOG(FATAL)
-        << "Multi-stream parallel is refactoring now, will be supported later.";
-  }
   LOG(INFO) << "Using devices: " << DeviceNameUtils::to_string(devices_);
 
   if (options_.task_type() == "mm_embed") {
@@ -181,15 +154,6 @@ Master::Master(const Options& options)
     KVCacheConfig::get_instance().enable_prefix_cache(false);
     LOG(WARNING) << "Disabling chunked prefill and prefix cache for "
                     "task=mm_embed to process all multimodal inputs.";
-  }
-
-  if (!is_leader()) {
-    const std::string master_node_addr =
-        options_.master_node_addr().value_or("");
-    if (master_node_addr.empty()) {
-      LOG(FATAL) << "Multi-node serving requires --master_node_addr, "
-                    "current value is empty.";
-    }
   }
 }
 
@@ -210,6 +174,75 @@ void Master::wait() {
   if (idle_thread_.joinable()) {
     idle_thread_.join();
   }
+}
+
+SchedulerOptions Master::create_scheduler_options() const {
+  const SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();
+  SchedulerOptions scheduler_options;
+  scheduler_options.model_id(options_.model_id())
+      .model_impl(options_.model_impl())
+      .enable_graph(options_.enable_graph())
+      .disable_graph_warmup(options_.disable_graph_warmup())
+      .enable_fia_decode(options_.enable_fia_decode())
+      .enable_prefix_cache(options_.enable_prefix_cache())
+      .enable_in_batch_prefix_cache(
+          KVCacheConfig::get_instance().enable_in_batch_prefix_cache())
+      .max_tokens_per_batch(options_.max_tokens_per_batch())
+      .max_seqs_per_batch(options_.max_seqs_per_batch())
+      .max_concurrent_requests(options_.max_concurrent_requests())
+      .num_response_handling_threads(
+          ServiceConfig::get_instance().num_response_handling_threads())
+      .request_queue_size(options_.request_queue_size())
+      .max_tokens_per_chunk_for_prefill(
+          options_.max_tokens_per_chunk_for_prefill())
+      .num_speculative_tokens(options_.num_speculative_tokens())
+      .speculative_algorithm(options_.speculative_algorithm())
+      .decode_graph_warmup_config(options_.decode_graph_warmup_config())
+      .nnodes(options_.nnodes())
+      .dp_size(options_.dp_size())
+      .cp_size(options_.cp_size())
+      .kv_split_size(options_.kv_split_size_effective())
+      .enable_mix_batch(scheduler_config.enable_mix_batch())
+      .prefill_scheduling_memory_usage_threshold(
+          scheduler_config.prefill_scheduling_memory_usage_threshold())
+      .chunked_match_frequency(scheduler_config.chunked_match_frequency())
+      .aggressive_coeff(scheduler_config.aggressive_coeff())
+      .enable_starve_prevent(scheduler_config.enable_starve_prevent())
+      .starve_threshold(scheduler_config.starve_threshold())
+      .enable_disagg_pd(options_.enable_disagg_pd())
+      .enable_schedule_overlap(options_.enable_schedule_overlap())
+      .enable_chunked_prefill(options_.enable_chunked_prefill())
+      .enable_dp_fair_token_budget(options_.enable_dp_fair_token_budget())
+      .instance_name(options_.instance_name())
+      .instance_role(options_.instance_role())
+      .kv_cache_transfer_mode(options_.kv_cache_transfer_mode())
+      .enable_service_routing(options_.enable_service_routing())
+      .enable_control_h2d_block_num(
+          KVCacheStoreConfig::get_instance().enable_control_h2d_block_num())
+      .disable_log_stats(options_.disable_log_stats())
+      .priority_strategy(options_.priority_strategy())
+      .enable_profile_step_time(options_.enable_profile_step_time())
+      .enable_profile_token_budget(options_.enable_profile_token_budget())
+      .enable_latency_aware_schedule(options_.enable_latency_aware_schedule())
+      .profile_max_prompt_length(options_.profile_max_prompt_length())
+      .enable_profile_kv_blocks(options_.enable_profile_kv_blocks())
+      .disable_ttft_profiling(options_.disable_ttft_profiling())
+      .max_global_ttft_ms(options_.max_global_ttft_ms())
+      .max_global_tpot_ms(options_.max_global_tpot_ms())
+      .server_idx(options_.server_idx());
+  return scheduler_options;
+}
+
+XServiceClient* Master::init_service_routing() const {
+  if (!options_.enable_service_routing()) {
+    return nullptr;
+  }
+  auto* client = XServiceClient::get_instance();
+  CHECK(client->init(options_.etcd_addr().value_or(""),
+                     options_.instance_name().value_or(""),
+                     options_.etcd_namespace().value_or("")))
+      << "XServiceClient init fail!";
+  return client;
 }
 
 void Master::run() {

@@ -7,6 +7,7 @@ cc_library(
     xllm_server.h
     xllm_server_registry.h
   SRCS
+    api_server.cpp
     xllm_server.cpp
     xllm_server_registry.cpp
   DEPS

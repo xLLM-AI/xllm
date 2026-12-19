@@ -19,6 +19,8 @@ limitations under the License.
 #include <pybind11/stl_bind.h>
 #include <torch/python.h>
 
+#include <type_traits>
+
 #include "api_service/call.h"
 #include "core/common/native_library.h"
 #include "core/common/options.h"
@@ -36,6 +38,18 @@ limitations under the License.
 namespace xllm {
 namespace py = pybind11;
 using namespace pybind11::literals;
+
+template <typename MasterType>
+static std::unique_ptr<MasterType> create_offline_master(Options options) {
+  options.backend() = std::is_same_v<MasterType, LLMMaster> ? "llm" : "vlm";
+  auto& config = ModelConfig::get_instance();
+  if (options.model_impl().empty()) {
+    options.model_impl(config.model_impl());
+  }
+  options.validate();
+  config.model_impl(options.model_impl());
+  return std::make_unique<MasterType>(options);
+}
 
 PYBIND11_MODULE(xllm_export, m) {
   load_native_libraries();
@@ -156,7 +170,7 @@ PYBIND11_MODULE(xllm_export, m) {
 
   // 2. export LLMMaster
   py::class_<LLMMaster>(m, "LLMMaster")
-      .def(py::init<const Options&>(),
+      .def(py::init(&create_offline_master<LLMMaster>),
            py::arg("options"),
            py::call_guard<py::gil_scoped_release>())
       .def("handle_request",
@@ -396,17 +410,8 @@ PYBIND11_MODULE(xllm_export, m) {
       });
 
   // 13. export VLMMaster
-  // The offline Python API has no command-line flags, so Options.model_impl
-  // is the only way to select the Python model executor there. Mirror it into
-  // startup ModelConfig before Master captures it. Legacy loaders still
-  // read ModelConfig.
   py::class_<VLMMaster>(m, "VLMMaster")
-      .def(py::init([](const Options& options) {
-             if (!options.model_impl().empty()) {
-               ModelConfig::get_instance().model_impl(options.model_impl());
-             }
-             return std::make_unique<VLMMaster>(options);
-           }),
+      .def(py::init(&create_offline_master<VLMMaster>),
            py::arg("options"),
            py::call_guard<py::gil_scoped_release>())
       .def("handle_batch_request",

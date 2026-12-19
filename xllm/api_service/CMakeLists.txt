@@ -64,8 +64,6 @@ cc_library(
     qwen3_rerank_service_impl.h
     non_stream_call.h
     multipart_form_data.h
-    service_impl_factory.h
-    serving_mode.h
     stream_call.h
     models_service_impl.h
     mm_service_utils.h
@@ -81,7 +79,6 @@ cc_library(
     completion_json_parser.cpp
     json_fast_path.cpp
     json_scan.cpp
-    service_impl_factory.cpp
     call.cpp
     request_id.cpp
     completion_service_impl.cpp

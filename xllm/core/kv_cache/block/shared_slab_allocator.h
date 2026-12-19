@@ -62,8 +62,6 @@ class SharedSlabAllocator final {
       const std::vector<const int32_t*>& block_rows) const;
 
  private:
-  friend class StaticKVBlockPoolTestPeer;
-
   enum class SlabType : uint8_t { KV = 0, CONV = 1, SSM = 2, FREE = 3 };
 
   struct SlabAffinity {

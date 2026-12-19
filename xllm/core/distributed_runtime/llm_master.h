@@ -80,12 +80,6 @@ class LLMMaster : public Master {
                             std::vector<RequestParams> sp,
                             BatchOutputCallback callback);
 
-  // handle rpc response, send stream generations to xllm service
-  bool handle_rpc_response(const RequestOutput& output);
-
-  std::vector<bool> handle_rpc_responses(
-      const std::vector<RequestOutput>& outputs);
-
   const Tokenizer& tokenizer() const {
     CHECK(tokenizer_ != nullptr)
         << "tokenizer() is only available on the leader rank (node_rank == 0).";
@@ -123,8 +117,8 @@ class LLMMaster : public Master {
 
   bool unlink_p2p(const std::vector<std::string>& remote_addrs);
 
-  bool start_profile();
-  bool stop_profile();
+  bool start_profile() override;
+  bool stop_profile() override;
 
  private:
   template <typename Input>
@@ -135,7 +129,6 @@ class LLMMaster : public Master {
   std::shared_ptr<KVTransferCoordinator> kv_transfer_coordinator_;
 
   MasterStatus master_status_;
-  XServiceClient* xservice_client_ = nullptr;
 
   // Shared workers outlive the scheduler and every engine using them.
   std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;

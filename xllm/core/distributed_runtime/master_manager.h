@@ -37,23 +37,11 @@ class MasterManager final {
  public:
   using MasterHandle = std::shared_ptr<Master>;
 
-  MasterManager() = default;
-  ~MasterManager();
-
-  // Registers a master and transfers ownership to the manager. Registration
-  // fails when model_id is empty, master is null, or the key already exists.
-  bool register_master(std::string model_id, std::unique_ptr<Master> master);
-
-  // Registers a non-owning master. This is used for the process' primary
-  // master, whose lifetime is still owned by xllm.cpp during the migration.
-  bool register_external_master(const std::string& model_id, Master* master);
+  explicit MasterManager(MasterHandle primary_master);
 
   bool has_master(const std::string& model_id) const;
   MasterHandle find_master(const std::string& model_id) const;
-  MasterHandle default_master() const;
   std::vector<std::string> model_ids() const;
-
-  bool set_default_model(const std::string& model_id);
 
   // Forks and registers an LLM master from the current default master.
   // The duplicate check, creation, initial rate limiter state, and registry
@@ -84,18 +72,11 @@ class MasterManager final {
   Status start_profile();
   Status stop_profile();
 
-  // Releases all registered masters. Manager-owned masters are destroyed after
-  // the registry is detached, allowing their destructors to stop worker
-  // threads without holding the registry lock. External masters are
-  // represented by no-op deleters and remain owned by their original owner.
-  void shutdown();
-
  private:
+  const MasterHandle primary_master_;
+  std::mutex lifecycle_mutex_;
   mutable std::shared_mutex mutex_;
   std::unordered_map<std::string, MasterHandle> masters_;
-  std::string default_model_;
-  mutable std::mutex lifecycle_mutex_;
-  bool shutdown_started_ = false;
 
   DISALLOW_COPY_AND_ASSIGN(MasterManager);
 };

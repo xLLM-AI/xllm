@@ -200,17 +200,22 @@ bool StaticKVLayout::can_fit(size_t full_blocks, size_t linear_states) const {
       linear_states >= spec_.num_slots) {
     return false;
   }
+  return num_required_data_slabs(full_blocks, linear_states) <=
+         spec_.num_slabs - num_reserved_slabs_;
+}
+
+size_t StaticKVLayout::num_required_data_slabs(size_t full_blocks,
+                                               size_t linear_states) const {
   const auto slabs_for = [this](size_t objects, KVCacheTensorRole role) {
     const size_t per_slab = objects_per_slab(role);
     return objects / per_slab + static_cast<size_t>(objects % per_slab != 0);
   };
   const size_t linear_objects =
       checked_multiply(linear_states, linear_objects_per_state());
-  const size_t required_slabs = checked_add(
+  return checked_add(
       slabs_for(full_blocks, KVCacheTensorRole::KEY),
       checked_add(slabs_for(linear_objects, KVCacheTensorRole::CONV),
                   slabs_for(linear_objects, KVCacheTensorRole::SSM)));
-  return required_slabs <= spec_.num_slabs - num_reserved_slabs_;
 }
 
 size_t StaticKVLayout::max_slab_count() const {
@@ -254,15 +259,6 @@ size_t StaticKVLayout::objects_per_slab(KVCacheTensorRole role) const {
   }
 }
 
-size_t StaticKVLayout::layer_bank_index(int64_t layer_id) const {
-  const auto it = std::find_if(
-      tensors_.begin(), tensors_.end(), [layer_id](const auto& tensor) {
-        return tensor.layer_id == layer_id;
-      });
-  CHECK(it != tensors_.end()) << "Unknown static cache layer";
-  return it->bank;
-}
-
 size_t StaticKVLayout::row_bytes(KVCacheTensorRole role) const {
   switch (role) {
     case KVCacheTensorRole::KEY:
@@ -286,18 +282,6 @@ size_t StaticKVLayout::rows_per_slab(KVCacheTensorRole role) const {
           : slab_bytes_;
   const size_t row = row_bytes(role);
   return bytes / row + static_cast<size_t>(bytes % row != 0);
-}
-
-size_t StaticKVLayout::row_index(size_t slab, KVCacheTensorRole role) const {
-  const size_t bytes = checked_multiply(slab, slice_bytes_);
-  const size_t row = row_bytes(role);
-  return bytes / row + static_cast<size_t>(bytes % row != 0);
-}
-
-size_t StaticKVLayout::role_row_stride(KVCacheTensorRole role) const {
-  CHECK_EQ(slice_bytes_ % row_bytes(role), 0u)
-      << "Aligned Conv objects do not have a constant native row stride";
-  return slice_bytes_ / row_bytes(role);
 }
 
 size_t StaticKVLayout::full_layer_index(int64_t layer_id) const {

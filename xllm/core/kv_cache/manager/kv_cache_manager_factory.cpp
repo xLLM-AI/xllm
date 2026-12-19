@@ -124,7 +124,7 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
              options.num_speculative_tokens() + 1);
     KVCacheCreateOptions create_options(model_layout);
     auto layout = std::make_shared<StaticKVLayout>(shape, create_options);
-    CHECK_EQ(layout->slot_bytes(),
+    CHECK_EQ(layout->slab_bytes(),
              static_cast<size_t>(kv_cache_capacity.shared_slot_bytes()));
     CHECK_EQ(layout->num_linear_groups(),
              kv_cache_capacity.shared_linear_state_slots());
