@@ -122,29 +122,28 @@ class FIARebindInputs:
     attention_out: torch.Tensor
     softmax_lse: torch.Tensor
     block_table: torch.Tensor
-    actual_seq_lengths: list[int]
-    actual_seq_lengths_kv: list[int]
+    q_cu_seq_lens: list[int]
+    kv_seq_lens: list[int]
     scale: float
-    num_heads: int
-    num_key_value_heads: int
     workspace: torch.Tensor
 
     def prepare(self) -> int:
         """Build one executor for the step; zero when the operator refuses a reusable one."""
-        return torch.ops.xllm_kernel.fused_infer_attention_decode_rebind_prepare(
+        token: int = torch.ops.xllm_kernel.fused_infer_attention_decode_rebind_prepare(
             self.query,
             self.key,
             self.value,
             self.block_table,
-            self.actual_seq_lengths,
-            self.actual_seq_lengths_kv,
+            self.q_cu_seq_lens[1:],
+            self.kv_seq_lens,
             self.scale,
-            self.num_heads,
-            self.num_key_value_heads,
+            self.query.size(1),
+            self.key.size(-1) // self.query.size(-1),
             self.workspace,
             self.attention_out,
             self.softmax_lse,
         )
+        return token
 
     def launch(self, token: int) -> None:
         torch.ops.xllm_kernel.fused_infer_attention_decode_rebind_launch(

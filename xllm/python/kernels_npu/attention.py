@@ -101,7 +101,7 @@ def vision_fusion_attention(
     k: torch.Tensor,
     v: torch.Tensor,
     *,
-    actual_seq_lengths: list[int],
+    q_cu_seq_lens: list[int],
 ) -> torch.Tensor:
     head_dim = q.shape[-1]
     if _MIN_PAD_HEAD_DIM < head_dim < _MAX_PAD_HEAD_DIM:
@@ -111,8 +111,7 @@ def vision_fusion_attention(
         key=k.contiguous(),
         value=v.contiguous(),
         block_size=_FIA_BLOCK_SIZE,
-        actual_seq_lengths=actual_seq_lengths,
-        actual_seq_lengths_kv=actual_seq_lengths,
+        q_cu_seq_lens=q_cu_seq_lens,
         scale=head_dim**-0.5,
     )
     return output[..., :head_dim]

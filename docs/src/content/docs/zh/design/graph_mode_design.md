@@ -269,7 +269,7 @@ Piecewise Graph 的目标不是强行整图捕获，而是把一条完整执行�
 
 - 在 piecewise capture 期间，attention 会暂时结束当前图捕获
 - attention 本身不在 capture 时执行，而是把运行 attention 所需的张量、workspace 和参数保存下来
-- replay 时，再基于最新的 `plan_info`、`q_cu_seq_lens`、`kv_cu_seq_lens` 执行 attention
+- replay 时，再基于最新的 `plan_info`、`q_cu_seq_lens`、`kv_seq_lens` 执行 attention
 
 这样做的直接原因就是：chunked prefill 下 attention 的动态维度不只由 `num_tokens` 决定，而当前图分桶主要按 `num_tokens` 组织。把 attention 留在图外，才能避免“同样的 `num_tokens` 命中了 graph，但 `batch_size` 和 `seq_lens` 已经变了”的 replay 错误。
 

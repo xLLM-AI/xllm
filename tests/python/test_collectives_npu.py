@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from itertools import accumulate
 from types import SimpleNamespace
 
 import pytest
@@ -114,7 +115,10 @@ def test_cp_merge_restores_padded_rope_views(
     monkeypatch: pytest.MonkeyPatch, device: torch.device, cp_size: int, query_lengths: list[int]
 ) -> None:
     values = torch.arange(sum(query_lengths) * 8, dtype=torch.float32, device=device).view(-1, 1, 8)
-    plans = [build_cp_context(query_lengths, query_lengths, cp_size, rank, device) for rank in range(cp_size)]
+    plans = [
+        build_cp_context(list(accumulate(query_lengths, initial=0)), query_lengths, cp_size, rank, device)
+        for rank in range(cp_size)
+    ]
     shards = [
         torch_npu.npu_format_cast(cp_shard_rows(values, plan).unsqueeze(1), torch_npu.Format.NCHW).squeeze(1)
         for plan in plans

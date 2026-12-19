@@ -27,7 +27,6 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from .dsa import sparse_flash_mla_swa, sparse_flash_mla_swa_metadata, supports_sparse_flash_mla_swa
     from .gated_delta_net import mega_gdn_decode, mega_gdn_mtp_decode, mega_gdn_mtp_decode_varlen, mega_gdn_prefill
     from .sparse_attention import write_mla_c8_kv_cache
 
@@ -123,28 +122,20 @@ _EXPORTS = {
         "vision_rotary_mul",
     ),
     "sparse_attention": (
-        "dynamic_block_quant",
         "write_mla_c8_kv_cache",
         "kv_quant_sparse_flash_attention",
         "lightning_indexer",
-        "lightning_indexer_out",
         "pool_key_indexer",
         "supports_pool_key_indexer",
         "quant_lightning_indexer",
         "quant_lightning_indexer_metadata",
         "scatter_nd_update",
         "sparse_flash_attention",
-        "sparse_flash_attention_out",
-        "sparse_flash_attention_lse",
-        "sparse_flash_attention_lse_out",
     ),
     "dsa": (
-        "sparse_flash_mla_swa_metadata",
-        "sparse_flash_mla_swa",
-        "supports_sparse_flash_mla_swa",
         "compressor",
         "sparse_attn_sharedkv",
-        "sparse_attn_sharedkv_metadata",
+        "prepare_sparse_attention",
     ),
     "hyper_connection": ("hc_pre", "hc_post"),
 }

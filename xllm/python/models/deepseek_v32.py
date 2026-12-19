@@ -1239,6 +1239,8 @@ class DeepseekV3MLAAttention(Attention):
 class DeepseekV3Indexer(nn.Module):
     """DeepSeek-V3.2 LightningIndexer with optional INT8 Q/K cache."""
 
+    hadamard: torch.Tensor
+
     def __init__(self, cfg: DeepseekV3Config | Glm52Config, device: torch.device) -> None:
         super().__init__()
         self.indexer_rope_interleave = getattr(cfg, "indexer_rope_interleave", False)
@@ -1354,8 +1356,6 @@ class DeepseekV3Indexer(nn.Module):
         *,
         cache_hidden: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        actual_seq_q = ctx.actual_seq_q
-        actual_seq_kv = ctx.actual_seq_kv
         cache_hidden = hidden if cache_hidden is None else cache_hidden
         cp = ctx.cp_context
         key_rope = query_cos_sin if key_cos_sin is None else key_cos_sin
@@ -1393,7 +1393,6 @@ class DeepseekV3Indexer(nn.Module):
             weights_stream.record_on_current(k)
             weights_stream.record_on_current(weights)
         self._update_index_cache(k, ctx, key_rope)
-        use_quant_indexer = ctx.index_cache.dtype == torch.int8 and ctx.index_cache_scale is not None
         index_cache, index_cache_scale, block_table = ctx.materialize_index_cache()
 
         if q is None:
@@ -1401,7 +1400,7 @@ class DeepseekV3Indexer(nn.Module):
         elif q_stream is not None:
             q_stream.join()
             q_stream.record_on_current(q)
-        if use_quant_indexer:
+        if index_cache.dtype == torch.int8 and index_cache_scale is not None:
             # QuantLightningIndexer requires 64 query heads per KV head.
             required_q_heads = index_cache.size(2) * 64
             pad_heads = required_q_heads - self.n_head
@@ -1411,29 +1410,14 @@ class DeepseekV3Indexer(nn.Module):
             rotation_scale = self.head_dim**-0.5
             q = torch.matmul(q, self.hadamard) * rotation_scale
             q, q_scale = kernels.dynamic_quant(q)
-            assert q_scale is not None
             q_scale = q_scale.to(torch.float16)
-            assert index_cache_scale is not None
-            weight_scale = self.head_dim**-0.5 * self.n_head**-0.5
-            # xLLM stores one index key per source token.
-            cmp_ratio = 1
-
+            weight_scale = rotation_scale * self.n_head**-0.5
             if pad_heads:
-                # Zero-padding query heads and their weights preserves the scores.
-                q = torch.cat(
-                    [q, torch.zeros((q.size(0), pad_heads, q.size(2)), dtype=q.dtype, device=q.device)],
-                    dim=1,
-                )
-                q_scale = torch.cat(
-                    [q_scale, torch.zeros((q_scale.size(0), pad_heads), dtype=q_scale.dtype, device=q_scale.device)],
-                    dim=1,
-                )
-                weights = torch.cat(
-                    [weights, torch.zeros((weights.size(0), pad_heads), dtype=weights.dtype, device=weights.device)],
-                    dim=1,
-                )
+                q = torch.nn.functional.pad(q, (0, 0, 0, pad_heads))
+                q_scale = torch.nn.functional.pad(q_scale, (0, pad_heads))
+                weights = torch.nn.functional.pad(weights, (0, pad_heads))
 
-            qli_metadata = ctx.get_quant_indexer_metadata(required_q_heads, self.head_dim, self.topk, cmp_ratio)
+            qli_metadata = ctx.get_quant_indexer_metadata(q, self.topk)
             topk = kernels.quant_lightning_indexer(
                 q,
                 index_cache,
@@ -1441,49 +1425,20 @@ class DeepseekV3Indexer(nn.Module):
                 q_scale,
                 index_cache_scale,
                 qli_metadata,
-                actual_seq_q,
-                actual_seq_kv,
+                ctx.q_cu_seq_lens,
+                ctx.kv_seq_lens,
                 block_table,
                 self.topk,
-                cmp_ratio,
             )
         else:
-            topk = self._select_unquantized(q, index_cache, weights, ctx, block_table)
+            topk = kernels.lightning_indexer(
+                q, index_cache, weights, ctx.q_cu_seq_lens, ctx.kv_seq_lens, block_table, self.topk
+            )
         if ctx.cp_context is not None:
             local_topk = topk.new_full((ctx.cp_context.total_local, *topk.shape[1:]), -1)
             local_topk.index_copy_(0, ctx.cp_context.query_index, topk)
             topk = local_topk
         return topk
-
-    def _select_unquantized(
-        self,
-        q: torch.Tensor,
-        index_cache: torch.Tensor,
-        weights: torch.Tensor,
-        ctx: MlaIndexContext,
-        block_table: torch.Tensor,
-    ) -> torch.Tensor:
-        key_heads = index_cache.size(2) if index_cache.dim() >= 3 else 1
-        shape = (q.size(0), key_heads, self.topk)
-        indices = torch.empty(shape, dtype=torch.int32, device=q.device)
-        values = torch.empty(shape, dtype=torch.bfloat16, device=q.device)
-        return kernels.lightning_indexer_out(
-            q,
-            index_cache,
-            weights,
-            ctx.actual_seq_q,
-            ctx.actual_seq_kv,
-            block_table,
-            "TND",
-            "PA_BSND",
-            self.topk,
-            3,
-            9223372036854775807,
-            9223372036854775807,
-            False,
-            indices,
-            values,
-        )
 
 
 class DeepseekV3MoE(nn.Module):

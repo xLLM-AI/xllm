@@ -110,9 +110,9 @@ def sparse_attn_sharedkv(
     softmax_scale: float,
     cmp_ratio: int,
     sliding_window: int,
-    layout_q: str,
-    layout_kv: str,
-    return_softmax_lse: bool,
+    layout_q: str = "TND",
+    layout_kv: str = "PA_ND",
+    return_softmax_lse: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Two-stage sparse attention over original and compressed KV."""
     return _SPARSE_ATTN_SHAREDKV.get_prepared().function(
@@ -158,10 +158,10 @@ def sparse_attn_sharedkv_metadata(
     cmp_topk: int,
     cmp_ratio: int,
     sliding_window: int,
-    layout_q: str,
-    layout_kv: str,
-    has_ori_kv: bool,
-    has_cmp_kv: bool,
+    layout_q: str = "TND",
+    layout_kv: str = "PA_ND",
+    has_ori_kv: bool = True,
+    has_cmp_kv: bool | None = None,
 ) -> torch.Tensor:
     """Build the AICPU tiling metadata for :func:`sparse_attn_sharedkv`."""
     return _SPARSE_ATTN_SHAREDKV_METADATA.get_prepared().function(
@@ -186,5 +186,5 @@ def sparse_attn_sharedkv_metadata(
         layout_q,
         layout_kv,
         has_ori_kv,
-        has_cmp_kv,
+        cmp_ratio > 1 if has_cmp_kv is None else has_cmp_kv,
     )

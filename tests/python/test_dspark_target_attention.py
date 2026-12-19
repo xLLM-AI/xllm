@@ -33,6 +33,7 @@ pytest.importorskip("torch_npu", reason="real target SFA tests require torch_npu
 
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
+from xllm.python.layers.attention import Attention
 from xllm.python.model_executor.forward_context import (
     AclGraphExecutionState,
     ForwardContext,
@@ -115,7 +116,9 @@ def _make_slot(batch: int, rows: int, device: torch.device, *, packed: bool) -> 
             index=torch.zeros(1 + batch * 3, _PAGE, 1, 128, dtype=key.dtype, device=device),
         )
     ]
-    backend = NpuPagedAttentionBackend(_HEADS, 1, _LATENT, _SCALE, 0, True, device, key.dtype)
+    backend = NpuPagedAttentionBackend(
+        Attention(_HEADS, 1, _LATENT, 0, 0, scale=_SCALE), device, key.dtype, is_mla=True
+    )
     backend.bind_kv_caches(caches)
     metadata = SimpleNamespace(
         q_cu_seq_lens=torch.tensor([0, *query_ends], dtype=torch.int32, device=device),

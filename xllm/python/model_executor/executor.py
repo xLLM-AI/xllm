@@ -154,10 +154,7 @@ def _create_attention_backend(
                 )
 
                 return DenseDcpAttentionBackend(
-                    num_heads=first_attention.num_heads,
-                    num_kv_heads=first_attention.num_kv_heads,
-                    head_dim=first_attention.head_dim,
-                    scale=first_attention.scale,
+                    layer=first_attention,
                     device=device,
                     dtype=dtype,
                     dcp_group=dcp_group,
@@ -166,37 +163,23 @@ def _create_attention_backend(
                 raise NotImplementedError(f"Dense DCP attention is not supported for model type '{model_type}'")
             from xllm.python.attention.sfa_dcp_backend import (
                 SfaDcpAttentionBackend,
-                dcp_layer_options,
             )
 
-            index_topk = dcp_layer_options(first_attention)
             return SfaDcpAttentionBackend(
-                num_heads=first_attention.num_heads,
-                num_kv_heads=first_attention.num_kv_heads,
-                head_dim=first_attention.head_dim,
-                scale=first_attention.scale,
-                sliding_window=first_attention.sliding_window,
+                layer=first_attention,
                 device=device,
                 dtype=dtype,
                 dcp_group=dcp_group,
-                index_topk=index_topk,
-                max_num_reqs=max(int(config.get("max_seqs_per_batch", 1)), 1) * num_decode_tokens_per_req,
             )
         from xllm.python.attention.npu_paged_attention import (
             NpuPagedAttentionBackend,
         )
 
         return NpuPagedAttentionBackend(
-            num_heads=first_attention.num_heads,
-            num_kv_heads=first_attention.num_kv_heads,
-            head_dim=first_attention.head_dim,
-            scale=first_attention.scale,
-            sliding_window=first_attention.sliding_window,
+            layer=first_attention,
             is_mla=bool(config.get("enable_mla", False)),
             device=device,
             dtype=dtype,
-            causal=first_attention.causal,
-            prepare_indexed_gqa=getattr(first_attention, "prepare_indexed_gqa", None),
         )
     if current_platform.is_cuda():
         cache_dtype = config.get("kv_cache_dtype", "auto")
@@ -205,29 +188,18 @@ def _create_attention_backend(
             from xllm.python.model_loader.quantized_weight_loader import load_kv_cache_scales
 
             return FlashInferFp8KVBackend(
-                num_heads=first_attention.num_heads,
-                num_kv_heads=first_attention.num_kv_heads,
-                head_dim=first_attention.head_dim,
-                scale=first_attention.scale,
-                sliding_window=first_attention.sliding_window,
+                layer=first_attention,
                 device=device,
                 dtype=dtype,
-                cache_dtype=cache_dtype,
-                causal=first_attention.causal,
                 fixed_scales=load_kv_cache_scales(config["model_path"]),
                 max_context_tokens=int(config["max_position_embeddings"]),
             )
         from xllm.python.attention.flashinfer import FlashInferBackend
 
         return FlashInferBackend(
-            num_heads=first_attention.num_heads,
-            num_kv_heads=first_attention.num_kv_heads,
-            head_dim=first_attention.head_dim,
-            scale=first_attention.scale,
-            sliding_window=first_attention.sliding_window,
+            layer=first_attention,
             device=device,
             dtype=dtype,
-            causal=first_attention.causal,
         )
     raise NotImplementedError(f"No attention backend available for device type '{device.type}'")
 

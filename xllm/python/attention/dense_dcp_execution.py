@@ -108,10 +108,27 @@ class DenseDcpFia:
     def _kwargs(self, metadata: DenseDcpMetadata) -> dict[str, object]:
         return {
             "q_cu_seq_lens": metadata.q_cu_seq_lens,
-            "actual_seq_lengths_kv": metadata.local_kv_lengths,
+            "kv_seq_lens": metadata.local_kv_lengths,
             "scale": self._scale,
             "softmax_lse_flag": True,
         }
+
+    def current_chunk(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        metadata: DenseDcpMetadata,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._fia(
+            query,
+            key,
+            value,
+            causal=True,
+            q_cu_seq_lens=metadata.q_cu_seq_lens,
+            scale=self._scale,
+            softmax_lse_flag=metadata.merge_current_chunk,
+        )
 
     def run(
         self, query: torch.Tensor, key_cache: torch.Tensor, value_cache: torch.Tensor, metadata: DenseDcpMetadata

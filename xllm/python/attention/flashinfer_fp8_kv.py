@@ -17,50 +17,41 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
-import flashinfer
 import torch
 from xllm_kernel.ops.kv_cache import CONVERT_XQA_PAGES_OPERATION, WRITE_FP8_KV_OPERATION, write_fp8_kv
 from xllm_kernel.ops.quantization import QUANTIZE_QUERY_FP8_OPERATION, quantize_query_fp8
 
 from scripts.logger import logger
-from xllm.python.attention.backend import AttentionMetadata, LayerCache, execution_q_cu_seq_lens, max_query_len
 from xllm.python.attention.flashinfer import FlashInferBackend
-from xllm.python.attention.xqa_decode import _XQA_PAGE_SIZES, XQADecodePlan
+from xllm.python.attention.xqa_decode import XQA_PAGE_SIZES
 
 if TYPE_CHECKING:
+    from xllm.python.attention.backend import LayerCache
     from xllm.python.layers.attention import Attention
 
 
 class FlashInferFp8KVBackend(FlashInferBackend):
-    _paged_query_backend = "fa3"
-
     def __init__(
         self,
-        num_heads: int,
-        num_kv_heads: int,
-        head_dim: int,
-        scale: float,
-        sliding_window: int,
+        layer: Attention,
         device: torch.device,
         dtype: torch.dtype,
-        cache_dtype: str,
         fixed_scales: tuple[float, float] = (1.0, 1.0),
         max_context_tokens: int = 32768,
-        causal: bool = True,
     ) -> None:
-        if cache_dtype != "fp8_e4m3":
-            raise ValueError("Native FP8 KV requires fp8_e4m3")
+        if max_context_tokens <= 0:
+            raise ValueError("XQA requires a positive maximum context")
         if device.type != "cuda" or torch.cuda.get_device_capability(device) != (9, 0):
             raise ValueError("This native compressed KV implementation targets SM90")
-        if dtype not in (torch.bfloat16, torch.float16) or head_dim not in (128, 256):
+        if dtype not in (torch.bfloat16, torch.float16) or layer.head_dim not in (128, 256):
             raise ValueError("Native SM90 KV requires BF16/FP16 activations and head_dim 128/256")
-        if num_kv_heads <= 0 or num_heads % num_kv_heads or num_heads // num_kv_heads < 4:
+        if layer.num_kv_heads <= 0 or layer.num_heads % layer.num_kv_heads or layer.num_heads // layer.num_kv_heads < 4:
             raise ValueError("Native KV currently requires a tensor-core decode GQA group of at least 4")
-        if not causal:
+        if not layer.causal:
             raise ValueError("Native FP8 KV requires causal attention")
-        if sliding_window > 0:
+        if layer.sliding_window > 0:
             raise ValueError("Native FP8 XQA requires full attention without a sliding window")
         for op in (WRITE_FP8_KV_OPERATION, QUANTIZE_QUERY_FP8_OPERATION, CONVERT_XQA_PAGES_OPERATION):
             if op.prepared is None:
@@ -68,23 +59,8 @@ class FlashInferFp8KVBackend(FlashInferBackend):
                     f"Native FP8 KV requires {op.contract.operation} to be prepared at startup with Triton"
                 )
         self._max_context_tokens = max_context_tokens
-        self._graph_xqa_plans: dict[int, XQADecodePlan] = {}
-        self._eager_xqa_plan: XQADecodePlan | None = None
-        self._active_xqa_plan: XQADecodePlan | None = None
         self._fixed_scales = fixed_scales
-        super().__init__(num_heads, num_kv_heads, head_dim, scale, sliding_window, device, dtype, causal=causal)
-        # FlashInfer requires a zeroed workspace on first use. In
-        # particular, its first 8MiB hold atomic CTA completion counters.
-        # Initialize once, before capture, without per-step clearing.
-        self._decode_workspace.zero_()
-        # Reuse the official workspace allocation; only the quantized planner
-        # selection changes. FlashInfer's FP8 FA3 path consumes FP8 Q explicitly.
-        workspace = self._prefill_paged_wrapper._float_workspace_buffer
-        self._prefill_paged_wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
-            workspace,
-            "NHD",
-            backend=self._paged_query_backend,
-        )
+        super().__init__(layer, device, dtype)
 
     def bind_kv_caches(self, kv_caches: list[LayerCache]) -> None:
         geometry: tuple[int, int] | None = None
@@ -98,7 +74,7 @@ class FlashInferFp8KVBackend(FlashInferBackend):
                 if (
                     tensor is None
                     or tensor.dtype != torch.float8_e4m3fn
-                    or tensor.device != self._decode_workspace.device
+                    or tensor.device != self.device
                     or tensor.ndim != 4
                     or tuple(tensor.shape) != expected_shape
                     or not tensor.is_contiguous()
@@ -110,8 +86,8 @@ class FlashInferFp8KVBackend(FlashInferBackend):
             if geometry is None:
                 if min(layer_geometry) <= 0:
                     raise ValueError("Native FP8 KV requires nonempty resident pages")
-                if layer_geometry[1] not in _XQA_PAGE_SIZES:
-                    raise ValueError(f"XQA page size must be one of {_XQA_PAGE_SIZES}")
+                if layer_geometry[1] not in XQA_PAGE_SIZES:
+                    raise ValueError(f"XQA page size must be one of {XQA_PAGE_SIZES}")
                 geometry = layer_geometry
             elif layer_geometry != geometry:
                 raise ValueError(
@@ -119,53 +95,14 @@ class FlashInferFp8KVBackend(FlashInferBackend):
                 )
         if geometry is None:
             raise ValueError("Native KV requires full-attention resident pages")
+        self._page_size = geometry[1]
         self._kv_caches = kv_caches
         logger.info("Native KV backend bound: %s", json.dumps(self.native_kv_runtime_info(), sort_keys=True))
-
-    def prepare(self, metadata: AttentionMetadata, *, graph_mode: bool = False) -> None:
-        self._metadata = metadata
-        self._active_xqa_plan = None
-        self._active_paged_wrapper = None
-        if metadata.is_prefill or metadata.is_chunked_prefill or max_query_len(execution_q_cu_seq_lens(metadata)) > 1:
-            wrapper, query_indptr, kv_indptr, last_page = self._paged_query_plan_inputs(metadata, graph_mode)
-            wrapper.plan(
-                query_indptr,
-                kv_indptr,
-                metadata.paged_kv_indices,
-                last_page,
-                self.num_heads,
-                self.num_kv_heads,
-                self.head_dim,
-                self.page_size,
-                causal=True,
-                sm_scale=self.scale,
-                window_left=-1,
-                q_data_type=torch.float8_e4m3fn,
-                kv_data_type=torch.float8_e4m3fn,
-                o_data_type=self.dtype,
-            )
-            self._active_paged_wrapper = wrapper
-            return
-
-        batch_size = metadata.paged_kv_last_page_len.numel()
-        plan = self._graph_xqa_plans.get(batch_size) if graph_mode else self._eager_xqa_plan
-        if plan is None or plan.batch_size != batch_size:
-            plan = XQADecodePlan(batch_size, self.page_size, self._max_context_tokens, self._decode_workspace.device)
-            if graph_mode:
-                self._graph_xqa_plans[batch_size] = plan
-            else:
-                self._eager_xqa_plan = plan
-        plan.prepare(metadata, graph_mode=graph_mode)
-        self._active_xqa_plan = plan
 
     def execute(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer: Attention) -> torch.Tensor:
         metadata = self._metadata
         if metadata is None:
-            raise RuntimeError("Native KV prepare() was not called")
-        decode_plan = self._active_xqa_plan
-        paged_wrapper = self._active_paged_wrapper
-        if paged_wrapper is None and decode_plan is None:
-            raise RuntimeError("XQA decode plan must be prepared before writing KV")
+            raise RuntimeError("Native FP8 attention must be prepared before writing KV")
         key = k.view(-1, self.num_kv_heads, self.head_dim)
         value = v.view(-1, self.num_kv_heads, self.head_dim)
         cache = self._kv_caches[layer.layer_id]
@@ -173,17 +110,15 @@ class FlashInferFp8KVBackend(FlashInferBackend):
             raise RuntimeError(f"full-attention KV cache is missing for layer {layer.layer_id}")
         pages = (cache.key, cache.value)
         write_fp8_kv(key, value, metadata.slot_mapping, *pages, *self._fixed_scales)
-        query = q.view(-1, self.num_heads, self.head_dim)
-        if paged_wrapper is not None:
-            query = quantize_query_fp8(query, 1.0)
-            output = paged_wrapper.run(
-                query, pages, k_scale=self._fixed_scales[0], v_scale=self._fixed_scales[1], q_scale=1.0
-            )
+        query = q.view(-1, layer.num_heads, self.head_dim)
+        if self._active_paged_wrapper is None:
+            output = self._active_xqa_plan.run(query, pages, self._decode_workspace, self.scale, *self._fixed_scales)
         else:
-            output = cast(XQADecodePlan, decode_plan).run(
-                query, pages, self._decode_workspace, self.scale, *self._fixed_scales
+            k_scale, v_scale = self._fixed_scales
+            output = self._active_paged_wrapper.run(
+                quantize_query_fp8(query, 1.0), pages, k_scale=k_scale, v_scale=v_scale
             )
-        return output.view(-1, self.num_heads * self.head_dim)
+        return output.flatten(1)
 
     def native_kv_runtime_info(self) -> dict[str, object]:
         resident_bytes = sum(

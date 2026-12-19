@@ -88,24 +88,6 @@ def _make_builder() -> DsaMetadataBuilder:
     return DsaMetadataBuilder(*build_cache_specs([0, 4, 128, 4], 128, 4))
 
 
-def test_build_seq_lengths_and_start_pos() -> None:
-    """start_pos = kv_len - q_len per sequence."""
-    builder = _make_builder()
-    # batch=2, decode (q_len=1 each).
-    dsa = builder.build(
-        multi_block_tables=[],
-        kv_seq_lens=[6, 8],
-        q_cu_seq_lens=[0, 1, 3],
-        positions=torch.tensor([5, 6, 7], dtype=torch.int64),
-        max_seq_len=32,
-    )
-    assert dsa.seq_lens.tolist() == [6, 8]
-    assert dsa.start_pos.tolist() == [5, 6]
-    assert dsa.actual_seq_lengths_query.tolist() == [0, 1, 3]
-    assert dsa.kv_cu_seq_lens.tolist() == [0, 6, 14]
-    assert dsa.max_seq_len == 32
-
-
 def test_build_token_group_slot_committed_rows() -> None:
     """Decode writes the current SWA token and one shared TOKEN4 row."""
     builder = _make_builder()
@@ -203,8 +185,7 @@ def test_empty_batch_preserves_cpp_zero_length_buffers() -> None:
         positions=torch.empty(0, dtype=torch.int64),
     )
 
-    assert dsa.actual_seq_lengths_query.tolist() == [0]
-    assert dsa.kv_cu_seq_lens.tolist() == [0]
+    assert dsa.q_cu_seq_lens.tolist() == [0]
     assert dsa.max_query_len == 0
     assert dsa.max_seq_len == 0
     assert not dsa.compressed_positions

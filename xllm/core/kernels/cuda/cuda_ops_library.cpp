@@ -163,15 +163,12 @@ torch::Tensor update_decode_graph_metadata(
     const torch::Tensor& tokens,
     const torch::Tensor& positions,
     const torch::Tensor& slot_mapping,
-    const torch::Tensor& kv_seq_lens,
     const torch::Tensor& paged_kv_indptr,
     const torch::Tensor& paged_kv_indices,
     const torch::Tensor& paged_kv_last_page_len,
     torch::Tensor& dst_tokens,
     torch::Tensor& dst_positions,
     torch::Tensor& dst_slot_mapping,
-    torch::Tensor& dst_kv_seq_lens,
-    torch::Tensor& dst_kv_seq_lens_delta,
     torch::Tensor& dst_paged_kv_indptr,
     torch::Tensor& dst_paged_kv_indices,
     torch::Tensor& dst_paged_kv_last_page_len) {
@@ -189,15 +186,12 @@ torch::Tensor update_decode_graph_metadata(
   check_int32_cuda(tokens, "tokens");
   check_int32_cuda(positions, "positions");
   check_int32_cuda(slot_mapping, "slot_mapping");
-  check_int32_cuda(kv_seq_lens, "kv_seq_lens");
   check_int32_cuda(paged_kv_indptr, "paged_kv_indptr");
   check_int32_cuda(paged_kv_indices, "paged_kv_indices");
   check_int32_cuda(paged_kv_last_page_len, "paged_kv_last_page_len");
   check_int32_cuda(dst_tokens, "dst_tokens");
   check_int32_cuda(dst_positions, "dst_positions");
   check_int32_cuda(dst_slot_mapping, "dst_slot_mapping");
-  check_int32_cuda(dst_kv_seq_lens, "dst_kv_seq_lens");
-  check_int32_cuda(dst_kv_seq_lens_delta, "dst_kv_seq_lens_delta");
   check_int32_cuda(dst_paged_kv_indptr, "dst_paged_kv_indptr");
   check_int32_cuda(dst_paged_kv_indices, "dst_paged_kv_indices");
   check_int32_cuda(dst_paged_kv_last_page_len, "dst_paged_kv_last_page_len");
@@ -211,12 +205,9 @@ torch::Tensor update_decode_graph_metadata(
   CHECK_GE(padded_num_requests, actual_batch_size);
   CHECK_GE(positions.numel(), actual_num_tokens);
   CHECK_GE(slot_mapping.numel(), actual_num_tokens);
-  CHECK_GE(kv_seq_lens.numel(), actual_batch_size + 1);
   CHECK_GE(paged_kv_indptr.numel(), actual_batch_size + 1);
   CHECK_GE(dst_positions.numel(), padded_num_tokens);
   CHECK_GE(dst_slot_mapping.numel(), padded_num_tokens);
-  CHECK_GE(dst_kv_seq_lens.numel(), padded_num_requests + 1);
-  CHECK_GE(dst_kv_seq_lens_delta.numel(), padded_num_requests);
   CHECK_GE(dst_paged_kv_indptr.numel(), padded_num_requests + 1);
   CHECK_GE(dst_paged_kv_indices.numel(), actual_indices_size);
 
@@ -224,15 +215,12 @@ torch::Tensor update_decode_graph_metadata(
       .src_tokens = tokens.data_ptr<int32_t>(),
       .src_positions = positions.data_ptr<int32_t>(),
       .src_new_cache_slots = slot_mapping.data_ptr<int32_t>(),
-      .src_kv_seq_lens = kv_seq_lens.data_ptr<int32_t>(),
       .src_paged_kv_indptr = paged_kv_indptr.data_ptr<int32_t>(),
       .src_paged_kv_indices = paged_kv_indices.data_ptr<int32_t>(),
       .src_paged_kv_last_page_len = paged_kv_last_page_len.data_ptr<int32_t>(),
       .dst_tokens = dst_tokens.data_ptr<int32_t>(),
       .dst_positions = dst_positions.data_ptr<int32_t>(),
       .dst_new_cache_slots = dst_slot_mapping.data_ptr<int32_t>(),
-      .dst_kv_seq_lens = dst_kv_seq_lens.data_ptr<int32_t>(),
-      .dst_kv_seq_lens_delta = dst_kv_seq_lens_delta.data_ptr<int32_t>(),
       .dst_paged_kv_indptr = dst_paged_kv_indptr.data_ptr<int32_t>(),
       .dst_paged_kv_indices = dst_paged_kv_indices.data_ptr<int32_t>(),
       .dst_paged_kv_last_page_len =
@@ -286,11 +274,10 @@ TORCH_LIBRARY(xllm_ops, m) {
   m.def(
       /*schema=*/
       "update_decode_graph_metadata(Tensor tokens, Tensor positions, Tensor "
-      "slot_mapping, Tensor kv_seq_lens, Tensor paged_kv_indptr, Tensor "
+      "slot_mapping, Tensor paged_kv_indptr, Tensor "
       "paged_kv_indices, Tensor paged_kv_last_page_len, Tensor(a!) dst_tokens, "
       "Tensor(b!) dst_positions, Tensor(c!) dst_slot_mapping, Tensor(d!) "
-      "dst_kv_seq_lens, Tensor(e!) dst_kv_seq_lens_delta, Tensor(f!) "
-      "dst_paged_kv_indptr, Tensor(g!) dst_paged_kv_indices, Tensor(h!) "
+      "dst_paged_kv_indptr, Tensor(e!) dst_paged_kv_indices, Tensor(f!) "
       "dst_paged_kv_last_page_len) -> Tensor(a!)");
 }
 

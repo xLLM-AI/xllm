@@ -17,14 +17,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from typing import Protocol
 
 import torch
 
 from xllm.python.attention.backend import MlaIndexContext
-
-_COMMON_CONTEXT_FIELDS = tuple(field.name for field in fields(MlaIndexContext))
 
 
 def is_compact_kpool_tail(tail: torch.Tensor | None) -> bool:
@@ -43,56 +41,28 @@ class KPoolIndexContext:
 
 
 class MlaIndexContextBuilder(Protocol):
-    """Build a typed MLA context from backend-owned common state."""
-
     @staticmethod
-    def specialized(
-        *,
-        layer_cache: object,
+    def build(
+        common: MlaIndexContext,
+        index_history_limit: int,
+        tail: torch.Tensor | None,
         io_indices: tuple[torch.Tensor | None, torch.Tensor | None],
         triton_compatible: bool,
-    ) -> object | None: ...
-
-    @staticmethod
-    def build(common: MlaIndexContext, specialized: object | None) -> MlaIndexContext: ...
+    ) -> MlaIndexContext: ...
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class KPoolMlaIndexContext(MlaIndexContext):
-    """MLA index context with the typed state required by KPool."""
-
+    index_history_limit: int
     kpool: KPoolIndexContext | None = None
-
-
-class KPoolMlaIndexContextBuilder:
-    """Build the KPool specialization without coupling the backend to GLM."""
-
-    @staticmethod
-    def specialized(
-        *,
-        layer_cache: object,
-        io_indices: tuple[torch.Tensor | None, torch.Tensor | None],
-        triton_compatible: bool,
-    ) -> KPoolIndexContext | None:
-        tail = getattr(layer_cache, "kpool_tail", None)
-        if tail is None:
-            return None
-        read_indices, write_indices = io_indices
-        return KPoolIndexContext(
-            tail=tail,
-            tail_read_indices=read_indices,
-            tail_write_indices=write_indices,
-            triton_compatible=triton_compatible,
-        )
 
     @staticmethod
     def build(
         common: MlaIndexContext,
-        specialized: object | None,
+        index_history_limit: int,
+        tail: torch.Tensor | None,
+        io_indices: tuple[torch.Tensor | None, torch.Tensor | None],
+        triton_compatible: bool,
     ) -> KPoolMlaIndexContext:
-        if specialized is not None and not isinstance(specialized, KPoolIndexContext):
-            raise TypeError(f"expected KPoolIndexContext, got {type(specialized).__name__}")
-        return KPoolMlaIndexContext(
-            **{name: getattr(common, name) for name in _COMMON_CONTEXT_FIELDS},
-            kpool=specialized,
-        )
+        kpool = KPoolIndexContext(tail, *io_indices, triton_compatible) if tail is not None else None
+        return KPoolMlaIndexContext(**vars(common), index_history_limit=index_history_limit, kpool=kpool)

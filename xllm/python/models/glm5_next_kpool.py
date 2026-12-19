@@ -11,66 +11,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Fast torch implementation of kPool pooling (bit-exact equivalent to the original get_pooled_states).
-
-Uses ``F.embedding`` (a small [B, P, rate] index) to replace the flattened
-``gather(1, flat_idx)`` (a large [B, P*rate*D] int64 index): the set of
-selected elements is identical (safe already clamped), only saving the
-construction of and random access into a 4.19M-element index tensor.
-Microbenchmark 2.50ms -> 0.05ms (B=1, T=32768, D=128, rate=4, npu:1).
-This module stays pure torch with no xllm dependency, so unit tests can load it directly.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Sequence
+from itertools import pairwise
 
 import torch
 import torch.nn.functional as F
 
 
-def _gather_rows(src: torch.Tensor, safe_indices: torch.Tensor) -> torch.Tensor:
-    """src [B, T, D] (may be a strided view), safe_indices [B, P, R] -> [B, P, R, D]."""
-    if src.shape[0] == 1:
-        return F.embedding(safe_indices[0], src[0]).unsqueeze(0)
-    return torch.stack([F.embedding(safe_indices[b], src[b]) for b in range(src.shape[0])])
-
-
-def pooled_states(
-    packed_states: torch.Tensor, key_valid: torch.Tensor, ape: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Bit-exact identical to the full output of Glm5NextIndexer.get_pooled_states."""
-    rate, head_dim = ape.shape
-    keys, gate_scores, _ = torch.split(packed_states, [head_dim, head_dim, 1], dim=-1)
-    batch_size, total_len = keys.shape[:2]
-    device = keys.device
-    first_key = torch.where(
-        key_valid.any(-1),
-        key_valid.to(torch.int32).argmax(-1),
-        torch.full((batch_size,), total_len, dtype=torch.long, device=device),
-    )
-    n_pools = (total_len + rate - 1) // rate
-    pool_offsets = torch.arange(n_pools, device=device) * rate
-    slot_offsets = torch.arange(rate, device=device)
-    pool_indices = first_key[:, None, None] + pool_offsets[None, :, None] + slot_offsets[None, None, :]
-    slot_in_range = pool_indices < total_len
-    safe_indices = pool_indices.clamp(0, total_len - 1)
-    grouped_keys = _gather_rows(keys, safe_indices)  # [B, P, R, D]
-    grouped_gate_scores = _gather_rows(gate_scores, safe_indices)
-    slot_valid = (
-        key_valid.to(torch.uint8)
-        .gather(1, safe_indices.reshape(batch_size, -1))
-        .reshape(batch_size, n_pools, rate)
-        .to(torch.bool)
-        & slot_in_range
-    )
-    pool_valid = slot_valid.all(-1)
-    logits = grouped_gate_scores.float() + ape.float()[None, None]
-    logits = logits.masked_fill(~slot_valid[..., None], float("-inf"))
-    weights = torch.nan_to_num(logits.softmax(2)).to(grouped_keys.dtype)
-    pool_keys = (weights * grouped_keys).sum(2)
-    pool_indices = pool_indices.masked_fill(~slot_valid, -1)
-    return pool_keys, pool_indices, pool_valid
+def pooled_states(packed: torch.Tensor, ape: torch.Tensor) -> torch.Tensor:
+    rate, dim = ape.shape
+    complete = packed.size(1) // rate * rate
+    groups = packed[:, :complete].view(packed.size(0), complete // rate, rate, packed.size(2))
+    keys, gates, _ = torch.split(groups, [dim, dim, 1], dim=-1)
+    weights = (gates.float() + ape.float()).softmax(2).to(keys.dtype)
+    pooled = (weights * keys).sum(2)
+    return F.pad(pooled, (0, 0, 0, 1)) if complete < packed.size(1) else pooled
 
 
 def update_compressed_kpool(
@@ -83,22 +40,21 @@ def update_compressed_kpool(
     tail_read_ids: torch.Tensor,
     tail_write_ids: torch.Tensor,
     block_table: torch.Tensor,
-    query_lens: Sequence[int],
+    q_cu_seq_lens: Sequence[int],
     ape: torch.Tensor,
-    rate: int,
+    *,
     graph_mode: bool = False,
 ) -> None:
     """Complete compressed pools and then persist the current raw tail.
 
     ``raw_k``/``gate_scores``/``positions`` contain flattened, sequence-major
-    query rows. ``query_lens`` maps those rows back to logical requests; the
+    query rows. ``q_cu_seq_lens`` maps those rows back to logical requests; the
     block table may either have one row per request or one repeated row per
     query token (MTP verify). Read/write tail ids may differ for an out-of-place
     prefix-cache restore. Pool completion always runs before tail writes so a
     circular tail slot cannot overwrite a value still needed by this step.
     """
-    if rate <= 0:
-        raise ValueError("kPool compression rate must be positive")
+    rate = ape.size(0)
     if compressed_cache.ndim != 4 or compressed_cache.shape[2] != 1:
         raise ValueError("compressed kPool cache must have shape [blocks, pools_per_block, 1, dim]")
     if tail_cache.ndim != 4 or tail_cache.shape[1] != 2:
@@ -112,9 +68,10 @@ def update_compressed_kpool(
         raise ValueError("raw K and gate rows must have identical shapes")
     if flat_k.shape[0] != flat_positions.numel() or flat_k.shape[0] != flat_valid.numel():
         raise ValueError("kPool rows, positions, and validity must have equal lengths")
-    if len(query_lens) > tail_read_ids.numel() or len(query_lens) > tail_write_ids.numel():
+    num_requests = len(q_cu_seq_lens) - 1
+    if num_requests > tail_read_ids.numel() or num_requests > tail_write_ids.numel():
         raise ValueError("kPool query groups exceed available linear-state read/write ids")
-    if sum(query_lens) != flat_k.shape[0]:
+    if q_cu_seq_lens[-1] != flat_k.shape[0]:
         raise ValueError("kPool query groups must cover every token row")
 
     head_dim = flat_k.shape[-1]
@@ -138,27 +95,25 @@ def update_compressed_kpool(
             )
             .squeeze(0)
             .clone()
-            for request_idx in range(len(query_lens))
+            for request_idx in range(num_requests)
         ]
         if has_distinct_tail_io
         else []
     )
-    row_start = 0
 
     # Phase 1: every completion reads the old tail before any row overwrites it.
-    for request_idx, query_len in enumerate(query_lens):
+    for request_idx, (row_start, row_end) in enumerate(pairwise(q_cu_seq_lens)):
+        query_len = row_end - row_start
         if query_len < 0:
             raise ValueError("kPool query lengths must be non-negative")
-        row_end = row_start + query_len
         if query_len == 0:
-            row_start = row_end
             continue
         request_positions = flat_positions[row_start:row_end]
         request_k = flat_k[row_start:row_end]
         request_gate = flat_gate[row_start:row_end]
         request_valid = flat_valid[row_start:row_end]
         tail_read_id = flat_tail_read_ids[request_idx].to(torch.int64)
-        table_row = request_idx if block_table.shape[0] == len(query_lens) else row_start
+        table_row = request_idx if block_table.shape[0] == num_requests else row_start
         request_table = block_table[table_row].reshape(-1).to(torch.int64)
         # Phase 2 is the first write to tail_cache, so the pre-loop snapshot
         # is still current here: reuse it instead of re-reading tail_cache.
@@ -246,15 +201,12 @@ def update_compressed_kpool(
                 cache_slots.index_select(0, selected),
                 compressed.index_select(0, selected),
             )
-        row_start = row_end
 
     # Phase 2: persist current rows after every completion has consumed the old
     # tail. Sequential writes make wraparound deterministic for long chunks.
-    row_start = 0
-    for request_idx, query_len in enumerate(query_lens):
-        row_end = row_start + query_len
+    for request_idx, (row_start, row_end) in enumerate(pairwise(q_cu_seq_lens)):
+        query_len = row_end - row_start
         if query_len == 0:
-            row_start = row_end
             continue
         tail_write_id = flat_tail_write_ids[request_idx].to(torch.int64)
         safe_tail_write_id = tail_write_id.clamp(0, tail_cache.shape[0] - 1)
@@ -282,7 +234,6 @@ def update_compressed_kpool(
                 ),
             )
         tail_cache.index_copy_(0, tail_write_index, destination_tail.unsqueeze(0))
-        row_start = row_end
 
 
 def append_causal_tail(
@@ -308,28 +259,10 @@ def append_causal_tail(
     return torch.gather(combined, dim=-1, index=pack_order)
 
 
-def read_pools(pool_cache: torch.Tensor, block_table: torch.Tensor, kv_lens: torch.Tensor, n_pools: int, rate: int):
-    """Direct read of the pool cache -> ``(pool_keys [B,P,D], pool_indices [B,P,rate] int64,
-    pool_valid [B,P] bool)``.
-
-    ``pool_valid = 4(p+1) <= kv_len`` is equivalent to the old path's "4 slots all valid";
-    the -1 mask of ``pool_indices`` reuses the old ``slot_valid`` semantics
-    (``4p+s >= kv_len[b]`` -> set to -1, per sequence).
-    """
-    pool_bs = pool_cache.shape[1]
-    head_dim = pool_cache.shape[-1]
-    device = pool_cache.device
-    B = block_table.shape[0]
-    pool_flat = pool_cache.reshape(-1, head_dim)
-    offs = torch.arange(n_pools, device=device)
-    # [B, P] = bt[b, p // pool_bs] * pool_bs + p % pool_bs
-    blk = (offs // pool_bs).clamp(max=block_table.shape[1] - 1)
-    pool_slots = block_table[:, blk].clamp(min=0) * pool_bs + offs[None, :] % pool_bs
-    pool_keys = pool_flat[pool_slots.reshape(-1)].reshape(B, n_pools, head_dim)
-    slot_off = torch.arange(rate, device=device)
-    member = offs[:, None] * rate + slot_off[None, :]  # [P, rate]
-    # -1 mask aligns with the old slot_valid (key_valid & in_range): mask per sequence by kv_len
-    member_b = member[None].expand(B, -1, -1)
-    pool_indices = member_b.masked_fill(member_b >= kv_lens.reshape(-1, 1, 1), -1).contiguous()
-    pool_valid = (offs[None, :] + 1) * rate <= kv_lens.reshape(-1, 1)
-    return pool_keys, pool_indices, pool_valid
+def read_pools(pool_cache: torch.Tensor, block_table: torch.Tensor, n_pools: int) -> torch.Tensor:
+    page_size = pool_cache.size(1)
+    pages = block_table[:, : (n_pools + page_size - 1) // page_size].clamp(0, pool_cache.size(0) - 1)
+    slots = pages.to(torch.int64).unsqueeze(-1) * page_size + torch.arange(page_size, device=pool_cache.device)
+    rows = slots.flatten(1)[:, :n_pools]
+    values = pool_cache.reshape(-1, pool_cache.size(-1)).index_select(0, rows.flatten())
+    return values.view(*rows.shape, pool_cache.size(-1))

@@ -26,6 +26,7 @@ namespace {
 constexpr int32_t kThreadsPerBlock = 256;
 constexpr int64_t kMaxBlocksPerLaunch = 4096;
 
+template <bool CopyLengths>
 __global__ void llm_decode_metadata_update_kernel(
     LlmDecodeMetadataUpdateParams params,
     int64_t max_work_size) {
@@ -44,24 +45,32 @@ __global__ void llm_decode_metadata_update_kernel(
       params.dst_new_cache_slots[idx] = -1;
     }
     if (idx < params.actual_batch_size + 1) {
-      params.dst_kv_seq_lens[idx] = params.src_kv_seq_lens[idx];
+      if constexpr (CopyLengths) {
+        params.dst_kv_seq_lens[idx] = params.src_kv_seq_lens[idx];
+      }
       params.dst_paged_kv_indptr[idx] = params.src_paged_kv_indptr[idx];
     }
     if (idx >= params.actual_batch_size + 1 &&
         idx < params.padded_num_requests_ + 1) {
-      params.dst_kv_seq_lens[idx] =
-          params.src_kv_seq_lens[params.actual_batch_size];
+      if constexpr (CopyLengths) {
+        params.dst_kv_seq_lens[idx] =
+            params.src_kv_seq_lens[params.actual_batch_size];
+      }
       params.dst_paged_kv_indptr[idx] =
           params.src_paged_kv_indptr[params.actual_batch_size];
     }
     if (idx < params.actual_batch_size) {
-      params.dst_kv_seq_lens_delta[idx] =
-          params.src_kv_seq_lens[idx + 1] - params.src_kv_seq_lens[idx];
+      if constexpr (CopyLengths) {
+        params.dst_kv_seq_lens_delta[idx] =
+            params.src_kv_seq_lens[idx + 1] - params.src_kv_seq_lens[idx];
+      }
       params.dst_paged_kv_last_page_len[idx] =
           params.src_paged_kv_last_page_len[idx];
     }
     if (idx >= params.actual_batch_size && idx < params.padded_num_requests_) {
-      params.dst_kv_seq_lens_delta[idx] = 0;
+      if constexpr (CopyLengths) {
+        params.dst_kv_seq_lens_delta[idx] = 0;
+      }
       params.dst_paged_kv_last_page_len[idx] = 1;
     }
     if (idx < params.actual_indices_size) {
@@ -93,10 +102,13 @@ void update_llm_decode_metadata(const LlmDecodeMetadataUpdateParams& params,
   const int64_t num_blocks = std::min<int64_t>(
       (max_work_size + kThreadsPerBlock - 1) / kThreadsPerBlock,
       kMaxBlocksPerLaunch);
-  llm_decode_metadata_update_kernel<<<static_cast<uint32_t>(num_blocks),
-                                      kThreadsPerBlock,
-                                      /*shared_mem_bytes=*/0,
-                                      stream>>>(params, max_work_size);
+  if (params.src_kv_seq_lens) {
+    llm_decode_metadata_update_kernel<true>
+        <<<num_blocks, kThreadsPerBlock, 0, stream>>>(params, max_work_size);
+  } else {
+    llm_decode_metadata_update_kernel<false>
+        <<<num_blocks, kThreadsPerBlock, 0, stream>>>(params, max_work_size);
+  }
   const cudaError_t error = cudaGetLastError();
   CHECK_EQ(error, cudaSuccess)
       << "llm_decode_metadata_update kernel launch failed: "

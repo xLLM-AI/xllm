@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from itertools import accumulate
+from itertools import pairwise
 from typing import Sequence
 
 import torch
@@ -33,10 +33,9 @@ class DeepseekV4CpContext:
     local_row_indices: torch.Tensor
     restore_indices: torch.Tensor
     tokens_per_rank: list[int]
-    local_q_seq_lens: list[int]
+    local_q_cu_seq_lens: list[int]
     local_kv_seq_lens: list[int]
-    local_kv_cu_seq_lens: torch.Tensor
-    global_q_cu_seq_lens: torch.Tensor
+    global_lengths: tuple[torch.Tensor, torch.Tensor] = field(init=False, repr=False, compare=False)
     global_rope_by_ratio: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
 
     def shard_rows(self, global_tensor: torch.Tensor) -> torch.Tensor:
@@ -58,24 +57,24 @@ class DeepseekV4CpContext:
 def build_deepseek_v4_cp_context(
     cp_size: int,
     cp_rank: int,
-    global_q_seq_lens: Sequence[int],
+    global_q_cu_seq_lens: Sequence[int],
     global_kv_seq_lens: Sequence[int],
     device: torch.device | None = None,
 ) -> DeepseekV4CpContext | None:
     """Build a contiguous DeepSeek-V4 CP plan for one prefill forward."""
     if cp_size <= 1:
         return None
-    if len(global_q_seq_lens) != len(global_kv_seq_lens):
+    if len(global_q_cu_seq_lens) != len(global_kv_seq_lens) + 1:
         raise ValueError(
             "DeepSeek-V4 CP expects one kv length per q length: "
-            f"{len(global_q_seq_lens)} q vs {len(global_kv_seq_lens)} kv"
+            f"{len(global_q_cu_seq_lens) - 1} q vs {len(global_kv_seq_lens)} kv"
         )
 
     rows_by_rank: list[list[int]] = [[] for _ in range(cp_size)]
-    local_q: list[int] = []
+    local_q = [0]
     local_kv: list[int] = []
-    offset = 0
-    for q_len, kv_len in zip(global_q_seq_lens, global_kv_seq_lens, strict=False):
+    for (offset, stop), kv_len in zip(pairwise(global_q_cu_seq_lens), global_kv_seq_lens, strict=True):
+        q_len = stop - offset
         if not 0 <= q_len <= kv_len:
             message = f"DeepSeek-V4 CP expects 0 <= query length <= KV length, got {q_len} and {kv_len}"
             raise ValueError(message)
@@ -85,9 +84,8 @@ def build_deepseek_v4_cp_context(
             end = min(start + segment, q_len)
             rows.extend(range(offset + start, offset + end))
             if rank == cp_rank:
-                local_q.append(end - start)
+                local_q.append(local_q[-1] + end - start)
                 local_kv.append(kv_len - q_len + end)
-        offset += q_len
     tokens_per_rank = [len(rows) for rows in rows_by_rank]
     if min(tokens_per_rank) == 0:
         return None
@@ -101,8 +99,6 @@ def build_deepseek_v4_cp_context(
         local_row_indices=torch.tensor(rows_by_rank[cp_rank], dtype=torch.int64).to(device),
         restore_indices=restore.to(device),
         tokens_per_rank=tokens_per_rank,
-        local_q_seq_lens=local_q,
+        local_q_cu_seq_lens=local_q,
         local_kv_seq_lens=local_kv,
-        local_kv_cu_seq_lens=torch.tensor(list(accumulate(local_kv, initial=0)), dtype=torch.int32).to(device),
-        global_q_cu_seq_lens=torch.tensor(list(accumulate(global_q_seq_lens, initial=0)), dtype=torch.int32).to(device),
     )

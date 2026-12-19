@@ -27,7 +27,6 @@ pytest.importorskip("torch_npu")
 
 from xllm.python.attention.backend import AttentionMetadata
 from xllm.python.attention.mla_index_context import KPoolIndexContext, KPoolMlaIndexContext
-from xllm.python.layers.attention import Attention
 from xllm.python.model_executor.forward_context import (
     AclGraphExecutionState,
     ForwardContext,
@@ -48,10 +47,11 @@ class _IndexHistory:
     def context(self, positions: torch.Tensor, length: int) -> KPoolMlaIndexContext:
         return KPoolMlaIndexContext(
             index_cache=self.cache,
+            index_history_limit=length,
             slot_mapping=positions,
             block_table=self.block_table,
-            actual_seq_q=torch.tensor([positions.numel()], device=positions.device),
-            actual_seq_kv=torch.tensor([length], device=positions.device),
+            q_cu_seq_lens=torch.tensor([0, positions.numel()], device=positions.device),
+            kv_seq_lens=torch.tensor([length], device=positions.device),
             index_cache_scale=None,
             get_quant_indexer_metadata=MagicMock(),
             update_index_cache=lambda rows, scales: None,
@@ -79,7 +79,7 @@ def test_pd_kpool_decode_uses_transferred_history(prompt_length: int, graph_mode
     )
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(29)
-        indexer = Glm5NextIndexer(cfg, 0, torch.device("cpu")).to(torch.bfloat16)
+        indexer = Glm5NextIndexer(cfg, torch.device("cpu")).to(torch.bfloat16)
         # Linear/LayerNorm constructors initialize their weights and APE is
         # zero-filled. The compression gate is the only empty Parameter.
         nn.init.normal_(indexer.index_kpool_compress_gate)
@@ -91,10 +91,10 @@ def test_pd_kpool_decode_uses_transferred_history(prompt_length: int, graph_mode
         torch.tensor([[3, 1, 4, 2]]),
     )
     prompt_positions = torch.arange(prompt_length)
-    raw_k, raw_gate = indexer.get_kpool_states(hidden[:, :prompt_length])
+    prompt = hidden[0, :prompt_length]
     update_compressed_kpool(
-        raw_k.squeeze(0),
-        raw_gate.squeeze(0),
+        indexer.k_norm(indexer.wk(prompt)),
+        nn.functional.linear(prompt, indexer.index_kpool_compress_gate),
         torch.ones(prompt_length, dtype=torch.bool),
         prompt_positions,
         source.cache,
@@ -102,12 +102,10 @@ def test_pd_kpool_decode_uses_transferred_history(prompt_length: int, graph_mode
         torch.tensor([1], dtype=torch.int32),
         torch.tensor([1], dtype=torch.int32),
         source.block_table,
-        [prompt_length],
+        [0, prompt_length],
         indexer.index_kpool_compress_ape,
-        cfg.index_kpool,
     )
     target = _IndexHistory(source.cache.clone(), source.kpool_tail.clone(), source.block_table)
-    layer = Attention(2, 1, 4, 0, 0)
 
     def _select(history: _IndexHistory, step: int) -> torch.Tensor:
         position = torch.tensor([prompt_length + step])
@@ -125,8 +123,6 @@ def test_pd_kpool_decode_uses_transferred_history(prompt_length: int, graph_mode
                 position,
                 torch.ones(1, 1, dtype=torch.bool),
                 history.context(position, prompt_length + step + 1),
-                layer,
-                history,
             )
 
     for step in range(2):

@@ -61,22 +61,14 @@ def cp_host_seq_lens(
     metadata: AttentionMetadata,
     *,
     include_prefix: bool,
-) -> tuple[list[int], list[int]]:
-    """Per-sequence query and KV lengths for the packed prefill batch.
-
-    Read the host-side, non-cumulative lengths without a D2H copy. MLA chunked
-    prefill keeps the full KV length so its cached prefix is visible; non-MLA
-    CP preserves the existing query-only contract by using the query length for
-    both values.
-    """
+) -> tuple[Sequence[int], list[int] | None]:
     q_cu_seq_lens = metadata.q_cu_seq_lens_host_values
-    query = [end - start for start, end in pairwise(q_cu_seq_lens)]
     if not include_prefix:
-        return query, query
+        return q_cu_seq_lens, None
     kv_lens = metadata.kv_seq_lens_host
     if kv_lens is None:
         raise RuntimeError("Python Context-Parallel requires host KV sequence lengths")
-    return query, cast("list[int]", kv_lens.tolist())  # pyright: ignore[reportUnknownMemberType]
+    return q_cu_seq_lens, cast("list[int]", kv_lens.tolist())  # pyright: ignore[reportUnknownMemberType]
 
 
 @dataclass(frozen=True)
@@ -86,7 +78,7 @@ class CpContext:
     All index tensors live on the target device and use int64 (torch gather /
     index_select require int64 indices). Sequence-length metadata retains host
     int lists for FIA interfaces that require them and prebuilds the device
-    int32 forms consumed by sparse MLA. Cumulative lengths omit a leading 0.
+    int32 forms consumed by sparse MLA.
     """
 
     cp_size: int
@@ -110,19 +102,13 @@ class CpContext:
     # from the local packed hidden and, reused as a scatter index, writes the
     # FIA output back into the [total_local] layout (padding rows stay zero).
     query_index: torch.Tensor
-    # FIA host actual_seq_lengths: real query count of each non-empty
-    # (sequence, half) segment, cumulative.
     q_cu_seqlens: list[int]
     # Device form consumed by sparse MLA in every layer.
     q_cu_seqlens_tensor: torch.Tensor
-    # [sum(kv_cu_seqlens)] index into the global-order KV selecting each
+    # Index into the global-order KV selecting each
     # segment's causal prefix [0, prefix_len), packed in the same segment order
     # as query_index.
     kv_gather_index: torch.Tensor
-    # FIA actual_seq_lengths_kv: causal-prefix length of each segment,
-    # cumulative. prefix_len == segment_start + query_count, so with
-    # sparse_mode=3 query row i attends KV [0, segment_start + i] exactly.
-    kv_cu_seqlens: list[int]
     # Original block-table row for each non-empty (sequence, half) segment.
     segment_seq_indices: torch.Tensor
     # Host absolute KV prefix length for each non-empty (sequence, half)
@@ -135,19 +121,14 @@ class CpContext:
 
 
 def build_cp_context(
-    q_seq_lens: Sequence[int],
-    kv_seq_lens: Sequence[int],
+    q_cu_seq_lens: Sequence[int],
+    kv_seq_lens: Sequence[int] | None,
     cp_size: int,
     cp_rank: int,
     device: torch.device,
 ) -> CpContext:
     """Build a zigzag CP context from per-sequence lengths.
 
-    ``q_seq_lens`` and ``kv_seq_lens`` are per-request lengths in packed batch
-    order. Their difference is the already-cached prefix for chunked prefill.
-    The index math runs in the ``xllm_kernel::build_cp_context`` C++ op (host
-    scalar loops are far cheaper there than in Python on the prefill critical
-    path); this wrapper just packs the returned tensors into a ``CpContext``.
     Returns index tensors on ``device``.
     """
     (
@@ -158,12 +139,11 @@ def build_cp_context(
         query_index,
         kv_gather_index,
         q_cu_seqlens,
-        kv_cu_seqlens,
         segment_seq_indices,
         segment_kv_seq_lens,
         total_local,
     ) = _build_cp_indices(
-        q_seq_lens,
+        q_cu_seq_lens,
         kv_seq_lens,
         cp_size,
         cp_rank,
@@ -182,7 +162,6 @@ def build_cp_context(
         q_cu_seqlens=q_cu_seqlens,
         q_cu_seqlens_tensor=torch.tensor(q_cu_seqlens, dtype=torch.int32, device=device),
         kv_gather_index=kv_gather_index,
-        kv_cu_seqlens=kv_cu_seqlens,
         segment_seq_indices=segment_seq_indices,
         segment_kv_seq_lens=segment_kv_seq_lens,
         segment_kv_seq_lens_tensor=torch.tensor(
@@ -190,7 +169,8 @@ def build_cp_context(
             dtype=torch.int32,
             device=device,
         ),
-        has_prefix=any(kv != q for q, kv in zip(q_seq_lens, kv_seq_lens, strict=True)),
+        has_prefix=kv_seq_lens is not None
+        and any(kv != end - start for (start, end), kv in zip(pairwise(q_cu_seq_lens), kv_seq_lens, strict=True)),
     )
 
 

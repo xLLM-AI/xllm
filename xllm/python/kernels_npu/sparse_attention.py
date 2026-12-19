@@ -18,13 +18,13 @@ from __future__ import annotations
 
 import torch
 from xllm_kernel.ops.attention import dsa as _dsa_attention
-from xllm_kernel.ops.attention.dsa.indexer import lightning_indexer, lightning_indexer_out
+from xllm_kernel.ops.attention.dsa.indexer import lightning_indexer_out as _lightning_indexer_out
 from xllm_kernel.ops.attention.dsa.indexer import pool_key_indexer as _pool_key_indexer
 from xllm_kernel.ops.attention.dsa.indexer import (
     quant_lightning_indexer as quant_lightning_indexer,
 )
 from xllm_kernel.ops.attention.dsa.indexer import (
-    quant_lightning_indexer_metadata as quant_lightning_indexer_metadata,
+    quant_lightning_indexer_metadata as _quant_lightning_indexer_metadata,
 )
 from xllm_kernel.ops.attention.dsa.indexer import (
     scatter_nd_update as scatter_nd_update,
@@ -39,425 +39,136 @@ def pool_key_indexer(
     query: torch.Tensor,
     pool_key: torch.Tensor,
     weights: torch.Tensor,
-    pool_tail_k: torch.Tensor,
+    kv_seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
     topk: int,
     pool_size: int,
-    *,
-    return_value: bool = False,
-    q_descale: torch.Tensor | None = None,
-    k_descale: torch.Tensor | None = None,
-    actual_seq_q: torch.Tensor | None = None,
-    actual_seq_k: torch.Tensor | None = None,
-    block_table: torch.Tensor | None = None,
-    layout_q: str = "BSND",
-    layout_k: str = "BSND",
-    quant_mode: int = -1,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run CANN's fused pool-key indexer for supported layouts."""
-    if layout_q == "BSND":
-        if query.dim() != 4 or query.size(-1) != 128 or query.numel() == 0:
-            raise ValueError("query must have shape [B, S1, N1, 128]")
-        batch_size = query.size(0)
-        expected_weights_shape = query.shape[:3]
-        if actual_seq_q is not None:
-            raise ValueError("actual_seq_q is only valid for TND")
-    elif layout_q == "TND":
-        if query.dim() != 3 or query.size(-1) != 128 or query.numel() == 0:
-            raise ValueError("query must have shape [T1, N1, 128]")
-        if actual_seq_q is None:
-            raise ValueError("layout_q=TND requires actual_seq_q")
-        if actual_seq_q.dtype != torch.int32 or actual_seq_q.dim() != 1:
-            raise TypeError("actual_seq_q must be a rank-1 int32 tensor")
-        batch_size = pool_tail_k.numel()
-        expected_weights_shape = query.shape[:2]
-    else:
-        raise ValueError("layout_q must be BSND or TND")
-
-    if layout_k == "BSND":
-        if (
-            pool_key.dim() != 4
-            or pool_key.size(0) != batch_size
-            or pool_key.size(2) != 1
-            or pool_key.size(-1) != 128
-            or pool_key.numel() == 0
-        ):
-            raise ValueError("pool_key must have shape [B, S2, 1, 128]")
-        if actual_seq_k is not None or block_table is not None:
-            raise ValueError("actual_seq_k/block_table are not valid for BSND")
-    elif layout_k == "TND":
-        if pool_key.dim() != 3 or pool_key.size(1) != 1 or pool_key.size(-1) != 128 or pool_key.numel() == 0:
-            raise ValueError("pool_key must have shape [T2, 1, 128]")
-        if actual_seq_k is None:
-            raise ValueError("layout_k=TND requires actual_seq_k")
-        if actual_seq_k.dtype != torch.int32 or actual_seq_k.dim() != 1:
-            raise TypeError("actual_seq_k must be a rank-1 int32 tensor")
-        if block_table is not None:
-            raise ValueError("block_table is only valid for PA_BBND")
-    elif layout_k == "PA_BBND":
-        if pool_key.dim() != 4 or pool_key.size(2) != 1 or pool_key.size(-1) != 128 or pool_key.numel() == 0:
-            raise ValueError("pool_key must have shape [block_num, block_size, 1, 128]")
-        if (
-            actual_seq_k is None
-            or block_table is None
-            or actual_seq_k.dtype != torch.int32
-            or actual_seq_k.dim() != 1
-            or block_table.dtype != torch.int32
-            or block_table.dim() != 2
-            or actual_seq_k.numel() != batch_size
-            or block_table.size(0) != batch_size
-        ):
-            raise ValueError("PA_BBND requires per-batch int32 actual_seq_k and block_table")
-    else:
-        raise ValueError("layout_k must be BSND, TND, or PA_BBND")
-    if weights.shape != expected_weights_shape:
-        raise ValueError("weights shape must match query layout")
+) -> torch.Tensor:
+    if pool_key.ndim != 4 or pool_key.shape[2:] != (1, 128) or pool_key.numel() == 0:
+        raise ValueError("pool_key must have shape [block_num, block_size, 1, 128]")
     if query.dtype not in (torch.float16, torch.bfloat16):
-        raise TypeError("query must be float16 or bfloat16")
-    if pool_key.dtype != query.dtype or weights.dtype != query.dtype:
-        raise TypeError("query, pool_key, and weights must have the same dtype")
-    if pool_tail_k.dtype != torch.int32 or pool_tail_k.dim() != 1:
-        raise TypeError("pool_tail_k must be a rank-1 int32 tensor")
-    if quant_mode not in (-1, 0, 1):
-        raise ValueError("quant_mode must be -1, 0, or 1")
-    if quant_mode == -1 and (q_descale is not None or k_descale is not None):
-        raise ValueError("q_descale/k_descale require quant_mode >= 0")
-    if q_descale is not None:
-        if q_descale.dtype != torch.float32 or q_descale.shape != query.shape[:-1]:
-            raise ValueError("q_descale must be float32 with query.shape[:-1]")
-    if k_descale is not None:
-        if k_descale.dtype != torch.float32 or k_descale.shape != pool_key.shape[:-1]:
-            raise ValueError("k_descale must be float32 with pool_key.shape[:-1]")
-    inputs = (
-        pool_key,
-        weights,
-        pool_tail_k,
-        q_descale,
-        k_descale,
-        actual_seq_q,
-        actual_seq_k,
-        block_table,
-    )
-    if query.device.type != "npu" or any(tensor.device != query.device for tensor in inputs if tensor is not None):
+        raise TypeError("pool indexer requires float16 or bfloat16 queries")
+    if block_table.ndim != 2:
+        raise ValueError("pool indexer requires a two-dimensional block table")
+    if any(t.device != query.device for t in (pool_key, weights, kv_seq_lens, block_table)):
         raise ValueError("all inputs must be on the same NPU device")
-    if pool_tail_k.numel() != batch_size:
-        raise ValueError("pool_tail_k must have one element per batch")
-    if actual_seq_q is not None and actual_seq_q.numel() not in (
-        batch_size,
-        batch_size + 1,
-    ):
-        raise ValueError("actual_seq_q must contain one length per batch")
-    if (
-        actual_seq_k is not None
-        and layout_k == "TND"
-        and actual_seq_k.numel()
-        not in (
-            batch_size,
-            batch_size + 1,
-        )
-    ):
-        raise ValueError("actual_seq_k must contain one length per batch")
-    # The CANN wheel accepts cumulative sequence ends without the optional
-    # leading zero. Keep the public README-compatible B+1 form, but normalize
-    # it before dispatch using shape-only slicing (graph-safe).
-    if actual_seq_q is not None and actual_seq_q.numel() == batch_size + 1:
-        actual_seq_q = actual_seq_q[1:]
-    if actual_seq_k is not None and layout_k == "TND" and actual_seq_k.numel() == batch_size + 1:
-        actual_seq_k = actual_seq_k[1:]
-    if actual_seq_q is not None:
-        actual_seq_q = actual_seq_q.contiguous()
-    if actual_seq_k is not None:
-        actual_seq_k = actual_seq_k.contiguous()
-    if block_table is not None:
-        block_table = block_table.contiguous()
-    if pool_size < 1 or pool_size > 128:
-        raise ValueError("pool_size must be in [1, 128]")
-    if topk < 1 or topk > 8192 or topk % pool_size != 0:
-        raise ValueError("topk must be in [1, 8192] and divisible by pool_size")
-    return _pool_key_indexer(
+    indices, _ = _pool_key_indexer(
         query,
         pool_key,
-        weights,
-        pool_tail_k,
-        q_descale=q_descale,
-        k_descale=k_descale,
-        actual_seq_q=actual_seq_q,
-        actual_seq_k=actual_seq_k,
-        block_table=block_table,
-        layout_q=layout_q,
-        layout_k=layout_k,
+        (weights * (query.size(2) ** -0.5)).to(query.dtype),
+        torch.remainder(kv_seq_lens, pool_size),
+        actual_seq_k=torch.div(kv_seq_lens, pool_size, rounding_mode="floor"),
+        block_table=block_table.to(dtype=torch.int32).contiguous(),
+        layout_k="PA_BBND",
         topk=topk,
         pool_size=pool_size,
-        mask_mode=3,
-        quant_mode=quant_mode,
-        return_value=return_value,
+    )
+    return indices.reshape(*query.shape[:2], -1)
+
+
+def quant_lightning_indexer_metadata(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    q_cu_seq_lens: torch.Tensor,
+    kv_seq_lens: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    sparse_count: int,
+) -> torch.Tensor:
+    return _quant_lightning_indexer_metadata(
+        query.size(-2),
+        key.size(2),
+        query.size(-1),
+        q_cu_seq_lens,
+        kv_seq_lens,
+        max_seqlen_q,
+        max_seqlen_k,
+        sparse_count,
+        1,
+    )
+
+
+def lightning_indexer(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    weights: torch.Tensor,
+    q_cu_seq_lens: torch.Tensor,
+    kv_seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    selected_count: int,
+) -> torch.Tensor:
+    shape = (query.size(0), key.size(2) if key.ndim >= 3 else 1, selected_count)
+    return _lightning_indexer_out(
+        query,
+        key,
+        weights,
+        q_cu_seq_lens[1:],
+        kv_seq_lens,
+        block_table,
+        "TND",
+        "PA_BSND",
+        selected_count,
+        3,
+        9223372036854775807,
+        9223372036854775807,
+        False,
+        torch.empty(shape, dtype=torch.int32, device=query.device),
+        torch.empty(shape, dtype=torch.bfloat16, device=query.device),
     )
 
 
 def sparse_flash_attention(
     query: torch.Tensor,
     key: torch.Tensor,
-    value: torch.Tensor,
     sparse_indices: torch.Tensor,
-    block_table: torch.Tensor | None,
-    actual_seq_lengths_query: torch.Tensor | None,
-    actual_seq_lengths_kv: torch.Tensor | None,
+    block_table: torch.Tensor,
+    q_cu_seq_lens: torch.Tensor,
+    kv_seq_lens: torch.Tensor,
     query_rope: torch.Tensor | None,
     key_rope: torch.Tensor | None,
     scale_value: float,
-    sparse_block_size: int,
-    layout_query: str,
-    layout_kv: str,
-    sparse_mode: int,
-) -> torch.Tensor:
-    """Attend to the key blocks selected by :func:`lightning_indexer`.
-
-    Args:
-        query: Query tensor laid out as ``layout_query``.
-        key: Key cache laid out as ``layout_kv``.
-        value: Value cache laid out as ``layout_kv``.
-        sparse_indices: Key blocks selected per query.
-        block_table: Paged cache block table, or ``None``.
-        actual_seq_lengths_query: Query length of every sequence, or ``None``.
-        actual_seq_lengths_kv: Key length of every sequence, or ``None``.
-        query_rope: Rotary part of the query, or ``None``.
-        key_rope: Rotary part of the key, or ``None``.
-        scale_value: Softmax scale.
-        sparse_block_size: Keys per selected block.
-        layout_query: Query layout, ``"TND"`` or ``"BSND"``.
-        layout_kv: Key and value layout.
-        sparse_mode: Sparse masking mode.
-
-    Returns:
-        Attention output with the shape and dtype of ``query``.
-
-    Both MLA flavours use ``attention_mode=2`` (MLA-absorb: KV is a single
-    shared tensor). RoPE inputs use the dedicated xLLM LSE interface to avoid
-    the incompatible legacy custom ``aclnnSparseFlashAttention`` symbol.
-    The RoPE part is carried out-of-band in ``query_rope``/``key_rope``:
-
-    * Absorbed / NoPE MLA (GLM-5.3-Flash): ``query_rope`` and ``key_rope``
-      are both ``None`` (no rotary part at all).
-    * RoPE MLA (DeepSeek-V3/V4, GLM-5.2): the rotary part is in
-      ``query_rope``/``key_rope``; the op applies it within the absorbed
-      MLA contract.
-    """
-    output, _, _ = sparse_flash_attention_lse(
-        query,
-        key,
-        value,
-        sparse_indices,
-        scale_value=scale_value,
-        block_table=block_table,
-        actual_seq_lengths_query=actual_seq_lengths_query,
-        actual_seq_lengths_kv=actual_seq_lengths_kv,
-        query_rope=query_rope,
-        key_rope=key_rope,
-        sparse_block_size=sparse_block_size,
-        layout_query=layout_query,
-        layout_kv=layout_kv,
-        sparse_mode=sparse_mode,
-        attention_mode=2,
-        return_softmax_lse=False,
-    )
-    return output
-
-
-def _validate_sparse_attention_output(query: torch.Tensor, output: torch.Tensor) -> None:
-    if output.shape != query.shape:
-        raise ValueError("sparse attention output shape must match query shape")
-    if output.dtype != query.dtype:
-        raise ValueError("sparse attention output dtype must match query dtype")
-    if output.device != query.device:
-        raise ValueError("sparse attention output device must match query device")
-    if not output.is_contiguous():
-        raise ValueError("sparse attention output must be contiguous")
-
-
-def sparse_flash_attention_out(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    sparse_indices: torch.Tensor,
-    block_table: torch.Tensor | None,
-    actual_seq_lengths_query: torch.Tensor | None,
-    actual_seq_lengths_kv: torch.Tensor | None,
-    query_rope: torch.Tensor | None,
-    key_rope: torch.Tensor | None,
-    scale_value: float,
-    sparse_block_size: int,
-    layout_query: str,
-    layout_kv: str,
-    output: torch.Tensor,
-) -> torch.Tensor:
-    """Apply causal attention to selected blocks and write the output into ``output``."""
-    _validate_sparse_attention_output(query, output)
-    sparse_mode = 3
-    if (query_rope is None) != (key_rope is None):
-        raise ValueError("query_rope and key_rope must both be present or absent")
-    if query_rope is not None and layout_query == "TND" and layout_kv == "PA_BSND":
-        return _dsa_attention.sparse_flash_attention_lse_out(
-            query,
-            key,
-            value,
-            sparse_indices,
-            block_table,
-            actual_seq_lengths_query,
-            actual_seq_lengths_kv,
-            query_rope,
-            key_rope,
-            scale_value,
-            sparse_block_size,
-            layout_query,
-            layout_kv,
-            sparse_mode,
-            output,
-        )
-    # Keep the allocating entry's backend selection for unsupported out layouts.
-    npu_out = sparse_flash_attention(
-        query,
-        key,
-        value,
-        sparse_indices,
-        scale_value=scale_value,
-        block_table=block_table,
-        actual_seq_lengths_query=actual_seq_lengths_query,
-        actual_seq_lengths_kv=actual_seq_lengths_kv,
-        query_rope=query_rope,
-        key_rope=key_rope,
-        sparse_block_size=sparse_block_size,
-        layout_query=layout_query,
-        layout_kv=layout_kv,
-        sparse_mode=sparse_mode,
-    )
-    output.copy_(npu_out)
-    return output
-
-
-def sparse_flash_attention_lse_out(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    sparse_indices: torch.Tensor,
-    block_table: torch.Tensor | None,
-    actual_seq_lengths_query: torch.Tensor | None,
-    actual_seq_lengths_kv: torch.Tensor | None,
-    query_rope: torch.Tensor | None,
-    key_rope: torch.Tensor | None,
-    scale_value: float,
-    sparse_block_size: int,
-    layout_query: str,
-    layout_kv: str,
-    sparse_mode: int,
-    output: torch.Tensor,
-) -> torch.Tensor:
-    """Run sparse attention directly into a caller-owned output buffer."""
-    _validate_sparse_attention_output(query, output)
-    return _dsa_attention.sparse_flash_attention_lse_out(
-        query,
-        key,
-        value,
-        sparse_indices,
-        block_table,
-        actual_seq_lengths_query,
-        actual_seq_lengths_kv,
-        query_rope,
-        key_rope,
-        scale_value,
-        sparse_block_size,
-        layout_query,
-        layout_kv,
-        sparse_mode,
-        output,
-    )
-
-
-def sparse_flash_attention_lse(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    sparse_indices: torch.Tensor,
-    block_table: torch.Tensor | None,
-    actual_seq_lengths_query: torch.Tensor | None,
-    actual_seq_lengths_kv: torch.Tensor | None,
-    query_rope: torch.Tensor | None,
-    key_rope: torch.Tensor | None,
-    scale_value: float,
-    sparse_block_size: int,
-    layout_query: str,
-    layout_kv: str,
-    sparse_mode: int,
-    pre_tokens: int = 9223372036854775807,
-    next_tokens: int = 9223372036854775807,
-    attention_mode: int = 2,
+    *,
     return_softmax_lse: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Attend to selected blocks and optionally return softmax max/sum for LSE merge.
-
-    Select the interface before execution. The custom RoPE operator has a
-    distinct ACLNN symbol; the same-name legacy SFA symbol has a shorter ABI
-    than the native CANN interface and can shadow it in custom OPP installs.
-    NoPE models keep the native interface because the custom LSE kernel
-    requires RoPE tensors.
-    """
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     if (query_rope is None) != (key_rope is None):
         raise ValueError("query_rope and key_rope must both be present or absent")
+    sparse_mode = 0 if return_softmax_lse else 3
     if query_rope is not None:
-        return _dsa_attention.sparse_flash_attention_lse(
+        output, maximum, total = _dsa_attention.sparse_flash_attention_lse(
             query,
             key,
-            value,
+            key,
             sparse_indices,
             block_table,
-            actual_seq_lengths_query,
-            actual_seq_lengths_kv,
+            q_cu_seq_lens[1:],
+            kv_seq_lens,
             query_rope,
             key_rope,
             scale_value,
-            sparse_block_size,
-            layout_query,
-            layout_kv,
+            1,
+            "TND",
+            "PA_BSND",
             sparse_mode,
-            pre_tokens,
-            next_tokens,
-            attention_mode,
-            return_softmax_lse,
+            return_softmax_lse=return_softmax_lse,
         )
-    output, softmax_max, softmax_sum = torch.ops.npu.npu_sparse_flash_attention(
-        query,
-        key,
-        value,
-        sparse_indices,
-        scale_value,
-        block_table=block_table,
-        actual_seq_lengths_query=actual_seq_lengths_query,
-        actual_seq_lengths_kv=actual_seq_lengths_kv,
-        query_rope=query_rope,
-        key_rope=key_rope,
-        sparse_block_size=sparse_block_size,
-        layout_query=layout_query,
-        layout_kv=layout_kv,
-        sparse_mode=sparse_mode,
-        pre_tokens=pre_tokens,
-        next_tokens=next_tokens,
-        attention_mode=attention_mode,
-        return_softmax_lse=return_softmax_lse,
-    )
-    return output, softmax_max, softmax_sum
-
-
-def dynamic_block_quant(
-    x: torch.Tensor,
-    dst_type: torch.dtype = torch.int8,
-    row_block_size: int = 1,
-    col_block_size: int = 128,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return int8 values and one fp32 scale per quantization tile."""
-    return torch.ops.npu.npu_dynamic_block_quant(
-        x,
-        dst_type=dst_type,
-        row_block_size=row_block_size,
-        col_block_size=col_block_size,
-    )
+    else:
+        output, maximum, total = torch.ops.npu.npu_sparse_flash_attention(
+            query,
+            key,
+            key,
+            sparse_indices,
+            scale_value,
+            block_table=block_table,
+            actual_seq_lengths_query=q_cu_seq_lens[1:],
+            actual_seq_lengths_kv=kv_seq_lens,
+            sparse_block_size=1,
+            layout_query="TND",
+            layout_kv="PA_BSND",
+            sparse_mode=sparse_mode,
+            attention_mode=2,
+            return_softmax_lse=return_softmax_lse,
+        )
+    return output, maximum + torch.log(total) if return_softmax_lse else None
 
 
 def write_mla_c8_kv_cache(
@@ -478,7 +189,7 @@ def write_mla_c8_kv_cache(
     if cache_head_dim != expected:
         msg = f"SFA C8 packed cache has {cache_head_dim} bytes/row, expected {expected}."
         raise RuntimeError(msg)
-    nope, scales = dynamic_block_quant(
+    nope, scales = torch.ops.npu.npu_dynamic_block_quant(
         key_latent.contiguous().view(-1, 1, kv_lora),
         dst_type=torch.int8,
         row_block_size=1,
@@ -505,8 +216,8 @@ def kv_quant_sparse_flash_attention(
     packed_cache: torch.Tensor,
     sparse_indices: torch.Tensor,
     block_table: torch.Tensor | None,
-    actual_seq_lengths_query: torch.Tensor | None,
-    actual_seq_lengths_kv: torch.Tensor | None,
+    q_cu_seq_lens: torch.Tensor,
+    kv_seq_lens: torch.Tensor,
     scale_value: float,
 ) -> torch.Tensor:
     """Attend to packed C8 KV rows with embedded RoPE values and scales."""
@@ -519,8 +230,8 @@ def kv_quant_sparse_flash_attention(
         2,
         2,
         block_table=block_table,
-        actual_seq_lengths_query=actual_seq_lengths_query,
-        actual_seq_lengths_kv=actual_seq_lengths_kv,
+        actual_seq_lengths_query=q_cu_seq_lens[1:],
+        actual_seq_lengths_kv=kv_seq_lens,
         sparse_block_size=1,
         layout_query="TND",
         layout_kv="PA_BSND",
@@ -533,18 +244,21 @@ def kv_quant_sparse_flash_attention(
 
 
 __all__ = [
-    "dynamic_block_quant",
     "write_mla_c8_kv_cache",
     "kv_quant_sparse_flash_attention",
     "lightning_indexer",
-    "lightning_indexer_out",
     "pool_key_indexer",
     "supports_pool_key_indexer",
     "quant_lightning_indexer",
     "quant_lightning_indexer_metadata",
     "scatter_nd_update",
     "sparse_flash_attention",
-    "sparse_flash_attention_out",
-    "sparse_flash_attention_lse",
-    "sparse_flash_attention_lse_out",
 ]
+
+
+def quantize_indexer_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    # The A3 indexer rounds its per-head scale to FP16 before quantizing Q.
+    query_fp32 = query.float()
+    scale = (query_fp32.abs().amax(dim=-1) / 127).half().clamp_min(2.0**-24)
+    codes = (query_fp32 / scale.float().unsqueeze(-1)).round().clamp(-127, 127)
+    return codes.to(torch.int8), scale
