@@ -16,18 +16,20 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 import torch.nn as nn
 
+from tests.python.model_config_test_utils import make_model_config
+from xllm.python.models.glm5_2 import glm52_config
+
 pytest.importorskip("torch_npu")
 
 from xllm.python.model_executor.cp_utils import CpContext, build_cp_context
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
-from xllm.python.models import deepseek_v32, glm5_2_mtp
+from xllm.python.models import glm5_2_mtp
 
 
 class _RowEmbedding(nn.Module):
@@ -70,25 +72,34 @@ class _RowDecoder(nn.Module):
 
 
 def _mtp_body() -> glm5_2_mtp.Glm52MtpModel:
-    body = glm5_2_mtp.Glm52MtpModel.__new__(glm5_2_mtp.Glm52MtpModel)
-    nn.Module.__init__(body)
-    body.cfg = SimpleNamespace(
-        index_share_for_mtp_iteration=True,
-        indexer_rope_interleave=True,
-        enable_attn_dp_weight_sharding=False,
+    cfg, runtime = make_model_config(
+        glm52_config,
+        dict(
+            n_layers=1,
+            hidden_size=2,
+            n_heads=1,
+            intermediate_size=8,
+            q_lora_rank=8,
+            kv_lora_rank=4,
+            qk_nope_head_dim=4,
+            qk_rope_head_dim=4,
+            v_head_dim=4,
+            index_n_heads=1,
+            index_head_dim=8,
+            index_topk=2,
+            original_max_position_embeddings=32,
+            index_share_for_mtp_iteration=True,
+            index_topk_pattern="S",
+            dtype=torch.float32,
+        ),
     )
+    body = glm5_2_mtp.Glm52MtpModel(cfg, runtime, torch.device("cpu"))
     body.embed_tokens = _RowEmbedding()
     body.eh_proj = _FuseHidden()
-    body.rot = nn.Identity()
     body.enorm = nn.Identity()
     body.hnorm = nn.Identity()
     body.norm = nn.Identity()
     body.layers = nn.ModuleList([_RowDecoder()])
-    body.rotary = deepseek_v32.DeepseekYarnRotaryEmbedding(
-        4, 32, 1.0, 10000.0, 32, 1, 1.0, 1.0, dtype=torch.float32, device=torch.device("cpu")
-    )
-    body.enable_rot = False
-    body._reuse_topk_by_layer = (True,)
     return body
 
 

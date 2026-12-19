@@ -85,16 +85,6 @@ class PyModelBase(nn.Module):
     hidden_rotation: torch.Tensor | None = None
     _lm_head_rotation: torch.Tensor | None = None
 
-    @staticmethod
-    def resolve_dtype(config: Mapping[str, object]) -> torch.dtype:
-        dtype = config.get("dtype") or config.get("torch_dtype") or torch.bfloat16
-        if isinstance(dtype, torch.dtype):
-            return dtype
-        resolved = getattr(torch, str(dtype), None)
-        if not isinstance(resolved, torch.dtype):
-            raise ValueError(f"Unknown dtype: {dtype!r}")
-        return resolved
-
     def compute_logits(self, hidden: torch.Tensor, selected_idxes: torch.Tensor | None) -> torch.Tensor:
         if selected_idxes is not None and selected_idxes.numel() > 0:
             hidden = hidden.index_select(0, selected_idxes)

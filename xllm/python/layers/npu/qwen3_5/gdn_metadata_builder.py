@@ -20,6 +20,7 @@ from math import gcd
 from typing import TYPE_CHECKING, cast
 
 import torch
+from transformers import PretrainedConfig
 from xllm_kernel.ops.attention.gdn.mega import shared_linear_state_indices_out
 
 from xllm.python.attention.backend import (
@@ -39,10 +40,10 @@ from xllm.python.layers.npu.qwen3_5.gdn_metadata import (
     GdnStateCache,
     GdnVerifyMetadata,
 )
+from xllm.python.model_config import ModelRuntime
 
 if TYPE_CHECKING:
     from xllm.python.model_executor.input_batch import InputBatch
-    from xllm.python.models.qwen3_5 import Qwen3_5Config
 
 _MEGA_GDN_CHUNK_SIZE = 128
 
@@ -84,14 +85,14 @@ def _build_mega_prefill_indices(
 class Qwen3_5GdnMetadataBuilder:
     metadata_type: type[object] = GdnMetadata
 
-    def __init__(self, cfg: Qwen3_5Config) -> None:
+    def __init__(self, cfg: PretrainedConfig, runtime: ModelRuntime) -> None:
         if cfg.linear_conv_kernel_dim != 4:
             raise NotImplementedError("Qwen3.5 MegaGdn requires convolution width 4")
         if cfg.linear_key_head_dim != 128 or cfg.linear_value_head_dim != 128:
             raise NotImplementedError("Qwen3.5 MegaGdn requires K/V head dimension 128")
         self._layer_ids = tuple(i for i, kind in enumerate(cfg.layer_types) if kind == "linear_attention")
-        self._num_value_heads = cfg.linear_num_value_heads // cfg.tp_size
-        self._conv_dim = (2 * cfg.linear_num_key_heads + cfg.linear_num_value_heads) // cfg.tp_size * 128
+        self._num_value_heads = cfg.linear_num_value_heads // runtime.parallel.tp_size
+        self._conv_dim = (2 * cfg.linear_num_key_heads + cfg.linear_num_value_heads) // runtime.parallel.tp_size * 128
         self._state_caches: dict[int, GdnStateCache] | None = None
         self._checkpoint_stride: int | None = None
         self._device: torch.device | None = None

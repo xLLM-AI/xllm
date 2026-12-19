@@ -16,6 +16,7 @@ import pytest
 import torch
 
 from xllm.python.models import glm5_next
+from xllm.python.models.glm5_next import glm5_next_config
 
 
 @pytest.fixture
@@ -43,7 +44,7 @@ def hc_pre(monkeypatch: pytest.MonkeyPatch) -> list[tuple[torch.Tensor, ...]]:
 
 
 def _layer(dtype: torch.dtype = torch.bfloat16) -> glm5_next.Glm5NextHyperConnection:
-    config = glm5_next.Glm5NextConfig(hidden_size=16)
+    config = glm5_next_config(dict(hidden_size=16))
     layer = glm5_next.Glm5NextHyperConnection(config, torch.device("cpu")).to(dtype)
     with torch.no_grad():
         for parameter in layer.parameters():

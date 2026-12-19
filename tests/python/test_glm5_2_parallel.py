@@ -18,19 +18,26 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
-from tests.python.model_config_test_utils import split_parallel_config
+from tests.python.model_config_test_utils import make_model_config, split_parallel_config
 from xllm.python import kernels
 from xllm.python.device_stream import get_device_stream
 from xllm.python.model_executor.forward_context import AclGraphExecutionState, ForwardContext, forward_context
 from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
 from xllm.python.models import deepseek_v32, glm5_2
-from xllm.python.models.glm5_2 import Glm52Config, Glm52ForCausalLM, Glm52MoE
+from xllm.python.models.glm5_2 import (
+    Glm52ForCausalLM,
+    Glm52MoE,
+    attention_weight_shard,
+    glm52_config,
+    validate_glm52_config,
+)
 
 
 def _config(**overrides) -> dict:
@@ -73,8 +80,8 @@ def _config(**overrides) -> dict:
 
 
 def test_full_world_ep_partitions_glm_experts() -> None:
-    cfg = Glm52Config.from_dict(*split_parallel_config(_config(ep_rank=3)))
-    cfg.validate()
+    cfg, runtime = make_model_config(glm52_config, _config(ep_rank=3))
+    validate_glm52_config(cfg, runtime.parallel)
 
     model = Glm52ForCausalLM(*split_parallel_config(_config(ep_rank=3)), torch.device("cpu"))
     moe = model.model.layers[0].mlp
@@ -94,9 +101,9 @@ def test_full_world_ep_partitions_glm_experts() -> None:
 
 def test_proper_divisor_ep_partitions_experts_and_moe_intermediate() -> None:
     values = _config(ep_size=2, ep_rank=1, moe_tp_size=2, moe_tp_rank=1)
-    cfg = Glm52Config.from_dict(*split_parallel_config(values))
+    cfg, runtime = make_model_config(glm52_config, values)
 
-    cfg.validate()
+    validate_glm52_config(cfg, runtime.parallel)
     model = Glm52ForCausalLM(*split_parallel_config(values), torch.device("cpu"))
     moe = model.model.layers[0].mlp
 
@@ -112,24 +119,23 @@ def test_proper_divisor_ep_partitions_experts_and_moe_intermediate() -> None:
 
 
 def test_glm_ep8_moe_tp2_topology_is_valid() -> None:
-    cfg = Glm52Config.from_dict(
-        *split_parallel_config(
-            _config(
-                num_attention_heads=64,
-                n_routed_experts=256,
-                moe_intermediate_size=2048,
-                tp_size=8,
-                dp_size=2,
-                world_size=16,
-                ep_size=8,
-                ep_rank=7,
-                moe_tp_size=2,
-                moe_tp_rank=1,
-            )
-        )
+    cfg, runtime = make_model_config(
+        glm52_config,
+        _config(
+            num_attention_heads=64,
+            n_routed_experts=256,
+            moe_intermediate_size=2048,
+            tp_size=8,
+            dp_size=2,
+            world_size=16,
+            ep_size=8,
+            ep_rank=7,
+            moe_tp_size=2,
+            moe_tp_rank=1,
+        ),
     )
 
-    cfg.validate()
+    validate_glm52_config(cfg, runtime.parallel)
 
 
 @pytest.mark.parametrize(
@@ -149,23 +155,22 @@ def test_glm_mlapo_requires_config_device_and_runtime_support(
     runtime_supported: bool,
     expected: bool,
 ) -> None:
-    cfg = Glm52Config.from_dict(
-        *split_parallel_config(
-            _config(
-                enable_mlapo=enable_mlapo,
-                q_lora_rank=1536,
-                kv_lora_rank=512,
-                qk_nope_head_dim=128,
-                qk_rope_head_dim=64,
-                v_head_dim=128,
-            )
-        )
+    cfg, runtime = make_model_config(
+        glm52_config,
+        _config(
+            enable_mlapo=enable_mlapo,
+            q_lora_rank=1536,
+            kv_lora_rank=512,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            v_head_dim=128,
+        ),
     )
     supports = MagicMock(return_value=runtime_supported)
     monkeypatch.setattr(glm5_2.kernels, "supports_mla_preprocess_v2", supports, raising=False)
 
     attention = glm5_2.Glm52MLAAttention.__new__(glm5_2.Glm52MLAAttention)
-    attention.__dict__.update(cfg=cfg, _use_fused_mla_decode=device_type in ("npu", "privateuseone"))
+    attention.__dict__.update(cfg=cfg, runtime=runtime, _use_fused_mla_decode=device_type in ("npu", "privateuseone"))
     actual = attention._mlapo_enabled()
 
     assert actual is expected
@@ -192,11 +197,11 @@ def test_glm_mlapo_rejects_unsupported_projection_geometry(dimension: str) -> No
         v_head_dim=128,
     )
     values[dimension] += 1
-    cfg = Glm52Config.from_dict(*split_parallel_config(values))
+    cfg, runtime = make_model_config(glm52_config, values)
     supports = MagicMock(return_value=True)
 
     attention = glm5_2.Glm52MLAAttention.__new__(glm5_2.Glm52MLAAttention)
-    attention.__dict__.update(cfg=cfg, _use_fused_mla_decode=True)
+    attention.__dict__.update(cfg=cfg, runtime=runtime, _use_fused_mla_decode=True)
     with patch.object(glm5_2.kernels, "supports_mla_preprocess_v2", supports):
         actual = attention._mlapo_enabled()
 
@@ -207,19 +212,21 @@ def test_glm_mlapo_rejects_unsupported_projection_geometry(dimension: str) -> No
 def test_glm_parallel_world_size_includes_context_parallel() -> None:
     values = _config(cp_size=2, cp_rank=1, ep_size=8)
     del values["world_size"]
-    cfg = Glm52Config.from_dict(*split_parallel_config(values))
+    cfg, runtime = make_model_config(glm52_config, values)
 
-    cfg.validate()
+    validate_glm52_config(cfg, runtime.parallel)
 
-    assert (cfg.world_size, cfg.cp_rank) == (8, 1)
+    assert (runtime.parallel.world_size, runtime.parallel.cp_rank) == (8, 1)
 
 
 @pytest.mark.parametrize("interleave", [False, True])
 def test_glm_indexer_stream_selection(monkeypatch: pytest.MonkeyPatch, interleave: bool) -> None:
     streams = MagicMock(side_effect=lambda _device, name: name)
     monkeypatch.setattr(glm5_2, "get_device_stream", streams)
-    cfg = Glm52Config(indexer_rope_interleave=interleave, enable_dsa_multi_stream=True)
-    indexer = glm5_2.Glm52Indexer(cfg, torch.device("cpu"))
+    cfg, runtime = make_model_config(
+        glm52_config, dict(indexer_rope_interleave=interleave, enable_dsa_multi_stream=True)
+    )
+    indexer = glm5_2.Glm52Indexer(cfg, runtime, torch.device("cpu"))
     assert indexer._weights_stream == "dsa_indexer_weights"
     assert indexer._q_stream == (None if interleave else "dsa_indexer_q")
     assert streams.call_count == (1 if interleave else 2)
@@ -312,7 +319,9 @@ def test_glm_dsa_projections_precede_indexer(monkeypatch: pytest.MonkeyPatch, mo
     backend.mla_index_context.return_value = object()
     cp_context = SimpleNamespace(query_index=torch.arange(num_tokens)) if mode == "cp" else None
     if mode == "layerwise":
-        attention.cfg.layerwise_split_size = 2
+        attention.runtime = replace(
+            attention.runtime, parallel=replace(attention.runtime.parallel, layerwise_split_size=2)
+        )
         monkeypatch.setattr(
             glm5_2.distributed,
             "broadcast_",
@@ -373,8 +382,8 @@ def test_glm_indexer_projection_overlap_matches_serial(
         pytest.skip("requires an available NPU")
     device = torch.device(device_type)
     torch.manual_seed(42)
-    cfg = Glm52Config.from_dict(*split_parallel_config(_config(indexer_rope_interleave=interleave, dtype=dtype)))
-    indexer = glm5_2.Glm52Indexer(cfg, device)
+    cfg, runtime = make_model_config(glm52_config, _config(indexer_rope_interleave=interleave, dtype=dtype))
+    indexer = glm5_2.Glm52Indexer(cfg, runtime, device)
     indexer.wq_b = torch.nn.Linear(cfg.q_lora_rank, cfg.index_n_heads * cfg.index_head_dim, device=device, dtype=dtype)
     if fused_projection:
         with patch.object(indexer.wq_b, "process_weights_after_loading", create=True):
@@ -536,29 +545,28 @@ def test_glm_indexer_projection_overlap_matches_serial(
 
 
 def test_glm_layerwise_split_rank_is_validated() -> None:
-    cfg = Glm52Config.from_dict(*split_parallel_config(_config(layerwise_split_size=2, layerwise_split_rank=1)))
-    cfg.validate()
-    assert cfg.layerwise_split_rank == 1
+    cfg, runtime = make_model_config(glm52_config, _config(layerwise_split_size=2, layerwise_split_rank=1))
+    validate_glm52_config(cfg, runtime.parallel)
+    assert runtime.parallel.layerwise_split_rank == 1
 
-    invalid = Glm52Config.from_dict(*split_parallel_config(_config(layerwise_split_size=2, layerwise_split_rank=2)))
+    invalid, invalid_runtime = make_model_config(glm52_config, _config(layerwise_split_size=2, layerwise_split_rank=2))
     with pytest.raises(ValueError, match="layerwise_split_rank"):
-        invalid.validate()
+        validate_glm52_config(invalid, invalid_runtime.parallel)
 
 
 def test_glm_layerwise_split_cannot_overlap_context_parallel() -> None:
-    cfg = Glm52Config.from_dict(
-        *split_parallel_config(
-            _config(
-                cp_size=2,
-                cp_rank=0,
-                world_size=8,
-                ep_size=8,
-                layerwise_split_size=2,
-            )
-        )
+    cfg, runtime = make_model_config(
+        glm52_config,
+        _config(
+            cp_size=2,
+            cp_rank=0,
+            world_size=8,
+            ep_size=8,
+            layerwise_split_size=2,
+        ),
     )
     with pytest.raises(ValueError, match="CP and layerwise"):
-        cfg.validate()
+        validate_glm52_config(cfg, runtime.parallel)
 
 
 @pytest.mark.parametrize(
@@ -574,10 +582,10 @@ def test_glm_layerwise_split_cannot_overlap_context_parallel() -> None:
     ],
 )
 def test_invalid_glm_parallel_topology_is_rejected(overrides: dict, message: str) -> None:
-    cfg = Glm52Config.from_dict(*split_parallel_config(_config(**overrides)))
+    cfg, runtime = make_model_config(glm52_config, _config(**overrides))
 
     with pytest.raises(ValueError, match=message):
-        cfg.validate()
+        validate_glm52_config(cfg, runtime.parallel)
 
 
 class _RecordingLoader(W8A8WeightLoader):
@@ -853,26 +861,25 @@ def test_glm_weight_loader_reads_only_local_ep_experts(
 def test_glm_expert_reduction_matches_weight_shards(
     dp_size: int, cp_size: int, moe_tp_size: int, attn_dp_sharding: bool, expected_group: str
 ) -> None:
-    cfg = Glm52Config.from_dict(
-        *split_parallel_config(
-            _config(
-                ep_size=1,
-                dp_size=dp_size,
-                cp_size=cp_size,
-                world_size=2 * dp_size * cp_size,
-                moe_tp_size=moe_tp_size,
-                enable_attn_dp_weight_sharding=attn_dp_sharding,
-            )
-        )
+    cfg, runtime = make_model_config(
+        glm52_config,
+        _config(
+            ep_size=1,
+            dp_size=dp_size,
+            cp_size=cp_size,
+            world_size=2 * dp_size * cp_size,
+            moe_tp_size=moe_tp_size,
+            enable_attn_dp_weight_sharding=attn_dp_sharding,
+        ),
     )
-    cfg.validate()
-    moe = Glm52MoE(cfg, torch.device("cpu"))
+    validate_glm52_config(cfg, runtime.parallel)
+    moe = Glm52MoE(cfg, runtime, torch.device("cpu"))
     routed, shared = torch.randn(3, 16), torch.randn(3, 16)
     with patch.object(glm5_2.distributed, "all_reduce_") as reduce:
         output = moe._combine_expert_outputs(routed, shared, False)
     reduce.assert_called_once_with(output, expected_group)
     torch.testing.assert_close(output, routed + shared)
-    expected_world = moe_tp_size if expected_group == "moe_tp" else cfg.tp_size
+    expected_world = moe_tp_size if expected_group == "moe_tp" else runtime.parallel.tp_size
     assert moe.inter_local == cfg.moe_intermediate_size // expected_world
     assert moe.shared_experts.tp == expected_world
     assert moe.shared_experts.down_proj.in_features == moe.inter_local
@@ -936,20 +943,20 @@ def test_attn_dp_switch_preserves_backend_heads(enabled: bool, tp_size: int, dp_
     )
     if enabled:
         values["enable_attn_dp_weight_sharding"] = True
-    cfg = Glm52Config.from_dict(*split_parallel_config(values))
-    cfg.validate()
+    cfg, runtime = make_model_config(glm52_config, values)
+    validate_glm52_config(cfg, runtime.parallel)
     ranks = []
     for tp_rank in range(tp_size):
         for dp_rank in range(dp_size):
-            cfg.tp_rank, cfg.dp_rank = tp_rank, dp_rank
-            world, rank = cfg.attention_weight_shard()
+            parallel = replace(runtime.parallel, tp_rank=tp_rank, dp_rank=dp_rank)
+            world, rank = attention_weight_shard(parallel)
             assert world == (16 if enabled else tp_size)
             assert rank == (tp_rank * dp_size + dp_rank if enabled else tp_rank)
             ranks.append(rank)
     if enabled:
         assert ranks == list(range(16))
-    attention = glm5_2.Glm52MLAAttention(cfg, 0, torch.device("cpu"))
-    owner_heads = cfg.n_heads // tp_size
+    attention = glm5_2.Glm52MLAAttention(cfg, runtime, 0, torch.device("cpu"))
+    owner_heads = cfg.num_attention_heads // tp_size
     assert attention.num_heads_local == attention.num_heads == owner_heads
     assert attention.q_b_proj.out_features == (4 if enabled else owner_heads) * 8
     assert attention.o_proj.in_features == (4 if enabled else owner_heads) * cfg.v_head_dim
@@ -965,16 +972,16 @@ def test_attn_dp_switch_preserves_backend_heads(enabled: bool, tp_size: int, dp_
     ],
 )
 def test_attn_dp_rejects_unsupported_layout(overrides: dict) -> None:
-    cfg = Glm52Config.from_dict(*split_parallel_config(_config(enable_attn_dp_weight_sharding=True, **overrides)))
+    cfg, runtime = make_model_config(glm52_config, _config(enable_attn_dp_weight_sharding=True, **overrides))
     with pytest.raises(ValueError):
-        cfg.validate()
+        validate_glm52_config(cfg, runtime.parallel)
 
 
 @pytest.mark.parametrize("dynamic", [False, True])
 @pytest.mark.parametrize("dp_rank", [0, 1])
 def test_attn_dp_absorbs_only_weight_heads_and_preserves_owner_uv(dynamic: bool, dp_rank: int) -> None:
-    cfg = Glm52Config.from_dict(*split_parallel_config(_config(dp_rank=dp_rank, enable_attn_dp_weight_sharding=True)))
-    attention = glm5_2.Glm52MLAAttention(cfg, 0, torch.device("cpu"))
+    cfg, runtime = make_model_config(glm52_config, _config(dp_rank=dp_rank, enable_attn_dp_weight_sharding=True))
+    attention = glm5_2.Glm52MLAAttention(cfg, runtime, 0, torch.device("cpu"))
     owner_weight = torch.arange(2 * 8 * 4, dtype=torch.float32).reshape(16, 4)
     attention.kv_b_proj.weight.data.copy_(owner_weight.chunk(2, dim=0)[dp_rank])
     for projection in (attention.q_a_proj, attention.kv_a_proj_with_mqa, attention.q_b_proj, attention.o_proj):
@@ -1010,7 +1017,7 @@ def test_attention_weight_loader_uses_dp_tp_shards(dynamic: bool, projection: st
     module = model.model.layers[0].self_attn.get_submodule(projection)
     prefix = "model.layers.0.self_attn."
     name = prefix + projection
-    world, rank = model.cfg.attention_weight_shard()
+    world, rank = attention_weight_shard(model.runtime.parallel)
     dim = 0 if projection == "q_b_proj" else 1
     shape = list(module.weight.shape)
     shape[dim] *= world
@@ -1030,7 +1037,9 @@ def test_attention_weight_loader_uses_dp_tp_shards(dynamic: bool, projection: st
         dims = {"weight": dim}
         if dim == 0:
             dims.update(deq_scale=0, quant_bias=0)
-    loader = W8A8WeightLoader(model, [_TensorStateDict(tensors)], model.cfg.tp_size, model.cfg.tp_rank)
+    loader = W8A8WeightLoader(
+        model, [_TensorStateDict(tensors)], model.runtime.parallel.tp_size, model.runtime.parallel.tp_rank
+    )
     glm5_2._load_w8a8_attention_projection(loader, module, prefix, projection, dims, world=world, rank=rank)
     for key, tensor in tensors.items():
         suffix = key.rsplit(".", 1)[1]
@@ -1040,7 +1049,7 @@ def test_attention_weight_loader_uses_dp_tp_shards(dynamic: bool, projection: st
 
 @pytest.mark.parametrize("counts", [(1, 3), (3, 1)])
 def test_attn_dp_gathers_padded_inputs_and_slices_owner_rows(counts: tuple[int, int]) -> None:
-    cfg = Glm52Config.from_dict(*split_parallel_config(_config(dp_rank=0, enable_attn_dp_weight_sharding=True)))
+    cfg, runtime = make_model_config(glm52_config, _config(dp_rank=0, enable_attn_dp_weight_sharding=True))
     local_tokens = counts[0]
     hidden = torch.arange(local_tokens * 16).float().reshape(local_tokens, 16)
     positions = torch.arange(local_tokens, dtype=torch.int32)
@@ -1064,11 +1073,11 @@ def test_attn_dp_gathers_padded_inputs_and_slices_owner_rows(counts: tuple[int, 
         ),
         patch.object(glm5_2.distributed, "all_gather", side_effect=gather),
     ):
-        global_hidden, global_positions = glm5_2._attn_dp_gather_inputs(hidden, positions, cfg)
-        torch.testing.assert_close(glm5_2._attn_dp_owner_rows(global_hidden, cfg), hidden)
-        cfg.dp_rank = 1
+        global_hidden, global_positions = glm5_2._attn_dp_gather_inputs(hidden, positions, runtime.parallel)
+        torch.testing.assert_close(glm5_2._attn_dp_owner_rows(global_hidden, runtime.parallel), hidden)
+        peer = replace(runtime.parallel, dp_rank=1)
         expected = global_hidden[max(counts) : max(counts) + counts[1]]
-        torch.testing.assert_close(glm5_2._attn_dp_owner_rows(global_hidden, cfg), expected)
+        torch.testing.assert_close(glm5_2._attn_dp_owner_rows(global_hidden, peer), expected)
     assert len(seen) == 2
     assert global_positions.dtype == torch.int64
 
@@ -1110,18 +1119,17 @@ def _forward_ctx(*, is_prefill: bool, is_chunked_prefill: bool = False, **metada
 
 
 def _make_mega_moe_layer() -> Glm52MoE:
-    cfg = Glm52Config.from_dict(
-        *split_parallel_config(
-            _config(
-                enable_mega_moe=True,
-                mega_moe_ccl_buffer_size=8192,
-                mega_moe_num_max_tokens_per_rank=32,
-                mega_moe_context=torch.zeros(4, dtype=torch.int32),
-            )
-        )
+    cfg, runtime = make_model_config(
+        glm52_config,
+        _config(
+            enable_mega_moe=True,
+            mega_moe_ccl_buffer_size=8192,
+            mega_moe_num_max_tokens_per_rank=32,
+            mega_moe_context=torch.zeros(4, dtype=torch.int32),
+        ),
     )
     with patch.object(Glm52MoE, "_can_enable_mega_moe", return_value=True):
-        moe = Glm52MoE(cfg, torch.device("cpu"))
+        moe = Glm52MoE(cfg, runtime, torch.device("cpu"))
     moe.gate.float()
     moe.dp_size = 1
     return moe
@@ -1158,9 +1166,9 @@ def _make_mega_moe_layer() -> Glm52MoE:
 def test_shared_moe_mega_moe_resolved_flag_requires_supported_topology(
     model_type: str, overrides: dict, device_type: str, expected: bool
 ) -> None:
-    cfg = Glm52Config.from_dict(*split_parallel_config(_config(model_type=model_type, **overrides)))
+    cfg, runtime = make_model_config(glm52_config, _config(model_type=model_type, **overrides))
     device = _npu_device() if device_type == "npu" else torch.device("cpu")
-    assert Glm52MoE._can_enable_mega_moe(cfg, device) is expected
+    assert Glm52MoE._can_enable_mega_moe(cfg, runtime, device) is expected
 
 
 def _patch_mega_moe_kernels(monkeypatch, grouped, mega, *, gate=None, ep_reduce=None) -> None:

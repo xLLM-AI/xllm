@@ -24,11 +24,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from tests.python.model_config_test_utils import make_model_config
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
 from xllm.python.model_executor.cp_utils import CpContext, cp_shard_positions, cp_shard_rows
 from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 from xllm.python.models import glm5_2
+from xllm.python.models.glm5_2 import glm52_config
 
 if TYPE_CHECKING:
     from xllm.python.attention.backend import MlaIndexContext
@@ -75,17 +77,20 @@ def _three_token_plan(rank: int) -> CpContext:
 
 
 def _indexer() -> glm5_2.Glm52Indexer:
-    cfg = glm5_2.Glm52Config(
-        dtype=torch.float32,
-        hidden_size=2,
-        q_lora_rank=2,
-        index_n_heads=1,
-        index_head_dim=2,
-        qk_rope_head_dim=2,
-        index_topk=1,
-        indexer_rope_interleave=False,
+    cfg, runtime = make_model_config(
+        glm52_config,
+        dict(
+            dtype=torch.float32,
+            hidden_size=2,
+            q_lora_rank=2,
+            index_n_heads=1,
+            index_head_dim=2,
+            qk_rope_head_dim=2,
+            index_topk=1,
+            indexer_rope_interleave=False,
+        ),
     )
-    indexer = glm5_2.Glm52Indexer(cfg, torch.device("cpu"))
+    indexer = glm5_2.Glm52Indexer(cfg, runtime, torch.device("cpu"))
     indexer.wq_b._set_dynamic_activation(False)
     with torch.no_grad():
         indexer.wq_b.weight.copy_(torch.eye(2, dtype=torch.int8))
@@ -351,17 +356,20 @@ def test_cp_indexer_preserves_query_segments_and_cache_order(packed: bool, rank:
 
 @pytest.fixture
 def indexer() -> glm5_2.Glm52Indexer:
-    cfg = glm5_2.Glm52Config(
-        dtype=torch.float32,
-        hidden_size=3,
-        q_lora_rank=2,
-        index_n_heads=2,
-        index_head_dim=2,
-        qk_rope_head_dim=1,
-        index_topk=1,
-        indexer_rope_interleave=False,
+    cfg, runtime = make_model_config(
+        glm52_config,
+        dict(
+            dtype=torch.float32,
+            hidden_size=3,
+            q_lora_rank=2,
+            index_n_heads=2,
+            index_head_dim=2,
+            qk_rope_head_dim=1,
+            index_topk=1,
+            indexer_rope_interleave=False,
+        ),
     )
-    indexer = glm5_2.Glm52Indexer(cfg, torch.device("cpu"))
+    indexer = glm5_2.Glm52Indexer(cfg, runtime, torch.device("cpu"))
     with torch.no_grad():
         indexer.wk.weight.copy_(torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]))
         indexer.weights_proj.weight.copy_(torch.tensor([[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]))
@@ -410,17 +418,20 @@ def test_indexer_invalidates_fused_projection_after_state_dict_load(indexer: glm
 
 
 def test_interleaved_indexer_rope_uses_inplace_partial_kernel() -> None:
-    cfg = glm5_2.Glm52Config(
-        dtype=torch.float32,
-        hidden_size=4,
-        q_lora_rank=4,
-        index_n_heads=1,
-        index_head_dim=4,
-        qk_rope_head_dim=2,
-        index_topk=1,
-        indexer_rope_interleave=True,
+    cfg, runtime = make_model_config(
+        glm52_config,
+        dict(
+            dtype=torch.float32,
+            hidden_size=4,
+            q_lora_rank=4,
+            index_n_heads=1,
+            index_head_dim=4,
+            qk_rope_head_dim=2,
+            index_topk=1,
+            indexer_rope_interleave=True,
+        ),
     )
-    indexer = glm5_2.Glm52Indexer(cfg, torch.device("cpu"))
+    indexer = glm5_2.Glm52Indexer(cfg, runtime, torch.device("cpu"))
     value = torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]])
     cos = torch.tensor([[[[2.0, 2.0]]], [[[3.0, 3.0]]]])
     sin = torch.tensor([[[[1.0, 1.0]]], [[[1.0, 1.0]]]])
@@ -457,17 +468,20 @@ def test_interleaved_indexer_rope_uses_inplace_partial_kernel() -> None:
 
 @pytest.mark.parametrize("multi_stream", [False, True])
 def test_indexer_consumes_explicit_distinct_query_and_key_cos_sin(multi_stream: bool) -> None:
-    cfg = glm5_2.Glm52Config(
-        dtype=torch.float32,
-        hidden_size=2,
-        q_lora_rank=2,
-        index_n_heads=1,
-        index_head_dim=4,
-        qk_rope_head_dim=2,
-        index_topk=1,
-        indexer_rope_interleave=True,
+    cfg, runtime = make_model_config(
+        glm52_config,
+        dict(
+            dtype=torch.float32,
+            hidden_size=2,
+            q_lora_rank=2,
+            index_n_heads=1,
+            index_head_dim=4,
+            qk_rope_head_dim=2,
+            index_topk=1,
+            indexer_rope_interleave=True,
+        ),
     )
-    indexer = glm5_2.Glm52Indexer(cfg, torch.device("cpu"))
+    indexer = glm5_2.Glm52Indexer(cfg, runtime, torch.device("cpu"))
     index_cache = torch.zeros(1, 1, 1, 4)
     if multi_stream:
         indexer._weights_stream = MagicMock()

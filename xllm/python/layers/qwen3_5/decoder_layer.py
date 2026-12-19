@@ -20,14 +20,15 @@ from typing import Protocol, cast
 
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig
 
 from xllm.python.layers.gated_mlp import GatedMLP
 from xllm.python.layers.layernorm import GemmaRMSNorm
 from xllm.python.layers.qwen3_5.attention import Qwen3_5Attention
 from xllm.python.layers.qwen3_5.common import (
     PartialRotaryEmbedding,
-    Qwen3_5DecoderConfig,
 )
+from xllm.python.model_config import ModelRuntime, is_qwen_moe_layer
 from xllm.python.model_executor.forward_context import wait_for_kv_layer
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 
@@ -60,7 +61,8 @@ class Qwen3_5DecoderLayer(nn.Module):
 
     def __init__(
         self,
-        cfg: Qwen3_5DecoderConfig,
+        cfg: PretrainedConfig,
+        runtime: ModelRuntime,
         layer_id: int,
         device: torch.device,
         rotary: PartialRotaryEmbedding,
@@ -79,6 +81,7 @@ class Qwen3_5DecoderLayer(nn.Module):
         if self.layer_type == "full_attention":
             self.self_attn = self.attention_cls(
                 cfg,
+                runtime,
                 layer_id,
                 dtype,
                 device,
@@ -87,6 +90,7 @@ class Qwen3_5DecoderLayer(nn.Module):
         elif self.layer_type == "linear_attention":
             self.linear_attn = self.gated_delta_net_cls(
                 cfg,
+                runtime,
                 layer_id,
                 dtype,
                 device,
@@ -99,13 +103,13 @@ class Qwen3_5DecoderLayer(nn.Module):
             dtype=dtype,
             device=device,
         )
-        if cfg.is_moe_layer(layer_id):
-            self.mlp = self.sparse_moe_cls(cfg, dtype, device)
+        if is_qwen_moe_layer(cfg, layer_id):
+            self.mlp = self.sparse_moe_cls(cfg, runtime, dtype, device)
         else:
             self.mlp = self.dense_mlp_cls(
                 cfg.hidden_size,
                 cfg.intermediate_size,
-                cfg.tp_size,
+                runtime.parallel.tp_size,
                 dtype,
                 device,
             )

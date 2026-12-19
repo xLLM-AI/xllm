@@ -23,6 +23,10 @@ import pytest
 import torch
 import torch.nn as nn
 
+from tests.python.model_config_test_utils import make_model_config
+from xllm.python.model_config import ModelRuntime
+from xllm.python.models.glm5_next import glm5_next_config
+
 pytest.importorskip("torch_npu")
 
 from xllm.python.attention.backend import AttentionMetadata
@@ -34,7 +38,7 @@ from xllm.python.model_executor.forward_context import (
     forward_context,
 )
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
-from xllm.python.models.glm5_next import Glm5NextConfig, Glm5NextIndexer, Glm5NextModel
+from xllm.python.models.glm5_next import Glm5NextIndexer, Glm5NextModel
 from xllm.python.models.glm5_next_kpool import update_compressed_kpool
 from xllm.python.models.glm5_next_mtp import Glm5NextMtpModel
 
@@ -67,19 +71,22 @@ class _IndexHistory:
 @pytest.mark.parametrize("prompt_length", [11, 12])
 @pytest.mark.parametrize("graph_mode", [False, True])
 def test_pd_kpool_decode_uses_transferred_history(prompt_length: int, graph_mode: bool) -> None:
-    cfg = Glm5NextConfig(
-        hidden_size=8,
-        q_lora_rank=4,
-        index_n_heads=2,
-        index_head_dim=4,
-        index_topk=4,
-        index_kpool=2,
-        index_kpool_compress=True,
-        requires_kpool_tail_cache=True,
+    cfg, runtime = make_model_config(
+        glm5_next_config,
+        dict(
+            hidden_size=8,
+            q_lora_rank=4,
+            index_n_heads=2,
+            index_head_dim=4,
+            index_topk=4,
+            index_kpool=2,
+            index_kpool_compress=True,
+            requires_kpool_tail_cache=True,
+        ),
     )
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(29)
-        indexer = Glm5NextIndexer(cfg, 0, torch.device("cpu")).to(torch.bfloat16)
+        indexer = Glm5NextIndexer(cfg, runtime, 0, torch.device("cpu")).to(torch.bfloat16)
         # Linear/LayerNorm constructors initialize their weights and APE is
         # zero-filled. The compression gate is the only empty Parameter.
         nn.init.normal_(indexer.index_kpool_compress_gate)
@@ -179,6 +186,7 @@ def test_model_records_each_event_after_its_layer(model_type: str, monkeypatch: 
     layer_count = 1 if model_type == "mtp" else 3
     model.layers = nn.ModuleList(_Decoder(trace, i, model_type) for i in range(layer_count))
     model.cfg = SimpleNamespace(hidden_size=4, hc_mult=2)
+    model.runtime = ModelRuntime()
     model.embed_tokens = nn.Embedding(8, 4)
     model.norm = nn.Identity()
     model.hc_head = _HyperHead()

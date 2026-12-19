@@ -17,11 +17,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, fields
 from typing import Any, cast
 
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig, Qwen2Config
 
 from xllm.python import kernels
 from xllm.python.layers import (
@@ -35,6 +35,7 @@ from xllm.python.layers import (
     apply_rotary_half,
     gather_half_rope_cos_sin,
 )
+from xllm.python.model_config import ModelRuntime, gqa_kwargs
 from xllm.python.model_executor.forward_context import record_layer_event
 from xllm.python.model_loader import (
     ParallelLoadContext,
@@ -42,66 +43,36 @@ from xllm.python.model_loader import (
     gqa_head_split,
     load_gqa_fused_attention,
 )
-from xllm.python.models.base import PyModelBase
 
 
-@dataclass
-class Qwen2Config:
-    hidden_size: int = 3584
-    n_layers: int = 28
-    n_heads: int = 28
-    n_kv_heads: int = 4
-    head_dim: int = 128
-    intermediate_size: int = 18944
-    rms_norm_eps: float = 1e-6
-    rope_theta: float = 1e6
-    max_position_embeddings: int = 32768
-    vocab_size: int = 152064
-    tie_word_embeddings: bool = False
-    sliding_window: int = 0
-    attention_bias: bool = True
-    dtype: torch.dtype = torch.bfloat16
-    tp_size: int = 1
-    tp_rank: int = 0
-    dp_size: int = 1
-    dp_rank: int = 0
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Qwen2Config:
-        parallel_fields = ("tp_size", "tp_rank", "dp_size", "dp_rank")
-        kwargs: dict[str, Any] = {}
-        for field in fields(cls):
-            config = parallel_config if field.name in parallel_fields else d
-            if (value := config.get(field.name)) is not None:
-                kwargs[field.name] = value
-        for field, key in (
-            ("n_layers", "num_hidden_layers"),
-            ("n_heads", "num_attention_heads"),
-            ("n_kv_heads", "num_key_value_heads"),
-        ):
-            if field not in kwargs and d.get(key) is not None:
-                kwargs[field] = d[key]
-        kwargs["dtype"] = PyModelBase.resolve_dtype(d)
-        cfg = cls(**kwargs)
-        # HF fallbacks: absent kv heads means MHA, absent head_dim is derived.
-        if "n_kv_heads" not in kwargs:
-            cfg.n_kv_heads = cfg.n_heads
-        if d.get("head_dim") is None:
-            cfg.head_dim = cfg.hidden_size // cfg.n_heads
-        return cfg
+def qwen2_config(config: dict[str, Any]) -> PretrainedConfig:
+    return Qwen2Config(
+        **gqa_kwargs(
+            Qwen2Config,
+            config,
+            hidden_size=3584,
+            num_hidden_layers=28,
+            num_attention_heads=28,
+            intermediate_size=18944,
+            vocab_size=152064,
+            attention_bias=True,
+        )
+    )
 
 
 class Qwen2Attention(nn.Module):
-    def __init__(self, cfg: Qwen2Config, layer_id: int, device: torch.device) -> None:
+    def __init__(self, cfg: PretrainedConfig, runtime: ModelRuntime, layer_id: int, device: torch.device) -> None:
         super().__init__()
         dtype = cfg.dtype
         self._use_fused_rope = kernels.has_fused_qk_rotary(cfg.head_dim, dtype, device)
-        num_heads, num_kv_heads = gqa_head_split(cfg.n_heads, cfg.n_kv_heads, cfg.tp_size)
-        tp = cfg.tp_size
+        num_heads, num_kv_heads = gqa_head_split(
+            cfg.num_attention_heads, cfg.num_key_value_heads, runtime.parallel.tp_size
+        )
+        tp = runtime.parallel.tp_size
         self.num_heads = num_heads
         self.num_kv_heads = num_kv_heads
         # Unsharded kv head count (the fused loader derives the split from it).
-        self.n_kv_heads_full = cfg.n_kv_heads
+        self.n_kv_heads_full = cfg.num_key_value_heads
         self.head_dim = cfg.head_dim
         self.q_size = num_heads * self.head_dim
         self.kv_size = num_kv_heads * self.head_dim
@@ -126,7 +97,7 @@ class Qwen2Attention(nn.Module):
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
             head_dim=self.head_dim,
-            sliding_window=cfg.sliding_window,
+            sliding_window=cfg.sliding_window or 0,
             layer_id=layer_id,
         )
 
@@ -160,19 +131,20 @@ class Qwen2Attention(nn.Module):
 class Qwen2DecoderLayer(nn.Module):
     def __init__(
         self,
-        cfg: Qwen2Config,
+        cfg: PretrainedConfig,
+        runtime: ModelRuntime,
         layer_id: int,
         device: torch.device,
     ) -> None:
         super().__init__()
         dtype = cfg.dtype
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.self_attn = Qwen2Attention(cfg, layer_id, device)
+        self.self_attn = Qwen2Attention(cfg, runtime, layer_id, device)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.mlp = GatedMLP(
             cfg.hidden_size,
             cfg.intermediate_size,
-            cfg.tp_size,
+            runtime.parallel.tp_size,
             dtype,
             device,
         )
@@ -206,11 +178,11 @@ class Qwen2DecoderLayer(nn.Module):
 
 
 class Qwen2Model(nn.Module):
-    def __init__(self, cfg: Qwen2Config, device: torch.device) -> None:
+    def __init__(self, cfg: PretrainedConfig, runtime: ModelRuntime, device: torch.device) -> None:
         super().__init__()
         dtype = cfg.dtype
         self._use_fused_rope = kernels.has_fused_qk_rotary(cfg.head_dim, dtype, device)
-        tp = cfg.tp_size
+        tp = runtime.parallel.tp_size
         if tp <= 0 or cfg.hidden_size % tp != 0:
             raise ValueError("Qwen2 hidden_size must be divisible by a positive tp_size")
         self.embed_tokens = HiddenParallelEmbedding(
@@ -219,13 +191,13 @@ class Qwen2Model(nn.Module):
         self.rotary = RotaryEmbedding(
             cfg.head_dim,
             cfg.max_position_embeddings,
-            cfg.rope_theta,
+            cfg.rope_parameters["rope_theta"],
             dtype=dtype,
             device=device,
         )
         self.layers = cast(
             "Sequence[Qwen2DecoderLayer]",
-            nn.ModuleList(Qwen2DecoderLayer(cfg, i, device) for i in range(cfg.n_layers)),
+            nn.ModuleList(Qwen2DecoderLayer(cfg, runtime, i, device) for i in range(cfg.num_hidden_layers)),
         )
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
 

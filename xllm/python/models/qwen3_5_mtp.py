@@ -20,22 +20,28 @@ from collections.abc import Sequence
 
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig
 
 from xllm.python.layers.flash_comm1 import get_flash_comm1_context
 from xllm.python.layers.qwen3_5.decoder_layer import get_qwen3_5_decoder_layer_class
+from xllm.python.model_config import ModelRuntime
 from xllm.python.model_executor.forward_context import record_layer_event
-from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader, StateDictLike, load_causal_lm_weights
-from xllm.python.models.qwen3_5 import Qwen3_5Config, Qwen3_5ForCausalLM, Qwen3_5Model
+from xllm.python.model_loader import (
+    ScopedWeightLoader,
+    StateDictLike,
+    load_causal_lm_weights,
+)
+from xllm.python.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5Model
 
 
 class Qwen3_5MtpModel(Qwen3_5Model):
     # The composite restore handle publishes one event for the entire draft.
     supports_layerwise_kv_load = False
 
-    def __init__(self, cfg: Qwen3_5Config, device: torch.device) -> None:
+    def __init__(self, cfg: PretrainedConfig, runtime: ModelRuntime, device: torch.device) -> None:
         if cfg.num_experts or any(kind != "full_attention" for kind in cfg.layer_types):
             raise ValueError("Qwen3.5 Python MTP requires dense full-attention draft layers")
-        super().__init__(cfg, device)
+        super().__init__(cfg, runtime, device)
         normalization_cls = get_qwen3_5_decoder_layer_class(device).normalization_cls
         self.pre_fc_norm_embedding = normalization_cls(
             cfg.hidden_size, cfg.rms_norm_eps, dtype=cfg.dtype, device=device
@@ -72,7 +78,7 @@ class Qwen3_5MtpForCausalLM(Qwen3_5ForCausalLM):
     model: Qwen3_5MtpModel
 
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
-        context = ParallelLoadContext.from_config(self.cfg)
+        context = self.runtime.parallel
         shared = ScopedWeightLoader(
             state_dicts,
             src_prefixes=("model.language_model.", "language_model.model.", "model.", ""),

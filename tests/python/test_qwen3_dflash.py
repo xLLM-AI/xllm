@@ -18,17 +18,20 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from transformers import PretrainedConfig
 
-from tests.python.model_config_test_utils import split_parallel_config
+from tests.python.model_config_test_utils import make_model_config, split_parallel_config
 from xllm.python import distributed, kernels
 from xllm.python.attention.backend import LayerCache
 from xllm.python.layers import HiddenParallelEmbedding
+from xllm.python.model_config import ModelRuntime
 from xllm.python.models import qwen3_dflash
 from xllm.python.models.qwen3_dflash import (
     DFlashContextProjection,
-    DFlashQwen3Config,
     DFlashQwen3ForCausalLM,
     DFlashQwen3Model,
+    dflash_config,
+    validate_draft_config,
 )
 
 
@@ -55,10 +58,10 @@ def _config_dict(**overrides) -> dict:
     return values
 
 
-def _config(**overrides) -> DFlashQwen3Config:
-    config = DFlashQwen3Config.from_dict(*split_parallel_config(_config_dict(**overrides)))
-    config.validate()
-    return config
+def _config(**overrides) -> tuple[PretrainedConfig, ModelRuntime]:
+    config, runtime = make_model_config(dflash_config, _config_dict(**overrides))
+    validate_draft_config(config, runtime)
+    return config, runtime
 
 
 class _StateDict:
@@ -73,20 +76,20 @@ class _StateDict:
 
 
 def test_top_level_and_nested_rope_config_formats_are_supported() -> None:
-    top_level_rope = _config(model_type="qwen3", rope_theta=10000.0)
+    top_level_rope = _config(model_type="qwen3", rope_theta=10000.0)[0]
     nested_rope = _config(
         model_type="qwen3",
         rope_theta=None,
         rope_parameters={"rope_theta": 1e7},
-    )
+    )[0]
 
-    assert top_level_rope.rope_theta == 10000.0
-    assert nested_rope.rope_theta == 1e7
+    assert top_level_rope.rope_parameters["rope_theta"] == 10000.0
+    assert nested_rope.rope_parameters["rope_theta"] == 1e7
 
 
 def test_windowed_dflash_preserves_non_causal_block_visibility() -> None:
-    config = _config(sliding_window=2048)
-    model = DFlashQwen3Model(config, torch.device("cpu"))
+    config, runtime = _config(sliding_window=2048)
+    model = DFlashQwen3Model(config, runtime, torch.device("cpu"))
     attention = model.layers[0].self_attn.attn
     assert (attention.sliding_window, attention.causal) == (2048, False)
 
@@ -147,8 +150,8 @@ def test_context_projection_uses_tensor_parallel_output_shard(
 
 
 def test_context_projection_writes_each_layer_cache(monkeypatch: pytest.MonkeyPatch) -> None:
-    config = _config(hidden_size=2, head_dim=2, num_hidden_layers=2)
-    model = DFlashQwen3Model(config, torch.device("cpu"))
+    config, runtime = _config(hidden_size=2, head_dim=2, num_hidden_layers=2)
+    model = DFlashQwen3Model(config, runtime, torch.device("cpu"))
     key_weights = torch.tensor([[[1.0, 0.0], [0.0, 2.0]], [[0.0, 1.0], [3.0, 0.0]]])
     with torch.no_grad():
         model.fc.load_weight(torch.eye(2), tp_rank=0)

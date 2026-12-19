@@ -18,21 +18,21 @@ from typing import cast
 
 import pytest
 import torch
+from transformers import PretrainedConfig
 
-from tests.python.model_config_test_utils import split_parallel_config
+from tests.python.model_config_test_utils import make_model_config, split_parallel_config
 from xllm.python import kernels
+from xllm.python.model_config import ModelRuntime
+from xllm.python.models.dspark import validate_dspark_config
 from xllm.python.models.qwen3_dflash import DFlashQwen3Model
-from xllm.python.models.qwen3_dspark import (
-    Qwen3DSparkConfig,
-    Qwen3DSparkForCausalLM,
-)
+from xllm.python.models.qwen3_dspark import Qwen3DSparkForCausalLM, qwen3_dspark_config
 
 
-def _config(**overrides) -> Qwen3DSparkConfig:
+def _config(**overrides) -> tuple[PretrainedConfig, ModelRuntime]:
     values = _config_dict(**overrides)
-    config = Qwen3DSparkConfig.from_dict(*split_parallel_config(values))
-    config.validate()
-    return config
+    config, runtime = make_model_config(qwen3_dspark_config, values)
+    validate_dspark_config(config, runtime)
+    return config, runtime
 
 
 def _config_dict(**overrides) -> dict:

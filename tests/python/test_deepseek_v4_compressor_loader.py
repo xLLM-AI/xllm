@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from xllm.python.model_config import ModelRuntime, ParallelConfig
 from xllm.python.model_loader import W8A8WeightLoader
 from xllm.python.models import deepseek_v4
 from xllm.python.models.deepseek_v4 import DeepseekV4ForCausalLM
@@ -79,7 +80,8 @@ def test_load_weights_routes_compressor_aliases_through_loader(
     layer = SimpleNamespace(self_attn=attention, mlp=SimpleNamespace(process_weights_after_loading=lambda: None))
     model = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)
     torch.nn.Module.__init__(model)
-    model.cfg = SimpleNamespace(tp_size=1, tp_rank=0, n_layers=1, n_heads=1)
+    model.runtime = ModelRuntime(parallel=ParallelConfig(tp_size=1, tp_rank=0))
+    model.cfg = SimpleNamespace(num_hidden_layers=1, num_attention_heads=1)
     model.model = SimpleNamespace(layers=[layer])
     monkeypatch.setattr(model, "_load_dsv4_dense_mlp", lambda *_args: None)
 

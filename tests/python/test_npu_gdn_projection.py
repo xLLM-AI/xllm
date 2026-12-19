@@ -25,14 +25,14 @@ from xllm.python.layers.npu.qwen3_5.gated_delta_net import NpuQwen3_5GatedDeltaN
 
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
 def test_grouped_gdn_projection_supports_meta_tensors(tp_size: int) -> None:
-    cfg = make_linear_config(
+    cfg, runtime = make_linear_config(
         linear_num_key_heads=4,
         linear_num_value_heads=12,
         tp_size=tp_size,
         world_size=tp_size,
         moe_tp_size=tp_size,
     )
-    layer = NpuQwen3_5GatedDeltaNet(cfg, 0, torch.bfloat16, torch.device("meta"))
+    layer = NpuQwen3_5GatedDeltaNet(cfg, runtime, 0, torch.bfloat16, torch.device("meta"))
     hidden = torch.empty(17, cfg.hidden_size, dtype=torch.bfloat16, device="meta")
 
     qkv, a, b, z = layer._project_prefill_inputs(hidden)
@@ -63,7 +63,7 @@ def test_grouped_gdn_projection_matches_separate_on_npu(
     strided_input: bool,
 ) -> None:
     torch.manual_seed(2031)
-    cfg = make_linear_config(
+    cfg, runtime = make_linear_config(
         hidden_size=512,
         linear_num_key_heads=4,
         linear_num_value_heads=4 * value_head_ratio,
@@ -73,7 +73,7 @@ def test_grouped_gdn_projection_matches_separate_on_npu(
         world_size=tp_size,
         moe_tp_size=tp_size,
     )
-    layer = NpuQwen3_5GatedDeltaNet(cfg, 0, dtype, torch.device("npu:0"))
+    layer = NpuQwen3_5GatedDeltaNet(cfg, runtime, 0, dtype, torch.device("npu:0"))
     layer.in_proj_qkvz.weight.normal_(std=0.02)
     layer.in_proj_ba.weight.normal_(std=0.02)
     storage = torch.randn(num_tokens, cfg.hidden_size * 2, dtype=dtype, device="npu:0") * 0.1

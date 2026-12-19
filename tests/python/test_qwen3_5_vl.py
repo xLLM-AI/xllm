@@ -22,7 +22,7 @@ import pytest
 import torch
 from torch import nn
 
-from tests.python.model_config_test_utils import split_parallel_config
+from tests.python.model_config_test_utils import make_model_config, split_parallel_config
 from tests.python.qwen3_5_test_utils import ConstantModule, StateDict, gemma_rms_norm, make_config
 from xllm.python import kernels
 from xllm.python.layers.npu.qwen3_5.attention import NpuQwen3_5Attention
@@ -30,14 +30,14 @@ from xllm.python.layers.qwen3_5.attention import Qwen3_5Attention
 from xllm.python.layers.qwen3_5.common import PartialRotaryEmbedding
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
-from xllm.python.models.qwen3 import Qwen3Config
+from xllm.python.models.qwen3 import qwen3_config
 from xllm.python.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5Model
 from xllm.python.models.qwen3_5_vl import Qwen3_5ForConditionalGeneration
 from xllm.python.models.qwen3_vl import (
     Qwen3VLForConditionalGeneration,
     Qwen3VLModel,
-    Qwen3VLVisionConfig,
     Qwen3VLVisionTransformer,
+    qwen3_vl_vision_config,
 )
 from xllm.python.platform import current_platform
 from xllm.python.registry import get_model_class
@@ -75,10 +75,11 @@ class _IdentityVLDecoder(nn.Module):
 def test_deepstack_inputs_survive_interleaved_embedding_preparation() -> None:
     model = Qwen3VLForConditionalGeneration.__new__(Qwen3VLForConditionalGeneration)
     nn.Module.__init__(model)
-    cfg = Qwen3Config(
-        hidden_size=4, n_layers=0, n_heads=1, n_kv_heads=1, head_dim=4, vocab_size=16, dtype=torch.float32
+    cfg, runtime = make_model_config(
+        qwen3_config,
+        dict(hidden_size=4, n_layers=0, n_heads=1, n_kv_heads=1, head_dim=4, vocab_size=16, dtype=torch.float32),
     )
-    model.model = Qwen3VLModel(cfg, torch.device("cpu"))
+    model.model = Qwen3VLModel(cfg, runtime, torch.device("cpu"))
     model.model.embed_tokens = nn.Embedding.from_pretrained(torch.arange(64).view(16, 4).float())
     model.model.layers = nn.ModuleList([_IdentityVLDecoder()])
     model.model.norm = _IdentityNorm()
@@ -107,7 +108,7 @@ def test_deepstack_inputs_survive_interleaved_embedding_preparation() -> None:
 
 
 def _unfused_attention(attention_cls: type[Qwen3_5Attention], interleaved: bool, output_gate: bool) -> Qwen3_5Attention:
-    cfg = make_config(
+    cfg, runtime = make_config(
         hidden_size=64,
         num_attention_heads=2,
         num_key_value_heads=1,
@@ -126,10 +127,10 @@ def _unfused_attention(attention_cls: type[Qwen3_5Attention], interleaved: bool,
         10000.0,
         torch.float32,
         torch.device("cpu"),
-        mrope_section=cfg.rope_scaling_mrope_section,
+        mrope_section=cfg.rope_parameters["mrope_section"],
         mrope_interleaved=interleaved,
     )
-    return attention_cls(cfg, 0, torch.float32, torch.device("cpu"), rotary)
+    return attention_cls(cfg, runtime, 0, torch.float32, torch.device("cpu"), rotary)
 
 
 @pytest.mark.parametrize("attention_cls", [Qwen3_5Attention, NpuQwen3_5Attention])
@@ -274,16 +275,18 @@ def test_qwen35_rejects_deepstack_before_constructing_decoder() -> None:
 
 @pytest.mark.parametrize("deepstack_indexes,tp_size", [([0], 1), ([], 2)])
 def test_shared_vision_weight_loading(deepstack_indexes: list[int], tp_size: int) -> None:
-    cfg = Qwen3VLVisionConfig(
-        deepstack_visual_indexes=deepstack_indexes,
-        depth=1,
-        hidden_size=16,
-        num_heads=2,
-        patch_size=2,
-        intermediate_size=32,
-        out_hidden_size=4,
-        num_position_embeddings=16,
-        dtype=torch.float32,
+    cfg = qwen3_vl_vision_config(
+        dict(
+            deepstack_visual_indexes=deepstack_indexes,
+            depth=1,
+            hidden_size=16,
+            num_heads=2,
+            patch_size=2,
+            intermediate_size=32,
+            out_hidden_size=4,
+            num_position_embeddings=16,
+            dtype=torch.float32,
+        )
     )
     vision = Qwen3VLVisionTransformer(cfg, torch.device("cpu"), ParallelLoadContext(tp_size - 1, tp_size))
     checkpoint = {}

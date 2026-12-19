@@ -19,12 +19,13 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers import PretrainedConfig
 
 from xllm.python import distributed, kernels
 from xllm.python.layers.moe_parallel import dp_gather_tokens, reduce_and_scatter
 from xllm.python.layers.npu.mega_moe_metadata import MegaMoeMetadata
-from xllm.python.layers.qwen3_5.common import Qwen3_5MoEConfig
 from xllm.python.layers.qwen3_5.moe import Qwen3_5SparseMoEBlockBase
+from xllm.python.model_config import ModelRuntime
 from xllm.python.model_executor.forward_context import get_execution_context
 
 
@@ -44,7 +45,8 @@ class _NpuQwen3_5Experts(nn.Module):
 
     def __init__(
         self,
-        cfg: Qwen3_5MoEConfig,
+        cfg: PretrainedConfig,
+        runtime: ModelRuntime,
         dtype: torch.dtype,
         device: torch.device,
         reduce_results: bool,
@@ -52,28 +54,29 @@ class _NpuQwen3_5Experts(nn.Module):
         super().__init__()
         if dtype != torch.bfloat16:
             raise NotImplementedError("NPU Qwen3.5 routed experts currently support BF16 only")
-        local_experts = cfg.num_experts // cfg.ep_size
-        local_intermediate = cfg.moe_intermediate_size // cfg.moe_tp_size
+        parallel = runtime.parallel
+        local_experts = cfg.num_experts // parallel.ep_size
+        local_intermediate = cfg.moe_intermediate_size // parallel.moe_tp_size
         self.top_k = cfg.num_experts_per_tok
         self.renormalize = cfg.norm_topk_prob
         self.num_experts = cfg.num_experts
         self.local_experts = local_experts
-        self.start_expert = cfg.ep_rank * local_experts
-        self.moe_tp_size = cfg.moe_tp_size
-        self.ep_size = cfg.ep_size
-        self.dp_size = cfg.dp_size
-        self.dp_rank = cfg.dp_rank
-        self.tp_rank = cfg.tp_rank
+        self.start_expert = parallel.ep_rank * local_experts
+        self.moe_tp_size = parallel.moe_tp_size
+        self.ep_size = parallel.ep_size
+        self.dp_size = parallel.dp_size
+        self.dp_rank = parallel.dp_rank
+        self.tp_rank = parallel.tp_rank
         self.reduce_results = reduce_results
-        self._mega_moe_ccl_buffer_size = cfg.mega_moe_ccl_buffer_size
-        self._mega_moe_num_max_tokens_per_rank = cfg.mega_moe_num_max_tokens_per_rank
-        self._enable_mega_moe = cfg.enable_mega_moe
+        self._mega_moe_ccl_buffer_size = runtime.mega_moe_ccl_buffer_size
+        self._mega_moe_num_max_tokens_per_rank = runtime.mega_moe_num_max_tokens_per_rank
+        self._enable_mega_moe = runtime.enable_mega_moe
         self.register_buffer(
             "_mega_moe_context",
-            cfg.mega_moe_context,
+            runtime.mega_moe_context,
             persistent=False,
         )
-        if self._enable_mega_moe and cfg.mega_moe_context is None:
+        if self._enable_mega_moe and runtime.mega_moe_context is None:
             raise ValueError("MegaMoe token ownership requires a communication context")
 
         self.gate = nn.Linear(
@@ -187,13 +190,15 @@ class NpuQwen3_5SparseMoEBlock(Qwen3_5SparseMoEBlockBase):
 
     def __init__(
         self,
-        cfg: Qwen3_5MoEConfig,
+        cfg: PretrainedConfig,
+        runtime: ModelRuntime,
         dtype: torch.dtype,
         device: torch.device,
     ) -> None:
-        super().__init__(cfg, dtype, device)
+        super().__init__(cfg, runtime, dtype, device)
         self.experts = _NpuQwen3_5Experts(
             cfg,
+            runtime,
             dtype,
             device,
             reduce_results=not self.fuse_reductions,

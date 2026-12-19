@@ -21,18 +21,21 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from transformers import PretrainedConfig
 
-from tests.python.model_config_test_utils import split_parallel_config
+from tests.python.model_config_test_utils import make_model_config
 from xllm.python import distributed, kernels
+from xllm.python.model_config import ModelRuntime
 from xllm.python.model_executor.forward_context import (  # noqa: E402
     AclGraphExecutionState,
     ForwardContext,
     forward_context,
 )
-from xllm.python.models.deepseek_v32 import (  # noqa: E402
-    DeepseekV3Config,
+from xllm.python.models.deepseek_v32 import (
     DeepseekV3MoE,
     W8A8AttentionLinear,
+    deepseek_v32_config,
+    validate_deepseek_v32_config,
 )
 
 
@@ -54,7 +57,7 @@ def _mock_parallel_ops(monkeypatch: pytest.MonkeyPatch) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _config(**overrides) -> DeepseekV3Config:
+def _config(**overrides) -> tuple[PretrainedConfig, ModelRuntime]:
     values = {
         "hidden_size": 64,
         "n_layers": 2,
@@ -92,7 +95,7 @@ def _config(**overrides) -> DeepseekV3Config:
         "world_size": 1,
     }
     values.update(overrides)
-    return DeepseekV3Config.from_dict(*split_parallel_config(values))
+    return make_model_config(deepseek_v32_config, values)
 
 
 # ---------------------------------------------------------------------------
@@ -102,35 +105,35 @@ def _config(**overrides) -> DeepseekV3Config:
 
 class TestDeepseekV3ConfigValidation:
     def test_pure_tp_valid(self):
-        cfg = _config(tp_size=2, ep_size=1, world_size=2)
-        cfg.validate()
+        cfg, runtime = _config(tp_size=2, ep_size=1, world_size=2)
+        validate_deepseek_v32_config(cfg, runtime.parallel)
 
     def test_ep2_valid(self):
-        cfg = _config(ep_size=2, moe_tp_size=1, world_size=2)
-        cfg.validate()
+        cfg, runtime = _config(ep_size=2, moe_tp_size=1, world_size=2)
+        validate_deepseek_v32_config(cfg, runtime.parallel)
 
     def test_ep_equals_world_size_valid(self):
-        cfg = _config(ep_size=4, moe_tp_size=1, world_size=4)
-        cfg.validate()
+        cfg, runtime = _config(ep_size=4, moe_tp_size=1, world_size=4)
+        validate_deepseek_v32_config(cfg, runtime.parallel)
 
     def test_ep_invalid_not_1_or_world(self):
-        cfg = _config(ep_size=3, world_size=4)
+        cfg, runtime = _config(ep_size=3, world_size=4)
         with pytest.raises(ValueError, match="ep_size must be 1 or world_size"):
-            cfg.validate()
+            validate_deepseek_v32_config(cfg, runtime.parallel)
 
     def test_ep_experts_not_divisible(self):
-        cfg = _config(n_routed_experts=15, ep_size=2, moe_tp_size=1, world_size=2)
+        cfg, runtime = _config(n_routed_experts=15, ep_size=2, moe_tp_size=1, world_size=2)
         with pytest.raises(ValueError, match="divisible"):
-            cfg.validate()
+            validate_deepseek_v32_config(cfg, runtime.parallel)
 
     def test_ep_moe_tp_world_mismatch(self) -> None:
         # EP itself is valid, so only the MoE-TP product guard can reject this.
-        cfg = _config(ep_size=2, moe_tp_size=2, world_size=2)
+        cfg, runtime = _config(ep_size=2, moe_tp_size=2, world_size=2)
         with pytest.raises(
             ValueError,
             match=r"^world_size \(2\) must equal moe_tp_size \(2\) \* ep_size \(2\)$",
         ):
-            cfg.validate()
+            validate_deepseek_v32_config(cfg, runtime.parallel)
 
 
 # ---------------------------------------------------------------------------
@@ -146,7 +149,7 @@ def _make_moe(
     moe_tp_size: int = 1,
     n_experts: int = 16,
 ) -> DeepseekV3MoE:
-    cfg = _config(
+    cfg, runtime = _config(
         n_routed_experts=n_experts,
         ep_size=ep_size,
         ep_rank=ep_rank,
@@ -155,7 +158,7 @@ def _make_moe(
         moe_tp_size=moe_tp_size,
         world_size=max(ep_size, 1) * dp_size,
     )
-    moe = DeepseekV3MoE(cfg, torch.device("cpu"))
+    moe = DeepseekV3MoE(cfg, runtime, torch.device("cpu"))
     # CPU addmm cannot accumulate bf16 operands into an fp32 output. These
     # layout tests use an ordinary fp32 gate while mocking the expert kernels.
     moe.gate = torch.nn.Linear(cfg.hidden_size, cfg.n_routed_experts, bias=False, dtype=torch.float32)

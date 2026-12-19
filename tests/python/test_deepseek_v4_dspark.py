@@ -90,7 +90,7 @@ class _StateDict:
 def test_dspark_config_builds_only_draft_layers() -> None:
     model = DeepseekV4DSparkForCausalLM(*split_parallel_config(_DSPARK_CONFIG), torch.device("cpu"))
 
-    assert model.cfg.n_hash_layers == 0
+    assert "hash_moe" not in model.cfg.mlp_layer_types
     assert model.cfg.compress_ratios == [1, 1, 1]
     assert len(model.model.layers) == 3
     assert model.model.main_proj.in_features == 24

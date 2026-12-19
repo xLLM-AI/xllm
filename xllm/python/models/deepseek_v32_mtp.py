@@ -22,24 +22,22 @@ the next MTP step.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, ClassVar
+from typing import ClassVar
 
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig
 
 from xllm.python.layers import ColumnParallelLinear, RMSNorm
+from xllm.python.model_config import ModelRuntime
 from xllm.python.model_executor.cp_utils import cp_merge_rows, cp_shard_rows
 from xllm.python.model_executor.forward_context import record_layer_event
 from xllm.python.model_loader import W8A8WeightLoader
 from xllm.python.models.deepseek_v32 import (
-    DeepseekV3Config,
     DeepseekV3ForCausalLM,
     DeepseekV3Model,
     DeepseekYarnRotaryEmbedding,
 )
-
-if TYPE_CHECKING:
-    from xllm.python.models.glm5_2 import Glm52Config
 
 
 class DeepseekV32MtpModel(DeepseekV3Model):
@@ -51,9 +49,10 @@ class DeepseekV32MtpModel(DeepseekV3Model):
     }
     shares_target_weights = True
 
-    def __init__(self, cfg: DeepseekV3Config | Glm52Config, device: torch.device) -> None:
+    def __init__(self, cfg: PretrainedConfig, runtime: ModelRuntime, device: torch.device) -> None:
         nn.Module.__init__(self)
-        tp = cfg.tp_size
+        self.runtime = runtime
+        tp = runtime.parallel.tp_size
         assert cfg.hidden_size % tp == 0
 
         self.cfg = cfg
@@ -77,13 +76,13 @@ class DeepseekV32MtpModel(DeepseekV3Model):
         )
         self.enorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
         self.hnorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
-        self.layers = nn.ModuleList([self._decoder_cls(cfg, i, device) for i in range(cfg.n_layers)])
+        self.layers = nn.ModuleList([self._decoder_cls(cfg, runtime, i, device) for i in range(cfg.num_hidden_layers)])
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype, device)
         self.rotary = DeepseekYarnRotaryEmbedding(
             cfg.qk_rope_head_dim,
             cfg.original_max_position_embeddings,
             cfg.rope_scaling_factor,
-            cfg.rope_theta,
+            cfg.rope_parameters["rope_theta"],
             cfg.rope_beta_fast,
             cfg.rope_beta_slow,
             cfg.rope_mscale,
@@ -92,7 +91,7 @@ class DeepseekV32MtpModel(DeepseekV3Model):
             device=device,
         )
         self.enable_rot = False
-        self._reuse_topk_by_layer = (False,) * cfg.n_layers
+        self._reuse_topk_by_layer = (False,) * cfg.num_hidden_layers
 
     def _prepare_token_hidden(self, hidden: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         return hidden
@@ -156,4 +155,4 @@ class DeepseekV32MtpForCausalLM(DeepseekV3ForCausalLM):
     """DeepSeek-V3.2 MTP calculator; scheduling stays in the C++ worker."""
 
     def _build_model(self) -> None:
-        self.model = DeepseekV32MtpModel(self.cfg, self.device)
+        self.model = DeepseekV32MtpModel(self.cfg, self.runtime, self.device)

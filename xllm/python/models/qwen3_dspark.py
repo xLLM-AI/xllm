@@ -17,45 +17,33 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import Any, cast
 
 import torch
+from transformers import PretrainedConfig, Qwen3Config
 
+from xllm.python.model_config import ModelRuntime, model_args
 from xllm.python.model_loader import ScopedWeightLoader, StateDictLike
-from xllm.python.models.dspark import DSparkForCausalLMBase
+from xllm.python.models.dspark import DSparkForCausalLMBase, validate_dspark_config
 from xllm.python.models.qwen3_dflash import (
-    DFlashQwen3Config,
     DFlashQwen3Model,
+    draft_kwargs,
     load_draft_lm_head,
 )
 
-if TYPE_CHECKING:
-    from typing_extensions import Self
 
-
-@dataclass
-class Qwen3DSparkConfig(DFlashQwen3Config):
-    supports_reduced_draft_vocab: ClassVar[bool] = True
-
-    markov_rank: int = 0
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Self:
-        cfg = super().from_dict(d, parallel_config)
-        cfg.markov_rank = int(d.get("markov_rank", 0))
-        return cfg
-
-    def validate(self) -> None:
-        super().validate()
-        if self.markov_rank <= 0:
-            raise ValueError("Qwen3 DSpark requires markov_rank > 0")
+def qwen3_dspark_config(config: dict[str, Any]) -> PretrainedConfig:
+    return Qwen3Config(**draft_kwargs(Qwen3Config, config, markov_rank=config.get("dspark_markov_rank", 0)))
 
 
 class Qwen3DSparkForCausalLM(DSparkForCausalLMBase):
-    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
-        cfg = Qwen3DSparkConfig.from_dict(config, parallel_config)
-        cfg.validate()
+    def __init__(
+        self, config: dict[str, Any] | PretrainedConfig, parallel_config: dict[str, Any], device: torch.device
+    ) -> None:
+        config = model_args(config)
+        self.runtime = ModelRuntime.from_args(config, parallel_config)
+        cfg = qwen3_dspark_config(config)
+        validate_dspark_config(cfg, self.runtime)
         super().__init__(
             vocab_size=cfg.vocab_size,
             draft_vocab_size=cfg.draft_vocab_size,
@@ -64,14 +52,14 @@ class Qwen3DSparkForCausalLM(DSparkForCausalLMBase):
             device=device,
         )
         self.cfg = cfg
-        self.model = DFlashQwen3Model(cfg, device)
+        self.model = DFlashQwen3Model(cfg, self.runtime, device)
         self.lm_head = None
 
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         weights = ScopedWeightLoader(state_dicts, src_prefixes=("", "model."))
         model = cast("DFlashQwen3Model", self.model)
         model.load_weights(weights)
-        head = load_draft_lm_head(weights, self.cfg, model.norm.weight)
+        head = load_draft_lm_head(weights, self.cfg, self.runtime, model.norm.weight)
         if head is not None:
             self.lm_head = head
         weights.load_tensor(self.markov_head.markov_w1.weight, "markov_head.markov_w1.weight")

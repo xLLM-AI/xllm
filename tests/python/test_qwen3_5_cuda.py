@@ -21,11 +21,14 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from transformers import PretrainedConfig
+
+from tests.python.model_config_test_utils import split_parallel_config
+from xllm.python.model_config import ModelRuntime, is_qwen_moe_layer
 
 if torch.version.cuda is None:
     pytest.skip("CUDA kernels are unavailable in this build", allow_module_level=True)
 
-from tests.python.model_config_test_utils import split_parallel_config
 from tests.python.qwen3_5_test_utils import (
     StateDict as _StateDict,
 )
@@ -62,7 +65,7 @@ from xllm.python.layers.qwen3_5.decoder_layer import get_qwen3_5_decoder_layer_c
 from xllm.python.model_executor.forward_context import forward_context
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.models import qwen3_5 as qwen3_5_model
-from xllm.python.models.qwen3_5 import Qwen3_5Config, Qwen3_5ForCausalLM, Qwen3_5Model
+from xllm.python.models.qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5Model, validate_qwen3_5_config
 
 kernels.supports_cutlass_moe = supports_cutlass_moe
 kernels.gemma_rms_norm = _gemma_rms_norm
@@ -87,19 +90,19 @@ def _use_cuda_decoder_for_cpu_model_tests(monkeypatch: pytest.MonkeyPatch) -> No
     )
 
 
-def _make_moe_layer(cfg: Qwen3_5Config, device: torch.device | None = None) -> FusedMoE:
+def _make_moe_layer(cfg: PretrainedConfig, runtime: ModelRuntime, device: torch.device | None = None) -> FusedMoE:
     return FusedMoE(
         hidden_size=cfg.hidden_size,
         intermediate_size=cfg.moe_intermediate_size,
         num_experts=cfg.num_experts,
         top_k=cfg.num_experts_per_tok,
         renormalize=True,
-        moe_tp_size=cfg.moe_tp_size,
-        moe_tp_rank=cfg.moe_tp_rank,
-        ep_size=cfg.ep_size,
-        ep_rank=cfg.ep_rank,
-        dp_size=cfg.dp_size,
-        dp_rank=cfg.dp_rank,
+        moe_tp_size=runtime.parallel.moe_tp_size,
+        moe_tp_rank=runtime.parallel.moe_tp_rank,
+        ep_size=runtime.parallel.ep_size,
+        ep_rank=runtime.parallel.ep_rank,
+        dp_size=runtime.parallel.dp_size,
+        dp_rank=runtime.parallel.dp_rank,
         dtype=torch.float32,
         device=device or torch.device("cpu"),
     )
@@ -111,7 +114,7 @@ def test_cuda_decoder_factory_selects_cuda_backend() -> None:
 
 def test_cuda_decode_uses_cuda_recurrent_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kernels, "resolve_gdn_prefill_backend", lambda: "triton", raising=False)
-    layer = CudaQwen3_5GatedDeltaNet(_linear_config(), 0, torch.float32, torch.device("cpu"))
+    layer = CudaQwen3_5GatedDeltaNet(*_linear_config(), 0, torch.float32, torch.device("cpu"))
     projections = _install_gdn_projections(layer)
     context = _gdn_forward_context(is_prefill=False)
     conv_output = projections["qkv"] + 600
@@ -138,8 +141,8 @@ def test_cuda_decode_uses_cuda_recurrent_kernel(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_cuda_moe_loads_native_weight_order() -> None:
-    cfg = _config(tp_rank=0, moe_tp_rank=1)
-    layer = CudaQwen3_5DecoderLayer(cfg, 0, torch.device("cpu"), MagicMock())
+    cfg, runtime = _config(tp_rank=0, moe_tp_rank=1)
+    layer = CudaQwen3_5DecoderLayer(cfg, runtime, 0, torch.device("cpu"), MagicMock())
     tensors = _moe_checkpoint(cfg)
     context = ParallelLoadContext(tp_rank=0, tp_size=2, moe_tp_rank=1, moe_tp_size=2)
     layer.mlp.load_weights(ScopedWeightLoader([_StateDict(tensors)]), context)
@@ -153,7 +156,7 @@ def test_cuda_moe_loads_native_weight_order() -> None:
 
 
 def test_moe_layer_schedule_matches_config() -> None:
-    cfg = _config(
+    cfg, runtime = _config(
         dtype=torch.float32,
         num_hidden_layers=4,
         layer_types=["full_attention"] * 4,
@@ -161,12 +164,12 @@ def test_moe_layer_schedule_matches_config() -> None:
         mlp_only_layers=[3],
     )
 
-    assert not cfg.is_moe_layer(0)
-    assert cfg.is_moe_layer(1)
-    assert not cfg.is_moe_layer(2)
-    assert not cfg.is_moe_layer(3)
+    assert not is_qwen_moe_layer(cfg, 0)
+    assert is_qwen_moe_layer(cfg, 1)
+    assert not is_qwen_moe_layer(cfg, 2)
+    assert not is_qwen_moe_layer(cfg, 3)
 
-    model = Qwen3_5Model(cfg, torch.device("cpu"))
+    model = Qwen3_5Model(cfg, runtime, torch.device("cpu"))
     assert isinstance(model.layers[0].mlp, GatedMLP)
     assert isinstance(model.layers[1].mlp, CudaQwen3_5SparseMoEBlock)
     assert isinstance(model.layers[2].mlp, GatedMLP)
@@ -182,7 +185,7 @@ def test_gdn_load_slices_asymmetric_key_and_value_channels(
     monkeypatch.setattr(kernels, "resolve_gdn_prefill_backend", lambda: "triton", raising=False)
     prepare = MagicMock(side_effect=lambda weight: (weight, False))
     monkeypatch.setattr(kernels, "prepare_row_parallel_weight", prepare)
-    cfg = _linear_config(
+    cfg, runtime = _linear_config(
         tp_size=tp_size,
         tp_rank=tp_rank,
         world_size=tp_size,
@@ -191,7 +194,7 @@ def test_gdn_load_slices_asymmetric_key_and_value_channels(
         linear_num_value_heads=4,
         linear_key_head_dim=2,
     )
-    layer = CudaQwen3_5GatedDeltaNet(cfg, 0, torch.float32, torch.device("cpu"))
+    layer = CudaQwen3_5GatedDeltaNet(cfg, runtime, 0, torch.float32, torch.device("cpu"))
     qkv = torch.arange(1, 257, dtype=torch.float32).view(32, 8)
     conv = torch.arange(1, 129, dtype=torch.float32).view(32, 1, 4)
     out_proj = torch.arange(1, 129, dtype=torch.float32).view(8, 16)
@@ -223,7 +226,7 @@ def test_gdn_load_slices_asymmetric_key_and_value_channels(
 
 def test_cuda_gdn_keeps_historical_prefill_kernel_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kernels, "resolve_gdn_prefill_backend", lambda: "triton", raising=False)
-    layer = CudaQwen3_5GatedDeltaNet(_linear_config(), 0, torch.float32, torch.device("cpu"))
+    layer = CudaQwen3_5GatedDeltaNet(*_linear_config(), 0, torch.float32, torch.device("cpu"))
     values = _gdn_prefill_values()
     conv_output = torch.arange(48, dtype=torch.float32).view(2, 24) + 600
     conv = MagicMock(return_value=conv_output)
@@ -427,7 +430,7 @@ def test_model_load_passes_the_complete_parallel_context() -> None:
 
 
 def test_full_attention_layers_share_rotary_table() -> None:
-    cfg = _config(
+    cfg, runtime = _config(
         dtype=torch.float32,
         num_hidden_layers=2,
         layer_types=["full_attention", "full_attention"],
@@ -438,7 +441,7 @@ def test_full_attention_layers_share_rotary_table() -> None:
         max_position_embeddings=16,
     )
 
-    model = Qwen3_5Model(cfg, torch.device("cpu"))
+    model = Qwen3_5Model(cfg, runtime, torch.device("cpu"))
 
     assert model.layers[0].self_attn.rotary is model.rotary
     assert model.layers[1].self_attn.rotary is model.rotary
@@ -455,7 +458,7 @@ def test_moe_capability_selects_cuda_backend(
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", query)
     monkeypatch.setattr(kernels, "supports_cutlass_moe", check)
-    cfg = _config(tp_size=1, world_size=1, moe_tp_size=1, num_experts=2, num_experts_per_tok=1)
+    cfg, runtime = _config(tp_size=1, world_size=1, moe_tp_size=1, num_experts=2, num_experts_per_tok=1)
     real_empty = torch.empty
 
     def _allocate_on_cpu(*size: Any, **kwargs: Any) -> torch.Tensor:
@@ -465,7 +468,7 @@ def test_moe_capability_selects_cuda_backend(
     # Keep the constructor real; only tensor allocations use CPU storage.
     with monkeypatch.context() as allocations:
         allocations.setattr(torch, "empty", _allocate_on_cpu)
-        layer = _make_moe_layer(cfg, device)
+        layer = _make_moe_layer(cfg, runtime, device)
     check.assert_called_once_with(device)
     query.assert_called_once_with(1)
     assert layer._use_cutlass is (capability[0] == 9)
@@ -484,15 +487,15 @@ def test_moe_capability_selects_cuda_backend(
 
 @pytest.mark.parametrize(("tp_size", "dp_size"), ((2, 1), (1, 2)))
 def test_attention_and_moe_parallel_topologies(tp_size: int, dp_size: int) -> None:
-    cfg = _config(tp_size=tp_size, dp_size=dp_size)
-    cfg.validate()
-    layer = _make_moe_layer(cfg)
+    cfg, runtime = _config(tp_size=tp_size, dp_size=dp_size)
+    validate_qwen3_5_config(cfg, runtime)
+    layer = _make_moe_layer(cfg, runtime)
     assert layer.w13.shape == (8, 32, 64)
     assert layer.w2.shape == (8, 64, 16)
 
 
 def test_full_world_ep_partitions_experts_without_inner_tp_sharding() -> None:
-    cfg = _config(
+    cfg, runtime = _config(
         world_size=4,
         ep_size=4,
         ep_rank=3,
@@ -500,9 +503,9 @@ def test_full_world_ep_partitions_experts_without_inner_tp_sharding() -> None:
         moe_tp_size=1,
         moe_tp_rank=0,
     )
-    cfg.validate()
+    validate_qwen3_5_config(cfg, runtime)
 
-    layer = _make_moe_layer(cfg)
+    layer = _make_moe_layer(cfg, runtime)
 
     assert layer.w13.shape == (2, 64, 64)
     assert layer.w2.shape == (2, 64, 32)
@@ -517,7 +520,7 @@ def test_full_attention_load_replicates_kv_heads_by_rank(
     tp_rank: int,
     expected_kv_rank: int,
 ) -> None:
-    cfg = _config(
+    cfg, runtime = _config(
         tp_size=tp_size,
         tp_rank=tp_rank,
         world_size=tp_size,
@@ -530,19 +533,20 @@ def test_full_attention_load_replicates_kv_heads_by_rank(
     )
     layer = CudaQwen3_5Attention(
         cfg,
+        runtime,
         0,
         torch.float32,
         torch.device("cpu"),
         MagicMock(),
     )
     q = torch.arange(
-        2 * cfg.n_heads * cfg.head_dim * cfg.hidden_size,
+        2 * cfg.num_attention_heads * cfg.head_dim * cfg.hidden_size,
         dtype=torch.float32,
-    ).view(2 * cfg.n_heads * cfg.head_dim, cfg.hidden_size)
+    ).view(2 * cfg.num_attention_heads * cfg.head_dim, cfg.hidden_size)
     k = torch.arange(
-        cfg.n_kv_heads * cfg.head_dim * cfg.hidden_size,
+        cfg.num_key_value_heads * cfg.head_dim * cfg.hidden_size,
         dtype=torch.float32,
-    ).view(cfg.n_kv_heads * cfg.head_dim, cfg.hidden_size)
+    ).view(cfg.num_key_value_heads * cfg.head_dim, cfg.hidden_size)
     v = k + 100000
     tensors = {
         "q_proj.weight": q,
@@ -550,7 +554,7 @@ def test_full_attention_load_replicates_kv_heads_by_rank(
         "v_proj.weight": v,
         "o_proj.weight": torch.zeros(
             cfg.hidden_size,
-            cfg.n_heads * cfg.head_dim,
+            cfg.num_attention_heads * cfg.head_dim,
         ),
         "q_norm.weight": torch.zeros(cfg.head_dim),
         "k_norm.weight": torch.zeros(cfg.head_dim),

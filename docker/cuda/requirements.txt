@@ -18,7 +18,7 @@ nvidia-nvshmem-cu12
 aiohttp
 requests
 tqdm
-transformers
+transformers>=5.23.0
 packaging>=24.2
 apache-tvm-ffi==${TVM_FFI_VERSION}
 flashinfer-python==${FLASHINFER_PYTHON_VERSION}

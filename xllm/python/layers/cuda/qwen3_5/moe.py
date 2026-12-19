@@ -17,10 +17,11 @@
 from __future__ import annotations
 
 import torch
+from transformers import PretrainedConfig
 
 from xllm.python.layers.fused_moe import FusedMoE
-from xllm.python.layers.qwen3_5.common import Qwen3_5MoEConfig
 from xllm.python.layers.qwen3_5.moe import Qwen3_5SparseMoEBlockBase
+from xllm.python.model_config import ModelRuntime
 
 
 class CudaQwen3_5SparseMoEBlock(Qwen3_5SparseMoEBlockBase):
@@ -28,23 +29,25 @@ class CudaQwen3_5SparseMoEBlock(Qwen3_5SparseMoEBlockBase):
 
     def __init__(
         self,
-        cfg: Qwen3_5MoEConfig,
+        cfg: PretrainedConfig,
+        runtime: ModelRuntime,
         dtype: torch.dtype,
         device: torch.device,
     ) -> None:
-        super().__init__(cfg, dtype, device)
+        super().__init__(cfg, runtime, dtype, device)
+        parallel = runtime.parallel
         self.experts = FusedMoE(
             hidden_size=cfg.hidden_size,
             intermediate_size=cfg.moe_intermediate_size,
             num_experts=cfg.num_experts,
             top_k=cfg.num_experts_per_tok,
             renormalize=cfg.norm_topk_prob,
-            moe_tp_size=cfg.moe_tp_size,
-            moe_tp_rank=cfg.moe_tp_rank,
-            ep_size=cfg.ep_size,
-            ep_rank=cfg.ep_rank,
-            dp_size=cfg.dp_size,
-            dp_rank=cfg.dp_rank,
+            moe_tp_size=parallel.moe_tp_size,
+            moe_tp_rank=parallel.moe_tp_rank,
+            ep_size=parallel.ep_size,
+            ep_rank=parallel.ep_rank,
+            dp_size=parallel.dp_size,
+            dp_rank=parallel.dp_rank,
             dtype=dtype,
             device=device,
             reduce_results=not self.fuse_reductions,

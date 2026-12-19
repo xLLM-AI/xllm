@@ -29,10 +29,11 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from xllm.python import distributed
+from tests.python.model_config_test_utils import make_model_config
 from xllm.python.distributed import collectives
 from xllm.python.distributed import cuda as cuda_collectives
 from xllm.python.models import glm5_2
+from xllm.python.models.glm5_2 import glm52_config
 
 
 class _FakeGroup:
@@ -138,17 +139,20 @@ def _run_glm_ep1_tp_collective(global_rank: int, rendezvous_path: str) -> None:
         routed = torch.tensor([[local_value]])
         shared = torch.tensor([[local_value * 10]])
         moe = glm5_2.Glm52MoE(
-            glm5_2.Glm52Config(
-                hidden_size=4,
-                n_routed_experts=2,
-                moe_intermediate_size=4,
-                tp_size=2,
-                tp_rank=tp_rank,
-                cp_size=2,
-                cp_rank=cp_rank,
-                world_size=world_size,
-                moe_tp_size=world_size,
-                moe_tp_rank=global_rank,
+            *make_model_config(
+                glm52_config,
+                dict(
+                    hidden_size=4,
+                    n_routed_experts=2,
+                    moe_intermediate_size=4,
+                    tp_size=2,
+                    tp_rank=tp_rank,
+                    cp_size=2,
+                    cp_rank=cp_rank,
+                    world_size=world_size,
+                    moe_tp_size=world_size,
+                    moe_tp_rank=global_rank,
+                ),
             ),
             torch.device("cpu"),
         )

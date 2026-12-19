@@ -35,15 +35,16 @@ covering the same rows.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import Any, cast
 
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig, Qwen3MoeConfig
 
 from xllm.python import kernels
 from xllm.python.layers import ColumnParallelLinear, GatedMLP, RMSNorm
 from xllm.python.layers.moe_parallel import dp_gather_tokens, reduce_and_scatter
+from xllm.python.model_config import ModelRuntime, ParallelConfig, gqa_kwargs, is_qwen_moe_layer, model_args
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
@@ -51,77 +52,48 @@ from xllm.python.model_loader import (
     load_causal_lm_weights,
 )
 from xllm.python.models.base import PyModelBase, pick_config_value
-from xllm.python.models.qwen3 import Qwen3Attention, Qwen3Config, Qwen3Model
+from xllm.python.models.qwen3 import Qwen3Attention, Qwen3Model
 
 
-@dataclass
-class Qwen3MoeConfig(Qwen3Config):
-    """The dense Qwen3 config plus the fields that describe expert routing."""
+def qwen3_moe_config(config: dict[str, Any]) -> PretrainedConfig:
+    values = gqa_kwargs(Qwen3MoeConfig, config, causal=True, norm_topk_prob=True)
+    values["num_local_experts"] = pick_config_value(
+        config, "num_experts", "num_local_experts", "n_routed_experts", default=0
+    )
+    values.setdefault("num_experts_per_tok", config.get("num_experts_per_token", 0))
+    values.setdefault("moe_intermediate_size", 0)
+    return Qwen3MoeConfig(**values)
 
-    num_experts: int = 0
-    num_experts_per_tok: int = 0
-    moe_intermediate_size: int = 0
-    norm_topk_prob: bool = True
-    decoder_sparse_step: int = 1
-    mlp_only_layers: tuple[int, ...] = ()
-    moe_tp_size: int = 1
-    moe_tp_rank: int = 0
-    ep_size: int = 1
-    ep_rank: int = 0
 
-    @classmethod
-    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Qwen3MoeConfig:
-        cfg = super().from_dict(d, parallel_config)
-
-        cfg.num_experts = int(pick_config_value(d, "num_experts", "n_routed_experts", default=0))
-        cfg.num_experts_per_tok = int(pick_config_value(d, "num_experts_per_tok", "num_experts_per_token", default=0))
-        cfg.moe_intermediate_size = int(pick_config_value(d, "moe_intermediate_size", default=0))
-        cfg.norm_topk_prob = bool(pick_config_value(d, "norm_topk_prob", default=True))
-        cfg.decoder_sparse_step = int(pick_config_value(d, "decoder_sparse_step", default=1))
-        cfg.mlp_only_layers = tuple(int(layer_id) for layer_id in pick_config_value(d, "mlp_only_layers", default=[]))
-        cfg.moe_tp_size = int(pick_config_value(parallel_config, "moe_tp_size", default=cfg.tp_size * cfg.dp_size))
-        cfg.moe_tp_rank = int(
-            pick_config_value(parallel_config, "moe_tp_rank", default=cfg.dp_rank * cfg.tp_size + cfg.tp_rank)
+def validate_qwen3_moe_config(cfg: PretrainedConfig, parallel: ParallelConfig) -> None:
+    if cfg.num_experts <= 0 or cfg.num_experts_per_tok <= 0:
+        raise ValueError("Qwen3-MoE requires a positive num_experts and num_experts_per_tok")
+    if cfg.num_experts_per_tok > cfg.num_experts:
+        raise ValueError("num_experts_per_tok must not exceed num_experts")
+    if cfg.moe_intermediate_size <= 0:
+        raise ValueError("moe_intermediate_size must be positive")
+    if cfg.moe_intermediate_size % parallel.moe_tp_size:
+        raise ValueError("moe_intermediate_size must be divisible by moe_tp_size")
+    if not 0 <= parallel.ep_rank < parallel.ep_size:
+        raise ValueError("ep_rank must be in [0, ep_size)")
+    if cfg.num_experts % parallel.ep_size:
+        raise ValueError("num_experts must be divisible by ep_size")
+    # The block gathers the data-parallel tokens before routing and scatters
+    # them after the reduction, so the MoE group may span the attention's
+    # tensor- and data-parallel ranks -- which is how the runtime sizes it,
+    # `world_size / ep_size`, and why comparing it against `tp_size` alone
+    # rejects every data-parallel launch. A wider group means a parallel
+    # context split, whose ranks hold different sequence rows that the block
+    # does not gather; reducing over them would sum partial sums belonging
+    # to different tokens, so that topology is rejected rather than served.
+    if parallel.moe_tp_size * parallel.ep_size != parallel.tp_size * parallel.dp_size:
+        raise ValueError(
+            "the Python Qwen3-MoE needs the MoE group to span exactly the attention's "
+            "tensor- and data-parallel ranks (moe_tp_size * ep_size == tp_size * dp_size); "
+            "a parallel context split is not supported"
         )
-        cfg.ep_size = int(pick_config_value(parallel_config, "ep_size", default=1))
-        cfg.ep_rank = int(pick_config_value(parallel_config, "ep_rank", default=0))
-        return cfg
-
-    def validate(self) -> None:
-        if self.num_experts <= 0 or self.num_experts_per_tok <= 0:
-            raise ValueError("Qwen3-MoE requires a positive num_experts and num_experts_per_tok")
-        if self.num_experts_per_tok > self.num_experts:
-            raise ValueError("num_experts_per_tok must not exceed num_experts")
-        if self.moe_intermediate_size <= 0:
-            raise ValueError("moe_intermediate_size must be positive")
-        if self.moe_intermediate_size % self.moe_tp_size:
-            raise ValueError("moe_intermediate_size must be divisible by moe_tp_size")
-        if not 0 <= self.ep_rank < self.ep_size:
-            raise ValueError("ep_rank must be in [0, ep_size)")
-        if self.num_experts % self.ep_size:
-            raise ValueError("num_experts must be divisible by ep_size")
-        # The block gathers the data-parallel tokens before routing and scatters
-        # them after the reduction, so the MoE group may span the attention's
-        # tensor- and data-parallel ranks -- which is how the runtime sizes it,
-        # `world_size / ep_size`, and why comparing it against `tp_size` alone
-        # rejects every data-parallel launch. A wider group means a parallel
-        # context split, whose ranks hold different sequence rows that the block
-        # does not gather; reducing over them would sum partial sums belonging
-        # to different tokens, so that topology is rejected rather than served.
-        if self.moe_tp_size * self.ep_size != self.tp_size * self.dp_size:
-            raise ValueError(
-                "the Python Qwen3-MoE needs the MoE group to span exactly the attention's "
-                "tensor- and data-parallel ranks (moe_tp_size * ep_size == tp_size * dp_size); "
-                "a parallel context split is not supported"
-            )
-        if not 0 <= self.moe_tp_rank < self.moe_tp_size:
-            raise ValueError("moe_tp_rank must be in [0, moe_tp_size)")
-
-    def is_moe_layer(self, layer_id: int) -> bool:
-        """Whether this layer routes, mirroring the reference implementation."""
-        if layer_id in self.mlp_only_layers:
-            return False
-        return self.decoder_sparse_step > 0 and (layer_id + 1) % self.decoder_sparse_step == 0
+    if not 0 <= parallel.moe_tp_rank < parallel.moe_tp_size:
+        raise ValueError("moe_tp_rank must be in [0, moe_tp_size)")
 
 
 class Qwen3MoeSparseBlock(nn.Module):
@@ -133,23 +105,25 @@ class Qwen3MoeSparseBlock(nn.Module):
 
     def __init__(
         self,
-        cfg: Qwen3MoeConfig,
+        cfg: PretrainedConfig,
+        runtime: ModelRuntime,
         device: torch.device,
     ) -> None:
         super().__init__()
         dtype = cfg.dtype
         if dtype != torch.bfloat16:
             raise NotImplementedError("the Python Qwen3-MoE experts support BF16 only")
-        local_intermediate = cfg.moe_intermediate_size // cfg.moe_tp_size
+        parallel = runtime.parallel
+        local_intermediate = cfg.moe_intermediate_size // parallel.moe_tp_size
         self.num_experts = cfg.num_experts
         self.top_k = cfg.num_experts_per_tok
         self.renormalize = cfg.norm_topk_prob
-        self.moe_tp_size = cfg.moe_tp_size
-        self.ep_size = cfg.ep_size
-        self.dp_size = cfg.dp_size
-        self.dp_rank = cfg.dp_rank
-        self.local_experts = cfg.num_experts // cfg.ep_size
-        self.start_expert_id = cfg.ep_rank * self.local_experts
+        self.moe_tp_size = parallel.moe_tp_size
+        self.ep_size = parallel.ep_size
+        self.dp_size = parallel.dp_size
+        self.dp_rank = parallel.dp_rank
+        self.local_experts = cfg.num_experts // parallel.ep_size
+        self.start_expert_id = parallel.ep_rank * self.local_experts
 
         self.gate = nn.Linear(
             cfg.hidden_size,
@@ -250,7 +224,8 @@ class Qwen3MoeDecoderLayer(nn.Module):
 
     def __init__(
         self,
-        cfg: Qwen3MoeConfig,
+        cfg: PretrainedConfig,
+        runtime: ModelRuntime,
         layer_id: int,
         device: torch.device,
     ) -> None:
@@ -258,13 +233,13 @@ class Qwen3MoeDecoderLayer(nn.Module):
         dtype = cfg.dtype
         self.layer_id = layer_id
         self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.self_attn = Qwen3Attention(cfg, layer_id, device)
+        self.self_attn = Qwen3Attention(cfg, runtime, layer_id, device)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
-        self.is_moe = cfg.is_moe_layer(layer_id)
+        self.is_moe = is_qwen_moe_layer(cfg, layer_id)
         self.mlp: nn.Module = (
-            Qwen3MoeSparseBlock(cfg, device)
+            Qwen3MoeSparseBlock(cfg, runtime, device)
             if self.is_moe
-            else GatedMLP(cfg.hidden_size, cfg.intermediate_size, cfg.tp_size, dtype, device)
+            else GatedMLP(cfg.hidden_size, cfg.intermediate_size, runtime.parallel.tp_size, dtype, device)
         )
 
     def forward(
@@ -303,19 +278,25 @@ class Qwen3MoeForCausalLM(PyModelBase):
     model: Qwen3Model
     lm_head: ColumnParallelLinear | None
 
-    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
+    def __init__(
+        self, config: dict[str, Any] | PretrainedConfig, parallel_config: dict[str, Any], device: torch.device
+    ) -> None:
         super().__init__()
-        self.cfg = Qwen3MoeConfig.from_dict(config, parallel_config)
-        self.cfg.validate()
+        config = model_args(config)
+        self.runtime = ModelRuntime.from_args(config, parallel_config)
+        self.cfg = qwen3_moe_config(config)
+        parallel = self.runtime.parallel
+        validate_qwen3_moe_config(self.cfg, parallel)
 
-        tp = self.cfg.tp_size
-        dp = self.cfg.dp_size
+        tp = parallel.tp_size
+        dp = parallel.dp_size
         if tp * dp != int(parallel_config.get("world_size", tp * dp)):
             raise ValueError("world_size must equal tp_size * dp_size")
-        if not 0 <= self.cfg.dp_rank < dp:
+        if not 0 <= parallel.dp_rank < dp:
             raise ValueError("dp_rank must be in [0, dp_size)")
         self.model = Qwen3Model(  # pyright: ignore[reportIncompatibleVariableOverride]
             self.cfg,
+            self.runtime,
             device,
             decoder_layer_type=cast(Any, Qwen3MoeDecoderLayer),
         )
@@ -334,7 +315,7 @@ class Qwen3MoeForCausalLM(PyModelBase):
 
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
         all_weights = ScopedWeightLoader(state_dicts, src_prefixes=("model.", ""))
-        ctx = ParallelLoadContext.from_config(self.cfg)
+        ctx = self.runtime.parallel
         load_causal_lm_weights(
             self.model,
             None if self.lm_head is None else self.lm_head.weight,
@@ -345,7 +326,7 @@ class Qwen3MoeForCausalLM(PyModelBase):
 
 
 __all__: Sequence[str] = (
-    "Qwen3MoeConfig",
+    "PretrainedConfig",
     "Qwen3MoeDecoderLayer",
     "Qwen3MoeForCausalLM",
     "Qwen3MoeSparseBlock",

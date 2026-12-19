@@ -16,71 +16,9 @@
 
 from __future__ import annotations
 
-from typing import Protocol
-
 import torch
 import torch.nn as nn
 from xllm_kernel.ops.positional_encoding import partial_rotary_embedding
-
-
-class Qwen3_5AttentionConfig(Protocol):
-    hidden_size: int
-    n_kv_heads: int
-    head_dim: int
-    rms_norm_eps: float
-    partial_rotary_factor: float
-    rope_scaling_mrope_section: list[int]
-    rope_scaling_mrope_interleaved: bool
-    attention_bias: bool
-    attn_output_gate: bool
-    tp_size: int
-
-    def head_split(self) -> tuple[int, int]: ...
-
-
-class Qwen3_5GatedDeltaNetConfig(Protocol):
-    hidden_size: int
-    rms_norm_eps: float
-    linear_conv_kernel_dim: int
-    linear_key_head_dim: int
-    linear_value_head_dim: int
-    linear_num_key_heads: int
-    linear_num_value_heads: int
-    tp_size: int
-
-
-class Qwen3_5MoEConfig(Protocol):
-    hidden_size: int
-    num_experts: int
-    num_experts_per_tok: int
-    norm_topk_prob: bool
-    moe_intermediate_size: int
-    shared_expert_intermediate_size: int
-    tp_size: int
-    tp_rank: int
-    dp_size: int
-    dp_rank: int
-    moe_tp_size: int
-    moe_tp_rank: int
-    ep_size: int
-    ep_rank: int
-    enable_mega_moe: bool
-    mega_moe_context: torch.Tensor | None
-    mega_moe_ccl_buffer_size: int
-    mega_moe_num_max_tokens_per_rank: int
-
-
-class Qwen3_5DecoderConfig(
-    Qwen3_5AttentionConfig,
-    Qwen3_5GatedDeltaNetConfig,
-    Qwen3_5MoEConfig,
-    Protocol,
-):
-    dtype: torch.dtype
-    intermediate_size: int
-    layer_types: list[str]
-
-    def is_moe_layer(self, layer_id: int) -> bool: ...
 
 
 class PartialRotaryEmbedding(nn.Module):

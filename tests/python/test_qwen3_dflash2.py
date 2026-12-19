@@ -18,15 +18,14 @@ from typing import cast
 
 import pytest
 import torch
+from transformers import PretrainedConfig
 
-from tests.python.model_config_test_utils import split_parallel_config
+from tests.python.model_config_test_utils import make_model_config, split_parallel_config
 from xllm.python import kernels, registry
 from xllm.python.layers import DFlash2GroupedConv
-from xllm.python.models.qwen3_dflash2 import (
-    DFlash2CandidateSelector,
-    DFlash2Qwen3Config,
-    DFlash2Qwen3ForCausalLM,
-)
+from xllm.python.model_config import ModelRuntime
+from xllm.python.models.qwen3_dflash import validate_draft_config
+from xllm.python.models.qwen3_dflash2 import DFlash2CandidateSelector, DFlash2Qwen3ForCausalLM, dflash2_config
 from xllm.python.platform import current_platform
 
 
@@ -59,10 +58,10 @@ def _config_dict(**overrides) -> dict:
     return values
 
 
-def _config(**overrides: object) -> DFlash2Qwen3Config:
-    config = DFlash2Qwen3Config.from_dict(*split_parallel_config(_config_dict(**overrides)))
-    config.validate()
-    return config
+def _config(**overrides: object) -> tuple[PretrainedConfig, ModelRuntime]:
+    config, runtime = make_model_config(dflash2_config, _config_dict(**overrides))
+    validate_draft_config(config, runtime)
+    return config, runtime
 
 
 class _StateDict:

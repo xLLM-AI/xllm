@@ -16,57 +16,46 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers import PretrainedConfig, Qwen3Config
 
 from xllm.python.layers import DFlash2GroupedConv
+from xllm.python.model_config import ModelRuntime
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.models.qwen3 import Qwen3DecoderLayer
 from xllm.python.models.qwen3_dflash import (
-    DFlashQwen3Config,
     DFlashQwen3ForCausalLM,
     DFlashQwen3Model,
+    draft_kwargs,
 )
 
 
-@dataclass
-class DFlash2Qwen3Config(DFlashQwen3Config):
-    num_speculative_tokens: int = 0
-    conv_group_size: int = 0
-    conv_kernel_size: int = 0
-    selector_rank: int = 0
-    selector_top_k: int = 0
+def dflash2_config(config: dict[str, Any]) -> PretrainedConfig:
+    if config.get("num_speculative_tokens") is None:
+        raise ValueError("DFlash2 requires num_speculative_tokens")
+    nested = config.get("dflash_config")
+    dflash_config = nested if isinstance(nested, dict) else {}
 
-    @classmethod
-    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> DFlash2Qwen3Config:
-        cfg = super().from_dict(d, parallel_config)
-        nested = d.get("dflash_config")
-        dflash_config = nested if isinstance(nested, dict) else {}
+    def pick(field_name: str) -> int:
+        for source in (dflash_config.get(field_name), config.get(field_name), config.get(f"dflash2_{field_name}")):
+            if source is not None and source > 0:
+                return int(source)
+        message = f"DFlash2 {field_name} must be positive"
+        raise ValueError(message)
 
-        def pick(field_name: str) -> int:
-            for source in (dflash_config.get(field_name), d.get(field_name), d.get(f"dflash2_{field_name}")):
-                if source is not None and source > 0:
-                    return int(source)
-            message = f"DFlash2 {field_name} must be positive"
-            raise ValueError(message)
-
-        cfg.num_speculative_tokens = int(d["num_speculative_tokens"])
-        cfg.conv_group_size = pick("conv_group_size")
-        cfg.conv_kernel_size = pick("conv_kernel_size")
-        cfg.selector_rank = pick("selector_rank")
-        cfg.selector_top_k = pick("selector_top_k")
-        return cfg
-
-    def validate(self) -> None:
-        super().validate()
-        if self.hidden_size % self.conv_group_size:
-            raise ValueError("DFlash2 conv_group_size must divide hidden_size")
-        if self.selector_top_k > self.vocab_size:
-            raise ValueError("DFlash2 selector_top_k must not exceed vocab_size")
+    values = draft_kwargs(Qwen3Config, config)
+    for name in ("conv_group_size", "conv_kernel_size", "selector_rank", "selector_top_k"):
+        values[name] = pick(name)
+    cfg = Qwen3Config(**values)
+    if cfg.hidden_size % cfg.conv_group_size:
+        raise ValueError("DFlash2 conv_group_size must divide hidden_size")
+    if cfg.selector_top_k > cfg.vocab_size:
+        raise ValueError("DFlash2 selector_top_k must not exceed vocab_size")
+    return cfg
 
 
 class DFlash2CandidateSelector(nn.Module):
@@ -120,13 +109,14 @@ class DFlash2CandidateSelector(nn.Module):
 class DFlash2Qwen3DecoderLayer(Qwen3DecoderLayer):
     def __init__(
         self,
-        cfg: DFlash2Qwen3Config,
+        cfg: PretrainedConfig,
+        runtime: ModelRuntime,
         layer_id: int,
         device: torch.device,
     ) -> None:
         dtype = cfg.dtype
-        super().__init__(cfg, layer_id, device)
-        block_size = cfg.num_speculative_tokens + 1
+        super().__init__(cfg, runtime, layer_id, device)
+        block_size = runtime.num_speculative_tokens + 1
         self.attention_conv = DFlash2GroupedConv(
             cfg.hidden_size,
             cfg.conv_kernel_size,
@@ -179,8 +169,8 @@ class DFlash2Qwen3DecoderLayer(Qwen3DecoderLayer):
 
 
 class DFlash2Qwen3Model(DFlashQwen3Model):
-    def __init__(self, cfg: DFlash2Qwen3Config, device: torch.device) -> None:
-        super().__init__(cfg, device, decoder_layer_type=DFlash2Qwen3DecoderLayer)
+    def __init__(self, cfg: PretrainedConfig, runtime: ModelRuntime, device: torch.device) -> None:
+        super().__init__(cfg, runtime, device, decoder_layer_type=DFlash2Qwen3DecoderLayer)
         dtype = cfg.dtype
         self.candidate_selector = DFlash2CandidateSelector(
             cfg.hidden_size,
@@ -203,7 +193,7 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
 
 class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     model: DFlash2Qwen3Model
-    config_cls = DFlash2Qwen3Config
+    build_config = staticmethod(dflash2_config)
     model_cls = DFlash2Qwen3Model
 
     def dflash2_candidates(

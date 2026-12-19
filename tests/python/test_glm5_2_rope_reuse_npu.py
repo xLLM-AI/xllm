@@ -23,8 +23,10 @@ from typing import Any
 import pytest
 import torch
 
+from tests.python.model_config_test_utils import make_model_config
 from xllm.python import kernels
 from xllm.python.layers import apply_rotary_half
+from xllm.python.models.glm5_2 import glm52_config
 
 
 @pytest.fixture(scope="module")
@@ -106,16 +108,19 @@ def test_indexer_query_and_cache_equal_raw_cache_reference(
     rows: int,
 ) -> None:
     glm, ds = runtime
-    cfg = glm.Glm52Config(
-        hidden_size=128,
-        q_lora_rank=128,
-        index_n_heads=4,
-        index_head_dim=128,
-        qk_rope_head_dim=64,
-        index_topk=1,
-        indexer_rope_interleave=interleaved,
+    cfg, runtime = make_model_config(
+        glm52_config,
+        dict(
+            hidden_size=128,
+            q_lora_rank=128,
+            index_n_heads=4,
+            index_head_dim=128,
+            qk_rope_head_dim=64,
+            index_topk=1,
+            indexer_rope_interleave=interleaved,
+        ),
     )
-    indexer = glm.Glm52Indexer(cfg, torch.device("npu:0"))
+    indexer = glm.Glm52Indexer(cfg, runtime, torch.device("npu:0"))
     indexer.wq_b = torch.nn.Linear(128, 4 * 128, bias=False, dtype=torch.bfloat16, device="npu:0")
     hidden = torch.randn(rows, 128, dtype=torch.bfloat16, device="npu:0")
     positions = _positions(rows, 1)
@@ -172,16 +177,19 @@ def test_aclgraph_changed_positions_and_alternating_target_draft_buckets(
         positions = _positions(rows).contiguous()
         query = torch.randn(rows, 4, 128, dtype=torch.bfloat16, device="npu:0")
         key = torch.randn(rows, 128, dtype=torch.bfloat16, device="npu:0")
-        cfg = glm.Glm52Config(
-            hidden_size=128,
-            q_lora_rank=128,
-            index_n_heads=4,
-            index_head_dim=128,
-            qk_rope_head_dim=64,
-            index_topk=1,
-            indexer_rope_interleave=interleaved,
+        cfg, runtime = make_model_config(
+            glm52_config,
+            dict(
+                hidden_size=128,
+                q_lora_rank=128,
+                index_n_heads=4,
+                index_head_dim=128,
+                qk_rope_head_dim=64,
+                index_topk=1,
+                indexer_rope_interleave=interleaved,
+            ),
         )
-        indexer = glm.Glm52Indexer(cfg, torch.device("npu:0"))
+        indexer = glm.Glm52Indexer(cfg, runtime, torch.device("npu:0"))
         cache = torch.zeros_like(key)
         ctx = SimpleNamespace(
             cp_context=None,

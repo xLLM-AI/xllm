@@ -20,10 +20,11 @@ from abc import ABC, abstractmethod
 
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig
 
 from xllm.python import distributed
 from xllm.python.layers.gated_mlp import GatedMLP
-from xllm.python.layers.qwen3_5.common import Qwen3_5MoEConfig
+from xllm.python.model_config import ModelRuntime
 from xllm.python.model_loader import (
     ParallelLoadContext,
     ScopedWeightLoader,
@@ -35,18 +36,23 @@ class Qwen3_5SparseMoEBlockBase(nn.Module, ABC):
 
     def __init__(
         self,
-        cfg: Qwen3_5MoEConfig,
+        cfg: PretrainedConfig,
+        runtime: ModelRuntime,
         dtype: torch.dtype,
         device: torch.device,
     ) -> None:
         super().__init__()
+        parallel = runtime.parallel
         self.fuse_reductions = (
-            cfg.dp_size == 1 and cfg.ep_size == 1 and cfg.tp_size == cfg.moe_tp_size and cfg.tp_size > 1
+            parallel.dp_size == 1
+            and parallel.ep_size == 1
+            and parallel.tp_size == parallel.moe_tp_size
+            and parallel.tp_size > 1
         )
         self.shared_expert = GatedMLP(
             cfg.hidden_size,
             cfg.shared_expert_intermediate_size,
-            cfg.tp_size,
+            parallel.tp_size,
             dtype,
             device,
             reduce_results=not self.fuse_reductions,

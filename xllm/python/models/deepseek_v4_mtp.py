@@ -17,20 +17,20 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import replace
 from typing import Any
 
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig
 
 from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.linear import ColumnParallelLinear
+from xllm.python.model_config import ModelRuntime, model_args
 from xllm.python.model_executor.forward_context import get_forward_context, record_layer_event
 from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v4 import (
-    DeepseekV4Config,
     DeepseekV4DecoderLayer,
     DeepseekV4ForCausalLM,
     _build_rotary_tables,
@@ -38,7 +38,28 @@ from xllm.python.models.deepseek_v4 import (
     _find_checkpoint_prefix,
     _hc_head_merge,
     _require_checkpoint_key,
+    deepseek_v4_config,
+    deepseek_v4_runtime,
 )
+
+
+def deepseek_v4_mtp_config(config: dict[str, Any]) -> PretrainedConfig:
+    depth = max(int(config.get("num_nextn_predict_layers", 1)), 1)
+    ratios = list(config.get("compress_ratios") or [])
+    layer_types = config.get("layer_types")
+    if layer_types:
+        layer_types = (list(layer_types) + ["sliding_attention"] * depth)[:depth]
+    return deepseek_v4_config(
+        {
+            **config,
+            "model_type": "deepseek_v4_mtp",
+            "n_layers": depth,
+            "layer_types": layer_types,
+            "mlp_layer_types": None,
+            "n_hash_layers": 0,
+            "compress_ratios": ratios[:depth],
+        }
+    )
 
 
 class DeepseekV4MtpLayer(DeepseekV4DecoderLayer):
@@ -46,12 +67,13 @@ class DeepseekV4MtpLayer(DeepseekV4DecoderLayer):
 
     def __init__(
         self,
-        cfg: DeepseekV4Config,
+        cfg: PretrainedConfig,
+        runtime: ModelRuntime,
         layer_id: int,
         device: torch.device,
     ) -> None:
         dtype = cfg.dtype
-        super().__init__(cfg, layer_id, device)
+        super().__init__(cfg, runtime, layer_id, device)
         self.cfg = cfg
         self.enorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.hnorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
@@ -85,11 +107,12 @@ class DeepseekV4MtpLayer(DeepseekV4DecoderLayer):
 class DeepseekV4MtpModel(_DeepseekV4ForwardSetup, nn.Module):
     """DeepSeek-V4 MTP body with checkpoint-owned or target-shared endpoints."""
 
-    def __init__(self, cfg: DeepseekV4Config, device: torch.device) -> None:
+    def __init__(self, cfg: PretrainedConfig, runtime: ModelRuntime, device: torch.device) -> None:
+        self.runtime = runtime
         dtype = cfg.dtype
         super().__init__()
         self.cfg = cfg
-        tp = cfg.tp_size
+        tp = runtime.parallel.tp_size
         self.embed_tokens = HiddenParallelEmbedding(
             cfg.vocab_size,
             cfg.hidden_size // tp,
@@ -97,7 +120,9 @@ class DeepseekV4MtpModel(_DeepseekV4ForwardSetup, nn.Module):
             dtype=dtype,
             device=device,
         )
-        self.layers = nn.ModuleList([DeepseekV4MtpLayer(cfg, layer_id, device) for layer_id in range(cfg.n_layers)])
+        self.layers = nn.ModuleList(
+            [DeepseekV4MtpLayer(cfg, runtime, layer_id, device) for layer_id in range(cfg.num_hidden_layers)]
+        )
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.rotary, self.compress_rotary = _build_rotary_tables(cfg, device)
 
@@ -140,22 +165,18 @@ class DeepseekV4MtpModel(_DeepseekV4ForwardSetup, nn.Module):
 
 
 class DeepseekV4MtpForCausalLM(DeepseekV4ForCausalLM):
-    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
+    def __init__(
+        self, config: dict[str, Any] | PretrainedConfig, parallel_config: dict[str, Any], device: torch.device
+    ) -> None:
         PyModelBase.__init__(self)
-        target_cfg = DeepseekV4Config.from_dict(config, parallel_config)
-        mtp_layers = max(int(config.get("num_nextn_predict_layers", 1)), 1)
-        self.cfg = replace(
-            target_cfg,
-            model_type="deepseek_v4_mtp",
-            n_layers=mtp_layers,
-            n_hash_layers=0,
-            compress_ratios=(target_cfg.compress_ratios + [1] * mtp_layers)[:mtp_layers],
-        )
-        self.model = DeepseekV4MtpModel(self.cfg, device)
+        config = model_args(config)
+        self.runtime = deepseek_v4_runtime(config, parallel_config)
+        self.cfg = deepseek_v4_mtp_config(config)
+        self.model = DeepseekV4MtpModel(self.cfg, self.runtime, device)
         self.lm_head = ColumnParallelLinear(
             self.cfg.hidden_size,
-            self.cfg.vocab_size // self.cfg.tp_size,
-            self.cfg.tp_size,
+            self.cfg.vocab_size // self.runtime.parallel.tp_size,
+            self.runtime.parallel.tp_size,
             gather_output=True,
             dtype=self.cfg.dtype,
             device=device,
@@ -165,12 +186,12 @@ class DeepseekV4MtpForCausalLM(DeepseekV4ForCausalLM):
         loader = W8A8WeightLoader(
             self,
             state_dicts,
-            self.cfg.tp_size,
-            self.cfg.tp_rank,
+            self.runtime.parallel.tp_size,
+            self.runtime.parallel.tp_rank,
             src_prefixes=("", "model."),
         )
         layer_prefixes: list[str] = []
-        for layer_id in range(self.cfg.n_layers):
+        for layer_id in range(self.cfg.num_hidden_layers):
             checkpoint_prefix = _find_checkpoint_prefix(
                 loader,
                 (f"mtp.{layer_id}.", f"layers.{layer_id}."),

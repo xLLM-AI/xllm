@@ -17,7 +17,9 @@ from typing import cast
 
 import pytest
 import torch
+from transformers import PretrainedConfig
 
+from xllm.python.model_config import ModelRuntime
 from xllm.python.model_loader import W8A8WeightLoader
 from xllm.python.model_loader.sharding import shard_tensor
 from xllm.python.models import deepseek_v4 as deepseek_v4_module
@@ -54,7 +56,8 @@ class _StubDeepseekV4MoE(DeepseekV4MoE):
         num_experts_per_rank: int = 1,
     ) -> None:
         torch.nn.Module.__init__(self)
-        self.cfg = cast("deepseek_v4_module.DeepseekV4Config", cfg)
+        self.cfg = cast("PretrainedConfig", cfg)
+        self.runtime = ModelRuntime.from_args(vars(cfg), vars(cfg))
         self.tid2eid = torch.nn.Parameter(torch.empty(0, dtype=torch.int32), requires_grad=False)
         self.moe_tp_size = moe_tp_size
         self.moe_tp_rank = moe_tp_rank
@@ -188,7 +191,8 @@ def test_load_weights_reaches_routed_expert_aliases(
 
     mlp = _StubDeepseekV4MoE(SimpleNamespace(moe_intermediate_size=4, hidden_size=3))
     owner = SimpleNamespace(
-        cfg=SimpleNamespace(tp_size=1, tp_rank=0, n_layers=1),
+        cfg=SimpleNamespace(num_hidden_layers=1),
+        runtime=ModelRuntime(),
         model=SimpleNamespace(layers=[SimpleNamespace(self_attn=None, mlp=mlp)]),
         _load_dsv4_attention=lambda *_args: None,
         _load_dsv4_moe=DeepseekV4ForCausalLM._load_dsv4_moe,

@@ -32,6 +32,18 @@ models  ->  layers  ->  kernels
 
 负责模型结构、配置解析、权重加载和前向计算的组合。模型使用 layer 和逻辑算子描述网络。
 
+模型和各层通过 `from transformers import PretrainedConfig` 标注配置类型。
+各模型文件直接构造对应的 Transformers 配置。例如，`glm5_2.py` 中的
+`glm52_config` 构造 `GlmMoeDsaConfig`，由 Transformers 根据实际层数生成每层
+的索引器和 MLP 类型。
+
+### `model_config.py`
+
+C++ 传入的模型参数已包含草稿模型等场景下的维度调整。组图入口将 `n_layers`、
+`n_heads` 和 `n_kv_heads` 映射到 Transformers 的标准字段。视觉配置读取
+`mm_*` 字段或嵌套的 `vision_config`。进程组大小和 rank 由 `ParallelConfig`
+管理，执行开关和通信缓冲区通过 `ModelRuntime` 传递，均不写入模型配置。
+
 ### `layers/`
 
 提供可复用的神经网络层，并管理参数。简单 layer 直接调用当前平台的 `kernels`。

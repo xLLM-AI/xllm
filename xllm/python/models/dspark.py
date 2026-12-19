@@ -18,8 +18,17 @@ from typing import Any, cast
 
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig
 
+from xllm.python.model_config import ModelRuntime
 from xllm.python.models.base import PyModelBase
+from xllm.python.models.qwen3_dflash import validate_draft_config
+
+
+def validate_dspark_config(cfg: PretrainedConfig, runtime: ModelRuntime) -> None:
+    validate_draft_config(cfg, runtime, allow_reduced_vocab=True)
+    if cfg.markov_rank <= 0:
+        raise ValueError("DSpark requires markov_rank > 0")
 
 
 class DSparkMarkovHead(nn.Module):

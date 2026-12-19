@@ -25,9 +25,10 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from transformers import PretrainedConfig
 
 from tests.python._engram_reference import _tiny_engram_hash_state
-from tests.python.model_config_test_utils import split_parallel_config
+from tests.python.model_config_test_utils import make_model_config, split_parallel_config
 from xllm.python import distributed
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.csa2_attention import (
@@ -63,13 +64,13 @@ from xllm.python.models.deepseek_v41 import (
     V41_QUANT_FP8,
     V41_QUANT_NONE,
     CSA2LayerPlan,
-    DeepseekV41Config,
     DeepseekV41ForCausalLM,
     DeepseekV41Model,
     DeepseekV41MoE,
+    deepseek_v41_config,
     fp4_act_qdq_e8m0,
 )
-from xllm.python.models.deepseek_v41_dspark import DeepseekV41DSparkConfig, DeepseekV41DSparkForCausalLM
+from xllm.python.models.deepseek_v41_dspark import DeepseekV41DSparkForCausalLM, deepseek_v41_dspark_config
 from xllm.python.models.deepseek_v41_engram import (
     ENGRAM_IMAGE_SENTINEL_BASE_ID,
     ENGRAM_STORAGE_INT8,
@@ -309,11 +310,13 @@ def test_dspark_swa_context_graph_preserves_padding_and_matches_eager(
 
 
 def test_csa2_plan_matches_reference_layer_assignment() -> None:
-    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_CONFIG))
-    plan = CSA2LayerPlan.build(cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids)
+    cfg = deepseek_v41_config(_DSV41_CONFIG)
+    plan = CSA2LayerPlan.build(
+        cfg.num_hidden_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
+    )
     full_layers = {2, 8, 14, 20}
     reindex_layers = {24, 28, 32, 36}
-    for layer_id in range(cfg.n_layers):
+    for layer_id in range(cfg.num_hidden_layers):
         mode = plan.mode(layer_id)
         if layer_id in (0, 1):
             assert mode.mode == CSA2_MODE_SWA
@@ -348,8 +351,8 @@ def test_csa2_plan_rejects_invalid_source_layouts(
 
 
 def test_moe_bias_vl_shifts_only_visual_tokens() -> None:
-    cfg = DeepseekV41Config.from_dict(*split_parallel_config({**_DSV41_TINY_CONFIG, "dtype": torch.float32}))
-    moe = dq.DeepseekV41MoE(cfg, torch.device("cpu"))
+    cfg, runtime = make_model_config(deepseek_v41_config, {**_DSV41_TINY_CONFIG, "dtype": torch.float32})
+    moe = dq.DeepseekV41MoE(cfg, runtime, torch.device("cpu"))
 
     moe.gate_bias_vl_loaded = True
     with torch.no_grad():
@@ -389,23 +392,22 @@ def test_moe_delegates_to_one_grouped_kernel_and_matches_all_expert_reference(
     from xllm.python import kernels
 
     torch.manual_seed(41)
-    cfg = DeepseekV41Config.from_dict(
-        *split_parallel_config(
-            {
-                **_DSV41_TINY_CONFIG,
-                "hidden_size": 8,
-                "moe_intermediate_size": 6,
-                "n_routed_experts": 384,
-                "n_activated_experts": topk,
-                "norm_topk_prob": normalize,
-                "swiglu_limit": limit,
-                "ep_size": ep_size,
-                "ep_rank": ep_rank,
-                "dtype": dtype,
-            }
-        )
+    cfg, runtime = make_model_config(
+        deepseek_v41_config,
+        {
+            **_DSV41_TINY_CONFIG,
+            "hidden_size": 8,
+            "moe_intermediate_size": 6,
+            "n_routed_experts": 384,
+            "n_activated_experts": topk,
+            "norm_topk_prob": normalize,
+            "swiglu_limit": limit,
+            "ep_size": ep_size,
+            "ep_rank": ep_rank,
+            "dtype": dtype,
+        },
     )
-    moe = DeepseekV41MoE(cfg, torch.device("cpu"))
+    moe = DeepseekV41MoE(cfg, runtime, torch.device("cpu"))
     with torch.no_grad():
         for parameter in moe.parameters():
             parameter.normal_(std=0.7)
@@ -500,11 +502,11 @@ class _FakeStateDict:
         return self._tensors[name]
 
 
-def _build_tiny_checkpoint(cfg: DeepseekV41Config) -> dict[str, torch.Tensor]:
+def _build_tiny_checkpoint(cfg: PretrainedConfig) -> dict[str, torch.Tensor]:
     hidden = cfg.hidden_size
     q_lora = cfg.q_lora_rank
     head_dim = cfg.head_dim
-    n_heads = cfg.n_heads
+    n_heads = cfg.num_attention_heads
     inter = cfg.moe_intermediate_size
     n_experts = cfg.n_routed_experts
     o_lora = cfg.o_lora_rank
@@ -517,7 +519,7 @@ def _build_tiny_checkpoint(cfg: DeepseekV41Config) -> dict[str, torch.Tensor]:
         "norm.weight": torch.ones(hidden),
         "head.weight": torch.randn(cfg.vocab_size, hidden),
     }
-    for i in range(cfg.n_layers):
+    for i in range(cfg.num_hidden_layers):
         p = f"layers.{i}."
         tensors[p + "attn_norm.weight"] = torch.ones(hidden)
         tensors[p + "ffn_norm.weight"] = torch.ones(hidden)
@@ -566,7 +568,7 @@ def _build_tiny_checkpoint(cfg: DeepseekV41Config) -> dict[str, torch.Tensor]:
 
 
 def test_load_weights_maps_v41_checkpoint_layout() -> None:
-    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_TINY_CONFIG))
+    cfg = deepseek_v41_config(_DSV41_TINY_CONFIG)
     lm = DeepseekV41ForCausalLM(*split_parallel_config({**_DSV41_TINY_CONFIG, "dtype": "float32"}), torch.device("cpu"))
     tensors = _build_tiny_checkpoint(cfg)
     lm.load_weights([_FakeStateDict(tensors)])
@@ -596,7 +598,7 @@ def test_load_weights_maps_v41_checkpoint_layout() -> None:
 
 
 def test_load_weights_requires_output_head() -> None:
-    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_TINY_CONFIG))
+    cfg = deepseek_v41_config(_DSV41_TINY_CONFIG)
     tensors = _build_tiny_checkpoint(cfg)
     del tensors["head.weight"]
     lm = DeepseekV41ForCausalLM(*split_parallel_config({**_DSV41_TINY_CONFIG, "dtype": "float32"}), torch.device("cpu"))
@@ -681,7 +683,7 @@ def _ascend_tensors(omit_attn_offsets: bool = False, *, config: dict | None = No
     n_heads = cfg["num_attention_heads"]
     o_groups = cfg["o_groups"]
     o_lora = cfg["o_lora_rank"]
-    inter = DeepseekV41Config.from_dict(*split_parallel_config(cfg)).intermediate_size
+    inter = deepseek_v41_config(cfg).dense_ffn_intermediate_size
     p = "layers.0."
     tensors: dict[str, torch.Tensor] = {
         "embed.weight": torch.randn(cfg["vocab_size"], hidden),
@@ -987,7 +989,7 @@ _HOST_DEVICE = torch.device("cpu")
 
 
 def _make_csa2_backend(
-    cfg: DeepseekV41Config,
+    cfg: PretrainedConfig,
     device: torch.device | None = None,
     *,
     quant_mode: str = V41_QUANT_NONE,
@@ -997,12 +999,12 @@ def _make_csa2_backend(
     private_swa_window: bool = False,
 ) -> Csa2AttentionBackend:
     return Csa2AttentionBackend(
-        num_heads=cfg.n_heads,
+        num_heads=cfg.num_attention_heads,
         sliding_window=cfg.sliding_window,
         device=device or torch.device("cpu"),
         dtype=torch.float32,
         compress_ratios=list(cfg.compress_ratios),
-        n_layers=cfg.n_layers,
+        n_layers=cfg.num_hidden_layers,
         index_topk=cfg.index_topk,
         index_n_heads=cfg.index_n_heads,
         index_head_dim=cfg.index_head_dim,
@@ -1022,7 +1024,7 @@ def _make_csa2_backend(
 
 @pytest.mark.parametrize("width", [1, 3, 5])
 def test_csa2_prepares_private_and_committed_queries_of_the_same_width(width: int) -> None:
-    cfg = DeepseekV41DSparkConfig.from_dict(*split_parallel_config(_DSV41_FORWARD_CONFIG))
+    cfg = deepseek_v41_dspark_config(_DSV41_FORWARD_CONFIG)
     private = _make_csa2_backend(cfg, private_swa_window=True)
     committed = _make_csa2_backend(cfg)
     # Private rows are per request. Target verification already expanded its page tables per query.
@@ -1041,7 +1043,7 @@ def test_csa2_prepares_private_and_committed_queries_of_the_same_width(width: in
 
 def test_csa2_acl_graph_capacity_is_checked_at_construction(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("XLLM_V41_GRAPH_CAPACITY_GRANULARITY", raising=False)
-    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_FORWARD_CONFIG))
+    cfg = deepseek_v41_config(_DSV41_FORWARD_CONFIG)
 
     derived = _make_csa2_backend(
         cfg,
@@ -1097,7 +1099,7 @@ def _random_init_v41(lm: DeepseekV41ForCausalLM) -> None:
 
 
 def _allocate_v41_layer_caches(
-    cfg: DeepseekV41Config,
+    cfg: PretrainedConfig,
     n_seqs: int,
     dtype: torch.dtype,
     device: torch.device | None = None,
@@ -1111,7 +1113,7 @@ def _allocate_v41_layer_caches(
 
     token_blocks = n_seqs + 1 if reserve_token_sink else n_seqs
     caches: list[LayerCache] = []
-    for layer_id in range(cfg.n_layers):
+    for layer_id in range(cfg.num_hidden_layers):
         if layer_id not in cfg.kv_source_layer_ids:
             caches.append(LayerCache(key=None, value=None, swa=swa()))
             continue
@@ -1130,7 +1132,7 @@ def _allocate_v41_layer_caches(
     return caches
 
 
-def _make_bound_csa2_backend(cfg: DeepseekV41Config) -> tuple[Csa2AttentionBackend, list[LayerCache]]:
+def _make_bound_csa2_backend(cfg: PretrainedConfig) -> tuple[Csa2AttentionBackend, list[LayerCache]]:
     backend = _make_csa2_backend(cfg)
     caches = _allocate_v41_layer_caches(cfg, 1, torch.float32)
     backend.bind_kv_caches(caches)
@@ -1596,7 +1598,7 @@ def test_swa_window_lower_bound_is_per_query() -> None:
 @pytest.mark.parametrize(("num_tokens", "hidden_size"), [(0, 128), (1, 128), (7, 128), (7, 127)])
 def test_hc_post_preserves_v41_matrix_orientation(dtype: torch.dtype, num_tokens: int, hidden_size: int) -> None:
     torch.manual_seed(4109)
-    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_TINY_CONFIG))
+    cfg = deepseek_v41_config(_DSV41_TINY_CONFIG)
     hc = dq.DeepseekV41HyperConnection(cfg, _active_device())
     x = torch.randn(num_tokens, cfg.hidden_size, dtype=dtype)
     residual = torch.randn(num_tokens, cfg.hc_mult, cfg.hidden_size, dtype=dtype)
@@ -1797,9 +1799,7 @@ def test_engram_initializes_from_checkpoint_tokenizer(tmp_path: Path) -> None:
     legacy_file.write_bytes(b"obsolete")
     config = {**_DSV41_TINY_CONFIG, "vocab_size": len(vocab), "model_path": str(tmp_path)}
 
-    model = DeepseekV41Model(
-        DeepseekV41Config.from_dict(*split_parallel_config(config)), torch.device("cpu"), config=config
-    )
+    model = DeepseekV41Model(*make_model_config(deepseek_v41_config, config), torch.device("cpu"), config=config)
     state = model.engram_hash
     assert state is not None
     assert state.token_map.tolist() == [*range(16), 0]
@@ -2060,7 +2060,7 @@ def test_engram_cached_long_chunk_preserves_history(ring_blocks: int, full_table
 
 @pytest.mark.parametrize("ring_blocks", [1, 2])
 def test_swa_cached_long_chunk_preserves_history(monkeypatch: pytest.MonkeyPatch, ring_blocks: int) -> None:
-    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_FORWARD_CONFIG))
+    cfg = deepseek_v41_config(_DSV41_FORWARD_CONFIG)
     backend, caches = _make_bound_csa2_backend(cfg)
     prefix_len, chunk_len = 19, 21
     values = torch.arange(1, prefix_len + chunk_len + 1, dtype=torch.float32)
@@ -2084,13 +2084,13 @@ def test_swa_cached_long_chunk_preserves_history(monkeypatch: pytest.MonkeyPatch
     layer = SimpleNamespace(
         layer_id=0,
         mode=CSA2LayerPlan.build(
-            cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
+            cfg.num_hidden_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
         ).mode(0),
-        attn_sink=torch.zeros(cfg.n_heads),
+        attn_sink=torch.zeros(cfg.num_attention_heads),
         attn_sink_loaded=True,
         _csa2_ctx=SimpleNamespace(x=torch.zeros(chunk_len, cfg.hidden_size)),
     )
-    query = torch.zeros(chunk_len, cfg.n_heads, cfg.head_dim)
+    query = torch.zeros(chunk_len, cfg.num_attention_heads, cfg.head_dim)
     current_kv = values[prefix_len:, None].expand(-1, cfg.head_dim).contiguous()
     actual = backend.execute_csa2_layer(query, current_kv, layer)
     expected = torch.stack(
@@ -2103,7 +2103,7 @@ def test_swa_cached_long_chunk_preserves_history(monkeypatch: pytest.MonkeyPatch
 
 
 def test_csa2_sink_normalizer_follows_loaded_flag(monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_FORWARD_CONFIG))
+    cfg = deepseek_v41_config(_DSV41_FORWARD_CONFIG)
     backend, caches = _make_bound_csa2_backend(cfg)
     prefix_len, chunk_len = 9, 1
     values = torch.arange(1, prefix_len + chunk_len + 1, dtype=torch.float32)
@@ -2122,17 +2122,17 @@ def test_csa2_sink_normalizer_follows_loaded_flag(monkeypatch: pytest.MonkeyPatc
         positions=torch.arange(prefix_len, prefix_len + chunk_len),
     )
     monkeypatch.setattr(backend, "_current_forward_metadata", lambda: SimpleNamespace(dsa_metadata=dsa))
-    sink = torch.linspace(-1.0, 1.0, cfg.n_heads)
+    sink = torch.linspace(-1.0, 1.0, cfg.num_attention_heads)
     layer = SimpleNamespace(
         layer_id=0,
         mode=CSA2LayerPlan.build(
-            cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
+            cfg.num_hidden_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
         ).mode(0),
         attn_sink=sink,
         attn_sink_loaded=False,
         _csa2_ctx=SimpleNamespace(x=torch.zeros(chunk_len, cfg.hidden_size)),
     )
-    query = torch.zeros(chunk_len, cfg.n_heads, cfg.head_dim)
+    query = torch.zeros(chunk_len, cfg.num_attention_heads, cfg.head_dim)
     current_kv = values[prefix_len:, None].expand(-1, cfg.head_dim).contiguous()
     visible = values[prefix_len - cfg.sliding_window + 1 : prefix_len + 1].sum()
 
@@ -2242,19 +2242,18 @@ def test_moe_dp_aligns_expert_rows_and_restores_local_output(
     monkeypatch: pytest.MonkeyPatch, counts: tuple[int, int]
 ) -> None:
     torch.manual_seed(129)
-    cfg = DeepseekV41Config.from_dict(
-        *split_parallel_config(
-            {
-                **_DSV41_TINY_CONFIG,
-                "hidden_size": 8,
-                "moe_intermediate_size": 6,
-                "n_routed_experts": 2,
-                "n_activated_experts": 2,
-                "dtype": torch.float32,
-            }
-        )
+    cfg, runtime = make_model_config(
+        deepseek_v41_config,
+        {
+            **_DSV41_TINY_CONFIG,
+            "hidden_size": 8,
+            "moe_intermediate_size": 6,
+            "n_routed_experts": 2,
+            "n_activated_experts": 2,
+            "dtype": torch.float32,
+        },
     )
-    baseline = DeepseekV41MoE(cfg, torch.device("cpu"))
+    baseline = DeepseekV41MoE(cfg, runtime, torch.device("cpu"))
     for parameter in baseline.parameters():
         parameter.normal_(std=0.3)
     baseline.gate_bias_vl_loaded = True
@@ -2273,13 +2272,15 @@ def test_moe_dp_aligns_expert_rows_and_restores_local_output(
     )
 
     def run_rank(rank: int, count: int, offset: int) -> None:
-        local_ref = DeepseekV41MoE(cfg, torch.device("cpu"))
+        local_ref = DeepseekV41MoE(cfg, runtime, torch.device("cpu"))
         local_ref.load_state_dict(snapshot)
         local_ref.gate_bias_vl_loaded = True
         local_ref.experts_w2[1 - rank].zero_()
         expected_partial = local_ref(hidden, ids) - shared
-        replica_cfg = replace(cfg, dp_size=2, dp_rank=rank, ep_size=2, ep_rank=rank)
-        replica = DeepseekV41MoE(replica_cfg, torch.device("cpu"))
+        replica_runtime = replace(
+            runtime, parallel=replace(runtime.parallel, dp_size=2, dp_rank=rank, ep_size=2, ep_rank=rank)
+        )
+        replica = DeepseekV41MoE(cfg, replica_runtime, torch.device("cpu"))
         replica.load_state_dict(
             {
                 name: value[rank : rank + 1] if name.startswith("experts_w") else value
@@ -2323,9 +2324,10 @@ def test_attention_backend_reuses_model_quant_mode(monkeypatch: pytest.MonkeyPat
     config = {**_DSV41_FORWARD_CONFIG, "dtype": torch.float32}
     config.pop("candidate_topk_blocks")
     config.pop("candidate_block_size")
-    cfg = DeepseekV41Config.from_dict(*split_parallel_config(config))
+    cfg, runtime = make_model_config(deepseek_v41_config, config)
     attention = dq.DeepseekV41Attention(
         cfg,
+        runtime,
         layer_id=0,
         device=torch.device("cpu"),
         mode=dq.CSA2LayerMode(dq.CSA2_MODE_SWA, 0),
@@ -2394,7 +2396,7 @@ def test_compressor_mixed_padding_preserves_live_rows(ctx_lens: list[int]) -> No
 
 
 def test_load_weights_rejects_invalid_engram_scale_before_lookup() -> None:
-    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_TINY_CONFIG))
+    cfg = deepseek_v41_config(_DSV41_TINY_CONFIG)
     lm = DeepseekV41ForCausalLM(*split_parallel_config({**_DSV41_TINY_CONFIG, "dtype": "float32"}), torch.device("cpu"))
     tensors = _build_tiny_checkpoint(cfg)
     tensors["layers.1.engram.embed.scale"][0, 0] = 255
@@ -2403,7 +2405,7 @@ def test_load_weights_rejects_invalid_engram_scale_before_lookup() -> None:
 
 
 def test_engram_lookup_does_not_read_device_values_in_python(monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_TINY_CONFIG))
+    cfg = deepseek_v41_config(_DSV41_TINY_CONFIG)
     lm = DeepseekV41ForCausalLM(*split_parallel_config({**_DSV41_TINY_CONFIG, "dtype": "float32"}), torch.device("cpu"))
     tensors = _build_tiny_checkpoint(cfg)
     tensors["layers.1.engram.embed.weight"].fill_(0x38)
@@ -2426,7 +2428,7 @@ def test_engram_lookup_does_not_read_device_values_in_python(monkeypatch: pytest
 def test_graph_tables_preserve_logical_swa_and_token_capacity(max_model_len: int) -> None:
     from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
 
-    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_FORWARD_CONFIG))
+    cfg = deepseek_v41_config(_DSV41_FORWARD_CONFIG)
     window = cfg.sliding_window
     backend = _make_csa2_backend(cfg)
     columns = (max_model_len + window - 1) // window + 1
@@ -2567,7 +2569,7 @@ def test_native_target_graph_refreshes_tables_across_kv_lengths() -> None:
 
 @pytest.mark.parametrize("decoder_swa_start_layer", [None, 4])
 def test_csa2_graph_metadata_reuses_tables_with_live_positions_and_lengths(decoder_swa_start_layer: int | None) -> None:
-    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_FORWARD_CONFIG))
+    cfg = deepseek_v41_config(_DSV41_FORWARD_CONFIG)
     backend = _make_csa2_backend(cfg, decoder_swa_start_layer=decoder_swa_start_layer)
     page = cfg.sliding_window
     tables = backend.create_graph_block_tables(2, 2 * page, 2)
@@ -2649,9 +2651,7 @@ def test_attention_extras_preserve_sink_tp_layout(
 
 @npu_only
 def test_prefill_swa_pack_reuses_page_layout_across_distinct_layer_caches() -> None:
-    cfg = DeepseekV41Config.from_dict(
-        *split_parallel_config({**_DSV41_FORWARD_CONFIG, "head_dim": 512, "window_size": 128})
-    )
+    cfg = deepseek_v41_config({**_DSV41_FORWARD_CONFIG, "head_dim": 512, "window_size": 128})
     backend = _make_csa2_backend(cfg)
     lengths = [21, 129, 3, 1]
     metadata = SimpleNamespace(
@@ -2680,7 +2680,7 @@ def test_prefill_swa_pack_reuses_page_layout_across_distinct_layer_caches() -> N
 
 @pytest.mark.parametrize("poison", [float("nan"), float("inf")])
 def test_swa_first_prefill_ignores_unwritten_cache_rows(monkeypatch: pytest.MonkeyPatch, poison: float) -> None:
-    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_FORWARD_CONFIG))
+    cfg = deepseek_v41_config(_DSV41_FORWARD_CONFIG)
     backend = _make_csa2_backend(cfg)
     caches = _allocate_v41_layer_caches(cfg, 1, torch.float32)
     caches[0].swa.fill_(poison)
@@ -2696,13 +2696,13 @@ def test_swa_first_prefill_ignores_unwritten_cache_rows(monkeypatch: pytest.Monk
     layer = SimpleNamespace(
         layer_id=0,
         mode=CSA2LayerPlan.build(
-            cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
+            cfg.num_hidden_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
         ).mode(0),
-        attn_sink=torch.zeros(cfg.n_heads),
+        attn_sink=torch.zeros(cfg.num_attention_heads),
         attn_sink_loaded=False,
         _csa2_ctx=SimpleNamespace(x=torch.zeros(length, cfg.hidden_size)),
     )
-    query = torch.zeros(length, cfg.n_heads, cfg.head_dim)
+    query = torch.zeros(length, cfg.num_attention_heads, cfg.head_dim)
     current_kv = torch.ones(length, cfg.head_dim)
     actual = backend.execute_csa2_layer(query, current_kv, layer)
     torch.testing.assert_close(actual, torch.ones_like(actual))
@@ -2710,7 +2710,7 @@ def test_swa_first_prefill_ignores_unwritten_cache_rows(monkeypatch: pytest.Monk
 
 @pytest.mark.parametrize("poison", [float("nan"), float("inf")])
 def test_compressed_attention_ignores_uncommitted_capacity(poison: float) -> None:
-    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_FORWARD_CONFIG))
+    cfg = deepseek_v41_config(_DSV41_FORWARD_CONFIG)
     backend, caches = _make_bound_csa2_backend(cfg)
     length = 3
     layer_id = 2
@@ -2730,14 +2730,14 @@ def test_compressed_attention_ignores_uncommitted_capacity(poison: float) -> Non
     layer = SimpleNamespace(
         layer_id=layer_id,
         mode=CSA2LayerPlan.build(
-            cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
+            cfg.num_hidden_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
         ).mode(layer_id),
-        attn_sink=torch.zeros(cfg.n_heads),
+        attn_sink=torch.zeros(cfg.num_attention_heads),
         attn_sink_loaded=False,
     )
     shared = CSA2SharedRuntime(key_cache=cache, key_block_table=table)
     topk = torch.tensor([[[-1], [cfg.sliding_window + length], [cfg.sliding_window + length]]], dtype=torch.int32)
-    query = torch.zeros(length, cfg.n_heads, cfg.head_dim)
+    query = torch.zeros(length, cfg.num_attention_heads, cfg.head_dim)
     actual = backend._csa2_attention(
         query,
         torch.ones(length, cfg.head_dim),
@@ -2758,7 +2758,7 @@ def test_compressed_attention_ignores_uncommitted_capacity(poison: float) -> Non
 def test_empty_dp_attention_has_no_history_or_cache_writes(
     monkeypatch: pytest.MonkeyPatch, graph_mode: bool, rows: int, poison: float
 ) -> None:
-    cfg = DeepseekV41Config.from_dict(*split_parallel_config(_DSV41_FORWARD_CONFIG))
+    cfg = deepseek_v41_config(_DSV41_FORWARD_CONFIG)
     backend = _make_csa2_backend(cfg)
     caches = _allocate_v41_layer_caches(cfg, rows, torch.float32)
     caches[0].swa.fill_(poison)
@@ -2790,13 +2790,13 @@ def test_empty_dp_attention_has_no_history_or_cache_writes(
     layer = SimpleNamespace(
         layer_id=0,
         mode=CSA2LayerPlan.build(
-            cfg.n_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
+            cfg.num_hidden_layers, cfg.compress_ratios, cfg.kv_source_layer_ids, cfg.index_source_layer_ids
         ).mode(0),
-        attn_sink=torch.zeros(cfg.n_heads),
+        attn_sink=torch.zeros(cfg.num_attention_heads),
         attn_sink_loaded=False,
         _csa2_ctx=SimpleNamespace(x=torch.zeros(rows, cfg.hidden_size)),
     )
-    query = torch.full((rows, cfg.n_heads, cfg.head_dim), poison)
+    query = torch.full((rows, cfg.num_attention_heads, cfg.head_dim), poison)
     actual = backend.execute_csa2_layer(query, torch.full((rows, cfg.head_dim), poison), layer)
     torch.testing.assert_close(actual, torch.zeros_like(actual))
     torch.testing.assert_close(caches[0].swa, before, equal_nan=True)

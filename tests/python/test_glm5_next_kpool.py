@@ -19,21 +19,26 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.python.model_config_test_utils import make_model_config
 from xllm.python.models import glm5_next
+from xllm.python.models.glm5_next import glm5_next_config
 from xllm.python.models.glm5_next_kpool import update_compressed_kpool
 
 
 def _indexer(device: torch.device) -> glm5_next.Glm5NextIndexer:
-    config = glm5_next.Glm5NextConfig(
-        hidden_size=16,
-        q_lora_rank=16,
-        index_n_heads=2,
-        index_head_dim=128,
-        index_kpool=4,
-        index_topk=8,
-        index_kpool_compress=True,
+    config, runtime = make_model_config(
+        glm5_next_config,
+        dict(
+            hidden_size=16,
+            q_lora_rank=16,
+            index_n_heads=2,
+            index_head_dim=128,
+            index_kpool=4,
+            index_topk=8,
+            index_kpool_compress=True,
+        ),
     )
-    return glm5_next.Glm5NextIndexer(config, 1, device).to(device=device, dtype=torch.bfloat16)
+    return glm5_next.Glm5NextIndexer(config, runtime, 1, device).to(device=device, dtype=torch.bfloat16)
 
 
 @pytest.mark.parametrize(

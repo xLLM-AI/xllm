@@ -42,120 +42,47 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import Any, Optional, cast
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers import Glm5NextVisionConfig, PretrainedConfig
 
 from xllm.python.layers import ColumnParallelLinear, RowParallelLinear
+from xllm.python.model_config import ModelRuntime, model_args, vision_kwargs
 from xllm.python.model_loader import ModelWeightLoader, StateDictLike
-from xllm.python.models.base import MultimodalEmbeddings, vision_grid_dimensions, vision_spatial_position_ids
+from xllm.python.models.base import (
+    MultimodalEmbeddings,
+    vision_grid_dimensions,
+    vision_spatial_position_ids,
+)
 from xllm.python.models.glm5_next import (
     Glm5NextForCausalLM,
     Glm5NextModel,
 )
 
 # ---------------------------------------------------------------------------
-# Vision config
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class Glm5NextVisionConfig:
-    """Configuration for the GLM-5.3-Flash-VL vision tower (GlmOcr-based).
-
-    Field names match the HuggingFace ``GlmOcrVisionConfig`` plus the
-    GLM-5.3-Flash-specific ``projection_intermediate_size`` used by the SGLang
-    adaptation to override the merger context dimension.
-
-    ``projection_intermediate_size`` defaults to ``None``: when unset, the
-    merger context_dim falls back to ``out_hidden_size * in_channels`` (the
-    base GlmOcr behavior used by GLM-OCR). When set (GLM-5.3-Flash SGLang
-    adaptation), it overrides the merger context_dim.
-    """
-
-    depth: int = 24
-    hidden_size: int = 1024
-    hidden_act: str = "silu"
-    attention_bias: bool = True
-    num_heads: int = 16
-    in_channels: int = 3
-    patch_size: int = 14
-    rms_norm_eps: float = 1e-5
-    spatial_merge_size: int = 2
-    temporal_patch_size: int = 2
-    out_hidden_size: int = 1536
-    intermediate_size: int = 4096
-    # GLM-5.3-Flash override: merger context dim. None = fall back to
-    # out_hidden_size * in_channels (base GlmOcr / GLM-OCR behavior).
-    projection_intermediate_size: Optional[int] = None
-    # GLM-5.3-Flash SwiGLU clamp limit. HF's Glm5NextConfig injects this into the
-    # vision config from text_config.swiglu_limit (always 10.0 for this
-    # checkpoint). Applied to gate/up projections in VisionMLP + VisionPatchMerger.
-    swiglu_limit: float = 10.0
-    tp_size: int = 1
-    tp_rank: int = 0
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Glm5NextVisionConfig:
-        def pick(*keys: str, default: Any = None) -> Any:
-            for k in keys:
-                value = d.get(k)
-                if value not in (None, -1, ""):
-                    return value
-            return default
-
-        # The C++ ModelArgs default (``PROPERTY(float, swiglu_limit) = 0.0f``,
-        # model_args.h) leaks into the flat config dict because the C++ side
-        # does not carry the nested ``vision_config.swiglu_limit``. A picked
-        # 0/0.0 is therefore the unset default, not a real limit — and a limit
-        # of 0 would zero the SwiGLU gate/up (clamp(max=0) kills all positive
-        # values), collapsing the whole ViT output to zeros. Fall back to the
-        # HF default 10.0 (config.json vision_config.swiglu_limit).
-        swiglu_limit = pick("swiglu_limit", "mm_swiglu_limit", default=10.0)
-        if not swiglu_limit:
-            swiglu_limit = 10.0
-
-        return cls(
-            depth=int(pick("mm_num_hidden_layers", "depth", default=24)),
-            hidden_size=int(pick("mm_hidden_size", "hidden_size", default=1024)),
-            hidden_act=str(pick("mm_hidden_act", "hidden_act", default="silu")),
-            # NOTE: only the ``mm_``-prefixed key is honored. The C++ flat
-            # config dict carries the TEXT model's ``attention_bias = false``
-            # (ModelArgs default), which would silently disable every vision
-            # bias (qkv/proj/mlp) even though the checkpoint ships them —
-            # shape checks can't catch a missing bias.
-            attention_bias=bool(pick("mm_attention_bias", default=True)),
-            num_heads=int(pick("mm_num_attention_heads", "num_heads", default=16)),
-            in_channels=int(pick("mm_num_channels", "in_channels", "in_chans", default=3)),
-            patch_size=int(pick("mm_patch_size", "patch_size", default=14)),
-            rms_norm_eps=float(pick("mm_layer_norm_eps", "rms_norm_eps", default=1e-5)),
-            spatial_merge_size=int(pick("mm_spatial_merge_size", "spatial_merge_size", default=2)),
-            temporal_patch_size=int(pick("mm_temporal_patch_size", "temporal_patch_size", default=2)),
-            out_hidden_size=int(pick("mm_projection_dim", "out_hidden_size", default=1536)),
-            intermediate_size=int(pick("mm_intermediate_size", "intermediate_size", default=4096)),
-            projection_intermediate_size=pick(
-                "projection_intermediate_size",
-                "context_size",
-                "mm_projection_intermediate_size",
-                # GLM-5.3-Flash vision projector (config.json
-                # vision_config.projection_intermediate_size = 10240). The C++
-                # ModelArgs loader should expose it as mm_projection_intermediate_size;
-                # 10240 is the fallback so the merger matches the checkpoint when the
-                # C++ side hasn't been extended yet.
-                default=10240,
-            ),
-            swiglu_limit=swiglu_limit,
-            tp_size=int(parallel_config.get("tp_size", 1)),
-            tp_rank=int(parallel_config.get("tp_rank", 0)),
-        )
-
-
-# ---------------------------------------------------------------------------
 # Vision building blocks
 # ---------------------------------------------------------------------------
+
+
+def glm5_next_vision_config(config: dict[str, Any]) -> PretrainedConfig:
+    values = vision_kwargs(Glm5NextVisionConfig, config)
+    vision = config.get("vision_config", config)
+    # In flat ModelArgs attention_bias belongs to the text model.
+    if "vision_config" not in config and "mm_attention_bias" not in config:
+        values.pop("attention_bias", None)
+    # GLM shares its clamp with the decoder. The bridge uses 0 for unset.
+    if limit := values.get("swiglu_limit") or config.get("swiglu_limit"):
+        values["swiglu_limit"] = limit
+    else:
+        values.pop("swiglu_limit", None)
+    if "in_chans" in vision:
+        values.setdefault("in_channels", vision["in_chans"])
+    if "context_size" in vision:
+        values.setdefault("projection_intermediate_size", vision["context_size"])
+    return Glm5NextVisionConfig(**values)
 
 
 class VisionRMSNorm(nn.Module):
@@ -177,7 +104,7 @@ class VisionRMSNorm(nn.Module):
 class VisionPatchEmbed(nn.Module):
     """3D-conv patch embedding (temporal, height, width), no bias."""
 
-    def __init__(self, cfg: Glm5NextVisionConfig) -> None:
+    def __init__(self, cfg: PretrainedConfig) -> None:
         super().__init__()
         kernel_size = (cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size)
         self.proj = nn.Conv3d(cfg.in_channels, cfg.hidden_size, kernel_size=kernel_size, stride=kernel_size)
@@ -243,25 +170,26 @@ class VisionAttention(nn.Module):
     skip their collectives, so the path is byte-identical to plain ``nn.Linear``.
     """
 
-    def __init__(self, cfg: Glm5NextVisionConfig) -> None:
+    def __init__(self, cfg: PretrainedConfig, runtime: ModelRuntime) -> None:
         super().__init__()
         self.head_dim = cfg.hidden_size // cfg.num_heads
-        assert cfg.num_heads % cfg.tp_size == 0, (
-            f"vision num_heads {cfg.num_heads} not divisible by tp_size {cfg.tp_size}"
+        parallel = runtime.parallel
+        assert cfg.num_heads % parallel.tp_size == 0, (
+            f"vision num_heads {cfg.num_heads} not divisible by tp_size {parallel.tp_size}"
         )
-        self.num_heads_local = cfg.num_heads // cfg.tp_size
+        self.num_heads_local = cfg.num_heads // parallel.tp_size
         qkv_out_local = 3 * self.num_heads_local * self.head_dim
         self.qkv = ColumnParallelLinear(
             cfg.hidden_size,
             qkv_out_local,
-            cfg.tp_size,
+            parallel.tp_size,
             gather_output=False,
             bias=cfg.attention_bias,
         )
         self.proj = RowParallelLinear(
             self.num_heads_local * self.head_dim,
             cfg.hidden_size,
-            cfg.tp_size,
+            parallel.tp_size,
             bias=cfg.attention_bias,
         )
         self.q_norm = VisionRMSNorm(self.head_dim, eps=cfg.rms_norm_eps)
@@ -318,28 +246,29 @@ class VisionMLP(nn.Module):
     and skip their collectives, so the path is byte-identical to ``nn.Linear``.
     """
 
-    def __init__(self, cfg: Glm5NextVisionConfig, bias: bool = True) -> None:
+    def __init__(self, cfg: PretrainedConfig, runtime: ModelRuntime, bias: bool = True) -> None:
         super().__init__()
-        assert cfg.intermediate_size % cfg.tp_size == 0, (
-            f"vision intermediate_size {cfg.intermediate_size} not divisible by tp_size {cfg.tp_size}"
+        parallel = runtime.parallel
+        assert cfg.intermediate_size % parallel.tp_size == 0, (
+            f"vision intermediate_size {cfg.intermediate_size} not divisible by tp_size {parallel.tp_size}"
         )
-        inter_local = cfg.intermediate_size // cfg.tp_size
+        inter_local = cfg.intermediate_size // parallel.tp_size
         self.gate_proj = ColumnParallelLinear(
             cfg.hidden_size,
             inter_local,
-            cfg.tp_size,
+            parallel.tp_size,
             bias=bias,
         )
         self.up_proj = ColumnParallelLinear(
             cfg.hidden_size,
             inter_local,
-            cfg.tp_size,
+            parallel.tp_size,
             bias=bias,
         )
         self.down_proj = RowParallelLinear(
             inter_local,
             cfg.hidden_size,
-            cfg.tp_size,
+            parallel.tp_size,
             bias=bias,
         )
         if cfg.hidden_act == "silu":
@@ -365,12 +294,12 @@ class VisionMLP(nn.Module):
 class VisionBlock(nn.Module):
     """Pre-norm transformer block with RMSNorm: LN -> attn -> residual, LN -> mlp -> residual."""
 
-    def __init__(self, cfg: Glm5NextVisionConfig) -> None:
+    def __init__(self, cfg: PretrainedConfig, runtime: ModelRuntime) -> None:
         super().__init__()
         self.norm1 = VisionRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
         self.norm2 = VisionRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
-        self.attn = VisionAttention(cfg)
-        self.mlp = VisionMLP(cfg, bias=cfg.attention_bias)
+        self.attn = VisionAttention(cfg, runtime)
+        self.mlp = VisionMLP(cfg, runtime, bias=cfg.attention_bias)
 
     def forward(
         self,
@@ -451,22 +380,23 @@ class VisionPatchMerger(nn.Module):
 class Glm5NextVisionModel(nn.Module):
     """GLM-5.3-Flash-VL vision tower (GlmOcr-based), checkpoint-compatible with HF."""
 
-    def __init__(self, cfg: Glm5NextVisionConfig) -> None:
+    def __init__(self, cfg: PretrainedConfig, runtime: ModelRuntime) -> None:
         super().__init__()
+        self.runtime = runtime
         self.cfg = cfg
         self.patch_embed = VisionPatchEmbed(cfg)
 
         head_dim = cfg.hidden_size // cfg.num_heads
         self.rotary_pos_emb = VisionRotaryEmbedding(head_dim // 2)
 
-        self.blocks = nn.ModuleList([VisionBlock(cfg) for _ in range(cfg.depth)])
+        self.blocks = nn.ModuleList([VisionBlock(cfg, runtime) for _ in range(cfg.depth)])
         projection_size = cfg.projection_intermediate_size
         self.merger = VisionPatchMerger(
             dim=cfg.out_hidden_size,
             context_dim=int(projection_size) if projection_size is not None else cfg.out_hidden_size * cfg.in_channels,
             hidden_act=cfg.hidden_act,
             bias=False,
-            tp_size=cfg.tp_size,
+            tp_size=runtime.parallel.tp_size,
             swiglu_limit=cfg.swiglu_limit,
         )
         self.downsample = nn.Conv2d(
@@ -528,8 +458,8 @@ class Glm5NextVisionModel(nn.Module):
         loader = ModelWeightLoader(
             self,
             state_dicts,
-            self.cfg.tp_size,
-            self.cfg.tp_rank,
+            self.runtime.parallel.tp_size,
+            self.runtime.parallel.tp_rank,
             src_prefixes=("model.visual.",),
         )
 
@@ -601,32 +531,15 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
     before the runner executes the decoder.
     """
 
-    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
-        # Fall back to nested vision_config/text_config for standalone tests.
-        vision_cfg_dict = config.get("vision_config", config)
-        text_cfg_dict = config.get("text_config", config)
-
-        vcfg = Glm5NextVisionConfig.from_dict(vision_cfg_dict, parallel_config)
-
-        text_config = config
-        if text_cfg_dict is not config:
-            text_config = {
-                **text_cfg_dict,
-                **{key: config[key] for key in ("enable_mega_moe", "enable_fused_mc2") if key in config},
-                "dtype": (
-                    config.get("dtype")
-                    or config.get("torch_dtype")
-                    or text_cfg_dict.get("dtype")
-                    or text_cfg_dict.get("torch_dtype")
-                ),
-            }
-        super().__init__(text_config, parallel_config, device)
-        tcfg = self.cfg
-        dtype = tcfg.dtype
-
-        # Token IDs (flat or nested)
-        self.image_token_id = int(config.get("image_token_id", text_cfg_dict.get("image_token_id", 154854)))
-        self.vision_model = Glm5NextVisionModel(vcfg).to(device=device, dtype=dtype)
+    def __init__(
+        self, config: dict[str, Any] | PretrainedConfig, parallel_config: dict[str, Any], device: torch.device
+    ) -> None:
+        config = model_args(config)
+        vcfg = glm5_next_vision_config(config)
+        super().__init__(config, parallel_config, device)
+        dtype = self.cfg.dtype
+        self.image_token_id = int(config.get("image_token_id", 154854))
+        self.vision_model = Glm5NextVisionModel(vcfg, self.runtime).to(device=device, dtype=dtype)
 
         # Rotation-quantized checkpoints (QuaRot-style) fold a hidden-space
         # orthogonal transform T into every LLM weight (embed/lm_head/linear

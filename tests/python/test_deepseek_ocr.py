@@ -31,10 +31,11 @@ import math
 import pytest
 import torch
 
+from tests.python.model_config_test_utils import make_model_config
 from xllm.python.models.deepseek_ocr import (
-    DeepseekOCRConfig,
     DeepseekVisionModel,
     _find_closest_aspect_ratio,
+    deepseek_ocr_config,
     preprocess_images,
 )
 
@@ -198,14 +199,14 @@ class TestConfig:
     def test_moe_rejects_unsupported_routing(self) -> None:
         from xllm.python.models.deepseek_ocr import DeepseekMoE
 
-        cfg = DeepseekOCRConfig.from_dict(
+        cfg, runtime = make_model_config(
+            deepseek_ocr_config,
             {
                 "routed_scaling_factor": 2.0,
                 "moe_intermediate_size": 64,
                 "n_shared_experts": 2,
                 "shared_expert_intermediate_size": 128,
             },
-            {},
         )
         with pytest.raises(NotImplementedError):
-            DeepseekMoE(cfg, torch.device("cpu"))
+            DeepseekMoE(cfg, runtime, torch.device("cpu"))

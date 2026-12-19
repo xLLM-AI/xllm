@@ -18,11 +18,12 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig
 
 from xllm.python import kernels
 from xllm.python.layers.linear import ColumnParallelLinear, RowParallelLinear
-from xllm.python.layers.qwen3_5.common import Qwen3_5GatedDeltaNetConfig
 from xllm.python.layers.qwen3_5.gated_delta_net import load_gdn_weights
+from xllm.python.model_config import ModelRuntime
 from xllm.python.model_executor.forward_context import get_forward_context
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 
@@ -32,7 +33,8 @@ class CudaQwen3_5GatedDeltaNet(nn.Module):
 
     def __init__(
         self,
-        cfg: Qwen3_5GatedDeltaNetConfig,
+        cfg: PretrainedConfig,
+        runtime: ModelRuntime,
         layer_id: int,
         dtype: torch.dtype,
         device: torch.device,
@@ -40,8 +42,9 @@ class CudaQwen3_5GatedDeltaNet(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.layer_id = layer_id
-        self.num_k_heads = cfg.linear_num_key_heads // cfg.tp_size
-        self.num_v_heads = cfg.linear_num_value_heads // cfg.tp_size
+        parallel = runtime.parallel
+        self.num_k_heads = cfg.linear_num_key_heads // parallel.tp_size
+        self.num_v_heads = cfg.linear_num_value_heads // parallel.tp_size
         self.key_head_dim = cfg.linear_key_head_dim
         self.value_head_dim = cfg.linear_value_head_dim
         self.key_dim = self.num_k_heads * self.key_head_dim
@@ -53,28 +56,28 @@ class CudaQwen3_5GatedDeltaNet(nn.Module):
         self.in_proj_qkv = ColumnParallelLinear(
             cfg.hidden_size,
             self.conv_dim,
-            cfg.tp_size,
+            parallel.tp_size,
             dtype=dtype,
             device=device,
         )
         self.in_proj_z = ColumnParallelLinear(
             cfg.hidden_size,
             self.value_dim,
-            cfg.tp_size,
+            parallel.tp_size,
             dtype=dtype,
             device=device,
         )
         self.in_proj_b = ColumnParallelLinear(
             cfg.hidden_size,
             self.num_v_heads,
-            cfg.tp_size,
+            parallel.tp_size,
             dtype=dtype,
             device=device,
         )
         self.in_proj_a = ColumnParallelLinear(
             cfg.hidden_size,
             self.num_v_heads,
-            cfg.tp_size,
+            parallel.tp_size,
             dtype=dtype,
             device=device,
         )
@@ -84,7 +87,7 @@ class CudaQwen3_5GatedDeltaNet(nn.Module):
         self.out_proj = RowParallelLinear(
             self.value_dim,
             cfg.hidden_size,
-            cfg.tp_size,
+            parallel.tp_size,
             dtype=dtype,
             device=device,
         )

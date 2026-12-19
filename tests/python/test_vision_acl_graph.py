@@ -23,7 +23,7 @@ import torch
 
 from xllm.python.model_executor.runners.vision_acl_graph import VisionAclGraphRunner
 from xllm.python.model_loader import ParallelLoadContext
-from xllm.python.models.qwen3_vl import Qwen3VLVisionConfig, Qwen3VLVisionTransformer
+from xllm.python.models.qwen3_vl import Qwen3VLVisionTransformer, qwen3_vl_vision_config
 
 _PIXEL_COLUMNS = 8
 
@@ -123,17 +123,19 @@ def test_pixel_rows_must_match_the_grid(runner: VisionAclGraphRunner) -> None:
 
 
 def test_vision_forward_passes_frame_boundaries_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
-    config = Qwen3VLVisionConfig(
-        deepstack_visual_indexes=[],
-        depth=1,
-        hidden_size=16,
-        num_heads=2,
-        patch_size=2,
-        temporal_patch_size=1,
-        intermediate_size=32,
-        out_hidden_size=4,
-        num_position_embeddings=16,
-        dtype=torch.float32,
+    config = qwen3_vl_vision_config(
+        dict(
+            deepstack_visual_indexes=[],
+            depth=1,
+            hidden_size=16,
+            num_heads=2,
+            patch_size=2,
+            temporal_patch_size=1,
+            intermediate_size=32,
+            out_hidden_size=4,
+            num_position_embeddings=16,
+            dtype=torch.float32,
+        )
     )
     vision = Qwen3VLVisionTransformer(config, torch.device("cpu"), ParallelLoadContext(0, 1))
     block = Mock(side_effect=lambda hidden, *_: hidden)

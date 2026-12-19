@@ -22,12 +22,13 @@ from typing import Any
 import pytest
 import torch
 import torch.nn as nn
+from transformers import PretrainedConfig
 
 from tests.python.model_config_test_utils import split_parallel_config
 from tests.python.qwen3_5_test_utils import StateDict
+from xllm.python.model_config import ModelRuntime
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 from xllm.python.models import qwen3_5, qwen3_5_mtp
-from xllm.python.models.qwen3_5 import Qwen3_5Config
 
 
 class _GemmaNorm(nn.Module):
@@ -47,7 +48,9 @@ class _GemmaNorm(nn.Module):
 class _Decoder(nn.Module):
     normalization_cls = _GemmaNorm
 
-    def __init__(self, cfg: Qwen3_5Config, _layer_id: int, device: torch.device, _rotary: nn.Module) -> None:
+    def __init__(
+        self, cfg: PretrainedConfig, runtime: ModelRuntime, _layer_id: int, device: torch.device, _rotary: nn.Module
+    ) -> None:
         super().__init__()
         self.layer_type = cfg.layer_types[_layer_id]
         self.self_attn = SimpleNamespace(use_fused_qkv=False)
@@ -119,7 +122,7 @@ def test_mtp_loads_one_complete_checkpoint_root_and_shared_checkpoint_endpoints(
     checkpoint = _checkpoint()
     weights = _weights(checkpoint, prefix)
     model.load_weights([StateDict(weights)])
-    assert model.cfg.n_layers == 1 and model.cfg.layer_types == ["full_attention"]
+    assert model.cfg.num_hidden_layers == 1 and model.cfg.layer_types == ["full_attention"]
     torch.testing.assert_close(model.model.embed_tokens.weight, weights["model.language_model.embed_tokens.weight"])
     torch.testing.assert_close(model.lm_head.weight, weights["lm_head.weight"])
     torch.testing.assert_close(model.model.fc.weight, checkpoint["fc.weight"])
