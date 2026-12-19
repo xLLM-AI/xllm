@@ -35,6 +35,7 @@ limitations under the License.
 #include "core/framework/parallel_state/parallel_state.h"
 #include "core/framework/parallel_state/parallel_topology.h"
 #include "core/framework/parallel_state/process_group.h"
+#include "core/framework/sampling/sampler.h"
 #include "core/framework/state_dict/state_dict.h"
 #include "core/kernels/ops_api.h"
 #include "core/kv_cache/layout/kpool_cache_policy.h"
@@ -321,6 +322,9 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
 }
 
 PyCausalLM::~PyCausalLM() {
+  clear_python_object(sampler_);
+  clear_python_object(greedy_sampler_);
+  clear_python_object(bias_sampler_);
   clear_python_object(py_model_);
   clear_python_object(model_config_);
   clear_python_object(parallel_config_);
@@ -421,11 +425,67 @@ DFlash2CandidateOutput PyCausalLM::dflash2_candidates(
   return candidates;
 }
 
+void PyCausalLM::bind_sampling(const py::object& executor) {
+  sampler_ = executor.attr(/*key=*/"sample");
+  greedy_sampler_ = executor.attr(/*key=*/"greedy_sample");
+  bias_sampler_ = executor.attr(/*key=*/"greedy_sample_with_bias");
+}
+
+SampleOutput PyCausalLM::sample(torch::Tensor& logits,
+                                const SamplingParameters& params,
+                                const torch::Tensor& draft,
+                                const torch::Tensor& proposal) {
+  if (!draft.defined() && params.logprobs() &&
+      ModelConfig::get_instance().enable_qwen3_reranker()) {
+    return xllm::sample(logits, params);
+  }
+  torch::NoGradGuard no_grad;
+  py::gil_scoped_acquire gil;
+  auto view = py::cast(&params, py::return_value_policy::reference);
+  return sampler_(
+             logits, view, optional_tensor(draft), optional_tensor(proposal))
+      .cast<SampleOutput>();
+}
+
+bool PyCausalLM::can_sample_greedy(const SamplingParameters& params) {
+  return params.is_all_greedy() && !params.is_embeddings() &&
+         !params.logits_bias().defined() &&
+         !params.frequency_penalties().defined() &&
+         !params.repetition_penalties().defined() &&
+         !params.filter_bitmask().defined() && !params.bad_words().defined();
+}
+
+torch::Tensor PyCausalLM::greedy_sample(const torch::Tensor& hidden,
+                                        const SamplingParameters& params,
+                                        const torch::Tensor& draft) {
+  torch::NoGradGuard no_grad;
+  py::gil_scoped_acquire gil;
+  set_active_instance(this);
+  py::object min_tokens = py::none();
+  if (params.min_token_ids().defined()) {
+    min_tokens =
+        py::make_tuple(params.min_token_ids(), params.min_tokens_remaining());
+  }
+  return greedy_sampler_(hidden, optional_tensor(draft), min_tokens)
+      .cast<torch::Tensor>();
+}
+
+torch::Tensor PyCausalLM::greedy_sample_with_bias(
+    const torch::Tensor& logits,
+    const torch::Tensor& previous) {
+  if (!bias_sampler_ || bias_sampler_.is_none()) {
+    return {};
+  }
+  torch::NoGradGuard no_grad;
+  py::gil_scoped_acquire gil;
+  return tensor_from_python(bias_sampler_(logits, previous));
+}
+
 torch::Tensor PyCausalLM::dspark_markov_bias(
     const torch::Tensor& previous_token_ids) {
   torch::NoGradGuard no_grad;
   py::gil_scoped_acquire gil;
-  return py_model_.attr("dspark_markov_bias")(previous_token_ids)
+  return py_model_.attr(/*key=*/"markov_bias")(previous_token_ids)
       .cast<torch::Tensor>();
 }
 
@@ -493,27 +553,17 @@ torch::Tensor PyCausalLM::tp_all_gather(const torch::Tensor& tensor,
   if (tp_group_ == nullptr) {
     return tensor;
   }
-  auto gathered = tp_group_->allgather_base_sync(tensor);
-  const int64_t world_size = tp_group_->world_size();
   const int64_t ndim = tensor.dim();
   if (dim < 0) {
     dim += ndim;
   }
   CHECK(dim >= 0 && dim < ndim)
       << "tensor-parallel gather dimension out of range: " << dim;
-  std::vector<int64_t> permutation;
-  permutation.reserve(static_cast<size_t>(ndim + 1));
-  for (int64_t index = 1; index <= dim; ++index) {
-    permutation.push_back(index);
+  auto gathered = tp_group_->allgather_base_sync(tensor);
+  if (dim != 0) {
+    gathered = gathered.movedim(/*source=*/0, dim);
   }
-  permutation.push_back(0);
-  for (int64_t index = dim + 1; index < ndim + 1; ++index) {
-    permutation.push_back(index);
-  }
-  gathered = gathered.permute(permutation);
-  auto output_shape = tensor.sizes().vec();
-  output_shape[dim] *= world_size;
-  return gathered.reshape(output_shape).contiguous();
+  return gathered.flatten(dim, dim + 1).contiguous();
 }
 
 torch::Tensor PyCausalLM::dp_all_gather(

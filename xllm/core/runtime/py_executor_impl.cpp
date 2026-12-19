@@ -35,6 +35,9 @@ limitations under the License.
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_visitor.h"
 #include "core/framework/multimodal/multimodal_utils.h"
+#include "core/framework/sampling/logits_processor.h"
+#include "core/framework/sampling/sampler.h"
+#include "core/framework/speculative/rejection_sampler.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/platform/platform.h"
@@ -80,6 +83,53 @@ py::object mtp_topk_indices(const ModelParams& params) {
 
 void register_xllm_runtime_module(py::module_& m) {
   register_attention_metadata_views(m);
+
+  py::class_<SamplingParameters>(m, /*name=*/"SamplingParameters")
+      .def_property_readonly(/*name=*/"greedy",
+                             [](const SamplingParameters& p) {
+                               return p.sampling_mode() == SamplingMode::GREEDY;
+                             })
+      .def_property_readonly(
+          /*name=*/"logprobs",
+          [](const SamplingParameters& p) { return p.logprobs(); })
+      .def_property_readonly(
+          /*name=*/"max_top_logprobs",
+          [](const SamplingParameters& p) { return p.max_top_logprobs(); })
+      .def(
+          /*name=*/"process_logits",
+          [](const SamplingParameters& p, torch::Tensor logits) {
+            process_logits(logits, p);
+          },
+          py::call_guard<py::gil_scoped_release>())
+      .def(/*name=*/"prepare_target_logits",
+           &prepare_target_logits,
+           py::call_guard<py::gil_scoped_release>())
+      .def(/*name=*/"gumbel_sample",
+           py::overload_cast<const SamplingParameters&, const torch::Tensor&>(
+               &gumbel_sample),
+           py::call_guard<py::gil_scoped_release>())
+      .def(
+          /*name=*/"rejection_sample",
+          [](const SamplingParameters& params,
+             const torch::Tensor& draft,
+             const std::optional<torch::Tensor>& proposal,
+             const torch::Tensor& logits) {
+            return rejection_sample(
+                params, draft, proposal.value_or(torch::Tensor()), logits);
+          },
+          py::call_guard<py::gil_scoped_release>());
+  py::class_<SampleOutput>(m, /*name=*/"SampleOutput")
+      .def(py::init([](torch::Tensor tokens) {
+        SampleOutput output;
+        output.next_tokens = std::move(tokens);
+        return output;
+      }))
+      .def_readwrite(/*name=*/"logprobs", &SampleOutput::logprobs)
+      .def_readwrite(/*name=*/"top_logprobs", &SampleOutput::top_logprobs)
+      .def_readwrite(/*name=*/"top_tokens", &SampleOutput::top_tokens);
+  m.def(/*name=*/"greedy_rejection_sample",
+        &greedy_rejection_sample,
+        py::call_guard<py::gil_scoped_release>());
 
   py::class_<LayerSynchronizer, std::shared_ptr<LayerSynchronizer>>(
       m, "HostKVLoadSynchronizer")
@@ -264,10 +314,11 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
           options.num_speculative_tokens(),
           options.speculative_algorithm(),
           options.is_draft_engine()));
+  py_causal_lm_->bind_sampling(py_executor_);
   requires_input_batch_metadata_ =
       py_executor_.attr("requires_input_batch_metadata").cast<bool>();
   prepares_graph_input_ =
-      py_executor_.attr("prepares_graph_input").cast<bool>();
+      !py_executor_.attr(/*key=*/"prepare_graph_input").is_none();
   supports_layerwise_kv_load_ =
       py_executor_.attr("supports_layerwise_kv_load").cast<bool>();
 }

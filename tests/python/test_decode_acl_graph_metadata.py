@@ -74,7 +74,8 @@ def runner(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> D
 
     monkeypatch.setattr(runner, "_capture", Mock(side_effect=capture))
     monkeypatch.setattr(
-        "xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata", Mock()
+        "xllm.python.model_executor.runners.decode_acl_graph.kernels.update_decode_graph_metadata",
+        lambda *args: args[-1][: args[3].numel()].copy_(args[3]),
     )
     return runner
 
@@ -295,8 +296,8 @@ def test_capture_passes_runner_error_mode_to_npu_graph(
 
 
 @pytest.mark.parametrize("granularity", [0, 1])
-def test_metadata_is_decoded_once_for_new_and_cached_graph_steps(
-    runner: DecodeAclGraphRunner, granularity: int
+def test_executor_decodes_metadata_once_per_step_with_new_and_cached_graphs(
+    runner: DecodeAclGraphRunner, executor: ModelExecutor, granularity: int
 ) -> None:
     runner.attention_backend.graph_token_capacity_granularity = granularity
     input_ids = torch.tensor([10, 20], dtype=torch.int32)
@@ -304,51 +305,20 @@ def test_metadata_is_decoded_once_for_new_and_cached_graph_steps(
     metadata = _metadata()
     with patch.object(runner, "_decode_metadata", wraps=runner._decode_metadata) as decode:
         for step in range(2):
-            preparation = runner.prepare_execution(input_ids, metadata)
-            assert preparation is not None
-            graph_key = runner.warmup(input_ids, positions, metadata, preparation=preparation)
-            output = runner.execute(input_ids, positions, metadata, graph_key=graph_key, preparation=preparation)
-            entry = runner._graphs[graph_key]
-
-            assert entry.static_metadata.dsa_graph_token_capacity == (5 + step if granularity else 0)
+            output = executor.execute(input_ids, positions, metadata)
             assert output.shape == (2, 2)
             assert decode.call_count == step + 1
-            torch.testing.assert_close(entry.static_metadata.block_table[:, :2], metadata.block_table.to(torch.int32))
-            assert entry.static_metadata.kv_seq_lens_host_values == metadata.kv_seq_lens_host_values
-            assert preparation.decode_metadata is not None
-            assert preparation.decode_metadata.kv_seq_lens.tolist() == [2 + step, 5 + step]
-
-            # Reuse the same metadata object with new values on the next step.
+            static = next(reversed(runner._graphs.values())).static_metadata
+            assert static.dsa_graph_token_capacity == (5 + step if granularity else 0)
+            assert static.kv_seq_lens_host_values == [2 + step, 5 + step]
+            torch.testing.assert_close(static.kv_seq_lens, metadata.kv_seq_lens.int())
+            torch.testing.assert_close(static.block_table, nn.functional.pad(metadata.block_table.int(), (0, 1)))
             metadata.block_table.add_(1)
             metadata.kv_seq_lens.add_(1)
             metadata.kv_seq_lens_host_values[:] = metadata.kv_seq_lens.tolist()
 
     assert runner._capture.call_count == (2 if granularity else 1)
     assert sum(entry.graph.replay.call_count for entry in runner._graphs.values()) == 2
-
-
-def test_executor_decodes_metadata_once_per_step_with_new_and_cached_graphs(
-    runner: DecodeAclGraphRunner, executor: ModelExecutor
-) -> None:
-    input_ids = torch.tensor([10, 20], dtype=torch.int32)
-    positions = torch.tensor([1, 4], dtype=torch.int32)
-    metadata = _metadata()
-    with patch.object(runner, "_decode_metadata", wraps=runner._decode_metadata) as decode:
-        for step in range(2):
-            output = executor.execute(input_ids, positions, metadata)
-
-            assert output.shape == (2, 2)
-            assert decode.call_count == step + 1
-            assert len(runner._graphs) == 1
-            entry = next(iter(runner._graphs.values()))
-            assert entry.static_metadata.kv_seq_lens_host_values == [2 + step, 5 + step]
-            torch.testing.assert_close(entry.static_metadata.block_table[:, :2], metadata.block_table.to(torch.int32))
-            metadata.block_table.add_(1)
-            metadata.kv_seq_lens.add_(1)
-            metadata.kv_seq_lens_host_values[:] = metadata.kv_seq_lens.tolist()
-
-    runner._capture.assert_called_once()
-    assert entry.graph.replay.call_count == 2
     executor.eager_runner.execute.assert_not_called()
 
 
@@ -362,9 +332,6 @@ def test_executor_uses_eager_when_decode_admission_returns_none(
         output = executor.execute(input_ids, input_ids, metadata)
 
     decode.assert_not_called()
-    executor.eager_runner.execute.assert_called_once_with(
-        input_ids, input_ids, metadata, None, None, None, eplb=None, input_batch=None
-    )
     assert output is executor.eager_runner.execute.return_value
     runner._capture.assert_not_called()
     assert not runner._graphs

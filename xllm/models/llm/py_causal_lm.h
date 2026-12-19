@@ -34,6 +34,8 @@ limitations under the License.
 namespace xllm {
 
 class ProcessGroup;
+class SamplingParameters;
+class SampleOutput;
 #if defined(USE_NPU)
 class MegaMoeCommResource;
 #endif
@@ -83,6 +85,21 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
       const torch::Tensor& hidden_states,
       const torch::Tensor& unary_logits,
       const torch::Tensor& anchor_token_ids) override;
+
+  void bind_sampling(const pybind11::object& executor);
+  SampleOutput sample(torch::Tensor& logits,
+                      const SamplingParameters& params,
+                      const torch::Tensor& draft = {},
+                      const torch::Tensor& proposal = {});
+  bool supports_sharded_sampling() const {
+    return greedy_sampler_ && !greedy_sampler_.is_none();
+  }
+  static bool can_sample_greedy(const SamplingParameters& params);
+  torch::Tensor greedy_sample(const torch::Tensor& hidden,
+                              const SamplingParameters& params,
+                              const torch::Tensor& draft = {});
+  torch::Tensor greedy_sample_with_bias(const torch::Tensor& logits,
+                                        const torch::Tensor& previous);
 
   torch::Tensor dspark_markov_bias(
       const torch::Tensor& previous_token_ids) override;
@@ -143,6 +160,9 @@ class __attribute__((visibility("hidden"))) PyCausalLM : public CausalVLM {
   std::shared_ptr<MegaMoeCommResource> mega_moe_comm_resource_;
 #endif
 
+  pybind11::object sampler_;
+  pybind11::object greedy_sampler_;
+  pybind11::object bias_sampler_;
   pybind11::object py_model_;
   pybind11::object model_config_;
   pybind11::object parallel_config_;
