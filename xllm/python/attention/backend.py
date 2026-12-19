@@ -16,8 +16,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, fields
-from itertools import pairwise
+from dataclasses import dataclass, field, fields
 from math import gcd, lcm
 from typing import TYPE_CHECKING, Protocol, TypeGuard
 
@@ -147,20 +146,14 @@ class SharedKVCacheLayout:
 
     page_size_tokens: int
     full_row_stride: int
-    conv_row_stride: int | None
+    conv_row_stride: int | None = field(init=False)
     ssm_row_stride: int
     checkpoint_stride: int
     num_slots: int
     slot_bytes: int
     pages_per_slot: int = 1
     num_linear_groups: int = 1
-    conv_row_bytes: int = 0
-    scratch_full_rows: int = 0
-    scratch_conv_rows: int = 0
-    scratch_ssm_rows: int = 0
-    scratch_full_offset: int = 0
-    scratch_conv_offset: int = 0
-    scratch_ssm_offset: int = 0
+    conv_row_bytes: int = field(kw_only=True)
     num_slabs: int = 0
     bank_bytes: int = 0
     read_padding_page: int = 0
@@ -173,6 +166,7 @@ class SharedKVCacheLayout:
             self.checkpoint_stride,
             self.num_slots,
             self.slot_bytes,
+            self.conv_row_bytes,
             self.pages_per_slot,
             self.num_linear_groups,
         )
@@ -180,23 +174,8 @@ class SharedKVCacheLayout:
             raise ValueError("shared KV cache layout dimensions must be positive")
         if self.slot_bytes % self.pages_per_slot:
             raise ValueError("shared slot bytes must hold whole physical pages")
-        if self.conv_row_stride is None:
-            if self.conv_row_bytes <= 0 or self.slot_bytes % self.conv_row_bytes == 0:
-                raise ValueError("shared Conv ceiling mapping requires non-integral row geometry")
-        elif self.conv_row_stride <= 0:
-            raise ValueError("shared Conv row stride must be positive")
-        if self.conv_row_bytes < 0:
-            raise ValueError("shared Conv row bytes must be non-negative")
-        if self.conv_row_bytes > 0 and self.conv_row_stride is not None:
-            if self.slot_bytes % self.conv_row_bytes or self.conv_row_stride != self.slot_bytes // self.conv_row_bytes:
-                raise ValueError("shared Conv row stride does not match its physical slot")
-        scratch_values = (
-            (self.scratch_full_offset, self.scratch_full_rows),
-            (self.scratch_conv_offset, self.scratch_conv_rows),
-            (self.scratch_ssm_offset, self.scratch_ssm_rows),
-        )
-        if any(offset < 0 or rows < 0 for offset, rows in scratch_values):
-            raise ValueError("shared KV cache scratch extents must be non-negative")
+        stride, remainder = divmod(self.slot_bytes, self.conv_row_bytes)
+        object.__setattr__(self, "conv_row_stride", None if remainder else stride)
 
     @property
     def full_read_padding_row(self) -> int:
@@ -206,12 +185,9 @@ class SharedKVCacheLayout:
         if not self.num_slabs:
             return 0
         full_pair_bytes = 2 * (self.slot_bytes // self.full_row_stride)
-        conv_row_bytes = self.conv_row_bytes
-        if not conv_row_bytes and self.conv_row_stride is not None:
-            conv_row_bytes = self.slot_bytes // self.conv_row_stride
         scratch_bytes = max(
             full_pair_bytes,
-            conv_row_bytes,
+            self.conv_row_bytes,
             self.checkpoint_stride * (self.slot_bytes // self.ssm_row_stride),
         )
         return 2 * ((scratch_bytes + full_pair_bytes - 1) // full_pair_bytes)
@@ -272,30 +248,34 @@ class SharedKVCacheLayout:
         translated = rows * self.full_row_stride * self.page_size_tokens + offsets
         return torch.where(slot_mapping >= 0, translated, slot_mapping, out=out)
 
+    def conv_state_indices(self, slots: torch.Tensor) -> torch.Tensor:
+        stride = self.conv_row_stride
+        if stride is not None:
+            return slots * stride
+        divisor = gcd(self.slot_bytes, self.conv_row_bytes)
+        offsets = slots.to(torch.int64) * (self.slot_bytes // divisor)
+        denominator = self.conv_row_bytes // divisor
+        return torch.div(offsets, denominator, rounding_mode="floor") + torch.remainder(offsets, denominator).ne(0)
+
     def linear_state_indices(
         self,
         state_indices: torch.Tensor,
         *,
         role: str,
         slots: torch.Tensor | None = None,
-        checkpoint_offsets: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Translate Conv or SSM state ids to physical row indices.
 
         ``slots`` is the reading layer's ``LayerCache.linear_state_slots`` row
         and is required whenever the arena holds more than one Linear group.
         """
+        if role not in ("conv", "ssm"):
+            raise ValueError(f"unsupported shared linear cache role: {role}")
         if self.num_slabs:
-            if role not in ("conv", "ssm"):
-                raise ValueError(f"unsupported shared linear cache role: {role}")
             if slots is None:
                 raise ValueError("shared slab Linear cache requires the reading layer's role rows")
-            if role == "conv" and checkpoint_offsets is not None:
-                raise ValueError("checkpoint offsets are valid only for SSM indices")
             role_rows = slots[0 if role == "conv" else 1]
             physical = role_rows.index_select(0, state_indices.clamp_min(0).to(torch.int64))
-            if checkpoint_offsets is not None:
-                physical = physical + checkpoint_offsets
             return torch.where(state_indices >= 0, physical.to(state_indices.dtype), state_indices)
         if slots is not None:
             physical = slots.index_select(0, state_indices.clamp_min(0).to(torch.int64))
@@ -303,45 +283,23 @@ class SharedKVCacheLayout:
         elif self.num_linear_groups > 1:
             raise ValueError("shared Linear groups require the reading layer's state slot row")
         if role == "conv":
-            if checkpoint_offsets is not None:
-                raise ValueError("checkpoint offsets are valid only for SSM indices")
-            stride = self.conv_row_stride
-            if stride is None:
-                divisor = gcd(self.slot_bytes, self.conv_row_bytes)
-                numerator = self.slot_bytes // divisor
-                denominator = self.conv_row_bytes // divisor
-                offsets = state_indices.to(torch.int64).clamp_min(0) * numerator
-                rows = torch.div(offsets, denominator, rounding_mode="floor") + torch.remainder(
-                    offsets, denominator
-                ).ne(0)
-                return torch.where(state_indices >= 0, rows, state_indices).to(state_indices.dtype)
-        elif role == "ssm":
-            stride = self.ssm_row_stride
+            rows = self.conv_state_indices(state_indices).to(state_indices.dtype)
         else:
-            raise ValueError(f"unsupported shared linear cache role: {role}")
-        rows = torch.where(state_indices >= 0, state_indices * stride, state_indices)
-        if checkpoint_offsets is not None:
-            rows = torch.where(state_indices >= 0, rows + checkpoint_offsets, rows)
-        return rows
+            rows = state_indices * self.ssm_row_stride
+        return torch.where(state_indices >= 0, rows, state_indices)
 
 
-def _tensor_storage_span(tensor: torch.Tensor) -> tuple[int, int, int]:
-    """Return storage identity, byte offset, and storage capacity."""
-    storage = tensor.untyped_storage()
-    storage_base = storage.data_ptr()
-    offset = tensor.data_ptr() - storage_base
-    return storage_base, offset, storage.nbytes()
+def _tensor_byte_offset(tensor: torch.Tensor) -> int:
+    return int(tensor.storage_offset()) * tensor.element_size()
 
 
 def _tensor_row_bytes(tensor: torch.Tensor) -> int:
-    if tensor.ndim < 2 or not tensor.is_contiguous() or tensor.shape[0] <= 0:
+    if tensor.ndim < 2 or not tensor.is_contiguous() or tensor.numel() == 0:
         raise ValueError("shared KV cache tensors must be contiguous row views")
-    return tensor.element_size() * tensor[0].numel()
+    return tensor.nbytes // tensor.shape[0]
 
 
-def _detect_shared_mirrored_layout(
-    full: Sequence[LayerCache], linear: Sequence[LayerCache], arena_bytes: int
-) -> SharedKVCacheLayout:
+def _detect_shared_mirrored_layout(full: Sequence[LayerCache], linear: Sequence[LayerCache]) -> SharedKVCacheLayout:
     key = full[0].key
     assert key is not None
     bank_bytes = full[0].shared_bank_bytes
@@ -356,6 +314,7 @@ def _detect_shared_mirrored_layout(
         or checkpoint_stride <= 0
     ):
         raise ValueError("mirrored shared caches require positive native bank, slice, and checkpoint geometry")
+    arena_bytes = key.untyped_storage().nbytes()
     bank_count, remainder = divmod(arena_bytes, bank_bytes)
     full_bytes = _tensor_row_bytes(key)
     first_bank = 0
@@ -367,7 +326,7 @@ def _detect_shared_mirrored_layout(
         conv, ssm = linear[0].conv, linear[0].ssm
         assert conv is not None and ssm is not None
         conv_bytes, ssm_bytes = (_tensor_row_bytes(tensor) for tensor in (conv, ssm))
-        if slice_bytes % lcm(2 * full_per_bank * full_bytes, checkpoint_stride * ssm_bytes) or slice_bytes < conv_bytes:
+        if slice_bytes % (checkpoint_stride * ssm_bytes) or slice_bytes < conv_bytes:
             raise ValueError("mirrored shared slices must align Full lanes and SSM checkpoint bundles")
         rows = linear[0].linear_state_slots
         if rows is None or rows.ndim != 2 or rows.shape[0] != 2 or rows.shape[1] < 2:
@@ -380,15 +339,14 @@ def _detect_shared_mirrored_layout(
         if remainder or lane_rows <= 0 or lane_rows % 2:
             raise ValueError("shared draft banks require matching contiguous Full lanes")
         full_per_bank = lane_rows // 2
-        first_bank, lane_offset = divmod(_tensor_storage_span(key)[1], bank_bytes)
+        first_bank, lane_offset = divmod(_tensor_byte_offset(key), bank_bytes)
         if lane_offset or len(full) % full_per_bank or first_bank + len(full) // full_per_bank > bank_count:
             raise ValueError("shared draft Full views must fit whole companion banks")
         rows = full[0].full_block_rows
         if rows is None or rows.ndim != 1 or rows.numel() < 2 or rows.dtype != torch.int32 or rows.device != key.device:
             raise ValueError("shared draft caches require a native Full row map")
         num_slots = rows.numel()
-        conv_bytes = 0
-        ssm_bytes = slice_bytes
+        conv_bytes = ssm_bytes = slice_bytes
     if bank_bytes % slice_bytes or slice_bytes % (2 * full_per_bank * full_bytes):
         raise ValueError("mirrored shared slices must align Full lanes and SSM checkpoint bundles")
     full_rows = bank_bytes // full_bytes - (2 * full_per_bank - 1)
@@ -413,7 +371,7 @@ def _detect_shared_mirrored_layout(
             if (
                 tensor.shape != (full_rows, *key.shape[1:])
                 or tensor.dtype != key.dtype
-                or _tensor_storage_span(tensor)[1] != offset
+                or _tensor_byte_offset(tensor) != offset
                 or _tensor_row_bytes(tensor) != full_bytes
             ):
                 raise ValueError("mirrored shared Full views must expose fixed bank-relative lanes")
@@ -430,7 +388,7 @@ def _detect_shared_mirrored_layout(
             if (
                 tensor.shape != (arena_bytes // row_bytes, *prototype.shape[1:])
                 or tensor.dtype != prototype.dtype
-                or _tensor_storage_span(tensor)[1] != 0
+                or _tensor_byte_offset(tensor) != 0
                 or _tensor_row_bytes(tensor) != row_bytes
             ):
                 raise ValueError("mirrored shared Linear views must retain whole-arena state geometry")
@@ -439,25 +397,19 @@ def _detect_shared_mirrored_layout(
     return SharedKVCacheLayout(
         page_size_tokens=int(key.shape[1]),
         full_row_stride=slice_bytes // full_bytes,
-        conv_row_stride=(slice_bytes // conv_bytes if slice_bytes % conv_bytes == 0 else None) if linear else 1,
         ssm_row_stride=slice_bytes // ssm_bytes,
         checkpoint_stride=checkpoint_stride,
         num_slots=num_slots,
         slot_bytes=slice_bytes,
         num_linear_groups=max(len(linear), 1),
         conv_row_bytes=conv_bytes,
-        scratch_full_rows=1,
-        scratch_conv_rows=1,
-        scratch_ssm_rows=checkpoint_stride,
         num_slabs=bank_bytes // slice_bytes,
         bank_bytes=bank_bytes,
         read_padding_page=read_padding_page,
     )
 
 
-def _detect_shared_slab_layout(
-    full: Sequence[LayerCache], linear: Sequence[LayerCache], arena_bytes: int
-) -> SharedKVCacheLayout:
+def _detect_shared_slab_layout(full: Sequence[LayerCache], linear: Sequence[LayerCache]) -> SharedKVCacheLayout:
     key, conv, ssm = full[0].key, linear[0].conv, linear[0].ssm
     assert key is not None and conv is not None and ssm is not None
     stride = linear[0].shared_checkpoint_stride
@@ -465,6 +417,7 @@ def _detect_shared_slab_layout(
         raise ValueError("shared slab caches require an explicit positive checkpoint stride")
     full_bytes, conv_bytes, ssm_bytes = (_tensor_row_bytes(tensor) for tensor in (key, conv, ssm))
     slab_bytes = lcm(2 * full_bytes, conv_bytes, stride * ssm_bytes)
+    arena_bytes = key.untyped_storage().nbytes()
     num_slabs, remainder = divmod(arena_bytes, slab_bytes)
     if remainder or num_slabs < 2:
         raise ValueError("shared slab arena must hold scratch and allocatable physical slabs")
@@ -488,7 +441,7 @@ def _detect_shared_slab_layout(
                 tensor.shape[1:] != key.shape[1:]
                 or tensor.shape[0] != expected_rows
                 or tensor.dtype != key.dtype
-                or _tensor_storage_span(tensor)[1] != offset
+                or _tensor_byte_offset(tensor) != offset
                 or _tensor_row_bytes(tensor) != full_bytes
             ):
                 raise ValueError("shared slab Full views must expose paired dense arena rows")
@@ -504,23 +457,19 @@ def _detect_shared_slab_layout(
                 tensor.shape[1:] != prototype.shape[1:]
                 or tensor.shape[0] != arena_bytes // row_bytes
                 or tensor.dtype != prototype.dtype
-                or _tensor_storage_span(tensor)[1] != 0
+                or _tensor_byte_offset(tensor) != 0
                 or _tensor_row_bytes(tensor) != row_bytes
             ):
                 raise ValueError("shared slab Linear views must expose dense zero-origin arena rows")
     layout = SharedKVCacheLayout(
         page_size_tokens=int(key.shape[1]),
         full_row_stride=slab_bytes // full_bytes,
-        conv_row_stride=slab_bytes // conv_bytes,
         ssm_row_stride=slab_bytes // ssm_bytes,
         checkpoint_stride=stride,
         num_slots=num_slots,
         slot_bytes=slab_bytes,
         num_linear_groups=len(linear),
         conv_row_bytes=conv_bytes,
-        scratch_full_rows=1,
-        scratch_conv_rows=1,
-        scratch_ssm_rows=stride,
         num_slabs=num_slabs,
     )
     reserved_bytes = (layout.full_read_padding_row + 2) * full_bytes
@@ -548,8 +497,8 @@ def detect_shared_kv_cache_layout(
         return None
     full_tensors = [tensor for cache in full for tensor in (cache.key, cache.value) if tensor is not None]
     linear_tensors = [tensor for cache in linear for tensor in (cache.conv, cache.ssm) if tensor is not None]
-    full_storages = {(tensor.device, _tensor_storage_span(tensor)[0]) for tensor in full_tensors}
-    linear_storages = {(tensor.device, _tensor_storage_span(tensor)[0]) for tensor in linear_tensors}
+    full_storages = {(tensor.device, tensor.untyped_storage().data_ptr()) for tensor in full_tensors}
+    linear_storages = {(tensor.device, tensor.untyped_storage().data_ptr()) for tensor in linear_tensors}
     if linear and not full_storages.intersection(linear_storages):
         return None
     if len(full_storages.union(linear_storages)) != 1:
@@ -575,27 +524,23 @@ def detect_shared_kv_cache_layout(
     if any(getattr(cache, field_name) is not None for cache in layer_caches for field_name in unsupported):
         raise ValueError("shared static KV cache supports only Full key/value and Linear Conv/SSM roles")
     role_tensors = full_tensors + linear_tensors
-    spans = [_tensor_storage_span(tensor) for tensor in role_tensors]
-    arena_bytes = spans[0][2]
-    if arena_bytes <= 0 or any(span[2] != arena_bytes for span in spans):
+    arena_bytes = role_tensors[0].untyped_storage().nbytes()
+    if arena_bytes <= 0 or any(tensor.untyped_storage().nbytes() != arena_bytes for tensor in role_tensors[1:]):
         raise ValueError("shared KV cache views must expose one complete arena")
 
     if has_native_banks:
-        return _detect_shared_mirrored_layout(full, linear, arena_bytes)
+        return _detect_shared_mirrored_layout(full, linear)
+    if any(cache.full_block_rows is not None or cache.shared_checkpoint_stride is not None for cache in full + linear):
+        return _detect_shared_slab_layout(full, linear)
 
     key = full[0].key
-    value = full[0].value
     conv = linear[0].conv
     ssm = linear[0].ssm
-    assert key is not None and value is not None and conv is not None and ssm is not None
+    assert key is not None and conv is not None and ssm is not None
     full_row_bytes = _tensor_row_bytes(key)
     conv_row_bytes = _tensor_row_bytes(conv)
     ssm_row_bytes = _tensor_row_bytes(ssm)
     page_size_tokens = int(key.shape[1])
-    if page_size_tokens <= 0 or min(full_row_bytes, conv_row_bytes, ssm_row_bytes) <= 0:
-        raise ValueError("shared KV cache rows and Full page size must be positive")
-    if any(cache.full_block_rows is not None or cache.shared_checkpoint_stride is not None for cache in full + linear):
-        return _detect_shared_slab_layout(full, linear, arena_bytes)
     pages_per_slot = (len(full) + 3) // 4
     num_linear_groups = (len(linear) + pages_per_slot - 1) // pages_per_slot
     full_base = (int(key.shape[0]) - 1) * full_row_bytes
@@ -632,11 +577,8 @@ def detect_shared_kv_cache_layout(
     if page_bytes != expected_page_bytes:
         raise ValueError("shared physical page bytes do not match the static allocator layout")
 
-    for tensor, (_, offset, capacity) in zip(role_tensors, spans, strict=True):
-        row_bytes = _tensor_row_bytes(tensor)
-        view_bytes = int(tensor.shape[0]) * row_bytes
-        if offset < 0 or offset + view_bytes > capacity or offset % tensor.element_size():
-            raise ValueError("shared KV cache role view is outside aligned arena storage")
+    if any(not tensor.is_contiguous() for tensor in role_tensors):
+        raise ValueError("shared KV cache tensors must be contiguous row views")
 
     for layer_index, cache in enumerate(full):
         assert cache.key is not None and cache.value is not None
@@ -646,10 +588,7 @@ def detect_shared_kv_cache_layout(
         expected = (layer_index // 4) * page_bytes + (layer_index % 4) * 2 * full_row_bytes
         if cache.linear_state_slots is not None:
             raise ValueError("shared Full cache layers do not own recurrent state slots")
-        if (
-            _tensor_storage_span(cache.key)[1] != expected
-            or _tensor_storage_span(cache.value)[1] != expected + full_row_bytes
-        ):
+        if _tensor_byte_offset(cache.key) != expected or _tensor_byte_offset(cache.value) != expected + full_row_bytes:
             raise ValueError("shared Full cache views do not match static page role offsets")
     for layer_index, cache in enumerate(linear):
         assert cache.conv is not None and cache.ssm is not None
@@ -659,8 +598,8 @@ def detect_shared_kv_cache_layout(
             raise ValueError("shared Linear SSM views have inconsistent row geometry")
         expected = (layer_index % pages_per_slot) * page_bytes
         if (
-            _tensor_storage_span(cache.conv)[1] != expected
-            or _tensor_storage_span(cache.ssm)[1] != expected + linear_ssm_offset
+            _tensor_byte_offset(cache.conv) != expected
+            or _tensor_byte_offset(cache.ssm) != expected + linear_ssm_offset
         ):
             raise ValueError("shared Linear cache views do not match static page role offsets")
         slots = cache.linear_state_slots
@@ -670,7 +609,6 @@ def detect_shared_kv_cache_layout(
     return SharedKVCacheLayout(
         page_size_tokens=page_size_tokens,
         full_row_stride=slot_bytes // full_row_bytes,
-        conv_row_stride=slot_bytes // conv_row_bytes if slot_bytes % conv_row_bytes == 0 else None,
         ssm_row_stride=slot_bytes // ssm_row_bytes,
         checkpoint_stride=checkpoint_rows,
         num_slots=num_slots,
@@ -678,12 +616,6 @@ def detect_shared_kv_cache_layout(
         pages_per_slot=pages_per_slot,
         num_linear_groups=num_linear_groups,
         conv_row_bytes=conv_row_bytes,
-        # StaticKVBlockPool reserves slot 0 for padding in every group,
-        # so each role's first rows are graph-owned scratch even though the
-        # tensor views have different row strides.
-        scratch_full_rows=1,
-        scratch_conv_rows=1,
-        scratch_ssm_rows=checkpoint_rows,
     )
 
 
@@ -709,27 +641,6 @@ def normalize_layer_caches(caches: Sequence[LayerCacheInput]) -> list[LayerCache
         slots.extend([None] * (len(_LAYER_CACHE_SLOTS) - len(slots)))
         normalized.append(LayerCache(*slots))
     return normalized
-
-
-def max_query_len(q_cu_seq_lens: Sequence[int]) -> int:
-    return max((end - start for start, end in pairwise(q_cu_seq_lens)), default=0)
-
-
-def uniform_q_len(q_cu_seq_lens: Sequence[int]) -> int:
-    if len(q_cu_seq_lens) == 1:
-        return 0
-    width = q_cu_seq_lens[1]
-    return width if width > 0 and all(offset == i * width for i, offset in enumerate(q_cu_seq_lens)) else 0
-
-
-def execution_q_cu_seq_lens(metadata: ExecutionMetadataSource) -> Sequence[int]:
-    graph_offsets = getattr(metadata, "graph_q_cu_seq_lens_host_values", None)
-    if graph_offsets is not None:
-        return graph_offsets
-    offsets = metadata.q_cu_seq_lens_host_values
-    if len(offsets) == 1 and metadata.q_cu_seq_lens.numel() == 2:
-        return (0, 1)
-    return offsets
 
 
 class ExecutionMetadataSource(Protocol):
@@ -786,29 +697,30 @@ class AttentionMetadata(ExecutionMetadataSource, Protocol):
     has_kv_shard: bool
 
 
+def query_offsets(metadata: ExecutionMetadataSource) -> Sequence[int]:
+    return getattr(metadata, "graph_q_cu_seq_lens_host_values", None) or metadata.q_cu_seq_lens_host_values
+
+
+def require_fixed_query_width(offsets: Sequence[int]) -> int:
+    width = offsets[1] - offsets[0] if len(offsets) > 1 else 0
+    if width <= 0 or any(offset != i * width for i, offset in enumerate(offsets)):
+        raise ValueError("decode requires fixed-width queries")
+    return width
+
+
 def resolve_linear_state_io_indices(
     metadata: ExecutionMetadataSource,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Resolve linear-state read and live/write slots for one forward."""
-    write_indices = getattr(metadata, "linear_state_write_indices", None)
-    if write_indices is None:
-        write_indices = getattr(metadata, "linear_state_indices", None)
+    write_indices = getattr(metadata, "linear_state_indices", None)
     read_indices = getattr(metadata, "linear_state_read_indices", None)
     if read_indices is None or read_indices is write_indices:
         return write_indices, write_indices
-    if write_indices is None:
-        raise RuntimeError("linear-state read indices require write indices")
-    if read_indices.shape != write_indices.shape:
-        raise RuntimeError(
-            "linear-state read/write indices must have the same shape: "
-            f"read={tuple(read_indices.shape)}, write={tuple(write_indices.shape)}"
-        )
-    is_prefill = metadata.is_prefill or metadata.is_chunked_prefill
-    if not is_prefill:
+    if write_indices is None or read_indices.shape != write_indices.shape:
+        raise RuntimeError("linear-state read and write indices must have matching shapes")
+    if getattr(metadata, "has_initial_state", None) is None:
         if not torch.equal(read_indices, write_indices):
             raise RuntimeError("linear-state read/write separation is only supported when extending the prefix")
-        # Canonicalize equal metadata to one object. Hot-path state users can
-        # then skip an otherwise redundant snapshot and self-copy.
         return write_indices, write_indices
     return read_indices, write_indices
 

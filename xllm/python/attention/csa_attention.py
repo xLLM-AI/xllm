@@ -39,6 +39,7 @@ import torch
 from xllm.python.attention.backend import (
     AttentionBackend,
     LayerCache,
+    query_offsets,
 )
 from xllm.python.attention.dsa_metadata import (
     DSA_CACHE_SLIDING_WINDOW,
@@ -69,10 +70,6 @@ _ATTENTION_TYPE_BY_COMPRESS_RATIO = {
     4: COMPRESSED_SPARSE_ATTENTION,
     128: HEAVILY_COMPRESSED_ATTENTION,
 }
-
-
-def _uses_prefill_attention(metadata: AttentionMetadata) -> bool:
-    return metadata.is_chunked_prefill or (metadata.is_prefill and len(metadata.q_cu_seq_lens_host_values) > 1)
 
 
 @dataclass
@@ -238,7 +235,6 @@ class DsaAttentionBackend(AttentionBackend):
             dsa.actual_seq_lengths_query = torch.tensor(
                 list(accumulate(local_q, initial=0)), dtype=torch.int32, device=self.device
             )
-            dsa.max_query_len = max(local_q, default=0)
             dsa.seq_lens = dsa.actual_seq_lengths_kv = torch.tensor(local_kv, dtype=torch.int32, device=self.device)
             dsa.kv_cu_seq_lens = cp_context.local_kv_cu_seq_lens.to(self.device)
             dsa.max_seq_len = max(local_kv, default=0)
@@ -250,7 +246,7 @@ class DsaAttentionBackend(AttentionBackend):
         self,
         metadata: AttentionMetadata,
     ) -> DsaMetadata:
-        q_cu_seq_lens = getattr(metadata, "graph_q_cu_seq_lens_host_values", None) or metadata.q_cu_seq_lens_host_values
+        q_cu_seq_lens = query_offsets(metadata)
         multi_block_tables = metadata.multi_block_tables
         if len(self.group_infos) == 1:
             # SWA-only layers never consume compressed tables.
@@ -433,7 +429,6 @@ class DsaAttentionBackend(AttentionBackend):
                     copied_fields[target_id] = source_id
 
         persistent.seq_lens_q_host = refreshed.seq_lens_q_host
-        persistent.max_query_len = refreshed.max_query_len
         persistent.max_seq_len = refreshed.max_seq_len
         persistent.is_acl_graph = refreshed.is_acl_graph
         persistent.graph_token_capacity = refreshed.graph_token_capacity
@@ -548,7 +543,9 @@ class DsaAttentionBackend(AttentionBackend):
         elif indexer is None:
             message = "CSA indexer is required for compressed_sparse_attention"
             raise RuntimeError(message)
-        is_prefill = _uses_prefill_attention(metadata)
+        is_prefill = metadata.is_chunked_prefill or (
+            metadata.is_prefill and len(metadata.q_cu_seq_lens_host_values) > 1
+        )
         use_workspace = is_prefill and not metadata.is_chunked_prefill
         ori_kv = layer_cache.swa
         ori_slot = _get_layer_cache_tensor(compressed_metadata.slot_mappings, layer_id, mapping.ori_cache_idx)
@@ -684,10 +681,13 @@ class DsaAttentionBackend(AttentionBackend):
 
         seq_q = compressed_metadata.actual_seq_lengths_query
         seq_kv = compressed_metadata.actual_seq_lengths_kv
-        max_q = compressed_metadata.max_query_len
+        cp = compressed_metadata.v4_cp_context
+        max_q = max(cp.local_q_seq_lens if cp is not None else compressed_metadata.seq_lens_q_host, default=0)
         max_kv = compressed_metadata.max_seq_len
         head_dim = cast("torch.Tensor", self._kv_caches[0].swa).size(-1)
-        is_prefill = _uses_prefill_attention(metadata)
+        is_prefill = metadata.is_chunked_prefill or (
+            metadata.is_prefill and len(metadata.q_cu_seq_lens_host_values) > 1
+        )
         compressed_metadata.ori_sparse_indices = None
         compressed_metadata.ori_topk_length = None
         if (
@@ -716,9 +716,7 @@ class DsaAttentionBackend(AttentionBackend):
         empty_int32 = torch.empty(0, dtype=torch.int32, device=self.device)
         cu_seqlens_ori_kv = empty_int32
         if is_prefill:
-            cu_seqlens_ori_kv = (
-                compressed_metadata.kv_cu_seq_lens if compressed_metadata.v4_cp_context is not None else seq_q
-            )
+            cu_seqlens_ori_kv = compressed_metadata.kv_cu_seq_lens if cp is not None else seq_q
         # Metadata kernels enqueue asynchronously. Retain their tensor inputs
         # on the current forward's DsaMetadata, as C++ DSAMetadata does.
         compressed_metadata.precomputed_metadata_inputs = (
