@@ -15,11 +15,16 @@ limitations under the License.
 
 #pragma once
 
+#include <glog/logging.h>
+
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/kv_cache/transfer/kv_store_backend.h"
@@ -30,6 +35,28 @@ class TransferEngine;
 
 namespace xllm::lmcache_client {
 struct Service;
+
+namespace detail {
+// TIMEOUT does not cancel DMA. Returning would let the caller recycle Host
+// pages and tell the server that its L1 slots can be reused.
+template <typename Poll>
+auto wait_for_segment(size_t index,
+                      std::chrono::steady_clock::time_point deadline,
+                      const Poll& poll) {
+  auto status = poll();
+  using State = decltype(status.s);
+  while (status.s == State::WAITING || status.s == State::PENDING) {
+    CHECK(std::chrono::steady_clock::now() < deadline)
+        << "LMCache TE batch timed out with DMA in flight at segment " << index;
+    std::this_thread::sleep_for(std::chrono::microseconds(50));
+    status = poll();
+  }
+  CHECK(status.s == State::COMPLETED || status.s == State::FAILED)
+      << "LMCache TE DMA completion unconfirmed at segment " << index
+      << ", state=" << static_cast<int32_t>(status.s);
+  return status;
+}
+}  // namespace detail
 
 class Object final {
  public:

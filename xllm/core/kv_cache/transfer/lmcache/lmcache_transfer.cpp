@@ -31,7 +31,6 @@ limitations under the License.
 #include <cstdlib>
 #include <cstring>
 #include <nlohmann/json.hpp>
-#include <thread>
 #include <utility>
 
 #include "core/framework/multimodal/content_hash.h"
@@ -134,10 +133,15 @@ bool run_batch(mooncake::TransferEngine& engine,
   if (batch == mooncake::INVALID_BATCH_ID) {
     return false;
   }
+  constexpr std::chrono::seconds kBatchTimeout{600};
+  const auto deadline = std::chrono::steady_clock::now() + kBatchTimeout;
   const auto submitted = engine.submitTransfer(batch, requests);
   if (!submitted.ok()) {
     LOG(ERROR) << "LMCache TE submit failed: " << submitted.ToString();
-    engine.freeBatchID(batch);
+    const auto released = engine.freeBatchID(batch);
+    CHECK(released.ok())
+        << "LMCache TE may still own buffers after failed submit: "
+        << released.ToString();
     return false;
   }
 
@@ -153,23 +157,14 @@ bool run_batch(mooncake::TransferEngine& engine,
                          << result.ToString();
       return status;
     };
-    auto status = poll();
-    while (status.s == State::WAITING || status.s == State::PENDING ||
-           status.s == State::TIMEOUT) {
-      if (status.s == State::TIMEOUT && ok) {
-        LOG(ERROR) << "LMCache TE timeout on segment " << i;
-        ok = false;
-      }
-      std::this_thread::sleep_for(std::chrono::microseconds(50));
-      status = poll();
-    }
+    auto status = detail::wait_for_segment(i, deadline, poll);
     // TE samples bytes before the slice counters. If the last slice
     // completed between those loads, read the now-final byte count from
     // the same task. Never resubmit a transfer or accept a short segment.
     if (status.s == State::COMPLETED &&
         status.transferred_bytes != requests[i].length) {
       const auto observed = status.transferred_bytes;
-      status = poll();
+      status = detail::wait_for_segment(i, deadline, poll);
       VLOG(1) << "[LMCache][TransferBytes] segment=" << i
               << ", observed=" << observed
               << ", final=" << status.transferred_bytes

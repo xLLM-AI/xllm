@@ -16,6 +16,9 @@ limitations under the License.
 #include "core/kv_cache/transfer/kv_cache_store.h"
 
 #include <Mooncake/mooncake-store/include/types.h>
+#pragma push_macro("BLOCK_SIZE")
+#include <Mooncake/mooncake-transfer-engine/include/transfer_engine.h>
+#pragma pop_macro("BLOCK_SIZE")
 #include <folly/executors/ManualExecutor.h>
 #include <gtest/gtest.h>
 
@@ -201,6 +204,35 @@ KVCacheStoreInitConfig make_store_config(
   config.dp_local_rank = tp_rank;
   config.kv_replica_rank = tp_rank;
   return config;
+}
+
+TEST(LMCacheStoreTest, UnconfirmedDmaStopsTheWorker) {
+  using State = mooncake::TransferStatusEnum;
+  using Clock = std::chrono::steady_clock;
+  for (const auto state : {State::WAITING, State::PENDING, State::TIMEOUT}) {
+    const auto deadline = state == State::TIMEOUT ? Clock::time_point::max()
+                                                  : Clock::time_point::min();
+    // A second poll would incorrectly accept a late success.
+    bool first = true;
+    const auto poll = [&] {
+      return mooncake::TransferStatus{
+          std::exchange(first, false) ? state : State::COMPLETED, 0};
+    };
+    EXPECT_DEATH(lmcache_client::detail::wait_for_segment(
+                     /*index=*/1, deadline, poll),
+                 "LMCache TE .*segment 1");
+  }
+}
+
+TEST(LMCacheStoreTest, ConfirmedDmaFailureReturnsToTheCaller) {
+  using State = mooncake::TransferStatusEnum;
+  bool first = true;
+  const auto status = lmcache_client::detail::wait_for_segment(
+      /*index=*/0, std::chrono::steady_clock::time_point::max(), [&] {
+        return mooncake::TransferStatus{
+            std::exchange(first, false) ? State::WAITING : State::FAILED, 0};
+      });
+  EXPECT_EQ(status.s, State::FAILED);
 }
 
 TEST(LMCacheStoreTest, NativeKeySkipsHostPagesAndPreservesDraftDependency) {
