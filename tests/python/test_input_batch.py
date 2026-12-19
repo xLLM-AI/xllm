@@ -29,7 +29,6 @@ def test_bind_graph_inputs_only_changes_graph_owned_fields() -> None:
     batch = InputBatch.from_runtime(
         torch.arange(6, dtype=torch.int32),
         torch.arange(6, dtype=torch.int32),
-        [0, 0],
         (0, 4, 6),
     )
     is_padding = torch.tensor([False, False, False, False, False, False, True, True])
@@ -57,7 +56,7 @@ def test_graph_binding_keeps_inactive_context_and_refreshes_padding() -> None:
         q_cu_seq_lens=torch.tensor([0, 4, 8], dtype=torch.int32),
         q_cu_seq_lens_host_values=[0, 4, 8],
     )
-    batch = InputBatch.from_runtime(entry.static_input_ids, entry.static_positions, [0, 0], (0, 4, 6))
+    batch = InputBatch.from_runtime(entry.static_input_ids, entry.static_positions, (0, 4, 6))
     AclGraphRunner._bind_graph_input_batch(runner, entry, batch)
     padding = entry.is_padding
     assert padding.tolist() == [False] * 6 + [True] * 2
@@ -66,7 +65,6 @@ def test_graph_binding_keeps_inactive_context_and_refreshes_padding() -> None:
     dummy = InputBatch.from_runtime(
         torch.zeros(1, dtype=torch.int32),
         torch.zeros(1, dtype=torch.int32),
-        [],
         (0,),
     )
     AclGraphRunner._bind_graph_input_batch(runner, entry, dummy)

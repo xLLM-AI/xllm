@@ -31,7 +31,6 @@ class InputBatch:
     positions: torch.Tensor
     num_tokens: int
     query_start_loc: tuple[int, ...]
-    is_prefilling: tuple[bool, ...]
     is_padding: torch.Tensor | None
 
     @property
@@ -43,7 +42,6 @@ class InputBatch:
         cls,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
-        is_prefilling: Sequence[int],
         q_cu_seq_lens: Sequence[int],
     ) -> InputBatch:
         if input_ids.dim() != 1:
@@ -52,14 +50,11 @@ class InputBatch:
         if positions.dim() not in (1, 2) or positions.shape[-1] != num_tokens:
             raise ValueError("positions do not match input_ids")
 
-        prefill_flags = tuple(map(bool, is_prefilling))
-        num_reqs = len(prefill_flags)
-        q_cu_seq_lens = tuple(q_cu_seq_lens[: num_reqs + 1])
-        if len(q_cu_seq_lens) != num_reqs + 1 or q_cu_seq_lens[0] != 0:
-            raise ValueError("q_cu_seq_lens must delimit every request and start at zero")
+        if not q_cu_seq_lens or q_cu_seq_lens[0] != 0:
+            raise ValueError("q_cu_seq_lens must start at zero")
         if q_cu_seq_lens[-1] > num_tokens:
             raise ValueError("request layout exceeds input token count")
-        return cls(input_ids, positions, num_tokens, q_cu_seq_lens, prefill_flags, is_padding=None)
+        return cls(input_ids, positions, num_tokens, tuple(q_cu_seq_lens), is_padding=None)
 
     def bind_graph_inputs(
         self,

@@ -96,16 +96,12 @@ class BaseRunner(ABC):
         hidden, aux_hidden = output[:2]
         hidden = _trim(hidden)
         if aux_hidden is not None:
-            aux_hidden = aux_hidden[:batch_size]
-            if detach:
-                aux_hidden = aux_hidden.clone()
+            aux_hidden = _trim(aux_hidden)
         if len(output) == 2:
             return hidden, aux_hidden
         topk = output[2]
         if topk is not None:
-            topk = topk[:batch_size]
-            if detach:
-                topk = topk.clone()
+            topk = _trim(topk)
         return hidden, aux_hidden, topk
 
     @abstractmethod
@@ -118,5 +114,5 @@ class BaseRunner(ABC):
         layer_synchronizer: LayerSynchronizer | None = None,
         eplb: EplbRuntimeState | None = None,
         input_batch: InputBatch | None = None,
-    ) -> ModelExecutionOutput:
+    ) -> ModelExecutionOutput | None:
         pass

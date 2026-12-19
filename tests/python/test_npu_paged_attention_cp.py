@@ -34,22 +34,6 @@ from xllm.python.model_executor.runners.acl_graph import (  # noqa: E402
 )
 
 
-def test_decode_prepare_does_not_require_cp_metadata_fields() -> None:
-    backend = object.__new__(NpuPagedAttentionBackend)
-    backend._is_mla = True
-    backend._kv_owner_representatives = torch.tensor([0])
-    backend._materialized_block_table = torch.tensor([[0]], dtype=torch.int32)
-    backend._sfa_page_layout = _build_stable_sfa_page_layout(
-        torch.tensor([[0]], dtype=torch.int32),
-    )
-
-    backend._prepare_kv_shard_materialization(SimpleNamespace(is_prefill=False, is_chunked_prefill=False))
-
-    assert backend._kv_owner_representatives is None
-    assert backend._materialized_block_table is None
-    assert backend._sfa_page_layout is None
-
-
 def test_mla_index_context_accepts_decode_graph_static_metadata() -> None:
     backend = object.__new__(NpuPagedAttentionBackend)
     slot_mapping = torch.arange(2, dtype=torch.int64)
@@ -120,8 +104,6 @@ def test_proper_divisor_materialization_selects_one_replica_per_owner() -> None:
     backend.device = torch.device("cpu")
     backend._block_table_i32 = torch.tensor([[3, 7, -1]], dtype=torch.int32)
     metadata = SimpleNamespace(
-        is_prefill=True,
-        is_chunked_prefill=False,
         has_kv_shard=True,
         kv_split_size=2,
         kv_split_rank=0,
@@ -165,8 +147,6 @@ def test_kv1_materialization_keeps_persistent_cache_view() -> None:
     backend.device = torch.device("cpu")
     backend._block_table_i32 = torch.tensor([[3, 1, -1]], dtype=torch.int32)
     metadata = SimpleNamespace(
-        is_prefill=True,
-        is_chunked_prefill=False,
         has_kv_shard=True,
         kv_split_size=1,
         kv_split_rank=0,
@@ -282,8 +262,6 @@ def test_materialization_rejects_incomplete_owner_distribution() -> None:
     backend.device = torch.device("cpu")
     backend._block_table_i32 = torch.tensor([[0]], dtype=torch.int32)
     metadata = SimpleNamespace(
-        is_prefill=True,
-        is_chunked_prefill=False,
         has_kv_shard=True,
         kv_split_size=2,
         kv_split_rank=0,
@@ -440,13 +418,17 @@ def test_mla_cp_uses_one_paged_sequence_per_zigzag_segment_and_reuses_lengths(
         torch.testing.assert_close(output[2], torch.zeros(1, 2))
 
 
-@pytest.mark.parametrize("width", [1, 3, 8])
 @pytest.mark.parametrize("prepared", [False, True], ids=["eager", "graph"])
-def test_mla_uses_each_steps_query_layout_without_prefill_flags(width: int, prepared: bool) -> None:
-    backend = NpuPagedAttentionBackend(2, 1, 8, 0.125, 0, True, torch.device("cpu"), torch.float32)
+def test_mla_refreshes_query_layout(prepared: bool) -> None:
+    backend = NpuPagedAttentionBackend(
+        Attention(2, 1, 8, sliding_window=0, layer_id=0, scale=0.125),
+        is_mla=True,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
     cache = torch.zeros(4, 128, 1, 8)
     backend.bind_kv_caches([LayerCache(cache, cache)])
-    for query_width in (width, 1, width):
+    for query_width in (3, 1, 8):
         metadata = StaticGraphAttentionMetadata(
             slot_mapping=torch.full((2 * query_width,), -1, dtype=torch.int32),
             q_cu_seq_lens=torch.tensor([0, query_width, 2 * query_width], dtype=torch.int32),
@@ -459,34 +441,33 @@ def test_mla_uses_each_steps_query_layout_without_prefill_flags(width: int, prep
             metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
         backend.prepare(metadata, graph_mode=prepared)
         assert backend._mla_actual_seq_q.tolist() == [query_width, 2 * query_width]
-        assert backend._mla_actual_seq_q_host == [query_width, 2 * query_width]
+        assert backend._attention._mla_query == [query_width, 2 * query_width]
         assert backend._mla_max_seqlen_q == query_width
-    if prepared:
-        metadata.is_chunked_prefill = True
-        metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
-        with pytest.raises(ValueError, match="requires decode"):
-            backend.prepare(metadata, graph_mode=True)
 
 
 @pytest.mark.parametrize("separate_rope", [False, True])
 def test_mla_request_attention_checks_kernel_capability(separate_rope: bool) -> None:
-    backend = NpuPagedAttentionBackend(2, 1, 8, 0.125, 0, True, torch.device("cpu"), torch.float32)
-    backend._mla_actual_seq_q_host = [3, 6]
-    backend._mla_actual_seq_kv = torch.tensor([4, 7], dtype=torch.int32)
+    backend = NpuPagedAttentionBackend(
+        Attention(2, 1, 8, sliding_window=0, layer_id=0, scale=0.125),
+        is_mla=True,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    backend._attention.prepare_mla([3, 6], [4, 7], graph_mode=False)
+    lengths = torch.tensor([4, 7], dtype=torch.int32)
     query = torch.zeros(6, 2, 8)
     query_rope = torch.zeros(6, 2, 4)
     cache = torch.zeros(4, 8, 1, 8)
     rope_cache = torch.zeros(4, 8, 1, 4)
     block_table = torch.tensor([[1], [2]], dtype=torch.int32)
-    layer = Attention(num_heads=2, num_kv_heads=1, head_dim=8, scale=0.125, sliding_window=0, layer_id=0)
-    with patch.object(backend, "_fia_with_rope", return_value=(query, None)) as kernel:
+    with patch.object(backend._attention, "_rope", return_value=(query, None)) as kernel:
         if not separate_rope:
-            backend._fia_with_rope = None
+            backend._attention._rope = None
             with pytest.raises(RuntimeError, match="separate RoPE support"):
-                backend._mla_block_fia_v2(query, query_rope, cache, rope_cache, block_table, layer)
+                backend._attention.mla_block(query, query_rope, cache, rope_cache, block_table, lengths)
             kernel.assert_not_called()
             return
-        assert backend._mla_block_fia_v2(query, query_rope, cache, rope_cache, block_table, layer) is query
+        assert backend._attention.mla_block(query, query_rope, cache, rope_cache, block_table, lengths) is query
     mask = kernel.call_args.kwargs["atten_mask"]
     assert mask.shape == (2, 1, 3, 8)
     assert not mask[0, :, :, :4].any()

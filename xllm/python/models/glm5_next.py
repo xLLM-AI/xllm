@@ -48,7 +48,7 @@ except ImportError:
     torch_npu = None  # type: ignore[assignment]
 
 from xllm.python import distributed, kernels
-from xllm.python.attention.backend import MlaIndexContext, execution_q_cu_seq_lens
+from xllm.python.attention.backend import MlaIndexContext
 from xllm.python.attention.mla_index_context import (
     KPoolMlaIndexContext,
     KPoolMlaIndexContextBuilder,
@@ -994,7 +994,9 @@ class Glm5NextIndexer(nn.Module):
         q_lens = cache.get(_KPOOL_LAYOUT_CACHE_KEY)
         if q_lens is None:
             metadata = forward_context.metadata
-            q_cu_seq_lens_host_values = execution_q_cu_seq_lens(metadata)
+            q_cu_seq_lens_host_values = metadata.q_cu_seq_lens_host_values
+            if len(q_cu_seq_lens_host_values) == 1 and num_tokens == 1:
+                q_cu_seq_lens_host_values = (0, 1)
             if len(q_cu_seq_lens_host_values) != num_seqs + 1 or q_cu_seq_lens_host_values[-1] != num_tokens:
                 raise RuntimeError("KPool requires host query offsets for every request and token")
             q_lens = [end - start for start, end in pairwise(q_cu_seq_lens_host_values)]
@@ -1670,25 +1672,21 @@ def _eplv2_token_layout(
     counts = getattr(metadata, "dp_execution_token_counts", None)
     rows = hidden.numel() // hidden.shape[-1]
     cp_context = getattr(context, "cp_context", None)
-    is_pcp_prefill = metadata is not None and (
-        getattr(metadata, "is_prefill", False) or getattr(metadata, "is_chunked_prefill", False)
-    )
-    is_dummy_pcp_rank = (
-        cp_context is None
-        and is_pcp_prefill
-        and cfg.cp_size > 1
-        and cfg.dp_size > 1
-        and len(metadata.q_cu_seq_lens_host_values) == 1
-    )
+    use_pcp = cp_context is not None
+    if not use_pcp and cfg.cp_size > 1 and cfg.dp_size > 1 and metadata is not None:
+        use_pcp = (
+            len(metadata.q_cu_seq_lens_host_values) == 1
+            and metadata.raw_dp_execution_token_counts != metadata.dp_sequence_counts
+        )
     # InputBatch counts describe global (pre-PCP) rows while zigzag padding can
     # make one local shard twice that size, so every DP rank must dispatch with
     # one EP capacity.
     dispatch_rows = None
-    if cfg.dp_size > 1 and (cp_context is not None or is_dummy_pcp_rank):
+    if cfg.dp_size > 1 and use_pcp:
         if counts is None or len(counts) != cfg.dp_size or any(count <= 0 for count in counts):
             raise ValueError("DP/PCP EPLv2 requires positive global execution counts")
         dispatch_rows = (2 * max(counts) + cfg.tp_size - 1) // cfg.tp_size
-    if cp_context is not None or is_dummy_pcp_rank:
+    if use_pcp:
         if cp_context is not None and (
             getattr(cp_context, "cp_size", None),
             getattr(cp_context, "cp_rank", None),
@@ -1701,10 +1699,6 @@ def _eplv2_token_layout(
             else torch.zeros(rows, dtype=torch.bool, device=hidden.device)
         )
     else:
-        if is_pcp_prefill and cfg.cp_size > 1:
-            # A real prefill without a PCP shard would dispatch global rows that
-            # no other PCP rank agrees on.
-            raise ValueError("GLM EPLv2 PCP prefill requires a matching PCP shard")
         layout = TokenParallelLayout.from_dp(rows, cfg.tp_size, cfg.tp_rank, cfg.dp_size, cfg.dp_rank, counts)
         execution_metadata = get_execution_context(Glm5NextEplv2Metadata) if context is not None else None
         if not isinstance(execution_metadata, Glm5NextEplv2Metadata):

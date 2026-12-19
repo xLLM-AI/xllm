@@ -19,10 +19,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+import torch.distributed as dist
 from xllm_kernel.ops.attention.fia import get_fused_attention
 
-from xllm.python.attention.backend import AttentionMetadata, LayerCache
+from xllm.python.attention.backend import AttentionMetadata, LayerCache, normalize_attention_lse
 from xllm.python.attention.dense_dcp_metadata import DenseDcpMetadata
+from xllm.python.kernels_npu.triton.dcp_packed_a2a import (
+    fused_dcp_lse_combine,
+    pack_dcp_output_lse,
+    packed_send_shape,
+)
 from xllm.python.model_executor.forward_context import (
     get_execution_buffer,
     get_execution_context,
@@ -139,3 +145,44 @@ class DenseDcpFia:
             out=[buffers.output, buffers.lse],
         )
         return buffers.output, buffers.lse
+
+
+def merge_dcp_context(
+    context_output: torch.Tensor,
+    context_lse: torch.Tensor,
+    dcp_metadata: DenseDcpMetadata,
+    group: dist.ProcessGroup,
+    current_output: torch.Tensor | None,
+    current_lse: torch.Tensor | None,
+) -> torch.Tensor:
+    num_tokens, num_heads, head_dim = context_output.shape
+    dcp_size = group.size()
+    lse = normalize_attention_lse(context_lse, context_output)
+    lse.masked_fill_(dcp_metadata.empty_kv_shards[:num_tokens], -torch.inf)
+
+    send_shape = packed_send_shape(context_output, dcp_size)
+    send = get_execution_buffer(
+        ("DCP_PACKED_A2A_SEND", *send_shape, str(context_output.dtype)),
+        lambda: torch.empty(send_shape, dtype=context_output.dtype, device=context_output.device),
+    )
+    recv = get_execution_buffer(
+        ("DCP_PACKED_A2A_RECV", *send_shape, str(context_output.dtype)),
+        lambda: torch.empty(send_shape, dtype=context_output.dtype, device=context_output.device),
+    )
+    merged = get_execution_buffer(
+        ("DCP_MERGE_OUT", num_tokens, num_heads // dcp_size, head_dim, str(context_output.dtype)),
+        lambda: torch.empty(
+            (num_tokens, num_heads // dcp_size, head_dim),
+            dtype=context_output.dtype,
+            device=context_output.device,
+        ),
+    )
+    pack_dcp_output_lse(context_output, lse, dcp_size, scatter_dim=1, send=send)
+    dist.all_to_all_single(recv, send, group=group)
+    return fused_dcp_lse_combine(
+        recv,
+        scatter_dim=1,
+        output=merged,
+        local_output=current_output,
+        local_lse=current_lse,
+    )

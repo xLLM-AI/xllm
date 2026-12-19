@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -154,10 +155,7 @@ def _create_attention_backend(
                 )
 
                 return DenseDcpAttentionBackend(
-                    num_heads=first_attention.num_heads,
-                    num_kv_heads=first_attention.num_kv_heads,
-                    head_dim=first_attention.head_dim,
-                    scale=first_attention.scale,
+                    layer=first_attention,
                     device=device,
                     dtype=dtype,
                     dcp_group=dcp_group,
@@ -166,37 +164,24 @@ def _create_attention_backend(
                 raise NotImplementedError(f"Dense DCP attention is not supported for model type '{model_type}'")
             from xllm.python.attention.sfa_dcp_backend import (
                 SfaDcpAttentionBackend,
-                dcp_layer_options,
             )
 
-            index_topk = dcp_layer_options(first_attention)
             return SfaDcpAttentionBackend(
-                num_heads=first_attention.num_heads,
-                num_kv_heads=first_attention.num_kv_heads,
-                head_dim=first_attention.head_dim,
-                scale=first_attention.scale,
-                sliding_window=first_attention.sliding_window,
+                layer=first_attention,
                 device=device,
                 dtype=dtype,
                 dcp_group=dcp_group,
-                index_topk=index_topk,
-                max_num_reqs=max(int(config.get("max_seqs_per_batch", 1)), 1) * num_decode_tokens_per_req,
+                index_topk=int(getattr(getattr(first_attention, "cfg", None), "index_topk", 2048)),
             )
         from xllm.python.attention.npu_paged_attention import (
             NpuPagedAttentionBackend,
         )
 
         return NpuPagedAttentionBackend(
-            num_heads=first_attention.num_heads,
-            num_kv_heads=first_attention.num_kv_heads,
-            head_dim=first_attention.head_dim,
-            scale=first_attention.scale,
-            sliding_window=first_attention.sliding_window,
+            layer=first_attention,
             is_mla=bool(config.get("enable_mla", False)),
             device=device,
             dtype=dtype,
-            causal=first_attention.causal,
-            prepare_indexed_gqa=getattr(first_attention, "prepare_indexed_gqa", None),
         )
     if current_platform.is_cuda():
         cache_dtype = config.get("kv_cache_dtype", "auto")
@@ -399,15 +384,14 @@ class ModelExecutor:
         positions: torch.Tensor,
         slots: torch.Tensor,
         layer_synchronizer: LayerSynchronizer | None,
-        is_decode: bool,
     ) -> bool:
-        if is_decode and layer_synchronizer is None:
+        if layer_synchronizer is None:
             runner = self.decode_graph_runner
             if runner is not None and not isinstance(runner, DecodeCudaGraphRunner) and runner.captures_kv_writes:
                 if runner.replay_context_kv(target_hidden, positions, slots):
                     return True
         eager_writer = self.execution_model.write_context_kv
-        if is_decode:
+        if slots.device.type == "npu" and slots.dtype == torch.int32:
             eager_writer = getattr(self.execution_model, "write_decode_context_kv", eager_writer)
         write_context_kv = cast("Callable[..., torch.Tensor | None]", eager_writer)
         return write_context_kv(target_hidden, positions, slots, self._layer_caches, layer_synchronizer) is not None
@@ -442,31 +426,27 @@ class ModelExecutor:
         expert_load_data: torch.Tensor | None = None,
         eplb_decode_token_mask: torch.Tensor | None = None,
         is_graph_warmup: bool = False,
-        is_prefilling: Sequence[int] | None = None,
         *,
         kv_load_synchronizer: KVLoadSynchronizer | None = None,
         kv_load_layers_per_event: int = 1,
         deepstack_input_embeds: tuple[torch.Tensor, ...] | None = None,
     ) -> ModelExecutionOutput:
-        input_batch = None
-        if self.requires_input_batch_metadata:
-            if is_prefilling is None:
-                raise RuntimeError("execution metadata builders require upstream prefill flags")
-            input_batch = InputBatch.from_runtime(
-                input_ids, positions, is_prefilling, metadata.q_cu_seq_lens_host_values
-            )
         if not self._layer_caches:
             raise RuntimeError("KV caches are not bound")
-        if self.layerwise_split_size > 1 and (metadata.is_prefill or metadata.is_chunked_prefill):
-            raise NotImplementedError("Python GLM5.2 layerwise split is decode-only")
-
+        if self.layerwise_split_size > 1 and any(
+            end - start > 1 for start, end in pairwise(metadata.q_cu_seq_lens_host_values)
+        ):
+            raise NotImplementedError("Python GLM5.2 layerwise split requires one query per request")
+        if kv_load_synchronizer is not None and not self.supports_layerwise_kv_load:
+            raise ValueError("Layerwise Host KV load requires a supported eager model")
+        input_batch = None
+        if self.requires_input_batch_metadata:
+            input_batch = InputBatch.from_runtime(input_ids, positions, metadata.q_cu_seq_lens_host_values)
         eplb = None
         if expert_load_data is not None:
             eplb = EplbRuntimeState(expert_load_data, eplb_decode_token_mask, is_graph_warmup)
         visual_inputs = {} if deepstack_input_embeds is None else {"deepstack_input_embeds": deepstack_input_embeds}
         if kv_load_synchronizer is not None:
-            if not self.supports_layerwise_kv_load or not (metadata.is_prefill or metadata.is_chunked_prefill):
-                raise ValueError("Layerwise Host KV load requires a supported eager prefill model")
             layers = cast("nn.ModuleList", self.execution_model.layers)
             kv_load = KVLoadContext(kv_load_synchronizer, kv_load_layers_per_event, len(layers))
             return self.eager_runner.execute(
@@ -526,17 +506,10 @@ class ModelExecutor:
                         )
                         self._serving_acl_graph_logged = True
                     return output
-            elif mtp_topk_indices is None and graph_runner.can_execute(input_ids, metadata, input_embedding):
-                # CUDA can_execute only admits previously captured buckets. ACL
-                # captures lazily with scheduler metadata and MTP inputs.
-                return graph_runner.execute(
-                    input_ids,
-                    positions,
-                    metadata,
-                    input_embedding,
-                    eplb=eplb,
-                    input_batch=input_batch,
-                )
+            elif mtp_topk_indices is None:
+                cuda_output = graph_runner.execute(input_ids, positions, metadata, input_embedding)
+                if cuda_output is not None:
+                    return cuda_output
         if (
             mtp_topk_indices is None
             and self.inductor_runner is not None

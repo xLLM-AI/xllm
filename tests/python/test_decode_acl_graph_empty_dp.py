@@ -40,10 +40,7 @@ def _dsa_metadata(tables: tuple = (), *, dummy: bool = True) -> SimpleNamespace:
         linear_state_indices=None,
         multi_block_tables=tables,
         new_cache_slots_host_values=[] if dummy else [301],
-        is_prefill=False,
-        is_chunked_prefill=False,
         dp_execution_token_counts=(1, 1),
-        dp_is_decode=(1, 1),
         dp_global_kv_max_seq_lens=(1, 1),
     )
 
@@ -123,7 +120,9 @@ def test_busy_dsa_rank_fills_graph_without_flat_scheduler_slots() -> None:
     metadata = _dsa_metadata((manager_table,) * 3, dummy=False)
     metadata.new_cache_slots_host_values = []
     metadata.q_cu_seq_lens_host_values = [0, 4]
+    runner.num_speculative_tokens = 3
     metadata.dp_execution_token_counts = (4, 4)
+    metadata.dp_sequence_counts = (1, 1)
 
     preparation = runner.prepare_execution(input_ids, metadata)
     assert preparation is not None

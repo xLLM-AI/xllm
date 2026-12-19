@@ -33,7 +33,6 @@ class DenseDcpMetadata:
     local_kv_lengths: list[int]
     empty_kv_shards: torch.Tensor
     block_table: torch.Tensor | None
-    is_prefill: bool
     merge_current_chunk: bool
     has_context: bool
     has_local_context: bool

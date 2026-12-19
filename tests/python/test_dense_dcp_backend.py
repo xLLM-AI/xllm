@@ -19,11 +19,14 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
+from itertools import accumulate
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+
+from xllm.python.layers.attention import Attention
 
 pytest.importorskip("torch_npu", reason="Dense DCP backend tests import the NPU attention backend")
 
@@ -41,26 +44,15 @@ from xllm.python.model_executor.forward_context import (
 from xllm.python.model_executor.input_batch import InputBatch
 
 
-class _FakeDcpGroup:
-    def __init__(self, rank: int = 1) -> None:
-        self._rank = rank
-
-    def size(self) -> int:
-        return 2
-
-    def rank(self) -> int:
-        return self._rank
-
-
-def _backend(rank: int = 1) -> DenseDcpAttentionBackend:
+def _backend() -> DenseDcpAttentionBackend:
+    group = MagicMock(spec=torch.distributed.ProcessGroup)
+    group.rank.return_value = 1
+    group.size.return_value = 2
     backend = DenseDcpAttentionBackend(
-        num_heads=2,
-        num_kv_heads=1,
-        head_dim=8,
-        scale=0.25,
+        Attention(2, 1, 8, sliding_window=0, layer_id=0, scale=0.25),
         device=torch.device("cpu"),
         dtype=torch.float16,
-        dcp_group=_FakeDcpGroup(rank),
+        dcp_group=group,
     )
     backend.bind_kv_caches(
         [
@@ -76,33 +68,18 @@ def _backend(rank: int = 1) -> DenseDcpAttentionBackend:
 def _metadata(
     kv_lengths: list[int],
     *,
-    slot_mapping: torch.Tensor | None = None,
-    local_slot_mapping: torch.Tensor | None = None,
+    local_slot_mapping: torch.Tensor,
     query_lengths: list[int] | None = None,
-    is_prefill: bool = False,
-    is_chunked_prefill: bool = False,
-    is_mixed: bool = False,
 ) -> SimpleNamespace:
     num_reqs = len(kv_lengths)
-    if slot_mapping is None:
-        num_tokens = sum(query_lengths) if query_lengths is not None else num_reqs
-        slot_mapping = torch.arange(num_tokens, dtype=torch.int32)
-    q_cu_seq_lens = [0, *torch.tensor(query_lengths or [1] * num_reqs).cumsum(0).tolist()]
     return SimpleNamespace(
-        slot_mapping=slot_mapping,
         local_slot_mapping=local_slot_mapping,
         kv_split_size=2,
         kv_split_rank=1,
-        has_kv_shard=local_slot_mapping is not None,
+        has_kv_shard=True,
         block_table=torch.zeros((num_reqs, 2), dtype=torch.int32),
-        kv_seq_lens=torch.tensor(kv_lengths, dtype=torch.int32),
-        kv_seq_lens_host=torch.tensor(kv_lengths, dtype=torch.int32),
         kv_seq_lens_host_values=kv_lengths,
-        q_cu_seq_lens=torch.tensor(q_cu_seq_lens, dtype=torch.int32),
-        q_cu_seq_lens_host_values=q_cu_seq_lens,
-        is_prefill=is_prefill,
-        is_chunked_prefill=is_chunked_prefill,
-        is_mixed=is_mixed,
+        q_cu_seq_lens_host_values=list(accumulate(query_lengths or [1] * num_reqs, initial=0)),
     )
 
 
@@ -111,52 +88,40 @@ def _context(
     metadata: SimpleNamespace,
     execution_state: AclGraphExecutionState | None = None,
 ) -> ForwardContext:
-    builder = DenseDcpMetadataBuilder(2, backend._dcp_group.rank())
+    builder = DenseDcpMetadataBuilder(metadata.kv_split_size, metadata.kv_split_rank)
     builder.bind_layer_caches(backend._kv_caches)
-    num_tokens = metadata.slot_mapping.numel()
-    query_lengths = metadata.q_cu_seq_lens.diff().tolist()
-    batch = InputBatch.from_runtime(
-        torch.zeros(num_tokens, dtype=torch.int32),
-        torch.zeros(num_tokens, dtype=torch.int32),
-        [metadata.is_prefill or metadata.is_chunked_prefill] * len(query_lengths),
-        [0, *torch.tensor(query_lengths).cumsum(0).tolist()],
-    )
-    layer_shared_cache = {}
-    if metadata.local_slot_mapping is not None:
-        if execution_state is None:
-            dcp_metadata = builder.build(batch, metadata)
-        else:
-            dcp_metadata = builder.allocate_persistent(batch, metadata)
-            builder.update_persistent(dcp_metadata, batch, metadata)
-        layer_shared_cache[DenseDcpMetadata] = dcp_metadata
+    offsets = metadata.q_cu_seq_lens_host_values
+    tokens = torch.zeros(offsets[-1], dtype=torch.int32)
+    batch = InputBatch.from_runtime(tokens, tokens, offsets)
+    if execution_state is None:
+        dcp_metadata = builder.build(batch, metadata)
+    else:
+        dcp_metadata = builder.allocate_persistent(batch, metadata)
+        builder.update_persistent(dcp_metadata, batch, metadata)
     return ForwardContext(
         attention_backend=backend,
         device=torch.device("cpu"),
         metadata=metadata,
         layer_caches=backend._kv_caches,
         execution_state=execution_state,
-        layer_shared_cache=layer_shared_cache,
+        layer_shared_cache={DenseDcpMetadata: dcp_metadata},
     )
-
-
-def _query_gather(query: torch.Tensor) -> AllGatherContext:
-    return AllGatherContext(gathered=query, handle=None, restore_perm=None)
 
 
 @contextmanager
 def _mock_dcp_exchange(result: torch.Tensor | None = None) -> Iterator[tuple[MagicMock, MagicMock, MagicMock]]:
-    pack = patch("xllm.python.attention.dense_dcp_backend.pack_dcp_output_lse")
+    pack = patch("xllm.python.attention.dense_dcp_execution.pack_dcp_output_lse")
     combine = patch(
-        "xllm.python.attention.dense_dcp_backend.fused_dcp_lse_combine",
+        "xllm.python.attention.dense_dcp_execution.fused_dcp_lse_combine",
         side_effect=lambda *args, **kwargs: kwargs["output"] if result is None else kwargs["output"].copy_(result),
     )
-    exchange = patch("xllm.python.attention.dense_dcp_backend.dist.all_to_all_single")
+    exchange = patch("xllm.python.attention.dense_dcp_execution.dist.all_to_all_single")
     with pack as pack_mock, combine as combine_mock, exchange as exchange_mock:
         yield pack_mock, combine_mock, exchange_mock
 
 
 def test_builder_computes_rank_local_kv_lengths_without_localizing_slots() -> None:
-    backend = _backend(rank=1)
+    backend = _backend()
     local_slots = torch.tensor([-1, -1, 0, 3, -1], dtype=torch.int32)
     metadata = _metadata(
         [1, 4, 5, 8, 9],
@@ -171,23 +136,8 @@ def test_builder_computes_rank_local_kv_lengths_without_localizing_slots() -> No
     localize_slots.assert_not_called()
 
 
-def test_eager_prepare_does_not_require_forward_context() -> None:
-    backend = _backend(rank=1)
-    metadata = _metadata(
-        [5],
-        local_slot_mapping=torch.tensor([0], dtype=torch.int32),
-    )
-
-    backend.prepare(metadata)
-
-    dcp_metadata = _context(backend, metadata).layer_shared_cache[DenseDcpMetadata]
-    assert dcp_metadata.local_kv_lengths == [1]
-    assert dcp_metadata.empty_kv_shards.tolist() == [[False]]
-
-
-@pytest.mark.parametrize("graph_metadata", [False, True])
-def test_execute_gathers_query_heads_and_writes_only_local_slots(graph_metadata: bool) -> None:
-    backend = _backend(rank=1)
+def test_execute_gathers_query_heads_and_writes_only_local_slots() -> None:
+    backend = _backend()
     local_slots = torch.tensor([-1, 0], dtype=torch.int32)
     metadata = _metadata([1, 5], local_slot_mapping=local_slots)
     query = torch.arange(2 * 2 * 8, dtype=torch.float16).view(2, -1)
@@ -197,29 +147,18 @@ def test_execute_gathers_query_heads_and_writes_only_local_slots(graph_metadata:
     context_output = torch.ones(2, 4, 8, dtype=torch.float16)
     context_lse = torch.zeros(2, 4, 1, dtype=torch.float32)
     merged = torch.arange(2 * 2 * 8, dtype=torch.float16).view(2, 2, 8) + 1
-    gather_context = _query_gather(gathered_query)
+    gather_context = AllGatherContext(gathered_query, None, None)
     layer = SimpleNamespace(
         layer_id=0,
         causal=True,
         attention_window=None,
     )
     context = _context(backend, metadata)
-    # The backend must use the builder's execution metadata, not this legacy field.
-    if graph_metadata:
-        metadata.local_slot_mapping = None
-        metadata.has_kv_shard = False
-        metadata.kv_split_size = 1
-        metadata.kv_split_rank = 0
-    else:
-        metadata.local_slot_mapping = torch.full_like(local_slots, 99)
+    metadata.local_slot_mapping = torch.full_like(local_slots, 99)
 
     with (
         forward_context(context),
         patch("xllm.python.attention.dense_dcp_backend.start_all_gather", return_value=gather_context),
-        patch(
-            "xllm.python.attention.dense_dcp_backend.finish_all_gather",
-            return_value=gathered_query,
-        ),
         patch(
             "xllm.python.attention.dense_dcp_backend.reshape_paged_cache",
             create=True,
@@ -256,13 +195,12 @@ def test_execute_requires_builder_metadata_before_collectives() -> None:
 
 
 def test_chunked_prefill_merges_current_chunk_with_sharded_prefix() -> None:
-    backend = _backend(rank=1)
+    backend = _backend()
     local_slots = torch.tensor([-1, -1, 0, 1, 2], dtype=torch.int32)
     metadata = _metadata(
         [2, 8],
         local_slot_mapping=local_slots,
         query_lengths=[2, 3],
-        is_chunked_prefill=True,
     )
     query = torch.arange(5 * 2 * 8, dtype=torch.float16).view(5, -1)
     key = torch.ones(5, 8, dtype=torch.float16)
@@ -273,7 +211,7 @@ def test_chunked_prefill_merges_current_chunk_with_sharded_prefix() -> None:
     context_output = torch.ones_like(gathered_query)
     context_lse = torch.zeros(5, 4, 1, dtype=torch.float32)
     merged = torch.zeros(5, 2, 8, dtype=torch.float16)
-    gather_context = _query_gather(gathered_query)
+    gather_context = AllGatherContext(gathered_query, None, None)
     layer = SimpleNamespace(
         layer_id=0,
         causal=True,
@@ -284,10 +222,6 @@ def test_chunked_prefill_merges_current_chunk_with_sharded_prefix() -> None:
     with (
         forward_context(context),
         patch("xllm.python.attention.dense_dcp_backend.start_all_gather", return_value=gather_context),
-        patch(
-            "xllm.python.attention.dense_dcp_backend.finish_all_gather",
-            return_value=gathered_query,
-        ),
         patch(
             "xllm.python.attention.dense_dcp_backend.reshape_paged_cache",
             create=True,
@@ -308,7 +242,6 @@ def test_chunked_prefill_merges_current_chunk_with_sharded_prefix() -> None:
         output = backend.execute(query, key, value, layer)
 
     dcp_metadata = context.layer_shared_cache[DenseDcpMetadata]
-    assert isinstance(dcp_metadata, DenseDcpMetadata)
     assert dcp_metadata.q_cu_seq_lens == [0, 2, 5]
     assert dcp_metadata.local_kv_lengths == [0, 1]
     assert dcp_metadata.empty_kv_shards.flatten().tolist() == [True, True, False, False, False]
@@ -320,12 +253,11 @@ def test_chunked_prefill_merges_current_chunk_with_sharded_prefix() -> None:
 
 
 def test_chunked_prefill_rejects_query_longer_than_kv_history() -> None:
-    backend = _backend(rank=1)
+    backend = _backend()
     metadata = _metadata(
         [1],
         local_slot_mapping=torch.tensor([-1, -1], dtype=torch.int32),
         query_lengths=[2],
-        is_chunked_prefill=True,
     )
 
     with pytest.raises(RuntimeError, match="query length exceeds"):
@@ -333,28 +265,24 @@ def test_chunked_prefill_rejects_query_longer_than_kv_history() -> None:
 
 
 def test_mixed_batch_uses_chunked_prefill_metadata_contract() -> None:
-    backend = _backend(rank=1)
+    backend = _backend()
     metadata = _metadata(
         [6, 9],
         local_slot_mapping=torch.tensor([-1, -1, 0], dtype=torch.int32),
         query_lengths=[1, 2],
-        is_chunked_prefill=True,
-        is_mixed=True,
     )
 
     dcp_metadata = _context(backend, metadata).layer_shared_cache[DenseDcpMetadata]
-    assert isinstance(dcp_metadata, DenseDcpMetadata)
     assert dcp_metadata.q_cu_seq_lens == [0, 1, 3]
     assert dcp_metadata.local_kv_lengths == [1, 3]
 
 
 def test_chunked_prefill_participates_when_prefix_is_remote_only() -> None:
-    backend = _backend(rank=1)
+    backend = _backend()
     metadata = _metadata(
         [6],
         local_slot_mapping=torch.tensor([-1, -1], dtype=torch.int32),
         query_lengths=[2],
-        is_chunked_prefill=True,
     )
     query = torch.zeros(2, 2 * 8, dtype=torch.float16)
     key = torch.zeros(2, 1, 8, dtype=torch.float16)
@@ -363,7 +291,7 @@ def test_chunked_prefill_participates_when_prefix_is_remote_only() -> None:
     current_output = torch.arange(2 * 4 * 8, dtype=torch.float16).view(2, 4, 8)
     current_lse = torch.arange(2 * 4, dtype=torch.float32).view(2, 4, 1)
     merged = torch.zeros(2, 2, 8, dtype=torch.float16)
-    gather_context = _query_gather(gathered_query)
+    gather_context = AllGatherContext(gathered_query, None, None)
     layer = SimpleNamespace(
         layer_id=0,
         causal=True,
@@ -375,10 +303,6 @@ def test_chunked_prefill_participates_when_prefix_is_remote_only() -> None:
     with (
         forward_context(context),
         patch("xllm.python.attention.dense_dcp_backend.start_all_gather", return_value=gather_context),
-        patch(
-            "xllm.python.attention.dense_dcp_backend.finish_all_gather",
-            return_value=gathered_query,
-        ),
         patch("xllm.python.attention.dense_dcp_backend.reshape_paged_cache", create=True),
         patch.object(backend, "_fused_attention", return_value=(current_output, current_lse)) as current_attention,
         patch.object(backend._fia, "run") as context_attention,
@@ -398,7 +322,7 @@ def test_chunked_prefill_participates_when_prefix_is_remote_only() -> None:
 
 
 def test_decode_marks_empty_local_kv_shards_with_negative_infinity() -> None:
-    backend = _backend(rank=1)
+    backend = _backend()
     metadata = _metadata([1, 5], local_slot_mapping=torch.tensor([-1, 0], dtype=torch.int32))
     query = torch.zeros(2, 2 * 8, dtype=torch.float16)
     key = torch.zeros(2, 1, 8, dtype=torch.float16)
@@ -407,7 +331,7 @@ def test_decode_marks_empty_local_kv_shards_with_negative_infinity() -> None:
     partial_output = torch.ones(2, 4, 8, dtype=torch.float16)
     partial_lse = torch.zeros(2, 4, 1, dtype=torch.float32)
     merged = torch.arange(2 * 2 * 8, dtype=torch.float16).view(2, 2, 8)
-    gather_context = _query_gather(gathered_query)
+    gather_context = AllGatherContext(gathered_query, None, None)
     layer = SimpleNamespace(
         layer_id=0,
         causal=True,
@@ -418,10 +342,6 @@ def test_decode_marks_empty_local_kv_shards_with_negative_infinity() -> None:
     with (
         forward_context(context),
         patch("xllm.python.attention.dense_dcp_backend.start_all_gather", return_value=gather_context),
-        patch(
-            "xllm.python.attention.dense_dcp_backend.finish_all_gather",
-            return_value=gathered_query,
-        ),
         patch("xllm.python.attention.dense_dcp_backend.reshape_paged_cache", create=True),
         patch.object(
             backend._fia,
@@ -441,7 +361,7 @@ def test_decode_marks_empty_local_kv_shards_with_negative_infinity() -> None:
 
 
 def test_prepare_graph_buffers_use_gathered_query_head_shape() -> None:
-    backend = _backend(rank=1)
+    backend = _backend()
     metadata = _metadata(
         [5, 9],
         local_slot_mapping=torch.tensor([0, 1], dtype=torch.int32),
@@ -473,7 +393,6 @@ def test_graph_prepare_reuses_buffers_and_queries_workspace_only_once() -> None:
         fia.workspace.return_value = torch.empty(16)
         backend.prepare(metadata, graph_mode=True)
         first = backend._fia._buffers
-        metadata.kv_seq_lens_host = torch.tensor([8, 13])
         with patch("torch.empty", wraps=torch.empty) as allocate:
             backend.prepare(metadata, graph_mode=True)
         allocate.assert_not_called()
@@ -556,9 +475,7 @@ def test_graph_tasks_keep_entry_resources_and_layer_operands_after_switching_buc
 @pytest.mark.parametrize("with_table", [False, True])
 def test_pure_prefill_uses_current_kv_even_if_upstream_supplies_a_block_table(with_table: bool) -> None:
     backend = _backend()
-    metadata = _metadata(
-        [6], query_lengths=[6], is_prefill=True, local_slot_mapping=torch.tensor([-1, -1, -1, -1, 0, 1])
-    )
+    metadata = _metadata([6], query_lengths=[6], local_slot_mapping=torch.tensor([-1, -1, -1, -1, 0, 1]))
     if not with_table:
         metadata.block_table = None
     query = torch.ones(6, 16)
@@ -636,17 +553,13 @@ def test_merge_scratch_is_shared_within_an_entry_but_not_between_entries() -> No
     key = torch.zeros(1, 1, 8, dtype=torch.float16)
     value = torch.zeros_like(key)
     gathered_query = torch.empty(1, 4, 8, dtype=torch.float16)
-    gather_context = _query_gather(gathered_query)
+    gather_context = AllGatherContext(gathered_query, None, None)
     layer = SimpleNamespace(layer_id=0, causal=True, attention_window=None)
 
     def run(context: ForwardContext) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         with (
             forward_context(context),
             patch("xllm.python.attention.dense_dcp_backend.start_all_gather", return_value=gather_context),
-            patch(
-                "xllm.python.attention.dense_dcp_backend.finish_all_gather",
-                return_value=gathered_query,
-            ),
             patch("xllm.python.attention.dense_dcp_backend.reshape_paged_cache", create=True),
             _mock_dcp_exchange() as (pack, _, exchange),
         ):
@@ -657,7 +570,6 @@ def test_merge_scratch_is_shared_within_an_entry_but_not_between_entries() -> No
     second_output, second_send, second_recv = run(context_a)
     other_output, other_send, other_recv = run(context_b)
 
-    assert first_output.shape == (1, 16)
     assert first_output.data_ptr() == second_output.data_ptr()
     assert first_send.data_ptr() == second_send.data_ptr()
     assert first_recv.data_ptr() == second_recv.data_ptr()

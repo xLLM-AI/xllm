@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 from itertools import pairwise
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 from xllm_kernel.ops.attention.kda import causal_conv1d, causal_conv1d_update_v2, chunk_kda_fwd, recurrent_kda
@@ -30,6 +30,7 @@ from xllm.python.model_executor.forward_context import (
 
 if TYPE_CHECKING:
     from xllm.python.attention.backend import AttentionMetadata, LayerCache
+    from xllm.python.kernels_npu.attention import PreparedMlaAttention
     from xllm.python.layers.kda import KdaForgetGate
 
 
@@ -38,7 +39,7 @@ class KdaLinearAttentionMixin:
 
     _kda_validated_query_shape: tuple[int, int] | None = None
 
-    _metadata: AttentionMetadata | None
+    _metadata: AttentionMetadata | PreparedMlaAttention | None
     _kv_caches: list[LayerCache]
     _kda_checkpoint_stride: int | None
     _kda_query_start_locs: dict[tuple[int, int, torch.device], torch.Tensor]
@@ -97,7 +98,7 @@ class KdaLinearAttentionMixin:
         verify uses framework checkpoints with a materialized safe-gate from
         ``KdaForgetGate.gate_from_raw``.
         """
-        metadata = self._metadata
+        metadata = cast("AttentionMetadata | None", self._metadata)
         assert metadata is not None, "execute_linear called before prepare()"
         layer_cache = self._kv_caches[layer_id]
         conv_cache = layer_cache.conv

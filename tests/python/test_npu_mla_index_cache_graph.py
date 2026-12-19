@@ -29,6 +29,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from xllm.python.layers.attention import Attention
+
 pytest.importorskip("torch_npu", reason="MLA index-cache graph tests require torch_npu")
 
 from xllm.python import kernels
@@ -101,7 +103,12 @@ def test_mla_index_cache_update_replays_dynamic_valid_rows(
             index=cache,
             indexer_scale=scale_cache,
         )
-        backend = NpuPagedAttentionBackend(1, 1, 128, 1.0, 0, True, npu_device, torch.bfloat16)
+        backend = NpuPagedAttentionBackend(
+            Attention(1, 1, 128, sliding_window=0, layer_id=0, scale=1.0),
+            is_mla=True,
+            device=npu_device,
+            dtype=torch.bfloat16,
+        )
         backend.bind_kv_caches([layer_cache])
         metadata = SimpleNamespace(
             slot_mapping=slots,

@@ -34,7 +34,7 @@ from xllm_kernel.ops.attention.dsv41.metadata import compressed_lengths, prepare
 
 from scripts.logger import logger
 from xllm.python import kernels
-from xllm.python.attention.backend import LayerCache, execution_q_cu_seq_lens, uniform_q_len
+from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.csa_attention import (
     DsaAttentionBackend,
     _CompressedAttentionCacheMapping,
@@ -616,9 +616,10 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         del device_kv_lengths
         tables = (metadata.block_table,) if self.private_swa_window else tuple(metadata.multi_block_tables)
         # Committed verification is flattened to one query per physical table row.
-        width = uniform_q_len(execution_q_cu_seq_lens(metadata)) if self.private_swa_window else 1
-        if width is None or width <= 0:
-            raise ValueError("private SWA pages require a uniform positive query width")
+        width = 1
+        if self.private_swa_window:
+            offsets = metadata.q_cu_seq_lens_host_values
+            width = offsets[1] - offsets[0]
         if len(tables) != len(self.group_infos) or any(
             table.dtype != torch.int32
             or table.device != self.device
@@ -722,7 +723,9 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             return self._build_prepared_graph_metadata(metadata, prepared)
         dsa = super()._build_dsa_metadata_for_forward(metadata)
         raw_counts = getattr(metadata, "raw_dp_execution_token_counts", ())
-        if len(metadata.q_cu_seq_lens_host_values) == 1 or (raw_counts and raw_counts[self.dp_rank] == 0):
+        if getattr(metadata, "num_actual_requests", len(metadata.q_cu_seq_lens_host_values) - 1) == 0 or (
+            raw_counts and raw_counts[self.dp_rank] == 0
+        ):
             # V4's synthetic tiling context is not initialized history for tensor attention.
             dsa.seq_lens.zero_()
             dsa.seq_lens_kv_host = [0] * len(dsa.seq_lens_kv_host)

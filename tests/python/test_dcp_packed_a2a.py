@@ -147,7 +147,7 @@ def test_fused_combine_matches_softmax_merge(dtype: torch.dtype, scatter_dim: in
     lses = [torch.randn(num_tokens, num_heads, dtype=torch.float32, device=device) * 8.0 for _ in range(dcp_size)]
     packed = [pack_dcp_output_lse(out, lse, dcp_size, scatter_dim) for out, lse in zip(outputs, lses)]
     recv = _simulate_all_to_all(packed, my_rank)
-    merged = fused_dcp_lse_combine(recv, head_dim, scatter_dim)
+    merged = fused_dcp_lse_combine(recv, scatter_dim)
     torch.npu.synchronize()
     shard_out, shard_lse = _shard_for_rank(outputs, lses, dcp_size, scatter_dim, my_rank)
     expected = _reference_merge(shard_out, shard_lse)
@@ -178,7 +178,7 @@ def test_fused_combine_skips_invalid_lse() -> None:
     lses[2][1, 1] = float("-inf")
     packed = [pack_dcp_output_lse(out, lse, dcp_size, scatter_dim) for out, lse in zip(outputs, lses)]
     recv = _simulate_all_to_all(packed, my_rank=0)
-    merged = fused_dcp_lse_combine(recv, head_dim, scatter_dim)
+    merged = fused_dcp_lse_combine(recv, scatter_dim)
     torch.npu.synchronize()
     shard_out, shard_lse = _shard_for_rank(outputs, lses, dcp_size, scatter_dim, my_rank=0)
     expected = _reference_merge(shard_out, shard_lse)
@@ -217,7 +217,6 @@ def test_fused_combine_includes_local_attention_contribution() -> None:
 
     merged = fused_dcp_lse_combine(
         recv,
-        head_dim,
         scatter_dim=1,
         local_output=local_output,
         local_lse=local_lse,

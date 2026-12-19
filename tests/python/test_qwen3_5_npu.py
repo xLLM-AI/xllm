@@ -147,7 +147,6 @@ def _input_batch(
         positions=torch.zeros(token_capacity, dtype=torch.long, device=device),
         num_tokens=total,
         query_start_loc=tuple(accumulate(scheduled, initial=0)),
-        is_prefilling=(True,) * len(scheduled),
         is_padding=(torch.arange(token_capacity, device=device) >= total) if token_capacity != total else None,
     )
 
@@ -1841,20 +1840,19 @@ def test_npu_moe_uses_parallel_collectives(
 
 
 @pytest.mark.parametrize(
-    ("dp_rank", "token_counts", "dp_is_decode", "is_graph"),
+    ("dp_rank", "token_counts", "is_graph"),
     (
-        pytest.param(0, (4, 4), (1, 1), True, id="graph-equal"),
-        pytest.param(1, (3, 4), (1, 1), False, id="uneven-rank1"),
-        pytest.param(0, (2, 3), (0, 1), False, id="mixed-prefill"),
-        pytest.param(1, (3, 0), (1, 1), False, id="empty-rank1"),
-        pytest.param(0, (0, 5), (1, 1), False, id="empty-rank0"),
+        pytest.param(0, (4, 4), True, id="graph-equal"),
+        pytest.param(1, (3, 4), False, id="uneven-rank1"),
+        pytest.param(0, (2, 3), False, id="mixed-prefill"),
+        pytest.param(1, (3, 0), False, id="empty-rank1"),
+        pytest.param(0, (0, 5), False, id="empty-rank0"),
     ),
 )
 def test_npu_moe_gathers_and_slices_execution_counts(
     monkeypatch: pytest.MonkeyPatch,
     dp_rank: int,
     token_counts: tuple[int, int],
-    dp_is_decode: tuple[int, int],
     is_graph: bool,
 ) -> None:
     cfg = _config(tp_size=1, dp_size=2, dp_rank=dp_rank, moe_tp_size=2)
@@ -1879,9 +1877,6 @@ def test_npu_moe_gathers_and_slices_execution_counts(
     monkeypatch.setattr(collectives, "all_gather_variable", variable)
     metadata = SimpleNamespace(
         dp_execution_token_counts=counts,
-        dp_is_decode=dp_is_decode,
-        is_prefill=dp_is_decode[dp_rank] == 0,
-        is_chunked_prefill=False,
     )
     context = ForwardContext(
         None,

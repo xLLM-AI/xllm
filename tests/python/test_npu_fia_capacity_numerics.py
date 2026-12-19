@@ -24,6 +24,8 @@ from typing import cast
 import pytest
 import torch
 
+from xllm.python.layers.attention import Attention
+
 pytest.importorskip("torch_npu", reason="requires the real NPU backend")
 
 pytestmark = pytest.mark.skipif(
@@ -77,8 +79,9 @@ def _assert_fia_capacity_graphs(
     prefill: bool = False,
 ) -> None:
     from xllm.python.attention.backend import LayerCache
-    from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend, _PreparedPagedAttention
-    from xllm.python.model_executor.forward_context import get_forward_context
+    from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
+    from xllm.python.kernels_npu import attention
+    from xllm.python.model_executor.forward_context import borrow_acl_graph_tensor, get_forward_context
     from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
 
     device = torch.device("npu:0")
@@ -105,27 +108,21 @@ def _assert_fia_capacity_graphs(
     graph_rows = 4 if padded else rows
     query = torch.zeros(graph_rows, heads, dimension, device=device, dtype=torch.bfloat16)
     backend = NpuPagedAttentionBackend(
-        heads, 1, dimension, dimension**-0.5, 0, False, device, torch.bfloat16, causal=not prefill
+        Attention(heads, 1, dimension, sliding_window=0, layer_id=0, causal=not prefill),
+        is_mla=False,
+        device=device,
+        dtype=torch.bfloat16,
     )
     cache = LayerCache(key=key, value=value)
     backend.bind_kv_caches([cache])
-    captured_owners: list[tuple[weakref.ReferenceType[torch.Tensor], ...]] = []
-    bounded_attention = backend._bounded_paged_graph_attention
+    activations: list[weakref.ReferenceType[torch.Tensor]] = []
+    masks: list[weakref.ReferenceType[torch.Tensor]] = []
 
-    def observe_captured_owners(
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        mask: torch.Tensor,
-        prepared: _PreparedPagedAttention,
-        block_size: int,
-    ) -> torch.Tensor:
-        output = bounded_attention(query, key, value, mask, prepared, block_size)
-        if get_forward_context().acl_graph is not None:
-            captured_owners.append(tuple(weakref.ref(tensor) for tensor in (query, mask, output)))
-        return output
+    def observe(tensor: torch.Tensor) -> torch.Tensor:
+        (masks if tensor.dtype == torch.bool else activations).append(weakref.ref(tensor))
+        return borrow_acl_graph_tensor(tensor)
 
-    monkeypatch.setattr(backend, "_bounded_paged_graph_attention", observe_captured_owners)
+    monkeypatch.setattr(attention, "borrow_acl_graph_tensor", observe)
 
     class AttentionProbe(torch.nn.Module):
         def forward(self, tokens: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
@@ -150,8 +147,6 @@ def _assert_fia_capacity_graphs(
         paged_kv_indices=table.reshape(-1).clone(),
         paged_kv_last_page_len=torch.full((rows,), 127, device=device, dtype=torch.int32),
         linear_state_indices=None,
-        is_prefill=False,
-        is_chunked_prefill=False,
         has_kv_shard=False,
     )
     metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
@@ -178,10 +173,11 @@ def _assert_fia_capacity_graphs(
     # Replay below must remain correct after the captured owning tensors die.
     # Draft prefill creates a mask in each graph; only the last forward's
     # backend cache may still own one. Decode masks have a separate serial pool.
-    assert len(captured_owners) == len(entries)
-    assert all(query_ref() is None and output_ref() is None for query_ref, _, output_ref in captured_owners)
+    assert len(activations) == 2 * len(entries)
+    assert len(masks) == len(entries)
+    assert all(ref() is None for ref in activations)
     if prefill:
-        assert all(mask_ref() is None for _, mask_ref, _ in captured_owners[:-1])
+        assert all(ref() is None for ref in masks[:-1])
     expected_state = {graph_rows}
     for capacity, entry in by_capacity.items():
         assert set(entry.execution_state.paged_attention) == expected_state

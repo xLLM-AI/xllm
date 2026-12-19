@@ -250,7 +250,7 @@ class DsaAttentionBackend(AttentionBackend):
         self,
         metadata: AttentionMetadata,
     ) -> DsaMetadata:
-        q_cu_seq_lens = getattr(metadata, "graph_q_cu_seq_lens_host_values", None) or metadata.q_cu_seq_lens_host_values
+        q_cu_seq_lens = metadata.q_cu_seq_lens_host_values
         multi_block_tables = metadata.multi_block_tables
         if len(self.group_infos) == 1:
             # SWA-only layers never consume compressed tables.
@@ -269,7 +269,7 @@ class DsaAttentionBackend(AttentionBackend):
             positions = torch.empty(0, dtype=torch.int64)
         enable_graph = bool(getattr(metadata, "dsa_graph_mode", False))
         graph_capacity_cols = int(getattr(metadata, "dsa_graph_block_table_cols", 0))
-        if len(metadata.q_cu_seq_lens_host_values) == 1:
+        if getattr(metadata, "num_actual_requests", len(q_cu_seq_lens) - 1) == 0:
             if kv_seq_lens_host is not None and kv_seq_lens_host.numel():
                 max_seq_len = max(max_seq_len, *kv_seq_lens)
             row_count = max(len(kv_seq_lens), len(q_cu_seq_lens) - 1, 1)

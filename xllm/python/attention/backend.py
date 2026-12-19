@@ -17,7 +17,6 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields
-from itertools import pairwise
 from math import gcd, lcm
 from typing import TYPE_CHECKING, Protocol, TypeGuard
 
@@ -30,19 +29,15 @@ if TYPE_CHECKING:
     from xllm.python.model_executor.forward_context import AclGraphExecutionState
 
 
-def normalize_attention_lse(
-    softmax_lse: torch.Tensor,
-    num_tokens: int,
-    num_heads: int,
-) -> torch.Tensor:
-    lse = softmax_lse
-    if lse.ndim >= 3 and lse.shape[-1] == 1:
-        lse = lse.squeeze(-1)
-    if lse.ndim >= 3 and lse.shape[0] == 1:
-        lse = lse.squeeze(0)
-    if tuple(lse.shape) != (num_tokens, num_heads):
-        raise RuntimeError(f"softmax_lse must be [T, H]=[{num_tokens}, {num_heads}], got {tuple(softmax_lse.shape)}")
-    return lse
+def normalize_attention_lse(lse: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+    shape = output.shape[:2]
+    if lse.shape == shape:
+        return lse
+    if lse.shape == (*shape, 1):
+        return lse.squeeze(-1)
+    if lse.shape == (1, *shape) or lse.shape == (1, *shape, 1):
+        return lse.view(shape)
+    raise RuntimeError(f"softmax_lse must match output tokens and heads {tuple(shape)}, got {tuple(lse.shape)}")
 
 
 def has_rope_dim(tensor: torch.Tensor | None) -> TypeGuard[torch.Tensor]:
@@ -711,27 +706,6 @@ def normalize_layer_caches(caches: Sequence[LayerCacheInput]) -> list[LayerCache
     return normalized
 
 
-def max_query_len(q_cu_seq_lens: Sequence[int]) -> int:
-    return max((end - start for start, end in pairwise(q_cu_seq_lens)), default=0)
-
-
-def uniform_q_len(q_cu_seq_lens: Sequence[int]) -> int:
-    if len(q_cu_seq_lens) == 1:
-        return 0
-    width = q_cu_seq_lens[1]
-    return width if width > 0 and all(offset == i * width for i, offset in enumerate(q_cu_seq_lens)) else 0
-
-
-def execution_q_cu_seq_lens(metadata: ExecutionMetadataSource) -> Sequence[int]:
-    graph_offsets = getattr(metadata, "graph_q_cu_seq_lens_host_values", None)
-    if graph_offsets is not None:
-        return graph_offsets
-    offsets = metadata.q_cu_seq_lens_host_values
-    if len(offsets) == 1 and metadata.q_cu_seq_lens.numel() == 2:
-        return (0, 1)
-    return offsets
-
-
 class ExecutionMetadataSource(Protocol):
     slot_mapping: torch.Tensor
     q_cu_seq_lens: torch.Tensor
@@ -742,9 +716,6 @@ class ExecutionMetadataSource(Protocol):
     num_accepted_tokens_host_values: Sequence[int]
     has_initial_state: torch.Tensor | None
     dp_execution_token_counts: Sequence[int]
-    is_prefill: bool
-    is_chunked_prefill: bool
-    is_mixed: bool
 
 
 class AttentionMetadata(ExecutionMetadataSource, Protocol):
@@ -779,7 +750,7 @@ class AttentionMetadata(ExecutionMetadataSource, Protocol):
     raw_dp_execution_token_counts: Sequence[int]
     # Host-planned logical KV lengths, including the query; empty ranks keep zero.
     dp_global_kv_max_seq_lens: Sequence[int]
-    dp_is_decode: Sequence[int]
+    dp_sequence_counts: Sequence[int]
     local_slot_mapping: torch.Tensor | None
     kv_split_size: int
     kv_split_rank: int

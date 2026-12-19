@@ -118,8 +118,8 @@ void register_attention_metadata_views(py::module_& module) {
       .def_property_readonly(
           "dp_global_kv_max_seq_lens",
           &PyAttentionMetadataView::dp_global_kv_max_seq_lens)
-      .def_property_readonly("dp_is_decode",
-                             &PyAttentionMetadataView::dp_is_decode)
+      .def_property_readonly(/*name=*/"dp_sequence_counts",
+                             &PyAttentionMetadataView::dp_sequence_counts)
       .def_property_readonly("max_seq_len",
                              &PyAttentionMetadataView::max_seq_len)
       .def_property("dsa_metadata",
@@ -143,10 +143,6 @@ void register_attention_metadata_views(py::module_& module) {
       .def_property("dsa_graph_mode",
                     &PyAttentionMetadataView::dsa_graph_mode,
                     &PyAttentionMetadataView::set_dsa_graph_mode)
-      .def_property_readonly("is_prefill", &PyAttentionMetadataView::is_prefill)
-      .def_property_readonly("is_chunked_prefill",
-                             &PyAttentionMetadataView::is_chunked_prefill)
-      .def_property_readonly("is_mixed", &PyAttentionMetadataView::is_mixed)
       .def_property_readonly(/*name=*/"is_causal",
                              &PyAttentionMetadataView::is_causal);
 }
@@ -164,9 +160,6 @@ PyAttentionMetadataView::PyAttentionMetadataView(
         [owner = metadata_](void*) mutable { owner.reset(); },
         torch::TensorOptions{torch::kInt32});
   }
-  const auto forward_type = params.meta.batch_forward_type;
-  mixed_ = forward_type.is_mixed();
-  chunked_prefill_ = forward_type.is_chunked_prefill();
   dp_global_kv_max_seq_lens_ = params.parallel.dp_global_kv_max_seq_lens;
   if (!params.multi_block_tables.empty()) {
     new_cache_slots_host_values_ = params.attention.host.new_cache_slots;
@@ -180,8 +173,8 @@ PyAttentionMetadataView::PyAttentionMetadataView(
   linear_state_indices_ = params.embedding.linear_state_indices;
   num_accepted_tokens_ = params.num_accepted_tokens;
   num_accepted_tokens_host_values_ = params.num_accepted_tokens_host;
-  if (!params.embedding.linear_state_read_ids.empty() &&
-      forward_type.no_decode()) {
+  if (metadata_->has_initial_states.defined() &&
+      !params.embedding.linear_state_read_ids.empty()) {
     CHECK(linear_state_indices_.defined());
     CHECK_EQ(params.embedding.linear_state_read_ids.size(),
              params.embedding.linear_state_ids.size());
@@ -208,7 +201,7 @@ PyAttentionMetadataView::PyAttentionMetadataView(
                dp_execution_token_counts_.end(),
                /*old_value=*/0,
                params.meta.num_speculative_tokens + 1);
-  dp_is_decode_ = params.parallel.dp_is_decode;
+  dp_sequence_counts_ = params.parallel.dp_global_sequence_nums;
   if (params.enable_graph && raw_dp_execution_token_counts_.empty()) {
     // Prepared ordinary decode has one token per actual sequence, before
     // padding.
@@ -341,8 +334,9 @@ const std::vector<int32_t>& PyAttentionMetadataView::dp_global_kv_max_seq_lens()
   return dp_global_kv_max_seq_lens_;
 }
 
-const std::vector<int32_t>& PyAttentionMetadataView::dp_is_decode() const {
-  return dp_is_decode_;
+const std::vector<int32_t>& PyAttentionMetadataView::dp_sequence_counts()
+    const {
+  return dp_sequence_counts_;
 }
 
 py::list PyAttentionMetadataView::multi_block_tables() const {
@@ -438,16 +432,6 @@ bool PyAttentionMetadataView::dsa_graph_mode() const { return dsa_graph_mode_; }
 void PyAttentionMetadataView::set_dsa_graph_mode(bool value) {
   dsa_graph_mode_ = value;
 }
-
-bool PyAttentionMetadataView::is_prefill() const {
-  return metadata_->is_prefill();
-}
-
-bool PyAttentionMetadataView::is_chunked_prefill() const {
-  return chunked_prefill_ || mixed_;
-}
-
-bool PyAttentionMetadataView::is_mixed() const { return mixed_; }
 
 py::object PyAttentionMetadataView::num_accepted_tokens() const {
   return optional_tensor(num_accepted_tokens_);

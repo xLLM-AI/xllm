@@ -23,6 +23,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from xllm.python.layers.attention import Attention
+
 pytest.importorskip("torch_npu", reason="SFA DCP backend tests import the NPU attention backend")
 
 from xllm.python.attention import npu_paged_attention
@@ -56,16 +58,11 @@ def _cpu_context(execution_state: AclGraphExecutionState) -> ForwardContext:
 
 def _make_backend() -> SfaDcpAttentionBackend:
     return SfaDcpAttentionBackend(
-        num_heads=8,
-        num_kv_heads=1,
-        head_dim=256,
-        scale=0.1,
-        sliding_window=0,
+        Attention(8, 1, 256, sliding_window=0, layer_id=0, scale=0.1),
         device=torch.device("cpu"),
         dtype=torch.bfloat16,
         dcp_group=_FakeDcpGroup(),
         index_topk=2048,
-        max_num_reqs=8,
     )
 
 
@@ -96,17 +93,7 @@ def _prepared_metadata() -> SimpleNamespace:
         q_cu_seq_lens=torch.arange(5, dtype=torch.int32),
         q_cu_seq_lens_host_values=[0, 1, 2, 3, 4],
         has_kv_shard=False,
-        is_prefill=False,
-        is_chunked_prefill=False,
     )
-
-
-def test_dcp_derived_buffers_are_not_direct_metadata_consumers(prepared_backend: SfaDcpAttentionBackend) -> None:
-    metadata = _prepared_metadata()
-    with forward_context(_cpu_context(AclGraphExecutionState({}))):
-        prepared_backend.prepare(metadata, graph_mode=True)
-    assert prepared_backend._local_slot_mapping.data_ptr() != metadata.slot_mapping.data_ptr()
-    assert prepared_backend._sfa_metadata.dcp_context.seq_lens.data_ptr() != metadata.kv_seq_lens.data_ptr()
 
 
 def test_prepare_metadata_preserves_active_dcp_forward(
@@ -117,8 +104,7 @@ def test_prepare_metadata_preserves_active_dcp_forward(
     active.prepared_attention_state = backend.prepare_metadata(active)
     backend.prepare(active)
     active_context = backend._sfa_metadata
-    active_slots = backend._local_slot_mapping
-    builder_lengths = backend._builder.dcp_local_seq_lens_buf.clone()
+    active_slots = backend._mla_preprocess_slots
     candidate = _prepared_metadata()
 
     with monkeypatch.context() as patch:
@@ -130,8 +116,7 @@ def test_prepare_metadata_preserves_active_dcp_forward(
 
     assert backend._metadata is active.prepared_attention_state
     assert backend._sfa_metadata is active_context
-    assert backend._local_slot_mapping is active_slots
-    assert torch.equal(backend._builder.dcp_local_seq_lens_buf, builder_lengths)
+    assert backend._mla_preprocess_slots is active_slots
     assert prepared.slot_mapping is candidate.slot_mapping
     assert prepared.block_table is candidate.block_table
     assert prepared.actual_seq_kv is candidate.kv_seq_lens
@@ -143,7 +128,7 @@ def test_prepare_metadata_preserves_active_dcp_forward(
 
 @pytest.mark.parametrize("graph_mode", [False, True])
 def test_prepared_dcp_uses_live_device_lengths_and_slots(
-    prepared_backend: SfaDcpAttentionBackend, monkeypatch: pytest.MonkeyPatch, graph_mode: bool
+    prepared_backend: SfaDcpAttentionBackend, graph_mode: bool
 ) -> None:
     backend = prepared_backend
     metadata = _prepared_metadata()
@@ -151,11 +136,10 @@ def test_prepared_dcp_uses_live_device_lengths_and_slots(
     # remains safe as Launch updates the Device lengths after acceptance.
     metadata.kv_seq_lens_host_values = [641] * 4
     metadata.prepared_attention_state = backend.prepare_metadata(metadata, device_kv_lengths=True)
-    monkeypatch.setattr(backend._builder, "build", MagicMock(side_effect=AssertionError("shared builder used")))
     execution_state = AclGraphExecutionState({})
     with forward_context(_cpu_context(execution_state)):
         backend.prepare(metadata, graph_mode=graph_mode)
-        first_context = backend._sfa_metadata.dcp_context
+        first_context = backend._sfa_metadata
         assert first_context.seq_lens.tolist() == [128, 128, 128, 129]
         assert first_context.slot_mapping.tolist() == [127, -1, -1, 128]
         assert backend._mla_max_seqlen_k == (1024 if graph_mode else 641)
@@ -164,7 +148,7 @@ def test_prepared_dcp_uses_live_device_lengths_and_slots(
         metadata.kv_seq_lens.copy_(torch.tensor([512, 513, 640, 641], dtype=torch.int32))
         metadata.slot_mapping.copy_(torch.tensor([511, 512, 639, 640], dtype=torch.int32))
         backend.prepare(metadata, graph_mode=graph_mode)
-        next_context = backend._sfa_metadata.dcp_context
+        next_context = backend._sfa_metadata
 
     assert metadata.kv_seq_lens_host_values == [641] * 4
     assert next_context.seq_lens.tolist() == [128, 129, 256, 256]
@@ -182,7 +166,7 @@ def test_ordinary_dcp_graph_replay_updates_static_metadata(prepared_backend: Sfa
     state = AclGraphExecutionState({})
     with forward_context(_cpu_context(state)):
         backend.prepare(metadata, graph_mode=True)
-        captured = backend._sfa_metadata.dcp_context
+        captured = backend._sfa_metadata
         indexer_table = backend._expanded_indexer_block_table
         metadata.kv_seq_lens.copy_(torch.tensor([512, 513, 640, 641], dtype=torch.int32))
         metadata.kv_seq_lens_host_values[:] = [512, 513, 640, 641]
@@ -190,7 +174,7 @@ def test_ordinary_dcp_graph_replay_updates_static_metadata(prepared_backend: Sfa
         metadata.block_table.fill_(3)
         backend.prepare_graph_replay(metadata)
 
-    replay = backend._sfa_metadata.dcp_context
+    replay = backend._sfa_metadata
     assert replay.seq_lens.data_ptr() == captured.seq_lens.data_ptr()
     assert replay.slot_mapping.data_ptr() == captured.slot_mapping.data_ptr()
     assert backend._expanded_indexer_block_table is indexer_table
@@ -215,13 +199,14 @@ def test_dcp_graph_replay_reuses_isolated_entry_buffers(
 
     with forward_context(_cpu_context(first_state)):
         backend.prepare(first, graph_mode=True)
-        first_context = backend._sfa_metadata.dcp_context
+        first_context = backend._sfa_metadata
         first_indexer = backend._expanded_indexer_block_table
     with forward_context(_cpu_context(second_state)):
         backend.prepare(second, graph_mode=True)
-        second_context = backend._sfa_metadata.dcp_context
+        second_context = backend._sfa_metadata
         second_indexer = backend._expanded_indexer_block_table
 
+    assert first_context is not None and second_context is not None
     assert first_context.seq_lens.tolist() == [128, 128, 128, 129]
     assert second_context.seq_lens.tolist() == [256] * 4
     assert first_context.seq_lens.data_ptr() != second_context.seq_lens.data_ptr()
@@ -233,7 +218,7 @@ def test_dcp_graph_replay_reuses_isolated_entry_buffers(
     first.block_table.fill_(3)
     with forward_context(_cpu_context(first_state)):
         backend.prepare(first, graph_mode=True)
-        assert backend._sfa_metadata.dcp_context.seq_lens is first_context.seq_lens
+        assert backend._sfa_metadata is not None and backend._sfa_metadata.seq_lens is first_context.seq_lens
         assert backend._expanded_indexer_block_table is first_indexer
 
     assert first_context.seq_lens.tolist() == [129] * 4
@@ -262,8 +247,8 @@ def test_dcp_graph_replay_reuses_isolated_entry_buffers(
                 backend.prepare_graph_replay(metadata)
                 assert backend._metadata is metadata.prepared_attention_state
                 assert backend._metadata.kv_lengths == metadata.kv_seq_lens_host_values
-                assert backend._local_slot_mapping is context.slot_mapping
-                assert backend._sfa_metadata.dcp_context.seq_lens is context.seq_lens
+                assert backend._mla_preprocess_slots is context.slot_mapping
+                assert backend._sfa_metadata.seq_lens is context.seq_lens
                 assert backend._expanded_indexer_block_table is indexer
                 assert backend._mla_actual_seq_kv is metadata.kv_seq_lens
                 assert backend._mla_max_seqlen_k == 1024
@@ -303,21 +288,20 @@ def test_fused_dcp_preprocess_uses_local_slots_and_indexer_uses_logical_slots(
     assert block_table[0].tolist() == list(range(8))
 
 
-@pytest.mark.parametrize("prefill_field", ["is_prefill", "is_chunked_prefill"])
-def test_prepared_prefill_keeps_compact_kv_gather(prepared_backend: SfaDcpAttentionBackend, prefill_field: str) -> None:
+def test_prepared_cp_keeps_compact_kv_gather(prepared_backend: SfaDcpAttentionBackend) -> None:
     backend = prepared_backend
     metadata = _prepared_metadata()
-    setattr(metadata, prefill_field, True)
     metadata.prepared_attention_state = backend.prepare_metadata(metadata)
-    backend.prepare(metadata)
+    with forward_context(ForwardContext(backend, torch.device("cpu"), metadata, [], cp_context=MagicMock())):
+        backend.prepare(metadata)
+        assert backend.mla_preprocess_context(MagicMock(layer_id=0)) is None
 
-    assert backend._sfa_metadata.num_prefills == 4
-    context = backend._sfa_metadata.dcp_context
-    assert context.seq_lens.tolist() == [128, 128, 128, 129]
+    context = backend._sfa_metadata
+    assert context is not None and context.kv_gather_block_ids is not None
+    torch.testing.assert_close(context.seq_lens, metadata.kv_seq_lens)
     assert context.kv_gather_block_ids.tolist() == [0, 1]
-    assert context.kv_gather_block_table[0, :4].tolist() == [0, 2, 4, 6]
-    assert context.kv_gather_block_table[-1].tolist() == [0, 2, 4, 6, 1, 3, 5, 7]
-    assert backend.mla_preprocess_context(SimpleNamespace(layer_id=0)) is None
+    assert context.block_table[0, :4].tolist() == [0, 2, 4, 6]
+    assert context.block_table[-1].tolist() == [0, 2, 4, 6, 1, 3, 5, 7]
 
 
 @pytest.mark.parametrize("cache_is_preprocessed", [False, True])
@@ -337,7 +321,7 @@ def test_execute_mla_preserves_fused_cache_write(
     key_rope = None if cache_is_preprocessed else torch.empty(4, 1, 64)
     topk = torch.zeros(4, 1, 8, dtype=torch.int32)
     output = torch.empty_like(query)
-    backend._impl._execute_sparse_flash_attention_process.return_value = output
+    backend._impl.execute.return_value = output
     reshape = MagicMock()
     monkeypatch.setattr(npu_paged_attention, "reshape_paged_cache", reshape)
     context = ForwardContext(
@@ -362,8 +346,7 @@ def test_execute_mla_preserves_fused_cache_write(
         reshape.assert_not_called()
     else:
         reshape.assert_called_once()
-        assert reshape.call_args.args[0] is backend._local_slot_mapping
-    backend._impl._record_query_gather_context.assert_called_once()
+        assert reshape.call_args.args[0] is backend._mla_preprocess_slots
 
 
 def test_graph_prepare_keeps_valid_indexer_pages_for_padded_lanes(prepared_backend: SfaDcpAttentionBackend) -> None:
@@ -380,8 +363,6 @@ def test_graph_prepare_keeps_valid_indexer_pages_for_padded_lanes(prepared_backe
         kv_seq_lens_host_values=None,
         q_cu_seq_lens=torch.arange(9, dtype=torch.int32),
         q_cu_seq_lens_host_values=list(range(9)),
-        is_prefill=False,
-        is_chunked_prefill=False,
     )
 
     with forward_context(_cpu_context(AclGraphExecutionState({}))):
@@ -397,7 +378,6 @@ def test_graph_prepare_keeps_valid_indexer_pages_for_padded_lanes(prepared_backe
 @pytest.mark.parametrize("graph_mode", [False, True])
 def test_dcp_verify_uses_request_block_tables(prepared_backend: SfaDcpAttentionBackend, graph_mode: bool) -> None:
     backend = prepared_backend
-    backend._builder = MagicMock()
     block_table = torch.tensor([[10, 11], [20, 21]], dtype=torch.int32)
     lengths = [512, 516]
     metadata = SimpleNamespace(
@@ -407,20 +387,16 @@ def test_dcp_verify_uses_request_block_tables(prepared_backend: SfaDcpAttentionB
         kv_seq_lens_host_values=lengths,
         q_cu_seq_lens=torch.tensor([0, 4, 8], dtype=torch.int32),
         q_cu_seq_lens_host_values=[0, 4, 8],
-        is_prefill=False,
-        is_chunked_prefill=False,
         has_kv_shard=False,
     )
 
     with forward_context(_cpu_context(AclGraphExecutionState({}))):
         backend.prepare(metadata, graph_mode=graph_mode)
 
-    arguments = backend._builder.build.call_args.kwargs
-    assert arguments["num_reqs"] == 2
-    assert arguments["num_input_tokens"] == 8
-    assert arguments["num_prefills"] == 0
-    torch.testing.assert_close(arguments["block_table"], block_table)
-    assert arguments["seq_lens"].tolist() == lengths
+    context = backend._sfa_metadata
+    assert context is not None and context.kv_gather_block_ids is None
+    torch.testing.assert_close(context.block_table, block_table)
+    assert context.seq_lens.tolist() == [128, 132]
 
 
 def test_bind_kv_caches_accepts_missing_nope_rope_cache() -> None:
@@ -442,23 +418,14 @@ def test_bind_kv_caches_accepts_missing_nope_rope_cache() -> None:
     assert backend.is_mla
 
 
-def test_write_mla_paged_cache_nope_reuses_latent_cache() -> None:
+@pytest.mark.parametrize("rope_cache", [None, torch.empty(4, 8, 1, 0)])
+def test_write_mla_paged_cache_nope_reuses_latent_cache(rope_cache: torch.Tensor | None) -> None:
     k_latent = torch.randn(2, 1, 16)
     nope_cache = torch.randn(4, 8, 1, 16)
-    slots = torch.zeros(2, dtype=torch.int32)
-    with patch.object(npu_paged_attention, "reshape_paged_cache") as reshape:
-        write_mla_paged_cache(slots, k_latent, None, nope_cache, None)
-    assert reshape.call_args.args == (slots, k_latent, k_latent, nope_cache, nope_cache)
-
-
-def test_write_mla_paged_cache_nope_ignores_zero_width_rope_cache() -> None:
-    k_latent = torch.randn(2, 1, 16)
-    nope_cache = torch.randn(4, 8, 1, 16)
-    rope_cache = torch.empty(4, 8, 1, 0)
     slots = torch.zeros(2, dtype=torch.int32)
     with patch.object(npu_paged_attention, "reshape_paged_cache") as reshape:
         write_mla_paged_cache(slots, k_latent, None, nope_cache, rope_cache)
-    assert reshape.call_args.args[4] is nope_cache
+    assert reshape.call_args.args == (slots, k_latent, k_latent, nope_cache, nope_cache)
 
 
 def test_write_mla_paged_cache_keeps_glm52_rope() -> None:
@@ -493,8 +460,6 @@ def test_execute_mla_nope_accepts_none_q_pe_and_k_pe() -> None:
         kv_seq_lens_host_values=None,
         q_cu_seq_lens=torch.arange(2, dtype=torch.int32),
         q_cu_seq_lens_host_values=[0, 1],
-        is_prefill=False,
-        is_chunked_prefill=False,
     )
     q_latent = torch.randn(1, 8, 512)
     k_latent = torch.randn(1, 1, 512)
@@ -512,11 +477,9 @@ def test_execute_mla_nope_accepts_none_q_pe_and_k_pe() -> None:
     with (
         forward_context(context),
         patch.object(npu_paged_attention, "reshape_paged_cache") as reshape_paged_cache,
-        patch.object(backend._impl, "_record_dcp_kv_gather_context"),
-        patch.object(backend._impl, "_record_query_gather_context") as record_query,
         patch.object(
             backend._impl,
-            "_execute_sparse_flash_attention_process",
+            "execute",
             return_value=attn_out,
         ) as execute,
     ):
@@ -528,11 +491,9 @@ def test_execute_mla_nope_accepts_none_q_pe_and_k_pe() -> None:
     assert reshape_args[2] is k_latent
     assert reshape_args[3] is nope_cache
     assert reshape_args[4] is nope_cache
-    record_query.assert_called_once()
-    assert record_query.call_args.args[1] is None
     execute.assert_called_once()
     assert execute.call_args.args[1] is None
-    assert execute.call_args.args[2][1] is rope_cache
+    assert execute.call_args.args[2][1] is None
 
 
 def test_gather_index_history_dcp_covers_tokens_in_one_logical_page() -> None:
@@ -569,8 +530,6 @@ def test_gather_index_history_dcp_covers_tokens_in_one_logical_page() -> None:
         kv_seq_lens_host_values=None,
         q_cu_seq_lens=torch.tensor([0, kv_len], dtype=torch.int32),
         q_cu_seq_lens_host_values=[0, kv_len],
-        is_prefill=True,
-        is_chunked_prefill=False,
         has_kv_shard=False,
         kv_split_size=4,
     )
@@ -593,16 +552,11 @@ def test_cp_prefill_writes_global_rows_to_kv2_owners(
     from xllm.python.model_executor.cp_utils import build_cp_context, cp_shard_rows
 
     backend = SfaDcpAttentionBackend(
-        num_heads=2,
-        num_kv_heads=1,
-        head_dim=4,
-        scale=0.5,
-        sliding_window=0,
+        Attention(2, 1, 4, sliding_window=0, layer_id=0, scale=0.5),
         device=torch.device("cpu"),
         dtype=torch.float32,
         dcp_group=SimpleNamespace(size=lambda: 2, rank=lambda: owner),
         index_topk=4,
-        max_num_reqs=8,
     )
     cache = LayerCache(
         key=torch.zeros(8, 4, 1, 4),
@@ -629,11 +583,10 @@ def test_cp_prefill_writes_global_rows_to_kv2_owners(
         kv_seq_lens_host_values=kv_lengths,
         q_cu_seq_lens=torch.tensor(q_cu_seq_lens, dtype=torch.int32),
         q_cu_seq_lens_host_values=q_cu_seq_lens,
-        is_prefill=False,
-        is_chunked_prefill=True,
         has_kv_shard=False,
     )
-    backend.prepare(metadata)
+    with forward_context(ForwardContext(backend, torch.device("cpu"), metadata, [cache], cp_context=cp)):
+        backend.prepare(metadata)
     global_key = torch.arange(sum(query_lengths) * 4, dtype=torch.float32).view(-1, 1, 4)
     global_rope = global_key[..., :2].contiguous()
     local_key = cp_shard_rows(global_key, cp)
@@ -647,10 +600,8 @@ def test_cp_prefill_writes_global_rows_to_kv2_owners(
         forward_context(context),
         patch("xllm.python.attention.sfa_dcp_backend.cp_gather_kv", side_effect=[global_key, global_rope]),
         patch("xllm.python.attention.sfa_dcp_backend.write_mla_paged_cache") as write,
-        patch.object(backend._impl, "_record_dcp_kv_gather_context") as gather,
-        patch.object(
-            backend._impl, "_execute_sparse_flash_attention_process", side_effect=lambda q, *args, **kwargs: q + 10
-        ) as attention,
+        patch.object(backend._impl, "start_kv_gather") as gather,
+        patch.object(backend._impl, "execute", side_effect=lambda q, *args, **kwargs: q + 10) as attention,
     ):
         index_context = backend.mla_index_context(layer)
         assert index_context.slot_mapping is global_slots
@@ -659,7 +610,9 @@ def test_cp_prefill_writes_global_rows_to_kv2_owners(
             index_context.block_table,
             expected_index_pages.index_select(0, cp.segment_seq_indices),
         )
-        assert index_context.materialize_index_cache()[0] is cache.index
+        index_cache, _, index_table = index_context.materialize_index_cache()
+        assert index_cache is cache.index
+        assert index_table is index_context.block_table
         output = backend.execute_mla(query, query_rope, local_key, local_rope, layer, topk)
     slots, keys, ropes, *_ = write.call_args.args
     expected_slots = [s // 8 * 4 + s % 4 if s % 8 // 4 == owner else -1 for s in global_slots.tolist()]

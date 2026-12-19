@@ -20,7 +20,7 @@ import torch
 import torch.nn as nn
 
 from xllm.python import kernels
-from xllm.python.attention.backend import AttentionBackend, AttentionMetadata, execution_q_cu_seq_lens, max_query_len
+from xllm.python.attention.backend import AttentionBackend, AttentionMetadata
 from xllm.python.model_executor.forward_context import (
     EplbRuntimeState,
     ForwardContext,
@@ -29,20 +29,7 @@ from xllm.python.model_executor.forward_context import (
 )
 from xllm.python.model_executor.input_batch import InputBatch
 from xllm.python.model_executor.runners.base import BaseRunner, ModelExecutionOutput
-
-_CAPTURE_WARMUP_STEPS = 2
-
-
-def _decode_bucket(batch_size: int) -> int:
-    if batch_size <= 1:
-        return 1
-    if batch_size <= 2:
-        return 2
-    if batch_size <= 4:
-        return 4
-    if batch_size <= 8:
-        return 8
-    return ((batch_size + 15) // 16) * 16
+from xllm.python.model_executor.runners.graph import CAPTURE_WARMUP_STEPS, decode_bucket, max_decode_tokens
 
 
 @dataclass(slots=True)
@@ -52,17 +39,15 @@ class _StaticAttentionMetadata:
     paged_kv_indices: torch.Tensor
     paged_kv_last_page_len: torch.Tensor
     q_cu_seq_lens: torch.Tensor
-    q_cu_seq_lens_host_values: list[int]
-    kv_cu_seq_lens: torch.Tensor | None = None
-    kv_seq_lens_host: torch.Tensor | None = None
-    paged_kv_indptr_host: torch.Tensor | None = None
-    paged_kv_last_page_len_host: torch.Tensor | None = None
-    is_prefill: bool = False
-    is_chunked_prefill: bool = False
-    linear_state_indices: torch.Tensor | None = None
+    q_cu_seq_lens_host_values: range
+    kv_cu_seq_lens: torch.Tensor
+    kv_seq_lens_host: torch.Tensor | None
+    paged_kv_indptr_host: torch.Tensor
+    paged_kv_last_page_len_host: torch.Tensor
+    linear_state_indices: torch.Tensor
     has_initial_state: torch.Tensor | None = None
     dp_execution_token_counts: tuple[int, ...] = ()
-    dp_is_decode: tuple[int, ...] = ()
+    dp_sequence_counts: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)
@@ -71,8 +56,6 @@ class _DecodeGraphEntry:
     static_positions: torch.Tensor
     static_metadata: _StaticAttentionMetadata
     kv_seq_lens_delta: torch.Tensor
-    host_seq_lens: torch.Tensor
-    host_block_counts: torch.Tensor
     graph: torch.cuda.CUDAGraph = field(init=False)
     static_output: ModelExecutionOutput = field(init=False)
 
@@ -89,79 +72,79 @@ class DecodeCudaGraphRunner(BaseRunner):
         dp_rank: int = 0,
         num_decode_tokens_per_req: int = 1,
     ) -> None:
-        super().__init__(model, attention_backend, device)
-        if dp_size <= 0:
-            raise ValueError("dp_size must be positive")
         if not 0 <= dp_rank < dp_size:
             raise ValueError("dp_rank must be in [0, dp_size)")
+        if not 0 < num_decode_tokens_per_req <= max_model_len:
+            raise ValueError("decode width must be in [1, max_model_len]")
+        super().__init__(model, attention_backend, device)
         self.max_batch = max_batch
         self.max_model_len = max_model_len
         self.dp_size = dp_size
         self.dp_rank = dp_rank
         self.num_decode_tokens_per_req = num_decode_tokens_per_req
         max_local_requests = (max_batch + dp_size - 1) // dp_size
-        max_capture_requests = min(_decode_bucket(max_local_requests), max_batch)
+        max_capture_requests = min(decode_bucket(max_local_requests), max_batch)
         self._capture_request_buckets = tuple(size for size in (1, 2, 4, 8) if size <= max_capture_requests) + tuple(
             range(16, max_capture_requests + 1, 16)
         )
-        self._max_capture_requests = self._capture_request_buckets[-1] if self._capture_request_buckets else 0
         self._graphs: dict[tuple[int, int], _DecodeGraphEntry] = {}
-        self._paged_kv_indices_buffer: torch.Tensor | None = None
         self._stream: torch.cuda.Stream | None = None
-        self._warmed_up = False
-
-    def can_execute(
-        self,
-        input_ids: torch.Tensor,
-        metadata: AttentionMetadata,
-        input_embedding: torch.Tensor | None = None,
-    ) -> bool:
-        return (
-            input_embedding is None
-            and not metadata.is_prefill
-            and not metadata.is_chunked_prefill
-            and self._graph_key(input_ids, metadata) in self._graphs
-        )
 
     @torch.inference_mode()
     def warmup(self) -> None:
-        if self._warmed_up:
+        if self._graphs:
             return
 
         device = self.device
         if self._stream is None:
             self._stream = torch.cuda.Stream(device=device)
         page_size = self.attention_backend.page_size
+        max_blocks = (self.max_model_len + page_size - 1) // page_size
+        indices = torch.zeros(self.max_batch * max_blocks, dtype=torch.int32, device=device)
+        graphs = {}
         for query_width in sorted({1, self.num_decode_tokens_per_req}, reverse=True):
             pages = (query_width + page_size - 1) // page_size
             last_page = (query_width - 1) % page_size + 1
             for num_requests in reversed(self._capture_request_buckets):
                 batch_size = num_requests * query_width
                 q_cu_seq_lens = torch.arange(0, batch_size + 1, query_width, dtype=torch.int32, device=device)
+                offsets = range(0, batch_size + 1, query_width)
+                input_ids = torch.zeros(batch_size, dtype=torch.int32, device=device)
+                positions = torch.zeros_like(input_ids)
                 metadata = _StaticAttentionMetadata(
                     q_cu_seq_lens=q_cu_seq_lens,
-                    q_cu_seq_lens_host_values=list(range(0, batch_size + 1, query_width)),
-                    slot_mapping=torch.zeros(batch_size, dtype=torch.int32, device=device),
+                    q_cu_seq_lens_host_values=offsets,
+                    slot_mapping=torch.zeros_like(input_ids),
                     paged_kv_indptr=torch.arange(num_requests + 1, dtype=torch.int32, device=device) * pages,
-                    paged_kv_indices=torch.zeros(num_requests * pages, dtype=torch.int32, device=device),
+                    paged_kv_indices=indices,
                     paged_kv_last_page_len=torch.full((num_requests,), last_page, dtype=torch.int32, device=device),
-                    kv_seq_lens_host=torch.full((num_requests,), query_width, dtype=torch.int32, device="cpu"),
-                    kv_cu_seq_lens=q_cu_seq_lens,
+                    kv_seq_lens_host=None
+                    if page_size == 1
+                    else torch.full((num_requests,), query_width, dtype=torch.int32, device="cpu"),
+                    kv_cu_seq_lens=q_cu_seq_lens.clone(),
+                    linear_state_indices=torch.zeros(num_requests, dtype=torch.int32, device=device),
+                    dp_execution_token_counts=(batch_size,) * self.dp_size,
+                    dp_sequence_counts=(num_requests,) * self.dp_size if self.dp_size > 1 else (),
+                    paged_kv_indptr_host=torch.arange(num_requests + 1, dtype=torch.int32, device="cpu") * pages,
+                    paged_kv_last_page_len_host=torch.full((num_requests,), last_page, dtype=torch.int32, device="cpu"),
                 )
-                input_ids = torch.zeros(batch_size, dtype=torch.int32, device=device)
-                positions = torch.zeros(batch_size, dtype=torch.int32, device=device)
-                graph_input_batch = InputBatch(
-                    input_ids=input_ids,
-                    positions=positions,
-                    num_tokens=batch_size,
-                    query_start_loc=tuple(range(0, batch_size + 1, query_width)),
-                    is_prefilling=(False,) * num_requests,
-                    is_padding=torch.zeros(batch_size, dtype=torch.bool, device=device),
+                entry = _DecodeGraphEntry(
+                    static_input_ids=input_ids,
+                    static_positions=positions,
+                    static_metadata=metadata,
+                    kv_seq_lens_delta=torch.empty_like(metadata.linear_state_indices),
                 )
-                entry = self._allocate_entry(input_ids, metadata)
+                graph_input_batch = None
+                if self.execution_metadata_builders:
+                    graph_input_batch = InputBatch(
+                        input_ids=input_ids,
+                        positions=positions,
+                        num_tokens=batch_size,
+                        query_start_loc=tuple(offsets),
+                        is_padding=torch.zeros(batch_size, dtype=torch.bool, device=device),
+                    )
                 self._stream.wait_stream(torch.cuda.current_stream(device))
                 with torch.cuda.stream(self._stream):
-                    self._fill_entry(entry, input_ids, positions, metadata)
                     self.attention_backend.prepare(entry.static_metadata, graph_mode=True)
                     with forward_context(
                         ForwardContext(
@@ -172,11 +155,15 @@ class DecodeCudaGraphRunner(BaseRunner):
                             layer_shared_cache=self._build_execution_contexts(entry.static_metadata, graph_input_batch),
                         )
                     ):
-                        self._capture(entry)
-                self._graphs[batch_size, num_requests] = entry
+                        for _ in range(CAPTURE_WARMUP_STEPS):
+                            self.model(input_ids, positions)
+                        entry.graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(entry.graph, stream=self._stream):
+                            entry.static_output = self.model(input_ids, positions)
+                graphs[batch_size, num_requests] = entry
 
         torch.cuda.current_stream().wait_stream(self._stream)
-        self._warmed_up = True
+        self._graphs = graphs
 
     def execute(
         self,
@@ -187,22 +174,69 @@ class DecodeCudaGraphRunner(BaseRunner):
         layer_synchronizer: LayerSynchronizer | None = None,
         eplb: EplbRuntimeState | None = None,
         input_batch: InputBatch | None = None,
-    ) -> ModelExecutionOutput:
-        del input_batch
-        batch_size = input_ids.shape[0]
-        graph_key = self._graph_key(input_ids, metadata)
-        if graph_key is None or graph_key[1] > self._max_capture_requests:
-            raise ValueError("decode batch exceeds CUDA graph capacity")
-        entry = self._graphs.get(graph_key)
+    ) -> ModelExecutionOutput | None:
+        if (
+            self._stream is None
+            or input_embedding is not None
+            or getattr(metadata, "has_initial_state", None) is not None
+        ):
+            return None
+        entry = self._graph_entry(input_ids, metadata)
         if entry is None:
-            raise RuntimeError("decode CUDA graph bucket was not warmed up")
+            return None
+        static_metadata = entry.static_metadata
+        if metadata.kv_cu_seq_lens is None:
+            raise RuntimeError("decode CUDA graph requires device cumulative KV lengths")
+        num_requests = metadata.paged_kv_last_page_len.numel()
+        lengths = metadata.kv_seq_lens_host
+        if lengths is None or lengths.numel() != num_requests:
+            raise RuntimeError("decode CUDA graph requires per-sequence host KV lengths")
 
-        if self._stream is None:
-            self._stream = torch.cuda.Stream(device=input_ids.device)
+        page_size = self.attention_backend.page_size
+        indptr = static_metadata.paged_kv_indptr_host
+        padded = static_metadata.kv_seq_lens_host
+        if padded is None:
+            torch.cumsum(lengths, dim=0, out=indptr[1 : num_requests + 1])
+            if num_requests + 1 < indptr.numel():
+                indptr[num_requests + 1 :].fill_(int(indptr[num_requests]))
+        else:
+            padded[:num_requests].copy_(lengths)
+            has_padding = num_requests < padded.numel()
+            if has_padding:
+                padded[num_requests:].zero_()
+            last_page = static_metadata.paged_kv_last_page_len_host
+            torch.add(padded, page_size - 1, out=last_page)
+            last_page.div_(page_size, rounding_mode="floor")
+            torch.cumsum(last_page, dim=0, out=indptr[1:])
+            torch.sub(padded, 1, out=last_page)
+            last_page.remainder_(page_size).add_(1)
+            if has_padding:
+                last_page[num_requests:].fill_(1)
 
         self._stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self._stream):
-            self._fill_entry(entry, input_ids, positions, metadata)
+            graph_positions = positions.to(torch.int32).contiguous()
+            kernels.update_decode_graph_metadata(
+                input_ids,
+                graph_positions,
+                metadata.slot_mapping,
+                metadata.kv_cu_seq_lens,
+                metadata.paged_kv_indptr,
+                metadata.paged_kv_indices,
+                metadata.paged_kv_last_page_len,
+                entry.static_input_ids,
+                entry.static_positions,
+                static_metadata.slot_mapping,
+                static_metadata.kv_cu_seq_lens,
+                entry.kv_seq_lens_delta,
+                static_metadata.paged_kv_indptr,
+                static_metadata.paged_kv_indices,
+                static_metadata.paged_kv_last_page_len,
+            )
+            linear_state_indices = getattr(metadata, "linear_state_indices", None)
+            if linear_state_indices is not None:
+                static_metadata.linear_state_indices[:num_requests].copy_(linear_state_indices)
+            static_metadata.linear_state_indices[num_requests:].zero_()
             self.attention_backend.prepare(entry.static_metadata, graph_mode=True)
             with forward_context(
                 ForwardContext(
@@ -213,209 +247,35 @@ class DecodeCudaGraphRunner(BaseRunner):
                 )
             ):
                 entry.graph.replay()
-                output = self._slice_output(entry.static_output, batch_size)
+                output = self._slice_output(entry.static_output, input_ids.shape[0])
 
         torch.cuda.current_stream().wait_stream(self._stream)
         return output
 
-    def _graph_key(
+    def _graph_entry(
         self,
         input_ids: torch.Tensor,
         metadata: AttentionMetadata,
-    ) -> tuple[int, int] | None:
+    ) -> _DecodeGraphEntry | None:
         requests = metadata.paged_kv_last_page_len.numel()
         token_count = input_ids.numel()
-        query_width = max_query_len(execution_q_cu_seq_lens(metadata))
-        if not token_count or token_count != requests * query_width:
+        offsets = metadata.q_cu_seq_lens_host_values
+        if not token_count or token_count > requests * self.num_decode_tokens_per_req:
             return None
-        if self.dp_size == 1:
-            bucket_requests = _decode_bucket(requests)
-            return bucket_requests * query_width, bucket_requests
-
-        execution_counts = tuple(metadata.dp_execution_token_counts)
-        if len(execution_counts) != self.dp_size:
-            raise RuntimeError(
-                "DP decode step requires valid dp_execution_token_counts "
-                f"(got length {len(execution_counts)}, "
-                f"expected {self.dp_size}). All DP ranks must use the same graph shape."
-            )
-        if any(count <= 0 for count in execution_counts):
-            raise RuntimeError(f"DP execution token counts must be positive, got {execution_counts}")
-        dp_is_decode = getattr(metadata, "dp_is_decode", None)
-        if dp_is_decode is not None and not all(dp_is_decode):
+        if len(offsets) == 1:
+            offsets = (0, 1)
+        if len(offsets) != requests + 1 or offsets[0] != 0 or offsets[-1] != token_count:
             return None
-        if execution_counts[self.dp_rank] != token_count:
-            raise RuntimeError(
-                "DP execution token count does not match the local input: "
-                f"rank={self.dp_rank}, rows={token_count}, "
-                f"counts={execution_counts}"
-            )
-        if any(count % query_width for count in execution_counts):
-            return None
-        bucket_requests = _decode_bucket(max(execution_counts) // query_width)
-        return bucket_requests * query_width, bucket_requests
-
-    def _allocate_entry(self, input_ids: torch.Tensor, metadata: _StaticAttentionMetadata) -> _DecodeGraphEntry:
-        device = input_ids.device
-        if self._paged_kv_indices_buffer is None:
-            page_size = self.attention_backend.page_size
-            max_blocks_per_sequence = (self.max_model_len + page_size - 1) // page_size
-            self._paged_kv_indices_buffer = torch.zeros(
-                self.max_batch * max_blocks_per_sequence,
-                dtype=metadata.paged_kv_indices.dtype,
-                device=device,
-            )
-
-        query_width = metadata.q_cu_seq_lens_host_values[1]
-        padded_requests = metadata.paged_kv_last_page_len.numel()
-        padded_batch_size = padded_requests * query_width
-        static_metadata = _StaticAttentionMetadata(
-            slot_mapping=torch.zeros(
-                padded_batch_size,
-                dtype=metadata.slot_mapping.dtype,
-                device=device,
-            ),
-            paged_kv_indptr=torch.zeros(
-                padded_requests + 1,
-                dtype=metadata.paged_kv_indptr.dtype,
-                device=device,
-            ),
-            paged_kv_indices=self._paged_kv_indices_buffer,
-            paged_kv_last_page_len=torch.zeros(
-                padded_requests,
-                dtype=metadata.paged_kv_last_page_len.dtype,
-                device=device,
-            ),
-            kv_cu_seq_lens=torch.zeros(
-                padded_requests + 1,
-                dtype=torch.int32,
-                device=device,
-            ),
-            q_cu_seq_lens=torch.arange(0, padded_batch_size + 1, query_width, dtype=torch.int32, device=device),
-            q_cu_seq_lens_host_values=list(range(0, padded_batch_size + 1, query_width)),
-            linear_state_indices=torch.zeros(padded_requests, dtype=torch.int32, device=device),
-            dp_execution_token_counts=(padded_batch_size,) * self.dp_size,
-            dp_is_decode=(1,) * self.dp_size if self.dp_size > 1 else (),
-            paged_kv_indptr_host=torch.zeros(padded_requests + 1, dtype=torch.int32, device="cpu"),
-            paged_kv_last_page_len_host=torch.ones(padded_requests, dtype=torch.int32, device="cpu"),
-        )
-        return _DecodeGraphEntry(
-            static_input_ids=torch.zeros_like(input_ids),
-            static_positions=torch.zeros(padded_batch_size, dtype=torch.int32, device=device),
-            static_metadata=static_metadata,
-            kv_seq_lens_delta=torch.empty(padded_requests, dtype=torch.int32, device=device),
-            host_seq_lens=torch.empty(padded_requests, dtype=torch.int32, device="cpu"),
-            host_block_counts=torch.empty(padded_requests, dtype=torch.int32, device="cpu"),
-        )
-
-    def _fill_entry(
-        self,
-        entry: _DecodeGraphEntry,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        metadata: AttentionMetadata | _StaticAttentionMetadata,
-    ) -> None:
-        static_metadata = entry.static_metadata
-        if metadata.kv_cu_seq_lens is None:
-            raise RuntimeError("decode CUDA graph requires device cumulative KV lengths")
-        self._fill_host_metadata(entry, metadata)
-        num_requests = metadata.paged_kv_last_page_len.numel()
-        graph_positions = positions.to(torch.int32).contiguous()
-        kernels.update_decode_graph_metadata(
-            input_ids,
-            graph_positions,
-            metadata.slot_mapping,
-            metadata.kv_cu_seq_lens,
-            metadata.paged_kv_indptr,
-            metadata.paged_kv_indices,
-            metadata.paged_kv_last_page_len,
-            entry.static_input_ids,
-            entry.static_positions,
-            static_metadata.slot_mapping,
-            static_metadata.kv_cu_seq_lens,
-            entry.kv_seq_lens_delta,
-            static_metadata.paged_kv_indptr,
-            static_metadata.paged_kv_indices,
-            static_metadata.paged_kv_last_page_len,
-        )
-        linear_state_indices = getattr(metadata, "linear_state_indices", None)
-        if linear_state_indices is not None:
-            static_metadata.linear_state_indices[:num_requests].copy_(linear_state_indices)
-        static_metadata.linear_state_indices[num_requests:].zero_()
-
-    def _fill_host_metadata(
-        self,
-        entry: _DecodeGraphEntry,
-        metadata: AttentionMetadata | _StaticAttentionMetadata,
-    ) -> None:
-        batch_size = metadata.paged_kv_last_page_len.numel()
-        padded_batch_size = entry.host_seq_lens.numel()
-        per_seq_seq_lens = metadata.kv_seq_lens_host
-        if per_seq_seq_lens is None or per_seq_seq_lens.numel() != batch_size:
-            raise RuntimeError("decode CUDA graph requires per-sequence host KV lengths")
-
-        static_metadata = entry.static_metadata
-        page_size = self.attention_backend.page_size
-        if page_size == 1:
-            # Index 0 stays at the zero from the buffer's construction.
-            torch.cumsum(
-                per_seq_seq_lens,
-                dim=0,
-                out=static_metadata.paged_kv_indptr_host[1 : batch_size + 1],
-            )
-            static_metadata.paged_kv_last_page_len_host.fill_(1)
-        else:
-            # TODO: Fuse these host metadata updates into one C++ loop to avoid
-            # dispatching multiple small CPU tensor operations per decode step.
-            entry.host_seq_lens[:batch_size].copy_(per_seq_seq_lens)
-            if padded_batch_size > batch_size:
-                # Keep padding sequences empty in FlashInfer's host planner
-                # metadata. Using seq_len=1 dummy sequences would schedule the
-                # padding rows as real decode work and add unnecessary overhead.
-                entry.host_seq_lens[batch_size:padded_batch_size].zero_()
-            static_metadata.kv_seq_lens_host = entry.host_seq_lens
-            torch.add(
-                entry.host_seq_lens,
-                page_size - 1,
-                out=entry.host_block_counts,
-            )
-            torch.div(
-                entry.host_block_counts,
-                page_size,
-                rounding_mode="floor",
-                out=entry.host_block_counts,
-            )
-            torch.cumsum(
-                entry.host_block_counts,
-                dim=0,
-                out=static_metadata.paged_kv_indptr_host[1:],
-            )
-            torch.sub(
-                entry.host_seq_lens,
-                1,
-                out=static_metadata.paged_kv_last_page_len_host,
-            )
-            torch.remainder(
-                static_metadata.paged_kv_last_page_len_host,
-                page_size,
-                out=static_metadata.paged_kv_last_page_len_host,
-            )
-            torch.add(
-                static_metadata.paged_kv_last_page_len_host,
-                1,
-                out=static_metadata.paged_kv_last_page_len_host,
-            )
-            if padded_batch_size > batch_size:
-                static_metadata.paged_kv_last_page_len_host[batch_size:padded_batch_size].fill_(1)
-
-        if page_size == 1 and padded_batch_size > batch_size:
-            static_metadata.paged_kv_indptr_host[batch_size + 1 : padded_batch_size + 1].fill_(
-                int(static_metadata.paged_kv_indptr_host[batch_size])
-            )
-
-    def _capture(self, entry: _DecodeGraphEntry) -> None:
-        for _ in range(_CAPTURE_WARMUP_STEPS):
-            self.model(entry.static_input_ids, entry.static_positions)
-        entry.graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(entry.graph, stream=self._stream):
-            entry.static_output = self.model(entry.static_input_ids, entry.static_positions)
+        query_width = offsets[1] - offsets[0]
+        if query_width <= 0 or (
+            not isinstance(offsets, range)
+            and any(offsets[seq_idx] != seq_idx * query_width for seq_idx in range(2, len(offsets)))
+        ):
+            raise ValueError("CUDA graphs require a fixed positive query width")
+        if self.dp_size > 1:
+            max_tokens = max_decode_tokens(metadata, self.dp_size, self.dp_rank, token_count, query_width)
+            if max_tokens is None:
+                return None
+            requests = max_tokens // query_width
+        bucket_requests = decode_bucket(requests)
+        return self._graphs.get((bucket_requests * query_width, bucket_requests))

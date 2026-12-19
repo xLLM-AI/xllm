@@ -20,6 +20,7 @@ import os
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any, Sequence
 
 import torch
@@ -1335,7 +1336,7 @@ class DeepseekV41Model(nn.Module):
             # Synthetic profiler batches have no request prompt boundaries.
             starts = (
                 [max(0, end - self.cfg.sliding_window) for end in dsa.seq_lens_kv_host]
-                if metadata.is_prefill or metadata.is_chunked_prefill
+                if self.cfg.dp_size == 1
                 else [-1] * len(dsa.seq_lens_q_host)
             )
         floors = [max(start, 0) for start in starts]
@@ -1346,14 +1347,6 @@ class DeepseekV41Model(nn.Module):
         if self.cfg.dp_size == 1:
             return lengths, floors, [sum(lengths)]
         return lengths, floors, metadata.decoder_replay_dp_token_counts
-
-    def _decoder_replay_enabled(self, metadata: Any, graph_mode: bool) -> bool:
-        if self.decoder_replay_cut >= self.cfg.n_layers or graph_mode:
-            return False
-        if self.cfg.dp_size == 1:
-            return metadata.is_prefill or metadata.is_chunked_prefill or metadata.is_mixed
-        # The input factory sends the same replay plan to every DP rank.
-        return bool(getattr(metadata, "decoder_replay_dp_token_counts", ()))
 
     def _prepare_engram(
         self,
@@ -1487,7 +1480,17 @@ class DeepseekV41Model(nn.Module):
         )
         hidden = hidden.unsqueeze(1).expand(-1, self.cfg.hc_mult, -1).contiguous()
         pre_mix = DeepseekV41HyperConnection.make_identity_pre_mix(hidden, self.cfg.hc_mult)
-        replay = self._decoder_replay_enabled(metadata, graph_mode or context.acl_graph is not None)
+        replay = (
+            self.decoder_replay_cut < self.cfg.n_layers
+            and not graph_mode
+            and context.acl_graph is None
+            and (
+                bool(getattr(metadata, "decoder_replay_starts", ()))
+                or any(end - start > 1 for start, end in pairwise(metadata.q_cu_seq_lens_host_values))
+                if self.cfg.dp_size == 1
+                else bool(getattr(metadata, "decoder_replay_dp_token_counts", ()))
+            )
+        )
         num_query_tokens = hidden.size(0)
         tail = self._prepare_decoder_replay(backend, metadata, input_ids) if replay else None
         tail_token_indices = tail.token_indices if tail is not None else None

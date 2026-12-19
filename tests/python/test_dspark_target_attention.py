@@ -29,6 +29,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from xllm.python.layers.attention import Attention
+
 pytest.importorskip("torch_npu", reason="real target SFA tests require torch_npu")
 
 from xllm.python.attention.backend import LayerCache
@@ -115,7 +117,12 @@ def _make_slot(batch: int, rows: int, device: torch.device, *, packed: bool) -> 
             index=torch.zeros(1 + batch * 3, _PAGE, 1, 128, dtype=key.dtype, device=device),
         )
     ]
-    backend = NpuPagedAttentionBackend(_HEADS, 1, _LATENT, _SCALE, 0, True, device, key.dtype)
+    backend = NpuPagedAttentionBackend(
+        Attention(_HEADS, 1, _LATENT, sliding_window=0, layer_id=0, scale=_SCALE),
+        is_mla=True,
+        device=device,
+        dtype=key.dtype,
+    )
     backend.bind_kv_caches(caches)
     metadata = SimpleNamespace(
         q_cu_seq_lens=torch.tensor([0, *query_ends], dtype=torch.int32, device=device),

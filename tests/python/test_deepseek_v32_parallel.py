@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -192,26 +191,21 @@ class TestDeepseekV3MoEConstruction:
 
 
 def _mock_forward_context(
-    dp_execution_token_counts=(4,),
-    is_graph=False,
-    dp_is_decode=None,
-):
-    metadata = SimpleNamespace(
+    dp_execution_token_counts: tuple[int, ...] = (4,),
+    is_graph: bool = False,
+) -> ForwardContext:
+    metadata = MagicMock(
         dp_execution_token_counts=dp_execution_token_counts,
-        is_prefill=False,
-        is_chunked_prefill=False,
+        dp_sequence_counts=dp_execution_token_counts,
     )
-    if dp_is_decode is not None:
-        metadata.dp_is_decode = dp_is_decode
     execution_state = AclGraphExecutionState(persistent_buffers={}) if is_graph else None
-    ctx = ForwardContext(
+    return ForwardContext(
         attention_backend=MagicMock(),
         device=torch.device("cpu"),
         metadata=metadata,
         layer_caches=[],
         execution_state=execution_state,
     )
-    return ctx
 
 
 class TestDeepseekV3MoEForward:
@@ -250,7 +244,7 @@ class TestDeepseekV3MoEForward:
         distributed.all_gather_variable.return_value = gathered
         kernels.grouped_moe.return_value = gathered + 10
         moe.shared_experts.forward = MagicMock(return_value=torch.zeros_like(gathered))
-        ctx = _mock_forward_context((3, 4), is_graph=is_graph, dp_is_decode=(1, 1))
+        ctx = _mock_forward_context((3, 4), is_graph=is_graph)
         with forward_context(ctx):
             result = moe.forward(hidden)
         expected_rows = torch.arange(offset + 10, offset + local_tokens + 10, dtype=torch.float32)

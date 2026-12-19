@@ -21,6 +21,8 @@ from typing import Any
 import pytest
 import torch
 
+from xllm.python.layers.attention import Attention
+
 
 def _backend_for_linear_cache(
     conv_cache: torch.Tensor,
@@ -533,11 +535,7 @@ def test_checkpoint_indices_follow_forward_lifetime(kda_test_environment: list[d
     from xllm.python.model_executor.forward_context import ForwardContext, forward_context
 
     backend = NpuPagedAttentionBackend(
-        num_heads=1,
-        num_kv_heads=1,
-        head_dim=2,
-        scale=1.0,
-        sliding_window=0,
+        Attention(1, 1, 2, sliding_window=0, layer_id=0, scale=1.0),
         is_mla=False,
         device=torch.device("cpu"),
         dtype=torch.bfloat16,

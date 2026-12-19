@@ -35,7 +35,7 @@ from xllm.python.model_executor.forward_context import (
     forward_context,
 )
 from xllm.python.model_executor.runners.base import BaseRunner, ModelExecutionOutput
-from xllm.python.model_executor.runners.decode_cuda_graph import _CAPTURE_WARMUP_STEPS
+from xllm.python.model_executor.runners.graph import CAPTURE_WARMUP_STEPS
 
 _GRAPH_POOL: tuple[int, int] | None = None
 
@@ -74,7 +74,7 @@ class StaticGraphAttentionMetadata:
     slot_mapping: torch.Tensor
     q_cu_seq_lens: torch.Tensor
     q_cu_seq_lens_host_values: Sequence[int]
-    graph_q_cu_seq_lens_host_values: Sequence[int] | None = None
+    num_actual_requests: int | None = None
     kv_seq_lens_host: torch.Tensor | None = None
     kv_seq_lens_host_values: list[int] | None = None
     fia_workspace_kv_length: int | None = None
@@ -89,14 +89,10 @@ class StaticGraphAttentionMetadata:
     num_accepted_tokens: torch.Tensor | None = None
     num_accepted_tokens_host_values: Sequence[int] = ()
     linear_state_read_indices: torch.Tensor | None = None
-    linear_state_write_indices: torch.Tensor | None = None
     has_initial_state: torch.Tensor | None = None
     dp_execution_token_counts: Sequence[int] = ()
-    dp_is_decode: tuple[int, ...] = ()
-    is_prefill: bool = False
-    is_chunked_prefill: bool = False
+    dp_sequence_counts: tuple[int, ...] = ()
     mega_moe_token_mask: torch.Tensor | None = None
-    is_mixed: bool = False
     is_causal: bool = True
     local_slot_mapping: torch.Tensor | None = None
     kv_split_size: int = 1
@@ -156,6 +152,7 @@ class AclGraphEntry:
         self.replay_logged = False
         # Index of the runner slot whose static input storage this entry reads.
         self.slot = 0
+        self.mega_moe_token_counts: tuple[int, ...] | None = None
         self.eplb: EplbRuntimeState | None = None
         self.is_padding: torch.Tensor | None = None
         self.layer_shared_cache: dict[object, object] = {}
@@ -222,28 +219,6 @@ class AclGraphRunner(BaseRunner):
             builder.update_persistent(
                 execution_contexts[builder.metadata_type], graph_input_batch, entry.static_metadata
             )
-
-    @staticmethod
-    def _fill_mega_moe_token_mask(entry: AclGraphEntry, token_counts: Sequence[int]) -> None:
-        mask = entry.static_metadata.mega_moe_token_mask
-        if mask is None:
-            return
-        token_counts = tuple(token_counts)
-        padded_batch_size = entry.batch_size
-        dp_size = mask.numel() // padded_batch_size
-        if len(token_counts) != dp_size or any(count < 0 or count > padded_batch_size for count in token_counts):
-            raise RuntimeError(
-                f"MegaMoe token counts must fit {dp_size} ACL graph batch buckets: "
-                f"counts={token_counts}, bucket={padded_batch_size}"
-            )
-        if token_counts == getattr(entry, "mega_moe_token_counts", None):
-            return
-        mask.zero_()
-        for rank, count in enumerate(token_counts):
-            if count:
-                start = rank * padded_batch_size
-                mask[start : start + count].fill_(1)
-        entry.mega_moe_token_counts = token_counts
 
     def _prepare_graph_eplb_state(
         self,
@@ -380,7 +355,7 @@ class AclGraphRunner(BaseRunner):
             nullcontext() if context is None else forward_context(context),
             capture_scope(entry.static_input_ids) if capture_scope is not None else nullcontext(),
         ):
-            for _ in range(_CAPTURE_WARMUP_STEPS):
+            for _ in range(CAPTURE_WARMUP_STEPS):
                 forward(entry)
 
             if context is None:

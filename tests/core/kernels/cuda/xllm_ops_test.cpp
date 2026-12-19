@@ -259,22 +259,16 @@ TEST_F(XllmOpsTest, DecodeGraphSharesMaximumBlockTableBufferAcrossBuckets) {
   prepend_python_model_path();
 
   constexpr auto test_program = R"PY(
-from dataclasses import replace
 from types import SimpleNamespace
 
 import torch
 
-from xllm.python.model_executor.runners.decode_cuda_graph import (
-    DecodeCudaGraphRunner,
-    _StaticAttentionMetadata,
-)
+from xllm.python.model_executor.runners.decode_cuda_graph import DecodeCudaGraphRunner
 
 device = torch.device("cuda")
-backend = SimpleNamespace(page_size=4, num_kv_blocks=6)
-runner = DecodeCudaGraphRunner(
-    torch.nn.Identity(), backend, device, max_batch=4, max_model_len=24
-)
-metadata = _StaticAttentionMetadata(
+backend = SimpleNamespace(page_size=4, prepare=lambda metadata, *, graph_mode: None)
+runner = DecodeCudaGraphRunner(torch.add, backend, device, max_batch=4, max_model_len=24)
+metadata = SimpleNamespace(
     slot_mapping=torch.zeros(2, dtype=torch.int32, device=device),
     q_cu_seq_lens=torch.arange(3, dtype=torch.int32, device=device),
     q_cu_seq_lens_host_values=[0, 1, 2],
@@ -287,31 +281,16 @@ metadata = _StaticAttentionMetadata(
     paged_kv_last_page_len=torch.full((2,), 4, dtype=torch.int32, device=device),
 )
 input_ids = torch.zeros(2, dtype=torch.int32, device=device)
-positions = torch.zeros(2, dtype=torch.int64, device=device)
+positions = torch.arange(2, dtype=torch.int64, device=device)
+with torch.inference_mode():
+    runner.warmup()
+    output = runner.execute(input_ids, positions, metadata)
+torch.testing.assert_close(output, positions.int())
 
-small_entry = runner._allocate_entry(input_ids, metadata)
-runner._fill_entry(small_entry, input_ids, positions, metadata)
-assert small_entry.static_positions.dtype == torch.int32
-large_metadata = replace(
-    metadata,
-    q_cu_seq_lens=torch.arange(5, dtype=torch.int32, device=device),
-    q_cu_seq_lens_host_values=list(range(5)),
-    paged_kv_last_page_len=torch.full((4,), 4, dtype=torch.int32, device=device),
-)
-large_entry = runner._allocate_entry(
-    torch.zeros(4, dtype=torch.int32, device=device), large_metadata
-)
-
-# Four sequences with at most six model blocks each.
-expected_capacity = 4 * 6
-assert small_entry.static_metadata.paged_kv_indices.numel() == expected_capacity
-torch.testing.assert_close(
-    small_entry.static_metadata.paged_kv_indices[:12], metadata.paged_kv_indices
-)
-assert (
-    small_entry.static_metadata.paged_kv_indices.data_ptr()
-    == large_entry.static_metadata.paged_kv_indices.data_ptr()
-)
+indices = runner._graphs[2, 2].static_metadata.paged_kv_indices
+assert indices.numel() == 4 * 6
+assert indices.data_ptr() == runner._graphs[4, 4].static_metadata.paged_kv_indices.data_ptr()
+torch.testing.assert_close(indices[:12], metadata.paged_kv_indices)
 )PY";
   py::exec(test_program);
 }

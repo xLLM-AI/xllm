@@ -245,17 +245,9 @@ def _lse_pack_dim(output_dtype: torch.dtype) -> int:
     raise TypeError(f"DCP packed A2A supports bfloat16, float16, or float32 output, got {output_dtype}.")
 
 
-def packed_send_shape(
-    num_tokens: int,
-    num_heads: int,
-    head_dim: int,
-    dcp_size: int,
-    scatter_dim: int,
-    dtype: torch.dtype,
-) -> tuple[int, int, int, int]:
-    local_scatter_size = (num_tokens if scatter_dim == 0 else num_heads) // dcp_size
-    replicated_size = num_heads if scatter_dim == 0 else num_tokens
-    return (dcp_size, local_scatter_size, replicated_size, head_dim + _lse_pack_dim(dtype))
+def packed_send_shape(output: torch.Tensor, dcp_size: int) -> tuple[int, int, int, int]:
+    tokens, heads, width = output.shape
+    return dcp_size, heads // dcp_size, tokens, width + _lse_pack_dim(output.dtype)
 
 
 def _lse_token_head_strides(softmax_lse: torch.Tensor, num_tokens: int, num_heads: int) -> tuple[int, int]:
@@ -358,7 +350,6 @@ def pack_dcp_output_lse(
 
 def fused_dcp_lse_combine(
     recv: torch.Tensor,
-    head_dim: int,
     scatter_dim: int,
     output: torch.Tensor | None = None,
     *,
@@ -377,18 +368,14 @@ def fused_dcp_lse_combine(
         raise RuntimeError(f"DCP packed A2A combine requires an NPU tensor, got {recv.device}.")
     if scatter_dim not in (0, 1):
         raise ValueError(f"DCP packed A2A combine scatter_dim must be 0 or 1, got {scatter_dim}.")
-    if not isinstance(head_dim, int) or isinstance(head_dim, bool) or head_dim <= 0:
-        raise ValueError(f"DCP packed A2A combine requires a positive integer head_dim, got {head_dim}.")
     if (local_output is None) != (local_lse is None):
         raise ValueError("DCP packed A2A combine requires local_output and local_lse together.")
 
     dcp_size, local_scatter_size, replicated_size, packed_dim = (int(x) for x in recv.shape)
     lse_pack_dim = _lse_pack_dim(recv.dtype)
-    if packed_dim != head_dim + lse_pack_dim:
-        raise RuntimeError(
-            "DCP packed A2A combine received an invalid packed dimension: "
-            f"expected {head_dim + lse_pack_dim}, got {packed_dim}."
-        )
+    head_dim = packed_dim - lse_pack_dim
+    if head_dim <= 0:
+        raise RuntimeError("DCP packed A2A requires a nonempty attention output")
     num_tokens, num_heads = (
         (local_scatter_size, replicated_size) if scatter_dim == 0 else (replicated_size, local_scatter_size)
     )

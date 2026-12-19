@@ -162,7 +162,7 @@ def test_glm_mlapo_requires_config_device_and_runtime_support(
         )
     )
     supports = MagicMock(return_value=runtime_supported)
-    monkeypatch.setattr(glm5_2.kernels, "supports_mla_preprocess_v2", supports, raising=False)
+    monkeypatch.setattr(kernels, "supports_mla_preprocess_v2", supports, raising=False)
 
     attention = glm5_2.Glm52MLAAttention.__new__(glm5_2.Glm52MLAAttention)
     attention.__dict__.update(cfg=cfg, _use_fused_mla_decode=device_type in ("npu", "privateuseone"))
@@ -197,7 +197,7 @@ def test_glm_mlapo_rejects_unsupported_projection_geometry(dimension: str) -> No
 
     attention = glm5_2.Glm52MLAAttention.__new__(glm5_2.Glm52MLAAttention)
     attention.__dict__.update(cfg=cfg, _use_fused_mla_decode=True)
-    with patch.object(glm5_2.kernels, "supports_mla_preprocess_v2", supports):
+    with patch.object(kernels, "supports_mla_preprocess_v2", supports):
         actual = attention._mlapo_enabled()
 
     assert actual is False
@@ -334,7 +334,7 @@ def test_glm_dsa_projections_precede_indexer(monkeypatch: pytest.MonkeyPatch, mo
     context = ForwardContext(
         backend,
         torch.device("cpu"),
-        SimpleNamespace(is_prefill=False, is_chunked_prefill=False),
+        SimpleNamespace(),
         [],
         cp_context=cp_context,
     )
@@ -766,7 +766,7 @@ def test_dynamic_attention_prepares_one_fused_qkv_projection() -> None:
     attention.indexer = None
 
     with patch.object(
-        glm5_2.kernels,
+        kernels,
         "prepare_quant_weight",
         side_effect=lambda weight: weight.transpose(0, 1).contiguous(),
         create=True,
@@ -816,7 +816,7 @@ def test_glm_weight_loader_reads_only_local_ep_experts(
         formatted_shapes.append(tuple(weight.shape))
         return weight
 
-    monkeypatch.setattr(glm5_2.kernels, "format_cast_nz", _format_cast_nz, raising=False)
+    monkeypatch.setattr(kernels, "format_cast_nz", _format_cast_nz, raising=False)
     model.load_weights([])
     loader = _RecordingLoader.latest
     assert loader is not None
@@ -984,7 +984,7 @@ def test_attn_dp_absorbs_only_weight_heads_and_preserves_owner_uv(dynamic: bool,
         else:
             projection.quant_bias.fill_(7)
     with (
-        patch.object(glm5_2.kernels, "prepare_quant_weight", side_effect=lambda weight: weight, create=True),
+        patch.object(kernels, "prepare_quant_weight", side_effect=lambda weight: weight, create=True),
         patch.object(attention, "_prepare_indexer_weights"),
     ):
         attention.process_weights_after_loading(owner_weight.double() if dynamic else None)
@@ -1095,12 +1095,8 @@ def _npu_device() -> object:
     return SimpleNamespace(type="npu")
 
 
-def _forward_ctx(*, is_prefill: bool, is_chunked_prefill: bool = False, **metadata_fields):
-    metadata = SimpleNamespace(
-        is_prefill=is_prefill,
-        is_chunked_prefill=is_chunked_prefill,
-        **metadata_fields,
-    )
+def _forward_ctx(**metadata_fields: object) -> ForwardContext:
+    metadata = MagicMock(spec=list(metadata_fields), **metadata_fields)
     return ForwardContext(
         attention_backend=MagicMock(),
         device=torch.device("cpu"),
@@ -1179,7 +1175,7 @@ def test_prefill_keeps_grouped_moe_and_skips_mega_moe(monkeypatch) -> None:
     mega = MagicMock()
     _patch_mega_moe_kernels(monkeypatch, grouped, mega)
     hidden = torch.zeros(2, moe.hidden)
-    with forward_context(_forward_ctx(is_prefill=True)):
+    with forward_context(_forward_ctx(q_cu_seq_lens_host_values=(0, 2))):
         use_mega_moe = moe._should_use_mega_moe()
         routed = moe._run_routed_experts(hidden, use_mega_moe)
         moe._combine_expert_outputs(routed, torch.zeros_like(routed), use_mega_moe)
@@ -1195,7 +1191,7 @@ def test_decode_calls_mega_moe_with_shared_weights(monkeypatch) -> None:
     ep_reduce = MagicMock()
     _patch_mega_moe_kernels(monkeypatch, grouped, mega, gate=gate, ep_reduce=ep_reduce)
     hidden = torch.zeros(2, moe.hidden)
-    with forward_context(_forward_ctx(is_prefill=False, is_chunked_prefill=False)):
+    with forward_context(_forward_ctx(q_cu_seq_lens_host_values=(0, 1, 2))):
         use_mega_moe = moe._should_use_mega_moe()
         routed = moe._run_routed_experts(hidden, use_mega_moe)
         moe._combine_expert_outputs(routed, torch.zeros_like(routed), use_mega_moe)
@@ -1244,7 +1240,6 @@ def test_mega_moe_token_mask_reuses_acl_graph_buffer() -> None:
     graph_mask = torch.tensor([1, 1, 1, 0, 1, 0, 0, 0], dtype=torch.int8)
     with forward_context(
         _forward_ctx(
-            is_prefill=False,
             dp_execution_token_counts=(4, 4),
             mega_moe_token_mask=graph_mask,
         )
@@ -1257,7 +1252,7 @@ def test_mega_moe_compact_dp_gather_does_not_need_mask() -> None:
     moe = _make_mega_moe_layer()
     moe.dp_size = 2
     hidden = torch.zeros(4, moe.hidden)
-    with forward_context(_forward_ctx(is_prefill=False, dp_execution_token_counts=(3, 1))):
+    with forward_context(_forward_ctx(dp_execution_token_counts=(3, 1))):
         mask = moe._mega_moe_token_mask(hidden)
     assert mask is None
 
@@ -1271,7 +1266,7 @@ def test_mega_moe_raises_when_tokens_exceed_comm_cap(monkeypatch) -> None:
     _patch_mega_moe_kernels(monkeypatch, grouped, mega)
     hidden = torch.zeros(4, moe.hidden)
     with (
-        forward_context(_forward_ctx(is_prefill=False)),
+        forward_context(_forward_ctx(q_cu_seq_lens_host_values=range(5))),
         pytest.raises(RuntimeError, match="exceeds the communication cap"),
     ):
         moe._run_routed_experts(hidden, moe._should_use_mega_moe())
@@ -1289,8 +1284,7 @@ def test_mixed_dp_decode_keeps_grouped_moe_and_ep_reduce(monkeypatch) -> None:
     hidden = torch.zeros(2, moe.hidden)
     with forward_context(
         _forward_ctx(
-            is_prefill=False,
-            dp_is_decode=(1, 0),
+            dp_sequence_counts=(1, 1),
             dp_execution_token_counts=(2, 1),
         )
     ):
@@ -1313,8 +1307,7 @@ def test_all_decode_dp_uses_mega_moe_without_ep_reduce(monkeypatch) -> None:
     hidden = torch.zeros(2, moe.hidden)
     with forward_context(
         _forward_ctx(
-            is_prefill=False,
-            dp_is_decode=(1, 1),
+            dp_sequence_counts=(1, 1),
             dp_execution_token_counts=(1, 1),
         )
     ):
