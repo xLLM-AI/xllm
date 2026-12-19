@@ -333,8 +333,7 @@ class QLIV2VaVector {
   TBuf<TPosition::VECCALC> candBuf_;  // mode=2: gather merge scratch or legacy
                                       // sorted candidate pairs
   TBuf<TPosition::VECCALC> candConstBuf_;  // mode=1/2: negHuge 常量 [2048]
-  TBuf<TPosition::VECCALC>
-      candGatherScaleBuf_;  // D3a: gather 的 scale 暂存 (16 块 × 8 token × 2B)
+  TBuf<TPosition::VECCALC> candGatherScaleBuf_;
 
   LocalTensor<int32_t> globalTopkIndice_;
   LocalTensor<float> globalTopkUb_;
@@ -443,10 +442,16 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::GetKeyScale(
 
 template <typename QLIV2VaT>
 __aicore__ inline void QLIV2VaVector<QLIV2VaT>::InitBuffers(TPipe* pipe) {
-  pipe->InitBuffer(inQueue_, 2, s2BaseSize_ * sizeof(float) * 2);  // 32KB
-  pipe->InitBuffer(outQueue_, 1, BASE_TOPK * sizeof(float));       // 8 KB
-  pipe->InitBuffer(indexBuf_, s2BaseSize_ * sizeof(int32_t));      // 8 KB
-  pipe->InitBuffer(tmpBuf_, 64 * 1024);                            // 64KB
+  // A candidate gather owns the input queue until its half-tile is
+  // committed. Reuse the two 16 KiB slots as one 32 KiB staging area.
+  if (candGatherEnabled_) {
+    pipe->InitBuffer(inQueue_, 1, QLIV2VaCommon::CAND_TILE_TOKENS / 2 * 128);
+  } else {
+    pipe->InitBuffer(inQueue_, 2, s2BaseSize_ * sizeof(float) * 2);
+  }
+  pipe->InitBuffer(outQueue_, 1, BASE_TOPK * sizeof(float));   // 8 KB
+  pipe->InitBuffer(indexBuf_, s2BaseSize_ * sizeof(int32_t));  // 8 KB
+  pipe->InitBuffer(tmpBuf_, 64 * 1024);                        // 64KB
   // P3: 累加器按 topk 宽度分配 (topk<2048 时省 UB; 2048 时与原一致)
   pipe->InitBuffer(sortOutBuf_,
                    CeilDiv(s1BaseSize_, 2) * topkPairWidth_ * sizeof(float));
@@ -476,7 +481,8 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::InitBuffers(TPipe* pipe) {
     pipe->InitBuffer(
         candBuf_,
         (topkWidth_ + QLIV2VaCommon::CAND_TILE_TOKENS) * 2 * sizeof(float));
-    pipe->InitBuffer(candGatherScaleBuf_, 512);
+    pipe->InitBuffer(candGatherScaleBuf_,
+                     QLIV2VaCommon::CAND_TILE_BLOCKS / 2 * 32);
   } else if (constInfo_.candidateMode == CANDIDATE_MODE_CONSUMER) {
     // R6 修复: candBuf 按行分区 (每 AIV 处理 CeilDiv(s1BaseSize,2)=2 行, 行间
     // tile0 重排序 会互相覆盖) — 2 行 x 2048 对 x 8B = 32KB; mode=2 UB 预算
@@ -1879,10 +1885,6 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::GatherTokenCandidates(
       QLIV2VaCommon::CAND_TILE_BLOCKS;  // 64 块 = 512 token
   constexpr uint32_t CAND_BLOCKS_PER_AIV =
       CAND_BLOCKS_PER_TILE / 2U;  // 本 AIV 半区 32 块
-  // tile 512 时本 AIV 半区 32 块 × 1KB = 32KB，超过 inQueue 单缓冲（随 shape
-  // 变化不可控）， 故按 16 块一个 chunk 分块搬运：kUb/scaleUb 复用，UB 预算与
-  // 256-tile 完全一致。
-  constexpr uint32_t CAND_BLOCKS_PER_CHUNK = 16U;
   constexpr uint32_t CAND_TOKENS_PER_TILE = QLIV2VaCommon::CAND_TILE_TOKENS;
   constexpr uint32_t CAND_BLOCK_BYTES = 8U * 128U;  // 8 token × D=128（int8）
   const uint32_t aivHalf = static_cast<uint32_t>(blockId_ % 2);
@@ -1913,113 +1915,86 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::GatherTokenCandidates(
       constInfo_.candidateTopkBlocks;
   for (uint32_t tile = tileBegin; tile < tileEnd; tile++) {
     LocalTensor<K_T> kUb = inQueue_.AllocTensor<K_T>();
-    // v4 ring：槽号 = 全局生产序号 % RING_SLOTS；两个 chunk 共用一个槽，FREE 每
-    // tile 等一次
     const uint32_t ringSlot = candProdTileSeq_ % QLIV2VaCommon::CAND_RING_SLOTS;
     ++candProdTileSeq_;
     const uint64_t slotKeyBase =
         static_cast<uint64_t>(ringSlot) * CAND_TOKENS_PER_TILE * 128ULL +
         static_cast<uint64_t>(aivHalf) *
             (CAND_BLOCKS_PER_AIV * CAND_BLOCK_BYTES);
-    // v4: kscale 辅助区（本 AIV 半区 32 块 × 16 half = 1KB，分两 chunk 各
-    // 512B） v22: aux 区按 auxSlotBase（taskSeq & 3 的 4 周期）寻址，不再与
-    // score 同 parity
+    // The auxiliary scale ring uses four slots independently of the scores.
     const uint64_t auxTileBase =
         2ULL *
             (auxSlotBase + static_cast<uint64_t>(tokenIdx * maxTiles + tile) *
                                QLIV2VaCommon::CAND_TILE_TOKENS) +
         static_cast<uint64_t>(aivHalf) * (CAND_BLOCKS_PER_AIV * 16ULL);
     AscendC::CrossCoreWaitFlag(QLIV2VaCommon::CAND_FREE_FLAG);
-    for (uint32_t chunk = 0U;
-         chunk < CAND_BLOCKS_PER_AIV / CAND_BLOCKS_PER_CHUNK;
-         chunk++) {
-      const uint32_t blkBase = chunk * CAND_BLOCKS_PER_CHUNK;
-      const uint32_t firstBlock =
-          tile * CAND_BLOCKS_PER_TILE + halfBlkBase + blkBase;
-      const uint32_t validBlocks =
-          rowBlocks > firstBlock
-              ? Min(rowBlocks - firstBlock, CAND_BLOCKS_PER_CHUNK)
-              : 0U;
-      if (validBlocks < CAND_BLOCKS_PER_CHUNK) {
-        AscendC::Duplicate(scaleUb[validBlocks * 16],
-                           static_cast<half>(0.0f),
-                           (CAND_BLOCKS_PER_CHUNK - validBlocks) * 16);
-      }
-      for (uint32_t i = 0U; i < validBlocks; i++) {
-        int32_t c = candidateTopkIndexInGm.GetValue(rowOff + firstBlock + i);
-        if (c < 0) {
-          // v17: 无效槽的 aux 必须显式写 0 —— 陈旧位型可能是
-          // NaN，下游"score=raw×scale" 会得
-          // NaN（NaN×0=NaN、惩罚压不住、归并时把高分局挤掉，slot 头实测
-          // (nan,-1)）。 必须 V 管道清零 + V_MTE3 栅栏：标量 SetValue 的写对
-          // MTE3 的 staging DMA 不可见（曾因此偶发搬进陈旧 NaN），Duplicate 走
-          // V 管道受栅栏约束。
-          AscendC::Duplicate(scaleUb[i * 16], static_cast<half>(0.0f), 16);
-          continue;
-        }
-        uint64_t page = static_cast<uint64_t>(c) / pageBlkNum;
-        uint64_t within = static_cast<uint64_t>(c) % pageBlkNum;
-        int32_t phys = blockTableGm.GetValue(tableBase + page);
-        uint64_t kOff =
-            static_cast<uint64_t>(phys) * blkStride + within * 8ULL * 128ULL;
-        uint64_t sOff =
-            static_cast<uint64_t>(phys) * scaleStride + within * 8ULL;
-        AscendC::DataCopyPadExtParams<K_T> kPad{false, 0, 0, 0};
-        AscendC::DataCopyExtParams kParams;
-        kParams.blockCount = 1;
-        kParams.blockLen = CAND_BLOCK_BYTES * sizeof(K_T);
-        kParams.srcStride = 0;
-        kParams.dstStride = 0;
-        kParams.rsv = 0;
-        AscendC::DataCopyPad(
-            kUb[i * CAND_BLOCK_BYTES], keyGmCand_[kOff], kParams, kPad);
-        AscendC::DataCopyPadExtParams<half> sPad{false, 0, 0, 0};
-        AscendC::DataCopyExtParams sParams;
-        sParams.blockCount = 1;
-        sParams.blockLen = 8 * sizeof(half);
-        sParams.srcStride = 0;
-        sParams.dstStride = 0;
-        sParams.rsv = 0;
-        // UB 目的地址按 32B 对齐：每块 scale 占 32B（16B 实数据 + 16B 填充）
-        AscendC::DataCopyPad(scaleUb[i * 16], kScaleGm[sOff], sParams, sPad);
-      }
-      SetWaitFlag<HardEvent::MTE2_MTE3>(HardEvent::MTE2_MTE3);
-      SetWaitFlag<HardEvent::V_MTE3>(
-          HardEvent::V_MTE3);  // v17: 覆盖无效槽的 V 管道清零写
-      AscendC::DataCopyExtParams outParams;
-      outParams.blockCount = 1;
-      outParams.blockLen = CAND_BLOCKS_PER_CHUNK * CAND_BLOCK_BYTES;  // 16KB
-      outParams.srcStride = 0;
-      outParams.dstStride = 0;
-      outParams.rsv = 0;
-      AscendC::DataCopyPad(
-          candStagingKeyGm_[slotKeyBase +
-                            static_cast<uint64_t>(blkBase) * CAND_BLOCK_BYTES],
-          kUb,
-          outParams);
-      AscendC::DataCopyExtParams auxParams;
-      auxParams.blockCount = 1;
-      auxParams.blockLen =
-          CAND_BLOCKS_PER_CHUNK * 32U;  // 16 块 × 32B(16B 实数据 + 16B 填充)
-      auxParams.srcStride = 0;
-      auxParams.dstStride = 0;
-      auxParams.rsv = 0;
-      AscendC::DataCopyPad(
-          candAuxScaleGm_[auxTileBase + static_cast<uint64_t>(blkBase) * 16ULL],
-          scaleUb,
-          auxParams);
-      // 本 chunk 的 staging/辅助区写已下发（MTE3 同管有序）；kUb/scaleUb 下
-      // chunk 复用前 必须分别等 MTE2 与 V 管道读完 —— 原缺 MTE3_V：下一 chunk
-      // 的无效槽清零 Duplicate （V 管道）会在本 chunk 的 aux MTE3 还在读
-      // scaleUb 时把它清成 0，整块 tile （下一 chunk 全真实 gather、无 V
-      // 写）永不踩，末 tile（下一 chunk 全无效 = 16 个 Duplicate）必踩 —— aux
-      // 区落定 0，score=raw×0=0，8 个有效 token 被归并丢弃 （L=321 类确定性
-      // 508/512 的根因）。
-      SetWaitFlag<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
-      SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+    const uint32_t firstBlock = tile * CAND_BLOCKS_PER_TILE + halfBlkBase;
+    const uint32_t validBlocks =
+        rowBlocks > firstBlock
+            ? Min(rowBlocks - firstBlock, CAND_BLOCKS_PER_AIV)
+            : 0U;
+    if (validBlocks < CAND_BLOCKS_PER_AIV) {
+      AscendC::Duplicate(scaleUb[validBlocks * 16],
+                         static_cast<half>(0.0f),
+                         (CAND_BLOCKS_PER_AIV - validBlocks) * 16);
     }
-    // 本 AIV 的一半（两个 chunk）已写完 → 通知 AIC（两个 AIV 的 set 合并成 1
-    // 个令牌/tile）
+    for (uint32_t i = 0U; i < validBlocks; i++) {
+      int32_t c = candidateTopkIndexInGm.GetValue(rowOff + firstBlock + i);
+      if (c < 0) {
+        // v17: 无效槽的 aux 必须显式写 0 —— 陈旧位型可能是
+        // NaN，下游"score=raw×scale" 会得
+        // NaN（NaN×0=NaN、惩罚压不住、归并时把高分局挤掉，slot 头实测
+        // (nan,-1)）。 必须 V 管道清零 + V_MTE3 栅栏：标量 SetValue 的写对
+        // MTE3 的 staging DMA 不可见（曾因此偶发搬进陈旧 NaN），Duplicate 走
+        // V 管道受栅栏约束。
+        AscendC::Duplicate(scaleUb[i * 16], static_cast<half>(0.0f), 16);
+        continue;
+      }
+      const uint32_t page = static_cast<uint32_t>(c) / pageBlkNum;
+      const uint32_t within = static_cast<uint32_t>(c) % pageBlkNum;
+      int32_t phys = blockTableGm.GetValue(tableBase + page);
+      uint64_t kOff =
+          static_cast<uint64_t>(phys) * blkStride + within * 8ULL * 128ULL;
+      uint64_t sOff = static_cast<uint64_t>(phys) * scaleStride + within * 8ULL;
+      AscendC::DataCopyPadExtParams<K_T> kPad{false, 0, 0, 0};
+      AscendC::DataCopyExtParams kParams;
+      kParams.blockCount = 1;
+      kParams.blockLen = CAND_BLOCK_BYTES * sizeof(K_T);
+      kParams.srcStride = 0;
+      kParams.dstStride = 0;
+      kParams.rsv = 0;
+      AscendC::DataCopyPad(
+          kUb[i * CAND_BLOCK_BYTES], keyGmCand_[kOff], kParams, kPad);
+      AscendC::DataCopyPadExtParams<half> sPad{false, 0, 0, 0};
+      AscendC::DataCopyExtParams sParams;
+      sParams.blockCount = 1;
+      sParams.blockLen = 8 * sizeof(half);
+      sParams.srcStride = 0;
+      sParams.dstStride = 0;
+      sParams.rsv = 0;
+      // UB 目的地址按 32B 对齐：每块 scale 占 32B（16B 实数据 + 16B 填充）
+      AscendC::DataCopyPad(scaleUb[i * 16], kScaleGm[sOff], sParams, sPad);
+    }
+    SetWaitFlag<HardEvent::MTE2_MTE3>(HardEvent::MTE2_MTE3);
+    SetWaitFlag<HardEvent::V_MTE3>(
+        HardEvent::V_MTE3);  // v17: 覆盖无效槽的 V 管道清零写
+    AscendC::DataCopyExtParams outParams;
+    outParams.blockCount = 1;
+    outParams.blockLen = CAND_BLOCKS_PER_AIV * CAND_BLOCK_BYTES;
+    outParams.srcStride = 0;
+    outParams.dstStride = 0;
+    outParams.rsv = 0;
+    AscendC::DataCopyPad(candStagingKeyGm_[slotKeyBase], kUb, outParams);
+    AscendC::DataCopyExtParams auxParams;
+    auxParams.blockCount = 1;
+    auxParams.blockLen = CAND_BLOCKS_PER_AIV * 32U;
+    auxParams.srcStride = 0;
+    auxParams.dstStride = 0;
+    auxParams.rsv = 0;
+    AscendC::DataCopyPad(candAuxScaleGm_[auxTileBase], scaleUb, auxParams);
+    // Both DMA and vector zero-fill reuse these buffers on the next tile.
+    SetWaitFlag<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
+    SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
     AscendC::CrossCoreSetFlag<QLIV2VaCommon::ConstInfo::FIA_SYNC_MODE2,
                               PIPE_MTE3>(QLIV2VaCommon::CAND_READY_FLAG);
     inQueue_.FreeTensor(kUb);
@@ -2127,10 +2102,8 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::ConsumeCandScoreToken(
   // 不保留基址偏移， 会把掩码/kscale/索引写到错误位置（本轮实测）。
   LocalTensor<float> posPatternF =
       tmpBuf_.Get<float>()[4096];  // [512] 块内偏移 0..7 重复
-  LocalTensor<float> oneF =
-      tmpBuf_.Get<float>()[14848];  // [512] 全 1.0（Select 常量）
-  LocalTensor<float> zeroF = tmpBuf_.Get<float>()[15360];  // [512] 全 0.0
-  // v12: 硬件比较 mask 缓冲（uint8 ×512 ×2 = 512B ×2）
+  auto invalidIndex = tmpBuf_.Get<float>()[14848];
+  auto invalidScore = tmpBuf_.Get<float>()[15360];
   LocalTensor<uint8_t> maskA = tmpBuf_.Get<uint8_t>()[45312U];
   LocalTensor<uint8_t> maskB = tmpBuf_.Get<uint8_t>()[45824U];
   if (!candMaskConstReady_) {
@@ -2138,8 +2111,10 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::ConsumeCandScoreToken(
       posPatternF.SetValue(p, static_cast<float>(static_cast<int32_t>(p % 8U)));
     }
     SetWaitFlag<HardEvent::S_V>(HardEvent::S_V);
-    Duplicate(oneF, 1.0f, CAND_TILE_TOKENS);
-    Duplicate(zeroF, 0.0f, CAND_TILE_TOKENS);
+    Duplicate(invalidIndex, -1.0f, CAND_TILE_TOKENS);
+    Duplicate(tmpBuf_.Get<int32_t>()[15360],
+              QLIV2VaServiceVec::NEG_INF,
+              CAND_TILE_TOKENS);
     PipeBarrier<PIPE_V>();
     candMaskConstReady_ = true;
   }
@@ -2149,9 +2124,6 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::ConsumeCandScoreToken(
   //   [4096,4608) 位置模式 0..7 ×64；[4608,8704) 掩码/scale 暂存（见下）
   LocalTensor<float> idxTokF =
       tmpBuf_.Get<float>()[4608];  // [512] 逻辑 token 号
-  LocalTensor<float> validF = tmpBuf_.Get<float>()[5120];  // [512] 位置有效 0/1
-  constexpr uint32_t kInvalidScratchOffset = 5632;
-  LocalTensor<float> invalid = tmpBuf_.Get<float>()[kInvalidScratchOffset];
   LocalTensor<float> scaleF =
       tmpBuf_.Get<float>()[6144];  // [512] 去填充后的 kscale
   LocalTensor<half> scalePad =
@@ -2164,8 +2136,11 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::ConsumeCandScoreToken(
       tmpBuf_.Get<float>()[8704];  // [1024] score 512 + idx 512
   LocalTensor<half> scalePadPing = tmpBuf_.Get<half>()[2 * 9728];  // 2KB
   LocalTensor<float> scalePadFPing = tmpBuf_.Get<float>()[10240];  // [1024]
-  LocalTensor<int32_t> idxTokI =
-      tmpBuf_.Get<int32_t>()[CAND_TILE_TOKENS];  // 排序索引区（逻辑 token）
+  // The first 1024 floats hold the score/index pairs. Stage the 64
+  // candidate IDs immediately after them, outside both ping-pong buffers.
+  auto blockIds = tmpBuf_.Get<int32_t>()[2 * CAND_TILE_TOKENS];
+  auto blockStarts =
+      tmpBuf_.Get<float>()[2 * CAND_TILE_TOKENS + CAND_BLOCKS_PER_TILE];
   InitSortOutBuf(globalTopkUb_[inner * topkPairWidth_], topkPairWidth_);
   PipeBarrier<PIPE_V>();
   const uint64_t candRowOff =
@@ -2217,6 +2192,17 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::ConsumeCandScoreToken(
     LocalTensor<float> curScore = (tile & 1U) ? scorePing : sortBuff;
     LocalTensor<half> curPad = (tile & 1U) ? scalePadPing : scalePad;
     LocalTensor<float> curPadF = (tile & 1U) ? scalePadFPing : scalePadF;
+    const uint32_t firstBlock = tile * CAND_BLOCKS_PER_TILE;
+    const uint32_t validBlocks =
+        Min(static_cast<uint32_t>(L) - firstBlock, CAND_BLOCKS_PER_TILE);
+    if (validBlocks == CAND_BLOCKS_PER_TILE) {
+      AscendC::DataCopyPad(
+          blockIds,
+          candidateTopkIndexInGm[candRowOff + firstBlock],
+          AscendC::DataCopyExtParams{
+              1, CAND_BLOCKS_PER_TILE * sizeof(int32_t), 0, 0, 0},
+          AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+    }
     SetWaitFlag<HardEvent::MTE2_V>(
         HardEvent::MTE2_V);  // 本 tile 的 DMA（上轮预取）→ 向量，等待≈0
     // 填充 1024 half → fp32 视图（每块 16 个，前 8 个有效）
@@ -2228,36 +2214,41 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::ConsumeCandScoreToken(
     // Keep the raw-score clamp. Invalid slots are masked after scaling.
     Mins(curScore, curScore, 1.0e30f, CAND_TILE_TOKENS);
     PipeBarrier<PIPE_V>();
-    // 每 tile 32 个候选块：块内 8 个位置 = 32B，天然满足向量操作的对齐要求。
-    // 同一次循环里做两件事（都不用 Brcb / Gather）：
-    //   1) 逻辑 token 号 = 8×块号 + j（无效块得 -8+j < 0）；
-    //   2) kscale 去填充：从 fp32 视图按 64B 步长取每块前 8 个。
-    uint64_t blkMask[2] = {0xFFULL, 0ULL};  // bit 模式：低 8 位 ⇒ 8 个 float
-    for (uint32_t b = 0U; b < CAND_BLOCKS_PER_TILE; b++) {
-      const uint32_t ci = tile * CAND_BLOCKS_PER_TILE + b;
-      int32_t c = -1;
-      if (static_cast<int32_t>(ci) < L) {
-        c = candidateTopkIndexInGm.GetValue(candRowOff + ci);
+    // Expand 64 block IDs to 512 token offsets in one vector broadcast.
+    // A partial tile must never read unused (possibly stale) candidate IDs.
+    if (validBlocks == CAND_BLOCKS_PER_TILE) {
+      AscendC::Cast(
+          blockStarts, blockIds, RoundMode::CAST_NONE, CAND_BLOCKS_PER_TILE);
+      PipeBarrier<PIPE_V>();
+      Muls(blockStarts,
+           blockStarts,
+           static_cast<float>(BLOCK_TOKENS),
+           CAND_BLOCKS_PER_TILE);
+      PipeBarrier<PIPE_V>();
+    } else {
+      SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+      for (uint32_t b = 0; b < CAND_BLOCKS_PER_TILE; ++b) {
+        const int32_t id =
+            b < validBlocks
+                ? candidateTopkIndexInGm.GetValue(candRowOff + firstBlock + b)
+                : -1;
+        blockStarts.SetValue(b, static_cast<float>(id) * BLOCK_TOKENS);
       }
-      const float seed =
-          (c >= 0) ? static_cast<float>(c * static_cast<int32_t>(BLOCK_TOKENS))
-                   : -8.0f;
-      AscendC::Adds(idxTokF[b * 8U],
-                    posPatternF[b * 8U],
-                    seed,
-                    blkMask,
-                    static_cast<uint8_t>(1),
-                    QLIV2VaServiceVec::B32RepeatParams());
-      AscendC::Adds(scaleF[b * 8U],
-                    curPadF[b * 16U],
-                    0.0f,
-                    blkMask,
-                    static_cast<uint8_t>(1),
-                    QLIV2VaServiceVec::B32RepeatParams());
+      SetWaitFlag<HardEvent::S_V>(HardEvent::S_V);
     }
+    AscendC::Brcb(idxTokF, blockStarts, CAND_BLOCKS_PER_TILE / 8, {1, 8});
+    // Scale slots contain eight fp32 values and eight padding elements.
+    AscendC::Adds(scaleF,
+                  curPadF,
+                  0.0f,
+                  64,
+                  CAND_TILE_TOKENS / 64,
+                  AscendC::UnaryRepeatParams(1, 2, 8, 16));
     PipeBarrier<PIPE_V>();
-    // v12: valid = (tok >= 0) && (tok <= V-1)：两次硬件标量比较 + 两次
-    // Select（0/1 浮点）
+    Add(idxTokF, idxTokF, posPatternF, CAND_TILE_TOKENS);
+    PipeBarrier<PIPE_V>();
+    // Each comparison produces one bit per token. Reuse the combined
+    // validity mask for both the index and the NaN-safe score selection.
     AscendC::Compares(maskA, idxTokF, 0.0f, CMPMODE::GE, CAND_TILE_TOKENS);
     PipeBarrier<PIPE_V>();
     AscendC::Compares(maskB,
@@ -2266,29 +2257,18 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::ConsumeCandScoreToken(
                       CMPMODE::LT,
                       CAND_TILE_TOKENS);  // LT(V) 等价 LE(V-1)（V 是整数）
     PipeBarrier<PIPE_V>();
-    AscendC::Select(validF,
+    auto maskWords = tmpBuf_.Get<uint16_t>()[45312U / sizeof(uint16_t)];
+    AscendC::And(maskWords,
+                 maskWords,
+                 tmpBuf_.Get<uint16_t>()[45824U / sizeof(uint16_t)],
+                 CAND_TILE_TOKENS / 16);
+    PipeBarrier<PIPE_V>();
+    AscendC::Select(idxTokF,
                     maskA,
-                    oneF,
-                    zeroF,
+                    idxTokF,
+                    invalidIndex,
                     SELMODE::VSEL_TENSOR_TENSOR_MODE,
                     CAND_TILE_TOKENS);
-    PipeBarrier<PIPE_V>();
-    AscendC::Select(validF,
-                    maskB,
-                    validF,
-                    zeroF,
-                    SELMODE::VSEL_TENSOR_TENSOR_MODE,
-                    CAND_TILE_TOKENS);
-    PipeBarrier<PIPE_V>();
-    Muls(invalid, validF, -1.0f, CAND_TILE_TOKENS);
-    PipeBarrier<PIPE_V>();
-    Adds(invalid, invalid, 1.0f, CAND_TILE_TOKENS);  // invalid = 1 - valid
-    PipeBarrier<PIPE_V>();
-    // 排序索引：有效位置 = 逻辑 token 号，无效位置 = -1（不足 topk 时按 -1
-    // 填充输出）
-    Mul(idxTokF, idxTokF, validF, CAND_TILE_TOKENS);
-    PipeBarrier<PIPE_V>();
-    Sub(idxTokF, idxTokF, invalid, CAND_TILE_TOKENS);
     PipeBarrier<PIPE_V>();
     // v9: 索引直接落到本 tile 缓冲的 idx 半区（与 score 相邻，SortAll 约定
     // layout）
@@ -2302,21 +2282,10 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::ConsumeCandScoreToken(
     PipeBarrier<PIPE_V>();
     // The final candidate block may contain unwritten key scales. Select
     // negative infinity for invalid lanes before reduction and TopK.
-    AscendC::Duplicate(tmpBuf_.Get<int32_t>()[kInvalidScratchOffset],
-                       QLIV2VaServiceVec::NEG_INF,
-                       CAND_TILE_TOKENS);
-    PipeBarrier<PIPE_V>();
     AscendC::Select(curScore,
                     maskA,
                     curScore,
-                    invalid,
-                    SELMODE::VSEL_TENSOR_TENSOR_MODE,
-                    CAND_TILE_TOKENS);
-    PipeBarrier<PIPE_V>();
-    AscendC::Select(curScore,
-                    maskB,
-                    curScore,
-                    invalid,
+                    invalidScore,
                     SELMODE::VSEL_TENSOR_TENSOR_MODE,
                     CAND_TILE_TOKENS);
     PipeBarrier<PIPE_V>();
