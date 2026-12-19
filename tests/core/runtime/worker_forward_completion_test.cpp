@@ -36,6 +36,7 @@ limitations under the License.
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/sampling/sampling_params.h"
+#include "core/framework/speculative/embedding_cache.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/transfer/kv_transfer.h"
@@ -245,6 +246,16 @@ class DFlashInputTestWorker final : public DFlashWorkerImpl {
  public:
   using DFlashWorkerImpl::DFlashWorkerImpl;
   using DFlashWorkerImpl::make_draft_query_input;
+  using DFlashWorkerImpl::prepare_decode_input;
+
+  void set_verified_batch() {
+    embedding_cache_ = std::make_unique<EmbeddingCache>(/*total_nums=*/2);
+    embedding_cache_->write_target_context(
+        /*embedding_ids=*/{0, 1},
+        /*request_ids=*/{"finished", "continuing"},
+        torch::tensor({{11, 12, -1, -1}, {21, 22, 23, -1}}, torch::kInt64));
+  }
+
   void prepare_dummy(ForwardInput& input) {
     ::xllm::prepare_dummy_input(input, *impl_);
   }
@@ -281,6 +292,40 @@ TEST(DFlashInputTest, DraftPositionsFollowTargetAxesRegardlessOfTransport) {
   rotary.input_params.attention.host.kv_seq_lens = {5};
   const auto rotary_draft = worker.make_draft_query_input(rotary);
   EXPECT_TRUE(torch::equal(rotary_draft.host_positions(), text.positions));
+}
+
+TEST(DFlashInputTest, ReorderedBatchAdvancesOnlyTheContinuingRequest) {
+  const torch::Device device(torch::kPrivateUse1, /*index=*/0);
+  ParallelArgs parallel_args(
+      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
+  runtime::Options options;
+  options.backend("llm")
+      .model_impl("python")
+      .speculative_algorithm("DFlash")
+      .num_speculative_tokens(3)
+      .enable_schedule_overlap(true);
+  DFlashInputTestWorker worker(parallel_args, device, options);
+  worker.set_verified_batch();
+
+  ForwardInput raw;
+  raw.input_params.meta.num_sequences = 2;
+  raw.input_params.embedding.embedding_ids = {1, 0};
+  raw.input_params.embedding.request_ids = {"continuing", "new"};
+  raw.input_params.embedding.linear_state_ids = {1, 0};
+  raw.input_params.attention.host.kv_seq_lens = {128, 9};
+  raw.token_ids_host = torch::tensor({-1, 45}, torch::kInt32);
+  raw.positions_host = torch::tensor({127, 8}, torch::kInt32);
+  raw.sampling_params.min_token_positions() =
+      torch::tensor({135, 10}, torch::kInt32);
+
+  const auto input = worker.prepare_decode_input(raw);
+  EXPECT_TRUE(torch::equal(input.token_ids_host, torch::tensor({23, 45})));
+  EXPECT_TRUE(torch::equal(input.positions_host, torch::tensor({129, 8})));
+  EXPECT_EQ(input.input_params.attention.host.kv_seq_lens,
+            (std::vector<int32_t>{130, 9}));
+  EXPECT_TRUE(torch::equal(input.sampling_params.min_tokens_remaining(),
+                           torch::tensor({6, 2})));
+  EXPECT_EQ(raw.input_params.attention.host.kv_seq_lens.front(), 128);
 }
 
 TEST(DFlashInputPaddingTest,
