@@ -42,10 +42,11 @@ class XllmServer final {
 
   bool start(std::unique_ptr<APIService> api_service);
   bool start(std::unique_ptr<PDService> pd_service);
-  bool start(std::shared_ptr<CollectiveService> service,
+  bool start(std::shared_ptr<CollectiveService> collective_service,
              const std::string& addr,
              const std::string& server_name);
-  bool start(std::shared_ptr<WorkerService> service, const std::string& addr);
+  bool start(std::shared_ptr<WorkerService> worker_service,
+             const std::string& addr);
   bool start(std::shared_ptr<google::protobuf::Service> service,
              const std::string& addr,
              const std::string& server_name);

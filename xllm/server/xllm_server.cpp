@@ -52,14 +52,14 @@ XllmServer::~XllmServer() {
   }
 }
 
-bool XllmServer::start(std::unique_ptr<PDService> service) {
+bool XllmServer::start(std::unique_ptr<PDService> pd_service) {
   std::string addr("");
   if (!::xllm::ServiceConfig::get_instance().host().empty()) {
     addr =
         ::xllm::ServiceConfig::get_instance().host() + ":" +
         std::to_string(::xllm::DisaggPDConfig::get_instance().disagg_pd_port());
   }
-  if (!create_server(service.get(),
+  if (!create_server(pd_service.get(),
                      addr,
                      ::xllm::DisaggPDConfig::get_instance().disagg_pd_port(),
                      "Disagg PD")) {
@@ -72,16 +72,15 @@ bool XllmServer::start(std::unique_ptr<PDService> service) {
   return true;
 }
 
-bool XllmServer::start(std::shared_ptr<CollectiveService> service,
+bool XllmServer::start(std::shared_ptr<CollectiveService> collective_service,
                        const std::string& addr,
                        const std::string& server_name) {
-  if (!create_server(
-          (google::protobuf::Service*)(service.get()), addr, -1, server_name)) {
+  if (!create_server(collective_service.get(), addr, -1, server_name)) {
     return false;
   }
 
-  running_thread_ =
-      std::make_unique<std::thread>([this, service = std::move(service)]() {
+  running_thread_ = std::make_unique<std::thread>(
+      [this, collective_service = std::move(collective_service)]() {
         has_initialized_ = true;
         server_->Join();
       });
@@ -89,13 +88,10 @@ bool XllmServer::start(std::shared_ptr<CollectiveService> service,
   return true;
 }
 
-bool XllmServer::start(std::shared_ptr<WorkerService> service,
+bool XllmServer::start(std::shared_ptr<WorkerService> worker_service,
                        const std::string& addr) {
-  worker_service_ = service;
-  return create_server(static_cast<google::protobuf::Service*>(service.get()),
-                       addr,
-                       -1,
-                       "DistributeWorker");
+  worker_service_ = worker_service;
+  return create_server(worker_service.get(), addr, -1, "DistributeWorker");
 }
 
 bool XllmServer::start(std::shared_ptr<google::protobuf::Service> service,
@@ -167,8 +163,8 @@ void XllmServer::stop() {
   server_->Stop(0);
   // Join waits for result RPC closures, which may need a shutdown wakeup.
   // Retain the externally owned service while issuing that notification.
-  if (auto service = worker_service_.lock(); service != nullptr) {
-    service->begin_shutdown();
+  if (auto worker_service = worker_service_.lock(); worker_service != nullptr) {
+    worker_service->begin_shutdown();
   }
   server_->Join();
 }

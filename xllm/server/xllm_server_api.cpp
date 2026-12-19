@@ -108,12 +108,12 @@ void wait_for_quit_signal() {
 }
 }  // namespace
 
-bool XllmServer::start(std::unique_ptr<APIService> service) {
+bool XllmServer::start(std::unique_ptr<APIService> api_service) {
   server_ = std::make_unique<brpc::Server>();
   if (const char* routes = get_api_service_routes_for_current_mode();
       routes != nullptr) {
     if (server_->AddService(
-            service.get(), brpc::SERVER_DOESNT_OWN_SERVICE, routes) != 0) {
+            api_service.get(), brpc::SERVER_DOESNT_OWN_SERVICE, routes) != 0) {
       LOG(ERROR) << "Fail to add api service";
       return false;
     }
@@ -159,7 +159,7 @@ bool XllmServer::start(std::unique_ptr<APIService> service) {
   LOG(INFO) << "     Shutting down";
   LOG(INFO) << "     Waiting for application shutdown.";
 
-  service->prepare_for_shutdown();
+  api_service->prepare_for_shutdown();
   stop();
 
   LOG(INFO) << "     Application shutdown complete.";
