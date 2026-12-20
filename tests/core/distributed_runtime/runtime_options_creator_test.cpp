@@ -172,6 +172,26 @@ TEST_P(RuntimeOptionsCreatorTest, PreservesDisaggregatedPdIdentity) {
   EXPECT_EQ(actual.server_idx(), 42);
 }
 
+TEST_P(RuntimeOptionsCreatorTest, EmbeddingOutputUsesInstanceSettings) {
+  ModelConfig& config = ModelConfig::get_instance();
+  config.enable_return_mm_full_embeddings(/*value=*/false)
+      .enable_return_embedding_modality_tags(/*value=*/false);
+  options_.enable_return_mm_full_embeddings(/*value=*/true)
+      .enable_return_embedding_modality_tags(/*value=*/true);
+  const runtime::Options full_output = create_runtime_options(options_, {});
+
+  config.enable_return_mm_full_embeddings(/*value=*/true)
+      .enable_return_embedding_modality_tags(/*value=*/true);
+  Options defaults;
+  defaults.backend(GetParam());
+  const runtime::Options pooled_output = create_runtime_options(defaults, {});
+
+  EXPECT_TRUE(full_output.enable_return_mm_full_embeddings());
+  EXPECT_TRUE(full_output.enable_return_embedding_modality_tags());
+  EXPECT_FALSE(pooled_output.enable_return_mm_full_embeddings());
+  EXPECT_FALSE(pooled_output.enable_return_embedding_modality_tags());
+}
+
 TEST_P(RuntimeOptionsCreatorTest, ModelImplementationFollowsEachInstance) {
   ModelConfig& config = ModelConfig::get_instance();
   config.model_impl(/*value=*/"native");

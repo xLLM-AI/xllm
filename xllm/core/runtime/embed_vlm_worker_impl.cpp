@@ -86,8 +86,7 @@ std::optional<ForwardOutput> EmbedVLMWorkerImpl::step(
   SampleOutput sample_output;
   if (sampling_params.num_sample_seqs() > 0 &&
       input.sampling_params.is_embeddings()) {
-    if (::xllm::ModelConfig::get_instance()
-            .enable_return_mm_full_embeddings()) {
+    if (options_.enable_return_mm_full_embeddings()) {
       const auto& q_cu_seq_lens =
           input.input_params.attention.host.q_cu_seq_lens;
       sample_output.mm_embeddings.reserve(

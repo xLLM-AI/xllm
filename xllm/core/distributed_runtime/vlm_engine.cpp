@@ -62,15 +62,11 @@ limitations under the License.
 
 namespace xllm {
 
-namespace {
-
-void attach_embedding_output_metadata(const ModelArgs& args,
-                                      const std::vector<Sequence*>& sequences,
-                                      RawForwardOutput& output) {
-  if (!ModelConfig::get_instance().enable_return_embedding_modality_tags()) {
-    return;
-  }
-  if (!ModelConfig::get_instance().enable_return_mm_full_embeddings() ||
+void VLMEngine::attach_embedding_output_metadata(
+    const std::vector<Sequence*>& sequences,
+    RawForwardOutput& output) const {
+  if (!options_.enable_return_embedding_modality_tags() ||
+      !options_.enable_return_mm_full_embeddings() ||
       output.outputs.size() != sequences.size()) {
     return;
   }
@@ -98,18 +94,16 @@ void attach_embedding_output_metadata(const ModelArgs& args,
     const auto tokens = sequence.tokens();
     for (size_t index = 0; index < sequence.num_prompt_tokens(); ++index) {
       const int32_t token_id = tokens[index];
-      const bool is_vision_token = token_id == args.vision_start_token_id() ||
-                                   token_id == args.vision_end_token_id() ||
-                                   token_id == args.image_token_id() ||
-                                   token_id == args.video_token_id();
+      const bool is_vision_token = token_id == args_.vision_start_token_id() ||
+                                   token_id == args_.vision_end_token_id() ||
+                                   token_id == args_.image_token_id() ||
+                                   token_id == args_.video_token_id();
       modality_tags.emplace_back(is_vision_token ? 0 : 1);
     }
     sample_output.mm_embeddings_metadata["token_tags"] =
         torch::tensor(modality_tags, torch::kInt64);
   }
 }
-
-}  // namespace
 
 VLMEngine::VLMEngine(
     const runtime::Options& options,
@@ -475,8 +469,7 @@ ForwardOutput VLMEngine::step(BatchGroup& batch) {
   outputs.reserve(dp_size_);
   for (size_t dp_rank = 0; dp_rank < batch.size(); ++dp_rank) {
     auto& output = results[dp_rank * dp_local_size_].value().value();
-    attach_embedding_output_metadata(
-        args_, batch[dp_rank].get_sequences(), output);
+    attach_embedding_output_metadata(batch[dp_rank].get_sequences(), output);
     outputs.emplace_back(std::move(output));
   }
   batch.apply_outputs(outputs,
@@ -514,8 +507,8 @@ std::vector<RawForwardOutput> VLMEngine::collect_step_outputs(
   }
 
   for (size_t dp_rank = 0; dp_rank < batch.size(); ++dp_rank) {
-    attach_embedding_output_metadata(
-        args_, batch[dp_rank].get_sequences(), raw_forward_outputs[dp_rank]);
+    attach_embedding_output_metadata(batch[dp_rank].get_sequences(),
+                                     raw_forward_outputs[dp_rank]);
   }
   return raw_forward_outputs;
 }
