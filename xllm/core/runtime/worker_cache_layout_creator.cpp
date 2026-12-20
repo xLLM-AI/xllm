@@ -16,6 +16,7 @@ limitations under the License.
 #include "core/runtime/worker_cache_layout_creator.h"
 
 #include "core/framework/parallel_state/parallel_args.h"
+#include "core/kv_cache/layout/kpool_cache_policy.h"
 #include "core/kv_cache/layout/kv_cache_layout_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/runtime/options.h"
@@ -55,6 +56,23 @@ ModelCacheLayout create_worker_cache_layout(const ModelArgs& model_args,
     layout_options.kpool_tail_len = cache_shape.kpool_tail_shape()[2];
   }
   return ModelCacheLayout::for_storage(model_args, layout_options);
+}
+
+std::optional<ModelCacheLayout> try_create_worker_cache_layout(
+    const ModelArgs& model_args,
+    const runtime::Options& options,
+    const ParallelArgs& parallel_args,
+    const KVCacheShape& cache_shape,
+    torch::ScalarType dtype) {
+  if (validate_kpool_layout(model_args,
+                            cache_shape.kpool_layout(),
+                            options.block_size(),
+                            dtype,
+                            options.indexer_cache_dtype() == "int8")) {
+    return std::nullopt;
+  }
+  return create_worker_cache_layout(
+      model_args, options, parallel_args, cache_shape, dtype);
 }
 
 }  // namespace xllm

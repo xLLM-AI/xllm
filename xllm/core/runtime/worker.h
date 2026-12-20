@@ -70,6 +70,11 @@ class Worker {
 
   std::tuple<int64_t, int64_t> estimate_kv_cache_capacity();
 
+  std::optional<ModelCacheLayout> resolve_cache_layout(
+      const KVCacheShape& shape) const {
+    return impl_->resolve_cache_layout(shape);
+  }
+
   // allocate kv cache. blocking call
   bool allocate_kv_cache(const KVCacheShape& kv_cache_shape);
 

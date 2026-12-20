@@ -15,7 +15,14 @@ limitations under the License.
 
 #pragma once
 
+#include <torch/types.h>
+
+#include <cstdint>
+#include <optional>
+#include <string>
+
 #include "core/framework/model/model_args.h"
+#include "core/kv_cache/layout/cache_layout_types.h"
 
 namespace xllm {
 
@@ -31,6 +38,31 @@ inline bool uses_compressed_kpool_tail_cache(const ModelArgs& args) {
   (void)args;
   return false;
 #endif
+}
+
+inline std::optional<std::string> validate_kpool_layout(const ModelArgs& args,
+                                                        KPoolCacheLayout layout,
+                                                        int64_t block_size,
+                                                        torch::ScalarType dtype,
+                                                        bool quantized_index) {
+  const bool compressed = layout == KPoolCacheLayout::COMPRESSED_WITH_TAIL;
+  if (!args.index_kpool_compress() ||
+      (!compressed && args.index_n_heads() <= 0)) {
+    return std::nullopt;
+  }
+  if (quantized_index) {
+    return "KPool cache layouts do not support indexer_cache_dtype=\"int8\".";
+  }
+  if (args.index_kpool() <= 0) {
+    return "KPool requires index_kpool > 0.";
+  }
+  if (compressed && block_size % args.index_kpool() != 0) {
+    return "Index cache block size must hold whole KPool pools.";
+  }
+  if (compressed && dtype != torch::kBFloat16) {
+    return "Compressed KPool requires BF16 storage.";
+  }
+  return std::nullopt;
 }
 
 }  // namespace xllm

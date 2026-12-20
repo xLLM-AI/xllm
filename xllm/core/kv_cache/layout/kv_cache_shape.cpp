@@ -294,22 +294,31 @@ void KVCacheShape::to_proto(proto::KVCacheShape* proto_shape) const {
 }
 
 KVCacheShape KVCacheShape::from_proto(const proto::KVCacheShape& proto_shape) {
+  auto shape = try_from_proto(proto_shape);
+  CHECK(shape.has_value()) << "Invalid KV cache shape";
+  return std::move(*shape);
+}
+
+std::optional<KVCacheShape> KVCacheShape::try_from_proto(
+    const proto::KVCacheShape& proto_shape) {
+  if (proto_shape.shared_slab_count() < 0 ||
+      proto_shape.shared_draft_layers() < 0 ||
+      (proto_shape.kpool_layout() !=
+           static_cast<int32_t>(KPoolCacheLayout::PACKED) &&
+       proto_shape.kpool_layout() !=
+           static_cast<int32_t>(KPoolCacheLayout::COMPRESSED_WITH_TAIL)) ||
+      (proto_shape.kpool_tail_shape_size() != 0 &&
+       proto_shape.kpool_tail_shape_size() != 4)) {
+    return std::nullopt;
+  }
   KVCacheShape kv_cache_shape;
   kv_cache_shape.shared_fabric_host_storage_ =
       proto_shape.shared_fabric_host_storage();
-  CHECK_GE(proto_shape.shared_slab_count(), 0);
   kv_cache_shape.shared_slab_count_ = proto_shape.shared_slab_count();
-  CHECK_GE(proto_shape.shared_draft_layers(), 0);
   kv_cache_shape.shared_draft_layers_ = proto_shape.shared_draft_layers();
-  CHECK(proto_shape.kpool_layout() ==
-            static_cast<int32_t>(KPoolCacheLayout::PACKED) ||
-        proto_shape.kpool_layout() ==
-            static_cast<int32_t>(KPoolCacheLayout::COMPRESSED_WITH_TAIL))
-      << "unknown kpool_layout=" << proto_shape.kpool_layout();
   kv_cache_shape.kpool_layout_ =
       static_cast<KPoolCacheLayout>(proto_shape.kpool_layout());
   if (proto_shape.kpool_tail_shape_size() > 0) {
-    CHECK_EQ(proto_shape.kpool_tail_shape_size(), 4);
     kv_cache_shape.kpool_tail_shape_ =
         repeated_field_to_vector(proto_shape.kpool_tail_shape());
   }

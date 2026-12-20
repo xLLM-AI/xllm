@@ -34,7 +34,8 @@ class ShmChannel final : public CommChannel {
 
   bool hello() override;
 
-  bool allocate_kv_cache(const KVCacheShape& kv_cache_shape) override;
+  bool allocate_kv_cache(const KVCacheShape& kv_cache_shape,
+                         const ModelCacheLayout* layout = nullptr) override;
 
   void get_store_key_layout(proto::StoreKeyLayout* layout) override;
 
@@ -83,7 +84,8 @@ class ShmChannel final : public CommChannel {
   bool process_group_test() override;
 
   bool allocate_kv_cache_with_transfer(
-      const KVCacheShape& kv_cache_shape) override;
+      const KVCacheShape& kv_cache_shape,
+      const ModelCacheLayout* layout = nullptr) override;
 
   void transfer_kv_blocks(
       const std::vector<BlockTransferInfo>& block_transfer_info,

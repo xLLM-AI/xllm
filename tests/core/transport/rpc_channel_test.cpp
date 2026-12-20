@@ -22,11 +22,13 @@ limitations under the License.
 #include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <mutex>
 
 #include "core/distributed_runtime/remote_worker.h"
+#include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/transport/worker_transport.h"
 #include "core/util/tensor_codec.h"
 #include "runtime/forward_params.h"
@@ -41,7 +43,41 @@ class ModelRoutingService final : public proto::DistributeWorker {
              proto::Status* response,
              google::protobuf::Closure* done) override {
     brpc::ClosureGuard guard(done);
+    const uint32_t version = advertised_version_.load();
+    if (version != 0) {
+      response->set_cache_allocation_version(version);
+    }
     response->set_ok(true);
+  }
+
+  void advertise_allocation_version(uint32_t version) {
+    advertised_version_ = version;
+  }
+
+  int32_t legacy_allocations() const { return legacy_allocations_.load(); }
+  int32_t versioned_allocations() const {
+    return versioned_allocations_.load();
+  }
+
+  void AllocateKVCache(google::protobuf::RpcController* /*controller*/,
+                       const proto::AllocateKVCacheRequest* request,
+                       proto::Status* response,
+                       google::protobuf::Closure* done) override {
+    brpc::ClosureGuard guard(done);
+    if (request->has_allocation()) {
+      ++versioned_allocations_;
+      EXPECT_EQ(request->allocation().version(), 1u);
+    } else {
+      ++legacy_allocations_;
+    }
+    response->set_ok(!request->kv_cache_shape().key_cache_shape().empty());
+  }
+
+  void AllocateKVCacheWithTransfer(google::protobuf::RpcController* controller,
+                                   const proto::AllocateKVCacheRequest* request,
+                                   proto::Status* response,
+                                   google::protobuf::Closure* done) override {
+    AllocateKVCache(controller, request, response, done);
   }
 
   void TransferBlocks(google::protobuf::RpcController* /*controller*/,
@@ -202,6 +238,9 @@ class ModelRoutingService final : public proto::DistributeWorker {
   }
 
  private:
+  std::atomic<uint32_t> advertised_version_{0};
+  std::atomic<int32_t> legacy_allocations_{0};
+  std::atomic<int32_t> versioned_allocations_{0};
   std::mutex restore_mutex_;
   uint64_t restore_batch_id_ = 0;
   uint32_t registration_count_ = 0;
@@ -234,6 +273,39 @@ class RpcChannelTest : public ::testing::Test {
   RpcChannel rpc_;
   CommChannel& channel_ = rpc_;
 };
+
+TEST_F(RpcChannelTest, NegotiatesCacheAllocationBeforeSendingMetadata) {
+  ModelArgs args;
+  args.n_layers(2).n_heads(4).n_kv_heads(2).head_dim(16);
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  const ModelCacheLayout layout(args, options);
+  KVCacheCapacity capacity;
+  capacity.n_blocks(8);
+  const KVCacheShape shape(capacity, layout);
+
+  service_.advertise_allocation_version(/*version=*/1);
+  ASSERT_TRUE(channel_.hello());
+  EXPECT_TRUE(channel_.allocate_kv_cache(shape));
+  EXPECT_TRUE(channel_.allocate_kv_cache_with_transfer(shape));
+  EXPECT_EQ(service_.legacy_allocations(), 2);
+  EXPECT_TRUE(channel_.allocate_kv_cache(shape, &layout));
+  EXPECT_TRUE(channel_.allocate_kv_cache_with_transfer(shape, &layout));
+  EXPECT_EQ(service_.versioned_allocations(), 2);
+
+  // A new handshake must discard earlier support. An old worker would
+  // silently accept a request containing fields it does not understand.
+  for (const uint32_t version : {0u, 2u}) {
+    SCOPED_TRACE(version);
+    service_.advertise_allocation_version(version);
+    ASSERT_TRUE(channel_.hello());
+    EXPECT_FALSE(channel_.allocate_kv_cache(shape, &layout));
+    EXPECT_FALSE(channel_.allocate_kv_cache_with_transfer(shape, &layout));
+    EXPECT_TRUE(channel_.allocate_kv_cache(shape));
+  }
+  EXPECT_EQ(service_.legacy_allocations(), 4);
+  EXPECT_EQ(service_.versioned_allocations(), 2);
+}
 
 TEST_F(RpcChannelTest, RoutesLLMInputToItsOwnRpc) {
   ForwardInput input;

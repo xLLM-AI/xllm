@@ -23,6 +23,7 @@ limitations under the License.
 #include <cstdint>
 
 #include "common/global_flags.h"
+#include "core/distributed_runtime/kv_cache_allocation_codec.h"
 #include "core/distributed_runtime/worker_model_codec.h"
 #include "core/kv_cache/transfer/kv_transport_codec.h"
 #include "core/runtime/forward_input_encoding.h"
@@ -46,6 +47,7 @@ bool RpcChannel::init_brpc(const std::string& server_address) {
 }
 
 bool RpcChannel::hello() {
+  cache_allocation_version_.reset();
   proto::Status req;
   proto::Status resp;
   brpc::Controller cntl;
@@ -55,6 +57,9 @@ bool RpcChannel::hello() {
   if (cntl.Failed() || !resp.ok()) {
     LOG(ERROR) << "Hello request failed: " << cntl.ErrorText();
     return false;
+  }
+  if (resp.has_cache_allocation_version()) {
+    cache_allocation_version_ = resp.cache_allocation_version();
   }
   return true;
 }
@@ -76,14 +81,15 @@ bool RpcChannel::check_health() {
   return resp.ok();
 }
 
-bool RpcChannel::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
-  if (!kv_cache_shape.has_key_cache_shape() ||
-      kv_cache_shape.key_cache_shape().empty()) {
-    LOG(ERROR) << "allocate_kv_cache failed: key cache shape is empty";
+bool RpcChannel::allocate_kv_cache(const KVCacheShape& kv_cache_shape,
+                                   const ModelCacheLayout* layout) {
+  proto::AllocateKVCacheRequest request;
+  const Status status = encode_kv_cache_request(
+      kv_cache_shape, layout, cache_allocation_version_, &request);
+  if (!status.ok()) {
+    LOG(ERROR) << status.message();
     return false;
   }
-  proto::AllocateKVCacheRequest request;
-  kv_cache_shape.to_proto(request.mutable_kv_cache_shape());
 
   proto::Status s;
   brpc::Controller cntl;
@@ -280,15 +286,15 @@ bool RpcChannel::process_group_test() {
 }
 
 bool RpcChannel::allocate_kv_cache_with_transfer(
-    const KVCacheShape& kv_cache_shape) {
-  if (!kv_cache_shape.has_key_cache_shape() ||
-      kv_cache_shape.key_cache_shape().empty()) {
-    LOG(ERROR)
-        << "AllocateKVCacheWithTransfer failed: key cache shape is empty";
+    const KVCacheShape& kv_cache_shape,
+    const ModelCacheLayout* layout) {
+  proto::AllocateKVCacheRequest request;
+  const Status status = encode_kv_cache_request(
+      kv_cache_shape, layout, cache_allocation_version_, &request);
+  if (!status.ok()) {
+    LOG(ERROR) << status.message();
     return false;
   }
-  proto::AllocateKVCacheRequest request;
-  kv_cache_shape.to_proto(request.mutable_kv_cache_shape());
 
   proto::Status s;
   brpc::Controller cntl;

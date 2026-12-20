@@ -49,8 +49,9 @@ WorkerTransport::~WorkerTransport() = default;
 
 bool WorkerTransport::hello() { return channel_->hello(); }
 
-bool WorkerTransport::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
-  return channel_->allocate_kv_cache(kv_cache_shape);
+bool WorkerTransport::allocate_kv_cache(const KVCacheShape& kv_cache_shape,
+                                        const ModelCacheLayout* layout) {
+  return channel_->allocate_kv_cache(kv_cache_shape, layout);
 }
 
 void WorkerTransport::get_store_key_layout(proto::StoreKeyLayout* layout) {
@@ -128,8 +129,9 @@ bool WorkerTransport::process_group_test() {
 }
 
 bool WorkerTransport::allocate_kv_cache_with_transfer(
-    const KVCacheShape& kv_cache_shape) {
-  return channel_->allocate_kv_cache_with_transfer(kv_cache_shape);
+    const KVCacheShape& kv_cache_shape,
+    const ModelCacheLayout* layout) {
+  return channel_->allocate_kv_cache_with_transfer(kv_cache_shape, layout);
 }
 
 void WorkerTransport::transfer_kv_blocks(

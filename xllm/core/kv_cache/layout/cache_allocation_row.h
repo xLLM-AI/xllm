@@ -26,13 +26,14 @@ limitations under the License.
 
 namespace xllm {
 
+// Pinned to KVCacheAllocation.Storage.Packing on the worker wire.
 enum class CachePacking : int8_t {
-  PLAIN,
-  NZ,
-  MLA_C8,
-  MLA_CONCAT,
-  KPOOL,
-  MERGED_STATE,
+  PLAIN = 0,
+  NZ = 1,
+  MLA_C8 = 2,
+  MLA_CONCAT = 3,
+  KPOOL = 4,
+  MERGED_STATE = 5,
 };
 
 // A view narrows the last dimension in elements and retains the parent strides.

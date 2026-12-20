@@ -104,6 +104,8 @@ class WorkerImpl {
   }
 
   KVCacheCreateOptions shared_kv_cache_layout() const;
+  virtual std::optional<ModelCacheLayout> resolve_cache_layout(
+      const KVCacheShape& shape) const;
   const ModelCacheLayout& cache_layout() const { return *cache_layout_; }
 
   // allocate kv cache. blocking call

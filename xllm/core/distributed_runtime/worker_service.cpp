@@ -32,6 +32,7 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "common/types.h"
+#include "core/distributed_runtime/kv_cache_allocation_codec.h"
 #include "core/distributed_runtime/worker_model_codec.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/speculative/metrics.h"
@@ -388,6 +389,7 @@ void WorkerService::Hello(::google::protobuf::RpcController* controller,
   if (!initialized_) {
     ctrl->SetFailed("Server is not initialized");
   } else {
+    response->set_cache_allocation_version(kKVCacheAllocationVersion);
     response->set_ok(true);
   }
   return;
@@ -924,32 +926,45 @@ void WorkerService::AllocateKVCache(
     const proto::AllocateKVCacheRequest* request,
     proto::Status* response,
     ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, request, response, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    const KVCacheShape kv_cache_shape =
-        KVCacheShape::from_proto(request->kv_cache_shape());
-    auto future = worker_->allocate_kv_cache_async(kv_cache_shape);
-    bool status = std::move(future).get();
-    response->set_ok(status);
-  });
-  return;
+  allocate_kv_cache(
+      controller, request, response, done, /*with_transfer=*/false);
 }
 
 void WorkerService::AllocateKVCacheWithTransfer(
     ::google::protobuf::RpcController* controller,
-    const proto::AllocateKVCacheRequest* req,
-    proto::Status* resp,
+    const proto::AllocateKVCacheRequest* request,
+    proto::Status* response,
     ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, req, resp, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    const KVCacheShape kv_cache_shape =
-        KVCacheShape::from_proto(req->kv_cache_shape());
-    auto future =
-        worker_->allocate_kv_cache_with_transfer_async(kv_cache_shape);
-    bool status = std::move(future).get();
-    resp->set_ok(status);
-  });
-  return;
+  allocate_kv_cache(
+      controller, request, response, done, /*with_transfer=*/true);
+}
+
+void WorkerService::allocate_kv_cache(
+    ::google::protobuf::RpcController* controller,
+    const proto::AllocateKVCacheRequest* request,
+    proto::Status* response,
+    ::google::protobuf::Closure* done,
+    bool with_transfer) {
+  threadpool_->schedule(
+      [this, controller, request, response, done, with_transfer] {
+        brpc::ClosureGuard done_guard(done);
+        KVCacheShape shape;
+        const Status status = decode_kv_cache_request(
+            *request,
+            [this](const KVCacheShape& shape) {
+              return worker_->resolve_cache_layout(shape);
+            },
+            &shape);
+        if (!status.ok()) {
+          controller->SetFailed(status.message());
+          return;
+        }
+        auto future =
+            with_transfer
+                ? worker_->allocate_kv_cache_with_transfer_async(shape)
+                : worker_->allocate_kv_cache_async(shape);
+        response->set_ok(std::move(future).get());
+      });
 }
 
 void WorkerService::GetStoreKeyLayout(::google::protobuf::RpcController*,

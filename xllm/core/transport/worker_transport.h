@@ -46,7 +46,8 @@ class WorkerTransport final {
 
   bool hello();
 
-  bool allocate_kv_cache(const KVCacheShape& kv_cache_shape);
+  bool allocate_kv_cache(const KVCacheShape& kv_cache_shape,
+                         const ModelCacheLayout* layout = nullptr);
 
   void get_store_key_layout(proto::StoreKeyLayout* layout);
 
@@ -92,7 +93,9 @@ class WorkerTransport final {
 
   bool process_group_test();
 
-  bool allocate_kv_cache_with_transfer(const KVCacheShape& kv_cache_shape);
+  bool allocate_kv_cache_with_transfer(
+      const KVCacheShape& kv_cache_shape,
+      const ModelCacheLayout* layout = nullptr);
 
   void transfer_kv_blocks(
       const std::vector<BlockTransferInfo>& block_transfer_info,
