@@ -25,7 +25,8 @@ limitations under the License.
 
 namespace brpc {
 class Server;
-}
+struct ServerOptions;
+}  // namespace brpc
 
 namespace xllm {
 
@@ -42,10 +43,11 @@ class XllmServer final {
 
   bool start(std::unique_ptr<APIService> api_service);
   bool start(std::unique_ptr<PDService> pd_service);
-  bool start(std::shared_ptr<CollectiveService> service,
+  bool start(std::shared_ptr<CollectiveService> collective_service,
              const std::string& addr,
              const std::string& server_name);
-  bool start(std::shared_ptr<WorkerService> service, const std::string& addr);
+  bool start(std::shared_ptr<WorkerService> worker_service,
+             const std::string& addr);
   bool start(std::shared_ptr<google::protobuf::Service> service,
              const std::string& addr,
              const std::string& server_name);
@@ -59,6 +61,7 @@ class XllmServer final {
 
  private:
   DISALLOW_COPY_AND_ASSIGN(XllmServer);
+  static brpc::ServerOptions make_server_options();
   bool create_server(google::protobuf::Service* service,
                      const std::string& addr,
                      int port,
