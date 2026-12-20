@@ -81,25 +81,46 @@ bool RpcChannel::check_health() {
   return resp.ok();
 }
 
-bool RpcChannel::allocate_kv_cache(const KVCacheShape& kv_cache_shape,
+bool RpcChannel::allocate_kv_cache(const KVCacheShape& shape,
                                    const ModelCacheLayout* layout) {
+  return send_kv_cache_request(shape, layout, /*with_transfer=*/false);
+}
+
+bool RpcChannel::allocate_kv_cache_with_transfer(
+    const KVCacheShape& shape,
+    const ModelCacheLayout* layout) {
+  return send_kv_cache_request(shape, layout, /*with_transfer=*/true);
+}
+
+bool RpcChannel::send_kv_cache_request(const KVCacheShape& shape,
+                                       const ModelCacheLayout* layout,
+                                       bool with_transfer) {
+  if (layout && cache_allocation_version_ != KVCacheAllocationCodec::kVersion) {
+    LOG(ERROR) << "Worker does not support KV cache allocation v"
+               << KVCacheAllocationCodec::kVersion;
+    return false;
+  }
+  const KVCacheAllocationCodec codec;
   proto::AllocateKVCacheRequest request;
-  const Status status = encode_kv_cache_request(
-      kv_cache_shape, layout, cache_allocation_version_, &request);
+  const Status status = codec.encode(shape, layout, &request);
   if (!status.ok()) {
     LOG(ERROR) << status.message();
     return false;
   }
 
-  proto::Status s;
+  proto::Status response;
   brpc::Controller cntl;
-  stub_->AllocateKVCache(&cntl, &request, &s, nullptr);
-
-  if (cntl.Failed() || !s.ok()) {
-    LOG(ERROR) << "allocate_kv_cache failed: " << cntl.ErrorText();
+  if (with_transfer) {
+    stub_->AllocateKVCacheWithTransfer(&cntl, &request, &response, nullptr);
+  } else {
+    stub_->AllocateKVCache(&cntl, &request, &response, nullptr);
+  }
+  if (cntl.Failed() || !response.ok()) {
+    LOG(ERROR) << (with_transfer ? "AllocateKVCacheWithTransfer"
+                                 : "AllocateKVCache")
+               << " failed: " << cntl.ErrorText();
     return false;
   }
-
   return true;
 }
 
@@ -280,28 +301,6 @@ bool RpcChannel::process_group_test() {
   stub_->ProcessGroupTest(&cntl, &req, &s, nullptr);
   if (cntl.Failed() || !s.ok()) {
     LOG(ERROR) << "process_group_test failed: " << cntl.ErrorText();
-    return false;
-  }
-  return true;
-}
-
-bool RpcChannel::allocate_kv_cache_with_transfer(
-    const KVCacheShape& kv_cache_shape,
-    const ModelCacheLayout* layout) {
-  proto::AllocateKVCacheRequest request;
-  const Status status = encode_kv_cache_request(
-      kv_cache_shape, layout, cache_allocation_version_, &request);
-  if (!status.ok()) {
-    LOG(ERROR) << status.message();
-    return false;
-  }
-
-  proto::Status s;
-  brpc::Controller cntl;
-  stub_->AllocateKVCacheWithTransfer(&cntl, &request, &s, nullptr);
-
-  if (cntl.Failed() || !s.ok()) {
-    LOG(ERROR) << "AllocateKVCacheWithTransfer failed: " << cntl.ErrorText();
     return false;
   }
   return true;

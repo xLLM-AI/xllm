@@ -54,6 +54,9 @@ class ModelRoutingService final : public proto::DistributeWorker {
     advertised_version_ = version;
   }
 
+  int32_t allocations_with_transfer() const {
+    return allocations_with_transfer_.load();
+  }
   int32_t legacy_allocations() const { return legacy_allocations_.load(); }
   int32_t versioned_allocations() const {
     return versioned_allocations_.load();
@@ -77,6 +80,7 @@ class ModelRoutingService final : public proto::DistributeWorker {
                                    const proto::AllocateKVCacheRequest* request,
                                    proto::Status* response,
                                    google::protobuf::Closure* done) override {
+    ++allocations_with_transfer_;
     AllocateKVCache(controller, request, response, done);
   }
 
@@ -239,6 +243,7 @@ class ModelRoutingService final : public proto::DistributeWorker {
 
  private:
   std::atomic<uint32_t> advertised_version_{0};
+  std::atomic<int32_t> allocations_with_transfer_{0};
   std::atomic<int32_t> legacy_allocations_{0};
   std::atomic<int32_t> versioned_allocations_{0};
   std::mutex restore_mutex_;
@@ -287,10 +292,14 @@ TEST_F(RpcChannelTest, NegotiatesCacheAllocationBeforeSendingMetadata) {
   service_.advertise_allocation_version(/*version=*/1);
   ASSERT_TRUE(channel_.hello());
   EXPECT_TRUE(channel_.allocate_kv_cache(shape));
+  EXPECT_EQ(service_.allocations_with_transfer(), 0);
   EXPECT_TRUE(channel_.allocate_kv_cache_with_transfer(shape));
+  EXPECT_EQ(service_.allocations_with_transfer(), 1);
   EXPECT_EQ(service_.legacy_allocations(), 2);
   EXPECT_TRUE(channel_.allocate_kv_cache(shape, &layout));
+  EXPECT_EQ(service_.allocations_with_transfer(), 1);
   EXPECT_TRUE(channel_.allocate_kv_cache_with_transfer(shape, &layout));
+  EXPECT_EQ(service_.allocations_with_transfer(), 2);
   EXPECT_EQ(service_.versioned_allocations(), 2);
 
   // A new handshake must discard earlier support. An old worker would
@@ -303,6 +312,7 @@ TEST_F(RpcChannelTest, NegotiatesCacheAllocationBeforeSendingMetadata) {
     EXPECT_FALSE(channel_.allocate_kv_cache_with_transfer(shape, &layout));
     EXPECT_TRUE(channel_.allocate_kv_cache(shape));
   }
+  EXPECT_EQ(service_.allocations_with_transfer(), 2);
   EXPECT_EQ(service_.legacy_allocations(), 4);
   EXPECT_EQ(service_.versioned_allocations(), 2);
 }

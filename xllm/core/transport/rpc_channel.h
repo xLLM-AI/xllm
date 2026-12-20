@@ -130,6 +130,10 @@ class RpcChannel final : public CommChannel {
   bool stop_profile() override;
 
  private:
+  bool send_kv_cache_request(const KVCacheShape& shape,
+                             const ModelCacheLayout* layout,
+                             bool with_transfer);
+
   bool execute_llm_model_with_brpc(
       const ForwardInput& input,
       folly::Promise<std::optional<RawForwardOutput>>& promise,

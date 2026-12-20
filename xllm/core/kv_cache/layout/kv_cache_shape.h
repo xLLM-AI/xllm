@@ -76,6 +76,7 @@ class KVCacheShape final {
   bool shared_fabric_host_storage() const {
     return shared_fabric_host_storage_;
   }
+  bool matches_layout(const ModelCacheLayout& layout) const;
   void print_shapes() const;
 
   void to_proto(proto::KVCacheShape* proto_shape) const;
@@ -84,6 +85,8 @@ class KVCacheShape final {
   static KVCacheShape from_proto(const proto::KVCacheShape& proto_shape);
 
  private:
+  bool operator==(const KVCacheShape&) const = default;
+
   bool shared_fabric_host_storage_ = false;
   enum class ShapeKind : int8_t {
     NORMAL = 0,
