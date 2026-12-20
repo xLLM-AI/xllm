@@ -38,7 +38,6 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/load_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/scheduler_config.h"
@@ -149,8 +148,7 @@ VLMMaster::VLMMaster(const Options& options)
 #endif
   options_.validate(model_type);
   options_.enable_mla(should_enable_mla(model_type, options_.backend()));
-  const bool is_python_model = ModelConfig::is_python_model_impl(
-      ModelConfig::get_instance().model_impl());
+  const bool is_python_model = options_.uses_python_model();
   CHECK(!options_.enable_disagg_pd() ||
         options_.kv_cache_transfer_mode() == "PUSH" ||
         (is_python_model && options_.kv_cache_transfer_mode() == "PULL"))

@@ -24,7 +24,6 @@ limitations under the License.
 #include "core/distributed_runtime/master.h"
 #include "core/distributed_runtime/master_factory.h"
 #include "core/distributed_runtime/vlm_master.h"
-#include "core/framework/config/model_config.h"
 
 namespace xllm {
 
@@ -160,8 +159,7 @@ bool MasterManager::fork_master(const Options& options,
   const MasterHandle primary_master = default_master();
   const bool is_python_vlm =
       dynamic_cast<VLMMaster*>(primary_master.get()) != nullptr &&
-      ModelConfig::is_python_model_impl(
-          ModelConfig::get_instance().model_impl());
+      primary_master->options().uses_python_model();
   if (dynamic_cast<LLMMaster*>(primary_master.get()) == nullptr &&
       !is_python_vlm) {
     if (error_message != nullptr) {
