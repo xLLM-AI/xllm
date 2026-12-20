@@ -142,7 +142,7 @@ def _draft_config() -> dict:
 def test_incoai_qwen38_dflash2_geometry() -> None:
     config = _draft_config()
     config.update(
-        num_decode_tokens_per_req=8,
+        num_speculative_tokens=7,
         sliding_window=2048,
         dflash_config={
             "conv_group_size": 16,
@@ -237,13 +237,13 @@ def test_verify_metadata_keeps_previous_accepted_checkpoint() -> None:
     states = torch.tensor([1, 2], dtype=torch.int32)
     counts = torch.tensor([1, 5], dtype=torch.int32)
     metadata = SimpleNamespace(
+        is_prefill=False,
+        is_chunked_prefill=False,
         q_cu_seq_lens=torch.tensor([0, 8, 16], dtype=torch.int32),
         q_cu_seq_lens_host_values=[0, 8, 16],
         linear_state_indices=states,
         num_accepted_tokens=counts,
         num_accepted_tokens_host_values=(1, 5),
-        is_prefill=False,
-        is_chunked_prefill=False,
     )
     actual = _verify_builder().build(_gdn_input_batch((8, 8)), metadata)
     assert isinstance(actual, GdnVerifyMetadata)
@@ -254,13 +254,13 @@ def test_verify_metadata_keeps_previous_accepted_checkpoint() -> None:
 
 def test_verify_rejects_query_width_exceeding_checkpoint_stride() -> None:
     metadata = SimpleNamespace(
+        is_prefill=False,
+        is_chunked_prefill=False,
         q_cu_seq_lens=torch.tensor([0, 9, 18], dtype=torch.int32),
         q_cu_seq_lens_host_values=[0, 9, 18],
         linear_state_indices=torch.tensor([1, 2], dtype=torch.int32),
         num_accepted_tokens=torch.ones(2, dtype=torch.int32),
         num_accepted_tokens_host_values=(1, 1),
-        is_prefill=False,
-        is_chunked_prefill=False,
     )
     with pytest.raises(ValueError, match="checkpoint stride"):
         _verify_builder().build(_gdn_input_batch((9, 9)), metadata)
@@ -281,13 +281,13 @@ def test_fixed_verify_routes_to_dense_kernel_without_host_lengths(monkeypatch: p
     metadata = builder.build(
         _gdn_input_batch((width, width)),
         SimpleNamespace(
+            is_prefill=False,
+            is_chunked_prefill=False,
             q_cu_seq_lens=torch.tensor([0, width, 2 * width], dtype=torch.int32),
             q_cu_seq_lens_host_values=[0, width, 2 * width],
             linear_state_indices=states,
             num_accepted_tokens=torch.tensor([1, width], dtype=torch.int32),
             num_accepted_tokens_host_values=(),
-            is_prefill=False,
-            is_chunked_prefill=False,
         ),
     )
     verify = MagicMock(return_value=torch.ones(2, width, 1, 128, dtype=torch.bfloat16))

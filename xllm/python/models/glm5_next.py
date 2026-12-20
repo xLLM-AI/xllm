@@ -48,7 +48,6 @@ except ImportError:
     torch_npu = None  # type: ignore[assignment]
 
 from xllm.python import distributed, kernels
-from xllm.python.attention.backend import MlaIndexContext, execution_q_cu_seq_lens
 from xllm.python.attention.mla_index_context import (
     KPoolMlaIndexContext,
     KPoolMlaIndexContextBuilder,
@@ -91,7 +90,7 @@ from xllm.python.models.glm5_next_kpool import (
 from xllm.python.models.glm5_next_kpool import pooled_states as _kpool_pooled_states
 
 if TYPE_CHECKING:
-    from xllm.python.attention.backend import ExecutionMetadataSource, LayerCache
+    from xllm.python.attention.backend import ExecutionMetadataSource, LayerCache, MlaIndexContext
     from xllm.python.model_executor.input_batch import InputBatch
     from xllm.python.models.glm5_next_mtp import Glm5NextMtpModel
 
@@ -994,10 +993,12 @@ class Glm5NextIndexer(nn.Module):
         q_lens = cache.get(_KPOOL_LAYOUT_CACHE_KEY)
         if q_lens is None:
             metadata = forward_context.metadata
-            q_cu_seq_lens_host_values = execution_q_cu_seq_lens(metadata)
-            if len(q_cu_seq_lens_host_values) != num_seqs + 1 or q_cu_seq_lens_host_values[-1] != num_tokens:
+            offsets = getattr(metadata, "graph_q_cu_seq_lens_host_values", None) or metadata.q_cu_seq_lens_host_values
+            if len(offsets) == 1 and num_seqs == num_tokens == 1:
+                offsets = (0, 1)
+            if len(offsets) != num_seqs + 1 or offsets[-1] != num_tokens:
                 raise RuntimeError("KPool requires host query offsets for every request and token")
-            q_lens = [end - start for start, end in pairwise(q_cu_seq_lens_host_values)]
+            q_lens = [end - start for start, end in pairwise(offsets)]
             if any(length <= 0 for length in q_lens):
                 raise RuntimeError("KPool query lengths must be positive")
             cache[_KPOOL_LAYOUT_CACHE_KEY] = q_lens

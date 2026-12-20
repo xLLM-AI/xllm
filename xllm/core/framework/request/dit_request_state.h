@@ -14,10 +14,14 @@ limitations under the License.
 ==============================================================================*/
 
 #pragma once
+
 #include <torch/types.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -32,14 +36,42 @@ namespace proto {
 class DiTGenerationParams;
 }  // namespace proto
 
-using DiTOutputFunc = std::function<bool(const DiTRequestOutput& output)>;
+using DiTOutputFunc = DiTOutputCallback;
 
 class Call;
 
 enum class DiTRequestKind : int8_t {
   kImage = 0,
-  kAudio = 1,
   kVideo = 2,
+};
+
+class DiTRequestControl final {
+ public:
+  enum class Stage {
+    PREPROCESSING,
+    QUEUED,
+    ENCODING,
+    GENERATING,
+    DECODING,
+    OUTPUT
+  };
+  std::atomic<Stage> stage{Stage::PREPROCESSING};
+  // Returns whether cancellation was requested.
+  bool update_progress(int32_t percent) {
+    if (percent == 100) {
+      stage.store(Stage::DECODING);
+    }
+    // Late checkpoints must not undo progress or successful MP4 delivery.
+    int32_t previous = progress.load();
+    const int32_t next = std::min(percent, 99);
+    while (previous < next && !progress.compare_exchange_weak(previous, next)) {
+    }
+    return cancelled.load();
+  }
+  std::atomic<bool> cancelled{false};
+  std::atomic<int32_t> progress{0};
+  double worker_conditioning_ms = 0;
+  bool conditioning_cache_hit = false;
 };
 
 class DiTGenerationParams final {
@@ -56,16 +88,13 @@ class DiTGenerationParams final {
            seed == other.seed && seed_is_set == other.seed_is_set &&
            max_sequence_length == other.max_sequence_length &&
            strength == other.strength &&
-           enable_cfg_renorm == other.enable_cfg_renorm &&
-           cfg_renorm_min == other.cfg_renorm_min &&
-           audio_duration_frames == other.audio_duration_frames &&
-           audio_steps == other.audio_steps &&
-           audio_guidance_method == other.audio_guidance_method &&
            audio_sampling_rate == other.audio_sampling_rate &&
            num_videos_per_prompt == other.num_videos_per_prompt &&
            num_frames == other.num_frames && video_fps == other.video_fps &&
            guidance_scale_2 == other.guidance_scale_2 &&
-           seconds == other.seconds && boundary_ratio == other.boundary_ratio &&
+           seconds == other.seconds &&
+           use_exact_duration == other.use_exact_duration &&
+           boundary_ratio == other.boundary_ratio &&
            flow_shift == other.flow_shift &&
            enable_cache_dit == other.enable_cache_dit &&
            cache_dit_params == other.cache_dit_params;
@@ -102,19 +131,8 @@ class DiTGenerationParams final {
 
   float strength = 1.0;
 
-  bool enable_cfg_renorm = true;
-
-  float cfg_renorm_min = 0.0f;
-
-  // Audio generation params (for LongCat-AudioDiT)
-  // Target duration in latent frames (prompt + gen). 0 means use max_duration.
-  int32_t audio_duration_frames = 0;
-  // Number of ODE Euler steps for audio generation
-  int32_t audio_steps = 16;
-  // Guidance method: "cfg" or "apg"
-  std::string audio_guidance_method = "cfg";
-  // Audio sample rate in Hz, read from model config.json (sampling_rate).
-  int32_t audio_sampling_rate = 24000;
+  // Sample rate for reference audio and generated video soundtracks.
+  int32_t audio_sampling_rate = 32000;
 
   int32_t num_frames = 81;
 
@@ -123,6 +141,9 @@ class DiTGenerationParams final {
   float guidance_scale_2 = 1.0;
 
   int32_t seconds = 5;
+  bool use_exact_duration = false;
+  // Assigned by the engine only for an active, controlled forward.
+  uint64_t control_id = 0;
 
   float boundary_ratio = 0.9f;
 
@@ -142,13 +163,15 @@ struct DiTInputParams {
   DiTMediaSources media_sources;
 
   DiTTensorSources tensor_sources;
-
-  // Transcript of the prompt audio (for duration estimation).
-  std::string audio_prompt_text;
+  // Internal, unbatched model inputs consumed by the prepare stage.
+  DiTTensorSources encoder_inputs;
+  std::string conditioning_key;
 };
 
 struct DiTRequestState {
  public:
+  std::optional<int32_t> encoder_root_rank;
+  std::shared_ptr<DiTRequestControl> control;
   DiTRequestState(DiTInputParams input_params,
                   DiTGenerationParams generation_params,
                   DiTOutputFunc output_func,

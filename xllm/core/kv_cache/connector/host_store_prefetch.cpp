@@ -20,6 +20,12 @@ limitations under the License.
 
 namespace xllm {
 
+HostKVConnector::StoreProbe::~StoreProbe() {
+  for (auto& [type, pages] : cached) {
+    Block::release(std::move(pages));
+  }
+}
+
 HostKVConnector::StoreProbe HostKVConnector::store_prefix_keys(
     Sequence& sequence,
     size_t base_tokens) const {
@@ -63,12 +69,44 @@ HostKVConnector::StoreProbe HostKVConnector::store_prefix_keys(
     }
     end = std::min(end, hashes.at(type).size() * width);
   }
+  if (store_prefix_required_) {
+    // Bound LMCache's eager disk prefetch by the destination capacity.
+    // Allocation still determines the final writable extent on completion.
+    for (const auto& [type, entry] : host->leaf_entries()) {
+      const size_t capacity = entry.leaf->num_free_blocks() +
+                              entry.leaf->num_blocks_in_prefix_cache();
+      if (type == BlockType::LINEAR) {
+        if (!capacity) {
+          return probe;
+        }
+      } else if (type != BlockType::SWA) {
+        end = std::min(end, base_tokens + capacity * entry.leaf->block_size());
+      }
+    }
+  }
+  const size_t limit = end / probe.unit_tokens * probe.unit_tokens;
+  if (base_tokens >= limit) {
+    return probe;
+  }
+  const auto prefix = store_prefix(sequence, *host, limit);
   auto append = [&](BlockType type, size_t begin, size_t end) {
     const auto& keys = hashes.at(type);
+    auto* leaf = host->leaf_of(type);
     for (size_t i = begin; i < end; ++i) {
+      // A later page can still be cached when a sibling page or the
+      // checkpoint is missing. Pin it across asynchronous Store lookup.
+      auto cached = leaf->acquire_cached(keys[i]);
+      if (cached.is_valid()) {
+        auto& pages = probe.cached[type];
+        pages.resize(i + 1);
+        pages[i] = std::move(cached);
+        continue;
+      }
       probe.keys.transfer_infos.emplace_back(
           -1, -1, keys[i].data, TransferType::G2H, type);
-      probe.positions.push_back(i);
+      auto& block = probe.keys.transfer_infos.back();
+      block.store_page = i;
+      block.store_prefix = prefix;
     }
   };
   const BlockType dense = grouped ? BlockType::C4 : BlockType::KV;
@@ -77,11 +115,12 @@ HostKVConnector::StoreProbe HostKVConnector::store_prefix_keys(
        ++i) {
     const size_t begin = i * probe.unit_tokens,
                  next = begin + probe.unit_tokens;
+    const size_t first = probe.keys.transfer_infos.size();
     append(dense, begin / width, next / width);
     if (grouped) {
       append(BlockType::C128, i, i + 1);
     }
-    const size_t gated = probe.positions.size();
+    const size_t gated = probe.keys.transfer_infos.size();
     if (probe.recurrent) {
       append(BlockType::LINEAR, i, i + 1);
     }
@@ -93,8 +132,8 @@ HostKVConnector::StoreProbe HostKVConnector::store_prefix_keys(
                            probe.unit_tokens / swa->block_size());
       append(BlockType::SWA, swa_end - span, swa_end);
     }
-    probe.keys.units.push_back(
-        {gated, probe.positions.size(), grouped || probe.recurrent});
+    const size_t total = probe.keys.transfer_infos.size();
+    probe.keys.units.push_back({gated, total, total > gated, gated == first});
   }
   return probe;
 }
@@ -136,17 +175,29 @@ KVConnector::Allocation HostKVConnector::reserve_store_read(
   auto reservation = std::make_unique<StoreReservation>(
       *this, sequence, probe.base_tokens, probe.unit_tokens);
   const size_t target = probe.base_tokens + selected * probe.unit_tokens;
-  for (const auto& [type, entry] : host->leaf_entries()) {
-    if (type != BlockType::LINEAR) {
-      entry.leaf->allocate_for_prefetch(&sequence, target);
-    }
-  }
   auto& state = sequence.host_kv_state();
+  for (const auto& [type, entry] : host->leaf_entries()) {
+    if (type == BlockType::LINEAR) {
+      continue;
+    }
+    const auto it = probe.cached.find(type);
+    if (it != probe.cached.end()) {
+      const auto& cached = it->second;
+      auto* slots = state.mutable_blocks(entry.leaf->partition_id());
+      const size_t first = slots->size();
+      const size_t end =
+          std::min(target / entry.leaf->block_size(), cached.size());
+      if (end > first) {
+        slots->insert(
+            slots->end(), cached.begin() + first, cached.begin() + end);
+      }
+    }
+    entry.leaf->allocate_for_prefetch(&sequence, target);
+  }
   auto& read = *reservation->transfers_;
   for (size_t i = 0; i < selected; ++i) {
     const auto& available = present.units[i];
     const size_t begin = i ? present.units[i - 1].end : 0;
-    const size_t original = i ? probe.keys.units[i - 1].end : 0;
     const size_t before = read.transfer_infos.size();
     for (size_t j = begin; j < available.end; ++j) {
       auto key = present.transfer_infos[j];
@@ -154,7 +205,7 @@ KVConnector::Allocation HostKVConnector::reserve_store_read(
         break;
       }
       const auto slots = state.blocks(key.block_type);
-      const size_t index = probe.positions[original + j - begin];
+      const size_t index = key.store_page;
       if (index >= slots.size() || !slots[index].is_valid()) {
         break;
       }
@@ -170,7 +221,10 @@ KVConnector::Allocation HostKVConnector::reserve_store_read(
     if (blocks.size() - before < available.end - begin) {
       blocks.erase(blocks.begin() + gated, blocks.end());
     }
-    read.units.push_back({gated, blocks.size(), available.has_non_gated});
+    read.units.push_back({gated,
+                          blocks.size(),
+                          available.has_non_gated,
+                          available.gates_cached});
   }
   const size_t feasible =
       (probe.recurrent ? present : read)
@@ -181,7 +235,11 @@ KVConnector::Allocation HostKVConnector::reserve_store_read(
   read.units.resize(feasible);
   read.transfer_infos.erase(read.transfer_infos.begin() + read.units.back().end,
                             read.transfer_infos.end());
-  if (probe.recurrent) {
+  if (probe.recurrent && !present.units[feasible - 1].has_non_gated) {
+    const size_t index = probe.base_tokens / probe.unit_tokens + feasible - 1;
+    reservation->checkpoint_.emplace_back(
+        probe.cached.at(BlockType::LINEAR).at(index));
+  } else if (probe.recurrent) {
     auto slot = host->leaf_of(BlockType::LINEAR)->allocate(1);
     if (slot.empty()) {
       return folly::makeUnexpected(NoAllocation::NO_CAPACITY);
@@ -242,10 +300,10 @@ void HostKVConnector::StoreReservation::finish(const PrefetchSummary& summary,
       units, [&](size_t i) { return summary.gated_hits[i] != 0; });
   size_t accepted = contiguous;
   if (!checkpoint_.empty()) {
-    accepted = contiguous == units && summary.non_gated_hits.size() == units &&
-                       summary.non_gated_hits.back()
-                   ? units
-                   : 0;
+    const bool checkpoint_ready = !transfers_->units.back().has_non_gated ||
+                                  (summary.non_gated_hits.size() == units &&
+                                   summary.non_gated_hits.back());
+    accepted = contiguous == units && checkpoint_ready ? units : 0;
     if (accepted) {
       const size_t count = base_tokens_ / unit_tokens_ + accepted;
       auto* slots = state.mutable_blocks(BlockType::LINEAR);
@@ -271,6 +329,10 @@ void HostKVConnector::StoreReservation::finish(const PrefetchSummary& summary,
     }
   }
   const auto final_tokens = base_tokens_ + accepted * unit_tokens_;
+  VLOG(1) << "[GlobalKV][PrefetchComplete] dp_rank=" << rank
+          << ", host_tokens=" << base_tokens_
+          << ", restored_tokens=" << final_tokens
+          << ", pages=" << transfers_->transfer_infos.size();
   host->trim_prefetch_blocks(sequence_, final_tokens);
   state.set_kv_cache_tokens_num(final_tokens);
   state.set_prefix_cache_matched();

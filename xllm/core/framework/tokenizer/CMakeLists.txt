@@ -13,14 +13,12 @@ cc_library(
     sentencepiece_tokenizer.h
     fast_tokenizer.h
     fast_tokenizer_impl.h
-    rwkv_tokenizer.h
     tokenizer_proxy.h
   SRCS
     tokenizer_factory.cpp
     tiktoken_tokenizer.cpp
     sentencepiece_tokenizer.cpp
     fast_tokenizer.cpp
-    rwkv_tokenizer.cpp
     tokenizer_proxy.cpp
   DEPS
     :common

@@ -17,11 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
-#include <algorithm>
-#include <cctype>
 #include <cstdint>
-#include <limits>
-#include <string>
 #include <vector>
 
 #include "core/framework/model/model_args.h"
@@ -33,11 +29,6 @@ struct DsaTopkShareDecision {
   bool output_topk = false;
 };
 
-inline bool has_dsa_indexer(const ModelArgs& args) {
-  return args.index_n_heads() > 0 && args.index_head_dim() > 0 &&
-         args.index_topk() > 0;
-}
-
 // Cross-step MTP reuse is a backend-independent DSA policy. Backends own the
 // carrier representation used to transport their top-k state between steps.
 inline bool is_mtp_dsa_topk_reuse_enabled(const ModelArgs& args) {
@@ -45,48 +36,12 @@ inline bool is_mtp_dsa_topk_reuse_enabled(const ModelArgs& args) {
          args.index_share_for_mtp_iteration() && has_dsa_indexer(args);
 }
 
-// Resolves and validates the complete cross-layer plan once. Consumers use the
-// resolved decisions instead of independently interpreting the raw config.
+// Only full attention layers participate in the cross-layer top-k relay.
 class DsaTopkSharePlan final {
  public:
   explicit DsaTopkSharePlan(const ModelArgs& args) {
     const int64_t num_layers = args.n_layers();
     decisions_.resize(static_cast<size_t>(num_layers));
-
-    if (!has_dsa_indexer(args) ||
-        (args.indexer_types().empty() && args.index_topk_pattern().empty() &&
-         args.index_topk_freq() <= 1)) {
-      return;
-    }
-
-    if (!args.indexer_types().empty()) {
-      const auto& types = args.indexer_types();
-      for (int32_t layer_id = 0; layer_id < num_layers; ++layer_id) {
-        if (static_cast<size_t>(layer_id) >= types.size()) {
-          break;
-        }
-        const std::string& type = types[static_cast<size_t>(layer_id)];
-        CHECK(type == "full" || type == "shared")
-            << "DSA indexer type must be full or shared, got " << type;
-        decisions_[static_cast<size_t>(layer_id)].reuse_topk = type == "shared";
-      }
-    } else if (!args.index_topk_pattern().empty()) {
-      const std::string& pattern = args.index_topk_pattern();
-      CHECK_EQ(static_cast<int64_t>(pattern.size()), num_layers)
-          << "DSA top-k sharing pattern length must equal num_hidden_layers.";
-      for (int32_t layer_id = 0; layer_id < num_layers; ++layer_id) {
-        decisions_[static_cast<size_t>(layer_id)].reuse_topk =
-            should_reuse_from_pattern(pattern, layer_id);
-      }
-    } else {
-      const int32_t freq = args.index_topk_freq();
-      const int32_t offset = args.index_skip_topk_offset();
-      CHECK_GE(offset, 0) << "DSA top-k sharing offset must be non-negative.";
-      for (int32_t layer_id = 0; layer_id < num_layers; ++layer_id) {
-        decisions_[static_cast<size_t>(layer_id)].reuse_topk =
-            should_reuse_from_freq(freq, offset, layer_id);
-      }
-    }
 
     bool next_dsa_reuses = false;
     for (int64_t layer_id = num_layers; layer_id-- > 0;) {
@@ -95,6 +50,7 @@ class DsaTopkSharePlan final {
       }
       DsaTopkShareDecision& decision =
           decisions_[static_cast<size_t>(layer_id)];
+      decision.reuse_topk = is_shared_indexer_layer(args, layer_id);
       decision.output_topk = !decision.reuse_topk && next_dsa_reuses;
       next_dsa_reuses = decision.reuse_topk;
     }
@@ -108,53 +64,7 @@ class DsaTopkSharePlan final {
   }
 
  private:
-  static bool should_reuse_from_pattern(const std::string& pattern,
-                                        int32_t layer_id) {
-    const char symbol = static_cast<char>(std::toupper(
-        static_cast<unsigned char>(pattern[static_cast<size_t>(layer_id)])));
-    CHECK(symbol == 'F' || symbol == 'S')
-        << "DSA top-k sharing pattern only supports F/S, got " << symbol;
-    return symbol == 'S';
-  }
-
-  static bool should_reuse_from_freq(int32_t freq,
-                                     int32_t offset,
-                                     int32_t layer_id) {
-    if (offset > 0) {
-      return std::max<int32_t>(layer_id - offset + 1, 0) % freq != 0;
-    }
-    return std::max<int32_t>(layer_id - 1, 0) % freq != 0;
-  }
-
   std::vector<DsaTopkShareDecision> decisions_;
 };
-
-inline auto get_dsa_indexer_layer_mask(const ModelArgs& args) {
-  const int64_t num_cache_layers = has_dsa_indexer(args) ? args.n_layers() : 0;
-  CHECK_GE(num_cache_layers, 0)
-      << "DSA indexer cache layer count must be non-negative.";
-  CHECK_LE(num_cache_layers, std::numeric_limits<int32_t>::max())
-      << "DSA indexer cache layer count exceeds int32 range.";
-  std::vector<bool> layer_mask(static_cast<size_t>(num_cache_layers), true);
-  if (layer_mask.empty()) {
-    return layer_mask;
-  }
-  if (args.model_type().ends_with("_mtp")) {
-    // KDA layers never allocate an indexer, even when MTP skips top-k reuse.
-    for (int32_t layer_id = 0; layer_id < num_cache_layers; ++layer_id) {
-      layer_mask[static_cast<size_t>(layer_id)] =
-          is_full_attention_layer(args, layer_id);
-    }
-    return layer_mask;
-  }
-
-  const DsaTopkSharePlan topk_share_plan(args);
-  for (int32_t layer_id = 0; layer_id < num_cache_layers; ++layer_id) {
-    layer_mask[static_cast<size_t>(layer_id)] =
-        is_full_attention_layer(args, layer_id) &&
-        !topk_share_plan.decision_for(layer_id).reuse_topk;
-  }
-  return layer_mask;
-}
 
 }  // namespace xllm::layer

@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "common/macros.h"
 #include "common/types.h"
+#include "core/common/constants.h"
 #include "core/framework/eplb/eplb_options.h"
 #include "core/kv_cache/layout/cache_layout_types.h"
 
@@ -233,6 +234,8 @@ class Options {
   PROPERTY(std::string, store_protocol) = "tcp";
 
   PROPERTY(std::string, store_rdma_devices) = "";
+
+  PROPERTY(uint32_t, max_inflight_lookups) = kDefaultMaxInflightLookups;
 
   // The address information of the Master (IP:Port for default mode and
   // etcd://IP:Port;IP:Port;...;IP:Port for high availability mode)

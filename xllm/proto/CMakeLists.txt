@@ -22,10 +22,11 @@ proto_library(
     xllm_service.proto
     xservice.proto
     image_generation.proto
-    audio_generation.proto
     audio_transcription.proto
     video_generation.proto
     mooncake_transfer_engine.proto
     anthropic.proto
     model_memory_dist.proto
 )
+
+add_subdirectory(lmcache)

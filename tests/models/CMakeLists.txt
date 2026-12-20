@@ -49,7 +49,7 @@ if(USE_NPU)
     ENVIRONMENT
       "PYTHONPATH=${PROJECT_SOURCE_DIR}:$ENV{PYTHONPATH}"
   )
-  target_link_libraries(py_causal_lm_test PUBLIC Python::Python ${npu_model_test_libs} model_context npu_layers)
+  target_link_libraries(py_causal_lm_test PUBLIC Python::Python ${npu_model_test_libs} model_context)
 endif()
 
 cc_test(

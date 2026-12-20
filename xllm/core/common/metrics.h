@@ -209,6 +209,7 @@ DECLARE_HISTOGRAM(mooncake_transfer_latency_microseconds_read);
 DECLARE_HISTOGRAM(mooncake_transfer_latency_microseconds_write);
 
 // latency of worker execution operations in seconds
+DECLARE_COUNTER(dit_checkpoint_failures_total);
 DECLARE_COUNTER(execution_latency_seconds_model);
 DECLARE_COUNTER(execution_latency_seconds_logits_processing);
 DECLARE_COUNTER(execution_latency_seconds_sampling);

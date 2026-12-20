@@ -46,15 +46,11 @@ struct HostCacheStoreEntry {
 using HostCacheStoreIndex =
     std::map<BlockType, std::vector<HostCacheStoreEntry>>;
 
-struct KVCacheStoreInitConfig {
-  std::string backend = "mooncake";
-  std::string localhost_name = "127.0.0.1";
-  std::string protocol = "tcp";
-  std::string rdma_devices;
-  std::string metadata_server;
-  std::string master_server_address;
+struct KVCacheStoreInitConfig : KVStoreConnectionConfig {
   std::string model_id;
-  int32_t replica_num = 1;
+  uint32_t block_size = 128;
+  uint32_t linear_stride = 0;
+  bool kv_split_within_tp = true;
   uint32_t tp_rank = 0;
   uint32_t tp_size = 1;
   uint32_t dp_local_rank = 0;
@@ -99,6 +95,7 @@ class KVCacheStore final {
     std::vector<torch::Tensor> block_tensors;
     bool is_put_owner = false;
     std::vector<size_t> local_read_indices;
+    uint32_t shard_count = 1;
   };
 
   struct PhysicalRequest {
@@ -120,7 +117,7 @@ class KVCacheStore final {
   KVCacheStore(const KVCacheStore&) = delete;
   KVCacheStore& operator=(const KVCacheStore&) = delete;
 
-  void initialize_store_index(HostCacheStoreIndex store_index);
+  StoreLayout initialize_store_index(HostCacheStoreIndex store_index);
   std::string build_schema_hash(BlockType block_type,
                                 const KVCache& cache,
                                 bool is_tp_replicated) const;
@@ -128,7 +125,8 @@ class KVCacheStore final {
                                BlockType block_type,
                                const std::string& schema_hash,
                                bool is_tp_replicated,
-                               bool is_kv_split_cache) const;
+                               bool is_kv_split_cache,
+                               bool include_rank = true) const;
   std::vector<PhysicalRequest> build_requests(
       Slice<BlockTransferInfo>& block_transfer_info) const;
   static std::vector<RequestGroup> group_requests(
@@ -151,7 +149,8 @@ class KVCacheStore final {
   std::map<BlockType, std::vector<StoreEntry>> store_index_;
   size_t max_entries_per_type_ = 0;
   bool is_storage_writer_ = false;
-  std::unique_ptr<KVStoreIO> backend_;
+  StoreKeyPrefixes prefixes_;
+  std::unique_ptr<KVStoreBackend> backend_;
 };
 
 }  // namespace xllm

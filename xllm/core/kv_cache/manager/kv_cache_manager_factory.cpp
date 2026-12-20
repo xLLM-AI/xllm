@@ -152,6 +152,7 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
     validation.has_conv_cache_shape = shape.has_conv_cache_shape();
     validation.has_ssm_cache_shape = shape.has_ssm_cache_shape();
     validation.has_kpool_tail_shape = shape.has_kpool_tail_shape();
+    validation.use_npu_nz_layout = model_layout.use_npu_nz_layout();
     validation.requires_indexer_row_folding =
         shape.has_index_cache_shape() &&
         shape.index_cache_shape().front() != key_cache_shape.front();
@@ -190,9 +191,6 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
     auto& allocator =
         DistributedVmmCoordinator::get_instance().vmm_kv_page_allocator();
     const size_t page_size = allocator.page_size();
-    if (options.enable_disagg_pd()) {
-      tensors.validate_pd_page_size(page_size);
-    }
     const VmmKVPageLayout layout = tensors.page_layout(page_size);
     const size_t physical_pages = tensors.physical_pages(page_size);
     const size_t blocks_per_page = layout.blocks_per_page();

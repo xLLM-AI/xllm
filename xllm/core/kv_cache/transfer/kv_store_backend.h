@@ -16,20 +16,25 @@ limitations under the License.
 #pragma once
 
 #include <folly/Expected.h>
+#include <folly/futures/Future.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
+#include "core/common/constants.h"
 #include "core/kv_cache/transfer/prefetch_result.h"
 
 namespace xllm {
 
-class BlockTransferInfo;
+struct KVCacheStoreInitConfig;
 
 std::string make_store_object_key(std::string prefix,
                                   const BlockTransferInfo& block);
@@ -39,12 +44,14 @@ std::string make_store_local_hostname(const std::string& configured,
 
 struct KVStoreConnectionConfig {
   std::string backend = "mooncake";
-  std::string localhost_name;
-  std::string protocol;
+  std::string localhost_name = "127.0.0.1";
+  std::string protocol = "tcp";
   std::string rdma_devices;
   std::string metadata_server;
   std::string master_server_address;
   int32_t replica_num = 1;
+  uint32_t timeout_ms = 120000;
+  uint32_t max_inflight_lookups = kDefaultMaxInflightLookups;
 };
 
 struct StoreBufferRange {
@@ -57,21 +64,75 @@ struct StoreBuffer {
   std::vector<size_t> sizes;
 };
 
+std::optional<std::vector<StoreBufferRange>> unique_host_ranges(
+    const std::vector<StoreBufferRange>& ranges);
+
+// Components with identical shard ownership can share a page and a lock.
+using StorePlaneId = std::pair<BlockType, uint32_t>;
+struct StoreGroup {
+  std::string rank_independent_prefix;
+  size_t bytes;
+};
+
+struct StorePlane {
+  uint32_t rank = 0;
+  std::vector<StoreGroup> groups;
+};
+
+struct StoreLayout {
+  std::map<StorePlaneId, StorePlane> planes;
+  std::vector<StoreBufferRange> memory;
+};
+
+struct StoreTransfer {
+  const BlockTransferInfo& block;
+  const std::string& key;
+  StoreBuffer buffer;
+  uint32_t shard_count;
+  std::span<const size_t> local_read_indices;
+};
+
 // A successful batch has one hit or miss per key. An execution error
 // invalidates the whole batch, even if some objects have already reached their
 // buffers.
 using StoreKeyHits = folly::Expected<std::vector<uint8_t>, std::string>;
 
 using StoreKeyPrefixes = std::map<BlockType, std::set<std::string>>;
-using StorePrefixMatch = folly::Expected<StoragePrefetchRequest, std::string>;
+class StoreReadLease {
+ public:
+  virtual ~StoreReadLease() = default;
+  virtual folly::SemiFuture<bool> finish() = 0;
+};
+
+struct StoreLookup {
+  StoragePrefetchRequest selected;
+  std::unique_ptr<StoreReadLease> lease;
+};
+using StorePrefixMatch = folly::Expected<StoreLookup, std::string>;
+
+// Admission and every range of one prefix share a deadline. Releasing an
+// acquired lease remains mandatory after the request stops.
+class StoreLookupContext final {
+ public:
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point deadline = Clock::time_point::max();
+  PrefetchResult::StopPredicate stop_requested;
+
+  bool stopped() const {
+    return Clock::now() >= deadline || (stop_requested && stop_requested());
+  }
+};
 
 class KVStoreMetadata {
  public:
+  using LookupFuture = folly::SemiFuture<StorePrefixMatch>;
   virtual ~KVStoreMetadata() = default;
-  virtual StorePrefixMatch lookup_prefix(
-      uint32_t dp_rank,
-      const StoragePrefetchRequest& candidates,
-      size_t required_tail_units) = 0;
+  virtual bool needs_token_prefix() const { return false; }
+  // The caller owns the candidates through asynchronous completion.
+  virtual LookupFuture lookup_prefix(uint32_t dp_rank,
+                                     const StoragePrefetchRequest& candidates,
+                                     size_t required_tail_units,
+                                     StoreLookupContext context = {}) = 0;
 };
 
 struct KVStoreLookupConfig {
@@ -82,9 +143,10 @@ struct KVStoreLookupConfig {
 class ObjectStoreMetadata : public KVStoreMetadata {
  public:
   void set_prefix_layouts(std::vector<StoreKeyPrefixes> layouts);
-  StorePrefixMatch lookup_prefix(uint32_t dp_rank,
-                                 const StoragePrefetchRequest& candidates,
-                                 size_t required_tail_units) final;
+  LookupFuture lookup_prefix(uint32_t dp_rank,
+                             const StoragePrefetchRequest& candidates,
+                             size_t required_tail_units,
+                             StoreLookupContext context) final;
 
  protected:
   virtual StoreKeyHits exists(const std::vector<std::string>& keys) = 0;
@@ -93,25 +155,16 @@ class ObjectStoreMetadata : public KVStoreMetadata {
   std::vector<StoreKeyPrefixes> layouts_;
 };
 
-class KVStoreIO {
+class KVStoreBackend {
  public:
-  virtual ~KVStoreIO() = default;
-  virtual std::vector<uint8_t> batch_put(
-      const std::vector<std::string>& keys,
-      const std::vector<StoreBuffer>& buffers) = 0;
-  virtual StoreKeyHits batch_get(const std::vector<std::string>& keys,
-                                 std::vector<StoreBuffer> buffers) = 0;
-  virtual folly::Expected<bool, std::string> get_components(
-      const std::string& key,
-      const StoreBuffer& buffer,
-      const std::vector<size_t>& indices) = 0;
-};
+  virtual ~KVStoreBackend() = default;
+  virtual std::vector<uint8_t> batch_put(std::span<StoreTransfer> writes) = 0;
+  virtual StoreKeyHits batch_get(std::span<StoreTransfer> reads) = 0;
 
-class KVStoreBackend : public ObjectStoreMetadata, public KVStoreIO {
- public:
   static std::unique_ptr<KVStoreBackend> create(
-      const KVStoreConnectionConfig& config,
-      const std::vector<StoreBufferRange>& ranges);
+      const KVCacheStoreInitConfig& config,
+      const StoreLayout& layout,
+      StoreKeyPrefixes& prefixes);
   static std::unique_ptr<KVStoreMetadata> create_metadata(
       const KVStoreConnectionConfig& config,
       std::vector<StoreKeyPrefixes> layouts);

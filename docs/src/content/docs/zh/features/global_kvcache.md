@@ -14,13 +14,13 @@ xLLM 将 Device Prefix Cache 扩展为三级缓存：
 |---|---|---|
 | Device HBM | 当前 Forward 使用的最低延迟 KV | 设备本地 |
 | Host Cache | Pinned CPU 内存中的传输缓冲区和可复用 Host Prefix Cache | xLLM 进程 |
-| Mooncake Store | 在多个 xLLM 进程以及进程重启之间共享的分布式 KV 对象 | Store 集群 |
+| Global KV Store | 跨 xLLM 进程和重启复用的 KV 对象 | Mooncake 或独立 LMCache 服务 |
 
-请求首先探测 Host Prefix Cache。缺失的完整 Block 可以从 Mooncake Store 读取到预分配的 Host Block，再按层恢复到 HBM，从而跳过已命中前缀的重复计算。已完成的 HBM Block 会异步写回 Host，随后写入 Mooncake Store。
+请求首先探测 Host Prefix Cache。缺失的完整 Block 可以从 Global KV Store 读取到预分配的 Host Block，再按层恢复到 HBM，从而跳过已命中前缀的重复计算。已完成的 HBM Block 会异步写回 Host，随后写入 Global KV Store。
 
-Scheduler 向共享的 Mooncake Store 查询本地缺失的前缀。被选中 DP 的 Worker 在同一 Store 注册各自的 Host 地址并执行 Get 和 Put。普通 Host 副本各自填充；使用共享 Fabric storage 时，每个物理分片只由该 DP 内负责写入它的 Worker 填充。
+Scheduler 向共享的 Global KV Store 查询本地缺失的前缀。被选中 DP 的 Worker 在同一 Store 注册各自的 Host 地址并执行 Get 和 Put。普通 Host 副本各自填充；使用共享 Fabric storage 时，每个物理分片只由该 DP 内负责写入它的 Worker 填充。
 
-NPU Python LLM 支持在 eager 和 ACL graph 下使用 Host Cache 与 Mooncake Store。GLM 与 Qwen3.5 系列 Python decoder 的 eager prefill 都在消费层读取前等待对应的一组 Host KV。Qwen 的 full attention 和 linear attention 共用这个等待点，后续层的换入可以与前面层的计算重叠。其余 Python 模型和 graph replay 仍保留整批 target/draft reload 依赖。
+NPU Python LLM 支持在 eager 和 ACL graph 下使用 Host Cache 与 Global KV Store。GLM 与 Qwen3.5 系列 Python decoder 的 eager prefill 都在消费层读取前等待对应的一组 Host KV。Qwen 的 full attention 和 linear attention 共用这个等待点，后续层的换入可以与前面层的计算重叠。其余 Python 模型和 graph replay 仍保留整批 target/draft reload 依赖。
 
 ## 架构
 
@@ -30,9 +30,9 @@ NPU Python LLM 支持在 eager 和 ACL graph 下使用 Host Cache 与 Mooncake S
 - **xLLM Service**：路由请求并管理 Fused 或 PD 分离实例。
 - **KVCacheManager** 管理设备分区。HostKVConnector 负责 Host 的恢复、备份和发布，GlobalKVConnector 持有 Store 读取的目的页和写入的快照。
 - **HierarchyKVTransfer**：统一注册主模型与 Draft 模型缓存域，创建 Host Cache，并执行 Host↔Device 拷贝。
-- **KVCacheStore** 以缓存域和并行分片为单位，将逻辑块映射到 Mooncake 对象。
+- **KVCacheStore** 按缓存域和并行分片将逻辑块映射到存储对象。
 - **xLLM Worker** 执行推理、Host 和设备间的拷贝，以及针对本地 Host 内存的 Store Get/Put。
-- **Mooncake Store**：提供分布式、可跨进程复用的 KV 对象存储层。
+- **Global KV Store** 可选择 Mooncake 或 LMCache。
 
 服务级整体架构如下：
 
@@ -48,7 +48,7 @@ NPU Python LLM 支持在 eager 和 ACL graph 下使用 Host Cache 与 Mooncake S
 | 内置 Draft | `DRAFT` | `spec_draft::<algorithm>::embedded` |
 | 独立 Draft 模型 | `DRAFT` | `spec_draft::<algorithm>::<目录名>::<规范化路径摘要>` |
 
-Store 初始化时会按 `BlockType` 构建索引。每个支持该 `BlockType` 的缓存域都会形成一个独立物理对象。例如，主模型和 Draft 模型都包含 `BlockType::KV` 时，一个逻辑 KV Block 会对应两个 Store 对象；若某个 `BlockType` 只存在于主模型，则只生成主模型对象。
+每个缓存域使用独立的 xLLM 键。Mooncake 将每个组件存成一个对象。LMCache 把同一页中分片归属一致的组件打包成一个对象，读取后分别校验 xLLM 键摘要。Qwen MTP 的普通注意力页同时包含主模型和 Draft 的 KV。Linear checkpoint 保存每个 TP rank 上的主模型状态。
 
 当前对象键使用 `xllm-kv-v3` 命名空间。概念上由以下字段组成：
 
@@ -74,7 +74,7 @@ MLA：   xllm-kv-v3 + model_id + key_component + mla
 
 ### KV split 与 Store
 
-KV split 与 Mooncake Store 可以同时启用。Store 会把每个逻辑 Block 按 `kv_split_size` 和 `kv_split_rank` 映射到独立的对象键，因此不同 KV shard 不会互相覆盖，也不会把一个 shard 的命中误判为完整 KV。Prefill 从 Store 恢复时，只有本次请求所需的 Worker group 和所有注册缓存域都命中，Block 才会挂载到 Host Prefix Cache。
+KV split 与 Global KV Store 可以同时启用。Store 会把每个逻辑 Block 按 `kv_split_size` 和 `kv_split_rank` 映射到独立的对象键，因此不同 KV shard 不会互相覆盖，也不会把一个 shard 的命中误判为完整 KV。Prefill 从 Store 恢复时，只有本次请求所需的 Worker group 和所有注册缓存域都命中，Block 才会挂载到 Host Prefix Cache。
 
 对 MLA 缓存，未切分时仍由 TP Rank 0 负责写入公共对象；切分后每个 KV shard 由一个副本负责写入自己的对象。对投机解码，主模型和 Draft 模型仍然使用独立的 `key_component`，每个缓存域还会分别按 KV split 拆分，因此缺少任一 Draft shard 都会使对应逻辑 Block 视为未命中。
 
@@ -82,24 +82,32 @@ KV split 与 Mooncake Store 可以同时启用。Store 会把每个逻辑 Block 
 
 ## Block 流转
 
-Fused 实例和 PD 分离中的 Prefill 实例使用完整的 Mooncake 准入、Host 恢复和写回流程。Decode 也保持 Store 开启，用于自身的 Host/Mooncake 写回；但 Decode 的请求准入仍然只探测 Device Prefix。启用投机解码时，下图中的一次逻辑 Block 操作会同时覆盖主模型和 Draft 模型中支持该 `BlockType` 的缓存域。
+Fused 实例和 PD 分离中的 Prefill 实例使用完整的 Store 准入、Host 恢复和写回流程。Decode 也保持 Store 开启，用于自身的 Host/Store 写回；但 Decode 的请求准入仍然只探测 Device Prefix。启用投机解码时，下图中的一次逻辑 Block 操作会同时覆盖主模型和 Draft 模型中支持该 `BlockType` 的缓存域。
 
 ```mermaid
 sequenceDiagram
     participant S as Scheduler
+    participant A as HierarchyCacheConnector
     participant G as GlobalKVConnector
     participant H as HostKVConnector
     participant W as TP Workers
-    participant M as Mooncake Store
-    S->>G: read_missing
-    G->>H: 匹配 Host 并预留缺口
-    opt 有缺口
-        G->>M: BatchIsExist
-        G->>W: Get confirmed prefix
-        W->>M: Get local shards
-        M-->>W: Fill registered Host pages
-        W-->>G: Report completed reads
-        G-->>S: 发布完整前缀
+    participant M as Global KV Store
+    S->>A: prefetch
+    A->>H: 保留可复用页，列出缺页
+    opt Host 存在缺页
+        A->>G: 查询缺失区间
+        alt Mooncake
+            G->>M: BatchIsExist
+        else LMCache
+            G->>M: Lookup
+            G->>M: 用 QueryPrefetchStatus 查询预取结果
+        end
+        A->>H: 仅为选中范围内的缺页预留空间
+        G->>W: 读取已确认前缀
+        W->>M: 获取所需分片
+        M-->>W: 填入预留的 Host 页
+        W-->>G: 报告读取结果
+        G->>H: 所有 Worker 完成并释放读锁后发布
     end
     S->>H: 为实际批次提交恢复
     H->>W: H2D
@@ -124,16 +132,16 @@ sequenceDiagram
 
 统一缓存域带来以下行为：
 
-- G2H 预取会同时读取主模型和 Draft 模型对象。任一对象缺失时，该逻辑 Block 都按 miss 处理，避免只恢复主模型而让 Draft 状态不完整。
+- G2H 预取同时恢复主模型和 Draft 模型所需的组件。任一必需组件缺失时，该逻辑 Block 都按 miss 处理，避免只恢复主模型而让 Draft 状态不完整。
 - H2D 和 D2H 请求会分别生成 `target_mappings` 与 `draft_mappings`，但在同一 `batch_id` 和 Layer Synchronizer 下推进。
-- D2H 和 H2G 写回会先把两个缓存域复制到各自 Host Cache，再由同一个 `KVCacheStore` 写入各自键空间。
+- D2H 将两个缓存域复制到 Host。H2G 通过 `KVCacheStore` 按所选后端的对象布局写入快照。
 - Draft 键自动包含投机算法和 Draft 来源。更换 Draft 路径会产生新键；若在原路径原地替换权重，应同时更换 `model_id`。
 
 普通非投机推理仍只注册 `main` 缓存域，行为与此前单域 Store 一致。
 
 ## PD 分离
 
-在 PD 分离场景中，Mooncake Store 准入和 Host→HBM 恢复发生在 **Prefill** 实例。Decode 会在 Prefill 开始前预分配目标 Device Block，并且在请求准入时只探测 Device Prefix Cache；Decode 不会 mount Host alias、从 Mooncake 获取 prefix 或调度 Host→Device 恢复。Decode 仍需开启 Store 并配置 Host Cache 容量，用于自身的写回流程。
+在 PD 分离场景中，Global KV Store 准入和 Host→HBM 恢复发生在 **Prefill** 实例。Decode 会在 Prefill 开始前预分配目标 Device Block，并且在请求准入时只探测 Device Prefix Cache；Decode 不会 mount Host alias、从 Store 获取 prefix 或调度 Host→Device 恢复。Decode 仍需开启 Store 并配置 Host Cache 容量，用于自身的写回流程。
 
 ```mermaid
 sequenceDiagram
@@ -143,7 +151,7 @@ sequenceDiagram
     participant PSched as PREFILL Scheduler
     participant PBlock as PREFILL BlockManager
     participant PWorker as PREFILL Workers
-    participant Store as Mooncake Store
+    participant Store as Global KV Store
     participant Host as PREFILL Host Cache
     participant PHBM as PREFILL HBM
     participant DService as DECODE Service / Scheduler
@@ -152,11 +160,11 @@ sequenceDiagram
     participant DHBM as DECODE HBM
 
     rect rgb(235, 245, 255)
-        Note over Client,PHBM: 阶段一：PREFILL admission 与 Mooncake 恢复
+        Note over Client,PHBM: 阶段一：PREFILL admission 与 Store 恢复
 
         Client->>PSched: add_request(request, decode_address)
         PSched->>PBlock: prefetch_from_storage(request)
-        PBlock->>Store: BatchIsExist
+        PBlock->>Store: 查询 Host 缺失区间
         PBlock->>PWorker: Read available prefix
         PWorker->>Store: Get required shards
         Store-->>Host: 填充各必需分片
@@ -172,7 +180,7 @@ sequenceDiagram
         DService->>DBlock: reserve_pd_receive(DECODE sequence)
         DBlock->>DHBM: 仅探测 Device Prefix Cache
         DBlock->>DHBM: 为未命中部分分配 Device blocks
-        Note over Store,DBlock: DECODE 准入不获取 Host/Mooncake prefix，也不安排 H2D restore<br/>Store 仍为 DECODE 写回保持开启
+        Note over Store,DBlock: DECODE 准入不获取 Host/Store prefix，也不安排 H2D restore<br/>Store 仍为 DECODE 写回保持开启
         DBlock-->>DService: allocation success
         DService->>DService: 收集 D block IDs + remote_shared_num
         DService-->>PSched: allocation response
@@ -219,7 +227,7 @@ sequenceDiagram
 
         PSched->>PBlock: FirstGeneration 成功后 cache_prefill_blocks
         PSched->>PBlock: deallocate PREFILL sequence
-        Note over PBlock,Store: PREFILL 随后走通用异步 D2H→Host→Mooncake 写回流程
+        Note over PBlock,Store: PREFILL 随后走通用异步 D2H→Host→Store 写回流程
     end
 
     rect rgb(255, 245, 235)
@@ -230,11 +238,61 @@ sequenceDiagram
     end
 ```
 
-调度路径通过 `kv_cache_transfer_mode` 支持 `PUSH` 和 `PULL`。当前代码不再提供 `kv_transfer_type` 参数。标准 PD 部署需要在 Prefill 和 Decode 都开启全局 Mooncake Store，并为两个角色设置不重叠的 `store_local_hostname` 基础端口区间。
+调度路径通过 `kv_cache_transfer_mode` 支持 `PUSH` 和 `PULL`。Prefill 和 Decode 选择同一个 Store 后端。使用 Mooncake 时，为两个角色设置不重叠的 `kv_store_config.local_hostname` 基础端口区间。使用 LMCache 时，两个角色指向同一服务发现地址。
 
 ## 部署
 
-### 前置条件
+### kv_store_config
+
+不传此参数时关闭 Global KV Store。启用时设置 `--enable_prefix_cache=true` 和大于 1 的 `--host_blocks_factor`，并用一个 JSON 对象替换 `--enable_kvcache_store` 和各个 `--store_*` 参数。配置文件中使用嵌套对象。命令行传入的对象整体覆盖文件中的对象。
+
+| 字段 | 含义 |
+|---|---|
+| `backend` | 默认 `mooncake`，也可选 `lmcache` |
+| `endpoint` | 必填。填写 Mooncake master 地址、etcd 高可用入口或 LMCache HTTP 服务发现地址。LMCache 使用 `host:port` 格式 |
+| `protocol`、`rdma_devices` | 传输协议默认 `tcp`。选用 `rdma` 时可指定以逗号分隔的 Host HCA 列表 |
+| `local_hostname`、`metadata_server` | Mooncake 客户端地址和元数据服务地址 |
+| `max_inflight_lookups` | 仅 LMCache 使用。每个调度器可同时查询并持有读锁的前缀数上限，取正整数，默认 128 |
+
+在 Fabric Host KV 使用 HugeTLB 大页且传输协议为 Host RDMA 时，启动 xLLM 前在推理端设置 `RDMAV_HUGEPAGES_SAFE=1`。这样 [libibverbs](https://man7.org/linux/man-pages/man3/ibv_fork_init.3.html) 注册 Host 内存时会识别实际页大小。
+
+### LMCache
+
+所有实例填同一个 HTTP 地址 `host:port`，省略 `http://`。
+
+```bash
+--enable_prefix_cache=true --host_blocks_factor=4 \
+--kv_store_config='{"backend":"lmcache","endpoint":"cache:8080"}'
+```
+
+#### 启动 LMCache 服务
+
+昇腾镜像需包含 LMCache 和 LMCache-Ascend v0.5.9、Mooncake TE。在存储端分别启动两个进程，`CACHE_HOST` 填 Worker 可达的存储 IP，`/data` 挂载支持直接 I/O 的可写卷。
+
+```bash
+lmcache coordinator --host 127.0.0.1 --port 8090 --chunk-size 128 &
+
+MC_TE_PROTOCOL=tcp MC_FORCE_TCP=1 MC_TCP_BIND_ADDRESS="$CACHE_HOST" \
+lmcache server --host "$CACHE_HOST" --port 5555 --http-host "$CACHE_HOST" --http-port 8080 \
+  --coordinator-url http://127.0.0.1:8090 --coordinator-advertise-ip "$CACHE_HOST" \
+  --p2p-rpc-port 5556 --p2p-advertise-url "$CACHE_HOST:5557" --p2p-transfer-engine mooncake_te \
+  --transport grpc --grpc-server-mode sync --supported-transfer-mode engine_driven \
+  --chunk-size 128 --hash-algorithm blake3 --l1-size-gb 12 --no-l1-use-lazy --eviction-policy LRU \
+  --l2-adapter '{"type":"fs_native","base_path":"/data","use_odirect":true}'
+```
+
+- 同机可加 `--shm-name global_kv`，与 Worker 共享 IPC 命名空间，`/dev/shm` 须容纳 L1。
+- 使用 Host RDMA 时，两端开放 verbs 设备，服务端将 TCP 环境变量换为 `MC_TE_PROTOCOL=rdma`、`MC_TE_DEVICE` 和 `MC_GID_INDEX`，xLLM 配置 `"protocol":"rdma"`。
+
+#### 多盘部署
+
+多个 `fs_native` 默认写副本。分盘用单个 [NIXL POSIX](https://github.com/LMCache/LMCache/blob/v0.5.9/docs/source/mp/l2_storage/nixl_native.rst) 适配器。首次写入前将 `/data/index/00` 至 `ff` 的 256 个目录用软链接轮流指向各卷的子目录，重启时保持映射。用下列参数替换 `fs_native`。
+
+```bash
+--l2-adapter '{"type":"nixl_native","backend":"POSIX","num_workers":8,"backend_params":{"file_path":"/data/index","use_direct_io":"true","shard_dirs":"true"}}'
+```
+
+### Mooncake 前置条件
 
 - 编译并安装 [xLLM](/zh/getting_started/quick_start/)。
 - 使用服务路由或 PD 分离时，安装 [xLLM Service](/zh/xllm_service/getting_started/)。
@@ -313,14 +371,10 @@ mooncake_client \
 /path/to/xllm \
   --enable_prefix_cache=true \
   --host_blocks_factor=4 \
-  --enable_kvcache_store=true \
-  --store_protocol=tcp \
-  --store_master_server_address="${MOONCAKE_HA_ENTRY}" \
-  --store_metadata_server=P2PHANDSHAKE \
-  --store_local_hostname=127.0.0.1:12345
+  --kv_store_config='{"backend":"mooncake","endpoint":"'"${MOONCAKE_HA_ENTRY}"'","metadata_server":"P2PHANDSHAKE","local_hostname":"127.0.0.1:12345"}'
 ```
 
-`store_master_server_address` 的 `etcd://` 前缀用于选择 HA leader-discovery 后端；后面的 endpoint 列表不带 `http://` 前缀。自定义 `cluster_id` 时，所有 Mooncake master、Store client 和 xLLM 进程都必须使用相同的 `MC_STORE_CLUSTER_ID`。
+`kv_store_config.endpoint` 的 `etcd://` 前缀用于选择 HA leader-discovery 后端；后面的 endpoint 列表不带 `http://` 前缀。自定义 `cluster_id` 时，所有 Mooncake master、Store client 和 xLLM 进程都必须使用相同的 `MC_STORE_CLUSTER_ID`。
 
 ### 启动 etcd 与 xLLM Service
 
@@ -333,7 +387,7 @@ mooncake_client \
 ```
 
 ```bash
-./xllm_master_serving \
+xllm-service \
   --etcd_addr=127.0.0.1:10998 \
   --http_server_port=28888 \
   --rpc_server_port=28889 \
@@ -348,24 +402,20 @@ mooncake_client \
   --model_id=my-model-revision-v1 \
   --enable_prefix_cache=true \
   --host_blocks_factor=4 \
-  --enable_kvcache_store=true \
-  --store_protocol=tcp \
-  --store_master_server_address=127.0.0.1:50051 \
-  --store_metadata_server=P2PHANDSHAKE \
-  --store_local_hostname=127.0.0.1:12345 \
+  --kv_store_config='{"backend":"mooncake","endpoint":"127.0.0.1:50051","metadata_server":"P2PHANDSHAKE","local_hostname":"127.0.0.1:12345"}' \
   --prefetch_batch_size=8 \
   --prefetch_timeout=30000
 ```
 
-Worker 的 Store 客户端端口为 `store_local_hostname` 的基础端口加 Worker rank。Scheduler 的查询客户端使用 Worker 端口范围之后的第一个端口。
+Worker 的 Store 客户端端口为 `kv_store_config.local_hostname` 的基础端口加 Worker rank。Scheduler 的查询客户端使用 Worker 端口范围之后的第一个端口。
 
-使用 RDMA 时，设置 `--store_protocol=rdma`。可通过 `--store_rdma_devices=mlx5_0,mlx5_1` 为 xLLM Store client 指定 HCA，留空则由 Mooncake 自动发现。初始化失败仍按 RDMA 失败处理，不会回退到 TCP。xLLM 不读取 `DEVICE_NAMES`；独立 `mooncake_client` 使用自身的 `--device_names` 参数。
+使用 RDMA 时，设置 `"protocol":"rdma"`。可通过 `"rdma_devices":"mlx5_0,mlx5_1"` 为 xLLM Store client 指定 HCA，留空则由 Mooncake 自动发现。初始化失败仍按 RDMA 失败处理，不会回退到 TCP。xLLM 不读取 `DEVICE_NAMES`；独立 `mooncake_client` 使用自身的 `--device_names` 参数。
 
 启用投机解码时不需要额外配置 Draft Store namespace。xLLM 会自动为 Draft 缓存生成独立的 `key_component`。未设置 `--model_id` 时，xLLM 会使用模型路径的末级名称；生产环境仍建议显式提供稳定且能标识模型版本的 `--model_id`。
 
 ### PD 分离示例
 
-两个角色都需要正常配置 [PD 分离](/zh/features/disagg_pd/)参数并开启 Store。Prefill 和 Decode 必须使用不同的 `store_local_hostname` 基础端口：
+两个角色都需要正常配置 [PD 分离](/zh/features/disagg_pd/)参数并开启 Store。Prefill 和 Decode 必须使用不同的 `kv_store_config.local_hostname` 基础端口：
 
 ```bash
 /path/to/xllm \
@@ -374,11 +424,7 @@ Worker 的 Store 客户端端口为 `store_local_hostname` 的基础端口加 Wo
   --kv_cache_transfer_mode=PUSH \
   --enable_prefix_cache=true \
   --host_blocks_factor=4 \
-  --enable_kvcache_store=true \
-  --store_protocol=tcp \
-  --store_master_server_address=127.0.0.1:50051 \
-  --store_metadata_server=P2PHANDSHAKE \
-  --store_local_hostname=127.0.0.1:12345
+  --kv_store_config='{"backend":"mooncake","endpoint":"127.0.0.1:50051","metadata_server":"P2PHANDSHAKE","local_hostname":"127.0.0.1:12345"}'
 ```
 
 如果 Prefill 使用的后端和模型支持 KV split，可以在同一命令中加入例如下面的并行配置：
@@ -399,11 +445,7 @@ Decode 使用不同的本地 endpoint 区间开启 Store：
   --kv_cache_transfer_mode=PUSH \
   --enable_prefix_cache=true \
   --host_blocks_factor=4 \
-  --enable_kvcache_store=true \
-  --store_protocol=tcp \
-  --store_master_server_address=127.0.0.1:50051 \
-  --store_metadata_server=P2PHANDSHAKE \
-  --store_local_hostname=127.0.0.1:13345
+  --kv_store_config='{"backend":"mooncake","endpoint":"127.0.0.1:50051","metadata_server":"P2PHANDSHAKE","local_hostname":"127.0.0.1:13345"}'
 ```
 
 所有 `KVCacheStoreConfig` 参数参见 [CLI 参数说明](/zh/cli_reference/)。

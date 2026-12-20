@@ -47,8 +47,6 @@ from xllm.python.attention.backend import (
     AttentionMetadata,
     LayerCache,
     SharedKVCacheLayout,
-    execution_q_cu_seq_lens,
-    uniform_q_len,
 )
 from xllm.python.attention.dsa_metadata import DSA_CACHE_SLIDING_WINDOW
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
@@ -165,7 +163,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         max_model_len: int,
         dp_size: int = 1,
         dp_rank: int = 0,
-        num_decode_tokens_per_req: int = 1,
+        num_speculative_tokens: int = 0,
         enable_mega_moe_token_mask: bool = False,
         *,
         enable_graph_mode_decode_no_padding: bool = False,
@@ -178,7 +176,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         self.dp_rank = dp_rank
         self.max_batch = (max_batch + dp_size - 1) // dp_size
         self.max_model_len = max_model_len
-        self.num_decode_tokens_per_req = num_decode_tokens_per_req
+        self.num_speculative_tokens = num_speculative_tokens
         self._private_swa_window = getattr(attention_backend, "private_swa_window", False)
         self._fixed_dp_graph_layout = self._private_swa_window or fixed_dp_graph_layout
         self._graph_context_kv_writer: Callable[..., torch.Tensor] | None = None
@@ -248,7 +246,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
 
     @torch.inference_mode()
     def _capture_kv_write_variants(self, metadata: AttentionMetadata) -> None:
-        max_rows = (cast("torch.Tensor", metadata.q_cu_seq_lens).numel() - 1) * self.num_decode_tokens_per_req
+        max_rows = (metadata.q_cu_seq_lens.numel() - 1) * (self.num_speculative_tokens + 1)
         missing_rows = [
             1 << power for power in reversed(range((max_rows - 1).bit_length() + 1)) if (1 << power) not in self._graphs
         ]
@@ -324,21 +322,14 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 continue
             if cache.conv is None or cache.ssm is None:
                 raise RuntimeError("linear graph capture requires both Conv and SSM cache views")
-            if shared_layout is not None:
-                for role, tensor, offset, rows in (
-                    ("conv", cache.conv, shared_layout.scratch_conv_offset, shared_layout.scratch_conv_rows),
-                    ("ssm", cache.ssm, shared_layout.scratch_ssm_offset, shared_layout.scratch_ssm_rows),
-                ):
-                    if rows <= 0 or offset < 0 or offset + rows > tensor.shape[0]:
-                        raise RuntimeError(
-                            f"shared KV layout has invalid {role} graph scratch extent: "
-                            f"offset={offset}, rows={rows}, capacity={tensor.shape[0]}"
-                        )
-                    tensor[offset : offset + rows].zero_()
-                continue
-            if cache.conv.shape[0] <= 0 or cache.ssm.shape[0] % cache.conv.shape[0] != 0:
-                raise RuntimeError("linear SSM cache does not align with state slots")
-            stride = cache.ssm.shape[0] // cache.conv.shape[0]
+            if shared_layout is None:
+                if cache.conv.shape[0] <= 0 or cache.ssm.shape[0] % cache.conv.shape[0] != 0:
+                    raise RuntimeError("linear SSM cache does not align with state slots")
+                stride = cache.ssm.shape[0] // cache.conv.shape[0]
+            else:
+                stride = shared_layout.checkpoint_stride
+                if cache.conv.shape[0] == 0 or cache.ssm.shape[0] < stride:
+                    raise RuntimeError("shared KV cache cannot hold graph scratch")
             cache.conv[0].zero_()
             cache.ssm[:stride].zero_()
 
@@ -382,18 +373,22 @@ class DecodeAclGraphRunner(AclGraphRunner):
             return None
         if self._fixed_dp_graph_layout and (input_embedding is not None or mtp_topk_indices is not None):
             raise ValueError("Fixed DP graphs require token-only decode inputs")
+        offsets = getattr(metadata, "graph_q_cu_seq_lens_host_values", None) or metadata.q_cu_seq_lens_host_values
+        idle_verify = self._uses_grouped_verify and len(offsets) == 1
+        if len(offsets) == 1:
+            offsets = (0, batch_size if idle_verify or self._private_swa_window else 1)
+        num_requests = len(offsets) - 1
+        query_width = offsets[1] if num_requests > 0 else 0
+        uniform_queries = (
+            query_width > 0
+            and offsets[-1] == batch_size
+            and all(offset == i * query_width for i, offset in enumerate(offsets))
+        )
         if self._private_swa_window or (not getattr(metadata, "is_causal", True) and group_infos is None):
-            if input_embedding is not None or mtp_topk_indices is not None:
+            if input_embedding is not None or mtp_topk_indices is not None or not uniform_queries:
                 return None
-            return self._prepare_request_execution(batch_size, metadata)
-
-        # Empty DP ranks have no logical queries but still execute one full
-        # speculative block. Keep this padding local to the graph runner.
-        idle_verify = self._uses_grouped_verify and len(metadata.q_cu_seq_lens_host_values) == 1
-        q_cu_seq_lens = (0, batch_size) if idle_verify else execution_q_cu_seq_lens(metadata)
-        num_requests = len(q_cu_seq_lens) - 1
-        query_width = uniform_q_len(q_cu_seq_lens)
-        if not query_width or q_cu_seq_lens[-1] != batch_size:
+            return self._prepare_request_execution(offsets, metadata)
+        if not uniform_queries:
             self._reject_layout("decode requires uniform request widths covering every input token")
             return None
         if self._checkpoint_stride is not None:
@@ -540,7 +535,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 raise RuntimeError("DP index-history lengths must be nonnegative host integers")
             # All ranks, including dummy ranks, decide from the same logical history.
             # Target verify appends rows after the scheduler publishes its plan.
-            max_verify_kv = max(global_kv_lengths) + self.num_decode_tokens_per_req - 1
+            max_verify_kv = max(global_kv_lengths) + self.num_speculative_tokens
             return max_verify_kv <= max_kv_cap
 
         return block_table.shape[1] * self._logical_page_size <= max_kv_cap
@@ -836,9 +831,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
             and mtp_topk_indices is None
             and eplb is None
         )
-        slot_index, entry = self._claim_slot(metadata, claimable)
-        prepared_ahead = entry is not None
-        if prepared_ahead:
+        slot_index, prepared_entry = self._claim_slot(metadata, claimable)
+        if prepared_entry is not None:
+            entry = prepared_entry
             # The worker writes the sampled tokens only after its prepare call returns.
             entry.static_input_ids[:batch_size].copy_(input_ids)
             # A discarded fill never releases its tasks, so the update after that replay still applies.
@@ -870,7 +865,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 entry.static_output,
                 batch_size,
                 detach=(
-                    (entry.execution_state.serial_buffers is not None and self.num_decode_tokens_per_req > 1)
+                    (entry.execution_state.serial_buffers is not None and self.num_speculative_tokens > 0)
                     or input_embedding is not None
                     or mtp_topk_indices is not None
                 ),
@@ -889,7 +884,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
             )
             entry.replay_logged = True
 
-        if has_task_updates and prepared_ahead:
+        if has_task_updates and prepared_entry is not None:
             # The prepare thread rebound this entry's tasks before its ready event.
             self._record_replay_done(replay_stream)
             self._taskless_replay_stream = None
@@ -925,10 +920,14 @@ class DecodeAclGraphRunner(AclGraphRunner):
         `execute` fills any other step itself.
         """
         # Scheduler batch ids start at one; zero is the uninitialized value and tells no two steps apart.
-        if metadata.batch_id <= 0 or self.execution_metadata_builders or not self.attention_backend.prepares_graph_step:
+        # mRoPE keeps its [3, N] positions on a mixed batch, which is not a plain decode step either.
+        if (
+            metadata.batch_id <= 0
+            or positions.shape != input_ids.shape
+            or self.execution_metadata_builders
+            or not self.attention_backend.prepares_graph_step
+        ):
             return
-        if positions.shape != input_ids.shape:
-            raise ValueError("Decode ACL graph positions must match input_ids")
         preparation = self.prepare_execution(input_ids, metadata)
         if preparation is None or preparation.decode_metadata is None or preparation.query_width != 1:
             return
@@ -1109,7 +1108,7 @@ class DecodeAclGraphRunner(AclGraphRunner):
         metadata = preparation.metadata
         padded_batch_size = preparation.padded_batch_size
         padded_num_kv_sequences = preparation.padded_num_requests
-        query_width = padded_batch_size // padded_num_kv_sequences
+        query_width = preparation.query_width
         decode_metadata = preparation.decode_metadata
         uses_request_page_layout = decode_metadata is None
         page_capacity = preparation.page_capacity
@@ -1283,7 +1282,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
         padded_batch_size = entry.batch_size
         static_metadata = entry.static_metadata
         static_metadata.q_cu_seq_lens_host_values = metadata.q_cu_seq_lens_host_values
-        query_width = execution_q_cu_seq_lens(static_metadata)[1]
+        offsets = static_metadata.graph_q_cu_seq_lens_host_values
+        query_width = offsets[1] - offsets[0]
         if static_metadata.mega_moe_token_mask is not None:
             if self.dp_size == 1:
                 counts = (0 if len(metadata.q_cu_seq_lens_host_values) == 1 else batch_size,)
@@ -1465,7 +1465,6 @@ class DecodeAclGraphRunner(AclGraphRunner):
                 static_metadata.num_accepted_tokens_host_values = (
                     accepted_host + (1,) * (accepted_buffer.numel() - num_requests) if accepted_host else ()
                 )
-                static_metadata.linear_state_write_indices = state_buffer
             if state_indices is not None:
                 state_buffer[:num_requests].copy_(state_indices)
             state_buffer[num_requests:].zero_()
@@ -1580,8 +1579,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
             target[batch_size:, :1].zero_()
 
     def _prepare_request_execution(
-        self, token_count: int, metadata: AttentionMetadata
+        self, offsets: Sequence[int], metadata: AttentionMetadata
     ) -> DecodeAclGraphPreparation | None:
+        token_count = offsets[-1]
         if not 0 < token_count <= self.max_batch or (
             not self._private_swa_window and metadata.slot_mapping.shape != (token_count,)
         ):
@@ -1591,11 +1591,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
         if block_table is None or kv_seq_lens is None or block_table.ndim != 2 or not block_table.numel():
             return None
         sequence_count = block_table.shape[0]
-        idle_draft = self._private_swa_window and len(metadata.q_cu_seq_lens_host_values) == 1
-        q_cu_seq_lens = (0, token_count) if idle_draft else execution_q_cu_seq_lens(metadata)
-        query_width = uniform_q_len(q_cu_seq_lens)
-        if not query_width or len(q_cu_seq_lens) != sequence_count + 1 or q_cu_seq_lens[-1] != token_count:
+        if len(offsets) != sequence_count + 1:
             return None
+        query_width = offsets[1] - offsets[0]
         if kv_seq_lens.dtype != torch.int32 or kv_seq_lens.shape != (sequence_count,):
             return None
         host_kv_lens = getattr(metadata, "kv_seq_lens_host_values", None)

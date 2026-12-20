@@ -62,17 +62,7 @@ class FusedMoETest : public ::testing::Test {
     // desired dimensions
   }
 
-  void TearDown() override {
-    // Clean up if needed
-  }
-
-  // Helper function to create router logits tensor
-  torch::Tensor create_router_logits(const std::vector<int64_t>& shape,
-                                     const std::vector<float>& values) {
-    return test::create_custom_input(shape, values, options_);
-  }
-
-  std::unordered_map<std::string, torch::Tensor> create_default_test_weights(
+  std::unordered_map<std::string, torch::Tensor> create_test_weights(
       int64_t num_experts,
       int64_t hidden_size,
       int64_t intermediate_size) {
@@ -305,50 +295,6 @@ class FusedMoETest : public ::testing::Test {
     parallel_args_.single_rank_group_ = single_rank_pg_.get();
   }
 
-  // Helper function to create test weights for the FusedMoE (w8a8 smoothquant
-  // format)
-  std::unordered_map<std::string, torch::Tensor> create_test_weights(
-      int64_t num_experts,
-      int64_t custom_hidden_size = -1,
-      int64_t custom_intermediate_size = -1) {
-    // Use custom sizes if provided, otherwise use model_args_ values
-    int64_t test_hidden_size = (custom_hidden_size > 0)
-                                   ? custom_hidden_size
-                                   : model_args_.hidden_size();
-    int64_t test_intermediate_size = (custom_intermediate_size > 0)
-                                         ? custom_intermediate_size
-                                         : model_args_.intermediate_size();
-
-    return create_default_test_weights(
-        num_experts, test_hidden_size, test_intermediate_size);
-  }
-
-  // Helper function to verify tensor values are close to expected
-  void verify_tensor_close(const torch::Tensor& actual,
-                           const torch::Tensor& expected,
-                           double rtol = 1e-5,
-                           double atol = 1e-8) {
-    test::verify_tensor_close(actual, expected, rtol, atol);
-  }
-
-  // Helper function to create custom input tensor for precision testing
-  torch::Tensor create_custom_input(const std::vector<int64_t>& shape,
-                                    const std::vector<float>& values) {
-    return test::create_custom_input(shape, values, options_);
-  }
-
-  // Helper function to set expected output for precision verification
-  void set_expected_output(const std::vector<float>& expected_values) {
-    expected_output_ = expected_values;
-  }
-
-  // Helper function to verify precision against expected output
-  void verify_precision(const torch::Tensor& actual_output,
-                        double rtol = 1e-3,
-                        double atol = 1e-4) {
-    test::verify_precision(actual_output, expected_output_, rtol, atol);
-  }
-
   ModelArgs model_args_;
   QuantArgs quant_args_;
   ParallelArgs parallel_args_{0, 1, nullptr};
@@ -360,9 +306,6 @@ class FusedMoETest : public ::testing::Test {
   // Helper to create a mock ProcessGroup for testing
   std::unique_ptr<xllm::ProcessGroup> mock_process_group_;
   std::unique_ptr<xllm::ProcessGroup> single_rank_pg_;
-
-  // Expected output for precision verification
-  std::vector<float> expected_output_;
 };
 
 TEST_F(FusedMoETest, ContextConstructorResolvesModelScopedRoleStreams) {
@@ -371,29 +314,6 @@ TEST_F(FusedMoETest, ContextConstructorResolvesModelScopedRoleStreams) {
 
   EXPECT_EQ(fused_moe->routed_stream(), routed_comm_stream_.get());
   EXPECT_EQ(fused_moe->shared_stream(), shared_compute_stream_.get());
-}
-
-TEST_F(FusedMoETest, SharesModelScopedRoleStreamsAcrossLayers) {
-  FusedMoE first = create_fused_moe(/*num_experts=*/4,
-                                    /*top_k=*/2,
-                                    /*num_expert_group=*/1,
-                                    /*topk_group=*/1,
-                                    /*route_scale=*/1.0,
-                                    /*hidden_size=*/256,
-                                    /*intermediate_size=*/128);
-  FusedMoE second = create_fused_moe(/*num_experts=*/4,
-                                     /*top_k=*/2,
-                                     /*num_expert_group=*/1,
-                                     /*topk_group=*/1,
-                                     /*route_scale=*/1.0,
-                                     /*hidden_size=*/256,
-                                     /*intermediate_size=*/128);
-
-  EXPECT_EQ(first->routed_stream(), second->routed_stream());
-  EXPECT_EQ(first->shared_stream(), second->shared_stream());
-  EXPECT_NE(first->routed_stream(), first->shared_stream());
-  EXPECT_EQ(first->routed_stream(), routed_comm_stream_.get());
-  EXPECT_EQ(first->shared_stream(), shared_compute_stream_.get());
 }
 
 TEST_F(FusedMoETest, ModelContextReusesStreamsByExecutionRole) {
@@ -426,19 +346,6 @@ TEST_F(FusedMoETest, SeparateModelContextsOwnSeparateStreamRegistries) {
           ExecutionStreamRole::COMMUNICATION));
 }
 
-TEST_F(FusedMoETest, CopiedAndDerivedContextsShareStreamRegistry) {
-  const ModelContext context(
-      parallel_args_, model_args_, quant_args_, options_);
-  const ModelContext copied_context = context;
-  const ModelContext parallel_context =
-      context.with_parallel_args(parallel_args_);
-  const ModelContext quant_context = context.with_quant_args(quant_args_);
-
-  EXPECT_EQ(context.stream_registry(), copied_context.stream_registry());
-  EXPECT_EQ(context.stream_registry(), parallel_context.stream_registry());
-  EXPECT_EQ(context.stream_registry(), quant_context.stream_registry());
-}
-
 TEST_F(FusedMoETest, ConcurrentRoleRequestsReturnOneStream) {
   constexpr int32_t kThreadCount = 8;
   const ModelContext context(
@@ -459,63 +366,7 @@ TEST_F(FusedMoETest, ConcurrentRoleRequestsReturnOneStream) {
   }
 }
 
-TEST_F(FusedMoETest, LoadStateDictTest) {
-  // Test loading weights into the FusedMoE
-  const int64_t batch_size = 16;
-  const int64_t seq_len = 32;
-  const int64_t hidden_size = 7168;
-  const int64_t intermediate_size = 2048;
-  const int64_t num_experts = 16;
-  const int64_t num_expert_group = 4;
-  const int64_t topk_group = 4;
-  const int64_t top_k = 2;
-  const double route_scale = 2.5;
-  const bool gated = true;
-  const int64_t renormalize = 1;
-  const int64_t n_shared_experts = 1;
-
-  // Create FusedMoE with default dimensions
-  auto fused_moe = create_fused_moe(num_experts,
-                                    top_k,
-                                    num_expert_group,
-                                    topk_group,
-                                    route_scale,
-                                    hidden_size,
-                                    intermediate_size,
-                                    n_shared_experts,
-                                    gated,
-                                    renormalize);
-
-  // Create test weights and load them
-  auto weight_dict =
-      create_test_weights(num_experts, hidden_size, intermediate_size);
-
-  // Load weights into the FusedMoE
-  StateDict state_dict(weight_dict);
-  fused_moe->load_state_dict(state_dict);
-
-  // Create input tensors
-  auto hidden_states = create_custom_input(
-      {batch_size * seq_len, hidden_size},
-      std::vector<float>(batch_size * seq_len * hidden_size, 0.05f));
-
-  auto output =
-      fused_moe->forward_experts(hidden_states,
-                                 /*enable_all2all_communication=*/false);
-
-  CHECK_EQ(output.sizes().size(), 2) << "Output should be 2D tensor";
-  CHECK_EQ(output.size(0), batch_size * seq_len)
-      << "The number of tokens should match";
-  CHECK_EQ(output.size(1), hidden_size) << "The hidden size should match";
-  auto output_sum = torch::sum(output).item<float>();
-  CHECK_NE(output_sum, 0.0f)
-      << "Output should not be all zeros after loading weights";
-
-  LOG(INFO) << "State dict loading test passed - output sum: " << output_sum;
-}
-
 TEST_F(FusedMoETest, PrecisionVerificationTest) {
-  // Test loading weights into the FusedMoE
   const int64_t batch_size = 16;
   const int64_t seq_len = 32;
   const int64_t hidden_size = 7168;
@@ -529,7 +380,6 @@ TEST_F(FusedMoETest, PrecisionVerificationTest) {
   const int64_t renormalize = 1;
   const int64_t n_shared_experts = 1;
 
-  // Create FusedMoE with default dimensions
   auto fused_moe = create_fused_moe(num_experts,
                                     top_k,
                                     num_expert_group,
@@ -541,18 +391,14 @@ TEST_F(FusedMoETest, PrecisionVerificationTest) {
                                     gated,
                                     renormalize);
 
-  // Create test weights and load them
   auto weight_dict =
       create_test_weights(num_experts, hidden_size, intermediate_size);
 
-  // Load weights into the FusedMoE
   StateDict state_dict(weight_dict);
   fused_moe->load_state_dict(state_dict);
 
-  // Create input tensors
-  auto hidden_states = create_custom_input(
-      {batch_size * seq_len, hidden_size},
-      std::vector<float>(batch_size * seq_len * hidden_size, 0.05f));
+  auto hidden_states = torch::full(
+      {batch_size * seq_len, hidden_size}, /*fill_value=*/0.05f, options_);
 
   auto output =
       fused_moe->forward_experts(hidden_states,
@@ -561,29 +407,12 @@ TEST_F(FusedMoETest, PrecisionVerificationTest) {
   xllm::Device device(options_.device());
   device.synchronize_default_stream();
 
-  // Verify output shape
-  CHECK_EQ(output.sizes().size(), 2) << "Output should be 2D tensor";
-  CHECK_EQ(output.size(0), batch_size * seq_len)
-      << "Batch size * seq_len should match";
-  CHECK_EQ(output.size(1), hidden_size) << "Hidden size should match";
-
-  // Set expected output values for precision verification
-  // The expected values should be calculated based on your specific test case
-  std::vector<float> expected_values;
-
-  // Fill expected_values with placeholder data using custom dimensions
-  expected_values.reserve(batch_size * seq_len * hidden_size);
-  for (size_t i = 0; i < batch_size; ++i) {
-    for (size_t j = 0; j < seq_len; ++j) {
-      for (size_t k = 0; k < hidden_size; ++k) {
-        expected_values.push_back(992.0f);  // calculated via vLLM MLU
-      }
-    }
-  }
-
-  set_expected_output(expected_values);
-
-  verify_precision(output, 1e-3, 1e-4);
+  EXPECT_EQ(output.sizes(), hidden_states.sizes());
+  test::verify_precision(
+      output,
+      std::vector<float>(batch_size * seq_len * hidden_size, /*value=*/992.0f),
+      /*rtol=*/1e-3,
+      /*atol=*/1e-4);
 }
 
 TEST_F(FusedMoETest, W4A8GroupwiseSmokeTest) {
@@ -615,9 +444,8 @@ TEST_F(FusedMoETest, W4A8GroupwiseSmokeTest) {
   StateDict state_dict(weight_dict);
   fused_moe->load_state_dict(state_dict);
 
-  auto hidden_states = create_custom_input(
-      {batch_size * seq_len, hidden_size},
-      std::vector<float>(batch_size * seq_len * hidden_size, 0.05f));
+  auto hidden_states = torch::full(
+      {batch_size * seq_len, hidden_size}, /*fill_value=*/0.05f, options_);
 
   auto output =
       fused_moe->forward_experts(hidden_states,
@@ -626,9 +454,7 @@ TEST_F(FusedMoETest, W4A8GroupwiseSmokeTest) {
   xllm::Device device(options_.device());
   device.synchronize_default_stream();
 
-  EXPECT_EQ(output.dim(), 2);
-  EXPECT_EQ(output.size(0), batch_size * seq_len);
-  EXPECT_EQ(output.size(1), hidden_size);
+  EXPECT_EQ(output.sizes(), hidden_states.sizes());
   EXPECT_NE(torch::sum(output).item<float>(), 0.0f);
 }
 
@@ -657,9 +483,8 @@ TEST_F(FusedMoETest, PrepRouteMatchesBaseForward) {
   StateDict state_dict(weight_dict);
   fused_moe->load_state_dict(state_dict);
 
-  auto hidden_states = create_custom_input(
-      {batch_size * seq_len, hidden_size},
-      std::vector<float>(batch_size * seq_len * hidden_size, 0.05f));
+  auto hidden_states = torch::full(
+      {batch_size * seq_len, hidden_size}, /*fill_value=*/0.05f, options_);
 
   auto expected =
       fused_moe->forward_experts(hidden_states,
@@ -673,7 +498,7 @@ TEST_F(FusedMoETest, PrepRouteMatchesBaseForward) {
   xllm::Device device(options_.device());
   device.synchronize_default_stream();
 
-  verify_tensor_close(actual, expected, 1e-3, 1e-4);
+  test::verify_tensor_close(actual, expected, /*rtol=*/1e-3, /*atol=*/1e-4);
 }
 
 TEST_F(FusedMoETest, SelectedRouteMatchesGateRouteWith3DInput) {
@@ -701,9 +526,8 @@ TEST_F(FusedMoETest, SelectedRouteMatchesGateRouteWith3DInput) {
   StateDict state_dict(weight_dict);
   fused_moe->load_state_dict(state_dict);
 
-  torch::Tensor hidden_states = create_custom_input(
-      {batch_size, seq_len, hidden_size},
-      std::vector<float>(batch_size * seq_len * hidden_size, 0.05f));
+  torch::Tensor hidden_states = torch::full(
+      {batch_size, seq_len, hidden_size}, /*fill_value=*/0.05f, options_);
   torch::Tensor hidden_states_2d =
       hidden_states.reshape({batch_size * seq_len, hidden_size});
   FusedMoEImpl::RouteInfo route_info = fused_moe->prep_route(hidden_states_2d);
@@ -718,11 +542,8 @@ TEST_F(FusedMoETest, SelectedRouteMatchesGateRouteWith3DInput) {
   xllm::Device device(options_.device());
   device.synchronize_default_stream();
 
-  EXPECT_EQ(actual.dim(), hidden_states.dim());
-  EXPECT_EQ(actual.size(0), batch_size);
-  EXPECT_EQ(actual.size(1), seq_len);
-  EXPECT_EQ(actual.size(2), hidden_size);
-  verify_tensor_close(actual, expected, 1e-3, 1e-4);
+  EXPECT_EQ(actual.sizes(), hidden_states.sizes());
+  test::verify_tensor_close(actual, expected, /*rtol=*/1e-3, /*atol=*/1e-4);
 }
 
 TEST_F(FusedMoETest, SelectedRouteRejectsInvalidRouteShape) {
@@ -743,8 +564,8 @@ TEST_F(FusedMoETest, SelectedRouteRejectsInvalidRouteShape) {
                                         intermediate_size,
                                         /*n_shared_experts=*/0);
 
-  torch::Tensor hidden_states = create_custom_input(
-      {3, hidden_size}, std::vector<float>(3 * hidden_size, 0.05f));
+  torch::Tensor hidden_states =
+      torch::full({3, hidden_size}, /*fill_value=*/0.05f, options_);
   FusedMoEImpl::RouteInfo bad_topk_route{
       .reduce_weight = torch::ones({3, top_k + 1}, options_),
       .expert_id = torch::zeros({3, top_k + 1}, options_.dtype(torch::kInt32))};
@@ -807,9 +628,8 @@ TEST_F(FusedMoETest, NoReductionModeMatchesExternalReduce) {
   reduced_moe->load_state_dict(state_dict);
   raw_moe->load_state_dict(state_dict);
 
-  auto hidden_states = create_custom_input(
-      {batch_size * seq_len, hidden_size},
-      std::vector<float>(batch_size * seq_len * hidden_size, 0.05f));
+  auto hidden_states = torch::full(
+      {batch_size * seq_len, hidden_size}, /*fill_value=*/0.05f, options_);
 
   auto expected = reduced_moe->forward_experts(
       hidden_states, /*enable_all2all_communication=*/false);
@@ -826,7 +646,7 @@ TEST_F(FusedMoETest, NoReductionModeMatchesExternalReduce) {
   xllm::Device device(options_.device());
   device.synchronize_default_stream();
 
-  verify_tensor_close(actual, expected, 1e-3, 1e-4);
+  test::verify_tensor_close(actual, expected, /*rtol=*/1e-3, /*atol=*/1e-4);
 }
 
 TEST_F(FusedMoETest, DeepSeekV4MoETest) {
@@ -871,9 +691,8 @@ TEST_F(FusedMoETest, DeepSeekV4MoETest) {
   StateDict state_dict(weight_dict);
   fused_moe->load_state_dict(state_dict);
 
-  auto hidden_states = create_custom_input(
-      {batch_size * seq_len, hidden_size},
-      std::vector<float>(batch_size * seq_len * hidden_size, 1.0f));
+  auto hidden_states = torch::full(
+      {batch_size * seq_len, hidden_size}, /*fill_value=*/1.0f, options_);
 
   auto output = fused_moe->forward_experts(
       hidden_states, /*enable_all2all_communication=*/false);
@@ -881,9 +700,7 @@ TEST_F(FusedMoETest, DeepSeekV4MoETest) {
   xllm::Device device(options_.device());
   device.synchronize_default_stream();
 
-  ASSERT_EQ(output.dim(), 2);
-  ASSERT_EQ(output.size(0), batch_size * seq_len);
-  ASSERT_EQ(output.size(1), hidden_size);
+  EXPECT_EQ(output.sizes(), hidden_states.sizes());
 
   auto output_sum = torch::sum(output).item<float>();
   ASSERT_TRUE(std::isfinite(output_sum))
@@ -939,9 +756,8 @@ TEST_F(FusedMoETest, DeepSeekV4HashMoETest) {
   StateDict state_dict(weight_dict);
   fused_moe->load_state_dict(state_dict);
 
-  auto hidden_states = create_custom_input(
-      {batch_size * seq_len, hidden_size},
-      std::vector<float>(batch_size * seq_len * hidden_size, 1.0f));
+  auto hidden_states = torch::full(
+      {batch_size * seq_len, hidden_size}, /*fill_value=*/1.0f, options_);
   auto input_ids = torch::randint(
       0, vocab_size, {batch_size * seq_len}, options_.dtype(torch::kInt32));
   auto output =
@@ -953,9 +769,7 @@ TEST_F(FusedMoETest, DeepSeekV4HashMoETest) {
   xllm::Device device(options_.device());
   device.synchronize_default_stream();
 
-  ASSERT_EQ(output.dim(), 2);
-  ASSERT_EQ(output.size(0), batch_size * seq_len);
-  ASSERT_EQ(output.size(1), hidden_size);
+  EXPECT_EQ(output.sizes(), hidden_states.sizes());
 
   auto output_sum = torch::sum(output).item<float>();
   ASSERT_TRUE(std::isfinite(output_sum))

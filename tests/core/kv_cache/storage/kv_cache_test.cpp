@@ -658,6 +658,12 @@ TEST_F(NpuKVCacheTest, PlannedPackedMlaPreservesAliasesAndIndexerStorage) {
       caches[0].get_indexer_cache_scale()->count_nonzero().item<int64_t>(), 0);
   EXPECT_FALSE(caches[1].get_index_cache().defined());
   EXPECT_FALSE(caches[1].get_indexer_cache_scale().has_value());
+  const int64_t allocated_bytes = caches[0].get_k_cache().nbytes() +
+                                  caches[1].get_k_cache().nbytes() +
+                                  caches[0].get_index_cache().nbytes() +
+                                  caches[0].get_indexer_cache_scale()->nbytes();
+  EXPECT_EQ(allocated_bytes,
+            capacity.n_blocks() * layout.bytes_per_unit(BlockType::KV));
 }
 
 TEST_F(NpuKVCacheTest, PlannedLayoutPreservesNpuTensorDescriptors) {
@@ -689,10 +695,11 @@ TEST_F(NpuKVCacheTest, PlannedLayoutPreservesNpuTensorDescriptors) {
   capacity.n_blocks(2).block_size(16);
   for (const bool enable_prefix_cache : {false, true}) {
     SCOPED_TRACE(enable_prefix_cache);
-    PrefixCacheConfigGuard guard(enable_prefix_cache);
+    PrefixCacheConfigGuard guard(!enable_prefix_cache);
     CacheLayoutOptions layout_options;
     layout_options.block_size = capacity.block_size();
     layout_options.enable_prefix_cache = enable_prefix_cache;
+    layout_options.use_npu_nz_layout = enable_prefix_cache;
     const ModelCacheLayout layout(args, layout_options);
     const KVCacheShape shape(capacity, layout);
     KVCacheCreateOptions options(layout);
@@ -939,7 +946,7 @@ TEST(KVCacheTest, DeepSeekV4DSparkUsesGroupedSwaCaches) {
   }
 }
 
-TEST(KVCacheTest, DeepSeekV41TokenGroupsUseModelDtypeIndexCache) {
+TEST(KVCacheTest, DeepSeekV41TokenGroupsUseAutoIndexCacheDtype) {
   constexpr int64_t kSwaCount = 10;
   constexpr int64_t kC1Count = 8;
   constexpr int64_t kC2Count = 4;
@@ -998,7 +1005,9 @@ TEST(KVCacheTest, DeepSeekV41TokenGroupsUseModelDtypeIndexCache) {
             (std::vector<int64_t>{kSwaCount, kBlockSize, kHeadDim}));
   EXPECT_EQ(caches[2].get_compress_kv_state().dtype(), torch::kFloat32);
   EXPECT_EQ(caches[2].get_compress_score_state().dtype(), torch::kFloat32);
-  EXPECT_EQ(caches[2].get_index_cache().dtype(), torch::kBFloat16);
+  const auto index_dtype =
+      Platform::is_ascend_a3() ? torch::kInt8 : torch::kBFloat16;
+  EXPECT_EQ(caches[2].get_index_cache().dtype(), index_dtype);
   EXPECT_EQ(caches[2].get_k_cache().dtype(), torch::kBFloat16);
 
   EXPECT_EQ(shape_vec(caches[4].get_k_cache()),
@@ -1009,7 +1018,7 @@ TEST(KVCacheTest, DeepSeekV41TokenGroupsUseModelDtypeIndexCache) {
             dsv4_block_shape(kSwaCount, kBlockSize, 1, kHeadDim));
   EXPECT_FALSE(caches[4].get_compress_kv_state().defined());
   EXPECT_FALSE(caches[4].get_compress_score_state().defined());
-  EXPECT_EQ(caches[4].get_index_cache().dtype(), torch::kBFloat16);
+  EXPECT_EQ(caches[4].get_index_cache().dtype(), index_dtype);
 
   ExpectTensorGroup(caches[2], KVCacheTensorRole::WINDOW, BlockType::SWA);
   ExpectTensorGroup(caches[2], KVCacheTensorRole::KEY, BlockType::C2);
@@ -1018,6 +1027,168 @@ TEST(KVCacheTest, DeepSeekV41TokenGroupsUseModelDtypeIndexCache) {
   ExpectTensorGroup(caches[2], KVCacheTensorRole::SCORE_STATE, BlockType::SWA);
   ExpectTensorGroup(caches[4], KVCacheTensorRole::KEY, BlockType::C1);
   ExpectTensorGroup(caches[4], KVCacheTensorRole::INDEX, BlockType::C1);
+}
+
+TEST(KVCacheTest, DeepSeekV4RowsMatchTensorAllocationsAcrossPools) {
+  ModelArgs args;
+  args.model_type("deepseek_v4")
+      .n_layers(4)
+      .head_dim(16)
+      .index_head_dim(8)
+      .sliding_window(128)
+      .compress_ratios({1, 4, 128, 4});
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  const ModelCacheLayout layout(args, options);
+  KVCacheCapacity capacity;
+  capacity.block_size(128).swa_count(2).c4_count(5).c128_count(1);
+  const KVCacheShape shape(capacity, layout);
+  KVCacheCreateOptions storage(layout);
+  int64_t allocated_bytes = 0;
+  for (int32_t layer = 0; layer < args.n_layers(); ++layer) {
+    SCOPED_TRACE(layer);
+    auto allocator = std::make_shared<RecordingKVTensorAllocator>();
+    storage.tensor_allocator(allocator);
+    const auto tensors = create_dsv4_cache_tensors(shape, storage, layer);
+    size_t expected = 0;
+    for (const auto& row : layout.allocation_rows()) {
+      if (!std::binary_search(
+              row.layers().begin(), row.layers().end(), layer)) {
+        continue;
+      }
+      ++expected;
+      const auto it = std::find_if(
+          allocator->requests.begin(),
+          allocator->requests.end(),
+          [&](const auto& request) { return request.role == row.role(); });
+      ASSERT_NE(it, allocator->requests.end()) << row.role().to_string();
+      const auto& tensor = allocator->tensors[it - allocator->requests.begin()];
+      EXPECT_EQ(tensor.scalar_type(), row.dtype());
+      EXPECT_EQ(tensor.sizes().slice(1).vec(), row.shape());
+      EXPECT_EQ(tensor.stride(0) * tensor.element_size(),
+                row.row_stride_bytes());
+      allocated_bytes += tensor.nbytes();
+#if defined(USE_MLU)
+      for (const auto& view : row.views()) {
+        const auto& actual = view.role == KVCacheTensorRole::KV_STATE
+                                 ? tensors.compress_kv_state
+                             : view.role == KVCacheTensorRole::SCORE_STATE
+                                 ? tensors.compress_score_state
+                             : view.role == KVCacheTensorRole::INDEX_KV_STATE
+                                 ? tensors.compress_index_kv_state
+                                 : tensors.compress_index_score_state;
+        EXPECT_TRUE(actual.is_alias_of(tensor));
+        EXPECT_EQ(actual.storage_offset(), view.offset);
+        EXPECT_EQ(actual.size(-1), view.width);
+        EXPECT_EQ(actual.strides(), tensor.strides());
+      }
+#endif
+    }
+    EXPECT_EQ(allocator->requests.size(), expected);
+    EXPECT_EQ(tensors.swa_cache.size(0), capacity.swa_count());
+  }
+  EXPECT_EQ(allocated_bytes,
+            capacity.swa_count() * layout.bytes_per_unit(BlockType::SWA) +
+                capacity.c4_count() * layout.bytes_per_unit(BlockType::C4) +
+                capacity.c128_count() * layout.bytes_per_unit(BlockType::C128));
+}
+
+TEST(KVCacheTest, DeepSeekV41ReindexReadsHistoryWithoutAllocatingIt) {
+  ModelArgs args;
+  std::vector<int32_t> ratios(40, 1);
+  ratios[0] = ratios[1] = 0;
+  std::fill(ratios.begin() + 2, ratios.begin() + 20, 2);
+  ratios.insert(ratios.end(), {4, 0, 0});
+  args.model_type("deepseek_v41")
+      .n_layers(40)
+      .head_dim(16)
+      .index_head_dim(8)
+      .sliding_window(128)
+      .compress_ratios(std::move(ratios))
+      .kv_source_layer_ids({20, 2, 14, 2, 8})
+      .index_source_layer_ids({36, 24, 8, 2, 14, 20, 24, 32, 28});
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  const ModelCacheLayout layout(args, options);
+  EXPECT_EQ(layout.prefix_checkpoint_ratio(), 2);
+  EXPECT_EQ(layout.indexer_layers(), (std::vector<int32_t>{2, 8, 14, 20}));
+  EXPECT_FALSE(layout.layer(1).kv_source.has_value());
+  EXPECT_EQ(layout.layer(13).kv_source, 8);
+  EXPECT_EQ(layout.layer(25).kv_source, 20);
+  EXPECT_EQ(layout.layer(25).topk_source, 24);
+  EXPECT_FALSE(layout.layer(25).reindex);
+  EXPECT_EQ(layout.layer(39).topk_source, 36);
+  ASSERT_EQ(layout.grouped_partitions().size(), 3u);
+  EXPECT_EQ(layout.grouped_partitions()[1]
+                .find_component(CacheComponentRole::KEY)
+                ->layers,
+            (std::vector<int32_t>{20}));
+  EXPECT_EQ(layout.grouped_partitions()[2]
+                .find_component(CacheComponentRole::KEY)
+                ->layers,
+            (std::vector<int32_t>{2, 8, 14}));
+
+  KVCacheCapacity capacity;
+  capacity.swa_count(2).c1_count(5).c2_count(3);
+  const KVCacheShape shape(capacity, layout);
+  const auto worker_layout = ModelCacheLayout::for_storage(args, options);
+  const KVCacheCreateOptions storage(worker_layout);
+  int32_t allocated = 0;
+  for (int32_t id = 0; id < args.n_layers(); ++id) {
+    const auto tensors = create_dsv4_cache_tensors(shape, storage, id);
+    EXPECT_TRUE(tensors.swa_cache.defined());
+    EXPECT_EQ(tensors.key_cache.defined(), tensors.index_cache.defined());
+    if (tensors.key_cache.defined()) {
+      ++allocated;
+      EXPECT_EQ(tensors.key_cache.size(0), id == 20 ? 5 : 3);
+    }
+    if (id == 24 || id == 28 || id == 32 || id == 36) {
+      EXPECT_TRUE(layout.layer(id).reindex);
+      EXPECT_EQ(layout.layer(id).kv_source, 20);
+      EXPECT_FALSE(tensors.key_cache.defined());
+    }
+  }
+  EXPECT_EQ(allocated, 4);
+  EXPECT_EQ(args.compress_ratios().size(), 43u);
+}
+
+TEST(KVCacheTest, DeepSeekV41IndexScaleMatchesHistoryBudget) {
+  ModelArgs args;
+  args.model_type("deepseek_v41")
+      .n_layers(2)
+      .head_dim(16)
+      .index_head_dim(8)
+      .sliding_window(128)
+      .compress_ratios({1, 2})
+      .kv_source_layer_ids({0, 1});
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  options.indexer_cache_dtype = "int8";
+  const ModelCacheLayout layout(args, options);
+  KVCacheCapacity capacity;
+  capacity.block_size(128).swa_count(2).c1_count(4).c2_count(2);
+  const KVCacheShape shape(capacity, layout);
+  const KVCacheCreateOptions storage(layout);
+  ASSERT_EQ(layout.grouped_partitions().size(), 3u);
+  for (const auto& partition : layout.grouped_partitions()) {
+    if (partition.is_sliding_window()) {
+      continue;
+    }
+    const auto& owners =
+        partition.find_component(CacheComponentRole::KEY)->layers;
+    ASSERT_EQ(owners.size(), 1u);
+    const auto tensors =
+        create_dsv4_cache_tensors(shape, storage, owners.front());
+    EXPECT_EQ(tensors.index_cache.scalar_type(), torch::kInt8);
+    ASSERT_TRUE(tensors.indexer_cache_scale.defined());
+    EXPECT_EQ(tensors.indexer_cache_scale.scalar_type(), torch::kFloat16);
+    const int64_t bytes = tensors.key_cache.nbytes() +
+                          tensors.index_cache.nbytes() +
+                          tensors.indexer_cache_scale.nbytes();
+    EXPECT_EQ(
+        bytes,
+        layout.grouped_block_bytes(partition) * tensors.key_cache.size(0));
+  }
 }
 
 TEST(KVCacheTest, DeepSeekV4MtpKeepsGroupedCacheClassification) {
@@ -1137,7 +1308,8 @@ TEST(KVCacheTest, DraftShapeBorrowsSharedArenaCapabilityAndLogicalCapacity) {
                                              draft_args,
                                              /*block_size=*/16,
                                              /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"auto");
+                                             /*kv_cache_dtype=*/"auto",
+                                             /*use_npu_nz_layout=*/false);
 
   EXPECT_EQ(draft.shared_draft_layers(), 1);
   EXPECT_EQ(draft.shared_slab_count(), 0);
@@ -2024,6 +2196,29 @@ TEST_F(HostKVCacheConfigTest, AcceptsLinearAttentionKVCacheStore) {
   EXPECT_FALSE(validate_host_cache_options(options).has_value());
 }
 
+#if defined(USE_NPU)
+TEST_F(HostKVCacheConfigTest, SplitIndexerUsesSelectedNzFormat) {
+  HostCacheValidationOptions options;
+  options.host_blocks_factor = 2.0;
+  options.device_block_count = 128;
+  options.supports_host_kv_offload = true;
+  options.requires_indexer_row_folding = true;
+  options.model_type = "deepseek_v3";
+  for (const bool use_nz : {false, true}) {
+    SCOPED_TRACE(use_nz);
+    PrefixCacheConfigGuard guard(!use_nz);
+    options.use_npu_nz_layout = use_nz;
+    const std::optional<std::string> error =
+        validate_host_cache_options(options);
+    EXPECT_EQ(error.has_value(), use_nz);
+    if (error.has_value()) {
+      EXPECT_NE(error->find("split indexer host offload requires ND"),
+                std::string::npos);
+    }
+  }
+}
+#endif
+
 TEST_F(HostKVCacheConfigTest, RejectsPartialLinearAttentionCache) {
   HostCacheValidationOptions options;
   options.host_blocks_factor = 2.0;
@@ -2068,6 +2263,16 @@ TEST(KVCacheTest, KPoolShapeRoundTripKeepsRequestTailSeparateFromPages) {
   ASSERT_TRUE(restored.has_index_cache_shape());
   EXPECT_EQ(restored.index_cache_shape().front(), capacity.n_blocks());
   EXPECT_NE(capacity.num_linear_state_blocks(), capacity.n_blocks());
+  const auto& layout = *capacity.model_layout();
+  const auto* tail = layout.find_standard_row(KVCacheTensorRole::KPOOL_TAIL);
+  ASSERT_NE(tail, nullptr);
+  EXPECT_EQ(tail->pool(), BlockType::LINEAR);
+  const auto buffer =
+      torch::empty(restored.kpool_tail_shape(), torch::kBFloat16);
+  EXPECT_EQ(buffer.nbytes(), capacity.linear_cache_size_in_bytes());
+  EXPECT_EQ(buffer.nbytes(),
+            capacity.num_linear_state_blocks() *
+                layout.bytes_per_unit(BlockType::LINEAR));
 #if !defined(USE_NPU)
   KVCacheCreateOptions create_options;
   create_options.enable_indexer_cache(true).dtype(torch::kBFloat16);
@@ -2141,13 +2346,14 @@ TEST(KVCacheTest, SharedKPoolBudgetCoversBothModelsWithoutDoubleCounting) {
       const auto measure = [&](const KVCacheCapacity& target_capacity) {
         const KVCacheShape target_shape(
             target_capacity, target_args, /*world_size=*/1);
-        const KVCacheShape draft_shape = build_speculative_draft_kv_cache_shape(
-            target_shape,
-            draft_cap,
-            draft_args,
-            options.block_size,
-            /*draft_world_size=*/1,
-            draft_options.kv_cache_dtype);
+        const KVCacheShape draft_shape =
+            build_speculative_draft_kv_cache_shape(target_shape,
+                                                   draft_cap,
+                                                   draft_args,
+                                                   options.block_size,
+                                                   /*draft_world_size=*/1,
+                                                   draft_options.kv_cache_dtype,
+                                                   /*use_npu_nz_layout=*/false);
         int64_t total_bytes = 0;
         KVCacheCreateOptions create_options;
         create_options.enable_indexer_cache(true).dtype(torch::kBFloat16);
@@ -2214,12 +2420,12 @@ TEST_P(DcpIndexerShapeTest, MatchesCapacityBudget) {
       ASSERT_TRUE(shape.has_index_cache_scale_shape());
       EXPECT_EQ(shape.index_cache_scale_shape()[0],
                 shape.index_cache_shape()[0]);
-      index_bytes +=
-          element_count(shape.index_cache_scale_shape()) * sizeof(float);
+      const auto scale = torch::empty(
+          shape.index_cache_scale_shape(),
+          KVCacheCreateOptions(*capacity.model_layout()).index_scale_dtype());
+      index_bytes += scale.nbytes();
     }
-    EXPECT_EQ(index_bytes,
-              capacity.n_blocks() * capacity.block_size() *
-                  capacity.index_slot_size());
+    EXPECT_EQ(index_bytes, capacity.n_blocks() * capacity.index_block_bytes());
   }
 
   model_args.index_n_heads(0);
@@ -2252,7 +2458,8 @@ TEST_P(DcpIndexerShapeTest, DraftUsesItsOwnSplitWithTargetBlockCount) {
                                              model_args,
                                              /*block_size=*/16,
                                              /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"auto");
+                                             /*kv_cache_dtype=*/"auto",
+                                             /*use_npu_nz_layout=*/false);
 
   EXPECT_EQ(draft_shape.key_cache_shape(), target_shape.key_cache_shape());
   ASSERT_TRUE(draft_shape.has_index_cache_shape());

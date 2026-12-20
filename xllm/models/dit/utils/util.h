@@ -16,66 +16,11 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
-#include <cmath>
 #include <cstdint>
 #include <limits>
-#include <optional>
-#include <utility>
 #include <vector>
 
-#include "models/dit/schedulers/flowmatch_euler_discrete_scheduler.h"
-#include "models/dit/utils/lanczos_resample.h"
-
 namespace xllm::dit {
-
-inline float calculate_shift(int64_t image_seq_len,
-                             int64_t base_seq_len = 256,
-                             int64_t max_seq_len = 4096,
-                             float base_shift = 0.5f,
-                             float max_shift = 1.15f) {
-  float m =
-      (max_shift - base_shift) / static_cast<float>(max_seq_len - base_seq_len);
-  float b = base_shift - m * static_cast<float>(base_seq_len);
-  float mu = static_cast<float>(image_seq_len) * m + b;
-  return mu;
-}
-
-inline std::pair<torch::Tensor, int64_t> retrieve_timesteps(
-    xllm::FlowMatchEulerDiscreteScheduler scheduler,
-    int64_t num_inference_steps = 0,
-    torch::Device device = torch::kCPU,
-    std::optional<std::vector<float>> sigmas = std::nullopt,
-    std::optional<float> mu = std::nullopt) {
-  torch::Tensor scheduler_timesteps;
-  int64_t steps;
-  if (sigmas.has_value()) {
-    steps = sigmas->size();
-    scheduler->set_timesteps(
-        static_cast<int64_t>(steps), device, *sigmas, mu, std::nullopt);
-
-    scheduler_timesteps = scheduler->timesteps();
-  } else {
-    steps = num_inference_steps;
-    scheduler->set_timesteps(
-        static_cast<int64_t>(steps), device, std::nullopt, mu, std::nullopt);
-    scheduler_timesteps = scheduler->timesteps();
-  }
-  if (scheduler_timesteps.device() != device) {
-    scheduler_timesteps = scheduler_timesteps.to(device);
-  }
-  return {scheduler_timesteps, steps};
-}
-
-inline std::pair<int64_t, int64_t> calculate_dimensions(double target_area,
-                                                        double ratio) {
-  double width = std::sqrt(target_area * ratio);
-  double height = width / ratio;
-
-  width = std::round(width / 32) * 32;
-  height = std::round(height / 32) * 32;
-
-  return {static_cast<int64_t>(width), static_cast<int64_t>(height)};
-}
 
 // Same as the seed-based overload, but draws from a caller-owned generator so
 // consecutive calls stay deterministic as a sequence rather than per call.
@@ -101,26 +46,6 @@ inline torch::Tensor randn_tensor(
       torch::make_generator<torch::CPUGeneratorImpl>().clone();
   generator.set_current_seed(seed);
   return randn_tensor(shape, generator, options, target_type);
-}
-
-// Convert module parameters & buffers to BF16 on the target device,
-// but leave Int8 (quantized) tensors unchanged — to(bf16) would corrupt them.
-inline void to_bf16_preserve_quant(torch::nn::Module& module,
-                                   torch::Device device) {
-  for (auto& p : module.named_parameters()) {
-    if (p.value().scalar_type() == torch::kInt8) {
-      p.value().set_data(p.value().to(device, torch::kInt8));
-    } else {
-      p.value().set_data(p.value().to(device, torch::kBFloat16));
-    }
-  }
-  for (auto& b : module.named_buffers()) {
-    if (b.value().scalar_type() == torch::kInt8) {
-      b.value().set_data(b.value().to(device, torch::kInt8));
-    } else {
-      b.value().set_data(b.value().to(device, torch::kBFloat16));
-    }
-  }
 }
 
 // Product of a VAE downsample-factor list (e.g. temporal_downsample_factors).

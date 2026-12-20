@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/framework/parallel_state/parallel_state.h"
 #include "core/framework/parallel_state/process_group.h"
 #include "core/util/pybind_helper.h"
+#include "models/dit/dit_model_policy.h"
 #include "models/py_model_helper.h"
 
 #if defined(USE_NPU)
@@ -80,16 +81,12 @@ py::dict build_generation_params(const DiTGenerationParams& params) {
   result["seed_is_set"] = params.seed_is_set;
   result["max_sequence_length"] = params.max_sequence_length;
   result["strength"] = params.strength;
-  result["enable_cfg_renorm"] = params.enable_cfg_renorm;
-  result["cfg_renorm_min"] = params.cfg_renorm_min;
-  result["audio_duration_frames"] = params.audio_duration_frames;
-  result["audio_steps"] = params.audio_steps;
-  result["audio_guidance_method"] = params.audio_guidance_method;
   result["audio_sampling_rate"] = params.audio_sampling_rate;
   result["num_frames"] = params.num_frames;
   result["video_fps"] = params.video_fps;
   result["guidance_scale_2"] = params.guidance_scale_2;
   result["seconds"] = params.seconds;
+  result["use_exact_duration"] = params.use_exact_duration;
   result["boundary_ratio"] = params.boundary_ratio;
   result["flow_shift"] = params.flow_shift;
   return result;
@@ -110,12 +107,28 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       py::module_::import("xllm.python.dit.registry")
           .attr("get_pipeline_class")(context.model_type());
   const DiTConfig& config = DiTConfig::get_instance();
-  const bool minimax_h3 = context.model_type() == "MiniMaxH3ModularPipeline";
+  // create_dit_model rejects an unsupported pipeline before constructing this.
+  const DiTModelPolicy& policy = *find_dit_model_policy(context.model_type());
+  const bool minimax_h3 = policy.minimax_h3;
   py::kwargs pipeline_args;
+  if (policy.image_vae_options) {
+    pipeline_args["vae_image_size"] = config.dit_vae_image_size();
+    pipeline_args["vae_tiling"] = config.dit_enable_vae_tiling();
+  }
+  if (policy.dual_transformer) {
+    pipeline_args["dual_transformer"] = context.has_component("transformer_2");
+  }
   pipeline_args["laser_attention_enabled"] =
       config.dit_laser_attention_enabled();
 #if defined(USE_NPU)
-  if (minimax_h3) {
+  if (policy.sparse_attention && config.dit_sparse_attention_enabled()) {
+    py::dict rainfusion;
+    rainfusion["version"] = config.dit_sparse_attention_version();
+    rainfusion["sparsity"] = config.dit_sparse_attention_sparsity();
+    rainfusion["start_step"] = config.dit_sparse_attention_sparse_start_step();
+    pipeline_args["rainfusion"] = std::move(rainfusion);
+  }
+  if (policy.online_quantization) {
     py::dict quantization;
     for (const char* component : {"transformer", "transformer_ref"}) {
       if (!context.has_component(component)) {
@@ -129,10 +142,41 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
     }
     pipeline_args["component_quantization"] = std::move(quantization);
     pipeline_args["w8a8_enabled"] = config.w8a8_dynamic_enabled();
+  }
+  if (minimax_h3) {
     pipeline_args["video_vae_fp16"] = config.dit_minimax_h3_video_vae_fp16();
   }
 #endif
   if (minimax_h3) {
+    if (config.dit_video_encoder_device() == "shared") {
+      const int32_t size = config.encoder_group_size(
+          parallel.world_size(), parallel.text_encoder_tp_size());
+      pipeline_args["conditioning_cache_mib"] =
+          config.dit_video_conditioning_cache_mib();
+      pipeline_args["encoder_rank"] = parallel.rank();
+      pipeline_args["encoder_offload"] = config.dit_video_encoder_offload();
+      pipeline_args["encoder_broadcast"] =
+          py::cpp_function([world = parallel.process_group_](
+                               torch::Tensor tensor, int32_t root) {
+            py::gil_scoped_release release;
+            world->broadcast(tensor, root);
+          });
+      if ((config.dit_video_encoder_parallel() != "tp" &&
+           config.dit_video_encoder_parallel() != "auto") ||
+          parallel.rank() < size) {
+        ProcessGroup* group = size == parallel.world_size()
+                                  ? parallel.process_group_
+                                  : parallel.dit_text_encoder_tp_group_;
+        CHECK_EQ(group_size(group), size);
+        pipeline_args["encoder_tp"] =
+            py::make_tuple(group_rank(group),
+                           size,
+                           py::cpp_function([group](torch::Tensor input) {
+                             py::gil_scoped_release release;
+                             return parallel_state::reduce(input, group);
+                           }));
+      }
+    }
     pipeline_args["rainfusion_enabled"] =
         config.dit_minimax_h3_rainfusion_enabled();
     pipeline_args["rainfusion_wide"] = config.dit_minimax_h3_rainfusion_wide();
@@ -151,7 +195,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
     const ModelContext vae_context = context.get_model_context("vae");
     const auto& patch_size =
         context.get_model_args(ref2va ? "transformer_ref" : "transformer")
-            .wan_patch_size();
+            .video_patch_size();
     CHECK_EQ(patch_size.size(), 3);
     const int64_t spatial_ratio = dit::product_checked(
         vae_context.get_model_args().spatial_downsample_factors());
@@ -218,7 +262,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       });
     }
   }
-  if (minimax_h3 && group_size(sp) > 1 &&
+  if (policy.sp_communication_overlap && group_size(sp) > 1 &&
       config.dit_sp_communication_overlap()) {
     pipeline_args["sp_exchange_async"] =
         py::cpp_function([sp](const torch::Tensor& input, bool scatter_heads) {
@@ -273,8 +317,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
       }),
       **pipeline_args);
 #if defined(USE_NPU)
-  if (minimax_h3 && group_size(tp) > 1 &&
-      py::hasattr(pipeline_, "set_tp_collectives")) {
+  if (minimax_h3 && group_size(tp) > 1) {
     pipeline_.attr("set_tp_collectives")(
         py::cpp_function([tp]() {
           py::gil_scoped_release release;
@@ -286,9 +329,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
         }));
   }
 #endif
-  if (minimax_h3 || context.model_type() == "WanImageToVideoPipeline") {
-    CHECK_EQ(parallel.cfg_size(), 1);
-    CHECK_EQ(parallel.dp_size(), 1);
+  if (policy.cache_dit) {
     pipeline_.attr("set_cache_reduce_mean")(
         py::cpp_function([tp, sp](torch::Tensor stats) {
           py::gil_scoped_release release;
@@ -335,13 +376,48 @@ void PyDiTModel::load_model(std::unique_ptr<DiTModelLoader> loader) {
 
 DiTForwardOutput PyDiTModel::forward(const DiTModelParams& params) {
   py::gil_scoped_acquire gil;
+  py::object progress_callback = py::none();
+  if (params.progress_callback) {
+    progress_callback = py::cpp_function(
+        [callback = params.progress_callback](int32_t step, int32_t total) {
+          py::gil_scoped_release release;
+          return callback(step, total);
+        });
+  }
+  if (params.stage == DiTModelParams::Stage::RELEASE) {
+    for (const auto& id : params.conditioning_request_ids) {
+      pipeline_.attr("release_conditioning")(id);
+    }
+    return {};
+  }
+  if (params.stage == DiTModelParams::Stage::ENCODE) {
+    py::dict inputs;
+    for (const auto& source : params.tensor_sources.entries()) {
+      inputs[py::str(source.name)] = source.tensor;
+    }
+    const auto& metadata =
+        params.tensor_sources.get_named_tensor("input_ids")->get().parameters;
+    const bool hit =
+        pipeline_
+            .attr("prepare_conditioning")(
+                inputs,
+                std::get<std::string>(metadata.at("conditioning_key")),
+                params.conditioning_request_ids,
+                metadata.contains("probe_cache"),
+                progress_callback)
+            .cast<bool>();
+    return DiTForwardOutput{
+        .tensors = {torch::tensor({static_cast<int64_t>(hit)}, torch::kLong)}};
+  }
   py::dict batch;
   batch["batch_size"] = params.batch_size;
   batch["prompts"] = py::cast(params.prompts);
   batch["prompts_2"] = py::cast(params.prompts_2);
   batch["negative_prompts"] = py::cast(params.negative_prompts);
   batch["negative_prompts_2"] = py::cast(params.negative_prompts_2);
-  batch["audio_prompt_text"] = params.audio_prompt_text;
+  if (params.progress_callback) {
+    batch["progress_callback"] = progress_callback;
+  }
   batch["generation_params"] =
       build_generation_params(params.generation_params);
 

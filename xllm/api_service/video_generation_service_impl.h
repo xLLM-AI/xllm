@@ -25,6 +25,7 @@ namespace xllm {
 using VideoGenerationCall = NonStreamCall<proto::VideoGenerationRequest,
                                           proto::VideoGenerationResponse>;
 class DiTMaster;
+class VideoJobService;
 // Handles /v1/video/generation requests
 class VideoGenerationServiceImpl final
     : public APIServiceImpl<VideoGenerationCall> {
@@ -32,11 +33,14 @@ class VideoGenerationServiceImpl final
   VideoGenerationServiceImpl(DiTMaster* master,
                              const std::vector<std::string>& models);
 
+  void prepare_for_shutdown();
   void process_async_impl(std::shared_ptr<VideoGenerationCall> call);
+  void process_jobs(brpc::Controller* ctrl, google::protobuf::Closure* done);
 
  private:
   DISALLOW_COPY_AND_ASSIGN(VideoGenerationServiceImpl);
   DiTMaster* master_ = nullptr;
+  std::shared_ptr<VideoJobService> video_job_service_;
 };
 
 }  // namespace xllm

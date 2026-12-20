@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
 from typing import TYPE_CHECKING, cast
 
 from xllm_kernel.catalog import BackendModule, Operation
@@ -64,3 +65,24 @@ class FusedAttention:
 def get_fused_attention() -> FusedAttention:
     """Get the startup binding and its optional split-RoPE capability."""
     return cast(FusedAttention, FUSED_ATTENTION_OPERATION.get_prepared().function)
+
+
+def flat_pages(key: torch.Tensor, value: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Head-major pages as the flat pages the operators read; the addresses are unchanged."""
+    if key.ndim != 4:
+        return key, value
+    return key.view(*key.shape[:2], -1), value.view(*value.shape[:2], -1)
+
+
+@cache
+def has_decode_task_rebind() -> bool:
+    """Return whether a captured decode task can be refreshed by rebinding addresses.
+
+    The CANN operator this needs, and the executor-reuse calls around it, are
+    present from CANN 9.3.
+    """
+    import torch
+
+    from xllm_kernel import _npu_binding  # noqa: F401
+
+    return bool(torch.ops.xllm_kernel.fused_infer_attention_decode_rebind_available())

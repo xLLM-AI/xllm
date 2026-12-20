@@ -35,9 +35,7 @@ from xllm.python.layers.npu.qwen3_5.gdn_metadata import (
 )
 from xllm.python.layers.qwen3_5.common import Qwen3_5GatedDeltaNetConfig
 from xllm.python.layers.qwen3_5.gated_delta_net import load_gdn_weights
-from xllm.python.model_executor.forward_context import (
-    get_execution_context,
-)
+from xllm.python.model_executor.forward_context import get_execution_context
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 
 _MEGA_GDN_MAX_DECODE_BATCH_SIZE = 32
@@ -196,7 +194,7 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         conv_read, conv_write = metadata.conv_read_indices[group], metadata.conv_write_indices[group]
         ssm_read, ssm_write = metadata.ssm_read_indices[group], metadata.ssm_write_indices[group]
         mixed_qkv, a, b, z = self._project_prefill_inputs(hidden)
-        output = kernels.mega_gdn_prefill(
+        output: torch.Tensor = kernels.mega_gdn_prefill(
             mixed_qkv,
             b,
             a,
@@ -216,26 +214,21 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         )
         return output
 
-    def _decode(
-        self,
-        hidden: torch.Tensor,
-        conv_state: torch.Tensor,
-        ssm_state: torch.Tensor,
-        read_state_indices: torch.Tensor,
-        write_state_indices: torch.Tensor,
-        packed_read_state_indices: torch.Tensor | None = None,
-        packed_write_state_indices: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    def _decode(self, hidden: torch.Tensor, metadata: GdnDecodeMetadata) -> torch.Tensor:
+        state_cache = metadata.state_caches[self.layer_id]
+        if metadata.packed_state_indices is None:
+            read_indices = write_indices = metadata.state_indices
+        else:
+            group = metadata.layer_groups[self.layer_id]
+            read_indices = metadata.packed_state_indices[0][group]
+            write_indices = metadata.packed_state_indices[1][group]
         batch_size = hidden.shape[0]
         mixed_qkvz = self.in_proj_qkvz(hidden)
         mixed_ba = self.in_proj_ba(hidden)
         mixed_qkv, z = mixed_qkvz.split((self.conv_dim, self.value_dim), dim=-1)
         b, a = mixed_ba.split((self.num_v_heads, self.num_v_heads), dim=-1)
         z = z.view(batch_size, self.num_v_heads, self.value_head_dim)
-        if packed_read_state_indices is not None:
-            read_state_indices = packed_read_state_indices
-            write_state_indices = packed_write_state_indices
-        chunk_outputs = []
+        chunk_outputs: list[torch.Tensor] = []
         for start in range(0, batch_size, _MEGA_GDN_MAX_DECODE_BATCH_SIZE):
             end = min(start + _MEGA_GDN_MAX_DECODE_BATCH_SIZE, batch_size)
             chunk_outputs.append(
@@ -245,18 +238,17 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
                     b[start:end].contiguous(),
                     a[start:end].contiguous(),
                     self.conv1d_weight,
-                    conv_state,
+                    state_cache.conv,
                     self.A_log,
                     self.dt_bias,
-                    ssm_state,
-                    read_state_indices[start:end],
-                    write_state_indices[start:end],
+                    state_cache.ssm,
+                    read_indices[start:end],
+                    write_indices[start:end],
                     self.norm_weight,
                     True,
                 )
             )
-        output = chunk_outputs[0] if len(chunk_outputs) == 1 else torch.cat(chunk_outputs, dim=0)
-        return output
+        return chunk_outputs[0] if len(chunk_outputs) == 1 else torch.cat(chunk_outputs, dim=0)
 
     def _verify(self, hidden: torch.Tensor, metadata: GdnVerifyMetadata) -> torch.Tensor:
         batch_size = metadata.state_indices.numel()
@@ -276,7 +268,7 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         # Match native project_split_inputs: project packed rows first, then
         # pad each request independently to the checkpoint stride.
         mixed_qkv, a, b, z = (_pad(tensor) for tensor in self._project_verify_inputs(hidden))
-        chunk_outputs = []
+        chunk_outputs: list[torch.Tensor] = []
         for start in range(0, batch_size, _MEGA_GDN_MAX_DECODE_BATCH_SIZE):
             end = min(start + _MEGA_GDN_MAX_DECODE_BATCH_SIZE, batch_size)
             indices = state_indices[start:end]
@@ -305,30 +297,20 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         return output
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
-        flash_comm1 = get_flash_comm1_context()
-        if flash_comm1 is not None:
-            hidden = flash_comm1.gather(hidden)
         metadata = get_execution_context(GdnMetadata)
         if metadata is None:
             raise RuntimeError("Qwen3.5 GDN metadata is unavailable")
+        flash_comm1 = get_flash_comm1_context()
+        if flash_comm1 is not None:
+            hidden = flash_comm1.gather(hidden)
         if isinstance(metadata, GdnDummyMetadata):
             return torch.zeros_like(hidden)
-        state_cache = metadata.state_caches[self.layer_id]
         if isinstance(metadata, GdnVerifyMetadata):
             output = self._verify(hidden, metadata)
         elif isinstance(metadata, GdnPrefillMetadata):
             output = self._prefill(hidden, metadata)
         elif isinstance(metadata, GdnDecodeMetadata):
-            group = metadata.layer_groups.get(self.layer_id, 0)
-            output = self._decode(
-                hidden,
-                state_cache.conv,
-                state_cache.ssm,
-                metadata.read_state_indices,
-                metadata.write_state_indices,
-                metadata.packed_read_state_indices[group] if metadata.packed_read_state_indices is not None else None,
-                metadata.packed_write_state_indices[group] if metadata.packed_write_state_indices is not None else None,
-            )
+            output = self._decode(hidden, metadata)
         else:
             raise TypeError(f"Unsupported Qwen3.5 GDN metadata: {type(metadata).__name__}")
         return self.out_proj(output.reshape(-1, self.value_dim))

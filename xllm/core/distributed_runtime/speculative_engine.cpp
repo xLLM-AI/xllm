@@ -19,20 +19,16 @@ limitations under the License.
 
 #include <algorithm>
 #include <memory>
-#include <optional>
 #include <type_traits>
 #include <utility>
 
 #include "common/metrics.h"
 #include "core/common/types.h"
-#include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/distributed_runtime/kv_capacity_planner.h"
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/eplb/eplb_controller.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/speculative/draft_config.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
-#include "core/kv_cache/layout/vmm_kv_layout.h"
 #include "core/util/tensor_options.h"
 #include "llm_engine.h"
 #include "util/utils.h"
@@ -81,7 +77,8 @@ bool SpeculativeEngineBase<TargetEngine>::init(
       draft_options.model_path(),
       draft_options.backend(),
       build_draft_model_args_adapter(draft_options.speculative_algorithm(),
-                                     draft_options.model_impl()));
+                                     draft_options.model_impl(),
+                                     &model_args_));
   const ModelArgs draft_model_args = draft_loader->model_args();
   draft_options.validate(draft_model_args.model_type());
   const torch::ScalarType draft_dtype = util::parse_dtype(
@@ -136,50 +133,20 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache(
     const ModelArgs& draft_model_args,
     const KVCapacityPlanner& draft_planner,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
-  const bool shared_vmm = KVCacheConfig::get_instance().enable_vmm_kvcache();
-  KVCacheCapacity target_kv_cache_cap =
-      engine_->estimate_kv_cache_capacity(!shared_vmm);
-  std::optional<VmmKVLayout> shared_vmm_layout;
+  const KVCacheCapacity draft_kv_cache_cap = draft_planner.estimate();
+  KVCachePlan plan = engine_->plan_kv_cache(&draft_kv_cache_cap);
   const auto allocate_target_cache = [&] {
-    const VmmKVLayout* layout =
-        shared_vmm_layout ? &*shared_vmm_layout : nullptr;
-    return engine_->allocate_kv_cache(
-        target_kv_cache_cap, std::move(transfer_coordinator), layout);
+    return engine_->allocate_kv_cache(plan, std::move(transfer_coordinator));
   };
+  if (plan.vmm_layout) {
+    return allocate_target_cache();
+  }
 
-  KVCacheCapacity draft_kv_cache_cap = draft_planner.plan(!shared_vmm);
+  auto& target_kv_cache_cap = plan.capacity;
   if (target_kv_cache_cap.shared_slot_bytes() > 0) {
     target_kv_cache_cap = plan_shared_static_kv_cache(
         std::move(target_kv_cache_cap), draft_kv_cache_cap);
     return allocate_target_cache();
-  }
-
-  int64_t shared_vmm_blocks = 0;
-  if (shared_vmm) {
-    shared_vmm_layout.emplace(target_kv_cache_cap);
-    VmmKVLayout draft_layout(draft_kv_cache_cap);
-    shared_vmm_layout->append(std::move(draft_layout));
-    const int64_t reserved_state_bytes =
-        target_kv_cache_cap.linear_cache_size_in_bytes() +
-        draft_kv_cache_cap.linear_cache_size_in_bytes();
-    auto& coordinator = DistributedVmmCoordinator::get_instance();
-    coordinator.prepare_kv_cache_pool(
-        engine_->options_,
-        engine_->dp_local_tp_size_,
-        engine_->worker_clients_.size(),
-        reserved_state_bytes,
-        engine_->options_.encoder_cache_size_bytes(model_args_));
-    const KVCacheConfig& config = KVCacheConfig::get_instance();
-    const size_t total_pages = coordinator.get_num_total_phy_pages();
-    const int64_t pool_bytes =
-        static_cast<int64_t>(total_pages) * config.phy_page_granularity_size();
-    const size_t n_blocks = shared_vmm_layout->block_capacity(
-        total_pages, config.phy_page_granularity_size());
-    shared_vmm_blocks = static_cast<int64_t>(n_blocks);
-    // Report the combined budget, while paged K/V block capacity depends only
-    // on the pool. Persistent states have already been reserved outside it.
-    target_kv_cache_cap.cache_size_in_bytes(pool_bytes + reserved_state_bytes);
-    draft_kv_cache_cap.cache_size_in_bytes(pool_bytes + reserved_state_bytes);
   }
 
   // Keep the grouped KV page counts and the block managers in sync.
@@ -204,8 +171,7 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache(
   // Target and draft run on the same device list, so they share a common KV
   // cache budget.
   const int64_t n_blocks =
-      shared_vmm ? shared_vmm_blocks
-                 : calculate_kv_cache(target_kv_cache_cap, draft_kv_cache_cap);
+      calculate_kv_cache(target_kv_cache_cap, draft_kv_cache_cap);
   CHECK_GT(n_blocks, 0) << "no memory for kv cache";
 
   target_kv_cache_cap.n_blocks(n_blocks).cache_size_in_bytes(kv_cache_size);
@@ -238,43 +204,16 @@ int64_t SpeculativeEngineBase<TargetEngine>::calculate_kv_cache(
       << cache_size_in_bytes
       << ", linear_cache_size: " << linear_cache_size_in_bytes;
 
-  CHECK_GT(target_kv_cache_cap.slot_size() +
-               target_kv_cache_cap.index_slot_size() +
-               target_kv_cache_cap.scale_slot_size(),
-           0)
-      << "target full-attention kv cache slot size must be greater than 0";
-  CHECK_GT(draft_kv_cache_cap.slot_size() +
-               draft_kv_cache_cap.index_slot_size() +
-               draft_kv_cache_cap.scale_slot_size(),
-           0)
-      << "draft full-attention kv cache slot size must be greater than 0";
-
-  const int64_t target_full_attention_layers =
-      std::max<int64_t>(target_kv_cache_cap.num_full_attention_layers(), 1);
-  // Draft model has no linear-attention layers in the current MTP/Eagle path.
-  const int64_t draft_full_attention_layers = draft_kv_cache_cap.n_layers();
   const int64_t target_full_attention_block_size_in_bytes =
-      block_size * (target_full_attention_layers *
-                    (target_kv_cache_cap.slot_size() +
-                     target_kv_cache_cap.scale_slot_size())) +
-      target_kv_cache_cap.num_indexer_layers() *
-          target_kv_cache_cap.index_block_bytes();
-  // The draft KV cache is allocated from the draft's own KVCacheShape, so its
-  // per-block cost uses the draft's own slot size, which may exceed the
-  // target's (e.g. a full-attention draft against an MLA target).
+      standard_block_bytes(target_kv_cache_cap);
   const int64_t draft_full_attention_block_size_in_bytes =
-      block_size * (draft_full_attention_layers *
-                    (draft_kv_cache_cap.slot_size() +
-                     draft_kv_cache_cap.scale_slot_size())) +
-      draft_kv_cache_cap.num_indexer_layers() *
-          draft_kv_cache_cap.index_block_bytes();
-  const int32_t layerwise_split_size =
-      engine_->options().layerwise_split_size();
-  if (layerwise_split_size > 1) {
+      standard_block_bytes(draft_kv_cache_cap);
+  CHECK_GT(target_full_attention_block_size_in_bytes, 0);
+  CHECK_GT(draft_full_attention_block_size_in_bytes, 0);
+  const auto& target_layout = target_kv_cache_cap.model_layout();
+  if (target_layout && target_layout->layerwise_split_size() > 1) {
     return estimate_layerwise_split_block_count(
-        *target_kv_cache_cap.model_layout(),
-        layerwise_split_size,
-        target_kv_cache_cap,
+        *target_layout,
         cache_size_in_bytes - linear_cache_size_in_bytes,
         draft_full_attention_block_size_in_bytes);
   }

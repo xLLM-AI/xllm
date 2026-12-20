@@ -51,32 +51,26 @@ bool KVCacheStore::init(const KVCacheStoreInitConfig& config,
   CHECK_GE(config.kv_split_rank, 0);
   CHECK_LT(config.kv_split_rank, config.kv_split_size);
   config_ = config;
-  initialize_store_index(std::move(store_index));
+  auto layout = initialize_store_index(std::move(store_index));
 
   const std::optional<std::string> device_names =
       get_store_device_names(config_);
   if (config_.protocol == "rdma") {
-    LOG(INFO) << "Mooncake RDMA device_names: "
+    LOG(INFO) << "Store RDMA device_names: "
               << device_names.value_or("auto-discover");
   } else if (!config_.rdma_devices.empty()) {
     LOG(WARNING) << "Ignoring store_rdma_devices for Store protocol "
                  << config_.protocol << ".";
   }
 
-  const std::optional<std::vector<StoreBufferRange>> ranges = collect_ranges();
+  auto ranges = collect_ranges();
   if (!ranges.has_value()) {
-    LOG(ERROR) << "Failed to collect Mooncake Host tensor ranges.";
+    LOG(ERROR) << "Failed to collect Store Host tensor ranges.";
     return false;
   }
-  KVStoreConnectionConfig backend_config;
-  backend_config.backend = config_.backend;
-  backend_config.localhost_name = config_.localhost_name;
-  backend_config.protocol = config_.protocol;
-  backend_config.rdma_devices = device_names.value_or("");
-  backend_config.metadata_server = config_.metadata_server;
-  backend_config.master_server_address = config_.master_server_address;
-  backend_config.replica_num = config_.replica_num;
-  backend_ = KVStoreBackend::create(backend_config, *ranges);
+  layout.memory = std::move(*ranges);
+  config_.rdma_devices = device_names.value_or("");
+  backend_ = KVStoreBackend::create(config_, layout, prefixes_);
   if (!backend_) {
     return false;
   }
@@ -97,17 +91,18 @@ KVCacheStore::~KVCacheStore() { backend_.reset(); }
 
 void KVCacheStore::get_store_key_layout(proto::StoreKeyLayout* layout) const {
   CHECK(is_initialized_);
-  for (const auto& [type, entries] : store_index_) {
-    for (const auto& entry : entries) {
-      if (entry.local_read_indices.empty()) continue;
+  for (const auto& [type, prefixes] : prefixes_) {
+    for (const auto& prefix : prefixes) {
       auto* out = layout->add_entries();
       out->set_block_type(static_cast<proto::BlockType>(type));
-      out->set_key_prefix(entry.key_prefix);
+      out->set_key_prefix(prefix);
     }
   }
 }
 
-void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
+StoreLayout KVCacheStore::initialize_store_index(
+    HostCacheStoreIndex store_index) {
+  StoreLayout layout;
   CHECK(store_index_.empty()) << "KVCacheStore index is already initialized.";
   CHECK(!store_index.empty()) << "KVCacheStore requires Host caches.";
   for (auto& [block_type, entries] : store_index) {
@@ -147,21 +142,46 @@ void KVCacheStore::initialize_store_index(HostCacheStoreIndex store_index) {
           entry.cache->get_block_type_tensors(block_type);
       std::vector<torch::Tensor> block_tensors;
       block_tensors.reserve(tensors.size());
+      size_t page_bytes = 0;
       std::vector<size_t> local_read_indices;
       for (const auto& [role, tensor] : tensors) {
         if (!entry.peer_restored_roles.count(role)) {
           local_read_indices.push_back(block_tensors.size());
         }
+        page_bytes += tensor.nbytes() / tensor.size(0);
         block_tensors.emplace_back(tensor);
+      }
+      uint32_t shards = is_tp_replicated ? 1 : config_.tp_size;
+      uint32_t rank = is_tp_replicated ? 0 : config_.tp_rank;
+      if (is_kv_split_cache &&
+          (is_tp_replicated || !config_.kv_split_within_tp)) {
+        rank += config_.kv_split_rank * shards;
+        shards *= config_.kv_split_size;
+      }
+      auto& plane = layout.planes[{block_type, shards}];
+      plane.rank = rank;
+      plane.groups.push_back({build_key_prefix(entry.key_component,
+                                               block_type,
+                                               schema_hash,
+                                               is_tp_replicated,
+                                               is_kv_split_cache,
+                                               /*include_rank=*/false),
+                              page_bytes});
+      // Object stores look up local components by key. A prefix backend
+      // replaces these keys with its registration descriptors during init.
+      if (!local_read_indices.empty()) {
+        prefixes_[block_type].insert(key_prefix);
       }
       store_entries.emplace_back(StoreEntry{entry.cache,
                                             block_type,
                                             std::move(key_prefix),
                                             std::move(block_tensors),
                                             put_owner,
-                                            std::move(local_read_indices)});
+                                            std::move(local_read_indices),
+                                            shards});
     }
   }
+  return layout;
 }
 
 std::string KVCacheStore::build_schema_hash(BlockType block_type,
@@ -181,6 +201,7 @@ std::string KVCacheStore::build_schema_hash(BlockType block_type,
     CHECK(tensor.defined() && tensor.dim() > 0 && tensor.is_contiguous());
     if (host_blocks < 0) {
       host_blocks = tensor.size(0);
+      CHECK_GT(host_blocks, 0) << "Store requires at least one Host page.";
     } else {
       CHECK_EQ(host_blocks, tensor.size(0));
     }
@@ -204,7 +225,8 @@ std::string KVCacheStore::build_key_prefix(const std::string& key_component,
                                            BlockType block_type,
                                            const std::string& schema_hash,
                                            bool is_tp_replicated,
-                                           bool is_kv_split_cache) const {
+                                           bool is_kv_split_cache,
+                                           bool include_rank) const {
   std::string prefix = "xllm-kv-v3:";
   append_key_field(prefix, config_.model_id);
   append_key_field(prefix, key_component);
@@ -216,7 +238,7 @@ std::string KVCacheStore::build_key_prefix(const std::string& key_component,
   }
   prefix.append(std::to_string(static_cast<int32_t>(block_type)));
   prefix.push_back(':');
-  if (!is_tp_replicated) {
+  if (!is_tp_replicated && include_rank) {
     prefix.append(std::to_string(config_.tp_rank));
     prefix.push_back(':');
   }
@@ -224,8 +246,10 @@ std::string KVCacheStore::build_key_prefix(const std::string& key_component,
     prefix.append("kv:");
     prefix.append(std::to_string(config_.kv_split_size));
     prefix.push_back(':');
-    prefix.append(std::to_string(config_.kv_split_rank));
-    prefix.push_back(':');
+    if (include_rank) {
+      prefix.append(std::to_string(config_.kv_split_rank));
+      prefix.push_back(':');
+    }
   }
   prefix.append(schema_hash);
   return prefix;
@@ -329,11 +353,9 @@ uint32_t KVCacheStore::batch_put(
   }
 
   std::vector<uint8_t> physical_results(requests.size(), /*value=*/0);
-  std::vector<std::string> put_keys;
-  std::vector<StoreBuffer> put_buffers;
+  std::vector<StoreTransfer> writes;
   std::vector<size_t> put_group_indices;
-  put_keys.reserve(groups.size());
-  put_buffers.reserve(groups.size());
+  writes.reserve(groups.size());
   put_group_indices.reserve(groups.size());
   for (size_t group_index = 0; group_index < groups.size(); ++group_index) {
     const RequestGroup& group = groups[group_index];
@@ -344,20 +366,22 @@ uint32_t KVCacheStore::batch_put(
       }
       continue;
     }
-    const std::optional<StoreBuffer> buffer = build_multi_buffer(
+    auto buffer = build_multi_buffer(
         *request.entry,
         block_transfer_info[request.logical_index].src_block_id);
     if (!buffer.has_value()) {
       continue;
     }
-    put_keys.emplace_back(group.key);
-    put_buffers.emplace_back(*buffer);
+    writes.push_back({block_transfer_info[request.logical_index],
+                      group.key,
+                      std::move(*buffer),
+                      request.entry->shard_count,
+                      {}});
     put_group_indices.emplace_back(group_index);
   }
 
-  if (!put_keys.empty() && backend_ != nullptr) {
-    const std::vector<uint8_t> results =
-        backend_->batch_put(put_keys, put_buffers);
+  if (!writes.empty() && backend_ != nullptr) {
+    const std::vector<uint8_t> results = backend_->batch_put(writes);
     for (size_t result_index = 0; result_index < put_group_indices.size() &&
                                   result_index < results.size();
          ++result_index) {
@@ -412,51 +436,35 @@ StoreKeyHits KVCacheStore::batch_get_with_status(
     }
   }
 
-  std::vector<uint8_t> physical_results(requests.size(), /*value=*/0);
-  std::vector<std::string> keys;
-  std::vector<StoreBuffer> buffers;
-  std::vector<size_t> full_indices;
-  keys.reserve(requests.size());
-  buffers.reserve(requests.size());
-  full_indices.reserve(requests.size());
-  for (size_t i = 0; i < requests.size(); ++i) {
-    const PhysicalRequest& request = requests[i];
-    const auto& indices = request.entry->local_read_indices;
-    if (indices.empty()) {
-      // The coordinator intersects this result with every owning rank's Get.
-      physical_results[i] = 1;
-      continue;
-    }
-    auto buffer = build_multi_buffer(
-        *request.entry,
-        block_transfer_info[request.logical_index].dst_block_id);
-    if (!buffer.has_value() || backend_ == nullptr) {
-      return folly::makeUnexpected(
-          std::string("Missing Store Get buffer or backend"));
-    }
-    if (indices.size() != buffer->addresses.size()) {
-      auto hit = backend_->get_components(request.key, *buffer, indices);
-      if (!hit.hasValue()) {
-        return folly::makeUnexpected(std::move(hit).error());
-      }
-      physical_results[i] = *hit;
-      continue;
-    }
-    keys.emplace_back(request.key);
-    buffers.emplace_back(std::move(*buffer));
-    full_indices.emplace_back(i);
+  // Fully shared rows are restored by the owning peer. A mixed page still
+  // carries all component sizes so a packed backend can advance its offsets.
+  if (std::ranges::all_of(requests, [](const auto& request) {
+        return request.entry->local_read_indices.empty();
+      })) {
+    return std::vector<uint8_t>(block_transfer_info.size(), 1);
   }
-  if (!keys.empty()) {
-    const auto hits = backend_->batch_get(keys, std::move(buffers));
-    if (!hits.hasValue()) {
-      return hits;
-    }
-    for (size_t i = 0; i < hits->size(); ++i) {
-      physical_results[full_indices[i]] = (*hits)[i];
-    }
+  if (!backend_) {
+    return folly::makeUnexpected(std::string("Missing Store Get backend"));
   }
-  return aggregate_results(
-      block_transfer_info.size(), requests, physical_results);
+  std::vector<StoreTransfer> reads;
+  reads.reserve(requests.size());
+  for (const auto& request : requests) {
+    const auto& block = block_transfer_info[request.logical_index];
+    auto buffer = build_multi_buffer(*request.entry, block.dst_block_id);
+    if (!buffer) {
+      return folly::makeUnexpected(std::string("Missing Store Get buffer"));
+    }
+    reads.push_back({block,
+                     request.key,
+                     std::move(*buffer),
+                     request.entry->shard_count,
+                     request.entry->local_read_indices});
+  }
+  auto hits = backend_->batch_get(reads);
+  if (!hits.hasValue()) {
+    return hits;
+  }
+  return aggregate_results(block_transfer_info.size(), requests, *hits);
 }
 
 std::optional<StoreBuffer> KVCacheStore::build_multi_buffer(

@@ -40,7 +40,6 @@ limitations under the License.
 #include <vector>
 
 #include "core/common/types.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/model_loader/hf_model_args.h"
 #include "core/framework/state_dict/safetensors/safetensors.h"
 #include "core/framework/tokenizer/fast_tokenizer.h"
@@ -49,7 +48,6 @@ limitations under the License.
 #include "core/framework/tokenizer/tokenizer.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 #include "core/framework/tokenizer/tokenizer_factory.h"
-#include "core/kv_cache/layout/flashinfer_cache_layout.h"
 #include "core/platform/device.h"
 #include "core/util/blocking_counter.h"
 #include "core/util/json_reader.h"
@@ -376,13 +374,6 @@ bool HFModelLoader::load_args(const std::string& backend,
           model_weights_path_, backend, &args_, &checkpoint_config)) {
     return false;
   }
-
-#if defined(USE_CUDA)
-  if (!transform_model_args && ModelConfig::is_python_model_impl(
-                                   ModelConfig::get_instance().model_impl())) {
-    configure_flashinfer_kv_cache_layout(args_);
-  }
-#endif
 
   if (!load_quant_args(checkpoint_config)) {
     LOG(ERROR) << "Failed to load quant args from " << model_weights_path_;

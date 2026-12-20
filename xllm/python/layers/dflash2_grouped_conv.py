@@ -31,11 +31,6 @@ class DFlash2GroupedConv(nn.Module):
         device: torch.device,
     ) -> None:
         super().__init__()
-        if min(hidden_size, taps, group_size) <= 0:
-            raise ValueError("DFlash2 convolution dimensions must be positive")
-        if hidden_size % group_size:
-            raise ValueError("DFlash2 conv_group_size must divide hidden_size")
-
         self.num_decode_tokens_per_req = num_decode_tokens_per_req
         self.taps = taps
         self.group_size = group_size
@@ -50,6 +45,9 @@ class DFlash2GroupedConv(nn.Module):
         )
 
     def prepare(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if hidden_states.size(0) % self.num_decode_tokens_per_req:
+            message = "DFlash2 convolution rows must contain complete sequence blocks"
+            raise ValueError(message)
         coefficients = self.kernel_projection(hidden_states).view(
             hidden_states.size(0),
             2,
@@ -71,14 +69,7 @@ class DFlash2GroupedConv(nn.Module):
         delta: torch.Tensor,
         side: int,
     ) -> torch.Tensor:
-        if hidden_states.dim() != 2 or hidden_states.size(1) != self.num_groups * self.group_size:
-            raise ValueError("DFlash2 convolution hidden-state shape mismatch")
         num_tokens = hidden_states.size(0)
-        if delta.shape != (num_tokens, self.taps, self.num_groups):
-            raise ValueError("DFlash2 convolution coefficient shape mismatch")
-        if num_tokens % self.num_decode_tokens_per_req:
-            raise ValueError("DFlash2 convolution rows must contain complete sequence blocks")
-
         blocks = hidden_states.view(num_tokens, self.num_groups, self.group_size)
         coefficients = self.base_kernel[side].view(1, self.taps, self.num_groups, self.group_size) + delta.unsqueeze(-1)
         output = coefficients[:, 0] * blocks

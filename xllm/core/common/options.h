@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "common/macros.h"
 #include "common/types.h"
+#include "core/common/constants.h"
 #include "core/framework/eplb/eplb_options.h"
 
 namespace xllm {
@@ -240,6 +241,8 @@ class Options {
   PROPERTY(std::string, store_protocol) = "tcp";
 
   PROPERTY(std::string, store_rdma_devices) = "";
+
+  PROPERTY(uint32_t, max_inflight_lookups) = kDefaultMaxInflightLookups;
 
   PROPERTY(std::string, store_master_server_address) = "";
 

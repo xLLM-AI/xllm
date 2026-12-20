@@ -59,9 +59,8 @@ xLLM uses gflags to manage service startup parameters. `--model <PATH>` is the o
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `enable_vmm_weights` | `bool` | `false` | Enable VMM for model weights. Independent of `enable_vmm_kvcache`. NPU only. |
-| `enable_rolling_load` | `bool` | `false` | Stream DiT layer weights through a fixed number of HBM slots. NPU only. |
+| `enable_rolling_load` | `bool` | `false` | Budget NPU weight memory for a limited number of decoder layers. Python DiT requires `false`. |
 | `rolling_load_num_cached_layers` | `int32` | `2` | Number of decoder layer weight slots to keep in HBM when `enable_rolling_load=true`. |
-| `rolling_load_num_rolling_slots` | `int32` | `-1` | Number of rolling slots used by decoder rolling load. Fixed slots are `rolling_load_num_cached_layers - rolling_load_num_rolling_slots`. `-1` means auto, `min(2, preload_count)`. Must be in `[-1, rolling_load_num_cached_layers]`. |
 
 ## KVCacheConfig
 
@@ -113,19 +112,13 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `prefetch_timeout` | `uint32` | `0` | Stops issuing new KV Cache Store prefetch batches after the timeout and waits for in-flight batches; `0` waits indefinitely. |
-| `prefetch_batch_size` | `uint32` | `2` | Copy batch size for prefetching from KV Cache Store. |
+| `prefetch_timeout` | `uint32` | `120000` | Stops issuing new KV Cache Store prefetch batches after the timeout and waits for in-flight batches; `0` waits indefinitely. |
+| `prefetch_batch_size` | `uint32` | `2` | Units per Mooncake Get batch. LMCache reads the selected prefix in one batch per Worker. |
 | `layers_wise_copy_batchs` | `uint32` | `4` | Number of batches for layer-wise H2D copy. |
 | `host_blocks_factor` | `double` | `0.0` | Host block factor, for example `host block num = host_blocks_factor * hbm block num`. |
 | `enable_fabric_host_kv` | `bool` | `false` | Use Ascend Fabric H2D/D2H for Host KV. Requires an Ascend910_9382, Ascend910_9392 or Ascend910B2, the matching `xllm-kernel` package, reserved 2 MiB HugeTLB pages for payloads and controls, ND device storage with contiguous block rows and 32-byte-aligned copy units (one history row for Conv checkpoints), and `host_blocks_factor > 1`. With Store disabled, Workers on one host in the same IPC namespace share one Host block allocator and one payload per distinct KV shard. Control slots and device mappings remain per Worker. |
 | `enable_fabric_prefill_offload` | `bool` | `true` | Write Fabric Host KV during prefill as model layers finish. Disable to copy completed blocks in bulk. |
-| `enable_kvcache_store` | `bool` | `false` | Whether to enable KV Cache Store. |
-| `store_backend` | `string` | `"mooncake"` | Global KV storage backend. Currently supports `mooncake`. |
-| `store_protocol` | `string` | `"tcp"` | KV Cache Store protocol, for example `tcp` or `rdma`. |
-| `store_rdma_devices` | `string` | `""` | Comma-separated RDMA HCAs for the embedded xLLM Store client. Empty means Mooncake auto-discovery. |
-| `store_master_server_address` | `string` | `""` | Store master address. Use `IP:Port` in standalone mode or `etcd://IP:Port;IP:Port;...` in etcd-backed HA mode. |
-| `store_metadata_server` | `string` | `""` | Address of the KV Cache Store metadata service. |
-| `store_local_hostname` | `string` | `""` | Local host name of the KV Cache Store client. |
+| `kv_store_config` | JSON | unset | Enable Global KV Store with an `endpoint` and optional `backend` (`mooncake` by default or `lmcache`). See [Store configuration](/en/features/global_kvcache/#kv_store_config). |
 | `enable_control_h2d_block_num` | `bool` | `false` | Whether to control the number of H2D copy blocks. |
 
 ## SchedulerConfig
@@ -265,22 +258,30 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
 | `max_requests_per_batch` | `int32` | `1` | Maximum number of requests per batch. |
-| `enable_cache_dit` | `bool` | `false` | Enable optional Cache-DiT for Python eager MiniMax-H3 T2VA, MiniMax-H3 Ref2VA on supported 4- or 8-NPU Ascend 910B2 or 4-, 8-, or 16-NPU Ascend A3 layouts, and Wan2.1 I2V. Requires resident weights. |
+| `enable_cache_dit` | `bool` | `false` | Enable optional Cache-DiT for Python eager MiniMax-H3 T2VA, MiniMax-H3 Ref2VA on supported 4- or 8-NPU Ascend 910B2 or 4-, 8-, or 16-NPU Ascend A3 layouts, and Wan2.1 / Wan2.2 I2V. Requires resident weights. |
 | `cache_dit_config` | `string` | `""` | JSON file containing Cache-DiT parameter overrides. Request fields override these values. |
 | `dit_sp_communication_overlap` | `bool` | `true` | Whether to overlap communication and computation for sequence parallelism. |
 | `dit_debug_print` | `bool` | `false` | Whether to print debug information for DiT models. |
 | `dit_generation_image_area_max` | `int64` | `0` | Maximum allowed image area (`width * height`) for image generation requests. `0` means no limit. |
 | `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 task type: `fl2va` or `ref2va`. |
-| `dit_online_quantization` | `string` | `"none"` | Online DiT quantization mode. `none` disables online quantization. `w8a8_dynamic` loads the original floating-point checkpoint and applies W8A8 to the attention and FFN projections in the main DiT blocks, with BF16 projection outputs. Available for Python MiniMax-H3 T2VA (`dit_h3_task_type=fl2va`, text-only requests) on Ascend NPU and Ref2VA (`dit_h3_task_type=ref2va`) on Ascend A3 under the respective parallelism requirements. |
+| `dit_video_max_jobs` | `int32` | `64` | Maximum number of active and retained video jobs per server. |
+| `dit_video_inputs_mib` | `int32` | `1024` | Per-server budget for queued uploads and prepared input tensors in MiB. |
+| `dit_video_results_mib` | `int32` | `1024` | Per-server memory budget for retained MP4s in MiB. |
+| `dit_video_ttl_s` | `int32` | `3600` | Retention of finished video jobs in seconds. |
+| `dit_video_encoder_device` | `string` | `""` | Enable MiniMax-H3 `/v1/videos` with `cpu`, a dedicated device such as `npu:4`, or `shared` for DiT workers. Empty disables the endpoint. |
+| `dit_video_encoder_parallel` | `string` | `auto` | Shared encoder only. `auto` uses the widest single group compatible with the attention heads and world size. `fold` uses all TP × SP ranks. With groups of `text_encoder_tp_size` ranks, `tp` uses the first group, `replicate` runs the same prompt on every group and `dp` distributes concurrent prompts across groups. |
+| `dit_video_encoder_offload` | `string` | `auto` | Shared encoder weights. `auto` considers device memory, task, quantization and sharding. `always` returns weights to CPU after encoding. `never` keeps them resident. |
+| `dit_video_conditioning_cache_mib` | `uint64` | `256` | Host cache budget in MiB per encoder. Shared mode caches visual inputs on the host and allows the same budget per worker for embeddings. `0` disables reuse. |
+| `dit_online_quantization` | `string` | `"none"` | Online DiT quantization mode. `none` disables online quantization. `w8a8_dynamic` loads the original floating-point checkpoint and applies W8A8 to the attention and FFN projections in the main DiT blocks, with BF16 projection outputs. Available for Python Wan2.1 I2V 14B (FFN down projections stay in BF16) and MiniMax-H3 T2VA (`dit_h3_task_type=fl2va`, text-only requests) on Ascend NPU and Ref2VA (`dit_h3_task_type=ref2va`) on Ascend A3 under the respective parallelism requirements. |
 | `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | Enable Python MiniMax-H3 RainFusion with TileLang. T2VA (`fl2va` without keyframes) uses the existing 4- or 8-rank FL2VA topologies on Ascend A2 or A3. Ref2VA supports TP2/SP2/VAE4, TP2/SP4/VAE8, TP4/SP2/VAE8 and TP8/SP1/VAE8 on 910B2, or TP2/SP8/VAE16 on A3. Eligible 50-step requests use sparse attention at zero-based steps `[8, 36)`. FL2VA keyframes, other step counts and unsupported token geometries use dense attention. |
 | `dit_minimax_h3_rainfusion_wide` | `bool` | `false` | Requires `dit_minimax_h3_rainfusion_enabled=true` and `fl2va`. Extend the T2VA sparse window to `[4, 46)`. Both windows approximate dense attention; the wider window may further reduce quality. |
 | `dit_minimax_h3_vae_decoder_partition` | `bool` | `false` | Partition the MiniMax-H3 video VAE decoder blocks between TP2 peers on the PyTorch Ref2VA path. Requires A3, TP2/SP8/VAE16, and adjacent VAE ranks within each TP2 pair. |
-| `dit_enable_vae_tiling` | `bool` | `false` | Whether to enable VAE tiling. Currently only supported for `qwen-image-edit-plus`. |
-| `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE image size used to calculate dimensions. |
-| `dit_sparse_attention_enabled` | `bool` | `false` | Whether to enable block-wise sparse attention / RainFusion for WAN. |
+| `dit_enable_vae_tiling` | `bool` | `false` | Enable VAE tiling for Qwen-Image-Edit and Edit Plus. |
+| `dit_vae_image_size` | `int64` | `1048576` | Target pixel area per reference image for the Qwen-Image-Edit and Edit Plus VAE. |
+| `dit_sparse_attention_enabled` | `bool` | `false` | Enable MindIE-SD RainFusion for Wan2.1 I2V. Wan2.2 requires dense attention. |
 | `dit_minimax_h3_video_vae_fp16` | `bool` | `false` | Use FP16 autocast for the Python MiniMax-H3 video VAE on NPU. Requires `dit_minimax_h3_vae_decoder_partition=false`. Checkpoint weights and audio VAE precision stay FP32. |
-| `dit_sparse_attention_sparsity` | `double` | `0.5` | Sparse attention sparsity ratio in `[0.0, 1.0)`. `0.0` means dense attention, `0.5` drops 50 percent of blocks. |
-| `dit_sparse_attention_pool_size` | `int64` | `128` | Sparse attention pooling window size for block-wise mask generation. |
+| `dit_sparse_attention_sparsity` | `double` | `0.5` | Target fraction of blocks to drop in `[0.0, 1.0)`. `0.0` selects dense attention. First-frame protection can reduce the actual sparsity in MindIE-SD. |
+| `dit_sparse_attention_pool_size` | `int64` | `128` | Wan2.1 RainFusion requires blocks of `128` tokens. |
 | `dit_sparse_attention_sparse_start_step` | `int64` | `0` | Sparse attention step index to start sparse attention. Steps before this use dense attention. |
-| `dit_sparse_attention_version` | `string` | `"rain_fusion"` | Sparse attention version: `rain_fusion` (frame-pairing + `aclnnRainFusionAttention`) or `sparse_attention` (block-decompose + `aclnnBlockSparseAttention`). |
-| `dit_sparse_attention_mask_refresh_steps` | `int64` | `1` | Recompute the block sparse mask every N diffusion steps. `1` means every step, higher values reuse the mask longer. |
+| `dit_sparse_attention_version` | `string` | `"rain_fusion"` | Wan2.1 maps `rain_fusion` to MindIE-SD `rf_v2` and `sparse_attention` to `rf_v3`. |
+| `dit_sparse_attention_mask_refresh_steps` | `int64` | `1` | Wan2.1 RainFusion recomputes the mask on each call. Set this to `1`. |

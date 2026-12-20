@@ -205,7 +205,6 @@ def test_empty_batch_preserves_cpp_zero_length_buffers() -> None:
 
     assert dsa.actual_seq_lengths_query.tolist() == [0]
     assert dsa.kv_cu_seq_lens.tolist() == [0]
-    assert dsa.max_query_len == 0
     assert dsa.max_seq_len == 0
     assert not dsa.compressed_positions
 

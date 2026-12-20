@@ -74,7 +74,7 @@ class StaticGraphAttentionMetadata:
     slot_mapping: torch.Tensor
     q_cu_seq_lens: torch.Tensor
     q_cu_seq_lens_host_values: Sequence[int]
-    graph_q_cu_seq_lens_host_values: Sequence[int] | None = None
+    graph_q_cu_seq_lens_host_values: Sequence[int] = ()
     kv_seq_lens_host: torch.Tensor | None = None
     kv_seq_lens_host_values: list[int] | None = None
     fia_workspace_kv_length: int | None = None
@@ -88,8 +88,6 @@ class StaticGraphAttentionMetadata:
     linear_state_indices: torch.Tensor | None = None
     num_accepted_tokens: torch.Tensor | None = None
     num_accepted_tokens_host_values: Sequence[int] = ()
-    linear_state_read_indices: torch.Tensor | None = None
-    linear_state_write_indices: torch.Tensor | None = None
     has_initial_state: torch.Tensor | None = None
     dp_execution_token_counts: Sequence[int] = ()
     dp_is_decode: tuple[int, ...] = ()
@@ -159,6 +157,27 @@ class AclGraphEntry:
         self.eplb: EplbRuntimeState | None = None
         self.is_padding: torch.Tensor | None = None
         self.layer_shared_cache: dict[object, object] = {}
+
+
+def _prepared_rebind(graph_tasks: list[AclGraphTask]) -> int | None:
+    """Prepare one executor for this step, or None when a task cannot rebind.
+
+    Refreshing a captured task runs the operator's host-side preparation, and
+    every layer of a step passes the same lengths, workspace and block table, so
+    one preparation serves all of them.
+    """
+    shared = graph_tasks[0].rebind if graph_tasks else None
+    if shared is None or any(task.rebind is None for task in graph_tasks):
+        return None
+    # Zero means the operator refused a reusable executor for this step.
+    return shared.prepare() or None
+
+
+def _refresh_task(token: int | None, task: AclGraphTask) -> None:
+    if token is None:
+        task.update()
+        return
+    task.rebind.launch(token)
 
 
 class AclGraphRunner(BaseRunner):
@@ -438,9 +457,10 @@ class AclGraphRunner(BaseRunner):
         ahead: bool = False,
     ) -> None:
         """Write new parameters into captured tasks; written ahead, their replay waits for `_release_graph_tasks`."""
+        token = _prepared_rebind(graph_tasks) if ahead else None
         for task in graph_tasks:
             torch.npu.graph_task_update_begin(stream, task.handle)
-            task.update()
+            _refresh_task(token, task)
             torch.npu.graph_task_update_end(stream)
             if not ahead:
                 task.event.record(stream)

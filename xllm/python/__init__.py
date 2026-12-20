@@ -52,6 +52,13 @@ def configure_dit_laser_ops() -> None:
     configure_npu_laser_ops()
 
 
+def configure_dit_rainfusion_ops() -> None:
+    _load_kernel_package()
+    from xllm_kernel.ops.attention import configure_mindiesd_ops
+
+    configure_mindiesd_ops(required=True)
+
+
 def initialize_runtime() -> None:
     """Initialize and publish the active platform's Python kernel package."""
 

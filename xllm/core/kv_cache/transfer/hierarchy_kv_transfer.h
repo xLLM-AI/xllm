@@ -69,6 +69,10 @@ class HierarchyKVTransfer final {
     PROPERTY(uint32_t, tp_size);
     PROPERTY(int32_t, kv_split_size) = 1;
     PROPERTY(int32_t, kv_split_rank) = 0;
+    PROPERTY(bool, kv_split_within_tp) = true;
+    PROPERTY(uint32_t, block_size) = 128;
+    PROPERTY(uint32_t, linear_stride) = 0;
+    PROPERTY(uint32_t, prefetch_timeout) = 120000;
     PROPERTY(uint32_t, dp_local_rank) = 0;
     PROPERTY(uint32_t, kv_replica_rank) = 0;
     PROPERTY(double, host_blocks_factor) = 0.0;

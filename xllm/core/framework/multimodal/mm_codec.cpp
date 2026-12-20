@@ -144,7 +144,10 @@ void convert_decoded_image_to_rgb(const cv::Mat& image, cv::Mat& rgb_image) {
 
 class MemoryMediaReader {
  public:
-  MemoryMediaReader(const uint8_t* data, size_t size) {
+  MemoryMediaReader(const uint8_t* data,
+                    size_t size,
+                    const ReserveMediaBytes& reserve)
+      : reserve_(reserve) {
     mc_.mem_ptr = data;
     if (size > static_cast<size_t>(INT64_MAX)) {
       LOG(FATAL) << "MemCtx size too large";
@@ -274,6 +277,7 @@ class MemoryMediaReader {
   virtual bool handle_frame(AVFrame* f) = 0;
 
  protected:
+  const ReserveMediaBytes& reserve_;
   AVFormatContext* fmt_ctx_ = nullptr;
   uint8_t* avio_buf_ = nullptr;
   AVIOContext* avio_ctx_ = nullptr;
@@ -286,8 +290,7 @@ class MemoryMediaReader {
 
 class MemoryVideoReader : public MemoryMediaReader {
  public:
-  MemoryVideoReader(const uint8_t* data, size_t size)
-      : MemoryMediaReader(data, size) {}
+  using MemoryMediaReader::MemoryMediaReader;
 
   ~MemoryVideoReader() {
     if (sws_ctx_) {
@@ -333,6 +336,9 @@ class MemoryVideoReader : public MemoryMediaReader {
   }
 
   bool handle_frame(AVFrame* f) override {
+    if (reserve_ && !reserve_(static_cast<size_t>(f->width) * f->height * 3)) {
+      return false;
+    }
     // init colorspace converter once based on first frame
     if (!sws_ctx_) {
       sws_ctx_ = sws_getContext(f->width,
@@ -410,10 +416,11 @@ class MemoryAudioReader : public MemoryMediaReader {
  public:
   MemoryAudioReader(const uint8_t* data,
                     size_t size,
-                    int64_t target_sr = 16000,
-                    int32_t target_channels = 1,
-                    double max_duration_s = 0.0)
-      : MemoryMediaReader(data, size) {
+                    int64_t target_sr,
+                    int32_t target_channels,
+                    double max_duration_s,
+                    const ReserveMediaBytes& reserve)
+      : MemoryMediaReader(data, size, reserve) {
     target_sr_ = target_sr;
     target_ch_ = target_channels;
     max_pcm_values_ =
@@ -565,6 +572,9 @@ class MemoryAudioReader : public MemoryMediaReader {
       return -1;
     }
 
+    if (reserve_ && n > 0 && !reserve_(n * sizeof(float))) {
+      return -1;
+    }
     pcm_.insert(pcm_.end(), out_buf.data(), out_buf.data() + n);
     return converted;
   }
@@ -578,7 +588,9 @@ class MemoryAudioReader : public MemoryMediaReader {
   std::vector<float> pcm_;
 };
 
-bool OpenCVImageDecoder::decode(std::string_view raw_data, torch::Tensor& t) {
+bool OpenCVImageDecoder::decode(std::string_view raw_data,
+                                torch::Tensor& t,
+                                const ReserveMediaBytes& reserve) {
   cv::Mat buffer(1, raw_data.size(), CV_8UC1, (void*)raw_data.data());
   if (raw_data.empty()) {
     LOG(ERROR) << "opencv image decode got empty data";
@@ -590,6 +602,9 @@ bool OpenCVImageDecoder::decode(std::string_view raw_data, torch::Tensor& t) {
     return false;
   }
 
+  if (reserve && !reserve(image.total() * 3)) {
+    return false;
+  }
   cv::Mat rgb_image;
   convert_decoded_image_to_rgb(image, rgb_image);
 
@@ -642,9 +657,11 @@ bool OpenCVImageEncoder::valid(const torch::Tensor& t) {
 
 bool FFmpegVideoDecoder::decode(std::string_view raw_data,
                                 torch::Tensor& t,
-                                VideoMetadata& metadata) {
+                                VideoMetadata& metadata,
+                                const ReserveMediaBytes& reserve) {
   MemoryVideoReader reader(reinterpret_cast<const uint8_t*>(raw_data.data()),
-                           raw_data.size());
+                           raw_data.size(),
+                           reserve);
 
   if (!reader.init(metadata) || !reader.read(t, metadata)) {
     LOG(INFO) << "video decode failed";
@@ -657,12 +674,14 @@ bool FFmpegAudioDecoder::decode(std::string_view raw_data,
                                 torch::Tensor& t,
                                 AudioMetadata& metadata,
                                 int64_t target_sr,
-                                int32_t target_channels) {
+                                int32_t target_channels,
+                                const ReserveMediaBytes& reserve) {
   MemoryAudioReader reader(reinterpret_cast<const uint8_t*>(raw_data.data()),
                            raw_data.size(),
                            target_sr,
                            target_channels,
-                           max_duration_s_);
+                           max_duration_s_,
+                           reserve);
 
   if (!reader.init(metadata) || !reader.read(t, metadata)) {
     LOG(INFO) << "audio decode failed";

@@ -38,7 +38,9 @@ namespace xllm {
 namespace {
 thread_local ShortUUID short_uuid;
 
-constexpr int64_t kMaxH3FrameAlignment = 16;
+// H3's causal VAE decodes 5 initial frames plus whole 17-frame clips.
+constexpr int64_t kH3InitialFrames = 5;
+constexpr int64_t kH3ClipLength = 17;
 
 std::string generate_request_id(const std::string& prefix) {
   return prefix + InstanceName::name()->get_name_hash() + "-" +
@@ -76,9 +78,9 @@ bool decode_tensor_input(std::string_view name,
   return true;
 }
 
-DiTSourceDecoder::DecodeFn media_decode_fn(int32_t audio_channels,
-                                           int64_t audio_sampling_rate) {
-  return [audio_channels, audio_sampling_rate](
+DiTSourceDecoder::DecodeFn media_decode_fn(int64_t audio_sampling_rate,
+                                           ReserveMediaBytes reserve = {}) {
+  return [audio_sampling_rate, reserve = std::move(reserve)](
              std::string_view name,
              std::string_view modality,
              std::string_view raw_bytes,
@@ -91,11 +93,9 @@ DiTSourceDecoder::DecodeFn media_decode_fn(int32_t audio_channels,
                           tensor,
                           metadata,
                           audio_sampling_rate,
-                          audio_channels)) {
+                          /*target_channels=*/2,
+                          reserve)) {
         return false;
-      }
-      if (tensor.dim() == 1) {
-        tensor = tensor.unsqueeze(0);
       }
       outputs.emplace_back(MediaNamedTensor{.name = std::string(name),
                                             .modality = "audio",
@@ -106,7 +106,7 @@ DiTSourceDecoder::DecodeFn media_decode_fn(int32_t audio_channels,
       torch::Tensor tensor;
       VideoMetadata metadata;
       FFmpegVideoDecoder decoder;
-      if (!decoder.decode(raw_bytes, tensor, metadata)) {
+      if (!decoder.decode(raw_bytes, tensor, metadata, reserve)) {
         return false;
       }
       TensorParameters parameters;
@@ -121,7 +121,7 @@ DiTSourceDecoder::DecodeFn media_decode_fn(int32_t audio_channels,
     if (modality == "image") {
       torch::Tensor tensor;
       OpenCVImageDecoder decoder;
-      if (!decoder.decode(raw_bytes, tensor)) {
+      if (!decoder.decode(raw_bytes, tensor, reserve)) {
         return false;
       }
       outputs.emplace_back(MediaNamedTensor{.name = std::string(name),
@@ -161,8 +161,6 @@ bool fill_input_params(DiTInputParams& input_params,
   return true;
 }
 
-// Applies output_type and rejects values the response encoder cannot emit;
-// shared by the image/audio/video constructors.
 template <typename ParamsProto>
 void apply_output_type(std::string& output_type,
                        const ParamsProto& params,
@@ -174,15 +172,6 @@ void apply_output_type(std::string& output_type,
     request_parse_status =
         Status(StatusCode::INVALID_ARGUMENT,
                "output_type must be either base64 or binary");
-  }
-}
-
-template <typename ParamsProto>
-void apply_seed(DiTGenerationParams& generation_params,
-                const ParamsProto& params) {
-  if (params.has_seed()) {
-    generation_params.seed = params.seed();
-    generation_params.seed_is_set = true;
   }
 }
 
@@ -203,7 +192,10 @@ void fill_generation_params(DiTGenerationParams& generation_params,
   if (params.has_guidance_scale()) {
     generation_params.guidance_scale = params.guidance_scale();
   }
-  apply_seed(generation_params, params);
+  if (params.has_seed()) {
+    generation_params.seed = params.seed();
+    generation_params.seed_is_set = true;
+  }
   if (params.has_max_sequence_length()) {
     generation_params.max_sequence_length = params.max_sequence_length();
   }
@@ -213,6 +205,10 @@ void fill_generation_params(DiTGenerationParams& generation_params,
 
 const char* minimax_h3_generation_reject_reason(
     const DiTGenerationParams& generation_params) {
+  // H3 materializes all step layouts before the first cancellation point.
+  if (generation_params.num_inference_steps > 1000) {
+    return "MiniMax-H3 supports at most 1000 inference steps";
+  }
   if (generation_params.num_videos_per_prompt != 1) {
     return "MiniMax-H3 currently supports num_videos_per_prompt=1";
   }
@@ -223,12 +219,44 @@ const char* minimax_h3_generation_reject_reason(
       generation_params.video_fps <= 0.0) {
     return "MiniMax-H3 fps must be finite and positive";
   }
-  const double frames = static_cast<double>(generation_params.num_frames);
-  const double duration = frames / generation_params.video_fps;
-  const double max_aligned_duration =
-      (frames + kMaxH3FrameAlignment) / generation_params.video_fps;
-  if (duration < 5.0 || max_aligned_duration > 15.0) {
+  if (generation_params.use_exact_duration) {
+    if (generation_params.video_fps != 24.0 || generation_params.seconds < 4 ||
+        generation_params.seconds > 15) {
+      return "Python MiniMax-H3 seconds requires 4 to 15 seconds at 24 fps";
+    }
+  }
+  const int64_t frames = generation_params.num_frames;
+  const int64_t padding =
+      (kH3InitialFrames + kH3ClipLength - frames % kH3ClipLength) %
+      kH3ClipLength;
+  if (!generation_params.use_exact_duration &&
+      (frames / generation_params.video_fps < 5.0 ||
+       (frames + padding) / generation_params.video_fps > 15.0)) {
     return "MiniMax-H3 duration must be between 5 and 15 seconds";
+  }
+  // The driver publishes raw RGB24 and stereo audio before MP4 muxing.
+  const auto& execution = ExecutionConfig::get_instance();
+  if (execution.enable_shm()) {
+    const uint64_t delivered = generation_params.use_exact_duration
+                                   ? generation_params.seconds * 24
+                                   : frames + padding;
+    // The VAE and patch projection round the canvas up to 32-pixel tiles.
+    const auto aligned = [](uint64_t pixels) {
+      return (pixels + 31) / 32 * 32;
+    };
+    const uint64_t area =
+        aligned(generation_params.width) * aligned(generation_params.height);
+    const uint64_t capacity = execution.output_shm_size() << 20;
+    const uint64_t audio_and_header =
+        2 * sizeof(float) *
+            static_cast<uint64_t>(
+                std::ceil(delivered * 32000.0 / generation_params.video_fps)) +
+        4096;
+    if (capacity <= audio_and_header ||
+        area > (capacity - audio_and_header) / (3 * delivered)) {
+      return "MiniMax-H3 raw video exceeds output_shm_size; increase it or "
+             "disable SHM";
+    }
   }
   return nullptr;
 }
@@ -258,11 +286,15 @@ const char* minimax_h3_media_reject_reason(const DiTMediaSources& media_sources,
   size_t image_count = 0;
   size_t video_count = 0;
   size_t audio_count = 0;
-  size_t video_audio_count = 0;
   const auto& sources = media_sources.entries();
-  for (size_t index = 0; index < sources.size(); ++index) {
+  const size_t source_count = sources.size();
+  for (size_t index = 0; index < source_count; ++index) {
     const MediaNamedTensor& source = sources[index];
-    if (source.name == "image") {
+    if (source.name == "image" || source.name == "last_image") {
+      if (source.name == "last_image" &&
+          (is_ref2va || index + 1 != source_count)) {
+        return "MiniMax-H3 last_image must be the final FL2VA keyframe";
+      }
       if (source.modality != "image") {
         return "MiniMax-H3 image source must use image modality";
       }
@@ -282,21 +314,30 @@ const char* minimax_h3_media_reject_reason(const DiTMediaSources& media_sources,
           sources[index - 1].name != "prompt_video") {
         return "MiniMax-H3 embedded audio must follow a prompt_video";
       }
-      ++video_audio_count;
     } else {
       return "MiniMax-H3 unsupported media source name";
     }
   }
   if (is_ref2va) {
-    if (image_count > 9 || video_count > 1 || audio_count > 1 ||
-        video_audio_count > video_count) {
-      return "MiniMax-H3 Ref2VA accepts at most 9 images, 1 video, 1 audio";
-    }
-    return nullptr;
+    return minimax_h3_reference_reject_reason(
+        image_count, video_count, audio_count);
   }
-  if (image_count > 2 || video_count > 0 || audio_count > 0 ||
-      video_audio_count > 0) {
+  if (image_count > 2 || video_count > 0 || audio_count > 0) {
     return "MiniMax-H3 FL2VA accepts at most two images";
+  }
+  return nullptr;
+}
+
+const char* minimax_h3_reference_reject_reason(size_t images,
+                                               size_t videos,
+                                               size_t audio) {
+  if (images + videos == 0) {
+    return "MiniMax-H3 Ref2VA requires an image or video reference";
+  }
+  // A soundtrack belongs to its video, not to the standalone audio quota.
+  if (images > 9 || videos > 3 || audio > 3 || images + videos + audio > 12) {
+    return "MiniMax-H3 Ref2VA accepts up to 9 images, 3 videos, 3 audio "
+           "clips and 12 references total";
   }
   return nullptr;
 }
@@ -368,8 +409,7 @@ DiTRequestParams::DiTRequestParams(const proto::ImageGenerationRequest& request,
                               /*default_name=*/"unknown");
     std::vector<MediaNamedTensor> decoded_images;
     if (!image_decoder.decode(
-            media_decode_fn(/*audio_channels=*/2,
-                            generation_params.audio_sampling_rate),
+            media_decode_fn(generation_params.audio_sampling_rate),
             decoded_images,
             request_parse_status)) {
       return;
@@ -382,15 +422,10 @@ DiTRequestParams::DiTRequestParams(const proto::ImageGenerationRequest& request,
     const auto& params = request.parameters();
     fill_generation_params(generation_params, params);
     if (params.has_num_images_per_prompt()) {
+      // Keep nonpositive counts invalid for verify_params() without wrapping.
+      const int32_t count = params.num_images_per_prompt();
       generation_params.num_images_per_prompt =
-          static_cast<uint32_t>(params.num_images_per_prompt());
-    }
-    // Image-only generation fields
-    if (params.has_enable_cfg_renorm()) {
-      generation_params.enable_cfg_renorm = params.enable_cfg_renorm();
-    }
-    if (params.has_cfg_renorm_min()) {
-      generation_params.cfg_renorm_min = params.cfg_renorm_min();
+          count > 0 ? static_cast<uint32_t>(count) : 0;
     }
     apply_output_type(output_type, params, request_parse_status);
     if (!request_parse_status.ok()) {
@@ -400,99 +435,19 @@ DiTRequestParams::DiTRequestParams(const proto::ImageGenerationRequest& request,
 }
 
 // ---------------------------------------------------------------------------
-// Audio generation constructor
-// ---------------------------------------------------------------------------
-DiTRequestParams::DiTRequestParams(const proto::AudioGenerationRequest& request,
-                                   const std::string& x_rid,
-                                   const std::string& x_rtime,
-                                   const BinaryPayload& request_payload) {
-  request_kind = DiTRequestKind::kAudio;
-  if (request.has_request_id()) {
-    request_id = request.request_id();
-  } else {
-    request_id = generate_request_id("audiogen-");
-  }
-  x_request_id = x_rid;
-  x_request_time = x_rtime;
-  model = request.model();
-
-  // Generation params first: audio_sampling_rate is needed below when decoding
-  // prompt audio.
-  const auto& params = request.parameters();
-  apply_seed(generation_params, params);
-  if (params.has_max_sequence_length()) {
-    generation_params.max_sequence_length = params.max_sequence_length();
-  }
-  if (params.has_guidance_scale()) {
-    generation_params.guidance_scale = params.guidance_scale();
-  }
-  if (params.has_audio_duration_frames()) {
-    generation_params.audio_duration_frames = params.audio_duration_frames();
-  }
-  if (params.has_audio_steps()) {
-    generation_params.audio_steps = params.audio_steps();
-  }
-  if (params.has_audio_guidance_method()) {
-    generation_params.audio_guidance_method = params.audio_guidance_method();
-  }
-  if (params.has_sampling_rate()) {
-    generation_params.audio_sampling_rate = params.sampling_rate();
-  }
-  apply_output_type(output_type, params, request_parse_status);
-  if (!request_parse_status.ok()) {
-    return;
-  }
-
-  // input params — decode prompt audio using the model's sampling rate.
-  const auto& input = request.input();
-  input_params.prompt = input.prompt();
-
-  if (input.has_prompt_audio()) {
-    DiTSourceDecoder audio_decoder(request_payload);
-    proto::MediaSource prompt_audio = input.prompt_audio();
-    if (prompt_audio.modality().empty()) {
-      prompt_audio.set_modality("audio");
-    } else if (prompt_audio.modality() != "audio") {
-      request_parse_status = Status(StatusCode::INVALID_ARGUMENT,
-                                    "prompt_audio modality must be audio");
-      return;
-    }
-    if (!audio_decoder.add_source(prompt_audio, request_parse_status)) {
-      return;
-    }
-    std::vector<MediaNamedTensor> decoded_audio;
-    if (!audio_decoder.decode(
-            media_decode_fn(/*audio_channels=*/1,
-                            generation_params.audio_sampling_rate),
-            decoded_audio,
-            request_parse_status)) {
-      return;
-    }
-    MediaNamedTensor& audio = decoded_audio.front();
-    input_params.media_sources.add("prompt_audio",
-                                   std::move(audio.modality),
-                                   std::move(audio.tensor),
-                                   std::move(audio.parameters));
-  }
-  if (input.has_prompt_text()) {
-    input_params.audio_prompt_text = input.prompt_text();
-  }
-}
-
-// ---------------------------------------------------------------------------
 // Video generation constructor
 // ---------------------------------------------------------------------------
 DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
                                    const std::string& x_rid,
                                    const std::string& x_rtime,
-                                   const BinaryPayload& request_payload) {
+                                   const BinaryPayload& request_payload,
+                                   const ReserveMediaBytes& reserve_media) {
   request_kind = DiTRequestKind::kVideo;
   request_id = request.has_request_id() ? request.request_id()
                                         : generate_request_id("vidgen-");
   x_request_id = x_rid;
   x_request_time = x_rtime;
   model = request.model();
-  generation_params.audio_sampling_rate = 32000;
   const auto& cache_config = DiTConfig::get_instance();
   const auto& cache_overrides = request.parameters();
   generation_params.enable_cache_dit = cache_overrides.has_enable_cache_dit()
@@ -542,8 +497,8 @@ DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
     }
     std::vector<MediaNamedTensor> decoded_sources;
     if (!media_decoder.decode(
-            media_decode_fn(/*audio_channels=*/2,
-                            generation_params.audio_sampling_rate),
+            media_decode_fn(generation_params.audio_sampling_rate,
+                            reserve_media),
             decoded_sources,
             request_parse_status)) {
       return;
@@ -569,6 +524,11 @@ DiTRequestParams::DiTRequestParams(const proto::VideoGenerationRequest& request,
     }
     if (params.has_seconds()) {
       generation_params.seconds = params.seconds();
+      // Preserve frame-based requests from clients that populate both fields.
+      generation_params.use_exact_duration =
+          !params.has_num_frames() &&
+          ModelConfig::is_python_model_impl(
+              ModelConfig::get_instance().model_impl());
     }
     if (params.has_boundary_ratio()) {
       generation_params.boundary_ratio = params.boundary_ratio();
@@ -595,10 +555,6 @@ bool DiTRequestParams::verify_params(
       !input_params.tensor_sources.contains("prompt_embed")) {
     CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT, "prompt is empty");
     return false;
-  }
-
-  if (request_kind == DiTRequestKind::kAudio) {
-    return true;
   }
 
   if (generation_params.width <= 0 || generation_params.height <= 0) {

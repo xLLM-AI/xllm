@@ -45,15 +45,28 @@ configure_xllm_mooncake_ha_args() {
   export MC_STORE_CLUSTER_ID="$MOONCAKE_CLUSTER_ID"
   export MOONCAKE_HA_ENTRY
 
+  local store_config
+  store_config=$(python3 - "$MOONCAKE_HA_ENTRY" "$XLLM_STORE_LOCAL_HOSTNAME" \
+    "${XLLM_STORE_PROTOCOL:-tcp}" "${XLLM_STORE_RDMA_DEVICES:-}" \
+    "${XLLM_STORE_METADATA_SERVER:-P2PHANDSHAKE}" <<'PY'
+import json
+import sys
+
+print(json.dumps({
+    "backend": "mooncake",
+    "endpoint": sys.argv[1],
+    "local_hostname": sys.argv[2],
+    "protocol": sys.argv[3],
+    "rdma_devices": sys.argv[4],
+    "metadata_server": sys.argv[5],
+}, separators=(",", ":")))
+PY
+  ) || return 1
+
   XLLM_MOONCAKE_HA_ARGS=(
     "--enable_prefix_cache=true"
     "--host_blocks_factor=${XLLM_HOST_BLOCKS_FACTOR:-4}"
-    "--enable_kvcache_store=true"
-    "--store_protocol=${XLLM_STORE_PROTOCOL:-tcp}"
-    "--store_rdma_devices=${XLLM_STORE_RDMA_DEVICES:-}"
-    "--store_master_server_address=$MOONCAKE_HA_ENTRY"
-    "--store_metadata_server=${XLLM_STORE_METADATA_SERVER:-P2PHANDSHAKE}"
-    "--store_local_hostname=$XLLM_STORE_LOCAL_HOSTNAME"
+    "--kv_store_config=$store_config"
     "--prefetch_batch_size=${XLLM_PREFETCH_BATCH_SIZE:-8}"
     "--prefetch_timeout=${XLLM_PREFETCH_TIMEOUT:-30000}"
   )

@@ -15,12 +15,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
 
 from xllm.python import kernels
-from xllm.python.attention.backend import AttentionBackend, AttentionMetadata, execution_q_cu_seq_lens, max_query_len
 from xllm.python.model_executor.forward_context import (
     EplbRuntimeState,
     ForwardContext,
@@ -29,6 +29,9 @@ from xllm.python.model_executor.forward_context import (
 )
 from xllm.python.model_executor.input_batch import InputBatch
 from xllm.python.model_executor.runners.base import BaseRunner, ModelExecutionOutput
+
+if TYPE_CHECKING:
+    from xllm.python.attention.backend import AttentionBackend, AttentionMetadata
 
 _CAPTURE_WARMUP_STEPS = 2
 
@@ -225,8 +228,15 @@ class DecodeCudaGraphRunner(BaseRunner):
     ) -> tuple[int, int] | None:
         requests = metadata.paged_kv_last_page_len.numel()
         token_count = input_ids.numel()
-        query_width = max_query_len(execution_q_cu_seq_lens(metadata))
-        if not token_count or token_count != requests * query_width:
+        offsets = getattr(metadata, "graph_q_cu_seq_lens_host_values", None) or metadata.q_cu_seq_lens_host_values
+        query_width = offsets[1] if len(offsets) > 1 else 1
+        if (
+            query_width <= 0
+            or not token_count
+            or token_count != requests * query_width
+            or (len(offsets) > 1 and len(offsets) != requests + 1)
+            or any(offset != i * query_width for i, offset in enumerate(offsets))
+        ):
             return None
         if self.dp_size == 1:
             bucket_requests = _decode_bucket(requests)
@@ -266,7 +276,8 @@ class DecodeCudaGraphRunner(BaseRunner):
                 device=device,
             )
 
-        query_width = metadata.q_cu_seq_lens_host_values[1]
+        offsets = metadata.q_cu_seq_lens_host_values
+        query_width = offsets[1] - offsets[0]
         padded_requests = metadata.paged_kv_last_page_len.numel()
         padded_batch_size = padded_requests * query_width
         static_metadata = _StaticAttentionMetadata(

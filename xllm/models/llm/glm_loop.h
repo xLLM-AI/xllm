@@ -44,7 +44,6 @@ REGISTER_MODEL_ARGS(glm_loop, [&] {
   SET_ARG(layer_types,
           std::vector<std::string>(args->n_layers(), "full_attention"));
   SET_ARG(num_nextn_predict_layers, 0);
-  SET_ARG(request_level_draft_kv_lengths, true);
   // Fused preparation can produce invalid lengths before indexer replay.
   SET_ARG(force_torch_first_draft, true);
 });

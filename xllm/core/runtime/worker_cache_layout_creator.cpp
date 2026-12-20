@@ -15,8 +15,8 @@ limitations under the License.
 
 #include "core/runtime/worker_cache_layout_creator.h"
 
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/parallel_state/parallel_args.h"
+#include "core/kv_cache/layout/kv_cache_layout_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/runtime/options.h"
 
@@ -29,6 +29,8 @@ ModelCacheLayout create_worker_cache_layout(const ModelArgs& model_args,
                                             torch::ScalarType dtype) {
   CacheLayoutOptions layout_options;
   layout_options.dtype = dtype;
+  layout_options.cache_namespace = options.cache_namespace();
+  layout_options.layerwise_split_size = parallel_args.layerwise_split_size();
   layout_options.kv_cache_dtype = options.kv_cache_dtype();
   layout_options.indexer_cache_dtype = options.indexer_cache_dtype();
   layout_options.block_size = options.block_size();
@@ -36,8 +38,8 @@ ModelCacheLayout create_worker_cache_layout(const ModelArgs& model_args,
   layout_options.world_size = parallel_args.world_size() /
                               parallel_args.dp_size() / parallel_args.cp_size();
   layout_options.kpool_layout = cache_shape.kpool_layout();
-  layout_options.enable_prefix_cache =
-      KVCacheConfig::get_instance().enable_prefix_cache();
+  layout_options.use_npu_nz_layout = use_npu_nz_kv_cache_layout(
+      model_args.model_type(), options.enable_prefix_cache());
   // The RPC shape carries the selected state lengths, including shared draft
   // tails. Model adaptation owns their layout; workers only bind local storage.
   layout_options.linear_ssm_checkpoint_stride =

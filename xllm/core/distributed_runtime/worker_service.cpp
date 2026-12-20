@@ -36,6 +36,7 @@ limitations under the License.
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/speculative/metrics.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/transfer/kv_store_backend.h"
 #include "core/kv_cache/transfer/kv_transport_codec.h"
 #include "core/kv_cache/transfer/prefetch_result.h"
 #include "core/util/tensor_helper.h"
@@ -221,7 +222,10 @@ class WorkerPrefetchSession final
     Slice<BlockTransferInfo> batch_slice =
         Slice<BlockTransferInfo>(request_.transfer_infos)
             .slice(transfer_begin, transfer_end);
-    const auto transfer_hits = worker_->prefetch_kv_blocks(batch_slice);
+    // A whole batch can already be pinned locally between two missing pages.
+    const auto transfer_hits = batch_slice.empty()
+                                   ? StoreKeyHits(std::vector<uint8_t>{})
+                                   : worker_->prefetch_kv_blocks(batch_slice);
     bool gate_complete = false;
     butil::IOBuf result;
     if (!transfer_hits.hasValue()) {
@@ -1013,14 +1017,18 @@ void WorkerService::TransferBlocks(
     return;
   }
 
-  if (batch_id == 0 && !block_transfer_info.empty() &&
-      block_transfer_info.front().transfer_type == TransferType::H2D) {
-    copy_threadpool_.schedule([this,
-                               blocks = std::move(block_transfer_info),
-                               resp,
-                               done = done_guard.release()] {
+  const auto direction = block_transfer_info.front().transfer_type;
+  if (direction == TransferType::H2G ||
+      (batch_id == 0 && direction == TransferType::H2D)) {
+    auto& pool = direction == TransferType::H2G ? writeback_threadpool_
+                                                : copy_threadpool_;
+    pool.schedule([this,
+                   batch_id,
+                   blocks = std::move(block_transfer_info),
+                   resp,
+                   done = done_guard.release()] {
       brpc::ClosureGuard guard(done);
-      resp->set_success_cnt(worker_->transfer_kv_blocks(0, blocks));
+      resp->set_success_cnt(worker_->transfer_kv_blocks(batch_id, blocks));
     });
     return;
   }
@@ -1055,7 +1063,7 @@ void WorkerService::PrefetchFromStorage(
   StoragePrefetchRequest request;
   if (!request.from_proto(*req) || req->batch_size() == 0) {
     resp->set_ok(false);
-    LOG(ERROR) << "Invalid Mooncake prefetch request.";
+    LOG(ERROR) << "Invalid Store prefetch request.";
     return;
   }
 

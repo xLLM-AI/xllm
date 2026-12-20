@@ -222,6 +222,7 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .store_backend(kv_cache_store_config.store_backend())
       .store_protocol(kv_cache_store_config.store_protocol())
       .store_rdma_devices(kv_cache_store_config.store_rdma_devices())
+      .max_inflight_lookups(kv_cache_store_config.max_inflight_lookups())
       .store_master_server_address(
           kv_cache_store_config.store_master_server_address())
       .store_metadata_server(kv_cache_store_config.store_metadata_server())
@@ -351,17 +352,6 @@ void validate_config(const std::string& model_type) {
   if (load_config.enable_rolling_load() &&
       load_config.rolling_load_num_cached_layers() < 1) {
     LOG(FATAL) << "rolling_load_num_cached_layers must be >= 1.";
-  }
-  if (load_config.enable_rolling_load() &&
-      load_config.rolling_load_num_rolling_slots() < -1) {
-    LOG(FATAL) << "rolling_load_num_rolling_slots must be >= -1.";
-  }
-  if (load_config.enable_rolling_load() &&
-      load_config.rolling_load_num_rolling_slots() >= 0 &&
-      load_config.rolling_load_num_rolling_slots() >
-          load_config.rolling_load_num_cached_layers()) {
-    LOG(FATAL) << "rolling_load_num_rolling_slots must be <= "
-               << "rolling_load_num_cached_layers.";
   }
 #else
   if (kv_cache_config.enable_vmm_kvcache()) {

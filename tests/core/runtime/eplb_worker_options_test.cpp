@@ -220,15 +220,12 @@ TEST_F(EplbWorkerOptionsTest,
     ModelContext target_context = target.make_context();
     ModelContext draft_context = draft.make_context();
     const ModelContext copied_context = target_context;
-    const ModelContext quantized_context =
-        draft_context.with_quant_args(QuantArgs{});
     const EplbWorkerConfig* snapshots[] = {
         &target.options().eplb_worker_config(),
         &draft.options().eplb_worker_config(),
         &target_context.get_parallel_args().eplb_worker_config(),
         &draft_context.get_parallel_args().eplb_worker_config(),
-        &copied_context.get_parallel_args().eplb_worker_config(),
-        &quantized_context.get_parallel_args().eplb_worker_config()};
+        &copied_context.get_parallel_args().eplb_worker_config()};
     for (const EplbWorkerConfig* snapshot : snapshots) {
       EXPECT_EQ(snapshot->enabled, enabled);
       EXPECT_EQ(snapshot->redundant_experts_num, 3);
@@ -277,24 +274,17 @@ TEST_F(EplbWorkerOptionsTest,
   const ModelContext target_context = target.make_context();
   const ModelContext draft_context = draft.make_context();
   scheduler_config.max_tokens_per_batch(2).max_seqs_per_batch(2);
-  const ModelContext parallel_context =
-      target_context.with_parallel_args(parallel_args);
-  const ModelContext quant_context = draft_context.with_quant_args(QuantArgs{});
   EXPECT_EQ(target_context.batch_limits().max_tokens_per_batch, 17);
   EXPECT_EQ(target_context.batch_limits().max_seqs_per_batch, 5);
-  EXPECT_EQ(parallel_context.batch_limits().max_tokens_per_batch, 17);
-  EXPECT_EQ(parallel_context.batch_limits().max_seqs_per_batch, 5);
   EXPECT_EQ(draft_context.batch_limits().max_tokens_per_batch, 9);
   EXPECT_EQ(draft_context.batch_limits().max_seqs_per_batch, 3);
-  EXPECT_EQ(quant_context.batch_limits().max_tokens_per_batch, 9);
-  EXPECT_EQ(quant_context.batch_limits().max_seqs_per_batch, 3);
   EXPECT_EQ(target_context.num_decode_tokens_per_req(), 5);
   EXPECT_EQ(draft_context.num_decode_tokens_per_req(), 1);
 
   // Capture more rows than the conflicting singleton permits.
   ModelArgs capture_args;
   capture_args.hidden_size(2).layers_to_capture({0});
-  const ModelContext* contexts[] = {&parallel_context, &quant_context};
+  const ModelContext* contexts[] = {&target_context, &draft_context};
   for (const ModelContext* context : contexts) {
     const int32_t tokens = context->batch_limits().max_tokens_per_batch;
     AuxHiddenCapture capture(
@@ -337,14 +327,8 @@ TEST_F(EplbWorkerOptionsTest,
     const ModelContext target_context = target.make_context();
     const ModelContext draft_context = draft.make_context();
     execution_config.enable_fia_decode(enable_fia_decode);
-    const ModelContext parallel_context =
-        target_context.with_parallel_args(parallel_args);
-    const ModelContext quant_context =
-        draft_context.with_quant_args(QuantArgs{});
     EXPECT_EQ(target_context.enable_fia_decode(), enable_fia_decode);
-    EXPECT_EQ(parallel_context.enable_fia_decode(), enable_fia_decode);
     EXPECT_EQ(draft_context.enable_fia_decode(), !enable_fia_decode);
-    EXPECT_EQ(quant_context.enable_fia_decode(), !enable_fia_decode);
   }
 }
 
@@ -372,14 +356,11 @@ TEST_F(EplbWorkerOptionsTest, ModelImplementationFollowsTargetAndDraftOptions) {
     const ModelContext target_context = target.make_context();
     const ModelContext draft_context = draft.make_context();
     EXPECT_EQ(target_context.get_model_impl(), implementation);
-    EXPECT_EQ(draft_context.get_model_impl(), implementation);
-    const ModelContext derived_context =
-        draft_context.with_quant_args(QuantArgs{});
     ModelConfig::get_instance().model_impl("changed_after_context_creation");
-    EXPECT_EQ(derived_context.get_model_impl(), implementation);
+    EXPECT_EQ(draft_context.get_model_impl(), implementation);
 
-    auto verify_dummy_input = [&]<typename Input>(const ModelContext& context) {
-      Input input;
+    auto verify_dummy_input = [&](const ModelContext& context) {
+      ForwardInput input;
       auto& batch = input.input_params.meta.is_prefilling_;
       batch.emplace(std::vector<uint8_t>{0, 0});
       build_dummy_forward_input(input, /*query_width=*/3, context);
@@ -390,8 +371,8 @@ TEST_F(EplbWorkerOptionsTest, ModelImplementationFollowsTargetAndDraftOptions) {
       ASSERT_TRUE(batch);
       EXPECT_EQ(batch->empty(), is_python);
     };
-    verify_dummy_input.template operator()<ForwardInput>(target_context);
-    verify_dummy_input.template operator()<ForwardInput>(derived_context);
+    verify_dummy_input(target_context);
+    verify_dummy_input(draft_context);
   }
 }
 
@@ -462,14 +443,12 @@ TYPED_TEST(EplbWorkerInitializationTest,
     ASSERT_TRUE(draft.initialize_model());
     EXPECT_EQ(target.has_eplb_executor(), enabled);
     EXPECT_FALSE(draft.has_eplb_executor());
-    EXPECT_EQ(target.expert_load_data().defined(), enabled);
-    EXPECT_EQ(draft.expert_load_data().defined(), enabled);
+    ASSERT_EQ(target.expert_load_data().defined(), enabled);
+    ASSERT_EQ(draft.expert_load_data().defined(), enabled);
     if (!enabled) {
       continue;
     }
     const std::vector<int64_t> expected_shape{2, 7};
-    ASSERT_TRUE(target.expert_load_data().defined());
-    ASSERT_TRUE(draft.expert_load_data().defined());
     EXPECT_EQ(target.expert_load_data().sizes().vec(), expected_shape);
     EXPECT_EQ(draft.expert_load_data().sizes().vec(), expected_shape);
     EXPECT_EQ(target.expert_load_data().scalar_type(), torch::kInt64);

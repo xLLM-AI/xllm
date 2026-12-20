@@ -27,8 +27,14 @@ import torch.nn as nn
 from xllm.python.attention.backend import AttentionBackend, LayerCache, detect_shared_kv_cache_layout
 from xllm.python.attention.csa_attention import DsaAttentionBackend
 from xllm.python.attention.npu_paged_attention import NpuPagedAttentionBackend
-from xllm.python.model_executor.forward_context import AclGraphExecutionState
-from xllm.python.model_executor.runners.acl_graph import AclGraphEntry, AclGraphRunner, StaticGraphAttentionMetadata
+from xllm.python.model_executor.forward_context import AclGraphExecutionState, AclGraphTask, FIARebindInputs
+from xllm.python.model_executor.runners.acl_graph import (
+    AclGraphEntry,
+    AclGraphRunner,
+    StaticGraphAttentionMetadata,
+    _prepared_rebind,
+    _refresh_task,
+)
 from xllm.python.model_executor.runners.decode_acl_graph import (
     DecodeAclGraphPreparation,
     DecodeAclGraphRunner,
@@ -41,7 +47,7 @@ def _runner(
     max_batch: int = 8,
     max_model_len: int = 8,
     dp_size: int = 1,
-    num_decode_tokens_per_req: int = 1,
+    num_speculative_tokens: int = 0,
     enable_graph_mode_decode_no_padding: bool = False,
     enable_mega_moe_token_mask: bool = False,
     kv_capacity_mode: Literal["host", "device"] | None = None,
@@ -62,7 +68,7 @@ def _runner(
         max_batch=max_batch,
         max_model_len=max_model_len,
         dp_size=dp_size,
-        num_decode_tokens_per_req=num_decode_tokens_per_req,
+        num_speculative_tokens=num_speculative_tokens,
         enable_graph_mode_decode_no_padding=enable_graph_mode_decode_no_padding,
         enable_mega_moe_token_mask=enable_mega_moe_token_mask,
         kv_capacity_mode=kv_capacity_mode,
@@ -104,8 +110,22 @@ def _capacity_metadata(rows: int, kv_length: int = 1, query_width: int = 1, page
     return metadata
 
 
+@pytest.mark.parametrize("dp_size", [1, 2])
+def test_ragged_decode_graph_admission(dp_size: int) -> None:
+    runner = _runner(dp_size=dp_size)
+    metadata = _capacity_metadata(3)
+    metadata.q_cu_seq_lens_host_values = [0, 1, 3]
+    metadata.q_cu_seq_lens = torch.tensor([0, 1, 3], dtype=torch.int32)
+    input_ids = torch.arange(3)
+    if dp_size > 1:
+        with pytest.raises(RuntimeError, match="requires uniform request widths"):
+            runner.prepare_execution(input_ids, metadata)
+    else:
+        assert runner.prepare_execution(input_ids, metadata) is None
+
+
 def test_fixed_dp_verify_reuses_capture_when_a_rank_becomes_empty() -> None:
-    runner = _runner(max_batch=32, dp_size=2, num_decode_tokens_per_req=6, fixed_dp_graph_layout=True)
+    runner = _runner(max_batch=32, dp_size=2, num_speculative_tokens=5, fixed_dp_graph_layout=True)
     runner.attention_backend.uses_full_kv_graph_tables = True
     entry = AclGraphEntry()
     entry.graph = Mock()
@@ -170,8 +190,22 @@ def test_target_graph_key_is_independent_of_kv_length_with_device_lengths() -> N
     assert keys[0] == keys[1]
 
 
+def test_mrope_mixed_batch_leaves_the_prepared_slot_alone() -> None:
+    runner = _runner()
+    runner.attention_backend.prepares_graph_step = True
+    tokens = torch.arange(4, dtype=torch.int32)
+    metadata = _capacity_metadata(4)
+    metadata.batch_id = 1
+    metadata.is_chunked_prefill = True
+
+    # A mixed batch keeps mRoPE positions as [3, N]; the worker still prepares it one step ahead.
+    runner.prepare_next_slot(tokens, tokens.expand(3, 4), metadata)
+
+    assert all(slot.prepared is None for slot in runner._slots)
+
+
 def test_shared_gdn_verify_admission_uses_bound_model_capability() -> None:
-    runner = _runner(num_decode_tokens_per_req=2)
+    runner = _runner(num_speculative_tokens=1)
     builder = SimpleNamespace(decode_graph_checkpoint_stride=None)
 
     def bind(_caches: list[LayerCache]) -> None:
@@ -188,7 +222,7 @@ def test_shared_gdn_verify_admission_uses_bound_model_capability() -> None:
 
 
 def test_shared_kda_verify_still_requires_role_specific_graph_support() -> None:
-    runner = _runner(num_decode_tokens_per_req=2)
+    runner = _runner(num_speculative_tokens=1)
     runner.attention_backend.shared_kv_layout = object()
 
     assert runner.prepare_execution(torch.arange(4, dtype=torch.int32), _capacity_metadata(4, query_width=2)) is None
@@ -276,7 +310,7 @@ def test_capacity_warmup_bounds_long_synthetic_lengths_without_mutating_source(
 def test_decode_startup_tracks_uniform_query_shapes() -> None:
     runner = _runner(
         max_batch=160,
-        num_decode_tokens_per_req=5,
+        num_speculative_tokens=4,
         enable_graph_mode_decode_no_padding=True,
         kv_capacity_mode="device",
     )
@@ -396,7 +430,6 @@ def _non_causal_metadata(block_table: torch.Tensor, query_width: int = 2) -> Sim
     return SimpleNamespace(
         is_prefill=False,
         is_chunked_prefill=False,
-        max_query_len=query_width,
         is_causal=False,
         q_cu_seq_lens=torch.tensor([0, *query_ends], dtype=torch.int32),
         q_cu_seq_lens_host_values=[0, *query_ends],
@@ -441,7 +474,7 @@ def test_fixed_draft_graph_uses_host_offsets_without_reading_device_lengths(widt
         torch.device("cpu"),
         max_batch=2 * width,
         max_model_len=16,
-        num_decode_tokens_per_req=width + 1,
+        num_speculative_tokens=width,
     )
     table = torch.tensor([[2, 3], [5, 7]], dtype=torch.int32)
     metadata = _non_causal_metadata(table, width)
@@ -980,7 +1013,7 @@ def test_dspark_graph_capacity_failure_preserves_static_inputs() -> None:
 
 def test_non_causal_execute_uses_shared_replay_and_preserves_output_ownership() -> None:
     runner = _non_causal_runner()
-    runner.num_decode_tokens_per_req = 3
+    runner.num_speculative_tokens = 2
     runner._stream = Mock()
     caller = Mock()
     metadata = _non_causal_metadata(torch.tensor([[10, 11, 12]], dtype=torch.int32))
@@ -988,7 +1021,7 @@ def test_non_causal_execute_uses_shared_replay_and_preserves_output_ownership() 
     graph_key = _request_key(runner, input_ids, metadata)
     entry = SimpleNamespace(
         execution_state=SimpleNamespace(serial_buffers=None),
-        static_metadata=SimpleNamespace(max_query_len=2),
+        static_metadata=SimpleNamespace(),
         graph_tasks=[],
         graph=Mock(),
         static_output=torch.arange(8, dtype=torch.float32).view(4, 2),
@@ -1347,7 +1380,7 @@ def test_capture_preserves_live_state_until_first_replay(
         device=device,
         max_batch=max(8, 2 * width),
         max_model_len=max(8, 2 * width),
-        num_decode_tokens_per_req=width,
+        num_speculative_tokens=width - 1,
         enable_graph_mode_decode_no_padding=no_padding,
     )
     runner.attention_backend.is_mla = is_mla
@@ -1760,7 +1793,7 @@ def test_mla_speculative_decode_ignores_unused_linear_state_rows(speculative_tok
         max_batch=dp_size * rows,
         max_model_len=32,
         dp_size=dp_size,
-        num_decode_tokens_per_req=rows,
+        num_speculative_tokens=rows - 1,
     )
     runner.bind_layer_caches([LayerCache(torch.zeros(1), torch.zeros(1), index=torch.zeros(1))])
     metadata = _metadata(torch.arange(rows, dtype=torch.int32))
@@ -1798,7 +1831,7 @@ def test_mla_admission_retains_index_history_capacity_check() -> None:
 
 @pytest.mark.parametrize("width", [1, 2, 4])
 def test_paged_indexer_keeps_decode_graph_beyond_dense_history_cap(width: int) -> None:
-    runner = _runner(max_model_len=131072, num_decode_tokens_per_req=width)
+    runner = _runner(max_model_len=131072, num_speculative_tokens=width - 1)
     runner.attention_backend.is_mla = True
     runner.attention_backend.graph_index_history_max_kv = 32768
     runner.bind_layer_caches([LayerCache(torch.zeros(1), torch.zeros(1), index=torch.zeros(1))])
@@ -1877,10 +1910,69 @@ def test_request_admission_reads_only_host_query_values(width: int) -> None:
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("q_cu_seq_lens_host_values", [1, 4]), ("kv_seq_lens_host_values", None)],
+    [("q_cu_seq_lens_host_values", [0, 4]), ("kv_seq_lens_host_values", None)],
 )
 def test_request_admission_rejects_invalid_host_lengths(field: str, value: list[int] | None) -> None:
     runner = _non_causal_runner(max_sequences=2)
     metadata = _non_causal_metadata(torch.zeros(2, 2, dtype=torch.int32))
     setattr(metadata, field, value)
     assert runner.prepare_execution(torch.arange(4, dtype=torch.int32), metadata) is None
+
+
+def _rebind_task(update: Mock, rebind: FIARebindInputs | None) -> AclGraphTask:
+    return AclGraphTask(event=Mock(), handle=object(), update=update, rebind=rebind)
+
+
+def _paged_key() -> torch.Tensor:
+    # A flat page, as the backend hands it over; the operator reads the page length off it.
+    return torch.zeros(2, 128, 4)
+
+
+def _rebind_inputs(key: torch.Tensor | None = None) -> FIARebindInputs:
+    tensor = torch.zeros(1)
+    key = _paged_key() if key is None else key
+    return FIARebindInputs(
+        query=tensor,
+        key=key,
+        value=tensor,
+        attention_out=tensor,
+        softmax_lse=tensor,
+        block_table=tensor,
+        actual_seq_lengths=[1],
+        actual_seq_lengths_kv=[8],
+        scale=0.5,
+        num_heads=2,
+        num_key_value_heads=1,
+        workspace=tensor,
+    )
+
+
+def test_task_refresh_prepares_once_and_rebinds_every_layer() -> None:
+    # Each layer reads its own key, which is the address the launch must bind.
+    keys = [_paged_key() for _ in range(3)]
+    tasks = [_rebind_task(Mock(), _rebind_inputs(key)) for key in keys]
+    with (
+        patch.object(torch.ops.xllm_kernel, "fused_infer_attention_decode_rebind_prepare", return_value=7) as prepare,
+        patch.object(torch.ops.xllm_kernel, "fused_infer_attention_decode_rebind_launch") as launch,
+    ):
+        token = _prepared_rebind(tasks)
+        for task in tasks:
+            _refresh_task(token, task)
+
+    assert prepare.call_count == 1
+    assert launch.call_count == len(tasks)
+    assert [call.args[0] for call in launch.call_args_list] == [7] * len(tasks)
+    assert [call.args[2].data_ptr() for call in launch.call_args_list] == [key.data_ptr() for key in keys]
+    assert all(task.update.call_count == 0 for task in tasks)
+
+
+def test_task_refresh_falls_back_when_a_layer_cannot_rebind() -> None:
+    tasks = [_rebind_task(Mock(), _rebind_inputs()), _rebind_task(Mock(), None)]
+    with patch.object(torch.ops.xllm_kernel, "fused_infer_attention_decode_rebind_prepare") as prepare:
+        token = _prepared_rebind(tasks)
+        for task in tasks:
+            _refresh_task(token, task)
+
+    assert token is None
+    assert prepare.call_count == 0
+    assert all(task.update.call_count == 1 for task in tasks)

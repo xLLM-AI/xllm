@@ -116,12 +116,14 @@ cc_library(
     model_cache_layout
   HDRS
     model_cache_layout.h
+    cache_allocation_row.h
     kv_cache_capacity.h
     cache_layout_types.h
     kv_cache_layout_policy.h
     cache_partition_builder.h
   SRCS
     model_cache_layout.cpp
+    layer_cache_table.cpp
     kv_cache_layout_policy.cpp
     cache_partition_builder.cpp
   DEPS
@@ -143,7 +145,6 @@ cc_library(
     kv_cache_shape.h
     kv_shard_layout.h
     vmm_kv_layout.h
-    flashinfer_cache_layout.h
   SRCS
     kv_cache_shape.cpp
     kv_shard_layout.cpp

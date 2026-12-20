@@ -102,11 +102,6 @@ DiTForwardInput DiTForwardInputBuilder::build_forward_input() const {
       model_params.negative_prompts_2.emplace_back(
           input_params.negative_prompt_2);
     }
-
-    if (!input_params.audio_prompt_text.empty() &&
-        model_params.audio_prompt_text.empty()) {
-      model_params.audio_prompt_text = input_params.audio_prompt_text;
-    }
   }
 
   if (model_params.prompts.size() != requests_.size()) {

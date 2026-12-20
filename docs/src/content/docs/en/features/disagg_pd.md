@@ -22,7 +22,7 @@ This single-host example uses four devices for Prefill and four for Decode (TP4 
 
 ### Start etcd and the gateway
 
-Build the Ascend engine using [Quick start](/en/getting_started/quick_start/). Make the host’s `/etc/hccn.conf` available inside the engine container for device networking. Follow [Build and run](/en/xllm_service/getting_started/) to build the gateway, start etcd, then start the gateway with the Qwen3.8-27B model directory as its tokenizer path. Keep those processes running.
+Build the Ascend engine using [Quick start](/en/getting_started/quick_start/). Make the host’s `/etc/hccn.conf` available inside the engine container for device networking. Follow [Build and run](/en/xllm_service/getting_started/) to install the gateway wheel, start etcd, then start the gateway with the Qwen3.8-27B model directory as its tokenizer path. Keep those processes running.
 
 The example uses etcd at `127.0.0.1:2379`, namespace `demo`, and gateway HTTP/RPC ports `8888` and `8889`. All processes share one host network. For separate hosts, use mutually reachable addresses. The gateway advertises the non-loopback IPv4 address resolved from its hostname and its RPC port. Decode must be able to reach that address.
 

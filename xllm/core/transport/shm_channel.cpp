@@ -85,7 +85,10 @@ void ShmChannel::execute_llm_model_async(
 void ShmChannel::execute_dit_model_async(
     const DiTForwardInput& input,
     folly::Promise<std::optional<RawForwardOutput>>& promise) {
-  if (enable_shm_) {
+  // The SHM input is broadcast to the entire DiT group. Encoder commands
+  // target a specific subset of workers, possibly with different inputs.
+  if (enable_shm_ &&
+      input.model_params.stage == DiTModelParams::Stage::GENERATE) {
     const bool input_fits =
         input_shm_manager_
             ? input_shm_manager_->input_write(input)

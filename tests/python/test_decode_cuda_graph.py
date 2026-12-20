@@ -30,6 +30,17 @@ from xllm.python.models.qwen3 import Qwen3ForCausalLM
 from xllm.python.platform import current_platform
 
 
+def test_ragged_decode_falls_back_to_eager() -> None:
+    runner = DecodeCudaGraphRunner(torch.nn.Identity(), None, torch.device("cpu"), max_batch=8, max_model_len=8)
+    metadata = SimpleNamespace(
+        is_prefill=False,
+        is_chunked_prefill=False,
+        paged_kv_last_page_len=torch.ones(2, dtype=torch.int32),
+        q_cu_seq_lens_host_values=[0, 1, 3],
+    )
+    assert not runner.can_execute(torch.arange(3), metadata)
+
+
 @pytest.mark.parametrize("kind", ["tensor", "aux", "none_none", "aux_none", "none_topk", "aux_topk"])
 def test_cuda_graph_output_snapshots_preserve_structure_and_ownership(kind: str) -> None:
     hidden = torch.arange(12, dtype=torch.float32).reshape(4, 3)
@@ -101,9 +112,9 @@ def test_qwen3_cuda_graph_preserves_outputs_across_replays(
                     "max_seqs_per_batch": 4,
                     **config,
                     "enable_graph": enable_graph,
-                    "num_decode_tokens_per_req": query_width,
                 }
             ),
+            num_decode_tokens_per_req=query_width,
         )
         executor.bind_kv_caches(
             [

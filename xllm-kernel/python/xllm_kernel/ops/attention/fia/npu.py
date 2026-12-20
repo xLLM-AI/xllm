@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, TypeVar
 
 import torch
 
-from xllm_kernel.ops.attention.fia import FUSED_ATTENTION_CONTRACT, FusedAttention
+from xllm_kernel.ops.attention.fia import FUSED_ATTENTION_CONTRACT, FusedAttention, flat_pages
 from xllm_kernel.platform import PlatformEnum, current_platform
 from xllm_kernel.registry import register_kernel
 
@@ -52,8 +52,7 @@ def _fia_adapter(operator: Callable[..., _Result], *, split_rope: bool = False) 
         if paged:
             if key.ndim == 4:
                 options.setdefault("num_key_value_heads", key.shape[2])
-                key = key.view(*key.shape[:2], -1)
-                value = value.view(*value.shape[:2], -1)
+            key, value = flat_pages(key, value)
             options.setdefault("block_size", key.shape[1])
         if layout in ("TND", "BNSD"):
             options.setdefault("num_heads", query.shape[1])

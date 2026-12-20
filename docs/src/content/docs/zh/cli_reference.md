@@ -59,9 +59,8 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | 参数名称 | 类型 | 默认值 | 参数含义 |
 |:---------|:-----|:-------|:---------|
 | `enable_vmm_weights` | `bool` | `false` | 为模型权重启用 VMM。与 `enable_vmm_kvcache` 独立，仅 NPU 支持。 |
-| `enable_rolling_load` | `bool` | `false` | 使用固定数量的 HBM 槽位按层加载 DiT 权重，仅 NPU 支持。 |
+| `enable_rolling_load` | `bool` | `false` | 按指定的解码器层数估算 NPU 权重显存预算。Python DiT 需设为 `false`。 |
 | `rolling_load_num_cached_layers` | `int32` | `2` | `enable_rolling_load=true` 时 HBM 中保留的 decoder layer 权重槽位数量。 |
-| `rolling_load_num_rolling_slots` | `int32` | `-1` | decoder rolling load 使用的 rolling 槽位数量；固定槽位数为 `rolling_load_num_cached_layers - rolling_load_num_rolling_slots`。`-1` 表示自动设置为 `min(2, preload_count)`，取值需在 `[-1, rolling_load_num_cached_layers]` 范围内。 |
 
 ## KVCacheConfig
 
@@ -113,19 +112,13 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 
 | 参数名称 | 类型 | 默认值 | 参数含义 |
 |:---------|:-----|:-------|:---------|
-| `prefetch_timeout` | `uint32` | `0` | 到期后停止下发新的 KV Cache Store 预取批次，并等待在途批次完成；`0` 表示无限等待。 |
-| `prefetch_batch_size` | `uint32` | `2` | 从 KV Cache Store 预取并拷贝的 batch size。 |
+| `prefetch_timeout` | `uint32` | `120000` | 到期后停止下发新的 KV Cache Store 预取批次，并等待在途批次完成；`0` 表示无限等待。 |
+| `prefetch_batch_size` | `uint32` | `2` | 每批 Mooncake Get 的单元数。LMCache 每个 Worker 一批读回选中的前缀。 |
 | `layers_wise_copy_batchs` | `uint32` | `4` | 按层执行 H2D 拷贝的 batch 数。 |
 | `host_blocks_factor` | `double` | `0.0` | host block 系数，例如 `host block num = host_blocks_factor * hbm block num`。 |
 | `enable_fabric_host_kv` | `bool` | `false` | 使用昇腾 Fabric H2D/D2H 恢复和写回 Host KV。支持 Ascend910_9382、Ascend910_9392 和 Ascend910B2。需要安装配套的 `xllm-kernel`，为数据和控制区预留 2 MiB HugeTLB 页，设备存储须为 ND 格式，块内数据连续，拷贝单元的字节数须为 32 的倍数（Conv checkpoint 以一行历史状态为单位），且 `host_blocks_factor > 1`。关闭 Store 时，同机同一 IPC 命名空间内的 Worker 共用一套 Host 块号，每个不同的 KV 分片只存一份。各 Worker 持有自己的控制槽和设备映射。 |
 | `enable_fabric_prefill_offload` | `bool` | `true` | Prefill 时随模型各层完成而写回 Fabric Host KV。关闭后按整块写回已完成的数据。 |
-| `enable_kvcache_store` | `bool` | `false` | 是否启用 KV Cache Store。 |
-| `store_backend` | `string` | `"mooncake"` | Global KV 存储后端，目前支持 `mooncake`。 |
-| `store_protocol` | `string` | `"tcp"` | KV Cache Store 协议，例如 `tcp`、`rdma`。 |
-| `store_rdma_devices` | `string` | `""` | xLLM Worker 内嵌 Store client 使用的 RDMA HCA 列表，多个设备以逗号分隔；空值表示由 Mooncake 自动发现。 |
-| `store_master_server_address` | `string` | `""` | Store master 地址。单机模式使用 `IP:Port`；etcd 高可用模式使用 `etcd://IP:Port;IP:Port;...`。 |
-| `store_metadata_server` | `string` | `""` | KV Cache Store metadata service 的地址。 |
-| `store_local_hostname` | `string` | `""` | KV Cache Store client 的本地主机名。 |
+| `kv_store_config` | JSON | 未设置 | 设置 `endpoint` 启用 Global KV Store。`backend` 默认为 `mooncake`，可选 `lmcache`。参见[存储配置](/zh/features/global_kvcache/#kv_store_config)。 |
 | `enable_control_h2d_block_num` | `bool` | `false` | 是否控制 H2D 拷贝的 block 数。 |
 
 ## SchedulerConfig
@@ -265,22 +258,30 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | 参数名称 | 类型 | 默认值 | 参数含义 |
 |:---------|:-----|:-------|:---------|
 | `max_requests_per_batch` | `int32` | `1` | 每个 batch 的最大 request 数。 |
-| `enable_cache_dit` | `bool` | `false` | 为 Python eager 的 MiniMax-H3 T2VA、4、8 或 16 张昇腾 A3 NPU 上的 MiniMax-H3 Ref2VA 及 Wan2.1 I2V 启用可选 Cache-DiT，需要常驻权重。 |
+| `enable_cache_dit` | `bool` | `false` | 为 Python eager 的 MiniMax-H3 T2VA、4、8 或 16 张昇腾 A3 NPU 上的 MiniMax-H3 Ref2VA 及 Wan2.1、Wan2.2 I2V 启用可选 Cache-DiT，需要常驻权重。 |
 | `cache_dit_config` | `string` | `""` | Cache-DiT 参数覆盖的 JSON 文件路径，请求中的显式字段优先。 |
 | `dit_sp_communication_overlap` | `bool` | `true` | 是否为 sequence parallel 启用通信与计算的 overlap。 |
 | `dit_debug_print` | `bool` | `false` | 是否打印 DiT 模型 debug 信息。 |
 | `dit_generation_image_area_max` | `int64` | `0` | 图像生成请求允许的最大图像面积（宽 * 高）；`0` 表示不限制。 |
 | `dit_h3_task_type` | `string` | `"fl2va"` | MiniMax-H3 任务类型：`fl2va` 或 `ref2va`。 |
-| `dit_online_quantization` | `string` | `"none"` | DiT 在线量化模式。`none` 关闭在线量化。`w8a8_dynamic` 加载原始浮点权重，对 DiT 主块中的注意力和 FFN 投影使用 W8A8，投影输出为 BF16。可用于昇腾 NPU 上的 Python MiniMax-H3 T2VA（`dit_h3_task_type=fl2va`，纯文本请求）和昇腾 A3 上的 Ref2VA（`dit_h3_task_type=ref2va`），需满足相应的并行配置要求。 |
+| `dit_video_max_jobs` | `int32` | `64` | 每个服务实例中执行和保留的视频任务总数上限。 |
+| `dit_video_inputs_mib` | `int32` | `1024` | 每个实例的排队上传数据和已准备输入张量预算（MiB）。 |
+| `dit_video_results_mib` | `int32` | `1024` | 每个实例保留 MP4 的内存预算（MiB）。 |
+| `dit_video_ttl_s` | `int32` | `3600` | 已结束视频任务的保留时间（秒）。 |
+| `dit_video_encoder_device` | `string` | `""` | 启用 MiniMax-H3 `/v1/videos`，可选 `cpu`、独立设备（如 `npu:4`）或与 DiT Worker 共卡的 `shared`，留空关闭。 |
+| `dit_video_encoder_parallel` | `string` | `auto` | 仅用于共卡编码。`auto` 选择与注意力头数和卡数兼容的最宽单组；`fold` 使用全部 TP × SP 卡。按 `text_encoder_tp_size` 分组时，`tp` 仅使用第一组，`replicate` 各组编码相同提示词，`dp` 将并发提示词分配给不同组。 |
+| `dit_video_encoder_offload` | `string` | `auto` | 共卡编码器权重卸载策略。`auto` 根据显存、任务、量化与分片选择，`always` 编码后移回 CPU，`never` 常驻设备。 |
+| `dit_video_conditioning_cache_mib` | `uint64` | `256` | 每个编码器的主机缓存预算（MiB）。共卡时主机缓存视觉预处理结果，每个 Worker 另有同等显存预算缓存提示词嵌入。设为 `0` 禁用复用。 |
+| `dit_online_quantization` | `string` | `"none"` | DiT 在线量化模式。`none` 关闭在线量化。`w8a8_dynamic` 加载原始浮点权重，对 DiT 主块中的注意力和 FFN 投影使用 W8A8，投影输出为 BF16。可用于昇腾 NPU 上的 Python Wan2.1 I2V 14B（FFN 下投影保留 BF16）、MiniMax-H3 T2VA（`dit_h3_task_type=fl2va`，纯文本请求）和昇腾 A3 上的 Ref2VA（`dit_h3_task_type=ref2va`），需满足相应的并行配置要求。 |
 | `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | 使用 TileLang 在 Python 组图路径启用 MiniMax-H3 RainFusion。T2VA（`fl2va` 不传首尾帧）沿用 Ascend A2 或 A3 上 FL2VA 的 4 卡或 8 卡并行配置。Ref2VA 支持 910B2 TP2/SP2/VAE4、TP2/SP4/VAE8、TP4/SP2/VAE8、TP8/SP1/VAE8 或 A3 TP2/SP8/VAE16。符合条件的 50 步请求在从 0 开始计数的 `[8, 36)` 步使用稀疏注意力。带首尾帧的 FL2VA 请求、其他步数或不支持的 token 布局使用稠密注意力。 |
 | `dit_minimax_h3_rainfusion_wide` | `bool` | `false` | 要求 `dit_minimax_h3_rainfusion_enabled=true` 且任务类型为 `fl2va`。将 T2VA 稀疏窗口扩展到 `[4, 46)`。两种窗口均为近似计算，扩窗可能进一步降低生成质量。 |
 | `dit_minimax_h3_vae_decoder_partition` | `bool` | `false` | 在 PyTorch Ref2VA 路径上将 MiniMax-H3 video VAE decoder block 划分到 TP2 对等节点。需要 A3、TP2/SP8/VAE16，且每个 TP2 对内使用相邻的 VAE rank。 |
-| `dit_enable_vae_tiling` | `bool` | `false` | 是否启用 VAE tiling，目前仅支持 `qwen-image-edit-plus`。 |
-| `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit-Plus VAE 用于计算维度的 image size。 |
-| `dit_sparse_attention_enabled` | `bool` | `false` | 是否为 WAN 启用 block-wise sparse attention / RainFusion。 |
+| `dit_enable_vae_tiling` | `bool` | `false` | 为 Qwen-Image-Edit 和 Edit Plus 启用 VAE 分块。 |
+| `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit 和 Edit Plus 的 VAE 编码每张参考图时使用的目标像素面积。 |
+| `dit_sparse_attention_enabled` | `bool` | `false` | 为 Wan2.1 I2V 启用 MindIE-SD RainFusion。Wan2.2 要求使用稠密注意力。 |
 | `dit_minimax_h3_video_vae_fp16` | `bool` | `false` | 在 NPU 上为 Python MiniMax-H3 视频 VAE 启用 FP16 autocast。要求 `dit_minimax_h3_vae_decoder_partition=false`。权重和音频 VAE 精度沿用 FP32。 |
-| `dit_sparse_attention_sparsity` | `double` | `0.5` | sparse attention 稀疏度，取值 `[0.0, 1.0)`；`0.0` 表示 dense attention，`0.5` 表示丢弃 50% 的 block。 |
-| `dit_sparse_attention_pool_size` | `int64` | `128` | block-wise mask 生成时 sparse attention 的 pooling 窗口大小。 |
+| `dit_sparse_attention_sparsity` | `double` | `0.5` | 目标稀疏率表示要丢弃的块占总块数的比例，取值范围为 `[0.0, 1.0)`。`0.0` 表示使用稠密注意力。MindIE-SD 的首帧保护可能使实际稀疏率低于目标值。 |
+| `dit_sparse_attention_pool_size` | `int64` | `128` | Wan2.1 RainFusion 要求每个分块包含 `128` 个 token。 |
 | `dit_sparse_attention_sparse_start_step` | `int64` | `0` | 开始使用 sparse attention 的 step 索引；此前的 step 使用 dense attention。 |
-| `dit_sparse_attention_version` | `string` | `"rain_fusion"` | sparse attention 版本：`rain_fusion`（frame-pairing + `aclnnRainFusionAttention`）或 `sparse_attention`（block-decompose + `aclnnBlockSparseAttention`）。 |
-| `dit_sparse_attention_mask_refresh_steps` | `int64` | `1` | 每 N 个 diffusion step 重新计算一次 block sparse mask；`1` 表示每步都算，值越大 mask 复用越久。 |
+| `dit_sparse_attention_version` | `string` | `"rain_fusion"` | Wan2.1 中，`rain_fusion` 对应 MindIE-SD 的 `rf_v2`，`sparse_attention` 对应 `rf_v3`。 |
+| `dit_sparse_attention_mask_refresh_steps` | `int64` | `1` | Wan2.1 RainFusion 每次调用都重新计算掩码，该参数必须设为 `1`。 |

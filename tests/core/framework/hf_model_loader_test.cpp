@@ -40,6 +40,7 @@ limitations under the License.
 #include "core/framework/speculative/draft_config.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
 #include "core/util/json_reader.h"
@@ -105,6 +106,49 @@ TEST_F(HFModelLoaderBackendTest, LoadsIndexedDiffusionModelWithoutRootConfig) {
   EXPECT_EQ(get_model_type(model_path_), "MiniMaxH3ModularPipeline");
   DiTModelLoader loader(model_path_.string());
   EXPECT_EQ(loader.get_model_type(), "MiniMaxH3ModularPipeline");
+}
+
+#if defined(USE_NPU)
+TEST_F(HFModelLoaderBackendTest, QwenImageEditLoadsTransformerDtype) {
+  std::ofstream(model_path_ / "model_index.json") << R"json({
+    "_class_name": "QwenImageEditPlusPipeline",
+    "transformer": ["diffusers", "QwenImageTransformer2DModel"]
+  })json";
+  const auto transformer = model_path_ / "transformer";
+  std::filesystem::create_directory(transformer);
+  std::ofstream(transformer / "model.safetensors");
+  std::ofstream(transformer / "config.json") << "{}";
+  EXPECT_EQ(DiTModelLoader(model_path_.string()).get_torch_dtype(), "bfloat16");
+
+  std::ofstream(transformer / "config.json") << R"({"dtype":"float16"})";
+  EXPECT_EQ(DiTModelLoader(model_path_.string()).get_torch_dtype(), "float16");
+}
+#endif
+
+TEST_F(HFModelLoaderBackendTest, QwenImageEditUsesProcessorTokenizer) {
+  std::ofstream(model_path_ / "model_index.json") << R"json({
+    "_class_name": "QwenImageEditPipeline",
+    "tokenizer": ["transformers", "Qwen2Tokenizer"],
+    "processor": ["transformers", "Qwen2VLProcessor"]
+  })json";
+  const auto tokenizer = model_path_ / "tokenizer";
+  const auto processor = model_path_ / "processor";
+  std::filesystem::create_directory(tokenizer);
+  std::filesystem::create_directory(processor);
+  std::ofstream(tokenizer / "tokenizer_config.json") << "{}";
+  std::ofstream(processor / "tokenizer_config.json") << "{}";
+  std::ofstream(processor / "tokenizer.json") << "{}";
+
+  DiTModelLoader loader(model_path_.string());
+  auto component = loader.take_component_loader("tokenizer");
+  EXPECT_EQ(component->tokenizer_args().vocab_file(),
+            (processor / "tokenizer.json").string());
+
+  std::ofstream(tokenizer / "tokenizer.json") << "{}";
+  DiTModelLoader with_tokenizer(model_path_.string());
+  component = with_tokenizer.take_component_loader("tokenizer");
+  EXPECT_EQ(component->tokenizer_args().vocab_file(),
+            (tokenizer / "tokenizer.json").string());
 }
 
 TEST_F(HFModelLoaderBackendTest, ReadsSpeculatorsCaptureLayerBoundaries) {
@@ -288,6 +332,16 @@ TEST_F(HFModelLoaderBackendTest, VlmBackendKeepsTextOnlyCheckpointTextOnly) {
 
 }  // namespace
 
+TEST(HFModelLoaderTest, DisplayNameDoesNotOverrideNestedModelType) {
+  JsonReader reader;
+  ASSERT_TRUE(reader.parse_text(R"json({
+    "model_name": "draft-checkpoint",
+    "transformer_layer_config": {"model_type": "qwen3"}
+  })json"));
+
+  EXPECT_EQ(get_model_type(reader, "/tmp/draft-checkpoint"), "qwen3");
+}
+
 TEST(HFModelLoaderTest, Qwen35DenseBackendAwareModelTypeSelection) {
   JsonReader reader;
   ASSERT_TRUE(reader.parse_text(R"json(
@@ -469,6 +523,93 @@ TEST(HFModelLoaderTest, Eagle3DraftVocabSizeWinsOverFullVocab) {
 #endif
 
 #if defined(USE_NPU)
+TEST_F(HFModelLoaderBackendTest, RejectsInvalidIndexerSchedules) {
+  const auto config_path = model_path_ / "config.json";
+  for (const std::vector<std::string>& types :
+       {std::vector<std::string>{"full"},
+        std::vector<std::string>{"full", "shared"},
+        std::vector<std::string>{"full", "invalid"}}) {
+    SCOPED_TRACE(nlohmann::json(types).dump());
+    std::ofstream(config_path) << nlohmann::json{
+        {"model_type", "glm5_next"},
+        {"text_config",
+         {{"num_hidden_layers", 2},
+          {"layer_types", {"linear_attention", "deepseek_sparse_attention"}},
+          {"linear_attn_config", {{"num_heads", 4}, {"head_dim", 128}}},
+          {"indexer_types", types}}}};
+    ModelArgs args;
+    EXPECT_FALSE(load_hf_model_args(model_path_, /*backend=*/"llm", &args));
+  }
+}
+
+TEST_F(HFModelLoaderBackendTest, ValidatesLayerAndIndexerCounts) {
+  const auto config_path = model_path_ / "config.json";
+  nlohmann::json config = {{"model_type", "glm_moe_dsa_mtp"},
+                           {"num_hidden_layers", 0},
+                           {"index_n_heads", 32}};
+  std::ofstream(config_path) << config;
+  ModelArgs empty;
+  EXPECT_FALSE(load_hf_model_args(model_path_, /*backend=*/"llm", &empty));
+
+  config["num_hidden_layers"] = 1;
+  config["index_n_heads"] = -1;
+  std::ofstream(config_path) << config;
+  ModelArgs invalid;
+  EXPECT_FALSE(load_hf_model_args(model_path_, /*backend=*/"llm", &invalid));
+
+  config["index_n_heads"] = 0;
+  std::ofstream(config_path) << config;
+  ModelArgs dense;
+  ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &dense));
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  const ModelCacheLayout layout(dense, options);
+  EXPECT_EQ(layout.layer(0).kv_source, 0);
+  EXPECT_TRUE(layout.indexer_layers().empty());
+}
+
+TEST_F(HFModelLoaderBackendTest, KeepsStepReuseSeparateFromLayerSharing) {
+  std::ofstream(model_path_ / "config.json") << R"json({
+    "model_type": "glm_moe_dsa_mtp",
+    "num_hidden_layers": 1,
+    "index_topk_pattern": "S",
+    "index_share_for_mtp_iteration": true
+  })json";
+  ModelArgs args;
+  ASSERT_TRUE(load_hf_model_args(model_path_, /*backend=*/"llm", &args));
+  EXPECT_EQ(args.index_topk_pattern(), "S");
+  EXPECT_TRUE(args.index_share_for_mtp_iteration());
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  options.cache_namespace = CacheNamespace::SPEC_DRAFT;
+  const ModelCacheLayout layout(args, options);
+  EXPECT_EQ(layout.indexer_layers(), (std::vector<int32_t>{0}));
+  EXPECT_EQ(layout.layer(0).topk_source, 0);
+}
+
+TEST(HFModelLoaderTest, AppendedMtpDoesNotInheritBackboneIndexerSharing) {
+  ModelArgs args;
+  args.model_type("glm_moe_dsa")
+      .n_layers(4)
+      .num_nextn_predict_layers(2)
+      .index_n_heads(1)
+      .index_head_dim(16)
+      .index_topk(8)
+      .index_topk_pattern("FSFS");
+  const auto adapt = build_draft_model_args_adapter(/*algorithm=*/"mtp",
+                                                    /*model_impl=*/"python");
+  JsonReader config;
+  ASSERT_TRUE(config.parse_text("{}"));
+  adapt(args, config);
+  ASSERT_EQ(args.n_layers(), 2);
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  options.cache_namespace = CacheNamespace::SPEC_DRAFT;
+  const ModelCacheLayout layout(args, options);
+  EXPECT_EQ(layout.indexer_layers(), (std::vector<int32_t>{0, 1}));
+  EXPECT_EQ(layout.layer(1).topk_source, 1);
+}
+
 TEST_F(HFModelLoaderBackendTest, ResolvesGlmPagedAttentionLabels) {
   std::ofstream(model_path_ / "config.json") << R"json({
     "model_type": "glm5_next",
@@ -806,6 +947,28 @@ TEST(HFModelLoaderTest, DeepseekV41ModelArgsFromConfig) {
 #endif
 }
 
+TEST(HFModelLoaderDeathTest, DeepseekV41RejectsInvalidHistorySources) {
+  const auto loader = ModelRegistry::get_model_args_loader("deepseek_v41");
+  ASSERT_NE(loader, nullptr);
+  const auto load = [&loader](const std::vector<int32_t>& kv,
+                              const std::vector<int32_t>& index) {
+    const nlohmann::json config{{"model_type", "deepseek_v41"},
+                                {"text_config",
+                                 {{"num_hidden_layers", 4},
+                                  {"compress_ratios", {0, 1, 2, 2, 1}},
+                                  {"kv_source_layer_ids", kv},
+                                  {"index_source_layer_ids", index}}}};
+    JsonReader reader;
+    ASSERT_TRUE(reader.parse_text(config.dump()));
+    ModelArgs args;
+    (void)loader(reader, &args);
+  };
+  EXPECT_DEATH(load({2}, {1, 2}), "no preceding KV source");
+  EXPECT_DEATH(load({2}, {3}), "must also be an index source");
+  EXPECT_DEATH(load({2}, {2, 4}), "Index source outside active layers");
+  EXPECT_DEATH(load({4}, {}), "KV source outside active layers");
+}
+
 TEST(HFModelLoaderDeathTest, DeepseekV41RejectsMismatchedSwaWindow) {
   auto loader = ModelRegistry::get_model_args_loader("deepseek_v41");
   ASSERT_NE(loader, nullptr);
@@ -881,101 +1044,6 @@ TEST_F(HFModelLoaderBackendTest, Qwen35MtpUsesFullAttentionPredictionLayers) {
 #endif
 
 #if defined(USE_CUDA)
-TEST(HFModelLoaderTest, Phi3Mini4KConfigPreservesLogicalDimensions) {
-  EXPECT_EQ(ModelRegistry::get_model_backend("phi3"), "llm");
-  ModelArgsLoader loader = ModelRegistry::get_model_args_loader("phi3");
-  ASSERT_NE(loader, nullptr);
-  JsonReader reader;
-  ASSERT_TRUE(reader.parse_text(R"json(
-    {
-      "model_type": "phi3",
-      "torch_dtype": "bfloat16",
-      "hidden_size": 3072,
-      "num_attention_heads": 32,
-      "num_key_value_heads": 32,
-      "num_hidden_layers": 32,
-      "intermediate_size": 8192,
-      "vocab_size": 32064,
-      "max_position_embeddings": 4096,
-      "rms_norm_eps": 0.00001,
-      "rope_theta": 10000.0,
-      "rope_scaling": null,
-      "sliding_window": 2047,
-      "bos_token_id": 1,
-      "eos_token_id": 32000,
-      "pad_token_id": 32000
-    }
-  )json"));
-
-  ModelArgs args;
-  ASSERT_TRUE(loader(reader, &args));
-  EXPECT_EQ(args.model_type(), "phi3");
-  EXPECT_EQ(args.dtype(), "bfloat16");
-  EXPECT_EQ(args.hidden_size(), 3072);
-  EXPECT_EQ(args.n_heads(), 32);
-  EXPECT_EQ(args.n_kv_heads(), std::optional<int64_t>(32));
-  EXPECT_EQ(args.n_layers(), 32);
-  EXPECT_EQ(args.intermediate_size(), 8192);
-  EXPECT_EQ(args.vocab_size(), 32064);
-  EXPECT_EQ(args.head_dim(), 96);
-  EXPECT_EQ(args.kv_cache_storage_head_dim(), 0);
-  EXPECT_EQ(get_kv_cache_storage_head_dim(args), 96);
-  EXPECT_EQ(args.max_position_embeddings(), 4096);
-  EXPECT_FLOAT_EQ(args.rms_norm_eps(), 1e-5f);
-  EXPECT_FLOAT_EQ(args.rope_theta(), 10000.0f);
-  EXPECT_EQ(args.sliding_window(), 2048);
-  EXPECT_EQ(args.bos_token_id(), 1);
-  EXPECT_EQ(args.eos_token_id(), 32000);
-  EXPECT_EQ(args.pad_token_id(), 32000);
-  EXPECT_EQ(args.stop_token_ids(),
-            std::unordered_set<int32_t>({32000, 32001, 32007}));
-}
-
-TEST(HFModelLoaderTest, Phi3DerivesAbsentKvHeadsAndDisablesNullWindow) {
-  ModelArgsLoader loader = ModelRegistry::get_model_args_loader("phi3");
-  ASSERT_NE(loader, nullptr);
-  JsonReader reader;
-  ASSERT_TRUE(reader.parse_text(R"json(
-    {
-      "model_type": "phi3",
-      "hidden_size": 512,
-      "num_attention_heads": 8,
-      "num_key_value_heads": null,
-      "sliding_window": null
-    }
-  )json"));
-
-  ModelArgs args;
-  ASSERT_TRUE(loader(reader, &args));
-  EXPECT_EQ(args.n_kv_heads(), std::optional<int64_t>(8));
-  EXPECT_EQ(args.head_dim(), 64);
-  EXPECT_EQ(get_kv_cache_storage_head_dim(args), 64);
-  EXPECT_EQ(args.sliding_window(), 0);
-}
-
-TEST(HFModelLoaderTest, Phi3RejectsInvalidDimensionsAndUnsupportedSemantics) {
-  ModelArgsLoader loader = ModelRegistry::get_model_args_loader("phi3");
-  ASSERT_NE(loader, nullptr);
-  for (const char* config : {
-           R"({"hidden_size":3073})",
-           R"({"num_attention_heads":0})",
-           R"({"num_key_value_heads":3})",
-           R"({"head_dim":128})",
-           R"({"hidden_act":"gelu"})",
-           R"({"attention_bias":true})",
-           R"({"tie_word_embeddings":true})",
-           R"({"rope_scaling":{"type":"longrope"}})",
-           R"({"rms_norm_eps":0})",
-           R"({"rope_theta":0})",
-       }) {
-    SCOPED_TRACE(config);
-    JsonReader reader;
-    ASSERT_TRUE(reader.parse_text(config));
-    ModelArgs args;
-    EXPECT_FALSE(loader(reader, &args));
-  }
-}
-
 TEST_F(HFModelLoaderBackendTest, MiMoMtpModelArgsFromExportedConfig) {
   // export_mtp.py sets num_hidden_layers = mtp_layer_count (1) in the exported
   // config, matching mtp_layers.0.* weight layout loaded by MiMoMtpModelImpl.
@@ -1006,47 +1074,6 @@ TEST_F(HFModelLoaderBackendTest, MiMoMtpModelArgsFromExportedConfig) {
   EXPECT_EQ(args.head_dim(), 128);
   EXPECT_EQ(args.stop_token_ids(),
             std::unordered_set<int32_t>({args.eos_token_id()}));
-}
-
-TEST(HFModelLoaderTest, Rwkv7ModelArgsFromConvertedConfig) {
-  auto loader = ModelRegistry::get_model_args_loader("rwkv7");
-  ASSERT_NE(loader, nullptr);
-
-  JsonReader reader;
-  ASSERT_TRUE(reader.parse_text(R"json(
-    {
-      "model_type": "rwkv7",
-      "torch_dtype": "float16",
-      "vocab_size": 65536,
-      "hidden_size": 768,
-      "num_hidden_layers": 12,
-      "head_size": 64,
-      "intermediate_size": 3072,
-      "num_attention_heads": 12,
-      "layer_norm_eps": 1e-5,
-      "max_position_embeddings": 4096,
-      "bos_token_id": 0,
-      "eos_token_id": 0
-    }
-  )json"));
-
-  ModelArgs args;
-  ASSERT_TRUE(loader(reader, &args));
-  EXPECT_EQ(args.model_type(), "rwkv7");
-  EXPECT_EQ(args.vocab_size(), 65536);
-  EXPECT_EQ(args.hidden_size(), 768);
-  EXPECT_EQ(args.n_layers(), 12);
-  EXPECT_EQ(args.head_dim(), 64);
-  EXPECT_EQ(args.intermediate_size(), 3072);
-  EXPECT_EQ(args.n_heads(), 12);
-  EXPECT_EQ(args.max_position_embeddings(), 4096);
-  EXPECT_FLOAT_EQ(args.layer_norm_eps(), 1e-5f);
-  EXPECT_EQ(args.linear_conv_kernel_dim(), 2);
-  EXPECT_EQ(args.full_attention_interval(), 13);
-  EXPECT_TRUE(has_linear_attention_layers(args));
-  ASSERT_EQ(args.layer_types().size(), 12U);
-  EXPECT_EQ(args.layer_types().front(), "rwkv7");
-  EXPECT_EQ(args.stop_token_ids(), std::unordered_set<int32_t>({0}));
 }
 #endif  // USE_CUDA
 

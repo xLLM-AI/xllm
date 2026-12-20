@@ -18,10 +18,13 @@ limitations under the License.
 #include <torch/types.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "core/kv_cache/layout/kv_cache_estimation.h"
+#include "core/kv_cache/layout/vmm_kv_layout.h"
 
 namespace xllm {
 
@@ -30,6 +33,11 @@ class WorkerClient;
 namespace runtime {
 class Options;
 }
+
+struct KVCachePlan {
+  KVCacheCapacity capacity;
+  std::optional<VmmKVLayout> vmm_layout;
+};
 
 // Plans one engine's cache against its workers' memory. Model capacity rules
 // stay in KVCacheEstimator; this runtime boundary supplies memory observations
@@ -44,13 +52,20 @@ class KVCapacityPlanner final {
       const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
       int64_t reserved_memory_bytes = 0);
 
-  // A speculative pair defers VMM preparation until both state budgets and
-  // tensor layouts are known.
-  KVCacheCapacity plan(bool initialize_virtual_memory = true) const;
+  // The draft contributes its estimate to the target's pool.
+  KVCacheCapacity estimate() const;
+  KVCachePlan plan(const KVCacheCapacity* draft = nullptr) const;
+
+  // The pool reserves resident state bytes and returns the available page
+  // count.
+  static std::optional<VmmKVLayout> prepare_virtual_memory(
+      const runtime::Options& options,
+      KVCacheCapacity& target,
+      const KVCacheCapacity* draft,
+      const std::function<size_t(int64_t)>& prepare_pool);
 
  private:
   KVCacheEstimateContext observe_memory() const;
-  void prepare_virtual_memory(KVCacheCapacity& capacity) const;
 
   const ModelArgs& model_args_;
   const runtime::Options& options_;

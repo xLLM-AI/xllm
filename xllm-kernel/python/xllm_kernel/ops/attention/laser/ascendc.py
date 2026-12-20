@@ -3,18 +3,12 @@
 
 import torch
 
+from xllm_kernel import _ascendc_opp  # noqa: F401
 from xllm_kernel.ops.attention.laser import OPERATION
 from xllm_kernel.platform import PlatformEnum
 from xllm_kernel.registry import register_kernel
 
-# The embedded worker already owns the native launcher and its OPP.
-# Standalone Python loads the binding shipped with the kernel wheel.
-_laser = getattr(torch.ops.xllm_ops, "laser_attention", None)
-if _laser is None:
-    from xllm_kernel import _ascendc_opp  # noqa: F401
-
-    torch.ops.xllm_kernel.prepare_laser_attention()
-    _laser = torch.ops.xllm_kernel.laser_attention
+torch.ops.xllm_kernel.prepare_laser_attention()
 
 register_kernel(
     name=OPERATION.implementations[0],
@@ -24,4 +18,4 @@ register_kernel(
     solution="ascendc",
     binding="aclnn",
     contract=OPERATION.contract,
-)(_laser.default)
+)(torch.ops.xllm_kernel.laser_attention.default)

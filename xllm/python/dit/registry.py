@@ -13,20 +13,21 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from importlib import import_module
+from typing import Any
 
-if TYPE_CHECKING:
-    from xllm.python.dit.pipelines.minimax_h3 import MiniMaxH3Pipeline
-    from xllm.python.dit.pipelines.wan_i2v import WanI2VPipeline
+# Keyed the way resolve_dit_model_type reports a model: by the checkpoint
+# _class_name when the C++ registry knows it, by the model id otherwise.
+_PIPELINES: dict[str, tuple[str, str]] = {
+    "MiniMaxH3ModularPipeline": ("xllm.python.dit.pipelines.minimax_h3", "MiniMaxH3Pipeline"),
+    "QwenImageEditPipeline": ("xllm.python.dit.pipelines.qwen_image_edit", "QwenImageEditPipeline"),
+    "QwenImageEditPlusPipeline": ("xllm.python.dit.pipelines.qwen_image_edit", "QwenImageEditPlusPipeline"),
+    "WanImageToVideoPipeline": ("xllm.python.dit.pipelines.wan_i2v", "WanI2VPipeline"),
+}
 
 
-def get_pipeline_class(model_type: str) -> type[MiniMaxH3Pipeline] | type[WanI2VPipeline]:
-    if model_type == "MiniMaxH3ModularPipeline":
-        from xllm.python.dit.pipelines.minimax_h3 import MiniMaxH3Pipeline
-
-        return MiniMaxH3Pipeline
-    if model_type == "WanImageToVideoPipeline":
-        from xllm.python.dit.pipelines.wan_i2v import WanI2VPipeline
-
-        return WanI2VPipeline
-    raise ValueError(f"Unsupported Python DiT pipeline: {model_type}")
+def get_pipeline_class(model_type: str) -> type[Any]:
+    if model_type not in _PIPELINES:
+        raise ValueError(f"Unsupported Python DiT pipeline: {model_type}")
+    module_name, class_name = _PIPELINES[model_type]
+    return getattr(import_module(module_name), class_name)

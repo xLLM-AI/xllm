@@ -21,7 +21,6 @@ limitations under the License.
 #include <cstddef>
 #include <utility>
 
-#include "core/framework/config/kv_cache_config.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "worker.pb.h"
 
@@ -45,18 +44,10 @@ CacheLayoutOptions storage_layout_options(const KVCacheCapacity& capacity,
   options.linear_ssm_checkpoint_stride =
       std::max<int64_t>(capacity.linear_ssm_checkpoint_stride(), 1);
   options.kpool_tail_len = capacity.kpool_tail_len();
-  options.enable_prefix_cache =
-      KVCacheConfig::get_instance().enable_prefix_cache();
+  if (capacity.model_layout()) {
+    options.use_npu_nz_layout = capacity.model_layout()->use_npu_nz_layout();
+  }
   return options;
-}
-
-std::vector<int64_t> bind_shape(int64_t count,
-                                const std::vector<int64_t>& unit_shape) {
-  std::vector<int64_t> shape;
-  shape.reserve(unit_shape.size() + 1);
-  shape.emplace_back(count);
-  shape.insert(shape.end(), unit_shape.begin(), unit_shape.end());
-  return shape;
 }
 
 std::vector<int64_t> repeated_field_to_vector(
@@ -100,31 +91,44 @@ KVCacheShape::KVCacheShape(const KVCacheCapacity& capacity,
     return;
   }
   kpool_layout_ = layout.storage_kpool_layout();
-  key_cache_shape_ = bind_shape(capacity.n_blocks(), layout.key_block_shape());
-  if (layout.value_block_shape()) {
-    value_cache_shape_ =
-        bind_shape(capacity.n_blocks(), *layout.value_block_shape());
-  }
-  const int64_t index_blocks =
-      capacity.n_blocks() * layout.index_block_multiplier();
-  if (layout.index_block_shape()) {
-    index_cache_shape_ = bind_shape(index_blocks, *layout.index_block_shape());
-  }
-  if (layout.index_scale_block_shape()) {
-    index_cache_scale_shape_ =
-        bind_shape(index_blocks, *layout.index_scale_block_shape());
-  }
-  if (layout.kpool_tail_state_shape()) {
-    CHECK_GT(capacity.num_linear_state_blocks(), 0);
-    kpool_tail_shape_ = bind_shape(capacity.num_linear_state_blocks(),
-                                   *layout.kpool_tail_state_shape());
-  }
-  if (layout.conv_state_shape()) {
-    conv_cache_shape_ = bind_shape(capacity.num_linear_state_blocks(),
-                                   *layout.conv_state_shape());
-    ssm_cache_shape_ = bind_shape(capacity.num_linear_state_blocks() *
-                                      layout.linear_ssm_checkpoint_stride(),
-                                  *layout.ssm_state_shape());
+  using Role = KVCacheTensorRole;
+  for (const auto& row : layout.allocation_rows()) {
+    const int64_t units = row.pool() == BlockType::LINEAR
+                              ? capacity.num_linear_state_blocks()
+                              : capacity.n_blocks();
+    switch (row.role()) {
+      case Role::KEY:
+        key_cache_shape_ = row.bind(units);
+        for (const auto& view : row.views()) {
+          if (view.role == Role::VALUE) {
+            value_cache_shape_ = key_cache_shape_;
+            value_cache_shape_->back() = view.width;
+          }
+        }
+        break;
+      case Role::VALUE:
+        value_cache_shape_ = row.bind(units);
+        break;
+      case Role::INDEX:
+        index_cache_shape_ = row.bind(units);
+        break;
+      case Role::INDEX_SCALE:
+        index_cache_scale_shape_ = row.bind(units);
+        break;
+      case Role::KPOOL_TAIL:
+        CHECK_GT(units, 0);
+        kpool_tail_shape_ = row.bind(units);
+        break;
+      case Role::CONV:
+        conv_cache_shape_ = row.bind(units);
+        break;
+      case Role::SSM:
+        ssm_cache_shape_ = row.bind(units);
+        break;
+      default:
+        // Separate K/V scales are implicit in the existing shape protocol.
+        break;
+    }
   }
 }
 
@@ -348,7 +352,8 @@ KVCacheShape build_speculative_draft_kv_cache_shape(
     const ModelArgs& draft_model_args,
     int64_t block_size,
     int64_t draft_world_size,
-    const std::string& kv_cache_dtype) {
+    const std::string& kv_cache_dtype,
+    bool use_npu_nz_layout) {
   CHECK(!target_kv_cache_shape.key_cache_shape().empty())
       << "target KV cache shape must contain key cache shape";
   if (target_kv_cache_shape.has_grouped_cache_layout()) {
@@ -368,6 +373,8 @@ KVCacheShape build_speculative_draft_kv_cache_shape(
   }
   CacheLayoutOptions options = storage_layout_options(
       draft_capacity, draft_model_args, draft_world_size);
+  options.cache_namespace = CacheNamespace::SPEC_DRAFT;
+  options.use_npu_nz_layout = use_npu_nz_layout;
   options.kv_cache_dtype = kv_cache_dtype;
   options.mla_packed_c8.reset();
   const ModelCacheLayout layout =

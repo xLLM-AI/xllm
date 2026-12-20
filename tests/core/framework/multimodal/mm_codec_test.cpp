@@ -51,6 +51,31 @@ std::string make_wav(int32_t sample_rate, int32_t num_samples) {
 
 }  // namespace
 
+TEST(FFmpegVideoDecoderTest, SharedBudgetStopsBeforeRetainingExcessFrames) {
+  auto frames = torch::zeros({4, 3, 64, 64}, torch::kUInt8);
+  std::string video;
+  ASSERT_TRUE(FFmpegVideoEncoder().encode(frames, /*fps=*/24, "avi", video));
+  size_t remaining = frames.nbytes() + frames[0].nbytes();
+  size_t charges = 0;
+  auto reserve = [&](size_t bytes) {
+    ++charges;
+    if (bytes > remaining) {
+      return false;
+    }
+    remaining -= bytes;
+    return true;
+  };
+  VideoMetadata metadata;
+  torch::Tensor first, second;
+  FFmpegVideoDecoder decoder;
+  ASSERT_TRUE(decoder.decode(video, first, metadata, reserve));
+  EXPECT_EQ(first.nbytes(), frames.nbytes());
+  EXPECT_FALSE(decoder.decode(video, second, metadata, reserve));
+  EXPECT_FALSE(second.defined());
+  EXPECT_EQ(remaining, 0);
+  EXPECT_EQ(charges, 6);
+}
+
 TEST(FFmpegAudioDecoderTest, DurationBudgetBoundsDecoding) {
   const std::string wav = make_wav(/*sample_rate=*/8000, /*num_samples=*/8000);
   // The near-end limit also covers resampler output rejected during flush.

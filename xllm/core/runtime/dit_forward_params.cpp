@@ -71,6 +71,11 @@ bool DiTForwardInput::to_proto(proto::DiTForwardInput* proto_input) const {
 
   proto::DiTForwardInput encoded_input;
   encoded_input.set_batch_size(model_params.batch_size);
+  encoded_input.mutable_conditioning_request_ids()->Add(
+      model_params.conditioning_request_ids.begin(),
+      model_params.conditioning_request_ids.end());
+  encoded_input.set_stage(
+      static_cast<proto::DiTForwardInput::Stage>(model_params.stage));
   encoded_input.mutable_prompts()->Add(model_params.prompts.begin(),
                                        model_params.prompts.end());
   encoded_input.mutable_prompts_2()->Add(model_params.prompts_2.begin(),
@@ -98,9 +103,6 @@ bool DiTForwardInput::to_proto(proto::DiTForwardInput* proto_input) const {
       return false;
     }
   }
-  if (!model_params.audio_prompt_text.empty()) {
-    encoded_input.set_audio_prompt_text(model_params.audio_prompt_text);
-  }
   if (!model_params.generation_params.to_proto(
           encoded_input.mutable_generation_params())) {
     LOG(ERROR) << "Failed to serialize generation params";
@@ -111,8 +113,16 @@ bool DiTForwardInput::to_proto(proto::DiTForwardInput* proto_input) const {
 }
 
 bool DiTForwardInput::from_proto(const proto::DiTForwardInput& proto_input) {
+  if (!proto::DiTForwardInput::Stage_IsValid(proto_input.stage())) {
+    return false;
+  }
   DiTForwardInput decoded_input;
   decoded_input.model_params.batch_size = proto_input.batch_size();
+  decoded_input.model_params.conditioning_request_ids.assign(
+      proto_input.conditioning_request_ids().begin(),
+      proto_input.conditioning_request_ids().end());
+  decoded_input.model_params.stage =
+      static_cast<DiTModelParams::Stage>(proto_input.stage());
   decoded_input.model_params.prompts.assign(proto_input.prompts().begin(),
                                             proto_input.prompts().end());
   decoded_input.model_params.prompts_2.assign(proto_input.prompts_2().begin(),
@@ -158,10 +168,6 @@ bool DiTForwardInput::from_proto(const proto::DiTForwardInput& proto_input) {
           proto_input.generation_params())) {
     LOG(ERROR) << "Failed to deserialize generation params";
     return false;
-  }
-  if (proto_input.has_audio_prompt_text()) {
-    decoded_input.model_params.audio_prompt_text =
-        proto_input.audio_prompt_text();
   }
   *this = std::move(decoded_input);
   return true;

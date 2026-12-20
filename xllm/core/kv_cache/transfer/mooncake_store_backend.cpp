@@ -33,7 +33,7 @@ MooncakeStoreBackend::~MooncakeStoreBackend() { unregister_ranges(); }
 bool MooncakeStoreBackend::init(const KVStoreConnectionConfig& config,
                                 const std::vector<StoreBufferRange>& ranges) {
   const std::optional<std::vector<StoreBufferRange>> unique =
-      unique_ranges(ranges);
+      unique_host_ranges(ranges);
   if (!unique.has_value()) {
     LOG(ERROR) << "Invalid Mooncake Host tensor registration ranges.";
     return false;
@@ -89,21 +89,18 @@ bool MooncakeStoreBackend::init(const KVStoreConnectionConfig& config,
 }
 
 std::vector<uint8_t> MooncakeStoreBackend::batch_put(
-    const std::vector<std::string>& keys,
-    const std::vector<StoreBuffer>& buffers) {
-  std::vector<uint8_t> statuses(keys.size(), /*value=*/0);
-  if (client_ptr_ == nullptr || keys.size() != buffers.size()) {
-    LOG(ERROR) << "Invalid Mooncake multi-buffer Put request.";
-    return statuses;
-  }
-
+    std::span<StoreTransfer> writes) {
+  std::vector<uint8_t> statuses(writes.size(), 0);
+  std::vector<std::string> keys;
   std::vector<std::vector<void*>> all_buffers;
   std::vector<std::vector<size_t>> all_sizes;
-  all_buffers.reserve(buffers.size());
-  all_sizes.reserve(buffers.size());
-  for (const StoreBuffer& buffer : buffers) {
-    all_buffers.emplace_back(buffer.addresses);
-    all_sizes.emplace_back(buffer.sizes);
+  keys.reserve(writes.size());
+  all_buffers.reserve(writes.size());
+  all_sizes.reserve(writes.size());
+  for (auto& write : writes) {
+    keys.emplace_back(write.key);
+    all_buffers.emplace_back(std::move(write.buffer.addresses));
+    all_sizes.emplace_back(std::move(write.buffer.sizes));
   }
 
   try {
@@ -149,25 +146,35 @@ StoreKeyHits MooncakeStoreBackend::exists(
   return hits;
 }
 
-StoreKeyHits MooncakeStoreBackend::batch_get(
-    const std::vector<std::string>& keys,
-    std::vector<StoreBuffer> buffers) {
-  if (!client_ptr_ || keys.size() != buffers.size()) {
-    return folly::makeUnexpected(
-        std::string("Invalid Mooncake multi-buffer Get request"));
-  }
+StoreKeyHits MooncakeStoreBackend::batch_get(std::span<StoreTransfer> reads) {
   constexpr size_t kMaxResult = std::numeric_limits<int32_t>::max();
+  std::vector<uint8_t> statuses(reads.size(), 1);
+  std::vector<size_t> full_indices;
+  std::vector<std::string> keys;
   std::vector<std::vector<void*>> addresses;
   std::vector<std::vector<size_t>> sizes;
   std::vector<size_t> expected;
-  addresses.reserve(keys.size());
-  sizes.reserve(keys.size());
-  expected.reserve(keys.size());
-  for (auto& buffer : buffers) {
-    if (buffer.addresses.size() != buffer.sizes.size()) {
-      return folly::makeUnexpected(
-          std::string("Mooncake Get buffer and size counts differ"));
+  keys.reserve(reads.size());
+  addresses.reserve(reads.size());
+  sizes.reserve(reads.size());
+  expected.reserve(reads.size());
+  full_indices.reserve(reads.size());
+  for (size_t i = 0; i < reads.size(); ++i) {
+    auto& read = reads[i];
+    auto& buffer = read.buffer;
+    if (read.local_read_indices.empty()) {
+      continue;
     }
+    if (read.local_read_indices.size() != buffer.addresses.size()) {
+      auto hit = get_components(read.key, buffer, read.local_read_indices);
+      if (!hit.hasValue()) {
+        return folly::makeUnexpected(std::move(hit).error());
+      }
+      statuses[i] = *hit;
+      continue;
+    }
+    full_indices.push_back(i);
+    keys.emplace_back(read.key);
     size_t bytes = 0;
     for (const size_t size : buffer.sizes) {
       if (size > kMaxResult - bytes) {
@@ -180,6 +187,9 @@ StoreKeyHits MooncakeStoreBackend::batch_get(
     addresses.emplace_back(std::move(buffer.addresses));
     sizes.emplace_back(std::move(buffer.sizes));
   }
+  if (keys.empty()) {
+    return statuses;
+  }
   std::vector<int> results;
   try {
     results = client_ptr_->batch_get_into_multi_buffers(
@@ -188,52 +198,15 @@ StoreKeyHits MooncakeStoreBackend::batch_get(
     return folly::makeUnexpected(std::string(error.what()));
   }
   auto hits = get_statuses(expected, results);
-  if (hits.hasValue()) {
-    VLOG(1) << "[Mooncake][BatchGet] keys=" << keys.size()
-            << ", hits=" << std::count(hits->begin(), hits->end(), uint8_t{1});
+  if (!hits.hasValue()) {
+    return hits;
   }
-  return hits;
-}
-
-std::optional<std::vector<StoreBufferRange>>
-MooncakeStoreBackend::unique_ranges(
-    const std::vector<StoreBufferRange>& ranges) {
-  std::vector<StoreBufferRange> unique;
-  unique.reserve(ranges.size());
-  for (const StoreBufferRange& range : ranges) {
-    const uintptr_t address = reinterpret_cast<uintptr_t>(range.address);
-    if (range.address == nullptr || range.bytes == 0 ||
-        range.bytes > std::numeric_limits<uintptr_t>::max() - address) {
-      return std::nullopt;
-    }
-    const auto same_address = std::find_if(
-        unique.begin(), unique.end(), [address](const StoreBufferRange& item) {
-          return reinterpret_cast<uintptr_t>(item.address) == address;
-        });
-    if (same_address == unique.end()) {
-      unique.emplace_back(range);
-    } else if (same_address->bytes != range.bytes) {
-      return std::nullopt;
-    }
+  for (size_t i = 0; i < hits->size(); ++i) {
+    statuses[full_indices[i]] = (*hits)[i];
   }
-
-  std::vector<StoreBufferRange> ordered = unique;
-  std::sort(ordered.begin(),
-            ordered.end(),
-            [](const StoreBufferRange& lhs, const StoreBufferRange& rhs) {
-              return reinterpret_cast<uintptr_t>(lhs.address) <
-                     reinterpret_cast<uintptr_t>(rhs.address);
-            });
-  for (size_t range_index = 1; range_index < ordered.size(); ++range_index) {
-    const StoreBufferRange& previous = ordered[range_index - 1];
-    const uintptr_t previous_end =
-        reinterpret_cast<uintptr_t>(previous.address) + previous.bytes;
-    if (reinterpret_cast<uintptr_t>(ordered[range_index].address) <
-        previous_end) {
-      return std::nullopt;
-    }
-  }
-  return unique;
+  VLOG(1) << "[Mooncake][BatchGet] keys=" << keys.size()
+          << ", hits=" << std::count(hits->begin(), hits->end(), uint8_t{1});
+  return statuses;
 }
 
 namespace {
@@ -280,7 +253,7 @@ bool MooncakeStoreBackend::put_succeeded(int result) {
 folly::Expected<bool, std::string> MooncakeStoreBackend::get_components(
     const std::string& key,
     const StoreBuffer& buffer,
-    const std::vector<size_t>& indices) {
+    std::span<const size_t> indices) {
   std::vector<void*> destinations;
   std::vector<std::vector<std::string>> keys;
   std::vector<std::vector<std::vector<size_t>>> destination_offsets;

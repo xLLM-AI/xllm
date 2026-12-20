@@ -19,6 +19,8 @@ limitations under the License.
 
 namespace xllm {
 
+inline constexpr uint32_t kDefaultMaxInflightLookups = 128;
+
 inline constexpr char kInferContentLength[] = "Infer-Content-Length";
 inline constexpr char kContentLength[] = "Content-Length";
 

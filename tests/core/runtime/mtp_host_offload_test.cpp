@@ -340,7 +340,8 @@ TEST(SpeculativeDraftKVCacheShapeTest, ReusesGroupedTargetPoolCounts) {
                                              draft_model_args,
                                              kBlockSize,
                                              /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"auto");
+                                             /*kv_cache_dtype=*/"auto",
+                                             /*use_npu_nz_layout=*/false);
 
   EXPECT_TRUE(draft_shape.has_grouped_cache_layout());
   EXPECT_EQ(draft_shape.key_cache_shape(), (std::vector<int64_t>{2, 3, 5}));
@@ -704,7 +705,8 @@ TEST(SpeculativeDraftKVCacheShapeTest,
                                              draft_args,
                                              kMtpTestBlockSize,
                                              /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"int8");
+                                             /*kv_cache_dtype=*/"int8",
+                                             /*use_npu_nz_layout=*/false);
   ASSERT_TRUE(draft_shape.has_key_cache_shape());
   EXPECT_EQ(draft_shape.key_cache_shape(), target_shape.key_cache_shape());
   ASSERT_TRUE(draft_shape.has_value_cache_shape());
@@ -734,7 +736,8 @@ TEST(SpeculativeDraftKVCacheShapeTest, KeepsBf16LayoutWhenKvCacheDtypeIsAuto) {
                                              draft_args,
                                              kMtpTestBlockSize,
                                              /*draft_world_size=*/1,
-                                             /*kv_cache_dtype=*/"auto");
+                                             /*kv_cache_dtype=*/"auto",
+                                             /*use_npu_nz_layout=*/false);
   ASSERT_TRUE(draft_shape.has_key_cache_shape());
   EXPECT_EQ(draft_shape.key_cache_shape(), target_shape.key_cache_shape());
   EXPECT_EQ(draft_shape.key_cache_shape().back(), kMtpTestKvLoraRank);
