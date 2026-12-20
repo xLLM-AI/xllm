@@ -18,6 +18,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <optional>
 
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/runtime/options.h"
@@ -39,94 +40,122 @@ class KVCacheAllocationCodecTest : public ::testing::Test {
     const ModelCacheLayout layout(args_, options_);
     const KVCacheShape shape(capacity_, layout);
     proto::AllocateKVCacheRequest request;
-    const Status status = encode_kv_cache_request(
-        shape, &layout, kKVCacheAllocationVersion, &request);
+    const Status status = codec_.encode(shape, &layout, &request);
     ASSERT_TRUE(status.ok()) << status.message();
     ASSERT_TRUE(request_.ParseFromString(request.SerializeAsString()));
   }
 
-  Status decode() {
-    return decode_kv_cache_request(
-        request_,
-        [this](const KVCacheShape& shape) {
-          ++resolutions_;
-          runtime::Options worker;
-          worker.block_size(static_cast<int32_t>(options_.block_size))
-              .kv_cache_dtype(options_.kv_cache_dtype);
-          ParallelArgs parallel(
-              /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
-          parallel.layerwise_split_size(options_.layerwise_split_size);
-          return try_create_worker_cache_layout(
-              args_, worker, parallel, shape, options_.dtype);
-        },
-        &decoded_);
+  std::optional<ModelCacheLayout> worker_layout() const {
+    runtime::Options worker;
+    worker.block_size(static_cast<int32_t>(options_.block_size))
+        .kv_cache_dtype(options_.kv_cache_dtype);
+    ParallelArgs parallel(
+        /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
+    parallel.layerwise_split_size(options_.layerwise_split_size)
+        .kv_split_size(options_.kv_split_size);
+    return try_create_worker_cache_layout(
+        args_, worker, parallel, decoded_, options_.dtype);
   }
 
+  KVCacheAllocationCodec codec_;
   ModelArgs args_;
   CacheLayoutOptions options_;
   KVCacheCapacity capacity_;
   proto::AllocateKVCacheRequest request_;
   KVCacheShape decoded_;
-  int32_t resolutions_ = 0;
 };
 
-TEST_F(KVCacheAllocationCodecTest, ReadsLegacyShapeWithoutResolvingLayout) {
+TEST_F(KVCacheAllocationCodecTest, ReadsLegacyShape) {
   const ModelCacheLayout layout(args_, options_);
   const KVCacheShape shape(capacity_, layout);
   proto::AllocateKVCacheRequest legacy;
   shape.to_proto(legacy.mutable_kv_cache_shape());
   ASSERT_TRUE(request_.ParseFromString(legacy.SerializeAsString()));
-  ASSERT_TRUE(decode().ok());
+  ASSERT_TRUE(codec_.decode(request_, &decoded_).ok());
   EXPECT_EQ(decoded_.key_cache_shape(), shape.key_cache_shape());
-  EXPECT_EQ(resolutions_, 0);
 }
 
-TEST_F(KVCacheAllocationCodecTest,
-       RejectsMissingAndUnknownVersionsBeforeResolution) {
+TEST_F(KVCacheAllocationCodecTest, RejectsMissingAndUnknownVersions) {
   ASSERT_NO_FATAL_FAILURE(encode());
   auto* allocation = request_.mutable_allocation();
   allocation->clear_version();
-  EXPECT_FALSE(decode().ok());
+  EXPECT_FALSE(codec_.decode(request_, &decoded_).ok());
   for (const uint32_t version : {0u, 2u}) {
     allocation->set_version(version);
-    EXPECT_FALSE(decode().ok());
+    EXPECT_FALSE(codec_.decode(request_, &decoded_).ok());
   }
-  EXPECT_EQ(resolutions_, 0);
   EXPECT_FALSE(decoded_.has_key_cache_shape());
 }
 
 TEST_F(KVCacheAllocationCodecTest, DistinguishesZeroFromMissingRankAndPool) {
   ASSERT_NO_FATAL_FAILURE(encode());
-  ASSERT_TRUE(decode().ok());
+  ASSERT_TRUE(codec_.decode(request_, &decoded_).ok());
+  const auto layout = worker_layout();
+  ASSERT_TRUE(layout);
   auto* allocation = request_.mutable_allocation();
   ASSERT_EQ(allocation->layers_size(), 2);
   ASSERT_EQ(allocation->storage_size(), 2);
   EXPECT_EQ(allocation->layers(0).owner_rank(), 0);
   allocation->mutable_layers(0)->clear_owner_rank();
-  EXPECT_FALSE(decode().ok());
+  EXPECT_FALSE(codec_.validate(*allocation, *layout).ok());
   allocation->mutable_layers(0)->set_owner_rank(0);
-  ASSERT_TRUE(decode().ok());
+  ASSERT_TRUE(codec_.validate(*allocation, *layout).ok());
   allocation->mutable_storage(0)->clear_pool();
-  EXPECT_FALSE(decode().ok());
+  EXPECT_FALSE(codec_.validate(*allocation, *layout).ok());
   allocation->mutable_storage(0)->set_pool(proto::KV);
   allocation->mutable_storage(0)->clear_owner_layers();
-  EXPECT_FALSE(decode().ok());
+  EXPECT_FALSE(codec_.validate(*allocation, *layout).ok());
 }
 
 TEST_F(KVCacheAllocationCodecTest,
        RejectsSameShapeWithDifferentDtypeOrPacking) {
   ASSERT_NO_FATAL_FAILURE(encode());
+  ASSERT_TRUE(codec_.decode(request_, &decoded_).ok());
   options_.dtype = torch::kFloat16;
-  EXPECT_FALSE(decode().ok());
-  EXPECT_FALSE(decoded_.has_key_cache_shape());
+  const auto incompatible = worker_layout();
+  ASSERT_TRUE(incompatible);
+  EXPECT_TRUE(decoded_.matches_layout(*incompatible));
+  EXPECT_FALSE(codec_.validate(request_.allocation(), *incompatible).ok());
   options_.dtype = torch::kBFloat16;
-  ASSERT_TRUE(decode().ok());
+  const auto layout = worker_layout();
+  ASSERT_TRUE(layout);
+  ASSERT_TRUE(codec_.validate(request_.allocation(), *layout).ok());
   auto* row = request_.mutable_allocation()->mutable_storage(0);
   row->set_packing(proto::KVCacheAllocation::Storage::NZ);
-  EXPECT_FALSE(decode().ok());
-  row->set_packing(proto::KVCacheAllocation::Storage::PLAIN);
-  request_.mutable_kv_cache_shape()->set_key_cache_shape(1, 99);
-  EXPECT_FALSE(decode().ok());
+  EXPECT_FALSE(codec_.validate(request_.allocation(), *layout).ok());
+}
+
+TEST_F(KVCacheAllocationCodecTest,
+       RejectsInconsistentIndexRowsWithSharedSlabs) {
+  args_.index_n_heads(1).index_head_dim(8);
+  options_.kv_split_size = 2;
+  capacity_.shared_slab_count(7).shared_draft_layers(2);
+  ASSERT_NO_FATAL_FAILURE(encode());
+  auto* shape = request_.mutable_kv_cache_shape();
+  shape->set_shared_fabric_host_storage(true);
+  ASSERT_TRUE(codec_.decode(request_, &decoded_).ok());
+  const auto layout = worker_layout();
+  ASSERT_TRUE(layout);
+  ASSERT_TRUE(decoded_.matches_layout(*layout));
+  ASSERT_TRUE(codec_.validate(request_.allocation(), *layout).ok());
+  ASSERT_GT(shape->index_cache_shape_size(), 0);
+  shape->set_index_cache_shape(0, shape->index_cache_shape(0) + 1);
+  ASSERT_TRUE(codec_.decode(request_, &decoded_).ok());
+  EXPECT_FALSE(decoded_.matches_layout(*layout));
+  proto::AllocateKVCacheRequest encoded;
+  EXPECT_FALSE(codec_.encode(decoded_, &*layout, &encoded).ok());
+  EXPECT_FALSE(encoded.has_kv_cache_shape());
+}
+
+TEST_F(KVCacheAllocationCodecTest,
+       ChecksUnknownShapeFieldsOnlyForVersionedRequests) {
+  ASSERT_NO_FATAL_FAILURE(encode());
+  auto* shape = request_.mutable_kv_cache_shape();
+  shape->GetReflection()->MutableUnknownFields(shape)->AddVarint(
+      /*number=*/1000, /*value=*/1);
+  EXPECT_FALSE(codec_.decode(request_, &decoded_).ok());
+  request_.clear_allocation();
+  EXPECT_TRUE(codec_.decode(request_, &decoded_).ok());
 }
 
 TEST_F(KVCacheAllocationCodecTest, ChecksGroupedHistoryOwnersAndSources) {
@@ -141,14 +170,21 @@ TEST_F(KVCacheAllocationCodecTest, ChecksGroupedHistoryOwnersAndSources) {
   options_.layerwise_split_size = 1;
   capacity_.swa_count(8).c1_count(4).c2_count(2);
   ASSERT_NO_FATAL_FAILURE(encode());
-  ASSERT_TRUE(decode().ok());
+  ASSERT_TRUE(codec_.decode(request_, &decoded_).ok());
   EXPECT_TRUE(decoded_.has_grouped_cache_layout());
+  const auto layout = worker_layout();
+  ASSERT_TRUE(layout);
+  EXPECT_TRUE(decoded_.matches_layout(*layout));
+  EXPECT_TRUE(codec_.validate(request_.allocation(), *layout).ok());
   auto* allocation = request_.mutable_allocation();
   ASSERT_EQ(allocation->layers_size(), 3);
   EXPECT_TRUE(allocation->layers(1).reindex());
   EXPECT_EQ(allocation->layers(1).kv_source(), 0);
   allocation->mutable_layers(1)->clear_kv_source();
-  EXPECT_FALSE(decode().ok());
+  EXPECT_FALSE(codec_.validate(*allocation, *layout).ok());
+  request_.mutable_kv_cache_shape()->add_value_cache_shape(1);
+  ASSERT_TRUE(codec_.decode(request_, &decoded_).ok());
+  EXPECT_FALSE(decoded_.matches_layout(*layout));
 }
 
 TEST_F(KVCacheAllocationCodecTest,
@@ -162,15 +198,18 @@ TEST_F(KVCacheAllocationCodecTest,
   options_.linear_ssm_checkpoint_stride = 2;
   capacity_.num_linear_state_blocks(3);
   ASSERT_NO_FATAL_FAILURE(encode());
-  ASSERT_TRUE(decode().ok());
+  ASSERT_TRUE(codec_.decode(request_, &decoded_).ok());
   EXPECT_EQ(decoded_.linear_ssm_checkpoint_stride(), 2);
+  const auto layout = worker_layout();
+  ASSERT_TRUE(layout);
+  EXPECT_TRUE(decoded_.matches_layout(*layout));
+  EXPECT_TRUE(codec_.validate(request_.allocation(), *layout).ok());
   auto* shape = request_.mutable_kv_cache_shape();
   shape->set_ssm_cache_shape(0, 5);
-  EXPECT_FALSE(decode().ok());
+  EXPECT_FALSE(codec_.decode(request_, &decoded_).ok());
   shape->set_ssm_cache_shape(0, 6);
   shape->set_conv_cache_shape(1, -1);
-  EXPECT_FALSE(decode().ok());
-  EXPECT_EQ(resolutions_, 1);
+  EXPECT_FALSE(codec_.decode(request_, &decoded_).ok());
 }
 
 TEST_F(KVCacheAllocationCodecTest, RejectsIncompatibleCompressedKPoolWorker) {
@@ -183,12 +222,16 @@ TEST_F(KVCacheAllocationCodecTest, RejectsIncompatibleCompressedKPoolWorker) {
   options_.kpool_layout = KPoolCacheLayout::COMPRESSED_WITH_TAIL;
   capacity_.num_linear_state_blocks(3);
   ASSERT_NO_FATAL_FAILURE(encode());
-  ASSERT_TRUE(decode().ok());
+  ASSERT_TRUE(codec_.decode(request_, &decoded_).ok());
+  const auto layout = worker_layout();
+  ASSERT_TRUE(layout);
+  EXPECT_TRUE(decoded_.matches_layout(*layout));
+  EXPECT_TRUE(codec_.validate(request_.allocation(), *layout).ok());
   options_.dtype = torch::kFloat16;
-  EXPECT_FALSE(decode().ok());
+  EXPECT_FALSE(worker_layout());
   options_.dtype = torch::kBFloat16;
   options_.block_size = 15;
-  EXPECT_FALSE(decode().ok());
+  EXPECT_FALSE(worker_layout());
 }
 
 #if defined(USE_NPU)
@@ -200,13 +243,17 @@ TEST_F(KVCacheAllocationCodecTest, PreservesPackedMlaViewAtZeroOffset) {
       .head_dim(576);
   options_.kv_cache_dtype = "int8";
   ASSERT_NO_FATAL_FAILURE(encode());
-  ASSERT_TRUE(decode().ok());
+  ASSERT_TRUE(codec_.decode(request_, &decoded_).ok());
+  const auto layout = worker_layout();
+  ASSERT_TRUE(layout);
+  EXPECT_TRUE(decoded_.matches_layout(*layout));
+  EXPECT_TRUE(codec_.validate(request_.allocation(), *layout).ok());
   auto* row = request_.mutable_allocation()->mutable_storage(0);
   ASSERT_EQ(row->views_size(), 1);
   EXPECT_EQ(row->views(0).role(), "value");
   EXPECT_EQ(row->views(0).offset(), 0);
   row->mutable_views(0)->clear_offset();
-  EXPECT_FALSE(decode().ok());
+  EXPECT_FALSE(codec_.validate(request_.allocation(), *layout).ok());
 }
 #endif
 

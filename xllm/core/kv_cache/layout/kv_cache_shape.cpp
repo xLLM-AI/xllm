@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <utility>
 
 #include "core/kv_cache/layout/kv_cache_capacity.h"
@@ -221,6 +222,55 @@ int64_t KVCacheShape::linear_ssm_checkpoint_stride(int64_t logical_slots,
   CHECK_EQ(physical_rows % logical_slots, 0)
       << "SSM physical rows must be divisible by logical sequence slots.";
   return physical_rows / logical_slots;
+}
+
+bool KVCacheShape::matches_layout(const ModelCacheLayout& layout) const {
+  if (!key_cache_shape_ || key_cache_shape_->empty() ||
+      layout.is_grouped() != has_grouped_cache_layout() ||
+      layout.num_layers() == 0) {
+    return false;
+  }
+
+  // Recover logical counts only. Binding them through the layout preserves
+  // physical row multipliers and packed views without inferring either here.
+  KVCacheCapacity capacity;
+  capacity.shared_slab_count(shared_slab_count_)
+      .shared_draft_layers(shared_draft_layers_);
+  const auto& key = *key_cache_shape_;
+  if (layout.is_grouped()) {
+    if (key.size() != 3 ||
+        std::any_of(
+            key.begin(), key.end(), [](int64_t count) { return count < 0; })) {
+      return false;
+    }
+    capacity.swa_count(key[0]);
+    if (layout.grouped_kv_reuse()) {
+      capacity.c1_count(key[1]).c2_count(key[2]);
+    } else {
+      capacity.c4_count(key[1]).c128_count(key[2]);
+    }
+  } else {
+    capacity.n_blocks(key.front());
+    if (conv_cache_shape_) {
+      capacity.num_linear_state_blocks(conv_cache_shape_->front());
+    } else if (kpool_tail_shape_) {
+      capacity.num_linear_state_blocks(kpool_tail_shape_->front());
+    }
+    for (const auto& row : layout.allocation_rows()) {
+      const int64_t units = row.pool() == BlockType::LINEAR
+                                ? capacity.num_linear_state_blocks()
+                                : capacity.n_blocks();
+      if (units < 0 || row.rows_per_unit() <= 0 ||
+          (row.role() == KVCacheTensorRole::KPOOL_TAIL && units == 0) ||
+          units > std::numeric_limits<int64_t>::max() / row.rows_per_unit()) {
+        return false;
+      }
+    }
+  }
+
+  KVCacheShape expected(capacity, layout);
+  expected.set_shared_fabric_host_storage(shared_fabric_host_storage_);
+  return *this == expected;
 }
 
 void KVCacheShape::print_shapes() const {

@@ -18,6 +18,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/common/types.h"
 #include "core/transport/shared_memory_transport.h"
 #include "runtime/worker.h"
 #include "worker.pb.h"
@@ -170,6 +171,10 @@ class WorkerService : public proto::DistributeWorker {
 
  private:
   friend class WorkerServiceOutputTest;
+
+  Status prepare_kv_cache_allocation(
+      const proto::AllocateKVCacheRequest& request,
+      KVCacheShape* shape) const;
 
   void allocate_kv_cache(::google::protobuf::RpcController* controller,
                          const proto::AllocateKVCacheRequest* request,

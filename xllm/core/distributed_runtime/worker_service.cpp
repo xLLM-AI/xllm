@@ -389,7 +389,7 @@ void WorkerService::Hello(::google::protobuf::RpcController* controller,
   if (!initialized_) {
     ctrl->SetFailed("Server is not initialized");
   } else {
-    response->set_cache_allocation_version(kKVCacheAllocationVersion);
+    response->set_cache_allocation_version(KVCacheAllocationCodec::kVersion);
     response->set_ok(true);
   }
   return;
@@ -939,6 +939,31 @@ void WorkerService::AllocateKVCacheWithTransfer(
       controller, request, response, done, /*with_transfer=*/true);
 }
 
+Status WorkerService::prepare_kv_cache_allocation(
+    const proto::AllocateKVCacheRequest& request,
+    KVCacheShape* shape) const {
+  const KVCacheAllocationCodec codec;
+  const Status status = codec.decode(request, shape);
+  if (!status.ok() || !request.has_allocation()) {
+    return status;
+  }
+
+  const auto layout = worker_->resolve_cache_layout(*shape);
+  if (!layout) {
+    return {StatusCode::INVALID_ARGUMENT,
+            "Worker cannot support the requested KV cache layout"};
+  }
+  const Status validation = codec.validate(request.allocation(), *layout);
+  if (!validation.ok()) {
+    return validation;
+  }
+  if (!shape->matches_layout(*layout)) {
+    return {StatusCode::INVALID_ARGUMENT,
+            "KV cache shape disagrees with the worker allocation"};
+  }
+  return {};
+}
+
 void WorkerService::allocate_kv_cache(
     ::google::protobuf::RpcController* controller,
     const proto::AllocateKVCacheRequest* request,
@@ -949,12 +974,7 @@ void WorkerService::allocate_kv_cache(
       [this, controller, request, response, done, with_transfer] {
         brpc::ClosureGuard done_guard(done);
         KVCacheShape shape;
-        const Status status = decode_kv_cache_request(
-            *request,
-            [this](const KVCacheShape& shape) {
-              return worker_->resolve_cache_layout(shape);
-            },
-            &shape);
+        const Status status = prepare_kv_cache_allocation(*request, &shape);
         if (!status.ok()) {
           controller->SetFailed(status.message());
           return;

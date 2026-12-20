@@ -16,8 +16,6 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
-#include <functional>
-#include <optional>
 
 #include "core/common/types.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
@@ -25,21 +23,25 @@ limitations under the License.
 
 namespace xllm {
 
-inline constexpr uint32_t kKVCacheAllocationVersion = 1;
+class KVCacheAllocationCodec final {
+ public:
+  static constexpr uint32_t kVersion = 1;
 
-// A null layout requests the legacy wire format even on an upgraded worker.
-Status encode_kv_cache_request(const KVCacheShape& shape,
-                               const ModelCacheLayout* layout,
-                               std::optional<uint32_t> worker_version,
-                               proto::AllocateKVCacheRequest* request);
+  // A null layout preserves the shape-only wire format.
+  Status encode(const KVCacheShape& shape,
+                const ModelCacheLayout* layout,
+                proto::AllocateKVCacheRequest* request) const;
 
-// Resolve the worker layout only for versioned requests. During the read-first
-// rollout the existing allocator may run only if it would bind identical
-// storage.
-Status decode_kv_cache_request(
-    const proto::AllocateKVCacheRequest& request,
-    const std::function<std::optional<ModelCacheLayout>(const KVCacheShape&)>&
-        resolve_layout,
-    KVCacheShape* shape);
+  Status decode(const proto::AllocateKVCacheRequest& request,
+                KVCacheShape* shape) const;
+
+  // Versioned requests must describe exactly the storage the worker would bind.
+  Status validate(const proto::KVCacheAllocation& allocation,
+                  const ModelCacheLayout& layout) const;
+
+ private:
+  void encode_layout(const ModelCacheLayout& layout,
+                     proto::KVCacheAllocation* allocation) const;
+};
 
 }  // namespace xllm
