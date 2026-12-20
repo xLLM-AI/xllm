@@ -1201,6 +1201,30 @@ def _make_forward_lm(
     return lm
 
 
+@pytest.mark.parametrize("decoder_start", [None, 4])
+def test_v41_exported_decoder_window_overrides_replay_flag(
+    monkeypatch: pytest.MonkeyPatch, decoder_start: int | None
+) -> None:
+    config = {
+        **_DSV41_FORWARD_CONFIG,
+        "dtype": torch.float32,
+        "engram_layer_ids": [],
+        "enable_swa_bounded_replay": decoder_start is None,
+        "decoder_swa_start_layer": decoder_start,
+        "cache_history_ratios": [1, 2],
+    }
+    device = torch.device("cpu")
+    lm = DeepseekV41ForCausalLM(*split_parallel_config(config), device)
+    monkeypatch.setattr(current_platform, "is_npu", lambda: True)
+    backend = executor_module._create_attention_backend(
+        lm.model.layers[0].self_attn, device, torch.float32, *split_parallel_config(config)
+    )
+
+    assert isinstance(backend, Csa2AttentionBackend)
+    assert lm.model.decoder_replay_cut == (lm.cfg.n_layers if decoder_start is None else decoder_start)
+    assert backend.caches_info[4][2].group_id == (0 if decoder_start is None else 3)
+
+
 @pytest.mark.parametrize(("enabled", "extra_rows"), [(False, 3), (True, 0), (True, 3)])
 def test_decoder_bounded_replay_keeps_full_source_rows_and_sample_addresses(enabled: bool, extra_rows: int) -> None:
     config = {

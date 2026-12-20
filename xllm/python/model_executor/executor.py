@@ -70,6 +70,7 @@ def _create_attention_backend(
         ratios = list(config.get("compress_ratios", []))
         private_swa_window = config.get("private_swa_window", False)
         dsa_kwargs: dict[str, Any] = dict(
+            history_ratios=config.get("cache_history_ratios"),
             sliding_window=first_attention.sliding_window,
             n_layers=n_layers,
             num_heads=first_attention.num_heads,
@@ -82,6 +83,7 @@ def _create_attention_backend(
         )
         if is_v41:
             from xllm.python.attention.csa2_attention import Csa2AttentionBackend
+            from xllm.python.attention.dsa_metadata import decoder_swa_start_layer
 
             serving_len = int(config.get("max_position_embeddings", 0) or 0)
             kv_sources = list(config.get("kv_source_layer_ids", []))
@@ -98,7 +100,7 @@ def _create_attention_backend(
                 enable_graph=bool(config.get("enable_graph", False)),
                 private_swa_window=private_swa_window and num_decode_tokens_per_req > 1,
                 dp_rank=int(parallel_config.get("dp_rank", 0)),
-                decoder_swa_start_layer=max(kv_sources) if config.get("enable_swa_bounded_replay") else None,
+                decoder_swa_start_layer=decoder_swa_start_layer(config, kv_sources),
             )
         from xllm.python.attention.dsa_attention import DsaAttentionBackend
 
@@ -106,7 +108,6 @@ def _create_attention_backend(
             **dsa_kwargs,
             compress_ratios=ratios[:n_layers],
             block_size=int(config.get("block_size", 128)),
-            history_ratios=config.get("cache_history_ratios"),
             max_swa_kv_len=first_attention.sliding_window + num_decode_tokens_per_req if private_swa_window else None,
         )
     if is_npu:

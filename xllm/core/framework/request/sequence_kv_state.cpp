@@ -21,6 +21,7 @@ limitations under the License.
 #include "core/kv_cache/block/block.h"
 #include "core/kv_cache/block/block_manager.h"
 #include "core/kv_cache/layout/cache_restore.h"
+#include "core/kv_cache/layout/cache_table_layout.h"
 
 namespace xllm {
 
@@ -401,13 +402,9 @@ size_t KVCacheState::current_max_tokens_capacity() const {
 }
 
 Slice<Block> KVCacheState::secondary_window_blocks() const {
-  const auto& primary = partition_id(BlockType::SWA);
-  for (const auto& [id, retention] : retentions_) {
-    if (retention == CacheRetention::WINDOW && id != primary) {
-      return blocks(id);
-    }
-  }
-  return {};
+  const auto* decoder =
+      cache_tables_ ? cache_tables_->decoder_window() : nullptr;
+  return decoder ? blocks(decoder->partition_id) : Slice<Block>{};
 }
 
 bool KVCacheState::has_multi_block_export() const {

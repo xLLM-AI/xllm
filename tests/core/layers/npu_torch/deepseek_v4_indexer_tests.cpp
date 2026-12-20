@@ -18,7 +18,7 @@ limitations under the License.
 
 #include <span>
 
-#include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
+#include "core/kv_cache/layout/cache_table_layout.h"
 #include "core/layers/common/attention_metadata.h"
 #include "framework/model/model_params.h"
 #include "layers/common/dsa_metadata_builder.h"
@@ -31,7 +31,7 @@ TEST(DeepseekV4IndexerTest, ProLayersUseExportedBlockTables) {
   std::vector<std::vector<DSACacheInfo>> caches;
   std::vector<DSAGroupInfo> groups;
   DSAMetadataBuilder::build_cache_info(
-      ratios, deepseek_v4_history_ratios(ratios), 128, caches, groups);
+      ratios, CacheTableLayout::deepseek_v4(ratios), 128, caches, groups);
 
   ModelParams params;
   params.meta.batch_forward_type = BatchForwardType::DECODE;
@@ -60,11 +60,11 @@ TEST(DeepseekV4IndexerTest, C128LayerUsesTheExportedHistoryTable) {
   const std::vector<int32_t> ratios = {128, 128, 4};
   const std::vector<int32_t> local = {128};
   for (const size_t count : {2, 3}) {
-    const auto history =
-        deepseek_v4_history_ratios(std::span(ratios).first(count));
+    const auto tables =
+        CacheTableLayout::deepseek_v4(std::span(ratios).first(count));
     std::vector<std::vector<DSACacheInfo>> caches;
     std::vector<DSAGroupInfo> groups;
-    DSAMetadataBuilder::build_cache_info(local, history, 128, caches, groups);
+    DSAMetadataBuilder::build_cache_info(local, tables, 128, caches, groups);
     ModelParams params;
     params.meta.batch_forward_type = BatchForwardType::DECODE;
     params.meta.num_sequences = 1;

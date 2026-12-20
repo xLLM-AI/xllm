@@ -33,11 +33,13 @@ limitations under the License.
 #include "core/framework/batch/batch.h"
 #include "core/framework/block/embedding_block_manager.h"
 #include "core/framework/block/vmm_kv_block_manager.h"
+#include "core/framework/model/model_args.h"
 #include "core/kv_cache/block/block_manager_impl.h"
 #include "core/kv_cache/block/concurrent_block_manager_impl.h"
 #include "core/kv_cache/block/linear_state_block_manager.h"
 #include "core/kv_cache/block/sliding_window_block_manager.h"
 #include "core/kv_cache/block/static_kv_block_pool.h"
+#include "core/kv_cache/layout/cache_table_layout.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator.h"
@@ -1485,8 +1487,15 @@ TEST(CompositeBlockManagerTest, RestoredPrefixKeepsDecoderWindowRequestLocal) {
   opts.grouped_partitions(test::grouped_cache_partitions(
                               kBaseBlockSize, 128, {{1, true}, {2, true}}))
       .enable_prefix_cache(true)
-      .enable_swa_bounded_replay(true)
       .num_speculative_tokens(5);
+  ModelArgs args;
+  args.model_type("deepseek_v41")
+      .n_layers(2)
+      .compress_ratios({1, 2})
+      .kv_source_layer_ids({0, 1})
+      .enable_swa_bounded_replay(true);
+  opts.cache_tables(
+      CacheTableLayout(args).bind(opts.model_id(), opts.grouped_partitions()));
   CompositeBlockManager manager(build_composite_partitions(opts), opts);
 
   std::vector<int32_t> prompt(769, 7);
@@ -1521,6 +1530,11 @@ TEST(CompositeBlockManagerTest, RestoredPrefixKeepsDecoderWindowRequestLocal) {
     EXPECT_NE(block.id(), b_page);
   }
   const BlockManager* decoder_pool = decoder[4].manager();
+  const auto& tables = b.kv_state().cache_tables();
+  ASSERT_NE(tables, nullptr);
+  ASSERT_NE(tables->decoder_window(), nullptr);
+  EXPECT_EQ(decoder_pool->partition_id(),
+            tables->decoder_window()->partition_id);
   const size_t free_before = decoder_pool->num_free_blocks();
   const size_t a_pages =
       a.kv_state().view(decoder_pool->partition_id()).resident_blocks;
@@ -4550,6 +4564,7 @@ TEST(CompositeBlockManagerTest,
   EXPECT_EQ(seq.kv_state().view(narrow).logical_blocks, 8u);
   EXPECT_EQ(seq.kv_state().view(narrow).resident_blocks, 1u);
   EXPECT_EQ(seq.kv_state().view(wide).logical_blocks, 4u);
+  EXPECT_TRUE(seq.kv_state().secondary_window_blocks().empty());
   EXPECT_EQ(seq.kv_state().view(wide).resident_blocks, 2u);
   EXPECT_TRUE(seq.kv_state().has_any_blocks());
   ASSERT_TRUE(manager.allocate_sequence(&seq, 48));

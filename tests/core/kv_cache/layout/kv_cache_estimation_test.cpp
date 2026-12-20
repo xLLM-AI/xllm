@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/kv_cache/layout/cache_partition_builder.h"
+#include "core/kv_cache/layout/cache_table_layout.h"
 #include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/layout/model_cache_layout.h"
@@ -177,7 +178,7 @@ TEST(KVCacheEstimationTest, FullKVComponentsMatchResidentBudget) {
                   (bytes_per_token + scale_bytes),
               options.cache_size_in_bytes);
     const auto paged =
-        build_paged_cache_partition(CachePartitionId{},
+        build_paged_cache_partition("",
                                     *capacity.model_layout(),
                                     /*token_stride=*/16,
                                     /*enable_prefix_cache=*/true);
@@ -2677,13 +2678,12 @@ TEST(KVCacheEstimationTest,
       .head_dim(128);
   larger.n_blocks(0).num_linear_state_blocks(0).slot_size(0).linear_slot_size(
       0);
-  const auto paged =
-      build_paged_cache_partition(CachePartitionId{"retained", 0},
-                                  *larger.model_layout(),
-                                  /*token_stride=*/16,
-                                  /*enable_prefix_cache=*/true);
+  const auto paged = build_paged_cache_partition("retained",
+                                                 *larger.model_layout(),
+                                                 /*token_stride=*/16,
+                                                 /*enable_prefix_cache=*/true);
   const auto recurrent =
-      build_recurrent_cache_partition(CachePartitionId{"retained", 1},
+      build_recurrent_cache_partition("retained",
                                       *larger.model_layout(),
                                       /*checkpoint_stride=*/32,
                                       /*enable_prefix_cache=*/true);
@@ -2694,6 +2694,9 @@ TEST(KVCacheEstimationTest,
   EXPECT_EQ(recurrent->find_component(CacheComponentRole::SSM)->layers,
             (std::vector<int32_t>{0, 2}));
   EXPECT_EQ(recurrent->checkpoint_stride(), 32);
+  EXPECT_EQ(paged->id(), (CachePartitionId{"retained", 0}));
+  EXPECT_EQ(recurrent->id(), (CachePartitionId{"retained", 1}));
+  EXPECT_TRUE(larger.model_layout()->cache_tables().slots().empty());
 }
 
 TEST(KVCacheEstimationTest, GroupedOwnershipSurvivesZeroedPoolCounts) {
@@ -2750,6 +2753,82 @@ TEST(KVCacheEstimationTest,
   EXPECT_GT(capacity.linear_cache_size_in_bytes(), 0);
   EXPECT_FALSE(capacity.model_layout()->paged_partition().has_value());
   EXPECT_FALSE(capacity.model_layout()->recurrent_partition().has_value());
+}
+
+TEST(CacheTableLayoutTest, ReplaySplitsWindowsWithoutDuplicatingStorage) {
+  ModelArgs args;
+  args.model_type("deepseek_v41")
+      .n_layers(6)
+      .head_dim(16)
+      .index_head_dim(8)
+      .sliding_window(128)
+      .compress_ratios({0, 0, 2, 4, 1, 1})
+      .kv_source_layer_ids({4, 2, 2});
+  KVCacheEstimateOptions options;
+  options.dtype = torch::kFloat32;
+  options.block_size = 128;
+  options.cache_size_in_bytes = 16 * 1024 * 1024;
+  options.max_seqs_per_batch = 1;
+  const auto base = estimate_kv_cache_capacity(args, options);
+  args.enable_swa_bounded_replay(true);
+  const auto replay = estimate_kv_cache_capacity(args, options);
+  const auto& layout = *replay.model_layout();
+  auto partitions = build_grouped_cache_partitions("target", layout, 128);
+  ASSERT_EQ(partitions.size(), 3u);
+  std::swap(partitions.front(), partitions.back());
+  const auto tables = layout.cache_tables().bind("target", partitions);
+  ASSERT_EQ(tables->slots().size(), 4u);
+  EXPECT_EQ(tables->slots().front().partition_id, partitions.back().id());
+  EXPECT_EQ(tables->history_slot(1), 1);
+  EXPECT_EQ(tables->history_slot(2), 2);
+  EXPECT_EQ(tables->pool(partitions.front().id()), BlockType::C2);
+  ASSERT_NE(tables->decoder_window(), nullptr);
+  EXPECT_EQ(tables->decoder_swa_start_layer(), 4);
+  EXPECT_EQ(tables->decoder_window()->partition_id,
+            (CachePartitionId{"target", 3}));
+  EXPECT_EQ(tables->decoder_window()->pool, BlockType::SWA);
+  EXPECT_EQ(layout.bytes_per_unit(BlockType::SWA),
+            base.model_layout()->bytes_per_unit(BlockType::SWA));
+  EXPECT_EQ(replay.swa_count(), base.swa_count());
+  EXPECT_EQ(replay.c1_count(), base.c1_count());
+  EXPECT_EQ(replay.c2_count(), base.c2_count());
+}
+
+TEST(CacheTableLayoutTest, RejectsMissingDuplicateAndIncompatibleTables) {
+  ModelArgs args;
+  args.model_type("deepseek_v4")
+      .n_layers(2)
+      .head_dim(16)
+      .index_head_dim(8)
+      .sliding_window(128)
+      .compress_ratios({1, 128, 4});
+  KVCacheEstimateOptions options;
+  options.dtype = torch::kBFloat16;
+  options.block_size = 128;
+  options.cache_size_in_bytes = 16 * 1024 * 1024;
+  options.max_seqs_per_batch = 1;
+  const auto capacity = estimate_kv_cache_capacity(args, options);
+  const auto& layout = *capacity.model_layout();
+  auto partitions = build_grouped_cache_partitions("target", layout, 128);
+  const auto& tables = layout.cache_tables();
+  ASSERT_EQ(partitions.size(), 2u);
+  EXPECT_EQ(tables.history_slot(128), 1);
+  EXPECT_DEATH(tables.history_slot(4), "Missing C4");
+  args.compress_ratios({1, 4});
+  EXPECT_DEATH(CacheTableLayout(args).bind("target", partitions),
+               "does not match");
+  partitions[1] = partitions[0];
+  EXPECT_DEATH(tables.bind("target", partitions), "duplicate");
+  partitions.pop_back();
+  EXPECT_DEATH(tables.bind("target", partitions), "Missing");
+  args.compress_ratios({1, 2});
+  EXPECT_DEATH((void)CacheTableLayout(args), "Unsupported DeepSeek V4");
+  args.model_type("deepseek_v41")
+      .kv_source_layer_ids({1})
+      .enable_swa_bounded_replay(true);
+  EXPECT_DEATH((void)CacheTableLayout(args), "requires both C1 and C2");
+  args.compress_ratios({1, 4});
+  EXPECT_DEATH((void)CacheTableLayout(args), "Unsupported DeepSeek V4.1");
 }
 
 TEST(KVCacheEstimationTest, PrefixBurstKeepsCheckpointRatioOfReusedLayers) {

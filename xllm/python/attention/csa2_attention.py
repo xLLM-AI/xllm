@@ -361,6 +361,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         private_swa_window: bool = False,
         dp_rank: int = 0,
         decoder_swa_start_layer: int | None = None,
+        history_ratios: list[int] | None = None,
     ) -> None:
         self.caches_info, self.group_infos = build_deepseek_v41_cache_config(
             compress_ratios,
@@ -368,6 +369,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             sliding_window,
             n_layers,
             decoder_swa_start_layer,
+            history_ratios,
         )
         self._cache_mappings = [
             _CompressedAttentionCacheMapping.from_layer_caches(caches) for caches in self.caches_info

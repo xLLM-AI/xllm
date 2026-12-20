@@ -53,25 +53,6 @@ CacheScalarType cache_scalar_type(torch::ScalarType dtype) {
   return CacheScalarType::FLOAT16;
 }
 
-BlockType grouped_pool(const PagedCachePartition& partition) {
-  if (partition.is_sliding_window()) {
-    return BlockType::SWA;
-  }
-  switch (partition.compression_ratio()) {
-    case 1:
-      return BlockType::C1;
-    case 2:
-      return BlockType::C2;
-    case 4:
-      return BlockType::C4;
-    case 128:
-      return BlockType::C128;
-    default:
-      LOG(FATAL) << "Unsupported compressed cache ratio";
-  }
-  return BlockType::SWA;
-}
-
 std::optional<PagedCachePartition> make_paged_partition(
     const ModelArgs& model_args,
     const CacheLayoutOptions& options,
@@ -198,25 +179,23 @@ std::vector<PagedCachePartition> make_grouped_partitions(
           : semantic_window;
   CHECK_LE(effective_window, std::numeric_limits<int32_t>::max());
   std::vector<PagedCachePartition> partitions;
-  partitions.reserve(5);
+  const auto& tables = layout.cache_tables();
+  partitions.reserve(1 + tables.history().size());
   partitions.emplace_back(
-      CachePartitionId{},
+      tables.slots().front().partition_id,
       static_cast<int32_t>(options.block_size * options.kv_split_size),
       /*enable_prefix_cache=*/true,
       std::move(window_components),
       /*compression_ratio=*/1,
       static_cast<int32_t>(effective_window));
-  // Keep history partitions in the worker's multi-block export order.
-  for (const int32_t ratio : {1, 2, 4, 128}) {
+  for (const auto& slot : tables.history()) {
+    const int32_t ratio = slot.compression_ratio;
     std::vector<int32_t> owned;
     owned.reserve(layers.size());
     for (const int32_t id : layers) {
       if (layout.layer(id).history_ratio == ratio) {
         owned.emplace_back(id);
       }
-    }
-    if (owned.empty()) {
-      continue;
     }
     std::vector<CacheComponent> components;
     components.reserve(3);
@@ -242,7 +221,7 @@ std::vector<PagedCachePartition> make_grouped_partitions(
     const int64_t stride = options.block_size * options.kv_split_size * ratio;
     CHECK_LE(stride, std::numeric_limits<int32_t>::max());
     partitions.emplace_back(
-        CachePartitionId{"", static_cast<uint32_t>(partitions.size())},
+        slot.partition_id,
         static_cast<int32_t>(stride),
         /*enable_prefix_cache=*/is_v41 || ratio == 4 || ratio == 128,
         std::move(components),
@@ -273,7 +252,8 @@ ModelCacheLayout ModelCacheLayout::for_storage(
 ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
                                    const CacheLayoutOptions& options,
                                    bool geometry_only)
-    : layer_table_(args, options.cache_namespace, options.layerwise_split_size),
+    : cache_tables_(args),
+      layer_table_(args, options.cache_namespace, options.layerwise_split_size),
       dtype_(options.dtype),
       kv_dtype_(options.dtype),
       index_dtype_(options.dtype),
@@ -599,7 +579,7 @@ void ModelCacheLayout::initialize_grouped_rows() {
   for (const auto& partition : grouped_partitions_) {
     const auto& layers =
         partition.find_component(CacheComponentRole::KEY)->layers;
-    const BlockType pool = grouped_pool(partition);
+    const BlockType pool = cache_tables_.pool(partition.id());
     allocation_rows_.emplace_back(
         pool,
         pool == BlockType::SWA ? Role::WINDOW : Role::KEY,
@@ -750,7 +730,7 @@ CacheTensorLayoutContext ModelCacheLayout::tensor_layout_context(
 
 int64_t ModelCacheLayout::grouped_block_bytes(
     const PagedCachePartition& partition) const {
-  return bytes_per_unit(grouped_pool(partition));
+  return bytes_per_unit(cache_tables_.pool(partition.id()));
 }
 
 }  // namespace xllm

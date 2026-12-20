@@ -17,11 +17,8 @@ limitations under the License.
 
 #include <torch/torch.h>
 
-#include <algorithm>
-#include <span>
-
 #include "core/framework/config/speculative_config.h"
-#include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
+#include "core/framework/model/model_type.h"
 #include "core/platform/model_stream_registry.h"
 
 namespace xllm {
@@ -37,6 +34,7 @@ ModelContext::ModelContext(const ParallelArgs& input_parallel_args,
                            bool is_draft_engine,
                            std::string speculative_algorithm)
     : model_args_(model_args),
+      cache_tables_(model_args),
       num_speculative_tokens_(num_speculative_tokens),
       speculative_algorithm_(std::move(speculative_algorithm)),
       is_draft_engine_(is_draft_engine),
@@ -47,13 +45,13 @@ ModelContext::ModelContext(const ParallelArgs& input_parallel_args,
       parallel_args_(input_parallel_args),
       tensor_options_(tensor_options),
       stream_registry_(
-          std::make_shared<ModelStreamRegistry>(tensor_options.device())) {
-  if (uses_deepseek_v4_cache_layout(model_args.model_type())) {
-    const auto& ratios = model_args.compress_ratios();
-    const size_t count =
-        std::min(ratios.size(), static_cast<size_t>(model_args.n_layers()));
-    cache_history_ratios_ =
-        deepseek_v4_history_ratios(std::span(ratios).first(count));
+          std::make_shared<ModelStreamRegistry>(tensor_options.device())) {}
+
+void ModelContext::inherit_cache_tables(const ModelContext& target) {
+  // V4 drafts read the target's tables even when they use fewer ratios.
+  // V4.1 DSpark has a private sliding window and keeps its own layout.
+  if (uses_deepseek_v4_cache_layout(model_args_.model_type())) {
+    cache_tables_ = target.cache_tables();
   }
 }
 

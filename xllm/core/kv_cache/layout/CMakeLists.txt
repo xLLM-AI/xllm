@@ -113,6 +113,20 @@ cc_library(
 
 cc_library(
   NAME
+    cache_table_layout
+  HDRS
+    cache_table_layout.h
+  SRCS
+    cache_table_layout.cpp
+  DEPS
+    :kv_cache_block_types
+    :paged_cache_partition
+    glog::glog
+    torch
+)
+
+cc_library(
+  NAME
     model_cache_layout
   HDRS
     model_cache_layout.h
@@ -131,6 +145,7 @@ cc_library(
     :config
     :util
     :platform
+    :cache_table_layout
     :deepseek_v4_cache_policy
     :paged_cache_partition
     :recurrent_cache_partition

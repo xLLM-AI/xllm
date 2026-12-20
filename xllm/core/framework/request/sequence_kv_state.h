@@ -30,6 +30,8 @@ limitations under the License.
 
 namespace xllm {
 
+class CacheTableLayout;
+
 class KVCacheState {
  public:
   const std::shared_ptr<PrefixCacheProducer>& prefix_consumer() const {
@@ -157,6 +159,12 @@ class KVCacheState {
 
   size_t current_max_tokens_capacity() const;
 
+  void bind_cache_tables(std::shared_ptr<const CacheTableLayout> tables) {
+    cache_tables_ = std::move(tables);
+  }
+  const std::shared_ptr<const CacheTableLayout>& cache_tables() const {
+    return cache_tables_;
+  }
   Slice<Block> secondary_window_blocks() const;
   bool has_multi_block_export() const;
 
@@ -202,12 +210,12 @@ class KVCacheState {
 
   bool prefix_cache_matched_ = false;
 
-  // Compatibility bindings do not own resources and are copied on fork.
+  // Layout bindings do not own blocks and are copied on fork.
+  std::shared_ptr<const CacheTableLayout> cache_tables_;
   std::map<BlockType, CachePartitionId> legacy_bindings_;
   std::map<CachePartitionId, CacheRetention> retentions_;
 
-  // Sorted identities keep allocation/release traversal deterministic. Worker
-  // export order comes from the compatibility bindings and export order table.
+  // Sorted identities keep allocation/release traversal deterministic.
   std::map<CachePartitionId, std::vector<Block>> composite_blocks_;
 
   // Logical block size is layout metadata, not Block ownership state. Host

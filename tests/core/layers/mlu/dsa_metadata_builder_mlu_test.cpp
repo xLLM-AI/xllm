@@ -22,7 +22,7 @@ limitations under the License.
 #include <cstdint>
 #include <vector>
 
-#include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
+#include "core/kv_cache/layout/cache_table_layout.h"
 #include "framework/model/model_params.h"
 #include "layers/common/attention_metadata.h"
 #include "layers/common/dsa_metadata_builder.h"
@@ -309,7 +309,7 @@ TEST(DSAMetadataBuilderMluTest, ProAttentionReadsC128AfterC4) {
   std::vector<std::vector<DSACacheInfo>> caches;
   std::vector<DSAGroupInfo> groups;
   DSAMetadataBuilder::build_cache_info(
-      ratios, deepseek_v4_history_ratios(ratios), 128, caches, groups);
+      ratios, CacheTableLayout::deepseek_v4(ratios), 128, caches, groups);
   ModelParams params = make_params(BatchForwardType::DECODE, {0, 1}, {0, 128});
   params.multi_block_tables = {torch::full({1, 1}, 10, torch::kInt32),
                                torch::full({1, 1}, 41, torch::kInt32),
