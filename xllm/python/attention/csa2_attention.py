@@ -455,6 +455,8 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         # Draft queries share committed SWA pages. Candidate KV stays private
         # until verification selects which tokens to commit.
         self.private_swa_window = private_swa_window
+        # Private SWA graphs use per-request KV lengths and the page table directly.
+        self.requires_decode_kv_offsets = not (enable_graph and private_swa_window)
         self._decode_tiling_stream = (
             get_device_stream(device, "v41_draft_swa_metadata" if private_swa_window else "v41_target_tiling")
             if enable_graph and self.uses_a3_cache_precision

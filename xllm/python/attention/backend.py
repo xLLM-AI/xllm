@@ -754,6 +754,9 @@ class MlaPreprocessContext:
 
 
 class AttentionBackend(ABC):
+    # Whether the native metadata builder must populate kv_cu_seq_lens for decode.
+    requires_decode_kv_offsets: bool = True
+
     @property
     def uses_executor_cp_context(self) -> bool:
         return True
