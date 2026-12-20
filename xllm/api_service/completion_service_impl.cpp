@@ -39,7 +39,6 @@ limitations under the License.
 #include "core/distributed_runtime/llm_master.h"
 #include "core/distributed_runtime/master_manager.h"
 #include "core/distributed_runtime/xservice_client.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/request/request_output.h"
 #include "core/util/utils.h"
 
@@ -177,9 +176,7 @@ void CompletionServiceImpl::process_request_from_service(
 
   // check if model is supported
   RequestParams request_params(rpc_request, x_request_id, x_request_time);
-  if (!rpc_request.has_routing() &&
-      ModelConfig::is_python_model_impl(
-          ModelConfig::get_instance().model_impl())) {
+  if (!rpc_request.has_routing() && master->options().uses_python_model()) {
     request_params.response_formatter = make_service_output_formatter(
         request_params,
         /*tool_parser_format=*/"",

@@ -69,6 +69,8 @@ class Options {
   // implementation.
   PROPERTY(std::string, model_impl);
 
+  bool uses_python_model() const;
+
   // Select a named extension family for this instance.
   PROPERTY(std::string, extension_impl);
 

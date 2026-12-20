@@ -79,6 +79,10 @@ void Options::initialize_eplb_options(const EPLBConfig& startup_config) {
 #endif
 }
 
+bool Options::uses_python_model() const {
+  return ModelConfig::is_python_model_impl(model_impl());
+}
+
 void Options::validate() const {
   CHECK(!enable_graph() || !enable_torch_compile())
       << "enable_graph and enable_torch_compile cannot be enabled together";
@@ -96,7 +100,7 @@ void Options::validate() const {
   CHECK(cp_size() == 1 || num_speculative_tokens() == 0 ||
         !SpeculativeConfig::is_eagle3_algorithm(speculative_algorithm()))
       << "EAGLE-3 speculative decoding does not support context parallelism.";
-  if (ModelConfig::is_python_model_impl(model_impl())) {
+  if (uses_python_model()) {
     ExecutionConfig::validate_python_graph_dp(dp_size(),
                                               enable_torch_compile());
   }
@@ -120,7 +124,7 @@ void Options::validate() const {
 }
 
 void Options::validate(std::string_view model_type) const {
-  const bool is_python = ModelConfig::is_python_model_impl(model_impl());
+  const bool is_python = uses_python_model();
   CHECK(!is_python || !enable_attn_dp_weight_sharding() ||
         is_glm5_2_family(model_type))
       << "--enable_attn_dp_weight_sharding only supports Python GLM MLA models";
