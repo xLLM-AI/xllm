@@ -158,10 +158,9 @@ KVCacheEstimateOptions make_kv_cache_estimate_options(
       get_npu_linear_state_cache_block_limit(model_args.model_type());
   estimate_options.enable_chunked_prefill = options.enable_chunked_prefill();
   estimate_options.enable_schedule_overlap = options.enable_schedule_overlap();
-  const KVCacheConfig& kv_cache_config = KVCacheConfig::get_instance();
   estimate_options.enable_prefix_cache =
-      kv_cache_config.enable_prefix_cache() &&
-      !kv_cache_config.enable_vmm_kvcache();
+      options.enable_prefix_cache() &&
+      !KVCacheConfig::get_instance().enable_vmm_kvcache();
   estimate_options.enable_disagg_pd = options.enable_disagg_pd();
   estimate_options.instance_role = options.instance_role();
   estimate_options.dp_size = options.dp_size();

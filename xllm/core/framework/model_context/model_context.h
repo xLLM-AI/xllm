@@ -90,6 +90,10 @@ class ModelContext {
 
   bool enable_chunked_prefill() const { return enable_chunked_prefill_; }
 
+  bool enable_prefix_cache() const { return enable_prefix_cache_; }
+
+  void set_enable_prefix_cache(bool enabled) { enable_prefix_cache_ = enabled; }
+
   bool enable_fia_decode() const { return enable_fia_decode_; }
 
   bool enable_dsa_multi_stream() const { return enable_dsa_multi_stream_; }
@@ -150,6 +154,7 @@ class ModelContext {
   std::string speculative_algorithm_;
   bool is_draft_engine_ = false;
   bool enable_chunked_prefill_ = true;
+  bool enable_prefix_cache_ = true;
   bool enable_fia_decode_ = false;
   bool enable_dsa_multi_stream_ = false;
   bool enable_attn_dp_weight_sharding_ = false;
