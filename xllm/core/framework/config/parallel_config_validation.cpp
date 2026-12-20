@@ -168,6 +168,7 @@ std::optional<std::string> validate_context_parallel_config(
         return "Python model-side CP does not support model_type=" +
                model_type +
                "; supported models are qwen3, glm_moe_dsa, deepseek_v4, "
+               "glm_loop, "
                "glm5_next, glm5_next_text and glm5_3_flash.";
       }
       if (options.enable_torch_compile()) {
@@ -180,6 +181,25 @@ std::optional<std::string> validate_context_parallel_config(
       if (model_type == "deepseek_v4" && kv_split != 1) {
         return "Python DeepSeek-V4 CP requires replicated KV caches; use "
                "kv_split_size=1";
+      }
+      if (model_type == "glm_loop") {
+        if (cp_size != 2 || kv_split != 1 || global_world_size / cp_size < 2 ||
+            options.ep_size() != global_world_size) {
+          return "Python GLM-5.x Loop CP requires cp_size=2, kv_split_size=1, "
+                 "TP >= 2 and ep_size equal to world_size";
+        }
+        const auto tokens = options.num_speculative_tokens();
+        const bool plain = engine_type == EngineType::LLM && tokens == 0;
+        const bool mtp = engine_type == EngineType::SSM &&
+                         SpeculativeConfig::is_mtp_algorithm(
+                             options.speculative_algorithm()) &&
+                         (tokens == 1 || tokens == 3);
+        if ((!plain && !mtp) ||
+            options.instance_role() != InstanceRole::DEFAULT ||
+            options.enable_disagg_pd()) {
+          return "Python GLM-5.x Loop CP requires DEFAULT generation "
+                 "without disaggregated PD and supports only MTP1 or MTP3";
+        }
       }
       if (is_glm5_next) {
         if (engine_type == EngineType::SSM) {

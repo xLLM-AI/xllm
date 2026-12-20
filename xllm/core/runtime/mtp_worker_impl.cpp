@@ -223,7 +223,16 @@ bool MTPWorkerImpl::init_model(const std::string& model_weights_path,
           options_.num_speculative_tokens() <= 16) {
         draft_extend_mode_ = DraftExtendMode::VERIFIER_PREFIX;
       } else if (enable_schedule_overlap()) {
-        draft_extend_mode_ = DraftExtendMode::DEVICE;
+        const auto& paired_target =
+            draft_impl_->context_.get_model_args().combined_draft_target_type();
+        if (paired_target.empty() ||
+            (target_args.model_type() == paired_target &&
+             ModelConfig::is_python_model_impl(context_.get_model_impl()) &&
+             ModelConfig::is_python_model_impl(
+                 draft_impl_->context_.get_model_impl()) &&
+             options_.enable_graph())) {
+          draft_extend_mode_ = DraftExtendMode::DEVICE;
+        }
       }
     }
     const int64_t placeholder_size = get_embedding_placeholder_size();
@@ -1325,7 +1334,7 @@ void MTPWorkerImpl::prepare_draft_from_pending_target(
   draft_input.runtime.metadata_ready_event.reset();
 
 #if defined(USE_NPU)
-  {
+  if (!context_.get_model_args().force_torch_first_draft()) {
     auto output = kernel::npu::try_mtp_prepare_next_draft(
         verifier.tokens_,
         verifier.hidden_,
