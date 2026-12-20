@@ -120,7 +120,7 @@ def test_busy_dsa_rank_fills_graph_without_flat_scheduler_slots() -> None:
     runner = _dsa_runner()
     input_ids = torch.arange(4, dtype=torch.int32)
     manager_table = torch.tensor([[3]], dtype=torch.int32)
-    metadata = _dsa_metadata((manager_table,) * 3, dummy=False)
+    metadata = _dsa_metadata((manager_table, torch.full_like(manager_table, -1), manager_table + 1), dummy=False)
     metadata.new_cache_slots_host_values = []
     metadata.q_cu_seq_lens_host_values = [0, 4]
     metadata.dp_execution_token_counts = (4, 4)
@@ -140,8 +140,10 @@ def test_busy_dsa_rank_fills_graph_without_flat_scheduler_slots() -> None:
             decode_metadata=decode_metadata,
         )
     assert entry.static_metadata.new_cache_slots_host_values == []
-    for table in entry.static_metadata.multi_block_tables:
-        assert table.tolist() == [[3, 0, 0, 0, 0]]
+    swa, c4, c128 = entry.static_metadata.multi_block_tables
+    assert swa.tolist() == [[3, -1, -1, -1, -1]]
+    assert torch.all(c4 == -1)
+    assert c128.tolist() == [[4, -1, -1, -1, -1]]
 
 
 @pytest.mark.parametrize("has_manager_tables", [False, True])

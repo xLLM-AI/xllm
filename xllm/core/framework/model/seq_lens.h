@@ -39,17 +39,6 @@ limitations under the License.
 
 namespace xllm::util {
 
-inline std::vector<torch::Tensor> gather_block_tables(
-    std::vector<std::vector<std::vector<int32_t>>>& tables) {
-  std::vector<torch::Tensor> out;
-  out.reserve(tables.size());
-  for (auto& manager_tables : tables) {
-    pad_2d_vector(manager_tables, -1);
-    out.emplace_back(create_2d_tensor(manager_tables));
-  }
-  return out;
-}
-
 inline int32_t max_len(const Slice<int32_t>& lens) {
   return lens.empty() ? 0 : *std::max_element(lens.begin(), lens.end());
 }

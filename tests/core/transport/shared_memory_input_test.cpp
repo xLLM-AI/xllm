@@ -203,6 +203,58 @@ TYPED_TEST(SharedMemoryFullLeaseInputTest,
   EXPECT_TRUE(decoded.input_params.embedding.full_block_lease_epochs.empty());
 }
 
+TYPED_TEST(SharedMemoryInputTest, PreservesSparseCacheSlotsAcrossShmAndRpc) {
+  TypeParam source;
+  source.token_ids = torch::tensor({11, 23, 31}, torch::kInt32);
+  source.positions = torch::tensor({0, 127, 255}, torch::kInt32);
+  source.input_params.meta.num_sequences = 3;
+  source.input_params.attention.host.q_cu_seq_lens = {0, 1, 2, 3};
+  source.input_params.attention.host.kv_seq_lens = {1, 128, 256};
+  // An empty C1 table cannot move C2 or the private decoder window forward.
+  auto& tables = source.input_params.multi_block_tables;
+  tables = {torch::tensor({{-1, -1}, {11, -1}, {12, 13}}, torch::kInt32),
+            torch::full({3, 1}, -1, torch::kInt32),
+            torch::tensor({-1, 21, 22}, torch::kInt32).view({3, 1}),
+            torch::tensor({31, -1, 33}, torch::kInt32).view({3, 1})};
+
+  proto::PackedForwardInput metadata;
+  butil::IOBuf attachment;
+  ASSERT_TRUE(source.to_packed_attachment(&metadata, attachment));
+  TypeParam lazy;
+  ASSERT_TRUE(lazy.from_packed_attachment(metadata, attachment));
+  attachment.clear();
+  const TypeParam rpc = lazy.to(torch::kCPU, torch::kFloat32);
+
+  const std::string name = "forward_cache_slots_" + std::to_string(getpid());
+  bool creator = false;
+  SharedMemoryTransport writer(
+      name, /*size=*/1 << 20, creator, ForwardType::RAW_INPUT);
+  SharedMemoryTransport reader(
+      name, /*size=*/1 << 20, creator, ForwardType::RAW_INPUT);
+  const auto policy = InputDeviceMaterializationPolicy::DEFER_TO_WORKER_PREPARE;
+  TypeParam decoded;
+  ASSERT_TRUE(writer.input_write(source));
+  ASSERT_TRUE(reader.input_read(decoded, torch::kCPU, policy));
+  ASSERT_EQ(rpc.input_params.multi_block_tables.size(), tables.size());
+  ASSERT_EQ(decoded.input_params.multi_block_tables.size(), tables.size());
+  for (size_t slot = 0; slot < tables.size(); ++slot) {
+    SCOPED_TRACE(slot);
+    EXPECT_TRUE(
+        torch::equal(rpc.input_params.multi_block_tables[slot], tables[slot]));
+    EXPECT_TRUE(torch::equal(decoded.input_params.multi_block_tables[slot],
+                             tables[slot]));
+  }
+
+  // Reusing the receive buffer with a single history table drops old slots.
+  tables.erase(tables.begin() + 1);
+  tables.pop_back();
+  ASSERT_TRUE(writer.input_write(source));
+  ASSERT_TRUE(reader.input_read(decoded, torch::kCPU, policy));
+  ASSERT_EQ(decoded.input_params.multi_block_tables.size(), 2u);
+  EXPECT_TRUE(
+      torch::equal(decoded.input_params.multi_block_tables[1], tables[1]));
+}
+
 TYPED_TEST(SharedMemoryInputTest, RejectsPreviousPackedInputSchema) {
   const TypeParam source = make_input<TypeParam>(make_sparse_role_offsets());
   proto::PackedForwardInput packed;

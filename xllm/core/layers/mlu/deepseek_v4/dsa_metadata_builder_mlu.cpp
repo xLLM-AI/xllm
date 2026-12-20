@@ -116,23 +116,20 @@ void sync_dsa_seq_metadata(AttentionMetadata& attn_metadata,
 torch::Tensor build_decode_slot_mapping(const torch::Tensor& cache_block_table,
                                         const xllm::layer::DSAMetadata& dsa,
                                         int64_t compress_ratio,
-                                        int64_t block_size,
-                                        const torch::Device& device) {
+                                        int64_t block_size) {
   const int64_t batch_size = static_cast<int64_t>(dsa.start_pos_vec.size());
   if (batch_size == 0 || !dsa.input_positions.defined() ||
       dsa.input_positions.numel() == 0) {
-    return torch::empty(
-        {0}, torch::TensorOptions().dtype(torch::kInt32).device(device));
+    return torch::empty({0}, cache_block_table.options());
   }
   CHECK_EQ(static_cast<int64_t>(dsa.query_start_offsets.size()), batch_size + 1)
       << "DSAMetadataBuilderMlu: query_start_offsets size must equal "
          "batch_size + 1.";
 
-  auto block_table_cpu = cache_block_table.contiguous().to(torch::kCPU);
-  auto block_table_acc = block_table_cpu.accessor<int32_t, 2>();
+  auto block_table_acc = cache_block_table.accessor<int32_t, 2>();
   auto pos_cpu = dsa.input_positions.contiguous().to(torch::kCPU);
   auto pos_acc = pos_cpu.accessor<int32_t, 1>();
-  const int64_t block_table_width = block_table_cpu.size(1);
+  const int64_t block_table_width = cache_block_table.size(1);
   std::vector<int32_t> slot_mapping_vec;
   slot_mapping_vec.reserve(static_cast<size_t>(dsa.input_positions.numel()));
   for (int64_t seq_idx = 0; seq_idx < batch_size; ++seq_idx) {
@@ -144,9 +141,7 @@ torch::Tensor build_decode_slot_mapping(const torch::Tensor& cache_block_table,
           block_table_acc[seq_idx], lid, block_size, block_table_width));
     }
   }
-  return torch::tensor(
-      slot_mapping_vec,
-      torch::TensorOptions().dtype(torch::kInt32).device(device));
+  return torch::tensor(slot_mapping_vec, cache_block_table.options());
 }
 
 }  // namespace
@@ -256,13 +251,21 @@ void DSAMetadataBuilderMlu::build_dsa_fields(
       if (group.type == DSACacheType::TOKEN) {
         CHECK_GT(group.ratio, 0)
             << "DSA token cache group " << m << " requires a positive ratio.";
-        process_token_group(raw_bt,
-                            group.ratio,
-                            group.block_size,
-                            ctx_lens,
-                            q_lens_vec,
-                            proc_bt[m],
-                            proc_slots[m]);
+        // Decode writes must see missing history blocks before attention
+        // replaces negative block ids with a safe read address.
+        if (is_decode && group.ratio > 1) {
+          proc_slots[m] = build_decode_slot_mapping(
+              raw_bt, dsa, group.ratio, group.block_size);
+          proc_bt[m] = raw_bt;
+        } else {
+          process_token_group(raw_bt,
+                              group.ratio,
+                              group.block_size,
+                              ctx_lens,
+                              q_lens_vec,
+                              proc_bt[m],
+                              proc_slots[m]);
+        }
         proc_bt[m] = proc_bt[m].clamp_min(/*min=*/0);
       } else {
         CHECK_GE(raw_bt.size(/*dim=*/0), batch_size)
@@ -300,17 +303,6 @@ void DSAMetadataBuilderMlu::build_dsa_fields(
       }
     }
 
-    std::vector<torch::Tensor> decode_slots(manager_num);
-    if (is_decode) {
-      for (int32_t m = 0; m < manager_num; ++m) {
-        const int64_t ratio = static_cast<int64_t>(group_infos[m].ratio);
-        if (group_infos[m].type == DSACacheType::TOKEN && ratio > 1) {
-          decode_slots[m] = build_decode_slot_mapping(
-              proc_bt[m], dsa, ratio, group_infos[m].block_size, target_device);
-        }
-      }
-    }
-
     // Step 3: expand by layer using group_id.
     dsa.block_tables.resize(n_layers);
     dsa.slot_mappings.resize(n_layers);
@@ -322,12 +314,7 @@ void DSAMetadataBuilderMlu::build_dsa_fields(
         int32_t gid = lci[ci].group_id;
         if (gid < manager_num) {
           dsa.block_tables[lid][ci] = proc_bt[gid];
-          torch::Tensor slot_mapping = proc_slots[gid];
-          if (is_decode && lci[ci].type == DSACacheType::TOKEN &&
-              lci[ci].ratio > 1 && decode_slots[gid].defined()) {
-            slot_mapping = decode_slots[gid];
-          }
-          dsa.slot_mappings[lid][ci] = slot_mapping;
+          dsa.slot_mappings[lid][ci] = proc_slots[gid];
         }
       }
     }

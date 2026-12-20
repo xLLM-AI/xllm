@@ -35,6 +35,8 @@ struct CacheTableSlot {
   CachePartitionId partition_id;
   BlockType pool;
   int32_t compression_ratio;
+
+  bool operator==(const CacheTableSlot&) const = default;
 };
 
 // Only grouped attention uses multi_block_tables. Dense attention, recurrent

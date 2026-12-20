@@ -2359,8 +2359,11 @@ def test_attention_backend_reuses_model_quant_mode(monkeypatch: pytest.MonkeyPat
     assert backend.candidate_block_size == cfg.candidate_block_size
 
 
-@pytest.mark.parametrize("ctx_lens", [[0, 1], [1, 0], [0, 2], [2, 0], [0, 0]])
-def test_compressor_mixed_padding_preserves_live_rows(ctx_lens: list[int]) -> None:
+@pytest.mark.parametrize(
+    ("ctx_lens", "c2_pages"),
+    [([0, 1], [0, 1]), ([1, 0], [0, 1]), ([0, 2], [0, 1]), ([2, 0], [0, 1]), ([0, 0], [0, 1]), ([2, 2], [-1, 1])],
+)
+def test_compressor_mixed_padding_preserves_live_rows(ctx_lens: list[int], c2_pages: list[int]) -> None:
     lm = _make_forward_lm(torch.float32, seed=11)
     cfg = lm.cfg
     backend = _make_csa2_backend(cfg)
@@ -2372,7 +2375,7 @@ def test_compressor_mixed_padding_preserves_live_rows(ctx_lens: list[int]) -> No
         multi_block_tables=[
             torch.tensor([[0, 1], [2, 3]], dtype=torch.int32),
             torch.tensor([[0], [1]], dtype=torch.int32),
-            torch.tensor([[0], [1]], dtype=torch.int32),
+            torch.tensor(c2_pages, dtype=torch.int32).view(-1, 1),
         ],
         kv_seq_lens=ctx_lens,
         q_cu_seq_lens=[0, 1, 2],
@@ -2390,7 +2393,7 @@ def test_compressor_mixed_padding_preserves_live_rows(ctx_lens: list[int]) -> No
     backend._run_compressor(layer, ctx, dsa, CSA2SharedRuntime())
     kv, scores = layer.compress_kv_score(ctx.x)
     for seq, length in enumerate(ctx_lens):
-        if length == 0:
+        if length == 0 or c2_pages[seq] < 0:
             for name in ("key", "index"):
                 assert torch.equal(getattr(caches[2], name)[seq], before[name][seq])
             for name in ("compress_kv_state", "compress_score_state"):
@@ -2563,6 +2566,21 @@ def test_native_target_graph_refreshes_tables_across_kv_lengths() -> None:
             expected = (first_page + positions // 128 % ring_width) * 128 + positions % 128
             assert slots.tolist() == [*expected.tolist(), -1, -1]
         assert dsa.block_tables[0][0].data_ptr() == tables[1].data_ptr()
+    # Replace C1 with a single missing page after a longer replay. Both SWA
+    # slots and C2 still serve the request across the page boundary.
+    metadata.multi_block_tables = (ring + 30, torch.full_like(c1[:, :1], -1), c1[:, :1], ring + 40)
+    preparation = runner.prepare_execution(inputs, metadata)
+    assert preparation is not None
+    runner._fill_entry(
+        entry, inputs, positions, preparation.metadata, None, decode_metadata=preparation.decode_metadata
+    )
+    dsa = backend._build_prepared_graph_metadata(static, prepared)
+    assert torch.all(dsa.slot_mappings[0][backend._cache_mappings[0][1].cmp_cache_idx] == -1)
+    assert dsa.slot_mappings[1][backend._cache_mappings[1][1].cmp_cache_idx][0] == 40 * 128 + 63
+    for layer, first_page in ((0, 41), (2, 51)):
+        slots = dsa.slot_mappings[layer][backend._cache_mappings[layer][1].ori_cache_idx]
+        expected = (first_page + positions // 128) * 128 + positions % 128
+        assert slots.tolist() == [*expected.tolist(), -1, -1]
     metadata.raw_dp_execution_token_counts = (0, 6, 6, 6)
     metadata.multi_block_tables = ()
     metadata.block_table = torch.zeros(1, 1, dtype=torch.int32)
@@ -2575,7 +2593,7 @@ def test_native_target_graph_refreshes_tables_across_kv_lengths() -> None:
     assert preparation is not None
     runner._fill_entry(entry, inputs, inputs, preparation.metadata, None, decode_metadata=preparation.decode_metadata)
     assert backend._build_prepared_graph_metadata(static, prepared).seq_lens.tolist() == [0] * 8
-    assert all(table[:, 0].count_nonzero() == 0 for table in tables)
+    assert all(table.count_nonzero() == 0 for table in tables)
 
 
 @pytest.mark.parametrize("decoder_swa_start_layer", [None, 4])

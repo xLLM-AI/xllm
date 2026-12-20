@@ -323,15 +323,16 @@ def _token_cache_slots(
     table_indices: torch.Tensor,
     mask: torch.Tensor | None,
 ) -> torch.Tensor:
-    if block_table is None or cache is None:
+    if block_table is None or cache is None or block_table.numel() == 0:
         return torch.full_like(cache_positions, -1)
-    if block_table.numel() == 0:
-        return torch.full_like(cache_positions, -1)
+    # History writes cannot wrap like SWA reads or redirect missing pages to page zero.
     block_size = cache.size(1)
-    slots = _cache_slots(block_table, table_indices, cache_positions, block_size)
+    columns = torch.div(cache_positions, block_size, rounding_mode="floor")
+    blocks = block_table[table_indices, columns.clamp(0, block_table.size(1) - 1)].to(torch.int64)
+    valid = (blocks >= 0) & (columns >= 0) & (columns < block_table.size(1))
     if mask is not None:
-        slots = torch.where(mask, slots, -1)
-    return slots
+        valid &= mask
+    return torch.where(valid, blocks * block_size + cache_positions % block_size, -1)
 
 
 _GRAPH_TOKEN_CAPACITY_SERVING_CAP = 32768

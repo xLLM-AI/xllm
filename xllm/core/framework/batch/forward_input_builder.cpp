@@ -20,7 +20,6 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -31,6 +30,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/common/constants.h"
 #include "core/common/metrics.h"
 #include "core/framework/batch/shared_kv_mapping_tracker.h"
 #include "core/framework/model/model_args.h"
@@ -40,6 +40,7 @@ limitations under the License.
 #include "core/framework/sampling/sampling_params.h"
 #include "core/kv_cache/block/block_manager.h"
 #include "core/kv_cache/block/static_kv_block_pool.h"
+#include "core/kv_cache/layout/cache_table_layout.h"
 #include "core/kv_cache/transfer/pd_cache_transfer.h"
 #if defined(USE_MUSA)
 #include "layers/common/attention_metadata.h"
@@ -79,9 +80,7 @@ ForwardInputBuilder::ForwardInputBuilder(
       thread_pool_(thread_pool),
       batch_id_(data.batch_id),
       shared_kv_mapping_tracker_(mapping_tracker) {
-  build_swa_replay_ = options_.build_execution_batch && args_ != nullptr &&
-                      !data.forward_type.is_decode() &&
-                      args_->enable_swa_bounded_replay();
+  const CacheTableLayout* layout = nullptr;
   const size_t reserve_size = 1024;
   size_t token_reserve = 0;
   size_t block_reserve = 0;
@@ -91,8 +90,22 @@ ForwardInputBuilder::ForwardInputBuilder(
     token_reserve +=
         std::min(sequence->num_need_compute_tokens(),
                  static_cast<size_t>(allowed_max_tokens_[sequence_idx]));
-    block_reserve += sequence->kv_state().num_blocks(BlockType::KV);
+    const auto& kv_state = sequence->kv_state();
+    block_reserve += kv_state.num_blocks(BlockType::KV);
+    const auto* tables = kv_state.cache_tables().get();
+    if (tables && tables != layout) {
+      CHECK(!layout || layout->slots() == tables->slots())
+          << "Incompatible cache table bindings in one batch";
+      layout = tables;
+    }
   }
+  if (layout || block_reserve == 0) {
+    prepare_cache_tables(layout);
+  }
+  build_swa_replay_ = options_.build_execution_batch && args_ != nullptr &&
+                      !data.forward_type.is_decode() &&
+                      (layout ? layout->decoder_window() != nullptr
+                              : args_->enable_swa_bounded_replay());
   use_multithread_ = thread_pool_ &&
                      sequences_.size() >= thread_pool_->size() &&
                      token_reserve >= kMultithreadTokenThreshold;
@@ -123,6 +136,40 @@ ForwardInputBuilder::ForwardInputBuilder(
   state_.mtp_bootstrap_embeddings.reserve(data.sequences.size());
   state_.mtp_bootstrap_row_idxes.reserve(data.sequences.size());
   state_.batch_forward_type = data.forward_type;
+}
+
+void ForwardInputBuilder::prepare_cache_tables(const CacheTableLayout* layout) {
+  const auto append_table = [&](const auto& partition) {
+    auto& rows = cache_rows_.emplace_back();
+    rows.reserve(sequences_.size());
+    size_t width = 1;
+    for (const auto* sequence : sequences_) {
+      const auto blocks = sequence->kv_state().blocks(partition);
+      rows.push_back(blocks);
+      width = std::max(width, blocks.size());
+    }
+    multi_block_tables_.emplace_back(torch::empty(
+        {static_cast<int64_t>(rows.size()), static_cast<int64_t>(width)},
+        detail::pinned_cpu_options(torch::kInt32)));
+  };
+  if (layout) {
+    cache_rows_.reserve(layout->slots().size());
+    multi_block_tables_.reserve(layout->slots().size());
+    for (const auto& slot : layout->slots()) {
+      append_table(slot.partition_id);
+    }
+    return;
+  }
+
+  // Legacy callers mount blocks by pool without a model layout. Resolve
+  // their order once across the batch, never independently per request.
+  for (const auto type : kMultiBlockExportOrder) {
+    if (std::ranges::any_of(sequences_, [type](const auto* sequence) {
+          return sequence->kv_state().num_blocks(type) != 0;
+        })) {
+      append_table(type);
+    }
+  }
 }
 
 void ForwardInputBuilder::process_sequences_multithreaded() {
@@ -298,22 +345,6 @@ void ForwardInputBuilder::process_sequences_multithreaded() {
     }
     append(state_.paged_kv_indices, state.paged_kv_indices);
     append(state_.paged_kv_last_page_len, state.paged_kv_last_page_len);
-
-    if (!state.multi_block_tables.empty()) {
-      if (state_.multi_block_tables.empty()) {
-        state_.multi_block_tables.resize(state.multi_block_tables.size());
-      }
-      CHECK_EQ(state_.multi_block_tables.size(),
-               state.multi_block_tables.size())
-          << "multi_block_tables manager count mismatch while merging thread "
-             "states. dst_manager_num="
-          << state_.multi_block_tables.size()
-          << ", src_manager_num=" << state.multi_block_tables.size();
-      for (size_t m = 0; m < state.multi_block_tables.size(); ++m) {
-        auto& dst_mgr_tables = state_.multi_block_tables[m];
-        append(dst_mgr_tables, state.multi_block_tables[m]);
-      }
-    }
   }
 }
 
@@ -384,7 +415,7 @@ void ForwardInputBuilder::process_single_sequence(int32_t seq_index,
         sequence->stage() == SequenceStage::DECODE);
   }
 
-  setup_kv_cache_info(sequence, q_seq_len, state);
+  setup_kv_cache_info(seq_index, q_seq_len, state);
 }
 
 void ForwardInputBuilder::extract_tokens_and_positions(Sequence* sequence,
@@ -565,13 +596,26 @@ void ForwardInputBuilder::handle_sampling_parameters(Sequence* sequence,
   }
 }
 
-void ForwardInputBuilder::setup_kv_cache_info(Sequence* sequence,
+void ForwardInputBuilder::setup_kv_cache_info(int32_t seq_index,
                                               uint32_t q_seq_len,
                                               BuilderState& state) {
-  auto& kv_state = sequence->kv_state();
+  auto& kv_state = sequences_[seq_index]->kv_state();
   const size_t n_kv_cache_tokens = kv_state.kv_cache_tokens_num();
   const size_t seq_len = n_kv_cache_tokens + q_seq_len;
   kv_state.set_kv_cache_tokens_num(seq_len);
+
+  if (!multi_block_tables_.empty()) {
+    for (size_t slot = 0; slot < multi_block_tables_.size(); ++slot) {
+      auto& table = multi_block_tables_[slot];
+      const auto blocks = cache_rows_[slot][seq_index];
+      auto* row = table.data_ptr<int32_t>() + seq_index * table.size(1);
+      for (const auto& block : blocks) {
+        *row++ = block.id();
+      }
+      std::fill_n(row, table.size(1) - blocks.size(), kPadSlotId);
+    }
+    return;
+  }
 
   const auto blocks = kv_state.blocks(/*type=*/BlockType::KV);
   const auto shared_block =
@@ -601,42 +645,6 @@ void ForwardInputBuilder::setup_kv_cache_info(Sequence* sequence,
                                             &state.full_block_slot_rows,
                                             &state.full_block_lease_epochs);
       }
-    }
-  }
-  std::array<Slice<Block>, kMultiBlockExportOrder.size() + 1> grouped_blocks;
-  size_t group_count = 0;
-  for (const BlockType type : kMultiBlockExportOrder) {
-    const auto group = kv_state.blocks(type);
-    if (!group.empty()) {
-      grouped_blocks[group_count++] = group;
-    }
-  }
-  if (args_ != nullptr && args_->enable_swa_bounded_replay()) {
-    const auto window = kv_state.secondary_window_blocks();
-    if (!window.empty()) {
-      grouped_blocks[group_count++] = window;
-    }
-  }
-  if (group_count != 0) {
-    if (state.multi_block_tables.empty()) {
-      state.multi_block_tables.resize(group_count);
-    }
-    CHECK_EQ(state.multi_block_tables.size(), group_count);
-    for (size_t m = 0; m < group_count; ++m) {
-      auto& block_ids = state.multi_block_tables[m].emplace_back();
-      block_ids.reserve(grouped_blocks[m].size());
-      for (const Block& block : grouped_blocks[m]) {
-        block_ids.push_back(block.id());
-      }
-    }
-    return;
-  }
-
-  // Keep [manager][batch][block_ids] row-aligned even if a sequence has no
-  // composite blocks.
-  if (!state.multi_block_tables.empty()) {
-    for (auto& mgr_tables : state.multi_block_tables) {
-      mgr_tables.emplace_back();
     }
   }
 
@@ -805,8 +813,7 @@ ForwardInput ForwardInputBuilder::build_forward_input() {
         input_params.attention.host.shared_full_slot_mapping;
   }
 
-  input_params.multi_block_tables =
-      util::gather_block_tables(state_.multi_block_tables);
+  input_params.multi_block_tables = std::move(multi_block_tables_);
 
   if (!input_embeddings_vec_.empty()) {
     input_params.embedding.input_embedding = torch::cat(input_embeddings_vec_);

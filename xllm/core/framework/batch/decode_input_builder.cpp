@@ -27,6 +27,14 @@ limitations under the License.
 #include "core/util/tensor_helper.h"
 
 namespace xllm {
+namespace {
+
+Slice<int32_t> block_table_row(const torch::Tensor& table, size_t request_id) {
+  const size_t width = static_cast<size_t>(table.size(1));
+  return {table.const_data_ptr<int32_t>() + request_id * width, width};
+}
+
+}  // namespace
 
 DecodeBatchContext make_decode_batch_context(const ForwardInput& input) {
   DecodeBatchContext ctx;
@@ -50,24 +58,11 @@ DecodeBatchContext make_decode_batch_context(const ForwardInput& input) {
   CHECK_GE(ctx.kv_seq_lens.size(), static_cast<size_t>(ctx.num_requests));
   const auto& multi_block_tables = input.input_params.multi_block_tables;
   if (!multi_block_tables.empty()) {
-    const size_t num_managers = multi_block_tables.size();
-    ctx.multi_block_tables_owner.reserve(num_managers);
-    ctx.multi_block_tables.resize(num_managers);
-    for (size_t m = 0; m < num_managers; ++m) {
-      const auto& block_table = multi_block_tables[m];
-      CHECK_EQ(block_table.dim(), 2);
-      CHECK_LE(ctx.num_requests, block_table.size(/*dim=*/0));
-      const auto& manager_table = ctx.multi_block_tables_owner.emplace_back(
-          to_cpu_contiguous(block_table));
-      ctx.multi_block_tables[m].reserve(static_cast<size_t>(ctx.num_requests));
-      const Slice<int32_t> flat_block_table = tensor_slice(manager_table);
-      const size_t request_stride = static_cast<size_t>(manager_table.size(1));
-      for (int32_t req_id = 0; req_id < ctx.num_requests; ++req_id) {
-        const size_t request_offset =
-            static_cast<size_t>(req_id) * request_stride;
-        ctx.multi_block_tables[m].emplace_back(flat_block_table.slice(
-            request_offset, request_offset + request_stride));
-      }
+    ctx.multi_block_tables.reserve(multi_block_tables.size());
+    for (const auto& table : multi_block_tables) {
+      CHECK_EQ(table.dim(), 2);
+      CHECK_LE(ctx.num_requests, table.size(0));
+      ctx.multi_block_tables.emplace_back(to_cpu_contiguous(table));
     }
     return ctx;
   }
@@ -110,12 +105,11 @@ void prepare_decode_buffers(DecodeBuildBuffers& buffers,
   if (emit_block_tables) {
     buffers.out_kv_seq_lens.reserve(num_requests);
     buffers.out_q_cu_seq_lens_.reserve(num_requests + 1);
-    if (!ctx.multi_block_tables.empty()) {
-      buffers.out_multi_block_tables.resize(ctx.multi_block_tables.size());
-      for (std::vector<std::vector<int32_t>>& manager_tables :
-           buffers.out_multi_block_tables) {
-        manager_tables.reserve(num_requests);
-      }
+    buffers.out_multi_block_tables.reserve(ctx.multi_block_tables.size());
+    for (const auto& table : ctx.multi_block_tables) {
+      auto& out = buffers.out_multi_block_tables.emplace_back();
+      out.width = table.size(1);
+      out.block_ids.reserve(num_requests * out.width);
     }
     const size_t block_table_stride =
         static_cast<size_t>(ctx.block_table_stride);
@@ -149,15 +143,19 @@ int32_t append_decode_token(const DecodeBatchContext& ctx,
   const size_t request_offset = request_id * request_stride;
   const bool use_ring_table = !ctx.multi_block_tables.empty();
   const Slice<int32_t> flat_block_table_slice =
-      use_ring_table ? ctx.multi_block_tables.front()[request_id]
-                     : ctx.block_tables.slice(request_offset,
-                                              request_offset + request_stride);
+      use_ring_table
+          ? block_table_row(ctx.multi_block_tables.front(), request_id)
+          : ctx.block_tables.slice(request_offset,
+                                   request_offset + request_stride);
   int32_t cache_slot;
   if (token_input.cache_slot_override) {
     cache_slot = *token_input.cache_slot_override;
   } else if (use_ring_table) {
-    cache_slot = util::compute_slot_mapping</*Ring=*/true>(
-        flat_block_table_slice, cache_position, block_size);
+    cache_slot =
+        util::slot_for_position</*Ring=*/true>(flat_block_table_slice,
+                                               cache_position,
+                                               block_size,
+                                               flat_block_table_slice.size());
   } else {
     cache_slot = util::compute_slot_mapping</*Ring=*/false>(
         flat_block_table_slice, cache_position, block_size);
@@ -195,11 +193,11 @@ void append_decode_request(const DecodeBatchContext& ctx,
   }
   buf.out_q_cu_seq_lens_.emplace_back(buf.out_positions.size());
   if (!ctx.multi_block_tables.empty()) {
-    const size_t num_managers = ctx.multi_block_tables.size();
-    for (size_t manager = 0; manager < num_managers; ++manager) {
-      const auto& table = ctx.multi_block_tables[manager][request_id];
-      buf.out_multi_block_tables[manager].emplace_back(table.begin(),
-                                                       table.end());
+    for (size_t slot = 0; slot < ctx.multi_block_tables.size(); ++slot) {
+      const auto row =
+          block_table_row(ctx.multi_block_tables[slot], request_id);
+      auto& ids = buf.out_multi_block_tables[slot].block_ids;
+      ids.insert(ids.end(), row.begin(), row.end());
     }
     return;
   }
@@ -335,8 +333,13 @@ void build_decode_metadata(ModelParams& input_params, DecodeBuildBuffers& buf) {
   meta.q_max_seq_len = util::max_query_len(q_cu_seq_lens);
   update_kv_lengths_and_slots(input_params, buf);
   if (!buf.out_multi_block_tables.empty()) {
-    input_params.multi_block_tables =
-        util::gather_block_tables(buf.out_multi_block_tables);
+    auto& tables = input_params.multi_block_tables;
+    tables.clear();
+    tables.reserve(buf.out_multi_block_tables.size());
+    for (const auto& table : buf.out_multi_block_tables) {
+      tables.emplace_back(make_pinned_cpu_tensor(table.block_ids)
+                              .view({meta.num_sequences, table.width}));
+    }
     input_params.attention.host.block_tables = torch::Tensor();
   } else if (buf.out_block_table_stride > 0) {
     const int32_t num_block_tables = static_cast<int32_t>(

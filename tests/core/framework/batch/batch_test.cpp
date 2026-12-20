@@ -47,6 +47,7 @@ limitations under the License.
 #include "core/kv_cache/block/composite_block_manager.h"
 #include "core/kv_cache/block/concurrent_block_manager_impl.h"
 #include "core/kv_cache/events/kv_cache_event_journal.h"
+#include "core/kv_cache/layout/cache_table_layout.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/prefix/block_hasher.h"
@@ -645,6 +646,113 @@ TEST(BatchTest, DeepseekV4ExportsTablesInCacheOrder) {
     }
     EXPECT_EQ(tables.back().item<int32_t>(), blocks[2].id());
   }
+}
+
+TEST(BatchTest, BoundCacheTablesKeepEmptyRowsAndSlotsAcrossThreads) {
+  constexpr uint32_t kQueryTokens = 32768;
+  constexpr int32_t kBlockSize = kQueryTokens / 2;
+  ScopedPrefillChunkStride chunk_stride(kQueryTokens);
+  ModelArgs args;
+  args.model_type("deepseek_v41")
+      .n_layers(2)
+      .sliding_window(kBlockSize)
+      .compress_ratios({1, 2})
+      .kv_source_layer_ids({0, 1})
+      .enable_swa_bounded_replay(true);
+  const auto partitions = test::grouped_cache_partitions(
+      kBlockSize, kBlockSize, {{1, true}, {2, true}});
+  const auto layout = CacheTableLayout(args).bind("", partitions);
+  const auto& slots = layout->slots();
+  ASSERT_EQ(slots.size(), 4u);
+
+  BlockManager::Options options;
+  options.num_blocks(8).block_size(kBlockSize).enable_prefix_cache(false);
+  BlockManagerImpl window_pool(options);
+  options.block_size(kQueryTokens);
+  BlockManagerImpl history_pool(options);
+  const auto windows = window_pool.allocate(6);
+  const auto history = history_pool.allocate(2);
+  ASSERT_EQ(windows.size(), 6u);
+  ASSERT_EQ(history.size(), 2u);
+
+  // Two sequences reach the parallel threshold, with one row per thread.
+  const auto build = [&](ThreadPool* pool) {
+    Sequence first = make_basic_sequence(std::vector<int32_t>(kQueryTokens, 1));
+    Sequence second =
+        make_basic_sequence(std::vector<int32_t>(kQueryTokens, 2));
+    for (auto* sequence : {&first, &second}) {
+      auto& state = sequence->kv_state();
+      state.bind_cache_tables(layout);
+      state.bind_partition(slots[0].partition_id, CacheRetention::WINDOW);
+      state.bind_partition(slots[1].partition_id, CacheRetention::HISTORY);
+      state.bind_partition(slots[2].partition_id, CacheRetention::HISTORY);
+      state.bind_partition(slots[3].partition_id, CacheRetention::WINDOW);
+    }
+    // The encoder window is absent in the first row. C1 is absent in both.
+    second.kv_state().add_blocks(slots[0].partition_id,
+                                 {windows[2], windows[3]});
+    first.kv_state().add_blocks(slots[2].partition_id, {history[0]});
+    second.kv_state().add_blocks(slots[2].partition_id, {history[1]});
+    first.kv_state().add_blocks(slots[3].partition_id, {Block(), windows[4]});
+    second.kv_state().add_blocks(slots[3].partition_id, {windows[5]});
+    Batch batch;
+    batch.add(&first, kQueryTokens);
+    batch.add(&second, kQueryTokens);
+    return batch.prepare_forward_input(args, pool);
+  };
+
+  const auto serial = build(nullptr);
+  ThreadPool thread_pool(/*num_threads=*/2);
+  const auto parallel = build(&thread_pool);
+  ASSERT_EQ(parallel.token_ids.numel(), 2 * kQueryTokens);
+  const auto& tables = serial.input_params.multi_block_tables;
+  ASSERT_EQ(tables.size(), 4u);
+  EXPECT_TRUE(
+      torch::equal(tables[0],
+                   torch::tensor({{-1, -1}, {windows[2].id(), windows[3].id()}},
+                                 torch::kInt32)));
+  EXPECT_TRUE(torch::equal(tables[1], torch::full({2, 1}, -1, torch::kInt32)));
+  EXPECT_TRUE(torch::equal(
+      tables[2],
+      torch::tensor({history[0].id(), history[1].id()}, torch::kInt32)
+          .view({2, 1})));
+  EXPECT_TRUE(
+      torch::equal(tables[3],
+                   torch::tensor({{-1, windows[4].id()}, {windows[5].id(), -1}},
+                                 torch::kInt32)));
+  const auto& merged = parallel.input_params.multi_block_tables;
+  ASSERT_EQ(merged.size(), tables.size());
+  for (size_t slot = 0; slot < tables.size(); ++slot) {
+    EXPECT_TRUE(torch::equal(merged[slot], tables[slot])) << "slot " << slot;
+  }
+}
+
+TEST(BatchTest, BoundC128HistoryFollowsAnEmptyWindow) {
+  ModelArgs args;
+  args.model_type("deepseek_v4").n_layers(1).compress_ratios({128});
+  const auto partitions =
+      test::grouped_cache_partitions(128, 128, {{128, true}});
+  const auto layout = CacheTableLayout(args).bind("", partitions);
+  const auto& slots = layout->slots();
+  ASSERT_EQ(slots.size(), 2u);
+  BlockManager::Options options;
+  options.num_blocks(2).block_size(128 * 128).enable_prefix_cache(false);
+  BlockManagerImpl manager(options);
+  const auto history = manager.allocate(1);
+  ASSERT_EQ(history.size(), 1u);
+  Sequence sequence = make_basic_sequence(std::vector<int32_t>(128, 1));
+  auto& state = sequence.kv_state();
+  state.bind_cache_tables(layout);
+  state.bind_partition(slots[0].partition_id, CacheRetention::WINDOW);
+  state.bind_partition(slots[1].partition_id, CacheRetention::HISTORY);
+  state.add_blocks(slots[1].partition_id, history);
+
+  Batch batch(&sequence);
+  const auto input = batch.prepare_forward_input(args);
+  const auto& tables = input.input_params.multi_block_tables;
+  ASSERT_EQ(tables.size(), 2u);
+  EXPECT_TRUE(torch::equal(tables[0], torch::full({1, 1}, -1, torch::kInt32)));
+  EXPECT_EQ(tables[1].item<int32_t>(), history[0].id());
 }
 
 TEST(BatchTest, PDPlanPinsEveryPartitionAfterSequenceReset) {
