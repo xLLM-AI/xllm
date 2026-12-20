@@ -35,6 +35,7 @@ from xllm_kernel.ops.normalization import rms_norm_cast
 from scripts.logger import logger
 from xllm.python import distributed as _distributed
 from xllm.python import kernels
+from xllm.python.attention.dsa_metadata import decoder_swa_start_layer
 from xllm.python.device_stream import get_device_stream
 from xllm.python.distributed.collectives import DecodeTpCollectives, EngramTpAllGather, decode_tp_all_reduce
 from xllm.python.layers.attention import Attention
@@ -1179,12 +1180,12 @@ class DeepseekV41Model(nn.Module):
         self._decode_tp_collectives: DecodeTpCollectives | None = None
         self.decoder_replay_cut = cfg.n_layers
         self._logged_decoder_paths: set[str] = set()
-        if config and config.get("enable_swa_bounded_replay") and cfg.kv_source_layer_ids:
-            last_source = max(cfg.kv_source_layer_ids)
+        decoder_start = decoder_swa_start_layer(config or {}, cfg.kv_source_layer_ids)
+        if decoder_start is not None:
             last_engram = max(cfg.engram_layer_ids, default=-1)
-            if last_engram >= last_source:
+            if last_engram >= decoder_start:
                 raise ValueError("DeepSeek-V4.1 SWA bounded replay needs Engram layers before the final KV source")
-            self.decoder_replay_cut = last_source
+            self.decoder_replay_cut = decoder_start
         self.engram_layout: EngramLayout | None = None
         self.engram_hash: EngramHashState | None = None
         self.engram_gate_unrotate = None

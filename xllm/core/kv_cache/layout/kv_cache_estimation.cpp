@@ -238,32 +238,33 @@ DeepSeekV4KVCacheEstimateCost estimate_dsv4_kv_cache_cost(
   int64_t c4_bytes = 0;
   int64_t c128_bytes = 0;
   for (const auto& partition : layout.grouped_partitions()) {
-    const int64_t bytes = layout.grouped_block_bytes(partition);
-    if (partition.is_sliding_window()) {
+    const BlockType pool = layout.cache_tables().pool(partition.id());
+    const int64_t bytes = layout.bytes_per_unit(pool);
+    if (pool == BlockType::SWA) {
       cost.swa_bytes_per_block = bytes;
       continue;
     }
     const int64_t layers = static_cast<int64_t>(
         partition.find_component(CacheComponentRole::KEY)->layers.size());
-    switch (partition.compression_ratio()) {
-      case 1:
+    switch (pool) {
+      case BlockType::C1:
         cost.n_c1_layers = layers;
         c1_bytes = bytes;
         break;
-      case 2:
+      case BlockType::C2:
         cost.n_c2_layers = layers;
         c2_bytes = bytes;
         break;
-      case 4:
+      case BlockType::C4:
         cost.n_c4_layers = layers;
         c4_bytes = bytes;
         break;
-      case 128:
+      case BlockType::C128:
         cost.n_c128_layers = layers;
         c128_bytes = bytes;
         break;
       default:
-        LOG(FATAL) << "Unsupported compressed cache ratio";
+        LOG(FATAL) << "Unsupported history pool";
     }
   }
   cost.constant_swa_bytes = cost.swa_count * cost.swa_bytes_per_block;

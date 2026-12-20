@@ -47,6 +47,7 @@ limitations under the License.
 
 namespace xllm {
 
+class CacheTableLayout;
 class Sequence;
 class KVCacheState;
 class StaticKVBlockPool;
@@ -59,7 +60,6 @@ class BlockManager {
     PROPERTY(uint32_t, num_blocks) = 0;
     PROPERTY(int32_t, block_size) = 0;
     PROPERTY(bool, enable_prefix_cache) = true;
-    PROPERTY(bool, enable_swa_bounded_replay) = false;
     PROPERTY(bool, enable_disagg_pd) = false;
     // Token-level sliding window size for composite SWA allocation.
     PROPERTY(uint32_t, sliding_window_size) = 0;
@@ -71,6 +71,7 @@ class BlockManager {
     PROPERTY(uint32_t, max_tokens_per_batch) = 0;
     // For CompositeBlockManager (passed from upstream).
     PROPERTY(std::vector<PagedCachePartition>, grouped_partitions) = {};
+    PROPERTY(std::shared_ptr<const CacheTableLayout>, cache_tables);
     PROPERTY(uint32_t, max_seqs_per_batch) = 0;
     PROPERTY(size_t, num_lookahead_tokens) = 0;
     // Physical pool/protocol category; never the runtime partition identity.

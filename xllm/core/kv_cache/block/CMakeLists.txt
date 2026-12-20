@@ -93,6 +93,7 @@ cc_library(
     :kv_cache_block
     :cache_allocation_snapshots
     :cache_restore
+    :cache_table_layout
     :static_kv_layout
     :request
     glog::glog

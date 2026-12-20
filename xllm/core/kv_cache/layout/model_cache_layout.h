@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "core/kv_cache/layout/cache_allocation_row.h"
 #include "core/kv_cache/layout/cache_layout_types.h"
+#include "core/kv_cache/layout/cache_table_layout.h"
 #include "core/kv_cache/layout/paged_cache_partition.h"
 #include "core/kv_cache/layout/recurrent_cache_partition.h"
 #include "framework/model/model_args.h"
@@ -146,6 +147,7 @@ class ModelCacheLayout final {
   const std::optional<PagedCachePartition>& paged_partition() const {
     return paged_partition_;
   }
+  const CacheTableLayout& cache_tables() const { return cache_tables_; }
   const std::vector<PagedCachePartition>& grouped_partitions() const {
     return grouped_partitions_;
   }
@@ -230,6 +232,7 @@ class ModelCacheLayout final {
                                 const CacheLayoutOptions& options);
   void initialize_costs();
 
+  CacheTableLayout cache_tables_;
   LayerCacheTable layer_table_;
   torch::ScalarType dtype_;
   torch::ScalarType kv_dtype_;

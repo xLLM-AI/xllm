@@ -60,6 +60,7 @@ cc_library(
     :kv_cache_block_types
     :pd_cache_transfer
     :cache_restore
+    :cache_table_layout
     :tokenizer
     :chat_template
     :multimodal

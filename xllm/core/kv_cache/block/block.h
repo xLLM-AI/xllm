@@ -47,8 +47,8 @@ enum class BlockType : int8_t {
   SWA = 1,  // DSV4 sliding window, exported to multi_block_tables[0]
   C1 = 6,
   C2 = 7,
-  C4 = 2,         // DSV4 compressed, exported to multi_block_tables[1]
-  C128 = 3,       // DSV4 compressed, exported to multi_block_tables[2]
+  C4 = 2,
+  C128 = 3,
   EMBEDDING = 4,  // per-sequence spec-decode embedding-row slot, exported via
                   // get_embedding_block_id() (embedding_ids). Value kept at 4
                   // for proto BlockType wire compatibility.
@@ -58,7 +58,7 @@ enum class BlockType : int8_t {
                   // group for the conv/ssm recurrent-state KV tensors.
 };
 
-// Fixed column order of worker multi_block_tables. The exported tables must
+// Only active history pools follow SWA. The exported tables must
 // follow this order so they line up with the worker-side DSA group_infos; it
 // must never depend on std::map iteration order or config traversal order.
 // Request-local window partitions follow these groups in worker tables only.

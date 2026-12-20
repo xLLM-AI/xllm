@@ -247,7 +247,7 @@ class DeepseekV4Base {
     const auto& args = context.get_model_args();
     layer::DSAMetadataBuilder::build_cache_info(
         std::span(args.compress_ratios()).first(args.n_layers()),
-        context.cache_history_ratios(),
+        context.cache_tables(),
         KVCacheConfig::get_instance().block_size(),
         caches_info_,
         group_infos_);

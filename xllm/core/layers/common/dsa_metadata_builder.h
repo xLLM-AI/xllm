@@ -22,6 +22,7 @@ limitations under the License.
 #include <vector>
 
 namespace xllm {
+class CacheTableLayout;
 class ModelParams;
 struct DSACacheInfo;
 struct DSAGroupInfo;
@@ -34,7 +35,7 @@ class DSAMetadataBuilder {
  public:
   static void build_cache_info(
       std::span<const int32_t> layer_ratios,
-      std::span<const int32_t> history_ratios,
+      const CacheTableLayout& cache_tables,
       int32_t block_size,
       std::vector<std::vector<DSACacheInfo>>& caches_info,
       std::vector<DSAGroupInfo>& group_infos);

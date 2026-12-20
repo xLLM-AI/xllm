@@ -92,6 +92,12 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
   if (model_layout.is_grouped()) {
     options.grouped_partitions(build_grouped_cache_partitions(
         model_id, model_layout, options.block_size()));
+    options.cache_tables(model_layout.cache_tables().bind(
+        model_id, options.grouped_partitions()));
+    if (options.cache_tables()->decoder_window()) {
+      CHECK_GT(kv_cache_capacity.c1_count(), 0);
+      CHECK_GT(kv_cache_capacity.c2_count(), 0);
+    }
     options.swa_blocks_per_seq(static_cast<uint32_t>(util::ceil_div<int64_t>(
         options.grouped_partitions().front().sliding_window(),
         physical_block_size)));
@@ -167,13 +173,13 @@ KVCacheManagerFactoryResult KVCacheManagerFactory::create(
   std::optional<RecurrentCachePartition> recurrent_partition;
   if (options.grouped_partitions().empty()) {
     paged_partition =
-        build_paged_cache_partition(CachePartitionId{model_id, 0},
+        build_paged_cache_partition(model_id,
                                     model_layout,
                                     options.block_size(),
                                     options.enable_prefix_cache());
     if (options.enable_linear_state()) {
       recurrent_partition = build_recurrent_cache_partition(
-          CachePartitionId{model_id, 1},
+          model_id,
           model_layout,
           options.linear_state_chunk_stride(),
           options.enable_prefix_cache() && !options.instance_is_decode());

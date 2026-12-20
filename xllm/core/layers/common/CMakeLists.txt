@@ -61,6 +61,7 @@ cc_library(
     "-Wl,--whole-archive"
     "-Wl,--no-whole-archive"
     :kv_cache
+    :cache_table_layout
     :block
     :prefix_cache
     :parallel_state

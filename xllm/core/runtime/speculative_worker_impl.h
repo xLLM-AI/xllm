@@ -55,10 +55,8 @@ class SpeculativeModelWorkerImpl final : public BaseWorker {
         target_context_(target_context) {}
 
   bool init_model(ModelContext& context) override {
-    // Draft inputs carry the target's block tables even when the draft only
-    // executes a subset of its compression ratios.
     if (target_context_ != nullptr) {
-      context.set_cache_history_ratios(target_context_->cache_history_ratios());
+      context.inherit_cache_tables(*target_context_);
     }
     return BaseWorker::init_model(context);
   }
