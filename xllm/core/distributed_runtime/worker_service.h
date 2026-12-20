@@ -174,7 +174,7 @@ class WorkerService : public proto::DistributeWorker {
 
   Status prepare_kv_cache_allocation(
       const proto::AllocateKVCacheRequest& request,
-      KVCacheShape* shape) const;
+      KVCacheAllocation* allocation) const;
 
   void allocate_kv_cache(::google::protobuf::RpcController* controller,
                          const proto::AllocateKVCacheRequest* request,

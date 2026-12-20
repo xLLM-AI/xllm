@@ -266,6 +266,18 @@ bool DraftModelSpecWorkerImpl::init_model(const std::string& model_weights_path,
   return result;
 }
 
+std::shared_ptr<const ModelCacheLayout>
+DraftModelSpecWorkerImpl::resolve_cache_layout(
+    const KVCacheShape& shape,
+    std::optional<bool> use_npu_nz_layout,
+    CacheNamespace cache_namespace) const {
+  if (cache_namespace == CacheNamespace::SPEC_DRAFT) {
+    return draft_impl_->resolve_cache_layout(
+        shape, use_npu_nz_layout, cache_namespace);
+  }
+  return impl_->resolve_cache_layout(shape, use_npu_nz_layout, cache_namespace);
+}
+
 KVCacheShape DraftModelSpecWorkerImpl::draft_kv_cache_shape(
     const KVCacheShape& target_kv_cache_shape) const {
   const ParallelArgs& draft_parallel_args =
@@ -393,8 +405,9 @@ void DraftModelSpecWorkerImpl::finalize_hierarchy_kv_transfers() {
 }
 
 void DraftModelSpecWorkerImpl::allocate_draft_kv_cache(
-    const KVCacheShape& shape,
+    const KVCacheAllocation& allocation,
     const std::shared_ptr<KVTransfer>& transfer) {
+  const auto& shape = allocation.shape;
   KVCacheCreateOptions layout;
   if (shape.shared_draft_layers() > 0) {
     const auto shared = impl_->shared_kv_cache_layout();
@@ -405,7 +418,7 @@ void DraftModelSpecWorkerImpl::allocate_draft_kv_cache(
             std::static_pointer_cast<StaticKVTensorAllocator>(
                 shared.tensor_allocator())));
   }
-  draft_impl_->allocate_kv_cache(shape, layout, transfer);
+  draft_impl_->allocate_kv_cache(allocation, layout, transfer);
   if (transfer) {
     transfer->configure_cache_layout(draft_impl_->context_.get_parallel_args(),
                                      draft_impl_->cache_layout());
@@ -444,9 +457,9 @@ void DraftModelSpecWorkerImpl::finish_kv_cache_allocation(int64_t blocks) {
 }
 
 bool DraftModelSpecWorkerImpl::allocate_pools(
-    const KVCacheShape& kv_cache_shape,
+    const KVCacheAllocation& allocation,
     bool with_transfer) {
-  const auto& key_shape = kv_cache_shape.key_cache_shape();
+  const auto& key_shape = allocation.shape.key_cache_shape();
   CHECK(!key_shape.empty()) << "Missing planned KV cache capacity.";
   if (embedding_cache_) {
     return true;
@@ -461,16 +474,22 @@ bool DraftModelSpecWorkerImpl::allocate_pools(
     CHECK(kv_transfer_)
         << "Target KV cache must be registered on the draft transfer.";
   }
-  std::optional<KVCacheShape> draft_shape;
-  if (draft_status == Status::LOADED) {
-    draft_shape.emplace(draft_kv_cache_shape(kv_cache_shape));
-    if (draft_shape->shared_draft_layers() > 0) {
-      CHECK(!draft_shape->has_grouped_cache_layout() &&
-            !draft_shape->has_conv_cache_shape())
-          << "Static shared draft storage requires Full-only layers";
-      CHECK_EQ(draft_shape->shared_draft_layers(),
-               draft_impl_->context_.get_model_args().n_layers());
+  auto draft = allocation.draft;
+  if (!draft && draft_status == Status::LOADED) {
+    // Shape-only peers predate explicit draft allocations.
+    auto shape = draft_kv_cache_shape(allocation.shape);
+    auto layout = draft_impl_->resolve_cache_layout(
+        shape, std::nullopt, CacheNamespace::SPEC_DRAFT);
+    if (!layout || !shape.matches_layout(*layout)) {
+      LOG(ERROR) << "Cannot reproduce the legacy draft cache layout";
+      return false;
     }
+    draft = std::make_shared<KVCacheAllocation>(
+        KVCacheAllocation{std::move(shape), std::move(layout)});
+  }
+  if (draft && !allocation.can_bind_draft(*draft)) {
+    LOG(ERROR) << "Draft KV cache cannot use the target's cache pages";
+    return false;
   }
   prepare_hierarchy_kv_transfers();
   if (with_transfer) {
@@ -479,14 +498,12 @@ bool DraftModelSpecWorkerImpl::allocate_pools(
 
   if (target_status == Status::LOADED &&
       !(with_transfer
-            ? SpeculativeWorkerImpl::allocate_kv_cache_with_transfer(
-                  kv_cache_shape)
-            : SpeculativeWorkerImpl::allocate_kv_cache(kv_cache_shape))) {
+            ? SpeculativeWorkerImpl::allocate_kv_cache_with_transfer(allocation)
+            : SpeculativeWorkerImpl::allocate_kv_cache(allocation))) {
     return false;
   }
-  if (draft_shape) {
-    allocate_draft_kv_cache(*draft_shape,
-                            with_transfer ? kv_transfer_ : nullptr);
+  if (draft_status == Status::LOADED) {
+    allocate_draft_kv_cache(*draft, with_transfer ? kv_transfer_ : nullptr);
   }
   finish_kv_cache_allocation(key_shape.front());
   return true;
@@ -507,14 +524,14 @@ std::optional<ForwardOutput> DraftModelSpecWorkerImpl::step(
 }
 
 bool DraftModelSpecWorkerImpl::allocate_kv_cache(
-    const KVCacheShape& kv_cache_shape) {
-  return allocate_pools(kv_cache_shape, /*with_transfer=*/false);
+    const KVCacheAllocation& allocation) {
+  return allocate_pools(allocation, /*with_transfer=*/false);
 }
 
 #if defined(USE_NPU) || defined(USE_MLU)
 bool DraftModelSpecWorkerImpl::allocate_kv_cache_with_transfer(
-    const KVCacheShape& kv_cache_shape) {
-  return allocate_pools(kv_cache_shape, /*with_transfer=*/true);
+    const KVCacheAllocation& allocation) {
+  return allocate_pools(allocation, /*with_transfer=*/true);
 }
 #endif
 

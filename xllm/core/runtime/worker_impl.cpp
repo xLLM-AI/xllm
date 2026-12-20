@@ -284,7 +284,7 @@ void WorkerImpl::configure_shared_kv_allocation(
     const KVCacheShape& kv_cache_shape,
     KVCacheCreateOptions& create_options,
     bool use_huge_page_allocator) {
-  if (KVCacheConfig::get_instance().enable_shared_kv_cache()) {
+  if (kv_cache_shape.shared_slab_count() > 0) {
     CHECK(!use_huge_page_allocator &&
           create_options.tensor_allocator() == nullptr &&
           kv_transfer_ == nullptr)
@@ -306,13 +306,22 @@ void WorkerImpl::configure_shared_kv_allocation(
   }
 }
 
-std::optional<ModelCacheLayout> WorkerImpl::resolve_cache_layout(
-    const KVCacheShape& shape) const {
-  return try_create_worker_cache_layout(
-      context_.get_model_args(), options_, parallel_args_, shape, dtype_);
+std::shared_ptr<const ModelCacheLayout> WorkerImpl::resolve_cache_layout(
+    const KVCacheShape& shape,
+    std::optional<bool> use_npu_nz_layout,
+    CacheNamespace cache_namespace) const {
+  if (cache_namespace != options_.cache_namespace()) {
+    return nullptr;
+  }
+  return try_create_worker_cache_layout(context_.get_model_args(),
+                                        options_,
+                                        parallel_args_,
+                                        shape,
+                                        dtype_,
+                                        use_npu_nz_layout);
 }
 
-void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
+void WorkerImpl::allocate_kv_cache_storage(const KVCacheAllocation& allocation,
                                            bool use_huge_page_allocator,
                                            const KVCacheCreateOptions* layout) {
   CHECK(model_ != nullptr) << "Model is not initialized.";
@@ -320,8 +329,8 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
 
   const ModelArgs& args = context_.get_model_args();
   const int64_t num_layers = args.n_layers();
-  cache_layout_.emplace(create_worker_cache_layout(
-      args, options_, parallel_args_, kv_cache_shape, dtype_));
+  const auto& kv_cache_shape = allocation.shape;
+  cache_layout_ = allocation.layout;
   KVCacheCreateOptions create_options(*cache_layout_);
   create_options.device(device_).model_id(options_.model_id());
 
@@ -376,18 +385,18 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
   }
 }
 
-bool WorkerImpl::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
-  allocate_kv_cache_storage(kv_cache_shape);
+bool WorkerImpl::allocate_kv_cache(const KVCacheAllocation& allocation) {
+  allocate_kv_cache_storage(allocation);
 
   status_ = Status::READY;
   return true;
 }
 
-void WorkerImpl::allocate_kv_cache(const KVCacheShape& shape,
+void WorkerImpl::allocate_kv_cache(const KVCacheAllocation& allocation,
                                    const KVCacheCreateOptions& layout,
                                    std::shared_ptr<KVTransfer> transfer) {
   kv_transfer_ = std::move(transfer);
-  allocate_kv_cache_storage(shape, kv_transfer_ != nullptr, &layout);
+  allocate_kv_cache_storage(allocation, kv_transfer_ != nullptr, &layout);
   status_ = Status::READY;
 }
 
@@ -397,7 +406,7 @@ void WorkerImpl::register_kv_transfer(const KVCacheShape& kv_cache_shape) {
 }
 
 bool WorkerImpl::allocate_kv_cache_with_transfer(
-    const KVCacheShape& kv_cache_shape) {
+    const KVCacheAllocation& allocation) {
   CHECK(model_ != nullptr) << "Model is not initialized.";
   CHECK(kv_caches_.empty()) << "KV caches are already initialized.";
 
@@ -424,8 +433,8 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
 #else
   constexpr bool use_huge_page_allocator = true;
 #endif
-  allocate_kv_cache_storage(kv_cache_shape, use_huge_page_allocator);
-  register_kv_transfer(kv_cache_shape);
+  allocate_kv_cache_storage(allocation, use_huge_page_allocator);
+  register_kv_transfer(allocation.shape);
 
   status_ = Status::READY;
   return true;
@@ -434,15 +443,15 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
 bool WorkerImpl::allocate_kv_cache_with_transfer(
     std::shared_ptr<KVTransfer> kv_transfer,
-    const KVCacheShape& kv_cache_shape) {
+    const KVCacheAllocation& allocation) {
   CHECK(model_ != nullptr) << "Model is not initialized.";
   CHECK(kv_caches_.empty()) << "KV caches are already initialized.";
 
   kv_transfer_ = kv_transfer;
 
-  allocate_kv_cache_storage(kv_cache_shape, /*use_huge_page_allocator=*/true);
+  allocate_kv_cache_storage(allocation, /*use_huge_page_allocator=*/true);
 
-  register_kv_transfer(kv_cache_shape);
+  register_kv_transfer(allocation.shape);
 
   status_ = Status::READY;
   return true;
@@ -1578,25 +1587,24 @@ void WorkerImpl::lazy_load_model(std::unique_ptr<ModelLoader> loader) {
 }
 
 folly::SemiFuture<bool> WorkerImpl::allocate_kv_cache_async(
-    const KVCacheShape& kv_cache_shape) {
+    const KVCacheAllocation& allocation) {
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule(
-      [this, kv_cache_shape, promise = std::move(promise)]() mutable {
-        const bool success = this->allocate_kv_cache(kv_cache_shape);
+      [this, allocation, promise = std::move(promise)]() mutable {
+        const bool success = this->allocate_kv_cache(allocation);
         promise.setValue(success);
       });
   return future;
 }
 
 folly::SemiFuture<bool> WorkerImpl::allocate_kv_cache_with_transfer_async(
-    const KVCacheShape& kv_cache_shape) {
+    const KVCacheAllocation& allocation) {
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule(
-      [this, kv_cache_shape, promise = std::move(promise)]() mutable {
-        const bool success =
-            this->allocate_kv_cache_with_transfer(kv_cache_shape);
+      [this, allocation, promise = std::move(promise)]() mutable {
+        const bool success = this->allocate_kv_cache_with_transfer(allocation);
         promise.setValue(success);
       });
   return future;

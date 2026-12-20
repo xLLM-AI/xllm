@@ -65,6 +65,7 @@ int main(int argc, char* argv[]) {
       argv[protocol::kIndexerCacheDtypeArgumentIndex]);
   auto& kv_cache_config = xllm::KVCacheConfig::get_instance();
   kv_cache_config.block_size(*block_size)
+      .kv_cache_dtype(argv[protocol::kKvCacheDtypeArgumentIndex])
       .indexer_cache_dtype(indexer_cache_dtype)
       .enable_prefix_cache(*enable_prefix_cache);
   kv_cache_config.validate();
@@ -243,6 +244,7 @@ int main(int argc, char* argv[]) {
                                            *chunked_prefill,
                                            *fair_token_budget);
   runner_options.block_size(kv_cache_config.block_size())
+      .kv_cache_dtype(kv_cache_config.kv_cache_dtype())
       .indexer_cache_dtype(kv_cache_config.indexer_cache_dtype())
       .backend(backend)
       .profile_backend(profile_backend)

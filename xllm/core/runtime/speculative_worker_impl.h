@@ -124,16 +124,19 @@ class SpeculativeWorkerImpl : public WorkerImpl {
     return impl_->estimate_kv_cache_capacity();
   };
 
-  std::optional<ModelCacheLayout> resolve_cache_layout(
-      const KVCacheShape& shape) const override {
-    return impl_->resolve_cache_layout(shape);
+  std::shared_ptr<const ModelCacheLayout> resolve_cache_layout(
+      const KVCacheShape& shape,
+      std::optional<bool> use_npu_nz_layout,
+      CacheNamespace cache_namespace) const override {
+    return impl_->resolve_cache_layout(
+        shape, use_npu_nz_layout, cache_namespace);
   }
 
   // allocate kv cache. blocking call
-  bool allocate_kv_cache(const KVCacheShape& kv_cache_shape) override;
+  bool allocate_kv_cache(const KVCacheAllocation& allocation) override;
 
   bool allocate_kv_cache_with_transfer(
-      const KVCacheShape& kv_cache_shape) override;
+      const KVCacheAllocation& allocation) override;
 
   void get_cache_info(uint64_t& cluster_id,
                       std::string& addr,

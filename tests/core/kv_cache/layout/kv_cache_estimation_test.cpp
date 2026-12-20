@@ -385,6 +385,8 @@ TEST(KVCacheEstimationTest, DraftTp1OverridesTensorParallelHeadDerivation) {
   runtime::Options runtime_options;
   runtime_options.block_size(16)
       .enable_mtp_draft_body_tp1(true)
+      .cp_size(2)
+      .kv_split_size(0)
       .cache_namespace(/*cache_namespace=*/CacheNamespace::SPEC_DRAFT);
 
   KVCacheEstimateContext context;
@@ -397,6 +399,13 @@ TEST(KVCacheEstimationTest, DraftTp1OverridesTensorParallelHeadDerivation) {
 
   // TP1 draft uses all four KV heads instead of the target's local two.
   EXPECT_EQ(capacity.slot_size(), 256);
+  EXPECT_EQ(capacity.kv_split_size(), 1);
+
+  runtime_options.speculative_algorithm("DFlash");
+  const auto parallel_draft =
+      KVCacheEstimator(model_args).estimate(runtime_options, context);
+  EXPECT_EQ(parallel_draft.slot_size(), 128);
+  EXPECT_EQ(parallel_draft.kv_split_size(), 2);
 }
 
 TEST(KVCacheEstimationTest, RuntimeLayerwiseBudgetsIgnoreGlobalSplit) {

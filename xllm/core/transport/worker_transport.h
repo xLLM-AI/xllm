@@ -23,7 +23,7 @@ limitations under the License.
 #include <vector>
 
 #include "common/types.h"
-#include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/transfer/prefetch_result.h"
 #include "runtime/forward_params.h"
 #include "runtime/options.h"
@@ -46,8 +46,7 @@ class WorkerTransport final {
 
   bool hello();
 
-  bool allocate_kv_cache(const KVCacheShape& kv_cache_shape,
-                         const ModelCacheLayout* layout = nullptr);
+  bool allocate_kv_cache(const KVCacheAllocation& allocation);
 
   void get_store_key_layout(proto::StoreKeyLayout* layout);
 
@@ -93,9 +92,7 @@ class WorkerTransport final {
 
   bool process_group_test();
 
-  bool allocate_kv_cache_with_transfer(
-      const KVCacheShape& kv_cache_shape,
-      const ModelCacheLayout* layout = nullptr);
+  bool allocate_kv_cache_with_transfer(const KVCacheAllocation& allocation);
 
   void transfer_kv_blocks(
       const std::vector<BlockTransferInfo>& block_transfer_info,

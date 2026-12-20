@@ -139,11 +139,11 @@ class HierarchyTransferTestWorker : public LLMWorkerImpl {
   }
 
   void initialize_hierarchy_cache(const KVCacheShape& cache_shape) {
-    cache_layout_.emplace(create_worker_cache_layout(context_.get_model_args(),
-                                                     options_,
-                                                     parallel_args_,
-                                                     cache_shape,
-                                                     dtype_));
+    cache_layout_ = try_create_worker_cache_layout(context_.get_model_args(),
+                                                   options_,
+                                                   parallel_args_,
+                                                   cache_shape,
+                                                   dtype_);
     KVCacheCreateOptions create_options(*cache_layout_);
     create_options.device(device_.unwrap());
     allocate_kv_caches(kv_caches_, cache_shape, create_options);
@@ -151,12 +151,6 @@ class HierarchyTransferTestWorker : public LLMWorkerImpl {
   }
 
   void mark_loaded() { status_ = WorkerImpl::Status::LOADED; }
-
-  bool allocate_kv_cache(const KVCacheShape& cache_shape) override {
-    initialize_hierarchy_cache(cache_shape);
-    status_ = WorkerImpl::Status::READY;
-    return true;
-  }
 
   void fill_block(int64_t block_id, double value) {
     for (size_t layer_index = 0; layer_index < kv_caches_.size();
@@ -432,7 +426,12 @@ TEST_F(MTPHostOffloadTest, DFlashUsesSpeculativeHierarchyTransferLifecycle) {
     draft->mark_loaded();
     worker->replace_transfer_workers(std::move(target), std::move(draft));
 
-    ASSERT_TRUE(worker->allocate_kv_cache(cache_shape));
+    const auto layout = try_create_worker_cache_layout(
+        model_args, options, parallel_args, cache_shape, torch::kFloat32);
+    ASSERT_TRUE(layout);
+    const auto draft_cache = std::make_shared<KVCacheAllocation>(
+        KVCacheAllocation{cache_shape, layout});
+    ASSERT_TRUE(worker->allocate_kv_cache({cache_shape, layout, draft_cache}));
     std::shared_ptr<HierarchyKVTransfer> transfer = worker->transfer_owner();
     ASSERT_NE(transfer, nullptr);
     EXPECT_EQ(transfer.get(), worker->target_worker_transfer().get());

@@ -18,7 +18,7 @@ limitations under the License.
 #include <cstdint>
 
 #include "core/common/types.h"
-#include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "kv_cache.pb.h"
 
 namespace xllm {
@@ -28,8 +28,7 @@ class KVCacheAllocationCodec final {
   static constexpr uint32_t kVersion = 1;
 
   // A null layout preserves the shape-only wire format.
-  Status encode(const KVCacheShape& shape,
-                const ModelCacheLayout* layout,
+  Status encode(const KVCacheAllocation& allocation,
                 proto::AllocateKVCacheRequest* request) const;
 
   Status decode(const proto::AllocateKVCacheRequest& request,

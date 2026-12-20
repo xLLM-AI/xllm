@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <google/protobuf/util/message_differencer.h>
 
+#include <limits>
 #include <utility>
 
 namespace xllm {
@@ -73,9 +74,13 @@ void KVCacheAllocationCodec::encode_layout(
 }
 
 Status KVCacheAllocationCodec::encode(
-    const KVCacheShape& shape,
-    const ModelCacheLayout* layout,
+    const KVCacheAllocation& allocation,
     proto::AllocateKVCacheRequest* request) const {
+  const auto& [shape, layout, draft] = allocation;
+  if (draft && (!layout || !draft->layout || draft->draft)) {
+    return {StatusCode::INVALID_ARGUMENT,
+            "Expected one target and one draft layout"};
+  }
   if (!shape.has_key_cache_shape() || shape.key_cache_shape().empty()) {
     return {StatusCode::INVALID_ARGUMENT, "Missing KV cache shape"};
   }
@@ -88,12 +93,21 @@ Status KVCacheAllocationCodec::encode(
   if (layout) {
     encode_layout(*layout, request->mutable_allocation());
   }
+  if (draft) {
+    return encode(*draft, request->mutable_draft());
+  }
   return {};
 }
 
 Status KVCacheAllocationCodec::decode(
     const proto::AllocateKVCacheRequest& request,
     KVCacheShape* shape) const {
+  if (request.has_draft() &&
+      (!request.has_allocation() || !request.draft().has_allocation() ||
+       request.draft().has_draft())) {
+    return {StatusCode::INVALID_ARGUMENT,
+            "Expected one target and one draft layout"};
+  }
   const auto& wire = request.kv_cache_shape();
   if (wire.key_cache_shape().empty()) {
     return {StatusCode::INVALID_ARGUMENT, "Missing KV cache shape"};
@@ -114,9 +128,16 @@ Status KVCacheAllocationCodec::decode(
       (wire.conv_cache_shape_size() != 3 || wire.ssm_cache_shape_size() != 4 ||
        wire.conv_cache_shape(0) <= 0 || wire.ssm_cache_shape(0) <= 0 ||
        wire.conv_cache_shape(1) < 0 || wire.conv_cache_shape(2) < 0 ||
-       wire.ssm_cache_shape(0) % wire.conv_cache_shape(0) != 0)) {
+       wire.ssm_cache_shape(0) % wire.conv_cache_shape(0) != 0 ||
+       wire.ssm_cache_shape(0) / wire.conv_cache_shape(0) >
+           std::numeric_limits<int32_t>::max())) {
     return {StatusCode::INVALID_ARGUMENT,
             "Invalid recurrent KV cache dimensions"};
+  }
+  if (wire.kpool_tail_shape_size() == 4 &&
+      (wire.kpool_tail_shape(2) < 0 ||
+       wire.kpool_tail_shape(2) > std::numeric_limits<int32_t>::max())) {
+    return {StatusCode::INVALID_ARGUMENT, "Invalid KPool tail length"};
   }
   auto decoded = KVCacheShape::try_from_proto(wire);
   if (!decoded) {

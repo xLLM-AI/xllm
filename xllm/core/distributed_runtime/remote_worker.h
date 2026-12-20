@@ -20,7 +20,7 @@ limitations under the License.
 
 #include "common/macros.h"
 #include "common/types.h"
-#include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/transport/worker_transport.h"
 #include "framework/model/causal_lm.h"
 #include "framework/model/model_args.h"
@@ -77,10 +77,10 @@ class RemoteWorker : public WorkerClient {
   estimate_kv_cache_capacity_async() override;
 
   folly::SemiFuture<bool> allocate_kv_cache_async(
-      const KVCacheShape& kv_cache_shape) override;
+      const KVCacheAllocation& allocation) override;
 
   folly::SemiFuture<bool> allocate_kv_cache_with_transfer_async(
-      const KVCacheShape& kv_cache_shape) override;
+      const KVCacheAllocation& allocation) override;
 
   folly::SemiFuture<uint32_t> transfer_kv_blocks(
       const std::vector<BlockTransferInfo>& block_transfer_info) override;

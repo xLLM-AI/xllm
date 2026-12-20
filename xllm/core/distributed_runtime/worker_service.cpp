@@ -35,6 +35,7 @@ limitations under the License.
 #include "core/distributed_runtime/kv_cache_allocation_codec.h"
 #include "core/distributed_runtime/worker_model_codec.h"
 #include "core/framework/config/eplb_config.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/speculative/metrics.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/transfer/kv_store_backend.h"
@@ -390,6 +391,7 @@ void WorkerService::Hello(::google::protobuf::RpcController* controller,
     ctrl->SetFailed("Server is not initialized");
   } else {
     response->set_cache_allocation_version(KVCacheAllocationCodec::kVersion);
+    response->set_supports_draft_cache_allocation(true);
     response->set_ok(true);
   }
   return;
@@ -941,26 +943,60 @@ void WorkerService::AllocateKVCacheWithTransfer(
 
 Status WorkerService::prepare_kv_cache_allocation(
     const proto::AllocateKVCacheRequest& request,
-    KVCacheShape* shape) const {
+    KVCacheAllocation* allocation) const {
+  if (request.has_allocation() &&
+      request.has_draft() != worker_->has_draft_cache()) {
+    return {StatusCode::INVALID_ARGUMENT,
+            "Draft cache allocation disagrees with worker model"};
+  }
   const KVCacheAllocationCodec codec;
-  const Status status = codec.decode(request, shape);
-  if (!status.ok() || !request.has_allocation()) {
+  const auto bind = [&](const proto::AllocateKVCacheRequest& model,
+                        CacheNamespace cache_namespace,
+                        KVCacheAllocation* result) -> Status {
+    const Status status = codec.decode(model, &result->shape);
+    if (!status.ok()) {
+      return status;
+    }
+    std::optional<bool> use_npu_nz_layout;
+    if (model.has_allocation()) {
+      use_npu_nz_layout = model.allocation().use_npu_nz_layout();
+    }
+    result->layout = worker_->resolve_cache_layout(
+        result->shape, use_npu_nz_layout, cache_namespace);
+    if (!result->layout || !result->shape.matches_layout(*result->layout)) {
+      return {StatusCode::INVALID_ARGUMENT,
+              "KV cache shape disagrees with the worker allocation"};
+    }
+    if (model.has_allocation()) {
+      return codec.validate(model.allocation(), *result->layout);
+    }
+    return {};
+  };
+
+  const Status status = bind(request, CacheNamespace::MAIN, allocation);
+  if (!status.ok()) {
     return status;
   }
-
-  const auto layout = worker_->resolve_cache_layout(*shape);
-  if (!layout) {
+  const auto& shape = allocation->shape;
+  if ((shape.shared_slab_count() > 0 &&
+       (!shape.has_conv_cache_shape() || !shape.has_value_cache_shape() ||
+        shape.has_index_cache_shape() ||
+        shape.conv_cache_shape().front() != shape.key_cache_shape().front() ||
+        KVCacheConfig::get_instance().enable_vmm_kvcache())) ||
+      (shape.shared_draft_layers() > 0 && !worker_->has_draft_cache())) {
     return {StatusCode::INVALID_ARGUMENT,
-            "Worker cannot support the requested KV cache layout"};
+            "Shared KV cache storage disagrees with worker model"};
   }
-  const Status validation = codec.validate(request.allocation(), *layout);
-  if (!validation.ok()) {
-    return validation;
+  if (!request.has_draft()) {
+    return {};
   }
-  if (!shape->matches_layout(*layout)) {
-    return {StatusCode::INVALID_ARGUMENT,
-            "KV cache shape disagrees with the worker allocation"};
+  auto draft = std::make_shared<KVCacheAllocation>();
+  const Status draft_status =
+      bind(request.draft(), CacheNamespace::SPEC_DRAFT, draft.get());
+  if (!draft_status.ok()) {
+    return draft_status;
   }
+  allocation->draft = std::move(draft);
   return {};
 }
 
@@ -973,16 +1009,17 @@ void WorkerService::allocate_kv_cache(
   threadpool_->schedule(
       [this, controller, request, response, done, with_transfer] {
         brpc::ClosureGuard done_guard(done);
-        KVCacheShape shape;
-        const Status status = prepare_kv_cache_allocation(*request, &shape);
+        KVCacheAllocation allocation;
+        const Status status =
+            prepare_kv_cache_allocation(*request, &allocation);
         if (!status.ok()) {
           controller->SetFailed(status.message());
           return;
         }
         auto future =
             with_transfer
-                ? worker_->allocate_kv_cache_with_transfer_async(shape)
-                : worker_->allocate_kv_cache_async(shape);
+                ? worker_->allocate_kv_cache_with_transfer_async(allocation)
+                : worker_->allocate_kv_cache_async(allocation);
         response->set_ok(std::move(future).get());
       });
 }

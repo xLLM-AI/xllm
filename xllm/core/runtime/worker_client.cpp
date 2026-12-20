@@ -101,13 +101,13 @@ folly::SemiFuture<bool> WorkerClient::init_model_async(
 }
 
 folly::SemiFuture<bool> WorkerClient::allocate_kv_cache_async(
-    const KVCacheShape& kv_cache_shape) {
-  return worker_->allocate_kv_cache_async(kv_cache_shape);
+    const KVCacheAllocation& allocation) {
+  return worker_->allocate_kv_cache_async(allocation);
 }
 
 folly::SemiFuture<bool> WorkerClient::allocate_kv_cache_with_transfer_async(
-    const KVCacheShape& kv_cache_shape) {
-  return worker_->allocate_kv_cache_with_transfer_async(kv_cache_shape);
+    const KVCacheAllocation& allocation) {
+  return worker_->allocate_kv_cache_with_transfer_async(allocation);
 }
 
 folly::SemiFuture<uint32_t> WorkerClient::transfer_kv_blocks(

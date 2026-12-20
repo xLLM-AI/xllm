@@ -228,7 +228,10 @@ class PushTestWorker final : public Worker {
   bool allocate_registered_cache(const KVCacheShape& shape,
                                  std::shared_ptr<KVTransfer> transfer) {
     this->dtype_ = torch::kFloat32;
-    return this->allocate_kv_cache_with_transfer(std::move(transfer), shape);
+    auto layout =
+        this->resolve_cache_layout(shape, std::nullopt, CacheNamespace::MAIN);
+    return layout && this->allocate_kv_cache_with_transfer(std::move(transfer),
+                                                           {shape, layout});
   }
   void disable_result_driver() {
     this->driver_ = false;

@@ -25,7 +25,7 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/allocator/virtual_memory/mapped_virtual_memory_region.h"
-#include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/transfer/prefetch_result.h"
 #include "core/transport/comm_channel.h"
 #include "runtime/forward_params.h"
@@ -44,8 +44,7 @@ class RpcChannel final : public CommChannel {
 
   bool hello() override;
 
-  bool allocate_kv_cache(const KVCacheShape& kv_cache_shape,
-                         const ModelCacheLayout* layout = nullptr) override;
+  bool allocate_kv_cache(const KVCacheAllocation& allocation) override;
 
   void get_store_key_layout(proto::StoreKeyLayout* layout) override;
 
@@ -94,8 +93,7 @@ class RpcChannel final : public CommChannel {
   bool process_group_test() override;
 
   bool allocate_kv_cache_with_transfer(
-      const KVCacheShape& kv_cache_shape,
-      const ModelCacheLayout* layout = nullptr) override;
+      const KVCacheAllocation& allocation) override;
 
   void transfer_kv_blocks(
       const std::vector<BlockTransferInfo>& block_transfer_info,
@@ -130,8 +128,7 @@ class RpcChannel final : public CommChannel {
   bool stop_profile() override;
 
  private:
-  bool send_kv_cache_request(const KVCacheShape& shape,
-                             const ModelCacheLayout* layout,
+  bool send_kv_cache_request(const KVCacheAllocation& allocation,
                              bool with_transfer);
 
   bool execute_llm_model_with_brpc(
@@ -150,6 +147,7 @@ class RpcChannel final : public CommChannel {
 
  private:
   std::optional<uint32_t> cache_allocation_version_;
+  bool supports_draft_cache_allocation_ = false;
   brpc::Channel channel_;
   brpc::ChannelOptions options_;
   std::unique_ptr<proto::DistributeWorker_Stub> stub_;

@@ -44,13 +44,19 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
                   int32_t random_seed,
                   MasterStatus master_status) override;
 
-  bool allocate_kv_cache(const KVCacheShape& kv_cache_shape) override;
+  bool has_draft_cache() const override { return true; }
+  std::shared_ptr<const ModelCacheLayout> resolve_cache_layout(
+      const KVCacheShape& shape,
+      std::optional<bool> use_npu_nz_layout,
+      CacheNamespace cache_namespace) const override;
+
+  bool allocate_kv_cache(const KVCacheAllocation& allocation) override;
 
   std::optional<ForwardOutput> step(const ForwardInput& input) override;
 
 #if defined(USE_NPU) || defined(USE_MLU)
   bool allocate_kv_cache_with_transfer(
-      const KVCacheShape& kv_cache_shape) override;
+      const KVCacheAllocation& allocation) override;
 #endif
 
  protected:
@@ -66,8 +72,7 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
                            ParallelArgs draft_parallel_args,
                            const runtime::Options& draft_opts);
 
-  // Reuse grouped pool counts; otherwise use the draft's geometry and DP-local
-  // TP size, borrowing only the target's block count.
+  // Only shape-only peers omit the draft allocation.
   virtual KVCacheShape draft_kv_cache_shape(
       const KVCacheShape& target_kv_cache_shape) const;
 
@@ -118,11 +123,11 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   DraftVocabMapping draft_vocab_;
 
  private:
-  void allocate_draft_kv_cache(const KVCacheShape& shape,
+  void allocate_draft_kv_cache(const KVCacheAllocation& allocation,
                                const std::shared_ptr<KVTransfer>& transfer);
   void prepare_shared_pd_kv_transfer();
   void finish_kv_cache_allocation(int64_t blocks);
-  bool allocate_pools(const KVCacheShape& kv_cache_shape, bool with_transfer);
+  bool allocate_pools(const KVCacheAllocation& allocation, bool with_transfer);
   bool use_orthogonal_cp_consensus() const;
 };
 

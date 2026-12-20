@@ -95,12 +95,13 @@ TEST(WorkerCacheLayoutTest, UsesExplicitPrefixOptionForNzFormat) {
     layout_options.block_size = kBlockSize;
     layout_options.use_npu_nz_layout = enable_prefix_cache;
     const KVCacheShape shape(capacity, ModelCacheLayout(args, layout_options));
-    const ModelCacheLayout layout = create_worker_cache_layout(
+    const auto layout = try_create_worker_cache_layout(
         args, options, parallel_args, shape, torch::kBFloat16);
-    const KVCacheCreateOptions create_options(layout);
-    EXPECT_EQ(layout.use_npu_nz_layout(), enable_prefix_cache);
+    ASSERT_TRUE(layout);
+    const KVCacheCreateOptions create_options(*layout);
+    EXPECT_EQ(layout->use_npu_nz_layout(), enable_prefix_cache);
     EXPECT_EQ(create_options.use_npu_nz_layout(), enable_prefix_cache);
-    const KVCacheShape worker_shape(capacity, layout);
+    const KVCacheShape worker_shape(capacity, *layout);
     EXPECT_EQ(worker_shape.key_cache_shape(), shape.key_cache_shape());
     EXPECT_EQ(worker_shape.value_cache_shape(), shape.value_cache_shape());
   }
@@ -128,16 +129,18 @@ TEST(WorkerCacheLayoutTest, LayerwiseSplitOnlyAppliesToTheTarget) {
       .block_size(kBlockSize)
       .num_linear_state_blocks(3);
   const KVCacheShape shape(capacity, args, parallel_args.world_size());
-  const auto target = create_worker_cache_layout(
+  const auto target = try_create_worker_cache_layout(
       args, options, parallel_args, shape, torch::kBFloat16);
-  EXPECT_EQ(target.layer_mask_for_rank(parallel_args.rank()),
+  ASSERT_TRUE(target);
+  EXPECT_EQ(target->layer_mask_for_rank(parallel_args.rank()),
             (std::vector<bool>{true, true, false, true}));
-  EXPECT_EQ(target.full_layer_mask(),
+  EXPECT_EQ(target->full_layer_mask(),
             (std::vector<bool>{false, true, true, false}));
   options.cache_namespace(CacheNamespace::SPEC_DRAFT);
-  const auto draft = create_worker_cache_layout(
+  const auto draft = try_create_worker_cache_layout(
       args, options, parallel_args, shape, torch::kBFloat16);
-  EXPECT_TRUE(draft.layer_mask_for_rank(parallel_args.rank()).empty());
+  ASSERT_TRUE(draft);
+  EXPECT_TRUE(draft->layer_mask_for_rank(parallel_args.rank()).empty());
 }
 
 class TestHierarchyWorker final : public LLMWorkerImpl {
@@ -157,11 +160,11 @@ class TestHierarchyWorker final : public LLMWorkerImpl {
 
   void initialize_hierarchy_cache(const KVCacheShape& cache_shape,
                                   const KVCacheCreateOptions& create_options) {
-    cache_layout_.emplace(create_worker_cache_layout(context_.get_model_args(),
-                                                     options_,
-                                                     parallel_args_,
-                                                     cache_shape,
-                                                     dtype_));
+    cache_layout_ = try_create_worker_cache_layout(context_.get_model_args(),
+                                                   options_,
+                                                   parallel_args_,
+                                                   cache_shape,
+                                                   dtype_);
     allocate_kv_caches(kv_caches_, cache_shape, create_options);
     init_hierarchy_kv_transfer(cache_shape, create_options);
   }

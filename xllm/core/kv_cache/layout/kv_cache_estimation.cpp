@@ -54,7 +54,12 @@ CacheLayoutOptions cache_layout_options(const ModelArgs& model_args,
   layout.dtype = options.dtype;
   layout.kv_cache_dtype = options.kv_cache_dtype;
   layout.indexer_cache_dtype = options.indexer_cache_dtype;
-  if (!Platform::is_npu()) {
+  if (options.shared_kpool_tail_len > 0 && model_args.index_kpool_compress()) {
+    // A co-located draft uses the target's request slots, even when the
+    // standalone draft model would select packed history.
+    layout.kpool_layout = KPoolCacheLayout::COMPRESSED_WITH_TAIL;
+    layout.kpool_tail_len = options.shared_kpool_tail_len;
+  } else if (!Platform::is_npu()) {
     layout.kpool_layout = options.kpool_layout;
   }
   layout.block_size = options.block_size;
@@ -748,6 +753,7 @@ KVCacheCapacity KVCacheEstimator::estimate(
     const KVCacheEstimateContext& context) const {
   KVCacheEstimateOptions estimate_options;
   estimate_options.dtype = context.dtype;
+  estimate_options.shared_kpool_tail_len = context.shared_kpool_tail_len;
   const CacheNamespace cache_namespace = options.cache_namespace();
   estimate_options.enable_shared_kv_cache =
       KVCacheConfig::get_instance().enable_shared_kv_cache() &&
@@ -757,10 +763,12 @@ KVCacheCapacity KVCacheEstimator::estimate(
   estimate_options.cache_size_in_bytes =
       estimate_memory_budget(options, context);
   estimate_options.block_size = options.block_size();
+  // The MTP single-rank process group collapses TP and CP together.
+  const bool single_rank = options.uses_single_rank_draft();
+  const int32_t cp_size = single_rank ? 1 : options.cp_size();
   estimate_options.kv_split_size =
-      options.kv_split_size() > 0 ? options.kv_split_size() : options.cp_size();
-  estimate_options.world_size =
-      options.effective_kv_cache_tp_size(context.world_size);
+      options.kv_split_size() > 0 ? options.kv_split_size() : cp_size;
+  estimate_options.world_size = single_rank ? 1 : context.world_size;
   estimate_options.max_seqs_per_batch =
       static_cast<int64_t>(options.max_seqs_per_batch());
   estimate_options.max_concurrent_requests = options.max_concurrent_requests();

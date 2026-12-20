@@ -24,7 +24,7 @@ limitations under the License.
 #include "core/framework/constrained/json_object_grammar.h"
 #include "core/framework/eplb/eplb_utils.h"
 #include "core/framework/model/model_args.h"
-#include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/util/tensor_helper.h"
 #include "runtime/decode_graph_bucket.h"
 #include "runtime/llm_worker_impl.h"
@@ -192,18 +192,18 @@ bool SpeculativeWorkerImpl::init_model(const std::string& model_weights_path,
 }
 
 bool SpeculativeWorkerImpl::allocate_kv_cache(
-    const KVCacheShape& kv_cache_shape) {
-  return impl_->allocate_kv_cache(kv_cache_shape);
+    const KVCacheAllocation& allocation) {
+  return impl_->allocate_kv_cache(allocation);
 }
 
 bool SpeculativeWorkerImpl::allocate_kv_cache_with_transfer(
-    const KVCacheShape& kv_cache_shape) {
+    const KVCacheAllocation& allocation) {
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
   if (kv_transfer_) {
-    return impl_->allocate_kv_cache_with_transfer(kv_transfer_, kv_cache_shape);
+    return impl_->allocate_kv_cache_with_transfer(kv_transfer_, allocation);
   }
 #endif
-  return impl_->allocate_kv_cache_with_transfer(kv_cache_shape);
+  return impl_->allocate_kv_cache_with_transfer(allocation);
 }
 
 std::shared_ptr<const JsonObjectGrammar>

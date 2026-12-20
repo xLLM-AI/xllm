@@ -37,7 +37,8 @@ namespace xllm {
 
 class ModelLoader;
 
-struct KVCachePlan;
+class KVCachePlan;
+class KVCapacityPlanner;
 class KVTransferCoordinatorBase;
 
 class VLMEngine : public Engine {
@@ -78,7 +79,7 @@ class VLMEngine : public Engine {
   friend class SpeculativeEngineBase;
   bool init_model(MasterStatus master_status,
                   const ModelInitCallback& prepare_model = {});
-  KVCachePlan plan_kv_cache(const KVCacheCapacity* draft = nullptr);
+  KVCachePlan plan_kv_cache(const KVCapacityPlanner* draft_planner = nullptr);
   bool allocate_kv_cache(
       const KVCachePlan& plan,
       std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator);

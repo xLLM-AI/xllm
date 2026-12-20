@@ -108,6 +108,8 @@ message AllocateKVCacheRequest {
   KVCacheShape kv_cache_shape = 1;
   // Only send after Hello confirms support. Never ignore a present layout.
   KVCacheAllocation allocation = 2;
+  // Negotiated separately from single-model metadata. At most one draft.
+  AllocateKVCacheRequest draft = 3;
 }
 
 message P2PLinkWorkerRequest {
