@@ -23,6 +23,7 @@ limitations under the License.
 #include <optional>
 #include <vector>
 
+#include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
 #include "core/kv_cache/layout/vmm_kv_layout.h"
 
@@ -34,8 +35,12 @@ namespace runtime {
 class Options;
 }
 
-struct KVCachePlan {
+class KVCachePlan final {
+ public:
+  KVCacheAllocation bind(KVCacheShape shape) const;
+
   KVCacheCapacity capacity;
+  std::optional<KVCacheCapacity> draft_capacity;
   std::optional<VmmKVLayout> vmm_layout;
 };
 
@@ -52,9 +57,7 @@ class KVCapacityPlanner final {
       const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
       int64_t reserved_memory_bytes = 0);
 
-  // The draft contributes its estimate to the target's pool.
-  KVCacheCapacity estimate() const;
-  KVCachePlan plan(const KVCacheCapacity* draft = nullptr) const;
+  KVCachePlan plan(const KVCapacityPlanner* draft_planner = nullptr) const;
 
   // The pool reserves resident state bytes and returns the available page
   // count.
@@ -66,6 +69,7 @@ class KVCapacityPlanner final {
 
  private:
   KVCacheEstimateContext observe_memory() const;
+  KVCacheCapacity estimate(int64_t shared_kpool_tail_len = 0) const;
 
   const ModelArgs& model_args_;
   const runtime::Options& options_;

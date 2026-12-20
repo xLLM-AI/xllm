@@ -48,6 +48,18 @@ cc_test(
 cc_test(
   NO_NPU_RUNTIME
   NAME
+    kv_cache_allocation_test
+  SRCS
+    kv_cache_allocation_test.cpp
+  DEPS
+    :distributed_runtime
+    :static_kv_tensor_allocator
+    GTest::gtest_main
+)
+
+cc_test(
+  NO_NPU_RUNTIME
+  NAME
     kv_transfer_topology_test
   SRCS
     kv_transfer_topology_test.cpp

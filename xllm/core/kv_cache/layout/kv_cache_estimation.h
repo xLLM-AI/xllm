@@ -48,10 +48,12 @@ struct KVCacheEstimateContext {
   std::optional<int64_t> virtual_memory_cache_size;
   // Future device allocations absent from the worker memory snapshot.
   int64_t reserved_memory_bytes = 0;
+  int64_t shared_kpool_tail_len = 0;
 };
 
 struct KVCacheEstimateOptions {
   KPoolCacheLayout kpool_layout = default_kpool_layout();
+  int64_t shared_kpool_tail_len = 0;
   torch::ScalarType dtype = torch::kBFloat16;
   std::string kv_cache_dtype = "auto";
   std::string indexer_cache_dtype = "auto";

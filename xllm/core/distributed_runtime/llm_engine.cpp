@@ -45,8 +45,7 @@ limitations under the License.
 #include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/speculative/draft_config.h"
-#include "core/kv_cache/layout/kv_cache_capacity.h"
-#include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
 #include "core/kv_cache/storage/host_cache_layout.h"
 #include "core/platform/platform.h"
@@ -263,14 +262,14 @@ bool LLMEngine::init_model(MasterStatus master_status,
       model_path, options_.random_seed(), master_status);
 }
 
-KVCachePlan LLMEngine::plan_kv_cache(const KVCacheCapacity* draft) {
+KVCachePlan LLMEngine::plan_kv_cache(const KVCapacityPlanner* draft_planner) {
   return KVCapacityPlanner(args_,
                            options_,
                            dtype_,
                            dp_local_tp_size_,
                            worker_clients_,
                            initial_weight_reservation_bytes_)
-      .plan(draft);
+      .plan(draft_planner);
 }
 
 bool LLMEngine::allocate_kv_cache(
@@ -406,7 +405,8 @@ bool LLMEngine::allocate_kv_cache(
       std::move(host_cache_validation_options),
       plan.vmm_layout ? &*plan.vmm_layout : nullptr);
   factory_result.shape.print_shapes();
-  KVCacheShape kv_cache_shape = std::move(factory_result.shape);
+  const KVCacheAllocation allocation =
+      plan.bind(std::move(factory_result.shape));
   kv_cache_manager_ = std::move(factory_result.manager);
 
   // init kv cache for each worker in parallel
@@ -414,12 +414,12 @@ bool LLMEngine::allocate_kv_cache(
   futures.reserve(worker_clients_num_);
   if (instance_role == InstanceRole::DEFAULT) {
     for (auto& worker : worker_clients_) {
-      futures.push_back(worker->allocate_kv_cache_async(kv_cache_shape));
+      futures.emplace_back(worker->allocate_kv_cache_async(allocation));
     }
   } else {
     for (auto& worker : worker_clients_) {
-      futures.push_back(
-          worker->allocate_kv_cache_with_transfer_async(kv_cache_shape));
+      futures.emplace_back(
+          worker->allocate_kv_cache_with_transfer_async(allocation));
     }
   }
   // wait for all futures to complete

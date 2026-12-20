@@ -18,7 +18,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <cstdint>
-#include <optional>
+#include <memory>
 
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/runtime/options.h"
@@ -37,15 +37,15 @@ class KVCacheAllocationCodecTest : public ::testing::Test {
   }
 
   void encode() {
-    const ModelCacheLayout layout(args_, options_);
-    const KVCacheShape shape(capacity_, layout);
+    auto layout = std::make_shared<ModelCacheLayout>(args_, options_);
+    const KVCacheShape shape(capacity_, *layout);
     proto::AllocateKVCacheRequest request;
-    const Status status = codec_.encode(shape, &layout, &request);
+    const Status status = codec_.encode({shape, layout}, &request);
     ASSERT_TRUE(status.ok()) << status.message();
     ASSERT_TRUE(request_.ParseFromString(request.SerializeAsString()));
   }
 
-  std::optional<ModelCacheLayout> worker_layout() const {
+  std::shared_ptr<const ModelCacheLayout> worker_layout() const {
     runtime::Options worker;
     worker.block_size(static_cast<int32_t>(options_.block_size))
         .kv_cache_dtype(options_.kv_cache_dtype);
@@ -54,7 +54,12 @@ class KVCacheAllocationCodecTest : public ::testing::Test {
     parallel.layerwise_split_size(options_.layerwise_split_size)
         .kv_split_size(options_.kv_split_size);
     return try_create_worker_cache_layout(
-        args_, worker, parallel, decoded_, options_.dtype);
+        args_,
+        worker,
+        parallel,
+        decoded_,
+        options_.dtype,
+        request_.allocation().use_npu_nz_layout());
   }
 
   KVCacheAllocationCodec codec_;
@@ -64,6 +69,20 @@ class KVCacheAllocationCodecTest : public ::testing::Test {
   proto::AllocateKVCacheRequest request_;
   KVCacheShape decoded_;
 };
+
+TEST_F(KVCacheAllocationCodecTest, RejectsPartialAndNestedDraftAllocations) {
+  ASSERT_NO_FATAL_FAILURE(encode());
+  auto* draft = request_.mutable_draft();
+  *draft->mutable_kv_cache_shape() = request_.kv_cache_shape();
+  EXPECT_FALSE(codec_.decode(request_, &decoded_).ok());
+  *draft->mutable_allocation() = request_.allocation();
+  EXPECT_TRUE(codec_.decode(request_, &decoded_).ok());
+  draft->mutable_draft();
+  EXPECT_FALSE(codec_.decode(request_, &decoded_).ok());
+  draft->clear_draft();
+  request_.clear_allocation();
+  EXPECT_FALSE(codec_.decode(request_, &decoded_).ok());
+}
 
 TEST_F(KVCacheAllocationCodecTest, ReadsLegacyShape) {
   const ModelCacheLayout layout(args_, options_);
@@ -143,7 +162,7 @@ TEST_F(KVCacheAllocationCodecTest,
   ASSERT_TRUE(codec_.decode(request_, &decoded_).ok());
   EXPECT_FALSE(decoded_.matches_layout(*layout));
   proto::AllocateKVCacheRequest encoded;
-  EXPECT_FALSE(codec_.encode(decoded_, &*layout, &encoded).ok());
+  EXPECT_FALSE(codec_.encode({decoded_, layout}, &encoded).ok());
   EXPECT_FALSE(encoded.has_kv_cache_shape());
 }
 

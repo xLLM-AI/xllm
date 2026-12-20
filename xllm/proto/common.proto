@@ -80,6 +80,8 @@ message Status {
   // Only DistributeWorker.Hello advertises the allocation format it reads.
   // Absence means the peer understands shape-only requests.
   optional uint32 cache_allocation_version = 2;
+  // Earlier v1 readers accept only the target layout.
+  bool supports_draft_cache_allocation = 3;
 }
 
 message Routing {

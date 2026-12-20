@@ -20,6 +20,7 @@ limitations under the License.
 #include <algorithm>
 #include <limits>
 #include <tuple>
+#include <utility>
 
 #include "core/common/metrics.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
@@ -35,6 +36,30 @@ limitations under the License.
 #include "models/model_registry.h"
 
 namespace xllm {
+
+KVCacheAllocation KVCachePlan::bind(KVCacheShape shape) const {
+  KVCacheAllocation allocation{
+      std::move(shape), capacity.model_layout(), nullptr};
+  if (!draft_capacity) {
+    return allocation;
+  }
+
+  // The managers supply common page IDs. Only the target owns the static
+  // slabs, while the draft binds its own layers to their reserved views.
+  KVCacheCapacity draft = *draft_capacity;
+  draft.n_blocks(capacity.n_blocks())
+      .shared_draft_layers(capacity.shared_draft_layers());
+  if (draft.kpool_tail_slot_size() > 0) {
+    draft.num_linear_state_blocks(capacity.num_linear_state_blocks());
+  }
+  const auto& layout = draft.model_layout();
+  KVCacheShape draft_shape(layout->is_grouped() ? capacity : draft, *layout);
+  draft_shape.set_shared_fabric_host_storage(
+      allocation.shape.shared_fabric_host_storage());
+  allocation.draft = std::make_shared<KVCacheAllocation>(
+      KVCacheAllocation{std::move(draft_shape), layout, nullptr});
+  return allocation;
+}
 
 KVCapacityPlanner::KVCapacityPlanner(
     const ModelArgs& model_args,
@@ -162,15 +187,26 @@ std::optional<VmmKVLayout> KVCapacityPlanner::prepare_virtual_memory(
   return layout;
 }
 
-KVCacheCapacity KVCapacityPlanner::estimate() const {
-  return KVCacheEstimator(model_args_).estimate(options_, observe_memory());
+KVCacheCapacity KVCapacityPlanner::estimate(
+    int64_t shared_kpool_tail_len) const {
+  auto context = observe_memory();
+  context.shared_kpool_tail_len = shared_kpool_tail_len;
+  return KVCacheEstimator(model_args_).estimate(options_, context);
 }
 
-KVCachePlan KVCapacityPlanner::plan(const KVCacheCapacity* draft) const {
+KVCachePlan KVCapacityPlanner::plan(
+    const KVCapacityPlanner* draft_planner) const {
   KVCachePlan plan;
   plan.capacity = estimate();
+  if (draft_planner) {
+    plan.draft_capacity =
+        draft_planner->estimate(plan.capacity.kpool_tail_len());
+  }
   plan.vmm_layout = prepare_virtual_memory(
-      options_, plan.capacity, draft, [this](int64_t state_bytes) {
+      options_,
+      plan.capacity,
+      plan.draft_capacity ? &*plan.draft_capacity : nullptr,
+      [this](int64_t state_bytes) {
         auto& coordinator = DistributedVmmCoordinator::get_instance();
         coordinator.prepare_kv_cache_pool(
             options_,

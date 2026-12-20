@@ -133,8 +133,8 @@ bool SpeculativeEngineBase<TargetEngine>::allocate_kv_cache(
     const ModelArgs& draft_model_args,
     const KVCapacityPlanner& draft_planner,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
-  const KVCacheCapacity draft_kv_cache_cap = draft_planner.estimate();
-  KVCachePlan plan = engine_->plan_kv_cache(&draft_kv_cache_cap);
+  KVCachePlan plan = engine_->plan_kv_cache(&draft_planner);
+  const auto& draft_kv_cache_cap = *plan.draft_capacity;
   const auto allocate_target_cache = [&] {
     return engine_->allocate_kv_cache(plan, std::move(transfer_coordinator));
   };

@@ -142,10 +142,12 @@ cc_library(
   NAME
     kv_cache_shape
   HDRS
+    kv_cache_allocation.h
     kv_cache_shape.h
     kv_shard_layout.h
     vmm_kv_layout.h
   SRCS
+    kv_cache_allocation.cpp
     kv_cache_shape.cpp
     kv_shard_layout.cpp
     vmm_kv_layout.cpp

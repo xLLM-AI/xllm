@@ -20,7 +20,7 @@ limitations under the License.
 #include <torch/types.h>
 
 #include "common/types.h"
-#include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/transfer/kv_store_backend.h"
 #include "forward_params.h"
 #include "framework/model/causal_lm.h"
@@ -70,13 +70,17 @@ class Worker {
 
   std::tuple<int64_t, int64_t> estimate_kv_cache_capacity();
 
-  std::optional<ModelCacheLayout> resolve_cache_layout(
-      const KVCacheShape& shape) const {
-    return impl_->resolve_cache_layout(shape);
+  bool has_draft_cache() const { return impl_->has_draft_cache(); }
+  std::shared_ptr<const ModelCacheLayout> resolve_cache_layout(
+      const KVCacheShape& shape,
+      std::optional<bool> use_npu_nz_layout,
+      CacheNamespace cache_namespace) const {
+    return impl_->resolve_cache_layout(
+        shape, use_npu_nz_layout, cache_namespace);
   }
 
   // allocate kv cache. blocking call
-  bool allocate_kv_cache(const KVCacheShape& kv_cache_shape);
+  bool allocate_kv_cache(const KVCacheAllocation& allocation);
 
   void get_store_key_layout(proto::StoreKeyLayout* layout);
 
@@ -107,11 +111,11 @@ class Worker {
 
   // initialize kv cache. async call
   folly::SemiFuture<bool> allocate_kv_cache_async(
-      const KVCacheShape& kv_cache_shape);
+      const KVCacheAllocation& allocation);
 
   // initialize kv cache with kv cache transfer. async call
   virtual folly::SemiFuture<bool> allocate_kv_cache_with_transfer_async(
-      const KVCacheShape& kv_cache_shape);
+      const KVCacheAllocation& allocation);
 
   virtual folly::SemiFuture<bool> pull_kv_blocks_async(
       const uint64_t src_cluster_id,

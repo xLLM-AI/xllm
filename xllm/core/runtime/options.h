@@ -107,7 +107,7 @@ class Options {
   CacheNamespace cache_namespace() const;
   Options& cache_namespace(CacheNamespace cache_namespace);
   void validate_shared_python_kv_cache(const ModelArgs& args) const;
-  int64_t effective_kv_cache_tp_size(int64_t tp_size) const;
+  bool uses_single_rank_draft() const;
 
   PROPERTY(EplbControllerConfig, eplb_controller_config);
 

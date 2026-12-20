@@ -46,8 +46,10 @@ int64_t Options::encoder_cache_size_bytes(const ModelArgs& args) const {
              : 0;
 }
 
-int64_t Options::effective_kv_cache_tp_size(int64_t tp_size) const {
-  return is_draft_engine() && enable_mtp_draft_body_tp1() ? 1 : tp_size;
+bool Options::uses_single_rank_draft() const {
+  return is_draft_engine() && enable_mtp_draft_body_tp1() &&
+         (SpeculativeConfig::is_mtp_algorithm(speculative_algorithm()) ||
+          SpeculativeConfig::is_eagle3_algorithm(speculative_algorithm()));
 }
 
 void Options::validate_shared_python_kv_cache(const ModelArgs& args) const {

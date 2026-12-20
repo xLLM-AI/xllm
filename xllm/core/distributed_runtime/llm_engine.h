@@ -30,7 +30,6 @@ limitations under the License.
 #include "common/macros.h"
 #include "common/types.h"
 #include "core/distributed_runtime/distributed_worker_manager.h"
-#include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "engine.h"
 #include "framework/batch/batch_group.h"
 #include "framework/batch/forward_input_factory.h"
@@ -44,7 +43,8 @@ namespace xllm {
 class EplbController;
 class KVTransferCoordinatorBase;
 class ModelLoader;
-struct KVCachePlan;
+class KVCachePlan;
+class KVCapacityPlanner;
 
 class LLMEngine : public Engine {
  public:
@@ -96,7 +96,7 @@ class LLMEngine : public Engine {
   void setup_workers(const runtime::Options& options);
   bool init_model(MasterStatus master_status,
                   const ModelInitCallback& prepare_model);
-  KVCachePlan plan_kv_cache(const KVCacheCapacity* draft = nullptr);
+  KVCachePlan plan_kv_cache(const KVCapacityPlanner* draft_planner = nullptr);
   bool allocate_kv_cache(
       const KVCachePlan& plan,
       std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator);

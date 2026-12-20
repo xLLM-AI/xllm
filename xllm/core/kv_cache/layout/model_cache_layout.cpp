@@ -671,7 +671,9 @@ void ModelCacheLayout::initialize_state_lengths(
                            : options.num_speculative_tokens > 0
                                ? 2 * (options.num_speculative_tokens + 1)
                                : 0;
-    kpool_tail_len_ = args.index_kpool() + window;
+    kpool_tail_len_ = std::max<int64_t>(
+        args.index_kpool(),
+        options.kpool_tail_len.value_or(args.index_kpool() + window));
   }
 }
 

@@ -48,6 +48,7 @@ bool RpcChannel::init_brpc(const std::string& server_address) {
 
 bool RpcChannel::hello() {
   cache_allocation_version_.reset();
+  supports_draft_cache_allocation_ = false;
   proto::Status req;
   proto::Status resp;
   brpc::Controller cntl;
@@ -60,6 +61,7 @@ bool RpcChannel::hello() {
   }
   if (resp.has_cache_allocation_version()) {
     cache_allocation_version_ = resp.cache_allocation_version();
+    supports_draft_cache_allocation_ = resp.supports_draft_cache_allocation();
   }
   return true;
 }
@@ -81,28 +83,30 @@ bool RpcChannel::check_health() {
   return resp.ok();
 }
 
-bool RpcChannel::allocate_kv_cache(const KVCacheShape& shape,
-                                   const ModelCacheLayout* layout) {
-  return send_kv_cache_request(shape, layout, /*with_transfer=*/false);
+bool RpcChannel::allocate_kv_cache(const KVCacheAllocation& allocation) {
+  return send_kv_cache_request(allocation, /*with_transfer=*/false);
 }
 
 bool RpcChannel::allocate_kv_cache_with_transfer(
-    const KVCacheShape& shape,
-    const ModelCacheLayout* layout) {
-  return send_kv_cache_request(shape, layout, /*with_transfer=*/true);
+    const KVCacheAllocation& allocation) {
+  return send_kv_cache_request(allocation, /*with_transfer=*/true);
 }
 
-bool RpcChannel::send_kv_cache_request(const KVCacheShape& shape,
-                                       const ModelCacheLayout* layout,
+bool RpcChannel::send_kv_cache_request(const KVCacheAllocation& allocation,
                                        bool with_transfer) {
-  if (layout && cache_allocation_version_ != KVCacheAllocationCodec::kVersion) {
+  if (allocation.layout &&
+      cache_allocation_version_ != KVCacheAllocationCodec::kVersion) {
     LOG(ERROR) << "Worker does not support KV cache allocation v"
                << KVCacheAllocationCodec::kVersion;
     return false;
   }
+  if (allocation.draft && !supports_draft_cache_allocation_) {
+    LOG(ERROR) << "Worker does not support draft KV cache allocation";
+    return false;
+  }
   const KVCacheAllocationCodec codec;
   proto::AllocateKVCacheRequest request;
-  const Status status = codec.encode(shape, layout, &request);
+  const Status status = codec.encode(allocation, &request);
   if (!status.ok()) {
     LOG(ERROR) << status.message();
     return false;
