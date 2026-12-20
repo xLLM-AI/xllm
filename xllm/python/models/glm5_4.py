@@ -299,7 +299,9 @@ class _GraphRowMapping:
     page_size: int
 
 
-def _graph_rows(metadata: AttentionMetadata, page_size: int, window: int, width_per_request: int = 1) -> _GraphRowMapping:
+def _graph_rows(
+    metadata: AttentionMetadata, page_size: int, window: int, width_per_request: int = 1
+) -> _GraphRowMapping:
     table = _block_table(metadata)
     # Padding lanes use reserved page zero. All lengths and indices are
     # derived from the runner's device buffers on every replay.
@@ -740,7 +742,9 @@ class Glm54DecoderLayer(nn.Module):
         norm_args = dict(eps=cfg["rms_norm_eps"], device=device, dtype=torch.bfloat16)
         self.input_norm = nn.RMSNorm(cfg["hidden_size"], **norm_args)
         self.post_norm = nn.RMSNorm(cfg["hidden_size"], **norm_args)
-        self.mlp = Glm54MoE(cfg, device, rank, size) if cfg["mlp_layer_types"][layer_id] == "sparse" else Glm54DenseMLP(device)
+        self.mlp = (
+            Glm54MoE(cfg, device, rank, size) if cfg["mlp_layer_types"][layer_id] == "sparse" else Glm54DenseMLP(device)
+        )
 
     def load(self, ckpt: Glm54WeightLoader, name: str, rank: int, size: int) -> None:
         self.input_norm.weight.copy_(ckpt.get_tensor(name + "input_layernorm.weight"))
@@ -797,7 +801,9 @@ class Glm54Model(nn.Module):
         self.embed_tokens = HiddenParallelEmbedding(
             cfg["vocab_size"], hidden // size, size, dtype=torch.bfloat16, device=device
         )
-        self.layers = nn.ModuleList(Glm54DecoderLayer(cfg, i, device, rank, size) for i in range(cfg["num_hidden_layers"]))
+        self.layers = nn.ModuleList(
+            Glm54DecoderLayer(cfg, i, device, rank, size) for i in range(cfg["num_hidden_layers"])
+        )
         self.gates = nn.ModuleList(
             nn.Linear(hidden, 1, device=device, dtype=torch.bfloat16) for _ in range(self.layout.cycles)
         )
