@@ -144,8 +144,9 @@ ShmChannel::~ShmChannel() = default;
 
 bool ShmChannel::hello() { return rpc_->hello(); }
 
-bool ShmChannel::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
-  return rpc_->allocate_kv_cache(kv_cache_shape);
+bool ShmChannel::allocate_kv_cache(const KVCacheShape& kv_cache_shape,
+                                   const ModelCacheLayout* layout) {
+  return rpc_->allocate_kv_cache(kv_cache_shape, layout);
 }
 
 void ShmChannel::get_store_key_layout(proto::StoreKeyLayout* layout) {
@@ -201,8 +202,9 @@ bool ShmChannel::pull_kv_blocks(
 bool ShmChannel::process_group_test() { return rpc_->process_group_test(); }
 
 bool ShmChannel::allocate_kv_cache_with_transfer(
-    const KVCacheShape& kv_cache_shape) {
-  return rpc_->allocate_kv_cache_with_transfer(kv_cache_shape);
+    const KVCacheShape& kv_cache_shape,
+    const ModelCacheLayout* layout) {
+  return rpc_->allocate_kv_cache_with_transfer(kv_cache_shape, layout);
 }
 
 void ShmChannel::transfer_kv_blocks(

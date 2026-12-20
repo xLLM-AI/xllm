@@ -57,8 +57,57 @@ message StoreKeyLayout {
   repeated Entry entries = 1;
 }
 
+// Physical allocation selected by the planner. Capacity and shared slab
+// counts stay in KVCacheShape. Changing the meaning or order of fields in
+// this canonical layout requires a new negotiated version.
+message KVCacheAllocation {
+  message Layer {
+    optional int32 kv_source = 1;
+    optional int32 topk_source = 2;
+    optional int32 owner_rank = 3;  // Absent for replicated layers.
+    optional bool reindex = 4;
+    optional int32 history_ratio = 5;
+  }
+
+  message View {
+    string role = 1;
+    optional int64 offset = 2;
+    optional int64 width = 3;
+  }
+
+  message Storage {
+    enum Packing {
+      PLAIN = 0;
+      NZ = 1;
+      MLA_C8 = 2;
+      MLA_CONCAT = 3;
+      KPOOL = 4;
+      MERGED_STATE = 5;
+    }
+    optional BlockType pool = 1;
+    string role = 2;  // KVCacheTensorRole name.
+    repeated int32 owner_layers = 3;
+    repeated int64 shape = 4;  // One physical row, including padding.
+    string dtype = 5;  // Scalar type name, independent of enum ordinals.
+    optional int64 rows_per_unit = 6;
+    optional Packing packing = 7;
+    repeated View views = 8;  // Last-axis slices in elements.
+  }
+
+  optional uint32 version = 1;
+  optional int64 block_size = 2;
+  optional int32 kv_split_size = 3;
+  optional int32 layerwise_split_size = 4;
+  optional bool use_npu_nz_layout = 5;
+  optional bool grouped_kv_reuse = 6;
+  repeated Layer layers = 7;  // Indexed by model-local layer ID.
+  repeated Storage storage = 8;  // Only rows with physical owners.
+}
+
 message AllocateKVCacheRequest {
   KVCacheShape kv_cache_shape = 1;
+  // Only send after Hello confirms support. Never ignore a present layout.
+  KVCacheAllocation allocation = 2;
 }
 
 message P2PLinkWorkerRequest {

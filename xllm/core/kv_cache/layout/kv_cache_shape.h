@@ -79,6 +79,8 @@ class KVCacheShape final {
   void print_shapes() const;
 
   void to_proto(proto::KVCacheShape* proto_shape) const;
+  static std::optional<KVCacheShape> try_from_proto(
+      const proto::KVCacheShape& proto_shape);
   static KVCacheShape from_proto(const proto::KVCacheShape& proto_shape);
 
  private:

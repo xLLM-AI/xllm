@@ -171,6 +171,12 @@ class WorkerService : public proto::DistributeWorker {
  private:
   friend class WorkerServiceOutputTest;
 
+  void allocate_kv_cache(::google::protobuf::RpcController* controller,
+                         const proto::AllocateKVCacheRequest* request,
+                         proto::Status* response,
+                         ::google::protobuf::Closure* done,
+                         bool with_transfer);
+
   void step_llm_model(
       ForwardInput& input,
       ForwardOutput& cpu_output,

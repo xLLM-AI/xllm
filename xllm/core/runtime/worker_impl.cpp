@@ -306,6 +306,12 @@ void WorkerImpl::configure_shared_kv_allocation(
   }
 }
 
+std::optional<ModelCacheLayout> WorkerImpl::resolve_cache_layout(
+    const KVCacheShape& shape) const {
+  return try_create_worker_cache_layout(
+      context_.get_model_args(), options_, parallel_args_, shape, dtype_);
+}
+
 void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
                                            bool use_huge_page_allocator,
                                            const KVCacheCreateOptions* layout) {

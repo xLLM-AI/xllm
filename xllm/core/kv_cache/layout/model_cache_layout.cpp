@@ -380,18 +380,12 @@ ModelCacheLayout::ModelCacheLayout(const ModelArgs& args,
                                 ? KPoolCacheLayout::COMPRESSED_WITH_TAIL
                                 : KPoolCacheLayout::PACKED)
                          : default_kpool_layout());
-  const bool compressed_kpool =
-      enable_kpool_cache_ &&
-      kpool_layout_ == KPoolCacheLayout::COMPRESSED_WITH_TAIL;
-  if (enable_kpool_cache_ && (enable_indexer_cache_ || compressed_kpool)) {
-    CHECK(!enable_indexer_cache_quant_)
-        << "KPool cache layouts do not support indexer_cache_dtype=\"int8\".";
-    CHECK_GT(args.index_kpool(), 0) << "KPool requires index_kpool > 0.";
-    if (compressed_kpool) {
-      CHECK_EQ(block_size_ % args.index_kpool(), 0)
-          << "Index cache block size must hold whole KPool pools.";
-      CHECK_EQ(dtype_, torch::kBFloat16);
-    }
+  if (const auto error = validate_kpool_layout(args,
+                                               kpool_layout_,
+                                               block_size_,
+                                               dtype_,
+                                               enable_indexer_cache_quant_)) {
+    LOG(FATAL) << *error;
   }
   if (geometry_only) {
     linear_conv_state_len_ = options.linear_conv_state_len.value_or(

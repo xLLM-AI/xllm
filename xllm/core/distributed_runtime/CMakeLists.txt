@@ -14,13 +14,16 @@ cc_library(
     worker_model_codec
   HDRS
     worker_model_codec.h
+    kv_cache_allocation_codec.h
   SRCS
+    kv_cache_allocation_codec.cpp
     worker_model_codec_token.cpp
     worker_model_codec_dit.cpp
   DEPS
     :common
     :config
     :sampler
+    :kv_cache_shape
     :util
     glog::glog
     proto::xllm_proto

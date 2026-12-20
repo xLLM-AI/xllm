@@ -15,6 +15,8 @@ limitations under the License.
 
 #pragma once
 
+#include <optional>
+
 #include "core/kv_cache/layout/model_cache_layout.h"
 
 namespace xllm {
@@ -31,5 +33,13 @@ ModelCacheLayout create_worker_cache_layout(const ModelArgs& model_args,
                                             const ParallelArgs& parallel_args,
                                             const KVCacheShape& cache_shape,
                                             torch::ScalarType dtype);
+
+// Check the requested storage format against the worker before binding it.
+std::optional<ModelCacheLayout> try_create_worker_cache_layout(
+    const ModelArgs& model_args,
+    const runtime::Options& options,
+    const ParallelArgs& parallel_args,
+    const KVCacheShape& cache_shape,
+    torch::ScalarType dtype);
 
 }  // namespace xllm

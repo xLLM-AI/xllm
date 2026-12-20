@@ -124,6 +124,11 @@ class SpeculativeWorkerImpl : public WorkerImpl {
     return impl_->estimate_kv_cache_capacity();
   };
 
+  std::optional<ModelCacheLayout> resolve_cache_layout(
+      const KVCacheShape& shape) const override {
+    return impl_->resolve_cache_layout(shape);
+  }
+
   // allocate kv cache. blocking call
   bool allocate_kv_cache(const KVCacheShape& kv_cache_shape) override;
 
