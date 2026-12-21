@@ -65,13 +65,33 @@ class MiniMaxH3ImageVAE(AutoencoderKLMiniMaxH3Image):
             slots = (len(tiles) + group.size - 1) // group.size
             if len(outputs) < slots:
                 outputs.append(torch.zeros_like(outputs[0]))
+            # Undo round-robin assignment and drop the final padding slots.
             gathered = group.gather(torch.stack(outputs))
-            outputs = [gathered[i % group.size, i // group.size] for i in range(len(tiles))]
+            ordered = gathered.transpose(0, 1).flatten(0, 1)[: len(tiles)]
+        else:
+            ordered = torch.stack(outputs)
         if not decode:
             y_overlap = [length // ratio for length in y_overlap]
             x_overlap = [length // ratio for length in x_overlap]
-        rows = [outputs[i : i + len(x)] for i in range(0, len(outputs), len(x))]
-        return self._stitch_tiles(rows, y_overlap, x_overlap)
+        grid = ordered.unflatten(0, (len(y), len(x)))
+        return self._blend_grid(grid, y_overlap, x_overlap)
+
+    def _blend_grid(self, grid: torch.Tensor, y_overlap: list[int], x_overlap: list[int]) -> torch.Tensor:
+        # Blend a whole row or column at a time. At an intersection Diffusers
+        # blends the vertically mixed tile with the original left neighbor.
+        rows = [grid[0]]
+        for i, overlap in enumerate(y_overlap):
+            rows.append(self._blend(grid[i], grid[i + 1], overlap, dim=-2))
+        vertical = torch.stack(rows)
+        columns = [vertical[:, 0]]
+        for j, overlap in enumerate(x_overlap):
+            columns.append(self._blend(grid[:, j], vertical[:, j + 1], overlap, dim=-1))
+        strips = torch.cat(
+            [col[..., : col.size(-1) - skip] for col, skip in zip(columns, [*x_overlap, 0], strict=True)], dim=-1
+        )
+        return torch.cat(
+            [row[..., : row.size(-2) - skip, :] for row, skip in zip(strips, [*y_overlap, 0], strict=True)], dim=-2
+        )
 
 
 def load_image_vae(
