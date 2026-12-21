@@ -93,10 +93,9 @@ REGISTER_MODEL_ARGS_LOADER(
         SET_ARG(model_type, "minimax_m3_dspark");
         LOAD_ARG(intermediate_size, "text_config.dspark_ffn_hidden_size");
         LOAD_ARG(markov_rank, "text_config.dspark_markov_rank");
-        if (args->n_layers() <= 0 || args->intermediate_size() <= 0 ||
-            args->markov_rank() <= 0) {
-          LOG(ERROR) << "MiniMax-M3 DSpark requires a positive layer count, "
-                        "FFN hidden size and Markov rank.";
+        if (args->intermediate_size() <= 0 || args->markov_rank() <= 0) {
+          LOG(ERROR) << "MiniMax-M3 DSpark requires a positive FFN hidden size "
+                        "and Markov rank.";
           return false;
         }
         LOAD_SLIDING_WINDOW();

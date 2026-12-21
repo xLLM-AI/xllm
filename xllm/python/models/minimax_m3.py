@@ -139,9 +139,6 @@ class MiniMaxM3Config:
         dtype = PyModelBase.resolve_dtype(config)
         if dtype != torch.bfloat16:
             raise ValueError("MiniMax-M3 requires BF16 activations")
-        capture = tuple(config.get("layers_to_capture") or ())
-        if len(set(capture)) != len(capture) or any(i < 0 or i >= n_layers for i in capture):
-            raise ValueError("MiniMax-M3 capture layers must be distinct decoder layer indices")
         return cls(
             hidden_size=int(config["hidden_size"]),
             moe_intermediate_size=int(config["moe_intermediate_size"]),
@@ -163,7 +160,7 @@ class MiniMaxM3Config:
             moe_layers=moe_layers,
             sparse_layers=sparse_layers,
             dtype=dtype,
-            layers_to_capture=capture,
+            layers_to_capture=tuple(config.get("layers_to_capture") or ()),
         )
 
 
@@ -246,7 +243,16 @@ class _IndexedRoPE(NamedTuple):
 class _MiniMaxM3PagedAttention(Attention):
     """Expose every layer to the paged GQA backend, including fully sparse models."""
 
-    qknorm_rope_cache: PreparedKernel | None = None
+    def __init__(self, tp_size: int, layer_id: int) -> None:
+        num_heads, num_kv_heads = gqa_head_split(_NUM_HEADS, _NUM_KV_HEADS, tp_size)
+        super().__init__(
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=_HEAD_DIM,
+            sliding_window=0,
+            layer_id=layer_id,
+        )
+        self.qknorm_rope_cache: PreparedKernel | None = None
 
     def prepare_indexed_gqa(self, cache: LayerCache) -> None:
         if cache.key is None or cache.value is None or cache.index is None:
@@ -271,16 +277,9 @@ class MiniMaxM3Attention(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.sparse_attention = sparse_attention
-        num_heads, num_kv_heads = gqa_head_split(_NUM_HEADS, _NUM_KV_HEADS, tp_size)
-        self.attn = _MiniMaxM3PagedAttention(
-            num_heads=num_heads,
-            num_kv_heads=num_kv_heads,
-            head_dim=_HEAD_DIM,
-            sliding_window=0,
-            layer_id=layer_id,
-        )
-        self.q_size = num_heads * _HEAD_DIM
-        self.kv_size = num_kv_heads * _HEAD_DIM
+        self.attn = _MiniMaxM3PagedAttention(tp_size, layer_id)
+        self.q_size = self.attn.num_heads * self.attn.head_dim
+        self.kv_size = self.attn.num_kv_heads * self.attn.head_dim
         self.qkv_proj = W8A8DynamicLinear(cfg.hidden_size, self.q_size + 2 * self.kv_size, device)
         self.o_proj = W8A8DynamicLinear(self.q_size, cfg.hidden_size, device)
         # The shared GQA loader reads both projections' optional bias.
@@ -384,8 +383,6 @@ class MiniMaxM3Attention(nn.Module):
                 qkv.shape[0],
                 self.cfg.rms_norm_eps,
             )
-            q = q.unflatten(-1, (-1, _HEAD_DIM))
-            index_q = index_q.unsqueeze(1)
         else:
             q, k, v = self._split_qkv(qkv, *rotary)
             index_q, index_k = index_qk.split((self.kv_size, _HEAD_DIM), dim=-1)
@@ -533,28 +530,28 @@ class MiniMaxM3Model(nn.Module):
         return self.aux_hidden_capture.finalize(hidden, aux)
 
 
-def _load_target_rotation(path: Path, width: int, device: torch.device) -> torch.Tensor | None:
+def _load_quarot_global_rotation(model_path: Path, hidden_size: int, device: torch.device) -> torch.Tensor | None:
+    """Load the W8A8 hidden-state rotation used by DSpark for context projection and shared weights."""
     from safetensors import safe_open
 
-    description = path / "quant_model_description.json"
+    description = model_path / "quant_model_description.json"
     metadata = json.loads(description.read_text(encoding="utf-8")) if description.is_file() else {}
     optional = metadata.get("optional", {})
     source = optional.get("quarot", {}).get("rotation_map", {}).get("global_rotation")
     if not source:
-        # A missing map must not silently pair rotated target states with
-        # an unrotated BF16 draft. Check headers only.
-        for candidate in (path / "optional").rglob("*.safetensors"):
+        # Check headers only. A missing map would leave BF16 DSpark in the wrong basis.
+        for candidate in (model_path / "optional").rglob("*.safetensors"):
             with safe_open(candidate, framework="pt") as weights:
                 if "global_rotation" in weights.keys():
                     raise ValueError("MiniMax-M3 quant_model_description.json lacks a global_rotation mapping")
         return None
 
-    rotation_path = (path / source).resolve()
-    if not rotation_path.is_relative_to(path.resolve()):
+    rotation_path = (model_path / source).resolve()
+    if not rotation_path.is_relative_to(model_path.resolve()):
         raise ValueError("MiniMax-M3 rotation file must be inside the model directory")
     with safe_open(rotation_path, framework="pt") as weights:
         rotation = weights.get_tensor("global_rotation")
-    if rotation.shape != (width, width):
+    if rotation.shape != (hidden_size, hidden_size):
         raise ValueError("MiniMax-M3 global_rotation must span the target hidden dimension")
     return rotation.to(device=device, dtype=torch.float32)
 
@@ -567,7 +564,9 @@ class MiniMaxM3ForCausalLM(PyModelBase):
         self.cfg = MiniMaxM3Config.from_config(config)
         self._parallel = _parallel_context(parallel_config, self.cfg.num_experts)
         if self.cfg.layers_to_capture:
-            self.hidden_rotation = _load_target_rotation(Path(config["model_path"]), self.cfg.hidden_size, device)
+            self.hidden_rotation = _load_quarot_global_rotation(
+                Path(config["model_path"]), self.cfg.hidden_size, device
+            )
         self.model = MiniMaxM3Model(self.cfg, self._parallel, device)
         self.lm_head = ColumnParallelLinear(
             self.cfg.hidden_size,

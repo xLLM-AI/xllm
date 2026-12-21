@@ -71,8 +71,9 @@ if has_minimax_m3_sparse_attention():
         num_actual_tokens: int,
         eps: float = 1e-6,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return Q and index Q. Nonnegative destinations must be unique in each pool.
+        """Return Q and index Q in token, head, channel order for sparse attention.
 
+        Nonnegative destinations must be unique in each pool.
         Use valid positions for every projected token, including graph padding.
         Negative slots suppress cache writes independently for KV and index K.
         """
@@ -106,7 +107,7 @@ if has_minimax_m3_sparse_attention():
         if any(w.dtype != q_weight.dtype or w.shape != (128,) for w in weights):
             raise ValueError("Expected four matching norm weight vectors of length 128")
         if not tokens:
-            return qkv.new_empty((0, heads * 128)), qkv.new_empty((0, 128))
+            return qkv.new_empty((0, heads, 128)), qkv.new_empty((0, 1, 128))
 
         with torch.npu.device(qkv.device):
             x, stride = projection_matrix(qkv, heads + 2)
@@ -129,7 +130,7 @@ if has_minimax_m3_sparse_attention():
             q, iq = kernel(
                 x, ix, cos_sin, positions, *weights, k, v, ik, slots, index_slots, num_actual_tokens, float(eps)
             )
-            return q.view(tokens, heads * 128), iq
+            return q, iq.unsqueeze(1)
 
     def prepare_msa(
         key_cache: torch.Tensor,

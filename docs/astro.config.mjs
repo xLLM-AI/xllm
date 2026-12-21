@@ -297,6 +297,11 @@ export default defineConfig({
 									collapsed: true,
 									items: [
 										{
+											label: 'MiniMax-M3.1-Flash',
+											translations: { 'zh-CN': 'MiniMax-M3.1-Flash' },
+											slug: 'cookbook/autoregressive_models/minimax/minimax_m3_1_flash',
+										},
+										{
 											label: 'MiniMax-M3',
 											translations: { 'zh-CN': 'MiniMax-M3' },
 											slug: 'cookbook/autoregressive_models/minimax/minimax_m3',

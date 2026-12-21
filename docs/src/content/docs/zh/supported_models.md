@@ -48,7 +48,7 @@ sidebar:
 | GLM-5.1 / GLM-5.2 / GLM-5.3 | ✅ | ✅ | — | [部署指南 ↗](/zh/cookbook/autoregressive_models/glm/glm_5/) |
 | GLM-5.3-Flash | ✅ | — | — | [预览版指南 ↗](/zh/cookbook/autoregressive_models/glm/glm_5_3_flash/) |
 | MiniMax-M3 | ✅ | — | — | [部署指南 ↗](/zh/cookbook/autoregressive_models/minimax/minimax_m3/) |
-| MiniMax-M3.1-Flash | ✅ | — | — | [部署指南 ↗](/zh/cookbook/autoregressive_models/minimax/minimax_m3/#minimax-m31-flash) |
+| MiniMax-M3.1-Flash | ✅ | — | — | [部署指南 ↗](/zh/cookbook/autoregressive_models/minimax/minimax_m3_1_flash/) |
 
 </div>
 
@@ -68,6 +68,7 @@ sidebar:
 | Qwen3-VL（稠密） | ✅ | ✅ | ✅ | [部署指南 ↗](/zh/cookbook/autoregressive_models/qwen/qwen3_vl/) |
 | Qwen3-VL MoE | ❌ | ✅ | ✅ | 指南待补充 |
 | GLM-5.3-Flash-VL | ✅ | — | — | [预览版指南 ↗](/zh/cookbook/autoregressive_models/glm/glm_5_3_flash/) |
+| MiniMax-M3.1-Flash | ✅ | — | — | [部署指南 ↗](/zh/cookbook/autoregressive_models/minimax/minimax_m3_1_flash/#vlm) |
 
 </div>
 

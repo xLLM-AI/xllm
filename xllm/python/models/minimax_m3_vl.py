@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MiniMax-M3 video preprocessing and replicated BF16 vision encoder."""
+"""Shared video preprocessing and BF16 vision encoder for MiniMax-M3 and MiniMax-M3.1-Flash."""
 
 from __future__ import annotations
 
@@ -64,7 +64,14 @@ class MiniMaxM3Vision(nn.Module):
         )
 
         super().__init__()
-        cfg = MiniMaxM3VLConfig.from_pretrained(config["model_path"], local_files_only=True)
+        model_config, _ = MiniMaxM3VLConfig.get_config_dict(config["model_path"], local_files_only=True)
+        # ModelSlim nests these fields. Transformers derives the projector width during config construction.
+        vision_config = model_config["vision_config"]
+        compression = vision_config.get("img_token_compression_config", {})
+        for key in ("spatial_merge_size", "temporal_patch_size"):
+            if key in compression:
+                vision_config[key] = compression[key]
+        cfg = MiniMaxM3VLConfig.from_dict(model_config)
         vision = cfg.vision_config
         self.segment_size = vision.vision_segment_max_frames
         with no_init_weights():
