@@ -1,17 +1,18 @@
 ---
-title: "MiniMax-M3"
-description: "Serve MiniMax-M3 W8A8 for text generation on Ascend A3 with the xLLM PyTorch executor."
+title: "MiniMax-M3 and MiniMax-M3.1-Flash"
+description: "Serve MiniMax-M3 and MiniMax-M3.1-Flash W8A8 on Ascend A3 with the xLLM PyTorch executor."
 ---
 
-Serve MiniMax-M3 for text generation on a single host with eight Ascend A3 NPUs.
-The PyTorch executor uses eager prefill and ACLGraph decode. The last section
-lists the changes for a 16-NPU host.
+This guide covers MiniMax-M3 on 8 or 16 Ascend A3 NPUs and [MiniMax-M3.1-Flash](#minimax-m31-flash) on 16 NPUs.
+Both use eager prefill and ACLGraph decode on a single host.
 
 ## Prepare the environment and weights
 
 1. Follow the [Ascend NPU setup guide](/en/hardware/ascend_npu/) to start an A3 ARM64 development container. Expose all required devices and mount the weights directory. Check that the CANN and ATB environments are loaded and the Ascend build of TileLang is installed.
-2. Download the full [Eco-Tech/MiniMax-M3-w8a8-0626](https://modelscope.cn/models/Eco-Tech/MiniMax-M3-w8a8-0626) checkpoint, including the configuration, tokenizer, chat template, quantization metadata and all weight shards. Earlier versions used a different QKV quantization scheme.
-3. Run the following commands from an xLLM checkout that includes MiniMax-M3 support. The tested environment used Python 3.12, PyTorch 2.10.0, `torch_npu` 2.10.0.post7 and CANN 9.3.0.P256.
+2. Download the complete checkpoint for your model, including the configuration, tokenizer, chat template, quantization metadata and all weight shards.
+   - MiniMax-M3 uses [Eco-Tech/MiniMax-M3-w8a8-0626](https://modelscope.cn/models/Eco-Tech/MiniMax-M3-w8a8-0626). Earlier versions used a different QKV quantization scheme.
+   - MiniMax-M3.1-Flash uses [Eco-Tech/Minimax-M3.1-Flash-w8a8](https://modelscope.cn/models/Eco-Tech/Minimax-M3.1-Flash-w8a8). Keep `optional/quarot.safetensors` and the `dspark/` directory in place for speculative decoding.
+3. Run the following commands from an xLLM checkout that supports your model. The tested environment used Python 3.12, PyTorch 2.10.0, `torch_npu` 2.10.0.post7 and CANN 9.3.0.P256.
 
 ```bash
 git submodule update --init --recursive
@@ -93,3 +94,37 @@ requires ports 28200–28215 and 28299.
 | `--max_tokens_per_chunk_for_prefill` | 512 | 2048 |
 | `--max_tokens_per_batch` | 512 | 2048 |
 | `--max_seqs_per_batch` | 8 | 16 |
+
+## MiniMax-M3.1-Flash
+
+After installation, run the following command outside the source tree. It uses TP4 × DP4, EP16 and CP1 with a W8A8 target, BF16 KV cache and a 4 GiB cache limit per rank. Keep ports 28200–28215 and 28299 free.
+
+```bash
+export MODEL_PATH=/models/Minimax-M3.1-Flash-w8a8
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+export TL_PLATFORM=A3 ASCEND_COMPUTE_UNIT=ascend910_93 HCCL_DETERMINISTIC=strict
+MASTER_IP=$(python -c 'import socket; print(socket.gethostbyname(socket.gethostname()))')
+
+xllm serve "$MODEL_PATH" \
+  --model_id=minimax-m3.1-flash --backend=llm --model_impl=python \
+  --host=127.0.0.1 --port=28200 --master_node_addr="$MASTER_IP:28299" \
+  --nnodes=16 --communication_backend=hccl --dp_size=4 --cp_size=1 --ep_size=16 \
+  --enable_graph=true --enable_mega_moe=false --num_speculative_tokens=0 \
+  --enable_chunked_prefill=true --max_tokens_per_chunk_for_prefill=2048 \
+  --enable_prefix_cache=false --enable_mix_batch=false --enable_schedule_overlap=false \
+  --block_size=128 --kv_cache_dtype=auto --indexer_cache_dtype=auto \
+  --max_cache_size=4294967296 --max_memory_utilization=0.96 \
+  --max_tokens_per_batch=2048 --max_seqs_per_batch=16
+```
+
+To verify the service, use the chat request above with `"model": "minimax-m3.1-flash"`. Check for the final answer `43` after any reasoning text.
+
+### Optional DSpark decoding
+
+To use the bundled BF16 draft, replace `--num_speculative_tokens=0` in the launch command with the following flags.
+
+```bash
+--speculative_algorithm=DSpark --draft_model="$MODEL_PATH/dspark" --num_speculative_tokens=7
+```
+
+With these flags, the draft proposes seven tokens per round and the target verifies them using xLLM’s standard DSpark runtime.
