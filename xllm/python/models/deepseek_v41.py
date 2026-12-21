@@ -51,10 +51,10 @@ from xllm.python.model_executor.forward_context import (
     in_acl_graph,
     record_layer_event,
 )
-from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
+from xllm.python.model_loader import ModelWeightLoader, StateDictLike, W8A8WeightLoader
 from xllm.python.model_loader.module_loaders import load_w8a8_dynamic_projection
 from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
-from xllm.python.models.base import PyModelBase
+from xllm.python.models.base import MultimodalEmbeddings, PyModelBase
 from xllm.python.models.base import pick_config_value as _pick
 from xllm.python.models.deepseek_v4 import (
     DeepseekV4Config,
@@ -79,6 +79,7 @@ from xllm.python.models.deepseek_v41_engram import (
     load_quarot_gate_unrotate,
     ue8m0_to_scale,
 )
+from xllm.python.models.deepseek_v41_vl import DeepseekV41Vision, VisionConfig
 
 if TYPE_CHECKING:
     from xllm.python.attention.csa2_attention import Csa2LayerContext, _DecoderSwaReplayPlan
@@ -211,6 +212,7 @@ class DeepseekV41Config(DeepseekV4Config):
     engram_compressed_vocab_size: int = 99092
     engram_pad_token_id: int = -1
     image_token_id: int = -1
+    enable_vision: bool = False
     model_path: str = ""
 
     mc2_comm_name: str = ""
@@ -254,6 +256,7 @@ class DeepseekV41Config(DeepseekV4Config):
             ),
             engram_pad_token_id=int(_pick(d, "engram_pad_token_id", default=cfg.engram_pad_token_id)),
             image_token_id=int(_pick(d, "image_token_id", default=cfg.image_token_id)),
+            enable_vision=bool(d.get("enable_vision", False)),
             mc2_comm_name=str(d.get("v41_mc2_comm_name", "")),
             mega_moe_context=d.get("mega_moe_context"),
             mega_moe_ccl_buffer_size=int(d.get("mega_moe_ccl_buffer_size", 0)),
@@ -982,7 +985,10 @@ class DeepseekV41MegaMoE(DeepseekV4MoE):
         else:
             local = input_norm(local) if input_norm is not None else local
             router_input = local
-        weights, indices = self._route_tokens(router_input, None)
+        gate_ids = None
+        if self.gate_bias_vl is not None and input_ids is not None and not graph:
+            gate_ids = layout.shard(input_ids.reshape(-1))
+        weights, indices = self._route_tokens(router_input, gate_ids)
         rows = min(layout.dispatch_tokens, self.max_tokens_per_rank)
         routed = [
             mega_moe(
@@ -1437,9 +1443,10 @@ class DeepseekV41Model(nn.Module):
         self._logged_decoder_paths.add(path)
 
     def forward(
-        self, input_ids: torch.Tensor, positions: torch.Tensor
+        self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        hidden = self.embed_tokens(input_ids)
+        # Engram and expert routing still need the image sentinel IDs.
+        hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
         aux_hidden = self.aux_hidden_capture.create_buffer(hidden)
         positions = positions.to(torch.int64).contiguous()
         context = get_forward_context()
@@ -1556,6 +1563,34 @@ class DeepseekV41ForCausalLM(PyModelBase):
             device=device,
         )
 
+        self.visual = None
+        if self.cfg.enable_vision:
+            self.visual = DeepseekV41Vision(
+                VisionConfig.from_dict(config), self.cfg.hidden_size, self.cfg.dtype, device
+            )
+
+    def encode(self, pixel_values: torch.Tensor, image_grid_thw: torch.Tensor) -> torch.Tensor:
+        if self.visual is None:
+            raise RuntimeError("DeepSeek-V4.1 image encoding requires --backend=vlm")
+        return self.visual(pixel_values, image_grid_thw)
+
+    def get_input_embeddings(
+        self,
+        input_ids: torch.Tensor,
+        image_embeds: torch.Tensor | None = None,
+        video_embeds: torch.Tensor | None = None,
+    ) -> MultimodalEmbeddings:
+        if video_embeds is not None:
+            raise ValueError("DeepSeek-V4.1 supports images only")
+        ids = input_ids.reshape(-1)
+        embeddings = self.model.embed_tokens(ids)
+        if image_embeds is not None:
+            indices = (ids == self.cfg.image_token_id).nonzero().flatten()
+            if indices.numel() != image_embeds.size(0):
+                raise ValueError("DeepSeek-V4.1 image placeholders do not match the current prefill chunk")
+            embeddings.index_copy_(0, indices, image_embeds.to(embeddings.dtype))
+        return MultimodalEmbeddings(embeddings)
+
     def greedy_target_tokens(
         self,
         hidden: torch.Tensor,
@@ -1592,6 +1627,11 @@ class DeepseekV41ForCausalLM(PyModelBase):
             self._load_weights_ascend(state_dicts)
         else:
             self._load_weights_torch(state_dicts)
+        if self.visual is not None:
+            # Quantized checkpoints store a full BF16 vision tower on each rank.
+            loader = ModelWeightLoader(self.visual, state_dicts, tp_size=1, tp_rank=0)
+            for name, _ in self.visual.named_parameters():
+                loader.copy_replicated(name)
 
     def _load_weights_torch(self, state_dicts: Sequence[StateDictLike]) -> None:
         cfg = self.cfg
@@ -1794,6 +1834,8 @@ class DeepseekV41ForCausalLM(PyModelBase):
             mlp = self.model.layers[i].mlp
             if isinstance(mlp, DeepseekV4MoE):
                 DeepseekV4ForCausalLM._load_dsv4_moe(mlp, loader, ck, i)
+                if mlp.gate_bias_vl is not None:
+                    loader.copy_in(pm + "mlp.gate_bias_vl", loader.get_tensor(ck + "ffn.gate.bias_vl"))
                 mlp.process_weights_after_loading()
                 if mlp.mc2_dispatch_row_limit is not None:
                     # The attention-TP group shards the padded graph rows before MC2.

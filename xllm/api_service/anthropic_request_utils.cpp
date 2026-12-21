@@ -304,8 +304,8 @@ Status validate_anthropic_backend(
   if (request.messages().empty()) {
     return Status(StatusCode::UNKNOWN, "list index out of range");
   }
+  int32_t image_count = 0;
   for (const auto& message : request.messages()) {
-    int32_t image_count = 0;
     for (const auto& block : message.content_blocks().blocks()) {
       if (block.type() == "image") {
         ++image_count;
@@ -313,8 +313,8 @@ Status validate_anthropic_backend(
           return invalid_request(
               "Image input is not supported by the xLLM Messages API");
         }
-        if (message.role() == "system") {
-          return invalid_request("System messages do not support image input");
+        if (message.role() != "user") {
+          return invalid_request("Only user messages support image input");
         }
         const auto status = validate_image_source(block.source());
         if (!status.ok()) {
@@ -444,6 +444,12 @@ std::vector<Message> build_anthropic_messages(
         calls.emplace_back(std::move(call));
       } else if (block.type() == "tool_result") {
         if (role == "user") {
+          if (supports_images && !content.empty()) {
+            // Preserve the order of interleaved text, images and tool results.
+            messages.emplace_back(role, std::move(content));
+            content.clear();
+            has_image = false;
+          }
           append_tool_result(block, messages, supports_images);
         } else {
           std::string text =

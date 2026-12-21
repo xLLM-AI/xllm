@@ -15,6 +15,7 @@ limitations under the License.
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -38,6 +39,8 @@ struct ChatTemplateRenderResult final {
   PromptText prompt;
   ChatTemplateGenerationMode generation_mode =
       ChatTemplateGenerationMode::UNKNOWN;
+  // Indices into the original media list if the template reorders images.
+  std::vector<size_t> image_order = {};
 };
 
 class ChatTemplate {
@@ -57,7 +60,7 @@ class ChatTemplate {
       const std::vector<JsonTool>& tools,
       const nlohmann::ordered_json& chat_template_kwargs) const;
 
-  std::optional<ChatTemplateRenderResult> apply_with_generation_mode(
+  virtual std::optional<ChatTemplateRenderResult> apply_with_generation_mode(
       const ChatMessages& messages,
       const std::vector<xllm::JsonTool>& json_tools,
       const nlohmann::ordered_json& chat_template_kwargs) const;

@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/util/json_reader.h"
 #include "models/model_registry.h"
+#include "processors/deepseek_v41_processor.h"
 
 namespace xllm {
 
@@ -252,6 +253,15 @@ inline bool load_deepseek_v41_model_args(const JsonReader& json,
   LOAD_ARG_OR(pad_token_id, "pad_token_id", 2);
   LOAD_ARG_OR(pad_token_id, "text_config.pad_token_id", args->pad_token_id());
   LOAD_ARG_OR(image_token_id, "image_token_id", -1);
+  LOAD_ARG_OR(mm_image_patch_size, "vision_config.patch_size", 14);
+  LOAD_ARG_OR(mm_image_merge_size, "vision_config.downsample_ratio", 3);
+  LOAD_ARG_OR(mm_image_min_pixels, "vision_config.min_pixels", 295936);
+  LOAD_ARG_OR(mm_image_max_tokens, "vision_config.max_image_tokens", 1024);
+  LOAD_ARG_OR(mm_hidden_size, "vision_config.hidden_size", 1024);
+  LOAD_ARG_OR(mm_num_hidden_layers, "vision_config.num_hidden_layers", 32);
+  LOAD_ARG_OR(mm_num_attention_heads, "vision_config.num_attention_heads", 16);
+  LOAD_ARG_OR(mm_intermediate_size, "vision_config.intermediate_size", 2816);
+  LOAD_ARG_OR(mm_rope_theta, "vision_config.rope_theta", 10000.0f);
 
   LOAD_ARG_OR(markov_rank, "text_config.dspark_markov_rank", 0);
   LOAD_ARG_OR(
@@ -263,6 +273,7 @@ inline bool load_deepseek_v41_model_args(const JsonReader& json,
 }
 
 REGISTER_MODEL_BACKEND(deepseek_v41, "llm");
+REGISTER_MULTIMODAL_PROCESSOR(deepseek_v41, DeepseekV41MultimodalProcessor);
 
 REGISTER_MODEL_ARGS_LOADER(deepseek_v41, &load_deepseek_v41_model_args);
 

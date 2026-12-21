@@ -2,14 +2,14 @@
 title: "Anthropic-Compatible API"
 ---
 
-xLLM supports the Anthropic Messages request format for locally served LLMs. Use cURL, the Anthropic Python SDK, or a client configured for an Anthropic-compatible server.
+xLLM supports the Anthropic Messages request format for locally served text and vision-language models. Use cURL, the Anthropic Python SDK, or a client configured for an Anthropic-compatible server.
 
 | Endpoint | Method | Usage |
 | --- | --- | --- |
 | `/v1/messages` | POST | Generate messages, optionally with streaming, reasoning, and tool use. |
 | `/v1/messages/count_tokens` | POST | Count input tokens without generating an answer. |
 
-These routes are registered with the LLM service. They use the same loaded model, chat template, and reasoning/tool parsers as the [OpenAI-compatible APIs](/en/basic_usage/openai_api/). No separate API-enabling flag is needed.
+The native xLLM server registers these routes for both LLM and VLM backends. They use the same loaded model, chat template, and reasoning/tool parsers as the [OpenAI-compatible APIs](/en/basic_usage/openai_api/). No separate API-enabling flag is needed.
 
 ## Launch a server
 
@@ -182,6 +182,28 @@ if tool_uses:
             print(block.text)
 ```
 
+### Images in tool results
+
+Serve a vision-language model with `--backend=vlm`. When a tool returns a screenshot, put the block returned by `image_result(block.id, png_path)` in the next user message’s `content` array. Keep the assistant’s original tool call in the history.
+
+```python
+import base64
+from pathlib import Path
+
+def image_result(tool_use_id, png_path):
+    encoded = base64.b64encode(Path(png_path).read_bytes()).decode("ascii")
+    return {
+        "type": "tool_result",
+        "tool_use_id": tool_use_id,
+        "content": [
+            {"type": "text", "text": "Screenshot"},
+            {"type": "image", "source": {
+                "type": "base64", "media_type": "image/png", "data": encoded,
+            }},
+        ],
+    }
+```
+
 ## Thinking output
 
 For the Qwen3 example, keep `--reasoning_parser=qwen3` enabled and pass `chat_template_kwargs.enable_thinking` through `extra_body`. The HTTP JSON field is `chat_template_kwargs` at the top level. Allow enough tokens for reasoning and the final answer.
@@ -219,6 +241,8 @@ count = client.messages.count_tokens(
 print(count.input_tokens)
 ```
 
+On DeepSeek-V4.1, `output_config.effort` can change the prompt. The counting endpoint ignores this generation option. For a request with `effort=max`, pass `chat_template_kwargs` with `{"enable_thinking": true, "reasoning_effort": "max"}` to both endpoints so that they render the same prefix.
+
 ## Connect Claude Code
 
 After installing Claude Code and starting a tool-capable xLLM service, set the server root and map its model aliases to your served model ID. These variables are documented in the [Claude Code environment reference](https://code.claude.com/docs/en/env-vars).
@@ -252,7 +276,8 @@ claude --model "${MODEL}"
 | `tools`, `tool_choice` | Function definitions and choice (`auto`, `none`, `any`, or `tool` with a name); output quality depends on the model/parser. |
 | `chat_template_kwargs` | xLLM extension for model-specific template options. |
 
-- The Messages API currently serves LLMs. Image inputs and image/tool-reference content in tool results are rejected. For image chat, use the [OpenAI vision API](/en/basic_usage/openai_api_vision/).
+- For image input, serve a vision-language model with `--backend=vlm`. In a user message, put `image` blocks alongside `text` blocks or inside a `tool_result.content` array with the matching `tool_use_id`. Set `source.type` to `base64`, `source.media_type` to `image/png` or `image/jpeg`, and `source.data` to the base64 payload without a data URL prefix. For a remote image, use `source.type="url"` and set `source.url` to the image URL. The token count includes the model's expanded image tokens.
+- The LLM backend rejects images. Tool references in tool results are unsupported on both backends.
 - Non-empty `output_config.format.schema` constraints and `kv_transfer_params` are unsupported and return HTTP 400. Accepted tool schemas do not imply constrained JSON generation.
 - `stop_reason="end_turn"` means generation ended normally, `max_tokens` indicates a length limit, and `tool_use` indicates a tool call.
-- For a model-related HTTP 404, check the model ID with `/v1/models`. For HTTP 501, check that this is an LLM deployment. For request failures, inspect `error.message`; malformed requests and unsupported backend options may have different error envelopes.
+- For a model-related HTTP 404, check the model ID with `/v1/models`. For HTTP 501, check that the deployment uses the LLM or VLM backend. For request failures, inspect `error.message`. Malformed requests and unsupported backend options may have different error envelopes.

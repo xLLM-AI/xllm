@@ -48,8 +48,10 @@ cc_library(
     deepseek_v4_chat_template
   HDRS
     deepseek_v4_chat_template.h
+    deepseek_v41_chat_template.h
   SRCS
     deepseek_v4_chat_template.cpp
+    deepseek_v41_chat_template.cpp
   DEPS
     :chat_template
     nlohmann_json::nlohmann_json

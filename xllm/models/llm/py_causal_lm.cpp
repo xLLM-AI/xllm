@@ -278,6 +278,10 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   py::dict constructor_config = model_config.attr(/*key=*/"copy")();
   constructor_config["num_speculative_tokens"] =
       context.num_speculative_tokens();
+  if (model_type == "deepseek_v41") {
+    constructor_config["enable_vision"] =
+        ModelConfig::get_instance().backend() == "vlm";
+  }
   constructor_config["enable_engram_host_offload"] =
       ModelConfig::get_instance().enable_engram_host_offload();
   constructor_config["enable_dsa_multi_stream"] =

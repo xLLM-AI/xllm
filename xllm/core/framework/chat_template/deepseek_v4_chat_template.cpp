@@ -356,13 +356,6 @@ int32_t find_last_user_index(const nlohmann::ordered_json& messages) {
   return -1;
 }
 
-std::string get_text_content(const Message::Content& content) {
-  if (std::holds_alternative<std::string>(content)) {
-    return std::get<std::string>(content);
-  }
-  return "";
-}
-
 // ============================================================
 // Tool Rendering
 // ============================================================
@@ -422,6 +415,9 @@ nlohmann::ordered_json merge_tool_messages(nlohmann::ordered_json messages) {
                                       ? nlohmann::ordered_json("")
                                       : std::move(*tool_call_id);
       tool_block["content"] = std::move(msg["content"]);
+      if (msg.contains("image_indices")) {
+        tool_block["image_indices"] = std::move(msg["image_indices"]);
+      }
 
       if (!merged.empty() && merged.back().value("role", "") == kRoleUser &&
           merged.back().contains("content_blocks")) {
@@ -437,6 +433,9 @@ nlohmann::ordered_json merge_tool_messages(nlohmann::ordered_json messages) {
       nlohmann::ordered_json text_block;
       text_block["type"] = "text";
       text_block["text"] = std::move(msg["content"]);
+      if (msg.contains("image_indices")) {
+        text_block["image_indices"] = std::move(msg["image_indices"]);
+      }
 
       if (!merged.empty() && merged.back().value("role", "") == kRoleUser &&
           merged.back().contains("content_blocks") &&
@@ -503,8 +502,6 @@ nlohmann::ordered_json sort_tool_results_by_call_order(
           previous_order = order;
         }
       }
-      // Equal ranks still use the existing sort, whose tie order is
-      // unspecified.
       if (tool_count > 1 && !strictly_ordered) {
         std::vector<nlohmann::ordered_json> tool_blocks;
         tool_blocks.reserve(tool_count);
@@ -517,16 +514,17 @@ nlohmann::ordered_json sort_tool_results_by_call_order(
             tool_blocks.emplace_back(std::move(b));
           }
         }
-        std::sort(tool_blocks.begin(),
-                  tool_blocks.end(),
-                  [&](const nlohmann::ordered_json& a,
-                      const nlohmann::ordered_json& b) {
-                    auto ia = last_tc_order.find(a.value("tool_use_id", ""));
-                    auto ib = last_tc_order.find(b.value("tool_use_id", ""));
-                    int32_t oa = ia != last_tc_order.end() ? ia->second : 0;
-                    int32_t ob = ib != last_tc_order.end() ? ib->second : 0;
-                    return oa < ob;
-                  });
+        std::stable_sort(
+            tool_blocks.begin(),
+            tool_blocks.end(),
+            [&](const nlohmann::ordered_json& a,
+                const nlohmann::ordered_json& b) {
+              auto ia = last_tc_order.find(a.value("tool_use_id", ""));
+              auto ib = last_tc_order.find(b.value("tool_use_id", ""));
+              int32_t oa = ia != last_tc_order.end() ? ia->second : 0;
+              int32_t ob = ib != last_tc_order.end() ? ib->second : 0;
+              return oa < ob;
+            });
         for (size_t idx = 0; idx < tool_positions.size(); ++idx) {
           blocks[tool_positions[idx]] = std::move(tool_blocks[idx]);
         }
@@ -571,18 +569,46 @@ nlohmann::ordered_json drop_thinking_messages(nlohmann::ordered_json messages) {
 // Message Rendering
 // ============================================================
 
-nlohmann::ordered_json normalize_messages(
+}  // namespace
+
+std::optional<DeepseekV4ChatTemplate::MediaContent>
+DeepseekV4ChatTemplate::project_media(const Message& /*message*/,
+                                      size_t /*first_image*/) const {
+  return std::nullopt;
+}
+
+std::optional<nlohmann::ordered_json>
+DeepseekV4ChatTemplate::normalize_messages(
     const ChatMessages& messages,
     const std::vector<xllm::JsonTool>& tools,
-    size_t& prompt_capacity) {
+    size_t& prompt_capacity) const {
   nlohmann::ordered_json out = nlohmann::json::array();
   out.get_ref<nlohmann::ordered_json::array_t&>().reserve(messages.size() +
                                                           !tools.empty());
   prompt_capacity = 0;
+  size_t next_image = 0;
   for (const Message& message : messages) {
     nlohmann::ordered_json item;
     item["role"] = message.role;
-    std::string content = get_text_content(message.content);
+    std::string content;
+    if (const auto* text = std::get_if<std::string>(&message.content)) {
+      content = *text;
+    } else if (message.has_mm_content()) {
+      auto media = project_media(message, next_image);
+      if (!media) {
+        return std::nullopt;
+      }
+      content = std::move(media->text);
+      next_image += media->image_indices.size();
+      item["image_indices"] = std::move(media->image_indices);
+    } else {
+      // The VLM Chat API also wraps text-only turns in content arrays.
+      content = absl::StrJoin(std::get<MMContentVec>(message.content),
+                              "\n",
+                              [](std::string* out, const MMContent& part) {
+                                out->append(part.text);
+                              });
+    }
     prompt_capacity += content.size() + 64;
     item["content"] = std::move(content);
     if (message.reasoning_content.has_value()) {
@@ -629,12 +655,15 @@ nlohmann::ordered_json normalize_messages(
   return out;
 }
 
+namespace {
+
 std::string render_message(const nlohmann::ordered_json& messages,
                            int32_t index,
                            int32_t last_user_idx,
                            const std::string& thinking_mode,
                            bool drop_thinking,
-                           const std::string& reasoning_effort) {
+                           const std::string& reasoning_effort,
+                           std::vector<size_t>& image_order) {
   if (index < 0 || index >= static_cast<int32_t>(messages.size())) {
     LOG(FATAL) << "Message index out of range";
   }
@@ -700,6 +729,14 @@ std::string render_message(const nlohmann::ordered_json& messages,
           prompt += "\n\n";
         }
         first_part = false;
+        // Tool results have now been sorted by call ID. Their images must
+        // follow the same permutation in the encoder input.
+        const auto indices = block.find("image_indices");
+        if (indices != block.end()) {
+          for (const auto& index : *indices) {
+            image_order.emplace_back(index.get<size_t>());
+          }
+        }
         if (btype == "text") {
           const auto text = block.find("text");
           if (text != block.end()) {
@@ -817,16 +854,32 @@ std::optional<std::string> DeepseekV4ChatTemplate::apply(
     const ChatMessages& messages,
     const std::vector<JsonTool>& tools,
     const nlohmann::ordered_json& chat_template_kwargs) const {
+  auto rendered =
+      apply_with_generation_mode(messages, tools, chat_template_kwargs);
+  if (!rendered) {
+    return std::nullopt;
+  }
+  return std::move(rendered->prompt).take_text();
+}
+
+std::optional<ChatTemplateRenderResult>
+DeepseekV4ChatTemplate::apply_with_generation_mode(
+    const ChatMessages& messages,
+    const std::vector<JsonTool>& tools,
+    const nlohmann::ordered_json& chat_template_kwargs) const {
   try {
     size_t prompt_capacity = 0;
-    nlohmann::ordered_json normalized =
-        normalize_messages(messages, tools, prompt_capacity);
+    auto projected = normalize_messages(messages, tools, prompt_capacity);
+    if (!projected) {
+      return std::nullopt;
+    }
     std::string thinking_mode = get_thinking_mode(chat_template_kwargs);
     std::string reasoning_effort =
         resolve_reasoning_effort(get_reasoning_effort(chat_template_kwargs));
 
     // Preprocess: merge tool + sort
-    normalized = merge_tool_messages(std::move(normalized));
+    nlohmann::ordered_json normalized =
+        merge_tool_messages(std::move(*projected));
     normalized = sort_tool_results_by_call_order(std::move(normalized));
 
     // V4 keeps reasoning whenever the request supplies tool definitions.
@@ -840,6 +893,7 @@ std::optional<std::string> DeepseekV4ChatTemplate::apply(
 
     const int32_t last_user_idx = find_last_user_index(normalized);
     std::string prompt;
+    std::vector<size_t> image_order;
     prompt.reserve(bos_token_.size() + prompt_capacity);
     prompt = bos_token_;
 
@@ -850,9 +904,12 @@ std::optional<std::string> DeepseekV4ChatTemplate::apply(
                                last_user_idx,
                                thinking_mode,
                                drop_thinking,
-                               reasoning_effort);
+                               reasoning_effort,
+                               image_order);
     }
-    return prompt;
+    const ChatTemplateGenerationMode mode = generation_mode_from_prompt(prompt);
+    return ChatTemplateRenderResult{
+        PromptText(std::move(prompt)), mode, std::move(image_order)};
   } catch (const std::exception& e) {
     LOG(ERROR) << "Failed to apply DeepSeek V4 native "
                << "template: " << e.what();

@@ -1050,6 +1050,11 @@ class DeepseekV4MoE(nn.Module):
         self.mc2_dispatch_row_limit: int | None = None
         self._dispatch_scales: tuple[torch.Tensor, torch.Tensor] | None = None
 
+        self.gate_bias_vl = None
+        if getattr(cfg, "enable_vision", False) and self.e_score_correction_bias is not None:
+            self.image_token_id = cfg.image_token_id
+            self.gate_bias_vl = nn.Parameter(torch.empty_like(self.e_score_correction_bias), requires_grad=False)
+
         # Expert weights — EP sharded: each rank holds num_experts_per_rank experts
         # (not all n_routed_experts). Mirrors C++ FusedMoEImpl (fused_moe.cpp:605-624).
         self.experts_w13 = nn.Parameter(torch.empty(0, dtype=torch.int8, device=device), requires_grad=False)
@@ -1145,6 +1150,7 @@ class DeepseekV4MoE(nn.Module):
         hidden: torch.Tensor,
         scales: tuple[torch.Tensor, torch.Tensor],
         input_norm: nn.Module | None = None,
+        input_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         ctx = get_forward_context()
         graph = in_acl_graph()
@@ -1180,7 +1186,10 @@ class DeepseekV4MoE(nn.Module):
             local.record_stream(auxiliary)
             with torch.npu.stream(auxiliary):
                 shared = self._shared_output(local)
-        topk_weights, topk_idx = self._route_tokens(router_input, None)
+        gate_ids = None
+        if self.gate_bias_vl is not None and input_ids is not None and not graph:
+            gate_ids = layout.shard(input_ids.reshape(-1))
+        topk_weights, topk_idx = self._route_tokens(router_input, gate_ids)
         # Every source uses the same EP dispatch capacity. Drop dispatch padding
         # before gathering the local attention-TP result.
         dispatch_input = layout.pad_dispatch(local)
@@ -1259,11 +1268,11 @@ class DeepseekV4MoE(nn.Module):
         input_norm: nn.Module | None = None,
     ) -> torch.Tensor:
         if self._dispatch_scales is not None and (in_acl_graph() or self._is_fused_mc2_prefill()):
-            return self._forward_fused_mc2(hidden, self._dispatch_scales, input_norm)
+            return self._forward_fused_mc2(hidden, self._dispatch_scales, input_norm, input_ids)
         if input_norm is not None:
             hidden = input_norm(hidden)
         local_tokens = hidden.shape[0]
-        if self.tid2eid is None:
+        if self.tid2eid is None and (self.gate_bias_vl is None or in_acl_graph()):
             input_ids = None
         elif input_ids is None or input_ids.numel() == 0 or local_tokens % input_ids.numel() != 0:
             raise RuntimeError("DeepSeek-V4 hash gate requires input_ids for routing")
@@ -1357,10 +1366,24 @@ class DeepseekV4MoE(nn.Module):
 
     def _route_tokens(self, hidden: torch.Tensor, input_ids: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
         logits = self.gate(hidden.to(torch.float32))
+        weights, indices = self._route_with_bias(
+            logits, self.e_score_correction_bias, input_ids if self.tid2eid is not None else None
+        )
+        if self.gate_bias_vl is None or input_ids is None:
+            return weights, indices
+        # The fused gate takes one expert bias per call. Keep the unbiased
+        # weights and expert IDs together when selecting image rows.
+        image_weights, image_indices = self._route_with_bias(logits, self.gate_bias_vl, None)
+        image = (input_ids == self.image_token_id).view(-1, 1)
+        return torch.where(image, image_weights, weights), torch.where(image, image_indices, indices)
+
+    def _route_with_bias(
+        self, logits: torch.Tensor, bias: torch.Tensor | None, input_ids: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         topk_weights, topk_idx, _ = moe_gating_top_k_hash(
             x=logits,
             k=self.topk,
-            bias=self.e_score_correction_bias,
+            bias=bias,
             input_ids=input_ids,
             tid2eid=self.tid2eid,
             k_group=1,

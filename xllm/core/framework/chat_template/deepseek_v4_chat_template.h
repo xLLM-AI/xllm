@@ -19,7 +19,7 @@ limitations under the License.
 
 namespace xllm {
 
-class DeepseekV4ChatTemplate final : public ChatTemplate {
+class DeepseekV4ChatTemplate : public ChatTemplate {
  public:
   explicit DeepseekV4ChatTemplate(std::string bos_token = {});
 
@@ -29,7 +29,25 @@ class DeepseekV4ChatTemplate final : public ChatTemplate {
       const std::vector<JsonTool>& tools,
       const nlohmann::ordered_json& chat_template_kwargs) const override;
 
+  std::optional<ChatTemplateRenderResult> apply_with_generation_mode(
+      const ChatMessages& messages,
+      const std::vector<JsonTool>& tools,
+      const nlohmann::ordered_json& chat_template_kwargs) const override;
+
+ protected:
+  struct MediaContent {
+    std::string text;
+    std::vector<size_t> image_indices;
+  };
+
  private:
+  virtual std::optional<MediaContent> project_media(const Message& message,
+                                                    size_t first_image) const;
+  std::optional<nlohmann::ordered_json> normalize_messages(
+      const ChatMessages& messages,
+      const std::vector<JsonTool>& tools,
+      size_t& prompt_capacity) const;
+
   std::string bos_token_;
 };
 

@@ -79,6 +79,7 @@ cc_library (
     ${XLLM_CHAT_TEMPLATE_DIR}/native_chat_template.cpp
     ${XLLM_CHAT_TEMPLATE_DIR}/deepseek_v32_chat_template.cpp
     ${XLLM_CHAT_TEMPLATE_DIR}/deepseek_v4_chat_template.cpp
+    ${XLLM_CHAT_TEMPLATE_DIR}/deepseek_v41_chat_template.cpp
     ${XLLM_CHAT_TEMPLATE_DIR}/glm53_chat_template.cpp
   INCLUDES
     ${XLLM_ROOT}
