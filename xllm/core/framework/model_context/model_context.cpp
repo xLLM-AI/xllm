@@ -48,9 +48,10 @@ ModelContext::ModelContext(const ParallelArgs& input_parallel_args,
           std::make_shared<ModelStreamRegistry>(tensor_options.device())) {}
 
 void ModelContext::inherit_cache_tables(const ModelContext& target) {
-  // V4 drafts read the target's tables even when they use fewer ratios.
-  // V4.1 DSpark has a private sliding window and keeps its own layout.
-  if (uses_deepseek_v4_cache_layout(model_args_.model_type())) {
+  // MTP indexes the target's history slots. DSpark only reads the first
+  // window and keeps its own single-slot layout.
+  if (uses_deepseek_v4_cache_layout(model_args_.model_type()) &&
+      model_args_.model_type() != "deepseek_v4_dspark") {
     cache_tables_ = target.cache_tables();
   }
 }

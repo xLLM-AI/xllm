@@ -348,6 +348,30 @@ TEST(DSAMetadataBuilderMluTest, BuildsC128AttentionMetadata) {
   EXPECT_FALSE(dsa.c128_metadata.defined());
 }
 
+TEST(DSAMetadataBuilderMluTest, DecodeDoesNotWriteMissingHistoryBlocks) {
+  const std::vector<int32_t> ratios = {128, 4};
+  std::vector<std::vector<DSACacheInfo>> caches;
+  std::vector<DSAGroupInfo> groups;
+  DSAMetadataBuilder::build_cache_info(
+      ratios, CacheTableLayout::deepseek_v4(ratios), 128, caches, groups);
+  auto params = make_params(BatchForwardType::DECODE, {0, 1, 2}, {0, 128, 256});
+  params.enable_graph = true;
+  params.multi_block_tables = {
+      torch::tensor({10, 11}, torch::kInt32).view({2, 1}),
+      torch::tensor({-1, 41}, torch::kInt32).view({2, 1}),
+      torch::tensor({3, -1}, torch::kInt32).view({2, 1})};
+
+  const auto metadata = DSAMetadataBuilderMlu::build(
+      params, torch::tensor({127, 127}, torch::kInt32), caches, groups, 128);
+  const auto& dsa = *metadata.dsa_metadata;
+  EXPECT_EQ(tensor_vec(dsa.slot_mappings[0][0]),
+            std::vector<int64_t>({3 * 128, -1}));
+  EXPECT_EQ(tensor_vec(dsa.slot_mappings[1][0]),
+            std::vector<int64_t>({-1, 41 * 128 + 31}));
+  EXPECT_EQ(tensor_vec(dsa.block_tables[1][0].flatten()),
+            std::vector<int64_t>({0, 41}));
+}
+
 TEST(DSAMetadataBuilderMluTest, BuildsDecodeCompressedSlotMapping) {
   ModelParams params = make_params(BatchForwardType::DECODE, {0, 1}, {0, 129});
   params.multi_block_tables = {

@@ -292,6 +292,65 @@ TEST(DecodeInputBuilderTest, VlmVerifyRowsPreserveVisionState) {
             deep_stack.data_ptr());
 }
 
+TEST(DecodeInputBuilderTest, ReordersAndRepeatsSparseTablesByRequest) {
+  const std::vector<torch::Tensor> tables = {
+      torch::tensor({{-1, -1}, {11, -1}, {13, 14}}, torch::kInt32),
+      torch::full({3, 1}, -1, torch::kInt32),
+      torch::tensor({21, 22, 23}, torch::kInt32).view({3, 1}),
+      torch::tensor({{30, -1}, {-1, -1}, {32, 33}}, torch::kInt32)};
+  const ForwardInput input =
+      make_multiblock_forward_input(torch::tensor({10, 20, 30}, torch::kInt32),
+                                    torch::tensor({0, 1, 7}, torch::kInt32),
+                                    tables,
+                                    /*kv_seq_lens=*/{1, 2, 8});
+  const DecodeBatchContext context = make_decode_batch_context(input);
+  DecodeBuildBuffers buffers;
+  prepare_decode_buffers(buffers,
+                         context,
+                         /*num_tokens=*/4,
+                         /*emit_block_tables=*/true);
+  for (const int32_t request : {2, 0, 2, 1}) {
+    append_decode_token(
+        context, {.req_id = request}, /*block_size=*/4, buffers);
+    append_decode_request(context, request, /*block_size=*/4, buffers);
+  }
+
+  ModelParams decoded;
+  build_decode_metadata(decoded, buffers);
+  EXPECT_EQ(decoded.attention.host.new_cache_slots,
+            (std::vector<int32_t>{59, kPadSlotId, 59, 45}));
+  EXPECT_EQ(decoded.attention.host.kv_seq_lens,
+            (std::vector<int32_t>{8, 1, 8, 2}));
+  ASSERT_EQ(decoded.multi_block_tables.size(), tables.size());
+  const auto rows = torch::tensor({2, 0, 2, 1}, torch::kInt64);
+  for (size_t slot = 0; slot < tables.size(); ++slot) {
+    SCOPED_TRACE(slot);
+    EXPECT_TRUE(torch::equal(decoded.multi_block_tables[slot],
+                             tables[slot].index_select(/*dim=*/0, rows)));
+  }
+}
+
+TEST(DecodeInputBuilderTest, VerifySkipsWritesForMissingWindowPages) {
+  ForwardInput input = make_multiblock_forward_input(
+      torch::tensor({10, 20}, torch::kInt32),
+      torch::tensor({3, 7}, torch::kInt32),
+      {torch::tensor({{-1, -1}, {13, 14}}, torch::kInt32),
+       torch::tensor({21, 22}, torch::kInt32).view({2, 1})},
+      /*kv_seq_lens=*/{4, 8});
+  const auto original = input.input_params.multi_block_tables;
+  DecodeBuildBuffers buffers = expand_decode_inputs(
+      input, /*num_decode_tokens_per_req=*/2, /*block_size=*/4);
+  build_decode_metadata(input.input_params, buffers);
+
+  EXPECT_EQ(input.input_params.attention.host.new_cache_slots,
+            (std::vector<int32_t>{kPadSlotId, kPadSlotId, 59, 52}));
+  ASSERT_EQ(input.input_params.multi_block_tables.size(), original.size());
+  for (size_t slot = 0; slot < original.size(); ++slot) {
+    EXPECT_EQ(input.input_params.multi_block_tables[slot].data_ptr(),
+              original[slot].data_ptr());
+  }
+}
+
 TEST(DecodeInputBuilderTest, NonCausalTokensShareFullQueryKvLength) {
   const std::vector<int32_t> kv_seq_lens = {5, 9};
   const std::vector<torch::Tensor> multi_block_tables = {

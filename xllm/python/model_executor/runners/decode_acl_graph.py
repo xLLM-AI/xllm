@@ -1473,9 +1473,12 @@ class DecodeAclGraphRunner(AclGraphRunner):
             static_metadata.new_cache_slots_host_values = dsa_host_slots
         for manager_id, target in enumerate(dsa_tables):
             source = source_tables[manager_id]
-            target.zero_()
-            if source is not None:
-                target[:num_requests, : source.shape[1]].copy_(source)
+            if source is None or len(static_metadata.q_cu_seq_lens_host_values) == 1:
+                target.zero_()
+                continue
+            target[:num_requests, : source.shape[1]].copy_(source)
+            target[:num_requests, source.shape[1] :].fill_(-1)
+            target[num_requests:].zero_()
         padded_num_requests = entry.kv_seq_lens_delta.numel()
         if full_table is not None:
             padding_page = static_metadata.shared_full_read_padding_page
@@ -1553,11 +1556,9 @@ class DecodeAclGraphRunner(AclGraphRunner):
         sources = metadata.multi_block_tables
         if len(static_metadata.q_cu_seq_lens_host_values) == 1:
             for table in tables:
-                table[:, :1].zero_()
+                table.zero_()
             return
-        # The C1 table covers all live positions, including pending verify rows.
         groups = self.attention_backend.group_infos
-        live_tokens = sources[1].size(1) * groups[1].block_size
         for target, source, group in zip(tables, sources, groups, strict=True):
             source = source.to(device=target.device, non_blocking=True)
             rows, columns = source.shape
@@ -1566,7 +1567,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
             if rows != batch_size:
                 source = source.repeat_interleave(batch_size // rows, dim=0)
             if group.cache_type == DSA_CACHE_SLIDING_WINDOW:
-                pages = min(target.size(1), (live_tokens + self._logical_page_size - 1) // self._logical_page_size)
+                # A missing history partition cannot determine the span of either SWA ring.
+                pages = target.size(1)
                 if pages > columns:
                     ring = torch.arange(pages, device=target.device).remainder_(columns)
                     source = source.index_select(1, ring)
@@ -1575,8 +1577,8 @@ class DecodeAclGraphRunner(AclGraphRunner):
             elif columns > target.size(1):
                 raise ValueError("CSA2 verification exceeds the captured page-table capacity")
             target[:batch_size, : source.size(1)].copy_(source)
-            # Zero-length lanes may only gather column zero.
-            target[batch_size:, :1].zero_()
+            target[:batch_size, source.size(1) :].fill_(-1)
+            target[batch_size:].zero_()
 
     def _prepare_request_execution(
         self, offsets: Sequence[int], metadata: AttentionMetadata

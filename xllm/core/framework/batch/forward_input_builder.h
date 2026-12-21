@@ -30,11 +30,14 @@ limitations under the License.
 #include "core/framework/batch/sampling_input_builder.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/request/sequence.h"
+#include "core/kv_cache/block/block.h"
 #include "core/runtime/forward_params.h"
+#include "core/util/slice.h"
 #include "core/util/threadpool.h"
 
 namespace xllm {
 
+class CacheTableLayout;
 struct ModelArgs;
 class SharedKVMappingTracker;
 
@@ -50,6 +53,7 @@ class ForwardInputBuilder final {
 
  private:
   // Core building methods
+  void prepare_cache_tables(const CacheTableLayout* layout);
   void process_sequences_multithreaded();
 
   // State management
@@ -83,9 +87,6 @@ class ForwardInputBuilder final {
     std::vector<std::vector<int32_t>> shared_full_block_tables;
     std::vector<int32_t> shared_full_slot_mapping;
     std::optional<int32_t> shared_full_read_padding_page;
-    // Grouped cache block tables.
-    // [manager_num][batch_size][block_ids]
-    std::vector<std::vector<std::vector<int32_t>>> multi_block_tables;
 
     // Additional data
     std::vector<int32_t> embedding_ids;
@@ -115,7 +116,7 @@ class ForwardInputBuilder final {
   void append_linear_state_row(Sequence* sequence, BuilderState& state);
 
   void handle_sampling_parameters(Sequence* sequence, BuilderState& state);
-  void setup_kv_cache_info(Sequence* sequence,
+  void setup_kv_cache_info(int32_t seq_index,
                            uint32_t q_seq_len,
                            BuilderState& state);
 
@@ -128,6 +129,10 @@ class ForwardInputBuilder final {
 
   // Builder state
   BuilderState state_;
+  // Indexed by execution slot, then global sequence row. Workers only write
+  // their own rows, including when the first row of a shard is empty.
+  std::vector<std::vector<Slice<Block>>> cache_rows_;
+  std::vector<torch::Tensor> multi_block_tables_;
 
   // Configuration
   const bool use_mrope_;

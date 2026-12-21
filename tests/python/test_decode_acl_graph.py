@@ -480,7 +480,8 @@ def test_fixed_draft_graph_uses_host_offsets_without_reading_device_lengths(widt
     metadata = _non_causal_metadata(table, width)
     metadata.block_table = None
     metadata.slot_mapping = None
-    metadata.multi_block_tables = (table,)
+    # A window-only draft may receive the target's complete table tuple.
+    metadata.multi_block_tables = (table, torch.full_like(table, -1), table + 10)
     # A meta tensor has a shape but cannot service item() or tolist().
     metadata.q_cu_seq_lens = torch.empty(3, dtype=torch.int32, device="meta")
     tokens = torch.arange(2 * width, dtype=torch.int32)
@@ -1702,7 +1703,7 @@ def test_fill_entry_uses_scheduler_slots_for_dsv4_decode() -> None:
 
     torch.testing.assert_close(static_table[:4, : metadata.block_table.shape[1]], metadata.block_table)
     assert not static_table[4:].any()
-    assert not static_table[:4, metadata.block_table.shape[1] :].any()
+    assert torch.all(static_table[:4, metadata.block_table.shape[1] :] == -1)
     assert update_metadata.call_args.args[2].tolist() == [301, 302, 401, 402]
     assert entry.static_metadata.new_cache_slots_host_values == [301, 302, 401, 402, 0, 0, 0, 0]
     assert entry.static_metadata.dsa_positions.tolist() == [20, 21, 22, 23, 0, 0, 0, 0]
