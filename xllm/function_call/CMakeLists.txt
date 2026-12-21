@@ -26,6 +26,7 @@ cc_library (
         glm47_detector.cpp
         function_call_parser.cpp
   DEPS
+    re2::re2
     nlohmann_json::nlohmann_json
     absl::strings
     glog::glog

@@ -17,9 +17,12 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
+
+#include "function_call/function_call_parser.h"
 
 namespace xllm {
 namespace function_call {
@@ -998,6 +1001,177 @@ TEST_F(DeepSeekV4DetectorTest, ParsesToolCallsWrapper) {
   EXPECT_EQ(result.calls[0].name.value(), "get_weather");
   nlohmann::json params = nlohmann::json::parse(result.calls[0].parameters);
   EXPECT_EQ(params["city"], "Beijing");
+}
+
+TEST(DeepSeekV41StreamingTest, PreservesWriteArgumentsAcrossSplitDsmlTags) {
+  const std::vector<JsonTool> tools = {
+      JsonTool("function", JsonFunction("Write", "", {}))};
+  const std::string payload =
+      R"(<｜DSML｜tool_calls><｜DSML｜invoke name="Write">)"
+      R"(<｜DSML｜parameter name="file_path" string="true">/app/recovery.py</｜DSML｜parameter>)"
+      R"(<｜DSML｜parameter name="content" string="true">)"
+      "  print(\"你好\")\n"
+      "</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>";
+  const std::string expected =
+      R"({"file_path":"/app/recovery.py","content":"  print(\"你好\")\n"})";
+  for (const size_t width : {1, 3, 5}) {
+    SCOPED_TRACE(width);
+    FunctionCallParser parser(tools, "deepseekv41");
+    std::string received;
+    for (size_t pos = 0; pos < payload.size(); pos += width) {
+      auto result =
+          parser.parse_streaming_increment(payload.substr(pos, width));
+      for (const auto& call : result.calls) {
+        received += call.parameters;
+      }
+      ASSERT_TRUE(expected.starts_with(received)) << received;
+    }
+    EXPECT_EQ(received, expected);
+  }
+}
+
+TEST(DeepSeekV41StreamingTest, KeepsTextBeforeToolAndFlushesKnownBytesOnce) {
+  const std::vector<JsonTool> tools = {
+      JsonTool("function", JsonFunction("Write", "", {}))};
+  FunctionCallParser parser(tools, "deepseekv41");
+  std::string text;
+  std::string args;
+  std::vector<std::string> names;
+  auto feed = [&](const std::string& chunk) {
+    const auto result = parser.parse_streaming_increment(chunk);
+    text += result.normal_text;
+    for (const auto& call : result.calls) {
+      if (call.name) {
+        names.push_back(*call.name);
+      }
+      args += call.parameters;
+    }
+  };
+  feed("Saving");
+  feed(" ");
+  feed(R"(changes.<｜DSML｜ calls><｜DSML｜ invoke name="Write">)");
+  feed(R"(<｜DSML｜ parameter name="content" string="true">hello)");
+  feed("");
+  feed("");
+  EXPECT_EQ(text, "Saving changes.");
+  EXPECT_EQ(names, std::vector<std::string>{"Write"});
+  EXPECT_EQ(args, R"({"content":"hello)");
+}
+
+TEST(DeepSeekV41StreamingTest, LongWriteAndTypedArgumentsMatchBothModes) {
+  const std::vector<JsonTool> tools = {
+      JsonTool("function", JsonFunction("Write", "", {})),
+      JsonTool("function", JsonFunction("Bash", "", {}))};
+  std::string content;
+  while (content.size() < 131072) {
+    content += "  echo \"你好\\n\" <file\n</｜DSML｜ parametric>\t";
+  }
+  const std::string payload =
+      R"(<｜DSML｜ tool_calls><｜DSML｜ invoke name="Write">)"
+      R"(<｜DSML｜ parameter name="text" string="true">)" +
+      content +
+      R"(</｜DSML｜ parameter><｜DSML｜ parameter name="meta" string="false">)"
+      R"({"z":[null,true,1.25],"a":-2e3}</｜DSML｜ parameter></｜DSML｜ invoke>)"
+      R"(<｜DSML｜invoke name="Bash">{"command":"pwd"}</｜DSML｜invoke></｜DSML｜ tool_calls>)";
+  FunctionCallParser full(tools, "deepseekv41");
+  const auto [text, calls] = full.parse_non_stream(payload);
+  EXPECT_TRUE(text.empty());
+  ASSERT_EQ(calls.size(), 2);
+  const auto args = nlohmann::json::parse(calls[0].parameters);
+  EXPECT_EQ(args.at("text"), content);
+  EXPECT_EQ(args.at("meta"),
+            nlohmann::json::parse(R"({"z":[null,true,1.25],"a":-2000})"));
+  EXPECT_EQ(calls[1].parameters, R"({"command":"pwd"})");
+
+  for (size_t width : {1, 31, 16384}) {
+    SCOPED_TRACE(width);
+    FunctionCallParser streaming(tools, "deepseekv41");
+    std::vector<std::string> arguments(2);
+    std::vector<std::string> names;
+    for (size_t i = 0; i < payload.size(); i += width) {
+      const auto part =
+          streaming.parse_streaming_increment(payload.substr(i, width));
+      ASSERT_TRUE(part.normal_text.empty());
+      for (const auto& call : part.calls) {
+        if (call.name) {
+          names.push_back(*call.name);
+        }
+        arguments.at(call.tool_index) += call.parameters;
+      }
+    }
+    EXPECT_TRUE(streaming.parse_streaming_increment("").calls.empty());
+    EXPECT_EQ(names, (std::vector<std::string>{"Write", "Bash"}));
+    EXPECT_EQ(arguments[0], calls[0].parameters);
+    EXPECT_EQ(arguments[1], calls[1].parameters);
+  }
+}
+
+TEST(DeepSeekV41StreamingTest, ParsesSpacedCallsFromFlashInBothModes) {
+  const std::vector<JsonTool> tools = {
+      JsonTool("function", JsonFunction("Write", "", {}))};
+  const std::string payload =
+      R"(<｜DSML｜ calls>
+<｜DSML｜ invoke name="Write">
+<｜DSML｜ parameter name="file_path" string="true">/app/verified.txt</｜DSML｜ parameter>
+<｜DSML｜ parameter name="content" string="true">  a < b
+｜DSML｜ invoke
+</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>)";
+  const std::string expected =
+      R"({"file_path":"/app/verified.txt","content":"  a < b\n｜DSML｜ invoke\n"})";
+
+  FunctionCallParser full(tools, "deepseekv41");
+  ASSERT_TRUE(full.has_tool_call(payload));
+  const auto [text, calls] = full.parse_non_stream("Ready.\n" + payload);
+  EXPECT_EQ(text, "Ready.");
+  ASSERT_EQ(calls.size(), 1);
+  EXPECT_EQ(calls.front().name, "Write");
+  EXPECT_EQ(nlohmann::json::parse(calls.front().parameters),
+            nlohmann::json::parse(expected));
+
+  for (const size_t width : {1, 5, 13, 512}) {
+    SCOPED_TRACE(width);
+    FunctionCallParser parser(tools, "deepseekv41");
+    int32_t names = 0;
+    std::string received;
+    for (size_t pos = 0; pos < payload.size(); pos += width) {
+      const auto result =
+          parser.parse_streaming_increment(payload.substr(pos, width));
+      EXPECT_TRUE(result.normal_text.empty()) << result.normal_text;
+      for (const auto& call : result.calls) {
+        if (call.name) {
+          EXPECT_EQ(*call.name, "Write");
+          ++names;
+        }
+        received += call.parameters;
+      }
+      ASSERT_TRUE(expected.starts_with(received)) << received;
+    }
+    EXPECT_EQ(names, 1);
+    EXPECT_EQ(received, expected);
+  }
+}
+
+TEST(DeepSeekV41StreamingTest, StreamsBeforeTheNextParameterArrives) {
+  const std::vector<JsonTool> tools = {
+      JsonTool("function", JsonFunction("Edit", "", {}))};
+  FunctionCallParser parser(tools, "deepseekv41");
+  std::string received;
+  auto feed = [&](const std::string& chunk) {
+    auto result = parser.parse_streaming_increment(chunk);
+    for (const auto& call : result.calls) {
+      received += call.parameters;
+    }
+  };
+  feed(R"(<｜DSML｜tool_calls><｜DSML｜invoke name="Edit">)");
+  feed(R"(<｜DSML｜parameter name="path" string="true">/app/)");
+  feed("file.txt</｜DSML｜parameter>");
+  EXPECT_EQ(received, R"({"path":"/app/)");
+  feed(R"(<｜DSML｜parameter name="args" string="false">{"z":true,)");
+  feed(R"("a":1}</｜DSML｜parameter>)");
+  feed("</｜DSML｜invoke></｜DSML｜tool_calls>");
+  EXPECT_EQ(received, R"({"path":"/app/file.txt","args":{"z":true,"a":1}})");
 }
 
 TEST_F(DeepSeekV4DetectorTest, StreamingHandlesToolCallsTokenSplit) {
