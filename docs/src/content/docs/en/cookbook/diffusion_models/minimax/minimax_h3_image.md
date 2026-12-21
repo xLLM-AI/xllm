@@ -65,3 +65,5 @@ generate("Make the teapot in <Picture 1> blue. Keep the lighting.", "blue.png", 
 - Each request produces one image. The default seed is 0. Leave the sampling parameters unset for the fixed six-step schedule with `guidance_scale` and `true_cfg_scale` both equal to 1. Supply only a positive prompt. The encoder keeps up to 4096 prompt tokens.
 - `size` uses `width*height` and defaults to `2048*2048`. The internal canvas uses at least 2048 × 2048 pixels and aligns both dimensions to 32 pixels. The decoder resizes the image to the requested dimensions.
 - For edits, provide up to 16 RGB images in order. Refer to them as `<Picture 1>`, `<Picture 2>` and so on. Each short edge must be at least 32 pixels and the long edge at most eight times the short edge.
+- For reproducible TP4 comparisons, export `HCCL_DETERMINISTIC=true` before starting the server. Use the same parallel layout and software versions for both runs.
+- With shared memory enabled, allow room for one FP32 RGB image and its header. A 4096 × 4096 image needs 192 MiB before the header, so the example sets `--output_shm_size=256`.

@@ -65,3 +65,5 @@ generate("Make the teapot in <Picture 1> blue. Keep the lighting.", "blue.png", 
 - 每次请求只生成一张图，默认随机种子为 0。模型固定采样 6 步，`guidance_scale` 和 `true_cfg_scale` 均为 1。省略这些参数即可使用默认值。只传正向提示词，最多保留 4096 个提示词 token。
 - `size` 格式为 `宽*高`，默认 `2048*2048`。内部画布面积至少为 2048 × 2048 像素，边长对齐到 32 像素，解码后恢复到请求尺寸。
 - 编辑时按顺序提供最多 16 张 RGB 图片，用 `<Picture 1>`、`<Picture 2>` 等指代对应图片。每张图片的短边至少为 32 像素，长边不超过短边的 8 倍。
+- 使用 TP4 做可重复对比时，启动服务前设置 `export HCCL_DETERMINISTIC=true`，并保持并行配置和软件版本一致。
+- 启用共享内存时，输出缓冲区要容纳一张 FP32 RGB 图片和头部。4096 × 4096 图片的数据部分占 192 MiB，示例使用 `--output_shm_size=256`。
