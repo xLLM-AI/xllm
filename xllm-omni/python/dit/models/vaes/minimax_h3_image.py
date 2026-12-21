@@ -51,9 +51,9 @@ class MiniMaxH3ImageVAE(AutoencoderKLMiniMaxH3Image):
         distributed = len(tiles) >= group.size > 1
         local = tiles[group.rank :: group.size] if distributed else tiles
         outputs = []
-        # The FP32 encoder retains the single-tile kernels. Decoder tiles are
-        # independent batch elements, each with its own ViT register tokens.
-        batch_size = 32 if decode else 1
+        # Tiles are independent batch elements. Bound the FP32 encoder's
+        # activation memory separately from the BF16 ViT decoder.
+        batch_size = 32 if decode else 8
         for start in range(0, len(local), batch_size):
             batch = torch.cat(local[start : start + batch_size])
             if decode:
