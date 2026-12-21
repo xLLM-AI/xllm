@@ -17,19 +17,25 @@ hf download MiniMaxAI/MiniMax-H3-Image --local-dir "$MODEL_PATH" \
   'tokenizer/*' 'processor/*' 'text_encoder/*' 'transformer_diffusers/*' 'vae_diffusers/*'
 
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-export OMP_NUM_THREADS=8 HCCL_BUFFSIZE=256
+export OMP_NUM_THREADS=8 HCCL_BUFFSIZE=256 HCCL_DETERMINISTIC=true
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 xllm serve \
   --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3-image \
-  --model_impl=python --tp_size=4 --sp_size=1 --cfg_size=1 \
+  --model_impl=python --tp_size=1 --sp_size=4 --cfg_size=1 \
   --vae_size=4 --text_encoder_tp_size=4 --max_seqs_per_batch=1 \
-  --enable_rolling_load=false --enable_graph=false --enable_cache_dit=false \
+  --dit_sp_communication_overlap=true --enable_rolling_load=false \
+  --enable_graph=false --enable_cache_dit=false \
   --dit_laser_attention_enabled=false --dit_sparse_attention_enabled=false \
   --dit_online_quantization=none --enable_shm=true \
   --input_shm_size=64 --output_shm_size=256 --max_body_size=2147483648 \
   --master_node_addr=127.0.0.1:19885 --host=127.0.0.1 --port=8000
 ```
+
+### 四卡配置选择
+
+- 示例使用 SP4，在四张 910B2 上运行 2K 和 4K 单请求时延迟较低。若要减少每张卡的显存占用，改用 `--tp_size=4 --sp_size=1`，保持 `--text_encoder_tp_size=4` 和 `--vae_size=4`。
+- 生成 4K 图片时，安装了 MindIE SD 3.3.1 的环境还可以在启动前设置 `export XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=mindiesd`，并改用 `--dit_laser_attention_enabled=true`。该实现的临时缓冲区使用 FP16，即便种子相同，输出也可能改变。
 
 ## 生成与编辑
 
@@ -65,5 +71,5 @@ generate("Make the teapot in <Picture 1> blue. Keep the lighting.", "blue.png", 
 - 每次请求只生成一张图，默认随机种子为 0。模型固定采样 6 步，`guidance_scale` 和 `true_cfg_scale` 均为 1。省略这些参数即可使用默认值。只传正向提示词，最多保留 4096 个提示词 token。
 - `size` 格式为 `宽*高`，默认 `2048*2048`。内部画布面积至少为 2048 × 2048 像素，边长对齐到 32 像素，解码后恢复到请求尺寸。
 - 编辑时按顺序提供最多 16 张 RGB 图片，用 `<Picture 1>`、`<Picture 2>` 等指代对应图片。每张图片的短边至少为 32 像素，长边不超过短边的 8 倍。
-- 使用 TP4 做可重复对比时，启动服务前设置 `export HCCL_DETERMINISTIC=true`，并保持并行配置和软件版本一致。
+- 用相同种子复测时，保留示例中的 `HCCL_DETERMINISTIC=true`，并保持并行配置、注意力实现和软件版本一致。
 - 启用共享内存时，输出缓冲区要容纳一张 FP32 RGB 图片和头部。4096 × 4096 图片的数据部分占 192 MiB，示例使用 `--output_shm_size=256`。

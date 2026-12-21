@@ -17,19 +17,25 @@ hf download MiniMaxAI/MiniMax-H3-Image --local-dir "$MODEL_PATH" \
   'tokenizer/*' 'processor/*' 'text_encoder/*' 'transformer_diffusers/*' 'vae_diffusers/*'
 
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-export OMP_NUM_THREADS=8 HCCL_BUFFSIZE=256
+export OMP_NUM_THREADS=8 HCCL_BUFFSIZE=256 HCCL_DETERMINISTIC=true
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 xllm serve \
   --nnodes=4 --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3-image \
-  --model_impl=python --tp_size=4 --sp_size=1 --cfg_size=1 \
+  --model_impl=python --tp_size=1 --sp_size=4 --cfg_size=1 \
   --vae_size=4 --text_encoder_tp_size=4 --max_seqs_per_batch=1 \
-  --enable_rolling_load=false --enable_graph=false --enable_cache_dit=false \
+  --dit_sp_communication_overlap=true --enable_rolling_load=false \
+  --enable_graph=false --enable_cache_dit=false \
   --dit_laser_attention_enabled=false --dit_sparse_attention_enabled=false \
   --dit_online_quantization=none --enable_shm=true \
   --input_shm_size=64 --output_shm_size=256 --max_body_size=2147483648 \
   --master_node_addr=127.0.0.1:19885 --host=127.0.0.1 --port=8000
 ```
+
+### Choose a four-device configuration
+
+- The example uses SP4 for low single-request latency at 2K and 4K on four 910B2 devices. To reduce memory use per device, switch to `--tp_size=4 --sp_size=1` and keep `--text_encoder_tp_size=4` and `--vae_size=4`.
+- For 4K generation with MindIE SD 3.3.1 installed, you can also set `export XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=mindiesd` before starting the server and use `--dit_laser_attention_enabled=true`. The FP16 workspace can change the output even with the same seed.
 
 ## Generate and edit an image
 
@@ -65,5 +71,5 @@ generate("Make the teapot in <Picture 1> blue. Keep the lighting.", "blue.png", 
 - Each request produces one image. The default seed is 0. Leave the sampling parameters unset for the fixed six-step schedule with `guidance_scale` and `true_cfg_scale` both equal to 1. Supply only a positive prompt. The encoder keeps up to 4096 prompt tokens.
 - `size` uses `width*height` and defaults to `2048*2048`. The internal canvas uses at least 2048 × 2048 pixels and aligns both dimensions to 32 pixels. The decoder resizes the image to the requested dimensions.
 - For edits, provide up to 16 RGB images in order. Refer to them as `<Picture 1>`, `<Picture 2>` and so on. Each short edge must be at least 32 pixels and the long edge at most eight times the short edge.
-- For reproducible TP4 comparisons, export `HCCL_DETERMINISTIC=true` before starting the server. Use the same parallel layout and software versions for both runs.
+- To repeat a seeded run, keep `HCCL_DETERMINISTIC=true`, the parallel layout, the attention implementation and the software versions unchanged.
 - With shared memory enabled, allow room for one FP32 RGB image and its header. A 4096 × 4096 image needs 192 MiB before the header, so the example sets `--output_shm_size=256`.
