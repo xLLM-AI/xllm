@@ -18,6 +18,7 @@ limitations under the License.
 #include "core/framework/chat_template/chat_template.h"
 #include "core/framework/chat_template/chat_template_factory.h"
 #include "core/framework/chat_template/deepseek_v32_chat_template.h"
+#include "core/framework/chat_template/deepseek_v41_chat_template.h"
 #include "core/framework/chat_template/deepseek_v4_chat_template.h"
 #include "core/framework/chat_template/glm53_chat_template.h"
 #include "core/framework/model/model_type.h"
@@ -48,10 +49,12 @@ std::unique_ptr<ChatTemplate> ChatTemplateFactory::create_native(
     return std::make_unique<DeepseekV32ChatTemplate>(
         tokenizer_args.bos_token());
   }
-  if (model_type == "deepseek_v4" || model_type == "deepseek_v41") {
-    return std::make_unique<DeepseekV4ChatTemplate>(
-        tokenizer_args.bos_token(),
-        /*supports_images=*/model_type == "deepseek_v41");
+  if (model_type == "deepseek_v4") {
+    return std::make_unique<DeepseekV4ChatTemplate>(tokenizer_args.bos_token());
+  }
+  if (model_type == "deepseek_v41") {
+    return std::make_unique<DeepseekV41ChatTemplate>(
+        tokenizer_args.bos_token());
   }
   return nullptr;
 }

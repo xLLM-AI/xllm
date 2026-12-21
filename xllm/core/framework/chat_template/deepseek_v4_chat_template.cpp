@@ -569,11 +569,19 @@ nlohmann::ordered_json drop_thinking_messages(nlohmann::ordered_json messages) {
 // Message Rendering
 // ============================================================
 
-std::optional<nlohmann::ordered_json> normalize_messages(
+}  // namespace
+
+std::optional<DeepseekV4ChatTemplate::MediaContent>
+DeepseekV4ChatTemplate::project_media(const Message& /*message*/,
+                                      size_t /*first_image*/) const {
+  return std::nullopt;
+}
+
+std::optional<nlohmann::ordered_json>
+DeepseekV4ChatTemplate::normalize_messages(
     const ChatMessages& messages,
     const std::vector<xllm::JsonTool>& tools,
-    size_t& prompt_capacity,
-    bool supports_images) {
+    size_t& prompt_capacity) const {
   nlohmann::ordered_json out = nlohmann::json::array();
   out.get_ref<nlohmann::ordered_json::array_t&>().reserve(messages.size() +
                                                           !tools.empty());
@@ -585,27 +593,21 @@ std::optional<nlohmann::ordered_json> normalize_messages(
     std::string content;
     if (const auto* text = std::get_if<std::string>(&message.content)) {
       content = *text;
-    } else {
-      // The VLM Chat API also wraps text-only turns in content arrays.
-      const bool has_media = message.has_mm_content();
-      if (has_media && (!supports_images || (message.role != kRoleUser &&
-                                             message.role != kRoleTool))) {
+    } else if (message.has_mm_content()) {
+      auto media = project_media(message, next_image);
+      if (!media) {
         return std::nullopt;
       }
-      const auto& parts = std::get<MMContentVec>(message.content);
-      for (const auto& part : parts) {
-        if (&part != &parts.front()) {
-          content += has_media ? "\n\n" : "\n";
-        }
-        if (part.type == "text") {
-          content += part.text;
-        } else if (part.type == "image" || part.type == "image_url") {
-          content += kDeepseekImagePlaceholder;
-          item["image_indices"].emplace_back(next_image++);
-        } else {
-          return std::nullopt;
-        }
-      }
+      content = std::move(media->text);
+      next_image += media->image_indices.size();
+      item["image_indices"] = std::move(media->image_indices);
+    } else {
+      // The VLM Chat API also wraps text-only turns in content arrays.
+      content = absl::StrJoin(std::get<MMContentVec>(message.content),
+                              "\n",
+                              [](std::string* out, const MMContent& part) {
+                                out->append(part.text);
+                              });
     }
     prompt_capacity += content.size() + 64;
     item["content"] = std::move(content);
@@ -652,6 +654,8 @@ std::optional<nlohmann::ordered_json> normalize_messages(
   }
   return out;
 }
+
+namespace {
 
 std::string render_message(const nlohmann::ordered_json& messages,
                            int32_t index,
@@ -838,10 +842,8 @@ std::string render_message(const nlohmann::ordered_json& messages,
 // Public Interface
 // ============================================================
 
-DeepseekV4ChatTemplate::DeepseekV4ChatTemplate(std::string bos_token,
-                                               bool supports_images)
-    : bos_token_(bos_token.empty() ? kBosToken : std::move(bos_token)),
-      supports_images_(supports_images) {}
+DeepseekV4ChatTemplate::DeepseekV4ChatTemplate(std::string bos_token)
+    : bos_token_(bos_token.empty() ? kBosToken : std::move(bos_token)) {}
 
 std::optional<std::string> DeepseekV4ChatTemplate::apply(
     const ChatMessages& messages) const {
@@ -867,8 +869,7 @@ DeepseekV4ChatTemplate::apply_with_generation_mode(
     const nlohmann::ordered_json& chat_template_kwargs) const {
   try {
     size_t prompt_capacity = 0;
-    auto projected =
-        normalize_messages(messages, tools, prompt_capacity, supports_images_);
+    auto projected = normalize_messages(messages, tools, prompt_capacity);
     if (!projected) {
       return std::nullopt;
     }
@@ -893,7 +894,6 @@ DeepseekV4ChatTemplate::apply_with_generation_mode(
     const int32_t last_user_idx = find_last_user_index(normalized);
     std::string prompt;
     std::vector<size_t> image_order;
-    image_order.reserve(messages.size());
     prompt.reserve(bos_token_.size() + prompt_capacity);
     prompt = bos_token_;
 

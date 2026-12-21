@@ -22,6 +22,7 @@ limitations under the License.
 #include <utility>
 
 #include "core/framework/chat_template/deepseek_v32_chat_template.h"
+#include "core/framework/chat_template/deepseek_v41_chat_template.h"
 #include "core/framework/chat_template/deepseek_v4_chat_template.h"
 #include "core/framework/chat_template/glm53_chat_template.h"
 #include "core/framework/chat_template/rust_chat_template.h"
@@ -36,10 +37,36 @@ TEST(ChatTemplateFactory, NativeDeepseekIgnoresTheCheckpointTemplate) {
   args.chat_template("{{ invalid Jinja");
   const auto v32 = ChatTemplateFactory::create(args, "deepseek_v32");
   EXPECT_NE(dynamic_cast<DeepseekV32ChatTemplate*>(v32.get()), nullptr);
-  for (const char* type : {"deepseek_v4", "deepseek_v41"}) {
-    const auto impl = ChatTemplateFactory::create(args, type);
-    EXPECT_NE(dynamic_cast<DeepseekV4ChatTemplate*>(impl.get()), nullptr);
-  }
+  const auto v4 = ChatTemplateFactory::create(args, "deepseek_v4");
+  const auto v41 = ChatTemplateFactory::create(args, "deepseek_v41");
+  EXPECT_NE(dynamic_cast<DeepseekV4ChatTemplate*>(v4.get()), nullptr);
+  EXPECT_NE(dynamic_cast<DeepseekV41ChatTemplate*>(v41.get()), nullptr);
+}
+
+TEST(ChatTemplateFactory, OnlyDeepseekV41AcceptsToolImages) {
+  const auto v4 = ChatTemplateFactory::create(TokenizerArgs{}, "deepseek_v4");
+  const auto v41 = ChatTemplateFactory::create(TokenizerArgs{}, "deepseek_v41");
+  const ChatMessages messages = {
+      Message("system", MMContentVec{{"text", "Read the file."}}),
+      Message("user",
+              MMContentVec{{"text", "/app/sample.png"},
+                           {"text", "One color only."}}),
+      Message("assistant", MMContentVec{{"text", "Reading."}}),
+      Message("tool", MMContentVec{{"image_url", ImageURL{"file.png"}}})};
+  EXPECT_FALSE(v4->apply(messages).has_value());
+  const auto rendered = v41->apply_with_generation_mode(
+      messages, /*json_tools=*/{}, {{"thinking", false}});
+  ASSERT_TRUE(rendered.has_value());
+  const auto expected =
+      v4->apply({Message("system", "Read the file."),
+                 Message("user", "/app/sample.png\nOne color only."),
+                 Message("assistant", "Reading."),
+                 Message("tool", std::string(kDeepseekImagePlaceholder))},
+                /*json_tools=*/{},
+                {{"thinking", false}});
+  ASSERT_TRUE(expected.has_value());
+  EXPECT_EQ(rendered->prompt.text(), *expected);
+  EXPECT_EQ(rendered->image_order, (std::vector<size_t>{0}));
 }
 
 TEST(ChatTemplateFactory, UsesMiniJinjaForModelTemplates) {

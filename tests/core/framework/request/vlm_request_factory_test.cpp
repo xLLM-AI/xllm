@@ -34,7 +34,7 @@ limitations under the License.
 #include "common/rate_limiter.h"
 #include "core/common/message.h"
 #include "core/common/types.h"
-#include "core/framework/chat_template/deepseek_v4_chat_template.h"
+#include "core/framework/chat_template/deepseek_v41_chat_template.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/service_config.h"

@@ -153,30 +153,6 @@ TEST(DeepseekV4ChatTemplate, BasicChatModeUserMessage) {
             "<｜User｜>Hello<｜Assistant｜></think>");
 }
 
-TEST(DeepseekV4ChatTemplate, PreservesTextOnlyTurnsBeforeToolImages) {
-  const DeepseekV4ChatTemplate encoder("", /*supports_images=*/true);
-  const ChatMessages messages = {
-      Message("system", MMContentVec{{"text", "Read the file."}}),
-      Message("user",
-              MMContentVec{{"text", "/app/sample.png"},
-                           {"text", "One color only."}}),
-      Message("assistant", MMContentVec{{"text", "Reading."}}),
-      Message("tool", MMContentVec{{"image_url", ImageURL{"file.png"}}})};
-  const auto rendered = encoder.apply_with_generation_mode(
-      messages, /*json_tools=*/{}, {{"thinking", false}});
-  ASSERT_TRUE(rendered.has_value());
-  const auto expected =
-      encoder.apply({Message("system", "Read the file."),
-                     Message("user", "/app/sample.png\nOne color only."),
-                     Message("assistant", "Reading."),
-                     Message("tool", std::string(kDeepseekImagePlaceholder))},
-                    /*json_tools=*/{},
-                    {{"thinking", false}});
-  ASSERT_TRUE(expected.has_value());
-  EXPECT_EQ(rendered->prompt.text(), *expected);
-  EXPECT_EQ(rendered->image_order, (std::vector<size_t>{0}));
-}
-
 // A request carrying no thinking flag at all defaults to thinking with the
 // "high" effort tier, matching vLLM's DeepSeek-V4 tokenizer wrapper
 // (thinking_enabled = True when neither "thinking" nor "enable_thinking" is

@@ -21,7 +21,7 @@ limitations under the License.
 #include <cmath>
 #include <utility>
 
-#include "core/framework/chat_template/deepseek_v4_chat_template.h"
+#include "core/framework/chat_template/deepseek_v41_chat_template.h"
 #include "processors/transforms.h"
 
 namespace xllm {
