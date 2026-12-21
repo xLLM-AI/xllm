@@ -24,7 +24,12 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 import torch.nn as nn
-from xllm_kernel.ops.attention.msa import MINIMAX_M3_SPARSE_ATTENTION, prepare_minimax_m3_sparse_attention
+from xllm_kernel.ops.attention.msa import (
+    MINIMAX_M3_QKNORM_ROPE_CACHE,
+    MINIMAX_M3_SPARSE_ATTENTION,
+    prepare_minimax_m3_qknorm_rope_cache,
+    prepare_minimax_m3_sparse_attention,
+)
 from xllm_kernel.ops.kv_cache import reshape_paged_cache
 from xllm_kernel.ops.positional_encoding import partial_rotary_embedding
 
@@ -233,13 +238,25 @@ def _page_batch(context: ForwardContext) -> _PageBatch:
     return batch
 
 
+class _IndexedRoPE(NamedTuple):
+    table: torch.Tensor
+    positions: torch.Tensor
+
+
 class _MiniMaxM3PagedAttention(Attention):
     """Expose every layer to the paged GQA backend, including fully sparse models."""
+
+    qknorm_rope_cache: PreparedKernel | None = None
 
     def prepare_indexed_gqa(self, cache: LayerCache) -> None:
         if cache.key is None or cache.value is None or cache.index is None:
             raise ValueError("MiniMax-M3 requires bound K/V and Index K pages")
         prepare_minimax_m3_sparse_attention(cache.key, cache.value, cache.index, self.num_heads, self.scale)
+        if self.qknorm_rope_cache is not None:
+            # Precompile the graph runner's static position and slot dtypes.
+            prepare_minimax_m3_qknorm_rope_cache(
+                cache.key, cache.value, cache.index, self.num_heads, torch.int32, torch.int32, torch.float32
+            )
 
 
 class MiniMaxM3Attention(nn.Module):
@@ -272,6 +289,8 @@ class MiniMaxM3Attention(nn.Module):
         self.q_norm = GemmaRMSNorm(_HEAD_DIM, cfg.rms_norm_eps, device=device)
         self.k_norm = GemmaRMSNorm(_HEAD_DIM, cfg.rms_norm_eps, device=device)
         if sparse_attention is not None:
+            if cfg.rotary_dim == 64 and all(cfg.sparse_layers):
+                self.attn.qknorm_rope_cache = MINIMAX_M3_QKNORM_ROPE_CACHE.prepared
             self.indexer_proj = nn.Linear(
                 cfg.hidden_size, self.kv_size + _HEAD_DIM, bias=False, dtype=cfg.dtype, device=device
             )
@@ -288,24 +307,33 @@ class MiniMaxM3Attention(nn.Module):
         value = norm(value.unflatten(-1, (-1, _HEAD_DIM)))
         return partial_rotary_embedding(value, cos, sin)
 
+    def _split_qkv(
+        self, qkv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        q, k, v = qkv.split((self.q_size, self.kv_size, self.kv_size), dim=-1)
+        q = self._normalize_and_rotate(q, self.q_norm, cos, sin)
+        k = self._normalize_and_rotate(k, self.k_norm, cos, sin)
+        return q, k, v.unflatten(-1, (-1, _HEAD_DIM)).contiguous()
+
     def forward(
-        self, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, moe_batch: MiniMaxM3MoEBatch | None = None
+        self,
+        hidden: torch.Tensor,
+        rotary: _IndexedRoPE | tuple[torch.Tensor, torch.Tensor],
+        moe_batch: MiniMaxM3MoEBatch | None = None,
     ) -> torch.Tensor:
         # Restore real packed rows before QKV. TP padding must never get KV slots.
         layout = moe_batch.layout if moe_batch is not None else None
         if layout is not None:
             hidden = layout.gather(hidden)
-        q, k, v = self.qkv_proj(hidden).split((self.q_size, self.kv_size, self.kv_size), dim=-1)
-        q = self._normalize_and_rotate(q, self.q_norm, cos, sin)
-        k = self._normalize_and_rotate(k, self.k_norm, cos, sin)
-        v = v.unflatten(-1, (-1, _HEAD_DIM)).contiguous()
+        qkv = self.qkv_proj(hidden)
         if self.sparse_attention is None:
+            q, k, v = self._split_qkv(qkv, *rotary)
             output = self.attn(q.flatten(-2), k.flatten(-2), v.flatten(-2))
         elif moe_batch is not None and moe_batch.is_dummy:
             # No local KV access. Keep the TP reduction and EP exchange.
-            output = torch.zeros_like(q)
+            output = qkv.new_zeros((qkv.shape[0], self.q_size))
         else:
-            output = self._sparse_forward(hidden, q, k, v, cos, sin)
+            output = self._sparse_forward(hidden, qkv, rotary)
         output = self.o_proj(output.reshape(-1, self.q_size))
         if layout is not None:
             return layout.reduce_scatter(output)
@@ -315,17 +343,14 @@ class MiniMaxM3Attention(nn.Module):
     def _sparse_forward(
         self,
         hidden: torch.Tensor,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
+        qkv: torch.Tensor,
+        rotary: _IndexedRoPE | tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
         context = get_forward_context()
         metadata = context.metadata
         # A DP rank that captures an empty batch can replay it with live requests.
-        if q.shape[0] == 0 or (len(metadata.q_cu_seq_lens_host_values) == 1 and not in_acl_graph()):
-            return torch.zeros_like(q)
+        if qkv.shape[0] == 0 or (len(metadata.q_cu_seq_lens_host_values) == 1 and not in_acl_graph()):
+            return qkv.new_zeros((qkv.shape[0], self.q_size))
         cache = context.layer_caches[self.attn.layer_id]
         slots = metadata.slot_mapping
         if cache.key is None or cache.value is None or cache.index is None or slots is None:
@@ -338,11 +363,36 @@ class MiniMaxM3Attention(nn.Module):
         ):
             raise ValueError("MiniMax-M3 requires BF16 K/V and index caches with 128-token pages")
         batch = _page_batch(context)
-        index_q, index_k = self.indexer_proj(hidden).split((self.kv_size, _HEAD_DIM), dim=-1)
-        index_q = self._normalize_and_rotate(index_q, self.index_q_norm, cos, sin)
-        index_k = self._normalize_and_rotate(index_k, self.index_k_norm, cos, sin)
-        reshape_paged_cache(slots, k, v, cache.key, cache.value)
-        reshape_paged_cache(slots, index_k, index_k, cache.index, cache.index)
+        index_qk = self.indexer_proj(hidden)
+        if isinstance(rotary, _IndexedRoPE):
+            fused = self.attn.qknorm_rope_cache
+            assert fused is not None
+            q, index_q = fused.function(
+                qkv,
+                index_qk,
+                rotary.table,
+                rotary.positions,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.index_q_norm.weight,
+                self.index_k_norm.weight,
+                cache.key,
+                cache.value,
+                cache.index,
+                slots,
+                slots,
+                qkv.shape[0],
+                self.cfg.rms_norm_eps,
+            )
+            q = q.unflatten(-1, (-1, _HEAD_DIM))
+            index_q = index_q.unsqueeze(1)
+        else:
+            q, k, v = self._split_qkv(qkv, *rotary)
+            index_q, index_k = index_qk.split((self.kv_size, _HEAD_DIM), dim=-1)
+            index_q = self._normalize_and_rotate(index_q, self.index_q_norm, *rotary)
+            index_k = self._normalize_and_rotate(index_k, self.index_k_norm, *rotary)
+            reshape_paged_cache(slots, k, v, cache.key, cache.value)
+            reshape_paged_cache(slots, index_k, index_k, cache.index, cache.index)
         assert self.sparse_attention is not None
         return self.sparse_attention.function(
             q, index_q, cache.key, cache.value, cache.index, batch.table, batch.offsets, batch.lengths, self.attn.scale
@@ -405,8 +455,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self,
         hidden: torch.Tensor,
         residual: torch.Tensor | None,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
+        rotary: _IndexedRoPE | tuple[torch.Tensor, torch.Tensor],
         moe_batch: MiniMaxM3MoEBatch | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if residual is None:
@@ -415,7 +464,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         else:
             hidden, residual = self.input_layernorm(hidden, residual)
         layout = moe_batch.layout if moe_batch is not None else None
-        hidden = self.self_attn(hidden, cos, sin, moe_batch)
+        hidden = self.self_attn(hidden, rotary, moe_batch)
         hidden, residual = self.post_attention_layernorm(hidden, residual)
         if self.is_moe:
             assert moe_batch is not None
@@ -466,9 +515,12 @@ class MiniMaxM3Model(nn.Module):
             hidden = layout.shard(hidden)
         aux = self.aux_hidden_capture.create_buffer(hidden)
         residual = None
-        cos, sin = gather_half_rope_cos_sin(self.rotary.cos_sin_cache, positions.to(torch.int64))
+        if self.layers[0].self_attn.attn.qknorm_rope_cache is not None:
+            rotary = _IndexedRoPE(self.rotary.cos_sin_cache, positions.contiguous())
+        else:
+            rotary = gather_half_rope_cos_sin(self.rotary.cos_sin_cache, positions.to(torch.int64))
         for i, layer in enumerate(self.layers):
-            hidden, residual = layer(hidden, residual, cos, sin, moe_batch)
+            hidden, residual = layer(hidden, residual, rotary, moe_batch)
             if aux is not None:
                 self.aux_hidden_capture.capture_layer(i, hidden, residual, aux)
             record_layer_event(i)
