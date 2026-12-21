@@ -415,7 +415,7 @@ class ModelExecutor:
 
     @property
     def requires_decode_kv_offsets(self) -> bool:
-        return self.attention_backend.requires_decode_kv_offsets
+        return getattr(self.attention_backend, "requires_decode_kv_offsets", True)
 
     @property
     def prepares_graph_input(self) -> bool:
