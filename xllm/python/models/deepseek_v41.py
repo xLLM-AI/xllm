@@ -79,7 +79,7 @@ from xllm.python.models.deepseek_v41_engram import (
     load_quarot_gate_unrotate,
     ue8m0_to_scale,
 )
-from xllm.python.models.deepseek_v41_vision import DeepseekV41Vision, VisionConfig
+from xllm.python.models.deepseek_v41_vl import DeepseekV41Vision, VisionConfig
 
 if TYPE_CHECKING:
     from xllm.python.attention.csa2_attention import Csa2LayerContext, _DecoderSwaReplayPlan

@@ -81,7 +81,7 @@ from xllm.python.models.deepseek_v41_engram import (
     load_quarot_gate_unrotate,
     normalize_token_text,
 )
-from xllm.python.models.deepseek_v41_vision import DeepseekV41Vision, VisionConfig
+from xllm.python.models.deepseek_v41_vl import DeepseekV41Vision, VisionConfig
 from xllm.python.models.dspark import DSparkMarkovHead
 from xllm.python.platform import current_platform
 
