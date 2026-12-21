@@ -26,6 +26,7 @@ limitations under the License.
 #include "xllm-omni/core/framework/model/dit_model_policy.h"
 #include "xllm-omni/core/framework/model_context/dit_model_context.h"
 #include "xllm-omni/core/framework/request/dit_request_params.h"
+#include "xllm-omni/proto/image_generation.pb.h"
 #include "xllm/core/common/options.h"
 #include "xllm/core/util/scope_guard.h"
 
@@ -56,6 +57,84 @@ TEST_F(DiTModelLoaderTest, LoadsIndexedDiffusionModelWithoutRootConfig) {
   EXPECT_TRUE(validate_dit_checkpoint(model_path_, "minimax-h3").ok());
   DiTModelLoader loader(model_path_.string());
   EXPECT_EQ(loader.get_model_type(), "MiniMaxH3ModularPipeline");
+}
+
+TEST_F(DiTModelLoaderTest, MiniMaxH3ImageResolvesModularComponents) {
+  std::ofstream(model_path_ / "model_index.json") << R"json({
+    "_class_name": "MiniMaxH3ImagePipeline",
+    "transformer": ["native", "MiniMaxH3DiTModel"]
+  })json";
+  std::ofstream(model_path_ / "modular_model_index.json") << R"json({
+    "_class_name": "MiniMaxH3ImageModularPipeline",
+    "sample_sigmas": [1.0, 0.9, 0.8, 0.7, 0.5, 0.2, 0.0],
+    "transformer": ["diffusers", "MiniMaxH3ImageTransformer2DModel",
+                    {"subfolder": "transformer_diffusers"}],
+    "vae": ["diffusers", "AutoencoderKLMiniMaxH3Image",
+            {"subfolder": "vae_diffusers"}]
+  })json";
+  for (const char* name : {"transformer_diffusers", "vae_diffusers"}) {
+    const auto path = model_path_ / name;
+    std::filesystem::create_directory(path);
+    std::ofstream(path / "config.json") << "{}";
+    std::ofstream(path / "model.safetensors");
+  }
+
+  EXPECT_TRUE(validate_dit_checkpoint(model_path_, "art").ok());
+  DiTModelLoader loader(model_path_.string());
+  EXPECT_EQ(loader.get_model_type(), "MiniMaxH3ImagePipeline");
+  EXPECT_EQ(loader.get_torch_dtype(), "bfloat16");
+  EXPECT_FALSE(loader.has_component("sample_sigmas"));
+  ASSERT_TRUE(loader.has_component("transformer"));
+  ASSERT_TRUE(loader.has_component("vae"));
+  EXPECT_EQ(loader.take_component_loader("transformer")->model_weights_path(),
+            (model_path_ / "transformer_diffusers").string());
+  EXPECT_EQ(loader.take_component_loader("vae")->model_weights_path(),
+            (model_path_ / "vae_diffusers").string());
+}
+
+TEST_F(DiTModelLoaderTest, MiniMaxH3ImageAliasSelectsImageRequestPolicy) {
+  std::ofstream(model_path_ / "model_index.json")
+      << R"({"_class_name":"MiniMaxH3ImagePipeline"})";
+  std::ofstream(model_path_ / "modular_model_index.json")
+      << R"({"_class_name":"MiniMaxH3ImageModularPipeline"})";
+  xllm::Options options;
+  options.model_path(model_path_.string()).model_id("art").model_impl("python");
+  const auto policy = resolve_dit_request_policy(options);
+  ASSERT_TRUE(policy.validator);
+  EXPECT_FALSE(policy.video_request_policy.has_value());
+
+  xllm::proto::ImageGenerationRequest image;
+  image.set_model("art");
+  image.mutable_input()->set_prompt("A paper boat");
+  DiTRequestParams request(image,
+                           /*x_rid=*/"rid",
+                           /*x_rtime=*/"rtime",
+                           /*request_payload=*/{},
+                           policy.image_defaults);
+  ASSERT_TRUE(request.validate().ok());
+  EXPECT_EQ(request.generation_params.width, 2048);
+  EXPECT_EQ(request.generation_params.height, 2048);
+  EXPECT_EQ(policy.validate(request), nullptr);
+  auto& media = request.input_params.media_sources;
+  media.add("first", "image", torch::zeros({3, 64, 64}, torch::kUInt8));
+  media.add("second", "image", torch::zeros({3, 48, 32}, torch::kUInt8));
+  EXPECT_EQ(policy.validate(request), nullptr);
+  request.generation_params.num_inference_steps = 7;
+  EXPECT_NE(policy.validate(request), nullptr);
+  request.generation_params = policy.image_defaults;
+  media.add("clip", "video", torch::zeros({1, 3, 64, 64}, torch::kUInt8));
+  EXPECT_NE(policy.validate(request), nullptr);
+}
+
+TEST_F(DiTModelLoaderTest, MiniMaxH3ImageRequiresMatchingModularIndex) {
+  std::ofstream(model_path_ / "model_index.json")
+      << R"({"_class_name":"MiniMaxH3ImagePipeline"})";
+  EXPECT_EQ(validate_dit_checkpoint(model_path_, "art").code(),
+            xllm::StatusCode::NOT_FOUND);
+  std::ofstream(model_path_ / "modular_model_index.json")
+      << R"({"_class_name":"MiniMaxH3ModularPipeline"})";
+  EXPECT_EQ(validate_dit_checkpoint(model_path_, "art").code(),
+            xllm::StatusCode::INVALID_ARGUMENT);
 }
 
 TEST_F(DiTModelLoaderTest, DetectsRegisteredPipelineWithoutVersion) {
