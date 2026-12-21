@@ -15,12 +15,12 @@ limitations under the License.
 
 #pragma once
 
-#include <regex>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>
 
-#include "base_format_detector.h"
+#include "function_call/base_format_detector.h"
 
 namespace xllm {
 namespace function_call {
@@ -31,7 +31,7 @@ class DeepSeekV32Detector : public BaseFormatDetector {
   DeepSeekV32Detector(const std::string& tool_calls_start_token,
                       const std::string& tool_calls_end_token);
 
-  virtual ~DeepSeekV32Detector() = default;
+  ~DeepSeekV32Detector() override = default;
 
   bool has_tool_call(const std::string& text) override;
 
@@ -44,26 +44,29 @@ class DeepSeekV32Detector : public BaseFormatDetector {
       const std::vector<JsonTool>& tools) override;
 
  private:
-  std::regex function_calls_regex_;
-  std::regex invoke_regex_;
-  // For streaming: matches invoke with optional closing tag (group 3 =
-  // "</｜DSML｜invoke>" or "")
-  std::regex streaming_invoke_regex_;
-  std::regex parameter_regex_;
-  std::regex partial_parameter_regex_;
+  class DsmlStream final {
+   public:
+    bool in_invoke() const { return state_ != State::INVOKE; }
+    int32_t completed_calls() const { return index_; }
+    std::vector<ToolCallItem> consume(std::string_view& input, bool flush);
 
+   private:
+    enum class State : int8_t { INVOKE, PARAMETER, STRING, JSON, OBJECT };
+    State state_ = State::INVOKE;
+    int32_t index_ = 0;
+    bool has_parameters_ = false;
+    std::string json_value_;
+    std::string pending_delta_;
+  };
+
+  DsmlStream stream_;
   std::string invoke_end_token_;
-  std::vector<std::string> prefix_parameter_end_call_;
   std::string utf8_buffer_;
 
-  std::string trim_whitespace(std::string_view str) const;
+  static std::string trim_whitespace(std::string_view str);
 
   std::pair<std::string, std::string> split_incomplete_utf8(
       const std::string& str) const;
-
-  std::unordered_map<std::string, nlohmann::json> parse_parameters_from_xml(
-      const std::string& invoke_content,
-      bool allow_partial = false) const;
 
   std::vector<ToolCallItem> parse_json_tool_calls(
       const std::string& text,
