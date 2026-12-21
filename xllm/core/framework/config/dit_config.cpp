@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <fstream>
 #include <iterator>
+#include <optional>
 
 #include "cache_dit.pb.h"
 #include "core/common/global_flags.h"
@@ -80,6 +81,12 @@ DEFINE_string(dit_online_quantization,
               "w8a8_dynamic loads a floating-point checkpoint for Python "
               "MiniMax-H3 or Wan2.1 I2V on Ascend NPU.");
 
+DEFINE_string(dit_vae_decode_dtype,
+              "fp32",
+              "Video VAE decode precision: fp32 (default), bf16 for Python "
+              "Wan I2V, or fp16 for Python MiniMax-H3 on NPU without decoder "
+              "partitioning. Wan encoding stays fp32.");
+
 DEFINE_bool(dit_minimax_h3_rainfusion_enabled,
             false,
             "Enable Python MiniMax-H3 RainFusion with TileLang. T2VA uses "
@@ -101,11 +108,6 @@ DEFINE_bool(dit_minimax_h3_vae_decoder_partition,
             false,
             "Partition MiniMax-H3 video VAE decoder blocks between TP2 peers "
             "on A3 Ref2VA with TP2, SP8 and VAE16.");
-
-DEFINE_bool(dit_minimax_h3_video_vae_fp16,
-            false,
-            "Use FP16 autocast for the Python MiniMax-H3 video VAE on NPU. "
-            "Requires VAE decoder partitioning to be disabled.");
 
 DEFINE_int64(dit_generation_image_area_max,
              0,
@@ -155,6 +157,19 @@ DEFINE_int32(
     "Max sequence length for Flux2 text encoder tokenizer. 0 means disabled.");
 
 namespace xllm {
+namespace {
+
+constexpr char kVaeDecodeDtype[] = "dit_vae_decode_dtype";
+
+std::optional<std::string> parse_vae_decode_dtype(const JsonReader& json) {
+  if (const auto* value = json.resolve(kVaeDecodeDtype)) {
+    CHECK(value->is_string()) << kVaeDecodeDtype << " must be a JSON string";
+    return value->get<std::string>();
+  }
+  return std::nullopt;
+}
+
+}  // namespace
 
 void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(max_requests_per_batch);
@@ -173,7 +188,7 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_encoder_offload);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_conditioning_cache_mib);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_online_quantization);
-  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_video_vae_fp16);
+  XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_decode_dtype);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_rainfusion_enabled);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_rainfusion_wide);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_vae_decoder_partition);
@@ -206,7 +221,12 @@ void DiTConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_video_encoder_offload);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_video_conditioning_cache_mib);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_online_quantization);
-  XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_video_vae_fp16);
+  // Apply JSON only when the canonical command-line flag was not specified.
+  // Writing JSON back to gflags would make it look like explicit CLI input.
+  const auto dtype = parse_vae_decode_dtype(json);
+  if (dtype && !config::is_flag_specified(kVaeDecodeDtype)) {
+    dit_vae_decode_dtype(*dtype);
+  }
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_rainfusion_enabled);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_rainfusion_wide);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_vae_decoder_partition);
@@ -257,13 +277,13 @@ void DiTConfig::append_config_json(nlohmann::ordered_json& config_json) const {
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_online_quantization);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, dit_vae_decode_dtype);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_minimax_h3_rainfusion_enabled);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_minimax_h3_rainfusion_wide);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_minimax_h3_vae_decoder_partition);
-  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
-      config_json, default_config, dit_minimax_h3_video_vae_fp16);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, dit_generation_image_area_max);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
@@ -324,6 +344,13 @@ void DiTConfig::initialize() {
   CHECK(dit_online_quantization() == "none" || w8a8_dynamic_enabled())
       << "Invalid dit_online_quantization: " << dit_online_quantization()
       << ". Expected none or w8a8_dynamic.";
+  const std::string& dtype = dit_vae_decode_dtype();
+  CHECK(dtype == "fp32" || dtype == "bf16" || dtype == "fp16")
+      << "Invalid dit_vae_decode_dtype: " << dtype
+      << ". Expected fp32, bf16 or fp16.";
+  CHECK(dtype != "fp16" || !dit_minimax_h3_vae_decoder_partition())
+      << "dit_vae_decode_dtype=fp16 is incompatible with "
+         "dit_minimax_h3_vae_decoder_partition";
   if (dit_minimax_h3_rainfusion_wide()) {
     CHECK(dit_minimax_h3_rainfusion_enabled() && dit_h3_task_type() == "fl2va")
         << "dit_minimax_h3_rainfusion_wide requires enabled T2VA RainFusion";

@@ -43,7 +43,7 @@ xllm serve \
   --vae_size="$N" --text_encoder_tp_size="$N" \
   --max_seqs_per_batch=1 --enable_rolling_load=false --enable_graph=false \
   --enable_shm=true --input_shm_size=16 --output_shm_size=640 \
-  --dit_online_quantization=none --dit_minimax_h3_video_vae_fp16=true \
+  --dit_online_quantization=none --dit_vae_decode_dtype=fp16 \
   --dit_laser_attention_enabled=true --dit_sparse_attention_enabled=false \
   --dit_sp_communication_overlap=true --enable_cache_dit=true \
   --master_node_addr=127.0.0.1:19885 --host=127.0.0.1 --port=8000 \
@@ -54,8 +54,9 @@ xllm serve \
 - 保持 `TP × SP = N`、CFG1、DP1。4 卡也可用 TP2/SP2，8 卡也可用 TP2/SP4 或 TP4/SP2。
 - `--vae_size` 必须等于 `--nnodes`。视频空间切片数足够时，各卡并行解码，
   否则由主进程本地解码。音频始终由主进程解码。
-- BF16 主干使用 MindIE-SD Laser Attention。设置 `--dit_minimax_h3_video_vae_fp16=false`
-  可恢复默认的 FP32 视频解码。
+- BF16 主干使用 MindIE-SD Laser Attention。视频 VAE 解码默认使用 `--dit_vae_decode_dtype=fp32`。
+  示例在 NPU 上使用 `fp16` autocast，要求 `--dit_minimax_h3_vae_decoder_partition=false`。
+  音频解码使用 FP32。
 
 ## 异步视频任务
 

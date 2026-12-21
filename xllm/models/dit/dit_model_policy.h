@@ -60,12 +60,17 @@ struct DiTModelPolicy {
   bool dual_transformer = false;
   bool minimax_h3 = false;
   bool image_vae_options = false;
+  bool wan_vae = false;
   DiTModelValidator validate = nullptr;
   DiTRequestValidator validate_request = nullptr;
 };
 
 // Null when no Python pipeline serves this model type.
 const DiTModelPolicy* find_dit_model_policy(const std::string& model_type);
+
+void validate_dit_vae_decode_dtype(const DiTModelPolicy* policy,
+                                   const std::string& dtype,
+                                   bool is_npu);
 
 std::string resolve_dit_model_type(const std::string& checkpoint_model_type,
                                    const std::string& model_id);

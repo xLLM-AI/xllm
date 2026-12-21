@@ -274,6 +274,9 @@ class MiniMaxH3Pipeline:
     ) -> None:
         if video_vae_fp16 and vae_decoder_partition:
             raise ValueError("MiniMax-H3 FP16 video VAE decode cannot be combined with VAE decoder partitioning")
+        self._device = torch.device(device)
+        if video_vae_fp16 and self._device.type != "npu":
+            raise ValueError("MiniMax-H3 FP16 video VAE decode requires an NPU")
         if task_type not in ("fl2va", "ref2va"):
             raise ValueError(f"Unsupported MiniMax-H3 task_type: {task_type}")
         if task_type == "fl2va" and prepare_keyframe_image is None:
@@ -286,7 +289,6 @@ class MiniMaxH3Pipeline:
         self._cache_stack = None
         self._cache_reduce_mean = None
         self._tp_collectives: tuple[Callable[[], str], Callable[[torch.Tensor], torch.Tensor]] | None = None
-        self._device = torch.device(device)
         self._encoder_tp = encoder_tp
         self._encoder_rank = encoder_rank
         self._encoder_broadcast = encoder_broadcast

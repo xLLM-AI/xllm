@@ -743,6 +743,8 @@ std::unique_ptr<DiTModel> create_dit_model(const DiTModelContext& context) {
   const bool python_npu =
       python_impl && Platform::is_npu() &&
       context.get_tensor_options().device().type() == Platform::type_torch();
+  validate_dit_vae_decode_dtype(
+      policy, config.dit_vae_decode_dtype(), python_npu);
   if (config.w8a8_dynamic_enabled()) {
     CHECK(python_npu && policy != nullptr && policy->online_quantization)
         << "dit_online_quantization=w8a8_dynamic requires a Python pipeline "

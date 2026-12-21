@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "core/common/extension_registry.h"
 #include "core/common/options.h"
+#include "core/framework/config/dit_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/model_config.h"
@@ -61,6 +62,76 @@ TEST(ModelRegistryTest, ResolvesPythonOnlyDiTWithCustomModelId) {
   EXPECT_FALSE(ModelRegistry::has_dit_model_factory(kModelType));
   EXPECT_EQ(resolve_dit_model_type(kModelType, "minimax-h3"), kModelType);
   EXPECT_EQ(resolve_dit_model_type("UnknownPipeline", "custom"), "custom");
+}
+
+TEST(ModelRegistryTest, VideoDecodePrecisionDependsOnPipelineAndDevice) {
+  const auto* wan = find_dit_model_policy("WanImageToVideoPipeline");
+  const auto* h3 = find_dit_model_policy("MiniMaxH3ModularPipeline");
+  const auto* edit = find_dit_model_policy("QwenImageEditPipeline");
+  ASSERT_NE(wan, nullptr);
+  ASSERT_NE(h3, nullptr);
+  ASSERT_NE(edit, nullptr);
+
+  for (const auto* policy : {wan, h3, edit}) {
+    validate_dit_vae_decode_dtype(policy, "fp32", /*is_npu=*/false);
+  }
+  validate_dit_vae_decode_dtype(nullptr, "fp32", /*is_npu=*/true);
+  validate_dit_vae_decode_dtype(wan, "bf16", /*is_npu=*/true);
+  validate_dit_vae_decode_dtype(h3, "fp16", /*is_npu=*/true);
+  EXPECT_DEATH(validate_dit_vae_decode_dtype(wan, "fp16", /*is_npu=*/true),
+               "requires Python MiniMax-H3");
+  EXPECT_DEATH(validate_dit_vae_decode_dtype(h3, "bf16", /*is_npu=*/true),
+               "requires Python Wan I2V");
+  EXPECT_DEATH(validate_dit_vae_decode_dtype(h3, "fp16", /*is_npu=*/false),
+               "on Ascend NPU");
+  EXPECT_DEATH(validate_dit_vae_decode_dtype(edit, "bf16", /*is_npu=*/true),
+               "requires Python Wan I2V");
+  EXPECT_DEATH(validate_dit_vae_decode_dtype(edit, "fp16", /*is_npu=*/true),
+               "requires Python MiniMax-H3");
+}
+
+TEST(ModelRegistryTest, RejectsUnsupportedVideoDecodeBeforeWorkerSetup) {
+  std::string pattern =
+      (std::filesystem::temp_directory_path() / "xllm_dit_XXXXXX").string();
+  char* const directory = ::mkdtemp(pattern.data());
+  ASSERT_NE(directory, nullptr);
+  const std::filesystem::path model_path(directory);
+  ScopeGuard cleanup([&] { std::filesystem::remove_all(model_path); });
+  std::ofstream(model_path / "model_index.json")
+      << R"({"_class_name":"MiniMaxH3ModularPipeline"})";
+  Options options;
+  options.model_path(model_path.string()).backend("dit").model_id("minimax-h3");
+  const auto resolve = [&](const std::string& impl) {
+    DiTConfig::get_instance().dit_vae_decode_dtype("bf16");
+    resolve_dit_request_policy(options, impl);
+  };
+  EXPECT_DEATH(resolve("python"), "dit_vae_decode_dtype=bf16");
+  EXPECT_DEATH(resolve("native"), "dit_vae_decode_dtype=bf16");
+}
+
+TEST(ModelRegistryTest, RejectsUnsupportedVideoDecodePrecisionBeforeLoading) {
+  const auto create = [](const std::string& model_type,
+                         const std::string& dtype,
+                         const std::string& impl) {
+    DiTModelContext context(ParallelArgs(/*rank=*/0, /*world_size=*/1, nullptr),
+                            {},
+                            {},
+                            torch::TensorOptions().device(torch::kCPU),
+                            model_type);
+    context.set_model_impl(impl);
+    DiTConfig::get_instance().dit_vae_decode_dtype(dtype);
+    create_dit_model(context);
+  };
+  EXPECT_DEATH(create("WanImageToVideoPipeline", "fp16", "python"),
+               "dit_vae_decode_dtype=fp16");
+  EXPECT_DEATH(create("MiniMaxH3ModularPipeline", "bf16", "python"),
+               "dit_vae_decode_dtype=bf16");
+  EXPECT_DEATH(create("MiniMaxH3ModularPipeline", "fp16", "python"),
+               "requires Python MiniMax-H3 on Ascend NPU");
+  EXPECT_DEATH(create("QwenImageEditPipeline", "bf16", "python"),
+               "dit_vae_decode_dtype=bf16");
+  EXPECT_DEATH(create("WanImageToVideoPipeline", "bf16", "native"),
+               "dit_vae_decode_dtype=bf16");
 }
 
 TEST(ModelRegistryTest, QwenImageEditPoliciesDistinguishReferenceCounts) {
