@@ -28,6 +28,7 @@ limitations under the License.
 #include "xllm-omni/core/framework/request/dit_request_params.h"
 #include "xllm-omni/proto/image_generation.pb.h"
 #include "xllm/core/common/options.h"
+#include "xllm/core/framework/config/execution_config.h"
 #include "xllm/core/util/scope_guard.h"
 
 namespace xllm_omni {
@@ -62,6 +63,7 @@ TEST_F(DiTModelLoaderTest, LoadsIndexedDiffusionModelWithoutRootConfig) {
 TEST_F(DiTModelLoaderTest, MiniMaxH3ImageResolvesModularComponents) {
   std::ofstream(model_path_ / "model_index.json") << R"json({
     "_class_name": "MiniMaxH3ImagePipeline",
+    "_diffusers_version": "0.37.0",
     "transformer": ["native", "MiniMaxH3DiTModel"]
   })json";
   std::ofstream(model_path_ / "modular_model_index.json") << R"json({
@@ -119,6 +121,18 @@ TEST_F(DiTModelLoaderTest, MiniMaxH3ImageAliasSelectsImageRequestPolicy) {
   media.add("first", "image", torch::zeros({3, 64, 64}, torch::kUInt8));
   media.add("second", "image", torch::zeros({3, 48, 32}, torch::kUInt8));
   EXPECT_EQ(policy.validate(request), nullptr);
+  auto& execution = xllm::ExecutionConfig::get_instance();
+  const bool saved_shm = execution.enable_shm();
+  const uint64_t saved_size = execution.output_shm_size();
+  xllm::ScopeGuard restore(
+      [&] { execution.enable_shm(saved_shm).output_shm_size(saved_size); });
+  execution.enable_shm(true).output_shm_size(128);
+  request.generation_params.width = 4096;
+  request.generation_params.height = 4096;
+  EXPECT_NE(policy.validate(request), nullptr);
+  execution.output_shm_size(256);
+  EXPECT_EQ(policy.validate(request), nullptr);
+
   request.generation_params.num_inference_steps = 7;
   EXPECT_NE(policy.validate(request), nullptr);
   request.generation_params = policy.image_defaults;
