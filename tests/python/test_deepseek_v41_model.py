@@ -54,6 +54,7 @@ from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRu
 from xllm.python.model_executor.runners.dspark_markov import DSparkMarkovSampler
 from xllm.python.models import deepseek_v41 as dq
 from xllm.python.models.base import PyModelBase
+from xllm.python.models.deepseek_v4 import DeepseekV4MoE
 from xllm.python.models.deepseek_v41 import (
     CSA2_MODE_FULL,
     CSA2_MODE_REINDEX,
@@ -80,6 +81,7 @@ from xllm.python.models.deepseek_v41_engram import (
     load_quarot_gate_unrotate,
     normalize_token_text,
 )
+from xllm.python.models.deepseek_v41_vision import DeepseekV41Vision, VisionConfig
 from xllm.python.models.dspark import DSparkMarkovHead
 from xllm.python.platform import current_platform
 
@@ -652,6 +654,7 @@ def _make_ascend_lm(
         *split_parallel_config({**config, "dtype": "float32", "model_path": str(tmp_path)}), torch.device("cpu")
     )
     assert lm.quant_mode == "ascend"
+    assert (lm.visual is not None) == config.get("enable_vision", False)
     return lm
 
 
@@ -718,6 +721,102 @@ def _ascend_tensors(omit_attn_offsets: bool = False, *, config: dict | None = No
         tensors[p + f"ffn.{name}.weight_scale"] = torch.ones(rows, 1)
         tensors[p + f"ffn.{name}.weight_offset"] = torch.zeros(rows, 1)
     return tensors
+
+
+@npu_only
+@torch.inference_mode()
+def test_v41_vision_gate_selects_image_experts_only_for_image_rows() -> None:
+    config = {
+        **_DSV41_ASCEND_CONFIG,
+        "enable_vision": True,
+        "image_token_id": 31,
+        "n_routed_experts": 384,
+        "n_activated_experts": 6,
+        "dtype": torch.bfloat16,
+    }
+    cfg = DeepseekV41Config.from_dict(*split_parallel_config(config))
+    device = _active_device()
+    moe = DeepseekV4MoE(cfg, layer_id=1, device=device)
+    moe.gate.weight.zero_()
+    moe.e_score_correction_bias.zero_()
+    moe.e_score_correction_bias[:6] = 10
+    moe.gate_bias_vl.zero_()
+    moe.gate_bias_vl[6:12] = 10
+    hidden = torch.ones(3, cfg.hidden_size, device=device, dtype=cfg.dtype)
+    weights, indices = moe._route_tokens(hidden, torch.tensor([3, 31, 7], device=device))
+    expected = torch.arange(12).reshape(2, 6)
+    torch.testing.assert_close(indices.cpu().long().sort(dim=1).values, expected[[0, 1, 0]])
+    torch.testing.assert_close(weights[0], weights[1])
+
+
+def test_v41_vision_replica_and_chunk_embeddings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = {
+        **_DSV41_ASCEND_CONFIG,
+        "enable_vision": True,
+        "image_token_id": 31,
+        "mm_hidden_size": 16,
+        "mm_num_attention_heads": 2,
+        "mm_intermediate_size": 32,
+        "mm_num_hidden_layers": 2,
+        "mm_image_patch_size": 2,
+        "mm_image_merge_size": 3,
+        "mm_rope_theta": 10000.0,
+    }
+    model = _make_ascend_lm(tmp_path, monkeypatch, cfg)
+    tensors = _ascend_tensors()
+    for name, param in model.visual.named_parameters():
+        tensors[name] = torch.randn_like(param) * 0.1
+    model.load_weights([_FakeStateDict(tensors)])
+    pixels = torch.randn(24, 3, 2, 2)
+    grids = torch.tensor([[1, 3, 3], [1, 3, 5]])
+    spans = model.encode(pixels, grids)
+    first = model.encode(pixels[:9], grids[:1])
+    second = model.encode(pixels[9:], grids[1:])
+    # Each image owns its attention context and ends every row with a newline.
+    assert first.size(0) == 4 and second.size(0) == 5
+    torch.testing.assert_close(spans, torch.cat([first, second]))
+    torch.testing.assert_close(first[0], tensors["image_start"])
+    torch.testing.assert_close(first[-2], tensors["image_newline"])
+    torch.testing.assert_close(first[-1], tensors["image_end"])
+    assert not torch.equal(first[1], model.encode(-pixels[:9], grids[:1])[1])
+
+    ids = torch.tensor([31, 31, 7, 31, 31, 31])
+    chunk = torch.cat([first[2:], second[:3]])
+    merged = model.get_input_embeddings(ids, chunk).input_embedding
+    torch.testing.assert_close(merged[ids == 31], chunk)
+    torch.testing.assert_close(merged[2], model.model.embed_tokens(ids)[2])
+    with pytest.raises(ValueError, match="placeholders"):
+        model.get_input_embeddings(ids, spans)
+
+
+@npu_only
+@torch.inference_mode()
+def test_v41_vision_packed_images_match_independent_encoding() -> None:
+    cfg = VisionConfig(
+        hidden=128, heads=2, intermediate=256, layers=2, patch=2, merge=3, theta=10000, max_image_tokens=12
+    )
+    model = DeepseekV41Vision(cfg, 64, torch.bfloat16, torch.device("cpu"))
+    generator = torch.Generator().manual_seed(41)
+    for name, param in model.named_parameters():
+        if "norm" in name:
+            param.fill_(1)
+        else:
+            param.normal_(std=0.06, generator=generator)
+
+    # Two unequal grids share a TND batch. The third starts a new one.
+    grids = torch.tensor([[1, 5, 7], [1, 6, 6], [1, 6, 8]])
+    pixels = torch.randn(35 + 36 + 48, 3, 2, 2, dtype=torch.bfloat16, generator=generator)
+    expected = model(pixels, grids)
+    device = _active_device()
+    model.to(device)
+    packed = model(pixels.to(device), grids).cpu()
+    torch.testing.assert_close(packed, expected, atol=0.02, rtol=0.02)
+
+    pixels[:35].neg_()
+    changed = model(pixels.to(device), grids).cpu()
+    # The first image has two rows of three features plus newlines and delimiters.
+    assert not torch.equal(changed[:10], packed[:10])
+    torch.testing.assert_close(changed[10:], packed[10:], atol=0, rtol=0)
 
 
 def _ascend_full_tensors() -> dict[str, torch.Tensor]:

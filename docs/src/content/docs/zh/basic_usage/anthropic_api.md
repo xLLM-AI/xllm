@@ -2,14 +2,14 @@
 title: "Anthropic 兼容接口"
 ---
 
-xLLM 支持通过 Anthropic Messages 请求格式访问本地部署的 LLM，可以使用 cURL、Anthropic Python SDK 或可配置 Anthropic 兼容服务地址的客户端。
+xLLM 支持通过 Anthropic Messages 请求格式访问本地部署的语言模型和视觉语言模型，可以使用 cURL、Anthropic Python SDK 或可配置 Anthropic 兼容服务地址的客户端。
 
 | 接口 | 方法 | 用途 |
 | --- | --- | --- |
 | `/v1/messages` | POST | 生成消息，可使用流式输出、推理输出和工具调用。 |
 | `/v1/messages/count_tokens` | POST | 统计输入 token，不生成回答。 |
 
-这些路由随 LLM 服务注册，与 [OpenAI 兼容接口](/zh/basic_usage/openai_api/)共用已加载的模型、聊天模板和推理/工具解析器，无需额外的接口启用开关。
+xLLM 原生服务在 LLM 和 VLM 后端均注册这些路由，与 [OpenAI 兼容接口](/zh/basic_usage/openai_api/)共用已加载的模型、聊天模板和推理/工具解析器，无需额外的接口启用开关。
 
 ## 启动服务
 
@@ -182,6 +182,28 @@ if tool_uses:
             print(block.text)
 ```
 
+### 在工具结果中返回图片
+
+用 `--backend=vlm` 启动视觉语言模型。工具返回截图时，把 `image_result(block.id, png_path)` 返回的块放入下一条用户消息的 `content` 数组，并在历史消息中保留助手发出的原始工具调用。
+
+```python
+import base64
+from pathlib import Path
+
+def image_result(tool_use_id, png_path):
+    encoded = base64.b64encode(Path(png_path).read_bytes()).decode("ascii")
+    return {
+        "type": "tool_result",
+        "tool_use_id": tool_use_id,
+        "content": [
+            {"type": "text", "text": "Screenshot"},
+            {"type": "image", "source": {
+                "type": "base64", "media_type": "image/png", "data": encoded,
+            }},
+        ],
+    }
+```
+
 ## 推理输出
 
 使用 Qwen3 时，保持 `--reasoning_parser=qwen3` 配置，并通过 `extra_body` 传入 `chat_template_kwargs.enable_thinking`。对应的原始 HTTP JSON 字段为顶层的 `chat_template_kwargs`。请为推理过程和最终回答预留足够的 token。
@@ -219,6 +241,8 @@ count = client.messages.count_tokens(
 print(count.input_tokens)
 ```
 
+在 DeepSeek-V4.1 上，`output_config.effort` 会影响提示词，计数接口会忽略这个生成参数。使用 `effort=max` 时，在计数和生成请求中都将 `chat_template_kwargs` 设为 `{"enable_thinking": true, "reasoning_effort": "max"}`，即可让两端使用相同的前缀。
+
 ## 连接 Claude Code
 
 安装 Claude Code 并启动具备工具调用能力的 xLLM 服务后，设置服务根地址，并将模型别名映射到实际提供服务的模型 ID。这些变量可查阅 [Claude Code 环境变量参考](https://code.claude.com/docs/en/env-vars)。
@@ -252,7 +276,8 @@ claude --model "${MODEL}"
 | `tools`、`tool_choice` | 函数定义与选择方式（`auto`、`none`、`any` 或带名称的 `tool`）；输出质量取决于模型及解析器。 |
 | `chat_template_kwargs` | xLLM 扩展参数，传入模型特定的模板选项。 |
 
-- Messages API 当前用于 LLM，不支持图像输入，也不支持工具结果中的图像或工具引用内容。图像对话请使用 [OpenAI 视觉接口](/zh/basic_usage/openai_api_vision/)。
+- 如需输入图片，请使用 `--backend=vlm` 部署视觉语言模型。在用户消息中，`image` 块可与 `text` 块混排，也可放入带有对应 `tool_use_id` 的 `tool_result.content` 数组。将 `source.type` 设为 `base64`，`source.media_type` 设为 `image/png` 或 `image/jpeg`，`source.data` 填入不带 data URL 前缀的 Base64 内容。也可以将 `source.type` 设为 `url` 并在 `source.url` 中填写图片地址。计数接口会计入模型展开后的图像 token。
+- LLM 后端拒绝图片输入。两个后端均不支持工具结果中的工具引用。
 - 不支持非空的 `output_config.format.schema` 约束和 `kv_transfer_params`，会返回 HTTP 400。接受工具 schema 不代表具有受约束 JSON 生成能力。
 - `stop_reason="end_turn"` 表示正常结束，`max_tokens` 表示达到长度上限，`tool_use` 表示工具调用。
-- 模型相关的 HTTP 404 请通过 `/v1/models` 检查模型 ID；HTTP 501 请检查是否为 LLM 部署。请求失败时请读取 `error.message`，格式错误和后端不支持选项的错误响应结构可能不同。
+- 模型相关的 HTTP 404 请通过 `/v1/models` 检查模型 ID。HTTP 501 请检查是否使用 LLM 或 VLM 后端。请求失败时请读取 `error.message`，格式错误和后端不支持选项的错误响应结构可能不同。

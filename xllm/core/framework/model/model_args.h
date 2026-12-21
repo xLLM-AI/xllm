@@ -384,6 +384,7 @@ class VisionArgs final {
   PROPERTY(int32_t, vision_max_slice_nums) = 0;
   PROPERTY(float, mm_dropout) = 0.0f;
   PROPERTY(std::string, mm_hidden_act);
+  PROPERTY(float, mm_rope_theta) = 10000.0f;
   PROPERTY(int64_t, mm_hidden_size) = 0;
   PROPERTY(int64_t, mm_image_size) = 0;
   // DeepSeek-OCR dual-view recipe: global-view canvas (mm_image_base_size)
@@ -795,6 +796,7 @@ struct ModelArgs {
   FORWARD_PROPERTY(int32_t, vision_max_slice_nums, vision_args);
   FORWARD_PROPERTY(float, mm_dropout, vision_args);
   FORWARD_PROPERTY(std::string, mm_hidden_act, vision_args);
+  FORWARD_PROPERTY(float, mm_rope_theta, vision_args);
   FORWARD_PROPERTY(int64_t, mm_hidden_size, vision_args);
   FORWARD_PROPERTY(int64_t, mm_image_size, vision_args);
   FORWARD_PROPERTY(int64_t, mm_image_base_size, vision_args);

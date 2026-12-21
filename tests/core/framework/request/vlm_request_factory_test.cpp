@@ -15,14 +15,17 @@ limitations under the License.
 
 #include "framework/request/vlm_request_factory.h"
 
+#include <butil/base64.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -31,11 +34,15 @@ limitations under the License.
 #include "common/rate_limiter.h"
 #include "core/common/message.h"
 #include "core/common/types.h"
+#include "core/framework/chat_template/deepseek_v4_chat_template.h"
 #include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/service_config.h"
+#include "core/framework/multimodal/mm_codec.h"
 #include "core/framework/multimodal/mm_data.h"
 #include "core/framework/multimodal/mm_input.h"
+#include "core/framework/multimodal/mm_visitor.h"
+#include "core/kv_cache/prefix/block_hasher.h"
 #include "framework/chat_template/chat_template_factory.h"
 #include "framework/chat_template/rust_chat_template.h"
 #include "framework/model/model_args.h"
@@ -43,6 +50,7 @@ limitations under the License.
 #include "framework/tokenizer/tokenizer_args.h"
 #include "multimodal.pb.h"
 #include "processors/cacheable_multimodal_processor.h"
+#include "processors/deepseek_v41_processor.h"
 #include "processors/multimodal_processor_pipeline.h"
 #include "processors/text_prompt_processor.h"
 #include "tests/core/framework/request/request_factory_test_utils.h"
@@ -559,6 +567,198 @@ TEST_F(VLMRequestFactoryTest, RuntimeOptionsDoNotBypassVocabularyValidation) {
   EXPECT_EQ(capture.status->message(),
             "logit_bias token id is outside the model vocabulary");
   EXPECT_EQ(rate_limiter_.get_num_concurrent_requests(), 0);
+}
+
+// Keep the checkpoint's image token, with each intervening text run represented
+// by a single token. No model files are needed for the serving pipeline.
+class ImageMarkerTokenizer final : public Tokenizer {
+ public:
+  bool encode(const std::string_view& text,
+              std::vector<int32_t>* ids,
+              bool /*add_special_tokens*/) const override {
+    ids->clear();
+    ids->reserve(text.size());
+    std::string_view rest = text;
+    while (!rest.empty()) {
+      const size_t pos = rest.find(kDeepseekImagePlaceholder);
+      if (pos != 0) {
+        ids->emplace_back(42);
+      }
+      if (pos == std::string_view::npos) {
+        break;
+      }
+      ids->emplace_back(129264);
+      rest.remove_prefix(pos + kDeepseekImagePlaceholder.size());
+    }
+    return true;
+  }
+};
+
+ImageURL solid_png(int64_t height, int64_t width, int64_t channel) {
+  torch::Tensor image = torch::zeros({3, height, width}, torch::kFloat32);
+  image.select(0, channel).fill_(1);
+  std::string bytes;
+  OpenCVImageEncoder encoder;
+  EXPECT_TRUE(encoder.encode(image, bytes));
+  std::string encoded;
+  butil::Base64Encode(bytes, &encoded);
+  return ImageURL{"data:image/png;base64," + encoded};
+}
+
+TEST_F(VLMRequestFactoryTest,
+       DeepseekToolImagesStayAlignedThroughCacheAndChunking) {
+  model_args_.model_type("deepseek_v41")
+      .vocab_size(129280)
+      .max_position_embeddings(2048)
+      .eos_token_id(-1)
+      .image_token_id(129264)
+      .mm_image_patch_size(14)
+      .mm_image_merge_size(3)
+      .mm_image_max_tokens(1024);
+  auto tokenizer = std::make_shared<ImageMarkerTokenizer>();
+  auto chat_template =
+      ChatTemplateFactory::create(TokenizerArgs{}, model_args_.model_type());
+  CacheableMultimodalProcessor processor(
+      std::make_unique<DeepseekV41MultimodalProcessor>(
+          model_args_, tokenizer, TokenizerArgs{}),
+      /*max_cache_items=*/2);
+  VLMRequestFactory factory(&processor,
+                            chat_template.get(),
+                            tokenizer.get(),
+                            &model_args_,
+                            &options_,
+                            &rate_limiter_);
+
+  Message assistant("assistant", MMContentVec{});
+  Message::ToolCall red;
+  red.id = "red";
+  red.function.name = "read";
+  red.function.arguments = "{}";
+  Message::ToolCall blue = red;
+  blue.id = "blue";
+  assistant.tool_calls = Message::ToolCallVec{red, blue};
+  ChatMessages messages;
+  messages.reserve(3);
+  messages.emplace_back(std::move(assistant));
+  messages.emplace_back(
+      "tool",
+      MMContentVec{{"text", "portrait"},
+                   {"image_url", solid_png(84, 42, /*channel=*/2)}});
+  messages.back().tool_call_id = "blue";
+  messages.emplace_back(
+      "tool",
+      MMContentVec{{"text", "landscape"},
+                   {"image_url", solid_png(42, 84, /*channel=*/0)}});
+  messages.back().tool_call_id = "red";
+
+  RequestParams params;
+  params.max_tokens = 1;
+  int32_t count = 0;
+  ASSERT_TRUE(
+      factory.count_chat_tokens(messages, params, MMInput{}, count).ok());
+  CallbackCapture capture;
+  auto request = factory.create(
+      messages, params, MMInput{}, make_capture_callback(&capture));
+  ASSERT_NE(request, nullptr);
+  const auto& tokens = request->state().prompt_tokens;
+  EXPECT_EQ(count, tokens.size());
+  EXPECT_EQ(count, 14);  // Three text runs and two image spans of 5 and 6.
+  const std::string& prompt = request->state().prompt;
+  EXPECT_LT(prompt.find("<tool_result>landscape\n\n<｜deepseek_image｜>"),
+            prompt.find("<tool_result>portrait\n\n<｜deepseek_image｜>"));
+  EXPECT_EQ(prompt.find("base64"), std::string::npos);
+  MMData& data = request->state().mm_data;
+  ASSERT_EQ(data.size(), 2U);
+  const auto& items = data.items<MMItemVec>();
+  EXPECT_EQ(items[0].state().token_pos().offset, 1);
+  EXPECT_EQ(items[1].state().token_pos().offset, 7);
+  EXPECT_NE(items[0].state().schedule_data().key,
+            items[1].state().schedule_data().key);
+
+  // Start in the first image and stop in the second. The encoder consumes
+  // both complete images but only 3 + 2 rows belong to this prefill chunk.
+  UpdateMMItemScheduleStateVisitor schedule(
+      /*computed_token_num=*/3, /*q_seq_len=*/6, /*seq_idx=*/0);
+  ASSERT_TRUE(data.foreach (schedule));
+  ASSERT_EQ(schedule.mm_data_items_.size(), 2U);
+  MMBatchData batch(
+      {MMData(MMType::IMAGE, std::move(schedule.mm_data_items_))});
+  EncoderInputGatherVisitor gather;
+  ASSERT_TRUE(batch.foreach (gather));
+  ASSERT_TRUE(gather.finish(batch));
+  MMTokenNumVisitor lengths(MMType::IMAGE);
+  ASSERT_TRUE(batch.foreach (lengths));
+  EXPECT_EQ(lengths.token_nums(), (std::vector<int32_t>{5, 6}));
+  const auto grid = batch.get<torch::Tensor>("image_grid_thw");
+  const auto pixels = batch.get<torch::Tensor>("pixel_values");
+  ASSERT_TRUE(grid && pixels);
+  EXPECT_TRUE(
+      grid->equal(torch::tensor({{1, 3, 6}, {1, 6, 3}}, torch::kInt64)));
+  EXPECT_EQ(pixels->scalar_type(), torch::kBFloat16);
+  EXPECT_EQ(pixels->sizes().vec(), (std::vector<int64_t>{36, 3, 14, 14}));
+  EXPECT_EQ((*pixels)[0][0][0][0].item<float>(), 1.0f);
+  EXPECT_EQ((*pixels)[18][0][0][0].item<float>(), -1.0f);
+
+  const std::string key = get_embedding_key(MMType::IMAGE);
+  const MMDict encoded{
+      {key,
+       std::vector<torch::Tensor>{torch::arange(5).view({5, 1}),
+                                  torch::arange(5, 11).view({6, 1})}}};
+  EncoderOutputScatterVisitor scatter(encoded);
+  ASSERT_TRUE(batch.foreach (scatter));
+  ASSERT_TRUE(scatter.finish());
+  const std::array<int32_t, 1> seq_lens = {9};
+  const std::array<int32_t, 2> offsets = {0, 6};
+  EncoderEmbeddingGatherVisitor embeddings(
+      torch::kCPU, MMType::IMAGE, seq_lens, offsets);
+  ASSERT_TRUE(batch.foreach (embeddings));
+  ASSERT_TRUE(embeddings.finish(batch));
+  EXPECT_TRUE(
+      batch.get<torch::Tensor>(key)->equal(torch::arange(2, 7).view({5, 1})));
+  EXPECT_EQ(batch.get<torch::Tensor>("image|mask")->sum().item<int32_t>(), 5);
+
+  // A different image with identical token IDs must invalidate the prefix
+  // starting at the first block containing that image.
+  std::vector<XXH3Key> prefix;
+  extend_prefix_hashes(data,
+                       tokens,
+                       /*block_size=*/4,
+                       prefix);
+  MMData changed = data;
+  changed.items<MMItemVec>()[1].mutable_state().mutable_schedule_data().key =
+      items[0].state().schedule_data().key;
+  std::vector<XXH3Key> updated;
+  extend_prefix_hashes(changed,
+                       tokens,
+                       /*block_size=*/4,
+                       updated);
+  ASSERT_EQ(prefix.size(), 3U);
+  ASSERT_EQ(updated.size(), 3U);
+  EXPECT_EQ(prefix[0], updated[0]);
+  EXPECT_NE(prefix[1], updated[1]);
+  EXPECT_NE(prefix[2], updated[2]);
+}
+
+TEST(DeepseekV41ProcessorTest, ResizesWithinBudgetAndRejectsMissingImages) {
+  ModelArgs model;
+  model.image_token_id(129264)
+      .mm_image_patch_size(14)
+      .mm_image_merge_size(3)
+      .mm_image_min_pixels(295936)
+      .mm_image_max_tokens(1024);
+  DeepseekV41ImageProcessor processor(model);
+  MMItemVec items;
+  ASSERT_TRUE(processor.process({torch::zeros({3, 1, 1}, torch::kUInt8),
+                                 torch::zeros({3, 2048, 2048}, torch::kUInt8)},
+                                items));
+  ASSERT_EQ(items.size(), 2U);
+  EXPECT_EQ(items[0].state().mm_token_num(), 184);
+  EXPECT_EQ(items[1].state().mm_token_num(), 994);
+  MMData data(MMType::IMAGE, std::move(items));
+  DeepseekV41PromptProcessor prompt_processor(model);
+  std::string prompt(kDeepseekImagePlaceholder);
+  EXPECT_FALSE(prompt_processor.process(prompt, data));
+  EXPECT_FALSE(prompt_processor.process(prompt, MMData{}));
 }
 
 TEST_F(VLMRequestFactoryTest, MessageOverloadFailsWhenTemplateRejects) {

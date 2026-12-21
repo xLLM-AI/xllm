@@ -20,6 +20,7 @@ limitations under the License.
 
 #include "api_service/chat_json_parser.h"
 #include "core/framework/chat_template/rust_chat_template.h"
+#include "core/framework/multimodal/mm_input.h"
 #include "core/framework/request/request_params.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 
@@ -74,6 +75,145 @@ TEST(AnthropicRequestUtilsTest, ToolOnlyTurnDoesNotAppendEmptyUserMessage) {
   ASSERT_EQ(messages.size(), 1);
   EXPECT_EQ(messages[0].role, "tool");
   EXPECT_EQ(std::get<std::string>(messages[0].content), "");
+}
+
+TEST(AnthropicRequestUtilsTest, DecodesUserAndToolImagesInConversationOrder) {
+  // One red PNG pixel and one gray JPEG pixel.
+  const auto [status, normalized] = ChatJsonParser::anthropic().preprocess(R"({
+    "model":"test","max_tokens":16,"system":"system text","messages":[
+      {"role":"user","content":"inspect files"},
+      {"role":"assistant","content":[
+        {"type":"thinking","thinking":"check images"},
+        {"type":"tool_use","id":"one","name":"read","input":{}},
+        {"type":"tool_use","id":"two","name":"read","input":{}}
+      ]},
+      {"role":"user","content":[
+        {"type":"tool_result","tool_use_id":"one","content":[
+          {"type":"text","text":"before"},
+          {"type":"image","source":{"type":"base64","media_type":"image/png",
+           "data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQIHWP4z8AAAAMBAQBb2/lEAAAAAElFTkSuQmCC"}},
+          {"type":"text","text":"after"}]},
+        {"type":"text","text":"between"},
+        {"type":"tool_result","tool_use_id":"two","content":[
+          {"type":"image","source":{"type":"base64","media_type":"image/jpeg",
+           "data":"/9j/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAABAAEBAREA/8QAJgABAAAAAAAAAAAAAAAAAAAAABABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAAPwA//9k="}}]},
+        {"type":"image","source":{"type":"base64","media_type":"image/png",
+         "data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQIHWP4z8AAAAMBAQBb2/lEAAAAAElFTkSuQmCC"}},
+        {"type":"text","text":"compare"}
+      ]}
+    ]})");
+  ASSERT_TRUE(status.ok()) << status.message();
+  MMInputTransfer transfer(/*offline=*/false);
+  for (bool count_tokens : {false, true}) {
+    SCOPED_TRACE(count_tokens);
+    proto::AnthropicMessagesRequest request;
+    ASSERT_TRUE(
+        api_service::parse_anthropic_request(normalized, count_tokens, request)
+            .ok());
+    ASSERT_TRUE(
+        api_service::validate_anthropic_request(request, count_tokens).ok());
+    EXPECT_FALSE(
+        api_service::validate_anthropic_backend(request, count_tokens).ok());
+    EXPECT_FALSE(
+        api_service::validate_anthropic_backend(
+            request, count_tokens, /*supports_images=*/true, /*image_limit=*/2)
+            .ok());
+    ASSERT_TRUE(
+        api_service::validate_anthropic_backend(
+            request, count_tokens, /*supports_images=*/true, /*image_limit=*/3)
+            .ok());
+
+    const auto messages =
+        api_service::build_anthropic_messages(request, /*multimodal=*/true);
+    ASSERT_EQ(messages.size(), 7U);
+    ASSERT_TRUE(messages[2].tool_calls.has_value());
+    ASSERT_EQ(messages[2].tool_calls->size(), 2U);
+    EXPECT_EQ(messages[2].reasoning_content, "check images");
+    EXPECT_EQ(messages[3].role, "tool");
+    EXPECT_EQ(messages[3].tool_call_id, messages[2].tool_calls->at(0).id);
+    const auto& parts = std::get<MMContentVec>(messages[3].content);
+    ASSERT_EQ(parts.size(), 3U);
+    EXPECT_EQ(parts[0].text, "before");
+    EXPECT_EQ(parts[1].type, "image_url");
+    EXPECT_TRUE(parts[1].image_url.url.starts_with("data:image/png;base64,"));
+    EXPECT_EQ(parts[2].text, "after");
+    EXPECT_EQ(messages[4].role, "user");
+    EXPECT_EQ(std::get<MMContentVec>(messages[4].content).at(0).text,
+              "between");
+    EXPECT_EQ(messages[5].tool_call_id, messages[2].tool_calls->at(1).id);
+    EXPECT_TRUE(std::get<MMContentVec>(messages[5].content)
+                    .at(0)
+                    .image_url.url.starts_with("data:image/jpeg;base64,"));
+    EXPECT_EQ(messages[6].role, "user");
+    EXPECT_EQ(std::get<MMContentVec>(messages[6].content).at(1).text,
+              "compare");
+
+    MMInput input;
+    ASSERT_EQ(transfer.trans(messages, input), MMErrCode::SUCCESS);
+    const auto images = input.get_decode_data(MMType::IMAGE);
+    ASSERT_EQ(images.size(), 3U);
+    EXPECT_EQ(images[0][0].item<int32_t>(), 255);
+    EXPECT_EQ(images[1][0].item<int32_t>(), 128);
+    EXPECT_TRUE(images[2].equal(images[0]));
+  }
+}
+
+TEST(AnthropicRequestUtilsTest, AppliesImageLimitAcrossUserAndToolTurns) {
+  const auto request = parse_request(R"({"model":"test","max_tokens":1,
+    "messages":[
+      {"role":"user","content":[{"type":"image",
+        "source":{"type":"url","url":"https://example.com/first.png"}}]},
+      {"role":"assistant","content":[
+        {"type":"tool_use","id":"one","name":"read","input":{}}]},
+      {"role":"user","content":[{"type":"tool_result","tool_use_id":"one",
+        "content":[{"type":"image","source":{"type":"url",
+        "url":"https://example.com/second.png"}}]}]}]})");
+  for (bool count_tokens : {false, true}) {
+    EXPECT_FALSE(
+        api_service::validate_anthropic_backend(
+            request, count_tokens, /*supports_images=*/true, /*image_limit=*/1)
+            .ok());
+    EXPECT_TRUE(
+        api_service::validate_anthropic_backend(
+            request, count_tokens, /*supports_images=*/true, /*image_limit=*/2)
+            .ok());
+  }
+}
+
+TEST(AnthropicRequestUtilsTest, RejectsInvalidImageSourcesAndRoles) {
+  for (const std::string source :
+       {R"({})",
+        R"({"type":"url","url":""})",
+        R"({"type":"base64","media_type":"text/plain","data":"eA=="})",
+        R"({"type":"base64","media_type":"image/jpeg","data":false})",
+        R"({"type":"base64","media_type":"image/png","data":""})"}) {
+    SCOPED_TRACE(source);
+    const std::string image = R"({"type":"image","source":)" + source + "}";
+    const std::string tool =
+        R"({"type":"tool_result","tool_use_id":"id","content":[)" + image +
+        "]}";
+    for (const auto& part : {image, tool}) {
+      const auto request = parse_request(
+          R"({"model":"test","max_tokens":1,"messages":[{"role":"user","content":[)" +
+          part + "]}]}");
+      EXPECT_EQ(
+          api_service::validate_anthropic_backend(request,
+                                                  /*count_tokens=*/false,
+                                                  /*supports_images=*/true,
+                                                  /*image_limit=*/1)
+              .code(),
+          StatusCode::INVALID_ARGUMENT);
+    }
+  }
+  const auto request = parse_request(R"({"model":"test","max_tokens":1,
+    "messages":[{"role":"assistant","content":[{"type":"image",
+      "source":{"type":"base64","media_type":"image/png","data":"eA=="}}]}]})");
+  EXPECT_EQ(api_service::validate_anthropic_backend(request,
+                                                    /*count_tokens=*/true,
+                                                    /*supports_images=*/true,
+                                                    /*image_limit=*/1)
+                .code(),
+            StatusCode::INVALID_ARGUMENT);
 }
 
 TEST(AnthropicRequestUtilsTest, JoinsTextBlocksForTextModelTemplates) {

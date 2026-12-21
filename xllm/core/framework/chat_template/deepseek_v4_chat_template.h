@@ -15,13 +15,19 @@ limitations under the License.
 
 #pragma once
 
+#include <string_view>
+
 #include "core/framework/chat_template/chat_template.h"
 
 namespace xllm {
 
+inline constexpr std::string_view kDeepseekImagePlaceholder =
+    "<｜deepseek_image｜>";
+
 class DeepseekV4ChatTemplate final : public ChatTemplate {
  public:
-  explicit DeepseekV4ChatTemplate(std::string bos_token = {});
+  explicit DeepseekV4ChatTemplate(std::string bos_token = {},
+                                  bool supports_images = false);
 
   std::optional<std::string> apply(const ChatMessages& messages) const override;
   std::optional<std::string> apply(
@@ -29,8 +35,14 @@ class DeepseekV4ChatTemplate final : public ChatTemplate {
       const std::vector<JsonTool>& tools,
       const nlohmann::ordered_json& chat_template_kwargs) const override;
 
+  std::optional<ChatTemplateRenderResult> apply_with_generation_mode(
+      const ChatMessages& messages,
+      const std::vector<JsonTool>& tools,
+      const nlohmann::ordered_json& chat_template_kwargs) const override;
+
  private:
   std::string bos_token_;
+  bool supports_images_;
 };
 
 }  // namespace xllm

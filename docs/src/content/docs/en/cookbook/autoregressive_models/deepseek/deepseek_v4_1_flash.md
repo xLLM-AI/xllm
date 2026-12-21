@@ -61,6 +61,12 @@ xllm serve "$MODEL_DIR" \
 
 The service reads the context length limit from the checkpoint configuration. The example caps the KV cache at 2 GiB. The request lengths and concurrency that fit in this budget depend on how much of the prefix is shared. If the host has several network interfaces, set `HCCL_SOCKET_IFNAME` and `GLOO_SOCKET_IFNAME` to the interface used for communication before launching.
 
+### Image inputs
+
+For a checkpoint with vision weights, add `--backend=vlm` to load one copy of the vision encoder and projector on each target rank. The text backend skips these weights. The encoder supports images only. Set `--limit_image_per_prompt` to cover all the images in the conversation, including tool results.
+
+With OpenAI Chat, return an `image_url` block in the tool message’s `content` array and keep the matching `tool_call_id`. With Anthropic Messages, place the image in `tool_result.content` and keep the corresponding `tool_use_id`.
+
 ## 4. Verify the service
 
 From another shell in the container, check the rank-0 endpoint and send a chat request. The model list should include `deepseek-v41-flash`, and the chat response should contain a `choices` array. Each rank writes its startup log to `./logs/deepseek-v41-flash/node_<rank>.log`.

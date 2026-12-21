@@ -49,7 +49,9 @@ std::unique_ptr<ChatTemplate> ChatTemplateFactory::create_native(
         tokenizer_args.bos_token());
   }
   if (model_type == "deepseek_v4" || model_type == "deepseek_v41") {
-    return std::make_unique<DeepseekV4ChatTemplate>(tokenizer_args.bos_token());
+    return std::make_unique<DeepseekV4ChatTemplate>(
+        tokenizer_args.bos_token(),
+        /*supports_images=*/model_type == "deepseek_v41");
   }
   return nullptr;
 }

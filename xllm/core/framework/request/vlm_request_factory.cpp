@@ -569,6 +569,25 @@ VLMRequestFactory::prepare_chat_prompt(std::vector<Message> messages,
     if (rendered.has_value()) {
       prompt = std::move(rendered->prompt).take_text();
       generation_mode = rendered->generation_mode;
+      const auto& order = rendered->image_order;
+      if (!order.empty() && order.size() != mm_data.size()) {
+        CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+                            "Image count differs from rendered prompt.",
+                            sp.service_request_id,
+                            sp.source_xservice_addr);
+        return std::nullopt;
+      }
+      if (!std::is_sorted(order.begin(), order.end())) {
+        // Parallel tool results can arrive in a different order than calls.
+        // Move each full item with its cache key and span length.
+        auto& images = mm_data.items<MMItemVec>();
+        MMItemVec ordered;
+        ordered.reserve(order.size());
+        for (size_t index : order) {
+          ordered.emplace_back(std::move(images[index]));
+        }
+        images = std::move(ordered);
+      }
     }
   }
   if (!prompt.has_value()) {

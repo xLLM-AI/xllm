@@ -45,6 +45,7 @@ cc_library(
     prompt_processor.h
     text_prompt_processor.h
     clip_prompt_processor.h
+    deepseek_v41_processor.h
     glm4v_image_processor.h
     deepseek_ocr/prompt_processor.h
     deepseek_ocr/image_processor.h
@@ -67,6 +68,7 @@ cc_library(
     cacheable_multimodal_processor.cpp
     multimodal_processor_pipeline.cpp
     clip_prompt_processor.cpp
+    deepseek_v41_processor.cpp
     glm4v_image_processor.cpp
     deepseek_ocr/prompt_processor.cpp
     deepseek_ocr/image_processor.cpp
