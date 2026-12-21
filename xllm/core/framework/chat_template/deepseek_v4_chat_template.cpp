@@ -356,13 +356,6 @@ int32_t find_last_user_index(const nlohmann::ordered_json& messages) {
   return -1;
 }
 
-std::string get_text_content(const Message::Content& content) {
-  if (std::holds_alternative<std::string>(content)) {
-    return std::get<std::string>(content);
-  }
-  return "";
-}
-
 // ============================================================
 // Tool Rendering
 // ============================================================
@@ -590,14 +583,19 @@ std::optional<nlohmann::ordered_json> normalize_messages(
     nlohmann::ordered_json item;
     item["role"] = message.role;
     std::string content;
-    if (supports_images && message.has_mm_content()) {
-      if (message.role != kRoleUser && message.role != kRoleTool) {
+    if (const auto* text = std::get_if<std::string>(&message.content)) {
+      content = *text;
+    } else {
+      // The VLM Chat API also wraps text-only turns in content arrays.
+      const bool has_media = message.has_mm_content();
+      if (has_media && (!supports_images || (message.role != kRoleUser &&
+                                             message.role != kRoleTool))) {
         return std::nullopt;
       }
       const auto& parts = std::get<MMContentVec>(message.content);
       for (const auto& part : parts) {
         if (&part != &parts.front()) {
-          content += "\n\n";
+          content += has_media ? "\n\n" : "\n";
         }
         if (part.type == "text") {
           content += part.text;
@@ -608,8 +606,6 @@ std::optional<nlohmann::ordered_json> normalize_messages(
           return std::nullopt;
         }
       }
-    } else {
-      content = get_text_content(message.content);
     }
     prompt_capacity += content.size() + 64;
     item["content"] = std::move(content);
