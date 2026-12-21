@@ -186,6 +186,7 @@ class MiniMaxH3ImagePipeline:
                         image.width // multiple * multiple // ratio,
                     ),
                     generator=state.generator,
+                    device="cpu",
                     dtype=torch.float32,
                 )
                 for image in state.reference_images
@@ -203,7 +204,7 @@ class MiniMaxH3ImagePipeline:
         images = [
             Image.fromarray(pixels[0].permute(1, 2, 0).cpu().numpy()) for _, _, pixels, _ in batch["media_sources"]
         ]
-        generator = torch.Generator(device="cpu").manual_seed(generation["seed"] if generation["seed_is_set"] else 42)
+        generator = torch.Generator(device="cpu").manual_seed(generation["seed"])
         state = PipelineState(
             dict(
                 height=generation["height"],

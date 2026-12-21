@@ -62,6 +62,6 @@ generate("A ceramic teapot beside an open window, morning light.", "teapot.png")
 generate("Make the teapot in <Picture 1> blue. Keep the lighting.", "blue.png", ("teapot.png",))
 ```
 
-- 每次请求只生成一张图。模型固定采样 6 步，`guidance_scale` 和 `true_cfg_scale` 均为 1。省略这些参数即可使用默认值。只传正向提示词，最多保留 4096 个提示词 token。
+- 每次请求只生成一张图，默认随机种子为 0。模型固定采样 6 步，`guidance_scale` 和 `true_cfg_scale` 均为 1。省略这些参数即可使用默认值。只传正向提示词，最多保留 4096 个提示词 token。
 - `size` 格式为 `宽*高`，默认 `2048*2048`。内部画布面积至少为 2048 × 2048 像素，边长对齐到 32 像素，解码后恢复到请求尺寸。
 - 编辑时按顺序提供最多 16 张 RGB 图片，用 `<Picture 1>`、`<Picture 2>` 等指代对应图片。每张图片的短边至少为 32 像素，长边不超过短边的 8 倍。
