@@ -236,6 +236,7 @@ std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::run_decode_draft(
     ForwardInput& input,
     ForwardInput& validate_input,
     ForwardInput& draft_forward_input) {
+  AUTO_COUNTER(speculative_execution_latency_seconds_draft);
   const auto& embedding = input.input_params.embedding;
   auto accepted_tokens = embedding_cache_->pending_tokens(
       embedding.embedding_ids, embedding.request_ids);
@@ -247,7 +248,6 @@ std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::run_decode_draft(
   const int32_t num_speculative_tokens = options_.num_speculative_tokens();
   torch::Tensor logits;
   {
-    AUTO_COUNTER(speculative_execution_latency_seconds_draft);
     auto query_input = make_draft_query_input(input);
     query_input.skip_sampling_for_logits_only = true;
     prepare_query_inputs(query_input);
@@ -279,7 +279,6 @@ std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::run_decode_draft(
     // Only the verifier needs exact host positions for this continuing batch.
     prepare_decode_input(input);
   }
-  AUTO_COUNTER(speculative_execution_latency_seconds_draft);
   prepare_validate_inputs(input, validate_input);
 
   const auto base_logits =
