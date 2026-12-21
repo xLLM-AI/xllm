@@ -30,7 +30,8 @@ struct DiTRequestParams {
   DiTRequestParams(const proto::ImageGenerationRequest& request,
                    const std::string& x_rid,
                    const std::string& x_rtime,
-                   const BinaryPayload& request_payload = {});
+                   const BinaryPayload& request_payload = {},
+                   const DiTGenerationParams& defaults = {});
   DiTRequestParams(const proto::VideoGenerationRequest& request,
                    const std::string& x_rid,
                    const std::string& x_rtime,

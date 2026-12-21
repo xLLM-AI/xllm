@@ -112,7 +112,8 @@ void ImageGenerationServiceImpl::process_async_impl(
   DiTRequestParams request_params(rpc_request,
                                   call->get_x_request_id(),
                                   call->get_x_request_time(),
-                                  BinaryPayload(call->take_request_iobuf()));
+                                  BinaryPayload(call->take_request_iobuf()),
+                                  master_->image_defaults());
 
   auto saved_request_id = request_params.request_id;
   std::string output_type = request_params.output_type;

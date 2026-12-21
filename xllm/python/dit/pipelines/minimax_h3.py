@@ -35,6 +35,7 @@ from xllm.python.dit.models.transformers.minimax_h3 import (
     build_reference_layout,
     build_step_layouts,
     fill_audio_rope_positions,
+    supports_h3_tp_collectives,
     video_rope_time_positions,
 )
 from xllm.python.dit.models.vaes.minimax_h3_vae import (
@@ -337,18 +338,7 @@ class MiniMaxH3Pipeline:
         comm_name: Callable[[], str],
         gather_tokens: Callable[[torch.Tensor], torch.Tensor],
     ) -> None:
-        if (
-            self._tp.size not in (2, 4, 8)
-            or self._device.type != "npu"
-            or not torch.npu.get_device_name(self._device).startswith("Ascend910B")
-        ):
-            return
-        from xllm.python import _load_kernel_package
-
-        _load_kernel_package()
-        from xllm_kernel.ops.collectives import has_matmul_all_reduce, has_matmul_reduce_scatter
-
-        if has_matmul_all_reduce() and has_matmul_reduce_scatter():
+        if supports_h3_tp_collectives(self._device, self._tp.size):
             self._tp_collectives = comm_name, gather_tokens
 
     def checkpoint_components(self) -> tuple[ComponentLoad, ...]:

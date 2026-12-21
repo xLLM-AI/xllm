@@ -348,7 +348,9 @@ const char* minimax_h3_reference_reject_reason(size_t images,
 DiTRequestParams::DiTRequestParams(const proto::ImageGenerationRequest& request,
                                    const std::string& x_rid,
                                    const std::string& x_rtime,
-                                   const BinaryPayload& request_payload) {
+                                   const BinaryPayload& request_payload,
+                                   const DiTGenerationParams& defaults)
+    : generation_params(defaults) {
   request_kind = DiTRequestKind::kImage;
   request_id = request.has_request_id() ? request.request_id()
                                         : generate_request_id("imggen-");
@@ -592,10 +594,12 @@ bool DiTRequestParams::verify_params(
     return false;
   }
 
-  if (const char* reject_reason = minimax_h3_video_reject_reason(
-          model, input_params, generation_params)) {
-    CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT, reject_reason);
-    return false;
+  if (request_kind == DiTRequestKind::kVideo) {
+    if (const char* reject_reason = minimax_h3_video_reject_reason(
+            model, input_params, generation_params)) {
+      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT, reject_reason);
+      return false;
+    }
   }
 
   // Check if the image area exceeds the maximum allowed area.
