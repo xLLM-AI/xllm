@@ -116,7 +116,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
     pipeline_args["vae_tiling"] = config.dit_enable_vae_tiling();
   }
   if (policy.wan_vae) {
-    pipeline_args["vae_decode_dtype"] = config.dit_wan_vae_decode_dtype();
+    pipeline_args["vae_decode_dtype"] = config.dit_vae_decode_dtype();
   }
   if (policy.dual_transformer) {
     pipeline_args["dual_transformer"] = context.has_component("transformer_2");
@@ -147,7 +147,7 @@ PyDiTModel::PyDiTModel(const DiTModelContext& context)
     pipeline_args["w8a8_enabled"] = config.w8a8_dynamic_enabled();
   }
   if (minimax_h3) {
-    pipeline_args["video_vae_fp16"] = config.dit_minimax_h3_video_vae_fp16();
+    pipeline_args["video_vae_fp16"] = config.dit_vae_decode_dtype() == "fp16";
   }
 #endif
   if (minimax_h3) {

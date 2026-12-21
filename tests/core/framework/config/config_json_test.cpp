@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/framework/config/config_utils.h"
 #include "core/framework/config/distributed_config.h"
+#include "core/framework/config/dit_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config.h"
@@ -51,6 +52,108 @@ JsonReader parse_json_string(std::string_view config_json) {
 
 namespace xllm {
 namespace {
+
+TEST(DiTConfigTest, SerializesOnlyCanonicalVideoDecodePrecision) {
+  google::FlagSaver flag_saver;
+  DiTConfig config;
+  config.from_flags();
+  EXPECT_EQ(config.dit_vae_decode_dtype(), "fp32");
+  nlohmann::ordered_json serialized = nlohmann::ordered_json::object();
+  config.append_config_json(serialized);
+  EXPECT_FALSE(serialized.contains("dit_vae_decode_dtype"));
+
+  config.from_json(
+      config::parse_json_string(R"({"dit_minimax_h3_video_vae_fp16":true})"));
+  config.append_config_json(serialized);
+  EXPECT_EQ(serialized.at("dit_vae_decode_dtype"), "fp16");
+  EXPECT_FALSE(serialized.contains("dit_minimax_h3_video_vae_fp16"));
+  config.from_json(
+      config::parse_json_string(R"({"dit_vae_decode_dtype":"bf16"})"));
+  EXPECT_EQ(config.dit_vae_decode_dtype(), "bf16");
+  config.from_json(
+      config::parse_json_string(R"({"dit_minimax_h3_video_vae_fp16":false})"));
+  EXPECT_EQ(config.dit_vae_decode_dtype(), "fp32");
+}
+
+TEST(DiTConfigTest, ExplicitDefaultOverridesLegacyJson) {
+  google::FlagSaver flag_saver;
+  google::SetCommandLineOption("dit_vae_decode_dtype", "fp32");
+  DiTConfig config;
+  config.from_flags();
+  config.from_json(
+      config::parse_json_string(R"({"dit_minimax_h3_video_vae_fp16":true})"));
+  EXPECT_EQ(config.dit_vae_decode_dtype(), "fp32");
+}
+
+TEST(DiTConfigTest, LegacyFlagOverridesCanonicalJson) {
+  google::FlagSaver flag_saver;
+  DiTConfig config;
+  const auto json =
+      config::parse_json_string(R"({"dit_vae_decode_dtype":"bf16"})");
+  google::SetCommandLineOption("dit_minimax_h3_video_vae_fp16", "true");
+  config.from_flags();
+  config.from_json(json);
+  EXPECT_EQ(config.dit_vae_decode_dtype(), "fp16");
+  google::SetCommandLineOption("dit_minimax_h3_video_vae_fp16", "false");
+  config.from_flags();
+  config.from_json(json);
+  EXPECT_EQ(config.dit_vae_decode_dtype(), "fp32");
+}
+
+TEST(DiTConfigTest, RejectsConflictingVideoDecodeOptionsWithinOneSource) {
+  google::FlagSaver flag_saver;
+  DiTConfig config;
+  config.from_json(config::parse_json_string(
+      R"({"dit_vae_decode_dtype":"fp16","dit_minimax_h3_video_vae_fp16":true})"));
+  EXPECT_EQ(config.dit_vae_decode_dtype(), "fp16");
+  const auto conflict = config::parse_json_string(
+      R"({"dit_vae_decode_dtype":"fp32","dit_minimax_h3_video_vae_fp16":true})");
+  EXPECT_DEATH(config.from_json(conflict), "Conflicting dit_vae_decode_dtype");
+  google::SetCommandLineOption("dit_minimax_h3_video_vae_fp16", "true");
+  google::SetCommandLineOption("dit_vae_decode_dtype", "fp32");
+  EXPECT_DEATH(config.from_flags(), "Conflicting dit_vae_decode_dtype");
+  google::SetCommandLineOption("dit_vae_decode_dtype", "fp16");
+  config.from_flags();
+  EXPECT_EQ(config.dit_vae_decode_dtype(), "fp16");
+}
+
+TEST(DiTConfigTest, CliOverrideDoesNotHideConflictingJsonOptions) {
+  google::FlagSaver flag_saver;
+  DiTConfig config;
+  const auto conflict = config::parse_json_string(
+      R"({"dit_vae_decode_dtype":"fp32","dit_minimax_h3_video_vae_fp16":true})");
+  google::SetCommandLineOption("dit_vae_decode_dtype", "fp32");
+  config.from_flags();
+  EXPECT_DEATH(config.from_json(conflict), "Conflicting dit_vae_decode_dtype");
+
+  config.from_json(config::parse_json_string(
+      R"({"dit_vae_decode_dtype":"fp16","dit_minimax_h3_video_vae_fp16":true})"));
+  EXPECT_EQ(config.dit_vae_decode_dtype(), "fp32");
+}
+
+TEST(DiTConfigTest, RejectsInvalidVideoDecodeJsonTypes) {
+  DiTConfig config;
+  for (const char* value : {"null", "{}", "[]", "false", "16"}) {
+    const auto json = config::parse_json_string(
+        std::string(R"({"dit_vae_decode_dtype":)") + value + "}");
+    EXPECT_DEATH(config.from_json(json),
+                 "dit_vae_decode_dtype must be a JSON string");
+  }
+  for (const char* value : {"null", "{}", "[]", R"("false")", "0"}) {
+    const auto json = config::parse_json_string(
+        std::string(R"({"dit_minimax_h3_video_vae_fp16":)") + value + "}");
+    EXPECT_DEATH(config.from_json(json),
+                 "dit_minimax_h3_video_vae_fp16 must be a JSON boolean");
+  }
+}
+
+TEST(DiTConfigTest, RejectsFp16WithDecoderPartition) {
+  google::FlagSaver flag_saver;
+  google::SetCommandLineOption("dit_minimax_h3_video_vae_fp16", "true");
+  google::SetCommandLineOption("dit_minimax_h3_vae_decoder_partition", "true");
+  DiTConfig config;
+  EXPECT_DEATH(config.initialize(), "dit_minimax_h3_vae_decoder_partition");
+}
 
 TEST(ServiceConfigTest, CpuAffinityJsonAndCommandLineOverride) {
   google::FlagSaver flag_saver;

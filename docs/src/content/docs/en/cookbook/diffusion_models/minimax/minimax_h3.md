@@ -46,7 +46,7 @@ xllm serve \
   --vae_size="$N" --text_encoder_tp_size="$N" \
   --max_seqs_per_batch=1 --enable_rolling_load=false --enable_graph=false \
   --enable_shm=true --input_shm_size=16 --output_shm_size=640 \
-  --dit_online_quantization=none --dit_minimax_h3_video_vae_fp16=true \
+  --dit_online_quantization=none --dit_vae_decode_dtype=fp16 \
   --dit_laser_attention_enabled=true --dit_sparse_attention_enabled=false \
   --dit_sp_communication_overlap=true --enable_cache_dit=true \
   --master_node_addr=127.0.0.1:19885 --host=127.0.0.1 --port=8000 \
@@ -60,8 +60,11 @@ xllm serve \
 - `--vae_size` must equal `--nnodes`. Devices decode spatial video tiles in
   parallel when there are enough tiles for all ranks. Otherwise, the driver
   decodes video locally. The driver always decodes audio.
-- The BF16 backbone uses MindIE-SD Laser Attention. Set
-  `--dit_minimax_h3_video_vae_fp16=false` to restore the default FP32 video decoding.
+- The BF16 backbone uses MindIE-SD Laser Attention. Video VAE decoding defaults to
+  `--dit_vae_decode_dtype=fp32`. The example uses `fp16` autocast on NPU, which
+  requires `--dit_minimax_h3_vae_decoder_partition=false`. Audio decoding stays
+  in FP32. The deprecated `--dit_minimax_h3_video_vae_fp16` maps `true` to
+  `fp16` and `false` to `fp32`.
 
 ## Asynchronous video jobs
 

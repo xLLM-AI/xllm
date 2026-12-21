@@ -68,6 +68,10 @@ struct DiTModelPolicy {
 // Null when no Python pipeline serves this model type.
 const DiTModelPolicy* find_dit_model_policy(const std::string& model_type);
 
+void validate_dit_vae_decode_dtype(const DiTModelPolicy* policy,
+                                   const std::string& dtype,
+                                   bool is_npu);
+
 std::string resolve_dit_model_type(const std::string& checkpoint_model_type,
                                    const std::string& model_id);
 

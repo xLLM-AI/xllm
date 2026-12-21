@@ -61,7 +61,7 @@ class DiTConfig final {
          "dit_video_encoder_offload",
          "dit_video_conditioning_cache_mib",
          "dit_online_quantization",
-         "dit_wan_vae_decode_dtype",
+         "dit_vae_decode_dtype",
          "dit_minimax_h3_video_vae_fp16",
          "dit_minimax_h3_rainfusion_enabled",
          "dit_minimax_h3_rainfusion_wide",
@@ -102,7 +102,7 @@ class DiTConfig final {
   PROPERTY(uint64_t, dit_video_conditioning_cache_mib) = 256;
 
   PROPERTY(std::string, dit_online_quantization) = "none";
-  PROPERTY(std::string, dit_wan_vae_decode_dtype) = "fp32";
+  PROPERTY(std::string, dit_vae_decode_dtype) = "fp32";
 
   PROPERTY(bool, dit_minimax_h3_rainfusion_enabled) = false;
   PROPERTY(bool, dit_minimax_h3_rainfusion_wide) = false;
@@ -128,8 +128,6 @@ class DiTConfig final {
   PROPERTY(int64_t, dit_sparse_attention_mask_refresh_steps) = 1;
 
   PROPERTY(int32_t, max_sequence_length) = 0;
-
-  PROPERTY(bool, dit_minimax_h3_video_vae_fp16) = false;
 };
 
 }  // namespace xllm

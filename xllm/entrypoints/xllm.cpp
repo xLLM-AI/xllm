@@ -293,6 +293,10 @@ void validate_config(const std::string& model_type) {
   validate_kv_cache_store_config(
       model_type, model_config, kv_cache_config, kv_cache_store_config);
 
+  CHECK(model_config.backend() == "dit" ||
+        DiTConfig::get_instance().dit_vae_decode_dtype() == "fp32")
+      << "Non-default dit_vae_decode_dtype requires the DiT backend";
+
   if (model_config.max_encoder_cache_size() < 0) {
     LOG(FATAL) << "max_encoder_cache_size must be >= 0.";
   }

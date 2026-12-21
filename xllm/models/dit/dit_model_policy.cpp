@@ -436,6 +436,18 @@ const DiTModelPolicy* find_dit_model_policy(const std::string& model_type) {
   return it == table.end() ? nullptr : &it->second;
 }
 
+void validate_dit_vae_decode_dtype(const DiTModelPolicy* policy,
+                                   const std::string& dtype,
+                                   bool is_npu) {
+  if (dtype == "bf16") {
+    CHECK(policy != nullptr && policy->wan_vae)
+        << "dit_vae_decode_dtype=bf16 requires Python Wan I2V";
+  } else if (dtype == "fp16") {
+    CHECK(is_npu && policy != nullptr && policy->minimax_h3)
+        << "dit_vae_decode_dtype=fp16 requires Python MiniMax-H3 on Ascend NPU";
+  }
+}
+
 std::string resolve_dit_model_type(const std::string& checkpoint_model_type,
                                    const std::string& model_id) {
   return ModelRegistry::get_model_backend(checkpoint_model_type) == "dit"
@@ -445,12 +457,15 @@ std::string resolve_dit_model_type(const std::string& checkpoint_model_type,
 
 DiTRequestPolicy resolve_dit_request_policy(const Options& options,
                                             const std::string& model_impl) {
-  if (!ModelConfig::is_python_model_impl(model_impl)) {
-    return {};
+  const DiTModelPolicy* policy = nullptr;
+  if (ModelConfig::is_python_model_impl(model_impl)) {
+    policy = find_dit_model_policy(resolve_dit_model_type(
+        get_model_type(options.model_path(), options.backend()),
+        options.model_id()));
   }
-  const DiTModelPolicy* policy = find_dit_model_policy(resolve_dit_model_type(
-      get_model_type(options.model_path(), options.backend()),
-      options.model_id()));
+  const auto& config = DiTConfig::get_instance();
+  validate_dit_vae_decode_dtype(
+      policy, config.dit_vae_decode_dtype(), Platform::is_npu());
   if (policy == nullptr) {
     return {};
   }
@@ -458,7 +473,7 @@ DiTRequestPolicy resolve_dit_request_policy(const Options& options,
   DiTRequestPolicy request{.validator = policy->validate_request,
                            .required_batch_size = 1};
   if (policy->minimax_h3) {
-    const std::string& task = DiTConfig::get_instance().dit_h3_task_type();
+    const std::string& task = config.dit_h3_task_type();
     request.encoder_tp = minimax_h3_encoder_tp(options);
     request.video_request_policy = VideoRequestPolicy{
         .module = "xllm.python.dit.video_request",

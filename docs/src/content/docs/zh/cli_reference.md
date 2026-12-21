@@ -272,7 +272,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `dit_video_encoder_parallel` | `string` | `auto` | 仅用于共卡编码。`auto` 选择与注意力头数和卡数兼容的最宽单组；`fold` 使用全部 TP × SP 卡。按 `text_encoder_tp_size` 分组时，`tp` 仅使用第一组，`replicate` 各组编码相同提示词，`dp` 将并发提示词分配给不同组。 |
 | `dit_video_encoder_offload` | `string` | `auto` | 共卡编码器权重卸载策略。`auto` 根据显存、任务、量化与分片选择，`always` 编码后移回 CPU，`never` 常驻设备。 |
 | `dit_video_conditioning_cache_mib` | `uint64` | `256` | 每个编码器的主机缓存预算（MiB）。共卡时主机缓存视觉预处理结果，每个 Worker 另有同等显存预算缓存提示词嵌入。设为 `0` 禁用复用。 |
-| `dit_wan_vae_decode_dtype` | `string` | `"fp32"` | Python Wan I2V VAE 的 `post_quant_conv` 和解码器精度，可选 `fp32` 或 `bf16`。编码器使用 FP32。BF16 解码可能改变输出像素。 |
+| `dit_vae_decode_dtype` | `string` | `"fp32"` | 视频 VAE 解码精度。Python Wan I2V 的 `post_quant_conv` 和解码器可选 `fp32` 或 `bf16`，编码使用 FP32。BF16 解码可能改变输出像素。Python MiniMax-H3 可选 `fp32` 或 `fp16`，FP16 使用 NPU autocast，要求 `dit_minimax_h3_vae_decoder_partition=false`。音频精度独立。其他模型仅支持 `fp32`。 |
 | `dit_online_quantization` | `string` | `"none"` | DiT 在线量化模式。`none` 关闭在线量化。`w8a8_dynamic` 加载原始浮点权重，对 DiT 主块中的注意力和 FFN 投影使用 W8A8，投影输出为 BF16。可用于昇腾 NPU 上的 Python Wan2.1 I2V 14B（FFN 下投影保留 BF16）、MiniMax-H3 T2VA（`dit_h3_task_type=fl2va`，纯文本请求）和昇腾 A3 上的 Ref2VA（`dit_h3_task_type=ref2va`），需满足相应的并行配置要求。 |
 | `dit_minimax_h3_rainfusion_enabled` | `bool` | `false` | 使用 TileLang 在 Python 组图路径启用 MiniMax-H3 RainFusion。T2VA（`fl2va` 不传首尾帧）沿用 Ascend A2 或 A3 上 FL2VA 的 4 卡或 8 卡并行配置。Ref2VA 支持 910B2 TP2/SP2/VAE4、TP2/SP4/VAE8、TP4/SP2/VAE8、TP8/SP1/VAE8 或 A3 TP2/SP8/VAE16。符合条件的 50 步请求在从 0 开始计数的 `[8, 36)` 步使用稀疏注意力。带首尾帧的 FL2VA 请求、其他步数或不支持的 token 布局使用稠密注意力。 |
 | `dit_minimax_h3_rainfusion_wide` | `bool` | `false` | 要求 `dit_minimax_h3_rainfusion_enabled=true` 且任务类型为 `fl2va`。将 T2VA 稀疏窗口扩展到 `[4, 46)`。两种窗口均为近似计算，扩窗可能进一步降低生成质量。 |
@@ -280,7 +280,7 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `dit_enable_vae_tiling` | `bool` | `false` | 为 Qwen-Image-Edit 和 Edit Plus 启用 VAE 分块。 |
 | `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit 和 Edit Plus 的 VAE 编码每张参考图时使用的目标像素面积。 |
 | `dit_sparse_attention_enabled` | `bool` | `false` | 为 Wan2.1 I2V 启用 MindIE-SD RainFusion。Wan2.2 要求使用稠密注意力。 |
-| `dit_minimax_h3_video_vae_fp16` | `bool` | `false` | 在 NPU 上为 Python MiniMax-H3 视频 VAE 启用 FP16 autocast。要求 `dit_minimax_h3_vae_decoder_partition=false`。权重和音频 VAE 精度沿用 FP32。 |
+| `dit_minimax_h3_video_vae_fp16` | `bool` | `false` | `dit_vae_decode_dtype` 的弃用别名。显式设置 `true` 对应 `fp16`，`false` 对应 `fp32`。命令行指定任一参数均可覆盖 JSON 中的两个参数。同一来源同时指定新旧参数时，精度必须一致。 |
 | `dit_sparse_attention_sparsity` | `double` | `0.5` | 目标稀疏率表示要丢弃的块占总块数的比例，取值范围为 `[0.0, 1.0)`。`0.0` 表示使用稠密注意力。MindIE-SD 的首帧保护可能使实际稀疏率低于目标值。 |
 | `dit_sparse_attention_pool_size` | `int64` | `128` | Wan2.1 RainFusion 要求每个分块包含 `128` 个 token。 |
 | `dit_sparse_attention_sparse_start_step` | `int64` | `0` | 开始使用 sparse attention 的 step 索引；此前的 step 使用 dense attention。 |
