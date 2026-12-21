@@ -52,13 +52,14 @@ ROPE_FRAME_SCALE = 5 / 3
 
 _LaserAttention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]
 
-# Padded rows across SP ranks for the validated 124- and 209-frame workloads.
-_TOKEN_SHARDED_FFN_PACKED_ROWS = {
-    (2, 2): (37760, 63232),
-    (2, 4): (37760,),
-    (4, 1): (37760,),
-    (4, 2): (37760,),
-    (8, 1): (37760,),
+# Rows per SP rank. Pure TP keeps the full 64-row aligned sequence.
+_TP_FFN_ROWS = range(37760, 131072 + 1, 64)
+_TOKEN_SHARDED_FFN_LOCAL_ROWS = {
+    (2, 2): (37760 // 2, 63232 // 2),
+    (2, 4): (37760 // 4,),
+    (4, 1): _TP_FFN_ROWS,
+    (4, 2): (37760 // 2,),
+    (8, 1): _TP_FFN_ROWS,
 }
 
 
@@ -70,7 +71,7 @@ class _TokenShardedFFN:
     size: int
     comm_name: Callable[[], str]
     gather_tokens: Callable[[torch.Tensor], torch.Tensor]
-    sp_local_rows: frozenset[int] | None = None
+    sp_local_rows: Sequence[int] = range(8192, 65536 + 1)
     reduce_scatter_mode: str | None = None
 
     def _quantized_projection(self, states: torch.Tensor, layer: W8A8ParallelLinear, *, gather: bool) -> torch.Tensor:
@@ -559,11 +560,7 @@ def _forward_block(
         token_ffn = getattr(block, "_token_sharded_ffn", None)
         # Modulation indices still describe the entire SP slice when hidden is TP-sharded.
         tokens = modulation_indices.numel()
-        if token_ffn is not None and (
-            not 8192 <= tokens <= 65536
-            or tokens % token_ffn.size
-            or (token_ffn.sp_local_rows is not None and tokens not in token_ffn.sp_local_rows)
-        ):
+        if token_ffn is not None and (tokens % token_ffn.size or tokens not in token_ffn.sp_local_rows):
             token_ffn = None
         local_input = token_ffn is not None and layer_index - 1 in local_outputs
         if local_input:
@@ -681,12 +678,12 @@ class MiniMaxH3Denoiser(nn.Module):
         if rainfusion_enabled:
             operations.extend(("minimax_h3_rainfusion_selector", "minimax_h3_rainfusion_attention"))
         deterministic_tp4 = tp_collectives is not None and tp.size == 4 and sp.size == 1 and deterministic
-        # T2VA RainFusion preserves the TP4/SP1 dense path's token layout.
-        sharded_ffn = not deterministic and (not rainfusion_enabled or (tp.size, sp.size) == (4, 1))
-        packed_rows = _TOKEN_SHARDED_FFN_PACKED_ROWS.get((tp.size, sp.size), ()) if sharded_ffn else ()
+        # Without SP exchange, RainFusion preserves the dense path's packed token order.
+        sharded_ffn = not deterministic and (not rainfusion_enabled or sp.size == 1)
+        local_rows = _TOKEN_SHARDED_FFN_LOCAL_ROWS.get((tp.size, sp.size), ()) if sharded_ffn else ()
         if tp_collectives is not None:
             operations.extend(("matmul_all_reduce", "matmul_reduce_scatter"))
-            if deterministic_tp4 or packed_rows:
+            if deterministic_tp4 or local_rows:
                 _load_kernel_package()
                 from xllm_kernel.ops.collectives import has_all_gather_matmul
 
@@ -735,7 +732,7 @@ class MiniMaxH3Denoiser(nn.Module):
                         tp.size,
                         get_comm_name,
                         gather_tokens,
-                        sp_local_rows=frozenset(rows // sp.size for rows in packed_rows),
+                        sp_local_rows=local_rows,
                         reduce_scatter_mode="aiv",
                     )
             ffn_matmul = partial(

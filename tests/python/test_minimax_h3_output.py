@@ -212,6 +212,44 @@ def test_tp4_ffn_token_order(distributed_world: None, monkeypatch: pytest.Monkey
         assert torch.equal(token_ffn.gather_and_project(shard, expansion).squeeze(0), expansion(full))
 
 
+def test_long_ffn_token_order(distributed_world: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm_kernel.ops import collectives
+    from xllm_kernel.selection import select_kernel
+
+    if os.getenv("HCCL_DETERMINISTIC") in {"true", "strict"}:
+        pytest.skip("AIV token sharding requires non-deterministic HCCL")
+    if not (collectives.has_all_gather_matmul() and collectives.has_matmul_reduce_scatter()):
+        pytest.skip("requires fused token collectives")
+    operation = next(op for op in collectives.OPERATIONS if op.contract.operation == "all_gather_matmul")
+    plan = select_kernel(operation.contract, device="npu", execution_mode="eager", override=None)
+    monkeypatch.setattr(operation, "prepared", plan)
+    size, rank = dist.get_world_size(), dist.get_rank()
+    device = torch.device("npu", int(os.environ["LOCAL_RANK"]))
+    hcom = dist.group.WORLD._get_backend(device).get_hccl_comm_name(device.index)
+    rows = 73472  # Packed 243-frame T2VA input.
+    supported = minimax_h3._TOKEN_SHARDED_FFN_LOCAL_ROWS[size, 1]
+    assert rows in supported
+    sharding = minimax_h3._TokenShardedFFN(
+        rank, size, lambda: hcom, lambda x: _gather(x, dist.group.WORLD, 0), supported, reduce_scatter_mode="aiv"
+    )
+    # One nonzero column keeps all reductions exact and exposes row reordering.
+    with torch.inference_mode():
+        ids = torch.arange(rows, device=device, dtype=torch.int32) % 11
+        expected = (size * ids + size * (size - 1) // 2).bfloat16()
+        states = torch.zeros(1, rows, 7168 // size, device=device, dtype=torch.bfloat16)
+        states[0, :, 0] = (ids + rank).bfloat16()
+        projection = torch.nn.Linear(states.size(-1), 5376, bias=False, device=device, dtype=states.dtype)
+        projection.weight.zero_()
+        projection.weight[:, 0] = 1
+        shard = sharding.project_shard(states, projection)
+        assert (shard[0] == expected.chunk(size)[rank][:, None]).all().item()
+        expansion = torch.nn.Linear(5376, 28672 // size, bias=False, device=device, dtype=states.dtype)
+        expansion.weight.zero_()
+        expansion.weight[:, 0] = 1
+        gathered = sharding.gather_and_project(shard, expansion)
+        assert (gathered[0] == expected[:, None]).all().item()
+
+
 def test_h3_long_row_mean_square_matches_eager(distributed_world: None) -> None:
     from xllm_kernel.ops.normalization._triton.indexed_adaln import minimax_h3_residual_mean_square
 
