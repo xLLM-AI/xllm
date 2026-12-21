@@ -80,7 +80,6 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
 
   pybind11::object py_executor_;
   bool requires_input_batch_metadata_ = false;
-  bool requires_decode_kv_offsets_ = true;
   bool prepares_graph_input_ = false;
   // The prepare thread writes this for the batch the compute thread then runs.
   std::mutex prepared_metadata_mutex_;

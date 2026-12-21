@@ -88,7 +88,6 @@ class TestModel:
 
 class TestExecutor:
     requires_input_batch_metadata = False
-    requires_decode_kv_offsets = True
     prepares_graph_input = False
     def __init__(self, model, config, parallel_config, num_decode_tokens_per_req):
         self.supports_layerwise_kv_load = layerwise

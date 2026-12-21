@@ -266,8 +266,6 @@ PyExecutorImpl::PyExecutorImpl(CausalLM* model,
           options.is_draft_engine()));
   requires_input_batch_metadata_ =
       py_executor_.attr("requires_input_batch_metadata").cast<bool>();
-  requires_decode_kv_offsets_ =
-      py_executor_.attr("requires_decode_kv_offsets").cast<bool>();
   prepares_graph_input_ =
       py_executor_.attr("prepares_graph_input").cast<bool>();
   supports_layerwise_kv_load_ =
@@ -321,8 +319,9 @@ std::shared_ptr<layer::AttentionMetadata> PyExecutorImpl::resolve_attn_metadata(
   if (!metadata) {
     const layer::AttentionMetadataBuildOptions build_options{
         .materialize_fia_attn_mask_ = false,
-        .skip_cu_seq_lens = !requires_decode_kv_offsets_ &&
-                            params.meta.batch_forward_type.is_decode()};
+        // NPU decode uses per-request KV lengths directly.
+        .skip_cu_seq_lens =
+            Platform::is_npu() && params.meta.batch_forward_type.is_decode()};
     metadata = std::make_shared<layer::AttentionMetadata>(
         layer::AttentionMetadataBuilder::build(params,
                                                enable_mla_,

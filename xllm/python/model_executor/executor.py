@@ -414,10 +414,6 @@ class ModelExecutor:
         return write_context_kv(target_hidden, positions, slots, self._layer_caches, layer_synchronizer) is not None
 
     @property
-    def requires_decode_kv_offsets(self) -> bool:
-        return getattr(self.attention_backend, "requires_decode_kv_offsets", True)
-
-    @property
     def prepares_graph_input(self) -> bool:
         """Whether the worker should call `prepare_graph_input` one step ahead; asked once at startup."""
         from xllm.python.model_executor.runners.decode_acl_graph import DecodeAclGraphRunner
