@@ -110,7 +110,7 @@ class MiniMaxM3Dispatch:
             if not 0 <= valid <= input_batch.num_tokens:
                 raise ValueError("MiniMax-M3 active token count exceeds the local batch")
         else:
-            valid = 0 if input_batch.is_dummy else input_batch.num_tokens
+            valid = input_batch.query_start_loc[-1]
         active = torch.empty(input_batch.num_tokens, dtype=torch.bool, device=input_batch.input_ids.device)
         active[valid:].zero_()
         active[:valid].fill_(True)
@@ -158,10 +158,13 @@ class MiniMaxM3Dispatch:
                 self._mc2_group = name
             group = self._mc2_group
             mask = layout.pad_dispatch(mask)
-        # An empty source can become active on the next replay of this bucket.
-        return MiniMaxM3MoEBatch(
-            layout, mask, group, is_dummy=not graph and len(metadata.q_cu_seq_lens_host_values) == 1
+        # Speculative prefill gives idle DP ranks a full dummy query without
+        # KV pages. Graph replay can reuse an idle bucket for live requests.
+        is_dummy = not graph and (
+            len(metadata.q_cu_seq_lens_host_values) == 1
+            or (parallel.dp_size > 1 and metadata.raw_dp_execution_token_counts[parallel.dp_rank] == 0)
         )
+        return MiniMaxM3MoEBatch(layout, mask, group, is_dummy=is_dummy)
 
 
 class MiniMaxM3MLP(nn.Module):

@@ -93,6 +93,12 @@ def _register_builtin_models() -> None:
         "minimax_m3_vl",
     )
     _register_model_path(
+        "xllm.python.models.minimax_m3_dspark",
+        "MiniMaxM3DSparkForCausalLM",
+        "DSparkMiniMaxDraftModel",
+        "minimax_m3_dspark",
+    )
+    _register_model_path(
         "xllm.python.models.qwen3_5",
         "Qwen3_5ForCausalLM",
         "Qwen3_5ForCausalLM",

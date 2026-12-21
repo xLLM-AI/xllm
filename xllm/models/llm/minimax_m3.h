@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -29,6 +30,7 @@ limitations under the License.
 namespace xllm {
 
 REGISTER_MODEL_BACKEND(minimax_m3_vl, "llm");
+REGISTER_MODEL_BACKEND(minimax_m3_dspark, /*Backend=*/"llm");
 
 using MiniMaxM3Processor = MultimodalProcessor<MiniMaxM3PromptProcessor,
                                                MiniMaxM3ImageProcessor,
@@ -44,7 +46,6 @@ REGISTER_MODEL_ARGS_LOADER(
         return false;
       }
 
-      SET_ARG(model_type, "minimax_m3_vl");
       LOAD_ARG_OR(image_token_id, "image_token_index", 200025);
       LOAD_ARG_OR(video_token_id, "video_token_index", 200026);
       LOAD_ARG_OR(vision_start_token_id, "vision_start_token_id", 200029);
@@ -80,6 +81,51 @@ REGISTER_MODEL_ARGS_LOADER(
               std::unordered_set<int32_t>{args->eos_token_id()});
 
       LOAD_ARG(hidden_act, "text_config.hidden_act");
+      LOAD_ARG(swiglu_limit, "text_config.swiglu_limit");
+
+      // The target and draft checkpoints both declare minimax_m3_vl.
+      const auto architectures =
+          json.value<std::vector<std::string>>("architectures");
+      if (architectures &&
+          std::ranges::find(*architectures,
+                            /*value=*/"DSparkMiniMaxDraftModel") !=
+              architectures->end()) {
+        SET_ARG(model_type, "minimax_m3_dspark");
+        LOAD_ARG(intermediate_size, "text_config.dspark_ffn_hidden_size");
+        LOAD_ARG(markov_rank, "text_config.dspark_markov_rank");
+        if (args->n_layers() <= 0 || args->intermediate_size() <= 0 ||
+            args->markov_rank() <= 0) {
+          LOG(ERROR) << "MiniMax-M3 DSpark requires a positive layer count, "
+                        "FFN hidden size and Markov rank.";
+          return false;
+        }
+        LOAD_SLIDING_WINDOW();
+        // Use one paged window for all layers. The generic layer type
+        // parser does not accept the checkpoint's sliding_attention label.
+        const auto layer_types =
+            json.value<std::vector<std::string>>("text_config.layer_types");
+        if (args->sliding_window() <= 0 || !layer_types ||
+            static_cast<int64_t>(layer_types->size()) != args->n_layers() ||
+            !std::ranges::all_of(*layer_types, [](const std::string& type) {
+              return type == "sliding_attention";
+            })) {
+          LOG(ERROR) << "MiniMax-M3 DSpark requires sliding attention in "
+                        "every draft layer and a positive sliding window.";
+          return false;
+        }
+        args->attention_args().causal(
+            json.value_or<bool>({"text_config.is_causal",
+                                 "is_causal",
+                                 "text_config.dflash_config.causal",
+                                 "dflash_config.causal",
+                                 "causal"},
+                                /*default_value=*/true));
+        SET_ARG(first_k_dense_replace, static_cast<int32_t>(args->n_layers()));
+        SET_ARG(num_experts, 0);
+        return true;
+      }
+
+      SET_ARG(model_type, "minimax_m3_vl");
       LOAD_ARG(intermediate_size, "text_config.dense_intermediate_size");
       LOAD_ARG(moe_intermediate_size, "text_config.intermediate_size");
       LOAD_ARG(n_routed_experts, "text_config.num_local_experts");
@@ -90,7 +136,6 @@ REGISTER_MODEL_ARGS_LOADER(
       LOAD_ARG(num_experts_per_tok, "text_config.num_experts_per_tok");
       LOAD_ARG(scoring_func, "text_config.scoring_func");
       LOAD_ARG(routed_scaling_factor, "text_config.routed_scaling_factor");
-      LOAD_ARG(swiglu_limit, "text_config.swiglu_limit");
       SET_ARG(norm_topk_prob, true);
 
       const auto moe_layers =

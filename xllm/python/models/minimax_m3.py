@@ -38,7 +38,6 @@ from xllm.python.layers.minimax_m3_moe import (
     MiniMaxM3MoEBatch,
     read_symmetric_w8a8_projection,
 )
-from xllm.python.layers.moe_parallel import TokenParallelLayout
 from xllm.python.layers.rotary_embedding import gather_half_rope_cos_sin
 from xllm.python.model_executor.forward_context import get_forward_context, in_acl_graph, record_layer_event
 from xllm.python.model_loader import (
@@ -50,6 +49,7 @@ from xllm.python.model_loader import (
     load_causal_lm_weights,
     load_gqa_fused_attention,
 )
+from xllm.python.models.aux_hidden_capture import AuxHiddenCapture
 from xllm.python.models.base import MultimodalEmbeddings, PyModelBase
 from xllm.python.models.deepseek_v32 import W8A8DynamicLinear
 
@@ -88,6 +88,7 @@ class MiniMaxM3Config:
     moe_layers: tuple[bool, ...]
     sparse_layers: tuple[bool, ...]
     dtype: torch.dtype
+    layers_to_capture: tuple[int, ...] = ()
 
     @classmethod
     def from_config(cls, config: dict[str, Any]) -> MiniMaxM3Config:
@@ -133,6 +134,9 @@ class MiniMaxM3Config:
         dtype = PyModelBase.resolve_dtype(config)
         if dtype != torch.bfloat16:
             raise ValueError("MiniMax-M3 requires BF16 activations")
+        capture = tuple(config.get("layers_to_capture") or ())
+        if len(set(capture)) != len(capture) or any(i < 0 or i >= n_layers for i in capture):
+            raise ValueError("MiniMax-M3 capture layers must be distinct decoder layer indices")
         return cls(
             hidden_size=int(config["hidden_size"]),
             moe_intermediate_size=int(config["moe_intermediate_size"]),
@@ -154,6 +158,7 @@ class MiniMaxM3Config:
             moe_layers=moe_layers,
             sparse_layers=sparse_layers,
             dtype=dtype,
+            layers_to_capture=capture,
         )
 
 
@@ -228,8 +233,8 @@ def _page_batch(context: ForwardContext) -> _PageBatch:
     return batch
 
 
-class _MiniMaxM3DenseAttention(Attention):
-    """The dense layers share a paged GQA backend with the indexed layers."""
+class _MiniMaxM3PagedAttention(Attention):
+    """Expose every layer to the paged GQA backend, including fully sparse models."""
 
     def prepare_indexed_gqa(self, cache: LayerCache) -> None:
         if cache.key is None or cache.value is None or cache.index is None:
@@ -248,12 +253,17 @@ class MiniMaxM3Attention(nn.Module):
     ) -> None:
         super().__init__()
         self.cfg = cfg
-        self.layer_id = layer_id
         self.sparse_attention = sparse_attention
-        self.num_heads, self.num_kv_heads = gqa_head_split(_NUM_HEADS, _NUM_KV_HEADS, tp_size)
-        self.q_size = self.num_heads * _HEAD_DIM
-        self.kv_size = self.num_kv_heads * _HEAD_DIM
-        self.scale = _HEAD_DIM**-0.5
+        num_heads, num_kv_heads = gqa_head_split(_NUM_HEADS, _NUM_KV_HEADS, tp_size)
+        self.attn = _MiniMaxM3PagedAttention(
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=_HEAD_DIM,
+            sliding_window=0,
+            layer_id=layer_id,
+        )
+        self.q_size = num_heads * _HEAD_DIM
+        self.kv_size = num_kv_heads * _HEAD_DIM
         self.qkv_proj = W8A8DynamicLinear(cfg.hidden_size, self.q_size + 2 * self.kv_size, device)
         self.o_proj = W8A8DynamicLinear(self.q_size, cfg.hidden_size, device)
         # The shared GQA loader reads both projections' optional bias.
@@ -261,15 +271,7 @@ class MiniMaxM3Attention(nn.Module):
         self.o_proj.register_parameter("bias", None)
         self.q_norm = GemmaRMSNorm(_HEAD_DIM, cfg.rms_norm_eps, device=device)
         self.k_norm = GemmaRMSNorm(_HEAD_DIM, cfg.rms_norm_eps, device=device)
-        if sparse_attention is None:
-            self.attn = _MiniMaxM3DenseAttention(
-                num_heads=self.num_heads,
-                num_kv_heads=self.num_kv_heads,
-                head_dim=_HEAD_DIM,
-                sliding_window=0,
-                layer_id=layer_id,
-            )
-        else:
+        if sparse_attention is not None:
             self.indexer_proj = nn.Linear(
                 cfg.hidden_size, self.kv_size + _HEAD_DIM, bias=False, dtype=cfg.dtype, device=device
             )
@@ -287,9 +289,10 @@ class MiniMaxM3Attention(nn.Module):
         return partial_rotary_embedding(value, cos, sin)
 
     def forward(
-        self, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, layout: TokenParallelLayout | None = None
+        self, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, moe_batch: MiniMaxM3MoEBatch | None = None
     ) -> torch.Tensor:
         # Restore real packed rows before QKV. TP padding must never get KV slots.
+        layout = moe_batch.layout if moe_batch is not None else None
         if layout is not None:
             hidden = layout.gather(hidden)
         q, k, v = self.qkv_proj(hidden).split((self.q_size, self.kv_size, self.kv_size), dim=-1)
@@ -298,6 +301,9 @@ class MiniMaxM3Attention(nn.Module):
         v = v.unflatten(-1, (-1, _HEAD_DIM)).contiguous()
         if self.sparse_attention is None:
             output = self.attn(q.flatten(-2), k.flatten(-2), v.flatten(-2))
+        elif moe_batch is not None and moe_batch.is_dummy:
+            # No local KV access. Keep the TP reduction and EP exchange.
+            output = torch.zeros_like(q)
         else:
             output = self._sparse_forward(hidden, q, k, v, cos, sin)
         output = self.o_proj(output.reshape(-1, self.q_size))
@@ -320,7 +326,7 @@ class MiniMaxM3Attention(nn.Module):
         # A DP rank that captures an empty batch can replay it with live requests.
         if q.shape[0] == 0 or (len(metadata.q_cu_seq_lens_host_values) == 1 and not in_acl_graph()):
             return torch.zeros_like(q)
-        cache = context.layer_caches[self.layer_id]
+        cache = context.layer_caches[self.attn.layer_id]
         slots = metadata.slot_mapping
         if cache.key is None or cache.value is None or cache.index is None or slots is None:
             raise RuntimeError("MiniMax-M3 requires bound K/V and Index K pages")
@@ -339,7 +345,7 @@ class MiniMaxM3Attention(nn.Module):
         reshape_paged_cache(slots, index_k, index_k, cache.index, cache.index)
         assert self.sparse_attention is not None
         return self.sparse_attention.function(
-            q, index_q, cache.key, cache.value, cache.index, batch.table, batch.offsets, batch.lengths, self.scale
+            q, index_q, cache.key, cache.value, cache.index, batch.table, batch.offsets, batch.lengths, self.attn.scale
         )
 
     def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
@@ -409,7 +415,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         else:
             hidden, residual = self.input_layernorm(hidden, residual)
         layout = moe_batch.layout if moe_batch is not None else None
-        hidden = self.self_attn(hidden, cos, sin, layout)
+        hidden = self.self_attn(hidden, cos, sin, moe_batch)
         hidden, residual = self.post_attention_layernorm(hidden, residual)
         if self.is_moe:
             assert moe_batch is not None
@@ -448,22 +454,57 @@ class MiniMaxM3Model(nn.Module):
             MiniMaxM3DecoderLayer(cfg, parallel, i, device, sparse_attention) for i in range(len(cfg.sparse_layers))
         )
         self.norm = GemmaRMSNorm(cfg.hidden_size, cfg.rms_norm_eps, device=device)
+        self.aux_hidden_capture = AuxHiddenCapture(cfg.layers_to_capture)
 
     def forward(
         self, input_ids: torch.Tensor, positions: torch.Tensor, input_embedding: torch.Tensor | None = None
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
         moe_batch = self._moe_dispatch.prepare(hidden) if self._moe_dispatch is not None else None
         layout = moe_batch.layout if moe_batch is not None else None
         if layout is not None:
             hidden = layout.shard(hidden)
+        aux = self.aux_hidden_capture.create_buffer(hidden)
         residual = None
         cos, sin = gather_half_rope_cos_sin(self.rotary.cos_sin_cache, positions.to(torch.int64))
         for i, layer in enumerate(self.layers):
             hidden, residual = layer(hidden, residual, cos, sin, moe_batch)
+            if aux is not None:
+                self.aux_hidden_capture.capture_layer(i, hidden, residual, aux)
             record_layer_event(i)
         hidden, _ = self.norm(hidden, residual)
-        return layout.gather(hidden) if layout is not None else hidden
+        if layout is not None:
+            hidden = layout.gather(hidden)
+            # All capture slots share the same TP token layout. Trim padding once.
+            if aux is not None:
+                aux = layout.gather(aux)
+        return self.aux_hidden_capture.finalize(hidden, aux)
+
+
+def _load_target_rotation(path: Path, width: int, device: torch.device) -> torch.Tensor | None:
+    from safetensors import safe_open
+
+    description = path / "quant_model_description.json"
+    metadata = json.loads(description.read_text(encoding="utf-8")) if description.is_file() else {}
+    optional = metadata.get("optional", {})
+    source = optional.get("quarot", {}).get("rotation_map", {}).get("global_rotation")
+    if not source:
+        # A missing map must not silently pair rotated target states with
+        # an unrotated BF16 draft. Check headers only.
+        for candidate in (path / "optional").rglob("*.safetensors"):
+            with safe_open(candidate, framework="pt") as weights:
+                if "global_rotation" in weights.keys():
+                    raise ValueError("MiniMax-M3 quant_model_description.json lacks a global_rotation mapping")
+        return None
+
+    rotation_path = (path / source).resolve()
+    if not rotation_path.is_relative_to(path.resolve()):
+        raise ValueError("MiniMax-M3 rotation file must be inside the model directory")
+    with safe_open(rotation_path, framework="pt") as weights:
+        rotation = weights.get_tensor("global_rotation")
+    if rotation.shape != (width, width):
+        raise ValueError("MiniMax-M3 global_rotation must span the target hidden dimension")
+    return rotation.to(device=device, dtype=torch.float32)
 
 
 class MiniMaxM3ForCausalLM(PyModelBase):
@@ -473,6 +514,8 @@ class MiniMaxM3ForCausalLM(PyModelBase):
         super().__init__()
         self.cfg = MiniMaxM3Config.from_config(config)
         self._parallel = _parallel_context(parallel_config, self.cfg.num_experts)
+        if self.cfg.layers_to_capture:
+            self.hidden_rotation = _load_target_rotation(Path(config["model_path"]), self.cfg.hidden_size, device)
         self.model = MiniMaxM3Model(self.cfg, self._parallel, device)
         self.lm_head = ColumnParallelLinear(
             self.cfg.hidden_size,

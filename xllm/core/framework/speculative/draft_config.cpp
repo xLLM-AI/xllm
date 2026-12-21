@@ -243,6 +243,10 @@ ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
                                       : args.vocab_size());
     if (is_block_diffusion) {
       args.layers_to_capture({});
+      if (is_dspark && args.model_type() == "minimax_m3_dspark") {
+        // The MiniMax loader already resolved the draft type and causality.
+        return;
+      }
       args.attention_args().causal(config.value_or<bool>(
           /*key=*/"causal", /*default_value=*/false));
     }
