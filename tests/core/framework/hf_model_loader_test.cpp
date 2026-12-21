@@ -29,6 +29,7 @@ limitations under the License.
 #include <utility>
 
 #include "core/common/options.h"
+#include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/model/aux_hidden_capture.h"
 #include "core/framework/model/causal_lm.h"
@@ -116,6 +117,7 @@ TEST_F(HFModelLoaderBackendTest, MiniMaxH3ImageResolvesModularComponents) {
   std::filesystem::remove(model_path_ / "config.json");
   std::ofstream(model_path_ / "model_index.json") << R"json({
     "_class_name": "MiniMaxH3ImagePipeline",
+    "_diffusers_version": "0.37.0",
     "transformer": ["native", "MiniMaxH3DiTModel"]
   })json";
   std::ofstream(model_path_ / "modular_model_index.json") << R"json({
@@ -164,6 +166,16 @@ TEST_F(HFModelLoaderBackendTest, MiniMaxH3ImageAliasSelectsImageRequestPolicy) {
   media.add("first", "image", torch::zeros({3, 64, 64}, torch::kUInt8));
   media.add("second", "image", torch::zeros({3, 48, 32}, torch::kUInt8));
   EXPECT_EQ(policy.validator(request), nullptr);
+  auto& execution = ExecutionConfig::get_instance();
+  const ExecutionConfig saved = execution;
+  execution.enable_shm(true).output_shm_size(128);
+  request.generation_params.width = 4096;
+  request.generation_params.height = 4096;
+  EXPECT_NE(policy.validator(request), nullptr);
+  execution.output_shm_size(256);
+  EXPECT_EQ(policy.validator(request), nullptr);
+  execution = saved;
+
   request.generation_params.num_inference_steps = 7;
   EXPECT_NE(policy.validator(request), nullptr);
   request.generation_params = policy.image_defaults;

@@ -243,4 +243,6 @@ class MiniMaxH3ImagePipeline:
             return [], []
         MiniMaxH3ImageAfterDenoiseStep()(pipe, state)
         MiniMaxH3ImageDecodeStep()(pipe, state)
-        return ([state.images] if self._is_driver else []), []
+        # PIL resizing returns a strided CHW view. The shared-memory codec
+        # requires dense contiguous outputs, including for unaligned sizes.
+        return ([state.images.contiguous()] if self._is_driver else []), []

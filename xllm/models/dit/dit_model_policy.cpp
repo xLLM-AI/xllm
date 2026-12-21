@@ -146,6 +146,19 @@ const char* validate_minimax_h3_image_request(const DiTRequestParams& params) {
   if (generation.max_sequence_length != 4096) {
     return "MiniMax-H3-Image uses max_sequence_length=4096";
   }
+  // The driver transfers one FP32 RGB tensor before the API encodes the PNG.
+  const auto& execution = ExecutionConfig::get_instance();
+  if (execution.enable_shm()) {
+    const uint64_t capacity = execution.output_shm_size() << 20;
+    constexpr uint64_t kHeaderBytes = 4096;
+    const uint64_t pixels =
+        static_cast<uint64_t>(generation.width) * generation.height;
+    if (capacity <= kHeaderBytes ||
+        pixels > (capacity - kHeaderBytes) / (3 * sizeof(float))) {
+      return "MiniMax-H3-Image output exceeds output_shm_size, increase it or "
+             "disable SHM";
+    }
+  }
   if (input.tensor_sources.size() != 0 || !input.prompt_2.empty() ||
       !input.negative_prompt.empty() || !input.negative_prompt_2.empty()) {
     return "MiniMax-H3-Image accepts a single positive prompt and optional "
