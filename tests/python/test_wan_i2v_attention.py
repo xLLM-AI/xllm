@@ -122,6 +122,25 @@ def _check_wan_rainfusion(_: int) -> None:
     assert (actual[:, :512] > 0).all()
     assert actual[:, 512:].count_nonzero() == 0
 
+    # Compare the grouped SP round trip against the unsplit kernel, including
+    # the last padded row and distinct values for every destination head.
+    def exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
+        scatter, gather = (2, 1) if scatter_heads else (1, 2)
+        return torch.cat(tensor.chunk(4, dim=scatter), dim=gather)
+
+    def async_exchange(tensor: torch.Tensor, scatter_heads: bool) -> Callable[[], torch.Tensor]:
+        result = exchange(tensor, scatter_heads)
+        return lambda: result
+
+    processor = _WanAttentionProcessor(SequenceParallel(0, 4, _identity, exchange, async_exchange))
+    processor.live_rows = 5 * 29 * 37
+    processor.rainfusion = partial(kernel.function, grid=(5, 29, 37), sparse_type="rf_v3", sparsity=0.8)
+    value = torch.randn(1, 1342, 40, 128, device="npu:0", dtype=torch.bfloat16)
+    query = torch.randn_like(exchange(value, True)) * 6
+    expected = _attention(query, query, exchange(value, True), processor.live_rows, rainfusion=processor.rainfusion)
+    actual = processor._overlap_rainfusion(query, query, value, async_exchange)
+    torch.testing.assert_close(actual, exchange(expected, False), atol=0, rtol=0)
+
 
 def test_wan_rainfusion_sp_padding_and_spatial_order() -> None:
     if find_spec("mindiesd") is None:

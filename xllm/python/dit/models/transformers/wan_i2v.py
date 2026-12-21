@@ -27,6 +27,7 @@ from torch.nn import functional as F
 from scripts.logger import logger
 from xllm.python import _load_kernel_package
 from xllm.python.dit.parallel import (
+    AsyncExchange,
     ParallelLinear,
     ParallelRMSNorm,
     SequenceParallel,
@@ -141,6 +142,29 @@ class _WanAttentionProcessor:
         self.live_rows = 0
         self.rainfusion: WanSparseAttention | None = None
 
+    def _overlap_rainfusion(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        async_exchange: AsyncExchange,
+    ) -> torch.Tensor:
+        # Fold each half into the channel dimension so SP packs the strided
+        # rank slices directly and skips the outgoing head transpose.
+        heads = query.size(2)
+        q0, q1 = query.chunk(2, dim=2)
+        k0, k1 = key.chunk(2, dim=2)
+        v0, v1 = value.unflatten(2, (self._sp.size, heads)).chunk(2, dim=3)
+        first = self._sp.exchange(v0.flatten(3), True).view_as(q0)
+        wait_value = async_exchange(v1.flatten(3), True)
+        left = _attention(q0, k0, first, self.live_rows, rainfusion=self.rainfusion)
+        second = wait_value().view_as(q1)
+        wait_left = async_exchange(left.flatten(2).unsqueeze(2), False)
+        right = _attention(q1, k1, second, self.live_rows, rainfusion=self.rainfusion)
+        left = wait_left()
+        right = self._sp.exchange(right.flatten(2).unsqueeze(2), False)
+        return torch.cat((left, right), dim=3).view_as(value)
+
     def __call__(
         self,
         attn: WanAttention,
@@ -193,7 +217,9 @@ class _WanAttentionProcessor:
         elif rotary_emb is not None:
             query = self._rotary(query, rotary_emb)
             key = self._rotary(key, rotary_emb)
-        if encoder_hidden_states is None:
+        if async_exchange is not None and self.rainfusion is not None and query.size(2) == 10:
+            output = self._overlap_rainfusion(query, key, value, async_exchange)
+        elif encoder_hidden_states is None:
             if async_exchange is None:
                 query = self._sp.exchange(query.contiguous(), True)
                 key = self._sp.exchange(key.contiguous(), True)
