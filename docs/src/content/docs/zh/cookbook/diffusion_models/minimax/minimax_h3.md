@@ -56,8 +56,7 @@ xllm serve \
   否则由主进程本地解码。音频始终由主进程解码。
 - BF16 主干使用 MindIE-SD Laser Attention。视频 VAE 解码默认使用 `--dit_vae_decode_dtype=fp32`。
   示例在 NPU 上使用 `fp16` autocast，要求 `--dit_minimax_h3_vae_decoder_partition=false`。
-  音频解码使用 FP32。旧参数 `--dit_minimax_h3_video_vae_fp16` 已弃用，`true` 对应 `fp16`，
-  `false` 对应 `fp32`。
+  音频解码使用 FP32。
 
 ## 异步视频任务
 

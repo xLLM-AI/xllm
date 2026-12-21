@@ -109,11 +109,6 @@ DEFINE_bool(dit_minimax_h3_vae_decoder_partition,
             "Partition MiniMax-H3 video VAE decoder blocks between TP2 peers "
             "on A3 Ref2VA with TP2, SP8 and VAE16.");
 
-DEFINE_bool(dit_minimax_h3_video_vae_fp16,
-            false,
-            "Deprecated alias for dit_vae_decode_dtype: true selects fp16, "
-            "false selects fp32.");
-
 DEFINE_int64(dit_generation_image_area_max,
              0,
              "Maximum allowed image area (width * height) for image generation "
@@ -165,32 +160,13 @@ namespace xllm {
 namespace {
 
 constexpr char kVaeDecodeDtype[] = "dit_vae_decode_dtype";
-constexpr char kLegacyVideoFp16[] = "dit_minimax_h3_video_vae_fp16";
-
-std::string resolve_legacy_video_dtype(
-    bool fp16,
-    const std::optional<std::string>& dtype) {
-  const char* mapped = fp16 ? "fp16" : "fp32";
-  CHECK(!dtype || *dtype == mapped)
-      << "Conflicting " << kVaeDecodeDtype << "=" << *dtype << " and "
-      << kLegacyVideoFp16 << "=" << std::boolalpha << fp16;
-  LOG(WARNING) << kLegacyVideoFp16 << " is deprecated. Use " << kVaeDecodeDtype
-               << "=" << mapped << " instead.";
-  return mapped;
-}
 
 std::optional<std::string> parse_vae_decode_dtype(const JsonReader& json) {
-  std::optional<std::string> dtype;
   if (const auto* value = json.resolve(kVaeDecodeDtype)) {
     CHECK(value->is_string()) << kVaeDecodeDtype << " must be a JSON string";
-    dtype = value->get<std::string>();
+    return value->get<std::string>();
   }
-  if (const auto* legacy = json.resolve(kLegacyVideoFp16)) {
-    CHECK(legacy->is_boolean())
-        << kLegacyVideoFp16 << " must be a JSON boolean";
-    return resolve_legacy_video_dtype(legacy->get<bool>(), dtype);
-  }
-  return dtype;
+  return std::nullopt;
 }
 
 }  // namespace
@@ -213,14 +189,6 @@ void DiTConfig::from_flags() {
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_video_conditioning_cache_mib);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_online_quantization);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_vae_decode_dtype);
-  const auto legacy = google::GetCommandLineFlagInfoOrDie(kLegacyVideoFp16);
-  if (!legacy.is_default) {
-    const auto dtype = config::is_flag_specified(kVaeDecodeDtype)
-                           ? std::make_optional(dit_vae_decode_dtype())
-                           : std::nullopt;
-    dit_vae_decode_dtype(
-        resolve_legacy_video_dtype(legacy.current_value == "true", dtype));
-  }
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_rainfusion_enabled);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_rainfusion_wide);
   XLLM_CONFIG_ASSIGN_FROM_FLAG(dit_minimax_h3_vae_decoder_partition);
@@ -253,11 +221,10 @@ void DiTConfig::from_json(const JsonReader& json) {
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_video_encoder_offload);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_video_conditioning_cache_mib);
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_online_quantization);
-  // Validate both JSON keys together before applying CLI precedence. Writing
-  // JSON back to gflags would make it look like explicit CLI input.
+  // Apply JSON only when the canonical command-line flag was not specified.
+  // Writing JSON back to gflags would make it look like explicit CLI input.
   const auto dtype = parse_vae_decode_dtype(json);
-  if (dtype && !config::is_flag_specified(kVaeDecodeDtype) &&
-      !config::is_flag_specified(kLegacyVideoFp16)) {
+  if (dtype && !config::is_flag_specified(kVaeDecodeDtype)) {
     dit_vae_decode_dtype(*dtype);
   }
   XLLM_CONFIG_ASSIGN_FROM_JSON(dit_minimax_h3_rainfusion_enabled);

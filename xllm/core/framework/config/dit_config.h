@@ -62,7 +62,6 @@ class DiTConfig final {
          "dit_video_conditioning_cache_mib",
          "dit_online_quantization",
          "dit_vae_decode_dtype",
-         "dit_minimax_h3_video_vae_fp16",
          "dit_minimax_h3_rainfusion_enabled",
          "dit_minimax_h3_rainfusion_wide",
          "dit_minimax_h3_vae_decoder_partition",

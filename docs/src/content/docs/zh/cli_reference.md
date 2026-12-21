@@ -280,7 +280,6 @@ xLLM 使用 gflags 管理服务启动参数。`--model <PATH>` 是唯一必填�
 | `dit_enable_vae_tiling` | `bool` | `false` | 为 Qwen-Image-Edit 和 Edit Plus 启用 VAE 分块。 |
 | `dit_vae_image_size` | `int64` | `1048576` | Qwen-Image-Edit 和 Edit Plus 的 VAE 编码每张参考图时使用的目标像素面积。 |
 | `dit_sparse_attention_enabled` | `bool` | `false` | 为 Wan2.1 I2V 启用 MindIE-SD RainFusion。Wan2.2 要求使用稠密注意力。 |
-| `dit_minimax_h3_video_vae_fp16` | `bool` | `false` | `dit_vae_decode_dtype` 的弃用别名。显式设置 `true` 对应 `fp16`，`false` 对应 `fp32`。命令行指定任一参数均可覆盖 JSON 中的两个参数。同一来源同时指定新旧参数时，精度必须一致。 |
 | `dit_sparse_attention_sparsity` | `double` | `0.5` | 目标稀疏率表示要丢弃的块占总块数的比例，取值范围为 `[0.0, 1.0)`。`0.0` 表示使用稠密注意力。MindIE-SD 的首帧保护可能使实际稀疏率低于目标值。 |
 | `dit_sparse_attention_pool_size` | `int64` | `128` | Wan2.1 RainFusion 要求每个分块包含 `128` 个 token。 |
 | `dit_sparse_attention_sparse_start_step` | `int64` | `0` | 开始使用 sparse attention 的 step 索引；此前的 step 使用 dense attention。 |

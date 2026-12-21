@@ -63,8 +63,7 @@ xllm serve \
 - The BF16 backbone uses MindIE-SD Laser Attention. Video VAE decoding defaults to
   `--dit_vae_decode_dtype=fp32`. The example uses `fp16` autocast on NPU, which
   requires `--dit_minimax_h3_vae_decoder_partition=false`. Audio decoding stays
-  in FP32. The deprecated `--dit_minimax_h3_video_vae_fp16` maps `true` to
-  `fp16` and `false` to `fp32`.
+  in FP32.
 
 ## Asynchronous video jobs
 

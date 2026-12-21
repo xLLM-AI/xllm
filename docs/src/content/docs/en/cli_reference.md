@@ -280,7 +280,6 @@ Current support covers ordinary non-PD text inference with prefix caching enable
 | `dit_enable_vae_tiling` | `bool` | `false` | Enable VAE tiling for Qwen-Image-Edit and Edit Plus. |
 | `dit_vae_image_size` | `int64` | `1048576` | Target pixel area per reference image for the Qwen-Image-Edit and Edit Plus VAE. |
 | `dit_sparse_attention_enabled` | `bool` | `false` | Enable MindIE-SD RainFusion for Wan2.1 I2V. Wan2.2 requires dense attention. |
-| `dit_minimax_h3_video_vae_fp16` | `bool` | `false` | Deprecated alias for `dit_vae_decode_dtype`. Explicit `true` selects `fp16` and `false` selects `fp32`. Either CLI option overrides both JSON keys. If both names appear in the same source, their values must agree. |
 | `dit_sparse_attention_sparsity` | `double` | `0.5` | Target fraction of blocks to drop in `[0.0, 1.0)`. `0.0` selects dense attention. First-frame protection can reduce the actual sparsity in MindIE-SD. |
 | `dit_sparse_attention_pool_size` | `int64` | `128` | Wan2.1 RainFusion requires blocks of `128` tokens. |
 | `dit_sparse_attention_sparse_start_step` | `int64` | `0` | Sparse attention step index to start sparse attention. Steps before this use dense attention. |
