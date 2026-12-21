@@ -80,6 +80,10 @@
           "version>=": "1.8.0"
         },
         {
+          "name": "blake3",
+          "version>=": "1.5.0"
+        },
+        {
           "name": "folly",
           "version>=": "2024.01.01.00",
           "default-features": false

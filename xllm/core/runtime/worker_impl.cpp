@@ -49,6 +49,7 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/common/constants.h"
 #include "core/common/flash_comm1_context.h"
+#include "core/common/prefill_policy.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config_validation.h"
 #include "core/framework/config/load_config.h"
@@ -71,8 +72,10 @@ limitations under the License.
 #if defined(USE_CUDA)
 #include "platform/cuda_profiler.h"
 #endif
+#include "core/common/types.h"
 #include "core/framework/allocator/global_virtual_memory_region.h"
 #include "core/framework/allocator/virtual_memory/physical_page_pool.h"
+#include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/kv_cache/layout/kv_cache_layout_policy.h"
 #include "core/kv_cache/storage/kv_cache.h"
@@ -84,15 +87,10 @@ limitations under the License.
 #include "core/runtime/worker_cache_layout_creator.h"
 #include "core/runtime/worker_memory_resources.h"
 #include "core/runtime/worker_rendezvous.h"
-#include "framework/model/model_params.h"
-#include "runtime/forward_params.h"
-#if defined(USE_NPU)
-#include "layers/npu/loader/rolling_weight_buffer.h"
-#endif
-#include "core/common/types.h"
-#include "core/framework/model/model_type.h"
 #include "core/util/tensor_helper.h"
 #include "core/util/tensor_options.h"
+#include "framework/model/model_params.h"
+#include "runtime/forward_params.h"
 #include "util/threadpool.h"
 #include "util/timer.h"
 #include "util/utils.h"
@@ -286,7 +284,7 @@ void WorkerImpl::configure_shared_kv_allocation(
     const KVCacheShape& kv_cache_shape,
     KVCacheCreateOptions& create_options,
     bool use_huge_page_allocator) {
-  if (KVCacheConfig::get_instance().enable_shared_kv_cache()) {
+  if (kv_cache_shape.shared_slab_count() > 0) {
     CHECK(!use_huge_page_allocator &&
           create_options.tensor_allocator() == nullptr &&
           kv_transfer_ == nullptr)
@@ -308,7 +306,22 @@ void WorkerImpl::configure_shared_kv_allocation(
   }
 }
 
-void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
+std::shared_ptr<const ModelCacheLayout> WorkerImpl::resolve_cache_layout(
+    const KVCacheShape& shape,
+    std::optional<bool> use_npu_nz_layout,
+    CacheNamespace cache_namespace) const {
+  if (cache_namespace != options_.cache_namespace()) {
+    return nullptr;
+  }
+  return try_create_worker_cache_layout(context_.get_model_args(),
+                                        options_,
+                                        parallel_args_,
+                                        shape,
+                                        dtype_,
+                                        use_npu_nz_layout);
+}
+
+void WorkerImpl::allocate_kv_cache_storage(const KVCacheAllocation& allocation,
                                            bool use_huge_page_allocator,
                                            const KVCacheCreateOptions* layout) {
   CHECK(model_ != nullptr) << "Model is not initialized.";
@@ -316,27 +329,14 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
 
   const ModelArgs& args = context_.get_model_args();
   const int64_t num_layers = args.n_layers();
-  cache_layout_.emplace(create_worker_cache_layout(
-      args, options_, parallel_args_, kv_cache_shape, dtype_));
+  const auto& kv_cache_shape = allocation.shape;
+  cache_layout_ = allocation.layout;
   KVCacheCreateOptions create_options(*cache_layout_);
   create_options.device(device_).model_id(options_.model_id());
 
   const bool enable_vmm = KVCacheConfig::get_instance().enable_vmm_kvcache();
-  const int32_t layerwise_split_size = parallel_args_.layerwise_split_size();
-  if (layerwise_split_size > 1) {
-    const int32_t split_rank = parallel_args_.rank() % layerwise_split_size;
-    std::vector<bool> layer_cache_owned;
-    layer_cache_owned.reserve(static_cast<size_t>(num_layers));
-    for (int64_t layer_id = 0; layer_id < num_layers; ++layer_id) {
-      const bool full_layer =
-          std::binary_search(cache_layout_->full_layers().begin(),
-                             cache_layout_->full_layers().end(),
-                             layer_id);
-      layer_cache_owned.emplace_back(
-          !full_layer || layer_id % layerwise_split_size == split_rank);
-    }
-    create_options.layer_cache_owned(std::move(layer_cache_owned));
-  }
+  create_options.layer_cache_owned(
+      cache_layout_->layer_mask_for_rank(parallel_args_.rank()));
   if (create_options.enable_indexer_cache() && !cache_layout_->is_grouped()) {
     CHECK_EQ(kv_cache_shape.has_index_cache_scale_shape(),
              create_options.enable_indexer_cache_quant())
@@ -355,19 +355,12 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
         << "Grouped KV cache layout does not support VirtualMemory cache.";
     CHECK(tensor_allocator == nullptr)
         << "Virtual memory KV cache cannot use another tensor allocator.";
-    std::vector<bool> kv_layer_owned;
-    if (create_options.enable_linear_attention()) {
-      kv_layer_owned.resize(static_cast<size_t>(num_layers), false);
-      for (const int32_t layer_id : cache_layout_->full_layers()) {
-        kv_layer_owned[static_cast<size_t>(layer_id)] = true;
-      }
-    }
     tensor_allocator = create_vmm_kv_tensor_allocator(
         WorkerMemoryResources::get_instance().kv_cache_memory(),
         options_.model_id(),
         num_layers,
         create_options.indexer_cache_enabled_layers(),
-        std::move(kv_layer_owned));
+        cache_layout_->full_layer_mask());
   }
   create_options.enable_vmm_kvcache(enable_vmm)
       .tensor_allocator(std::move(tensor_allocator));
@@ -392,18 +385,18 @@ void WorkerImpl::allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
   }
 }
 
-bool WorkerImpl::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
-  allocate_kv_cache_storage(kv_cache_shape);
+bool WorkerImpl::allocate_kv_cache(const KVCacheAllocation& allocation) {
+  allocate_kv_cache_storage(allocation);
 
   status_ = Status::READY;
   return true;
 }
 
-void WorkerImpl::allocate_kv_cache(const KVCacheShape& shape,
+void WorkerImpl::allocate_kv_cache(const KVCacheAllocation& allocation,
                                    const KVCacheCreateOptions& layout,
                                    std::shared_ptr<KVTransfer> transfer) {
   kv_transfer_ = std::move(transfer);
-  allocate_kv_cache_storage(shape, kv_transfer_ != nullptr, &layout);
+  allocate_kv_cache_storage(allocation, kv_transfer_ != nullptr, &layout);
   status_ = Status::READY;
 }
 
@@ -413,7 +406,7 @@ void WorkerImpl::register_kv_transfer(const KVCacheShape& kv_cache_shape) {
 }
 
 bool WorkerImpl::allocate_kv_cache_with_transfer(
-    const KVCacheShape& kv_cache_shape) {
+    const KVCacheAllocation& allocation) {
   CHECK(model_ != nullptr) << "Model is not initialized.";
   CHECK(kv_caches_.empty()) << "KV caches are already initialized.";
 
@@ -440,8 +433,8 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
 #else
   constexpr bool use_huge_page_allocator = true;
 #endif
-  allocate_kv_cache_storage(kv_cache_shape, use_huge_page_allocator);
-  register_kv_transfer(kv_cache_shape);
+  allocate_kv_cache_storage(allocation, use_huge_page_allocator);
+  register_kv_transfer(allocation.shape);
 
   status_ = Status::READY;
   return true;
@@ -450,15 +443,15 @@ bool WorkerImpl::allocate_kv_cache_with_transfer(
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
 bool WorkerImpl::allocate_kv_cache_with_transfer(
     std::shared_ptr<KVTransfer> kv_transfer,
-    const KVCacheShape& kv_cache_shape) {
+    const KVCacheAllocation& allocation) {
   CHECK(model_ != nullptr) << "Model is not initialized.";
   CHECK(kv_caches_.empty()) << "KV caches are already initialized.";
 
   kv_transfer_ = kv_transfer;
 
-  allocate_kv_cache_storage(kv_cache_shape, /*use_huge_page_allocator=*/true);
+  allocate_kv_cache_storage(allocation, /*use_huge_page_allocator=*/true);
 
-  register_kv_transfer(kv_cache_shape);
+  register_kv_transfer(allocation.shape);
 
   status_ = Status::READY;
   return true;
@@ -1358,6 +1351,8 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
       is_draft,
       options_.speculative_algorithm());
   context.set_model_impl(options_.model_impl());
+  context.set_enable_return_mm_full_embeddings(
+      options_.enable_return_mm_full_embeddings());
   context.set_enable_dsa_multi_stream(options_.enable_dsa_multi_stream());
   context.set_enable_attn_dp_weight_sharding(
       options_.enable_attn_dp_weight_sharding());
@@ -1478,6 +1473,11 @@ void WorkerImpl::set_hidden_states_for_drafter(
       !options_.is_draft_engine() &&
       (!meta.batch_forward_type.is_decode() || meta.q_max_seq_len > 1);
   const bool has_aux = model_output.aux_hidden_states.defined();
+  if (is_target_prefill_or_verify &&
+      SpeculativeConfig::requires_aux_hidden_capture(
+          options_.speculative_algorithm())) {
+    CHECK(has_aux) << "Speculative decoding requires target aux hidden states";
+  }
   const auto& target_hidden_states =
       has_aux ? model_output.aux_hidden_states : model_output.hidden_states;
   torch::Tensor sample_hidden_states;
@@ -1587,25 +1587,24 @@ void WorkerImpl::lazy_load_model(std::unique_ptr<ModelLoader> loader) {
 }
 
 folly::SemiFuture<bool> WorkerImpl::allocate_kv_cache_async(
-    const KVCacheShape& kv_cache_shape) {
+    const KVCacheAllocation& allocation) {
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule(
-      [this, kv_cache_shape, promise = std::move(promise)]() mutable {
-        const bool success = this->allocate_kv_cache(kv_cache_shape);
+      [this, allocation, promise = std::move(promise)]() mutable {
+        const bool success = this->allocate_kv_cache(allocation);
         promise.setValue(success);
       });
   return future;
 }
 
 folly::SemiFuture<bool> WorkerImpl::allocate_kv_cache_with_transfer_async(
-    const KVCacheShape& kv_cache_shape) {
+    const KVCacheAllocation& allocation) {
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule(
-      [this, kv_cache_shape, promise = std::move(promise)]() mutable {
-        const bool success =
-            this->allocate_kv_cache_with_transfer(kv_cache_shape);
+      [this, allocation, promise = std::move(promise)]() mutable {
+        const bool success = this->allocate_kv_cache_with_transfer(allocation);
         promise.setValue(success);
       });
   return future;
@@ -1705,6 +1704,11 @@ std::shared_ptr<HierarchyKVTransfer> WorkerImpl::create_hierarchy_kv_transfer(
   const uint32_t kv_replica_rank =
       options_.cp_size() == 1 ? dp_local_rank / kv_split_size
                               : dp_local_rank % (dp_local_size / kv_split_size);
+  const PrefillPolicy prefill_policy(
+      options_.max_tokens_per_batch(),
+      options_.max_tokens_per_chunk_for_prefill(),
+      options_.enable_chunked_prefill(),
+      options_.enable_dp_fair_token_budget());
   HierarchyKVTransfer::Options transfer_options;
   transfer_options.world_group = parallel_args.process_group_;
   transfer_options.workers_per_dp(dp_local_size)
@@ -1712,6 +1716,10 @@ std::shared_ptr<HierarchyKVTransfer> WorkerImpl::create_hierarchy_kv_transfer(
       .tp_size(tp_size)
       .kv_split_size(kv_split_size)
       .kv_split_rank(parallel_args.kv_split_rank())
+      .kv_split_within_tp(options_.cp_size() == 1 || mlu_overlap)
+      .block_size(options_.block_size())
+      .linear_stride(prefill_policy.chunk_tokens())
+      .prefetch_timeout(options_.prefetch_timeout())
       .dp_local_rank(dp_local_rank)
       .kv_replica_rank(kv_replica_rank)
       .host_blocks_factor(options_.host_blocks_factor())

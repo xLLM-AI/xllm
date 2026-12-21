@@ -37,7 +37,8 @@ namespace xllm {
 
 class ModelLoader;
 
-class VmmKVLayout;
+class KVCachePlan;
+class KVCapacityPlanner;
 class KVTransferCoordinatorBase;
 
 class VLMEngine : public Engine {
@@ -78,13 +79,13 @@ class VLMEngine : public Engine {
   friend class SpeculativeEngineBase;
   bool init_model(MasterStatus master_status,
                   const ModelInitCallback& prepare_model = {});
-  KVCacheCapacity estimate_kv_cache_capacity(
-      bool initialize_virtual_memory = true);
+  KVCachePlan plan_kv_cache(const KVCapacityPlanner* draft_planner = nullptr);
   bool allocate_kv_cache(
-      const KVCacheCapacity& kv_cache_cap,
-      std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator,
-      const VmmKVLayout* shared_vmm_layout = nullptr);
+      const KVCachePlan& plan,
+      std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator);
   void setup_workers(const runtime::Options& options);
+  void attach_embedding_output_metadata(const std::vector<Sequence*>& sequences,
+                                        RawForwardOutput& output) const;
   void process_group_test();
   bool profile_workers(bool is_start);
 

@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "api_service.h"
 
+#include <brpc/callback.h>
 #include <brpc/closure_guard.h>
 #include <brpc/controller.h>
 #include <butil/iobuf.h>
@@ -493,6 +494,15 @@ void chat_completions_http_impl(ChatServiceImpl& service,
     }
   }
   call->set_system_fingerprint(system_fingerprint);
+  if constexpr (!std::is_same_v<ChatCall, MMChatCall>) {
+    if (req_pb->tools_size() > 0 && master.model_args() &&
+        master.model_args()->model_type() == "glm_loop") {
+      service.process_http(std::move(call),
+                           std::move(master),
+                           ctrl->request_attachment().to_string());
+      return;
+    }
+  }
   service.process_http(std::move(call), std::move(master));
 }
 
@@ -807,45 +817,6 @@ void APIService::ImageGenerationHttp(
       image_generation_service_impl_, done_guard, ctrl, request, response);
 }
 
-void APIService::AudioGeneration(::google::protobuf::RpcController* controller,
-                                 const proto::AudioGenerationRequest* request,
-                                 proto::AudioGenerationResponse* response,
-                                 ::google::protobuf::Closure* done) {
-  process_typed_brpc_request<AudioGenerationCall, AudioGenerationServiceImpl>(
-      audio_generation_service_impl_,
-      controller,
-      request,
-      response,
-      done,
-      "AudioGeneration");
-}
-
-void APIService::AudioGenerationHttp(
-    ::google::protobuf::RpcController* controller,
-    const proto::HttpRequest* request,
-    proto::HttpResponse* response,
-    ::google::protobuf::Closure* done) {
-  xllm::ClosureGuard done_guard(
-      done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
-      [controller](void* /*unused*/) {
-        request_out_metric(static_cast<void*>(controller));
-      });
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
-
-  auto* ctrl = static_cast<brpc::Controller*>(controller);
-  api_service::ensure_http_x_request_id(ctrl);
-  if (!audio_generation_service_impl_) {
-    ctrl->SetFailed("AudioGeneration service is not available on this server");
-    return;
-  }
-  media_generation_http_impl<AudioGenerationCall>(
-      audio_generation_service_impl_, done_guard, ctrl, request, response);
-}
-
 void APIService::AudioTranscription(
     ::google::protobuf::RpcController* controller,
     const proto::SpeechToTextRequest* request,
@@ -897,6 +868,12 @@ void APIService::AudioTranslationHttp(
       "AudioTranslation");
 }
 
+void APIService::prepare_for_shutdown() {
+  if (video_generation_service_impl_) {
+    video_generation_service_impl_->prepare_for_shutdown();
+  }
+}
+
 void APIService::VideoGeneration(::google::protobuf::RpcController* controller,
                                  const proto::VideoGenerationRequest* request,
                                  proto::VideoGenerationResponse* response,
@@ -908,6 +885,37 @@ void APIService::VideoGeneration(::google::protobuf::RpcController* controller,
       response,
       done,
       "VideoGeneration");
+}
+
+void APIService::AsyncVideoGenerationHttp(
+    ::google::protobuf::RpcController* controller,
+    const proto::HttpRequest*,
+    proto::HttpResponse*,
+    ::google::protobuf::Closure* done) {
+  auto* ctrl = static_cast<brpc::Controller*>(controller);
+  api_service::ensure_http_x_request_id(ctrl);
+  request_in_metric(nullptr);
+  // POST parsing can finish after this handler returns.
+  brpc::ClosureGuard guard(brpc::NewCallback(
+      +[](brpc::Controller* ctrl, google::protobuf::Closure* done) {
+        const int status = ctrl->http_response().status_code();
+        if (!ctrl->Failed() && status >= 400) {
+          COUNTER_INC(server_request_total_fail);
+          if (status == 429) {
+            COUNTER_INC(server_request_total_limit);
+          }
+        } else {
+          request_out_metric(ctrl);
+        }
+        done->Run();
+      },
+      ctrl,
+      done));
+  if (!video_generation_service_impl_) {
+    ctrl->http_response().set_status_code(404);
+    return;
+  }
+  video_generation_service_impl_->process_jobs(ctrl, guard.release());
 }
 
 void APIService::VideoGenerationHttp(

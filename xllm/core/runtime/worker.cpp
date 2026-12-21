@@ -118,8 +118,8 @@ bool Worker::init_model(const std::string& model_weights_path,
   return impl_->init_model(model_weights_path, random_seed, master_status);
 }
 
-bool Worker::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
-  return impl_->allocate_kv_cache(kv_cache_shape);
+bool Worker::allocate_kv_cache(const KVCacheAllocation& allocation) {
+  return impl_->allocate_kv_cache(allocation);
 }
 
 void Worker::get_store_key_layout(proto::StoreKeyLayout* layout) {
@@ -187,13 +187,13 @@ folly::SemiFuture<bool> Worker::init_model_async(
 }
 
 folly::SemiFuture<bool> Worker::allocate_kv_cache_async(
-    const KVCacheShape& kv_cache_shape) {
-  return impl_->allocate_kv_cache_async(kv_cache_shape);
+    const KVCacheAllocation& allocation) {
+  return impl_->allocate_kv_cache_async(allocation);
 }
 
 folly::SemiFuture<bool> Worker::allocate_kv_cache_with_transfer_async(
-    const KVCacheShape& kv_cache_shape) {
-  return impl_->allocate_kv_cache_with_transfer_async(kv_cache_shape);
+    const KVCacheAllocation& allocation) {
+  return impl_->allocate_kv_cache_with_transfer_async(allocation);
 }
 
 folly::SemiFuture<bool> Worker::pull_kv_blocks_async(

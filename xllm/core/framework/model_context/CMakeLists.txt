@@ -10,6 +10,7 @@ cc_library(
     model_context.cpp
     dit_model_context.cpp
   DEPS
+    :cache_table_layout
     :config
     :platform
     :quantization

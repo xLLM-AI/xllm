@@ -19,7 +19,7 @@ limitations under the License.
 #include <torch/types.h>
 
 #include "common/types.h"
-#include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/transfer/prefetch_result.h"
 #include "forward_params.h"
 #include "framework/model/causal_lm.h"
@@ -90,11 +90,11 @@ class WorkerClient {
 
   // allocate kv cache. async call
   virtual folly::SemiFuture<bool> allocate_kv_cache_async(
-      const KVCacheShape& kv_cache_shape);
+      const KVCacheAllocation& allocation);
 
   // allocate kv cache with kv cache transfer. async call
   virtual folly::SemiFuture<bool> allocate_kv_cache_with_transfer_async(
-      const KVCacheShape& kv_cache_shape);
+      const KVCacheAllocation& allocation);
 
   virtual folly::SemiFuture<uint32_t> transfer_kv_blocks(
       const std::vector<BlockTransferInfo>& block_transfer_info);

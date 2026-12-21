@@ -30,7 +30,6 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "core/common/message.h"
-#include "core/common/scheduler_task_queue.h"
 #include "core/disaggregation/pd_service_impl.h"
 #include "core/distributed_runtime/engine_dispatch.h"
 #include "core/distributed_runtime/kv_transfer_coordinator.h"
@@ -39,7 +38,6 @@ limitations under the License.
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/kv_cache_store_config.h"
 #include "core/framework/config/load_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/parallel_config_validation.h"
 #include "core/framework/config/scheduler_config.h"
@@ -150,8 +148,7 @@ VLMMaster::VLMMaster(const Options& options)
 #endif
   options_.validate(model_type);
   options_.enable_mla(should_enable_mla(model_type, options_.backend()));
-  const bool is_python_model = ModelConfig::is_python_model_impl(
-      ModelConfig::get_instance().model_impl());
+  const bool is_python_model = options_.uses_python_model();
   CHECK(!options_.enable_disagg_pd() ||
         options_.kv_cache_transfer_mode() == "PUSH" ||
         (is_python_model && options_.kv_cache_transfer_mode() == "PULL"))
@@ -802,23 +799,8 @@ bool VLMMaster::sleep() {
     LOG(ERROR) << "Sleep is not supported for speculative engines.";
     return false;
   }
-  if (ModelConfig::is_python_model_impl(
-          ModelConfig::get_instance().model_impl()) &&
-      LoadConfig::get_instance().enable_vmm_weights() &&
-      KVCacheConfig::get_instance().enable_vmm_kvcache()) {
-    auto* cache = vlm_engine_->kv_cache_manager();
-    std::promise<bool> completion;
-    auto cleared = completion.get_future();
-    cache->scheduler_tasks()->post(
-        [cache, completion = std::move(completion)]() mutable {
-          completion.set_value(cache->evict_device_prefix_cache());
-        });
-    if (!cleared.get()) {
-      LOG(ERROR) << "Cannot suspend KV pages with live prefix-cache aliases.";
-      return false;
-    }
-  }
-  return model_residency_coordinator_->sleep(master_status_);
+  return model_residency_coordinator_->sleep(master_status_,
+                                             *vlm_engine_->kv_cache_manager());
 }
 
 bool VLMMaster::requires_wakeup() const {

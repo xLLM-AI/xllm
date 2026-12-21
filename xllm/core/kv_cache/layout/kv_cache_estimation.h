@@ -48,10 +48,12 @@ struct KVCacheEstimateContext {
   std::optional<int64_t> virtual_memory_cache_size;
   // Future device allocations absent from the worker memory snapshot.
   int64_t reserved_memory_bytes = 0;
+  int64_t shared_kpool_tail_len = 0;
 };
 
 struct KVCacheEstimateOptions {
   KPoolCacheLayout kpool_layout = default_kpool_layout();
+  int64_t shared_kpool_tail_len = 0;
   torch::ScalarType dtype = torch::kBFloat16;
   std::string kv_cache_dtype = "auto";
   std::string indexer_cache_dtype = "auto";
@@ -75,7 +77,9 @@ struct KVCacheEstimateOptions {
   int64_t linear_state_cache_block_limit = 0;
   std::optional<int64_t> linear_ssm_checkpoint_stride_;
   bool enable_prefix_cache = false;
+  bool use_npu_nz_layout = false;
   bool enable_shared_kv_cache = false;
+  CacheNamespace cache_namespace = CacheNamespace::MAIN;
   int32_t layerwise_split_size = 1;
   bool enable_chunked_prefill = true;
   bool enable_schedule_overlap = true;
@@ -122,15 +126,14 @@ struct DeepSeekV4KVCacheEstimateCost {
   int64_t manager_blocks_per_unit = 1;
 };
 
+int64_t standard_block_bytes(const KVCacheCapacity& capacity);
+
 // Common block count across a layerwise split group. Each rank pays for the
 // layers it owns plus one shared scratch layer of the same per-block cost, so
 // the group settles on the smallest count any rank can afford.
-int64_t estimate_layerwise_split_block_count(
-    const ModelCacheLayout& layout,
-    int32_t layerwise_split_size,
-    const KVCacheCapacity& kv_cache_cap,
-    int64_t available_bytes,
-    int64_t additional_block_bytes);
+int64_t estimate_layerwise_split_block_count(const ModelCacheLayout& layout,
+                                             int64_t available_bytes,
+                                             int64_t additional_block_bytes);
 
 KVCacheCapacity estimate_kv_cache_capacity(
     const ModelArgs& model_args,

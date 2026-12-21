@@ -22,6 +22,28 @@ endif()
 set(BUILD_UNIT_TESTS OFF)
 add_subdirectory(Mooncake)
 
+# Go starts its runtime in the shared library constructor, before an NPU
+# process can reserve the driver's address range. Keep the lazy loader
+# private even where Mooncake normally exports its Go dependency.
+if(USE_NPU AND TARGET build_etcd_wrapper)
+  foreach(target transfer_metadata_plugin mooncake_store metastore_etcd)
+    if(NOT TARGET ${target})
+      continue()
+    endif()
+    get_target_property(libraries ${target} LINK_LIBRARIES)
+    if(NOT libraries MATCHES "/libetcd_wrapper[.]so(;|$)")
+      continue()
+    endif()
+    foreach(property LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
+      get_target_property(links ${target} ${property})
+      # OBJECT libraries propagate private dependencies via $<LINK_ONLY:...>.
+      list(FILTER links EXCLUDE REGEX "/libetcd_wrapper[.]so>?$")
+      set_property(TARGET ${target} PROPERTY ${property} "${links}")
+    endforeach()
+    target_link_libraries(${target} PRIVATE xllm_mooncake_etcd_loader)
+  endforeach()
+endif()
+
 target_include_directories(mooncake_store PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/Mooncake/mooncake-transfer-engine/include
 )

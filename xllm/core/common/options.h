@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "common/macros.h"
 #include "common/types.h"
+#include "core/common/constants.h"
 #include "core/framework/eplb/eplb_options.h"
 
 namespace xllm {
@@ -68,6 +69,8 @@ class Options {
   // implementation.
   PROPERTY(std::string, model_impl);
 
+  bool uses_python_model() const;
+
   // Select a named extension family for this instance.
   PROPERTY(std::string, extension_impl);
 
@@ -99,6 +102,10 @@ class Options {
 
   // maximum encoder cache size in MB (0 disables encoder cache)
   PROPERTY(int64_t, max_encoder_cache_size) = 0;
+
+  PROPERTY(bool, enable_return_mm_full_embeddings) = false;
+
+  PROPERTY(bool, enable_return_embedding_modality_tags) = false;
 
   // maximum processor cache item count (default 256; 0 disables)
   PROPERTY(int64_t, max_processor_cache_items) = 256;
@@ -240,6 +247,8 @@ class Options {
   PROPERTY(std::string, store_protocol) = "tcp";
 
   PROPERTY(std::string, store_rdma_devices) = "";
+
+  PROPERTY(uint32_t, max_inflight_lookups) = kDefaultMaxInflightLookups;
 
   PROPERTY(std::string, store_master_server_address) = "";
 

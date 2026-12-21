@@ -32,6 +32,10 @@ class DiTBatch final {
   void reserve(size_t request_count) { request_vec_.reserve(request_count); }
   size_t size() const { return request_vec_.size(); }
   bool empty() const { return request_vec_.empty(); }
+  std::shared_ptr<DiTRequestControl> control() const {
+    return request_vec_.size() == 1 ? request_vec_.front()->state().control
+                                    : nullptr;
+  }
 
   // prepare forward input
   DiTForwardInput prepare_forward_input();

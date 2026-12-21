@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from diffusers.models.transformers.transformer_wan import WanAttention
+from diffusers.models.transformers.transformer_wan import WanAttention, WanAttnProcessor
 from torch.nn import functional as F
 
 from xllm.python.dit.models.transformers.wan_i2v import _attention, _WanAttentionProcessor
@@ -136,6 +136,21 @@ def _identity(tensor: torch.Tensor) -> torch.Tensor:
 
 def _exchange(tensor: torch.Tensor, scatter_heads: bool) -> torch.Tensor:
     return tensor
+
+
+@torch.no_grad()
+def test_wan22_text_only_cross_attention() -> None:
+    torch.manual_seed(42)
+    attention = WanAttention(
+        dim=256, heads=2, dim_head=128, is_cross_attention=True, processor=WanAttnProcessor()
+    ).eval()
+    states = torch.randn(1, 17, 256)
+    text = torch.randn(1, 512, 256)
+    expected = attention(states, text)
+    attention = attention.to(device="npu:0", dtype=torch.bfloat16)
+    attention.set_processor(_WanAttentionProcessor(SequenceParallel(0, 1, _identity, _exchange)))
+    actual = attention(states.to(attention.to_q.weight), text.to(attention.to_q.weight))
+    torch.testing.assert_close(actual.float().cpu(), expected, atol=0.004, rtol=0.02)
 
 
 @pytest.mark.parametrize(

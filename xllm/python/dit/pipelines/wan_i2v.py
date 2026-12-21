@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 from diffusers import UniPCMultistepScheduler, WanImageToVideoPipeline
@@ -27,7 +27,7 @@ from transformers import (
 )
 
 from xllm.python.dit import ComponentLoad
-from xllm.python.dit.models.transformers.wan_i2v import WanRainFusionConfig, load_transformer
+from xllm.python.dit.models.transformers.wan_i2v import WanI2VTransformer, WanRainFusionConfig, load_transformer
 from xllm.python.dit.models.vaes.wan_vae import WanVAEParallel, load_vae
 from xllm.python.dit.parallel import (
     AsyncExchange,
@@ -37,6 +37,15 @@ from xllm.python.dit.parallel import (
     load_component_weights,
     w8a8_tensor_names,
 )
+
+if TYPE_CHECKING:
+    from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime
+
+
+class _DenoisingStage(NamedTuple):
+    transformer: WanI2VTransformer
+    steps: slice
+    guidance_scale: float
 
 
 class WanI2VPipeline:
@@ -57,6 +66,7 @@ class WanI2VPipeline:
         vae_gather: Callable[[torch.Tensor], torch.Tensor],
         *,
         sp_exchange_async: AsyncExchange | None = None,
+        dual_transformer: bool = False,
         laser_attention_enabled: bool = False,
         rainfusion: Mapping[str, Any] | None = None,
         w8a8_enabled: bool = False,
@@ -74,35 +84,41 @@ class WanI2VPipeline:
         # Only the contiguous VAE group containing the driver produces a video.
         self._participates_in_decode = sp_rank * tp_size + tp_rank < vae_size
         self._vae_parallel = WanVAEParallel(vae_rank, vae_size, vae_gather) if vae_size > 1 else None
+        self._dual_transformer = dual_transformer
         self._laser_attention_enabled = laser_attention_enabled
         self._rainfusion = WanRainFusionConfig.from_options(**rainfusion) if rainfusion is not None else None
         self._components: dict[str, Any] = {}
         self._cache_reduce_mean: Callable[[torch.Tensor], torch.Tensor] | None = None
-        self._cache_runtimes: dict[str, Any] = {}
+        self._cache_runtimes: dict[str, CacheDiTRuntime] = {}
         self._cache_stacks: dict[str, torch.nn.Module] = {}
 
     def set_cache_reduce_mean(self, callback: Callable[[torch.Tensor], torch.Tensor]) -> None:
         self._cache_reduce_mean = callback
 
     def checkpoint_components(self) -> tuple[ComponentLoad, ...]:
+        variant_components = (
+            (ComponentLoad("transformer_2"),)
+            if self._dual_transformer
+            else (ComponentLoad("image_encoder"), ComponentLoad("image_processor", load_weights=False))
+        )
         return (
             ComponentLoad("transformer"),
             ComponentLoad("text_encoder"),
             ComponentLoad("tokenizer", load_weights=False),
-            ComponentLoad("image_encoder"),
-            ComponentLoad("image_processor", load_weights=False),
+            *variant_components,
             ComponentLoad("vae"),
             ComponentLoad("scheduler", load_weights=False),
         )
 
     def load_component(self, name: str, path: str, shards: Sequence[StateDictShard]) -> None:
-        if name == "transformer":
+        if name in ("transformer", "transformer_2"):
             component = load_transformer(
                 path,
                 shards,
                 self._device,
                 self._tp,
                 self._sp,
+                use_clip=not self._dual_transformer,
                 laser_attention_enabled=self._laser_attention_enabled,
                 rainfusion=self._rainfusion,
                 w8a8_enabled=self._w8a8_enabled,
@@ -133,14 +149,32 @@ class WanI2VPipeline:
         elif name == "scheduler":
             config = UniPCMultistepScheduler.load_config(path)
             if config.get("_class_name") != "UniPCMultistepScheduler" or not config.get("use_flow_sigmas"):
-                raise ValueError("Wan2.1 I2V requires a UniPC flow-matching scheduler")
+                raise ValueError("Wan I2V requires a UniPC flow-matching scheduler")
             component = UniPCMultistepScheduler.from_config(config)
         else:
-            raise ValueError(f"Unknown Wan2.1 I2V component: {name}")
+            raise ValueError(f"Unknown Wan I2V component: {name}")
         self._components[name] = component
         if name == "scheduler":
             self._pipeline = WanImageToVideoPipeline(**self._components)
             self._pipeline.set_progress_bar_config(disable=True)
+
+    def _denoising_stages(
+        self, scheduler: UniPCMultistepScheduler, generation: Mapping[str, Any]
+    ) -> tuple[_DenoisingStage, ...]:
+        scale = generation["guidance_scale"]
+        steps = len(scheduler.timesteps)
+        if not self._dual_transformer:
+            return (_DenoisingStage(self._pipeline.transformer, slice(0, steps), scale),)
+
+        # UniPC timesteps descend after the flow shift. Split once, keeping the
+        # boundary in the high-noise stage and the solver history across both.
+        boundary = generation["boundary_ratio"] * scheduler.config.num_train_timesteps
+        split = int((scheduler.timesteps >= boundary).sum())
+        low_scale = generation["guidance_scale_2"]
+        return (
+            _DenoisingStage(self._pipeline.transformer, slice(0, split), scale),
+            _DenoisingStage(self._pipeline.transformer_2, slice(split, steps), scale if low_scale < 0 else low_scale),
+        )
 
     @torch.no_grad()
     def forward(self, batch: Mapping[str, Any]) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
@@ -150,9 +184,10 @@ class WanI2VPipeline:
         # byte pixels, while the VAE processor expects floating point [0, 1].
         image = batch["media_sources"][0][2].cpu()
         pipeline = self._pipeline
-        guidance_scale = generation["guidance_scale"]
-        do_cfg = guidance_scale > 1
-        image_embed = pipeline.encode_image(image, device=self._device).to(pipeline.transformer.dtype)
+        do_cfg = generation["guidance_scale"] > 1
+        image_embed = None
+        if not self._dual_transformer:
+            image_embed = pipeline.encode_image(image, device=self._device).to(pipeline.transformer.dtype)
         prompt_embed = tensors.get("prompt_embed")
         negative_embed = tensors.get("negative_prompt_embed")
         prompt_embed, negative_embed = pipeline.encode_prompt(
@@ -173,6 +208,7 @@ class WanI2VPipeline:
             self._components["scheduler"].config, flow_shift=generation["flow_shift"]
         )
         scheduler.set_timesteps(generation["num_inference_steps"], device=self._device)
+        stages = self._denoising_stages(scheduler, generation)
         frames = generation["num_frames"] // pipeline.vae_scale_factor_temporal
         frames = frames * pipeline.vae_scale_factor_temporal + 1
         height, width = generation["height"], generation["width"]
@@ -193,25 +229,27 @@ class WanI2VPipeline:
         rotary_emb = pipeline.transformer.prepare_rotary(latents)
         transformer_dtype = pipeline.transformer.dtype
         condition = condition.to(transformer_dtype)
-        self._begin_cache_request(generation, len(scheduler.timesteps), do_cfg)
-        for step_idx, timestep in enumerate(scheduler.timesteps):
-            model_input = torch.cat((latents.to(transformer_dtype), condition), dim=1)
-            noise = pipeline.transformer(
-                hidden_states=model_input,
-                timestep=timestep.expand(1),
-                step_idx=step_idx,
-                encoder_hidden_states=prompt_embed,
-                encoder_hidden_states_image=image_embed,
-                return_dict=False,
-                rotary_emb=rotary_emb,
-                negative_encoder_hidden_states=negative_embed if do_cfg else None,
-                guidance_scale=guidance_scale,
-            )[0]
-            latents = scheduler.step(noise, timestep, latents, return_dict=False)[0]
-
-        if generation["enable_cache_dit"]:
-            for branch in pipeline.transformer.cache_stacks:
-                self._cache_runtimes[branch].end_request()
+        for stage in stages:
+            timesteps = scheduler.timesteps[stage.steps]
+            if len(timesteps) == 0:
+                continue
+            runtimes = self._begin_cache_request(generation, stage, do_cfg)
+            for step_idx, timestep in enumerate(timesteps, start=stage.steps.start):
+                model_input = torch.cat((latents.to(transformer_dtype), condition), dim=1)
+                noise = stage.transformer(
+                    hidden_states=model_input,
+                    timestep=timestep.expand(1),
+                    step_idx=step_idx,
+                    encoder_hidden_states=prompt_embed,
+                    encoder_hidden_states_image=image_embed,
+                    return_dict=False,
+                    rotary_emb=rotary_emb,
+                    negative_encoder_hidden_states=negative_embed if do_cfg else None,
+                    guidance_scale=stage.guidance_scale,
+                )[0]
+                latents = scheduler.step(noise, timestep, latents, return_dict=False)[0]
+            for runtime in runtimes:
+                runtime.end_request()
 
         if not self._participates_in_decode:
             return [], []
@@ -224,32 +262,43 @@ class WanI2VPipeline:
         # The native video encoder consumes B,F,C,H,W RGB8 tensors.
         return [video.permute(0, 2, 1, 3, 4).contiguous()], []
 
-    def _begin_cache_request(self, generation: Mapping[str, Any], steps: int, do_cfg: bool) -> None:
-        transformer = self._pipeline.transformer
+    def _begin_cache_request(
+        self, generation: Mapping[str, Any], stage: _DenoisingStage, do_cfg: bool
+    ) -> list["CacheDiTRuntime"]:
+        transformer = stage.transformer
         transformer.cache_stacks = {}
         if not generation["enable_cache_dit"]:
             for runtime in self._cache_runtimes.values():
                 runtime.disable()
-            return
+            self._cache_runtimes.clear()
+            self._cache_stacks.clear()
+            return []
 
         from xllm.python.dit.cache_dit.adapters.wan_i2v import WanI2VCacheStack
         from xllm.python.dit.cache_dit.runtime import CacheDiTRuntime
 
         if self._cache_reduce_mean is None:
             raise RuntimeError("Cache-DiT requires the xLLM TPxSP statistics callback")
-        # Separate stacks share weights, but each CFG branch owns its residuals
-        # and TaylorSeer derivatives and advances once per scheduler timestep.
+        parameters = generation["cache_dit_params"]
+        if mask := parameters.get("static_step_mask"):
+            # An expert cannot reuse residuals computed with different weights.
+            parameters = {**parameters, "static_step_mask": "1" + mask[stage.steps][1:]}
+        steps = stage.steps.stop - stage.steps.start
+        runtimes = []
+        # Each expert and CFG branch owns its residuals and TaylorSeer history.
         for branch in ("positive", "negative") if do_cfg else ("positive",):
-            if branch not in self._cache_runtimes:
-                self._cache_stacks[branch] = WanI2VCacheStack(transformer.blocks)
-                self._cache_runtimes[branch] = CacheDiTRuntime(
+            key = branch if transformer is self._pipeline.transformer else f"transformer_2.{branch}"
+            if key not in self._cache_runtimes:
+                self._cache_stacks[key] = WanI2VCacheStack(transformer.blocks)
+                self._cache_runtimes[key] = CacheDiTRuntime(
                     self._cache_reduce_mean,
                     self._sp.rank * self._tp.size + self._tp.rank,
                     self._tp.size * self._sp.size,
                     forward_pattern="Pattern_2",
-                    branch=branch,
+                    branch=key,
                 )
-            self._cache_runtimes[branch].begin_request(
-                self._cache_stacks[branch], generation["cache_dit_params"], steps
-            )
-            transformer.cache_stacks[branch] = self._cache_stacks[branch]
+            runtime = self._cache_runtimes[key]
+            runtime.begin_request(self._cache_stacks[key], parameters, steps)
+            transformer.cache_stacks[branch] = self._cache_stacks[key]
+            runtimes.append(runtime)
+        return runtimes

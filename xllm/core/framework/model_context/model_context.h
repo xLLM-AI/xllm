@@ -19,12 +19,12 @@ limitations under the License.
 #include <memory>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "core/common/flash_comm1_context.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/framework/quantization/quant_args.h"
+#include "core/kv_cache/layout/cache_table_layout.h"
 
 namespace xllm {
 
@@ -35,24 +35,6 @@ class ModelStreamRegistry;
 struct ModelBatchLimits {
   int32_t max_tokens_per_batch = 10240;
   int32_t max_seqs_per_batch = 200;
-};
-
-// Internal optimization configuration.
-// This struct holds all optimization techniques that are automatically
-// determined from model and quantization arguments and other internal factors,
-// not set directly by users.
-struct OptimizationConfig {
-  // Enable use of fused computation kernels.
-  bool enable_fused_mla_kernel = false;
-  bool enable_fused_indexer_qk = false;
-
-  // Broadcast speculative-decoding sampling results across the TP consensus
-  // group so every rank adopts rank 0's accepted/draft tokens and avoids
-  // per-rank RNG divergence in the draft decoder's TP all-reduce.
-  bool enable_spec_token_broadcast = false;
-
-  // we can detailize this part later. for example:
-  // PROPERTY(bool, enable_fused_mlp_kernel) = false;
 };
 
 class ModelContext {
@@ -72,13 +54,9 @@ class ModelContext {
 
   const ModelArgs& get_model_args() const { return model_args_; }
 
-  const std::vector<int32_t>& cache_history_ratios() const {
-    return cache_history_ratios_;
-  }
+  const CacheTableLayout& cache_tables() const { return cache_tables_; }
 
-  void set_cache_history_ratios(const std::vector<int32_t>& ratios) {
-    cache_history_ratios_ = ratios;
-  }
+  void inherit_cache_tables(const ModelContext& target);
 
   const QuantArgs& get_quant_args() const { return quant_args_; }
 
@@ -86,10 +64,6 @@ class ModelContext {
 
   const torch::TensorOptions& get_tensor_options() const {
     return tensor_options_;
-  }
-
-  const OptimizationConfig& get_optimization_config() const {
-    return optimization_config_;
   }
 
   const FlashComm1Options& get_flash_comm1_options() const {
@@ -132,11 +106,15 @@ class ModelContext {
     enable_attn_dp_weight_sharding_ = enabled;
   }
 
+  bool enable_return_mm_full_embeddings() const {
+    return enable_return_mm_full_embeddings_;
+  }
+
+  void set_enable_return_mm_full_embeddings(bool enabled) {
+    enable_return_mm_full_embeddings_ = enabled;
+  }
+
   const ModelBatchLimits& batch_limits() const { return batch_limits_; }
-
-  ModelContext with_parallel_args(const ParallelArgs& parallel_args) const;
-
-  ModelContext with_quant_args(const QuantArgs& quant_args) const;
 
   void set_encoder_embedding_mode(bool encoder_embedding_mode) {
     model_args_.encoder_embedding_mode() = encoder_embedding_mode;
@@ -161,17 +139,13 @@ class ModelContext {
   }
 
  private:
-  // derive optimization config based on model args, quant args and other
-  // factors
-  void derive_optimization_config();
-
   std::string
       model_id_;  // Model identifier for VirtualMemory multi-model support
   std::string model_path_;
   std::string model_impl_;
   std::string extension_impl_;
   ModelArgs model_args_;
-  std::vector<int32_t> cache_history_ratios_;
+  CacheTableLayout cache_tables_;
   int32_t num_speculative_tokens_ = 0;
   std::string speculative_algorithm_;
   bool is_draft_engine_ = false;
@@ -179,11 +153,11 @@ class ModelContext {
   bool enable_fia_decode_ = false;
   bool enable_dsa_multi_stream_ = false;
   bool enable_attn_dp_weight_sharding_ = false;
+  bool enable_return_mm_full_embeddings_ = false;
   ModelBatchLimits batch_limits_;
   QuantArgs quant_args_;
   ParallelArgs parallel_args_;
   torch::TensorOptions tensor_options_;
-  OptimizationConfig optimization_config_;
   FlashComm1Options flash_comm1_options_;
   std::shared_ptr<ModelStreamRegistry> stream_registry_;
 };

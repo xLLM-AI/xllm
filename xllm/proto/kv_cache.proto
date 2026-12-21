@@ -57,8 +57,59 @@ message StoreKeyLayout {
   repeated Entry entries = 1;
 }
 
+// Physical allocation selected by the planner. Capacity and shared slab
+// counts stay in KVCacheShape. Changing the meaning or order of fields in
+// this canonical layout requires a new negotiated version.
+message KVCacheAllocation {
+  message Layer {
+    optional int32 kv_source = 1;
+    optional int32 topk_source = 2;
+    optional int32 owner_rank = 3;  // Absent for replicated layers.
+    optional bool reindex = 4;
+    optional int32 history_ratio = 5;
+  }
+
+  message View {
+    string role = 1;
+    optional int64 offset = 2;
+    optional int64 width = 3;
+  }
+
+  message Storage {
+    enum Packing {
+      PLAIN = 0;
+      NZ = 1;
+      MLA_C8 = 2;
+      MLA_CONCAT = 3;
+      KPOOL = 4;
+      MERGED_STATE = 5;
+    }
+    optional BlockType pool = 1;
+    string role = 2;  // KVCacheTensorRole name.
+    repeated int32 owner_layers = 3;
+    repeated int64 shape = 4;  // One physical row, including padding.
+    string dtype = 5;  // Scalar type name, independent of enum ordinals.
+    optional int64 rows_per_unit = 6;
+    optional Packing packing = 7;
+    repeated View views = 8;  // Last-axis slices in elements.
+  }
+
+  optional uint32 version = 1;
+  optional int64 block_size = 2;
+  optional int32 kv_split_size = 3;
+  optional int32 layerwise_split_size = 4;
+  optional bool use_npu_nz_layout = 5;
+  optional bool grouped_kv_reuse = 6;
+  repeated Layer layers = 7;  // Indexed by model-local layer ID.
+  repeated Storage storage = 8;  // Only rows with physical owners.
+}
+
 message AllocateKVCacheRequest {
   KVCacheShape kv_cache_shape = 1;
+  // Only send after Hello confirms support. Never ignore a present layout.
+  KVCacheAllocation allocation = 2;
+  // Negotiated separately from single-model metadata. At most one draft.
+  AllocateKVCacheRequest draft = 3;
 }
 
 message P2PLinkWorkerRequest {
@@ -97,23 +148,49 @@ enum BlockType {
   LINEAR = 5;
 }
 
+// Internal scheduler-to-Worker context, sent once for a whole Store transfer.
+message StorePrefix {
+  message MultimodalSalt {
+    uint32 offset = 1;
+    // Includes all items through the one starting at this token.
+    string cache_salt = 2;
+  }
+  repeated int32 token_ids = 1;
+  string cache_salt = 2;
+  bool lookahead = 3;
+  string lookup_id = 4;
+  repeated MultimodalSalt multimodal_salts = 5;
+}
+
+// Opaque StoreKeyPrefixes entry shared by replicas of a prefix layout.
+message StorePrefixLayout {
+  string model_name = 1;
+  uint32 world_size = 2;
+  uint32 chunk_size = 3;
+  // Aligned size of all distinct shards, including component digests.
+  uint64 l1_bytes_per_page = 4;
+}
+
 message BlockTransferInfo {
   int32 src_block_id = 1;
   int32 dst_block_id = 2;
   bytes hash_key = 3;
   BlockType block_type = 4;
+  uint32 store_page = 5;
 }
 
 message BlockTransferInfos {
   uint64 batch_id = 1;
   TransferType transfer_type = 2;
   repeated BlockTransferInfo transfer_infos = 3;
+  StorePrefix store_prefix = 4;
 }
 
 message PrefetchUnit {
   repeated BlockTransferInfo gated_blocks = 1;
   repeated BlockTransferInfo non_gated_blocks = 2;
   bool has_non_gated = 3;
+  bool gates_cached = 4;
 }
 
 message PrefetchRequest {
@@ -124,6 +201,7 @@ message PrefetchRequest {
   repeated uint32 batch_end_unit_offsets = 3;
   repeated PrefetchUnit units = 4;
   uint32 batch_size = 5;
+  StorePrefix store_prefix = 6;
 }
 
 message TransferStatus {

@@ -563,7 +563,8 @@ bool LLMMaster::sleep() {
     LOG(ERROR) << "Sleep is not supported for speculative engines.";
     return false;
   }
-  return model_residency_coordinator_->sleep(master_status_);
+  return model_residency_coordinator_->sleep(master_status_,
+                                             *llm_engine_->kv_cache_manager());
 }
 
 bool LLMMaster::requires_wakeup() const {

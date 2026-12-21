@@ -76,12 +76,17 @@ class KVCacheShape final {
   bool shared_fabric_host_storage() const {
     return shared_fabric_host_storage_;
   }
+  bool matches_layout(const ModelCacheLayout& layout) const;
   void print_shapes() const;
 
   void to_proto(proto::KVCacheShape* proto_shape) const;
+  static std::optional<KVCacheShape> try_from_proto(
+      const proto::KVCacheShape& proto_shape);
   static KVCacheShape from_proto(const proto::KVCacheShape& proto_shape);
 
  private:
+  bool operator==(const KVCacheShape&) const = default;
+
   bool shared_fabric_host_storage_ = false;
   enum class ShapeKind : int8_t {
     NORMAL = 0,
@@ -116,6 +121,7 @@ KVCacheShape build_speculative_draft_kv_cache_shape(
     const ModelArgs& draft_model_args,
     int64_t block_size,
     int64_t draft_world_size,
-    const std::string& kv_cache_dtype);
+    const std::string& kv_cache_dtype,
+    bool use_npu_nz_layout);
 
 }  // namespace xllm

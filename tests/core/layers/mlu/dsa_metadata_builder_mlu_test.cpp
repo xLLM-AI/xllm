@@ -22,7 +22,7 @@ limitations under the License.
 #include <cstdint>
 #include <vector>
 
-#include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
+#include "core/kv_cache/layout/cache_table_layout.h"
 #include "framework/model/model_params.h"
 #include "layers/common/attention_metadata.h"
 #include "layers/common/dsa_metadata_builder.h"
@@ -228,6 +228,27 @@ TEST(DSAMetadataBuilderMluTest, SwaSlotsUseAbsoluteBlockColumns) {
   EXPECT_EQ(tensor_vec(dsa.slot_mappings[0][0]), std::vector<int64_t>({47}));
 }
 
+TEST(DSAMetadataBuilderMluTest, DraftPaddingPreservesSwaHistory) {
+  auto params = make_params(/*forward_type=*/BatchForwardType::DECODE,
+                            /*q_cu_lens=*/{0, 4},
+                            /*kv_cu_lens=*/{0, 100});
+  params.attention.host.new_cache_slots = {-1, -1, -1, 99};
+  params.multi_block_tables = {
+      torch::tensor(/*data=*/{{3}}, /*options=*/torch::kInt32)};
+  const std::vector<DSAGroupInfo> groups = {
+      {DSACacheType::SLIDING_WINDOW, 1, 128}};
+  const std::vector<std::vector<DSACacheInfo>> caches = {
+      {{0, DSACacheType::SLIDING_WINDOW, 1, 128}}};
+  auto metadata = DSAMetadataBuilderMlu::build(
+      params,
+      torch::tensor(/*data=*/{99, 99, 99, 99}, /*options=*/torch::kInt32),
+      caches,
+      groups,
+      /*window_size=*/128);
+  EXPECT_EQ(tensor_vec(metadata.dsa_metadata->slot_mappings[0][0]),
+            (std::vector<int64_t>{-1, -1, -1, 483}));
+}
+
 TEST(DSAMetadataBuilderMluTest, SwaKeepsSparseAbsoluteReadTable) {
   ModelParams params =
       make_params(BatchForwardType::CHUNKED_PREFILL, {0, 2, 5}, {0, 24, 43});
@@ -288,7 +309,7 @@ TEST(DSAMetadataBuilderMluTest, ProAttentionReadsC128AfterC4) {
   std::vector<std::vector<DSACacheInfo>> caches;
   std::vector<DSAGroupInfo> groups;
   DSAMetadataBuilder::build_cache_info(
-      ratios, deepseek_v4_history_ratios(ratios), 128, caches, groups);
+      ratios, CacheTableLayout::deepseek_v4(ratios), 128, caches, groups);
   ModelParams params = make_params(BatchForwardType::DECODE, {0, 1}, {0, 128});
   params.multi_block_tables = {torch::full({1, 1}, 10, torch::kInt32),
                                torch::full({1, 1}, 41, torch::kInt32),

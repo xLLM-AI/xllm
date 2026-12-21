@@ -22,11 +22,15 @@ limitations under the License.
 #include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <future>
+#include <memory>
 #include <mutex>
 
 #include "core/distributed_runtime/remote_worker.h"
+#include "core/framework/config/execution_config.h"
+#include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/transport/worker_transport.h"
 #include "core/util/tensor_codec.h"
 #include "runtime/forward_params.h"
@@ -41,7 +45,56 @@ class ModelRoutingService final : public proto::DistributeWorker {
              proto::Status* response,
              google::protobuf::Closure* done) override {
     brpc::ClosureGuard guard(done);
+    const uint32_t version = advertised_version_.load();
+    if (version != 0) {
+      response->set_cache_allocation_version(version);
+      response->set_supports_draft_cache_allocation(advertised_draft_.load());
+    }
     response->set_ok(true);
+  }
+
+  void advertise_allocation_version(uint32_t version,
+                                    bool supports_draft = false) {
+    advertised_version_ = version;
+    advertised_draft_ = supports_draft;
+  }
+
+  int32_t draft_allocations() const { return draft_allocations_.load(); }
+  int32_t allocations_with_transfer() const {
+    return allocations_with_transfer_.load();
+  }
+  int32_t legacy_allocations() const { return legacy_allocations_.load(); }
+  int32_t versioned_allocations() const {
+    return versioned_allocations_.load();
+  }
+
+  void AllocateKVCache(google::protobuf::RpcController* /*controller*/,
+                       const proto::AllocateKVCacheRequest* request,
+                       proto::Status* response,
+                       google::protobuf::Closure* done) override {
+    brpc::ClosureGuard guard(done);
+    if (request->has_allocation()) {
+      ++versioned_allocations_;
+      EXPECT_EQ(request->allocation().version(), 1u);
+    } else {
+      ++legacy_allocations_;
+    }
+    if (request->has_draft()) {
+      ++draft_allocations_;
+      EXPECT_EQ(request->allocation().layers_size(), 2);
+      EXPECT_EQ(request->draft().allocation().version(), 1u);
+      EXPECT_EQ(request->draft().allocation().layers_size(), 1);
+      EXPECT_FALSE(request->draft().kv_cache_shape().key_cache_shape().empty());
+    }
+    response->set_ok(!request->kv_cache_shape().key_cache_shape().empty());
+  }
+
+  void AllocateKVCacheWithTransfer(google::protobuf::RpcController* controller,
+                                   const proto::AllocateKVCacheRequest* request,
+                                   proto::Status* response,
+                                   google::protobuf::Closure* done) override {
+    ++allocations_with_transfer_;
+    AllocateKVCache(controller, request, response, done);
   }
 
   void TransferBlocks(google::protobuf::RpcController* /*controller*/,
@@ -202,6 +255,12 @@ class ModelRoutingService final : public proto::DistributeWorker {
   }
 
  private:
+  std::atomic<uint32_t> advertised_version_{0};
+  std::atomic<bool> advertised_draft_{false};
+  std::atomic<int32_t> draft_allocations_{0};
+  std::atomic<int32_t> allocations_with_transfer_{0};
+  std::atomic<int32_t> legacy_allocations_{0};
+  std::atomic<int32_t> versioned_allocations_{0};
   std::mutex restore_mutex_;
   uint64_t restore_batch_id_ = 0;
   uint32_t registration_count_ = 0;
@@ -234,6 +293,93 @@ class RpcChannelTest : public ::testing::Test {
   RpcChannel rpc_;
   CommChannel& channel_ = rpc_;
 };
+
+KVCacheAllocation make_cache_allocation(CacheNamespace cache_namespace) {
+  ModelArgs args;
+  args.n_layers(cache_namespace == CacheNamespace::MAIN ? 2 : 1)
+      .n_heads(4)
+      .n_kv_heads(2)
+      .head_dim(16);
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  options.cache_namespace = cache_namespace;
+  auto layout = std::make_shared<const ModelCacheLayout>(args, options);
+  KVCacheCapacity capacity;
+  capacity.n_blocks(8);
+  return {KVCacheShape(capacity, *layout), std::move(layout), nullptr};
+}
+
+TEST_F(RpcChannelTest, NegotiatesCacheAllocationBeforeSendingMetadata) {
+  const auto allocation = make_cache_allocation(CacheNamespace::MAIN);
+  const KVCacheAllocation legacy{allocation.shape, nullptr, nullptr};
+  service_.advertise_allocation_version(/*version=*/1);
+  ASSERT_TRUE(channel_.hello());
+  EXPECT_TRUE(channel_.allocate_kv_cache(legacy));
+  EXPECT_EQ(service_.allocations_with_transfer(), 0);
+  EXPECT_TRUE(channel_.allocate_kv_cache_with_transfer(legacy));
+  EXPECT_EQ(service_.allocations_with_transfer(), 1);
+  EXPECT_EQ(service_.legacy_allocations(), 2);
+  EXPECT_TRUE(channel_.allocate_kv_cache(allocation));
+  EXPECT_EQ(service_.allocations_with_transfer(), 1);
+  EXPECT_TRUE(channel_.allocate_kv_cache_with_transfer(allocation));
+  EXPECT_EQ(service_.allocations_with_transfer(), 2);
+  EXPECT_EQ(service_.versioned_allocations(), 2);
+
+  // A new handshake must discard earlier support. An old worker would
+  // silently accept a request containing fields it does not understand.
+  for (const uint32_t version : {0u, 2u}) {
+    SCOPED_TRACE(version);
+    service_.advertise_allocation_version(version);
+    ASSERT_TRUE(channel_.hello());
+    EXPECT_FALSE(channel_.allocate_kv_cache(allocation));
+    EXPECT_FALSE(channel_.allocate_kv_cache_with_transfer(allocation));
+    EXPECT_TRUE(channel_.allocate_kv_cache(legacy));
+  }
+  EXPECT_EQ(service_.allocations_with_transfer(), 2);
+  EXPECT_EQ(service_.legacy_allocations(), 4);
+  EXPECT_EQ(service_.versioned_allocations(), 2);
+}
+
+TEST_F(RpcChannelTest, RemoteWorkerNegotiatesDraftBeforeEitherAllocationRpc) {
+  // The allocation RPC needs no device stream for forward inputs.
+  auto& execution = ExecutionConfig::get_instance();
+  const bool contiguous = execution.use_contiguous_input_buffer();
+  auto restore = folly::makeGuard([&execution, contiguous] {
+    execution.use_contiguous_input_buffer(contiguous);
+  });
+  execution.use_contiguous_input_buffer(false);
+
+  auto allocation = make_cache_allocation(CacheNamespace::MAIN);
+  allocation.draft = std::make_shared<const KVCacheAllocation>(
+      make_cache_allocation(CacheNamespace::SPEC_DRAFT));
+  service_.advertise_allocation_version(/*version=*/1, /*supports_draft=*/true);
+  const std::string address =
+      butil::endpoint2str(server_.listen_address()).c_str();
+  runtime::Options options;
+  options.enable_shm(true)
+      .master_node_addr(address)
+      .input_shm_size(4096)
+      .output_shm_size(4096);
+  auto transport = std::make_unique<WorkerTransport>(
+      address, /*rank=*/0, /*dp_local_tp_size=*/1, options);
+  RemoteWorker worker(/*global_rank=*/0,
+                      address,
+                      torch::Device(torch::kCPU),
+                      std::move(transport));
+
+  EXPECT_TRUE(worker.allocate_kv_cache_async(allocation).get());
+  EXPECT_TRUE(worker.allocate_kv_cache_with_transfer_async(allocation).get());
+  EXPECT_EQ(service_.draft_allocations(), 2);
+  EXPECT_EQ(service_.allocations_with_transfer(), 1);
+
+  // The first v1 workers understand only the target layout.
+  service_.advertise_allocation_version(/*version=*/1);
+  ASSERT_TRUE(worker.wait_for_server_ready(address));
+  EXPECT_FALSE(worker.allocate_kv_cache_async(allocation).get());
+  EXPECT_FALSE(worker.allocate_kv_cache_with_transfer_async(allocation).get());
+  EXPECT_EQ(service_.versioned_allocations(), 2);
+  EXPECT_EQ(service_.legacy_allocations(), 0);
+}
 
 TEST_F(RpcChannelTest, RoutesLLMInputToItsOwnRpc) {
   ForwardInput input;

@@ -343,7 +343,7 @@ inline void build_deepseek_v4_cache_config(
   const auto& args = context.get_model_args();
   layer::DSAMetadataBuilder::build_cache_info(
       std::span(args.compress_ratios()).first(args.n_layers()),
-      context.cache_history_ratios(),
+      context.cache_tables(),
       kBlockSize,
       caches_info,
       group_infos);

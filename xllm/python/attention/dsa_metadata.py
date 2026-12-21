@@ -32,7 +32,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from itertools import pairwise
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 import torch
 
@@ -80,7 +80,6 @@ class DsaMetadata:
     actual_seq_lengths_kv: torch.Tensor
     actual_seq_lengths_query: torch.Tensor
     kv_cu_seq_lens: torch.Tensor
-    max_query_len: int
     max_seq_len: int
 
     start_pos: torch.Tensor
@@ -150,6 +149,9 @@ def build_cache_specs(
     groups: dict[tuple[int, int, int], int] = {swa: 0}
     if history_ratios is None:
         history_ratios = [ratio for ratio in (4, 128) if ratio in compress_ratios[:n_layers]]
+    elif list(history_ratios) != [ratio for ratio in (4, 128) if ratio in history_ratios]:
+        # An MTP draft may inherit additional history tables from the target.
+        raise ValueError(f"invalid DeepSeek-V4 history table order: {history_ratios}")
     for ratio in history_ratios:
         groups[(DSA_CACHE_TOKEN, ratio, block_size)] = len(groups)
 
@@ -195,12 +197,23 @@ def last_ring_writes(
     return slots[rows], values[rows]
 
 
+def decoder_swa_start_layer(config: dict[str, Any], kv_source_layer_ids: Sequence[int]) -> int | None:
+    # Native layouts explicitly export None for a single window. Only standalone
+    # Python configs need to infer the replay boundary from the last KV source.
+    if "decoder_swa_start_layer" in config:
+        return config["decoder_swa_start_layer"]
+    if config.get("enable_swa_bounded_replay"):
+        return max(kv_source_layer_ids, default=None)
+    return None
+
+
 def build_deepseek_v41_cache_config(
     compress_ratios: Sequence[int],
     kv_source_layer_ids: Sequence[int],
     sliding_window: int,
     n_layers: int,
     decoder_swa_start_layer: int | None = None,
+    history_ratios: Sequence[int] | None = None,
 ) -> tuple[list[list[DSACacheInfo]], list[DSAGroupInfo]]:
     base_block_size = 128
     swa = (DSA_CACHE_SLIDING_WINDOW, 1, sliding_window)
@@ -210,15 +223,24 @@ def build_deepseek_v41_cache_config(
         if not 0 <= source < n_layers:
             raise ValueError(f"kv source layer {source} is outside the model's {n_layers} layers")
         ratio = int(compress_ratios[source]) if source < len(compress_ratios) else 0
-        if ratio <= 0:
-            raise ValueError(f"kv source layer {source} must have a positive compress ratio")
+        if ratio not in (1, 2):
+            raise ValueError(f"unsupported DeepSeek-V4.1 compression ratio for kv source layer {source}: {ratio}")
         source_ratios[source] = ratio
-    for ratio in sorted(set(source_ratios.values())):
+    expected_ratios = sorted(set(source_ratios.values()))
+    if history_ratios is None:
+        history_ratios = expected_ratios
+    elif list(history_ratios) != expected_ratios:
+        raise ValueError(f"expected DeepSeek-V4.1 history tables {expected_ratios}, got {history_ratios}")
+    for ratio in history_ratios:
         groups[(DSA_CACHE_TOKEN, ratio, base_block_size)] = len(groups)
 
     group_infos = [DSAGroupInfo(*key) for key in groups]
     decoder_swa_group = len(group_infos)
     if decoder_swa_start_layer is not None:
+        if not 0 <= decoder_swa_start_layer < n_layers:
+            raise ValueError(
+                f"decoder SWA start layer {decoder_swa_start_layer} is outside the model's {n_layers} layers"
+            )
         group_infos.append(DSAGroupInfo(*swa))
 
     caches_info: list[list[DSACacheInfo]] = []
@@ -337,7 +359,6 @@ class DsaMetadataBuilder:
             actual_seq_lengths_kv=kv,
             actual_seq_lengths_query=torch.tensor(q_cu_seq_lens, dtype=torch.int32, device="cpu"),
             kv_cu_seq_lens=torch.cat((zero, kv.cumsum(0, dtype=torch.int32))),
-            max_query_len=max(q_lens, default=0),
             max_seq_len=max(max_seq_len, max(kv_seq_lens, default=0)),
             start_pos=kv - q,
             compressed_positions=compressed_positions,

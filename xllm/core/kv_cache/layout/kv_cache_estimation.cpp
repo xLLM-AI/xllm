@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/common/types.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/model/model_type.h"
+#include "core/kv_cache/layout/kv_cache_layout_policy.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 #include "core/platform/platform.h"
 #include "core/runtime/options.h"
@@ -53,11 +54,18 @@ CacheLayoutOptions cache_layout_options(const ModelArgs& model_args,
   layout.dtype = options.dtype;
   layout.kv_cache_dtype = options.kv_cache_dtype;
   layout.indexer_cache_dtype = options.indexer_cache_dtype;
-  if (!Platform::is_npu()) {
+  if (options.shared_kpool_tail_len > 0 && model_args.index_kpool_compress()) {
+    // A co-located draft uses the target's request slots, even when the
+    // standalone draft model would select packed history.
+    layout.kpool_layout = KPoolCacheLayout::COMPRESSED_WITH_TAIL;
+    layout.kpool_tail_len = options.shared_kpool_tail_len;
+  } else if (!Platform::is_npu()) {
     layout.kpool_layout = options.kpool_layout;
   }
   layout.block_size = options.block_size;
   layout.kv_split_size = options.kv_split_size;
+  layout.cache_namespace = options.cache_namespace;
+  layout.layerwise_split_size = options.layerwise_split_size;
   layout.world_size = options.world_size;
   layout.n_local_kv_heads = options.n_local_kv_heads;
   layout.n_local_linear_k_heads = options.n_local_linear_k_heads;
@@ -65,6 +73,7 @@ CacheLayoutOptions cache_layout_options(const ModelArgs& model_args,
   layout.num_speculative_tokens = options.num_speculative_tokens;
   layout.linear_ssm_checkpoint_stride = options.linear_ssm_checkpoint_stride_;
   layout.enable_prefix_cache = options.enable_prefix_cache;
+  layout.use_npu_nz_layout = options.use_npu_nz_layout;
   if (!layout.linear_ssm_checkpoint_stride &&
       options.num_speculative_tokens > 0) {
     const auto& model_type = model_args.model_type();
@@ -78,23 +87,6 @@ CacheLayoutOptions cache_layout_options(const ModelArgs& model_args,
     }
   }
   return layout;
-}
-
-int64_t standard_full_cache_block_size_in_bytes(
-    const KVCacheCapacity& kv_cache_cap) {
-  const int64_t full_attention_layers =
-      std::max<int64_t>(kv_cache_cap.num_full_attention_layers(), 1);
-  const int64_t indexer_layers = kv_cache_cap.num_indexer_layers();
-  CHECK_GE(indexer_layers, 0) << "num_indexer_layers must be non-negative";
-  CHECK_LE(indexer_layers, full_attention_layers)
-      << "num_indexer_layers cannot exceed full-attention layers";
-  const int64_t logical_block_bytes =
-      kv_cache_cap.block_size() *
-          (full_attention_layers *
-           (kv_cache_cap.slot_size() + kv_cache_cap.scale_slot_size())) +
-      indexer_layers * kv_cache_cap.index_block_bytes();
-  CHECK_GT(logical_block_bytes, 0) << "logical block bytes must be positive";
-  return logical_block_bytes;
 }
 
 int64_t max_linear_state_blocks(int64_t cache_size_in_bytes,
@@ -246,32 +238,33 @@ DeepSeekV4KVCacheEstimateCost estimate_dsv4_kv_cache_cost(
   int64_t c4_bytes = 0;
   int64_t c128_bytes = 0;
   for (const auto& partition : layout.grouped_partitions()) {
-    const int64_t bytes = layout.grouped_block_bytes(partition);
-    if (partition.is_sliding_window()) {
+    const BlockType pool = layout.cache_tables().pool(partition.id());
+    const int64_t bytes = layout.bytes_per_unit(pool);
+    if (pool == BlockType::SWA) {
       cost.swa_bytes_per_block = bytes;
       continue;
     }
     const int64_t layers = static_cast<int64_t>(
         partition.find_component(CacheComponentRole::KEY)->layers.size());
-    switch (partition.compression_ratio()) {
-      case 1:
+    switch (pool) {
+      case BlockType::C1:
         cost.n_c1_layers = layers;
         c1_bytes = bytes;
         break;
-      case 2:
+      case BlockType::C2:
         cost.n_c2_layers = layers;
         c2_bytes = bytes;
         break;
-      case 4:
+      case BlockType::C4:
         cost.n_c4_layers = layers;
         c4_bytes = bytes;
         break;
-      case 128:
+      case BlockType::C128:
         cost.n_c128_layers = layers;
         c128_bytes = bytes;
         break;
       default:
-        LOG(FATAL) << "Unsupported compressed cache ratio";
+        LOG(FATAL) << "Unsupported history pool";
     }
   }
   cost.constant_swa_bytes = cost.swa_count * cost.swa_bytes_per_block;
@@ -427,8 +420,8 @@ StaticKVLayoutSpec shared_layout_spec(const ModelCacheLayout& layout) {
   StaticKVLayoutSpec spec;
   spec.dtype = layout.dtype();
   spec.ssm_dtype = layout.ssm_dtype();
-  spec.full_row_bytes =
-      static_cast<size_t>(layout.slot_size() / 2 * layout.block_size());
+  spec.full_row_bytes = static_cast<size_t>(
+      layout.find_standard_row(KVCacheTensorRole::KEY)->row_stride_bytes());
   spec.conv_row_bytes = static_cast<size_t>(layout.conv_row_bytes());
   spec.ssm_row_bytes = static_cast<size_t>(layout.ssm_row_bytes());
   spec.checkpoint_stride =
@@ -447,7 +440,7 @@ void init_shared_counts(const ModelCacheLayout& model_layout,
                         KVCacheCapacity* capacity) {
   CHECK_GT(capacity->num_full_attention_layers(), 0);
   CHECK_GT(capacity->num_linear_attention_layers(), 0);
-  CHECK_EQ(options.layerwise_split_size, 1);
+  CHECK_EQ(model_layout.layerwise_split_size(), 1);
   CHECK_EQ(options.max_linear_state_cache_slots, 0)
       << "Shared static storage derives linear capacity from its arena.";
   CHECK_EQ(options.kv_cache_dtype, "auto")
@@ -530,13 +523,11 @@ void init_standard_counts(const ModelCacheLayout& layout,
 
   CHECK_GE(options.embedding_context_bytes_per_block, 0);
   const int64_t full_cache_block_size_in_bytes =
-      standard_full_cache_block_size_in_bytes(*kv_cache_cap) +
+      standard_block_bytes(*kv_cache_cap) +
       options.embedding_context_bytes_per_block;
-  const int64_t gdn_state_bytes = kv_cache_cap->num_linear_attention_layers() *
-                                  kv_cache_cap->linear_slot_size();
-  const int64_t kpool_state_bytes =
-      kv_cache_cap->num_indexer_layers() * kv_cache_cap->kpool_tail_slot_size();
-  const int64_t total_state_bytes = gdn_state_bytes + kpool_state_bytes;
+  CHECK_GT(full_cache_block_size_in_bytes, 0)
+      << "logical block bytes must be positive";
+  const int64_t total_state_bytes = layout.bytes_per_unit(BlockType::LINEAR);
   int64_t num_linear_state_blocks =
       calculate_linear_state_blocks(kv_cache_cap->cache_size_in_bytes(),
                                     total_state_bytes,
@@ -572,11 +563,9 @@ void init_standard_counts(const ModelCacheLayout& layout,
   CHECK_GT(available_full_cache_size_in_bytes, 0)
       << "no memory left for full-attention kv cache after reserving linear "
          "state cache";
-  if (options.layerwise_split_size > 1) {
+  if (layout.layerwise_split_size() > 1) {
     kv_cache_cap->n_blocks(estimate_layerwise_split_block_count(
         layout,
-        options.layerwise_split_size,
-        *kv_cache_cap,
         available_full_cache_size_in_bytes,
         options.embedding_context_bytes_per_block));
   } else {
@@ -587,6 +576,20 @@ void init_standard_counts(const ModelCacheLayout& layout,
 }
 
 }  // namespace
+
+int64_t standard_block_bytes(const KVCacheCapacity& capacity) {
+  const auto& layout = capacity.model_layout();
+  if (layout && !layout->full_layers().empty()) {
+    return layout->bytes_per_unit(BlockType::KV);
+  }
+  // Legacy callers can supply just capacity metrics. All-recurrent models
+  // retain one logical KV layer for block IDs.
+  const int64_t layers =
+      std::max<int64_t>(capacity.num_full_attention_layers(), 1);
+  return layers * capacity.block_size() *
+             (capacity.slot_size() + capacity.scale_slot_size()) +
+         capacity.num_indexer_layers() * capacity.index_block_bytes();
+}
 
 KVCacheCapacity plan_shared_kpool(KVCacheCapacity target_cap,
                                   const KVCacheCapacity& draft_cap,
@@ -608,8 +611,7 @@ KVCacheCapacity plan_shared_kpool(KVCacheCapacity target_cap,
   CHECK_GT(budget, state_bytes)
       << "no memory left after reserving target and draft KPool request state";
   const int64_t block_bytes =
-      standard_full_cache_block_size_in_bytes(target_cap) +
-      standard_full_cache_block_size_in_bytes(draft_cap);
+      standard_block_bytes(target_cap) + standard_block_bytes(draft_cap);
   const int64_t n_blocks = (budget - state_bytes) / block_bytes;
   CHECK_GT(n_blocks, 0) << "no memory for a shared KPool block";
   target_cap.n_blocks(n_blocks).cache_size_in_bytes(budget);
@@ -674,30 +676,22 @@ KVCacheCapacity plan_shared_static_kv_cache(KVCacheCapacity target_cap,
   return target_cap;
 }
 
-int64_t estimate_layerwise_split_block_count(
-    const ModelCacheLayout& layout,
-    int32_t layerwise_split_size,
-    const KVCacheCapacity& kv_cache_cap,
-    int64_t available_bytes,
-    int64_t additional_block_bytes) {
-  const int64_t kv_bytes_per_block =
-      kv_cache_cap.block_size() *
-      (kv_cache_cap.slot_size() + kv_cache_cap.scale_slot_size());
-  std::vector<int64_t> owned_bytes_by_rank(layerwise_split_size, /*value=*/0);
-  const int64_t index_block_bytes = kv_cache_cap.index_block_bytes();
-  bool any_indexer_layer = false;
-  for (const int32_t layer_id : layout.full_layers()) {
-    const bool has_indexer = index_block_bytes > 0 &&
-                             std::binary_search(layout.indexer_layers().begin(),
-                                                layout.indexer_layers().end(),
-                                                layer_id);
-    any_indexer_layer |= has_indexer;
-    owned_bytes_by_rank[layer_id % layerwise_split_size] +=
-        kv_bytes_per_block + (has_indexer ? index_block_bytes : 0);
+int64_t estimate_layerwise_split_block_count(const ModelCacheLayout& layout,
+                                             int64_t available_bytes,
+                                             int64_t additional_block_bytes) {
+  std::vector<int64_t> owned_bytes_by_rank(layout.layerwise_split_size(),
+                                           /*value=*/0);
+  int64_t scratch_bytes_per_block = 0;
+  for (const auto& row : layout.allocation_rows()) {
+    if (row.pool() != BlockType::KV || row.layers().empty()) {
+      continue;
+    }
+    const int64_t bytes = row.bytes_per_unit();
+    scratch_bytes_per_block += bytes;
+    for (const int32_t id : row.layers()) {
+      owned_bytes_by_rank[*layout.layer(id).owner_rank] += bytes;
+    }
   }
-
-  const int64_t scratch_bytes_per_block =
-      kv_bytes_per_block + (any_indexer_layer ? index_block_bytes : 0);
   CHECK_GT(scratch_bytes_per_block, 0);
   const int64_t max_owned_bytes =
       *std::max_element(owned_bytes_by_rank.begin(), owned_bytes_by_rank.end());
@@ -760,6 +754,7 @@ KVCacheCapacity KVCacheEstimator::estimate(
     const KVCacheEstimateContext& context) const {
   KVCacheEstimateOptions estimate_options;
   estimate_options.dtype = context.dtype;
+  estimate_options.shared_kpool_tail_len = context.shared_kpool_tail_len;
   const CacheNamespace cache_namespace = options.cache_namespace();
   estimate_options.enable_shared_kv_cache =
       KVCacheConfig::get_instance().enable_shared_kv_cache() &&
@@ -769,10 +764,12 @@ KVCacheCapacity KVCacheEstimator::estimate(
   estimate_options.cache_size_in_bytes =
       estimate_memory_budget(options, context);
   estimate_options.block_size = options.block_size();
+  // The MTP single-rank process group collapses TP and CP together.
+  const bool single_rank = options.uses_single_rank_draft();
+  const int32_t cp_size = single_rank ? 1 : options.cp_size();
   estimate_options.kv_split_size =
-      options.kv_split_size() > 0 ? options.kv_split_size() : options.cp_size();
-  estimate_options.world_size =
-      options.effective_kv_cache_tp_size(context.world_size);
+      options.kv_split_size() > 0 ? options.kv_split_size() : cp_size;
+  estimate_options.world_size = single_rank ? 1 : context.world_size;
   estimate_options.max_seqs_per_batch =
       static_cast<int64_t>(options.max_seqs_per_batch());
   estimate_options.max_concurrent_requests = options.max_concurrent_requests();
@@ -790,15 +787,16 @@ KVCacheCapacity KVCacheEstimator::estimate(
   estimate_options.enable_chunked_prefill = options.enable_chunked_prefill();
   estimate_options.enable_schedule_overlap = options.enable_schedule_overlap();
   estimate_options.enable_prefix_cache = options.enable_prefix_cache();
+  estimate_options.use_npu_nz_layout = use_npu_nz_kv_cache_layout(
+      model_args_.model_type(), options.enable_prefix_cache());
   estimate_options.enable_disagg_pd = options.enable_disagg_pd();
   estimate_options.instance_role = options.instance_role();
   estimate_options.num_speculative_tokens = options.num_speculative_tokens();
   estimate_options.dp_size = options.dp_size();
   estimate_options.enable_dp_fair_token_budget =
       options.enable_dp_fair_token_budget();
-  if (cache_namespace == CacheNamespace::MAIN) {
-    estimate_options.layerwise_split_size = options.layerwise_split_size();
-  }
+  estimate_options.cache_namespace = cache_namespace;
+  estimate_options.layerwise_split_size = options.layerwise_split_size();
 
   return estimate(std::move(estimate_options));
 }
@@ -837,7 +835,7 @@ KVCacheCapacity estimate_layout_capacity(
       .block_size(layout.block_size())
       .kv_split_size(layout.kv_split_size());
   if (layout.kpool_tail_slot_size() > 0) {
-    CHECK_EQ(options.layerwise_split_size, 1)
+    CHECK_EQ(layout.layerwise_split_size(), 1)
         << "Compressed KPool requires owned layer caches.";
   }
 

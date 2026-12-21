@@ -78,7 +78,17 @@ message CommUniqueIdList {
 
 // master create Collective service
 // to sync all workers.
+message DiTCheckpoint {
+  uint64 control_id = 1;
+  int32 progress = 2;
+}
+
+message DiTDecision {
+  bool cancelled = 1;
+}
+
 service Collective {
+  rpc Checkpoint(DiTCheckpoint) returns (DiTDecision);
   rpc Sync(AddressInfo) returns (CommUniqueIdList);
 }
 

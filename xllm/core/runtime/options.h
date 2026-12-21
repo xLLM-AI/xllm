@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "common/macros.h"
 #include "common/types.h"
+#include "core/common/constants.h"
 #include "core/framework/eplb/eplb_options.h"
 #include "core/kv_cache/layout/cache_layout_types.h"
 
@@ -78,6 +79,10 @@ class Options {
   PROPERTY(int64_t, max_encoder_cache_size) = 0;
   int64_t encoder_cache_size_bytes(const ModelArgs& args) const;
 
+  PROPERTY(bool, enable_return_mm_full_embeddings) = false;
+
+  PROPERTY(bool, enable_return_embedding_modality_tags) = false;
+
   // maximum processor cache item count (default 256; 0 disables)
   PROPERTY(int64_t, max_processor_cache_items) = 256;
 
@@ -102,7 +107,7 @@ class Options {
   CacheNamespace cache_namespace() const;
   Options& cache_namespace(CacheNamespace cache_namespace);
   void validate_shared_python_kv_cache(const ModelArgs& args) const;
-  int64_t effective_kv_cache_tp_size(int64_t tp_size) const;
+  bool uses_single_rank_draft() const;
 
   PROPERTY(EplbControllerConfig, eplb_controller_config);
 
@@ -233,6 +238,8 @@ class Options {
   PROPERTY(std::string, store_protocol) = "tcp";
 
   PROPERTY(std::string, store_rdma_devices) = "";
+
+  PROPERTY(uint32_t, max_inflight_lookups) = kDefaultMaxInflightLookups;
 
   // The address information of the Master (IP:Port for default mode and
   // etcd://IP:Port;IP:Port;...;IP:Port for high availability mode)

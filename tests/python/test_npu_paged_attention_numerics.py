@@ -347,7 +347,7 @@ def test_slab_full_mapping_size_dispatch_preserves_graph_updates(
     device = torch.device("npu:0")
     layers, capacity = 16, 32
     backend = NpuPagedAttentionBackend(1, 1, 2, 1.0, 0, False, device, torch.float16)
-    backend._shared_kv_layout = SharedKVCacheLayout(128, 8, 4, 8, 2, capacity, 262144, num_slabs=4)
+    backend._shared_kv_layout = SharedKVCacheLayout(128, 8, 8, 2, capacity, 262144, conv_row_bytes=65536, num_slabs=4)
     rows = torch.zeros((layers, capacity), dtype=torch.int32, device=device)
     cache = torch.empty((1, 128, 1, 2), device=device)
     backend._kv_caches = [LayerCache(cache, cache, full_block_rows=row) for row in rows.unbind(0)]
@@ -432,7 +432,7 @@ def test_prepared_slab_replay_reads_current_maps_into_each_graph_entry() -> None
         for row in rows.unbind(0)
     ]
     backend.bind_kv_caches(caches)
-    layout = SharedKVCacheLayout(128, 8, 4, 8, 2, 32, 262144, num_slabs=4)
+    layout = SharedKVCacheLayout(128, 8, 8, 2, 32, 262144, conv_row_bytes=65536, num_slabs=4)
     backend._shared_kv_layout = layout
     contexts = []
     for _ in range(2):
@@ -510,7 +510,7 @@ def test_ordinary_slab_replay_refreshes_host_tables_per_graph_entry() -> None:
     rows[1:3].copy_(torch.tensor([16, 18], dtype=torch.int32, device=device))
     cache = torch.empty(128, 128, 1, 64, dtype=torch.bfloat16, device=device)
     backend.bind_kv_caches([LayerCache(cache, cache, full_block_rows=rows)])
-    layout = SharedKVCacheLayout(128, 8, 4, 8, 2, 32, 262144, num_slabs=4)
+    layout = SharedKVCacheLayout(128, 8, 8, 2, 32, 262144, conv_row_bytes=65536, num_slabs=4)
     backend._shared_kv_layout = layout
     contexts, captures, outputs = [], [], []
     for _ in range(2):
@@ -672,7 +672,6 @@ def test_shared_full_attention_matches_dense_after_chunked_prefill(layer_id: int
             is_prefill=prefill,
             is_chunked_prefill=chunked,
             num_requests=len(lengths),
-            max_query_len=max(counts),
             is_mixed=False,
             has_kv_shard=False,
         )
@@ -932,7 +931,6 @@ def test_slab_full_device_lengths_ignore_poisoned_writable_scratch(layer_id: int
             is_prefill=False,
             is_chunked_prefill=False,
             num_requests=1,
-            max_query_len=2,
             is_mixed=False,
             has_kv_shard=False,
         )

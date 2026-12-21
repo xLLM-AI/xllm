@@ -152,12 +152,19 @@ enum class TransferType : uint8_t {
   H2G = 5,  // host memory to global store
 };
 
+namespace proto {
+class StorePrefix;
+}
+
 class BlockTransferInfo final {
  public:
   int32_t src_block_id = -1;
   int32_t dst_block_id = -1;
   uint8_t hash_key[XXH3_128BITS_HASH_VALUE_LEN] = {};
   BlockType block_type = BlockType::KV;
+  // H2G/G2H only. One prefix is shared by every page of a transfer.
+  uint32_t store_page = 0;
+  std::shared_ptr<const proto::StorePrefix> store_prefix;
   // The two-argument constructor is also used for local swap metadata where
   // no transport direction exists. Keep that state explicitly invalid so a
   // transport codec cannot read an uninitialized enum value.
@@ -184,6 +191,8 @@ class BlockTransferInfo final {
       : src_block_id(other.src_block_id),
         dst_block_id(other.dst_block_id),
         block_type(other.block_type),
+        store_page(other.store_page),
+        store_prefix(other.store_prefix),
         transfer_type(other.transfer_type) {
     memcpy(hash_key, other.hash_key, XXH3_128BITS_HASH_VALUE_LEN);
   }
@@ -192,6 +201,8 @@ class BlockTransferInfo final {
       : src_block_id(other.src_block_id),
         dst_block_id(other.dst_block_id),
         block_type(other.block_type),
+        store_page(other.store_page),
+        store_prefix(std::move(other.store_prefix)),
         transfer_type(other.transfer_type) {
     memcpy(hash_key, other.hash_key, XXH3_128BITS_HASH_VALUE_LEN);
 
@@ -203,6 +214,8 @@ class BlockTransferInfo final {
     src_block_id = other.src_block_id;
     dst_block_id = other.dst_block_id;
     block_type = other.block_type;
+    store_page = other.store_page;
+    store_prefix = other.store_prefix;
     transfer_type = other.transfer_type;
     memcpy(hash_key, other.hash_key, XXH3_128BITS_HASH_VALUE_LEN);
     return *this;
@@ -212,6 +225,8 @@ class BlockTransferInfo final {
     src_block_id = other.src_block_id;
     dst_block_id = other.dst_block_id;
     block_type = other.block_type;
+    store_page = other.store_page;
+    store_prefix = std::move(other.store_prefix);
     transfer_type = other.transfer_type;
     memcpy(hash_key, other.hash_key, XXH3_128BITS_HASH_VALUE_LEN);
 
@@ -427,11 +442,6 @@ class GraphInput final {
   torch::Tensor tiling_data;
 #if defined(USE_NPU)
   torch::Tensor paged_attention_mask;
-#endif
-#if defined(USE_DCU)
-  bool use_dense_flash_attention = false;
-#endif
-#if defined(USE_NPU)
   std::shared_ptr<npu::AclGraphTaskUpdateContext> acl_graph_task_update_context;
 #endif
   torch::Tensor input_tokens_override;
@@ -443,11 +453,6 @@ class GraphInput final {
 #if defined(USE_NPU)
     out.paged_attention_mask =
         safe_to(paged_attention_mask, device, /*non_blocking=*/true);
-#endif
-#if defined(USE_DCU)
-    out.use_dense_flash_attention = use_dense_flash_attention;
-#endif
-#if defined(USE_NPU)
     out.acl_graph_task_update_context = acl_graph_task_update_context;
 #endif
     out.input_tokens_override =

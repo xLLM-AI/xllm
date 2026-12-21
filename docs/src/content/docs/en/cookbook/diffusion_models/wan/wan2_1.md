@@ -1,6 +1,6 @@
 ---
 title: "Wan2.1"
-description: "Python and libtorch DiT execution for Wan2.1-I2V-14B"
+description: "Python DiT execution for Wan2.1-I2V-14B"
 ---
 
 ## Checkpoint and dependencies
@@ -39,10 +39,9 @@ xllm serve \
   --max_body_size=2147483648 --logtostderr=true
 ```
 
-Set `--model_impl=libtorch` to use the libtorch pipeline. The Python pipeline
-uses eager execution. TP shards attention
-and FFN weights; SP shards video tokens. `TP * SP` must divide the 40
-attention heads, and TP must divide the FFN width. Set CFG, DP, and text
+Wan2.1 I2V requires `--model_impl=python` and eager execution. TP shards the
+attention and FFN weights. SP shards video tokens. `TP * SP` must divide the
+40 attention heads, and TP must divide the FFN width. Set CFG, DP, and text
 encoder TP to 1.
 
 ### Spatially parallel VAE encoding and decoding

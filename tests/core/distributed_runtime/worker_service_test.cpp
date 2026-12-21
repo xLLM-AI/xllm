@@ -33,9 +33,12 @@ limitations under the License.
 #include <vector>
 
 #include "core/framework/config/execution_config.h"
+#include "core/framework/parallel_state/parallel_args.h"
 #include "core/platform/stream.h"
 #include "core/runtime/options.h"
 #include "core/runtime/worker_residency_state.h"
+#include "core/util/hash_util.h"
+#include "kv_cache.pb.h"
 
 namespace xllm {
 
@@ -385,6 +388,48 @@ class CountingClosure final : public google::protobuf::Closure {
   std::atomic<int32_t> run_count_{0};
   std::promise<void> completed_;
 };
+
+TEST(WorkerServiceTransferTest, IndependentStoreWritebacksCanOverlap) {
+  using namespace std::chrono_literals;
+  // Hold one H2G task at RPC completion. The second batch must still finish
+  // on the same Worker, regardless of how long the first callback takes.
+  class HeldCompletion final : public google::protobuf::Closure {
+   public:
+    void Run() override {
+      entered.set_value();
+      EXPECT_EQ(release.get_future().wait_for(10s), std::future_status::ready);
+    }
+    std::promise<void> entered;
+    std::promise<void> release;
+  } first;
+  CountingClosure second;
+  std::array<brpc::Controller, 2> controllers;
+  std::array<proto::TransferStatus, 2> responses;
+  proto::BlockTransferInfos request;
+  request.set_transfer_type(proto::H2G);
+  auto* block = request.add_transfer_infos();
+  block->set_dst_block_id(-1);
+  block->set_hash_key(std::string(XXH3_128BITS_HASH_VALUE_LEN, 'a'));
+
+  runtime::Options options;
+  options.backend("llm").host_blocks_factor(4).enable_kvcache_store(true);
+  const torch::Device device("npu:0");
+  const ParallelArgs parallel(
+      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
+  WorkerService service(
+      options,
+      device,
+      std::make_unique<Worker>(parallel, device, options, WorkerType::LLM));
+  service.TransferBlocks(&controllers[0], &request, &responses[0], &first);
+  ASSERT_EQ(first.entered.get_future().wait_for(5s), std::future_status::ready);
+  block->set_src_block_id(1);
+  block->set_hash_key(std::string(XXH3_128BITS_HASH_VALUE_LEN, 'b'));
+  service.TransferBlocks(&controllers[1], &request, &responses[1], &second);
+  EXPECT_EQ(second.get_future().wait_for(5s), std::future_status::ready);
+  first.release.set_value();
+  EXPECT_FALSE(controllers[0].Failed());
+  EXPECT_FALSE(controllers[1].Failed());
+}
 
 template <typename Request, typename Response>
 using ModelRpc = void (WorkerService::*)(google::protobuf::RpcController*,

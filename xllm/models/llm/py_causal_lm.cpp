@@ -249,10 +249,16 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   model_config.attr(/*key=*/"pop")(/*key=*/"max_concurrent_prefills_per_dp");
   model_config["dtype"] = options_.dtype().toScalarType();
   model_config["model_path"] = context.get_model_path();
-  model_config["num_decode_tokens_per_req"] =
-      context.num_decode_tokens_per_req();
   model_config["requires_kpool_tail_cache"] =
       uses_compressed_kpool_tail_cache(model_args);
+  if (is_deepseek_v4_family(model_type)) {
+    const auto& tables = context.cache_tables();
+    model_config["cache_history_ratios"] = tables.history_ratios();
+    if (is_v41) {
+      model_config["decoder_swa_start_layer"] =
+          tables.decoder_swa_start_layer();
+    }
+  }
   py::dict parallel_config;
   parallel_config["world_size"] = parallel_args.world_size();
   parallel_config["tp_size"] = tp_size;
@@ -270,6 +276,8 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   parallel_config["layerwise_split_size"] = layerwise_split_size;
   parallel_config["layerwise_split_rank"] = layerwise_split_rank;
   py::dict constructor_config = model_config.attr(/*key=*/"copy")();
+  constructor_config["num_speculative_tokens"] =
+      context.num_speculative_tokens();
   constructor_config["enable_engram_host_offload"] =
       ModelConfig::get_instance().enable_engram_host_offload();
   constructor_config["enable_dsa_multi_stream"] =
@@ -311,9 +319,6 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   if (model_type == "deepseek_v4" && !context.is_draft_engine() &&
       context.num_speculative_tokens() > 0) {
     py_model_.attr(/*key=*/"model").attr(/*key=*/"capture_pre_hc_head") = true;
-  }
-  if (uses_deepseek_v4_cache_layout(model_type)) {
-    model_config["cache_history_ratios"] = context.cache_history_ratios();
   }
   model_config_ = std::move(model_config);
   parallel_config_ = std::move(parallel_config);

@@ -60,12 +60,6 @@ class DeepseekV2AttentionImpl : public torch::nn::Module {
   DeepseekV2AttentionImpl() = default;
   explicit DeepseekV2AttentionImpl(const ModelContext& context,
                                    bool enable_indexer = true);
-  DeepseekV2AttentionImpl(const ModelArgs& args,
-                          const QuantArgs& quant_args,
-                          const ParallelArgs& parallel_args,
-                          const torch::TensorOptions& options,
-                          const OptimizationConfig& optimization_config,
-                          bool enable_indexer = true);
 
   ForwardResult forward(const torch::Tensor& positions,
                         const torch::Tensor& hidden_states,
@@ -150,7 +144,7 @@ class DeepseekV2AttentionImpl : public torch::nn::Module {
   bool has_indexer_ = false;
   bool use_kpool_indexer_ = false;
   bool has_trans_ = false;
-  bool interleaved_ = false;
+  static constexpr bool interleaved_ = true;
   double eps_;
   int64_t qk_head_dim_;
   int64_t v_head_dim_;

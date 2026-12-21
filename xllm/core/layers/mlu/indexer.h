@@ -59,7 +59,6 @@ class IndexerImpl : public torch::nn::Module {
               int64_t qk_rope_head_dim,
               int64_t index_topk,
               int64_t q_lora_rank,
-              bool enable_fused_qk,
               const std::shared_ptr<RotaryEmbeddingBase>& rotary_emb,
               const QuantArgs& quant_args,
               const ParallelArgs& parallel_args,
@@ -122,7 +121,6 @@ class IndexerImpl : public torch::nn::Module {
   int64_t rope_head_dim_;
   int64_t index_topk_;
   float softmax_scale_;
-  bool enable_fused_qk_;
   // Linear layers using ReplicatedLinear
   ReplicatedLinear wq_b_{nullptr};
   ReplicatedLinear wk_{nullptr};

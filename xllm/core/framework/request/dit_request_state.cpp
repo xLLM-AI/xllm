@@ -41,18 +41,15 @@ bool DiTGenerationParams::to_proto(
   }
   proto_params->set_max_sequence_length(max_sequence_length);
   proto_params->set_strength(strength);
-  proto_params->set_enable_cfg_renorm(enable_cfg_renorm);
-  proto_params->set_cfg_renorm_min(cfg_renorm_min);
   proto_params->set_num_frames(num_frames);
   proto_params->set_video_fps(video_fps);
   proto_params->set_guidance_scale_2(guidance_scale_2);
   proto_params->set_seconds(seconds);
+  proto_params->set_use_exact_duration(use_exact_duration);
+  proto_params->set_control_id(control_id);
   proto_params->set_boundary_ratio(boundary_ratio);
   proto_params->set_flow_shift(flow_shift);
   proto_params->set_num_videos_per_prompt(num_videos_per_prompt);
-  proto_params->set_audio_duration_frames(audio_duration_frames);
-  proto_params->set_audio_steps(audio_steps);
-  proto_params->set_audio_guidance_method(audio_guidance_method);
   proto_params->set_audio_sampling_rate(audio_sampling_rate);
   return true;
 }
@@ -81,24 +78,15 @@ bool DiTGenerationParams::from_proto(
   }
   decoded_params.max_sequence_length = proto_params.max_sequence_length();
   decoded_params.strength = proto_params.strength();
-  decoded_params.enable_cfg_renorm = proto_params.enable_cfg_renorm();
-  decoded_params.cfg_renorm_min = proto_params.cfg_renorm_min();
   decoded_params.num_frames = proto_params.num_frames();
   decoded_params.video_fps = proto_params.video_fps();
   decoded_params.guidance_scale_2 = proto_params.guidance_scale_2();
   decoded_params.seconds = proto_params.seconds();
+  decoded_params.use_exact_duration = proto_params.use_exact_duration();
+  decoded_params.control_id = proto_params.control_id();
   decoded_params.boundary_ratio = proto_params.boundary_ratio();
   decoded_params.flow_shift = proto_params.flow_shift();
   decoded_params.num_videos_per_prompt = proto_params.num_videos_per_prompt();
-  if (proto_params.has_audio_duration_frames()) {
-    decoded_params.audio_duration_frames = proto_params.audio_duration_frames();
-  }
-  if (proto_params.has_audio_steps()) {
-    decoded_params.audio_steps = proto_params.audio_steps();
-  }
-  if (proto_params.has_audio_guidance_method()) {
-    decoded_params.audio_guidance_method = proto_params.audio_guidance_method();
-  }
   if (proto_params.has_audio_sampling_rate()) {
     decoded_params.audio_sampling_rate = proto_params.audio_sampling_rate();
   }

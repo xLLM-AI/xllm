@@ -22,6 +22,7 @@ limitations under the License.
 #include "attention_metadata_builder.h"
 #include "core/common/constants.h"
 #include "core/framework/model/seq_lens.h"
+#include "core/kv_cache/layout/cache_table_layout.h"
 #include "dsa_metadata.h"
 #include "framework/model/model_params.h"
 
@@ -187,14 +188,17 @@ void process_swa_group(const torch::Tensor& raw_bt,
 
 void DSAMetadataBuilder::build_cache_info(
     std::span<const int32_t> layer_ratios,
-    std::span<const int32_t> history_ratios,
+    const CacheTableLayout& cache_tables,
     int32_t block_size,
     std::vector<std::vector<DSACacheInfo>>& caches_info,
     std::vector<DSAGroupInfo>& group_infos) {
   const DSACacheInfo swa{0, DSACacheType::SLIDING_WINDOW, 1, block_size};
-  group_infos = {{swa.type, swa.ratio, block_size}};
-  for (const int32_t ratio : history_ratios) {
-    group_infos.emplace_back(DSACacheType::TOKEN, ratio, block_size);
+  group_infos.clear();
+  group_infos.reserve(cache_tables.slots().size());
+  for (const auto& slot : cache_tables.slots()) {
+    const auto type = slot.pool == BlockType::SWA ? DSACacheType::SLIDING_WINDOW
+                                                  : DSACacheType::TOKEN;
+    group_infos.emplace_back(type, slot.compression_ratio, block_size);
   }
 
   caches_info.resize(layer_ratios.size());
@@ -204,13 +208,10 @@ void DSAMetadataBuilder::build_cache_info(
       caches_info[layer] = {swa};
       continue;
     }
-    const auto table =
-        std::find(history_ratios.begin(), history_ratios.end(), ratio);
-    CHECK(table != history_ratios.end())
-        << "Missing C" << ratio << " block table for layer " << layer;
-    const int32_t group =
-        1 + static_cast<int32_t>(table - history_ratios.begin());
-    const DSACacheInfo token{group, DSACacheType::TOKEN, ratio, block_size};
+    const DSACacheInfo token{cache_tables.history_slot(ratio),
+                             DSACacheType::TOKEN,
+                             ratio,
+                             block_size};
     if (ratio == 4) {
       // Compressed KV, index and scale use C4. Accumulators use SWA.
       caches_info[layer] = {token, token, swa, swa, swa, swa, swa, token};

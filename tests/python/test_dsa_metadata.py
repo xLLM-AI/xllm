@@ -31,6 +31,7 @@ from xllm.python.attention.dsa_metadata import (
     READ_TABLE_LAYOUT_RING,
     DsaMetadataBuilder,
     build_cache_specs,
+    build_deepseek_v41_cache_config,
     last_ring_writes,
 )
 
@@ -82,6 +83,62 @@ def test_reject_missing_history_table() -> None:
 def test_build_cache_specs_does_not_silently_accept_unknown_ratio() -> None:
     with pytest.raises(ValueError, match="unsupported DeepSeek-V4 compression ratio"):
         build_cache_specs([2], 128, 1)
+
+
+@pytest.mark.parametrize("history_ratios", [[128, 4], [4, 4], [2]])
+def test_v4_rejects_invalid_exported_history_tables(history_ratios: list[int]) -> None:
+    with pytest.raises(ValueError, match="DeepSeek-V4 history table order"):
+        build_cache_specs([4], block_size=128, n_layers=1, history_ratios=history_ratios)
+
+
+@pytest.mark.parametrize("history_ratios", [[1], [1, 1, 2], [2, 1]])
+def test_v41_rejects_invalid_exported_history_tables(history_ratios: list[int]) -> None:
+    with pytest.raises(ValueError, match="DeepSeek-V4.1 history tables"):
+        build_deepseek_v41_cache_config([2, 1], [0, 1], 128, 2, history_ratios=history_ratios)
+
+
+def test_v41_rejects_unsupported_source_ratio() -> None:
+    with pytest.raises(ValueError, match="kv source layer 0"):
+        build_deepseek_v41_cache_config([4], [0], 128, 1)
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_v41_single_history_table_supplies_key_and_index(ratio: int) -> None:
+    config = build_deepseek_v41_cache_config([0, ratio], [1], 128, 2, history_ratios=[ratio])
+    builder = DsaMetadataBuilder(*config, read_table_layout=READ_TABLE_LAYOUT_RING)
+    dsa = builder.build(
+        multi_block_tables=[torch.tensor([[block]], dtype=torch.int32) for block in (10, 41)],
+        kv_seq_lens=[128],
+        q_cu_seq_lens=[0, 1],
+        positions=torch.tensor([127], dtype=torch.int64),
+    )
+
+    for cache in (0, 1):
+        assert dsa.slot_mappings[1][cache].tolist() == [41 * 128 + 128 // ratio - 1]
+    assert dsa.slot_mappings[1][2].tolist() == [10 * 128 + 127]
+
+
+def test_v41_uses_exported_history_and_decoder_window_tables() -> None:
+    config = build_deepseek_v41_cache_config(
+        compress_ratios=[2, 4, 1],
+        kv_source_layer_ids=[2, 0],
+        sliding_window=128,
+        n_layers=3,
+        decoder_swa_start_layer=2,
+        history_ratios=[1, 2],
+    )
+    builder = DsaMetadataBuilder(*config, read_table_layout=READ_TABLE_LAYOUT_RING)
+    dsa = builder.build(
+        multi_block_tables=[torch.tensor([[block]], dtype=torch.int32) for block in (10, 41, 3, 7)],
+        kv_seq_lens=[128],
+        q_cu_seq_lens=[0, 1],
+        positions=torch.tensor([127], dtype=torch.int64),
+    )
+
+    assert dsa.slot_mappings[0][0].tolist() == [3 * 128 + 63]
+    assert dsa.slot_mappings[1][0].tolist() == [10 * 128 + 127]
+    assert dsa.slot_mappings[2][0].tolist() == [41 * 128 + 127]
+    assert dsa.slot_mappings[2][2].tolist() == [7 * 128 + 127]
 
 
 def _make_builder() -> DsaMetadataBuilder:
@@ -205,7 +262,6 @@ def test_empty_batch_preserves_cpp_zero_length_buffers() -> None:
 
     assert dsa.actual_seq_lengths_query.tolist() == [0]
     assert dsa.kv_cu_seq_lens.tolist() == [0]
-    assert dsa.max_query_len == 0
     assert dsa.max_seq_len == 0
     assert not dsa.compressed_positions
 

@@ -35,6 +35,9 @@ DiTForwardInput DiTBatch::prepare_forward_input() {
 }
 
 void DiTBatch::process_forward_output(const DiTForwardOutput& output) {
+  if (auto active = control(); active && active->cancelled.load()) {
+    return;
+  }
   CHECK(request_vec_.size() == output.tensors.size());
   CHECK(output.audio_tensors.empty() ||
         output.audio_tensors.size() == output.tensors.size());

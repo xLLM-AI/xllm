@@ -52,6 +52,15 @@ void ConcurrentBlockManagerImpl::free(int32_t block_id) {
   inner_->free(block_id);
 }
 
+Block ConcurrentBlockManagerImpl::acquire_cached(const XXH3Key& hash) {
+  std::lock_guard lock(mutex_);
+  auto block = inner_->acquire_cached(hash);
+  if (block.is_valid()) {
+    block.set_manager(this);
+  }
+  return block;
+}
+
 std::vector<Block> ConcurrentBlockManagerImpl::allocate_shared(
     const Slice<int32_t>& token_ids,
     const Slice<Block>& existed_shared_blocks,

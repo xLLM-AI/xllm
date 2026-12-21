@@ -24,7 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "common/types.h"
-#include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/transfer/prefetch_result.h"
 #include "runtime/forward_params.h"
 
@@ -38,7 +38,7 @@ class CommChannel {
 
   virtual bool hello() = 0;
 
-  virtual bool allocate_kv_cache(const KVCacheShape& kv_cache_shape) = 0;
+  virtual bool allocate_kv_cache(const KVCacheAllocation& allocation) = 0;
 
   virtual void get_store_key_layout(proto::StoreKeyLayout* layout) = 0;
 
@@ -88,7 +88,7 @@ class CommChannel {
   virtual bool process_group_test() = 0;
 
   virtual bool allocate_kv_cache_with_transfer(
-      const KVCacheShape& kv_cache_shape) = 0;
+      const KVCacheAllocation& allocation) = 0;
 
   virtual void transfer_kv_blocks(
       const std::vector<BlockTransferInfo>& block_transfer_info,

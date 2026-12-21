@@ -36,6 +36,30 @@ cc_test(
 cc_test(
   NO_NPU_RUNTIME
   NAME
+    kv_cache_allocation_codec_test
+  SRCS
+    kv_cache_allocation_codec_test.cpp
+  DEPS
+    :worker_model_codec
+    :runtime
+    GTest::gtest_main
+)
+
+cc_test(
+  NO_NPU_RUNTIME
+  NAME
+    kv_cache_allocation_test
+  SRCS
+    kv_cache_allocation_test.cpp
+  DEPS
+    :distributed_runtime
+    :static_kv_tensor_allocator
+    GTest::gtest_main
+)
+
+cc_test(
+  NO_NPU_RUNTIME
+  NAME
     kv_transfer_topology_test
   SRCS
     kv_transfer_topology_test.cpp
@@ -101,6 +125,17 @@ cc_test(
     model_residency_coordinator_test
   SRCS
     model_residency_coordinator_test.cpp
+  DEPS
+    :distributed_runtime
+    GTest::gtest_main
+)
+
+cc_test(
+  NO_NPU_RUNTIME
+  NAME
+    kv_capacity_planner_test
+  SRCS
+    kv_capacity_planner_test.cpp
   DEPS
     :distributed_runtime
     GTest::gtest_main

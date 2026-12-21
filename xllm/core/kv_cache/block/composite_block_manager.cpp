@@ -32,11 +32,17 @@ limitations under the License.
 #include "core/kv_cache/block/linear_state_block_manager.h"
 #include "core/kv_cache/block/sliding_window_block_manager.h"
 #include "core/kv_cache/layout/cache_restore.h"
+#include "core/kv_cache/layout/cache_table_layout.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 
 namespace xllm {
 
 namespace {
+
+const CacheTableSlot* decoder_window(const BlockManager::Options& options) {
+  const auto& tables = options.cache_tables();
+  return tables ? tables->decoder_window() : nullptr;
+}
 
 // The logical cursor bounds the scheduled contents; the attached producer
 // independently controls readability. Confirmed tokens provide hash lookahead.
@@ -72,25 +78,6 @@ void publish_blocks(Sequence& seq,
       seq.block_hashes(static_cast<uint32_t>(block_size), num_lookahead_tokens),
       producer);
   kv.set_num_cached_blocks(id, end);
-}
-
-std::optional<BlockType> legacy_block_type(
-    const PagedCachePartition& partition) {
-  if (partition.is_sliding_window()) {
-    return BlockType::SWA;
-  }
-  switch (partition.compression_ratio()) {
-    case 1:
-      return BlockType::C1;
-    case 2:
-      return BlockType::C2;
-    case 4:
-      return BlockType::C4;
-    case 128:
-      return BlockType::C128;
-    default:
-      return std::nullopt;
-  }
 }
 
 // Wrap the leaf in a concurrency adapter when sequence-level calls may run
@@ -355,16 +342,22 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
     return leaves;
   }
 
+  const auto& tables = options.cache_tables();
+  // A standalone partition set can contain several leaves in one pool.
+  // Only unambiguous pool aliases can serve legacy callers.
   std::map<BlockType, size_t> binding_counts;
-  for (const auto& partition : options.grouped_partitions()) {
-    const std::optional<BlockType> category = legacy_block_type(partition);
-    if (category.has_value()) {
-      ++binding_counts[*category];
+  if (!tables) {
+    for (const auto& partition : partitions) {
+      if (const auto pool = CacheTableLayout::grouped_pool(partition)) {
+        ++binding_counts[*pool];
+      }
     }
   }
-  for (const auto& partition : options.grouped_partitions()) {
+  for (const auto& partition : partitions) {
     BlockManager::Options opts = options;
-    const std::optional<BlockType> key = legacy_block_type(partition);
+    const std::optional<BlockType> key =
+        tables ? tables->pool(partition.id())
+               : CacheTableLayout::grouped_pool(partition);
     const bool sliding = key == BlockType::SWA;
     const bool prefill_only =
         sliding || key == BlockType::C1 || key == BlockType::C2;
@@ -381,13 +374,9 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
           << "swa_num_blocks must be provided by the KV cache estimator";
       opts.num_blocks(options.swa_num_blocks())
           .sliding_window_size(partition.sliding_window());
-      if (options.enable_swa_bounded_replay()) {
+      if (const auto* decoder = decoder_window(options)) {
         auto decoder_opts = opts;
-        // Grouped physical partitions use consecutive ordinals from zero.
-        // The private decoder window follows them and owns no prefix entries.
-        const CachePartitionId decoder_id{
-            partition.id().model_id,
-            static_cast<uint32_t>(options.grouped_partitions().size())};
+        const auto& decoder_id = decoder->partition_id;
         decoder_opts.partition_id(decoder_id).enable_prefix_cache(false);
         CHECK(leaves
                   .emplace(
@@ -404,8 +393,10 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
       opts.num_blocks(options.num_blocks() / partition.compression_ratio());
       leaf = std::make_unique<BlockManagerImpl>(opts);
     }
-    const std::optional<BlockType> legacy_type =
-        key.has_value() && binding_counts.at(*key) == 1 ? key : std::nullopt;
+    auto legacy_type = key;
+    if (!tables && key && binding_counts.at(*key) != 1) {
+      legacy_type.reset();
+    }
     const bool inserted =
         leaves
             .emplace(partition.id(),
@@ -508,6 +499,10 @@ BlockManager* CompositeBlockManager::leaf_of(BlockType type) const {
 }
 
 void CompositeBlockManager::bind_sequence_state(KVCacheState& state) const {
+  if (cache_tier_ == CacheTier::DEVICE &&
+      state.cache_tables() != options_.cache_tables()) {
+    state.bind_cache_tables(options_.cache_tables());
+  }
   for (const auto& [id, entry] : partitions_) {
     state.bind_partition(id, entry.leaf->cache_retention(), entry.legacy_type);
   }
@@ -578,7 +573,7 @@ void CompositeBlockManager::publish_prefix_up_to(
     if (!entry.supports_prefix_cache) {
       continue;
     }
-    if (type == BlockType::SWA && options_.enable_swa_bounded_replay() &&
+    if (type == BlockType::SWA && decoder_window(options_) &&
         kv.kv_cache_tokens_num() < seq->num_prompt_tokens()) {
       continue;
     }
@@ -785,8 +780,8 @@ void CompositeBlockManager::allocate_shared_for_sequence(Sequence* seq) {
   }
   KVCacheState& kv_state = kv_state_for(*seq);
   bind_sequence_state(kv_state);
-  if (((combination_ == LeafCombination::FLAT_KV_LINEAR ||
-        options_.enable_swa_bounded_replay()) &&
+  const bool bounded_replay = decoder_window(options_) != nullptr;
+  if (((combination_ == LeafCombination::FLAT_KV_LINEAR || bounded_replay) &&
        kv_state.prefix_cache_matched()) ||
       kv_state.swa_replay_start().has_value()) {
     return;
@@ -833,7 +828,7 @@ void CompositeBlockManager::allocate_shared_for_sequence(Sequence* seq) {
     }
     case LeafCombination::SWA_COMPRESSED: {
       const size_t replay_suffix_tokens =
-          options_.enable_swa_bounded_replay()
+          bounded_replay
               ? leaf_of(BlockType::SWA)->options().sliding_window_size() +
                     options_.num_speculative_tokens() + 1
               : 0;
@@ -862,7 +857,7 @@ void CompositeBlockManager::allocate_shared_for_sequence(Sequence* seq) {
                 << ", replay_tokens=" << trimmed.safe_hit_tokens - replay_start;
       } else {
         kv_state.set_kv_cache_tokens_num(trimmed.safe_hit_tokens);
-        if (options_.enable_swa_bounded_replay()) {
+        if (bounded_replay) {
           kv_state.set_shared_tokens_num(trimmed.safe_hit_tokens);
           kv_state.set_prefix_cache_matched();
           VLOG_IF(1, trimmed.safe_hit_tokens != 0)

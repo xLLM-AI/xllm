@@ -29,8 +29,6 @@ limitations under the License.
 
 namespace xllm {
 
-ParallelArgs configure_draft_parallel_args(ParallelArgs parallel_args);
-
 class LLMWorkerImpl;
 class ForwardInput;
 
@@ -46,13 +44,19 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
                   int32_t random_seed,
                   MasterStatus master_status) override;
 
-  bool allocate_kv_cache(const KVCacheShape& kv_cache_shape) override;
+  bool has_draft_cache() const override { return true; }
+  std::shared_ptr<const ModelCacheLayout> resolve_cache_layout(
+      const KVCacheShape& shape,
+      std::optional<bool> use_npu_nz_layout,
+      CacheNamespace cache_namespace) const override;
+
+  bool allocate_kv_cache(const KVCacheAllocation& allocation) override;
 
   std::optional<ForwardOutput> step(const ForwardInput& input) override;
 
 #if defined(USE_NPU) || defined(USE_MLU)
   bool allocate_kv_cache_with_transfer(
-      const KVCacheShape& kv_cache_shape) override;
+      const KVCacheAllocation& allocation) override;
 #endif
 
  protected:
@@ -65,23 +69,26 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
                            const torch::Device& device,
                            const runtime::Options& options,
                            WorkerType worker_type,
-                           const ParallelArgs& draft_parallel_args,
+                           ParallelArgs draft_parallel_args,
                            const runtime::Options& draft_opts);
 
-  // Reuse grouped pool counts; otherwise use the draft's geometry and DP-local
-  // TP size, borrowing only the target's block count.
+  // Only shape-only peers omit the draft allocation.
   virtual KVCacheShape draft_kv_cache_shape(
       const KVCacheShape& target_kv_cache_shape) const;
-
-  virtual EmbeddingCache::Retention embedding_retention() const;
 
   std::tuple<int64_t, int64_t> estimate_kv_cache_capacity() override;
 
   void prepare_hierarchy_kv_transfers();
   void finalize_hierarchy_kv_transfers();
 
-  void write_target_prefill_context(const ForwardInput& input,
-                                    ForwardOutput& output);
+  ForwardOutput run_target_prefill(
+      const ForwardInput& input,
+      ForwardInput& processed_input,
+      ForwardCompletion completion = ForwardCompletion::CALLER_RETAINS_INPUT);
+
+  Slice<int64_t> prepare_target_prefill_output(ForwardOutput& output);
+
+  void validate_decode_input(const ForwardInput& input) const;
 
   void update_decode_step_input(
       ForwardInput& input,
@@ -90,14 +97,6 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   // Caller holds the compute stream after waiting for the validate metadata.
   void prepare_verify_token_ids(ForwardInput& validate_input,
                                 const torch::Tensor& draft_token_ids);
-
-  std::optional<ForwardOutput> step_no_sync(
-      WorkerImpl& worker,
-      const ForwardInput& input,
-      ForwardInput& processed_input,
-      Stream* prepare_stream,
-      WorkerImpl::ForwardCompletion completion =
-          WorkerImpl::ForwardCompletion::CALLER_RETAINS_INPUT);
 
   std::optional<ForwardOutput> run_draft_forward(
       const ForwardInput& input,
@@ -108,9 +107,6 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
                                    ForwardInput& target_forward_input,
                                    Stream* prepare_stream = nullptr);
 
-  std::vector<int32_t> read_accepted_prefix_lengths(
-      const ModelParams& params) const;
-
   void broadcast_spec_tokens(torch::Tensor& tokens) const;
   void maybe_broadcast_spec_tokens(torch::Tensor& tokens,
                                    SamplingMode sampling_mode) const;
@@ -119,7 +115,7 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
 
 #if defined(USE_NPU)
   void prepare_draft_padding(ModelParams& params,
-                             bool acquire_graph_capture_lock = false);
+                             bool acquire_graph_capture_lock);
   DpEpPaddingCache dp_ep_padding_cache_{2};
 #endif
   std::unique_ptr<EmbeddingCache> embedding_cache_;
@@ -127,11 +123,11 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   DraftVocabMapping draft_vocab_;
 
  private:
-  void allocate_draft_kv_cache(const KVCacheShape& shape,
+  void allocate_draft_kv_cache(const KVCacheAllocation& allocation,
                                const std::shared_ptr<KVTransfer>& transfer);
   void prepare_shared_pd_kv_transfer();
   void finish_kv_cache_allocation(int64_t blocks);
-  bool allocate_pools(const KVCacheShape& kv_cache_shape, bool with_transfer);
+  bool allocate_pools(const KVCacheAllocation& allocation, bool with_transfer);
   bool use_orthogonal_cp_consensus() const;
 };
 

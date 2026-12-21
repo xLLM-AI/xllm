@@ -15,12 +15,10 @@ limitations under the License.
 
 #pragma once
 
-#include <folly/Function.h>
-
-#include <functional>
+#include <folly/Executor.h>
 
 namespace xllm {
 
-using KVCacheLookupExecutor = std::function<void(folly::Function<void()>)>;
+using KVCacheLookupExecutor = folly::Executor::KeepAlive<>;
 
 }  // namespace xllm

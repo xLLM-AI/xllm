@@ -23,6 +23,7 @@ limitations under the License.
 #include <cstdint>
 
 #include "common/global_flags.h"
+#include "core/distributed_runtime/kv_cache_allocation_codec.h"
 #include "core/distributed_runtime/worker_model_codec.h"
 #include "core/kv_cache/transfer/kv_transport_codec.h"
 #include "core/runtime/forward_input_encoding.h"
@@ -46,6 +47,8 @@ bool RpcChannel::init_brpc(const std::string& server_address) {
 }
 
 bool RpcChannel::hello() {
+  cache_allocation_version_.reset();
+  supports_draft_cache_allocation_ = false;
   proto::Status req;
   proto::Status resp;
   brpc::Controller cntl;
@@ -55,6 +58,10 @@ bool RpcChannel::hello() {
   if (cntl.Failed() || !resp.ok()) {
     LOG(ERROR) << "Hello request failed: " << cntl.ErrorText();
     return false;
+  }
+  if (resp.has_cache_allocation_version()) {
+    cache_allocation_version_ = resp.cache_allocation_version();
+    supports_draft_cache_allocation_ = resp.supports_draft_cache_allocation();
   }
   return true;
 }
@@ -76,24 +83,48 @@ bool RpcChannel::check_health() {
   return resp.ok();
 }
 
-bool RpcChannel::allocate_kv_cache(const KVCacheShape& kv_cache_shape) {
-  if (!kv_cache_shape.has_key_cache_shape() ||
-      kv_cache_shape.key_cache_shape().empty()) {
-    LOG(ERROR) << "allocate_kv_cache failed: key cache shape is empty";
+bool RpcChannel::allocate_kv_cache(const KVCacheAllocation& allocation) {
+  return send_kv_cache_request(allocation, /*with_transfer=*/false);
+}
+
+bool RpcChannel::allocate_kv_cache_with_transfer(
+    const KVCacheAllocation& allocation) {
+  return send_kv_cache_request(allocation, /*with_transfer=*/true);
+}
+
+bool RpcChannel::send_kv_cache_request(const KVCacheAllocation& allocation,
+                                       bool with_transfer) {
+  if (allocation.layout &&
+      cache_allocation_version_ != KVCacheAllocationCodec::kVersion) {
+    LOG(ERROR) << "Worker does not support KV cache allocation v"
+               << KVCacheAllocationCodec::kVersion;
     return false;
   }
+  if (allocation.draft && !supports_draft_cache_allocation_) {
+    LOG(ERROR) << "Worker does not support draft KV cache allocation";
+    return false;
+  }
+  const KVCacheAllocationCodec codec;
   proto::AllocateKVCacheRequest request;
-  kv_cache_shape.to_proto(request.mutable_kv_cache_shape());
-
-  proto::Status s;
-  brpc::Controller cntl;
-  stub_->AllocateKVCache(&cntl, &request, &s, nullptr);
-
-  if (cntl.Failed() || !s.ok()) {
-    LOG(ERROR) << "allocate_kv_cache failed: " << cntl.ErrorText();
+  const Status status = codec.encode(allocation, &request);
+  if (!status.ok()) {
+    LOG(ERROR) << status.message();
     return false;
   }
 
+  proto::Status response;
+  brpc::Controller cntl;
+  if (with_transfer) {
+    stub_->AllocateKVCacheWithTransfer(&cntl, &request, &response, nullptr);
+  } else {
+    stub_->AllocateKVCache(&cntl, &request, &response, nullptr);
+  }
+  if (cntl.Failed() || !response.ok()) {
+    LOG(ERROR) << (with_transfer ? "AllocateKVCacheWithTransfer"
+                                 : "AllocateKVCache")
+               << " failed: " << cntl.ErrorText();
+    return false;
+  }
   return true;
 }
 
@@ -274,28 +305,6 @@ bool RpcChannel::process_group_test() {
   stub_->ProcessGroupTest(&cntl, &req, &s, nullptr);
   if (cntl.Failed() || !s.ok()) {
     LOG(ERROR) << "process_group_test failed: " << cntl.ErrorText();
-    return false;
-  }
-  return true;
-}
-
-bool RpcChannel::allocate_kv_cache_with_transfer(
-    const KVCacheShape& kv_cache_shape) {
-  if (!kv_cache_shape.has_key_cache_shape() ||
-      kv_cache_shape.key_cache_shape().empty()) {
-    LOG(ERROR)
-        << "AllocateKVCacheWithTransfer failed: key cache shape is empty";
-    return false;
-  }
-  proto::AllocateKVCacheRequest request;
-  kv_cache_shape.to_proto(request.mutable_kv_cache_shape());
-
-  proto::Status s;
-  brpc::Controller cntl;
-  stub_->AllocateKVCacheWithTransfer(&cntl, &request, &s, nullptr);
-
-  if (cntl.Failed() || !s.ok()) {
-    LOG(ERROR) << "AllocateKVCacheWithTransfer failed: " << cntl.ErrorText();
     return false;
   }
   return true;

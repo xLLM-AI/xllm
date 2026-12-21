@@ -65,6 +65,7 @@ int main(int argc, char* argv[]) {
       argv[protocol::kIndexerCacheDtypeArgumentIndex]);
   auto& kv_cache_config = xllm::KVCacheConfig::get_instance();
   kv_cache_config.block_size(*block_size)
+      .kv_cache_dtype(argv[protocol::kKvCacheDtypeArgumentIndex])
       .indexer_cache_dtype(indexer_cache_dtype)
       .enable_prefix_cache(*enable_prefix_cache);
   kv_cache_config.validate();
@@ -191,6 +192,13 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
+  const auto enable_return_mm_full_embeddings = protocol::parse_bool(
+      argv[protocol::kEnableReturnMmFullEmbeddingsArgumentIndex]);
+  if (!enable_return_mm_full_embeddings) {
+    LOG(ERROR) << "Spawn worker expects 0 or 1 for full multimodal embeddings.";
+    return 1;
+  }
+
   std::string master_node_addr = std::string(argv[1]);
   int32_t local_rank = atoi(argv[2]);
   int32_t device_idx = atoi(argv[5]);
@@ -236,6 +244,7 @@ int main(int argc, char* argv[]) {
                                            *chunked_prefill,
                                            *fair_token_budget);
   runner_options.block_size(kv_cache_config.block_size())
+      .kv_cache_dtype(kv_cache_config.kv_cache_dtype())
       .indexer_cache_dtype(kv_cache_config.indexer_cache_dtype())
       .backend(backend)
       .profile_backend(profile_backend)
@@ -286,6 +295,7 @@ int main(int argc, char* argv[]) {
       .max_tokens_for_graph_mode(max_tokens_for_graph_mode)
       .enable_prefix_cache(kv_cache_config.enable_prefix_cache())
       .task_type(task_type)
+      .enable_return_mm_full_embeddings(*enable_return_mm_full_embeddings)
       .instance_role(instance_role)
       .max_encoder_cache_size(max_encoder_cache_size);
   xllm::load_native_libraries();

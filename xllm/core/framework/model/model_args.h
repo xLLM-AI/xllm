@@ -91,6 +91,9 @@ class MtpArgs final {
   PROPERTY(int32_t, num_nextn_predict_layers) = 0;
   PROPERTY(int64_t, mtp_start_layer_idx) = -1;
   PROPERTY(std::string, mtp_mlp_type) = "moe";
+  PROPERTY(bool, force_torch_first_draft) = false;
+  // Empty keeps the default device draft policy.
+  PROPERTY(std::string, combined_draft_target_type) = "";
 };
 
 // Attention head geometry, excluding backend-specific cache storage padding.
@@ -491,21 +494,9 @@ class VaeArgs final {
   PROPERTY(bool, force_upcast) = true;
   PROPERTY(bool, use_quant_conv) = false;
   PROPERTY(bool, use_post_quant_conv) = false;
-  PROPERTY(int64_t, vae_scale_factor_temporal) = 0;
-  PROPERTY(int64_t, vae_scale_factor_spatial) = 0;
-  PROPERTY(bool, vae_is_residual) = false;
   PROPERTY(float, batch_norm_eps) = 1e-4f;
   PROPERTY(float, batch_norm_momentum) = 0.1f;
   PROPERTY(std::vector<int64_t>, ae_patch_size) = {};
-  PROPERTY(int64_t, base_dim) = 0;
-  PROPERTY(int64_t, z_dim) = 0;
-  PROPERTY(std::vector<int64_t>, dim_mult) = {};
-  PROPERTY(std::vector<double>, attn_scales) = {};
-  PROPERTY(std::vector<bool>, temperal_downsample) = {};
-  PROPERTY(int64_t, num_res_blocks) = 0;
-  PROPERTY(double, dropout) = 0.0;
-  PROPERTY(std::vector<double>, latents_mean) = {};
-  PROPERTY(std::vector<double>, latents_std) = {};
   PROPERTY(std::vector<int64_t>, spatial_downsample_factors) = {};
   PROPERTY(std::vector<int64_t>, temporal_downsample_factors) = {};
   PROPERTY(std::vector<int64_t>, encoder_rates) = {};
@@ -527,23 +518,9 @@ class DitArgs final {
   PROPERTY(float, mlp_ratio) = 3.0f;
   PROPERTY(int, timestep_guidance_channels) = 256;
   PROPERTY(int64_t, patch_size) = 1;
-  PROPERTY(std::vector<int64_t>, wan_patch_size) = { 1, 2, 2 };
-  PROPERTY(bool, cross_attn_norm) = true;
+  PROPERTY(std::vector<int64_t>, video_patch_size) = { 1, 2, 2 };
   PROPERTY(double, eps) = 1e-6;
-  PROPERTY(int64_t, ffn_dim) = 13824;
-  PROPERTY(int64_t, time_freq_dim) = 256;
-  PROPERTY(int64_t, dit_in_channels) = 36;
-  PROPERTY(int64_t, dit_out_channels) = 16;
-  PROPERTY(std::string, qk_norm) = "rms_norm_across_heads";
-  PROPERTY(int64_t, rope_max_seq_len) = 1024;
-  PROPERTY(int64_t, text_embed_dim) = 4096;
-  PROPERTY(int64_t, image_embed_dim) = -1;
-  PROPERTY(int64_t, added_kv_proj_dim) = -1;
-  PROPERTY(int64_t, pos_embed_seq_len) = -1;
   PROPERTY(float, norm_eps) = 1e-5f;
-  PROPERTY(bool, zero_cond_t) = false;
-  PROPERTY(bool, use_additional_t_cond) = false;
-  PROPERTY(bool, use_layer3d_rope) = false;
   PROPERTY(int64_t, text_dim) = 4096;
 };
 
@@ -575,29 +552,6 @@ class SchedulerArgs final {
   PROPERTY(int64_t, base_image_seq_len) = 0;
   PROPERTY(int64_t, max_image_seq_len) = 0;
   PROPERTY(float, shift_terminal) = 0.0f;
-  PROPERTY(float, beta_start) = 0.0001f;
-  PROPERTY(float, beta_end) = 0.02f;
-  PROPERTY(std::string, beta_schedule) = "linear";
-  PROPERTY(std::vector<float>, trained_betas) = {};
-  PROPERTY(int64_t, solver_order) = 2;
-  PROPERTY(std::string, prediction_type) = "flow_prediction";
-  PROPERTY(bool, thresholding) = false;
-  PROPERTY(float, dynamic_thresholding_ratio) = 0.995f;
-  PROPERTY(float, sample_max_value) = 1.0f;
-  PROPERTY(bool, predict_x0) = true;
-  PROPERTY(std::string, solver_type) = "bh2";
-  PROPERTY(bool, lower_order_final) = true;
-  PROPERTY(std::vector<int64_t>, disable_corrector) = {};
-  PROPERTY(bool, use_karras_sigmas) = false;
-  PROPERTY(bool, use_exponential_sigmas) = false;
-  PROPERTY(bool, use_beta_sigmas) = false;
-  PROPERTY(bool, use_flow_sigmas) = true;
-  PROPERTY(float, flow_shift) = 3.0f;
-  PROPERTY(std::string, timestep_spacing) = "linspace";
-  PROPERTY(int64_t, steps_offset) = 0;
-  PROPERTY(std::string, final_sigmas_type) = "zero";
-  PROPERTY(bool, rescale_betas_zero_snr) = false;
-  PROPERTY(std::string, time_shift_type) = "exponential";
 };
 
 struct ModelArgs {
@@ -754,6 +708,8 @@ struct ModelArgs {
   FORWARD_PROPERTY(int32_t, num_nextn_predict_layers, mtp_args);
   FORWARD_PROPERTY(int64_t, mtp_start_layer_idx, mtp_args);
   FORWARD_PROPERTY(std::string, mtp_mlp_type, mtp_args);
+  FORWARD_PROPERTY(bool, force_torch_first_draft, mtp_args);
+  FORWARD_PROPERTY(std::string, combined_draft_target_type, mtp_args);
 
   PROPERTY(IndexerArgs, indexer_args);
 
@@ -997,21 +953,9 @@ struct ModelArgs {
   FORWARD_PROPERTY(bool, force_upcast, vae_args);
   FORWARD_PROPERTY(bool, use_quant_conv, vae_args);
   FORWARD_PROPERTY(bool, use_post_quant_conv, vae_args);
-  FORWARD_PROPERTY(int64_t, vae_scale_factor_temporal, vae_args);
-  FORWARD_PROPERTY(int64_t, vae_scale_factor_spatial, vae_args);
-  FORWARD_PROPERTY(bool, vae_is_residual, vae_args);
   FORWARD_PROPERTY(float, batch_norm_eps, vae_args);
   FORWARD_PROPERTY(float, batch_norm_momentum, vae_args);
   FORWARD_PROPERTY(std::vector<int64_t>, ae_patch_size, vae_args);
-  FORWARD_PROPERTY(int64_t, base_dim, vae_args);
-  FORWARD_PROPERTY(int64_t, z_dim, vae_args);
-  FORWARD_PROPERTY(std::vector<int64_t>, dim_mult, vae_args);
-  FORWARD_PROPERTY(std::vector<double>, attn_scales, vae_args);
-  FORWARD_PROPERTY(std::vector<bool>, temperal_downsample, vae_args);
-  FORWARD_PROPERTY(int64_t, num_res_blocks, vae_args);
-  FORWARD_PROPERTY(double, dropout, vae_args);
-  FORWARD_PROPERTY(std::vector<double>, latents_mean, vae_args);
-  FORWARD_PROPERTY(std::vector<double>, latents_std, vae_args);
   FORWARD_PROPERTY(std::vector<int64_t>, spatial_downsample_factors, vae_args);
   FORWARD_PROPERTY(std::vector<int64_t>, temporal_downsample_factors, vae_args);
   FORWARD_PROPERTY(std::vector<int64_t>, encoder_rates, vae_args);
@@ -1029,23 +973,9 @@ struct ModelArgs {
   FORWARD_PROPERTY(float, mlp_ratio, dit_args);
   FORWARD_PROPERTY(int, timestep_guidance_channels, dit_args);
   FORWARD_PROPERTY(int64_t, patch_size, dit_args);
-  FORWARD_PROPERTY(std::vector<int64_t>, wan_patch_size, dit_args);
-  FORWARD_PROPERTY(bool, cross_attn_norm, dit_args);
+  FORWARD_PROPERTY(std::vector<int64_t>, video_patch_size, dit_args);
   FORWARD_PROPERTY(double, eps, dit_args);
-  FORWARD_PROPERTY(int64_t, ffn_dim, dit_args);
-  FORWARD_PROPERTY(int64_t, time_freq_dim, dit_args);
-  FORWARD_PROPERTY(int64_t, dit_in_channels, dit_args);
-  FORWARD_PROPERTY(int64_t, dit_out_channels, dit_args);
-  FORWARD_PROPERTY(std::string, qk_norm, dit_args);
-  FORWARD_PROPERTY(int64_t, rope_max_seq_len, dit_args);
-  FORWARD_PROPERTY(int64_t, text_embed_dim, dit_args);
-  FORWARD_PROPERTY(int64_t, image_embed_dim, dit_args);
-  FORWARD_PROPERTY(int64_t, added_kv_proj_dim, dit_args);
-  FORWARD_PROPERTY(int64_t, pos_embed_seq_len, dit_args);
   FORWARD_PROPERTY(float, norm_eps, dit_args);
-  FORWARD_PROPERTY(bool, zero_cond_t, dit_args);
-  FORWARD_PROPERTY(bool, use_additional_t_cond, dit_args);
-  FORWARD_PROPERTY(bool, use_layer3d_rope, dit_args);
   FORWARD_PROPERTY(int64_t, text_dim, dit_args);
 
   PROPERTY(T5Args, t5_args);
@@ -1069,29 +999,6 @@ struct ModelArgs {
   FORWARD_PROPERTY(int64_t, base_image_seq_len, scheduler_args);
   FORWARD_PROPERTY(int64_t, max_image_seq_len, scheduler_args);
   FORWARD_PROPERTY(float, shift_terminal, scheduler_args);
-  FORWARD_PROPERTY(float, beta_start, scheduler_args);
-  FORWARD_PROPERTY(float, beta_end, scheduler_args);
-  FORWARD_PROPERTY(std::string, beta_schedule, scheduler_args);
-  FORWARD_PROPERTY(std::vector<float>, trained_betas, scheduler_args);
-  FORWARD_PROPERTY(int64_t, solver_order, scheduler_args);
-  FORWARD_PROPERTY(std::string, prediction_type, scheduler_args);
-  FORWARD_PROPERTY(bool, thresholding, scheduler_args);
-  FORWARD_PROPERTY(float, dynamic_thresholding_ratio, scheduler_args);
-  FORWARD_PROPERTY(float, sample_max_value, scheduler_args);
-  FORWARD_PROPERTY(bool, predict_x0, scheduler_args);
-  FORWARD_PROPERTY(std::string, solver_type, scheduler_args);
-  FORWARD_PROPERTY(bool, lower_order_final, scheduler_args);
-  FORWARD_PROPERTY(std::vector<int64_t>, disable_corrector, scheduler_args);
-  FORWARD_PROPERTY(bool, use_karras_sigmas, scheduler_args);
-  FORWARD_PROPERTY(bool, use_exponential_sigmas, scheduler_args);
-  FORWARD_PROPERTY(bool, use_beta_sigmas, scheduler_args);
-  FORWARD_PROPERTY(bool, use_flow_sigmas, scheduler_args);
-  FORWARD_PROPERTY(float, flow_shift, scheduler_args);
-  FORWARD_PROPERTY(std::string, timestep_spacing, scheduler_args);
-  FORWARD_PROPERTY(int64_t, steps_offset, scheduler_args);
-  FORWARD_PROPERTY(std::string, final_sigmas_type, scheduler_args);
-  FORWARD_PROPERTY(bool, rescale_betas_zero_snr, scheduler_args);
-  FORWARD_PROPERTY(std::string, time_shift_type, scheduler_args);
 };
 
 enum class AttentionLayerKind { FULL, LINEAR };
@@ -1122,6 +1029,36 @@ inline bool is_linear_attention_layer(const ModelArgs& args, int64_t layer_id) {
 
 inline bool is_full_attention_layer(const ModelArgs& args, int64_t layer_id) {
   return !is_linear_attention_layer(args, layer_id);
+}
+
+inline bool has_dsa_indexer(const ModelArgs& args) {
+  return args.index_n_heads() > 0 && args.index_head_dim() > 0 &&
+         args.index_topk() > 0;
+}
+
+// GLM-5.2 falls back to its pattern or frequency for a mismatched table.
+// GLM-5.3 can carry draft entries after the active backbone.
+inline bool uses_explicit_indexer_types(const ModelArgs& args) {
+  return !args.indexer_types().empty() &&
+         (!is_glm5_2_family(args.model_type()) ||
+          static_cast<int64_t>(args.indexer_types().size()) == args.n_layers());
+}
+
+inline bool is_shared_indexer_layer(const ModelArgs& args, int32_t id) {
+  if (!has_dsa_indexer(args) || !args.indexer_enabled_layers().empty()) {
+    return false;
+  }
+  if (uses_explicit_indexer_types(args)) {
+    return args.indexer_types()[id] == "shared";
+  }
+  const auto& pattern = args.index_topk_pattern();
+  if (!pattern.empty()) {
+    return pattern[id] == 'S' || pattern[id] == 's';
+  }
+  const int32_t freq = args.index_topk_freq();
+  const int32_t offset = args.index_skip_topk_offset();
+  const int32_t first = offset > 0 ? offset - 1 : 1;
+  return freq > 1 && id > first && (id - first) % freq != 0;
 }
 
 inline bool has_linear_attention_layers(const ModelArgs& args) {

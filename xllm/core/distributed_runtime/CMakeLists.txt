@@ -14,13 +14,16 @@ cc_library(
     worker_model_codec
   HDRS
     worker_model_codec.h
+    kv_cache_allocation_codec.h
   SRCS
+    kv_cache_allocation_codec.cpp
     worker_model_codec_token.cpp
     worker_model_codec_dit.cpp
   DEPS
     :common
     :config
     :sampler
+    :kv_cache_shape
     :util
     glog::glog
     proto::xllm_proto
@@ -155,7 +158,6 @@ cc_library(
     :model_loader
     :models
     :parallel_config_validation
-    $<$<BOOL:${USE_NPU}>:npu_layers>
     :chat_template_factory
     glog::glog
     $<$<BOOL:${USE_MLU}>:torch_mlu>

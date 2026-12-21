@@ -27,6 +27,7 @@ limitations under the License.
 #include <vector>
 
 #include "api_service/chat_response_builder.h"
+#include "api_service/chat_struct_spans.h"
 #include "api_service/mm_service_utils.h"
 #include "api_service/openai_json.h"
 #include "api_service/response_usage.h"
@@ -37,7 +38,6 @@ limitations under the License.
 #include "core/distributed_runtime/master_manager.h"
 #include "core/distributed_runtime/vlm_master.h"
 #include "core/distributed_runtime/xservice_client.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/request/request_params.h"
 
 namespace xllm {
@@ -252,9 +252,7 @@ void ChatServiceImpl::process_request_from_service(
                                x_request_id,
                                x_request_time,
                                has_tool_call_parser(master->options()));
-  if (!rpc_request.has_routing() &&
-      ModelConfig::is_python_model_impl(
-          ModelConfig::get_instance().model_impl())) {
+  if (!rpc_request.has_routing() && master->options().uses_python_model()) {
     request_params.response_formatter = make_service_output_formatter(
         request_params,
         master->options().tool_call_parser().value_or(""),
@@ -276,7 +274,8 @@ void ChatServiceImpl::process_request_from_service(
 }
 
 void ChatServiceImpl::process_http(std::shared_ptr<ChatCall> call,
-                                   GenerationMaster master) {
+                                   GenerationMaster master,
+                                   std::string_view raw_body) {
   const auto& request = call->request();
   if (request.has_routing()) {
     process_request_from_service(request,
@@ -296,6 +295,22 @@ void ChatServiceImpl::process_http(std::shared_ptr<ChatCall> call,
                        call->get_x_request_time(),
                        has_tool_call_parser(master.options()));
   auto callback = make_http_chat_callback(call, params, master.handle());
+  // Keep the parser's protobuf tools. Only rendering needs the original
+  // JSON key order and integer types lost in protobuf Struct.
+  if (!raw_body.empty() && params.tools.size() == request.tools_size()) {
+    if (const auto spans = locate_chat_struct_members(raw_body)) {
+      for (const auto& [index, span] : spans->tool_parameters) {
+        if (index >= params.tools.size()) {
+          continue;
+        }
+        auto schema = nlohmann::ordered_json::parse(
+            raw_body.substr(span.begin, span.end - span.begin), nullptr, false);
+        if (schema.is_object()) {
+          params.tools[index].function.parameters = std::move(schema);
+        }
+      }
+    }
+  }
   master.handle_request(mm_service_utils::build_text_messages(request),
                         /*tokens=*/std::nullopt,
                         std::move(params),

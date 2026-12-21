@@ -35,10 +35,12 @@ inline void process_deepseek_v41_args(ModelArgs* args) {
   SET_ARG(enable_swa_bounded_replay,
           KVCacheConfig::get_instance().enable_swa_bounded_replay());
 
-  auto& kv_sources = args->kv_source_layer_ids();
-  std::sort(kv_sources.begin(), kv_sources.end());
-  kv_sources.erase(std::unique(kv_sources.begin(), kv_sources.end()),
-                   kv_sources.end());
+  for (auto* sources :
+       {&args->kv_source_layer_ids(), &args->index_source_layer_ids()}) {
+    std::sort(sources->begin(), sources->end());
+    sources->erase(std::unique(sources->begin(), sources->end()),
+                   sources->end());
+  }
 
   SET_ARG(stop_token_ids, std::unordered_set<int32_t>({args->eos_token_id()}));
 }
@@ -57,20 +59,29 @@ inline void validate_deepseek_v41_args(const ModelArgs& args) {
         << "deepseek_v41 config compress_ratios[" << i
         << "] must be one of 0, 1, 2, 4, got " << ratio;
   }
-  for (const int32_t layer_id : args.kv_source_layer_ids()) {
-    CHECK_GE(layer_id, 0)
-        << "deepseek_v41 config kv_source_layer_ids entry must be >= 0, got "
-        << layer_id;
-    CHECK_LT(layer_id, static_cast<int32_t>(args.compress_ratios().size()))
-        << "deepseek_v41 config kv_source_layer_ids entry must index into "
-           "compress_ratios, got "
-        << layer_id << " vs " << args.compress_ratios().size();
+  const auto& kv_sources = args.kv_source_layer_ids();
+  const auto& index_sources = args.index_source_layer_ids();
+  for (const int32_t layer_id : kv_sources) {
+    CHECK(layer_id >= 0 && layer_id < args.n_layers())
+        << "KV source outside active layers at " << layer_id;
     const int32_t ratio = args.compress_ratios()[static_cast<size_t>(layer_id)];
     CHECK(ratio == 1 || ratio == 2)
         << "deepseek_v41 config kv_source_layer_ids[" << layer_id
         << "] must reference a ratio 1/2 layer (only those own a V4.1 TOKEN "
            "manager), got ratio "
         << ratio;
+  }
+  // An omitted index source list defaults to the KV sources.
+  if (!index_sources.empty()) {
+    CHECK(index_sources.front() >= 0 && index_sources.back() < args.n_layers())
+        << "Index source outside active layers";
+    CHECK(!kv_sources.empty() && index_sources.front() >= kv_sources.front())
+        << "Index source has no preceding KV source";
+    CHECK(std::includes(index_sources.begin(),
+                        index_sources.end(),
+                        kv_sources.begin(),
+                        kv_sources.end()))
+        << "Every KV source must also be an index source";
   }
   // Native SWA tensors and Python ring metadata must use the same width.
   const int64_t block_size = KVCacheConfig::get_instance().block_size();

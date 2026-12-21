@@ -70,8 +70,6 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
                                              ForwardOutput target_output,
                                              SampleOutput val_output);
 
-  virtual torch::Tensor build_draft_logits_indices(int32_t num_requests) const;
-
   ForwardInput make_draft_query_input(const ForwardInput& input) const;
   void prepare_query_inputs(ForwardInput& query_input);
   void prepare_validate_inputs(const ForwardInput& input,

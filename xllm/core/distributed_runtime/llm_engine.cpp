@@ -45,8 +45,7 @@ limitations under the License.
 #include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/speculative/draft_config.h"
-#include "core/kv_cache/layout/kv_cache_capacity.h"
-#include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
 #include "core/kv_cache/storage/host_cache_layout.h"
 #include "core/platform/platform.h"
@@ -161,9 +160,7 @@ bool LLMEngine::init(
                              options_.eplb_controller_config());
   forward_input_factory_->set_eplb_controller(eplb_controller_.get());
 
-  auto kv_cache_cap = estimate_kv_cache_capacity();
-
-  if (!allocate_kv_cache(kv_cache_cap, std::move(transfer_coordinator))) {
+  if (!allocate_kv_cache(plan_kv_cache(), std::move(transfer_coordinator))) {
     LOG(ERROR) << "Failed to initialize kv cache";
     return false;
   } else {
@@ -265,21 +262,20 @@ bool LLMEngine::init_model(MasterStatus master_status,
       model_path, options_.random_seed(), master_status);
 }
 
-KVCacheCapacity LLMEngine::estimate_kv_cache_capacity(
-    bool initialize_virtual_memory) {
+KVCachePlan LLMEngine::plan_kv_cache(const KVCapacityPlanner* draft_planner) {
   return KVCapacityPlanner(args_,
                            options_,
                            dtype_,
                            dp_local_tp_size_,
                            worker_clients_,
                            initial_weight_reservation_bytes_)
-      .plan(initialize_virtual_memory);
+      .plan(draft_planner);
 }
 
 bool LLMEngine::allocate_kv_cache(
-    const KVCacheCapacity& kv_cache_cap,
-    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator,
-    const VmmKVLayout* shared_vmm_layout) {
+    const KVCachePlan& plan,
+    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
+  const auto& kv_cache_cap = plan.capacity;
   const KVCacheConfig& kv_cache_config = KVCacheConfig::get_instance();
 
   const bool enable_state_cache = has_linear_attention_layers(args_) ||
@@ -367,11 +363,6 @@ bool LLMEngine::allocate_kv_cache(
     options.linear_state_num_slots(
         static_cast<int32_t>(kv_cache_cap.num_linear_state_blocks()));
   }
-  if (!is_draft_engine && args_.enable_swa_bounded_replay()) {
-    CHECK_GT(kv_cache_cap.c1_count(), 0);
-    CHECK_GT(kv_cache_cap.c2_count(), 0);
-    options.enable_swa_bounded_replay(true);
-  }
 
   if (is_draft_engine &&
       SpeculativeConfig::is_mtp_algorithm(options_.speculative_algorithm())) {
@@ -397,19 +388,20 @@ bool LLMEngine::allocate_kv_cache(
       options_.max_tokens_per_chunk_for_prefill(),
       options_.enable_chunked_prefill(),
       options_.enable_dp_fair_token_budget());
-  auto factory_result =
-      KVCacheManagerFactory::create(kv_cache_cap,
-                                    args_,
-                                    dp_local_tp_size_,
-                                    dtype_,
-                                    std::move(options),
-                                    prefill_policy,
-                                    std::move(transfer_coordinator),
-                                    dp_size_,
-                                    std::move(host_cache_validation_options),
-                                    shared_vmm_layout);
+  auto factory_result = KVCacheManagerFactory::create(
+      kv_cache_cap,
+      args_,
+      dp_local_tp_size_,
+      dtype_,
+      std::move(options),
+      prefill_policy,
+      std::move(transfer_coordinator),
+      dp_size_,
+      std::move(host_cache_validation_options),
+      plan.vmm_layout ? &*plan.vmm_layout : nullptr);
   factory_result.shape.print_shapes();
-  KVCacheShape kv_cache_shape = std::move(factory_result.shape);
+  const KVCacheAllocation allocation =
+      plan.bind(std::move(factory_result.shape));
   kv_cache_manager_ = std::move(factory_result.manager);
 
   // init kv cache for each worker in parallel
@@ -417,12 +409,12 @@ bool LLMEngine::allocate_kv_cache(
   futures.reserve(worker_clients_num_);
   if (instance_role == InstanceRole::DEFAULT) {
     for (auto& worker : worker_clients_) {
-      futures.push_back(worker->allocate_kv_cache_async(kv_cache_shape));
+      futures.emplace_back(worker->allocate_kv_cache_async(allocation));
     }
   } else {
     for (auto& worker : worker_clients_) {
-      futures.push_back(
-          worker->allocate_kv_cache_with_transfer_async(kv_cache_shape));
+      futures.emplace_back(
+          worker->allocate_kv_cache_with_transfer_async(allocation));
     }
   }
   // wait for all futures to complete

@@ -18,6 +18,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/common/types.h"
 #include "core/transport/shared_memory_transport.h"
 #include "runtime/worker.h"
 #include "worker.pb.h"
@@ -171,6 +172,16 @@ class WorkerService : public proto::DistributeWorker {
  private:
   friend class WorkerServiceOutputTest;
 
+  Status prepare_kv_cache_allocation(
+      const proto::AllocateKVCacheRequest& request,
+      KVCacheAllocation* allocation) const;
+
+  void allocate_kv_cache(::google::protobuf::RpcController* controller,
+                         const proto::AllocateKVCacheRequest* request,
+                         proto::Status* response,
+                         ::google::protobuf::Closure* done,
+                         bool with_transfer);
+
   void step_llm_model(
       ForwardInput& input,
       ForwardOutput& cpu_output,
@@ -214,7 +225,14 @@ class WorkerService : public proto::DistributeWorker {
   ThreadPool copy_threadpool_{/*num_threads=*/5,
                               /*cpu_binding=*/false,
                               /*pool_name=*/"WorkerService.copy"};
-  ThreadPool store_threadpool_{/*num_threads=*/5,
+
+  // A Put waits for the backend and the data transfer. Run independent
+  // snapshots concurrently without taking threads from foreground Gets.
+  static constexpr size_t kStoreThreadsPerDirection = 5;
+  ThreadPool writeback_threadpool_{kStoreThreadsPerDirection,
+                                   /*cpu_binding=*/false,
+                                   /*pool_name=*/"WorkerService.writeback"};
+  ThreadPool store_threadpool_{kStoreThreadsPerDirection,
                                /*cpu_binding=*/false,
                                /*pool_name=*/"WorkerService.store"};
 };

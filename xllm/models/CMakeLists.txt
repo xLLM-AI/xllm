@@ -8,17 +8,16 @@ cc_library(
     speech_model.h
     models.h
     dit/dit_model_policy.h
+    dit/video_request_processor.h
     dit/minimax_h3_ref2va_topology.h
     dit/utils/lanczos_resample.h
     dit/py_dit_model.h
-    $<$<BOOL:${USE_NPU}>:dit/utils/dit_block_weight_manager.h>
     py_model_helper.h
   SRCS
     model_registry.cpp
     dit/dit_model_policy.cpp
     dit/utils/lanczos_resample.cpp
     dit/py_dit_model.cpp
-    $<$<BOOL:${USE_NPU}>:dit/utils/dit_block_weight_manager.cpp>
     llm/py_causal_lm.cpp
     py_model_helper.cpp
   DEPS
@@ -33,7 +32,6 @@ cc_library(
     :layers
     :sampler
     util
-    $<$<BOOL:${USE_NPU}>:npu_layers>
     $<$<BOOL:${USE_CUDA}>:cuda_kernels>
     torch_python
     Python::Python

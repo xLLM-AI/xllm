@@ -178,12 +178,12 @@ folly::SemiFuture<bool> RemoteWorker::init_model_async(
 }
 
 folly::SemiFuture<bool> RemoteWorker::allocate_kv_cache_async(
-    const KVCacheShape& kv_cache_shape) {
+    const KVCacheAllocation& allocation) {
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule(
-      [this, kv_cache_shape, promise = std::move(promise)]() mutable {
-        if (!transport_->allocate_kv_cache(kv_cache_shape)) {
+      [this, allocation, promise = std::move(promise)]() mutable {
+        if (!transport_->allocate_kv_cache(allocation)) {
           LOG(ERROR) << "allocate_kv_cache_async failed";
           promise.setValue(false);
         } else {
@@ -194,12 +194,12 @@ folly::SemiFuture<bool> RemoteWorker::allocate_kv_cache_async(
 }
 
 folly::SemiFuture<bool> RemoteWorker::allocate_kv_cache_with_transfer_async(
-    const KVCacheShape& kv_cache_shape) {
+    const KVCacheAllocation& allocation) {
   folly::Promise<bool> promise;
   auto future = promise.getSemiFuture();
   threadpool_.schedule(
-      [this, kv_cache_shape, promise = std::move(promise)]() mutable {
-        if (!transport_->allocate_kv_cache_with_transfer(kv_cache_shape)) {
+      [this, allocation, promise = std::move(promise)]() mutable {
+        if (!transport_->allocate_kv_cache_with_transfer(allocation)) {
           LOG(ERROR) << "AllocateKVCacheWithTransfer failed";
           promise.setValue(false);
         } else {

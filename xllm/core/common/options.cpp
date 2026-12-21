@@ -79,6 +79,10 @@ void Options::initialize_eplb_options(const EPLBConfig& startup_config) {
 #endif
 }
 
+bool Options::uses_python_model() const {
+  return ModelConfig::is_python_model_impl(model_impl());
+}
+
 void Options::validate() const {
   CHECK(!enable_graph() || !enable_torch_compile())
       << "enable_graph and enable_torch_compile cannot be enabled together";
@@ -96,7 +100,7 @@ void Options::validate() const {
   CHECK(cp_size() == 1 || num_speculative_tokens() == 0 ||
         !SpeculativeConfig::is_eagle3_algorithm(speculative_algorithm()))
       << "EAGLE-3 speculative decoding does not support context parallelism.";
-  if (ModelConfig::is_python_model_impl(model_impl())) {
+  if (uses_python_model()) {
     ExecutionConfig::validate_python_graph_dp(dp_size(),
                                               enable_torch_compile());
   }
@@ -120,7 +124,7 @@ void Options::validate() const {
 }
 
 void Options::validate(std::string_view model_type) const {
-  const bool is_python = ModelConfig::is_python_model_impl(model_impl());
+  const bool is_python = uses_python_model();
   CHECK(!is_python || !enable_attn_dp_weight_sharding() ||
         is_glm5_2_family(model_type))
       << "--enable_attn_dp_weight_sharding only supports Python GLM MLA models";
@@ -245,6 +249,10 @@ std::string Options::to_string() const {
      << ", max_memory_utilization: " << max_memory_utilization()
      << ", enable_prefix_cache: " << enable_prefix_cache()
      << ", max_encoder_cache_size: " << max_encoder_cache_size()
+     << ", enable_return_mm_full_embeddings: "
+     << enable_return_mm_full_embeddings()
+     << ", enable_return_embedding_modality_tags: "
+     << enable_return_embedding_modality_tags()
      << ", max_processor_cache_items: " << max_processor_cache_items()
      << ", max_linear_state_cache_slots: " << max_linear_state_cache_slots()
      << ", max_tokens_per_batch: " << max_tokens_per_batch()
@@ -295,6 +303,7 @@ std::string Options::to_string() const {
      << ", store_backend: " << store_backend()
      << ", store_protocol: " << store_protocol()
      << ", store_rdma_devices: " << store_rdma_devices()
+     << ", max_inflight_lookups: " << max_inflight_lookups()
      << ", store_master_server_address: " << store_master_server_address()
      << ", store_metadata_server: " << store_metadata_server()
      << ", store_local_hostname: " << store_local_hostname()

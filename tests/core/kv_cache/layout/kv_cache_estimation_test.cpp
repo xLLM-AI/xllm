@@ -31,6 +31,7 @@ limitations under the License.
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/kv_cache/layout/cache_partition_builder.h"
+#include "core/kv_cache/layout/cache_table_layout.h"
 #include "core/kv_cache/layout/deepseek_v4_cache_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/kv_cache/layout/model_cache_layout.h"
@@ -45,6 +46,12 @@ limitations under the License.
 
 namespace xllm {
 namespace {
+
+#if defined(USE_NPU)
+constexpr int64_t kInt8IndexScaleBytes = 2;
+#else
+constexpr int64_t kInt8IndexScaleBytes = 4;
+#endif
 
 class DcpIndexerEstimationTest : public test::DcpIndexerConfigTest {};
 
@@ -171,7 +178,7 @@ TEST(KVCacheEstimationTest, FullKVComponentsMatchResidentBudget) {
                   (bytes_per_token + scale_bytes),
               options.cache_size_in_bytes);
     const auto paged =
-        build_paged_cache_partition(CachePartitionId{},
+        build_paged_cache_partition("",
                                     *capacity.model_layout(),
                                     /*token_stride=*/16,
                                     /*enable_prefix_cache=*/true);
@@ -204,6 +211,50 @@ TEST(KVCacheEstimationTest, FullKVComponentsMatchResidentBudget) {
                "local attention pages");
 #endif
 }
+
+#if defined(USE_NPU)
+TEST(KVCacheEstimationTest, PackedMlaSharesOneRowAndChargesOnlyOwnedIndices) {
+  ModelArgs args;
+  args.model_type("glm_moe_dsa")
+      .n_layers(2)
+      .enable_mla(true)
+      .n_heads(8)
+      .n_kv_heads(2)
+      .head_dim(576)
+      .kv_lora_rank(512)
+      .qk_rope_head_dim(64)
+      .index_n_heads(1)
+      .index_head_dim(128)
+      .index_topk(4)
+      .indexer_types({"full", "shared"});
+  auto options = make_estimate_options();
+  options.kv_cache_dtype = "int8";
+  options.indexer_cache_dtype = "int8";
+  options.kv_split_size = 2;
+  const auto capacity = estimate_kv_cache_capacity(args, options);
+  const auto& layout = *capacity.model_layout();
+  const KVCacheShape shape(capacity, layout);
+  const auto* key = layout.find_standard_row(KVCacheTensorRole::KEY);
+  ASSERT_NE(key, nullptr);
+  ASSERT_EQ(key->packing(), CachePacking::MLA_C8);
+  ASSERT_EQ(key->views().size(), 1u);
+  EXPECT_EQ(key->views().front().role, KVCacheTensorRole::VALUE);
+  EXPECT_EQ(layout.find_standard_row(KVCacheTensorRole::VALUE), nullptr);
+  EXPECT_EQ(shape.key_cache_shape(), shape.value_cache_shape());
+  EXPECT_EQ(shape.key_cache_shape().back(), 656);
+  EXPECT_EQ(shape.index_cache_shape().front(), 2 * capacity.n_blocks());
+  EXPECT_EQ(shape.index_cache_scale_shape().front(), 2 * capacity.n_blocks());
+  const auto keys = torch::empty(shape.key_cache_shape(), torch::kInt8);
+  const auto index = torch::empty(shape.index_cache_shape(), torch::kInt8);
+  const auto scale =
+      torch::empty(shape.index_cache_scale_shape(), torch::kFloat16);
+  const int64_t bytes = 2 * keys.nbytes() + index.nbytes() + scale.nbytes();
+  EXPECT_EQ(bytes, capacity.n_blocks() * standard_block_bytes(capacity));
+  EXPECT_LE(bytes, options.cache_size_in_bytes);
+  EXPECT_GT(bytes + standard_block_bytes(capacity),
+            options.cache_size_in_bytes);
+}
+#endif
 
 TEST(KVCacheEstimationTest, RuntimeBudgetUsesMinimumAcrossWorkers) {
   ModelArgs model_args = make_standard_args();
@@ -335,6 +386,8 @@ TEST(KVCacheEstimationTest, DraftTp1OverridesTensorParallelHeadDerivation) {
   runtime::Options runtime_options;
   runtime_options.block_size(16)
       .enable_mtp_draft_body_tp1(true)
+      .cp_size(2)
+      .kv_split_size(0)
       .cache_namespace(/*cache_namespace=*/CacheNamespace::SPEC_DRAFT);
 
   KVCacheEstimateContext context;
@@ -347,6 +400,13 @@ TEST(KVCacheEstimationTest, DraftTp1OverridesTensorParallelHeadDerivation) {
 
   // TP1 draft uses all four KV heads instead of the target's local two.
   EXPECT_EQ(capacity.slot_size(), 256);
+  EXPECT_EQ(capacity.kv_split_size(), 1);
+
+  runtime_options.speculative_algorithm("DFlash");
+  const auto parallel_draft =
+      KVCacheEstimator(model_args).estimate(runtime_options, context);
+  EXPECT_EQ(parallel_draft.slot_size(), 128);
+  EXPECT_EQ(parallel_draft.kv_split_size(), 2);
 }
 
 TEST(KVCacheEstimationTest, RuntimeLayerwiseBudgetsIgnoreGlobalSplit) {
@@ -499,7 +559,7 @@ TEST(KVCacheEstimationTest, UserIndexerCacheDtypeDirectlyControlsQuantization) {
   options.indexer_cache_dtype = "int8";
   KVCacheCapacity int8_capacity =
       estimate_kv_cache_capacity(model_args, options);
-  EXPECT_EQ(int8_capacity.index_slot_size(), 20);
+  EXPECT_EQ(int8_capacity.index_slot_size(), 16 + kInt8IndexScaleBytes);
   EXPECT_TRUE(int8_capacity.enable_indexer_cache_quant());
 
 #if defined(USE_NPU)
@@ -553,7 +613,10 @@ TEST(KVCacheEstimationTest, IndexerScaleUsesLogicalCacheCapacity) {
   const KVCacheCapacity capacity =
       estimate_kv_cache_capacity(model_args, options);
 
-  EXPECT_EQ(capacity.n_blocks(), 1107);
+  const int64_t bytes_per_token = 128 + 16 + kInt8IndexScaleBytes;
+  EXPECT_EQ(capacity.n_blocks(),
+            options.cache_size_in_bytes /
+                (model_args.n_layers() * options.block_size * bytes_per_token));
 }
 
 #if defined(USE_MLU) || defined(USE_NPU)
@@ -589,6 +652,56 @@ TEST(KVCacheEstimationTest, GlmSharedIndexerFreqAllocatesOnlyFullLayers) {
 
   EXPECT_EQ(capacity.num_full_attention_layers(), 78);
   EXPECT_EQ(capacity.num_indexer_layers(), 21);
+  const auto& layout = *capacity.model_layout();
+  EXPECT_EQ(layout.indexer_layers(),
+            (std::vector<int32_t>{0,  1,  2,  6,  10, 14, 18, 22, 26, 30, 34,
+                                  38, 42, 46, 50, 54, 58, 62, 66, 70, 74}));
+  const KVCacheCreateOptions storage(layout);
+  int32_t shared = 0;
+  for (int32_t id = 0; id < model_args.n_layers(); ++id) {
+    const auto& layer = layout.layer(id);
+    EXPECT_EQ(layer.kv_source, id);
+    EXPECT_EQ(layer.owns_index, storage.indexer_cache_enabled_layers()[id]);
+    if (!layer.owns_index) {
+      ++shared;
+      ASSERT_TRUE(layer.topk_source.has_value());
+      EXPECT_LT(*layer.topk_source, id);
+      EXPECT_TRUE(layout.layer(*layer.topk_source).owns_index);
+    }
+  }
+  EXPECT_EQ(shared, 57);
+  EXPECT_EQ(layout.layer(5).topk_source, 2);
+  EXPECT_EQ(layout.layer(77).topk_source, 74);
+}
+
+TEST(KVCacheEstimationTest, SplitChargesTheRankOwningBothIndexersAndScratch) {
+  ModelArgs args = make_standard_args();
+  args.index_n_heads(1).index_head_dim(16).index_topk(8).indexer_types(
+      {"full", "shared", "full", "shared"});
+  auto options = make_estimate_options();
+  options.layerwise_split_size = 2;
+  const auto capacity = estimate_kv_cache_capacity(args, options);
+  // Rank 0 owns two indexed layers and one indexed scratch layer.
+  EXPECT_EQ(capacity.n_blocks(), options.cache_size_in_bytes / (3 * 16 * 160));
+  EXPECT_EQ(capacity.model_layout()->layer_mask_for_rank(/*rank=*/3),
+            (std::vector<bool>{false, true, false, true}));
+  options.cache_namespace = CacheNamespace::SPEC_DRAFT;
+  const auto draft = estimate_kv_cache_capacity(args, options);
+  EXPECT_EQ(draft.n_blocks(),
+            options.cache_size_in_bytes / (16 * (4 * 128 + 2 * 32)));
+  EXPECT_TRUE(draft.model_layout()->layer_mask_for_rank(/*rank=*/3).empty());
+}
+
+TEST(ModelCacheLayoutTest, IndexerPresenceDoesNotImplyTopkSharing) {
+  ModelArgs args = make_standard_args();
+  args.index_n_heads(1).index_head_dim(16).index_topk(8).indexer_enabled_layers(
+      {1, 0, 0, 1});
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  const ModelCacheLayout layout(args, options);
+  EXPECT_EQ(layout.indexer_layers(), (std::vector<int32_t>{0, 3}));
+  EXPECT_FALSE(layout.layer(1).topk_source.has_value());
+  EXPECT_EQ(layout.layer(3).topk_source, 3);
 }
 
 #endif
@@ -680,17 +793,19 @@ TEST(ModelCacheLayoutTest, StorageBoundaryPreservesUnequalStateDimensions) {
   options.linear_conv_state_len = 5;
   options.linear_ssm_checkpoint_stride = 3;
   const ModelCacheLayout layout = ModelCacheLayout::for_storage(args, options);
-  ASSERT_TRUE(layout.conv_state_shape().has_value());
-  ASSERT_TRUE(layout.ssm_state_shape().has_value());
+  const auto* conv = layout.find_standard_row(KVCacheTensorRole::CONV);
+  const auto* ssm = layout.find_standard_row(KVCacheTensorRole::SSM);
+  ASSERT_NE(conv, nullptr);
+  ASSERT_NE(ssm, nullptr);
 #if defined(USE_MUSA)
-  EXPECT_EQ(*layout.conv_state_shape(), (std::vector<int64_t>{768, 5}));
+  EXPECT_EQ(conv->shape(), (std::vector<int64_t>{768, 5}));
 #else
-  EXPECT_EQ(*layout.conv_state_shape(), (std::vector<int64_t>{5, 768}));
+  EXPECT_EQ(conv->shape(), (std::vector<int64_t>{5, 768}));
 #endif
 #if defined(USE_MUSA) || defined(USE_MLU)
-  EXPECT_EQ(*layout.ssm_state_shape(), (std::vector<int64_t>{4, 128, 64}));
+  EXPECT_EQ(ssm->shape(), (std::vector<int64_t>{4, 128, 64}));
 #else
-  EXPECT_EQ(*layout.ssm_state_shape(), (std::vector<int64_t>{4, 64, 128}));
+  EXPECT_EQ(ssm->shape(), (std::vector<int64_t>{4, 64, 128}));
 #endif
   EXPECT_EQ(layout.linear_ssm_checkpoint_stride(), 3);
 }
@@ -702,14 +817,16 @@ TEST(ModelCacheLayoutTest, EqualStateDimensionsKeepExistingGeometry) {
   CacheLayoutOptions options;
   options.block_size = 16;
   const ModelCacheLayout layout(args, options);
-  ASSERT_TRUE(layout.conv_state_shape().has_value());
-  ASSERT_TRUE(layout.ssm_state_shape().has_value());
+  const auto* conv = layout.find_standard_row(KVCacheTensorRole::CONV);
+  const auto* ssm = layout.find_standard_row(KVCacheTensorRole::SSM);
+  ASSERT_NE(conv, nullptr);
+  ASSERT_NE(ssm, nullptr);
 #if defined(USE_MUSA)
-  EXPECT_EQ(*layout.conv_state_shape(), (std::vector<int64_t>{1024, 2}));
+  EXPECT_EQ(conv->shape(), (std::vector<int64_t>{1024, 2}));
 #else
-  EXPECT_EQ(*layout.conv_state_shape(), (std::vector<int64_t>{2, 1024}));
+  EXPECT_EQ(conv->shape(), (std::vector<int64_t>{2, 1024}));
 #endif
-  EXPECT_EQ(*layout.ssm_state_shape(), (std::vector<int64_t>{4, 128, 128}));
+  EXPECT_EQ(ssm->shape(), (std::vector<int64_t>{4, 128, 128}));
 }
 
 TEST(KVCacheEstimationTest, ReservesLinearAttentionState) {
@@ -2402,7 +2519,8 @@ TEST_P(DcpIndexerEstimationTest, RuntimeDtypeControlsCapacityAndScaleLayout) {
         KVCacheEstimator(model_args).estimate(quantized_runtime, context);
     EXPECT_EQ(ordinary.index_slot_size(), 32 * expected_factor());
     EXPECT_EQ(ordinary.kv_split_size(), effective_kv_split_size());
-    EXPECT_EQ(quantized.index_slot_size(), 20 * expected_factor());
+    EXPECT_EQ(quantized.index_slot_size(),
+              (16 + kInt8IndexScaleBytes) * expected_factor());
     EXPECT_EQ(quantized.slot_size(), ordinary.slot_size());
     EXPECT_GT(quantized.n_blocks(), ordinary.n_blocks());
     const KVCacheShape ordinary_shape(ordinary, model_args, /*world_size=*/1);
@@ -2426,7 +2544,8 @@ TEST_P(DcpIndexerEstimationTest, IncludesAllIndexerBytes) {
   options.indexer_cache_dtype = "int8";
   const KVCacheCapacity quantized =
       estimate_kv_cache_capacity(model_args, options);
-  EXPECT_EQ(quantized.index_slot_size(), 20 * expected_factor());
+  EXPECT_EQ(quantized.index_slot_size(),
+            (16 + kInt8IndexScaleBytes) * expected_factor());
   EXPECT_EQ(quantized.slot_size(), ordinary.slot_size());
 
   model_args.index_n_heads(0);
@@ -2451,21 +2570,31 @@ TEST(KVCacheEstimationTest, EstimatesDeepSeekV41Pools) {
 
   KVCacheEstimateOptions options;
   options.dtype = torch::kFloat32;
-  options.kv_cache_dtype = "auto";
-  options.cache_size_in_bytes = /*swa=*/27 * 65536 + /*ten units=*/10 * 36864;
   options.block_size = 128;
   options.max_seqs_per_batch = 4;
   options.max_tokens_per_batch = 2176;
 
-  const KVCacheCapacity capacity =
-      estimate_kv_cache_capacity(model_args, options);
+  // Two C1 blocks and one C2 block share a token range. Each row holds
+  // 16 FP32 KV values and either 8 FP32 indices or 8 INT8 indices + FP16 scale.
+  for (const std::string format : {"auto", "int8"}) {
+    SCOPED_TRACE(format);
+    options.indexer_cache_dtype = format;
+    const bool quantized = format == "int8" || Platform::is_ascend_a3();
+    const int64_t bytes_per_unit = quantized ? 28416 : 36864;
+    options.cache_size_in_bytes = /*swa=*/27 * 65536 + 10 * bytes_per_unit;
+    const auto capacity = estimate_kv_cache_capacity(model_args, options);
+    EXPECT_EQ(capacity.swa_count(), 27);
+    EXPECT_EQ(capacity.c1_count(), 20);
+    EXPECT_EQ(capacity.c2_count(), 10);
+    EXPECT_EQ(capacity.c4_count(), 0);
+    EXPECT_EQ(capacity.c128_count(), 0);
+    EXPECT_EQ(capacity.n_blocks(), 20);
 
-  EXPECT_EQ(capacity.swa_count(), 27);
-  EXPECT_EQ(capacity.c1_count(), 20);
-  EXPECT_EQ(capacity.c2_count(), 10);
-  EXPECT_EQ(capacity.c4_count(), 0);
-  EXPECT_EQ(capacity.c128_count(), 0);
-  EXPECT_EQ(capacity.n_blocks(), 20);
+    --options.cache_size_in_bytes;
+    const auto smaller = estimate_kv_cache_capacity(model_args, options);
+    EXPECT_EQ(smaller.c1_count(), 18);
+    EXPECT_EQ(smaller.c2_count(), 9);
+  }
 }
 
 TEST(KVCacheEstimationTest, DeepSeekV41CountsOnlyKvSourceLayersForTokenGroups) {
@@ -2549,13 +2678,12 @@ TEST(KVCacheEstimationTest,
       .head_dim(128);
   larger.n_blocks(0).num_linear_state_blocks(0).slot_size(0).linear_slot_size(
       0);
-  const auto paged =
-      build_paged_cache_partition(CachePartitionId{"retained", 0},
-                                  *larger.model_layout(),
-                                  /*token_stride=*/16,
-                                  /*enable_prefix_cache=*/true);
+  const auto paged = build_paged_cache_partition("retained",
+                                                 *larger.model_layout(),
+                                                 /*token_stride=*/16,
+                                                 /*enable_prefix_cache=*/true);
   const auto recurrent =
-      build_recurrent_cache_partition(CachePartitionId{"retained", 1},
+      build_recurrent_cache_partition("retained",
                                       *larger.model_layout(),
                                       /*checkpoint_stride=*/32,
                                       /*enable_prefix_cache=*/true);
@@ -2566,6 +2694,9 @@ TEST(KVCacheEstimationTest,
   EXPECT_EQ(recurrent->find_component(CacheComponentRole::SSM)->layers,
             (std::vector<int32_t>{0, 2}));
   EXPECT_EQ(recurrent->checkpoint_stride(), 32);
+  EXPECT_EQ(paged->id(), (CachePartitionId{"retained", 0}));
+  EXPECT_EQ(recurrent->id(), (CachePartitionId{"retained", 1}));
+  EXPECT_TRUE(larger.model_layout()->cache_tables().slots().empty());
 }
 
 TEST(KVCacheEstimationTest, GroupedOwnershipSurvivesZeroedPoolCounts) {
@@ -2622,6 +2753,82 @@ TEST(KVCacheEstimationTest,
   EXPECT_GT(capacity.linear_cache_size_in_bytes(), 0);
   EXPECT_FALSE(capacity.model_layout()->paged_partition().has_value());
   EXPECT_FALSE(capacity.model_layout()->recurrent_partition().has_value());
+}
+
+TEST(CacheTableLayoutTest, ReplaySplitsWindowsWithoutDuplicatingStorage) {
+  ModelArgs args;
+  args.model_type("deepseek_v41")
+      .n_layers(6)
+      .head_dim(16)
+      .index_head_dim(8)
+      .sliding_window(128)
+      .compress_ratios({0, 0, 2, 4, 1, 1})
+      .kv_source_layer_ids({4, 2, 2});
+  KVCacheEstimateOptions options;
+  options.dtype = torch::kFloat32;
+  options.block_size = 128;
+  options.cache_size_in_bytes = 16 * 1024 * 1024;
+  options.max_seqs_per_batch = 1;
+  const auto base = estimate_kv_cache_capacity(args, options);
+  args.enable_swa_bounded_replay(true);
+  const auto replay = estimate_kv_cache_capacity(args, options);
+  const auto& layout = *replay.model_layout();
+  auto partitions = build_grouped_cache_partitions("target", layout, 128);
+  ASSERT_EQ(partitions.size(), 3u);
+  std::swap(partitions.front(), partitions.back());
+  const auto tables = layout.cache_tables().bind("target", partitions);
+  ASSERT_EQ(tables->slots().size(), 4u);
+  EXPECT_EQ(tables->slots().front().partition_id, partitions.back().id());
+  EXPECT_EQ(tables->history_slot(1), 1);
+  EXPECT_EQ(tables->history_slot(2), 2);
+  EXPECT_EQ(tables->pool(partitions.front().id()), BlockType::C2);
+  ASSERT_NE(tables->decoder_window(), nullptr);
+  EXPECT_EQ(tables->decoder_swa_start_layer(), 4);
+  EXPECT_EQ(tables->decoder_window()->partition_id,
+            (CachePartitionId{"target", 3}));
+  EXPECT_EQ(tables->decoder_window()->pool, BlockType::SWA);
+  EXPECT_EQ(layout.bytes_per_unit(BlockType::SWA),
+            base.model_layout()->bytes_per_unit(BlockType::SWA));
+  EXPECT_EQ(replay.swa_count(), base.swa_count());
+  EXPECT_EQ(replay.c1_count(), base.c1_count());
+  EXPECT_EQ(replay.c2_count(), base.c2_count());
+}
+
+TEST(CacheTableLayoutTest, RejectsMissingDuplicateAndIncompatibleTables) {
+  ModelArgs args;
+  args.model_type("deepseek_v4")
+      .n_layers(2)
+      .head_dim(16)
+      .index_head_dim(8)
+      .sliding_window(128)
+      .compress_ratios({1, 128, 4});
+  KVCacheEstimateOptions options;
+  options.dtype = torch::kBFloat16;
+  options.block_size = 128;
+  options.cache_size_in_bytes = 16 * 1024 * 1024;
+  options.max_seqs_per_batch = 1;
+  const auto capacity = estimate_kv_cache_capacity(args, options);
+  const auto& layout = *capacity.model_layout();
+  auto partitions = build_grouped_cache_partitions("target", layout, 128);
+  const auto& tables = layout.cache_tables();
+  ASSERT_EQ(partitions.size(), 2u);
+  EXPECT_EQ(tables.history_slot(128), 1);
+  EXPECT_DEATH(tables.history_slot(4), "Missing C4");
+  args.compress_ratios({1, 4});
+  EXPECT_DEATH(CacheTableLayout(args).bind("target", partitions),
+               "does not match");
+  partitions[1] = partitions[0];
+  EXPECT_DEATH(tables.bind("target", partitions), "duplicate");
+  partitions.pop_back();
+  EXPECT_DEATH(tables.bind("target", partitions), "Missing");
+  args.compress_ratios({1, 2});
+  EXPECT_DEATH((void)CacheTableLayout(args), "Unsupported DeepSeek V4");
+  args.model_type("deepseek_v41")
+      .kv_source_layer_ids({1})
+      .enable_swa_bounded_replay(true);
+  EXPECT_DEATH((void)CacheTableLayout(args), "requires both C1 and C2");
+  args.compress_ratios({1, 4});
+  EXPECT_DEATH((void)CacheTableLayout(args), "Unsupported DeepSeek V4.1");
 }
 
 TEST(KVCacheEstimationTest, PrefixBurstKeepsCheckpointRatioOfReusedLayers) {
@@ -2751,6 +2958,101 @@ TEST(KVCacheEstimationTest, SharesExplicitAttentionLayerOwnershipWithStorage) {
   EXPECT_EQ(create_options.linear_layer_ids(), (std::vector<int32_t>{0}));
 }
 
+TEST(ModelCacheLayoutTest, QwenBackboneAndDraftHaveIndependentOwners) {
+  ModelArgs args = make_linear_attention_args();
+  args.model_type("qwen3_5").n_layers(64).full_attention_interval(1);
+  std::vector<std::string> types;
+  types.reserve(64);
+  for (int32_t group = 0; group < 16; ++group) {
+    types.insert(types.end(),
+                 {"linear_attention",
+                  "linear_attention",
+                  "linear_attention",
+                  "full_attention"});
+  }
+  args.layer_types(std::move(types));
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  options.layerwise_split_size = 2;
+  const ModelCacheLayout target(args, options);
+  EXPECT_EQ(target.full_layers().size(), 16u);
+  EXPECT_EQ(target.linear_layers().size(), 48u);
+  EXPECT_EQ(target.layer(63).kv_source, 63);
+  EXPECT_EQ(target.layer(63).owner_rank, 1);
+  EXPECT_FALSE(target.layer(62).owner_rank.has_value());
+  EXPECT_TRUE(target.layer_mask_for_rank(/*rank=*/0)[62]);
+  EXPECT_FALSE(target.layer_mask_for_rank(/*rank=*/0)[63]);
+  EXPECT_FALSE(target.full_layer_mask()[62]);
+  EXPECT_TRUE(target.full_layer_mask()[63]);
+
+  args.model_type("qwen3_5_mtp")
+      .n_layers(1)
+      .mtp_start_layer_idx(64)
+      .layer_types({"full_attention"});
+  options.cache_namespace = CacheNamespace::SPEC_DRAFT;
+  const auto draft = ModelCacheLayout::for_storage(args, options);
+  EXPECT_EQ(draft.full_layers(), (std::vector<int32_t>{0}));
+  EXPECT_TRUE(draft.linear_layers().empty());
+  EXPECT_TRUE(draft.layer_mask_for_rank(/*rank=*/0).empty());
+  EXPECT_EQ(draft.layer(0).kv_source, 0);
+}
+
+TEST(ModelCacheLayoutTest, SharedTopkSkipsRecurrentLayers) {
+  ModelArgs args = make_linear_attention_args();
+  args.model_type("glm5_next")
+      .index_n_heads(1)
+      .index_head_dim(16)
+      .index_topk(8)
+      .layer_types({"linear_attention",
+                    "deepseek_sparse_attention",
+                    "linear_attention",
+                    "deepseek_sparse_attention"})
+      .indexer_types({"full", "full", "full", "shared", "full"});
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  const ModelCacheLayout target(args, options);
+  EXPECT_EQ(target.layer(3).topk_source, 1);
+  EXPECT_FALSE(target.layer(2).topk_source.has_value());
+  EXPECT_FALSE(target.layer(2).owns_index);
+  EXPECT_EQ(target.layer(3).owns_index,
+            !Platform::supports_dsa_indexer_cache_elision());
+}
+
+TEST(ModelCacheLayoutTest, Glm52UsesPatternWhenIndexerTableIncludesDraft) {
+  ModelArgs args = make_standard_args();
+  args.model_type("glm_moe_dsa")
+      .index_n_heads(1)
+      .index_head_dim(16)
+      .index_topk(8)
+      .indexer_types({"full", "shared", "shared", "shared", "full"})
+      .index_topk_pattern("FSFS");
+  CacheLayoutOptions options;
+  options.block_size = 16;
+  const ModelCacheLayout layout(args, options);
+  EXPECT_EQ(layout.layer(1).topk_source, 0);
+  EXPECT_EQ(layout.layer(2).topk_source, 2);
+  EXPECT_EQ(layout.layer(3).topk_source, 2);
+}
+
+TEST(ModelCacheLayoutTest, WindowOnlyLayerPreservesPreviousTopkSource) {
+  ModelArgs args;
+  args.model_type("deepseek_v41")
+      .n_layers(3)
+      .head_dim(16)
+      .compress_ratios({2, 0, 2})
+      .kv_source_layer_ids({0})
+      .index_source_layer_ids({0, 1});
+  CacheLayoutOptions options;
+  options.block_size = 128;
+  const ModelCacheLayout layout(args, options);
+  EXPECT_FALSE(layout.layer(1).kv_source.has_value());
+  EXPECT_FALSE(layout.layer(1).topk_source.has_value());
+  EXPECT_FALSE(layout.layer(1).reindex);
+  EXPECT_EQ(layout.layer(2).kv_source, 0);
+  EXPECT_EQ(layout.layer(2).topk_source, 0);
+  EXPECT_EQ(layout.indexer_layers(), (std::vector<int32_t>{0}));
+}
+
 TEST(ModelCacheLayoutTest, ExplicitLinearLayersOverrideFullAttentionInterval) {
   ModelArgs args = make_linear_attention_args();
   args.full_attention_interval(1).layer_types(
@@ -2766,41 +3068,101 @@ TEST(ModelCacheLayoutTest, ExplicitLinearLayersOverrideFullAttentionInterval) {
 }
 
 #if defined(USE_NPU)
-TEST(KVCacheEstimationTest, DraftEstimateAccountsForNzPrefixLayout) {
+TEST(KVCacheEstimationTest, ExplicitNzChoiceIgnoresPrefixConfigForMtpDraft) {
   const KVCacheConfig saved = KVCacheConfig::get_instance();
   ScopeGuard restore([&saved]() { KVCacheConfig::get_instance() = saved; });
-  KVCacheConfig::get_instance().enable_prefix_cache(true);
   ModelArgs args = make_standard_args();
   args.model_type("deepseek_v3_mtp")
       .enable_mla(true)
       .kv_lora_rank(130)
       .qk_rope_head_dim(18);
-  CacheLayoutOptions layout_options;
-  layout_options.block_size = 16;
-  runtime::Options runtime_options;
-  runtime_options.block_size(layout_options.block_size)
-      .cache_namespace(/*cache_namespace=*/CacheNamespace::SPEC_DRAFT);
-  KVCacheEstimateContext context;
-  context.dtype = torch::kBFloat16;
-  context.virtual_memory_cache_size = 1024 * 1024;
-  KVCacheCapacity capacity =
-      KVCacheEstimator(args).estimate(runtime_options, context);
-  const ModelCacheLayout worker =
-      ModelCacheLayout::for_storage(args, layout_options);
-  KVCacheConfig::get_instance().enable_prefix_cache(false);
-  capacity.n_blocks(5);
-  const ModelCacheLayout& retained = *capacity.model_layout();
-  const KVCacheShape shape(capacity, retained);
-  const KVCacheShape worker_shape(capacity, worker);
-  EXPECT_TRUE(retained.use_npu_nz_layout());
-  EXPECT_TRUE(worker.use_npu_nz_layout());
-  EXPECT_EQ(shape.key_cache_shape(), (std::vector<int64_t>{5, 9, 16, 16}));
-  EXPECT_EQ(shape.value_cache_shape(), (std::vector<int64_t>{5, 2, 16, 16}));
-  EXPECT_EQ(worker_shape.key_cache_shape(), shape.key_cache_shape());
-  EXPECT_EQ(worker_shape.value_cache_shape(), shape.value_cache_shape());
-  EXPECT_EQ(capacity.slot_size(), 2 * (144 + 32));
+  for (const bool use_nz : {false, true}) {
+    SCOPED_TRACE(use_nz);
+    KVCacheConfig::get_instance().enable_prefix_cache(!use_nz);
+    CacheLayoutOptions options;
+    options.block_size = 16;
+    // Draft prefix reuse is independent of the explicitly selected format.
+    options.enable_prefix_cache = false;
+    options.use_npu_nz_layout = use_nz;
+    const ModelCacheLayout retained(args, options);
+    const ModelCacheLayout storage =
+        ModelCacheLayout::for_storage(args, options);
+    KVCacheConfig::get_instance().enable_prefix_cache(use_nz);
+    KVCacheCapacity capacity;
+    capacity.n_blocks(5);
+    const KVCacheShape shape(capacity, retained);
+    const KVCacheShape storage_shape(capacity, storage);
+    const KVCacheCreateOptions create_options(retained);
+    EXPECT_EQ(retained.use_npu_nz_layout(), use_nz);
+    EXPECT_EQ(storage.use_npu_nz_layout(), use_nz);
+    EXPECT_EQ(create_options.use_npu_nz_layout(), use_nz);
+    const std::vector<int64_t> expected_key =
+        use_nz ? std::vector<int64_t>{5, 9, 16, 16}
+               : std::vector<int64_t>{5, 16, 1, 130};
+    const std::vector<int64_t> expected_value =
+        use_nz ? std::vector<int64_t>{5, 2, 16, 16}
+               : std::vector<int64_t>{5, 16, 1, 18};
+    EXPECT_EQ(shape.key_cache_shape(), expected_key);
+    EXPECT_EQ(shape.value_cache_shape(), expected_value);
+    EXPECT_EQ(storage_shape.key_cache_shape(), expected_key);
+    EXPECT_EQ(storage_shape.value_cache_shape(), expected_value);
+    EXPECT_EQ(retained.slot_size(), use_nz ? 352 : 296);
+    const auto* key = retained.find_standard_row(KVCacheTensorRole::KEY);
+    ASSERT_NE(key, nullptr);
+    EXPECT_EQ(key->alignment_elements(), use_nz ? 16 : 1);
+  }
 }
 
+TEST(KVCacheEstimationTest, RuntimeNzSelectionPreservesMtpPhysicalFormat) {
+  const KVCacheConfig saved = KVCacheConfig::get_instance();
+  ScopeGuard restore([&saved]() { KVCacheConfig::get_instance() = saved; });
+  ModelArgs args = make_standard_args();
+  args.model_type("deepseek_v3_mtp")
+      .enable_mla(true)
+      .kv_lora_rank(130)
+      .qk_rope_head_dim(18);
+  runtime::Options options;
+  options.max_memory_utilization(1.0)
+      .block_size(16)
+      .max_seqs_per_batch(4)
+      .max_tokens_per_batch(64)
+      .cache_namespace(CacheNamespace::SPEC_DRAFT);
+  KVCacheEstimateContext context;
+  context.worker_memory = {{1LL << 20, 1LL << 20}};
+  for (const bool enable_prefix_cache : {false, true}) {
+    SCOPED_TRACE(enable_prefix_cache);
+    options.enable_prefix_cache(enable_prefix_cache);
+    KVCacheConfig::get_instance().enable_prefix_cache(!enable_prefix_cache);
+    const KVCacheCapacity capacity =
+        KVCacheEstimator(args).estimate(options, context);
+    const ModelCacheLayout& retained = *capacity.model_layout();
+    EXPECT_EQ(retained.use_npu_nz_layout(), enable_prefix_cache);
+    EXPECT_EQ(retained.slot_size(), enable_prefix_cache ? 352 : 296);
+    const KVCacheShape bound(capacity, retained);
+    const KVCacheShape legacy(capacity, args, /*world_size=*/1);
+    EXPECT_EQ(legacy.key_cache_shape(), bound.key_cache_shape());
+    EXPECT_EQ(legacy.value_cache_shape(), bound.value_cache_shape());
+    const KVCacheShape draft_shape =
+        build_speculative_draft_kv_cache_shape(bound,
+                                               KVCacheCapacity{},
+                                               args,
+                                               options.block_size(),
+                                               /*draft_world_size=*/1,
+                                               options.kv_cache_dtype(),
+                                               retained.use_npu_nz_layout());
+    EXPECT_EQ(draft_shape.key_cache_shape(), bound.key_cache_shape());
+    EXPECT_EQ(draft_shape.value_cache_shape(), bound.value_cache_shape());
+    KVCacheEstimateOptions explicit_options = make_estimate_options();
+    explicit_options.use_npu_nz_layout = enable_prefix_cache;
+    const KVCacheCapacity direct =
+        estimate_kv_cache_capacity(args, explicit_options);
+    EXPECT_EQ(direct.model_layout()->use_npu_nz_layout(), enable_prefix_cache);
+    EXPECT_EQ(direct.model_layout()
+                  ->find_standard_row(KVCacheTensorRole::KEY)
+                  ->shape(),
+              retained.find_standard_row(KVCacheTensorRole::KEY)->shape());
+  }
+}
 #endif
 
 }  // namespace xllm

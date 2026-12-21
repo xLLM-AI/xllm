@@ -133,7 +133,7 @@ KVCacheManager::KVCacheManager(
                                ? std::optional(recurrent_partition->id())
                                : std::nullopt)
       .enable_prefix_cache(options_.enable_prefix_cache())
-      .enable_swa_bounded_replay(options_.enable_swa_bounded_replay())
+      .cache_tables(options_.cache_tables())
       .enable_disagg_pd(options_.enable_disagg_pd())
       .enable_kvcache_store(options_.enable_kvcache_store())
       .enable_host_offload(options_.enable_host_offload())
@@ -775,15 +775,21 @@ size_t KVCacheManager::admission_capacity(int32_t dp_rank) const {
 int32_t KVCacheManager::block_size() const { return options_.block_size(); }
 
 bool KVCacheManager::evict_device_prefix_cache() {
-  bool cleared = true;
+  if (has_pending_async_block_release()) {
+    return false;
+  }
   for (size_t rank = 0; rank < device_blocks_->size(); ++rank) {
     for (const auto& [id, entry] :
          device_blocks_->at(rank).partition_entries()) {
       entry.leaf->evict_prefix_cache(entry.leaf->num_blocks_in_prefix_cache());
-      cleared = entry.leaf->num_blocks_in_prefix_cache() == 0 && cleared;
+      // A live forward or transfer can also own unpublished blocks.
+      if (entry.leaf->num_blocks_in_prefix_cache() != 0 ||
+          entry.leaf->num_used_blocks() != 0) {
+        return false;
+      }
     }
   }
-  return cleared;
+  return true;
 }
 
 std::vector<size_t> KVCacheManager::num_blocks_in_prefix_cache() const {

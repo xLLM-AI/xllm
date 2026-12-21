@@ -55,10 +55,8 @@ class SpeculativeModelWorkerImpl final : public BaseWorker {
         target_context_(target_context) {}
 
   bool init_model(ModelContext& context) override {
-    // Draft inputs carry the target's block tables even when the draft only
-    // executes a subset of its compression ratios.
     if (target_context_ != nullptr) {
-      context.set_cache_history_ratios(target_context_->cache_history_ratios());
+      context.inherit_cache_tables(*target_context_);
     }
     return BaseWorker::init_model(context);
   }
@@ -124,11 +122,19 @@ class SpeculativeWorkerImpl : public WorkerImpl {
     return impl_->estimate_kv_cache_capacity();
   };
 
+  std::shared_ptr<const ModelCacheLayout> resolve_cache_layout(
+      const KVCacheShape& shape,
+      std::optional<bool> use_npu_nz_layout,
+      CacheNamespace cache_namespace) const override {
+    return impl_->resolve_cache_layout(
+        shape, use_npu_nz_layout, cache_namespace);
+  }
+
   // allocate kv cache. blocking call
-  bool allocate_kv_cache(const KVCacheShape& kv_cache_shape) override;
+  bool allocate_kv_cache(const KVCacheAllocation& allocation) override;
 
   bool allocate_kv_cache_with_transfer(
-      const KVCacheShape& kv_cache_shape) override;
+      const KVCacheAllocation& allocation) override;
 
   void get_cache_info(uint64_t& cluster_id,
                       std::string& addr,
@@ -156,6 +162,11 @@ class SpeculativeWorkerImpl : public WorkerImpl {
 
   int32_t logical_block_size() const;
   void correct_target_decode_positions(ForwardInput& input) const;
+  std::optional<ForwardOutput> step_target_async(
+      const ForwardInput& input,
+      ForwardInput& processed_input,
+      Stream* prepare_stream,
+      ForwardCompletion completion = ForwardCompletion::CALLER_RETAINS_INPUT);
 
   // Algorithm-specific virtual methods for subclasses to implement
   virtual std::optional<ForwardOutput> step_prefill(

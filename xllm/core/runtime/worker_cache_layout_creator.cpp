@@ -15,20 +15,32 @@ limitations under the License.
 
 #include "core/runtime/worker_cache_layout_creator.h"
 
-#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/parallel_state/parallel_args.h"
+#include "core/kv_cache/layout/kpool_cache_policy.h"
+#include "core/kv_cache/layout/kv_cache_layout_policy.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
 #include "core/runtime/options.h"
 
 namespace xllm {
 
-ModelCacheLayout create_worker_cache_layout(const ModelArgs& model_args,
-                                            const runtime::Options& options,
-                                            const ParallelArgs& parallel_args,
-                                            const KVCacheShape& cache_shape,
-                                            torch::ScalarType dtype) {
+std::shared_ptr<const ModelCacheLayout> try_create_worker_cache_layout(
+    const ModelArgs& model_args,
+    const runtime::Options& options,
+    const ParallelArgs& parallel_args,
+    const KVCacheShape& cache_shape,
+    torch::ScalarType dtype,
+    std::optional<bool> use_npu_nz_layout) {
+  if (validate_kpool_layout(model_args,
+                            cache_shape.kpool_layout(),
+                            options.block_size(),
+                            dtype,
+                            options.indexer_cache_dtype() == "int8")) {
+    return nullptr;
+  }
   CacheLayoutOptions layout_options;
   layout_options.dtype = dtype;
+  layout_options.cache_namespace = options.cache_namespace();
+  layout_options.layerwise_split_size = parallel_args.layerwise_split_size();
   layout_options.kv_cache_dtype = options.kv_cache_dtype();
   layout_options.indexer_cache_dtype = options.indexer_cache_dtype();
   layout_options.block_size = options.block_size();
@@ -36,13 +48,11 @@ ModelCacheLayout create_worker_cache_layout(const ModelArgs& model_args,
   layout_options.world_size = parallel_args.world_size() /
                               parallel_args.dp_size() / parallel_args.cp_size();
   layout_options.kpool_layout = cache_shape.kpool_layout();
-  layout_options.enable_prefix_cache =
-      KVCacheConfig::get_instance().enable_prefix_cache();
-  // The RPC shape carries the selected state lengths, including shared draft
-  // tails. Model adaptation owns their layout; workers only bind local storage.
+  // Bind the selected checkpoint stride and shared KPool tail. The model
+  // derives Conv width and length independently for versioned requests.
   layout_options.linear_ssm_checkpoint_stride =
       cache_shape.linear_ssm_checkpoint_stride();
-  if (cache_shape.has_conv_cache_shape()) {
+  if (!use_npu_nz_layout.has_value() && cache_shape.has_conv_cache_shape()) {
 #if defined(USE_MUSA)
     layout_options.linear_conv_state_len = cache_shape.conv_cache_shape()[2];
 #else
@@ -52,7 +62,14 @@ ModelCacheLayout create_worker_cache_layout(const ModelArgs& model_args,
   if (cache_shape.has_kpool_tail_shape()) {
     layout_options.kpool_tail_len = cache_shape.kpool_tail_shape()[2];
   }
-  return ModelCacheLayout::for_storage(model_args, layout_options);
+  if (use_npu_nz_layout.has_value()) {
+    layout_options.use_npu_nz_layout = *use_npu_nz_layout;
+    return std::make_shared<ModelCacheLayout>(model_args, layout_options);
+  }
+  layout_options.use_npu_nz_layout = use_npu_nz_kv_cache_layout(
+      model_args.model_type(), options.enable_prefix_cache());
+  return std::make_shared<ModelCacheLayout>(
+      ModelCacheLayout::for_storage(model_args, layout_options));
 }
 
 }  // namespace xllm

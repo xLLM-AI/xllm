@@ -93,7 +93,9 @@ PackedInputDomain packed_input_domain(const ForwardInput& input) {
                                     : PackedInputDomain::LLM;
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
-constexpr uint16_t kPackedInputSchemaVersion = 22;
+constexpr uint16_t packed_input_schema_version(PackedInputDomain domain) {
+  return domain == PackedInputDomain::DIT ? 31 : 24;
+}
 constexpr uint32_t kPackedInputHeaderBytes = 40;
 
 struct RawInputLayoutHeader final {
@@ -134,7 +136,7 @@ bool read_input_layout(const char* payload,
   read(layout.domain);
   read(flags);
   read(header_bytes);
-  if (version != kPackedInputSchemaVersion ||
+  if (version != packed_input_schema_version(layout.domain) ||
       (layout.domain != PackedInputDomain::LLM &&
        layout.domain != PackedInputDomain::VLM &&
        layout.domain != PackedInputDomain::DIT) ||
@@ -817,8 +819,6 @@ inline void write_dit_generation_params(RawInputSerializeContext& context,
   write_data(context.descriptor, params.seed);
   write_data(context.descriptor, params.max_sequence_length);
   write_data(context.descriptor, params.strength);
-  write_data(context.descriptor, params.enable_cfg_renorm);
-  write_data(context.descriptor, params.cfg_renorm_min);
   write_data(context.descriptor, params.num_frames);
   write_data(context.descriptor, params.video_fps);
   write_data(context.descriptor, params.guidance_scale_2);
@@ -827,9 +827,6 @@ inline void write_dit_generation_params(RawInputSerializeContext& context,
   write_data(context.descriptor, params.flow_shift);
   write_data(context.descriptor, params.num_videos_per_prompt);
   write_data(context.descriptor, params.seed_is_set);
-  write_data(context.descriptor, params.audio_duration_frames);
-  write_data(context.descriptor, params.audio_steps);
-  write_string(context.descriptor, params.audio_guidance_method);
   write_data(context.descriptor, params.audio_sampling_rate);
   write_data(context.descriptor, params.enable_cache_dit);
   write_data(context.descriptor, params.cache_dit_params.fn_compute_blocks);
@@ -842,11 +839,16 @@ inline void write_dit_generation_params(RawInputSerializeContext& context,
   write_data(context.descriptor, params.cache_dit_params.enable_taylorseer);
   write_data(context.descriptor, params.cache_dit_params.taylorseer_order);
   write_string(context.descriptor, params.cache_dit_params.static_step_mask);
+  write_data(context.descriptor, params.use_exact_duration);
+  write_data(context.descriptor, params.control_id);
 }
 
 inline void write_dit_forward_input(RawInputSerializeContext& context,
                                     const DiTForwardInput& input) {
   write_data(context.descriptor, input.model_params.batch_size);
+  write_data(context.descriptor, input.model_params.stage);
+  write_string_vector(context.descriptor,
+                      input.model_params.conditioning_request_ids);
 
   write_string_vector(context.descriptor, input.model_params.prompts);
   write_string_vector(context.descriptor, input.model_params.prompts_2);
@@ -881,7 +883,6 @@ inline void write_dit_forward_input(RawInputSerializeContext& context,
           write_string(context.descriptor, value);
         });
   }
-  write_string(context.descriptor, input.model_params.audio_prompt_text);
 
   write_dit_generation_params(context, input.model_params.generation_params);
 }
@@ -1748,8 +1749,6 @@ inline void read_dit_generation_params(ReadContext& context,
   read_data(context, params.seed);
   read_data(context, params.max_sequence_length);
   read_data(context, params.strength);
-  read_data(context, params.enable_cfg_renorm);
-  read_data(context, params.cfg_renorm_min);
   read_data(context, params.num_frames);
   read_data(context, params.video_fps);
   read_data(context, params.guidance_scale_2);
@@ -1758,9 +1757,6 @@ inline void read_dit_generation_params(ReadContext& context,
   read_data(context, params.flow_shift);
   read_data(context, params.num_videos_per_prompt);
   read_data(context, params.seed_is_set);
-  read_data(context, params.audio_duration_frames);
-  read_data(context, params.audio_steps);
-  read_string(context, params.audio_guidance_method);
   read_data(context, params.audio_sampling_rate);
   read_data(context, params.enable_cache_dit);
   read_data(context, params.cache_dit_params.fn_compute_blocks);
@@ -1771,6 +1767,8 @@ inline void read_dit_generation_params(ReadContext& context,
   read_data(context, params.cache_dit_params.enable_taylorseer);
   read_data(context, params.cache_dit_params.taylorseer_order);
   read_string(context, params.cache_dit_params.static_step_mask);
+  read_data(context, params.use_exact_duration);
+  read_data(context, params.control_id);
 }
 
 inline void clone_tensor_if_defined(torch::Tensor& tensor) {
@@ -1793,6 +1791,8 @@ inline void read_dit_forward_input(ReadContext& context,
                                    DiTForwardInput& input,
                                    bool stabilize_host_tensors = false) {
   read_data(context, input.model_params.batch_size);
+  read_data(context, input.model_params.stage);
+  read_string_vector(context, input.model_params.conditioning_request_ids);
 
   read_string_vector(context, input.model_params.prompts);
   read_string_vector(context, input.model_params.prompts_2);
@@ -1839,7 +1839,6 @@ inline void read_dit_forward_input(ReadContext& context,
     input.model_params.tensor_sources.add(
         std::move(name), std::move(tensor), std::move(parameters));
   }
-  read_string(context, input.model_params.audio_prompt_text);
 
   read_dit_generation_params(context, input.model_params.generation_params);
   if (stabilize_host_tensors) {
@@ -1860,16 +1859,18 @@ class DiTDescriptorValidator final {
 
   bool validate() {
     int32_t batch_size = 0;
-    if (!read(batch_size) || batch_size < 0) {
+    uint8_t stage = 0;
+    if (!read(batch_size) || batch_size < 0 || !read(stage) ||
+        stage > static_cast<uint8_t>(DiTModelParams::Stage::RELEASE)) {
       return false;
     }
-    for (uint32_t index = 0; index < 4; ++index) {
+    for (uint32_t index = 0; index < 5; ++index) {
       if (!skip_strings()) {
         return false;
       }
     }
     if (!skip_named_tensors(/*has_modality=*/true) ||
-        !skip_named_tensors(/*has_modality=*/false) || !skip_string()) {
+        !skip_named_tensors(/*has_modality=*/false)) {
       return false;
     }
     return skip_generation_params() && remaining_ == 0 && arena_remaining_ == 0;
@@ -1926,18 +1927,14 @@ class DiTDescriptorValidator final {
   }
 
   bool skip_generation_params() {
-    const uint64_t before_cfg_renorm_bytes = 4 * sizeof(int32_t) +
-                                             3 * sizeof(float) +
-                                             sizeof(uint32_t) + sizeof(int64_t);
-    const uint64_t before_seed_is_set_bytes = 2 * sizeof(int32_t) +
-                                              4 * sizeof(float) +
-                                              sizeof(uint32_t) + sizeof(double);
-    return skip(before_cfg_renorm_bytes) && skip_bool() &&
-           skip(before_seed_is_set_bytes) && skip_bool() &&
-           skip(2 * sizeof(int32_t)) && skip_string() &&
+    constexpr uint64_t before_seed_is_set_bytes =
+        6 * sizeof(int32_t) + 6 * sizeof(float) + 2 * sizeof(uint32_t) +
+        sizeof(int64_t) + sizeof(double);
+    return skip(before_seed_is_set_bytes) && skip_bool() &&
            skip(sizeof(int32_t)) && skip_bool() &&
            skip(3 * sizeof(int32_t) + sizeof(double) + sizeof(int32_t)) &&
-           skip_bool() && skip(sizeof(int32_t)) && skip_string();
+           skip_bool() && skip(sizeof(int32_t)) && skip_string() &&
+           skip_bool() && skip(sizeof(uint64_t));
   }
 
   bool skip_named_tensors(bool has_modality) {
@@ -2693,7 +2690,7 @@ inline void write_input_layout(char*& buffer,
                                const RawInputLayoutHeader& layout,
                                PackedInputDomain domain) {
   write_data(buffer, kPackedInputMagic);
-  write_data(buffer, kPackedInputSchemaVersion);
+  write_data(buffer, packed_input_schema_version(domain));
   write_data(buffer, static_cast<uint8_t>(domain));
   write_data(buffer, static_cast<uint8_t>(0));
   write_data(buffer, kPackedInputHeaderBytes);

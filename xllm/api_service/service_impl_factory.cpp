@@ -87,8 +87,6 @@ void ServiceImplFactory::create(
          CHECK(dit_master != nullptr);
          self->image_generation_service_impl_ =
              std::make_unique<ImageGenerationServiceImpl>(dit_master, models);
-         self->audio_generation_service_impl_ =
-             std::make_unique<AudioGenerationServiceImpl>(dit_master, models);
          self->video_generation_service_impl_ =
              std::make_unique<VideoGenerationServiceImpl>(dit_master, models);
        }},
@@ -104,9 +102,7 @@ void ServiceImplFactory::create(
   }
 
   if (mode == ServingMode::LLM ||
-      (mode == ServingMode::VLM &&
-       ModelConfig::is_python_model_impl(
-           ModelConfig::get_instance().model_impl()))) {
+      (mode == ServingMode::VLM && master->options().uses_python_model())) {
     if (mode == ServingMode::LLM || master->options().task_type() == "embed") {
       service->embedding_service_impl_ = std::make_unique<EmbeddingServiceImpl>(
           master, model_names, service->master_manager_);

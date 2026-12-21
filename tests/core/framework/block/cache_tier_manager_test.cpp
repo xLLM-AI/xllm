@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <folly/executors/ManualExecutor.h>
 #include <folly/futures/Future.h>
 #include <gtest/gtest.h>
 
@@ -55,6 +56,7 @@ limitations under the License.
 #include "framework/request/sequence.h"
 #include "framework/request/stopping_checker.h"
 #include "framework/sampling/sampling_params.h"
+#include "kv_cache.pb.h"
 #include "tests/core/kv_cache/prefix_copy_recorder.h"
 #include "tests/core/kv_cache/store_metadata_test_peer.h"
 
@@ -68,7 +70,7 @@ class CacheTierTestPeer final {
   static HierarchyCacheConnector& hierarchy(KVCacheManager& pool) {
     return *pool.hierarchy_connector_;
   }
-  static KVConnector& host_connector(KVCacheManager& pool) {
+  static HostKVConnector& host_connector(KVCacheManager& pool) {
     return *pool.hierarchy_connector_->host_;
   }
   static const std::vector<std::unique_ptr<CompositeBlockManager>>&
@@ -3882,6 +3884,132 @@ TEST_F(CacheTierManagerTest, StoreLocalHitQueuesCompletionWithoutTransfer) {
   EXPECT_TRUE(sequence->host_kv_state().prefix_cache_matched());
   EXPECT_EQ(sequence->kv_cache_tokens_num(), 256u);
   pool.deallocate(sequence);
+}
+
+TEST_F(CacheTierManagerTest, StorePrefixIncludesOnlyImagesSeenSoFar) {
+  auto options = make_flat_kv_options();
+  options.enable_kvcache_store(true);
+  KVCacheManager manager(options);
+  auto& host = CacheTierTestPeer::host_connector(manager);
+  host.require_store_prefix(true);
+  const auto snapshot = [this, &host](uint8_t first, uint8_t second) {
+    Sequence sequence =
+        make_test_sequence(/*index=*/0, std::vector<int32_t>(513, 7));
+    sequence.set_dp_rank(0);
+    const auto add_image = [&sequence](int32_t offset, uint8_t key) {
+      auto& image = sequence.mutable_mm_data().add(MMType::IMAGE);
+      image.mutable_state().mutable_token_pos() = {offset, 1};
+      image.mutable_state().mutable_schedule_data().key.data[0] = key;
+    };
+    if (first) {
+      add_image(/*offset=*/128, first);
+      add_image(/*offset=*/260, second);
+      add_image(/*offset=*/512, /*key=*/3);  // Outside the snapshot.
+    }
+    auto probe = host.store_prefix_keys(sequence, /*base_tokens=*/0);
+    return probe.keys.transfer_infos.at(0).store_prefix;
+  };
+  const auto text = snapshot(/*first=*/0, /*second=*/0);
+  const auto original = snapshot(/*first=*/1, /*second=*/2);
+  const auto new_first = snapshot(/*first=*/4, /*second=*/2);
+  const auto new_second = snapshot(/*first=*/1, /*second=*/5);
+  ASSERT_EQ(original->multimodal_salts_size(), 2);
+  EXPECT_EQ(original->cache_salt(), text->cache_salt());
+  EXPECT_EQ(original->multimodal_salts(0).offset(), 128u);
+  EXPECT_EQ(original->multimodal_salts(1).offset(), 260u);
+  EXPECT_EQ(original->multimodal_salts(0).cache_salt(),
+            new_second->multimodal_salts(0).cache_salt());
+  EXPECT_NE(original->multimodal_salts(1).cache_salt(),
+            new_second->multimodal_salts(1).cache_salt());
+  EXPECT_NE(original->multimodal_salts(1).cache_salt(),
+            new_first->multimodal_salts(1).cache_salt());
+}
+
+TEST_F(CacheTierManagerTest, LookupDeadlineIncludesExecutorQueue) {
+  auto options = make_flat_kv_options();
+  options.enable_kvcache_store(true);
+  KVCacheManager manager(options);
+  auto metadata = std::make_unique<test::StoreMetadata>();
+  metadata->set_prefix_layouts({{{BlockType::KV, {"kv"}}}});
+  // If a queued lookup reaches the backend, the completion reports an error.
+  metadata->error = true;
+  manager.configure_store({std::move(metadata), /*timeout_ms=*/1});
+  const std::vector<int32_t> tokens(257, 73);
+  auto* host = CacheTierTestPeer::host_leaves(manager).at(BlockType::KV).leaf;
+  seed_host_prefix(host, std::vector<int32_t>(128, 73));
+  auto request = make_test_request(tokens);
+  auto& sequence = *request->sequences().front();
+  sequence.set_dp_rank(0);
+  folly::ManualExecutor io;
+  std::optional<Status> status;
+  CacheTierTestPeer::hierarchy(manager).prefetch(
+      request,
+      [&status](std::shared_ptr<Request> /*unused*/, Status result) {
+        status = std::move(result);
+      },
+      &io);
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  io.drain();
+  manager.scheduler_tasks()->run_ready();
+  ASSERT_TRUE(status.has_value());
+  EXPECT_TRUE(status->ok());
+  EXPECT_EQ(sequence.host_kv_state().kv_cache_tokens_num(), 128u);
+  EXPECT_EQ(host->num_blocks_in_prefix_cache(), 1u);
+  manager.deallocate(request.get());
+}
+
+TEST_F(CacheTierManagerTest, StoreOnlyFillsMissingHostPagesAndCheckpoint) {
+  for (bool missing_checkpoint : {true, false}) {
+    SCOPED_TRACE(missing_checkpoint);
+    auto options = make_flat_kv_linear_options();
+    options.enable_kvcache_store(true);
+    auto workers = std::make_shared<FakePrefetchCoordinator>(2);
+    KVCacheManager manager(
+        options, 1, nullptr, std::nullopt, std::nullopt, workers);
+    auto& metadata =
+        test::StoreMetadata::attach(manager, /*dp_size=*/1, /*shards=*/2);
+    // Only one logical page should reach metadata, across its two shards.
+    metadata.hits = {1, 1};
+    const std::vector<int32_t> tokens(257, 83);
+    auto request = make_test_request(tokens);
+    auto* sequence = request->sequences().front().get();
+    const auto& host = CacheTierTestPeer::host_leaves(manager);
+    auto* dense = host.at(BlockType::KV).leaf;
+    auto* linear = host.at(BlockType::LINEAR).leaf;
+    seed_host_prefix(dense, tokens);
+    seed_host_prefix(
+        linear,
+        std::vector<int32_t>(
+            tokens.begin(), tokens.begin() + (missing_checkpoint ? 128 : 256)));
+    if (!missing_checkpoint) {
+      ASSERT_TRUE(dense->evict_cached_block(sequence->block_hashes(16)[10]));
+    }
+    const auto free_dense = dense->num_free_blocks();
+    const auto free_linear = linear->num_free_blocks();
+    size_t admissions = 0;
+    manager.prefetch_from_storage(request, [&](auto) { ++admissions; });
+    manager.scheduler_tasks()->run_ready();
+    ASSERT_NE(workers->result(), nullptr);
+    const auto& plan = workers->request();
+    ASSERT_EQ(plan.transfer_infos.size(), 1u);
+    const auto& page = plan.transfer_infos.front();
+    EXPECT_EQ(page.block_type,
+              missing_checkpoint ? BlockType::LINEAR : BlockType::KV);
+    EXPECT_EQ(page.store_page, missing_checkpoint ? 1u : 10u);
+    EXPECT_EQ(dense->num_free_blocks(), free_dense - !missing_checkpoint);
+    EXPECT_EQ(linear->num_free_blocks(), free_linear - missing_checkpoint);
+    workers->finish_worker(0, 1);
+    EXPECT_EQ(admissions, 0u);
+    workers->finish_worker(1, 1);
+    manager.scheduler_tasks()->run_ready();
+    EXPECT_EQ(admissions, 1u);
+    EXPECT_EQ(sequence->kv_cache_tokens_num(), 256u);
+    EXPECT_EQ(sequence->host_kv_state().num_cached_blocks(BlockType::KV), 16u);
+    EXPECT_EQ(
+        count_valid_blocks(sequence->host_kv_state().blocks(BlockType::LINEAR)),
+        1u);
+    manager.deallocate(request.get());
+  }
 }
 
 TEST_F(CacheTierManagerTest, StoreLookupReservesOnlyTheSelectedHostRange) {

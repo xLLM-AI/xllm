@@ -27,7 +27,7 @@ limitations under the License.
 #include "common/types.h"
 #include "core/framework/allocator/virtual_memory/mapped_virtual_memory_region.h"
 #include "core/framework/eplb/eplb_executor.h"
-#include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/transfer/hierarchy_kv_transfer.h"
 #include "core/kv_cache/transfer/kv_cache_store.h"
 #include "core/kv_cache/transfer/kv_store_backend.h"
@@ -104,23 +104,28 @@ class WorkerImpl {
   }
 
   KVCacheCreateOptions shared_kv_cache_layout() const;
+  virtual bool has_draft_cache() const { return false; }
+  virtual std::shared_ptr<const ModelCacheLayout> resolve_cache_layout(
+      const KVCacheShape& shape,
+      std::optional<bool> use_npu_nz_layout,
+      CacheNamespace cache_namespace) const;
   const ModelCacheLayout& cache_layout() const { return *cache_layout_; }
 
   // allocate kv cache. blocking call
-  virtual bool allocate_kv_cache(const KVCacheShape& kv_cache_shape);
-  void allocate_kv_cache(const KVCacheShape& shape,
+  virtual bool allocate_kv_cache(const KVCacheAllocation& allocation);
+  void allocate_kv_cache(const KVCacheAllocation& allocation,
                          const KVCacheCreateOptions& layout,
                          std::shared_ptr<KVTransfer> transfer = nullptr);
   CausalLM* get_causal_lm() const { return model_.get(); }
   std::vector<KVCache>& kv_caches() { return kv_caches_; }
 
   virtual bool allocate_kv_cache_with_transfer(
-      const KVCacheShape& kv_cache_shape);
+      const KVCacheAllocation& allocation);
 
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)
   virtual bool allocate_kv_cache_with_transfer(
       std::shared_ptr<KVTransfer> kv_transfer,
-      const KVCacheShape& kv_cache_shape);
+      const KVCacheAllocation& allocation);
 #endif
 
   virtual void get_cache_info(uint64_t& cluster_id,
@@ -197,10 +202,10 @@ class WorkerImpl {
 
   // initialize kv cache. async call
   virtual folly::SemiFuture<bool> allocate_kv_cache_async(
-      const KVCacheShape& kv_cache_shape);
+      const KVCacheAllocation& allocation);
 
   virtual folly::SemiFuture<bool> allocate_kv_cache_with_transfer_async(
-      const KVCacheShape& kv_cache_shape);
+      const KVCacheAllocation& allocation);
 
   virtual bool sleep(MasterStatus master_status, uint64_t transition_id = 0);
 
@@ -355,7 +360,7 @@ class WorkerImpl {
   bool can_prepare_npu_graph_decode_input(const BatchInputMeta& meta) const;
   bool can_skip_npu_graph_decode_sync(const BatchInputMeta& meta) const;
 
-  void allocate_kv_cache_storage(const KVCacheShape& kv_cache_shape,
+  void allocate_kv_cache_storage(const KVCacheAllocation& allocation,
                                  bool use_huge_page_allocator = false,
                                  const KVCacheCreateOptions* layout = nullptr);
 
@@ -438,7 +443,7 @@ class WorkerImpl {
 
   // kv caches
   std::vector<xllm::KVCache> kv_caches_;
-  std::optional<ModelCacheLayout> cache_layout_;
+  std::shared_ptr<const ModelCacheLayout> cache_layout_;
   std::shared_ptr<StaticKVTensorAllocator> static_kv_cache_allocator_;
   std::shared_ptr<LinearStateSlotTable> static_full_block_slots_;
 

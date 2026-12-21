@@ -41,7 +41,6 @@ class DiTFolderLoader : public ModelLoader {
  private:
   bool load_args(const std::string& model_weights_path);
   bool load_model_args(const std::string& model_weights_path);
-  bool load_image_preprocessor_args(const std::string& model_weights_path);
   bool load_tokenizer_args(const std::string& model_weights_path);
   bool load_quant_args(const std::string& model_weights_path);
 
@@ -50,12 +49,6 @@ class DiTFolderLoader : public ModelLoader {
   std::string model_type_;
 
   std::string component_name_;
-
-  // HuggingFace repo id or local path for the text encoder (e.g.
-  // "google/umt5-base"), read from config.json's "text_encoder_model" field.
-  // Used as a fallback tokenizer source when no tokenizer files exist in the
-  // model directory.
-  std::string text_encoder_model_;
 
   // sorted model weights files
   std::vector<std::string> model_weights_files_;

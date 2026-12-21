@@ -27,7 +27,6 @@ limitations under the License.
 #include <tuple>
 #include <vector>
 
-// sequence parallel pad manager
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/model_loader/dit_model_loader.h"
@@ -40,7 +39,6 @@ limitations under the License.
 #include "framework/model_context/model_context.h"
 #include "framework/parallel_state/parallel_state.h"
 #include "models/dit/transformers/transformer_flux.h"
-#include "models/dit/utils/dit_parallel_linear.h"
 #include "models/dit/utils/timestep_embedding.h"
 #include "models/dit/utils/util.h"
 #include "models/model_registry.h"

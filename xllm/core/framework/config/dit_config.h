@@ -39,6 +39,8 @@ class DiTConfig final {
   void append_config_json(nlohmann::ordered_json& config_json) const;
   void initialize();
   [[nodiscard]] bool w8a8_dynamic_enabled() const;
+  [[nodiscard]] int32_t encoder_group_size(int32_t world,
+                                           int32_t text_tp) const;
 
   [[nodiscard]] static const OptionCategory& option_category() {
     static const OptionCategory kOptionCategory = {
@@ -50,6 +52,14 @@ class DiTConfig final {
          "dit_debug_print",
          "dit_laser_attention_enabled",
          "dit_h3_task_type",
+         "dit_video_max_jobs",
+         "dit_video_inputs_mib",
+         "dit_video_results_mib",
+         "dit_video_ttl_s",
+         "dit_video_encoder_device",
+         "dit_video_encoder_parallel",
+         "dit_video_encoder_offload",
+         "dit_video_conditioning_cache_mib",
          "dit_online_quantization",
          "dit_minimax_h3_video_vae_fp16",
          "dit_minimax_h3_rainfusion_enabled",
@@ -81,6 +91,14 @@ class DiTConfig final {
   PROPERTY(bool, dit_laser_attention_enabled) = false;
 
   PROPERTY(std::string, dit_h3_task_type) = "fl2va";
+  PROPERTY(int32_t, dit_video_max_jobs) = 64;
+  PROPERTY(int32_t, dit_video_inputs_mib) = 1024;
+  PROPERTY(int32_t, dit_video_results_mib) = 1024;
+  PROPERTY(int32_t, dit_video_ttl_s) = 3600;
+  PROPERTY(std::string, dit_video_encoder_device) = "";
+  PROPERTY(std::string, dit_video_encoder_parallel) = "auto";
+  PROPERTY(std::string, dit_video_encoder_offload) = "auto";
+  PROPERTY(uint64_t, dit_video_conditioning_cache_mib) = 256;
 
   PROPERTY(std::string, dit_online_quantization) = "none";
 

@@ -105,17 +105,12 @@ source scripts/kvcache_store/xllm_mooncake_ha_args.sh
   "${XLLM_MOONCAKE_HA_ARGS[@]}"
 ```
 
-生成的参数如下：
+脚本将连接参数编码为一个 JSON 对象。以下示例使用服务名。
 
 ```text
 --enable_prefix_cache=true
 --host_blocks_factor=4
---enable_kvcache_store=true
---store_protocol=tcp
---store_rdma_devices=
---store_master_server_address=etcd://10.0.0.1:2379;10.0.0.2:2379;10.0.0.3:2379
---store_metadata_server=P2PHANDSHAKE
---store_local_hostname=10.0.3.31:12345
+--kv_store_config='{"backend":"mooncake","endpoint":"etcd://master1:2379;master2:2379;master3:2379","local_hostname":"worker:12345","protocol":"tcp","rdma_devices":"","metadata_server":"P2PHANDSHAKE"}'
 --prefetch_batch_size=8
 --prefetch_timeout=30000
 ```
@@ -125,9 +120,9 @@ source scripts/kvcache_store/xllm_mooncake_ha_args.sh
 | 环境变量 | 默认值 | 对应 xLLM 参数 |
 | --- | --- | --- |
 | `XLLM_HOST_BLOCKS_FACTOR` | `4` | `host_blocks_factor` |
-| `XLLM_STORE_PROTOCOL` | `tcp` | `store_protocol` |
-| `XLLM_STORE_RDMA_DEVICES` | 空 | `store_rdma_devices` |
-| `XLLM_STORE_METADATA_SERVER` | `P2PHANDSHAKE` | `store_metadata_server` |
+| `XLLM_STORE_PROTOCOL` | `tcp` | `kv_store_config.protocol` |
+| `XLLM_STORE_RDMA_DEVICES` | 空 | `kv_store_config.rdma_devices` |
+| `XLLM_STORE_METADATA_SERVER` | `P2PHANDSHAKE` | `kv_store_config.metadata_server` |
 | `XLLM_PREFETCH_BATCH_SIZE` | `8` | `prefetch_batch_size` |
 | `XLLM_PREFETCH_TIMEOUT` | `30000` | `prefetch_timeout` |
 
@@ -156,7 +151,7 @@ Prefill 和 Decode 都需要使用上一节的 Store 参数，并额外配置：
 --disagg_pd_port=<每个rank唯一端口>
 ```
 
-每个 xLLM rank 的 `store_local_hostname` 必须唯一，Prefill 和 Decode 也不能复用 endpoint。例如 TP2：
+每个 xLLM rank 的 `kv_store_config.local_hostname` 必须唯一，Prefill 和 Decode 也不能复用 endpoint。例如 TP2：
 
 ```text
 Prefill rank 0: 10.0.3.31:12345

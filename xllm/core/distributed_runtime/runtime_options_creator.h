@@ -42,6 +42,10 @@ inline runtime::Options create_runtime_options(
       .enable_prefix_cache(options.enable_prefix_cache())
       .indexer_cache_dtype(options.indexer_cache_dtype())
       .task_type(options.task_type())
+      .enable_return_mm_full_embeddings(
+          options.enable_return_mm_full_embeddings())
+      .enable_return_embedding_modality_tags(
+          options.enable_return_embedding_modality_tags())
       .npu_kernel_backend(options.npu_kernel_backend())
       .master_node_addr(options.master_node_addr())
       .nnodes(options.nnodes())
@@ -107,6 +111,7 @@ inline runtime::Options create_runtime_options(
       .store_backend(options.store_backend())
       .store_protocol(options.store_protocol())
       .store_rdma_devices(options.store_rdma_devices())
+      .max_inflight_lookups(options.max_inflight_lookups())
       .store_master_server_address(options.store_master_server_address())
       .store_metadata_server(options.store_metadata_server())
       .store_local_hostname(options.store_local_hostname())

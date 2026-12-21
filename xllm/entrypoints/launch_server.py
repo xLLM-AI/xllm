@@ -201,6 +201,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print the commands that would be launched and exit.",
     )
+    parser.add_argument(
+        "--video-drain-timeout",
+        type=int,
+        default=600,
+        help="Seconds to allow the local video leader to finish before stopping workers (default 600).",
+    )
     return parser
 
 
@@ -374,12 +380,13 @@ def _open_log_file(log_dir: str | None, rank: int) -> TextIO | None:
     return open(log_path, "w", encoding="utf-8")
 
 
-def _start_process(command: Sequence[str], rank: int, log_dir: str | None) -> ServerProcess:
+def _start_process(command: Sequence[str], rank: int, log_dir: str | None, *, isolate: bool = False) -> ServerProcess:
     configure_npu_runtime(command[0])
     log_file = _open_log_file(log_dir, rank)
     try:
         process = subprocess.Popen(
             list(command),
+            start_new_session=isolate,
             stdout=log_file if log_file is not None else None,
             stderr=subprocess.STDOUT if log_file is not None else None,
         )
@@ -454,7 +461,7 @@ def _start_readiness_probe(port: int) -> tuple[threading.Thread, threading.Event
     return thread, stop_event
 
 
-def _wait_for_processes(processes: Sequence[ServerProcess]) -> int:
+def _wait_for_processes(processes: Sequence[ServerProcess], *, drain_timeout: int = 0) -> int:
     try:
         while True:
             for server_process in processes:
@@ -472,6 +479,18 @@ def _wait_for_processes(processes: Sequence[ServerProcess]) -> int:
             time.sleep(1)
     except KeyboardInterrupt:
         logger.warning("Interrupted; terminating xllm server processes.")
+        # Keep workers alive until the HTTP leader finishes in-flight collectives.
+        if drain_timeout:
+            previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM)}
+            leader = processes[0].process
+            try:
+                leader.terminate()
+                leader.wait(timeout=drain_timeout)
+            except subprocess.TimeoutExpired:
+                logger.warning("Timed out waiting for rank 0 to drain.")
+            finally:
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler)
         _terminate_processes(processes)
         return 130
 
@@ -506,6 +525,8 @@ def launch_server(argv: Sequence[str] | None = None) -> int:
             parser.error("specify the model either as MODEL_PATH or with --model, not both")
         argv[0] = f"--model={argv[0]}"
     args, extra_args = parser.parse_known_args(argv)
+    if args.video_drain_timeout < 0:
+        parser.error("--video-drain-timeout must be nonnegative")
 
     if args.show_help:
         parser.print_help()
@@ -550,10 +571,18 @@ def launch_server(argv: Sequence[str] | None = None) -> int:
 
     _install_signal_handlers()
     processes: list[ServerProcess] = []
+    encoder = ""
+    for i, arg in enumerate(extra_args):
+        if arg.startswith("--dit_video_encoder_device="):
+            encoder = arg.partition("=")[2]
+        elif arg == "--dit_video_encoder_device" and i + 1 < len(extra_args):
+            encoder = extra_args[i + 1]
+    video_jobs = (config_json or {}).get("dit_video_encoder_device", encoder)
+    drain_timeout = args.video_drain_timeout if args.machine_rank is None and video_jobs else 0
     readiness_stop_event: threading.Event | None = None
     try:
         for (rank, _port), command in zip(targets, commands):
-            processes.append(_start_process(command, rank, args.log_dir))
+            processes.append(_start_process(command, rank, args.log_dir, isolate=bool(drain_timeout)))
             if args.log_dir is not None:
                 logger.info(
                     "rank %s log: %s",
@@ -565,7 +594,7 @@ def launch_server(argv: Sequence[str] | None = None) -> int:
         rank_0_port = next((port for rank, port in targets if rank == 0), None)
         if rank_0_port is not None:
             _, readiness_stop_event = _start_readiness_probe(rank_0_port)
-        return _wait_for_processes(processes)
+        return _wait_for_processes(processes, drain_timeout=drain_timeout)
     except BaseException:
         _terminate_processes(processes)
         raise

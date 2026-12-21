@@ -17,14 +17,13 @@ limitations under the License.
 
 #include <algorithm>
 #include <limits>
-#include <utility>
 
 #include "core/kv_cache/layout/model_cache_layout.h"
 
 namespace xllm {
 
 std::optional<PagedCachePartition> build_paged_cache_partition(
-    CachePartitionId id,
+    const std::string& model_id,
     const ModelCacheLayout& layout,
     int32_t token_stride,
     bool enable_prefix_cache) {
@@ -32,7 +31,7 @@ std::optional<PagedCachePartition> build_paged_cache_partition(
     return std::nullopt;
   }
   const auto& partition = *layout.paged_partition();
-  return PagedCachePartition(std::move(id),
+  return PagedCachePartition(CachePartitionId{model_id, partition.id().ordinal},
                              token_stride,
                              enable_prefix_cache,
                              partition.components(),
@@ -61,7 +60,7 @@ std::vector<PagedCachePartition> build_grouped_cache_partitions(
 }
 
 std::optional<RecurrentCachePartition> build_recurrent_cache_partition(
-    CachePartitionId id,
+    const std::string& model_id,
     const ModelCacheLayout& layout,
     int32_t checkpoint_stride,
     bool enable_prefix_cache) {
@@ -71,12 +70,13 @@ std::optional<RecurrentCachePartition> build_recurrent_cache_partition(
   const auto& partition = *layout.recurrent_partition();
   const int32_t effective_stride =
       enable_prefix_cache ? checkpoint_stride : std::max(checkpoint_stride, 1);
-  return RecurrentCachePartition(std::move(id),
-                                 effective_stride,
-                                 partition.ssm_snapshots_per_slot(),
-                                 enable_prefix_cache,
-                                 partition.components(),
-                                 partition.tail_tokens_per_slot());
+  return RecurrentCachePartition(
+      CachePartitionId{model_id, partition.id().ordinal},
+      effective_stride,
+      partition.ssm_snapshots_per_slot(),
+      enable_prefix_cache,
+      partition.components(),
+      partition.tail_tokens_per_slot());
 }
 
 }  // namespace xllm

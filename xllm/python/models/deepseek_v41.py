@@ -35,6 +35,7 @@ from xllm_kernel.ops.normalization import rms_norm_cast
 from scripts.logger import logger
 from xllm.python import distributed as _distributed
 from xllm.python import kernels
+from xllm.python.attention.dsa_metadata import decoder_swa_start_layer
 from xllm.python.device_stream import get_device_stream
 from xllm.python.distributed.collectives import DecodeTpCollectives, EngramTpAllGather, decode_tp_all_reduce
 from xllm.python.layers.attention import Attention
@@ -1179,12 +1180,12 @@ class DeepseekV41Model(nn.Module):
         self._decode_tp_collectives: DecodeTpCollectives | None = None
         self.decoder_replay_cut = cfg.n_layers
         self._logged_decoder_paths: set[str] = set()
-        if config and config.get("enable_swa_bounded_replay") and cfg.kv_source_layer_ids:
-            last_source = max(cfg.kv_source_layer_ids)
+        decoder_start = decoder_swa_start_layer(config or {}, cfg.kv_source_layer_ids)
+        if decoder_start is not None:
             last_engram = max(cfg.engram_layer_ids, default=-1)
-            if last_engram >= last_source:
+            if last_engram >= decoder_start:
                 raise ValueError("DeepSeek-V4.1 SWA bounded replay needs Engram layers before the final KV source")
-            self.decoder_replay_cut = last_source
+            self.decoder_replay_cut = decoder_start
         self.engram_layout: EngramLayout | None = None
         self.engram_hash: EngramHashState | None = None
         self.engram_gate_unrotate = None
@@ -1298,35 +1299,6 @@ class DeepseekV41Model(nn.Module):
             )
         return self._decode_tp_collectives.capture_context()
 
-    @staticmethod
-    def _compute_engram_hashes(
-        hash_state: EngramHashState,
-        backend: Any,
-        metadata: Any,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        replay_history: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        dsa = getattr(metadata, "dsa_metadata", None)
-        swa_group = backend.swa_group_metadata(dsa)
-        if swa_group is None or not hash_state.ensure_cache(swa_group.cache):
-            return None, None
-        q_cu = dsa.actual_seq_lengths_query
-        dead = image_sentinel_mask(input_ids)
-        hashes = hash_state(
-            input_ids,
-            positions,
-            q_cu,
-            dead,
-            swa_group.slot_mapping,
-            swa_group.block_table,
-            swa_group.block_size,
-            unit_query_rows=q_cu[:-1] if dsa.query_aligned_token_slots and dsa.max_query_len == 1 else None,
-            replay_history=replay_history,
-            replay_requests=dsa.compressed_write_floors,
-        )
-        return hashes, ~dead
-
     def _decoder_replay_lengths(self, metadata: Any) -> tuple[list[int], list[int], list[int]]:
         dsa = metadata.dsa_metadata
         starts = getattr(metadata, "decoder_replay_starts", ())
@@ -1367,9 +1339,28 @@ class DeepseekV41Model(nn.Module):
             return None, None, {}
         prefetched_engram: dict[int, tuple[torch.Tensor, torch.npu.Event]] = {}
         prefetch_stream = self._engram_prefetch_stream
-        engram_hashes, engram_mask = self._compute_engram_hashes(
-            self.engram_hash, backend, metadata, input_ids, positions, replay_history
-        )
+        dsa = getattr(metadata, "dsa_metadata", None)
+        engram_hashes = engram_mask = None
+        if (
+            dsa is not None
+            and (swa_group := backend.swa_group_metadata(dsa)) is not None
+            and self.engram_hash.ensure_cache(swa_group.cache)
+        ):
+            q_cu = dsa.actual_seq_lengths_query
+            dead = image_sentinel_mask(input_ids)
+            engram_hashes = self.engram_hash(
+                input_ids,
+                positions,
+                q_cu,
+                dead,
+                swa_group.slot_mapping,
+                swa_group.block_table,
+                swa_group.block_size,
+                unit_query_rows=q_cu[:-1] if dsa.query_aligned_token_slots else None,
+                replay_history=replay_history,
+                replay_requests=dsa.compressed_write_floors,
+            )
+            engram_mask = ~dead
         lookup_hashes = engram_hashes
         dp_scatter = None
         if self.engram_storage == ENGRAM_STORAGE_INT8 and self.cfg.dp_size > 1 and not self.engram_host_offload:

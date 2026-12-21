@@ -151,6 +151,10 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .audio_max_upload_file_mb(model_config.audio_max_upload_file_mb())
       .audio_max_decode_duration_s(model_config.audio_max_decode_duration_s())
       .max_encoder_cache_size(model_config.max_encoder_cache_size())
+      .enable_return_mm_full_embeddings(
+          model_config.enable_return_mm_full_embeddings())
+      .enable_return_embedding_modality_tags(
+          model_config.enable_return_embedding_modality_tags())
       .max_processor_cache_items(model_config.max_processor_cache_items())
       .block_size(kv_cache_config.block_size())
       .max_cache_size(kv_cache_config.max_cache_size())
@@ -222,6 +226,7 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .store_backend(kv_cache_store_config.store_backend())
       .store_protocol(kv_cache_store_config.store_protocol())
       .store_rdma_devices(kv_cache_store_config.store_rdma_devices())
+      .max_inflight_lookups(kv_cache_store_config.max_inflight_lookups())
       .store_master_server_address(
           kv_cache_store_config.store_master_server_address())
       .store_metadata_server(kv_cache_store_config.store_metadata_server())
@@ -351,17 +356,6 @@ void validate_config(const std::string& model_type) {
   if (load_config.enable_rolling_load() &&
       load_config.rolling_load_num_cached_layers() < 1) {
     LOG(FATAL) << "rolling_load_num_cached_layers must be >= 1.";
-  }
-  if (load_config.enable_rolling_load() &&
-      load_config.rolling_load_num_rolling_slots() < -1) {
-    LOG(FATAL) << "rolling_load_num_rolling_slots must be >= -1.";
-  }
-  if (load_config.enable_rolling_load() &&
-      load_config.rolling_load_num_rolling_slots() >= 0 &&
-      load_config.rolling_load_num_rolling_slots() >
-          load_config.rolling_load_num_cached_layers()) {
-    LOG(FATAL) << "rolling_load_num_rolling_slots must be <= "
-               << "rolling_load_num_cached_layers.";
   }
 #else
   if (kv_cache_config.enable_vmm_kvcache()) {

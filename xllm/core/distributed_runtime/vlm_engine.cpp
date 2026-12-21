@@ -44,8 +44,7 @@ limitations under the License.
 #include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/speculative/draft_config.h"
-#include "core/kv_cache/layout/kv_cache_capacity.h"
-#include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
 #include "core/kv_cache/storage/host_cache_layout.h"
 #include "core/util/tensor_helper.h"
@@ -62,15 +61,11 @@ limitations under the License.
 
 namespace xllm {
 
-namespace {
-
-void attach_embedding_output_metadata(const ModelArgs& args,
-                                      const std::vector<Sequence*>& sequences,
-                                      RawForwardOutput& output) {
-  if (!ModelConfig::get_instance().enable_return_embedding_modality_tags()) {
-    return;
-  }
-  if (!ModelConfig::get_instance().enable_return_mm_full_embeddings() ||
+void VLMEngine::attach_embedding_output_metadata(
+    const std::vector<Sequence*>& sequences,
+    RawForwardOutput& output) const {
+  if (!options_.enable_return_embedding_modality_tags() ||
+      !options_.enable_return_mm_full_embeddings() ||
       output.outputs.size() != sequences.size()) {
     return;
   }
@@ -98,18 +93,16 @@ void attach_embedding_output_metadata(const ModelArgs& args,
     const auto tokens = sequence.tokens();
     for (size_t index = 0; index < sequence.num_prompt_tokens(); ++index) {
       const int32_t token_id = tokens[index];
-      const bool is_vision_token = token_id == args.vision_start_token_id() ||
-                                   token_id == args.vision_end_token_id() ||
-                                   token_id == args.image_token_id() ||
-                                   token_id == args.video_token_id();
+      const bool is_vision_token = token_id == args_.vision_start_token_id() ||
+                                   token_id == args_.vision_end_token_id() ||
+                                   token_id == args_.image_token_id() ||
+                                   token_id == args_.video_token_id();
       modality_tags.emplace_back(is_vision_token ? 0 : 1);
     }
     sample_output.mm_embeddings_metadata["token_tags"] =
         torch::tensor(modality_tags, torch::kInt64);
   }
 }
-
-}  // namespace
 
 VLMEngine::VLMEngine(
     const runtime::Options& options,
@@ -213,9 +206,7 @@ bool VLMEngine::init(
                              options_.eplb_controller_config());
   forward_input_factory_->set_eplb_controller(eplb_controller_.get());
 
-  auto kv_cache_cap = estimate_kv_cache_capacity();
-
-  if (!allocate_kv_cache(kv_cache_cap, std::move(transfer_coordinator))) {
+  if (!allocate_kv_cache(plan_kv_cache(), std::move(transfer_coordinator))) {
     LOG(ERROR) << "Failed to allocate kv cache";
     return false;
   }
@@ -298,21 +289,20 @@ bool VLMEngine::init_model(MasterStatus master_status,
       model_path, options_.random_seed(), master_status);
 }
 
-KVCacheCapacity VLMEngine::estimate_kv_cache_capacity(
-    bool initialize_virtual_memory) {
+KVCachePlan VLMEngine::plan_kv_cache(const KVCapacityPlanner* draft_planner) {
   return KVCapacityPlanner(args_,
                            options_,
                            dtype_,
                            dp_local_tp_size_,
                            worker_clients_,
                            initial_weight_reservation_bytes_)
-      .plan(initialize_virtual_memory);
+      .plan(draft_planner);
 }
 
 bool VLMEngine::allocate_kv_cache(
-    const KVCacheCapacity& kv_cache_cap,
-    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator,
-    const VmmKVLayout* shared_vmm_layout) {
+    const KVCachePlan& plan,
+    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
+  const auto& kv_cache_cap = plan.capacity;
   const bool enable_state_cache = has_linear_attention_layers(args_) ||
                                   kv_cache_cap.kpool_tail_slot_size() > 0;
 
@@ -408,19 +398,20 @@ bool VLMEngine::allocate_kv_cache(
       options_.max_tokens_per_chunk_for_prefill(),
       options_.enable_chunked_prefill(),
       options_.enable_dp_fair_token_budget());
-  auto factory_result =
-      KVCacheManagerFactory::create(kv_cache_cap,
-                                    args_,
-                                    dp_local_tp_size_,
-                                    dtype_,
-                                    std::move(options),
-                                    prefill_policy,
-                                    std::move(transfer_coordinator),
-                                    dp_size_,
-                                    std::move(host_cache_validation_options),
-                                    shared_vmm_layout);
+  auto factory_result = KVCacheManagerFactory::create(
+      kv_cache_cap,
+      args_,
+      dp_local_tp_size_,
+      dtype_,
+      std::move(options),
+      prefill_policy,
+      std::move(transfer_coordinator),
+      dp_size_,
+      std::move(host_cache_validation_options),
+      plan.vmm_layout ? &*plan.vmm_layout : nullptr);
   factory_result.shape.print_shapes();
-  KVCacheShape kv_cache_shape = std::move(factory_result.shape);
+  const KVCacheAllocation allocation =
+      plan.bind(std::move(factory_result.shape));
   kv_cache_manager_ = std::move(factory_result.manager);
 
   // init kv cache for each worker in parallel
@@ -429,8 +420,8 @@ bool VLMEngine::allocate_kv_cache(
   for (auto& worker : worker_clients_) {
     futures.emplace_back(
         instance_role == InstanceRole::DEFAULT
-            ? worker->allocate_kv_cache_async(kv_cache_shape)
-            : worker->allocate_kv_cache_with_transfer_async(kv_cache_shape));
+            ? worker->allocate_kv_cache_async(allocation)
+            : worker->allocate_kv_cache_with_transfer_async(allocation));
   }
   // wait for all futures to complete
   auto results = folly::collectAll(futures).get();
@@ -478,8 +469,7 @@ ForwardOutput VLMEngine::step(BatchGroup& batch) {
   outputs.reserve(dp_size_);
   for (size_t dp_rank = 0; dp_rank < batch.size(); ++dp_rank) {
     auto& output = results[dp_rank * dp_local_size_].value().value();
-    attach_embedding_output_metadata(
-        args_, batch[dp_rank].get_sequences(), output);
+    attach_embedding_output_metadata(batch[dp_rank].get_sequences(), output);
     outputs.emplace_back(std::move(output));
   }
   batch.apply_outputs(outputs,
@@ -517,8 +507,8 @@ std::vector<RawForwardOutput> VLMEngine::collect_step_outputs(
   }
 
   for (size_t dp_rank = 0; dp_rank < batch.size(); ++dp_rank) {
-    attach_embedding_output_metadata(
-        args_, batch[dp_rank].get_sequences(), raw_forward_outputs[dp_rank]);
+    attach_embedding_output_metadata(batch[dp_rank].get_sequences(),
+                                     raw_forward_outputs[dp_rank]);
   }
   return raw_forward_outputs;
 }

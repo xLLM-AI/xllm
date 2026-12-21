@@ -47,17 +47,14 @@ class GdnPrefillMetadata(GdnMetadata):
     num_matrices: int
     # Linear group of each state cache, empty for a single group.
     layer_groups: Mapping[int, int] = field(default_factory=dict)
-    shared_checkpoint_stride: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class GdnDecodeMetadata(GdnMetadata):
-    read_state_indices: torch.Tensor
-    write_state_indices: torch.Tensor
+    state_indices: torch.Tensor
     layer_groups: Mapping[int, int] = field(default_factory=dict)
     # [layer group, batch, (Conv physical slot, SSM physical checkpoint row)].
-    packed_read_state_indices: torch.Tensor | None = None
-    packed_write_state_indices: torch.Tensor | None = None
+    packed_state_indices: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 @dataclass(frozen=True, slots=True)

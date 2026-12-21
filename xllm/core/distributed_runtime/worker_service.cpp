@@ -32,10 +32,13 @@ limitations under the License.
 
 #include "common/metrics.h"
 #include "common/types.h"
+#include "core/distributed_runtime/kv_cache_allocation_codec.h"
 #include "core/distributed_runtime/worker_model_codec.h"
 #include "core/framework/config/eplb_config.h"
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/speculative/metrics.h"
 #include "core/kv_cache/layout/kv_cache_shape.h"
+#include "core/kv_cache/transfer/kv_store_backend.h"
 #include "core/kv_cache/transfer/kv_transport_codec.h"
 #include "core/kv_cache/transfer/prefetch_result.h"
 #include "core/util/tensor_helper.h"
@@ -221,7 +224,10 @@ class WorkerPrefetchSession final
     Slice<BlockTransferInfo> batch_slice =
         Slice<BlockTransferInfo>(request_.transfer_infos)
             .slice(transfer_begin, transfer_end);
-    const auto transfer_hits = worker_->prefetch_kv_blocks(batch_slice);
+    // A whole batch can already be pinned locally between two missing pages.
+    const auto transfer_hits = batch_slice.empty()
+                                   ? StoreKeyHits(std::vector<uint8_t>{})
+                                   : worker_->prefetch_kv_blocks(batch_slice);
     bool gate_complete = false;
     butil::IOBuf result;
     if (!transfer_hits.hasValue()) {
@@ -384,6 +390,8 @@ void WorkerService::Hello(::google::protobuf::RpcController* controller,
   if (!initialized_) {
     ctrl->SetFailed("Server is not initialized");
   } else {
+    response->set_cache_allocation_version(KVCacheAllocationCodec::kVersion);
+    response->set_supports_draft_cache_allocation(true);
     response->set_ok(true);
   }
   return;
@@ -920,32 +928,100 @@ void WorkerService::AllocateKVCache(
     const proto::AllocateKVCacheRequest* request,
     proto::Status* response,
     ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, request, response, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    const KVCacheShape kv_cache_shape =
-        KVCacheShape::from_proto(request->kv_cache_shape());
-    auto future = worker_->allocate_kv_cache_async(kv_cache_shape);
-    bool status = std::move(future).get();
-    response->set_ok(status);
-  });
-  return;
+  allocate_kv_cache(
+      controller, request, response, done, /*with_transfer=*/false);
 }
 
 void WorkerService::AllocateKVCacheWithTransfer(
     ::google::protobuf::RpcController* controller,
-    const proto::AllocateKVCacheRequest* req,
-    proto::Status* resp,
+    const proto::AllocateKVCacheRequest* request,
+    proto::Status* response,
     ::google::protobuf::Closure* done) {
-  threadpool_->schedule([this, controller, req, resp, done]() mutable {
-    brpc::ClosureGuard done_guard(done);
-    const KVCacheShape kv_cache_shape =
-        KVCacheShape::from_proto(req->kv_cache_shape());
-    auto future =
-        worker_->allocate_kv_cache_with_transfer_async(kv_cache_shape);
-    bool status = std::move(future).get();
-    resp->set_ok(status);
-  });
-  return;
+  allocate_kv_cache(
+      controller, request, response, done, /*with_transfer=*/true);
+}
+
+Status WorkerService::prepare_kv_cache_allocation(
+    const proto::AllocateKVCacheRequest& request,
+    KVCacheAllocation* allocation) const {
+  if (request.has_allocation() &&
+      request.has_draft() != worker_->has_draft_cache()) {
+    return {StatusCode::INVALID_ARGUMENT,
+            "Draft cache allocation disagrees with worker model"};
+  }
+  const KVCacheAllocationCodec codec;
+  const auto bind = [&](const proto::AllocateKVCacheRequest& model,
+                        CacheNamespace cache_namespace,
+                        KVCacheAllocation* result) -> Status {
+    const Status status = codec.decode(model, &result->shape);
+    if (!status.ok()) {
+      return status;
+    }
+    std::optional<bool> use_npu_nz_layout;
+    if (model.has_allocation()) {
+      use_npu_nz_layout = model.allocation().use_npu_nz_layout();
+    }
+    result->layout = worker_->resolve_cache_layout(
+        result->shape, use_npu_nz_layout, cache_namespace);
+    if (!result->layout || !result->shape.matches_layout(*result->layout)) {
+      return {StatusCode::INVALID_ARGUMENT,
+              "KV cache shape disagrees with the worker allocation"};
+    }
+    if (model.has_allocation()) {
+      return codec.validate(model.allocation(), *result->layout);
+    }
+    return {};
+  };
+
+  const Status status = bind(request, CacheNamespace::MAIN, allocation);
+  if (!status.ok()) {
+    return status;
+  }
+  const auto& shape = allocation->shape;
+  if ((shape.shared_slab_count() > 0 &&
+       (!shape.has_conv_cache_shape() || !shape.has_value_cache_shape() ||
+        shape.has_index_cache_shape() ||
+        shape.conv_cache_shape().front() != shape.key_cache_shape().front() ||
+        KVCacheConfig::get_instance().enable_vmm_kvcache())) ||
+      (shape.shared_draft_layers() > 0 && !worker_->has_draft_cache())) {
+    return {StatusCode::INVALID_ARGUMENT,
+            "Shared KV cache storage disagrees with worker model"};
+  }
+  if (!request.has_draft()) {
+    return {};
+  }
+  auto draft = std::make_shared<KVCacheAllocation>();
+  const Status draft_status =
+      bind(request.draft(), CacheNamespace::SPEC_DRAFT, draft.get());
+  if (!draft_status.ok()) {
+    return draft_status;
+  }
+  allocation->draft = std::move(draft);
+  return {};
+}
+
+void WorkerService::allocate_kv_cache(
+    ::google::protobuf::RpcController* controller,
+    const proto::AllocateKVCacheRequest* request,
+    proto::Status* response,
+    ::google::protobuf::Closure* done,
+    bool with_transfer) {
+  threadpool_->schedule(
+      [this, controller, request, response, done, with_transfer] {
+        brpc::ClosureGuard done_guard(done);
+        KVCacheAllocation allocation;
+        const Status status =
+            prepare_kv_cache_allocation(*request, &allocation);
+        if (!status.ok()) {
+          controller->SetFailed(status.message());
+          return;
+        }
+        auto future =
+            with_transfer
+                ? worker_->allocate_kv_cache_with_transfer_async(allocation)
+                : worker_->allocate_kv_cache_async(allocation);
+        response->set_ok(std::move(future).get());
+      });
 }
 
 void WorkerService::GetStoreKeyLayout(::google::protobuf::RpcController*,
@@ -1013,14 +1089,18 @@ void WorkerService::TransferBlocks(
     return;
   }
 
-  if (batch_id == 0 && !block_transfer_info.empty() &&
-      block_transfer_info.front().transfer_type == TransferType::H2D) {
-    copy_threadpool_.schedule([this,
-                               blocks = std::move(block_transfer_info),
-                               resp,
-                               done = done_guard.release()] {
+  const auto direction = block_transfer_info.front().transfer_type;
+  if (direction == TransferType::H2G ||
+      (batch_id == 0 && direction == TransferType::H2D)) {
+    auto& pool = direction == TransferType::H2G ? writeback_threadpool_
+                                                : copy_threadpool_;
+    pool.schedule([this,
+                   batch_id,
+                   blocks = std::move(block_transfer_info),
+                   resp,
+                   done = done_guard.release()] {
       brpc::ClosureGuard guard(done);
-      resp->set_success_cnt(worker_->transfer_kv_blocks(0, blocks));
+      resp->set_success_cnt(worker_->transfer_kv_blocks(batch_id, blocks));
     });
     return;
   }
@@ -1055,7 +1135,7 @@ void WorkerService::PrefetchFromStorage(
   StoragePrefetchRequest request;
   if (!request.from_proto(*req) || req->batch_size() == 0) {
     resp->set_ok(false);
-    LOG(ERROR) << "Invalid Mooncake prefetch request.";
+    LOG(ERROR) << "Invalid Store prefetch request.";
     return;
   }
 

@@ -23,7 +23,6 @@ limitations under the License.
 #include "core/framework/request/request.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/scheduler/scheduler_notifier.h"
-#include "core/util/threadpool.h"
 
 namespace xllm {
 
@@ -33,10 +32,9 @@ KVCachePrefetcher::KVCachePrefetcher(
     std::shared_ptr<SchedulerNotifier> notifier,
     std::function<bool(std::shared_ptr<Request>)> enqueue_ready_request)
     : manager_(manager),
-      lookup_pool_(std::make_unique<ThreadPool>(
-          /*num_threads=*/1,
-          /*cpu_binding=*/false,
-          /*pool_name=*/"KVCachePrefetcher.lookup")),
+      lookup_pool_(
+          1,
+          std::make_shared<folly::NamedThreadFactory>("kv_store_lookup")),
       admission_mutex_(admission_mutex),
       notifier_(std::move(notifier)),
       enqueue_ready_request_(std::move(enqueue_ready_request)) {}
@@ -48,7 +46,7 @@ KVCachePrefetcher::~KVCachePrefetcher() {
 
 void KVCachePrefetcher::add_request(std::shared_ptr<Request> request) {
   pending_requests_.fetch_add(1, std::memory_order_relaxed);
-  VLOG(1) << "[Mooncake][AdmissionPending] request=" << request->request_id();
+  VLOG(1) << "[GlobalKV][AdmissionPending] request=" << request->request_id();
   admissions_.emplace_back(std::move(request));
   // The batch keeps its wakeup until the scheduler swaps it out under the lock.
   if (admissions_.size() == 1) {
@@ -86,9 +84,7 @@ void KVCachePrefetcher::drain() {
             std::lock_guard<std::mutex> lock(admission_mutex_);
             completed_prefetches_.emplace_back(std::move(completed));
           },
-          [this](ThreadPool::Runnable lookup) {
-            lookup_pool_->schedule(std::move(lookup));
-          });
+          folly::getKeepAliveToken(&lookup_pool_));
     }
     // Release cancelled requests before completion processing so their
     // leases do not linger across prefetch callbacks.
@@ -104,8 +100,8 @@ void KVCachePrefetcher::drain() {
 
   for (std::shared_ptr<Request>& request : completed) {
     const bool cancelled = request->finished() || request->cancelled();
-    VLOG(1) << (cancelled ? "[Mooncake][AdmissionCancelled] request="
-                          : "[Mooncake][AdmissionReady] request=")
+    VLOG(1) << (cancelled ? "[GlobalKV][AdmissionCancelled] request="
+                          : "[GlobalKV][AdmissionReady] request=")
             << request->request_id();
     // Admission observes the queue size and reservation count together.
     std::lock_guard<std::mutex> lock(admission_mutex_);
@@ -132,8 +128,8 @@ void KVCachePrefetcher::shutdown() {
         pending_requests_.fetch_sub(unissued, std::memory_order_acq_rel);
     CHECK_GE(previous, unissued);
   }
-  lookup_pool_.reset();
   manager_.shutdown_storage_prefetch();
+  lookup_pool_.join();
   manager_.scheduler_tasks()->run_ready();
   drain();
   CHECK_EQ(pending_requests_.load(std::memory_order_acquire), 0u)

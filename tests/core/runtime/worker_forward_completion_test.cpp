@@ -228,7 +228,10 @@ class PushTestWorker final : public Worker {
   bool allocate_registered_cache(const KVCacheShape& shape,
                                  std::shared_ptr<KVTransfer> transfer) {
     this->dtype_ = torch::kFloat32;
-    return this->allocate_kv_cache_with_transfer(std::move(transfer), shape);
+    auto layout =
+        this->resolve_cache_layout(shape, std::nullopt, CacheNamespace::MAIN);
+    return layout && this->allocate_kv_cache_with_transfer(std::move(transfer),
+                                                           {shape, layout});
   }
   void disable_result_driver() {
     this->driver_ = false;
@@ -307,7 +310,8 @@ TEST(DFlashInputPaddingTest,
         ModelContext(parallel_args,
                      args,
                      QuantArgs{},
-                     torch::TensorOptions().device(device)));
+                     torch::TensorOptions().device(device),
+                     options.num_speculative_tokens()));
     for (const bool is_decode : {false, true}) {
       SCOPED_TRACE(is_decode ? "decode" : "prefill");
       ForwardInput input(is_multimodal);

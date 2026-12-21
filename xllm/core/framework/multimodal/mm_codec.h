@@ -17,6 +17,7 @@ limitations under the License.
 #pragma once
 #include <torch/types.h>
 
+#include <functional>
 #include <opencv2/opencv.hpp>
 #include <string>
 #include <string_view>
@@ -25,12 +26,17 @@ limitations under the License.
 
 namespace xllm {
 
+// Charge decoded output bytes incrementally across concurrent media sources.
+using ReserveMediaBytes = std::function<bool(size_t)>;
+
 class OpenCVImageDecoder {
  public:
   OpenCVImageDecoder() = default;
   ~OpenCVImageDecoder() = default;
 
-  bool decode(std::string_view raw_data, torch::Tensor& t);
+  bool decode(std::string_view raw_data,
+              torch::Tensor& t,
+              const ReserveMediaBytes& reserve = {});
 };
 
 class OpenCVImageEncoder {
@@ -49,7 +55,10 @@ class FFmpegVideoDecoder {
   FFmpegVideoDecoder() = default;
   ~FFmpegVideoDecoder() = default;
 
-  bool decode(std::string_view raw_data, torch::Tensor& t, VideoMetadata& meta);
+  bool decode(std::string_view raw_data,
+              torch::Tensor& t,
+              VideoMetadata& meta,
+              const ReserveMediaBytes& reserve = {});
 };
 
 class FFmpegAudioDecoder {
@@ -64,7 +73,8 @@ class FFmpegAudioDecoder {
               torch::Tensor& t,
               AudioMetadata& meta,
               int64_t target_sr = 16000,
-              int32_t target_channels = 1);
+              int32_t target_channels = 1,
+              const ReserveMediaBytes& reserve = {});
 
  private:
   double max_duration_s_ = 0.0;

@@ -20,6 +20,7 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
+#include "core/framework/config/kv_cache_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/parallel_state/parallel_args.h"
 #include "core/kv_cache/layout/kv_cache_capacity.h"
@@ -29,6 +30,7 @@ limitations under the License.
 #include "core/runtime/llm_worker_impl.h"
 #include "core/runtime/options.h"
 #include "core/runtime/worker_cache_layout_creator.h"
+#include "core/util/scope_guard.h"
 
 namespace xllm {
 namespace {
@@ -70,6 +72,77 @@ runtime::Options make_runtime_options(double host_blocks_factor) {
   return options;
 }
 
+#if defined(USE_NPU)
+TEST(WorkerCacheLayoutTest, UsesExplicitPrefixOptionForNzFormat) {
+  const KVCacheConfig saved = KVCacheConfig::get_instance();
+  ScopeGuard restore([&saved]() { KVCacheConfig::get_instance() = saved; });
+  ModelArgs args = make_model_args();
+  args.model_type("deepseek_v3_mtp")
+      .enable_mla(true)
+      .kv_lora_rank(130)
+      .qk_rope_head_dim(18);
+  runtime::Options options = make_runtime_options(/*host_blocks_factor=*/0.0);
+  options.cache_namespace(CacheNamespace::SPEC_DRAFT);
+  const ParallelArgs parallel_args(
+      /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
+  for (const bool enable_prefix_cache : {false, true}) {
+    SCOPED_TRACE(enable_prefix_cache);
+    options.enable_prefix_cache(enable_prefix_cache);
+    KVCacheConfig::get_instance().enable_prefix_cache(!enable_prefix_cache);
+    KVCacheCapacity capacity;
+    capacity.n_blocks(kBlockCount).block_size(kBlockSize);
+    CacheLayoutOptions layout_options;
+    layout_options.block_size = kBlockSize;
+    layout_options.use_npu_nz_layout = enable_prefix_cache;
+    const KVCacheShape shape(capacity, ModelCacheLayout(args, layout_options));
+    const auto layout = try_create_worker_cache_layout(
+        args, options, parallel_args, shape, torch::kBFloat16);
+    ASSERT_TRUE(layout);
+    const KVCacheCreateOptions create_options(*layout);
+    EXPECT_EQ(layout->use_npu_nz_layout(), enable_prefix_cache);
+    EXPECT_EQ(create_options.use_npu_nz_layout(), enable_prefix_cache);
+    const KVCacheShape worker_shape(capacity, *layout);
+    EXPECT_EQ(worker_shape.key_cache_shape(), shape.key_cache_shape());
+    EXPECT_EQ(worker_shape.value_cache_shape(), shape.value_cache_shape());
+  }
+}
+#endif
+
+TEST(WorkerCacheLayoutTest, LayerwiseSplitOnlyAppliesToTheTarget) {
+  ModelArgs args = make_model_args();
+  args.n_layers(4)
+      .linear_num_key_heads(1)
+      .linear_num_value_heads(1)
+      .linear_key_head_dim(8)
+      .linear_value_head_dim(8)
+      .linear_conv_kernel_dim(3)
+      .layer_types({"linear_attention",
+                    "full_attention",
+                    "full_attention",
+                    "linear_attention"});
+  ParallelArgs parallel_args(
+      /*rank=*/3, /*world_size=*/4, /*process_group=*/nullptr);
+  parallel_args.layerwise_split_size(2);
+  auto options = make_runtime_options(/*host_blocks_factor=*/0.0);
+  KVCacheCapacity capacity;
+  capacity.n_blocks(kBlockCount)
+      .block_size(kBlockSize)
+      .num_linear_state_blocks(3);
+  const KVCacheShape shape(capacity, args, parallel_args.world_size());
+  const auto target = try_create_worker_cache_layout(
+      args, options, parallel_args, shape, torch::kBFloat16);
+  ASSERT_TRUE(target);
+  EXPECT_EQ(target->layer_mask_for_rank(parallel_args.rank()),
+            (std::vector<bool>{true, true, false, true}));
+  EXPECT_EQ(target->full_layer_mask(),
+            (std::vector<bool>{false, true, true, false}));
+  options.cache_namespace(CacheNamespace::SPEC_DRAFT);
+  const auto draft = try_create_worker_cache_layout(
+      args, options, parallel_args, shape, torch::kBFloat16);
+  ASSERT_TRUE(draft);
+  EXPECT_TRUE(draft->layer_mask_for_rank(parallel_args.rank()).empty());
+}
+
 class TestHierarchyWorker final : public LLMWorkerImpl {
  public:
   TestHierarchyWorker(const ParallelArgs& parallel_args,
@@ -87,11 +160,11 @@ class TestHierarchyWorker final : public LLMWorkerImpl {
 
   void initialize_hierarchy_cache(const KVCacheShape& cache_shape,
                                   const KVCacheCreateOptions& create_options) {
-    cache_layout_.emplace(create_worker_cache_layout(context_.get_model_args(),
-                                                     options_,
-                                                     parallel_args_,
-                                                     cache_shape,
-                                                     dtype_));
+    cache_layout_ = try_create_worker_cache_layout(context_.get_model_args(),
+                                                   options_,
+                                                   parallel_args_,
+                                                   cache_shape,
+                                                   dtype_);
     allocate_kv_caches(kv_caches_, cache_shape, create_options);
     init_hierarchy_kv_transfer(cache_shape, create_options);
   }

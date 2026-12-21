@@ -72,11 +72,10 @@ _BLOCK_PROJECTIONS = (
     "attn2.to_k",
     "attn2.to_v",
     "attn2.to_out.0",
-    "attn2.add_k_proj",
-    "attn2.add_v_proj",
     "ffn.net.0.proj",
     "ffn.net.2",
 )
+_CLIP_PROJECTIONS = ("attn2.add_k_proj", "attn2.add_v_proj")
 _ROW_PROJECTIONS = {"attn1.to_out.0", "attn2.to_out.0", "ffn.net.2"}
 
 
@@ -151,7 +150,12 @@ class _WanAttentionProcessor:
         rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         async_exchange = self._sp.async_exchange if encoder_hidden_states is None else None
-        context = hidden_states if encoder_hidden_states is None else encoder_hidden_states[:, -512:]
+        context = hidden_states if encoder_hidden_states is None else encoder_hidden_states
+        image_states = None
+        if encoder_hidden_states is not None and attn.add_k_proj is not None:
+            # Wan2.1 concatenates CLIP image tokens before 512 UMT5 tokens.
+            image_states = encoder_hidden_states[:, :-512]
+            context = encoder_hidden_states[:, -512:]
         shared_quant = encoder_hidden_states is None and self._quantized_qkv_enabled
         if shared_quant:
             from xllm.python.kernels_npu.quantization import dynamic_quant
@@ -198,8 +202,7 @@ class _WanAttentionProcessor:
             output = self._sp.exchange(output, False)
         else:
             output = _attention(query, key, value, bsnd=self._quantized_qkv_enabled)
-            # Wan2.1 concatenates CLIP image tokens before 512 UMT5 tokens.
-            image_states = encoder_hidden_states[:, :-512]
+        if image_states is not None:
             image_key = attn.norm_added_k(attn.add_k_proj(image_states)).unflatten(-1, (attn.heads, -1))
             image_value = attn.add_v_proj(image_states).unflatten(-1, (attn.heads, -1))
             output = output + _attention(query, image_key, image_value, bsnd=self._quantized_qkv_enabled)
@@ -207,7 +210,7 @@ class _WanAttentionProcessor:
 
 
 class WanI2VBlock(torch.nn.Module):
-    """Wan2.1 block with shared CFG preparation and startup-bound arithmetic."""
+    """Wan I2V block with shared CFG preparation and startup-bound arithmetic."""
 
     def __init__(
         self,
@@ -332,14 +335,14 @@ class WanI2VTransformer(WanTransformer3DModel):
         temb, timestep_proj, text, image = self.condition_embedder(
             timestep, encoder_hidden_states, encoder_hidden_states_image
         )
-        context = torch.cat((image, text), dim=1)
+        context = torch.cat((image, text), dim=1) if image is not None else text
         timestep_proj = timestep_proj.unflatten(1, (6, -1))
 
         if negative_encoder_hidden_states is None:
             output = self._run_blocks(states, context, temb, timestep_proj, rotary, grid, rainfusion)
         else:
             negative_text = self.condition_embedder.text_embedder(negative_encoder_hidden_states)
-            negative_context = torch.cat((image, negative_text), dim=1)
+            negative_context = torch.cat((image, negative_text), dim=1) if image is not None else negative_text
             block_inputs = states
             first = self.blocks[0]
             first.set_self_attention(live_rows, rainfusion)
@@ -418,6 +421,7 @@ def load_transformer(
     tp: TensorParallel,
     sp: SequenceParallel,
     *,
+    use_clip: bool,
     laser_attention_enabled: bool = False,
     rainfusion: WanRainFusionConfig | None = None,
     w8a8_enabled: bool = False,
@@ -427,8 +431,8 @@ def load_transformer(
     if (
         config.get("in_channels") != 36
         or config.get("out_channels") != 16
-        or config.get("image_dim") != 1280
-        or config.get("added_kv_proj_dim") != 5120
+        or config.get("image_dim") != (1280 if use_clip else None)
+        or config.get("added_kv_proj_dim") != (5120 if use_clip else None)
         or config.get("num_attention_heads") != 40
         or config.get("attention_head_dim") != 128
         or config.get("num_layers") != 40
@@ -436,13 +440,15 @@ def load_transformer(
         or config.get("pos_embed_seq_len") is not None
         or tuple(config.get("patch_size", ())) != (1, 2, 2)
     ):
-        raise ValueError("Python Wan I2V requires the Wan2.1-I2V-14B checkpoint")
+        checkpoint = "Wan2.1-I2V-14B" if use_clip else "Wan2.2-I2V-A14B"
+        raise ValueError(f"Expected a {checkpoint} transformer at {path}")
     if config["num_attention_heads"] % (tp.size * sp.size) or config["ffn_dim"] % tp.size:
         raise ValueError("Wan attention heads and feed-forward width must be divisible by the TP/SP topology")
+    projections = _BLOCK_PROJECTIONS + _CLIP_PROJECTIONS if use_clip else _BLOCK_PROJECTIONS
     serialized = {name for name in serialized_w8a8_tensors if name.endswith(".weight")}
     if serialized:
         unsupported = serialized.difference(
-            f"blocks.{index}.{path}.weight" for index in range(config["num_layers"]) for path in _BLOCK_PROJECTIONS
+            f"blocks.{index}.{path}.weight" for index in range(config["num_layers"]) for path in projections
         )
         if unsupported:
             raise ValueError(f"Unsupported Wan2.1 I2V W8A8 projection: {min(unsupported)}")
@@ -484,7 +490,7 @@ def load_transformer(
         model._rainfusion_start_step = rainfusion.start_step
         logger.info("Wan sparse self-attention kernel: %s, config=%s", kernel.spec.name, rainfusion)
     for index, block in enumerate(model.blocks):
-        for projection in _BLOCK_PROJECTIONS:
+        for projection in projections:
             base = block.get_submodule(projection)
             weight = f"blocks.{index}.{projection}.weight"
             row = projection in _ROW_PROJECTIONS
@@ -507,7 +513,8 @@ def load_transformer(
             attn.heads //= tp.size
             quantized_qkv = all(isinstance(layer, W8A8ParallelLinear) for layer in (attn.to_q, attn.to_k, attn.to_v))
             attn.set_processor(_WanAttentionProcessor(sp, laser, rotary, quantized_qkv=quantized_qkv))
-        block.attn2.norm_added_k = ParallelRMSNorm(block.attn2.norm_added_k, tp, rms_norm=rms_norm)
+        if use_clip:
+            block.attn2.norm_added_k = ParallelRMSNorm(block.attn2.norm_added_k, tp, rms_norm=rms_norm)
 
     def weight_dtype(name: str) -> torch.dtype:
         return torch.float32 if any(part in model._keep_in_fp32_modules for part in name.split(".")) else torch.bfloat16

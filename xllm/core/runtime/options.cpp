@@ -46,8 +46,10 @@ int64_t Options::encoder_cache_size_bytes(const ModelArgs& args) const {
              : 0;
 }
 
-int64_t Options::effective_kv_cache_tp_size(int64_t tp_size) const {
-  return is_draft_engine() && enable_mtp_draft_body_tp1() ? 1 : tp_size;
+bool Options::uses_single_rank_draft() const {
+  return is_draft_engine() && enable_mtp_draft_body_tp1() &&
+         (SpeculativeConfig::is_mtp_algorithm(speculative_algorithm()) ||
+          SpeculativeConfig::is_eagle3_algorithm(speculative_algorithm()));
 }
 
 void Options::validate_shared_python_kv_cache(const ModelArgs& args) const {
@@ -88,6 +90,11 @@ void Options::validate(std::string_view model_type) const {
   if (model_type == kDeepseekV41DSparkModelType) {
     CHECK(ModelConfig::is_python_model_impl(model_impl()))
         << "DeepSeek-V4.1 DSpark requires the Python model implementation.";
+  }
+  if (model_type == "glm_loop" && num_speculative_tokens() > 0) {
+    CHECK(SpeculativeConfig::is_mtp_algorithm(speculative_algorithm()) &&
+          (num_speculative_tokens() == 1 || num_speculative_tokens() == 3))
+        << "GLM-5.x Loop supports only MTP1 or MTP3";
   }
   CHECK(!ModelConfig::is_python_model_impl(model_impl()) ||
         !enable_attn_dp_weight_sharding() || is_glm5_2_family(model_type))
@@ -130,7 +137,7 @@ void Options::validate(std::string_view model_type,
 #if defined(USE_NPU)
   if (parallel_args.cp_size() > 1) {
     CHECK(is_npu_python_cp_model_type(model_type) ||
-          (model_type == "glm_moe_dsa_mtp" &&
+          ((model_type == "glm_moe_dsa_mtp" || model_type == "glm_loop_mtp") &&
            SpeculativeConfig::is_mtp_algorithm(speculative_algorithm())))
         << "Python model-side CP does not support draft model_type="
         << model_type;
