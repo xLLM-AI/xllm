@@ -75,40 +75,10 @@ torch::Tensor sample_markov_proposal(CausalLM* model,
   return output.is_none() ? torch::Tensor() : output.cast<torch::Tensor>();
 }
 
-}  // namespace
-
-DSparkWorkerImpl::~DSparkWorkerImpl() { drain_pending_execution(); }
-
-void DSparkWorkerImpl::publish_verification() {
-  if (!pending_) {
-    return;
-  }
-  const auto& result = *pending_;
-  CHECK(!result.ready || result.ready->synchronize());
-  embedding_cache_->write_target_context(
-      result.embedding_ids, result.request_ids, result.host_tokens);
-  pending_.reset();
-}
-
-std::optional<ForwardOutput> DSparkWorkerImpl::step_prefill(
-    const ForwardInput& input) {
-  publish_verification();
-  return DFlashWorkerImpl::step_prefill(input);
-}
-
-std::optional<ForwardOutput> DSparkWorkerImpl::step_empty(
-    const ForwardInput& input) {
-  publish_verification();
-  return DFlashWorkerImpl::step_empty(input);
-}
-
-bool DSparkWorkerImpl::can_continue_on_device(const ForwardInput& input) const {
+bool can_use_device_anchors(const ForwardInput& input) {
   const auto& params = input.input_params;
-  if (!pending_ || params.meta.is_graph_warmup ||
-      params.embedding.embedding_ids != pending_->embedding_ids ||
-      params.embedding.request_ids != pending_->request_ids ||
-      params.multi_block_tables.empty() || !input.transfer_kv_infos.empty() ||
-      params.parallel.layer_synchronizer ||
+  if (params.meta.is_graph_warmup || params.multi_block_tables.empty() ||
+      !input.transfer_kv_infos.empty() || params.parallel.layer_synchronizer ||
       params.parallel.layer_wise_load_synchronizer ||
       !input.json_object_states.empty() ||
       !input.json_object_state_snapshots.empty()) {
@@ -121,68 +91,19 @@ bool DSparkWorkerImpl::can_continue_on_device(const ForwardInput& input) const {
       tokens.begin(), tokens.end(), [](int32_t token) { return token < 0; });
 }
 
-std::optional<ForwardOutput> DSparkWorkerImpl::step_decode(
+}  // namespace
+
+std::optional<ForwardOutput> DSparkWorkerImpl::run_draft_and_verify(
     const ForwardInput& raw_input) {
   if (draft_impl_->context_.get_model_args().model_type() !=
       kDeepseekV41DSparkModelType) {
-    return DFlashWorkerImpl::step_decode(raw_input);
+    return DFlashWorkerImpl::run_draft_and_verify(raw_input);
   }
-
-  validate_decode_input(raw_input);
-  c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
-  // A continuing batch can start the draft before the host has the exact
-  // positions needed for target verification.
-  std::optional<SubmittedDraft> early_draft;
-  if (can_continue_on_device(raw_input)) {
-    early_draft = submit_draft(raw_input, pending_->tokens);
-  }
-  publish_verification();
-  auto input = prepare_decode_input(raw_input);
-  return verify_draft(
-      input, early_draft ? std::move(*early_draft) : submit_draft(input));
-}
-
-DSparkWorkerImpl::SubmittedDraft DSparkWorkerImpl::submit_draft(
-    const ForwardInput& input,
-    const torch::Tensor& accepted_tokens) {
-  AUTO_COUNTER(speculative_execution_latency_seconds_draft);
-  auto query_input = make_draft_query_input(input);
-  query_input.skip_sampling_for_logits_only = true;
-  prepare_query_inputs(query_input);
-  if (accepted_tokens.defined()) {
-    // The accepted-token copy was ordered on this same stream. The draft
-    // reads the committed SWA ring and never writes the provisional slots.
-    c10::StreamGuard guard = prepare_stream_->set_stream_guard();
-    const auto offsets =
-        accepted_tokens.ge(0).sum(/*dim=*/1, /*keepdim=*/true) - 1;
-    const int64_t batch = accepted_tokens.size(0);
-    auto anchors = query_input.token_ids.view({batch, -1}).select(1, 0);
-    anchors.copy_(accepted_tokens.gather(1, offsets).flatten());
-    const auto delta = offsets.to(torch::kInt32);
-    query_input.positions.view({batch, -1}).add_(delta);
-    auto& attention = query_input.input_params.attention;
-    attention.device.kv_seq_lens.add_(delta.flatten());
-    // Bound the number of ring pages copied into the captured table even
-    // when the accepted prefix crosses a page boundary.
-    for (int32_t& length : attention.host.kv_seq_lens) {
-      length += options_.num_speculative_tokens();
-    }
-  }
-  SubmittedDraft draft;
-  draft.logits =
-      run_draft_forward(query_input, draft.input, prepare_stream_.get())
-          .value()
-          .logits;
-  return draft;
-}
-
-std::optional<ForwardOutput> DSparkWorkerImpl::verify_draft(
-    const ForwardInput& input,
-    SubmittedDraft draft) {
+  auto input = raw_input.clone();
   ForwardInput validate_input;
+  ForwardInput draft_forward_input;
   const auto [draft_token_ids, draft_logits] =
-      sample_draft(input, validate_input, draft);
-  draft.logits = torch::Tensor();
+      run_decode_draft(input, validate_input, draft_forward_input);
   ForwardInput target_forward_input;
   const auto& params = input.sampling_params;
   const bool python_target =
@@ -230,9 +151,9 @@ std::optional<ForwardOutput> DSparkWorkerImpl::verify_draft(
     commit_accepted_tokens(
         input, target.sample_output.embeddings, sample.next_tokens);
   }
-  if (pending_) {
+  if (target.next_tokens_host.defined()) {
     target.retained_inputs.emplace_back(
-        std::make_shared<ForwardInput>(std::move(draft.input)));
+        std::make_shared<ForwardInput>(std::move(draft_forward_input)));
     target.retained_inputs.emplace_back(
         std::make_shared<ForwardInput>(std::move(target_forward_input)));
     return finalize_step_output(
@@ -264,7 +185,7 @@ bool DSparkWorkerImpl::commit_verified_slots(const ForwardInput& input,
   // Reuse the verifier's SWA slots and mask rejected tokens on device.
   // This keeps the context write at the captured width during host readback.
   auto committed_slots = slots.masked_fill(accepted_tokens.flatten().lt(0), -1);
-  const auto device_accepted_tokens = accepted_tokens.to(torch::kInt64);
+  auto device_accepted_tokens = accepted_tokens.to(torch::kInt64);
   const auto accepted_ready = compute_stream_->record_event_or_sync();
   {
     c10::StreamGuard guard = prepare_stream_->set_stream_guard();
@@ -296,11 +217,11 @@ bool DSparkWorkerImpl::commit_verified_slots(const ForwardInput& input,
       !input.input_params.meta.is_graph_warmup &&
       ModelConfig::is_python_model_impl(impl_->options().model_impl())) {
     const auto& embedding = input.input_params.embedding;
-    pending_.emplace(PendingVerification{embedding.embedding_ids,
-                                         embedding.request_ids,
-                                         device_accepted_tokens,
-                                         host_accepted_tokens,
-                                         host_tokens_ready});
+    embedding_cache_->defer_target_context(embedding.embedding_ids,
+                                           embedding.request_ids,
+                                           std::move(device_accepted_tokens),
+                                           host_accepted_tokens,
+                                           host_tokens_ready);
     target_output.next_tokens_host = std::move(host_accepted_tokens);
     target_output.ready_event = std::move(host_tokens_ready);
     return true;
@@ -312,25 +233,57 @@ bool DSparkWorkerImpl::commit_verified_slots(const ForwardInput& input,
 }
 
 std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::run_decode_draft(
-    const ForwardInput& input,
+    ForwardInput& input,
     ForwardInput& validate_input,
     ForwardInput& draft_forward_input) {
-  auto draft = submit_draft(input);
-  auto proposal = sample_draft(input, validate_input, draft);
-  draft_forward_input = std::move(draft.input);
-  return proposal;
-}
-
-std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::sample_draft(
-    const ForwardInput& input,
-    ForwardInput& validate_input,
-    const SubmittedDraft& draft) {
-  AUTO_COUNTER(speculative_execution_latency_seconds_draft);
+  const auto& embedding = input.input_params.embedding;
+  auto accepted_tokens = embedding_cache_->pending_tokens(
+      embedding.embedding_ids, embedding.request_ids);
+  const bool use_device_anchors =
+      accepted_tokens.defined() && can_use_device_anchors(input);
+  if (!use_device_anchors) {
+    prepare_decode_input(input);
+  }
   const int32_t num_speculative_tokens = options_.num_speculative_tokens();
+  torch::Tensor logits;
+  {
+    AUTO_COUNTER(speculative_execution_latency_seconds_draft);
+    auto query_input = make_draft_query_input(input);
+    query_input.skip_sampling_for_logits_only = true;
+    prepare_query_inputs(query_input);
+    if (use_device_anchors) {
+      // The accepted-token copy was ordered on this same stream. The draft
+      // reads the committed SWA ring and never writes the provisional slots.
+      c10::StreamGuard guard = prepare_stream_->set_stream_guard();
+      const auto offsets =
+          accepted_tokens.ge(0).sum(/*dim=*/1, /*keepdim=*/true) - 1;
+      const int64_t batch = accepted_tokens.size(0);
+      auto anchors = query_input.token_ids.view({batch, -1}).select(1, 0);
+      anchors.copy_(accepted_tokens.gather(1, offsets).flatten());
+      const auto delta = offsets.to(torch::kInt32);
+      query_input.positions.view({batch, -1}).add_(delta);
+      auto& attention = query_input.input_params.attention;
+      attention.device.kv_seq_lens.add_(delta.flatten());
+      // Bound the number of ring pages copied into the captured table even
+      // when the accepted prefix crosses a page boundary.
+      for (int32_t& length : attention.host.kv_seq_lens) {
+        length += num_speculative_tokens;
+      }
+    }
+    logits = run_draft_forward(
+                 query_input, draft_forward_input, prepare_stream_.get())
+                 .value()
+                 .logits;
+  }
+  if (use_device_anchors) {
+    // Only the verifier needs exact host positions for this continuing batch.
+    prepare_decode_input(input);
+  }
+  AUTO_COUNTER(speculative_execution_latency_seconds_draft);
   prepare_validate_inputs(input, validate_input);
 
-  const auto base_logits = draft.logits.view(
-      {-1, num_speculative_tokens, draft.logits.size(/*dim=*/-1)});
+  const auto base_logits =
+      logits.view({-1, num_speculative_tokens, logits.size(/*dim=*/-1)});
   const bool probabilistic = options_.enable_probabilistic_draft();
   auto sampling = input.sampling_params;
   // The draft forward has already selected the logits for these rows.
@@ -340,7 +293,7 @@ std::pair<torch::Tensor, torch::Tensor> DSparkWorkerImpl::sample_draft(
 
   const int64_t num_reqs = base_logits.size(/*dim=*/0);
   // The first draft query in each row carries its corrected anchor.
-  const torch::Tensor anchors = draft.input.token_ids
+  const torch::Tensor anchors = draft_forward_input.token_ids
                                     .slice(/*dim=*/0,
                                            /*start=*/0,
                                            num_reqs * num_speculative_tokens,

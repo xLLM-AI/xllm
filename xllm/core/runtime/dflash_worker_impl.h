@@ -52,7 +52,7 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
       const ForwardInput& input);
 
   virtual std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
-      const ForwardInput& input,
+      ForwardInput& input,
       ForwardInput& validate_input,
       ForwardInput& draft_forward_input);
 
@@ -70,7 +70,7 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
                                              ForwardOutput target_output,
                                              SampleOutput val_output);
 
-  ForwardInput prepare_decode_input(const ForwardInput& raw_input) const;
+  void prepare_decode_input(ForwardInput& input) const;
   ForwardInput make_draft_query_input(const ForwardInput& input) const;
   void prepare_query_inputs(ForwardInput& query_input);
   void prepare_validate_inputs(const ForwardInput& input,

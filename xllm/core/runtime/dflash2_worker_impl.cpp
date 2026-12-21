@@ -56,7 +56,9 @@ bool DFlash2WorkerImpl::init_model(const std::string& model_weights_path,
 }
 
 std::optional<ForwardOutput> DFlash2WorkerImpl::run_draft_and_verify(
-    const ForwardInput& input) {
+    const ForwardInput& raw_input) {
+  auto input = raw_input.clone();
+  prepare_decode_input(input);
   ForwardInput validate_input;
   ForwardInput draft_forward_input;
   torch::Tensor draft_token_ids;

@@ -15,11 +15,7 @@ limitations under the License.
 
 #pragma once
 
-#include <cstdint>
-#include <optional>
-#include <string>
 #include <utility>
-#include <vector>
 
 #include "runtime/dflash_worker_impl.h"
 
@@ -29,49 +25,20 @@ class DSparkWorkerImpl final : public DFlashWorkerImpl {
  public:
   using DFlashWorkerImpl::DFlashWorkerImpl;
 
-  ~DSparkWorkerImpl() override;
-
  protected:
-  std::optional<ForwardOutput> step_decode(const ForwardInput& input) override;
-  std::optional<ForwardOutput> step_empty(const ForwardInput& input) override;
-  std::optional<ForwardOutput> step_prefill(const ForwardInput& input) override;
+  std::optional<ForwardOutput> run_draft_and_verify(
+      const ForwardInput& input) override;
 
   std::pair<torch::Tensor, torch::Tensor> run_decode_draft(
-      const ForwardInput& input,
+      ForwardInput& input,
       ForwardInput& validate_input,
       ForwardInput& draft_forward_input) override;
 
  private:
-  struct PendingVerification {
-    std::vector<int32_t> embedding_ids;
-    std::vector<std::string> request_ids;
-    torch::Tensor tokens;
-    torch::Tensor host_tokens;
-    StreamEventPtr ready;
-  };
-
-  struct SubmittedDraft {
-    ForwardInput input;
-    torch::Tensor logits;
-  };
-
-  void publish_verification();
-  bool can_continue_on_device(const ForwardInput& input) const;
-  SubmittedDraft submit_draft(const ForwardInput& input,
-                              const torch::Tensor& accepted_tokens = {});
-  std::pair<torch::Tensor, torch::Tensor> sample_draft(
-      const ForwardInput& input,
-      ForwardInput& validate_input,
-      const SubmittedDraft& draft);
-  std::optional<ForwardOutput> verify_draft(const ForwardInput& input,
-                                            SubmittedDraft draft);
-
   bool commit_verified_slots(const ForwardInput& input,
                              const ForwardInput& verify_input,
                              ForwardOutput& target_output,
                              torch::Tensor& accepted_tokens);
-
-  std::optional<PendingVerification> pending_;
 };
 
 }  // namespace xllm

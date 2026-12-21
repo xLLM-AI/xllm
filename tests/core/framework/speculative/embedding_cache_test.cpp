@@ -52,6 +52,26 @@ TEST(EmbeddingCacheTest, RetainsAcceptedTargetPrefixAfterOutputReuse) {
             -1);
 }
 
+TEST(EmbeddingCacheTest, DeferredTokensFollowBatchIdentityAndSlotReuse) {
+  EmbeddingCache cache(/*total_nums=*/2);
+  const std::vector<int32_t> ids{0, 1};
+  const std::vector<std::string> requests{"finished", "continuing"};
+  const auto tokens = torch::tensor({{11, -1}, {21, 22}}, torch::kLong);
+  cache.defer_target_context(ids, requests, tokens, tokens.clone(), nullptr);
+  EXPECT_TRUE(cache.pending_tokens(ids, requests).is_same(tokens));
+  EXPECT_FALSE(cache.pending_tokens({1, 0}, requests).defined());
+  EXPECT_FALSE(cache.pending_tokens(ids, {"new", "continuing"}).defined());
+
+  const std::vector<int64_t> next{31};
+  cache.write_prefill_target_context({0}, {"new"}, next);
+  EXPECT_FALSE(cache.pending_tokens(ids, requests).defined());
+  const auto states = cache.read_decode_states(ids, {"new", "continuing"});
+  EXPECT_EQ(states[0].token_id, 31);
+  EXPECT_EQ(states[0].position_offset, 0);
+  EXPECT_EQ(states[1].token_id, 22);
+  EXPECT_EQ(states[1].position_offset, 1);
+}
+
 TEST(EmbeddingCacheTest, BootstrapKeepsAcceptedContextUntilSlotReuse) {
   EmbeddingCache cache(/*total_nums=*/1);
   const auto hidden = torch::tensor({{{1.0f, 2.0f}, {3.0f, 4.0f}}});

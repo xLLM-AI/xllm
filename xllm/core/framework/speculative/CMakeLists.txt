@@ -23,6 +23,7 @@ cc_library(
     :common
     :config
     :util
+    :platform
     :sampler
     :json_object_grammar
     glog::glog

@@ -250,10 +250,14 @@ class DFlashInputTestWorker final : public DFlashWorkerImpl {
 
   void set_verified_batch() {
     embedding_cache_ = std::make_unique<EmbeddingCache>(/*total_nums=*/2);
-    embedding_cache_->write_target_context(
+    auto tokens =
+        torch::tensor({{11, 12, -1, -1}, {21, 22, 23, -1}}, torch::kInt64);
+    embedding_cache_->defer_target_context(
         /*embedding_ids=*/{0, 1},
         /*request_ids=*/{"finished", "continuing"},
-        torch::tensor({{11, 12, -1, -1}, {21, 22, 23, -1}}, torch::kInt64));
+        tokens,
+        tokens,
+        nullptr);
   }
 
   void prepare_dummy(ForwardInput& input) {
@@ -318,7 +322,8 @@ TEST(DFlashInputTest, ReorderedBatchAdvancesOnlyTheContinuingRequest) {
   raw.sampling_params.min_token_positions() =
       torch::tensor({135, 10}, torch::kInt32);
 
-  const auto input = worker.prepare_decode_input(raw);
+  auto input = raw.clone();
+  worker.prepare_decode_input(input);
   EXPECT_TRUE(torch::equal(input.token_ids_host, torch::tensor({23, 45})));
   EXPECT_TRUE(torch::equal(input.positions_host, torch::tensor({129, 8})));
   EXPECT_EQ(input.input_params.attention.host.kv_seq_lens,

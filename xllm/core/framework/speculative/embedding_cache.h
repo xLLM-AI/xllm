@@ -17,12 +17,14 @@ limitations under the License.
 #include <torch/types.h>
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "common/macros.h"
+#include "core/platform/stream_event.h"
 #include "core/util/slice.h"
 
 namespace xllm {
@@ -67,14 +69,42 @@ class EmbeddingCache final {
       const torch::Tensor& target_hidden_states = {},
       std::span<const size_t> failed_sequence_indices = {});
 
-  std::vector<DecodeState> read_decode_states(
-      const std::vector<int32_t>& embedding_ids,
-      const std::vector<std::string>& request_ids) const;
-  std::vector<int32_t> read_accepted_prefix_lengths(
+  // A continuing batch can reuse device tokens while the host copy is in
+  // flight. The first host lookup or subsequent write materializes the
+  // per-request tails.
+  void defer_target_context(std::vector<int32_t> embedding_ids,
+                            std::vector<std::string> request_ids,
+                            torch::Tensor device_tokens,
+                            torch::Tensor host_tokens,
+                            StreamEventPtr ready);
+  torch::Tensor pending_tokens(
       const std::vector<int32_t>& embedding_ids,
       const std::vector<std::string>& request_ids) const;
 
+  std::vector<DecodeState> read_decode_states(
+      const std::vector<int32_t>& embedding_ids,
+      const std::vector<std::string>& request_ids);
+  std::vector<int32_t> read_accepted_prefix_lengths(
+      const std::vector<int32_t>& embedding_ids,
+      const std::vector<std::string>& request_ids);
+
  private:
+  struct PendingContext {
+    std::vector<int32_t> embedding_ids;
+    std::vector<std::string> request_ids;
+    torch::Tensor device_tokens;
+    torch::Tensor host_tokens;
+    StreamEventPtr ready;
+  };
+
+  void flush_pending_context();
+  void store_target_context(const std::vector<int32_t>& embedding_ids,
+                            const std::vector<std::string>& request_ids,
+                            const torch::Tensor& accepted_tokens,
+                            const torch::Tensor& target_hidden_states,
+                            std::span<const size_t> failed_sequence_indices);
+
+  std::optional<PendingContext> pending_;
   using DecodeTail = std::pair<std::string, DecodeState>;
   std::vector<DecodeTail> decode_tails_;
 

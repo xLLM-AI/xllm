@@ -37,6 +37,7 @@ void EmbeddingCache::write_prefill_target_context(
     Slice<int64_t> next_tokens,
     const torch::Tensor& target_hidden_states,
     const torch::Tensor& mrope_positions) {
+  flush_pending_context();
   const size_t num_ids = ids.size();
   for (size_t i = 0; i < num_ids; ++i) {
     const int64_t token = next_tokens[i];
@@ -68,6 +69,7 @@ void EmbeddingCache::write_mtp_bootstrap_context(
     int32_t token_id,
     const torch::Tensor& embedding,
     const torch::Tensor& mrope_position) {
+  flush_pending_context();
   auto& tail = decode_tails_[embedding_slot_index(embedding_id)];
   if (!request_id.empty() && tail.first == request_id) {
     return;
@@ -85,7 +87,57 @@ void EmbeddingCache::write_mtp_bootstrap_context(
   tail = {request_id, std::move(state)};
 }
 
+void EmbeddingCache::defer_target_context(std::vector<int32_t> ids,
+                                          std::vector<std::string> request_ids,
+                                          torch::Tensor device_tokens,
+                                          torch::Tensor host_tokens,
+                                          StreamEventPtr ready) {
+  flush_pending_context();
+  pending_.emplace(std::move(ids),
+                   std::move(request_ids),
+                   std::move(device_tokens),
+                   std::move(host_tokens),
+                   std::move(ready));
+}
+
+torch::Tensor EmbeddingCache::pending_tokens(
+    const std::vector<int32_t>& ids,
+    const std::vector<std::string>& request_ids) const {
+  if (!pending_ || pending_->embedding_ids != ids ||
+      pending_->request_ids != request_ids) {
+    return {};
+  }
+  return pending_->device_tokens;
+}
+
+void EmbeddingCache::flush_pending_context() {
+  if (!pending_) {
+    return;
+  }
+  CHECK(!pending_->ready || pending_->ready->synchronize());
+  store_target_context(pending_->embedding_ids,
+                       pending_->request_ids,
+                       pending_->host_tokens,
+                       {},
+                       {});
+  pending_.reset();
+}
+
 void EmbeddingCache::write_target_context(
+    const std::vector<int32_t>& ids,
+    const std::vector<std::string>& request_ids,
+    const torch::Tensor& accepted_tokens,
+    const torch::Tensor& target_hidden_states,
+    std::span<const size_t> failed_sequence_indices) {
+  flush_pending_context();
+  store_target_context(ids,
+                       request_ids,
+                       accepted_tokens,
+                       target_hidden_states,
+                       failed_sequence_indices);
+}
+
+void EmbeddingCache::store_target_context(
     const std::vector<int32_t>& ids,
     const std::vector<std::string>& request_ids,
     const torch::Tensor& accepted_tokens,
@@ -156,7 +208,8 @@ void EmbeddingCache::write_target_context(
 
 std::vector<EmbeddingCache::DecodeState> EmbeddingCache::read_decode_states(
     const std::vector<int32_t>& ids,
-    const std::vector<std::string>& request_ids) const {
+    const std::vector<std::string>& request_ids) {
+  flush_pending_context();
   const size_t num_ids = ids.size();
   std::vector<DecodeState> states;
   states.reserve(num_ids);
@@ -174,7 +227,8 @@ std::vector<EmbeddingCache::DecodeState> EmbeddingCache::read_decode_states(
 
 std::vector<int32_t> EmbeddingCache::read_accepted_prefix_lengths(
     const std::vector<int32_t>& ids,
-    const std::vector<std::string>& request_ids) const {
+    const std::vector<std::string>& request_ids) {
+  flush_pending_context();
   const size_t num_ids = ids.size();
   std::vector<int32_t> accepted_prefix_lengths;
   accepted_prefix_lengths.reserve(num_ids);
