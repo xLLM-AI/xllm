@@ -1861,10 +1861,8 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::DrainPendingCandScore() {
   }
 }
 
-// 单 token gather：每个 AIV 搬本候选 tile 的一半（16 个候选块），块内 8 token ×
-// 128B 连续读。 候选块号来自 candidate_topk_index
-// 原始顺序（与后续位置映射同一份表）； 超出有效前缀（c<0）的槽位不搬，内容由
-// vector 掩码丢弃。
+// Each AIV gathers half a tile for one token. Preserve candidate order so
+// the score consumer can map each result back to its original KV position.
 template <typename QLIV2VaT>
 __aicore__ inline void QLIV2VaVector<QLIV2VaT>::GatherTokenCandidates(
     uint32_t bIdx,
@@ -1875,26 +1873,23 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::GatherTokenCandidates(
     uint64_t auxSlotBase,
     uint32_t tileBegin,
     uint32_t tileEnd) {
-  // v16：tile 区间 [tileBegin, tileEnd)（FD
-  // 分片）；候选索引/辅助区地址恒为绝对行级（maxTiles 整行）
+  // A shard covers [tileBegin, tileEnd). Candidate indices and scale offsets
+  // still refer to the full row.
   if (!candGatherEnabled_ || tileEnd <= tileBegin) {
     return;
   }
   using K_T = typename QLIV2VaT::keyType;
-  constexpr uint32_t CAND_BLOCKS_PER_TILE =
-      QLIV2VaCommon::CAND_TILE_BLOCKS;  // 64 块 = 512 token
-  constexpr uint32_t CAND_BLOCKS_PER_AIV =
-      CAND_BLOCKS_PER_TILE / 2U;  // 本 AIV 半区 32 块
+  constexpr uint32_t CAND_BLOCKS_PER_TILE = QLIV2VaCommon::CAND_TILE_BLOCKS;
+  constexpr uint32_t CAND_BLOCKS_PER_AIV = CAND_BLOCKS_PER_TILE / 2U;
   constexpr uint32_t CAND_TOKENS_PER_TILE = QLIV2VaCommon::CAND_TILE_TOKENS;
-  constexpr uint32_t CAND_BLOCK_BYTES = 8U * 128U;  // 8 token × D=128（int8）
+  constexpr uint32_t CAND_BLOCK_BYTES = 8U * 128U;  // Eight 128-byte keys.
   const uint32_t aivHalf = static_cast<uint32_t>(blockId_ % 2);
   const uint32_t halfBlkBase = aivHalf * CAND_BLOCKS_PER_AIV;
   const uint32_t pageBlkNum = static_cast<uint32_t>(kCacheBlockSize_) / 8U;
   if (pageBlkNum == 0U) {
     return;
   }
-  // 与 Cube KeyNd2NzForPA 同一套地址口径：块基址 = 页表值 × stride(0 时兜底紧凑
-  // stride)
+  // Match KeyNd2NzForPA page addressing. A zero stride means packed pages.
   const uint64_t blkStride = (constInfo_.keyStride0 != 0)
                                  ? static_cast<uint64_t>(constInfo_.keyStride0)
                                  : static_cast<uint64_t>(kCacheBlockSize_) *
@@ -1941,12 +1936,9 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::GatherTokenCandidates(
     for (uint32_t i = 0U; i < validBlocks; i++) {
       int32_t c = candidateTopkIndexInGm.GetValue(rowOff + firstBlock + i);
       if (c < 0) {
-        // v17: 无效槽的 aux 必须显式写 0 —— 陈旧位型可能是
-        // NaN，下游"score=raw×scale" 会得
-        // NaN（NaN×0=NaN、惩罚压不住、归并时把高分局挤掉，slot 头实测
-        // (nan,-1)）。 必须 V 管道清零 + V_MTE3 栅栏：标量 SetValue 的写对
-        // MTE3 的 staging DMA 不可见（曾因此偶发搬进陈旧 NaN），Duplicate 走
-        // V 管道受栅栏约束。
+        // Stale NaN scales can corrupt the top-k merge. Use a vector fill so
+        // the V_MTE3 barrier orders it before DMA. Scalar SetValue writes
+        // are outside that barrier.
         AscendC::Duplicate(scaleUb[i * 16], static_cast<half>(0.0f), 16);
         continue;
       }
@@ -1972,12 +1964,11 @@ __aicore__ inline void QLIV2VaVector<QLIV2VaT>::GatherTokenCandidates(
       sParams.srcStride = 0;
       sParams.dstStride = 0;
       sParams.rsv = 0;
-      // UB 目的地址按 32B 对齐：每块 scale 占 32B（16B 实数据 + 16B 填充）
+      // Pad each 16-byte scale block to 32 bytes for UB alignment.
       AscendC::DataCopyPad(scaleUb[i * 16], kScaleGm[sOff], sParams, sPad);
     }
     SetWaitFlag<HardEvent::MTE2_MTE3>(HardEvent::MTE2_MTE3);
-    SetWaitFlag<HardEvent::V_MTE3>(
-        HardEvent::V_MTE3);  // v17: 覆盖无效槽的 V 管道清零写
+    SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
     AscendC::DataCopyExtParams outParams;
     outParams.blockCount = 1;
     outParams.blockLen = CAND_BLOCKS_PER_AIV * CAND_BLOCK_BYTES;
