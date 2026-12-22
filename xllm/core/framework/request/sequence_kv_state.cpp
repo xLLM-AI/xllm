@@ -187,6 +187,26 @@ void KVCacheState::add_blocks(const CachePartitionId& id,
   bs.insert(bs.end(), new_blocks.begin(), new_blocks.end());
 }
 
+void KVCacheState::append_window_blocks(
+    const CachePartitionId& id,
+    size_t skipped_blocks,
+    std::span<const size_t> recycled_positions,
+    std::vector<Block>&& live_blocks) {
+  remember_block_size(id, live_blocks);
+  auto& blocks = composite_blocks_[id];
+  for (size_t index : recycled_positions) {
+    Block& source = blocks[index];
+    source.manager()->release(std::span<Block>(&source, 1));
+  }
+  if (skipped_blocks > 0) {
+    blocks.reserve(blocks.size() + skipped_blocks + live_blocks.size());
+    blocks.resize(blocks.size() + skipped_blocks);
+  }
+  blocks.insert(blocks.end(),
+                std::make_move_iterator(live_blocks.begin()),
+                std::make_move_iterator(live_blocks.end()));
+}
+
 void KVCacheState::remember_block_size(const CachePartitionId& id,
                                        const std::vector<Block>& blocks) {
   for (const Block& block : blocks) {

@@ -16,44 +16,21 @@ limitations under the License.
 #pragma once
 
 #include "core/kv_cache/block/block_manager_impl.h"
-#include "core/kv_cache/layout/sliding_window_retention.h"
 
 namespace xllm {
 
-// Sliding-window leaf of CompositeBlockManager. Reuses BlockManagerImpl's
-// physical pool and flat-append growth. Rolling retention boundaries come from
-// SlidingWindowRetention; this leaf applies them to sequence-owned resources.
-// SWA-specific behavior:
-//   - release_out_of_window() drops leading slid-out blocks; released
-//     positions stay as invalid placeholders so DSA modulo indexing
-//     (`(pos/block_size) % semantic_cols`) remains stable.
-//   - Prefix cache is gap-tolerant (LinearStatePrefixCache backend); the
-//     tail-continuity check lives on the composite. TEXT hasher only.
+// Allocate the live window and borrow eligible expired blocks under pressure.
+// Only the sequence owner can retire their original positions after commit.
 class SlidingWindowBlockManager : public BlockManagerImpl {
  public:
-  explicit SlidingWindowBlockManager(Options options,
-                                     bool start_at_restored_prefix = false);
-  ~SlidingWindowBlockManager() override = default;
+  explicit SlidingWindowBlockManager(Options options);
 
-  CacheBlockGrowthRequirements cache_growth_requirements(
-      const Sequence& sequence,
-      const KVCacheState& kv_state,
-      size_t num_tokens) const override;
+  std::optional<CacheGrowthReservation> reserve_window_blocks(
+      size_t count,
+      const Slice<Block>& expired) override;
 
-  std::optional<CacheGrowthReservation> reserve_for_sequence(
-      Sequence* seq,
-      const KVCacheState& kv_state,
-      size_t num_tokens) override;
-  void commit_for_sequence(Sequence* seq,
-                           KVCacheState& kv_state,
-                           const CacheGrowthReservation& reserved) override;
   bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
   void trim_prefetch_blocks(Sequence& seq, size_t max_hit_tokens) override;
-
-  // Deallocate leading blocks that have slid out of the window; leaves
-  // invalid placeholders in their slots. Called by the composite after a
-  // successful allocate commit.
-  void release_out_of_window(Sequence* seq, KVCacheState& kv_state) override;
 
   // Gap-tolerant SWA probe. Delegates to LinearStatePrefixCache::match; see
   // that class for the shape returned. Composite owns the tail-continuity
@@ -64,19 +41,6 @@ class SlidingWindowBlockManager : public BlockManagerImpl {
       const MMData& mm_data = MMData(),
       const Slice<XXH3Key>& block_hashes = {},
       const std::shared_ptr<PrefixCacheProducer>& consumer = {}) override;
-
-  uint32_t swa_blocks_per_seq() const { return options_.swa_blocks_per_seq(); }
-
- private:
-  size_t growth_begin_block(const Sequence& sequence,
-                            const KVCacheState& kv_state,
-                            size_t num_tokens) const;
-  void release_out_of_window(KVCacheState& kv_state, size_t cached_tokens);
-
-  SlidingWindowRetention retention_;
-  // Decoder windows have no shared history to restore before the first suffix
-  // block.
-  const bool start_at_restored_prefix_;
 };
 
 }  // namespace xllm

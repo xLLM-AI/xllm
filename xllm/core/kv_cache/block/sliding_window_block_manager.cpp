@@ -19,105 +19,27 @@ limitations under the License.
 #include <iterator>
 
 #include "core/framework/request/sequence.h"
-#include "core/kv_cache/layout/history_growth_plan.h"
 #include "core/kv_cache/prefix/prefix_cache.h"
 
 namespace xllm {
 
-SlidingWindowBlockManager::SlidingWindowBlockManager(
-    Options options,
-    bool start_at_restored_prefix)
-    : BlockManagerImpl(options.cache_retention(CacheRetention::WINDOW)),
-      retention_(options.block_size(),
-                 options.sliding_window_size(),
-                 options.num_speculative_tokens()),
-      start_at_restored_prefix_(start_at_restored_prefix) {
+SlidingWindowBlockManager::SlidingWindowBlockManager(Options options)
+    : BlockManagerImpl(options.cache_retention(CacheRetention::WINDOW)) {
   CHECK_GT(options_.swa_blocks_per_seq(), 0u)
       << "swa_blocks_per_seq must be positive";
 }
 
-size_t SlidingWindowBlockManager::growth_begin_block(
-    const Sequence& sequence,
-    const KVCacheState& kv_state,
-    size_t num_tokens) const {
-  const size_t held = kv_state.num_blocks(partition_id());
-  const size_t restore_tokens = sequence.kv_cache_tokens_num();
-  if (held == 0 && start_at_restored_prefix_ && restore_tokens > 0) {
-    CHECK_LE(restore_tokens, num_tokens);
-    return restore_tokens / options_.block_size();
-  }
-  if (held == 0 && kv_state.swa_replay_start().has_value()) {
-    const size_t replay_start = *kv_state.swa_replay_start();
-    CHECK_LE(replay_start, num_tokens);
-    return replay_start / options_.block_size();
-  }
-  if (restore_tokens > kv_state.kv_cache_tokens_num()) {
-    CHECK_LE(restore_tokens, num_tokens);
-    return std::max(held, retention_.restore_begin_block(restore_tokens));
-  }
-  if (options_.instance_is_decode() && held == 0) {
-    return retention_.restore_begin_block(num_tokens);
-  }
-  return held;
-}
-
-CacheBlockGrowthRequirements
-SlidingWindowBlockManager::cache_growth_requirements(
-    const Sequence& sequence,
-    const KVCacheState& kv_state,
-    size_t num_tokens) const {
-  const HistoryGrowthPlan growth(
-      block_size(), kv_state.num_blocks(partition_id()), num_tokens);
-  if (growth.additional_blocks() == 0) {
-    return {};
-  }
-  return {.additional_blocks =
-              growth.required_blocks() -
-              growth_begin_block(sequence, kv_state, num_tokens)};
-}
-
 std::optional<CacheGrowthReservation>
-SlidingWindowBlockManager::reserve_for_sequence(Sequence* seq,
-                                                const KVCacheState& kv_state,
-                                                size_t num_tokens) {
-  if (seq == nullptr) {
-    return std::nullopt;
-  }
-  const size_t held = kv_state.num_blocks(partition_id());
-  const HistoryGrowthPlan growth(block_size(), held, num_tokens);
-  if (growth.additional_blocks() == 0) {
-    return CacheGrowthReservation();
-  }
-  const size_t restore_tokens = seq->kv_cache_tokens_num();
-  const size_t live_begin = growth_begin_block(*seq, kv_state, num_tokens);
-  const size_t active_blocks = growth.required_blocks() - live_begin;
-  const Slice<Block> existing = kv_state.blocks(partition_id());
-  const size_t release_end =
-      retention_.release_end_block(restore_tokens, existing.size());
+SlidingWindowBlockManager::reserve_window_blocks(size_t count,
+                                                 const Slice<Block>& expired) {
   std::vector<size_t> recycled_positions;
-  std::vector<Block> live_blocks = reserve_growth_blocks(
-      active_blocks, seq, existing.slice(0, release_end), &recycled_positions);
-  if (live_blocks.size() != active_blocks) {
+  auto blocks = reserve_growth_blocks(
+      count, /*placement_hint=*/nullptr, expired, &recycled_positions);
+  if (blocks.size() != count) {
     return std::nullopt;
   }
-  std::vector<Block> blocks;
-  blocks.reserve(growth.additional_blocks());
-  blocks.resize(live_begin - held);
-  std::move(live_blocks.begin(), live_blocks.end(), std::back_inserter(blocks));
   return CacheGrowthReservation(
       std::move(blocks), std::nullopt, std::move(recycled_positions));
-}
-
-void SlidingWindowBlockManager::commit_for_sequence(
-    Sequence* /*seq*/,
-    KVCacheState& kv_state,
-    const CacheGrowthReservation& reserved) {
-  // Remove recycled sources before prefix publication can expose them again.
-  // Other expired slots remain available for the completed checkpoint window.
-  std::vector<Block>* blocks = kv_state.mutable_blocks(partition_id());
-  for (size_t index : reserved.recycled_positions()) {
-    release(std::span<Block>(&(*blocks)[index], 1));
-  }
 }
 
 bool SlidingWindowBlockManager::allocate_for_prefetch(Sequence* seq,
@@ -212,24 +134,6 @@ void SlidingWindowBlockManager::trim_prefetch_blocks(Sequence& seq,
   std::move(window.begin(), window.end(), blocks.begin() + window_begin);
   host_state.replace_composite_blocks(
       partition_id, std::move(blocks), window_end, window_end);
-}
-
-void SlidingWindowBlockManager::release_out_of_window(Sequence* seq,
-                                                      KVCacheState& kv_state) {
-  if (seq == nullptr) {
-    return;
-  }
-  release_out_of_window(kv_state, seq->kv_cache_tokens_num());
-}
-
-void SlidingWindowBlockManager::release_out_of_window(KVCacheState& kv_state,
-                                                      size_t cached_tokens) {
-  const size_t release_blocks = retention_.release_end_block(
-      cached_tokens, kv_state.num_blocks(partition_id()));
-  if (release_blocks == 0) {
-    return;
-  }
-  kv_state.release_blocks_before(partition_id(), release_blocks);
 }
 
 std::vector<Block> SlidingWindowBlockManager::allocate_shared(

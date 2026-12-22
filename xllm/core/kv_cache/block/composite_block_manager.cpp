@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/kv_cache/layout/cache_restore.h"
 #include "core/kv_cache/layout/cache_table_layout.h"
 #include "core/kv_cache/layout/history_growth_plan.h"
+#include "core/kv_cache/layout/sliding_window_retention.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 
 namespace xllm {
@@ -53,6 +54,54 @@ size_t append_block_count(const BlockManager& leaf,
 const CacheTableSlot* decoder_window(const BlockManager::Options& options) {
   const auto& tables = options.cache_tables();
   return tables ? tables->decoder_window() : nullptr;
+}
+
+SlidingWindowRetention window_retention(const BlockManager& leaf) {
+  return SlidingWindowRetention(leaf.block_size(),
+                                leaf.options().sliding_window_size(),
+                                leaf.options().num_speculative_tokens());
+}
+
+struct WindowGrowth {
+  size_t skipped_blocks = 0;
+  size_t live_blocks = 0;
+  size_t expired_blocks = 0;
+};
+
+WindowGrowth plan_window_growth(const BlockManager& leaf,
+                                const Sequence& sequence,
+                                const KVCacheState& state,
+                                size_t num_tokens,
+                                const CacheTableSlot* decoder) {
+  const size_t held = state.num_blocks(leaf.partition_id());
+  const HistoryGrowthPlan history(leaf.block_size(), held, num_tokens);
+  if (history.additional_blocks() == 0) {
+    return {};
+  }
+
+  const auto retention = window_retention(leaf);
+  // Device progress also determines which part of the Host window is live.
+  const size_t restored = sequence.kv_cache_tokens_num();
+  size_t begin = held;
+  if (held == 0 && decoder && decoder->partition_id == leaf.partition_id() &&
+      restored > 0) {
+    // The decoder has no shared encoder history before the restored suffix.
+    CHECK_LE(restored, num_tokens);
+    begin = restored / leaf.block_size();
+  } else if (held == 0 && state.swa_replay_start()) {
+    const size_t replay = *state.swa_replay_start();
+    CHECK_LE(replay, num_tokens);
+    begin = replay / leaf.block_size();
+  } else if (restored > state.kv_cache_tokens_num()) {
+    CHECK_LE(restored, num_tokens);
+    begin = std::max(held, retention.restore_begin_block(restored));
+  } else if (held == 0 && leaf.options().instance_is_decode()) {
+    begin = retention.restore_begin_block(num_tokens);
+  }
+
+  return {.skipped_blocks = begin - held,
+          .live_blocks = history.required_blocks() - begin,
+          .expired_blocks = retention.release_end_block(restored, held)};
 }
 
 // The logical cursor bounds the scheduled contents; the attached producer
@@ -390,13 +439,12 @@ CompositeBlockManager::PartitionMap build_composite_partitions(
         const auto& decoder_id = decoder->partition_id;
         decoder_opts.partition_id(decoder_id).enable_prefix_cache(false);
         CHECK(leaves
-                  .emplace(
-                      decoder_id,
-                      CompositeBlockManager::LeafEntry{
-                          std::make_unique<SlidingWindowBlockManager>(
-                              decoder_opts, /*start_at_restored_prefix=*/true),
-                          /*participates_in_admission=*/false,
-                          /*legacy_type=*/std::nullopt})
+                  .emplace(decoder_id,
+                           CompositeBlockManager::LeafEntry{
+                               std::make_unique<SlidingWindowBlockManager>(
+                                   decoder_opts),
+                               /*participates_in_admission=*/false,
+                               /*legacy_type=*/std::nullopt})
                   .second);
       }
       leaf = std::make_unique<SlidingWindowBlockManager>(opts);
@@ -640,13 +688,12 @@ KVCacheState& CompositeBlockManager::kv_state_for(Sequence& seq) const {
   return seq.kv_state();
 }
 
-bool CompositeBlockManager::requires_leaf_reservation(
+bool CompositeBlockManager::uses_recurrent_slots(
     CacheRetention retention) const {
   // Host checkpoints grow by logical stride. Only device state needs a
   // private live slot and may publish a recurrent checkpoint.
-  return retention == CacheRetention::WINDOW ||
-         (retention == CacheRetention::RECURRENT &&
-          cache_tier_ == CacheTier::DEVICE);
+  return retention == CacheRetention::RECURRENT &&
+         cache_tier_ == CacheTier::DEVICE;
 }
 
 bool CompositeBlockManager::allocate_sequence(Sequence* seq,
@@ -662,24 +709,42 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
 
   // Reservations own newly acquired resources and recyclable aliases. No leaf
   // changes sequence blocks or publication cursors until all demands are met.
-  std::map<CachePartitionId, CacheGrowthReservation> staged;
+  struct StagedGrowth {
+    CacheGrowthReservation reservation;
+    size_t skipped_blocks = 0;
+  };
+  std::map<CachePartitionId, StagedGrowth> staged;
 
   for (BlockManager* leaf : growth_order_) {
     const CachePartitionId& id = leaf->partition_id();
     const CacheRetention retention = leaf->cache_retention();
-    const bool leaf_reservation = requires_leaf_reservation(retention);
+    const bool recurrent = uses_recurrent_slots(retention);
+    WindowGrowth window;
     size_t count = 0;
-    if (!leaf_reservation) {
+    if (retention == CacheRetention::WINDOW) {
+      window = plan_window_growth(
+          *leaf, *seq, kv_state, num_tokens, decoder_window(options_));
+      count = window.live_blocks;
+    } else if (!recurrent) {
       count = append_block_count(*leaf, kv_state.num_blocks(id), num_tokens);
-      if (count == 0) {
-        continue;
+    }
+    if (!recurrent && count == 0) {
+      // A restored decoder may need only logical gaps until its first write.
+      if (window.skipped_blocks > 0) {
+        staged.emplace(
+            id, StagedGrowth{CacheGrowthReservation(), window.skipped_blocks});
       }
+      continue;
     }
 
     const auto& pool = leaf->options().shared_block_pool();
     const auto reserve = [&]() -> std::optional<CacheGrowthReservation> {
-      if (leaf_reservation) {
+      if (recurrent) {
         return leaf->reserve_for_sequence(seq, kv_state, num_tokens);
+      }
+      if (retention == CacheRetention::WINDOW) {
+        return leaf->reserve_window_blocks(
+            count, kv_state.blocks(id).slice(0, window.expired_blocks));
       }
       const void* placement_hint = pool && pool->uses_slabs() ? seq : nullptr;
       CacheGrowthReservation reservation(leaf->allocate(count, placement_hint));
@@ -701,26 +766,25 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
     if (!blocks) {
       return false;
     }
-    // Sparse windows reserve physical blocks only for the live suffix, but
-    // must return placeholders for every intervening logical position.
-    if (retention == CacheRetention::WINDOW &&
-        !HistoryGrowthPlan(
-             leaf->block_size(), kv_state.num_blocks(id), num_tokens)
-             .is_satisfied_by(blocks->size())) {
-      return false;
-    }
-    staged.emplace(id, std::move(*blocks));
+    staged.emplace(id, StagedGrowth{std::move(*blocks), window.skipped_blocks});
   }
 
-  // Resource acquisition is complete. Leaf commits retire recycled sources
-  // before publication, then the sequence takes ownership of every partition.
-  for (auto& [id, reserved] : staged) {
+  // Retire borrowed window sources before publication can expose them again.
+  // All other expired blocks can still participate in the completed prefix.
+  for (auto& [id, growth] : staged) {
     BlockManager& leaf = *partitions_.at(id).leaf;
-    if (requires_leaf_reservation(leaf.cache_retention())) {
+    auto& reserved = growth.reservation;
+    if (leaf.cache_retention() == CacheRetention::WINDOW) {
+      kv_state.append_window_blocks(id,
+                                    growth.skipped_blocks,
+                                    reserved.recycled_positions(),
+                                    std::move(reserved).take_blocks());
+      continue;
+    }
+    if (uses_recurrent_slots(leaf.cache_retention())) {
       leaf.commit_for_sequence(seq, kv_state, reserved);
     }
-    std::vector<Block> blocks = std::move(reserved).take_blocks();
-    kv_state.add_blocks(id, blocks);
+    kv_state.add_blocks(id, std::move(reserved).take_blocks());
   }
   staged.clear();
   if (cache_prefix) {
@@ -745,8 +809,14 @@ void CompositeBlockManager::release_out_of_window_for_sequence(Sequence* seq) {
   KVCacheState& kv_state = kv_state_for(*seq);
   bind_sequence_state(kv_state);
   for (auto& [id, entry] : partitions_) {
-    if (entry.leaf->cache_retention() == CacheRetention::WINDOW) {
-      entry.leaf->release_out_of_window(seq, kv_state);
+    if (entry.leaf->cache_retention() != CacheRetention::WINDOW) {
+      continue;
+    }
+    const size_t expired = window_retention(*entry.leaf)
+                               .release_end_block(seq->kv_cache_tokens_num(),
+                                                  kv_state.num_blocks(id));
+    if (expired > 0) {
+      kv_state.release_blocks_before(id, expired);
     }
   }
 }
@@ -1237,12 +1307,18 @@ CacheGrowthRequirements CompositeBlockManager::cache_growth_requirements(
   for (const auto& [id, entry] : partitions_) {
     const BlockManager& leaf = *entry.leaf;
     const SequenceCacheView current = state.view(id);
-    const CacheBlockGrowthRequirements growth =
-        requires_leaf_reservation(leaf.cache_retention())
-            ? leaf.cache_growth_requirements(sequence, state, num_tokens)
-            : CacheBlockGrowthRequirements{
-                  .additional_blocks = append_block_count(
-                      leaf, current.logical_blocks, num_tokens)};
+    CacheBlockGrowthRequirements growth;
+    if (leaf.cache_retention() == CacheRetention::WINDOW) {
+      growth.additional_blocks =
+          plan_window_growth(
+              leaf, sequence, state, num_tokens, decoder_window(options_))
+              .live_blocks;
+    } else if (uses_recurrent_slots(leaf.cache_retention())) {
+      growth = leaf.cache_growth_requirements(sequence, state, num_tokens);
+    } else {
+      growth.additional_blocks =
+          append_block_count(leaf, current.logical_blocks, num_tokens);
+    }
     requirements.partitions.emplace_back(
         CachePartitionGrowthRequirements{.partition_id = id,
                                          .retention = leaf.cache_retention(),
