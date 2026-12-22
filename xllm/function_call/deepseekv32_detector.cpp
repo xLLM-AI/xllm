@@ -91,6 +91,9 @@ std::string strip_trailing_markdown_fence(const std::string& text) {
 }
 
 std::string strip_leading_markdown_fence(const std::string& text) {
+  if (text.find("```") == std::string::npos) {
+    return text;
+  }
   static const re2::RE2 kLeadingFenceRegex(R"(^\s*```[^\n\r`]*\r?\n?)");
   std::string result = text;
   re2::RE2::Replace(&result, kLeadingFenceRegex, "");
@@ -226,6 +229,14 @@ std::string trim_line_trailing_spaces(const std::string& text) {
 }
 
 std::string sanitize_text_before_tool_block(const std::string& text) {
+  if (text.empty()) {
+    return {};
+  }
+  if (!is_ascii_whitespace(text.back()) &&
+      text.find_first_of("\r\n") == std::string::npos &&
+      text.find("```") == std::string::npos) {
+    return strip_trailing_placeholder_punctuation(text);
+  }
   std::string sanitized = text;
   while (true) {
     std::string updated = strip_trailing_markdown_fence(sanitized);
@@ -353,6 +364,18 @@ std::string json_string(std::string_view text) {
       -1, ' ', false, nlohmann::json::error_handler_t::ignore);
 }
 
+void append_json_string_content(std::string& delta, std::string_view value) {
+  // Leave escaping and invalid UTF-8 handling to the JSON serializer.
+  if (std::all_of(value.begin(), value.end(), [](unsigned char ch) {
+        return ch >= 0x20 && ch < 0x80 && ch != '"' && ch != '\\';
+      })) {
+    delta.append(value);
+    return;
+  }
+  const std::string quoted = json_string(value);
+  delta.append(quoted, 1, quoted.size() - 2);
+}
+
 }  // namespace
 
 std::vector<ToolCallItem> DeepSeekV32Detector::DsmlStream::consume(
@@ -368,7 +391,8 @@ std::vector<ToolCallItem> DeepSeekV32Detector::DsmlStream::consume(
   while (!input.empty()) {
     if (state_ == State::INVOKE) {
       std::string_view name;
-      if (!re2::RE2::FindAndConsume(&input, kInvoke, &name)) {
+      if (input.find('>') == std::string_view::npos ||
+          !re2::RE2::FindAndConsume(&input, kInvoke, &name)) {
         break;
       }
       calls.emplace_back(index_, trim_whitespace(name), "");
@@ -384,15 +408,17 @@ std::vector<ToolCallItem> DeepSeekV32Detector::DsmlStream::consume(
         std::string_view close;
         std::string_view name;
         std::string_view type;
-        if (!re2::RE2::FindAndConsume(&input, kNextTag, &close, &name, &type)) {
+        if (input.find('>') == std::string_view::npos ||
+            !re2::RE2::FindAndConsume(&input, kNextTag, &close, &name, &type)) {
           break;
         }
         if (!close.empty()) {
           delta += has_parameters_ ? "}" : "{}";
         } else {
           delta += has_parameters_ ? ',' : '{';
-          delta += json_string(trim_whitespace(name));
-          delta += ':';
+          delta += '"';
+          append_json_string_content(delta, trim_whitespace(name));
+          delta += "\":";
           has_parameters_ = true;
           if (trim_whitespace(type) == "true") {
             delta += '"';
@@ -408,10 +434,7 @@ std::vector<ToolCallItem> DeepSeekV32Detector::DsmlStream::consume(
       const auto value = consume_value(
           input, state_ == State::OBJECT ? "invoke>" : "parameter>", complete);
       if (state_ == State::STRING) {
-        if (!value.empty()) {
-          const std::string quoted = json_string(value);
-          delta.append(quoted, 1, quoted.size() - 2);
-        }
+        append_json_string_content(delta, value);
         if (complete) {
           delta += '"';
         }
@@ -441,8 +464,8 @@ std::vector<ToolCallItem> DeepSeekV32Detector::DsmlStream::consume(
       }
     }
 
-    pending_delta_ += delta;
-    calls.emplace_back(index_++, std::nullopt, pending_delta_);
+    delta.insert(0, pending_delta_);
+    calls.emplace_back(index_++, std::nullopt, std::move(delta));
     pending_delta_.clear();
     delta.clear();
     state_ = State::INVOKE;
@@ -452,13 +475,13 @@ std::vector<ToolCallItem> DeepSeekV32Detector::DsmlStream::consume(
   // Do not retain, re-serialize or diff the already delivered JSON prefix.
   if (!delta.empty()) {
     if (!pending_delta_.empty()) {
-      calls.emplace_back(index_, std::nullopt, pending_delta_);
+      calls.emplace_back(index_, std::nullopt, std::move(pending_delta_));
     }
     pending_delta_ = std::move(delta);
   }
   if (flush && !pending_delta_.empty()) {
     // At a length limit, release known bytes without inventing a closing tag.
-    calls.emplace_back(index_, std::nullopt, pending_delta_);
+    calls.emplace_back(index_, std::nullopt, std::move(pending_delta_));
     pending_delta_.clear();
   }
   return calls;
@@ -724,14 +747,17 @@ StreamingParseResult DeepSeekV32Detector::detect_and_parse(
         body = body.substr(0, end);
       }
       DsmlStream parser;
-      const auto events = parser.consume(body, /*flush=*/false);
+      auto events = parser.consume(body, /*flush=*/false);
       const auto indices = get_tool_indices(tools);
       // A single feed yields one name and one complete JSON value per
       // closed invoke. An unfinished final invoke is not a tool call.
+      calls.reserve(parser.completed_calls());
       for (int32_t i = 0; i < parser.completed_calls(); ++i) {
-        const auto& name = events[2 * i].name;
+        auto& name = events[2 * i].name;
         if (indices.contains(*name)) {
-          calls.emplace_back(-1, name, events[2 * i + 1].parameters);
+          calls.emplace_back(/*index=*/-1,
+                             std::move(name),
+                             std::move(events[2 * i + 1].parameters));
         } else {
           LOG(ERROR) << "Model attempted to call undefined function: " << *name;
         }
@@ -765,14 +791,17 @@ StreamingParseResult DeepSeekV32Detector::detect_and_parse(
 StreamingParseResult DeepSeekV32Detector::parse_streaming_increment(
     const std::string& new_text,
     const std::vector<JsonTool>& tools) {
-  if (!new_text.empty()) {
+  if (new_text.empty()) {
+    utf8_buffer_.clear();
+  } else if (utf8_buffer_.empty() &&
+             static_cast<unsigned char>(new_text.back()) < 0x80) {
+    buffer_ += new_text;
+  } else {
     std::string merged_text = utf8_buffer_ + new_text;
     auto [complete_new_text, incomplete_tail] =
         split_incomplete_utf8(merged_text);
     utf8_buffer_ = incomplete_tail;
     buffer_ += complete_new_text;
-  } else {
-    utf8_buffer_.clear();
   }
   if (stream_.in_invoke() ||
       find_dsml_tag(buffer_, kDsmlStart, "invoke") != std::string::npos) {
@@ -791,38 +820,27 @@ StreamingParseResult DeepSeekV32Detector::parse_streaming_increment(
   }
   const std::string& current_text = buffer_;
 
-  // Check if buffer contains any DSML markers or ends with potential tag prefix
-  std::vector<std::string> dsml_markers = {"｜DSML｜", "<｜", "</｜"};
-  bool potentially_dsml = false;
-  for (const auto& marker : dsml_markers) {
-    if (current_text.find(marker) != std::string::npos) {
-      potentially_dsml = true;
-      break;
+  // Keep split DSML tags until an invoke arrives. Neither prose cleanup nor
+  // JSON fallback can consume a buffer containing a DSML marker.
+  if (current_text.find("｜DSML｜") != std::string::npos ||
+      current_text.find("<｜") != std::string::npos ||
+      current_text.find("</｜") != std::string::npos) {
+    if (new_text.empty()) {
+      buffer_.clear();
     }
+    return {};
   }
 
-  // Also check if text ends with start of a tag
-  std::vector<std::string> dsml_prefixes = {"<", "<｜", "</", "</｜"};
-  bool ends_with_prefix = false;
-  std::string current_text_rstrip = trim_whitespace(current_text);
-  for (const auto& prefix : dsml_prefixes) {
-    if (current_text_rstrip.size() >= prefix.size() &&
-        current_text_rstrip.substr(current_text_rstrip.size() -
-                                   prefix.size()) == prefix) {
-      ends_with_prefix = true;
-      break;
-    }
-  }
+  const std::string trimmed = trim_whitespace(current_text);
+  const bool ends_with_prefix =
+      trimmed.ends_with('<') || trimmed.ends_with("</");
+  const bool ends_with_open_brace = trimmed.ends_with('{');
 
-  bool ends_with_open_brace =
-      (!current_text_rstrip.empty() && current_text_rstrip.back() == '{');
-
-  bool ends_with_markdown_fence_hint =
-      ends_with_markdown_fence_prefix(current_text_rstrip);
-
+  const bool has_fence = current_text.find("```") != std::string::npos;
   std::string text_before_empty_fence_block;
   std::string trailing_empty_fence_block;
-  bool has_trailing_empty_fence_block =
+  const bool has_trailing_empty_fence_block =
+      has_fence &&
       split_trailing_empty_markdown_fence_block(current_text,
                                                 &text_before_empty_fence_block,
                                                 &trailing_empty_fence_block);
@@ -870,9 +888,8 @@ StreamingParseResult DeepSeekV32Detector::parse_streaming_increment(
       return StreamingParseResult("", {});
     }
 
-    if (potentially_dsml || has_tool_call(current_text) ||
-        has_json_tool_calls || ends_with_prefix || potentially_json_block ||
-        ends_with_open_brace) {
+    if (has_tool_call(current_text) || has_json_tool_calls ||
+        ends_with_prefix || potentially_json_block || ends_with_open_brace) {
       buffer_.clear();
       return StreamingParseResult("", {});
     }
@@ -887,7 +904,7 @@ StreamingParseResult DeepSeekV32Detector::parse_streaming_increment(
     return StreamingParseResult(output_text, {});
   }
 
-  if (!potentially_dsml && !has_tool_call(current_text) && !ends_with_prefix &&
+  if (!has_tool_call(current_text) && !ends_with_prefix &&
       !has_json_tool_calls && !ends_with_open_brace &&
       !potentially_json_block) {
     if (has_trailing_empty_fence_block) {
@@ -901,7 +918,7 @@ StreamingParseResult DeepSeekV32Detector::parse_streaming_increment(
       return StreamingParseResult("", {});
     }
 
-    if (ends_with_markdown_fence_hint) {
+    if (has_fence && ends_with_markdown_fence_prefix(trimmed)) {
       return StreamingParseResult("", {});
     }
 
@@ -934,7 +951,7 @@ StreamingParseResult DeepSeekV32Detector::parse_streaming_increment(
     // Handle JSON tool_calls format in streaming mode.
     // Only trigger on quoted key to avoid treating ordinary prose as JSON.
     // If incomplete, keep buffering and wait for more chunks.
-    if (has_json_tool_calls && !potentially_dsml) {
+    if (has_json_tool_calls) {
       // If the JSON object has started but is not closed yet, do not parse
       // the tool_calls array early. Parsing too early can leak raw JSON into
       // normal_text and then emit a trailing '}' in a later chunk.
