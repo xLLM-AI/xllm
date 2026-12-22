@@ -13,10 +13,10 @@ def test_rotary_packs_sp_destinations(sp_size: int) -> None:
     expected = torch.ops.npu.npu_rotary_mul(value.float(), *rotary, rotary_mode="interleave").bfloat16()
     packed = wan_rotary_mul(value, rotary, sp_size=sp_size)
     # all_to_all_4D scatters dim 2 and sends each destination a contiguous slice.
-    send = packed.transpose(0, 2)
-    assert send.is_contiguous()
-    for rank, chunk in enumerate(expected.chunk(sp_size, dim=2)):
-        torch.testing.assert_close(send[rank].view_as(chunk), chunk, rtol=0, atol=0)
+    send_buffer = packed.transpose(0, 2)
+    assert send_buffer.is_contiguous()
+    for rank, expected_heads in enumerate(expected.chunk(sp_size, dim=2)):
+        torch.testing.assert_close(send_buffer[rank].view_as(expected_heads), expected_heads, rtol=0, atol=0)
 
 
 def test_rotary_preserves_batched_layout() -> None:
