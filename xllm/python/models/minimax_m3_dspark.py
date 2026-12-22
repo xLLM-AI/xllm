@@ -58,9 +58,6 @@ if TYPE_CHECKING:
 
 @dataclass
 class MiniMaxM3DSparkConfig(Qwen3DSparkConfig):
-    # The M3 loader accepts only sliding_attention layers. An explicit
-    # ModelArgs.causal still takes precedence over this checkpoint default.
-    causal: bool = True
     rotary_dim: int = 0
     swiglu_alpha: float = 0.0
     swiglu_beta: float = 1.0

@@ -33,8 +33,6 @@ limitations under the License.
 namespace xllm {
 namespace {
 
-constexpr std::string_view kMiniMaxM3DSparkModelType = "minimax_m3_dspark";
-
 void adapt_mtp_args(ModelArgs& args,
                     bool is_python_model,
                     [[maybe_unused]] const ModelArgs* target) {
@@ -184,7 +182,7 @@ void adapt_dspark_args(ModelArgs& args,
     args.compress_ratios(std::vector<int32_t>(args.n_layers(), /*value=*/1));
 #endif
   } else if (args.model_type() != "glm5_dspark" &&
-             args.model_type() != kMiniMaxM3DSparkModelType) {
+             args.model_type() != "minimax_m3_dspark") {
     args.model_type(/*value=*/"DSparkDraftModel");
   }
 }
@@ -247,12 +245,8 @@ ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
                                       : args.vocab_size());
     if (is_block_diffusion) {
       args.layers_to_capture({});
-      // MiniMax DSpark already loaded causal from the checkpoint, including
-      // its nested overrides and true default.
-      if (!is_dspark || args.model_type() != kMiniMaxM3DSparkModelType) {
-        args.attention_args().causal(config.value_or<bool>(
-            /*key=*/"causal", /*default_value=*/false));
-      }
+      args.attention_args().causal(config.value_or<bool>(
+          /*key=*/"causal", /*default_value=*/false));
     }
     if (is_mtp) {
       adapt_mtp_args(args, is_python_model, target_args);

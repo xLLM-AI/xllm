@@ -64,7 +64,7 @@ REGISTER_MODEL_ARGS_LOADER(
                                "text_config.dflash_config.causal",
                                "dflash_config.causal",
                                "causal"},
-                              /*default_value=*/true));
+                              /*default_value=*/false));
       SET_ARG(first_k_dense_replace, static_cast<int32_t>(args->n_layers()));
       SET_ARG(num_experts, 0);
       return true;
