@@ -420,5 +420,19 @@ TEST(OptionsTest, ValidatesQwen35PythonSpeculativeDecode) {
 #endif
 }
 
+TEST(OptionsTest, ValidatesSpeculativeDraftPrelaunchMode) {
+  Options options;
+  EXPECT_EQ(options.speculative_draft_prelaunch_mode(), "first_draft");
+  for (const char* mode : {"off", "first_draft", "continuous"}) {
+    SCOPED_TRACE(mode);
+    options.speculative_draft_prelaunch_mode(mode).validate();
+  }
+  for (const char* invalid : {"", "OFF", "FIRST_DRAFT", "full"}) {
+    SCOPED_TRACE(invalid);
+    EXPECT_DEATH(options.speculative_draft_prelaunch_mode(invalid).validate(),
+                 "speculative_draft_prelaunch_mode");
+  }
+}
+
 }  // namespace
 }  // namespace xllm

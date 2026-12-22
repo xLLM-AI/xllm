@@ -89,6 +89,8 @@ DECLARE_bool(enable_probabilistic_draft);
 
 DECLARE_bool(enable_mtp_draft_body_tp1);
 
+DECLARE_string(speculative_draft_prelaunch_mode);
+
 DECLARE_int32(speculative_suffix_cache_max_depth);
 
 DECLARE_int32(speculative_suffix_max_cached_requests);

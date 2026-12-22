@@ -82,6 +82,22 @@ class SpeculativeConfig final {
   // Aux-capture drafts share the target's KV layout, so they are included.
   static bool supports_host_kv_cache(std::string_view algorithm);
 
+  static bool is_valid_draft_prelaunch_mode(std::string_view mode) {
+    return mode == "off" || mode == "first_draft" || mode == "continuous";
+  }
+
+  static bool is_draft_prelaunch_off(std::string_view mode) {
+    return mode == "off";
+  }
+
+  static bool is_draft_prelaunch_enabled(std::string_view mode) {
+    return mode == "first_draft" || mode == "continuous";
+  }
+
+  static bool is_continuous_draft_prelaunch(std::string_view mode) {
+    return mode == "continuous";
+  }
+
   void validate() const;
 
   void append_config_json(nlohmann::ordered_json& config_json) const;
@@ -99,6 +115,13 @@ class SpeculativeConfig final {
   PROPERTY(bool, enable_probabilistic_draft) = false;
 
   PROPERTY(bool, enable_mtp_draft_body_tp1) = false;
+
+  // Controls decode draft prelaunch behavior:
+  // - "off": disable decode draft prelaunch.
+  // - "first_draft": default; prelaunch only the first draft step where
+  //   supported.
+  // - "continuous": enable full/continuous draft prelaunch across decode steps.
+  PROPERTY(std::string, speculative_draft_prelaunch_mode) = "first_draft";
 };
 
 class JsonReader;

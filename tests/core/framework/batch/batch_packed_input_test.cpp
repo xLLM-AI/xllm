@@ -774,7 +774,7 @@ TEST(BatchPackedInputTest, NativeDomainsRejectUnsupportedPackedSchemas) {
 
   for (const auto& packed_input : packed_inputs) {
     ASSERT_GE(packed_input.payload().size(), 40u);
-    for (int32_t version : {0, 2, 4, 6, 16, 22, 23, 127}) {
+    for (int32_t version : {0, 2, 4, 6, 16, 22, 23, 24, 127}) {
       SCOPED_TRACE(version);
       std::string payload = packed_input.payload();
       payload[8] = static_cast<char>(version);
@@ -1522,6 +1522,50 @@ TEST(BatchPackedInputTest, PackedProtoLazyToPreservesJsonMetadata) {
             std::vector<std::string>({"req-json#0"}));
   EXPECT_EQ(materialized_input.sample_prior_output_rows,
             std::vector<int32_t>({-1}));
+}
+
+TEST(BatchPackedInputTest,
+     PackedRoundTripPreservesDpBatchGenerationsAndJsonFlags) {
+  ScopedContiguousInputBuffer contiguous_input_buffer(/*enabled=*/false);
+  const std::vector<uint64_t> expected_generations = {5, 12, 0};
+  const std::vector<int32_t> expected_json_active = {0, 1, 0};
+  const std::vector<int32_t> expected_headroom = {96, 12, 2147483647};
+  for (const bool is_multimodal : {false, true}) {
+    SCOPED_TRACE(is_multimodal);
+    ForwardInput source(is_multimodal);
+    source.token_ids = torch::tensor({11, 23}, torch::kInt32);
+    source.positions = torch::tensor({0, 1}, torch::kInt32);
+    source.input_params.meta.num_sequences = 1;
+    source.input_params.meta.batch_forward_type = BatchForwardType::DECODE;
+    source.input_params.parallel.dp_global_batch_generations =
+        expected_generations;
+    source.input_params.parallel.dp_global_json_object_active =
+        expected_json_active;
+    source.input_params.parallel.dp_global_kv_block_headroom =
+        expected_headroom;
+
+    const ParallelInput converted_parallel =
+        source.input_params.parallel.to(torch::Device(torch::kCPU));
+    EXPECT_EQ(converted_parallel.dp_global_batch_generations,
+              expected_generations);
+    EXPECT_EQ(converted_parallel.dp_global_json_object_active,
+              expected_json_active);
+    EXPECT_EQ(converted_parallel.dp_global_kv_block_headroom,
+              expected_headroom);
+
+    proto::PackedForwardInput packed_input;
+    ASSERT_TRUE(source.to_packed_proto(&packed_input));
+    ForwardInput lazy_input;
+    ASSERT_TRUE(lazy_input.from_packed_proto(packed_input));
+    const ForwardInput decoded =
+        lazy_input.to(torch::Device(torch::kCPU), torch::kFloat32);
+    EXPECT_EQ(decoded.input_params.parallel.dp_global_batch_generations,
+              expected_generations);
+    EXPECT_EQ(decoded.input_params.parallel.dp_global_json_object_active,
+              expected_json_active);
+    EXPECT_EQ(decoded.input_params.parallel.dp_global_kv_block_headroom,
+              expected_headroom);
+  }
 }
 
 }  // namespace xllm

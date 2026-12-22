@@ -363,6 +363,19 @@ class ParallelInput final {
   // DP decode ranks pick the same graph as ranks with real decode tokens.
   std::vector<int32_t> dp_global_kv_max_seq_lens;
   std::vector<int32_t> dp_is_decode;
+  // Monotonic per-DP-rank batch identity generations. Increments whenever a
+  // DP rank's scheduled (embedding_ids, request_ids) changes across steps so
+  // every DP rank can decide symmetrically whether cross-step speculative
+  // prelaunch state matches across all DP ranks.
+  std::vector<uint64_t> dp_global_batch_generations;
+  // Per-DP-rank flag (0 or 1) indicating whether any request on that DP rank
+  // has active json_object constrained decoding state in this step.
+  std::vector<int32_t> dp_global_json_object_active;
+  // Minimum remaining token headroom in already-allocated flat KV blocks on
+  // each DP rank (INT32_MAX on empty ranks, 0 when flat KV headroom is
+  // unavailable such as mRoPE or grouped caches). Allows all DP ranks to agree
+  // symmetrically on block-boundary safety for speculative draft prelaunch.
+  std::vector<int32_t> dp_global_kv_block_headroom;
   // Persistent int8 mask for real MegaMoE rows in a captured graph bucket.
   torch::Tensor mega_active_mask;
 
@@ -395,6 +408,9 @@ class ParallelInput final {
     out.decoder_replay_dp_token_counts = decoder_replay_dp_token_counts;
     out.dp_global_kv_max_seq_lens = dp_global_kv_max_seq_lens;
     out.dp_is_decode = dp_is_decode;
+    out.dp_global_batch_generations = dp_global_batch_generations;
+    out.dp_global_json_object_active = dp_global_json_object_active;
+    out.dp_global_kv_block_headroom = dp_global_kv_block_headroom;
     out.mega_active_mask = mega_active_mask;
     out.dp_ep_padding_data = dp_ep_padding_data;
 #if defined(USE_NPU) || defined(USE_MLU) || defined(USE_DCU)

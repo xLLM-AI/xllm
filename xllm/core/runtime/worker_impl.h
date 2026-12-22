@@ -357,6 +357,9 @@ class WorkerImpl {
       const KVCacheCreateOptions& kv_cache_create_options);
 
   virtual bool can_prepare_without_compute_stream_wait() const;
+  virtual bool needs_compute_stream_wait_before_prepare() const {
+    return !can_prepare_without_compute_stream_wait();
+  }
   bool can_prepare_npu_graph_decode_input(const BatchInputMeta& meta) const;
   bool can_skip_npu_graph_decode_sync(const BatchInputMeta& meta) const;
 

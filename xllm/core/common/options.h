@@ -136,6 +136,8 @@ class Options {
 
   PROPERTY(bool, enable_mtp_draft_body_tp1) = false;
 
+  PROPERTY(std::string, speculative_draft_prelaunch_mode) = "first_draft";
+
   // thread num to handle requests
   PROPERTY(size_t, num_request_handling_threads) = 4;
 

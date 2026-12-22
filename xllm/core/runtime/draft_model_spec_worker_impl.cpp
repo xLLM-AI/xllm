@@ -28,6 +28,7 @@ limitations under the License.
 #include <utility>
 
 #include "common/metrics.h"
+#include "core/common/constants.h"
 #include "core/common/types.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
@@ -696,6 +697,206 @@ void DraftModelSpecWorkerImpl::update_decode_step_input(
   input.positions_host = std::move(positions);
   input.runtime.input_host_buffer_has_layout = false;
   input.runtime.device_tensors_ready = false;
+}
+
+torch::Tensor DraftModelSpecWorkerImpl::acquire_accepted_tokens_host_buffer(
+    const torch::Tensor& accepted_tokens) {
+  const int64_t required_capacity = accepted_tokens.numel();
+  const torch::ScalarType dtype = accepted_tokens.scalar_type();
+  if (enable_schedule_overlap()) {
+    constexpr size_t kHostPoolCapacity = 4;
+    auto& pool = accepted_tokens_host_pool_;
+    auto available = pool.end();
+    for (auto buffer = pool.begin(); buffer != pool.end(); ++buffer) {
+      if (buffer->storage().use_count() != 1) {
+        continue;
+      }
+      if (buffer->scalar_type() == dtype &&
+          buffer->numel() >= required_capacity) {
+        return buffer->narrow(/*dim=*/0, /*start=*/0, required_capacity)
+            .view(accepted_tokens.sizes());
+      }
+      if (available == pool.end()) {
+        available = buffer;
+      }
+    }
+    auto buffer = torch::empty({required_capacity},
+                               accepted_tokens.options()
+                                   .device(torch::kCPU)
+                                   .pinned_memory(/*pinned_memory=*/true));
+    if (available != pool.end()) {
+      *available = buffer;
+    } else if (pool.size() < kHostPoolCapacity) {
+      pool.emplace_back(buffer);
+    }
+    return buffer.view(accepted_tokens.sizes());
+  }
+  const bool needs_allocation =
+      !accepted_tokens_host_buffer_.defined() ||
+      accepted_tokens_host_buffer_.scalar_type() != dtype ||
+      accepted_tokens_host_buffer_.numel() < required_capacity;
+  if (needs_allocation) {
+    const int64_t configured_capacity =
+        static_cast<int64_t>(options_.max_seqs_per_batch()) *
+        (static_cast<int64_t>(options_.num_speculative_tokens()) + 1);
+    const int64_t capacity = std::max(required_capacity, configured_capacity);
+    accepted_tokens_host_buffer_ = torch::empty(
+        {capacity},
+        accepted_tokens.options().device(torch::kCPU).pinned_memory(true));
+  }
+
+  return accepted_tokens_host_buffer_
+      .narrow(/*dim=*/0, /*start=*/0, required_capacity)
+      .view(accepted_tokens.sizes());
+}
+
+void DraftModelSpecWorkerImpl::set_decode_cache_slots(
+    AttentionDeviceInput& attention,
+    const torch::Tensor& cache_positions,
+    int32_t block_size) {
+  const auto& block_tables = attention.block_tables;
+  const auto& shared_block_tables = attention.shared_full_block_table;
+  auto& slots = attention.new_cache_slots;
+  if (!block_tables.defined() || block_tables.size(/*dim=*/1) == 0) {
+    slots =
+        torch::zeros({cache_positions.numel()},
+                     cache_positions.options().dtype(/*dtype=*/torch::kInt));
+    if (shared_block_tables.defined()) {
+      attention.shared_full_slot_mapping = torch::full_like(slots, kPadSlotId);
+    }
+    return;
+  }
+
+  const auto block_indices = torch::floor_divide(cache_positions, block_size);
+  const auto padding = block_indices.lt(/*other=*/0) |
+                       block_indices.ge(block_tables.size(/*dim=*/1));
+  const auto columns = block_indices.masked_fill(padding, /*value=*/0);
+  const auto offsets =
+      cache_positions.remainder(block_size).to(/*dtype=*/torch::kInt);
+  const auto gather_pages = [&](const torch::Tensor& tables) {
+    return tables.slice(/*dim=*/0, /*start=*/0, cache_positions.size(/*dim=*/0))
+        .gather(/*dim=*/1, columns);
+  };
+  const auto pages = gather_pages(block_tables);
+  slots = (pages * block_size + offsets)
+              .masked_fill_(padding | pages.lt(/*other=*/0), /*value=*/0)
+              .to(/*dtype=*/torch::kInt)
+              .flatten();
+  if (shared_block_tables.defined()) {
+    // Logical page zero is writable scratch for ordinary storage. Shared read
+    // tables redirect it to immutable padding, so those writes must be skipped.
+    const auto shared_pages = gather_pages(shared_block_tables);
+    attention.shared_full_slot_mapping =
+        (shared_pages * block_size + offsets)
+            .masked_fill_(
+                padding | pages.le(/*other=*/0) | shared_pages.lt(/*other=*/0),
+                kPadSlotId)
+            .to(/*dtype=*/torch::kInt)
+            .flatten();
+  }
+}
+
+bool DraftModelSpecWorkerImpl::is_draft_prelaunch_enabled() const {
+  return SpeculativeConfig::is_draft_prelaunch_enabled(
+      options_.speculative_draft_prelaunch_mode());
+}
+
+bool DraftModelSpecWorkerImpl::is_continuous_draft_prelaunch_enabled() const {
+  return SpeculativeConfig::is_continuous_draft_prelaunch(
+      options_.speculative_draft_prelaunch_mode());
+}
+
+bool DraftModelSpecWorkerImpl::has_active_dp_tokens(const ForwardInput& input) {
+  const auto& parallel = input.input_params.parallel;
+  const auto& scheduled_tokens = parallel.raw_dp_global_token_nums.empty()
+                                     ? parallel.dp_global_token_nums
+                                     : parallel.raw_dp_global_token_nums;
+  if (!scheduled_tokens.empty()) {
+    return std::ranges::any_of(scheduled_tokens,
+                               [](int32_t count) { return count > 0; });
+  }
+  return input.input_params.meta.num_sequences > 0;
+}
+
+bool DraftModelSpecWorkerImpl::all_dp_ranks_pure_decode(
+    const ForwardInput& input) {
+  const auto& params = input.input_params;
+  const auto& meta = params.meta;
+  if (!meta.batch_forward_type.is_decode()) {
+    return false;
+  }
+  const auto& parallel = params.parallel;
+  const auto& scheduled_tokens = parallel.raw_dp_global_token_nums.empty()
+                                     ? parallel.dp_global_token_nums
+                                     : parallel.raw_dp_global_token_nums;
+  if (scheduled_tokens.empty()) {
+    return meta.q_max_seq_len <= 1;
+  }
+  const auto& dp_is_decode = parallel.dp_is_decode;
+  if (dp_is_decode.size() != scheduled_tokens.size()) {
+    return scheduled_tokens.size() == 1 && meta.q_max_seq_len <= 1;
+  }
+  return std::ranges::equal(scheduled_tokens,
+                            dp_is_decode,
+                            [](int32_t token_count, int32_t is_decode) {
+                              return token_count == 0 || is_decode != 0;
+                            });
+}
+
+bool DraftModelSpecWorkerImpl::dp_json_allows_draft_prelaunch(
+    const ForwardInput& input) {
+  if (!input.json_object_states.empty() ||
+      !input.json_object_state_snapshots.empty()) {
+    return false;
+  }
+  const auto& active = input.input_params.parallel.dp_global_json_object_active;
+  return std::ranges::none_of(active, [](int32_t flag) { return flag != 0; });
+}
+
+bool DraftModelSpecWorkerImpl::dp_max_kv_within_position_limit(
+    const ForwardInput& input,
+    int32_t max_position,
+    int32_t margin) {
+  if (max_position <= margin) {
+    return false;
+  }
+  const int32_t limit = max_position - margin;
+  const auto& params = input.input_params;
+  const auto& dp_kv_max = params.parallel.dp_global_kv_max_seq_lens;
+  if (!dp_kv_max.empty() && std::ranges::max(dp_kv_max) > limit) {
+    return false;
+  }
+  const int32_t batch_size = params.meta.num_sequences;
+  if (batch_size > 0 && static_cast<size_t>(batch_size) <=
+                            params.attention.host.kv_seq_lens.size()) {
+    const Slice<int32_t> kv_lengths(params.attention.host.kv_seq_lens,
+                                    batch_size);
+    if (std::ranges::max(kv_lengths) > limit) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool DraftModelSpecWorkerImpl::dp_batch_generations_match(
+    const std::vector<uint64_t>& expected_generations,
+    const ForwardInput& input) {
+  if (expected_generations.empty()) {
+    return false;
+  }
+  return expected_generations ==
+         input.input_params.parallel.dp_global_batch_generations;
+}
+
+bool DraftModelSpecWorkerImpl::dp_kv_block_headroom_sufficient(
+    const ForwardInput& input,
+    int32_t required_tokens) {
+  const auto& headroom =
+      input.input_params.parallel.dp_global_kv_block_headroom;
+  if (headroom.empty()) {
+    return false;
+  }
+  return std::ranges::min(headroom) >= required_tokens;
 }
 
 }  // namespace xllm

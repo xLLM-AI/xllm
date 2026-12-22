@@ -1034,6 +1034,56 @@ TEST(SpeculativeConfigTest, ExplicitTokensOverrideCheckpoint) {
   std::filesystem::remove(dir);
 }
 
+TEST(SpeculativeConfigTest, DraftPrelaunchModeDefaultsRoundTripsAndValidates) {
+  google::FlagSaver flag_saver;
+  google::CommandLineFlagInfo flag_info;
+  ASSERT_TRUE(google::GetCommandLineFlagInfo("speculative_draft_prelaunch_mode",
+                                             &flag_info));
+  EXPECT_EQ(flag_info.default_value, "first_draft");
+
+  SpeculativeConfig default_config;
+  EXPECT_EQ(default_config.speculative_draft_prelaunch_mode(), "first_draft");
+  EXPECT_TRUE(SpeculativeConfig::is_draft_prelaunch_enabled(
+      default_config.speculative_draft_prelaunch_mode()));
+  EXPECT_FALSE(SpeculativeConfig::is_continuous_draft_prelaunch(
+      default_config.speculative_draft_prelaunch_mode()));
+  nlohmann::ordered_json serialized = nlohmann::ordered_json::object();
+  default_config.append_config_json(serialized);
+  EXPECT_FALSE(serialized.contains("speculative_draft_prelaunch_mode"));
+
+  const JsonReader json_continuous = config::parse_json_string(
+      R"json({"speculative_draft_prelaunch_mode":"continuous"})json");
+  auto config = config::build_speculative_config(
+      config::FlagInputSnapshot::capture(), json_continuous);
+  EXPECT_EQ(config.speculative_draft_prelaunch_mode(), "continuous");
+  EXPECT_TRUE(SpeculativeConfig::is_continuous_draft_prelaunch(
+      config.speculative_draft_prelaunch_mode()));
+  config.append_config_json(serialized);
+  EXPECT_EQ(serialized.at("speculative_draft_prelaunch_mode"), "continuous");
+
+  ASSERT_FALSE(
+      google::SetCommandLineOption("speculative_draft_prelaunch_mode", "off")
+          .empty());
+  config = config::build_speculative_config(
+      config::FlagInputSnapshot::capture(), json_continuous);
+  EXPECT_EQ(config.speculative_draft_prelaunch_mode(), "off");
+  EXPECT_TRUE(SpeculativeConfig::is_draft_prelaunch_off(
+      config.speculative_draft_prelaunch_mode()));
+  EXPECT_FALSE(SpeculativeConfig::is_draft_prelaunch_enabled(
+      config.speculative_draft_prelaunch_mode()));
+
+  for (const char* invalid : {"", "ON", "full", " first_draft "}) {
+    SCOPED_TRACE(invalid);
+    EXPECT_DEATH(
+        {
+          SpeculativeConfig invalid_config;
+          invalid_config.speculative_draft_prelaunch_mode(invalid);
+          invalid_config.validate();
+        },
+        "speculative_draft_prelaunch_mode");
+  }
+}
+
 TEST(VirtualMemoryConfigTest, JsonLoadsAndExportsIndependentMemoryModes) {
   for (const bool enable_kvcache : {false, true}) {
     for (const bool enable_weights : {false, true}) {

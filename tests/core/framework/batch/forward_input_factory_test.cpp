@@ -750,6 +750,8 @@ TEST(ForwardInputFactoryTest, DpMetadataIsIndependentAcrossRanksAndCalls) {
   const std::vector<int32_t> token_counts = {2, 3, 0};
   const std::vector<int32_t> sequence_counts = {1, 1, 0};
   const std::vector<int32_t> is_decode = {0, 0, 0};
+  const std::vector<uint64_t> generations = {1, 1, 0};
+  const std::vector<int32_t> json_active = {0, 0, 0};
   for (const auto& input : inputs) {
     const auto& parallel = input.input_params.parallel;
     EXPECT_EQ(parallel.dp_global_token_nums, token_counts);
@@ -757,6 +759,8 @@ TEST(ForwardInputFactoryTest, DpMetadataIsIndependentAcrossRanksAndCalls) {
     EXPECT_EQ(parallel.dp_global_sequence_nums, sequence_counts);
     EXPECT_EQ(parallel.dp_global_kv_max_seq_lens, token_counts);
     EXPECT_EQ(parallel.dp_is_decode, is_decode);
+    EXPECT_EQ(parallel.dp_global_batch_generations, generations);
+    EXPECT_EQ(parallel.dp_global_json_object_active, json_active);
   }
 
   auto& last_parallel = inputs.back().input_params.parallel;
@@ -765,6 +769,8 @@ TEST(ForwardInputFactoryTest, DpMetadataIsIndependentAcrossRanksAndCalls) {
   ASSERT_EQ(last_parallel.dp_global_sequence_nums.size(), 3u);
   ASSERT_EQ(last_parallel.dp_global_kv_max_seq_lens.size(), 3u);
   ASSERT_EQ(last_parallel.dp_is_decode.size(), 3u);
+  ASSERT_EQ(last_parallel.dp_global_batch_generations.size(), 3u);
+  ASSERT_EQ(last_parallel.dp_global_json_object_active.size(), 3u);
   last_parallel.dp_global_token_nums[0] = 9;
   EXPECT_EQ(last_parallel.raw_dp_global_token_nums, token_counts);
   last_parallel.raw_dp_global_token_nums[1] = 8;
@@ -773,6 +779,8 @@ TEST(ForwardInputFactoryTest, DpMetadataIsIndependentAcrossRanksAndCalls) {
   last_parallel.dp_global_sequence_nums[0] = 7;
   last_parallel.dp_global_kv_max_seq_lens[1] = 6;
   last_parallel.dp_is_decode[2] = 1;
+  last_parallel.dp_global_batch_generations[0] = 99;
+  last_parallel.dp_global_json_object_active[1] = 1;
 
   auto expect_first_rank_metadata = [&] {
     const auto& parallel = inputs.front().input_params.parallel;
@@ -781,6 +789,8 @@ TEST(ForwardInputFactoryTest, DpMetadataIsIndependentAcrossRanksAndCalls) {
     EXPECT_EQ(parallel.dp_global_sequence_nums, sequence_counts);
     EXPECT_EQ(parallel.dp_global_kv_max_seq_lens, token_counts);
     EXPECT_EQ(parallel.dp_is_decode, is_decode);
+    EXPECT_EQ(parallel.dp_global_batch_generations, generations);
+    EXPECT_EQ(parallel.dp_global_json_object_active, json_active);
   };
   expect_first_rank_metadata();
 
@@ -795,6 +805,9 @@ TEST(ForwardInputFactoryTest, DpMetadataIsIndependentAcrossRanksAndCalls) {
     EXPECT_EQ(parallel.dp_global_sequence_nums, is_decode);
     EXPECT_EQ(parallel.dp_global_kv_max_seq_lens, is_decode);
     EXPECT_EQ(parallel.dp_is_decode, is_decode);
+    EXPECT_EQ(parallel.dp_global_batch_generations,
+              (std::vector<uint64_t>{2, 2, 0}));
+    EXPECT_EQ(parallel.dp_global_json_object_active, json_active);
   }
   expect_first_rank_metadata();
   EXPECT_EQ(last_parallel.dp_global_token_nums,
@@ -806,6 +819,10 @@ TEST(ForwardInputFactoryTest, DpMetadataIsIndependentAcrossRanksAndCalls) {
   EXPECT_EQ(last_parallel.dp_global_kv_max_seq_lens,
             (std::vector<int32_t>{2, 6, 0}));
   EXPECT_EQ(last_parallel.dp_is_decode, (std::vector<int32_t>{0, 0, 1}));
+  EXPECT_EQ(last_parallel.dp_global_batch_generations,
+            (std::vector<uint64_t>{99, 1, 0}));
+  EXPECT_EQ(last_parallel.dp_global_json_object_active,
+            (std::vector<int32_t>{0, 1, 0}));
 }
 
 TEST(ForwardInputFactoryTest, EmptyRanksUseInstanceGraphDecodeOption) {
@@ -968,6 +985,112 @@ TEST(ForwardInputFactoryTest, PreparationAdvancesSequenceKvCursor) {
   std::vector<ForwardInput> inputs;
   factory.create_inputs(batches, ModelArgs(), inputs);
   EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 3u);
+}
+
+TEST(ForwardInputFactoryTest, TracksPerDpBatchGenerationsAndGlobalJsonState) {
+  BlockManager::Options manager_options;
+  manager_options.num_blocks(16).block_size(16).enable_prefix_cache(false);
+  BlockManagerImpl manager(manager_options);
+
+  auto grammar = std::make_shared<const JsonObjectGrammar>(
+      std::vector<std::string>{"{", " ", "}", ""},
+      std::unordered_set<int32_t>{3});
+  Sequence seq_a = make_sequence({1, 2}, "req-a");
+  Sequence seq_b = make_sequence({3, 4}, "req-b");
+  Sequence seq_c = make_sequence({5, 6}, "req-c");
+  Sequence seq_json =
+      make_sequence({7, 8}, "req-json", /*is_graph_warmup=*/false, grammar);
+  for (Sequence* seq : {&seq_a, &seq_b, &seq_c, &seq_json}) {
+    add_kv_block(seq, &manager);
+    seq->kv_state().set_kv_cache_tokens_num(2);
+  }
+
+  ForwardInputFactoryOptions options;
+  options.dp_size = 2;
+  options.input_options.enable_json_object_output = true;
+  ForwardInputFactory factory(options);
+
+  auto run_step = [&](std::vector<Sequence*> dp0,
+                      std::vector<Sequence*> dp1,
+                      int32_t dp0_token_id,
+                      int32_t dp1_token_id = 0) {
+    BatchGroup batches(2);
+    for (Sequence* seq : dp0) {
+      seq->append_token(Token(dp0_token_id));
+      batches[0].add(seq);
+    }
+    for (Sequence* seq : dp1) {
+      seq->append_token(Token(dp1_token_id));
+      batches[1].add(seq);
+    }
+    std::vector<ForwardInput> inputs;
+    factory.create_inputs(batches, ModelArgs(), inputs);
+    return inputs;
+  };
+
+  // Step 1: DP0=[A], DP1=[] -> generations {1, 0}, json {0, 0}.
+  auto inputs = run_step({&seq_a}, {}, /*dp0_token_id=*/10);
+  ASSERT_EQ(inputs.size(), 2u);
+  for (const auto& input : inputs) {
+    EXPECT_EQ(input.input_params.parallel.dp_global_batch_generations,
+              (std::vector<uint64_t>{1, 0}));
+    EXPECT_EQ(input.input_params.parallel.dp_global_json_object_active,
+              (std::vector<int32_t>{0, 0}));
+    EXPECT_EQ(input.input_params.parallel.dp_global_kv_block_headroom,
+              (std::vector<int32_t>{13, std::numeric_limits<int32_t>::max()}));
+  }
+
+  // Step 2: unchanged membership -> generations stay {1, 0}.
+  inputs = run_step({&seq_a}, {}, /*dp0_token_id=*/11);
+  for (const auto& input : inputs) {
+    EXPECT_EQ(input.input_params.parallel.dp_global_batch_generations,
+              (std::vector<uint64_t>{1, 0}));
+    EXPECT_EQ(input.input_params.parallel.dp_global_json_object_active,
+              (std::vector<int32_t>{0, 0}));
+    EXPECT_EQ(input.input_params.parallel.dp_global_kv_block_headroom,
+              (std::vector<int32_t>{12, std::numeric_limits<int32_t>::max()}));
+  }
+
+  // Step 3: DP0 adds B, DP1 adds JSON request -> generations {2, 1}, json {0,
+  // 1}.
+  inputs = run_step(
+      {&seq_a, &seq_b}, {&seq_json}, /*dp0_token_id=*/12, /*dp1_token_id=*/0);
+  for (const auto& input : inputs) {
+    EXPECT_EQ(input.input_params.parallel.dp_global_batch_generations,
+              (std::vector<uint64_t>{2, 1}));
+    EXPECT_EQ(input.input_params.parallel.dp_global_json_object_active,
+              (std::vector<int32_t>{0, 1}));
+  }
+
+  // Step 4: DP0 reorders [B, A], DP1 unchanged -> generations {3, 1}, json {0,
+  // 1}.
+  inputs = run_step(
+      {&seq_b, &seq_a}, {&seq_json}, /*dp0_token_id=*/13, /*dp1_token_id=*/1);
+  for (const auto& input : inputs) {
+    EXPECT_EQ(input.input_params.parallel.dp_global_batch_generations,
+              (std::vector<uint64_t>{3, 1}));
+    EXPECT_EQ(input.input_params.parallel.dp_global_json_object_active,
+              (std::vector<int32_t>{0, 1}));
+  }
+
+  // Step 5: DP0 swaps B -> C (same batch size 2) -> generations {4, 1}.
+  inputs = run_step(
+      {&seq_c, &seq_a}, {&seq_json}, /*dp0_token_id=*/14, /*dp1_token_id=*/1);
+  for (const auto& input : inputs) {
+    EXPECT_EQ(input.input_params.parallel.dp_global_batch_generations,
+              (std::vector<uint64_t>{4, 1}));
+    EXPECT_EQ(input.input_params.parallel.dp_global_json_object_active,
+              (std::vector<int32_t>{0, 1}));
+  }
+
+  // Step 6: DP1 retires JSON request -> generations {4, 2}, json {0, 0}.
+  inputs = run_step({&seq_c, &seq_a}, {}, /*dp0_token_id=*/15);
+  for (const auto& input : inputs) {
+    EXPECT_EQ(input.input_params.parallel.dp_global_batch_generations,
+              (std::vector<uint64_t>{4, 2}));
+    EXPECT_EQ(input.input_params.parallel.dp_global_json_object_active,
+              (std::vector<int32_t>{0, 0}));
+  }
 }
 
 }  // namespace

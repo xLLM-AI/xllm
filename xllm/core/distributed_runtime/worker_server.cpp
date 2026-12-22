@@ -433,6 +433,7 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
                         options.enable_attn_dp_weight_sharding() ? "1" : "0",
                         options.enable_return_mm_full_embeddings() ? "1" : "0",
                         options.kv_cache_dtype().c_str(),
+                        options.speculative_draft_prelaunch_mode().c_str(),
                         nullptr};
   static_assert(std::size(argv) == spawn_worker_protocol::kArgumentCount + 1);
   pid_t pid;

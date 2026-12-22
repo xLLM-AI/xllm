@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/distributed_runtime/spawn_worker_protocol.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/speculative_config.h"
 #include "core/framework/eplb/eplb_options.h"
 #include "core/framework/transfer/mooncake_transfer_engine.h"
 #include "core/runtime/forward_params.h"
@@ -197,6 +198,15 @@ int main(int argc, char* argv[]) {
     LOG(ERROR) << "Spawn worker expects 0 or 1 for full multimodal embeddings.";
     return 1;
   }
+  const std::string speculative_draft_prelaunch_mode(
+      argv[protocol::kSpeculativeDraftPrelaunchModeArgumentIndex]);
+  if (!xllm::SpeculativeConfig::is_valid_draft_prelaunch_mode(
+          speculative_draft_prelaunch_mode)) {
+    LOG(ERROR) << "Spawn worker received invalid "
+                  "speculative_draft_prelaunch_mode: "
+               << speculative_draft_prelaunch_mode;
+    return 1;
+  }
 
   std::string master_node_addr = std::string(argv[1]);
   int32_t local_rank = atoi(argv[2]);
@@ -259,6 +269,7 @@ int main(int argc, char* argv[]) {
       .enable_dp_fair_token_budget(*fair_token_budget)
       .max_seqs_per_batch(max_seqs_per_batch)
       .enable_mtp_draft_body_tp1(enable_mtp_draft_body_tp1)
+      .speculative_draft_prelaunch_mode(speculative_draft_prelaunch_mode)
       .num_speculative_tokens(*num_speculative_tokens)
       .speculative_algorithm(speculative_algorithm)
       .enable_probabilistic_draft(enable_probabilistic_draft)
@@ -339,6 +350,8 @@ int main(int argc, char* argv[]) {
       << ", text_encoder_tp_size = " << text_encoder_tp_size
       << ", indexer_cache_dtype = " << indexer_cache_dtype
       << ", enable_mtp_draft_body_tp1 = " << enable_mtp_draft_body_tp1
+      << ", speculative_draft_prelaunch_mode = "
+      << speculative_draft_prelaunch_mode
       << ", enable_probabilistic_draft = " << enable_probabilistic_draft
       << ", kv_split_size = " << *kv_split_size
       << ", model_impl = " << model_impl

@@ -94,16 +94,12 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
       const ForwardInput& base_input,
       const std::vector<EmbeddingCache::DecodeState>& last_states);
 
-  torch::Tensor acquire_accepted_tokens_host_buffer(
-      const torch::Tensor& accepted_tokens);
   enum class DraftExtendMode : uint8_t { HOST, DEVICE, VERIFIER_PREFIX };
   DraftExtendMode draft_extend_mode(const ForwardInput& input) const;
   bool device_target_context_ready_for_batch(const ForwardInput& input) const;
 
-  std::vector<torch::Tensor> accepted_tokens_host_pool_;
   std::vector<int32_t> device_context_ready_embedding_ids_;
   std::vector<std::string> device_context_ready_request_ids_;
-  torch::Tensor accepted_tokens_host_buffer_;
   // Model-managed KV layouts do not publish a primary block table. Expanded
   // verification still needs a zero-filled host control table, so retain one
   // pinned allocation and expose a row view for each batch.

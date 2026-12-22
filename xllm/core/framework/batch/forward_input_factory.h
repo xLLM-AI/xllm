@@ -73,6 +73,9 @@ class ForwardInputFactory final {
     std::vector<int32_t> dp_sequence_counts;
     std::vector<int32_t> dp_kv_max_seq_lens;
     std::vector<int32_t> dp_is_decode;
+    std::vector<uint64_t> dp_batch_generations;
+    std::vector<int32_t> dp_json_object_active;
+    std::vector<int32_t> dp_kv_block_headroom;
     BatchForwardType batch_forward_type;
     bool all_non_empty_batches_are_decode = true;
     bool is_graph_warmup = false;
@@ -84,7 +87,14 @@ class ForwardInputFactory final {
   void finalize_inputs(PreparationState& state);
   void annotate_eplb_inputs(PreparationState& state);
 
+  struct DpBatchIdentity {
+    std::vector<int32_t> embedding_ids;
+    std::vector<std::string> request_ids;
+    uint64_t generation = 0;
+  };
+
   ForwardInputFactoryOptions options_;
+  std::vector<DpBatchIdentity> dp_batch_identities_;
   std::vector<std::unique_ptr<SharedKVMappingTracker>>
       dp_shared_kv_mapping_trackers_;
   std::unique_ptr<ThreadPool> threadpool_;

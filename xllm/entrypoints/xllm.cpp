@@ -176,6 +176,8 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .speculative_suffix_max_cached_requests(
           speculative_config.speculative_suffix_max_cached_requests())
       .enable_mtp_draft_body_tp1(speculative_config.enable_mtp_draft_body_tp1())
+      .speculative_draft_prelaunch_mode(
+          speculative_config.speculative_draft_prelaunch_mode())
       .num_request_handling_threads(
           service_config.num_request_handling_threads())
       .max_concurrent_requests(service_config.max_concurrent_requests())

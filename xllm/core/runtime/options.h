@@ -102,6 +102,8 @@ class Options {
 
   PROPERTY(bool, enable_mtp_draft_body_tp1) = false;
 
+  PROPERTY(std::string, speculative_draft_prelaunch_mode) = "first_draft";
+
   PROPERTY(bool, is_draft_engine) = false;
 
   CacheNamespace cache_namespace() const;

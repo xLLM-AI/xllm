@@ -94,7 +94,7 @@ PackedInputDomain packed_input_domain(const ForwardInput& input) {
 }
 constexpr uint64_t kPackedInputMagic = 0x584c4c4d494e5032;
 constexpr uint16_t packed_input_schema_version(PackedInputDomain domain) {
-  return domain == PackedInputDomain::DIT ? 31 : 24;
+  return domain == PackedInputDomain::DIT ? 31 : 25;
 }
 constexpr uint32_t kPackedInputHeaderBytes = 40;
 
@@ -2246,6 +2246,9 @@ inline void deserialize_forward_input_payload(
   read_vector(context, input_params.parallel.decoder_replay_dp_token_counts);
   read_vector(context, input_params.parallel.dp_global_kv_max_seq_lens);
   read_vector(context, input_params.parallel.dp_is_decode);
+  read_vector(context, input_params.parallel.dp_global_batch_generations);
+  read_vector(context, input_params.parallel.dp_global_json_object_active);
+  read_vector(context, input_params.parallel.dp_global_kv_block_headroom);
   read_vector(context, input_params.embedding.embedding_ids);
   read_vector(context, input_params.embedding.linear_state_ids);
   read_vector(context, input_params.embedding.linear_state_read_ids);
@@ -2592,6 +2595,12 @@ inline void serialize_forward_input_sections(
   write_vector(context.descriptor,
                input_params.parallel.dp_global_kv_max_seq_lens);
   write_vector(context.descriptor, input_params.parallel.dp_is_decode);
+  write_vector(context.descriptor,
+               input_params.parallel.dp_global_batch_generations);
+  write_vector(context.descriptor,
+               input_params.parallel.dp_global_json_object_active);
+  write_vector(context.descriptor,
+               input_params.parallel.dp_global_kv_block_headroom);
   write_vector(context.descriptor, input_params.embedding.embedding_ids);
   write_vector(context.descriptor, input_params.embedding.linear_state_ids);
   write_vector(context.descriptor,

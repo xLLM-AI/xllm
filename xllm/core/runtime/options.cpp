@@ -71,6 +71,12 @@ void Options::validate_shared_python_kv_cache(const ModelArgs& args) const {
 void Options::validate_startup() const {
   CHECK_LT(num_speculative_tokens(), std::numeric_limits<int32_t>::max())
       << "num_speculative_tokens must leave room for the target token";
+  CHECK(SpeculativeConfig::is_valid_draft_prelaunch_mode(
+      speculative_draft_prelaunch_mode()))
+      << "Invalid speculative_draft_prelaunch_mode=\""
+      << speculative_draft_prelaunch_mode()
+      << "\". Supported values are \"off\", \"first_draft\", and "
+         "\"continuous\".";
   CHECK(!enable_kvcache_store() || host_blocks_factor() > 1.0)
       << "KV cache Store requires Host cache blocks.";
 #if defined(USE_NPU)

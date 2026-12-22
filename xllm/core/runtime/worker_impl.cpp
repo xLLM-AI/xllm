@@ -892,7 +892,7 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
   }
 #endif
   c10::StreamGuard stream_guard = stream.set_stream_guard();
-  if (enable_schedule_overlap() && !can_prepare_without_compute_stream_wait()) {
+  if (enable_schedule_overlap() && needs_compute_stream_wait_before_prepare()) {
     stream.wait_stream(*compute_stream_);
   }
   CHECK(stream.wait_event(input.runtime.metadata_ready_event))

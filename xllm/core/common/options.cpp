@@ -89,6 +89,12 @@ void Options::validate() const {
   CHECK(indexer_cache_dtype() == "auto" || indexer_cache_dtype() == "int8")
       << "Invalid indexer_cache_dtype=\"" << indexer_cache_dtype()
       << "\". Supported values are exactly \"auto\" and \"int8\".";
+  CHECK(SpeculativeConfig::is_valid_draft_prelaunch_mode(
+      speculative_draft_prelaunch_mode()))
+      << "Invalid speculative_draft_prelaunch_mode=\""
+      << speculative_draft_prelaunch_mode()
+      << "\". Supported values are \"off\", \"first_draft\", and "
+         "\"continuous\".";
   CHECK_GE(dp_size(), 1) << "dp_size must be greater than or equal to 1";
   CHECK_GE(cp_size(), 1) << "cp_size must be greater than or equal to 1";
   CHECK_GE(kv_split_size(), 0)
@@ -267,6 +273,8 @@ std::string Options::to_string() const {
      << ", speculative_suffix_max_cached_requests: "
      << speculative_suffix_max_cached_requests()
      << ", enable_mtp_draft_body_tp1: " << enable_mtp_draft_body_tp1()
+     << ", speculative_draft_prelaunch_mode: "
+     << speculative_draft_prelaunch_mode()
      << ", num_request_handling_threads: " << num_request_handling_threads()
      << ", max_concurrent_requests: " << max_concurrent_requests()
      << ", enable_json_object_output: " << enable_json_object_output()

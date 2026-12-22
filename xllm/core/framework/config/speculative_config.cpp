@@ -56,6 +56,12 @@ DEFINE_bool(enable_mtp_draft_body_tp1,
             "Whether to run the MTP draft body with tensor-parallel size 1 "
             "while keeping the draft LMHead on the target TP group.");
 
+DEFINE_string(
+    speculative_draft_prelaunch_mode,
+    "first_draft",
+    "Decode draft prelaunch mode for speculative decoding. Supported values: "
+    "\"off\", \"first_draft\" (default), \"continuous\".");
+
 namespace xllm {
 namespace {
 
@@ -67,6 +73,8 @@ constexpr char kSuffixMaxCachedRequests[] =
     "speculative_suffix_max_cached_requests";
 constexpr char kEnableProbabilisticDraft[] = "enable_probabilistic_draft";
 constexpr char kEnableMtpDraftBodyTp1[] = "enable_mtp_draft_body_tp1";
+constexpr char kSpeculativeDraftPrelaunchMode[] =
+    "speculative_draft_prelaunch_mode";
 
 }  // namespace
 
@@ -117,6 +125,11 @@ SpeculativeConfig& SpeculativeConfig::get_instance() {
 void SpeculativeConfig::validate() const {
   CHECK_LT(num_speculative_tokens(), std::numeric_limits<int32_t>::max())
       << "num_speculative_tokens must leave room for the target token";
+  CHECK(is_valid_draft_prelaunch_mode(speculative_draft_prelaunch_mode()))
+      << "Invalid speculative_draft_prelaunch_mode=\""
+      << speculative_draft_prelaunch_mode()
+      << "\". Supported values are \"off\", \"first_draft\", and "
+         "\"continuous\".";
   if (num_speculative_tokens() == 0) {
     return;
   }
@@ -154,6 +167,8 @@ void SpeculativeConfig::append_config_json(
       config_json, default_config, enable_probabilistic_draft);
   APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
       config_json, default_config, enable_mtp_draft_body_tp1);
+  APPEND_CONFIG_JSON_VALUE_IF_NOT_DEFAULT(
+      config_json, default_config, speculative_draft_prelaunch_mode);
 }
 
 namespace config {
@@ -168,7 +183,8 @@ void from_cli(SpeculativeConfig& config) {
       .speculative_suffix_max_cached_requests(
           FLAGS_speculative_suffix_max_cached_requests)
       .enable_probabilistic_draft(FLAGS_enable_probabilistic_draft)
-      .enable_mtp_draft_body_tp1(FLAGS_enable_mtp_draft_body_tp1);
+      .enable_mtp_draft_body_tp1(FLAGS_enable_mtp_draft_body_tp1)
+      .speculative_draft_prelaunch_mode(FLAGS_speculative_draft_prelaunch_mode);
 }
 
 void from_json(SpeculativeConfig& config,
@@ -188,7 +204,10 @@ void from_json(SpeculativeConfig& config,
       .enable_probabilistic_draft(
           read(kEnableProbabilisticDraft, config.enable_probabilistic_draft()))
       .enable_mtp_draft_body_tp1(
-          read(kEnableMtpDraftBodyTp1, config.enable_mtp_draft_body_tp1()));
+          read(kEnableMtpDraftBodyTp1, config.enable_mtp_draft_body_tp1()))
+      .speculative_draft_prelaunch_mode(
+          read(kSpeculativeDraftPrelaunchMode,
+               config.speculative_draft_prelaunch_mode()));
   if (config.num_speculative_tokens() == -1) {
     config.num_speculative_tokens(
         json.value_or<int32_t>(kNumSpeculativeTokens, /*default_value=*/-1));

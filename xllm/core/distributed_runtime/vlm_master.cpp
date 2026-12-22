@@ -191,6 +191,8 @@ VLMMaster::VLMMaster(const Options& options)
         .speculative_algorithm(options_.speculative_algorithm())
         .enable_probabilistic_draft(options_.enable_probabilistic_draft())
         .enable_mtp_draft_body_tp1(options_.enable_mtp_draft_body_tp1())
+        .speculative_draft_prelaunch_mode(
+            options_.speculative_draft_prelaunch_mode())
         .speculative_suffix_cache_max_depth(
             options_.speculative_suffix_cache_max_depth())
         .speculative_suffix_max_cached_requests(

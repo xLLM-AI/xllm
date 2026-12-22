@@ -30,5 +30,12 @@ TEST(SpawnWorkerProtocolTest, RejectsMalformedIntegers) {
   }
 }
 
+TEST(SpawnWorkerProtocolTest,
+     SpeculativeDraftPrelaunchModeIndexMatchesArgumentCount) {
+  EXPECT_EQ(kSpeculativeDraftPrelaunchModeArgumentIndex,
+            kKvCacheDtypeArgumentIndex + 1);
+  EXPECT_EQ(kArgumentCount, kSpeculativeDraftPrelaunchModeArgumentIndex + 1);
+}
+
 }  // namespace
 }  // namespace xllm::spawn_worker_protocol

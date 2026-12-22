@@ -93,51 +93,6 @@ void set_draft_device_tensors(ForwardInput& input, auto& output) {
   }
 }
 
-void set_decode_cache_slots(AttentionDeviceInput& attention,
-                            const torch::Tensor& cache_positions,
-                            int32_t block_size) {
-  const auto& block_tables = attention.block_tables;
-  const auto& shared_block_tables = attention.shared_full_block_table;
-  auto& slots = attention.new_cache_slots;
-  if (!block_tables.defined() || block_tables.size(/*dim=*/1) == 0) {
-    slots =
-        torch::zeros({cache_positions.numel()},
-                     cache_positions.options().dtype(/*dtype=*/torch::kInt));
-    if (shared_block_tables.defined()) {
-      attention.shared_full_slot_mapping = torch::full_like(slots, kPadSlotId);
-    }
-    return;
-  }
-
-  const auto block_indices = torch::floor_divide(cache_positions, block_size);
-  const auto padding = block_indices.lt(/*other=*/0) |
-                       block_indices.ge(block_tables.size(/*dim=*/1));
-  const auto columns = block_indices.masked_fill(padding, /*value=*/0);
-  const auto offsets =
-      cache_positions.remainder(block_size).to(/*dtype=*/torch::kInt);
-  const auto gather_pages = [&](const torch::Tensor& tables) {
-    return tables.slice(/*dim=*/0, /*start=*/0, cache_positions.size(/*dim=*/0))
-        .gather(/*dim=*/1, columns);
-  };
-  const auto pages = gather_pages(block_tables);
-  slots = (pages * block_size + offsets)
-              .masked_fill_(padding | pages.lt(/*other=*/0), /*value=*/0)
-              .to(/*dtype=*/torch::kInt)
-              .flatten();
-  if (shared_block_tables.defined()) {
-    // Logical page zero is writable scratch for ordinary storage. Shared read
-    // tables redirect it to immutable padding, so those writes must be skipped.
-    const auto shared_pages = gather_pages(shared_block_tables);
-    attention.shared_full_slot_mapping =
-        (shared_pages * block_size + offsets)
-            .masked_fill_(
-                padding | pages.le(/*other=*/0) | shared_pages.lt(/*other=*/0),
-                kPadSlotId)
-            .to(/*dtype=*/torch::kInt)
-            .flatten();
-  }
-}
-
 }  // namespace
 
 runtime::Options MTPWorkerImpl::draft_options(const runtime::Options& options) {
@@ -848,13 +803,12 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
       extend_mode == DraftExtendMode::VERIFIER_PREFIX;
   const bool retain_device_context = extend_mode != DraftExtendMode::HOST;
   std::optional<ForwardInput> next_first_draft_input;
-  if (extend_mode == DraftExtendMode::DEVICE && !has_json &&
+  if (is_draft_prelaunch_enabled() && extend_mode == DraftExtendMode::DEVICE &&
+      dp_json_allows_draft_prelaunch(input) &&
       device_target_context_ready_for_batch(input)) {
-    const Slice<int32_t> kv_lengths(params.attention.host.kv_seq_lens,
-                                    batch_size);
     const auto max_position =
         draft_impl_->context_.get_model_args().max_position_embeddings();
-    if (std::ranges::max(kv_lengths) <= max_position - num_val_tokens) {
+    if (dp_max_kv_within_position_limit(input, max_position, num_val_tokens)) {
       next_first_draft_input.emplace(prepare_draft_extend_inputs(input, {}));
     }
   }
@@ -1055,57 +1009,6 @@ std::optional<ForwardOutput> MTPWorkerImpl::run_validate(
   return finalize_step_output(std::move(target_output),
                               std::move(val_output),
                               input.json_object_states);
-}
-
-torch::Tensor MTPWorkerImpl::acquire_accepted_tokens_host_buffer(
-    const torch::Tensor& accepted_tokens) {
-  const int64_t required_capacity = accepted_tokens.numel();
-  const torch::ScalarType dtype = accepted_tokens.scalar_type();
-  if (enable_schedule_overlap()) {
-    constexpr size_t kHostPoolCapacity = 4;
-    auto& pool = accepted_tokens_host_pool_;
-    auto available = pool.end();
-    for (auto buffer = pool.begin(); buffer != pool.end(); ++buffer) {
-      if (buffer->storage().use_count() != 1) {
-        continue;
-      }
-      if (buffer->scalar_type() == dtype &&
-          buffer->numel() >= required_capacity) {
-        return buffer->narrow(/*dim=*/0, /*start=*/0, required_capacity)
-            .view(accepted_tokens.sizes());
-      }
-      if (available == pool.end()) {
-        available = buffer;
-      }
-    }
-    auto buffer = torch::empty({required_capacity},
-                               accepted_tokens.options()
-                                   .device(torch::kCPU)
-                                   .pinned_memory(/*pinned_memory=*/true));
-    if (available != pool.end()) {
-      *available = buffer;
-    } else if (pool.size() < kHostPoolCapacity) {
-      pool.emplace_back(buffer);
-    }
-    return buffer.view(accepted_tokens.sizes());
-  }
-  const bool needs_allocation =
-      !accepted_tokens_host_buffer_.defined() ||
-      accepted_tokens_host_buffer_.scalar_type() != dtype ||
-      accepted_tokens_host_buffer_.numel() < required_capacity;
-  if (needs_allocation) {
-    const int64_t configured_capacity =
-        static_cast<int64_t>(options_.max_seqs_per_batch()) *
-        (static_cast<int64_t>(options_.num_speculative_tokens()) + 1);
-    const int64_t capacity = std::max(required_capacity, configured_capacity);
-    accepted_tokens_host_buffer_ = torch::empty(
-        {capacity},
-        accepted_tokens.options().device(torch::kCPU).pinned_memory(true));
-  }
-
-  return accepted_tokens_host_buffer_
-      .narrow(/*dim=*/0, /*start=*/0, required_capacity)
-      .view(accepted_tokens.sizes());
 }
 
 MTPWorkerImpl::DraftExtendMode MTPWorkerImpl::draft_extend_mode(

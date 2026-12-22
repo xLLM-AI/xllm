@@ -29,6 +29,7 @@ limitations under the License.
 
 namespace xllm {
 
+class AttentionDeviceInput;
 class LLMWorkerImpl;
 class ForwardInput;
 
@@ -111,6 +112,27 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   void maybe_broadcast_spec_tokens(torch::Tensor& tokens,
                                    SamplingMode sampling_mode) const;
 
+  torch::Tensor acquire_accepted_tokens_host_buffer(
+      const torch::Tensor& accepted_tokens);
+
+  static void set_decode_cache_slots(AttentionDeviceInput& attention,
+                                     const torch::Tensor& cache_positions,
+                                     int32_t block_size);
+
+  bool is_draft_prelaunch_enabled() const;
+  bool is_continuous_draft_prelaunch_enabled() const;
+  static bool has_active_dp_tokens(const ForwardInput& input);
+  static bool all_dp_ranks_pure_decode(const ForwardInput& input);
+  static bool dp_json_allows_draft_prelaunch(const ForwardInput& input);
+  static bool dp_max_kv_within_position_limit(const ForwardInput& input,
+                                              int32_t max_position,
+                                              int32_t margin);
+  static bool dp_batch_generations_match(
+      const std::vector<uint64_t>& expected_generations,
+      const ForwardInput& input);
+  static bool dp_kv_block_headroom_sufficient(const ForwardInput& input,
+                                              int32_t required_tokens);
+
   std::unique_ptr<LLMWorkerImpl> draft_impl_;
 
 #if defined(USE_NPU)
@@ -121,6 +143,8 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   std::unique_ptr<EmbeddingCache> embedding_cache_;
 
   DraftVocabMapping draft_vocab_;
+  std::vector<torch::Tensor> accepted_tokens_host_pool_;
+  torch::Tensor accepted_tokens_host_buffer_;
 
  private:
   void allocate_draft_kv_cache(const KVCacheAllocation& allocation,
