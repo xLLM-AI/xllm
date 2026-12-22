@@ -19,6 +19,7 @@ limitations under the License.
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -59,6 +60,11 @@ class KVCacheState {
   Slice<Block> blocks(const CachePartitionId& id) const;
   size_t num_blocks(const CachePartitionId& id) const;
   void add_blocks(const CachePartitionId& id, const std::vector<Block>& blocks);
+  // Preserve logical table positions for both replay gaps and reused blocks.
+  void append_window_blocks(const CachePartitionId& id,
+                            size_t skipped_blocks,
+                            std::span<const size_t> recycled_positions,
+                            std::vector<Block>&& live_blocks);
   void mount_composite_shared(const CachePartitionId& id,
                               std::vector<Block>&& blocks);
   void replace_composite_blocks(const CachePartitionId& id,

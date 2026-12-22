@@ -65,7 +65,6 @@ std::optional<std::vector<Block>> reserve_and_commit_leaf(BlockManager& leaf,
     return std::nullopt;
   }
   leaf.commit_for_sequence(&sequence, state, *reservation);
-  leaf.release_out_of_window(&sequence, state);
   return std::move(*reservation).take_blocks();
 }
 
@@ -96,6 +95,17 @@ BlockManager::Options MakeCompositeOptions(uint32_t base_num_blocks,
   return opts;
 }
 
+BlockManager::Options window_only_options(uint32_t num_blocks) {
+  BlockManager::Options options;
+  options.block_size(4)
+      .swa_num_blocks(num_blocks)
+      .swa_blocks_per_seq(2)
+      .enable_prefix_cache(false)
+      .grouped_partitions(test::grouped_cache_partitions(
+          /*block_size=*/4, /*window_size=*/8, /*histories=*/{}));
+  return options;
+}
+
 void set_swa_capacity_for_token_budget(BlockManager::Options* options,
                                        uint32_t max_tokens_per_batch) {
   const uint32_t block_size = options->block_size();
@@ -115,6 +125,25 @@ constexpr uint32_t kCompressRatio128 = 128;
 constexpr uint32_t kBlockSizeRatio4 = kBaseBlockSize * kCompressRatio4;
 // Sub-manager 2 (ratio 128): block_size = 128*128 = 16384.
 constexpr uint32_t kBlockSizeRatio128 = kBaseBlockSize * kCompressRatio128;
+
+BlockManager::Options bounded_replay_options(uint32_t window_size) {
+  auto opts = MakeCompositeOptions(/*base_num_blocks=*/128,
+                                   kBaseBlockSize,
+                                   window_size,
+                                   /*max_seqs_per_batch=*/4);
+  opts.grouped_partitions(test::grouped_cache_partitions(
+      kBaseBlockSize, window_size, {{1, true}, {2, true}}));
+  opts.enable_prefix_cache(true).num_speculative_tokens(5);
+  ModelArgs args;
+  args.model_type("deepseek_v41")
+      .n_layers(2)
+      .compress_ratios({1, 2})
+      .kv_source_layer_ids({0, 1})
+      .enable_swa_bounded_replay(true);
+  opts.cache_tables(
+      CacheTableLayout(args).bind(opts.model_id(), opts.grouped_partitions()));
+  return opts;
+}
 
 inline size_t CeilBlocks(size_t num_tokens, size_t block_size) {
   return (num_tokens + block_size - 1) / block_size;
@@ -1001,81 +1030,66 @@ TEST(CompositeBlockManagerTest,
 }
 
 TEST(CompositeBlockManagerTest, SlidingWindowPreservesSpeculativeHistory) {
-  BlockManager::Options options;
-  options.num_blocks(8)
-      .block_size(4)
-      .block_type(BlockType::SWA)
-      .sliding_window_size(8)
-      .swa_blocks_per_seq(2)
-      .num_speculative_tokens(2)
-      .enable_prefix_cache(false);
-  SlidingWindowBlockManager leaf(options);
+  auto options = window_only_options(/*num_blocks=*/8);
+  options.num_speculative_tokens(2);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
+  BlockManager& leaf = *manager.leaf_of(BlockType::SWA);
   Sequence sequence =
       MakeTestSequence(/*index=*/0, std::vector<int32_t>(17, 7));
-  auto allocated = reserve_and_commit_leaf(
-      leaf, sequence, sequence.kv_state(), /*num_tokens=*/16);
-  ASSERT_TRUE(allocated.has_value());
-  ASSERT_EQ(allocated->size(), 4u);
-  sequence.add_blocks(BlockType::SWA, *allocated);
-  allocated->clear();
+  ASSERT_TRUE(manager.allocate_sequence(&sequence, /*num_tokens=*/16));
+  ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::SWA), 4u);
   sequence.kv_state().set_kv_cache_tokens_num(/*num=*/12);
-  leaf.release_out_of_window(&sequence, sequence.kv_state());
+  manager.release_out_of_window_for_sequence(&sequence);
   EXPECT_EQ(leaf.num_used_blocks(), 4u);
   EXPECT_TRUE(sequence.kv_state().blocks(BlockType::SWA)[0].is_valid());
 
+  // Progress can expire the first block without increasing logical capacity.
   sequence.kv_state().set_kv_cache_tokens_num(/*num=*/13);
-  leaf.release_out_of_window(&sequence, sequence.kv_state());
+  ASSERT_TRUE(manager.allocate_sequence(&sequence, /*num_tokens=*/16));
   const Slice<Block> blocks = sequence.kv_state().blocks(BlockType::SWA);
   ASSERT_EQ(blocks.size(), 4u);
   EXPECT_FALSE(blocks[0].is_valid());
   EXPECT_TRUE(blocks[1].is_valid());
   EXPECT_EQ(leaf.num_used_blocks(), 3u);
   EXPECT_EQ(sequence.kv_cache_tokens_num(), 13u);
-  sequence.reset();
+  manager.deallocate_for_sequence(&sequence);
 }
 
 TEST(CompositeBlockManagerTest, SlidingWindowShortagePreservesSharedHistory) {
-  BlockManager::Options options;
-  options.num_blocks(4)
-      .block_size(4)
-      .block_type(BlockType::SWA)
-      .sliding_window_size(8)
-      .swa_blocks_per_seq(2)
-      .enable_prefix_cache(false);
-  SlidingWindowBlockManager leaf(options);
+  auto options = window_only_options(/*num_blocks=*/4);
+  options.enable_disagg_pd(true);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
+  BlockManager& leaf = *manager.leaf_of(BlockType::SWA);
   Sequence sequence =
       MakeTestSequence(/*index=*/0, std::vector<int32_t>(17, 7));
   Sequence sharing = MakeTestSequence(/*index=*/1, std::vector<int32_t>(17, 7));
-  auto initial = reserve_and_commit_leaf(
-      leaf, sequence, sequence.kv_state(), /*num_tokens=*/12);
-  ASSERT_TRUE(initial.has_value());
-  ASSERT_EQ(initial->size(), 3u);
-  sequence.add_blocks(BlockType::SWA, *initial);
-  initial->clear();
-  sharing.add_blocks(BlockType::SWA,
-                     {sequence.kv_state().blocks(BlockType::SWA)[0]});
+  ASSERT_TRUE(manager.allocate_sequence(&sequence, /*num_tokens=*/12));
+  const KVCacheState& state = sequence.kv_state();
+  ASSERT_EQ(state.num_blocks(BlockType::SWA), 3u);
+  const int32_t shared_id = state.blocks(BlockType::SWA)[0].id();
+  sharing.add_blocks(BlockType::SWA, {state.blocks(BlockType::SWA)[0]});
   sequence.kv_state().set_kv_cache_tokens_num(/*num=*/12);
 
-  EXPECT_FALSE(reserve_and_commit_leaf(
-                   leaf, sequence, sequence.kv_state(), /*num_tokens=*/16)
-                   .has_value());
-  EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::SWA), 3u);
-  EXPECT_TRUE(sequence.kv_state().blocks(BlockType::SWA)[0].is_valid());
+  EXPECT_FALSE(manager.allocate_sequence(&sequence, /*num_tokens=*/16));
+  ASSERT_EQ(state.num_blocks(BlockType::SWA), 3u);
+  ASSERT_TRUE(state.blocks(BlockType::SWA)[0].is_valid());
+  EXPECT_EQ(state.blocks(BlockType::SWA)[0].id(), shared_id);
+  EXPECT_EQ(state.blocks(BlockType::SWA)[0].ref_count(), 2u);
   EXPECT_EQ(leaf.num_free_blocks(), 0u);
   EXPECT_EQ(sequence.kv_cache_tokens_num(), 12u);
 
   sharing.reset();
-  auto appended = reserve_and_commit_leaf(
-      leaf, sequence, sequence.kv_state(), /*num_tokens=*/16);
-  ASSERT_TRUE(appended.has_value());
-  ASSERT_EQ(appended->size(), 1u);
-  EXPECT_FALSE(sequence.kv_state().blocks(BlockType::SWA)[0].is_valid());
-  sequence.add_blocks(BlockType::SWA, *appended);
-  appended->clear();
-  EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::SWA), 4u);
-  EXPECT_TRUE(sequence.kv_state().blocks(BlockType::SWA)[3].is_valid());
+  ASSERT_TRUE(manager.allocate_sequence(&sequence, /*num_tokens=*/16));
+  const Slice<Block> blocks = state.blocks(BlockType::SWA);
+  ASSERT_EQ(blocks.size(), 4u);
+  EXPECT_FALSE(blocks[0].is_valid());
+  ASSERT_TRUE(blocks[3].is_valid());
+  EXPECT_EQ(blocks[3].id(), shared_id);
+  EXPECT_EQ(blocks[3].manager(), &leaf);
+  EXPECT_EQ(blocks[3].ref_count(), 1u);
   EXPECT_EQ(leaf.num_used_blocks(), 3u);
-  sequence.reset();
+  manager.deallocate_for_sequence(&sequence);
+  EXPECT_EQ(leaf.num_free_blocks(), 3u);
 }
 
 TEST(CompositeBlockManagerTest, LaterShortagePreservesRecyclableWindowSlots) {
@@ -1129,6 +1143,8 @@ TEST(CompositeBlockManagerTest, LaterShortagePreservesRecyclableWindowSlots) {
     ASSERT_EQ(unchanged.size(), 3u);
     EXPECT_TRUE(unchanged[0].is_valid());
     EXPECT_EQ(unchanged[0].id(), recycled_id);
+    EXPECT_EQ(unchanged[0].ref_count(), 1u);
+    EXPECT_EQ(swa->num_free_blocks(), 0u);
     EXPECT_EQ(swa->num_used_blocks(), 3u);
     EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 12u);
 
@@ -1146,40 +1162,36 @@ TEST(CompositeBlockManagerTest, LaterShortagePreservesRecyclableWindowSlots) {
 }
 
 TEST(CompositeBlockManagerTest, SlidingWindowRestoreAllocatesSparseHistory) {
-  BlockManager::Options options;
-  options.num_blocks(5)
-      .block_size(4)
-      .block_type(BlockType::SWA)
-      .sliding_window_size(8)
-      .swa_blocks_per_seq(2)
-      .enable_prefix_cache(false);
-  SlidingWindowBlockManager leaf(options);
+  const auto options = window_only_options(/*num_blocks=*/5);
+  CompositeBlockManager manager(build_composite_partitions(options),
+                                options,
+                                CompositeBlockManager::CacheTier::HOST);
   Sequence sequence =
       MakeTestSequence(/*index=*/0, std::vector<int32_t>(21, 7));
   sequence.kv_state().set_kv_cache_tokens_num(/*num=*/14);
   KVCacheState& host = sequence.host_kv_state();
-  host.bind_partition(
-      leaf.partition_id(), CacheRetention::WINDOW, BlockType::SWA);
-  auto restored =
-      reserve_and_commit_leaf(leaf, sequence, host, /*num_tokens=*/18);
-  ASSERT_TRUE(restored.has_value());
-  ASSERT_EQ(restored->size(), 5u);
-  EXPECT_FALSE((*restored)[0].is_valid());
-  for (size_t i = 1; i < restored->size(); ++i) {
-    EXPECT_TRUE((*restored)[i].is_valid());
-  }
-  EXPECT_EQ(leaf.num_used_blocks(), 4u);
+  const auto plan = manager.cache_growth_requirements(
+      sequence, /*num_tokens=*/18, /*dp_rank=*/0);
+  ASSERT_EQ(plan.partitions.size(), 1u);
+  EXPECT_EQ(plan.partitions.front().growth.additional_blocks, 4u);
   EXPECT_EQ(host.num_blocks(BlockType::SWA), 0u);
-  host.add_blocks(leaf.partition_id(), *restored);
-  restored->clear();
-  auto unchanged =
-      reserve_and_commit_leaf(leaf, sequence, host, /*num_tokens=*/20);
-  ASSERT_TRUE(unchanged.has_value());
-  EXPECT_TRUE(unchanged->empty());
-  EXPECT_EQ(host.num_blocks(BlockType::SWA), 5u);
+
+  ASSERT_TRUE(manager.allocate_sequence(&sequence, /*num_tokens=*/18));
+  const Slice<Block> restored = host.blocks(BlockType::SWA);
+  ASSERT_EQ(restored.size(), 5u);
+  EXPECT_FALSE(restored[0].is_valid());
+  for (size_t i = 1; i < restored.size(); ++i) {
+    EXPECT_TRUE(restored[i].is_valid());
+  }
+  EXPECT_EQ(manager.leaf_of(BlockType::SWA)->num_used_blocks(), 4u);
+  const int32_t tail_id = restored.back().id();
+  ASSERT_TRUE(manager.allocate_sequence(&sequence, /*num_tokens=*/20));
+  ASSERT_EQ(host.num_blocks(BlockType::SWA), 5u);
+  EXPECT_EQ(host.blocks(BlockType::SWA).back().id(), tail_id);
   EXPECT_EQ(host.kv_cache_tokens_num(), 0u);
+  EXPECT_EQ(sequence.kv_cache_tokens_num(), 14u);
+  EXPECT_FALSE(sequence.kv_state().has_any_blocks());
   host.reset();
-  sequence.reset();
 }
 
 // The post-grow hook advances KVCacheState::num_cached_blocks incrementally.
@@ -1477,25 +1489,8 @@ TEST(CompositeBlockManagerTest, WindowOnlyDraftKeepsRequestLocalPages) {
   EXPECT_NE(first_window[2].id(), second_window[2].id());
 }
 
-// DSV4 D-side (instance_is_decode=true) should skip the SWA leaf's prefix
-// cache entirely: no shared blocks on SWA even when the same prompt was
-// previously seeded. C4 / C128 continue to hit because the role predicate
-// only masks SWA / LINEAR / EMBEDDING on the DECODE side. This is the mirror of
-// Dsv4PrefixCacheHitOnRepeatedPrefix under the DECODE role.
 TEST(CompositeBlockManagerTest, RestoredPrefixKeepsDecoderWindowRequestLocal) {
-  auto opts = MakeCompositeOptions(128, kBaseBlockSize, 128, 4);
-  opts.grouped_partitions(test::grouped_cache_partitions(
-                              kBaseBlockSize, 128, {{1, true}, {2, true}}))
-      .enable_prefix_cache(true)
-      .num_speculative_tokens(5);
-  ModelArgs args;
-  args.model_type("deepseek_v41")
-      .n_layers(2)
-      .compress_ratios({1, 2})
-      .kv_source_layer_ids({0, 1})
-      .enable_swa_bounded_replay(true);
-  opts.cache_tables(
-      CacheTableLayout(args).bind(opts.model_id(), opts.grouped_partitions()));
+  const auto opts = bounded_replay_options(/*window_size=*/128);
   CompositeBlockManager manager(build_composite_partitions(opts), opts);
 
   std::vector<int32_t> prompt(769, 7);
@@ -1509,6 +1504,15 @@ TEST(CompositeBlockManagerTest, RestoredPrefixKeepsDecoderWindowRequestLocal) {
   manager.allocate_shared_for_sequence(&b);
   ASSERT_EQ(b.kv_cache_tokens_num(), 512u);
   ASSERT_FALSE(b.kv_state().swa_replay_start().has_value());
+
+  // At the exact restore boundary the decoder needs only logical placeholders.
+  ASSERT_TRUE(manager.allocate_sequence(&b, /*num_tokens=*/512));
+  const auto restored = b.kv_state().secondary_window_blocks();
+  ASSERT_EQ(restored.size(), 4u);
+  for (const Block& block : restored) {
+    EXPECT_FALSE(block.is_valid());
+  }
+
   ASSERT_TRUE(manager.allocate_sequence(&b, 640));
   const auto a_encoder = a.kv_state().blocks(BlockType::SWA);
   const auto b_encoder = b.kv_state().blocks(BlockType::SWA);
@@ -1546,6 +1550,11 @@ TEST(CompositeBlockManagerTest, RestoredPrefixKeepsDecoderWindowRequestLocal) {
   EXPECT_EQ(b.kv_state().blocks(decoder_pool->partition_id())[4].id(), b_page);
 }
 
+// DSV4 D-side (instance_is_decode=true) should skip the SWA leaf's prefix
+// cache entirely: no shared blocks on SWA even when the same prompt was
+// previously seeded. C4 / C128 continue to hit because the role predicate
+// only masks SWA / LINEAR / EMBEDDING on the DECODE side. This is the mirror of
+// Dsv4PrefixCacheHitOnRepeatedPrefix under the DECODE role.
 TEST(CompositeBlockManagerTest, DecodeRoleSkipsSwaPrefixCache) {
   const uint32_t base_num_blocks = 4096;
   const uint32_t window_size = 4 * kBaseBlockSize;
@@ -4906,6 +4915,47 @@ TEST(CompositeBlockManagerTest,
   EXPECT_EQ(requirements_for(after, id).current.resident_blocks, 2u);
   EXPECT_EQ(requirements_for(after, id).growth.additional_blocks, 1u);
   manager.deallocate_for_sequence(&sequence, /*cache_prefix=*/false);
+}
+
+TEST(CompositeBlockManagerTest, BoundedReplayKeepsThePartialWindowBlock) {
+  const auto options = bounded_replay_options(/*window_size=*/130);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
+  const std::vector<int32_t> prompt(769, 7);
+  Sequence producer = MakeTestSequence(/*index=*/0, prompt);
+  Sequence consumer = MakeTestSequence(/*index=*/1, prompt);
+
+  // An unfinished prefill publishes C1/C2 without its encoder window.
+  ASSERT_TRUE(manager.allocate_sequence(&producer, /*num_tokens=*/512));
+  producer.kv_state().set_kv_cache_tokens_num(/*num=*/512);
+  manager.publish_prefix(&producer);
+  manager.allocate_shared_for_sequence(&consumer);
+  const KVCacheState& state = consumer.kv_state();
+  ASSERT_EQ(state.shared_tokens_num(), 512u);
+  ASSERT_EQ(state.swa_replay_start(), std::optional<size_t>(382));
+  ASSERT_EQ(state.kv_cache_tokens_num(), 382u);
+
+  const auto& encoder = manager.leaf_of(BlockType::SWA)->partition_id();
+  const auto* decoder_slot = options.cache_tables()->decoder_window();
+  ASSERT_NE(decoder_slot, nullptr);
+  const auto& decoder = decoder_slot->partition_id;
+  const auto growth = manager.cache_growth_requirements(
+      consumer, /*num_tokens=*/640, /*dp_rank=*/0);
+  EXPECT_EQ(requirements_for(growth, encoder).growth.additional_blocks, 3u);
+  EXPECT_EQ(requirements_for(growth, decoder).growth.additional_blocks, 3u);
+
+  ASSERT_TRUE(manager.allocate_sequence(&consumer, /*num_tokens=*/640));
+  for (const auto& blocks : {state.blocks(encoder), state.blocks(decoder)}) {
+    ASSERT_EQ(blocks.size(), 5u);
+    EXPECT_FALSE(blocks[0].is_valid());
+    EXPECT_FALSE(blocks[1].is_valid());
+    EXPECT_TRUE(blocks[2].is_valid());
+    EXPECT_TRUE(blocks[3].is_valid());
+    EXPECT_TRUE(blocks[4].is_valid());
+  }
+  EXPECT_EQ(state.kv_cache_tokens_num(), 382u);
+  EXPECT_EQ(state.shared_tokens_num(), 512u);
+  manager.deallocate_for_sequence(&consumer);
+  manager.deallocate_for_sequence(&producer);
 }
 
 TEST(CompositeBlockManagerTest,

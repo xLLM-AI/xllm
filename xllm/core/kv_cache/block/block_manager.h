@@ -206,8 +206,15 @@ class BlockManager {
 
   virtual CacheBlockCapacity capacity_snapshot() const;
 
-  // Only sliding windows and live recurrent slots still plan from sequence
-  // state. Other partitions receive the block count through allocate().
+  // The expired prefix keeps its logical positions, including holes. A
+  // reservation may borrow blocks but never invalidates their source slots.
+  virtual std::optional<CacheGrowthReservation> reserve_window_blocks(
+      size_t /*count*/,
+      const Slice<Block>& /*expired*/) {
+    return std::nullopt;
+  }
+
+  // Device recurrent slots still plan from sequence state.
   virtual CacheBlockGrowthRequirements cache_growth_requirements(
       const Sequence& /*sequence*/,
       const KVCacheState& /*kv_state*/,
@@ -237,10 +244,6 @@ class BlockManager {
   // `max_hit_tokens` is the common gate-derived logical boundary.
   virtual void trim_prefetch_blocks(Sequence& /*seq*/,
                                     size_t /*max_hit_tokens*/) {}
-
-  // Release expired window blocks after prefix publication.
-  virtual void release_out_of_window(Sequence* /*seq*/,
-                                     KVCacheState& /*kv_state*/) {}
 
   // Post-construction init hook: only the virtual memory leaf needs it (KV
   // tensors must be created on the worker before VMM physical pages can be

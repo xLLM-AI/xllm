@@ -102,6 +102,17 @@ void ConcurrentBlockManagerImpl::cache(
 }
 
 std::optional<CacheGrowthReservation>
+ConcurrentBlockManagerImpl::reserve_window_blocks(size_t count,
+                                                  const Slice<Block>& expired) {
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
+  auto reservation = inner_->reserve_window_blocks(count, expired);
+  if (reservation) {
+    reservation->set_block_manager(this);
+  }
+  return reservation;
+}
+
+std::optional<CacheGrowthReservation>
 ConcurrentBlockManagerImpl::reserve_for_sequence(Sequence* seq,
                                                  const KVCacheState& kv_state,
                                                  size_t num_tokens) {
@@ -148,12 +159,6 @@ void ConcurrentBlockManagerImpl::trim_prefetch_blocks(Sequence& seq,
       block.set_manager(this);
     }
   }
-}
-
-void ConcurrentBlockManagerImpl::release_out_of_window(Sequence* seq,
-                                                       KVCacheState& kv_state) {
-  std::lock_guard<std::recursive_mutex> lock(mutex_);
-  inner_->release_out_of_window(seq, kv_state);
 }
 
 size_t ConcurrentBlockManagerImpl::evict_prefix_cache(size_t num_blocks) {

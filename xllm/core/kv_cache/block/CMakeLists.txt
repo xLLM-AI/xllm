@@ -61,11 +61,9 @@ cc_library(
   DEPS
     :kv_cache_block_types
     :shared_slab_allocator
-    :history_growth_plan
     :cache_allocation_snapshots
     :recurrent_state_growth_plan
     :cache_restore
-    :sliding_window_retention
     :static_kv_layout
     $<$<BOOL:${USE_NPU}>:torch_npu>
     $<$<BOOL:${USE_NPU}>:graph>
@@ -92,6 +90,7 @@ cc_library(
     :block
     :kv_cache_block
     :history_growth_plan
+    :sliding_window_retention
     :cache_allocation_snapshots
     :cache_restore
     :cache_table_layout

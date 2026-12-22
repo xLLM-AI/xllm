@@ -67,8 +67,9 @@ class ConcurrentBlockManagerImpl : public BlockManager {
       size_t num_tokens) const override;
   CacheBlockCapacity capacity_snapshot() const override;
 
-  // Sequence-level growth forwards under the lock (touches the inner leaf's
-  // free list / pool).
+  std::optional<CacheGrowthReservation> reserve_window_blocks(
+      size_t count,
+      const Slice<Block>& expired) override;
   std::optional<CacheGrowthReservation> reserve_for_sequence(
       Sequence* seq,
       const KVCacheState& kv_state,
@@ -78,7 +79,6 @@ class ConcurrentBlockManagerImpl : public BlockManager {
                            const CacheGrowthReservation& reserved) override;
   bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
   void trim_prefetch_blocks(Sequence& seq, size_t max_hit_tokens) override;
-  void release_out_of_window(Sequence* seq, KVCacheState& kv_state) override;
 
   size_t num_blocks_in_prefix_cache() const override;
   size_t evict_prefix_cache(size_t num_blocks) override;
