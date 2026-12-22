@@ -436,6 +436,39 @@ TEST_F(DeepSeek32DetectorTest, BasicStreamingParsing) {
   EXPECT_TRUE(found_arguments) << "Should find arguments in streaming results";
 }
 
+TEST_F(DeepSeek32DetectorTest, StreamsPlainAndEscapedStringFragments) {
+  const std::vector<std::string> chunks = {
+      "Looking up ",
+      "the forecast.<｜DSML｜function_calls>",
+      R"(<｜DSML｜invoke name="get_weather">)",
+      R"(<｜DSML｜parameter name="city" string="true">)",
+      "a long unescaped string fragment",
+      "\"\\\n\t",
+      std::string(1, '\0'),
+      "上海",
+      " final fragment</｜DSML｜parameter>",
+      "</｜DSML｜invoke></｜DSML｜function_calls>"};
+  std::string text;
+  std::string arguments;
+  int32_t name_count = 0;
+  for (const auto& chunk : chunks) {
+    const auto result = detector_->parse_streaming_increment(chunk, tools_);
+    text += result.normal_text;
+    for (const auto& call : result.calls) {
+      if (call.name) {
+        EXPECT_EQ(*call.name, "get_weather");
+        ++name_count;
+      }
+      arguments += call.parameters;
+    }
+  }
+  EXPECT_EQ(text, "Looking up the forecast.");
+  EXPECT_EQ(name_count, 1);
+  EXPECT_EQ(
+      arguments,
+      R"({"city":"a long unescaped string fragment\"\\\n\t\u0000上海 final fragment"})");
+}
+
 // Test incremental argument streaming
 TEST_F(DeepSeek32DetectorTest, IncrementalArgumentStreaming) {
   std::vector<std::string> chunks = {
