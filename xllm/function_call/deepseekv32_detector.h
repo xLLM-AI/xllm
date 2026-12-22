@@ -51,7 +51,14 @@ class DeepSeekV32Detector : public BaseFormatDetector {
     std::vector<ToolCallItem> consume(std::string_view& input, bool flush);
 
    private:
-    enum class State : int8_t { INVOKE, PARAMETER, STRING, JSON, OBJECT };
+    enum class State : int8_t {
+      INVOKE,
+      PARAMETER,
+      STRING,
+      JSON,
+      UNTYPED,
+      OBJECT
+    };
     State state_ = State::INVOKE;
     int32_t index_ = 0;
     bool has_parameters_ = false;

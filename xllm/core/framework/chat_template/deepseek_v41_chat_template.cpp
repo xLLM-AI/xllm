@@ -15,9 +15,13 @@ limitations under the License.
 
 #include "core/framework/chat_template/deepseek_v41_chat_template.h"
 
+#include <utility>
 #include <variant>
 
 namespace xllm {
+
+DeepseekV41ChatTemplate::DeepseekV41ChatTemplate(std::string bos_token)
+    : DeepseekV4ChatTemplate(std::move(bos_token), Version::V41) {}
 
 std::optional<DeepseekV41ChatTemplate::MediaContent>
 DeepseekV41ChatTemplate::project_media(const Message& message,

@@ -15,8 +15,6 @@ limitations under the License.
 
 #include "core/framework/chat_template/glm53_chat_template.h"
 
-#include <charconv>
-#include <cmath>
 #include <span>
 #include <string_view>
 #include <unordered_map>
@@ -58,46 +56,6 @@ bool option_enabled(const Json& kwargs, const char* name, bool fallback) {
   return !it->empty();
 }
 
-// Match the checkpoint's tojson(ensure_ascii=False) separators and key order.
-void append_json(const Json& value, std::string& out) {
-  if (value.is_number_float()) {
-    // Python switches to scientific notation outside this range and keeps
-    // the decimal point for integral floats in fixed notation.
-    const double number = value.get<double>();
-    const double magnitude = std::abs(number);
-    const bool fixed =
-        magnitude == 0 || (magnitude >= 1e-4 && magnitude < 1e16);
-    char buffer[32];
-    const auto result = std::to_chars(
-        buffer,
-        buffer + sizeof(buffer),
-        number,
-        fixed ? std::chars_format::fixed : std::chars_format::scientific);
-    out.append(buffer, result.ptr);
-    if (fixed && std::trunc(number) == number) {
-      out += ".0";
-    }
-    return;
-  }
-  if (!value.is_structured()) {
-    out += value.dump();
-    return;
-  }
-  const bool object = value.is_object();
-  out += object ? '{' : '[';
-  for (auto it = value.begin(); it != value.end(); ++it) {
-    if (it != value.begin()) {
-      out += ", ";
-    }
-    if (object) {
-      out += Json(it.key()).dump();
-      out += ": ";
-    }
-    append_json(*it, out);
-  }
-  out += object ? '}' : ']';
-}
-
 void append_tools(const std::vector<JsonTool>& tools, std::string& out) {
   out += kToolsPrefix;
   for (const auto& tool : tools) {
@@ -110,7 +68,7 @@ void append_tools(const std::vector<JsonTool>& tools, std::string& out) {
     out += ", \"description\": ";
     out += Json(function.description).dump();
     out += ", \"parameters\": ";
-    append_json(function.parameters, out);
+    append_template_json(function.parameters, out);
     out += "}\n";
   }
   out += kToolsSuffix;
@@ -133,7 +91,7 @@ bool append_call(const Message::ToolCall& call, std::string& out) {
     if (value.is_string()) {
       out += value.get_ref<const std::string&>();
     } else {
-      append_json(value, out);
+      append_template_json(value, out);
     }
     out += "</arg_value>";
   }

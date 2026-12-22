@@ -26,7 +26,7 @@ inline constexpr std::string_view kDeepseekImagePlaceholder =
 
 class DeepseekV41ChatTemplate final : public DeepseekV4ChatTemplate {
  public:
-  using DeepseekV4ChatTemplate::DeepseekV4ChatTemplate;
+  explicit DeepseekV41ChatTemplate(std::string bos_token = {});
 
  private:
   std::optional<MediaContent> project_media(const Message& message,

@@ -35,6 +35,9 @@ class DeepseekV4ChatTemplate : public ChatTemplate {
       const nlohmann::ordered_json& chat_template_kwargs) const override;
 
  protected:
+  enum class Version : uint8_t { V4, V41 };
+  DeepseekV4ChatTemplate(std::string bos_token, Version version);
+
   struct MediaContent {
     std::string text;
     std::vector<size_t> image_indices;
@@ -49,6 +52,7 @@ class DeepseekV4ChatTemplate : public ChatTemplate {
       size_t& prompt_capacity) const;
 
   std::string bos_token_;
+  Version version_;
 };
 
 }  // namespace xllm

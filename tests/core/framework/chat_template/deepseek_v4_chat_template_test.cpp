@@ -20,6 +20,8 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "core/framework/chat_template/deepseek_v41_chat_template.h"
+
 namespace xllm {
 namespace {
 
@@ -242,6 +244,121 @@ TEST(DeepseekV4ChatTemplate, UsesToolCallsBlockName) {
   EXPECT_NE(prompt->find("</｜DSML｜tool_calls>"), std::string::npos);
   EXPECT_EQ(prompt->find("<｜DSML｜function_calls>"), std::string::npos);
   EXPECT_NE(prompt->find("Need weather data.</think>"), std::string::npos);
+}
+
+TEST(DeepseekV41ChatTemplate, RendersSpacedToolInstructionsAndHistory) {
+  const DeepseekV41ChatTemplate encoder;
+  JsonTool tool("function",
+                JsonFunction("search", "Find a,b: c", {{"type", "object"}}));
+  tool.function.defer_loading = false;
+  JsonTool deferred("function", JsonFunction("hidden", "", {}));
+  deferred.function.defer_loading = true;
+  const ChatMessages messages = {
+      {"user", "Search"},
+      make_assistant_tool_call(
+          "",
+          "id",
+          "search",
+          R"({"query":"杭州","flags":{"items":[true,null,1e15]}})"),
+      {"tool", "Found"}};
+  const auto prompt =
+      encoder.apply(messages, {tool, deferred}, {{"thinking", false}});
+  ASSERT_TRUE(prompt.has_value());
+  EXPECT_TRUE(
+      prompt->starts_with("<｜begin▁of▁sentence｜><｜System｜>\n\n## Tools\n"));
+  EXPECT_NE(prompt->find("\"<｜DSML｜ calls>\" block"), std::string::npos);
+  EXPECT_NE(prompt->find("<｜DSML｜ invoke name=\"$TOOL_NAME\">\n"
+                         "<｜DSML｜ parameter name=\"$PARAMETER_NAME\""),
+            std::string::npos);
+  EXPECT_NE(
+      prompt->find(
+          R"({"name": "search", "description": "Find a,b: c", "parameters": {"type": "object"}})"),
+      std::string::npos);
+  EXPECT_EQ(prompt->find("hidden"), std::string::npos);
+  EXPECT_EQ(prompt->find("defer_loading"), std::string::npos);
+  EXPECT_TRUE(prompt->ends_with(
+      "<｜User｜>Search<｜Assistant｜></think>\n\n"
+      "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"search\">\n"
+      "<｜DSML｜ parameter name=\"query\" string=\"true\">杭州</｜DSML｜ "
+      "parameter>\n"
+      "<｜DSML｜ parameter name=\"flags\" string=\"false\">"
+      "{\"items\": [true, null, 1000000000000000.0]}</｜DSML｜ parameter>\n"
+      "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>"
+      "<｜User｜><tool_result>Found</tool_result><｜Assistant｜></think>"));
+  EXPECT_FALSE(encoder.apply(messages, {deferred}, {}).has_value());
+}
+
+TEST(DeepseekV41ChatTemplate, PreservesDoubleEncodedAndNonObjectArguments) {
+  const DeepseekV41ChatTemplate encoder;
+  const ChatMessages messages = {
+      {"user", "Write"},
+      make_assistant_tool_call("", "a", "write", R"("{\"text\":\"a,b\"}")"),
+      make_assistant_tool_call("", "b", "write", "[1,2]")};
+  const auto prompt = encoder.apply(messages);
+  ASSERT_TRUE(prompt.has_value());
+  EXPECT_TRUE(prompt->starts_with(
+      "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 "));
+  EXPECT_NE(
+      prompt->find(
+          R"(<｜DSML｜ parameter name="text" string="true">a,b</｜DSML｜ parameter>)"),
+      std::string::npos);
+  EXPECT_NE(
+      prompt->find(
+          R"(<｜DSML｜ parameter name="arguments" string="true">[1,2]</｜DSML｜ parameter>)"),
+      std::string::npos);
+}
+
+TEST(DeepseekV41ChatTemplate, ValidatesNumericEffortAndKeepsSystemTurns) {
+  const DeepseekV41ChatTemplate encoder;
+  const ChatMessages messages = {
+      {"system", "A"}, {"user", "Q"}, {"system", "B"}};
+  const auto prompt = encoder.apply(messages, {}, {{"reasoning_effort", 42}});
+  ASSERT_TRUE(prompt.has_value());
+  EXPECT_EQ(
+      *prompt,
+      "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 42 "
+      "(range 1-100, the higher the value, the more thorough "
+      "the reasoning)\n\nA<｜User｜>Q<｜System｜>B<｜Assistant｜><think>");
+  for (const int32_t invalid : {0, 101}) {
+    EXPECT_FALSE(encoder.apply(messages, {}, {{"reasoning_effort", invalid}})
+                     .has_value());
+  }
+}
+
+TEST(DeepseekV41ChatTemplate, KeepsReasoningUntilTheNextUserTurn) {
+  const DeepseekV41ChatTemplate encoder;
+  ChatMessages messages = {{"user", "Q"},
+                           make_assistant_tool_call("", "a", "search", "{}"),
+                           {"tool", "A"}};
+  messages[1].reasoning_content = "Look it up.";
+  const auto prompt =
+      encoder.apply(messages, {}, {{"add_generation_prompt", false}});
+  ASSERT_TRUE(prompt.has_value());
+  EXPECT_NE(prompt->find("<think>Look it up.</think>\n\n<｜DSML｜ calls>"),
+            std::string::npos);
+  EXPECT_TRUE(prompt->ends_with("<tool_result>A</tool_result>"));
+
+  messages.emplace_back("user", "Next");
+  const auto next = encoder.apply(messages);
+  ASSERT_TRUE(next.has_value());
+  EXPECT_EQ(next->find("Look it up."), std::string::npos);
+  EXPECT_TRUE(next->ends_with(
+      "<tool_result>A</tool_result>\n\nNext<｜Assistant｜><think>"));
+}
+
+TEST(DeepseekV41ChatTemplate, ContinuesOrClosesFinalToolCall) {
+  const DeepseekV41ChatTemplate encoder;
+  const ChatMessages messages = {
+      {"user", "Q"}, make_assistant_tool_call("", "a", "search", "{}")};
+  const auto prompt = encoder.apply(messages);
+  ASSERT_TRUE(prompt.has_value());
+  EXPECT_TRUE(
+      prompt->ends_with("</｜DSML｜ calls><｜end▁of▁sentence｜>"
+                        "<｜Assistant｜><think>"));
+  const auto continued =
+      encoder.apply(messages, {}, {{"continue_final_message", true}});
+  ASSERT_TRUE(continued.has_value());
+  EXPECT_TRUE(continued->ends_with("</｜DSML｜ calls>"));
 }
 
 TEST(DeepseekV4ChatTemplate, ToolResultIsMergedAsUserToolResult) {
