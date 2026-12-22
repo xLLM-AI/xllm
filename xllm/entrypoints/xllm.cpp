@@ -184,6 +184,13 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .rank_tablefile(eplb_config.rank_tablefile())
       .expert_parallel_degree(eplb_config.expert_parallel_degree())
       .enable_chunked_prefill(scheduler_config.enable_chunked_prefill())
+      .enable_mix_batch(scheduler_config.enable_mix_batch())
+      .prefill_scheduling_memory_usage_threshold(
+          scheduler_config.prefill_scheduling_memory_usage_threshold())
+      .chunked_match_frequency(scheduler_config.chunked_match_frequency())
+      .aggressive_coeff(scheduler_config.aggressive_coeff())
+      .enable_starve_prevent(scheduler_config.enable_starve_prevent())
+      .starve_threshold(scheduler_config.starve_threshold())
       .enable_dp_fair_token_budget(
           scheduler_config.enable_dp_fair_token_budget())
       .master_node_addr(distributed_config.master_node_addr())

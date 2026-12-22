@@ -168,6 +168,18 @@ class Options {
 
   PROPERTY(bool, enable_dp_fair_token_budget) = true;
 
+  PROPERTY(bool, enable_mix_batch) = true;
+
+  PROPERTY(double, prefill_scheduling_memory_usage_threshold) = 0.95;
+
+  PROPERTY(int32_t, chunked_match_frequency) = 2;
+
+  PROPERTY(double, aggressive_coeff) = 1.0;
+
+  PROPERTY(bool, enable_starve_prevent) = true;
+
+  PROPERTY(double, starve_threshold) = 1.0;
+
   // Flash Communication 1 (FC1) sequence-parallel optimization.
   PROPERTY(bool, enable_flashcomm1) = false;
 
