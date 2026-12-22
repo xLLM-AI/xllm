@@ -101,7 +101,7 @@ sidebar:
 
 | 模型 / 系列 | Ascend NPU | Cambricon MLU | Hygon DCU | 部署指南 |
 | :--- | :---: | :---: | :---: | :--- |
-| Flux | ✅ | ❌ | ❌ | 指南待补充 |
+| Flux | ✅ | ❌ | ❌ | [部署指南 ↗](/zh/cookbook/diffusion_models/flux/flux/) |
 | Flux2 | ✅ | — | — | [部署指南 ↗](/zh/cookbook/diffusion_models/flux/flux2/) |
 | Qwen-Image-Edit / Qwen-Image-Edit-2511 | ✅ | — | — | [部署指南 ↗](/zh/cookbook/diffusion_models/qwen_image/qwen_image/) |
 | Wan2.1 I2V (Python) | ✅ | — | ❌ | [部署指南 ↗](/zh/cookbook/diffusion_models/wan/wan2_1/) |

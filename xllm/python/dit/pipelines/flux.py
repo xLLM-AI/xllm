@@ -18,7 +18,13 @@ from typing import Any, ClassVar
 
 import numpy as np
 import torch
-from diffusers import AutoencoderKL, FlowMatchEulerDiscreteScheduler, FluxFillPipeline, FluxPipeline
+from diffusers import (
+    AutoencoderKL,
+    FlowMatchEulerDiscreteScheduler,
+    FluxControlPipeline,
+    FluxFillPipeline,
+    FluxPipeline,
+)
 from diffusers.pipelines.flux.pipeline_flux import calculate_shift
 from PIL import Image
 from transformers import CLIPTextConfig, CLIPTextModel, CLIPTokenizer, T5Config, T5EncoderModel, T5TokenizerFast
@@ -241,3 +247,35 @@ class FluxFillInpaintPipeline(FluxT2IPipeline):
             mask, masked, 1, channels, 1, height, width, dtype, self._device, generator
         )
         return latents, ids, torch.cat((packed_image, packed_mask), dim=-1)
+
+
+class FluxControlT2IPipeline(FluxT2IPipeline):
+    pipeline_class = FluxControlPipeline
+    in_channels = 128
+
+    def _prepare_latents(
+        self,
+        pipeline: FluxControlPipeline,
+        batch: Mapping[str, Any],
+        tensors: Mapping[str, torch.Tensor],
+        generator: torch.Generator,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        generation = batch["generation_params"]
+        control = pipeline.prepare_image(
+            image=_image(batch["media_sources"][0][2]),
+            width=generation["width"],
+            height=generation["height"],
+            batch_size=1,
+            num_images_per_prompt=1,
+            device=self._device,
+            dtype=pipeline.vae.dtype,
+        )
+        # Sample the control image before the initial noise to reproduce seeded runs.
+        vae = pipeline.vae
+        encoded = vae.encode(control).latent_dist.sample(generator=generator)
+        encoded = (encoded - vae.config.shift_factor) * vae.config.scaling_factor
+        b, c, h, w = encoded.shape
+        patches = encoded.reshape(b, c, h // 2, 2, w // 2, 2)
+        packed = patches.permute(0, 2, 4, 1, 3, 5).reshape(b, -1, c * 4)
+        latents, ids, _ = super()._prepare_latents(pipeline, batch, tensors, generator)
+        return latents, ids, packed

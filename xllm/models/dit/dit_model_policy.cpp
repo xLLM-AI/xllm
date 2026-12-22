@@ -477,6 +477,14 @@ const char* validate_flux_fill_request(const DiTRequestParams& params) {
   return validate_flux_inputs(params, /*fill=*/true);
 }
 
+const char* validate_flux_control_request(const DiTRequestParams& params) {
+  const auto& media = params.input_params.media_sources;
+  if (media.size() != 1 || media.at(0).modality != "image") {
+    return "Python FLUX.1 Control requires one control image";
+  }
+  return validate_flux_inputs(params, /*fill=*/false);
+}
+
 // Keyed the way resolve_dit_model_type reports a model: by the checkpoint
 // _class_name when the C++ registry knows it, by the model id otherwise.
 const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
@@ -505,6 +513,9 @@ const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
       {"FluxFillPipeline",
        {.validate = validate_flux,
         .validate_request = validate_flux_fill_request}},
+      {"FluxControlPipeline",
+       {.validate = validate_flux,
+        .validate_request = validate_flux_control_request}},
       {"MiniMaxH3ModularPipeline",
        {.cache_dit = true,
         .online_quantization = true,

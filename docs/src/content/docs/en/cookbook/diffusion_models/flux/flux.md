@@ -120,3 +120,48 @@ response.raise_for_status()
 result = response.json()["output"]["results"][0]["image"]
 Path("filled.png").write_bytes(base64.b64decode(result))
 ```
+
+## Guide generation with FLUX.1 Canny
+
+Point `MODEL_PATH` at a complete `FLUX.1-Canny-dev` checkpoint with
+`_class_name` set to `FluxControlPipeline`. Prepare the tokenizer and
+restart the Python service as above. Supply a precomputed Canny edge
+map (`canny.png`, white edges on black). The service expects a single image
+and reads it by position.
+The example names it `control_image`, but the name is optional.
+
+```python
+import base64
+from pathlib import Path
+
+import requests
+
+files = {"control_image": "canny.png"}
+sources = [
+    {
+        "type": "base64",
+        "modality": "image",
+        "name": name,
+        "base64": base64.b64encode(Path(path).read_bytes()).decode(),
+    }
+    for name, path in files.items()
+]
+response = requests.post(
+    "http://127.0.0.1:8000/v1/image/generation",
+    json={
+        "model": "flux-dev",
+        "input": {"prompt": "a blue ceramic teapot with gold trim", "media_sources": sources},
+        "parameters": {
+            "size": "1024*1024",
+            "num_inference_steps": 28,
+            "guidance_scale": 3.5,
+            "seed": 42,
+            "output_type": "base64",
+        },
+    },
+    timeout=180,
+)
+response.raise_for_status()
+result = response.json()["output"]["results"][0]["image"]
+Path("controlled.png").write_bytes(base64.b64decode(result))
+```
