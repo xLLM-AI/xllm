@@ -61,6 +61,13 @@ std::optional<int32_t> minimax_h3_encoder_tp(const Options& options) {
   return std::gcd(options.nnodes(), std::gcd(heads, kv));
 }
 
+constexpr int64_t kFluxLatentChannels = 16;
+// An 8x VAE downsample times diffusers' 2x2 patch.
+constexpr int64_t kFluxLatentUnit = 16;
+constexpr int64_t kFluxTextWidth = 4096;
+constexpr int64_t kFluxPooledWidth = 768;
+constexpr int32_t kFluxMaxSequenceLength = 512;
+
 // Every Python DiT pipeline runs one request at a time without graph capture.
 void require_eager_single_request(const char* pipeline) {
   CHECK(!ExecutionConfig::get_instance().enable_graph() &&
@@ -147,6 +154,19 @@ void validate_minimax_h3(const DiTModelContext& context) {
         (parallel.sp_size() == 1 || parallel.dit_sp_group_ != nullptr) &&
         parallel.dit_vae_group_ != nullptr)
       << "Python MiniMax-H3 requires the configured TP, SP and VAE groups";
+}
+
+void validate_flux(const DiTModelContext& context) {
+  const DiTConfig& config = DiTConfig::get_instance();
+  CHECK(!config.dit_laser_attention_enabled())
+      << "Python FLUX.1 requires dit_laser_attention_enabled=false";
+  CHECK(!config.dit_sparse_attention_enabled())
+      << "Python FLUX.1 requires dense attention";
+  require_eager_single_request("Python FLUX.1");
+  CHECK_EQ(context.get_parallel_args().world_size(), 1)
+      << "Python FLUX.1 requires one rank";
+  CHECK(context.get_quant_args("transformer").quant_method().empty())
+      << "Python FLUX.1 requires dense floating point weights";
 }
 
 const char* validate_wan_i2v_request(const DiTRequestParams& params) {
@@ -373,6 +393,68 @@ const char* validate_minimax_h3_request(const DiTRequestParams& params) {
              : validate_minimax_h3_fl2va_request(params);
 }
 
+const char* validate_flux_request(const DiTRequestParams& params) {
+  const auto& generation = params.generation_params;
+  if (params.request_kind != DiTRequestKind::kImage ||
+      generation.num_images_per_prompt != 1 ||
+      params.input_params.media_sources.size() != 0) {
+    return "Python FLUX.1 requires text-to-image input and one output image";
+  }
+  // The scheduler allocates the full sequence before denoising starts.
+  if (generation.num_inference_steps > 1000) {
+    return "Python FLUX.1 supports at most 1000 inference steps";
+  }
+  if (generation.max_sequence_length <= 0 ||
+      generation.max_sequence_length > kFluxMaxSequenceLength) {
+    return "Python FLUX.1 requires max_sequence_length in [1, 512]";
+  }
+  if (generation.height % kFluxLatentUnit != 0 ||
+      generation.width % kFluxLatentUnit != 0 ||
+      !std::isfinite(generation.guidance_scale)) {
+    return "Python FLUX.1 requires 16-aligned dimensions and finite "
+           "guidance_scale";
+  }
+  if (generation.true_cfg_scale != 1.0f ||
+      !params.input_params.negative_prompt.empty() ||
+      !params.input_params.negative_prompt_2.empty()) {
+    return "Python FLUX.1 does not support true CFG or negative prompts";
+  }
+  const auto& sources = params.input_params.tensor_sources;
+  if (sources.contains("prompt_embed") !=
+      sources.contains("pooled_prompt_embed")) {
+    return "Python FLUX.1 takes prompt_embed and pooled_prompt_embed together";
+  }
+  for (const NamedTensor& source : sources.entries()) {
+    const torch::Tensor& tensor = source.tensor;
+    if (source.name == "prompt_embed") {
+      if (tensor.dim() != 2 || tensor.size(0) == 0 ||
+          tensor.size(0) > kFluxMaxSequenceLength ||
+          tensor.size(1) != kFluxTextWidth || !tensor.is_floating_point()) {
+        return "Python FLUX.1 prompt_embed must be floating point [L, 4096] "
+               "with L in [1, 512]";
+      }
+    } else if (source.name == "pooled_prompt_embed") {
+      if (tensor.dim() != 1 || tensor.size(0) != kFluxPooledWidth ||
+          !tensor.is_floating_point()) {
+        return "Python FLUX.1 pooled_prompt_embed must be floating point [768]";
+      }
+    } else if (source.name == "latent") {
+      // diffusers takes a given latent already packed.
+      if (tensor.dim() != 2 ||
+          tensor.size(0) != (generation.height / kFluxLatentUnit) *
+                                (generation.width / kFluxLatentUnit) ||
+          tensor.size(1) != 4 * kFluxLatentChannels ||
+          !tensor.is_floating_point()) {
+        return "Python FLUX.1 latent must be floating point [height/16 * "
+               "width/16, 64]";
+      }
+    } else {
+      return "Unsupported tensor source for Python FLUX.1";
+    }
+  }
+  return nullptr;
+}
+
 // Keyed the way resolve_dit_model_type reports a model: by the checkpoint
 // _class_name when the C++ registry knows it, by the model id otherwise.
 const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
@@ -396,6 +478,8 @@ const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
         .validate = validate_qwen_image_edit,
         .validate_request =
             validate_qwen_image_edit_request</*AllowMultipleImages=*/true>}},
+      {"FluxPipeline",
+       {.validate = validate_flux, .validate_request = validate_flux_request}},
       {"MiniMaxH3ModularPipeline",
        {.cache_dit = true,
         .online_quantization = true,

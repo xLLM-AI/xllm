@@ -327,4 +327,7 @@ class FluxPipelineImpl : public FluxPipelineBaseImpl {
 TORCH_MODULE(FluxPipeline);
 
 REGISTER_DIT_MODEL(flux, FluxPipeline);
+#if defined(USE_NPU)
+REGISTER_DIT_MODEL(FluxPipeline, FluxPipeline);
+#endif
 }  // namespace xllm

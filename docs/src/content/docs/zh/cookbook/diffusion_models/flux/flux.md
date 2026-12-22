@@ -1,8 +1,69 @@
 ---
 title: "Flux"
-description: "Flux 扩散模型推理实践指南占位页"
+description: "在昇腾 NPU 上用 FLUX.1-dev 生成图片。"
 ---
 
-本章节用于汇总 Flux 扩散模型在 xLLM 中的推理实践。
+## 准备权重
 
-后续会随着实践内容整理逐步补充。
+按照[昇腾 NPU 指南](/zh/hardware/ascend_npu/)安装 xLLM，使用
+`black-forest-labs/FLUX.1-dev` 完整的 Diffusers 目录。
+xLLM 根据 `model_index.json` 中的 `_class_name` 选择 `FluxPipeline`，
+服务名可以和目录名不同。
+
+如果 CLIP 分词器只有 `vocab.json` 和 `merges.txt`，在仓库根目录生成一次
+`tokenizer.json`。
+
+```bash
+export MODEL_PATH=/path/to/FLUX.1-dev
+python tools/build_fast_tokenizer_json.py --tokenizer-dir "$MODEL_PATH/tokenizer"
+```
+
+## 启动服务
+
+以下示例使用一张 64 GB 昇腾 910B2、BF16 权重、Diffusers 0.43.0 和
+Transformers 5.23.0。将 `--model_impl` 改为 `native` 可使用 libtorch 实现。
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0
+export OMP_NUM_THREADS=8
+export TASK_QUEUE_ENABLE=2
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+
+xllm serve \
+  --model="$MODEL_PATH" --model_id=flux-dev --backend=dit --model_impl=python \
+  --nnodes=1 --tp_size=1 --max_requests_per_batch=1 \
+  --enable_graph=false --enable_rolling_load=false --enable_cache_dit=false \
+  --master_node_addr=127.0.0.1:19885 --host=127.0.0.1 --port=8000
+```
+
+Python 实现使用单卡 eager 模式和稠密注意力，每次请求生成一张图。
+暂不支持负向提示词、true CFG、Cache-DiT 和在线量化。
+
+## 生成图片
+
+请求中的 `model` 与启动时的 `--model_id` 一致。下表列出 Python 实现的常用请求参数。
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `size` | `512*512` | 图片宽度和高度，单位为像素，均须为 16 的正整数倍。可用 `--dit_generation_image_area_max` 限制总像素数，默认值 0 表示不限。 |
+| `num_inference_steps` | 28 | 去噪步数，取值为 1 到 1000。 |
+| `guidance_scale` | 3.5 | FLUX.1-dev 的引导强度。 |
+| `max_sequence_length` | 512 | T5 序列长度，取值为 1 到 512。 |
+| `seed` | 42 | 显式传入 0 时使用 0。 |
+
+```bash
+curl http://127.0.0.1:8000/v1/image/generation \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "flux-dev",
+    "input": {"prompt": "a glass of iced coffee on a wooden table"},
+    "parameters": {
+      "size": "1024*1024",
+      "num_inference_steps": 28,
+      "guidance_scale": 3.5,
+      "num_images_per_prompt": 1,
+      "seed": 42,
+      "output_type": "base64"
+    }
+  }'
+```
