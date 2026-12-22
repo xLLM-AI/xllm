@@ -13,17 +13,24 @@
 # limitations under the License.
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from copy import copy
+from typing import Any, ClassVar
 
 import numpy as np
 import torch
-from diffusers import AutoencoderKL, FlowMatchEulerDiscreteScheduler, FluxPipeline
+from diffusers import AutoencoderKL, FlowMatchEulerDiscreteScheduler, FluxFillPipeline, FluxPipeline
 from diffusers.pipelines.flux.pipeline_flux import calculate_shift
+from PIL import Image
 from transformers import CLIPTextConfig, CLIPTextModel, CLIPTokenizer, T5Config, T5EncoderModel, T5TokenizerFast
 
 from xllm.python.dit import ComponentLoad
 from xllm.python.dit.models.transformers.flux import load_transformer
 from xllm.python.dit.parallel import StateDictShard, load_component_weights
+
+
+def _image(pixels: torch.Tensor) -> Image.Image:
+    # Use the same resizing and mask conversion as the PIL input path.
+    return Image.fromarray(pixels[0].permute(1, 2, 0).cpu().numpy())
 
 
 def _unpack_latents(latents: torch.Tensor, height: int, width: int, vae_scale_factor: int) -> torch.Tensor:
@@ -37,6 +44,9 @@ def _unpack_latents(latents: torch.Tensor, height: int, width: int, vae_scale_fa
 
 
 class FluxT2IPipeline:
+    pipeline_class: ClassVar[type] = FluxPipeline
+    in_channels = 64
+
     def __init__(
         self,
         device: str,
@@ -72,7 +82,7 @@ class FluxT2IPipeline:
 
     def load_component(self, name: str, path: str, shards: Sequence[StateDictShard]) -> None:
         if name == "transformer":
-            component = load_transformer(path, shards, self._device)
+            component = load_transformer(path, shards, self._device, self.in_channels)
         elif name == "text_encoder":
             config = CLIPTextConfig.from_pretrained(path, local_files_only=True)
             with torch.device("meta"):
@@ -105,14 +115,37 @@ class FluxT2IPipeline:
             raise ValueError(f"Unknown FLUX component: {name}")
         self._components[name] = component
         if name == "scheduler":
-            self._pipeline = FluxPipeline(**self._components)
+            self._pipeline = self.pipeline_class(**self._components)
             self._pipeline.set_progress_bar_config(disable=True)
+
+    def _prepare_latents(
+        self,
+        pipeline: Any,
+        batch: Mapping[str, Any],
+        tensors: Mapping[str, torch.Tensor],
+        generator: torch.Generator,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        generation = batch["generation_params"]
+        latents, ids = pipeline.prepare_latents(
+            batch_size=1,
+            num_channels_latents=pipeline.vae.config.latent_channels,
+            height=generation["height"],
+            width=generation["width"],
+            dtype=pipeline.transformer.dtype,
+            device=self._device,
+            generator=generator,
+            latents=tensors.get("latent"),
+        )
+        return latents, ids, None
 
     @torch.inference_mode()
     def forward(self, batch: Mapping[str, Any]) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         generation = batch["generation_params"]
         tensors = {name: tensor for name, tensor, _ in batch["tensor_sources"]}
-        pipeline = self._pipeline
+        # Fill reads pipeline.scheduler in prepare_latents. Keep it local to the request.
+        pipeline = copy(self._pipeline)
+        scheduler = FlowMatchEulerDiscreteScheduler.from_config(pipeline.scheduler.config)
+        pipeline.scheduler = scheduler
         height, width = generation["height"], generation["width"]
         transformer_dtype = pipeline.transformer.dtype
 
@@ -132,20 +165,9 @@ class FluxT2IPipeline:
         # seed_is_set is what tells an explicit seed=0 from an unset seed.
         seed = generation["seed"] if generation["seed_is_set"] else 42
         generator = torch.Generator(device="cpu").manual_seed(seed)
-        latents, latent_ids = pipeline.prepare_latents(
-            batch_size=1,
-            num_channels_latents=pipeline.transformer.config.in_channels // 4,
-            height=height,
-            width=width,
-            dtype=transformer_dtype,
-            device=self._device,
-            generator=generator,
-            latents=tensors.get("latent"),
-        )
 
-        # FLUX shifts the flow-matching schedule by the packed latent length, so
-        # the solver settings depend on the requested resolution.
-        scheduler = FlowMatchEulerDiscreteScheduler.from_config(self._components["scheduler"].config)
+        # One image token covers a 2x2 patch in VAE space.
+        unit = 2 * pipeline.vae_scale_factor
         steps = generation["num_inference_steps"]
         scheduler.set_timesteps(
             steps,
@@ -153,7 +175,7 @@ class FluxT2IPipeline:
             sigmas=np.linspace(1.0, 1.0 / steps, steps),
             device=self._device,
             mu=calculate_shift(
-                latents.shape[1],
+                (height // unit) * (width // unit),
                 scheduler.config.base_image_seq_len,
                 scheduler.config.max_image_seq_len,
                 scheduler.config.base_shift,
@@ -161,11 +183,13 @@ class FluxT2IPipeline:
             ),
         )
 
+        latents, latent_ids, extra = self._prepare_latents(pipeline, batch, tensors, generator)
         condition = pipeline.transformer.prepare_condition(prompt_embed, text_ids, latent_ids)
         guidance = torch.full([1], generation["guidance_scale"], device=self._device, dtype=transformer_dtype)
         conditions = pipeline.transformer.step_conditions(scheduler.timesteps, pooled_embed, guidance)
         for timestep, step in zip(scheduler.timesteps, conditions, strict=True):
-            noise = pipeline.transformer(latents, condition, step)
+            model_input = latents if extra is None else torch.cat((latents, extra), dim=-1)
+            noise = pipeline.transformer(model_input, condition, step)
             latents = scheduler.step(noise, timestep, latents, return_dict=False)[0]
 
         if not self._is_driver:
@@ -176,3 +200,44 @@ class FluxT2IPipeline:
         # The image encoder scales float32 [0, 1] itself, unlike the video one.
         image = image.float().mul_(0.5).add_(0.5).clamp_(0, 1)
         return [image], []
+
+
+class FluxFillInpaintPipeline(FluxT2IPipeline):
+    pipeline_class = FluxFillPipeline
+    in_channels = 384
+
+    def _prepare_latents(
+        self,
+        pipeline: FluxFillPipeline,
+        batch: Mapping[str, Any],
+        tensors: Mapping[str, torch.Tensor],
+        generator: torch.Generator,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        generation = batch["generation_params"]
+        height, width = generation["height"], generation["width"]
+        media = {name: value for name, _, value, _ in batch["media_sources"]}
+        image = pipeline.image_processor.preprocess(_image(media["image"]), height=height, width=width)
+        dtype = pipeline.transformer.dtype
+        channels = pipeline.vae.config.latent_channels
+        latents, ids = pipeline.prepare_latents(
+            image,
+            pipeline.scheduler.timesteps[:1],
+            1,
+            channels,
+            height,
+            width,
+            dtype,
+            self._device,
+            generator,
+            tensors.get("latent"),
+        )
+        if "masked_image_latent" in tensors:
+            return latents, ids, tensors["masked_image_latent"].to(device=self._device, dtype=dtype)
+
+        # The media decoder emits RGB even for grayscale masks.
+        mask = pipeline.mask_processor.preprocess(_image(media["mask_image"]), height=height, width=width)
+        masked = (image * (1 - mask)).to(device=self._device, dtype=dtype)
+        packed_mask, packed_image = pipeline.prepare_mask_latents(
+            mask, masked, 1, channels, 1, height, width, dtype, self._device, generator
+        )
+        return latents, ids, torch.cat((packed_image, packed_mask), dim=-1)

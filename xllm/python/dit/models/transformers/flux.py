@@ -169,10 +169,18 @@ class FluxTransformer(FluxTransformer2DModel):
 
 
 @torch.no_grad()
-def load_transformer(path: str, shards: Sequence[StateDictShard], device: torch.device) -> FluxTransformer:
+def load_transformer(
+    path: str, shards: Sequence[StateDictShard], device: torch.device, in_channels: int
+) -> FluxTransformer:
     config = FluxTransformer.load_config(path)
-    if config["in_channels"] != 64 or not config.get("guidance_embeds"):
-        raise ValueError(f"Expected a FLUX.1-dev transformer at {path}")
+    if (
+        config["in_channels"] != in_channels
+        or (config.get("out_channels") or in_channels) != 64
+        or not config.get("guidance_embeds")
+    ):
+        raise ValueError(
+            f"Expected a guided FLUX.1 transformer with {in_channels} input and 64 output channels at {path}"
+        )
     with torch.device("meta"):
         model = FluxTransformer.from_config(config)
     load_component_weights(model, shards, device, lambda _: torch.bfloat16)
