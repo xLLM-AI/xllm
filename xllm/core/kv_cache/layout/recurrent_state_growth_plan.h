@@ -35,7 +35,7 @@ struct RecurrentStateProgress {
 };
 
 // Logical demand for a writable recurrent slot and an optional checkpoint.
-// Hash lookup, publication, slot ownership and allocation remain with the leaf.
+// The plan is independent of hash lookup, slot allocation and publication.
 class RecurrentStateGrowthPlan final {
  public:
   RecurrentStateGrowthPlan(size_t checkpoint_stride,

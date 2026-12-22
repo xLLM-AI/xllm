@@ -61,22 +61,20 @@ class ConcurrentBlockManagerImpl : public BlockManager {
   void cache(const std::vector<Block>& blocks,
              std::vector<PrefixCacheEventData> event_data = {}) override;
 
-  CacheBlockGrowthRequirements cache_growth_requirements(
-      const Sequence& sequence,
-      const KVCacheState& kv_state,
-      size_t num_tokens) const override;
   CacheBlockCapacity capacity_snapshot() const override;
 
   std::optional<CacheGrowthReservation> reserve_window_blocks(
       size_t count,
       const Slice<Block>& expired) override;
-  std::optional<CacheGrowthReservation> reserve_for_sequence(
-      Sequence* seq,
-      const KVCacheState& kv_state,
-      size_t num_tokens) override;
-  void commit_for_sequence(Sequence* seq,
-                           KVCacheState& kv_state,
-                           const CacheGrowthReservation& reserved) override;
+  std::optional<CacheGrowthReservation> reserve_recurrent_slot(
+      const Slice<Block>& recyclable,
+      const void* placement_hint) override;
+  bool has_checkpoint(
+      const XXH3Key& hash,
+      const std::shared_ptr<PrefixCacheProducer>& consumer) const override;
+  void cache_checkpoint(
+      const Block& source,
+      const std::shared_ptr<PrefixCacheProducer>& producer) override;
   bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
   void trim_prefetch_blocks(Sequence& seq, size_t max_hit_tokens) override;
 

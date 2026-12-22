@@ -60,6 +60,8 @@ class KVCacheState {
   Slice<Block> blocks(const CachePartitionId& id) const;
   size_t num_blocks(const CachePartitionId& id) const;
   void add_blocks(const CachePartitionId& id, const std::vector<Block>& blocks);
+  // Compact the previous read/write pair or sparse restore to its live source.
+  void retain_recurrent_source(const CachePartitionId& id);
   // Preserve logical table positions for both replay gaps and reused blocks.
   void append_window_blocks(const CachePartitionId& id,
                             size_t skipped_blocks,

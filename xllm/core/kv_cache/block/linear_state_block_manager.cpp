@@ -34,103 +34,28 @@ LinearStateBlockManager::LinearStateBlockManager(BlockManager::Options options)
       << "linear-state leaf needs at least one usable slot (plus padding)";
 }
 
-RecurrentStateGrowthPlan LinearStateBlockManager::plan_state_growth(
-    const Sequence& sequence,
-    const KVCacheState& kv_state) const {
-  const Slice<Block> blocks = kv_state.blocks(partition_id());
-  CHECK(blocks.empty() || blocks.back().is_valid());
-  RecurrentLiveSlot live_slot = RecurrentLiveSlot::ABSENT;
-  if (!blocks.empty()) {
-    live_slot = blocks.back().is_shared() ? RecurrentLiveSlot::SHARED
-                                          : RecurrentLiveSlot::PRIVATE;
-  }
-  return RecurrentStateGrowthPlan(
-      block_size(),
-      options_.enable_prefix_cache(),
-      RecurrentStateProgress{.live_slot = live_slot,
-                             .cached_tokens = kv_state.kv_cache_tokens_num(),
-                             .published_checkpoint_index =
-                                 kv_state.num_cached_blocks(partition_id()),
-                             .decode_step = options_.instance_is_decode() ||
-                                            !sequence.is_prefill_stage(),
-                             .graph_warmup = sequence.is_graph_warmup()});
-}
-
-CacheBlockGrowthRequirements LinearStateBlockManager::cache_growth_requirements(
-    const Sequence& sequence,
-    const KVCacheState& kv_state,
-    size_t /*num_tokens*/) const {
-  const RecurrentStateGrowthPlan plan = plan_state_growth(sequence, kv_state);
-  const size_t required = plan.can_advance_with(/*allocated_slots=*/0) ? 0 : 1;
-  // Do not perform a hash lookup just to report a checkpoint's upper bound.
-  return {.additional_blocks = required,
-          .optional_blocks =
-              plan.additional_slots(/*checkpoint_cached=*/false) - required};
-}
-
 std::optional<CacheGrowthReservation>
-LinearStateBlockManager::reserve_for_sequence(Sequence* seq,
-                                              const KVCacheState& kv_state,
-                                              size_t /*num_tokens*/) {
-  if (seq == nullptr) {
-    return std::nullopt;
-  }
-  const Slice<Block> blocks = kv_state.blocks(partition_id());
-  const RecurrentStateGrowthPlan plan = plan_state_growth(*seq, kv_state);
-  const std::optional<size_t> checkpoint_index = plan.checkpoint_index();
-  std::optional<RecurrentCheckpointCommit> checkpoint;
-  bool checkpoint_cached = false;
-  if (checkpoint_index.has_value()) {
-    seq->update_linear_state_hashes(static_cast<uint32_t>(block_size()));
-    const Slice<XXH3Key> hashes = seq->linear_state_hashes();
-    CHECK_GE(hashes.size(), *checkpoint_index);
-    const XXH3Key hash = hashes[*checkpoint_index - 1];
-    checkpoint_cached =
-        prefix_cache_->contains(hash, kv_state.prefix_producer());
-    checkpoint = RecurrentCheckpointCommit{.index = *checkpoint_index,
-                                           .hash = hash,
-                                           .publish = !checkpoint_cached};
-  }
-  const size_t additional_slots = plan.additional_slots(checkpoint_cached);
-  if (additional_slots == 0) {
-    return CacheGrowthReservation({}, checkpoint);
-  }
-  const Slice<Block> recyclable =
-      blocks.slice(0, blocks.empty() ? 0 : blocks.size() - 1);
+LinearStateBlockManager::reserve_recurrent_slot(const Slice<Block>& recyclable,
+                                                const void* placement_hint) {
   std::vector<size_t> recycled_positions;
-  std::vector<Block> allocated = reserve_growth_blocks(
-      additional_slots, seq, recyclable, &recycled_positions);
-  if (allocated.empty()) {
-    if (plan.can_advance_with(/*allocated_slots=*/0)) {
-      return CacheGrowthReservation();
-    }
+  auto blocks = reserve_growth_blocks(
+      /*count=*/1, placement_hint, recyclable, &recycled_positions);
+  if (blocks.empty()) {
     return std::nullopt;
   }
-  return CacheGrowthReservation(std::move(allocated), checkpoint);
+  return CacheGrowthReservation(std::move(blocks));
 }
 
-void LinearStateBlockManager::commit_for_sequence(
-    Sequence* /*seq*/,
-    KVCacheState& kv_state,
-    const CacheGrowthReservation& reserved) {
-  std::vector<Block>* blocks = kv_state.mutable_blocks(partition_id());
-  if (blocks->size() > 1) {
-    const bool shared_source =
-        kv_state.shared_blocks_num(partition_id()) == blocks->size();
-    const size_t keep_begin = blocks->size() - 1;
-    release(std::span<Block>(blocks->data(), keep_begin));
-    blocks->erase(blocks->begin(), blocks->begin() + keep_begin);
-    kv_state.set_shared_blocks_num(partition_id(), shared_source ? 1 : 0);
-  }
-  const auto& checkpoint = reserved.checkpoint();
-  if (!checkpoint.has_value()) {
-    return;
-  }
-  if (checkpoint->publish) {
-    blocks->back().set_hash_value(checkpoint->hash.data);
-    prefix_cache_->insert(Slice<Block>(*blocks), kv_state.prefix_producer());
-  }
-  kv_state.set_num_cached_blocks(partition_id(), checkpoint->index);
+bool LinearStateBlockManager::has_checkpoint(
+    const XXH3Key& hash,
+    const std::shared_ptr<PrefixCacheProducer>& consumer) const {
+  return prefix_cache_->contains(hash, consumer);
+}
+
+void LinearStateBlockManager::cache_checkpoint(
+    const Block& source,
+    const std::shared_ptr<PrefixCacheProducer>& producer) {
+  prefix_cache_->insert(Slice<Block>(&source, /*size=*/1), producer);
 }
 
 std::vector<Block> LinearStateBlockManager::allocate_shared(

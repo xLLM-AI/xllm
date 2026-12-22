@@ -187,6 +187,22 @@ void KVCacheState::add_blocks(const CachePartitionId& id,
   bs.insert(bs.end(), new_blocks.begin(), new_blocks.end());
 }
 
+void KVCacheState::retain_recurrent_source(const CachePartitionId& id) {
+  auto& slots = composite_blocks_[id];
+  if (slots.size() <= 1) {
+    return;
+  }
+  const bool shared_source = shared_blocks_num(id) == slots.size();
+  for (Block& slot : std::span<Block>(slots).first(slots.size() - 1)) {
+    if (BlockManager* manager = slot.manager()) {
+      manager->release(std::span<Block>(&slot, /*count=*/1));
+    }
+  }
+  slots.front() = std::move(slots.back());
+  slots.resize(1);
+  set_shared_blocks_num(id, shared_source ? 1 : 0);
+}
+
 void KVCacheState::append_window_blocks(
     const CachePartitionId& id,
     size_t skipped_blocks,

@@ -38,7 +38,6 @@ limitations under the License.
 #include "core/kv_cache/block/cache_partition_binding.h"
 #include "core/kv_cache/events/kv_cache_event_journal.h"
 #include "core/kv_cache/layout/cache_capacity_snapshot.h"
-#include "core/kv_cache/layout/cache_growth_requirements.h"
 #include "core/kv_cache/layout/paged_cache_partition.h"
 #include "core/kv_cache/prefix/prefix_cache_entry.h"
 #include "core/kv_cache/prefix/prefix_cache_publication.h"
@@ -48,7 +47,6 @@ namespace xllm {
 
 class CacheTableLayout;
 class Sequence;
-class KVCacheState;
 class StaticKVBlockPool;
 class StaticKVLayout;
 
@@ -214,26 +212,21 @@ class BlockManager {
     return std::nullopt;
   }
 
-  // Device recurrent slots still plan from sequence state.
-  virtual CacheBlockGrowthRequirements cache_growth_requirements(
-      const Sequence& /*sequence*/,
-      const KVCacheState& /*kv_state*/,
-      size_t /*num_tokens*/) const {
-    return {};
-  }
-  virtual std::optional<CacheGrowthReservation> reserve_for_sequence(
-      Sequence* /*seq*/,
-      const KVCacheState& /*kv_state*/,
-      size_t /*num_tokens*/) {
+  // The live source is excluded from recyclable slots. A reservation owns
+  // just the writable output until the composite commits every partition.
+  virtual std::optional<CacheGrowthReservation> reserve_recurrent_slot(
+      const Slice<Block>& /*recyclable*/,
+      const void* /*placement_hint*/) {
     return std::nullopt;
   }
-
-  // Apply leaf-specific state changes after every partition has reserved its
-  // resources. This must not acquire additional physical blocks.
-  virtual void commit_for_sequence(Sequence* /*seq*/,
-                                   KVCacheState& /*kv_state*/,
-                                   const CacheGrowthReservation& /*reserved*/) {
+  virtual bool has_checkpoint(
+      const XXH3Key& /*hash*/,
+      const std::shared_ptr<PrefixCacheProducer>& /*consumer*/) const {
+    return false;
   }
+  virtual void cache_checkpoint(
+      const Block& /*source*/,
+      const std::shared_ptr<PrefixCacheProducer>& /*producer*/) {}
 
   virtual bool allocate_for_prefetch(Sequence* /*seq*/, size_t /*num_tokens*/) {
     return false;

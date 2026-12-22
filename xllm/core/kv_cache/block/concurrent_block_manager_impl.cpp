@@ -113,23 +113,29 @@ ConcurrentBlockManagerImpl::reserve_window_blocks(size_t count,
 }
 
 std::optional<CacheGrowthReservation>
-ConcurrentBlockManagerImpl::reserve_for_sequence(Sequence* seq,
-                                                 const KVCacheState& kv_state,
-                                                 size_t num_tokens) {
+ConcurrentBlockManagerImpl::reserve_recurrent_slot(
+    const Slice<Block>& recyclable,
+    const void* placement_hint) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  auto blocks = inner_->reserve_for_sequence(seq, kv_state, num_tokens);
-  if (blocks.has_value()) {
-    blocks->set_block_manager(this);
+  auto reservation = inner_->reserve_recurrent_slot(recyclable, placement_hint);
+  if (reservation) {
+    reservation->set_block_manager(this);
   }
-  return blocks;
+  return reservation;
 }
 
-void ConcurrentBlockManagerImpl::commit_for_sequence(
-    Sequence* seq,
-    KVCacheState& kv_state,
-    const CacheGrowthReservation& reserved) {
+bool ConcurrentBlockManagerImpl::has_checkpoint(
+    const XXH3Key& hash,
+    const std::shared_ptr<PrefixCacheProducer>& consumer) const {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  inner_->commit_for_sequence(seq, kv_state, reserved);
+  return inner_->has_checkpoint(hash, consumer);
+}
+
+void ConcurrentBlockManagerImpl::cache_checkpoint(
+    const Block& source,
+    const std::shared_ptr<PrefixCacheProducer>& producer) {
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
+  inner_->cache_checkpoint(source, producer);
 }
 
 bool ConcurrentBlockManagerImpl::allocate_for_prefetch(Sequence* seq,
@@ -182,15 +188,6 @@ void ConcurrentBlockManagerImpl::set_prefix_dependency(
     const XXH3Key& dependency) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   inner_->set_prefix_dependency(hash, dependency);
-}
-
-CacheBlockGrowthRequirements
-ConcurrentBlockManagerImpl::cache_growth_requirements(
-    const Sequence& sequence,
-    const KVCacheState& kv_state,
-    size_t num_tokens) const {
-  std::lock_guard<std::recursive_mutex> lock(mutex_);
-  return inner_->cache_growth_requirements(sequence, kv_state, num_tokens);
 }
 
 CacheBlockCapacity ConcurrentBlockManagerImpl::capacity_snapshot() const {

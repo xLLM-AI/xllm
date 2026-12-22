@@ -16,7 +16,6 @@ limitations under the License.
 #pragma once
 
 #include <cstddef>
-#include <optional>
 #include <utility>
 #include <vector>
 
@@ -24,23 +23,14 @@ limitations under the License.
 
 namespace xllm {
 
-struct RecurrentCheckpointCommit {
-  size_t index;
-  XXH3Key hash;
-  bool publish;
-};
-
 // Own physical growth resources until all partitions can commit. Abandoning a
 // reservation returns new blocks and drops borrowed recyclable aliases without
 // changing the sequence's block vectors or publication cursors.
 class CacheGrowthReservation final {
  public:
-  explicit CacheGrowthReservation(
-      std::vector<Block> blocks = {},
-      std::optional<RecurrentCheckpointCommit> checkpoint = std::nullopt,
-      std::vector<size_t> recycled_positions = {})
+  explicit CacheGrowthReservation(std::vector<Block> blocks = {},
+                                  std::vector<size_t> recycled_positions = {})
       : blocks_(std::move(blocks)),
-        checkpoint_(std::move(checkpoint)),
         recycled_positions_(std::move(recycled_positions)) {}
   ~CacheGrowthReservation() { Block::release(std::move(blocks_)); }
 
@@ -51,16 +41,12 @@ class CacheGrowthReservation final {
     if (this != &other) {
       Block::release(std::move(blocks_));
       blocks_ = std::move(other.blocks_);
-      checkpoint_ = std::move(other.checkpoint_);
       recycled_positions_ = std::move(other.recycled_positions_);
     }
     return *this;
   }
 
   size_t size() const { return blocks_.size(); }
-  const std::optional<RecurrentCheckpointCommit>& checkpoint() const {
-    return checkpoint_;
-  }
   const std::vector<size_t>& recycled_positions() const {
     return recycled_positions_;
   }
@@ -75,7 +61,6 @@ class CacheGrowthReservation final {
 
  private:
   std::vector<Block> blocks_;
-  std::optional<RecurrentCheckpointCommit> checkpoint_;
   std::vector<size_t> recycled_positions_;
 };
 
