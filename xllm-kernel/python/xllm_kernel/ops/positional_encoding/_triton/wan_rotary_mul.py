@@ -18,35 +18,35 @@ def _wan_rotary_kernel(
     cosine_stride: tl.constexpr,
     sine_stride: tl.constexpr,
     tokens: tl.constexpr,
-    heads_per_group: tl.constexpr,
+    num_heads_per_group: tl.constexpr,
     tokens_per_block: tl.constexpr,
-    heads_per_block: tl.constexpr,
+    num_heads_per_block: tl.constexpr,
     num_head_groups: tl.constexpr,
 ) -> None:
     token = tl.program_id(0) * tokens_per_block + tl.arange(0, tokens_per_block)[:, None, None]
-    head_in_group = tl.program_id(1) * heads_per_block + tl.arange(0, heads_per_block)[None, :, None]
+    head_in_group = tl.program_id(1) * num_heads_per_block + tl.arange(0, num_heads_per_block)[None, :, None]
     batch = tl.program_id(2) // num_head_groups
     head_group_id = tl.program_id(2) % num_head_groups
     column = tl.arange(0, 128)[None, None, :]
-    valid = (token < tokens) & (head_in_group < heads_per_group)
+    valid = (token < tokens) & (head_in_group < num_heads_per_group)
     input_offset = (
         batch * batch_stride
         + token * token_stride
-        + (head_group_id * heads_per_group + head_in_group) * head_stride
+        + (head_group_id * num_heads_per_group + head_in_group) * head_stride
         + column
     )
     values = tl.load(value + input_offset, valid, 0).to(tl.float32)
-    flat = tl.reshape(values, (tokens_per_block * heads_per_block, 128))
+    flat = tl.reshape(values, (tokens_per_block * num_heads_per_block, 128))
     swapped = tl.gather(
-        flat, tl.broadcast_to(tl.arange(0, 128)[None, :] ^ 1, (tokens_per_block * heads_per_block, 128)), axis=1
+        flat, tl.broadcast_to(tl.arange(0, 128)[None, :] ^ 1, (tokens_per_block * num_heads_per_block, 128)), axis=1
     )
-    swapped = tl.reshape(swapped, (tokens_per_block, heads_per_block, 128))
+    swapped = tl.reshape(swapped, (tokens_per_block, num_heads_per_block, 128))
     rotated = tl.where(column % 2 == 0, -swapped, swapped)
     cos = tl.load(cosine + token * cosine_stride + column, token < tokens, 0)
     sin = tl.load(sine + token * sine_stride + column, token < tokens, 0)
     # Do not fuse the multiply/add or round the coefficients to BF16.
     result = values * cos + rotated * sin
-    output_offset = ((tl.program_id(2) * tokens + token) * heads_per_group + head_in_group) * 128 + column
+    output_offset = ((tl.program_id(2) * tokens + token) * num_heads_per_group + head_in_group) * 128 + column
     tl.store(output + output_offset, result.to(tl.bfloat16, fp_downcast_rounding="rtne"), valid)
 
 
@@ -73,12 +73,12 @@ def wan_rotary_mul(value: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor
         raise ValueError("Wan RoPE heads must be divisible by a positive SP size")
     # For a single video, write each SP destination's tokens together.
     num_head_groups = sp_size if value.size(0) == 1 else 1
-    heads_per_group = value.size(2) // num_head_groups
-    heads_per_block = min(heads_per_group, 10) if num_head_groups > 1 else 8
+    num_heads_per_group = value.size(2) // num_head_groups
+    num_heads_per_block = min(num_heads_per_group, 10) if num_head_groups > 1 else 8
     output = torch.empty(value.shape, device=value.device, dtype=value.dtype)
     grid = (
         triton.cdiv(value.shape[1], 4),
-        triton.cdiv(heads_per_group, heads_per_block),
+        triton.cdiv(num_heads_per_group, num_heads_per_block),
         value.shape[0] * num_head_groups,
     )
     _wan_rotary_kernel[grid](
@@ -92,9 +92,9 @@ def wan_rotary_mul(value: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor
         cosine.stride(1),
         sine.stride(1),
         value.shape[1],
-        heads_per_group,
+        num_heads_per_group,
         4,
-        heads_per_block,
+        num_heads_per_block,
         num_head_groups,
         num_warps=8,
         enable_fp_fusion=False,
@@ -102,4 +102,4 @@ def wan_rotary_mul(value: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor
     if num_head_groups == 1:
         return output
     # The exchange's transpose(0, 2) now recovers contiguous send buffers.
-    return output.view(num_head_groups, value.size(1), 1, heads_per_group * 128).transpose(0, 2)
+    return output.view(num_head_groups, value.size(1), 1, num_heads_per_group * 128).transpose(0, 2)
