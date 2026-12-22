@@ -33,6 +33,7 @@ limitations under the License.
 #include "core/kv_cache/layout/cache_restore.h"
 #include "core/kv_cache/layout/cache_table_layout.h"
 #include "core/kv_cache/layout/history_growth_plan.h"
+#include "core/kv_cache/layout/recurrent_state_growth_plan.h"
 #include "core/kv_cache/layout/sliding_window_retention.h"
 #include "core/kv_cache/layout/static_kv_layout.h"
 
@@ -102,6 +103,95 @@ WindowGrowth plan_window_growth(const BlockManager& leaf,
   return {.skipped_blocks = begin - held,
           .live_blocks = history.required_blocks() - begin,
           .expired_blocks = retention.release_end_block(restored, held)};
+}
+
+RecurrentStateGrowthPlan plan_recurrent_growth(const BlockManager& leaf,
+                                               const Sequence& sequence,
+                                               const KVCacheState& state) {
+  const auto& id = leaf.partition_id();
+  const Slice<Block> slots = state.blocks(id);
+  CHECK(slots.empty() || slots.back().is_valid());
+  RecurrentLiveSlot live_slot = RecurrentLiveSlot::ABSENT;
+  if (!slots.empty()) {
+    live_slot = slots.back().is_shared() ? RecurrentLiveSlot::SHARED
+                                         : RecurrentLiveSlot::PRIVATE;
+  }
+  return RecurrentStateGrowthPlan(
+      leaf.block_size(),
+      leaf.options().enable_prefix_cache(),
+      RecurrentStateProgress{
+          .live_slot = live_slot,
+          .cached_tokens = state.kv_cache_tokens_num(),
+          .published_checkpoint_index = state.num_cached_blocks(id),
+          .decode_step = leaf.options().instance_is_decode() ||
+                         !sequence.is_prefill_stage(),
+          .graph_warmup = sequence.is_graph_warmup()});
+}
+
+struct RecurrentCheckpoint {
+  size_t index;
+  XXH3Key hash;
+  bool publish;
+};
+
+struct StagedGrowth {
+  CacheGrowthReservation reservation;
+  size_t skipped_blocks = 0;
+  std::optional<RecurrentCheckpoint> checkpoint = std::nullopt;
+};
+
+std::optional<StagedGrowth> reserve_recurrent_growth(
+    BlockManager& leaf,
+    Sequence& sequence,
+    const KVCacheState& state) {
+  const auto plan = plan_recurrent_growth(leaf, sequence, state);
+  std::optional<RecurrentCheckpoint> checkpoint;
+  bool cached = false;
+  if (const auto index = plan.checkpoint_index()) {
+    sequence.update_linear_state_hashes(
+        static_cast<uint32_t>(leaf.block_size()));
+    const auto hashes = sequence.linear_state_hashes();
+    CHECK_GE(hashes.size(), *index);
+    const XXH3Key& hash = hashes[*index - 1];
+    cached = leaf.has_checkpoint(hash, state.prefix_producer());
+    checkpoint =
+        RecurrentCheckpoint{.index = *index, .hash = hash, .publish = !cached};
+  }
+  if (plan.additional_slots(cached) == 0) {
+    return StagedGrowth{.reservation = CacheGrowthReservation(),
+                        .checkpoint = checkpoint};
+  }
+
+  // Never recycle the live read source, even when its hash is already cached.
+  const Slice<Block> slots = state.blocks(leaf.partition_id());
+  const auto recyclable = slots.slice(0, slots.empty() ? 0 : slots.size() - 1);
+  auto output = leaf.reserve_recurrent_slot(recyclable, &sequence);
+  if (!output) {
+    if (!plan.can_advance_with(/*allocated_slots=*/0)) {
+      return std::nullopt;
+    }
+    // Keep the private live slot writable and skip this optional checkpoint.
+    return StagedGrowth{.reservation = CacheGrowthReservation()};
+  }
+  return StagedGrowth{.reservation = std::move(*output),
+                      .checkpoint = checkpoint};
+}
+
+void commit_recurrent_growth(
+    BlockManager& leaf,
+    KVCacheState& state,
+    const std::optional<RecurrentCheckpoint>& checkpoint) {
+  const auto& id = leaf.partition_id();
+  state.retain_recurrent_source(id);
+  if (!checkpoint) {
+    return;
+  }
+  if (checkpoint->publish) {
+    Block& source = state.mutable_blocks(id)->back();
+    source.set_hash_value(checkpoint->hash.data);
+    leaf.cache_checkpoint(source, state.prefix_producer());
+  }
+  state.set_num_cached_blocks(id, checkpoint->index);
 }
 
 // The logical cursor bounds the scheduled contents; the attached producer
@@ -709,10 +799,6 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
 
   // Reservations own newly acquired resources and recyclable aliases. No leaf
   // changes sequence blocks or publication cursors until all demands are met.
-  struct StagedGrowth {
-    CacheGrowthReservation reservation;
-    size_t skipped_blocks = 0;
-  };
   std::map<CachePartitionId, StagedGrowth> staged;
 
   for (BlockManager* leaf : growth_order_) {
@@ -738,35 +824,39 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
     }
 
     const auto& pool = leaf->options().shared_block_pool();
-    const auto reserve = [&]() -> std::optional<CacheGrowthReservation> {
+    const auto reserve = [&]() -> std::optional<StagedGrowth> {
       if (recurrent) {
-        return leaf->reserve_for_sequence(seq, kv_state, num_tokens);
+        return reserve_recurrent_growth(*leaf, *seq, kv_state);
       }
       if (retention == CacheRetention::WINDOW) {
-        return leaf->reserve_window_blocks(
+        auto live = leaf->reserve_window_blocks(
             count, kv_state.blocks(id).slice(0, window.expired_blocks));
+        if (!live) {
+          return std::nullopt;
+        }
+        return StagedGrowth{std::move(*live), window.skipped_blocks};
       }
       const void* placement_hint = pool && pool->uses_slabs() ? seq : nullptr;
       CacheGrowthReservation reservation(leaf->allocate(count, placement_hint));
       if (reservation.size() != count) {
         return std::nullopt;
       }
-      return reservation;
+      return StagedGrowth{.reservation = std::move(reservation)};
     };
-    auto blocks = reserve();
-    if (!blocks && shared_block_pool_ && pool == shared_block_pool_) {
+    auto growth = reserve();
+    if (!growth && shared_block_pool_ && pool == shared_block_pool_) {
       // Bound retries to the cache snapshot. Other threads may publish new
       // entries between attempts, but the planned append count stays fixed.
       size_t remaining_evictions = num_blocks_in_prefix_cache();
-      while (!blocks && remaining_evictions > 0 && reclaim_shared_cache()) {
+      while (!growth && remaining_evictions > 0 && reclaim_shared_cache()) {
         --remaining_evictions;
-        blocks = reserve();
+        growth = reserve();
       }
     }
-    if (!blocks) {
+    if (!growth) {
       return false;
     }
-    staged.emplace(id, StagedGrowth{std::move(*blocks), window.skipped_blocks});
+    staged.emplace(id, std::move(*growth));
   }
 
   // Retire borrowed window sources before publication can expose them again.
@@ -782,7 +872,7 @@ bool CompositeBlockManager::allocate_sequence(Sequence* seq,
       continue;
     }
     if (uses_recurrent_slots(leaf.cache_retention())) {
-      leaf.commit_for_sequence(seq, kv_state, reserved);
+      commit_recurrent_growth(leaf, kv_state, growth.checkpoint);
     }
     kv_state.add_blocks(id, std::move(reserved).take_blocks());
   }
@@ -1314,7 +1404,13 @@ CacheGrowthRequirements CompositeBlockManager::cache_growth_requirements(
               leaf, sequence, state, num_tokens, decoder_window(options_))
               .live_blocks;
     } else if (uses_recurrent_slots(leaf.cache_retention())) {
-      growth = leaf.cache_growth_requirements(sequence, state, num_tokens);
+      const auto plan = plan_recurrent_growth(leaf, sequence, state);
+      growth.additional_blocks =
+          plan.can_advance_with(/*allocated_slots=*/0) ? 0 : 1;
+      // Admission reports the upper bound without hashing or probing the index.
+      growth.optional_blocks =
+          plan.additional_slots(/*checkpoint_cached=*/false) -
+          growth.additional_blocks;
     } else {
       growth.additional_blocks =
           append_block_count(leaf, current.logical_blocks, num_tokens);

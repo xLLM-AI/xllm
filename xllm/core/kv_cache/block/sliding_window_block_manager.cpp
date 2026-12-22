@@ -38,8 +38,8 @@ SlidingWindowBlockManager::reserve_window_blocks(size_t count,
   if (blocks.size() != count) {
     return std::nullopt;
   }
-  return CacheGrowthReservation(
-      std::move(blocks), std::nullopt, std::move(recycled_positions));
+  return CacheGrowthReservation(std::move(blocks),
+                                std::move(recycled_positions));
 }
 
 bool SlidingWindowBlockManager::allocate_for_prefetch(Sequence* seq,

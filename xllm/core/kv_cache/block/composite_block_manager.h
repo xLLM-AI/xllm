@@ -18,14 +18,17 @@ limitations under the License.
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
 #include "core/kv_cache/block/block_manager.h"
+#include "core/kv_cache/layout/cache_growth_requirements.h"
 #include "core/kv_cache/prefix/prefix_cache_producer.h"
 
 namespace xllm {
 
+class KVCacheState;
 class VmmKVPageAllocator;
 
 // Owns resource leaves by stable partition identity. Legacy worker-slot views

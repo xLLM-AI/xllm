@@ -20,44 +20,28 @@ limitations under the License.
 #include <vector>
 
 #include "core/kv_cache/block/block_manager_impl.h"
-#include "core/kv_cache/layout/recurrent_state_growth_plan.h"
 #include "util/hash_util.h"
 
 namespace xllm {
 
 class Sequence;
 
-// CompositeBlockManager leaf for Qwen3.5 GDN linear-state checkpoints.
-// Registered under BlockType::LINEAR, enable_prefix_cache=true.
-//
-// Inherits BlockManagerImpl for the slot id pool and prefix cache. The
-// inherited prefix_cache_ serves as the checkpoint index (LRU + eviction that
-// skips is_shared() slots). Hash domain is INDEPENDENT of the KV leaf — keys
-// are chained per prefill chunk (Sequence::update_linear_state_hashes), not
-// from KV block hashes.
-//
-// The id pool is unified: slot ids [1, num_slots) serve LIVE slots (held by a
-// sequence under composite_blocks_[LINEAR]) AND committed CHECKPOINT slots
-// (owned by prefix_cache_) interchangeably under reference counting. Slot 0 is
-// the inherited padding block.
+// Live recurrent slots and cached checkpoints share the same physical pool.
+// The composite supplies checkpoint hashes and chooses when to publish them.
 class LinearStateBlockManager final : public BlockManagerImpl {
  public:
   explicit LinearStateBlockManager(BlockManager::Options options);
   ~LinearStateBlockManager() override = default;
 
-  CacheBlockGrowthRequirements cache_growth_requirements(
-      const Sequence& sequence,
-      const KVCacheState& kv_state,
-      size_t num_tokens) const override;
-
-  std::optional<CacheGrowthReservation> reserve_for_sequence(
-      Sequence* seq,
-      const KVCacheState& kv_state,
-      size_t num_tokens) override;
-
-  void commit_for_sequence(Sequence* seq,
-                           KVCacheState& kv_state,
-                           const CacheGrowthReservation& reserved) override;
+  std::optional<CacheGrowthReservation> reserve_recurrent_slot(
+      const Slice<Block>& recyclable,
+      const void* placement_hint) override;
+  bool has_checkpoint(
+      const XXH3Key& hash,
+      const std::shared_ptr<PrefixCacheProducer>& consumer) const override;
+  void cache_checkpoint(
+      const Block& source,
+      const std::shared_ptr<PrefixCacheProducer>& producer) override;
 
   std::vector<Block> allocate_shared(
       const Slice<int32_t>& token_ids,
@@ -72,15 +56,7 @@ class LinearStateBlockManager final : public BlockManagerImpl {
       const MMData& mm_data = MMData(),
       const Slice<XXH3Key>& block_hashes = {},
       const std::shared_ptr<PrefixCacheProducer>& producer = {}) override;
-  // The pre-hashed cache(const std::vector<Block>&) primitive is reused
-  // verbatim for checkpoint insertion, so keep the base version instead of a
-  // bespoke one.
   using BlockManagerImpl::cache;
-
- private:
-  RecurrentStateGrowthPlan plan_state_growth(
-      const Sequence& sequence,
-      const KVCacheState& kv_state) const;
 };
 
 class HostLinearStateBlockManager final : public BlockManagerImpl {
