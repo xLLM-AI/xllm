@@ -76,6 +76,70 @@ void require_eager_single_request(const char* pipeline) {
   CHECK_EQ(DiTConfig::get_instance().max_requests_per_batch(), 1);
 }
 
+void validate_flux2(const DiTModelContext& context) {
+  require_eager_single_request("Python FLUX.2");
+  const DiTConfig& config = DiTConfig::get_instance();
+  const ParallelArgs& parallel = context.get_parallel_args();
+  CHECK(!config.dit_laser_attention_enabled() &&
+        !config.dit_sparse_attention_enabled())
+      << "Python FLUX.2 requires dense attention";
+  CHECK(parallel.world_size() == parallel.tp_size() &&
+        parallel.vae_size() == 1 && parallel.text_encoder_tp_size() == 1 &&
+        (parallel.tp_size() == 1 || parallel.dit_tp_group_ != nullptr))
+      << "Python FLUX.2 supports tensor parallelism only";
+  CHECK(context.get_quant_args("transformer").quant_method().empty())
+      << "Python FLUX.2 requires dense floating point weights";
+}
+
+const char* validate_flux2_request(const DiTRequestParams& params) {
+  const auto& generation = params.generation_params;
+  const auto& input = params.input_params;
+  if (params.request_kind != DiTRequestKind::kImage ||
+      generation.num_images_per_prompt != 1 ||
+      input.media_sources.size() != 0) {
+    return "Python FLUX.2 requires text-to-image input and one output image";
+  }
+  if (generation.num_inference_steps > 1000) {
+    return "Python FLUX.2 supports at most 1000 inference steps";
+  }
+  // Each token contains a 2x2 patch after 8x VAE downsampling.
+  constexpr int64_t kPatch = 16;
+  if (generation.height % kPatch != 0 || generation.width % kPatch != 0 ||
+      !std::isfinite(generation.guidance_scale)) {
+    return "Python FLUX.2 requires 16-aligned dimensions and finite "
+           "guidance_scale";
+  }
+  if (generation.true_cfg_scale != 1.0f || !input.negative_prompt.empty() ||
+      !input.negative_prompt_2.empty()) {
+    return "Python FLUX.2 does not support true CFG or negative prompts";
+  }
+
+  // Mistral supplies the hidden states of layers 10, 20 and 30.
+  const auto embed = input.tensor_sources.get("prompt_embed");
+  if (!embed || !embed->is_floating_point() || embed->dim() != 3 ||
+      embed->size(0) != 3 || embed->size(1) < 1 || embed->size(1) > 512 ||
+      embed->size(2) != 5120) {
+    return "Python FLUX.2 requires floating point prompt_embed [3, 1..512, "
+           "5120]";
+  }
+  for (const NamedTensor& source : input.tensor_sources.entries()) {
+    if (source.name == "prompt_embed") {
+      continue;
+    }
+    if (source.name != "latent") {
+      return "Unsupported tensor source for Python FLUX.2";
+    }
+    const torch::Tensor& latent = source.tensor;
+    if (!latent.is_floating_point() || latent.dim() != 3 ||
+        latent.size(0) != 128 || latent.size(1) != generation.height / kPatch ||
+        latent.size(2) != generation.width / kPatch) {
+      return "Python FLUX.2 latent must be floating point [128, height/16, "
+             "width/16]";
+    }
+  }
+  return nullptr;
+}
+
 void validate_wan_i2v(const DiTModelContext& context) {
   const DiTConfig& config = DiTConfig::get_instance();
   const ParallelArgs& parallel = context.get_parallel_args();
@@ -481,6 +545,9 @@ const char* validate_flux_fill_request(const DiTRequestParams& params) {
 // _class_name when the C++ registry knows it, by the model id otherwise.
 const std::unordered_map<std::string, DiTModelPolicy>& policy_table() {
   static const std::unordered_map<std::string, DiTModelPolicy> table = {
+      {"Flux2Pipeline",
+       {.validate = validate_flux2,
+        .validate_request = validate_flux2_request}},
       {"WanImageToVideoPipeline",
        {.cache_dit = true,
         .online_quantization = true,
