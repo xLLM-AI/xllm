@@ -11,6 +11,7 @@ Wan2.2 I2V 在昇腾 NPU 上使用 Python 组图，需设置 `--model_impl=pytho
 使用 `Wan-AI/Wan2.2-I2V-A14B-Diffusers` 非量化权重和 UniPC 流匹配调度器。
 按[昇腾 NPU 环境指南](/zh/hardware/ascend_npu/)安装 xLLM wheel，
 Python 依赖与 [Wan2.1 I2V](/zh/cookbook/diffusion_models/wan/wan2_1/) 相同。
+下例启用了 Laser Attention，需要安装 MindIE-SD。
 Wan2.2 通过 VAE 编码输入图像，无需 CLIP 图像编码器和图像处理器。
 
 模型根目录需包含 `model_index.json` 以及 `transformer`、`transformer_2`、

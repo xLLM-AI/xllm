@@ -37,7 +37,6 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 N=4 TP=4 SP=1
 export OMP_NUM_THREADS=8 HCCL_BUFFSIZE=256
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=mindiesd
 
 xllm serve \
   --nnodes="$N" --backend=dit --model="$MODEL_PATH" --model_id=minimax-h3 \

@@ -6,13 +6,11 @@ from importlib.util import find_spec
 from pathlib import Path
 
 
-def configure_mindiesd_ops(*, required: bool) -> None:
+def configure_mindiesd_ops() -> None:
     """Register MindIE-SD vendor paths before the NPU runtime initializes."""
     mindiesd_import = find_spec("mindiesd")
     if mindiesd_import is None or mindiesd_import.origin is None:
-        if required:
-            raise ModuleNotFoundError("The selected DiT attention implementation requires mindiesd")
-        return
+        raise ModuleNotFoundError("The selected DiT attention implementation requires mindiesd")
 
     vendors = Path(mindiesd_import.origin).resolve().parent / "ops" / "vendors"
     paths = [str(vendors / name) for name in ("customize_transformer", "aie_ascendc", "customize")]

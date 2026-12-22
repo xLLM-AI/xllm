@@ -85,7 +85,7 @@ def _check_wan_rainfusion(_: int) -> None:
 
     from xllm.python import configure_mindiesd_ops
 
-    configure_mindiesd_ops(required=True)
+    configure_mindiesd_ops()
     kernel = prepare_operation(
         WAN_RAINFUSION_OPERATION.contract.operation, "npu", "eager", WAN_RAINFUSION_OPERATION.implementations[0]
     )

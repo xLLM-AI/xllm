@@ -193,7 +193,7 @@ if("ascend950" IN_LIST ASCEND_COMPUTE_UNIT)
         "${reshape_a5_host}/reshape_and_cache_a5_tiling.cpp"
     )
 endif()
-set(native_components laser_attention replace_token dispatch_ffn_combine)
+set(native_components replace_token dispatch_ffn_combine)
 if("ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT OR "ascend950" IN_LIST ASCEND_COMPUTE_UNIT)
     list(APPEND native_components dispatch_gmm_combine_decode)
 endif()
@@ -523,10 +523,6 @@ if(reshape_a5_api)
         OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations -Werror)
 endif()
 
-npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelLaserAttention
-    KERNEL_DIR laser_attention/op_kernel KERNEL_FILE xllm_kernel_laser_attention.cpp)
-npu_op_kernel_options(ascendc_kernels XllmKernelLaserAttention
-    OPTIONS --cce-auto-sync=off -Wno-deprecated-declarations -Werror -fpermissive)
 npu_op_kernel_sources(ascendc_kernels OP_TYPE XllmKernelReplaceToken
     KERNEL_DIR replace_token/op_kernel KERNEL_FILE xllm_kernel_replace_token.cpp)
 npu_op_kernel_options(ascendc_kernels XllmKernelReplaceToken
