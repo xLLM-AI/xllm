@@ -96,6 +96,14 @@ PYBIND11_MODULE(xllm_export, m) {
                      &Options::enable_chunked_prefill_)
       .def_readwrite("enable_dp_fair_token_budget",
                      &Options::enable_dp_fair_token_budget_)
+      .def_readwrite("enable_mix_batch", &Options::enable_mix_batch_)
+      .def_readwrite("prefill_scheduling_memory_usage_threshold",
+                     &Options::prefill_scheduling_memory_usage_threshold_)
+      .def_readwrite("chunked_match_frequency",
+                     &Options::chunked_match_frequency_)
+      .def_readwrite("aggressive_coeff", &Options::aggressive_coeff_)
+      .def_readwrite("enable_starve_prevent", &Options::enable_starve_prevent_)
+      .def_readwrite("starve_threshold", &Options::starve_threshold_)
       .def_readwrite("enable_flashcomm1", &Options::enable_flashcomm1_)
       .def_readwrite("flashcomm1_min_prefill_tokens",
                      &Options::flashcomm1_min_prefill_tokens_)

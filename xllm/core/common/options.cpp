@@ -94,6 +94,8 @@ void Options::validate() const {
   CHECK_GE(kv_split_size(), 0)
       << "kv_split_size must be nonnegative; 0 follows cp_size";
   CHECK_GT(block_size(), 0) << "block_size must be positive";
+  CHECK_GT(chunked_match_frequency(), 0)
+      << "chunked_match_frequency must be positive";
   CHECK_LE(static_cast<int64_t>(block_size()) * kv_split_size_effective(),
            std::numeric_limits<int32_t>::max())
       << "logical KV block size must fit in int32_t";
@@ -276,6 +278,13 @@ std::string Options::to_string() const {
      << ", task_type: " << task_type() << ", enable_mla: " << enable_mla()
      << ", enable_chunked_prefill: " << enable_chunked_prefill()
      << ", enable_dp_fair_token_budget: " << enable_dp_fair_token_budget()
+     << ", enable_mix_batch: " << enable_mix_batch()
+     << ", prefill_scheduling_memory_usage_threshold: "
+     << prefill_scheduling_memory_usage_threshold()
+     << ", chunked_match_frequency: " << chunked_match_frequency()
+     << ", aggressive_coeff: " << aggressive_coeff()
+     << ", enable_starve_prevent: " << enable_starve_prevent()
+     << ", starve_threshold: " << starve_threshold()
      << ", enable_flashcomm1: " << enable_flashcomm1()
      << ", flashcomm1_min_prefill_tokens: " << flashcomm1_min_prefill_tokens()
      << ", enable_mmrs_fusion: " << enable_mmrs_fusion()

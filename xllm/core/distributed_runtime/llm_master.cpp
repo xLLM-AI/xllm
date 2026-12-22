@@ -39,7 +39,6 @@ limitations under the License.
 #include "core/framework/config/load_config.h"
 #include "core/framework/config/parallel_config.h"
 #include "core/framework/config/parallel_config_validation.h"
-#include "core/framework/config/scheduler_config.h"
 #include "core/framework/config/service_config.h"
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model_loader/hf_model_args.h"
@@ -64,7 +63,6 @@ namespace xllm {
 
 LLMMaster::LLMMaster(const Options& options)
     : Master(options), master_status_(options.master_status()) {
-  const SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();
 #if defined(USE_NPU)
   resolve_npu_kernel_backend(&options_, /*model_component=*/"causal_lm");
 #endif
@@ -200,13 +198,13 @@ LLMMaster::LLMMaster(const Options& options)
       .dp_size(options_.dp_size())
       .cp_size(options_.cp_size())
       .kv_split_size(options_.kv_split_size_effective())
-      .enable_mix_batch(scheduler_config.enable_mix_batch())
+      .enable_mix_batch(options_.enable_mix_batch())
       .prefill_scheduling_memory_usage_threshold(
-          scheduler_config.prefill_scheduling_memory_usage_threshold())
-      .chunked_match_frequency(scheduler_config.chunked_match_frequency())
-      .aggressive_coeff(scheduler_config.aggressive_coeff())
-      .enable_starve_prevent(scheduler_config.enable_starve_prevent())
-      .starve_threshold(scheduler_config.starve_threshold())
+          options_.prefill_scheduling_memory_usage_threshold())
+      .chunked_match_frequency(options_.chunked_match_frequency())
+      .aggressive_coeff(options_.aggressive_coeff())
+      .enable_starve_prevent(options_.enable_starve_prevent())
+      .starve_threshold(options_.starve_threshold())
       .enable_disagg_pd(options_.enable_disagg_pd())
       .enable_schedule_overlap(options_.enable_schedule_overlap())
       .enable_chunked_prefill(options_.enable_chunked_prefill())
