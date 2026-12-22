@@ -226,10 +226,12 @@ def test_processor_fused_rotary_matches_fp32_path() -> None:
 @pytest.mark.parametrize("with_rotary", [False, True])
 @pytest.mark.parametrize("projections", [(), ("to_q", "to_k"), ("to_q", "to_k", "to_v")])
 def test_sp_overlap_matches_synchronous_wan_attention(with_rotary: bool, projections: tuple[str, ...]) -> None:
+    from xllm_kernel.ops.positional_encoding._triton.wan_rotary_mul import wan_rotary_mul
+
     from xllm.python.kernels_npu import quantization
 
     torch.manual_seed(42)
-    attn = WanAttention(dim=256, heads=2, dim_head=128, added_kv_proj_dim=256).to(device="npu:0", dtype=torch.bfloat16)
+    attn = WanAttention(dim=512, heads=4, dim_head=128, added_kv_proj_dim=512).to(device="npu:0", dtype=torch.bfloat16)
     tp = TensorParallel(0, 1, _identity, _identity)
     for name in projections:
         base = getattr(attn, name)
@@ -238,8 +240,8 @@ def test_sp_overlap_matches_synchronous_wan_attention(with_rotary: bool, project
         layer.bias = base.bias
         setattr(attn, name, layer)
     shared = len(projections) == 3
-    states = torch.randn(1, 20, 256, dtype=torch.bfloat16, device="npu:0")
-    context = torch.randn(1, 769, 256, dtype=torch.bfloat16, device="npu:0")
+    states = torch.randn(1, 20, 512, dtype=torch.bfloat16, device="npu:0")
+    context = torch.randn(1, 769, 512, dtype=torch.bfloat16, device="npu:0")
     angles = torch.randn(1, 20, 1, 64, device="npu:0").repeat_interleave(2, dim=-1)
     rotary = (angles.cos(), angles.sin()) if with_rotary else None
     pending = False
@@ -267,7 +269,11 @@ def test_sp_overlap_matches_synchronous_wan_attention(with_rotary: bool, project
         return wait
 
     reference = _WanAttentionProcessor(SequenceParallel(0, 2, _identity, exchange), quantized_qkv=shared)
-    overlap = _WanAttentionProcessor(SequenceParallel(0, 2, _identity, exchange, async_exchange), quantized_qkv=shared)
+    overlap = _WanAttentionProcessor(
+        SequenceParallel(0, 2, _identity, exchange, async_exchange),
+        rotary=partial(wan_rotary_mul, sp_size=2),
+        quantized_qkv=shared,
+    )
     reference.live_rows = overlap.live_rows = 39
 
     def run(processor: _WanAttentionProcessor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -285,6 +291,14 @@ def test_sp_overlap_matches_synchronous_wan_attention(with_rotary: bool, project
 
     with torch.no_grad():
         expected = run(reference)
+        if with_rotary:
+            synchronous = _WanAttentionProcessor(
+                SequenceParallel(0, 2, _identity, exchange),
+                rotary=partial(wan_rotary_mul, sp_size=2),
+                quantized_qkv=shared,
+            )
+            synchronous.live_rows = reference.live_rows
+            torch.testing.assert_close(run(synchronous), expected, atol=0, rtol=0)
         torch.testing.assert_close(run(overlap), expected, atol=0, rtol=0)
         assert completed == 2
 

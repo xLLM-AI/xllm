@@ -125,14 +125,15 @@ OPERATIONS = (
 )
 
 
-def wan_rotary_mul(value: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+def wan_rotary_mul(value: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor], *, sp_size: int = 1) -> torch.Tensor:
     """Apply Wan's FP32 interleaved RoPE directly to BF16 [B,T,H,128].
 
     FP32 cosine/sine tables have shape [1,T,1,128]. Products and addition
-    retain FP32 rounding before the final BF16 cast. The fresh contiguous
-    output can enter the SP exchange without another materialization.
+    retain FP32 rounding before the final BF16 cast. For B=1 and sp_size>1,
+    return [1,T,sp_size,H*128/sp_size] with contiguous per-rank send buffers.
+    Otherwise return contiguous [B,T,H,128].
     """
-    return WAN_ROTARY_MUL_OPERATION.get_prepared().function(value, rotary)
+    return WAN_ROTARY_MUL_OPERATION.get_prepared().function(value, rotary, sp_size=sp_size)
 
 
 def rms_norm_rotary(

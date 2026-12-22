@@ -197,7 +197,7 @@ class _WanAttentionProcessor:
             # Wait after the next projection so only one exchange is in flight.
             if rotary_emb is not None:
                 query = self._rotary(query, rotary_emb)
-            wait_query = async_exchange(query.contiguous(), True)
+            wait_query = async_exchange(query, True)
             del query
         key = attn.norm_k(project(attn.to_k) if shared_quant else attn.to_k(context)).unflatten(-1, (attn.heads, -1))
         if async_exchange is not None:
@@ -205,7 +205,7 @@ class _WanAttentionProcessor:
                 key = self._rotary(key, rotary_emb)
             query = wait_query()
             del wait_query
-            wait_key = async_exchange(key.contiguous(), True)
+            wait_key = async_exchange(key, True)
             del key
         value = (project(attn.to_v) if shared_quant else attn.to_v(context)).unflatten(-1, (attn.heads, -1))
         if shared_quant:
@@ -217,15 +217,19 @@ class _WanAttentionProcessor:
         elif rotary_emb is not None:
             query = self._rotary(query, rotary_emb)
             key = self._rotary(key, rotary_emb)
-        if async_exchange is not None and self.rainfusion is not None and query.size(2) == 10:
-            output = self._overlap_rainfusion(query, key, value, async_exchange)
-        elif encoder_hidden_states is None:
+        if encoder_hidden_states is None:
             if async_exchange is None:
-                query = self._sp.exchange(query.contiguous(), True)
-                key = self._sp.exchange(key.contiguous(), True)
-            value = self._sp.exchange(value.contiguous(), True)
-            output = _attention(query, key, value, self.live_rows, laser=self._laser, rainfusion=self.rainfusion)
-            output = self._sp.exchange(output, False)
+                query = self._sp.exchange(query, True)
+                key = self._sp.exchange(key, True)
+            # RoPE folds the heads for each SP destination into the channel dimension.
+            query = query.view(value.size(0), -1, attn.heads // self._sp.size, value.size(-1))
+            key = key.view_as(query)
+            if async_exchange is not None and self.rainfusion is not None and query.size(2) == 10:
+                output = self._overlap_rainfusion(query, key, value, async_exchange)
+            else:
+                value = self._sp.exchange(value.contiguous(), True)
+                output = _attention(query, key, value, self.live_rows, laser=self._laser, rainfusion=self.rainfusion)
+                output = self._sp.exchange(output, False)
         else:
             output = _attention(query, key, value, bsnd=self._quantized_qkv_enabled)
         if image_states is not None:
@@ -491,6 +495,8 @@ def load_transformer(
     norm_modulation = prepared["wan_layer_norm_modulation"]
     gated_residual = prepared["wan_gated_residual"].function
     rotary = prepared["wan_rotary_mul"].function
+    if sp.size > 1:
+        rotary = partial(rotary, sp_size=sp.size)
     logger.info("Wan RoPE kernel: %s", prepared["wan_rotary_mul"].spec.name)
     logger.info("Wan block kernels: %s", {name: prepared[name].spec.name for name in operations[:2]})
     rms_norm = None
