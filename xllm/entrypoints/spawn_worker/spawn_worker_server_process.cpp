@@ -66,8 +66,7 @@ int main(int argc, char* argv[]) {
   auto& kv_cache_config = xllm::KVCacheConfig::get_instance();
   kv_cache_config.block_size(*block_size)
       .kv_cache_dtype(argv[protocol::kKvCacheDtypeArgumentIndex])
-      .indexer_cache_dtype(indexer_cache_dtype)
-      .enable_prefix_cache(*enable_prefix_cache);
+      .indexer_cache_dtype(indexer_cache_dtype);
   kv_cache_config.validate();
 
   const int32_t global_rank = atoi(argv[3]);
@@ -293,7 +292,7 @@ int main(int argc, char* argv[]) {
       .enable_graph_mode_decode_no_padding(enable_graph_mode_decode_no_padding)
       .enable_prefill_piecewise_graph(enable_prefill_piecewise_graph)
       .max_tokens_for_graph_mode(max_tokens_for_graph_mode)
-      .enable_prefix_cache(kv_cache_config.enable_prefix_cache())
+      .enable_prefix_cache(*enable_prefix_cache)
       .task_type(task_type)
       .enable_return_mm_full_embeddings(*enable_return_mm_full_embeddings)
       .instance_role(instance_role)

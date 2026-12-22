@@ -15,8 +15,7 @@ limitations under the License.
 
 #pragma once
 
-#include "core/framework/config/kv_cache_config.h"
-#include "deepseek_v2.h"
+#include "models/llm/deepseek_v2.h"
 
 namespace xllm {
 
@@ -29,7 +28,7 @@ class DeepseekV3ForCausalLMImpl
     // Check if prefix cache or chunked prefill is enabled for unsupported
     // models. DCU DeepSeek context prefill is handled by the DCU
     // attention implementation.
-    CHECK(!::xllm::KVCacheConfig::get_instance().enable_prefix_cache())
+    CHECK(!context.enable_prefix_cache())
         << "deepseek_v3 have not supported "
            "enable_prefix_cache yet. Please disable it.";
     CHECK(!context.enable_chunked_prefill())
