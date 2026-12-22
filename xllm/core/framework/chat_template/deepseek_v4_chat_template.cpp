@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "core/framework/chat_template/deepseek_v4_chat_template.h"
 
+#include <absl/strings/str_cat.h>
 #include <absl/strings/str_join.h>
 #include <absl/strings/str_replace.h>
 #include <glog/logging.h>
@@ -23,6 +24,7 @@ limitations under the License.
 #include <cstdint>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -39,13 +41,10 @@ constexpr const char* kBosToken = "<｜begin▁of▁sentence｜>";
 constexpr const char* kEosToken = "<｜end▁of▁sentence｜>";
 constexpr const char* kThinkingStartToken = "<think>";
 constexpr const char* kThinkingEndToken = "</think>";
-constexpr const char* kDsmlToken = "｜DSML｜";
 
 constexpr const char* kUserSpToken = "<｜User｜>";
 constexpr const char* kAssistantSpToken = "<｜Assistant｜>";
 constexpr const char* kLatestReminderSpToken = "<｜latest_reminder｜>";
-
-constexpr const char* kToolCallsBlockName = "tool_calls";
 
 // Task special tokens
 const std::unordered_map<std::string, std::string>& task_sp_tokens() {
@@ -70,10 +69,10 @@ constexpr const char* kToolsTemplate =
     "You have access to a set of tools to help "
     "answer the user's question. You can invoke "
     "tools by writing a "
-    "\"<{dsml_token}tool_calls>\" block like the "
+    "\"<{dsml_token}{calls}>\" block like the "
     "following:\n"
     "\n"
-    "<{dsml_token}tool_calls>\n"
+    "<{dsml_token}{calls}>\n"
     "<{dsml_token}invoke name=\"$TOOL_NAME\">\n"
     "<{dsml_token}parameter "
     "name=\"$PARAMETER_NAME\" "
@@ -85,7 +84,7 @@ constexpr const char* kToolsTemplate =
     "<{dsml_token}invoke name=\"$TOOL_NAME2\">\n"
     "...\n"
     "</{dsml_token}invoke>\n"
-    "</{dsml_token}tool_calls>\n"
+    "</{dsml_token}{calls}>\n"
     "\n"
     "String parameters should be specified as is "
     "and set `string=\"true\"`. For all other types "
@@ -178,39 +177,6 @@ constexpr const char* kRoleDirectSearchResults = "direct_search_results";
 // Utility Functions
 // ============================================================
 
-std::string to_json(const nlohmann::ordered_json& value) {
-  try {
-    return value.dump(
-        /*indent=*/-1,
-        /*indent_char=*/' ',
-        /*ensure_ascii=*/false,
-        nlohmann::json::error_handler_t::replace);
-  } catch (const std::exception&) {
-    return value.dump(
-        /*indent=*/-1,
-        /*indent_char=*/' ',
-        /*ensure_ascii=*/true,
-        nlohmann::json::error_handler_t::replace);
-  }
-}
-
-nlohmann::ordered_json parse_json_object_or_empty(const std::string& text) {
-  if (text.empty()) {
-    return nlohmann::ordered_json::object();
-  }
-  try {
-    nlohmann::ordered_json parsed = nlohmann::json::parse(text);
-    if (parsed.is_object()) {
-      return parsed;
-    }
-    return nlohmann::ordered_json::object();
-  } catch (const std::exception&) {
-    nlohmann::ordered_json fallback = nlohmann::ordered_json::object();
-    fallback["arguments"] = text;
-    return fallback;
-  }
-}
-
 bool get_thinking_enabled(const nlohmann::ordered_json& kwargs) {
   if (kwargs.contains("thinking") && kwargs["thinking"].is_boolean()) {
     return kwargs["thinking"].get<bool>();
@@ -295,9 +261,48 @@ std::string get_thinking_mode(const nlohmann::ordered_json& kwargs) {
                                       : kThinkingModeChat;
 }
 
-nlohmann::ordered_json tool_calls_from_openai_format(
+}  // namespace
+
+std::string DeepseekV4ChatTemplate::to_json(
+    const nlohmann::ordered_json& value) const {
+  return value.dump(/*indent=*/-1,
+                    /*indent_char=*/' ',
+                    /*ensure_ascii=*/false,
+                    nlohmann::json::error_handler_t::replace);
+}
+
+nlohmann::ordered_json DeepseekV4ChatTemplate::parse_tool_arguments(
+    const std::string& text) const {
+  if (text.empty()) {
+    return nlohmann::ordered_json::object();
+  }
+  // V4 renders historical parameters in sorted key order.
+  nlohmann::ordered_json parsed =
+      nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
+  if (parsed.is_discarded()) {
+    return {{"arguments", text}};
+  }
+  if (parsed.is_object()) {
+    return parsed;
+  }
+  return nlohmann::ordered_json::object();
+}
+
+std::optional<nlohmann::ordered_json> DeepseekV4ChatTemplate::tool_schema(
+    const JsonFunction& function) const {
+  nlohmann::ordered_json schema;
+  schema["name"] = function.name;
+  schema["description"] = function.description;
+  schema["parameters"] = function.parameters;
+  if (function.defer_loading.has_value()) {
+    schema["defer_loading"] = *function.defer_loading;
+  }
+  return schema;
+}
+
+nlohmann::ordered_json DeepseekV4ChatTemplate::tool_calls_from_openai_format(
     const Message::ToolCallVec& tool_calls,
-    size_t& prompt_capacity) {
+    size_t& prompt_capacity) const {
   nlohmann::ordered_json out = nlohmann::ordered_json::array();
   out.get_ref<nlohmann::ordered_json::array_t&>().reserve(tool_calls.size());
   for (const Message::ToolCall& tc : tool_calls) {
@@ -306,50 +311,53 @@ nlohmann::ordered_json tool_calls_from_openai_format(
     nlohmann::ordered_json item;
     item["id"] = tc.id;
     item["name"] = tc.function.name;
-    item["arguments"] = parse_json_object_or_empty(tc.function.arguments);
+    item["arguments"] = parse_tool_arguments(tc.function.arguments);
     out.emplace_back(std::move(item));
   }
   return out;
 }
 
-std::string encode_arguments_to_dsml(const nlohmann::ordered_json& tool_call) {
-  const auto arguments_it = tool_call.find("arguments");
-  if (arguments_it == tool_call.end()) {
-    return "";
-  }
-  const nlohmann::ordered_json* arguments = &*arguments_it;
-  nlohmann::ordered_json parsed_arguments;
-  if (arguments->is_string()) {
-    parsed_arguments =
-        parse_json_object_or_empty(arguments->get_ref<const std::string&>());
-    arguments = &parsed_arguments;
-  }
+std::string DeepseekV4ChatTemplate::encode_arguments_to_dsml(
+    const nlohmann::ordered_json& arguments) const {
   std::ostringstream oss;
   bool first = true;
-  for (auto it = arguments->begin(); it != arguments->end(); ++it) {
+  for (auto it = arguments.begin(); it != arguments.end(); ++it) {
     if (!first) {
       oss << "\n";
     }
     first = false;
     const nlohmann::ordered_json& value = it.value();
     bool is_string = value.is_string();
-    oss << "<" << kDsmlToken << "parameter name=\"" << it.key()
+    oss << "<" << format_.dsml_prefix << "parameter name=\"" << it.key()
         << "\" string=\"" << (is_string ? "true" : "false") << "\">";
     if (is_string) {
       oss << value.get_ref<const std::string&>();
     } else {
       oss << to_json(value);
     }
-    oss << "</" << kDsmlToken << "parameter>";
+    oss << "</" << format_.dsml_prefix << "parameter>";
   }
   return oss.str();
 }
 
-int32_t find_last_user_index(const nlohmann::ordered_json& messages) {
+bool DeepseekV4ChatTemplate::starts_user_turn(
+    const nlohmann::ordered_json& message,
+    int32_t /*index*/) const {
+  const auto& role = message.at("role");
+  return role == kRoleUser || role == kRoleDeveloper;
+}
+
+bool DeepseekV4ChatTemplate::prompts_assistant(std::string_view role,
+                                               int32_t /*index*/,
+                                               bool /*last*/) const {
+  return role == kRoleUser || role == kRoleDeveloper;
+}
+
+int32_t DeepseekV4ChatTemplate::find_last_user_index(
+    const nlohmann::ordered_json& messages) const {
   for (int32_t idx = static_cast<int32_t>(messages.size()) - 1; idx >= 0;
        --idx) {
-    std::string role = messages[idx].value("role", "");
-    if (role == kRoleUser || role == kRoleDeveloper) {
+    if (starts_user_turn(messages[idx], idx)) {
       return idx;
     }
   }
@@ -360,41 +368,45 @@ int32_t find_last_user_index(const nlohmann::ordered_json& messages) {
 // Tool Rendering
 // ============================================================
 
-std::string render_tools(const nlohmann::ordered_json& tools) {
+std::string DeepseekV4ChatTemplate::render_tools(
+    const nlohmann::ordered_json& tools) const {
   std::vector<std::string> schemas;
   schemas.reserve(tools.size());
-  for (const nlohmann::ordered_json& tool : tools) {
-    const auto function = tool.find("function");
-    if (function != tool.end()) {
-      schemas.emplace_back(to_json(*function));
-    }
+  for (const auto& schema : tools) {
+    schemas.emplace_back(to_json(schema));
   }
   return absl::StrReplaceAll(std::string(kToolsTemplate),
                              {{"{tool_schemas}", absl::StrJoin(schemas, "\n")},
-                              {"{dsml_token}", kDsmlToken},
+                              {"{calls}", format_.calls},
+                              {"{dsml_token}", format_.dsml_prefix},
                               {"{thinking_start_token}", kThinkingStartToken},
                               {"{thinking_end_token}", kThinkingEndToken}});
 }
 
-std::string render_tool_calls(const nlohmann::ordered_json& tool_calls) {
-  if (tool_calls.empty()) {
-    return "";
-  }
+std::string DeepseekV4ChatTemplate::render_tool_calls(
+    const nlohmann::ordered_json& tool_calls) const {
   std::vector<std::string> chunks;
   chunks.reserve(tool_calls.size());
   for (const nlohmann::ordered_json& tc : tool_calls) {
-    std::string invoke =
-        absl::StrReplaceAll(std::string(kToolCallTemplate),
-                            {{"{dsml_token}", kDsmlToken},
-                             {"{name}", tc.value("name", "")},
-                             {"{arguments}", encode_arguments_to_dsml(tc)}});
+    std::string invoke = absl::StrReplaceAll(
+        std::string(kToolCallTemplate),
+        {{"{dsml_token}", format_.dsml_prefix},
+         {"{name}", tc.value("name", "")},
+         {"{arguments}", encode_arguments_to_dsml(tc.at("arguments"))}});
     chunks.emplace_back(std::move(invoke));
   }
-  std::string block = std::string("<") + kDsmlToken + kToolCallsBlockName +
-                      ">\n" + absl::StrJoin(chunks, "\n") + "\n</" +
-                      kDsmlToken + kToolCallsBlockName + ">";
-  return "\n\n" + block;
+  return absl::StrCat("\n\n<",
+                      format_.dsml_prefix,
+                      format_.calls,
+                      ">\n",
+                      absl::StrJoin(chunks, "\n"),
+                      "\n</",
+                      format_.dsml_prefix,
+                      format_.calls,
+                      ">");
 }
+
+namespace {
 
 // ============================================================
 // Preprocessing: merge tool messages
@@ -538,8 +550,8 @@ nlohmann::ordered_json sort_tool_results_by_call_order(
 // Drop Thinking
 // ============================================================
 
-nlohmann::ordered_json drop_thinking_messages(nlohmann::ordered_json messages) {
-  const int32_t last_user_idx = find_last_user_index(messages);
+nlohmann::ordered_json drop_thinking_messages(nlohmann::ordered_json messages,
+                                              int32_t last_user_idx) {
   auto& message_array = messages.get_ref<nlohmann::ordered_json::array_t&>();
   size_t retained_count = 0;
 
@@ -604,7 +616,7 @@ DeepseekV4ChatTemplate::normalize_messages(
     } else {
       // The VLM Chat API also wraps text-only turns in content arrays.
       content = absl::StrJoin(std::get<MMContentVec>(message.content),
-                              "\n",
+                              format_.text_separator,
                               [](std::string* out, const MMContent& part) {
                                 out->append(part.text);
                               });
@@ -628,20 +640,18 @@ DeepseekV4ChatTemplate::normalize_messages(
     nlohmann::ordered_json tools_json = nlohmann::json::array();
     tools_json.get_ref<nlohmann::ordered_json::array_t&>().reserve(
         tools.size());
-    for (const xllm::JsonTool& tool : tools) {
+    for (const JsonTool& tool : tools) {
+      auto schema = tool_schema(tool.function);
+      if (!schema) {
+        continue;
+      }
       prompt_capacity +=
           tool.function.name.size() + tool.function.description.size() + 256;
-      nlohmann::ordered_json openai_tool;
-      openai_tool["type"] = "function";
-      nlohmann::ordered_json function;
-      function["name"] = tool.function.name;
-      function["description"] = tool.function.description;
-      function["parameters"] = tool.function.parameters;
-      if (tool.function.defer_loading.has_value()) {
-        function["defer_loading"] = *tool.function.defer_loading;
-      }
-      openai_tool["function"] = std::move(function);
-      tools_json.emplace_back(std::move(openai_tool));
+      tools_json.emplace_back(std::move(*schema));
+    }
+    if (tools_json.empty()) {
+      LOG(ERROR) << "At least one tool must be available in the prompt";
+      return std::nullopt;
     }
     auto system = std::find_if(out.begin(), out.end(), [](const auto& msg) {
       return msg.at("role") == kRoleSystem;
@@ -655,19 +665,25 @@ DeepseekV4ChatTemplate::normalize_messages(
   return out;
 }
 
-namespace {
-
-std::string render_message(const nlohmann::ordered_json& messages,
-                           int32_t index,
-                           int32_t last_user_idx,
-                           const std::string& thinking_mode,
-                           bool drop_thinking,
-                           const std::string& reasoning_effort,
-                           std::vector<size_t>& image_order) {
-  if (index < 0 || index >= static_cast<int32_t>(messages.size())) {
-    LOG(FATAL) << "Message index out of range";
+bool DeepseekV4ChatTemplate::configure_generation(
+    const ChatMessages& /*messages*/,
+    const nlohmann::ordered_json& kwargs,
+    RenderOptions& options) const {
+  if (options.thinking) {
+    options.effort_prompt = reasoning_effort_prompt(
+        resolve_reasoning_effort(get_reasoning_effort(kwargs)));
   }
+  return true;
+}
 
+std::string DeepseekV4ChatTemplate::render_message(
+    const nlohmann::ordered_json& messages,
+    int32_t index,
+    int32_t last_user_idx,
+    const RenderOptions& options,
+    std::vector<size_t>& image_order) const {
+  const bool last = index + 1 == static_cast<int32_t>(messages.size());
+  const bool continuing = last && options.final_turn == FinalTurn::CONTINUE;
   std::string prompt;
   const nlohmann::ordered_json& msg = messages[index];
   std::string role = msg.value("role", "");
@@ -684,10 +700,11 @@ std::string render_message(const nlohmann::ordered_json& messages,
   const bool has_response_format =
       response_format != msg.end() && !response_format->is_null();
 
-  // Reasoning effort prefix at index 0. reasoning_effort is already collapsed
-  // to a tier by resolve_reasoning_effort(); the "low" tier renders nothing.
-  if (index == 0 && thinking_mode == kThinkingModeThinking) {
-    prompt += reasoning_effort_prompt(reasoning_effort);
+  if (role == kRoleSystem || (index == 0 && !options.effort_prompt.empty())) {
+    prompt += format_.system;
+  }
+  if (index == 0) {
+    prompt += options.effort_prompt;
   }
 
   if (role == kRoleSystem) {
@@ -771,22 +788,23 @@ std::string render_message(const nlohmann::ordered_json& messages,
       tc_content = render_tool_calls(*tool_calls);
     }
 
-    bool prev_has_task = index - 1 >= 0 && messages[index - 1].contains("task");
-
-    if (thinking_mode == kThinkingModeThinking && !prev_has_task) {
-      if (!drop_thinking || index > last_user_idx) {
-        const auto reasoning_it = msg.find("reasoning");
-        const std::string& reasoning =
-            reasoning_it == msg.end()
-                ? empty_content
-                : reasoning_it->get_ref<const std::string&>();
-        prompt += reasoning;
+    const bool prev_has_task =
+        index > 0 && messages[index - 1].contains("task");
+    if (options.thinking && !prev_has_task &&
+        (!options.drop_thinking || index > last_user_idx)) {
+      const auto reasoning_it = msg.find("reasoning");
+      const std::string& reasoning =
+          reasoning_it == msg.end()
+              ? empty_content
+              : reasoning_it->get_ref<const std::string&>();
+      prompt += reasoning;
+      if (!continuing || reasoning.empty() || !content.empty() ||
+          !tc_content.empty()) {
         prompt += kThinkingEndToken;
       }
     }
 
-    bool wo_eos = msg.contains("wo_eos") && msg["wo_eos"].is_boolean() &&
-                  msg["wo_eos"].get<bool>();
+    const bool wo_eos = continuing || msg.value("wo_eos", false);
     prompt += content;
     prompt += tc_content;
     if (!wo_eos) {
@@ -797,8 +815,10 @@ std::string render_message(const nlohmann::ordered_json& messages,
   }
 
   // Transition: append Assistant + thinking token
-  if (index + 1 < static_cast<int32_t>(messages.size()) &&
-      messages[index + 1].value("role", "") != kRoleAssistant &&
+  if (last && options.final_turn != FinalTurn::GENERATE) {
+    return prompt;
+  }
+  if (!last && messages[index + 1].value("role", "") != kRoleAssistant &&
       messages[index + 1].value("role", "") != kRoleLatestReminder) {
     return prompt;
   }
@@ -817,33 +837,34 @@ std::string render_message(const nlohmann::ordered_json& messages,
       prompt += it->second;
     } else {
       prompt += kAssistantSpToken;
-      prompt += (thinking_mode != kThinkingModeThinking) ? kThinkingEndToken
-                                                         : kThinkingStartToken;
+      prompt += options.thinking ? kThinkingStartToken : kThinkingEndToken;
       prompt += it->second;
     }
-  } else if (role == kRoleUser || role == kRoleDeveloper) {
+  } else if (prompts_assistant(role, index, last)) {
     prompt += kAssistantSpToken;
-    if (!drop_thinking && thinking_mode == kThinkingModeThinking) {
-      prompt += kThinkingStartToken;
-    } else if (drop_thinking && thinking_mode == kThinkingModeThinking &&
-               index >= last_user_idx) {
-      prompt += kThinkingStartToken;
-    } else {
-      prompt += kThinkingEndToken;
-    }
+    const bool think =
+        options.thinking && (!options.drop_thinking || index >= last_user_idx);
+    prompt += think ? kThinkingStartToken : kThinkingEndToken;
   }
 
   return prompt;
 }
-
-}  // namespace
 
 // ============================================================
 // Public Interface
 // ============================================================
 
 DeepseekV4ChatTemplate::DeepseekV4ChatTemplate(std::string bos_token)
-    : bos_token_(bos_token.empty() ? kBosToken : std::move(bos_token)) {}
+    : DeepseekV4ChatTemplate(std::move(bos_token),
+                             PromptFormat{.system = "",
+                                          .dsml_prefix = "｜DSML｜",
+                                          .calls = "tool_calls",
+                                          .text_separator = "\n"}) {}
+
+DeepseekV4ChatTemplate::DeepseekV4ChatTemplate(std::string bos_token,
+                                               PromptFormat format)
+    : bos_token_(bos_token.empty() ? kBosToken : std::move(bos_token)),
+      format_(format) {}
 
 std::optional<std::string> DeepseekV4ChatTemplate::apply(
     const ChatMessages& messages) const {
@@ -873,25 +894,28 @@ DeepseekV4ChatTemplate::apply_with_generation_mode(
     if (!projected) {
       return std::nullopt;
     }
-    std::string thinking_mode = get_thinking_mode(chat_template_kwargs);
-    std::string reasoning_effort =
-        resolve_reasoning_effort(get_reasoning_effort(chat_template_kwargs));
+    // A request with tools retains reasoning across all turns.
+    const auto drop = chat_template_kwargs.find("drop_thinking");
+    RenderOptions options{
+        .thinking =
+            get_thinking_mode(chat_template_kwargs) == kThinkingModeThinking,
+        .drop_thinking = tools.empty() &&
+                         (drop == chat_template_kwargs.end() || *drop != false),
+        .effort_prompt = {}};
+    if (!configure_generation(messages, chat_template_kwargs, options)) {
+      return std::nullopt;
+    }
 
     // Preprocess: merge tool + sort
     nlohmann::ordered_json normalized =
         merge_tool_messages(std::move(*projected));
     normalized = sort_tool_results_by_call_order(std::move(normalized));
 
-    // V4 keeps reasoning whenever the request supplies tool definitions.
-    const auto drop = chat_template_kwargs.find("drop_thinking");
-    const bool drop_thinking =
-        tools.empty() && (drop == chat_template_kwargs.end() || *drop != false);
-
-    if (thinking_mode == kThinkingModeThinking && drop_thinking) {
-      normalized = drop_thinking_messages(std::move(normalized));
+    int32_t last_user_idx = find_last_user_index(normalized);
+    if (options.thinking && options.drop_thinking) {
+      normalized = drop_thinking_messages(std::move(normalized), last_user_idx);
+      last_user_idx = find_last_user_index(normalized);
     }
-
-    const int32_t last_user_idx = find_last_user_index(normalized);
     std::string prompt;
     std::vector<size_t> image_order;
     prompt.reserve(bos_token_.size() + prompt_capacity);
@@ -899,13 +923,8 @@ DeepseekV4ChatTemplate::apply_with_generation_mode(
 
     for (int32_t idx = 0; idx < static_cast<int32_t>(normalized.size());
          ++idx) {
-      prompt += render_message(normalized,
-                               idx,
-                               last_user_idx,
-                               thinking_mode,
-                               drop_thinking,
-                               reasoning_effort,
-                               image_order);
+      prompt +=
+          render_message(normalized, idx, last_user_idx, options, image_order);
     }
     const ChatTemplateGenerationMode mode = generation_mode_from_prompt(prompt);
     return ChatTemplateRenderResult{

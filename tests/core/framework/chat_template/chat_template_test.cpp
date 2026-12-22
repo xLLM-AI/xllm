@@ -57,15 +57,12 @@ TEST(ChatTemplateFactory, OnlyDeepseekV41AcceptsToolImages) {
   const auto rendered = v41->apply_with_generation_mode(
       messages, /*json_tools=*/{}, {{"thinking", false}});
   ASSERT_TRUE(rendered.has_value());
-  const auto expected =
-      v4->apply({Message("system", "Read the file."),
-                 Message("user", "/app/sample.png\nOne color only."),
-                 Message("assistant", "Reading."),
-                 Message("tool", std::string(kDeepseekImagePlaceholder))},
-                /*json_tools=*/{},
-                {{"thinking", false}});
-  ASSERT_TRUE(expected.has_value());
-  EXPECT_EQ(rendered->prompt.text(), *expected);
+  EXPECT_EQ(rendered->prompt.text(),
+            "<｜begin▁of▁sentence｜><｜System｜>Read the file."
+            "<｜User｜>/app/sample.png\n\nOne color only."
+            "<｜Assistant｜></think>Reading.<｜end▁of▁sentence｜>"
+            "<｜User｜><tool_result><｜deepseek_image｜></tool_result>"
+            "<｜Assistant｜></think>");
   EXPECT_EQ(rendered->image_order, (std::vector<size_t>{0}));
 }
 

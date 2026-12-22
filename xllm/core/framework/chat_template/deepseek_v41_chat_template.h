@@ -26,9 +26,22 @@ inline constexpr std::string_view kDeepseekImagePlaceholder =
 
 class DeepseekV41ChatTemplate final : public DeepseekV4ChatTemplate {
  public:
-  using DeepseekV4ChatTemplate::DeepseekV4ChatTemplate;
+  explicit DeepseekV41ChatTemplate(std::string bos_token = {});
 
  private:
+  bool configure_generation(const ChatMessages& messages,
+                            const nlohmann::ordered_json& kwargs,
+                            RenderOptions& options) const override;
+  std::string to_json(const nlohmann::ordered_json& value) const override;
+  nlohmann::ordered_json parse_tool_arguments(
+      const std::string& text) const override;
+  std::optional<nlohmann::ordered_json> tool_schema(
+      const JsonFunction& function) const override;
+  bool starts_user_turn(const nlohmann::ordered_json& message,
+                        int32_t index) const override;
+  bool prompts_assistant(std::string_view role,
+                         int32_t index,
+                         bool last) const override;
   std::optional<MediaContent> project_media(const Message& message,
                                             size_t first_image) const override;
 };

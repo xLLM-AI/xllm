@@ -29,6 +29,11 @@ limitations under the License.
 
 namespace xllm {
 
+// Append JSON with the separators, Unicode and float formatting used by
+// Python's json.dumps(..., ensure_ascii=False) in native chat templates.
+void append_template_json(const nlohmann::ordered_json& value,
+                          std::string& out);
+
 enum class ChatTemplateGenerationMode : uint8_t {
   CHAT = 0,
   REASONING = 1,

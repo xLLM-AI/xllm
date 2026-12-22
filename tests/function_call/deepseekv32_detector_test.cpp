@@ -1186,6 +1186,39 @@ TEST(DeepSeekV41StreamingTest, ParsesSpacedCallsFromFlashInBothModes) {
   }
 }
 
+TEST(DeepSeekV41StreamingTest, InfersParametersWithoutStringAttributes) {
+  const std::vector<JsonTool> tools = {
+      JsonTool("function", JsonFunction("configure", "", {}))};
+  const std::string parser_name =
+      FunctionCallParser::get_parser_auto("auto", "deepseek_v41");
+  const std::string payload =
+      R"(<｜DSML｜ calls><｜DSML｜ invoke name="configure">
+<｜DSML｜ parameter name="count">7</｜DSML｜ parameter>
+<｜DSML｜ parameter name="options">{"a":[true,null]}</｜DSML｜ parameter>
+<｜DSML｜ parameter name="text">  杭州 < 5  </｜DSML｜ parameter>
+<｜DSML｜ parameter name="id" string="true">007</｜DSML｜ parameter>
+</｜DSML｜ invoke></｜DSML｜ calls>)";
+  const auto expected = nlohmann::json::parse(
+      R"({"count":7,"options":{"a":[true,null]},"text":"  杭州 < 5  ","id":"007"})");
+  FunctionCallParser full(tools, parser_name);
+  const auto [text, calls] = full.parse_non_stream(payload);
+  EXPECT_TRUE(text.empty());
+  ASSERT_EQ(calls.size(), 1);
+  EXPECT_EQ(calls.front().name, "configure");
+  EXPECT_EQ(nlohmann::json::parse(calls.front().parameters), expected);
+
+  FunctionCallParser streaming(tools, parser_name);
+  std::string arguments;
+  for (char byte : payload) {
+    const auto part = streaming.parse_streaming_increment(std::string(1, byte));
+    EXPECT_TRUE(part.normal_text.empty());
+    for (const auto& call : part.calls) {
+      arguments += call.parameters;
+    }
+  }
+  EXPECT_EQ(nlohmann::json::parse(arguments), expected);
+}
+
 TEST(DeepSeekV41StreamingTest, StreamsBeforeTheNextParameterArrives) {
   const std::vector<JsonTool> tools = {
       JsonTool("function", JsonFunction("Edit", "", {}))};

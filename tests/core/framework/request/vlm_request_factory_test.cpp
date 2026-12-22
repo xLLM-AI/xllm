@@ -1052,10 +1052,18 @@ TEST_P(VLMChatTemplateTest, GenerationAndCountingUseSelectedTemplate) {
   std::vector<Message> messages;
   messages.emplace_back("user", std::string("hello"));
 
-  std::string expected =
-      model_type == "qwen3"
-          ? "jinja:hello"
-          : "<｜begin▁of▁sentence｜><｜User｜>hello<｜Assistant｜>";
+  std::string expected;
+  if (model_type == "qwen3") {
+    expected = "jinja:hello";
+  } else {
+    expected = "<｜begin▁of▁sentence｜>";
+    if (model_type == "deepseek_v41" && thinking) {
+      expected +=
+          "<｜System｜>Reasoning Effort: 50 (range 1-100, the higher "
+          "the value, the more thorough the reasoning)\n\n";
+    }
+    expected += "<｜User｜>hello<｜Assistant｜>";
+  }
   expected += thinking ? "<think>" : "</think>";
   std::vector<int32_t> expected_tokens;
   ASSERT_TRUE(tokenizer->encode(expected, &expected_tokens));

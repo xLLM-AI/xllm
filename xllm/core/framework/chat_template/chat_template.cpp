@@ -15,9 +15,51 @@ limitations under the License.
 
 #include "framework/chat_template/chat_template.h"
 
+#include <charconv>
+#include <cmath>
 #include <utility>
 
 namespace xllm {
+
+void append_template_json(const nlohmann::ordered_json& value,
+                          std::string& out) {
+  if (value.is_number_float()) {
+    // Python switches to scientific notation outside this range and keeps
+    // the decimal point for integral floats in fixed notation.
+    const double number = value.get<double>();
+    const double magnitude = std::abs(number);
+    const bool fixed =
+        magnitude == 0 || (magnitude >= 1e-4 && magnitude < 1e16);
+    char buffer[32];
+    const auto result = std::to_chars(
+        buffer,
+        buffer + sizeof(buffer),
+        number,
+        fixed ? std::chars_format::fixed : std::chars_format::scientific);
+    out.append(buffer, result.ptr);
+    if (fixed && std::trunc(number) == number) {
+      out += ".0";
+    }
+    return;
+  }
+  if (!value.is_structured()) {
+    out += value.dump();
+    return;
+  }
+  const bool object = value.is_object();
+  out += object ? '{' : '[';
+  for (auto it = value.begin(); it != value.end(); ++it) {
+    if (it != value.begin()) {
+      out += ", ";
+    }
+    if (object) {
+      out += nlohmann::ordered_json(it.key()).dump();
+      out += ": ";
+    }
+    append_template_json(*it, out);
+  }
+  out += object ? '}' : ']';
+}
 
 std::optional<PromptText> ChatTemplate::render_prompt(
     const ChatMessages& messages,

@@ -384,7 +384,7 @@ std::vector<ToolCallItem> DeepSeekV32Detector::DsmlStream::consume(
   static const re2::RE2 kInvoke(
       R"dsml(<｜DSML｜\s*invoke\s+name="([^"]+)"\s*>)dsml");
   static const re2::RE2 kNextTag(
-      R"dsml((</｜DSML｜\s*invoke>)|<｜DSML｜\s*parameter\s+name="([^"]+)"\s+string="([^"]+)"\s*>)dsml");
+      R"dsml((</｜DSML｜\s*invoke>)|<｜DSML｜\s*parameter\s+name="([^"]+)"(?:\s+string="([^"]*)")?\s*>)dsml");
 
   std::vector<ToolCallItem> calls;
   std::string delta;
@@ -424,7 +424,7 @@ std::vector<ToolCallItem> DeepSeekV32Detector::DsmlStream::consume(
             delta += '"';
             state_ = State::STRING;
           } else {
-            state_ = State::JSON;
+            state_ = type.empty() ? State::UNTYPED : State::JSON;
           }
         }
       }
@@ -447,6 +447,10 @@ std::vector<ToolCallItem> DeepSeekV32Detector::DsmlStream::consume(
               json_value_, nullptr, /*allow_exceptions=*/false);
           if (state_ == State::OBJECT) {
             delta = parsed.is_object() ? parsed.dump() : "{}";
+          } else if (parsed.is_discarded() && state_ == State::UNTYPED) {
+            // Without a string attribute the value can be literal text,
+            // including significant leading and trailing whitespace.
+            delta += json_string(json_value_);
           } else {
             delta += parsed.is_discarded()
                          ? json_string(trim_whitespace(json_value_))
