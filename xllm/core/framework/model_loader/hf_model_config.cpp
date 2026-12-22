@@ -18,10 +18,12 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "core/framework/model/model_type.h"
 #include "core/util/json_reader.h"
@@ -54,6 +56,19 @@ std::string get_model_type(const JsonReader& reader,
   }
   if (!model_type.has_value()) {
     LOG(FATAL) << "Missing model_type in " << model_path / "config.json";
+  }
+
+  // MiniMax exports both checkpoints as minimax_m3_vl. Resolve the
+  // architecture before selecting the model args loader.
+  if (*model_type == "minimax_m3_vl") {
+    const auto architectures =
+        reader.value<std::vector<std::string>>("architectures");
+    if (architectures &&
+        std::ranges::find(*architectures,
+                          /*value=*/"DSparkMiniMaxDraftModel") !=
+            architectures->end()) {
+      return "minimax_m3_dspark";
+    }
   }
 
   const bool is_qwen35_native_model_type =

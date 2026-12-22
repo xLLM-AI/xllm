@@ -27,6 +27,7 @@ limitations under the License.
 #include "llm/glm5_dspark.h"                      // IWYU pragma: keep
 #include "llm/glm5_next.h"                        // IWYU pragma: keep
 #include "llm/minimax_m3.h"                       // IWYU pragma: keep
+#include "llm/minimax_m3_dspark.h"                // IWYU pragma: keep
 #include "llm/qwen3.h"                            // IWYU pragma: keep
 #include "llm/qwen3_5.h"                          // IWYU pragma: keep
 #include "llm/qwen3_5_mtp.h"                      // IWYU pragma: keep
