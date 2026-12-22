@@ -22,16 +22,6 @@ namespace xllm {
 class EmbeddingBlockManager final : public BlockManagerImpl {
  public:
   explicit EmbeddingBlockManager(uint32_t num_blocks);
-
-  CacheBlockGrowthRequirements cache_growth_requirements(
-      const Sequence& sequence,
-      const KVCacheState& kv_state,
-      size_t num_tokens) const override;
-
-  std::optional<CacheGrowthReservation> reserve_for_sequence(
-      Sequence* seq,
-      const KVCacheState& kv_state,
-      size_t num_tokens) override;
 };
 
 }  // namespace xllm

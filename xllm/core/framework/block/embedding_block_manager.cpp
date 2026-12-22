@@ -15,12 +15,6 @@ limitations under the License.
 
 #include "core/framework/block/embedding_block_manager.h"
 
-#include <glog/logging.h>
-
-#include <utility>
-
-#include "core/framework/request/sequence.h"
-
 namespace xllm {
 
 EmbeddingBlockManager::EmbeddingBlockManager(uint32_t num_blocks)
@@ -33,34 +27,5 @@ EmbeddingBlockManager::EmbeddingBlockManager(uint32_t num_blocks)
             .cache_retention(/*value=*/CacheRetention::SEQUENCE);
         return options;
       }()) {}
-
-CacheBlockGrowthRequirements EmbeddingBlockManager::cache_growth_requirements(
-    const Sequence& /*sequence*/,
-    const KVCacheState& kv_state,
-    size_t /*num_tokens*/) const {
-  return {.additional_blocks =
-              kv_state.num_blocks(partition_id()) == 0 ? 1u : 0u};
-}
-
-std::optional<CacheGrowthReservation>
-EmbeddingBlockManager::reserve_for_sequence(Sequence* seq,
-                                            const KVCacheState& kv_state,
-                                            size_t /*num_tokens*/) {
-  if (seq == nullptr) {
-    return std::nullopt;
-  }
-  if (kv_state.num_blocks(partition_id()) > 0) {
-    return CacheGrowthReservation();
-  }
-  std::vector<Block> blocks = allocate(1);
-  if (blocks.empty()) {
-    LOG(ERROR) << "Failed to allocate embedding block! free="
-               << num_free_blocks() << ", used=" << num_used_blocks()
-               << ", total=" << num_total_blocks()
-               << ". No more embedding-block ids available";
-    return std::nullopt;
-  }
-  return CacheGrowthReservation(std::move(blocks));
-}
 
 }  // namespace xllm

@@ -15,17 +15,7 @@ limitations under the License.
 
 #include "core/kv_cache/block/block_manager.h"
 
-#include "core/framework/request/sequence_kv_state.h"
-
 namespace xllm {
-
-CacheBlockGrowthRequirements BlockManager::cache_growth_requirements(
-    const Sequence& /*sequence*/,
-    const KVCacheState& kv_state,
-    size_t num_tokens) const {
-  const HistoryGrowthPlan plan = plan_history_growth(kv_state, num_tokens);
-  return {.additional_blocks = plan.additional_blocks()};
-}
 
 CacheBlockCapacity BlockManager::capacity_snapshot() const {
   return {.configured_blocks = num_total_blocks(),
@@ -33,13 +23,6 @@ CacheBlockCapacity BlockManager::capacity_snapshot() const {
           .used_blocks = num_used_blocks(),
           .prefix_cached_blocks = num_blocks_in_prefix_cache(),
           .admission_blocks = admission_capacity()};
-}
-
-HistoryGrowthPlan BlockManager::plan_history_growth(
-    const KVCacheState& kv_state,
-    size_t num_tokens) const {
-  return HistoryGrowthPlan(
-      block_size(), kv_state.num_blocks(partition_id()), num_tokens);
 }
 
 }  // namespace xllm

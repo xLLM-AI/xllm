@@ -39,7 +39,6 @@ limitations under the License.
 #include "core/kv_cache/events/kv_cache_event_journal.h"
 #include "core/kv_cache/layout/cache_capacity_snapshot.h"
 #include "core/kv_cache/layout/cache_growth_requirements.h"
-#include "core/kv_cache/layout/history_growth_plan.h"
 #include "core/kv_cache/layout/paged_cache_partition.h"
 #include "core/kv_cache/prefix/prefix_cache_entry.h"
 #include "core/kv_cache/prefix/prefix_cache_publication.h"
@@ -130,7 +129,9 @@ class BlockManager {
     }
   }
 
-  virtual std::vector<Block> allocate(size_t num_blocks) = 0;
+  // Shared slabs use placement_hint only as an opaque request identity.
+  virtual std::vector<Block> allocate(size_t num_blocks,
+                                      const void* placement_hint = nullptr) = 0;
 
   // Pin a published page beyond the contiguous Host restore point.
   virtual Block acquire_cached(const XXH3Key&) { return {}; }
@@ -203,24 +204,22 @@ class BlockManager {
   // Physical KV keeps its static capacity; VmmKV supplies a live budget.
   virtual size_t admission_capacity() const { return num_total_blocks(); }
 
-  virtual CacheBlockGrowthRequirements cache_growth_requirements(
-      const Sequence& sequence,
-      const KVCacheState& kv_state,
-      size_t num_tokens) const;
   virtual CacheBlockCapacity capacity_snapshot() const;
 
-  // Read logical demand without reserving, evicting or changing sequence state.
-  // Window leaves use this only for their flat append and logical coverage;
-  // their sparse restoration and reclamation remain window-specific.
-  HistoryGrowthPlan plan_history_growth(const KVCacheState& kv_state,
-                                        size_t num_tokens) const;
-
-  // Reserve physical resources without changing sequence blocks or cursors.
-  // Cache eviction and hash memoization may occur while reserving resources.
+  // Only sliding windows and live recurrent slots still plan from sequence
+  // state. Other partitions receive the block count through allocate().
+  virtual CacheBlockGrowthRequirements cache_growth_requirements(
+      const Sequence& /*sequence*/,
+      const KVCacheState& /*kv_state*/,
+      size_t /*num_tokens*/) const {
+    return {};
+  }
   virtual std::optional<CacheGrowthReservation> reserve_for_sequence(
-      Sequence* seq,
-      const KVCacheState& kv_state,
-      size_t num_tokens) = 0;
+      Sequence* /*seq*/,
+      const KVCacheState& /*kv_state*/,
+      size_t /*num_tokens*/) {
+    return std::nullopt;
+  }
 
   // Apply leaf-specific state changes after every partition has reserved its
   // resources. This must not acquire additional physical blocks.
@@ -239,9 +238,7 @@ class BlockManager {
   virtual void trim_prefetch_blocks(Sequence& /*seq*/,
                                     size_t /*max_hit_tokens*/) {}
 
-  // Sliding-window hook: release leading blocks that have slid out of the
-  // window. The composite calls this on every leaf after a successful commit;
-  // Non-SWA leaves keep the empty default (no-op).
+  // Release expired window blocks after prefix publication.
   virtual void release_out_of_window(Sequence* /*seq*/,
                                      KVCacheState& /*kv_state*/) {}
 

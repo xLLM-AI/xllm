@@ -1810,7 +1810,8 @@ TEST(CompositeBlockManagerTest,
 TEST(CompositeBlockManagerTest, HistoryPlanningDoesNotEvictCachedBlocks) {
   BlockManager::Options options;
   options.num_blocks(5).block_size(4).enable_prefix_cache(true);
-  BlockManagerImpl leaf(options);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
+  BlockManager& leaf = *manager.leaf_of(BlockType::KV);
   const std::vector<int32_t> tokens = {
       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
   std::vector<Block> cached = leaf.allocate(/*num_blocks=*/4);
@@ -1820,68 +1821,61 @@ TEST(CompositeBlockManagerTest, HistoryPlanningDoesNotEvictCachedBlocks) {
   ASSERT_EQ(leaf.num_blocks_in_prefix_cache(), 4u);
   ASSERT_EQ(leaf.num_free_blocks(), 0u);
   Sequence sequence = MakeTestSequence(/*index=*/0, {21, 22, 23, 24, 25});
-  const BlockManager& planner = leaf;
-
-  const HistoryGrowthPlan plan =
-      planner.plan_history_growth(sequence.kv_state(), /*num_tokens=*/8);
-  EXPECT_EQ(plan.additional_blocks(), 2u);
+  const auto plan = manager.cache_growth_requirements(
+      sequence, /*num_tokens=*/8, /*dp_rank=*/0);
+  ASSERT_EQ(plan.partitions.size(), 1u);
+  EXPECT_EQ(plan.partitions.front().growth.additional_blocks, 2u);
   EXPECT_EQ(leaf.num_blocks_in_prefix_cache(), 4u);
   EXPECT_EQ(leaf.num_free_blocks(), 0u);
   EXPECT_EQ(leaf.num_used_blocks(), 0u);
   EXPECT_FALSE(sequence.kv_state().has_any_blocks());
 
-  auto allocated = reserve_and_commit_leaf(
-      leaf, sequence, sequence.kv_state(), /*num_tokens=*/8);
-  ASSERT_TRUE(allocated.has_value());
-  EXPECT_EQ(allocated->size(), plan.additional_blocks());
+  ASSERT_TRUE(manager.allocate_sequence(&sequence, /*num_tokens=*/8));
+  EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::KV), 2u);
   EXPECT_LT(leaf.num_blocks_in_prefix_cache(), 4u);
-  // Allocation is staged until Composite commits it to the sequence.
-  EXPECT_FALSE(sequence.kv_state().has_any_blocks());
-  sequence.add_blocks(BlockType::KV, std::move(*allocated));
-  EXPECT_EQ(
-      planner.plan_history_growth(sequence.kv_state(), 8).additional_blocks(),
-      0u);
-  sequence.reset();
+  const auto held = manager.cache_growth_requirements(
+      sequence, /*num_tokens=*/8, /*dp_rank=*/0);
+  EXPECT_EQ(held.partitions.front().growth.additional_blocks, 0u);
+  manager.deallocate_for_sequence(&sequence, /*cache_prefix=*/false);
 }
 
 TEST(CompositeBlockManagerTest, VirtualHistoryPlanningDoesNotMapPages) {
   TestVmmKVPageAllocator allocator(/*dp_size=*/1);
   BlockManager::Options options;
-  options.num_blocks(8).block_size(4).enable_prefix_cache(false);
-  options.virtual_block_bytes(kVmmBlockBytes).model_id(kHistoryPlanModel);
-  VmmKVBlockManager leaf(options, allocator, /*dp_rank=*/0);
+  options.num_blocks(8)
+      .block_size(4)
+      .enable_prefix_cache(false)
+      .enable_vmm_kvcache(true)
+      .virtual_block_bytes(kVmmBlockBytes)
+      .model_id(kHistoryPlanModel);
+  CompositeBlockManager manager(
+      build_composite_partitions(options, /*dp_rank=*/0, &allocator), options);
   Sequence sequence = MakeTestSequence(/*index=*/0, {1});
-  const BlockManager& planner = leaf;
-  const HistoryGrowthPlan too_large =
-      planner.plan_history_growth(sequence.kv_state(), /*num_tokens=*/20);
-  EXPECT_EQ(too_large.additional_blocks(), 5u);
+  const auto too_large = manager.cache_growth_requirements(
+      sequence, /*num_tokens=*/20, /*dp_rank=*/0);
+  ASSERT_EQ(too_large.partitions.size(), 1u);
+  EXPECT_EQ(too_large.partitions.front().growth.additional_blocks, 5u);
   EXPECT_TRUE(allocator.allocation_requests.empty());
   EXPECT_TRUE(allocator.released_pages.empty());
-  EXPECT_FALSE(reserve_and_commit_leaf(
-                   leaf, sequence, sequence.kv_state(), /*num_tokens=*/20)
-                   .has_value());
+  EXPECT_FALSE(manager.allocate_sequence(&sequence, /*num_tokens=*/20));
   EXPECT_FALSE(sequence.kv_state().has_any_blocks());
   EXPECT_EQ(
       allocator.get_num_inuse_virt_pages(kHistoryPlanModel, /*dp_rank=*/0), 0u);
 
   const size_t allocation_attempts = allocator.allocation_requests.size();
-  const HistoryGrowthPlan fits =
-      planner.plan_history_growth(sequence.kv_state(), /*num_tokens=*/12);
-  EXPECT_EQ(fits.additional_blocks(), 3u);
+  const auto fits = manager.cache_growth_requirements(
+      sequence, /*num_tokens=*/12, /*dp_rank=*/0);
+  EXPECT_EQ(fits.partitions.front().growth.additional_blocks, 3u);
   EXPECT_EQ(allocator.allocation_requests.size(), allocation_attempts);
-  auto allocated = reserve_and_commit_leaf(
-      leaf, sequence, sequence.kv_state(), /*num_tokens=*/12);
-  ASSERT_TRUE(allocated.has_value());
-  ASSERT_EQ(allocated->size(), fits.additional_blocks());
-  sequence.add_blocks(BlockType::KV, std::move(*allocated));
+  ASSERT_TRUE(manager.allocate_sequence(&sequence, /*num_tokens=*/12));
+  ASSERT_EQ(sequence.kv_state().num_blocks(BlockType::KV), 3u);
+  const int32_t last_id = sequence.kv_state().blocks(BlockType::KV).back().id();
   const size_t mappings = allocator.allocation_requests.size();
-  auto unchanged = reserve_and_commit_leaf(
-      leaf, sequence, sequence.kv_state(), /*num_tokens=*/10);
-  ASSERT_TRUE(unchanged.has_value());
-  EXPECT_TRUE(unchanged->empty());
+  ASSERT_TRUE(manager.allocate_sequence(&sequence, /*num_tokens=*/10));
   EXPECT_EQ(allocator.allocation_requests.size(), mappings);
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::KV), 3u);
-  sequence.reset();
+  EXPECT_EQ(sequence.kv_state().blocks(BlockType::KV).back().id(), last_id);
+  manager.deallocate_for_sequence(&sequence, /*cache_prefix=*/false);
 }
 
 TEST(CompositeBlockManagerTest, PagedShortageReturnsPagesToInjectedAllocator) {
@@ -2975,15 +2969,16 @@ TEST_P(LinearStateWindowTest, KvFailureDoesNotChangeLinearWindow) {
   manager->deallocate_for_sequence(&sequence);
 }
 
-TEST_P(LinearStateWindowTest, IncompleteKvGrowthRollsBackLinearAllocation) {
-  class EmptyGrowthBlockManager final : public BlockManagerImpl {
+TEST_P(LinearStateWindowTest, PartialKvGrowthReleasesOnlyNewBlocks) {
+  class PartialGrowthBlockManager final : public BlockManagerImpl {
    public:
-    explicit EmptyGrowthBlockManager(const BlockManager::Options& options)
+    explicit PartialGrowthBlockManager(const BlockManager::Options& options)
         : BlockManagerImpl(options) {}
 
-    std::optional<CacheGrowthReservation>
-    reserve_for_sequence(Sequence*, const KVCacheState&, size_t) override {
-      return CacheGrowthReservation();
+    std::vector<Block> allocate(size_t num_blocks,
+                                const void* placement_hint) override {
+      return BlockManagerImpl::allocate(std::min(num_blocks, size_t{2}),
+                                        placement_hint);
     }
   };
 
@@ -2997,24 +2992,30 @@ TEST_P(LinearStateWindowTest, IncompleteKvGrowthRollsBackLinearAllocation) {
   auto leaves = build_composite_partitions(options);
   for (auto& [id, leaf_entry] : leaves) {
     if (leaf_entry.legacy_type == BlockType::KV) {
-      leaf_entry.leaf =
-          std::make_unique<EmptyGrowthBlockManager>(leaf_entry.leaf->options());
+      leaf_entry.leaf = std::make_unique<PartialGrowthBlockManager>(
+          leaf_entry.leaf->options());
       break;
     }
   }
   CompositeBlockManager manager(std::move(leaves), options);
-  Sequence sequence = make_sequence(0, std::vector<int32_t>(9, 7));
-  sequence.add_blocks(
-      BlockType::KV,
-      manager.leaf_entries().at(BlockType::KV).leaf->allocate(2));
+  Sequence sequence = make_sequence(0, std::vector<int32_t>(11, 7));
+  BlockManager& kv = *manager.leaf_of(BlockType::KV);
+  sequence.add_blocks(BlockType::KV, kv.allocate(2));
   sequence.kv_state().set_kv_cache_tokens_num(4);
-  EXPECT_FALSE(manager.allocate_sequence(&sequence, 8));
+  const int32_t last_id = sequence.kv_state().blocks(BlockType::KV).back().id();
+  const size_t free_before = kv.num_free_blocks();
+
+  // Only two of the three requested blocks are returned.
+  EXPECT_FALSE(manager.allocate_sequence(&sequence, 10));
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 0u);
-  EXPECT_EQ(
-      manager.leaf_entries().at(BlockType::LINEAR).leaf->num_used_blocks(), 0u);
-  sequence.add_blocks(
-      BlockType::KV,
-      manager.leaf_entries().at(BlockType::KV).leaf->allocate(2));
+  EXPECT_EQ(manager.leaf_of(BlockType::LINEAR)->num_used_blocks(), 0u);
+  EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::KV), 2u);
+  EXPECT_EQ(sequence.kv_state().blocks(BlockType::KV).back().id(), last_id);
+  EXPECT_EQ(sequence.kv_state().kv_cache_tokens_num(), 4u);
+  EXPECT_EQ(kv.num_used_blocks(), 2u);
+  EXPECT_EQ(kv.num_free_blocks(), free_before);
+
+  sequence.add_blocks(BlockType::KV, kv.allocate(2));
   ASSERT_TRUE(manager.allocate_sequence(&sequence, 8));
   EXPECT_EQ(sequence.kv_state().num_blocks(BlockType::LINEAR), 1u);
   manager.deallocate_for_sequence(&sequence);
@@ -4788,6 +4789,52 @@ TEST(CompositeBlockManagerTest, CacheSnapshotsAreReadOnlyAndRankLocal) {
   // Saved observations own values, never aliases that keep blocks allocated.
   EXPECT_EQ(occupied->partitions[0].blocks.used_blocks, 2u);
   EXPECT_EQ(before->partitions[0].blocks.used_blocks, 0u);
+}
+
+TEST(CompositeBlockManagerTest,
+     HistoryGrowthCountsPrivateTailAfterPrefixRematch) {
+  BlockManager::Options options;
+  options.num_blocks(7).block_size(4).enable_prefix_cache(true);
+  CompositeBlockManager manager(build_composite_partitions(options), options);
+  const std::vector<int32_t> tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  Sequence producer = MakeTestSequence(/*index=*/0, tokens);
+  Sequence consumer = MakeTestSequence(/*index=*/1, tokens);
+  ASSERT_TRUE(manager.allocate_sequence(&producer, /*num_tokens=*/12));
+  ASSERT_TRUE(manager.allocate_sequence(&consumer, /*num_tokens=*/12));
+  const CachePartitionId& id = manager.leaf_of(BlockType::KV)->partition_id();
+  const KVCacheState& state = consumer.kv_state();
+  const int32_t private_tail = state.blocks(id).back().id();
+
+  producer.kv_state().set_kv_cache_tokens_num(4);
+  manager.publish_prefix(&producer);
+  manager.allocate_shared_for_sequence(&consumer);
+  ASSERT_EQ(state.kv_cache_tokens_num(), 4u);
+  producer.kv_state().set_kv_cache_tokens_num(12);
+  manager.publish_prefix(&producer);
+  manager.allocate_shared_for_sequence(&consumer);
+  ASSERT_EQ(state.kv_cache_tokens_num(), 8u);
+  ASSERT_EQ(manager.num_free_blocks(), 2u);
+  EXPECT_FALSE(manager.allocate_sequence(&consumer, /*num_tokens=*/21));
+  ASSERT_EQ(state.num_blocks(id), 3u);
+  EXPECT_EQ(state.blocks(id).back().id(), private_tail);
+  EXPECT_EQ(manager.num_free_blocks(), 2u);
+
+  // The final prompt block is private for recomputation but already allocated.
+  const auto growth = manager.cache_growth_requirements(
+      consumer, /*num_tokens=*/17, /*dp_rank=*/0);
+  EXPECT_EQ(requirements_for(growth, id).growth.additional_blocks, 2u);
+  ASSERT_TRUE(manager.allocate_sequence(&consumer, /*num_tokens=*/17));
+  EXPECT_EQ(manager.num_free_blocks(), 0u);
+  EXPECT_EQ(state.kv_cache_tokens_num(), 8u);
+  EXPECT_EQ(state.shared_blocks_num(id), 2u);
+  EXPECT_EQ(state.num_cached_blocks(id), 2u);
+  ASSERT_EQ(state.num_blocks(id), 5u);
+  EXPECT_EQ(state.blocks(id)[1].id(), producer.kv_state().blocks(id)[1].id());
+  EXPECT_EQ(state.blocks(id)[2].id(), private_tail);
+  EXPECT_EQ(state.blocks(id)[2].ref_count(), 1u);
+  manager.deallocate_for_sequence(&consumer, /*cache_prefix=*/false);
+  manager.deallocate_for_sequence(&producer, /*cache_prefix=*/false);
+  EXPECT_EQ(manager.num_used_blocks(), 0u);
 }
 
 TEST(CompositeBlockManagerTest, CacheSnapshotsPreserveEveryPartitionIdentity) {

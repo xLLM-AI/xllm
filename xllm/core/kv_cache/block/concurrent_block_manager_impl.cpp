@@ -25,9 +25,11 @@ ConcurrentBlockManagerImpl::ConcurrentBlockManagerImpl(
     std::unique_ptr<BlockManager> inner)
     : BlockManager(inner->options()), inner_(std::move(inner)) {}
 
-std::vector<Block> ConcurrentBlockManagerImpl::allocate(size_t num_blocks) {
+std::vector<Block> ConcurrentBlockManagerImpl::allocate(
+    size_t num_blocks,
+    const void* placement_hint) {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
-  std::vector<Block> blocks = inner_->allocate(num_blocks);
+  std::vector<Block> blocks = inner_->allocate(num_blocks, placement_hint);
   // Route Block dtor -> free through this wrapper so the wrapper's lock covers
   // the free path. inner_ remains the physical owner; free(id) re-acquires the
   // wrapper lock and forwards.

@@ -69,13 +69,8 @@ CacheBlockCapacity BlockManagerImpl::capacity_snapshot() const {
                            shared_pool->slots_per_block(block_type()))};
 }
 
-std::vector<Block> BlockManagerImpl::allocate(size_t num_blocks) {
-  return allocate_with_placement(num_blocks, nullptr);
-}
-
-std::vector<Block> BlockManagerImpl::allocate_with_placement(
-    size_t num_blocks,
-    const void* placement_hint) {
+std::vector<Block> BlockManagerImpl::allocate(size_t num_blocks,
+                                              const void* placement_hint) {
   if (const auto& pool = options_.shared_block_pool()) {
     const BlockType block_type = this->block_type();
     std::vector<int32_t> ids =
@@ -303,15 +298,10 @@ void BlockManagerImpl::free(int32_t block_id) {
 
 std::vector<Block> BlockManagerImpl::reserve_growth_blocks(
     size_t count,
-    Sequence* seq,
+    const void* placement_hint,
     const Slice<Block>& recyclable,
     std::vector<size_t>* recycled_positions) {
-  const auto& pool = options_.shared_block_pool();
-  const auto allocate_growth = [&](size_t size) {
-    return pool && pool->uses_slabs() ? allocate_with_placement(size, seq)
-                                      : allocate(size);
-  };
-  std::vector<Block> blocks = allocate_growth(count);
+  std::vector<Block> blocks = allocate(count, placement_hint);
   if (blocks.size() == count) {
     return blocks;
   }
@@ -334,7 +324,7 @@ std::vector<Block> BlockManagerImpl::reserve_growth_blocks(
     }
   }
   const size_t remaining = count - blocks.size();
-  std::vector<Block> allocated = allocate_growth(remaining);
+  std::vector<Block> allocated = allocate(remaining, placement_hint);
   if (allocated.size() != remaining) {
     Block::release(std::move(allocated));
     Block::release(std::move(blocks));
@@ -343,28 +333,6 @@ std::vector<Block> BlockManagerImpl::reserve_growth_blocks(
   }
   std::move(allocated.begin(), allocated.end(), std::back_inserter(blocks));
   return blocks;
-}
-
-std::optional<CacheGrowthReservation> BlockManagerImpl::reserve_for_sequence(
-    Sequence* seq,
-    const KVCacheState& kv_state,
-    size_t num_tokens) {
-  if (seq == nullptr) {
-    return std::nullopt;
-  }
-  const HistoryGrowthPlan plan = plan_history_growth(kv_state, num_tokens);
-  const size_t num_additional = plan.additional_blocks();
-  if (num_additional == 0) {
-    return CacheGrowthReservation();
-  }
-  const auto& pool = options_.shared_block_pool();
-  std::vector<Block> blocks = pool && pool->uses_slabs()
-                                  ? allocate_with_placement(num_additional, seq)
-                                  : allocate(num_additional);
-  if (blocks.size() != num_additional) {
-    return std::nullopt;
-  }
-  return CacheGrowthReservation(std::move(blocks));
 }
 
 bool BlockManagerImpl::allocate_for_prefetch(Sequence* seq, size_t num_tokens) {
@@ -410,20 +378,14 @@ bool BlockManagerImpl::allocate_missing_blocks(
     const std::vector<size_t>& missing,
     const Slice<XXH3Key>& hashes,
     std::vector<Block>& blocks,
-    const Sequence* placement_hint) {
-  const auto& pool = options_.shared_block_pool();
-  const bool use_placement = placement_hint && pool && pool->uses_slabs();
-  const auto allocate_prefetch = [&](size_t count) {
-    return use_placement ? allocate_with_placement(count, placement_hint)
-                         : allocate(count);
-  };
+    const void* placement_hint) {
   const size_t num_missing_blocks = missing.size();
   const size_t allocatable = std::min(
       num_missing_blocks, num_free_blocks() + num_blocks_in_prefix_cache());
-  std::vector<Block> allocated = allocate_prefetch(allocatable);
+  std::vector<Block> allocated = allocate(allocatable, placement_hint);
   if (allocated.empty() && allocatable > 0) {
-    allocated =
-        allocate_prefetch(std::min(num_missing_blocks, num_free_blocks()));
+    allocated = allocate(std::min(num_missing_blocks, num_free_blocks()),
+                         placement_hint);
   }
   for (size_t index = 0; index < allocated.size(); ++index) {
     const size_t block_index = missing[index];

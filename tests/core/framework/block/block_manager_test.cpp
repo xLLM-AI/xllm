@@ -34,6 +34,7 @@ limitations under the License.
 #include "core/kv_cache/block/block_manager_impl.h"
 #include "core/kv_cache/block/linear_state_block_manager.h"
 #include "core/kv_cache/layout/cache_partition_builder.h"
+#include "core/kv_cache/layout/history_growth_plan.h"
 #include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
@@ -99,14 +100,16 @@ class TestKVCacheManager : public KVCacheManager {
 bool allocate_kv_prefix_for_test(TestKVCacheManager& pool, Sequence& sequence) {
   const int32_t dp_rank = pool.select_dp_rank();
   BlockManager* leaf = pool.leaf(dp_rank, /*type=*/BlockType::KV);
-  auto allocation = leaf->reserve_for_sequence(
-      &sequence, sequence.kv_state(), sequence.num_tokens());
-  if (!allocation) {
+  const HistoryGrowthPlan plan(
+      leaf->block_size(),
+      sequence.kv_state().num_blocks(leaf->partition_id()),
+      sequence.num_tokens());
+  auto blocks = leaf->allocate(plan.additional_blocks());
+  if (!plan.is_satisfied_by(blocks.size())) {
     return false;
   }
   sequence.set_dp_rank(dp_rank);
-  sequence.add_blocks(/*type=*/BlockType::KV,
-                      std::move(*allocation).take_blocks());
+  sequence.add_blocks(BlockType::KV, std::move(blocks));
   return true;
 }
 
@@ -262,7 +265,9 @@ TEST_F(KVCacheManagerTest, GroupedFactoryKeepsV41SourceOwnershipAndPrefixGate) {
   capacity.n_blocks(32).block_size(8).swa_count(32).c1_count(32).c2_count(16);
   KVCacheManager::Options options;
   options.num_blocks(32).block_size(8).enable_prefix_cache(true);
-  attach_model_layout(capacity, args, /*block_size=*/8);
+  CacheLayoutOptions layout_options;
+  layout_options.indexer_cache_dtype = "int8";
+  attach_model_layout(capacity, args, /*block_size=*/8, layout_options);
   auto result = KVCacheManagerFactory::create(
       capacity,
       args,

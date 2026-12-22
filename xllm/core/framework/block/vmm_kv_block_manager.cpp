@@ -20,7 +20,6 @@ limitations under the License.
 #include <algorithm>
 
 #include "core/common/metrics.h"
-#include "core/framework/request/sequence.h"
 #include "core/kv_cache/prefix/prefix_cache_factory.h"
 
 namespace xllm {
@@ -136,7 +135,8 @@ std::vector<int32_t> VmmKVBlockManager::alloc_internal(size_t need_size) {
   return ret_index;
 }
 
-std::vector<Block> VmmKVBlockManager::allocate(size_t num_blocks) {
+std::vector<Block> VmmKVBlockManager::allocate(size_t num_blocks,
+                                               const void* /*placement_hint*/) {
   auto indices = alloc_internal(num_blocks);
   if (indices.size() != num_blocks) {
     free_blocks(indices);
@@ -149,25 +149,6 @@ std::vector<Block> VmmKVBlockManager::allocate(size_t num_blocks) {
     blocks.emplace_back(idx, this);
   }
   return blocks;
-}
-
-std::optional<CacheGrowthReservation> VmmKVBlockManager::reserve_for_sequence(
-    Sequence* seq,
-    const KVCacheState& kv_state,
-    size_t num_tokens) {
-  if (seq == nullptr) {
-    return std::nullopt;
-  }
-  const HistoryGrowthPlan plan = plan_history_growth(kv_state, num_tokens);
-  const size_t num_additional = plan.additional_blocks();
-  if (num_additional == 0) {
-    return CacheGrowthReservation();
-  }
-  std::vector<Block> blocks = allocate(num_additional);
-  if (blocks.empty()) {
-    return std::nullopt;
-  }
-  return CacheGrowthReservation(std::move(blocks));
 }
 
 void VmmKVBlockManager::free_blocks(absl::Span<const int32_t> indices) {
