@@ -56,16 +56,12 @@ class VmmKVBlockManager final : public BlockManager {
   ~VmmKVBlockManager() override;
 
   // Allocate num_blocks blocks
-  std::vector<Block> allocate(size_t num_blocks) override;
+  std::vector<Block> allocate(size_t num_blocks,
+                              const void* placement_hint = nullptr) override;
 
   // Deallocate blocks
   void deallocate(const Slice<Block>& blocks) override;
   void release(std::span<Block> blocks) override;
-
-  std::optional<CacheGrowthReservation> reserve_for_sequence(
-      Sequence* seq,
-      const KVCacheState& kv_state,
-      size_t num_tokens) override;
 
   // Match shared prefix blocks without changing their virtual addresses.
   std::vector<Block> allocate_shared(

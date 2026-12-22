@@ -135,6 +135,7 @@ class CompositeBlockManager final {
 
   KVCacheState& kv_state_for(Sequence& seq) const;
   void bind_sequence_state(KVCacheState& state) const;
+  bool requires_leaf_reservation(CacheRetention retention) const;
 
   bool reclaim_shared_cache();
   bool reclaim_shared_prefix();

@@ -37,17 +37,12 @@ class BlockManagerImpl : public BlockManager {
 
   // Try to allocate blocks with num_blocks,
   // return {} if not enough blocks
-  std::vector<Block> allocate(size_t num_blocks) override;
+  std::vector<Block> allocate(size_t num_blocks,
+                              const void* placement_hint = nullptr) override;
 
   void deallocate(const Slice<Block>& blocks) override;
   void release(std::span<Block> blocks) override;
 
-  // Reserve flat history growth without changing the sequence. Window,
-  // recurrent and sequence-scoped leaves provide their own resource demand.
-  std::optional<CacheGrowthReservation> reserve_for_sequence(
-      Sequence* seq,
-      const KVCacheState& kv_state,
-      size_t num_tokens) override;
   bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
   void trim_prefetch_blocks(Sequence& seq, size_t max_hit_tokens) override;
 
@@ -121,17 +116,15 @@ class BlockManagerImpl : public BlockManager {
   // until commit, so an abandoned reservation preserves the old state.
   std::vector<Block> reserve_growth_blocks(
       size_t count,
-      Sequence* seq,
+      const void* placement_hint,
       const Slice<Block>& recyclable,
       std::vector<size_t>* recycled_positions);
-  std::vector<Block> allocate_with_placement(size_t num_blocks,
-                                             const void* placement_hint);
 
   void activate_cached_blocks(const Slice<Block>& blocks);
   bool allocate_missing_blocks(const std::vector<size_t>& missing,
                                const Slice<XXH3Key>& hashes,
                                std::vector<Block>& blocks,
-                               const Sequence* placement_hint = nullptr);
+                               const void* placement_hint = nullptr);
 
   // prefix cache
   std::unique_ptr<PrefixCache> prefix_cache_;

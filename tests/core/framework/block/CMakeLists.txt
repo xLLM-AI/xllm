@@ -47,6 +47,7 @@ if(USE_NPU)
       :config
       :kv_cache
       :kv_cache_manager_factory
+      :history_growth_plan
       :prefix_cache
       absl::random_random
       Boost::serialization

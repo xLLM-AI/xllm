@@ -19,6 +19,7 @@ limitations under the License.
 #include <iterator>
 
 #include "core/framework/request/sequence.h"
+#include "core/kv_cache/layout/history_growth_plan.h"
 #include "core/kv_cache/prefix/prefix_cache.h"
 
 namespace xllm {
@@ -65,7 +66,8 @@ SlidingWindowBlockManager::cache_growth_requirements(
     const Sequence& sequence,
     const KVCacheState& kv_state,
     size_t num_tokens) const {
-  const HistoryGrowthPlan growth = plan_history_growth(kv_state, num_tokens);
+  const HistoryGrowthPlan growth(
+      block_size(), kv_state.num_blocks(partition_id()), num_tokens);
   if (growth.additional_blocks() == 0) {
     return {};
   }
@@ -81,11 +83,11 @@ SlidingWindowBlockManager::reserve_for_sequence(Sequence* seq,
   if (seq == nullptr) {
     return std::nullopt;
   }
-  const HistoryGrowthPlan growth = plan_history_growth(kv_state, num_tokens);
+  const size_t held = kv_state.num_blocks(partition_id());
+  const HistoryGrowthPlan growth(block_size(), held, num_tokens);
   if (growth.additional_blocks() == 0) {
     return CacheGrowthReservation();
   }
-  const size_t held = kv_state.num_blocks(partition_id());
   const size_t restore_tokens = seq->kv_cache_tokens_num();
   const size_t live_begin = growth_begin_block(*seq, kv_state, num_tokens);
   const size_t active_blocks = growth.required_blocks() - live_begin;

@@ -37,7 +37,8 @@ class ConcurrentBlockManagerImpl : public BlockManager {
   ~ConcurrentBlockManagerImpl() override = default;
 
   // Block-level primitives.
-  std::vector<Block> allocate(size_t num_blocks) override;
+  std::vector<Block> allocate(size_t num_blocks,
+                              const void* placement_hint = nullptr) override;
   void deallocate(const Slice<Block>& blocks) override;
   void release(std::span<Block> blocks) override;
   void free(int32_t block_id) override;

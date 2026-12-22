@@ -91,6 +91,7 @@ cc_library(
   DEPS
     :block
     :kv_cache_block
+    :history_growth_plan
     :cache_allocation_snapshots
     :cache_restore
     :cache_table_layout
