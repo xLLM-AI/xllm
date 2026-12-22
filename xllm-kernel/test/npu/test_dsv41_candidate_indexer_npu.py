@@ -3,49 +3,9 @@
 
 import pytest
 import torch
-from xllm_kernel.ops.attention.dsv41.indexer import (
-    quant_lightning_indexer_v2_metadata_va,
-    quant_lightning_indexer_v2_va,
-    quant_lightning_indexer_v3,
-    quant_sparse_lightning_indexer_metadata,
-)
+from xllm_kernel.ops.attention.dsv41.indexer import CompressedAttentionMetadata, quant_lightning_indexer_v3
 
 pytestmark = pytest.mark.skipif(not torch.npu.get_device_name().startswith("Ascend910_93"), reason="requires Ascend A3")
-
-
-def test_indexer_uses_supplied_candidate_blocks() -> None:
-    heads, topk, page_size = 32, 512, 128
-    query = torch.ones((1, heads, 128), dtype=torch.int8, device="npu")
-    # The first half scores higher, yet only the second half is eligible.
-    keys = torch.ones((8, page_size, 1, 128), dtype=torch.int8)
-    keys[:4].fill_(2)
-    weights = torch.ones((1, heads), dtype=torch.float16, device="npu")
-    key_scale = torch.ones(keys.shape[:-1], dtype=torch.float16, device="npu")
-    offsets = torch.tensor([0, 1], dtype=torch.int32, device="npu")
-    lengths = torch.tensor([1024], dtype=torch.int32, device="npu")
-    table = torch.arange(8, dtype=torch.int32, device="npu").reshape(1, 8)
-    candidates = torch.arange(64, 128, dtype=torch.int32, device="npu").reshape(1, 1, 64)
-    metadata = quant_lightning_indexer_v2_metadata_va(offsets, lengths, None, heads, 128, topk, 1, 1024, 1)
-    indices, _ = quant_lightning_indexer_v2_va(
-        query,
-        keys.npu(),
-        weights,
-        torch.ones_like(weights),
-        key_scale,
-        offsets,
-        lengths,
-        None,
-        table,
-        metadata,
-        candidates,
-        topk=topk,
-        max_query_len=1,
-        compression_ratio=1,
-        candidate_mode=2,
-        candidate_count=64,
-        candidate_block_size=8,
-    )
-    torch.testing.assert_close(indices.cpu().flatten().sort().values, torch.arange(512, 1024, dtype=torch.int32))
 
 
 def test_indexer_source_and_consumer_share_device_counts() -> None:
@@ -61,12 +21,10 @@ def test_indexer_source_and_consumer_share_device_counts() -> None:
     offsets = torch.tensor([0, 1, 2], dtype=torch.int32, device="npu")
     lengths = torch.tensor([1024, 256], dtype=torch.int32, device="npu")
     table = torch.tensor([list(reversed(range(8)))] * 2, dtype=torch.int32, device="npu")
-    common = (query, keys, weights, torch.ones_like(weights), scales, offsets, lengths, None, table)
-    args = (topk, 1, 1)
-    metadata = quant_lightning_indexer_v2_metadata_va(offsets, lengths, None, heads, 128, topk, 1, 1024, 1)
-    _, candidates, counts = quant_lightning_indexer_v3(*common, metadata, None, None, *args, 1, 64, 8)
-    sparse_meta = quant_sparse_lightning_indexer_metadata(offsets, lengths, None, counts, heads, 128, topk, 1, 1024, 1)
-    indices, _, _ = quant_lightning_indexer_v3(*common, sparse_meta, candidates, counts, *args, 2, 64, 8)
+    indexer_metadata = CompressedAttentionMetadata(offsets, lengths, range(3), 1, topk)
+    common = (query, keys, weights, torch.ones_like(weights), scales, table)
+    _, candidates, counts = quant_lightning_indexer_v3(*common, indexer_metadata, None, 8, source_count=64)
+    indices, _, _ = quant_lightning_indexer_v3(*common, indexer_metadata, (candidates, counts), 8)
     torch.testing.assert_close(counts.cpu(), torch.tensor([[64], [32]], dtype=torch.int32))
     first, second = indices.cpu().reshape(2, topk)
     torch.testing.assert_close(first.sort().values, torch.arange(512, 1024, dtype=torch.int32))
@@ -91,28 +49,9 @@ def test_indexer_excludes_nan_scales_past_committed_length(batch_size: int) -> N
     table = torch.arange(pages, dtype=torch.int32, device="npu").repeat(batch_size, 1)
     blocks = torch.arange(block_capacity, dtype=torch.int32, device="npu").repeat(batch_size, 1, 1)
     counts = torch.full((batch_size, 1), valid_blocks, dtype=torch.int32, device="npu")
-    metadata = quant_sparse_lightning_indexer_metadata(
-        offsets, lengths, None, counts, heads, head_dim, topk, 1, committed, 1
-    )
+    indexer_metadata = CompressedAttentionMetadata(offsets, lengths, range(batch_size + 1), 1, topk)
     indices, _, _ = quant_lightning_indexer_v3(
-        query,
-        keys,
-        weights,
-        weights,
-        scales,
-        offsets,
-        lengths,
-        None,
-        table,
-        metadata,
-        blocks,
-        counts,
-        topk=topk,
-        max_query_len=1,
-        compression_ratio=1,
-        candidate_mode=2,
-        candidate_count=block_capacity,
-        candidate_block_size=block_size,
+        query, keys, weights, weights, scales, table, indexer_metadata, (blocks, counts), block_size
     )
     expected = torch.arange(committed - topk, committed, dtype=torch.int32).repeat(batch_size, 1)
     torch.testing.assert_close(indices.cpu().reshape(batch_size, topk).sort().values, expected)
@@ -133,26 +72,9 @@ def test_indexer_graph_rereads_candidate_lengths() -> None:
     counts = torch.tensor([[128]], dtype=torch.int32, device="npu")
 
     def consume() -> torch.Tensor:
-        metadata = quant_sparse_lightning_indexer_metadata(offsets, lengths, None, counts, heads, 128, topk, 1, 1024, 1)
+        indexer_metadata = CompressedAttentionMetadata(offsets, lengths, range(2), 1, topk)
         indices, _, _ = quant_lightning_indexer_v3(
-            query,
-            keys,
-            weights,
-            weights,
-            scales,
-            offsets,
-            lengths,
-            None,
-            table,
-            metadata,
-            candidates,
-            counts,
-            topk,
-            1,
-            1,
-            2,
-            128,
-            8,
+            query, keys, weights, weights, scales, table, indexer_metadata, (candidates, counts), 8
         )
         return indices
 

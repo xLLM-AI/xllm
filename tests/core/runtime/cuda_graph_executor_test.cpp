@@ -446,16 +446,10 @@ TEST(CudaGraphExecutorTest, DecodeMetadataFastPathUpdatesPersistentBuffers) {
   EXPECT_TRUE(torch::equal(
       persistent.persistent_new_cache_slots(/*actual_tokens=*/4).cpu(),
       torch::tensor({5, 7, -1, -1}, torch::dtype(torch::kInt32))));
-  EXPECT_TRUE(torch::equal(
-      persistent.persistent_kv_seq_lens_delta(/*actual_batch_size=*/4).cpu(),
-      torch::tensor({4, 5, 0, 0}, torch::dtype(torch::kInt32))));
 
   EXPECT_TRUE(torch::equal(
       metadata->q_cu_seq_lens.cpu(),
       torch::tensor({0, 1, 2, 3, 4}, torch::dtype(torch::kInt32))));
-  EXPECT_TRUE(torch::equal(
-      metadata->kv_cu_seq_lens.cpu(),
-      torch::tensor({0, 4, 9, 9, 9}, torch::dtype(torch::kInt32))));
   EXPECT_TRUE(
       torch::equal(metadata->kv_seq_lens.cpu(),
                    torch::tensor({4, 5, 0, 0}, torch::dtype(torch::kInt32))));
@@ -554,17 +548,10 @@ TEST(CudaGraphExecutorTest, DecodeMetadataFastPathFallbackMatchesLegacyPath) {
           .cpu(),
       fallback_persistent.persistent_new_cache_slots(/*actual_tokens=*/4)
           .cpu()));
-  EXPECT_TRUE(torch::equal(
-      fast_path_persistent.persistent_kv_seq_lens_delta(/*actual_batch_size=*/4)
-          .cpu(),
-      fallback_persistent.persistent_kv_seq_lens_delta(/*actual_batch_size=*/4)
-          .cpu()));
   EXPECT_TRUE(torch::equal(fast_metadata->kv_seq_lens.cpu(),
                            fallback_metadata->kv_seq_lens.cpu()));
   EXPECT_TRUE(torch::equal(fast_metadata->q_cu_seq_lens.cpu(),
                            fallback_metadata->q_cu_seq_lens.cpu()));
-  EXPECT_TRUE(torch::equal(fast_metadata->kv_cu_seq_lens.cpu(),
-                           fallback_metadata->kv_cu_seq_lens.cpu()));
   EXPECT_TRUE(torch::equal(fast_metadata->slot_mapping.cpu(),
                            fallback_metadata->slot_mapping.cpu()));
   EXPECT_TRUE(torch::equal(fast_metadata->paged_kv_indptr.cpu(),

@@ -16,13 +16,14 @@
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 from xllm_kernel.ops.attention.dsa import has_sfa_dcp_remap_out, sfa_dcp_remap_out
 
 from xllm.python.attention.kv_shard_layout import KVShardLayout
-from xllm.python.layers.sfa_dcp import _fill_wide_remap
-from xllm.python.layers.sfa_dcp_ref import remap_sparse_indices
+from xllm.python.layers.sfa_dcp import AscendSFADCPImpl, _fill_wide_remap
 
 TOPK = 2048
 # GLM-5.3: index_kpool=4 with always-select-tail, so the tail is index_kpool - 1.
@@ -52,45 +53,6 @@ def _make_logical_slots(
     return torch.where(mask, torch.full_like(slots, KVShardLayout.INVALID_SLOT), slots)
 
 
-def _assert_valid_slots_form_one_run(slots: torch.Tensor) -> None:
-    """SFA stops at the first ``-1``, so nothing valid may follow one."""
-    for row in slots.tolist():
-        invalid = [pos for pos, slot in enumerate(row) if slot < 0]
-        if invalid:
-            assert all(slot < 0 for slot in row[invalid[0] :]), f"valid slot behind the first -1: {row}"
-
-
-@pytest.mark.parametrize(
-    ("dcp_rank", "logical_slots", "expected"),
-    [
-        (0, [[0, 5, -1, 8], [1, 4, 9, -1]], [[0, 4, -1, -1], [1, 5, -1, -1]]),
-        (1, [[13, 4, -1, 9], [6, 21, 12, -1]], [[5, 0, -1, -1], [2, 9, 4, -1]]),
-    ],
-    ids=["rank0", "rank1-cross-block-order"],
-)
-def test_remap_sparse_indices_packs_owned_slots(
-    dcp_rank: int, logical_slots: list[list[int]], expected: list[list[int]]
-) -> None:
-    layout = KVShardLayout(physical_block_size=4, dcp_size=2, dcp_rank=dcp_rank)
-    slots = torch.tensor(logical_slots, dtype=torch.int32)
-
-    remapped = remap_sparse_indices(slots, layout, index_topk=4)
-    assert remapped.shape == slots.shape
-    torch.testing.assert_close(remapped, torch.tensor(expected, dtype=torch.int32))
-
-
-def test_remap_sparse_indices_accepts_kpool_tail_wider_than_index_topk() -> None:
-    layout = KVShardLayout(physical_block_size=4, dcp_size=2, dcp_rank=0)
-    slots = torch.tensor([[0, 5, -1, 8, 12, 1, 4]], dtype=torch.int32)
-
-    remapped = remap_sparse_indices(slots, layout, index_topk=4)
-
-    assert remapped.shape == slots.shape
-    # Owned prefix slots stay first, owned tail slots continue the same run.
-    assert remapped[remapped >= 0].tolist() == [0, 4, 1]
-    _assert_valid_slots_form_one_run(remapped)
-
-
 def test_fill_wide_remap_matches_the_whole_row_reference() -> None:
     """The fused wide assembly has to equal packing the whole row at once.
 
@@ -108,20 +70,13 @@ def test_fill_wide_remap_matches_the_whole_row_reference() -> None:
         layout=layout,
     )
 
-    assert torch.equal(out, remap_sparse_indices(slots, layout, index_topk=TOPK))
-    assert int((out >= 0).sum()) == int((layout.localize_slots(slots) >= 0).sum())
-    _assert_valid_slots_form_one_run(out)
+    assert torch.equal(out, layout.pack_owned_slots(slots))
 
 
 def test_fill_wide_remap_keeps_a_fully_owned_tail_contiguous() -> None:
     """With every slot owned there is no ``-1`` padding to hide the tail behind."""
     layout = KVShardLayout(physical_block_size=128, dcp_size=1, dcp_rank=0)
-    slots = torch.cat(
-        [
-            torch.arange(TOPK, dtype=torch.int32),
-            torch.arange(TOPK, TOPK + KPOOL_TAIL_COLS, dtype=torch.int32),
-        ]
-    ).unsqueeze(0)
+    slots = torch.arange(TOPK + KPOOL_TAIL_COLS, dtype=torch.int32).unsqueeze(0)
 
     out = torch.empty_like(slots)
     _fill_wide_remap(
@@ -132,7 +87,6 @@ def test_fill_wide_remap_keeps_a_fully_owned_tail_contiguous() -> None:
     )
 
     assert torch.equal(out, slots)
-    _assert_valid_slots_form_one_run(out)
 
 
 @pytest.mark.skipif(not _npu_available(), reason="NPU is not available")
@@ -141,52 +95,22 @@ def test_fill_wide_remap_keeps_a_fully_owned_tail_contiguous() -> None:
     reason="TileLang sfa_dcp_remap_out is unavailable",
 )
 def test_fused_remap_matches_naive() -> None:
-    """Both widths the indexer emits: exactly ``index_topk``, and the wider
-    kPool tail (``topk + index_kpool - 1``, what GLM-5.3 ships). The fused path
-    packs the prefix with the TileLang kernel and joins the tail through
-    ``_fill_wide_remap``, which is what the model feeds SFA.
-    """
     device = torch.device("npu")
     cases = (
+        (128, 1, 0, 1),
         (128, 4, 2, 1),
         (128, 4, 2, 8),
         (64, 2, 1, 8),
         (128, 32, 7, 8),
     )
     for physical_block_size, dcp_size, dcp_rank, num_tokens in cases:
+        layout = KVShardLayout(physical_block_size, dcp_size, dcp_rank)
+        group = Mock()
+        group.size.return_value, group.rank.return_value = dcp_size, dcp_rank
+        impl = AscendSFADCPImpl(group, scale=1.0, page_size=physical_block_size, device=device)
         for width in (TOPK, TOPK + KPOOL_TAIL_COLS):
-            layout = KVShardLayout(
-                physical_block_size=physical_block_size,
-                dcp_size=dcp_size,
-                dcp_rank=dcp_rank,
-            )
             slots = _make_logical_slots(num_tokens, layout, device=device, width=width)
-            prefix = slots[..., :TOPK].contiguous()
-            out = torch.empty_like(prefix)
-            scratch = torch.empty(num_tokens * TOPK, dtype=torch.int32, device=device)
-            fused = sfa_dcp_remap_out(
-                prefix,
-                layout.physical_block_size,
-                layout.dcp_size,
-                layout.dcp_rank,
-                out,
-                scratch,
-            )
-            torch.npu.synchronize()
-            if width > TOPK:
-                wide = torch.empty_like(slots)
-                _fill_wide_remap(
-                    out=wide,
-                    packed_prefix=fused,
-                    tail_slots=slots[..., TOPK:],
-                    layout=layout,
-                )
-                fused = wide
-            naive = remap_sparse_indices(slots, layout, index_topk=TOPK)
-            _assert_valid_slots_form_one_run(fused)
-            assert torch.equal(fused, naive), (
-                f"remap mismatch pb={physical_block_size} dcp={dcp_size} T={num_tokens} width={width}"
-            )
+            torch.testing.assert_close(impl._remap_sparse_indices(slots), layout.pack_owned_slots(slots))
 
 
 @pytest.mark.skipif(not _npu_available() or not has_sfa_dcp_remap_out(), reason="requires TileLang and NPU")
@@ -210,5 +134,5 @@ def test_fused_remap_replays_live_indices_into_original_buffers() -> None:
     for shift in (1, 5):
         slots.copy_(slots.roll(shift, dims=-1))
         graph.replay()
-        expected = remap_sparse_indices(slots, layout, index_topk=TOPK)
+        expected = layout.pack_owned_slots(slots)
         torch.testing.assert_close(out, expected, rtol=0, atol=0)

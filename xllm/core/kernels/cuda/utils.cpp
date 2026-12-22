@@ -34,6 +34,7 @@ limitations under the License.
 #include "core/util/env_var.h"
 #include "core/util/utils.h"
 
+#if !defined(USE_DCU)
 namespace {
 const std::unordered_map<torch::ScalarType, std::string_view>
     filename_safe_dtype_map = {
@@ -49,7 +50,6 @@ const std::unordered_map<torch::ScalarType, std::string_view>
         {torch::kUInt64, "u64"},
 };
 
-#if !defined(USE_DCU)
 void ensure_tvm_ffi_global_symbols() {
   // Ensure that TVMFFIEnvGetStream and other TVM FFI symbols are globally
   // visible for offline inference
@@ -106,6 +106,23 @@ DLDataType torch_scalar_type_to_dl_data_type_impl(torch::ScalarType scalar_type,
   DLDataType dtype;
   dtype.lanes = 1;
   dtype.bits = static_cast<uint8_t>(element_bits);
+#if TORCH_VERSION_MAJOR >= 2 && TORCH_VERSION_MINOR >= 6
+  using Type = torch::ScalarType;
+  if (scalar_type == Type::Char || scalar_type == Type::Int1 ||
+      scalar_type == Type::Int2 || scalar_type == Type::Int3 ||
+      scalar_type == Type::Int4 || scalar_type == Type::Int5 ||
+      scalar_type == Type::Int6 || scalar_type == Type::Int7) {
+    return {DLDataTypeCode::kDLInt, dtype.bits, 1};
+  }
+#endif
+#if TORCH_VERSION_MAJOR >= 2 && TORCH_VERSION_MINOR >= 8
+  if (scalar_type == Type::Float8_e8m0fnu) {
+    return {DLDataTypeCode::kDLFloat8_e8m0fnu, dtype.bits, 1};
+  }
+  if (scalar_type == Type::Float4_e2m1fn_x2) {
+    return {DLDataTypeCode::kDLFloat4_e2m1fn, 4, 2};
+  }
+#endif
   switch (scalar_type) {
     case torch::ScalarType::UInt1:
     case torch::ScalarType::UInt2:
@@ -120,33 +137,13 @@ DLDataType torch_scalar_type_to_dl_data_type_impl(torch::ScalarType scalar_type,
     case torch::ScalarType::UInt64:
       dtype.code = DLDataTypeCode::kDLUInt;
       break;
-#if TORCH_VERSION_MAJOR >= 2 && TORCH_VERSION_MINOR >= 6
-    case torch::ScalarType::Int1:
-    case torch::ScalarType::Int2:
-    case torch::ScalarType::Int3:
-    case torch::ScalarType::Int4:
-    case torch::ScalarType::Int5:
-    case torch::ScalarType::Int6:
-    case torch::ScalarType::Int7:
-    case torch::ScalarType::Char:
-      dtype.code = DLDataTypeCode::kDLInt;
-      break;
-#endif
-    case torch::ScalarType::Double:
-      dtype.code = DLDataTypeCode::kDLFloat;
-      break;
-    case torch::ScalarType::Float:
-      dtype.code = DLDataTypeCode::kDLFloat;
-      break;
     case torch::ScalarType::Int:
-      dtype.code = DLDataTypeCode::kDLInt;
-      break;
     case torch::ScalarType::Long:
-      dtype.code = DLDataTypeCode::kDLInt;
-      break;
     case torch::ScalarType::Short:
       dtype.code = DLDataTypeCode::kDLInt;
       break;
+    case torch::ScalarType::Double:
+    case torch::ScalarType::Float:
     case torch::ScalarType::Half:
       dtype.code = DLDataTypeCode::kDLFloat;
       break;
@@ -173,16 +170,6 @@ DLDataType torch_scalar_type_to_dl_data_type_impl(torch::ScalarType scalar_type,
     case torch::ScalarType::Float8_e4m3fnuz:
       dtype.code = DLDataTypeCode::kDLFloat8_e4m3fnuz;
       break;
-#if TORCH_VERSION_MAJOR >= 2 && TORCH_VERSION_MINOR >= 8
-    case torch::ScalarType::Float8_e8m0fnu:
-      dtype.code = DLDataTypeCode::kDLFloat8_e8m0fnu;
-      break;
-    case torch::ScalarType::Float4_e2m1fn_x2:
-      dtype.code = DLDataTypeCode::kDLFloat4_e2m1fn;
-      dtype.lanes = 2;
-      dtype.bits = 4;
-      break;
-#endif
     default:
       LOG(FATAL) << "Unsupported scalar type: " << torch::toString(scalar_type);
       break;
@@ -373,48 +360,29 @@ std::string path_to_uri_so_lib(const std::string& uri) {
          ".so";
 }
 
-std::string determine_attention_backend(int64_t pos_encoding_mode,
-                                        bool use_fp16_qk_reduction,
-                                        bool use_custom_mask) {
-  bool support_fa3_backend =
-      (pos_encoding_mode == 0) && !use_fp16_qk_reduction && !use_custom_mask;
-
-  if (Platform::is_support_sm90a() && support_fa3_backend) {
-    return "fa3";
-  }
-  return "fa2";
-}
-
-std::string get_batch_prefill_uri(const std::string& backend,
-                                  torch::ScalarType dtype_q,
+std::string get_batch_prefill_uri(torch::ScalarType dtype_q,
                                   torch::ScalarType dtype_kv,
                                   torch::ScalarType dtype_o,
                                   torch::ScalarType dtype_idx,
-                                  int64_t head_dim_qk,
-                                  int64_t head_dim_vo,
-                                  int64_t pos_encoding_mode,
-                                  bool use_sliding_window,
-                                  bool use_logits_soft_cap,
-                                  bool use_fp16_qk_reduction) {
+                                  int64_t head_dim,
+                                  bool paged) {
   std::ostringstream oss;
 #if defined(USE_MACA)
-  // use batch_prefill_tvm_ffi_with_kv_cache api for maca
-  oss << "batch_prefill_tvm_ffi_with_kv_cache_"
+  oss << "batch_prefill_tvm_ffi_with_kv_cache_";
 #else
-  oss << "batch_prefill_with_kv_cache_"
+  oss << "batch_prefill_with_kv_cache_";
 #endif
-      << "dtype_q_" << filename_safe_dtype_map.at(dtype_q) << "_"
+  oss << "dtype_q_" << filename_safe_dtype_map.at(dtype_q) << "_"
       << "dtype_kv_" << filename_safe_dtype_map.at(dtype_kv) << "_"
       << "dtype_o_" << filename_safe_dtype_map.at(dtype_o) << "_"
       << "dtype_idx_" << filename_safe_dtype_map.at(dtype_idx) << "_"
-      << "head_dim_qk_" << head_dim_qk << "_"
-      << "head_dim_vo_" << head_dim_vo << "_"
-      << "posenc_" << pos_encoding_mode << "_"
-      << "use_swa_" << (use_sliding_window ? "True" : "False") << "_"
-      << "use_logits_cap_" << (use_logits_soft_cap ? "True" : "False") << "_"
-      << "f16qk_" << (use_fp16_qk_reduction ? "True" : "False");
+      << "head_dim_qk_" << head_dim << "_"
+      << "head_dim_vo_" << head_dim << "_"
+      << "posenc_0_use_swa_False_use_logits_cap_False_f16qk_False";
 
-  if (backend == "fa3") oss << "_sm90";
+  if (!paged && Platform::is_support_sm90a()) {
+    oss << "_sm90";
+  }
 
   return oss.str();
 }
@@ -423,28 +391,21 @@ std::string get_batch_decode_uri(torch::ScalarType dtype_q,
                                  torch::ScalarType dtype_kv,
                                  torch::ScalarType dtype_o,
                                  torch::ScalarType dtype_idx,
-                                 int64_t head_dim_qk,
-                                 int64_t head_dim_vo,
-                                 int64_t pos_encoding_mode,
-                                 bool use_sliding_window,
-                                 bool use_logits_soft_cap) {
+                                 int64_t head_dim) {
   std::ostringstream oss;
 
 #if defined(USE_MACA)
-  // use batch_decode_tvm_ffi_with_kv_cache api for maca
-  oss << "batch_decode_tvm_ffi_with_kv_cache_"
+  oss << "batch_decode_tvm_ffi_with_kv_cache_";
 #else
-  oss << "batch_decode_with_kv_cache_"
+  oss << "batch_decode_with_kv_cache_";
 #endif
-      << "dtype_q_" << filename_safe_dtype_map.at(dtype_q) << "_"
+  oss << "dtype_q_" << filename_safe_dtype_map.at(dtype_q) << "_"
       << "dtype_kv_" << filename_safe_dtype_map.at(dtype_kv) << "_"
       << "dtype_o_" << filename_safe_dtype_map.at(dtype_o) << "_"
       << "dtype_idx_" << filename_safe_dtype_map.at(dtype_idx) << "_"
-      << "head_dim_qk_" << head_dim_qk << "_"
-      << "head_dim_vo_" << head_dim_vo << "_"
-      << "posenc_" << pos_encoding_mode << "_"
-      << "use_swa_" << (use_sliding_window ? "True" : "False") << "_"
-      << "use_logits_cap_" << (use_logits_soft_cap ? "True" : "False");
+      << "head_dim_qk_" << head_dim << "_"
+      << "head_dim_vo_" << head_dim << "_"
+      << "posenc_0_use_swa_False_use_logits_cap_False";
 
   return oss.str();
 }
@@ -465,19 +426,6 @@ torch::Tensor get_cache_buffer(const int32_t seq_len,
   torch::Tensor buffer = torch::arange(seq_len_pow2, options);
   cache_buffer_map.insert(std::make_pair(key, buffer));
   return buffer.slice(0, 0, seq_len);
-}
-
-std::tuple<torch::Tensor, double> split_scale_param(
-    const torch::Tensor& scale) {
-  if (!scale.defined()) {
-    return std::make_tuple(torch::Tensor(), 1.0);
-  }
-
-  if (scale.dim() == 0) {
-    return std::make_tuple(torch::Tensor(), scale.item<double>());
-  }
-
-  return std::make_tuple(scale, 1.0);
 }
 
 DLDataType to_dl_data_type(torch::ScalarType scalar_type) {
@@ -562,5 +510,5 @@ ffi::Function get_function(const std::string& uri,
   func_cache.emplace(key, func);
   return func;
 }
-#endif  // !USE_DCU
 }  // namespace xllm::kernel::cuda
+#endif  // !USE_DCU

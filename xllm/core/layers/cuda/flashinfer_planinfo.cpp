@@ -28,7 +28,6 @@ using namespace xllm::kernel::cuda;
 namespace xllm::layer::flashinfer {
 
 void update_prefill_plan_info(const AttentionMetadata& attn_meta,
-                              const std::string& backend,
                               c10::ScalarType query_dtype,
                               c10::ScalarType key_dtype,
                               c10::ScalarType output_dtype,
@@ -41,17 +40,12 @@ void update_prefill_plan_info(const AttentionMetadata& attn_meta,
     return;
   }
 
-  plan_info->uri = get_batch_prefill_uri(backend,
-                                         query_dtype,
+  plan_info->uri = get_batch_prefill_uri(query_dtype,
                                          key_dtype,
                                          output_dtype,
                                          attn_meta.q_cu_seq_lens.scalar_type(),
                                          head_dim,
-                                         head_dim,
-                                         /*pos_encoding_mode=*/0,
-                                         /*use_sliding_window=*/false,
-                                         /*use_logits_soft_cap=*/false,
-                                         /*use_fp16_qk_reduction=*/false);
+                                         /*paged=*/false);
 
   auto& workspace = FlashinferWorkspace::get_instance();
   const auto float_workspace = workspace.get_float_workspace_buffer();
@@ -68,9 +62,7 @@ void update_prefill_plan_info(const AttentionMetadata& attn_meta,
       to_ffi_tensor(workspace.get_page_locked_int_workspace_buffer());
 
   torch::Tensor qo_indptr_host = attn_meta.q_cu_seq_lens.cpu();
-  torch::Tensor kv_cu_seq_lens_host = attn_meta.kv_cu_seq_lens.cpu();
-  torch::Tensor kv_len_arr_host =
-      kv_cu_seq_lens_host.slice(0, 1) - kv_cu_seq_lens_host.slice(0, 0, -1);
+  torch::Tensor kv_len_arr_host = torch::diff(qo_indptr_host);
   const int64_t total_num_rows = qo_indptr_host[-1].item<int64_t>();
 
   plan_info->plan_info = kernel::plan_flashinfer_prefill(
@@ -79,14 +71,12 @@ void update_prefill_plan_info(const AttentionMetadata& attn_meta,
       int_workspace_buffer,
       page_locked_int_workspace_buffer,
       to_ffi_tensor(qo_indptr_host),
-      to_ffi_tensor(kv_cu_seq_lens_host),
       to_ffi_tensor(kv_len_arr_host),
       total_num_rows,
       num_qo_heads,
       num_kv_heads,
       /*page_size=*/1,
       attn_meta.enable_cuda_graph,
-      head_dim,
       head_dim,
       /*causal=*/true,
       /*sliding_window=*/0,
@@ -109,17 +99,12 @@ void update_chunked_prefill_plan_info(const AttentionMetadata& attn_meta,
   }
 
   plan_info->uri =
-      get_batch_prefill_uri(/*backend=*/"fa2",
-                            query_dtype,
+      get_batch_prefill_uri(query_dtype,
                             key_dtype,
                             output_dtype,
                             attn_meta.paged_kv_indptr.scalar_type(),
                             head_dim,
-                            head_dim,
-                            /*pos_encoding_mode=*/0,
-                            /*use_sliding_window=*/false,
-                            /*use_logits_soft_cap=*/false,
-                            /*use_fp16_qk_reduction=*/false);
+                            /*paged=*/true);
 
   auto& workspace = FlashinferWorkspace::get_instance();
   const auto float_workspace = workspace.get_float_workspace_buffer();
@@ -161,7 +146,6 @@ void update_chunked_prefill_plan_info(const AttentionMetadata& attn_meta,
       int_workspace_buffer,
       page_locked_int_workspace_buffer,
       to_ffi_tensor(qo_indptr_host),
-      to_ffi_tensor(paged_kv_indptr_host),
       to_ffi_tensor(kv_len_arr_host),
       num_query_tokens,
       num_qo_heads,
@@ -169,10 +153,10 @@ void update_chunked_prefill_plan_info(const AttentionMetadata& attn_meta,
       block_size,
       attn_meta.enable_cuda_graph,
       head_dim,
-      head_dim,
       causal,
       sliding_window,
-      /*paged=*/true);
+      /*paged=*/true,
+      to_ffi_tensor(paged_kv_indptr_host));
 }
 
 void update_decode_plan_info(const AttentionMetadata& attn_meta,
@@ -209,11 +193,7 @@ void update_decode_plan_info(const AttentionMetadata& attn_meta,
                                         key_dtype,
                                         output_dtype,
                                         attn_meta.paged_kv_indptr.scalar_type(),
-                                        head_dim,
-                                        head_dim,
-                                        /*pos_encoding_mode=*/0,
-                                        /*use_sliding_window=*/false,
-                                        /*use_logits_soft_cap=*/false);
+                                        head_dim);
 
   auto& workspace = FlashinferWorkspace::get_instance();
   const auto float_workspace = workspace.get_float_workspace_buffer();
@@ -244,7 +224,6 @@ void update_decode_plan_info(const AttentionMetadata& attn_meta,
       num_kv_heads,
       block_size,
       attn_meta.enable_cuda_graph,
-      head_dim,
       head_dim,
       sliding_window,
       to_ffi_tensor(empty_q_data),

@@ -20,17 +20,13 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass, field, replace
-from itertools import accumulate
-from typing import TYPE_CHECKING, Any
+from itertools import pairwise
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import torch
-from xllm_kernel.ops.attention import dsv41, mla
-from xllm_kernel.ops.attention.dsv41.indexer import (
-    quant_lightning_indexer_v2_metadata_va,
-    quant_lightning_indexer_v3,
-    quant_sparse_lightning_indexer_metadata,
-)
-from xllm_kernel.ops.attention.dsv41.metadata import compressed_lengths, prepare_compressed_decode_tiling
+from xllm_kernel.ops.attention import dsv41, max_query_length, mla
+from xllm_kernel.ops.attention.dsa.npu import quantize_indexer_query, quantize_indexer_query_torch
+from xllm_kernel.ops.attention.dsv41.indexer import CompressedAttentionMetadata, quant_lightning_indexer_v3
 
 from scripts.logger import logger
 from xllm.python import kernels
@@ -41,7 +37,6 @@ from xllm.python.attention.csa_attention import (
     scatter_by_slot,
 )
 from xllm.python.attention.dsa_metadata import (
-    DSA_CACHE_SLIDING_WINDOW,
     DSA_CACHE_TOKEN,
     READ_TABLE_LAYOUT_RING,
     DsaMetadata,
@@ -49,7 +44,7 @@ from xllm.python.attention.dsa_metadata import (
     build_deepseek_v41_cache_config,
     last_ring_writes,
 )
-from xllm.python.device_stream import get_device_stream
+from xllm.python.device_stream import DeviceStream, get_device_stream
 from xllm.python.model_executor.forward_context import get_forward_context_or_none
 from xllm.python.models.deepseek_v41 import (
     V41_QUANT_ASCEND,
@@ -75,17 +70,14 @@ _PARTIAL_ROPE_MAX_TOKENS = 4096
 class _SwaGroupMetadata:
     slot_mapping: torch.Tensor
     block_table: torch.Tensor
-    block_size: int
     cache: torch.Tensor
 
 
 @dataclass(frozen=True)
 class _PreparedCsa2Attention:
-    query_width: int
+    q_cu_seq_lens_host_values: range
     device_block_tables: tuple[torch.Tensor, ...]
-    query_lengths: torch.Tensor
-    query_offsets: torch.Tensor
-    empty: torch.Tensor
+    q_cu_seq_lens: torch.Tensor
 
 
 @dataclass
@@ -114,15 +106,7 @@ class Csa2LayerContext:
 
 
 @dataclass(frozen=True)
-class _Csa2IndexerMetadata:
-    committed: torch.Tensor
-    residual: torch.Tensor | None
-    tiling: torch.Tensor | None = None
-    sparse_tiling: torch.Tensor | None = None
-
-
-@dataclass(frozen=True)
-class _Csa2DecodeCompressorMetadata:
+class _Csa2CompressorMetadata:
     compressed_positions: torch.Tensor
     starts: torch.Tensor
     table_indices: torch.Tensor
@@ -139,8 +123,7 @@ class _Csa2PrefillSwaPages:
     max_length: int
 
 
-@dataclass(frozen=True)
-class _PrivateSwaWindow:
+class _PrivateSwaWindow(NamedTuple):
     history_slots: torch.Tensor
     positions: torch.Tensor
     lengths: torch.Tensor
@@ -156,26 +139,22 @@ class CSA2SharedRuntime:
     key_block_table: torch.Tensor | None = None
     index_cache: torch.Tensor | None = None
     index_scale: torch.Tensor | None = None
-    indexer_metadata: dict[int, _Csa2IndexerMetadata] = field(default_factory=dict)
-    candidate_blocks: torch.Tensor | None = None
-    candidate_lengths: torch.Tensor | None = None
-    index_block_table: torch.Tensor | None = None
+    indexer_metadata: dict[int, CompressedAttentionMetadata] = field(default_factory=dict)
     compress_ratio: int = 0
-    topk_idxs: torch.Tensor | None = None
     compressed_indices: torch.Tensor | None = None
-    candidates: list[torch.Tensor | None] | None = None
+    candidates: list[torch.Tensor] | None = None
+    candidate_blocks: tuple[torch.Tensor, torch.Tensor] | None = None
     swa_metadata: torch.Tensor | None = None
+    pack_swa: bool = False
     target_tiling_ready: dict[int, torch.npu.Event] = field(default_factory=dict)
     prewritten_kv_layer: int | None = None
     private_swa: _PrivateSwaWindow | None = None
     private_swa_in_flight: bool = False
     prefill_swa_pages: dict[int, _Csa2PrefillSwaPages] = field(default_factory=dict)
-    compressed_mla_metadata: dict[int, torch.Tensor] = field(default_factory=dict)
-    ring_write_indices: dict[tuple[torch.Tensor, int], tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
     rope_tables: dict[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]] = field(
         default_factory=dict
     )
-    decode_compressor_metadata: dict[tuple[int, int], _Csa2DecodeCompressorMetadata] = field(default_factory=dict)
+    decode_compressor_metadata: dict[tuple[int, int], _Csa2CompressorMetadata] = field(default_factory=dict)
     c2_prefill_metadata: dict[torch.Tensor, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
     masked_ring_slots: dict[torch.Tensor, torch.Tensor] = field(default_factory=dict)
 
@@ -188,19 +167,6 @@ class CSA2SharedRuntime:
             ordered[:-1].masked_fill_(ordered[:-1] == ordered[1:], -1)
             self.masked_ring_slots[slots] = torch.empty_like(slots).scatter_(0, indices, ordered.to(slots.dtype))
         return self.masked_ring_slots[slots]
-
-    def last_swa_writes(
-        self, slots: torch.Tensor, values: torch.Tensor, capacity: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if slots.device.type == "npu":
-            return self.ring_write_slots(slots, capacity), values
-        # Layers in the same SWA group share the physical slot mapping for this forward.
-        key = (slots, capacity)
-        if key not in self.ring_write_indices:
-            source_token_indices = torch.arange(slots.numel(), device=slots.device)
-            self.ring_write_indices[key] = last_ring_writes(slots, source_token_indices, slot_capacity=capacity)
-        destinations, source_token_indices = self.ring_write_indices[key]
-        return destinations, values.index_select(0, source_token_indices)
 
 
 def apply_interleaved_rope(
@@ -229,29 +195,6 @@ def apply_interleaved_rope(
     return torch.cat((x[..., : dim - 2 * half], rotated), dim=-1)
 
 
-def _a3_quantize_indexer_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    # The A3 indexer rounds its per-head scale to FP16 before quantizing Q.
-    query_fp32 = query.float()
-    scale = (query_fp32.abs().amax(dim=-1) / 127).half().clamp_min(2.0**-24)
-    codes = (query_fp32 / scale.float().unsqueeze(-1)).round().clamp(-127, 127)
-    return codes.to(torch.int8), scale
-
-
-def _a3_indexer_query_qdq(query: torch.Tensor) -> torch.Tensor:
-    codes, scale = _a3_quantize_indexer_query(query)
-    return codes.float() * scale.float().unsqueeze(-1)
-
-
-def _indexer_score(
-    q: torch.Tensor,
-    index_k: torch.Tensor,
-    weights: torch.Tensor,
-) -> torch.Tensor:
-    score = torch.einsum("shd,td->sht", q.float(), index_k.float())
-    score = score.relu_() * weights.float().unsqueeze(-1)
-    return score.sum(dim=1)
-
-
 def rotary_coefficients(positions: torch.Tensor, cos_sin_cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     if (
         positions.device.type == "npu"
@@ -275,8 +218,9 @@ def _select_candidate_blocks(
     block_size: int,
 ) -> torch.Tensor:
     width = score.size(-1)
-    padded = torch.nn.functional.pad(score, (0, -width % block_size), value=float("-inf"))
-    blocks = padded.unflatten(-1, (-1, block_size)).amax(dim=-1)
+    if padding := -width % block_size:
+        score = torch.nn.functional.pad(score, (0, padding), value=float("-inf"))
+    blocks = score.reshape(*score.shape[:-1], -1, block_size).amax(dim=-1)
     num_blocks = blocks.size(-1)
     # Always retain the newest, partially filled block; full older blocks can outscore it.
     last = torch.div(compress_lens - 1, block_size, rounding_mode="floor")
@@ -297,17 +241,6 @@ def _picked_row_mask(idxs: torch.Tensor, num_rows: int) -> torch.Tensor:
     return wide_mask[:, :num_rows]
 
 
-def _window_visible_idxs(
-    positions_seq: torch.Tensor,
-    col_pos: torch.Tensor,
-    sliding_window: int,
-) -> torch.Tensor:
-    window_lo = torch.clamp(positions_seq - sliding_window + 1, min=0)
-    valid = (col_pos.unsqueeze(0) >= window_lo.unsqueeze(-1)) & (col_pos.unsqueeze(0) <= positions_seq.unsqueeze(-1))
-    cols = torch.arange(col_pos.numel(), device=col_pos.device)
-    return torch.where(valid, cols, -1)
-
-
 def _cache_slots(
     block_table: torch.Tensor, table_indices: int | torch.Tensor, cache_positions: torch.Tensor, block_size: int
 ) -> torch.Tensor:
@@ -318,21 +251,19 @@ def _cache_slots(
 
 def _token_cache_slots(
     block_table: torch.Tensor | None,
-    cache: torch.Tensor | None,
+    cache: torch.Tensor,
     cache_positions: torch.Tensor,
     table_indices: torch.Tensor,
-    mask: torch.Tensor | None,
+    mask: torch.Tensor,
 ) -> torch.Tensor:
-    if block_table is None or cache is None or block_table.numel() == 0:
+    if block_table is None or block_table.numel() == 0:
         return torch.full_like(cache_positions, -1)
     # History writes cannot wrap like SWA reads or redirect missing pages to page zero.
     block_size = cache.size(1)
     columns = torch.div(cache_positions, block_size, rounding_mode="floor")
     blocks = block_table[table_indices, columns.clamp(0, block_table.size(1) - 1)].to(torch.int64)
     valid = (blocks >= 0) & (columns >= 0) & (columns < block_table.size(1))
-    if mask is not None:
-        valid &= mask
-    return torch.where(valid, blocks * block_size + cache_positions % block_size, -1)
+    return torch.where(valid & mask, blocks * block_size + cache_positions % block_size, -1)
 
 
 _GRAPH_TOKEN_CAPACITY_SERVING_CAP = 32768
@@ -347,7 +278,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         num_heads: int,
         index_topk: int,
         index_n_heads: int,
-        index_head_dim: int,
         rope_head_dim: int,
         device: torch.device,
         dtype: torch.dtype,
@@ -385,7 +315,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         self.sliding_window = sliding_window
         self.index_topk = index_topk
         self.index_n_heads = index_n_heads
-        self.index_head_dim = index_head_dim
         self.rope_head_dim = rope_head_dim
         self.num_heads = num_heads
         self.device = device
@@ -404,7 +333,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 [(lane ^ 1) * 4 for lane in range(8 * 64)], dtype=torch.int32, device=device
             )
 
-        self.index_source_layer_ids = sorted({int(source) for source in index_source_layer_ids})
         self.candidate_source_layer_id = int(candidate_source_layer_id)
         self.candidate_topk_blocks = int(candidate_topk_blocks)
         self.candidate_block_size = int(candidate_block_size)
@@ -412,7 +340,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         # picks per query. A retained partial block can supply just one token.
         min_candidate_tokens = (self.candidate_topk_blocks - 1) * self.candidate_block_size + 1
         self.native_mla_full_topk = self.candidate_source_layer_id < 0 or min_candidate_tokens >= self.index_topk
-        if self.candidate_source_layer_id >= 0 and self.candidate_source_layer_id not in self.index_source_layer_ids:
+        if self.candidate_source_layer_id >= 0 and self.candidate_source_layer_id not in index_source_layer_ids:
             raise ValueError(
                 "DeepSeek-V4.1 candidate source layer must also be an index source layer: "
                 f"{self.candidate_source_layer_id}"
@@ -463,9 +391,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         )
         self._target_tiling_sources: dict[int, int] = {}
         for layer_id in sorted(kv_source_layer_ids):
-            ratio = compress_ratios[layer_id]
-            if ratio in (1, 2):
-                self._target_tiling_sources.setdefault(ratio, layer_id)
+            self._target_tiling_sources.setdefault(compress_ratios[layer_id], layer_id)
         self.dp_rank = dp_rank
         self._metadata: Any | None = None
         self._v41_shared: CSA2SharedRuntime | None = None
@@ -476,8 +402,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 tuple(block.bit_length() - 1 for block in blocks),
                 tuple(ratio.bit_length() - 1 for ratio in self._decode_group_ratios),
             )
-            if len(blocks) <= 4
-            and all(value > 0 and value & (value - 1) == 0 for value in (*blocks, *self._decode_group_ratios))
+            if all(block > 0 and block.bit_count() == 1 for block in blocks)
             else None
         )
 
@@ -492,8 +417,14 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 for cache in quantized
             ):
                 raise ValueError("DeepSeek-V4.1 INT8 index caches require one FP16 scale per key row")
-            if not self.uses_a3_cache_precision or self.index_head_dim != 128 or self.index_n_heads not in (32, 64):
+            if (
+                not self.uses_a3_cache_precision
+                or any(cast("torch.Tensor", cache.index).size(-1) != 128 for cache in quantized)
+                or self.index_n_heads not in (32, 64)
+            ):
                 raise ValueError("DeepSeek-V4.1 INT8 index cache requires compatible A3 indexer geometry")
+        elif any(cache.indexer_scale is not None for cache in indexed):
+            raise ValueError("DeepSeek-V4.1 index scales require INT8 index caches")
         super().bind_kv_caches(kv_caches)
         self.uses_device_length_indexer = bool(quantized)
         # Only the native QLI + sparse MLA path bounds work by Device lengths.
@@ -510,21 +441,12 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             and all(cache.key is not None and cache.key.dtype == self.dtype for cache in indexed)
             and self.group_infos[1].cache_type == DSA_CACHE_TOKEN
             and self.group_infos[1].ratio == 1
-            and all(group.ratio in (1, 2) for group in self.group_infos)
         )
 
     def reset_forward(self, metadata: AttentionMetadata, *, preserve_dsa_metadata: bool = False) -> None:
         if not preserve_dsa_metadata:
             super().reset_forward(metadata)
         self._v41_shared = None
-
-    @property
-    def supports_prepared_metadata(self) -> bool:
-        return True
-
-    @property
-    def uses_grouped_cache(self) -> bool:
-        return True
 
     def prepare_graph_replay(self, metadata: Any) -> None:
         if isinstance(getattr(metadata, "prepared_attention_state", None), _PreparedCsa2Attention):
@@ -553,59 +475,46 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         shared = self._shared_runtime()
         stream.wait_for_current()
         with stream.activate():
-            side = torch.npu.current_stream(self.device)
-            shared.private_swa = self._build_private_swa(dsa, 0, side_stream=side)
+            shared.private_swa = self._build_private_swa(dsa, 0, side=stream)
         shared.private_swa_in_flight = True
 
     def _prepare_target_tiling(self, dsa: DsaMetadata) -> None:
         stream = self._decode_tiling_stream
         shared = self._shared_runtime()
         swa = self.swa_group_metadata(dsa)
-        offsets, lengths = dsa.actual_seq_lengths_query, dsa.seq_lens
+        offsets, lengths = dsa.q_cu_seq_lens, dsa.kv_seq_lens
         stream.wait_for_current()
         with stream.activate():
             side = torch.npu.current_stream(self.device)
             offsets.record_stream(side)
             lengths.record_stream(side)
             if swa is not None:
+                capacity = swa.block_table.size(1) * swa.cache.size(1)
                 shared.swa_metadata = mla.sparse_swa_mla_metadata(
-                    offsets,
-                    lengths,
-                    None,
-                    None,
-                    self.num_heads,
-                    swa.cache.size(-1),
-                    1,
-                    swa.block_table.size(1) * swa.block_size,
-                    0,
-                    0,
-                    0,
-                    self.sliding_window,
+                    (offsets, 1), lengths, swa.cache, self.num_heads, capacity, self.sliding_window
                 )
                 shared.target_tiling_ready[0] = side.record_event()
             for ratio, layer_id in self._target_tiling_sources.items():
                 _, mapping = self._cache_mappings[layer_id]
                 ring = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.ori_cache_idx)
-                table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.index_cache_idx)
+                table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.cmp_cache_idx)
                 cache = self._kv_caches[layer_id]
                 if table is None or ring is None or cache.index is None or cache.swa is None:
                     continue
-                committed, residual, index_tiling, mla_tiling = prepare_compressed_decode_tiling(
-                    offsets,
-                    lengths,
-                    ratio=ratio,
-                    num_heads=self.num_heads,
-                    head_dim=cache.swa.size(-1),
-                    index_heads=self.index_n_heads,
-                    index_head_dim=self.index_head_dim,
-                    topk=self.index_topk,
-                    window=self.sliding_window,
-                    swa_capacity=ring.size(1) * cache.swa.size(1),
-                    index_capacity=table.size(1) * cache.index.size(1),
-                    committed_capacity=self._committed_capacity(dsa, ratio),
+                compressed = CompressedAttentionMetadata(
+                    offsets, lengths, dsa.q_cu_seq_lens_host_values, ratio, self.index_topk
                 )
-                shared.indexer_metadata[ratio] = _Csa2IndexerMetadata(committed, residual, index_tiling)
-                shared.compressed_mla_metadata[ratio] = mla_tiling
+                compressed.indexer_tiling(self.index_n_heads, cache.index, table)
+                compressed.mla_tiling = mla.sparse_swa_mla_metadata(
+                    compressed,
+                    lengths,
+                    cache.swa,
+                    self.num_heads,
+                    ring.size(1) * cache.swa.size(1),
+                    self.sliding_window,
+                    max_seqlen_cmp_kv=self._committed_capacity(dsa, ratio),
+                )
+                shared.indexer_metadata[ratio] = compressed
                 shared.target_tiling_ready[ratio] = side.record_event()
 
     def prepare_metadata(self, metadata: Any, *, device_kv_lengths: bool = False) -> _PreparedCsa2Attention:
@@ -615,10 +524,9 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         width = 1
         if self.private_swa_window:
             offsets = getattr(metadata, "graph_q_cu_seq_lens_host_values", None) or metadata.q_cu_seq_lens_host_values
-            if len(offsets) > 1:
-                width = offsets[1]
-                if width <= 0 or any(offset != i * width for i, offset in enumerate(offsets)):
-                    raise ValueError("CSA2 decode requires fixed-width queries")
+            width = offsets[1] if len(offsets) > 1 else int(metadata.q_cu_seq_lens.numel() == 2)
+            if width <= 0 or any(offset != i * width for i, offset in enumerate(offsets)):
+                raise ValueError("private SWA pages require a uniform positive query width")
         if len(tables) != len(self.group_infos) or any(
             table.dtype != torch.int32
             or table.device != self.device
@@ -630,21 +538,22 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             raise ValueError("prepared CSA2 requires final row-aligned int32 Device tables for every cache group")
         rows = tables[0].size(0)
         return _PreparedCsa2Attention(
-            query_width=width,
+            q_cu_seq_lens_host_values=range(0, (rows + 1) * width, width),
             device_block_tables=tables,
-            query_lengths=tables[0].new_full((rows,), width),
-            query_offsets=torch.arange(0, (rows + 1) * width, width, device=self.device, dtype=torch.int32),
-            empty=tables[0].new_empty(0),
+            q_cu_seq_lens=torch.arange(0, (rows + 1) * width, width, device=self.device, dtype=torch.int32),
         )
 
     def _build_prepared_graph_metadata(self, metadata: Any, prepared: _PreparedCsa2Attention) -> DsaMetadata:
-        # The decode runner updates lengths and grouped tables before replay.
-        # Derive their dependent metadata inside capture.
-        width = prepared.query_width
-        positions = metadata.dsa_positions
-        capacity = int(metadata.dsa_graph_token_capacity)
+        offsets = prepared.q_cu_seq_lens_host_values
+        capacity = self.sliding_window + offsets.step if self.private_swa_window else metadata.dsa_graph_token_capacity
         if capacity <= 0:
             raise ValueError("prepared CSA2 graphs require a positive KV capacity")
+        dsa = DsaMetadata(prepared.q_cu_seq_lens, metadata.kv_seq_lens, capacity, offsets, is_acl_graph=True)
+        if self.private_swa_window:
+            dsa.block_tables = [[prepared.device_block_tables[0]] for _ in self.caches_info]
+            return dsa
+
+        positions = metadata.dsa_positions
         swa_group, *token_groups = self.group_infos
         tables = [
             source[:, : (capacity + ratio * group.block_size - 1) // (ratio * group.block_size)].contiguous()
@@ -655,7 +564,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         if (
             self.uses_device_length_indexer
             and positions.device.type == "npu"
-            and width == 1
             and positions.is_contiguous()
             and metadata.kv_seq_lens.is_contiguous()
             and self._decode_slot_shifts is not None
@@ -677,67 +585,36 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 slot = block.to(torch.int64) * group.block_size + index % group.block_size
                 slots.append(torch.where(committed, slot, -1).to(torch.int32))
             lengths = torch.where(active, metadata.kv_seq_lens, 0).to(torch.int32)
-        empty = prepared.empty
-        device_lengths = self.uses_device_length_indexer
-        # Device-length decode consumers use the per-request lengths directly.
-        # The cumulative KV lengths and maxima belong to the generic DSA path.
-        kv_offsets = empty if device_lengths else torch.cat((lengths.new_zeros(1), lengths.cumsum(0).to(torch.int32)))
-        dsa = DsaMetadata(
-            seq_lens=lengths,
-            seq_lens_q=prepared.query_lengths,
-            actual_seq_lengths_kv=lengths,
-            actual_seq_lengths_query=prepared.query_offsets,
-            kv_cu_seq_lens=kv_offsets,
-            max_seq_len=capacity,
-            start_pos=empty if device_lengths else lengths - width,
-            is_acl_graph=True,
-        )
-        dsa.seq_lens_q_host = [prepared.query_width] * prepared.device_block_tables[0].size(0)
+        dsa.kv_seq_lens = lengths
         dsa.graph_token_capacity = capacity
-        dsa.query_aligned_token_slots = width == 1
+        dsa.query_aligned_token_slots = True
         dsa.block_tables = [[tables[cache.group_id] for cache in layer] for layer in self.caches_info]
         dsa.slot_mappings = [[slots[cache.group_id] for cache in layer] for layer in self.caches_info]
         return dsa
 
     def _build_dsa_metadata_for_forward(self, metadata: Any) -> DsaMetadata:
         prepared = getattr(metadata, "prepared_attention_state", None)
-        if isinstance(prepared, _PreparedCsa2Attention) and self.private_swa_window:
-            lengths = metadata.kv_seq_lens
-            dsa = DsaMetadata(
-                seq_lens=lengths,
-                seq_lens_q=prepared.query_lengths,
-                actual_seq_lengths_kv=lengths,
-                actual_seq_lengths_query=prepared.query_offsets,
-                kv_cu_seq_lens=prepared.empty,
-                max_seq_len=self.sliding_window + prepared.query_width,
-                start_pos=lengths - prepared.query_width,
-                is_acl_graph=True,
-            )
-            dsa.seq_lens_q_host = [prepared.query_width] * prepared.device_block_tables[0].size(0)
-            dsa.block_tables = [[prepared.device_block_tables[0]] for _ in self.caches_info]
-            return dsa
-        if isinstance(prepared, _PreparedCsa2Attention) and bool(getattr(metadata, "dsa_graph_mode", False)):
+        if isinstance(prepared, _PreparedCsa2Attention) and (
+            self.private_swa_window or getattr(metadata, "dsa_graph_mode", False)
+        ):
             return self._build_prepared_graph_metadata(metadata, prepared)
         dsa = super()._build_dsa_metadata_for_forward(metadata)
         if self.private_swa_window:
-            lengths = dsa.seq_lens_q_host
-            if lengths and (lengths[0] <= 0 or lengths.count(lengths[0]) != len(lengths)):
+            offsets = dsa.q_cu_seq_lens_host_values
+            if len(offsets) < 2 or offsets[1] <= 0 or any(x != i * offsets[1] for i, x in enumerate(offsets)):
                 raise ValueError("private SWA windows require equally sized query blocks")
         raw_counts = getattr(metadata, "raw_dp_execution_token_counts", ())
         if len(metadata.q_cu_seq_lens_host_values) == 1 or (raw_counts and raw_counts[self.dp_rank] == 0):
             # V4's synthetic tiling context is not initialized history for tensor attention.
-            dsa.seq_lens.zero_()
-            dsa.seq_lens_kv_host = [0] * len(dsa.seq_lens_kv_host)
-            dsa.actual_seq_lengths_kv.zero_()
-            dsa.kv_cu_seq_lens.zero_()
+            dsa.kv_seq_lens.zero_()
+            dsa.kv_seq_lens_host_values = [0] * len(dsa.kv_seq_lens_host_values)
             dsa.max_seq_len = 0
-            dsa.start_pos.copy_(-dsa.seq_lens_q)
             for layer_slots in dsa.slot_mappings:
                 for slots in layer_slots:
                     slots.fill_(-1)
         return dsa
 
-    def _build_precomputed_metadata(self, compressed_metadata: DsaMetadata, metadata: AttentionMetadata) -> None:
+    def _build_precomputed_metadata(self, compressed_metadata: DsaMetadata) -> None:
         pass
 
     def _current_forward_metadata(self) -> Any:
@@ -758,7 +635,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         return _SwaGroupMetadata(
             slot_mapping=slot_mapping,
             block_table=block_table,
-            block_size=layer_cache.swa.size(1),
             cache=layer_cache.swa,
         )
 
@@ -935,6 +811,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         q: torch.Tensor,
         kv: torch.Tensor,
         layer: Any,
+        ctx: Csa2LayerContext,
     ) -> torch.Tensor:
         metadata = self._current_forward_metadata()
         dsa = getattr(metadata, "dsa_metadata", None)
@@ -946,69 +823,58 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             return torch.zeros_like(q)
         mode = layer.mode
         layer_id = layer.layer_id
-        ctx = layer._csa2_ctx
-        if ctx is None:
-            raise RuntimeError(f"DeepSeek-V4.1 layer {layer_id} ran without its CSA2 context")
         shared = self._shared_runtime()
         if self.private_swa_window:
             return self._fused_private_swa(q, kv, layer, dsa, shared)
-        if (
+        fused = (
             self.uses_a3_cache_precision
-            and mode.compress_ratio == 0
             and q.size(-1) == 512
             and self.sliding_window == 128
             and q.dtype in (torch.bfloat16, torch.float16)
-        ):
+        )
+        if fused and mode.compress_ratio == 0:
             return self._fused_swa(q, kv, layer, dsa, shared, cache_written=ctx.swa_cache_written)
 
-        q_lens = dsa.seq_lens_q_host
         layer_cache = self._kv_caches[layer_id]
         _, mapping = self._cache_mappings[layer_id]
         if mode.is_full and shared.prewritten_kv_layer != layer_id:
             self._run_compressor(layer, ctx, dsa, shared)
         if mode.is_full or mode.is_reindex:
             self._run_indexer(layer, ctx, dsa, shared)
-        topk = shared.topk_idxs if mode.compress_ratio else None
-        cmp_indices = shared.compressed_indices if mode.compress_ratio else None
-        if mode.is_reuse and topk is None and cmp_indices is None and dsa.block_tables:
+        cmp_indices = shared.compressed_indices
+        if mode.is_reuse and cmp_indices is None and dsa.block_tables:
             raise RuntimeError(
                 f"DeepSeek-V4.1 reuse layer {layer_id} has no shared top-k; its group source must run first"
             )
         swa_slot = _get_layer_cache_tensor(dsa.slot_mappings, layer_id, mapping.ori_cache_idx)
-        write_swa = layer_cache.swa is not None and swa_slot is not None and swa_slot.numel() > 0
-        flat_graph = (
-            write_swa and dsa.is_acl_graph and mode.compress_ratio > 0 and all(length == 1 for length in q_lens)
-        )
+        if layer_cache.swa is None or swa_slot is None or not swa_slot.numel():
+            return self._csa2_attention(q, kv, layer, dsa, shared)
+        offsets = dsa.q_cu_seq_lens_host_values
+        flat_graph = dsa.is_acl_graph and mode.compress_ratio > 0 and offsets == range(len(offsets))
         if flat_graph and not ctx.swa_cache_written:
             # Verification flattens a request's consecutive queries into
             # separate rows. Later rows gather preceding queries from SWA.
             self._write_cache_slots(layer_cache.swa, swa_slot, kv, direct=True)
         if (
-            write_swa
-            and mode.compress_ratio in (1, 2)
+            mode.compress_ratio in (1, 2)
+            and shared.index_scale is not None
             and cmp_indices is not None
             and cmp_indices.numel()
-            and self.uses_a3_cache_precision
-            and q.size(-1) == 512
-            and self.sliding_window == 128
-            and q.dtype in (torch.bfloat16, torch.float16)
+            and fused
             and layer_cache.swa.dtype == q.dtype
             and shared.key_cache is not None
             and shared.key_cache.dtype == q.dtype
             and self.native_mla_full_topk
             and (not dsa.is_acl_graph or flat_graph)
         ):
-            output = self._fused_compressed_attention(q, kv, layer, dsa, cmp_indices, shared)
+            output = self._fused_compressed_attention(q, kv, layer, dsa, shared)
         else:
-            if topk is None and cmp_indices is not None:
-                topk = self._reference_topk_indices(cmp_indices, q_lens)
-                shared.topk_idxs = topk
-            output = self._csa2_attention(q, kv, layer, dsa, topk, shared)
-        if write_swa and not flat_graph:
+            output = self._csa2_attention(q, kv, layer, dsa, shared)
+        if not flat_graph:
             # Chunk attention reads current KV directly, so preserve its old
             # ring rows until every query in the chunk has consumed them.
             if not dsa.is_acl_graph:
-                swa_slot, kv = shared.last_swa_writes(swa_slot, kv, layer_cache.swa.numel() // kv.size(-1))
+                swa_slot = shared.ring_write_slots(swa_slot, layer_cache.swa.numel() // kv.size(-1))
             scatter_by_slot(layer_cache.swa, swa_slot, kv)
         return output
 
@@ -1026,36 +892,31 @@ class Csa2AttentionBackend(DsaAttentionBackend):
     def prepare_decoder_swa_replay(
         self,
         dsa: DsaMetadata,
-        lengths: list[int],
+        offsets: list[int],
         query_token_indices: torch.Tensor | None,
         history_floors: list[int],
         *,
         dummy: bool = False,
     ) -> _DecoderSwaReplayPlan:
-        active = [seq for seq, length in enumerate(lengths) if length]
-        all_requests = len(active) == len(lengths)
-        requests = None if all_requests else dsa.seq_lens.new_tensor(active, dtype=torch.int64)
+        active = [seq for seq, (start, end) in enumerate(pairwise(offsets)) if end > start]
+        all_requests = len(active) + 1 == len(offsets)
+        requests = None if all_requests else dsa.kv_seq_lens.new_tensor(active, dtype=torch.int64)
         tail = copy(dsa)
         plan = _DecoderSwaReplayPlan(tail, requests)
         tail.swa_history_floors = tuple(history_floors[seq] for seq in active)
         if query_token_indices is not None:
             if not all_requests:
-                kv_lens = [dsa.seq_lens_kv_host[seq] for seq in active]
-                tail.seq_lens_kv_host = kv_lens
-                tail.seq_lens = dsa.seq_lens.new_tensor(kv_lens)
-                tail.actual_seq_lengths_kv = tail.seq_lens
-                tail.kv_cu_seq_lens = dsa.kv_cu_seq_lens.new_tensor([0, *accumulate(kv_lens)])
+                kv_lens = [dsa.kv_seq_lens_host_values[seq] for seq in active]
+                tail.kv_seq_lens_host_values = kv_lens
+                tail.kv_seq_lens = dsa.kv_seq_lens.new_tensor(kv_lens)
                 tail.max_seq_len = max(kv_lens)
                 tail.block_tables = [[plan.select_table(table) for table in tables] for tables in dsa.block_tables]
 
-            query_lens = [lengths[seq] for seq in active]
-            tail.seq_lens_q_host = query_lens
-            tail.seq_lens_q = dsa.seq_lens_q.new_tensor(query_lens)
-            tail.actual_seq_lengths_query = dsa.actual_seq_lengths_query.new_tensor([0, *accumulate(query_lens)])
-            tail.start_pos = (tail.seq_lens - tail.seq_lens_q).to(torch.int32)
+            tail.q_cu_seq_lens_host_values = offsets if all_requests else [0, *(offsets[seq + 1] for seq in active)]
+            tail.q_cu_seq_lens = dsa.q_cu_seq_lens.new_tensor(tail.q_cu_seq_lens_host_values)
             # The source already wrote compressed KV for all requests. The
             # decoder only needs compact SWA write slots for its live queries.
-            num_query_tokens = sum(dsa.seq_lens_q_host)
+            num_query_tokens = dsa.q_cu_seq_lens_host_values[-1]
             slot_views: dict[int, torch.Tensor] = {}
             tail.slot_mappings = []
             for layer_slots in dsa.slot_mappings:
@@ -1080,13 +941,10 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         self._v41_shared = replace(
             original,
             key_block_table=plan.select_table(original.key_block_table),
-            index_block_table=plan.select_table(original.index_block_table),
-            topk_idxs=None,
             candidates=None,
             candidate_blocks=None,
             compressed_indices=None,
             indexer_metadata={},
-            compressed_mla_metadata={},
             swa_metadata=None,
             prefill_swa_pages={},
         )
@@ -1103,7 +961,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         dsa: DsaMetadata,
         shared: CSA2SharedRuntime,
         *,
-        cache_written: bool = False,
+        cache_written: bool,
     ) -> torch.Tensor:
         if q.size(0) == 0:
             return torch.zeros_like(q)
@@ -1115,32 +973,24 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             raise RuntimeError("DeepSeek-V4.1 fused SWA requires a paged cache and slot mapping")
 
         cache = cache.view(-1, cache.size(1), 1, q.size(-1))
-        max_query_len = 1 if dsa.is_acl_graph else max(dsa.seq_lens_q_host)
-        packed_prefill = max_query_len > 1 or bool(dsa.swa_history_floors)
-        if packed_prefill:
+        width = 1
+        if shared.swa_metadata is None:
+            if not dsa.is_acl_graph:
+                width = max_query_length(dsa.q_cu_seq_lens_host_values)
+            shared.pack_swa = width > 1 or bool(dsa.swa_history_floors)
+        if shared.pack_swa:
             # A prefill chunk can reuse a ring page before its earliest
             # queries are finished with it. Read the live history first.
             attention_kv, attention_table, seq_lens, max_kv_len = self._pack_swa_prefill(kv, cache, table, dsa)
         else:
             if not cache_written:
                 self._write_cache_slots(cache, slots, kv, direct=dsa.is_acl_graph)
-            attention_kv, attention_table, seq_lens = cache, table, dsa.seq_lens
+            attention_kv, attention_table, seq_lens = cache, table, dsa.kv_seq_lens
             max_kv_len = table.size(1) * cache.size(1) if dsa.is_acl_graph else dsa.max_seq_len
-        cu_seqlens_q = dsa.actual_seq_lengths_query
+        cu_seqlens_q = dsa.q_cu_seq_lens
         if shared.swa_metadata is None:
             shared.swa_metadata = mla.sparse_swa_mla_metadata(
-                cu_seqlens_q,
-                seq_lens,
-                None,
-                None,
-                q.size(1),
-                q.size(2),
-                max_query_len,
-                max_kv_len,
-                max_seqlen_cmp_kv=0,
-                cmp_topk=0,
-                cmp_ratio=0,
-                sliding_window=self.sliding_window,
+                (cu_seqlens_q, width), seq_lens, cache, q.size(1), max_kv_len, self.sliding_window
             )
         elif 0 in shared.target_tiling_ready:
             torch.npu.current_stream(self.device).wait_event(shared.target_tiling_ready.pop(0))
@@ -1150,58 +1000,44 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             q,
             attention_kv,
             attention_table,
-            cu_seqlens_q,
             seq_lens,
-            cmp_kv=None,
-            cmp_block_table=None,
-            cmp_indices=None,
-            seqused_cmp_kv=None,
-            cmp_residual_kv=None,
-            sinks=sinks,
-            metadata=shared.swa_metadata,
-            softmax_scale=layer.scale,
-            cmp_ratio=0,
-            sliding_window=self.sliding_window,
+            sinks,
+            (cu_seqlens_q, shared.swa_metadata),
+            self.sliding_window,
         )
-        if packed_prefill:
-            slots, kv = shared.last_swa_writes(slots, kv, cache.numel() // q.size(-1))
+        if shared.pack_swa:
+            slots = shared.ring_write_slots(slots, cache.numel() // q.size(-1))
             scatter_by_slot(cache, slots, kv)
         return output
 
     def _build_private_swa(
-        self, dsa: DsaMetadata, layer_id: int, *, side_stream: torch.Stream | None = None
+        self, dsa: DsaMetadata, layer_id: int, *, side: DeviceStream | None = None
     ) -> _PrivateSwaWindow:
+        ring = self._kv_caches[layer_id].swa
         _, mapping = self._cache_mappings[layer_id]
         table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.ori_cache_idx)
-        ring = self._kv_caches[layer_id].swa
         if table is None or ring is None:
-            raise RuntimeError("Private SWA requires a block table and a ring cache")
-        if side_stream is not None:
-            for tensor in (table, dsa.seq_lens, dsa.actual_seq_lengths_query):
-                tensor.record_stream(side_stream)
-        width = dsa.seq_lens_q_host[0]
+            raise ValueError("private SWA requires a block table and ring cache")
+        if side is not None:
+            for tensor in (table, dsa.kv_seq_lens, dsa.q_cu_seq_lens):
+                side.record_on_current(tensor)
+        width = dsa.q_cu_seq_lens_host_values[1]
         window = self.sliding_window
         block_size = ring.size(1)
         slots, positions, lengths, sequence_lengths, block_table = dsv41.private_swa_metadata(
-            dsa.seq_lens, table, width, window, block_size
+            dsa.kv_seq_lens, table, width, window, block_size
         )
         # Every draft layer packs its temporary rows into the same scratch.
-        cache = ring.new_empty((dsa.seq_lens.numel(), block_table.size(1) * block_size, ring.size(-1)))
+        cache = ring.new_empty((dsa.kv_seq_lens.numel(), block_table.size(1) * block_size, ring.size(-1)))
         tiling = mla.sparse_swa_mla_metadata(
-            dsa.actual_seq_lengths_query,
+            (dsa.q_cu_seq_lens, width),
             sequence_lengths,
-            None,
-            None,
+            ring,
             self.num_heads,
-            ring.size(-1),
-            width,
             window + width,
-            0,
-            0,
-            0,
             window,
-            lengths,
-            positions.size(-1),
+            ori_sparse_indices=positions,
+            ori_topk_length=lengths,
         )
         return _PrivateSwaWindow(slots, positions, lengths, sequence_lengths, block_table, tiling, cache)
 
@@ -1213,26 +1049,18 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         dsa: DsaMetadata,
         shared: CSA2SharedRuntime,
     ) -> torch.Tensor:
-        batch = dsa.seq_lens.numel()
-        if not batch or q.size(0) != batch * dsa.seq_lens_q_host[0]:
+        if q.size(0) != dsa.q_cu_seq_lens_host_values[-1]:
             raise ValueError("private SWA windows require equally sized query blocks")
-        ring = self._kv_caches[layer.layer_id].swa
+        layer_id: int = layer.layer_id
+        ring = self._kv_caches[layer_id].swa
         metadata = shared.private_swa
         if metadata is None:
-            metadata = self._build_private_swa(dsa, layer.layer_id)
+            metadata = self._build_private_swa(dsa, layer_id)
             shared.private_swa = metadata
         elif shared.private_swa_in_flight:
             stream = self._decode_tiling_stream
             stream.join()
-            for tensor in (
-                metadata.history_slots,
-                metadata.positions,
-                metadata.lengths,
-                metadata.sequence_lengths,
-                metadata.block_table,
-                metadata.tiling,
-                metadata.cache,
-            ):
+            for tensor in metadata:
                 stream.record_on_current(tensor)
             shared.private_swa_in_flight = False
 
@@ -1242,20 +1070,12 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             q,
             metadata.cache.view(-1, ring.size(1), 1, q.size(-1)),
             metadata.block_table,
-            dsa.actual_seq_lengths_query,
             metadata.sequence_lengths,
-            None,
-            None,
-            None,
-            None,
-            None,
             sinks,
-            metadata.tiling,
-            layer.scale,
-            0,
+            (dsa.q_cu_seq_lens, metadata.tiling),
             self.sliding_window,
-            metadata.positions,
-            metadata.lengths,
+            ori_sparse_indices=metadata.positions,
+            ori_topk_length=metadata.lengths,
         )
 
     def _fused_compressed_attention(
@@ -1264,7 +1084,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         kv: torch.Tensor,
         layer: Any,
         dsa: DsaMetadata,
-        cmp_indices: torch.Tensor,
         shared: CSA2SharedRuntime,
     ) -> torch.Tensor:
         _, mapping = self._cache_mappings[layer.layer_id]
@@ -1276,50 +1095,30 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         swa = swa.view(-1, swa.size(1), 1, q.size(-1))
         cmp_kv = cmp_kv.view(-1, cmp_kv.size(1), 1, q.size(-1))
         ratio = layer.mode.compress_ratio
-        q_lens = dsa.seq_lens_q_host
         if dsa.is_acl_graph:
-            swa_lens = dsa.seq_lens
+            swa_lens = dsa.kv_seq_lens
             max_swa_len = swa_table.size(1) * swa.size(1)
         else:
             # Keep SWA history alive until all queries in this chunk have read it.
             swa, swa_table, swa_lens, max_swa_len = self._pack_swa_prefill(kv, swa, swa_table, dsa)
-        indexer_metadata = shared.indexer_metadata[ratio]
-        cmp_lens, cmp_residual = indexer_metadata.committed, indexer_metadata.residual
-        cu_seqlens_q = dsa.actual_seq_lengths_query
-        metadata = shared.compressed_mla_metadata.get(ratio)
-        if metadata is None:
-            metadata = mla.sparse_swa_mla_metadata(
-                cu_seqlens_q,
-                swa_lens,
-                cmp_lens,
-                cmp_residual,
-                q.size(1),
-                q.size(2),
-                max(q_lens),
-                max_swa_len,
-                self._committed_capacity(dsa, ratio),
-                cmp_indices.size(-1),
-                ratio,
-                self.sliding_window,
+        compressed = shared.indexer_metadata[ratio]
+        if compressed.mla_tiling is None:
+            capacity = self._committed_capacity(dsa, ratio)
+            compressed.mla_tiling = mla.sparse_swa_mla_metadata(
+                compressed, swa_lens, swa, q.size(1), max_swa_len, self.sliding_window, max_seqlen_cmp_kv=capacity
             )
-            shared.compressed_mla_metadata[ratio] = metadata
         sinks = layer.attn_sink.float() if layer.attn_sink_loaded else None
         return mla.sparse_swa_mla(
             q,
             swa,
             swa_table,
-            cu_seqlens_q,
             swa_lens,
-            cmp_kv,
-            cmp_table,
-            cmp_indices,
-            cmp_lens,
-            cmp_residual,
             sinks,
-            metadata,
-            layer.scale,
-            ratio,
+            compressed,
             self.sliding_window,
+            cmp_kv=cmp_kv,
+            cmp_block_table=cmp_table,
+            cmp_indices=shared.compressed_indices,
         )
 
     def _pack_swa_prefill(
@@ -1330,7 +1129,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         dsa: DsaMetadata,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         block_size = cache.size(1)
-        use_fused_pack = kv.device.type in ("npu", "privateuseone") and kv.size(-1) == 512 and cache.is_contiguous()
+        use_fused_pack = kv.device.type in ("npu", "privateuseone") and cache.is_contiguous()
         if use_fused_pack:
             from xllm_kernel.ops.attention.dsv41 import pack_prefill_swa
 
@@ -1339,31 +1138,33 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             if pages is not None:
                 packed = pack_prefill_swa(kv, cache, block_table, pages.descriptors)
                 return packed, pages.table, pages.lengths, pages.max_length
-        q_lens = dsa.seq_lens_q_host
-        history_ends = [max(0, length - query_len) for length, query_len in zip(dsa.seq_lens_kv_host, q_lens)]
-        floors = dsa.swa_history_floors or (0,) * len(q_lens)
-        history_lens = [
-            min(max(0, end - floor), self.sliding_window - 1) for end, floor in zip(history_ends, floors, strict=True)
-        ]
-        kv_lens = [
-            past + min(query_len, length) for past, query_len, length in zip(history_lens, q_lens, dsa.seq_lens_kv_host)
-        ]
-        block_counts = [(length + block_size - 1) // block_size for length in kv_lens]
-        table_width = max(block_counts)
+        offsets = dsa.q_cu_seq_lens_host_values
+        floors = dsa.swa_history_floors or (0,) * (len(offsets) - 1)
+        kv_lens = []
         page_ids_per_request: list[list[int]] = []
-        descriptors = [(0, 0, 0, 0, 0, 0)]  # Page zero supplies padding for the attention block table.
+        descriptors = [(0, 0, 0, 0, 0, 0)]
+        spans = []
         block_start = 1
-        token_start = 0
-        for seq, (query_len, past, end, length, blocks) in enumerate(
-            zip(q_lens, history_lens, history_ends, kv_lens, block_counts)
+        for seq, ((token_start, stop), total, floor) in enumerate(
+            zip(pairwise(offsets), dsa.kv_seq_lens_host_values, floors, strict=True)
         ):
-            page_ids_per_request.append(list(range(block_start, block_start + blocks)) + [0] * (table_width - blocks))
+            end = max(0, total - (stop - token_start))
+            past = min(max(0, end - floor), self.sliding_window - 1)
+            length = past + total - end
+            blocks = (length + block_size - 1) // block_size
+            kv_lens.append(length)
+            page_ids_per_request.append(list(range(block_start, block_start + blocks)))
             if use_fused_pack:
                 descriptors.extend(
                     (seq, page * block_size, end - past, past, token_start, length) for page in range(blocks)
                 )
+            elif blocks:
+                spans.append((seq, block_start, blocks, end, past, token_start, length))
             block_start += blocks
-            token_start += query_len
+        max_length = max(kv_lens)
+        table_width = (max_length + block_size - 1) // block_size
+        for page_ids in page_ids_per_request:
+            page_ids.extend([0] * (table_width - len(page_ids)))
 
         # The first decoder layer creates a new table after the encoder has queued its work.
         # Copy on the current stream so the host can keep submitting the remaining layers.
@@ -1373,29 +1174,19 @@ class Csa2AttentionBackend(DsaAttentionBackend):
 
         table = upload(page_ids_per_request)
         seq_lens = upload(kv_lens)
-        max_length = max(kv_lens)
         if use_fused_pack:
             pages = _Csa2PrefillSwaPages(upload(descriptors), table, seq_lens, max_length)
             shared.prefill_swa_pages[block_size] = pages
             packed = pack_prefill_swa(kv, cache, block_table, pages.descriptors)
         else:
             packed = cache.new_zeros((block_start, block_size, 1, kv.size(-1)))
-            flat_cache = cache.view(-1, kv.size(-1))
             history_offsets = torch.arange(self.sliding_window - 1, device=cache.device)
-            token_start = 0
-            for seq, (query_len, past, end, length, blocks) in enumerate(
-                zip(q_lens, history_lens, history_ends, kv_lens, block_counts)
-            ):
-                if blocks:
-                    first = page_ids_per_request[seq][0]
-                    dst = packed[first : first + blocks].view(-1, kv.size(-1))
-                    if past:
-                        positions = history_offsets[:past] + (end - past)
-                        dst[:past].copy_(
-                            flat_cache.index_select(0, _cache_slots(block_table, seq, positions, block_size))
-                        )
-                    dst[past:length].copy_(kv[token_start : token_start + length - past])
-                token_start += query_len
+            for seq, first, blocks, end, past, token_start, length in spans:
+                dst = packed[first : first + blocks].view(-1, kv.size(-1))
+                if past:
+                    positions = history_offsets[:past] + (end - past)
+                    dst[:past].copy_(self._gather_cache_rows(cache, block_table, seq, positions))
+                dst[past:length].copy_(kv[token_start : token_start + length - past])
         return packed, table, seq_lens, max_length
 
     def _run_compressor(
@@ -1405,65 +1196,43 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         dsa: DsaMetadata,
         shared: CSA2SharedRuntime,
     ) -> None:
+        offsets = dsa.q_cu_seq_lens_host_values
         ratio = layer.mode.compress_ratio
         layer_id = layer.layer_id
         layer_cache = self._kv_caches[layer_id]
         _, mapping = self._cache_mappings[layer_id]
-        q_lens, ctx_lens = dsa.seq_lens_q_host, dsa.seq_lens
         swa_slot = _get_layer_cache_tensor(dsa.slot_mappings, layer_id, mapping.ori_cache_idx)
         kv_state = layer_cache.compress_kv_state
         score_state = layer_cache.compress_score_state
         kv_state_flat = kv_state.view(-1, layer_cache.swa.size(-1)) if kv_state is not None else None
         score_state_flat = score_state.view(-1, layer_cache.swa.size(-1)) if score_state is not None else None
 
-        decode = None
+        has_pair_state = swa_slot is not None and kv_state_flat is not None and score_state_flat is not None
+        decode = chunks = None
         prefill_slots = None
         if (
             not dsa.is_acl_graph
             and not dsa.compressed_write_floors
-            and ratio in (1, 2)
-            and q_lens
-            and len(q_lens) == len(dsa.seq_lens_kv_host)
+            and (ratio == 1 or (ratio == 2 and self.sliding_window % 2 == 0 and has_pair_state))
+            and dsa.kv_seq_lens_host_values
             and all(
-                end >= length > 0 and length % ratio == 0 and end % ratio == 0
-                for length, end in zip(q_lens, dsa.seq_lens_kv_host, strict=True)
-            )
-            and (
-                ratio == 1
-                or (
-                    self.sliding_window % 2 == 0
-                    and swa_slot is not None
-                    and kv_state_flat is not None
-                    and score_state_flat is not None
-                )
+                end >= stop - start > 0 and (stop - start) % ratio == 0 and end % ratio == 0
+                for (start, stop), end in zip(pairwise(offsets), dsa.kv_seq_lens_host_values, strict=True)
             )
         ):
             # Complete groups are already in the order of the builder's shared key/index slots.
             slots = _get_layer_cache_tensor(dsa.slot_mappings, layer_id, mapping.cmp_cache_idx)
             if slots is not None and slots.numel() * ratio == ctx.x.size(0):
                 prefill_slots = slots
-        swa_table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.ori_cache_idx)
-        if (
-            self.uses_a3_cache_precision
-            and dsa.is_acl_graph
-            and q_lens
-            and all(width == 1 for width in q_lens)
-            and (
-                ratio == 1
-                or (
-                    swa_table is not None
-                    and swa_slot is not None
-                    and kv_state_flat is not None
-                    and score_state_flat is not None
-                )
-            )
-        ):
+        graph_decode = self.uses_a3_cache_precision and dsa.is_acl_graph and offsets == range(len(offsets))
+        swa_table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.ori_cache_idx) if graph_decode else None
+        if graph_decode and (ratio == 1 or (ratio == 2 and swa_table is not None and has_pair_state)):
             group = self.caches_info[layer_id][mapping.ori_cache_idx].group_id if ratio == 2 else -1
             metadata_key = (ratio, group)
             decode = shared.decode_compressor_metadata.get(metadata_key)
             if decode is None:
                 decode = self._decode_compressor_metadata(
-                    ctx, ctx_lens, ratio, swa_table, swa_slot, layer_cache.swa.size(1) if ratio == 2 else 0
+                    ctx, dsa.kv_seq_lens, ratio, swa_table, swa_slot, layer_cache.swa.size(1) if ratio == 2 else 0
                 )
                 shared.decode_compressor_metadata[metadata_key] = decode
             latent, scores = layer.compress_kv_score(ctx.x)
@@ -1471,19 +1240,17 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 latent = self._pool_decode_c2(layer, ctx, decode, latent, scores, kv_state_flat, score_state_flat)
             else:
                 latent = layer.compress_rmsnorm(latent)
-            all_starts, compressed_positions, table_indices, write_mask = (
-                decode.starts,
-                decode.compressed_positions,
-                decode.table_indices,
-                decode.committed,
-            )
+            all_starts = decode.starts
+            if dsa.query_aligned_token_slots:
+                prefill_slots = _get_layer_cache_tensor(dsa.slot_mappings, layer_id, mapping.cmp_cache_idx)
         elif prefill_slots is not None and ratio == 1:
             # Preserve the per-request GEMM shapes: merging BF16 projections can change INT8 index keys.
             all_starts = ctx.positions
-            if len(q_lens) == 1:
+            if len(offsets) == 2:
                 latent = layer.compress_rmsnorm(layer.compress_kv_score(ctx.x)[0])
             else:
-                latent = torch.cat([layer.compress_rmsnorm(layer.compress_kv_score(x)[0]) for x in ctx.x.split(q_lens)])
+                requests = (ctx.x[start:end] for start, end in pairwise(offsets))
+                latent = torch.cat([layer.compress_rmsnorm(layer.compress_kv_score(x)[0]) for x in requests])
         elif prefill_slots is not None:
             pairs = shared.c2_prefill_metadata.get(swa_slot)
             if pairs is None:
@@ -1496,27 +1263,27 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             self._write_cache_pair(park_slots, kv[::2], scores[::2], kv_state_flat, score_state_flat, direct=True)
             latent = self._pool_c2(layer, ctx, kv.unflatten(0, (-1, 2)), scores.unflatten(0, (-1, 2)))
         else:
-            compressed = self._compress_chunks(layer, ctx, dsa, swa_slot, kv_state_flat, score_state_flat)
-            latent, all_starts, compressed_positions, table_indices, write_mask = compressed
+            latent, chunks = self._compress_chunks(layer, ctx, dsa, swa_slot, kv_state_flat, score_state_flat)
+            if chunks is not None:
+                all_starts = chunks.starts
 
-        index_block_table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.index_cache_idx)
         key_block_table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.cmp_cache_idx)
 
-        def cache_slots(cache_idx: int, table: torch.Tensor | None, cache: torch.Tensor) -> torch.Tensor:
+        def cache_slots(cache: torch.Tensor) -> torch.Tensor:
             if prefill_slots is not None:
                 return prefill_slots
-            if decode is not None and dsa.query_aligned_token_slots:
-                slots = _get_layer_cache_tensor(dsa.slot_mappings, layer_id, cache_idx)
-                if slots is not None:
-                    return slots
-            return _token_cache_slots(table, cache, compressed_positions, table_indices, write_mask)
+            writes = cast("_Csa2CompressorMetadata", decode or chunks)
+            return _token_cache_slots(
+                key_block_table, cache, writes.compressed_positions, writes.table_indices, writes.committed
+            )
 
         if latent is not None:
             direct = decode is not None or prefill_slots is not None
+            key_slots = None
             if layer.indexer is not None and layer.indexer.owns_k:
                 if (
                     self.uses_a3_cache_precision
-                    and self.index_head_dim == 128
+                    and layer.indexer.head_dim == 128
                     and ctx.cos_sin_cache.size(-1) == 64
                     and latent.dtype == torch.bfloat16
                     and latent.size(0) <= 65536
@@ -1539,7 +1306,9 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 else:
                     index_k = fp4_act_qdq_e8m0(index_k, 32)
                 if layer_cache.index is not None:
-                    index_slots = cache_slots(mapping.index_cache_idx, index_block_table, layer_cache.index)
+                    index_slots = cache_slots(layer_cache.index)
+                    if layer_cache.key is not None and layer_cache.index.size(1) == layer_cache.key.size(1):
+                        key_slots = index_slots
                     if index_scale is None:
                         self._write_cache_slots(layer_cache.index, index_slots, index_k, direct=direct)
                     else:
@@ -1555,13 +1324,13 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             if not self.uses_a3_cache_precision:
                 rotated = fp4_act_qdq_e4m3_scale(rotated, 16)
             if layer_cache.key is not None:
-                key_slots = cache_slots(mapping.cmp_cache_idx, key_block_table, layer_cache.key)
+                if key_slots is None:
+                    key_slots = cache_slots(layer_cache.key)
                 self._write_cache_slots(layer_cache.key, key_slots, rotated, direct=direct)
         shared.key_cache = layer_cache.key
         shared.key_block_table = key_block_table
         shared.index_cache = layer_cache.index
         shared.index_scale = layer_cache.indexer_scale
-        shared.index_block_table = index_block_table
         shared.compress_ratio = ratio
 
     @staticmethod
@@ -1572,7 +1341,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         swa_table: torch.Tensor | None,
         swa_slots: torch.Tensor | None,
         block_size: int,
-    ) -> _Csa2DecodeCompressorMetadata:
+    ) -> _Csa2CompressorMetadata:
         if (
             ratio == 2
             and lengths.device.type == "npu"
@@ -1581,14 +1350,14 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             and swa_slots.is_contiguous()
             and swa_table.stride(-1) == 1
         ):
-            return _Csa2DecodeCompressorMetadata(
+            return _Csa2CompressorMetadata(
                 *dsv41.c2_metadata(lengths, swa_slots, swa_table, block_size, ctx.cos_sin_cache.size(0))
             )
         table_indices = torch.arange(lengths.numel(), device=lengths.device)
         positions = lengths.to(torch.int64) - 1
         live = lengths > 0
         if ratio == 1:
-            return _Csa2DecodeCompressorMetadata(positions, ctx.positions.to(torch.int64), table_indices, live)
+            return _Csa2CompressorMetadata(positions, ctx.positions.to(torch.int64), table_indices, live)
 
         compressed_positions = positions // 2
         starts = (compressed_positions * 2).clamp(0, ctx.cos_sin_cache.size(0) - 1)
@@ -1614,7 +1383,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         # Nonnegative entries address the state ring. The previous query's
         # index (table_indices - 1) is stored as -(index + 1) when it is in this step.
         previous_sources = torch.where(previous_in_batch, -table_indices, previous_slots).to(torch.int32)
-        return _Csa2DecodeCompressorMetadata(
+        return _Csa2CompressorMetadata(
             compressed_positions, starts, table_indices, committed, park_slots, previous_sources
         )
 
@@ -1622,19 +1391,13 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         self,
         layer: Any,
         ctx: Csa2LayerContext,
-        decode: _Csa2DecodeCompressorMetadata,
+        decode: _Csa2CompressorMetadata,
         kv: torch.Tensor,
         scores: torch.Tensor,
         kv_state: torch.Tensor,
         score_state: torch.Tensor,
     ) -> torch.Tensor:
-        if (
-            self.uses_a3_cache_precision
-            and kv.size(-1) == 512
-            and ctx.x.dtype == torch.bfloat16
-            and kv.size(0) <= 65536
-            and kv_state.size(0) <= 1 << 21
-        ):
+        if kv.size(-1) == 512 and ctx.x.dtype == torch.bfloat16 and kv.size(0) <= 65536 and kv_state.size(0) <= 1 << 21:
             output = dsv41.v41_c2_decode_pool_norm(
                 kv, scores, kv_state, score_state, decode.previous_sources, layer.cmp_norm.weight, layer.cmp_norm.eps
             )
@@ -1662,7 +1425,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
     def _pool_c2(self, layer: Any, ctx: Csa2LayerContext, members: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
         if (
             self.uses_a3_cache_precision
-            and members.size(-1) == 512
+            and members.shape[1:] == (2, 512)
             and ctx.x.dtype == torch.bfloat16
             and members.size(0) <= 65536
         ):
@@ -1678,10 +1441,13 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         swa_slot: torch.Tensor | None,
         kv_state_flat: torch.Tensor | None,
         score_state_flat: torch.Tensor | None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor | None, _Csa2CompressorMetadata | None]:
         ratio = layer.mode.compress_ratio
         layer_id = layer.layer_id
-        q_lens, ctx_lens = dsa.seq_lens_q_host, dsa.seq_lens
+        _, mapping = self._cache_mappings[layer_id]
+        table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.ori_cache_idx)
+        swa = self._kv_caches[layer_id].swa
+        block_size = swa.size(1) if swa is not None else self.sliding_window
         latent_rows: list[torch.Tensor] = []
         c2_members: list[torch.Tensor] = []
         c2_scores: list[torch.Tensor] = []
@@ -1690,20 +1456,18 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         slot_rows: list[torch.Tensor] = []
         slot_seqs: list[torch.Tensor] = []
         slot_masks: list[torch.Tensor] = []
-        token_offset = 0
-        for seq, q_len in enumerate(q_lens):
-            start = token_offset
-            token_offset += q_len
+        for seq, (start, token_offset) in enumerate(pairwise(dsa.q_cu_seq_lens_host_values)):
+            q_len = token_offset - start
             if dsa.compressed_write_floors:
                 # Shared compressed groups are already complete at this
                 # boundary. Project and publish only the uncached suffix.
-                query_start = dsa.seq_lens_kv_host[seq] - q_len
+                query_start = dsa.kv_seq_lens_host_values[seq] - q_len
                 skip = min(q_len, max(0, dsa.compressed_write_floors[seq] - query_start))
                 start += skip
                 q_len -= skip
-                if q_len == 0:
-                    continue
-            ctx_len = ctx_lens[seq]
+            if not q_len:
+                continue
+            ctx_len = dsa.kv_seq_lens[seq]
             prev_ctx = ctx_len - q_len
             # Padded graph rows (ctx <= 0) stay fully inert: no parking, no
             # commit, so a garbage block-table entry can never be written.
@@ -1713,29 +1477,22 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             # An aligned chunk provides both members of every C2 group. Other
             # chunks can straddle a boundary and need the parked state.
             complete_pairs = (
-                ratio == 2
+                c2_projections is not None
                 and not dsa.is_acl_graph
-                and not dsa.compressed_write_floors
-                and q_len > 0
                 and q_len % 2 == 0
-                and len(dsa.seq_lens_kv_host) == len(q_lens)
-                and dsa.seq_lens_kv_host[seq] >= q_len
-                and dsa.seq_lens_kv_host[seq] % 2 == 0
+                and dsa.kv_seq_lens_host_values[seq] >= q_len
+                and dsa.kv_seq_lens_host_values[seq] % 2 == 0
             )
-            capacity = q_len // ratio if complete_pairs else q_len // ratio + 1
-            g = torch.arange(capacity, device=ctx.x.device)
-            group_idx = torch.div(prev_ctx, ratio, rounding_mode="floor") + g
-            commit_mask = g < (
-                torch.div(ctx_len, ratio, rounding_mode="floor") - torch.div(prev_ctx, ratio, rounding_mode="floor")
-            )
-            commit_mask = commit_mask & seq_valid
             if ratio == 1:
                 kv_seq, _ = layer.compress_kv_score(x_seq)
                 latent_rows.append(layer.compress_rmsnorm(kv_seq))
                 group_starts.append(ctx.positions[start:token_offset].to(torch.int64))
-                rows_segment = group_idx[:q_len]
-                mask_segment = commit_mask[:q_len]
+                rows_segment = prev_ctx + rows
+                mask_segment = seq_valid.expand(q_len)
             else:
+                capacity = q_len // ratio if complete_pairs else q_len // ratio + 1
+                group_idx = torch.div(prev_ctx, ratio, rounding_mode="floor") + rows[:capacity]
+                commit_mask = (group_idx < torch.div(ctx_len, ratio, rounding_mode="floor")) & seq_valid
                 if c2_projections is None:
                     kv_seq, score_seq = layer.compress_kv_score(x_seq)
                 else:
@@ -1750,10 +1507,13 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                     member_score = score_seq.view(-1, ratio, score_seq.size(-1))
                 else:
                     member_pos = group_idx.unsqueeze(-1) * ratio + torch.arange(ratio, device=ctx.x.device)
-                    in_chunk = (member_pos >= prev_ctx).unsqueeze(-1)
                     member_row = (member_pos - prev_ctx).clamp(0, q_len - 1)
-                    parked_slot = self._swa_position_slots(dsa, layer_id, seq, member_pos.clamp_min(0))
                     if kv_state_flat is not None and score_state_flat is not None:
+                        in_chunk = (member_pos >= prev_ctx).unsqueeze(-1)
+                        positions = member_pos.clamp_min(0)
+                        parked_slot = (
+                            positions % block_size if table is None else _cache_slots(table, seq, positions, block_size)
+                        )
                         member_kv = torch.where(in_chunk, kv_seq[member_row], kv_state_flat[parked_slot])
                         member_score = torch.where(in_chunk, score_seq[member_row], score_state_flat[parked_slot])
                     else:
@@ -1794,13 +1554,9 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         if c2_members:
             latent_rows.append(self._pool_c2(layer, ctx, torch.cat(c2_members, dim=0), torch.cat(c2_scores, dim=0)))
         if not latent_rows:
-            return None, None, None, None, None
-        return (
-            torch.cat(latent_rows, dim=0),
-            torch.cat(group_starts, dim=0),
-            torch.cat(slot_rows, dim=0),
-            torch.cat(slot_seqs, dim=0),
-            torch.cat(slot_masks, dim=0),
+            return None, None
+        return (latent_rows[0] if len(latent_rows) == 1 else torch.cat(latent_rows)), _Csa2CompressorMetadata(
+            torch.cat(slot_rows), torch.cat(group_starts), torch.cat(slot_seqs), torch.cat(slot_masks)
         )
 
     def _run_indexer(
@@ -1810,77 +1566,66 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         dsa: DsaMetadata,
         shared: CSA2SharedRuntime,
     ) -> None:
-        shared.topk_idxs = None
-        shared.compressed_indices = None
         layer_id = layer.layer_id
         ratio = shared.compress_ratio
-        if ratio <= 0 or shared.index_cache is None:
+        if shared.index_cache is None:
             raise RuntimeError(
                 f"DeepSeek-V4.1 indexer for layer {layer_id} has no shared index cache; "
                 "its group kv source must run first"
             )
-        if shared.index_block_table is None:
+        if shared.key_block_table is None:
+            shared.compressed_indices = None
             return
-        index_cache = shared.index_cache
-        block_table = shared.index_block_table
-        if ctx.qr_quantized is None:
-            assert ctx.qr is not None
-            q_idx = layer.indexer_query(ctx.qr)
+        if 0 <= self.candidate_source_layer_id < layer_id:
+            pool = shared.candidate_blocks if shared.index_scale is not None else shared.candidates
+            if pool is None:
+                raise RuntimeError(f"DeepSeek-V4.1 reindex layer {layer_id} requires the candidate pool")
         else:
-            q_idx = layer.indexer_query(ctx.qr, ctx.qr_quantized)
+            shared.candidate_blocks = shared.candidates = None
+        q_idx = layer.indexer_query(ctx.qr, ctx.qr_quantized)
         q_idx = self._apply_rope(q_idx, ctx.positions, ctx.cos_sin_cache, dsa, shared)
         weights = layer.indexer_weights(ctx.x)
-        if shared.index_scale is not None and (dsa.is_acl_graph or dsa.max_seq_len > 0):
+        if shared.index_scale is not None:
             self._run_device_length_indexer(layer_id, q_idx, weights, dsa, shared)
             return
-        q_lens, ctx_lens = dsa.seq_lens_q_host, dsa.seq_lens
+        pools = iter(shared.candidates) if shared.candidates is not None else None
         capacity = self._committed_capacity(dsa, ratio)
+        k_width = min(self.index_topk, capacity)
+        topk = q_idx.new_full((q_idx.size(0), 1, k_width), -1, dtype=torch.int32)
+        shared.compressed_indices = topk
+        if layer_id == self.candidate_source_layer_id:
+            shared.candidates = []
+        if capacity == 0:
+            return
         if self.uses_a3_cache_precision:
-            q_idx = _a3_indexer_query_qdq(q_idx)
+            codes, scale = quantize_indexer_query_torch(q_idx)
+            q_idx = codes.float() * scale.float().unsqueeze(-1)
             weights = weights.half()
         else:
             q_idx = fp4_act_qdq_e8m0(q_idx, 32)
 
         compressed_indices = torch.arange(capacity, device=q_idx.device)
-        candidates_per_seq: list[torch.Tensor | None] | None = None
-        if layer_id == self.candidate_source_layer_id:
-            candidates_per_seq = [None] * len(q_lens)
-        rows_per_seq: list[torch.Tensor] = []
-        token_offset = 0
-        for seq, q_len in enumerate(q_lens):
-            q_seq = q_idx[token_offset : token_offset + q_len]
-            w_seq = weights[token_offset : token_offset + q_len]
-            positions_seq = ctx.positions[token_offset : token_offset + q_len].to(torch.int64)
-            ctx_len = ctx_lens[seq]
-            committed = torch.div(ctx_len, ratio, rounding_mode="floor")
-            if capacity <= 0:
-                rows_per_seq.append(torch.full((q_len, 0), -1, dtype=torch.int32, device=q_idx.device))
-                token_offset += q_len
+        visible = ctx.positions.to(torch.int64) + 1
+        committed = dsa.kv_seq_lens
+        if ratio > 1:
+            visible = visible // ratio
+            committed = committed // ratio
+        for seq, (start, stop) in enumerate(pairwise(dsa.q_cu_seq_lens_host_values)):
+            if start == stop:
                 continue
-            index_k = self._gather_cache_rows(index_cache, block_table, seq, compressed_indices)
-            if shared.index_scale is not None:
-                scale = self._gather_cache_rows(shared.index_scale.unsqueeze(-1), block_table, seq, compressed_indices)
-                index_k = (index_k.float() * scale.float()).to(self.dtype)
-            # A compressed group is visible to query p once p has passed its
-            # last token: visible(p) = (p + 1) // ratio;
-            # rows past this sequence's committed count (or past the graph's
-            # capacity bound) are padding and can never be picked.
-            visible = torch.div(positions_seq + 1, ratio, rounding_mode="floor")
-            # The compressed picks address the concatenated
-            # [window_kv ; compress_kv] tensor. The window is a fixed-capacity
-            # [ring candidates ; chunk] block, so the compressed region starts
-            # at a constant column and no ctx-length term remains.
-            offset = self.sliding_window + q_len
-            row_tiles: list[torch.Tensor] = []
-            pool_tiles: list[torch.Tensor] = []
-            for tile_start in range(0, q_len, _INDEXER_QUERY_TILE):
-                tile_end = min(tile_start + _INDEXER_QUERY_TILE, q_len)
-                score = _indexer_score(q_seq[tile_start:tile_end], index_k, w_seq[tile_start:tile_end])
-                tile_visible = visible[tile_start:tile_end]
-                num_visible_groups = torch.minimum(tile_visible, committed)
+            index_k = self._gather_cache_rows(shared.index_cache, shared.key_block_table, seq, compressed_indices)
+            index_k = index_k.float()
+            for tile_start in range(start, stop, _INDEXER_QUERY_TILE):
+                tile = slice(tile_start, min(tile_start + _INDEXER_QUERY_TILE, stop))
+                score = torch.einsum("shd,td->sht", q_idx[tile].float(), index_k)
+                score = (score.relu_() * weights[tile].float().unsqueeze(-1)).sum(dim=1)
+                tile_visible = visible[tile]
+                num_visible_groups = torch.minimum(tile_visible, committed[seq])
                 score.masked_fill_(compressed_indices >= num_visible_groups.unsqueeze(-1), float("-inf"))
-                if layer_id == self.candidate_source_layer_id:
-                    pool_tiles.append(
+                if pools is not None:
+                    score.masked_fill_(~next(pools), float("-inf"))
+                elif shared.candidates is not None:
+                    shared.candidates.append(
                         _select_candidate_blocks(
                             score,
                             tile_visible,
@@ -1888,41 +1633,10 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                             self.candidate_block_size,
                         )
                     )
-                elif 0 <= self.candidate_source_layer_id < layer_id:
-                    if shared.candidates is None or seq >= len(shared.candidates):
-                        raise RuntimeError(
-                            f"DeepSeek-V4.1 reindex layer {layer_id} requires the candidate pool "
-                            f"from layer {self.candidate_source_layer_id}"
-                        )
-                    pool = shared.candidates[seq]
-                    if pool is None:
-                        raise RuntimeError(
-                            f"DeepSeek-V4.1 reindex layer {layer_id} has no candidate pool for sequence {seq}"
-                        )
-                    score.masked_fill_(~pool[tile_start:tile_end], float("-inf"))
-                topk = min(self.index_topk, score.size(-1))
                 order = torch.argsort(score, dim=-1, descending=True, stable=True)
-                idxs = order[..., :topk].sort(dim=-1).values
+                idxs = order[..., :k_width].sort(dim=-1).values
                 finite = torch.isfinite(score.gather(-1, idxs))
-                row_tiles.append(torch.where(finite, idxs + offset, -1).to(torch.int32))
-            if pool_tiles and candidates_per_seq is not None:
-                candidates_per_seq[seq] = torch.cat(pool_tiles, dim=0)
-            if row_tiles:
-                rows_per_seq.append(row_tiles[0] if len(row_tiles) == 1 else torch.cat(row_tiles, dim=0))
-            else:
-                rows_per_seq.append(torch.full((q_len, 0), -1, dtype=torch.int32, device=q_idx.device))
-            token_offset += q_len
-
-        seq_count = len(q_lens)
-        s_max = max(q_lens) if q_lens else 0
-        k_width = min(self.index_topk, capacity) if capacity > 0 else 0
-        topk = torch.full((seq_count, s_max, k_width), -1, dtype=torch.int32, device=q_idx.device)
-        for seq, rows in enumerate(rows_per_seq):
-            if rows.numel() > 0:
-                topk[seq, : rows.size(0), : rows.size(1)] = rows
-        shared.topk_idxs = topk
-        if candidates_per_seq is not None:
-            shared.candidates = candidates_per_seq
+                topk[tile, 0] = torch.where(finite, idxs, -1)
 
     def _run_device_length_indexer(
         self,
@@ -1933,112 +1647,34 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         shared: CSA2SharedRuntime,
     ) -> None:
         ratio = shared.compress_ratio
-        query_offsets = dsa.actual_seq_lengths_query
-        max_query_len = max(dsa.seq_lens_q_host)
-        key, key_scale, block_table = shared.index_cache, shared.index_scale, shared.index_block_table
+        key, key_scale, block_table = shared.index_cache, shared.index_scale, shared.key_block_table
         metadata = shared.indexer_metadata.get(ratio)
         if metadata is None:
-            metadata = _Csa2IndexerMetadata(*compressed_lengths(dsa.seq_lens, ratio))
+            metadata = CompressedAttentionMetadata(
+                dsa.q_cu_seq_lens, dsa.kv_seq_lens, dsa.q_cu_seq_lens_host_values, ratio, self.index_topk
+            )
             shared.indexer_metadata[ratio] = metadata
         elif ratio in shared.target_tiling_ready:
-            torch.npu.current_stream(self.device).wait_event(shared.target_tiling_ready.pop(ratio))
-            for tensor in (
-                metadata.committed,
-                metadata.residual,
-                metadata.tiling,
-                shared.compressed_mla_metadata[ratio],
-            ):
-                if tensor is not None:
-                    self._decode_tiling_stream.record_on_current(tensor)
-        if (
-            self.uses_a3_cache_precision
-            and query.dtype == torch.bfloat16
-            and query.is_contiguous()
-            and query.size(0) > 0
-            and (not dsa.is_acl_graph or query.size(0) <= 4096)
-            and query.size(1) in (32, 64)
-            and query.size(2) == 128
-        ):
-            if query.size(0) <= 4096:
-                query_codes, query_scale = dsv41.v41_index_query_quant(query)
-            else:
-                # The kernel addresses at most 4096 token rows per launch.
-                quantized = [dsv41.v41_index_query_quant(part) for part in query.split(4096)]
-                query_codes = torch.cat([codes for codes, _ in quantized])
-                query_scale = torch.cat([scales for _, scales in quantized])
-        else:
-            query_codes, query_scale = _a3_quantize_indexer_query(query)
+            current = torch.get_device_module(self.device).current_stream(self.device)
+            current.wait_event(shared.target_tiling_ready.pop(ratio))
+            metadata.record_stream(current)
+        query_codes, query_scale = quantize_indexer_query(query, graph_mode=dsa.is_acl_graph)
         is_source = layer_id == self.candidate_source_layer_id
-        is_consumer = 0 <= self.candidate_source_layer_id < layer_id
-        if is_consumer:
-            if shared.candidate_blocks is None or shared.candidate_lengths is None:
-                raise RuntimeError(f"DeepSeek-V4.1 reindex layer {layer_id} requires the candidate pool")
-            if metadata.sparse_tiling is None:
-                sparse_tiling = quant_sparse_lightning_indexer_metadata(
-                    query_offsets,
-                    metadata.committed,
-                    metadata.residual,
-                    shared.candidate_lengths,
-                    self.index_n_heads,
-                    self.index_head_dim,
-                    self.index_topk,
-                    max_query_len,
-                    block_table.size(1) * key.size(1),
-                    ratio,
-                )
-                metadata = replace(metadata, sparse_tiling=sparse_tiling)
-                shared.indexer_metadata[ratio] = metadata
-            tiling = metadata.sparse_tiling
-        else:
-            tiling = metadata.tiling
-            if tiling is None:
-                tiling = quant_lightning_indexer_v2_metadata_va(
-                    query_offsets,
-                    metadata.committed,
-                    metadata.residual,
-                    self.index_n_heads,
-                    self.index_head_dim,
-                    self.index_topk,
-                    max_query_len,
-                    block_table.size(1) * key.size(1),
-                    ratio,
-                )
-                shared.indexer_metadata[ratio] = replace(metadata, tiling=tiling)
         selected, candidates, candidate_lengths = quant_lightning_indexer_v3(
             query_codes,
             key,
             weights.half(),
             query_scale,
             key_scale,
-            query_offsets,
-            metadata.committed,
-            metadata.residual,
             block_table,
-            tiling,
-            shared.candidate_blocks if is_consumer else None,
-            shared.candidate_lengths if is_consumer else None,
-            self.index_topk,
-            max_query_len,
-            ratio,
-            1 if is_source else 2 if is_consumer else 3,
-            self.candidate_topk_blocks,
+            metadata,
+            shared.candidate_blocks,
             self.candidate_block_size,
+            self.candidate_topk_blocks if is_source else None,
         )
         if is_source:
-            shared.candidate_blocks = candidates
-            shared.candidate_lengths = candidate_lengths
-        # Native MLA uses the same compressed-cache coordinates as the QLI.
+            shared.candidate_blocks = candidates, candidate_lengths
         shared.compressed_indices = selected.clamp_min_(-1)
-
-    def _reference_topk_indices(self, selected: torch.Tensor, q_lens: list[int]) -> torch.Tensor:
-        if max(q_lens) == 1:
-            return torch.where(selected >= 0, selected + self.sliding_window + 1, -1)
-        indices_per_request = selected.squeeze(1).split(q_lens)
-        picks = [
-            torch.where(indices >= 0, indices + self.sliding_window + q_len, -1)
-            for indices, q_len in zip(indices_per_request, q_lens, strict=True)
-        ]
-        return torch.nn.utils.rnn.pad_sequence(picks, batch_first=True, padding_value=-1)
 
     def _csa2_attention(
         self,
@@ -2046,43 +1682,38 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         kv: torch.Tensor,
         layer: Any,
         dsa: DsaMetadata,
-        topk: torch.Tensor | None,
         shared: CSA2SharedRuntime,
     ) -> torch.Tensor:
-        q_lens, ctx_lens = dsa.seq_lens_q_host, dsa.seq_lens
-        mode = layer.mode
+        offsets = dsa.q_cu_seq_lens_host_values
         layer_id = layer.layer_id
-        ratio = mode.compress_ratio
-        head_dim = q.size(-1)
-        scale = head_dim**-0.5
+        ratio = layer.mode.compress_ratio
+        topk = shared.compressed_indices if ratio else None
+        scale = layer.scale
         # An absent sink must add zero to the normalizer, not exp(0).
-        sinks = layer.attn_sink.to(torch.float32) if getattr(layer, "attn_sink_loaded", False) else None
+        sinks = layer.attn_sink.float() if layer.attn_sink_loaded else None
         layer_cache = self._kv_caches[layer_id]
         _, mapping = self._cache_mappings[layer_id]
-        swa_flat = layer_cache.swa.view(-1, head_dim) if layer_cache.swa is not None else None
         swa_bt = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.ori_cache_idx)
-        swa_bs = layer_cache.swa.size(1) if layer_cache.swa is not None else self.sliding_window
-
-        capacity = 0
-        if q_lens and ratio > 0 and topk is not None and shared.key_cache is not None:
+        compressed = None
+        if topk is not None and shared.key_cache is not None:
+            if dsa.is_acl_graph and offsets == range(len(offsets)):
+                return self._compressed_decode_attention(q, kv, dsa, layer_cache.swa, swa_bt, shared, sinks)
             capacity = self._committed_capacity(dsa, ratio)
-        if capacity > 0 and dsa.is_acl_graph and all(n == 1 for n in q_lens):
-            return self._compressed_decode_attention(
-                q, kv, ctx_lens, topk[:, 0], layer_cache.swa, swa_bt, shared, ratio, capacity, sinks
-            )
-        compressed_rows = torch.arange(capacity, device=q.device) if capacity > 0 else None
+            if capacity:
+                compressed = shared.key_cache, shared.key_block_table, torch.arange(capacity, device=q.device), topk
 
+        ring_offsets = torch.arange(-self.sliding_window, 0, device=q.device)
         history_floors = dsa.swa_history_floors
         out = torch.empty_like(q)
-        token_offset = 0
-        for seq, q_len in enumerate(q_lens):
-            ctx_len = ctx_lens[seq]
+        for seq, (token_offset, stop) in enumerate(pairwise(offsets)):
+            q_len = stop - token_offset
+            ctx_len = dsa.kv_seq_lens[seq]
             prev_ctx = ctx_len - q_len
-            q_seq = q[token_offset : token_offset + q_len]
-            kv_seq = kv[token_offset : token_offset + q_len]
-            ring_pos = (prev_ctx - self.sliding_window) + torch.arange(self.sliding_window, device=q.device)
-            if swa_flat is not None and swa_bt is not None:
-                ring_rows = swa_flat.index_select(0, _cache_slots(swa_bt, seq, ring_pos.clamp_min(0), swa_bs))
+            q_seq = q[token_offset:stop]
+            kv_seq = kv[token_offset:stop]
+            ring_pos = prev_ctx + ring_offsets
+            if layer_cache.swa is not None and swa_bt is not None:
+                ring_rows = self._gather_cache_rows(layer_cache.swa, swa_bt, seq, ring_pos.clamp_min(0))
             else:
                 ring_rows = q.new_zeros((self.sliding_window, kv_seq.size(-1)))
             # Unwritten rows can contain NaN/Inf. Score masking alone still
@@ -2093,35 +1724,26 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             kv_seq = torch.where(ctx_len > 0, kv_seq, 0)
             positions_seq = prev_ctx + torch.arange(q_len, device=q.device)
             col_pos = torch.cat((ring_pos, positions_seq), dim=0)
-            window_idxs = _window_visible_idxs(positions_seq, col_pos, self.sliding_window)
-            if history_floor:
-                window_idxs = window_idxs.masked_fill(col_pos < history_floor, -1)
-            if compressed_rows is not None:
-                shared_key_cache = shared.key_cache
-                shared_key_table = shared.key_block_table
-                if shared_key_cache is None or shared_key_table is None:
-                    raise RuntimeError(
-                        f"DeepSeek-V4.1 layer {layer_id} has no shared key cache for its "
-                        f"compressed rows; its group kv source must run first"
-                    )
-                picks = topk[seq][:q_len]
+            lower = (positions_seq - self.sliding_window + 1).clamp_min(history_floor)
+            visible_kv = (col_pos >= lower[:, None]) & (col_pos <= positions_seq[:, None])
+            if compressed is not None:
+                cache, table, compressed_rows, indices = compressed
+                picks = indices[token_offset:stop, 0].long()
                 committed = torch.div(ctx_len, ratio, rounding_mode="floor")
-                compress_kv = self._gather_cache_rows(shared_key_cache, shared_key_table, seq, compressed_rows)
+                compress_kv = self._gather_cache_rows(cache, table, seq, compressed_rows)
                 valid_rows = compressed_rows < committed
                 compress_kv.masked_fill_(~valid_rows.unsqueeze(-1), 0)
                 kv_cat = torch.cat((ring_rows, kv_seq, compress_kv), dim=0)
-                idxs = torch.cat((window_idxs, picks), dim=-1)
+                visible_kv = torch.cat((visible_kv, _picked_row_mask(picks, compress_kv.size(0))), dim=-1)
             else:
                 kv_cat = torch.cat((ring_rows, kv_seq), dim=0)
-                idxs = window_idxs
             kv_cat_f = kv_cat.to(torch.float32)
-            row_mask = _picked_row_mask(idxs, kv_cat.size(0))
 
             for tile_start in range(0, q_len, _ATTENTION_QUERY_TILE):
                 tile_end = min(tile_start + _ATTENTION_QUERY_TILE, q_len)
                 scores = torch.einsum("shd,nd->shn", q_seq[tile_start:tile_end].to(torch.float32), kv_cat_f)
                 scores = scores * scale
-                scores = scores.masked_fill(~row_mask[tile_start:tile_end].unsqueeze(1), float("-inf"))
+                scores = scores.masked_fill(~visible_kv[tile_start:tile_end].unsqueeze(1), float("-inf"))
                 row_max = scores.amax(dim=-1).clamp_min(_NEG_INF_FLOOR)
                 probs = torch.exp(scores - row_max.unsqueeze(-1))
                 sum_exp = probs.sum(dim=-1)
@@ -2131,41 +1753,35 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 # Empty-DP queries have no visible values and no required sink.
                 tile_out = tile_out / sum_exp.clamp_min(torch.finfo(torch.float32).tiny).unsqueeze(-1)
                 out[token_offset + tile_start : token_offset + tile_end] = tile_out.to(q.dtype)
-            token_offset += q_len
         return out
 
     def _compressed_decode_attention(
         self,
         q: torch.Tensor,
         kv: torch.Tensor,
-        ctx_lens: torch.Tensor,
-        topk: torch.Tensor,
+        dsa: DsaMetadata,
         swa_cache: torch.Tensor | None,
         swa_table: torch.Tensor | None,
         shared: CSA2SharedRuntime,
-        ratio: int,
-        capacity: int,
         sinks: torch.Tensor | None,
     ) -> torch.Tensor:
         key_cache, key_table = shared.key_cache, shared.key_block_table
-        if key_cache is None or key_table is None:
-            raise RuntimeError("DeepSeek-V4.1 compressed decode needs the source key cache and page table")
+        ratio = shared.compress_ratio
+        capacity = self._committed_capacity(dsa, ratio)
         batch, _, head_dim = q.shape
         owners = torch.arange(batch, device=q.device).unsqueeze(1)
-        lengths = ctx_lens.reshape(-1, 1)
+        lengths = dsa.kv_seq_lens.reshape(-1, 1)
         # The current query occupies one position of the causal SWA window.
         # Its oldest cached row is outside the window and need not be gathered.
         ring_pos = lengths - 1 + torch.arange(1 - self.sliding_window, 0, device=q.device)
         live_ring = ring_pos >= 0
         if swa_cache is None or swa_table is None:
-            ring = kv.new_zeros((batch, self.sliding_window - 1, head_dim))
+            ring = kv.new_zeros((batch, ring_pos.size(1), head_dim))
         else:
             slots = _cache_slots(swa_table, owners, ring_pos.clamp_min(0), swa_cache.size(1))
             ring = swa_cache.view(-1, head_dim).index_select(0, slots.flatten()).view(batch, -1, head_dim)
 
-        # The indexer returns distinct compressed rows after the SWA span in
-        # the reference layout (window + query). Invalid rows use a safe slot.
-        selected = topk.to(torch.int64) - (self.sliding_window + 1)
+        selected = cast("torch.Tensor", shared.compressed_indices)[:, 0].to(torch.int64)
         committed = torch.div(lengths, ratio, rounding_mode="floor")
         live_keys = (selected >= 0) & (selected < capacity) & (selected < committed)
         positions = torch.where(live_keys, selected, 0)
@@ -2186,12 +1802,12 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         return (output / normalizer.clamp_min(torch.finfo(torch.float32).tiny).unsqueeze(-1)).to(q.dtype)
 
     def _committed_capacity(self, dsa: DsaMetadata, ratio: int) -> int:
-        if not dsa.is_acl_graph:
-            return max(dsa.seq_lens_kv_host, default=0) // ratio
-        capacity = dsa.graph_token_capacity if dsa.graph_token_capacity > 0 else self.graph_token_capacity_granularity
-        if capacity <= 0:
-            raise RuntimeError("DeepSeek-V4.1 ACL graph capture requires a positive static committed-row capacity")
-        return max(capacity // ratio, 1)
+        if dsa.is_acl_graph:
+            capacity = dsa.graph_token_capacity or self.graph_token_capacity_granularity
+            if capacity <= 0:
+                raise RuntimeError("DeepSeek-V4.1 ACL graph capture needs a static committed-row capacity")
+            return max(capacity // ratio, 1)
+        return max(dsa.kv_seq_lens_host_values, default=0) // ratio
 
     @staticmethod
     def _gather_cache_rows(
@@ -2202,21 +1818,6 @@ class Csa2AttentionBackend(DsaAttentionBackend):
     ) -> torch.Tensor:
         slots = _cache_slots(block_table, seq, rows, cache.size(1))
         return cache.view(-1, cache.size(-1)).index_select(0, slots)
-
-    def _swa_position_slots(
-        self,
-        dsa: DsaMetadata,
-        layer_id: int,
-        seq: int,
-        positions: torch.Tensor,
-    ) -> torch.Tensor:
-        _, mapping = self._cache_mappings[layer_id]
-        block_table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.ori_cache_idx)
-        swa = self._kv_caches[layer_id].swa
-        block_size = swa.size(1) if swa is not None else self.sliding_window
-        if block_table is None:
-            return positions % block_size
-        return _cache_slots(block_table, seq, positions, block_size)
 
     def _shared_runtime(self) -> CSA2SharedRuntime:
         if self._v41_shared is None:

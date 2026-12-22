@@ -453,20 +453,6 @@ void check_sparse_flash_attention_lse_inputs(
   TORCH_CHECK(!layout_kv.empty(), "layout_kv should not be empty.");
 }
 
-void check_sparse_flash_attention_lse_output(const torch::Tensor& query,
-                                             const torch::Tensor& output,
-                                             const std::string& layout_query) {
-  CHECK(query.dim() == (layout_query == "TND" ? 3 : 4));
-  CHECK(output.device() == query.device())
-      << "attention output must use the query device.";
-  CHECK(output.dtype() == query.dtype())
-      << "attention output dtype must match query dtype.";
-  CHECK(output.is_contiguous()) << "attention output must be contiguous.";
-  CHECK(output.sizes() == query.sizes())
-      << "attention output shape must match query shape for layout "
-      << layout_query;
-}
-
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 construct_sparse_flash_attention_lse_outputs(const torch::Tensor& query,
                                              const torch::Tensor& key,
@@ -678,68 +664,6 @@ paged_sparse_flash_attention_v2(const torch::Tensor& query,
   return outputs;
 }
 
-torch::Tensor sparse_flash_attention_lse_out(
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& value,
-    const torch::Tensor& sparse_indices,
-    const std::optional<torch::Tensor>& block_table,
-    const std::optional<torch::Tensor>& actual_seq_lengths_query,
-    const std::optional<torch::Tensor>& actual_seq_lengths_kv,
-    const std::optional<torch::Tensor>& query_rope,
-    const std::optional<torch::Tensor>& key_rope,
-    double scale_value,
-    int64_t sparse_block_size,
-    std::string_view layout_query,
-    std::string_view layout_kv,
-    int64_t sparse_mode,
-    int64_t pre_tokens,
-    int64_t next_tokens,
-    int64_t attention_mode,
-    bool return_softmax_lse,
-    torch::Tensor& attention_output) {
-  const torch::DeviceGuard guard(query.device());
-  CHECK(!return_softmax_lse)
-      << "sparse_flash_attention_lse_out only supports output without LSE";
-  std::string layout_query_str = std::string(layout_query);
-  std::string layout_kv_str = std::string(layout_kv);
-  check_sparse_flash_attention_lse_inputs(query,
-                                          key,
-                                          value,
-                                          sparse_indices,
-                                          sparse_block_size,
-                                          layout_query_str,
-                                          layout_kv_str);
-  check_sparse_flash_attention_lse_output(
-      query, attention_output, layout_query_str);
-  torch::Tensor empty_lse_max =
-      torch::empty({0}, query.options().dtype(torch::kFloat32));
-  torch::Tensor empty_lse_sum =
-      torch::empty({0}, query.options().dtype(torch::kFloat32));
-  run_sparse_flash_attention_lse(query,
-                                 key,
-                                 value,
-                                 sparse_indices,
-                                 block_table,
-                                 actual_seq_lengths_query,
-                                 actual_seq_lengths_kv,
-                                 query_rope,
-                                 key_rope,
-                                 scale_value,
-                                 sparse_block_size,
-                                 layout_query_str,
-                                 layout_kv_str,
-                                 sparse_mode,
-                                 pre_tokens,
-                                 next_tokens,
-                                 attention_mode,
-                                 false,
-                                 attention_output,
-                                 empty_lse_max,
-                                 empty_lse_sum);
-  return attention_output;
-}
-
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
@@ -785,14 +709,6 @@ TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
       "pre_tokens=9223372036854775807, int next_tokens=9223372036854775807, "
       "int attention_mode=2, bool return_softmax_lse=False) -> (Tensor, "
       "Tensor, Tensor)");
-  m.def(
-      "sparse_flash_attention_lse_out(Tensor query, Tensor key, Tensor value, "
-      "Tensor sparse_indices, Tensor? block_table, Tensor? "
-      "actual_seq_lengths_query, Tensor? actual_seq_lengths_kv, Tensor? "
-      "query_rope, Tensor? key_rope, float scale_value, int sparse_block_size, "
-      "str layout_query, str layout_kv, int sparse_mode, int pre_tokens, int "
-      "next_tokens, int attention_mode, bool return_softmax_lse, Tensor(a!) "
-      "attention_output) -> Tensor(a!)");
 }
 
 TORCH_LIBRARY_IMPL(xllm_kernel, PrivateUse1, m) {
@@ -801,8 +717,6 @@ TORCH_LIBRARY_IMPL(xllm_kernel, PrivateUse1, m) {
   m.impl("paged_sparse_flash_attention_v2",
          TORCH_FN(paged_sparse_flash_attention_v2));
   m.impl("sparse_flash_attention_lse", TORCH_FN(sparse_flash_attention_lse));
-  m.impl("sparse_flash_attention_lse_out",
-         TORCH_FN(sparse_flash_attention_lse_out));
 }
 
 }  // namespace xllm_kernel

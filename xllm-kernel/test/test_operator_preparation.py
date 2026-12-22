@@ -64,7 +64,7 @@ from xllm_kernel.ops.quantization import quantize_query_fp8
 from xllm_kernel.ops.positional_encoding import partial_rotary_embedding
 catalog = {operation.contract.operation: operation for operation in load_operations()}
 for family in (indexer, dsa, mla, mega):
-    for operation in family.CANN_OPERATIONS:
+    for operation in family.OPERATIONS:
         assert catalog[operation.contract.operation] is operation
         assert operation.prepared is None
 for api, mutates in ((write_fp8_kv, ("key_cache", "value_cache")), (convert_xqa_pages, ("table", "lengths")), (quantize_query_fp8, ())):
@@ -113,7 +113,6 @@ for name, mutates, aliases in (
     ("sparse_attn_sharedkv", (), False),
     ("sparse_attn_sharedkv_metadata", (), False),
     ("sparse_flash_attention_lse", (), False),
-    ("sparse_flash_attention_lse_out", ("attention_output",), True),
     ("quant_lightning_indexer", (), False),
     ("quant_lightning_indexer_metadata", (), False),
     ("scatter_nd_update", ("value",), False),

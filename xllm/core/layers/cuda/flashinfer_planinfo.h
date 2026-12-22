@@ -20,7 +20,6 @@ limitations under the License.
 namespace xllm::layer::flashinfer {
 
 void update_prefill_plan_info(const AttentionMetadata& attn_meta,
-                              const std::string& backend,
                               c10::ScalarType query_dtype,
                               c10::ScalarType key_dtype,
                               c10::ScalarType output_dtype,

@@ -34,7 +34,6 @@ def _dsa_metadata(tables: tuple = (), *, dummy: bool = True) -> SimpleNamespace:
         block_table=None,
         kv_seq_lens=torch.ones(1, dtype=torch.int32),
         kv_seq_lens_host_values=[1],
-        kv_cu_seq_lens=torch.tensor([0, 1], dtype=torch.int32),
         q_cu_seq_lens=torch.tensor([0, 1], dtype=torch.int32),
         q_cu_seq_lens_host_values=[0] if dummy else [0, 1],
         linear_state_indices=None,

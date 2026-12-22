@@ -20,6 +20,7 @@ import os
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any, Sequence
 
 import torch
@@ -82,7 +83,7 @@ from xllm.python.models.deepseek_v41_engram import (
 from xllm.python.models.deepseek_v41_vl import DeepseekV41Vision, VisionConfig
 
 if TYPE_CHECKING:
-    from xllm.python.attention.csa2_attention import Csa2LayerContext, _DecoderSwaReplayPlan
+    from xllm.python.attention.csa2_attention import _DecoderSwaReplayPlan
 
 
 CSA2_MODE_SWA = "swa"
@@ -466,7 +467,6 @@ class DeepseekV41Attention(Attention):
         self.cfg = cfg
         self.mode = mode
         self.quant_mode = quant_mode
-        self.num_heads_local = num_heads
         self.register_parameter(
             "attn_sink",
             nn.Parameter(torch.zeros(num_heads, dtype=torch.float32, device=device)),
@@ -577,7 +577,6 @@ class DeepseekV41Attention(Attention):
             if mode.is_full or mode.is_reindex
             else None
         )
-        self._csa2_ctx: Csa2LayerContext | None = None
 
     def _pack_o_a_weight(self, weight: torch.Tensor) -> torch.Tensor:
         return weight.view(self.n_local_groups, self.o_lora_rank, -1).transpose(1, 2)
@@ -668,7 +667,7 @@ class DeepseekV41Attention(Attention):
         else:
             qr = self.q_a_layernorm(q_a)
             q = self.q_b_proj(qr)
-        q = q.view(num_tokens, self.num_heads_local, self.head_dim)
+        q = q.view(num_tokens, self.num_heads, self.head_dim)
         if kv_stream is None:
             kv = self.kv_a_layernorm(self.kv_proj(hidden) if kv is None else kv)
         apply_rope = getattr(backend, "apply_projection_rope", apply_interleaved_rope)
@@ -683,7 +682,7 @@ class DeepseekV41Attention(Attention):
             kv, swa_cache_written = prepare_swa_kv(kv, positions, cos_sin_cache, self)
         if not use_a3:
             kv = fp8_act_qdq(kv, 32)
-        self._csa2_ctx = Csa2LayerContext(
+        ctx = Csa2LayerContext(
             x=hidden,
             qr=qr,
             positions=positions,
@@ -691,26 +690,13 @@ class DeepseekV41Attention(Attention):
             qr_quantized=qr_quantized,
             swa_cache_written=swa_cache_written,
         )
-        attn_out = execute_csa2(q, kv, self)
+        attn_out = execute_csa2(q, kv, self, ctx)
         attn_out = apply_rope(attn_out, positions, cos_sin_cache, inverse=True)
         o_low = self._project_grouped_output(attn_out)
         o = self.o_b_proj(o_low.reshape(num_tokens, -1))
         if self.cfg.tp_size > 1:
             decode_tp_all_reduce(o)
         return o
-
-    def _project_swa_kv(
-        self,
-        hidden: torch.Tensor,
-        positions: torch.Tensor,
-        cos_sin_cache: torch.Tensor,
-        uses_a3_cache_precision: bool,
-    ) -> torch.Tensor:
-        from xllm.python.attention.csa2_attention import apply_interleaved_rope
-
-        kv = self.kv_a_layernorm(self.kv_proj(hidden))
-        kv = apply_interleaved_rope(kv, positions, cos_sin_cache)
-        return kv if uses_a3_cache_precision else fp8_act_qdq(kv, 32)
 
     def prepare_decoder_replay_kv(
         self,
@@ -1122,15 +1108,13 @@ class DeepseekV41DecoderLayer(nn.Module):
                 engram_mask,
                 prefetched=engram_rows,
             )
-        residual = hidden
         x, attn_post, attn_comb, attn_pre = self.hc.hc_pre_delayed(
             hidden, self.hc.hc_attn_fn, self.hc.hc_attn_scale, self.hc.hc_attn_base, pre_mix
         )
         x = self.input_layernorm(x)
         x = self.self_attn(x, positions, cos_sin_cache)
-        hidden = self.hc.hc_post(x, residual, attn_post, attn_comb)
+        hidden = self.hc.hc_post(x, hidden, attn_post, attn_comb)
 
-        residual = hidden
         x, ffn_post, ffn_comb, ffn_pre = self.hc.hc_pre_delayed(
             hidden, self.hc.hc_ffn_fn, self.hc.hc_ffn_scale, self.hc.hc_ffn_base, attn_pre
         )
@@ -1139,7 +1123,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         else:
             x = self.post_attention_layernorm(x)
             x = self.mlp(x, input_ids) if isinstance(self.mlp, DeepseekV41MoE) else self.mlp(x)
-        hidden = self.hc.hc_post(x, residual, ffn_post, ffn_comb)
+        hidden = self.hc.hc_post(x, hidden, ffn_post, ffn_comb)
         return hidden, ffn_pre
 
 
@@ -1305,25 +1289,26 @@ class DeepseekV41Model(nn.Module):
             )
         return self._decode_tp_collectives.capture_context()
 
-    def _decoder_replay_lengths(self, metadata: Any) -> tuple[list[int], list[int], list[int]]:
+    def _decoder_replay_offsets(self, metadata: Any) -> tuple[list[int], list[int], list[int]]:
         dsa = metadata.dsa_metadata
         starts = getattr(metadata, "decoder_replay_starts", ())
         empty_rank = self.cfg.dp_size > 1 and not metadata.raw_dp_execution_token_counts[self.cfg.dp_rank]
         if not starts:
             # Synthetic profiler batches have no request prompt boundaries.
             starts = (
-                [max(0, end - self.cfg.sliding_window) for end in dsa.seq_lens_kv_host]
+                [max(0, end - self.cfg.sliding_window) for end in dsa.kv_seq_lens_host_values]
                 if metadata.is_prefill or metadata.is_chunked_prefill
-                else [-1] * len(dsa.seq_lens_q_host)
+                else [-1] * (len(dsa.q_cu_seq_lens_host_values) - 1)
             )
         floors = [max(start, 0) for start in starts]
-        lengths = [
-            min(query, max(0, end - floor)) if not empty_rank else 0
-            for query, end, floor in zip(dsa.seq_lens_q_host, dsa.seq_lens_kv_host, floors, strict=True)
-        ]
-        if self.cfg.dp_size == 1:
-            return lengths, floors, [sum(lengths)]
-        return lengths, floors, metadata.decoder_replay_dp_token_counts
+        offsets = [0]
+        for (start, stop), end, floor in zip(
+            pairwise(dsa.q_cu_seq_lens_host_values), dsa.kv_seq_lens_host_values, floors, strict=True
+        ):
+            width = 0 if empty_rank else min(stop - start, max(0, end - floor))
+            offsets.append(offsets[-1] + width)
+        counts = [offsets[-1]] if self.cfg.dp_size == 1 else metadata.decoder_replay_dp_token_counts
+        return offsets, floors, counts
 
     def _decoder_replay_enabled(self, metadata: Any, graph_mode: bool) -> bool:
         if self.decoder_replay_cut >= self.cfg.n_layers or graph_mode:
@@ -1352,17 +1337,16 @@ class DeepseekV41Model(nn.Module):
             and (swa_group := backend.swa_group_metadata(dsa)) is not None
             and self.engram_hash.ensure_cache(swa_group.cache)
         ):
-            q_cu = dsa.actual_seq_lengths_query
             dead = image_sentinel_mask(input_ids)
             engram_hashes = self.engram_hash(
                 input_ids,
                 positions,
-                q_cu,
+                dsa.q_cu_seq_lens,
                 dead,
                 swa_group.slot_mapping,
                 swa_group.block_table,
-                swa_group.block_size,
-                unit_query_rows=q_cu[:-1] if dsa.query_aligned_token_slots else None,
+                swa_group.cache.size(1),
+                query_aligned=dsa.query_aligned_token_slots,
                 replay_history=replay_history,
                 replay_requests=dsa.compressed_write_floors,
             )
@@ -1402,24 +1386,24 @@ class DeepseekV41Model(nn.Module):
 
     def _prepare_decoder_replay(self, backend: Any, metadata: Any, input_ids: torch.Tensor) -> _DecoderReplay | None:
         dsa = metadata.dsa_metadata
-        lengths, floors, dp_counts = self._decoder_replay_lengths(metadata)
+        offsets, floors, dp_counts = self._decoder_replay_offsets(metadata)
         if not any(dp_counts):
             return None
 
-        dummy = not any(lengths)
+        dummy = not offsets[-1]
         if dummy:
             # Join the other ranks' MoE collectives without committing a token.
-            lengths[0] = 1
-            floors[0] = dsa.seq_lens_kv_host[0] - 1
+            offsets[1:] = [1] * (len(offsets) - 1)
+            floors[0] = dsa.kv_seq_lens_host_values[0] - 1
         indices = None
-        if dummy or sum(lengths) != input_ids.size(0):
+        if dummy or offsets[-1] != input_ids.size(0):
             tokens = []
-            end = 0
-            for original_len, length in zip(dsa.seq_lens_q_host, lengths, strict=True):
-                end += original_len
+            for seq, (begin, stop) in enumerate(pairwise(offsets)):
+                end = dsa.q_cu_seq_lens_host_values[seq + 1]
+                length = stop - begin
                 tokens.extend(range(end - length, end))
             indices = input_ids.new_tensor(tokens, dtype=torch.int64)
-        plan = backend.prepare_decoder_swa_replay(dsa, lengths, indices, floors, dummy=dummy)
+        plan = backend.prepare_decoder_swa_replay(dsa, offsets, indices, floors, dummy=dummy)
         tail_metadata = _DecoderReplayMetadata(
             metadata, plan.metadata, [max(count, 1) for count in dp_counts], dp_counts
         )

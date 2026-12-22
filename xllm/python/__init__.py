@@ -112,7 +112,7 @@ def initialize_runtime() -> None:
         if current_platform.get_ascend_soc_generation() == "a5":
             import cann_ops_transformer
 
-            has_pooling = all(hasattr(cann_ops_transformer, name) for name in ("key_pool", "pool_key_indexer"))
+            has_pooling = hasattr(cann_ops_transformer, "pool_key_indexer")
             has_kda = find_spec("fla_npu") is not None
         prepared = xllm_kernel.initialize(
             device="npu",
@@ -138,9 +138,7 @@ def initialize_runtime() -> None:
                 "sparse_attn_sharedkv",
                 "sparse_attn_sharedkv_metadata",
                 "sparse_flash_attention_lse",
-                "sparse_flash_attention_lse_out",
                 "lightning_indexer",
-                "lightning_indexer_out",
                 "quant_lightning_indexer",
                 "quant_lightning_indexer_metadata",
                 "scatter_nd_update",

@@ -31,9 +31,9 @@ def vision_fusion_attention(
     k: torch.Tensor,
     v: torch.Tensor,
     *,
-    actual_seq_lengths: list[int],
+    q_cu_seq_lens: list[int],
 ) -> torch.Tensor:
-    del q, k, v, actual_seq_lengths
+    del q, k, v, q_cu_seq_lens
     raise NotImplementedError(
         "vision_fusion_attention has no CUDA kernel; CUDA models use FlashAttention for ViT blocks"
     )

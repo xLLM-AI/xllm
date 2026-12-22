@@ -27,9 +27,10 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from xllm_kernel.ops.attention.dsa.npu import write_mla_c8_kv_cache
+
     from .dsa import sparse_flash_mla_swa, sparse_flash_mla_swa_metadata, supports_sparse_flash_mla_swa
     from .gated_delta_net import mega_gdn_decode, mega_gdn_mtp_decode, mega_gdn_mtp_decode_varlen, mega_gdn_prefill
-    from .sparse_attention import write_mla_c8_kv_cache
 
 
 _EXPORTS = {
@@ -122,29 +123,24 @@ _EXPORTS = {
         "mrope",
         "vision_rotary_mul",
     ),
-    "sparse_attention": (
-        "dynamic_block_quant",
+    "xllm_kernel.ops.attention.dsa.npu": (
         "write_mla_c8_kv_cache",
         "kv_quant_sparse_flash_attention",
-        "lightning_indexer",
-        "lightning_indexer_out",
-        "pool_key_indexer",
+        "sparse_flash_attention",
         "supports_pool_key_indexer",
+    ),
+    "xllm_kernel.ops.attention.dsa.indexer": (
+        "lightning_indexer",
+        "pool_key_indexer",
         "quant_lightning_indexer",
         "quant_lightning_indexer_metadata",
         "scatter_nd_update",
-        "sparse_flash_attention",
-        "sparse_flash_attention_out",
-        "sparse_flash_attention_lse",
-        "sparse_flash_attention_lse_out",
     ),
     "dsa": (
         "sparse_flash_mla_swa_metadata",
         "sparse_flash_mla_swa",
         "supports_sparse_flash_mla_swa",
         "compressor",
-        "sparse_attn_sharedkv",
-        "sparse_attn_sharedkv_metadata",
     ),
     "hyper_connection": ("hc_pre", "hc_post"),
 }
@@ -162,7 +158,7 @@ def _initialize_runtime() -> None:
 
     exported: dict[str, Any] = {}
     for module_name, names in _EXPORTS.items():
-        module = importlib.import_module(f"{__name__}.{module_name}")
+        module = importlib.import_module(module_name if "." in module_name else f"{__name__}.{module_name}")
         exported.update((name, getattr(module, name)) for name in names)
 
     globals().update(exported)

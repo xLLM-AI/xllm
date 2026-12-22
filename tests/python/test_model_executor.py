@@ -246,9 +246,6 @@ class TestCreateAttentionBackend:
             )
         assert isinstance(backend, StubAttentionBackend)
         assert backend.init_kwargs["device"] is device
-        assert backend.init_kwargs["num_heads"] == 8
-        assert backend.init_kwargs["num_kv_heads"] == 1
-        assert backend.init_kwargs["head_dim"] == 256
         assert backend.init_kwargs["is_mla"] is False
 
     @patch(
@@ -265,7 +262,6 @@ class TestCreateAttentionBackend:
         npu_module.NpuPagedAttentionBackend = StubAttentionBackend
         sfa_module = types.ModuleType("xllm.python.attention.sfa_dcp_backend")
         sfa_module.SfaDcpAttentionBackend = MagicMock()
-        sfa_module.dcp_layer_options = MagicMock(return_value=512)
 
         with (
             patch(
@@ -325,9 +321,6 @@ class TestCreateAttentionBackend:
 
         assert isinstance(backend, StubAttentionBackend)
         assert backend.init_kwargs["dcp_group"] is dcp_group
-        assert backend.init_kwargs["num_heads"] == 8
-        assert backend.init_kwargs["num_kv_heads"] == 1
-        assert backend.init_kwargs["head_dim"] == 128
 
     @patch(
         "xllm.python.model_executor.executor.current_platform.is_npu",
@@ -402,7 +395,6 @@ class TestCreateAttentionBackend:
         dcp_group.size.return_value = 2
         sfa_module = types.ModuleType("xllm.python.attention.sfa_dcp_backend")
         sfa_module.SfaDcpAttentionBackend = StubAttentionBackend
-        sfa_module.dcp_layer_options = MagicMock(return_value=512)
 
         with (
             patch(
@@ -415,14 +407,12 @@ class TestCreateAttentionBackend:
                 attn,
                 device,
                 torch.float16,
-                *split_parallel_config({"enable_mla": True, "max_seqs_per_batch": 3}),
+                *split_parallel_config({"enable_mla": True}),
             )
 
         assert isinstance(backend, StubAttentionBackend)
         assert backend.init_kwargs["device"] is device
         assert backend.init_kwargs["dcp_group"] is dcp_group
-        assert backend.init_kwargs["index_topk"] == 512
-        assert backend.init_kwargs["max_num_reqs"] == 3
 
     @patch(
         "xllm.python.model_executor.executor.current_platform.is_npu",
@@ -447,7 +437,9 @@ def test_flashinfer_rejects_mismatched_cache_heads() -> None:
     from xllm.python.attention.flashinfer import FlashInferBackend
 
     device = torch.device("cuda")
-    backend = FlashInferBackend(4, 4, 128, 128**-0.5, sliding_window=16, device=device, dtype=torch.bfloat16)
+    backend = FlashInferBackend(
+        Attention(4, 4, 128, sliding_window=16, layer_id=0), device=device, dtype=torch.bfloat16
+    )
     cache = torch.empty(2, 16, 4, 128, device=device, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="KV cache head shape"):
         backend.bind_kv_caches([LayerCache(cache[:, :, :2], cache)])
@@ -473,11 +465,9 @@ def test_window_boundary_excludes_an_attention_sink(window: int) -> None:
         torch.zeros(shape, device=device, dtype=torch.bfloat16),
         torch.zeros(shape, device=device, dtype=torch.bfloat16),
     )
-    backend = FlashInferBackend(
-        4, 4, head_dim, head_dim**-0.5, sliding_window=window, device=device, dtype=torch.bfloat16
-    )
+    layer = Attention(4, 4, head_dim, window, 0)
+    backend = FlashInferBackend(layer, device=device, dtype=torch.bfloat16)
     backend.bind_kv_caches([cache])
-    layer = SimpleNamespace(layer_id=0, num_heads=4, num_kv_heads=4, head_dim=head_dim)
 
     def _integer(values: list[int]) -> torch.Tensor:
         return torch.tensor(values, device=device, dtype=torch.int32)
@@ -489,11 +479,10 @@ def test_window_boundary_excludes_an_attention_sink(window: int) -> None:
     k[0, :, 0] = 1000
     v[0] = 1
     metadata = SimpleNamespace(
-        is_prefill=True,
-        is_chunked_prefill=False,
         slot_mapping=_integer(list(range(total))),
         q_cu_seq_lens=_integer([0, total]),
-        kv_cu_seq_lens=_integer([0, total]),
+        is_prefill=True,
+        is_chunked_prefill=False,
     )
     backend.prepare(metadata)
     backend.execute(q.flatten(1), k.flatten(1), v.flatten(1), layer)
@@ -654,7 +643,6 @@ class TestDecodeAclGraphSpeculativeMetadata:
             paged_kv_indices=torch.tensor([10, 10, 20, 21, 20, 21], dtype=torch.int32),
             paged_kv_last_page_len=torch.tensor([3, 4, 3, 4], dtype=torch.int32),
             q_cu_seq_lens=torch.tensor([0, 2, 4], dtype=torch.int32),
-            kv_cu_seq_lens=torch.tensor([0, 4, 12], dtype=torch.int32),
             kv_seq_lens_host=torch.tensor([4, 8], dtype=torch.int32),
             kv_seq_lens_host_values=[4, 8],
             block_table=torch.tensor([[10, 11], [20, 21]], dtype=torch.int32),
@@ -676,7 +664,6 @@ class TestDecodeAclGraphSpeculativeMetadata:
             paged_kv_indptr=torch.arange(batch_size + 1, dtype=torch.int32),
             paged_kv_indices=torch.arange(batch_size, dtype=torch.int32),
             paged_kv_last_page_len=torch.ones(batch_size, dtype=torch.int32),
-            kv_cu_seq_lens=torch.arange(batch_size + 1, dtype=torch.int32),
             q_cu_seq_lens=torch.arange(batch_size + 1, dtype=torch.int32),
             q_cu_seq_lens_host_values=list(range(batch_size + 1)),
             kv_seq_lens_host_values=[1] * batch_size,
@@ -1087,7 +1074,7 @@ def test_eager_runner_installs_cp_context(is_mla: bool, model_owned_cp: bool) ->
     if model_owned_cp:
         build.assert_not_called()
     else:
-        build.assert_called_once_with([3, 5], kv_lengths, 4, 2, torch.device("cpu"))
+        build.assert_called_once_with([0, 3, 8], kv_lengths if is_mla else None, 4, 2, torch.device("cpu"))
     runner.model.assert_called_once()
 
 
@@ -1349,7 +1336,6 @@ def test_executor_admits_startup_graphs_and_runs_larger_serving_batches_eagerly(
             block_table=torch.arange(1, rows + 1, dtype=torch.int32).reshape(rows, 1),
             kv_seq_lens=torch.ones(rows, dtype=torch.int32),
             kv_seq_lens_host_values=[1] * rows,
-            kv_cu_seq_lens=None,
             q_cu_seq_lens=torch.arange(rows + 1, dtype=torch.int32),
             q_cu_seq_lens_host_values=list(range(rows + 1)),
             paged_kv_indptr=torch.arange(rows + 1, dtype=torch.int32),

@@ -30,7 +30,6 @@ namespace xllm::kernel::cuda {
 struct AttentionReplayParams {
   ffi::Array<int64_t> plan_info;
   torch::Tensor q_cu_seq_lens;
-  torch::Tensor kv_cu_seq_lens;
   uint32_t actual_num_tokens;  // All layers share the same actual_num_tokens
 };
 

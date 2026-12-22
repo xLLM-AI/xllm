@@ -26,12 +26,12 @@ import torch
 import torch.nn.functional as F
 import torch_npu
 from torch import nn
+from xllm_kernel.ops.attention.dsa.indexer import lightning_indexer
 
 from scripts.logger import logger
 from xllm.python import distributed
 from xllm.python.attention.backend import AttentionMetadata, LayerCache
 from xllm.python.kernels_npu.mxfp import E8M0, dynamic_mx_quant, quant_matmul_mx
-from xllm.python.kernels_npu.sparse_attention import lightning_indexer
 from xllm.python.layers.attention import Attention
 from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.linear import ColumnParallelLinear
@@ -294,7 +294,7 @@ class _RequestRowMapping:
 class _GraphRowMapping:
     table: torch.Tensor
     lengths: torch.Tensor
-    query_ends: torch.Tensor
+    q_cu_seq_lens: torch.Tensor
     window: torch.Tensor
     page_size: int
 
@@ -313,11 +313,11 @@ def _graph_rows(
         lengths = (lengths[:, None] + offsets).flatten()
         table = table[:, None, :].expand(-1, width_per_request, -1).reshape(-1, table.shape[1]).contiguous()
     lengths = lengths.clamp_min(1)
-    query_ends = torch.arange(1, table.shape[0] + 1, device=table.device, dtype=torch.int32)
+    q_cu_seq_lens = torch.arange(table.shape[0] + 1, device=table.device, dtype=torch.int32)
     width = min(window, table.shape[1] * page_size)
     positions = (lengths[:, None] - window).clamp_min(0) + torch.arange(width, device=table.device, dtype=torch.int32)
     indices = positions.masked_fill(positions >= lengths[:, None], -1)
-    return _GraphRowMapping(table, lengths, query_ends, indices.unsqueeze(1), page_size)
+    return _GraphRowMapping(table, lengths, q_cu_seq_lens, indices.unsqueeze(1), page_size)
 
 
 def _block_table(metadata: AttentionMetadata) -> torch.Tensor:
@@ -480,16 +480,10 @@ class Glm54Indexer(nn.Module):
                     q.contiguous(),
                     cache.reshape(*cache.shape[:2], 1, self.dim),
                     weights.to(x.dtype).contiguous(),
-                    requests.query_ends,
+                    requests.q_cu_seq_lens,
                     requests.lengths,
                     requests.table,
-                    "TND",
-                    "PA_BSND",
                     self.topk,
-                    3,
-                    2**63 - 1,
-                    2**63 - 1,
-                    False,
                 )
                 positions = torch.where(lengths > self.topk, indices.reshape(-1, self.topk), positions)
             # Keep one batched selection for all layers sharing this indexer.
@@ -568,14 +562,14 @@ def _decode_paged_banks(
     latent_dim: int,
     scale: float,
 ) -> torch.Tensor:
-    table, lengths, query_ends, page_size = rows.table, rows.lengths, rows.query_ends, rows.page_size
+    table, lengths, page_size = rows.table, rows.lengths, rows.page_size
     query, rope = q.split((latent_dim, q.shape[-1] - latent_dim), dim=-1)
     query, rope = query.contiguous(), rope.contiguous()
 
     def attend(bank: tuple[torch.Tensor, torch.Tensor], selection: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         key, key_rope = (values.view(-1, page_size, 1, values.shape[-1]) for values in bank)
         output, maximum, denominator = torch.ops.xllm_kernel.paged_sparse_flash_attention_v2(
-            query, key, selection, table, query_ends, lengths, rope, key_rope, scale
+            query, key, selection, table, rows.q_cu_seq_lens[1:], lengths, rope, key_rope, scale
         )
         lse = (maximum + denominator.log()).squeeze(0).unsqueeze(-1)
         return output, lse
@@ -634,7 +628,6 @@ class Glm54MLAAttention(Attention):
             num_heads=self.heads,
             num_kv_heads=1,
             head_dim=self.nope + self.rope,
-            scale=(self.nope + self.rope) ** -0.5,
             sliding_window=0,
             layer_id=layer_id,
         )

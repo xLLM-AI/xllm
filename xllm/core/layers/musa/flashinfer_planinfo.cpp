@@ -100,7 +100,6 @@ void update_prefill_plan_info(const AttentionMetadata& attn_meta,
                                         int_workspace_buffer,
                                         page_locked_int_workspace_buffer,
                                         to_ffi_tensor(qo_indptr_host),
-                                        to_ffi_tensor(kv_cu_seq_lens_host),
                                         to_ffi_tensor(kv_len_arr_host),
                                         total_num_rows,
                                         num_qo_heads,
@@ -108,10 +107,10 @@ void update_prefill_plan_info(const AttentionMetadata& attn_meta,
                                         /*page_size=*/1,
                                         attn_meta.enable_cuda_graph,
                                         head_dim,
-                                        head_dim,
                                         /*causal=*/true,
                                         /*sliding_window=*/0,
-                                        /*paged=*/false);
+                                        /*paged=*/false,
+                                        to_ffi_tensor(kv_cu_seq_lens_host));
   } catch (const std::exception& e) {
     LOG(FATAL) << "[FFI-TRACE] prefill plan() THREW: " << e.what()
                << " | uri=" << plan_info->uri
@@ -197,7 +196,6 @@ void update_chunked_prefill_plan_info(const AttentionMetadata& attn_meta,
         int_workspace_buffer,
         page_locked_int_workspace_buffer,
         to_ffi_tensor(qo_indptr_host),
-        to_ffi_tensor(paged_kv_indptr_host),
         to_ffi_tensor(kv_len_arr_host),
         total_num_rows,
         num_qo_heads,
@@ -205,10 +203,10 @@ void update_chunked_prefill_plan_info(const AttentionMetadata& attn_meta,
         block_size,
         attn_meta.enable_cuda_graph,
         head_dim,
-        head_dim,
         /*causal=*/attn_meta.is_chunked_prefill() || attn_meta.is_causal,
         sliding_window,
-        /*paged=*/true);
+        /*paged=*/true,
+        to_ffi_tensor(paged_kv_indptr_host));
   } catch (const std::exception& e) {
     LOG(FATAL) << "[FFI-TRACE] chunked_prefill plan() THREW: " << e.what()
                << " | uri=" << plan_info->uri
@@ -294,7 +292,6 @@ void update_decode_plan_info(const AttentionMetadata& attn_meta,
         num_kv_heads,
         block_size,
         attn_meta.enable_cuda_graph,
-        head_dim,
         head_dim,
         sliding_window,
         to_ffi_tensor(empty_q_data),

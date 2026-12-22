@@ -12,10 +12,7 @@ torch.ops.xllm_kernel.prepare_ascendc_sparse_attention()
 
 for operation, domain in zip(
     ASCENDC_OPERATIONS,
-    (
-        "Sparse RoPE attention with optional softmax max and sum.",
-        "Sparse RoPE attention with a caller-owned output.",
-    ),
+    ("Sparse RoPE attention with optional softmax max and sum.",),
     strict=True,
 ):
     name = operation.contract.operation

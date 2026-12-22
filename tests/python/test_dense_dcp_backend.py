@@ -20,6 +20,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -32,6 +33,7 @@ from xllm.python.attention.dense_dcp_backend import DenseDcpAttentionBackend
 from xllm.python.attention.dense_dcp_metadata import DenseDcpMetadata
 from xllm.python.attention.dense_dcp_metadata_builder import DenseDcpMetadataBuilder
 from xllm.python.distributed import AllGatherContext
+from xllm.python.layers.attention import Attention
 from xllm.python.model_executor.forward_context import (
     AclGraphCaptureContext,
     AclGraphExecutionState,
@@ -40,27 +42,15 @@ from xllm.python.model_executor.forward_context import (
 )
 from xllm.python.model_executor.input_batch import InputBatch
 
-
-class _FakeDcpGroup:
-    def __init__(self, rank: int = 1) -> None:
-        self._rank = rank
-
-    def size(self) -> int:
-        return 2
-
-    def rank(self) -> int:
-        return self._rank
+layer = Attention(2, 1, 8, 0, 0, scale=0.25)
 
 
 def _backend(rank: int = 1) -> DenseDcpAttentionBackend:
     backend = DenseDcpAttentionBackend(
-        num_heads=2,
-        num_kv_heads=1,
-        head_dim=8,
-        scale=0.25,
+        layer,
         device=torch.device("cpu"),
         dtype=torch.float16,
-        dcp_group=_FakeDcpGroup(rank),
+        dcp_group=MagicMock(size=lambda: 2, rank=lambda: rank),
     )
     backend.bind_kv_caches(
         [
@@ -171,20 +161,6 @@ def test_builder_computes_rank_local_kv_lengths_without_localizing_slots() -> No
     localize_slots.assert_not_called()
 
 
-def test_eager_prepare_does_not_require_forward_context() -> None:
-    backend = _backend(rank=1)
-    metadata = _metadata(
-        [5],
-        local_slot_mapping=torch.tensor([0], dtype=torch.int32),
-    )
-
-    backend.prepare(metadata)
-
-    dcp_metadata = _context(backend, metadata).layer_shared_cache[DenseDcpMetadata]
-    assert dcp_metadata.local_kv_lengths == [1]
-    assert dcp_metadata.empty_kv_shards.tolist() == [[False]]
-
-
 @pytest.mark.parametrize("graph_metadata", [False, True])
 def test_execute_gathers_query_heads_and_writes_only_local_slots(graph_metadata: bool) -> None:
     backend = _backend(rank=1)
@@ -198,11 +174,6 @@ def test_execute_gathers_query_heads_and_writes_only_local_slots(graph_metadata:
     context_lse = torch.zeros(2, 4, 1, dtype=torch.float32)
     merged = torch.arange(2 * 2 * 8, dtype=torch.float16).view(2, 2, 8) + 1
     gather_context = _query_gather(gathered_query)
-    layer = SimpleNamespace(
-        layer_id=0,
-        causal=True,
-        attention_window=None,
-    )
     context = _context(backend, metadata)
     # The backend must use the builder's execution metadata, not this legacy field.
     if graph_metadata:
@@ -251,7 +222,7 @@ def test_execute_requires_builder_metadata_before_collectives() -> None:
         patch("xllm.python.attention.dense_dcp_backend.start_all_gather") as gather,
         pytest.raises(RuntimeError, match="requires DenseDcpMetadata"),
     ):
-        backend.execute(torch.empty(1, 16), torch.empty(1, 8), torch.empty(1, 8), SimpleNamespace(causal=True))
+        backend.execute(torch.empty(1, 16), torch.empty(1, 8), torch.empty(1, 8), layer)
     gather.assert_not_called()
 
 
@@ -274,11 +245,6 @@ def test_chunked_prefill_merges_current_chunk_with_sharded_prefix() -> None:
     context_lse = torch.zeros(5, 4, 1, dtype=torch.float32)
     merged = torch.zeros(5, 2, 8, dtype=torch.float16)
     gather_context = _query_gather(gathered_query)
-    layer = SimpleNamespace(
-        layer_id=0,
-        causal=True,
-        attention_window=None,
-    )
 
     context = _context(backend, metadata)
     with (
@@ -364,11 +330,6 @@ def test_chunked_prefill_participates_when_prefix_is_remote_only() -> None:
     current_lse = torch.arange(2 * 4, dtype=torch.float32).view(2, 4, 1)
     merged = torch.zeros(2, 2, 8, dtype=torch.float16)
     gather_context = _query_gather(gathered_query)
-    layer = SimpleNamespace(
-        layer_id=0,
-        causal=True,
-        attention_window=None,
-    )
 
     context = _context(backend, metadata)
     dcp_metadata = context.layer_shared_cache[DenseDcpMetadata]
@@ -408,11 +369,6 @@ def test_decode_marks_empty_local_kv_shards_with_negative_infinity() -> None:
     partial_lse = torch.zeros(2, 4, 1, dtype=torch.float32)
     merged = torch.arange(2 * 2 * 8, dtype=torch.float16).view(2, 2, 8)
     gather_context = _query_gather(gathered_query)
-    layer = SimpleNamespace(
-        layer_id=0,
-        causal=True,
-        attention_window=None,
-    )
 
     context = _context(backend, metadata)
     with (
@@ -440,28 +396,6 @@ def test_decode_marks_empty_local_kv_shards_with_negative_infinity() -> None:
     torch.testing.assert_close(output, merged.reshape(2, 16))
 
 
-def test_prepare_graph_buffers_use_gathered_query_head_shape() -> None:
-    backend = _backend(rank=1)
-    metadata = _metadata(
-        [5, 9],
-        local_slot_mapping=torch.tensor([0, 1], dtype=torch.int32),
-    )
-    execution_state = AclGraphExecutionState({})
-
-    with (
-        forward_context(_context(backend, metadata, execution_state)),
-        patch.object(backend._fia, "_fia") as fia,
-    ):
-        fia.workspace.return_value = torch.empty(16, dtype=torch.uint8)
-        backend.prepare(metadata, graph_mode=True)
-
-    buffers = backend._fia._buffers
-    assert buffers is not None
-    assert tuple(buffers.output.shape) == (2, 4, 8)
-    assert tuple(buffers.lse.shape) == (2, 4, 1)
-    assert buffers.lse.dtype == torch.float32
-
-
 def test_graph_prepare_reuses_buffers_and_queries_workspace_only_once() -> None:
     backend = _backend()
     metadata = _metadata([5, 9], local_slot_mapping=torch.tensor([0, 1], dtype=torch.int32))
@@ -480,6 +414,9 @@ def test_graph_prepare_reuses_buffers_and_queries_workspace_only_once() -> None:
         second = backend._fia._buffers
     fia.workspace.assert_called_once()
     assert first is not None and second is not None
+    assert first.output.shape == (2, 4, 8)
+    assert first.lse.shape == (2, 4, 1)
+    assert first.lse.dtype == torch.float32
     assert first.output is second.output
     assert first.lse is second.lse
     assert first.workspace is second.workspace
@@ -505,7 +442,7 @@ def test_graph_tasks_keep_entry_resources_and_layer_operands_after_switching_buc
     calls = []
 
     def record_fia(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, **kwargs: object) -> None:
-        calls.append((query, key, value, {**kwargs, "actual_seq_lengths_kv": list(kwargs["actual_seq_lengths_kv"])}))
+        calls.append((query, key, value, {**kwargs, "kv_seq_lens": cast("list[int]", kwargs["kv_seq_lens"]).copy()}))
 
     with (
         patch.object(backend._fia, "_fia") as fia,
@@ -545,11 +482,11 @@ def test_graph_tasks_keep_entry_resources_and_layer_operands_after_switching_buc
         assert query is queries_a[index]
         assert key.data_ptr() == backend._kv_caches[index].key.data_ptr()
         assert value.data_ptr() == backend._kv_caches[index].value.data_ptr()
-        assert kwargs["actual_seq_lengths_kv"] == [4, 7]
+        assert kwargs["kv_seq_lens"] == [4, 7]
         assert kwargs["out"][0] is outputs_a[0][0]
         assert kwargs["block_table"] is metadata_a.block_table
     assert calls[2][0] is query_b
-    assert calls[2][3]["actual_seq_lengths_kv"] == [5] * second_bucket
+    assert calls[2][3]["kv_seq_lens"] == [5] * second_bucket
     assert calls[2][3]["out"][0] is output_b
 
 
@@ -572,7 +509,7 @@ def test_pure_prefill_uses_current_kv_even_if_upstream_supplies_a_block_table(wi
         patch.object(backend, "_fused_attention", return_value=(expected, None)) as fia,
     ):
         backend.prepare(metadata)
-        result = backend.execute(query, key, value, SimpleNamespace(causal=True, layer_id=0))
+        result = backend.execute(query, key, value, layer)
     gather.assert_not_called()
     assert fia.call_args.args[1].data_ptr() == key.data_ptr()
     assert "block_table" not in fia.call_args.kwargs
@@ -637,7 +574,6 @@ def test_merge_scratch_is_shared_within_an_entry_but_not_between_entries() -> No
     value = torch.zeros_like(key)
     gathered_query = torch.empty(1, 4, 8, dtype=torch.float16)
     gather_context = _query_gather(gathered_query)
-    layer = SimpleNamespace(layer_id=0, causal=True, attention_window=None)
 
     def run(context: ForwardContext) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         with (

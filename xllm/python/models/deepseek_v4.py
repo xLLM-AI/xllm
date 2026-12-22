@@ -53,8 +53,6 @@ if TYPE_CHECKING:
 from xllm.python import distributed, kernels
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.csa_attention import (
-    _CompressedAttentionCacheMapping,
-    _get_layer_cache_tensor,
     scatter_by_slot,
 )
 from xllm.python.attention.dsa_metadata import DsaMetadata
@@ -181,39 +179,30 @@ def _compress_kv(
     kv_state: torch.Tensor | None,
     score_state: torch.Tensor | None,
     dsa: DsaMetadata,
-    layer_id: int,
-    kv_cache_idx: int,
-    score_cache_idx: int,
+    state_table: torch.Tensor | None,
     wkv: torch.Tensor | None,
     wgate: torch.Tensor | None,
     ape: torch.Tensor,
     norm_weight: torch.Tensor | None,
     norm_eps: float,
 ) -> torch.Tensor | None:
-    """Run a DSV4 compressor with caller-owned weights and cache state."""
     if kv_state is None or score_state is None:
         return None
     if wkv is None or wgate is None or norm_weight is None:
         raise RuntimeError("compressor weights must be processed before forward")
 
-    compress_ratio = ape.size(0)
-    if compress_ratio == 4:
-        cos_table = dsa.c4_cos
-        sin_table = dsa.c4_sin
-    else:
-        cos_table = dsa.c128_cos
-        sin_table = dsa.c128_sin
+    cos_table, sin_table = (dsa.c4_cos, dsa.c4_sin) if ape.size(0) == 4 else (dsa.c128_cos, dsa.c128_sin)
     if cos_table is None or sin_table is None:
         return None
 
-    block_tables = dsa.block_tables
-    kv_block_table = _get_layer_cache_tensor(block_tables, layer_id, kv_cache_idx)
-    score_block_table = _get_layer_cache_tensor(block_tables, layer_id, score_cache_idx)
-
     cp_ctx = dsa.v4_cp_context
-    seq_q = cp_ctx.global_q_cu_seq_lens if cp_ctx is not None else dsa.actual_seq_lengths_query
-    start_pos = dsa.start_pos.contiguous() if dsa.start_pos.numel() > 0 else None
-    compressed_kv, _, _, _, _ = kernels.compressor(
+    seq_q, seq_kv = cp_ctx.global_lengths if cp_ctx is not None else (dsa.q_cu_seq_lens, dsa.kv_seq_lens)
+    cache = get_forward_context().layer_shared_cache
+    start_pos = cache.get((_compress_kv, seq_q))
+    if start_pos is None:
+        start_pos = seq_kv - torch.diff(seq_q)
+        cache[_compress_kv, seq_q] = start_pos
+    compressed_kv: torch.Tensor = kernels.compressor(
         x=hidden.to(torch.bfloat16).contiguous(),
         wkv=wkv,
         wgate=wgate,
@@ -223,17 +212,10 @@ def _compress_kv(
         norm_weight=norm_weight,
         rope_sin=sin_table.to(device=hidden.device, dtype=torch.bfloat16).contiguous(),
         rope_cos=cos_table.to(device=hidden.device, dtype=torch.bfloat16).contiguous(),
-        kv_block_table=kv_block_table,
-        score_block_table=score_block_table,
-        cu_seqlens=seq_q.contiguous(),
-        seqused=None,
-        start_pos=start_pos,
-        rope_head_dim=cos_table.size(-1),
-        cmp_ratio=compress_ratio,
-        coff=2 if compress_ratio == 4 else 1,
+        state_table=state_table,
+        q_cu_seq_lens=seq_q,
+        start_pos=cast("torch.Tensor", start_pos),
         norm_eps=norm_eps,
-        rotary_mode=2,
-        enable_grad=False,
     )
     return compressed_kv
 
@@ -655,7 +637,7 @@ class DeepseekV4Attention(Attention):
             use_checkpoint_layout=True,
         )
         self.indexer: DeepseekV4Indexer | None = (
-            DeepseekV4Indexer(cfg, self.layer_id, device) if compress_ratio == 4 and cfg.index_topk > 0 else None
+            DeepseekV4Indexer(cfg, device) if compress_ratio == 4 and cfg.index_topk > 0 else None
         )
         # Cmp_kv compressor (separate from the indexer compressor). C++ DSA
         # attention has its own CompressorImpl with head_dim_=512 (attention
@@ -770,16 +752,14 @@ class DeepseekV4Attention(Attention):
         hidden: torch.Tensor,
         layer_cache: LayerCache,
         dsa: DsaMetadata,
-        mapping: _CompressedAttentionCacheMapping,
+        state_table: torch.Tensor | None,
     ) -> torch.Tensor | None:
         return _compress_kv(
             hidden,
             kv_state=layer_cache.compress_kv_state,
             score_state=layer_cache.compress_score_state,
             dsa=dsa,
-            layer_id=self.layer_id,
-            kv_cache_idx=mapping.kv_state_cache_idx,
-            score_cache_idx=mapping.score_state_cache_idx,
+            state_table=state_table,
             wkv=self._cmp_wkv_bf16,
             wgate=self._cmp_wgate_bf16,
             ape=self.cmp_ape,
@@ -799,10 +779,9 @@ class DeepseekV4Indexer(nn.Module):
 
     hadamard: torch.Tensor
 
-    def __init__(self, cfg: DeepseekV4Config, layer_id: int, device: torch.device) -> None:
+    def __init__(self, cfg: DeepseekV4Config, device: torch.device) -> None:
         dtype = cfg.dtype
         super().__init__()
-        self.layer_id = layer_id
         self.n_head = cfg.index_n_heads
         self.head_dim = cfg.index_head_dim
         self.rope_dim = cfg.qk_rope_head_dim
@@ -848,32 +827,14 @@ class DeepseekV4Indexer(nn.Module):
         kv_hidden: torch.Tensor,
         layer_cache: LayerCache,
         dsa: DsaMetadata,
-        mapping: _CompressedAttentionCacheMapping,
+        state_table: torch.Tensor | None,
+        block_table: torch.Tensor,
+        slot: torch.Tensor | None,
     ) -> torch.Tensor:
         index_cache = layer_cache.index
         if index_cache is None:
             return torch.empty(0, dtype=torch.int32)
         key_dequant_scale = cast("torch.Tensor", layer_cache.indexer_scale)
-        device = index_cache.device
-        block_table = _get_layer_cache_tensor(dsa.block_tables, self.layer_id, mapping.index_cache_idx)
-        query_seq_lens = dsa.actual_seq_lengths_query
-        if query_seq_lens.numel() > 1:
-            query_seq_lens = query_seq_lens[1:]
-        key_seq_lens = dsa.actual_seq_lengths_kv
-        qli_metadata = dsa.qli_metadata
-        for name, tensor in (
-            ("query_seq_lens", query_seq_lens),
-            ("key_seq_lens", key_seq_lens),
-            ("block_table", block_table),
-            ("qli_metadata", qli_metadata),
-        ):
-            if tensor is None or tensor.numel() == 0:
-                message = f"QLI {name} must be defined and non-empty"
-                raise RuntimeError(message)
-            if tensor.device != device:
-                message = f"QLI {name} must be on {device}, got {tensor.device}"
-                raise RuntimeError(message)
-
         q_idx = self.wq_b.forward_quantized(qr, qr_pertoken_scale).view(-1, self.n_head, self.head_dim)
         if self.rope_dim > 0:
             cos, sin = dsa.input_rope_by_ratio[4]
@@ -886,32 +847,27 @@ class DeepseekV4Indexer(nn.Module):
             kv_state=layer_cache.compress_index_kv_state,
             score_state=layer_cache.compress_index_score_state,
             dsa=dsa,
-            layer_id=self.layer_id,
-            kv_cache_idx=mapping.index_kv_state_cache_idx,
-            score_cache_idx=mapping.index_score_state_cache_idx,
+            state_table=state_table,
             wkv=self._compressor_wkv_bf16,
             wgate=self._compressor_wgate_bf16,
             ape=self.compressor_ape,
             norm_weight=self._compressor_norm_bf16,
             norm_eps=self.compressor_norm.eps,
         )
-        if kv is not None and kv.numel() > 0:
-            slot = _get_layer_cache_tensor(dsa.slot_mappings, self.layer_id, mapping.index_cache_idx)
-            if slot is not None and slot.numel() > 0:
-                kv_quant, kv_scale = kernels.dynamic_quant(self._rotate_hadamard(kv))
-                scatter_by_slot(index_cache, slot, kv_quant)
-                scatter_by_slot(key_dequant_scale, slot, kv_scale.unsqueeze(-1))
+        if kv is not None and kv.numel() and slot is not None and slot.numel():
+            kv_quant, kv_scale = kernels.dynamic_quant(self._rotate_hadamard(kv))
+            scatter_by_slot(index_cache, slot, kv_quant)
+            scatter_by_slot(key_dequant_scale, slot, kv_scale.unsqueeze(-1))
         q_quant, q_scale = kernels.dynamic_quant(q_idx)
-        q_scale = q_scale.to(torch.float16)
         topk: torch.Tensor = kernels.quant_lightning_indexer(
             q_quant,
             index_cache,
             weights.to(torch.float16),
-            q_scale,
+            q_scale.half(),
             key_dequant_scale,
-            qli_metadata,
-            query_seq_lens,
-            key_seq_lens,
+            dsa.qli_metadata,
+            dsa.q_cu_seq_lens,
+            dsa.kv_seq_lens,
             block_table,
             self.topk,
             cmp_ratio=4,
@@ -1488,7 +1444,6 @@ class DeepseekV4DecoderLayer(nn.Module):
     ) -> torch.Tensor:
         # Match DeepseekV4DecoderLayerImpl::forward exactly: HyperConnection
         # selects the 2D sub-input first, then RMSNorm is applied to that input.
-        residual_attn = hidden
         attn_input, post_attn, comb_attn = self.hc.hc_pre(
             hidden,
             self.hc.hc_attn_fn,
@@ -1497,9 +1452,8 @@ class DeepseekV4DecoderLayer(nn.Module):
         )
         attn_input = self.input_layernorm(attn_input)
         attn_output = self.self_attn(attn_input)
-        hidden = self.hc.hc_post(attn_output, residual_attn, post_attn, comb_attn)
+        hidden = self.hc.hc_post(attn_output, hidden, post_attn, comb_attn)
 
-        residual_ffn = hidden
         ffn_input, post_ffn, comb_ffn = self.hc.hc_pre(
             hidden,
             self.hc.hc_ffn_fn,
@@ -1516,7 +1470,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         if cp_ctx is not None:
             # Restore CP-local rows before combining with the local residual and gates.
             ffn_output = cp_ctx.shard_rows(ffn_output)
-        return self.hc.hc_post(ffn_output, residual_ffn, post_ffn, comb_ffn)
+        return self.hc.hc_post(ffn_output, hidden, post_ffn, comb_ffn)
 
 
 def _build_rotary_tables(

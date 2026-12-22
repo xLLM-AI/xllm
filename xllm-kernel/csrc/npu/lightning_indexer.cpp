@@ -31,15 +31,6 @@ torch::Tensor lightning_indexer_out(
     bool return_value,
     torch::Tensor& sparse_indices_out,
     torch::Tensor& sparse_values_out) {
-  CHECK(sparse_indices_out.is_contiguous())
-      << "sparse_indices_out must be contiguous";
-  CHECK(sparse_values_out.is_contiguous())
-      << "sparse_values_out must be contiguous";
-  CHECK(sparse_indices_out.scalar_type() == torch::kInt)
-      << "sparse_indices_out must be int32";
-  CHECK(sparse_values_out.scalar_type() == torch::kBFloat16)
-      << "sparse_values_out must be bfloat16";
-
   std::string query_layout_str = std::string(layout_query);
   std::string key_layout_str = std::string(layout_key);
   char* query_layout_ptr = query_layout_str.data();
@@ -94,8 +85,10 @@ torch::Tensor lightning_indexer(
                                  key_heads,
                                  selected_count}
           : std::vector<int64_t>{query.size(0), key_heads, selected_count};
-  auto indices = torch::zeros(shape, query.options().dtype(torch::kInt32));
-  auto values = torch::zeros(shape, query.options().dtype(torch::kBFloat16));
+  auto indices =
+      torch::empty(shape, query.options().dtype(/*dtype=*/torch::kInt32));
+  auto values =
+      torch::empty(shape, query.options().dtype(/*dtype=*/torch::kBFloat16));
   return lightning_indexer_out(query,
                                key,
                                weights,
@@ -120,18 +113,10 @@ TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
       "block_table, str layout_query, str layout_key, int selected_count, int "
       "sparse_mode, int pre_tokens, int next_tokens, bool return_value) -> "
       "Tensor");
-  m.def(
-      "lightning_indexer_out(Tensor query, Tensor key, Tensor weights, "
-      "Tensor? query_seq_lengths, Tensor? key_seq_lengths, Tensor? "
-      "block_table, str layout_query, str layout_key, int selected_count, "
-      "int sparse_mode, int pre_tokens, int next_tokens, bool return_value, "
-      "Tensor(a!) sparse_indices_out, Tensor(b!) sparse_values_out) -> "
-      "Tensor(a!)");
 }
 
 TORCH_LIBRARY_IMPL(xllm_kernel, PrivateUse1, m) {
   m.impl("lightning_indexer", TORCH_FN(lightning_indexer));
-  m.impl("lightning_indexer_out", TORCH_FN(lightning_indexer_out));
 }
 
 }  // namespace

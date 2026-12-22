@@ -20,11 +20,6 @@ namespace {
 const auto& indexer_apis() {
   static const std::array apis = {
       std::pair{
-          "aclnnXllmKernelQuantLightningIndexerV2Va",
-          load_ascendc_api(
-              "aclnnXllmKernelQuantLightningIndexerV2Va",
-              "aclnnXllmKernelQuantLightningIndexerV2VaGetWorkspaceSize")},
-      std::pair{
           "aclnnXllmKernelQuantLightningIndexerV2MetadataVa",
           load_ascendc_api("aclnnXllmKernelQuantLightningIndexerV2MetadataVa",
                            "aclnnXllmKernelQuantLightningIndexerV2MetadataVa"
@@ -153,75 +148,6 @@ torch::Tensor quant_sparse_lightning_indexer_metadata(
   return metadata;
 }
 
-std::tuple<torch::Tensor, torch::Tensor> quant_lightning_indexer_v2_va(
-    const torch::Tensor& query,
-    const torch::Tensor& key,
-    const torch::Tensor& weights,
-    const torch::Tensor& query_scale,
-    const torch::Tensor& key_scale,
-    const torch::Tensor& query_offsets,
-    const torch::Tensor& committed_lengths,
-    const std::optional<torch::Tensor>& residual_lengths,
-    const torch::Tensor& block_table,
-    const torch::Tensor& metadata,
-    const std::optional<torch::Tensor>& candidate_blocks,
-    int64_t topk,
-    int64_t max_query_len,
-    int64_t compression_ratio,
-    int64_t candidate_mode,
-    int64_t candidate_count,
-    int64_t candidate_block_size) {
-  const torch::DeviceGuard guard(query.device());
-  const int64_t rows = query.size(0);
-  const int64_t key_heads = key.size(2);
-  auto output_options = query.options().dtype(torch::kInt32);
-  auto indices = torch::empty({rows, key_heads, topk}, output_options);
-  auto values = torch::empty({0}, query.options().dtype(torch::kBFloat16));
-  auto candidates =
-      candidate_mode == kCandidateSource
-          ? torch::empty({rows, key_heads, candidate_count}, output_options)
-          : torch::empty({0}, output_options);
-  const std::optional<torch::Tensor> absent;
-  const int64_t key_page_stride = key.stride(0);
-  const int64_t scale_page_stride = key_scale.stride(0);
-  char query_layout[] = "TND";
-  char key_layout[] = "PA_BBND";
-  char* layout_query = query_layout;
-  char* layout_key = key_layout;
-  EXEC_NPU_CMD_EXT(aclnnXllmKernelQuantLightningIndexerV2Va,
-                   query,
-                   key,
-                   weights,
-                   query_scale,
-                   key_scale,
-                   query_offsets,
-                   /*cu_seqlens_k=*/absent,
-                   /*seqused_q=*/absent,
-                   committed_lengths,
-                   residual_lengths,
-                   block_table,
-                   /*output_idx_offset=*/absent,
-                   metadata,
-                   candidate_blocks,
-                   topk,
-                   kInt8QuantMode,
-                   max_query_len,
-                   layout_query,
-                   layout_key,
-                   kRightDownCausal,
-                   compression_ratio,
-                   kNoReturnValue,
-                   candidate_mode,
-                   candidate_count,
-                   candidate_block_size,
-                   key_page_stride,
-                   scale_page_stride,
-                   indices,
-                   values,
-                   candidates);
-  return {indices, candidates};
-}
-
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 quant_lightning_indexer_v3(
     const torch::Tensor& query,
@@ -317,13 +243,6 @@ TORCH_LIBRARY_FRAGMENT(xllm_kernel, m) {
       "int max_query_len, int max_committed_len, int compression_ratio) -> "
       "Tensor");
   m.def(
-      "quant_lightning_indexer_v2_va(Tensor query, Tensor key, Tensor weights, "
-      "Tensor query_scale, Tensor key_scale, Tensor query_offsets, "
-      "Tensor committed_lengths, Tensor? residual_lengths, Tensor block_table, "
-      "Tensor metadata, Tensor? candidate_blocks, int topk, int max_query_len, "
-      "int compression_ratio, int candidate_mode, int candidate_count, "
-      "int candidate_block_size) -> (Tensor, Tensor)");
-  m.def(
       "quant_sparse_lightning_indexer_metadata(Tensor query_offsets, Tensor "
       "committed_lengths, Tensor? residual_lengths, Tensor candidate_lengths, "
       "int query_heads, int head_dim, int topk, int max_query_len, int "
@@ -343,8 +262,6 @@ TORCH_LIBRARY_IMPL(xllm_kernel, PrivateUse1, m) {
   m.impl("quant_lightning_indexer_v3", TORCH_FN(quant_lightning_indexer_v3));
   m.impl("quant_lightning_indexer_v2_metadata_va",
          TORCH_FN(quant_lightning_indexer_v2_metadata_va));
-  m.impl("quant_lightning_indexer_v2_va",
-         TORCH_FN(quant_lightning_indexer_v2_va));
 }
 }  // namespace
 }  // namespace xllm_kernel

@@ -32,7 +32,6 @@ limitations under the License.
 #include "core/common/global_flags.h"
 #include "core/common/metrics.h"
 #include "core/common/types.h"
-#include "core/framework/model/seq_lens.h"
 #include "core/layers/common/attention_metadata.h"
 #include "core/layers/common/attention_metadata_builder.h"
 #include "core/layers/cuda/flashinfer_planinfo.h"
@@ -135,13 +134,8 @@ CudaGraphPersistentParam::CudaGraphPersistentParam(
   persistent_linear_state_indices_ = torch::zeros(
       {max_seqs_per_batch}, torch::dtype(torch::kInt).device(device));
 
-  // q_seq_lens is q_cu_seq_lens in GPU Model.
-  // kv_seq_lens is kv_cu_seq_lens in GPU Model.
   q_seq_lens_ = torch::zeros({max_seqs_per_batch + 1},
                              torch::dtype(torch::kInt).device(device));
-  kv_seq_lens_ = torch::zeros({max_seqs_per_batch + 1},
-                              torch::dtype(torch::kInt).device(device));
-
   // Block table tensors with maximum possible size
   const auto block_size = options.block_size();
   const int64_t max_block_table_len =
@@ -179,10 +173,7 @@ CudaGraphPersistentParam::CudaGraphPersistentParam(
 
   persistent_decode_qo_indptr_ = torch::arange(
       0, max_seqs_per_batch + 1, torch::dtype(torch::kInt).device(device));
-  persistent_kv_seq_lens_delta_ = torch::zeros(
-      {max_seqs_per_batch}, torch::dtype(torch::kInt).device(device));
-  persistent_chunked_prefill_qo_indptr_ = torch::zeros(
-      {max_seqs_per_batch + 1}, torch::dtype(torch::kInt).device(device));
+  kv_seq_lens_ = torch::empty_like(persistent_paged_kv_last_page_len_);
   // aux_hidden_states will be lazily initialized when needed
 }
 
@@ -216,14 +207,13 @@ void CudaGraphPersistentParam::update_llm_decode_metadata_fast_path(
   const int64_t actual_batch_size = params.meta.num_sequences;
   const int64_t actual_indices_size =
       params.attention.device.paged_kv_indices.size(0);
-  util::fill_query_start_loc(
-      params.attention.device.kv_seq_lens, actual_batch_size, kv_seq_lens_);
   xllm::kernel::cuda::LlmDecodeMetadataUpdateParams update_params{
       .src_tokens = tokens.data_ptr<int32_t>(),
       .src_positions = positions.data_ptr<int32_t>(),
       .src_new_cache_slots =
           params.attention.device.new_cache_slots.data_ptr<int32_t>(),
-      .src_kv_seq_lens = kv_seq_lens_.data_ptr<int32_t>(),
+      .src_kv_seq_lens =
+          params.attention.device.kv_seq_lens.data_ptr<int32_t>(),
       .src_paged_kv_indptr =
           params.attention.device.paged_kv_indptr.data_ptr<int32_t>(),
       .src_paged_kv_indices =
@@ -234,8 +224,6 @@ void CudaGraphPersistentParam::update_llm_decode_metadata_fast_path(
       .dst_positions = persistent_positions_.data_ptr<int32_t>(),
       .dst_new_cache_slots = persistent_new_cache_slots_.data_ptr<int32_t>(),
       .dst_kv_seq_lens = kv_seq_lens_.data_ptr<int32_t>(),
-      .dst_kv_seq_lens_delta =
-          persistent_kv_seq_lens_delta_.data_ptr<int32_t>(),
       .dst_paged_kv_indptr = persistent_paged_kv_indptr_.data_ptr<int32_t>(),
       .dst_paged_kv_indices = persistent_paged_kv_indices_.data_ptr<int32_t>(),
       .dst_paged_kv_last_page_len =
@@ -291,7 +279,6 @@ size_t CudaGraphPersistentParam::get_persistent_tensor_bytes() const {
   total += bytes(persistent_block_tables_);
   total += bytes(hidden_states_);
   total += bytes(q_seq_lens_);
-  total += bytes(kv_seq_lens_);
   total += bytes(persistent_embedding_);
   total += bytes(aux_hidden_states_);
   total += bytes(persistent_paged_kv_indptr_);
@@ -301,8 +288,7 @@ size_t CudaGraphPersistentParam::get_persistent_tensor_bytes() const {
   for (const auto& query_offsets_by_width : grouped_decode_qo_indptr_) {
     total += bytes(query_offsets_by_width.second);
   }
-  total += bytes(persistent_kv_seq_lens_delta_);
-  total += bytes(persistent_chunked_prefill_qo_indptr_);
+  total += bytes(kv_seq_lens_);
   return total;
 }
 
@@ -337,9 +323,6 @@ std::shared_ptr<layer::AttentionMetadata> CudaGraphPersistentParam::update(
                        padded_num_tokens,
                        persistent_tokens_,
                        persistent_positions_);
-    fill_persistent_graph_cu_seq_lens(
-        params, actual_batch_size, metadata_batch, q_seq_lens_, kv_seq_lens_);
-
     VLOG(kGraphExecutorLogVerboseLevel)
         << "copy_ new_cache_slots: src shape="
         << params.attention.device.new_cache_slots.sizes()
@@ -354,14 +337,6 @@ std::shared_ptr<layer::AttentionMetadata> CudaGraphPersistentParam::update(
                  /*end=*/padded_num_tokens)
           .fill_(kPadSlotId);
     }
-
-    // Keep metadata tensors pointing to persistent buffers used by graph
-    // capture/replay so their addresses are stable and shapes match padded
-    // tensors in capture path.
-    attn_metadata->q_cu_seq_lens = q_seq_lens_.slice(
-        /*dim=*/0, /*start=*/0, /*end=*/actual_batch_size + 1);
-    attn_metadata->kv_cu_seq_lens = kv_seq_lens_.slice(
-        /*dim=*/0, /*start=*/0, /*end=*/actual_batch_size + 1);
   }
 
   if (!params.embedding.linear_state_ids.empty()) {
@@ -436,17 +411,33 @@ std::shared_ptr<layer::AttentionMetadata> CudaGraphPersistentParam::update(
 
   attn_metadata->slot_mapping = persistent_new_cache_slots(padded_num_tokens);
   if (is_decode) {
-    const auto query_offsets =
+    attn_metadata->q_cu_seq_lens =
         graph_decode_query_offsets(persistent_decode_qo_indptr_,
                                    grouped_decode_qo_indptr_,
                                    padded_num_tokens,
                                    metadata_batch);
-    attn_metadata->q_cu_seq_lens = query_offsets;
+    attn_metadata->kv_seq_lens =
+        kv_seq_lens_.narrow(/*dim=*/0, /*start=*/0, metadata_batch);
+    if (!use_llm_decode_fast_path) {
+      attn_metadata->kv_seq_lens
+          .narrow(/*dim=*/0, /*start=*/0, actual_batch_size)
+          .copy_(device_metadata.kv_seq_lens.narrow(
+                     /*dim=*/0, /*start=*/0, actual_batch_size),
+                 /*non_blocking=*/true);
+      if (metadata_batch > actual_batch_size) {
+        attn_metadata->kv_seq_lens.slice(/*dim=*/0, actual_batch_size).zero_();
+      }
+    }
+  } else {
+    attn_metadata->q_cu_seq_lens =
+        q_seq_lens_.narrow(/*dim=*/0, /*start=*/0, actual_batch_size + 1);
+    attn_metadata->q_cu_seq_lens.copy_(
+        device_metadata.q_cu_seq_lens.narrow(
+            /*dim=*/0, /*start=*/0, actual_batch_size + 1),
+        /*non_blocking=*/true);
+    attn_metadata->kv_seq_lens = device_metadata.kv_seq_lens;
   }
   if (use_llm_decode_fast_path) {
-    attn_metadata->kv_cu_seq_lens = kv_seq_lens_.slice(
-        /*dim=*/0, /*start=*/0, /*end=*/metadata_batch + 1);
-    attn_metadata->kv_seq_lens = persistent_kv_seq_lens_delta(metadata_batch);
     attn_metadata->paged_kv_indptr = persistent_paged_kv_indptr(metadata_batch);
     attn_metadata->paged_kv_indices = persistent_paged_kv_indices_;
     attn_metadata->paged_kv_last_page_len =
@@ -504,17 +495,6 @@ std::shared_ptr<layer::AttentionMetadata> CudaGraphPersistentParam::update(
                  /*end=*/metadata_batch)
           .fill_(1);
     }
-    if (is_decode) {
-      attn_metadata->kv_cu_seq_lens = kv_seq_lens_.slice(
-          /*dim=*/0, /*start=*/0, /*end=*/metadata_batch + 1);
-      torch::Tensor kv_seq_lens_delta =
-          persistent_kv_seq_lens_delta(metadata_batch);
-      kv_seq_lens_delta.copy_(torch::diff(attn_metadata->kv_cu_seq_lens),
-                              /*non_blocking=*/true);
-      attn_metadata->kv_seq_lens = kv_seq_lens_delta;
-    } else {
-      attn_metadata->kv_seq_lens = params.attention.device.kv_seq_lens;
-    }
     attn_metadata->paged_kv_indptr = persistent_paged_kv_indptr(metadata_batch);
     attn_metadata->paged_kv_indices = persistent_paged_kv_indices_;
     attn_metadata->paged_kv_last_page_len =
@@ -532,10 +512,6 @@ std::shared_ptr<layer::AttentionMetadata> CudaGraphPersistentParam::update(
     if (attn_metadata->is_prefill()) {
       layer::flashinfer::update_prefill_plan_info(
           *attn_metadata,
-          xllm::kernel::cuda::determine_attention_backend(
-              /*pos_encoding_mode=*/0,
-              /*use_fp16_qk_reduction=*/false,
-              /*use_custom_mask=*/false),
           dtype,
           dtype,
           dtype,
@@ -774,7 +750,6 @@ ModelOutput CudaGraph::replay(const torch::Tensor& tokens,
     piecewise_graph_.replay({
         .plan_info = attn_metadata->plan_info->plan_info,
         .q_cu_seq_lens = attn_metadata->q_cu_seq_lens,
-        .kv_cu_seq_lens = attn_metadata->kv_cu_seq_lens,
         .actual_num_tokens = actual_num_tokens,
     });
   } else {

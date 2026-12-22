@@ -22,6 +22,7 @@ limitations under the License.
 #include <tvm/ffi/function.h>
 
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 #include "core/platform/platform.h"
@@ -53,34 +54,34 @@ inline tvm::ffi::Array<int64_t> plan_flashinfer_prefill(
     const tvm::ffi::Tensor& int_workspace,
     const tvm::ffi::Tensor& page_locked_int_workspace,
     const tvm::ffi::Tensor& qo_indptr,
-    const tvm::ffi::Tensor& kv_indptr,
     const tvm::ffi::Tensor& kv_lengths,
     int64_t num_query_tokens,
     int32_t num_qo_heads,
     int32_t num_kv_heads,
     int32_t page_size,
     bool enable_cuda_graph,
-    int32_t head_dim_qk,
-    int32_t head_dim_vo,
+    int32_t head_dim,
     bool causal,
     int32_t sliding_window,
-    bool paged) {
+    bool paged,
+    const std::optional<tvm::ffi::Tensor>& kv_indptr = std::nullopt) {
+  const auto& kv_offsets = kv_indptr ? *kv_indptr : qo_indptr;
   const auto run_plan = [&](auto... split_options) {
     return copy_flashinfer_plan(
         build_attention_metadata(float_workspace,
                                  int_workspace,
                                  page_locked_int_workspace,
                                  qo_indptr,
-                                 kv_indptr,
+                                 kv_offsets,
                                  kv_lengths,
                                  num_query_tokens,
-                                 kv_indptr.size(/*idx=*/0) - 1,
+                                 kv_offsets.size(/*idx=*/0) - 1,
                                  num_qo_heads,
                                  num_kv_heads,
                                  page_size,
                                  enable_cuda_graph,
-                                 head_dim_qk,
-                                 head_dim_vo,
+                                 head_dim,
+                                 head_dim,
                                  causal,
                                  /*window_left=*/sliding_window - 1,
                                  split_options...));
@@ -102,8 +103,7 @@ inline tvm::ffi::Array<int64_t> build_flashinfer_decode_metadata(
     int32_t num_kv_heads,
     int32_t page_size,
     bool enable_cuda_graph,
-    int32_t head_dim_qk,
-    int32_t head_dim_vo,
+    int32_t head_dim,
     int32_t sliding_window,
     const tvm::ffi::Tensor& empty_q,
     const tvm::ffi::Tensor& empty_kv,
@@ -121,8 +121,8 @@ inline tvm::ffi::Array<int64_t> build_flashinfer_decode_metadata(
                                  enable_cuda_graph,
                                  /*window_left=*/sliding_window - 1,
                                  /*logits_soft_cap=*/0.0,
-                                 head_dim_qk,
-                                 head_dim_vo,
+                                 head_dim,
+                                 head_dim,
                                  empty_q,
                                  empty_kv));
   };
