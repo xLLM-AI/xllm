@@ -86,7 +86,6 @@ std::vector<bool> MultimodalProcessorPipeline::tokenize_batch(
     const bool succeeded =
         tokenizer_->batch_encode(*pending, &tokens, add_special_tokens);
     COUNTER_ADD(tokenization_latency_seconds, timer.elapsed_seconds());
-    CHECK_LE(tokens.size(), pending->size());
     CHECK(succeeded ? tokens.size() == pending->size()
                     : tokens.size() < pending->size());
     for (size_t j = 0; j < tokens.size(); ++j) {

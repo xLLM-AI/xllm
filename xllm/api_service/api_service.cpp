@@ -41,12 +41,12 @@ limitations under the License.
 #include "api_service/models_service_impl.h"
 #include "api_service/openai_http.h"
 #include "api_service/openai_request.h"
+#include "api_service/qwen3_rerank_service_impl.h"
 #include "api_service/request_dispatch.h"
 #include "api_service/request_id.h"
 #include "api_service/rerank_service_impl.h"
 #include "api_service/rpc_request_metrics.h"
 #include "api_service/sample_service_impl.h"
-#include "api_service/service_impl_factory.h"
 #include "api_service/speech_to_text_service_impl.h"
 #include "chat.pb.h"
 #include "common.pb.h"
@@ -55,25 +55,14 @@ limitations under the License.
 #include "core/common/metrics.h"
 #include "core/common/types.h"
 #include "core/distributed_runtime/llm_master.h"
-#include "core/distributed_runtime/master_manager.h"
 #include "core/distributed_runtime/xservice_client.h"
 #include "core/framework/config/distributed_config.h"
-#include "core/util/closure_guard.h"
+#include "core/framework/config/model_config.h"
 #include "embedding.pb.h"
 #include "models.pb.h"
 namespace xllm {
 
 namespace {
-template <typename Call>
-google::protobuf::Arena* GetArenaWithCheck(
-    const google::protobuf::Message* message) {
-  if (xllm::is_stream_call_v<Call>) {
-    return nullptr;
-  } else {
-    return message->GetArena();
-  }
-}
-
 const char* kSampleNotSupportedError = "/v1/sample is only supported for LLM";
 
 bool parse_control_http_request(brpc::Controller* controller,
@@ -87,6 +76,29 @@ bool parse_control_http_request(brpc::Controller* controller,
     return false;
   }
   return true;
+}
+
+template <typename Call>
+std::shared_ptr<Call> process_json_request(RpcRequestGuard& guard,
+                                           google::protobuf::Arena* arena,
+                                           const std::string* body = nullptr) {
+  auto* request =
+      google::protobuf::Arena::CreateMessage<typename Call::ReqType>(arena);
+  std::unique_ptr<typename Call::ReqType> owner(arena ? nullptr : request);
+  if (body) {
+    std::string error;
+    json2pb::Json2PbOptions options;
+    if (!json2pb::JsonToProtoMessage(*body, request, options, &error) ||
+        !error.empty()) {
+      api_service::write_openai_error(
+          guard.controller(), StatusCode::INVALID_ARGUMENT, error);
+      return nullptr;
+    }
+  } else if (!parse_control_http_request(guard.controller(), request)) {
+    return nullptr;
+  }
+  owner.release();
+  return make_http_call<Call>(guard, request);
 }
 
 void write_control_http_status(brpc::Controller* controller,
@@ -112,72 +124,83 @@ void write_control_http_status(brpc::Controller* controller,
 
 APIService::~APIService() = default;
 
-APIService::APIService(Master* master,
-                       const std::vector<std::string>& model_names,
-                       const std::vector<std::string>& model_repository_names,
-                       const std::vector<std::string>& model_versions)
-    : master_manager_(std::make_shared<MasterManager>()),
+APIService::APIService(std::unique_ptr<Master> master)
+    : master_manager_(std::move(master)),
       control_service_impl_(
-          std::make_unique<ControlServiceImpl>(master_manager_)) {
-  CHECK(master != nullptr);
-  CHECK(!model_names.empty());
-  default_model_ = model_names.front();
-  for (const auto& model_name : model_names) {
-    CHECK(master_manager_->register_external_master(model_name, master));
-  }
+          std::make_unique<ControlServiceImpl>(master_manager_)),
+      default_model_(master_manager_.primary_master().options().model_id()) {
+  models_service_impl_ = std::make_unique<ModelsServiceImpl>(master_manager_);
   if (::xllm::DistributedConfig::get_instance().node_rank() != 0) {
     return;
   }
+  const auto& primary = master_manager_.primary_master();
   system_fingerprint_ = api_service::openai_system_fingerprint(
-      master->options(), master->model_args());
-  ServiceImplFactory::create(
-      this, master, model_names, model_repository_names, model_versions);
+      primary.options(), primary.model_args());
+  init_llm_services();
+}
+
+void APIService::init_llm_services() {
+  auto* master = dynamic_cast<LLMMaster*>(&master_manager_.primary_master());
+  if (!master) {
+    return;
+  }
+  const bool multimodal = master->supports_multimodal();
+  completion_service_impl_ =
+      std::make_unique<CompletionServiceImpl>(master_manager_);
+  sample_service_impl_ = std::make_unique<SampleServiceImpl>(master_manager_);
+  chat_service_impl_ = std::make_unique<ChatServiceImpl>();
+  if (multimodal) {
+    mm_embedding_service_impl_ =
+        std::make_unique<MMEmbeddingServiceImpl>(master);
+    audio_transcription_service_impl_ =
+        std::make_unique<SpeechToTextServiceImpl>(master,
+                                                  SpeechToTextTask::TRANSCRIBE);
+    audio_translation_service_impl_ = std::make_unique<SpeechToTextServiceImpl>(
+        master, SpeechToTextTask::TRANSLATE);
+    if (!master->options().uses_python_model()) {
+      return;
+    }
+  }
+
+  if (!multimodal || master->options().task_type() == "embed") {
+    embedding_service_impl_ =
+        std::make_unique<EmbeddingServiceImpl>(master_manager_);
+  }
+  if (ModelConfig::get_instance().enable_qwen3_reranker()) {
+    rerank_service_impl_ =
+        std::make_unique<Qwen3RerankServiceImpl>(master_manager_);
+  } else {
+    rerank_service_impl_ = std::make_unique<RerankServiceImpl>(master_manager_);
+  }
 }
 
 void APIService::Completions(::google::protobuf::RpcController* controller,
                              const proto::CompletionRequest* request,
                              proto::CompletionResponse* response,
                              ::google::protobuf::Closure* done) {
-  xllm::ClosureGuard done_guard(
-      done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
-      [controller](void* /*unused*/) {
-        request_out_metric(static_cast<void*>(controller));
-      });
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null.";
+  RpcRequestGuard done_guard(controller, done);
+  if (!completion_service_impl_) {
+    done_guard.controller()->SetFailed(
+        "The model does not support completions.");
     return;
   }
-  auto ctrl = reinterpret_cast<brpc::Controller*>(controller);
-
-  if (completion_service_impl_) {
-    completion_service_impl_->process_async_rpc_impl(request);
-  }
+  completion_service_impl_->process_request_from_service(*request);
 }
 
 void APIService::CompletionsHttp(::google::protobuf::RpcController* controller,
                                  const proto::HttpRequest* request,
                                  proto::HttpResponse* response,
                                  ::google::protobuf::Closure* done) {
-  xllm::ClosureGuard done_guard(
-      done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
-      [controller](void* /*unused*/) {
-        request_out_metric(static_cast<void*>(controller));
-      });
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
+  RpcRequestGuard done_guard(controller, done);
+  auto* ctrl = done_guard.controller();
+  api_service::ensure_http_x_request_id(ctrl);
+
+  if (!completion_service_impl_) {
+    api_service::write_openai_error(ctrl,
+                                    StatusCode::INVALID_ARGUMENT,
+                                    "The model does not support completions.");
     return;
   }
-
-  auto arena = GetArenaWithCheck<CompletionCall>(response);
-  auto req_pb =
-      google::protobuf::Arena::CreateMessage<proto::CompletionRequest>(arena);
-  auto resp_pb =
-      google::protobuf::Arena::CreateMessage<proto::CompletionResponse>(arena);
-
-  auto ctrl = reinterpret_cast<brpc::Controller*>(controller);
-  api_service::ensure_http_x_request_id(ctrl);
 
   std::string error_param;
   bool schema_error = false;
@@ -199,32 +222,10 @@ void APIService::CompletionsHttp(::google::protobuf::RpcController* controller,
     return;
   }
 
-  std::string error;
-  json2pb::Json2PbOptions options;
-  auto st =
-      json2pb::JsonToProtoMessage(processed_json, req_pb, options, &error);
-  if (!st || !error.empty()) {
-    api_service::write_openai_error(ctrl, StatusCode::INVALID_ARGUMENT, error);
-    LOG(ERROR) << "parse json to proto failed: " << error;
-    return;
-  }
-
-  if (!completion_service_impl_) {
-    api_service::write_openai_error(ctrl,
-                                    StatusCode::INVALID_ARGUMENT,
-                                    "The model does not support completions.");
-    return;
-  }
-
-  auto call = std::make_shared<CompletionCall>(ctrl,
-                                               done_guard.release(),
-                                               req_pb,
-                                               resp_pb,
-                                               arena != nullptr,
-                                               /*is_http_request=*/true);
-  call->set_system_fingerprint(system_fingerprint_);
-  if (completion_service_impl_) {
-    completion_service_impl_->process_async(call);
+  if (auto call = process_json_request<CompletionCall>(
+          done_guard, nullptr, &processed_json)) {
+    call->set_system_fingerprint(system_fingerprint_);
+    completion_service_impl_->process_async(std::move(call));
   }
 }
 
@@ -232,18 +233,8 @@ void APIService::Sample(::google::protobuf::RpcController* controller,
                         const proto::SampleRequest* request,
                         proto::SampleResponse* response,
                         ::google::protobuf::Closure* done) {
-  xllm::ClosureGuard done_guard(
-      done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
-      [controller](void* /*unused*/) {
-        request_out_metric(static_cast<void*>(controller));
-      });
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null.";
-    return;
-  }
-
-  auto ctrl = reinterpret_cast<brpc::Controller*>(controller);
+  RpcRequestGuard done_guard(controller, done);
+  auto* ctrl = done_guard.controller();
   if (!sample_service_impl_) {
     ctrl->SetFailed(kSampleNotSupportedError);
     return;
@@ -260,60 +251,29 @@ void APIService::SampleHttp(::google::protobuf::RpcController* controller,
                             const proto::HttpRequest* request,
                             proto::HttpResponse* response,
                             ::google::protobuf::Closure* done) {
-  xllm::ClosureGuard done_guard(
-      done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
-      [controller](void* /*unused*/) {
-        request_out_metric(static_cast<void*>(controller));
-      });
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
-
-  auto ctrl = reinterpret_cast<brpc::Controller*>(controller);
+  RpcRequestGuard done_guard(controller, done);
+  auto* ctrl = done_guard.controller();
   api_service::ensure_http_x_request_id(ctrl);
   if (!sample_service_impl_) {
     ctrl->SetFailed(kSampleNotSupportedError);
     return;
   }
 
-  auto arena = GetArenaWithCheck<SampleCall>(response);
-  auto req_pb =
-      google::protobuf::Arena::CreateMessage<proto::SampleRequest>(arena);
-  auto resp_pb =
-      google::protobuf::Arena::CreateMessage<proto::SampleResponse>(arena);
-
-  std::string error;
-  json2pb::Json2PbOptions options;
-  butil::IOBuf& buf = ctrl->request_attachment();
-  butil::IOBufAsZeroCopyInputStream iobuf_stream(buf);
-  auto st = json2pb::JsonToProtoMessage(&iobuf_stream, req_pb, options, &error);
-  if (!st) {
-    ctrl->SetFailed(error);
-    LOG(ERROR) << "parse json to proto failed: " << error;
-    return;
+  if (auto call =
+          process_json_request<SampleCall>(done_guard, response->GetArena())) {
+    sample_service_impl_->process_async(std::move(call));
   }
-
-  std::shared_ptr<Call> call =
-      std::make_shared<SampleCall>(ctrl,
-                                   done_guard.release(),
-                                   req_pb,
-                                   resp_pb,
-                                   arena != nullptr,
-                                   /*is_http_request=*/true);
-  sample_service_impl_->process_async(call);
 }
 
 namespace {
 
 template <typename ChatCall>
 void chat_completions_http_impl(ChatServiceImpl& service,
-                                xllm::ClosureGuard& guard,
-                                brpc::Controller* ctrl,
+                                RpcRequestGuard& guard,
                                 std::string normalized,
-                                std::shared_ptr<LLMMaster> master,
+                                LLMMaster* master,
                                 const std::string& system_fingerprint) {
+  auto* ctrl = guard.controller();
   using Parser = std::conditional_t<std::is_same_v<ChatCall, MMChatCall>,
                                     MultimodalChatJsonParser,
                                     TextChatJsonParser>;
@@ -336,15 +296,7 @@ void chat_completions_http_impl(ChatServiceImpl& service,
     return;
   }
 
-  auto response_owner = std::make_unique<typename ChatCall::ResType>();
-  auto call = std::make_shared<ChatCall>(ctrl,
-                                         guard.release(),
-                                         request_owner.get(),
-                                         response_owner.get(),
-                                         /*use_arena=*/false,
-                                         /*is_http_request=*/true);
-  request_owner.release();
-  response_owner.release();
+  auto call = make_http_call<ChatCall>(guard, request_owner.release());
   if (req_pb->has_routing() || req_pb->has_source_xservice_addr() ||
       req_pb->has_service_request_id()) {
     if constexpr (std::is_same_v<ChatCall, MMChatCall>) {
@@ -368,13 +320,12 @@ void chat_completions_http_impl(ChatServiceImpl& service,
   if constexpr (!std::is_same_v<ChatCall, MMChatCall>) {
     if (req_pb->tools_size() > 0 &&
         master->model_args()->model_type() == "glm_loop") {
-      service.process_http(std::move(call),
-                           std::move(master),
-                           ctrl->request_attachment().to_string());
+      service.process_http(
+          std::move(call), master, ctrl->request_attachment().to_string());
       return;
     }
   }
-  service.process_http(std::move(call), std::move(master));
+  service.process_http(std::move(call), master);
 }
 
 }  // namespace
@@ -383,27 +334,20 @@ void APIService::ChatCompletions(::google::protobuf::RpcController* controller,
                                  const proto::ChatRequest* request,
                                  proto::ChatResponse* response,
                                  ::google::protobuf::Closure* done) {
-  // TODO with xllm-service
-  xllm::ClosureGuard done_guard(
-      done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
-      [controller](void* /*unused*/) {
-        request_out_metric(static_cast<void*>(controller));
-      });
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
-
-  auto ctrl = reinterpret_cast<brpc::Controller*>(controller);
-  // Maybe need double check later
+  RpcRequestGuard done_guard(controller, done);
+  auto* ctrl = done_guard.controller();
 
   if (!XServiceClient::get_instance()->is_registered_service(
           request->source_xservice_addr())) {
     ctrl->SetFailed("A service chat request requires a registered gateway.");
     return;
   }
-  chat_service_impl_->process_async_rpc_impl(request);
+  if (!chat_service_impl_) {
+    ctrl->SetFailed("The model does not support chat completions.");
+    return;
+  }
+  chat_service_impl_->process_request_from_service(
+      *request, master_manager_.find_llm_master(request->model()));
 }
 
 void APIService::ChatCompletionsHttp(
@@ -411,18 +355,8 @@ void APIService::ChatCompletionsHttp(
     const proto::HttpRequest* request,
     proto::HttpResponse* response,
     ::google::protobuf::Closure* done) {
-  xllm::ClosureGuard done_guard(
-      done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
-      [controller](void* /*unused*/) {
-        request_out_metric(static_cast<void*>(controller));
-      });
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
-
-  auto ctrl = reinterpret_cast<brpc::Controller*>(controller);
+  RpcRequestGuard done_guard(controller, done);
+  auto* ctrl = done_guard.controller();
   api_service::ensure_http_x_request_id(ctrl);
 
   if (!chat_service_impl_) {
@@ -460,7 +394,7 @@ void APIService::ChatCompletionsHttp(
     return;
   }
 
-  auto master = master_manager_->find_llm_master(model);
+  auto* master = master_manager_.find_llm_master(model);
   if (!master) {
     api_service::write_openai_error(ctrl,
                                     StatusCode::NOT_FOUND,
@@ -471,9 +405,8 @@ void APIService::ChatCompletionsHttp(
   if (master->supports_multimodal()) {
     chat_completions_http_impl<MMChatCall>(*chat_service_impl_,
                                            done_guard,
-                                           ctrl,
                                            std::move(normalized),
-                                           std::move(master),
+                                           master,
                                            system_fingerprint_);
     return;
   }
@@ -486,9 +419,8 @@ void APIService::ChatCompletionsHttp(
   }
   chat_completions_http_impl<ChatCall>(*chat_service_impl_,
                                        done_guard,
-                                       ctrl,
                                        std::move(normalized),
-                                       std::move(master),
+                                       master,
                                        system_fingerprint_);
 }
 
@@ -496,88 +428,47 @@ void APIService::Embeddings(::google::protobuf::RpcController* controller,
                             const proto::EmbeddingRequest* request,
                             proto::EmbeddingResponse* response,
                             ::google::protobuf::Closure* done) {
-  xllm::ClosureGuard done_guard(
-      done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
-      [controller](void* /*unused*/) {
-        request_out_metric(static_cast<void*>(controller));
-      });
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
-
-  auto ctrl = reinterpret_cast<brpc::Controller*>(controller);
-  if (!embedding_service_impl_) {
-    const char* msg =
-        "Embeddings brpc API only supports the text embedding service. "
-        "Use /v1/embeddings http endpoint for multimodal embeddings.";
-    ctrl->SetFailed(msg);
-    LOG(ERROR) << msg;
-    return;
-  }
-
-  auto arena = GetArenaWithCheck<EmbeddingCall>(response);
-  // The brpc-typed request is passed as const, but downstream code only reads
-  // from it (after defaulting the encoding format below).
-  auto req_pb = const_cast<proto::EmbeddingRequest*>(request);
-  if (req_pb->encoding_format().empty()) {
-    req_pb->set_encoding_format("float");
-  }
-
-  std::shared_ptr<Call> call = std::make_shared<EmbeddingCall>(
-      ctrl, done_guard.release(), req_pb, response, arena != nullptr);
-  embedding_service_impl_->process_async(call);
+  process_typed_brpc_request<EmbeddingCall>(
+      embedding_service_impl_, controller, request, response, done);
 }
 
-namespace {
-template <typename EmbeddingCall, typename Service>
-void handle_embedding_request(std::unique_ptr<Service>& embedding_service_impl_,
-                              ::google::protobuf::RpcController* controller,
-                              const proto::HttpRequest* request,
-                              proto::HttpResponse* response,
-                              ::google::protobuf::Closure* done,
-                              const std::string& default_model) {
-  xllm::ClosureGuard done_guard(
-      done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
-      [controller](void* /*unused*/) {
-        request_out_metric(static_cast<void*>(controller));
-      });
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
+void APIService::EmbeddingsHttp(::google::protobuf::RpcController* controller,
+                                const proto::HttpRequest* request,
+                                proto::HttpResponse* response,
+                                ::google::protobuf::Closure* done) {
+  RpcRequestGuard done_guard(controller, done);
+  auto* ctrl = done_guard.controller();
+  api_service::ensure_http_x_request_id(ctrl);
+  if (!embedding_service_impl_ && !mm_embedding_service_impl_) {
+    api_service::write_openai_error(ctrl,
+                                    StatusCode::INVALID_ARGUMENT,
+                                    "The model does not support embeddings.");
     return;
   }
-  auto arena = GetArenaWithCheck<EmbeddingCall>(response);
-  auto req_pb =
-      google::protobuf::Arena::CreateMessage<typename EmbeddingCall::ReqType>(
-          arena);
-  auto resp_pb =
-      google::protobuf::Arena::CreateMessage<typename EmbeddingCall::ResType>(
-          arena);
 
-  auto ctrl = reinterpret_cast<brpc::Controller*>(controller);
-  api_service::ensure_http_x_request_id(ctrl);
-  std::string error;
-  json2pb::Json2PbOptions options;
-  constexpr api_service::OpenAIEndpoint endpoint =
-      std::is_same_v<typename EmbeddingCall::ReqType, proto::EmbeddingRequest>
-          ? api_service::OpenAIEndpoint::EMBEDDING
-          : api_service::OpenAIEndpoint::MM_EMBEDDING;
   auto [body_status, attachment] = api_service::openai_request_body(
-      *ctrl,
-      /*binary_input=*/endpoint == api_service::OpenAIEndpoint::MM_EMBEDDING);
+      *ctrl, /*binary_input=*/mm_embedding_service_impl_ != nullptr);
   if (!body_status.ok()) {
     api_service::write_openai_error(
         ctrl, body_status.code(), body_status.message());
     return;
   }
+  bool multimodal = !embedding_service_impl_;
+  if (embedding_service_impl_ && mm_embedding_service_impl_) {
+    const auto json = nlohmann::json::parse(attachment, nullptr, false);
+    multimodal = json.contains("messages") && !json.contains("input");
+  }
+  if (!multimodal && attachment.size() != ctrl->request_attachment().size()) {
+    attachment = ctrl->request_attachment().to_string();
+  }
+  const auto endpoint = multimodal ? api_service::OpenAIEndpoint::MM_EMBEDDING
+                                   : api_service::OpenAIEndpoint::EMBEDDING;
   std::string error_param;
   bool schema_error = false;
   auto [status, body] =
       api_service::normalize_openai_request(std::move(attachment),
                                             endpoint,
-                                            default_model,
+                                            default_model_,
                                             &error_param,
                                             &schema_error);
   if (!status.ok()) {
@@ -585,67 +476,15 @@ void handle_embedding_request(std::unique_ptr<Service>& embedding_service_impl_,
         ctrl, status.code(), status.message(), error_param, schema_error);
     return;
   }
-  const bool st = json2pb::JsonToProtoMessage(body, req_pb, options, &error);
-  if (!st || !error.empty()) {
-    api_service::write_openai_error(ctrl, StatusCode::INVALID_ARGUMENT, error);
-    LOG(ERROR) << "parse json to proto failed: " << error;
-    return;
-  }
-
-  // default set to "float"
-  if (req_pb->encoding_format().empty()) {
-    req_pb->set_encoding_format("float");
-  }
-
-  std::shared_ptr<Call> call =
-      std::make_shared<EmbeddingCall>(ctrl,
-                                      done_guard.release(),
-                                      req_pb,
-                                      resp_pb,
-                                      arena != nullptr,
-                                      /*is_http_request=*/true);
-  embedding_service_impl_->process_async(call);
-}
-}  // namespace
-
-void APIService::EmbeddingsHttp(::google::protobuf::RpcController* controller,
-                                const proto::HttpRequest* request,
-                                proto::HttpResponse* response,
-                                ::google::protobuf::Closure* done) {
-  bool multimodal_request = false;
-  if (embedding_service_impl_ && mm_embedding_service_impl_ &&
-      controller != nullptr) {
-    const auto* ctrl = static_cast<brpc::Controller*>(controller);
-    const auto [status, body] = api_service::openai_request_body(*ctrl);
-    if (status.ok()) {
-      const auto json = nlohmann::json::parse(
-          body, /*cb=*/nullptr, /*allow_exceptions=*/false);
-      multimodal_request = json.is_object() && json.contains("messages") &&
-                           !json.contains("input");
+  auto* arena = response->GetArena();
+  if (multimodal) {
+    if (auto call =
+            process_json_request<MMEmbeddingCall>(done_guard, arena, &body)) {
+      mm_embedding_service_impl_->process_async(std::move(call));
     }
-  }
-  if (embedding_service_impl_ && !multimodal_request) {
-    handle_embedding_request<EmbeddingCall, EmbeddingServiceImpl>(
-        embedding_service_impl_,
-        controller,
-        request,
-        response,
-        done,
-        default_model_);
-  } else if (mm_embedding_service_impl_) {
-    handle_embedding_request<MMEmbeddingCall, MMEmbeddingServiceImpl>(
-        mm_embedding_service_impl_,
-        controller,
-        request,
-        response,
-        done,
-        default_model_);
-  } else {
-    brpc::ClosureGuard guard(done);
-    auto* ctrl = static_cast<brpc::Controller*>(controller);
-    api_service::write_openai_error(ctrl,
-                                    StatusCode::INVALID_ARGUMENT,
-                                    "The model does not support embeddings.");
+  } else if (auto call = process_json_request<EmbeddingCall>(
+                 done_guard, arena, &body)) {
+    embedding_service_impl_->process_async(std::move(call));
   }
 }
 
@@ -654,13 +493,8 @@ void APIService::AudioTranscription(
     const proto::SpeechToTextRequest* request,
     proto::SpeechToTextResponse* response,
     ::google::protobuf::Closure* done) {
-  process_typed_brpc_request<SpeechToTextCall, SpeechToTextServiceImpl>(
-      audio_transcription_service_impl_,
-      controller,
-      request,
-      response,
-      done,
-      "AudioTranscription");
+  process_typed_brpc_request<SpeechToTextCall>(
+      audio_transcription_service_impl_, controller, request, response, done);
 }
 
 void APIService::AudioTranscriptionHttp(
@@ -679,13 +513,8 @@ void APIService::AudioTranslation(::google::protobuf::RpcController* controller,
                                   const proto::SpeechToTextRequest* request,
                                   proto::SpeechToTextResponse* response,
                                   ::google::protobuf::Closure* done) {
-  process_typed_brpc_request<SpeechToTextCall, SpeechToTextServiceImpl>(
-      audio_translation_service_impl_,
-      controller,
-      request,
-      response,
-      done,
-      "AudioTranslation");
+  process_typed_brpc_request<SpeechToTextCall>(
+      audio_translation_service_impl_, controller, request, response, done);
 }
 
 void APIService::AudioTranslationHttp(
@@ -704,98 +533,48 @@ void APIService::Rerank(::google::protobuf::RpcController* controller,
                         const proto::RerankRequest* request,
                         proto::RerankResponse* response,
                         ::google::protobuf::Closure* done) {
-  process_typed_brpc_request<RerankCall, RerankServiceImpl>(
-      rerank_service_impl_, controller, request, response, done, "Rerank");
+  process_typed_brpc_request<RerankCall>(
+      rerank_service_impl_, controller, request, response, done);
 }
 
 void APIService::RerankHttp(::google::protobuf::RpcController* controller,
                             const proto::HttpRequest* request,
                             proto::HttpResponse* response,
                             ::google::protobuf::Closure* done) {
-  xllm::ClosureGuard done_guard(
-      done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
-      [controller](void* /*unused*/) {
-        request_out_metric(static_cast<void*>(controller));
-      });
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
-
-  auto arena = GetArenaWithCheck<RerankCall>(response);
-  auto req_pb =
-      google::protobuf::Arena::CreateMessage<proto::RerankRequest>(arena);
-  auto resp_pb =
-      google::protobuf::Arena::CreateMessage<proto::RerankResponse>(arena);
-
-  auto ctrl = reinterpret_cast<brpc::Controller*>(controller);
+  RpcRequestGuard done_guard(controller, done);
+  auto* ctrl = done_guard.controller();
   api_service::ensure_http_x_request_id(ctrl);
-  std::string error;
-  json2pb::Json2PbOptions options;
-  butil::IOBuf& buf = ctrl->request_attachment();
-  butil::IOBufAsZeroCopyInputStream iobuf_stream(buf);
-  auto st = json2pb::JsonToProtoMessage(&iobuf_stream, req_pb, options, &error);
-  if (!st) {
-    ctrl->SetFailed(error);
-    LOG(ERROR) << "parse json to proto failed: " << error;
+  if (!rerank_service_impl_) {
+    ctrl->SetFailed("Rerank service is not available on this server");
     return;
   }
-
-  std::shared_ptr<Call> call =
-      std::make_shared<RerankCall>(ctrl,
-                                   done_guard.release(),
-                                   req_pb,
-                                   resp_pb,
-                                   arena != nullptr,
-                                   /*is_http_request=*/true);
-  rerank_service_impl_->process_async(call);
+  if (auto call =
+          process_json_request<RerankCall>(done_guard, response->GetArena())) {
+    rerank_service_impl_->process_async(std::move(call));
+  }
 }
 
 void APIService::Models(::google::protobuf::RpcController* controller,
                         const proto::ModelListRequest* request,
                         proto::ModelListResponse* response,
                         ::google::protobuf::Closure* done) {
-  // TODO with xllm-service
-  brpc::ClosureGuard done_guard(done);
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
-
-  bool st_models = models_service_impl_->list_models(nullptr, response);
-  auto ctrl = reinterpret_cast<brpc::Controller*>(controller);
-
-  if (!st_models) {
-    ctrl->SetFailed("list models failed.");
-    LOG(ERROR) << "list models failed.";
-    return;
-  }
+  RpcRequestGuard done_guard(controller, done);
+  models_service_impl_->list_models(response);
 }
 
 void APIService::ModelsHttp(::google::protobuf::RpcController* controller,
                             const proto::HttpRequest* request,
                             proto::HttpResponse* response,
                             ::google::protobuf::Closure* done) {
-  brpc::ClosureGuard done_guard(done);
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
-
-  auto* ctrl = static_cast<brpc::Controller*>(controller);
+  RpcRequestGuard done_guard(controller, done);
+  auto* ctrl = done_guard.controller();
   ctrl->http_response().set_content_type("application/json");
   api_service::ensure_http_x_request_id(ctrl);
   auto arena = response->GetArena();
   auto resp_pb =
       google::protobuf::Arena::CreateMessage<proto::ModelListResponse>(arena);
-
-  bool st_models = models_service_impl_->list_models(nullptr, resp_pb);
-  if (!st_models) {
-    LOG(ERROR) << "list models failed.";
-    return;
-  }
-
+  std::unique_ptr<proto::ModelListResponse> owner(arena ? nullptr : resp_pb);
+  models_service_impl_->list_models(resp_pb);
   ctrl->response_attachment().append(
       api_service::openai_models_json(*resp_pb).dump());
 }
@@ -805,17 +584,9 @@ void APIService::ModelVersionsHttp(
     const proto::HttpRequest* request,
     proto::HttpResponse* response,
     ::google::protobuf::Closure* done) {
-  brpc::ClosureGuard done_guard(done);
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
-
-  auto ctrl = reinterpret_cast<brpc::Controller*>(controller);
-  ctrl->response_attachment().append(
+  RpcRequestGuard done_guard(controller, done);
+  done_guard.controller()->response_attachment().append(
       models_service_impl_->list_model_versions());
-
-  return;
 }
 
 namespace {
@@ -833,11 +604,11 @@ void anthropic_http_error(brpc::Controller* ctrl,
           .dump());
 }
 
-void handle_anthropic_messages(std::unique_ptr<AnthropicServiceImpl>& service,
-                               xllm::ClosureGuard& guard,
-                               brpc::Controller* ctrl,
-                               proto::HttpResponse* response,
+void handle_anthropic_messages(const MasterManager& master_manager,
+                               RpcRequestGuard guard,
                                bool count_tokens) {
+  auto* ctrl = guard.controller();
+  api_service::ensure_http_x_request_id(ctrl);
   if (ctrl->http_request().method() != brpc::HTTP_METHOD_POST) {
     ctrl->http_response().set_status_code(405);
     ctrl->http_response().set_content_type("application/json");
@@ -860,7 +631,8 @@ void handle_anthropic_messages(std::unique_ptr<AnthropicServiceImpl>& service,
         /*schema_error=*/true);
     return;
   }
-  if (!service) {
+  if (DistributedConfig::get_instance().node_rank() != 0 ||
+      !dynamic_cast<LLMMaster*>(&master_manager.primary_master())) {
     anthropic_http_error(
         ctrl,
         501,
@@ -900,7 +672,8 @@ void handle_anthropic_messages(std::unique_ptr<AnthropicServiceImpl>& service,
                                     /*schema_error=*/true);
     return;
   }
-  if (!service->supports_model(parsed_request.model())) {
+  auto* master = master_manager.find_llm_master(parsed_request.model());
+  if (!master) {
     anthropic_http_error(
         ctrl,
         404,
@@ -908,8 +681,11 @@ void handle_anthropic_messages(std::unique_ptr<AnthropicServiceImpl>& service,
         "The model `" + parsed_request.model() + "` does not exist.");
     return;
   }
-  const Status backend =
-      service->validate_backend(parsed_request, count_tokens);
+  const Status backend = api_service::validate_anthropic_backend(
+      parsed_request,
+      count_tokens,
+      master->supports_image_input(),
+      master->options().limit_image_per_prompt());
   if (!backend.ok()) {
     const bool internal = backend.code() == StatusCode::UNKNOWN;
     anthropic_http_error(ctrl,
@@ -918,24 +694,13 @@ void handle_anthropic_messages(std::unique_ptr<AnthropicServiceImpl>& service,
                          backend.message());
     return;
   }
-  auto* arena = GetArenaWithCheck<AnthropicCall>(response);
-  auto* req_pb =
-      google::protobuf::Arena::CreateMessage<proto::AnthropicMessagesRequest>(
-          arena);
-  req_pb->Swap(&parsed_request);
-  auto* resp_pb =
-      google::protobuf::Arena::CreateMessage<proto::AnthropicMessagesResponse>(
-          arena);
-  auto call = std::make_shared<AnthropicCall>(ctrl,
-                                              guard.release(),
-                                              req_pb,
-                                              resp_pb,
-                                              /*use_arena=*/arena != nullptr,
-                                              /*is_http_request=*/true);
+  auto request = std::make_unique<proto::AnthropicMessagesRequest>(
+      std::move(parsed_request));
+  auto call = make_http_call<AnthropicCall>(guard, request.release());
   if (count_tokens) {
-    service->count_tokens(std::move(call));
+    AnthropicServiceImpl::count_tokens(std::move(call), master);
   } else {
-    service->process_async(std::move(call));
+    AnthropicServiceImpl::process_async(std::move(call), master);
   }
 }
 
@@ -946,25 +711,8 @@ void APIService::AnthropicMessagesHttp(
     const proto::HttpRequest* request,
     proto::HttpResponse* response,
     ::google::protobuf::Closure* done) {
-  xllm::ClosureGuard done_guard(
-      done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
-      [controller](void* /*unused*/) {
-        request_out_metric(static_cast<void*>(controller));
-      });
-
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
-
-  auto ctrl = reinterpret_cast<brpc::Controller*>(controller);
-  api_service::ensure_http_x_request_id(ctrl);
-
-  handle_anthropic_messages(anthropic_service_impl_,
-                            done_guard,
-                            ctrl,
-                            response,
+  handle_anthropic_messages(master_manager_,
+                            {controller, done},
                             /*count_tokens=*/false);
 }
 
@@ -973,21 +721,8 @@ void APIService::AnthropicCountTokensHttp(
     const proto::HttpRequest* request,
     proto::HttpResponse* response,
     ::google::protobuf::Closure* done) {
-  xllm::ClosureGuard done_guard(
-      done,
-      [](void* /*unused*/) { request_in_metric(nullptr); },
-      [controller](void* /*unused*/) {
-        request_out_metric(static_cast<void*>(controller));
-      });
-  if (!request || !response || !controller) {
-    return;
-  }
-  auto* ctrl = static_cast<brpc::Controller*>(controller);
-  api_service::ensure_http_x_request_id(ctrl);
-  handle_anthropic_messages(anthropic_service_impl_,
-                            done_guard,
-                            ctrl,
-                            response,
+  handle_anthropic_messages(master_manager_,
+                            {controller, done},
                             /*count_tokens=*/true);
 }
 
@@ -996,10 +731,6 @@ void APIService::ForkMaster(::google::protobuf::RpcController* controller,
                             proto::Status* response,
                             ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
   const Status status = control_service_impl_->fork_master(*request);
   response->set_ok(status.ok());
   if (!status.ok()) {
@@ -1012,10 +743,6 @@ void APIService::ForkMasterHttp(::google::protobuf::RpcController* controller,
                                 proto::HttpResponse* response,
                                 ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
   auto* ctrl = static_cast<brpc::Controller*>(controller);
   proto::MasterInfos parsed_request;
   if (!parse_control_http_request(ctrl, &parsed_request)) {
@@ -1032,10 +759,6 @@ void APIService::Sleep(::google::protobuf::RpcController* controller,
                        proto::Status* response,
                        ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
   const Status status = control_service_impl_->sleep(*request);
   response->set_ok(status.ok());
   if (!status.ok()) {
@@ -1048,10 +771,6 @@ void APIService::SleepHttp(::google::protobuf::RpcController* controller,
                            proto::HttpResponse* response,
                            ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
   auto* ctrl = static_cast<brpc::Controller*>(controller);
   proto::MasterInfos parsed_request;
   if (!parse_control_http_request(ctrl, &parsed_request)) {
@@ -1068,10 +787,6 @@ void APIService::Wakeup(::google::protobuf::RpcController* controller,
                         proto::Status* response,
                         ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
   const Status status = control_service_impl_->wakeup(*request);
   response->set_ok(status.ok());
   if (!status.ok()) {
@@ -1084,10 +799,6 @@ void APIService::WakeupHttp(::google::protobuf::RpcController* controller,
                             proto::HttpResponse* response,
                             ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
   auto* ctrl = static_cast<brpc::Controller*>(controller);
   proto::MasterInfos parsed_request;
   if (!parse_control_http_request(ctrl, &parsed_request)) {
@@ -1104,12 +815,8 @@ void APIService::StartProfileHttp(::google::protobuf::RpcController* controller,
                                   proto::HttpResponse* response,
                                   ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
   auto* ctrl = static_cast<brpc::Controller*>(controller);
-  const Status status = control_service_impl_->start_profile();
+  const Status status = master_manager_.start_profile();
   if (!status.ok()) {
     ctrl->SetFailed(status.message());
   }
@@ -1120,12 +827,8 @@ void APIService::StopProfileHttp(::google::protobuf::RpcController* controller,
                                  proto::HttpResponse* response,
                                  ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
   auto* ctrl = static_cast<brpc::Controller*>(controller);
-  const Status status = control_service_impl_->stop_profile();
+  const Status status = master_manager_.stop_profile();
   if (!status.ok()) {
     ctrl->SetFailed(status.message());
   }
@@ -1136,10 +839,6 @@ void APIService::LinkP2P(::google::protobuf::RpcController* controller,
                          proto::Status* response,
                          ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
   const Status status = control_service_impl_->link_p2p(*request);
   response->set_ok(status.ok());
 }
@@ -1149,10 +848,6 @@ void APIService::LinkP2PHttp(::google::protobuf::RpcController* controller,
                              proto::HttpResponse* response,
                              ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
   auto* ctrl = static_cast<brpc::Controller*>(controller);
   proto::P2PLinkRequest parsed_request;
   if (!parse_control_http_request(ctrl, &parsed_request)) {
@@ -1167,10 +862,6 @@ void APIService::UnlinkP2P(::google::protobuf::RpcController* controller,
                            proto::Status* response,
                            ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
   const Status status = control_service_impl_->unlink_p2p(*request);
   response->set_ok(status.ok());
 }
@@ -1180,10 +871,6 @@ void APIService::UnlinkP2PHttp(::google::protobuf::RpcController* controller,
                                proto::HttpResponse* response,
                                ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
   auto* ctrl = static_cast<brpc::Controller*>(controller);
   proto::P2PLinkRequest parsed_request;
   if (!parse_control_http_request(ctrl, &parsed_request)) {

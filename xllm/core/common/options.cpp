@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <cmath>
 #include <limits>
 
 #include "core/common/prefill_policy.h"
@@ -92,7 +93,17 @@ bool Options::uses_python_model() const {
   return ModelConfig::is_python_model_impl(model_impl());
 }
 
+bool Options::requires_draft_model() const {
+  return num_speculative_tokens() > 0 &&
+         !SpeculativeConfig::is_suffix_algorithm(speculative_algorithm());
+}
+
 void Options::validate() const {
+  CHECK(node_rank() == 0 ||
+        (master_node_addr() && !master_node_addr()->empty()))
+      << "Multi-node serving requires --master_node_addr.";
+  CHECK(!enable_multi_stream_parallel() || nnodes() <= 1)
+      << "Multi-stream parallel is not supported.";
   CHECK(!enable_graph() || !enable_torch_compile())
       << "enable_graph and enable_torch_compile cannot be enabled together";
   CHECK(indexer_cache_dtype() == "auto" || indexer_cache_dtype() == "int8")
@@ -108,15 +119,68 @@ void Options::validate() const {
   CHECK_LE(static_cast<int64_t>(block_size()) * kv_split_size_effective(),
            std::numeric_limits<int32_t>::max())
       << "logical KV block size must fit in int32_t";
+  const auto& algorithm = speculative_algorithm();
+  SpeculativeConfig::validate_model_impl(
+      num_speculative_tokens(), algorithm, model_impl());
+  const auto& cache = KVCacheConfig::get_instance();
   CHECK(cp_size() == 1 || num_speculative_tokens() == 0 ||
-        !SpeculativeConfig::is_eagle3_algorithm(speculative_algorithm()))
+        !SpeculativeConfig::is_eagle3_algorithm(algorithm))
       << "EAGLE-3 speculative decoding does not support context parallelism.";
-  if (uses_python_model()) {
+  CHECK(std::isfinite(host_blocks_factor()) && host_blocks_factor() >= 0)
+      << "--host_blocks_factor must be finite and non-negative.";
+  if (host_blocks_factor() > 1.0) {
+    CHECK_EQ(kv_cache_dtype(), "auto")
+        << "Host offload requires --kv_cache_dtype=auto";
+    CHECK(enable_disagg_pd() || instance_role() == InstanceRole::DEFAULT)
+        << "Host offload requires DEFAULT role without PD";
+  }
+  const bool is_python = uses_python_model();
+  if (kv_cache_dtype() == "fp8_e4m3") {
+    CHECK(Platform::is_cuda()) << "Native FP8 KV is supported only on CUDA.";
+    CHECK(is_python) << "Native FP8 KV requires the CUDA Python Executor.";
+    CHECK(!enable_torch_compile())
+        << "Native FP8 KV does not support torch.compile.";
+    CHECK(!cache.enable_vmm_kvcache())
+        << "Native FP8 KV requires resident pages; VMM is not supported.";
+    CHECK_EQ(num_speculative_tokens(), 0)
+        << "Native FP8 KV requires ordinary autoregressive decoding.";
+    CHECK(cp_size() == 1 && !enable_kvcache_store() && !enable_disagg_pd())
+        << "Native FP8 KV requires local device storage.";
+  }
+  if (is_python) {
     ExecutionConfig::validate_python_graph_dp(dp_size(),
                                               enable_torch_compile());
   }
-  SpeculativeConfig::validate_model_impl(
-      num_speculative_tokens(), speculative_algorithm(), model_impl());
+  const bool needs_draft_model = requires_draft_model();
+  if (needs_draft_model) {
+    if (multimodal() && enable_disagg_pd()) {
+      CHECK(Platform::is_npu() && is_python &&
+            SpeculativeConfig::is_mtp_algorithm(algorithm))
+          << "Disaggregated speculative VLM requires Python NPU MTP.";
+    } else if (multimodal() && enable_service_routing()) {
+      CHECK(is_python)
+          << "Co-located speculative VLM routing requires a Python model.";
+    }
+    CHECK(Platform::is_npu() ||
+          !SpeculativeConfig::is_block_diffusion_algorithm(algorithm))
+        << algorithm << " requires NPU.";
+    CHECK(draft_model_path() && !draft_model_path()->empty())
+        << algorithm << " requires --draft_model.";
+    CHECK(!LoadConfig::get_instance().enable_vmm_weights())
+        << "Virtual weights do not support a draft model.";
+  }
+  CHECK(!cache.enable_shared_kv_cache() || host_blocks_factor() == 0)
+      << "Shared KV cache does not support Host storage.";
+  if (cache.enable_vmm_kvcache()) {
+    const bool disaggregated =
+        enable_disagg_pd() || instance_role() != InstanceRole::DEFAULT;
+    CHECK(!needs_draft_model ||
+          (!disaggregated && SpeculativeConfig::is_mtp_algorithm(algorithm)))
+        << "Virtual KV cache only supports co-located MTP drafts.";
+    CHECK(!model_id().empty()) << "Virtual KV cache requires a model ID";
+    CHECK_EQ(layerwise_split_size(), 1)
+        << "Virtual KV cache does not support layerwise split";
+  }
   CHECK_GE(layerwise_split_size(), 1) << "layerwise_split_size must be >= 1";
   if (layerwise_split_size() == 1) {
     return;
@@ -137,8 +201,6 @@ void Options::validate() const {
 }
 
 void Options::validate(std::string_view model_type) const {
-  SpeculativeConfig::validate_model_impl(
-      num_speculative_tokens(), speculative_algorithm(), model_impl());
   const bool is_python = uses_python_model();
   CHECK(!is_python || !enable_attn_dp_weight_sharding() ||
         is_glm5_2_family(model_type))
@@ -161,31 +223,12 @@ void Options::validate(std::string_view model_type) const {
            "glm_moe_dsa, got "
         << model_type;
   }
-  const auto& draft_path = draft_model_path();
-  const bool has_draft_model = draft_path && !draft_path->empty();
-  if (kv_cache_dtype() == "fp8_e4m3") {
-#if defined(USE_CUDA)
-    CHECK(is_python) << "Native FP8 KV requires the CUDA Python Executor.";
-    CHECK(!enable_torch_compile())
-        << "Native FP8 KV does not support torch.compile.";
-    CHECK(!KVCacheConfig::get_instance().enable_vmm_kvcache())
-        << "Native FP8 KV requires resident pages; VMM is not supported.";
-    CHECK_EQ(num_speculative_tokens(), 0)
-        << "Native FP8 KV requires ordinary autoregressive decoding.";
-    CHECK_EQ(cp_size(), 1) << "Native FP8 KV requires local attention pages.";
-    CHECK_LE(host_blocks_factor(), 1.0)
-        << "Native FP8 KV host offload is not qualified.";
-    CHECK(!enable_kvcache_store())
-        << "Native FP8 KV external stores are not qualified.";
-    CHECK(!enable_disagg_pd())
-        << "Native compressed KV transfer is not qualified for PD "
-           "disaggregation.";
-#else
-    LOG(FATAL) << "Native FP8 KV is supported only on CUDA.";
-#endif
-  }
   if (model_type.empty()) {
     return;
+  }
+  if (KVCacheConfig::get_instance().enable_shared_kv_cache()) {
+    CHECK(is_qwen3_5_target_model_type(model_type))
+        << "Shared KV cache requires a Qwen3.5 target.";
   }
   if (model_type == "deepseek_v41") {
     if (KVCacheConfig::get_instance().enable_swa_bounded_replay()) {
@@ -230,30 +273,10 @@ void Options::validate(std::string_view model_type) const {
              "DFlash2 and DSpark with 1 to 16 speculative tokens only";
     }
     if (SpeculativeConfig::is_block_diffusion_algorithm(algorithm)) {
-      CHECK(Platform::is_npu())
-          << algorithm << " block-diffusion draft is not supported on "
-          << Platform::type_str() << ".";
       CHECK(cp_size() <= 1 || is_deepseek_v4_family(model_type))
           << "Block-diffusion speculative decoding does not support "
              "context parallelism (cp_size > 1).";
     }
-    if (!SpeculativeConfig::is_suffix_algorithm(algorithm)) {
-      CHECK(has_draft_model)
-          << algorithm << " speculative decoding requires --draft_model.";
-      CHECK(!LoadConfig::get_instance().enable_vmm_weights())
-          << "Virtual weight memory does not support an external "
-             "speculative draft engine.";
-      CHECK(!KVCacheConfig::get_instance().enable_vmm_kvcache() ||
-            (SpeculativeConfig::is_mtp_algorithm(algorithm) &&
-             !enable_disagg_pd() && instance_role() == InstanceRole::DEFAULT))
-          << "Virtual KV cache supports co-located MTP target and draft "
-             "engines only; PD is unsupported.";
-    }
-  } else if (has_draft_model ||
-             !SpeculativeConfig::is_mtp_algorithm(algorithm) ||
-             enable_probabilistic_draft()) {
-    LOG(WARNING)
-        << "num_speculative_tokens=0; speculative decoding is disabled.";
   }
 }
 

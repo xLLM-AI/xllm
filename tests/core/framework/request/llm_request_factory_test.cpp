@@ -1242,11 +1242,6 @@ class LLMTextBatchTest : public ::testing::Test {
                                                &options_,
                                                &rate_limiter_);
   }
-  void acquire_slots(size_t count) {
-    for (size_t i = 0; i < count; ++i) {
-      ASSERT_TRUE(rate_limiter_.acquire().ok());
-    }
-  }
   BatchOutputCallback capture(size_t size) {
     outputs_.resize(size);
     calls_.assign(size, 0);
@@ -1268,7 +1263,7 @@ class LLMTextBatchTest : public ::testing::Test {
 
 TEST_F(LLMTextBatchTest, RenderedTextKeepsUtf8ValidationAndPadding) {
   auto factory = make_factory(/*max_context=*/128, /*pad_length=*/32);
-  acquire_slots(1);
+  ASSERT_TRUE(rate_limiter_.acquire().ok());
   CallbackCapture capture;
   const ChatMessages messages{Message("user", "hello")};
   RequestParams params;
@@ -1305,7 +1300,7 @@ TEST_F(LLMTextBatchTest, RejectsImageUrlBeforeTryingToReadIt) {
 
 TEST_F(LLMTextBatchTest, GenerationAndCountingReportTheSamePromptError) {
   auto factory = make_factory();
-  acquire_slots(/*count=*/1);
+  ASSERT_TRUE(rate_limiter_.acquire().ok());
   CallbackCapture capture;
   auto request = factory->create(
       "FAIL", MMData{}, RequestParams{}, make_capture_callback(&capture));
@@ -1324,7 +1319,7 @@ TEST_F(LLMTextBatchTest, GenerationAndCountingReportTheSamePromptError) {
 
 TEST_F(LLMTextBatchTest, MixedBatchReleasesOnlyFailedRequestSlots) {
   auto factory = make_factory();
-  acquire_slots(/*count=*/3);
+  ASSERT_TRUE(rate_limiter_.acquire(3).ok());
   auto requests =
       factory->create_batch(std::vector<std::string>{"", "ok", "FAIL"},
                             std::vector<MMData>(3),
@@ -1348,7 +1343,7 @@ TEST_F(LLMTextBatchTest, MixedBatchReleasesOnlyFailedRequestSlots) {
 
 TEST_F(LLMTextBatchTest, RejectsOnlyMediaRowsOnATextOnlyModel) {
   auto factory = make_factory();
-  acquire_slots(/*count=*/3);
+  ASSERT_TRUE(rate_limiter_.acquire(3).ok());
   std::vector<MMData> data(3);
   data[1] = MMData(MMType::IMAGE, MMItemVec{MMDataItem(MMType::IMAGE)});
   auto requests =
@@ -1501,7 +1496,7 @@ TEST_F(LLMTextBatchTest, BatchMatchesSingleTokensPaddingSamplingAndStops) {
   std::vector<RequestParams> params(prompts.size());
   std::vector<std::shared_ptr<Request>> references;
   references.reserve(prompts.size());
-  acquire_slots(prompts.size() * 2);
+  ASSERT_TRUE(rate_limiter_.acquire(prompts.size() * 2).ok());
   for (size_t i = 0; i < prompts.size(); ++i) {
     params[i].add_special_tokens = i % 2 == 0;
     params[i].temperature = 0.3 + static_cast<double>(i) * 0.1;
@@ -1558,7 +1553,7 @@ TEST_F(LLMTextBatchTest,
     params[i].source_xservice_addr = "peer:1";
   }
   params[0].temperature = -1;
-  acquire_slots(prompts.size());
+  ASSERT_TRUE(rate_limiter_.acquire(prompts.size()).ok());
   auto requests = factory->create_batch(prompts,
                                         std::vector<MMData>(prompts.size()),
                                         params,
@@ -1602,7 +1597,7 @@ TEST_F(LLMTextBatchTest, ChatBatchPreservesGenerationModeAndJsonConstraints) {
     params[i].response_format = ResponseFormatType::JSON_OBJECT;
     params[i].chat_template_kwargs = {{"thinking", i == 0}};
   }
-  acquire_slots(4);
+  ASSERT_TRUE(rate_limiter_.acquire(4).ok());
   std::vector<std::shared_ptr<Request>> references;
   references.reserve(2);
   for (size_t i = 0; i < conversations.size(); ++i) {
@@ -1634,7 +1629,7 @@ TEST_F(LLMTextBatchTest, ChatBatchPreservesGenerationModeAndJsonConstraints) {
 
 TEST_F(LLMTextBatchTest, StopEncodingFailureRejectsOnlyItsRequest) {
   auto factory = make_factory();
-  acquire_slots(2);
+  ASSERT_TRUE(rate_limiter_.acquire(2).ok());
   std::vector<RequestParams> params(2);
   params[0].stop = {"FAIL-stop"};
   auto requests = factory->create_batch(std::vector<std::string>{"one", "two"},
@@ -1671,8 +1666,7 @@ TEST_F(LLMTextBatchTest, EmptyBatchesDoNotConsumeSlotsOrEncode) {
 TEST_F(LLMRequestFactoryTest,
        BatchPreservesMultimodalPayloadWithoutBatchingIt) {
   auto factory = make_factory();
-  ASSERT_TRUE(rate_limiter_.acquire().ok());
-  ASSERT_TRUE(rate_limiter_.acquire().ok());
+  ASSERT_TRUE(rate_limiter_.acquire(2).ok());
   std::vector<MMData> data(3);
   data[1] = MMData(MMType::IMAGE, MMItemVec{MMDataItem(MMType::IMAGE)});
   std::vector<int32_t> calls(3, 0);

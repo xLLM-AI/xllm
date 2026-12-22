@@ -104,7 +104,6 @@ TEST_F(GlmCachePartitionTest, HybridPartitionsMatchStorageAndStateGrowth) {
       KVCacheCapacity capacity;
       capacity.n_blocks(16)
           .block_size(8)
-          .n_layers(4)
           .num_linear_state_blocks(8)
           .linear_ssm_checkpoint_stride(3)
           .linear_conv_state_len(3)
@@ -113,11 +112,8 @@ TEST_F(GlmCachePartitionTest, HybridPartitionsMatchStorageAndStateGrowth) {
                             : KPoolCacheLayout::PACKED)
           .kpool_tail_len(compressed_kpool ? 6 : 0);
       KVCacheManager::Options options;
-      options.num_blocks(16)
-          .block_size(8)
-          .model_id("glm_target")
+      options.model_id("glm_target")
           .enable_prefix_cache(false)
-          .enable_linear_state(true)
           .num_speculative_tokens(2);
       CacheLayoutOptions layout_options;
       layout_options.block_size = 8;
@@ -131,16 +127,13 @@ TEST_F(GlmCachePartitionTest, HybridPartitionsMatchStorageAndStateGrowth) {
           std::make_shared<const ModelCacheLayout>(args, layout_options));
       auto result = KVCacheManagerFactory::create(
           capacity,
-          args,
-          /*world_size=*/1,
-          torch::kBFloat16,
           options,
           PrefillPolicy(/*max_batch_tokens=*/128,
                         /*chunk_tokens=*/16,
                         /*enable_chunked_prefill=*/true,
                         /*enable_fair_budget=*/false),
           /*transfer_coordinator=*/nullptr);
-      auto& pool = static_cast<KVCacheManager&>(*result.manager);
+      auto& pool = *result.manager;
       EXPECT_EQ(pool.block_size(), 8);
       EXPECT_EQ(test::recurrent_capacity(pool).value().token_stride, 16u);
       EXPECT_EQ(result.shape.index_cache_shape(),

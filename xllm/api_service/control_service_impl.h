@@ -15,38 +15,21 @@ limitations under the License.
 
 #pragma once
 
-#include <memory>
-
+#include "api_service/api_service_impl.h"
 #include "core/common/types.h"
 #include "xllm_service.pb.h"
 
 namespace xllm {
 
-class MasterManager;
-class Options;
-
-// Processes typed control requests using the shared master manager.
-// MasterManager owns lifecycle transitions and request admission state.
-class ControlServiceImpl final {
+class ControlServiceImpl final : public APIServiceImpl {
  public:
-  explicit ControlServiceImpl(std::shared_ptr<MasterManager> master_manager);
+  using APIServiceImpl::APIServiceImpl;
 
   Status fork_master(const proto::MasterInfos& request);
   Status sleep(const proto::MasterInfos& request);
   Status wakeup(const proto::MasterInfos& request);
-  Status start_profile();
-  Status stop_profile();
   Status link_p2p(const proto::P2PLinkRequest& request);
   Status unlink_p2p(const proto::P2PLinkRequest& request);
-
- private:
-  friend class ControlServiceImplTest;
-
-  static Status parse_fork_master_request(const proto::MasterInfos& request,
-                                          Options& options);
-  static WakeupOptions parse_wakeup_options(const proto::MasterInfos& request);
-
-  std::shared_ptr<MasterManager> master_manager_;
 };
 
 }  // namespace xllm

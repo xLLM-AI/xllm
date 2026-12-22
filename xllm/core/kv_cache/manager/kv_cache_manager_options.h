@@ -72,12 +72,9 @@ class KVCacheManagerOptions final {
   // Total physical SWA rows. This is computed by the KV cache estimator and
   // shared with the device tensor shape to keep both id spaces identical.
   PROPERTY(uint32_t, swa_num_blocks) = 0;
-  // Scheduler token budget used to size the shared SWA burst pool.
-  PROPERTY(uint32_t, max_tokens_per_batch) = 0;
   // For CompositeBlockManager.
   PROPERTY(std::shared_ptr<const CacheTableLayout>, cache_tables);
   PROPERTY(std::vector<PagedCachePartition>, grouped_partitions) = {};
-  PROPERTY(uint32_t, max_seqs_per_batch) = 0;
   PROPERTY(size_t, num_lookahead_tokens) = 0;
   PROPERTY(uint32_t, num_embedding_blocks) = 0;
   PROPERTY(uint32_t, num_speculative_tokens) = 0;

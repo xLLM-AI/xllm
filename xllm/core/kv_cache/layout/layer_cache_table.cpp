@@ -165,11 +165,6 @@ std::vector<bool> ModelCacheLayout::layer_mask_for_rank(int32_t rank) const {
   return owned;
 }
 
-std::vector<bool> ModelCacheLayout::full_layer_mask() const {
-  return linear_layers().empty() ? std::vector<bool>{}
-                                 : layer_mask(full_layers(), num_layers());
-}
-
 std::vector<bool> ModelCacheLayout::indexer_layer_mask() const {
   return layer_mask(indexer_layers(), num_layers());
 }

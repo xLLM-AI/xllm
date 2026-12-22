@@ -23,18 +23,11 @@ limitations under the License.
 #include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/transfer/kv_store_backend.h"
 #include "forward_params.h"
-#include "framework/model/causal_lm.h"
-#include "framework/model/model_args.h"
-#include "framework/model/model_params.h"
-#include "framework/quantization/quant_args.h"
-#include "framework/state_dict/state_dict.h"
-#include "runtime/executor.h"
 #include "runtime/options.h"
 #include "runtime/worker_impl.h"
 #include "util/threadpool.h"
 
 namespace xllm {
-class ForwardInput;
 
 class Worker {
  public:
@@ -44,15 +37,8 @@ class Worker {
 
   ~Worker();
 
-  WorkerImpl& implementation() { return *impl_; }
-
   // Stop ingress before waking result waiters and draining service queues.
   void begin_shutdown();
-
-  // initialize model, cache manager. blocking call
-  bool init_model(const std::string& model_weights_path,
-                  int32_t random_seed,
-                  MasterStatus master_status);
 
   bool sleep(MasterStatus master_status, uint64_t transition_id = 0);
 
@@ -69,19 +55,14 @@ class Worker {
 
   folly::SemiFuture<bool> stop_profile_async();
 
-  std::tuple<int64_t, int64_t> estimate_kv_cache_capacity();
-
   bool has_draft_cache() const { return impl_->has_draft_cache(); }
   std::shared_ptr<const ModelCacheLayout> resolve_cache_layout(
       const KVCacheShape& shape,
-      std::optional<bool> use_npu_nz_layout,
+      bool use_npu_nz_layout,
       CacheNamespace cache_namespace) const {
     return impl_->resolve_cache_layout(
         shape, use_npu_nz_layout, cache_namespace);
   }
-
-  // allocate kv cache. blocking call
-  bool allocate_kv_cache(const KVCacheAllocation& allocation);
 
   void get_store_key_layout(proto::StoreKeyLayout* layout);
 

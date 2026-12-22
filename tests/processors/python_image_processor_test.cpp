@@ -73,9 +73,10 @@ sys.modules[module.__name__] = module
     config.model_impl() = original_impl;
   });
   config.model().clear();
-  config.model_impl() = "python";
+  config.model_impl() = "cpp";
 
   ModelArgs args;
+  args.vision_args().enable_python_image_processor(true);
   args.mm_image_normalize_mean({0.0F, 0.0F, 0.0F})
       .mm_image_normalize_std({1.0F, 1.0F, 1.0F});
   using Pipeline =

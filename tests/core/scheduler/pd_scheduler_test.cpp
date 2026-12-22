@@ -91,17 +91,6 @@ class XServiceClientTestPeer final {
   }
 };
 
-class PDSchedulerTestPeer final {
- public:
-  static std::shared_ptr<KVTransferCoordinator> make_transfer_coordinator(
-      std::vector<std::shared_ptr<WorkerClient>> worker_clients) {
-    auto manager = std::shared_ptr<DistributedWorkerManager>(
-        new DistributedWorkerManager(std::move(worker_clients)));
-    return std::make_shared<KVTransferCoordinator>(
-        KVTransferCoordinator::Options{}, std::move(manager));
-  }
-};
-
 namespace {
 
 class RecordingPullWorkerClient final : public WorkerClient {
@@ -217,7 +206,8 @@ class FakeEngine final : public Engine {
         .num_embedding_blocks(embedding_blocks == 0 ? num_blocks
                                                     : embedding_blocks);
     tokenizer_ = std::make_unique<FakeTokenizer>();
-    block_manager_ = std::make_unique<PrefetchKVCacheManager>(options, dp_size);
+    kv_cache_manager_ =
+        std::make_unique<PrefetchKVCacheManager>(options, dp_size);
   }
 
   std::function<ForwardOutput(BatchGroup&)> forward;
@@ -237,38 +227,13 @@ class FakeEngine final : public Engine {
     return std::vector<RawForwardOutput>(batch.size());
   }
 
-  const Tokenizer* tokenizer() const override { return tokenizer_.get(); }
-
-  KVCacheManager* kv_cache_manager() const override {
-    return block_manager_.get();
-  }
-
-  const ModelArgs& model_args() const override { return model_args_; }
-
-  const TokenizerArgs& tokenizer_args() const override { NOT_IMPLEMENTED(); }
-
-  bool init() override { return true; }
-
-  void set_storage_prefetch_enabled(bool enabled) {
-    block_manager_->set_storage_prefetch_enabled(enabled);
-  }
-
-  size_t prefetch_pipeline_calls() const {
-    return block_manager_->prefetch_pipeline_calls();
-  }
-
   void set_tokenizer(std::unique_ptr<Tokenizer> tokenizer) {
     tokenizer_ = std::move(tokenizer);
   }
 
-  void set_release_callback(std::function<void()> callback) {
-    block_manager_->on_release = std::move(callback);
+  PrefetchKVCacheManager* cache() const {
+    return static_cast<PrefetchKVCacheManager*>(kv_cache_manager());
   }
-
- private:
-  std::unique_ptr<Tokenizer> tokenizer_;
-  std::unique_ptr<PrefetchKVCacheManager> block_manager_;
-  ModelArgs model_args_;
 };
 
 class TestPDScheduler final : public PDScheduler {
@@ -679,6 +644,16 @@ PDScheduler::Options make_decode_options() {
   return options;
 }
 
+TestPDScheduler make_pull_scheduler(
+    FakeEngine& engine,
+    std::vector<std::shared_ptr<WorkerClient>> workers) {
+  return {&engine,
+          make_decode_options(),
+          std::make_shared<KVTransferCoordinator>(
+              KVTransferCoordinator::Options{},
+              std::make_shared<DistributedWorkerManager>(std::move(workers)))};
+}
+
 std::shared_ptr<Request> make_request(
     const std::vector<int32_t>& prompt_token_ids,
     const std::string& req_id = "req",
@@ -798,23 +773,15 @@ TEST(PDSchedulerTest,
 
     {
       TestPDScheduler scheduler(&engine, make_options());
-      EXPECT_EQ(engine.prefetch_pipeline_calls(), 0u);
-      for (int32_t iteration = 0; iteration < 3; ++iteration) {
-        BatchGroup batches = scheduler.prepare_batch();
-        ASSERT_EQ(batches.size(), 1u);
-        EXPECT_TRUE(batches.front().empty());
-      }
-
       ASSERT_TRUE(scheduler.add_request(request));
       EXPECT_FALSE(scheduler.has_pending_prefetch());
       scheduler.drain_prefetch_for_test();
       std::shared_ptr<Request> queued;
       ASSERT_TRUE(scheduler.pop_prefill_request_for_test(offline, &queued));
       EXPECT_EQ(queued, request);
-      EXPECT_EQ(engine.prefetch_pipeline_calls(), 0u);
     }
 
-    EXPECT_EQ(engine.prefetch_pipeline_calls(), 0u);
+    EXPECT_EQ(engine.cache()->prefetch_pipeline_calls(), 0u);
   }
 }
 
@@ -828,10 +795,10 @@ TEST(PDSchedulerTest, QueuedReleaseRetainsRequestUntilOwnerAcknowledges) {
   const std::weak_ptr<Request> lifetime = request;
   const std::thread::id owner_thread = std::this_thread::get_id();
   int32_t releases = 0;
-  engine.set_release_callback([&] {
+  engine.cache()->on_release = [&] {
     EXPECT_EQ(std::this_thread::get_id(), owner_thread);
     ++releases;
-  });
+  };
 
   auto completion = scheduler.enqueue_request_block_release(
       std::move(request), /*cache_prefix=*/true);
@@ -929,7 +896,7 @@ TEST(PDSchedulerTest, AdmissionRetainsCapacityUntilDispatchCompletes) {
     for (const bool offline : {false, true}) {
       SCOPED_TRACE(offline);
       FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
-      engine.set_storage_prefetch_enabled(storage_prefetch);
+      engine.cache()->set_storage_prefetch_enabled(storage_prefetch);
       PDScheduler::Options options = make_options();
       options.request_queue_size(1);
       TestPDScheduler scheduler(&engine, options);
@@ -1157,10 +1124,7 @@ TEST(PDSchedulerTest,
   FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
   auto first_worker = std::make_shared<RecordingPullWorkerClient>();
   auto last_worker = std::make_shared<RecordingPullWorkerClient>();
-  TestPDScheduler scheduler(&engine,
-                            make_decode_options(),
-                            PDSchedulerTestPeer::make_transfer_coordinator(
-                                {first_worker, last_worker}));
+  auto scheduler = make_pull_scheduler(engine, {first_worker, last_worker});
   auto request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
   ASSERT_TRUE(scheduler.register_prepared(request));
@@ -1207,10 +1171,7 @@ TEST(PDSchedulerTest,
 TEST(PDSchedulerTest, MissingPullPartitionReleasesReservationBeforeWorkerIO) {
   FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
   auto worker = std::make_shared<RecordingPullWorkerClient>();
-  TestPDScheduler scheduler(
-      &engine,
-      make_decode_options(),
-      PDSchedulerTestPeer::make_transfer_coordinator({worker}));
+  auto scheduler = make_pull_scheduler(engine, {worker});
   auto request = make_request({1, 2, 3, 4});
   ASSERT_TRUE(scheduler.register_prepared(request));
   const auto* sequence = request->sequences().front().get();
@@ -1239,10 +1200,7 @@ TEST(PDSchedulerTest, CancelledPullRetainsDestinationsUntilEveryWorkerReturns) {
   FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
   auto first_worker = std::make_shared<RecordingPullWorkerClient>();
   auto last_worker = std::make_shared<RecordingPullWorkerClient>();
-  TestPDScheduler scheduler(&engine,
-                            make_decode_options(),
-                            PDSchedulerTestPeer::make_transfer_coordinator(
-                                {first_worker, last_worker}));
+  auto scheduler = make_pull_scheduler(engine, {first_worker, last_worker});
   auto request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
   KVCacheManager* pool = engine.kv_cache_manager();
@@ -1287,10 +1245,7 @@ TEST(PDSchedulerTest, CancelledPullRetainsDestinationsUntilEveryWorkerReturns) {
 TEST(PDSchedulerTest, GroupedPullAlignsActiveSwaSuffix) {
   FakeEngine engine(/*num_blocks=*/8, /*block_size=*/2);
   auto worker = std::make_shared<RecordingPullWorkerClient>();
-  TestPDScheduler scheduler(
-      &engine,
-      make_decode_options(),
-      PDSchedulerTestPeer::make_transfer_coordinator({worker}));
+  auto scheduler = make_pull_scheduler(engine, {worker});
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
   Sequence* sequence = request->sequences()[0].get();
   BlockManager::Options swa_options;
@@ -1372,10 +1327,7 @@ TEST(PDSchedulerTest, PushMovesOnlyMissingPageBeforeDecodeAcceptsOnce) {
       [&] { XServiceClientTestPeer::set_initialized(initialized); });
   FakeEngine decode_engine(8, 2);
   auto worker = std::make_shared<DelayedPageCopy>();
-  TestPDScheduler decode(
-      &decode_engine,
-      make_decode_options(),
-      PDSchedulerTestPeer::make_transfer_coordinator({worker}));
+  auto decode = make_pull_scheduler(decode_engine, {worker});
   auto seed = make_request({1, 2});
   auto* pool = decode_engine.kv_cache_manager();
   auto* prefix = seed->sequences().front().get();
@@ -1473,10 +1425,7 @@ TEST(PDSchedulerTest, FailedPullReleasesBlocksWithoutEnqueueingDecode) {
   auto failed_worker =
       std::make_shared<RecordingPullWorkerClient>(/*pull_result=*/false);
   auto healthy_worker = std::make_shared<RecordingPullWorkerClient>();
-  TestPDScheduler scheduler(&engine,
-                            make_decode_options(),
-                            PDSchedulerTestPeer::make_transfer_coordinator(
-                                {failed_worker, healthy_worker}));
+  auto scheduler = make_pull_scheduler(engine, {failed_worker, healthy_worker});
   KVCacheManager* pool = engine.kv_cache_manager();
   const auto free_before = pool->num_free_blocks();
   std::shared_ptr<Request> request = make_request({1, 2, 3, 4});
@@ -2476,7 +2425,7 @@ TEST_F(ReservationTest, DispatchQueueOverflowReturnsReservationAndError) {
 }
 
 TEST_F(ReservationTest, TransportFailureHasBoundedRetries) {
-  auto request = reserve();
+  reserve();
   service_.failure = ReservationService::Failure::TRANSPORT;
   fail_prefill(/*release_attempts=*/3);
   EXPECT_EQ(service_.calls, 3);
@@ -2485,7 +2434,7 @@ TEST_F(ReservationTest, TransportFailureHasBoundedRetries) {
 }
 
 TEST_F(ReservationTest, UnsupportedRpcHasBoundedRetries) {
-  auto request = reserve();
+  reserve();
   service_.failure = ReservationService::Failure::UNSUPPORTED;
   fail_prefill(/*release_attempts=*/3);
   EXPECT_EQ(service_.calls, 3);
@@ -2494,7 +2443,7 @@ TEST_F(ReservationTest, UnsupportedRpcHasBoundedRetries) {
 }
 
 TEST_F(ReservationTest, ReleaseNeverConsumesAnotherReservation) {
-  auto first = reserve();
+  reserve();
   auto other = reserve("other");
   EXPECT_FALSE(decode_.release_reservation("unknown", "reservation"));
   EXPECT_FALSE(decode_.release_reservation("req", "wrong"));
@@ -2521,7 +2470,7 @@ TEST_F(ReservationTest, ReleasePreventsLateHandoff) {
   EXPECT_EQ(late->sequences()[0]->get_embedding_block_id(), -1);
   EXPECT_EQ(engine_.kv_cache_manager()->num_used_blocks(),
             (std::vector<size_t>{0, 0}));
-  auto request = reserve();
+  reserve();
   EXPECT_TRUE(decode_.release_reservation("req", "reservation"));
   auto replacement = reserve("req", "replacement");
   EXPECT_FALSE(recv_first_generation(
@@ -2551,7 +2500,7 @@ TEST_F(ReservationTest, HandoffPreventsReleaseOfRunningResources) {
 }
 
 TEST_F(ReservationTest, ConcurrentHandoffAndReleaseHaveOneOwner) {
-  auto request = reserve();
+  reserve();
   std::barrier start(2);
   auto release = std::async(std::launch::async, [&] {
     start.arrive_and_wait();

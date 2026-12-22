@@ -41,10 +41,7 @@ class FiniteGenerationEngine final : public Engine {
  public:
   explicit FiniteGenerationEngine(bool overlap) : overlap_(overlap) {
     KVCacheManager::Options options;
-    options.num_blocks(64)
-        .block_size(4)
-        .max_seqs_per_batch(1)
-        .enable_prefix_cache(false);
+    options.num_blocks(64).block_size(4).enable_prefix_cache(false);
     kv_cache_manager_ = std::make_unique<KVCacheManager>(options);
     tokenizer_ = std::make_unique<TestTokenizer>();
   }

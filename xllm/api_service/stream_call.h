@@ -83,7 +83,6 @@ class StreamCall : public Call {
   }
 
   void accept_async() {
-    CHECK(controller_ != nullptr);
     CHECK(!stream_started_);
     controller_->http_response().set_status_code(202);
     controller_->http_response().set_content_type("application/json");
@@ -238,14 +237,14 @@ class StreamCall : public Call {
         return false;
       }
       if (!stream_started_) {
-        return controller_ == nullptr || controller_->IsCanceled();
+        return controller_->IsCanceled();
       }
       // The controller may be destroyed by done_->Run(). Only the attachment
       // and its independently owned stop state remain valid after startup.
       return stream_stopped_->load(std::memory_order_acquire) ||
              connection_status_.load(std::memory_order_relaxed) != 0;
     }
-    return controller_ == nullptr || controller_->IsCanceled();
+    return controller_->IsCanceled();
   }
 
   void set_system_fingerprint(std::string fingerprint) {
@@ -254,7 +253,6 @@ class StreamCall : public Call {
 
   const Request& request() const { return *request_; }
   Response& response() { return *response_; }
-  ::google::protobuf::Closure* done() { return done_; }
 
  private:
   static void on_stream_stopped(std::shared_ptr<std::atomic<bool>> stopped) {
@@ -419,14 +417,5 @@ class AnthropicCall final
     return write(event_type, json);
   }
 };
-
-template <typename T>
-struct is_stream_call : std::false_type {};
-
-template <typename... Args>
-struct is_stream_call<StreamCall<Args...>> : std::true_type {};
-
-template <typename T>
-inline constexpr bool is_stream_call_v = is_stream_call<T>::value;
 
 }  // namespace xllm

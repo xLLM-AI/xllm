@@ -100,26 +100,16 @@ class FakeEngine final : public Engine {
     KVCacheManager::Options options;
     options.num_blocks(kNumBlocks)
         .block_size(kBlockSize)
-        .max_seqs_per_batch(kMaxSeqsPerBatch)
         .enable_prefix_cache(true);
+    tokenizer_ = std::make_unique<FakeTokenizer>();
     kv_cache_manager_ =
         std::make_unique<KVCacheManager>(options, /*dp_size=*/1);
   }
 
-  virtual ForwardOutput step(BatchGroup& /*batch*/) { return {}; }
+  ForwardOutput step(BatchGroup& /*batch*/) { return {}; }
   std::vector<RawForwardOutput> collect_step_outputs(const BatchGroup& batch) {
     return std::vector<RawForwardOutput>(batch.size());
   }
-  const Tokenizer* tokenizer() const override { return &fake_tokenizer_; }
-  KVCacheManager* kv_cache_manager() const override {
-    return kv_cache_manager_.get();
-  }
-  const ModelArgs& model_args() const override { return model_args_; }
-
- private:
-  FakeTokenizer fake_tokenizer_;
-  std::unique_ptr<KVCacheManager> kv_cache_manager_;
-  ModelArgs model_args_;
 };
 
 // Exposes the response processor so each iteration can drain the async

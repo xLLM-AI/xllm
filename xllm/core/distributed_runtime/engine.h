@@ -15,15 +15,12 @@ limitations under the License.
 
 #pragma once
 
-#include <glog/logging.h>
-
 #include <memory>
 
 #include "common/types.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "framework/model/model_args.h"
 #include "framework/tokenizer/tokenizer.h"
-#include "framework/tokenizer/tokenizer_args.h"
 #include "runtime/options.h"
 
 namespace xllm {
@@ -32,48 +29,13 @@ class Engine {
  public:
   virtual ~Engine() = default;
 
-  virtual bool init() { return true; };
-
-  virtual bool init(MasterStatus master_status) { return true; };
-
-  // return the tokenizer
-  virtual const Tokenizer* tokenizer() const { return tokenizer_.get(); }
-
-  // The initialized engine owns the manager throughout scheduler use.
-  virtual KVCacheManager* kv_cache_manager() const {
-    return kv_cache_manager_.get();
-  }
-
-  // return the model args
-  virtual const ModelArgs& model_args() const { return args_; }
-
-  // return the tokenizer args
-  virtual const TokenizerArgs& tokenizer_args() const {
-    return tokenizer_args_;
-  }
-
-  // Start/stop online timeline profiling on all workers. CUDA only for now.
-  virtual bool start_profile() {
-    LOG(ERROR) << "start_profile is not implemented for this engine!";
-    return false;
-  };
-
-  virtual bool stop_profile() {
-    LOG(ERROR) << "stop_profile is not implemented for this engine!";
-    return false;
-  };
+  const Tokenizer* tokenizer() const { return tokenizer_.get(); }
+  KVCacheManager* kv_cache_manager() const { return kv_cache_manager_.get(); }
+  const ModelArgs& model_args() const { return args_; }
 
  protected:
-  // model args
   ModelArgs args_;
-
-  // Tokenizer args
-  TokenizerArgs tokenizer_args_;
-
-  // Request-cache coordination selected by KVCacheManagerFactory.
   std::unique_ptr<KVCacheManager> kv_cache_manager_;
-
-  // tokenizer
   std::unique_ptr<Tokenizer> tokenizer_;
 };
 

@@ -30,7 +30,6 @@ limitations under the License.
 #include "common/types.h"
 #include "core/distributed_runtime/llm_engine.h"
 #include "core/distributed_runtime/master.h"
-#include "core/distributed_runtime/speculative_engine.h"
 #include "core/framework/multimodal/mm_input.h"
 #include "framework/chat_template/chat_template.h"
 #include "framework/request/llm_request_factory.h"
@@ -43,9 +42,7 @@ limitations under the License.
 namespace xllm {
 
 class ModelResidencyCoordinator;
-class KVTransferCoordinator;
 class Call;
-class XServiceClient;
 
 class LLMMaster final : public Master {
  public:
@@ -113,10 +110,6 @@ class LLMMaster final : public Master {
                          RequestParams params,
                          std::function<void(Status, int32_t)> callback);
 
-  bool handle_rpc_response(const RequestOutput& output);
-  std::vector<bool> handle_rpc_responses(
-      const std::vector<RequestOutput>& outputs);
-
   const Tokenizer& tokenizer() const {
     CHECK(tokenizer_ != nullptr)
         << "tokenizer() is only available on the leader rank (node_rank == 0).";
@@ -128,23 +121,18 @@ class LLMMaster final : public Master {
     return *chat_template_;
   }
 
-  // start the handling loop
-  void run() override;
-
-  // generate will run all requests, this is an blocking call
+  void shutdown() override;
   void generate();
+  Status sleep(MasterStatus status);
+  Status wakeup(WakeupOptions options);
 
-  bool start_profile();
-  bool stop_profile();
-
-  MasterStatus get_master_status() const { return master_status_; }
-  bool is_sleeping() const { return master_status_ != MasterStatus::WAKEUP; }
-  void set_master_status(MasterStatus status) { master_status_ = status; }
-  bool sleep();
-  bool requires_wakeup() const;
-  bool wakeup(const WakeupOptions& options = {});
   bool link_p2p(const std::vector<std::string>& remote_addrs);
   bool unlink_p2p(const std::vector<std::string>& remote_addrs);
+
+  bool start_profile() override;
+  bool stop_profile() override;
+
+  void run() override;
 
   bool supports_multimodal() const {
     return processor_ && processor_->supports_multimodal();
@@ -182,28 +170,18 @@ class LLMMaster final : public Master {
                            std::optional<Call*> call,
                            OutputCallback callback);
 
+  void enqueue_request(std::shared_ptr<Request>& request);
   void warmup_multimodal();
 
-  MasterStatus master_status_;
   std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
   std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator_;
-  std::shared_ptr<KVTransferCoordinator> kv_transfer_coordinator_;
-  XServiceClient* xservice_client_ = nullptr;
-
-  // Only an external draft needs a SpeculativeEngine to own the target.
-  std::unique_ptr<LLMEngine> llm_engine_;
-  std::unique_ptr<SpeculativeEngine> speculative_engine_;
+  std::unique_ptr<LLMEngine> engine_;
 
   // Scheduler must be destroyed before the engine it references.
   std::unique_ptr<Scheduler> scheduler_;
 
   // model args
   ModelArgs model_args_;
-
-  // thread pool for handling requests. Its worker lambdas dereference
-  // request_factory_ and scheduler_, so the pool is explicitly reset
-  // (drained/joined) in ~LLMMaster before those members are destroyed.
-  std::unique_ptr<ThreadPool> threadpool_;
 
   std::unique_ptr<ChatTemplate> chat_template_;
   std::unique_ptr<MultimodalProcessorBase> processor_;
@@ -212,13 +190,6 @@ class LLMMaster final : public Master {
   // builds Request aggregates from prompts/messages + multimodal data
   std::unique_ptr<LLMRequestFactory> request_factory_;
 
-  // thread for moving forward the scheduler
-  std::thread loop_thread_;
-
-  // flag to stop the loop
-  std::atomic_bool stoped_{false};
-
-  // flag to indicate if the handler is running
   std::atomic_bool running_{false};
 };
 

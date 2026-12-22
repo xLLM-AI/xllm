@@ -28,14 +28,15 @@ limitations under the License.
 #include <utility>
 
 #include "core/distributed_runtime/collective_service.h"
+#include "core/distributed_runtime/distributed_worker_manager.h"
 #include "core/distributed_runtime/worker_memory_client.h"
 #include "core/distributed_runtime/worker_memory_server.h"
 #include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/framework/allocator/vmm_arena_capacity.h"
 #include "core/framework/config/kv_cache_config.h"
+#include "core/framework/config/load_config.h"
 #include "core/kv_cache/storage/vmm_kv_page_allocator_impl.h"
 #include "core/platform/device.h"
-#include "core/runtime/options.h"
 #include "core/runtime/worker_memory_resources.h"
 #include "server/xllm_server_registry.h"
 
@@ -108,31 +109,29 @@ DistributedVmmCoordinator::DistributedVmmCoordinator() {
 
 DistributedVmmCoordinator::~DistributedVmmCoordinator() { destroy(); }
 
-void DistributedVmmCoordinator::prepare_kv_cache_pool(
-    const runtime::Options& options,
-    int64_t world_size,
-    size_t worker_count,
-    int64_t reserved_state_bytes,
+void DistributedVmmCoordinator::init_model_memory(
+    const std::string& model_id,
+    const DistributedWorkerManager& distributed_worker_manager,
     int64_t encoder_cache_reserved_bytes) {
   const KVCacheConfig& config = KVCacheConfig::get_instance();
   const auto& phy_pool = PhysicalPagePool::get_instance();
-  if (!phy_pool.is_initialized()) {
+  if (!phy_pool.is_initialized() &&
+      !LoadConfig::get_instance().enable_vmm_weights()) {
     CHECK_GT(init_physical_page_pools(config.max_memory_utilization(),
                                       config.max_cache_size(),
-                                      encoder_cache_reserved_bytes,
-                                      reserved_state_bytes),
+                                      encoder_cache_reserved_bytes),
              0)
         << "Failed to initialize KV cache physical page pools";
   }
-  if (!is_initialized()) {
-    init_page_budget(phy_pool.num_total(),
-                     options.dp_size(),
-                     static_cast<int32_t>(worker_count),
-                     config.phy_page_granularity_size(),
-                     /*enable_prealloc=*/true);
-  }
+  const auto dp_size = distributed_worker_manager.dp_size();
+  init_page_budget(
+      phy_pool.num_total(),
+      dp_size,
+      static_cast<int32_t>(distributed_worker_manager.num_workers()),
+      config.phy_page_granularity_size(),
+      config.enable_vmm_kvcache());
   set_model_parallel_strategy(
-      options.model_id(), options.dp_size(), static_cast<int32_t>(world_size));
+      model_id, dp_size, distributed_worker_manager.tp_size());
 }
 
 void DistributedVmmCoordinator::destroy() {
@@ -255,8 +254,7 @@ void DistributedVmmCoordinator::setup_worker_memory_rpc(
 int64_t DistributedVmmCoordinator::init_physical_page_pools(
     double max_memory_utilization,
     int64_t max_cache_size,
-    int64_t reserved_memory_bytes,
-    int64_t resident_memory_bytes) {
+    int64_t reserved_memory_bytes) {
   CHECK(std::isfinite(max_memory_utilization));
   CHECK_GE(max_memory_utilization, 0.0);
   CHECK_LE(max_memory_utilization, 1.0);
@@ -287,8 +285,7 @@ int64_t DistributedVmmCoordinator::init_physical_page_pools(
                                      max_memory_utilization,
                                      lazy,
                                      max_cache_size,
-                                     reserved_memory_bytes,
-                                     resident_memory_bytes);
+                                     reserved_memory_bytes);
 
     const int64_t num_pages = capacity.maximum_bytes / page_size;
     const int64_t initial_pages = capacity.initial_bytes / page_size;
@@ -308,7 +305,7 @@ int64_t DistributedVmmCoordinator::init_physical_page_pools(
         num_pages,
         initial_pages,
         lazy,
-        static_cast<size_t>(capacity.growth_memory_reserve_bytes));
+        static_cast<size_t>(reserved_memory_bytes));
     LOG(INFO) << "GlobalVirtualMemoryRegion initialized (local)";
 
     {
@@ -356,8 +353,6 @@ int64_t DistributedVmmCoordinator::init_physical_page_pools(
   int64_t min_total_memory = std::numeric_limits<int64_t>::max();
   int64_t min_capacity_bytes = std::numeric_limits<int64_t>::max();
   int64_t min_initial_bytes = std::numeric_limits<int64_t>::max();
-  std::vector<int64_t> growth_memory_reserves;
-  growth_memory_reserves.reserve(memory_results.size());
 
   for (size_t i = 0; i < memory_results.size(); ++i) {
     if (!memory_results[i].hasValue()) {
@@ -384,12 +379,10 @@ int64_t DistributedVmmCoordinator::init_physical_page_pools(
                                      max_memory_utilization,
                                      lazy,
                                      max_cache_size,
-                                     reserved_memory_bytes,
-                                     resident_memory_bytes);
+                                     reserved_memory_bytes);
     // Size each worker's arena before reducing across heterogeneous devices.
     min_capacity_bytes = std::min(min_capacity_bytes, capacity.maximum_bytes);
     min_initial_bytes = std::min(min_initial_bytes, capacity.initial_bytes);
-    growth_memory_reserves.emplace_back(capacity.growth_memory_reserve_bytes);
   }
 
   // Step 2: Convert the smallest worker capacity to the stable arena size.
@@ -410,12 +403,12 @@ int64_t DistributedVmmCoordinator::init_physical_page_pools(
   // Step 3: Broadcast InitPhysicalPagePool to all workers
   std::vector<folly::SemiFuture<bool>> init_futures;
   init_futures.reserve(clients_.size());
-  for (size_t worker = 0; worker < clients_.size(); ++worker) {
-    init_futures.emplace_back(clients_[worker]->init_physical_page_pool_async(
+  for (const auto& client : clients_) {
+    init_futures.emplace_back(client->init_physical_page_pool_async(
         num_pages,
         initial_pages,
         lazy,
-        static_cast<size_t>(growth_memory_reserves[worker])));
+        static_cast<size_t>(reserved_memory_bytes)));
   }
 
   // Wait for all init responses
@@ -812,6 +805,7 @@ void DistributedVmmCoordinator::init_page_budget(size_t total_pages,
     if (budget_initialized_) {
       return;
     }
+    CHECK_GT(total_pages, 0) << "Physical page pool has no pages";
     CHECK_GT(dp_size, 0);
     CHECK_GT(worker_count, 0);
     CHECK_EQ(worker_count % dp_size, 0);
@@ -1288,12 +1282,6 @@ std::vector<size_t> DistributedVmmCoordinator::get_worker_free_page_counts()
     const {
   std::lock_guard<std::mutex> lock(mutex_);
   return page_budget_.free_pages_snapshot();
-}
-
-size_t DistributedVmmCoordinator::get_free_pages_for_model(
-    const std::string& model_id) const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return page_budget_.min_free_pages(0, model_worker_count_locked(model_id));
 }
 
 void DistributedVmmCoordinator::update_memory_usage_locked() const {

@@ -36,7 +36,6 @@ CacheLayoutOptions storage_layout_options(const KVCacheCapacity& capacity,
   options.block_size = capacity.block_size();
   options.kv_split_size = capacity.kv_split_size();
   options.kpool_layout = capacity.kpool_layout();
-  options.mla_packed_c8 = capacity.enable_mla_kv_cache_quant();
   options.indexer_cache_dtype =
       capacity.enable_indexer_cache_quant() ? "int8" : "auto";
   options.linear_conv_state_len = capacity.linear_conv_state_len() > 0
@@ -46,6 +45,8 @@ CacheLayoutOptions storage_layout_options(const KVCacheCapacity& capacity,
       std::max<int64_t>(capacity.linear_ssm_checkpoint_stride(), 1);
   options.kpool_tail_len = capacity.kpool_tail_len();
   if (capacity.model_layout()) {
+    options.kv_cache_dtype =
+        capacity.model_layout()->enable_kv_cache_quant() ? "int8" : "auto";
     options.use_npu_nz_layout = capacity.model_layout()->use_npu_nz_layout();
   }
   return options;
@@ -78,7 +79,7 @@ KVCacheShape::KVCacheShape(const KVCacheCapacity& capacity,
 
 KVCacheShape::KVCacheShape(const KVCacheCapacity& capacity,
                            const ModelCacheLayout& layout)
-    : shared_slab_count_(capacity.shared_slab_count()),
+    : shared_slab_count_(capacity.num_shared_slabs()),
       shared_draft_layers_(capacity.shared_draft_layers()) {
   CHECK_GE(shared_slab_count_, 0);
   CHECK_GE(shared_draft_layers_, 0);
@@ -234,8 +235,6 @@ bool KVCacheShape::matches_layout(const ModelCacheLayout& layout) const {
   // Recover logical counts only. Binding them through the layout preserves
   // physical row multipliers and packed views without inferring either here.
   KVCacheCapacity capacity;
-  capacity.shared_slab_count(shared_slab_count_)
-      .shared_draft_layers(shared_draft_layers_);
   const auto& key = *key_cache_shape_;
   if (layout.is_grouped()) {
     if (key.size() != 3 ||
@@ -269,6 +268,8 @@ bool KVCacheShape::matches_layout(const ModelCacheLayout& layout) const {
   }
 
   KVCacheShape expected(capacity, layout);
+  expected.shared_slab_count_ = shared_slab_count_;
+  expected.shared_draft_layers_ = shared_draft_layers_;
   expected.set_shared_fabric_host_storage(shared_fabric_host_storage_);
   return *this == expected;
 }
@@ -403,49 +404,6 @@ std::optional<KVCacheShape> KVCacheShape::try_from_proto(
 const std::vector<int64_t>& KVCacheShape::empty_shape() {
   static const std::vector<int64_t> kEmptyShape;
   return kEmptyShape;
-}
-
-KVCacheShape build_speculative_draft_kv_cache_shape(
-    const KVCacheShape& target_kv_cache_shape,
-    KVCacheCapacity draft_capacity,
-    const ModelArgs& draft_model_args,
-    int64_t block_size,
-    int64_t draft_world_size,
-    const std::string& kv_cache_dtype,
-    bool use_npu_nz_layout) {
-  CHECK(!target_kv_cache_shape.key_cache_shape().empty())
-      << "target KV cache shape must contain key cache shape";
-  if (target_kv_cache_shape.has_grouped_cache_layout()) {
-    return target_kv_cache_shape;
-  }
-
-  const bool has_linear_capacity = draft_capacity.num_linear_state_blocks() > 0;
-  draft_capacity
-      .shared_draft_layers(target_kv_cache_shape.shared_draft_layers())
-      .n_blocks(target_kv_cache_shape.key_cache_shape()[0])
-      .block_size(block_size)
-      .kpool_layout(target_kv_cache_shape.kpool_layout());
-  if (target_kv_cache_shape.has_kpool_tail_shape()) {
-    draft_capacity
-        .num_linear_state_blocks(target_kv_cache_shape.kpool_tail_shape()[0])
-        .kpool_tail_len(target_kv_cache_shape.kpool_tail_shape()[2]);
-  }
-  CacheLayoutOptions options = storage_layout_options(
-      draft_capacity, draft_model_args, draft_world_size);
-  options.cache_namespace = CacheNamespace::SPEC_DRAFT;
-  options.use_npu_nz_layout = use_npu_nz_layout;
-  options.kv_cache_dtype = kv_cache_dtype;
-  options.mla_packed_c8.reset();
-  const ModelCacheLayout layout =
-      ModelCacheLayout::for_storage(draft_model_args, options);
-  CHECK(!layout.enable_linear_attention() || has_linear_capacity)
-      << "Linear drafts require an explicit linear-state capacity.";
-  CHECK(!layout.enable_kpool_cache() ||
-        target_kv_cache_shape.kpool_layout() !=
-            KPoolCacheLayout::COMPRESSED_WITH_TAIL ||
-        target_kv_cache_shape.has_kpool_tail_shape())
-      << "Compressed KPool drafts require a target KPool tail shape.";
-  return KVCacheShape(draft_capacity, layout);
 }
 
 }  // namespace xllm

@@ -87,31 +87,29 @@ class FakeEngine : public Engine {
     KVCacheManager::Options opt;
     opt.num_blocks_ = num_blocks;
     opt.block_size_ = block_size;
-    opt.max_seqs_per_batch_ = 1024;
     opt.enable_prefix_cache_ = enable_prefix_cache;
     opt.enable_linear_state_ = enable_linear_attention;
     opt.num_speculative_tokens_ = speculative_tokens;
-    opt.num_embedding_blocks_ =
-        speculative_tokens > 0 ? opt.max_seqs_per_batch_ : 0;
+    opt.num_embedding_blocks_ = speculative_tokens > 0 ? 1024 : 0;
     if (enable_linear_attention) {
       opt.linear_state_num_slots_ = 64;
       opt.linear_state_chunk_stride(linear_state_chunk_stride);
-      model_args_.layer_types({"linear_attention"});
+      args_.layer_types({"linear_attention"});
     }
-    fake_tokenizer_ = std::make_unique<FakeTokenizer>();
-    fake_block_manager_ = std::make_unique<KVCacheManager>(opt, dp_size);
+    tokenizer_ = std::make_unique<FakeTokenizer>();
+    kv_cache_manager_ = std::make_unique<KVCacheManager>(opt, dp_size);
   }
 
-  explicit FakeEngine(std::unique_ptr<KVCacheManager> block_manager)
-      : fake_tokenizer_(std::make_unique<FakeTokenizer>()),
-        fake_block_manager_(std::move(block_manager)) {
-    const auto snapshot = fake_block_manager_->capacity_snapshot(/*dp_rank=*/0);
+  explicit FakeEngine(std::unique_ptr<KVCacheManager> block_manager) {
+    tokenizer_ = std::make_unique<FakeTokenizer>();
+    kv_cache_manager_ = std::move(block_manager);
+    const auto snapshot = kv_cache_manager_->capacity_snapshot(/*dp_rank=*/0);
     if (snapshot &&
         std::ranges::any_of(
             snapshot->partitions, [](const CachePartitionCapacity& partition) {
               return partition.retention == CacheRetention::RECURRENT;
             })) {
-      model_args_.layer_types({"linear_attention"});
+      args_.layer_types({"linear_attention"});
     }
   }
 
@@ -120,18 +118,6 @@ class FakeEngine : public Engine {
       const BatchGroup& /*batch*/) {
     NOT_IMPLEMENTED();
   }
-  const Tokenizer* tokenizer() const { return fake_tokenizer_.get(); }
-  KVCacheManager* kv_cache_manager() const override {
-    return fake_block_manager_.get();
-  }
-  const ModelArgs& model_args() const override { return model_args_; }
-  const TokenizerArgs& tokenizer_args() const { NOT_IMPLEMENTED(); }
-  bool init() override { return true; }
-
- private:
-  std::unique_ptr<Tokenizer> fake_tokenizer_;
-  std::unique_ptr<KVCacheManager> fake_block_manager_;
-  ModelArgs model_args_;
 };
 
 class StaleCapacityKVCacheManager final : public KVCacheManager {
@@ -173,7 +159,6 @@ class StaleCapacityKVCacheManager final : public KVCacheManager {
     KVCacheManager::Options options;
     options.num_blocks_ = 9;
     options.block_size_ = 4;
-    options.max_seqs_per_batch_ = 16;
     options.enable_prefix_cache_ = false;
     return options;
   }
@@ -205,7 +190,6 @@ class FailOnAllocationKVCacheManager final : public KVCacheManager {
     KVCacheManager::Options options;
     options.num_blocks_ = 32;
     options.block_size_ = 4;
-    options.max_seqs_per_batch_ = 16;
     options.enable_prefix_cache_ = enable_prefix_cache;
     return options;
   }
@@ -230,7 +214,6 @@ class TrackingKVCacheManager final : public KVCacheManager {
     KVCacheManager::Options options;
     options.num_blocks_ = 16;
     options.block_size_ = 128;
-    options.max_seqs_per_batch_ = 16;
     options.enable_prefix_cache_ = true;
     return options;
   }
@@ -306,7 +289,6 @@ class RetryRestoreKVCacheManager final : public KVCacheManager {
     KVCacheManager::Options options;
     options.num_blocks_ = 512;
     options.block_size_ = 128;
-    options.max_seqs_per_batch_ = 16;
     options.enable_prefix_cache_ = true;
     return options;
   }
@@ -339,7 +321,6 @@ class PendingReleaseKVCacheManager final : public KVCacheManager {
     // The 34025-token prompt needs 266 data blocks plus padding block zero.
     options.num_blocks_ = 267;
     options.block_size_ = 128;
-    options.max_seqs_per_batch_ = 16;
     options.enable_prefix_cache_ = true;
     return options;
   }
@@ -379,7 +360,6 @@ class RestoreWaitingKVCacheManager final : public KVCacheManager {
     KVCacheManager::Options options;
     options.num_blocks_ = 256;
     options.block_size_ = 128;
-    options.max_seqs_per_batch_ = 16;
     options.enable_prefix_cache_ = true;
     return options;
   }
@@ -416,7 +396,6 @@ class DecodeVictimKVCacheManager final : public KVCacheManager {
     KVCacheManager::Options options;
     options.num_blocks_ = 256;
     options.block_size_ = 128;
-    options.max_seqs_per_batch_ = 16;
     options.enable_prefix_cache_ = true;
     return options;
   }
@@ -482,7 +461,6 @@ class RestorePriorityKVCacheManager final : public KVCacheManager {
     KVCacheManager::Options options;
     options.num_blocks_ = 10;
     options.block_size_ = 128;
-    options.max_seqs_per_batch_ = 16;
     options.enable_prefix_cache_ = true;
     return options;
   }
@@ -676,9 +654,8 @@ TEST(SchedulerWarmupTest, ForwardsInstanceModeToProfileManager) {
   class WarmupEngine final : public FakeEngine {
    public:
     WarmupEngine() : FakeEngine(/*num_blocks=*/64, /*block_size=*/4) {
-      warmup_args_.vocab_size(128).max_position_embeddings(16);
+      args_.vocab_size(128).max_position_embeddings(16);
     }
-    const ModelArgs& model_args() const override { return warmup_args_; }
     ForwardOutput step(BatchGroup& /*batch*/) override {
       ++steps_;
       return {};
@@ -686,7 +663,6 @@ TEST(SchedulerWarmupTest, ForwardsInstanceModeToProfileManager) {
     int32_t steps() const { return steps_; }
 
    private:
-    ModelArgs warmup_args_;
     int32_t steps_ = 0;
   };
   for (const bool graph : {false, true}) {
@@ -975,7 +951,6 @@ TEST(SchedulerPolicyTest, AddNewRequestBase) {
         std::make_unique<FakeEngine>(num_blocks[idx], block_size[idx]);
     auto scheduler =
         std::make_unique<TestableContinuousScheduler>(engine.get(), opt);
-    EXPECT_TRUE(scheduler != nullptr);
     EXPECT_EQ(scheduler->get_instance_info().kv_split_size, kv_split_size[idx]);
 
     // create requests
@@ -990,7 +965,6 @@ TEST(SchedulerPolicyTest, AddNewRequestBase) {
     const std::vector<uint32_t>& allowed_max_tokens =
         batch[0].get_allowed_max_tokens();
     for (size_t i = 0; i < batch[0].size(); ++i) {
-      auto seq = batch[0][i];
       EXPECT_EQ(allowed_max_tokens[i], validate_allowed_max_tokens[idx]);
     }
   }
@@ -1525,7 +1499,6 @@ TEST(SchedulerPolicyTest, AdmitsTwoHostRestoresWithFourDevicePages) {
     cache.num_blocks(device_pages + 1)
         .host_num_blocks(12)
         .block_size(128)
-        .max_seqs_per_batch(2)
         .enable_prefix_cache(true)
         .enable_host_offload(true)
         .share_fabric_host_storage(true);
@@ -1642,10 +1615,7 @@ TEST(SchedulerPolicyTest, UnifiedHostCopyBudgetUsesInstanceOptions) {
           .enable_latency_aware_schedule(latency_aware)
           .enable_control_h2d_block_num(control_h2d);
       KVCacheManager::Options cache_options;
-      cache_options.num_blocks(16)
-          .block_size(128)
-          .max_seqs_per_batch(4)
-          .enable_prefix_cache(true);
+      cache_options.num_blocks(16).block_size(128).enable_prefix_cache(true);
       FakeEngine engine(
           std::make_unique<HostRestoreKVCacheManager>(cache_options));
       TestableContinuousScheduler scheduler(&engine, options);
@@ -1889,7 +1859,6 @@ TEST(SchedulerPolicyTest, DecodeRestoreWaitsOutsideTheBatch) {
   cache.num_blocks(16)
       .host_num_blocks(32)
       .block_size(128)
-      .max_seqs_per_batch(4)
       .enable_prefix_cache(true)
       .enable_host_offload(true)
       .share_fabric_host_storage(true);
@@ -2161,7 +2130,6 @@ TEST_P(PendingVmmBatchPolicyTest, RetainsRequestsUntilBatchReleasesBlocks) {
   KVCacheManager::Options block_options;
   block_options.num_blocks_ = 8;
   block_options.block_size_ = 128;
-  block_options.max_seqs_per_batch_ = 16;
   block_options.enable_prefix_cache_ = false;
   KVCacheManager kv_cache_manager(block_options, /*dp_size=*/1);
   const int32_t pending_tokens = kv_cache_manager.num_free_blocks().front() *
@@ -2352,7 +2320,6 @@ TEST(SchedulerPolicyTest,
   KVCacheManager::Options prefix_cache_options;
   prefix_cache_options.num_blocks_ = 4;
   prefix_cache_options.block_size_ = 128;
-  prefix_cache_options.max_seqs_per_batch_ = 16;
   KVCacheManager prefix_cache_pool(prefix_cache_options, /*dp_size=*/1);
 
   std::vector<std::shared_ptr<Request>> requests =
@@ -2866,7 +2833,6 @@ TEST(SchedulerPolicyTest, ResourceNotEnough) {
     auto engine = std::make_unique<FakeEngine>(16, 16);
     auto scheduler =
         std::make_unique<TestableContinuousScheduler>(engine.get(), opt);
-    EXPECT_TRUE(scheduler != nullptr);
 
     // request prompt len: 100
     auto requests =
@@ -2886,7 +2852,6 @@ TEST(SchedulerPolicyTest, ResourceNotEnough) {
     auto engine = std::make_unique<FakeEngine>(2, 8);
     auto scheduler =
         std::make_unique<TestableContinuousScheduler>(engine.get(), opt);
-    EXPECT_TRUE(scheduler != nullptr);
 
     // request prompt len: 1000
     auto requests = generate_request(
@@ -2923,7 +2888,6 @@ TEST(SchedulerPolicyTest, NormalSchedule) {
   auto engine = std::make_unique<FakeEngine>(block_num, block_size);
   auto scheduler =
       std::make_unique<TestableContinuousScheduler>(engine.get(), opt);
-  EXPECT_TRUE(scheduler != nullptr);
 
   // 1. schedule some new prefill requests
   auto requests = generate_request(
@@ -3010,7 +2974,6 @@ TEST(SchedulerPolicyTest, PreemptSchedule) {
   auto engine = std::make_unique<FakeEngine>(block_num, block_size);
   auto scheduler =
       std::make_unique<TestableContinuousScheduler>(engine.get(), opt);
-  EXPECT_TRUE(scheduler != nullptr);
 
   std::vector<std::shared_ptr<Request>> running_requests;
 
@@ -3071,7 +3034,6 @@ TEST(SchedulerPolicyTest, PrioritySchedule) {
   auto engine = std::make_unique<FakeEngine>(block_num, block_size);
   auto scheduler =
       std::make_unique<TestableContinuousScheduler>(engine.get(), opt);
-  EXPECT_TRUE(scheduler != nullptr);
 
   std::vector<std::shared_ptr<Request>> running_requests;
 
@@ -3142,7 +3104,6 @@ TEST(SchedulerPolicyTest, LatencySchedule) {
   auto engine = std::make_unique<FakeEngine>(block_num, block_size);
   auto scheduler =
       std::make_unique<TestableContinuousScheduler>(engine.get(), opt);
-  EXPECT_TRUE(scheduler != nullptr);
 
   // manually created profile data for y=0.5x^2+10x
   std::vector<std::pair<int32_t, double>> created_profile_data = {
@@ -3217,7 +3178,6 @@ TEST(SchedulerPolicyTest, FullFootprintAdmissionGate) {
   auto engine = std::make_unique<FakeEngine>(block_num, block_size);
   auto scheduler =
       std::make_unique<TestableContinuousScheduler>(engine.get(), opt);
-  ASSERT_NE(scheduler.get(), nullptr);
 
   // A (8 tokens = 2 blocks footprint), B (32 tokens = 8 blocks footprint).
   auto requests =
@@ -3254,7 +3214,6 @@ TEST(SchedulerPolicyTest, FullFootprintAdmitsBothWhenFits) {
   auto engine = std::make_unique<FakeEngine>(block_num, block_size);
   auto scheduler =
       std::make_unique<TestableContinuousScheduler>(engine.get(), opt);
-  ASSERT_NE(scheduler.get(), nullptr);
 
   auto requests =
       generate_request({8, 8}, {10, 10}, std::nullopt, std::nullopt, 10000);
@@ -3347,8 +3306,6 @@ TEST(SchedulerPolicyTest,
       .block_size(4)
       .swa_num_blocks(3)
       .swa_blocks_per_seq(2)
-      .max_tokens_per_batch(12)
-      .max_seqs_per_batch(3)
       .enable_prefix_cache(false)
       .grouped_partitions(test::grouped_cache_partitions(
           /*block_size=*/4, /*window_size=*/8, /*histories=*/{{4, true}}));
@@ -4526,7 +4483,6 @@ TEST(SchedulerPolicyTest, FcfsDecodeHandoffAndTerminalCleanup) {
   KVCacheManager::Options pool_options;
   pool_options.num_blocks_ = 64;
   pool_options.block_size_ = 128;
-  pool_options.max_seqs_per_batch_ = 1;
   pool_options.enable_prefix_cache_ = true;
   KVCacheManager kv_cache_manager(pool_options, /*dp_size=*/1);
 

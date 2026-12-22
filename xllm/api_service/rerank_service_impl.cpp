@@ -79,19 +79,10 @@ void RerankContext::finalize() {
   call->write_and_finish(response);
 }
 
-RerankServiceImpl::RerankServiceImpl(
-    Master* master,
-    const std::vector<std::string>& models,
-    std::shared_ptr<MasterManager> master_manager)
-    : APIServiceImpl(models), master_manager_(std::move(master_manager)) {
-  CHECK(master != nullptr);
-  CHECK(master_manager_ != nullptr);
-}
-
-void RerankServiceImpl::process_async_impl(std::shared_ptr<RerankCall> call) {
+void RerankServiceImpl::process_async(std::shared_ptr<RerankCall> call) {
   const auto& rpc_request = call->request();
   const auto& model = rpc_request.model();
-  auto master = master_manager_->find_llm_master(model);
+  auto* master = master_manager_.find_llm_master(model);
   if (!master) {
     call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
     return;

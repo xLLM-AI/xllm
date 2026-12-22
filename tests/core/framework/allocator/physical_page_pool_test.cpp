@@ -575,7 +575,6 @@ TEST_F(PhysicalPagePoolTest, PhysicalGrowthUsesLiveBudgetIndependentOfRatio) {
   ASSERT_TRUE(pool_.reset());
   init_pool(capacity.maximum_bytes / kPageSize,
             capacity.initial_bytes / kPageSize);
-  pool_.set_growth_reserve(capacity.growth_memory_reserve_bytes);
   pool_.set_allocation_headroom(2 * kPageSize);
   pool_.page_factory_ = [this](page_id_t page_id) {
     ++allocation_attempts_;
@@ -602,36 +601,6 @@ TEST_F(PhysicalPagePoolTest, PhysicalGrowthUsesLiveBudgetIndependentOfRatio) {
   ASSERT_EQ(growth_pages.size(), 1);
   EXPECT_EQ(free_bytes_, 6 * kPageSize);
   pool_.batch_put(growth_pages);
-  pool_.batch_put(pages);
-}
-
-TEST_F(PhysicalPagePoolTest, MapsPaddingPagesAfterPersistentStateAllocation) {
-  constexpr int64_t kAvailableBytes = 100 * kPageSize;
-  constexpr int64_t kResidentStateBytes = 60 * kPageSize;
-  constexpr size_t kPaddingPages = 34;
-  const VmmArenaCapacity capacity =
-      calculate_vmm_arena_capacity(kAvailableBytes,
-                                   /*total_memory=*/200 * kPageSize,
-                                   /*max_memory_utilization=*/0.0,
-                                   /*lazy=*/true,
-                                   /*max_cache_size=*/0,
-                                   /*reserved_memory_bytes=*/0,
-                                   kResidentStateBytes);
-  ASSERT_TRUE(pool_.reset());
-  init_pool(capacity.maximum_bytes / kPageSize,
-            capacity.initial_bytes / kPageSize);
-  pool_.set_growth_reserve(capacity.growth_memory_reserve_bytes);
-  // CONV/SSM tensors become resident before the first padding page group.
-  free_bytes_ = kAvailableBytes - kResidentStateBytes;
-  pool_.page_factory_ = [this](page_id_t page_id) {
-    free_bytes_ -= kPageSize;
-    return pool_.make_page(page_id);
-  };
-
-  auto pages = pool_.batch_get(kPaddingPages);
-  ASSERT_EQ(pages.size(), kPaddingPages);
-  EXPECT_EQ(pool_.num_committed(), kPaddingPages);
-  EXPECT_EQ(free_bytes_, 6 * kPageSize);
   pool_.batch_put(pages);
 }
 

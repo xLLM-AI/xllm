@@ -40,48 +40,31 @@ namespace {
 class ModelRoutingService final : public proto::DistributeWorker {
  public:
   void Hello(google::protobuf::RpcController* /*controller*/,
-             const proto::Status* /*request*/,
+             const proto::Status* request,
              proto::Status* response,
              google::protobuf::Closure* done) override {
     brpc::ClosureGuard guard(done);
-    const uint32_t version = advertised_version_.load();
-    if (version != 0) {
-      response->set_cache_allocation_version(version);
-      response->set_supports_draft_cache_allocation(advertised_draft_.load());
-    }
+    EXPECT_EQ(request->cache_allocation_version(), 2u);
+    response->set_cache_allocation_version(advertised_version_.load());
     response->set_ok(true);
   }
 
-  void advertise_allocation_version(uint32_t version,
-                                    bool supports_draft = false) {
-    advertised_version_ = version;
-    advertised_draft_ = supports_draft;
-  }
+  std::atomic<uint32_t> advertised_version_{2};
 
   int32_t draft_allocations() const { return draft_allocations_.load(); }
   int32_t allocations_with_transfer() const {
     return allocations_with_transfer_.load();
   }
-  int32_t legacy_allocations() const { return legacy_allocations_.load(); }
-  int32_t versioned_allocations() const {
-    return versioned_allocations_.load();
-  }
-
   void AllocateKVCache(google::protobuf::RpcController* /*controller*/,
                        const proto::AllocateKVCacheRequest* request,
                        proto::Status* response,
                        google::protobuf::Closure* done) override {
     brpc::ClosureGuard guard(done);
-    if (request->has_allocation()) {
-      ++versioned_allocations_;
-      EXPECT_EQ(request->allocation().version(), 1u);
-    } else {
-      ++legacy_allocations_;
-    }
+    EXPECT_EQ(request->allocation().version(), 2u);
     if (request->has_draft()) {
       ++draft_allocations_;
       EXPECT_EQ(request->allocation().layers_size(), 2);
-      EXPECT_EQ(request->draft().allocation().version(), 1u);
+      EXPECT_EQ(request->draft().allocation().version(), 2u);
       EXPECT_EQ(request->draft().allocation().layers_size(), 1);
       EXPECT_FALSE(request->draft().kv_cache_shape().key_cache_shape().empty());
     }
@@ -215,12 +198,8 @@ class ModelRoutingService final : public proto::DistributeWorker {
 
  private:
   std::atomic<int64_t> last_token_{0};
-  std::atomic<uint32_t> advertised_version_{0};
-  std::atomic<bool> advertised_draft_{false};
   std::atomic<int32_t> draft_allocations_{0};
   std::atomic<int32_t> allocations_with_transfer_{0};
-  std::atomic<int32_t> legacy_allocations_{0};
-  std::atomic<int32_t> versioned_allocations_{0};
   std::mutex restore_mutex_;
   uint64_t restore_batch_id_ = 0;
   uint32_t registration_count_ = 0;
@@ -277,40 +256,21 @@ KVCacheAllocation make_cache_allocation(CacheNamespace cache_namespace) {
 
 TEST_F(RpcChannelTest, NegotiatesCacheAllocationBeforeSendingMetadata) {
   const auto allocation = make_cache_allocation(CacheNamespace::MAIN);
-  const KVCacheAllocation legacy{allocation.shape, nullptr, nullptr};
-  service_.advertise_allocation_version(/*version=*/1);
   ASSERT_TRUE(channel_.hello());
-  EXPECT_TRUE(channel_.allocate_kv_cache(legacy));
-  EXPECT_EQ(service_.allocations_with_transfer(), 0);
-  EXPECT_TRUE(channel_.allocate_kv_cache_with_transfer(legacy));
-  EXPECT_EQ(service_.allocations_with_transfer(), 1);
-  EXPECT_EQ(service_.legacy_allocations(), 2);
   EXPECT_TRUE(channel_.allocate_kv_cache(allocation));
-  EXPECT_EQ(service_.allocations_with_transfer(), 1);
   EXPECT_TRUE(channel_.allocate_kv_cache_with_transfer(allocation));
-  EXPECT_EQ(service_.allocations_with_transfer(), 2);
-  EXPECT_EQ(service_.versioned_allocations(), 2);
-
-  // A new handshake must discard earlier support. An old worker would
-  // silently accept a request containing fields it does not understand.
-  for (const uint32_t version : {0u, 2u}) {
-    SCOPED_TRACE(version);
-    service_.advertise_allocation_version(version);
-    ASSERT_TRUE(channel_.hello());
-    EXPECT_FALSE(channel_.allocate_kv_cache(allocation));
-    EXPECT_FALSE(channel_.allocate_kv_cache_with_transfer(allocation));
-    EXPECT_TRUE(channel_.allocate_kv_cache(legacy));
-  }
-  EXPECT_EQ(service_.allocations_with_transfer(), 2);
-  EXPECT_EQ(service_.legacy_allocations(), 4);
-  EXPECT_EQ(service_.versioned_allocations(), 2);
+  service_.advertised_version_ = 1;
+  EXPECT_FALSE(channel_.hello());
+  EXPECT_FALSE(channel_.check_health());
+  EXPECT_FALSE(channel_.allocate_kv_cache(allocation));
+  EXPECT_FALSE(channel_.allocate_kv_cache_with_transfer(allocation));
+  EXPECT_EQ(service_.allocations_with_transfer(), 1);
 }
 
 TEST_F(RpcChannelTest, RemoteWorkerNegotiatesDraftBeforeEitherAllocationRpc) {
   auto allocation = make_cache_allocation(CacheNamespace::MAIN);
   allocation.draft = std::make_shared<const KVCacheAllocation>(
       make_cache_allocation(CacheNamespace::SPEC_DRAFT));
-  service_.advertise_allocation_version(/*version=*/1, /*supports_draft=*/true);
   const std::string address =
       butil::endpoint2str(server_.listen_address()).c_str();
   runtime::Options options;
@@ -329,14 +289,6 @@ TEST_F(RpcChannelTest, RemoteWorkerNegotiatesDraftBeforeEitherAllocationRpc) {
   EXPECT_TRUE(worker.allocate_kv_cache_with_transfer_async(allocation).get());
   EXPECT_EQ(service_.draft_allocations(), 2);
   EXPECT_EQ(service_.allocations_with_transfer(), 1);
-
-  // The first v1 workers understand only the target layout.
-  service_.advertise_allocation_version(/*version=*/1);
-  ASSERT_TRUE(worker.wait_for_server_ready(address));
-  EXPECT_FALSE(worker.allocate_kv_cache_async(allocation).get());
-  EXPECT_FALSE(worker.allocate_kv_cache_with_transfer_async(allocation).get());
-  EXPECT_EQ(service_.versioned_allocations(), 2);
-  EXPECT_EQ(service_.legacy_allocations(), 0);
 }
 
 TEST_F(RpcChannelTest, PreservesBothInputDomainsOnOneForwardChannel) {

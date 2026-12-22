@@ -31,9 +31,6 @@ limitations under the License.
 
 namespace xllm {
 
-class Master;
-class MasterManager;
-
 using RerankCall = NonStreamCall<proto::RerankRequest, proto::RerankResponse>;
 
 struct RerankRequestOutput {
@@ -93,17 +90,15 @@ struct RerankContext {
   void finalize();
 };
 
-class RerankServiceImpl : public APIServiceImpl<RerankCall> {
+class RerankServiceImpl : public APIServiceImpl {
  public:
-  RerankServiceImpl(Master* master,
-                    const std::vector<std::string>& models,
-                    std::shared_ptr<MasterManager> master_manager);
+  using APIServiceImpl::APIServiceImpl;
+  virtual ~RerankServiceImpl() = default;
 
-  virtual void process_async_impl(std::shared_ptr<RerankCall> call);
+  virtual void process_async(std::shared_ptr<RerankCall> call);
 
  protected:
   DISALLOW_COPY_AND_ASSIGN(RerankServiceImpl);
-  std::shared_ptr<MasterManager> master_manager_;
 };
 
 }  // namespace xllm

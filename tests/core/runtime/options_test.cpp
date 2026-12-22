@@ -42,8 +42,6 @@ TEST_F(RuntimeOptionsTest, BlockDiffusionRequiresPythonWhenEnabled) {
   for (const char* algorithm : {"DSpark", "DFlash", "DFlash2"}) {
     options.speculative_algorithm(algorithm);
     EXPECT_DEATH(options.validate_startup(), "requires --model_impl=python");
-    EXPECT_DEATH(options.validate(/*model_type=*/"deepseek_v41"),
-                 "requires --model_impl=python");
   }
   options.model_impl(/*value=*/"py").validate_startup();
 }

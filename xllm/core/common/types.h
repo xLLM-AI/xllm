@@ -162,6 +162,8 @@ struct WeightSegment {
 
   uint64_t offset;  // Offset from GlobalVirtualMemoryRegion base address
   uint64_t size;    // Segment size in bytes
+
+  bool operator==(const WeightSegment&) const = default;
 };
 
 struct InstanceInfo {
@@ -342,6 +344,10 @@ class MasterStatus {
   bool operator==(Value rhs) const { return value_ == rhs; }
   bool operator!=(Value rhs) const { return value_ != rhs; }
 
+  constexpr bool is_sleep() const {
+    return value_ == LIGHT_SLEEP || value_ == DEEP_SLEEP;
+  }
+
   xllm::proto::MasterStatus to_proto() const {
     switch (value_) {
       case WAKEUP:
@@ -364,12 +370,13 @@ class MasterStatus {
 // Options for remote weight wakeup
 struct WakeupOptions {
   MasterStatus master_status = MasterStatus::WAKEUP;
+  uint64_t transition_id = 0;
   std::vector<std::string> remote_addrs;
   // Each remote_addr has a list of weight segments to pull
   // Segments are ordered and should be concatenated at destination
   std::vector<std::vector<WeightSegment>> src_weight_segments;
-  // Model-local sleep generation, assigned by the residency coordinator.
-  uint64_t transition_id = 0;
+
+  bool operator==(const WakeupOptions&) const = default;
 };
 
 }  // namespace xllm

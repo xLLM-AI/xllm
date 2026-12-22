@@ -50,6 +50,7 @@ class ShmFallbackService final : public proto::DistributeWorker {
              proto::Status* response,
              google::protobuf::Closure* done) override {
     brpc::ClosureGuard guard(done);
+    response->set_cache_allocation_version(0);
     response->set_ok(true);
   }
 

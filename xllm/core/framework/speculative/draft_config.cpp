@@ -28,6 +28,7 @@ limitations under the License.
 #include "core/framework/config/speculative_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_type.h"
+#include "core/runtime/options.h"
 #include "core/util/json_reader.h"
 
 namespace xllm {
@@ -217,21 +218,16 @@ std::vector<int32_t> capture_layers_from_config(const JsonReader& reader) {
   return capture_layer_ids;
 }
 
-}  // namespace
-
-ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
-                                                std::string_view model_impl,
+ModelArgsAdapter build_draft_model_args_adapter(const runtime::Options& options,
                                                 const ModelArgs* target_args) {
-  if (algorithm.empty()) {
-    return {};
-  }
-
+  const auto& algorithm = options.speculative_algorithm();
   return [is_mtp = SpeculativeConfig::is_mtp_algorithm(algorithm),
           is_eagle3 = SpeculativeConfig::is_eagle3_algorithm(algorithm),
           is_dspark = SpeculativeConfig::is_dspark_algorithm(algorithm),
           is_block_diffusion =
               SpeculativeConfig::is_block_diffusion_algorithm(algorithm),
-          is_python_model = ModelConfig::is_python_model_impl(model_impl),
+          is_python_model =
+              ModelConfig::is_python_model_impl(options.model_impl()),
           is_dflash2 = SpeculativeConfig::is_dflash2_algorithm(algorithm),
           target_args](ModelArgs& args, const JsonReader& config) {
     if (is_eagle3) {
@@ -266,6 +262,8 @@ ModelArgsAdapter build_draft_model_args_adapter(std::string_view algorithm,
   };
 }
 
+}  // namespace
+
 void apply_block_diffusion_target_config(ModelArgs& args,
                                          const std::string& draft_model_path) {
   JsonReader reader;
@@ -294,14 +292,19 @@ void apply_block_diffusion_target_config(ModelArgs& args,
   args.layers_to_capture(std::move(capture_layer_ids));
 }
 
-ModelArgsAdapter build_target_model_args_adapter(
-    [[maybe_unused]] std::string_view algorithm,
-    const std::optional<std::string>& draft_model_path) {
-  if (!draft_model_path || draft_model_path->empty()) {
+ModelArgsAdapter build_model_args_adapter(const runtime::Options& options,
+                                          const ModelArgs* target_args) {
+  const auto& algorithm = options.speculative_algorithm();
+  if (algorithm.empty()) {
     return {};
   }
+  if (options.is_draft_engine()) {
+    return build_draft_model_args_adapter(options, target_args);
+  }
 #if defined(USE_NPU)
-  if (SpeculativeConfig::is_eagle3_algorithm(algorithm)) {
+  const auto& draft_model_path = options.draft_model_path();
+  if (draft_model_path && !draft_model_path->empty() &&
+      SpeculativeConfig::is_eagle3_algorithm(algorithm)) {
     return [path = *draft_model_path](ModelArgs& args, const JsonReader&) {
       if (!args.layers_to_capture().empty()) {
         return;

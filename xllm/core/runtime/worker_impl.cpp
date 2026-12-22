@@ -333,7 +333,7 @@ void WorkerImpl::configure_shared_kv_allocation(
 
 std::shared_ptr<const ModelCacheLayout> WorkerImpl::resolve_cache_layout(
     const KVCacheShape& shape,
-    std::optional<bool> use_npu_nz_layout,
+    bool use_npu_nz_layout,
     CacheNamespace cache_namespace) const {
   if (cache_namespace != options_.cache_namespace()) {
     return nullptr;
@@ -1236,13 +1236,6 @@ bool WorkerImpl::wakeup(const WakeupOptions& options) {
 
 #if defined(USE_NPU)
 bool WorkerImpl::wakeup_from_remote_weights(const WakeupOptions& options) {
-  if (options.src_weight_segments.size() != options.remote_addrs.size()) {
-    LOG(ERROR) << "remote_addrs and src_weight_segments size mismatch: "
-               << options.remote_addrs.size() << " vs "
-               << options.src_weight_segments.size();
-    return false;
-  }
-
   auto& memory_resources = WorkerMemoryResources::get_instance();
   const std::optional<WeightAllocationInfo> weight_allocation =
       memory_resources.get_weight_allocation_info(options_.model_id());
@@ -1305,16 +1298,9 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
                                  int32_t random_seed,
                                  MasterStatus master_status) {
   const bool is_draft = options_.is_draft_engine();
-  ModelArgsAdapter adapt_args;
-  if (is_draft) {
-    adapt_args = build_draft_model_args_adapter(
-        options_.speculative_algorithm(), options_.model_impl());
-  } else if (options_.num_speculative_tokens() > 0) {
-    adapt_args = build_target_model_args_adapter(
-        options_.speculative_algorithm(), options_.draft_model_path());
-  }
-  auto model_loader = ModelLoader::create(
-      model_weights_path, options_.multimodal(), std::move(adapt_args));
+  auto model_loader = ModelLoader::create(model_weights_path,
+                                          options_.multimodal(),
+                                          build_model_args_adapter(options_));
   ModelArgs args = model_loader->model_args();
   options_.validate(args.model_type(), parallel_args_);
   validate_shared_kv_cache_config(args, options_, parallel_args_);
@@ -1325,18 +1311,7 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
   torch::ScalarType dtype = util::parse_dtype(args.dtype(), device_);
 
   if (tokenizer) {
-    const int64_t tokenizer_vocab_size = tokenizer->vocab_size();
-    int64_t model_vocab_size = args.vocab_size();
-    // use tokenizer vocab size if model vocab size is not set
-    if (model_vocab_size <= 0) {
-      LOG(WARNING)
-          << "Model vocab size is not set, using tokenizer vocab size: "
-          << tokenizer_vocab_size;
-      args.vocab_size(tokenizer_vocab_size);
-    } else if (tokenizer_vocab_size > model_vocab_size) {
-      LOG(WARNING) << "Unsafe vocab mismatch: tokenizer: "
-                   << tokenizer_vocab_size << ", model: " << model_vocab_size;
-    }
+    args.token_embedding_args().resolve_vocab_size(tokenizer->vocab_size());
   }
   if (options_.num_speculative_tokens() > 0 && !is_draft &&
       SpeculativeConfig::is_block_diffusion_algorithm(

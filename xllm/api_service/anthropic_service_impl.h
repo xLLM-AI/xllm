@@ -16,41 +16,20 @@ limitations under the License.
 #pragma once
 
 #include <memory>
-#include <type_traits>
 
 #include "anthropic.pb.h"
-#include "api_service/api_service_impl.h"
 #include "api_service/stream_call.h"
 
 namespace xllm {
 
-class MasterManager;
-class Master;
+class LLMMaster;
 
-// Specialize is_stream_call for AnthropicCall to recognize it as a stream call
-template <>
-struct is_stream_call<AnthropicCall> : std::true_type {};
-
-class AnthropicServiceImpl final : public APIServiceImpl<AnthropicCall> {
+class AnthropicServiceImpl final {
  public:
-  AnthropicServiceImpl(Master* master,
-                       const std::vector<std::string>& models,
-                       std::shared_ptr<MasterManager> master_manager);
-
-  void process_async_impl(std::shared_ptr<AnthropicCall> call) override;
-  void count_tokens(std::shared_ptr<AnthropicCall> call);
-  Status validate_backend(const proto::AnthropicMessagesRequest& request,
-                          bool count_tokens) const;
-  bool supports_model(const std::string& model) const {
-    return models_.contains(model);
-  }
-
- private:
-  DISALLOW_COPY_AND_ASSIGN(AnthropicServiceImpl);
-
-  std::shared_ptr<MasterManager> master_manager_;
-  const std::string tool_call_parser_format_;
-  const std::string reasoning_parser_format_;
+  static void process_async(std::shared_ptr<AnthropicCall> call,
+                            LLMMaster* model_master);
+  static void count_tokens(std::shared_ptr<AnthropicCall> call,
+                           LLMMaster* model_master);
 };
 
 }  // namespace xllm

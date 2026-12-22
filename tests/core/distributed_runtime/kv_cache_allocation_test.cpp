@@ -53,7 +53,6 @@ class KVCacheAllocationTest : public ::testing::Test {
             const ModelArgs& args,
             KVCacheAllocation& allocation) {
     auto& shape = allocation.shape;
-    ASSERT_TRUE(request.has_allocation());
     ASSERT_TRUE(codec_.decode(request, &shape).ok());
     const ParallelArgs parallel(
         /*rank=*/0, /*world_size=*/1, /*process_group=*/nullptr);
@@ -93,17 +92,17 @@ TEST_F(KVCacheAllocationTest, SharedDraftBindsLocalLayersInTargetArena) {
   KVCachePlan plan;
   auto draft_estimate = estimate_;
   draft_estimate.cache_namespace = CacheNamespace::SPEC_DRAFT;
-  plan.draft_capacity = KVCacheEstimator(draft).estimate(draft_estimate);
+  plan.draft_capacity = estimate_kv_cache_capacity(draft, draft_estimate);
   estimate_.enable_shared_kv_cache = true;
   estimate_.num_speculative_tokens = 1;
-  plan.capacity = plan_shared_static_kv_cache(
-      KVCacheEstimator(target).estimate(estimate_), *plan.draft_capacity);
+  plan.capacity = estimate_speculative_kv_cache_capacity(
+      estimate_kv_cache_capacity(target, estimate_), *plan.draft_capacity);
   ASSERT_NO_FATAL_FAILURE(send(plan));
 
   KVCacheAllocation main_cache;
   ASSERT_NO_FATAL_FAILURE(bind(request_, target, main_cache));
   ASSERT_TRUE(request_.has_draft());
-  worker_.cache_namespace(CacheNamespace::SPEC_DRAFT);
+  worker_.is_draft_engine(true);
   KVCacheAllocation draft_cache;
   ASSERT_NO_FATAL_FAILURE(bind(request_.draft(), draft, draft_cache));
   const auto& target_shape = main_cache.shape;
@@ -188,7 +187,7 @@ TEST_F(KVCacheAllocationTest,
   ASSERT_NO_FATAL_FAILURE(send(plan));
   KVCacheAllocation main_cache;
   ASSERT_NO_FATAL_FAILURE(bind(request_, target, main_cache));
-  worker_.cache_namespace(CacheNamespace::SPEC_DRAFT);
+  worker_.is_draft_engine(true);
   KVCacheAllocation draft_cache;
   ASSERT_NO_FATAL_FAILURE(bind(request_.draft(), draft, draft_cache));
   EXPECT_EQ(draft_cache.layout->num_layers(), 1);
@@ -215,7 +214,7 @@ TEST_F(KVCacheAllocationTest, SharedKPoolBindsDraftTailToTargetSlots) {
       .index_kpool_always_select_tail(true);
   estimate_.max_seqs_per_batch = 3;
   estimate_.num_speculative_tokens = 2;
-  const auto capacity = KVCacheEstimator(target).estimate(estimate_);
+  const auto capacity = estimate_kv_cache_capacity(target, estimate_);
   ASSERT_EQ(capacity.kpool_tail_len(), 6);
 
   ModelArgs draft = target;
@@ -224,13 +223,14 @@ TEST_F(KVCacheAllocationTest, SharedKPoolBindsDraftTailToTargetSlots) {
   draft_estimate.cache_namespace = CacheNamespace::SPEC_DRAFT;
   draft_estimate.max_seqs_per_batch = 1;
   draft_estimate.shared_kpool_tail_len = capacity.kpool_tail_len();
-  worker_.cache_namespace(CacheNamespace::SPEC_DRAFT);
+  worker_.is_draft_engine(true);
   for (const int32_t pool : {4, 8}) {
     SCOPED_TRACE(pool);
     draft.index_kpool(pool);
     KVCachePlan plan;
-    plan.draft_capacity = KVCacheEstimator(draft).estimate(draft_estimate);
-    plan.capacity = plan_shared_kpool(capacity, *plan.draft_capacity, draft);
+    plan.draft_capacity = estimate_kv_cache_capacity(draft, draft_estimate);
+    plan.capacity =
+        estimate_speculative_kv_cache_capacity(capacity, *plan.draft_capacity);
     ASSERT_NO_FATAL_FAILURE(send(plan));
 
     KVCacheAllocation draft_cache;
@@ -258,7 +258,7 @@ TEST_F(KVCacheAllocationTest, NegotiatedPackingOverridesWorkerPrefixSetting) {
     estimate_.use_npu_nz_layout = nz;
     worker_.enable_prefix_cache(!nz);
     KVCachePlan plan;
-    plan.capacity = KVCacheEstimator(args).estimate(estimate_);
+    plan.capacity = estimate_kv_cache_capacity(args, estimate_);
     ASSERT_NO_FATAL_FAILURE(send(plan));
 
     KVCacheAllocation allocation;

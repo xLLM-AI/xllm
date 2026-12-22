@@ -25,16 +25,14 @@ namespace xllm {
 
 class KVCacheAllocationCodec final {
  public:
-  static constexpr uint32_t kVersion = 1;
+  static constexpr uint32_t kVersion = 2;
 
-  // A null layout preserves the shape-only wire format.
   Status encode(const KVCacheAllocation& allocation,
                 proto::AllocateKVCacheRequest* request) const;
 
   Status decode(const proto::AllocateKVCacheRequest& request,
                 KVCacheShape* shape) const;
 
-  // Versioned requests must describe exactly the storage the worker would bind.
   Status validate(const proto::KVCacheAllocation& allocation,
                   const ModelCacheLayout& layout) const;
 

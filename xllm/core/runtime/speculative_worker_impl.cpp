@@ -107,9 +107,12 @@ void scale_decode_parallel_token_counts(ModelParams& params,
 
 SpeculativeWorkerImpl::SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
                                              const torch::Device& device,
-                                             const runtime::Options& options,
-                                             runtime::Options target_options)
+                                             const runtime::Options& options)
     : WorkerImpl(parallel_args, device, options, parallel_args.dp_size() > 1) {
+  auto target_options = options;
+  if (options.draft_model_path()) {
+    target_options.enable_graph_aux_hidden_states(true);
+  }
   target_options.enable_schedule_overlap(/*enable_schedule_overlap=*/false);
   auto prepare_input = [this](ForwardInput& input) {
     ::xllm::prepare_dummy_input(input, *impl_);

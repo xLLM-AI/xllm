@@ -77,11 +77,10 @@ message StreamOptions{
 
 message Status {
   bool ok = 1;
-  // Only DistributeWorker.Hello advertises the allocation format it reads.
-  // Absence means the peer understands shape-only requests.
+  // Hello requires an explicit version. Zero denotes a worker without KV cache.
+  // V2 reports raw memory and requires explicit target and draft layouts.
   optional uint32 cache_allocation_version = 2;
-  // Earlier v1 readers accept only the target layout.
-  bool supports_draft_cache_allocation = 3;
+  reserved 3;
 }
 
 message Routing {

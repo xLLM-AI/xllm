@@ -41,9 +41,9 @@ class XllmServer final {
   XllmServer();
   ~XllmServer();
 
-  bool start(Master& master);
+  bool start(std::unique_ptr<Master> master);
 
-  bool add_control_service(Master& master);
+  bool add_api_service(std::unique_ptr<Master> master);
   bool add_http_service(google::protobuf::Service& service,
                         const std::string& routes);
   bool start_http();
@@ -72,7 +72,6 @@ class XllmServer final {
  private:
   DISALLOW_COPY_AND_ASSIGN(XllmServer);
   static brpc::ServerOptions make_server_options();
-  bool add_api_service(Master& master, const std::string& routes);
   bool create_server(google::protobuf::Service* service,
                      const std::string& addr,
                      int port,

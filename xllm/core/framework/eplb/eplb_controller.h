@@ -48,10 +48,6 @@ class EplbController final {
   EplbController(const EplbController&) = delete;
   EplbController& operator=(const EplbController&) = delete;
 
-  // EPLB requires every worker result because each worker owns a different
-  // physical expert shard.
-  bool requires_all_worker_results() const { return true; }
-
   // Adds the current EPLB command and one global decode mask to every DP
   // input. The caller supplies only batch facts; all EPLB representation
   // details stay inside the controller.

@@ -56,8 +56,7 @@ class SpeculativeWorkerImpl : public WorkerImpl {
  protected:
   SpeculativeWorkerImpl(const ParallelArgs& parallel_args,
                         const torch::Device& device,
-                        const runtime::Options& options,
-                        runtime::Options target_options);
+                        const runtime::Options& options);
 
  public:
   // initialize model, cache manager. blocking call
@@ -88,7 +87,7 @@ class SpeculativeWorkerImpl : public WorkerImpl {
 
   std::shared_ptr<const ModelCacheLayout> resolve_cache_layout(
       const KVCacheShape& shape,
-      std::optional<bool> use_npu_nz_layout,
+      bool use_npu_nz_layout,
       CacheNamespace cache_namespace) const override {
     return impl_->resolve_cache_layout(
         shape, use_npu_nz_layout, cache_namespace);

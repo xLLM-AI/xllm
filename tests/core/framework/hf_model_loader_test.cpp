@@ -42,6 +42,7 @@ limitations under the License.
 #include "core/kv_cache/layout/model_cache_layout.h"
 #include "core/platform/device.h"
 #include "core/platform/platform.h"
+#include "core/runtime/options.h"
 #include "core/util/json_reader.h"
 #include "core/util/utils.h"
 #include "models/model_registry.h"
@@ -49,6 +50,14 @@ limitations under the License.
 namespace xllm {
 
 namespace {
+
+ModelArgsAdapter draft_adapter(const std::string& algorithm,
+                               const std::string& model_impl = {}) {
+  runtime::Options options;
+  options.is_draft_engine(true).speculative_algorithm(algorithm).model_impl(
+      model_impl);
+  return build_model_args_adapter(options);
+}
 
 class CheckpointLoaderTest : public ::testing::Test {
  protected:
@@ -109,12 +118,13 @@ TEST_F(CheckpointLoaderTest, ReadsSpeculatorsCaptureLayerBoundaries) {
 }
 
 #if defined(USE_NPU)
-TEST_F(CheckpointLoaderTest, EagleTargetCaptureUsesCheckpointBoundaries) {
+TEST_F(CheckpointLoaderTest, EagleTargetCaptureHonorsConfigAndExplicitLayers) {
   std::ofstream(model_path_ / "config.json")
       << R"json({"eagle_aux_hidden_state_layer_ids":[2,32,61]})json";
-  const auto adapt_args = build_target_model_args_adapter(
-      /*algorithm=*/"Eagle3", model_path_.string());
-  ASSERT_TRUE(adapt_args);
+  runtime::Options options;
+  options.speculative_algorithm("Eagle3").draft_model_path(
+      model_path_.string());
+  const auto adapt_args = build_model_args_adapter(options);
   JsonReader target_config;
   for (const char* model_type : {"qwen3_5_text", "qwen3_5"}) {
     ModelArgs args;
@@ -123,14 +133,8 @@ TEST_F(CheckpointLoaderTest, EagleTargetCaptureUsesCheckpointBoundaries) {
     EXPECT_EQ(args.layers_to_capture(), (std::vector<int32_t>{1, 31, 60}));
     EXPECT_EQ(AuxHiddenCapture::aux_hidden_dim(args), 24);
   }
-}
 
-TEST_F(CheckpointLoaderTest, EagleTargetCaptureDefaultsAndExplicitLayers) {
   std::ofstream(model_path_ / "config.json") << "{}";
-  const auto adapt_args = build_target_model_args_adapter(
-      /*algorithm=*/"Eagle3", model_path_.string());
-  ASSERT_TRUE(adapt_args);
-  JsonReader target_config;
   ModelArgs args;
   args.n_layers(32).hidden_size(8);
   adapt_args(args, target_config);
@@ -618,8 +622,7 @@ TEST(HFModelLoaderTest, AppendedMtpDoesNotInheritBackboneIndexerSharing) {
       .index_head_dim(16)
       .index_topk(8)
       .index_topk_pattern("FSFS");
-  const auto adapt = build_draft_model_args_adapter(/*algorithm=*/"mtp",
-                                                    /*model_impl=*/"python");
+  const auto adapt = draft_adapter("mtp", "python");
   JsonReader config;
   ASSERT_TRUE(config.parse_text("{}"));
   adapt(args, config);
@@ -654,8 +657,7 @@ TEST_F(CheckpointLoaderTest, ResolvesGlmPagedAttentionLabels) {
 }
 
 TEST_F(CheckpointLoaderTest, Glm5NextAppendedMtpMatchesExportedCacheLayout) {
-  const auto adapt_args =
-      build_draft_model_args_adapter(/*algorithm=*/"mTp", /*model_impl=*/{});
+  const auto adapt_args = draft_adapter("mTp");
   std::ofstream(model_path_ / "config.json") << R"json({
     "model_type": "glm5_3_flash",
     "text_config": {
@@ -703,7 +705,6 @@ TEST_F(CheckpointLoaderTest, Glm5NextAppendedMtpMatchesExportedCacheLayout) {
   cache_options.cache_size_in_bytes = 1024 * 1024;
   cache_options.block_size = 128;
   cache_options.world_size = 8;
-  cache_options.n_local_kv_heads = 8;
   cache_options.max_seqs_per_batch = 16;
   const KVCacheCapacity exported_capacity =
       estimate_kv_cache_capacity(exported_args, cache_options);
@@ -713,7 +714,6 @@ TEST_F(CheckpointLoaderTest, Glm5NextAppendedMtpMatchesExportedCacheLayout) {
       exported_capacity, exported_args, cache_options.world_size);
   const KVCacheShape appended_shape(
       appended_capacity, appended_args, cache_options.world_size);
-  EXPECT_EQ(appended_capacity.n_layers(), 1);
   EXPECT_EQ(appended_capacity.linear_cache_size_in_bytes(), 0);
   EXPECT_GT(appended_capacity.n_blocks(), 0);
   EXPECT_EQ(appended_capacity.n_blocks(), exported_capacity.n_blocks());
@@ -733,8 +733,7 @@ TEST_F(CheckpointLoaderTest, Glm5NextNativeMtpRejectsUnsupportedLayerCount) {
       "linear_attn_config": {"num_heads": 64, "head_dim": 128}
     }
   })json";
-  const auto adapt_args =
-      build_draft_model_args_adapter(/*algorithm=*/"MTP", /*model_impl=*/{});
+  const auto adapt_args = draft_adapter("MTP");
   EXPECT_DEATH(ModelLoader::create(
                    model_path_.string(), /*multimodal=*/false, adapt_args),
                "exactly one");
@@ -781,8 +780,7 @@ TEST_F(CheckpointLoaderTest, Glm5DSparkSpeculatorsArgsPreserveMlaGeometry) {
 #endif
 
 TEST_F(CheckpointLoaderTest, Qwen3DSparkLoadsSlidingWindow) {
-  const auto adapt_args =
-      build_draft_model_args_adapter(/*algorithm=*/"dspark", /*model_impl=*/{});
+  const auto adapt_args = draft_adapter("dspark");
   using Case = std::tuple<int32_t, std::optional<bool>, int32_t>;
   for (const auto& [sliding_window, causal, expected_window] :
        {Case{2048, std::nullopt, 2048}, Case{-1, true, 0}}) {
@@ -921,8 +919,7 @@ TEST_F(CheckpointLoaderTest, DeepseekV4DSparkModelArgsFrom0731Config) {
       "dspark_target_layer_ids": [40, 41, 42]
     }
   )json";
-  const auto adapt_args =
-      build_draft_model_args_adapter(/*algorithm=*/"dspark", /*model_impl=*/{});
+  const auto adapt_args = draft_adapter("dspark");
   auto loader = ModelLoader::create(
       model_path_.string(), /*multimodal=*/false, adapt_args);
   const auto& args = loader->model_args();
@@ -959,8 +956,7 @@ TEST(HFModelLoaderTest, DeepseekV41ModelArgsFromConfig) {
   EXPECT_EQ(args.num_nextn_predict_layers(), 2);
 #if defined(USE_NPU)
   EXPECT_TRUE(args.enable_swa_bounded_replay());
-  const auto adapt = build_draft_model_args_adapter(/*algorithm=*/"dspark",
-                                                    /*model_impl=*/"python");
+  const auto adapt = draft_adapter("dspark", "python");
   adapt(args, reader);
   EXPECT_EQ(args.model_type(), "deepseek_v41_dspark");
   EXPECT_FALSE(args.enable_swa_bounded_replay());
@@ -1051,8 +1047,7 @@ TEST_F(CheckpointLoaderTest, Qwen35MtpUsesFullAttentionPredictionLayers) {
                               "linear_attention",
                               "linear_attention",
                               "full_attention"}}}}};
-    const auto adapt_args =
-        build_draft_model_args_adapter(/*algorithm=*/"mTp", /*model_impl=*/{});
+    const auto adapt_args = draft_adapter("mTp");
     auto loader = ModelLoader::create(
         model_path_.string(), /*multimodal=*/false, adapt_args);
     const ModelArgs& args = loader->model_args();

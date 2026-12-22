@@ -110,12 +110,6 @@ std::string get_finish_reason(const SequenceOutput& output) {
                                      : kEmptyLogprobsFinishReason;
 }
 
-uint32_t get_requested_logprobs(const proto::SampleRequest& request) {
-  return request.has_logprobs()
-             ? request.logprobs()
-             : sample_service_internal::kDefaultSampleLogprobs;
-}
-
 }  // namespace
 
 namespace sample_service_internal {
@@ -258,15 +252,6 @@ bool build_response(const std::string& request_id,
 
 }  // namespace sample_service_internal
 
-SampleServiceImpl::SampleServiceImpl(
-    Master* master,
-    const std::vector<std::string>& models,
-    std::shared_ptr<MasterManager> master_manager)
-    : APIServiceImpl(models), master_manager_(std::move(master_manager)) {
-  CHECK(master != nullptr);
-  CHECK(master_manager_ != nullptr);
-}
-
 bool SampleServiceImpl::process_request(const proto::SampleRequest& request,
                                         proto::SampleResponse* response,
                                         Status* status) const {
@@ -279,7 +264,7 @@ bool SampleServiceImpl::process_request(const proto::SampleRequest& request,
     return false;
   }
 
-  auto master = master_manager_->find_llm_master(request.model());
+  auto* master = master_manager_.find_llm_master(request.model());
   if (!master) {
     *status = Status(StatusCode::UNKNOWN, "Model not supported");
     return false;
@@ -323,7 +308,6 @@ bool SampleServiceImpl::process_request(const proto::SampleRequest& request,
   std::mutex mu;
   std::condition_variable cv;
   const auto request_id = request_params.request_id;
-  const size_t match_count = request_params.sample_slots.size();
   const auto created_time =
       static_cast<uint32_t>(absl::ToUnixSeconds(absl::Now()));
 
@@ -332,7 +316,7 @@ bool SampleServiceImpl::process_request(const proto::SampleRequest& request,
       std::nullopt,
       std::move(request_params),
       std::nullopt,
-      [this, &mu, &cv, &final_output, &has_final_output](
+      [&mu, &cv, &final_output, &has_final_output](
           const RequestOutput& req_output) -> bool {
         req_output.log_request_status();
         const bool is_error =
@@ -374,7 +358,7 @@ bool SampleServiceImpl::process_request(const proto::SampleRequest& request,
   return true;
 }
 
-void SampleServiceImpl::process_async_impl(std::shared_ptr<SampleCall> call) {
+void SampleServiceImpl::process_async(std::shared_ptr<SampleCall> call) {
   const auto& request = call->request();
   Status status = sample_service_internal::validate_request(request);
   if (!status.ok()) {
@@ -382,7 +366,7 @@ void SampleServiceImpl::process_async_impl(std::shared_ptr<SampleCall> call) {
     return;
   }
 
-  auto master = master_manager_->find_llm_master(request.model());
+  auto* master = master_manager_.find_llm_master(request.model());
   if (!master) {
     call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
     return;
@@ -425,7 +409,6 @@ void SampleServiceImpl::process_async_impl(std::shared_ptr<SampleCall> call) {
   }
 
   const auto request_id = request_params.request_id;
-  const size_t match_count = request_params.sample_slots.size();
   const auto created_time =
       static_cast<uint32_t>(absl::ToUnixSeconds(absl::Now()));
 
@@ -434,7 +417,7 @@ void SampleServiceImpl::process_async_impl(std::shared_ptr<SampleCall> call) {
       std::nullopt,
       std::move(request_params),
       call.get(),
-      [call, model = request.model(), request_id, match_count, created_time](
+      [call, model = request.model(), request_id, created_time](
           const RequestOutput& req_output) -> bool {
         req_output.log_request_status();
         if (req_output.status.has_value()) {

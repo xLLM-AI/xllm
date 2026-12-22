@@ -70,7 +70,6 @@ void WorkerServer::create_server(const runtime::Options& options,
                                  std::atomic<bool>& done,
                                  const torch::Device& d,
                                  ParallelArgs startup_parallel_args,
-                                 int32_t local_rank,
                                  WorkerEndpointFactory factory) {
   const auto& master_node_addr = options.master_node_addr().value();
   if (options.enable_offline_inference()) {
@@ -162,17 +161,13 @@ void WorkerServer::create_server(const runtime::Options& options,
                              std::move(input_shm_manager),
                              std::move(output_shm_manager));
   done.store(true);
+  done.notify_one();
 
   // Wait until Ctrl-C is pressed, then Stop() and Join() the server.
   worker_server->run();
 }
 
-void WorkerServer::stop() {
-  bool expected = false;
-  if (!stopped_.compare_exchange_strong(expected, true)) {
-    return;
-  }
-
+WorkerServer::~WorkerServer() {
   auto& registry = ServerRegistry::get_instance();
   auto worker_server = registry.try_get_server(server_name_);
   if (worker_server != nullptr) {
@@ -185,7 +180,6 @@ void WorkerServer::stop() {
   }
 
   stop_spawn_worker();
-  use_spwan_worker_ = false;
 }
 
 void WorkerServer::create_spawn_server(int32_t local_rank,
@@ -365,7 +359,6 @@ void WorkerServer::create_spawn_server(int32_t local_rank,
     LOG(ERROR) << "posix_spawnp failed: " << strerror(status);
     return;
   }
-  use_spwan_worker_ = true;
   spawned_worker_pid_ = pid;
   LOG(INFO) << "Spawn worker success, pid: " << spawned_worker_pid_;
   done.store(true);
@@ -406,7 +399,6 @@ WorkerServer::WorkerServer(int32_t local_worker_idx,
                            bool use_spawn_worker,
                            WorkerEndpointFactory factory)
     : server_name_("DistributeWorkerServer") {
-  options.validate_startup();
   server_name_.append(std::to_string(options.server_idx()));
   server_name_.append("_" + std::to_string(parallel_args.rank()));
   // Eagle3/DFlash targets capture aux hidden states and don't support spawned
@@ -433,7 +425,6 @@ WorkerServer::WorkerServer(int32_t local_worker_idx,
                                                  std::ref(done),
                                                  d,
                                                  parallel_args,
-                                                 local_worker_idx,
                                                  std::move(factory));
 }
 
@@ -484,10 +475,8 @@ bool WorkerServer::sync_master_node(const std::string& master_node_addr,
   return true;
 }
 
-WorkerServer::~WorkerServer() { stop(); }
-
 void WorkerServer::stop_spawn_worker() {
-  if (!use_spwan_worker_ || spawned_worker_pid_ <= 0) {
+  if (spawned_worker_pid_ <= 0) {
     return;
   }
 
@@ -505,8 +494,6 @@ void WorkerServer::stop_spawn_worker() {
     LOG(WARNING) << "waitpid failed for spawn worker pid "
                  << spawned_worker_pid_ << ", errno: " << errno;
   }
-
-  spawned_worker_pid_ = -1;
 }
 
 }  // namespace xllm

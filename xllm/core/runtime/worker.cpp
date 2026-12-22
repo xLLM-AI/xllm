@@ -21,16 +21,11 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/torch.h>
 
-#include <memory>
 #include <optional>
 #include <utility>
 
-#include "common/metrics.h"
 #include "core/common/extension_registry.h"
 #include "core/framework/config/speculative_config.h"
-#include "core/kv_cache/storage/kv_cache.h"
-#include "framework/model/model_params.h"
-#include "framework/state_dict/state_dict.h"
 #include "runtime/dflash2_worker_impl.h"
 #include "runtime/dflash_worker_impl.h"
 #include "runtime/dspark_worker_impl.h"
@@ -40,7 +35,6 @@ limitations under the License.
 #include "runtime/llm_worker_impl.h"
 #include "runtime/mtp_worker_impl.h"
 #include "runtime/suffix_worker_impl.h"
-#include "util/timer.h"
 
 namespace xllm {
 Worker::Worker(const ParallelArgs& parallel_args,
@@ -88,27 +82,11 @@ Worker::~Worker() {
     promise.setValue(folly::unit);
   });
   std::move(future).get();
-  if (impl_ != nullptr) {
-    impl_->drain_pending_execution();
-  }
+  impl_->drain_pending_execution();
   delete impl_;
 }
 
-void Worker::begin_shutdown() {
-  if (impl_ != nullptr) {
-    impl_->begin_shutdown();
-  }
-}
-
-bool Worker::init_model(const std::string& model_weights_path,
-                        int32_t random_seed,
-                        MasterStatus master_status) {
-  return impl_->init_model(model_weights_path, random_seed, master_status);
-}
-
-bool Worker::allocate_kv_cache(const KVCacheAllocation& allocation) {
-  return impl_->allocate_kv_cache(allocation);
-}
+void Worker::begin_shutdown() { impl_->begin_shutdown(); }
 
 void Worker::get_store_key_layout(proto::StoreKeyLayout* layout) {
   impl_->get_hierarchy_kv_transfer()->get_store_key_layout(layout);
@@ -138,10 +116,6 @@ bool Worker::link_p2p(const std::string& remote_addr) {
 
 bool Worker::unlink_p2p(const std::string& remote_addr) {
   return impl_->unlink_p2p(remote_addr);
-}
-
-std::tuple<int64_t, int64_t> Worker::estimate_kv_cache_capacity() {
-  return impl_->estimate_kv_cache_capacity();
 }
 
 folly::SemiFuture<std::optional<ForwardOutput>> Worker::step_async(

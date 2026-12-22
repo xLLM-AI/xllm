@@ -42,6 +42,7 @@ SpawnWorkerServer::SpawnWorkerServer(int32_t local_rank,
                                      const runtime::Options& options,
                                      const std::string& communication_backend,
                                      const std::string& rank_tablefile) {
+  options.validate_startup();
   ExecutionConfig::get_instance().extension_impl(options.extension_impl());
   // Legacy model and layer consumers still read batch limits from this
   // singleton.

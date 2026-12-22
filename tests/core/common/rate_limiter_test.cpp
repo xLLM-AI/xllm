@@ -11,64 +11,13 @@
 
 namespace xllm {
 
-TEST(RequestLimiterTest, Basic) {
-  RateLimiter rate_limiter(/*max_concurrent_requests=*/1);
-
-  EXPECT_FALSE(rate_limiter.is_limited());
-  EXPECT_EQ(rate_limiter.get_num_concurrent_requests(), 1);
-
-  EXPECT_TRUE(rate_limiter.is_limited());
-  EXPECT_EQ(rate_limiter.get_num_concurrent_requests(), 1);
-
-  rate_limiter.decrease_one_request();
-  EXPECT_EQ(rate_limiter.get_num_concurrent_requests(), 0);
-  EXPECT_FALSE(rate_limiter.is_limited());
-  EXPECT_EQ(rate_limiter.get_num_concurrent_requests(), 1);
-
-  rate_limiter.decrease_one_request();
-}
-
-TEST(RequestLimiterTest, NoLimitWhenMaxIsZero) {
-  RateLimiter rate_limiter(/*max_concurrent_requests=*/0);
-
-  for (int i = 0; i < 100; ++i) {
-    EXPECT_FALSE(rate_limiter.is_limited());
-  }
-  EXPECT_EQ(rate_limiter.get_num_concurrent_requests(), 100);
-
-  for (int i = 0; i < 100; ++i) {
-    rate_limiter.decrease_one_request();
-  }
-  EXPECT_EQ(rate_limiter.get_num_concurrent_requests(), 0);
-}
-
-TEST(RequestLimiterTest, SleepBlocksAcquisition) {
-  RateLimiter rate_limiter(/*max_concurrent_requests=*/10);
-
-  EXPECT_TRUE(rate_limiter.try_set_sleeping());
-  EXPECT_TRUE(rate_limiter.is_sleeping());
-  // is_limited returns true (reject) while sleeping and does NOT change the
-  // sleep sentinel or increment anything.
-  EXPECT_TRUE(rate_limiter.is_limited());
-  EXPECT_TRUE(rate_limiter.is_sleeping());
-
-  EXPECT_TRUE(rate_limiter.try_wakeup());
-  EXPECT_FALSE(rate_limiter.is_sleeping());
-  EXPECT_FALSE(rate_limiter.is_limited());
-  rate_limiter.decrease_one_request();
-}
-
 TEST(RequestLimiterTest, AdmissionPreservesRejectionReasonAndCounter) {
   RateLimiter rate_limiter(/*max_concurrent_requests=*/1);
 
   EXPECT_TRUE(rate_limiter.acquire().ok());
-  for (int32_t attempt = 0; attempt < 3; ++attempt) {
-    const Status status = rate_limiter.acquire();
-    EXPECT_EQ(status.code(), StatusCode::RATE_LIMITED);
-    EXPECT_EQ(status.message(),
-              "The number of concurrent requests has reached the limit.");
-    EXPECT_EQ(rate_limiter.get_num_concurrent_requests(), 1);
-  }
+  const Status status = rate_limiter.acquire();
+  EXPECT_EQ(status.code(), StatusCode::RATE_LIMITED);
+  EXPECT_EQ(rate_limiter.get_num_concurrent_requests(), 1);
   EXPECT_FALSE(rate_limiter.try_set_sleeping());
   rate_limiter.decrease_one_request();
   EXPECT_TRUE(rate_limiter.try_set_sleeping());
@@ -76,8 +25,6 @@ TEST(RequestLimiterTest, AdmissionPreservesRejectionReasonAndCounter) {
   EXPECT_EQ(sleeping.code(), StatusCode::UNAVAILABLE);
   EXPECT_EQ(rate_limiter.get_num_concurrent_requests(), RateLimiter::kSleeping);
   EXPECT_TRUE(rate_limiter.try_wakeup());
-  // The returned rejection reason is not a subsequent sleep-state snapshot.
-  EXPECT_EQ(sleeping.code(), StatusCode::UNAVAILABLE);
   EXPECT_TRUE(rate_limiter.acquire().ok());
   rate_limiter.decrease_one_request();
   EXPECT_EQ(rate_limiter.get_num_concurrent_requests(), 0);

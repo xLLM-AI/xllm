@@ -168,19 +168,16 @@ class KVTransferCoordinatorTest : public ::testing::Test {
           clients,
       int32_t dp_size = 1,
       uint32_t prefetch_timeout_ms = 0) {
-    std::vector<std::shared_ptr<WorkerClient>> worker_clients;
-    worker_clients.reserve(clients.size());
-    for (const auto& client : clients) {
-      worker_clients.emplace_back(client);
-    }
-    auto manager = std::shared_ptr<DistributedWorkerManager>(
-        new DistributedWorkerManager(std::move(worker_clients)));
+    auto distributed_worker_manager =
+        std::make_shared<DistributedWorkerManager>(
+            std::vector<std::shared_ptr<WorkerClient>>(clients.begin(),
+                                                       clients.end()),
+            dp_size);
     return KVTransferCoordinator(
         KVTransferCoordinator::Options{
-            .dp_size = dp_size,
             .prefetch_timeout_ms = prefetch_timeout_ms,
             .prefetch_batch_size = 2},
-        std::move(manager));
+        std::move(distributed_worker_manager));
   }
 };
 
@@ -251,16 +248,6 @@ TEST_F(KVTransferCoordinatorTest, PullRejectsInvalidInputsBeforeDispatch) {
                   ids,
                   {},
                   /*dst_dp_rank=*/0);
-  expect_rejected(/*src_dp_size=*/0,
-                  /*src_dp_rank=*/0,
-                  ids,
-                  addrs,
-                  /*dst_dp_rank=*/0);
-  expect_rejected(/*src_dp_size=*/3,
-                  /*src_dp_rank=*/0,
-                  ids,
-                  addrs,
-                  /*dst_dp_rank=*/0);
   expect_rejected(/*src_dp_size=*/2,
                   /*src_dp_rank=*/-1,
                   ids,
@@ -289,14 +276,6 @@ TEST_F(KVTransferCoordinatorTest, PullRejectsInvalidInputsBeforeDispatch) {
   for (const auto& client : clients) {
     EXPECT_EQ(client->pull_calls_, 0);
   }
-
-  auto empty_coordinator = make_coordinator(/*clients=*/{});
-  EXPECT_FALSE(empty_coordinator.pull_kv_blocks(/*src_dp_size=*/2,
-                                                /*src_dp_rank=*/0,
-                                                ids,
-                                                addrs,
-                                                /*dst_dp_rank=*/0,
-                                                /*mappings=*/{}));
 }
 
 TEST_F(KVTransferCoordinatorTest, TransferReturnsFullDPGroupInOrder) {

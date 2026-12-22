@@ -46,7 +46,7 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
   bool has_draft_cache() const override { return true; }
   std::shared_ptr<const ModelCacheLayout> resolve_cache_layout(
       const KVCacheShape& shape,
-      std::optional<bool> use_npu_nz_layout,
+      bool use_npu_nz_layout,
       CacheNamespace cache_namespace) const override;
 
   bool allocate_kv_cache(const KVCacheAllocation& allocation) override;
@@ -69,10 +69,6 @@ class DraftModelSpecWorkerImpl : public SpeculativeWorkerImpl {
                            const runtime::Options& options,
                            ParallelArgs draft_parallel_args,
                            const runtime::Options& draft_opts);
-
-  // Only shape-only peers omit the draft allocation.
-  virtual KVCacheShape draft_kv_cache_shape(
-      const KVCacheShape& target_kv_cache_shape) const;
 
   std::tuple<int64_t, int64_t> estimate_kv_cache_capacity() override;
 

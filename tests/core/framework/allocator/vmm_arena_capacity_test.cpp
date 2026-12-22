@@ -23,7 +23,7 @@ namespace xllm {
 namespace {
 
 TEST(VmmArenaCapacityTest, ElasticCapacityIsIndependentOfUtilizationRatio) {
-  for (double ratio : {0.75, 0.9, 1.0}) {
+  for (double ratio : {0.0, 0.75, 0.9, 1.0}) {
     SCOPED_TRACE(ratio);
     const VmmArenaCapacity capacity = calculate_vmm_arena_capacity(
         /*available_memory=*/20,
@@ -34,7 +34,6 @@ TEST(VmmArenaCapacityTest, ElasticCapacityIsIndependentOfUtilizationRatio) {
 
     EXPECT_EQ(capacity.maximum_bytes, 80);
     EXPECT_EQ(capacity.initial_bytes, 20);
-    EXPECT_EQ(capacity.growth_memory_reserve_bytes, 0);
   }
 }
 
@@ -54,7 +53,6 @@ TEST(VmmArenaCapacityTest, ReduceHeterogeneousWorkerCapacitiesIndependently) {
 
   EXPECT_EQ(second.maximum_bytes, 40);
   EXPECT_EQ(second.initial_bytes, 36);
-  EXPECT_EQ(second.growth_memory_reserve_bytes, 0);
   EXPECT_EQ(std::min(first.maximum_bytes, second.maximum_bytes), 40);
   EXPECT_EQ(std::min(first.initial_bytes, second.initial_bytes), 20);
 }
@@ -69,65 +67,6 @@ TEST(VmmArenaCapacityTest, RetainElasticArenaWithoutStartupFreeMemory) {
 
   EXPECT_EQ(capacity.maximum_bytes, 80);
   EXPECT_EQ(capacity.initial_bytes, 0);
-  EXPECT_EQ(capacity.growth_memory_reserve_bytes, 0);
-}
-
-TEST(VmmArenaCapacityTest, ZeroRatioKeepsElasticCapacityUnchanged) {
-  const VmmArenaCapacity capacity = calculate_vmm_arena_capacity(
-      /*available_memory=*/20,
-      /*total_memory=*/80,
-      /*max_memory_utilization=*/0.0,
-      /*lazy=*/true,
-      /*max_cache_size=*/0);
-
-  EXPECT_EQ(capacity.maximum_bytes, 80);
-  EXPECT_EQ(capacity.initial_bytes, 20);
-  EXPECT_EQ(capacity.growth_memory_reserve_bytes, 0);
-}
-
-TEST(VmmArenaCapacityTest, KeepPersistentStatesWithinStartupFreeMemory) {
-  const VmmArenaCapacity capacity = calculate_vmm_arena_capacity(
-      /*available_memory=*/20,
-      /*total_memory=*/80,
-      /*max_memory_utilization=*/0.75,
-      /*lazy=*/true,
-      /*max_cache_size=*/0,
-      /*reserved_memory_bytes=*/0,
-      /*resident_memory_bytes=*/8);
-
-  EXPECT_EQ(capacity.maximum_bytes, 72);
-  EXPECT_EQ(capacity.initial_bytes, 12);
-  EXPECT_EQ(capacity.growth_memory_reserve_bytes, 0);
-}
-
-TEST(VmmArenaCapacityTest, SeparateResidentStatesFromEncoderGrowthReserve) {
-  const VmmArenaCapacity capacity = calculate_vmm_arena_capacity(
-      /*available_memory=*/40,
-      /*total_memory=*/80,
-      /*max_memory_utilization=*/0.8,
-      /*lazy=*/true,
-      /*max_cache_size=*/0,
-      /*reserved_memory_bytes=*/8,
-      /*resident_memory_bytes=*/4);
-
-  EXPECT_EQ(capacity.maximum_bytes, 68);
-  EXPECT_EQ(capacity.initial_bytes, 28);
-  EXPECT_EQ(capacity.growth_memory_reserve_bytes, 8);
-}
-
-TEST(VmmArenaCapacityTest, ReserveResidentStatesOutsideFixedPool) {
-  const VmmArenaCapacity capacity = calculate_vmm_arena_capacity(
-      /*available_memory=*/40,
-      /*total_memory=*/80,
-      /*max_memory_utilization=*/0.8,
-      /*lazy=*/false,
-      /*max_cache_size=*/20,
-      /*reserved_memory_bytes=*/0,
-      /*resident_memory_bytes=*/8);
-
-  EXPECT_EQ(capacity.maximum_bytes, 12);
-  EXPECT_EQ(capacity.initial_bytes, 12);
-  EXPECT_EQ(capacity.growth_memory_reserve_bytes, 0);
 }
 
 TEST(VmmArenaCapacityTest, FullUtilizationKeepsFixedPoolWithinAvailableMemory) {
@@ -140,7 +79,6 @@ TEST(VmmArenaCapacityTest, FullUtilizationKeepsFixedPoolWithinAvailableMemory) {
 
   EXPECT_EQ(capacity.maximum_bytes, 20);
   EXPECT_EQ(capacity.initial_bytes, 20);
-  EXPECT_EQ(capacity.growth_memory_reserve_bytes, 0);
 }
 
 TEST(VmmArenaCapacityTest, ApplyCacheLimitWithoutIncreasingInitialSlots) {
@@ -153,7 +91,6 @@ TEST(VmmArenaCapacityTest, ApplyCacheLimitWithoutIncreasingInitialSlots) {
 
   EXPECT_EQ(capacity.maximum_bytes, 32);
   EXPECT_EQ(capacity.initial_bytes, 20);
-  EXPECT_EQ(capacity.growth_memory_reserve_bytes, 0);
 }
 
 TEST(VmmArenaCapacityTest, CacheLimitBoundsInitialSlotsBelowStartupFreeMemory) {
@@ -166,7 +103,6 @@ TEST(VmmArenaCapacityTest, CacheLimitBoundsInitialSlotsBelowStartupFreeMemory) {
 
   EXPECT_EQ(capacity.maximum_bytes, 12);
   EXPECT_EQ(capacity.initial_bytes, 12);
-  EXPECT_EQ(capacity.growth_memory_reserve_bytes, 0);
 }
 
 TEST(VmmArenaCapacityTest,
@@ -181,7 +117,6 @@ TEST(VmmArenaCapacityTest,
 
   EXPECT_EQ(capacity.maximum_bytes, 64);
   EXPECT_EQ(capacity.initial_bytes, 0);
-  EXPECT_EQ(capacity.growth_memory_reserve_bytes, 16);
 }
 
 TEST(VmmArenaCapacityTest, PreserveFixedPoolRatioStartupBudget) {
@@ -194,7 +129,6 @@ TEST(VmmArenaCapacityTest, PreserveFixedPoolRatioStartupBudget) {
 
   EXPECT_EQ(capacity.maximum_bytes, 4);
   EXPECT_EQ(capacity.initial_bytes, 4);
-  EXPECT_EQ(capacity.growth_memory_reserve_bytes, 0);
 }
 
 TEST(VmmArenaCapacityTest, ClampExhaustedFixedPoolBudgetToZero) {
@@ -207,7 +141,6 @@ TEST(VmmArenaCapacityTest, ClampExhaustedFixedPoolBudgetToZero) {
 
   EXPECT_EQ(capacity.maximum_bytes, 0);
   EXPECT_EQ(capacity.initial_bytes, 0);
-  EXPECT_EQ(capacity.growth_memory_reserve_bytes, 0);
 }
 
 TEST(VmmArenaCapacityTest, RoundStartupBufferUpBeforeRoundingPageCapacityDown) {
@@ -219,7 +152,6 @@ TEST(VmmArenaCapacityTest, RoundStartupBufferUpBeforeRoundingPageCapacityDown) {
       /*lazy=*/false,
       /*max_cache_size=*/0);
 
-  EXPECT_EQ(capacity.growth_memory_reserve_bytes, 0);
   EXPECT_EQ(capacity.maximum_bytes, 15);
   EXPECT_EQ(capacity.initial_bytes, 15);
   EXPECT_EQ(capacity.maximum_bytes / kPageSize, 0);
@@ -237,7 +169,6 @@ TEST(VmmArenaCapacityTest, ReserveEncoderCacheOutsideFixedPool) {
 
   EXPECT_EQ(capacity.maximum_bytes, 12);
   EXPECT_EQ(capacity.initial_bytes, 12);
-  EXPECT_EQ(capacity.growth_memory_reserve_bytes, 8);
 }
 
 TEST(VmmArenaCapacityTest, PreserveEncoderCacheDuringElasticGrowth) {
@@ -251,7 +182,6 @@ TEST(VmmArenaCapacityTest, PreserveEncoderCacheDuringElasticGrowth) {
 
   EXPECT_EQ(capacity.maximum_bytes, 72);
   EXPECT_EQ(capacity.initial_bytes, 12);
-  EXPECT_EQ(capacity.growth_memory_reserve_bytes, 8);
 }
 
 TEST(VmmArenaCapacityTest, EncoderReservationCanExhaustCacheLimit) {
@@ -265,7 +195,6 @@ TEST(VmmArenaCapacityTest, EncoderReservationCanExhaustCacheLimit) {
 
   EXPECT_EQ(capacity.maximum_bytes, 0);
   EXPECT_EQ(capacity.initial_bytes, 0);
-  EXPECT_EQ(capacity.growth_memory_reserve_bytes, 8);
 }
 
 }  // namespace

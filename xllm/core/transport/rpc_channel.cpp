@@ -49,26 +49,24 @@ bool RpcChannel::init_brpc(const std::string& server_address) {
 
 bool RpcChannel::hello() {
   cache_allocation_version_.reset();
-  supports_draft_cache_allocation_ = false;
   proto::Status req;
+  req.set_cache_allocation_version(KVCacheAllocationCodec::kVersion);
   proto::Status resp;
   brpc::Controller cntl;
-
-  cntl.Reset();
   stub_->Hello(&cntl, &req, &resp, nullptr);
-  if (cntl.Failed() || !resp.ok()) {
+  const auto version = resp.cache_allocation_version();
+  if (cntl.Failed() || !resp.ok() || !resp.has_cache_allocation_version() ||
+      (version != 0 && version != KVCacheAllocationCodec::kVersion)) {
     LOG(ERROR) << "Hello request failed: " << cntl.ErrorText();
     return false;
   }
-  if (resp.has_cache_allocation_version()) {
-    cache_allocation_version_ = resp.cache_allocation_version();
-    supports_draft_cache_allocation_ = resp.supports_draft_cache_allocation();
-  }
+  cache_allocation_version_ = version;
   return true;
 }
 
 bool RpcChannel::check_health() {
   proto::Status req;
+  req.set_cache_allocation_version(KVCacheAllocationCodec::kVersion);
   proto::Status resp;
   brpc::Controller cntl;
 
@@ -81,7 +79,8 @@ bool RpcChannel::check_health() {
     return false;
   }
 
-  return resp.ok();
+  return resp.ok() && resp.has_cache_allocation_version() &&
+         resp.cache_allocation_version() == cache_allocation_version_;
 }
 
 bool RpcChannel::allocate_kv_cache(const KVCacheAllocation& allocation) {
@@ -95,14 +94,9 @@ bool RpcChannel::allocate_kv_cache_with_transfer(
 
 bool RpcChannel::send_kv_cache_request(const KVCacheAllocation& allocation,
                                        bool with_transfer) {
-  if (allocation.layout &&
-      cache_allocation_version_ != KVCacheAllocationCodec::kVersion) {
+  if (cache_allocation_version_ != KVCacheAllocationCodec::kVersion) {
     LOG(ERROR) << "Worker does not support KV cache allocation v"
                << KVCacheAllocationCodec::kVersion;
-    return false;
-  }
-  if (allocation.draft && !supports_draft_cache_allocation_) {
-    LOG(ERROR) << "Worker does not support draft KV cache allocation";
     return false;
   }
   const KVCacheAllocationCodec codec;
@@ -253,6 +247,9 @@ bool RpcChannel::init_model_async(const std::string& model_weights_path,
 
 bool RpcChannel::estimate_kv_cache_capacity(int64_t& available_memory,
                                             int64_t& total_memory) {
+  if (cache_allocation_version_ != KVCacheAllocationCodec::kVersion) {
+    return false;
+  }
   proto::Empty req;
   proto::DeviceMemory mem;
   brpc::Controller cntl;

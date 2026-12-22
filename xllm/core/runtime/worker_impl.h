@@ -45,7 +45,6 @@ limitations under the License.
 #include "framework/tokenizer/tokenizer.h"
 #include "options.h"
 #include "platform/device.h"
-#include "runtime/forward_params.h"
 #include "util/threadpool.h"
 #if defined(USE_NPU)
 #include "core/framework/model_loader/weight/mooncake_weight_transfer.h"
@@ -107,9 +106,8 @@ class WorkerImpl {
   virtual bool has_draft_cache() const { return false; }
   virtual std::shared_ptr<const ModelCacheLayout> resolve_cache_layout(
       const KVCacheShape& shape,
-      std::optional<bool> use_npu_nz_layout,
+      bool use_npu_nz_layout,
       CacheNamespace cache_namespace) const;
-  const ModelCacheLayout& cache_layout() const { return *cache_layout_; }
 
   // allocate kv cache. blocking call
   virtual bool allocate_kv_cache(const KVCacheAllocation& allocation);

@@ -32,7 +32,7 @@ namespace xllm {
 SuffixWorkerImpl::SuffixWorkerImpl(const ParallelArgs& parallel_args,
                                    const torch::Device& device,
                                    const runtime::Options& options)
-    : SpeculativeWorkerImpl(parallel_args, device, options, options),
+    : SpeculativeWorkerImpl(parallel_args, device, options),
       suffix_cache_(options_.speculative_suffix_cache_max_depth(),
                     options_.speculative_suffix_max_cached_requests()) {}
 

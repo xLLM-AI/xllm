@@ -16,73 +16,55 @@ limitations under the License.
 
 #include "models_service_impl.h"
 
-#include <algorithm>
+#include <filesystem>
 #include <nlohmann/json.hpp>
 #include <string>
 
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "core/distributed_runtime/master.h"
 #include "core/distributed_runtime/master_manager.h"
+#include "core/framework/model/model_args.h"
+#include "core/framework/model/model_path.h"
 #include "models.pb.h"
 
 namespace xllm {
 
-ModelsServiceImpl::ModelsServiceImpl(
-    std::vector<std::string> model_names,
-    std::vector<std::string> model_repository_names,
-    std::vector<std::string> model_versions,
-    std::string model_path,
-    int64_t max_model_len,
-    std::shared_ptr<MasterManager> master_manager)
-    : model_names_(std::move(model_names)),
-      model_repository_names_(std::move(model_repository_names)),
-      model_versions_(std::move(model_versions)),
-      created_(absl::ToUnixSeconds(absl::Now())),
-      model_path_(std::move(model_path)),
-      max_model_len_(max_model_len),
-      master_manager_(std::move(master_manager)) {}
+ModelsServiceImpl::ModelsServiceImpl(MasterManager& master_manager)
+    : APIServiceImpl(master_manager),
+      created_(absl::ToUnixSeconds(absl::Now())) {}
 
-bool ModelsServiceImpl::list_models(const proto::ModelListRequest* request,
-                                    proto::ModelListResponse* response) {
+void ModelsServiceImpl::list_models(proto::ModelListResponse* response) const {
   response->set_object("list");
-  std::vector<std::string> model_ids = model_names_;
-  if (master_manager_ != nullptr) {
-    for (const auto& model_id : master_manager_->model_ids()) {
-      if (std::find(model_ids.begin(), model_ids.end(), model_id) ==
-          model_ids.end()) {
-        model_ids.push_back(model_id);
-      }
-    }
-  }
-  for (const auto& model_id : model_ids) {
+  for (const auto* master : master_manager_.masters()) {
+    const auto& options = master->options();
     auto* model_card = response->add_data();
-    model_card->set_id(model_id);
+    model_card->set_id(options.model_id());
     model_card->set_created(created_);
     model_card->set_object("model");
     model_card->set_owned_by("xllm");
-    if (!model_path_.empty()) {
-      model_card->set_root(model_path_);
+    if (!options.model_path().empty()) {
+      model_card->set_root(options.model_path());
     }
-    if (max_model_len_ > 0) {
-      model_card->set_max_model_len(max_model_len_);
+    if (const auto* args = master->model_args();
+        args && args->max_position_embeddings() > 0) {
+      model_card->set_max_model_len(args->max_position_embeddings());
     }
   }
-  return true;
 }
 
-std::string ModelsServiceImpl::list_model_versions() {
-  nlohmann::json model_states_array = nlohmann::json::array();
-
-  for (size_t i = 0; i < model_versions_.size(); ++i) {
-    nlohmann::json model_state;
-    model_state["name"] = model_repository_names_[i];
-    model_state["version"] = model_versions_[i];
-    model_state["state"] = "READY";
-    model_state["reason"] = "normal";
-    model_states_array.push_back(model_state);
-  }
-
-  return model_states_array.dump();
+std::string ModelsServiceImpl::list_model_versions() const {
+  const auto& options = master_manager_.primary_master().options();
+  const auto path =
+      std::filesystem::path(options.model_path()).lexically_normal();
+  return nlohmann::json::array(
+             {{
+                 {"name", util::get_model_repository_name(path)},
+                 {"version", util::get_model_name(path)},
+                 {"state", "READY"},
+                 {"reason", "normal"},
+             }})
+      .dump();
 }
 
 }  // namespace xllm

@@ -32,14 +32,13 @@ class DistributedWorkerManager;
 class KVTransferCoordinator final : public KVTransferCoordinatorBase {
  public:
   struct Options {
-    int32_t dp_size = 1;
     uint32_t prefetch_timeout_ms = 0;
     uint32_t prefetch_batch_size = 2;
   };
 
-  KVTransferCoordinator(
-      Options options,
-      std::shared_ptr<DistributedWorkerManager> distributed_worker_manager);
+  KVTransferCoordinator(Options options,
+                        std::shared_ptr<const DistributedWorkerManager>
+                            distributed_worker_manager);
 
   bool pull_kv_blocks(int32_t src_dp_size,
                       int32_t src_dp_rank,
@@ -69,7 +68,7 @@ class KVTransferCoordinator final : public KVTransferCoordinatorBase {
 
  private:
   const Options options_;
-  std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
+  std::shared_ptr<const DistributedWorkerManager> distributed_worker_manager_;
 };
 
 }  // namespace xllm

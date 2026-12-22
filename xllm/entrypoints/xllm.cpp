@@ -17,7 +17,9 @@ limitations under the License.
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
+#include <utility>
 
 #include "core/distributed_runtime/llm_master.h"
 #include "core/framework/config/config_utils.h"
@@ -52,16 +54,16 @@ int32_t serve_language_model() {
   if (options->node_rank() == 0) {
     config::dump_startup_config();
   }
-  LLMMaster master(*options);
-  master.run();
+  auto master = std::make_unique<LLMMaster>(*options);
+  master->run();
   if (options->node_rank() != 0 &&
       !LoadConfig::get_instance().enable_vmm_weights()) {
-    master.wait();
+    master->wait();
     return 0;
   }
 
   XllmServer server;
-  return server.start(master) ? 0 : 1;
+  return server.start(std::move(master)) ? 0 : 1;
 }
 
 }  // namespace

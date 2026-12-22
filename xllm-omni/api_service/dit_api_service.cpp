@@ -34,7 +34,6 @@ limitations under the License.
 #include "xllm/api_service/rpc_request_metrics.h"
 #include "xllm/core/common/constants.h"
 #include "xllm/core/common/metrics.h"
-#include "xllm/core/util/closure_guard.h"
 
 namespace xllm_omni {
 namespace {
@@ -62,10 +61,10 @@ size_t get_json_content_length(const brpc::Controller* ctrl) {
 
 template <typename CallT>
 void media_generation_http_impl(GenerationService& service,
-                                xllm::ClosureGuard& guard,
-                                brpc::Controller* ctrl,
-                                const xllm::proto::HttpRequest* request,
+                                xllm::RpcRequestGuard guard,
                                 xllm::proto::HttpResponse* response) {
+  auto* ctrl = guard.controller();
+  xllm::api_service::ensure_http_x_request_id(ctrl);
   const size_t json_content_length = get_json_content_length(ctrl);
   if (json_content_length == static_cast<size_t>(-1L)) {
     ctrl->SetFailed("JSON content length header is missing or invalid.");
@@ -82,8 +81,6 @@ void media_generation_http_impl(GenerationService& service,
   auto arena = response->GetArena();
   auto req_pb =
       google::protobuf::Arena::CreateMessage<typename CallT::ReqType>(arena);
-  // Arena allocations belong to brpc. Heap allocations need an owner until
-  // the Call takes responsibility, including JSON parsing failure paths.
   std::unique_ptr<typename CallT::ReqType> request_owner(
       arena == nullptr ? req_pb : nullptr);
 
@@ -112,18 +109,8 @@ void media_generation_http_impl(GenerationService& service,
     return;
   }
 
-  auto resp_pb =
-      google::protobuf::Arena::CreateMessage<typename CallT::ResType>(arena);
-  std::unique_ptr<typename CallT::ResType> response_owner(
-      arena == nullptr ? resp_pb : nullptr);
-  auto call = std::make_shared<CallT>(ctrl,
-                                      guard.release(),
-                                      req_pb,
-                                      resp_pb,
-                                      arena != nullptr,
-                                      /*is_http_request=*/true);
   request_owner.release();
-  response_owner.release();
+  auto call = xllm::make_http_call<CallT>(guard, req_pb);
   service.process_async(std::move(call));
 }
 
@@ -139,12 +126,8 @@ void DiTAPIService::ImageGeneration(
     const xllm::proto::ImageGenerationRequest* request,
     xllm::proto::ImageGenerationResponse* response,
     ::google::protobuf::Closure* done) {
-  xllm::process_typed_brpc_request<ImageGenerationCall>(generation_service_,
-                                                        controller,
-                                                        request,
-                                                        response,
-                                                        done,
-                                                        "ImageGeneration");
+  xllm::process_typed_brpc_request<ImageGenerationCall>(
+      generation_service_, controller, request, response, done);
 }
 
 void DiTAPIService::ImageGenerationHttp(
@@ -152,21 +135,8 @@ void DiTAPIService::ImageGenerationHttp(
     const xllm::proto::HttpRequest* request,
     xllm::proto::HttpResponse* response,
     ::google::protobuf::Closure* done) {
-  xllm::ClosureGuard done_guard(
-      done,
-      [](void* /*unused*/) { xllm::request_in_metric(nullptr); },
-      [controller](void* /*unused*/) {
-        xllm::request_out_metric(static_cast<void*>(controller));
-      });
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
-
-  auto* ctrl = static_cast<brpc::Controller*>(controller);
-  xllm::api_service::ensure_http_x_request_id(ctrl);
   media_generation_http_impl<ImageGenerationCall>(
-      *generation_service_, done_guard, ctrl, request, response);
+      *generation_service_, {controller, done}, response);
 }
 
 void DiTAPIService::prepare_for_shutdown() {
@@ -178,12 +148,8 @@ void DiTAPIService::VideoGeneration(
     const xllm::proto::VideoGenerationRequest* request,
     xllm::proto::VideoGenerationResponse* response,
     ::google::protobuf::Closure* done) {
-  xllm::process_typed_brpc_request<VideoGenerationCall>(generation_service_,
-                                                        controller,
-                                                        request,
-                                                        response,
-                                                        done,
-                                                        "VideoGeneration");
+  xllm::process_typed_brpc_request<VideoGenerationCall>(
+      generation_service_, controller, request, response, done);
 }
 
 void DiTAPIService::AsyncVideoGenerationHttp(
@@ -193,7 +159,7 @@ void DiTAPIService::AsyncVideoGenerationHttp(
     ::google::protobuf::Closure* done) {
   auto* ctrl = static_cast<brpc::Controller*>(controller);
   xllm::api_service::ensure_http_x_request_id(ctrl);
-  xllm::request_in_metric(nullptr);
+  COUNTER_INC(server_request_in_total);
   // POST parsing can finish after this handler returns.
   brpc::ClosureGuard guard(brpc::NewCallback(
       +[](brpc::Controller* ctrl, google::protobuf::Closure* done) {
@@ -218,21 +184,8 @@ void DiTAPIService::VideoGenerationHttp(
     const xllm::proto::HttpRequest* request,
     xllm::proto::HttpResponse* response,
     ::google::protobuf::Closure* done) {
-  xllm::ClosureGuard done_guard(
-      done,
-      [](void* /*unused*/) { xllm::request_in_metric(nullptr); },
-      [controller](void* /*unused*/) {
-        xllm::request_out_metric(static_cast<void*>(controller));
-      });
-  if (!request || !response || !controller) {
-    LOG(ERROR) << "brpc request | response | controller is null";
-    return;
-  }
-
-  auto* ctrl = static_cast<brpc::Controller*>(controller);
-  xllm::api_service::ensure_http_x_request_id(ctrl);
   media_generation_http_impl<VideoGenerationCall>(
-      *generation_service_, done_guard, ctrl, request, response);
+      *generation_service_, {controller, done}, response);
 }
 
 }  // namespace xllm_omni

@@ -438,7 +438,8 @@ StaticSharedTestCache make_static_shared_cache(int64_t n_layers = 2,
                                                int64_t conv_state_len = 2) {
   KVCacheCapacity capacity;
   capacity.n_blocks(32)
-      .shared_slab_count(20)
+      .shared_slot_bytes(64)
+      .cache_size_in_bytes(20 * 64)
       .block_size(2)
       .num_linear_state_blocks(32)
       .linear_conv_state_len(conv_state_len)
@@ -498,8 +499,6 @@ TEST(LinearStateRestoreTest, StaticCopyFollowsEachLayerAndRoleMapping) {
 
   for (size_t layer = 0; layer < 2; ++layer) {
     const KVCache& cache = caches[layer * 2];
-    EXPECT_EQ(cache.cache_row_stride(KVCacheTensorRole::CONV), 1);
-    EXPECT_EQ(cache.cache_row_stride(KVCacheTensorRole::SSM), 1);
     EXPECT_EQ(cache.linear_state_slot_row().sizes().vec(),
               (std::vector<int64_t>{2, 32}));
     EXPECT_EQ(cache.linear_state_slot_row()[0][source].item<int32_t>(),
@@ -633,18 +632,12 @@ TEST(LinearStateRestoreTest, StaticFullIndicesPreserveOffsetsAndSentinels) {
     const KVCache& full = fixture.caches[layer * 2 + 1];
     std::vector<int64_t> expected_rows = {-2, -1, 0};
     std::vector<int64_t> logical_rows = {-2, -1, 0};
-    std::vector<int64_t> expected_tokens = {-2, -1, 0, 1};
-    std::vector<int64_t> logical_tokens = {-2, -1, 0, 1};
     for (const int32_t id : ids) {
       std::vector<int32_t> rows;
       fixture.pool->append_full_block_rows(id, &rows);
       const int64_t row = rows[layer];
       logical_rows.emplace_back(id);
       expected_rows.emplace_back(row);
-      logical_tokens.emplace_back(id * 2);
-      logical_tokens.emplace_back(id * 2 + 1);
-      expected_tokens.emplace_back(row * 2);
-      expected_tokens.emplace_back(row * 2 + 1);
       EXPECT_EQ(full.physical_row_index(id, KVCacheTensorRole::KEY), row);
       EXPECT_EQ(full.physical_row_index(id, KVCacheTensorRole::VALUE), row);
       EXPECT_EQ(full.full_block_rows()[id].item<int32_t>(), row);
@@ -654,7 +647,6 @@ TEST(LinearStateRestoreTest, StaticFullIndicesPreserveOffsetsAndSentinels) {
     EXPECT_EQ(full.full_block_rows().sizes().vec(), (std::vector<int64_t>{32}));
     EXPECT_EQ(full.full_block_rows()[0].item<int32_t>(), 0);
     EXPECT_EQ(full.physical_row_index(-1, KVCacheTensorRole::KEY), -1);
-    EXPECT_EQ(full.cache_row_stride(KVCacheTensorRole::KEY), 1);
     EXPECT_TRUE(torch::equal(
         full.physical_row_indices(torch::tensor(logical_rows, torch::kInt64),
                                   KVCacheTensorRole::KEY),
@@ -664,10 +656,6 @@ TEST(LinearStateRestoreTest, StaticFullIndicesPreserveOffsetsAndSentinels) {
             torch::tensor(logical_rows, torch::kInt32).reshape({2, 3}),
             KVCacheTensorRole::KEY),
         torch::tensor(expected_rows, torch::kInt32).reshape({2, 3})));
-    EXPECT_TRUE(torch::equal(
-        full.physical_token_slots(torch::tensor(logical_tokens, torch::kInt64),
-                                  /*block_size=*/2),
-        torch::tensor(expected_tokens, torch::kInt64)));
   }
 }
 

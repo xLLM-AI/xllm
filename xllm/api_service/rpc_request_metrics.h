@@ -15,23 +15,14 @@ limitations under the License.
 
 #pragma once
 
+#include <brpc/closure_guard.h>
 #include <brpc/controller.h>
 
 #include "core/common/metrics.h"
 
 namespace xllm {
 
-inline void request_in_metric(void* context) {
-  COUNTER_INC(server_request_in_total);
-}
-
-inline void request_out_metric(void* context) {
-  auto ctrl = reinterpret_cast<brpc::Controller*>(context);
-  if (ctrl == nullptr) {
-    LOG(ERROR) << "ctrl is nullptr";
-    return;
-  }
-
+inline void request_out_metric(brpc::Controller* ctrl) {
   if (!ctrl->Failed()) {
     COUNTER_INC(server_request_total_ok);
   } else {
@@ -41,5 +32,31 @@ inline void request_out_metric(void* context) {
     }
   }
 }
+
+class RpcRequestGuard {
+ public:
+  RpcRequestGuard(google::protobuf::RpcController* controller,
+                  google::protobuf::Closure* done)
+      : ctrl_(static_cast<brpc::Controller*>(controller)), done_(done) {
+    COUNTER_INC(server_request_in_total);
+  }
+
+  ~RpcRequestGuard() {
+    if (!done_.empty()) {
+      request_out_metric(ctrl_);
+    }
+  }
+
+  brpc::Controller* controller() const { return ctrl_; }
+
+  google::protobuf::Closure* release() {
+    request_out_metric(ctrl_);
+    return done_.release();
+  }
+
+ private:
+  brpc::Controller* ctrl_;
+  brpc::ClosureGuard done_;
+};
 
 }  // namespace xllm

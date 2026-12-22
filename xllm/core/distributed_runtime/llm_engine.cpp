@@ -16,65 +16,40 @@ limitations under the License.
 
 #include "core/distributed_runtime/llm_engine.h"
 
+#include <absl/container/inlined_vector.h>
 #include <glog/logging.h>
 
 #include <algorithm>
 #include <chrono>
-#include <cstdint>
-#include <memory>
-#include <string>
+#include <optional>
 #include <utility>
-#include <vector>
 
-#include "common/metrics.h"
+#include "core/common/metrics.h"
 #include "core/common/prefill_policy.h"
-#include "core/common/types.h"
 #include "core/distributed_runtime/distributed_vmm_coordinator.h"
 #include "core/distributed_runtime/kv_capacity_planner.h"
-#include "core/distributed_runtime/worker_step_dispatch.h"
+#include "core/distributed_runtime/model_residency_coordinator.h"
 #include "core/framework/config/kv_cache_config.h"
-#include "core/framework/config/load_config.h"
 #include "core/framework/config/model_config.h"
 #include "core/framework/config/speculative_config.h"
-#include "core/framework/model/model_type.h"
 #include "core/framework/model_loader/model_loader.h"
 #include "core/framework/speculative/draft_config.h"
-#include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/manager/kv_cache_manager_factory.h"
 #include "core/kv_cache/storage/host_cache_layout.h"
-#include "core/runtime/worker_client.h"
 #include "core/util/env_var.h"
-#include "core/util/tensor_options.h"
 #include "core/util/timer.h"
-#include "framework/model/model_args.h"
-#include "platform/platform.h"
-#include "runtime/forward_params.h"
-#include "util/pretty_print.h"
 
 namespace xllm {
 
-LLMEngine::LLMEngine(const runtime::Options& options)
-    : options_(options), dp_size_(options.dp_size()) {
-  options_.validate_startup();
-  CHECK(!options.master_node_addr().value_or("").empty())
-      << "Please set --master_node_addr.";
-  const auto& devices = options_.devices();
-  CHECK(!devices.empty()) << "At least one device is required";
-  CHECK(!devices.front().is_cpu()) << "CPU device is not supported";
-  for (const auto& device : devices) {
-    CHECK_EQ(device.type(), devices.front().type())
-        << "All devices should be the same type";
-  }
-
-  distributed_worker_manager_ =
-      std::make_shared<DistributedWorkerManager>(options);
-  worker_clients_ = distributed_worker_manager_->get_worker_clients();
-  worker_clients_num_ = static_cast<uint32_t>(worker_clients_.size());
-  dp_local_size_ = get_workers_per_dp_rank(worker_clients_num_, dp_size_);
-  dp_local_tp_size_ = dp_local_size_ / options_.cp_size();
+LLMEngine::LLMEngine(const runtime::Options& options,
+                     DistributedWorkerManager& distributed_worker_manager)
+    : options_(options),
+      distributed_worker_manager_(distributed_worker_manager),
+      dp_local_size_(distributed_worker_manager.num_workers() /
+                     distributed_worker_manager.dp_size()) {
   forward_input_factory_ =
       std::make_unique<ForwardInputFactory>(ForwardInputFactoryOptions{
-          .dp_size = dp_size_,
+          .dp_size = static_cast<uint32_t>(options_.dp_size()),
           .cp_size = static_cast<uint32_t>(options_.cp_size()),
           .input_options = {.kv_split_size = options_.kv_split_size(),
                             .build_execution_batch =
@@ -92,10 +67,10 @@ LLMEngine::LLMEngine(const runtime::Options& options)
               KVCacheConfig::get_instance().enable_shared_kv_cache()});
 
 #if !defined(USE_NPU)
-  if (worker_clients_num_ > 1) {
+  if (distributed_worker_manager_.num_workers() > 1) {
     std::vector<folly::SemiFuture<folly::Unit>> futures;
-    futures.reserve(worker_clients_num_);
-    for (auto& worker : worker_clients_) {
+    futures.reserve(distributed_worker_manager_.num_workers());
+    for (auto& worker : distributed_worker_manager_.get_worker_clients()) {
       futures.emplace_back(worker->process_group_test_async());
     }
     folly::collectAll(futures)
@@ -106,202 +81,84 @@ LLMEngine::LLMEngine(const runtime::Options& options)
 #endif
 }
 
-bool LLMEngine::init(MasterStatus master_status) {
-  return init(master_status, /*prepare_model=*/{});
-}
-
 bool LLMEngine::init(
     MasterStatus master_status,
-    const ModelInitCallback& prepare_model,
+    ModelResidencyCoordinator* residency,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
-  if (!init_model(master_status, prepare_model)) {
-    LOG(ERROR) << "Failed to init model from: " << options_.model_path();
-    return false;
+  std::optional<runtime::Options> draft_options;
+  std::optional<ModelArgs> draft_args;
+  absl::InlinedVector<KVCapacityPlanner::Model, 2> models{{options_, args_}};
+  if (options_.draft_model_path()) {
+    models.push_back(
+        {draft_options.emplace(options_.for_draft()), draft_args.emplace()});
   }
-  initialize_eplb();
-  return allocate_kv_cache(plan_kv_cache(), std::move(transfer_coordinator));
-}
-
-void LLMEngine::initialize_eplb() {
-  eplb_controller_ =
-      EplbController::create(args_,
-                             static_cast<int32_t>(worker_clients_num_),
-                             options_.ep_size(),
-                             options_.eplb_controller_config());
-  forward_input_factory_->set_eplb_controller(eplb_controller_.get());
-}
-
-KVCachePlan LLMEngine::plan_kv_cache(const KVCapacityPlanner* draft_planner) {
-  return KVCapacityPlanner(args_,
-                           options_,
-                           dtype_,
-                           dp_local_tp_size_,
-                           worker_clients_,
-                           initial_weight_reservation_bytes_)
-      .plan(draft_planner);
-}
-
-bool LLMEngine::init_model(MasterStatus master_status,
-                           const ModelInitCallback& prepare_model) {
-  const std::string& model_path = options_.model_path();
-  auto model_loader = ModelLoader::create(
-      model_path,
-      options_.multimodal(),
-      options_.num_speculative_tokens() > 0
-          ? build_target_model_args_adapter(options_.speculative_algorithm(),
-                                            options_.draft_model_path())
-          : ModelArgsAdapter{});
-  LOG(INFO) << "Initializing model from: " << model_path;
-
-  tokenizer_ = model_loader->tokenizer();
-  CHECK(tokenizer_ != nullptr);
-
-  args_ = model_loader->model_args();
-  args_.encoder_embedding_mode(options_.task_type() == "mm_embed");
-  tokenizer_args_ = model_loader->tokenizer_args();
-
-  dtype_ = util::parse_dtype(args_.dtype(), options_.devices()[0]);
-  LOG(INFO) << "Block info, block_size: " << options_.block_size()
-            << ", n_layers: " << args_.n_layers() << ", dtype: " << dtype_;
-
-  const int64_t tokenizer_vocab_size =
-      static_cast<int64_t>(tokenizer_->vocab_size());
-  int64_t model_vocab_size = args_.vocab_size();
-  if (tokenizer_vocab_size != model_vocab_size) {
-    // use tokenizer vocab size if model vocab size is not set
-    if (model_vocab_size <= 0) {
-      LOG(WARNING) << "Model vocab size is not set, using tokenizer vocab "
-                      "size: "
-                   << tokenizer_vocab_size;
-      args_.vocab_size(tokenizer_vocab_size);
-    } else if (tokenizer_vocab_size > model_vocab_size) {
-      LOG(WARNING) << "Unsafe vocab mismatch: tokenizer: "
-                   << tokenizer_vocab_size << ", model: " << model_vocab_size;
+  for (const auto& [options, args] : models) {
+    auto model_loader =
+        ModelLoader::create(options.model_path(),
+                            options.multimodal(),
+                            build_model_args_adapter(options, &args_));
+    args = model_loader->model_args();
+    auto status = master_status;
+    if (options.is_draft_engine()) {
+      options.validate(args.model_type());
+      status = MasterStatus::WAKEUP;
+      args_.max_position_embeddings() = std::min(
+          args_.max_position_embeddings(), args.max_position_embeddings());
     } else {
-      LOG(INFO) << "Tokenizer/model vocab differ: tokenizer="
-                << tokenizer_vocab_size << ", model=" << model_vocab_size;
+      tokenizer_ = model_loader->tokenizer();
+      CHECK(tokenizer_ != nullptr);
+      args.encoder_embedding_mode(options.task_type() == "mm_embed");
+      tokenizer_args_ = model_loader->tokenizer_args();
+      args.token_embedding_args().resolve_vocab_size(tokenizer_->vocab_size());
+
+      if (options.draft_model_path() &&
+          SpeculativeConfig::is_block_diffusion_algorithm(
+              options.speculative_algorithm())) {
+        apply_block_diffusion_target_config(args, *options.draft_model_path());
+      }
+      LOG(INFO) << "Initializing model from " << options.model_path()
+                << " with " << args
+                << ", random seed: " << options.random_seed();
+      if (residency && !residency->initialize_model(*model_loader, status)) {
+        return false;
+      }
+    }
+    if (!distributed_worker_manager_.init_model(options, status)) {
+      return false;
     }
   }
 
-  if (options_.num_speculative_tokens() > 0 &&
-      SpeculativeConfig::is_block_diffusion_algorithm(
-          options_.speculative_algorithm())) {
-    apply_block_diffusion_target_config(args_,
-                                        options_.draft_model_path().value());
-  }
+  auto plan = KVCapacityPlanner::plan(
+      distributed_worker_manager_, master_status, models);
 
-  LOG(INFO) << "Initializing model with " << args_;
-  LOG(INFO) << "Initializing model with quant args: "
-            << model_loader->quant_args();
-  LOG(INFO) << "Initializing model with tokenizer args: " << tokenizer_args_;
-  LOG(INFO) << "Initializing model with random seed: "
-            << options_.random_seed();
-
-  if (prepare_model && !prepare_model(*model_loader,
-                                      args_.n_layers(),
-                                      static_cast<int32_t>(dp_size_),
-                                      static_cast<int32_t>(dp_local_tp_size_),
-                                      master_status)) {
-    return false;
-  }
-  if (LoadConfig::get_instance().enable_vmm_weights() &&
-      !KVCacheConfig::get_instance().enable_vmm_kvcache() &&
-      master_status != MasterStatus::WAKEUP) {
-    initial_weight_reservation_bytes_ =
-        DistributedVmmCoordinator::get_instance().get_weight_page_count(
-            options_.model_id()) *
-        KVCacheConfig::get_instance().phy_page_granularity_size();
-  }
-
-  return distributed_worker_manager_->init_model(
-      model_path, options_.random_seed(), master_status);
-}
-
-bool LLMEngine::allocate_kv_cache(
-    const KVCachePlan& plan,
-    std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator) {
-  const auto& kv_cache_cap = plan.capacity;
-  CHECK_GT(kv_cache_cap.n_blocks(), 0) << "no memory for kv cache";
-  const bool enable_state_cache = has_linear_attention_layers(args_) ||
-                                  kv_cache_cap.kpool_tail_slot_size() > 0;
-
-  LOG(INFO) << "kv cache capacity: "
-            << readable_size(kv_cache_cap.cache_size_in_bytes())
-            << ", blocks: " << kv_cache_cap.n_blocks()
-            << ", slot_size: " << kv_cache_cap.slot_size()
-            << ", index_slot_size: " << kv_cache_cap.index_slot_size()
-            << ", indexer_layers: " << kv_cache_cap.num_indexer_layers()
-            << ", scale_slot_size: " << kv_cache_cap.scale_slot_size()
-            << ", linear_slot_size: " << kv_cache_cap.linear_slot_size()
-            << ", linear_blocks: " << kv_cache_cap.num_linear_state_blocks()
-            << ", state_slots: "
-            << (enable_state_cache ? kv_cache_cap.num_linear_state_blocks() : 0)
-            << ", gdn_state_bytes: "
-            << readable_size(kv_cache_cap.num_linear_attention_layers() *
-                             kv_cache_cap.linear_slot_size())
-            << ", kpool_state_bytes: "
-            << readable_size(kv_cache_cap.num_indexer_layers() *
-                             kv_cache_cap.kpool_tail_slot_size())
-            << ", max_linear_state_cache_slots: "
-            << options_.max_linear_state_cache_slots()
-            << ", reserved_state_bytes: "
-            << readable_size(kv_cache_cap.linear_cache_size_in_bytes())
-            << ", n_layers: " << kv_cache_cap.n_layers()
-            << ", kv_cache_dtype: " << options_.kv_cache_dtype();
-
-  const int32_t block_size = static_cast<int32_t>(kv_cache_cap.block_size());
+  eplb_controller_ = EplbController::create(
+      args_,
+      static_cast<int32_t>(distributed_worker_manager_.num_workers()),
+      options_.ep_size(),
+      options_.eplb_controller_config());
+  forward_input_factory_->set_eplb_controller(eplb_controller_.get());
   const double host_blocks_factor = options_.host_blocks_factor();
   const InstanceRole instance_role = options_.instance_role();
-  HostCacheValidationOptions host_cache_validation_options{
-      .host_blocks_factor = host_blocks_factor,
-      .device_block_count = kv_cache_cap.n_blocks(),
-      .supports_host_kv_offload = Platform::supports_host_kv_offload(),
-      .enable_prefix_cache = options_.enable_prefix_cache(),
-      .enable_disagg_pd = options_.enable_disagg_pd(),
-      .enable_kvcache_store = options_.enable_kvcache_store(),
-      .instance_role = instance_role,
-      .supports_grouped_cache_offload =
-          is_deepseek_v4_family(args_.model_type()),
-      .kv_cache_dtype = options_.kv_cache_dtype(),
-      .indexer_cache_dtype = options_.indexer_cache_dtype(),
-      .model_type = args_.model_type(),
-  };
-
-  const KVCacheConfig& kv_cache_config = KVCacheConfig::get_instance();
-  const bool is_draft_engine = options_.is_draft_engine();
-
   const int32_t num_speculative_tokens = options_.num_speculative_tokens();
   KVCacheManagerOptions options;
-  options.num_blocks(kv_cache_cap.n_blocks())
-      .kv_events_config(is_draft_engine ? std::string()
-                                        : kv_cache_config.kv_events_config())
-      .max_tokens_per_batch(options_.max_tokens_per_batch())
-      .block_size(block_size * kv_cache_cap.kv_split_size())
-      .enable_linear_state(enable_state_cache)
+  options.kv_events_config(KVCacheConfig::get_instance().kv_events_config())
+      .num_lookahead_tokens(SpeculativeConfig::num_lookahead_tokens(
+          num_speculative_tokens, options_.speculative_algorithm()))
       .enable_prefix_cache(options_.enable_prefix_cache())
       .enable_disagg_pd(options_.enable_disagg_pd())
+      .instance_is_decode(instance_role == InstanceRole::DECODE)
       .enable_kvcache_store(options_.enable_kvcache_store())
-      .enable_vmm_kvcache(kv_cache_config.enable_vmm_kvcache())
       .model_id(options_.model_id())
-      .num_lookahead_tokens(SpeculativeConfig::num_lookahead_tokens(
-          num_speculative_tokens,
-          options_.speculative_algorithm(),
-          is_draft_engine))
-      .max_seqs_per_batch(options_.max_seqs_per_batch())
-      .num_speculative_tokens(num_speculative_tokens)
-      // DECODE-side prefix cache participation is per-leaf and gated by the
-      // predicate in composite_block_manager.cpp; a linear-attention
-      // decode instance disables the LINEAR prefix cache.
-      .instance_is_decode(instance_role == InstanceRole::DECODE);
-  if (enable_state_cache) {
-    // The unified state slot pool spans all physical slots [0, N); it can
-    // contain GDN state and KPool tail state.
-    options.linear_state_num_slots(
-        static_cast<int32_t>(kv_cache_cap.num_linear_state_blocks()));
+      .num_speculative_tokens(num_speculative_tokens);
+  std::optional<VmmKVCacheResources> vmm;
+  if (plan.vmm_layout) {
+    vmm.emplace(
+        *plan.vmm_layout,
+        DistributedVmmCoordinator::get_instance().vmm_kv_page_allocator());
   }
   if (host_blocks_factor > 1.0) {
     options.host_num_blocks_by_type(
-        build_host_cache_block_counts(kv_cache_cap, host_blocks_factor));
+        build_host_cache_block_counts(plan.capacity, host_blocks_factor));
     options.enable_host_offload(true);
     options.layerwise_host_offload(
         options_.enable_fabric_host_kv() &&
@@ -309,56 +166,38 @@ bool LLMEngine::allocate_kv_cache(
         (num_speculative_tokens == 0 || SpeculativeConfig::is_mtp_algorithm(
                                             options_.speculative_algorithm())));
     options.share_fabric_host_storage(
-        distributed_worker_manager_->shares_fabric_host_storage());
+        distributed_worker_manager_.shares_fabric_host_storage());
   }
+
   const PrefillPolicy prefill_policy(
       options_.max_tokens_per_batch(),
       options_.max_tokens_per_chunk_for_prefill(),
       options_.enable_chunked_prefill(),
       options_.enable_dp_fair_token_budget());
-  auto factory_result = KVCacheManagerFactory::create(
-      kv_cache_cap,
-      args_,
-      dp_local_tp_size_,
-      dtype_,
-      std::move(options),
-      prefill_policy,
-      std::move(transfer_coordinator),
-      dp_size_,
-      std::move(host_cache_validation_options),
-      plan.vmm_layout ? &*plan.vmm_layout : nullptr);
+  auto factory_result =
+      KVCacheManagerFactory::create(plan.capacity,
+                                    std::move(options),
+                                    prefill_policy,
+                                    std::move(transfer_coordinator),
+                                    distributed_worker_manager_.dp_size(),
+                                    vmm);
   factory_result.shape.print_shapes();
   const KVCacheAllocation allocation =
       plan.bind(std::move(factory_result.shape));
+  if (!distributed_worker_manager_.allocate_kv_cache(allocation,
+                                                     instance_role)) {
+    return false;
+  }
   kv_cache_manager_ = std::move(factory_result.manager);
-
-  // init kv cache for each worker in parallel
-  std::vector<folly::SemiFuture<bool>> futures;
-  futures.reserve(worker_clients_.size());
-  for (auto& worker : worker_clients_) {
-    futures.emplace_back(
-        instance_role == InstanceRole::DEFAULT
-            ? worker->allocate_kv_cache_async(allocation)
-            : worker->allocate_kv_cache_with_transfer_async(allocation));
-  }
-  // wait for all futures to complete
-  auto results = folly::collectAll(futures).get();
-  for (const auto& result : results) {
-    if (!result.value()) {
-      return false;
-    }
-  }
   forward_input_factory_->reset_shared_kv_mapping_tracker();
   kv_cache_manager_->reserve_virtual_memory_padding_blocks();
-  return true;
+  return !residency || residency->finish_initialization();
 }
 
 void LLMEngine::attach_embedding_output_metadata(
-    const std::vector<Sequence*>& sequences,
+    const Batch& batch,
     RawForwardOutput& output) const {
-  if (!options_.enable_return_embedding_modality_tags() ||
-      !options_.enable_return_mm_full_embeddings() ||
-      output.outputs.size() != sequences.size()) {
+  if (output.outputs.size() != batch.size()) {
     return;
   }
 
@@ -366,46 +205,35 @@ void LLMEngine::attach_embedding_output_metadata(
        ++output_index) {
     auto& sample_output = output.outputs[output_index];
     const auto& embeddings = sample_output.mm_embeddings;
-    const auto& sequence = *sequences[output_index];
+    const auto& sequence = *batch[output_index];
+    const auto prompt_tokens = sequence.num_prompt_tokens();
+    const auto per_token = [prompt_tokens](const torch::Tensor& embedding) {
+      return embedding.defined() && embedding.dim() > 0 &&
+             embedding.size(0) == static_cast<int64_t>(prompt_tokens);
+    };
     if (sequence.embedding_output_layout() == EmbeddingOutputLayout::PER_ITEM ||
-        embeddings.empty() ||
-        !std::all_of(embeddings.begin(),
-                     embeddings.end(),
-                     [&sequence](const torch::Tensor& embedding) {
-                       return embedding.defined() && embedding.dim() > 0 &&
-                              embedding.size(0) ==
-                                  static_cast<int64_t>(
-                                      sequence.num_prompt_tokens());
-                     })) {
+        embeddings.empty() || !std::ranges::all_of(embeddings, per_token)) {
       continue;
     }
 
-    std::vector<int64_t> modality_tags;
-    modality_tags.reserve(sequence.num_prompt_tokens());
+    auto tags =
+        torch::empty({static_cast<int64_t>(prompt_tokens)}, torch::kInt64);
+    auto* data = tags.data_ptr<int64_t>();
     const auto tokens = sequence.tokens();
-    for (size_t index = 0; index < sequence.num_prompt_tokens(); ++index) {
+    for (size_t index = 0; index < prompt_tokens; ++index) {
       const int32_t token_id = tokens[index];
       const bool is_vision_token = token_id == args_.vision_start_token_id() ||
                                    token_id == args_.vision_end_token_id() ||
                                    token_id == args_.image_token_id() ||
                                    token_id == args_.video_token_id();
-      modality_tags.emplace_back(is_vision_token ? 0 : 1);
+      data[index] = !is_vision_token;
     }
-    sample_output.mm_embeddings_metadata["token_tags"] =
-        torch::tensor(modality_tags, torch::kInt64);
+    sample_output.mm_embeddings_metadata["token_tags"] = std::move(tags);
   }
 }
 
 ForwardOutput LLMEngine::step(BatchGroup& batch) {
-  if (worker_clients_.empty()) {
-    // empty worker, return
-    return {};
-  }
   Timer timer;
-  DCHECK(dp_size_ == batch.size())
-      << "Split DP batch failed with dp_size as " << dp_size_
-      << " and actual batch size as " << batch.size() << ".";
-
   std::vector<ForwardInput> forward_inputs;
   const bool is_graph_warmup =
       forward_input_factory_->create_inputs(batch, args_, forward_inputs);
@@ -413,12 +241,8 @@ ForwardOutput LLMEngine::step(BatchGroup& batch) {
     eplb_controller_->on_step_dispatched(forward_inputs, is_graph_warmup);
   }
 
-  DCHECK(dp_size_ == forward_inputs.size())
-      << "The processed forward inputs size " << forward_inputs.size()
-      << " is not equal to dp size " << dp_size_ << ".";
-
-  auto results =
-      dispatch_worker_step(worker_clients_, forward_inputs, dp_local_size_);
+  auto results = dispatch_worker_step(
+      distributed_worker_manager_.get_worker_clients(), forward_inputs);
   forward_input_factory_->acknowledge_shared_kv_cache();
 
   if (eplb_controller_ != nullptr && !options_.enable_schedule_overlap() &&
@@ -426,13 +250,7 @@ ForwardOutput LLMEngine::step(BatchGroup& batch) {
     eplb_controller_->on_step_completed(results, is_graph_warmup);
   }
 
-  std::vector<RawForwardOutput> outputs;
-  outputs.reserve(dp_size_);
-  for (size_t dp_rank = 0; dp_rank < batch.size(); ++dp_rank) {
-    auto& output = results[dp_rank * dp_local_size_].value().value();
-    attach_embedding_output_metadata(batch[dp_rank].get_sequences(), output);
-    outputs.emplace_back(std::move(output));
-  }
+  auto outputs = take_batch_outputs(batch, results);
   batch.apply_outputs(outputs,
                       options_.enable_schedule_overlap()
                           ? BatchOutputAction::RESERVE_PENDING
@@ -444,78 +262,34 @@ ForwardOutput LLMEngine::step(BatchGroup& batch) {
 
 std::vector<RawForwardOutput> LLMEngine::collect_step_outputs(
     const BatchGroup& batch) {
-  CHECK_EQ(batch.size(), dp_size_);
-  const bool is_graph_warmup = batch.contains_graph_warmup();
-  std::vector<RawForwardOutput> raw_forward_outputs;
-  raw_forward_outputs.reserve(dp_size_);
-
-  // Non-drivers publish no result unless EPLB collects every expert shard.
-  const uint32_t stride =
-      eplb_controller_ != nullptr &&
-              eplb_controller_->requires_all_worker_results()
-          ? 1
-          : dp_local_size_;
-  auto last_step_results = collect_worker_step_results(worker_clients_, stride);
-
+  CHECK_EQ(batch.size(), options_.dp_size());
+  auto last_step_results = collect_worker_step_results(
+      distributed_worker_manager_.get_worker_clients(),
+      eplb_controller_ ? 1 : dp_local_size_);
   if (eplb_controller_ != nullptr) {
-    eplb_controller_->on_step_completed(last_step_results, is_graph_warmup);
+    eplb_controller_->on_step_completed(last_step_results,
+                                        batch.contains_graph_warmup());
   }
-
-  for (int32_t worker_rank = 0; worker_rank < worker_clients_num_;
-       worker_rank += dp_local_size_) {
-    auto& result = last_step_results[worker_rank / stride].value();
-    raw_forward_outputs.emplace_back(std::move(result.value()));
-  }
-
-  for (size_t dp_rank = 0; dp_rank < batch.size(); ++dp_rank) {
-    attach_embedding_output_metadata(batch[dp_rank].get_sequences(),
-                                     raw_forward_outputs[dp_rank]);
-  }
-  return raw_forward_outputs;
+  return take_batch_outputs(batch, last_step_results);
 }
 
-bool LLMEngine::start_profile() {
-  std::lock_guard<std::mutex> lock(profile_mutex_);
-  if (!profile_workers(/*is_start=*/true)) {
-    if (!profile_workers(/*is_start=*/false)) {
-      LOG(ERROR) << "Failed to stop partially started LLM profiling.";
+std::vector<RawForwardOutput> LLMEngine::take_batch_outputs(
+    const BatchGroup& batch,
+    WorkerStepResults& results) const {
+  const auto stride = results.size() == batch.size() ? 1 : dp_local_size_;
+  const bool attach_tags = options_.multimodal() &&
+                           options_.enable_return_embedding_modality_tags() &&
+                           options_.enable_return_mm_full_embeddings();
+  std::vector<RawForwardOutput> outputs;
+  outputs.reserve(batch.size());
+  for (size_t i = 0; i < results.size(); i += stride) {
+    auto& output = results[i].value().value();
+    if (attach_tags) {
+      attach_embedding_output_metadata(batch[outputs.size()], output);
     }
-    return false;
+    outputs.emplace_back(std::move(output));
   }
-  return true;
-}
-
-bool LLMEngine::stop_profile() {
-  std::lock_guard<std::mutex> lock(profile_mutex_);
-  return profile_workers(/*is_start=*/false);
-}
-
-bool LLMEngine::profile_workers(bool is_start) {
-  if (worker_clients_.empty()) {
-    LOG(ERROR) << "No worker clients available for profiling.";
-    return false;
-  }
-  std::vector<folly::SemiFuture<bool>> futures;
-  futures.reserve(worker_clients_.size());
-  for (auto& worker : worker_clients_) {
-    futures.emplace_back(is_start ? worker->start_profile_async()
-                                  : worker->stop_profile_async());
-  }
-  auto results = folly::collectAll(futures).get();
-  bool success = true;
-  for (const auto& result : results) {
-    if (result.hasException()) {
-      LOG(ERROR) << "Profiling worker RPC failed: "
-                 << result.exception().what();
-      success = false;
-      continue;
-    }
-    if (!result.value()) {
-      LOG(ERROR) << "Profiling failed on a worker (start=" << is_start << ").";
-      success = false;
-    }
-  }
-  return success;
+  return outputs;
 }
 
 }  // namespace xllm

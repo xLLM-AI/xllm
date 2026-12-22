@@ -572,8 +572,6 @@ KVCacheManager::Options make_typed_cache_options() {
       .enable_host_offload(true)
       .swa_blocks_per_seq(swa_blocks_per_seq)
       .swa_num_blocks(266)
-      .max_tokens_per_batch(32768)
-      .max_seqs_per_batch(4)
       .grouped_partitions(
           test::grouped_cache_partitions(kBaseBlockSize, kWindow))
       .host_num_blocks_by_type(
@@ -593,8 +591,8 @@ KVCacheManager::Options make_v41_cache_options() {
       .enable_host_offload(true)
       .swa_blocks_per_seq(1)
       .swa_num_blocks(16)
-      .grouped_partitions(build_grouped_cache_partitions(
-          options.model_id(), layout, config.block_size))
+      .grouped_partitions(
+          build_grouped_cache_partitions(options.model_id(), layout))
       .host_num_blocks_by_type(
           {{BlockType::SWA, 32}, {BlockType::C1, 64}, {BlockType::C2, 32}});
   options.cache_tables(layout.cache_tables().bind(
@@ -2718,12 +2716,8 @@ TEST_F(CacheTierManagerTest,
   constexpr size_t kFinalTokens = kContextTokens + kChunkTokens;
 
   KVCacheManager::Options options = make_typed_cache_options();
-  options.num_blocks(16384)
-      .swa_num_blocks(36)
-      .max_tokens_per_batch(kChunkTokens)
-      .max_seqs_per_batch(1)
-      .host_num_blocks_by_type(
-          {{BlockType::SWA, 144}, {BlockType::C4, 64}, {BlockType::C128, 4}});
+  options.num_blocks(16384).swa_num_blocks(36).host_num_blocks_by_type(
+      {{BlockType::SWA, 144}, {BlockType::C4, 64}, {BlockType::C128, 4}});
   KVCacheManager pool(options,
                       /*dp_size=*/1,
                       /*page_allocator=*/nullptr,
@@ -2801,8 +2795,6 @@ TEST_F(CacheTierManagerTest,
 
   KVCacheManager::Options options = make_typed_cache_options();
   options.swa_num_blocks(kSwaPhysicalBlocks)
-      .max_tokens_per_batch(kChunkTokens)
-      .max_seqs_per_batch(1)
       .host_num_blocks_by_type({{BlockType::SWA, 1024},
                                 {BlockType::C4, 256},
                                 {BlockType::C128, 16}});

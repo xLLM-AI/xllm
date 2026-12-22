@@ -8,7 +8,6 @@ cc_library(
     binary_payload.h
     blocking_counter.h
     blockingconcurrentqueue.h
-    closure_guard.h
     concurrent_queue.h
     concurrentqueue.h
     cpu_affinity.h

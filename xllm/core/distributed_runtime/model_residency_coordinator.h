@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -37,24 +36,18 @@ class ModelLoader;
 // workers. Resource ownership and shared capacity live in separate services.
 class ModelResidencyCoordinator final {
  public:
-  struct Options {
-    bool enabled = false;
-    std::string model_id;
-  };
-
   ModelResidencyCoordinator(
-      Options options,
-      std::shared_ptr<DistributedWorkerManager> distributed_worker_manager);
+      std::string model_id,
+      const DistributedWorkerManager& distributed_worker_manager)
+      : model_id_(std::move(model_id)),
+        distributed_worker_manager_(distributed_worker_manager) {}
 
   // Prepare the model's page budget before workers load its weights.
   bool initialize_model(const ModelLoader& model_loader,
-                        int64_t num_layers,
-                        int32_t dp_size,
-                        int32_t tp_size,
                         MasterStatus master_status);
 
   // Apply the initial sleep state after workers allocate the KV cache.
-  bool finish_initialization(MasterStatus master_status);
+  bool finish_initialization();
 
   // Reports the shared page pool and all models' weight segments for
   // heartbeats.
@@ -65,32 +58,22 @@ class ModelResidencyCoordinator final {
 
   // Admission must be closed before draining device cache users.
   bool sleep(MasterStatus master_status, KVCacheManager& cache);
-  bool wakeup(const WakeupOptions& options);
+  bool wakeup(WakeupOptions options);
   // Admission remains closed until every worker confirms a prepared wakeup.
   // This query does not wait for an in-progress allocator transition.
   bool is_suspended() const;
 
  private:
-  struct PendingSleep {
-    MasterStatus master_status;
-    std::vector<bool> worker_acked;
-  };
+  bool suspend_memory();
+  bool apply_worker_transition();
 
-  struct PendingWakeup {
-    WakeupOptions options;
-    std::vector<bool> worker_acked;
-  };
-
-  bool suspend_memory(bool skip_weight_release);
-  bool finish_worker_sleep();
-
-  const Options options_;
-  std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
+  const std::string model_id_;
+  const DistributedWorkerManager& distributed_worker_manager_;
   std::mutex lifecycle_mutex_;
   uint64_t transition_id_ = 0;
   std::optional<MasterStatus> sleep_status_;
-  std::optional<PendingSleep> pending_sleep_;
-  std::optional<PendingWakeup> pending_wakeup_;
+  std::vector<size_t> pending_ranks_;
+  std::optional<WakeupOptions> pending_wakeup_;
 };
 
 }  // namespace xllm

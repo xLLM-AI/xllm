@@ -17,77 +17,49 @@ limitations under the License.
 #pragma once
 
 #include <cstdint>
-#include <functional>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 #include "core/distributed_runtime/distributed_worker_manager.h"
 #include "core/distributed_runtime/engine.h"
+#include "core/distributed_runtime/worker_step_dispatch.h"
 #include "core/framework/batch/batch_group.h"
 #include "core/framework/batch/forward_input_factory.h"
 #include "core/framework/eplb/eplb_controller.h"
+#include "core/framework/tokenizer/tokenizer_args.h"
 #include "core/runtime/forward_params.h"
 
 namespace xllm {
 
 class KVTransferCoordinatorBase;
-class ModelLoader;
-class KVCachePlan;
-class KVCapacityPlanner;
+class ModelResidencyCoordinator;
 
-// A target owns the workers and the scheduler's cache manager. An external
-// draft shares those workers and contributes its own cache requirements.
 class LLMEngine final : public Engine {
  public:
-  using ModelInitCallback = std::function<
-      bool(const ModelLoader&, int64_t, int32_t, int32_t, MasterStatus)>;
+  LLMEngine(const runtime::Options& options,
+            DistributedWorkerManager& distributed_worker_manager);
 
-  explicit LLMEngine(const runtime::Options& options);
-
-  const runtime::Options& options() const { return options_; }
-  std::shared_ptr<DistributedWorkerManager> get_distributed_worker_manager()
-      const {
-    return distributed_worker_manager_;
-  }
-
-  bool init(MasterStatus master_status) override;
   bool init(MasterStatus master_status,
-            const ModelInitCallback& prepare_model,
-            std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator =
-                nullptr);
+            ModelResidencyCoordinator* residency,
+            std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator);
 
   ForwardOutput step(BatchGroup& batch);
   std::vector<RawForwardOutput> collect_step_outputs(const BatchGroup& batch);
-  bool start_profile() override;
-  bool stop_profile() override;
+  const TokenizerArgs& tokenizer_args() const { return tokenizer_args_; }
 
  private:
-  friend class SpeculativeEngine;
-
-  bool init_model(MasterStatus master_status,
-                  const ModelInitCallback& prepare_model);
-  void initialize_eplb();
-  KVCachePlan plan_kv_cache(const KVCapacityPlanner* draft_planner = nullptr);
-  bool allocate_kv_cache(
-      const KVCachePlan& plan,
-      std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator);
-  void attach_embedding_output_metadata(const std::vector<Sequence*>& sequences,
+  std::vector<RawForwardOutput> take_batch_outputs(
+      const BatchGroup& batch,
+      WorkerStepResults& results) const;
+  void attach_embedding_output_metadata(const Batch& batch,
                                         RawForwardOutput& output) const;
-  bool profile_workers(bool is_start);
 
   runtime::Options options_;
-  torch::ScalarType dtype_;
-  int64_t initial_weight_reservation_bytes_ = 0;
-  std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
-  std::vector<std::shared_ptr<WorkerClient>> worker_clients_;
-  uint32_t dp_size_;
-  uint32_t worker_clients_num_;
+  TokenizerArgs tokenizer_args_;
+  DistributedWorkerManager& distributed_worker_manager_;
   uint32_t dp_local_size_;
-  uint32_t dp_local_tp_size_;
   std::unique_ptr<EplbController> eplb_controller_;
   std::unique_ptr<ForwardInputFactory> forward_input_factory_;
-  std::mutex profile_mutex_;
 };
 
 }  // namespace xllm

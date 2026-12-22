@@ -20,7 +20,6 @@ limitations under the License.
 #include <vector>
 
 #include "common/metrics.h"
-#include "core/framework/config/scheduler_config.h"
 #include "core/kv_cache/manager/kv_cache_manager.h"
 #include "framework/request/incremental_decoder.h"
 #include "request.h"
@@ -28,22 +27,6 @@ limitations under the License.
 
 namespace xllm {
 namespace {
-
-template <typename T>
-class ScopedValue final {
- public:
-  ScopedValue(T* target, T value) : target_(target), old_(*target) {
-    *target_ = value;
-  }
-  ~ScopedValue() { *target_ = old_; }
-
-  ScopedValue(const ScopedValue&) = delete;
-  ScopedValue& operator=(const ScopedValue&) = delete;
-
- private:
-  T* target_;
-  T old_;
-};
 
 Sequence MakeSequence(size_t index, const std::vector<int32_t>& prompt_tokens) {
   RequestSamplingParam sampling_param;
@@ -102,24 +85,18 @@ std::shared_ptr<Request> MakeRequest(
 }
 
 TEST(RequestCachedTokensTest, RecordsCachedTokensFromPrefixCache) {
-  ScopedValue<int32_t> max_seqs_guard(
-      &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
-
   KVCacheManager::Options options;
   options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
       true);
-  options.max_seqs_per_batch(1024);
   KVCacheManager pool(options, /*dp_size=*/1);
 
   {
-    // Populate prefix cache via a standalone sequence.
     Sequence seq1 =
         MakeSequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8, 9});
     ASSERT_TRUE(pool.allocate(&seq1));
     seq1.kv_state().set_kv_cache_tokens_num(seq1.num_prompt_tokens());
     pool.publish_prefix(&seq1);
 
-    // Create a Request whose prompt overlaps with the cached prefix.
     auto request = MakeRequest({1, 2, 3, 4, 5, 6, 7, 8, 10});
     auto* seq = request->sequences()[0].get();
     ASSERT_TRUE(pool.allocate(seq, seq->num_prompt_tokens()));
@@ -128,47 +105,16 @@ TEST(RequestCachedTokensTest, RecordsCachedTokensFromPrefixCache) {
 
     request->record_num_prefix_cache_tokens();
     EXPECT_EQ(request->num_prefix_cache_tokens(), 8u);
-  }
-}
 
-TEST(RequestCachedTokensTest, CachedTokensSurvivesKVBlockRelease) {
-  ScopedValue<int32_t> max_seqs_guard(
-      &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
-
-  KVCacheManager::Options options;
-  options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
-      true);
-  options.max_seqs_per_batch(1024);
-  KVCacheManager pool(options, /*dp_size=*/1);
-
-  std::shared_ptr<Request> request;
-  {
-    Sequence seq1 =
-        MakeSequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8, 9});
-    ASSERT_TRUE(pool.allocate(&seq1));
-    seq1.kv_state().set_kv_cache_tokens_num(seq1.num_prompt_tokens());
-    pool.publish_prefix(&seq1);
-
-    request = MakeRequest({1, 2, 3, 4, 5, 6, 7, 8, 10});
-    auto* seq = request->sequences()[0].get();
-    ASSERT_TRUE(pool.allocate(seq, seq->num_prompt_tokens()));
-
-    request->record_num_prefix_cache_tokens();
-    EXPECT_EQ(request->num_prefix_cache_tokens(), 8u);
-
-    // Simulate KV block release (preemption or finish).
     pool.deallocate(seq);
     EXPECT_EQ(seq->num_prefix_cache_tokens(), 0u);
-
-    // The recorded value on Request must survive the release.
+    EXPECT_EQ(request->num_prefix_cache_tokens(), 8u);
+    request->record_num_prefix_cache_tokens();
     EXPECT_EQ(request->num_prefix_cache_tokens(), 8u);
   }
 }
 
 TEST(RequestCachedTokensTest, ZeroWhenPrefixCacheDisabled) {
-  ScopedValue<int32_t> max_seqs_guard(
-      &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
-
   KVCacheManager::Options options;
   options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
       false);
@@ -180,38 +126,6 @@ TEST(RequestCachedTokensTest, ZeroWhenPrefixCacheDisabled) {
 
   request->record_num_prefix_cache_tokens();
   EXPECT_EQ(request->num_prefix_cache_tokens(), 0u);
-}
-
-TEST(RequestCachedTokensTest, RecordIsIdempotentWithMaxSemantics) {
-  ScopedValue<int32_t> max_seqs_guard(
-      &SchedulerConfig::get_instance().max_seqs_per_batch(), 2);
-
-  KVCacheManager::Options options;
-  options.num_blocks(16).host_num_blocks(0).block_size(4).enable_prefix_cache(
-      true);
-  options.max_seqs_per_batch(1024);
-  KVCacheManager pool(options, /*dp_size=*/1);
-
-  std::shared_ptr<Request> request;
-  {
-    Sequence seq1 =
-        MakeSequence(0, /*prompt_tokens=*/{1, 2, 3, 4, 5, 6, 7, 8, 9});
-    ASSERT_TRUE(pool.allocate(&seq1));
-    seq1.kv_state().set_kv_cache_tokens_num(seq1.num_prompt_tokens());
-    pool.publish_prefix(&seq1);
-
-    request = MakeRequest({1, 2, 3, 4, 5, 6, 7, 8, 10});
-    auto* seq = request->sequences()[0].get();
-    ASSERT_TRUE(pool.allocate(seq, seq->num_prompt_tokens()));
-
-    request->record_num_prefix_cache_tokens();
-    EXPECT_EQ(request->num_prefix_cache_tokens(), 8u);
-
-    // Release KV blocks, then record again — max semantics preserves the value.
-    pool.deallocate(seq);
-    request->record_num_prefix_cache_tokens();
-    EXPECT_EQ(request->num_prefix_cache_tokens(), 8u);
-  }
 }
 
 TEST(RequestCachedTokensTest, AdmissionRecordsFinalMaximumOnlyOnce) {

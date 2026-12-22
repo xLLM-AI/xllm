@@ -77,22 +77,16 @@ Status KVCacheAllocationCodec::encode(
     const KVCacheAllocation& allocation,
     proto::AllocateKVCacheRequest* request) const {
   const auto& [shape, layout, draft] = allocation;
-  if (draft && (!layout || !draft->layout || draft->draft)) {
-    return {StatusCode::INVALID_ARGUMENT,
-            "Expected one target and one draft layout"};
+  if (draft && draft->draft) {
+    return {StatusCode::INVALID_ARGUMENT, "Nested draft KV cache allocation"};
   }
-  if (!shape.has_key_cache_shape() || shape.key_cache_shape().empty()) {
-    return {StatusCode::INVALID_ARGUMENT, "Missing KV cache shape"};
-  }
-  if (layout && !shape.matches_layout(*layout)) {
+  if (!layout || !shape.matches_layout(*layout)) {
     return {StatusCode::INVALID_ARGUMENT,
             "KV cache shape disagrees with the planned allocation"};
   }
   request->Clear();
   shape.to_proto(request->mutable_kv_cache_shape());
-  if (layout) {
-    encode_layout(*layout, request->mutable_allocation());
-  }
+  encode_layout(*layout, request->mutable_allocation());
   if (draft) {
     return encode(*draft, request->mutable_draft());
   }
@@ -102,28 +96,21 @@ Status KVCacheAllocationCodec::encode(
 Status KVCacheAllocationCodec::decode(
     const proto::AllocateKVCacheRequest& request,
     KVCacheShape* shape) const {
-  if (request.has_draft() &&
-      (!request.has_allocation() || !request.draft().has_allocation() ||
-       request.draft().has_draft())) {
+  if (request.allocation().version() != kVersion) {
     return {StatusCode::INVALID_ARGUMENT,
-            "Expected one target and one draft layout"};
+            "Missing or unsupported KV cache allocation version"};
+  }
+  if (request.has_draft() &&
+      (!request.draft().has_allocation() || request.draft().has_draft())) {
+    return {StatusCode::INVALID_ARGUMENT, "Invalid draft KV cache allocation"};
   }
   const auto& wire = request.kv_cache_shape();
   if (wire.key_cache_shape().empty()) {
     return {StatusCode::INVALID_ARGUMENT, "Missing KV cache shape"};
   }
-  if (request.has_allocation()) {
-    if (request.allocation().version() != kVersion) {
-      return {StatusCode::INVALID_ARGUMENT,
-              "Missing or unsupported KV cache allocation version"};
-    }
-    // A versioned layout must account for every shape field on the wire.
-    if (!wire.GetReflection()->GetUnknownFields(wire).empty()) {
-      return {StatusCode::INVALID_ARGUMENT, "Unknown KV cache shape fields"};
-    }
+  if (!wire.GetReflection()->GetUnknownFields(wire).empty()) {
+    return {StatusCode::INVALID_ARGUMENT, "Unknown KV cache shape fields"};
   }
-  // The shape adapter reads the state length and checkpoint stride before
-  // computing storage. Reject malformed dimensions before indexing them.
   if ((wire.conv_cache_shape_size() != 0 || wire.ssm_cache_shape_size() != 0) &&
       (wire.conv_cache_shape_size() != 3 || wire.ssm_cache_shape_size() != 4 ||
        wire.conv_cache_shape(0) <= 0 || wire.ssm_cache_shape(0) <= 0 ||

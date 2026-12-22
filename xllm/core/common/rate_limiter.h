@@ -35,12 +35,7 @@ class RateLimiter final {
 
   ~RateLimiter() = default;
 
-  // Acquires one slot on success; rejection does not change the counter.
-  // The rejection status distinguishes the concurrency limit from sleep.
-  Status acquire();
-
-  // Reserves one slot per request in a batch, or leaves the counter unchanged.
-  Status acquire(int32_t num_requests);
+  Status acquire(int32_t num_requests = 1);
 
   bool is_limited() { return !acquire().ok(); }
 

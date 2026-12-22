@@ -23,17 +23,10 @@ limitations under the License.
 
 namespace xllm {
 
-Qwen3RerankServiceImpl::Qwen3RerankServiceImpl(
-    Master* master,
-    const std::vector<std::string>& models,
-    std::shared_ptr<MasterManager> master_manager)
-    : RerankServiceImpl(master, models, std::move(master_manager)) {}
-
-void Qwen3RerankServiceImpl::process_async_impl(
-    std::shared_ptr<RerankCall> call) {
+void Qwen3RerankServiceImpl::process_async(std::shared_ptr<RerankCall> call) {
   const auto& rpc_request = call->request();
   const auto& model = rpc_request.model();
-  auto master = master_manager_->find_llm_master(model);
+  auto* master = master_manager_.find_llm_master(model);
   if (!master) {
     call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
     return;

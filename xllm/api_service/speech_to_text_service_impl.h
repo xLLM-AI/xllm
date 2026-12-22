@@ -23,9 +23,9 @@ limitations under the License.
 #include <string_view>
 #include <vector>
 
-#include "api_service/api_service_impl.h"
 #include "api_service/stream_call.h"
 #include "audio_transcription.pb.h"
+#include "core/common/macros.h"
 #include "models/speech_model.h"
 
 namespace xllm {
@@ -35,13 +35,11 @@ class LLMMaster;
 using SpeechToTextCall =
     StreamCall<proto::SpeechToTextRequest, proto::SpeechToTextResponse>;
 
-class SpeechToTextServiceImpl final : public APIServiceImpl<SpeechToTextCall> {
+class SpeechToTextServiceImpl final {
  public:
-  SpeechToTextServiceImpl(LLMMaster* master,
-                          const std::vector<std::string>& models,
-                          SpeechToTextTask task);
+  SpeechToTextServiceImpl(LLMMaster* master, SpeechToTextTask task);
 
-  void process_async_impl(std::shared_ptr<SpeechToTextCall> call) override;
+  void process_async(std::shared_ptr<SpeechToTextCall> call);
 
   static void process_http_request(SpeechToTextServiceImpl* service,
                                    google::protobuf::RpcController* controller,

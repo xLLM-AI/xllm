@@ -30,7 +30,6 @@ limitations under the License.
 #include "api_service/tool_call_response.h"
 #include "core/common/types.h"
 #include "core/distributed_runtime/llm_master.h"
-#include "core/distributed_runtime/master_manager.h"
 #include "core/framework/request/request_params.h"
 #include "core/util/scope_guard.h"
 #include "core/util/uuid.h"
@@ -38,11 +37,6 @@ limitations under the License.
 
 namespace xllm {
 namespace {
-
-Master* check_master(Master* master) {
-  CHECK(master != nullptr);
-  return master;
-}
 
 struct FunctionCallInfo {
   std::string id = "";
@@ -486,39 +480,9 @@ bool send_delta_to_client(std::shared_ptr<AnthropicCall> call,
 
 }  // namespace
 
-AnthropicServiceImpl::AnthropicServiceImpl(
-    Master* master,
-    const std::vector<std::string>& models,
-    std::shared_ptr<MasterManager> master_manager)
-    : APIServiceImpl(models),
-      master_manager_(std::move(master_manager)),
-      tool_call_parser_format_(
-          check_master(master)->options().tool_call_parser().value_or("")),
-      reasoning_parser_format_(
-          master->options().reasoning_parser().value_or("")) {
-  CHECK(master_manager_ != nullptr);
-}
-
-Status AnthropicServiceImpl::validate_backend(
-    const proto::AnthropicMessagesRequest& request,
-    bool count_tokens) const {
-  auto master = master_manager_->find_llm_master(request.model());
-  return api_service::validate_anthropic_backend(
-      request,
-      count_tokens,
-      master && master->supports_image_input(),
-      master ? master->options().limit_image_per_prompt() : 0);
-}
-
-void AnthropicServiceImpl::count_tokens(std::shared_ptr<AnthropicCall> call) {
+void AnthropicServiceImpl::count_tokens(std::shared_ptr<AnthropicCall> call,
+                                        LLMMaster* model_master) {
   const auto& request = call->request();
-  auto model_master = master_manager_->find_llm_master(request.model());
-  if (!model_master) {
-    call->finish_with_error(
-        StatusCode::NOT_FOUND,
-        "The model `" + request.model() + "` does not exist.");
-    return;
-  }
   const Status admission = model_master->get_rate_limiter()->acquire();
   if (!admission.ok()) {
     call->finish_with_error(admission.code(), admission.message());
@@ -548,17 +512,10 @@ void AnthropicServiceImpl::count_tokens(std::shared_ptr<AnthropicCall> call) {
       });
 }
 
-void AnthropicServiceImpl::process_async_impl(
-    std::shared_ptr<AnthropicCall> call) {
+void AnthropicServiceImpl::process_async(std::shared_ptr<AnthropicCall> call,
+                                         LLMMaster* model_master) {
   const auto& rpc_request = call->request();
   const auto& model = rpc_request.model();
-  auto model_master = master_manager_->find_llm_master(model);
-  if (!model_master) {
-    call->finish_with_error(StatusCode::UNKNOWN, "Model not supported");
-    return;
-  }
-
-  // Check rate limit
   const Status admission = model_master->get_rate_limiter()->acquire();
   if (!admission.ok()) {
     call->finish_with_error(admission.code(), admission.message());
@@ -591,8 +548,10 @@ void AnthropicServiceImpl::process_async_impl(
   const bool reasoning_disabled =
       request_params.chat_template_kwargs.value("enable_thinking",
                                                 nlohmann::json(true)) == false;
-  const std::string reasoning_parser_format =
-      reasoning_disabled ? "" : reasoning_parser_format_;
+  const auto& options = model_master->options();
+  auto tool_call_parser_format = options.tool_call_parser().value_or("");
+  auto reasoning_parser_format =
+      reasoning_disabled ? "" : options.reasoning_parser().value_or("");
   auto parsing_tools = request_params.tool_choice == "none"
                            ? std::vector<JsonTool>{}
                            : request_params.tools;
@@ -602,10 +561,10 @@ void AnthropicServiceImpl::process_async_impl(
   // Create stream parser if needed
   std::shared_ptr<StreamOutputParser> stream_parser;
   if (request_params.streaming &&
-      (!tool_call_parser_format_.empty() || !reasoning_parser_format.empty())) {
+      (!tool_call_parser_format.empty() || !reasoning_parser_format.empty())) {
     stream_parser =
         std::make_shared<StreamOutputParser>(parsing_tools,
-                                             tool_call_parser_format_,
+                                             tool_call_parser_format,
                                              reasoning_parser_format,
                                              force_reasoning);
   }
@@ -662,8 +621,8 @@ void AnthropicServiceImpl::process_async_impl(
        finish_reason = std::string{},
        has_tool_call = false,
        tools = std::move(saved_tools),
-       tool_call_parser_format = tool_call_parser_format_,
-       reasoning_parser_format,
+       tool_call_parser_format = std::move(tool_call_parser_format),
+       reasoning_parser_format = std::move(reasoning_parser_format),
        stream_parser =
            stream_parser](const RequestOutput& req_output) mutable -> bool {
         // Handle errors

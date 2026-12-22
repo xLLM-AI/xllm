@@ -19,32 +19,24 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/distributed_runtime/master_manager.h"
 #include "xllm_service.pb.h"
 
 namespace xllm {
 
-class AnthropicServiceImpl;
 class ChatServiceImpl;
 class CompletionServiceImpl;
 class ControlServiceImpl;
 class EmbeddingServiceImpl;
 class MMEmbeddingServiceImpl;
-class Master;
-class MasterManager;
 class ModelsServiceImpl;
 class RerankServiceImpl;
 class SampleServiceImpl;
 class SpeechToTextServiceImpl;
-class ServiceImplFactory;
 
 class APIService final : public proto::XllmAPIService {
-  friend class ServiceImplFactory;
-
  public:
-  APIService(Master* master,
-             const std::vector<std::string>& model_names,
-             const std::vector<std::string>& model_repository_names,
-             const std::vector<std::string>& model_versions);
+  explicit APIService(std::unique_ptr<Master> master);
   ~APIService() override;
 
   void Completions(::google::protobuf::RpcController* controller,
@@ -203,11 +195,12 @@ class APIService final : public proto::XllmAPIService {
                      ::google::protobuf::Closure* done) override;
 
  private:
-  std::shared_ptr<MasterManager> master_manager_;
+  void init_llm_services();
+
+  MasterManager master_manager_;
   std::unique_ptr<ControlServiceImpl> control_service_impl_;
   std::string default_model_;
   std::string system_fingerprint_;
-  std::unique_ptr<AnthropicServiceImpl> anthropic_service_impl_;
   std::unique_ptr<CompletionServiceImpl> completion_service_impl_;
   std::unique_ptr<SampleServiceImpl> sample_service_impl_;
   std::unique_ptr<ChatServiceImpl> chat_service_impl_;

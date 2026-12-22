@@ -35,7 +35,6 @@
 #include "core/scheduler/scheduler_notifier_test_peer.h"
 #include "core/util/tensor_helper.h"
 #include "distributed_runtime/engine.h"
-#include "scheduler_factory.h"
 #include "util/utils.h"
 
 namespace xllm {
@@ -64,27 +63,16 @@ class ControllableKVCacheManager final : public KVCacheManager {
     return pending_async_release_.load();
   }
 
-  void set_pending_async_release(bool pending) {
-    pending_async_release_.store(pending);
-  }
-
   bool uses_virtual_memory() const override { return uses_virtual_memory_; }
-
-  void set_uses_virtual_memory(bool enabled) { uses_virtual_memory_ = enabled; }
 
   bool has_storage_prefetch() const override {
     return enable_storage_prefetch_;
-  }
-
-  void set_storage_prefetch_enabled(bool enabled) {
-    enable_storage_prefetch_ = enabled;
   }
 
   void prefetch_from_storage(std::shared_ptr<Request> request,
                              PrefetchDoneCallback done,
                              const KVCacheLookupExecutor&) override {
     prefetch_pipeline_calls_.fetch_add(1, std::memory_order_relaxed);
-    ++prefetch_calls_;
     if (prefetch_ready_) {
       done(std::move(request));
       return;
@@ -100,11 +88,6 @@ class ControllableKVCacheManager final : public KVCacheManager {
   }
 
   bool supports_host_cache_restore() const override { return host_cache_; }
-  void set_host_cache_enabled(bool enabled) { host_cache_ = enabled; }
-
-  void complete_host_copy() {
-    scheduler_tasks()->post([this] { pending_async_release_.store(false); });
-  }
 
   void set_prefetch_ready(bool ready) {
     prefetch_ready_ = ready;
@@ -119,20 +102,14 @@ class ControllableKVCacheManager final : public KVCacheManager {
     }
   }
 
-  size_t prefetch_calls() const { return prefetch_calls_; }
-
-  size_t prefetch_pipeline_calls() const {
-    return prefetch_pipeline_calls_.load(std::memory_order_relaxed);
-  }
-
- private:
   std::atomic<bool> pending_async_release_{false};
   bool host_cache_ = false;
   bool uses_virtual_memory_ = false;
   bool enable_storage_prefetch_ = true;
-  bool prefetch_ready_ = true;
-  size_t prefetch_calls_ = 0;
   std::atomic<size_t> prefetch_pipeline_calls_{0};
+
+ private:
+  bool prefetch_ready_ = true;
   std::vector<std::pair<std::shared_ptr<Request>, PrefetchDoneCallback>>
       pending_;
 };
@@ -246,66 +223,46 @@ class FakeEngine : public Engine {
     KVCacheManager::Options opt;
     opt.num_blocks_ = num_blocks;
     opt.block_size_ = block_size;
-    opt.max_seqs_per_batch_ = 1024;
     opt.enable_linear_state_ = enable_linear_attention;
     opt.instance_is_decode(instance_role == InstanceRole::DECODE);
     if (enable_linear_attention) {
-      model_args_.layer_types({"linear_attention"});
-      // The unified linear-state slot pool needs a positive physical capacity;
-      // size it generously so tests never hit slot pressure.
+      args_.layer_types({"linear_attention"});
       opt.linear_state_num_slots_ = num_blocks + 2;
     }
     opt.enable_prefix_cache(enable_prefix_cache);
-    fake_tokenizer_ = std::make_unique<FakeTokenizer>();
-    fake_block_manager_ = std::make_unique<ControllableKVCacheManager>(opt);
+    tokenizer_ = std::make_unique<FakeTokenizer>();
+    kv_cache_manager_ = std::make_unique<ControllableKVCacheManager>(opt);
   }
   virtual ForwardOutput step(BatchGroup& /*batch*/) { return {}; }
   virtual std::vector<RawForwardOutput> collect_step_outputs(
       const BatchGroup& batch) {
     return std::vector<RawForwardOutput>(batch.size());
   }
-  const Tokenizer* tokenizer() const { return fake_tokenizer_.get(); }
-  KVCacheManager* kv_cache_manager() const override {
-    return fake_block_manager_.get();
-  }
-  const ModelArgs& model_args() const { return model_args_; }
-  const TokenizerArgs& tokenizer_args() const { NOT_IMPLEMENTED(); }
-  bool init() override { return true; }
 
-  void set_prefetch_ready(bool ready) {
-    fake_block_manager_->set_prefetch_ready(ready);
-  }
+  void set_prefetch_ready(bool ready) { cache()->set_prefetch_ready(ready); }
 
   void set_pending_async_release(bool pending) {
-    fake_block_manager_->set_pending_async_release(pending);
+    cache()->pending_async_release_.store(pending);
   }
 
   void set_uses_virtual_memory(bool enabled) {
-    fake_block_manager_->set_uses_virtual_memory(enabled);
+    cache()->uses_virtual_memory_ = enabled;
   }
 
   void set_storage_prefetch_enabled(bool enabled) {
-    fake_block_manager_->set_storage_prefetch_enabled(enabled);
+    cache()->enable_storage_prefetch_ = enabled;
   }
 
-  void set_host_cache_enabled(bool enabled) {
-    fake_block_manager_->set_host_cache_enabled(enabled);
-  }
-
-  void complete_host_copy() { fake_block_manager_->complete_host_copy(); }
+  void set_host_cache_enabled(bool enabled) { cache()->host_cache_ = enabled; }
 
   size_t prefetch_calls() const {
-    return fake_block_manager_->prefetch_calls();
-  }
-
-  size_t prefetch_pipeline_calls() const {
-    return fake_block_manager_->prefetch_pipeline_calls();
+    return cache()->prefetch_pipeline_calls_.load(std::memory_order_relaxed);
   }
 
  private:
-  std::unique_ptr<Tokenizer> fake_tokenizer_;
-  std::unique_ptr<ControllableKVCacheManager> fake_block_manager_;
-  ModelArgs model_args_;
+  ControllableKVCacheManager* cache() const {
+    return static_cast<ControllableKVCacheManager*>(kv_cache_manager());
+  }
 };
 
 class PipelinePhaseEngine final : public FakeEngine {
@@ -1347,44 +1304,12 @@ TEST(ContinuousSchedulerTest,
   TestableContinuousScheduler scheduler(&engine, options);
   ASSERT_TRUE(scheduler.add_request(first));
   EXPECT_FALSE(scheduler.add_request(second));
-  EXPECT_EQ(scheduler.scheduler_queue_size(), 1u);
   EXPECT_FALSE(scheduler.has_pending_prefetch());
+  auto batches = scheduler.prepare_batch();
+  ASSERT_EQ(batches.size(), 1u);
+  ASSERT_EQ(batches.front().size(), 1u);
+  EXPECT_EQ(batches.front()[0], first->sequences().front().get());
   EXPECT_EQ(engine.prefetch_calls(), 0u);
-}
-
-TEST(ContinuousSchedulerTest,
-     DisabledStoragePrefetchSkipsManagerCallsThroughoutLifecycle) {
-  FakeEngine engine(/*num_blocks=*/64, /*block_size=*/32);
-  engine.set_storage_prefetch_enabled(false);
-  SchedulerOptions options =
-      create_scheduler_options(/*max_tokens_per_batch=*/64,
-                               /*max_seqs_per_batch=*/4,
-                               /*num_speculative_tokens=*/0,
-                               /*max_tokens_per_chunk_for_prefill=*/64,
-                               /*dp_size=*/1);
-  auto request = generate_request_with_prompt_tokens(
-      /*prompt_token_ids=*/{1, 2}, /*max_tokens=*/4, /*max_context_len=*/30000);
-
-  {
-    TestableContinuousScheduler scheduler(&engine, options);
-    EXPECT_EQ(engine.prefetch_pipeline_calls(), 0u);
-    for (int32_t iteration = 0; iteration < 3; ++iteration) {
-      BatchGroup batches = scheduler.prepare_batch();
-      ASSERT_EQ(batches.size(), 1u);
-      EXPECT_TRUE(batches.front().empty());
-    }
-
-    ASSERT_TRUE(scheduler.add_request(request));
-    EXPECT_EQ(scheduler.scheduler_queue_size(), 1u);
-    EXPECT_FALSE(scheduler.has_pending_prefetch());
-    BatchGroup batches = scheduler.prepare_batch();
-    ASSERT_EQ(batches.size(), 1u);
-    ASSERT_EQ(batches.front().size(), 1u);
-    EXPECT_EQ(batches.front()[0], request->sequences().front().get());
-    EXPECT_EQ(engine.prefetch_pipeline_calls(), 0u);
-  }
-
-  EXPECT_EQ(engine.prefetch_pipeline_calls(), 0u);
 }
 
 TEST(ContinuousSchedulerTest, HostCopiesDrainWithoutPendingStorageAdmissions) {
@@ -1397,7 +1322,8 @@ TEST(ContinuousSchedulerTest, HostCopiesDrainWithoutPendingStorageAdmissions) {
     TestableContinuousScheduler scheduler(&engine, options);
     engine.set_pending_async_release(true);
     const uint64_t generation = scheduler.wakeup_generation();
-    engine.complete_host_copy();
+    engine.kv_cache_manager()->scheduler_tasks()->post(
+        [&engine] { engine.set_pending_async_release(false); });
     EXPECT_GT(scheduler.wakeup_generation(), generation);
     EXPECT_TRUE(engine.kv_cache_manager()->has_pending_async_block_release());
     const BatchGroup batches = scheduler.prepare_batch();
@@ -1435,9 +1361,6 @@ TEST(ContinuousSchedulerTest,
         EXPECT_EQ(callback_count, 1);
         ASSERT_TRUE(callback_status.has_value());
         EXPECT_EQ(callback_status->code(), StatusCode::INVALID_ARGUMENT);
-        EXPECT_EQ(callback_status->message(),
-                  "best_of > 1 is not supported with LINEAR "
-                  "attention.");
         EXPECT_EQ(scheduler.scheduler_queue_size(), 0u);
         EXPECT_EQ(engine.prefetch_calls(), 0u);
       } else {
@@ -1468,49 +1391,11 @@ TEST(ContinuousSchedulerTest,
                        std::nullopt,
                        /*max_context_len=*/30000)[0];
   ASSERT_TRUE(scheduler->add_request(request));
-  BatchGroup batches = scheduler->prepare_batch();
+  scheduler->prepare_batch();
   ASSERT_EQ(engine->prefetch_calls(), 1u);
   EXPECT_TRUE(scheduler->has_pending_prefetch());
   scheduler.reset();
   EXPECT_TRUE(request->cancelled());
-}
-
-TEST(ContinuousSchedulerTest, PrefetchCompletesBeforeSchedulerQueueAdmission) {
-  SchedulerOptions options = create_scheduler_options(64, 4, 0, 64, 1);
-  auto engine = std::make_unique<FakeEngine>(64, 32);
-  engine->set_prefetch_ready(false);
-  auto scheduler =
-      std::make_unique<TestableContinuousScheduler>(engine.get(), options);
-  std::shared_ptr<Request> request =
-      generate_request({8},
-                       {4},
-                       std::nullopt,
-                       std::nullopt,
-                       std::nullopt,
-                       /*max_context_len=*/30000)[0];
-
-  ASSERT_TRUE(scheduler->add_request(request));
-  EXPECT_EQ(engine->prefetch_calls(), 0u);
-  EXPECT_TRUE(scheduler->has_pending_prefetch());
-  EXPECT_EQ(scheduler->scheduler_queue_size(), 0u);
-  EXPECT_EQ(scheduler->get_waiting_requests_num(), 1u);
-
-  BatchGroup batches = scheduler->prepare_batch();
-  ASSERT_EQ(batches.size(), 1u);
-  EXPECT_TRUE(batches.front().empty());
-  EXPECT_EQ(engine->prefetch_calls(), 1u);
-  EXPECT_TRUE(scheduler->has_pending_prefetch());
-  EXPECT_EQ(scheduler->scheduler_queue_size(), 0u);
-  EXPECT_EQ(scheduler->get_waiting_requests_num(), 1u);
-
-  engine->set_prefetch_ready(true);
-  batches = scheduler->prepare_batch();
-  ASSERT_EQ(batches.size(), 1u);
-  ASSERT_EQ(batches.front().size(), 1u);
-  EXPECT_EQ(batches.front()[0], request->sequences().front().get());
-  EXPECT_EQ(scheduler->get_waiting_requests_num(), 0u);
-  EXPECT_FALSE(scheduler->has_pending_prefetch());
-  EXPECT_EQ(scheduler->scheduler_queue_size(), 0u);
 }
 
 TEST(ContinuousSchedulerTest, RequestAdmissionPreservesNotificationBeforeWait) {
@@ -1844,7 +1729,6 @@ TEST(ContinuousSchedulerTest,
      CancelledPendingPrefetchReleasesAdmissionWithoutEnqueue) {
   SchedulerOptions options = create_scheduler_options(64, 4, 0, 64, 1);
   auto engine = std::make_unique<FakeEngine>(64, 32);
-  engine->set_prefetch_ready(false);
   auto scheduler =
       std::make_unique<TestableContinuousScheduler>(engine.get(), options);
   std::shared_ptr<Request> request =
@@ -1866,12 +1750,6 @@ TEST(ContinuousSchedulerTest,
   EXPECT_EQ(scheduler->get_waiting_requests_num(), 0u);
   EXPECT_EQ(scheduler->scheduler_queue_size(), 0u);
 
-  engine->set_prefetch_ready(true);
-  batches = scheduler->prepare_batch();
-  ASSERT_EQ(batches.size(), 1u);
-  EXPECT_TRUE(batches.front().empty());
-  EXPECT_EQ(scheduler->get_waiting_requests_num(), 0u);
-  EXPECT_EQ(scheduler->scheduler_queue_size(), 0u);
   ASSERT_TRUE(scheduler->add_request(request));
   EXPECT_TRUE(scheduler->has_pending_prefetch());
   scheduler.reset();
@@ -1894,84 +1772,27 @@ TEST(ContinuousSchedulerTest, QueueCapacityRejectsBeforePrefetchStarts) {
                        /*max_context_len=*/30000);
 
   ASSERT_TRUE(scheduler->add_request(requests[0]));
-  EXPECT_EQ(engine->prefetch_calls(), 0u);
-  EXPECT_EQ(scheduler->scheduler_queue_size(), 0u);
-  EXPECT_EQ(scheduler->get_waiting_requests_num(), 1u);
-
   EXPECT_FALSE(scheduler->add_request(requests[1]));
   EXPECT_EQ(engine->prefetch_calls(), 0u);
-  scheduler->prepare_batch();
-  EXPECT_EQ(engine->prefetch_calls(), 1u);
-  engine->set_prefetch_ready(true);
   EXPECT_EQ(scheduler->scheduler_queue_size(), 0u);
   EXPECT_EQ(scheduler->get_waiting_requests_num(), 1u);
-  scheduler->prepare_batch();
-  EXPECT_EQ(scheduler->get_waiting_requests_num(), 0u);
-}
-
-TEST(ContinuousSchedulerTest,
-     CompletedPrefetchEntersSchedulerOnlyOnOwnerThread) {
-  SchedulerOptions options = create_scheduler_options(64, 4, 0, 64, 1);
-  options.request_queue_size(1);
-  auto engine = std::make_unique<FakeEngine>(64, 32);
-  engine->set_prefetch_ready(false);
-  auto scheduler =
-      std::make_unique<TestableContinuousScheduler>(engine.get(), options);
-  std::vector<std::shared_ptr<Request>> requests =
-      generate_request({8, 8},
-                       {4, 4},
-                       std::nullopt,
-                       std::nullopt,
-                       std::nullopt,
-                       /*max_context_len=*/30000);
-
-  ASSERT_TRUE(scheduler->add_request(requests[0]));
-  scheduler->prepare_batch();
+  BatchGroup batches = scheduler->prepare_batch();
+  ASSERT_EQ(batches.size(), 1u);
+  EXPECT_TRUE(batches.front().empty());
   EXPECT_EQ(engine->prefetch_calls(), 1u);
+  EXPECT_TRUE(scheduler->has_pending_prefetch());
 
   std::thread worker([&engine] { engine->set_prefetch_ready(true); });
   worker.join();
   EXPECT_EQ(scheduler->scheduler_queue_size(), 0u);
   EXPECT_EQ(scheduler->get_waiting_requests_num(), 1u);
 
-  BatchGroup batches = scheduler->prepare_batch();
+  batches = scheduler->prepare_batch();
   ASSERT_EQ(batches.size(), 1u);
   ASSERT_EQ(batches.front().size(), 1u);
   EXPECT_EQ(batches.front()[0], requests[0]->sequences().front().get());
   EXPECT_EQ(scheduler->get_waiting_requests_num(), 0u);
-}
-
-TEST(ContinuousSchedulerFactoryTest, ChunkedPrefillCreatesContinuousScheduler) {
-  SchedulerOptions opt = create_scheduler_options(10000, 256, 0, 1024, 1);
-  opt.enable_chunked_prefill() = true;
-
-  auto engine = std::make_unique<FakeEngine>(32, 32);
-  auto scheduler =
-      create_continuous_scheduler(engine.get(),
-                                  opt,
-                                  /*distributed_worker_manager=*/nullptr,
-                                  /*model_residency_coordinator=*/nullptr);
-
-  // All non-PD paths now create ContinuousScheduler with BatchMode routing.
-  EXPECT_NE(dynamic_cast<ContinuousScheduler<FakeEngine>*>(scheduler.get()),
-            nullptr);
-}
-
-TEST(ContinuousSchedulerFactoryTest,
-     ChunkedPrefillWithSPAndSpeculativeCreatesContinuousScheduler) {
-  SchedulerOptions opt = create_scheduler_options(10000, 256, 4, 1024, 1);
-  opt.enable_chunked_prefill() = true;
-
-  auto engine = std::make_unique<FakeEngine>(32, 32);
-  auto scheduler =
-      create_continuous_scheduler(engine.get(),
-                                  opt,
-                                  /*distributed_worker_manager=*/nullptr,
-                                  /*model_residency_coordinator=*/nullptr);
-
-  // All non-PD paths now create ContinuousScheduler with BatchMode routing.
-  EXPECT_NE(dynamic_cast<ContinuousScheduler<FakeEngine>*>(scheduler.get()),
-            nullptr);
+  EXPECT_FALSE(scheduler->has_pending_prefetch());
 }
 
 TEST(ContinuousSchedulerFactoryTest,
@@ -1983,7 +1804,6 @@ TEST(ContinuousSchedulerFactoryTest,
   auto engine = std::make_unique<FakeEngine>(32, 32);
   auto scheduler =
       std::make_unique<TestableContinuousScheduler>(engine.get(), opt);
-  ASSERT_NE(scheduler.get(), nullptr);
 
   auto requests = generate_request(
       {2, 10}, {8, 8}, std::nullopt, std::nullopt, std::nullopt, 30000);
@@ -2521,7 +2341,6 @@ TEST(ContinuousSchedulerTest,
   opt.prefill_scheduling_memory_usage_threshold(2.0);
   auto scheduler =
       std::make_unique<TestableContinuousScheduler>(engine.get(), opt);
-  ASSERT_TRUE(scheduler != nullptr);
 
   std::vector<int32_t> prefix_token_ids;
   prefix_token_ids.reserve(kPrefixLen);

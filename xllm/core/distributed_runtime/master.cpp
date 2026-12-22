@@ -28,6 +28,7 @@ limitations under the License.
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include "common/types.h"
 #include "core/common/xllm_build_info.h"
@@ -47,19 +48,6 @@ DECLARE_bool(graceful_quit_on_sighup);
 
 namespace xllm {
 namespace {
-
-void configure_disaggregated_pd_options(Options* options) {
-  if (!options->enable_disagg_pd()) {
-    return;
-  }
-
-  options->enable_service_routing(true);
-  if (options->instance_role() == InstanceRole::PREFILL) {
-    options->enable_schedule_overlap(false);
-    LOG(WARNING) << "Force to disable schedule overlap for prefill instance "
-                    "in disagg pd mode.";
-  }
-}
 
 void print_startup_banner(const Options& options) {
   if (options.node_rank() != 0) {
@@ -98,27 +86,27 @@ void print_startup_banner(const Options& options) {
   LOG(INFO) << "";
 }
 
-#if defined(USE_NPU)
-void validate_rank_tablefile_backend() {
-  const EPLBConfig& eplb_config = EPLBConfig::get_instance();
-  const ParallelConfig& parallel_config = ParallelConfig::get_instance();
-  if (!eplb_config.rank_tablefile().empty() &&
-      parallel_config.communication_backend() != "hccl") {
-    LOG(FATAL) << "--rank_tablefile requires --communication_backend=hccl, "
-               << "but got --communication_backend="
-               << parallel_config.communication_backend();
-  }
-}
-#endif
-
 }  // namespace
 
 Master::Master(const Options& options)
     : options_(options), rate_limiter_(options.max_concurrent_requests()) {
   options_.model_impl(ModelConfig::get_instance().model_impl());
-  options_.validate();
   options_.resolve_prefill_options();
-  options_.initialize_eplb_options(EPLBConfig::get_instance());
+  options_.validate();
+  auto& eplb_config = EPLBConfig::get_instance();
+  auto& parallel_config = ParallelConfig::get_instance();
+#if defined(USE_NPU)
+  if (options.rank_tablefile()) {
+    eplb_config.rank_tablefile(*options.rank_tablefile());
+  }
+  if (options.communication_backend()) {
+    parallel_config.communication_backend(*options.communication_backend());
+  }
+  CHECK(eplb_config.rank_tablefile().empty() ||
+        parallel_config.communication_backend() == "hccl")
+      << "--rank_tablefile requires --communication_backend=hccl";
+#endif
+  options_.initialize_eplb_options(eplb_config);
   // Multi-process serving runs one worker per process. Select one runtime
   // logical device from the process-visible devices while keeping node_rank as
   // the global distributed identity.
@@ -128,9 +116,14 @@ Master::Master(const Options& options)
   const auto visible_devices = DeviceNameUtils::parse_devices("auto");
   devices_ = {visible_devices[device_idx]};
   print_startup_banner(options_);
-  configure_disaggregated_pd_options(&options_);
+  if (options_.enable_disagg_pd()) {
+    options_.enable_service_routing() = true;
+    if (options_.instance_role() == InstanceRole::PREFILL) {
+      options_.enable_schedule_overlap() = false;
+    }
+  }
   LOG(INFO) << "Master init options: " << options_.to_string();
-  ParallelConfig::get_instance().cp_size(options_.cp_size());
+  parallel_config.cp_size(options_.cp_size());
   // cp_size <= 1 -> "disabled", otherwise "model" (model-side CP).
   const char* cp_sharding_stage =
       options_.cp_size() <= 1 ? "disabled" : "model";
@@ -146,16 +139,6 @@ Master::Master(const Options& options)
   brpc::FLAGS_graceful_quit_on_sighup = true;
 
 #if defined(USE_NPU)
-  EPLBConfig& eplb_config = EPLBConfig::get_instance();
-  ParallelConfig& parallel_config = ParallelConfig::get_instance();
-  if (options.rank_tablefile().has_value()) {
-    eplb_config.rank_tablefile(options.rank_tablefile().value());
-  }
-  if (options.communication_backend().has_value()) {
-    parallel_config.communication_backend(
-        options.communication_backend().value());
-  }
-  validate_rank_tablefile_backend();
   parallel_state::sync_torch_npu_rank_table_file_env(
       eplb_config.rank_tablefile());
   if (options.expert_parallel_degree().has_value()) {
@@ -164,26 +147,11 @@ Master::Master(const Options& options)
   }
 #endif
 
-  ParallelConfig::get_instance().enable_multi_stream_parallel(
-      options.enable_multi_stream_parallel() && (options.nnodes() > 1));
-  if (ParallelConfig::get_instance().enable_multi_stream_parallel()) {
-    LOG(FATAL)
-        << "Multi-stream parallel is refactoring now, will be supported later.";
-  }
   LOG(INFO) << "Using devices: " << DeviceNameUtils::to_string(devices_);
 
   if (options_.task_type() == "mm_embed") {
     LOG(WARNING) << "Disabling chunked prefill and prefix cache for "
                     "task=mm_embed to process all multimodal inputs.";
-  }
-
-  if (!is_leader()) {
-    const std::string master_node_addr =
-        options_.master_node_addr().value_or("");
-    if (master_node_addr.empty()) {
-      LOG(FATAL) << "Multi-node serving requires --master_node_addr, "
-                    "current value is empty.";
-    }
   }
 }
 
@@ -193,11 +161,16 @@ void Master::handle_shutdown_signal(int /*signum*/) {
   idle_running_.store(false, std::memory_order_relaxed);
 }
 
-Master::~Master() {
-  idle_running_.store(false, std::memory_order_relaxed);
-  if (idle_thread_.joinable()) {
-    idle_thread_.join();
+Master::~Master() { Master::shutdown(); }
+
+void Master::shutdown() {
+  threadpool_.reset();
+  stopped_.store(true, std::memory_order_release);
+  if (loop_thread_.joinable()) {
+    loop_thread_.join();
   }
+  idle_running_.store(false, std::memory_order_relaxed);
+  wait();
 }
 
 void Master::wait() {

@@ -27,9 +27,6 @@ limitations under the License.
 
 namespace xllm {
 
-class MasterManager;
-class Master;
-
 using SampleCall = NonStreamCall<proto::SampleRequest, proto::SampleResponse>;
 
 namespace sample_service_internal {
@@ -59,22 +56,18 @@ bool build_response(const std::string& request_id,
 
 }  // namespace sample_service_internal
 
-class SampleServiceImpl final : public APIServiceImpl<SampleCall> {
+class SampleServiceImpl final : public APIServiceImpl {
  public:
-  SampleServiceImpl(Master* master,
-                    const std::vector<std::string>& models,
-                    std::shared_ptr<MasterManager> master_manager);
+  using APIServiceImpl::APIServiceImpl;
 
   bool process_request(const proto::SampleRequest& request,
                        proto::SampleResponse* response,
                        Status* status) const;
 
-  void process_async_impl(std::shared_ptr<SampleCall> call) override;
+  void process_async(std::shared_ptr<SampleCall> call);
 
  private:
   DISALLOW_COPY_AND_ASSIGN(SampleServiceImpl);
-
-  std::shared_ptr<MasterManager> master_manager_;
 };
 
 }  // namespace xllm

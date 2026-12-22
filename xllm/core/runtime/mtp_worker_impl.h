@@ -66,8 +66,6 @@ class MTPWorkerImpl : public DraftModelSpecWorkerImpl {
   void finalize_forward(ForwardOutput& output, ForwardInputs&& forward_inputs);
 
   virtual int64_t get_embedding_placeholder_size() const;
-  KVCacheShape draft_kv_cache_shape(
-      const KVCacheShape& target_kv_cache_shape) const override;
 
   std::optional<int64_t> decode_graph_block_table_capacity(
       const ForwardInput& input) const;
