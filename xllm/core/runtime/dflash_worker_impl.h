@@ -37,11 +37,44 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
 
   ~DFlashWorkerImpl() override;
 
+  void drain_pending_execution() override;
+
   bool init_model(const std::string& model_weights_path,
                   int32_t random_seed,
                   MasterStatus master_status) override;
 
  protected:
+  struct PendingTargetContext {
+    std::vector<int32_t> embedding_ids;
+    std::vector<std::string> request_ids;
+    torch::Tensor accepted_tokens_host;
+    StreamEventPtr ready_event;
+  };
+
+  struct PendingDraftContext {
+    std::vector<uint64_t> dp_generations;
+    std::vector<int32_t> embedding_ids;
+    std::vector<std::string> request_ids;
+    ForwardOutput output;
+    ForwardInput prepared_input;
+    torch::Tensor anchors;
+    bool is_empty_rank = false;
+  };
+
+  struct StepRetainedInputs {
+    ForwardInput draft_forward_input;
+    ForwardInput target_forward_input;
+    ForwardInput validate_input;
+    torch::Tensor context_hidden;
+    torch::Tensor committed_slots;
+  };
+
+  virtual bool supports_decode_draft_prelaunch() const { return false; }
+  bool needs_compute_stream_wait_before_prepare() const override {
+    return !(supports_decode_draft_prelaunch() && enable_schedule_overlap() &&
+             is_draft_prelaunch_enabled());
+  }
+
   std::optional<ForwardOutput> step_prefill(const ForwardInput& input) override;
 
   std::optional<ForwardOutput> step_decode(const ForwardInput& input) override;
@@ -63,12 +96,36 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   std::optional<ForwardOutput> finalize_verify(const ForwardInput& input,
                                                ForwardOutput target_output,
                                                SampleOutput val_output);
+  std::optional<ForwardOutput> finalize_verify_with_prelaunch(
+      const ForwardInput& input,
+      ForwardInput validate_input,
+      ForwardInput draft_forward_input,
+      ForwardInput target_forward_input,
+      ForwardOutput target_output,
+      SampleOutput val_output);
   void commit_accepted_tokens(const ForwardInput& input,
                               const torch::Tensor& embeddings,
                               torch::Tensor& accepted_tokens);
   std::optional<ForwardOutput> finish_verify(const ForwardInput& input,
                                              ForwardOutput target_output,
                                              SampleOutput val_output);
+
+  void flush_pending_target_context();
+  void drain_and_discard_pending_draft();
+  bool pending_draft_matches(const ForwardInput& input,
+                             bool is_empty_rank) const;
+  bool can_commit_context_kv_on_device(
+      const ForwardInput& input,
+      const ForwardInput& validate_input,
+      const torch::Tensor& accepted_tokens) const;
+  bool can_prelaunch_next_decode_draft(
+      const ForwardInput& input,
+      const ForwardInput* validate_input = nullptr) const;
+  ForwardInput prepare_prelaunch_query_input(
+      const ForwardInput& input,
+      const ForwardInput& validate_input,
+      const torch::Tensor& accepted_tokens,
+      torch::Tensor& next_anchors);
 
   ForwardInput make_draft_query_input(const ForwardInput& input) const;
   void prepare_query_inputs(ForwardInput& query_input);
@@ -86,6 +143,10 @@ class DFlashWorkerImpl : public DraftModelSpecWorkerImpl {
   int64_t expected_context_hidden_size_ = 0;
   // Whether the target model owns recurrent (linear attention) layers.
   bool target_is_hybrid_recurrent_ = false;
+  std::optional<PendingTargetContext> pending_target_context_;
+  std::optional<PendingDraftContext> pending_draft_context_;
+  std::shared_ptr<StepRetainedInputs> current_step_retained_;
+  std::shared_ptr<StepRetainedInputs> previous_step_retained_;
 
  private:
   torch::Tensor draft_positions_host(const ForwardInput& input) const;

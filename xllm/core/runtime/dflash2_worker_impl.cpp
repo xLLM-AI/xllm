@@ -23,6 +23,7 @@ limitations under the License.
 #include <utility>
 
 #include "common/metrics.h"
+#include "core/framework/config/model_config.h"
 #include "core/framework/model/causal_lm.h"
 #include "core/framework/sampling/logits_processor.h"
 #include "core/framework/sampling/sampler.h"
@@ -65,15 +66,32 @@ std::optional<ForwardOutput> DFlash2WorkerImpl::run_draft_and_verify(
   torch::Tensor candidate_ids;
   {
     Timer draft_timer;
-    auto query_input = make_draft_query_input(input);
-    query_input.skip_sampling_for_logits_only = true;
-    prepare_query_inputs(query_input);
-
     const int32_t batch_size = input.input_params.meta.num_sequences;
     const int32_t num_speculative_tokens = options_.num_speculative_tokens();
-    const torch::Tensor anchors = anchor_token_ids(input);
-
     const auto& draft_device = draft_impl_->device();
+
+    ForwardOutput draft_output;
+    torch::Tensor anchors;
+    if (pending_draft_context_) {
+      auto pending = std::move(*pending_draft_context_);
+      pending_draft_context_.reset();
+      draft_forward_input = std::move(pending.prepared_input);
+      draft_output = std::move(pending.output);
+      anchors = std::move(pending.anchors);
+      prepare_validate_inputs(input, validate_input);
+    } else {
+      auto query_input = make_draft_query_input(input);
+      query_input.skip_sampling_for_logits_only = true;
+      prepare_query_inputs(query_input);
+      anchors = anchor_token_ids(input);
+      query_input.lm_head_output = LmHeadOutput::LOGITS_AND_HIDDEN;
+      draft_output =
+          run_draft_forward(
+              query_input, draft_forward_input, prepare_stream_.get())
+              .value();
+      prepare_validate_inputs(input, validate_input);
+    }
+
     SamplingParameters draft_sampling_params = input.sampling_params;
     prepare_draft_sampling(options_.enable_probabilistic_draft(),
                            draft_sampling_params);
@@ -93,13 +111,6 @@ std::optional<ForwardOutput> DFlash2WorkerImpl::run_draft_and_verify(
                        draft_device);
       this->broadcast_spec_tokens(selector_noise);
     }
-
-    query_input.lm_head_output = LmHeadOutput::LOGITS_AND_HIDDEN;
-    const ForwardOutput draft_output =
-        run_draft_forward(
-            query_input, draft_forward_input, prepare_stream_.get())
-            .value();
-    prepare_validate_inputs(input, validate_input);
 
     const auto unary_logits =
         draft_output.logits.view({batch_size,
@@ -162,8 +173,12 @@ std::optional<ForwardOutput> DFlash2WorkerImpl::run_draft_and_verify(
                 draft_timer.elapsed_seconds());
   }
   ForwardInput target_forward_input;
-  auto target =
-      run_target_forward(draft_token_ids, validate_input, target_forward_input);
+  auto target = run_target_forward(
+      draft_token_ids,
+      validate_input,
+      target_forward_input,
+      /*prepare_on_compute_stream=*/
+      ModelConfig::is_python_model_impl(impl_->options().model_impl()));
   Timer validation_timer;
   SampleOutput sample;
   if (draft_logprobs.defined()) {
@@ -195,7 +210,12 @@ std::optional<ForwardOutput> DFlash2WorkerImpl::run_draft_and_verify(
   }
   COUNTER_ADD(speculative_execution_latency_seconds_validation,
               validation_timer.elapsed_seconds());
-  return finalize_verify(input, std::move(target), std::move(sample));
+  return finalize_verify_with_prelaunch(input,
+                                        std::move(validate_input),
+                                        std::move(draft_forward_input),
+                                        std::move(target_forward_input),
+                                        std::move(target),
+                                        std::move(sample));
 }
 
 }  // namespace xllm

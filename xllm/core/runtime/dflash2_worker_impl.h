@@ -28,6 +28,8 @@ class DFlash2WorkerImpl final : public DFlashWorkerImpl {
                   MasterStatus master_status) override;
 
  protected:
+  bool supports_decode_draft_prelaunch() const override { return true; }
+
   std::optional<ForwardOutput> run_draft_and_verify(
       const ForwardInput& input) override;
 };

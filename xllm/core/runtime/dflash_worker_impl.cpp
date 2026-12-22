@@ -175,6 +175,263 @@ DFlashWorkerImpl::~DFlashWorkerImpl() {
   drain_pending_execution();
 }
 
+void DFlashWorkerImpl::drain_pending_execution() {
+  drain_and_discard_pending_draft();
+  flush_pending_target_context();
+  if (current_step_retained_ || previous_step_retained_) {
+    const int32_t ret = compute_stream_->synchronize();
+    CHECK_EQ(ret, 0) << "failed to drain DFlash retained step buffers";
+    current_step_retained_.reset();
+    previous_step_retained_.reset();
+  }
+  DraftModelSpecWorkerImpl::drain_pending_execution();
+}
+
+void DFlashWorkerImpl::flush_pending_target_context() {
+  if (pending_target_context_) {
+    auto pending = std::move(*pending_target_context_);
+    pending_target_context_.reset();
+    CHECK(pending.ready_event == nullptr || pending.ready_event->synchronize())
+        << "failed to wait for pending DFlash target context";
+    if (!pending.embedding_ids.empty()) {
+      embedding_cache_->write_target_context(pending.embedding_ids,
+                                             pending.request_ids,
+                                             pending.accepted_tokens_host);
+    }
+    previous_step_retained_ = std::move(current_step_retained_);
+  }
+}
+
+void DFlashWorkerImpl::drain_and_discard_pending_draft() {
+  if (!pending_draft_context_) {
+    return;
+  }
+  const int32_t ret = compute_stream_->synchronize();
+  CHECK_EQ(ret, 0) << "failed to drain stale DFlash draft prelaunch";
+  pending_draft_context_.reset();
+}
+
+bool DFlashWorkerImpl::pending_draft_matches(const ForwardInput& input,
+                                             bool is_empty_rank) const {
+  if (!pending_draft_context_ ||
+      pending_draft_context_->is_empty_rank != is_empty_rank) {
+    return false;
+  }
+  if (parallel_args_.dp_size() > 1 &&
+      !dp_batch_generations_match(pending_draft_context_->dp_generations,
+                                  input)) {
+    return false;
+  }
+  if (!is_empty_rank) {
+    const auto& embedding = input.input_params.embedding;
+    if (pending_draft_context_->embedding_ids != embedding.embedding_ids ||
+        pending_draft_context_->request_ids != embedding.request_ids) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool DFlashWorkerImpl::can_commit_context_kv_on_device(
+    const ForwardInput& input,
+    const ForwardInput& validate_input,
+    const torch::Tensor& accepted_tokens) const {
+  const auto& params = input.input_params;
+  if (!draft_impl_->options().enable_graph() || input.uses_mrope() ||
+      !params.multi_block_tables.empty() ||
+      params.parallel.layer_synchronizer != nullptr ||
+      params.parallel.layer_wise_load_synchronizer != nullptr ||
+      !input.transfer_kv_infos.empty() || options_.enable_disagg_pd() ||
+      options_.host_blocks_factor() > 1.0) {
+    return false;
+  }
+  const auto& slots =
+      validate_input.input_params.attention.device.new_cache_slots;
+  const auto& positions = validate_input.positions;
+  return slots.defined() && positions.defined() &&
+         slots.numel() == accepted_tokens.numel() &&
+         positions.numel() == slots.numel() &&
+         !accepted_tokens.device().is_cpu();
+}
+
+bool DFlashWorkerImpl::can_prelaunch_next_decode_draft(
+    const ForwardInput& input,
+    const ForwardInput* validate_input) const {
+  if (!supports_decode_draft_prelaunch() || !enable_schedule_overlap() ||
+      !is_draft_prelaunch_enabled() || !draft_impl_->options().enable_graph() ||
+      options_.enable_disagg_pd() || options_.host_blocks_factor() > 1.0) {
+    return false;
+  }
+  const auto& params = input.input_params;
+  if (params.meta.is_graph_warmup || !has_active_dp_tokens(input) ||
+      !all_dp_ranks_pure_decode(input) ||
+      !dp_json_allows_draft_prelaunch(input)) {
+    return false;
+  }
+  const int32_t num_spec = options_.num_speculative_tokens();
+  if (num_spec <= 0 ||
+      draft_impl_->context_.num_decode_tokens_per_req() != num_spec + 1) {
+    return false;
+  }
+  const int32_t max_position =
+      draft_impl_->context_.get_model_args().max_position_embeddings();
+  if (!dp_max_kv_within_position_limit(input, max_position, 2 * num_spec + 1)) {
+    return false;
+  }
+  if (parallel_args_.dp_size() > 1) {
+    if (params.parallel.dp_global_batch_generations.empty() ||
+        !dp_kv_block_headroom_sufficient(input, 3 * num_spec + 2)) {
+      return false;
+    }
+    return true;
+  }
+  if (validate_input == nullptr || input.uses_mrope() ||
+      !params.multi_block_tables.empty()) {
+    return false;
+  }
+  const auto& host_attn = params.attention.host;
+  const auto& block_tables = host_attn.block_tables;
+  const int32_t batch_size = params.meta.num_sequences;
+  if (batch_size <= 0 || !block_tables.defined() || block_tables.dim() != 2 ||
+      !block_tables.device().is_cpu() ||
+      block_tables.size(/*dim=*/0) < batch_size ||
+      static_cast<int32_t>(host_attn.kv_seq_lens.size()) < batch_size ||
+      !validate_input->input_params.attention.device.block_tables.defined() ||
+      !validate_input->input_params.attention.device.kv_seq_lens.defined()) {
+    return false;
+  }
+  const int32_t block_size = draft_impl_->options().block_size();
+  if (block_size <= 0 || block_size != logical_block_size()) {
+    return false;
+  }
+  const int64_t table_cols = block_tables.size(/*dim=*/1);
+  const torch::Tensor contiguous_tables = block_tables.contiguous();
+  const int32_t* table_data = contiguous_tables.const_data_ptr<int32_t>();
+  for (int32_t seq_idx = 0; seq_idx < batch_size; ++seq_idx) {
+    const int32_t max_next_pos = host_attn.kv_seq_lens[seq_idx] + 2 * num_spec;
+    const int64_t needed_block =
+        static_cast<int64_t>(max_next_pos) / block_size;
+    if (needed_block >= table_cols ||
+        table_data[static_cast<int64_t>(seq_idx) * table_cols + needed_block] <=
+            0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+ForwardInput DFlashWorkerImpl::prepare_prelaunch_query_input(
+    const ForwardInput& input,
+    const ForwardInput& validate_input,
+    const torch::Tensor& accepted_tokens,
+    torch::Tensor& next_anchors) {
+  const int32_t batch_size = input.input_params.meta.num_sequences;
+  const int32_t num_spec = options_.num_speculative_tokens();
+  const int32_t query_width = draft_impl_->context_.num_decode_tokens_per_req();
+  CHECK_EQ(query_width, num_spec + 1);
+
+  ForwardInput query_input = make_draft_query_input(input);
+  query_input.runtime.metadata_ready_event.reset();
+  query_input.runtime.input_host_buffer_has_layout = false;
+  query_input.runtime.device_tensors_ready = false;
+  query_input.token_ids_host = torch::Tensor();
+  query_input.positions_host = torch::Tensor();
+  query_input.input_params.embedding.input_embedding = torch::Tensor();
+  prepare_draft_metadata(query_input);
+
+  auto& host_attn = query_input.input_params.attention.host;
+  host_attn.q_cu_seq_lens.resize(static_cast<size_t>(batch_size) + 1);
+  for (int32_t i = 0; i <= batch_size; ++i) {
+    host_attn.q_cu_seq_lens[static_cast<size_t>(i)] = i * query_width;
+  }
+  const auto& val_dev_attn = validate_input.input_params.attention.device;
+  const int32_t block_size = draft_impl_->options().block_size();
+  const int32_t max_table_kv =
+      static_cast<int32_t>(val_dev_attn.block_tables.size(/*dim=*/1)) *
+      block_size;
+  host_attn.kv_seq_lens.resize(static_cast<size_t>(batch_size));
+  int32_t host_max_kv = 0;
+  for (int32_t i = 0; i < batch_size; ++i) {
+    const int32_t upper_kv = std::min(
+        input.input_params.attention.host.kv_seq_lens[static_cast<size_t>(i)] +
+            2 * num_spec + 1,
+        max_table_kv);
+    host_attn.kv_seq_lens[static_cast<size_t>(i)] = upper_kv;
+    host_max_kv = std::max(host_max_kv, upper_kv);
+  }
+  query_input.input_params.meta.kv_max_seq_len = host_max_kv;
+
+  auto& dev_attn = query_input.input_params.attention.device;
+  dev_attn.block_tables = val_dev_attn.block_tables;
+  dev_attn.shared_full_block_table = torch::Tensor();
+  dev_attn.shared_full_slot_mapping = torch::Tensor();
+
+  const auto accepted_lengths = accepted_tokens.ge(/*other=*/0).sum(/*dim=*/1);
+  const auto last_indices = (accepted_lengths - 1).unsqueeze(/*dim=*/1);
+  const auto anchors_raw =
+      accepted_tokens.gather(/*dim=*/1, last_indices).squeeze(/*dim=*/1);
+  next_anchors = anchors_raw.to(/*dtype=*/torch::kLong);
+
+  const int32_t mask_token_id = context_.get_model_args()
+                                    .speculative_args()
+                                    .block_diffusion_mask_token_id();
+  auto next_tokens = torch::full({batch_size, query_width},
+                                 mask_token_id,
+                                 validate_input.token_ids.options());
+  next_tokens.select(/*dim=*/1, /*index=*/0)
+      .copy_(anchors_raw.to(next_tokens.scalar_type()));
+  query_input.token_ids = next_tokens.flatten();
+
+  const auto pos_offsets =
+      torch::arange(query_width, validate_input.positions.options());
+  const auto prev_base_positions =
+      validate_input.positions.view({batch_size, query_width})
+          .select(/*dim=*/1, /*index=*/0);
+  const auto accepted_lengths_pos =
+      accepted_lengths.to(validate_input.positions.scalar_type());
+  query_input.positions =
+      ((prev_base_positions + accepted_lengths_pos).unsqueeze(/*dim=*/1) +
+       pos_offsets)
+          .flatten();
+
+  const auto& prev_val_kv_lens = val_dev_attn.kv_seq_lens;
+  dev_attn.kv_seq_lens =
+      (prev_val_kv_lens + accepted_lengths.to(prev_val_kv_lens.scalar_type()))
+          .to(/*dtype=*/torch::kInt32);
+  dev_attn.q_cu_seq_lens = torch::arange(
+      /*start=*/0,
+      static_cast<int64_t>(batch_size) * query_width + 1,
+      query_width,
+      dev_attn.kv_seq_lens.options());
+
+  const auto cache_positions =
+      (prev_val_kv_lens.to(/*dtype=*/torch::kLong) - num_spec - 1 +
+       accepted_lengths)
+          .unsqueeze(/*dim=*/1) +
+      torch::arange(query_width, accepted_lengths.options());
+  set_decode_cache_slots(dev_attn, cache_positions, block_size);
+
+  const int64_t num_logits = static_cast<int64_t>(batch_size) * num_spec;
+  SamplingParameters logits_only;
+  logits_only.logits_indices() = draft_logits_indices_.get(num_logits, [&] {
+    auto indices = arange_indices(
+        static_cast<size_t>(batch_size) * static_cast<size_t>(query_width),
+        device_);
+    if (indices.numel() == num_logits) {
+      return indices;
+    }
+    return indices.view({batch_size, query_width})
+        .slice(/*dim=*/1, -num_spec)
+        .flatten();
+  });
+  logits_only.is_embeddings() = query_input.sampling_params.is_embeddings();
+  query_input.sampling_params = std::move(logits_only);
+  query_input.skip_sampling_for_logits_only = true;
+  query_input.lm_head_output = LmHeadOutput::LOGITS_AND_HIDDEN;
+  query_input.runtime.device_tensors_ready = true;
+  return query_input;
+}
+
 bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
                                   int32_t random_seed,
                                   MasterStatus master_status) {
@@ -192,6 +449,8 @@ bool DFlashWorkerImpl::init_model(const std::string& model_weights_path,
 std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
     const ForwardInput& input) {
   if (!input.input_params.meta.batch_forward_type.is_decode()) {
+    drain_and_discard_pending_draft();
+    flush_pending_target_context();
     ForwardInput target_forward_input;
     std::optional<ForwardOutput> output =
         step_target_async(input, target_forward_input, prepare_stream_.get());
@@ -206,10 +465,22 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
     return output;
   }
 
-  ForwardInput query_input = make_draft_query_input(input);
-  prepare_draft_metadata(query_input);
+  const bool use_pending_draft =
+      pending_draft_matches(input, /*is_empty_rank=*/true);
+  if (!use_pending_draft) {
+    drain_and_discard_pending_draft();
+  }
+  flush_pending_target_context();
+
   ForwardInput draft_forward_input;
-  run_draft_forward(query_input, draft_forward_input, prepare_stream_.get());
+  if (use_pending_draft) {
+    draft_forward_input = std::move(pending_draft_context_->prepared_input);
+    pending_draft_context_.reset();
+  } else {
+    ForwardInput query_input = make_draft_query_input(input);
+    prepare_draft_metadata(query_input);
+    run_draft_forward(query_input, draft_forward_input, prepare_stream_.get());
+  }
 
   ForwardInput validate_input = input.clone();
   scale_decode_parallel_token_counts(validate_input.input_params,
@@ -218,6 +489,26 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
   auto output = step_target_async(
                     validate_input, target_forward_input, prepare_stream_.get())
                     .value();
+  if (can_prelaunch_next_decode_draft(input)) {
+    StreamEventPtr target_ready = compute_stream_->record_event_or_sync();
+    ForwardInput next_query_input = make_draft_query_input(input);
+    prepare_draft_metadata(next_query_input);
+    auto& pending_draft = pending_draft_context_.emplace();
+    pending_draft.dp_generations =
+        input.input_params.parallel.dp_global_batch_generations;
+    pending_draft.is_empty_rank = true;
+    run_draft_forward(next_query_input, pending_draft.prepared_input);
+    current_step_retained_ =
+        std::make_shared<StepRetainedInputs>(StepRetainedInputs{
+            .draft_forward_input = std::move(draft_forward_input),
+            .target_forward_input = std::move(target_forward_input),
+            .validate_input = std::move(validate_input)});
+    pending_target_context_.emplace(
+        PendingTargetContext{.ready_event = target_ready});
+    output.ready_event = std::move(target_ready);
+    output.sample_output.clear_embeddings();
+    return output;
+  }
   compute_stream_->synchronize();
   output.sample_output.clear_embeddings();
   return output;
@@ -225,6 +516,8 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_empty(
 
 std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
     const ForwardInput& input) {
+  drain_and_discard_pending_draft();
+  flush_pending_target_context();
   ForwardInput target_forward_input;
   auto output =
       run_target_prefill(input,
@@ -331,6 +624,10 @@ std::optional<ForwardOutput> DFlashWorkerImpl::step_prefill(
 std::optional<ForwardOutput> DFlashWorkerImpl::step_decode(
     const ForwardInput& raw_input) {
   validate_decode_input(raw_input);
+  if (!pending_draft_matches(raw_input, /*is_empty_rank=*/false)) {
+    drain_and_discard_pending_draft();
+  }
+  flush_pending_target_context();
   const auto& params = raw_input.input_params;
   const auto last_states = embedding_cache_->read_decode_states(
       params.embedding.embedding_ids, params.embedding.request_ids);
@@ -494,6 +791,106 @@ std::optional<ForwardOutput> DFlashWorkerImpl::finalize_verify(
   return finish_verify(input, std::move(target_output), std::move(val_output));
 }
 
+std::optional<ForwardOutput> DFlashWorkerImpl::finalize_verify_with_prelaunch(
+    const ForwardInput& input,
+    ForwardInput validate_input,
+    ForwardInput draft_forward_input,
+    ForwardInput target_forward_input,
+    ForwardOutput target_output,
+    SampleOutput val_output) {
+  maybe_broadcast_spec_tokens(val_output.next_tokens,
+                              input.sampling_params.sampling_mode());
+  if (!enable_schedule_overlap() || !is_draft_prelaunch_enabled() ||
+      !can_commit_context_kv_on_device(
+          input, validate_input, val_output.next_tokens)) {
+    commit_accepted_tokens(
+        input, target_output.sample_output.embeddings, val_output.next_tokens);
+    return finish_verify(
+        input, std::move(target_output), std::move(val_output));
+  }
+
+  torch::Tensor accepted_tokens_host;
+  StreamEventPtr host_tokens_ready;
+  torch::Tensor context_hidden;
+  torch::Tensor committed_slots;
+  {
+    c10::StreamGuard stream_guard = compute_stream_->set_stream_guard();
+    const auto& slots =
+        validate_input.input_params.attention.device.new_cache_slots;
+    const auto& positions = validate_input.positions;
+    committed_slots = slots.masked_fill(
+        val_output.next_tokens.flatten().lt(/*other=*/0), kPadSlotId);
+    const auto device_accepted_tokens =
+        val_output.next_tokens.to(/*dtype=*/torch::kInt64);
+    const auto accepted_ready = compute_stream_->record_event_or_sync();
+    {
+      c10::StreamGuard prep_guard = prepare_stream_->set_stream_guard();
+      CHECK(prepare_stream_->wait_event(accepted_ready))
+          << "failed to wait accepted tokens on DFlash prepare stream";
+      accepted_tokens_host =
+          acquire_accepted_tokens_host_buffer(device_accepted_tokens);
+      accepted_tokens_host.copy_(device_accepted_tokens, /*non_blocking=*/true);
+      host_tokens_ready = prepare_stream_->record_event_or_sync();
+    }
+#if defined(USE_NPU)
+    auto compute_raw_stream = compute_stream_->get_stream()->unwrap();
+    positions.record_stream(compute_raw_stream);
+    slots.record_stream(compute_raw_stream);
+    if (validate_input.input_params.attention.device.block_tables.defined()) {
+      validate_input.input_params.attention.device.block_tables.record_stream(
+          compute_raw_stream);
+    }
+    if (validate_input.input_params.attention.device.kv_seq_lens.defined()) {
+      validate_input.input_params.attention.device.kv_seq_lens.record_stream(
+          compute_raw_stream);
+    }
+#endif
+    context_hidden = target_output.sample_output.embeddings.flatten(
+        /*start_dim=*/0, /*end_dim=*/1);
+    write_context_kv(input,
+                     context_hidden,
+                     positions,
+                     committed_slots,
+                     /*wait_for_write=*/false);
+
+    if (can_prelaunch_next_decode_draft(input, &validate_input)) {
+      torch::Tensor next_anchors;
+      ForwardInput next_query_input = prepare_prelaunch_query_input(
+          input, validate_input, val_output.next_tokens, next_anchors);
+      auto& pending_draft = pending_draft_context_.emplace();
+      pending_draft.dp_generations =
+          input.input_params.parallel.dp_global_batch_generations;
+      pending_draft.embedding_ids = input.input_params.embedding.embedding_ids;
+      pending_draft.request_ids = input.input_params.embedding.request_ids;
+      pending_draft.anchors = std::move(next_anchors);
+      pending_draft.is_empty_rank = false;
+      pending_draft.output =
+          run_draft_forward(next_query_input, pending_draft.prepared_input)
+              .value();
+    }
+  }
+
+  current_step_retained_ =
+      std::make_shared<StepRetainedInputs>(StepRetainedInputs{
+          .draft_forward_input = std::move(draft_forward_input),
+          .target_forward_input = std::move(target_forward_input),
+          .validate_input = std::move(validate_input),
+          .context_hidden = std::move(context_hidden),
+          .committed_slots = std::move(committed_slots)});
+  const auto& embedding = input.input_params.embedding;
+  pending_target_context_.emplace(PendingTargetContext{
+      .embedding_ids = embedding.embedding_ids,
+      .request_ids = embedding.request_ids,
+      .accepted_tokens_host = accepted_tokens_host,
+      .ready_event = host_tokens_ready,
+  });
+  target_output.next_tokens_host = std::move(accepted_tokens_host);
+  target_output.ready_event = std::move(host_tokens_ready);
+  return finalize_step_output(std::move(target_output),
+                              std::move(val_output),
+                              input.json_object_states);
+}
+
 std::optional<ForwardOutput> DFlashWorkerImpl::finish_verify(
     const ForwardInput& input,
     ForwardOutput target_output,
@@ -527,9 +924,8 @@ void DFlashWorkerImpl::prepare_validate_inputs(const ForwardInput& input,
                                                        embedding.request_ids);
     input_params.num_accepted_tokens_host.assign(
         accepted_prefix_lengths.begin(), accepted_prefix_lengths.end());
-    input_params.num_accepted_tokens =
-        torch::tensor(accepted_prefix_lengths,
-                      validate_input.token_ids.options().dtype(torch::kInt32));
+    input_params.num_accepted_tokens = async_h2d_tensor(
+        accepted_prefix_lengths, validate_input.token_ids.device());
   }
   validate_input.runtime.metadata_ready_event =
       prepare_stream_->record_event_or_sync();
