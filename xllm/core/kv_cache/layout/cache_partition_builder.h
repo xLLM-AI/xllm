@@ -33,13 +33,11 @@ class ModelCacheLayout;
 std::optional<PagedCachePartition> build_paged_cache_partition(
     const std::string& model_id,
     const ModelCacheLayout& layout,
-    int32_t token_stride,
     bool enable_prefix_cache);
 
 std::vector<PagedCachePartition> build_grouped_cache_partitions(
     const std::string& model_id,
-    const ModelCacheLayout& layout,
-    int32_t token_stride);
+    const ModelCacheLayout& layout);
 
 std::optional<RecurrentCachePartition> build_recurrent_cache_partition(
     const std::string& model_id,

@@ -103,7 +103,8 @@ TEST(ModelRegistryTest, RejectsUnsupportedVideoDecodeBeforeWorkerSetup) {
   options.model_path(model_path.string()).backend("dit").model_id("minimax-h3");
   const auto resolve = [&](const std::string& impl) {
     DiTConfig::get_instance().dit_vae_decode_dtype("bf16");
-    resolve_dit_request_policy(options, impl);
+    options.model_impl(impl);
+    resolve_dit_request_policy(options);
   };
   EXPECT_DEATH(resolve("python"), "dit_vae_decode_dtype=bf16");
   EXPECT_DEATH(resolve("native"), "dit_vae_decode_dtype=bf16");
@@ -194,10 +195,12 @@ TEST(ModelRegistryTest, WanI2VRequiresOneLatentRowPerVaeRank) {
   options.model_path(model_path.string())
       .backend("dit")
       .model_id("wan-i2v")
+      .model_impl(/*value=*/"python")
+      .max_requests_per_batch(/*value=*/1)
       .sp_size(4);
   const auto parallel =
-      resolve_dit_request_policy(options.vae_size(4), "python");
-  const auto single = resolve_dit_request_policy(options.vae_size(1), "python");
+      resolve_dit_request_policy(options.vae_size(/*value=*/4));
+  const auto single = resolve_dit_request_policy(options.vae_size(/*value=*/1));
   ASSERT_TRUE(parallel.validator);
   ASSERT_TRUE(single.validator);
 

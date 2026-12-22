@@ -386,6 +386,7 @@ class VisionArgs final {
   PROPERTY(std::string, mm_hidden_act);
   PROPERTY(float, mm_rope_theta) = 10000.0f;
   PROPERTY(int64_t, mm_hidden_size) = 0;
+  PROPERTY(bool, use_python_image_processor) = false;
   PROPERTY(int64_t, mm_image_size) = 0;
   // DeepSeek-OCR dual-view recipe: global-view canvas (mm_image_base_size)
   // vs local crop tile (mm_image_size); see processors/deepseek_ocr_*.

@@ -50,16 +50,16 @@ TEST(VmmKVLayoutTest, CombinesDifferentTargetAndDraftTensorWidths) {
   KVCacheCapacity draft_capacity;
   draft_capacity.n_blocks(128).block_size(128).n_layers(1);
   attach_model_layout(draft_capacity, draft_args);
-  VmmKVLayout draft_layout(draft_capacity);
-  layout.append(std::move(draft_layout));
+  layout.append(VmmKVLayout(draft_capacity));
 
   // One group covers 64 shared block IDs: four pages per target tensor
   // and one page per draft tensor, across eight target layers and one draft.
-  EXPECT_EQ(layout.physical_pages(kPageSize), 66U);
-  EXPECT_EQ(layout.block_capacity(65, kPageSize), 0U);
-  EXPECT_EQ(layout.block_capacity(66, kPageSize), 64U);
-  EXPECT_EQ(layout.block_capacity(131, kPageSize), 64U);
-  EXPECT_EQ(layout.block_capacity(132, kPageSize), 128U);
+  const auto pages = layout.page_layout(kPageSize);
+  EXPECT_EQ(pages.physical_pages(), 66U);
+  EXPECT_EQ(pages.block_capacity(/*budget=*/65), 0U);
+  EXPECT_EQ(pages.block_capacity(/*budget=*/66), 64U);
+  EXPECT_EQ(pages.block_capacity(/*budget=*/131), 64U);
+  EXPECT_EQ(pages.block_capacity(/*budget=*/132), 128U);
 }
 
 TEST(VmmKVLayoutTest, CountsHybridTargetAndFullAttentionDraftLayers) {
@@ -82,7 +82,7 @@ TEST(VmmKVLayoutTest, CountsHybridTargetAndFullAttentionDraftLayers) {
       .num_linear_state_blocks(8);
   attach_model_layout(target_capacity, target_args);
   VmmKVLayout layout(target_capacity);
-  EXPECT_EQ(layout.physical_pages(kPageSize), 4U);
+  EXPECT_EQ(layout.page_layout(kPageSize).physical_pages(), 4U);
 
   ModelArgs explicit_target = target_args;
   explicit_target.layer_types({"linear_attention",
@@ -94,7 +94,8 @@ TEST(VmmKVLayoutTest, CountsHybridTargetAndFullAttentionDraftLayers) {
                                "linear_attention",
                                "deepseek_sparse_attention"});
   attach_model_layout(target_capacity, explicit_target);
-  EXPECT_EQ(VmmKVLayout(target_capacity).physical_pages(kPageSize), 4U);
+  EXPECT_EQ(
+      VmmKVLayout(target_capacity).page_layout(kPageSize).physical_pages(), 4U);
 
   // MTP's sole layer uses paged attention despite the target's interval.
   ModelArgs draft_args = target_args;
@@ -103,12 +104,12 @@ TEST(VmmKVLayoutTest, CountsHybridTargetAndFullAttentionDraftLayers) {
   KVCacheCapacity draft_capacity;
   draft_capacity.n_blocks(128).block_size(128).n_layers(1);
   attach_model_layout(draft_capacity, draft_args);
-  VmmKVLayout draft_layout(draft_capacity);
-  layout.append(std::move(draft_layout));
+  layout.append(VmmKVLayout(draft_capacity));
 
-  EXPECT_EQ(layout.physical_pages(kPageSize), 18U);
-  EXPECT_EQ(layout.block_capacity(17, kPageSize), 0U);
-  EXPECT_EQ(layout.block_capacity(18, kPageSize), 64U);
+  const auto pages = layout.page_layout(kPageSize);
+  EXPECT_EQ(pages.physical_pages(), 18U);
+  EXPECT_EQ(pages.block_capacity(/*budget=*/17), 0U);
+  EXPECT_EQ(pages.block_capacity(/*budget=*/18), 64U);
 }
 
 #if defined(USE_NPU)
@@ -127,8 +128,9 @@ TEST(VmmKVLayoutTest, UnownedIndexerDoesNotChangePageAlignment) {
   const VmmKVLayout layout(capacity);
 
   // The narrower INDEX would double the number of blocks per group.
-  EXPECT_EQ(layout.physical_pages(kPageSize), 4u);
-  EXPECT_EQ(layout.block_capacity(4, kPageSize), 64u);
+  const auto pages = layout.page_layout(kPageSize);
+  EXPECT_EQ(pages.physical_pages(), 4u);
+  EXPECT_EQ(pages.block_capacity(/*budget=*/4), 64u);
   EXPECT_EQ(layout.resident_bytes(), 0);
 }
 
@@ -149,19 +151,15 @@ TEST(VmmKVLayoutTest, SparseIndexerOwnershipChangesPagesWithoutChangingBlocks) {
   KVCacheCapacity capacity;
   capacity.n_blocks(128).block_size(128).n_layers(4);
   attach_model_layout(capacity, args);
-  VmmKVLayout sparse(capacity);
+  const auto sparse = VmmKVLayout(capacity).page_layout(kPageSize);
   // 128 blocks per group: 32 key pages + 4 rotary + 4 index pages.
-  const auto pages = sparse.page_layout(kPageSize);
-  EXPECT_EQ(pages.pages_per_tensor(0), 8u);
-  EXPECT_EQ(pages.pages_per_tensor(1), 1u);
-  EXPECT_EQ(pages.pages_per_tensor(2), 2u);
-  EXPECT_EQ(sparse.physical_pages(kPageSize), 40u);
-  EXPECT_EQ(sparse.block_capacity(40, kPageSize), 128u);
+  EXPECT_EQ(sparse.physical_pages(), 40u);
+  EXPECT_EQ(sparse.block_capacity(/*budget=*/40), 128u);
   args.index_topk_pattern("FFFF");
   attach_model_layout(capacity, args);
-  VmmKVLayout dense(capacity);
-  EXPECT_EQ(dense.physical_pages(kPageSize), 44u);
-  EXPECT_EQ(dense.block_capacity(40, kPageSize), 0u);
+  const auto dense = VmmKVLayout(capacity).page_layout(kPageSize);
+  EXPECT_EQ(dense.physical_pages(), 44u);
+  EXPECT_EQ(dense.block_capacity(/*budget=*/40), 0u);
 }
 #endif
 

@@ -76,8 +76,8 @@ TEST(ChatCompletionRequestTest, TextContentReachesNativeTemplates) {
         body, OpenAIEndpoint::CHAT, "default", nullptr, nullptr, &model);
     ASSERT_TRUE(status.ok()) << status.message();
     EXPECT_EQ(model, expected_model);
-    auto [parsed, json] =
-        ChatJsonParser::get(ServingMode::LLM).preprocess(std::move(normalized));
+    auto [parsed, json] = ChatJsonParser::get(/*engine_type=*/EngineType::LLM)
+                              .preprocess(std::move(normalized));
     ASSERT_TRUE(parsed.ok()) << parsed.message();
     proto::ChatRequest request;
     ASSERT_TRUE(decode_chat_request(std::move(json), &request).ok());

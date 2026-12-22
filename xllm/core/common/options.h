@@ -41,6 +41,7 @@ class Options {
 
   std::string to_string() const;
 
+  bool use_speculative_engine() const;
   void validate() const;
   void validate(std::string_view model_type) const;
 
@@ -64,9 +65,6 @@ class Options {
   // Seed supplied to every worker during model initialization.
   PROPERTY(int32_t, random_seed) = -1;
 
-  // Master captures the startup model implementation for validation and
-  // runtime. The offline VLM binding uses this field to select the startup
-  // implementation.
   PROPERTY(std::string, model_impl);
 
   bool uses_python_model() const;

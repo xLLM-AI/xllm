@@ -92,16 +92,20 @@ CacheViews allocate_views(StaticKVTensorAllocator& allocator,
   return views;
 }
 
+int32_t full_page(const StaticKVBlockPool& pool, int32_t id) {
+  std::vector<int32_t> full_pages;
+  pool.append_full_block_rows(id, &full_pages);
+  return full_pages.front();
+}
+
 struct FullPublication {
   std::vector<int32_t> rows;
   std::vector<uint64_t> epochs;
 };
 
 FullPublication full_publication(const StaticKVBlockPool& pool,
-                                 const StaticKVLayout& layout,
                                  const std::vector<int32_t>& ids) {
   FullPublication publication;
-  publication.rows.reserve(ids.size() * (layout.full_layer_count() + 1));
   publication.epochs.reserve(ids.size());
   for (const int32_t id : ids) {
     publication.rows.emplace_back(id);
@@ -121,15 +125,10 @@ TEST(StaticKVTensorAllocatorTest, PlansGeometryWithoutAllocatingCapacity) {
   EXPECT_EQ(layout.bank_bytes(), 0);
   EXPECT_EQ(layout.num_reserved_slabs(), 2);
   EXPECT_EQ(layout.full_read_padding_page(), 4);
-  EXPECT_EQ(layout.scratch_full_page(), 0);
   EXPECT_EQ(layout.full_pages_per_slab(), 4);
   EXPECT_EQ(layout.objects_per_slab(KVCacheTensorRole::KEY), 2);
   EXPECT_EQ(layout.objects_per_slab(KVCacheTensorRole::CONV), 8);
   EXPECT_EQ(layout.objects_per_slab(KVCacheTensorRole::SSM), 1);
-  EXPECT_EQ(layout.layer_bank_index(0), 0);
-  EXPECT_EQ(layout.layer_bank_index(3), 1);
-  EXPECT_EQ(layout.layer_bank_index(1), 0);
-  EXPECT_EQ(layout.layer_bank_index(2), 1);
   EXPECT_EQ(layout.linear_group(2, KVCacheTensorRole::SSM), 3);
   EXPECT_EQ(layout.bytes_used(), 0);
 }
@@ -238,13 +237,14 @@ TEST(StaticKVTensorAllocatorTest, BoundsRealQwen38FinalFiaPagesPerBank) {
   constexpr uint64_t kFiaElementLimit = uint64_t{1} << 32;
   constexpr uint64_t kRowElements = 128 * 2 * 256;
   for (const int32_t id : full) {
-    const int32_t page = pool.final_full_page(id);
+    std::vector<int32_t> full_pages;
+    pool.append_full_block_rows(id, &full_pages);
+    const int32_t page = full_pages.front();
     EXPECT_GE(page, 120);
     EXPECT_LT((static_cast<uint64_t>(page) + 1) * kRowElements - 1,
               kFiaElementLimit);
-    std::vector<int32_t> rows;
-    pool.append_full_block_rows(id, &rows);
-    EXPECT_EQ(rows, std::vector<int32_t>(16, page));
+    EXPECT_EQ(full_pages,
+              std::vector<int32_t>(spec.full_layer_ids.size(), page));
   }
   for (const int64_t layer : spec.full_layer_ids) {
     const auto& key = layout.tensor_layout(layer, KVCacheTensorRole::KEY);
@@ -264,7 +264,7 @@ TEST(StaticKVTensorAllocatorTest, SameFinalPageKeepsAllLayerPayloadsSeparate) {
   StaticKVBlockPool pool(/*logical_capacity=*/64, layout);
   const auto full = pool.allocate(/*num_blocks=*/2, BlockType::KV);
   ASSERT_EQ(full.size(), 2);
-  const int32_t page = pool.final_full_page(full.front());
+  const int32_t page = full_page(pool, full.front());
   struct ByteExtent {
     const uint8_t* begin;
     const uint8_t* end;
@@ -309,7 +309,7 @@ TEST(StaticKVTensorAllocatorTest, FreeGroupsReuseFullConvAndSsmBytes) {
   std::vector<const uint8_t*> previous_pairs;
   previous_pairs.reserve(original.size() * views.keys.size());
   for (const int32_t id : original) {
-    const int32_t page = pool.final_full_page(id);
+    const int32_t page = full_page(pool, id);
     for (const torch::Tensor& key : views.keys) {
       previous_pairs.emplace_back(
           static_cast<const uint8_t*>(key[page].data_ptr()));
@@ -341,7 +341,7 @@ TEST(StaticKVTensorAllocatorTest, FreeGroupsReuseFullConvAndSsmBytes) {
   }
   const auto live = pool.allocate(/*num_blocks=*/1, BlockType::KV);
   ASSERT_EQ(live.size(), 1);
-  const int32_t live_page = pool.final_full_page(live.front());
+  const int32_t live_page = full_page(pool, live.front());
   for (size_t layer = 0; layer < views.keys.size(); ++layer) {
     views.keys[layer][live_page].fill_(31);
     views.values[layer][live_page].fill_(37);
@@ -349,10 +349,10 @@ TEST(StaticKVTensorAllocatorTest, FreeGroupsReuseFullConvAndSsmBytes) {
   pool.release(linear.front(), BlockType::LINEAR);
   const auto reused =
       pool.allocate(pool.num_free_blocks(BlockType::KV), BlockType::KV);
-  const FullPublication publication = full_publication(pool, layout, reused);
+  const FullPublication publication = full_publication(pool, reused);
   allocator.initialize_full_blocks(publication.rows, publication.epochs);
   for (const int32_t id : reused) {
-    const int32_t page = pool.final_full_page(id);
+    const int32_t page = full_page(pool, id);
     for (size_t layer = 0; layer < views.keys.size(); ++layer) {
       EXPECT_TRUE(views.keys[layer][page].eq(0).all().item<bool>());
       EXPECT_TRUE(views.values[layer][page].eq(0).all().item<bool>());
@@ -377,9 +377,9 @@ TEST(StaticKVTensorAllocatorTest,
   const auto linear = pool.allocate(/*num_blocks=*/1, BlockType::LINEAR);
   ASSERT_EQ(full.size(), 2);
   ASSERT_EQ(linear.size(), 1);
-  const int32_t renewed_page = pool.final_full_page(full[0]);
-  const int32_t prefix_page = pool.final_full_page(full[1]);
-  const FullPublication initial = full_publication(pool, layout, full);
+  const int32_t renewed_page = full_page(pool, full[0]);
+  const int32_t prefix_page = full_page(pool, full[1]);
+  const FullPublication initial = full_publication(pool, full);
   allocator.initialize_full_blocks(initial.rows, initial.epochs);
   for (size_t layer = 0; layer < views.keys.size(); ++layer) {
     views.keys[layer][renewed_page].fill_(
@@ -401,8 +401,8 @@ TEST(StaticKVTensorAllocatorTest,
   const auto renewed = pool.allocate(/*num_blocks=*/1, BlockType::KV);
   ASSERT_EQ(renewed.size(), 1);
   ASSERT_EQ(renewed.front(), full[0]);
-  ASSERT_EQ(pool.final_full_page(renewed.front()), renewed_page);
-  const FullPublication publication = full_publication(pool, layout, renewed);
+  ASSERT_EQ(full_page(pool, renewed.front()), renewed_page);
+  const FullPublication publication = full_publication(pool, renewed);
   EXPECT_GT(publication.epochs.front(), initial.epochs.front());
   EXPECT_TRUE(allocator.needs_full_block_initialization(publication.rows,
                                                         publication.epochs));
@@ -440,23 +440,23 @@ TEST(StaticKVTensorAllocatorTest,
   StaticKVBlockPool pool(/*logical_capacity=*/64, layout);
   const auto original = pool.allocate(/*num_blocks=*/1, BlockType::KV);
   ASSERT_EQ(original.size(), 1);
-  const FullPublication initial = full_publication(pool, layout, original);
+  const FullPublication initial = full_publication(pool, original);
   allocator.initialize_full_blocks(initial.rows, initial.epochs);
-  const int32_t old_page = pool.final_full_page(original.front());
+  const int32_t old_page = full_page(pool, original.front());
   pool.release(original.front(), BlockType::KV);
   const auto linear = pool.allocate(/*num_blocks=*/1, BlockType::LINEAR);
   ASSERT_EQ(linear.size(), 1);
   const auto renewed = pool.allocate(/*num_blocks=*/1, BlockType::KV);
   ASSERT_EQ(renewed.size(), 1);
   ASSERT_EQ(renewed.front(), original.front());
-  const int32_t new_page = pool.final_full_page(renewed.front());
+  const int32_t new_page = full_page(pool, renewed.front());
   ASSERT_NE(new_page, old_page);
   for (size_t layer = 0; layer < views.keys.size(); ++layer) {
     views.keys[layer][new_page].fill_(std::numeric_limits<float>::quiet_NaN());
     views.values[layer][new_page].fill_(
         std::numeric_limits<float>::quiet_NaN());
   }
-  const FullPublication publication = full_publication(pool, layout, renewed);
+  const FullPublication publication = full_publication(pool, renewed);
   EXPECT_GT(publication.epochs.front(), initial.epochs.front());
   allocator.initialize_full_blocks(publication.rows, publication.epochs);
   for (size_t layer = 0; layer < views.keys.size(); ++layer) {
@@ -482,13 +482,12 @@ TEST(StaticKVTensorAllocatorTest,
   ASSERT_EQ(linear.size(), 1);
   ASSERT_EQ(prefix.size(), 1);
   ASSERT_EQ(last.size(), 1);
-  const FullPublication prefix_publication =
-      full_publication(pool, layout, prefix);
+  const FullPublication prefix_publication = full_publication(pool, prefix);
   allocator.initialize_full_blocks(prefix_publication.rows,
                                    prefix_publication.epochs);
-  const int32_t first_page = pool.final_full_page(first.front());
-  const int32_t prefix_page = pool.final_full_page(prefix.front());
-  const int32_t last_page = pool.final_full_page(last.front());
+  const int32_t first_page = full_page(pool, first.front());
+  const int32_t prefix_page = full_page(pool, prefix.front());
+  const int32_t last_page = full_page(pool, last.front());
   for (size_t layer = 0; layer < views.keys.size(); ++layer) {
     for (const int32_t page : {first_page, last_page}) {
       views.keys[layer][page].fill_(std::numeric_limits<float>::quiet_NaN());
@@ -504,8 +503,8 @@ TEST(StaticKVTensorAllocatorTest,
     views.ssm[layer].narrow(0, state_rows[2 * layer + 1], 2).fill_(73);
   }
   pool.mark_inactive(prefix.front(), BlockType::KV);
-  const FullPublication publication = full_publication(
-      pool, layout, {first.front(), prefix.front(), last.front()});
+  const FullPublication publication =
+      full_publication(pool, {first.front(), prefix.front(), last.front()});
   allocator.initialize_full_blocks(publication.rows, publication.epochs);
   for (size_t layer = 0; layer < views.keys.size(); ++layer) {
     for (const int32_t page : {first_page, last_page}) {
@@ -532,10 +531,8 @@ TEST(StaticKVTensorAllocatorTest, ReadPaddingSurvivesAllWritableScratchRoles) {
   StaticKVTensorAllocator allocator(layout, torch::kCPU);
   const CacheViews views = allocate_views(allocator, spec);
   for (size_t layer = 0; layer < views.keys.size(); ++layer) {
-    views.keys[layer][layout.scratch_full_page()].fill_(
-        std::numeric_limits<float>::quiet_NaN());
-    views.values[layer][layout.scratch_full_page()].fill_(
-        std::numeric_limits<float>::quiet_NaN());
+    views.keys[layer][0].fill_(std::numeric_limits<float>::quiet_NaN());
+    views.values[layer][0].fill_(std::numeric_limits<float>::quiet_NaN());
   }
   for (size_t layer = 0; layer < views.conv.size(); ++layer) {
     views.conv[layer][0].fill_(std::numeric_limits<float>::quiet_NaN());
@@ -587,9 +584,9 @@ TEST(StaticKVTensorAllocatorTest,
   StaticKVBlockPool pool(/*logical_capacity=*/64, layout);
   const auto blocks = pool.allocate(/*num_blocks=*/2, BlockType::KV);
   ASSERT_EQ(blocks.size(), 2u);
-  const int32_t page = pool.final_full_page(blocks[0]);
-  const int32_t prefix_page = pool.final_full_page(blocks[1]);
-  const FullPublication publication = full_publication(pool, layout, blocks);
+  const int32_t page = full_page(pool, blocks[0]);
+  const int32_t prefix_page = full_page(pool, blocks[1]);
+  const FullPublication publication = full_publication(pool, blocks);
   arena->initialize_full_blocks(publication.rows, publication.epochs);
   target.keys.front()[page].fill_(17);
   key[page].fill_(19);
@@ -608,8 +605,8 @@ TEST(StaticKVTensorAllocatorTest,
   pool.release(blocks[0], BlockType::KV);
   const auto renewed = pool.allocate(/*num_blocks=*/1, BlockType::KV);
   ASSERT_EQ(renewed.size(), 1u);
-  ASSERT_EQ(pool.final_full_page(renewed.front()), page);
-  const FullPublication next = full_publication(pool, layout, renewed);
+  ASSERT_EQ(full_page(pool, renewed.front()), page);
+  const FullPublication next = full_publication(pool, renewed);
   arena->initialize_full_blocks(next.rows, next.epochs);
   EXPECT_TRUE(target.keys.front()[page].eq(0).all().item<bool>());
   EXPECT_TRUE(key[page].eq(0).all().item<bool>());

@@ -64,9 +64,6 @@ struct CacheLayoutOptions {
   CacheNamespace cache_namespace = CacheNamespace::MAIN;
   int32_t layerwise_split_size = 1;
   int64_t world_size = 1;
-  std::optional<int64_t> n_local_kv_heads;
-  std::optional<int64_t> n_local_linear_k_heads;
-  std::optional<int64_t> n_local_linear_v_heads;
   int64_t num_speculative_tokens = 0;
   bool enable_prefix_cache = false;
   // Physical format is independent of draft prefix-reuse eligibility.
@@ -108,7 +105,6 @@ class ModelCacheLayout final {
                                                  int32_t tp_size) const;
   const std::string& fingerprint() const { return fingerprint_; }
 
-  int64_t grouped_block_bytes(const PagedCachePartition& partition) const;
   int32_t prefix_checkpoint_ratio() const {
     return layer_table_.prefix_checkpoint_ratio();
   }
@@ -184,6 +180,7 @@ class ModelCacheLayout final {
   int64_t linear_ssm_checkpoint_stride() const {
     return linear_ssm_checkpoint_stride_;
   }
+  int64_t shared_kpool_tail_slot_size(int64_t target_tail_len) const;
   int64_t kpool_tail_len() const { return kpool_tail_len_; }
   int64_t kpool_tail_slot_size() const { return kpool_tail_slot_size_; }
   int64_t conv_row_bytes() const { return conv_row_bytes_; }
@@ -270,6 +267,7 @@ class ModelCacheLayout final {
   int64_t linear_slot_size_ = 0;
   int64_t linear_conv_state_len_ = 0;
   int64_t linear_ssm_checkpoint_stride_ = 1;
+  int64_t index_kpool_ = 0;
   int64_t kpool_tail_len_ = 0;
   int64_t kpool_tail_slot_size_ = 0;
   int64_t conv_row_bytes_ = 0;

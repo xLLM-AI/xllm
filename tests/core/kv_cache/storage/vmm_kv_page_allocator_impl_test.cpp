@@ -1454,8 +1454,9 @@ TEST(VmmKVPageAllocatorImplTest, MlaRetainedPagesKeepPhysicalPageBudget) {
 TEST(VmmKVPageAllocatorImplTest,
      Glm53IndexerBudgetSurvivesShortageAndSleepWakeup) {
   const VmmKVPageLayout layout({128 * 1024, 16 * 1024, 32 * 1024},
+                               {78, 78, 21},
                                /*page_size=*/2 * 1024 * 1024);
-  const size_t physical_pages = layout.physical_pages({78, 78, 21});
+  const size_t physical_pages = layout.physical_pages();
   FakeKVCachePageResources backend(/*total_pages=*/2 * physical_pages,
                                    /*dp_size=*/1);
   VmmKVPageAllocatorImpl allocator(backend, backend);

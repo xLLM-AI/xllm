@@ -167,7 +167,9 @@ Qwen2VLImageProcessor::Qwen2VLImageProcessor(const ModelArgs& args)
 
 Qwen2VLImageProcessor::Qwen2VLImageProcessor(const ModelArgs& args,
                                              std::string model_path)
-    : model_path_(std::move(model_path)) {
+    : model_path_(std::move(model_path)),
+      use_python_image_processor_(
+          args.vision_args().use_python_image_processor()) {
   image_mean_ = torch::tensor(args.mm_image_normalize_mean(),
                               torch::dtype(torch::kFloat32));
   image_std_ = torch::tensor(args.mm_image_normalize_std(),
@@ -196,8 +198,7 @@ Qwen2VLImageProcessor::Qwen2VLImageProcessor(const ModelArgs& args,
     image_std_.mul_(1.0 / rescale_factor_);
     do_rescale_ = false;
   }
-  if (::xllm::ModelConfig::is_python_model_impl(
-          ::xllm::ModelConfig::get_instance().model_impl())) {
+  if (use_python_image_processor_) {
     initialize_python_image_processor(model_path_);
   }
 }
@@ -292,8 +293,7 @@ bool Qwen2VLImageProcessor::process(
   // Python model executor: delegate image preprocessing to Python (HF
   // AutoImageProcessor). model_impl=python => no per-model C++ image
   // processor; the Python model's encode() consumes the HF output directly.
-  if (::xllm::ModelConfig::is_python_model_impl(
-          ::xllm::ModelConfig::get_instance().model_impl())) {
+  if (use_python_image_processor_) {
     if (process_python_images(model_path_, images, output_items)) {
       return true;
     }

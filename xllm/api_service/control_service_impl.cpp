@@ -94,32 +94,17 @@ Status ControlServiceImpl::fork_master(const proto::MasterInfos& request) {
     LOG(ERROR) << "fork_master failed: " << status.message();
     return status;
   }
-  std::string error_message;
-  if (!master_manager_->fork_master(master_options, &error_message)) {
-    LOG(ERROR) << "fork_master failed: " << error_message;
-    return Status(StatusCode::UNKNOWN, std::move(error_message));
-  }
-  return Status();
+  return master_manager_->fork_master(master_options);
 }
 
 Status ControlServiceImpl::sleep(const proto::MasterInfos& request) {
-  const MasterStatus master_status(request.master_status());
-  std::string error_message;
-  if (!master_manager_->sleep(
-          request.model_id(), master_status, &error_message)) {
-    return Status(StatusCode::UNKNOWN, std::move(error_message));
-  }
-  return Status();
+  return master_manager_->sleep(request.model_id(),
+                                MasterStatus(request.master_status()));
 }
 
 Status ControlServiceImpl::wakeup(const proto::MasterInfos& request) {
-  const WakeupOptions wakeup_options = parse_wakeup_options(request);
-  std::string error_message;
-  if (!master_manager_->wakeup(
-          request.model_id(), wakeup_options, &error_message)) {
-    return Status(StatusCode::UNKNOWN, std::move(error_message));
-  }
-  return Status();
+  return master_manager_->wakeup(request.model_id(),
+                                 parse_wakeup_options(request));
 }
 
 Status ControlServiceImpl::start_profile() {
@@ -145,35 +130,15 @@ Status ControlServiceImpl::stop_profile() {
 }
 
 Status ControlServiceImpl::link_p2p(const proto::P2PLinkRequest& request) {
-  if (!master_manager_->has_master(request.model_id())) {
-    LOG(ERROR) << "Master for model " << request.model_id() << " not found";
-    return Status(StatusCode::NOT_FOUND, "Master for model not found");
-  }
-  std::string error_message;
-  if (!master_manager_->link_p2p(
-          request.model_id(),
-          {request.remote_addrs().begin(), request.remote_addrs().end()},
-          &error_message)) {
-    LOG(ERROR) << error_message;
-    return Status(StatusCode::UNKNOWN, std::move(error_message));
-  }
-  return Status();
+  return master_manager_->link_p2p(
+      request.model_id(),
+      {request.remote_addrs().begin(), request.remote_addrs().end()});
 }
 
 Status ControlServiceImpl::unlink_p2p(const proto::P2PLinkRequest& request) {
-  if (!master_manager_->has_master(request.model_id())) {
-    LOG(ERROR) << "Master for model " << request.model_id() << " not found";
-    return Status(StatusCode::NOT_FOUND, "Master for model not found");
-  }
-  std::string error_message;
-  if (!master_manager_->unlink_p2p(
-          request.model_id(),
-          {request.remote_addrs().begin(), request.remote_addrs().end()},
-          &error_message)) {
-    LOG(ERROR) << error_message;
-    return Status(StatusCode::UNKNOWN, std::move(error_message));
-  }
-  return Status();
+  return master_manager_->unlink_p2p(
+      request.model_id(),
+      {request.remote_addrs().begin(), request.remote_addrs().end()});
 }
 
 }  // namespace xllm

@@ -39,18 +39,10 @@ namespace xllm {
 
 DiTMaster::DiTMaster(const Options& options) : Master(options) {
   options_.validate(/*model_type=*/"");
-  const std::optional<std::string> cp_error = validate_context_parallel_config(
-      options_, /*engine_type=*/EngineType::DIT, /*model_type=*/"");
+  const std::optional<std::string> cp_error =
+      validate_context_parallel_config(options_, /*model_type=*/"");
   CHECK(!cp_error.has_value()) << cp_error.value();
-  CHECK(!options_.enable_disagg_pd())
-      << "Disaggregated PD is not supported by the DiT engine.";
-  CHECK(options_.host_blocks_factor() <= 1.0)
-      << "Basic host KV cache offload is not supported by the DiT engine.";
-  request_policy_ = resolve_dit_request_policy(options_, options_.model_impl());
-  if (request_policy_.required_batch_size.has_value()) {
-    CHECK_EQ(options_.max_requests_per_batch(),
-             *request_policy_.required_batch_size);
-  }
+  request_policy_ = resolve_dit_request_policy(options_);
   CHECK(request_policy_.video_request_policy.has_value() ||
         DiTConfig::get_instance().dit_video_encoder_device().empty())
       << "The loaded pipeline does not support raw video prompts";
@@ -115,13 +107,7 @@ DiTMaster::DiTMaster(const Options& options) : Master(options) {
             << " threads created in DiTMaster.";
 }
 
-DiTMaster::~DiTMaster() {
-  stoped_.store(true, std::memory_order_relaxed);
-  // wait for the loop thread to finish
-  if (loop_thread_.joinable()) {
-    loop_thread_.join();
-  }
-}
+DiTMaster::~DiTMaster() { shutdown(); }
 
 void DiTMaster::handle_request(DiTRequestParams params,
                                std::optional<Call*> call,
@@ -218,7 +204,7 @@ void DiTMaster::run() {
   running_.store(true, std::memory_order_relaxed);
   loop_thread_ = std::thread([this]() {
     const auto timeout = absl::Milliseconds(500);
-    while (!stoped_.load(std::memory_order_relaxed)) {
+    while (!stopped_.load(std::memory_order_acquire)) {
       scheduler_->step(timeout);
     }
     LOG(INFO) << "DiTMaster loop thread exiting.";

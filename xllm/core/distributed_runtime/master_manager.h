@@ -37,65 +37,32 @@ class MasterManager final {
  public:
   using MasterHandle = std::shared_ptr<Master>;
 
-  MasterManager() = default;
-  ~MasterManager();
+  explicit MasterManager(MasterHandle primary_master);
 
-  // Registers a master and transfers ownership to the manager. Registration
-  // fails when model_id is empty, master is null, or the key already exists.
-  bool register_master(std::string model_id, std::unique_ptr<Master> master);
-
-  // Registers a non-owning master. This is used for the process' primary
-  // master, whose lifetime is still owned by xllm.cpp during the migration.
-  bool register_external_master(const std::string& model_id, Master* master);
-
-  bool has_master(const std::string& model_id) const;
   MasterHandle find_master(const std::string& model_id) const;
-  MasterHandle default_master() const;
   std::vector<std::string> model_ids() const;
 
-  bool set_default_model(const std::string& model_id);
-
-  // Forks and registers an LLM master from the current default master.
-  // The duplicate check, creation, initial rate limiter state, and registry
-  // insertion are performed as one lifecycle operation.
-  bool fork_master(const Options& options, std::string* error_message);
-
-  // Transitions an LLM master to a sleep state after confirming that it has
-  // no in-flight requests.
-  bool sleep(const std::string& model_id,
-             MasterStatus master_status,
-             std::string* error_message);
-
-  // Wakes an LLM master and restores request admission after the engine is
-  // ready to serve requests again.
-  bool wakeup(const std::string& model_id,
-              const WakeupOptions& options,
-              std::string* error_message);
-
-  // Links or unlinks P2P weight-transfer peers for an LLM master.
-  bool link_p2p(const std::string& model_id,
-                const std::vector<std::string>& remote_addrs,
-                std::string* error_message);
-  bool unlink_p2p(const std::string& model_id,
-                  const std::vector<std::string>& remote_addrs,
-                  std::string* error_message);
-
-  // Starts or stops profiling when enabled by the current default master.
+  Status fork_master(const Options& options);
+  Status sleep(const std::string& model_id, MasterStatus master_status);
+  Status wakeup(const std::string& model_id, const WakeupOptions& options);
+  Status link_p2p(const std::string& model_id,
+                  const std::vector<std::string>& remote_addrs);
+  Status unlink_p2p(const std::string& model_id,
+                    const std::vector<std::string>& remote_addrs);
   Status start_profile();
   Status stop_profile();
 
-  // Releases all registered masters. Manager-owned masters are destroyed after
-  // the registry is detached, allowing their destructors to stop worker
-  // threads without holding the registry lock. External masters are
-  // represented by no-op deleters and remain owned by their original owner.
-  void shutdown();
-
  private:
+  template <typename Function>
+  Status dispatch_generation_master(const std::string& model_id,
+                                    StatusCode missing_code,
+                                    const char* unsupported_message,
+                                    Function&& function);
+
+  const MasterHandle primary_master_;
+  std::mutex lifecycle_mutex_;
   mutable std::shared_mutex mutex_;
   std::unordered_map<std::string, MasterHandle> masters_;
-  std::string default_model_;
-  mutable std::mutex lifecycle_mutex_;
-  bool shutdown_started_ = false;
 
   DISALLOW_COPY_AND_ASSIGN(MasterManager);
 };

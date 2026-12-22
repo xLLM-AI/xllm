@@ -25,6 +25,7 @@ cc_library(
     :util
     glog::glog
     torch
+    $<$<BOOL:${USE_NPU}>:torch_npu>
 )
 
 cc_library(

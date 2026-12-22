@@ -23,7 +23,6 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "common/options.h"
@@ -44,7 +43,6 @@ namespace xllm {
 class ModelResidencyCoordinator;
 class KVTransferCoordinator;
 class Call;
-class XServiceClient;
 
 class VLMMaster : public Master {
  public:
@@ -112,10 +110,6 @@ class VLMMaster : public Master {
                          RequestParams params,
                          std::function<void(Status, int32_t)> callback);
 
-  bool handle_rpc_response(const RequestOutput& output);
-  std::vector<bool> handle_rpc_responses(
-      const std::vector<RequestOutput>& outputs);
-
   const Tokenizer& tokenizer() const {
     CHECK(tokenizer_ != nullptr)
         << "tokenizer() is only available on the leader rank (node_rank == 0).";
@@ -133,8 +127,8 @@ class VLMMaster : public Master {
   // generate will run all requests, this is an blocking call
   void generate();
 
-  bool start_profile();
-  bool stop_profile();
+  bool start_profile() override;
+  bool stop_profile() override;
 
   MasterStatus get_master_status() const { return master_status_; }
   bool is_sleeping() const { return master_status_ != MasterStatus::WAKEUP; }
@@ -175,7 +169,6 @@ class VLMMaster : public Master {
   std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
   std::shared_ptr<ModelResidencyCoordinator> model_residency_coordinator_;
   std::shared_ptr<KVTransferCoordinator> kv_transfer_coordinator_;
-  XServiceClient* xservice_client_ = nullptr;
 
   // The LLM draft prepares VirtualMemory pages before loading worker weights.
   std::unique_ptr<ModelResidencyCoordinator> draft_model_residency_coordinator_;
@@ -191,23 +184,12 @@ class VLMMaster : public Master {
   // model args
   ModelArgs model_args_;
 
-  // thread pool for handling requests. Its worker lambdas dereference
-  // request_factory_ and scheduler_, so the pool is explicitly reset
-  // (drained/joined) in ~VLMMaster before those members are destroyed.
-  std::unique_ptr<ThreadPool> threadpool_;
-
   std::unique_ptr<ChatTemplate> chat_template_;
   std::unique_ptr<MultimodalProcessorBase> processor_;
   std::shared_ptr<Tokenizer> tokenizer_;
 
   // builds Request aggregates from prompts/messages + multimodal data
   std::unique_ptr<VLMRequestFactory> request_factory_;
-
-  // thread for moving forward the scheduler
-  std::thread loop_thread_;
-
-  // flag to stop the loop
-  std::atomic_bool stoped_{false};
 
   // flag to indicate if the handler is running
   std::atomic_bool running_{false};

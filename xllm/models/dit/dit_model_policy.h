@@ -43,7 +43,6 @@ class DiTRequestPolicy final {
  public:
   std::optional<int32_t> encoder_tp;
   DiTRequestValidator validator = nullptr;
-  std::optional<int32_t> required_batch_size;
   std::optional<VideoRequestPolicy> video_request_policy;
   int64_t image_cache_blocks_ = 0;
 
@@ -81,7 +80,6 @@ void validate_dit_vae_decode_dtype(const DiTModelPolicy* policy,
 std::string resolve_dit_model_type(const std::string& checkpoint_model_type,
                                    const std::string& model_id);
 
-DiTRequestPolicy resolve_dit_request_policy(const Options& options,
-                                            const std::string& model_impl);
+DiTRequestPolicy resolve_dit_request_policy(const Options& options);
 
 }  // namespace xllm

@@ -29,7 +29,6 @@ limitations under the License.
 #include "core/framework/config/dit_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/load_config.h"
-#include "core/framework/config/model_config.h"
 #include "core/framework/model_context/dit_model_context.h"
 #include "core/framework/model_loader/hf_model_config.h"
 #include "core/framework/parallel_state/parallel_args.h"
@@ -678,10 +677,9 @@ const char* DiTRequestPolicy::validate(const DiTRequestParams& params) const {
   return validator ? validator(params) : nullptr;
 }
 
-DiTRequestPolicy resolve_dit_request_policy(const Options& options,
-                                            const std::string& model_impl) {
+DiTRequestPolicy resolve_dit_request_policy(const Options& options) {
   const DiTModelPolicy* policy = nullptr;
-  if (ModelConfig::is_python_model_impl(model_impl)) {
+  if (options.uses_python_model()) {
     policy = find_dit_model_policy(resolve_dit_model_type(
         get_model_type(options.model_path(), options.backend()),
         options.model_id()));
@@ -692,9 +690,8 @@ DiTRequestPolicy resolve_dit_request_policy(const Options& options,
   if (policy == nullptr) {
     return {};
   }
-  // Every Python DiT pipeline serves one request at a time.
-  DiTRequestPolicy request{.validator = policy->validate_request,
-                           .required_batch_size = 1};
+  CHECK_EQ(options.max_requests_per_batch(), 1);
+  DiTRequestPolicy request{.validator = policy->validate_request};
   if (policy->wan_vae && options.vae_size() > 1) {
     request.validator = [validate = policy->validate_request,
                          vae_size = options.vae_size()](

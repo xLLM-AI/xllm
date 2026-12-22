@@ -112,7 +112,7 @@ void initialize_configs() {
   SpeculativeConfig::get_instance() = std::move(speculative_config);
 }
 
-Options create_options(const std::string& instance_name, bool is_local) {
+Options create_options() {
   const ServiceConfig& service_config = ServiceConfig::get_instance();
   const ModelConfig& model_config = ModelConfig::get_instance();
   const KVCacheConfig& kv_cache_config = KVCacheConfig::get_instance();
@@ -131,6 +131,7 @@ Options create_options(const std::string& instance_name, bool is_local) {
   const KernelConfig& kernel_config = KernelConfig::get_instance();
   const DiTConfig& dit_config = DiTConfig::get_instance();
 
+  const auto& host = service_config.host();
   Options options;
 #if defined(USE_NPU)
   options.npu_kernel_backend(kernel_config.npu_kernel_backend());
@@ -147,6 +148,7 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .task_type(model_config.task())
       .draft_model_path(speculative_config.draft_model())
       .backend(model_config.backend())
+      .model_impl(model_config.model_impl())
       .limit_image_per_prompt(model_config.limit_image_per_prompt())
       .audio_max_upload_file_mb(model_config.audio_max_upload_file_mb())
       .audio_max_decode_duration_s(model_config.audio_max_decode_duration_s())
@@ -211,7 +213,7 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .vae_size(static_cast<int32_t>(parallel_config.vae_size()))
       .text_encoder_tp_size(
           static_cast<int32_t>(parallel_config.text_encoder_tp_size()))
-      .instance_name(instance_name)
+      .instance_name(host + ":" + std::to_string(service_config.port()))
       .enable_disagg_pd(disagg_pd_config.enable_disagg_pd())
       .enable_schedule_overlap(scheduler_config.enable_schedule_overlap())
       .kv_cache_transfer_mode(disagg_pd_config.kv_cache_transfer_mode())
@@ -277,9 +279,11 @@ Options create_options(const std::string& instance_name, bool is_local) {
       .output_shm_size(execution_config.output_shm_size())
       .kv_cache_dtype(kv_cache_config.kv_cache_dtype())
       .indexer_cache_dtype(kv_cache_config.indexer_cache_dtype())
+      .is_local(!host.empty() &&
+                net::extract_ip(distributed_config.master_node_addr()) ==
+                    net::extract_ip(host));
 
-      .is_local(is_local);
-
+  options.validate();
   return options;
 }
 
@@ -292,7 +296,6 @@ void validate_config(const std::string& model_type) {
   KVCacheStoreConfig& kv_cache_store_config =
       KVCacheStoreConfig::get_instance();
   SchedulerConfig& scheduler_config = SchedulerConfig::get_instance();
-  ParallelConfig& parallel_config = ParallelConfig::get_instance();
   DisaggPDConfig& disagg_pd_config = DisaggPDConfig::get_instance();
   SpeculativeConfig& speculative_config = SpeculativeConfig::get_instance();
   ExecutionConfig& execution_config = ExecutionConfig::get_instance();
@@ -399,13 +402,8 @@ int run() {
 
   std::filesystem::path model_path =
       std::filesystem::path(model_config.model()).lexically_normal();
-  const std::string default_model_name = xllm::util::get_model_name(model_path);
-  const std::string model_repository_name =
-      xllm::util::get_model_repository_name(model_path);
-
   if (model_config.model_id().empty()) {
-    // use last part of the path as model id
-    model_config.model_id(default_model_name);
+    model_config.model_id(xllm::util::get_model_name(model_path));
   }
 
   if (model_config.backend().empty()) {
@@ -416,19 +414,9 @@ int run() {
     }
   }
 
-  const std::string local_ip = net::get_local_ip_addr();
   if (service_config.host().empty()) {
-    // set the host to the local IP when the host is empty
-    service_config.host(local_ip);
+    service_config.host(net::get_local_ip_addr());
   }
-
-  const std::string master_ip =
-      net::extract_ip(distributed_config.master_node_addr());
-  const bool is_local = !service_config.host().empty() &&
-                        master_ip == net::extract_ip(service_config.host());
-
-  LOG(INFO) << "set worker role to "
-            << (is_local ? "local worker" : "remote worker");
 
   const PrefillPolicy prefill_policy(
       scheduler_config.max_tokens_per_batch(),
@@ -438,7 +426,7 @@ int run() {
   scheduler_config.max_tokens_per_chunk_for_prefill(
       static_cast<int32_t>(prefill_policy.chunk_tokens()));
 
-  std::string model_type = "";
+  std::string model_type;
   if (model_config.backend() != "dit") {
     model_type = xllm::get_model_type(model_path, model_config.backend());
     model_config.tool_call_parser(
@@ -451,6 +439,18 @@ int run() {
   // validate config before creating master
   validate_config(model_type);
 
+  if (distributed_config.node_rank() == 0 &&
+      execution_config.random_seed() < 0) {
+    execution_config.random_seed(std::random_device{}() % (1 << 30));
+  }
+
+  Options options = create_options();
+  if (distributed_config.node_rank() == 0) {
+    config::dump_startup_config();
+  }
+  LOG(INFO) << "set worker role to "
+            << (options.is_local() ? "local worker" : "remote worker");
+
 #if defined(USE_NPU)
   {
     py::gil_scoped_acquire gil;
@@ -459,20 +459,6 @@ int run() {
     }
   }
 #endif
-
-  if (distributed_config.node_rank() == 0 &&
-      execution_config.random_seed() < 0) {
-    execution_config.random_seed(std::random_device{}() % (1 << 30));
-  }
-
-  if (distributed_config.node_rank() == 0) {
-    config::dump_startup_config();
-  }
-
-  // Create Master
-  Options options = create_options(
-      service_config.host() + ":" + std::to_string(service_config.port()),
-      is_local);
 
   InstanceName::name()->set_name(options.instance_name().value_or(""));
 
@@ -510,24 +496,19 @@ int run() {
     }
   }
 
-  std::unique_ptr<Master> master =
-      create_master(model_config.backend(), options);
+  std::shared_ptr<Master> master = create_master(options);
   master->run();
 
-  // supported models
-  std::vector<std::string> model_names = {model_config.model_id()};
-  std::vector<std::string> model_repository_names = {model_repository_name};
-  std::string model_version = default_model_name;
-  std::vector<std::string> model_versions = {model_version};
-
   if (distributed_config.node_rank() == 0 || load_config.enable_vmm_weights()) {
-    auto api_service = std::make_unique<APIService>(
-        master.get(), model_names, model_repository_names, model_versions);
+    auto api_service = std::make_unique<APIService>(master);
     auto xllm_server =
         ServerRegistry::get_instance().register_server("HttpServer");
 
     // start brpc server
-    if (!xllm_server->start(std::move(api_service))) {
+    const bool started = xllm_server->start(std::move(api_service));
+    // Hold the main-thread owner until request callbacks and scheduling stop.
+    master->shutdown();
+    if (!started) {
       LOG(ERROR) << "Failed to start brpc server on port "
                  << service_config.port();
       return -1;

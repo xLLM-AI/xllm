@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/distributed_runtime/collective_service.h"
 #include "core/distributed_runtime/worker_memory_client.h"
 #include "core/distributed_runtime/worker_memory_server.h"
+#include "core/distributed_runtime/worker_step_dispatch.h"
 #include "core/framework/allocator/virtual_memory/physical_page_pool.h"
 #include "core/framework/allocator/vmm_arena_capacity.h"
 #include "core/framework/config/kv_cache_config.h"
@@ -105,10 +106,12 @@ DistributedVmmCoordinator::~DistributedVmmCoordinator() { destroy(); }
 
 void DistributedVmmCoordinator::prepare_kv_cache_pool(
     const runtime::Options& options,
-    int64_t world_size,
     size_t worker_count,
     int64_t reserved_state_bytes,
     int64_t encoder_cache_reserved_bytes) {
+  const auto world_size =
+      get_workers_per_dp_rank(worker_count, options.dp_size()) /
+      options.cp_size();
   const KVCacheConfig& config = KVCacheConfig::get_instance();
   const auto& phy_pool = PhysicalPagePool::get_instance();
   if (!phy_pool.is_initialized()) {

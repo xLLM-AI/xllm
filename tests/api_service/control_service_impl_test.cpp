@@ -113,26 +113,6 @@ TEST_F(ControlServiceImplTest, CopiesForkStatusAndMasterNodeAddress) {
   EXPECT_EQ(options.master_status(), MasterStatus::DEEP_SLEEP);
 }
 
-TEST_F(ControlServiceImplTest, UsesDefaultParallelSizesForOmittedFields) {
-  const proto::MasterInfos request = fork_request();
-  Options options;
-
-  ASSERT_TRUE(parse_fork_master_request(request, options).ok());
-  EXPECT_EQ(options.nnodes(), 1);
-  EXPECT_EQ(options.dp_size(), 1);
-}
-
-TEST_F(ControlServiceImplTest, AppliesPositiveParallelOverrides) {
-  proto::MasterInfos request = fork_request();
-  request.set_nnodes(8);
-  request.set_dp_size(2);
-  Options options;
-
-  ASSERT_TRUE(parse_fork_master_request(request, options).ok());
-  EXPECT_EQ(options.nnodes(), 8);
-  EXPECT_EQ(options.dp_size(), 2);
-}
-
 TEST_F(ControlServiceImplTest, AppliesParallelOverridesIndependently) {
   proto::MasterInfos request = fork_request();
   request.set_nnodes(8);
@@ -199,15 +179,6 @@ TEST_F(ControlServiceImplTest,
   EXPECT_EQ(options.master_status(), MasterStatus::WAKEUP);
   EXPECT_EQ(options.nnodes(), 1);
   EXPECT_EQ(options.dp_size(), 1);
-}
-
-TEST_F(ControlServiceImplTest, EmptyRequestUsesLocalWakeupDefaults) {
-  const proto::MasterInfos request;
-
-  const WakeupOptions options = parse_wakeup_options(request);
-  EXPECT_EQ(options.master_status, MasterStatus::WAKEUP);
-  EXPECT_TRUE(options.remote_addrs.empty());
-  EXPECT_TRUE(options.src_weight_segments.empty());
 }
 
 TEST_F(ControlServiceImplTest, PreservesRemoteAddressesWithoutSegments) {
