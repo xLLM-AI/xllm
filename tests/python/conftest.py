@@ -15,15 +15,19 @@
 """Initialize the real native operators and Python kernels before collection."""
 
 import os
+from importlib.util import find_spec
 
 import pytest
 import torch
 
 from xllm import xllm_export  # noqa: F401
-from xllm.python import initialize_runtime
+from xllm.python import configure_mindiesd_ops, initialize_runtime
 from xllm.python.platform import current_platform
 
 if current_platform.is_npu() and torch.npu.is_available():
+    # Wan tests need the MindIE-SD tiling functions registered before CANN starts.
+    if os.environ.get("XLLM_TEST_NPU") == "1" and find_spec("mindiesd") is not None:
+        configure_mindiesd_ops()
     # Initialize CANN before kernel registration loads TileLang's TVM.
     torch.npu.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     torch.npu.init()

@@ -1,10 +1,14 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
 """Check Laser padding, layout, and ACLGraph replay against dense attention."""
 
+from importlib.util import find_spec
+
 import pytest
 import torch
 from torch.nn.functional import scaled_dot_product_attention
 from xllm_kernel.ops.attention.laser import laser_attention
+
+pytestmark = pytest.mark.skipif(find_spec("mindiesd") is None, reason="Laser attention requires MindIE-SD")
 
 
 @pytest.mark.parametrize(

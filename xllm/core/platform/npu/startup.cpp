@@ -739,11 +739,8 @@ bool initialize_npu_startup(std::optional<int32_t> device_index) {
       ModelConfig::is_python_model_impl(model_config.model_impl()) &&
       (dit_config.dit_laser_attention_enabled() || rainfusion)) {
     try {
-      const py::object configure_mindiesd_ops =
-          py::module_::import(/*name=*/"xllm.python")
-              .attr(/*key=*/"configure_mindiesd_ops");
-      // RainFusion requires MindIE-SD even when Laser uses Ascend-C.
-      configure_mindiesd_ops(py::arg("required") = rainfusion);
+      py::module_::import(/*name=*/"xllm.python")
+          .attr(/*key=*/"configure_mindiesd_ops")();
     } catch (const py::error_already_set& error) {
       LOG(ERROR) << error.what();
       return false;

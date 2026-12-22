@@ -13,11 +13,11 @@ from xllm_kernel import (
     _ascendc_opp,  # noqa: F401
     initialize,
 )
+from xllm_kernel.ops.attention import configure_mindiesd_ops
 from xllm_kernel.ops.attention.dsv41 import ASCENDC_OPERATIONS as V41_ASCENDC_OPERATIONS
 from xllm_kernel.ops.attention.dsv41 import TILELANG_OPERATIONS as V41_TILELANG_OPERATIONS
 from xllm_kernel.ops.attention.dsv41 import TRITON_OPERATIONS as V41_TRITON_OPERATIONS
 from xllm_kernel.ops.attention.gdn.mega import has_mega_gdn_mtp_decode_varlen
-from xllm_kernel.ops.attention.laser import configure_npu_laser_ops
 from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2
 from xllm_kernel.ops.collectives import HCCL_OPERATIONS, has_matmul_reduce_scatter
 from xllm_kernel.ops.engram import OPERATIONS as ENGRAM_OPERATIONS
@@ -26,7 +26,9 @@ from xllm_kernel.ops.hyper_connection import has_hc_pre_delayed
 from xllm_kernel.ops.moe import FUSED_MOE_GMM1_OPERATIONS, has_fused_moe_gmm1
 from xllm_kernel.ops.normalization import has_rms_norm_cast
 
-configure_npu_laser_ops()
+_HAS_MINDIESD = find_spec("mindiesd") is not None
+if _HAS_MINDIESD:
+    configure_mindiesd_ops()
 
 
 @pytest.fixture
@@ -45,7 +47,7 @@ def _prepare_kernels() -> None:
     initialize(
         device="npu",
         operations=(
-            "laser_attention",
+            *(("laser_attention",) if _HAS_MINDIESD else ()),
             "l2_norm",
             "fused_add_gemma_rms_norm",
             "gemma_rms_norm",

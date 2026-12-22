@@ -1,7 +1,6 @@
 # Copyright 2026 The xLLM Authors. Licensed under Apache-2.0.
 """MindIE-SD Laser numerical, padding and ACLGraph coverage on idle NPUs."""
 
-import os
 from collections.abc import Callable
 from importlib.util import find_spec
 
@@ -12,11 +11,8 @@ from xllm_kernel.ops.attention.laser import OPERATION, laser_attention
 from xllm_kernel.platform import current_platform
 
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_npu()
-    or find_spec("mindiesd") is None
-    or (os.environ.get("XLLM_KERNEL_OVERRIDE_LASER_ATTENTION") or "mindiesd")
-    not in ("mindiesd", "npu.mindiesd.laser_attention"),
-    reason="requires an NPU and mindiesd without an override selecting another backend",
+    not current_platform.is_npu() or find_spec("mindiesd") is None,
+    reason="requires an NPU and MindIE-SD",
 )
 
 _Attention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor]

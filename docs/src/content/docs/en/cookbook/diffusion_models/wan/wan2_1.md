@@ -70,12 +70,9 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 ## Laser Attention
 
-Set `--dit_laser_attention_enabled=true` for the Python implementation.
-Workers load the backend from the matching xllm-kernel package. MindIE-SD
-Laser is selected by default when the SDK is installed; the A2/A3 Docker
-images include MindIE-SD 3.3.1. To select it explicitly, set
-`XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=mindiesd`. Without the SDK, the default
-is the built-in Ascend-C backend.
+Set `--dit_laser_attention_enabled=true` to enable MindIE-SD Laser Attention.
+The A2/A3 Docker images include MindIE-SD 3.3.1. If the SDK is unavailable,
+keep `--dit_laser_attention_enabled=false`.
 
 Laser is used for video self-attention with at least 2,048 live tokens;
 MindIE-SD further selects its supported operator for the input shape. Text

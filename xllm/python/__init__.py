@@ -45,17 +45,12 @@ def _load_kernel_package() -> ModuleType:
     return importlib.import_module("xllm_kernel")
 
 
-def configure_mindiesd_ops(*, required: bool = False) -> None:
-    """Register MindIE-SD paths before NPU startup, respecting the Laser backend when optional."""
+def configure_mindiesd_ops() -> None:
+    """Register MindIE-SD paths before NPU startup for Laser and RainFusion."""
     _load_kernel_package()
-    if required:
-        from xllm_kernel.ops import attention
+    from xllm_kernel.ops import attention
 
-        attention.configure_mindiesd_ops(required=True)
-    else:
-        from xllm_kernel.ops.attention.laser import configure_npu_laser_ops
-
-        configure_npu_laser_ops()
+    attention.configure_mindiesd_ops()
 
 
 def initialize_runtime() -> None:

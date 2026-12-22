@@ -65,11 +65,9 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 ## Laser Attention
 
-Python 组图设置 `--dit_laser_attention_enabled=true` 可启用 Laser Attention。
-Worker 从同一版本的 xllm-kernel 加载后端；安装 MindIE-SD 时默认选择
-MindIE-SD Laser。本仓库 A2/A3 Docker 镜像包含 MindIE-SD 3.3.1。
-如需显式指定，可设置 `XLLM_KERNEL_OVERRIDE_LASER_ATTENTION=mindiesd`；
-未安装 SDK 时，默认选择内置 Ascend-C 后端。
+设置 `--dit_laser_attention_enabled=true` 可启用 MindIE-SD Laser Attention。
+本仓库 A2/A3 Docker 镜像包含 MindIE-SD 3.3.1。未安装 SDK 时，请保持
+`--dit_laser_attention_enabled=false`。
 
 Laser 用于有效长度至少为 2,048 的视频 self-attention，MindIE-SD 会进一步按
 输入形状选择其支持的算子。文本和 CLIP 图像 cross-attention、短序列继续使用

@@ -11,8 +11,9 @@ Wan2.2 I2V runs on Ascend NPUs with `--model_impl=python` and eager execution.
 Use the dense `Wan-AI/Wan2.2-I2V-A14B-Diffusers` checkpoint with a UniPC
 flow-matching scheduler. Install the xLLM wheel using the
 [Ascend NPU guide](/en/hardware/ascend_npu/) and the same Python dependencies
-as [Wan2.1 I2V](/en/cookbook/diffusion_models/wan/wan2_1/). Wan2.2 conditions on
-the input image through the VAE and needs no CLIP encoder or image processor.
+as [Wan2.1 I2V](/en/cookbook/diffusion_models/wan/wan2_1/). The example below
+enables Laser Attention and requires MindIE-SD. Wan2.2 conditions on the input
+image through the VAE and needs no CLIP encoder or image processor.
 
 The checkpoint root must contain `model_index.json` and the `transformer`,
 `transformer_2`, `text_encoder`, `tokenizer`, `vae` and `scheduler` directories.
