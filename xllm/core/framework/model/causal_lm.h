@@ -51,14 +51,6 @@ struct ModelGraphMetadataState {
   virtual ~ModelGraphMetadataState() = default;
 };
 
-struct DFlash2CandidateOutput {
-  // Candidate vocabulary ids [batch, draft_steps, top_k]. Edge logits use
-  // [batch, draft_steps, predecessor_top_k, successor_top_k]; at step zero
-  // every predecessor entry represents the same anchor token.
-  torch::Tensor candidate_ids;
-  torch::Tensor edge_logits;
-};
-
 class CausalLM : public torch::nn::Module, public Model {
  public:
   ~CausalLM() override = default;
@@ -156,37 +148,6 @@ class CausalLM : public torch::nn::Module, public Model {
   // so EplbExecutor does not report a failed preparation as complete.
   virtual bool last_prepare_expert_weight_ok(int32_t /*layer_id*/) const {
     return true;
-  }
-
-  // DFlash-specific interface. Attention-free scatter-only pass that projects
-  // target hidden into the draft's per-layer KV cache. Not part of forward()
-  // because it has no attention and its shape doesn't match forward's decode
-  // graph; sits outside the executor to avoid a per-flag branch in the eager
-  // gate. Default: NOT_IMPLEMENTED. Overridden by DFlashDraftModel.
-  virtual ModelOutput write_context_kv(const torch::Tensor& target_hidden,
-                                       const torch::Tensor& positions,
-                                       const torch::Tensor& device_cache_slots,
-                                       std::vector<KVCache>& kv_caches,
-                                       const ModelParams& input_params) {
-    NOT_IMPLEMENTED();
-    return {};
-  }
-
-  virtual DFlash2CandidateOutput dflash2_candidates(
-      const torch::Tensor& hidden_states,
-      const torch::Tensor& unary_logits,
-      const torch::Tensor& anchor_token_ids) {
-    NOT_IMPLEMENTED();
-    return {};
-  }
-
-  // DSpark-specific low-rank Markov projection. The draft worker owns the
-  // sequential sampling lifecycle; the model owns only the trained weights and
-  // bias computation.
-  virtual torch::Tensor dspark_markov_bias(
-      const torch::Tensor& previous_token_ids) {
-    NOT_IMPLEMENTED();
-    return {};
   }
 
  protected:
@@ -289,34 +250,6 @@ class CausalLMImpl : public CausalLM {
                   detail::has_get_word_embedding<ModelType>::value) {
       model_->tie_word_embeddings(model_->get_word_embedding());
     }
-  }
-
-  ModelOutput write_context_kv(const torch::Tensor& target_hidden,
-                               const torch::Tensor& positions,
-                               const torch::Tensor& device_cache_slots,
-                               std::vector<KVCache>& kv_caches,
-                               const ModelParams& input_params) override {
-    if constexpr (detail::has_write_context_kv<ModelType>::value) {
-      return model_->write_context_kv(target_hidden,
-                                      positions,
-                                      device_cache_slots,
-                                      kv_caches,
-                                      input_params);
-    } else {
-      return CausalLM::write_context_kv(target_hidden,
-                                        positions,
-                                        device_cache_slots,
-                                        kv_caches,
-                                        input_params);
-    }
-  }
-
-  torch::Tensor dspark_markov_bias(
-      const torch::Tensor& previous_token_ids) override {
-    if constexpr (detail::has_dspark_markov_bias<ModelType>::value) {
-      return model_->dspark_markov_bias(previous_token_ids);
-    }
-    return CausalLM::dspark_markov_bias(previous_token_ids);
   }
 
   void lazy_load_model(std::unique_ptr<ModelLoader> loader) override {

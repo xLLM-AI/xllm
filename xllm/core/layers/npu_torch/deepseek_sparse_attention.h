@@ -18,7 +18,6 @@ limitations under the License.
 #include <torch/torch.h>
 
 #include <cstdint>
-#include <optional>
 
 #include "compressor.h"
 #include "core/kv_cache/storage/kv_cache.h"
@@ -36,28 +35,17 @@ namespace xllm {
 
 namespace layer {
 
-void build_deepseek_v4_sparse_metadata(
-    DSAMetadata& dsa,
-    const ModelArgs& args,
-    int64_t dp_local_tp_size,
-    bool is_prefill,
-    std::optional<int64_t> max_swa_kv_len = std::nullopt);
+void build_deepseek_v4_sparse_metadata(DSAMetadata& dsa,
+                                       const ModelArgs& args,
+                                       int64_t local_heads,
+                                       bool is_prefill);
 
 class DSAttentionImpl : public torch::nn::Module {
  public:
   DSAttentionImpl(const ModelContext& context, int32_t layer_id);
 
-  torch::Tensor forward(const DSAMetadata& attn_metadata,
+  torch::Tensor forward(const AttentionMetadata& metadata,
                         const torch::Tensor& hidden_states,
-                        KVCache& kv_cache,
-                        bool is_prefill,
-                        bool is_chunked_prefill);
-
-  // Shared-KV write path: no query attention, no FFN.
-  void write_context_kv(const torch::Tensor& hidden_states,
-                        const torch::Tensor& cos,
-                        const torch::Tensor& sin,
-                        const torch::Tensor& slot_mapping,
                         KVCache& kv_cache);
 
   void load_state_dict(const StateDict& state_dict);
@@ -68,9 +56,7 @@ class DSAttentionImpl : public torch::nn::Module {
   int64_t head_dim_;
 
   int64_t n_local_heads_;
-  int64_t q_lora_rank_;
   int64_t o_lora_rank_;
-  int64_t o_groups_;
 
   int64_t rope_head_dim_;
   int32_t compress_ratio_;

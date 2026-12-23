@@ -54,11 +54,12 @@ class __attribute__((visibility("hidden"))) PyExecutorImpl final
                   std::vector<KVCache>& kv_caches,
                   ModelParams& params) override;
 
-  std::optional<bool> write_context_kv(const torch::Tensor& target_hidden,
-                                       const torch::Tensor& positions,
-                                       const torch::Tensor& slots,
-                                       std::vector<KVCache>& kv_caches,
-                                       const ModelParams& params) override;
+  void write_context_kv(const torch::Tensor& target_hidden,
+                        const torch::Tensor& positions,
+                        const torch::Tensor& slots,
+                        const std::vector<KVCache>& kv_caches,
+                        const ModelParams& params) override;
+
   void prepare_graph_input(const torch::Tensor& tokens,
                            const torch::Tensor& positions,
                            std::vector<KVCache>& kv_caches,

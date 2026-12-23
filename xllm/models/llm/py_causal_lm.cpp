@@ -410,24 +410,16 @@ torch::Tensor PyCausalLM::logits(const torch::Tensor& hidden_states,
   return logits(hidden_states, seleted_idxes);
 }
 
-DFlash2CandidateOutput PyCausalLM::dflash2_candidates(
+std::pair<torch::Tensor, torch::Tensor> PyCausalLM::dflash2_candidates(
     const torch::Tensor& hidden_states,
     const torch::Tensor& unary_logits,
     const torch::Tensor& anchor_token_ids) {
   torch::NoGradGuard no_grad;
   py::gil_scoped_acquire gil;
-  py::object output = py_model_.attr("dflash2_candidates")(
-      hidden_states, unary_logits, anchor_token_ids);
-  CHECK(py::isinstance<py::tuple>(output))
-      << "Python DFlash2 candidate output must be a tuple";
-  py::tuple tensors = output.cast<py::tuple>();
-  CHECK_EQ(tensors.size(), 2)
-      << "Python DFlash2 candidate output must contain ids and edge logits";
-
-  DFlash2CandidateOutput candidates;
-  candidates.candidate_ids = tensors[0].cast<torch::Tensor>();
-  candidates.edge_logits = tensors[1].cast<torch::Tensor>();
-  return candidates;
+  return py_model_
+      .attr(/*key=*/"dflash2_candidates")(
+          hidden_states, unary_logits, anchor_token_ids)
+      .cast<std::pair<torch::Tensor, torch::Tensor>>();
 }
 
 torch::Tensor PyCausalLM::dspark_markov_bias(

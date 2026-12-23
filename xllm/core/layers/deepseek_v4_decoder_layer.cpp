@@ -159,9 +159,6 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
 
   residual = std::nullopt;
 
-  CHECK(attn_metadata.dsa_metadata)
-      << "DeepseekV4DecoderLayer requires DSA metadata for DSAttention path.";
-
   const FlashComm1Context* fc1_ctx = get_current_flash_comm1_context();
 
   auto residual_attn = x;
@@ -174,11 +171,7 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   }
 
   auto& dsa = *(attn_metadata.dsa_metadata);
-  attn_input = attention_->forward(dsa,
-                                   attn_input,
-                                   kv_cache,
-                                   attn_metadata.is_prefill(),
-                                   attn_metadata.is_chunked_prefill());
+  attn_input = attention_->forward(attn_metadata, attn_input, kv_cache);
   x = hc_post(attn_input, residual_attn, post_attn, comb_attn);
 
   auto residual_ffn = x;
@@ -197,8 +190,7 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   // for the gate and the experts, then re-shard so the residual path stays
   // CP-local.
   const v4_cp::DeepseekV4CpContext* cp_ctx = dsa.v4_cp_context;
-  const bool cp_bridge_ffn = cp_ctx != nullptr && cp_ctx->enabled();
-  if (cp_bridge_ffn) {
+  if (cp_ctx) {
     ffn_input = cp_ctx->gather_restore(ffn_input).first;
   }
 
@@ -226,7 +218,7 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   ffn_input = moe_mlp_->forward_with_selected_experts(
       ffn_input, topk_weights, topk_ids, input_params);
 
-  if (cp_bridge_ffn) {
+  if (cp_ctx) {
     ffn_input = cp_ctx->shard_rows(ffn_input);
   }
 
@@ -236,15 +228,6 @@ torch::Tensor DeepseekV4DecoderLayerImpl::forward(
   x = hc_post(ffn_input, residual_ffn, post_ffn, comb_ffn);
 
   return x;
-}
-
-void DeepseekV4DecoderLayerImpl::write_context_kv(
-    const torch::Tensor& hidden_states,
-    const torch::Tensor& cos,
-    const torch::Tensor& sin,
-    const torch::Tensor& slot_mapping,
-    KVCache& kv_cache) {
-  attention_->write_context_kv(hidden_states, cos, sin, slot_mapping, kv_cache);
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>

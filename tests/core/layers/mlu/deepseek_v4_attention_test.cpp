@@ -660,34 +660,6 @@ class DeepseekV4AttentionTest : public ::testing::Test {
     dsa->actual_seq_lengths_kv = dsa->kv_seq_lens;
     dsa->index_c4_seq_lens = torch::tensor(c4_seq, int_options);
 
-    std::vector<int32_t> swa_history_lens;
-    std::vector<int32_t> swa_context_lens;
-    swa_history_lens.reserve(q_lens.size());
-    swa_context_lens.reserve(static_cast<size_t>(total_q));
-    dsa->swa_start_pos_vec.clear();
-    dsa->swa_start_pos_vec.reserve(q_lens.size());
-    dsa->swa_max_history_len = 0;
-    dsa->swa_max_context_len = 0;
-    for (int64_t seq_idx = 0; seq_idx < batch_size; ++seq_idx) {
-      const int64_t history_len =
-          std::min(start_pos[seq_idx],
-                   std::max<int64_t>(config.window_size, /*b=*/1) - 1);
-      const int64_t swa_start = start_pos[seq_idx] - history_len;
-      dsa->swa_start_pos_vec.emplace_back(swa_start);
-      swa_history_lens.emplace_back(static_cast<int32_t>(history_len));
-      dsa->swa_max_history_len =
-          std::max(dsa->swa_max_history_len, history_len);
-      for (int64_t token_idx = 0; token_idx < q_lens[seq_idx]; ++token_idx) {
-        const int64_t token_abs_pos = start_pos[seq_idx] + token_idx;
-        const int64_t context_len = token_abs_pos - swa_start + 1;
-        swa_context_lens.emplace_back(static_cast<int32_t>(context_len));
-        dsa->swa_max_context_len =
-            std::max(dsa->swa_max_context_len, context_len);
-      }
-    }
-    dsa->swa_history_lens = torch::tensor(swa_history_lens, int_options);
-    dsa->swa_context_lens = torch::tensor(swa_context_lens, int_options);
-
     const bool compressed =
         config.compress_ratio == 4 || config.compress_ratio == 128;
     const std::vector<int64_t> positions = token_positions(start_pos, q_lens);

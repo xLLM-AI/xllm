@@ -15,28 +15,26 @@ limitations under the License.
 
 #include "core/runtime/executor.h"
 
+#include <c10/util/Exception.h>
+
 #include "core/framework/config/model_config.h"
 #include "core/framework/model/causal_vlm.h"
 #include "core/runtime/executor_impl_factory.h"
-#include "platform/device.h"
 #include "platform/platform.h"
 
 namespace xllm {
 
 Executor::Executor(CausalLM* model,
                    const ModelContext& context,
-                   const runtime::Options& options)
-    : model_(*model) {
+                   const runtime::Options& options) {
   std::string executor_type = model->executor_type();
   if (executor_type.empty()) {
     if (ModelConfig::is_python_model_impl(context.get_model_impl())) {
       executor_type = "python";
-    } else if (dynamic_cast<CausalVLM*>(model) == nullptr &&
-               options.enable_graph()) {
-      executor_type = Platform::type_str();
+    } else if (dynamic_cast<CausalVLM*>(model)) {
+      executor_type = "vlm";
     } else {
-      executor_type =
-          dynamic_cast<CausalVLM*>(model) != nullptr ? "vlm" : "llm";
+      executor_type = options.enable_graph() ? Platform::type_str() : "llm";
     }
   }
   impl_ = ExecutorImplFactory::get_instance().create_executor_impl(
@@ -60,27 +58,22 @@ ModelOutput Executor::forward(const torch::Tensor& tokens,
   return impl_->run(tokens, positions, kv_caches, params);
 }
 
-std::optional<bool> ExecutorImpl::write_context_kv(
-    const torch::Tensor& /*target_hidden*/,
-    const torch::Tensor& /*positions*/,
-    const torch::Tensor& /*slots*/,
-    std::vector<KVCache>& /*kv_caches*/,
-    const ModelParams& /*params*/) {
-  return std::nullopt;
+void ExecutorImpl::write_context_kv(const torch::Tensor& /*target_hidden*/,
+                                    const torch::Tensor& /*positions*/,
+                                    const torch::Tensor& /*slots*/,
+                                    const std::vector<KVCache>& /*kv_caches*/,
+                                    const ModelParams& /*params*/) {
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      /*cond=*/false,
+      /*msg=*/"Executor does not support context KV writes");
 }
 
-bool Executor::write_context_kv(const torch::Tensor& target_hidden,
+void Executor::write_context_kv(const torch::Tensor& target_hidden,
                                 const torch::Tensor& positions,
                                 const torch::Tensor& slots,
-                                std::vector<KVCache>& kv_caches,
+                                const std::vector<KVCache>& kv_caches,
                                 const ModelParams& params) {
-  if (const auto written = impl_->write_context_kv(
-          target_hidden, positions, slots, kv_caches, params)) {
-    return *written;
-  }
-  return model_
-      .write_context_kv(target_hidden, positions, slots, kv_caches, params)
-      .hidden_states.defined();
+  impl_->write_context_kv(target_hidden, positions, slots, kv_caches, params);
 }
 
 void Executor::prepare_graph_input(const torch::Tensor& tokens,

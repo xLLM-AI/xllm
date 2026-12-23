@@ -296,25 +296,6 @@ void PyExecutorImpl::bind_kv_caches(const std::vector<KVCache>& kv_caches) {
   kv_bound_ = true;
 }
 
-std::optional<bool> PyExecutorImpl::write_context_kv(
-    const torch::Tensor& target_hidden,
-    const torch::Tensor& positions,
-    const torch::Tensor& slots,
-    std::vector<KVCache>& kv_caches,
-    const ModelParams& params) {
-  torch::NoGradGuard no_grad;
-  py::gil_scoped_acquire gil;
-  PyCausalLM::set_active_instance(py_causal_lm_);
-  bind_kv_caches(kv_caches);
-  py::object output = py_executor_.attr(/*key=*/"write_context_kv")(
-      target_hidden,
-      positions,
-      slots,
-      py_layer_synchronizer(params),
-      params.meta.batch_forward_type.is_decode());
-  return output.cast<bool>();
-}
-
 void PyExecutorImpl::clear_multimodal_cache() {
   if (encoder_cache_ != nullptr) {
     encoder_cache_->clear();
@@ -565,6 +546,28 @@ ModelOutput PyExecutorImpl::run(const torch::Tensor& tokens,
   return ModelOutput(hidden_obj.cast<torch::Tensor>());
 }
 
+void PyExecutorImpl::write_context_kv(const torch::Tensor& target_hidden,
+                                      const torch::Tensor& positions,
+                                      const torch::Tensor& slots,
+                                      const std::vector<KVCache>& kv_caches,
+                                      const ModelParams& params) {
+  torch::NoGradGuard no_grad;
+  py::gil_scoped_acquire gil;
+  PyCausalLM::set_active_instance(py_causal_lm_);
+  bind_kv_caches(kv_caches);
+  const auto result = py_executor_.attr(/*key=*/"write_context_kv")(
+      target_hidden,
+      positions,
+      slots,
+      py_layer_synchronizer(params),
+      params.meta.batch_forward_type.is_decode());
+  if (!result.cast<bool>()) {
+    PyErr_SetString(PyExc_RuntimeError,
+                    /*string=*/"Failed to record draft context KV completion");
+    throw py::error_already_set();
+  }
+}
+
 void PyExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
                                          const torch::Tensor& positions,
                                          std::vector<KVCache>& kv_caches,
@@ -573,7 +576,6 @@ void PyExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
     return;
   }
   torch::NoGradGuard no_grad;
-  // Kept here so this step's own run() does not build it again.
   std::shared_ptr<layer::AttentionMetadata> attn_metadata =
       resolve_attn_metadata(params);
   {

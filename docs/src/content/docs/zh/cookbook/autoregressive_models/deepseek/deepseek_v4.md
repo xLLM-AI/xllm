@@ -183,6 +183,7 @@ done
     # --num_speculative_tokens=1 \
 
     # DeepSeek-V4-Flash-0731 DSpark 改用：
+    # --model_impl=python \
     # --speculative_algorithm=DSpark \
     # --draft_model=$MODEL_PATH \
     # --num_speculative_tokens=5 \
@@ -202,10 +203,13 @@ done
 
 ### DSpark 使用方式
 
+DSpark 需要使用 Python 版 DeepSeek-V4 目标模型。该模型暂不支持专家权重迁移，请关闭 `--enable_eplb`。
+
 DSpark 不需要额外导出 MTP 权重。将 `--model` 和 `--draft_model` 设置为同一个
 DeepSeek-V4-Flash-0731 权重目录即可：
 
 ```bash
+--model_impl=python \
 --speculative_algorithm=DSpark \
 --model=/path/to/DeepSeek-V4-Flash-0731-w8a8 \
 --draft_model=/path/to/DeepSeek-V4-Flash-0731-w8a8 \

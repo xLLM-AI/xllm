@@ -69,6 +69,8 @@ void Options::validate_shared_python_kv_cache(const ModelArgs& args) const {
 }
 
 void Options::validate_startup() const {
+  SpeculativeConfig::validate_model_impl(
+      num_speculative_tokens(), speculative_algorithm(), model_impl());
   CHECK_LT(num_speculative_tokens(), std::numeric_limits<int32_t>::max())
       << "num_speculative_tokens must leave room for the target token";
   CHECK(!enable_kvcache_store() || host_blocks_factor() > 1.0)
@@ -87,6 +89,8 @@ void Options::validate_startup() const {
 }
 
 void Options::validate(std::string_view model_type) const {
+  SpeculativeConfig::validate_model_impl(
+      num_speculative_tokens(), speculative_algorithm(), model_impl());
   if (model_type == kDeepseekV41DSparkModelType) {
     CHECK(ModelConfig::is_python_model_impl(model_impl()))
         << "DeepSeek-V4.1 DSpark requires the Python model implementation.";

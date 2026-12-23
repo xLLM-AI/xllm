@@ -87,6 +87,7 @@ class TestModel:
         return self
 
 class TestExecutor:
+    write_context_kv = unittest.mock.Mock(side_effect=[True, False])
     requires_input_batch_metadata = False
     prepares_graph_input = False
     def __init__(self, model, config, parallel_config, num_decode_tokens_per_req):
@@ -205,6 +206,13 @@ patch.__enter__()
     EXPECT_TRUE(model_config["enable_graph_mm_encoder"].cast<bool>());
     EXPECT_TRUE(execution_config.enable_graph_mm_encoder());
     EXPECT_EQ(execution_config.mm_encoder_graph_capture_shapes(), 99);
+
+    const auto slots = torch::tensor(/*values=*/{0});
+    const ModelParams params;
+    offline_executor.write_context_kv(ready, slots, slots, caches, params);
+    EXPECT_THROW(
+        offline_executor.write_context_kv(ready, slots, slots, caches, params),
+        py::error_already_set);
   }
   scope["patch"].attr("__exit__")(py::none(), py::none(), py::none());
 }

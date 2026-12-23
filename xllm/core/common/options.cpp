@@ -106,6 +106,8 @@ void Options::validate() const {
     ExecutionConfig::validate_python_graph_dp(dp_size(),
                                               enable_torch_compile());
   }
+  SpeculativeConfig::validate_model_impl(
+      num_speculative_tokens(), speculative_algorithm(), model_impl());
   CHECK_GE(layerwise_split_size(), 1) << "layerwise_split_size must be >= 1";
   if (layerwise_split_size() == 1) {
     return;
@@ -126,6 +128,8 @@ void Options::validate() const {
 }
 
 void Options::validate(std::string_view model_type) const {
+  SpeculativeConfig::validate_model_impl(
+      num_speculative_tokens(), speculative_algorithm(), model_impl());
   const bool is_python = uses_python_model();
   CHECK(!is_python || !enable_attn_dp_weight_sharding() ||
         is_glm5_2_family(model_type))
@@ -135,6 +139,9 @@ void Options::validate(std::string_view model_type) const {
         << "DeepSeek-V4.1 DSpark requires the Python model implementation.";
   }
   if (is_python) {
+    CHECK(model_type != "deepseek_v4" || !eplb_controller_config().enabled)
+        << "Python DeepSeek-V4 does not support EPLB expert weight migration. "
+           "Disable --enable_eplb.";
     ExecutionConfig::validate_python_graph_model(model_type,
                                                  layerwise_split_size(),
                                                  enable_graph(),
@@ -186,7 +193,7 @@ void Options::validate(std::string_view model_type) const {
   const auto& algorithm = speculative_algorithm();
   if (num_speculative_tokens() > 0) {
     if (model_type == "deepseek_v41") {
-      CHECK(is_python && SpeculativeConfig::is_dspark_algorithm(algorithm))
+      CHECK(SpeculativeConfig::is_dspark_algorithm(algorithm))
           << "DeepSeek-V4.1 supports --speculative_algorithm=dspark with "
              "--model_impl=python.";
     }

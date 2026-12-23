@@ -184,6 +184,7 @@ done
     # --num_speculative_tokens=1 \
 
     # DeepSeek-V4-Flash-0731 DSpark instead uses:
+    # --model_impl=python \
     # --speculative_algorithm=DSpark \
     # --draft_model=$MODEL_PATH \
     # --num_speculative_tokens=5 \
@@ -203,10 +204,14 @@ done
 
 ### DSpark usage
 
+DSpark requires the Python DeepSeek-V4 target. Leave `--enable_eplb` disabled
+because this target does not support expert weight migration.
+
 DSpark does not require separately exported MTP weights. Set `--model` and
 `--draft_model` to the same DeepSeek-V4-Flash-0731 checkpoint directory:
 
 ```bash
+--model_impl=python \
 --speculative_algorithm=DSpark \
 --model=/path/to/DeepSeek-V4-Flash-0731-w8a8 \
 --draft_model=/path/to/DeepSeek-V4-Flash-0731-w8a8 \

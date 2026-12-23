@@ -21,6 +21,7 @@ limitations under the License.
 #include <string>
 
 #include "core/common/prefill_policy.h"
+#include "core/framework/config/eplb_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
@@ -281,6 +282,36 @@ TEST(OptionsTest, RejectsNativeV41BoundedReplayAtStartup) {
         options.model_impl("native").validate("deepseek_v41");
       },
       "SWA bounded replay requires the Python model");
+}
+
+TEST(OptionsTest, RejectsNativeDSparkAtBothStartupEntries) {
+  auto& cache = KVCacheConfig::get_instance();
+  const bool previous = cache.enable_swa_bounded_replay();
+  ScopeGuard restore([&] { cache.enable_swa_bounded_replay(previous); });
+  cache.enable_swa_bounded_replay(/*value=*/false);
+  Options options;
+  options.model_impl(/*value=*/"native")
+      .speculative_algorithm(/*value=*/"dspark")
+      .num_speculative_tokens(/*value=*/5);
+  EXPECT_DEATH(options.validate(), "requires --model_impl=python");
+  EXPECT_DEATH(options.validate(/*model_type=*/"deepseek_v41"),
+               "requires --model_impl=python");
+  options.num_speculative_tokens(/*value=*/0)
+      .validate(/*model_type=*/"deepseek_v41");
+}
+
+TEST(OptionsTest, PythonDeepSeekV4RejectsEnabledEplb) {
+  EPLBConfig config;
+  config.enable_eplb(/*value=*/true);
+  Options options;
+  options.model_impl(/*value=*/"py").ep_size(/*value=*/2);
+  options.initialize_eplb_options(config);
+  EXPECT_DEATH(options.validate(/*model_type=*/"deepseek_v4"),
+               "does not support EPLB");
+  options.model_impl(/*value=*/"native").validate(/*model_type=*/"deepseek_v4");
+  config.enable_eplb(/*value=*/false);
+  options.initialize_eplb_options(config);
+  options.model_impl(/*value=*/"python").validate(/*model_type=*/"deepseek_v4");
 }
 
 TEST(OptionsTest, V41DSparkDraftRequiresPython) {
