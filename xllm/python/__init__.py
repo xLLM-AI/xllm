@@ -79,6 +79,7 @@ def initialize_runtime() -> None:
         from xllm_kernel.ops.attention.gdn.mega import has_mega_gdn_mtp_decode_varlen
         from xllm_kernel.ops.attention.mla import CANN_BINDINGS as MLA_CANN_BINDINGS
         from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2
+        from xllm_kernel.ops.attention.msa import OPERATIONS as MSA_OPERATIONS
         from xllm_kernel.ops.attention.msa import has_minimax_m3_sparse_attention
         from xllm_kernel.ops.collectives import HCCL_OPERATIONS, has_matmul_reduce_scatter
         from xllm_kernel.ops.engram import OPERATIONS as ENGRAM_OPERATIONS
@@ -200,7 +201,7 @@ def initialize_runtime() -> None:
                     if find_spec("tilelang") is not None
                     else ()
                 ),
-                *(("minimax_m3_sparse_attention",) if has_minimax_m3_sparse_attention() else ()),
+                *((op.contract.operation for op in MSA_OPERATIONS) if has_minimax_m3_sparse_attention() else ()),
                 "fused_attention",
             ),
         )

@@ -35,12 +35,43 @@ using MiniMaxM3Processor = MultimodalProcessor<MiniMaxM3PromptProcessor,
                                                MiniMaxM3VideoProcessor>;
 REGISTER_MULTIMODAL_PROCESSOR(minimax_m3_vl, MiniMaxM3Processor);
 
+inline bool load_minimax_m3_text_args(const JsonReader& json, ModelArgs* args) {
+  const auto* text_config = json.resolve("text_config");
+  if (text_config == nullptr || !text_config->is_object()) {
+    LOG(ERROR) << "MiniMax-M3 requires a text_config object.";
+    return false;
+  }
+
+  LOAD_ARG_OR(dtype, "torch_dtype", "bfloat16");
+  LOAD_ARG(dtype, "text_config.dtype");
+  LOAD_ARG(hidden_size, "text_config.hidden_size");
+  LOAD_ARG(vocab_size, "text_config.vocab_size");
+  LOAD_ARG(n_layers, "text_config.num_hidden_layers");
+  LOAD_ARG(n_heads, "text_config.num_attention_heads");
+  LOAD_ARG(n_kv_heads, "text_config.num_key_value_heads");
+  LOAD_ARG(head_dim, "text_config.head_dim");
+  LOAD_ARG(max_position_embeddings, "text_config.max_position_embeddings");
+  LOAD_ARG(rms_norm_eps, "text_config.rms_norm_eps");
+  LOAD_ARG(rope_theta, "text_config.rope_theta");
+  LOAD_ARG(rotary_dim, "text_config.rotary_dim");
+  LOAD_ARG(use_qk_norm, "text_config.use_qk_norm");
+  LOAD_ARG(attention_bias, "text_config.attention_bias");
+  LOAD_ARG(tie_word_embeddings, "text_config.tie_word_embeddings");
+
+  LOAD_ARG_OR(bos_token_id, "text_config.bos_token_id", 200019);
+  LOAD_ARG_OR(eos_token_id, "text_config.eos_token_id", 200020);
+  LOAD_ARG_OR(pad_token_id, "text_config.pad_token_id", 200000);
+  SET_ARG(stop_token_ids, std::unordered_set<int32_t>{args->eos_token_id()});
+
+  LOAD_ARG(hidden_act, "text_config.hidden_act");
+  LOAD_ARG(swiglu_limit, "text_config.swiglu_limit");
+  return true;
+}
+
 REGISTER_MODEL_ARGS_LOADER(
     minimax_m3_vl,
     [](const JsonReader& json, ModelArgs* args) {
-      const auto* text_config = json.resolve("text_config");
-      if (text_config == nullptr || !text_config->is_object()) {
-        LOG(ERROR) << "MiniMax-M3 requires a text_config object.";
+      if (!load_minimax_m3_text_args(json, args)) {
         return false;
       }
 
@@ -57,29 +88,6 @@ REGISTER_MODEL_ARGS_LOADER(
           mm_image_merge_size,
           "vision_config.img_token_compression_config.spatial_merge_size",
           2);
-      LOAD_ARG_OR(dtype, "torch_dtype", "bfloat16");
-      LOAD_ARG(dtype, "text_config.dtype");
-      LOAD_ARG(hidden_size, "text_config.hidden_size");
-      LOAD_ARG(vocab_size, "text_config.vocab_size");
-      LOAD_ARG(n_layers, "text_config.num_hidden_layers");
-      LOAD_ARG(n_heads, "text_config.num_attention_heads");
-      LOAD_ARG(n_kv_heads, "text_config.num_key_value_heads");
-      LOAD_ARG(head_dim, "text_config.head_dim");
-      LOAD_ARG(max_position_embeddings, "text_config.max_position_embeddings");
-      LOAD_ARG(rms_norm_eps, "text_config.rms_norm_eps");
-      LOAD_ARG(rope_theta, "text_config.rope_theta");
-      LOAD_ARG(rotary_dim, "text_config.rotary_dim");
-      LOAD_ARG(use_qk_norm, "text_config.use_qk_norm");
-      LOAD_ARG(attention_bias, "text_config.attention_bias");
-      LOAD_ARG(tie_word_embeddings, "text_config.tie_word_embeddings");
-
-      LOAD_ARG_OR(bos_token_id, "text_config.bos_token_id", 200019);
-      LOAD_ARG_OR(eos_token_id, "text_config.eos_token_id", 200020);
-      LOAD_ARG_OR(pad_token_id, "text_config.pad_token_id", 200000);
-      SET_ARG(stop_token_ids,
-              std::unordered_set<int32_t>{args->eos_token_id()});
-
-      LOAD_ARG(hidden_act, "text_config.hidden_act");
       LOAD_ARG(intermediate_size, "text_config.dense_intermediate_size");
       LOAD_ARG(moe_intermediate_size, "text_config.intermediate_size");
       LOAD_ARG(n_routed_experts, "text_config.num_local_experts");
@@ -90,7 +98,6 @@ REGISTER_MODEL_ARGS_LOADER(
       LOAD_ARG(num_experts_per_tok, "text_config.num_experts_per_tok");
       LOAD_ARG(scoring_func, "text_config.scoring_func");
       LOAD_ARG(routed_scaling_factor, "text_config.routed_scaling_factor");
-      LOAD_ARG(swiglu_limit, "text_config.swiglu_limit");
       SET_ARG(norm_topk_prob, true);
 
       const auto moe_layers =

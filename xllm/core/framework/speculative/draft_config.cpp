@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -180,7 +181,8 @@ void adapt_dspark_args(ModelArgs& args,
     args.n_hash_layers(/*value=*/0);
     args.compress_ratios(std::vector<int32_t>(args.n_layers(), /*value=*/1));
 #endif
-  } else if (args.model_type() != "glm5_dspark") {
+  } else if (args.model_type() != "glm5_dspark" &&
+             args.model_type() != "minimax_m3_dspark") {
     args.model_type(/*value=*/"DSparkDraftModel");
   }
 }
