@@ -29,6 +29,7 @@ limitations under the License.
 namespace xllm {
 
 class KVCacheState;
+class Sequence;
 class VmmKVPageAllocator;
 
 // Owns resource leaves by stable partition identity. Legacy worker-slot views
@@ -100,7 +101,9 @@ class CompositeBlockManager final {
       Sequence* seq,
       size_t token_limit,
       const std::shared_ptr<PrefixCacheProducer>& producer = {});
-  void trim_prefetch_blocks(Sequence& seq, size_t max_hit_tokens);
+  // Commit the common Host prefix after Store writes have stopped. Rolling
+  // back an unsubmitted read keeps the previously confirmed prefix.
+  void finish_prefetch(Sequence& seq, size_t hit_tokens, Block checkpoint = {});
 
   // Probe every prefix-capable leaf without mounting the returned aliases.
   std::vector<ProbeResult> probe_prefix_cache(Sequence& seq) const;

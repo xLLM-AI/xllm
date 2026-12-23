@@ -43,9 +43,6 @@ class BlockManagerImpl : public BlockManager {
   void deallocate(const Slice<Block>& blocks) override;
   void release(std::span<Block> blocks) override;
 
-  bool allocate_for_prefetch(Sequence* seq, size_t num_tokens) override;
-  void trim_prefetch_blocks(Sequence& seq, size_t max_hit_tokens) override;
-
   Block acquire_cached(const XXH3Key& hash) override;
   std::vector<Block> allocate_shared(
       const Slice<int32_t>& token_ids,
@@ -121,10 +118,6 @@ class BlockManagerImpl : public BlockManager {
       std::vector<size_t>* recycled_positions);
 
   void activate_cached_blocks(const Slice<Block>& blocks);
-  bool allocate_missing_blocks(const std::vector<size_t>& missing,
-                               const Slice<XXH3Key>& hashes,
-                               std::vector<Block>& blocks,
-                               const void* placement_hint = nullptr);
 
   // prefix cache
   std::unique_ptr<PrefixCache> prefix_cache_;

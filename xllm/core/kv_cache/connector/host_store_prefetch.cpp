@@ -14,11 +14,74 @@ limitations under the License.
 ==============================================================================*/
 
 #include <algorithm>
+#include <span>
+#include <utility>
+#include <vector>
 
 #include "core/framework/request/sequence.h"
 #include "core/kv_cache/connector/host_kv_connector.h"
 
 namespace xllm {
+
+namespace {
+
+// Store lookup already selected the writable pages, including sparse window
+// tails. Preserve their absolute positions and leave absent tails unallocated.
+void reserve_store_pages(const HostKVConnector::StoreReadOption& option,
+                         const CompositeBlockManager& host) {
+  auto& state = option.sequence.host_kv_state();
+  const auto& probe = option.probe;
+  const auto& present = option.present;
+  const size_t target_tokens =
+      probe.base_tokens + present.units.size() * probe.unit_tokens;
+  std::vector<const BlockTransferInfo*> missing;
+  for (const auto& [type, entry] : host.leaf_entries()) {
+    BlockManager& leaf = *entry.leaf;
+    if (leaf.cache_retention() == CacheRetention::RECURRENT ||
+        leaf.cache_retention() == CacheRetention::SEQUENCE) {
+      continue;
+    }
+    const auto& id = leaf.partition_id();
+    state.bind_partition(id, leaf.cache_retention(), type);
+    const size_t count = target_tokens / leaf.block_size();
+    const size_t shared = std::min(state.shared_blocks_num(id), count);
+    const size_t published = std::min(state.num_cached_blocks(id), count);
+    auto slots = state.take_blocks(id);
+    if (slots.size() > count) {
+      leaf.release(std::span<Block>(slots).subspan(count));
+    }
+    const size_t held = slots.size();
+    slots.resize(count);
+    if (const auto it = probe.cached.find(type); it != probe.cached.end()) {
+      const auto& cached = it->second;
+      const size_t end = std::min(count, cached.size());
+      if (held < end) {
+        std::copy(
+            cached.begin() + held, cached.begin() + end, slots.begin() + held);
+      }
+    }
+
+    missing.clear();
+    missing.reserve(std::min(count, present.transfer_infos.size()));
+    for (const auto& page : present.transfer_infos) {
+      if (page.block_type == type && !slots[page.store_page].is_valid()) {
+        missing.emplace_back(&page);
+      }
+    }
+    if (!missing.empty()) {
+      auto allocated =
+          leaf.allocate_prefetch_blocks(missing.size(), &option.sequence);
+      for (size_t i = 0; i < allocated.size(); ++i) {
+        const auto& page = *missing[i];
+        allocated[i].set_hash_value(page.hash_key);
+        slots[page.store_page] = std::move(allocated[i]);
+      }
+    }
+    state.replace_composite_blocks(id, std::move(slots), shared, published);
+  }
+}
+
+}  // namespace
 
 HostKVConnector::StoreProbe::~StoreProbe() {
   for (auto& [type, pages] : cached) {
@@ -151,9 +214,7 @@ HostKVConnector::StoreReservation::~StoreReservation() {
   if (!finished_) {
     // Dropping an unsubmitted read returns only its writable range.
     owner_.host_manager(sequence_.dp_rank())
-        ->trim_prefetch_blocks(sequence_, base_tokens_);
-    sequence_.host_kv_state().set_kv_cache_tokens_num(base_tokens_);
-    sequence_.host_kv_state().set_prefix_cache_matched();
+        ->finish_prefetch(sequence_, base_tokens_);
   }
   Block::release(std::move(checkpoint_));
 }
@@ -174,26 +235,8 @@ KVConnector::Allocation HostKVConnector::reserve_store_read(
   }
   auto reservation = std::make_unique<StoreReservation>(
       *this, sequence, probe.base_tokens, probe.unit_tokens);
-  const size_t target = probe.base_tokens + selected * probe.unit_tokens;
+  reserve_store_pages(option, *host);
   auto& state = sequence.host_kv_state();
-  for (const auto& [type, entry] : host->leaf_entries()) {
-    if (type == BlockType::LINEAR) {
-      continue;
-    }
-    const auto it = probe.cached.find(type);
-    if (it != probe.cached.end()) {
-      const auto& cached = it->second;
-      auto* slots = state.mutable_blocks(entry.leaf->partition_id());
-      const size_t first = slots->size();
-      const size_t end =
-          std::min(target / entry.leaf->block_size(), cached.size());
-      if (end > first) {
-        slots->insert(
-            slots->end(), cached.begin() + first, cached.begin() + end);
-      }
-    }
-    entry.leaf->allocate_for_prefetch(&sequence, target);
-  }
   auto& read = *reservation->transfers_;
   for (size_t i = 0; i < selected; ++i) {
     const auto& available = present.units[i];
@@ -284,9 +327,7 @@ void HostKVConnector::StoreReservation::finish(const PrefetchSummary& summary,
       summary.gated_hits.size() != units) {
     if (summary.failed && quiescent && !cancelled && base_tokens_ > 0) {
       // An error invalidates every new page, including earlier Get batches.
-      owner_.host_manager(rank)->trim_prefetch_blocks(sequence_, base_tokens_);
-      state.set_kv_cache_tokens_num(base_tokens_);
-      state.set_prefix_cache_matched();
+      owner_.host_manager(rank)->finish_prefetch(sequence_, base_tokens_);
     } else {
       state.reset();
       sequence_.clear_host_cache_match();
@@ -299,19 +340,14 @@ void HostKVConnector::StoreReservation::finish(const PrefetchSummary& summary,
   const size_t contiguous = DenseCacheRestore(1).contiguous_tokens(
       units, [&](size_t i) { return summary.gated_hits[i] != 0; });
   size_t accepted = contiguous;
+  Block checkpoint;
   if (!checkpoint_.empty()) {
     const bool checkpoint_ready = !transfers_->units.back().has_non_gated ||
                                   (summary.non_gated_hits.size() == units &&
                                    summary.non_gated_hits.back());
     accepted = contiguous == units && checkpoint_ready ? units : 0;
     if (accepted) {
-      const size_t count = base_tokens_ / unit_tokens_ + accepted;
-      auto* slots = state.mutable_blocks(BlockType::LINEAR);
-      slots->resize(count);
-      checkpoint_.front().set_hash_value(
-          sequence_.linear_state_hashes()[count - 1].data);
-      slots->back() = std::move(checkpoint_.front());
-      checkpoint_.clear();
+      checkpoint = std::move(checkpoint_.front());
     }
   } else if (const auto* swa = host->leaf_of(BlockType::SWA)) {
     const size_t required =
@@ -333,9 +369,7 @@ void HostKVConnector::StoreReservation::finish(const PrefetchSummary& summary,
           << ", host_tokens=" << base_tokens_
           << ", restored_tokens=" << final_tokens
           << ", pages=" << transfers_->transfer_infos.size();
-  host->trim_prefetch_blocks(sequence_, final_tokens);
-  state.set_kv_cache_tokens_num(final_tokens);
-  state.set_prefix_cache_matched();
+  host->finish_prefetch(sequence_, final_tokens, std::move(checkpoint));
   Block::release(std::move(checkpoint_));
   lease_.reset();
 }

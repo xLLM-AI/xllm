@@ -15,7 +15,22 @@ limitations under the License.
 
 #include "core/kv_cache/block/block_manager.h"
 
+#include <algorithm>
+
 namespace xllm {
+
+std::vector<Block> BlockManager::allocate_prefetch_blocks(
+    size_t max_blocks,
+    const void* placement_hint) {
+  const size_t available =
+      std::min(max_blocks, num_free_blocks() + num_blocks_in_prefix_cache());
+  auto blocks = allocate(available, placement_hint);
+  if (blocks.empty() && available > 0) {
+    // Eviction may have freed only a subset of the requested pages.
+    return allocate(std::min(max_blocks, num_free_blocks()), placement_hint);
+  }
+  return blocks;
+}
 
 CacheBlockCapacity BlockManager::capacity_snapshot() const {
   return {.configured_blocks = num_total_blocks(),

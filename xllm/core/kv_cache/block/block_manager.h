@@ -46,7 +46,6 @@ limitations under the License.
 namespace xllm {
 
 class CacheTableLayout;
-class Sequence;
 class StaticKVBlockPool;
 class StaticKVLayout;
 
@@ -228,15 +227,10 @@ class BlockManager {
       const Block& /*source*/,
       const std::shared_ptr<PrefixCacheProducer>& /*producer*/) {}
 
-  virtual bool allocate_for_prefetch(Sequence* /*seq*/, size_t /*num_tokens*/) {
-    return false;
-  }
-
-  // Finalize a Store prefetch on the Host tier. The leaf owns the physical
-  // block accounting and prefix-cache insertion policy for its block type;
-  // `max_hit_tokens` is the common gate-derived logical boundary.
-  virtual void trim_prefetch_blocks(Sequence& /*seq*/,
-                                    size_t /*max_hit_tokens*/) {}
+  // Store can read a shorter prefix when some cached pages are pinned.
+  virtual std::vector<Block> allocate_prefetch_blocks(
+      size_t max_blocks,
+      const void* placement_hint = nullptr);
 
   // Post-construction init hook: only the virtual memory leaf needs it (KV
   // tensors must be created on the worker before VMM physical pages can be

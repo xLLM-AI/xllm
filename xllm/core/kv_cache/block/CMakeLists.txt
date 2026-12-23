@@ -62,11 +62,9 @@ cc_library(
     :kv_cache_block_types
     :shared_slab_allocator
     :cache_allocation_snapshots
-    :cache_restore
     :static_kv_layout
     $<$<BOOL:${USE_NPU}>:torch_npu>
     $<$<BOOL:${USE_NPU}>:graph>
-    :request
     :common
     :prefix_cache
     :kv_transfer_completion
