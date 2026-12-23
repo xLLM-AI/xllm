@@ -74,10 +74,6 @@ class SpeculativeConfig final {
                                            std::string_view algorithm = {},
                                            bool is_draft_engine = false);
 
-  static std::size_t num_lookahead_tokens(int32_t num_speculative_tokens,
-                                          std::string_view algorithm,
-                                          bool is_draft_engine);
-
   static bool requires_aux_hidden_capture(std::string_view algorithm) {
     return is_eagle3_algorithm(algorithm) ||
            is_block_diffusion_algorithm(algorithm);

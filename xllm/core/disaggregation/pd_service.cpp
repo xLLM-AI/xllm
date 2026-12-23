@@ -58,7 +58,7 @@ void PDService::LinkInstance(::google::protobuf::RpcController* /*controller*/,
                              proto::Status* response,
                              ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  pd_service_impl_.link_instance(request, response);
+  response->set_ok(pd_service_impl_.set_instance_link(*request, /*link=*/true));
 }
 
 void PDService::UnlinkInstance(
@@ -67,7 +67,8 @@ void PDService::UnlinkInstance(
     proto::Status* response,
     ::google::protobuf::Closure* done) {
   brpc::ClosureGuard done_guard(done);
-  pd_service_impl_.unlink_instance(request, response);
+  response->set_ok(
+      pd_service_impl_.set_instance_link(*request, /*link=*/false));
 }
 
 }  // namespace xllm

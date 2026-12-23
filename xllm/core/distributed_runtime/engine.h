@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <glog/logging.h>
 
+#include <functional>
 #include <memory>
 
 #include "common/types.h"
@@ -28,13 +29,15 @@ limitations under the License.
 
 namespace xllm {
 
+class ModelLoader;
+using ModelInitCallback =
+    std::function<bool(const ModelLoader&, int32_t, int32_t, MasterStatus)>;
+
 class Engine {
  public:
   virtual ~Engine() = default;
 
   virtual bool init() { return true; };
-
-  virtual bool init(MasterStatus master_status) { return true; };
 
   // return the tokenizer
   virtual const Tokenizer* tokenizer() const { return tokenizer_.get(); }

@@ -55,11 +55,7 @@ class PDServiceImpl final {
       proto::Status* response,
       const BinaryPayload& attachment);
 
-  void link_instance(const proto::InstanceClusterInfo* request,
-                     proto::Status* response);
-
-  void unlink_instance(const proto::InstanceClusterInfo* request,
-                       proto::Status* response);
+  bool set_instance_link(const proto::InstanceClusterInfo& request, bool link);
 
   void release_reservation(const proto::ReleaseReservationRequest* request,
                            proto::ReleaseReservationResponse* response);

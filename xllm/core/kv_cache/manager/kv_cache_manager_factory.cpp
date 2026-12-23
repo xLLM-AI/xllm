@@ -40,15 +40,12 @@ namespace xllm {
 KVCacheManagerFactoryResult KVCacheManagerFactory::create(
     const KVCacheCapacity& kv_cache_capacity,
     const ModelArgs& model_args,
-    int64_t world_size,
-    torch::ScalarType dtype,
     KVCacheManagerOptions options,
     const PrefillPolicy& prefill_policy,
     std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator,
     int32_t dp_size,
     std::optional<HostCacheValidationOptions> host_validation_options,
     const VmmKVLayout* shared_vmm_layout) {
-  CHECK_GT(world_size, 0) << "world_size must be greater than 0";
   CHECK_GT(dp_size, 0) << "dp_size must be greater than 0";
   if (options.enable_linear_state()) {
     CHECK_LE(prefill_policy.chunk_tokens(),

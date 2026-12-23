@@ -57,16 +57,9 @@ class Worker {
 
   bool wakeup(const WakeupOptions& options);
 
-  folly::SemiFuture<bool> wakeup_async(const WakeupOptions& options);
-
-  // Start/stop online timeline profiling on this worker's device.
   bool start_profile();
 
   bool stop_profile();
-
-  folly::SemiFuture<bool> start_profile_async();
-
-  folly::SemiFuture<bool> stop_profile_async();
 
   std::tuple<int64_t, int64_t> estimate_kv_cache_capacity();
 
@@ -144,8 +137,6 @@ class Worker {
       const DiTForwardInput& inputs);
 
   folly::SemiFuture<folly::Unit> process_group_test_async();
-
-  const torch::Device& device() const;
 
   folly::SemiFuture<std::optional<ForwardOutput>> get_last_step_result_async();
 

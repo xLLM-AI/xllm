@@ -23,6 +23,7 @@ limitations under the License.
 #include <optional>
 #include <vector>
 
+#include "core/common/types.h"
 #include "core/kv_cache/layout/kv_cache_allocation.h"
 #include "core/kv_cache/layout/kv_cache_estimation.h"
 #include "core/kv_cache/layout/vmm_kv_layout.h"
@@ -52,10 +53,10 @@ class KVCapacityPlanner final {
   KVCapacityPlanner(
       const ModelArgs& model_args,
       const runtime::Options& options,
-      torch::ScalarType dtype,
-      int64_t world_size,
       const std::vector<std::shared_ptr<WorkerClient>>& worker_clients,
-      int64_t reserved_memory_bytes = 0);
+      MasterStatus master_status);
+
+  int32_t tp_size() const { return tp_size_; }
 
   KVCachePlan plan(const KVCapacityPlanner* draft_planner = nullptr) const;
 
@@ -68,6 +69,7 @@ class KVCapacityPlanner final {
       const std::function<size_t(int64_t)>& prepare_pool);
 
  private:
+  void plan_shared_cache(KVCachePlan& plan) const;
   KVCacheEstimateContext observe_memory() const;
   KVCacheCapacity estimate(int64_t shared_kpool_tail_len = 0) const;
 
@@ -75,8 +77,8 @@ class KVCapacityPlanner final {
   const runtime::Options& options_;
   const std::vector<std::shared_ptr<WorkerClient>>& worker_clients_;
   torch::ScalarType dtype_;
-  int64_t world_size_;
-  int64_t reserved_memory_bytes_;
+  int32_t tp_size_;
+  MasterStatus master_status_;
 };
 
 }  // namespace xllm

@@ -176,13 +176,14 @@ class PrefetchResult final {
       : workers_(worker_count),
         remaining_workers_(worker_count),
         unit_count_(request.unit_count()),
-        batch_size_(batch_size),
         timeout_ms_(timeout_ms),
         stop_requested_(std::move(stop_requested)),
         done_(std::move(done)) {
     CHECK_GT(worker_count, 0u);
-    CHECK_GT(batch_size_, 0u);
     CHECK(request.valid());
+    batch_size_ =
+        request.transfer_infos.front().store_prefix ? unit_count_ : batch_size;
+    CHECK_GT(batch_size_, 0u);
     CHECK(timeout_ms_ == -1 || timeout_ms_ > 0);
     CHECK(stop_requested_ != nullptr);
     CHECK(done_ != nullptr);

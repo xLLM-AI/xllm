@@ -16,7 +16,6 @@ limitations under the License.
 #pragma once
 
 #include "common/macros.h"
-#include "core/kv_cache/layout/kv_cache_capacity.h"
 #include "engine.h"
 #include "framework/batch/batch_group.h"
 #include "framework/model/model_args.h"
@@ -27,25 +26,16 @@ limitations under the License.
 
 namespace xllm {
 
-class KVCapacityPlanner;
-
 template <typename TargetEngine>
 class SpeculativeEngineBase : public Engine {
  public:
-  // create an engine with the given devices
   explicit SpeculativeEngineBase(const runtime::Options& options);
 
-  ~SpeculativeEngineBase() override;
-
-  bool init(MasterStatus master_status) override;
-
   bool init(MasterStatus master_status,
-            const LLMEngine::ModelInitCallback& prepare_model,
-            std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator =
-                nullptr);
+            const ModelInitCallback& prepare_model,
+            std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator);
 
-  // step the engine forward
-  ForwardOutput step(BatchGroup& batch);
+  ForwardOutput step(BatchGroup& batch) { return engine_->step(batch); }
 
   const Tokenizer* tokenizer() const override { return engine_->tokenizer(); }
 
@@ -55,35 +45,26 @@ class SpeculativeEngineBase : public Engine {
 
   const ModelArgs& model_args() const override { return model_args_; }
 
-  // Return the options used by the target engine.
   const runtime::Options& options() const { return engine_->options(); }
 
   std::shared_ptr<DistributedWorkerManager> get_distributed_worker_manager()
       const {
-    return distributed_worker_manager_;
+    return engine_->get_distributed_worker_manager();
   }
 
   const TokenizerArgs& tokenizer_args() const override {
     return engine_->tokenizer_args();
   }
 
-  // Target and draft share workers, so profile their processes only once.
   bool start_profile() override { return engine_->start_profile(); }
 
   bool stop_profile() override { return engine_->stop_profile(); }
 
-  std::vector<RawForwardOutput> collect_step_outputs(const BatchGroup& batch);
+  std::vector<RawForwardOutput> collect_step_outputs(const BatchGroup& batch) {
+    return engine_->collect_step_outputs(batch);
+  }
 
  private:
-  bool allocate_kv_cache(
-      const ModelArgs& draft_model_args,
-      const KVCapacityPlanner& draft_planner,
-      std::shared_ptr<KVTransferCoordinatorBase> transfer_coordinator);
-
-  int64_t calculate_kv_cache(const KVCacheCapacity& target_kv_cache_cap,
-                             const KVCacheCapacity& draft_kv_cache_cap) const;
-
-  std::shared_ptr<DistributedWorkerManager> distributed_worker_manager_;
   std::unique_ptr<TargetEngine> engine_;
   ModelArgs model_args_;
 };

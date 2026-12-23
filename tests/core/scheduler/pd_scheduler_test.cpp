@@ -56,7 +56,6 @@ limitations under the License.
 #include "core/kv_cache/transfer/pd_cache_transfer.h"
 #include "core/platform/device.h"
 #include "core/util/scope_guard.h"
-#include "distributed_runtime/distributed_worker_manager.h"
 #include "distributed_runtime/engine.h"
 #include "distributed_runtime/kv_transfer_coordinator.h"
 #include "framework/model/model_args.h"
@@ -65,6 +64,7 @@ limitations under the License.
 #include "framework/tokenizer/tokenizer.h"
 #include "scheduler/request_output_dispatcher.h"
 #include "server/xllm_server_registry.h"
+#include "tests/core/distributed_runtime/stub_worker_client.h"
 
 namespace xllm {
 
@@ -94,16 +94,16 @@ class PDSchedulerTestPeer final {
  public:
   static std::shared_ptr<KVTransferCoordinator> make_transfer_coordinator(
       std::vector<std::shared_ptr<WorkerClient>> worker_clients) {
-    auto manager = std::shared_ptr<DistributedWorkerManager>(
-        new DistributedWorkerManager(std::move(worker_clients)));
     return std::make_shared<KVTransferCoordinator>(
-        KVTransferCoordinator::Options{}, std::move(manager));
+        KVTransferCoordinator::Options{},
+        std::make_shared<std::vector<std::shared_ptr<WorkerClient>>>(
+            std::move(worker_clients)));
   }
 };
 
 namespace {
 
-class RecordingPullWorkerClient final : public WorkerClient {
+class RecordingPullWorkerClient final : public StubWorkerClient {
  public:
   explicit RecordingPullWorkerClient(bool pull_result = true)
       : pull_result_(pull_result) {}
@@ -1307,7 +1307,7 @@ TEST(PDSchedulerTest, GroupedPullAlignsActiveSwaSuffix) {
 
 // Only the last device copy is controlled by the test. Reservation and
 // FirstGeneration use the production RPC handlers on a loopback server.
-class DelayedPageCopy final : public WorkerClient {
+class DelayedPageCopy final : public StubWorkerClient {
  public:
   void copy(uint64_t source, uint64_t destination) {
     entered.set_value();
