@@ -25,7 +25,7 @@ limitations under the License. -->
 
 ## News
 <!-- only keep the latest 3 news, others should be folded -->
-- 2026-12-23: 🎉 xLLM supports [GLM-5.4](https://modelscope.cn/models/ZhipuAI/GLM-5.4) from day one. See the [Ascend A5 deployment guide](https://docs.xllm-ai.com/en/cookbook/autoregressive_models/glm/glm_5_4/).
+- 2026-12-23: 🎉  We day-0 support the [GLM-5.4](https://modelscope.cn/models/ZhipuAI/GLM-5.4) model, please refer to the [Deployment  Document](https://docs.xllm-ai.com/en/cookbook/autoregressive_models/glm/glm_5_4/) for deployment.
 - 2026-08-27: 🎉  We day-0 support the [GLM-5.3-Flash](https://modelscope.cn/models/ZhipuAI/GLM-5.3-Flash) model, please refer to the [Deployment  Document](https://github.com/xLLM-AI/xllm/blob/preview/glm-5.3-flash/testspace/run_glm_53_flash.sh) for deployment.
 - 2026-07-06: 🎉 xLLM is officially donated to the OpenAtom Foundation!
 
